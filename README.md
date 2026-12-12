@@ -1,5 +1,6 @@
 <p align="center">
-  <img src="./docs/logo.svg" width="128" alt="up logo" />
+  <img src="./docs/logo_dark.svg#gh-dark-mode-only" width="128" alt="up logo" />
+  <img src="./docs/logo.svg#gh-light-mode-only" width="128" alt="up logo" />
 </p>
 
 <h1 align="center">up</h1>
@@ -11,11 +12,11 @@
 > [!WARNING]
 > **Experimental project under active development.** `up` is not finished and is not intended for production use. Language syntax, runtime internals, standard library packages, and compiler flags can change without notice.
 
-`up` compiles to native machine code through LLVM 18 IR with no tracing garbage collector, no reference counting, and no C runtime files. Heap lifetimes follow lexical `{ ... }` blocks, with container reclamation, detached micro-regions for cyclic subgraphs, generational `Weak<T>` handles, and zero-copy `readN` views.
+`up` compiles to native machine code through LLVM 18 IR with no tracing garbage collector, no reference counting, and no C runtime files. Container overwrites and evictions reclaim owned subtrees directly, detached micro-regions free strong cyclic subgraphs without pausing, generational `Weak<T>` handles break non-owning references safely, and `readN` provides zero-copy views over buffers and strings.
 
 ## Design Philosophy
 
-- **Deterministic memory without GC or reference counting:** Lexical `{ ... }` blocks own heap allocations, container overwrites and detached micro-regions reclaim cyclic subgraphs without pausing, and generational handles validate accesses at runtime ([Memory Model](./docs/concepts/memory_model.md)).
+- **Automatic reclamation without GC or reference counting:** Owned heap objects are freed on scope exit and container overwrite, strong cyclic subgraphs stored in long-lived containers are isolated in detached micro-regions and freed on eviction, and generational handles validate accesses at runtime ([Memory Model](./docs/concepts/memory_model.md)).
 - **Consistent `camelCase` syntax:** Left-to-right chaining (`.toFloat(2)`, `.toBytes()`, `.to<T>()`, `.readN(offset, n)`), single-line `=>` bodies, destructuring, `match` statements, first-class `enum` statements, multi-line strings, and template interpolation ([Chaining and upquery](./docs/concepts/chaining_and_upquery.md)).
 - **Native concurrency:** Parallel `up` / `down` flows (`upflow<T>`) backed by an M:N work-helping pool, `FlowPool`, `<...>` `Pipe` literals, `atomic` primitives, stackful `side` routines, and `asyncio` / `io_uring` ([Concurrency](./docs/concepts/concurrency.md)).
 - **Fast native builds:** Demand-driven runtime IR pruning via zero-copy `readN` scanning and content-addressed build caching ([Run and Build](./docs/commands/run_and_build.md)).
@@ -29,7 +30,7 @@ Read the full rationale in [Design Philosophy](./docs/concepts/philosophy.md).
 
 Each link below opens the corresponding concept guide and runnable examples:
 
-[`{ ... }` Scope Lifetimes](./docs/concepts/memory_model.md#lexical-blocks-as-lifetime-boundaries)
+[Memory Reclamation & Cycles](./docs/concepts/memory_model.md#container-overwrites-evictions-and-strong-cycles)
 [`Weak<T>`](./docs/concepts/memory_model.md#non-owning-generational-weakt)
 [`readN` Zero-Copy Views](./docs/concepts/memory_model.md#zero-copy-views-with-readn)
 [`out` / `with` Cleanup](./docs/concepts/memory_model.md#guaranteed-cleanup-out-with-and-immutability-frozent)
@@ -52,19 +53,13 @@ Each link below opens the corresponding concept guide and runnable examples:
 
 ## A Quick Look
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/code_preview_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/code_preview_light.svg">
-  <img alt="up code example" src="./docs/assets/code_preview_light.svg">
-</picture>
+![up code example](./docs/assets/code_preview_dark.svg#gh-dark-mode-only)
+![up code example](./docs/assets/code_preview_light.svg#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/output_preview_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/output_preview_light.svg">
-  <img alt="up output example" src="./docs/assets/output_preview_light.svg">
-</picture>
+![up output example](./docs/assets/output_preview_dark.svg#gh-dark-mode-only)
+![up output example](./docs/assets/output_preview_light.svg#gh-light-mode-only)
 
-Every `{ ... }` block defines a deterministic lifetime boundary. When the inner block exits, temporary heap values created inside it are freed immediately, while parallel `up` calls run on the M:N work-helping pool and join cleanly via `down`.
+Temporary heap values created inside the block are reclaimed on exit, while parallel `up` calls run on the M:N work-helping pool and join via `down`.
 
 ## Quick Start
 
@@ -110,11 +105,8 @@ Run a file, build a native binary, run tests in parallel, lint code, or start th
 
 ## Type System Overview
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/data_structure_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/data_structure_light.svg">
-  <img alt="up type system overview" src="./docs/assets/data_structure_light.svg">
-</picture>
+![up type system overview](./docs/assets/data_structure_dark.svg#gh-dark-mode-only)
+![up type system overview](./docs/assets/data_structure_light.svg#gh-light-mode-only)
 
 ## Benchmarks
 
@@ -127,29 +119,17 @@ Toolchains compared: **up** (self-hosted `src_up/` LLVM 18 `-O3` / `-O2`), **C**
 - **Multi-Module Compile Time:** Cold builds of 10, 25, and 50 interconnected modules using classes/structs, maps, lists, strings, and cross-module calls.
 - **Lightweight Thread Scaling:** Spawning and joining 1,000, 2,000, 4,000, 8,000, and 16,000 concurrent tasks (`up` M:N `upflow`, `Go` goroutines, `C#` `Task.Run`, `Kotlin` JDK 21 virtual threads, `Rust` `std::thread`, `C++` `std::thread`, `Python` `threading.Thread`).
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_time_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_time_light.svg">
-  <img alt="Execution Time" src="./docs/assets/bench_time_light.svg">
-</picture>
+![Execution Time](./docs/assets/bench_time_dark.svg#gh-dark-mode-only)
+![Execution Time](./docs/assets/bench_time_light.svg#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_memory_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_memory_light.svg">
-  <img alt="Peak Memory" src="./docs/assets/bench_memory_light.svg">
-</picture>
+![Peak Memory](./docs/assets/bench_memory_dark.svg#gh-dark-mode-only)
+![Peak Memory](./docs/assets/bench_memory_light.svg#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_compile_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_compile_light.svg">
-  <img alt="Multi-Module Compile Time" src="./docs/assets/bench_compile_light.svg">
-</picture>
+![Multi-Module Compile Time](./docs/assets/bench_compile_dark.svg#gh-dark-mode-only)
+![Multi-Module Compile Time](./docs/assets/bench_compile_light.svg#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_threads_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_threads_light.svg">
-  <img alt="Lightweight Thread Scaling" src="./docs/assets/bench_threads_light.svg">
-</picture>
+![Lightweight Thread Scaling](./docs/assets/bench_threads_dark.svg#gh-dark-mode-only)
+![Lightweight Thread Scaling](./docs/assets/bench_threads_light.svg#gh-light-mode-only)
 
 ## Contributing and License
 

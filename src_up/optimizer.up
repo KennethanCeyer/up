@@ -6,37 +6,37 @@ import Parser from parser
 
 class Optimizer {
     p: Parser
-    fn_needs_scope: Map<str, int>
-    direct_escape: Map<str, int>
-    cls_names: Map<str, int>
+    fnNeedsScope: Map<str, int>
+    directEscape: Map<str, int>
+    clsNames: Map<str, int>
 
     func init(p: Parser) {
         this.p = p
-        this.fn_needs_scope = Map<str, int>()
-        this.direct_escape = Map<str, int>()
-        this.cls_names = Map<str, int>()
+        this.fnNeedsScope = Map<str, int>()
+        this.directEscape = Map<str, int>()
+        this.clsNames = Map<str, int>()
     }
 
-    func expr_allocates(id: int) -> bool {
+    func exprAllocates(id: int) -> bool {
         if id < 0 { return false }
         n = this.p.nodes[id]
         if n.kind == NodeKind.UpFlow || n.kind == NodeKind.NewGen || n.kind == NodeKind.ListLit || n.kind == NodeKind.MapLit || n.kind == NodeKind.FreezeExpr {
             return true
         }
-        if n.kind == NodeKind.Unary { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.Unary { return this.exprAllocates(n.a) }
         if n.kind == NodeKind.Binary {
             if n.i1 == TokKind.Plus {
                 # String concat can allocate; conservative if either side allocates or is string literal
                 if this.p.nodes[n.a].kind == NodeKind.StrLit || this.p.nodes[n.b].kind == NodeKind.StrLit { return true }
             }
-            return this.expr_allocates(n.a) || this.expr_allocates(n.b)
+            return this.exprAllocates(n.a) || this.exprAllocates(n.b)
         }
         if n.kind == NodeKind.Call {
-            if this.cls_names.has(n.s1) { return true }
+            if this.clsNames.has(n.s1) { return true }
             if n.s1 == "str" || n.s1 == "StrBuf" || n.s1 == "list_fill" || n.s1 == "Error" { return true }
-            if this.fn_needs_scope.has(n.s1) && this.fn_needs_scope[n.s1] == 1 { return true }
+            if this.fnNeedsScope.has(n.s1) && this.fnNeedsScope[n.s1] == 1 { return true }
             for i in range(len(n.kids)) {
-                if this.expr_allocates(n.kids[i]) { return true }
+                if this.exprAllocates(n.kids[i]) { return true }
             }
             return false
         }
@@ -44,19 +44,19 @@ class Optimizer {
             if n.s1 == "slice" || n.s1 == "str" || n.s1 == "to_str" || n.s1 == "to_float" || n.s1 == "to_bytes" || n.s1 == "to" || n.s1 == "to_array" || n.s1 == "read_all" || n.s1 == "args" || n.s1 == "sha256" || n.s1 == "split" || n.s1 == "trim" {
                 return true
             }
-            if this.expr_allocates(n.a) { return true }
+            if this.exprAllocates(n.a) { return true }
             for i in range(len(n.kids)) {
-                if this.expr_allocates(n.kids[i]) { return true }
+                if this.exprAllocates(n.kids[i]) { return true }
             }
             return false
         }
-        if n.kind == NodeKind.Field { return this.expr_allocates(n.a) }
-        if n.kind == NodeKind.Index { return this.expr_allocates(n.a) || this.expr_allocates(n.b) }
-        if n.kind == NodeKind.DownFlow { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.Field { return this.exprAllocates(n.a) }
+        if n.kind == NodeKind.Index { return this.exprAllocates(n.a) || this.exprAllocates(n.b) }
+        if n.kind == NodeKind.DownFlow { return this.exprAllocates(n.a) }
         return false
     }
 
-    func block_ends_return(bid: int) -> bool {
+    func blockEndsReturn(bid: int) -> bool {
         if bid < 0 { return false }
         b = this.p.nodes[bid]
         if b.kind != NodeKind.Block || len(b.kids) == 0 { return false }
@@ -64,43 +64,43 @@ class Optimizer {
         return last.kind == NodeKind.ReturnStmt
     }
 
-    func stmt_needs_scope(id: int, skip_ret_branches: bool) -> bool {
+    func stmtNeedsScope(id: int, skipRetBranches: bool) -> bool {
         if id < 0 { return false }
         n = this.p.nodes[id]
         if n.kind == NodeKind.Block {
             for i in range(len(n.kids)) {
-                if this.stmt_needs_scope(n.kids[i], skip_ret_branches) { return true }
+                if this.stmtNeedsScope(n.kids[i], skipRetBranches) { return true }
             }
             return false
         }
-        if n.kind == NodeKind.VarAssign { return this.expr_allocates(n.a) }
-        if n.kind == NodeKind.FieldAssign { return this.expr_allocates(n.a) || this.expr_allocates(n.b) }
-        if n.kind == NodeKind.IndexAssign { return this.expr_allocates(n.a) || this.expr_allocates(n.b) || this.expr_allocates(n.c) }
+        if n.kind == NodeKind.VarAssign { return this.exprAllocates(n.a) }
+        if n.kind == NodeKind.FieldAssign { return this.exprAllocates(n.a) || this.exprAllocates(n.b) }
+        if n.kind == NodeKind.IndexAssign { return this.exprAllocates(n.a) || this.exprAllocates(n.b) || this.exprAllocates(n.c) }
         if n.kind == NodeKind.IfStmt {
-            if this.expr_allocates(n.a) { return true }
-            if !(skip_ret_branches && this.block_ends_return(n.b)) {
-                if this.stmt_needs_scope(n.b, skip_ret_branches) { return true }
+            if this.exprAllocates(n.a) { return true }
+            if !(skipRetBranches && this.blockEndsReturn(n.b)) {
+                if this.stmtNeedsScope(n.b, skipRetBranches) { return true }
             }
-            if n.c >= 0 && !(skip_ret_branches && this.block_ends_return(n.c)) {
-                if this.stmt_needs_scope(n.c, skip_ret_branches) { return true }
+            if n.c >= 0 && !(skipRetBranches && this.blockEndsReturn(n.c)) {
+                if this.stmtNeedsScope(n.c, skipRetBranches) { return true }
             }
             return false
         }
-        if n.kind == NodeKind.WhileStmt { return this.expr_allocates(n.a) || this.stmt_needs_scope(n.b, skip_ret_branches) }
+        if n.kind == NodeKind.WhileStmt { return this.exprAllocates(n.a) || this.stmtNeedsScope(n.b, skipRetBranches) }
         if n.kind == NodeKind.ForStmt {
             if n.i1 == 1 { return true }
-            return this.expr_allocates(n.a) || this.expr_allocates(n.b) || this.stmt_needs_scope(n.c, skip_ret_branches)
+            return this.exprAllocates(n.a) || this.exprAllocates(n.b) || this.stmtNeedsScope(n.c, skipRetBranches)
         }
-        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ExprStmt || n.kind == NodeKind.DropStmt { return this.expr_allocates(n.a) }
-        if n.kind == NodeKind.AssertStmt { return this.expr_allocates(n.a) || this.expr_allocates(n.b) }
+        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ExprStmt || n.kind == NodeKind.DropStmt { return this.exprAllocates(n.a) }
+        if n.kind == NodeKind.AssertStmt { return this.exprAllocates(n.a) || this.exprAllocates(n.b) }
         if n.kind == NodeKind.TryCatch || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.OutStmt || n.kind == NodeKind.WithStmt { return true }
-        if n.kind == NodeKind.MultiAssign { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.MultiAssign { return this.exprAllocates(n.a) }
         if n.kind == NodeKind.MatchStmt {
-            if this.expr_allocates(n.a) { return true }
+            if this.exprAllocates(n.a) { return true }
             for i in range(len(n.kids)) {
                 arm = this.p.nodes[n.kids[i]]
-                if !(skip_ret_branches && this.block_ends_return(arm.a)) {
-                    if this.stmt_needs_scope(arm.a, skip_ret_branches) { return true }
+                if !(skipRetBranches && this.blockEndsReturn(arm.a)) {
+                    if this.stmtNeedsScope(arm.a, skipRetBranches) { return true }
                 }
             }
             return false
@@ -108,79 +108,79 @@ class Optimizer {
         return false
     }
 
-    func expr_forbids_direct(id: int) -> bool {
+    func exprForbidsDirect(id: int) -> bool {
         if id < 0 { return false }
         n = this.p.nodes[id]
         if n.kind == NodeKind.UpFlow || n.kind == NodeKind.DownFlow { return true }
-        if n.kind == NodeKind.Unary { return this.expr_forbids_direct(n.a) }
-        if n.kind == NodeKind.Binary { return this.expr_forbids_direct(n.a) || this.expr_forbids_direct(n.b) }
-        if n.kind == NodeKind.Field { return this.expr_forbids_direct(n.a) }
-        if n.kind == NodeKind.Index { return this.expr_forbids_direct(n.a) || this.expr_forbids_direct(n.b) }
+        if n.kind == NodeKind.Unary { return this.exprForbidsDirect(n.a) }
+        if n.kind == NodeKind.Binary { return this.exprForbidsDirect(n.a) || this.exprForbidsDirect(n.b) }
+        if n.kind == NodeKind.Field { return this.exprForbidsDirect(n.a) }
+        if n.kind == NodeKind.Index { return this.exprForbidsDirect(n.a) || this.exprForbidsDirect(n.b) }
         if n.kind == NodeKind.Call || n.kind == NodeKind.MethodCall {
-            if n.kind == NodeKind.MethodCall && this.expr_forbids_direct(n.a) { return true }
+            if n.kind == NodeKind.MethodCall && this.exprForbidsDirect(n.a) { return true }
             for i in range(len(n.kids)) {
-                if this.expr_forbids_direct(n.kids[i]) { return true }
+                if this.exprForbidsDirect(n.kids[i]) { return true }
             }
             return false
         }
         return false
     }
 
-    func block_is_direct_escape(bid: int) -> bool {
+    func blockIsDirectEscape(bid: int) -> bool {
         if bid < 0 { return true }
         b = this.p.nodes[bid]
         if b.kind == NodeKind.Block {
             for i in range(len(b.kids)) {
-                if !this.block_is_direct_escape(b.kids[i]) { return false }
+                if !this.blockIsDirectEscape(b.kids[i]) { return false }
             }
             return true
         }
         if b.kind == NodeKind.ReturnStmt {
-            return !this.expr_forbids_direct(b.a)
+            return !this.exprForbidsDirect(b.a)
         }
         if b.kind == NodeKind.IfStmt {
-            if this.expr_forbids_direct(b.a) { return false }
-            if !this.block_is_direct_escape(b.b) { return false }
-            if b.c >= 0 && !this.block_is_direct_escape(b.c) { return false }
+            if this.exprForbidsDirect(b.a) { return false }
+            if !this.blockIsDirectEscape(b.b) { return false }
+            if b.c >= 0 && !this.blockIsDirectEscape(b.c) { return false }
             return true
         }
         return false
     }
 
-    func is_ret_heap_handle(t: str) -> bool {
+    func isRetHeapHandle(t: str) -> bool {
         if t == "" || t == "nil" || t == "int" || t == "float" || t == "bool" || t == "str" { return false }
-        if t.starts_with("list<") || t.starts_with("array[") || t.starts_with("Map<") { return true }
+        if t.startsWith("list<") || t.startsWith("array[") || t.startsWith("Map<") { return true }
         bt = t
-        if bt.ends_with("?") { bt = bt.slice(0, len(bt) - 1) }
-        return this.cls_names.has(bt)
+        if bt.endsWith("?") { bt = bt.slice(0, len(bt) - 1) }
+        return this.clsNames.has(bt)
     }
 
     func analyze() {
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
-            this.cls_names[cn.s1] = 1
+            this.clsNames[cn.s1] = 1
         }
         # Monotonic fixed-point for funcNeedsScope (handles recursion like checkTree cleanly)
         changed = true
-        pass_n = 0
-        while changed && pass_n < 16 {
+        passN = 0
+        while changed && passN < 16 {
             changed = false
-            pass_n += 1
+            passN += 1
             for i in range(len(this.p.funcs)) {
                 fn = this.p.nodes[this.p.funcs[i]]
                 prev = 0
-                if this.fn_needs_scope.has(fn.s1) { prev = this.fn_needs_scope[fn.s1] }
-                if prev == 0 && fn.a >= 0 && this.stmt_needs_scope(fn.a, false) {
-                    this.fn_needs_scope[fn.s1] = 1
+                if this.fnNeedsScope.has(fn.s1) { prev = this.fnNeedsScope[fn.s1] }
+                if prev == 0 && fn.a >= 0 && this.stmtNeedsScope(fn.a, false) {
+                    this.fnNeedsScope[fn.s1] = 1
                     changed = true
                 }
             }
             for i in range(len(this.p.tests)) {
                 tn = this.p.nodes[this.p.tests[i]]
                 prev = 0
-                if this.fn_needs_scope.has(tn.s1) { prev = this.fn_needs_scope[tn.s1] }
-                if prev == 0 && tn.a >= 0 && this.stmt_needs_scope(tn.a, false) {
-                    this.fn_needs_scope[tn.s1] = 1
+                if this.fnNeedsScope.has(tn.s1) { prev = this.fnNeedsScope[tn.s1] }
+                if prev == 0 && tn.a >= 0 && this.stmtNeedsScope(tn.a, false) {
+                    this.fnNeedsScope[tn.s1] = 1
                     changed = true
                 }
             }
@@ -189,9 +189,9 @@ class Optimizer {
                 for m in range(len(cn.kids)) {
                     mn = this.p.nodes[cn.kids[m]]
                     prev = 0
-                    if this.fn_needs_scope.has(mn.s1) { prev = this.fn_needs_scope[mn.s1] }
-                    if prev == 0 && mn.a >= 0 && this.stmt_needs_scope(mn.a, false) {
-                        this.fn_needs_scope[mn.s1] = 1
+                    if this.fnNeedsScope.has(mn.s1) { prev = this.fnNeedsScope[mn.s1] }
+                    if prev == 0 && mn.a >= 0 && this.stmtNeedsScope(mn.a, false) {
+                        this.fnNeedsScope[mn.s1] = 1
                         changed = true
                     }
                 }
@@ -201,31 +201,31 @@ class Optimizer {
         # directly into the caller's scope (e.g. recursive constructors like makeTree).
         for i in range(len(this.p.funcs)) {
             fn = this.p.nodes[this.p.funcs[i]]
-            if this.is_ret_heap_handle(fn.s2) && fn.a >= 0 && this.block_is_direct_escape(fn.a) {
-                this.direct_escape[fn.s1] = 1
+            if this.isRetHeapHandle(fn.s2) && fn.a >= 0 && this.blockIsDirectEscape(fn.a) {
+                this.directEscape[fn.s1] = 1
             }
         }
     }
 
-    func is_direct_escape(fname: str) -> bool {
-        if this.direct_escape.has(fname) {
-            return this.direct_escape[fname] == 1
+    func isDirectEscape(fname: str) -> bool {
+        if this.directEscape.has(fname) {
+            return this.directEscape[fname] == 1
         }
         return false
     }
 
-    func needs_func_scope(fname: str) -> bool {
-        if this.is_direct_escape(fname) { return false }
-        if this.fn_needs_scope.has(fname) {
-            return this.fn_needs_scope[fname] == 1
+    func needsFuncScope(fname: str) -> bool {
+        if this.isDirectEscape(fname) { return false }
+        if this.fnNeedsScope.has(fname) {
+            return this.fnNeedsScope[fname] == 1
         }
         return false
     }
 
-    func needs_block_scope(bid: int) -> bool {
+    func needsBlockScope(bid: int) -> bool {
         if bid < 0 { return false }
         b = this.p.nodes[bid]
         if b.i1 == 1 { return true }
-        return this.stmt_needs_scope(bid, true)
+        return this.stmtNeedsScope(bid, true)
     }
 }
