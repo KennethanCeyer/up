@@ -768,6 +768,20 @@ func (g *LLVMGenerator) emitDeinitChainIfNeeded(cls *types.ClassInfo) string {
 	return "@" + sym
 }
 
+func isZeroLiteralExpr(e ast.Expr) bool {
+	switch v := e.(type) {
+	case *ast.NilLit:
+		return true
+	case *ast.IntLit:
+		return v.Value == 0
+	case *ast.FloatLit:
+		return v.Value == 0.0
+	case *ast.BoolLit:
+		return !v.Value
+	}
+	return false
+}
+
 func (g *LLVMGenerator) emitConstructorBody(cls *types.ClassInfo, fnName string, params []string, paramTypes []*types.Type, initFn *types.CheckedFunc, deinitRef string) {
 	typeNameGlobal := g.internString(cls.Name)
 	visitRef := "null"
@@ -789,12 +803,23 @@ func (g *LLVMGenerator) emitConstructorBody(cls *types.ClassInfo, fnName string,
 	g.emit("%s = call i64 @up_alloc(i32 %s, i32 %d, ptr %s, i64 %s, ptr %s, ptr %s, i32 %d, i32 %d)",
 		handleReg, callerScope, cls.TypeID, typeNameGlobal, szVal, deinitRef, visitRef, cls.Decl.Pos.Line, cls.Decl.Pos.Col)
 
-	payloadPtr := g.nextTmp()
-	g.emit("%s = call ptr @up_deref(i64 %s, i32 %d, i32 %d, i32 %d)",
-		payloadPtr, handleReg, cls.TypeID, cls.Decl.Pos.Line, cls.Decl.Pos.Col)
+	hasNonZeroDefault := false
+	for _, f := range cls.Fields {
+		if f.Default != nil && !isZeroLiteralExpr(f.Default) {
+			hasNonZeroDefault = true
+			break
+		}
+	}
+	needsPayload := hasNonZeroDefault || (initFn == nil && len(params) == len(cls.Fields) && len(params) > 0)
+	var payloadPtr string
+	if needsPayload {
+		payloadPtr = g.nextTmp()
+		g.emit("%s = call ptr @up_deref(i64 %s, i32 %d, i32 %d, i32 %d)",
+			payloadPtr, handleReg, cls.TypeID, cls.Decl.Pos.Line, cls.Decl.Pos.Col)
+	}
 
 	for _, f := range cls.Fields {
-		if f.Default != nil {
+		if f.Default != nil && !isZeroLiteralExpr(f.Default) {
 			valReg := g.emitExpr(f.Default)
 			g.storeField(cls, payloadPtr, f, valReg, callerScope)
 		}
@@ -838,6 +863,59 @@ func (g *LLVMGenerator) storeField(cls *types.ClassInfo, payloadPtr string, f *t
 		g.emit("store i8 %s, ptr %s", b8, gep)
 	} else {
 		g.emit("store %s %s, ptr %s", llvmStorageType(f.Type), valReg, gep)
+	}
+}
+
+func blockEndsWithReturn(blk *ast.BlockStmt) bool {
+	if blk == nil || len(blk.Stmts) == 0 {
+		return false
+	}
+	_, ok := blk.Stmts[len(blk.Stmts)-1].(*ast.ReturnStmt)
+	return ok
+}
+
+// blockNeedsOwnScope reports whether a nested block or loop body needs its own
+// scope_enter/scope_exit frame. It ignores allocating branches that unconditionally
+// return (their own branch scope handles cleanup before exit without slowing hot loops).
+func (g *LLVMGenerator) blockNeedsOwnScope(blk *ast.BlockStmt) bool {
+	if blk == nil {
+		return false
+	}
+	for _, s := range blk.Stmts {
+		if g.stmtNeedsOwnScope(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *LLVMGenerator) stmtNeedsOwnScope(stmt ast.Stmt) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		return g.blockNeedsOwnScope(s)
+	case *ast.IfStmt:
+		if g.exprNeedsScope(s.Cond) {
+			return true
+		}
+		if !blockEndsWithReturn(s.Then) && g.blockNeedsOwnScope(s.Then) {
+			return true
+		}
+		if eb, ok := s.Else.(*ast.BlockStmt); ok {
+			if !blockEndsWithReturn(eb) && g.blockNeedsOwnScope(eb) {
+				return true
+			}
+			return false
+		}
+		return g.stmtNeedsOwnScope(s.Else)
+	case *ast.WhileStmt:
+		return g.exprNeedsScope(s.Cond) || g.blockNeedsOwnScope(s.Body)
+	case *ast.ForRangeStmt:
+		return g.exprNeedsScope(s.Start) || g.exprNeedsScope(s.End) || g.exprNeedsScope(s.Step) || g.blockNeedsOwnScope(s.Body)
+	default:
+		return g.stmtNeedsScope(stmt)
 	}
 }
 
@@ -1188,7 +1266,7 @@ func (g *LLVMGenerator) emitScopedBlock(blk *ast.BlockStmt) {
 	g.vscope = newVarScope(prevVScope)
 
 	directEscape := g.curFunc != nil && g.opt != nil && g.opt.DirectAllocFuncs[g.curFunc]
-	needsScope := blk.ExplicitScope || (!directEscape && g.blockNeedsScope(blk))
+	needsScope := blk.ExplicitScope || (!directEscape && g.blockNeedsOwnScope(blk))
 	scReg := ""
 	if needsScope {
 		scReg = g.nextTmp()
@@ -1571,7 +1649,7 @@ func (g *LLVMGenerator) emitAssign(s *ast.AssignStmt) {
 			lt := llvmType(vt)
 			g.emitEntry("%s = alloca %s", alloca, lt)
 			if vt.IsHeapHandle() {
-				if isAliasExpr(s.Value) {
+				if isAliasExpr(s.Value) && g.curScopeID != "" {
 					g.emit("call void @up_mark_shared(i64 %s)", valReg)
 				}
 				if g.curScopeID != "" {
@@ -1705,9 +1783,9 @@ func (g *LLVMGenerator) emitAssign(s *ast.AssignStmt) {
 					g.emit("call void @up_mark_shared(i64 %s)", newVal)
 				}
 				oldVal := g.nextTmp()
-				g.emit("%s = load i64, ptr %s", oldVal, gep)
+				g.emit("%s = load i64, ptr %s, !tbaa !16", oldVal, gep)
 				g.emit("call void @up_overwrite(i64 %s, i64 %s, i32 %s)", oldVal, newVal, objScope)
-				g.emit("store i64 %s, ptr %s", newVal, gep)
+				g.emit("store i64 %s, ptr %s, !tbaa !16", newVal, gep)
 			} else if fi.Type.Kind == types.KindString {
 				g.emit("call void @up_str_promote(ptr %s, i32 %s)", newVal, objScope)
 				g.emit("store ptr %s, ptr %s", newVal, gep)
@@ -1770,19 +1848,19 @@ func (g *LLVMGenerator) emitAssign(s *ast.AssignStmt) {
 				g.emit("%s = zext i1 %s to i8", b8, newVal)
 				g.emit("store i8 %s, ptr %s", b8, elemPtr)
 			} else {
-				g.emit("store %s %s, ptr %s, !tbaa !16", llvmStorageType(elemType), newVal, elemPtr)
+				g.emit("store %s %s, ptr %s, !tbaa !20", llvmStorageType(elemType), newVal, elemPtr)
 			}
 			return
 		}
 		st := llvmStorageType(elemType)
 		curVal := g.nextTmp()
-		g.emit("%s = load %s, ptr %s, !tbaa !16", curVal, st, elemPtr)
+		g.emit("%s = load %s, ptr %s, !tbaa !20", curVal, st, elemPtr)
 		rhsVal := g.emitExpr(s.Value)
 		resVal := g.emitCompoundOp(s.Pos, s.Op, elemType, curVal, rhsVal)
 		if elemType.Kind == types.KindString {
 			g.emit("call void @up_str_promote(ptr %s, i32 %s)", resVal, listScope)
 		}
-		g.emit("store %s %s, ptr %s, !tbaa !16", st, resVal, elemPtr)
+		g.emit("store %s %s, ptr %s, !tbaa !20", st, resVal, elemPtr)
 	}
 }
 
@@ -2060,7 +2138,7 @@ func (g *LLVMGenerator) emitWhile(s *ast.WhileStmt) {
 	prevScopeID := g.curScopeID
 	g.vscope = newVarScope(prevVScope)
 	iterScope := ""
-	if g.blockNeedsScope(s.Body) {
+	if g.blockNeedsOwnScope(s.Body) {
 		iterScope = g.nextTmp()
 		g.emit("%s = call i32 @up_scope_enter()", iterScope)
 		g.curScopeID = iterScope
@@ -2127,7 +2205,7 @@ func (g *LLVMGenerator) emitForRange(s *ast.ForRangeStmt) {
 	g.vscope = newVarScope(prevVScope)
 
 	iterScope := ""
-	if g.blockNeedsScope(s.Body) {
+	if g.blockNeedsOwnScope(s.Body) {
 		iterScope = g.nextTmp()
 		g.emit("%s = call i32 @up_scope_enter()", iterScope)
 		g.curScopeID = iterScope
@@ -2517,7 +2595,7 @@ func (g *LLVMGenerator) emitExpr(expr ast.Expr) string {
 			return res
 		}
 		res := g.nextTmp()
-		g.emit("%s = load %s, ptr %s, !tbaa !16", res, llvmStorageType(elem), ep)
+		g.emit("%s = load %s, ptr %s, !tbaa !20", res, llvmStorageType(elem), ep)
 		return res
 
 	case *ast.CallExpr:

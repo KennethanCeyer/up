@@ -29,8 +29,8 @@ Read the full rationale in [Design Philosophy](./docs/concepts/philosophy.md).
 
 Each syntax badge below links directly to its concept guide and runnable examples:
 
-[`{ ... }` Scope Lifetimes](./docs/concepts/memory_model.md#block-lifetimes-and-scope-ownership)
-[`out` / `with` Cleanup](./docs/concepts/memory_model.md#guaranteed-cleanup-with-out)
+[`{ ... }` Scope Lifetimes](./docs/concepts/memory_model.md#lexical-blocks-as-lifetime-boundaries)
+[`out` / `with` Cleanup](./docs/concepts/memory_model.md#guaranteed-cleanup-with-out-and-with)
 [`Frozen<T>`](./docs/concepts/memory_model.md#static-immutability-with-frozent)
 [`up` / `down` / `upflow<T>`](./docs/concepts/concurrency.md#parallel-execution-with-up-and-down)
 [`FlowPool` / `<...>` Pipe](./docs/concepts/concurrency.md#aggregating-flows-and-worker-pools)
