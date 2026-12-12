@@ -1,0 +1,1636 @@
+; === Additional POSIX / Linux OS declarations ===
+declare i64 @syscall(i64, ...)
+declare i32 @open(ptr, i32, ...)
+declare i64 @read(i32, ptr, i64)
+declare i64 @lseek(i32, i64, i32)
+declare i32 @close(i32)
+declare i32 @unlink(ptr)
+declare i64 @sendfile(i32, i32, ptr, i64)
+declare ptr @mmap(ptr, i64, i32, i32, i32, i64)
+declare i32 @munmap(ptr, i64)
+declare i32 @pthread_mutex_init(ptr, ptr)
+declare i32 @pthread_mutex_lock(ptr)
+declare i32 @pthread_mutex_unlock(ptr)
+declare i32 @pthread_mutex_trylock(ptr)
+declare i32 @pthread_mutex_destroy(ptr)
+declare i32 @pthread_cond_init(ptr, ptr)
+declare i32 @pthread_cond_wait(ptr, ptr)
+declare i32 @pthread_cond_signal(ptr)
+declare i32 @pthread_cond_broadcast(ptr)
+declare i32 @pthread_cond_destroy(ptr)
+declare i32 @usleep(i32)
+declare i32 @sched_yield()
+declare i64 @sysconf(i32)
+declare i32 @socket(i32, i32, i32)
+declare i32 @setsockopt(i32, i32, i32, ptr, i32)
+declare i32 @bind(i32, ptr, i32)
+declare i32 @listen(i32, i32)
+declare i32 @accept(i32, ptr, ptr)
+declare i32 @connect(i32, ptr, i32)
+declare i32 @getsockname(i32, ptr, ptr)
+declare i32 @inet_pton(i32, ptr, ptr)
+declare i16 @htons(i16)
+declare i16 @ntohs(i16)
+declare ptr @strstr(ptr, ptr)
+declare ptr @strchr(ptr, i32)
+declare i32 @atoi(ptr)
+
+; === Systems struct layouts ===
+%UpFdBox = type { i32 }
+; UpIoRing: { fd, sq_ring, sq_sz, cq_ring, cq_sz, sqes, sqes_sz, sq_tail_off, sq_mask_off, sq_array_off, cq_head_off, cq_tail_off, cq_mask_off, cq_cqes_off, pending, last_res, read_buf }
+%UpIoRing = type { i32, ptr, i64, ptr, i64, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i64, ptr }
+; UpSockAddrIn: { sin_family, sin_port, sin_addr, zero }
+%UpSockAddrIn = type { i16, i16, i32, i64 }
+; UpHttpReq: { fd, method, path, body, status, headers }
+%UpHttpReq = type { i32, ptr, ptr, ptr, i64, ptr }
+; UpHttpRes: { status, body }
+%UpHttpRes = type { i64, ptr }
+; UpChan: { mutex[64], not_empty[64], not_full[64], buf, cap, head, tail, count, closed }
+%UpChan = type { [64 x i8], [64 x i8], [64 x i8], ptr, i64, i64, i64, i64, i8 }
+; UpTypeMeta: { type_id, name, kind, size, field_count, field_names, field_types, method_count, method_names }
+%UpTypeMeta = type { i32, ptr, ptr, i64, i64, ptr, ptr, i64, ptr }
+
+@.sys_type_chan     = private unnamed_addr constant [5 x i8] c"Pipe\00", align 1
+@.sys_type_atomic   = private unnamed_addr constant [7 x i8] c"Atomic\00", align 1
+@.sys_type_lock     = private unnamed_addr constant [5 x i8] c"Lock\00", align 1
+@.sys_type_file     = private unnamed_addr constant [5 x i8] c"File\00", align 1
+@.sys_type_uring    = private unnamed_addr constant [7 x i8] c"IoRing\00", align 1
+@.sys_type_tcpl     = private unnamed_addr constant [12 x i8] c"TcpListener\00", align 1
+@.sys_type_tcps     = private unnamed_addr constant [10 x i8] c"TcpStream\00", align 1
+@.sys_type_httpsrv  = private unnamed_addr constant [11 x i8] c"HttpServer\00", align 1
+@.sys_type_httpreq  = private unnamed_addr constant [12 x i8] c"HttpRequest\00", align 1
+@.sys_type_httpres  = private unnamed_addr constant [13 x i8] c"HttpResponse\00", align 1
+
+@.sys_err_open      = private unnamed_addr constant [20 x i8] c"failed to open file\00", align 1
+@.sys_err_uring     = private unnamed_addr constant [22 x i8] c"io_uring_setup failed\00", align 1
+@.sys_err_sock      = private unnamed_addr constant [23 x i8] c"socket creation failed\00", align 1
+@.sys_err_bind      = private unnamed_addr constant [19 x i8] c"socket bind failed\00", align 1
+@.sys_err_conn      = private unnamed_addr constant [22 x i8] c"socket connect failed\00", align 1
+@.sys_err_accept    = private unnamed_addr constant [21 x i8] c"socket accept failed\00", align 1
+@.sys_err_simd_lane = private unnamed_addr constant [29 x i8] c"Simd lane index must be 0..3\00", align 1
+
+@.http_crlf2        = private unnamed_addr constant [5 x i8] c"\0D\0A\0D\0A\00", align 1
+@.http_fmt_get      = private unnamed_addr constant [49 x i8] c"GET %s HTTP/1.1\0D\0AHost: %s\0D\0AConnection: close\0D\0A\0D\0A\00", align 1
+@.http_fmt_post     = private unnamed_addr constant [74 x i8] c"POST %s HTTP/1.1\0D\0AHost: %s\0D\0AContent-Length: %lld\0D\0AConnection: close\0D\0A\0D\0A%s\00", align 1
+@.http_fmt_resp     = private unnamed_addr constant [64 x i8] c"HTTP/1.1 %lld OK\0D\0A%sContent-Length: %lld\0D\0AConnection: close\0D\0A\0D\0A\00", align 1
+@.http_fmt_hdr      = private unnamed_addr constant [11 x i8] c"%s%s: %s\0D\0A\00", align 1
+
+; =====================================================================
+; 1. Simd (<4 x double> hardware AVX/SSE vector operations)
+; =====================================================================
+define internal <4 x double> @up_simd_make(double %a, double %b, double %c, double %d) alwaysinline nounwind {
+entry:
+  %v0 = insertelement <4 x double> undef, double %a, i32 0
+  %v1 = insertelement <4 x double> %v0, double %b, i32 1
+  %v2 = insertelement <4 x double> %v1, double %c, i32 2
+  %v3 = insertelement <4 x double> %v2, double %d, i32 3
+  ret <4 x double> %v3
+}
+
+define internal <4 x double> @up_simd_splat(double %x) alwaysinline nounwind {
+entry:
+  %v0 = insertelement <4 x double> undef, double %x, i32 0
+  %v = shufflevector <4 x double> %v0, <4 x double> undef, <4 x i32> zeroinitializer
+  ret <4 x double> %v
+}
+
+define internal <4 x double> @up_simd_add(<4 x double> %a, <4 x double> %b) alwaysinline nounwind {
+entry:
+  %r = fadd <4 x double> %a, %b
+  ret <4 x double> %r
+}
+
+define internal <4 x double> @up_simd_sub(<4 x double> %a, <4 x double> %b) alwaysinline nounwind {
+entry:
+  %r = fsub <4 x double> %a, %b
+  ret <4 x double> %r
+}
+
+define internal <4 x double> @up_simd_mul(<4 x double> %a, <4 x double> %b) alwaysinline nounwind {
+entry:
+  %r = fmul <4 x double> %a, %b
+  ret <4 x double> %r
+}
+
+define internal <4 x double> @up_simd_div(<4 x double> %a, <4 x double> %b) alwaysinline nounwind {
+entry:
+  %r = fdiv <4 x double> %a, %b
+  ret <4 x double> %r
+}
+
+define internal <4 x double> @up_simd_scale(<4 x double> %a, double %s) alwaysinline nounwind {
+entry:
+  %sv = call <4 x double> @up_simd_splat(double %s)
+  %r = fmul <4 x double> %a, %sv
+  ret <4 x double> %r
+}
+
+define internal double @up_simd_sum(<4 x double> %v) alwaysinline nounwind {
+entry:
+  %e0 = extractelement <4 x double> %v, i32 0
+  %e1 = extractelement <4 x double> %v, i32 1
+  %e2 = extractelement <4 x double> %v, i32 2
+  %e3 = extractelement <4 x double> %v, i32 3
+  %s0 = fadd double %e0, %e1
+  %s1 = fadd double %e2, %e3
+  %r = fadd double %s0, %s1
+  ret double %r
+}
+
+define internal double @up_simd_dot(<4 x double> %a, <4 x double> %b) alwaysinline nounwind {
+entry:
+  %p = fmul <4 x double> %a, %b
+  %r = call double @up_simd_sum(<4 x double> %p)
+  ret double %r
+}
+
+define internal double @up_simd_lane(<4 x double> %v, i64 %idx) inlinehint {
+entry:
+  %oob = icmp uge i64 %idx, 4
+  br i1 %oob, label %err, label %ok
+err:
+  call void @up_fail(ptr @.sys_err_simd_lane, i32 0, i32 0)
+  unreachable
+ok:
+  %i32 = trunc i64 %idx to i32
+  %r = extractelement <4 x double> %v, i32 %i32
+  ret double %r
+}
+
+; =====================================================================
+; 2. Atomic (process-shared lock-free i64 using native LLVM atomicrmw/cmpxchg)
+; =====================================================================
+define internal ptr @up_atomic_new(i64 %init_val) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483638, ptr @.sys_type_atomic, i64 8, ptr null, ptr null, i32 0, i32 0)
+  %p = call ptr @up_deref(i64 %h, i32 2147483638, i32 0, i32 0)
+  store atomic i64 %init_val, ptr %p seq_cst, align 8
+  ret ptr %p
+}
+
+define internal i64 @up_atomic_load(ptr %p) alwaysinline nounwind {
+entry:
+  %v = load atomic i64, ptr %p seq_cst, align 8
+  ret i64 %v
+}
+
+define internal ptr @up_atomic_store(ptr %p, i64 %v) alwaysinline nounwind {
+entry:
+  store atomic i64 %v, ptr %p seq_cst, align 8
+  ret ptr %p
+}
+
+define internal ptr @up_atomic_add(ptr %p, i64 %delta) alwaysinline nounwind {
+entry:
+  %old = atomicrmw add ptr %p, i64 %delta seq_cst, align 8
+  ret ptr %p
+}
+
+define internal ptr @up_atomic_sub(ptr %p, i64 %delta) alwaysinline nounwind {
+entry:
+  %old = atomicrmw sub ptr %p, i64 %delta seq_cst, align 8
+  ret ptr %p
+}
+
+define internal i64 @up_atomic_swap(ptr %p, i64 %v) alwaysinline nounwind {
+entry:
+  %old = atomicrmw xchg ptr %p, i64 %v seq_cst, align 8
+  ret i64 %old
+}
+
+define internal i1 @up_atomic_cas(ptr %p, i64 %expected, i64 %desired) alwaysinline nounwind {
+entry:
+  %res = cmpxchg ptr %p, i64 %expected, i64 %desired seq_cst seq_cst, align 8
+  %ok = extractvalue { i64, i1 } %res, 1
+  ret i1 %ok
+}
+
+define internal i64 @up_atomic_inc(ptr %p) alwaysinline nounwind {
+entry:
+  %old = atomicrmw add ptr %p, i64 1 seq_cst, align 8
+  %nv = add i64 %old, 1
+  ret i64 %nv
+}
+
+define internal i64 @up_atomic_dec(ptr %p) alwaysinline nounwind {
+entry:
+  %old = atomicrmw sub ptr %p, i64 1 seq_cst, align 8
+  %nv = sub i64 %old, 1
+  ret i64 %nv
+}
+
+define internal ptr @up_atomic_and(ptr %p, i64 %mask) alwaysinline nounwind {
+entry:
+  %old = atomicrmw and ptr %p, i64 %mask seq_cst, align 8
+  ret ptr %p
+}
+
+define internal ptr @up_atomic_or(ptr %p, i64 %mask) alwaysinline nounwind {
+entry:
+  %old = atomicrmw or ptr %p, i64 %mask seq_cst, align 8
+  ret ptr %p
+}
+
+define internal ptr @up_atomic_xor(ptr %p, i64 %mask) alwaysinline nounwind {
+entry:
+  %old = atomicrmw xor ptr %p, i64 %mask seq_cst, align 8
+  ret ptr %p
+}
+
+define internal i64 @up_atomic_min(ptr %p, i64 %v) alwaysinline nounwind {
+entry:
+  %old = atomicrmw min ptr %p, i64 %v seq_cst, align 8
+  ret i64 %old
+}
+
+define internal i64 @up_atomic_max(ptr %p, i64 %v) alwaysinline nounwind {
+entry:
+  %old = atomicrmw max ptr %p, i64 %v seq_cst, align 8
+  ret i64 %old
+}
+
+; =====================================================================
+; 3. Lock (process-shared pthread_mutex_t, auto-destroyed on scope exit)
+; =====================================================================
+define internal void @up_lock_deinit(i64 %h) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483639, i32 0, i32 0)
+  %rc = call i32 @pthread_mutex_destroy(ptr %p)
+  ret void
+}
+
+define internal ptr @up_lock_new() {
+entry:
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483639, ptr @.sys_type_lock, i64 64, ptr @up_lock_deinit, ptr null, i32 0, i32 0)
+  %p = call ptr @up_deref(i64 %h, i32 2147483639, i32 0, i32 0)
+  %rc = call i32 @pthread_mutex_init(ptr %p, ptr null)
+  ret ptr %p
+}
+
+define internal ptr @up_lock_acquire(ptr %p) inlinehint {
+entry:
+  %rc = call i32 @pthread_mutex_lock(ptr %p)
+  ret ptr %p
+}
+
+define internal ptr @up_lock_release(ptr %p) inlinehint {
+entry:
+  %rc = call i32 @pthread_mutex_unlock(ptr %p)
+  ret ptr %p
+}
+
+define internal i1 @up_lock_try(ptr %p) inlinehint {
+entry:
+  %rc = call i32 @pthread_mutex_trylock(ptr %p)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
+}
+
+; =====================================================================
+; 4. File I/O + Kernel Zero-Copy sendfile(2)
+; =====================================================================
+define internal void @up_fd_deinit(i64 %h) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 0, i32 0, i32 0)
+  %fdp = getelementptr %UpFdBox, ptr %p, i32 0, i32 0
+  %fd = load i32, ptr %fdp
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %do_close, label %done
+do_close:
+  %rc = call i32 @close(i32 %fd)
+  store i32 -1, ptr %fdp
+  br label %done
+done:
+  ret void
+}
+
+define internal i64 @up_file_open(ptr %path, ptr %mode) {
+entry:
+  %c0 = load i8, ptr %mode
+  %p1 = getelementptr i8, ptr %mode, i64 1
+  %c1 = load i8, ptr %p1
+  %is_w = icmp eq i8 %c0, 119 ; 'w'
+  %is_a = icmp eq i8 %c0, 97  ; 'a'
+  %is_r = icmp eq i8 %c0, 114 ; 'r'
+  %c1_w = icmp eq i8 %c1, 119
+  %is_rw = and i1 %is_r, %c1_w
+  ; O_RDONLY=0, O_WRONLY|O_CREAT|O_TRUNC=577, O_RDWR|O_CREAT=66, O_WRONLY|O_CREAT|O_APPEND=1089
+  %f0 = select i1 %is_w, i32 577, i32 0
+  %f1 = select i1 %is_a, i32 1089, i32 %f0
+  %flags = select i1 %is_rw, i32 66, i32 %f1
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 %flags, i32 420)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.sys_err_open, i32 0, i32 0)
+  unreachable
+ok:
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483640, ptr @.sys_type_file, i64 4, ptr @up_fd_deinit, ptr null, i32 0, i32 0)
+  %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
+  %fdp = getelementptr %UpFdBox, ptr %pay, i32 0, i32 0
+  store i32 %fd, ptr %fdp
+  ret i64 %h
+}
+
+define internal i64 @up_file_fd(i64 %h) inlinehint {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
+  %fd = load i32, ptr %pay
+  %fd64 = sext i32 %fd to i64
+  ret i64 %fd64
+}
+
+define internal i64 @up_file_write(i64 %h, ptr %data) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
+  %fd = load i32, ptr %pay
+  %len = call i64 @up_str_len(ptr %data)
+  %w = call i64 @write(i32 %fd, ptr %data, i64 %len)
+  ret i64 %h
+}
+
+define internal ptr @up_file_read(i64 %h, i64 %max_bytes) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
+  %fd = load i32, ptr %pay
+  %buf = call ptr @up_str_alloc(i64 %max_bytes)
+  %n = call i64 @read(i32 %fd, ptr %buf, i64 %max_bytes)
+  %neg = icmp slt i64 %n, 0
+  %cnt = select i1 %neg, i64 0, i64 %n
+  %endp = getelementptr i8, ptr %buf, i64 %cnt
+  store i8 0, ptr %endp
+  ret ptr %buf
+}
+
+define internal i64 @up_file_seek(i64 %h, i64 %off) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
+  %fd = load i32, ptr %pay
+  %r = call i64 @lseek(i32 %fd, i64 %off, i32 0)
+  ret i64 %h
+}
+
+define internal i64 @up_file_size(i64 %h) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
+  %fd = load i32, ptr %pay
+  %cur = call i64 @lseek(i32 %fd, i64 0, i32 1)
+  %end = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %rst = call i64 @lseek(i32 %fd, i64 %cur, i32 0)
+  ret i64 %end
+}
+
+define internal i64 @up_file_copy_to(i64 %src_h, i64 %dst_h) {
+entry:
+  %sp = call ptr @up_deref(i64 %src_h, i32 2147483640, i32 0, i32 0)
+  %dp = call ptr @up_deref(i64 %dst_h, i32 2147483640, i32 0, i32 0)
+  %sfd = load i32, ptr %sp
+  %dfd = load i32, ptr %dp
+  %sz = call i64 @up_file_size(i64 %src_h)
+  %r0 = call i64 @lseek(i32 %sfd, i64 0, i32 0)
+  %sent = call i64 @sendfile(i32 %dfd, i32 %sfd, ptr null, i64 %sz)
+  ret i64 %sent
+}
+
+define internal ptr @up_file_read_all(ptr %path) {
+entry:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 0, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.sys_err_open, i32 0, i32 0)
+  unreachable
+ok:
+  %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %r0 = call i64 @lseek(i32 %fd, i64 0, i32 0)
+  %buf = call ptr @up_str_alloc(i64 %sz)
+  %n = call i64 @read(i32 %fd, ptr %buf, i64 %sz)
+  %neg = icmp slt i64 %n, 0
+  %cnt = select i1 %neg, i64 0, i64 %n
+  %endp = getelementptr i8, ptr %buf, i64 %cnt
+  store i8 0, ptr %endp
+  %c = call i32 @close(i32 %fd)
+  ret ptr %buf
+}
+
+define internal i64 @up_file_write_all(ptr %path, ptr %data) {
+entry:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 577, i32 420)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.sys_err_open, i32 0, i32 0)
+  unreachable
+ok:
+  %len = call i64 @up_str_len(ptr %data)
+  %w = call i64 @write(i32 %fd, ptr %data, i64 %len)
+  %c = call i32 @close(i32 %fd)
+  ret i64 %w
+}
+
+define internal i1 @up_file_remove(ptr %path) {
+entry:
+  %rc = call i32 @unlink(ptr %path)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
+}
+
+; =====================================================================
+; 5. IoRing (Real Linux kernel io_uring via syscalls 425/426 + mmap rings)
+; =====================================================================
+define internal void @up_uring_cleanup(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %p0 = getelementptr %UpIoRing, ptr %r, i32 0, i32 0
+  %fd = load i32, ptr %p0
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %do_close, label %done
+do_close:
+  %p1 = getelementptr %UpIoRing, ptr %r, i32 0, i32 1
+  %p2 = getelementptr %UpIoRing, ptr %r, i32 0, i32 2
+  %p3 = getelementptr %UpIoRing, ptr %r, i32 0, i32 3
+  %p4 = getelementptr %UpIoRing, ptr %r, i32 0, i32 4
+  %p5 = getelementptr %UpIoRing, ptr %r, i32 0, i32 5
+  %p6 = getelementptr %UpIoRing, ptr %r, i32 0, i32 6
+  %p16 = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
+  %sq = load ptr, ptr %p1
+  %sqsz = load i64, ptr %p2
+  %cq = load ptr, ptr %p3
+  %cqsz = load i64, ptr %p4
+  %sqes = load ptr, ptr %p5
+  %sqesz = load i64, ptr %p6
+  %rb = load ptr, ptr %p16
+  call void @free(ptr %rb)
+  store ptr null, ptr %p16
+  %u1 = call i32 @munmap(ptr %sqes, i64 %sqesz)
+  %u2 = call i32 @munmap(ptr %cq, i64 %cqsz)
+  %u3 = call i32 @munmap(ptr %sq, i64 %sqsz)
+  %c = call i32 @close(i32 %fd)
+  store i32 -1, ptr %p0
+  br label %done
+done:
+  ret void
+}
+
+define internal i64 @up_uring_new(i64 %entries) {
+entry:
+  %params = alloca [120 x i8], align 8
+  %z_loop_init = bitcast ptr %params to ptr
+  br label %zloop
+zloop:
+  %zi = phi i64 [ 0, %entry ], [ %zi_n, %zbody ]
+  %zd = icmp uge i64 %zi, 120
+  br i1 %zd, label %setup, label %zbody
+zbody:
+  %zp = getelementptr i8, ptr %params, i64 %zi
+  store i8 0, ptr %zp
+  %zi_n = add i64 %zi, 1
+  br label %zloop
+setup:
+  %fd64 = call i64 (i64, ...) @syscall(i64 425, i64 %entries, ptr %params)
+  %bad = icmp slt i64 %fd64, 0
+  br i1 %bad, label %err, label %map_rings
+err:
+  call void @up_fail(ptr @.sys_err_uring, i32 0, i32 0)
+  unreachable
+map_rings:
+  %fd = trunc i64 %fd64 to i32
+  ; Read offsets from io_uring_params (verified Linux x86_64 ABI)
+  %sq_ent = load i32, ptr %params
+  %cq_ent_p = getelementptr i8, ptr %params, i64 4
+  %cq_ent = load i32, ptr %cq_ent_p
+  %sq_tail_p = getelementptr i8, ptr %params, i64 44
+  %sq_tail_off = load i32, ptr %sq_tail_p
+  %sq_mask_p = getelementptr i8, ptr %params, i64 48
+  %sq_mask_off = load i32, ptr %sq_mask_p
+  %sq_arr_p = getelementptr i8, ptr %params, i64 64
+  %sq_arr_off = load i32, ptr %sq_arr_p
+  %cq_head_p = getelementptr i8, ptr %params, i64 80
+  %cq_head_off = load i32, ptr %cq_head_p
+  %cq_tail_p = getelementptr i8, ptr %params, i64 84
+  %cq_tail_off = load i32, ptr %cq_tail_p
+  %cq_mask_p = getelementptr i8, ptr %params, i64 88
+  %cq_mask_off = load i32, ptr %cq_mask_p
+  %cq_cqes_p = getelementptr i8, ptr %params, i64 100
+  %cq_cqes_off = load i32, ptr %cq_cqes_p
+
+  %sq_ent64 = zext i32 %sq_ent to i64
+  %cq_ent64 = zext i32 %cq_ent to i64
+  %sq_arr64 = zext i32 %sq_arr_off to i64
+  %cq_cqes64 = zext i32 %cq_cqes_off to i64
+  %sq_bytes = shl i64 %sq_ent64, 2
+  %sq_sz = add i64 %sq_arr64, %sq_bytes
+  %cq_bytes = shl i64 %cq_ent64, 4
+  %cq_sz = add i64 %cq_cqes64, %cq_bytes
+  %sqes_sz = shl i64 %sq_ent64, 6
+
+  %sq_ring = call ptr @mmap(ptr null, i64 %sq_sz, i32 3, i32 32769, i32 %fd, i64 0)
+  %cq_ring = call ptr @mmap(ptr null, i64 %cq_sz, i32 3, i32 32769, i32 %fd, i64 134217728)
+  %sqes = call ptr @mmap(ptr null, i64 %sqes_sz, i32 3, i32 32769, i32 %fd, i64 268435456)
+
+  %sc = call i32 @up_scope_current()
+  %rsz_p = getelementptr %UpIoRing, ptr null, i32 1
+  %rsz = ptrtoint ptr %rsz_p to i64
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483641, ptr @.sys_type_uring, i64 %rsz, ptr @up_uring_cleanup, ptr null, i32 0, i32 0)
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  store i32 %fd, ptr %r
+  %f1  = getelementptr %UpIoRing, ptr %r, i32 0, i32 1
+  %f2  = getelementptr %UpIoRing, ptr %r, i32 0, i32 2
+  %f3  = getelementptr %UpIoRing, ptr %r, i32 0, i32 3
+  %f4  = getelementptr %UpIoRing, ptr %r, i32 0, i32 4
+  %f5  = getelementptr %UpIoRing, ptr %r, i32 0, i32 5
+  %f6  = getelementptr %UpIoRing, ptr %r, i32 0, i32 6
+  %f7  = getelementptr %UpIoRing, ptr %r, i32 0, i32 7
+  %f8  = getelementptr %UpIoRing, ptr %r, i32 0, i32 8
+  %f9  = getelementptr %UpIoRing, ptr %r, i32 0, i32 9
+  %f10 = getelementptr %UpIoRing, ptr %r, i32 0, i32 10
+  %f11 = getelementptr %UpIoRing, ptr %r, i32 0, i32 11
+  %f12 = getelementptr %UpIoRing, ptr %r, i32 0, i32 12
+  %f13 = getelementptr %UpIoRing, ptr %r, i32 0, i32 13
+  %f14 = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
+  %f15 = getelementptr %UpIoRing, ptr %r, i32 0, i32 15
+  %f16 = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
+  store ptr %sq_ring, ptr %f1
+  store i64 %sq_sz, ptr %f2
+  store ptr %cq_ring, ptr %f3
+  store i64 %cq_sz, ptr %f4
+  store ptr %sqes, ptr %f5
+  store i64 %sqes_sz, ptr %f6
+  store i32 %sq_tail_off, ptr %f7
+  store i32 %sq_mask_off, ptr %f8
+  store i32 %sq_arr_off, ptr %f9
+  store i32 %cq_head_off, ptr %f10
+  store i32 %cq_tail_off, ptr %f11
+  store i32 %cq_mask_off, ptr %f12
+  store i32 %cq_cqes_off, ptr %f13
+  store i32 0, ptr %f14
+  store i64 0, ptr %f15
+  store ptr null, ptr %f16
+  ret i64 %h
+}
+
+define internal ptr @up_uring_next_sqe(ptr %r) {
+entry:
+  %sqp = getelementptr %UpIoRing, ptr %r, i32 0, i32 1
+  %sqesp = getelementptr %UpIoRing, ptr %r, i32 0, i32 5
+  %toffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 7
+  %moffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 8
+  %aoffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 9
+  %pendp = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
+  %sq = load ptr, ptr %sqp
+  %sqes = load ptr, ptr %sqesp
+  %toff = zext i32 0 to i64
+  %t32 = load i32, ptr %toffp
+  %m32 = load i32, ptr %moffp
+  %a32 = load i32, ptr %aoffp
+  %pend = load i32, ptr %pendp
+  %t64 = zext i32 %t32 to i64
+  %m64 = zext i32 %m32 to i64
+  %a64 = zext i32 %a32 to i64
+  %tail_ptr = getelementptr i8, ptr %sq, i64 %t64
+  %mask_ptr = getelementptr i8, ptr %sq, i64 %m64
+  %arr_ptr  = getelementptr i8, ptr %sq, i64 %a64
+  %cur_tail = load i32, ptr %tail_ptr
+  %mask = load i32, ptr %mask_ptr
+  %slot_tail = add i32 %cur_tail, %pend
+  %idx = and i32 %slot_tail, %mask
+  %idx64 = zext i32 %idx to i64
+  %arr_ep = getelementptr i32, ptr %arr_ptr, i64 %idx64
+  store i32 %idx, ptr %arr_ep
+  %pend2 = add i32 %pend, 1
+  store i32 %pend2, ptr %pendp
+  %sqe_off = shl i64 %idx64, 6
+  %sqe = getelementptr i8, ptr %sqes, i64 %sqe_off
+  br label %zloop
+zloop:
+  %zi = phi i64 [ 0, %entry ], [ %zi_n, %zbody ]
+  %zd = icmp uge i64 %zi, 64
+  br i1 %zd, label %done, label %zbody
+zbody:
+  %zp = getelementptr i8, ptr %sqe, i64 %zi
+  store i8 0, ptr %zp
+  %zi_n = add i64 %zi, 1
+  br label %zloop
+done:
+  ret ptr %sqe
+}
+
+define internal i64 @up_uring_prep_nop(i64 %h, i64 %udata) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %sqe = call ptr @up_uring_next_sqe(ptr %r)
+  store i8 0, ptr %sqe
+  %up = getelementptr i8, ptr %sqe, i64 32
+  store i64 %udata, ptr %up
+  ret i64 %h
+}
+
+define internal i64 @up_uring_prep_write(i64 %h, i64 %file_h, ptr %data, i64 %off) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %fp = call ptr @up_deref(i64 %file_h, i32 2147483640, i32 0, i32 0)
+  %fd = load i32, ptr %fp
+  %len64 = call i64 @up_str_len(ptr %data)
+  %len32 = trunc i64 %len64 to i32
+  %sqe = call ptr @up_uring_next_sqe(ptr %r)
+  store i8 23, ptr %sqe ; IORING_OP_WRITE = 23
+  %fdp = getelementptr i8, ptr %sqe, i64 4
+  store i32 %fd, ptr %fdp
+  %offp = getelementptr i8, ptr %sqe, i64 8
+  store i64 %off, ptr %offp
+  %addrp = getelementptr i8, ptr %sqe, i64 16
+  %addr64 = ptrtoint ptr %data to i64
+  store i64 %addr64, ptr %addrp
+  %lenp = getelementptr i8, ptr %sqe, i64 24
+  store i32 %len32, ptr %lenp
+  ret i64 %h
+}
+
+define internal i64 @up_uring_prep_read(i64 %h, i64 %file_h, i64 %max_bytes, i64 %off) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %fp = call ptr @up_deref(i64 %file_h, i32 2147483640, i32 0, i32 0)
+  %fd = load i32, ptr %fp
+  %rbp = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
+  %old_rb = load ptr, ptr %rbp
+  call void @free(ptr %old_rb)
+  %alloc_sz = add i64 %max_bytes, 1
+  %rb = call ptr @calloc(i64 1, i64 %alloc_sz)
+  store ptr %rb, ptr %rbp
+  %len32 = trunc i64 %max_bytes to i32
+  %sqe = call ptr @up_uring_next_sqe(ptr %r)
+  store i8 22, ptr %sqe ; IORING_OP_READ = 22
+  %fdp = getelementptr i8, ptr %sqe, i64 4
+  store i32 %fd, ptr %fdp
+  %offp = getelementptr i8, ptr %sqe, i64 8
+  store i64 %off, ptr %offp
+  %addrp = getelementptr i8, ptr %sqe, i64 16
+  %addr64 = ptrtoint ptr %rb to i64
+  store i64 %addr64, ptr %addrp
+  %lenp = getelementptr i8, ptr %sqe, i64 24
+  store i32 %len32, ptr %lenp
+  ret i64 %h
+}
+
+define internal i64 @up_uring_submit(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %fd = load i32, ptr %r
+  %sqp = getelementptr %UpIoRing, ptr %r, i32 0, i32 1
+  %toffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 7
+  %pendp = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
+  %sq = load ptr, ptr %sqp
+  %t32 = load i32, ptr %toffp
+  %pend = load i32, ptr %pendp
+  %t64 = zext i32 %t32 to i64
+  %tail_ptr = getelementptr i8, ptr %sq, i64 %t64
+  %cur_tail = load i32, ptr %tail_ptr
+  %new_tail = add i32 %cur_tail, %pend
+  store atomic i32 %new_tail, ptr %tail_ptr release, align 4
+  store i32 0, ptr %pendp
+  %fd64 = sext i32 %fd to i64
+  %p64 = zext i32 %pend to i64
+  %sub = call i64 (i64, ...) @syscall(i64 426, i64 %fd64, i64 %p64, i64 0, i64 0, ptr null, i64 0)
+  ret i64 %sub
+}
+
+define internal i64 @up_uring_wait(i64 %h, i64 %min_complete) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %fd = load i32, ptr %r
+  %fd64 = sext i32 %fd to i64
+  %ec = call i64 (i64, ...) @syscall(i64 426, i64 %fd64, i64 0, i64 %min_complete, i64 1, ptr null, i64 0)
+  %cqp = getelementptr %UpIoRing, ptr %r, i32 0, i32 3
+  %hoffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 10
+  %toffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 11
+  %moffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 12
+  %coffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 13
+  %resp  = getelementptr %UpIoRing, ptr %r, i32 0, i32 15
+  %cq = load ptr, ptr %cqp
+  %h64 = zext i32 0 to i64
+  %ho = load i32, ptr %hoffp
+  %to = load i32, ptr %toffp
+  %mo = load i32, ptr %moffp
+  %co = load i32, ptr %coffp
+  %ho64 = zext i32 %ho to i64
+  %to64 = zext i32 %to to i64
+  %mo64 = zext i32 %mo to i64
+  %co64 = zext i32 %co to i64
+  %head_ptr = getelementptr i8, ptr %cq, i64 %ho64
+  %tail_ptr = getelementptr i8, ptr %cq, i64 %to64
+  %mask_ptr = getelementptr i8, ptr %cq, i64 %mo64
+  %cqes_ptr = getelementptr i8, ptr %cq, i64 %co64
+  %head0 = load i32, ptr %head_ptr
+  %tail = load atomic i32, ptr %tail_ptr acquire, align 4
+  %mask = load i32, ptr %mask_ptr
+  br label %loop
+loop:
+  %head = phi i32 [ %head0, %entry ], [ %head_next, %body ]
+  %cnt = phi i64 [ 0, %entry ], [ %cnt_next, %body ]
+  %done = icmp eq i32 %head, %tail
+  br i1 %done, label %finish, label %body
+body:
+  %idx = and i32 %head, %mask
+  %idx64 = zext i32 %idx to i64
+  %cqe_off = shl i64 %idx64, 4
+  %cqe = getelementptr i8, ptr %cqes_ptr, i64 %cqe_off
+  %r32p = getelementptr i8, ptr %cqe, i64 8
+  %r32 = load i32, ptr %r32p
+  %r64 = sext i32 %r32 to i64
+  store i64 %r64, ptr %resp
+  %head_next = add i32 %head, 1
+  %cnt_next = add i64 %cnt, 1
+  br label %loop
+finish:
+  store atomic i32 %head, ptr %head_ptr release, align 4
+  ret i64 %cnt
+}
+
+define internal i64 @up_uring_last_res(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %resp = getelementptr %UpIoRing, ptr %r, i32 0, i32 15
+  %v = load i64, ptr %resp
+  ret i64 %v
+}
+
+define internal ptr @up_uring_read_str(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %resp = getelementptr %UpIoRing, ptr %r, i32 0, i32 15
+  %rbp = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
+  %n = load i64, ptr %resp
+  %rb = load ptr, ptr %rbp
+  %is0 = icmp eq ptr %rb, null
+  %neg = icmp sle i64 %n, 0
+  %empty = or i1 %is0, %neg
+  br i1 %empty, label %ret_empty, label %copy
+ret_empty:
+  ret ptr @.rt_str_empty
+copy:
+  %res = call ptr @up_str_alloc(i64 %n)
+  %m = call ptr @memcpy(ptr %res, ptr %rb, i64 %n)
+  %ep = getelementptr i8, ptr %res, i64 %n
+  store i8 0, ptr %ep
+  ret ptr %res
+}
+
+; =====================================================================
+; 6. Net (POSIX TCP Sockets + Zero-Copy send_file)
+; =====================================================================
+define internal i32 @up_raw_tcp_bind(ptr %host, i64 %port) {
+entry:
+  %fd = call i32 @socket(i32 2, i32 1, i32 0)
+  %sbad = icmp slt i32 %fd, 0
+  br i1 %sbad, label %err_s, label %opt
+err_s:
+  call void @up_fail(ptr @.sys_err_sock, i32 0, i32 0)
+  unreachable
+opt:
+  %one = alloca i32, align 4
+  store i32 1, ptr %one
+  %so = call i32 @setsockopt(i32 %fd, i32 1, i32 2, ptr %one, i32 4)
+  %sa = alloca %UpSockAddrIn, align 4
+  store %UpSockAddrIn zeroinitializer, ptr %sa
+  %fam_p = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 0
+  %prt_p = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 1
+  %adr_p = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 2
+  store i16 2, ptr %fam_p
+  %p16 = trunc i64 %port to i16
+  %np = call i16 @htons(i16 %p16)
+  store i16 %np, ptr %prt_p
+  %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %brc = call i32 @bind(i32 %fd, ptr %sa, i32 16)
+  %bbad = icmp slt i32 %brc, 0
+  br i1 %bbad, label %err_b, label %lst
+err_b:
+  %c = call i32 @close(i32 %fd)
+  call void @up_fail(ptr @.sys_err_bind, i32 0, i32 0)
+  unreachable
+lst:
+  %lrc = call i32 @listen(i32 %fd, i32 128)
+  ret i32 %fd
+}
+
+define internal i64 @up_raw_sock_port(i32 %fd) {
+entry:
+  %sa = alloca %UpSockAddrIn, align 4
+  store %UpSockAddrIn zeroinitializer, ptr %sa
+  %slen = alloca i32, align 4
+  store i32 16, ptr %slen
+  %rc = call i32 @getsockname(i32 %fd, ptr %sa, ptr %slen)
+  %prt_p = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 1
+  %np = load i16, ptr %prt_p
+  %hp = call i16 @ntohs(i16 %np)
+  %p64 = zext i16 %hp to i64
+  ret i64 %p64
+}
+
+define internal i32 @up_raw_tcp_connect(ptr %host, i64 %port) {
+entry:
+  %fd = call i32 @socket(i32 2, i32 1, i32 0)
+  %sbad = icmp slt i32 %fd, 0
+  br i1 %sbad, label %err_s, label %conn
+err_s:
+  call void @up_fail(ptr @.sys_err_sock, i32 0, i32 0)
+  unreachable
+conn:
+  %sa = alloca %UpSockAddrIn, align 4
+  store %UpSockAddrIn zeroinitializer, ptr %sa
+  %fam_p = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 0
+  %prt_p = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 1
+  %adr_p = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 2
+  store i16 2, ptr %fam_p
+  %p16 = trunc i64 %port to i16
+  %np = call i16 @htons(i16 %p16)
+  store i16 %np, ptr %prt_p
+  %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %crc = call i32 @connect(i32 %fd, ptr %sa, i32 16)
+  %cbad = icmp slt i32 %crc, 0
+  br i1 %cbad, label %err_c, label %ok
+err_c:
+  %c = call i32 @close(i32 %fd)
+  call void @up_fail(ptr @.sys_err_conn, i32 0, i32 0)
+  unreachable
+ok:
+  ret i32 %fd
+}
+
+define internal i64 @up_tcp_bind(ptr %host, i64 %port) {
+entry:
+  %fd = call i32 @up_raw_tcp_bind(ptr %host, i64 %port)
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483642, ptr @.sys_type_tcpl, i64 4, ptr @up_fd_deinit, ptr null, i32 0, i32 0)
+  %p = call ptr @up_deref(i64 %h, i32 2147483642, i32 0, i32 0)
+  store i32 %fd, ptr %p
+  ret i64 %h
+}
+
+define internal i64 @up_tcp_port(i64 %h) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483642, i32 0, i32 0)
+  %fd = load i32, ptr %p
+  %port = call i64 @up_raw_sock_port(i32 %fd)
+  ret i64 %port
+}
+
+define internal i64 @up_tcp_accept(i64 %h) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483642, i32 0, i32 0)
+  %lfd = load i32, ptr %p
+  %cfd = call i32 @accept(i32 %lfd, ptr null, ptr null)
+  %bad = icmp slt i32 %cfd, 0
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.sys_err_accept, i32 0, i32 0)
+  unreachable
+ok:
+  %sc = call i32 @up_scope_current()
+  %sh = call i64 @up_alloc(i32 %sc, i32 2147483643, ptr @.sys_type_tcps, i64 4, ptr @up_fd_deinit, ptr null, i32 0, i32 0)
+  %sp = call ptr @up_deref(i64 %sh, i32 2147483643, i32 0, i32 0)
+  store i32 %cfd, ptr %sp
+  ret i64 %sh
+}
+
+define internal i64 @up_tcp_connect(ptr %host, i64 %port) {
+entry:
+  %fd = call i32 @up_raw_tcp_connect(ptr %host, i64 %port)
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483643, ptr @.sys_type_tcps, i64 4, ptr @up_fd_deinit, ptr null, i32 0, i32 0)
+  %p = call ptr @up_deref(i64 %h, i32 2147483643, i32 0, i32 0)
+  store i32 %fd, ptr %p
+  ret i64 %h
+}
+
+define internal i64 @up_tcp_write(i64 %h, ptr %data) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483643, i32 0, i32 0)
+  %fd = load i32, ptr %p
+  %len = call i64 @up_str_len(ptr %data)
+  %w = call i64 @write(i32 %fd, ptr %data, i64 %len)
+  ret i64 %h
+}
+
+define internal ptr @up_tcp_read(i64 %h, i64 %max_bytes) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483643, i32 0, i32 0)
+  %fd = load i32, ptr %p
+  %buf = call ptr @up_str_alloc(i64 %max_bytes)
+  %n = call i64 @read(i32 %fd, ptr %buf, i64 %max_bytes)
+  %neg = icmp slt i64 %n, 0
+  %cnt = select i1 %neg, i64 0, i64 %n
+  %ep = getelementptr i8, ptr %buf, i64 %cnt
+  store i8 0, ptr %ep
+  ret ptr %buf
+}
+
+define internal i64 @up_tcp_send_file(i64 %sock_h, i64 %file_h) {
+entry:
+  %sp = call ptr @up_deref(i64 %sock_h, i32 2147483643, i32 0, i32 0)
+  %fp = call ptr @up_deref(i64 %file_h, i32 2147483640, i32 0, i32 0)
+  %sfd = load i32, ptr %sp
+  %ffd = load i32, ptr %fp
+  %sz = call i64 @up_file_size(i64 %file_h)
+  %r0 = call i64 @lseek(i32 %ffd, i64 0, i32 0)
+  %sent = call i64 @sendfile(i32 %sfd, i32 %ffd, ptr null, i64 %sz)
+  ret i64 %sent
+}
+
+define internal i64 @up_tcp_fd(i64 %h) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483643, i32 0, i32 0)
+  %fd = load i32, ptr %p
+  %fd64 = sext i32 %fd to i64
+  ret i64 %fd64
+}
+
+; =====================================================================
+; 7. HTTP/1.1 Server & Client (chainable builder + zero-copy send_file)
+; =====================================================================
+define internal void @up_http_req_deinit(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %fdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 0
+  %mp  = getelementptr %UpHttpReq, ptr %r, i32 0, i32 1
+  %pp  = getelementptr %UpHttpReq, ptr %r, i32 0, i32 2
+  %bp  = getelementptr %UpHttpReq, ptr %r, i32 0, i32 3
+  %hp  = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
+  %fd = load i32, ptr %fdp
+  %m = load ptr, ptr %mp
+  %p = load ptr, ptr %pp
+  %b = load ptr, ptr %bp
+  %hd = load ptr, ptr %hp
+  call void @free(ptr %m)
+  call void @free(ptr %p)
+  call void @free(ptr %b)
+  call void @free(ptr %hd)
+  %open = icmp sge i32 %fd, 0
+  br i1 %open, label %cl, label %done
+cl:
+  %rc = call i32 @close(i32 %fd)
+  store i32 -1, ptr %fdp
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_http_res_deinit(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483645, i32 0, i32 0)
+  %bp = getelementptr %UpHttpRes, ptr %r, i32 0, i32 1
+  %b = load ptr, ptr %bp
+  call void @free(ptr %b)
+  ret void
+}
+
+define internal ptr @up_dup_slice(ptr %src, i64 %len) {
+entry:
+  %sz = add i64 %len, 1
+  %p = call ptr @malloc(i64 %sz)
+  %m = call ptr @memcpy(ptr %p, ptr %src, i64 %len)
+  %ep = getelementptr i8, ptr %p, i64 %len
+  store i8 0, ptr %ep
+  ret ptr %p
+}
+
+define internal i64 @up_http_bind(ptr %host, i64 %port) {
+entry:
+  %fd = call i32 @up_raw_tcp_bind(ptr %host, i64 %port)
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483646, ptr @.sys_type_httpsrv, i64 4, ptr @up_fd_deinit, ptr null, i32 0, i32 0)
+  %p = call ptr @up_deref(i64 %h, i32 2147483646, i32 0, i32 0)
+  store i32 %fd, ptr %p
+  ret i64 %h
+}
+
+define internal i64 @up_http_port(i64 %h) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483646, i32 0, i32 0)
+  %fd = load i32, ptr %p
+  %port = call i64 @up_raw_sock_port(i32 %fd)
+  ret i64 %port
+}
+
+define internal i64 @up_http_accept(i64 %srv_h) {
+entry:
+  %p = call ptr @up_deref(i64 %srv_h, i32 2147483646, i32 0, i32 0)
+  %lfd = load i32, ptr %p
+  %cfd = call i32 @accept(i32 %lfd, ptr null, ptr null)
+  %bad = icmp slt i32 %cfd, 0
+  br i1 %bad, label %err, label %parse
+err:
+  call void @up_fail(ptr @.sys_err_accept, i32 0, i32 0)
+  unreachable
+parse:
+  %raw = call ptr @calloc(i64 1, i64 16385)
+  %n = call i64 @read(i32 %cfd, ptr %raw, i64 16384)
+  ; Parse METHOD SP PATH SP ...
+  %sp1 = call ptr @strchr(ptr %raw, i32 32)
+  %has_sp1 = icmp ne ptr %sp1, null
+  br i1 %has_sp1, label %got_m, label %def_m
+got_m:
+  %r_i = ptrtoint ptr %raw to i64
+  %s1_i = ptrtoint ptr %sp1 to i64
+  %mlen = sub i64 %s1_i, %r_i
+  %m_dup = call ptr @up_dup_slice(ptr %raw, i64 %mlen)
+  %pstart = getelementptr i8, ptr %sp1, i64 1
+  %sp2 = call ptr @strchr(ptr %pstart, i32 32)
+  %has_sp2 = icmp ne ptr %sp2, null
+  br i1 %has_sp2, label %got_p, label %def_p
+got_p:
+  %ps_i = ptrtoint ptr %pstart to i64
+  %s2_i = ptrtoint ptr %sp2 to i64
+  %plen = sub i64 %s2_i, %ps_i
+  %p_dup = call ptr @up_dup_slice(ptr %pstart, i64 %plen)
+  br label %parse_body
+def_m:
+  %m_empty = call ptr @up_dup_slice(ptr @.rt_str_empty, i64 0)
+  br label %def_p
+def_p:
+  %m_phi0 = phi ptr [ %m_empty, %def_m ], [ %m_dup, %got_m ]
+  %p_empty = call ptr @up_dup_slice(ptr @.rt_str_empty, i64 0)
+  br label %parse_body
+parse_body:
+  %method_s = phi ptr [ %m_dup, %got_p ], [ %m_phi0, %def_p ]
+  %path_s   = phi ptr [ %p_dup, %got_p ], [ %p_empty, %def_p ]
+  %sep = call ptr @strstr(ptr %raw, ptr @.http_crlf2)
+  %has_sep = icmp ne ptr %sep, null
+  br i1 %has_sep, label %got_b, label %def_b
+got_b:
+  %bstart = getelementptr i8, ptr %sep, i64 4
+  %blen = call i64 @strlen(ptr %bstart)
+  %b_dup = call ptr @up_dup_slice(ptr %bstart, i64 %blen)
+  br label %alloc_req
+def_b:
+  %b_empty = call ptr @up_dup_slice(ptr @.rt_str_empty, i64 0)
+  br label %alloc_req
+alloc_req:
+  %body_s = phi ptr [ %b_dup, %got_b ], [ %b_empty, %def_b ]
+  call void @free(ptr %raw)
+  %hdr_empty = call ptr @up_dup_slice(ptr @.rt_str_empty, i64 0)
+  %sc = call i32 @up_scope_current()
+  %szp = getelementptr %UpHttpReq, ptr null, i32 1
+  %sz = ptrtoint ptr %szp to i64
+  %rh = call i64 @up_alloc(i32 %sc, i32 2147483644, ptr @.sys_type_httpreq, i64 %sz, ptr @up_http_req_deinit, ptr null, i32 0, i32 0)
+  %req = call ptr @up_deref(i64 %rh, i32 2147483644, i32 0, i32 0)
+  %f0 = getelementptr %UpHttpReq, ptr %req, i32 0, i32 0
+  %f1 = getelementptr %UpHttpReq, ptr %req, i32 0, i32 1
+  %f2 = getelementptr %UpHttpReq, ptr %req, i32 0, i32 2
+  %f3 = getelementptr %UpHttpReq, ptr %req, i32 0, i32 3
+  %f4 = getelementptr %UpHttpReq, ptr %req, i32 0, i32 4
+  %f5 = getelementptr %UpHttpReq, ptr %req, i32 0, i32 5
+  store i32 %cfd, ptr %f0
+  store ptr %method_s, ptr %f1
+  store ptr %path_s, ptr %f2
+  store ptr %body_s, ptr %f3
+  store i64 200, ptr %f4
+  store ptr %hdr_empty, ptr %f5
+  ret i64 %rh
+}
+
+define internal ptr @up_http_req_method(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %p = getelementptr %UpHttpReq, ptr %r, i32 0, i32 1
+  %s = load ptr, ptr %p
+  ret ptr %s
+}
+
+define internal ptr @up_http_req_path(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %p = getelementptr %UpHttpReq, ptr %r, i32 0, i32 2
+  %s = load ptr, ptr %p
+  ret ptr %s
+}
+
+define internal ptr @up_http_req_body(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %p = getelementptr %UpHttpReq, ptr %r, i32 0, i32 3
+  %s = load ptr, ptr %p
+  ret ptr %s
+}
+
+define internal i64 @up_http_req_status(i64 %h, i64 %code) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %p = getelementptr %UpHttpReq, ptr %r, i32 0, i32 4
+  store i64 %code, ptr %p
+  ret i64 %h
+}
+
+define internal i64 @up_http_req_header(i64 %h, ptr %key, ptr %val) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %hp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
+  %old = load ptr, ptr %hp
+  %lo = call i64 @strlen(ptr %old)
+  %lk = call i64 @strlen(ptr %key)
+  %lv = call i64 @strlen(ptr %val)
+  %t0 = add i64 %lo, %lk
+  %t1 = add i64 %t0, %lv
+  %tot = add i64 %t1, 8
+  %nb = call ptr @malloc(i64 %tot)
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %nb, i64 %tot, ptr @.http_fmt_hdr, ptr %old, ptr %key, ptr %val)
+  call void @free(ptr %old)
+  store ptr %nb, ptr %hp
+  ret i64 %h
+}
+
+define internal i64 @up_http_req_send(i64 %h, ptr %body) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %fdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 0
+  %stp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 4
+  %hdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
+  %fd = load i32, ptr %fdp
+  %st = load i64, ptr %stp
+  %hd = load ptr, ptr %hdp
+  %blen = call i64 @up_str_len(ptr %body)
+  %hlen = call i64 @strlen(ptr %hd)
+  %hbuf_sz = add i64 %hlen, 128
+  %hbuf = call ptr @malloc(i64 %hbuf_sz)
+  %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %blen)
+  %hn64 = sext i32 %hn to i64
+  %w1 = call i64 @write(i32 %fd, ptr %hbuf, i64 %hn64)
+  %w2 = call i64 @write(i32 %fd, ptr %body, i64 %blen)
+  call void @free(ptr %hbuf)
+  %cl = call i32 @close(i32 %fd)
+  store i32 -1, ptr %fdp
+  ret i64 %w2
+}
+
+define internal i64 @up_http_req_send_file(i64 %h, i64 %file_h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %fp = call ptr @up_deref(i64 %file_h, i32 2147483640, i32 0, i32 0)
+  %fdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 0
+  %stp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 4
+  %hdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
+  %sfd = load i32, ptr %fdp
+  %ffd = load i32, ptr %fp
+  %st = load i64, ptr %stp
+  %hd = load ptr, ptr %hdp
+  %fsz = call i64 @up_file_size(i64 %file_h)
+  %r0 = call i64 @lseek(i32 %ffd, i64 0, i32 0)
+  %hlen = call i64 @strlen(ptr %hd)
+  %hbuf_sz = add i64 %hlen, 128
+  %hbuf = call ptr @malloc(i64 %hbuf_sz)
+  %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %fsz)
+  %hn64 = sext i32 %hn to i64
+  %w1 = call i64 @write(i32 %sfd, ptr %hbuf, i64 %hn64)
+  call void @free(ptr %hbuf)
+  %sent = call i64 @sendfile(i32 %sfd, i32 %ffd, ptr null, i64 %fsz)
+  %cl = call i32 @close(i32 %sfd)
+  store i32 -1, ptr %fdp
+  ret i64 %sent
+}
+
+define internal i64 @up_http_exchange(ptr %host, i64 %port, ptr %req_buf, i64 %req_len) {
+entry:
+  %fd = call i32 @up_raw_tcp_connect(ptr %host, i64 %port)
+  %w = call i64 @write(i32 %fd, ptr %req_buf, i64 %req_len)
+  %resp = call ptr @calloc(i64 1, i64 32769)
+  br label %rloop
+rloop:
+  %tot = phi i64 [ 0, %entry ], [ %tot2, %rcont ]
+  %rem = sub i64 32768, %tot
+  %full = icmp sle i64 %rem, 0
+  br i1 %full, label %rdone, label %rread
+rread:
+  %dst = getelementptr i8, ptr %resp, i64 %tot
+  %n = call i64 @read(i32 %fd, ptr %dst, i64 %rem)
+  %eof = icmp sle i64 %n, 0
+  br i1 %eof, label %rdone, label %rcont
+rcont:
+  %tot2 = add i64 %tot, %n
+  br label %rloop
+rdone:
+  %c = call i32 @close(i32 %fd)
+  ; Parse HTTP/1.1 <status> ...
+  %sp = call ptr @strchr(ptr %resp, i32 32)
+  %has_sp = icmp ne ptr %sp, null
+  br i1 %has_sp, label %p_st, label %def_st
+p_st:
+  %st_p = getelementptr i8, ptr %sp, i64 1
+  %st32 = call i32 @atoi(ptr %st_p)
+  %st64 = sext i32 %st32 to i64
+  br label %p_body
+def_st:
+  br label %p_body
+p_body:
+  %status = phi i64 [ %st64, %p_st ], [ 0, %def_st ]
+  %sep = call ptr @strstr(ptr %resp, ptr @.http_crlf2)
+  %has_sep = icmp ne ptr %sep, null
+  br i1 %has_sep, label %got_b, label %def_b
+got_b:
+  %bs = getelementptr i8, ptr %sep, i64 4
+  %blen = call i64 @strlen(ptr %bs)
+  %bdup = call ptr @up_dup_slice(ptr %bs, i64 %blen)
+  br label %mk_res
+def_b:
+  %bemp = call ptr @up_dup_slice(ptr @.rt_str_empty, i64 0)
+  br label %mk_res
+mk_res:
+  %body_s = phi ptr [ %bdup, %got_b ], [ %bemp, %def_b ]
+  call void @free(ptr %resp)
+  %sc = call i32 @up_scope_current()
+  %szp = getelementptr %UpHttpRes, ptr null, i32 1
+  %sz = ptrtoint ptr %szp to i64
+  %rh = call i64 @up_alloc(i32 %sc, i32 2147483645, ptr @.sys_type_httpres, i64 %sz, ptr @up_http_res_deinit, ptr null, i32 0, i32 0)
+  %obj = call ptr @up_deref(i64 %rh, i32 2147483645, i32 0, i32 0)
+  %f0 = getelementptr %UpHttpRes, ptr %obj, i32 0, i32 0
+  %f1 = getelementptr %UpHttpRes, ptr %obj, i32 0, i32 1
+  store i64 %status, ptr %f0
+  store ptr %body_s, ptr %f1
+  ret i64 %rh
+}
+
+define internal i64 @up_http_get(ptr %host, i64 %port, ptr %path) {
+entry:
+  %lh = call i64 @strlen(ptr %host)
+  %lp = call i64 @strlen(ptr %path)
+  %t0 = add i64 %lh, %lp
+  %sz = add i64 %t0, 128
+  %buf = call ptr @malloc(i64 %sz)
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 %sz, ptr @.http_fmt_get, ptr %path, ptr %host)
+  %n64 = sext i32 %n to i64
+  %res = call i64 @up_http_exchange(ptr %host, i64 %port, ptr %buf, i64 %n64)
+  call void @free(ptr %buf)
+  ret i64 %res
+}
+
+define internal i64 @up_http_post(ptr %host, i64 %port, ptr %path, ptr %body) {
+entry:
+  %lh = call i64 @strlen(ptr %host)
+  %lp = call i64 @strlen(ptr %path)
+  %lb = call i64 @strlen(ptr %body)
+  %t0 = add i64 %lh, %lp
+  %t1 = add i64 %t0, %lb
+  %sz = add i64 %t1, 160
+  %buf = call ptr @malloc(i64 %sz)
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 %sz, ptr @.http_fmt_post, ptr %path, ptr %host, i64 %lb, ptr %body)
+  %n64 = sext i32 %n to i64
+  %res = call i64 @up_http_exchange(ptr %host, i64 %port, ptr %buf, i64 %n64)
+  call void @free(ptr %buf)
+  ret i64 %res
+}
+
+define internal i64 @up_http_res_status(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483645, i32 0, i32 0)
+  %p = getelementptr %UpHttpRes, ptr %r, i32 0, i32 0
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define internal ptr @up_http_res_body(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483645, i32 0, i32 0)
+  %p = getelementptr %UpHttpRes, ptr %r, i32 0, i32 1
+  %v = load ptr, ptr %p
+  ret ptr %v
+}
+
+; =====================================================================
+; 8. Thread Control & Synchronized Chan
+; =====================================================================
+define internal void @up_thread_sleep_ms(i64 %ms) {
+entry:
+  %neg = icmp sle i64 %ms, 0
+  br i1 %neg, label %done, label %slp
+slp:
+  %us64 = mul i64 %ms, 1000
+  %us32 = trunc i64 %us64 to i32
+  %rc = call i32 @usleep(i32 %us32)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_thread_yield() {
+entry:
+  %rc = call i32 @sched_yield()
+  ret void
+}
+
+define internal i64 @up_thread_id() {
+entry:
+  %tid = call i64 (i64, ...) @syscall(i64 186) ; SYS_gettid on Linux x86_64
+  ret i64 %tid
+}
+
+define internal i64 @up_thread_cpus() {
+entry:
+  %n = call i64 @sysconf(i32 84) ; _SC_NPROCESSORS_ONLN
+  %ok = icmp sgt i64 %n, 0
+  %res = select i1 %ok, i64 %n, i64 1
+  ret i64 %res
+}
+
+define internal void @up_chan_deinit(i64 %h) {
+entry:
+  %ch = call ptr @up_deref(i64 %h, i32 2147483636, i32 0, i32 0)
+  %m = getelementptr %UpChan, ptr %ch, i32 0, i32 0
+  %c1 = getelementptr %UpChan, ptr %ch, i32 0, i32 1
+  %c2 = getelementptr %UpChan, ptr %ch, i32 0, i32 2
+  %bp = getelementptr %UpChan, ptr %ch, i32 0, i32 3
+  %buf = load ptr, ptr %bp
+  call void @free(ptr %buf)
+  %r1 = call i32 @pthread_cond_destroy(ptr %c1)
+  %r2 = call i32 @pthread_cond_destroy(ptr %c2)
+  %r3 = call i32 @pthread_mutex_destroy(ptr %m)
+  ret void
+}
+
+define internal ptr @up_chan_new(i64 %cap_in) {
+entry:
+  %le0 = icmp sle i64 %cap_in, 0
+  %cap = select i1 %le0, i64 1, i64 %cap_in
+  %sc = call i32 @up_scope_current()
+  %szp = getelementptr %UpChan, ptr null, i32 1
+  %sz = ptrtoint ptr %szp to i64
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483636, ptr @.sys_type_chan, i64 %sz, ptr @up_chan_deinit, ptr null, i32 0, i32 0)
+  %ch = call ptr @up_deref(i64 %h, i32 2147483636, i32 0, i32 0)
+  %m  = getelementptr %UpChan, ptr %ch, i32 0, i32 0
+  %c1 = getelementptr %UpChan, ptr %ch, i32 0, i32 1
+  %c2 = getelementptr %UpChan, ptr %ch, i32 0, i32 2
+  %bp = getelementptr %UpChan, ptr %ch, i32 0, i32 3
+  %cp = getelementptr %UpChan, ptr %ch, i32 0, i32 4
+  %rm = call i32 @pthread_mutex_init(ptr %m, ptr null)
+  %r1 = call i32 @pthread_cond_init(ptr %c1, ptr null)
+  %r2 = call i32 @pthread_cond_init(ptr %c2, ptr null)
+  %bytes = shl i64 %cap, 3
+  %buf = call ptr @calloc(i64 1, i64 %bytes)
+  store ptr %buf, ptr %bp
+  store i64 %cap, ptr %cp
+  ret ptr %ch
+}
+
+define internal ptr @up_chan_send(ptr %ch, i64 %val) {
+entry:
+  %m  = getelementptr %UpChan, ptr %ch, i32 0, i32 0
+  %ne = getelementptr %UpChan, ptr %ch, i32 0, i32 1
+  %nf = getelementptr %UpChan, ptr %ch, i32 0, i32 2
+  %bp = getelementptr %UpChan, ptr %ch, i32 0, i32 3
+  %cp = getelementptr %UpChan, ptr %ch, i32 0, i32 4
+  %tp = getelementptr %UpChan, ptr %ch, i32 0, i32 6
+  %np = getelementptr %UpChan, ptr %ch, i32 0, i32 7
+  %cl = getelementptr %UpChan, ptr %ch, i32 0, i32 8
+  %l = call i32 @pthread_mutex_lock(ptr %m)
+  br label %wait_loop
+wait_loop:
+  %cnt = load i64, ptr %np
+  %cap = load i64, ptr %cp
+  %is_cl = load i8, ptr %cl
+  %full = icmp uge i64 %cnt, %cap
+  %open = icmp eq i8 %is_cl, 0
+  %wait = and i1 %full, %open
+  br i1 %wait, label %do_wait, label %push_check
+do_wait:
+  %w = call i32 @pthread_cond_wait(ptr %nf, ptr %m)
+  br label %wait_loop
+push_check:
+  %still_open = icmp eq i8 %is_cl, 0
+  br i1 %still_open, label %do_push, label %unlock
+do_push:
+  %buf = load ptr, ptr %bp
+  %tail = load i64, ptr %tp
+  %ep = getelementptr i64, ptr %buf, i64 %tail
+  store i64 %val, ptr %ep
+  %t1 = add i64 %tail, 1
+  %t_wrap = icmp uge i64 %t1, %cap
+  %t_new = select i1 %t_wrap, i64 0, i64 %t1
+  store i64 %t_new, ptr %tp
+  %cnt2 = add i64 %cnt, 1
+  store i64 %cnt2, ptr %np
+  %sig = call i32 @pthread_cond_signal(ptr %ne)
+  br label %unlock
+unlock:
+  %u = call i32 @pthread_mutex_unlock(ptr %m)
+  ret ptr %ch
+}
+
+define internal i64 @up_chan_recv(ptr %ch) {
+entry:
+  %m  = getelementptr %UpChan, ptr %ch, i32 0, i32 0
+  %ne = getelementptr %UpChan, ptr %ch, i32 0, i32 1
+  %nf = getelementptr %UpChan, ptr %ch, i32 0, i32 2
+  %bp = getelementptr %UpChan, ptr %ch, i32 0, i32 3
+  %cp = getelementptr %UpChan, ptr %ch, i32 0, i32 4
+  %hp = getelementptr %UpChan, ptr %ch, i32 0, i32 5
+  %np = getelementptr %UpChan, ptr %ch, i32 0, i32 7
+  %cl = getelementptr %UpChan, ptr %ch, i32 0, i32 8
+  %l = call i32 @pthread_mutex_lock(ptr %m)
+  br label %wait_loop
+wait_loop:
+  %cnt = load i64, ptr %np
+  %is_cl = load i8, ptr %cl
+  %empty = icmp eq i64 %cnt, 0
+  %open = icmp eq i8 %is_cl, 0
+  %wait = and i1 %empty, %open
+  br i1 %wait, label %do_wait, label %pop_check
+do_wait:
+  %w = call i32 @pthread_cond_wait(ptr %ne, ptr %m)
+  br label %wait_loop
+pop_check:
+  %has_item = icmp ugt i64 %cnt, 0
+  br i1 %has_item, label %do_pop, label %ret_zero
+do_pop:
+  %buf = load ptr, ptr %bp
+  %cap = load i64, ptr %cp
+  %head = load i64, ptr %hp
+  %ep = getelementptr i64, ptr %buf, i64 %head
+  %val = load i64, ptr %ep
+  %h1 = add i64 %head, 1
+  %h_wrap = icmp uge i64 %h1, %cap
+  %h_new = select i1 %h_wrap, i64 0, i64 %h1
+  store i64 %h_new, ptr %hp
+  %cnt2 = sub i64 %cnt, 1
+  store i64 %cnt2, ptr %np
+  %sig = call i32 @pthread_cond_signal(ptr %nf)
+  %u1 = call i32 @pthread_mutex_unlock(ptr %m)
+  ret i64 %val
+ret_zero:
+  %u2 = call i32 @pthread_mutex_unlock(ptr %m)
+  ret i64 0
+}
+
+define internal ptr @up_chan_close(ptr %ch) {
+entry:
+  %m  = getelementptr %UpChan, ptr %ch, i32 0, i32 0
+  %ne = getelementptr %UpChan, ptr %ch, i32 0, i32 1
+  %nf = getelementptr %UpChan, ptr %ch, i32 0, i32 2
+  %cl = getelementptr %UpChan, ptr %ch, i32 0, i32 8
+  %l = call i32 @pthread_mutex_lock(ptr %m)
+  store i8 1, ptr %cl
+  %b1 = call i32 @pthread_cond_broadcast(ptr %ne)
+  %b2 = call i32 @pthread_cond_broadcast(ptr %nf)
+  %u = call i32 @pthread_mutex_unlock(ptr %m)
+  ret ptr %ch
+}
+
+define internal i1 @up_chan_is_closed(ptr %ch) {
+entry:
+  %m  = getelementptr %UpChan, ptr %ch, i32 0, i32 0
+  %cl = getelementptr %UpChan, ptr %ch, i32 0, i32 8
+  %l = call i32 @pthread_mutex_lock(ptr %m)
+  %v = load i8, ptr %cl
+  %u = call i32 @pthread_mutex_unlock(ptr %m)
+  %r = icmp ne i8 %v, 0
+  ret i1 %r
+}
+
+; =====================================================================
+; 9. Type Reflection (TypeInfo metadata accessors)
+; =====================================================================
+define internal ptr @up_typeinfo_name(ptr %meta) alwaysinline nounwind {
+entry:
+  %p = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 1
+  %v = load ptr, ptr %p
+  ret ptr %v
+}
+
+define internal ptr @up_typeinfo_kind(ptr %meta) alwaysinline nounwind {
+entry:
+  %p = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 2
+  %v = load ptr, ptr %p
+  ret ptr %v
+}
+
+define internal i64 @up_typeinfo_size(ptr %meta) alwaysinline nounwind {
+entry:
+  %p = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 3
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define internal i64 @up_typeinfo_id(ptr %meta) alwaysinline nounwind {
+entry:
+  %p = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 0
+  %v32 = load i32, ptr %p
+  %v64 = zext i32 %v32 to i64
+  ret i64 %v64
+}
+
+define internal i64 @up_typeinfo_field_count(ptr %meta) alwaysinline nounwind {
+entry:
+  %p = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 4
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define internal ptr @up_typeinfo_field_name(ptr %meta, i64 %idx) {
+entry:
+  %cp = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 4
+  %cnt = load i64, ptr %cp
+  %oob = icmp uge i64 %idx, %cnt
+  br i1 %oob, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 0, i32 0)
+  unreachable
+ok:
+  %ap = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 5
+  %arr = load ptr, ptr %ap
+  %ep = getelementptr ptr, ptr %arr, i64 %idx
+  %v = load ptr, ptr %ep
+  ret ptr %v
+}
+
+define internal ptr @up_typeinfo_field_type(ptr %meta, i64 %idx) {
+entry:
+  %cp = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 4
+  %cnt = load i64, ptr %cp
+  %oob = icmp uge i64 %idx, %cnt
+  br i1 %oob, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 0, i32 0)
+  unreachable
+ok:
+  %ap = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 6
+  %arr = load ptr, ptr %ap
+  %ep = getelementptr ptr, ptr %arr, i64 %idx
+  %v = load ptr, ptr %ep
+  ret ptr %v
+}
+
+define internal i1 @up_typeinfo_has_field(ptr %meta, ptr %name) {
+entry:
+  %cp = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 4
+  %ap = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 5
+  %cnt = load i64, ptr %cp
+  %arr = load ptr, ptr %ap
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  %done = icmp uge i64 %i, %cnt
+  br i1 %done, label %ret_false, label %body
+body:
+  %ep = getelementptr ptr, ptr %arr, i64 %i
+  %fn = load ptr, ptr %ep
+  %cmp = call i32 @strcmp(ptr %fn, ptr %name)
+  %eq = icmp eq i32 %cmp, 0
+  br i1 %eq, label %ret_true, label %latch
+latch:
+  %inext = add i64 %i, 1
+  br label %loop
+ret_true:
+  ret i1 true
+ret_false:
+  ret i1 false
+}
+
+define internal i64 @up_typeinfo_method_count(ptr %meta) alwaysinline nounwind {
+entry:
+  %p = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 7
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define internal ptr @up_typeinfo_method_name(ptr %meta, i64 %idx) {
+entry:
+  %cp = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 7
+  %cnt = load i64, ptr %cp
+  %oob = icmp uge i64 %idx, %cnt
+  br i1 %oob, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 0, i32 0)
+  unreachable
+ok:
+  %ap = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 8
+  %arr = load ptr, ptr %ap
+  %ep = getelementptr ptr, ptr %arr, i64 %idx
+  %v = load ptr, ptr %ep
+  ret ptr %v
+}
+
+define internal i1 @up_typeinfo_has_method(ptr %meta, ptr %name) {
+entry:
+  %cp = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 7
+  %ap = getelementptr %UpTypeMeta, ptr %meta, i32 0, i32 8
+  %cnt = load i64, ptr %cp
+  %arr = load ptr, ptr %ap
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  %done = icmp uge i64 %i, %cnt
+  br i1 %done, label %ret_false, label %body
+body:
+  %ep = getelementptr ptr, ptr %arr, i64 %i
+  %mn = load ptr, ptr %ep
+  %cmp = call i32 @strcmp(ptr %mn, ptr %name)
+  %eq = icmp eq i32 %cmp, 0
+  br i1 %eq, label %ret_true, label %latch
+latch:
+  %inext = add i64 %i, 1
+  br label %loop
+ret_true:
+  ret i1 true
+ret_false:
+  ret i1 false
+}
+

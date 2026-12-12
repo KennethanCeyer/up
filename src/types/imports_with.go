@@ -13,6 +13,7 @@ type importEnv struct {
 	stdFuncs    map[string]*BuiltinSysMethod
 	userFuncs   map[string]string // local alias -> prefixed AST func name
 	userClasses map[string]string // local alias -> prefixed AST class name
+	userEnums   map[string]string // local alias -> prefixed AST enum name
 }
 
 func newImportEnv() *importEnv {
@@ -22,6 +23,7 @@ func newImportEnv() *importEnv {
 		stdFuncs:    make(map[string]*BuiltinSysMethod),
 		userFuncs:   make(map[string]string),
 		userClasses: make(map[string]string),
+		userEnums:   make(map[string]string),
 	}
 }
 
@@ -66,6 +68,8 @@ func (c *Checker) buildImportEnv(imports []*ast.ImportDecl, reportErrors bool) *
 							env.userFuncs[item.Alias] = fnName
 						} else if clsName, ok := rm.ExportsClass[item.Name]; ok {
 							env.userClasses[item.Alias] = clsName
+						} else if enName, ok := rm.ExportsEnums[item.Name]; ok {
+							env.userEnums[item.Alias] = enName
 						} else if reportErrors {
 							c.errorf(item.Pos, "module %q has no exported symbol %q", imp.ModulePath, item.Name)
 						}

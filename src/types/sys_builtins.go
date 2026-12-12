@@ -56,6 +56,7 @@ func init() {
 		"ends_with":   {Owner: "str", Name: "ends_with", Params: []*Type{TypeString}, ReturnType: TypeBool, LLVMFunc: "up_str_ends_with"},
 		"index_of":    {Owner: "str", Name: "index_of", Params: []*Type{TypeString}, ReturnType: TypeInt, LLVMFunc: "up_str_index_of"},
 		"slice":       {Owner: "str", Name: "slice", Params: []*Type{TypeInt, TypeInt}, ReturnType: TypeString, LLVMFunc: "up_str_slice"},
+		"byte_at":     {Owner: "str", Name: "byte_at", Params: []*Type{TypeInt}, ReturnType: TypeInt, LLVMFunc: "up_str_byte_at_i64"},
 		"trim":        {Owner: "str", Name: "trim", Params: nil, ReturnType: TypeString, LLVMFunc: "up_str_trim"},
 		"replace":     {Owner: "str", Name: "replace", Params: []*Type{TypeString, TypeString}, ReturnType: TypeString, LLVMFunc: "up_str_replace"},
 		"split":       {Owner: "str", Name: "split", Params: []*Type{TypeString}, ReturnType: tStrList, LLVMFunc: "up_str_split"},

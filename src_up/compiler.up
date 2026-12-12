@@ -1,0 +1,105 @@
+# Self-hosted up compiler: Build driver with SHA-256 content-addressed cache & cross-compile
+
+import os
+import file
+import process
+import crypto
+import Parser from parser
+import loader_parse_with_imports, loader_dir_of from loader
+import TypeChecker from types
+import Optimizer from optimizer
+import Codegen from codegen
+
+func comp_cache_dir() -> str {
+    env_d = os.env("UP_CACHE_DIR")
+    if env_d != "" {
+        file.mkdir(env_d)
+        return env_d
+    }
+    d = "/tmp/up-selfhost-cache"
+    file.mkdir(d)
+    return d
+}
+
+func comp_emit_ir(entry_path: str, entry_src: str, cov_file: str, cov_max_line: int) -> str {
+    p = loader_parse_with_imports(entry_path, entry_src)
+    if len(p.errs) > 0 {
+        for i in range(len(p.errs)) {
+            print(p.errs[i])
+        }
+        return ""
+    }
+    tc = TypeChecker(p)
+    tc.check_program()
+    if len(tc.errs) > 0 {
+        for i in range(len(tc.errs)) {
+            print(tc.errs[i])
+        }
+        return ""
+    }
+    opt = Optimizer(p)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, cov_file, cov_max_line)
+    return cg.generate()
+}
+
+func comp_build_cached(entry_path: str, entry_src: str, out_path: str, opt_level: str, target: str, cov_file: str, cov_max_line: int, no_cache: bool) -> int {
+    ir = comp_emit_ir(entry_path, entry_src, cov_file, cov_max_line)
+    if ir == "" { return 1 }
+
+    cdir = comp_cache_dir()
+    key = crypto.sha256("up_sh_v1|" + opt_level + "|" + target + "|" + ir)
+    cached_bin = cdir + "/bin_" + key
+
+    if !no_cache && file.exists(cached_bin) {
+        if out_path != cached_bin {
+            rc = process.exec("cp " + cached_bin + " " + out_path)
+            return rc
+        }
+        return 0
+    }
+
+    ll_path = cdir + "/mod_" + key + ".ll"
+    file.write_all(ll_path, ir)
+
+    driver = os.env("UP_LLVM_DRIVER")
+    if driver == "" { driver = "zig cc" }
+
+    flags = "-O" + opt_level + " -Xclang -O" + opt_level
+    if target != "" {
+        flags = flags + " -target " + target
+    }
+    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed " + ll_path + " -lpthread -lm -o " + cached_bin
+    rc = process.exec(cmd)
+    if rc != 0 { return rc }
+
+    if out_path != cached_bin {
+        return process.exec("cp " + cached_bin + " " + out_path)
+    }
+    return 0
+}
+
+func comp_check_file(entry_path: str) -> int {
+    if !file.exists(entry_path) {
+        print("error: file not found:", entry_path)
+        return 1
+    }
+    src = file.read_all(entry_path)
+    p = loader_parse_with_imports(entry_path, src)
+    if len(p.errs) > 0 {
+        for i in range(len(p.errs)) { print(p.errs[i]) }
+        return 1
+    }
+    tc = TypeChecker(p)
+    tc.check_program()
+    if len(tc.errs) > 0 {
+        for i in range(len(tc.errs)) { print(tc.errs[i]) }
+        return 1
+    }
+    print("type check passed")
+    for i in range(len(tc.symbols)) {
+        s = tc.symbols[i]
+        print(" ", s.kind, s.name, ":", s.ty, "(" + str(s.line) + ")")
+    }
+    return 0
+}

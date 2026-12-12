@@ -1,0 +1,252 @@
+# Self-hosted up parallel test runner + native LLVM line coverage engine
+
+import file
+import process
+import crypto
+import lex_file from lexer
+import Parser from parser
+import comp_build_cached, comp_cache_dir from compiler
+
+func tr_count_lines(s: str) -> int {
+    c = 1
+    for ch in s {
+        if ch == "\n" { c += 1 }
+    }
+    return c
+}
+
+func tr_discover_files(targets: list<str>) -> list<str> {
+    out = list<str>()
+    if len(targets) == 0 {
+        targets.push(".")
+    }
+    for i in range(len(targets)) {
+        t = targets[i]
+        if t.ends_with(".up") && file.exists(t) {
+            out.push(t)
+            continue
+        }
+        found = process.capture("find " + t + " -name '*_test.up' -not -path '*/.git/*' | sort")
+        lines = found.split("\n")
+        for j in range(len(lines)) {
+            ln = lines[j].trim()
+            if ln != "" && ln.ends_with("_test.up") {
+                out.push(ln)
+            }
+        }
+    }
+    return out
+}
+
+func tr_build_and_run_file(file_path: str, filter_s: str, opt_level: str, cov: bool, no_cache: bool) -> str {
+    raw = file.read_all(file_path)
+    raw_lines = tr_count_lines(raw)
+    toks = lex_file(raw, file_path)
+    p = Parser(toks)
+    p.parse_program()
+    if len(p.errs) > 0 {
+        return "ERR|" + file_path + "|parse error: " + p.errs[0]
+    }
+    if len(p.tests) == 0 {
+        return ""
+    }
+
+    # Synthesize isolated per-test runner harness with leak check and timing
+    h = StrBuf()
+    h.append(raw)
+    h.append("\n\nfunc main() {\n")
+    matched = 0
+    for i in range(len(p.tests)) {
+        tn = p.nodes[p.tests[i]]
+        tname = p.test_names[i]
+        if filter_s != "" && !tname.contains(filter_s) { continue }
+        matched += 1
+        h.append("    {\n")
+        h.append("        __t0 = clock_ms()\n")
+        h.append("        __ok = true\n")
+        h.append("        __err = \"\"\n")
+        h.append("        try {\n")
+        h.append("            {\n")
+        h.append("                " + tn.s1 + "()\n")
+        h.append("            }\n")
+        h.append("            if mem_live() != 0 {\n")
+        h.append("                __ok = false\n")
+        h.append("                __err = \"memory leak detected: live=\" + str(mem_live())\n")
+        h.append("            }\n")
+        h.append("        } catch __e {\n")
+        h.append("            __ok = false\n")
+        h.append("            __err = __e.message()\n")
+        h.append("        }\n")
+        h.append("        __dt = clock_ms() - __t0\n")
+        h.append("        if __ok {\n")
+        h.append("            print(\"UP_TEST_PASS|" + tname + "|\" + str(__dt))\n")
+        h.append("        } else {\n")
+        h.append("            print(\"UP_TEST_FAIL|" + tname + "|\" + str(__dt) + \"|\" + __err)\n")
+        h.append("        }\n")
+        h.append("    }\n")
+    }
+    h.append("}\n")
+    if matched == 0 { return "" }
+
+    cov_file = ""
+    if cov { cov_file = file_path }
+    cdir = comp_cache_dir()
+    key = crypto.sha256("tr_v1|" + file_path + "|" + opt_level + "|" + cov_file + "|" + h.str())
+    bin_path = cdir + "/testbin_" + key
+    hit_flag = "0"
+    if !no_cache && file.exists(bin_path) {
+        hit_flag = "1"
+    } else {
+        rc = comp_build_cached(file_path, h.str(), bin_path, opt_level, "", cov_file, raw_lines, no_cache)
+        if rc != 0 {
+            return "ERR|" + file_path + "|compile failed"
+        }
+    }
+    out = process.capture(bin_path)
+    return "HIT|" + hit_flag + "|" + file_path + "\n" + out
+}
+
+func tr_run_suite(targets: list<str>, filter_s: str, opt_level: str, cov: bool, cov_profile: str, no_cache: bool) -> int {
+    t0 = clock_ms()
+    files = tr_discover_files(targets)
+    if len(files) == 0 {
+        print("up test: no test files found")
+        return 0
+    }
+
+    # Execute test files concurrently in parallel batches using native `up` / `down` flows
+    outputs = list<str>()
+    i = 0
+    n = len(files)
+    while i < n {
+        if i + 3 < n {
+            f1 = up tr_build_and_run_file(files[i], filter_s, opt_level, cov, no_cache)
+            f2 = up tr_build_and_run_file(files[i + 1], filter_s, opt_level, cov, no_cache)
+            f3 = up tr_build_and_run_file(files[i + 2], filter_s, opt_level, cov, no_cache)
+            f4 = up tr_build_and_run_file(files[i + 3], filter_s, opt_level, cov, no_cache)
+            outputs.push(down f1)
+            outputs.push(down f2)
+            outputs.push(down f3)
+            outputs.push(down f4)
+            i += 4
+        } else if i + 1 < n {
+            f1 = up tr_build_and_run_file(files[i], filter_s, opt_level, cov, no_cache)
+            f2 = up tr_build_and_run_file(files[i + 1], filter_s, opt_level, cov, no_cache)
+            outputs.push(down f1)
+            outputs.push(down f2)
+            i += 2
+        } else {
+            outputs.push(tr_build_and_run_file(files[i], filter_s, opt_level, cov, no_cache))
+            i += 1
+        }
+    }
+
+    passed = 0
+    failed = 0
+    cache_hits = 0
+    cov_files = list<str>()
+    cov_file_seen = Map<str, int>()
+    cov_line_keys = list<str>()
+    cov_line_file = Map<str, str>()
+    cov_line_num = Map<str, int>()
+    cov_line_hits = Map<str, int>()
+
+    for idx in range(len(outputs)) {
+        cur_file = files[idx]
+        lines = outputs[idx].split("\n")
+        for j in range(len(lines)) {
+            ln = lines[j].trim()
+            if ln == "" { continue }
+            if ln.starts_with("HIT|1|") {
+                cache_hits += 1
+                continue
+            }
+            if ln.starts_with("HIT|0|") { continue }
+            if ln.starts_with("ERR|") {
+                print("FAIL ", ln)
+                failed += 1
+                continue
+            }
+            if ln.starts_with("UP_TEST_PASS|") {
+                parts = ln.split("|")
+                if len(parts) >= 3 {
+                    print("PASS ", parts[1], "(" + parts[2] + "ms,", cur_file + ")")
+                    passed += 1
+                }
+                continue
+            }
+            if ln.starts_with("UP_TEST_FAIL|") {
+                parts = ln.split("|")
+                if len(parts) >= 4 {
+                    print("FAIL ", parts[1], "(" + parts[2] + "ms,", cur_file + "):", parts[3])
+                } else {
+                    print("FAIL ", ln)
+                }
+                failed += 1
+                continue
+            }
+            if ln.starts_with("UP_COV|") {
+                parts = ln.split("|")
+                if len(parts) >= 4 {
+                    cf = parts[1]
+                    cln = parts[2].to_int()
+                    chits = parts[3].to_int()
+                    if !cov_file_seen.has(cf) {
+                        cov_file_seen[cf] = 1
+                        cov_files.push(cf)
+                    }
+                    ck = cf + ":" + str(cln)
+                    if !cov_line_hits.has(ck) {
+                        cov_line_keys.push(ck)
+                        cov_line_file[ck] = cf
+                        cov_line_num[ck] = cln
+                        cov_line_hits[ck] = chits
+                    } else {
+                        cov_line_hits[ck] = cov_line_hits[ck] + chits
+                    }
+                }
+            }
+        }
+    }
+
+    if cov && len(cov_files) > 0 {
+        print("")
+        print("coverage:")
+        prof = StrBuf()
+        prof.append("mode: count\n")
+        tot_cov = 0
+        tot_all = 0
+        for fi in range(len(cov_files)) {
+            cf = cov_files[fi]
+            fc = 0
+            ft = 0
+            for ki in range(len(cov_line_keys)) {
+                ck = cov_line_keys[ki]
+                if cov_line_file[ck] == cf {
+                    ft += 1
+                    hits = cov_line_hits[ck]
+                    if hits > 0 { fc += 1 }
+                    ln_s = str(cov_line_num[ck])
+                    prof.append(cf + ":" + ln_s + ".1," + ln_s + ".1 1 " + str(hits) + "\n")
+                }
+            }
+            pct = 0.0
+            if ft > 0 { pct = float(fc) * 100.0 / float(ft) }
+            print(" ", cf, str(fc) + "/" + str(ft), pct.to_float(1) + "%")
+            tot_cov += fc
+            tot_all += ft
+        }
+        tpct = 0.0
+        if tot_all > 0 { tpct = float(tot_cov) * 100.0 / float(tot_all) }
+        print("  TOTAL", str(tot_cov) + "/" + str(tot_all), tpct.to_float(1) + "%")
+        if cov_profile != "" {
+            file.write_all(cov_profile, prof.str())
+        }
+    }
+
+    dt = clock_ms() - t0
+    print("")
+    print("up test:", passed, "passed,", failed, "failed (cache hits:", cache_hits, ", total:", str(dt) + "ms)")
+    if failed > 0 { return 1 }
+    return 0
+}

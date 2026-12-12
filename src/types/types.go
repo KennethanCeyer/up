@@ -700,8 +700,24 @@ type NarrowedIfInfo struct {
 	TargetType *Type
 }
 
+type EnumInfo struct {
+	Name     string
+	IsString bool
+	IntVals  map[string]int64
+	StrVals  map[string]string
+	Order    []string
+}
+
+type EnumValue struct {
+	IsString bool
+	IntVal   int64
+	StrVal   string
+}
+
 type CheckResult struct {
 	Diagnostics     []Diagnostic
+	Enums           map[string]*EnumInfo
+	EnumValues      map[*ast.FieldAccessExpr]*EnumValue
 	Classes         map[string]*ClassInfo
 	Interfaces      map[string]*InterfaceInfo
 	InterfaceOrder  []*InterfaceInfo

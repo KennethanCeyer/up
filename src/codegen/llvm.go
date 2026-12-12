@@ -1041,6 +1041,9 @@ func (g *LLVMGenerator) exprNeedsScope(expr ast.Expr) bool {
 		}
 		return g.exprNeedsScope(e.Left) || g.exprNeedsScope(e.Right)
 	case *ast.FieldAccessExpr:
+		if g.res.EnumValues[e] != nil {
+			return false
+		}
 		return g.exprNeedsScope(e.Object)
 	case *ast.IndexExpr:
 		return g.exprNeedsScope(e.Object) || g.exprNeedsScope(e.Index)
@@ -1398,6 +1401,9 @@ func (g *LLVMGenerator) emitStmt(stmt ast.Stmt) {
 
 	case *ast.FuncDecl:
 		// Receiver hoisted at top level
+
+	case *ast.EnumDecl:
+		// Enum members are compile-time constants
 
 	case *ast.VarDeclStmt:
 		vt := g.varType(s)
@@ -2364,6 +2370,7 @@ func (g *LLVMGenerator) emitForEach(s *ast.ForEachStmt) {
 	iterVal := g.emitExpr(s.Iterable)
 
 	var listH string
+	var strPtr string
 	var elemType *types.Type
 	var mapH string
 	var mapKeyT, mapValT *types.Type
@@ -2378,12 +2385,19 @@ func (g *LLVMGenerator) emitForEach(s *ast.ForEachStmt) {
 		listH = g.nextTmp()
 		g.emit("%s = call i64 @up_gmap_keys(i64 %s, i64 %d)", listH, mapH, llvmElemSize(mk))
 		elemType = mk
+	} else if iterType.Kind == types.KindString {
+		strPtr = iterVal
+		elemType = types.TypeString
 	} else {
 		return
 	}
 
 	nReg := g.nextTmp()
-	g.emit("%s = call i64 @up_list_len(i64 %s, i32 %d, i32 %d)", nReg, listH, s.Pos.Line, s.Pos.Col)
+	if strPtr != "" {
+		g.emit("%s = call i64 @up_str_len(ptr %s)", nReg, strPtr)
+	} else {
+		g.emit("%s = call i64 @up_list_len(i64 %s, i32 %d, i32 %d)", nReg, listH, s.Pos.Line, s.Pos.Col)
+	}
 	idxAlloca := g.nextTmp()
 	g.emitEntry("%s = alloca i64", idxAlloca)
 	g.emit("store i64 0, ptr %s", idxAlloca)
@@ -2413,7 +2427,13 @@ func (g *LLVMGenerator) emitForEach(s *ast.ForEachStmt) {
 		g.curScopeID = iterScope
 	}
 
-	elemVal := g.emitListElemLoad(listH, curIdx, elemType, s.Pos)
+	var elemVal string
+	if strPtr != "" {
+		elemVal = g.nextTmp()
+		g.emit("%s = call ptr @up_str_char_at(ptr %s, i64 %s, i32 %d, i32 %d)", elemVal, strPtr, curIdx, s.Pos.Line, s.Pos.Col)
+	} else {
+		elemVal = g.emitListElemLoad(listH, curIdx, elemType, s.Pos)
+	}
 	if mapH != "" {
 		if s.IndexName != "" {
 			if s.IndexName != "_" {
@@ -2646,6 +2666,12 @@ func (g *LLVMGenerator) emitExpr(expr ast.Expr) string {
 		return g.emitTupleExpr(e)
 
 	case *ast.FieldAccessExpr:
+		if ev := g.res.EnumValues[e]; ev != nil {
+			if ev.IsString {
+				return g.internString(ev.StrVal)
+			}
+			return strconv.FormatInt(ev.IntVal, 10)
+		}
 		if getter := g.res.PropGetters[e]; getter != nil {
 			objHandle := g.emitExpr(e.Object)
 			res := g.nextTmp()
@@ -2681,7 +2707,7 @@ func (g *LLVMGenerator) emitExpr(expr ast.Expr) string {
 		idxVal := g.emitExpr(e.Index)
 		if ot.Kind == types.KindString {
 			res := g.nextTmp()
-			g.emit("%s = call i8 @up_str_byte_at(ptr %s, i64 %s, i32 %d, i32 %d)", res, objVal, idxVal, e.Pos.Line, e.Pos.Col)
+			g.emit("%s = call ptr @up_str_char_at(ptr %s, i64 %s, i32 %d, i32 %d)", res, objVal, idxVal, e.Pos.Line, e.Pos.Col)
 			return res
 		}
 		elem := ot.BaseListElem()

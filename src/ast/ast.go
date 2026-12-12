@@ -127,8 +127,28 @@ type ResolvedModule struct {
 	ModulePath   string
 	ExportsFuncs map[string]string // exported name -> prefixed mangled AST func name
 	ExportsClass map[string]string // exported name -> prefixed AST class name
+	ExportsEnums map[string]string // exported enum name -> prefixed AST enum name
 	PrivateNames map[string]bool   // _-prefixed unexported declarations
 }
+
+type EnumMember struct {
+	Name      string
+	HasValue  bool
+	IsString  bool
+	IntVal    int64
+	StrVal    string
+	Pos       token.Pos
+}
+
+type EnumDecl struct {
+	Name    string
+	Members []*EnumMember
+	Pos     token.Pos
+}
+
+func (e *EnumDecl) NodePos() token.Pos { return e.Pos }
+func (e *EnumDecl) stmtNode()          {}
+func (e *EnumDecl) String() string     { return "enum " + e.Name }
 
 type TypeDecl struct {
 	Name string
@@ -166,6 +186,7 @@ func (i *InterfaceDecl) String() string     { return "interface " + i.Name }
 type Program struct {
 	Imports         []*ImportDecl
 	TypeDecls       []*TypeDecl
+	Enums           []*EnumDecl
 	Interfaces      []*InterfaceDecl
 	Classes         []*ClassDecl
 	Functions       []*FuncDecl

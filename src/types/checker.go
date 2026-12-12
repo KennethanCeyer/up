@@ -62,6 +62,8 @@ func newChecker(prog *ast.Program) *Checker {
 	return &Checker{
 		prog: prog,
 		res: &CheckResult{
+			Enums:          make(map[string]*EnumInfo),
+			EnumValues:     make(map[*ast.FieldAccessExpr]*EnumValue),
 			Classes:        make(map[string]*ClassInfo),
 			Interfaces:     make(map[string]*InterfaceInfo),
 			GenericClasses: make(map[string]*ast.ClassDecl),
@@ -261,8 +263,24 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 						break
 					}
 				}
+				if impEn, ok := c.curImports.userEnums[ref.Name]; ok {
+					if en, exists := c.res.Enums[impEn]; exists {
+						if en.IsString {
+							base = TypeString
+						} else {
+							base = TypeInt
+						}
+						break
+					}
+				}
 			}
-			if cls, ok := c.res.Classes[ref.Name]; ok {
+			if en, ok := c.res.Enums[ref.Name]; ok {
+				if en.IsString {
+					base = TypeString
+				} else {
+					base = TypeInt
+				}
+			} else if cls, ok := c.res.Classes[ref.Name]; ok {
 				base = c.classType(cls)
 			} else if iface, ok := c.res.Interfaces[ref.Name]; ok {
 				base = InterfaceOf(iface.Name)
@@ -287,9 +305,62 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 	return base
 }
 
+func (c *Checker) registerEnumDecl(ed *ast.EnumDecl) {
+	if ed == nil {
+		return
+	}
+	info := &EnumInfo{
+		Name:    ed.Name,
+		IntVals: make(map[string]int64),
+		StrVals: make(map[string]string),
+	}
+	hasStr := false
+	hasInt := false
+	var nextInt int64 = 0
+	for _, m := range ed.Members {
+		if m.HasValue && m.IsString {
+			hasStr = true
+			info.StrVals[m.Name] = m.StrVal
+		} else {
+			hasInt = true
+			if m.HasValue {
+				nextInt = m.IntVal
+			}
+			info.IntVals[m.Name] = nextInt
+			nextInt++
+		}
+		info.Order = append(info.Order, m.Name)
+	}
+	if hasStr && hasInt {
+		c.errorf(ed.Pos, "enum %s cannot mix string and integer member values", ed.Name)
+	}
+	info.IsString = hasStr && !hasInt
+	c.res.Enums[ed.Name] = info
+	if info.IsString {
+		c.recordSymbol("enum", ed.Name, TypeString, ed.Pos)
+	} else {
+		c.recordSymbol("enum", ed.Name, TypeInt, ed.Pos)
+	}
+}
+
+func (c *Checker) lookupEnum(name string) *EnumInfo {
+	if c.curImports != nil {
+		if impEn, ok := c.curImports.userEnums[name]; ok {
+			if en, exists := c.res.Enums[impEn]; exists {
+				return en
+			}
+		}
+	}
+	return c.res.Enums[name]
+}
+
 func (c *Checker) run() {
 	c.rootImports = c.buildImportEnv(c.prog.Imports, true)
 	c.curImports = c.rootImports
+
+	for _, ed := range c.prog.Enums {
+		c.registerEnumDecl(ed)
+	}
 
 	// Pass 1: Register all interfaces, concrete classes & generic class templates
 	c.registerInterfacesPass1()
@@ -336,6 +407,12 @@ func (c *Checker) run() {
 	// Pass 2: Register own class fields and method signatures (for concrete classes)
 	concreteClasses := append([]*ClassInfo(nil), c.res.ClassOrder...)
 	for _, cls := range concreteClasses {
+		prevImp := c.curImports
+		if cls.Decl.ModImports != nil {
+			c.curImports = c.buildImportEnv(cls.Decl.ModImports, false)
+		} else {
+			c.curImports = c.rootImports
+		}
 		for idx, f := range cls.Decl.Fields {
 			if _, exists := cls.FieldMap[f.Name]; exists {
 				c.errorf(f.Pos, "duplicate field %s in class %s", f.Name, cls.Name)
@@ -416,7 +493,11 @@ func (c *Checker) run() {
 				}
 				cls.InitOverloads = append(cls.InitOverloads, cf)
 			}
+			if cls.Decl.ModImports != nil && cf.Decl.ModImports == nil {
+				cf.Decl.ModImports = cls.Decl.ModImports
+			}
 		}
+		c.curImports = prevImp
 	}
 
 	// Pass 2.2: Resolve inheritance chains, flatten fields & methods, validate overrides
@@ -437,12 +518,25 @@ func (c *Checker) run() {
 
 	// Pass 2.5: Register top-level functions and receiver functions (including nested receivers)
 	for _, fn := range c.prog.Functions {
+		prevImp := c.curImports
+		if fn.ModImports != nil {
+			c.curImports = c.buildImportEnv(fn.ModImports, false)
+		} else {
+			c.curImports = c.rootImports
+		}
 		c.registerTopFunc(fn)
 		c.hoistNestedReceivers(fn.Body)
+		c.curImports = prevImp
 	}
 
 	// Pass 3: Check class field default expressions
 	for _, cls := range concreteClasses {
+		prevImp := c.curImports
+		if cls.Decl.ModImports != nil {
+			c.curImports = c.buildImportEnv(cls.Decl.ModImports, false)
+		} else {
+			c.curImports = c.rootImports
+		}
 		for _, fi := range cls.OwnFields {
 			if fi.Default != nil {
 				c.curScope = newScope(nil)
@@ -461,6 +555,7 @@ func (c *Checker) run() {
 			c.res.VarTypes[fi.Decl] = fi.Type
 			c.recordSymbol("field", cls.Name+"."+fi.Name, fi.Type, fi.Decl.Pos)
 		}
+		c.curImports = prevImp
 	}
 	// Propagate inferred default field types to subclasses that inherited them
 	for _, cls := range concreteClasses {
@@ -1244,13 +1339,25 @@ func (c *Checker) checkStmt(stmt ast.Stmt) {
 				c.curScope.vars[s.ValueName] = &varEntry{typ: mk, isConst: false, pos: s.Pos}
 				c.recordSymbol("var", s.ValueName, mk, s.Pos)
 			}
+		} else if iterType.Kind == KindString {
+			if s.IndexName != "" && s.IndexName != "_" {
+				c.curScope.vars[s.IndexName] = &varEntry{typ: TypeInt, isConst: false, pos: s.Pos}
+				c.recordSymbol("var", s.IndexName, TypeInt, s.Pos)
+			}
+			if s.ValueName != "_" {
+				c.curScope.vars[s.ValueName] = &varEntry{typ: TypeString, isConst: false, pos: s.Pos}
+				c.recordSymbol("var", s.ValueName, TypeString, s.Pos)
+			}
 		} else if iterType.Kind != KindInvalid {
-			c.errorf(s.Iterable.NodePos(), "for-in loop requires a list or Map, got %s", iterType)
+			c.errorf(s.Iterable.NodePos(), "for-in loop requires a list, Map, or str, got %s", iterType)
 		}
 		c.loopDepth++
 		c.checkBlockStatements(s.Body)
 		c.loopDepth--
 		c.curScope = prev
+
+	case *ast.EnumDecl:
+		c.registerEnumDecl(s)
 
 	case *ast.PassStmt:
 		// explicit no-op
@@ -1716,6 +1823,25 @@ func (c *Checker) checkExprWithExpected(expr ast.Expr, expected *Type) *Type {
 		return c.setExprType(e, c.checkBinaryOp(e.Pos, e.Op, lt, rt))
 
 	case *ast.FieldAccessExpr:
+		if id, ok := e.Object.(*ast.IdentExpr); ok {
+			if _, isVar := c.curScope.lookup(id.Name); !isVar {
+				if en := c.lookupEnum(id.Name); en != nil {
+					if en.IsString {
+						if sv, has := en.StrVals[e.Field]; has {
+							c.res.EnumValues[e] = &EnumValue{IsString: true, StrVal: sv}
+							return c.setExprType(e, TypeString)
+						}
+					} else {
+						if iv, has := en.IntVals[e.Field]; has {
+							c.res.EnumValues[e] = &EnumValue{IsString: false, IntVal: iv}
+							return c.setExprType(e, TypeInt)
+						}
+					}
+					c.errorf(e.Pos, "enum %s has no member %s", en.Name, e.Field)
+					return c.setExprType(e, TypeInvalid)
+				}
+			}
+		}
 		ot := c.checkExpr(e.Object)
 		if ot.Kind == KindInvalid {
 			return c.setExprType(e, TypeInvalid)
@@ -1761,7 +1887,7 @@ func (c *Checker) checkExprWithExpected(expr ast.Expr, expected *Type) *Type {
 			return c.setExprType(e, elem)
 		}
 		if ot.Kind == KindString {
-			return c.setExprType(e, TypeByte)
+			return c.setExprType(e, TypeString)
 		}
 		c.errorf(e.Pos, "type %s is not indexable", ot)
 		return c.setExprType(e, TypeInvalid)

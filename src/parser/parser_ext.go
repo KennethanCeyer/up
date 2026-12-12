@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/KennethanCeyer/up/src/ast"
@@ -956,4 +957,56 @@ func (p *Parser) parseAccessorDecl(vis ast.Visibility) *ast.FuncDecl {
 		Body:       body,
 		Pos:        kindTok.Pos,
 	}
+}
+
+func (p *Parser) parseEnumDecl() *ast.EnumDecl {
+	enumTok := p.advance() // consume 'enum'
+	nameTok, ok := p.expect(token.IDENT)
+	if !ok {
+		return nil
+	}
+	if _, ok := p.expect(token.LBRACE); !ok {
+		return nil
+	}
+	ed := &ast.EnumDecl{Name: nameTok.Value, Pos: enumTok.Pos}
+	for p.cur().Type != token.RBRACE && p.cur().Type != token.EOF {
+		p.skipSemicolons()
+		if p.cur().Type == token.RBRACE {
+			break
+		}
+		mTok, ok := p.expect(token.IDENT)
+		if !ok {
+			p.advance()
+			continue
+		}
+		mem := &ast.EnumMember{Name: mTok.Value, Pos: mTok.Pos}
+		if p.cur().Type == token.ASSIGN {
+			p.advance()
+			mem.HasValue = true
+			if p.cur().Type == token.STRING {
+				mem.IsString = true
+				mem.StrVal = p.advance().Value
+			} else if p.cur().Type == token.SUB && p.peek(1).Type == token.INT {
+				p.advance()
+				vTok := p.advance()
+				val, _ := strconv.ParseInt(strings.ReplaceAll(vTok.Value, "_", ""), 0, 64)
+				mem.IntVal = -val
+			} else if p.cur().Type == token.INT {
+				vTok := p.advance()
+				val, _ := strconv.ParseInt(strings.ReplaceAll(vTok.Value, "_", ""), 0, 64)
+				mem.IntVal = val
+			} else {
+				p.errorf(p.cur().Pos, "enum member %s expects int or str value, got %s", mem.Name, p.cur().Type)
+				p.advance()
+			}
+		}
+		ed.Members = append(ed.Members, mem)
+		if p.cur().Type == token.COMMA {
+			p.advance()
+		}
+		p.skipSemicolons()
+	}
+	p.expect(token.RBRACE)
+	p.skipSemicolons()
+	return ed
 }

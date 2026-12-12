@@ -1,0 +1,184 @@
+# Self-hosted Language Server Protocol (JSON-RPC 2.0) server (`up lsp`)
+
+import io
+import lex_file from lexer
+import Parser from parser
+import TypeChecker from types
+
+func lsp_json_escape(s: str) -> str {
+    sb = StrBuf()
+    for ch in s {
+        if ch == "\"" { sb.append("\\\"") }
+        else if ch == "\\" { sb.append("\\\\") }
+        else if ch == "\n" { sb.append("\\n") }
+        else if ch == "\r" { sb.append("\\r") }
+        else if ch == "\t" { sb.append("\\t") }
+        else { sb.append(ch) }
+    }
+    return sb.str()
+}
+
+func lsp_send(payload: str) {
+    hdr = "Content-Length: " + str(len(payload)) + "\r\n\r\n"
+    io.print(hdr + payload)
+    io.flush()
+}
+
+func lsp_find_str(body: str, key: str) -> str {
+    pat = "\"" + key + "\":\""
+    n = len(body)
+    pn = len(pat)
+    i = 0
+    while i + pn <= n {
+        if body.slice(i, i + pn) == pat {
+            st = i + pn
+            j = st
+            sb = StrBuf()
+            while j < n && body[j] != "\"" {
+                if body[j] == "\\" && j + 1 < n {
+                    j += 1
+                    ec = body[j]
+                    if ec == "n" { sb.append("\n") }
+                    else if ec == "t" { sb.append("\t") }
+                    else if ec == "r" { sb.append("\r") }
+                    else { sb.append(ec) }
+                    j += 1
+                } else {
+                    sb.append(body[j])
+                    j += 1
+                }
+            }
+            return sb.str()
+        }
+        i += 1
+    }
+    return ""
+}
+
+func lsp_find_id(body: str) -> str {
+    pat = "\"id\":"
+    n = len(body)
+    pn = len(pat)
+    i = 0
+    while i + pn <= n {
+        if body.slice(i, i + pn) == pat {
+            st = i + pn
+            while st < n && body[st] == " " { st += 1 }
+            j = st
+            while j < n && body[j] != "," && body[j] != "}" { j += 1 }
+            return body.slice(st, j).trim()
+        }
+        i += 1
+    }
+    return "null"
+}
+
+func lsp_read_exact(n: int) -> str {
+    sb = StrBuf()
+    i = 0
+    while i < n {
+        b = io.read_byte()
+        if b < 0 { break }
+        sb.append_byte(byte(b))
+        i += 1
+    }
+    return sb.str()
+}
+
+func lsp_publish_diags(uri: str, text: str) {
+    toks = lex_file(text, uri)
+    p = Parser(toks)
+    p.parse_program()
+    tc = TypeChecker(p)
+    tc.check_program()
+
+    diags = StrBuf()
+    diags.append("[")
+    cnt = 0
+    for i in range(len(p.errs)) {
+        if cnt > 0 { diags.append(",") }
+        diags.append("{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"up\",\"message\":\"" + lsp_json_escape(p.errs[i]) + "\"}")
+        cnt += 1
+    }
+    for i in range(len(tc.errs)) {
+        if cnt > 0 { diags.append(",") }
+        diags.append("{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"up\",\"message\":\"" + lsp_json_escape(tc.errs[i]) + "\"}")
+        cnt += 1
+    }
+    diags.append("]")
+    msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + lsp_json_escape(uri) + "\",\"diagnostics\":" + diags.str() + "}}"
+    lsp_send(msg)
+}
+
+func lsp_run() -> int {
+    docs = Map<str, str>()
+    while true {
+        clen = -1
+        while true {
+            hdr = io.read_line()
+            if hdr == "" {
+                if clen >= 0 { break }
+                return 0
+            }
+            t = hdr.trim()
+            if t == "" { break }
+            if t.starts_with("Content-Length:") {
+                clen = t.slice(15, len(t)).trim().to_int()
+            }
+        }
+        if clen <= 0 { break }
+        body = lsp_read_exact(clen)
+        method = lsp_find_str(body, "method")
+        id_s = lsp_find_id(body)
+
+        if method == "initialize" {
+            resp = "{\"jsonrpc\":\"2.0\",\"id\":" + id_s + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"definitionProvider\":true},\"serverInfo\":{\"name\":\"up-lsp\",\"version\":\"0.2.0-selfhost\"}}}"
+            lsp_send(resp)
+            continue
+        }
+        if method == "shutdown" {
+            lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id_s + ",\"result\":null}")
+            continue
+        }
+        if method == "exit" {
+            return 0
+        }
+        if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+            uri = lsp_find_str(body, "uri")
+            text = lsp_find_str(body, "text")
+            if uri != "" {
+                docs[uri] = text
+                lsp_publish_diags(uri, text)
+            }
+            continue
+        }
+        if method == "textDocument/hover" {
+            uri = lsp_find_str(body, "uri")
+            info = "up symbol"
+            if docs.has(uri) {
+                toks = lex_file(docs[uri], uri)
+                p = Parser(toks)
+                p.parse_program()
+                tc = TypeChecker(p)
+                tc.check_program()
+                if len(tc.symbols) > 0 {
+                    s0 = tc.symbols[0]
+                    info = s0.kind + " " + s0.name + ": " + s0.ty
+                }
+            }
+            lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id_s + ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```up\\n" + lsp_json_escape(info) + "\\n```\"}}}")
+            continue
+        }
+        if method == "textDocument/completion" {
+            items = "[{\"label\":\"func\",\"kind\":14},{\"label\":\"class\",\"kind\":14},{\"label\":\"enum\",\"kind\":14},{\"label\":\"test\",\"kind\":14},{\"label\":\"up\",\"kind\":14},{\"label\":\"down\",\"kind\":14},{\"label\":\"assert_eq\",\"kind\":3},{\"label\":\"assert_no_leak\",\"kind\":3},{\"label\":\"mem_live\",\"kind\":3}]"
+            lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id_s + ",\"result\":{\"isIncomplete\":false,\"items\":" + items + "}}")
+            continue
+        }
+        if method == "textDocument/definition" {
+            uri = lsp_find_str(body, "uri")
+            lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id_s + ",\"result\":{\"uri\":\"" + lsp_json_escape(uri) + "\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}}}}")
+            continue
+        }
+    }
+    return 0
+}

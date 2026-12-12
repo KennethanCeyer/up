@@ -108,6 +108,84 @@ func (l *Lexer) run() ([]token.Token, error) {
 
 		pos := l.currentPos()
 
+		// Multi-line raw string literal: ```...```
+		if ch == '`' && l.peekAt(1) == '`' && l.peekAt(2) == '`' {
+			l.advance()
+			l.advance()
+			l.advance()
+			var sb strings.Builder
+			closed := false
+			for l.pos < len(l.input) {
+				if l.peek() == '`' && l.peekAt(1) == '`' && l.peekAt(2) == '`' {
+					l.advance()
+					l.advance()
+					l.advance()
+					closed = true
+					break
+				}
+				sb.WriteByte(l.advance())
+			}
+			if !closed {
+				return nil, fmt.Errorf("%s: unterminated multi-line raw string", pos)
+			}
+			l.tokens = append(l.tokens, token.Token{
+				Type:  token.STRING,
+				Value: sb.String(),
+				Pos:   pos,
+			})
+			continue
+		}
+
+		// Multi-line string literal: """..."""
+		if ch == '"' && l.peekAt(1) == '"' && l.peekAt(2) == '"' {
+			l.advance()
+			l.advance()
+			l.advance()
+			var sb strings.Builder
+			closed := false
+			for l.pos < len(l.input) {
+				if l.peek() == '"' && l.peekAt(1) == '"' && l.peekAt(2) == '"' {
+					l.advance()
+					l.advance()
+					l.advance()
+					closed = true
+					break
+				}
+				c := l.advance()
+				if c == '\\' && l.pos < len(l.input) {
+					esc := l.advance()
+					switch esc {
+					case 'n':
+						sb.WriteByte('\n')
+					case 't':
+						sb.WriteByte('\t')
+					case 'r':
+						sb.WriteByte('\r')
+					case '\\':
+						sb.WriteByte('\\')
+					case '"':
+						sb.WriteByte('"')
+					case '0':
+						sb.WriteByte(0)
+					default:
+						sb.WriteByte('\\')
+						sb.WriteByte(esc)
+					}
+					continue
+				}
+				sb.WriteByte(c)
+			}
+			if !closed {
+				return nil, fmt.Errorf("%s: unterminated multi-line string", pos)
+			}
+			l.tokens = append(l.tokens, token.Token{
+				Type:  token.STRING,
+				Value: sb.String(),
+				Pos:   pos,
+			})
+			continue
+		}
+
 		// Interpolated format/template string literal: f"hello {name}" or `hello {name=} {tag|upper}`
 		if ch == '`' {
 			l.advance() // consume '`'

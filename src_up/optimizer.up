@@ -1,0 +1,149 @@
+# Self-hosted up compiler: Static optimizer (scope elision, loop scope elision, direct-escape)
+
+import TokKind from token
+import NodeKind, Node from ast
+import Parser from parser
+
+class Optimizer {
+    p: Parser
+    fn_needs_scope: Map<str, int>
+    direct_escape: Map<str, int>
+    cls_names: Map<str, int>
+
+    func init(p: Parser) {
+        this.p = p
+        this.fn_needs_scope = Map<str, int>()
+        this.direct_escape = Map<str, int>()
+        this.cls_names = Map<str, int>()
+    }
+
+    func expr_allocates(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.UpFlow || n.kind == NodeKind.NewGen || n.kind == NodeKind.ListLit || n.kind == NodeKind.MapLit || n.kind == NodeKind.FreezeExpr {
+            return true
+        }
+        if n.kind == NodeKind.Unary { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.Binary {
+            if n.i1 == TokKind.Plus {
+                # String concat can allocate; conservative if either side allocates or is string literal
+                if this.p.nodes[n.a].kind == NodeKind.StrLit || this.p.nodes[n.b].kind == NodeKind.StrLit { return true }
+            }
+            return this.expr_allocates(n.a) || this.expr_allocates(n.b)
+        }
+        if n.kind == NodeKind.Call {
+            if this.cls_names.has(n.s1) { return true }
+            if n.s1 == "str" || n.s1 == "StrBuf" || n.s1 == "list_fill" || n.s1 == "Error" { return true }
+            if this.fn_needs_scope.has(n.s1) && this.fn_needs_scope[n.s1] == 1 { return true }
+            for i in range(len(n.kids)) {
+                if this.expr_allocates(n.kids[i]) { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.MethodCall {
+            if n.s1 == "slice" || n.s1 == "str" || n.s1 == "to_str" || n.s1 == "to_float" || n.s1 == "to_bytes" || n.s1 == "to" || n.s1 == "to_array" || n.s1 == "read_all" || n.s1 == "args" || n.s1 == "sha256" || n.s1 == "split" || n.s1 == "trim" {
+                return true
+            }
+            if this.expr_allocates(n.a) { return true }
+            for i in range(len(n.kids)) {
+                if this.expr_allocates(n.kids[i]) { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.Field { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.Index { return this.expr_allocates(n.a) || this.expr_allocates(n.b) }
+        if n.kind == NodeKind.DownFlow { return this.expr_allocates(n.a) }
+        return false
+    }
+
+    func block_ends_return(bid: int) -> bool {
+        if bid < 0 { return false }
+        b = this.p.nodes[bid]
+        if b.kind != NodeKind.Block || len(b.kids) == 0 { return false }
+        last = this.p.nodes[b.kids[len(b.kids) - 1]]
+        return last.kind == NodeKind.ReturnStmt
+    }
+
+    func stmt_needs_scope(id: int, skip_ret_branches: bool) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if this.stmt_needs_scope(n.kids[i], skip_ret_branches) { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.VarAssign { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.FieldAssign { return this.expr_allocates(n.a) || this.expr_allocates(n.b) }
+        if n.kind == NodeKind.IndexAssign { return this.expr_allocates(n.a) || this.expr_allocates(n.b) || this.expr_allocates(n.c) }
+        if n.kind == NodeKind.IfStmt {
+            if this.expr_allocates(n.a) { return true }
+            if !(skip_ret_branches && this.block_ends_return(n.b)) {
+                if this.stmt_needs_scope(n.b, skip_ret_branches) { return true }
+            }
+            if n.c >= 0 && !(skip_ret_branches && this.block_ends_return(n.c)) {
+                if this.stmt_needs_scope(n.c, skip_ret_branches) { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.WhileStmt { return this.expr_allocates(n.a) || this.stmt_needs_scope(n.b, skip_ret_branches) }
+        if n.kind == NodeKind.ForStmt {
+            if n.i1 == 1 { return true }
+            return this.expr_allocates(n.a) || this.expr_allocates(n.b) || this.stmt_needs_scope(n.c, skip_ret_branches)
+        }
+        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ExprStmt || n.kind == NodeKind.DropStmt { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.AssertStmt { return this.expr_allocates(n.a) || this.expr_allocates(n.b) }
+        if n.kind == NodeKind.TryCatch || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.OutStmt || n.kind == NodeKind.WithStmt { return true }
+        if n.kind == NodeKind.MultiAssign { return this.expr_allocates(n.a) }
+        return false
+    }
+
+    func analyze() {
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            this.cls_names[cn.s1] = 1
+        }
+        # Monotonic fixed-point for funcNeedsScope (handles recursion like checkTree cleanly)
+        changed = true
+        pass_n = 0
+        while changed && pass_n < 16 {
+            changed = false
+            pass_n += 1
+            for i in range(len(this.p.funcs)) {
+                fn = this.p.nodes[this.p.funcs[i]]
+                prev = 0
+                if this.fn_needs_scope.has(fn.s1) { prev = this.fn_needs_scope[fn.s1] }
+                if prev == 0 && fn.a >= 0 && this.stmt_needs_scope(fn.a, false) {
+                    this.fn_needs_scope[fn.s1] = 1
+                    changed = true
+                }
+            }
+            for i in range(len(this.p.classes)) {
+                cn = this.p.nodes[this.p.classes[i]]
+                for m in range(len(cn.kids)) {
+                    mn = this.p.nodes[cn.kids[m]]
+                    prev = 0
+                    if this.fn_needs_scope.has(mn.s1) { prev = this.fn_needs_scope[mn.s1] }
+                    if prev == 0 && mn.a >= 0 && this.stmt_needs_scope(mn.a, false) {
+                        this.fn_needs_scope[mn.s1] = 1
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    func needs_func_scope(fname: str) -> bool {
+        if this.fn_needs_scope.has(fname) {
+            return this.fn_needs_scope[fname] == 1
+        }
+        return false
+    }
+
+    func needs_block_scope(bid: int) -> bool {
+        if bid < 0 { return false }
+        b = this.p.nodes[bid]
+        if b.i1 == 1 { return true }
+        return this.stmt_needs_scope(bid, true)
+    }
+}

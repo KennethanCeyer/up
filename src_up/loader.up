@@ -1,0 +1,95 @@
+# Self-hosted up compiler: Multi-file recursive module loader
+
+import file
+import Tok from token
+import lex_file from lexer
+import Node from ast
+import Parser from parser
+
+func loader_is_stdlib(mod_path: str) -> bool {
+    if mod_path == "os" || mod_path == "file" || mod_path == "path" { return true }
+    if mod_path == "process" || mod_path == "crypto" || mod_path == "math" { return true }
+    if mod_path == "strings" || mod_path == "json" || mod_path == "regex" { return true }
+    if mod_path == "time" || mod_path == "random" || mod_path == "net" { return true }
+    if mod_path == "http" || mod_path == "socket" || mod_path == "errors" { return true }
+    if mod_path == "logging" || mod_path == "lock" || mod_path == "bytes" { return true }
+    return false
+}
+
+func loader_dir_of(p: str) -> str {
+    n = len(p)
+    i = n - 1
+    while i >= 0 {
+        if p[i] == "/" {
+            if i == 0 { return "/" }
+            return p.slice(0, i)
+        }
+        i -= 1
+    }
+    return "."
+}
+
+func loader_locate(mod_path: str, cur_dir: str, root_dir: str) -> str {
+    c1 = cur_dir + "/" + mod_path + ".up"
+    if file.exists(c1) { return c1 }
+    c2 = cur_dir + "/" + mod_path + "/mod.up"
+    if file.exists(c2) { return c2 }
+    c3 = root_dir + "/" + mod_path + ".up"
+    if file.exists(c3) { return c3 }
+    c4 = root_dir + "/" + mod_path + "/mod.up"
+    if file.exists(c4) { return c4 }
+    par = loader_dir_of(root_dir)
+    c5 = par + "/" + mod_path + ".up"
+    if file.exists(c5) { return c5 }
+    c6 = par + "/" + mod_path + "/mod.up"
+    if file.exists(c6) { return c6 }
+    return ""
+}
+
+func loader_collect_deps(src: str, cur_file: str, root_dir: str, visited: Map<str, int>, order: list<str>, srcs: Map<str, str>) -> nil {
+    cur_dir = loader_dir_of(cur_file)
+    toks = lex_file(src, cur_file)
+    p = Parser(toks)
+    p.parse_program()
+    for i in range(len(p.imports)) {
+        imp = p.nodes[p.imports[i]]
+        mp = imp.s1
+        if loader_is_stdlib(mp) { continue }
+        target = loader_locate(mp, cur_dir, root_dir)
+        if target == "" { continue }
+        if visited.has(target) { continue }
+        visited[target] = 1
+        sub_src = file.read_all(target)
+        srcs[target] = sub_src
+        loader_collect_deps(sub_src, target, root_dir, visited, order, srcs)
+        order.push(target)
+    }
+}
+
+func loader_parse_with_imports(entry_path: str, entry_src: str) -> Parser {
+    root_dir = loader_dir_of(entry_path)
+    visited = Map<str, int>()
+    visited[entry_path] = 1
+    order = list<str>()
+    srcs = Map<str, str>()
+    loader_collect_deps(entry_src, entry_path, root_dir, visited, order, srcs)
+
+    # Concatenate token streams in topological dependency order, preserving each token's .file and .line!
+    all_toks = list<Tok>()
+    for i in range(len(order)) {
+        fp = order[i]
+        mtoks = lex_file(srcs[fp], fp)
+        # Drop EOF token of imported module before concatenating
+        mn = len(mtoks) - 1
+        for j in range(mn) {
+            all_toks.push(mtoks[j])
+        }
+    }
+    etoks = lex_file(entry_src, entry_path)
+    for j in range(len(etoks)) {
+        all_toks.push(etoks[j])
+    }
+    p = Parser(all_toks)
+    p.parse_program()
+    return p
+}

@@ -78,6 +78,8 @@ declare double @llvm.fabs.f64(double)
 @up_g_err_jmp      = internal thread_local global [320 x i8] zeroinitializer, align 16
 @up_g_err_active   = internal thread_local global i8 0, align 1
 @up_g_err_msg      = internal thread_local global ptr null, align 8
+@up_g_char_tbl     = internal global [512 x i8] zeroinitializer, align 16
+@up_g_char_tbl_ok  = internal global i8 0, align 1
 
 ; === Runtime constant format strings ===
 @.rt_fmt_err       = private unnamed_addr constant [28 x i8] c"runtime error at %d:%d: %s\0A\00", align 1
@@ -2662,6 +2664,40 @@ ok:
   %ep = getelementptr i8, ptr %s, i64 %idx
   %b = load i8, ptr %ep
   ret i8 %b
+}
+
+define internal i64 @up_str_byte_at_i64(ptr %s, i64 %idx) inlinehint {
+entry:
+  %b = call i8 @up_str_byte_at(ptr %s, i64 %idx, i32 0, i32 0)
+  %r = zext i8 %b to i64
+  ret i64 %r
+}
+
+define internal ptr @up_str_char_at(ptr %s, i64 %idx, i32 %line, i32 %col) inlinehint {
+entry:
+  %inited = load i8, ptr @up_g_char_tbl_ok
+  %need = icmp eq i8 %inited, 0
+  br i1 %need, label %init_loop, label %lookup
+init_loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %init_body ]
+  %done = icmp uge i64 %i, 256
+  br i1 %done, label %init_fin, label %init_body
+init_body:
+  %off = shl i64 %i, 1
+  %p = getelementptr [512 x i8], ptr @up_g_char_tbl, i64 0, i64 %off
+  %b8 = trunc i64 %i to i8
+  store i8 %b8, ptr %p
+  %ni = add i64 %i, 1
+  br label %init_loop
+init_fin:
+  store i8 1, ptr @up_g_char_tbl_ok
+  br label %lookup
+lookup:
+  %b = call i8 @up_str_byte_at(ptr %s, i64 %idx, i32 %line, i32 %col)
+  %bi = zext i8 %b to i64
+  %boff = shl i64 %bi, 1
+  %res = getelementptr [512 x i8], ptr @up_g_char_tbl, i64 0, i64 %boff
+  ret ptr %res
 }
 
 define internal i32 @up_str_cmp(ptr %a_in, ptr %b_in) inlinehint {

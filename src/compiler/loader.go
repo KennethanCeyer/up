@@ -20,6 +20,7 @@ type moduleLoader struct {
 	inProgress map[string]bool
 	stack      []string
 	nextID     int
+	outEnums   []*ast.EnumDecl
 	outClasses []*ast.ClassDecl
 	outFuncs   []*ast.FuncDecl
 	byKey      map[string]*ast.ResolvedModule // module lookup key -> resolved module
@@ -51,6 +52,7 @@ func ResolveImports(prog *ast.Program, baseDir string) error {
 	if len(ml.byKey) > 0 {
 		prog.ResolvedModules = ml.byKey
 		// Prepend loaded module declarations before root program declarations
+		prog.Enums = append(ml.outEnums, prog.Enums...)
 		prog.Classes = append(ml.outClasses, prog.Classes...)
 		prog.Functions = append(ml.outFuncs, prog.Functions...)
 	}
@@ -197,11 +199,23 @@ func (ml *moduleLoader) loadModuleFile(absPath, modKey string) (*ast.ResolvedMod
 		ModulePath:   modKey,
 		ExportsFuncs: make(map[string]string),
 		ExportsClass: make(map[string]string),
+		ExportsEnums: make(map[string]string),
 		PrivateNames: make(map[string]bool),
 	}
 
 	fnRenames := make(map[string]string)
 	clsRenames := make(map[string]string)
+
+	for _, en := range subProg.Enums {
+		orig := en.Name
+		pref := prefix + orig
+		clsRenames[orig] = pref
+		if strings.HasPrefix(orig, "_") {
+			rm.PrivateNames[orig] = true
+		} else {
+			rm.ExportsEnums[orig] = pref
+		}
+	}
 
 	for _, cls := range subProg.Classes {
 		orig := cls.Name
@@ -228,6 +242,10 @@ func (ml *moduleLoader) loadModuleFile(absPath, modKey string) (*ast.ResolvedMod
 	}
 
 	// Rewrite internal module declarations & references so modules never collide globally
+	for _, en := range subProg.Enums {
+		en.Name = clsRenames[en.Name]
+		ml.outEnums = append(ml.outEnums, en)
+	}
 	for _, cls := range subProg.Classes {
 		cls.Name = clsRenames[cls.Name]
 		cls.ModImports = subProg.Imports

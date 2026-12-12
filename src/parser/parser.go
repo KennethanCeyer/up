@@ -95,6 +95,10 @@ func (p *Parser) parseProgram() *ast.Program {
 			if td := p.parseTypeDecl(); td != nil {
 				prog.TypeDecls = append(prog.TypeDecls, td)
 			}
+		case token.ENUM:
+			if ed := p.parseEnumDecl(); ed != nil {
+				prog.Enums = append(prog.Enums, ed)
+			}
 		case token.INTERFACE:
 			if id := p.parseInterfaceDecl(); id != nil {
 				prog.Interfaces = append(prog.Interfaces, id)
@@ -726,6 +730,8 @@ func (p *Parser) parseStmt() ast.Stmt {
 		}
 	case token.FUNC:
 		return p.parseFuncDecl(false)
+	case token.ENUM:
+		return p.parseEnumDecl()
 	case token.IDENT:
 		if p.cur().Value == "out" && p.isOutStmtStart() {
 			return p.parseOutStmt()

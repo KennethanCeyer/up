@@ -32,7 +32,8 @@ const (
 	SIDE     TokenType = "SIDE"
 	MATCH    TokenType = "MATCH"
 	FUNC     TokenType = "FUNC"
-	CLASS    TokenType = "CLASS"
+	CLASS     TokenType = "CLASS"
+	ENUM      TokenType = "ENUM"
 	INTERFACE TokenType = "INTERFACE"
 	THIS     TokenType = "THIS"
 	SUPER    TokenType = "SUPER"
@@ -140,6 +141,7 @@ var keywords = map[string]TokenType{
 	"match":    MATCH,
 	"func":      FUNC,
 	"class":     CLASS,
+	"enum":      ENUM,
 	"interface": INTERFACE,
 	"this":      THIS,
 	"super":    SUPER,
