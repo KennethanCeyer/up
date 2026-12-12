@@ -91,6 +91,12 @@ func (ml *moduleLoader) locateModuleFile(imp *ast.ImportDecl, curDir string) (st
 			filepath.Join(ml.baseDir, rel, "mod.up"),
 		)
 	}
+	if parentDir := filepath.Dir(ml.baseDir); parentDir != ml.baseDir {
+		candidates = append(candidates,
+			filepath.Join(parentDir, rel+".up"),
+			filepath.Join(parentDir, rel, "mod.up"),
+		)
+	}
 	for _, cand := range candidates {
 		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
 			abs, err := filepath.Abs(cand)
@@ -169,6 +175,9 @@ func (ml *moduleLoader) loadModuleFile(absPath, modKey string) (*ast.ResolvedMod
 	toks, err := lexer.Tokenize(string(data))
 	if err != nil {
 		return nil, fmt.Errorf("lexer error in module %s: %w", absPath, err)
+	}
+	for i := range toks {
+		toks[i].Pos.File = absPath
 	}
 	subProg, parseErrs := parser.Parse(toks)
 	if len(parseErrs) > 0 {

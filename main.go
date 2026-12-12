@@ -189,6 +189,12 @@ func main() {
 				}
 			case a == "--no-cache":
 				opts.NoCache = true
+			case a == "--coverage" || a == "-cov":
+				opts.Coverage = true
+			case a == "--cov-profile" && i+1 < len(args):
+				i++
+				opts.Coverage = true
+				opts.CovProfile = args[i]
 			case strings.HasPrefix(a, "-O") && len(a) == 3:
 				opts.OptLevel = a[2:]
 			default:
@@ -210,6 +216,17 @@ func main() {
 			} else {
 				fmt.Printf("FAIL  %-34s  %4dms  (%s): %s\n", tc.Name, tc.DurationMs, rel, tc.Error)
 			}
+		}
+		if opts.Coverage && suite.CovTotal > 0 {
+			fmt.Println("\ncoverage:")
+			for _, fc := range suite.CovFiles {
+				rel, _ := filepath.Rel(".", fc.File)
+				if rel == "" {
+					rel = fc.File
+				}
+				fmt.Printf("  %-44s  %4d/%-4d  %5.1f%%\n", rel, fc.Covered, fc.Total, fc.Percent)
+			}
+			fmt.Printf("  %-44s  %4d/%-4d  %5.1f%%\n", "TOTAL", suite.CovCovered, suite.CovTotal, suite.CovPercent)
 		}
 		fmt.Printf("\nup test: %d passed, %d failed (cache hits: %d, total: %dms)\n",
 			suite.Passed, suite.Failed, suite.CacheHits, suite.TotalMs)

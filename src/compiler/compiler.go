@@ -64,12 +64,25 @@ func CompileSource(src string) (*CompileResult, error) {
 }
 
 func CompileSourceWithDir(src, baseDir string) (*CompileResult, error) {
+	return CompileSourceWithOpts(src, baseDir, codegen.BuildOptions{})
+}
+
+func CompileSourceWithOpts(src, baseDir string, opts codegen.BuildOptions) (*CompileResult, error) {
 	prog, checkRes, err := CheckSourceWithDir(src, baseDir)
 	if err != nil {
 		return &CompileResult{Program: prog, Check: checkRes}, err
 	}
 	optInfo := optimizer.Optimize(prog, checkRes)
-	ir, err := codegen.GenerateLLVM(prog, checkRes, optInfo)
+	var ir string
+	if opts.Coverage {
+		covFile := opts.CoverageFile
+		if covFile == "" {
+			covFile = "<source>"
+		}
+		ir, err = codegen.GenerateLLVMWithCoverage(prog, checkRes, optInfo, covFile, opts.CoverageMaxLine)
+	} else {
+		ir, err = codegen.GenerateLLVM(prog, checkRes, optInfo)
+	}
 	if err != nil {
 		return &CompileResult{Program: prog, Check: checkRes, Opt: optInfo}, err
 	}
@@ -87,7 +100,7 @@ func BuildSource(src string, opts codegen.BuildOptions) (*CompileResult, error) 
 }
 
 func BuildSourceWithDir(src, baseDir string, opts codegen.BuildOptions) (*CompileResult, error) {
-	res, err := CompileSourceWithDir(src, baseDir)
+	res, err := CompileSourceWithOpts(src, baseDir, opts)
 	if err != nil {
 		return res, err
 	}

@@ -10,9 +10,12 @@ import (
 )
 
 type BuildOptions struct {
-	OptLevel   string // "0", "2", "3" (default "2")
-	Target     string // optional cross-compile target triple (e.g. "aarch64-linux-gnu")
-	OutputPath string
+	OptLevel        string // "0", "2", "3" (default "2")
+	Target          string // optional cross-compile target triple (e.g. "aarch64-linux-gnu")
+	OutputPath      string
+	Coverage        bool   // emit lightweight LLVM line-coverage counters
+	CoverageFile    string // source path label for coverage report
+	CoverageMaxLine int    // if > 0, ignore synthesized lines past this line number
 }
 
 // CompileLLVM lowers a single pure LLVM 18 IR module directly into a native executable binary.

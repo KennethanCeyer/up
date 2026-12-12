@@ -68,6 +68,11 @@ type sideThunkSpec struct {
 	entryName string
 }
 
+type covPoint struct {
+	file string
+	line int
+}
+
 type LLVMGenerator struct {
 	prog       *ast.Program
 	res        *types.CheckResult
@@ -88,6 +93,13 @@ type LLVMGenerator struct {
 	fnScopeCache    map[*types.CheckedFunc]bool
 	fnScopeVisiting map[*types.CheckedFunc]bool
 
+	// Lightweight line coverage instrumentation
+	covEnabled   bool
+	covFile      string
+	covMaxLine   int
+	covKeyToIdx  map[covPoint]int
+	covPoints    []covPoint
+
 	// Per-function state
 	curFunc      *types.CheckedFunc
 	entryBuf     strings.Builder
@@ -107,6 +119,10 @@ type LLVMGenerator struct {
 }
 
 func GenerateLLVM(prog *ast.Program, res *types.CheckResult, opt *optimizer.OptInfo) (string, error) {
+	return GenerateLLVMWithCoverage(prog, res, opt, "", 0)
+}
+
+func GenerateLLVMWithCoverage(prog *ast.Program, res *types.CheckResult, opt *optimizer.OptInfo, covFile string, covMaxLine int) (string, error) {
 	if opt == nil {
 		opt = optimizer.Optimize(prog, res)
 	}
@@ -118,6 +134,10 @@ func GenerateLLVM(prog *ast.Program, res *types.CheckResult, opt *optimizer.OptI
 		}
 	}
 	g := &LLVMGenerator{
+		covEnabled:  covFile != "",
+		covFile:     covFile,
+		covMaxLine:  covMaxLine,
+		covKeyToIdx: make(map[covPoint]int),
 		prog:       prog,
 		res:        res,
 		opt:        opt,
@@ -618,6 +638,10 @@ func (g *LLVMGenerator) generate() (string, error) {
 			continue
 		}
 		g.emitClassConstructor(cls)
+	}
+
+	if g.covEnabled && len(g.covPoints) > 0 {
+		g.emitCoverageTables()
 	}
 
 	if mainFn, ok := g.res.Functions["user_main"]; ok {
@@ -1241,6 +1265,9 @@ func (g *LLVMGenerator) emitEntryMain(mainFn *types.CheckedFunc) {
 		g.funcs.WriteString("  call void @up_scope_exit(i32 %root_scope)\n")
 		g.funcs.WriteString("  call void @up_verify_no_leaks()\n")
 		g.funcs.WriteString("  call void @up_thread_cleanup()\n")
+		if g.covEnabled && len(g.covPoints) > 0 {
+			g.funcs.WriteString("  call void @up_cov_dump()\n")
+		}
 		g.funcs.WriteString("  %code32 = trunc i64 %code64 to i32\n")
 		g.funcs.WriteString("  ret i32 %code32\n")
 	} else {
@@ -1248,6 +1275,9 @@ func (g *LLVMGenerator) emitEntryMain(mainFn *types.CheckedFunc) {
 		g.funcs.WriteString("  call void @up_scope_exit(i32 %root_scope)\n")
 		g.funcs.WriteString("  call void @up_verify_no_leaks()\n")
 		g.funcs.WriteString("  call void @up_thread_cleanup()\n")
+		if g.covEnabled && len(g.covPoints) > 0 {
+			g.funcs.WriteString("  call void @up_cov_dump()\n")
+		}
 		g.funcs.WriteString("  ret i32 0\n")
 	}
 	g.funcs.WriteString("}\n")
@@ -1284,9 +1314,83 @@ func (g *LLVMGenerator) emitScopedBlock(blk *ast.BlockStmt) {
 	g.vscope = prevVScope
 }
 
+func (g *LLVMGenerator) emitCoverageHit(pos token.Pos) {
+	if !g.covEnabled || pos.Line <= 0 {
+		return
+	}
+	f := pos.File
+	if f == "" {
+		if g.covMaxLine > 0 && pos.Line > g.covMaxLine {
+			return
+		}
+		f = g.covFile
+	}
+	key := covPoint{file: f, line: pos.Line}
+	idx, ok := g.covKeyToIdx[key]
+	if !ok {
+		idx = len(g.covPoints)
+		g.covKeyToIdx[key] = idx
+		g.covPoints = append(g.covPoints, key)
+	}
+	p := g.nextTmp()
+	v := g.nextTmp()
+	n := g.nextTmp()
+	g.emit("%s = getelementptr i64, ptr @up_cov_hits, i64 %d", p, idx)
+	g.emit("%s = load i64, ptr %s", v, p)
+	g.emit("%s = add i64 %s, 1", n, v)
+	g.emit("store i64 %s, ptr %s", n, p)
+}
+
+func (g *LLVMGenerator) emitCoverageTables() {
+	m := len(g.covPoints)
+	if m == 0 {
+		return
+	}
+	fmtSym := g.internString("UP_COV|%s|%d|%lld\n")
+	lineElems := make([]string, m)
+	fileElems := make([]string, m)
+	for i, pt := range g.covPoints {
+		lineElems[i] = fmt.Sprintf("i32 %d", pt.line)
+		fileElems[i] = fmt.Sprintf("ptr %s", g.internString(pt.file))
+	}
+	fmt.Fprintf(&g.globals, "@up_cov_hits = internal global [%d x i64] zeroinitializer, align 8\n", m)
+	fmt.Fprintf(&g.globals, "@up_cov_lines = private unnamed_addr constant [%d x i32] [ %s ], align 4\n", m, strings.Join(lineElems, ", "))
+	fmt.Fprintf(&g.globals, "@up_cov_files = private unnamed_addr constant [%d x ptr] [ %s ], align 8\n", m, strings.Join(fileElems, ", "))
+	fmt.Fprintf(&g.funcs, `define internal void @up_cov_dump() {
+entry:
+  br label %%loop
+loop:
+  %%i = phi i64 [ 0, %%entry ], [ %%ni, %%body ]
+  %%done = icmp uge i64 %%i, %d
+  br i1 %%done, label %%fin, label %%body
+body:
+  %%fp = getelementptr [%d x ptr], ptr @up_cov_files, i64 0, i64 %%i
+  %%fn = load ptr, ptr %%fp
+  %%lp = getelementptr [%d x i32], ptr @up_cov_lines, i64 0, i64 %%i
+  %%ln = load i32, ptr %%lp
+  %%hp = getelementptr [%d x i64], ptr @up_cov_hits, i64 0, i64 %%i
+  %%hv = load i64, ptr %%hp
+  call i32 (ptr, ...) @printf(ptr %s, ptr %%fn, i32 %%ln, i64 %%hv)
+  %%ni = add i64 %%i, 1
+  br label %%loop
+fin:
+  call i32 @fflush(ptr null)
+  ret void
+}
+
+`, m, m, m, m, fmtSym)
+}
+
 func (g *LLVMGenerator) emitStmt(stmt ast.Stmt) {
 	if g.terminated {
 		return
+	}
+	if g.covEnabled {
+		switch stmt.(type) {
+		case *ast.BlockStmt, *ast.FuncDecl:
+		default:
+			g.emitCoverageHit(stmt.NodePos())
+		}
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:

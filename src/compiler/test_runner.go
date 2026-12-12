@@ -20,11 +20,21 @@ import (
 )
 
 type TestOptions struct {
-	Filter   string
-	Workers  int
-	OptLevel string
-	NoCache  bool
-	CacheDir string
+	Filter     string
+	Workers    int
+	OptLevel   string
+	NoCache    bool
+	CacheDir   string
+	Coverage   bool
+	CovProfile string
+}
+
+type FileCoverage struct {
+	File    string
+	Covered int
+	Total   int
+	Percent float64
+	Lines   map[int]int64
 }
 
 type TestCaseResult struct {
@@ -36,11 +46,15 @@ type TestCaseResult struct {
 }
 
 type TestSuiteResult struct {
-	Cases     []TestCaseResult
-	Passed    int
-	Failed    int
-	CacheHits int
-	TotalMs   int64
+	Cases      []TestCaseResult
+	Passed     int
+	Failed     int
+	CacheHits  int
+	TotalMs    int64
+	CovFiles   []FileCoverage
+	CovCovered int
+	CovTotal   int
+	CovPercent float64
 }
 
 func DiscoverTestFiles(targets []string) ([]string, error) {
@@ -122,6 +136,7 @@ func RunTestSuite(targets []string, opts TestOptions) (*TestSuiteResult, error) 
 	}
 	type fileOut struct {
 		cases    []TestCaseResult
+		covHits  map[string]map[int]int64
 		cacheHit bool
 		err      error
 	}
@@ -143,14 +158,15 @@ func RunTestSuite(targets []string, opts TestOptions) (*TestSuiteResult, error) 
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				cases, hit, rerr := runSingleTestFile(job.path, opts, cacheDir)
-				results[job.idx] = fileOut{cases: cases, cacheHit: hit, err: rerr}
+				cases, covHits, hit, rerr := runSingleTestFile(job.path, opts, cacheDir)
+				results[job.idx] = fileOut{cases: cases, covHits: covHits, cacheHit: hit, err: rerr}
 			}
 		}()
 	}
 	wg.Wait()
 
 	suite := &TestSuiteResult{}
+	mergedCov := make(map[string]map[int]int64)
 	for i, r := range results {
 		if r.err != nil {
 			suite.Cases = append(suite.Cases, TestCaseResult{
@@ -173,24 +189,79 @@ func RunTestSuite(targets []string, opts TestOptions) (*TestSuiteResult, error) 
 				suite.Failed++
 			}
 		}
+		for f, lineMap := range r.covHits {
+			dst := mergedCov[f]
+			if dst == nil {
+				dst = make(map[int]int64)
+				mergedCov[f] = dst
+			}
+			for ln, cnt := range lineMap {
+				dst[ln] += cnt
+			}
+		}
+	}
+	if opts.Coverage && len(mergedCov) > 0 {
+		var fnames []string
+		for f := range mergedCov {
+			fnames = append(fnames, f)
+		}
+		sort.Strings(fnames)
+		var profBuf strings.Builder
+		profBuf.WriteString("mode: count\n")
+		for _, f := range fnames {
+			lm := mergedCov[f]
+			cov, tot := 0, len(lm)
+			var lns []int
+			for ln := range lm {
+				lns = append(lns, ln)
+			}
+			sort.Ints(lns)
+			for _, ln := range lns {
+				hits := lm[ln]
+				if hits > 0 {
+					cov++
+				}
+				fmt.Fprintf(&profBuf, "%s:%d.1,%d.1 1 %d\n", f, ln, ln, hits)
+			}
+			pct := 0.0
+			if tot > 0 {
+				pct = float64(cov) * 100.0 / float64(tot)
+			}
+			suite.CovFiles = append(suite.CovFiles, FileCoverage{
+				File:    f,
+				Covered: cov,
+				Total:   tot,
+				Percent: pct,
+				Lines:   lm,
+			})
+			suite.CovCovered += cov
+			suite.CovTotal += tot
+		}
+		if suite.CovTotal > 0 {
+			suite.CovPercent = float64(suite.CovCovered) * 100.0 / float64(suite.CovTotal)
+		}
+		if opts.CovProfile != "" {
+			_ = os.WriteFile(opts.CovProfile, []byte(profBuf.String()), 0644)
+		}
 	}
 	suite.TotalMs = time.Since(start).Milliseconds()
 	return suite, nil
 }
 
-func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]TestCaseResult, bool, error) {
+func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]TestCaseResult, map[string]map[int]int64, bool, error) {
 	rawBytes, err := os.ReadFile(filePath)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	rawSrc := string(rawBytes)
+	rawLineCount := strings.Count(rawSrc, "\n") + 1
 	toks, err := lexer.Tokenize(rawSrc)
 	if err != nil {
-		return nil, false, fmt.Errorf("lex error in %s: %w", filePath, err)
+		return nil, nil, false, fmt.Errorf("lex error in %s: %w", filePath, err)
 	}
 	prog, errs := parser.Parse(toks)
 	if len(errs) > 0 {
-		return nil, false, fmt.Errorf("parse error in %s:\n  %s", filePath, strings.Join(errs, "\n  "))
+		return nil, nil, false, fmt.Errorf("parse error in %s:\n  %s", filePath, strings.Join(errs, "\n  "))
 	}
 
 	type testEntry struct {
@@ -208,7 +279,7 @@ func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]Te
 		matched = append(matched, testEntry{fnName: fn.Name, testName: fn.TestName})
 	}
 	if len(matched) == 0 {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	// Synthesize isolated per-test harness main() with leak checks and timing
@@ -246,8 +317,30 @@ func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]Te
 	harness.WriteString("}\n")
 
 	fullSrc := harness.String()
-	sum := sha256.Sum256([]byte("v1|" + opts.OptLevel + "|" + fullSrc))
-	key := hex.EncodeToString(sum[:12])
+	covTag := "0"
+	if opts.Coverage {
+		covTag = "1"
+	}
+	h := sha256.New()
+	h.Write([]byte("v3|" + opts.OptLevel + "|cov=" + covTag + "|" + fullSrc))
+	baseDir := filepath.Dir(filePath)
+	parentDir := filepath.Dir(baseDir)
+	for _, imp := range prog.Imports {
+		rel := filepath.FromSlash(imp.ModulePath)
+		for _, cand := range []string{
+			filepath.Join(baseDir, rel+".up"),
+			filepath.Join(baseDir, rel, "mod.up"),
+			filepath.Join(parentDir, rel+".up"),
+			filepath.Join(parentDir, rel, "mod.up"),
+		} {
+			if b, err := os.ReadFile(cand); err == nil {
+				h.Write([]byte("|dep:" + cand + "|"))
+				h.Write(b)
+				break
+			}
+		}
+	}
+	key := hex.EncodeToString(h.Sum(nil)[:12])
 
 	var binPath string
 	cacheHit := false
@@ -259,7 +352,7 @@ func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]Te
 	} else {
 		tmpDir, err := os.MkdirTemp("", "up-test-*")
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		defer os.RemoveAll(tmpDir)
 		binPath = filepath.Join(tmpDir, "uptest")
@@ -268,10 +361,13 @@ func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]Te
 	if !cacheHit {
 		tmpBin := binPath + fmt.Sprintf(".tmp.%d", time.Now().UnixNano())
 		if _, err := BuildSourceWithDir(fullSrc, filepath.Dir(filePath), codegen.BuildOptions{
-			OptLevel:   opts.OptLevel,
-			OutputPath: tmpBin,
+			OptLevel:        opts.OptLevel,
+			OutputPath:      tmpBin,
+			Coverage:        opts.Coverage,
+			CoverageFile:    filePath,
+			CoverageMaxLine: rawLineCount,
 		}); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		if err := os.Rename(tmpBin, binPath); err != nil {
 			binPath = tmpBin
@@ -283,6 +379,7 @@ func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]Te
 	outStr := string(outBytes)
 
 	var cases []TestCaseResult
+	covHits := make(map[string]map[int]int64)
 	for _, line := range strings.Split(outStr, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "UP_TEST_PASS|") {
@@ -297,10 +394,20 @@ func runSingleTestFile(filePath string, opts TestOptions, cacheDir string) ([]Te
 				errMsg = parts[3]
 			}
 			cases = append(cases, TestCaseResult{File: filePath, Name: parts[1], Passed: false, DurationMs: ms, Error: errMsg})
+		} else if strings.HasPrefix(line, "UP_COV|") {
+			parts := strings.SplitN(line, "|", 4)
+			if len(parts) == 4 {
+				ln, _ := strconv.Atoi(parts[2])
+				hits, _ := strconv.ParseInt(parts[3], 10, 64)
+				if covHits[parts[1]] == nil {
+					covHits[parts[1]] = make(map[int]int64)
+				}
+				covHits[parts[1]][ln] += hits
+			}
 		}
 	}
 	if len(cases) == 0 && runErr != nil {
-		return nil, cacheHit, fmt.Errorf("test binary crashed: %v\n%s", runErr, outStr)
+		return nil, nil, cacheHit, fmt.Errorf("test binary crashed: %v\n%s", runErr, outStr)
 	}
-	return cases, cacheHit, nil
+	return cases, covHits, cacheHit, nil
 }

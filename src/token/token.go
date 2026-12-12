@@ -3,6 +3,7 @@ package token
 import "fmt"
 
 type Pos struct {
+	File   string
 	Line   int
 	Col    int
 	Offset int
