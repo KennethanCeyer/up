@@ -50,11 +50,15 @@ class Codegen {
     cur_ret: str
     cur_scope: str
     fn_scope: str
+    cur_direct_escape: bool
+    cur_block_id: int
+    cur_stmt_idx: int
     last_type: str
     var_ptrs: Map<str, str>
     var_types: Map<str, str>
     var_scopes: Map<str, str>
     var_depth: Map<str, int>
+    var_weak_lock: Map<str, int>
     scope_var_stack: list<str>
     cur_depth: int
     loop_brk: list<str>
@@ -84,11 +88,15 @@ class Codegen {
         this.cur_ret = "nil"
         this.cur_scope = ""
         this.fn_scope = ""
+        this.cur_direct_escape = false
+        this.cur_block_id = -1
+        this.cur_stmt_idx = -1
         this.last_type = "int"
         this.var_ptrs = Map<str, str>()
         this.var_types = Map<str, str>()
         this.var_scopes = Map<str, str>()
         this.var_depth = Map<str, int>()
+        this.var_weak_lock = Map<str, int>()
         this.scope_var_stack = list<str>()
         this.cur_depth = 0
         this.loop_brk = list<str>()
@@ -144,7 +152,7 @@ class Codegen {
         b = this.strip_opt(t)
         if b == "int" || b == "float" || b == "bool" || b == "str" || b == "nil" { return false }
         if this.tc.enum_is_str.has(b) { return false }
-        if b.starts_with("upflow<") { return false }
+        if b.starts_with("upflow<") || b.starts_with("Weak<") || b == "StrSpan" || b.starts_with("Span<") { return false }
         return true
     }
 
@@ -155,6 +163,7 @@ class Codegen {
         if b == "float" { return "double" }
         if b == "bool" { return "i1" }
         if b == "str" { return "ptr" }
+        if b == "StrSpan" || b.starts_with("Span<") { return "%UpSpan" }
         if this.tc.enum_is_str.has(b) {
             if this.tc.enum_is_str[b] == 1 { return "ptr" }
             return "i64"
@@ -300,10 +309,8 @@ class Codegen {
     func emit_cov_hit(ln: int, fn: str) {
         if !this.cov_enabled || ln <= 0 { return }
         f = fn
-        if f == "" {
-            if this.cov_max_line > 0 && ln > this.cov_max_line { return }
-            f = this.cov_root_file
-        }
+        if f == "" { f = this.cov_root_file }
+        if f == this.cov_root_file && this.cov_max_line > 0 && ln > this.cov_max_line { return }
         key = f + ":" + str(ln)
         idx = 0
         if this.cov_keys.has(key) {
@@ -538,6 +545,7 @@ class Codegen {
         this.var_types = Map<str, str>()
         this.var_scopes = Map<str, str>()
         this.var_depth = Map<str, int>()
+        this.var_weak_lock = Map<str, int>()
         this.scope_var_stack = list<str>()
         this.cur_depth = 0
         this.loop_brk = list<str>()
@@ -549,6 +557,7 @@ class Codegen {
         this.cur_ret = fn.s2
         this.cur_scope = ""
         this.fn_scope = ""
+        this.cur_direct_escape = this.opt.is_direct_escape(fn.s1)
 
         needs_sc = this.opt.needs_func_scope(fn.s1)
         if needs_sc {
@@ -589,7 +598,7 @@ class Codegen {
         }
 
         hint = ""
-        if !needs_sc { hint = " nounwind inlinehint" }
+        if !needs_sc && !this.cur_direct_escape { hint = " nounwind inlinehint" }
         this.funcs.append("define internal " + this.llvm_ty(fn.s2) + " @u_" + fn.s1 + "(")
         for i in range(len(fn.slist)) {
             if i > 0 { this.funcs.append(", ") }
@@ -609,9 +618,82 @@ class Codegen {
             this.emit_stmt(bid)
             return
         }
+        prev_blk = this.cur_block_id
+        prev_idx = this.cur_stmt_idx
+        this.cur_block_id = bid
         for i in range(len(b.kids)) {
             if this.terminated { break }
+            this.cur_stmt_idx = i
             this.emit_stmt(b.kids[i])
+        }
+        this.cur_block_id = prev_blk
+        this.cur_stmt_idx = prev_idx
+    }
+
+    func count_ident_uses(id: int, vname: str) -> int {
+        if id < 0 { return 0 }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident {
+            if n.s1 == vname { return 1 }
+            return 0
+        }
+        cnt = 0
+        if n.kind == NodeKind.VarAssign && n.s1 == vname {
+            cnt += 1
+        }
+        if n.a >= 0 { cnt += this.count_ident_uses(n.a, vname) }
+        if n.b >= 0 { cnt += this.count_ident_uses(n.b, vname) }
+        if n.c >= 0 { cnt += this.count_ident_uses(n.c, vname) }
+        for i in range(len(n.kids)) {
+            cnt += this.count_ident_uses(n.kids[i], vname)
+        }
+        return cnt
+    }
+
+    func can_move_local(vname: str) -> bool {
+        if this.cur_block_id < 0 || this.cur_stmt_idx < 0 { return false }
+        if this.var_weak_lock.has(vname) && this.var_weak_lock[vname] == 1 { return false }
+        if !this.var_ptrs.has(vname) { return false }
+        blk = this.p.nodes[this.cur_block_id]
+        if this.cur_stmt_idx >= len(blk.kids) { return false }
+        cur_uses = this.count_ident_uses(blk.kids[this.cur_stmt_idx], vname)
+        if cur_uses != 1 { return false }
+        # Case A: Immediately overwritten on the very next statement without being read (e.g. `n.left = head; head = n`)
+        if this.cur_stmt_idx + 1 < len(blk.kids) {
+            nxt = this.p.nodes[blk.kids[this.cur_stmt_idx + 1]]
+            if nxt.kind == NodeKind.VarAssign && nxt.i1 == TokKind.Assign && nxt.s1 == vname {
+                if this.count_ident_uses(nxt.a, vname) == 0 {
+                    nrhs = this.p.nodes[nxt.a]
+                    if nrhs.kind == NodeKind.Ident || nrhs.kind == NodeKind.NilLit {
+                        return true
+                    }
+                }
+            }
+        }
+        # Case B: Block-local variable with no remaining uses in this block
+        if !this.var_depth.has(vname) || this.var_depth[vname] != this.cur_depth { return false }
+        j = this.cur_stmt_idx + 1
+        while j < len(blk.kids) {
+            if this.count_ident_uses(blk.kids[j], vname) > 0 { return false }
+            j += 1
+        }
+        return true
+    }
+
+    func emit_mark_shared_or_move(expr_id: int, val_reg: str) -> nil {
+        if expr_id < 0 { return }
+        en = this.p.nodes[expr_id]
+        if en.kind == NodeKind.Ident {
+            if this.can_move_local(en.s1) {
+                mp = this.var_ptrs[en.s1]
+                this.emit("store i64 0, ptr " + mp)
+                return
+            }
+            this.emit("call void @up_mark_shared(i64 " + val_reg + ")")
+            return
+        }
+        if en.kind == NodeKind.Field || en.kind == NodeKind.Index {
+            this.emit("call void @up_mark_shared(i64 " + val_reg + ")")
         }
     }
 
@@ -620,7 +702,9 @@ class Codegen {
         prev_sc = this.cur_scope
         this.push_var_scope()
         sc_reg = ""
-        if this.opt.needs_block_scope(bid) {
+        bnode = this.p.nodes[bid]
+        need_blk = (bnode.i1 == 1) || (!this.cur_direct_escape && this.opt.needs_block_scope(bid))
+        if need_blk {
             sc_reg = this.next_tmp()
             this.emit(sc_reg + " = call i32 @up_scope_enter()")
             this.cur_scope = sc_reg
@@ -662,6 +746,9 @@ class Codegen {
                     ek = this.elem_kind(et)
                     fit = this.next_tmp()
                     this.emit(fit + " = call i64 @up_list_fit_array(i64 " + rv + ", i64 " + str(fl) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+                    if this.p.nodes[n.a].kind == NodeKind.ListLit {
+                        this.emit("call void @up_overwrite(i64 " + rv + ", i64 " + fit + ", i32 0)")
+                    }
                     rv = fit
                 }
                 if !this.is_var_active(vname) {
@@ -669,10 +756,13 @@ class Codegen {
                     ap = this.next_tmp()
                     this.emit_alloca(ap + " = alloca " + lt)
                     this.bind_var(vname, ap, vt, this.cur_scope)
+                    if this.p.nodes[n.a].kind == NodeKind.MethodCall && this.p.nodes[n.a].s1 == "lock" {
+                        this.var_weak_lock[vname] = 1
+                    } else {
+                        this.var_weak_lock[vname] = 0
+                    }
                     if this.is_heap_handle(vt) && this.cur_scope != "" {
-                        if this.p.nodes[n.a].kind == NodeKind.Ident || this.p.nodes[n.a].kind == NodeKind.Field || this.p.nodes[n.a].kind == NodeKind.Index {
-                            this.emit("call void @up_mark_shared(i64 " + rv + ")")
-                        }
+                        this.emit_mark_shared_or_move(n.a, rv)
                         this.emit("call void @up_promote(i64 " + rv + ", i32 " + this.cur_scope + ")")
                     } else if this.strip_opt(vt) == "str" && this.cur_scope != "" {
                         this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + this.cur_scope + ")")
@@ -685,8 +775,16 @@ class Codegen {
                     vsc = this.var_scopes[vname]
                     if vt2 == "float" && rt == "int" { rv = this.to_float(rv, rt) }
                     if this.is_heap_handle(vt2) {
-                        if this.cur_scope != "" && (this.p.nodes[n.a].kind == NodeKind.Ident || this.p.nodes[n.a].kind == NodeKind.Field || this.p.nodes[n.a].kind == NodeKind.Index) {
-                            this.emit("call void @up_mark_shared(i64 " + rv + ")")
+                        is_self_adv = false
+                        rhs_n = this.p.nodes[n.a]
+                        if rhs_n.kind == NodeKind.Field && rhs_n.a >= 0 {
+                            obj_n = this.p.nodes[rhs_n.a]
+                            if obj_n.kind == NodeKind.Ident && obj_n.s1 == vname {
+                                is_self_adv = true
+                            }
+                        }
+                        if this.cur_scope != "" && !is_self_adv {
+                            this.emit_mark_shared_or_move(n.a, rv)
                         }
                         if vsc != "" {
                             oldv = this.next_tmp()
@@ -731,9 +829,7 @@ class Codegen {
                 if this.is_heap_handle(ft) {
                     osc = this.next_tmp()
                     this.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
-                    if this.p.nodes[n.b].kind == NodeKind.Ident || this.p.nodes[n.b].kind == NodeKind.Field || this.p.nodes[n.b].kind == NodeKind.Index {
-                        this.emit("call void @up_mark_shared(i64 " + rv + ")")
-                    }
+                    this.emit_mark_shared_or_move(n.b, rv)
                     oldv = this.next_tmp()
                     this.emit(oldv + " = load i64, ptr " + gep + ", !tbaa !16")
                     this.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + rv + ", i32 " + osc + ")")
@@ -776,7 +872,7 @@ class Codegen {
                 v64 = this.to_i64(val, vt)
                 mvt = this.map_val_ty(ct)
                 if this.is_heap_handle(mvt) {
-                    this.emit("call void @up_promote(i64 " + v64 + ", i32 " + msc + ")")
+                    this.emit_mark_shared_or_move(n.c, v64)
                 } else if this.strip_opt(mvt) == "str" {
                     this.emit("call void @up_str_promote(ptr " + val + ", i32 " + msc + ")")
                 }
@@ -791,7 +887,10 @@ class Codegen {
                     if this.is_heap_handle(et) {
                         lsc = this.next_tmp()
                         this.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
-                        this.emit("call void @up_promote(i64 " + v64 + ", i32 " + lsc + ")")
+                        this.emit_mark_shared_or_move(n.c, v64)
+                        oldv = this.next_tmp()
+                        this.emit(oldv + " = load i64, ptr " + ep + ", !tbaa !20")
+                        this.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + v64 + ", i32 " + lsc + ")")
                     } else if this.strip_opt(et) == "str" {
                         lsc = this.next_tmp()
                         this.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
@@ -806,6 +905,69 @@ class Codegen {
                     nv64 = this.to_i64(nv, et)
                     this.emit("store i64 " + nv64 + ", ptr " + ep + ", !tbaa !20")
                 }
+            }
+            return
+        }
+        # `match subject { pat1, pat2 => body ... _ => body }`
+        if n.kind == NodeKind.MatchStmt {
+            sv = this.emit_expr(n.a)
+            st = this.last_type
+            l_end = this.next_lbl("mend")
+            all_term = true
+            has_wild = false
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                l_body = this.next_lbl("marm")
+                l_next = this.next_lbl("mnxt")
+                if arm.i1 == 1 {
+                    has_wild = true
+                    this.emit("br label %" + l_body)
+                } else {
+                    # Match any comma-separated pattern in arm.kids
+                    matched = "false"
+                    for k in range(len(arm.kids)) {
+                        pv = this.emit_expr(arm.kids[k])
+                        cm = this.next_tmp()
+                        if st == "str" {
+                            sc = this.next_tmp()
+                            this.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                            this.emit(cm + " = icmp eq i32 " + sc + ", 0")
+                        } else if st == "float" {
+                            this.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
+                        } else {
+                            this.emit(cm + " = icmp eq " + this.llvm_ty(st) + " " + sv + ", " + pv)
+                        }
+                        if k == 0 {
+                            matched = cm
+                        } else {
+                            orv = this.next_tmp()
+                            this.emit(orv + " = or i1 " + matched + ", " + cm)
+                            matched = orv
+                        }
+                    }
+                    this.emit("br i1 " + matched + ", label %" + l_body + ", label %" + l_next)
+                }
+                this.body.append(l_body + ":\n")
+                this.terminated = false
+                this.emit_scoped_block(arm.a)
+                if !this.terminated {
+                    all_term = false
+                    this.emit("br label %" + l_end)
+                }
+                if arm.i1 != 1 {
+                    this.body.append(l_next + ":\n")
+                    this.terminated = false
+                }
+            }
+            if !has_wild {
+                all_term = false
+                this.emit("br label %" + l_end)
+            }
+            if all_term && has_wild {
+                this.terminated = true
+            } else {
+                this.body.append(l_end + ":\n")
+                this.terminated = false
             }
             return
         }
@@ -1065,18 +1227,26 @@ class Codegen {
             }
             this.body.append(l_cat + ":\n")
             this.terminated = false
+            prev_cat_sc = this.cur_scope
+            this.push_var_scope()
+            cat_sc = this.next_tmp()
+            this.emit(cat_sc + " = call i32 @up_scope_enter()")
+            this.cur_scope = cat_sc
             eh = this.next_tmp()
             this.emit(eh + " = call i64 @up_exc_take_error()")
             if n.s1 != "" {
-                if !this.is_var_active(n.s1) {
-                    ap = this.next_tmp()
-                    this.emit_alloca(ap + " = alloca i64")
-                    this.bind_var(n.s1, ap, "Error", this.cur_scope)
-                }
-                this.emit("store i64 " + eh + ", ptr " + this.var_ptrs[n.s1])
+                ap = this.next_tmp()
+                this.emit_alloca(ap + " = alloca i64")
+                this.bind_var(n.s1, ap, "Error", cat_sc)
+                this.emit("store i64 " + eh + ", ptr " + ap)
             }
-            if n.b >= 0 { this.emit_scoped_block(n.b) }
-            if !this.terminated { this.emit("br label %" + l_fin) }
+            if n.b >= 0 { this.emit_block_stmts(n.b) }
+            if !this.terminated {
+                this.emit("call void @up_scope_exit(i32 " + cat_sc + ")")
+                this.emit("br label %" + l_fin)
+            }
+            this.pop_var_scope()
+            this.cur_scope = prev_cat_sc
             this.body.append(l_fin + ":\n")
             this.terminated = false
             if n.c >= 0 { this.emit_scoped_block(n.c) }
@@ -1271,6 +1441,17 @@ class Codegen {
                 this.last_type = "str"
                 return r
             }
+            if lt == "StrSpan" && (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) {
+                eq = this.next_tmp()
+                this.emit(eq + " = call i1 @up_span_eq_str(%UpSpan " + lv + ", ptr " + rv + ")")
+                if n.i1 == TokKind.Eq {
+                    this.last_type = "bool"
+                    return eq
+                }
+                this.emit(r + " = xor i1 " + eq + ", true")
+                this.last_type = "bool"
+                return r
+            }
             if lt == "str" && (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) {
                 cm = this.next_tmp()
                 this.emit(cm + " = call i32 @strcmp(ptr " + lv + ", ptr " + rv + ")")
@@ -1358,6 +1539,21 @@ class Codegen {
                 this.emit(r + " = call ptr @up_str_char_at(ptr " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
                 this.last_type = "str"
                 return r
+            }
+            if ct == "StrSpan" {
+                r = this.next_tmp()
+                this.emit(r + " = call ptr @up_span_char_at(%UpSpan " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+                this.last_type = "str"
+                return r
+            }
+            if ct.starts_with("Span<") {
+                et = ct.slice(5, len(ct) - 1)
+                ep = this.next_tmp()
+                this.emit(ep + " = call ptr @up_span_elem_ptr_8(%UpSpan " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.next_tmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                this.last_type = et
+                return this.from_i64(raw, et)
             }
             if ct.starts_with("Map<") {
                 k64 = this.to_i64(idx, kt)
@@ -1465,6 +1661,11 @@ class Codegen {
                 if this.llvm_ty(ret_t) == "double" {
                     this.thunks.append("  %rb = bitcast double %res to i64\n")
                     rbit = "%rb"
+                } else if ret_t == "str" {
+                    this.thunks.append("  %rlen = call i64 @up_str_len(ptr %res)\n")
+                    this.thunks.append("  %rdup = call ptr @up_str_dup_c(ptr %res, i64 %rlen)\n")
+                    this.thunks.append("  %rb = ptrtoint ptr %rdup to i64\n")
+                    rbit = "%rb"
                 } else if this.llvm_ty(ret_t) == "ptr" {
                     this.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
                     rbit = "%rb"
@@ -1476,7 +1677,6 @@ class Codegen {
                 this.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
             }
             this.thunks.append("  call void @up_scope_exit(i32 %sc)\n")
-            this.thunks.append("  call void @up_thread_cleanup()\n")
             this.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
             this.thunks.append("  ret ptr null\n}\n\n")
 
@@ -1491,9 +1691,10 @@ class Codegen {
                 this.emit(fp + " = getelementptr " + sty + ", ptr " + box + ", i32 0, i32 " + str(i + 1))
                 this.emit("store " + this.llvm_ty(atypes[i]) + " " + avals[i] + ", ptr " + fp)
             }
-            tidp = this.next_tmp()
-            this.emit(tidp + " = getelementptr %UpTaskBase, ptr " + box + ", i32 0, i32 0")
-            this.emit("call i32 @pthread_create(ptr " + tidp + ", ptr null, ptr @" + tk + ", ptr " + box + ")")
+            this.emit("call void @up_flow_spawn(ptr @" + tk + ", ptr " + box + ")")
+            if this.fn_scope != "" {
+                this.emit("call void @up_scope_add_task(i32 " + this.fn_scope + ", ptr " + box + ")")
+            }
             this.last_type = "upflow<" + ret_t + ">"
             return box
         }
@@ -1510,6 +1711,13 @@ class Codegen {
             r64 = this.next_tmp()
             this.emit(r64 + " = load i64, ptr " + rp)
             this.last_type = ret_t
+            if ret_t == "str" {
+                rawp = this.next_tmp()
+                ad = this.next_tmp()
+                this.emit(rawp + " = inttoptr i64 " + r64 + " to ptr")
+                this.emit(ad + " = call ptr @up_str_adopt_raw(ptr " + rawp + ")")
+                return ad
+            }
             return this.from_i64(r64, ret_t)
         }
         # Function / builtin / constructor calls
@@ -1524,8 +1732,31 @@ class Codegen {
         return "0"
     }
 
+    func canon_name(s: str) -> str {
+        match s {
+            "readN" => return "read_n"
+            "isAlive" => return "is_alive"
+            "toStr" => return "to_str"
+            "toInt" => return "to_int"
+            "toFloat" => return "to_float"
+            "toBytes" => return "to_bytes"
+            "toArray" => return "to_array"
+            "startsWith" => return "starts_with"
+            "endsWith" => return "ends_with"
+            "byteAt" => return "byte_at"
+            "memLive" => return "mem_live"
+            "memFreed" => return "mem_freed"
+            "clockMs" => return "clock_ms"
+            "listFill" => return "list_fill"
+            "readAll" => return "read_all"
+            "writeAll" => return "write_all"
+            "appendByte" => return "append_byte"
+            _ => return s
+        }
+    }
+
     func emit_call(n: Node) -> str {
-        name = n.s1
+        name = this.canon_name(n.s1)
         if name == "print" {
             for i in range(len(n.kids)) {
                 if i > 0 { this.emit("call void @up_print_space()") }
@@ -1615,6 +1846,7 @@ class Codegen {
             at = this.last_type
             r = this.next_tmp()
             if at == "str" { this.emit(r + " = call i64 @up_str_len(ptr " + av + ")") }
+            else if at == "StrSpan" || at.starts_with("Span<") { this.emit(r + " = extractvalue %UpSpan " + av + ", 1") }
             else if at.starts_with("Map<") { this.emit(r + " = call i64 @up_gmap_len(i64 " + av + ")") }
             else if at == "bytes" { this.emit(r + " = call i64 @up_bytes_len(i64 " + av + ")") }
             else { this.emit(r + " = call i64 @up_list_len(i64 " + av + ", i32 " + str(n.line) + ", i32 1)") }
@@ -1767,6 +1999,25 @@ class Codegen {
             this.last_type = "bool"
             return r
         }
+        if name == "weak" {
+            hv = this.emit_expr(n.kids[0])
+            wt = this.strip_opt(this.last_type)
+            this.last_type = "Weak<" + wt + ">"
+            return hv
+        }
+        if name == "Error" {
+            r = this.next_tmp()
+            if len(n.kids) == 1 {
+                m = this.emit_expr(n.kids[0])
+                this.emit(r + " = call i64 @up_err_new(i64 -1, ptr " + m + ")")
+            } else {
+                c = this.emit_expr(n.kids[0])
+                m = this.emit_expr(n.kids[1])
+                this.emit(r + " = call i64 @up_err_new(i64 " + c + ", ptr " + m + ")")
+            }
+            this.last_type = "Error"
+            return r
+        }
         if name == "input" {
             pr = "null"
             if len(n.kids) > 0 { pr = this.emit_expr(n.kids[0]) }
@@ -1833,7 +2084,7 @@ class Codegen {
 
     func emit_method_call(n: Node) -> str {
         rn = this.p.nodes[n.a]
-        m = n.s1
+        m = this.canon_name(n.s1)
         # Module-qualified built-in stdlib calls
         if rn.kind == NodeKind.Ident && !this.is_var_active(rn.s1) {
             mod = rn.s1
@@ -1985,7 +2236,8 @@ class Codegen {
             if m == "to_str" {
                 if rt == "str" { this.last_type = "str"; return recv }
                 r = this.next_tmp()
-                if rt == "bytes" { this.emit(r + " = call ptr @up_bytes_to_str(i64 " + recv + ")") }
+                if rt == "StrSpan" { this.emit(r + " = call ptr @up_span_to_str(%UpSpan " + recv + ")") }
+                else if rt == "bytes" { this.emit(r + " = call ptr @up_bytes_to_str(i64 " + recv + ")") }
                 else if rt == "float" { this.emit(r + " = call ptr @up_float_to_str(double " + recv + ")") }
                 else if rt == "bool" {
                     b8 = this.next_tmp()
@@ -2016,6 +2268,15 @@ class Codegen {
                 this.last_type = "str"
                 return r
             }
+            if tgt.starts_with("list<") {
+                et = this.tc.array_elem_type(tgt)
+                ln = this.next_tmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                r = this.next_tmp()
+                this.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + ln + ", i64 8, i8 " + str(this.elem_kind(et)) + ", i32 " + str(n.line) + ", i32 1)")
+                this.last_type = tgt
+                return r
+            }
             if this.tc.is_fixed_array(tgt) {
                 fl = this.tc.array_fixed_len(tgt)
                 et = this.tc.array_elem_type(tgt)
@@ -2042,6 +2303,14 @@ class Codegen {
             }
             if tgt == "str" {
                 if rt == "str" { this.last_type = "str"; return recv }
+                if len(n.kids) == 1 {
+                    prec = this.emit_expr(n.kids[0])
+                    fv = this.to_float(recv, rt)
+                    r = this.next_tmp()
+                    this.emit(r + " = call ptr @up_format_float(double " + fv + ", i64 " + prec + ")")
+                    this.last_type = "str"
+                    return r
+                }
                 r = this.next_tmp()
                 if rt == "float" { this.emit(r + " = call ptr @up_float_to_str(double " + recv + ")") }
                 else { this.emit(r + " = call ptr @up_int_to_str(i64 " + recv + ")") }
@@ -2080,8 +2349,57 @@ class Codegen {
                 return r
             }
         }
+        # Zero-copy StrSpan / Span<T> methods
+        if rt == "StrSpan" || rt.starts_with("Span<") {
+            if m == "len" {
+                r = this.next_tmp()
+                this.emit(r + " = extractvalue %UpSpan " + recv + ", 1")
+                this.last_type = "int"
+                return r
+            }
+            if m == "read_n" {
+                a0 = this.emit_expr(n.kids[0])
+                a1 = this.emit_expr(n.kids[1])
+                esz = "8"
+                if rt == "StrSpan" { esz = "1" }
+                r = this.next_tmp()
+                this.emit(r + " = call %UpSpan @up_span_read_n(%UpSpan " + recv + ", i64 " + a0 + ", i64 " + a1 + ", i64 " + esz + ", i32 " + str(n.line) + ", i32 1)")
+                this.last_type = rt
+                return r
+            }
+            if rt == "StrSpan" {
+                if m == "byte_at" {
+                    a0 = this.emit_expr(n.kids[0])
+                    r = this.next_tmp()
+                    this.emit(r + " = call i64 @up_span_byte_at(%UpSpan " + recv + ", i64 " + a0 + ", i32 " + str(n.line) + ", i32 1)")
+                    this.last_type = "int"
+                    return r
+                }
+                if m == "starts_with" {
+                    a0 = this.emit_expr(n.kids[0])
+                    r = this.next_tmp()
+                    this.emit(r + " = call i1 @up_span_starts_with(%UpSpan " + recv + ", ptr " + a0 + ")")
+                    this.last_type = "bool"
+                    return r
+                }
+                if m == "to_str" {
+                    r = this.next_tmp()
+                    this.emit(r + " = call ptr @up_span_to_str(%UpSpan " + recv + ")")
+                    this.last_type = "str"
+                    return r
+                }
+            }
+        }
         # str methods
         if rt == "str" {
+            if m == "read_n" {
+                a0 = this.emit_expr(n.kids[0])
+                a1 = this.emit_expr(n.kids[1])
+                r = this.next_tmp()
+                this.emit(r + " = call %UpSpan @up_str_read_n(ptr " + recv + ", i64 " + a0 + ", i64 " + a1 + ", i32 " + str(n.line) + ", i32 1)")
+                this.last_type = "StrSpan"
+                return r
+            }
             if m == "byte_at" {
                 a0 = this.emit_expr(n.kids[0])
                 r = this.next_tmp()
@@ -2136,8 +2454,13 @@ class Codegen {
         if rt == "StrBuf" {
             if m == "append" {
                 a0 = this.emit_expr(n.kids[0])
+                at = this.last_type
                 r = this.next_tmp()
-                this.emit(r + " = call i64 @up_strbuf_append(i64 " + recv + ", ptr " + a0 + ")")
+                if at == "StrSpan" {
+                    this.emit(r + " = call i64 @up_strbuf_append_span(i64 " + recv + ", %UpSpan " + a0 + ")")
+                } else {
+                    this.emit(r + " = call i64 @up_strbuf_append(i64 " + recv + ", ptr " + a0 + ")")
+                }
                 this.last_type = "StrBuf"
                 return r
             }
@@ -2163,6 +2486,24 @@ class Codegen {
                 return r
             }
         }
+        # Weak<T> non-owning generational handle methods
+        rt_w = this.strip_opt(rt)
+        if rt_w.starts_with("Weak<") {
+            if m == "is_alive" {
+                b8 = this.next_tmp()
+                this.emit(b8 + " = call i8 @up_is_alive(i64 " + recv + ")")
+                r = this.next_tmp()
+                this.emit(r + " = icmp ne i8 " + b8 + ", 0")
+                this.last_type = "bool"
+                return r
+            }
+            if m == "lock" {
+                r = this.next_tmp()
+                this.emit(r + " = call i64 @up_weak_lock(i64 " + recv + ")")
+                this.last_type = rt_w.slice(5, len(rt_w) - 1) + "?"
+                return r
+            }
+        }
         # Map methods
         if rt.starts_with("Map<") {
             if m == "has" {
@@ -2170,6 +2511,14 @@ class Codegen {
                 k64 = this.to_i64(k, this.last_type)
                 r = this.next_tmp()
                 this.emit(r + " = call i1 @up_gmap_has(i64 " + recv + ", i64 " + k64 + ")")
+                this.last_type = "bool"
+                return r
+            }
+            if m == "delete" {
+                k = this.emit_expr(n.kids[0])
+                k64 = this.to_i64(k, this.last_type)
+                r = this.next_tmp()
+                this.emit(r + " = call i1 @up_gmap_delete(i64 " + recv + ", i64 " + k64 + ")")
                 this.last_type = "bool"
                 return r
             }
@@ -2182,6 +2531,15 @@ class Codegen {
         }
         # list / array methods
         if rt.starts_with("list<") || rt.starts_with("array[") {
+            if m == "read_n" {
+                a0 = this.emit_expr(n.kids[0])
+                a1 = this.emit_expr(n.kids[1])
+                et = this.list_elem_ty(rt)
+                r = this.next_tmp()
+                this.emit(r + " = call %UpSpan @up_list_read_n(i64 " + recv + ", i64 " + a0 + ", i64 " + a1 + ", i32 " + str(n.line) + ", i32 1)")
+                this.last_type = "Span<" + et + ">"
+                return r
+            }
             if m == "push" {
                 a0 = this.emit_expr(n.kids[0])
                 at = this.last_type
@@ -2190,6 +2548,7 @@ class Codegen {
                 if this.is_heap_handle(et) {
                     lsc = this.next_tmp()
                     this.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+                    this.emit_mark_shared_or_move(n.kids[0], v64)
                     this.emit("call void @up_promote(i64 " + v64 + ", i32 " + lsc + ")")
                 } else if this.strip_opt(et) == "str" {
                     lsc = this.next_tmp()
@@ -2216,6 +2575,65 @@ class Codegen {
                 this.emit(r + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
                 this.last_type = "int"
                 return r
+            }
+            if m == "sum" {
+                et = this.list_elem_ty(rt)
+                ln = this.next_tmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                ip = this.next_tmp()
+                ap = this.next_tmp()
+                this.emit_alloca(ip + " = alloca i64")
+                this.emit("store i64 0, ptr " + ip)
+                if et == "float" {
+                    this.emit_alloca(ap + " = alloca double")
+                    this.emit("store double 0.0, ptr " + ap)
+                } else {
+                    this.emit_alloca(ap + " = alloca i64")
+                    this.emit("store i64 0, ptr " + ap)
+                }
+                lc = this.next_lbl("sum_c")
+                lb = this.next_lbl("sum_b")
+                le = this.next_lbl("sum_e")
+                this.emit("br label %" + lc)
+                this.body.append(lc + ":\n")
+                iv = this.next_tmp()
+                this.emit(iv + " = load i64, ptr " + ip)
+                cm = this.next_tmp()
+                this.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+                this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+                this.body.append(lb + ":\n")
+                ep = this.next_tmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.next_tmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                if et == "float" {
+                    fv = this.from_i64(raw, "float")
+                    cur = this.next_tmp()
+                    this.emit(cur + " = load double, ptr " + ap)
+                    nv = this.next_tmp()
+                    this.emit(nv + " = fadd double " + cur + ", " + fv)
+                    this.emit("store double " + nv + ", ptr " + ap)
+                } else {
+                    cur = this.next_tmp()
+                    this.emit(cur + " = load i64, ptr " + ap)
+                    nv = this.next_tmp()
+                    this.emit(nv + " = add i64 " + cur + ", " + raw)
+                    this.emit("store i64 " + nv + ", ptr " + ap)
+                }
+                iv2 = this.next_tmp()
+                this.emit(iv2 + " = add i64 " + iv + ", 1")
+                this.emit("store i64 " + iv2 + ", ptr " + ip)
+                this.emit("br label %" + lc)
+                this.body.append(le + ":\n")
+                res = this.next_tmp()
+                if et == "float" {
+                    this.emit(res + " = load double, ptr " + ap)
+                    this.last_type = "float"
+                } else {
+                    this.emit(res + " = load i64, ptr " + ap)
+                    this.last_type = "int"
+                }
+                return res
             }
         }
         # User class method call

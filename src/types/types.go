@@ -29,6 +29,7 @@ const (
 	KindTuple
 	KindUnion
 	KindFreeze
+	KindWeak
 	KindLazy
 	KindStream
 	KindWildcard
@@ -186,6 +187,16 @@ func FreezeOf(elem *Type) *Type {
 	return &Type{Kind: KindFreeze, Name: "Frozen<" + elem.String() + ">", Elem: elem}
 }
 
+func WeakOf(elem *Type) *Type {
+	if elem == nil || elem.Kind == KindInvalid {
+		return TypeInvalid
+	}
+	if elem.Kind == KindOptional && elem.Elem != nil {
+		elem = elem.Elem
+	}
+	return &Type{Kind: KindWeak, Name: "Weak<" + elem.String() + ">", Elem: elem}
+}
+
 func LazyOf(elem *Type) *Type {
 	if elem == nil || elem.Kind == KindInvalid {
 		return TypeInvalid
@@ -330,7 +341,7 @@ func (t *Type) Equal(other *Type) bool {
 		return tb == ob
 	case KindClass, KindInterface:
 		return t.Name == other.Name
-	case KindOptional, KindList, KindSet, KindFlow, KindSide, KindFreeze, KindLazy, KindStream:
+	case KindOptional, KindList, KindSet, KindFlow, KindSide, KindFreeze, KindWeak, KindLazy, KindStream:
 		if t.Kind == KindList && t.ArrayLen != other.ArrayLen {
 			return false
 		}
@@ -635,6 +646,7 @@ const (
 	CallFlowAgg
 	CallSetCtor
 	CallSetMethod
+	CallWeakMethod
 	CallPoolChain
 	CallAtomicPrimMethod
 	CallWatchMethod

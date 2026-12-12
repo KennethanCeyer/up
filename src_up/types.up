@@ -198,6 +198,17 @@ class TypeChecker {
             this.register_enum(id)
             return
         }
+        if n.kind == NodeKind.MatchStmt {
+            this.infer_expr(n.a)
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                for k in range(len(arm.kids)) {
+                    this.infer_expr(arm.kids[k])
+                }
+                this.check_stmt(arm.a)
+            }
+            return
+        }
         if n.kind == NodeKind.ForStmt {
             if n.a >= 0 { this.infer_expr(n.a) }
             if n.b >= 0 { this.infer_expr(n.b) }
@@ -280,11 +291,16 @@ class TypeChecker {
         if n.kind == NodeKind.Call {
             for i in range(len(n.kids)) { this.infer_expr(n.kids[i]) }
             if n.s1 == "str" { return "str" }
-            if n.s1 == "int" || n.s1 == "len" || n.s1 == "clock_ms" || n.s1 == "mem_live" || n.s1 == "mem_freed" { return "int" }
+            if n.s1 == "int" || n.s1 == "len" || n.s1 == "clock_ms" || n.s1 == "clockMs" || n.s1 == "mem_live" || n.s1 == "memLive" || n.s1 == "mem_freed" || n.s1 == "memFreed" { return "int" }
             if n.s1 == "float" || n.s1 == "sqrt" || n.s1 == "abs" { return "float" }
-            if n.s1 == "is_alive" { return "bool" }
+            if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
+            if n.s1 == "weak" && len(n.kids) >= 1 {
+                wt = this.strip_opt(this.infer_expr(n.kids[0]))
+                return "Weak<" + wt + ">"
+            }
             if n.s1 == "StrBuf" { return "StrBuf" }
-            if n.s1 == "list_fill" && len(n.kids) >= 2 {
+            if n.s1 == "Error" { return "Error" }
+            if (n.s1 == "list_fill" || n.s1 == "listFill") && len(n.kids) >= 2 {
                 et = this.infer_expr(n.kids[1])
                 return "list<" + et + ">"
             }
@@ -298,19 +314,34 @@ class TypeChecker {
             if this.is_fixed_array(rt) && (n.s1 == "push" || n.s1 == "pop") {
                 this.errs.push("type error at line " + str(n.line) + ": cannot call ." + n.s1 + "() on fixed-length " + rt)
             }
-            if n.s1 == "to_str" || n.s1 == "to_float" || n.s1 == "slice" || n.s1 == "str" || n.s1 == "read_all" || n.s1 == "env" || n.s1 == "sha256" || n.s1 == "trim" {
-                if n.s1 == "to_float" && len(n.kids) == 0 { return "float" }
+            if n.s1 == "to_str" || n.s1 == "toStr" || n.s1 == "to_float" || n.s1 == "toFloat" || n.s1 == "slice" || n.s1 == "str" || n.s1 == "read_all" || n.s1 == "readAll" || n.s1 == "env" || n.s1 == "sha256" || n.s1 == "trim" {
+                if (n.s1 == "to_float" || n.s1 == "toFloat") && len(n.kids) == 0 { return "float" }
                 return "str"
             }
-            if n.s1 == "to_bytes" { return "bytes" }
+            if n.s1 == "to_bytes" || n.s1 == "toBytes" { return "bytes" }
             if n.s1 == "to" && n.s2 != "" { return n.s2 }
-            if n.s1 == "to_array" && len(n.kids) == 1 {
+            if (n.s1 == "to_array" || n.s1 == "toArray") && len(n.kids) == 1 {
                 et = this.array_elem_type(rt)
                 an = this.p.nodes[n.kids[0]]
                 return "array[" + et + "|" + an.s1 + "]"
             }
-            if n.s1 == "to_int" || n.s1 == "len" || n.s1 == "exec" || n.s1 == "write_all" || n.s1 == "byte_at" { return "int" }
-            if n.s1 == "has" || n.s1 == "exists" || n.s1 == "mkdir" || n.s1 == "starts_with" || n.s1 == "ends_with" || n.s1 == "contains" { return "bool" }
+            if n.s1 == "to_int" || n.s1 == "toInt" || n.s1 == "len" || n.s1 == "exec" || n.s1 == "write_all" || n.s1 == "writeAll" || n.s1 == "byte_at" || n.s1 == "byteAt" { return "int" }
+            rt_base = this.strip_opt(rt)
+            if rt_base.starts_with("Weak<") {
+                if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
+                if n.s1 == "lock" { return rt_base.slice(5, len(rt_base) - 1) + "?" }
+            }
+            if n.s1 == "read_n" || n.s1 == "readN" {
+                if rt_base == "str" || rt_base == "StrSpan" { return "StrSpan" }
+                if rt_base.starts_with("Span<") { return rt_base }
+                if rt_base.starts_with("list<") || rt_base.starts_with("array[") {
+                    return "Span<" + this.array_elem_type(rt_base) + ">"
+                }
+            }
+            if n.s1 == "pop" && (rt.starts_with("list<") || rt.starts_with("array[")) {
+                return this.array_elem_type(rt)
+            }
+            if n.s1 == "has" || n.s1 == "delete" || n.s1 == "exists" || n.s1 == "mkdir" || n.s1 == "starts_with" || n.s1 == "startsWith" || n.s1 == "ends_with" || n.s1 == "endsWith" || n.s1 == "contains" { return "bool" }
             if n.s1 == "args" || n.s1 == "split" { return "list<str>" }
             base = this.strip_opt(rt)
             mkey = base + "__" + n.s1
@@ -335,7 +366,8 @@ class TypeChecker {
         if n.kind == NodeKind.Index {
             ct = this.infer_expr(n.a)
             this.infer_expr(n.b)
-            if ct == "str" { return "str" }
+            if ct == "str" || ct == "StrSpan" { return "str" }
+            if ct.starts_with("Span<") { return ct.slice(5, len(ct) - 1) }
             if ct.starts_with("Map<") {
                 # Return value type after comma
                 i = 4

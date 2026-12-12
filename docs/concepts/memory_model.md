@@ -1,12 +1,14 @@
 # Memory Model
 
-`up` manages heap memory without a garbage collector and without reference counting. Every heap allocation is owned by the lexical `{ ... }` block in which it is created, and the runtime reclaims that allocation as soon as control leaves the block. Because lifetimes follow the block structure already written in the source code, developers can see where memory is allocated and where it is freed simply by reading the braces.
+`up` reclaims heap memory without a tracing garbage collector and without reference counting. The memory engine combines five mechanisms that work together: lexical block lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions, non-owning generational `Weak<T>` handles, and zero-copy `readN` spans.
+
+Because no background collector scans the heap and no atomic reference counts run on every copy, release timing stays deterministic and predictable. At the same time, every heap access checks a generation counter so dangling handles trap cleanly rather than corrupting memory.
 
 ## Lexical Blocks as Lifetime Boundaries
 
-Every `{ ... }` block in `up` defines a scope frame on a thread-local scope stack. Function bodies, `if` branches, loop iterations, and standalone brace blocks all behave the same way. Whenever a class instance, list, map, or dynamic string is allocated on the heap, the runtime records its slot in the currently active scope frame.
+Every `{ ... }` block defines a scope frame on a thread-local scope stack. Function bodies, `if` branches, loop iterations, and standalone brace blocks all use the same mechanism. When a class instance, `list`, `Map`, or dynamic `str` is allocated, the runtime records it in the currently active scope frame.
 
-When execution leaves that block, either by reaching the closing `}` or by jumping out via `return`, `break`, `continue`, or `throw`, the runtime walks the frame's allocations in reverse creation order, invokes any `deinit()` hook, and frees the memory right away.
+When control leaves the block through normal fallthrough, `return`, `break`, `continue`, or `throw`, the runtime tears down the frame in reverse creation order, invokes any `deinit()` hook, and frees the backing memory immediately.
 
 ```up
 class Packet {
@@ -16,41 +18,22 @@ class Packet {
 }
 
 func main() {
-    print("before block:", mem_live())
+    print("before block:", memLive())
     {
         p1 = Packet(64)
         p2 = Packet(128)
-        print("inside block:", p1.size, p2.size, "live:", mem_live())
+        print("inside block:", p1.size, p2.size, "live:", memLive())
     }
     # Both p2 and p1 are destroyed in reverse order before this line runs.
-    print("after block:", mem_live())
+    print("after block:", memLive())
 }
 ```
 
-Running this program prints `before block: 0`, then `inside block: 64 128 live: 2`, followed by `freed packet: 128`, `freed packet: 64`, and finally `after block: 0`. No manual `free` call is required, and no background collector waits for a pause window.
+Loop iterations follow the same rule. Allocations created inside a loop body that do not escape to an outer scope are released at the end of every iteration, keeping peak memory flat across long loops.
 
-The same rule applies to loop bodies and standalone blocks inside long-running functions. Wrapping temporary work in `{ ... }` keeps peak memory flat across millions of iterations.
+## Scope Promotion and Direct Escape
 
-```up
-func sum_batches() -> int {
-    total = 0
-    for round in range(100) {
-        buf = list_fill(256, round)
-        total += buf[0]
-        # `buf` is released at the end of each iteration.
-    }
-    print("after loop live:", mem_live())
-    return total
-}
-```
-
-Because each iteration has its own scope frame, `buf` never accumulates across rounds, and `mem_live()` is `0` as soon as the loop ends.
-
-## Extending Lifetimes with Scope Promotion
-
-Restricting values strictly to the block that constructed them would make it hard to build objects in helper functions or populate state conditionally. Whenever a heap value moves to a longer-lived destination, the compiler emits an automatic scope promotion (`up_promote`) that transfers ownership to the destination's enclosing scope.
-
-Promotion happens in three everyday situations: assigning a local value to an outer variable, storing a value inside a field or collection owned by an outer scope, and returning a value from a function. Any child handles reachable from that value are promoted along with it in a single graph walk, so the returned structure stays completely intact while unrelated temporary values are still freed on block exit.
+Values created inside a helper function or inner block often need to outlive that block. Whenever a heap value is assigned to an outer variable, stored in an outer container, or returned from a function, the runtime invokes `up_promote` to move the value and its reachable subgraph into the destination's scope.
 
 ```up
 class Config {
@@ -62,133 +45,125 @@ class Config {
     }
 }
 
-func build_config(prod: bool) -> Config {
-    scratch = list_fill(512, 1)
+func buildConfig(prod: bool) -> Config {
+    scratch = listFill(512, 1)
     if prod {
         return Config("api.prod.internal", 443)
     }
     return Config("localhost", 8080)
-    # `scratch` is released when `build_config` returns; the returned Config is promoted to the caller.
-}
-
-func main() {
-    active: Config? = nil
-    {
-        temp_buf = list_fill(1024, 0)
-        cfg = build_config(true)
-        active = cfg
-    }
-    # `temp_buf` is already gone. `active` survived because assigning `active = cfg` promoted it to `main`.
-    print(active.host, active.port, "live:", mem_live())
 }
 ```
 
-At the end of the inner `{ ... }` block in `main`, `temp_buf` is destroyed immediately, while `cfg` has already been promoted to `main`'s scope by the assignment to `active`. When you need to lift a handle up by one scope explicitly without assigning it to an outer variable yet, you can write `up handle`.
+In `buildConfig`, `scratch` is released when the function returns while the returned `Config` moves to the caller's scope. For pure constructor helpers that only return freshly allocated values (such as recursive tree builders), the static optimizer applies direct-escape allocation so the objects are allocated directly into the caller's scope without pushing an intermediate scope frame.
 
-## Early Reclamation with Overwrite Free and `drop`
+## Immediate Reclamation, Last-Use Move, and Detached Micro-Regions
 
-Waiting until the closing `}` is not always ideal when a variable is repeatedly replaced inside a single scope. To avoid holding dead values until scope exit, every slot tracks a single-bit unique flag.
+Relying only on lexical scope exit would let memory accumulate inside long-lived scopes such as server loops or persistent caches. `up` handles long-lived updates at three levels without introducing reference counting:
 
-When a heap value is created and bound to one variable, its unique bit is set. If that variable is overwritten with a new value, the runtime sees that no other binding aliases the old handle and frees the old object immediately. Once a handle is copied into a second variable or stored in another container, the unique bit is cleared; overwriting one alias leaves the object alive until its owning scope exits.
+1. **1-bit uniqueness and last-use move**: Every freshly allocated slot starts with a 1-bit `unique` flag set. When a variable, class field, `list` slot, or `Map` entry is overwritten, the runtime frees the displaced object and its unique children right away. When a local variable is passed to an outer container or field at its last use in a block (for example `tmp = Node(i); cache["hot"] = tmp`), the compiler transfers sole ownership directly without clearing the `unique` bit. Calling `list.pop()` on an outer list demotes a unique popped element back into the caller's current scope so loop-local pops free on iteration exit.
+2. **Detached micro-regions for strong cycles**: If a subgraph built inside a block, loop, or helper contains mutual strong references (such as `parent.child = child; child.parent = parent` or a DOM/AST cyclic mesh), its `unique` bit is cleared. When that subgraph is stored into a long-lived `Map` entry or outer variable, the runtime isolates it inside a detached micro-region rather than flattening it into the outer lexical scope. Overwriting or deleting that `Map` entry (or overwriting the outer variable) destroys the entire micro-region immediately, reclaiming both `parent` and `child` right on that line. If another outer variable extracts a node out of the entry before deletion (`escaped = m["k"].child`), `up_promote` lifts the escaped subgraph out of the micro-region into the outer scope so it stays valid.
+3. **Explicit `drop(x)`**: Any handle can be released early at a specific line with `drop(x)`, running `deinit()` and invalidating all aliases immediately.
 
 ```up
-class Buffer {
+class Node {
     id: int
-    func init(id: int) { this.id = id }
-    func deinit() { print("reclaimed buffer:", this.id) }
+    left: Node?
+    right: Node?
+    func init(id: int) {
+        this.id = id
+        this.left = nil
+        this.right = nil
+    }
 }
 
 func main() {
-    # Unique handle: overwriting frees Buffer(1) right away.
-    cur = Buffer(1)
-    cur = Buffer(2)
-    print("after unique overwrite, live:", mem_live())
-
-    # Shared handle: copying `cur` into `alias` clears the unique bit.
-    alias = cur
-    cur = Buffer(3)
-    print("alias still valid:", alias.id, "live:", mem_live())
+    cache = Map<str, Node>()
+    for i in range(1000) {
+        parent = Node(i)
+        child = Node(i * 10)
+        parent.left = child
+        child.right = parent
+        cache["hot"] = parent
+    }
+    # Only the Map and the latest (parent, child) cycle remain live (3 objects total).
+    print("live:", memLive())
+    cache.delete("hot")
+    print("after delete:", memLive())
 }
 ```
 
-In the first half of `main`, `Buffer(1)` is destroyed the moment `cur = Buffer(2)` runs, so `mem_live()` stays at `1`. In the second half, `alias = cur` marks `Buffer(2)` as shared, so replacing `cur` with `Buffer(3)` keeps `alias` valid and `mem_live()` is `2` until `main` finishes.
+## Non-Owning Generational `Weak<T>`
 
-When you want to release a specific handle before its block closes, call `drop(x)`. Calling `drop` runs `deinit()`, frees the backing memory, and invalidates the handle right at that line.
+Some patterns intentionally avoid keeping targets alive: event observer lists, weak caches, and secondary index maps. Because every handle in `up` already carries a `(slot_idx, generation)` pair, `Weak<T>` requires no heap control block and no reference counter.
 
-## Runtime Safety with Generational Handles
-
-Allowing explicit `drop(x)` and early overwrite reclamation raises an obvious question: what happens if another part of the program holds a copy of a handle after its memory has been freed?
-
-Every heap value in `up` is represented as a 64-bit generational handle. The low 32 bits store an index into a thread-local slot table of compact 32-byte entries, and the high 32 bits hold a generation counter whose top bit indicates whether the slot is live. When an object is destroyed, the runtime clears the live bit, increments the generation counter, and returns the slot to a freelist so subsequent allocations can reuse it safely.
+- `weak(x)` creates a `Weak<T>` without promoting `x` and without clearing `x`'s `unique` bit.
+- `w.isAlive()` checks the slot's live flag and 32-bit generation counter.
+- `w.lock()` returns `T?` if the target is still alive, or `nil` if the target has been reclaimed (including after the slot index has been reused by a newer object).
 
 ```up
-class Session {
-    token: str
-    func init(token: str) { this.token = token }
-}
-
 func main() {
-    s = Session("abc")
-    stale = s
-    drop(s)
-    # Dereferencing `stale.token` traps immediately with a generation mismatch error,
-    # reporting the exact file, line, column, and stacktrace.
-    print("s alive:", is_alive(s), "stale alive:", is_alive(stale))
+    observers = list<Weak<Node>>()
+    {
+        listener = Node(1)
+        observers.push(weak(listener))
+        print("inside:", observers[0].isAlive())
+    }
+    # `listener` was freed when the inner block exited; the observer list did not pin it.
+    print("outside:", observers[0].isAlive(), observers[0].lock() == nil)
 }
 ```
 
-On every dereference, the runtime checks that the slot index is in bounds and compares the handle's 32-bit generation word against the slot's current generation word. Even if the slot index has already been reused by a newer object, the generation numbers no longer match, and execution stops cleanly with a file, line, column, and stacktrace before any stale memory read can occur.
+## Zero-Copy Views with `readN`
 
-## Guaranteed Cleanup with `out` and `with`
-
-Heap memory is only part of resource management; files, sockets, locks, and temporary state often need cleanup logic attached to a specific block. The `out` statement registers code that runs in reverse (LIFO) order whenever the enclosing block exits, covering normal fallthrough, early `return`, and thrown errors. Both single-line and brace-block forms work:
+`slice(start, end)` allocates an independent copy on the heap. When code only needs to read a contiguous range of elements from an `array`, `list`, or `str`, `readN(offset, n)` returns a 2-word register view (`Span<T>` or `StrSpan`, represented as `{ ptr, i64 }`) with bounds checking performed once and zero heap allocation.
 
 ```up
-func write_log(steps: list<str>) {
-    out steps.push("close_outer")
+func main() {
+    arr: array[int|8] = [10, 20, 30, 40, 50, 60, 70, 80]
+    window = arr.readN(2, 4)    # zero allocation, zero copy
+    print(len(window), window[0], window[3])
+}
+```
+
+Because `Span<T>` points directly to contiguous element storage, indexed reads bypass the slot table and benefit directly from CPU hardware prefetching.
+
+## Runtime Verification via Generational Handles
+
+Every managed heap object is referenced through a 64-bit generational handle. The low 32 bits index a thread-local slot table of 32-byte entries, and the high 32 bits hold a generation counter whose top bit marks liveness. Destroying a slot clears the live bit, increments the generation counter, and returns the slot index to a freelist for reuse.
+
+On dereference, the runtime verifies that the slot index is in bounds, that the generation matches, and that the dynamic type matches (or is a subtype of) the expected type. Even after aggressive slot reuse (ABA scenarios), a stale handle fails the generation check and stops execution with a file, line, column, and stacktrace.
+
+## Known Boundaries and Engineering Tradeoffs
+
+Every memory strategy without tracing GC and without reference counting has clear boundaries that developers should understand upfront:
+
+- **Same-scope multi-root sharing**: If a single object is stored simultaneously into two independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits or `drop` is called. Using `Weak<T>` on secondary indices or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
+- **Thread-local heap isolation**: The slot table and scope stack are thread-local to eliminate lock contention. Parallel `up` flows run on an M:N work-helping scheduler and cannot share raw mutable thread-local handles across threads; cross-thread communication uses value types, channels (`pipe`), or explicit synchronization primitives.
+- **Slot indirection vs linear scans**: Checking generational safety on class handles requires an indirection through the 32-byte slot table. For tight numerical or parsing loops over contiguous buffers, using `array[T|N]` and `readN(offset, n)` avoids slot lookups on every element access.
+
+## Guaranteed Cleanup (`out`, `with`) and Immutability (`Frozen<T>`)
+
+For non-memory resources such as files, sockets, and locks, `out` registers LIFO cleanup actions on block exit (covering normal exit, early `return`, and thrown errors), and `with` binds resources with automatic `close()` and inline lifecycle hooks.
+
+```up
+func writeLog(steps: list<str>) {
+    out steps.push("closeOuter")
     out {
-        steps.push("close_inner")
+        steps.push("closeInner")
     }
     steps.push("work")
 }
 ```
 
-Each `out` block runs inside its own exception guard. If an inner cleanup handler throws an error while closing a resource, every outer `out` handler still runs so earlier resources are not leaked.
+To enforce read-only access statically, `freeze(expr)` returns a distinct `Frozen<T>` type verified during type checking so mutations on frozen lists, maps, or class instances are rejected at compile time.
 
-For objects that follow an acquire-and-close lifecycle, `with` binds the resource, guarantees `close()` on block exit, and supports inline lifecycle hooks and destructuring in the `as` clause:
+## Gate Verification and Examples
 
-```up
-with file.open("data.txt", "w") as f {
-    f.write("hello\n")
-}
-
-with Resource("db")
-    .add_init(() => print("open"))
-    .add_deinit(() => print("close")) as r {
-    print(r.name)
-}
-```
-
-The `as` binding accepts tuple (`as a, b`), list (`as [head, ...rest]`), and object (`as { _, fd }`) destructuring patterns directly.
-
-## Static Immutability with `Frozen<T>`
-
-Scope ownership controls when memory is freed, while `Frozen<T>` controls whether a value can be mutated at all. Calling `freeze(expr)` produces a new value with the static type `Frozen<T>` checked during type checking.
-
-```up
-nums = [1, 2, 3]
-ro = freeze(nums)    # type: Frozen<list<int>>
-print(ro[0], is_frozen(ro))
-```
-
-Attempting to push, assign into, or modify fields on a `Frozen<list<T>>`, `Frozen<Map<K, V>>`, or frozen class instance is rejected at compile time. Producing a distinct static type keeps immutability visible in function signatures and lets the type checker verify read-only access in constant time without tracking mutable-to-immutable state transitions across branches.
-
-## Related Examples
+All of the behaviors above—including strong parent-child cycles, DOM/AST cyclic meshes, nested container churn, re-entrant `deinit()`, partial constructor throws, self-assignment, ABA slot-reuse traps, `Weak<T>`, and zero-copy `readN`—are continuously enforced by [tests/memory_gate_test.up](../../tests/memory_gate_test.up).
 
 - [examples/memory/block_lifetime.up](../../examples/memory/block_lifetime.up)
 - [examples/memory/scope_ownership.up](../../examples/memory/scope_ownership.up)
 - [examples/memory/unique_free.up](../../examples/memory/unique_free.up)
 - [examples/errors/out_cleanup.up](../../examples/errors/out_cleanup.up)
 - [examples/io/with_statement.up](../../examples/io/with_statement.up)
-- [examples/io/with_hooks_destructure.up](../../examples/io/with_hooks_destructure.up)
 - [examples/variables/freeze.up](../../examples/variables/freeze.up)

@@ -205,6 +205,14 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 				c.errorf(ref.Pos, "Frozen expects 1 type argument (Frozen<T>), got %d", len(ref.TypeArgs))
 				return TypeInvalid
 			}
+		case "Weak":
+			if len(ref.TypeArgs) == 1 {
+				et := c.resolveTypeRef(ref.TypeArgs[0])
+				base = WeakOf(et)
+			} else {
+				c.errorf(ref.Pos, "Weak expects 1 type argument (Weak<T>), got %d", len(ref.TypeArgs))
+				return TypeInvalid
+			}
 		case "Set":
 			if len(ref.TypeArgs) == 1 {
 				et := c.resolveTypeRef(ref.TypeArgs[0])
@@ -2299,6 +2307,23 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 		if ret, handled := c.checkFlowAggCall(call, fa.Object, objType, fa.Field, argTypes); handled {
 			return ret
 		}
+		if objType.Kind == KindWeak || (objType.Kind == KindOptional && objType.Elem != nil && objType.Elem.Kind == KindWeak) {
+			wt := objType
+			if wt.Kind == KindOptional {
+				wt = wt.Elem
+			}
+			switch fa.Field {
+			case "is_alive":
+				c.setCallTarget(call, &CallTarget{Kind: CallWeakMethod, BuiltinName: "is_alive", ListElem: wt.Elem})
+				return TypeBool
+			case "lock":
+				c.setCallTarget(call, &CallTarget{Kind: CallWeakMethod, BuiltinName: "lock", ListElem: wt.Elem})
+				return OptionalOf(wt.Elem)
+			default:
+				c.errorf(call.Pos, "Weak type %s has no method %s", wt, fa.Field)
+				return TypeInvalid
+			}
+		}
 		if se := objType.BaseSetElem(); se != nil {
 			return c.checkSetMethod(call, objType, fa.Field, argTypes)
 		}
@@ -3126,10 +3151,18 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 
 	case "is_alive":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "is_alive"})
-		if len(argTypes) != 1 || (!argTypes[0].IsHeapHandle() && argTypes[0].Kind != KindInvalid) {
-			c.errorf(call.Pos, "is_alive() expects 1 class or list handle argument")
+		if len(argTypes) != 1 || (!argTypes[0].IsHeapHandle() && argTypes[0].Kind != KindWeak && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "is_alive() expects 1 class, list, or weak handle argument")
 		}
 		return TypeBool, true
+
+	case "weak":
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "weak"})
+		if len(argTypes) != 1 || (!argTypes[0].IsHeapHandle() && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "weak() expects 1 class, list, or map handle argument")
+			return TypeInvalid, true
+		}
+		return WeakOf(argTypes[0]), true
 
 	case "mem_live":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "mem_live"})

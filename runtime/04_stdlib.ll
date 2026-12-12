@@ -211,7 +211,7 @@ not_found:
 
 define internal ptr @up_str_slice(ptr %s, i64 %start_in, i64 %end_in) {
 entry:
-  %sl = call i64 @strlen(ptr %s)
+  %sl = call i64 @up_str_len(ptr %s)
   %s_neg = icmp slt i64 %start_in, 0
   %st0 = select i1 %s_neg, i64 0, i64 %start_in
   %s_gt = icmp sgt i64 %st0, %sl
@@ -707,8 +707,17 @@ entry:
 define internal i64 @up_strbuf_append(i64 %h, ptr %s) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483629, i32 0, i32 0)
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   call void @up_rawbuf_append_bytes(ptr %p, ptr %s, i64 %n)
+  ret i64 %h
+}
+
+define internal i64 @up_strbuf_append_span(i64 %h, %UpSpan %sp) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483629, i32 0, i32 0)
+  %base = extractvalue %UpSpan %sp, 0
+  %n = extractvalue %UpSpan %sp, 1
+  call void @up_rawbuf_append_bytes(ptr %p, ptr %base, i64 %n)
   ret i64 %h
 }
 

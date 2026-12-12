@@ -324,11 +324,17 @@ probe_next:
   br label %probe
 upd_exist:
   %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
-  br i1 %v_is_s, label %free_old_v, label %store_upd
+  br i1 %v_is_s, label %free_old_v, label %chk_old_h
 free_old_v:
   %oldvb = load i64, ptr %vp
   %oldvp = inttoptr i64 %oldvb to ptr
   call void @free(ptr %oldvp)
+  br label %store_upd
+chk_old_h:
+  br i1 %v_is_h, label %free_old_h, label %store_upd
+free_old_h:
+  %old_h = load i64, ptr %vp
+  call void @up_overwrite(i64 %old_h, i64 %vbits, i32 0)
   br label %store_upd
 store_upd:
   store i64 %vbits, ptr %vp
@@ -481,11 +487,18 @@ fk:
   br label %chk_fv
 chk_fv:
   %v_is_s = icmp eq i8 %vk, 2
-  br i1 %v_is_s, label %fv, label %finish_del
+  br i1 %v_is_s, label %fv, label %chk_fh
 fv:
   %vb = load i64, ptr %vp
   %vptr = inttoptr i64 %vb to ptr
   call void @free(ptr %vptr)
+  br label %finish_del
+chk_fh:
+  %v_is_h = icmp eq i8 %vk, 1
+  br i1 %v_is_h, label %fh, label %finish_del
+fh:
+  %vh = load i64, ptr %vp
+  call void @up_overwrite(i64 %vh, i64 0, i32 0)
   br label %finish_del
 finish_del:
   store i64 0, ptr %kp

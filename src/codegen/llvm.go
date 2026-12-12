@@ -246,7 +246,7 @@ func llvmType(t *types.Type) string {
 		return "i8"
 	case types.KindString, types.KindFlow, types.KindFunc:
 		return "ptr"
-	case types.KindClass, types.KindInterface, types.KindList, types.KindSet, types.KindMap, types.KindSide, types.KindOptional:
+	case types.KindClass, types.KindInterface, types.KindList, types.KindSet, types.KindMap, types.KindSide, types.KindOptional, types.KindWeak:
 		return "i64"
 	case types.KindUnion:
 		return "{ i32, i64 }"
@@ -1061,9 +1061,12 @@ func (g *LLVMGenerator) exprNeedsScope(expr ast.Expr) bool {
 			switch ct.BuiltinName {
 			case "len", "sqrt", "abs", "min", "max", "int", "int4", "int8", "int16", "int32", "int64",
 				"uint", "uint4", "uint8", "uint16", "uint32", "uint64", "float", "float32", "float64",
-				"byte", "bool", "typeof", "is_alive", "mem_live", "mem_freed", "clock_ms":
+				"byte", "bool", "typeof", "is_alive", "weak", "mem_live", "mem_freed", "clock_ms":
 				return false
 			}
+		}
+		if ct.Kind == types.CallWeakMethod {
+			return false
 		}
 		if ct.Kind == types.CallPrimMethod {
 			switch ct.BuiltinName {
@@ -3694,6 +3697,20 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 	case types.CallSetMethod:
 		return g.emitSetMethod(call, target)
 
+	case types.CallWeakMethod:
+		fa := call.Callee.(*ast.FieldAccessExpr)
+		wv := g.emitExpr(fa.Object)
+		if target.BuiltinName == "is_alive" {
+			b8 := g.nextTmp()
+			res := g.nextTmp()
+			g.emit("%s = call i8 @up_is_alive(i64 %s)", b8, wv)
+			g.emit("%s = trunc i8 %s to i1", res, b8)
+			return res
+		}
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_weak_lock(i64 %s)", res, wv)
+		return res
+
 	case types.CallPoolChain:
 		return g.emitPoolChainCall(call, target)
 
@@ -4466,6 +4483,9 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 		g.emit("%s = call i8 @up_is_alive(i64 %s)", b8, val)
 		g.emit("%s = trunc i8 %s to i1", res, b8)
 		return res
+
+	case "weak":
+		return g.emitExpr(call.Args[0])
 
 	case "mem_live":
 		res := g.nextTmp()

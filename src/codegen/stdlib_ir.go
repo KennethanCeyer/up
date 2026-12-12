@@ -221,7 +221,7 @@ not_found:
 
 define internal ptr @up_str_slice(ptr %s, i64 %start_in, i64 %end_in) {
 entry:
-  %sl = call i64 @strlen(ptr %s)
+  %sl = call i64 @up_str_len(ptr %s)
   %s_neg = icmp slt i64 %start_in, 0
   %st0 = select i1 %s_neg, i64 0, i64 %start_in
   %s_gt = icmp sgt i64 %st0, %sl

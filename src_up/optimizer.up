@@ -95,7 +95,64 @@ class Optimizer {
         if n.kind == NodeKind.AssertStmt { return this.expr_allocates(n.a) || this.expr_allocates(n.b) }
         if n.kind == NodeKind.TryCatch || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.OutStmt || n.kind == NodeKind.WithStmt { return true }
         if n.kind == NodeKind.MultiAssign { return this.expr_allocates(n.a) }
+        if n.kind == NodeKind.MatchStmt {
+            if this.expr_allocates(n.a) { return true }
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                if !(skip_ret_branches && this.block_ends_return(arm.a)) {
+                    if this.stmt_needs_scope(arm.a, skip_ret_branches) { return true }
+                }
+            }
+            return false
+        }
         return false
+    }
+
+    func expr_forbids_direct(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.UpFlow || n.kind == NodeKind.DownFlow { return true }
+        if n.kind == NodeKind.Unary { return this.expr_forbids_direct(n.a) }
+        if n.kind == NodeKind.Binary { return this.expr_forbids_direct(n.a) || this.expr_forbids_direct(n.b) }
+        if n.kind == NodeKind.Field { return this.expr_forbids_direct(n.a) }
+        if n.kind == NodeKind.Index { return this.expr_forbids_direct(n.a) || this.expr_forbids_direct(n.b) }
+        if n.kind == NodeKind.Call || n.kind == NodeKind.MethodCall {
+            if n.kind == NodeKind.MethodCall && this.expr_forbids_direct(n.a) { return true }
+            for i in range(len(n.kids)) {
+                if this.expr_forbids_direct(n.kids[i]) { return true }
+            }
+            return false
+        }
+        return false
+    }
+
+    func block_is_direct_escape(bid: int) -> bool {
+        if bid < 0 { return true }
+        b = this.p.nodes[bid]
+        if b.kind == NodeKind.Block {
+            for i in range(len(b.kids)) {
+                if !this.block_is_direct_escape(b.kids[i]) { return false }
+            }
+            return true
+        }
+        if b.kind == NodeKind.ReturnStmt {
+            return !this.expr_forbids_direct(b.a)
+        }
+        if b.kind == NodeKind.IfStmt {
+            if this.expr_forbids_direct(b.a) { return false }
+            if !this.block_is_direct_escape(b.b) { return false }
+            if b.c >= 0 && !this.block_is_direct_escape(b.c) { return false }
+            return true
+        }
+        return false
+    }
+
+    func is_ret_heap_handle(t: str) -> bool {
+        if t == "" || t == "nil" || t == "int" || t == "float" || t == "bool" || t == "str" { return false }
+        if t.starts_with("list<") || t.starts_with("array[") || t.starts_with("Map<") { return true }
+        bt = t
+        if bt.ends_with("?") { bt = bt.slice(0, len(bt) - 1) }
+        return this.cls_names.has(bt)
     }
 
     func analyze() {
@@ -118,6 +175,15 @@ class Optimizer {
                     changed = true
                 }
             }
+            for i in range(len(this.p.tests)) {
+                tn = this.p.nodes[this.p.tests[i]]
+                prev = 0
+                if this.fn_needs_scope.has(tn.s1) { prev = this.fn_needs_scope[tn.s1] }
+                if prev == 0 && tn.a >= 0 && this.stmt_needs_scope(tn.a, false) {
+                    this.fn_needs_scope[tn.s1] = 1
+                    changed = true
+                }
+            }
             for i in range(len(this.p.classes)) {
                 cn = this.p.nodes[this.p.classes[i]]
                 for m in range(len(cn.kids)) {
@@ -131,9 +197,25 @@ class Optimizer {
                 }
             }
         }
+        # Direct-escape analysis: functions whose body only returns freshly allocated values
+        # directly into the caller's scope (e.g. recursive constructors like makeTree).
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            if this.is_ret_heap_handle(fn.s2) && fn.a >= 0 && this.block_is_direct_escape(fn.a) {
+                this.direct_escape[fn.s1] = 1
+            }
+        }
+    }
+
+    func is_direct_escape(fname: str) -> bool {
+        if this.direct_escape.has(fname) {
+            return this.direct_escape[fname] == 1
+        }
+        return false
     }
 
     func needs_func_scope(fname: str) -> bool {
+        if this.is_direct_escape(fname) { return false }
         if this.fn_needs_scope.has(fname) {
             return this.fn_needs_scope[fname] == 1
         }
