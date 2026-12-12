@@ -1,0 +1,606 @@
+# Production & Adversarial PL Memory Safety Gate Suite
+# All identifiers use camelCase (verified by `up lint`).
+# Covers:
+#   - Long-lived Map/list overwrite & eviction region bloat
+#   - Last-use move preservation across local bindings
+#   - Strong parent-child and DOM/AST mesh cycles WITHOUT Weak<T> (detached micro-regions)
+#   - Escaped-child survival on container eviction
+#   - Weak<T> parent back-pointers, observer registries, and secondary indices
+#   - Nested container-of-containers (Map<str, list<Node>>, list<Map<str, Node>>) churn
+#   - Long-lived Map<str, str> dynamic string overwrite & eviction churn
+#   - Partial constructor throw unwinding & multi-frame exception unwinding
+#   - Re-entrant deinit() allocating strings/objects during teardown
+#   - Self-assignment safety (x = x, obj.left = obj.left, m["k"] = m["k"])
+#   - Large rehash/resize churn (16 -> 2048 -> evict 90%)
+#   - Nested upflow fan-out (work-helping deadlock freedom & TLS heap isolation)
+#   - Zero-copy readN(offset, n) on array, list, and str
+#   - Subprocess bad-path traps (UAF, ABA slot reuse, double-drop, nil, OOB, readN OOB, div0, mod0, double-down, assert, throw)
+
+import os
+import file
+import process
+
+class GateNode {
+    id: int
+    tag: str
+    left: GateNode?
+    right: GateNode?
+    back: Weak<GateNode>?
+
+    func init(id: int, tag: str) {
+        this.id = id
+        this.tag = tag
+        this.left = nil
+        this.right = nil
+        this.back = nil
+    }
+}
+
+class ReentrantNode {
+    id: int
+    label: str
+
+    func init(id: int, label: str) {
+        this.id = id
+        this.label = label
+    }
+
+    func deinit() {
+        # Allocate temporary string + node inside deinit during scope teardown
+        msg = "teardown:" + this.label + ":" + str(this.id)
+        scratch = GateNode(this.id, msg)
+        assert scratch.id == this.id
+    }
+}
+
+class FailingInit {
+    first: GateNode
+    second: GateNode?
+
+    func init(id: int, shouldFail: bool) {
+        this.first = GateNode(id, "first_" + str(id))
+        if shouldFail {
+            throw Error("constructor failed at " + str(id))
+        }
+        this.second = GateNode(id + 1, "second_" + str(id))
+    }
+}
+
+func makeTree3(baseId: int) -> GateNode {
+    root = GateNode(baseId, "root")
+    root.left = GateNode(baseId + 1, "left")
+    root.right = GateNode(baseId + 2, "right")
+    return root
+}
+
+func deepThrowFrame(depth: int) -> int {
+    scratch = listFill(32, depth)
+    holder = Map<str, GateNode>()
+    holder["n"] = GateNode(depth, "unwind_" + str(depth))
+    if depth <= 0 {
+        throw Error("boom at depth 0: " + str(len(scratch)))
+    }
+    return deepThrowFrame(depth - 1) + scratch[0]
+}
+
+func earlyExitHelper(limit: int) -> GateNode {
+    for i in range(limit) {
+        tmp = GateNode(i, "scan_" + str(i))
+        if i % 2 == 0 { continue }
+        if i == 7 { return tmp }
+    }
+    return GateNode(-1, "fallback")
+}
+
+func nestedLeafWork(x: int) -> int {
+    base = memLive()
+    {
+        a = GateNode(x, "leafA")
+        b = GateNode(x + 1, "leafB")
+        a.left = b
+        b.right = a
+        assert a.left.right.id == x
+    }
+    assert memLive() == base
+    return x * 2
+}
+
+func nestedParentWork(seed: int) -> int {
+    base = memLive()
+    f1 = up nestedLeafWork(seed + 1)
+    f2 = up nestedLeafWork(seed + 2)
+    f3 = up nestedLeafWork(seed + 3)
+    res = down f1 + down f2 + down f3
+    assert memLive() == base
+    return res
+}
+
+test "gate: long-lived Map direct overwrite has zero region bloat" {
+    base = memLive()
+    m = Map<str, GateNode>()
+    for i in range(2000) {
+        m["hot"] = GateNode(i, "direct_" + str(i))
+    }
+    assert memLive() - base == 2
+    assert m["hot"].id == 1999
+}
+
+test "gate: last-use move into long-lived Map and field has zero leak" {
+    base = memLive()
+    m = Map<str, GateNode>()
+    holder = GateNode(0, "holder")
+    for i in range(2000) {
+        tmp = GateNode(i, "movedMap")
+        m["hot"] = tmp
+        tmp2 = GateNode(i, "movedField")
+        holder.left = tmp2
+    }
+    assert memLive() - base == 4
+    assert m["hot"].id == 1999
+    assert holder.left.id == 1999
+}
+
+test "gate: long-lived list push and pop demotes and reclaims" {
+    base = memLive()
+    q = list<GateNode>()
+    for i in range(2000) {
+        q.push(GateNode(i, "q"))
+        popped = q.pop()
+        assert popped.id == i
+    }
+    assert memLive() - base == 1
+    assert len(q) == 0
+}
+
+test "gate: long-lived Map eviction cascades unique child subtrees" {
+    base = memLive()
+    cache = Map<str, GateNode>()
+    for i in range(1000) {
+        k = "k_" + str(i)
+        cache[k] = makeTree3(i * 10)
+        assert cache.has(k)
+        assert cache.delete(k)
+    }
+    assert memLive() - base == 1
+    assert cache.len() == 0
+}
+
+test "gate: strong parent-child cycle in long-lived Map reclaims without Weak" {
+    base = memLive()
+    m = Map<str, GateNode>()
+    for i in range(1000) {
+        parent = GateNode(i, "strongParent")
+        child = GateNode(i * 10, "strongChild")
+        parent.left = child
+        child.right = parent
+        m["hot"] = parent
+    }
+    assert memLive() - base == 3
+    assert m["hot"].id == 999
+    assert m["hot"].left.right.id == 999
+    assert m.delete("hot")
+    assert memLive() - base == 1
+}
+
+test "gate: DOM/AST 4-node cyclic mesh in long-lived Map reclaims on overwrite and delete" {
+    base = memLive()
+    dom = Map<str, GateNode>()
+    for i in range(500) {
+        root = GateNode(i, "doc")
+        c1 = GateNode(i + 1, "head")
+        c2 = GateNode(i + 2, "body")
+        leaf = GateNode(i + 3, "text")
+        root.left = c1
+        root.right = c2
+        c1.right = c2
+        c2.left = c1
+        c1.left = root
+        c2.right = leaf
+        leaf.left = root
+        dom["page"] = root
+    }
+    assert memLive() - base == 5
+    assert dom["page"].right.right.left.id == 499
+    assert dom.delete("page")
+    assert memLive() - base == 1
+}
+
+test "gate: strong cycle overwritten on outer variable reclaims without Weak" {
+    base = memLive()
+    root: GateNode? = nil
+    for i in range(1000) {
+        a = GateNode(i, "cycA")
+        b = GateNode(i + 1, "cycB")
+        a.left = b
+        b.left = a
+        root = a
+    }
+    assert memLive() - base == 2
+    assert root.id == 999
+    assert root.left.left.id == 999
+}
+
+test "gate: escaped child from strong cycle survives Map deletion safely" {
+    base = memLive()
+    m = Map<str, GateNode>()
+    escaped: GateNode? = nil
+    {
+        parent = GateNode(77, "p")
+        child = GateNode(88, "c")
+        parent.left = child
+        child.right = parent
+        m["k"] = parent
+    }
+    escaped = m["k"].left
+    assert m.delete("k")
+    assert isAlive(escaped)
+    assert escaped.id == 88
+    assert escaped.right.id == 77
+    assert memLive() - base == 3
+}
+
+test "gate: Weak parent-child back-pointer avoids cycle retention" {
+    base = memLive()
+    store = Map<str, GateNode>()
+    lastChildW: Weak<GateNode>? = nil
+    for i in range(500) {
+        parent = GateNode(i, "parent")
+        child = GateNode(i * 10, "child")
+        child.back = weak(parent)
+        wchild = weak(child)
+        parent.left = child
+        store["cur"] = parent
+
+        {
+            pLocked = store["cur"].left.back.lock()
+            assert pLocked != nil
+            assert pLocked.id == i
+        }
+        if lastChildW != nil {
+            assert !lastChildW.isAlive()
+            assert lastChildW.lock() == nil
+        }
+        lastChildW = wchild
+    }
+    assert memLive() - base == 3
+    assert store.delete("cur")
+    assert memLive() - base == 1
+    assert !lastChildW.isAlive()
+    assert lastChildW.lock() == nil
+}
+
+test "gate: Weak global observer registry never leaks short-lived listeners" {
+    base = memLive()
+    observers = list<Weak<GateNode>>()
+    for i in range(500) {
+        {
+            listener = GateNode(i, "listener")
+            observers.push(weak(listener))
+            assert observers[i].isAlive()
+            assert observers[i].lock().id == i
+        }
+        assert memLive() - base == 1
+        assert !observers[i].isAlive()
+        assert observers[i].lock() == nil
+    }
+    assert len(observers) == 500
+    assert memLive() - base == 1
+}
+
+test "gate: Weak secondary index keeps primary Map eviction zero-leak" {
+    base = memLive()
+    byId = Map<str, GateNode>()
+    byTag = Map<str, Weak<GateNode>>()
+    for i in range(500) {
+        k = "id_" + str(i)
+        tag = "tag_" + str(i)
+        n = GateNode(i, tag)
+        byTag[tag] = weak(n)
+        byId[k] = n
+
+        {
+            hit = byTag[tag].lock()
+            assert hit != nil
+            assert hit.id == i
+        }
+        assert byId.delete(k)
+        assert !byTag[tag].isAlive()
+        assert byTag[tag].lock() == nil
+    }
+    assert memLive() - base == 2
+}
+
+test "gate: nested container-of-containers Map<str, list<Node>> churn has zero leak" {
+    base = memLive()
+    buckets = Map<str, list<GateNode>>()
+    for round in range(300) {
+        batch = list<GateNode>()
+        for j in range(5) {
+            batch.push(GateNode(round * 10 + j, "elem"))
+        }
+        buckets["active"] = batch
+    }
+    # 1 Map + 1 list + 5 GateNodes = 7
+    assert memLive() - base == 7
+    assert len(buckets["active"]) == 5
+    assert buckets.delete("active")
+    assert memLive() - base == 1
+}
+
+test "gate: long-lived Map<str, str> dynamic string overwrite and eviction" {
+    base = memLive()
+    kv = Map<str, str>()
+    for i in range(3000) {
+        k = "key_" + str(i % 16)
+        kv[k] = "payload_" + str(i) + "_abcdef"
+    }
+    assert kv.len() == 16
+    for i in range(16) {
+        assert kv.delete("key_" + str(i))
+    }
+    assert kv.len() == 0
+    assert memLive() - base == 1
+}
+
+test "gate: large Map rehash (16 -> 2048) and 90% eviction retains exact live count" {
+    base = memLive()
+    big = Map<str, GateNode>()
+    for i in range(1200) {
+        big["k" + str(i)] = GateNode(i, "v")
+    }
+    assert big.len() == 1200
+    assert memLive() - base == 1201
+    for i in range(1080) {
+        assert big.delete("k" + str(i))
+    }
+    assert big.len() == 120
+    assert memLive() - base == 121
+}
+
+test "gate: self-assignment on variable, field, and Map entry never corrupts object" {
+    base = memLive()
+    n = GateNode(42, "self")
+    c = GateNode(99, "child")
+    n.left = c
+    n.left = n.left
+    m = Map<str, GateNode>()
+    m["same"] = GateNode(77, "entry")
+    m["same"] = m["same"]
+    assert isAlive(n)
+    assert n.id == 42
+    assert n.left.id == 99
+    assert m["same"].id == 77
+    assert memLive() - base == 4
+}
+
+test "gate: re-entrant deinit allocating objects and strings during teardown" {
+    base = memLive()
+    for i in range(200) {
+        {
+            rn = ReentrantNode(i, "item")
+            assert rn.id == i
+        }
+        assert memLive() - base == 0
+    }
+}
+
+test "gate: partial constructor throw unwinds already-allocated fields cleanly" {
+    base = memLive()
+    failedCount = 0
+    for i in range(100) {
+        try {
+            bad = FailingInit(i, true)
+            assert bad.first.id == i
+        } catch e {
+            failedCount += 1
+        }
+        assert memLive() - base == 0
+    }
+    assert failedCount == 100
+}
+
+test "gate: cyclic graphs (self, pair, 5-ring, container cycles) reclaim cleanly" {
+    base = memLive()
+    for i in range(250) {
+        {
+            selfN = GateNode(i, "self")
+            selfN.left = selfN
+
+            a = GateNode(i, "a")
+            b = GateNode(i, "b")
+            a.left = b
+            b.left = a
+
+            r0 = GateNode(0, "r0")
+            r1 = GateNode(1, "r1")
+            r2 = GateNode(2, "r2")
+            r3 = GateNode(3, "r3")
+            r4 = GateNode(4, "r4")
+            r0.left = r1
+            r1.left = r2
+            r2.left = r3
+            r3.left = r4
+            r4.left = r0
+
+            bag = list<GateNode>()
+            bag.push(a)
+            bag.push(r0)
+            assert len(bag) == 2
+        }
+        assert memLive() - base == 0
+    }
+}
+
+test "gate: linked list in-place advance frees heads before scope exit" {
+    base = memLive()
+    {
+        head: GateNode? = nil
+        for i in range(500) {
+            n = GateNode(i, "ll")
+            n.left = head
+            head = n
+        }
+        assert memLive() - base == 500
+        steps = 0
+        while head != nil {
+            steps += 1
+            head = head.left
+        }
+        assert steps == 500
+        assert memLive() - base == 0
+    }
+    assert memLive() - base == 0
+}
+
+test "gate: exception unwinding across nested allocating frames has zero leak" {
+    base = memLive()
+    caught = 0
+    for i in range(100) {
+        try {
+            deepThrowFrame(4)
+        } catch e {
+            caught += 1
+        }
+        assert memLive() - base == 0
+    }
+    assert caught == 100
+}
+
+test "gate: early return break continue preserve exact lifetimes" {
+    base = memLive()
+    for round in range(100) {
+        {
+            found = earlyExitHelper(20)
+            assert found.id == 7
+            assert memLive() - base == 1
+        }
+        assert memLive() - base == 0
+    }
+}
+
+test "gate: slot reuse ABA generation safety invalidates stale handles and Weak" {
+    base = memLive()
+    {
+        w: Weak<GateNode>? = nil
+        {
+            victim = GateNode(111, "victim")
+            w = weak(victim)
+            assert isAlive(victim)
+            assert w.isAlive()
+        }
+        assert !w.isAlive()
+        assert w.lock() == nil
+
+        for i in range(500) {
+            fresh = GateNode(i, "reuse")
+            assert isAlive(fresh)
+            assert !w.isAlive()
+            assert w.lock() == nil
+        }
+    }
+    assert memLive() - base == 0
+}
+
+test "gate: nested upflow fan-out is deadlock-free and zero-leak" {
+    base = memLive()
+    flows = list<upflow<int>>()
+    for i in range(64) {
+        flows.push(up nestedParentWork(i * 10))
+    }
+    tot = 0
+    for i in range(64) {
+        tot += down flows[i]
+    }
+    assert tot > 0
+    assert memLive() - base == 1
+}
+
+test "gate: zero-copy readN on array, list, and str allocates zero heap objects" {
+    base = memLive()
+    arr: array[int|8] = [10, 20, 30, 40, 50, 60, 70, 80]
+    s = "define internal void @up_fast_path() {}"
+    afterSetup = memLive()
+    assert afterSetup - base == 1
+
+    acc = 0
+    for i in range(5000) {
+        sp = arr.readN(2, 4)
+        assert len(sp) == 4
+        assert sp[0] == 30
+        assert sp[3] == 60
+        sub = sp.readN(1, 2)
+        assert len(sub) == 2
+        assert sub[0] == 40
+        assert sub[1] == 50
+        acc += sub[0] + sub[1]
+
+        sv = s.readN(0, 7)
+        assert sv == "define "
+        assert sv.startsWith("def")
+        sym = s.readN(21, 13)
+        assert sym == "@up_fast_path"
+    }
+    assert acc == 450000
+    assert memLive() == afterSetup
+}
+
+test "gate: bad paths (UAF, ABA, double-drop, nil, OOB, readN OOB, div0, mod0, double-down, assert) trap cleanly" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" {
+        if file.exists("/tmp/up3") { upBin = "/tmp/up3" }
+        else if file.exists("./up") { upBin = "./up" }
+        else { upBin = "/tmp/bench_tools/up" }
+    }
+    cases = [
+        """
+class Box { v: int; func init(v: int) { this.v = v } }
+func main() { a = Box(1); b = a; drop(a); print(b.v) }
+""",
+        """
+class Box { v: int; func init(v: int) { this.v = v } }
+func main() {
+    a = Box(1)
+    alias = a
+    drop(a)
+    for i in range(128) { x = Box(i) }
+    print(alias.v)
+}
+""",
+        """
+class Box { v: int; func init(v: int) { this.v = v } }
+func main() { a = Box(1); drop(a); drop(a) }
+""",
+        """
+class Box { v: int; func init(v: int) { this.v = v } }
+func main() { a: Box? = nil; print(a.v) }
+""",
+        """
+func main() { xs = [1, 2, 3]; print(xs[9]) }
+""",
+        """
+func main() { xs = [1, 2, 3]; sp = xs.readN(2, 5); print(sp[0]) }
+""",
+        """
+func main() { x = 10; y = 0; print(x / y) }
+""",
+        """
+func main() { x = 10; y = 0; print(x % y) }
+""",
+        """
+func work(x: int) -> int { return x + 1 }
+func main() { f = up work(1); a = down f; b = down f; print(a, b) }
+""",
+        """
+func main() { assert false, "expected gate failure" }
+"""
+    ]
+    for i in range(len(cases)) {
+        p = "/tmp/up_mem_gate_bad_" + str(i) + ".up"
+        b = "/tmp/up_mem_gate_bad_" + str(i)
+        file.writeAll(p, cases[i])
+        brc = process.exec(upBin + " build -O0 --no-cache -o " + b + " " + p + " >/dev/null 2>&1")
+        assert brc == 0
+        rrc = process.exec(b + " >/dev/null 2>&1")
+        assert rrc != 0
+    }
+}

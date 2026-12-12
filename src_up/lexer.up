@@ -1,0 +1,459 @@
+# Self-hosted up compiler: Full lexer using idiomatic string indexing, for-in, and TokKind enum
+
+import TokKind, Tok, tokKeywordKind from token
+
+func lexIsAlpha(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+func lexIsDigit(c: int) -> bool {
+    return c >= 48 && c <= 57
+}
+
+func lexIsHex(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+func lexIsAlnum(c: int) -> bool {
+    return lexIsAlpha(c) || lexIsDigit(c)
+}
+
+func lexHexVal(c: int) -> int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return 0
+}
+
+func lexParseBased(raw: str, base: int) -> str {
+    acc = 0
+    n = len(raw)
+    i = 2
+    while i < n {
+        if raw[i] != "_" {
+            acc = acc * base + lexHexVal(raw.byteAt(i))
+        }
+        i += 1
+    }
+    return str(acc)
+}
+
+func lexStripUnderscores(s: str) -> str {
+    sb = StrBuf()
+    for ch in s {
+        if ch != "_" {
+            sb.append(ch)
+        }
+    }
+    return sb.str()
+}
+
+func lexEmitTemplate(toks: list<Tok>, raw: str, stLine: int, filename: str) -> nil {
+    # Fast scan: check if raw contains any unescaped single '{' interpolation
+    n = len(raw)
+    hasInterp = false
+    scan = 0
+    while scan < n {
+        if raw[scan] == "{" {
+            if scan + 1 < n && raw[scan + 1] == "{" {
+                scan += 2
+                continue
+            }
+            hasInterp = true
+            break
+        }
+        if raw[scan] == "}" && scan + 1 < n && raw[scan + 1] == "}" {
+            scan += 2
+            continue
+        }
+        scan += 1
+    }
+    if !hasInterp {
+        # Still unescape any {{ / }} into literal { / }
+        sb0 = StrBuf()
+        j = 0
+        while j < n {
+            if raw[j] == "{" && j + 1 < n && raw[j + 1] == "{" {
+                sb0.append("{")
+                j += 2
+            } else if raw[j] == "}" && j + 1 < n && raw[j + 1] == "}" {
+                sb0.append("}")
+                j += 2
+            } else {
+                sb0.append(raw[j])
+                j += 1
+            }
+        }
+        toks.push(Tok(TokKind.Str, sb0.str(), stLine, filename))
+        return
+    }
+
+    # Desugar template into: ( "lit" + str(expr) + ... )
+    toks.push(Tok(TokKind.LParen, "(", stLine, filename))
+    partCnt = 0
+    lit = StrBuf()
+    i = 0
+    while i < n {
+        ch = raw[i]
+        if ch == "{" && i + 1 < n && raw[i + 1] == "{" {
+            lit.append("{")
+            i += 2
+            continue
+        }
+        if ch == "}" && i + 1 < n && raw[i + 1] == "}" {
+            lit.append("}")
+            i += 2
+            continue
+        }
+        if ch == "{" {
+            litS = lit.str()
+            if len(litS) > 0 {
+                if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
+                toks.push(Tok(TokKind.Str, litS, stLine, filename))
+                partCnt += 1
+                lit = StrBuf()
+            }
+            i += 1
+            depth = 1
+            est = i
+            while i < n && depth > 0 {
+                if raw[i] == "{" { depth += 1 }
+                else if raw[i] == "}" {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                i += 1
+            }
+            inner = raw.readN(est, i - est).toStr().trim()
+            if i < n { i += 1 }
+            # Support debug `{expr=}` suffix
+            dbgPrefix = ""
+            if len(inner) > 1 && inner[len(inner) - 1] == "=" {
+                inner = inner.readN(0, len(inner) - 1).toStr().trim()
+                dbgPrefix = inner + "="
+            }
+            if dbgPrefix != "" {
+                if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
+                toks.push(Tok(TokKind.Str, dbgPrefix, stLine, filename))
+                partCnt += 1
+            }
+            if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
+            toks.push(Tok(TokKind.Ident, "str", stLine, filename))
+            toks.push(Tok(TokKind.LParen, "(", stLine, filename))
+            etoks = lexFile(inner, filename)
+            en = len(etoks) - 1
+            for k in range(en) {
+                et = etoks[k]
+                toks.push(Tok(et.kind, et.val, stLine, filename))
+            }
+            toks.push(Tok(TokKind.RParen, ")", stLine, filename))
+            partCnt += 1
+            continue
+        }
+        lit.append(ch)
+        i += 1
+    }
+    tailS = lit.str()
+    if len(tailS) > 0 || partCnt == 0 {
+        if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
+        toks.push(Tok(TokKind.Str, tailS, stLine, filename))
+    }
+    toks.push(Tok(TokKind.RParen, ")", stLine, filename))
+}
+
+func lexFile(src: str, filename: str) -> list<Tok> {
+    toks = list<Tok>()
+    n = len(src)
+    i = 0
+    line = 1
+    while i < n {
+        ch = src[i]
+        if ch == " " || ch == "\t" || ch == "\r" {
+            i += 1
+            continue
+        }
+        if ch == "\n" {
+            line += 1
+            i += 1
+            continue
+        }
+        # Line comment `# ...`
+        if ch == "#" {
+            while i < n && src[i] != "\n" {
+                i += 1
+            }
+            continue
+        }
+        # Multi-line block comment `/* ... */`
+        if ch == "/" && i + 1 < n && src[i + 1] == "*" {
+            i += 2
+            while i + 1 < n {
+                if src[i] == "*" && src[i + 1] == "/" {
+                    i += 2
+                    break
+                }
+                if src[i] == "\n" { line += 1 }
+                i += 1
+            }
+            continue
+        }
+        # Multi-line interpolated template string literal: ```...```
+        if ch == "`" && i + 2 < n && src[i + 1] == "`" && src[i + 2] == "`" {
+            i += 3
+            stLine = line
+            sb = StrBuf()
+            while i < n {
+                if i + 2 < n && src[i] == "`" && src[i + 1] == "`" && src[i + 2] == "`" {
+                    i += 3
+                    break
+                }
+                if src[i] == "\n" { line += 1 }
+                sb.append(src[i])
+                i += 1
+            }
+            lexEmitTemplate(toks, sb.str(), stLine, filename)
+            continue
+        }
+        # Single-line interpolated template string literal: `...`
+        if ch == "`" {
+            i += 1
+            stLine = line
+            sb = StrBuf()
+            while i < n && src[i] != "`" {
+                if src[i] == "\\" && i + 1 < n {
+                    i += 1
+                    ec = src[i]
+                    if ec == "n" { sb.append("\n") }
+                    else if ec == "t" { sb.append("\t") }
+                    else if ec == "r" { sb.append("\r") }
+                    else if ec == "`" { sb.append("`") }
+                    else if ec == "\\" { sb.append("\\") }
+                    else { sb.append(ec) }
+                    i += 1
+                } else {
+                    if src[i] == "\n" { line += 1 }
+                    sb.append(src[i])
+                    i += 1
+                }
+            }
+            if i < n { i += 1 }
+            lexEmitTemplate(toks, sb.str(), stLine, filename)
+            continue
+        }
+        # Interpolated f-string literal: f"..."
+        if ch == "f" && i + 1 < n && src[i + 1] == "\"" {
+            i += 2
+            stLine = line
+            sb = StrBuf()
+            while i < n && src[i] != "\"" {
+                if src[i] == "\\" && i + 1 < n {
+                    i += 1
+                    ec = src[i]
+                    if ec == "n" { sb.append("\n") }
+                    else if ec == "t" { sb.append("\t") }
+                    else if ec == "r" { sb.append("\r") }
+                    else if ec == "\"" { sb.append("\"") }
+                    else if ec == "\\" { sb.append("\\") }
+                    else { sb.append(ec) }
+                    i += 1
+                } else {
+                    if src[i] == "\n" { line += 1 }
+                    sb.append(src[i])
+                    i += 1
+                }
+            }
+            if i < n { i += 1 }
+            lexEmitTemplate(toks, sb.str(), stLine, filename)
+            continue
+        }
+        # Multi-line string literal: """..."""
+        if ch == "\"" && i + 2 < n && src[i + 1] == "\"" && src[i + 2] == "\"" {
+            i += 3
+            stLine = line
+            sb = StrBuf()
+            while i < n {
+                if i + 2 < n && src[i] == "\"" && src[i + 1] == "\"" && src[i + 2] == "\"" {
+                    i += 3
+                    break
+                }
+                if src[i] == "\\" && i + 1 < n {
+                    i += 1
+                    ec = src[i]
+                    if ec == "n" { sb.append("\n") }
+                    else if ec == "t" { sb.append("\t") }
+                    else if ec == "r" { sb.append("\r") }
+                    else if ec == "\"" { sb.append("\"") }
+                    else if ec == "\\" { sb.append("\\") }
+                    else if ec == "0" { sb.appendByte(byte(0)) }
+                    else { sb.append("\\"); sb.append(ec) }
+                    i += 1
+                } else {
+                    if src[i] == "\n" { line += 1 }
+                    sb.append(src[i])
+                    i += 1
+                }
+            }
+            toks.push(Tok(TokKind.Str, sb.str(), stLine, filename))
+            continue
+        }
+        # Single-line string literal `"..."`
+        if ch == "\"" {
+            i += 1
+            stLine = line
+            sb = StrBuf()
+            while i < n && src[i] != "\"" {
+                if src[i] == "\\" && i + 1 < n {
+                    i += 1
+                    ec = src[i]
+                    if ec == "n" { sb.append("\n") }
+                    else if ec == "t" { sb.append("\t") }
+                    else if ec == "r" { sb.append("\r") }
+                    else if ec == "\"" { sb.append("\"") }
+                    else if ec == "\\" { sb.append("\\") }
+                    else if ec == "0" { sb.appendByte(byte(0)) }
+                    else { sb.append(ec) }
+                    i += 1
+                } else {
+                    if src[i] == "\n" { line += 1 }
+                    sb.append(src[i])
+                    i += 1
+                }
+            }
+            if i < n { i += 1 }
+            toks.push(Tok(TokKind.Str, sb.str(), stLine, filename))
+            continue
+        }
+        b = src.byteAt(i)
+        # Identifiers and keywords
+        if lexIsAlpha(b) {
+            st = i
+            while i < n && lexIsAlnum(src.byteAt(i)) {
+                i += 1
+            }
+            w = src.readN(st, i - st).toStr()
+            toks.push(Tok(tokKeywordKind(w), w, line, filename))
+            continue
+        }
+        # Numbers: 0x / 0b / 0o, decimal int, float
+        if lexIsDigit(b) {
+            st = i
+            if ch == "0" && i + 1 < n {
+                nx = src[i + 1]
+                if nx == "x" || nx == "X" {
+                    i += 2
+                    while i < n && (lexIsHex(src.byteAt(i)) || src[i] == "_") { i += 1 }
+                    toks.push(Tok(TokKind.Int, lexParseBased(src.readN(st, i - st).toStr(), 16), line, filename))
+                    continue
+                }
+                if nx == "b" || nx == "B" {
+                    i += 2
+                    while i < n && (src[i] == "0" || src[i] == "1" || src[i] == "_") { i += 1 }
+                    toks.push(Tok(TokKind.Int, lexParseBased(src.readN(st, i - st).toStr(), 2), line, filename))
+                    continue
+                }
+                if nx == "o" || nx == "O" {
+                    i += 2
+                    while i < n && ((src.byteAt(i) >= 48 && src.byteAt(i) <= 55) || src[i] == "_") { i += 1 }
+                    toks.push(Tok(TokKind.Int, lexParseBased(src.readN(st, i - st).toStr(), 8), line, filename))
+                    continue
+                }
+            }
+            isFlt = false
+            while i < n && (lexIsDigit(src.byteAt(i)) || src[i] == "_") {
+                i += 1
+            }
+            if i + 1 < n && src[i] == "." && lexIsDigit(src.byteAt(i + 1)) {
+                isFlt = true
+                i += 1
+                while i < n && (lexIsDigit(src.byteAt(i)) || src[i] == "_") {
+                    i += 1
+                }
+            }
+            if i < n && (src[i] == "e" || src[i] == "E") {
+                isFlt = true
+                i += 1
+                if i < n && (src[i] == "+" || src[i] == "-") {
+                    i += 1
+                }
+                while i < n && (lexIsDigit(src.byteAt(i)) || src[i] == "_") {
+                    i += 1
+                }
+            }
+            numS = lexStripUnderscores(src.readN(st, i - st).toStr())
+            if isFlt {
+                toks.push(Tok(TokKind.Float, numS, line, filename))
+            } else {
+                toks.push(Tok(TokKind.Int, numS, line, filename))
+            }
+            continue
+        }
+        # Three-character operators
+        if i + 2 < n {
+            c2 = src[i + 1]
+            c3 = src[i + 2]
+            if ch == "." && c2 == "." && c3 == "." { toks.push(Tok(TokKind.Ellipsis, "...", line, filename)); i += 3; continue }
+            if ch == "<" && c2 == "<" && c3 == "=" { toks.push(Tok(TokKind.ChanRecv, "<<=", line, filename)); i += 3; continue }
+        }
+        # Two-character operators
+        if i + 1 < n {
+            c2 = src[i + 1]
+            if ch == "=" && c2 == "=" { toks.push(Tok(TokKind.Eq, "==", line, filename)); i += 2; continue }
+            if ch == "!" && c2 == "=" { toks.push(Tok(TokKind.Ne, "!=", line, filename)); i += 2; continue }
+            if ch == "<" && c2 == "=" { toks.push(Tok(TokKind.Le, "<=", line, filename)); i += 2; continue }
+            if ch == ">" && c2 == "=" { toks.push(Tok(TokKind.Ge, ">=", line, filename)); i += 2; continue }
+            if ch == "&" && c2 == "&" { toks.push(Tok(TokKind.And, "&&", line, filename)); i += 2; continue }
+            if ch == "|" && c2 == "|" { toks.push(Tok(TokKind.Or, "||", line, filename)); i += 2; continue }
+            if ch == "+" && c2 == "=" { toks.push(Tok(TokKind.AddAssign, "+=", line, filename)); i += 2; continue }
+            if ch == "-" && c2 == "=" { toks.push(Tok(TokKind.SubAssign, "-=", line, filename)); i += 2; continue }
+            if ch == "*" && c2 == "=" { toks.push(Tok(TokKind.MulAssign, "*=", line, filename)); i += 2; continue }
+            if ch == "/" && c2 == "=" { toks.push(Tok(TokKind.DivAssign, "/=", line, filename)); i += 2; continue }
+            if ch == "%" && c2 == "=" { toks.push(Tok(TokKind.ModAssign, "%=", line, filename)); i += 2; continue }
+            if ch == "-" && c2 == ">" { toks.push(Tok(TokKind.Arrow, "->", line, filename)); i += 2; continue }
+            if ch == "=" && c2 == ">" { toks.push(Tok(TokKind.FatArrow, "=>", line, filename)); i += 2; continue }
+            if ch == "<" && c2 == "<" { toks.push(Tok(TokKind.Shl, "<<", line, filename)); i += 2; continue }
+            if ch == ">" && c2 == ">" { toks.push(Tok(TokKind.Shr, ">>", line, filename)); i += 2; continue }
+            if ch == "*" && c2 == "*" { toks.push(Tok(TokKind.Pow, "**", line, filename)); i += 2; continue }
+            if ch == "/" && c2 == "/" { toks.push(Tok(TokKind.FloorDiv, "//", line, filename)); i += 2; continue }
+            if ch == "&" && c2 == "=" { toks.push(Tok(TokKind.AndAssign, "&=", line, filename)); i += 2; continue }
+            if ch == "|" && c2 == "=" { toks.push(Tok(TokKind.OrAssign, "|=", line, filename)); i += 2; continue }
+            if ch == "^" && c2 == "=" { toks.push(Tok(TokKind.XorAssign, "^=", line, filename)); i += 2; continue }
+            if ch == "|" && c2 == ">" { toks.push(Tok(TokKind.PipeFwd, "|>", line, filename)); i += 2; continue }
+            if ch == "<" && c2 == "|" { toks.push(Tok(TokKind.PipeBack, "<|", line, filename)); i += 2; continue }
+        }
+        # Single-character tokens via match
+        match ch {
+            "(" => toks.push(Tok(TokKind.LParen, ch, line, filename))
+            ")" => toks.push(Tok(TokKind.RParen, ch, line, filename))
+            "{" => toks.push(Tok(TokKind.LBrace, ch, line, filename))
+            "}" => toks.push(Tok(TokKind.RBrace, ch, line, filename))
+            "[" => toks.push(Tok(TokKind.LBracket, ch, line, filename))
+            "]" => toks.push(Tok(TokKind.RBracket, ch, line, filename))
+            "," => toks.push(Tok(TokKind.Comma, ch, line, filename))
+            "." => toks.push(Tok(TokKind.Dot, ch, line, filename))
+            ":" => toks.push(Tok(TokKind.Colon, ch, line, filename))
+            ";" => toks.push(Tok(TokKind.Semicolon, ch, line, filename))
+            "+" => toks.push(Tok(TokKind.Plus, ch, line, filename))
+            "-" => toks.push(Tok(TokKind.Minus, ch, line, filename))
+            "*" => toks.push(Tok(TokKind.Star, ch, line, filename))
+            "/" => toks.push(Tok(TokKind.Slash, ch, line, filename))
+            "%" => toks.push(Tok(TokKind.Percent, ch, line, filename))
+            "=" => toks.push(Tok(TokKind.Assign, ch, line, filename))
+            "!" => toks.push(Tok(TokKind.Bang, ch, line, filename))
+            "<" => toks.push(Tok(TokKind.Lt, ch, line, filename))
+            ">" => toks.push(Tok(TokKind.Gt, ch, line, filename))
+            "&" => toks.push(Tok(TokKind.Amp, ch, line, filename))
+            "|" => toks.push(Tok(TokKind.Pipe, ch, line, filename))
+            "^" => toks.push(Tok(TokKind.Caret, ch, line, filename))
+            "?" => toks.push(Tok(TokKind.Question, ch, line, filename))
+            "~" => toks.push(Tok(TokKind.Tilde, ch, line, filename))
+            _ => pass
+        }
+        i += 1
+    }
+    toks.push(Tok(TokKind.EOF, "", line, filename))
+    return toks
+}
+
+func lexSource(src: str) -> list<Tok> {
+    return lexFile(src, "")
+}

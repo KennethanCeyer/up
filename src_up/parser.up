@@ -1,0 +1,959 @@
+# Self-hosted up compiler: Full recursive-descent + Pratt parser
+
+import TokKind, Tok from token
+import NodeKind, Node from ast
+
+class Parser {
+    toks: list<Tok>
+    pos: int
+    nodes: list<Node>
+    imports: list<int>
+    enums: list<int>
+    classes: list<int>
+    funcs: list<int>
+    tests: list<int>
+    testNames: list<str>
+    errs: list<str>
+
+    func init(toks: list<Tok>) {
+        this.toks = toks
+        this.pos = 0
+        this.nodes = list<Node>()
+        this.imports = list<int>()
+        this.enums = list<int>()
+        this.classes = list<int>()
+        this.funcs = list<int>()
+        this.tests = list<int>()
+        this.testNames = list<str>()
+        this.errs = list<str>()
+    }
+
+    func cur() -> Tok {
+        if this.pos >= len(this.toks) {
+            return this.toks[len(this.toks) - 1]
+        }
+        return this.toks[this.pos]
+    }
+
+    func peek(off: int) -> Tok {
+        idx = this.pos + off
+        if idx >= len(this.toks) {
+            return this.toks[len(this.toks) - 1]
+        }
+        return this.toks[idx]
+    }
+
+    func adv() -> Tok {
+        t = this.cur()
+        if this.pos < len(this.toks) - 1 {
+            this.pos += 1
+        }
+        return t
+    }
+
+    func addNode(k: int, s1: str, s2: str, i1: int, a: int, b: int, c: int, ln: int, fn: str) -> int {
+        id = len(this.nodes)
+        this.nodes.push(Node(k, s1, s2, i1, a, b, c, ln, fn))
+        return id
+    }
+
+    func skipSemi() {
+        while this.cur().kind == TokKind.Semicolon {
+            this.adv()
+        }
+    }
+
+    func expect(k: int) -> Tok {
+        t = this.cur()
+        if t.kind == k {
+            return this.adv()
+        }
+        this.errs.push("parse error at line " + str(t.line) + ": unexpected " + t.val)
+        return t
+    }
+
+    func expectGt() {
+        t = this.cur()
+        if t.kind == TokKind.Gt {
+            this.adv()
+            return
+        }
+        if t.kind == TokKind.Shr {
+            this.toks[this.pos] = Tok(TokKind.Gt, ">", t.line, t.file)
+            return
+        }
+        this.errs.push("parse error at line " + str(t.line) + ": unexpected " + t.val)
+    }
+
+    func parseTypeStr() -> str {
+        t = this.cur()
+        # Tuple type `(A, B)`
+        if t.kind == TokKind.LParen {
+            this.adv()
+            res = "("
+            idx = 0
+            while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                if idx > 0 { res += "," }
+                res += this.parseTypeStr()
+                idx += 1
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            this.expect(TokKind.RParen)
+            res += ")"
+            if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+            return res
+        }
+        # Shorthand list `[T]`
+        if t.kind == TokKind.LBracket {
+            this.adv()
+            inner = this.parseTypeStr()
+            this.expect(TokKind.RBracket)
+            res = "list<" + inner + ">"
+            if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+            return res
+        }
+        name = this.adv().val
+        # Fixed-length constrained array: `array[T|N]`
+        if name == "array" && this.cur().kind == TokKind.LBracket {
+            this.adv()
+            elem = this.parseTypeStr()
+            if this.cur().kind == TokKind.Pipe {
+                this.adv()
+                sz = this.adv().val
+                this.expect(TokKind.RBracket)
+                res = "array[" + elem + "|" + sz + "]"
+                if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+                return res
+            }
+            this.expect(TokKind.RBracket)
+            return "list<" + elem + ">"
+        }
+        # Generic type `Name<A>` or `Name<A, B>`
+        if this.cur().kind == TokKind.Lt {
+            this.adv()
+            a1 = this.parseTypeStr()
+            if this.cur().kind == TokKind.Comma {
+                this.adv()
+                a2 = this.parseTypeStr()
+                this.expectGt()
+                res = name + "<" + a1 + "," + a2 + ">"
+                if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+                return res
+            }
+            this.expectGt()
+            res = name + "<" + a1 + ">"
+            if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+            return res
+        }
+        if this.cur().kind == TokKind.Question {
+            this.adv()
+            name = name + "?"
+        }
+        return name
+    }
+
+    func parseDottedPath() -> str {
+        p = this.adv().val
+        while this.cur().kind == TokKind.Dot {
+            this.adv()
+            p = p + "/" + this.adv().val
+        }
+        return p
+    }
+
+    func parseImport() -> int {
+        t0 = this.adv()
+        # Check `import a, b from mod.path` vs `import mod.path [as alias]`
+        if this.peek(1).kind == TokKind.Comma || this.peek(1).kind == TokKind.KwFrom {
+            names = list<str>()
+            while true {
+                names.push(this.adv().val)
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                } else {
+                    break
+                }
+            }
+            this.expect(TokKind.KwFrom)
+            modP = this.parseDottedPath()
+            nid = this.addNode(NodeKind.ImportDecl, modP, "", 0, -1, -1, -1, t0.line, t0.file)
+            for i in range(len(names)) {
+                this.nodes[nid].slist.push(names[i])
+            }
+            return nid
+        }
+        modP = this.parseDottedPath()
+        alias = ""
+        if this.cur().kind == TokKind.KwAs {
+            this.adv()
+            alias = this.adv().val
+        }
+        return this.addNode(NodeKind.ImportDecl, modP, alias, 0, -1, -1, -1, t0.line, t0.file)
+    }
+
+    func parseProgram() {
+        testIdx = 0
+        while this.cur().kind != TokKind.EOF {
+            this.skipSemi()
+            t = this.cur()
+            if t.kind == TokKind.EOF { break }
+            if t.kind == TokKind.KwImport {
+                iid = this.parseImport()
+                this.imports.push(iid)
+                continue
+            }
+            if t.kind == TokKind.KwType {
+                # `type Alias = ...` — consume cleanly
+                this.adv()
+                this.adv()
+                if this.cur().kind == TokKind.Assign {
+                    this.adv()
+                    this.parseTypeStr()
+                    while this.cur().kind == TokKind.Pipe {
+                        this.adv()
+                        this.parseTypeStr()
+                    }
+                }
+                continue
+            }
+            if t.kind == TokKind.KwEnum {
+                eid = this.parseEnum()
+                this.enums.push(eid)
+                continue
+            }
+            if t.kind == TokKind.KwClass || t.kind == TokKind.KwInterface || t.kind == TokKind.KwAbstract {
+                cid = this.parseClass()
+                this.classes.push(cid)
+                continue
+            }
+            if t.kind == TokKind.KwFunc || t.kind == TokKind.KwSide {
+                if t.kind == TokKind.KwSide { this.adv() }
+                fid = this.parseFunc("")
+                this.funcs.push(fid)
+                continue
+            }
+            if t.kind == TokKind.KwTest {
+                t0 = this.adv()
+                tname = this.expect(TokKind.Str).val
+                tid = this.addNode(NodeKind.FuncDecl, "__test_" + str(testIdx), "nil", 1, -1, -1, -1, t0.line, t0.file)
+                if this.cur().kind == TokKind.FatArrow {
+                    this.adv()
+                    st = this.parseStmt()
+                    blk = this.addNode(NodeKind.Block, "", "", 0, -1, -1, -1, t0.line, t0.file)
+                    this.nodes[blk].kids.push(st)
+                    this.nodes[tid].a = blk
+                } else {
+                    this.nodes[tid].a = this.parseBlock(0)
+                }
+                this.tests.push(tid)
+                this.testNames.push(tname)
+                testIdx += 1
+                continue
+            }
+            this.errs.push("unexpected top-level token at line " + str(t.line) + ": " + t.val)
+            this.adv()
+        }
+    }
+
+    func parseEnum() -> int {
+        t0 = this.adv()
+        ename = this.expect(TokKind.Ident).val
+        this.expect(TokKind.LBrace)
+        eid = this.addNode(NodeKind.EnumDecl, ename, "", 0, -1, -1, -1, t0.line, t0.file)
+        nextV = 0
+        isStr = 0
+        while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+            this.skipSemi()
+            if this.cur().kind == TokKind.RBrace { break }
+            mname = this.expect(TokKind.Ident).val
+            mval = str(nextV)
+            if this.cur().kind == TokKind.Assign {
+                this.adv()
+                if this.cur().kind == TokKind.Str {
+                    isStr = 1
+                    mval = this.adv().val
+                } else if this.cur().kind == TokKind.Minus && this.peek(1).kind == TokKind.Int {
+                    this.adv()
+                    nextV = 0 - this.adv().val.toInt()
+                    mval = str(nextV)
+                    nextV += 1
+                } else {
+                    nextV = this.adv().val.toInt()
+                    mval = str(nextV)
+                    nextV += 1
+                }
+            } else {
+                nextV += 1
+            }
+            this.nodes[eid].slist.push(mname)
+            this.nodes[eid].tlist.push(mval)
+            if this.cur().kind == TokKind.Comma { this.adv() }
+            this.skipSemi()
+        }
+        this.expect(TokKind.RBrace)
+        this.nodes[eid].i1 = isStr
+        return eid
+    }
+
+    func parseClass() -> int {
+        t0 = this.cur()
+        if t0.kind == TokKind.KwAbstract { this.adv() }
+        this.adv()
+        cname = this.expect(TokKind.Ident).val
+        parent = ""
+        if this.cur().kind == TokKind.KwExtends || this.cur().kind == TokKind.Colon {
+            this.adv()
+            parent = this.adv().val
+        }
+        this.expect(TokKind.LBrace)
+        cid = this.addNode(NodeKind.ClassDecl, cname, parent, 0, -1, -1, -1, t0.line, t0.file)
+        while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+            this.skipSemi()
+            if this.cur().kind == TokKind.RBrace { break }
+            if this.cur().kind == TokKind.KwVirtual { this.adv() }
+            if this.cur().kind == TokKind.KwFunc {
+                mid = this.parseFunc(cname)
+                this.nodes[cid].kids.push(mid)
+            } else {
+                fname = this.expect(TokKind.Ident).val
+                this.expect(TokKind.Colon)
+                ftype = this.parseTypeStr()
+                if this.cur().kind == TokKind.Assign {
+                    this.adv()
+                    this.parseExpr()
+                }
+                this.nodes[cid].slist.push(fname)
+                this.nodes[cid].tlist.push(ftype)
+            }
+        }
+        this.expect(TokKind.RBrace)
+        return cid
+    }
+
+    func parseFunc(clsName: str) -> int {
+        t0 = this.expect(TokKind.KwFunc)
+        fname = this.expect(TokKind.Ident).val
+        fullName = fname
+        if clsName != "" {
+            fullName = clsName + "__" + fname
+        }
+        this.expect(TokKind.LParen)
+        fid = this.addNode(NodeKind.FuncDecl, fullName, "nil", 0, -1, -1, -1, t0.line, t0.file)
+        if clsName != "" {
+            this.nodes[fid].slist.push("this")
+            this.nodes[fid].tlist.push(clsName)
+        }
+        while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+            pname = this.expect(TokKind.Ident).val
+            ptype = "int"
+            if this.cur().kind == TokKind.Colon {
+                this.adv()
+                ptype = this.parseTypeStr()
+            }
+            this.nodes[fid].slist.push(pname)
+            this.nodes[fid].tlist.push(ptype)
+            if this.cur().kind == TokKind.Comma {
+                this.adv()
+            } else {
+                break
+            }
+        }
+        this.expect(TokKind.RParen)
+        if this.cur().kind == TokKind.Arrow {
+            this.adv()
+            this.nodes[fid].s2 = this.parseTypeStr()
+        }
+        if this.cur().kind == TokKind.FatArrow {
+            et = this.adv()
+            ev = this.parseExpr()
+            blk = this.addNode(NodeKind.Block, "", "", 0, -1, -1, -1, et.line, et.file)
+            if this.nodes[fid].s2 == "nil" {
+                this.nodes[blk].kids.push(this.addNode(NodeKind.ExprStmt, "", "", 0, ev, -1, -1, et.line, et.file))
+            } else {
+                this.nodes[blk].kids.push(this.addNode(NodeKind.ReturnStmt, "", "", 0, ev, -1, -1, et.line, et.file))
+            }
+            this.nodes[fid].a = blk
+            return fid
+        }
+        if this.cur().kind == TokKind.LBrace {
+            this.nodes[fid].a = this.parseBlock(0)
+        }
+        return fid
+    }
+
+    func parseBlock(explicitScope: int) -> int {
+        t0 = this.expect(TokKind.LBrace)
+        bid = this.addNode(NodeKind.Block, "", "", explicitScope, -1, -1, -1, t0.line, t0.file)
+        while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+            this.skipSemi()
+            if this.cur().kind == TokKind.RBrace { break }
+            st = this.parseStmt()
+            this.nodes[bid].kids.push(st)
+        }
+        this.expect(TokKind.RBrace)
+        return bid
+    }
+
+    func parseStmt() -> int {
+        this.skipSemi()
+        t = this.cur()
+        # Standalone lexical scope block `{ ... }`
+        if t.kind == TokKind.LBrace {
+            return this.parseBlock(1)
+        }
+        # Block-local `enum Name { ... }` statement
+        if t.kind == TokKind.KwEnum {
+            return this.parseEnum()
+        }
+        # `pass`
+        if t.kind == TokKind.KwPass {
+            this.adv()
+            return this.addNode(NodeKind.PassStmt, "", "", 0, -1, -1, -1, t.line, t.file)
+        }
+        # `const name [: type] = expr`
+        if t.kind == TokKind.KwConst {
+            this.adv()
+            vname = this.expect(TokKind.Ident).val
+            tann = ""
+            if this.cur().kind == TokKind.Colon {
+                this.adv()
+                tann = this.parseTypeStr()
+            }
+            this.expect(TokKind.Assign)
+            rhs = this.parseExpr()
+            return this.addNode(NodeKind.VarAssign, vname, tann, TokKind.Assign, rhs, -1, -1, t.line, t.file)
+        }
+        # `return [expr]`
+        if t.kind == TokKind.KwReturn {
+            this.adv()
+            nx = this.cur()
+            if nx.kind == TokKind.RBrace || nx.kind == TokKind.Semicolon || nx.kind == TokKind.EOF || nx.line > t.line {
+                return this.addNode(NodeKind.ReturnStmt, "", "", 0, -1, -1, -1, t.line, t.file)
+            }
+            ev = this.parseExpr()
+            return this.addNode(NodeKind.ReturnStmt, "", "", 0, ev, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.KwBreak {
+            this.adv()
+            return this.addNode(NodeKind.BreakStmt, "", "", 0, -1, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.KwContinue {
+            this.adv()
+            return this.addNode(NodeKind.ContinueStmt, "", "", 0, -1, -1, -1, t.line, t.file)
+        }
+        # `assert cond [, msg]`
+        if t.kind == TokKind.KwAssert {
+            this.adv()
+            cond = this.parseExpr()
+            msg = -1
+            if this.cur().kind == TokKind.Comma {
+                this.adv()
+                msg = this.parseExpr()
+            }
+            return this.addNode(NodeKind.AssertStmt, "", "", t.line, cond, msg, -1, t.line, t.file)
+        }
+        # `no ErrType [, cond]`
+        if t.kind == TokKind.KwNo {
+            this.adv()
+            et = this.adv().val
+            cond = -1
+            if this.cur().kind == TokKind.Comma {
+                this.adv()
+                cond = this.parseExpr()
+            }
+            return this.addNode(NodeKind.NoErrStmt, et, "", 0, cond, -1, -1, t.line, t.file)
+        }
+        # `drop expr` or `drop(expr)`
+        if t.kind == TokKind.KwDrop {
+            this.adv()
+            if this.cur().kind == TokKind.LParen {
+                this.adv()
+                ev = this.parseExpr()
+                this.expect(TokKind.RParen)
+                return this.addNode(NodeKind.DropStmt, "", "", 0, ev, -1, -1, t.line, t.file)
+            }
+            ev = this.parseExpr()
+            return this.addNode(NodeKind.DropStmt, "", "", 0, ev, -1, -1, t.line, t.file)
+        }
+        # Contextual `out { ... }` or `out expr` (does not conflict with variable named `out`)
+        if t.kind == TokKind.Ident && t.val == "out" && (this.peek(1).kind == TokKind.LBrace || (this.peek(1).kind == TokKind.Ident && this.peek(1).line == t.line)) {
+            this.adv()
+            if this.cur().kind == TokKind.LBrace {
+                ob = this.parseBlock(0)
+                return this.addNode(NodeKind.OutStmt, "", "", 1, ob, -1, -1, t.line, t.file)
+            }
+            oe = this.parseExpr()
+            return this.addNode(NodeKind.OutStmt, "", "", 0, oe, -1, -1, t.line, t.file)
+        }
+        # `try { ... } catch e { ... } [finally { ... }]`
+        if t.kind == TokKind.KwTry {
+            this.adv()
+            tb = this.parseBlock(0)
+            evar = ""
+            cb = -1
+            fb = -1
+            if this.cur().kind == TokKind.KwCatch {
+                this.adv()
+                if this.cur().kind == TokKind.Ident { evar = this.adv().val }
+                cb = this.parseBlock(0)
+            }
+            if this.cur().kind == TokKind.KwFinally {
+                this.adv()
+                fb = this.parseBlock(0)
+            }
+            return this.addNode(NodeKind.TryCatch, evar, "", 0, tb, cb, fb, t.line, t.file)
+        }
+        # `throw expr`
+        if t.kind == TokKind.KwThrow {
+            this.adv()
+            ev = this.parseExpr()
+            return this.addNode(NodeKind.ThrowStmt, "", "", 0, ev, -1, -1, t.line, t.file)
+        }
+        # `with expr as name { ... }`
+        if t.kind == TokKind.KwWith {
+            this.adv()
+            re = this.parseExpr()
+            vname = ""
+            if this.cur().kind == TokKind.KwAs {
+                this.adv()
+                vname = this.adv().val
+            }
+            wb = this.parseBlock(1)
+            return this.addNode(NodeKind.WithStmt, vname, "", 0, re, wb, -1, t.line, t.file)
+        }
+        # `match subject { pat1, pat2 => body ... _ => body }`
+        if t.kind == TokKind.KwMatch {
+            this.adv()
+            subj = this.parseExpr()
+            this.expect(TokKind.LBrace)
+            mid = this.addNode(NodeKind.MatchStmt, "", "", 0, subj, -1, -1, t.line, t.file)
+            while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+                this.skipSemi()
+                if this.cur().kind == TokKind.RBrace { break }
+                at = this.cur()
+                isWild = 0
+                arm = this.addNode(NodeKind.MatchArm, "", "", 0, -1, -1, -1, at.line, at.file)
+                if at.kind == TokKind.Ident && at.val == "_" {
+                    this.adv()
+                    isWild = 1
+                } else {
+                    while true {
+                        pat = this.parseExpr()
+                        this.nodes[arm].kids.push(pat)
+                        if this.cur().kind == TokKind.Comma {
+                            this.adv()
+                        } else {
+                            break
+                        }
+                    }
+                }
+                this.nodes[arm].i1 = isWild
+                this.expect(TokKind.FatArrow)
+                if this.cur().kind == TokKind.LBrace {
+                    this.nodes[arm].a = this.parseBlock(0)
+                } else {
+                    st = this.parseStmt()
+                    blk = this.addNode(NodeKind.Block, "", "", 0, -1, -1, -1, at.line, at.file)
+                    this.nodes[blk].kids.push(st)
+                    this.nodes[arm].a = blk
+                }
+                this.nodes[mid].kids.push(arm)
+                this.skipSemi()
+            }
+            this.expect(TokKind.RBrace)
+            return mid
+        }
+        # `if cond { ... } [else ...]` or `if cond => stmt`
+        if t.kind == TokKind.KwIf {
+            this.adv()
+            cond = this.parseExpr()
+            thenB = -1
+            if this.cur().kind == TokKind.FatArrow {
+                this.adv()
+                st = this.parseStmt()
+                thenB = this.addNode(NodeKind.Block, "", "", 0, -1, -1, -1, t.line, t.file)
+                this.nodes[thenB].kids.push(st)
+            } else {
+                thenB = this.parseBlock(0)
+            }
+            elseB = -1
+            if this.cur().kind == TokKind.KwElse {
+                this.adv()
+                if this.cur().kind == TokKind.KwIf {
+                    elseB = this.parseStmt()
+                } else if this.cur().kind == TokKind.FatArrow {
+                    this.adv()
+                    st2 = this.parseStmt()
+                    elseB = this.addNode(NodeKind.Block, "", "", 0, -1, -1, -1, t.line, t.file)
+                    this.nodes[elseB].kids.push(st2)
+                } else {
+                    elseB = this.parseBlock(0)
+                }
+            }
+            return this.addNode(NodeKind.IfStmt, "", "", 0, cond, thenB, elseB, t.line, t.file)
+        }
+        # `while cond { ... }`
+        if t.kind == TokKind.KwWhile {
+            this.adv()
+            cond = this.parseExpr()
+            body = this.parseBlock(0)
+            return this.addNode(NodeKind.WhileStmt, "", "", 0, cond, body, -1, t.line, t.file)
+        }
+        # `for v in range(...)` or `for v in iterable` or `for i, v in iterable`
+        if t.kind == TokKind.KwFor {
+            this.adv()
+            vname = this.expect(TokKind.Ident).val
+            iname = ""
+            if this.cur().kind == TokKind.Comma {
+                this.adv()
+                iname = vname
+                vname = this.expect(TokKind.Ident).val
+            }
+            this.expect(TokKind.KwIn)
+            if iname == "" && this.cur().kind == TokKind.Ident && this.cur().val == "range" && this.peek(1).kind == TokKind.LParen {
+                this.adv()
+                this.adv()
+                a1 = this.parseExpr()
+                startE = -1
+                endE = a1
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                    startE = a1
+                    endE = this.parseExpr()
+                }
+                this.expect(TokKind.RParen)
+                body = this.parseBlock(0)
+                return this.addNode(NodeKind.ForStmt, vname, "", 0, startE, endE, body, t.line, t.file)
+            }
+            iterE = this.parseExpr()
+            body = this.parseBlock(0)
+            return this.addNode(NodeKind.ForStmt, vname, iname, 1, iterE, -1, body, t.line, t.file)
+        }
+        # Multi-variable tuple assignment: `a, b, c = expr`
+        if t.kind == TokKind.Ident && this.peek(1).kind == TokKind.Comma {
+            save = this.pos
+            names = list<str>()
+            ok = true
+            while true {
+                if this.cur().kind != TokKind.Ident { ok = false; break }
+                names.push(this.adv().val)
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                } else {
+                    break
+                }
+            }
+            if ok && this.cur().kind == TokKind.Assign {
+                this.adv()
+                rhs = this.parseExpr()
+                nid = this.addNode(NodeKind.MultiAssign, "", "", 0, rhs, -1, -1, t.line, t.file)
+                for i in range(len(names)) {
+                    this.nodes[nid].slist.push(names[i])
+                }
+                return nid
+            }
+            this.pos = save
+        }
+        # Typed var decl: `name: Type = expr`
+        if t.kind == TokKind.Ident && this.peek(1).kind == TokKind.Colon {
+            vname = this.adv().val
+            this.adv()
+            tann = this.parseTypeStr()
+            this.expect(TokKind.Assign)
+            rhs = this.parseExpr()
+            return this.addNode(NodeKind.VarAssign, vname, tann, TokKind.Assign, rhs, -1, -1, t.line, t.file)
+        }
+        lhs = this.parseExpr()
+        op = this.cur().kind
+        if op == TokKind.Assign || (op >= TokKind.AddAssign && op <= TokKind.ModAssign) || (op >= TokKind.AndAssign && op <= TokKind.XorAssign) {
+            this.adv()
+            rhs = this.parseExpr()
+            ln = this.nodes[lhs]
+            if ln.kind == NodeKind.Ident {
+                return this.addNode(NodeKind.VarAssign, ln.s1, "", op, rhs, -1, -1, t.line, t.file)
+            }
+            if ln.kind == NodeKind.Field {
+                return this.addNode(NodeKind.FieldAssign, ln.s1, "", op, ln.a, rhs, -1, t.line, t.file)
+            }
+            if ln.kind == NodeKind.Index {
+                return this.addNode(NodeKind.IndexAssign, "", "", op, ln.a, ln.b, rhs, t.line, t.file)
+            }
+        }
+        return this.addNode(NodeKind.ExprStmt, "", "", 0, lhs, -1, -1, t.line, t.file)
+    }
+
+    func parseExpr() -> int {
+        return this.parseOr()
+    }
+
+    func parseOr() -> int {
+        left = this.parseAnd()
+        while this.cur().kind == TokKind.Or {
+            t = this.adv()
+            right = this.parseAnd()
+            left = this.addNode(NodeKind.Binary, "", "", TokKind.Or, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseAnd() -> int {
+        left = this.parseBitor()
+        while this.cur().kind == TokKind.And {
+            t = this.adv()
+            right = this.parseBitor()
+            left = this.addNode(NodeKind.Binary, "", "", TokKind.And, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseBitor() -> int {
+        left = this.parseBitxor()
+        while this.cur().kind == TokKind.Pipe {
+            t = this.adv()
+            right = this.parseBitxor()
+            left = this.addNode(NodeKind.Binary, "", "", TokKind.Pipe, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseBitxor() -> int {
+        left = this.parseBitand()
+        while this.cur().kind == TokKind.Caret {
+            t = this.adv()
+            right = this.parseBitand()
+            left = this.addNode(NodeKind.Binary, "", "", TokKind.Caret, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseBitand() -> int {
+        left = this.parseEq()
+        while this.cur().kind == TokKind.Amp {
+            t = this.adv()
+            right = this.parseEq()
+            left = this.addNode(NodeKind.Binary, "", "", TokKind.Amp, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseEq() -> int {
+        left = this.parseRel()
+        while this.cur().kind == TokKind.Eq || this.cur().kind == TokKind.Ne {
+            t = this.adv()
+            right = this.parseRel()
+            left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseRel() -> int {
+        left = this.parseShift()
+        while this.cur().kind == TokKind.Lt || this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Le || this.cur().kind == TokKind.Ge {
+            t = this.adv()
+            right = this.parseShift()
+            left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseShift() -> int {
+        left = this.parseAdd()
+        while this.cur().kind == TokKind.Shl || this.cur().kind == TokKind.Shr {
+            t = this.adv()
+            right = this.parseAdd()
+            left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseAdd() -> int {
+        left = this.parseMul()
+        while this.cur().kind == TokKind.Plus || this.cur().kind == TokKind.Minus {
+            t = this.adv()
+            right = this.parseMul()
+            left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseMul() -> int {
+        left = this.parseUnary()
+        while this.cur().kind == TokKind.Star || this.cur().kind == TokKind.Slash || this.cur().kind == TokKind.Percent || this.cur().kind == TokKind.Pow || this.cur().kind == TokKind.FloorDiv {
+            t = this.adv()
+            right = this.parseUnary()
+            left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parseUnary() -> int {
+        t = this.cur()
+        if t.kind == TokKind.Minus || t.kind == TokKind.Bang || t.kind == TokKind.Tilde {
+            this.adv()
+            sub = this.parseUnary()
+            return this.addNode(NodeKind.Unary, "", "", t.kind, sub, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.KwUp {
+            this.adv()
+            sub = this.parsePostfix()
+            return this.addNode(NodeKind.UpFlow, "", "", 0, sub, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.KwDown {
+            this.adv()
+            sub = this.parsePostfix()
+            return this.addNode(NodeKind.DownFlow, "", "", 0, sub, -1, -1, t.line, t.file)
+        }
+        return this.parsePostfix()
+    }
+
+    func parsePostfix() -> int {
+        expr = this.parsePrimary()
+        while true {
+            t = this.cur()
+            if t.kind == TokKind.LParen {
+                en = this.nodes[expr]
+                if en.kind == NodeKind.Ident {
+                    this.adv()
+                    cid = this.addNode(NodeKind.Call, en.s1, "", 0, -1, -1, -1, t.line, t.file)
+                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                        arg = this.parseExpr()
+                        this.nodes[cid].kids.push(arg)
+                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                    }
+                    this.expect(TokKind.RParen)
+                    expr = cid
+                    continue
+                }
+                break
+            }
+            if t.kind == TokKind.Dot {
+                this.adv()
+                mname = this.expect(TokKind.Ident).val
+                targ = ""
+                # Generic method call like `.to<bytes>()` or `.to<array[int|3]>()`
+                if mname == "to" && this.cur().kind == TokKind.Lt {
+                    this.adv()
+                    targ = this.parseTypeStr()
+                    this.expectGt()
+                }
+                if this.cur().kind == TokKind.LParen {
+                    this.adv()
+                    mid = this.addNode(NodeKind.MethodCall, mname, targ, 0, expr, -1, -1, t.line, t.file)
+                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                        arg = this.parseExpr()
+                        this.nodes[mid].kids.push(arg)
+                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                    }
+                    this.expect(TokKind.RParen)
+                    expr = mid
+                } else {
+                    expr = this.addNode(NodeKind.Field, mname, "", 0, expr, -1, -1, t.line, t.file)
+                }
+                continue
+            }
+            if t.kind == TokKind.LBracket {
+                this.adv()
+                idx = this.parseExpr()
+                this.expect(TokKind.RBracket)
+                expr = this.addNode(NodeKind.Index, "", "", 0, expr, idx, -1, t.line, t.file)
+                continue
+            }
+            break
+        }
+        return expr
+    }
+
+    func parsePrimary() -> int {
+        t = this.cur()
+        if t.kind == TokKind.Int {
+            this.adv()
+            return this.addNode(NodeKind.IntLit, t.val, "", 0, -1, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.Float {
+            this.adv()
+            return this.addNode(NodeKind.FloatLit, t.val, "", 0, -1, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.Str {
+            this.adv()
+            return this.addNode(NodeKind.StrLit, t.val, "", 0, -1, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.KwTrue {
+            this.adv()
+            return this.addNode(NodeKind.BoolLit, "", "", 1, -1, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.KwFalse {
+            this.adv()
+            return this.addNode(NodeKind.BoolLit, "", "", 0, -1, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.KwNil {
+            this.adv()
+            return this.addNode(NodeKind.NilLit, "", "", 0, -1, -1, -1, t.line, t.file)
+        }
+        # Parenthesized expr or tuple literal `(a, b, ...)`
+        if t.kind == TokKind.LParen {
+            this.adv()
+            first = this.parseExpr()
+            if this.cur().kind == TokKind.Comma {
+                tid = this.addNode(NodeKind.TupleLit, "", "", 0, -1, -1, -1, t.line, t.file)
+                this.nodes[tid].kids.push(first)
+                while this.cur().kind == TokKind.Comma {
+                    this.adv()
+                    if this.cur().kind == TokKind.RParen { break }
+                    this.nodes[tid].kids.push(this.parseExpr())
+                }
+                this.expect(TokKind.RParen)
+                return tid
+            }
+            this.expect(TokKind.RParen)
+            return first
+        }
+        # List literal `[a, b, ...]`
+        if t.kind == TokKind.LBracket {
+            this.adv()
+            lid = this.addNode(NodeKind.ListLit, "", "", 0, -1, -1, -1, t.line, t.file)
+            while this.cur().kind != TokKind.RBracket && this.cur().kind != TokKind.EOF {
+                el = this.parseExpr()
+                this.nodes[lid].kids.push(el)
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            this.expect(TokKind.RBracket)
+            return lid
+        }
+        # Map literal `{k: v, ...}`
+        if t.kind == TokKind.LBrace {
+            this.adv()
+            mid = this.addNode(NodeKind.MapLit, "", "", 0, -1, -1, -1, t.line, t.file)
+            while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+                k = this.parseExpr()
+                this.expect(TokKind.Colon)
+                v = this.parseExpr()
+                this.nodes[mid].kids.push(k)
+                this.nodes[mid].kids.push(v)
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            this.expect(TokKind.RBrace)
+            return mid
+        }
+        if t.kind == TokKind.Ident {
+            name = this.adv().val
+            if (name == "list" || name == "Map" || name == "Set") && this.cur().kind == TokKind.Lt {
+                this.adv()
+                a1 = this.parseTypeStr()
+                targ = a1
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                    a2 = this.parseTypeStr()
+                    targ = a1 + "," + a2
+                }
+                this.expectGt()
+                this.expect(TokKind.LParen)
+                this.expect(TokKind.RParen)
+                return this.addNode(NodeKind.NewGen, name, targ, t.line, -1, -1, -1, t.line, t.file)
+            }
+            return this.addNode(NodeKind.Ident, name, "", 0, -1, -1, -1, t.line, t.file)
+        }
+        this.errs.push("unexpected expr token at line " + str(t.line) + ": " + t.val)
+        this.adv()
+        return this.addNode(NodeKind.IntLit, "0", "", 0, -1, -1, -1, t.line, t.file)
+    }
+}

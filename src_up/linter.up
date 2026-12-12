@@ -1,0 +1,419 @@
+# up lint: static style, naming (camelCase / PascalCase), and systems performance linter
+
+import file
+import process
+import TokKind from token
+import NodeKind, Node from ast
+import lexFile from lexer
+import Parser from parser
+
+func lintIsUpper(b: int) -> bool { return b >= 65 && b <= 90 }
+func lintIsLower(b: int) -> bool { return b >= 97 && b <= 122 }
+
+func lintIsCamelCase(name: str) -> bool {
+    n = len(name)
+    if n == 0 { return true }
+    if name == "_" || name.startsWith("__") { return true }
+    # Allow single-char or lowercase-start without interior underscores
+    first = name.byteAt(0)
+    if lintIsUpper(first) { return false }
+    for i in range(n) {
+        if name.byteAt(i) == 95 { return false }
+    }
+    return true
+}
+
+func lintIsPascalCase(name: str) -> bool {
+    n = len(name)
+    if n == 0 { return true }
+    if !lintIsUpper(name.byteAt(0)) { return false }
+    for i in range(n) {
+        if name.byteAt(i) == 95 { return false }
+    }
+    return true
+}
+
+func lintIsUpperSnake(name: str) -> bool {
+    n = len(name)
+    if n == 0 { return false }
+    for i in range(n) {
+        b = name.byteAt(i)
+        if lintIsLower(b) { return false }
+    }
+    return true
+}
+
+class Linter {
+    p: Parser
+    filePath: str
+    diags: list<str>
+    inLoop: int
+    seenVars: Map<str, int>
+
+    func init(p: Parser, fp: str) {
+        this.p = p
+        this.filePath = fp
+        this.diags = list<str>()
+        this.inLoop = 0
+        this.seenVars = Map<str, int>()
+    }
+
+    func warn(line: int, rule: str, msg: str) {
+        this.diags.push(this.filePath + ":" + str(line) + ": [" + rule + "] " + msg)
+    }
+
+    func checkExpr(id: int) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.MethodCall {
+            if this.inLoop > 0 && n.s1 == "slice" {
+                this.warn(n.line, "perf/prefer-read-n", "use zero-copy readN(offset, n) instead of allocating slice() inside a loop")
+            }
+        }
+        if n.a >= 0 { this.checkExpr(n.a) }
+        if n.b >= 0 { this.checkExpr(n.b) }
+        if n.c >= 0 { this.checkExpr(n.c) }
+        for i in range(len(n.kids)) {
+            this.checkExpr(n.kids[i])
+        }
+    }
+
+    func exprRecvName(id: int) -> str {
+        if id < 0 { return "" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident { return n.s1 }
+        if n.kind == NodeKind.Field {
+            base = this.exprRecvName(n.a)
+            if base != "" { return base + "." + n.s1 }
+            return n.s1
+        }
+        return ""
+    }
+
+    func exprHasNewlineStr(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.StrLit {
+            for i in range(len(n.s1)) {
+                if n.s1.byteAt(i) == 10 { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.Binary && n.i1 == TokKind.Plus {
+            return this.exprHasNewlineStr(n.a) || this.exprHasNewlineStr(n.b)
+        }
+        return false
+    }
+
+    func appendMultilineRecv(stmtId: int) -> str {
+        if stmtId < 0 { return "" }
+        st = this.p.nodes[stmtId]
+        if st.kind != NodeKind.ExprStmt || st.a < 0 { return "" }
+        call = this.p.nodes[st.a]
+        if call.kind != NodeKind.MethodCall || call.s1 != "append" || len(call.kids) != 1 {
+            return ""
+        }
+        if !this.exprHasNewlineStr(call.kids[0]) { return "" }
+        return this.exprRecvName(call.a)
+    }
+
+    func checkBlock(bid: int, warnEmpty: bool) -> nil {
+        if bid < 0 { return }
+        b = this.p.nodes[bid]
+        if b.kind != NodeKind.Block {
+            this.checkStmt(bid)
+            return
+        }
+        if warnEmpty && len(b.kids) == 0 {
+            this.warn(b.line, "style/empty-block", "empty block")
+        }
+        runRecv = ""
+        runLen = 0
+        runLine = 0
+        for i in range(len(b.kids)) {
+            kid = b.kids[i]
+            recv = this.appendMultilineRecv(kid)
+            if recv != "" && recv == runRecv {
+                runLen += 1
+            } else {
+                if runLen >= 4 {
+                    this.warn(runLine, "style/prefer-multiline-string", str(runLen) + " consecutive '" + runRecv + ".append(...)' multi-line calls; combine into a multi-line string literal (\"\"\"...\"\"\" or ```...```)")
+                }
+                if recv != "" {
+                    runRecv = recv
+                    runLen = 1
+                    runLine = this.p.nodes[kid].line
+                } else {
+                    runRecv = ""
+                    runLen = 0
+                    runLine = 0
+                }
+            }
+            this.checkStmt(kid)
+        }
+        if runLen >= 4 {
+            this.warn(runLine, "style/prefer-multiline-string", str(runLen) + " consecutive '" + runRecv + ".append(...)' multi-line calls; combine into a multi-line string literal (\"\"\"...\"\"\" or ```...```)")
+        }
+    }
+
+    func checkStmt(id: int) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            this.checkBlock(id, false)
+            return
+        }
+        if n.kind == NodeKind.VarAssign {
+            vn = n.s1
+            if !this.seenVars.has(vn) {
+                this.seenVars[vn] = 1
+                if !lintIsCamelCase(vn) && !lintIsUpperSnake(vn) {
+                    this.warn(n.line, "naming/camel-case", "variable '" + vn + "' should use camelCase")
+                }
+            }
+            if n.i1 == TokKind.Assign && n.a >= 0 {
+                rhs = this.p.nodes[n.a]
+                if rhs.kind == NodeKind.Ident && rhs.s1 == vn {
+                    this.warn(n.line, "correctness/self-assign", "self-assignment to '" + vn + "'")
+                }
+            }
+            this.checkExpr(n.a)
+            return
+        }
+        if n.kind == NodeKind.FieldAssign {
+            this.checkExpr(n.a)
+            this.checkExpr(n.b)
+            return
+        }
+        if n.kind == NodeKind.IndexAssign {
+            this.checkExpr(n.a)
+            this.checkExpr(n.b)
+            this.checkExpr(n.c)
+            return
+        }
+        if n.kind == NodeKind.IfStmt {
+            this.checkExpr(n.a)
+            this.checkBlock(n.b, true)
+            if n.c >= 0 { this.checkBlock(n.c, false) }
+            return
+        }
+        if n.kind == NodeKind.WhileStmt {
+            this.checkExpr(n.a)
+            this.inLoop += 1
+            this.checkBlock(n.b, true)
+            this.inLoop -= 1
+            return
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.s1 != "" && !lintIsCamelCase(n.s1) {
+                this.warn(n.line, "naming/camel-case", "loop variable '" + n.s1 + "' should use camelCase")
+            }
+            this.checkExpr(n.a)
+            this.checkExpr(n.b)
+            this.inLoop += 1
+            this.checkBlock(n.c, true)
+            this.inLoop -= 1
+            return
+        }
+        if n.kind == NodeKind.MatchStmt {
+            this.checkExpr(n.a)
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                this.checkBlock(arm.a, false)
+            }
+            return
+        }
+        if n.kind == NodeKind.TryCatch {
+            this.checkBlock(n.a, false)
+            this.checkBlock(n.b, false)
+            this.checkBlock(n.c, false)
+            return
+        }
+        if n.kind == NodeKind.DropStmt {
+            this.warn(n.line, "memory/avoid-manual-drop", "avoid manual drop() on non-optional handles; use a { ... } block, container delete, or Weak<T>")
+            this.checkExpr(n.a)
+            return
+        }
+        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ExprStmt || n.kind == NodeKind.ThrowStmt {
+            this.checkExpr(n.a)
+            return
+        }
+        if n.kind == NodeKind.AssertStmt {
+            this.checkExpr(n.a)
+            this.checkExpr(n.b)
+            return
+        }
+    }
+
+    func checkFunc(fid: int, isMethod: bool) {
+        fn = this.p.nodes[fid]
+        fname = fn.s1
+        if isMethod {
+            # Strip ClassName__ prefix
+            pos = 0
+            while pos + 1 < len(fname) {
+                if fname.byteAt(pos) == 95 && fname.byteAt(pos + 1) == 95 {
+                    fname = fname.readN(pos + 2, len(fname) - (pos + 2)).toStr()
+                    break
+                }
+                pos += 1
+            }
+        }
+        if fname != "main" && fname != "init" && fname != "deinit" && !lintIsCamelCase(fname) {
+            kindLbl = "function"
+            if isMethod { kindLbl = "method" }
+            this.warn(fn.line, "naming/camel-case", kindLbl + " '" + fname + "' should use camelCase")
+        }
+        this.seenVars = Map<str, int>()
+        for i in range(len(fn.slist)) {
+            pn = fn.slist[i]
+            this.seenVars[pn] = 1
+            if pn != "this" && !lintIsCamelCase(pn) {
+                this.warn(fn.line, "naming/camel-case", "parameter '" + pn + "' should use camelCase")
+            }
+        }
+        if fn.a >= 0 { this.checkBlock(fn.a, false) }
+    }
+
+    func extractStrongRefTarget(ft: str, clsSet: Map<str, int>) -> str {
+        b = ft
+        if len(b) > 1 && b[len(b) - 1] == "?" { b = b.slice(0, len(b) - 1) }
+        if b.startsWith("Weak<") { return "" }
+        if b.startsWith("list<") && len(b) > 6 {
+            b = b.slice(5, len(b) - 1)
+            if len(b) > 1 && b[len(b) - 1] == "?" { b = b.slice(0, len(b) - 1) }
+        } else if b.startsWith("Map<") {
+            # Extract value type after comma
+            ci = 4
+            while ci < len(b) && b.byteAt(ci) != 44 { ci += 1 }
+            if ci + 1 < len(b) {
+                b = b.slice(ci + 1, len(b) - 1)
+                if len(b) > 1 && b[len(b) - 1] == "?" { b = b.slice(0, len(b) - 1) }
+            }
+        }
+        if clsSet.has(b) { return b }
+        return ""
+    }
+
+    func checkStrongCycles() {
+        clsSet = Map<str, int>()
+        clsLines = Map<str, int>()
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            clsSet[cn.s1] = 1
+            clsLines[cn.s1] = cn.line
+        }
+        edges = Map<str, int>()
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            for f in range(len(cn.tlist)) {
+                tgt = this.extractStrongRefTarget(cn.tlist[f], clsSet)
+                if tgt != "" && tgt != cn.s1 {
+                    edges[cn.s1 + "->" + tgt] = 1
+                }
+            }
+        }
+        reported = Map<str, int>()
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            a = cn.s1
+            for f in range(len(cn.tlist)) {
+                b = this.extractStrongRefTarget(cn.tlist[f], clsSet)
+                if b != "" && b != a && edges.has(b + "->" + a) {
+                    pair = a + "<->" + b
+                    rev = b + "<->" + a
+                    if !reported.has(pair) && !reported.has(rev) {
+                        reported[pair] = 1
+                        this.warn(cn.line, "memory/strong-cycle", "mutual strong reference cycle " + a + " <-> " + b + "; break back-edge with Weak<" + a + ">")
+                    }
+                }
+            }
+        }
+    }
+
+    func run() {
+        for i in range(len(this.p.enums)) {
+            en = this.p.nodes[this.p.enums[i]]
+            if !lintIsPascalCase(en.s1) {
+                this.warn(en.line, "naming/pascal-case", "enum '" + en.s1 + "' should use PascalCase")
+            }
+        }
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            if !lintIsPascalCase(cn.s1) {
+                this.warn(cn.line, "naming/pascal-case", "class '" + cn.s1 + "' should use PascalCase")
+            }
+            for f in range(len(cn.slist)) {
+                fname = cn.slist[f]
+                if !lintIsCamelCase(fname) {
+                    this.warn(cn.line, "naming/camel-case", "field '" + cn.s1 + "." + fname + "' should use camelCase")
+                }
+            }
+            for m in range(len(cn.kids)) {
+                this.checkFunc(cn.kids[m], true)
+            }
+        }
+        this.checkStrongCycles()
+        for i in range(len(this.p.funcs)) {
+            this.checkFunc(this.p.funcs[i], false)
+        }
+        for i in range(len(this.p.tests)) {
+            tn = this.p.nodes[this.p.tests[i]]
+            this.seenVars = Map<str, int>()
+            if tn.a >= 0 { this.checkBlock(tn.a, false) }
+        }
+    }
+}
+
+func lintDiscoverFiles(targets: list<str>) -> list<str> {
+    out = list<str>()
+    for i in range(len(targets)) {
+        t = targets[i]
+        if t.endsWith(".up") && file.exists(t) {
+            out.push(t)
+        } else {
+            found = process.capture("find " + t + " -name '*.up' 2>/dev/null | sort")
+            lines = found.split("\n")
+            for j in range(len(lines)) {
+                ln = lines[j].trim()
+                if ln != "" && ln.endsWith(".up") { out.push(ln) }
+            }
+        }
+    }
+    return out
+}
+
+func lintRunCli(targets: list<str>) -> int {
+    files = lintDiscoverFiles(targets)
+    if len(files) == 0 {
+        print("up lint: no .up files found")
+        return 0
+    }
+    totalIssues = 0
+    for i in range(len(files)) {
+        fp = files[i]
+        src = file.readAll(fp)
+        toks = lexFile(src, fp)
+        p = Parser(toks)
+        p.parseProgram()
+        if len(p.errs) > 0 {
+            for e in range(len(p.errs)) {
+                print(fp + ": [parse] " + p.errs[e])
+                totalIssues += 1
+            }
+            continue
+        }
+        lt = Linter(p, fp)
+        lt.run()
+        for d in range(len(lt.diags)) {
+            print(lt.diags[d])
+            totalIssues += 1
+        }
+    }
+    if totalIssues == 0 {
+        print("up lint: " + str(len(files)) + " file(s) checked, 0 issues")
+        return 0
+    }
+    print("up lint: " + str(len(files)) + " file(s) checked, " + str(totalIssues) + " issue(s)")
+    return 1
+}

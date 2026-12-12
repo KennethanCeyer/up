@@ -1,0 +1,107 @@
+# Self-hosted up compiler: Multi-file recursive module loader
+
+import file
+import Tok from token
+import lexFile from lexer
+import Node from ast
+import Parser from parser
+
+func loaderIsStdlib(modPath: str) -> bool {
+    match modPath {
+        "os", "file", "path", "process", "crypto", "math",
+        "strings", "json", "regex", "time", "random", "net",
+        "http", "socket", "errors", "logging", "lock", "bytes", "io" => return true
+        _ => return false
+    }
+}
+
+func loaderDirOf(p: str) -> str {
+    n = len(p)
+    i = n - 1
+    while i >= 0 {
+        if p[i] == "/" {
+            if i == 0 { return "/" }
+            return p.readN(0, i).toStr()
+        }
+        i -= 1
+    }
+    return "."
+}
+
+func loaderDotToSlash(p: str) -> str {
+    sb = StrBuf()
+    for i in range(len(p)) {
+        b = p.byteAt(i)
+        if b == 46 { sb.append("/") }
+        else { sb.appendByte(b) }
+    }
+    return sb.str()
+}
+
+func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
+    rel = loaderDotToSlash(modPath)
+    c0 = rel + ".up"
+    if file.exists(c0) { return c0 }
+    c1 = curDir + "/" + rel + ".up"
+    if file.exists(c1) { return c1 }
+    c2 = curDir + "/" + rel + "/mod.up"
+    if file.exists(c2) { return c2 }
+    c3 = rootDir + "/" + rel + ".up"
+    if file.exists(c3) { return c3 }
+    c4 = rootDir + "/" + rel + "/mod.up"
+    if file.exists(c4) { return c4 }
+    par = loaderDirOf(rootDir)
+    c5 = par + "/" + rel + ".up"
+    if file.exists(c5) { return c5 }
+    c6 = par + "/" + rel + "/mod.up"
+    if file.exists(c6) { return c6 }
+    return ""
+}
+
+func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, int>, order: list<str>, srcs: Map<str, str>) -> nil {
+    curDir = loaderDirOf(curFile)
+    toks = lexFile(src, curFile)
+    p = Parser(toks)
+    p.parseProgram()
+    for i in range(len(p.imports)) {
+        imp = p.nodes[p.imports[i]]
+        mp = imp.s1
+        if loaderIsStdlib(mp) { continue }
+        target = loaderLocate(mp, curDir, rootDir)
+        if target == "" { continue }
+        if visited.has(target) { continue }
+        visited[target] = 1
+        subSrc = file.readAll(target)
+        srcs[target] = subSrc
+        loaderCollectDeps(subSrc, target, rootDir, visited, order, srcs)
+        order.push(target)
+    }
+}
+
+func loaderParseWithImports(entryPath: str, entrySrc: str) -> Parser {
+    rootDir = loaderDirOf(entryPath)
+    visited = Map<str, int>()
+    visited[entryPath] = 1
+    order = list<str>()
+    srcs = Map<str, str>()
+    loaderCollectDeps(entrySrc, entryPath, rootDir, visited, order, srcs)
+
+    # Concatenate token streams in topological dependency order, preserving each token's .file and .line!
+    allToks = list<Tok>()
+    for i in range(len(order)) {
+        fp = order[i]
+        mtoks = lexFile(srcs[fp], fp)
+        # Drop EOF token of imported module before concatenating
+        mn = len(mtoks) - 1
+        for j in range(mn) {
+            allToks.push(mtoks[j])
+        }
+    }
+    etoks = lexFile(entrySrc, entryPath)
+    for j in range(len(etoks)) {
+        allToks.push(etoks[j])
+    }
+    p = Parser(allToks)
+    p.parseProgram()
+    return p
+}

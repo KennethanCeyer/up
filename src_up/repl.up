@@ -1,0 +1,128 @@
+# Self-hosted interactive native LLVM 18 REPL (`up repl`)
+
+import file
+import process
+import io
+import lexFile from lexer
+import Parser from parser
+import TypeChecker from types
+import compEmitIr, compBuildCached, compCacheDir from compiler
+
+func replBuildSource(decls: list<str>, stmts: list<str>, extra: str, wrapPrint: bool) -> str {
+    sb = StrBuf()
+    for i in range(len(decls)) {
+        sb.append(decls[i])
+        sb.append("\n")
+    }
+    sb.append("func main() {\n")
+    for i in range(len(stmts)) {
+        sb.append("    ")
+        sb.append(stmts[i])
+        sb.append("\n")
+    }
+    if extra != "" {
+        if wrapPrint {
+            sb.append("    print(" + extra + ")\n")
+        } else {
+            sb.append("    " + extra + "\n")
+        }
+    }
+    sb.append("}\n")
+    return sb.str()
+}
+
+func replIsDecl(line: str) -> bool {
+    return line.startsWith("func ") || line.startsWith("class ") || line.startsWith("enum ") || line.startsWith("import ")
+}
+
+func replIsStmt(line: str) -> bool {
+    if line.startsWith("if ") || line.startsWith("while ") || line.startsWith("for ") { return true }
+    if line.startsWith("print(") || line.startsWith("assert") || line.startsWith("const ") { return true }
+    if line.startsWith("drop ") || line.startsWith("try ") || line.startsWith("out ") { return true }
+    if line.contains(" = ") || line.contains("+=") || line.contains("-=") || line.contains("*=") { return true }
+    return false
+}
+
+func replRun() -> int {
+    print("up native REPL (LLVM 18, self-hosted). Type :help or :quit.")
+    decls = list<str>()
+    stmts = list<str>()
+    cdir = compCacheDir()
+
+    while true {
+        io.print("up> ")
+        io.flush()
+        raw = io.read_line()
+        if raw == "" {
+            # EOF or empty line check
+            break
+        }
+        line = raw.trim()
+        if line == "" { continue }
+        if line == ":quit" || line == ":q" || line == "exit" {
+            break
+        }
+        if line == ":help" {
+            print("Commands: :type <expr>, :ir <expr>, :vars, :load <file>, :reset, :quit")
+            continue
+        }
+        if line == ":reset" {
+            decls = list<str>()
+            stmts = list<str>()
+            print("session reset")
+            continue
+        }
+        if line == ":vars" {
+            for i in range(len(stmts)) { print(" ", stmts[i]) }
+            continue
+        }
+        if line.startsWith(":load ") {
+            fp = line.readN(6, len(line) - 6).toStr().trim()
+            if file.exists(fp) {
+                decls.push(file.readAll(fp))
+                print("loaded", fp)
+            } else {
+                print("file not found:", fp)
+            }
+            continue
+        }
+        if line.startsWith(":type ") {
+            exprS = line.readN(6, len(line) - 6).toStr().trim()
+            src = replBuildSource(decls, stmts, "__repl_t = " + exprS, false)
+            toks = lexFile(src, "<repl>")
+            p = Parser(toks)
+            p.parseProgram()
+            tc = TypeChecker(p)
+            tc.checkProgram()
+            if tc.vars.has("__repl_t") {
+                print(tc.vars["__repl_t"])
+            } else {
+                print("unknown")
+            }
+            continue
+        }
+        if line.startsWith(":ir ") {
+            exprS = line.readN(4, len(line) - 4).toStr().trim()
+            src = replBuildSource(decls, stmts, exprS, !replIsStmt(exprS))
+            ir = compEmitIr("<repl>", src, "", 0)
+            if ir != "" { print(ir) }
+            continue
+        }
+        if replIsDecl(line) {
+            decls.push(line)
+            continue
+        }
+        isSt = replIsStmt(line)
+        src = replBuildSource(decls, stmts, line, !isSt)
+        outBin = cdir + "/repl_session"
+        rc = compBuildCached("<repl>", src, outBin, "0", "", "", 0, false)
+        if rc == 0 {
+            out = process.capture(outBin)
+            if out != "" { io.print(out) }
+            if isSt {
+                stmts.push(line)
+            }
+        }
+    }
+    return 0
+}

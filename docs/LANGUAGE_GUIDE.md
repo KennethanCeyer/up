@@ -1,0 +1,191 @@
+# `up` Language Guide
+
+This guide documents the current syntax, type system, memory model, concurrency architecture, and built-in libraries implemented in the `up` LLVM 18 compiler.
+
+## 1. Memory Model (No GC, No Refcount)
+
+Every heap object (`class`, `[T]`, `side<T>`, and scope-owned system handles) is allocated in the current thread-local lexical scope and tracked through a generation-tagged 64-bit handle.
+
+- **Deterministic LIFO Teardown:** Exiting a function, block, or `scope { ... }` joins any active `upflow`s created in that scope, runs `deinit()` on live slots in reverse allocation order, and frees scope-owned dynamic strings.
+- **Automatic Scope Promotion:** Returning a handle or storing it into an outer-scope variable, field, or list promotes the reachable object graph (cycle-safe) into the enclosing scope. `up obj` explicitly lifts a handle one scope level up.
+- **1-Bit Unique Immediate Reclamation:** Reassigning a variable that holds an unaliased handle frees the overwritten object immediately without waiting for scope exit.
+- **Generational Safety Checks & `Weak<T>`:** Every heap handle carries a 32-bit generation counter checked on dereference so stale handles trap with a native stacktrace. Use `{ ... }` blocks, container eviction, detached micro-regions for cyclic subgraphs, and `Weak<T>` (`.lock() -> T?`) for non-owning references rather than manual `drop()`.
+
+## 2. Class Inheritance (`class Derived : Base`)
+
+`up` supports single class inheritance with zero per-object vtable pointer overhead:
+
+```up
+class Animal {
+    name: string
+    func init(name: string) { this.name = name }
+    func speak() -> string { return this.name + ": ..." }
+}
+
+class Dog : Animal {
+    breed: string
+    func init(name: string, breed: string) {
+        super(name)
+        this.breed = breed
+    }
+    func speak() -> string {
+        return this.name + " (" + this.breed + "): woof"
+    }
+    func base_speak() -> string {
+        return super.speak()
+    }
+}
+```
+
+- **Prefix-Compatible Layout:** `Derived` inherits all fields of `Base` at identical struct offsets, followed by its own fields.
+- **Subtype Verification:** `Derived` is assignable to `Base` and `Base?`. At runtime, `up_deref` validates exact `type_id` on the fast path and walks the static parent table on polymorphic base handles.
+- **Dynamic Dispatch:** Calling an overridden method on a `Base`-typed reference dispatches via an inline LLVM `switch` on the object's runtime `type_id`. Methods without overrides compile to direct static calls.
+- **Constructor & Destructor Chaining:** `super(...)` delegates initialization to the parent class inside `func init(...)`. `super.method(...)` invokes the parent implementation statically. On teardown, `deinit()` chains automatically from subclass to base class.
+
+## 3. Variadic Parameters (`...T`) and Spread Calls (`...list`)
+
+The final parameter of a function, method, receiver, or constructor may be variadic:
+
+```up
+func sum(nums: ...int) -> int {
+    total = 0
+    for i in range(len(nums)) {
+        total += nums[i]
+    }
+    return total
+}
+
+xs = [10, 20, 30]
+a = sum()              # 0
+b = sum(1, 2, 3, 4)    # 10
+c = sum(...xs)         # 60
+```
+
+Inside the callee, a variadic parameter `nums: ...T` has list type `[T]`. Unannotated variadic parameters (`items: ...`) infer `T` at each call site.
+
+## 4. Generics, `where` Constraints, and Automatic Type Inference
+
+`up` monomorphizes generic functions and generic classes at compile time for native machine code with zero boxing overhead.
+
+### Generic Functions & `where` Clauses
+
+```up
+func max_of<T>(a: T, b: T) -> T where T: Comparable {
+    if a > b { return a }
+    return b
+}
+
+func greet_pet<T>(pet: T) -> string where T: Animal {
+    return "hi " + pet.speak()
+}
+
+# Explicit type argument or automatic inference
+x = max_of<int>(3, 9)
+y = max_of(1.5, 2.75)
+z = max_of("alpha", "omega")
+```
+
+### Generic Classes & Automatic Constructor Inference
+
+```up
+class Box<T> {
+    value: T
+    func init(v: T) { this.value = v }
+    func get() -> T { return this.value }
+}
+
+class Accum<T> where T: Numeric {
+    total: T
+    func init(start: T) { this.total = start }
+    func add(x: T) -> T { this.total += x; return this.total }
+}
+
+b1 = Box<int>(42)
+b2 = Box("inferred")       # inferred as Box<string>
+b3 = Box(Box(99))          # inferred as Box<Box<int>>
+acc = Accum(10)            # inferred as Accum<int>
+```
+
+### Supported `where` Constraints
+
+- `Numeric`: `int`, `float`, `byte`
+- `Integer`: `int`, `byte`
+- `Comparable`: `int`, `float`, `byte`, `string`
+- `Equatable`: any non-`nil` type
+- `Printable`: any valid type
+- `<BaseClass>`: any class equal to or inheriting from `<BaseClass>`
+- Multiple constraints can be combined with `+` (`where T: Numeric + Comparable`) and separated by `,` (`where T: Numeric, U: Animal`).
+
+### Unannotated Automatic Generic Functions
+
+Functions that omit parameter types (`func double(x) { return x + x }`) automatically specialize per call-site argument types.
+
+## 5. Concurrency: `upflow<T>`, `FlowGroup`, `Pipe`, `CancelToken`, `side<T>`, and Pipeline Error Handling
+
+- **`up fn(args...)` -> `upflow<R>`:** Launches a parallel execution flow with Kotlin-style fluent chaining and structured error handling:
+  - `up compute(4).then { it + 2 }.pipe_to(p).then { it * 2 }.down()`
+  - Pipe operators: `acc >> p` (send `int` or `Atomic`), `p >> a` and `a <<= p` (receive into `a`).
+  - `fail("msg")` triggers a structured recoverable flow error (deterministically unwinding the stage scope with zero leaks). Downstream `.then { ... }` stages short-circuit automatically; `.recover { err => fallback }` or `.or_else(defaultVal)` recovers cleanly; `.is_err()` and `.error()` inspect error state.
+  - `down f` joins the flow and returns `R`; `f.is_done()` checks completion lock-free; `f.wait()` joins without consuming the return value.
+- **`FlowGroup`, `Pipe`, and `CancelToken`:** Orchestrates multiple `upflow`s and pipe-driven dataflows:
+  - `g = FlowGroup()`, `tok = g.token()`, `p = g.pipe(cap)` (or `Pipe(cap)`)
+  - `g.add(f1).add(f2)`, `winner = g.wait_any()`, `g.cancel().wait_all()`, `g.count()`, `g.done_count()`
+- **Side Routines (`side func` / `side fn(...)` -> `side<T>`):** User-space stackful cooperative routines. Inside a `side func`, `down val` suspends and yields `val`; outside, `down s` or `s.next()` resumes until `s.done()` is true.
+
+## 6. Operators, `Map<K, V>`, Native `Atomic`, SIMD/ML, and Lambdas
+
+- **Comments & Numbers:** `#` single-line comments, `/* ... */` block comments, numeric underscores (`123_456`, `3.14_15`), Python power `**` / `**=`, and floor division `//` / `//=`.
+- **First-Class `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, string>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
+- **Native Ergonomic `Atomic`:** Direct operators (`a += 1`, `a -= 1`, `a |= mask`, `a &= mask`, `a ^= mask`, `a = 0`, `print(a)`) compiled directly to LLVM `atomicrmw`/`store atomic`, plus `.load()`, `.get()`, `.inc()`, `.dec()`, `.min()`, `.max()`, `.swap()`, `.cas()`.
+- **Hardware SIMD & Superscalar ILP Acceleration (`accel_ir.go`, `@`, `Accel`, `Simd`):**
+  - Direct list-native SIMD & 16-wide superscalar FMA on `[float]` (4 independent `<4 x double>` accumulators to saturate CPU execution ports): `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.div(b)`, `.scale(s)`, `.fma(b, c)`, `.abs()`, `.sqrt()`, `.clamp(lo, hi)`, `.norm()`, `.relu()`, `.softmax()`, `.sigmoid()`.
+  - Direct list-native SIMD & 16-wide superscalar ops on `[int]`: `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.scale(s)`.
+  - Vectorized 2D matrix multiplication: `[[float]] @ [[float]] -> [[float]]`.
+  - Explicit superscalar width control via `Accel`: `Accel.simd_lanes()`, `Accel.ilp_width()`, `Accel.dot_ilp(a, b, ways)` (`1`/`2`/`4` independent accumulators), `Accel.axpy(alpha, x, y)`.
+  - Explicit 256-bit `Simd` register value ops: `Simd(a, b, c, d)`, `Simd.splat(v)`, `.fma(b, c)`, `.relu()`, `.clamp(lo, hi)`, `.sqrt()`, `.abs()`, `.max(b)`, `.min(b)`, `.norm()`, `.dot(b)`, `.sum()`, `.lane(i)`.
+- **Immutability Boundary (`freeze`), Structural Hashing, and O(1) Comparison:**
+  - `freeze x` locks a mutable variable in place from that point onward; `freeze(expr)` creates an immutable collection. Any subsequent reassignment, field mutation, index mutation, or mutating collection method (`push`, `pop`, `set`, `delete`) is rejected at compile time (and guarded at runtime).
+  - Freezing a `[T]` or `Map<K, V>` computes and caches its 64-bit structural hash once (`hash(x)` returns it in O(1); `Map` hashing is order-independent).
+  - Structural `==` and `!=` on `[T]` and `Map<K, V>` use a fast path comparing handle identity, length, and cached frozen hashes in O(1) before scanning elements.
+- **Multiple Return Values, Destructuring, and `from` Pattern Unpack:**
+  - Zero-allocation value tuples: `func divmod(a: int, b: int) -> (int, int) { return a // b, a % b }`.
+  - Auto-destructuring: `q, r = divmod(17, 5)` and `q, _ = divmod(17, 5)`.
+  - JS-style list & object/map destructuring: `[first, second, ...rest] = xs`, `{ name, age } = user`, `{ name: alias } = user`, `{ host, port } = cfgMap`.
+  - Pattern unpack (`from`): `ok = { _, ok: ? } from try_parse("8080")`, `val = { ?, true } from try_parse("8080")`, `name = { name: ?, active: true } from user`.
+- **Deep Type Inference (Partial Map Enforcement & Inheritance LUB):**
+  - Partial wildcard enforcement: `scores: Map<string, _> = { "a": 1 }` enforces `string` keys and infers `int` values; `labels: Map<_, string> = { 1: "one" }` enforces `string` values and infers `int` keys.
+  - Automatic Least-Upper-Bound (LUB) inference across class inheritance: `[Dog(...), Cat(...)]` infers `[Animal]`, `{ "d": Dog(...), "c": Cat(...) }` infers `Map<string, Animal>`, and multi-branch returns infer the common superclass `Animal`.
+- **Lambdas & Kotlin-Style Collection Chaining:**
+  - `(x: int) => x * 2`, `x => x + 1`, `{ it * 2 }`, `{ acc, x => acc + x }`, and function type `(int) -> int`.
+  - Zero-allocation inline list chains: `.filter { it > 0 }.map { it * 2 }.reduce(0) { acc, x => acc + x }`, `.for_each { ... }`, `.any { ... }`, `.all { ... }`, `.count_where { ... }`.
+
+## 7. Pattern Matching (`match`)
+
+```up
+match score {
+    0 => return "zero"
+    1..59 => return "fail"
+    60..100 => return "pass"
+    n if n > 100 && n % 2 == 0 => return "bonus-even"
+    _ => return "other"
+}
+```
+
+## 8. Built-in Systems & Standard Libraries
+
+- **Structured Exceptions & Error Pattern Matching (`try` / `catch` / `finally` / `throw`):**
+  - `throw Errors.new(404, "missing")` or `throw "timeout"` deterministically unwinds nested scopes with zero memory leaks.
+  - `try { ... } catch { 404 => ...; 500..599 => ...; "timeout" => ...; e if e.code() == 403 => ...; e => ... } finally { ... }` and direct `match err { ... }` on `Error` values.
+- **String Formatting, List Repetition, Multi-Assignment & Control Flow:**
+  - `f"val={x:.2f} hex={n:x} pad={k:04d}"` and `format("id={:04d} ok={}", id, ok)`.
+  - `[0] * 15`, `[1, 2] * 3`, `"- " * 5`.
+  - Parallel swap & multi-assignment: `a, b = b, a`, `a, b = f1(), f2()`, `arr[i], arr[j] = arr[j], arr[i]`.
+  - Automatic SIMD lowering on `[float]`/`[int]` operators (`a + b`, `a - b`, `a * b`, `a / b`, `a * 2.0`) and LLVM loop auto-vectorization metadata on pure `for` loops.
+  - Polymorphism: top-level function overloading, class method & `init` constructor overloading, and verified `override func` with runtime virtual dispatch.
+  - Flow control: `pass`, `for x in xs`, `for i, x in xs`, `for k, v in m`, labeled loops (`outer: for ... { break outer; continue outer }`).
+- **Math, Strings, Console I/O, Time & Date:** `Math`, `Strings`, `Io` (`print`, `println`, `eprint`, `read_line`, `input`, `read_all`, `read_byte`, `cursor_move`, `cursor_up`/`down`/`left`/`right`, `cursor_save`/`restore`, `cursor_hide`/`show`, `clear`, `clear_line`, `is_tty`, `term_width`, `term_height`), top-level `write`, `eprint`, `input`, `read_line`, `format`, `sleep(ms)`, `Time` (`now_ms`, `now_us`, `now_ns`, `now_sec`, `since_ms`, `since_ns`, `sleep_ms`, `sleep_us`, `sleep_sec`), `Date` (`now`, `utc`, `from_unix`, `of`, `.year`/`.month`/`.day`/`.hour`/`.minute`/`.second`/`.weekday`/`.unix`/`.iso`/`.format_date`/`.format_time`/`.add_days`/`.add_seconds`/`.diff_seconds`), and `File` cursor methods (`.tell()`, `.seek_cur()`, `.seek_end()`, `.flush()`).
+- **Data structures & Hashing:** `StrBuf`, `Map<K, V>`, `freeze`, `is_frozen(x)`, `hash(x)`
+- **Systems, Sync, I/O & Networking:** `Accel`, `Simd`, `Atomic`, `Lock`, `RwLock` (`read_lock`, `write_lock`, `unlock`), `Thread`, `File` (with zero-copy `copy_to`), `IoRing` (Linux `io_uring`), `AsyncIo` (`read_file`, `write_file`, `copy_zero_copy`), `Socket` (UDP `udp_new`, `udp_bind`, `send_to`, `recv_from`, `port`, `fd`), `Net` (`listen`, `dial`, `udp_bind`, `udp_new`), `TcpListener`, `TcpStream`, `Http`, `HttpServer`, `HttpRequest`, `HttpResponse`
+- **OS, Path, Errors, Logging & FFI:** `Os` (`pid`, `ppid`, `hostname`, `platform`, `cpu_count`, `sleep_ms`, `time_ms`, `env`, `set_env`, `args`, `cwd`, `exit`), `Path` (`join`, `base`, `dir`, `ext`, `is_abs`), `Fs` (`exists`, `mkdir`, `temp_dir`, `rename`, `remove`), `Env`, `Process`, `Errors` (`new`, `wrap`, `ok` -> `Error` with `.code()`, `.message()`, `.is_ok()`, `.is_err()`), `Log` (`set_level`, `level`, `debug`, `info`, `warn`, `error`), `DynLib`
+- **Native Parsers:** `Json`, `Regex`
+- **Introspection:** `reflect(x)` -> `TypeInfo`, `typeof(x)`, `stacktrace()`, `panic(msg)`

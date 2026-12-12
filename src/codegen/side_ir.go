@@ -1,0 +1,143 @@
+package codegen
+
+// sideLLVMIR implements user-space stackful side routines (`side func`) in pure LLVM 18 IR
+// with direct x86_64 register context switching (zero OS thread overhead).
+// Emitted only when the program defines at least one `side func`, keeping
+// non-side modules 100% architecture-independent for cross-compilation.
+const sideLLVMIR = `
+; === Stackful User-Space Side Routine Engine ===
+; UpSide: { caller_ctx[8], side_ctx[8], stack_base, yield_bits, done, started, arg_box }
+%UpSide = type { [8 x i64], [8 x i64], ptr, i64, i8, i8, ptr }
+
+@up_g_active_side = internal thread_local global ptr null, align 8
+@.side_type_name  = private unnamed_addr constant [5 x i8] c"side\00", align 1
+@.side_err_done   = private unnamed_addr constant [37 x i8] c"cannot resume completed side routine\00", align 1
+
+define internal void @up_side_swap(ptr %from, ptr %to) noinline naked {
+  call void asm sideeffect "
+    movq %rbx, 0(%rdi)
+    movq %rbp, 8(%rdi)
+    movq %r12, 16(%rdi)
+    movq %r13, 24(%rdi)
+    movq %r14, 32(%rdi)
+    movq %r15, 40(%rdi)
+    movq (%rsp), %rax
+    movq %rax, 56(%rdi)
+    leaq 8(%rsp), %rax
+    movq %rax, 48(%rdi)
+
+    movq 0(%rsi), %rbx
+    movq 8(%rsi), %rbp
+    movq 16(%rsi), %r12
+    movq 24(%rsi), %r13
+    movq 32(%rsi), %r14
+    movq 40(%rsi), %r15
+    movq 48(%rsi), %rsp
+    jmpq *56(%rsi)
+  ", ""()
+  unreachable
+}
+
+define internal void @up_side_deinit(i64 %h) {
+entry:
+  %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 0, i32 0)
+  %sp = getelementptr %UpSide, ptr %c, i32 0, i32 2
+  %ap = getelementptr %UpSide, ptr %c, i32 0, i32 6
+  %stk = load ptr, ptr %sp
+  %ab = load ptr, ptr %ap
+  call void @free(ptr %stk)
+  call void @free(ptr %ab)
+  store ptr null, ptr %sp
+  store ptr null, ptr %ap
+  ret void
+}
+
+define internal i64 @up_side_new(ptr %entry_fn, ptr %arg_box, i32 %line, i32 %col) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %szp = getelementptr %UpSide, ptr null, i32 1
+  %sz = ptrtoint ptr %szp to i64
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483637, ptr @.side_type_name, i64 %sz, ptr @up_side_deinit, ptr null, i32 %line, i32 %col)
+  %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
+  %stk = call ptr @malloc(i64 65536)
+  %sp_field = getelementptr %UpSide, ptr %c, i32 0, i32 2
+  %ab_field = getelementptr %UpSide, ptr %c, i32 0, i32 6
+  store ptr %stk, ptr %sp_field
+  store ptr %arg_box, ptr %ab_field
+
+  %base_i = ptrtoint ptr %stk to i64
+  %end_i = add i64 %base_i, 65536
+  %aligned = and i64 %end_i, -16
+  %rsp_init = sub i64 %aligned, 8
+  %rip_init = ptrtoint ptr %entry_fn to i64
+
+  %rsp_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 6
+  %rip_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 7
+  store i64 %rsp_init, ptr %rsp_p
+  store i64 %rip_init, ptr %rip_p
+  ret i64 %h
+}
+
+define internal ptr @up_side_arg_box() alwaysinline nounwind {
+entry:
+  %c = load ptr, ptr @up_g_active_side
+  %ap = getelementptr %UpSide, ptr %c, i32 0, i32 6
+  %ab = load ptr, ptr %ap
+  ret ptr %ab
+}
+
+define internal void @up_side_yield(i64 %bits) noinline {
+entry:
+  %c = load ptr, ptr @up_g_active_side
+  %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
+  store i64 %bits, ptr %yp
+  %from = getelementptr %UpSide, ptr %c, i32 0, i32 1
+  %to   = getelementptr %UpSide, ptr %c, i32 0, i32 0
+  call void @up_side_swap(ptr %from, ptr %to)
+  ret void
+}
+
+define internal void @up_side_finish(i64 %bits) noreturn noinline {
+entry:
+  %c = load ptr, ptr @up_g_active_side
+  %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
+  %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
+  store i64 %bits, ptr %yp
+  store i8 1, ptr %dp
+  %from = getelementptr %UpSide, ptr %c, i32 0, i32 1
+  %to   = getelementptr %UpSide, ptr %c, i32 0, i32 0
+  call void @up_side_swap(ptr %from, ptr %to)
+  unreachable
+}
+
+define internal i64 @up_side_resume(i64 %h, i32 %line, i32 %col) noinline {
+entry:
+  %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
+  %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
+  %is_done = load i8, ptr %dp
+  %bad = icmp ne i8 %is_done, 0
+  br i1 %bad, label %err, label %go
+err:
+  call void @up_fail(ptr @.side_err_done, i32 %line, i32 %col)
+  unreachable
+go:
+  %prev = load ptr, ptr @up_g_active_side
+  store ptr %c, ptr @up_g_active_side
+  %from = getelementptr %UpSide, ptr %c, i32 0, i32 0
+  %to   = getelementptr %UpSide, ptr %c, i32 0, i32 1
+  call void @up_side_swap(ptr %from, ptr %to)
+  store ptr %prev, ptr @up_g_active_side
+  %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
+  %bits = load i64, ptr %yp
+  ret i64 %bits
+}
+
+define internal i1 @up_side_done(i64 %h, i32 %line, i32 %col) inlinehint {
+entry:
+  %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
+  %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
+  %d = load i8, ptr %dp
+  %r = icmp ne i8 %d, 0
+  ret i1 %r
+}
+`

@@ -1,0 +1,204 @@
+# Self-hosted up compiler: Demand-driven pure LLVM 18 IR pruner over runtime/*.ll
+
+import os
+import file
+
+func irIsSymChar(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46
+}
+
+func irExtractRefs(text: str) -> list<str> {
+    res = list<str>()
+    n = len(text)
+    i = 0
+    while i < n {
+        if text[i] == "@" {
+            st = i
+            i += 1
+            while i < n && irIsSymChar(text.byteAt(i)) {
+                i += 1
+            }
+            if i > st + 1 {
+                res.push(text.readN(st, i - st).toStr())
+            }
+        } else {
+            i += 1
+        }
+    }
+    return res
+}
+
+func irFindRuntimeDir() -> str {
+    envD = os.env("UP_RUNTIME_DIR")
+    if envD != "" && file.exists(envD + "/01_core_runtime.ll") {
+        return envD
+    }
+    if file.exists("runtime/01_core_runtime.ll") { return "runtime" }
+    if file.exists("../runtime/01_core_runtime.ll") { return "../runtime" }
+    args = os.args()
+    if len(args) > 0 {
+        exe = args[0]
+        j = len(exe) - 1
+        while j >= 0 && exe[j] != "/" { j -= 1 }
+        if j > 0 {
+            ed = exe.slice(0, j)
+            if file.exists(ed + "/runtime/01_core_runtime.ll") { return ed + "/runtime" }
+        }
+    }
+    return "runtime"
+}
+
+func irLoadRuntimeRaw(includeSide: bool) -> str {
+    rdir = irFindRuntimeDir()
+    files = [
+        "01_core_runtime.ll",
+        "02_systems_io_net.ll",
+        "03_accel_simd.ll",
+        "04_stdlib.ll",
+        "05_gmap.ll",
+        "06_json_regex.ll",
+        "07_corelib.ll",
+        "08_iotime.ll",
+        "09_bytes_bits_crypto.ll",
+        "10_sched_pool_watch.ll",
+        "11_shm_random_io.ll"
+    ]
+    sb = StrBuf()
+    for i in range(len(files)) {
+        p = rdir + "/" + files[i]
+        if file.exists(p) {
+            sb.append(file.readAll(p))
+            sb.append("\n")
+        }
+    }
+    if includeSide {
+        sp = rdir + "/12_side_coro.ll"
+        if file.exists(sp) {
+            sb.append(file.readAll(sp))
+            sb.append("\n")
+        }
+    }
+    return sb.str()
+}
+
+func irParseDefNameSpan(line: StrSpan) -> str {
+    if !line.startsWith("define ") { return "" }
+    n = len(line)
+    i = 7
+    while i < n && line.byteAt(i) != 64 { i += 1 }
+    if i >= n { return "" }
+    st = i
+    i += 1
+    while i < n && irIsSymChar(line.byteAt(i)) { i += 1 }
+    if i <= st + 1 { return "" }
+    return line.readN(st, i - st).toStr()
+}
+
+func irPruneRuntime(userIr: str, includeSide: bool) -> str {
+    raw = irLoadRuntimeRaw(includeSide)
+    pre = StrBuf()
+    fnNames = list<str>()
+    fnBodies = list<str>()
+    byName = Map<str, int>()
+
+    n = len(raw)
+    i = 0
+    inFn = false
+    curName = ""
+    curBuf = StrBuf()
+
+    while i < n {
+        st = i
+        while i < n && raw.byteAt(i) != 10 { i += 1 }
+        line = raw.readN(st, i - st)
+        if i < n { i += 1 }
+
+        if !inFn {
+            dname = irParseDefNameSpan(line)
+            if dname != "" {
+                inFn = true
+                curName = dname
+                curBuf = StrBuf()
+                curBuf.append(line)
+                curBuf.append("\n")
+                continue
+            }
+            pre.append(line)
+            pre.append("\n")
+        } else {
+            curBuf.append(line)
+            curBuf.append("\n")
+            if line == "}" {
+                idx = len(fnNames)
+                fnNames.push(curName)
+                fnBodies.push(curBuf.str())
+                byName[curName] = idx
+                inFn = false
+                curName = ""
+            }
+        }
+    }
+
+    # BFS from user_ir + preamble references
+    need = Map<str, int>()
+    queue = list<str>()
+
+    urefs = irExtractRefs(userIr)
+    for k in range(len(urefs)) {
+        sym = urefs[k]
+        if byName.has(sym) && !need.has(sym) {
+            need[sym] = 1
+            queue.push(sym)
+        }
+    }
+    preStr = pre.str()
+    prefs = irExtractRefs(preStr)
+    for k in range(len(prefs)) {
+        sym = prefs[k]
+        if byName.has(sym) && !need.has(sym) {
+            need[sym] = 1
+            queue.push(sym)
+        }
+    }
+
+    qpos = 0
+    while qpos < len(queue) {
+        sym = queue[qpos]
+        qpos += 1
+        idx = byName[sym]
+        refs = irExtractRefs(fnBodies[idx])
+        for k in range(len(refs)) {
+            r = refs[k]
+            if byName.has(r) && !need.has(r) {
+                need[r] = 1
+                queue.push(r)
+            }
+        }
+    }
+
+    out = StrBuf()
+    out.append(preStr)
+    for k in range(len(fnNames)) {
+        if need.has(fnNames[k]) {
+            out.append(fnBodies[k])
+            out.append("\n")
+        }
+    }
+    return out.str()
+}
+
+func irTbaaMetadata() -> str {
+    return """
+!10 = !{!"up TBAA root"}
+!11 = !{!"up.rt.slot", !10, i64 0}
+!12 = !{!"up.rt.list", !10, i64 0}
+!13 = !{!"up.user.data", !10, i64 0}
+!14 = !{!11, !11, i64 0}
+!15 = !{!12, !12, i64 0}
+!16 = !{!13, !13, i64 0}
+!17 = !{!"up.rt.uniq", !10, i64 0}
+!18 = !{!17, !17, i64 0}
+!19 = !{!"up.list.elem", !10, i64 0}
+!20 = !{!19, !19, i64 0}
+"""
+}
