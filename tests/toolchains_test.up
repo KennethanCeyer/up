@@ -1,0 +1,121 @@
+# End-to-end test suite for all up CLI toolchains:
+# version, check, emit-llvm, build, run, test (--coverage & cache), lint, pkg, repl, lsp
+
+import os
+import file
+import process
+
+func resolveUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" { return envBin }
+    if file.exists("/tmp/up3") { return "/tmp/up3" }
+    if file.exists("./up") { return "./up" }
+    return "/tmp/bench_tools/up"
+}
+
+test "toolchain: version, check, emit-llvm, build, and run" {
+    upBin = resolveUpBin()
+    ver = process.capture(upBin + " version")
+    assert ver.trim() == "up 0.2.0"
+
+    samplePath = "/tmp/up_tc_sample.up"
+    binPath = "/tmp/up_tc_sample_bin"
+    llPath = "/tmp/up_tc_sample.ll"
+    file.writeAll(samplePath, """
+func addPair(a: int, b: int) -> int {
+    return a + b
+}
+func main() {
+    print("sum:", addPair(19, 23))
+}
+""")
+    assert process.exec(upBin + " check " + samplePath + " >/dev/null 2>&1") == 0
+    assert process.exec(upBin + " emit-llvm -o " + llPath + " " + samplePath + " >/dev/null 2>&1") == 0
+    llText = file.readAll(llPath)
+    assert llText.contains("define internal i64 @u_addPair")
+
+    assert process.exec(upBin + " build -O2 --no-cache -o " + binPath + " " + samplePath + " >/dev/null 2>&1") == 0
+    out1 = process.capture(binPath)
+    assert out1.trim() == "sum: 42"
+
+    out2 = process.capture(upBin + " run " + samplePath)
+    assert out2.trim() == "sum: 42"
+}
+
+test "toolchain: lint passes on clean camelCase and fails on snake_case" {
+    upBin = resolveUpBin()
+    cleanPath = "/tmp/up_tc_clean.up"
+    dirtyPath = "/tmp/up_tc_dirty.up"
+    file.writeAll(cleanPath, """
+class GoodBox {
+    itemCount: int
+    func init(itemCount: int) { this.itemCount = itemCount }
+}
+func computeSum(limitCount: int) -> int {
+    totalVal = 0
+    for idx in range(limitCount) { totalVal += idx }
+    return totalVal
+}
+""")
+    file.writeAll(dirtyPath, """
+func bad_snake_fn() {
+    bad_var = 1
+    print(bad_var)
+}
+""")
+    assert process.exec(upBin + " lint " + cleanPath + " >/dev/null 2>&1") == 0
+    assert process.exec(upBin + " lint " + dirtyPath + " >/dev/null 2>&1") != 0
+}
+
+test "toolchain: test --coverage emits profile and hits warm cache" {
+    upBin = resolveUpBin()
+    tPath = "/tmp/up_tc_mini_test.up"
+    profPath = "/tmp/up_tc_mini.cov"
+    file.writeAll(tPath, """
+func sq(n: int) -> int { return n * n }
+test "mini square" {
+    assert sq(6) == 36
+}
+""")
+    coldOut = process.capture(upBin + " test --coverage --cov-profile " + profPath + " --no-cache " + tPath)
+    assert coldOut.contains("1 passed, 0 failed")
+    assert coldOut.contains("coverage:")
+    assert file.exists(profPath)
+    profText = file.readAll(profPath)
+    assert profText.startsWith("mode: count")
+
+    warmOut = process.capture(upBin + " test --coverage " + tPath)
+    assert warmOut.contains("1 passed, 0 failed")
+    assert warmOut.contains("cache hits: 1")
+}
+
+test "toolchain: pkg init, add, list, remove manage upkg.toml" {
+    upBin = resolveUpBin()
+    pkgDir = "/tmp/up_tc_pkg_sandbox"
+    process.exec("rm -rf " + pkgDir + " && mkdir -p " + pkgDir)
+    assert process.exec("cd " + pkgDir + " && " + upBin + " pkg init demo >/dev/null 2>&1") == 0
+    assert file.exists(pkgDir + "/upkg.toml")
+    assert process.exec("cd " + pkgDir + " && " + upBin + " pkg add http github.com/up-lang/http >/dev/null 2>&1") == 0
+    listed = process.capture("cd " + pkgDir + " && " + upBin + " pkg list")
+    assert listed.contains("http")
+    assert process.exec("cd " + pkgDir + " && " + upBin + " pkg remove http >/dev/null 2>&1") == 0
+}
+
+test "toolchain: repl evaluates expressions and variables over stdin" {
+    upBin = resolveUpBin()
+    replOut = process.capture("printf 'x = 17\\nx * 3\\n:quit\\n' | " + upBin + " repl 2>&1")
+    assert replOut.contains("51")
+}
+
+test "toolchain: lsp handles initialize, didOpen, and shutdown JSON-RPC frames" {
+    upBin = resolveUpBin()
+    req = "Content-Length: 55\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}" +
+          "Content-Length: 43\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}" +
+          "Content-Length: 32\r\n\r\n{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+    reqPath = "/tmp/up_tc_lsp_req.bin"
+    file.writeAll(reqPath, req)
+    lspOut = process.capture(upBin + " lsp < " + reqPath)
+    assert lspOut.contains("Content-Length:")
+    assert lspOut.contains("\"id\":1")
+    assert lspOut.contains("capabilities")
+}

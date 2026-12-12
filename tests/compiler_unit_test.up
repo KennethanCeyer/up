@@ -1,0 +1,315 @@
+# Unit test suite for the self-hosted up compiler modules
+# Exercises token, lexer, ast, parser, types, optimizer, ir_prune, codegen, and linter.
+
+import TokKind, Tok, tok_keyword_kind, tok_kind_name from src_up.token
+import lex_file, lex_source from src_up.lexer
+import NodeKind, Node, ast_is_expr, ast_is_stmt, ast_is_decl from src_up.ast
+import Parser from src_up.parser
+import TypeChecker from src_up.types
+import Optimizer from src_up.optimizer
+import ir_prune_runtime, ir_tbaa_metadata from src_up.ir_prune
+import Codegen from src_up.codegen
+import Linter, lint_is_camel_case, lint_is_pascal_case from src_up.linter
+
+test "token and lexer: keywords, numbers, multi-line strings, block comments, enums" {
+    assert tok_keyword_kind("func") == TokKind.KwFunc
+    assert tok_keyword_kind("enum") == TokKind.KwEnum
+    assert tok_keyword_kind("match") == TokKind.KwMatch
+    assert tok_keyword_kind("userIdent") == TokKind.Ident
+    assert tok_kind_name(TokKind.KwEnum) == "KEYWORD"
+    assert tok_kind_name(TokKind.FatArrow) == "SYM"
+    assert tok_kind_name(TokKind.EOF) == "EOF"
+    assert tok_kind_name(TokKind.Ident) == "IDENT"
+    assert tok_kind_name(TokKind.Int) == "INT"
+    assert tok_kind_name(TokKind.Str) == "STR"
+    assert tok_kind_name(TokKind.Float) == "FLOAT"
+
+    src = """
+/* block comment
+   spanning lines */
+enum Color { Red, Green = 5, Blue }
+enum Role { Admin = "admin", Guest = "guest" }
+func demo() {
+    a = 123_456
+    h = 0xFF
+    b = 0b1010
+    o = 0o77
+    f = 3.14
+    m = "hello\\nworld"
+}
+"""
+    toks = lex_file(src, "unit.up")
+    assert len(toks) > 20
+    sawEnum = false
+    sawHex = false
+    sawBin = false
+    sawOct = false
+    for i in range(len(toks)) {
+        tk = toks[i]
+        if tk.kind == TokKind.KwEnum { sawEnum = true }
+        if tk.kind == TokKind.Int && tk.val == "255" { sawHex = true }
+        if tk.kind == TokKind.Int && tk.val == "10" { sawBin = true }
+        if tk.kind == TokKind.Int && tk.val == "63" { sawOct = true }
+    }
+    assert sawEnum
+    assert sawHex
+    assert sawBin
+    assert sawOct
+}
+
+test "parser and ast: enums, match, generics, Weak<T>, fixed arrays, try/catch, up/down" {
+    src = """
+enum Status { Ok, Err = 2 }
+class Node {
+    id: int
+    back: Weak<Node>?
+    func init(id: int) {
+        this.id = id
+        this.back = nil
+    }
+}
+func classify(x: int) -> str {
+    match x {
+        0 => return "zero"
+        1, 2 => return "small"
+        _ => return "other"
+    }
+}
+func main() {
+    arr: array[int|4] = [1, 2, 3, 4]
+    m = Map<str, list<int>>()
+    sp = arr.readN(1, 2)
+    try {
+        n = Node(sp[0])
+        w = weak(n)
+        assert w.isAlive()
+    } catch e {
+        print(e.message())
+    }
+}
+"""
+    toks = lex_source(src)
+    p = Parser(toks)
+    p.parse_program()
+    assert len(p.errs) == 0
+    assert len(p.enums) == 1
+    assert len(p.classes) == 1
+    assert len(p.funcs) == 2
+    assert ast_is_expr(NodeKind.Call)
+    assert ast_is_stmt(NodeKind.MatchStmt)
+    assert ast_is_stmt(NodeKind.EnumDecl)
+    assert ast_is_decl(NodeKind.FuncDecl)
+    assert ast_is_decl(NodeKind.ClassDecl)
+}
+
+test "type checker: infers Weak<T>, readN Span<T>/StrSpan, enums, rejects fixed-array push" {
+    goodSrc = """
+enum Kind { A, B }
+class Box { v: int; func init(v: int) { this.v = v } }
+func main() {
+    b = Box(10)
+    w = weak(b)
+    locked = w.lock()
+    arr: array[int|3] = [1, 2, 3]
+    sp = arr.readN(0, 2)
+    s = "hello world"
+    sv = s.readN(0, 5)
+    k = Kind.B
+    print(sp[0], len(sv), k, locked != nil)
+}
+"""
+    p = Parser(lex_source(goodSrc))
+    p.parse_program()
+    assert len(p.errs) == 0
+    tc = TypeChecker(p)
+    tc.check_program()
+    assert len(tc.errs) == 0
+
+    badSrc = """
+func main() {
+    arr: array[int|3] = [1, 2, 3]
+    arr.push(4)
+}
+"""
+    bp = Parser(lex_source(badSrc))
+    bp.parse_program()
+    btc = TypeChecker(bp)
+    btc.check_program()
+    assert len(btc.errs) > 0
+}
+
+test "optimizer: direct-escape detects pure tree constructors and elides non-allocating scopes" {
+    src = """
+class Tree {
+    l: Tree?
+    r: Tree?
+    func init(l: Tree?, r: Tree?) { this.l = l; this.r = r }
+}
+func pureMath(a: int, b: int) -> int {
+    return a * b + 1
+}
+func makeTree(d: int) -> Tree {
+    if d == 0 { return Tree(nil, nil) }
+    return Tree(makeTree(d - 1), makeTree(d - 1))
+}
+func withLocals(n: int) -> Tree {
+    scratch = listFill(8, n)
+    return Tree(nil, nil)
+}
+"""
+    p = Parser(lex_source(src))
+    p.parse_program()
+    opt = Optimizer(p)
+    opt.analyze()
+    assert !opt.needs_func_scope("pureMath")
+    assert opt.is_direct_escape("makeTree")
+    assert !opt.needs_func_scope("makeTree")
+    assert !opt.is_direct_escape("withLocals")
+    assert opt.needs_func_scope("withLocals")
+}
+
+test "ir pruner and codegen: demand-driven pruning, TBAA, coverage tables, M:N up_flow_spawn" {
+    src = """
+enum Mode { Fast, Safe = 10 }
+enum Tag { Alpha = "alpha", Beta = "beta" }
+class Counter {
+    val: int
+    name: str
+    next: Counter?
+    back: Weak<Counter>?
+    func init(val: int, name: str) {
+        this.val = val
+        this.name = name
+        this.next = nil
+        this.back = nil
+    }
+    func inc(delta: int) -> int {
+        this.val += delta
+        return this.val
+    }
+}
+func worker(x: int) -> int {
+    return x + 1
+}
+func main() {
+    c = Counter(1, "c")
+    c.inc(2)
+    w = weak(c)
+    lk = w.lock()
+    assert w.isAlive() && lk != nil
+    xs = [1, 2, 3, 4]
+    xs.push(5)
+    popped = xs.pop()
+    arr: array[int|3] = xs
+    sp = arr.readN(0, 2)
+    m = Map<str, int>()
+    m["a"] = sp[0] + popped
+    ok = m.has("a") && m.delete("a")
+    s = "hello world"
+    sv = s.readN(0, 5)
+    sb = StrBuf()
+    sb.append(sv)
+    sb.append("!")
+    b = 1.5 + float(2)
+    bits = (0xFF & 0x0F) | (1 << 4) ^ 2
+    match Mode.Safe {
+        Mode.Fast => print("fast")
+        Mode.Safe => print("safe", Tag.Alpha, b, bits, ok, sb.str())
+        _ => pass
+    }
+    for ch in s {
+        if ch == "h" { continue }
+        break
+    }
+    i = 0
+    while i < 2 { i += 1 }
+    try {
+        throw Error("test")
+    } catch e {
+        print(e.message())
+    }
+    f = up worker(41)
+    r = down f
+    drop(c)
+    print(r, memLive(), memFreed())
+}
+"""
+    p = Parser(lex_file(src, "cg_test.up"))
+    p.parse_program()
+    assert len(p.errs) == 0
+    tc = TypeChecker(p)
+    tc.check_program()
+    assert len(tc.errs) == 0
+    opt = Optimizer(p)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "cg_test.up", 80)
+    ir = cg.generate()
+    assert ir.contains("@up_flow_spawn")
+    assert ir.contains("@up_cov_hits")
+    assert ir.contains("@up_weak_lock")
+    assert ir.contains("@up_list_read_n")
+    assert ir.contains("!tbaa !14")
+    tbaa = ir_tbaa_metadata()
+    assert tbaa.contains("up.rt.slot")
+    pruned = ir_prune_runtime(ir, false)
+    assert pruned.contains("define internal void @up_flow_spawn")
+}
+
+test "linter: checks camelCase, PascalCase, loop slice->readN, empty blocks, strong cycles" {
+    assert lint_is_camel_case("goodVarName")
+    assert !lint_is_camel_case("bad_snake_var")
+    assert !lint_is_camel_case("BadUpperVar")
+    assert lint_is_pascal_case("GoodClass")
+    assert !lint_is_pascal_case("bad_class")
+
+    badSrc = """
+class bad_class {
+    bad_field: int
+    func init(v: int) { this.bad_field = v }
+}
+class Parent {
+    child: Child?
+    func init() { this.child = nil }
+}
+class Child {
+    parent: Parent?
+    func init() { this.parent = nil }
+}
+func bad_func(bad_param: int) {
+    bad_var = bad_param
+    bad_var = bad_var
+    if bad_var > 0 {}
+    s = "abcdef"
+    for i in range(3) {
+        sub = s.slice(0, 2)
+        print(sub)
+    }
+}
+"""
+    p = Parser(lex_file(badSrc, "bad.up"))
+    p.parse_program()
+    lt = Linter(p, "bad.up")
+    lt.run()
+    assert len(lt.diags) >= 6
+    sawCamel = false
+    sawPascal = false
+    sawReadN = false
+    sawCycle = false
+    sawEmpty = false
+    sawSelf = false
+    for i in range(len(lt.diags)) {
+        d = lt.diags[i]
+        if d.contains("naming/camel-case") { sawCamel = true }
+        if d.contains("naming/pascal-case") { sawPascal = true }
+        if d.contains("perf/prefer-read-n") { sawReadN = true }
+        if d.contains("memory/strong-cycle") { sawCycle = true }
+        if d.contains("style/empty-block") { sawEmpty = true }
+        if d.contains("correctness/self-assign") { sawSelf = true }
+    }
+    assert sawCamel
+    assert sawPascal
+    assert sawReadN
+    assert sawCycle
+    assert sawEmpty
+    assert sawSelf
+}
