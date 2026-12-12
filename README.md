@@ -1,91 +1,114 @@
+<p align="center">
+  <img src="./docs/logo.svg" width="128" alt="up logo" />
+</p>
+
 <h1 align="center">up</h1>
-<p align="center">Experimental: Thread-friendly interpreter programming language</p>
-<p align="center"><img src="./docs/logo.svg" width="140" alt="up" /></p>
 
-## Features
+<p align="center">
+  A compiled systems language built on LLVM 18 with deterministic scope memory, native concurrency, and an interactive REPL.
+</p>
 
-- Optimized for lightweight threading.
-- Strongly influenced by both the Go (Golang) and Python programming languages.
-- While garbage collection (GC) exists, it minimizes lock overhead by leveraging the CAS Atomic Operator.
-- It's a dynamically typed language; however, users can specify strong types for instances where high performance is a necessity.
-- Features a straightforward and easily comprehensible grammatical structure.
-- Developed as an experimental language, intended for long-term project exploration and refinement.
+`up` compiles directly to native machine code through pure LLVM 18 IR with no garbage collector, no reference counting, and no C runtime files. It uses lexical block scopes to release heap memory at predictable points, while keeping everyday syntax close to Python and Go.
 
-## Overview
+## Design Philosophy
 
-The `up` language aspires to marry the ease of use seen in languages like Python with the concurrency advantages inherent to languages like Go. Its design philosophy centers on offering a platform where developers can utilize threads without confronting the usual associated intricacies. As a unique proposition in the programming language spectrum, `up` merits exploration by those keen on advancing the paradigms of contemporary programming.
+- **Deterministic memory safety:** Every `{ ... }` block owns the heap values created inside it, freeing them deterministically on exit with automatic outer promotion and generation-checked handles.
+- **Expressive syntax:** Method chaining (`.to_float(2)`, `.to_bytes()`, `.to<T>()`), single-line `=>` bodies, destructuring, pattern matching, and template interpolation keep code concise.
+- **Native concurrency:** `up` / `down` flows (`upflow<T>`), `FlowPool`, `<...>` `Pipe` literals, `atomic` primitives, stackful `side` routines, and `asyncio` / `io_uring` are built into the core language.
+- **Fast native builds:** Demand-driven runtime IR pruning and content-addressed per-unit incremental compilation keep LLVM 18 builds fast.
+- **Broad static type inference:** Local, return, and generic type inference work alongside strict compile-time checks for `Frozen<T>`, `interface`, `abstract`/`virtual`, and `no` error guarantees.
+- **Interactive native REPL:** Hot-loaded LLVM 18 sessions keep live variables, classes, functions, and heap objects across turns.
+- **Declarative queries and reactive flows:** `upquery`, fused zero-allocation `.lazy()` and `.lazy().parallel(n)` pipelines, and reactive `watch` `.stream()` compile to native loops.
 
-## Getting Started
+Read the full rationale in [Design Philosophy](./docs/concepts/philosophy.md).
+
+## A Quick Look
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/code_preview_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/code_preview_light.svg">
+  <img alt="up code example" src="./docs/assets/code_preview_light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/output_preview_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/output_preview_light.svg">
+  <img alt="up output example" src="./docs/assets/output_preview_light.svg">
+</picture>
+
+Every `{ ... }` block defines a lifetime boundary. In the example above, `tmp` is freed as soon as the inner block closes, so `mem_live()` is already `0` on the next line. Meanwhile `up score(...)` runs in parallel as an `upflow`, and `(f1, f2).down_all()` collects both results before continuing.
+
+## Quick Start
+
+Build the compiler with Go 1.22+ and an LLVM 18 driver (`zig cc` by default, or configure `UP_LLVM_DRIVER`):
 
 ```bash
-go run . {.up file path}
+go build -o up .
 ```
 
-Example:
+Run a program, build a native binary, or open the interactive REPL:
 
 ```bash
-go run . examples/for_loop.up
+./up run examples/benchmarks/nbody.up
+./up build -O3 -o nbody examples/benchmarks/nbody.up
+./up repl
 ```
 
-This project is working in progress. There may be an error in the code's behavior.
+See [Run and Build](./docs/commands/run_and_build.md) and [Interactive REPL](./docs/commands/repl.md) for all CLI options.
 
-## Specs
+## Documentation
 
-### Background
+Core concepts unique to `up` and command references live in dedicated guides:
 
-Up Language draws inspiration from both Go and Python, combining the performance-oriented aspects of Go with the user-friendly characteristics of Python. Here are some key differences that set Up apart:
+| Area | Guide | What it covers |
+| --- | --- | --- |
+| **Philosophy** | [Design Philosophy](./docs/concepts/philosophy.md) | Why `up` exists and its seven design principles |
+| **Memory** | [Memory Model](./docs/concepts/memory_model.md) | Scope ownership, block lifetimes, auto-promotion, `drop`, `out`, `with`, `Frozen<T>` |
+| **Concurrency** | [Concurrency](./docs/concepts/concurrency.md) | `up` / `down`, `upflow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `side` routines, `atomic`, `asyncio` |
+| **Types** | [Type System](./docs/concepts/type_system.md) | Inference, fixed-width numerics, `str`, unions, `Pick`/`Omit`, `interface`, `abstract`/`virtual`, `no` |
+| **Data Flow** | [Chaining and upquery](./docs/concepts/chaining_and_upquery.md) | Lambdas, `.to_float()` / `.to_bytes()` / `.to<T>()`, `upquery`, `.lazy()`, reactive `watch` |
+| **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--incremental`, `--target`, `check`, `emit-llvm` |
+| **REPL** | [Interactive REPL](./docs/commands/repl.md) | Hot-loaded native sessions, `:type`, `:ir`, `:vars`, `:load`, history and completion |
+| **Testing** | [Testing](./docs/commands/test.md) | `test "..."` blocks, assertions, leak verification, parallel `up test` runner |
+| **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |
+| **Examples** | [Examples Index](./docs/examples/README.md) | Runnable programs grouped by topic |
 
-- **Performance and Ease of Use:** Up strikes a balance by adopting Go's performance while maintaining a focus on ease of use, making it versatile for various programming tasks.
+## Type System Overview
 
-- **Interpreter Language:** Like Python, Up supports an interpreter-based approach, enabling developers to write and test code more efficiently.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/data_structure_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/data_structure_light.svg">
+  <img alt="up type system overview" src="./docs/assets/data_structure_light.svg">
+</picture>
 
-- **Class Support:** Like Python, Up Language embraces class support, allowing for object-oriented programming.
+## Benchmarks
 
-- **Thread Friendliness:** Similar to Go, Up allows for lightweight threading, potentially leading to thread friendliness.
+Benchmarks run on Linux x86_64 against C (`gcc 11.5 -O3`), C++ (`g++ 11.5 -O3`), Rust (`rustc 1.100 -C opt-level=3`), Go (`go build`), C# (`.NET 8 Release`), Kotlin (`kotlinc 2.5` on JDK 21), and Python (`CPython 3.13.5`). Every implementation produces identical verified output.
 
-- **Lightweight Threads:** Up introduces lightweight threads and communication between them through streams, facilitating concurrency.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_time_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_time_light.svg">
+  <img alt="Execution Time" src="./docs/assets/bench_time_light.svg">
+</picture>
 
-- **Dynamic Typing:** Up supports dynamic typing, providing flexibility in programming.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_memory_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_memory_light.svg">
+  <img alt="Peak Memory" src="./docs/assets/bench_memory_light.svg">
+</picture>
 
-- **Strong Typing (Variable-level):** Similar to Go, Up allows for strong typing at the variable level, potentially leading to performance improvements.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_compile_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_compile_light.svg">
+  <img alt="Compile Time" src="./docs/assets/bench_compile_light.svg">
+</picture>
 
-- **Class Receiver Definitions:** Unlike Go and Python, Up enables class receiver definitions, enhancing object-oriented programming capabilities.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bench_threads_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/bench_threads_light.svg">
+  <img alt="Multi Thread mandelbrot" src="./docs/assets/bench_threads_light.svg">
+</picture>
 
-- **Anonymous Functions:** Up Language encourages the use of anonymous functions, allowing developers to define functions without a formal name. This is particularly useful for creating small, specialized functions on the fly.
+## Contributing and License
 
-- **Built-in Higher-Order Functions:** Up Language offers a rich set of built-in higher-order functions that operate on functions, making it easier to work with collections, apply transformations, and manage control flow in a functional style.
-
-## Up's directionality (compared to Go and Python)
-
-| Characteristic                     | Up Language                    | Go Language                | Python Language            |
-| ---------------------------------- | ------------------------------ | -------------------------- | -------------------------- |
-| **Performance**                    | 🟡 Partial Performance-focused | 🟢 Performance-focused     | 🟡 Emphasizes Ease of Use  |
-| **Ease of Use**                    | 🟢 Prioritizes Ease of Use     | 🟡 Prioritizes Ease of Use | 🟢 Prioritizes Ease of Use |
-| **Engine**                         | Interpreter (Runtime, JIT)     | Compiler                   | Interpreter (Runtime, JIT) |
-| **Composition**                    | Class                          | Struct                     | Class                      |
-| **Garbage Collection (GC)**        | ✅ Sweep algorithm             | ✅ Sweep algorithm         | ✅ Refcount algorithm      |
-| **Lightweight Threads (Stream)**   | ✅ Supported (Up)              | ✅ Supported (Go)          | ❌ Not Supported           |
-| **Dynamic Typing Support**         | ✅ Supported                   | ✅ Supported               | ✅ Supported               |
-| **Thread Friendliness**            | ✅ Supported                   | ✅ Supported               | ❌ Not Supported           |
-| **Strong Typing (Variable-level)** | ✅ Supported                   | ✅ Supported               | ❌ Not Supported           |
-| **Receiver Definitions**           | ✅ Supported                   | ❌ Not Supported           | ❌ Not Supported           |
-
-### Data Structure
-
-Below is the data structures diagram.
-
-![Data Structures Diagram](./docs/assets/data_structure.png)
-
-| Data Structure         | Description                                                                                                       |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| **Primitives**         | This section includes basic data types such as nil, bool, string, int, float, and byte.                           |
-| **Linear Data Types**  | The Linear Data Types section includes list and stream, which represent sequential data structures.               |
-| **Complex Data Types** | The Complex Data Types section includes map and `class`. These data types are composed of multiple data elements. |
-
-## Contributing
-
-Contributions to this project are appreciated. For additional details, please consult the CONTRIBUTING.md document.
-
-## License
-
-This project is licensed under the Apache License 2.0. Detailed licensing information can be accessed in the [LICENSE](LICENSE) file.
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening issues or pull requests. `up` is released under the [Apache License 2.0](LICENSE).
