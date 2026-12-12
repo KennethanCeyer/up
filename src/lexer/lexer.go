@@ -108,7 +108,7 @@ func (l *Lexer) run() ([]token.Token, error) {
 
 		pos := l.currentPos()
 
-		// Multi-line raw string literal: ```...```
+		// Multi-line interpolated template string literal: ```...```
 		if ch == '`' && l.peekAt(1) == '`' && l.peekAt(2) == '`' {
 			l.advance()
 			l.advance()
@@ -126,10 +126,10 @@ func (l *Lexer) run() ([]token.Token, error) {
 				sb.WriteByte(l.advance())
 			}
 			if !closed {
-				return nil, fmt.Errorf("%s: unterminated multi-line raw string", pos)
+				return nil, fmt.Errorf("%s: unterminated multi-line template string", pos)
 			}
 			l.tokens = append(l.tokens, token.Token{
-				Type:  token.STRING,
+				Type:  token.FSTRING,
 				Value: sb.String(),
 				Pos:   pos,
 			})

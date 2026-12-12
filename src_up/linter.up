@@ -78,6 +78,45 @@ class Linter {
         }
     }
 
+    func expr_recv_name(id: int) -> str {
+        if id < 0 { return "" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident { return n.s1 }
+        if n.kind == NodeKind.Field {
+            base = this.expr_recv_name(n.a)
+            if base != "" { return base + "." + n.s1 }
+            return n.s1
+        }
+        return ""
+    }
+
+    func expr_has_newline_str(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.StrLit {
+            for i in range(len(n.s1)) {
+                if n.s1.byte_at(i) == 10 { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.Binary && n.i1 == TokKind.Plus {
+            return this.expr_has_newline_str(n.a) || this.expr_has_newline_str(n.b)
+        }
+        return false
+    }
+
+    func append_multiline_recv(stmt_id: int) -> str {
+        if stmt_id < 0 { return "" }
+        st = this.p.nodes[stmt_id]
+        if st.kind != NodeKind.ExprStmt || st.a < 0 { return "" }
+        call = this.p.nodes[st.a]
+        if call.kind != NodeKind.MethodCall || call.s1 != "append" || len(call.kids) != 1 {
+            return ""
+        }
+        if !this.expr_has_newline_str(call.kids[0]) { return "" }
+        return this.expr_recv_name(call.a)
+    }
+
     func check_block(bid: int, warn_empty: bool) -> nil {
         if bid < 0 { return }
         b = this.p.nodes[bid]
@@ -88,8 +127,32 @@ class Linter {
         if warn_empty && len(b.kids) == 0 {
             this.warn(b.line, "style/empty-block", "empty block")
         }
+        run_recv = ""
+        run_len = 0
+        run_line = 0
         for i in range(len(b.kids)) {
-            this.check_stmt(b.kids[i])
+            kid = b.kids[i]
+            recv = this.append_multiline_recv(kid)
+            if recv != "" && recv == run_recv {
+                run_len += 1
+            } else {
+                if run_len >= 4 {
+                    this.warn(run_line, "style/prefer-multiline-string", str(run_len) + " consecutive '" + run_recv + ".append(...)' multi-line calls; combine into a multi-line string literal (\"\"\"...\"\"\" or ```...```)")
+                }
+                if recv != "" {
+                    run_recv = recv
+                    run_len = 1
+                    run_line = this.p.nodes[kid].line
+                } else {
+                    run_recv = ""
+                    run_len = 0
+                    run_line = 0
+                }
+            }
+            this.check_stmt(kid)
+        }
+        if run_len >= 4 {
+            this.warn(run_line, "style/prefer-multiline-string", str(run_len) + " consecutive '" + run_recv + ".append(...)' multi-line calls; combine into a multi-line string literal (\"\"\"...\"\"\" or ```...```)")
         }
     }
 

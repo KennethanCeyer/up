@@ -21,3 +21,4 @@ When passed one or more directories, `up lint` discovers all `.up` files recursi
 | `memory/avoid-manual-drop` | Flags manual `drop()` on non-optional handles; prefer `{ ... }` scopes, container eviction, or `Weak<T>`. |
 | `correctness/self-assign` | Flags redundant self-assignments (`x = x`). |
 | `style/empty-block` | Flags empty `if`, `while`, or `for` blocks. |
+| `style/prefer-multiline-string` | Flags 4 or more consecutive `.append("...\n")` calls on the same buffer where a multi-line string literal (`"""..."""` or ```` ```...``` ````) is clearer. |

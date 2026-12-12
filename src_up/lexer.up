@@ -48,6 +48,119 @@ func lex_strip_underscores(s: str) -> str {
     return sb.str()
 }
 
+func lex_emit_template(toks: list<Tok>, raw: str, st_line: int, filename: str) -> nil {
+    # Fast scan: check if raw contains any unescaped single '{' interpolation
+    n = len(raw)
+    has_interp = false
+    scan = 0
+    while scan < n {
+        if raw[scan] == "{" {
+            if scan + 1 < n && raw[scan + 1] == "{" {
+                scan += 2
+                continue
+            }
+            has_interp = true
+            break
+        }
+        if raw[scan] == "}" && scan + 1 < n && raw[scan + 1] == "}" {
+            scan += 2
+            continue
+        }
+        scan += 1
+    }
+    if !has_interp {
+        # Still unescape any {{ / }} into literal { / }
+        sb0 = StrBuf()
+        j = 0
+        while j < n {
+            if raw[j] == "{" && j + 1 < n && raw[j + 1] == "{" {
+                sb0.append("{")
+                j += 2
+            } else if raw[j] == "}" && j + 1 < n && raw[j + 1] == "}" {
+                sb0.append("}")
+                j += 2
+            } else {
+                sb0.append(raw[j])
+                j += 1
+            }
+        }
+        toks.push(Tok(TokKind.Str, sb0.str(), st_line, filename))
+        return
+    }
+
+    # Desugar template into: ( "lit" + str(expr) + ... )
+    toks.push(Tok(TokKind.LParen, "(", st_line, filename))
+    part_cnt = 0
+    lit = StrBuf()
+    i = 0
+    while i < n {
+        ch = raw[i]
+        if ch == "{" && i + 1 < n && raw[i + 1] == "{" {
+            lit.append("{")
+            i += 2
+            continue
+        }
+        if ch == "}" && i + 1 < n && raw[i + 1] == "}" {
+            lit.append("}")
+            i += 2
+            continue
+        }
+        if ch == "{" {
+            lit_s = lit.str()
+            if len(lit_s) > 0 {
+                if part_cnt > 0 { toks.push(Tok(TokKind.Plus, "+", st_line, filename)) }
+                toks.push(Tok(TokKind.Str, lit_s, st_line, filename))
+                part_cnt += 1
+                lit = StrBuf()
+            }
+            i += 1
+            depth = 1
+            est = i
+            while i < n && depth > 0 {
+                if raw[i] == "{" { depth += 1 }
+                else if raw[i] == "}" {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                i += 1
+            }
+            inner = raw.slice(est, i).trim()
+            if i < n { i += 1 }
+            # Support debug `{expr=}` suffix
+            dbg_prefix = ""
+            if len(inner) > 1 && inner[len(inner) - 1] == "=" {
+                inner = inner.slice(0, len(inner) - 1).trim()
+                dbg_prefix = inner + "="
+            }
+            if dbg_prefix != "" {
+                if part_cnt > 0 { toks.push(Tok(TokKind.Plus, "+", st_line, filename)) }
+                toks.push(Tok(TokKind.Str, dbg_prefix, st_line, filename))
+                part_cnt += 1
+            }
+            if part_cnt > 0 { toks.push(Tok(TokKind.Plus, "+", st_line, filename)) }
+            toks.push(Tok(TokKind.Ident, "str", st_line, filename))
+            toks.push(Tok(TokKind.LParen, "(", st_line, filename))
+            etoks = lex_file(inner, filename)
+            en = len(etoks) - 1
+            for k in range(en) {
+                et = etoks[k]
+                toks.push(Tok(et.kind, et.val, st_line, filename))
+            }
+            toks.push(Tok(TokKind.RParen, ")", st_line, filename))
+            part_cnt += 1
+            continue
+        }
+        lit.append(ch)
+        i += 1
+    }
+    tail_s = lit.str()
+    if len(tail_s) > 0 || part_cnt == 0 {
+        if part_cnt > 0 { toks.push(Tok(TokKind.Plus, "+", st_line, filename)) }
+        toks.push(Tok(TokKind.Str, tail_s, st_line, filename))
+    }
+    toks.push(Tok(TokKind.RParen, ")", st_line, filename))
+}
+
 func lex_file(src: str, filename: str) -> list<Tok> {
     toks = list<Tok>()
     n = len(src)
@@ -84,7 +197,7 @@ func lex_file(src: str, filename: str) -> list<Tok> {
             }
             continue
         }
-        # Multi-line raw string literal: ```...```
+        # Multi-line interpolated template string literal: ```...```
         if ch == "`" && i + 2 < n && src[i + 1] == "`" && src[i + 2] == "`" {
             i += 3
             st_line = line
@@ -98,7 +211,59 @@ func lex_file(src: str, filename: str) -> list<Tok> {
                 sb.append(src[i])
                 i += 1
             }
-            toks.push(Tok(TokKind.Str, sb.str(), st_line, filename))
+            lex_emit_template(toks, sb.str(), st_line, filename)
+            continue
+        }
+        # Single-line interpolated template string literal: `...`
+        if ch == "`" {
+            i += 1
+            st_line = line
+            sb = StrBuf()
+            while i < n && src[i] != "`" {
+                if src[i] == "\\" && i + 1 < n {
+                    i += 1
+                    ec = src[i]
+                    if ec == "n" { sb.append("\n") }
+                    else if ec == "t" { sb.append("\t") }
+                    else if ec == "r" { sb.append("\r") }
+                    else if ec == "`" { sb.append("`") }
+                    else if ec == "\\" { sb.append("\\") }
+                    else { sb.append(ec) }
+                    i += 1
+                } else {
+                    if src[i] == "\n" { line += 1 }
+                    sb.append(src[i])
+                    i += 1
+                }
+            }
+            if i < n { i += 1 }
+            lex_emit_template(toks, sb.str(), st_line, filename)
+            continue
+        }
+        # Interpolated f-string literal: f"..."
+        if ch == "f" && i + 1 < n && src[i + 1] == "\"" {
+            i += 2
+            st_line = line
+            sb = StrBuf()
+            while i < n && src[i] != "\"" {
+                if src[i] == "\\" && i + 1 < n {
+                    i += 1
+                    ec = src[i]
+                    if ec == "n" { sb.append("\n") }
+                    else if ec == "t" { sb.append("\t") }
+                    else if ec == "r" { sb.append("\r") }
+                    else if ec == "\"" { sb.append("\"") }
+                    else if ec == "\\" { sb.append("\\") }
+                    else { sb.append(ec) }
+                    i += 1
+                } else {
+                    if src[i] == "\n" { line += 1 }
+                    sb.append(src[i])
+                    i += 1
+                }
+            }
+            if i < n { i += 1 }
+            lex_emit_template(toks, sb.str(), st_line, filename)
             continue
         }
         # Multi-line string literal: """..."""

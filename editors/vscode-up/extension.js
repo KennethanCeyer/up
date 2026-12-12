@@ -251,8 +251,8 @@ async function activate(context) {
             textDocument: { uri: doc.uri.toString() },
             position: { line: pos.line, character: pos.character },
           });
-          if (!Array.isArray(res)) return [];
-          return res.map((item) => {
+          const items = Array.isArray(res) ? res : (res && Array.isArray(res.items) ? res.items : []);
+          return items.map((item) => {
             const ci = new vscode.CompletionItem(item.label, item.kind);
             if (item.detail) ci.detail = item.detail;
             return ci;
