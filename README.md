@@ -1,6 +1,5 @@
 <p align="center">
-  <img src="./docs/logo_dark.svg#gh-dark-mode-only" width="128" alt="up logo" />
-  <img src="./docs/logo.svg#gh-light-mode-only" width="128" alt="up logo" />
+  <img src="./docs/logo.svg" width="128" alt="up logo" />
 </p>
 
 <h1 align="center">up</h1>
