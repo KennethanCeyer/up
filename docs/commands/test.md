@@ -8,8 +8,8 @@ Declare tests directly inside `*_test.up` files (or alongside code) with `test "
 
 ```up
 test "conversion chains" {
-    assert_eq((3.14159).to_float(2), "3.14")
-    bs = "hello".to_bytes()
+    assert_eq((3.14159).toFloat(2), "3.14")
+    bs = "hello".toBytes()
     assert_eq(bs.len(), 5)
     assert_eq(bs.to<str>(), "hello")
     assert_no_leak()
@@ -22,7 +22,7 @@ Built-in test helpers:
 - `assert cond, "message"`: fails with the message when `cond` is false.
 - `assert_eq(actual, expected)`: fails when values differ.
 - `assert_ne(actual, unexpected)`: fails when values are equal.
-- `assert_no_leak()`: fails if `mem_live()` is non-zero.
+- `assert_no_leak()`: fails if `memLive()` is non-zero.
 
 ## Running Tests
 

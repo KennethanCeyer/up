@@ -1,6 +1,6 @@
 # Memory Model
 
-`up` reclaims heap memory without a tracing garbage collector and without reference counting. The memory engine combines five mechanisms that work together: lexical block lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions, non-owning generational `Weak<T>` handles, and zero-copy `readN` spans.
+`up` reclaims heap memory without a tracing garbage collector and without reference counting. The memory engine combines four mechanisms: lexical block lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions, and non-owning generational `Weak<T>` handles.
 
 Because no background collector scans the heap and no atomic reference counts run on every copy, release timing stays deterministic and predictable. At the same time, every heap access checks a generation counter so dangling handles trap cleanly rather than corrupting memory.
 
@@ -62,7 +62,8 @@ Relying only on lexical scope exit would let memory accumulate inside long-lived
 
 1. **1-bit uniqueness and last-use move**: Every freshly allocated slot starts with a 1-bit `unique` flag set. When a variable, class field, `list` slot, or `Map` entry is overwritten, the runtime frees the displaced object and its unique children right away. When a local variable is passed to an outer container or field at its last use in a block (for example `tmp = Node(i); cache["hot"] = tmp`), the compiler transfers sole ownership directly without clearing the `unique` bit. Calling `list.pop()` on an outer list demotes a unique popped element back into the caller's current scope so loop-local pops free on iteration exit.
 2. **Detached micro-regions for strong cycles**: If a subgraph built inside a block, loop, or helper contains mutual strong references (such as `parent.child = child; child.parent = parent` or a DOM/AST cyclic mesh), its `unique` bit is cleared. When that subgraph is stored into a long-lived `Map` entry or outer variable, the runtime isolates it inside a detached micro-region rather than flattening it into the outer lexical scope. Overwriting or deleting that `Map` entry (or overwriting the outer variable) destroys the entire micro-region immediately, reclaiming both `parent` and `child` right on that line. If another outer variable extracts a node out of the entry before deletion (`escaped = m["k"].child`), `up_promote` lifts the escaped subgraph out of the micro-region into the outer scope so it stays valid.
-3. **Explicit `drop(x)`**: Any handle can be released early at a specific line with `drop(x)`, running `deinit()` and invalidating all aliases immediately.
+
+Explicit manual `drop()` is discouraged (and flagged by `up lint`) because releasing a non-optional `T` mid-scope breaks the type contract that a value of type `T` stays valid while in scope. By contrast, a `{ ... }` block cannot exit while a synchronous child call is still on the stack, and any value stored into an outer scope is promoted before the block closes. When early release is needed, isolate the allocation inside a `{ ... }` block, clear an optional `T? = nil`, delete from a container, or hold a `Weak<T>` whose `.lock() -> T?` makes absence explicit in the type system.
 
 ```up
 class Node {
@@ -113,20 +114,6 @@ func main() {
 }
 ```
 
-## Zero-Copy Views with `readN`
-
-`slice(start, end)` allocates an independent copy on the heap. When code only needs to read a contiguous range of elements from an `array`, `list`, or `str`, `readN(offset, n)` returns a 2-word register view (`Span<T>` or `StrSpan`, represented as `{ ptr, i64 }`) with bounds checking performed once and zero heap allocation.
-
-```up
-func main() {
-    arr: array[int|8] = [10, 20, 30, 40, 50, 60, 70, 80]
-    window = arr.readN(2, 4)    # zero allocation, zero copy
-    print(len(window), window[0], window[3])
-}
-```
-
-Because `Span<T>` points directly to contiguous element storage, indexed reads bypass the slot table and benefit directly from CPU hardware prefetching.
-
 ## Runtime Verification via Generational Handles
 
 Every managed heap object is referenced through a 64-bit generational handle. The low 32 bits index a thread-local slot table of 32-byte entries, and the high 32 bits hold a generation counter whose top bit marks liveness. Destroying a slot clears the live bit, increments the generation counter, and returns the slot index to a freelist for reuse.
@@ -137,9 +124,9 @@ On dereference, the runtime verifies that the slot index is in bounds, that the 
 
 Every memory strategy without tracing GC and without reference counting has clear boundaries that developers should understand upfront:
 
-- **Same-scope multi-root sharing**: If a single object is stored simultaneously into two independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits or `drop` is called. Using `Weak<T>` on secondary indices or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
-- **Thread-local heap isolation**: The slot table and scope stack are thread-local to eliminate lock contention. Parallel `up` flows run on an M:N work-helping scheduler and cannot share raw mutable thread-local handles across threads; cross-thread communication uses value types, channels (`pipe`), or explicit synchronization primitives.
-- **Slot indirection vs linear scans**: Checking generational safety on class handles requires an indirection through the 32-byte slot table. For tight numerical or parsing loops over contiguous buffers, using `array[T|N]` and `readN(offset, n)` avoids slot lookups on every element access.
+- **Same-scope multi-root sharing**: If a single object is stored simultaneously into two independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits. Using `Weak<T>` on secondary indices or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
+- **Parallel heap access**: The current runtime stores slots on thread-local tables to avoid lock contention during allocation and dereference. Cross-thread sharing of mutable heap values uses channels (`pipe`), `atomic` primitives, or explicit synchronization while shared cross-thread heap handles are under active development.
+- **Slot indirection cost**: Checking generational safety on class handles requires an indirection through the 32-byte slot table.
 
 ## Guaranteed Cleanup (`out`, `with`) and Immutability (`Frozen<T>`)
 
@@ -159,7 +146,7 @@ To enforce read-only access statically, `freeze(expr)` returns a distinct `Froze
 
 ## Gate Verification and Examples
 
-All of the behaviors above—including strong parent-child cycles, DOM/AST cyclic meshes, nested container churn, re-entrant `deinit()`, partial constructor throws, self-assignment, ABA slot-reuse traps, `Weak<T>`, and zero-copy `readN`—are continuously enforced by [tests/memory_gate_test.up](../../tests/memory_gate_test.up).
+All of the behaviors above—including strong parent-child cycles, DOM/AST cyclic meshes, nested container churn, re-entrant `deinit()`, partial constructor throws, self-assignment, ABA slot-reuse traps, and `Weak<T>`—are continuously enforced by [tests/memory_gate_test.up](../../tests/memory_gate_test.up).
 
 - [examples/memory/block_lifetime.up](../../examples/memory/block_lifetime.up)
 - [examples/memory/scope_ownership.up](../../examples/memory/scope_ownership.up)

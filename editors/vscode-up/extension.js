@@ -164,7 +164,7 @@ let client = null;
 
 async function activate(context) {
   const cfg = vscode.workspace.getConfiguration("up");
-  const serverPath = cfg.get("serverPath") || "/home/user/.local/bin/up";
+  const serverPath = cfg.get("serverPath") || "up";
   const diags = vscode.languages.createDiagnosticCollection("up");
   context.subscriptions.push(diags);
 
