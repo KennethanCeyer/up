@@ -34,6 +34,8 @@ type TypeRef struct {
 	FuncReturn *TypeRef   // non-nil when IsFunc is true
 	TupleElems []*TypeRef // non-nil when IsTuple is true, e.g. (int, bool)
 	IsList     bool
+	IsArray    bool
+	ArrayLen   int64      // fixed length constraint N for array[T|N]
 	IsFunc     bool
 	IsTuple    bool
 	Optional   bool
@@ -78,8 +80,10 @@ func (t *TypeRef) String() string {
 			es = append(es, e.String())
 		}
 		base = "(" + strings.Join(es, ", ") + ")"
+	} else if t.IsArray {
+		base = fmt.Sprintf("array[%s|%d]", t.Elem.String(), t.ArrayLen)
 	} else if t.IsList {
-		base = "[" + t.Elem.String() + "]"
+		base = "list<" + t.Elem.String() + ">"
 	} else if len(t.TypeArgs) > 0 {
 		var args []string
 		for _, a := range t.TypeArgs {
@@ -227,6 +231,8 @@ type FuncDecl struct {
 	IsVirtual    bool   // true for `virtual func name(...) -> T`
 	IsGetter     bool   // true for `get prop() -> T`
 	IsSetter     bool   // true for `set prop(v: T)`
+	IsTest       bool   // true for `test "name" { ... }`
+	TestName     string // human-readable test description for `test "..."`
 	PropName     string // original property name for getter/setter
 	Params       []*Param
 	ReturnType   *TypeRef // nil when omitted for return type inference

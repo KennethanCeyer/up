@@ -12,6 +12,10 @@ print(pi.to_float(2))         # "3.14"
 print((7).to_float(1))        # "7.0"
 print("2.718".to_float(2))    # "2.72"
 print(pi.to_int(), (42).to_str())
+
+bs = "hello".to_bytes()       # Bytes (len 5)
+b2 = "up!".to<bytes>()        # generic .to<T>() chain
+print(bs.to<str>(), "42".to<int>(), pi.to<str>(2))
 ```
 
 For inline error recovery on any expression, attach `.when_error<ErrorType>(err => fallback)` instead of wrapping a single call in a `try` block.

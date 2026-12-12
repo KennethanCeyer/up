@@ -144,6 +144,16 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 			es[i] = c.resolveTypeRef(te)
 		}
 		base = TupleOf(es)
+	} else if ref.IsArray {
+		elem := c.resolveTypeRef(ref.Elem)
+		if elem == nil || elem.Kind == KindInvalid {
+			return TypeInvalid
+		}
+		if elem.Kind == KindNil {
+			c.errorf(ref.Pos, "array element type cannot be nil")
+			return TypeInvalid
+		}
+		base = ArrayOf(elem, ref.ArrayLen)
 	} else if ref.IsList {
 		elem := c.resolveTypeRef(ref.Elem)
 		if elem == nil || elem.Kind == KindInvalid {
@@ -170,6 +180,19 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 			base = TypeByte
 		case "str":
 			base = TypeString
+		case "bytes":
+			base = ClassOf("Bytes")
+		case "list":
+			if len(ref.TypeArgs) == 1 {
+				et := c.resolveTypeRef(ref.TypeArgs[0])
+				if et == nil || et.Kind == KindInvalid {
+					return TypeInvalid
+				}
+				base = ListOf(et)
+			} else {
+				c.errorf(ref.Pos, "list expects 1 type argument (list<T>), got %d", len(ref.TypeArgs))
+				return TypeInvalid
+			}
 		case "Pick", "Omit":
 			base = c.resolvePickOmitTypeRef(ref, "")
 		case "Frozen":
@@ -2157,6 +2180,20 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 			return c.checkMapMethod(call, objType, fa.Field, argTypes)
 		}
 
+		// 0.9 Universal conversion chaining: `x.to<TargetType>([args...])`
+		if fa.Field == "to" && len(call.TypeArgs) == 1 {
+			dst := c.resolveTypeRef(call.TypeArgs[0])
+			if dst == nil || dst.Kind == KindInvalid {
+				return TypeInvalid
+			}
+			src := objType.UnwrapFreeze()
+			if c.validateConvertTo(call.Pos, src, dst, argTypes) {
+				c.setCallTarget(call, &CallTarget{Kind: CallConvertTo, TargetType: dst})
+				return dst
+			}
+			return TypeInvalid
+		}
+
 		// 1. Built-in systems class instance method (Simd, Atomic, Lock, File, IoRing, Tcp*, Http*, FlowGroup, ...)
 		if ifaceName := objType.BaseInterfaceName(); ifaceName != "" {
 			if ret, handled := c.checkInterfaceMethodCall(call, ifaceName, fa.Field, argTypes); handled {
@@ -2275,10 +2312,33 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 			return TypeInvalid
 		}
 
-		// 1.6 Built-in list methods: push(v), pop()
+		// 1.6 Built-in list & fixed-array methods: push(v), pop(), to_list(), to_array(N)
 		if elemType := objType.BaseListElem(); elemType != nil {
 			switch fa.Field {
+			case "to_list":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.to_list() takes no arguments", objType)
+				}
+				dst := ListOf(elemType)
+				c.setCallTarget(call, &CallTarget{Kind: CallConvertTo, TargetType: dst})
+				return dst
+			case "to_array":
+				if len(call.Args) != 1 {
+					c.errorf(call.Pos, "%s.to_array(N) expects 1 constant positive integer length argument", objType)
+					return TypeInvalid
+				}
+				lit, isLit := call.Args[0].(*ast.IntLit)
+				if !isLit || lit.Value <= 0 {
+					c.errorf(call.Args[0].NodePos(), "%s.to_array(N) length must be a positive integer literal", objType)
+					return TypeInvalid
+				}
+				dst := ArrayOf(elemType, lit.Value)
+				c.setCallTarget(call, &CallTarget{Kind: CallConvertTo, TargetType: dst})
+				return dst
 			case "push":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
 				c.checkNotFrozenTarget(fa.Object, call.Pos, "push()")
 				if len(argTypes) != 1 || !IsAssignable(elemType, argTypes[0]) {
 					c.errorf(call.Pos, "%s.push() expects 1 argument of type %s", objType, elemType)
@@ -2286,6 +2346,9 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "push", ListElem: elemType})
 				return TypeNil
 			case "pop":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
 				c.checkNotFrozenTarget(fa.Object, call.Pos, "pop()")
 				if len(argTypes) != 0 {
 					c.errorf(call.Pos, "%s.pop() takes no arguments", objType)
@@ -2803,7 +2866,28 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 			}
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "array", ListElem: elem})
+		if name == "array" {
+			return ArrayOf(elem, int64(len(argTypes))), true
+		}
 		return ListOf(elem), true
+
+	case "assert_eq", "assert_ne":
+		if len(argTypes) < 2 || len(argTypes) > 3 {
+			c.errorf(call.Pos, "%s(actual, expected [, message]) expects 2 or 3 arguments, got %d", name, len(argTypes))
+			return TypeNil, true
+		}
+		if len(argTypes) == 3 && argTypes[2].Kind != KindString && argTypes[2].Kind != KindInvalid {
+			c.errorf(call.Args[2].NodePos(), "%s() message must be str, got %s", name, argTypes[2])
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: name})
+		return TypeNil, true
+
+	case "assert_no_leak":
+		if len(argTypes) != 0 {
+			c.errorf(call.Pos, "assert_no_leak() takes no arguments")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "assert_no_leak"})
+		return TypeNil, true
 
 	case "list_fill":
 		if len(argTypes) != 2 {
@@ -2954,4 +3038,66 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 	}
 	return nil, false
+}
+
+func (c *Checker) validateConvertTo(pos token.Pos, src, dst *Type, argTypes []*Type) bool {
+	if src == nil || dst == nil || src.Kind == KindInvalid || dst.Kind == KindInvalid {
+		return true
+	}
+	if src.Equal(dst) && len(argTypes) == 0 {
+		return true
+	}
+	// str -> Bytes (`"abc".to<bytes>()`, `"abc".to<Bytes>()`)
+	if src.Kind == KindString && dst.BaseClassName() == "Bytes" {
+		if len(argTypes) != 0 {
+			c.errorf(pos, "str.to<Bytes>() takes no arguments")
+			return false
+		}
+		return true
+	}
+	// Bytes -> str (`bs.to<str>()`)
+	if src.BaseClassName() == "Bytes" && dst.Kind == KindString {
+		if len(argTypes) != 0 {
+			c.errorf(pos, "Bytes.to<str>() takes no arguments")
+			return false
+		}
+		return true
+	}
+	// str -> numeric
+	if src.Kind == KindString && dst.IsNumeric() {
+		if len(argTypes) != 0 {
+			c.errorf(pos, "str.to<%s>() takes no arguments", dst)
+			return false
+		}
+		return true
+	}
+	// numeric / bool -> numeric / bool
+	if (src.IsNumeric() || src.Kind == KindBool) && (dst.IsNumeric() || dst.Kind == KindBool) {
+		if len(argTypes) != 0 {
+			c.errorf(pos, "%s.to<%s>() takes no arguments", src, dst)
+			return false
+		}
+		return true
+	}
+	// numeric / bool / str -> str (optional integer precision arg for numeric)
+	if (src.IsNumeric() || src.Kind == KindBool || src.Kind == KindString) && dst.Kind == KindString {
+		if len(argTypes) == 0 {
+			return true
+		}
+		if len(argTypes) == 1 && (src.IsNumeric() || src.Kind == KindString) && argTypes[0].IsInteger() {
+			return true
+		}
+		c.errorf(pos, "%s.to<str>() expects 0 arguments or 1 integer precision argument", src)
+		return false
+	}
+	// list<T> / array[T|M] <-> array[T|N] / list<T>
+	if src.Kind == KindList && dst.Kind == KindList && src.Elem.Equal(dst.Elem) {
+		if len(argTypes) != 0 {
+			c.errorf(pos, "%s.to<%s>() takes no arguments", src, dst)
+			return false
+		}
+		return true
+	}
+	c.errorf(pos, "cannot convert %s to %s via .to<%s>()", src, dst, dst)
+	return false
 }

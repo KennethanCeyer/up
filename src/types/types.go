@@ -43,6 +43,7 @@ type Type struct {
 	Key      *Type   // non-nil for KindMap
 	Params   []*Type // non-nil for KindFunc, KindTuple, KindUnion
 	Elem     *Type   // non-nil for KindOptional, KindList, KindMap (value), KindFunc (return), KindFlow, KindSide
+	ArrayLen int64   // > 0 for fixed-length constrained array[T|N]
 }
 
 var (
@@ -81,7 +82,19 @@ func ListOf(elem *Type) *Type {
 	if elem == nil {
 		return TypeInvalid
 	}
-	return &Type{Kind: KindList, Name: "[" + elem.String() + "]", Elem: elem}
+	return &Type{Kind: KindList, Name: "list<" + elem.String() + ">", Elem: elem}
+}
+
+func ArrayOf(elem *Type, length int64) *Type {
+	if elem == nil {
+		return TypeInvalid
+	}
+	return &Type{Kind: KindList, Name: fmt.Sprintf("array[%s|%d]", elem.String(), length), Elem: elem, ArrayLen: length}
+}
+
+func (t *Type) IsFixedArray() bool {
+	t = t.UnwrapFreeze()
+	return t != nil && t.Kind == KindList && t.ArrayLen > 0
 }
 
 func SetOf(elem *Type) *Type {
@@ -318,6 +331,9 @@ func (t *Type) Equal(other *Type) bool {
 	case KindClass, KindInterface:
 		return t.Name == other.Name
 	case KindOptional, KindList, KindSet, KindFlow, KindSide, KindFreeze, KindLazy, KindStream:
+		if t.Kind == KindList && t.ArrayLen != other.ArrayLen {
+			return false
+		}
 		return t.Elem.Equal(other.Elem)
 	case KindMap:
 		return t.Key.Equal(other.Key) && t.Elem.Equal(other.Elem)
@@ -493,6 +509,9 @@ func IsAssignable(target, value *Type) bool {
 		}
 		return false
 	}
+	if target.Kind == KindList && value.Kind == KindList {
+		return target.Elem.Equal(value.Elem)
+	}
 	return false
 }
 
@@ -627,6 +646,7 @@ const (
 	CallStreamStage
 	CallStreamSub
 	CallPrimMethod
+	CallConvertTo
 )
 
 type CallTarget struct {
@@ -637,6 +657,7 @@ type CallTarget struct {
 	Interface       *InterfaceInfo
 	InterfaceMethod *InterfaceMethodInfo
 	ListElem      *Type
+	TargetType    *Type
 	MapKey        *Type
 	MapVal        *Type
 	Lambda        *LambdaCheckInfo

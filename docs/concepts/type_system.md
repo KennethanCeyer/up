@@ -13,6 +13,24 @@ The canonical text type is `str`. Standard numeric types are 64-bit `int` and `f
 
 Numeric literals support `_` separators (`1_000_000`) and `0b`, `0o`, `0x` bases.
 
+## Collections and Fixed-Length Arrays
+
+`up` separates growable lists (`list<T>`, also accepted via shorthand `[T]`) from length-constrained fixed arrays (`array[T|N]`):
+
+- `list<T>` grows and shrinks dynamically with `.push()` and `.pop()`.
+- `array[T|N]` enforces exact length `N` at compile time and rejects `.push()` or `.pop()`.
+- Assigning or converting a `list<T>` into `array[T|N]` (via `arr: array[int|3] = xs`, `xs.to<array[int|3]>()`, or `xs.to_array(3)`) automatically cuts extra elements when longer than `N` and zero-pads missing elements when shorter than `N`.
+- Converting back with `arr.to<list<int>>()` or `arr.to_list()` produces a growable list copy.
+
+```up
+xs: list<int> = [10, 20, 30, 40, 50]
+cut: array[int|3] = xs              # [10, 20, 30]
+pad: array[int|5] = [7, 8]          # [7, 8, 0, 0, 0]
+grown = cut.to<list<int>>()
+```
+
+See [examples/collections/array_constraints.up](../../examples/collections/array_constraints.up).
+
 ## Classes, Inheritance, `abstract`, `virtual`, and `interface`
 
 Classes support single inheritance, `pub` / `priv` / `prot` visibility, `get` / `set` properties, and constructor or method overloading.

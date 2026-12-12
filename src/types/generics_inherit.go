@@ -418,7 +418,11 @@ func (c *Checker) resolvePartialType(annotated, inferred *Type) *Type {
 		return inferred
 	case KindList:
 		if elem := inferred.BaseListElem(); elem != nil {
-			return ListOf(c.resolvePartialType(annotated.Elem, elem))
+			re := c.resolvePartialType(annotated.Elem, elem)
+			if annotated.ArrayLen > 0 {
+				return ArrayOf(re, annotated.ArrayLen)
+			}
+			return ListOf(re)
 		}
 	case KindMap:
 		if ik, iv := inferred.BaseMapTypes(); ik != nil && iv != nil {

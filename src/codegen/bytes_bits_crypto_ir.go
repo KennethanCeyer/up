@@ -26,7 +26,7 @@ define internal void @up_assert_fail(ptr %msg, i32 %line, i32 %col) noreturn {
 entry:
   %is_null = icmp eq ptr %msg, null
   %use = select i1 %is_null, ptr @.ext_assert_def, ptr %msg
-  call void @up_fail(ptr %use, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr %use, i32 %line, i32 %col)
   unreachable
 }
 

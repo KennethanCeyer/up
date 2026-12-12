@@ -305,3 +305,50 @@ func main() {
 		t.Fatalf("expected non-empty output from richmod")
 	}
 }
+
+func TestOverwriteNonEmptyStrListNoCrashAndNoLeak(t *testing.T) {
+	// Regression test for up_destroy_slot running visit before deinit frees list data.
+	src := `
+class Holder {
+    items: list<str>
+    func init() {
+        this.items = list<str>()
+    }
+    func pop_one(xs: list<str>) -> list<str> {
+        res = list<str>()
+        for i in range(len(xs) - 1) {
+            res.push(xs[i])
+        }
+        return res
+    }
+    func cycle() {
+        this.items.push("alpha")
+        this.items.push("beta")
+        this.items = this.pop_one(this.items)
+        this.items = this.pop_one(this.items)
+    }
+}
+
+func main() {
+    {
+        h = Holder()
+        for i in range(25) {
+            h.cycle()
+        }
+        print(len(h.items))
+    }
+    print("live:", mem_live())
+}
+`
+	res, err := compiler.RunSource(src, "0")
+	if err != nil {
+		t.Fatalf("compile/run failed: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("expected exit 0, got %d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	if !strings.Contains(res.Stdout, "live: 0") {
+		t.Fatalf("expected zero live objects after scope exit, got:\n%s", res.Stdout)
+	}
+}
+

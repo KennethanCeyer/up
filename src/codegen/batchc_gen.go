@@ -224,6 +224,20 @@ func (g *LLVMGenerator) emitCoerceToTarget(val string, from, to *types.Type) str
 	if from == nil || to == nil || from.Equal(to) {
 		return val
 	}
+	// Automatic cutting & zero-padding coercion between list<T> and fixed-size array[T|N]
+	if to.Kind == types.KindList && from.Kind == types.KindList && from.ArrayLen != to.ArrayLen {
+		elem := to.Elem
+		esz := llvmElemSize(elem)
+		ek := llvmElemKind(elem)
+		targetLen := int64(-1)
+		if to.ArrayLen > 0 {
+			targetLen = to.ArrayLen
+		}
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_list_fit_array(i64 %s, i64 %d, i64 %d, i8 %d, i32 0, i32 0)",
+			res, val, targetLen, esz, ek)
+		return res
+	}
 	if to.Kind == types.KindUnion {
 		if from.Kind != types.KindUnion {
 			idx := to.UnionMemberIndex(from)

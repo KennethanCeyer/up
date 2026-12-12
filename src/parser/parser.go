@@ -66,10 +66,25 @@ func (p *Parser) skipSemicolons() {
 
 func (p *Parser) parseProgram() *ast.Program {
 	prog := &ast.Program{}
+	testCount := 0
 	for p.cur().Type != token.EOF {
 		p.skipSemicolons()
 		if p.cur().Type == token.EOF {
 			break
+		}
+		if p.cur().Type == token.IDENT && p.cur().Value == "test" && p.peek(1).Type == token.STRING {
+			testTok := p.advance()
+			nameTok := p.advance()
+			body := p.parseBlockOrArrow(false)
+			prog.Functions = append(prog.Functions, &ast.FuncDecl{
+				Name:     fmt.Sprintf("__up_test_%d", testCount),
+				IsTest:   true,
+				TestName: nameTok.Value,
+				Body:     body,
+				Pos:      testTok.Pos,
+			})
+			testCount++
+			continue
 		}
 		switch p.cur().Type {
 		case token.IMPORT:
@@ -290,6 +305,29 @@ func (p *Parser) parsePrimaryTypeRef() *ast.TypeRef {
 		return nil
 	}
 	p.advance()
+	// Constrained fixed-length array type: `array[int|3]`
+	if tok.Value == "array" && p.cur().Type == token.LBRACKET {
+		p.advance() // consume '['
+		elem := p.parseIntersectTypeRef()
+		p.expect(token.BIT_OR)
+		lenTok, ok := p.expect(token.INT)
+		var arrLen int64
+		if ok {
+			v, err := strconv.ParseInt(lenTok.Value, 0, 64)
+			if err != nil || v <= 0 {
+				p.errorf(lenTok.Pos, "array length constraint must be a positive integer, got %q", lenTok.Value)
+			} else {
+				arrLen = v
+			}
+		}
+		p.expect(token.RBRACKET)
+		opt := false
+		if p.cur().Type == token.QUESTION {
+			p.advance()
+			opt = true
+		}
+		return &ast.TypeRef{IsArray: true, Elem: elem, ArrayLen: arrLen, Optional: opt, Pos: tok.Pos}
+	}
 	var typeArgs []*ast.TypeRef
 	if p.cur().Type == token.LT {
 		p.advance()

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/KennethanCeyer/up/src/codegen"
@@ -21,6 +22,7 @@ func printUsage() {
 	fmt.Println("  up run [-O0|-O2|-O3] <file.up>                          Compile (LLVM) and run")
 	fmt.Println("  up build [-O0|-O2|-O3] [-o out] [--target t] <file.up>  Build native binary")
 	fmt.Println("  up check <file.up>                                      Type-check and show inferred types")
+	fmt.Println("  up test [paths...] [-f filter] [-j N] [--no-cache]      Run up test suites in parallel")
 	fmt.Println("  up emit-llvm <file.up>                                  Print generated LLVM 18 IR")
 	fmt.Println("  up pkg <init|add|remove|list|install>                   Package manager (alias: upkg)")
 	fmt.Println("  up lsp                                                  Start Language Server Protocol (stdio)")
@@ -45,7 +47,7 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 
-	if cmd != "run" && cmd != "build" && cmd != "check" && cmd != "emit-llvm" && cmd != "lsp" && cmd != "pkg" && cmd != "repl" && cmd != "-h" && cmd != "--help" {
+	if cmd != "run" && cmd != "build" && cmd != "check" && cmd != "test" && cmd != "emit-llvm" && cmd != "lsp" && cmd != "pkg" && cmd != "repl" && cmd != "-h" && cmd != "--help" {
 		args = os.Args[1:]
 		cmd = "run"
 	}
@@ -169,6 +171,50 @@ func main() {
 		fmt.Println("type check passed")
 		for _, sym := range checkRes.InferredSymbols {
 			fmt.Printf("  %-6s %-24s : %-24s (%s)\n", sym.Kind, sym.Name, sym.Type, sym.Pos)
+		}
+
+	case "test":
+		opts := compiler.TestOptions{OptLevel: "0"}
+		var targets []string
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case (a == "-f" || a == "--filter") && i+1 < len(args):
+				i++
+				opts.Filter = args[i]
+			case (a == "-j" || a == "--workers") && i+1 < len(args):
+				i++
+				if n, err := strconv.Atoi(args[i]); err == nil && n > 0 {
+					opts.Workers = n
+				}
+			case a == "--no-cache":
+				opts.NoCache = true
+			case strings.HasPrefix(a, "-O") && len(a) == 3:
+				opts.OptLevel = a[2:]
+			default:
+				targets = append(targets, a)
+			}
+		}
+		suite, err := compiler.RunTestSuite(targets, opts)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		for _, tc := range suite.Cases {
+			rel, _ := filepath.Rel(".", tc.File)
+			if rel == "" {
+				rel = tc.File
+			}
+			if tc.Passed {
+				fmt.Printf("PASS  %-34s  %4dms  (%s)\n", tc.Name, tc.DurationMs, rel)
+			} else {
+				fmt.Printf("FAIL  %-34s  %4dms  (%s): %s\n", tc.Name, tc.DurationMs, rel, tc.Error)
+			}
+		}
+		fmt.Printf("\nup test: %d passed, %d failed (cache hits: %d, total: %dms)\n",
+			suite.Passed, suite.Failed, suite.CacheHits, suite.TotalMs)
+		if suite.Failed > 0 {
+			os.Exit(1)
 		}
 
 	case "lsp":

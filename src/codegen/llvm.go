@@ -3357,6 +3357,82 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 		}
 		return "0"
 
+	case types.CallConvertTo:
+		fa := call.Callee.(*ast.FieldAccessExpr)
+		srcType := g.exprType(fa.Object).UnwrapFreeze()
+		dstType := target.TargetType.UnwrapFreeze()
+		recvVal := g.emitExpr(fa.Object)
+		if srcType.Equal(dstType) && len(call.Args) == 0 {
+			return recvVal
+		}
+		// str -> Bytes
+		if srcType.Kind == types.KindString && dstType.BaseClassName() == "Bytes" {
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_bytes_from_str(ptr %s)", res, recvVal)
+			return res
+		}
+		// Bytes -> str
+		if srcType.BaseClassName() == "Bytes" && dstType.Kind == types.KindString {
+			res := g.nextTmp()
+			g.emit("%s = call ptr @up_bytes_to_str(i64 %s)", res, recvVal)
+			return res
+		}
+		// str -> numeric
+		if srcType.Kind == types.KindString && dstType.IsNumeric() {
+			if dstType.Kind == types.KindFloat {
+				f64 := g.nextTmp()
+				g.emit("%s = call double @up_str_to_float(ptr %s)", f64, recvVal)
+				return g.emitNumericCast(f64, types.TypeFloat, dstType)
+			}
+			i64 := g.nextTmp()
+			g.emit("%s = call i64 @up_str_to_int(ptr %s)", i64, recvVal)
+			return g.emitNumericCast(i64, types.TypeInt, dstType)
+		}
+		// numeric / bool / str -> str
+		if dstType.Kind == types.KindString {
+			if len(call.Args) == 1 {
+				var fVal string
+				if srcType.Kind == types.KindString {
+					fVal = g.nextTmp()
+					g.emit("%s = call double @up_str_to_float(ptr %s)", fVal, recvVal)
+				} else {
+					fVal = g.emitNumericCast(recvVal, srcType, types.TypeFloat)
+				}
+				pVal := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+				res := g.nextTmp()
+				g.emit("%s = call ptr @up_format_float(double %s, i64 %s)", res, fVal, pVal)
+				return res
+			}
+			return g.emitStrSingleVal(recvVal, srcType)
+		}
+		// numeric / bool -> bool
+		if dstType.Kind == types.KindBool {
+			res := g.nextTmp()
+			if srcType.Kind == types.KindFloat {
+				g.emit("%s = fcmp one %s %s, 0.0", res, llvmType(srcType), recvVal)
+			} else {
+				g.emit("%s = icmp ne %s %s, 0", res, llvmType(srcType), recvVal)
+			}
+			return res
+		}
+		// numeric / bool -> numeric
+		if (srcType.IsNumeric() || srcType.Kind == types.KindBool) && dstType.IsNumeric() {
+			return g.emitNumericCast(recvVal, srcType, dstType)
+		}
+		// list<T> / array[T|M] <-> array[T|N] / list<T> (cut/pad or clone)
+		if srcType.Kind == types.KindList && dstType.Kind == types.KindList {
+			elem := dstType.Elem
+			targetLen := int64(-1)
+			if dstType.ArrayLen > 0 {
+				targetLen = dstType.ArrayLen
+			}
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_fit_array(i64 %s, i64 %d, i64 %d, i8 %d, i32 %d, i32 %d)",
+				res, recvVal, targetLen, llvmElemSize(elem), llvmElemKind(elem), call.Pos.Line, call.Pos.Col)
+			return res
+		}
+		return recvVal
+
 	case types.CallFlowGroupAdd:
 		fa := call.Callee.(*ast.FieldAccessExpr)
 		grpHandle := g.emitExpr(fa.Object)
@@ -3971,6 +4047,67 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 			g.emit("%s = call i64 @up_list_len(i64 %s, i32 %d, i32 %d)", res, val, call.Pos.Line, call.Pos.Col)
 		}
 		return res
+
+	case "assert_eq", "assert_ne":
+		lt := g.exprType(call.Args[0]).UnwrapFreeze()
+		rt := g.exprType(call.Args[1]).UnwrapFreeze()
+		lv := g.emitExpr(call.Args[0])
+		rv := g.emitExpr(call.Args[1])
+		eqReg := g.nextTmp()
+		if lt.Kind == types.KindString && rt.Kind == types.KindString {
+			cmp := g.nextTmp()
+			g.emit("%s = call i32 @strcmp(ptr %s, ptr %s)", cmp, lv, rv)
+			if target.BuiltinName == "assert_eq" {
+				g.emit("%s = icmp eq i32 %s, 0", eqReg, cmp)
+			} else {
+				g.emit("%s = icmp ne i32 %s, 0", eqReg, cmp)
+			}
+		} else if lt.Kind == types.KindFloat || rt.Kind == types.KindFloat {
+			lf := g.emitNumericCast(lv, lt, types.TypeFloat)
+			rf := g.emitNumericCast(rv, rt, types.TypeFloat)
+			if target.BuiltinName == "assert_eq" {
+				g.emit("%s = fcmp oeq double %s, %s", eqReg, lf, rf)
+			} else {
+				g.emit("%s = fcmp one double %s, %s", eqReg, lf, rf)
+			}
+		} else {
+			li := g.emitNumericCast(lv, lt, types.TypeInt)
+			ri := g.emitNumericCast(rv, rt, types.TypeInt)
+			if target.BuiltinName == "assert_eq" {
+				g.emit("%s = icmp eq i64 %s, %s", eqReg, li, ri)
+			} else {
+				g.emit("%s = icmp ne i64 %s, %s", eqReg, li, ri)
+			}
+		}
+		okLbl := g.nextLabel("aeq_ok")
+		failLbl := g.nextLabel("aeq_fail")
+		g.emitCondBr(eqReg, okLbl, failLbl)
+		g.emitLabel(failLbl)
+		msgReg := g.internString(target.BuiltinName + " failed")
+		if len(call.Args) == 3 {
+			msgReg = g.emitExpr(call.Args[2])
+		}
+		g.emit("call void @up_assert_fail(ptr %s, i32 %d, i32 %d)", msgReg, call.Pos.Line, call.Pos.Col)
+		g.emit("unreachable")
+		g.terminated = true
+		g.emitLabel(okLbl)
+		return "0"
+
+	case "assert_no_leak":
+		live := g.nextTmp()
+		g.emit("%s = call i64 @up_mem_live()", live)
+		isZero := g.nextTmp()
+		g.emit("%s = icmp eq i64 %s, 0", isZero, live)
+		okLbl := g.nextLabel("noleak_ok")
+		failLbl := g.nextLabel("noleak_fail")
+		g.emitCondBr(isZero, okLbl, failLbl)
+		g.emitLabel(failLbl)
+		msgReg := g.internString("memory leak detected (mem_live() != 0)")
+		g.emit("call void @up_assert_fail(ptr %s, i32 %d, i32 %d)", msgReg, call.Pos.Line, call.Pos.Col)
+		g.emit("unreachable")
+		g.terminated = true
+		g.emitLabel(okLbl)
+		return "0"
 
 	case "sqrt":
 		val := g.emitExpr(call.Args[0])

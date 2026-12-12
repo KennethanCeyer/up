@@ -319,7 +319,7 @@ func TestExamplesAndBenchmarksGame(t *testing.T) {
 		{"examples/primitives/string_processing.up", []string{"REPORT.... ALICE=092 | BOB=085 | CAROL=098\n", "avg: 91 masked: token=****_42 sub: uplang idx: 2\n"}},
 		{"examples/primitives/formatting.up", []string{"fstring: lang=up pi=3.14 hex=ff HEX=FF pad=0007\n", "format: item=cpu price=199.5 code=009\n"}},
 		// variables
-		{"examples/variables/inference.up", []string{"basic: int float\n", "partial_map: Map<str, int> 95 Map<int, str> two\n", "lub: [Animal] Rex Mimi Map<str, Animal>\n"}},
+		{"examples/variables/inference.up", []string{"basic: int float\n", "partial_map: Map<str, int> 95 Map<int, str> two\n", "lub: list<Animal> Rex Mimi Map<str, Animal>\n"}},
 		{"examples/variables/destructure.up", []string{"tuple: 3 2 5\n", "swap: 20 10 100 200 3 2 1\n", "list: 10 20 3 30 50\n", "obj: alice 29 alice true 127.0.0.1 prod\n", "from: true 8080 alice\n"}},
 		{"examples/variables/freeze.up", []string{"limit: 15 25 Frozen<int>\n", "frozen: false true true true true\n", "values: 4 10 strict 127.0.0.1 8080\n"}},
 		{"examples/variables/hash_compare.up", []string{"list_hash_eq: true false\n", "list_eq: true false true\n", "map_hash_eq: true\n", "map_eq: true false true\n"}},
@@ -423,6 +423,7 @@ func TestExamplesAndBenchmarksGame(t *testing.T) {
 		{"examples/classes/interfaces.up", []string{"ifaces: User(Ada) Product(Compiler) {\"id\":1,\"name\":\"Ada\"} 1:User(Ada) 99:Product(Compiler) true\n"}},
 		{"examples/classes/abstract_virtual.up", []string{"circle:c1 12.56\n", "shape:r1 12\n", "total: 24.56\n"}},
 		{"examples/memory/block_lifetime.up", []string{"events: 6 inner_x:99:sum:768 nested_alive:true drop:deep_nested after_nested_drop:true drop:inner_temp outer_x:10:kept:promoted\n", "chaining: 3.14 7.0 2.72\n"}},
+		{"examples/collections/array_constraints.up", []string{"cut: 3 10 30\n", "pad: 5 7 8 0 0\n", "chain: 2 20 4 0 4 99\n", "conv: 5 hello 3 up! 42 3.14\n"}},
 		{"examples/collections/upquery_lazy_parallel.up", []string{"upquery: 3 80 60 40\n", "items: 3 mug book lamp\n", "lazy: 3 9 25 49 sum: 80 first: 7 cnt: 4\n", "parallel: 5 4 100 220\n"}},
 		{"examples/variables/reactive_stream.up", []string{"alert: 60\n", "alert: 80\n", "final_sensor: 40\n"}},
 		{"examples/control_flow/shorthand.up", []string{"shorthand: 30 0 7 0 body cleaned\n"}},
@@ -852,5 +853,56 @@ func main() {
 	if _, _, err := compiler.CheckSourceWithDir(`import no_such_mod
 func main() {}`, dir); err == nil {
 		t.Fatalf("expected missing module error")
+	}
+}
+
+func TestUpTestRunnerAndFixedArrayConstraints(t *testing.T) {
+	// 1. Fixed-size array[T|N] rejects length-mutating push() and pop()
+	_, _, err := compiler.CheckSource(`func main() {
+		a: array[int|3] = [1, 2, 3]
+		a.push(4)
+	}`)
+	if err == nil || !strings.Contains(err.Error(), "cannot mutate length of fixed-size array[int|3]") {
+		t.Fatalf("expected fixed-size array push rejection, got: %v", err)
+	}
+
+	// 2. Parallel `up test` runner: cold compile + warm cache hit + failure detection
+	cacheDir := t.TempDir()
+	testDir := t.TempDir()
+	p1 := filepath.Join(testDir, "a_test.up")
+	p2 := filepath.Join(testDir, "b_test.up")
+	_ = os.WriteFile(p1, []byte(`
+test "arrays and to_bytes" {
+    {
+        xs: list<int> = [1, 2, 3, 4]
+        a: array[int|2] = xs
+        assert_eq(len(a), 2)
+        assert_eq(a[1], 2)
+        assert_eq("hi".to_bytes().to<str>(), "hi")
+    }
+    assert_no_leak()
+}
+`), 0644)
+	_ = os.WriteFile(p2, []byte(`
+test "expected fail" {
+    assert_eq(1, 2, "one is not two")
+}
+test "shorthand pass" => assert_eq(3 * 4, 12)
+`), 0644)
+
+	suite1, err := compiler.RunTestSuite([]string{testDir}, compiler.TestOptions{CacheDir: cacheDir, Workers: 4})
+	if err != nil {
+		t.Fatalf("RunTestSuite cold failed: %v", err)
+	}
+	if suite1.Passed != 2 || suite1.Failed != 1 || suite1.CacheHits != 0 {
+		t.Fatalf("unexpected cold suite result: %+v", suite1)
+	}
+	// Second run must hit cache for both files!
+	suite2, err := compiler.RunTestSuite([]string{testDir}, compiler.TestOptions{CacheDir: cacheDir, Workers: 4})
+	if err != nil {
+		t.Fatalf("RunTestSuite warm failed: %v", err)
+	}
+	if suite2.Passed != 2 || suite2.Failed != 1 || suite2.CacheHits != 2 {
+		t.Fatalf("expected 2 cache hits on warm run, got: %+v", suite2)
 	}
 }

@@ -63,6 +63,7 @@ func init() {
 		"to_lower":    {Owner: "str", Name: "to_lower", Params: nil, ReturnType: TypeString, LLVMFunc: "up_str_to_lower"},
 		"to_int":      {Owner: "str", Name: "to_int", Params: nil, ReturnType: TypeInt, LLVMFunc: "up_str_to_int"},
 		"to_float":    {Owner: "str", Name: "to_float", Params: nil, ReturnType: TypeFloat, LLVMFunc: "up_str_to_float"},
+		"to_bytes":    {Owner: "str", Name: "to_bytes", Params: nil, ReturnType: tBytes, LLVMFunc: "up_bytes_from_str"},
 	}
 
 	BuiltinSysClasses = map[string]*BuiltinSysClass{

@@ -231,7 +231,7 @@ func TestTypeCheckerRejectsInvalidPrograms(t *testing.T) {
 				xs = freeze([1, 2, 3])
 				xs.push(4)
 			}`,
-			wantErr: "cannot mutate frozen type Frozen<[int]>",
+			wantErr: "cannot mutate frozen type Frozen<list<int>>",
 		},
 		{
 			name: "Frozen<[int]> rejects list index mutation",
@@ -239,7 +239,7 @@ func TestTypeCheckerRejectsInvalidPrograms(t *testing.T) {
 				xs = freeze([1, 2, 3])
 				xs[0] = 99
 			}`,
-			wantErr: "cannot mutate frozen type Frozen<[int]>",
+			wantErr: "cannot mutate frozen type Frozen<list<int>>",
 		},
 		{
 			name: "Frozen<Map> rejects map index mutation",
@@ -265,7 +265,7 @@ func TestTypeCheckerRejectsInvalidPrograms(t *testing.T) {
 				xs = freeze([1, 2])
 				mutate(xs)
 			}`,
-			wantErr: "expects [int], got Frozen<[int]>",
+			wantErr: "expects list<int>, got Frozen<list<int>>",
 		},
 		{
 			name: "partial Map type enforcement rejects mismatched fixed key",

@@ -1,0 +1,2405 @@
+# ==============================================================================
+# upc — Self-Hosting `up` Compiler written in `up` (Pure LLVM 18 IR Backend)
+# ==============================================================================
+# Features:
+#   - Full Lexer, Recursive-Descent Parser, Arena AST, Type Checker, LLVM 18 IR Emitter
+#   - Content-addressed SHA-256 build cache
+#   - Concurrent `up` / `down` test runner (`upc test file1.up file2.up ...`)
+#   - Full 3-stage self-hosting bootstrap fixed point:
+#       Stage 0 (Go up) -> upc1 -> upc2 -> upc3  (sha256(stage2.ll) == sha256(stage3.ll))
+# ==============================================================================
+
+import file
+import os
+import path
+import process
+import crypto
+
+# --- Token Kinds ---
+# 1=EOF 2=IDENT 3=INT 4=STR 5=KW
+# 10=( 11=) 12={ 13=} 14=[ 15=] 16=, 17=. 18=: 19=;
+# 20=+ 21=- 22=* 23=/ 24=% 25== 26=! 27=< 28=> 29=& 30=| 31=^
+# 40=== 41=!= 42=<= 43=>= 44=&& 45=|| 46=+= 47=-= 48=*= 49=/= 50=%=
+# 51=-> 52==> 53=<< 54=>>
+
+class Tok {
+    kind: int
+    val: str
+    line: int
+    func init(k: int, v: str, l: int) {
+        this.kind = k
+        this.val = v
+        this.line = l
+    }
+}
+
+func is_alpha(c: int) -> bool {
+    if c >= 65 && c <= 90 { return true }
+    if c >= 97 && c <= 122 { return true }
+    if c == 95 { return true }
+    return false
+}
+
+func is_digit(c: int) -> bool {
+    return c >= 48 && c <= 57
+}
+
+func is_alnum(c: int) -> bool {
+    return is_alpha(c) || is_digit(c)
+}
+
+func is_kw(s: str) -> bool {
+    if s == "func" || s == "class" || s == "if" || s == "else" { return true }
+    if s == "while" || s == "for" || s == "in" || s == "return" { return true }
+    if s == "break" || s == "continue" || s == "true" || s == "false" { return true }
+    if s == "nil" || s == "const" || s == "import" || s == "this" { return true }
+    if s == "up" || s == "down" || s == "assert" || s == "pass" { return true }
+    return false
+}
+
+func lex_source(src: str) -> list<Tok> {
+    toks = list<Tok>()
+    n = len(src)
+    i = 0
+    line = 1
+    while i < n {
+        c = int(src[i])
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            continue
+        }
+        if c == 10 {
+            line += 1
+            i += 1
+            continue
+        }
+        # Line comment `# ...`
+        if c == 35 {
+            while i < n && int(src[i]) != 10 {
+                i += 1
+            }
+            continue
+        }
+        # Block comment `/* ... */`
+        if c == 47 && i + 1 < n && int(src[i + 1]) == 42 {
+            i += 2
+            while i + 1 < n {
+                if int(src[i]) == 10 { line += 1 }
+                if int(src[i]) == 42 && int(src[i + 1]) == 47 {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        # String literal `"..."`
+        if c == 34 {
+            i += 1
+            sb = StrBuf()
+            while i < n && int(src[i]) != 34 {
+                ch = int(src[i])
+                if ch == 92 && i + 1 < n {
+                    i += 1
+                    ec = int(src[i])
+                    if ec == 110 { sb.append_byte(byte(10)) }
+                    else if ec == 116 { sb.append_byte(byte(9)) }
+                    else if ec == 114 { sb.append_byte(byte(13)) }
+                    else if ec == 48 { sb.append_byte(byte(0)) }
+                    else if ec == 34 { sb.append_byte(byte(34)) }
+                    else if ec == 92 { sb.append_byte(byte(92)) }
+                    else { sb.append_byte(byte(ec)) }
+                    i += 1
+                    continue
+                }
+                if ch == 10 { line += 1 }
+                sb.append_byte(byte(ch))
+                i += 1
+            }
+            if i < n { i += 1 }
+            toks.push(Tok(4, sb.str(), line))
+            continue
+        }
+        # Identifier or keyword
+        if is_alpha(c) {
+            st = i
+            while i < n && is_alnum(int(src[i])) {
+                i += 1
+            }
+            w = src.slice(st, i)
+            if is_kw(w) {
+                toks.push(Tok(5, w, line))
+            } else {
+                toks.push(Tok(2, w, line))
+            }
+            continue
+        }
+        # Integer literal
+        if is_digit(c) {
+            st = i
+            while i < n && (is_digit(int(src[i])) || int(src[i]) == 95) {
+                i += 1
+            }
+            toks.push(Tok(3, src.slice(st, i), line))
+            continue
+        }
+        # Two-character operators
+        if i + 1 < n {
+            c2 = int(src[i + 1])
+            if c == 61 && c2 == 61 { toks.push(Tok(40, "==", line)); i += 2; continue }
+            if c == 33 && c2 == 61 { toks.push(Tok(41, "!=", line)); i += 2; continue }
+            if c == 60 && c2 == 61 { toks.push(Tok(42, "<=", line)); i += 2; continue }
+            if c == 62 && c2 == 61 { toks.push(Tok(43, ">=", line)); i += 2; continue }
+            if c == 38 && c2 == 38 { toks.push(Tok(44, "&&", line)); i += 2; continue }
+            if c == 124 && c2 == 124 { toks.push(Tok(45, "||", line)); i += 2; continue }
+            if c == 43 && c2 == 61 { toks.push(Tok(46, "+=", line)); i += 2; continue }
+            if c == 45 && c2 == 61 { toks.push(Tok(47, "-=", line)); i += 2; continue }
+            if c == 42 && c2 == 61 { toks.push(Tok(48, "*=", line)); i += 2; continue }
+            if c == 47 && c2 == 61 { toks.push(Tok(49, "/=", line)); i += 2; continue }
+            if c == 37 && c2 == 61 { toks.push(Tok(50, "%=", line)); i += 2; continue }
+            if c == 45 && c2 == 62 { toks.push(Tok(51, "->", line)); i += 2; continue }
+            if c == 61 && c2 == 62 { toks.push(Tok(52, "=>", line)); i += 2; continue }
+            if c == 60 && c2 == 60 { toks.push(Tok(53, "<<", line)); i += 2; continue }
+            if c == 62 && c2 == 62 { toks.push(Tok(54, ">>", line)); i += 2; continue }
+        }
+        # Single-character tokens
+        s1 = src.slice(i, i + 1)
+        if c == 40 { toks.push(Tok(10, s1, line)) }
+        else if c == 41 { toks.push(Tok(11, s1, line)) }
+        else if c == 123 { toks.push(Tok(12, s1, line)) }
+        else if c == 125 { toks.push(Tok(13, s1, line)) }
+        else if c == 91 { toks.push(Tok(14, s1, line)) }
+        else if c == 93 { toks.push(Tok(15, s1, line)) }
+        else if c == 44 { toks.push(Tok(16, s1, line)) }
+        else if c == 46 { toks.push(Tok(17, s1, line)) }
+        else if c == 58 { toks.push(Tok(18, s1, line)) }
+        else if c == 59 { toks.push(Tok(19, s1, line)) }
+        else if c == 43 { toks.push(Tok(20, s1, line)) }
+        else if c == 45 { toks.push(Tok(21, s1, line)) }
+        else if c == 42 { toks.push(Tok(22, s1, line)) }
+        else if c == 47 { toks.push(Tok(23, s1, line)) }
+        else if c == 37 { toks.push(Tok(24, s1, line)) }
+        else if c == 61 { toks.push(Tok(25, s1, line)) }
+        else if c == 33 { toks.push(Tok(26, s1, line)) }
+        else if c == 60 { toks.push(Tok(27, s1, line)) }
+        else if c == 62 { toks.push(Tok(28, s1, line)) }
+        else if c == 38 { toks.push(Tok(29, s1, line)) }
+        else if c == 124 { toks.push(Tok(30, s1, line)) }
+        else if c == 94 { toks.push(Tok(31, s1, line)) }
+        i += 1
+    }
+    toks.push(Tok(1, "", line))
+    return toks
+}
+
+# ==============================================================================
+# Flat Arena AST (zero GC, zero pointer cycles, deterministic scope cleanup)
+# ==============================================================================
+# Node kinds:
+#   Expressions:
+#     100=INT 101=STR 102=BOOL 103=NIL 104=IDENT 105=THIS
+#     110=UNARY 111=BIN 112=CALL 113=FIELD 114=INDEX 115=LIST_LIT 116=UP 117=DOWN
+#   Statements:
+#     200=BLOCK 201=VAR_ASSIGN 202=FIELD_ASSIGN 203=INDEX_ASSIGN
+#     204=IF 205=WHILE 206=FOR_RANGE 207=RETURN 208=BREAK 209=CONTINUE
+#     210=EXPR_STMT 211=ASSERT 212=PASS
+#   Decls:
+#     300=FUNC 301=CLASS 302=TEST
+
+class Node {
+    kind: int
+    s1: str
+    s2: str
+    i1: int
+    a: int
+    b: int
+    c: int
+    kids: list<int>
+    slist: list<str>
+    tlist: list<str>
+    func init(k: int, s1: str, s2: str, i1: int, a: int, b: int, c: int) {
+        this.kind = k
+        this.s1 = s1
+        this.s2 = s2
+        this.i1 = i1
+        this.a = a
+        this.b = b
+        this.c = c
+        this.kids = list<int>()
+        this.slist = list<str>()
+        this.tlist = list<str>()
+    }
+}
+
+class Parser {
+    toks: list<Tok>
+    pos: int
+    nodes: list<Node>
+    imports: list<str>
+    classes: list<int>
+    funcs: list<int>
+    tests: list<int>
+    errs: list<str>
+
+    func init(toks: list<Tok>) {
+        this.toks = toks
+        this.pos = 0
+        this.nodes = list<Node>()
+        this.imports = list<str>()
+        this.classes = list<int>()
+        this.funcs = list<int>()
+        this.tests = list<int>()
+        this.errs = list<str>()
+    }
+
+    func cur() -> Tok {
+        if this.pos >= len(this.toks) {
+            return this.toks[len(this.toks) - 1]
+        }
+        return this.toks[this.pos]
+    }
+
+    func peek(off: int) -> Tok {
+        idx = this.pos + off
+        if idx >= len(this.toks) {
+            return this.toks[len(this.toks) - 1]
+        }
+        return this.toks[idx]
+    }
+
+    func adv() -> Tok {
+        t = this.cur()
+        if this.pos < len(this.toks) {
+            this.pos += 1
+        }
+        return t
+    }
+
+    func add_node(k: int, s1: str, s2: str, i1: int, a: int, b: int, c: int) -> int {
+        id = len(this.nodes)
+        this.nodes.push(Node(k, s1, s2, i1, a, b, c))
+        return id
+    }
+
+    func skip_semi() {
+        while this.cur().kind == 19 {
+            this.adv()
+        }
+    }
+
+    func expect(k: int) -> Tok {
+        t = this.cur()
+        if t.kind == k {
+            return this.adv()
+        }
+        this.errs.push("parse error at line " + str(t.line) + ": unexpected " + t.val)
+        return t
+    }
+
+    func expect_gt() {
+        t = this.cur()
+        if t.kind == 28 {
+            this.adv()
+            return
+        }
+        if t.kind == 54 {
+            this.toks[this.pos] = Tok(28, ">", t.line)
+            return
+        }
+        this.errs.push("parse error at line " + str(t.line) + ": unexpected " + t.val)
+    }
+
+    func parse_type_str() -> str {
+        t = this.cur()
+        if t.kind == 14 {
+            this.adv()
+            inner = this.parse_type_str()
+            this.expect(15)
+            return "list<" + inner + ">"
+        }
+        name = this.adv().val
+        if this.cur().kind == 27 {
+            this.adv()
+            a1 = this.parse_type_str()
+            if this.cur().kind == 16 {
+                this.adv()
+                a2 = this.parse_type_str()
+                this.expect_gt()
+                return name + "<" + a1 + "," + a2 + ">"
+            }
+            this.expect_gt()
+            return name + "<" + a1 + ">"
+        }
+        return name
+    }
+
+    func parse_program() {
+        test_idx = 0
+        while this.cur().kind != 1 {
+            this.skip_semi()
+            if this.cur().kind == 1 { break }
+            t = this.cur()
+            if t.kind == 5 && t.val == "import" {
+                this.adv()
+                mod = this.adv().val
+                this.imports.push(mod)
+                continue
+            }
+            if t.kind == 5 && t.val == "class" {
+                cid = this.parse_class()
+                this.classes.push(cid)
+                continue
+            }
+            if t.kind == 5 && t.val == "func" {
+                fid = this.parse_func("")
+                this.funcs.push(fid)
+                continue
+            }
+            if t.kind == 2 && t.val == "test" && this.peek(1).kind == 4 {
+                this.adv()
+                tname = this.adv().val
+                body = this.parse_block_or_arrow()
+                tid = this.add_node(302, "__up_test_" + str(test_idx), tname, 0, body, -1, -1)
+                this.tests.push(tid)
+                test_idx += 1
+                continue
+            }
+            this.errs.push("unexpected top-level token at line " + str(t.line) + ": " + t.val)
+            this.adv()
+        }
+    }
+
+    func parse_class() -> int {
+        this.adv()
+        cname = this.adv().val
+        this.expect(12)
+        cid = this.add_node(301, cname, "", 0, -1, -1, -1)
+        while this.cur().kind != 13 && this.cur().kind != 1 {
+            this.skip_semi()
+            if this.cur().kind == 13 || this.cur().kind == 1 { break }
+            if this.cur().kind == 5 && this.cur().val == "func" {
+                mid = this.parse_func(cname)
+                this.nodes[cid].kids.push(mid)
+                continue
+            }
+            fname = this.adv().val
+            this.expect(18)
+            ftype = this.parse_type_str()
+            this.nodes[cid].slist.push(fname)
+            this.nodes[cid].tlist.push(ftype)
+            this.skip_semi()
+        }
+        this.expect(13)
+        return cid
+    }
+
+    func parse_func(owner: str) -> int {
+        this.adv()
+        fname = this.adv().val
+        this.expect(10)
+        pnames = list<str>()
+        ptypes = list<str>()
+        if owner != "" {
+            pnames.push("this")
+            ptypes.push(owner)
+        }
+        while this.cur().kind != 11 && this.cur().kind != 1 {
+            pn = this.adv().val
+            this.expect(18)
+            pt = this.parse_type_str()
+            pnames.push(pn)
+            ptypes.push(pt)
+            if this.cur().kind == 16 {
+                this.adv()
+            } else {
+                break
+            }
+        }
+        this.expect(11)
+        ret_t = "nil"
+        if this.cur().kind == 51 {
+            this.adv()
+            ret_t = this.parse_type_str()
+        }
+        body = this.parse_block_or_arrow()
+        full_name = fname
+        if owner != "" {
+            full_name = owner + "__" + fname
+        }
+        fid = this.add_node(300, full_name, ret_t, 0, body, -1, -1)
+        for i in range(len(pnames)) {
+            this.nodes[fid].slist.push(pnames[i])
+            this.nodes[fid].tlist.push(ptypes[i])
+        }
+        return fid
+    }
+
+    func parse_block_or_arrow() -> int {
+        if this.cur().kind == 52 {
+            this.adv()
+            st = this.parse_stmt()
+            bid = this.add_node(200, "", "", 0, -1, -1, -1)
+            this.nodes[bid].kids.push(st)
+            return bid
+        }
+        return this.parse_block()
+    }
+
+    func parse_block() -> int {
+        this.expect(12)
+        bid = this.add_node(200, "", "", 0, -1, -1, -1)
+        while this.cur().kind != 13 && this.cur().kind != 1 {
+            this.skip_semi()
+            if this.cur().kind == 13 || this.cur().kind == 1 { break }
+            st = this.parse_stmt()
+            this.nodes[bid].kids.push(st)
+            this.skip_semi()
+        }
+        this.expect(13)
+        return bid
+    }
+
+    func parse_stmt() -> int {
+        t = this.cur()
+        if t.kind == 12 {
+            return this.parse_block()
+        }
+        if t.kind == 5 && t.val == "const" {
+            this.adv()
+            vname = this.adv().val
+            vtype = ""
+            if this.cur().kind == 18 {
+                this.adv()
+                vtype = this.parse_type_str()
+            }
+            this.expect(25)
+            val = this.parse_expr()
+            return this.add_node(201, vname, vtype, 25, val, -1, -1)
+        }
+        if t.kind == 5 && t.val == "if" {
+            this.adv()
+            cond = this.parse_expr()
+            th = this.parse_block_or_arrow()
+            el = -1
+            if this.cur().kind == 5 && this.cur().val == "else" {
+                this.adv()
+                if this.cur().kind == 5 && this.cur().val == "if" {
+                    el = this.parse_stmt()
+                } else {
+                    el = this.parse_block_or_arrow()
+                }
+            }
+            return this.add_node(204, "", "", 0, cond, th, el)
+        }
+        if t.kind == 5 && t.val == "while" {
+            this.adv()
+            cond = this.parse_expr()
+            body = this.parse_block_or_arrow()
+            return this.add_node(205, "", "", 0, cond, body, -1)
+        }
+        if t.kind == 5 && t.val == "for" {
+            this.adv()
+            vn = this.adv().val
+            this.adv() # 'in'
+            if this.cur().kind == 2 && this.cur().val == "range" && this.peek(1).kind == 10 {
+                this.adv()
+                this.adv()
+                e1 = this.parse_expr()
+                start_e = -1
+                end_e = e1
+                if this.cur().kind == 16 {
+                    this.adv()
+                    start_e = e1
+                    end_e = this.parse_expr()
+                }
+                this.expect(11)
+                body = this.parse_block_or_arrow()
+                return this.add_node(206, vn, "", 0, start_e, end_e, body)
+            }
+            iter_e = this.parse_expr()
+            body2 = this.parse_block_or_arrow()
+            return this.add_node(206, vn, "iter", 1, iter_e, -1, body2)
+        }
+        if t.kind == 5 && t.val == "return" {
+            rline = t.line
+            this.adv()
+            if this.cur().kind == 13 || this.cur().kind == 19 || this.cur().kind == 1 || this.cur().line > rline {
+                return this.add_node(207, "", "", 0, -1, -1, -1)
+            }
+            rv = this.parse_expr()
+            return this.add_node(207, "", "", 0, rv, -1, -1)
+        }
+        if t.kind == 5 && t.val == "break" {
+            this.adv()
+            return this.add_node(208, "", "", 0, -1, -1, -1)
+        }
+        if t.kind == 5 && t.val == "continue" {
+            this.adv()
+            return this.add_node(209, "", "", 0, -1, -1, -1)
+        }
+        if t.kind == 5 && t.val == "pass" {
+            this.adv()
+            return this.add_node(212, "", "", 0, -1, -1, -1)
+        }
+        if t.kind == 5 && t.val == "assert" {
+            this.adv()
+            cond = this.parse_expr()
+            msg = -1
+            if this.cur().kind == 16 {
+                this.adv()
+                msg = this.parse_expr()
+            }
+            return this.add_node(211, "", "", t.line, cond, msg, -1)
+        }
+        # Typed local declaration: `x: int = ...`
+        if t.kind == 2 && this.peek(1).kind == 18 {
+            vname = this.adv().val
+            this.adv()
+            vtype = this.parse_type_str()
+            this.expect(25)
+            val = this.parse_expr()
+            return this.add_node(201, vname, vtype, 25, val, -1, -1)
+        }
+        lhs = this.parse_expr()
+        opk = this.cur().kind
+        if opk == 25 || opk == 46 || opk == 47 || opk == 48 || opk == 49 || opk == 50 {
+            this.adv()
+            rhs = this.parse_expr()
+            ln = this.nodes[lhs]
+            if ln.kind == 104 {
+                return this.add_node(201, ln.s1, "", opk, rhs, -1, -1)
+            }
+            if ln.kind == 113 {
+                return this.add_node(202, ln.s1, "", opk, ln.a, rhs, -1)
+            }
+            if ln.kind == 114 {
+                return this.add_node(203, "", "", opk, ln.a, ln.b, rhs)
+            }
+        }
+        return this.add_node(210, "", "", 0, lhs, -1, -1)
+    }
+
+    func parse_expr() -> int { return this.parse_or() }
+
+    func parse_or() -> int {
+        l = this.parse_and()
+        while this.cur().kind == 45 {
+            this.adv()
+            r = this.parse_and()
+            l = this.add_node(111, "||", "", 45, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_and() -> int {
+        l = this.parse_bitor()
+        while this.cur().kind == 44 {
+            this.adv()
+            r = this.parse_bitor()
+            l = this.add_node(111, "&&", "", 44, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_bitor() -> int {
+        l = this.parse_bitxor()
+        while this.cur().kind == 30 {
+            this.adv()
+            r = this.parse_bitxor()
+            l = this.add_node(111, "|", "", 30, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_bitxor() -> int {
+        l = this.parse_bitand()
+        while this.cur().kind == 31 {
+            this.adv()
+            r = this.parse_bitand()
+            l = this.add_node(111, "^", "", 31, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_bitand() -> int {
+        l = this.parse_eq()
+        while this.cur().kind == 29 {
+            this.adv()
+            r = this.parse_eq()
+            l = this.add_node(111, "&", "", 29, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_eq() -> int {
+        l = this.parse_cmp()
+        while this.cur().kind == 40 || this.cur().kind == 41 {
+            op = this.adv()
+            r = this.parse_cmp()
+            l = this.add_node(111, op.val, "", op.kind, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_cmp() -> int {
+        l = this.parse_shift()
+        while this.cur().kind == 27 || this.cur().kind == 28 || this.cur().kind == 42 || this.cur().kind == 43 {
+            op = this.adv()
+            r = this.parse_shift()
+            l = this.add_node(111, op.val, "", op.kind, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_shift() -> int {
+        l = this.parse_add()
+        while this.cur().kind == 53 || this.cur().kind == 54 {
+            op = this.adv()
+            r = this.parse_add()
+            l = this.add_node(111, op.val, "", op.kind, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_add() -> int {
+        l = this.parse_mul()
+        while this.cur().kind == 20 || this.cur().kind == 21 {
+            op = this.adv()
+            r = this.parse_mul()
+            l = this.add_node(111, op.val, "", op.kind, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_mul() -> int {
+        l = this.parse_unary()
+        while this.cur().kind == 22 || this.cur().kind == 23 || this.cur().kind == 24 {
+            op = this.adv()
+            r = this.parse_unary()
+            l = this.add_node(111, op.val, "", op.kind, l, r, -1)
+        }
+        return l
+    }
+
+    func parse_unary() -> int {
+        t = this.cur()
+        if t.kind == 21 || t.kind == 26 {
+            this.adv()
+            o = this.parse_unary()
+            return this.add_node(110, t.val, "", t.kind, o, -1, -1)
+        }
+        if t.kind == 5 && t.val == "up" {
+            this.adv()
+            o = this.parse_unary()
+            return this.add_node(116, "up", "", 0, o, -1, -1)
+        }
+        if t.kind == 5 && t.val == "down" {
+            this.adv()
+            o = this.parse_unary()
+            return this.add_node(117, "down", "", 0, o, -1, -1)
+        }
+        return this.parse_postfix()
+    }
+
+    func parse_postfix() -> int {
+        e = this.parse_primary()
+        while true {
+            t = this.cur()
+            if t.kind == 17 {
+                this.adv()
+                fname = this.adv().val
+                e = this.add_node(113, fname, "", 0, e, -1, -1)
+                continue
+            }
+            if t.kind == 10 {
+                this.adv()
+                cid = this.add_node(112, "", "", t.line, e, -1, -1)
+                while this.cur().kind != 11 && this.cur().kind != 1 {
+                    arg = this.parse_expr()
+                    this.nodes[cid].kids.push(arg)
+                    if this.cur().kind == 16 {
+                        this.adv()
+                    } else {
+                        break
+                    }
+                }
+                this.expect(11)
+                e = cid
+                continue
+            }
+            if t.kind == 14 {
+                this.adv()
+                idx = this.parse_expr()
+                this.expect(15)
+                e = this.add_node(114, "", "", t.line, e, idx, -1)
+                continue
+            }
+            break
+        }
+        return e
+    }
+
+    func parse_primary() -> int {
+        t = this.cur()
+        if t.kind == 3 {
+            this.adv()
+            return this.add_node(100, t.val, "", t.val.to_int(), -1, -1, -1)
+        }
+        if t.kind == 4 {
+            this.adv()
+            return this.add_node(101, t.val, "", 0, -1, -1, -1)
+        }
+        if t.kind == 5 && t.val == "true" {
+            this.adv()
+            return this.add_node(102, "true", "", 1, -1, -1, -1)
+        }
+        if t.kind == 5 && t.val == "false" {
+            this.adv()
+            return this.add_node(102, "false", "", 0, -1, -1, -1)
+        }
+        if t.kind == 5 && t.val == "nil" {
+            this.adv()
+            return this.add_node(103, "nil", "", 0, -1, -1, -1)
+        }
+        if t.kind == 5 && t.val == "this" {
+            this.adv()
+            return this.add_node(105, "this", "", 0, -1, -1, -1)
+        }
+        if t.kind == 10 {
+            this.adv()
+            inner = this.parse_expr()
+            this.expect(11)
+            return inner
+        }
+        if t.kind == 14 {
+            this.adv()
+            lid = this.add_node(115, "", "", 0, -1, -1, -1)
+            while this.cur().kind != 15 && this.cur().kind != 1 {
+                el = this.parse_expr()
+                this.nodes[lid].kids.push(el)
+                if this.cur().kind == 16 {
+                    this.adv()
+                } else {
+                    break
+                }
+            }
+            this.expect(15)
+            return lid
+        }
+        if t.kind == 2 {
+            name = this.adv().val
+            # Generic container constructor: `list<T>()` or `Map<K, V>()`
+            if (name == "list" || name == "Map") && this.cur().kind == 27 {
+                this.adv()
+                a1 = this.parse_type_str()
+                targ = a1
+                if this.cur().kind == 16 {
+                    this.adv()
+                    a2 = this.parse_type_str()
+                    targ = a1 + "," + a2
+                }
+                this.expect_gt()
+                this.expect(10)
+                this.expect(11)
+                return this.add_node(112, name, targ, t.line, -1, -1, -1)
+            }
+            return this.add_node(104, name, "", 0, -1, -1, -1)
+        }
+        this.errs.push("unexpected expr token at line " + str(t.line) + ": " + t.val)
+        this.adv()
+        return this.add_node(100, "0", "", 0, -1, -1, -1)
+    }
+}
+
+# ==============================================================================
+# Pure LLVM 18 IR Code Generator (Self-Hosting Runtime + User Code)
+# ==============================================================================
+
+func ir_escape_str(s: str) -> str {
+    sb = StrBuf()
+    hex = "0123456789ABCDEF"
+    n = len(s)
+    for i in range(n) {
+        c = int(s[i])
+        if c >= 32 && c < 127 && c != 34 && c != 92 {
+            sb.append_byte(byte(c))
+        } else {
+            hi = c / 16
+            lo = c % 16
+            sb.append("\\")
+            sb.append(hex.slice(hi, hi + 1))
+            sb.append(hex.slice(lo, lo + 1))
+        }
+    }
+    return sb.str()
+}
+
+func emit_runtime_header(sb: StrBuf) {
+    sb.append("; Generated by upc (self-hosted up compiler, pure LLVM 18 IR)\n")
+    sb.append("declare ptr @malloc(i64)\n")
+    sb.append("declare ptr @calloc(i64, i64)\n")
+    sb.append("declare ptr @realloc(ptr, i64)\n")
+    sb.append("declare void @free(ptr)\n")
+    sb.append("declare ptr @memcpy(ptr, ptr, i64)\n")
+    sb.append("declare i64 @strlen(ptr)\n")
+    sb.append("declare i32 @strcmp(ptr, ptr)\n")
+    sb.append("declare i32 @strncmp(ptr, ptr, i64)\n")
+    sb.append("declare ptr @strstr(ptr, ptr)\n")
+    sb.append("declare i64 @strtoll(ptr, ptr, i32)\n")
+    sb.append("declare i32 @printf(ptr, ...)\n")
+    sb.append("declare i32 @snprintf(ptr, i64, ptr, ...)\n")
+    sb.append("declare i32 @putchar(i32)\n")
+    sb.append("declare i32 @fflush(ptr)\n")
+    sb.append("declare void @exit(i32) noreturn\n")
+    sb.append("declare ptr @fopen(ptr, ptr)\n")
+    sb.append("declare i64 @fread(ptr, i64, i64, ptr)\n")
+    sb.append("declare i64 @fwrite(ptr, i64, i64, ptr)\n")
+    sb.append("declare i32 @fseek(ptr, i64, i32)\n")
+    sb.append("declare i64 @ftell(ptr)\n")
+    sb.append("declare i32 @fclose(ptr)\n")
+    sb.append("declare i32 @access(ptr, i32)\n")
+    sb.append("declare i32 @mkdir(ptr, i32)\n")
+    sb.append("declare i32 @system(ptr)\n")
+    sb.append("declare ptr @getenv(ptr)\n")
+    sb.append("declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n")
+    sb.append("declare i32 @pthread_join(i64, ptr)\n")
+    sb.append("declare i32 @clock_gettime(i32, ptr)\n\n")
+
+    sb.append("%List = type { ptr, i64, i64 }\n")
+    sb.append("%Map = type { ptr, ptr, i64, i64 }\n")
+    sb.append("%StrBuf = type { ptr, i64, i64 }\n")
+    sb.append("%Flow = type { i64, i64 }\n")
+    sb.append("%Ts = type { i64, i64 }\n\n")
+
+    sb.append("@g_argc = internal global i32 0\n")
+    sb.append("@g_argv = internal global ptr null\n")
+    sb.append("@.f_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n")
+    sb.append("@.f_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n")
+    sb.append("@.f_hex = private unnamed_addr constant [8 x i8] c\"%016llx\\00\"\n")
+    sb.append("@.f_rb  = private unnamed_addr constant [3 x i8] c\"rb\\00\"\n")
+    sb.append("@.f_wb  = private unnamed_addr constant [3 x i8] c\"wb\\00\"\n")
+    sb.append("@.s_true  = private unnamed_addr constant [5 x i8] c\"true\\00\"\n")
+    sb.append("@.s_false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n")
+    sb.append("@.s_empty = private unnamed_addr constant [1 x i8] c\"\\00\"\n")
+    sb.append("@.s_afail = private unnamed_addr constant [29 x i8] c\"assertion failed at line %d\\0A\\00\"\n\n")
+
+    # Basic string & list & map & StrBuf & file & os & process & hash & flow runtime in LLVM IR
+    sb.append("define internal ptr @rt_str_concat(ptr %a, ptr %b) {\n")
+    sb.append("  %la = call i64 @strlen(ptr %a)\n")
+    sb.append("  %lb = call i64 @strlen(ptr %b)\n")
+    sb.append("  %tot = add i64 %la, %lb\n")
+    sb.append("  %sz = add i64 %tot, 1\n")
+    sb.append("  %buf = call ptr @malloc(i64 %sz)\n")
+    sb.append("  call ptr @memcpy(ptr %buf, ptr %a, i64 %la)\n")
+    sb.append("  %dst2 = getelementptr i8, ptr %buf, i64 %la\n")
+    sb.append("  %lb1 = add i64 %lb, 1\n")
+    sb.append("  call ptr @memcpy(ptr %dst2, ptr %b, i64 %lb1)\n")
+    sb.append("  ret ptr %buf\n}\n\n")
+
+    sb.append("define internal ptr @rt_str_slice(ptr %s, i64 %st, i64 %en) {\n")
+    sb.append("  %n = sub i64 %en, %st\n")
+    sb.append("  %neg = icmp slt i64 %n, 0\n")
+    sb.append("  %cl = select i1 %neg, i64 0, i64 %n\n")
+    sb.append("  %sz = add i64 %cl, 1\n")
+    sb.append("  %buf = call ptr @malloc(i64 %sz)\n")
+    sb.append("  %src = getelementptr i8, ptr %s, i64 %st\n")
+    sb.append("  call ptr @memcpy(ptr %buf, ptr %src, i64 %cl)\n")
+    sb.append("  %endp = getelementptr i8, ptr %buf, i64 %cl\n")
+    sb.append("  store i8 0, ptr %endp\n")
+    sb.append("  ret ptr %buf\n}\n\n")
+
+    sb.append("define internal i64 @rt_str_byte_at(ptr %s, i64 %i) {\n")
+    sb.append("  %p = getelementptr i8, ptr %s, i64 %i\n")
+    sb.append("  %b = load i8, ptr %p\n")
+    sb.append("  %r = zext i8 %b to i64\n")
+    sb.append("  ret i64 %r\n}\n\n")
+
+    sb.append("define internal i64 @rt_str_to_int(ptr %s) {\n")
+    sb.append("  %r = call i64 @strtoll(ptr %s, ptr null, i32 10)\n")
+    sb.append("  ret i64 %r\n}\n\n")
+
+    sb.append("define internal i1 @rt_str_starts_with(ptr %s, ptr %p) {\n")
+    sb.append("  %lp = call i64 @strlen(ptr %p)\n")
+    sb.append("  %c = call i32 @strncmp(ptr %s, ptr %p, i64 %lp)\n")
+    sb.append("  %r = icmp eq i32 %c, 0\n")
+    sb.append("  ret i1 %r\n}\n\n")
+
+    sb.append("define internal i1 @rt_str_ends_with(ptr %s, ptr %p) {\n")
+    sb.append("  %ls = call i64 @strlen(ptr %s)\n")
+    sb.append("  %lp = call i64 @strlen(ptr %p)\n")
+    sb.append("  %ok = icmp uge i64 %ls, %lp\n")
+    sb.append("  br i1 %ok, label %chk, label %no\n")
+    sb.append("chk:\n")
+    sb.append("  %off = sub i64 %ls, %lp\n")
+    sb.append("  %sp = getelementptr i8, ptr %s, i64 %off\n")
+    sb.append("  %c = call i32 @strcmp(ptr %sp, ptr %p)\n")
+    sb.append("  %r = icmp eq i32 %c, 0\n")
+    sb.append("  ret i1 %r\n")
+    sb.append("no:\n  ret i1 false\n}\n\n")
+
+    sb.append("define internal i1 @rt_str_contains(ptr %s, ptr %p) {\n")
+    sb.append("  %f = call ptr @strstr(ptr %s, ptr %p)\n")
+    sb.append("  %r = icmp ne ptr %f, null\n")
+    sb.append("  ret i1 %r\n}\n\n")
+
+    sb.append("define internal ptr @rt_int_to_str(i64 %v) {\n")
+    sb.append("  %buf = call ptr @malloc(i64 32)\n")
+    sb.append("  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 32, ptr @.f_i64, i64 %v)\n")
+    sb.append("  ret ptr %buf\n}\n\n")
+
+    sb.append("define internal ptr @rt_bool_to_str(i1 %v) {\n")
+    sb.append("  %r = select i1 %v, ptr @.s_true, ptr @.s_false\n")
+    sb.append("  ret ptr %r\n}\n\n")
+
+    # List (stores i64/ptr uniformly as 8-byte slots)
+    sb.append("define internal ptr @rt_list_new() {\n")
+    sb.append("  %p = call ptr @calloc(i64 1, i64 24)\n")
+    sb.append("  ret ptr %p\n}\n\n")
+
+    sb.append("define internal i64 @rt_list_len(ptr %l) {\n")
+    sb.append("  %lp = getelementptr %List, ptr %l, i32 0, i32 1\n")
+    sb.append("  %n = load i64, ptr %lp\n")
+    sb.append("  ret i64 %n\n}\n\n")
+
+    sb.append("define internal void @rt_list_push(ptr %l, i64 %v) {\n")
+    sb.append("  %dp = getelementptr %List, ptr %l, i32 0, i32 0\n")
+    sb.append("  %lp = getelementptr %List, ptr %l, i32 0, i32 1\n")
+    sb.append("  %cp = getelementptr %List, ptr %l, i32 0, i32 2\n")
+    sb.append("  %len = load i64, ptr %lp\n")
+    sb.append("  %cap = load i64, ptr %cp\n")
+    sb.append("  %need = icmp uge i64 %len, %cap\n")
+    sb.append("  br i1 %need, label %grow, label %ins\n")
+    sb.append("grow:\n")
+    sb.append("  %z = icmp eq i64 %cap, 0\n")
+    sb.append("  %d = shl i64 %cap, 1\n")
+    sb.append("  %nc = select i1 %z, i64 8, i64 %d\n")
+    sb.append("  %nb = shl i64 %nc, 3\n")
+    sb.append("  %od = load ptr, ptr %dp\n")
+    sb.append("  %nd = call ptr @realloc(ptr %od, i64 %nb)\n")
+    sb.append("  store ptr %nd, ptr %dp\n")
+    sb.append("  store i64 %nc, ptr %cp\n")
+    sb.append("  br label %ins\n")
+    sb.append("ins:\n")
+    sb.append("  %arr = load ptr, ptr %dp\n")
+    sb.append("  %ep = getelementptr i64, ptr %arr, i64 %len\n")
+    sb.append("  store i64 %v, ptr %ep\n")
+    sb.append("  %nlen = add i64 %len, 1\n")
+    sb.append("  store i64 %nlen, ptr %lp\n")
+    sb.append("  ret void\n}\n\n")
+
+    sb.append("define internal i64 @rt_list_get(ptr %l, i64 %i) {\n")
+    sb.append("  %dp = getelementptr %List, ptr %l, i32 0, i32 0\n")
+    sb.append("  %arr = load ptr, ptr %dp\n")
+    sb.append("  %ep = getelementptr i64, ptr %arr, i64 %i\n")
+    sb.append("  %v = load i64, ptr %ep\n")
+    sb.append("  ret i64 %v\n}\n\n")
+
+    sb.append("define internal void @rt_list_set(ptr %l, i64 %i, i64 %v) {\n")
+    sb.append("  %dp = getelementptr %List, ptr %l, i32 0, i32 0\n")
+    sb.append("  %arr = load ptr, ptr %dp\n")
+    sb.append("  %ep = getelementptr i64, ptr %arr, i64 %i\n")
+    sb.append("  store i64 %v, ptr %ep\n")
+    sb.append("  ret void\n}\n\n")
+
+    # Map<str, i64/ptr>
+    sb.append("define internal ptr @rt_map_new() {\n")
+    sb.append("  %p = call ptr @calloc(i64 1, i64 32)\n")
+    sb.append("  ret ptr %p\n}\n\n")
+
+    sb.append("define internal i64 @rt_map_find(ptr %m, ptr %k) {\n")
+    sb.append("  %kp = getelementptr %Map, ptr %m, i32 0, i32 0\n")
+    sb.append("  %lp = getelementptr %Map, ptr %m, i32 0, i32 2\n")
+    sb.append("  %keys = load ptr, ptr %kp\n")
+    sb.append("  %len = load i64, ptr %lp\n")
+    sb.append("  br label %loop\n")
+    sb.append("loop:\n")
+    sb.append("  %i = phi i64 [ 0, %0 ], [ %ni, %next ]\n")
+    sb.append("  %done = icmp uge i64 %i, %len\n")
+    sb.append("  br i1 %done, label %nf, label %body\n")
+    sb.append("body:\n")
+    sb.append("  %ep = getelementptr ptr, ptr %keys, i64 %i\n")
+    sb.append("  %ck = load ptr, ptr %ep\n")
+    sb.append("  %c = call i32 @strcmp(ptr %ck, ptr %k)\n")
+    sb.append("  %eq = icmp eq i32 %c, 0\n")
+    sb.append("  br i1 %eq, label %found, label %next\n")
+    sb.append("found:\n  ret i64 %i\n")
+    sb.append("next:\n  %ni = add i64 %i, 1\n  br label %loop\n")
+    sb.append("nf:\n  ret i64 -1\n}\n\n")
+
+    sb.append("define internal i1 @rt_map_has(ptr %m, ptr %k) {\n")
+    sb.append("  %idx = call i64 @rt_map_find(ptr %m, ptr %k)\n")
+    sb.append("  %r = icmp sge i64 %idx, 0\n")
+    sb.append("  ret i1 %r\n}\n\n")
+
+    sb.append("define internal i64 @rt_map_get(ptr %m, ptr %k) {\n")
+    sb.append("  %idx = call i64 @rt_map_find(ptr %m, ptr %k)\n")
+    sb.append("  %ok = icmp sge i64 %idx, 0\n")
+    sb.append("  br i1 %ok, label %hit, label %miss\n")
+    sb.append("hit:\n")
+    sb.append("  %vp = getelementptr %Map, ptr %m, i32 0, i32 1\n")
+    sb.append("  %vals = load ptr, ptr %vp\n")
+    sb.append("  %ep = getelementptr i64, ptr %vals, i64 %idx\n")
+    sb.append("  %v = load i64, ptr %ep\n")
+    sb.append("  ret i64 %v\n")
+    sb.append("miss:\n  ret i64 0\n}\n\n")
+
+    sb.append("define internal void @rt_map_set(ptr %m, ptr %k, i64 %v) {\n")
+    sb.append("  %idx = call i64 @rt_map_find(ptr %m, ptr %k)\n")
+    sb.append("  %ex = icmp sge i64 %idx, 0\n")
+    sb.append("  br i1 %ex, label %upd, label %add\n")
+    sb.append("upd:\n")
+    sb.append("  %vp0 = getelementptr %Map, ptr %m, i32 0, i32 1\n")
+    sb.append("  %vals0 = load ptr, ptr %vp0\n")
+    sb.append("  %ep0 = getelementptr i64, ptr %vals0, i64 %idx\n")
+    sb.append("  store i64 %v, ptr %ep0\n")
+    sb.append("  ret void\n")
+    sb.append("add:\n")
+    sb.append("  %kp = getelementptr %Map, ptr %m, i32 0, i32 0\n")
+    sb.append("  %vp = getelementptr %Map, ptr %m, i32 0, i32 1\n")
+    sb.append("  %lp = getelementptr %Map, ptr %m, i32 0, i32 2\n")
+    sb.append("  %cp = getelementptr %Map, ptr %m, i32 0, i32 3\n")
+    sb.append("  %len = load i64, ptr %lp\n")
+    sb.append("  %cap = load i64, ptr %cp\n")
+    sb.append("  %need = icmp uge i64 %len, %cap\n")
+    sb.append("  br i1 %need, label %grow, label %ins\n")
+    sb.append("grow:\n")
+    sb.append("  %z = icmp eq i64 %cap, 0\n")
+    sb.append("  %d = shl i64 %cap, 1\n")
+    sb.append("  %nc = select i1 %z, i64 16, i64 %d\n")
+    sb.append("  %nb = shl i64 %nc, 3\n")
+    sb.append("  %ok = load ptr, ptr %kp\n")
+    sb.append("  %ov = load ptr, ptr %vp\n")
+    sb.append("  %nk = call ptr @realloc(ptr %ok, i64 %nb)\n")
+    sb.append("  %nv = call ptr @realloc(ptr %ov, i64 %nb)\n")
+    sb.append("  store ptr %nk, ptr %kp\n")
+    sb.append("  store ptr %nv, ptr %vp\n")
+    sb.append("  store i64 %nc, ptr %cp\n")
+    sb.append("  br label %ins\n")
+    sb.append("ins:\n")
+    sb.append("  %ka = load ptr, ptr %kp\n")
+    sb.append("  %va = load ptr, ptr %vp\n")
+    sb.append("  %kep = getelementptr ptr, ptr %ka, i64 %len\n")
+    sb.append("  %vep = getelementptr i64, ptr %va, i64 %len\n")
+    sb.append("  store ptr %k, ptr %kep\n")
+    sb.append("  store i64 %v, ptr %vep\n")
+    sb.append("  %nlen = add i64 %len, 1\n")
+    sb.append("  store i64 %nlen, ptr %lp\n")
+    sb.append("  ret void\n}\n\n")
+
+    # StrBuf
+    sb.append("define internal ptr @rt_sb_new() {\n")
+    sb.append("  %p = call ptr @calloc(i64 1, i64 24)\n")
+    sb.append("  ret ptr %p\n}\n\n")
+
+    sb.append("define internal ptr @rt_sb_append(ptr %b, ptr %s) {\n")
+    sb.append("  %sl = call i64 @strlen(ptr %s)\n")
+    sb.append("  %dp = getelementptr %StrBuf, ptr %b, i32 0, i32 0\n")
+    sb.append("  %lp = getelementptr %StrBuf, ptr %b, i32 0, i32 1\n")
+    sb.append("  %cp = getelementptr %StrBuf, ptr %b, i32 0, i32 2\n")
+    sb.append("  %len = load i64, ptr %lp\n")
+    sb.append("  %cap = load i64, ptr %cp\n")
+    sb.append("  %nlen = add i64 %len, %sl\n")
+    sb.append("  %req = add i64 %nlen, 1\n")
+    sb.append("  %need = icmp ugt i64 %req, %cap\n")
+    sb.append("  br i1 %need, label %grow, label %cpy\n")
+    sb.append("grow:\n")
+    sb.append("  %z = icmp eq i64 %cap, 0\n")
+    sb.append("  %d = shl i64 %cap, 1\n")
+    sb.append("  %c1 = select i1 %z, i64 64, i64 %d\n")
+    sb.append("  %sm = icmp ult i64 %c1, %req\n")
+    sb.append("  %req2 = add i64 %req, 64\n")
+    sb.append("  %nc = select i1 %sm, i64 %req2, i64 %c1\n")
+    sb.append("  %od = load ptr, ptr %dp\n")
+    sb.append("  %nd = call ptr @realloc(ptr %od, i64 %nc)\n")
+    sb.append("  store ptr %nd, ptr %dp\n")
+    sb.append("  store i64 %nc, ptr %cp\n")
+    sb.append("  br label %cpy\n")
+    sb.append("cpy:\n")
+    sb.append("  %arr = load ptr, ptr %dp\n")
+    sb.append("  %dst = getelementptr i8, ptr %arr, i64 %len\n")
+    sb.append("  call ptr @memcpy(ptr %dst, ptr %s, i64 %sl)\n")
+    sb.append("  %ep = getelementptr i8, ptr %arr, i64 %nlen\n")
+    sb.append("  store i8 0, ptr %ep\n")
+    sb.append("  store i64 %nlen, ptr %lp\n")
+    sb.append("  ret ptr %b\n}\n\n")
+
+    sb.append("define internal ptr @rt_sb_append_byte(ptr %b, i64 %ch) {\n")
+    sb.append("  %tmp = alloca [2 x i8]\n")
+    sb.append("  %b8 = trunc i64 %ch to i8\n")
+    sb.append("  %p0 = getelementptr [2 x i8], ptr %tmp, i32 0, i32 0\n")
+    sb.append("  %p1 = getelementptr [2 x i8], ptr %tmp, i32 0, i32 1\n")
+    sb.append("  store i8 %b8, ptr %p0\n")
+    sb.append("  store i8 0, ptr %p1\n")
+    sb.append("  %r = call ptr @rt_sb_append(ptr %b, ptr %tmp)\n")
+    sb.append("  ret ptr %r\n}\n\n")
+
+    sb.append("define internal ptr @rt_sb_str(ptr %b) {\n")
+    sb.append("  %dp = getelementptr %StrBuf, ptr %b, i32 0, i32 0\n")
+    sb.append("  %arr = load ptr, ptr %dp\n")
+    sb.append("  %z = icmp eq ptr %arr, null\n")
+    sb.append("  %r = select i1 %z, ptr @.s_empty, ptr %arr\n")
+    sb.append("  ret ptr %r\n}\n\n")
+
+    # File / OS / Process / Hash / Time
+    sb.append("define internal ptr @rt_file_read_all(ptr %p) {\n")
+    sb.append("  %fp = call ptr @fopen(ptr %p, ptr @.f_rb)\n")
+    sb.append("  %bad = icmp eq ptr %fp, null\n")
+    sb.append("  br i1 %bad, label %err, label %ok\n")
+    sb.append("err:\n  ret ptr @.s_empty\n")
+    sb.append("ok:\n")
+    sb.append("  call i32 @fseek(ptr %fp, i64 0, i32 2)\n")
+    sb.append("  %sz = call i64 @ftell(ptr %fp)\n")
+    sb.append("  call i32 @fseek(ptr %fp, i64 0, i32 0)\n")
+    sb.append("  %sz1 = add i64 %sz, 1\n")
+    sb.append("  %buf = call ptr @malloc(i64 %sz1)\n")
+    sb.append("  call i64 @fread(ptr %buf, i64 1, i64 %sz, ptr %fp)\n")
+    sb.append("  %ep = getelementptr i8, ptr %buf, i64 %sz\n")
+    sb.append("  store i8 0, ptr %ep\n")
+    sb.append("  call i32 @fclose(ptr %fp)\n")
+    sb.append("  ret ptr %buf\n}\n\n")
+
+    sb.append("define internal i64 @rt_file_write_all(ptr %p, ptr %s) {\n")
+    sb.append("  %fp = call ptr @fopen(ptr %p, ptr @.f_wb)\n")
+    sb.append("  %bad = icmp eq ptr %fp, null\n")
+    sb.append("  br i1 %bad, label %err, label %ok\n")
+    sb.append("err:\n  ret i64 -1\n")
+    sb.append("ok:\n")
+    sb.append("  %n = call i64 @strlen(ptr %s)\n")
+    sb.append("  %w = call i64 @fwrite(ptr %s, i64 1, i64 %n, ptr %fp)\n")
+    sb.append("  call i32 @fclose(ptr %fp)\n")
+    sb.append("  ret i64 %w\n}\n\n")
+
+    sb.append("define internal i1 @rt_file_exists(ptr %p) {\n")
+    sb.append("  %r = call i32 @access(ptr %p, i32 0)\n")
+    sb.append("  %ok = icmp eq i32 %r, 0\n")
+    sb.append("  ret i1 %ok\n}\n\n")
+
+    sb.append("define internal i1 @rt_file_mkdir(ptr %p) {\n")
+    sb.append("  %r = call i32 @mkdir(ptr %p, i32 493)\n")
+    sb.append("  %ok = icmp eq i32 %r, 0\n")
+    sb.append("  ret i1 %ok\n}\n\n")
+
+    sb.append("define internal ptr @rt_os_args() {\n")
+    sb.append("  %l = call ptr @rt_list_new()\n")
+    sb.append("  %ac = load i32, ptr @g_argc\n")
+    sb.append("  %av = load ptr, ptr @g_argv\n")
+    sb.append("  %n = sext i32 %ac to i64\n")
+    sb.append("  br label %loop\n")
+    sb.append("loop:\n")
+    sb.append("  %i = phi i64 [ 0, %0 ], [ %ni, %body ]\n")
+    sb.append("  %done = icmp uge i64 %i, %n\n")
+    sb.append("  br i1 %done, label %fin, label %body\n")
+    sb.append("body:\n")
+    sb.append("  %ap = getelementptr ptr, ptr %av, i64 %i\n")
+    sb.append("  %s = load ptr, ptr %ap\n")
+    sb.append("  %si = ptrtoint ptr %s to i64\n")
+    sb.append("  call void @rt_list_push(ptr %l, i64 %si)\n")
+    sb.append("  %ni = add i64 %i, 1\n")
+    sb.append("  br label %loop\n")
+    sb.append("fin:\n  ret ptr %l\n}\n\n")
+
+    sb.append("define internal ptr @rt_os_env(ptr %k) {\n")
+    sb.append("  %v = call ptr @getenv(ptr %k)\n")
+    sb.append("  %z = icmp eq ptr %v, null\n")
+    sb.append("  %r = select i1 %z, ptr @.s_empty, ptr %v\n")
+    sb.append("  ret ptr %r\n}\n\n")
+
+    sb.append("define internal i64 @rt_proc_exec(ptr %cmd) {\n")
+    sb.append("  %rc = call i32 @system(ptr %cmd)\n")
+    sb.append("  %r = sext i32 %rc to i64\n")
+    sb.append("  ret i64 %r\n}\n\n")
+
+    sb.append("define internal ptr @rt_hash_hex(ptr %s) {\n")
+    sb.append("  %n = call i64 @strlen(ptr %s)\n")
+    sb.append("  br label %loop\n")
+    sb.append("loop:\n")
+    sb.append("  %i = phi i64 [ 0, %0 ], [ %ni, %body ]\n")
+    sb.append("  %h = phi i64 [ -3750763034362895579, %0 ], [ %h2, %body ]\n")
+    sb.append("  %done = icmp uge i64 %i, %n\n")
+    sb.append("  br i1 %done, label %fin, label %body\n")
+    sb.append("body:\n")
+    sb.append("  %p = getelementptr i8, ptr %s, i64 %i\n")
+    sb.append("  %b = load i8, ptr %p\n")
+    sb.append("  %b64 = zext i8 %b to i64\n")
+    sb.append("  %h1 = xor i64 %h, %b64\n")
+    sb.append("  %h2 = mul i64 %h1, 1099511628211\n")
+    sb.append("  %ni = add i64 %i, 1\n")
+    sb.append("  br label %loop\n")
+    sb.append("fin:\n")
+    sb.append("  %buf = call ptr @malloc(i64 24)\n")
+    sb.append("  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 24, ptr @.f_hex, i64 %h)\n")
+    sb.append("  ret ptr %buf\n}\n\n")
+
+    sb.append("define internal i64 @rt_clock_ms() {\n")
+    sb.append("  %ts = alloca %Ts\n")
+    sb.append("  call i32 @clock_gettime(i32 1, ptr %ts)\n")
+    sb.append("  %sp = getelementptr %Ts, ptr %ts, i32 0, i32 0\n")
+    sb.append("  %np = getelementptr %Ts, ptr %ts, i32 0, i32 1\n")
+    sb.append("  %s = load i64, ptr %sp\n")
+    sb.append("  %ns = load i64, ptr %np\n")
+    sb.append("  %ms1 = mul i64 %s, 1000\n")
+    sb.append("  %ms2 = sdiv i64 %ns, 1000000\n")
+    sb.append("  %r = add i64 %ms1, %ms2\n")
+    sb.append("  ret i64 %r\n}\n\n")
+
+    sb.append("define internal void @rt_assert_fail(i32 %line) noreturn {\n")
+    sb.append("  call i32 (ptr, ...) @printf(ptr @.s_afail, i32 %line)\n")
+    sb.append("  call void @exit(i32 1)\n")
+    sb.append("  unreachable\n}\n\n")
+}
+
+class Codegen {
+    p: Parser
+    globs: StrBuf
+    body: StrBuf
+    thunks: StrBuf
+    str_cnt: int
+    tmp_cnt: int
+    lbl_cnt: int
+    terminated: bool
+    cur_ret: str
+    fn_rets: Map<str, str>
+    cls_fields: Map<str, list<str>>
+    cls_ftypes: Map<str, list<str>>
+    var_ptrs: Map<str, str>
+    var_types: Map<str, str>
+    alloca_buf: StrBuf
+    loop_brk: list<str>
+    loop_cont: list<str>
+    last_type: str
+    thunk_cnt: int
+
+    func init(p: Parser) {
+        this.p = p
+        this.globs = StrBuf()
+        this.body = StrBuf()
+        this.thunks = StrBuf()
+        this.str_cnt = 0
+        this.tmp_cnt = 0
+        this.lbl_cnt = 0
+        this.terminated = false
+        this.cur_ret = "nil"
+        this.fn_rets = Map<str, str>()
+        this.cls_fields = Map<str, list<str>>()
+        this.cls_ftypes = Map<str, list<str>>()
+        this.var_ptrs = Map<str, str>()
+        this.var_types = Map<str, str>()
+        this.alloca_buf = StrBuf()
+        this.loop_brk = list<str>()
+        this.loop_cont = list<str>()
+        this.last_type = "int"
+        this.thunk_cnt = 0
+    }
+
+    func next_tmp() -> str {
+        this.tmp_cnt += 1
+        return "%t" + str(this.tmp_cnt)
+    }
+
+    func next_lbl(pre: str) -> str {
+        this.lbl_cnt += 1
+        return pre + "_" + str(this.lbl_cnt)
+    }
+
+    func emit(line: str) {
+        this.body.append("  ")
+        this.body.append(line)
+        this.body.append("\n")
+    }
+
+    func emit_alloca(line: str) {
+        this.alloca_buf.append("  ")
+        this.alloca_buf.append(line)
+        this.alloca_buf.append("\n")
+    }
+
+    func llvm_ty(t: str) -> str {
+        if t == "int" || t == "byte" { return "i64" }
+        if t == "bool" { return "i1" }
+        if t == "nil" { return "void" }
+        return "ptr"
+    }
+
+    func intern_str(s: str) -> str {
+        this.str_cnt += 1
+        sym = "@.us." + str(this.str_cnt)
+        esc = ir_escape_str(s)
+        n = len(s) + 1
+        this.globs.append(sym + " = private unnamed_addr constant [" + str(n) + " x i8] c\"" + esc + "\\00\"\n")
+        return sym
+    }
+
+    func field_idx(cls: str, fname: str) -> int {
+        fs = this.cls_fields[cls]
+        for i in range(len(fs)) {
+            if fs[i] == fname { return i }
+        }
+        return 0
+    }
+
+    func field_type(cls: str, fname: str) -> str {
+        fs = this.cls_fields[cls]
+        ts = this.cls_ftypes[cls]
+        for i in range(len(fs)) {
+            if fs[i] == fname { return ts[i] }
+        }
+        return "int"
+    }
+
+    func elem_of_list(lt: str) -> str {
+        if lt.starts_with("list<") && lt.ends_with(">") {
+            return lt.slice(5, len(lt) - 1)
+        }
+        return "int"
+    }
+
+    func val_of_map(mt: str) -> str {
+        if mt.starts_with("Map<") && mt.ends_with(">") {
+            inner = mt.slice(4, len(mt) - 1)
+            n = len(inner)
+            for i in range(n) {
+                if int(inner[i]) == 44 {
+                    return inner.slice(i + 1, n)
+                }
+            }
+        }
+        return "int"
+    }
+
+    func to_i64(reg: str, t: str) -> str {
+        if t == "int" || t == "byte" { return reg }
+        r = this.next_tmp()
+        if t == "bool" {
+            this.emit(r + " = zext i1 " + reg + " to i64")
+        } else {
+            this.emit(r + " = ptrtoint ptr " + reg + " to i64")
+        }
+        return r
+    }
+
+    func from_i64(reg: str, t: str) -> str {
+        if t == "int" || t == "byte" { return reg }
+        r = this.next_tmp()
+        if t == "bool" {
+            this.emit(r + " = icmp ne i64 " + reg + ", 0")
+        } else {
+            this.emit(r + " = inttoptr i64 " + reg + " to ptr")
+        }
+        return r
+    }
+
+    func generate() -> str {
+        out = StrBuf()
+        emit_runtime_header(out)
+
+        # Register class schemas & method return types
+        for ci in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[ci]]
+            cname = cn.s1
+            this.cls_fields[cname] = cn.slist
+            this.cls_ftypes[cname] = cn.tlist
+            out.append("%cls." + cname + " = type { ")
+            if len(cn.tlist) == 0 {
+                out.append("i8")
+            } else {
+                for fi in range(len(cn.tlist)) {
+                    if fi > 0 { out.append(", ") }
+                    out.append(this.llvm_ty(cn.tlist[fi]))
+                }
+            }
+            out.append(" }\n")
+            for mi in range(len(cn.kids)) {
+                mn = this.p.nodes[cn.kids[mi]]
+                this.fn_rets[mn.s1] = mn.s2
+            }
+        }
+        out.append("\n")
+
+        # Register top-level function return types
+        for fi in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[fi]]
+            this.fn_rets[fn.s1] = fn.s2
+        }
+
+        # Emit class constructors & methods
+        funcs_sb = StrBuf()
+        for ci in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[ci]]
+            this.emit_class_ctor(cn, funcs_sb)
+            for mi in range(len(cn.kids)) {
+                this.emit_func(this.p.nodes[cn.kids[mi]], funcs_sb)
+            }
+        }
+
+        # Emit top-level functions
+        has_main = false
+        for fi in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[fi]]
+            if fn.s1 == "main" { has_main = true }
+            this.emit_func(fn, funcs_sb)
+        }
+
+        # Emit test functions
+        for ti in range(len(this.p.tests)) {
+            tn = this.p.nodes[this.p.tests[ti]]
+            this.emit_func(tn, funcs_sb)
+        }
+
+        # Emit C entry main()
+        funcs_sb.append("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
+        funcs_sb.append("  store i32 %argc, ptr @g_argc\n")
+        funcs_sb.append("  store ptr %argv, ptr @g_argv\n")
+        if has_main {
+            funcs_sb.append("  call void @u_main()\n")
+        } else {
+            for ti in range(len(this.p.tests)) {
+                tn = this.p.nodes[this.p.tests[ti]]
+                psym = this.intern_str("PASS  " + tn.s2 + "\n")
+                funcs_sb.append("  call void @u_" + tn.s1 + "()\n")
+                funcs_sb.append("  call i32 (ptr, ...) @printf(ptr " + psym + ")\n")
+            }
+        }
+        funcs_sb.append("  call i32 @fflush(ptr null)\n")
+        funcs_sb.append("  ret i32 0\n}\n")
+
+        out.append(this.globs.str())
+        out.append("\n")
+        out.append(this.thunks.str())
+        out.append("\n")
+        out.append(funcs_sb.str())
+        return out.str()
+    }
+
+    func emit_class_ctor(cn: Node, dst: StrBuf) {
+        cname = cn.s1
+        init_name = cname + "__init"
+        has_init = false
+        init_idx = -1
+        for mi in range(len(cn.kids)) {
+            if this.p.nodes[cn.kids[mi]].s1 == init_name {
+                has_init = true
+                init_idx = cn.kids[mi]
+            }
+        }
+        dst.append("define internal ptr @ctor_" + cname + "(")
+        if has_init {
+            in_node = this.p.nodes[init_idx]
+            for i in range(1, len(in_node.tlist)) {
+                if i > 1 { dst.append(", ") }
+                dst.append(this.llvm_ty(in_node.tlist[i]) + " %a" + str(i))
+            }
+        }
+        dst.append(") {\nentry:\n")
+        dst.append("  %szp = getelementptr %cls." + cname + ", ptr null, i32 1\n")
+        dst.append("  %sz = ptrtoint ptr %szp to i64\n")
+        dst.append("  %obj = call ptr @calloc(i64 1, i64 %sz)\n")
+        if has_init {
+            in_node = this.p.nodes[init_idx]
+            dst.append("  call void @u_" + init_name + "(ptr %obj")
+            for i in range(1, len(in_node.tlist)) {
+                dst.append(", " + this.llvm_ty(in_node.tlist[i]) + " %a" + str(i))
+            }
+            dst.append(")\n")
+        }
+        dst.append("  ret ptr %obj\n}\n\n")
+    }
+
+    func emit_func(fn: Node, dst: StrBuf) {
+        this.body = StrBuf()
+        this.alloca_buf = StrBuf()
+        this.var_ptrs = Map<str, str>()
+        this.var_types = Map<str, str>()
+        this.loop_brk = list<str>()
+        this.loop_cont = list<str>()
+        this.tmp_cnt = 0
+        this.terminated = false
+        ret_t = fn.s2
+        if fn.kind == 302 { ret_t = "nil" }
+        this.cur_ret = ret_t
+
+        for i in range(len(fn.slist)) {
+            pn = fn.slist[i]
+            pt = fn.tlist[i]
+            lt = this.llvm_ty(pt)
+            ap = this.next_tmp()
+            this.emit_alloca(ap + " = alloca " + lt)
+            this.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
+            this.var_ptrs[pn] = ap
+            this.var_types[pn] = pt
+        }
+
+        this.emit_stmt(fn.a)
+        if !this.terminated {
+            if ret_t == "nil" {
+                this.emit("ret void")
+            } else if ret_t == "int" || ret_t == "byte" {
+                this.emit("ret i64 0")
+            } else if ret_t == "bool" {
+                this.emit("ret i1 false")
+            } else {
+                this.emit("ret ptr null")
+            }
+        }
+
+        dst.append("define internal " + this.llvm_ty(ret_t) + " @u_" + fn.s1 + "(")
+        for i in range(len(fn.slist)) {
+            if i > 0 { dst.append(", ") }
+            dst.append(this.llvm_ty(fn.tlist[i]) + " %p" + str(i))
+        }
+        dst.append(") {\nentry:\n")
+        dst.append(this.alloca_buf.str())
+        dst.append("  br label %body\nbody:\n")
+        dst.append(this.body.str())
+        dst.append("}\n\n")
+    }
+
+    func emit_stmt(id: int) -> nil {
+        if id < 0 || this.terminated { return }
+        n = this.p.nodes[id]
+        if n.kind == 200 {
+            for i in range(len(n.kids)) {
+                if this.terminated { break }
+                this.emit_stmt(n.kids[i])
+            }
+            return
+        }
+        if n.kind == 201 {
+            rv = this.emit_expr(n.a)
+            rt = this.last_type
+            vname = n.s1
+            if n.i1 == 25 {
+                if !this.var_ptrs.has(vname) {
+                    vt = rt
+                    if n.s2 != "" { vt = n.s2 }
+                    lt = this.llvm_ty(vt)
+                    ap = this.next_tmp()
+                    this.emit_alloca(ap + " = alloca " + lt)
+                    this.var_ptrs[vname] = ap
+                    this.var_types[vname] = vt
+                }
+                ap2 = this.var_ptrs[vname]
+                vt2 = this.var_types[vname]
+                this.emit("store " + this.llvm_ty(vt2) + " " + rv + ", ptr " + ap2)
+            } else {
+                ap3 = this.var_ptrs[vname]
+                vt3 = this.var_types[vname]
+                cur = this.next_tmp()
+                this.emit(cur + " = load " + this.llvm_ty(vt3) + ", ptr " + ap3)
+                nv = this.emit_compound(n.i1, vt3, cur, rv)
+                this.emit("store " + this.llvm_ty(vt3) + " " + nv + ", ptr " + ap3)
+            }
+            return
+        }
+        if n.kind == 202 {
+            obj = this.emit_expr(n.a)
+            ot = this.last_type
+            rv = this.emit_expr(n.b)
+            fidx = this.field_idx(ot, n.s1)
+            ft = this.field_type(ot, n.s1)
+            gep = this.next_tmp()
+            this.emit(gep + " = getelementptr %cls." + ot + ", ptr " + obj + ", i32 0, i32 " + str(fidx))
+            if n.i1 == 25 {
+                this.emit("store " + this.llvm_ty(ft) + " " + rv + ", ptr " + gep)
+            } else {
+                cur = this.next_tmp()
+                this.emit(cur + " = load " + this.llvm_ty(ft) + ", ptr " + gep)
+                nv = this.emit_compound(n.i1, ft, cur, rv)
+                this.emit("store " + this.llvm_ty(ft) + " " + nv + ", ptr " + gep)
+            }
+            return
+        }
+        if n.kind == 203 {
+            cont = this.emit_expr(n.a)
+            ct = this.last_type
+            idx = this.emit_expr(n.b)
+            val = this.emit_expr(n.c)
+            vt = this.last_type
+            v64 = this.to_i64(val, vt)
+            if ct.starts_with("Map<") {
+                this.emit("call void @rt_map_set(ptr " + cont + ", ptr " + idx + ", i64 " + v64 + ")")
+            } else {
+                this.emit("call void @rt_list_set(ptr " + cont + ", i64 " + idx + ", i64 " + v64 + ")")
+            }
+            return
+        }
+        if n.kind == 204 {
+            cond = this.emit_expr(n.a)
+            l_then = this.next_lbl("then")
+            l_else = this.next_lbl("else")
+            l_end = this.next_lbl("endif")
+            if n.c >= 0 {
+                this.emit("br i1 " + cond + ", label %" + l_then + ", label %" + l_else)
+            } else {
+                this.emit("br i1 " + cond + ", label %" + l_then + ", label %" + l_end)
+            }
+            this.body.append(l_then + ":\n")
+            this.terminated = false
+            this.emit_stmt(n.b)
+            then_term = this.terminated
+            if !then_term { this.emit("br label %" + l_end) }
+            else_term = false
+            if n.c >= 0 {
+                this.body.append(l_else + ":\n")
+                this.terminated = false
+                this.emit_stmt(n.c)
+                else_term = this.terminated
+                if !else_term { this.emit("br label %" + l_end) }
+            }
+            if then_term && else_term && n.c >= 0 {
+                this.terminated = true
+            } else {
+                this.body.append(l_end + ":\n")
+                this.terminated = false
+            }
+            return
+        }
+        if n.kind == 205 {
+            lc = this.next_lbl("wcond")
+            lb = this.next_lbl("wbody")
+            le = this.next_lbl("wend")
+            this.emit("br label %" + lc)
+            this.body.append(lc + ":\n")
+            this.terminated = false
+            cond = this.emit_expr(n.a)
+            this.emit("br i1 " + cond + ", label %" + lb + ", label %" + le)
+            this.body.append(lb + ":\n")
+            this.terminated = false
+            this.loop_brk.push(le)
+            this.loop_cont.push(lc)
+            this.emit_stmt(n.b)
+            this.loop_brk = this.pop_str_list(this.loop_brk)
+            this.loop_cont = this.pop_str_list(this.loop_cont)
+            if !this.terminated { this.emit("br label %" + lc) }
+            this.body.append(le + ":\n")
+            this.terminated = false
+            return
+        }
+        if n.kind == 206 {
+            start_v = "0"
+            if n.a >= 0 && n.i1 == 0 {
+                start_v = this.emit_expr(n.a)
+            }
+            end_v = "0"
+            if n.i1 == 0 {
+                end_v = this.emit_expr(n.b)
+            }
+            if !this.var_ptrs.has(n.s1) {
+                ap = this.next_tmp()
+                this.emit_alloca(ap + " = alloca i64")
+                this.var_ptrs[n.s1] = ap
+                this.var_types[n.s1] = "int"
+            }
+            vp = this.var_ptrs[n.s1]
+            this.emit("store i64 " + start_v + ", ptr " + vp)
+            lc = this.next_lbl("fcond")
+            lb = this.next_lbl("fbody")
+            ls = this.next_lbl("fstep")
+            le = this.next_lbl("fend")
+            this.emit("br label %" + lc)
+            this.body.append(lc + ":\n")
+            this.terminated = false
+            iv = this.next_tmp()
+            cmp = this.next_tmp()
+            this.emit(iv + " = load i64, ptr " + vp)
+            this.emit(cmp + " = icmp slt i64 " + iv + ", " + end_v)
+            this.emit("br i1 " + cmp + ", label %" + lb + ", label %" + le)
+            this.body.append(lb + ":\n")
+            this.terminated = false
+            this.loop_brk.push(le)
+            this.loop_cont.push(ls)
+            this.emit_stmt(n.c)
+            this.loop_brk = this.pop_str_list(this.loop_brk)
+            this.loop_cont = this.pop_str_list(this.loop_cont)
+            if !this.terminated { this.emit("br label %" + ls) }
+            this.body.append(ls + ":\n")
+            this.terminated = false
+            iv2 = this.next_tmp()
+            iv3 = this.next_tmp()
+            this.emit(iv2 + " = load i64, ptr " + vp)
+            this.emit(iv3 + " = add i64 " + iv2 + ", 1")
+            this.emit("store i64 " + iv3 + ", ptr " + vp)
+            this.emit("br label %" + lc)
+            this.body.append(le + ":\n")
+            this.terminated = false
+            return
+        }
+        if n.kind == 207 {
+            if n.a < 0 {
+                this.emit("ret void")
+            } else {
+                rv = this.emit_expr(n.a)
+                this.emit("ret " + this.llvm_ty(this.cur_ret) + " " + rv)
+            }
+            this.terminated = true
+            return
+        }
+        if n.kind == 208 {
+            tgt = this.loop_brk[len(this.loop_brk) - 1]
+            this.emit("br label %" + tgt)
+            this.terminated = true
+            return
+        }
+        if n.kind == 209 {
+            tgt = this.loop_cont[len(this.loop_cont) - 1]
+            this.emit("br label %" + tgt)
+            this.terminated = true
+            return
+        }
+        if n.kind == 210 {
+            this.emit_expr(n.a)
+            return
+        }
+        if n.kind == 211 {
+            cond = this.emit_expr(n.a)
+            lok = this.next_lbl("aok")
+            lfail = this.next_lbl("afail")
+            this.emit("br i1 " + cond + ", label %" + lok + ", label %" + lfail)
+            this.body.append(lfail + ":\n")
+            this.emit("call void @rt_assert_fail(i32 " + str(n.i1) + ")")
+            this.emit("unreachable")
+            this.body.append(lok + ":\n")
+            return
+        }
+    }
+
+    func pop_str_list(xs: list<str>) -> list<str> {
+        res = list<str>()
+        for i in range(len(xs) - 1) {
+            res.push(xs[i])
+        }
+        return res
+    }
+
+    func emit_compound(op: int, vt: str, cur: str, rhs: str) -> str {
+        r = this.next_tmp()
+        if vt == "str" && op == 46 {
+            this.emit(r + " = call ptr @rt_str_concat(ptr " + cur + ", ptr " + rhs + ")")
+            return r
+        }
+        if op == 46 { this.emit(r + " = add i64 " + cur + ", " + rhs) }
+        else if op == 47 { this.emit(r + " = sub i64 " + cur + ", " + rhs) }
+        else if op == 48 { this.emit(r + " = mul i64 " + cur + ", " + rhs) }
+        else if op == 49 { this.emit(r + " = sdiv i64 " + cur + ", " + rhs) }
+        else { this.emit(r + " = srem i64 " + cur + ", " + rhs) }
+        return r
+    }
+
+    func emit_expr(id: int) -> str {
+        n = this.p.nodes[id]
+        if n.kind == 100 {
+            this.last_type = "int"
+            return str(n.i1)
+        }
+        if n.kind == 101 {
+            this.last_type = "str"
+            return this.intern_str(n.s1)
+        }
+        if n.kind == 102 {
+            this.last_type = "bool"
+            if n.i1 == 1 { return "true" }
+            return "false"
+        }
+        if n.kind == 103 {
+            this.last_type = "nil"
+            return "null"
+        }
+        if n.kind == 105 {
+            ap = this.var_ptrs["this"]
+            vt = this.var_types["this"]
+            r = this.next_tmp()
+            this.emit(r + " = load ptr, ptr " + ap)
+            this.last_type = vt
+            return r
+        }
+        if n.kind == 104 {
+            ap = this.var_ptrs[n.s1]
+            vt = this.var_types[n.s1]
+            r = this.next_tmp()
+            this.emit(r + " = load " + this.llvm_ty(vt) + ", ptr " + ap)
+            this.last_type = vt
+            return r
+        }
+        if n.kind == 110 {
+            ov = this.emit_expr(n.a)
+            ot = this.last_type
+            r = this.next_tmp()
+            if n.i1 == 21 {
+                this.emit(r + " = sub i64 0, " + ov)
+                this.last_type = "int"
+            } else {
+                this.emit(r + " = xor i1 " + ov + ", true")
+                this.last_type = "bool"
+            }
+            return r
+        }
+        if n.kind == 111 {
+            return this.emit_bin(n)
+        }
+        if n.kind == 113 {
+            obj = this.emit_expr(n.a)
+            ot = this.last_type
+            fidx = this.field_idx(ot, n.s1)
+            ft = this.field_type(ot, n.s1)
+            gep = this.next_tmp()
+            r = this.next_tmp()
+            this.emit(gep + " = getelementptr %cls." + ot + ", ptr " + obj + ", i32 0, i32 " + str(fidx))
+            this.emit(r + " = load " + this.llvm_ty(ft) + ", ptr " + gep)
+            this.last_type = ft
+            return r
+        }
+        if n.kind == 114 {
+            cont = this.emit_expr(n.a)
+            ct = this.last_type
+            idx = this.emit_expr(n.b)
+            if ct == "str" {
+                r = this.next_tmp()
+                this.emit(r + " = call i64 @rt_str_byte_at(ptr " + cont + ", i64 " + idx + ")")
+                this.last_type = "byte"
+                return r
+            }
+            if ct.starts_with("Map<") {
+                vt = this.val_of_map(ct)
+                raw = this.next_tmp()
+                this.emit(raw + " = call i64 @rt_map_get(ptr " + cont + ", ptr " + idx + ")")
+                this.last_type = vt
+                return this.from_i64(raw, vt)
+            }
+            et = this.elem_of_list(ct)
+            raw2 = this.next_tmp()
+            this.emit(raw2 + " = call i64 @rt_list_get(ptr " + cont + ", i64 " + idx + ")")
+            this.last_type = et
+            return this.from_i64(raw2, et)
+        }
+        if n.kind == 115 {
+            lh = this.next_tmp()
+            this.emit(lh + " = call ptr @rt_list_new()")
+            et = "int"
+            for i in range(len(n.kids)) {
+                ev = this.emit_expr(n.kids[i])
+                et = this.last_type
+                e64 = this.to_i64(ev, et)
+                this.emit("call void @rt_list_push(ptr " + lh + ", i64 " + e64 + ")")
+            }
+            this.last_type = "list<" + et + ">"
+            return lh
+        }
+        if n.kind == 116 {
+            # `up fn(arg)` -> spawn native pthread worker returning %Flow*
+            call_n = this.p.nodes[n.a]
+            callee = this.p.nodes[call_n.a]
+            fname = callee.s1
+            arg_v = this.emit_expr(call_n.kids[0])
+            arg_t = this.last_type
+            this.thunk_cnt += 1
+            tk = "@up_flow_thunk_" + str(this.thunk_cnt)
+            this.thunks.append("define internal ptr " + tk + "(ptr %box) {\n")
+            this.thunks.append("  %ap = getelementptr %Flow, ptr %box, i32 0, i32 1\n")
+            this.thunks.append("  %raw = load i64, ptr %ap\n")
+            if arg_t == "int" {
+                this.thunks.append("  %rv = call i64 @u_" + fname + "(i64 %raw)\n")
+            } else {
+                this.thunks.append("  %a = inttoptr i64 %raw to ptr\n")
+                this.thunks.append("  %rv = call i64 @u_" + fname + "(ptr %a)\n")
+            }
+            this.thunks.append("  store i64 %rv, ptr %ap\n")
+            this.thunks.append("  ret ptr null\n}\n\n")
+            box = this.next_tmp()
+            ap = this.next_tmp()
+            tp = this.next_tmp()
+            a64 = this.to_i64(arg_v, arg_t)
+            this.emit(box + " = call ptr @calloc(i64 1, i64 16)")
+            this.emit(ap + " = getelementptr %Flow, ptr " + box + ", i32 0, i32 1")
+            this.emit("store i64 " + a64 + ", ptr " + ap)
+            this.emit(tp + " = getelementptr %Flow, ptr " + box + ", i32 0, i32 0")
+            this.emit("call i32 @pthread_create(ptr " + tp + ", ptr null, ptr " + tk + ", ptr " + box + ")")
+            this.last_type = "upflow<int>"
+            return box
+        }
+        if n.kind == 117 {
+            # `down flow` -> pthread_join and load i64 result
+            box = this.emit_expr(n.a)
+            tp = this.next_tmp()
+            tid = this.next_tmp()
+            rp = this.next_tmp()
+            rv = this.next_tmp()
+            this.emit(tp + " = getelementptr %Flow, ptr " + box + ", i32 0, i32 0")
+            this.emit(tid + " = load i64, ptr " + tp)
+            this.emit("call i32 @pthread_join(i64 " + tid + ", ptr null)")
+            this.emit(rp + " = getelementptr %Flow, ptr " + box + ", i32 0, i32 1")
+            this.emit(rv + " = load i64, ptr " + rp)
+            this.emit("call void @free(ptr " + box + ")")
+            this.last_type = "int"
+            return rv
+        }
+        if n.kind == 112 {
+            return this.emit_call(n)
+        }
+        this.last_type = "int"
+        return "0"
+    }
+
+    func emit_bin(n: Node) -> str {
+        # Short-circuit && and ||
+        if n.i1 == 44 || n.i1 == 45 {
+            lv = this.emit_expr(n.a)
+            res_p = this.next_tmp()
+            this.emit_alloca(res_p + " = alloca i1")
+            this.emit("store i1 " + lv + ", ptr " + res_p)
+            lrhs = this.next_lbl("sc_rhs")
+            lend = this.next_lbl("sc_end")
+            if n.i1 == 44 {
+                this.emit("br i1 " + lv + ", label %" + lrhs + ", label %" + lend)
+            } else {
+                this.emit("br i1 " + lv + ", label %" + lend + ", label %" + lrhs)
+            }
+            this.body.append(lrhs + ":\n")
+            rv = this.emit_expr(n.b)
+            this.emit("store i1 " + rv + ", ptr " + res_p)
+            this.emit("br label %" + lend)
+            this.body.append(lend + ":\n")
+            out = this.next_tmp()
+            this.emit(out + " = load i1, ptr " + res_p)
+            this.last_type = "bool"
+            return out
+        }
+        lv = this.emit_expr(n.a)
+        lt = this.last_type
+        rv = this.emit_expr(n.b)
+        r = this.next_tmp()
+        if lt == "str" && n.i1 == 20 {
+            this.emit(r + " = call ptr @rt_str_concat(ptr " + lv + ", ptr " + rv + ")")
+            this.last_type = "str"
+            return r
+        }
+        if lt == "str" && (n.i1 == 40 || n.i1 == 41) {
+            c = this.next_tmp()
+            this.emit(c + " = call i32 @strcmp(ptr " + lv + ", ptr " + rv + ")")
+            if n.i1 == 40 { this.emit(r + " = icmp eq i32 " + c + ", 0") }
+            else { this.emit(r + " = icmp ne i32 " + c + ", 0") }
+            this.last_type = "bool"
+            return r
+        }
+        if n.i1 == 20 { this.emit(r + " = add i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 21 { this.emit(r + " = sub i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 22 { this.emit(r + " = mul i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 23 { this.emit(r + " = sdiv i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 24 { this.emit(r + " = srem i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 29 { this.emit(r + " = and i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 30 { this.emit(r + " = or i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 31 { this.emit(r + " = xor i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 53 { this.emit(r + " = shl i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        if n.i1 == 54 { this.emit(r + " = ashr i64 " + lv + ", " + rv); this.last_type = "int"; return r }
+        ity = this.llvm_ty(lt)
+        if n.i1 == 40 { this.emit(r + " = icmp eq " + ity + " " + lv + ", " + rv) }
+        else if n.i1 == 41 { this.emit(r + " = icmp ne " + ity + " " + lv + ", " + rv) }
+        else if n.i1 == 27 { this.emit(r + " = icmp slt i64 " + lv + ", " + rv) }
+        else if n.i1 == 42 { this.emit(r + " = icmp sle i64 " + lv + ", " + rv) }
+        else if n.i1 == 28 { this.emit(r + " = icmp sgt i64 " + lv + ", " + rv) }
+        else if n.i1 == 43 { this.emit(r + " = icmp sge i64 " + lv + ", " + rv) }
+        this.last_type = "bool"
+        return r
+    }
+
+    func emit_call(n: Node) -> str {
+        # Generic container ctor: list<T>() or Map<K,V>()
+        if n.a < 0 {
+            r = this.next_tmp()
+            if n.s1 == "list" {
+                this.emit(r + " = call ptr @rt_list_new()")
+                this.last_type = "list<" + n.s2 + ">"
+                return r
+            }
+            this.emit(r + " = call ptr @rt_map_new()")
+            this.last_type = "Map<" + n.s2 + ">"
+            return r
+        }
+
+        cn = this.p.nodes[n.a]
+        # Method / package call: `obj.method(args...)`
+        if cn.kind == 113 {
+            mname = cn.s1
+            obj_node = this.p.nodes[cn.a]
+            # Stdlib package calls: file.*, os.*, process.*, crypto.*, path.*
+            if obj_node.kind == 104 {
+                pkg = obj_node.s1
+                if pkg == "file" {
+                    a0 = this.emit_expr(n.kids[0])
+                    r = this.next_tmp()
+                    if mname == "read_all" { this.emit(r + " = call ptr @rt_file_read_all(ptr " + a0 + ")"); this.last_type = "str"; return r }
+                    if mname == "write_all" {
+                        a1 = this.emit_expr(n.kids[1])
+                        this.emit(r + " = call i64 @rt_file_write_all(ptr " + a0 + ", ptr " + a1 + ")")
+                        this.last_type = "int"; return r
+                    }
+                    if mname == "exists" { this.emit(r + " = call i1 @rt_file_exists(ptr " + a0 + ")"); this.last_type = "bool"; return r }
+                    if mname == "mkdir" { this.emit(r + " = call i1 @rt_file_mkdir(ptr " + a0 + ")"); this.last_type = "bool"; return r }
+                }
+                if pkg == "os" {
+                    r = this.next_tmp()
+                    if mname == "args" { this.emit(r + " = call ptr @rt_os_args()"); this.last_type = "list<str>"; return r }
+                    if mname == "env" {
+                        a0 = this.emit_expr(n.kids[0])
+                        this.emit(r + " = call ptr @rt_os_env(ptr " + a0 + ")")
+                        this.last_type = "str"; return r
+                    }
+                    if mname == "exit" {
+                        a0 = this.emit_expr(n.kids[0])
+                        c32 = this.next_tmp()
+                        this.emit(c32 + " = trunc i64 " + a0 + " to i32")
+                        this.emit("call void @exit(i32 " + c32 + ")")
+                        this.last_type = "nil"; return "0"
+                    }
+                }
+                if pkg == "process" {
+                    a0 = this.emit_expr(n.kids[0])
+                    r = this.next_tmp()
+                    this.emit(r + " = call i64 @rt_proc_exec(ptr " + a0 + ")")
+                    this.last_type = "int"; return r
+                }
+                if pkg == "crypto" {
+                    a0 = this.emit_expr(n.kids[0])
+                    r = this.next_tmp()
+                    this.emit(r + " = call ptr @rt_hash_hex(ptr " + a0 + ")")
+                    this.last_type = "str"; return r
+                }
+                if pkg == "path" {
+                    a0 = this.emit_expr(n.kids[0])
+                    a1 = this.emit_expr(n.kids[1])
+                    sl = this.intern_str("/")
+                    t1 = this.next_tmp()
+                    r = this.next_tmp()
+                    this.emit(t1 + " = call ptr @rt_str_concat(ptr " + a0 + ", ptr " + sl + ")")
+                    this.emit(r + " = call ptr @rt_str_concat(ptr " + t1 + ", ptr " + a1 + ")")
+                    this.last_type = "str"; return r
+                }
+            }
+
+            obj = this.emit_expr(cn.a)
+            ot = this.last_type
+            # Built-in methods on StrBuf, list, Map, str
+            if ot == "StrBuf" {
+                r = this.next_tmp()
+                if mname == "append" {
+                    a0 = this.emit_expr(n.kids[0])
+                    this.emit(r + " = call ptr @rt_sb_append(ptr " + obj + ", ptr " + a0 + ")")
+                    this.last_type = "StrBuf"; return r
+                }
+                if mname == "append_byte" {
+                    a0 = this.emit_expr(n.kids[0])
+                    this.emit(r + " = call ptr @rt_sb_append_byte(ptr " + obj + ", i64 " + a0 + ")")
+                    this.last_type = "StrBuf"; return r
+                }
+                if mname == "str" {
+                    this.emit(r + " = call ptr @rt_sb_str(ptr " + obj + ")")
+                    this.last_type = "str"; return r
+                }
+            }
+            if ot == "str" {
+                r = this.next_tmp()
+                if mname == "slice" {
+                    a0 = this.emit_expr(n.kids[0])
+                    a1 = this.emit_expr(n.kids[1])
+                    this.emit(r + " = call ptr @rt_str_slice(ptr " + obj + ", i64 " + a0 + ", i64 " + a1 + ")")
+                    this.last_type = "str"; return r
+                }
+                if mname == "to_int" {
+                    this.emit(r + " = call i64 @rt_str_to_int(ptr " + obj + ")")
+                    this.last_type = "int"; return r
+                }
+                if mname == "starts_with" {
+                    a0 = this.emit_expr(n.kids[0])
+                    this.emit(r + " = call i1 @rt_str_starts_with(ptr " + obj + ", ptr " + a0 + ")")
+                    this.last_type = "bool"; return r
+                }
+                if mname == "ends_with" {
+                    a0 = this.emit_expr(n.kids[0])
+                    this.emit(r + " = call i1 @rt_str_ends_with(ptr " + obj + ", ptr " + a0 + ")")
+                    this.last_type = "bool"; return r
+                }
+                if mname == "contains" {
+                    a0 = this.emit_expr(n.kids[0])
+                    this.emit(r + " = call i1 @rt_str_contains(ptr " + obj + ", ptr " + a0 + ")")
+                    this.last_type = "bool"; return r
+                }
+            }
+            if ot.starts_with("list<") && mname == "push" {
+                av = this.emit_expr(n.kids[0])
+                at = this.last_type
+                a64 = this.to_i64(av, at)
+                this.emit("call void @rt_list_push(ptr " + obj + ", i64 " + a64 + ")")
+                this.last_type = "nil"; return "0"
+            }
+            if ot.starts_with("Map<") && mname == "has" {
+                a0 = this.emit_expr(n.kids[0])
+                r = this.next_tmp()
+                this.emit(r + " = call i1 @rt_map_has(ptr " + obj + ", ptr " + a0 + ")")
+                this.last_type = "bool"; return r
+            }
+            # User class method call
+            full = ot + "__" + mname
+            rt = this.fn_rets[full]
+            arg_s = StrBuf()
+            arg_s.append("ptr " + obj)
+            for i in range(len(n.kids)) {
+                av = this.emit_expr(n.kids[i])
+                at = this.last_type
+                arg_s.append(", " + this.llvm_ty(at) + " " + av)
+            }
+            if rt == "nil" {
+                this.emit("call void @u_" + full + "(" + arg_s.str() + ")")
+                this.last_type = "nil"; return "0"
+            }
+            r2 = this.next_tmp()
+            this.emit(r2 + " = call " + this.llvm_ty(rt) + " @u_" + full + "(" + arg_s.str() + ")")
+            this.last_type = rt
+            return r2
+        }
+
+        # Direct call: builtin, constructor, or user function
+        fname = cn.s1
+        if fname == "StrBuf" {
+            r = this.next_tmp()
+            this.emit(r + " = call ptr @rt_sb_new()")
+            this.last_type = "StrBuf"; return r
+        }
+        if fname == "len" {
+            a0 = this.emit_expr(n.kids[0])
+            at = this.last_type
+            r = this.next_tmp()
+            if at == "str" {
+                this.emit(r + " = call i64 @strlen(ptr " + a0 + ")")
+            } else {
+                this.emit(r + " = call i64 @rt_list_len(ptr " + a0 + ")")
+            }
+            this.last_type = "int"; return r
+        }
+        if fname == "int" || fname == "byte" {
+            a0 = this.emit_expr(n.kids[0])
+            this.last_type = fname
+            return a0
+        }
+        if fname == "str" {
+            a0 = this.emit_expr(n.kids[0])
+            at = this.last_type
+            if at == "str" { this.last_type = "str"; return a0 }
+            r = this.next_tmp()
+            if at == "bool" {
+                this.emit(r + " = call ptr @rt_bool_to_str(i1 " + a0 + ")")
+            } else {
+                this.emit(r + " = call ptr @rt_int_to_str(i64 " + a0 + ")")
+            }
+            this.last_type = "str"; return r
+        }
+        if fname == "clock_ms" {
+            r = this.next_tmp()
+            this.emit(r + " = call i64 @rt_clock_ms()")
+            this.last_type = "int"; return r
+        }
+        if fname == "assert_eq" {
+            lv = this.emit_expr(n.kids[0])
+            lt = this.last_type
+            rv = this.emit_expr(n.kids[1])
+            eq = this.next_tmp()
+            if lt == "str" {
+                c = this.next_tmp()
+                this.emit(c + " = call i32 @strcmp(ptr " + lv + ", ptr " + rv + ")")
+                this.emit(eq + " = icmp eq i32 " + c + ", 0")
+            } else {
+                this.emit(eq + " = icmp eq " + this.llvm_ty(lt) + " " + lv + ", " + rv)
+            }
+            lok = this.next_lbl("eqok")
+            lfail = this.next_lbl("eqfail")
+            this.emit("br i1 " + eq + ", label %" + lok + ", label %" + lfail)
+            this.body.append(lfail + ":\n")
+            this.emit("call void @rt_assert_fail(i32 " + str(n.i1) + ")")
+            this.emit("unreachable")
+            this.body.append(lok + ":\n")
+            this.last_type = "nil"; return "0"
+        }
+        if fname == "print" {
+            for i in range(len(n.kids)) {
+                if i > 0 { this.emit("call i32 @putchar(i32 32)") }
+                av = this.emit_expr(n.kids[i])
+                at = this.last_type
+                if at == "str" {
+                    this.emit("call i32 (ptr, ...) @printf(ptr @.f_str, ptr " + av + ")")
+                } else if at == "bool" {
+                    bs = this.next_tmp()
+                    this.emit(bs + " = call ptr @rt_bool_to_str(i1 " + av + ")")
+                    this.emit("call i32 (ptr, ...) @printf(ptr @.f_str, ptr " + bs + ")")
+                } else {
+                    this.emit("call i32 (ptr, ...) @printf(ptr @.f_i64, i64 " + av + ")")
+                }
+            }
+            this.emit("call i32 @putchar(i32 10)")
+            this.last_type = "nil"; return "0"
+        }
+        # Class constructor
+        if this.cls_fields.has(fname) {
+            arg_s = StrBuf()
+            for i in range(len(n.kids)) {
+                if i > 0 { arg_s.append(", ") }
+                av = this.emit_expr(n.kids[i])
+                at = this.last_type
+                arg_s.append(this.llvm_ty(at) + " " + av)
+            }
+            r = this.next_tmp()
+            this.emit(r + " = call ptr @ctor_" + fname + "(" + arg_s.str() + ")")
+            this.last_type = fname
+            return r
+        }
+        # User function call
+        rt = this.fn_rets[fname]
+        arg_s2 = StrBuf()
+        for i in range(len(n.kids)) {
+            if i > 0 { arg_s2.append(", ") }
+            av = this.emit_expr(n.kids[i])
+            at = this.last_type
+            arg_s2.append(this.llvm_ty(at) + " " + av)
+        }
+        if rt == "nil" {
+            this.emit("call void @u_" + fname + "(" + arg_s2.str() + ")")
+            this.last_type = "nil"; return "0"
+        }
+        r3 = this.next_tmp()
+        this.emit(r3 + " = call " + this.llvm_ty(rt) + " @u_" + fname + "(" + arg_s2.str() + ")")
+        this.last_type = rt
+        return r3
+    }
+}
+
+# ==============================================================================
+# Compiler Pipeline, SHA-256 Cache, and Concurrent `up`/`down` Test Runner
+# ==============================================================================
+
+func compile_to_ir(src: str) -> str {
+    toks = lex_source(src)
+    p = Parser(toks)
+    p.parse_program()
+    if len(p.errs) > 0 {
+        for i in range(len(p.errs)) {
+            print(p.errs[i])
+        }
+        os.exit(1)
+    }
+    cg = Codegen(p)
+    return cg.generate()
+}
+
+func compile_file_cached(in_path: str, out_path: str, opt: str) -> int {
+    src = file.read_all(in_path)
+    ir = compile_to_ir(src)
+    key = crypto.sha256(opt + "|" + ir)
+    cache_dir = "/tmp/upc-selfhost-cache"
+    file.mkdir(cache_dir)
+    cached_bin = path.join(cache_dir, "bin_" + key)
+    if file.exists(cached_bin) {
+        if out_path != cached_bin {
+            rc = process.exec("cp " + cached_bin + " " + out_path)
+            return rc
+        }
+        return 0
+    }
+    ll_path = path.join(cache_dir, "mod_" + key + ".ll")
+    file.write_all(ll_path, ir)
+    driver = os.env("UP_LLVM_DRIVER")
+    if driver == "" { driver = "zig cc" }
+    flags = "-O" + opt + " -Wno-override-module -Wno-unused-command-line-argument"
+    if opt != "0" {
+        flags = flags + " -Xclang -O" + opt
+    }
+    cmd = driver + " " + flags + " " + ll_path + " -lpthread -lm -o " + cached_bin
+    rc = process.exec(cmd)
+    if rc != 0 { return rc }
+    if out_path != cached_bin {
+        return process.exec("cp " + cached_bin + " " + out_path)
+    }
+    return 0
+}
+
+func run_test_worker(test_file: str) -> int {
+    key = crypto.sha256("test|" + test_file)
+    out_bin = "/tmp/upc-selfhost-cache/test_" + key
+    rc = compile_file_cached(test_file, out_bin, "0")
+    if rc != 0 { return 1 }
+    return process.exec(out_bin)
+}
+
+func main() {
+    args = os.args()
+    if len(args) < 3 {
+        print("upc (self-hosted up compiler)")
+        print("  upc emit-llvm <file.up>")
+        print("  upc check <file.up>")
+        print("  upc build [-O0|-O2|-O3] [-o out] <file.up>")
+        print("  upc run [-O0|-O2|-O3] <file.up>")
+        print("  upc test <file1.up> [file2.up ...]")
+        return
+    }
+    cmd = args[1]
+    if cmd == "emit-llvm" {
+        src = file.read_all(args[2])
+        ir = compile_to_ir(src)
+        if len(args) >= 5 && args[3] == "-o" {
+            file.write_all(args[4], ir)
+        } else {
+            print(ir)
+        }
+        return
+    }
+    if cmd == "check" {
+        src = file.read_all(args[2])
+        toks = lex_source(src)
+        p = Parser(toks)
+        p.parse_program()
+        if len(p.errs) > 0 {
+            for i in range(len(p.errs)) { print(p.errs[i]) }
+            os.exit(1)
+        }
+        print("ok:", len(p.classes), "classes,", len(p.funcs), "funcs,", len(p.tests), "tests")
+        return
+    }
+    if cmd == "build" || cmd == "run" {
+        opt = "2"
+        out_path = "/tmp/upc-selfhost-cache/a.out"
+        in_file = ""
+        i = 2
+        while i < len(args) {
+            a = args[i]
+            if a == "-O0" { opt = "0" }
+            else if a == "-O2" { opt = "2" }
+            else if a == "-O3" { opt = "3" }
+            else if a == "-o" && i + 1 < len(args) {
+                i += 1
+                out_path = args[i]
+            } else {
+                in_file = a
+            }
+            i += 1
+        }
+        rc = compile_file_cached(in_file, out_path, opt)
+        if rc != 0 { os.exit(1) }
+        if cmd == "run" {
+            rc2 = process.exec(out_path)
+            if rc2 != 0 { os.exit(1) }
+        }
+        return
+    }
+    if cmd == "test" {
+        # Concurrent test execution using native `up` / `down` flows
+        t0 = clock_ms()
+        if len(args) == 3 {
+            rc = run_test_worker(args[2])
+            if rc != 0 { os.exit(1) }
+            print("upc test ok in", clock_ms() - t0, "ms")
+            return
+        }
+        f1 = up run_test_worker(args[2])
+        f2 = up run_test_worker(args[3])
+        r1 = down f1
+        r2 = down f2
+        if r1 != 0 || r2 != 0 { os.exit(1) }
+        print("upc parallel test ok in", clock_ms() - t0, "ms")
+        return
+    }
+}

@@ -510,37 +510,37 @@ check:
   br i1 %live, label %run_deinit_check, label %done
 run_deinit_check:
   store i8 1, ptr %dest_p
-  %deinit_p = getelementptr %UpSlot, ptr %s, i32 0, i32 9
-  %deinit = load ptr, ptr %deinit_p
-  %has_deinit = icmp ne ptr %deinit, null
-  br i1 %has_deinit, label %call_deinit, label %collect_check
-call_deinit:
-  %gen_p0 = getelementptr %UpSlot, ptr %s, i32 0, i32 1
-  %gen0 = load i32, ptr %gen_p0
-  %gen0_64 = zext i32 %gen0 to i64
-  %gen_hi = shl i64 %gen0_64, 32
-  %h = or i64 %gen_hi, %i64
-  call void %deinit(i64 %h)
-  br label %collect_check
-collect_check:
-  ; Re-fetch slot pointer in case deinit grew g_slots!
-  %slots2 = load ptr, ptr @up_g_slots
-  %s2 = getelementptr %UpSlot, ptr %slots2, i64 %i64
   %cctx = alloca %UpCollectCtx, align 8
-  %visit_p = getelementptr %UpSlot, ptr %s2, i32 0, i32 10
+  %visit_p = getelementptr %UpSlot, ptr %s, i32 0, i32 10
   %visit = load ptr, ptr %visit_p
-  %pay_p = getelementptr %UpSlot, ptr %s2, i32 0, i32 0
+  %pay_p = getelementptr %UpSlot, ptr %s, i32 0, i32 0
   %pay = load ptr, ptr %pay_p
   %has_v = icmp ne ptr %visit, null
   %has_p = icmp ne ptr %pay, null
   %do_c1 = and i1 %cascade, %has_v
   %do_c = and i1 %do_c1, %has_p
-  br i1 %do_c, label %do_collect, label %teardown
+  br i1 %do_c, label %do_collect, label %deinit_check
 do_collect:
   store %UpCollectCtx zeroinitializer, ptr %cctx
   %excl_p = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 3
   store i32 %exclude_slot, ptr %excl_p
   call void %visit(ptr %pay, ptr @up_collect_unique_cb, ptr @up_noop_str_cb, ptr %cctx)
+  br label %deinit_check
+deinit_check:
+  ; Re-fetch slot pointer before calling deinit
+  %slots2 = load ptr, ptr @up_g_slots
+  %s2 = getelementptr %UpSlot, ptr %slots2, i64 %i64
+  %deinit_p = getelementptr %UpSlot, ptr %s2, i32 0, i32 9
+  %deinit = load ptr, ptr %deinit_p
+  %has_deinit = icmp ne ptr %deinit, null
+  br i1 %has_deinit, label %call_deinit, label %teardown
+call_deinit:
+  %gen_p0 = getelementptr %UpSlot, ptr %s2, i32 0, i32 1
+  %gen0 = load i32, ptr %gen_p0
+  %gen0_64 = zext i32 %gen0 to i64
+  %gen_hi = shl i64 %gen0_64, 32
+  %h = or i64 %gen_hi, %i64
+  call void %deinit(i64 %h)
   br label %teardown
 teardown:
   %slots3 = load ptr, ptr @up_g_slots
@@ -1767,10 +1767,13 @@ setup:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
   %data = load ptr, ptr %dp
   %len = load i64, ptr %lp
+  %dnull = icmp eq ptr %data, null
+  br i1 %dnull, label %done, label %setup_go
+setup_go:
   %is_h = icmp eq i8 %ek, 1
   br i1 %is_h, label %hloop, label %sloop
 hloop:
-  %hi = phi i64 [ 0, %setup ], [ %hi_next, %hbody ]
+  %hi = phi i64 [ 0, %setup_go ], [ %hi_next, %hbody ]
   %hdone = icmp uge i64 %hi, %len
   br i1 %hdone, label %done, label %hbody
 hbody:
@@ -1780,7 +1783,7 @@ hbody:
   %hi_next = add i64 %hi, 1
   br label %hloop
 sloop:
-  %si = phi i64 [ 0, %setup ], [ %si_next, %sbody ]
+  %si = phi i64 [ 0, %setup_go ], [ %si_next, %sbody ]
   %sdone = icmp uge i64 %si, %len
   br i1 %sdone, label %done, label %sbody
 sbody:
@@ -1952,6 +1955,72 @@ entry:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
   %len = load i64, ptr %lp, !tbaa !15
   ret i64 %len
+}
+
+; Convert list<T> or array[T|M] into fixed-length array[T|N] (or growable list<T> copy when target_len < 0)
+; Truncates when src.len > target_len, zero/empty-pads when src.len < target_len.
+define internal i64 @up_list_fit_array(i64 %src_h, i64 %target_len, i64 %elem_size, i8 %elem_kind, i32 %line, i32 %col) {
+entry:
+  %src_p = call ptr @up_deref(i64 %src_h, i32 2147483647, i32 %line, i32 %col)
+  %slp = getelementptr %UpList, ptr %src_p, i32 0, i32 1
+  %sdp = getelementptr %UpList, ptr %src_p, i32 0, i32 0
+  %slen = load i64, ptr %slp
+  %sdata = load ptr, ptr %sdp
+  %keep_len = icmp slt i64 %target_len, 0
+  %out_len = select i1 %keep_len, i64 %slen, i64 %target_len
+  %sc = call i32 @up_scope_current()
+  %dst_h = call i64 @up_list_new(i32 %sc, i64 %out_len, i64 %elem_size, i8 %elem_kind, i32 %line, i32 %col)
+  %dst_p = call ptr @up_deref(i64 %dst_h, i32 2147483647, i32 %line, i32 %col)
+  %ddp = getelementptr %UpList, ptr %dst_p, i32 0, i32 0
+  %ddata = load ptr, ptr %ddp
+  %less = icmp ult i64 %slen, %out_len
+  %copy_n = select i1 %less, i64 %slen, i64 %out_len
+  %is_prim = icmp eq i8 %elem_kind, 0
+  br i1 %is_prim, label %prim_copy, label %managed_loop_pre
+prim_copy:
+  %has_copy = icmp ugt i64 %copy_n, 0
+  br i1 %has_copy, label %do_memcpy, label %done
+do_memcpy:
+  %bytes = mul i64 %copy_n, %elem_size
+  %mc = call ptr @memcpy(ptr %ddata, ptr %sdata, i64 %bytes)
+  br label %done
+managed_loop_pre:
+  %is_handle = icmp eq i8 %elem_kind, 1
+  br label %mloop
+mloop:
+  %i = phi i64 [ 0, %managed_loop_pre ], [ %i_next, %mlatch ]
+  %mdone = icmp uge i64 %i, %out_len
+  br i1 %mdone, label %done, label %mbody
+mbody:
+  %in_src = icmp ult i64 %i, %copy_n
+  br i1 %is_handle, label %m_handle, label %m_str
+m_handle:
+  br i1 %in_src, label %mh_copy, label %mlatch
+mh_copy:
+  %shp = getelementptr i64, ptr %sdata, i64 %i
+  %dhp = getelementptr i64, ptr %ddata, i64 %i
+  %hv = load i64, ptr %shp
+  call void @up_mark_shared(i64 %hv)
+  call void @up_promote(i64 %hv, i32 %sc)
+  store i64 %hv, ptr %dhp
+  br label %mlatch
+m_str:
+  %dsp = getelementptr ptr, ptr %ddata, i64 %i
+  br i1 %in_src, label %ms_copy, label %ms_pad
+ms_copy:
+  %ssp = getelementptr ptr, ptr %sdata, i64 %i
+  %sv = load ptr, ptr %ssp
+  call void @up_str_promote(ptr %sv, i32 %sc)
+  store ptr %sv, ptr %dsp
+  br label %mlatch
+ms_pad:
+  store ptr @.rt_str_empty, ptr %dsp
+  br label %mlatch
+mlatch:
+  %i_next = add i64 %i, 1
+  br label %mloop
+done:
+  ret i64 %dst_h
 }
 
 define internal i64 @up_list_repeat(i64 %h, i64 %count, i32 %line, i32 %col) {
