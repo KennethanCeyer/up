@@ -1,11 +1,12 @@
 # Self-hosted Language Server Protocol (JSON-RPC 2.0) server (`up lsp`)
 
 import io
-import lexFile from lexer
+import lexFile, lexFileWithDiags from lexer
 import Parser from parser
 import TypeChecker from types
 import BorrowChecker from borrow
 import loaderParseWithImports from loader
+import Diag, diagFormatLspItem, diagDedup from diag
 
 func lspJsonEscape(s: str) -> str {
     sb = StrBuf()
@@ -47,6 +48,42 @@ func lspUriToPath(uri: str) -> str {
     return uri
 }
 
+func lspHexDigit(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+func lspParseHex4(s: str, off: int) -> int {
+    if off + 4 > len(s) { return -1 }
+    v = 0
+    for k in range(4) {
+        d = lspHexDigit(s.byteAt(off + k))
+        if d < 0 { return -1 }
+        v = (v << 4) | d
+    }
+    return v
+}
+
+func lspAppendUtf8(sb: StrBuf, cp: int) -> nil {
+    if cp < 128 {
+        sb.appendByte(byte(cp))
+    } else if cp < 2048 {
+        sb.appendByte(byte(192 | (cp >> 6)))
+        sb.appendByte(byte(128 | (cp & 63)))
+    } else if cp < 65536 {
+        sb.appendByte(byte(224 | (cp >> 12)))
+        sb.appendByte(byte(128 | ((cp >> 6) & 63)))
+        sb.appendByte(byte(128 | (cp & 63)))
+    } else {
+        sb.appendByte(byte(240 | (cp >> 18)))
+        sb.appendByte(byte(128 | ((cp >> 12) & 63)))
+        sb.appendByte(byte(128 | ((cp >> 6) & 63)))
+        sb.appendByte(byte(128 | (cp & 63)))
+    }
+}
+
 func lspFindStr(body: str, key: str) -> str {
     pat = "\"" + key + "\""
     n = len(body)
@@ -63,17 +100,37 @@ func lspFindStr(body: str, key: str) -> str {
                     st += 1
                     j = st
                     sb = StrBuf()
-                    while j < n && body[j] != "\"" {
-                        if body[j] == "\\" && j + 1 < n {
+                    while j < n && body.byteAt(j) != 34 {
+                        if body.byteAt(j) == 92 && j + 1 < n {
                             j += 1
-                            ec = body[j]
-                            if ec == "n" { sb.append("\n") }
-                            else if ec == "t" { sb.append("\t") }
-                            else if ec == "r" { sb.append("\r") }
-                            else { sb.append(ec) }
-                            j += 1
+                            eb = body.byteAt(j)
+                            if eb == 110 { sb.appendByte(byte(10)); j += 1 }
+                            else if eb == 116 { sb.appendByte(byte(9)); j += 1 }
+                            else if eb == 114 { sb.appendByte(byte(13)); j += 1 }
+                            else if eb == 117 && j + 4 < n {
+                                u1 = lspParseHex4(body, j + 1)
+                                if u1 >= 0 {
+                                    j += 5
+                                    if u1 >= 55296 && u1 <= 56319 && j + 5 < n && body.byteAt(j) == 92 && body.byteAt(j + 1) == 117 {
+                                        u2 = lspParseHex4(body, j + 2)
+                                        if u2 >= 56320 && u2 <= 57343 {
+                                            cp = 65536 + ((u1 - 55296) << 10) + (u2 - 56320)
+                                            lspAppendUtf8(sb, cp)
+                                            j += 6
+                                            continue
+                                        }
+                                    }
+                                    lspAppendUtf8(sb, u1)
+                                    continue
+                                }
+                                sb.appendByte(byte(eb))
+                                j += 1
+                            } else {
+                                sb.appendByte(byte(eb))
+                                j += 1
+                            }
                         } else {
-                            sb.append(body[j])
+                            sb.appendByte(byte(body.byteAt(j)))
                             j += 1
                         }
                     }
@@ -214,14 +271,29 @@ func lspWordAt(text: str, targetLine: int, targetCh: int) -> str {
     return ln.slice(l, r)
 }
 
+func lspPathToUri(p: str, fallbackUri: str) -> str {
+    if p == "" { return fallbackUri }
+    if p.startsWith("file://") { return p }
+    if p.startsWith("/") { return "file://" + p }
+    return fallbackUri
+}
+
 func lspParseDoc(uri: str, text: str) -> Parser {
     fpath = lspUriToPath(uri)
     if fpath != "" && (fpath.endsWith(".up") || uri.startsWith("file://")) {
         return loaderParseWithImports(fpath, text)
     }
-    toks = lexFile(text, fpath)
-    p = Parser(toks)
+    lres = lexFileWithDiags(text, fpath, 1, 1, 0)
+    p = Parser(lres.toks)
+    p.sources[fpath] = text
+    p.sources[""] = text
     p.parseProgram()
+    if len(lres.diags) > 0 {
+        merged = list<Diag>()
+        for i in range(len(lres.diags)) { merged.push(lres.diags[i]) }
+        for i in range(len(p.diags)) { merged.push(p.diags[i]) }
+        p.diags = diagDedup(merged)
+    }
     return p
 }
 
@@ -230,34 +302,56 @@ func lspPublishDiags(uri: str, text: str) {
     tc = TypeChecker(p)
     tc.checkProgram()
     bc = BorrowChecker(p, tc)
-    if len(p.errs) == 0 && len(tc.errs) == 0 {
+    if len(p.errs) == 0 && len(p.diags) == 0 && len(tc.errs) == 0 && len(tc.diags) == 0 {
         bc.checkProgram()
     }
 
-    diags = StrBuf()
-    diags.append("[")
-    cnt = 0
-    for i in range(len(p.errs)) {
-        if cnt > 0 { diags.append(",") }
-        ln = lspErrLine(p.errs[i])
-        diags.append("{\"range\":{\"start\":{\"line\":" + str(ln) + ",\"character\":0},\"end\":{\"line\":" + str(ln) + ",\"character\":80}},\"severity\":1,\"source\":\"up\",\"message\":\"" + lspJsonEscape(p.errs[i]) + "\"}")
-        cnt += 1
+    allDiags = list<Diag>()
+    for i in range(len(p.diags)) { allDiags.push(p.diags[i]) }
+    for i in range(len(tc.diags)) { allDiags.push(tc.diags[i]) }
+    for i in range(len(bc.diags)) { allDiags.push(bc.diags[i]) }
+    allDiags = diagDedup(allDiags)
+
+    # Group diagnostics by target file URI so imported module errors publish against that module's URI
+    fpath = lspUriToPath(uri)
+    uriOrder = list<str>()
+    uriSeen = Map<str, int>()
+    uriOrder.push(uri)
+    uriSeen[uri] = 1
+    diagUris = list<str>()
+    for i in range(len(allDiags)) {
+        d = allDiags[i]
+        du = uri
+        if d.file != "" && d.file != fpath {
+            du = lspPathToUri(d.file, uri)
+        }
+        diagUris.push(du)
+        if !uriSeen.has(du) {
+            uriSeen[du] = 1
+            uriOrder.push(du)
+        }
     }
-    for i in range(len(tc.errs)) {
-        if cnt > 0 { diags.append(",") }
-        ln = lspErrLine(tc.errs[i])
-        diags.append("{\"range\":{\"start\":{\"line\":" + str(ln) + ",\"character\":0},\"end\":{\"line\":" + str(ln) + ",\"character\":80}},\"severity\":1,\"source\":\"up\",\"message\":\"" + lspJsonEscape(tc.errs[i]) + "\"}")
-        cnt += 1
+
+    for ui in range(len(uriOrder)) {
+        turi = uriOrder[ui]
+        diags = StrBuf()
+        diags.append("[")
+        cnt = 0
+        for i in range(len(allDiags)) {
+            if diagUris[i] != turi { continue }
+            d = allDiags[i]
+            src = text
+            if d.file != "" && p.sources.has(d.file) {
+                src = p.sources[d.file]
+            }
+            if cnt > 0 { diags.append(",") }
+            diags.append(diagFormatLspItem(d, src))
+            cnt += 1
+        }
+        diags.append("]")
+        msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + lspJsonEscape(turi) + "\",\"diagnostics\":" + diags.str() + "}}"
+        lspSend(msg)
     }
-    for i in range(len(bc.errs)) {
-        if cnt > 0 { diags.append(",") }
-        ln = lspErrLine(bc.errs[i])
-        diags.append("{\"range\":{\"start\":{\"line\":" + str(ln) + ",\"character\":0},\"end\":{\"line\":" + str(ln) + ",\"character\":80}},\"severity\":1,\"source\":\"up\",\"message\":\"" + lspJsonEscape(bc.errs[i]) + "\"}")
-        cnt += 1
-    }
-    diags.append("]")
-    msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"diagnostics\":" + diags.str() + "}}"
-    lspSend(msg)
 }
 
 func lspRun() -> int {

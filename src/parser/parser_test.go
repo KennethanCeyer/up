@@ -108,7 +108,7 @@ func main() {
     p2 = <4>
     p3 = <10, 20>
     q = from x in [1, 2, 3] where x > 1 orderby x desc skip 0 take 2 select x * 2
-    s = f"a={a=} {h|trim|upper}"
+    s = ` + "`a={a=} {h|trim|upper}`" + `
     s2 = ` + "`raw={b=:.2f} {k|default(\"0\")}`" + `
     assert a == 1, "ok"
     no DivideByZeroError

@@ -58,7 +58,7 @@ b4 = '\0'
 b5 = '\\'
 b6 = '\''
 s = "a\tb\rc\0d\\e\"f"
-f1 = f"val={a=} {s|upper}"
+f1 = ` + "`val={a=} {s|upper}`" + `
 f2 = ` + "`raw={a}\\n\\t\\r\\\\\\`\\z`" + `
 x -= 1; x *= 2; x /= 3; x %= 4; x **= 2; x //= 2
 x &= 5; x |= 6; x ^= 7; x <<= 1; x >>= 2
@@ -106,13 +106,18 @@ func TestLexerErrors(t *testing.T) {
 		`''`,
 		`/* unterminated`,
 		`f"unterminated`,
+		`f"hello {x}"`,
+		`f"""item={n}"""`,
 		"`unterminated",
 		`$`,
 		`"\q"`,
 		`'\x'`,
 		`0b`,
+		`0b12`,
 		`0o`,
+		`0o8`,
 		`0x`,
+		`0x1g`,
 		`'ab'`,
 	}
 	for _, src := range cases {

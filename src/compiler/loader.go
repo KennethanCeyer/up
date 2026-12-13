@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/KennethanCeyer/up/src/ast"
+	"github.com/KennethanCeyer/up/src/diag"
 	"github.com/KennethanCeyer/up/src/lexer"
 	"github.com/KennethanCeyer/up/src/parser"
 	"github.com/KennethanCeyer/up/src/pkgmgr"
@@ -24,10 +25,16 @@ type moduleLoader struct {
 	outClasses []*ast.ClassDecl
 	outFuncs   []*ast.FuncDecl
 	byKey      map[string]*ast.ResolvedModule // module lookup key -> resolved module
+	sources    map[string]string              // absPath -> source text
 }
 
 // ResolveImports recursively loads all non-stdlib local and github.com remote modules imported by prog.
 func ResolveImports(prog *ast.Program, baseDir string) error {
+	return ResolveImportsWithSources(prog, baseDir, nil)
+}
+
+// ResolveImportsWithSources resolves imports and populates sources[absPath] for diagnostic rendering.
+func ResolveImportsWithSources(prog *ast.Program, baseDir string, sources map[string]string) error {
 	if len(prog.Imports) == 0 {
 		return nil
 	}
@@ -37,6 +44,9 @@ func ResolveImports(prog *ast.Program, baseDir string) error {
 	} else if a, err := filepath.Abs(absBase); err == nil {
 		absBase = a
 	}
+	if sources == nil {
+		sources = make(map[string]string)
+	}
 
 	manifest, _ := pkgmgr.FindManifest(absBase)
 	ml := &moduleLoader{
@@ -45,6 +55,7 @@ func ResolveImports(prog *ast.Program, baseDir string) error {
 		loaded:     make(map[string]*ast.ResolvedModule),
 		inProgress: make(map[string]bool),
 		byKey:      make(map[string]*ast.ResolvedModule),
+		sources:    sources,
 	}
 	if err := ml.resolveList(prog.Imports, absBase); err != nil {
 		return err
@@ -66,6 +77,9 @@ func (ml *moduleLoader) resolveList(imports []*ast.ImportDecl, curDir string) er
 		}
 		targetFile, err := ml.locateModuleFile(imp, curDir)
 		if err != nil {
+			if _, isEL := err.(*diag.ErrorList); isEL {
+				return err
+			}
 			return fmt.Errorf("%s: %w", imp.Pos, err)
 		}
 		rm, err := ml.loadModuleFile(targetFile, imp.ModulePath)
@@ -151,7 +165,15 @@ func (ml *moduleLoader) locateModuleFile(imp *ast.ImportDecl, curDir string) (st
 		}
 	}
 
-	return "", fmt.Errorf("cannot resolve module %q (searched local %s and upkg.toml)", imp.ModulePath, strings.Join(candidates, ", "))
+	return "", &diag.ErrorList{
+		Items: []diag.Diagnostic{{
+			Code:    "E_UNKNOWN_MODULE",
+			Message: fmt.Sprintf("cannot resolve module %q (searched local %s and upkg.toml)", imp.ModulePath, strings.Join(candidates, ", ")),
+			Help:    fmt.Sprintf("check the module path or create %s.up", strings.ReplaceAll(imp.ModulePath, ".", "/")),
+			Pos:     imp.Pos,
+		}},
+		Sources: ml.sources,
+	}
 }
 
 func (ml *moduleLoader) loadModuleFile(absPath, modKey string) (*ast.ResolvedModule, error) {
@@ -174,16 +196,25 @@ func (ml *moduleLoader) loadModuleFile(absPath, modKey string) (*ast.ResolvedMod
 	if err != nil {
 		return nil, fmt.Errorf("failed to read module %s: %w", absPath, err)
 	}
-	toks, err := lexer.Tokenize(string(data))
+	modSrc := string(data)
+	ml.sources[absPath] = modSrc
+	toks, err := lexer.TokenizeFile(modSrc, absPath)
 	if err != nil {
+		if se, ok := err.(*diag.SingleError); ok {
+			d := se.Diag
+			d.Pos.File = absPath
+			return nil, &diag.ErrorList{Items: []diag.Diagnostic{d}, Sources: ml.sources}
+		}
 		return nil, fmt.Errorf("lexer error in module %s: %w", absPath, err)
 	}
-	for i := range toks {
-		toks[i].Pos.File = absPath
-	}
-	subProg, parseErrs := parser.Parse(toks)
-	if len(parseErrs) > 0 {
-		return nil, fmt.Errorf("parse error in module %s:\n  %s", absPath, strings.Join(parseErrs, "\n  "))
+	subProg, parseDiags := parser.ParseWithDiags(toks)
+	if len(parseDiags) > 0 {
+		for i := range parseDiags {
+			if parseDiags[i].Pos.File == "" {
+				parseDiags[i].Pos.File = absPath
+			}
+		}
+		return nil, &diag.ErrorList{Items: parseDiags, Sources: ml.sources}
 	}
 
 	// Recursively resolve nested imports relative to this module's directory

@@ -275,7 +275,7 @@ func mod_work(n: int) -> int {
     sv = down s
     q = from z in [1, 2, 3] where z > 1 orderby z desc select z * 2
     lam = (x: int) => x + 1
-    msg = f"r={r} q={q[0]}"
+    msg = ` + "`r={r} q={q[0]}`" + `
     {
         out { out_v += 0 }
         out_v += lam(0)

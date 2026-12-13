@@ -696,12 +696,16 @@ func (c *Checker) verifyCallArgsWithVariadic(pos token.Pos, name string, params 
 			}
 		}
 		if len(argTypes) != len(params) {
-			c.errorf(pos, "%s expects %d argument(s), got %d", name, len(params), len(argTypes))
+			c.errorDiag("E_ARITY_MISMATCH", pos, fmt.Sprintf("%s expects %d argument(s), got %d", name, len(params), len(argTypes)), fmt.Sprintf("pass %d argument(s) to `%s`", len(params), name), token.Pos{}, "")
 			return 0, nil, false
 		}
 		for i, p := range params {
 			if !c.isAssignable(p.Type, argTypes[i]) && !c.tryCoerceArgLiteral(p.Type, callArgs[i], argTypes[i]) {
-				c.errorf(pos, "argument %d (%s) of %s expects %s, got %s", i+1, p.Name, name, p.Type, argTypes[i])
+				argPos := pos
+				if i < len(callArgs) && callArgs[i] != nil && callArgs[i].NodePos().Line > 0 {
+					argPos = callArgs[i].NodePos()
+				}
+				c.errorDiag("E_INVALID_ARG_TYPE", argPos, fmt.Sprintf("argument %d (%s) of %s expects %s, got %s", i+1, p.Name, name, p.Type, argTypes[i]), fmt.Sprintf("convert or pass a %s value for parameter `%s`", p.Type, p.Name), token.Pos{}, "")
 			}
 		}
 		return 0, nil, false

@@ -545,6 +545,87 @@ ret_f:
   ret i1 false
 }
 
+; Explicit ownership transfer out of Map: removes key and returns stored value bits without destroying the value
+define internal i64 @up_gmap_take(i64 %h, i64 %kbits) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %fp = getelementptr %UpGMap, ptr %m, i32 0, i32 6
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.gmap_err_frozen, i32 0, i32 0)
+  unreachable
+cont:
+  %ent = call ptr @up_gmap_find(ptr %m, i64 %kbits)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %ret_z, label %do_take
+do_take:
+  %ksp = getelementptr %UpGMap, ptr %m, i32 0, i32 4
+  %vkp = getelementptr %UpGMap, ptr %m, i32 0, i32 5
+  %ks = load i8, ptr %ksp
+  %vk = load i8, ptr %vkp
+  %kp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 0
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %stp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 3
+  %val_out = load i64, ptr %vp
+  %k_is_s = icmp ne i8 %ks, 0
+  br i1 %k_is_s, label %fk, label %chk_adopt
+fk:
+  %kb = load i64, ptr %kp
+  %kptr = inttoptr i64 %kb to ptr
+  call void @free(ptr %kptr)
+  br label %chk_adopt
+chk_adopt:
+  %v_is_s = icmp eq i8 %vk, 2
+  br i1 %v_is_s, label %adopt_s, label %finish_take
+adopt_s:
+  %vptr = inttoptr i64 %val_out to ptr
+  %ad_s = call ptr @up_str_adopt_raw(ptr %vptr)
+  %ad_i = ptrtoint ptr %ad_s to i64
+  br label %finish_take
+finish_take:
+  %ret_v = phi i64 [ %val_out, %chk_adopt ], [ %ad_i, %adopt_s ]
+  store i64 0, ptr %kp
+  store i64 0, ptr %vp
+  %ep_d = getelementptr %UpGMap, ptr %m, i32 0, i32 0
+  %cp_d = getelementptr %UpGMap, ptr %m, i32 0, i32 1
+  %up_d = getelementptr %UpGMap, ptr %m, i32 0, i32 3
+  %entries_d = load ptr, ptr %ep_d
+  %cap_d = load i64, ptr %cp_d
+  %e_int = ptrtoint ptr %ent to i64
+  %b_int = ptrtoint ptr %entries_d to i64
+  %diff_b = sub i64 %e_int, %b_int
+  %esz_p_d = getelementptr %UpGMapEntry, ptr null, i32 1
+  %esz_d = ptrtoint ptr %esz_p_d to i64
+  %eidx = udiv i64 %diff_b, %esz_d
+  %mask_d = sub i64 %cap_d, 1
+  %nidx0 = add i64 %eidx, 1
+  %nidx = and i64 %nidx0, %mask_d
+  %nent = getelementptr %UpGMapEntry, ptr %entries_d, i64 %nidx
+  %nstp = getelementptr %UpGMapEntry, ptr %nent, i32 0, i32 3
+  %nst = load i8, ptr %nstp
+  %next_emp = icmp eq i8 %nst, 0
+  br i1 %next_emp, label %del_clear, label %del_tomb
+del_clear:
+  store i8 0, ptr %stp
+  %u0 = load i64, ptr %up_d
+  %u1 = sub i64 %u0, 1
+  store i64 %u1, ptr %up_d
+  br label %dec_len
+del_tomb:
+  store i8 2, ptr %stp
+  br label %dec_len
+dec_len:
+  %lp = getelementptr %UpGMap, ptr %m, i32 0, i32 2
+  %len = load i64, ptr %lp
+  %nlen = sub i64 %len, 1
+  store i64 %nlen, ptr %lp
+  ret i64 %ret_v
+ret_z:
+  ret i64 0
+}
+
 define internal i64 @up_gmap_len(i64 %h) {
 entry:
   %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)

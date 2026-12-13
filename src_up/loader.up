@@ -1,11 +1,12 @@
-# Self-hosted up compiler: Multi-file recursive module loader
+# Self-hosted up compiler: Multi-file recursive module loader with source preservation and import diagnostics
 
 import file
 import crypto
 import Tok, TokKind from token
-import lexFile from lexer
+import lexFile, lexFileWithDiags from lexer
 import Node from ast
 import Parser from parser
+import Diag, diagDedup from diag
 
 func loaderIsStdlib(modPath: str) -> bool {
     match modPath {
@@ -59,8 +60,18 @@ func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
     return ""
 }
 
-func loaderScanImports(toks: list<Tok>) -> list<str> {
-    mods = list<str>()
+class LoaderImportRef {
+    modPath: str
+    tok: Tok
+
+    func init(mp: str, t: Tok) {
+        this.modPath = mp
+        this.tok = t
+    }
+}
+
+func loaderScanImportRefs(toks: list<Tok>) -> list<LoaderImportRef> {
+    refs = list<LoaderImportRef>()
     n = len(toks)
     i = 0
     depth = 0
@@ -87,35 +98,54 @@ func loaderScanImports(toks: list<Tok>) -> list<str> {
                 }
             }
             if i < n && toks[i].kind == TokKind.Ident {
-                mp = toks[i].val
+                modTok = toks[i]
+                mp = modTok.val
                 i += 1
                 while i + 1 < n && toks[i].kind == TokKind.Dot && toks[i + 1].kind == TokKind.Ident {
                     mp = mp + "." + toks[i + 1].val
                     i += 2
                 }
-                mods.push(mp)
+                refs.push(LoaderImportRef(mp, modTok))
                 continue
             }
         }
         i += 1
     }
+    return refs
+}
+
+func loaderScanImports(toks: list<Tok>) -> list<str> {
+    refs = loaderScanImportRefs(toks)
+    mods = list<str>()
+    for i in range(len(refs)) {
+        mods.push(refs[i].modPath)
+    }
     return mods
 }
 
-func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, int>, orderToks: list<list<Tok>>, curToks: list<Tok>) -> nil {
+func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, int>, orderToks: list<list<Tok>>, curToks: list<Tok>, sources: Map<str, str>, diags: list<Diag>) -> nil {
     curDir = loaderDirOf(curFile)
-    mods = loaderScanImports(curToks)
-    for i in range(len(mods)) {
-        mp = mods[i]
+    refs = loaderScanImportRefs(curToks)
+    for i in range(len(refs)) {
+        rf = refs[i]
+        mp = rf.modPath
         if loaderIsStdlib(mp) { continue }
         target = loaderLocate(mp, curDir, rootDir)
-        if target == "" { continue }
+        if target == "" {
+            mt = rf.tok
+            diags.push(Diag("E_UNKNOWN_MODULE", "cannot resolve module '" + mp + "'", "check the module path or create " + loaderDotToSlash(mp) + ".up", mt.file, mt.line, mt.col, mt.startByte, mt.endByte))
+            continue
+        }
         if visited.has(target) { continue }
         visited[target] = 1
         subSrc = file.readAll(target)
-        subToks = lexFile(subSrc, target)
-        loaderCollectDeps(subSrc, target, rootDir, visited, orderToks, subToks)
-        orderToks.push(subToks)
+        sources[target] = subSrc
+        subRes = lexFileWithDiags(subSrc, target, 1, 1, 0)
+        for di in range(len(subRes.diags)) {
+            diags.push(subRes.diags[di])
+        }
+        loaderCollectDeps(subSrc, target, rootDir, visited, orderToks, subRes.toks, sources, diags)
+        orderToks.push(subRes.toks)
     }
 }
 
@@ -123,25 +153,43 @@ func loaderParseWithImports(entryPath: str, entrySrc: str) -> Parser {
     rootDir = loaderDirOf(entryPath)
     visited = Map<str, int>()
     visited[entryPath] = 1
+    sources = Map<str, str>()
+    sources[entryPath] = entrySrc
+    if entryPath != "" { sources[""] = entrySrc }
+    lexDiags = list<Diag>()
     orderToks = list<list<Tok>>()
-    etoks = lexFile(entrySrc, entryPath)
-    loaderCollectDeps(entrySrc, entryPath, rootDir, visited, orderToks, etoks)
+    eres = lexFileWithDiags(entrySrc, entryPath, 1, 1, 0)
+    for di in range(len(eres.diags)) {
+        lexDiags.push(eres.diags[di])
+    }
+    loaderCollectDeps(entrySrc, entryPath, rootDir, visited, orderToks, eres.toks, sources, lexDiags)
 
-    # Concatenate token streams in topological dependency order, preserving each token's .file and .line!
+    # Concatenate token streams in topological dependency order, preserving each token's .file, .line, .col, and byte spans
     allToks = list<Tok>()
     for i in range(len(orderToks)) {
         mtoks = orderToks[i]
-        # Drop EOF token of imported module before concatenating
         mn = len(mtoks) - 1
         for j in range(mn) {
             allToks.push(mtoks[j])
         }
     }
-    for j in range(len(etoks)) {
-        allToks.push(etoks[j])
+    for j in range(len(eres.toks)) {
+        allToks.push(eres.toks[j])
     }
     p = Parser(allToks)
+    p.sources = sources
     p.parseProgram()
+    if len(lexDiags) > 0 {
+        merged = list<Diag>()
+        for i in range(len(lexDiags)) {
+            merged.push(lexDiags[i])
+            p.errs.push(lexDiags[i].file + ":" + str(lexDiags[i].line) + ":" + str(lexDiags[i].col) + ": " + lexDiags[i].msg)
+        }
+        for i in range(len(p.diags)) {
+            merged.push(p.diags[i])
+        }
+        p.diags = diagDedup(merged)
+    }
     p.toks = list<Tok>()
     return p
 }

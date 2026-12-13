@@ -1,6 +1,18 @@
-# Self-hosted up compiler: Full lexer using idiomatic string indexing, for-in, and TokKind enum
+# Self-hosted up compiler: Full lexer with exact Unicode columns, byte spans, structured diagnostics,
+# backtick template interpolation (format specs + filters + debug `{x=}`), and strict error checking.
 
 import TokKind, Tok, tokKeywordKind from token
+import Diag from diag
+
+class LexResult {
+    toks: list<Tok>
+    diags: list<Diag>
+
+    func init(toks: list<Tok>, diags: list<Diag>) {
+        this.toks = toks
+        this.diags = diags
+    }
+}
 
 func lexIsAlpha(c: int) -> bool {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
@@ -59,8 +71,32 @@ func lexStripUnderscores(s: str) -> str {
     return sb.str()
 }
 
-func lexEmitTemplate(toks: list<Tok>, raw: str, stLine: int, filename: str) -> nil {
-    # Fast scan: check if raw contains any unescaped single '{' interpolation
+# Advance [line, col, byteOff] across raw[0..endIdx) using Unicode code point column counting.
+func lexAdvancePos(baseLine: int, baseCol: int, baseByte: int, raw: str, endIdx: int) -> list<int> {
+    ln = baseLine
+    cl = baseCol
+    n = len(raw)
+    lim = endIdx
+    if lim > n { lim = n }
+    i = 0
+    while i < lim {
+        b = raw.byteAt(i)
+        if b == 10 {
+            ln += 1
+            cl = 1
+        } else if b != 13 && (b < 128 || b >= 192) {
+            cl += 1
+        }
+        i += 1
+    }
+    out = list<int>()
+    out.push(ln)
+    out.push(cl)
+    out.push(baseByte + lim)
+    return out
+}
+
+func lexEmitTemplate(toks: list<Tok>, diags: list<Diag>, raw: str, stLine: int, stCol: int, stByte: int, endByte: int, contentLine: int, contentCol: int, contentByte: int, filename: str) -> nil {
     n = len(raw)
     hasInterp = false
     scan = 0
@@ -80,7 +116,6 @@ func lexEmitTemplate(toks: list<Tok>, raw: str, stLine: int, filename: str) -> n
         scan += 1
     }
     if !hasInterp {
-        # Still unescape any {{ / }} into literal { / }
         sb0 = StrBuf()
         j = 0
         while j < n {
@@ -95,12 +130,11 @@ func lexEmitTemplate(toks: list<Tok>, raw: str, stLine: int, filename: str) -> n
                 j += 1
             }
         }
-        toks.push(Tok(TokKind.Str, sb0.str(), stLine, filename))
+        toks.push(Tok(TokKind.Str, sb0.str(), stLine, stCol, stByte, endByte, filename))
         return
     }
 
-    # Desugar template into: ( "lit" + str(expr) + ... )
-    toks.push(Tok(TokKind.LParen, "(", stLine, filename))
+    toks.push(Tok(TokKind.LParen, "(", stLine, stCol, stByte, stByte + 1, filename))
     partCnt = 0
     lit = StrBuf()
     i = 0
@@ -119,11 +153,13 @@ func lexEmitTemplate(toks: list<Tok>, raw: str, stLine: int, filename: str) -> n
         if ch == "{" {
             litS = lit.str()
             if len(litS) > 0 {
-                if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
-                toks.push(Tok(TokKind.Str, litS, stLine, filename))
+                if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, stCol, stByte, stByte + 1, filename)) }
+                toks.push(Tok(TokKind.Str, litS, stLine, stCol, stByte, endByte, filename))
                 partCnt += 1
                 lit = StrBuf()
             }
+            openIdx = i
+            bpos = lexAdvancePos(contentLine, contentCol, contentByte, raw, openIdx)
             i += 1
             depth = 1
             est = i
@@ -135,29 +171,190 @@ func lexEmitTemplate(toks: list<Tok>, raw: str, stLine: int, filename: str) -> n
                 }
                 i += 1
             }
-            inner = raw.readN(est, i - est).toStr().trim()
-            if i < n { i += 1 }
-            # Support debug `{expr=}` suffix
+            if depth != 0 {
+                diags.push(Diag("E_UNTERMINATED_INTERP", "unterminated '{' in template string", "add a closing '}' or escape a literal brace with '{{'", filename, bpos[0], bpos[1], bpos[2], bpos[2] + 1))
+                break
+            }
+            closeIdx = i
+            cpos = lexAdvancePos(contentLine, contentCol, contentByte, raw, closeIdx)
+            rawInner = raw.readN(est, closeIdx - est).toStr()
+            i += 1
+
+            leadWs = 0
+            while leadWs < len(rawInner) {
+                wb = rawInner.byteAt(leadWs)
+                if wb == 32 || wb == 9 || wb == 10 || wb == 13 { leadWs += 1 }
+                else { break }
+            }
+            epos = lexAdvancePos(contentLine, contentCol, contentByte, raw, est + leadWs)
+            inner = rawInner.trim()
+
+            # 1. Extract trailing template filters `{expr | trim | upper}` (single '|' not '||')
+            filterNames = list<str>()
+            filterArg1 = list<str>()
+            filterArg2 = list<str>()
+            pD = 0
+            bD = 0
+            cD = 0
+            inS = false
+            pipeParts = list<str>()
+            segSt = 0
+            fi = 0
+            while fi < len(inner) {
+                fc = inner.byteAt(fi)
+                if fc == 34 && (fi == 0 || inner.byteAt(fi - 1) != 92) {
+                    inS = !inS
+                    fi += 1
+                    continue
+                }
+                if !inS {
+                    if fc == 40 { pD += 1 }
+                    else if fc == 41 { pD -= 1 }
+                    else if fc == 91 { bD += 1 }
+                    else if fc == 93 { bD -= 1 }
+                    else if fc == 123 { cD += 1 }
+                    else if fc == 125 { cD -= 1 }
+                    else if fc == 124 && pD == 0 && bD == 0 && cD == 0 {
+                        isOr = (fi + 1 < len(inner) && inner.byteAt(fi + 1) == 124) || (fi > 0 && inner.byteAt(fi - 1) == 124)
+                        if !isOr {
+                            pipeParts.push(inner.readN(segSt, fi - segSt).toStr().trim())
+                            segSt = fi + 1
+                        }
+                    }
+                }
+                fi += 1
+            }
+            if len(pipeParts) > 0 {
+                pipeParts.push(inner.readN(segSt, len(inner) - segSt).toStr().trim())
+                inner = pipeParts[0]
+                pi = 1
+                while pi < len(pipeParts) {
+                    fp = pipeParts[pi]
+                    lpIdx = -1
+                    for qi in range(len(fp)) {
+                        if fp.byteAt(qi) == 40 { lpIdx = qi; break }
+                    }
+                    if lpIdx > 0 && fp.endsWith(")") {
+                        fnm = fp.readN(0, lpIdx).toStr().trim()
+                        rawArgs = fp.readN(lpIdx + 1, len(fp) - lpIdx - 2).toStr().trim()
+                        # Split up to 2 comma-separated filter arguments (respecting quotes)
+                        fa1 = rawArgs
+                        fa2 = ""
+                        inQ = false
+                        for ai in range(len(rawArgs)) {
+                            ab = rawArgs.byteAt(ai)
+                            if ab == 34 && (ai == 0 || rawArgs.byteAt(ai - 1) != 92) { inQ = !inQ }
+                            else if ab == 44 && !inQ {
+                                fa1 = rawArgs.readN(0, ai).toStr().trim()
+                                fa2 = rawArgs.readN(ai + 1, len(rawArgs) - ai - 1).toStr().trim()
+                                break
+                            }
+                        }
+                        if len(fa1) >= 2 && fa1[0] == "\"" && fa1[len(fa1) - 1] == "\"" {
+                            fa1 = fa1.readN(1, len(fa1) - 2).toStr()
+                        }
+                        if len(fa2) >= 2 && fa2[0] == "\"" && fa2[len(fa2) - 1] == "\"" {
+                            fa2 = fa2.readN(1, len(fa2) - 2).toStr()
+                        }
+                        filterNames.push(fnm)
+                        filterArg1.push(fa1)
+                        filterArg2.push(fa2)
+                    } else if len(fp) > 0 {
+                        filterNames.push(fp)
+                        filterArg1.push("")
+                        filterArg2.push("")
+                    }
+                    pi += 1
+                }
+            }
+
+            # 2. Extract top-level format specifier `{expr:spec}`
+            fmtSpec = ""
+            pD = 0
+            bD = 0
+            cD = 0
+            inS = false
+            si = 0
+            while si < len(inner) {
+                sc = inner.byteAt(si)
+                if sc == 34 && (si == 0 || inner.byteAt(si - 1) != 92) {
+                    inS = !inS
+                    si += 1
+                    continue
+                }
+                if !inS {
+                    if sc == 40 { pD += 1 }
+                    else if sc == 41 { pD -= 1 }
+                    else if sc == 91 { bD += 1 }
+                    else if sc == 93 { bD -= 1 }
+                    else if sc == 123 { cD += 1 }
+                    else if sc == 125 { cD -= 1 }
+                    else if sc == 58 && pD == 0 && bD == 0 && cD == 0 {
+                        fmtSpec = inner.readN(si + 1, len(inner) - si - 1).toStr().trim()
+                        inner = inner.readN(0, si).toStr().trim()
+                        break
+                    }
+                }
+                si += 1
+            }
+
+            # 3. Support debug `{expr=}` suffix
             dbgPrefix = ""
-            if len(inner) > 1 && inner[len(inner) - 1] == "=" {
-                inner = inner.readN(0, len(inner) - 1).toStr().trim()
-                dbgPrefix = inner + "="
+            if len(inner) >= 2 && inner[len(inner) - 1] == "=" {
+                prevB = inner.byteAt(len(inner) - 2)
+                if prevB != 61 && prevB != 33 && prevB != 60 && prevB != 62 {
+                    inner = inner.readN(0, len(inner) - 1).toStr().trim()
+                    dbgPrefix = inner + "="
+                }
             }
             if dbgPrefix != "" {
-                if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
-                toks.push(Tok(TokKind.Str, dbgPrefix, stLine, filename))
+                if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", epos[0], epos[1], epos[2], epos[2] + 1, filename)) }
+                toks.push(Tok(TokKind.Str, dbgPrefix, epos[0], epos[1], epos[2], epos[2] + len(dbgPrefix), filename))
                 partCnt += 1
             }
-            if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
-            toks.push(Tok(TokKind.Ident, "str", stLine, filename))
-            toks.push(Tok(TokKind.LParen, "(", stLine, filename))
-            etoks = lexFile(inner, filename)
-            en = len(etoks) - 1
-            for k in range(en) {
-                et = etoks[k]
-                toks.push(Tok(et.kind, et.val, stLine, filename))
+            if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", epos[0], epos[1], epos[2], epos[2] + 1, filename)) }
+
+            # Wrap in filter calls (outermost first)
+            fk = len(filterNames) - 1
+            while fk >= 0 {
+                toks.push(Tok(TokKind.Ident, "__upTplFilter", epos[0], epos[1], epos[2], epos[2] + 1, filename))
+                toks.push(Tok(TokKind.LParen, "(", epos[0], epos[1], epos[2], epos[2] + 1, filename))
+                fk -= 1
             }
-            toks.push(Tok(TokKind.RParen, ")", stLine, filename))
+
+            if fmtSpec != "" {
+                toks.push(Tok(TokKind.Ident, "__upFmtSpec", epos[0], epos[1], epos[2], epos[2] + 1, filename))
+                toks.push(Tok(TokKind.LParen, "(", epos[0], epos[1], epos[2], epos[2] + 1, filename))
+            } else {
+                toks.push(Tok(TokKind.Ident, "str", epos[0], epos[1], epos[2], epos[2] + 1, filename))
+                toks.push(Tok(TokKind.LParen, "(", epos[0], epos[1], epos[2], epos[2] + 1, filename))
+            }
+
+            subRes = lexFileWithDiags(inner, filename, epos[0], epos[1], epos[2])
+            for di in range(len(subRes.diags)) {
+                diags.push(subRes.diags[di])
+            }
+            en = len(subRes.toks) - 1
+            for k in range(en) {
+                toks.push(subRes.toks[k])
+            }
+
+            if fmtSpec != "" {
+                toks.push(Tok(TokKind.Comma, ",", cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+                toks.push(Tok(TokKind.Str, fmtSpec, cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+            }
+            toks.push(Tok(TokKind.RParen, ")", cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+
+            for fi2 in range(len(filterNames)) {
+                toks.push(Tok(TokKind.Comma, ",", cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+                toks.push(Tok(TokKind.Str, filterNames[fi2], cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+                toks.push(Tok(TokKind.Comma, ",", cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+                toks.push(Tok(TokKind.Str, filterArg1[fi2], cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+                toks.push(Tok(TokKind.Comma, ",", cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+                toks.push(Tok(TokKind.Str, filterArg2[fi2], cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+                toks.push(Tok(TokKind.RParen, ")", cpos[0], cpos[1], cpos[2], cpos[2] + 1, filename))
+            }
+
             partCnt += 1
             continue
         }
@@ -166,76 +363,125 @@ func lexEmitTemplate(toks: list<Tok>, raw: str, stLine: int, filename: str) -> n
     }
     tailS = lit.str()
     if len(tailS) > 0 || partCnt == 0 {
-        if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, filename)) }
-        toks.push(Tok(TokKind.Str, tailS, stLine, filename))
+        if partCnt > 0 { toks.push(Tok(TokKind.Plus, "+", stLine, stCol, stByte, stByte + 1, filename)) }
+        toks.push(Tok(TokKind.Str, tailS, stLine, stCol, stByte, endByte, filename))
     }
-    toks.push(Tok(TokKind.RParen, ")", stLine, filename))
+    toks.push(Tok(TokKind.RParen, ")", stLine, stCol, endByte, endByte, filename))
 }
 
-func lexFile(src: str, filename: str) -> list<Tok> {
+func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, baseByte: int) -> LexResult {
     toks = list<Tok>()
+    diags = list<Diag>()
     n = len(src)
     sp = src.readN(0, n)
     i = 0
-    line = 1
+    line = baseLine
+    col = baseCol
     while i < n {
         b = sp.byteAt(i)
-        if b == 32 || b == 9 || b == 13 {
+        if b == 32 || b == 9 {
+            col += 1
+            i += 1
+            continue
+        }
+        if b == 13 {
             i += 1
             continue
         }
         if b == 10 {
             line += 1
+            col = 1
             i += 1
             continue
         }
         # Line comment `# ...`
         if b == 35 {
             while i < n && sp.byteAt(i) != 10 {
+                cb = sp.byteAt(i)
+                if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                 i += 1
             }
             continue
         }
         # Multi-line block comment `/* ... */`
         if b == 47 && i + 1 < n && sp.byteAt(i + 1) == 42 {
+            stLine = line
+            stCol = col
+            stByte = baseByte + i
             i += 2
-            while i + 1 < n {
+            col += 2
+            closed = false
+            while i < n {
                 cb = sp.byteAt(i)
-                if cb == 42 && sp.byteAt(i + 1) == 47 {
+                if cb == 42 && i + 1 < n && sp.byteAt(i + 1) == 47 {
                     i += 2
+                    col += 2
+                    closed = true
                     break
                 }
-                if cb == 10 { line += 1 }
+                if cb == 10 { line += 1; col = 1 }
+                else if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                 i += 1
+            }
+            if !closed {
+                diags.push(Diag("E_UNTERMINATED_COMMENT", "unterminated block comment", "add a closing '*/' for the block comment", filename, stLine, stCol, stByte, stByte + 2))
             }
             continue
         }
+
+        stLine = line
+        stCol = col
+        stByte = baseByte + i
+
         # Multi-line interpolated template string literal: ```...```
         if b == 96 && i + 2 < n && sp.byteAt(i + 1) == 96 && sp.byteAt(i + 2) == 96 {
             i += 3
-            stLine = line
+            col += 3
+            cLine = line
+            cCol = col
+            cByte = baseByte + i
             st = i
+            closed = false
             while i < n {
                 if i + 2 < n && sp.byteAt(i) == 96 && sp.byteAt(i + 1) == 96 && sp.byteAt(i + 2) == 96 {
                     raw = sp.readN(st, i - st).toStr()
                     i += 3
-                    lexEmitTemplate(toks, raw, stLine, filename)
+                    col += 3
+                    closed = true
+                    lexEmitTemplate(toks, diags, raw, stLine, stCol, stByte, baseByte + i, cLine, cCol, cByte, filename)
                     break
                 }
-                if sp.byteAt(i) == 10 { line += 1 }
+                cb = sp.byteAt(i)
+                if cb == 10 { line += 1; col = 1 }
+                else if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                 i += 1
+            }
+            if !closed {
+                diags.push(Diag("E_UNTERMINATED_STRING", "unterminated multi-line template string", "add a closing '```' to terminate the template string", filename, stLine, stCol, stByte, stByte + 3))
             }
             continue
         }
+
         # Single-line interpolated template string literal: `...`
         if b == 96 {
             i += 1
-            stLine = line
+            col += 1
+            cLine = line
+            cCol = col
+            cByte = baseByte + i
             sb = StrBuf()
-            while i < n && sp.byteAt(i) != 96 {
+            closed = false
+            while i < n {
                 cb = sp.byteAt(i)
+                if cb == 96 {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
                 if cb == 92 && i + 1 < n {
                     i += 1
+                    col += 1
                     eb = sp.byteAt(i)
                     if eb == 110 { sb.appendByte(byte(10)) }
                     else if eb == 116 { sb.appendByte(byte(9)) }
@@ -243,57 +489,78 @@ func lexFile(src: str, filename: str) -> list<Tok> {
                     else if eb == 96 { sb.appendByte(byte(96)) }
                     else if eb == 92 { sb.appendByte(byte(92)) }
                     else { sb.appendByte(byte(eb)) }
+                    if eb == 10 { line += 1; col = 1 }
+                    else if eb != 13 && (eb < 128 || eb >= 192) { col += 1 }
                     i += 1
                 } else {
-                    if cb == 10 { line += 1 }
+                    if cb == 10 { line += 1; col = 1 }
+                    else if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                     sb.appendByte(byte(cb))
                     i += 1
                 }
             }
-            if i < n { i += 1 }
-            lexEmitTemplate(toks, sb.str(), stLine, filename)
+            if !closed {
+                diags.push(Diag("E_UNTERMINATED_STRING", "unterminated template string", "add a closing '`' to terminate the template string", filename, stLine, stCol, stByte, stByte + 1))
+            } else {
+                lexEmitTemplate(toks, diags, sb.str(), stLine, stCol, stByte, baseByte + i, cLine, cCol, cByte, filename)
+            }
             continue
         }
-        # Interpolated f-string literal: f"..."
+
+        # Deprecated f-string literal: f"..." or f"""...""" -> explicit compile error
         if b == 102 && i + 1 < n && sp.byteAt(i + 1) == 34 {
+            if i + 3 < n && sp.byteAt(i + 2) == 34 && sp.byteAt(i + 3) == 34 {
+                i += 4
+                col += 4
+                diags.push(Diag("E_DEPRECATED_FSTRING", "triple-quoted f-string `f\"\"\"...\"\"\"` is not supported", "use triple backticks (```...```) for multi-line interpolated strings", filename, stLine, stCol, stByte, stByte + 4))
+                # Skip to closing """ if present to prevent cascading parse noise
+                while i < n {
+                    if i + 2 < n && sp.byteAt(i) == 34 && sp.byteAt(i + 1) == 34 && sp.byteAt(i + 2) == 34 {
+                        i += 3
+                        col += 3
+                        break
+                    }
+                    cb = sp.byteAt(i)
+                    if cb == 10 { line += 1; col = 1 }
+                    else if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
+                    i += 1
+                }
+                toks.push(Tok(TokKind.Str, "", stLine, stCol, stByte, baseByte + i, filename))
+                continue
+            }
             i += 2
-            stLine = line
-            sb = StrBuf()
-            while i < n && sp.byteAt(i) != 34 {
-                cb = sp.byteAt(i)
-                if cb == 92 && i + 1 < n {
-                    i += 1
-                    eb = sp.byteAt(i)
-                    if eb == 110 { sb.appendByte(byte(10)) }
-                    else if eb == 116 { sb.appendByte(byte(9)) }
-                    else if eb == 114 { sb.appendByte(byte(13)) }
-                    else if eb == 34 { sb.appendByte(byte(34)) }
-                    else if eb == 92 { sb.appendByte(byte(92)) }
-                    else { sb.appendByte(byte(eb)) }
-                    i += 1
-                } else {
-                    if cb == 10 { line += 1 }
-                    sb.appendByte(byte(cb))
+            col += 2
+            diags.push(Diag("E_DEPRECATED_FSTRING", "f-string prefix `f\"...\"` is deprecated and removed", "use backtick interpolation (`...`) instead", filename, stLine, stCol, stByte, stByte + 2))
+            while i < n && sp.byteAt(i) != 34 && sp.byteAt(i) != 10 {
+                if sp.byteAt(i) == 92 && i + 1 < n { i += 2; col += 2 }
+                else {
+                    cb = sp.byteAt(i)
+                    if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                     i += 1
                 }
             }
-            if i < n { i += 1 }
-            lexEmitTemplate(toks, sb.str(), stLine, filename)
+            if i < n && sp.byteAt(i) == 34 { i += 1; col += 1 }
+            toks.push(Tok(TokKind.Str, "", stLine, stCol, stByte, baseByte + i, filename))
             continue
         }
+
         # Multi-line string literal: """..."""
         if b == 34 && i + 2 < n && sp.byteAt(i + 1) == 34 && sp.byteAt(i + 2) == 34 {
             i += 3
-            stLine = line
+            col += 3
             sb = StrBuf()
+            closed = false
             while i < n {
                 if i + 2 < n && sp.byteAt(i) == 34 && sp.byteAt(i + 1) == 34 && sp.byteAt(i + 2) == 34 {
                     i += 3
+                    col += 3
+                    closed = true
                     break
                 }
                 cb = sp.byteAt(i)
                 if cb == 92 && i + 1 < n {
                     i += 1
+                    col += 1
                     eb = sp.byteAt(i)
                     if eb == 110 { sb.appendByte(byte(10)) }
                     else if eb == 116 { sb.appendByte(byte(9)) }
@@ -302,44 +569,69 @@ func lexFile(src: str, filename: str) -> list<Tok> {
                     else if eb == 92 { sb.appendByte(byte(92)) }
                     else if eb == 48 { sb.appendByte(byte(0)) }
                     else { sb.appendByte(byte(92)); sb.appendByte(byte(eb)) }
+                    if eb == 10 { line += 1; col = 1 }
+                    else if eb != 13 && (eb < 128 || eb >= 192) { col += 1 }
                     i += 1
                 } else {
-                    if cb == 10 { line += 1 }
+                    if cb == 10 { line += 1; col = 1 }
+                    else if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                     sb.appendByte(byte(cb))
                     i += 1
                 }
             }
-            toks.push(Tok(TokKind.Str, sb.str(), stLine, filename))
+            if !closed {
+                diags.push(Diag("E_UNTERMINATED_STRING", "unterminated multi-line string", "add a closing '\"\"\"' to terminate the multi-line string", filename, stLine, stCol, stByte, stByte + 3))
+            } else {
+                toks.push(Tok(TokKind.Str, sb.str(), stLine, stCol, stByte, baseByte + i, filename))
+            }
             continue
         }
-        # Single-line string literal `"..."` (fast zero-StrBuf path when no backslash escape)
+
+        # Single-line string literal `"..."`
         if b == 34 {
             i += 1
-            stLine = line
+            col += 1
             st = i
             hasEsc = false
+            closed = false
             while i < n {
                 cb = sp.byteAt(i)
-                if cb == 34 { break }
+                if cb == 34 {
+                    closed = true
+                    break
+                }
                 if cb == 92 {
                     hasEsc = true
                     break
                 }
-                if cb == 10 { line += 1 }
+                if cb == 10 { line += 1; col = 1 }
+                else if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                 i += 1
             }
             if !hasEsc {
+                if !closed {
+                    diags.push(Diag("E_UNTERMINATED_STRING", "unterminated string literal", "add a closing '\"' to terminate the string literal", filename, stLine, stCol, stByte, stByte + 1))
+                    continue
+                }
                 sval = sp.readN(st, i - st).toStr()
-                if i < n { i += 1 }
-                toks.push(Tok(TokKind.Str, sval, stLine, filename))
+                i += 1
+                col += 1
+                toks.push(Tok(TokKind.Str, sval, stLine, stCol, stByte, baseByte + i, filename))
                 continue
             }
             sb = StrBuf()
             if i > st { sb.append(sp.readN(st, i - st)) }
-            while i < n && sp.byteAt(i) != 34 {
+            while i < n {
                 cb = sp.byteAt(i)
+                if cb == 34 {
+                    closed = true
+                    i += 1
+                    col += 1
+                    break
+                }
                 if cb == 92 && i + 1 < n {
                     i += 1
+                    col += 1
                     eb = sp.byteAt(i)
                     if eb == 110 { sb.appendByte(byte(10)) }
                     else if eb == 116 { sb.appendByte(byte(9)) }
@@ -348,28 +640,38 @@ func lexFile(src: str, filename: str) -> list<Tok> {
                     else if eb == 92 { sb.appendByte(byte(92)) }
                     else if eb == 48 { sb.appendByte(byte(0)) }
                     else { sb.appendByte(byte(eb)) }
+                    if eb == 10 { line += 1; col = 1 }
+                    else if eb != 13 && (eb < 128 || eb >= 192) { col += 1 }
                     i += 1
                 } else {
-                    if cb == 10 { line += 1 }
+                    if cb == 10 { line += 1; col = 1 }
+                    else if cb != 13 && (cb < 128 || cb >= 192) { col += 1 }
                     sb.appendByte(byte(cb))
                     i += 1
                 }
             }
-            if i < n { i += 1 }
-            toks.push(Tok(TokKind.Str, sb.str(), stLine, filename))
+            if !closed {
+                diags.push(Diag("E_UNTERMINATED_STRING", "unterminated string literal", "add a closing '\"' to terminate the string literal", filename, stLine, stCol, stByte, stByte + 1))
+            } else {
+                toks.push(Tok(TokKind.Str, sb.str(), stLine, stCol, stByte, baseByte + i, filename))
+            }
             continue
         }
+
         # Identifiers and keywords
         if lexIsAlpha(b) {
             st = i
             i += 1
+            col += 1
             while i < n && lexIsAlnum(sp.byteAt(i)) {
                 i += 1
+                col += 1
             }
             w = sp.readN(st, i - st).toStr()
-            toks.push(Tok(tokKeywordKind(w), w, line, filename))
+            toks.push(Tok(tokKeywordKind(w), w, stLine, stCol, stByte, baseByte + i, filename))
             continue
         }
+
         # Numbers: 0x / 0b / 0o, decimal int, float
         if lexIsDigit(b) {
             st = i
@@ -377,20 +679,71 @@ func lexFile(src: str, filename: str) -> list<Tok> {
                 nx = sp.byteAt(i + 1)
                 if nx == 120 || nx == 88 {
                     i += 2
-                    while i < n && (lexIsHex(sp.byteAt(i)) || sp.byteAt(i) == 95) { i += 1 }
-                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 16), line, filename))
+                    col += 2
+                    digits = 0
+                    while i < n && (lexIsHex(sp.byteAt(i)) || sp.byteAt(i) == 95) {
+                        if sp.byteAt(i) != 95 { digits += 1 }
+                        i += 1
+                        col += 1
+                    }
+                    if digits == 0 {
+                        diags.push(Diag("E_INVALID_NUMBER", "invalid hexadecimal literal with no digits", "add at least one hex digit (0-9, a-f) after 0x", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    if i < n && lexIsAlnum(sp.byteAt(i)) {
+                        while i < n && lexIsAlnum(sp.byteAt(i)) { i += 1; col += 1 }
+                        diags.push(Diag("E_INVALID_NUMBER", "invalid digit in hexadecimal literal", "use only digits 0-9 and a-f in 0x literals", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 16), stLine, stCol, stByte, baseByte + i, filename))
                     continue
                 }
                 if nx == 98 || nx == 66 {
                     i += 2
-                    while i < n && (sp.byteAt(i) == 48 || sp.byteAt(i) == 49 || sp.byteAt(i) == 95) { i += 1 }
-                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 2), line, filename))
+                    col += 2
+                    digits = 0
+                    while i < n && (sp.byteAt(i) == 48 || sp.byteAt(i) == 49 || sp.byteAt(i) == 95) {
+                        if sp.byteAt(i) != 95 { digits += 1 }
+                        i += 1
+                        col += 1
+                    }
+                    if digits == 0 {
+                        diags.push(Diag("E_INVALID_NUMBER", "invalid binary literal with no digits", "add at least one binary digit (0 or 1) after 0b", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    if i < n && lexIsAlnum(sp.byteAt(i)) {
+                        while i < n && lexIsAlnum(sp.byteAt(i)) { i += 1; col += 1 }
+                        diags.push(Diag("E_INVALID_NUMBER", "invalid digit in binary literal", "use only 0 and 1 in 0b literals", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 2), stLine, stCol, stByte, baseByte + i, filename))
                     continue
                 }
                 if nx == 111 || nx == 79 {
                     i += 2
-                    while i < n && ((sp.byteAt(i) >= 48 && sp.byteAt(i) <= 55) || sp.byteAt(i) == 95) { i += 1 }
-                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 8), line, filename))
+                    col += 2
+                    digits = 0
+                    while i < n && ((sp.byteAt(i) >= 48 && sp.byteAt(i) <= 55) || sp.byteAt(i) == 95) {
+                        if sp.byteAt(i) != 95 { digits += 1 }
+                        i += 1
+                        col += 1
+                    }
+                    if digits == 0 {
+                        diags.push(Diag("E_INVALID_NUMBER", "invalid octal literal with no digits", "add at least one octal digit (0-7) after 0o", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    if i < n && lexIsAlnum(sp.byteAt(i)) {
+                        while i < n && lexIsAlnum(sp.byteAt(i)) { i += 1; col += 1 }
+                        diags.push(Diag("E_INVALID_NUMBER", "invalid digit in octal literal", "use only digits 0-7 in 0o literals", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 8), stLine, stCol, stByte, baseByte + i, filename))
                     continue
                 }
             }
@@ -398,108 +751,130 @@ func lexFile(src: str, filename: str) -> list<Tok> {
             hasU = false
             while i < n {
                 db = sp.byteAt(i)
-                if lexIsDigit(db) { i += 1 }
-                else if db == 95 { hasU = true; i += 1 }
+                if lexIsDigit(db) { i += 1; col += 1 }
+                else if db == 95 { hasU = true; i += 1; col += 1 }
                 else { break }
             }
             if i + 1 < n && sp.byteAt(i) == 46 && lexIsDigit(sp.byteAt(i + 1)) {
                 isFlt = true
                 i += 1
+                col += 1
                 while i < n {
                     db = sp.byteAt(i)
-                    if lexIsDigit(db) { i += 1 }
-                    else if db == 95 { hasU = true; i += 1 }
+                    if lexIsDigit(db) { i += 1; col += 1 }
+                    else if db == 95 { hasU = true; i += 1; col += 1 }
                     else { break }
                 }
             }
             if i < n && (sp.byteAt(i) == 101 || sp.byteAt(i) == 69) {
                 isFlt = true
                 i += 1
+                col += 1
                 if i < n && (sp.byteAt(i) == 43 || sp.byteAt(i) == 45) {
                     i += 1
+                    col += 1
                 }
                 while i < n {
                     db = sp.byteAt(i)
-                    if lexIsDigit(db) { i += 1 }
-                    else if db == 95 { hasU = true; i += 1 }
+                    if lexIsDigit(db) { i += 1; col += 1 }
+                    else if db == 95 { hasU = true; i += 1; col += 1 }
                     else { break }
                 }
             }
             numS = sp.readN(st, i - st).toStr()
             if hasU { numS = lexStripUnderscores(numS) }
             if isFlt {
-                toks.push(Tok(TokKind.Float, numS, line, filename))
+                toks.push(Tok(TokKind.Float, numS, stLine, stCol, stByte, baseByte + i, filename))
             } else {
-                toks.push(Tok(TokKind.Int, numS, line, filename))
+                toks.push(Tok(TokKind.Int, numS, stLine, stCol, stByte, baseByte + i, filename))
             }
             continue
         }
+
         # Three-character operators
         if i + 2 < n {
             b2 = sp.byteAt(i + 1)
             b3 = sp.byteAt(i + 2)
-            if b == 46 && b2 == 46 && b3 == 46 { toks.push(Tok(TokKind.Ellipsis, "...", line, filename)); i += 3; continue }
-            if b == 60 && b2 == 60 && b3 == 61 { toks.push(Tok(TokKind.ShlAssign, "<<=", line, filename)); i += 3; continue }
-            if b == 62 && b2 == 62 && b3 == 61 { toks.push(Tok(TokKind.ShrAssign, ">>=", line, filename)); i += 3; continue }
+            if b == 46 && b2 == 46 && b3 == 46 { toks.push(Tok(TokKind.Ellipsis, "...", stLine, stCol, stByte, stByte + 3, filename)); i += 3; col += 3; continue }
+            if b == 60 && b2 == 60 && b3 == 61 { toks.push(Tok(TokKind.ShlAssign, "<<=", stLine, stCol, stByte, stByte + 3, filename)); i += 3; col += 3; continue }
+            if b == 62 && b2 == 62 && b3 == 61 { toks.push(Tok(TokKind.ShrAssign, ">>=", stLine, stCol, stByte, stByte + 3, filename)); i += 3; col += 3; continue }
         }
         # Two-character operators
         if i + 1 < n {
             b2 = sp.byteAt(i + 1)
-            if b == 61 && b2 == 61 { toks.push(Tok(TokKind.Eq, "==", line, filename)); i += 2; continue }
-            if b == 33 && b2 == 61 { toks.push(Tok(TokKind.Ne, "!=", line, filename)); i += 2; continue }
-            if b == 60 && b2 == 61 { toks.push(Tok(TokKind.Le, "<=", line, filename)); i += 2; continue }
-            if b == 62 && b2 == 61 { toks.push(Tok(TokKind.Ge, ">=", line, filename)); i += 2; continue }
-            if b == 38 && b2 == 38 { toks.push(Tok(TokKind.And, "&&", line, filename)); i += 2; continue }
-            if b == 124 && b2 == 124 { toks.push(Tok(TokKind.Or, "||", line, filename)); i += 2; continue }
-            if b == 43 && b2 == 61 { toks.push(Tok(TokKind.AddAssign, "+=", line, filename)); i += 2; continue }
-            if b == 45 && b2 == 61 { toks.push(Tok(TokKind.SubAssign, "-=", line, filename)); i += 2; continue }
-            if b == 42 && b2 == 61 { toks.push(Tok(TokKind.MulAssign, "*=", line, filename)); i += 2; continue }
-            if b == 47 && b2 == 61 { toks.push(Tok(TokKind.DivAssign, "/=", line, filename)); i += 2; continue }
-            if b == 37 && b2 == 61 { toks.push(Tok(TokKind.ModAssign, "%=", line, filename)); i += 2; continue }
-            if b == 45 && b2 == 62 { toks.push(Tok(TokKind.Arrow, "->", line, filename)); i += 2; continue }
-            if b == 61 && b2 == 62 { toks.push(Tok(TokKind.FatArrow, "=>", line, filename)); i += 2; continue }
-            if b == 60 && b2 == 60 { toks.push(Tok(TokKind.Shl, "<<", line, filename)); i += 2; continue }
-            if b == 62 && b2 == 62 { toks.push(Tok(TokKind.Shr, ">>", line, filename)); i += 2; continue }
-            if b == 42 && b2 == 42 { toks.push(Tok(TokKind.Pow, "**", line, filename)); i += 2; continue }
-            if b == 47 && b2 == 47 { toks.push(Tok(TokKind.FloorDiv, "//", line, filename)); i += 2; continue }
-            if b == 38 && b2 == 61 { toks.push(Tok(TokKind.AndAssign, "&=", line, filename)); i += 2; continue }
-            if b == 124 && b2 == 61 { toks.push(Tok(TokKind.OrAssign, "|=", line, filename)); i += 2; continue }
-            if b == 94 && b2 == 61 { toks.push(Tok(TokKind.XorAssign, "^=", line, filename)); i += 2; continue }
-            if b == 124 && b2 == 62 { toks.push(Tok(TokKind.PipeFwd, "|>", line, filename)); i += 2; continue }
-            if b == 60 && b2 == 124 { toks.push(Tok(TokKind.PipeBack, "<|", line, filename)); i += 2; continue }
+            if b == 61 && b2 == 61 { toks.push(Tok(TokKind.Eq, "==", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 33 && b2 == 61 { toks.push(Tok(TokKind.Ne, "!=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 60 && b2 == 61 { toks.push(Tok(TokKind.Le, "<=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 62 && b2 == 61 { toks.push(Tok(TokKind.Ge, ">=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 38 && b2 == 38 { toks.push(Tok(TokKind.And, "&&", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 124 && b2 == 124 { toks.push(Tok(TokKind.Or, "||", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 43 && b2 == 61 { toks.push(Tok(TokKind.AddAssign, "+=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 45 && b2 == 61 { toks.push(Tok(TokKind.SubAssign, "-=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 42 && b2 == 61 { toks.push(Tok(TokKind.MulAssign, "*=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 47 && b2 == 61 { toks.push(Tok(TokKind.DivAssign, "/=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 37 && b2 == 61 { toks.push(Tok(TokKind.ModAssign, "%=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 45 && b2 == 62 { toks.push(Tok(TokKind.Arrow, "->", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 61 && b2 == 62 { toks.push(Tok(TokKind.FatArrow, "=>", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 60 && b2 == 60 { toks.push(Tok(TokKind.Shl, "<<", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 62 && b2 == 62 { toks.push(Tok(TokKind.Shr, ">>", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 42 && b2 == 42 { toks.push(Tok(TokKind.Pow, "**", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 47 && b2 == 47 { toks.push(Tok(TokKind.FloorDiv, "//", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 38 && b2 == 61 { toks.push(Tok(TokKind.AndAssign, "&=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 124 && b2 == 61 { toks.push(Tok(TokKind.OrAssign, "|=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 94 && b2 == 61 { toks.push(Tok(TokKind.XorAssign, "^=", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 124 && b2 == 62 { toks.push(Tok(TokKind.PipeFwd, "|>", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
+            if b == 60 && b2 == 124 { toks.push(Tok(TokKind.PipeBack, "<|", stLine, stCol, stByte, stByte + 2, filename)); i += 2; col += 2; continue }
         }
-        # Single-character tokens via byte match
+        # Single-character tokens via byte match; reject any unrecognized character explicitly
+        eb1 = stByte + 1
         match b {
-            40 => toks.push(Tok(TokKind.LParen, "(", line, filename))
-            41 => toks.push(Tok(TokKind.RParen, ")", line, filename))
-            123 => toks.push(Tok(TokKind.LBrace, "{", line, filename))
-            125 => toks.push(Tok(TokKind.RBrace, "}", line, filename))
-            91 => toks.push(Tok(TokKind.LBracket, "[", line, filename))
-            93 => toks.push(Tok(TokKind.RBracket, "]", line, filename))
-            44 => toks.push(Tok(TokKind.Comma, ",", line, filename))
-            46 => toks.push(Tok(TokKind.Dot, ".", line, filename))
-            58 => toks.push(Tok(TokKind.Colon, ":", line, filename))
-            59 => toks.push(Tok(TokKind.Semicolon, ";", line, filename))
-            43 => toks.push(Tok(TokKind.Plus, "+", line, filename))
-            45 => toks.push(Tok(TokKind.Minus, "-", line, filename))
-            42 => toks.push(Tok(TokKind.Star, "*", line, filename))
-            47 => toks.push(Tok(TokKind.Slash, "/", line, filename))
-            37 => toks.push(Tok(TokKind.Percent, "%", line, filename))
-            61 => toks.push(Tok(TokKind.Assign, "=", line, filename))
-            33 => toks.push(Tok(TokKind.Bang, "!", line, filename))
-            60 => toks.push(Tok(TokKind.Lt, "<", line, filename))
-            62 => toks.push(Tok(TokKind.Gt, ">", line, filename))
-            38 => toks.push(Tok(TokKind.Amp, "&", line, filename))
-            124 => toks.push(Tok(TokKind.Pipe, "|", line, filename))
-            94 => toks.push(Tok(TokKind.Caret, "^", line, filename))
-            63 => toks.push(Tok(TokKind.Question, "?", line, filename))
-            126 => toks.push(Tok(TokKind.Tilde, "~", line, filename))
-            _ => pass
+            40 => toks.push(Tok(TokKind.LParen, "(", stLine, stCol, stByte, eb1, filename))
+            41 => toks.push(Tok(TokKind.RParen, ")", stLine, stCol, stByte, eb1, filename))
+            123 => toks.push(Tok(TokKind.LBrace, "{", stLine, stCol, stByte, eb1, filename))
+            125 => toks.push(Tok(TokKind.RBrace, "}", stLine, stCol, stByte, eb1, filename))
+            91 => toks.push(Tok(TokKind.LBracket, "[", stLine, stCol, stByte, eb1, filename))
+            93 => toks.push(Tok(TokKind.RBracket, "]", stLine, stCol, stByte, eb1, filename))
+            44 => toks.push(Tok(TokKind.Comma, ",", stLine, stCol, stByte, eb1, filename))
+            46 => toks.push(Tok(TokKind.Dot, ".", stLine, stCol, stByte, eb1, filename))
+            58 => toks.push(Tok(TokKind.Colon, ":", stLine, stCol, stByte, eb1, filename))
+            59 => toks.push(Tok(TokKind.Semicolon, ";", stLine, stCol, stByte, eb1, filename))
+            43 => toks.push(Tok(TokKind.Plus, "+", stLine, stCol, stByte, eb1, filename))
+            45 => toks.push(Tok(TokKind.Minus, "-", stLine, stCol, stByte, eb1, filename))
+            42 => toks.push(Tok(TokKind.Star, "*", stLine, stCol, stByte, eb1, filename))
+            47 => toks.push(Tok(TokKind.Slash, "/", stLine, stCol, stByte, eb1, filename))
+            37 => toks.push(Tok(TokKind.Percent, "%", stLine, stCol, stByte, eb1, filename))
+            61 => toks.push(Tok(TokKind.Assign, "=", stLine, stCol, stByte, eb1, filename))
+            33 => toks.push(Tok(TokKind.Bang, "!", stLine, stCol, stByte, eb1, filename))
+            60 => toks.push(Tok(TokKind.Lt, "<", stLine, stCol, stByte, eb1, filename))
+            62 => toks.push(Tok(TokKind.Gt, ">", stLine, stCol, stByte, eb1, filename))
+            38 => toks.push(Tok(TokKind.Amp, "&", stLine, stCol, stByte, eb1, filename))
+            124 => toks.push(Tok(TokKind.Pipe, "|", stLine, stCol, stByte, eb1, filename))
+            94 => toks.push(Tok(TokKind.Caret, "^", stLine, stCol, stByte, eb1, filename))
+            63 => toks.push(Tok(TokKind.Question, "?", stLine, stCol, stByte, eb1, filename))
+            126 => toks.push(Tok(TokKind.Tilde, "~", stLine, stCol, stByte, eb1, filename))
+            _ => {
+                badLen = 1
+                if b >= 240 { badLen = 4 }
+                else if b >= 224 { badLen = 3 }
+                else if b >= 192 { badLen = 2 }
+                if i + badLen > n { badLen = n - i }
+                badStr = sp.readN(i, badLen).toStr()
+                diags.push(Diag("E_INVALID_CHAR", "unexpected character '" + badStr + "'", "remove or escape the invalid character", filename, stLine, stCol, stByte, stByte + badLen))
+                i += badLen
+                col += 1
+                continue
+            }
         }
         i += 1
+        col += 1
     }
-    toks.push(Tok(TokKind.EOF, "", line, filename))
-    return toks
+    toks.push(Tok(TokKind.EOF, "", line, col, baseByte + n, baseByte + n, filename))
+    return LexResult(toks, diags)
+}
+
+func lexFile(src: str, filename: str) -> list<Tok> {
+    res = lexFileWithDiags(src, filename, 1, 1, 0)
+    return res.toks
 }
 
 func lexSource(src: str) -> list<Tok> {

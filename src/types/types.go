@@ -527,11 +527,18 @@ func IsAssignable(target, value *Type) bool {
 }
 
 type Diagnostic struct {
-	Pos     token.Pos
-	Message string
+	Code       string
+	Pos        token.Pos
+	Message    string
+	Help       string
+	RelatedPos token.Pos
+	RelatedMsg string
 }
 
 func (d Diagnostic) String() string {
+	if d.Code != "" {
+		return fmt.Sprintf("%s: [%s] %s", d.Pos, d.Code, d.Message)
+	}
 	return fmt.Sprintf("%s: %s", d.Pos, d.Message)
 }
 

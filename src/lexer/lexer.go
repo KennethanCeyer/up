@@ -4,20 +4,28 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/KennethanCeyer/up/src/diag"
 	"github.com/KennethanCeyer/up/src/token"
 )
 
 type Lexer struct {
-	input  string
-	pos    int
-	line   int
-	col    int
-	tokens []token.Token
+	input      string
+	file       string
+	baseOffset int
+	pos        int
+	line       int
+	col        int
+	tokens     []token.Token
 }
 
 func Tokenize(input string) ([]token.Token, error) {
+	return TokenizeFile(input, "")
+}
+
+func TokenizeFile(input, filename string) ([]token.Token, error) {
 	l := &Lexer{
 		input: input,
+		file:  filename,
 		pos:   0,
 		line:  1,
 		col:   1,
@@ -25,8 +33,54 @@ func Tokenize(input string) ([]token.Token, error) {
 	return l.run()
 }
 
+func TokenizeAt(input string, base token.Pos) ([]token.Token, error) {
+	line := base.Line
+	col := base.Col
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	l := &Lexer{
+		input:      input,
+		file:       base.File,
+		baseOffset: base.Offset,
+		pos:        0,
+		line:       line,
+		col:        col,
+	}
+	return l.run()
+}
+
 func (l *Lexer) currentPos() token.Pos {
-	return token.Pos{Line: l.line, Col: l.col, Offset: l.pos}
+	return token.Pos{
+		File:      l.file,
+		Line:      l.line,
+		Col:       l.col,
+		Offset:    l.baseOffset + l.pos,
+		EndOffset: l.baseOffset + l.pos,
+	}
+}
+
+func (l *Lexer) finishPos(start token.Pos) token.Pos {
+	start.EndOffset = l.baseOffset + l.pos
+	return start
+}
+
+func (l *Lexer) lexErr(code string, start token.Pos, msg, help string) error {
+	p := l.finishPos(start)
+	if p.EndOffset <= p.Offset {
+		p.EndOffset = p.Offset + 1
+	}
+	return &diag.SingleError{
+		Diag: diag.Diagnostic{
+			Code:    code,
+			Message: msg,
+			Help:    help,
+			Pos:     p,
+		},
+	}
 }
 
 func (l *Lexer) peek() byte {
@@ -53,7 +107,7 @@ func (l *Lexer) advance() byte {
 	if ch == '\n' {
 		l.line++
 		l.col = 1
-	} else {
+	} else if ch != '\r' && (ch&0xC0) != 0x80 {
 		l.col++
 	}
 	return ch
@@ -101,7 +155,16 @@ func (l *Lexer) run() ([]token.Token, error) {
 				l.advance()
 			}
 			if !closed {
-				return nil, fmt.Errorf("unterminated block comment at %s", startPos)
+				openEnd := startPos
+				openEnd.EndOffset = startPos.Offset + 2
+				return nil, &diag.SingleError{
+					Diag: diag.Diagnostic{
+						Code:    "E_UNTERMINATED_COMMENT",
+						Message: "unterminated block comment",
+						Help:    "add a closing '*/' for the block comment",
+						Pos:     openEnd,
+					},
+				}
 			}
 			continue
 		}
@@ -126,12 +189,22 @@ func (l *Lexer) run() ([]token.Token, error) {
 				sb.WriteByte(l.advance())
 			}
 			if !closed {
-				return nil, fmt.Errorf("%s: unterminated multi-line template string", pos)
+				openEnd := pos
+				openEnd.EndOffset = pos.Offset + 3
+				return nil, &diag.SingleError{
+					Diag: diag.Diagnostic{
+						Code:    "E_UNTERMINATED_STRING",
+						Message: "unterminated multi-line template string",
+						Help:    "add a closing '```' to terminate the template string",
+						Pos:     openEnd,
+					},
+				}
 			}
 			l.tokens = append(l.tokens, token.Token{
-				Type:  token.FSTRING,
-				Value: sb.String(),
-				Pos:   pos,
+				Type:     token.FSTRING,
+				Value:    sb.String(),
+				Pos:      l.finishPos(pos),
+				QuoteLen: 3,
 			})
 			continue
 		}
@@ -176,12 +249,21 @@ func (l *Lexer) run() ([]token.Token, error) {
 				sb.WriteByte(c)
 			}
 			if !closed {
-				return nil, fmt.Errorf("%s: unterminated multi-line string", pos)
+				openEnd := pos
+				openEnd.EndOffset = pos.Offset + 3
+				return nil, &diag.SingleError{
+					Diag: diag.Diagnostic{
+						Code:    "E_UNTERMINATED_STRING",
+						Message: "unterminated multi-line string",
+						Help:    "add a closing '\"\"\"' to terminate the multi-line string",
+						Pos:     openEnd,
+					},
+				}
 			}
 			l.tokens = append(l.tokens, token.Token{
 				Type:  token.STRING,
 				Value: sb.String(),
-				Pos:   pos,
+				Pos:   l.finishPos(pos),
 			})
 			continue
 		}
@@ -213,28 +295,45 @@ func (l *Lexer) run() ([]token.Token, error) {
 				sb.WriteByte(l.advance())
 			}
 			if l.pos >= len(l.input) {
-				return nil, fmt.Errorf("%s: unterminated template string", pos)
+				openEnd := pos
+				openEnd.EndOffset = pos.Offset + 1
+				return nil, &diag.SingleError{
+					Diag: diag.Diagnostic{
+						Code:    "E_UNTERMINATED_STRING",
+						Message: "unterminated template string",
+						Help:    "add a closing '`' to terminate the template string",
+						Pos:     openEnd,
+					},
+				}
 			}
 			l.advance() // consume closing '`'
 			l.tokens = append(l.tokens, token.Token{
-				Type:  token.FSTRING,
-				Value: sb.String(),
-				Pos:   pos,
+				Type:     token.FSTRING,
+				Value:    sb.String(),
+				Pos:      l.finishPos(pos),
+				QuoteLen: 1,
 			})
 			continue
 		}
 		if ch == 'f' && l.peekAt(1) == '"' {
 			l.advance() // consume 'f'
-			strVal, err := l.readString(pos)
-			if err != nil {
-				return nil, err
+			l.advance() // consume '"'
+			if l.peek() == '"' && l.peekAt(1) == '"' {
+				l.advance()
+				l.advance()
+				return nil, l.lexErr(
+					"E_DEPRECATED_FSTRING",
+					pos,
+					"triple-quoted f-string `f\"\"\"...\"\"\"` is not supported",
+					"use triple backticks (```...```) for multi-line interpolated strings",
+				)
 			}
-			l.tokens = append(l.tokens, token.Token{
-				Type:  token.FSTRING,
-				Value: strVal,
-				Pos:   pos,
-			})
-			continue
+			return nil, l.lexErr(
+				"E_DEPRECATED_FSTRING",
+				pos,
+				"f-string prefix `f\"...\"` is deprecated and removed",
+				"use backtick interpolation (`...`) instead",
+			)
 		}
 
 		// Identifier or keyword
@@ -247,7 +346,7 @@ func (l *Lexer) run() ([]token.Token, error) {
 			l.tokens = append(l.tokens, token.Token{
 				Type:  token.LookupIdent(lit),
 				Value: lit,
-				Pos:   pos,
+				Pos:   l.finishPos(pos),
 			})
 			continue
 		}
@@ -282,12 +381,26 @@ func (l *Lexer) run() ([]token.Token, error) {
 					digits++
 				}
 				if digits == 0 {
-					return nil, fmt.Errorf("%s: invalid %c%c integer literal with no digits", pos, prefix0, prefix1)
+					return nil, l.lexErr(
+						"E_INVALID_NUMBER",
+						pos,
+						fmt.Sprintf("invalid %c%c integer literal with no digits", prefix0, prefix1),
+						fmt.Sprintf("add at least one valid digit after %c%c", prefix0, prefix1),
+					)
+				}
+				if l.pos < len(l.input) && (isAlpha(l.peek()) || isDigit(l.peek())) {
+					badCh := l.advance()
+					return nil, l.lexErr(
+						"E_INVALID_NUMBER",
+						pos,
+						fmt.Sprintf("invalid digit '%c' in %c%c integer literal", badCh, prefix0, prefix1),
+						fmt.Sprintf("remove or fix the invalid digit in %c%c literal", prefix0, prefix1),
+					)
 				}
 				l.tokens = append(l.tokens, token.Token{
 					Type:  token.INT,
 					Value: string(numBuf),
-					Pos:   pos,
+					Pos:   l.finishPos(pos),
 				})
 				continue
 			}
@@ -331,7 +444,7 @@ func (l *Lexer) run() ([]token.Token, error) {
 			l.tokens = append(l.tokens, token.Token{
 				Type:  tokType,
 				Value: string(numBuf),
-				Pos:   pos,
+				Pos:   l.finishPos(pos),
 			})
 			continue
 		}
@@ -345,7 +458,7 @@ func (l *Lexer) run() ([]token.Token, error) {
 			l.tokens = append(l.tokens, token.Token{
 				Type:  token.STRING,
 				Value: strVal,
-				Pos:   pos,
+				Pos:   l.finishPos(pos),
 			})
 			continue
 		}
@@ -359,7 +472,7 @@ func (l *Lexer) run() ([]token.Token, error) {
 			l.tokens = append(l.tokens, token.Token{
 				Type:  token.BYTE,
 				Value: string([]byte{bVal}),
-				Pos:   pos,
+				Pos:   l.finishPos(pos),
 			})
 			continue
 		}
@@ -370,35 +483,35 @@ func (l *Lexer) run() ([]token.Token, error) {
 			l.advance()
 			l.advance()
 			l.advance()
-			l.tokens = append(l.tokens, token.Token{Type: token.ELLIPSIS, Value: three, Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.ELLIPSIS, Value: three, Pos: l.finishPos(pos)})
 			continue
 		}
 		if three == "**=" {
 			l.advance()
 			l.advance()
 			l.advance()
-			l.tokens = append(l.tokens, token.Token{Type: token.POW_ASSIGN, Value: three, Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.POW_ASSIGN, Value: three, Pos: l.finishPos(pos)})
 			continue
 		}
 		if three == "//=" {
 			l.advance()
 			l.advance()
 			l.advance()
-			l.tokens = append(l.tokens, token.Token{Type: token.FLOOR_DIV_ASSIGN, Value: three, Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.FLOOR_DIV_ASSIGN, Value: three, Pos: l.finishPos(pos)})
 			continue
 		}
 		if three == "<<=" {
 			l.advance()
 			l.advance()
 			l.advance()
-			l.tokens = append(l.tokens, token.Token{Type: token.SHL_ASSIGN, Value: three, Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.SHL_ASSIGN, Value: three, Pos: l.finishPos(pos)})
 			continue
 		}
 		if three == ">>=" {
 			l.advance()
 			l.advance()
 			l.advance()
-			l.tokens = append(l.tokens, token.Token{Type: token.SHR_ASSIGN, Value: three, Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.SHR_ASSIGN, Value: three, Pos: l.finishPos(pos)})
 			continue
 		}
 
@@ -452,65 +565,71 @@ func (l *Lexer) run() ([]token.Token, error) {
 		if twoType != "" {
 			l.advance()
 			l.advance()
-			l.tokens = append(l.tokens, token.Token{Type: twoType, Value: two, Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: twoType, Value: two, Pos: l.finishPos(pos)})
 			continue
 		}
 
 		// Single-character operators and delimiters
 		l.advance()
+		ep := l.finishPos(pos)
 		switch ch {
 		case '+':
-			l.tokens = append(l.tokens, token.Token{Type: token.ADD, Value: "+", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.ADD, Value: "+", Pos: ep})
 		case '-':
-			l.tokens = append(l.tokens, token.Token{Type: token.SUB, Value: "-", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.SUB, Value: "-", Pos: ep})
 		case '*':
-			l.tokens = append(l.tokens, token.Token{Type: token.MUL, Value: "*", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.MUL, Value: "*", Pos: ep})
 		case '/':
-			l.tokens = append(l.tokens, token.Token{Type: token.DIV, Value: "/", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.DIV, Value: "/", Pos: ep})
 		case '%':
-			l.tokens = append(l.tokens, token.Token{Type: token.MOD, Value: "%", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.MOD, Value: "%", Pos: ep})
 		case '@':
-			l.tokens = append(l.tokens, token.Token{Type: token.AT, Value: "@", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.AT, Value: "@", Pos: ep})
 		case '&':
-			l.tokens = append(l.tokens, token.Token{Type: token.BIT_AND, Value: "&", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.BIT_AND, Value: "&", Pos: ep})
 		case '|':
-			l.tokens = append(l.tokens, token.Token{Type: token.BIT_OR, Value: "|", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.BIT_OR, Value: "|", Pos: ep})
 		case '^':
-			l.tokens = append(l.tokens, token.Token{Type: token.BIT_XOR, Value: "^", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.BIT_XOR, Value: "^", Pos: ep})
 		case '~':
-			l.tokens = append(l.tokens, token.Token{Type: token.BIT_NOT, Value: "~", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.BIT_NOT, Value: "~", Pos: ep})
 		case '=':
-			l.tokens = append(l.tokens, token.Token{Type: token.ASSIGN, Value: "=", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.ASSIGN, Value: "=", Pos: ep})
 		case '<':
-			l.tokens = append(l.tokens, token.Token{Type: token.LT, Value: "<", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.LT, Value: "<", Pos: ep})
 		case '>':
-			l.tokens = append(l.tokens, token.Token{Type: token.GT, Value: ">", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.GT, Value: ">", Pos: ep})
 		case '!':
-			l.tokens = append(l.tokens, token.Token{Type: token.NOT, Value: "!", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.NOT, Value: "!", Pos: ep})
 		case '(':
-			l.tokens = append(l.tokens, token.Token{Type: token.LPAREN, Value: "(", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.LPAREN, Value: "(", Pos: ep})
 		case ')':
-			l.tokens = append(l.tokens, token.Token{Type: token.RPAREN, Value: ")", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.RPAREN, Value: ")", Pos: ep})
 		case '{':
-			l.tokens = append(l.tokens, token.Token{Type: token.LBRACE, Value: "{", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.LBRACE, Value: "{", Pos: ep})
 		case '}':
-			l.tokens = append(l.tokens, token.Token{Type: token.RBRACE, Value: "}", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.RBRACE, Value: "}", Pos: ep})
 		case '[':
-			l.tokens = append(l.tokens, token.Token{Type: token.LBRACKET, Value: "[", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.LBRACKET, Value: "[", Pos: ep})
 		case ']':
-			l.tokens = append(l.tokens, token.Token{Type: token.RBRACKET, Value: "]", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.RBRACKET, Value: "]", Pos: ep})
 		case ',':
-			l.tokens = append(l.tokens, token.Token{Type: token.COMMA, Value: ",", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.COMMA, Value: ",", Pos: ep})
 		case ':':
-			l.tokens = append(l.tokens, token.Token{Type: token.COLON, Value: ":", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.COLON, Value: ":", Pos: ep})
 		case '.':
-			l.tokens = append(l.tokens, token.Token{Type: token.DOT, Value: ".", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.DOT, Value: ".", Pos: ep})
 		case '?':
-			l.tokens = append(l.tokens, token.Token{Type: token.QUESTION, Value: "?", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.QUESTION, Value: "?", Pos: ep})
 		case ';':
-			l.tokens = append(l.tokens, token.Token{Type: token.SEMICOLON, Value: ";", Pos: pos})
+			l.tokens = append(l.tokens, token.Token{Type: token.SEMICOLON, Value: ";", Pos: ep})
 		default:
-			return nil, fmt.Errorf("unexpected character %q at %s", ch, pos)
+			return nil, l.lexErr(
+				"E_INVALID_CHAR",
+				pos,
+				fmt.Sprintf("unexpected character %q", ch),
+				"remove or escape the invalid character",
+			)
 		}
 	}
 
@@ -551,7 +670,16 @@ func (l *Lexer) readString(startPos token.Pos) (string, error) {
 		}
 		sb.WriteByte(ch)
 	}
-	return "", fmt.Errorf("unterminated string literal at %s", startPos)
+	openEnd := startPos
+	openEnd.EndOffset = startPos.Offset + 1
+	return "", &diag.SingleError{
+		Diag: diag.Diagnostic{
+			Code:    "E_UNTERMINATED_STRING",
+			Message: "unterminated string literal",
+			Help:    "add a closing '\"' to terminate the string literal",
+			Pos:     openEnd,
+		},
+	}
 }
 
 func (l *Lexer) readByteLiteral(startPos token.Pos) (byte, error) {

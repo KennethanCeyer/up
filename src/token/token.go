@@ -3,13 +3,17 @@ package token
 import "fmt"
 
 type Pos struct {
-	File   string
-	Line   int
-	Col    int
-	Offset int
+	File      string
+	Line      int
+	Col       int
+	Offset    int
+	EndOffset int
 }
 
 func (p Pos) String() string {
+	if p.File != "" {
+		return fmt.Sprintf("%s:%d:%d", p.File, p.Line, p.Col)
+	}
 	return fmt.Sprintf("%d:%d", p.Line, p.Col)
 }
 
@@ -191,9 +195,10 @@ func LookupIdent(ident string) TokenType {
 }
 
 type Token struct {
-	Type  TokenType
-	Value string
-	Pos   Pos
+	Type     TokenType
+	Value    string
+	Pos      Pos
+	QuoteLen int
 }
 
 func (t Token) String() string {

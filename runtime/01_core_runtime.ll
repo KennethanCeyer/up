@@ -3058,6 +3058,17 @@ pop_dec:
   store i32 %new_top, ptr @up_g_scope_top
   br label %outer_cond
 done:
+  %sm_lv = load i64, ptr @up_g_strmap_live
+  %sm_z = icmp eq i64 %sm_lv, 0
+  br i1 %sm_z, label %chk_shrink_sm, label %ret_exit
+chk_shrink_sm:
+  %sm_cap = load i64, ptr @up_g_strmap_cap
+  %sm_big = icmp ugt i64 %sm_cap, 4096
+  br i1 %sm_big, label %do_shrink_sm, label %ret_exit
+do_shrink_sm:
+  call void @up_strmap_rehash(i64 4096)
+  br label %ret_exit
+ret_exit:
   ret void
 }
 
@@ -3907,20 +3918,39 @@ inspect:
   %oraw = load i32, ptr %sip
   %cur = load i32, ptr @up_g_scope_top
   %is_uniq = icmp sge i32 %oraw, 0
+  br i1 %is_uniq, label %chk_owner, label %done
+chk_owner:
+  %is_reg = icmp slt i32 %osc, 0
+  br i1 %is_reg, label %demote_reg, label %chk_lex
+chk_lex:
   %is_lex = icmp sgt i32 %osc, 0
   %shallower = icmp ult i32 %osc, %cur
-  %a1 = and i1 %is_uniq, %is_lex
-  %ok = and i1 %a1, %shallower
-  br i1 %ok, label %do_demote, label %done
-do_demote:
-  %oidx = zext i32 %oraw to i64
+  %ok = and i1 %is_lex, %shallower
+  br i1 %ok, label %demote_lex, label %done
+demote_reg:
+  %ridx = and i32 %osc, 2147483647
+  %regs = load ptr, ptr @up_g_regions
+  %r64 = zext i32 %ridx to i64
+  %rg = getelementptr %UpRegion, ptr %regs, i64 %r64
+  %rrlen_p = getelementptr %UpRegion, ptr %rg, i32 0, i32 6
+  %rrarr_p = getelementptr %UpRegion, ptr %rg, i32 0, i32 5
+  br label %do_unlink
+demote_lex:
   %scopes = load ptr, ptr @up_g_scopes
   %osc64 = zext i32 %osc to i64
   %sc = getelementptr %UpScope, ptr %scopes, i64 %osc64
-  %rlen_p = getelementptr %UpScope, ptr %sc, i32 0, i32 4
-  %rarr_p = getelementptr %UpScope, ptr %sc, i32 0, i32 3
+  %lrlen_p = getelementptr %UpScope, ptr %sc, i32 0, i32 4
+  %lrarr_p = getelementptr %UpScope, ptr %sc, i32 0, i32 3
+  br label %do_unlink
+do_unlink:
+  %rlen_p = phi ptr [ %rrlen_p, %demote_reg ], [ %lrlen_p, %demote_lex ]
+  %rarr_p = phi ptr [ %rrarr_p, %demote_reg ], [ %lrarr_p, %demote_lex ]
+  %oidx = zext i32 %oraw to i64
   %rlen = load i64, ptr %rlen_p
   %rarr = load ptr, ptr %rarr_p
+  %in_b = icmp ult i64 %oidx, %rlen
+  br i1 %in_b, label %do_pop, label %add_cur
+do_pop:
   %last = sub i64 %rlen, 1
   store i64 %last, ptr %rlen_p
   %need_swap = icmp ult i64 %oidx, %last
@@ -3930,7 +3960,15 @@ do_swap:
   %last_v = load ptr, ptr %last_p
   %ep = getelementptr ptr, ptr %rarr, i64 %oidx
   store ptr %last_v, ptr %ep
-  call void @up_strmap_put(ptr %last_v, i32 %osc, i32 %oraw)
+  %lent = call ptr @up_strmap_find(ptr %last_v)
+  %lmiss = icmp eq ptr %lent, null
+  br i1 %lmiss, label %add_cur, label %upd_last
+upd_last:
+  %lsip = getelementptr %UpStrEnt, ptr %lent, i32 0, i32 3
+  %lold = load i32, ptr %lsip
+  %lsh = and i32 %lold, -2147483648
+  %lnew = or i32 %oraw, %lsh
+  store i32 %lnew, ptr %lsip
   br label %add_cur
 add_cur:
   call void @up_scope_add_str(i32 %cur, ptr %p)
@@ -3972,6 +4010,12 @@ done:
   ret void
 }
 
+define internal void @up_demote_child_str_cb(ptr %s, ptr %ctx) {
+entry:
+  call void @up_str_demote_if_unique(ptr %s)
+  ret void
+}
+
 define internal void @up_demote_rec(i32 %idx, i32 %orig_owner, i32 %target_scope, i32 %epoch) {
 entry:
   %s = call ptr @up_slot_ptr(i32 %idx)
@@ -4010,7 +4054,49 @@ visit_kids:
   store i32 %orig_owner, ptr %d0
   store i32 %target_scope, ptr %d1
   store i32 %epoch, ptr %d2
-  call void %vis(ptr %pay, ptr @up_demote_child_handle_cb, ptr @up_noop_str_cb, ptr %dctx)
+  call void %vis(ptr %pay, ptr @up_demote_child_handle_cb, ptr @up_demote_child_str_cb, ptr %dctx)
+  br label %done
+done:
+  ret void
+}
+
+; Explicit sole-ownership transfer: detaches handle (and unique children/strings) from parent scope or micro-region into current scope
+define internal void @up_take_handle(i64 %h) inlinehint {
+entry:
+  %is0 = icmp eq i64 %h, 0
+  br i1 %is0, label %done, label %check
+check:
+  %idx = trunc i64 %h to i32
+  %gen64 = lshr i64 %h, 32
+  %gen = trunc i64 %gen64 to i32
+  %cnt = load i32, ptr @up_g_slot_count
+  %z = icmp eq i32 %idx, 0
+  %gt = icmp ugt i32 %idx, %cnt
+  %bad = or i1 %z, %gt
+  br i1 %bad, label %done, label %inspect
+inspect:
+  %s = call ptr @up_slot_ptr(i32 %idx)
+  %st_p = getelementptr %UpSlot, ptr %s, i32 0, i32 6
+  %gn_p = getelementptr %UpSlot, ptr %s, i32 0, i32 2
+  %ow_p = getelementptr %UpSlot, ptr %s, i32 0, i32 3
+  %st = load i8, ptr %st_p
+  %sg = load i32, ptr %gn_p
+  %ow = load i32, ptr %ow_p
+  %cur = load i32, ptr @up_g_scope_top
+  %al = and i8 %st, 1
+  %c1 = icmp ne i8 %al, 0
+  %c2 = icmp eq i32 %sg, %gen
+  %c3 = icmp ne i32 %ow, %cur
+  %a1 = and i1 %c1, %c2
+  %ok = and i1 %a1, %c3
+  br i1 %ok, label %do_take, label %done
+do_take:
+  %ep0 = load i32, ptr @up_g_epoch
+  %ep1 = add i32 %ep0, 1
+  %ep_z = icmp eq i32 %ep1, 0
+  %ep = select i1 %ep_z, i32 1, i32 %ep1
+  store i32 %ep, ptr @up_g_epoch
+  call void @up_demote_rec(i32 %idx, i32 %ow, i32 %cur, i32 %ep)
   br label %done
 done:
   ret void

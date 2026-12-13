@@ -1,0 +1,431 @@
+# Self-hosted up compiler: Unified structured diagnostics with exact spans, UTF-8/UTF-16 coordinates,
+# Rust-style CLI rendering (`^~~~`), edit-distance suggestions, and LSP JSON formatting.
+
+class Diag {
+    code: str
+    msg: str
+    help: str
+    file: str
+    line: int
+    col: int
+    startByte: int
+    endByte: int
+    relFile: str
+    relLine: int
+    relCol: int
+    relMsg: str
+
+    func init(code: str, msg: str, help: str, file: str, line: int, col: int, startByte: int, endByte: int) {
+        this.code = code
+        this.msg = msg
+        this.help = help
+        this.file = file
+        this.line = line
+        this.col = col
+        this.startByte = startByte
+        this.endByte = endByte
+        this.relFile = ""
+        this.relLine = 0
+        this.relCol = 0
+        this.relMsg = ""
+    }
+}
+
+func diagWithNote(d: Diag, rfile: str, rline: int, rcol: int, rmsg: str) -> Diag {
+    d.relFile = rfile
+    d.relLine = rline
+    d.relCol = rcol
+    d.relMsg = rmsg
+    return d
+}
+
+func diagUtf8CharLen(b: int) -> int {
+    if b < 128 { return 1 }
+    if b >= 240 { return 4 }
+    if b >= 224 { return 3 }
+    if b >= 192 { return 2 }
+    return 1
+}
+
+# Returns [line1, col1_codepoint, col0_utf16] for byteOff in src.
+func diagLineCol(src: str, byteOff: int) -> list<int> {
+    n = len(src)
+    off = byteOff
+    if off < 0 { off = 0 }
+    if off > n { off = n }
+    line1 = 1
+    col1 = 1
+    utf16 = 0
+    i = 0
+    while i < off {
+        b = src.byteAt(i)
+        if b == 10 {
+            line1 += 1
+            col1 = 1
+            utf16 = 0
+            i += 1
+            continue
+        }
+        if b == 13 {
+            i += 1
+            continue
+        }
+        sz = diagUtf8CharLen(b)
+        if i + sz > off { break }
+        col1 += 1
+        if sz == 4 {
+            utf16 += 2
+        } else {
+            utf16 += 1
+        }
+        i += sz
+    }
+    res = list<int>()
+    res.push(line1)
+    res.push(col1)
+    res.push(utf16)
+    return res
+}
+
+func diagInferEndByte(src: str, start: int) -> int {
+    n = len(src)
+    if start < 0 || start >= n { return start }
+    b = src.byteAt(start)
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (b >= 48 && b <= 57) {
+        j = start + 1
+        while j < n {
+            c = src.byteAt(j)
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57) {
+                j += 1
+            } else {
+                break
+            }
+        }
+        return j
+    }
+    sz = diagUtf8CharLen(b)
+    if start + sz > n { return n }
+    return start + sz
+}
+
+func diagCountCodePoints(src: str, startOff: int, endOff: int) -> int {
+    n = len(src)
+    s = startOff
+    e = endOff
+    if s < 0 { s = 0 }
+    if e > n { e = n }
+    cnt = 0
+    i = s
+    while i < e {
+        b = src.byteAt(i)
+        if b == 10 || b == 13 { break }
+        sz = diagUtf8CharLen(b)
+        cnt += 1
+        i += sz
+    }
+    if cnt < 1 { return 1 }
+    return cnt
+}
+
+func diagLineSlice(src: str, targetLine: int) -> str {
+    if targetLine < 1 { return "" }
+    n = len(src)
+    cur = 1
+    i = 0
+    while i < n {
+        if cur == targetLine {
+            st = i
+            en = i
+            while en < n && src.byteAt(en) != 10 {
+                en += 1
+            }
+            if en > st && src.byteAt(en - 1) == 13 {
+                en -= 1
+            }
+            return src.readN(st, en - st).toStr()
+        }
+        if src.byteAt(i) == 10 {
+            cur += 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+func diagLineStartByte(src: str, targetLine: int) -> int {
+    if targetLine <= 1 { return 0 }
+    n = len(src)
+    cur = 1
+    i = 0
+    while i < n {
+        if src.byteAt(i) == 10 {
+            cur += 1
+            if cur == targetLine { return i + 1 }
+        }
+        i += 1
+    }
+    return n
+}
+
+func diagIsWideUtf8(src: str, pos: int) -> bool {
+    n = len(src)
+    if pos >= n { return false }
+    b0 = src.byteAt(pos)
+    if b0 < 128 { return false }
+    if b0 >= 240 { return true }
+    if b0 >= 224 && pos + 2 < n {
+        b1 = src.byteAt(pos + 1)
+        b2 = src.byteAt(pos + 2)
+        cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        if (cp >= 4352 && cp <= 4447) || (cp >= 11904 && cp <= 42191) || (cp >= 44032 && cp <= 55203) || (cp >= 63744 && cp <= 64255) || (cp >= 65280 && cp <= 65376) {
+            return true
+        }
+    }
+    return false
+}
+
+func diagCaretLead(srcLine: str, targetCharIdx: int) -> str {
+    sb = StrBuf()
+    n = len(srcLine)
+    i = 0
+    idx = 0
+    while i < n && idx < targetCharIdx {
+        b = srcLine.byteAt(i)
+        sz = diagUtf8CharLen(b)
+        if b == 9 {
+            sb.append("\t")
+        } else if diagIsWideUtf8(srcLine, i) {
+            sb.append("  ")
+        } else {
+            sb.append(" ")
+        }
+        i += sz
+        idx += 1
+    }
+    while idx < targetCharIdx {
+        sb.append(" ")
+        idx += 1
+    }
+    return sb.str()
+}
+
+func diagRepeatCh(ch: str, cnt: int) -> str {
+    sb = StrBuf()
+    for i in range(cnt) {
+        sb.append(ch)
+    }
+    return sb.str()
+}
+
+func diagRender(d: Diag, sources: Map<str, str>) -> str {
+    sb = StrBuf()
+    code = d.code
+    if code == "" { code = "E_COMPILER" }
+    sb.append("error[")
+    sb.append(code)
+    sb.append("]: ")
+    sb.append(d.msg)
+    sb.append("\n")
+
+    src = ""
+    if sources.has(d.file) {
+        src = sources[d.file]
+    } else if sources.has("") {
+        src = sources[""]
+    }
+
+    ln = d.line
+    cl = d.col
+    if src != "" && (d.startByte > 0 || d.endByte > 0) {
+        lc = diagLineCol(src, d.startByte)
+        if lc[0] > 0 {
+            ln = lc[0]
+            cl = lc[1]
+        }
+    }
+    if ln < 1 { ln = 1 }
+    if cl < 1 { cl = 1 }
+
+    flabel = d.file
+    if flabel == "" { flabel = "<source>" }
+    sb.append("  --> ")
+    sb.append(flabel)
+    sb.append(":")
+    sb.append(str(ln))
+    sb.append(":")
+    sb.append(str(cl))
+
+    if src != "" {
+        srcLine = diagLineSlice(src, ln)
+        lineStart = diagLineStartByte(src, ln)
+        lineEnd = lineStart + len(srcLine)
+        gutter = str(ln)
+        pad = diagRepeatCh(" ", len(gutter))
+        sb.append("\n ")
+        sb.append(pad)
+        sb.append(" |")
+        sb.append("\n ")
+        sb.append(gutter)
+        sb.append(" | ")
+        sb.append(srcLine)
+
+        lead = diagCaretLead(srcLine, cl - 1)
+        spanLen = 1
+        if d.endByte > d.startByte && d.startByte >= lineStart {
+            eb = d.endByte
+            if eb > lineEnd { eb = lineEnd }
+            if eb > d.startByte {
+                spanLen = diagCountCodePoints(src, d.startByte, eb)
+            }
+        } else if d.startByte >= lineStart {
+            inf = diagInferEndByte(src, d.startByte)
+            if inf > lineEnd { inf = lineEnd }
+            if inf > d.startByte {
+                spanLen = diagCountCodePoints(src, d.startByte, inf)
+            }
+        }
+        if spanLen < 1 { spanLen = 1 }
+        sb.append("\n ")
+        sb.append(pad)
+        sb.append(" | ")
+        sb.append(lead)
+        sb.append("^")
+        if spanLen > 1 {
+            sb.append(diagRepeatCh("~", spanLen - 1))
+        }
+    }
+
+    if d.relLine > 0 && d.relMsg != "" {
+        rf = d.relFile
+        if rf == "" { rf = flabel }
+        rc = d.relCol
+        if rc < 1 { rc = 1 }
+        sb.append("\nnote: ")
+        sb.append(d.relMsg)
+        sb.append(" (")
+        sb.append(rf)
+        sb.append(":")
+        sb.append(str(d.relLine))
+        sb.append(":")
+        sb.append(str(rc))
+        sb.append(")")
+    }
+    if d.help != "" {
+        sb.append("\nhelp: ")
+        sb.append(d.help)
+    }
+    return sb.str()
+}
+
+func diagLspJsonEscape(s: str) -> str {
+    sb = StrBuf()
+    n = len(s)
+    for i in range(n) {
+        b = s.byteAt(i)
+        if b == 34 { sb.append("\\\"") }
+        else if b == 92 { sb.append("\\\\") }
+        else if b == 10 { sb.append("\\n") }
+        else if b == 13 { sb.append("\\r") }
+        else if b == 9 { sb.append("\\t") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+func diagFormatLspItem(d: Diag, src: str) -> str {
+    sl = d.line - 1
+    sc = d.col - 1
+    el = sl
+    ec = sc + 1
+    if sl < 0 { sl = 0 }
+    if sc < 0 { sc = 0 }
+    if ec <= sc { ec = sc + 1 }
+
+    if src != "" && (d.startByte > 0 || d.endByte > 0 || d.line <= 1) {
+        sb0 = d.startByte
+        if sb0 < 0 { sb0 = 0 }
+        if sb0 > len(src) { sb0 = len(src) }
+        eb0 = d.endByte
+        if eb0 <= sb0 { eb0 = diagInferEndByte(src, sb0) }
+        if eb0 > len(src) { eb0 = len(src) }
+        lc1 = diagLineCol(src, sb0)
+        lc2 = diagLineCol(src, eb0)
+        sl = lc1[0] - 1
+        sc = lc1[2]
+        el = lc2[0] - 1
+        ec = lc2[2]
+        if sl == el && ec <= sc { ec = sc + 1 }
+    }
+
+    fullMsg = d.msg
+    if d.help != "" {
+        fullMsg = fullMsg + "\nhelp: " + d.help
+    }
+    code = d.code
+    if code == "" { code = "E_COMPILER" }
+    return "{\"range\":{\"start\":{\"line\":" + str(sl) + ",\"character\":" + str(sc) + "},\"end\":{\"line\":" + str(el) + ",\"character\":" + str(ec) + "}},\"severity\":1,\"code\":\"" + diagLspJsonEscape(code) + "\",\"source\":\"up\",\"message\":\"" + diagLspJsonEscape(fullMsg) + "\"}"
+}
+
+func diagEditDist(a: str, b: str) -> int {
+    la = len(a)
+    lb = len(b)
+    if la == 0 { return lb }
+    if lb == 0 { return la }
+    if la > 48 || lb > 48 { return 99 }
+    prev = listFill(lb + 1, 0)
+    cur = listFill(lb + 1, 0)
+    for j in range(lb + 1) {
+        prev[j] = j
+    }
+    for i in range(1, la + 1) {
+        cur[0] = i
+        ca = a.byteAt(i - 1)
+        for j in range(1, lb + 1) {
+            cost = 1
+            if ca == b.byteAt(j - 1) { cost = 0 }
+            d1 = prev[j] + 1
+            d2 = cur[j - 1] + 1
+            d3 = prev[j - 1] + cost
+            m = d1
+            if d2 < m { m = d2 }
+            if d3 < m { m = d3 }
+            cur[j] = m
+        }
+        for j in range(lb + 1) {
+            prev[j] = cur[j]
+        }
+    }
+    return prev[lb]
+}
+
+func diagSuggest(target: str, cands: list<str>) -> str {
+    if len(target) == 0 { return "" }
+    maxD = 2
+    if len(target) <= 3 { maxD = 1 }
+    best = ""
+    bestD = maxD + 1
+    for i in range(len(cands)) {
+        c = cands[i]
+        if c == target || c.startsWith("__") { continue }
+        d = diagEditDist(target, c)
+        if d < bestD {
+            bestD = d
+            best = c
+        }
+    }
+    if bestD <= maxD { return best }
+    return ""
+}
+
+func diagDedup(items: list<Diag>) -> list<Diag> {
+    seen = Map<str, int>()
+    out = list<Diag>()
+    for i in range(len(items)) {
+        d = items[i]
+        k = d.file + "|" + str(d.line) + "|" + str(d.col) + "|" + d.code + "|" + d.msg
+        if seen.has(k) { continue }
+        seen[k] = 1
+        out.push(d)
+    }
+    return out
+}

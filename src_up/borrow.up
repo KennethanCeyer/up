@@ -5,11 +5,17 @@ import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
 import TypeChecker, upCanonBuiltin from types
+import Diag, diagDedup, diagLineStartByte from diag
 
 class BorrowChecker {
     p: Parser
     tc: TypeChecker
     errs: list<str>
+    diags: list<Diag>
+    curFile: str
+    curCol: int
+    curStart: int
+    curEnd: int
     fnReturnsFresh: Map<str, int>
     fnMutatesParams: Map<str, list<int>>
     fnRetParams: Map<str, list<int>>
@@ -44,6 +50,11 @@ class BorrowChecker {
         this.p = p
         this.tc = tc
         this.errs = list<str>()
+        this.diags = list<Diag>()
+        this.curFile = ""
+        this.curCol = 1
+        this.curStart = 0
+        this.curEnd = 0
         this.fnReturnsFresh = Map<str, int>()
         this.fnMutatesParams = Map<str, list<int>>()
         this.fnRetParams = Map<str, list<int>>()
@@ -70,6 +81,81 @@ class BorrowChecker {
         this.loopDepths = list<int>()
         this.outNodes = list<int>()
         this.outDepths = list<int>()
+    }
+
+    func bcRecordErr(code: str, msg: str, help: str, line: int) -> nil {
+        full = "compile error [" + code + "] at line " + str(line) + ": " + msg
+        if help != "" { full = full + " (hint: " + help + ")" }
+        this.errs.push(full)
+        cl = this.curCol
+        sb = this.curStart
+        eb = this.curEnd
+        if sb == 0 && eb == 0 && this.p.sources.has(this.curFile) {
+            src = this.p.sources[this.curFile]
+            ls = diagLineStartByte(src, line)
+            j = ls
+            while j < len(src) && (src.byteAt(j) == 32 || src.byteAt(j) == 9) { j += 1 }
+            sb = j
+            eb = j
+            cl = (j - ls) + 1
+        }
+        this.diags.push(Diag(code, msg, help, this.curFile, line, cl, sb, eb))
+    }
+
+    func bcExtractDiagFromStr(s: str, defaultFile: str) -> Diag {
+        code = "E_BORROW"
+        lb = -1
+        rb = -1
+        for i in range(len(s)) {
+            if s.byteAt(i) == 91 && lb < 0 { lb = i }
+            else if s.byteAt(i) == 93 && lb >= 0 { rb = i; break }
+        }
+        if lb >= 0 && rb > lb + 1 {
+            code = s.readN(lb + 1, rb - lb - 1).toStr()
+        }
+        ln = 1
+        pat = "at line "
+        pn = len(pat)
+        for i in range(len(s)) {
+            if i + pn <= len(s) && s.readN(i, pn) == pat {
+                st = i + pn
+                j = st
+                while j < len(s) && s.byteAt(j) >= 48 && s.byteAt(j) <= 57 { j += 1 }
+                if j > st { ln = s.readN(st, j - st).toStr().toInt() }
+                break
+            }
+        }
+        msg = s
+        hp = ""
+        hpat = " (hint: "
+        hpn = len(hpat)
+        for i in range(len(s)) {
+            if i + hpn <= len(s) && s.readN(i, hpn) == hpat {
+                msg = s.readN(0, i).toStr()
+                hp = s.readN(i + hpn, len(s) - (i + hpn)).toStr()
+                if hp.endsWith(")") { hp = hp.readN(0, len(hp) - 1).toStr() }
+                break
+            }
+        }
+        # Strip leading "compile error [CODE] at line N: " prefix for clean message
+        cpat = ": "
+        for i in range(len(msg)) {
+            if i + 2 <= len(msg) && msg.readN(i, 2) == cpat {
+                msg = msg.readN(i + 2, len(msg) - (i + 2)).toStr()
+                break
+            }
+        }
+        sb = 0
+        cl = 1
+        if this.p.sources.has(defaultFile) {
+            src = this.p.sources[defaultFile]
+            ls = diagLineStartByte(src, ln)
+            j = ls
+            while j < len(src) && (src.byteAt(j) == 32 || src.byteAt(j) == 9) { j += 1 }
+            sb = j
+            cl = (j - ls) + 1
+        }
+        return Diag(code, msg, hp, defaultFile, ln, cl, sb, sb)
     }
 
     func isSpanType(t: str) -> bool {
@@ -297,6 +383,10 @@ class BorrowChecker {
         fn = this.p.nodes[fid]
         if !this.isHeapHandle(fn.s2) || fn.a < 0 { return false }
         freshVars = Map<str, int>()
+        this.curFile = fn.file
+        this.curCol = fn.col
+        this.curStart = fn.startByte
+        this.curEnd = fn.endByte
         for i in range(len(fn.slist)) {
             freshVars[fn.slist[i]] = 0
         }
@@ -714,6 +804,10 @@ class BorrowChecker {
         if fn.a < 0 { return false }
         vmask = Map<str, list<int>>()
         vtypes = Map<str, str>()
+        this.curFile = fn.file
+        this.curCol = fn.col
+        this.curStart = fn.startByte
+        this.curEnd = fn.endByte
         for i in range(len(fn.slist)) {
             if i < len(fn.tlist) { vtypes[fn.slist[i]] = fn.tlist[i] }
             pl = list<int>()
@@ -1099,7 +1193,7 @@ class BorrowChecker {
                 matches = true
             }
             if matches && this.isSpanUsedLater(sp) {
-                this.errs.push("compile error [E_BORROW_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' while borrowed view '" + sp + "' is still in use (hint: finish reading '" + sp + "' first, or copy it with .toStr() / .toList())")
+                this.bcRecordErr("E_BORROW_MUT", "cannot mutate '" + ownerPath + "' while borrowed view '" + sp + "' is still in use", "finish reading '" + sp + "' first, or copy it with .toStr() / .toList()", line)
             }
         }
     }
@@ -1109,7 +1203,7 @@ class BorrowChecker {
         if !this.aliasGroup.has(vname) { return }
         g = this.aliasGroup[vname]
         if g >= 0 && g < len(this.droppedGrp) && this.droppedGrp[g] == 1 {
-            this.errs.push("compile error [E_USE_AFTER_DROP] at line " + str(line) + ": use of '" + vname + "' after drop() (hint: prefer { ... } block scopes or container .delete() over manual drop())")
+            this.bcRecordErr("E_USE_AFTER_DROP", "use of '" + vname + "' after drop()", "prefer { ... } block scopes or container .delete() over manual drop()", line)
         }
     }
 
@@ -1328,6 +1422,10 @@ class BorrowChecker {
     func checkStmt(id: int) -> nil {
         if id < 0 { return }
         n = this.p.nodes[id]
+        this.curFile = n.file
+        this.curCol = n.col
+        this.curStart = n.startByte
+        this.curEnd = n.endByte
         if n.kind == NodeKind.Block {
             this.checkBlockStmts(id)
             return
@@ -1459,7 +1557,12 @@ class BorrowChecker {
                 if this.isSpanType(this.curRetTy) || this.isSpanType(rt) {
                     root = this.resolveSpanRoot(n.a)
                     if root != "__STATIC__" {
-                        this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot return borrowed view from function (hint: return an owned copy with .toStr() or .toList())")
+                        vn = this.p.nodes[n.a]
+                        this.curFile = vn.file
+                        this.curCol = vn.col
+                        this.curStart = vn.startByte
+                        this.curEnd = vn.endByte
+                        this.bcRecordErr("E_BORROW_ESCAPE", "cannot return borrowed view from function", "return an owned copy with .toStr() or .toList()", vn.line)
                     }
                 }
                 rn = this.p.nodes[n.a]
@@ -2062,6 +2165,10 @@ class BorrowChecker {
         this.outNodes = list<int>()
         this.outDepths = list<int>()
 
+        this.curFile = fn.file
+        this.curCol = fn.col
+        this.curStart = fn.startByte
+        this.curEnd = fn.endByte
         for i in range(len(fn.slist)) {
             this.bindVar(fn.slist[i], fn.tlist[i])
             if this.isSpanType(fn.tlist[i]) {
@@ -2101,5 +2208,16 @@ class BorrowChecker {
         for i in range(len(this.p.tests)) {
             this.checkFunc(this.p.tests[i])
         }
+        # Ensure every error in this.errs has a corresponding structured Diag
+        if len(this.diags) < len(this.errs) {
+            defFile = this.curFile
+            if defFile == "" && len(this.p.funcs) > 0 {
+                defFile = this.p.nodes[this.p.funcs[0]].file
+            }
+            for ei in range(len(this.errs)) {
+                this.diags.push(this.bcExtractDiagFromStr(this.errs[ei], defFile))
+            }
+        }
+        this.diags = diagDedup(this.diags)
     }
 }

@@ -5,20 +5,30 @@ import (
 	"strconv"
 
 	"github.com/KennethanCeyer/up/src/ast"
+	"github.com/KennethanCeyer/up/src/diag"
 	"github.com/KennethanCeyer/up/src/token"
 )
 
 type Parser struct {
 	tokens           []token.Token
 	pos              int
-	errors           []string
+	errors           []diag.Diagnostic
 	noTrailingLambda bool
 }
 
 func Parse(tokens []token.Token) (*ast.Program, []string) {
+	prog, diags := ParseWithDiags(tokens)
+	errs := make([]string, 0, len(diags))
+	for _, d := range diags {
+		errs = append(errs, fmt.Sprintf("%s: %s", d.Pos, d.Message))
+	}
+	return prog, errs
+}
+
+func ParseWithDiags(tokens []token.Token) (*ast.Program, []diag.Diagnostic) {
 	p := &Parser{tokens: tokens, pos: 0}
 	prog := p.parseProgram()
-	return prog, p.errors
+	return prog, diag.Deduplicate(p.errors)
 }
 
 func (p *Parser) cur() token.Token {
@@ -55,7 +65,16 @@ func (p *Parser) expect(tt token.TokenType) (token.Token, bool) {
 }
 
 func (p *Parser) errorf(pos token.Pos, format string, args ...any) {
-	p.errors = append(p.errors, fmt.Sprintf("%s: %s", pos, fmt.Sprintf(format, args...)))
+	p.errorDiag("E_PARSE", pos, fmt.Sprintf(format, args...), "")
+}
+
+func (p *Parser) errorDiag(code string, pos token.Pos, msg, help string) {
+	p.errors = append(p.errors, diag.Diagnostic{
+		Code:    code,
+		Message: msg,
+		Help:    help,
+		Pos:     pos,
+	})
 }
 
 func (p *Parser) skipSemicolons() {
@@ -654,6 +673,23 @@ func (p *Parser) parseBlock(explicitScope bool) *ast.BlockStmt {
 		p.skipSemicolons()
 		if p.cur().Type == token.RBRACE || p.cur().Type == token.EOF {
 			break
+		}
+		if len(blk.Stmts) > 0 && p.pos > 0 {
+			prevTok := p.tokens[p.pos-1]
+			curTok := p.cur()
+			if prevTok.Type != token.SEMICOLON && prevTok.Type != token.RBRACE && prevTok.Type != token.LBRACE && curTok.Pos.Line == prevTok.Pos.Line {
+				if (prevTok.Type == token.STRING || prevTok.Type == token.FSTRING) && (curTok.Type == token.STRING || curTok.Type == token.FSTRING) {
+					p.errorDiag("E_ADJACENT_LITERAL", curTok.Pos, "adjacent string literals are not allowed", "use '+' to concatenate strings or separate statements with a newline or ';'")
+				} else {
+					p.errorDiag("E_PARSE", curTok.Pos, fmt.Sprintf("unexpected token %s (%q) on the same line", curTok.Type, curTok.Value), "separate statements with a newline or ';'")
+				}
+				// Recover to next line, ';', or '}'
+				badLine := curTok.Pos.Line
+				for p.cur().Type != token.EOF && p.cur().Type != token.RBRACE && p.cur().Type != token.SEMICOLON && p.cur().Pos.Line == badLine {
+					p.advance()
+				}
+				continue
+			}
 		}
 		if stmt := p.parseStmt(); stmt != nil {
 			blk.Stmts = append(blk.Stmts, stmt)
@@ -1433,18 +1469,18 @@ func (p *Parser) continuePostfix(expr ast.Expr) ast.Expr {
 	for {
 		switch p.cur().Type {
 		case token.DOT:
-			dotTok := p.advance()
-			var fieldName string
+			_ = p.advance()
+			var fieldTok token.Token
 			if p.cur().Type == token.IDENT || p.cur().Type == token.DOWN || p.cur().Type == token.UP {
-				fieldName = p.advance().Value
+				fieldTok = p.advance()
 			} else {
-				fieldTok, ok := p.expect(token.IDENT)
+				var ok bool
+				fieldTok, ok = p.expect(token.IDENT)
 				if !ok {
 					return expr
 				}
-				fieldName = fieldTok.Value
 			}
-			expr = &ast.FieldAccessExpr{Object: expr, Field: fieldName, Pos: dotTok.Pos}
+			expr = &ast.FieldAccessExpr{Object: expr, Field: fieldTok.Value, Pos: fieldTok.Pos}
 		case token.LT:
 			// Speculative parse for explicit generic call: `fn<T1, T2>(args...)` vs comparison `a < b`
 			if typeArgs, ok := p.tryParseCallTypeArgs(); ok {
@@ -1539,7 +1575,7 @@ func (p *Parser) parsePrimary() ast.Expr {
 		return &ast.StringLit{Value: tok.Value, Pos: tok.Pos}
 	case token.FSTRING:
 		p.advance()
-		return p.parseFString(tok.Value, tok.Pos)
+		return p.parseFString(tok.Value, tok.Pos, tok.QuoteLen)
 	case token.LT:
 		return p.parsePipeLit()
 	case token.LBRACKET:

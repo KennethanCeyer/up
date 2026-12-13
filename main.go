@@ -146,7 +146,7 @@ func main() {
 			fmt.Printf("built %s (incremental LLVM -O%s | units=%d hits=%d misses=%d compile=%dms link=%dms)\n",
 				opts.OutputPath, opts.OptLevel, stats.TotalUnits, stats.CacheHits, stats.CacheMisses, stats.CompileMs, stats.LinkMs)
 		} else {
-			if _, err := compiler.BuildSourceWithDir(string(data), filepath.Dir(file), opts); err != nil {
+			if _, err := compiler.BuildSourceWithFile(string(data), file, filepath.Dir(file), opts); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
@@ -163,7 +163,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		_, checkRes, err := compiler.CheckSourceWithDir(string(data), filepath.Dir(args[0]))
+		_, checkRes, err := compiler.CheckSourceWithFile(string(data), args[0], filepath.Dir(args[0]))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

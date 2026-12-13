@@ -2,6 +2,7 @@
 
 import TokKind, Tok from token
 import NodeKind, Node from ast
+import Diag, diagDedup from diag
 
 class Parser {
     toks: list<Tok>
@@ -14,6 +15,8 @@ class Parser {
     tests: list<int>
     testNames: list<str>
     errs: list<str>
+    diags: list<Diag>
+    sources: Map<str, str>
     emptyKids: list<int>
     emptyS: list<str>
     emptyT: list<str>
@@ -29,6 +32,8 @@ class Parser {
         this.tests = list<int>()
         this.testNames = list<str>()
         this.errs = list<str>()
+        this.diags = list<Diag>()
+        this.sources = Map<str, str>()
         this.emptyKids = list<int>()
         this.emptyS = list<str>()
         this.emptyT = list<str>()
@@ -59,8 +64,32 @@ class Parser {
 
     func addNode(k: int, s1: str, s2: str, i1: int, a: int, b: int, c: int, ln: int, fn: str) -> int {
         id = len(this.nodes)
-        this.nodes.push(Node(k, s1, s2, i1, a, b, c, ln, fn, this.emptyKids, this.emptyS, this.emptyT))
+        nd = Node(k, s1, s2, i1, a, b, c, ln, fn, this.emptyKids, this.emptyS, this.emptyT)
+        if this.pos > 0 && this.pos <= len(this.toks) {
+            pt = this.toks[this.pos - 1]
+            if pt.line == ln && pt.file == fn {
+                nd.col = pt.col
+                nd.startByte = pt.startByte
+                nd.endByte = pt.endByte
+            }
+        }
+        this.nodes.push(nd)
         return id
+    }
+
+    func setSpan(nid: int, t: Tok) -> int {
+        nd = this.nodes[nid]
+        nd.line = t.line
+        nd.col = t.col
+        nd.startByte = t.startByte
+        nd.endByte = t.endByte
+        nd.file = t.file
+        return nid
+    }
+
+    func addErr(code: str, msg: str, help: str, t: Tok) -> nil {
+        this.errs.push("parse error at " + t.file + ":" + str(t.line) + ":" + str(t.col) + ": " + msg)
+        this.diags.push(Diag(code, msg, help, t.file, t.line, t.col, t.startByte, t.endByte))
     }
 
     func pushKid(nid: int, v: int) -> nil {
@@ -92,7 +121,9 @@ class Parser {
         if t.kind == k {
             return this.adv()
         }
-        this.errs.push("parse error at line " + str(t.line) + ": unexpected " + t.val)
+        tokDesc = t.val
+        if tokDesc == "" { tokDesc = "end of file" }
+        this.addErr("E_PARSE", "unexpected '" + tokDesc + "'", "", t)
         return t
     }
 
@@ -103,10 +134,10 @@ class Parser {
             return
         }
         if t.kind == TokKind.Shr {
-            this.toks[this.pos] = Tok(TokKind.Gt, ">", t.line, t.file)
+            this.toks[this.pos] = Tok(TokKind.Gt, ">", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
             return
         }
-        this.errs.push("parse error at line " + str(t.line) + ": unexpected " + t.val)
+        this.addErr("E_PARSE", "expected '>', got '" + t.val + "'", "", t)
     }
 
     func parseTypeStr() -> str {
@@ -274,9 +305,22 @@ class Parser {
                 testIdx += 1
                 continue
             }
-            this.errs.push("unexpected top-level token at line " + str(t.line) + ": " + t.val)
+            helpTop = ""
+            if t.val == "fn" || t.val == "def" || t.val == "function" || t.val == "fucn" {
+                helpTop = "use `func` to declare a function in up"
+            }
+            this.addErr("E_PARSE", "unexpected top-level token '" + t.val + "'", helpTop, t)
+            badLn = t.line
             this.adv()
+            while this.cur().kind != TokKind.EOF && this.cur().line == badLn {
+                ck = this.cur().kind
+                if ck == TokKind.KwFunc || ck == TokKind.KwClass || ck == TokKind.KwEnum || ck == TokKind.KwImport || ck == TokKind.KwTest {
+                    break
+                }
+                this.adv()
+            }
         }
+        this.diags = diagDedup(this.diags)
     }
 
     func parseEnum() -> int {
@@ -408,11 +452,40 @@ class Parser {
     func parseBlock(explicitScope: int) -> int {
         t0 = this.expect(TokKind.LBrace)
         bid = this.addNode(NodeKind.Block, "", "", explicitScope, -1, -1, -1, t0.line, t0.file)
+        this.setSpan(bid, t0)
+        stmtCnt = 0
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
-            if this.cur().kind == TokKind.RBrace { break }
+            if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
+            if stmtCnt > 0 && this.pos > 0 {
+                prevT = this.toks[this.pos - 1]
+                curT = this.cur()
+                if prevT.kind != TokKind.Semicolon && prevT.kind != TokKind.RBrace && prevT.kind != TokKind.LBrace && curT.line == prevT.line && curT.file == prevT.file {
+                    if prevT.kind == TokKind.Str && curT.kind == TokKind.Str {
+                        this.addErr("E_ADJACENT_LITERAL", "adjacent string literals are not allowed", "use '+' to concatenate strings or separate statements with a newline or ';'", curT)
+                    } else {
+                        this.addErr("E_PARSE", "unexpected token '" + curT.val + "' on the same line", "separate statements with a newline or ';'", curT)
+                    }
+                    badLn = curT.line
+                    while this.cur().kind != TokKind.EOF && this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.Semicolon && this.cur().line == badLn {
+                        this.adv()
+                    }
+                    continue
+                }
+            }
+            beforePos = this.pos
+            errBefore = len(this.diags)
             st = this.parseStmt()
             this.pushKid(bid, st)
+            stmtCnt += 1
+            if this.pos == beforePos {
+                this.adv()
+            } else if len(this.diags) > errBefore {
+                badLn2 = this.toks[beforePos].line
+                while this.cur().kind != TokKind.EOF && this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.Semicolon && this.cur().line == badLn2 {
+                    this.adv()
+                }
+            }
         }
         this.expect(TokKind.RBrace)
         return bid
@@ -421,8 +494,12 @@ class Parser {
     func parseStmt() -> int {
         this.skipSemi()
         t = this.cur()
-        # Standalone lexical scope block `{ ... }`
+        # Standalone lexical scope block `{ ... }` or `scope { ... }`
         if t.kind == TokKind.LBrace {
+            return this.parseBlock(1)
+        }
+        if t.kind == TokKind.Ident && t.val == "scope" && this.peek(1).kind == TokKind.LBrace {
+            this.adv()
             return this.parseBlock(1)
         }
         # Block-local `enum Name { ... }` statement
@@ -474,7 +551,8 @@ class Parser {
                 this.adv()
                 msg = this.parseExpr()
             }
-            return this.addNode(NodeKind.AssertStmt, "", "", t.line, cond, msg, -1, t.line, t.file)
+            aid = this.addNode(NodeKind.AssertStmt, "", "", t.line, cond, msg, -1, t.line, t.file)
+            return this.setSpan(aid, t)
         }
         # `no ErrType [, cond]`
         if t.kind == TokKind.KwNo {
@@ -685,7 +763,8 @@ class Parser {
             tann = this.parseTypeStr()
             this.expect(TokKind.Assign)
             rhs = this.parseExpr()
-            return this.addNode(NodeKind.VarAssign, vname, tann, TokKind.Assign, rhs, -1, -1, t.line, t.file)
+            vid = this.addNode(NodeKind.VarAssign, vname, tann, TokKind.Assign, rhs, -1, -1, t.line, t.file)
+            return this.setSpan(vid, t)
         }
         lhs = this.parseExpr()
         op = this.cur().kind
@@ -694,13 +773,16 @@ class Parser {
             rhs = this.parseExpr()
             ln = this.nodes[lhs]
             if ln.kind == NodeKind.Ident {
-                return this.addNode(NodeKind.VarAssign, ln.s1, "", op, rhs, -1, -1, t.line, t.file)
+                vid = this.addNode(NodeKind.VarAssign, ln.s1, "", op, rhs, -1, -1, t.line, t.file)
+                return this.setSpan(vid, t)
             }
             if ln.kind == NodeKind.Field {
-                return this.addNode(NodeKind.FieldAssign, ln.s1, "", op, ln.a, rhs, -1, t.line, t.file)
+                fid = this.addNode(NodeKind.FieldAssign, ln.s1, "", op, ln.a, rhs, -1, t.line, t.file)
+                return this.setSpan(fid, t)
             }
             if ln.kind == NodeKind.Index {
-                return this.addNode(NodeKind.IndexAssign, "", "", op, ln.a, ln.b, rhs, t.line, t.file)
+                iid = this.addNode(NodeKind.IndexAssign, "", "", op, ln.a, ln.b, rhs, t.line, t.file)
+                return this.setSpan(iid, t)
             }
         }
         return this.addNode(NodeKind.ExprStmt, "", "", 0, lhs, -1, -1, t.line, t.file)
@@ -838,7 +920,11 @@ class Parser {
                 en = this.nodes[expr]
                 if en.kind == NodeKind.Ident {
                     this.adv()
-                    cid = this.addNode(NodeKind.Call, en.s1, "", 0, -1, -1, -1, t.line, t.file)
+                    cid = this.addNode(NodeKind.Call, en.s1, "", 0, -1, -1, -1, en.line, en.file)
+                    cnd = this.nodes[cid]
+                    cnd.col = en.col
+                    cnd.startByte = en.startByte
+                    cnd.endByte = en.endByte
                     while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
                         arg = this.parseExpr()
                         this.pushKid(cid, arg)
@@ -852,7 +938,8 @@ class Parser {
             }
             if t.kind == TokKind.Dot {
                 this.adv()
-                mname = this.expect(TokKind.Ident).val
+                mtok = this.expect(TokKind.Ident)
+                mname = mtok.val
                 targ = ""
                 # Generic method call like `.to<bytes>()` or `.to<array[int|3]>()`
                 if mname == "to" && this.cur().kind == TokKind.Lt {
@@ -862,7 +949,8 @@ class Parser {
                 }
                 if this.cur().kind == TokKind.LParen {
                     this.adv()
-                    mid = this.addNode(NodeKind.MethodCall, mname, targ, 0, expr, -1, -1, t.line, t.file)
+                    mid = this.addNode(NodeKind.MethodCall, mname, targ, 0, expr, -1, -1, mtok.line, mtok.file)
+                    this.setSpan(mid, mtok)
                     while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
                         arg = this.parseExpr()
                         this.pushKid(mid, arg)
@@ -871,7 +959,8 @@ class Parser {
                     this.expect(TokKind.RParen)
                     expr = mid
                 } else {
-                    expr = this.addNode(NodeKind.Field, mname, "", 0, expr, -1, -1, t.line, t.file)
+                    fid = this.addNode(NodeKind.Field, mname, "", 0, expr, -1, -1, mtok.line, mtok.file)
+                    expr = this.setSpan(fid, mtok)
                 }
                 continue
             }
@@ -976,7 +1065,7 @@ class Parser {
             }
             return this.addNode(NodeKind.Ident, name, "", 0, -1, -1, -1, t.line, t.file)
         }
-        this.errs.push("unexpected expr token at line " + str(t.line) + ": " + t.val)
+        this.addErr("E_PARSE", "unexpected expression token '" + t.val + "'", "", t)
         this.adv()
         return this.addNode(NodeKind.IntLit, "0", "", 0, -1, -1, -1, t.line, t.file)
     }

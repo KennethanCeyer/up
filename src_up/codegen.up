@@ -1370,9 +1370,12 @@ entry:
         if en.kind == NodeKind.Call {
             cn = upCanonBuiltin(en.s1)
             if this.tc.clsIds.has(en.s1) { return true }
-            if cn == "list_fill" || cn == "StrBuf" || cn == "Error" { return true }
+            if cn == "list_fill" || cn == "StrBuf" || cn == "Error" || cn == "take" { return true }
             if this.tc.fnReturnsFresh.has(en.s1) && this.tc.fnReturnsFresh[en.s1] == 1 { return true }
             return false
+        }
+        if en.kind == NodeKind.MethodCall && en.s1 == "take" {
+            return true
         }
         if en.kind == NodeKind.MethodCall {
             m = upCanonBuiltin(en.s1)
@@ -1429,6 +1432,44 @@ entry:
         return t == "int" || t == "float" || t == "bool" || t == "byte"
     }
 
+    func inferBorrowExprTy(id: int) -> str {
+        if id < 0 { return "" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.IntLit { return "int" }
+        if n.kind == NodeKind.FloatLit { return "float" }
+        if n.kind == NodeKind.BoolLit { return "bool" }
+        if n.kind == NodeKind.StrLit { return "str" }
+        if n.kind == NodeKind.Ident {
+            if this.varTypes.has(n.s1) { return this.varTypes[n.s1] }
+            return ""
+        }
+        if n.kind == NodeKind.Field {
+            ot = this.stripOpt(this.inferBorrowExprTy(n.a))
+            if ot != "" && this.tc.clsFields.has(ot) {
+                return this.tc.findClassField(ot, n.s1)
+            }
+            return ""
+        }
+        if n.kind == NodeKind.Unary {
+            if n.i1 == TokKind.Bang { return "bool" }
+            return this.inferBorrowExprTy(n.a)
+        }
+        if n.kind == NodeKind.Binary {
+            if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne || n.i1 == TokKind.Lt || n.i1 == TokKind.Gt || n.i1 == TokKind.Le || n.i1 == TokKind.Ge || n.i1 == TokKind.And || n.i1 == TokKind.Or {
+                return "bool"
+            }
+            lt = this.inferBorrowExprTy(n.a)
+            rt = this.inferBorrowExprTy(n.b)
+            if lt == "float" || rt == "float" { return "float" }
+            if lt == "str" || rt == "str" { return "str" }
+            return lt
+        }
+        if n.kind == NodeKind.Call && this.tc.fnRets.has(n.s1) {
+            return this.tc.fnRets[n.s1]
+        }
+        return ""
+    }
+
     func containerHasPrimElem(ct: str) -> bool {
         if ct.startsWith("list<") || ct.startsWith("array[") {
             return this.isPrimTy(this.tc.arrayElemType(ct))
@@ -1472,11 +1513,22 @@ entry:
         }
         if n.kind == NodeKind.Call {
             cn = upCanonBuiltin(n.s1)
-            if cn != "print" && cn != "len" && cn != "str" && cn != "int" && cn != "float" && cn != "bool" && cn != "is_alive" && cn != "mem_live" && cn != "mem_freed" && cn != "mem_str_live" && cn != "mem_scope_slots" && cn != "mem_scope_regions" && cn != "map_cap" && cn != "assert_eq" && cn != "assert_ne" && cn != "abs" && cn != "min" && cn != "max" && cn != "sqrt" {
-                return false
+            isSafeBi = (cn == "print" || cn == "len" || cn == "str" || cn == "int" || cn == "float" || cn == "bool" || cn == "is_alive" || cn == "mem_live" || cn == "mem_freed" || cn == "mem_str_live" || cn == "mem_scope_slots" || cn == "mem_scope_regions" || cn == "map_cap" || cn == "assert_eq" || cn == "assert_ne" || cn == "abs" || cn == "min" || cn == "max" || cn == "sqrt")
+            if isSafeBi {
+                for i in range(len(n.kids)) {
+                    if !this.exprSafeForBorrow(n.kids[i], vname, ownerRoot, true) { return false }
+                }
+                return true
             }
+            # User function call: safe if every argument mentioning vname or ownerRoot is a primitive scalar (e.g., subtotal(x.price, x.qty))
             for i in range(len(n.kids)) {
-                if !this.exprSafeForBorrow(n.kids[i], vname, ownerRoot, true) { return false }
+                ak = n.kids[i]
+                usesV = this.countIdentUses(ak, vname) > 0
+                usesO = ownerRoot != "" && this.countIdentUses(ak, ownerRoot) > 0
+                if usesV || usesO {
+                    if !this.isPrimTy(this.inferBorrowExprTy(ak)) { return false }
+                    if usesV && !this.exprSafeForBorrow(ak, vname, ownerRoot, true) { return false }
+                }
             }
             return true
         }
@@ -1613,6 +1665,20 @@ entry:
     func stmtSafeForUniqueLocal(id: int, vname: str) -> bool {
         if id < 0 { return true }
         s = this.p.nodes[id]
+        # Never treat a reassignment of vname itself as safe
+        if s.kind == NodeKind.VarAssign && s.s1 == vname { return false }
+        # Only allow side-effect-free non-aliasing statements that do NOT mention vname
+        # (Never allow mutating another object's field/index like `holder.left = nil` which could destroy vname!)
+        if this.countIdentUses(id, vname) == 0 {
+            if s.kind == NodeKind.PassStmt { return true }
+            if s.kind == NodeKind.AssertStmt {
+                return this.isPrimTy(this.inferBorrowExprTy(s.a)) && !this.stmtMayMutateOrEscape(s.a, vname)
+            }
+            if s.kind == NodeKind.VarAssign {
+                return this.isPrimTy(this.inferBorrowExprTy(s.a)) && !this.stmtMayMutateOrEscape(s.a, vname)
+            }
+            return false
+        }
         if s.kind == NodeKind.FieldAssign {
             if s.a >= 0 && this.p.nodes[s.a].kind == NodeKind.Ident && this.p.nodes[s.a].s1 == vname {
                 if this.countIdentUses(s.b, vname) == 0 && !this.stmtMayMutateOrEscape(s.b, vname) {
@@ -1643,10 +1709,16 @@ entry:
         }
         blk = this.p.nodes[this.curBlockId]
         if this.curStmtIdx >= len(blk.kids) { return false }
+        # Only preserve uniqueness when current statement is a direct field/index store (e.g. a.mate = b),
+        # NOT when passing vname to a function (y = echo(a)) or creating a list/literal alias.
+        curS = this.p.nodes[blk.kids[this.curStmtIdx]]
+        if curS.kind != NodeKind.FieldAssign && curS.kind != NodeKind.IndexAssign { return false }
         if this.countIdentUses(blk.kids[this.curStmtIdx], vname) != 1 { return false }
         lastUse = -1
         j = this.curStmtIdx + 1
         while j < len(blk.kids) {
+            sn = this.p.nodes[blk.kids[j]]
+            if sn.kind == NodeKind.VarAssign && sn.s1 == vname { return false }
             if this.countIdentUses(blk.kids[j], vname) > 0 { lastUse = j }
             j += 1
         }
@@ -2306,6 +2378,9 @@ entry:
             endV = "0"
             iterList = ""
             iterIsStr = false
+            iterIsMap = false
+            iterMapH = ""
+            iterMapKeyT = "str"
             iterElemT = "int"
             if n.i1 == 0 {
                 if n.a >= 0 { startV = this.emitExpr(n.a) }
@@ -2318,10 +2393,19 @@ entry:
                     iterElemT = "str"
                     endV = this.nextTmp()
                     this.emit(endV + " = call i64 @up_str_len(ptr " + iterList + ")")
+                } else if itTy.startsWith("Map<") {
+                    iterIsMap = true
+                    iterMapH = iterList
+                    iterMapKeyT = this.tc.mapKeyType(itTy)
+                    iterElemT = this.tc.mapValType(itTy)
+                    iterList = this.nextTmp()
+                    this.emit(iterList + " = call i64 @up_gmap_keys(i64 " + iterMapH + ", i64 8)")
+                    endV = this.nextTmp()
+                    this.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
                 } else {
                     iterElemT = this.listElemTy(itTy)
                     endV = this.nextTmp()
-                    this.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
                 }
             }
             fIvIdx = Map<str, int>()
@@ -2451,11 +2535,19 @@ entry:
             this.pushVarScope()
             if n.s2 != "" {
                 iap = this.nextTmp()
-                this.emitAlloca(iap + " = alloca i64")
-                this.bindVar(n.s2, iap, "int", this.curScope)
+                if iterIsMap {
+                    this.emitAlloca(iap + " = alloca " + this.llvmTy(iterMapKeyT))
+                    this.bindVar(n.s2, iap, iterMapKeyT, this.curScope)
+                } else {
+                    this.emitAlloca(iap + " = alloca i64")
+                    this.bindVar(n.s2, iap, "int", this.curScope)
+                }
             }
             vt = "int"
-            if n.i1 == 1 { vt = iterElemT }
+            if n.i1 == 1 {
+                if iterIsMap && n.s2 == "" { vt = iterMapKeyT }
+                else { vt = iterElemT }
+            }
             ap = this.nextTmp()
             this.emitAlloca(ap + " = alloca " + this.llvmTy(vt))
             this.bindVar(n.s1, ap, vt, this.curScope)
@@ -2474,22 +2566,39 @@ entry:
             this.emit("br i1 " + cmp + ", label %" + lb + ", label %" + le)
             this.body.append(lb + ":\n")
             this.terminated = false
-            if n.s2 != "" {
-                this.emit("store i64 " + iv + ", ptr " + this.varPtrs[n.s2])
-            }
-            if n.i1 == 0 {
-                this.emit("store i64 " + iv + ", ptr " + vp)
-            } else if iterIsStr {
-                chp = this.nextTmp()
-                this.emit(chp + " = call ptr @up_str_char_at(ptr " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
-                this.emit("store ptr " + chp + ", ptr " + vp)
+            if iterIsMap {
+                epM = this.nextTmp()
+                this.emit(epM + " = call ptr @up_list_elem_ptr_8(i64 " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                kraw = this.nextTmp()
+                this.emit(kraw + " = load i64, ptr " + epM + ", !tbaa !20")
+                kval = this.fromI64(kraw, iterMapKeyT)
+                if n.s2 != "" {
+                    this.emit("store " + this.llvmTy(iterMapKeyT) + " " + kval + ", ptr " + this.varPtrs[n.s2])
+                    vraw = this.nextTmp()
+                    this.emit(vraw + " = call i64 @up_gmap_get(i64 " + iterMapH + ", i64 " + kraw + ")")
+                    vval = this.fromI64(vraw, iterElemT)
+                    this.emit("store " + this.llvmTy(iterElemT) + " " + vval + ", ptr " + vp)
+                } else {
+                    this.emit("store " + this.llvmTy(iterMapKeyT) + " " + kval + ", ptr " + vp)
+                }
             } else {
-                ep = this.nextTmp()
-                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
-                raw = this.nextTmp()
-                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
-                ev = this.fromI64(raw, iterElemT)
-                this.emit("store " + this.llvmTy(iterElemT) + " " + ev + ", ptr " + vp)
+                if n.s2 != "" {
+                    this.emit("store i64 " + iv + ", ptr " + this.varPtrs[n.s2])
+                }
+                if n.i1 == 0 {
+                    this.emit("store i64 " + iv + ", ptr " + vp)
+                } else if iterIsStr {
+                    chp = this.nextTmp()
+                    this.emit(chp + " = call ptr @up_str_char_at(ptr " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.emit("store ptr " + chp + ", ptr " + vp)
+                } else {
+                    ep = this.nextTmp()
+                    this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    raw = this.nextTmp()
+                    this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                    ev = this.fromI64(raw, iterElemT)
+                    this.emit("store " + this.llvmTy(iterElemT) + " " + ev + ", ptr " + vp)
+                }
             }
             prevSc = this.curScope
             iterSc = ""
@@ -2590,7 +2699,7 @@ entry:
             lfail = this.nextLbl("afail")
             this.emit("br i1 " + cond + ", label %" + lok + ", label %" + lfail)
             this.body.append(lfail + ":\n")
-            this.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.i1) + ", i32 1)")
+            this.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.i1) + ", i32 " + str(n.col) + ")")
             this.emit("unreachable")
             this.body.append(lok + ":\n")
             return
@@ -2952,6 +3061,18 @@ entry:
                 if n.i1 == TokKind.Minus { this.emit(r + " = fsub double " + fl + ", " + fr); this.lastType = "float"; return r }
                 if n.i1 == TokKind.Star { this.emit(r + " = fmul double " + fl + ", " + fr); this.lastType = "float"; return r }
                 if n.i1 == TokKind.Slash { this.emit(r + " = fdiv double " + fl + ", " + fr); this.lastType = "float"; return r }
+                if n.i1 == TokKind.FloorDiv {
+                    fd = this.nextTmp()
+                    this.emit(fd + " = fdiv double " + fl + ", " + fr)
+                    this.emit(r + " = call double @up_math_floor(double " + fd + ")")
+                    this.lastType = "float"
+                    return r
+                }
+                if n.i1 == TokKind.Pow {
+                    this.emit(r + " = call double @up_math_pow(double " + fl + ", double " + fr + ")")
+                    this.lastType = "float"
+                    return r
+                }
                 if n.i1 == TokKind.Eq { this.emit(r + " = fcmp oeq double " + fl + ", " + fr); this.lastType = "bool"; return r }
                 if n.i1 == TokKind.Ne { this.emit(r + " = fcmp one double " + fl + ", " + fr); this.lastType = "bool"; return r }
                 if n.i1 == TokKind.Lt { this.emit(r + " = fcmp olt double " + fl + ", " + fr); this.lastType = "bool"; return r }
@@ -2962,13 +3083,23 @@ entry:
             if n.i1 == TokKind.Plus { this.emit(r + " = add i64 " + lv + ", " + rv); this.lastType = "int"; return r }
             if n.i1 == TokKind.Minus { this.emit(r + " = sub i64 " + lv + ", " + rv); this.lastType = "int"; return r }
             if n.i1 == TokKind.Star { this.emit(r + " = mul i64 " + lv + ", " + rv); this.lastType = "int"; return r }
-            if n.i1 == TokKind.Slash || n.i1 == TokKind.FloorDiv {
+            if n.i1 == TokKind.Slash {
                 rhsDiv = this.p.nodes[n.b]
                 if rhsDiv.kind == NodeKind.IntLit && rhsDiv.s1 != "0" && rhsDiv.s1 != "-1" {
                     this.emit(r + " = sdiv i64 " + lv + ", " + rv)
                 } else {
-                    this.emit(r + " = call i64 @up_checked_sdiv(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit(r + " = call i64 @up_checked_sdiv(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
                 }
+                this.lastType = "int"
+                return r
+            }
+            if n.i1 == TokKind.FloorDiv {
+                this.emit(r + " = call i64 @up_floordiv_i64(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "int"
+                return r
+            }
+            if n.i1 == TokKind.Pow {
+                this.emit(r + " = call i64 @up_pow_i64(i64 " + lv + ", i64 " + rv + ")")
                 this.lastType = "int"
                 return r
             }
@@ -3145,6 +3276,48 @@ entry:
             }
             this.lastType = "list<" + et + ">"
             return lh
+        }
+        # Map literal `{k: v, ...}`
+        if n.kind == NodeKind.MapLit {
+            kt = "str"
+            vt = "int"
+            kvals = list<str>()
+            vvals = list<str>()
+            kraws = list<str>()
+            vraws = list<str>()
+            ki = 0
+            while ki + 1 < len(n.kids) {
+                kv = this.emitExpr(n.kids[ki])
+                if ki == 0 { kt = this.lastType }
+                vv = this.emitExpr(n.kids[ki + 1])
+                if ki == 0 && this.lastType != "nil" { vt = this.lastType }
+                kraws.push(kv)
+                vraws.push(vv)
+                kvals.push(this.toI64(kv, kt))
+                vvals.push(this.toI64(vv, vt))
+                ki += 2
+            }
+            kis = 0
+            if kt == "str" { kis = 1 }
+            vk = this.elemKind(vt)
+            mh = this.nextTmp()
+            this.emit(mh + " = call i64 @up_gmap_new(i8 " + str(kis) + ", i8 " + str(vk) + ")")
+            scM = this.nextTmp()
+            this.emit(scM + " = call i32 @up_handle_owner_scope(i64 " + mh + ")")
+            isVH = this.isHeapHandle(vt)
+            isVS = (this.stripOpt(vt) == "str")
+            for mi in range(len(kvals)) {
+                if isVH {
+                    this.emitMarkSharedOrMove(n.kids[mi * 2 + 1], vvals[mi])
+                    this.emit("call void @up_promote(i64 " + vvals[mi] + ", i32 " + scM + ")")
+                } else if isVS {
+                    this.emitStrMarkShared(n.kids[mi * 2 + 1], vraws[mi])
+                    this.emit("call void @up_str_promote(ptr " + vraws[mi] + ", i32 " + scM + ")")
+                }
+                this.emit("call i64 @up_gmap_set(i64 " + mh + ", i64 " + kvals[mi] + ", i64 " + vvals[mi] + ")")
+            }
+            this.lastType = "Map<" + kt + "," + vt + ">"
+            return mh
         }
         # `up call(...)` parallel pthread flow
         if n.kind == NodeKind.UpFlow {
@@ -3623,6 +3796,42 @@ entry:
             this.lastType = "Error"
             return r
         }
+        if name == "take" && len(n.kids) == 1 {
+            argN = this.p.nodes[n.kids[0]]
+            if argN.kind == NodeKind.Field {
+                obj = this.emitExpr(argN.a)
+                ot = this.stripOpt(this.lastType)
+                tid = this.tc.clsIds[ot]
+                fl = this.tc.clsFields[ot]
+                ft = this.tc.clsFtypes[ot]
+                fidx = 0
+                fty = "int"
+                for fi in range(len(fl)) {
+                    if fl[fi] == argN.s1 { fidx = fi; fty = ft[fi]; break }
+                }
+                pay = this.nextTmp()
+                this.emit(pay + " = call ptr @up_deref(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                gep = this.nextTmp()
+                this.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+                r = this.nextTmp()
+                lt = this.llvmTy(fty)
+                this.emit(r + " = load " + lt + ", ptr " + gep + ", !tbaa !16")
+                # Clear source field to nil/0 without destroying moved handle, and detach into current scope!
+                zeroV = "0"
+                if lt == "ptr" { zeroV = "null" }
+                this.emit("store " + lt + " " + zeroV + ", ptr " + gep + ", !tbaa !16")
+                if this.isHeapHandle(fty) {
+                    this.emit("call void @up_take_handle(i64 " + r + ")")
+                } else if this.stripOpt(fty) == "str" {
+                    this.emit("call void @up_str_demote_if_unique(ptr " + r + ")")
+                }
+                this.lastType = this.stripOpt(fty)
+                return r
+            }
+            v = this.emitExpr(n.kids[0])
+            this.lastType = this.stripOpt(this.lastType)
+            return v
+        }
         if name == "input" {
             pr = "null"
             if len(n.kids) > 0 { pr = this.emitExpr(n.kids[0]) }
@@ -3631,6 +3840,197 @@ entry:
             else { this.emit(r + " = call ptr @up_io_input(ptr " + pr + ")") }
             this.lastType = "str"
             return r
+        }
+        if name == "eprint" {
+            for ei in range(len(n.kids)) {
+                ev = this.emitExpr(n.kids[ei])
+                et = this.lastType
+                es = ev
+                if et != "str" {
+                    es = this.nextTmp()
+                    if et == "bool" {
+                        b8 = this.nextTmp()
+                        this.emit(b8 + " = zext i1 " + ev + " to i8")
+                        this.emit(es + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+                    } else if et == "float" {
+                        this.emit(es + " = call ptr @up_float_to_str(double " + ev + ")")
+                    } else {
+                        this.emit(es + " = call ptr @up_int_to_str(i64 " + ev + ")")
+                    }
+                }
+                if ei + 1 < len(n.kids) {
+                    this.emit("call void @up_io_eprint(ptr " + es + ")")
+                    spS = this.internStr(" ")
+                    this.emit("call void @up_io_eprint(ptr " + spS + ")")
+                } else {
+                    this.emit("call void @up_io_eprintln(ptr " + es + ")")
+                }
+            }
+            this.lastType = "nil"
+            return "0"
+        }
+        if name == "__upFmtSpec" && len(n.kids) >= 2 {
+            av = this.emitExpr(n.kids[0])
+            at = this.lastType
+            spec = this.p.nodes[n.kids[1]].s1
+            return this.emitFmtWithSpec(av, at, spec)
+        }
+        if name == "__upTplFilter" && len(n.kids) >= 4 {
+            sv = this.emitExpr(n.kids[0])
+            fname = this.p.nodes[n.kids[1]].s1
+            farg1 = this.p.nodes[n.kids[2]].s1
+            farg2 = this.p.nodes[n.kids[3]].s1
+            r = this.nextTmp()
+            if fname == "upper" {
+                this.emit(r + " = call ptr @up_str_to_upper(ptr " + sv + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "lower" {
+                this.emit(r + " = call ptr @up_str_to_lower(ptr " + sv + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "trim" {
+                this.emit(r + " = call ptr @up_str_trim(ptr " + sv + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "len" {
+                lnT = this.nextTmp()
+                this.emit(lnT + " = call i64 @up_str_len(ptr " + sv + ")")
+                this.emit(r + " = call ptr @up_int_to_str(i64 " + lnT + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "default" {
+                lnT = this.nextTmp()
+                this.emit(lnT + " = call i64 @up_str_len(ptr " + sv + ")")
+                isE = this.nextTmp()
+                this.emit(isE + " = icmp eq i64 " + lnT + ", 0")
+                defP = this.internStr(farg1)
+                this.emit(r + " = select i1 " + isE + ", ptr " + defP + ", ptr " + sv)
+                this.lastType = "str"
+                return r
+            }
+            if fname == "pad_left" {
+                w = farg1.toInt()
+                chS = farg2
+                if chS == "" { chS = " " }
+                chP = this.internStr(chS)
+                this.emit(r + " = call ptr @up_strings_pad_left(ptr " + sv + ", i64 " + str(w) + ", ptr " + chP + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "pad_right" {
+                w = farg1.toInt()
+                chS = farg2
+                if chS == "" { chS = " " }
+                chP = this.internStr(chS)
+                this.emit(r + " = call ptr @up_strings_pad_right(ptr " + sv + ", i64 " + str(w) + ", ptr " + chP + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "replace" {
+                oP = this.internStr(farg1)
+                nP = this.internStr(farg2)
+                this.emit(r + " = call ptr @up_str_replace(ptr " + sv + ", ptr " + oP + ", ptr " + nP + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "truncate" {
+                lim = farg1.toInt()
+                this.emit(r + " = call ptr @up_str_slice(ptr " + sv + ", i64 0, i64 " + str(lim) + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "quote" {
+                qP = this.internStr("\"")
+                t1 = this.nextTmp()
+                this.emit(t1 + " = call ptr @up_str_concat(ptr " + qP + ", ptr " + sv + ")")
+                this.emit(r + " = call ptr @up_str_concat(ptr " + t1 + ", ptr " + qP + ")")
+                this.lastType = "str"
+                return r
+            }
+            if fname == "repeat" {
+                cnt = farg1.toInt()
+                this.emit(r + " = call ptr @up_strings_repeat(ptr " + sv + ", i64 " + str(cnt) + ")")
+                this.lastType = "str"
+                return r
+            }
+            this.lastType = "str"
+            return sv
+        }
+        if name == "format" && len(n.kids) >= 1 {
+            fmtNd = this.p.nodes[n.kids[0]]
+            if fmtNd.kind == NodeKind.StrLit {
+                fmtS = fmtNd.s1
+                acc = ""
+                ai = 1
+                fi = 0
+                fn = len(fmtS)
+                litBuf = StrBuf()
+                while fi < fn {
+                    if fmtS[fi] == "{" {
+                        if fi + 1 < fn && fmtS[fi + 1] == "{" {
+                            litBuf.append("{")
+                            fi += 2
+                            continue
+                        }
+                        ej = fi + 1
+                        while ej < fn && fmtS[ej] != "}" { ej += 1 }
+                        if ej < fn {
+                            ls = litBuf.str()
+                            if len(ls) > 0 {
+                                lp = this.internStr(ls)
+                                if acc == "" { acc = lp }
+                                else {
+                                    t1 = this.nextTmp()
+                                    this.emit(t1 + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + lp + ")")
+                                    acc = t1
+                                }
+                                litBuf = StrBuf()
+                            }
+                            ph = fmtS.readN(fi + 1, ej - (fi + 1)).toStr().trim()
+                            spec = ""
+                            if ph.startsWith(":") { spec = ph.slice(1, len(ph)) }
+                            if ai < len(n.kids) {
+                                av = this.emitExpr(n.kids[ai])
+                                at = this.lastType
+                                ai += 1
+                                fs = this.emitFmtWithSpec(av, at, spec)
+                                if acc == "" { acc = fs }
+                                else {
+                                    t2 = this.nextTmp()
+                                    this.emit(t2 + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + fs + ")")
+                                    acc = t2
+                                }
+                            }
+                            fi = ej + 1
+                            continue
+                        }
+                    }
+                    if fmtS[fi] == "}" && fi + 1 < fn && fmtS[fi + 1] == "}" {
+                        litBuf.append("}")
+                        fi += 2
+                        continue
+                    }
+                    litBuf.append(fmtS[fi])
+                    fi += 1
+                }
+                rem = litBuf.str()
+                if len(rem) > 0 || acc == "" {
+                    rp = this.internStr(rem)
+                    if acc == "" { acc = rp }
+                    else {
+                        t3 = this.nextTmp()
+                        this.emit(t3 + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + rp + ")")
+                        acc = t3
+                    }
+                }
+                this.lastType = "str"
+                return acc
+            }
         }
         # Class constructor call
         if this.tc.clsIds.has(name) {
@@ -3876,6 +4276,42 @@ entry:
                 this.lastType = "str"
                 return r
             }
+            if mod == "strings" {
+                if m == "pad_left" || m == "padLeft" {
+                    a0 = this.emitExpr(n.kids[0])
+                    a1 = this.emitExpr(n.kids[1])
+                    a2 = this.emitExpr(n.kids[2])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_strings_pad_left(ptr " + a0 + ", i64 " + a1 + ", ptr " + a2 + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "pad_right" || m == "padRight" {
+                    a0 = this.emitExpr(n.kids[0])
+                    a1 = this.emitExpr(n.kids[1])
+                    a2 = this.emitExpr(n.kids[2])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_strings_pad_right(ptr " + a0 + ", i64 " + a1 + ", ptr " + a2 + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "join" {
+                    a0 = this.emitExpr(n.kids[0])
+                    a1 = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_strings_join(i64 " + a0 + ", ptr " + a1 + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "repeat" {
+                    a0 = this.emitExpr(n.kids[0])
+                    a1 = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_strings_repeat(ptr " + a0 + ", i64 " + a1 + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
             if mod == "io" {
                 if m == "read_line" {
                     r = this.nextTmp()
@@ -3892,6 +4328,18 @@ entry:
                 if m == "print" {
                     s = this.emitExpr(n.kids[0])
                     this.emit("call void @up_io_print(ptr " + s + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "eprint" {
+                    s = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_io_eprint(ptr " + s + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "eprintln" {
+                    s = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_io_eprintln(ptr " + s + ")")
                     this.lastType = "nil"
                     return "0"
                 }
@@ -4150,6 +4598,33 @@ entry:
                 this.lastType = "str"
                 return r
             }
+            if m == "to_upper" {
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_str_to_upper(ptr " + recv + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "to_lower" {
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_str_to_lower(ptr " + recv + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "index_of" {
+                a0 = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_str_index_of(ptr " + recv + ", ptr " + a0 + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "replace" {
+                a0 = this.emitExpr(n.kids[0])
+                a1 = this.emitExpr(n.kids[1])
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_str_replace(ptr " + recv + ", ptr " + a0 + ", ptr " + a1 + ")")
+                this.lastType = "str"
+                return r
+            }
             if m == "split" {
                 a0 = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
@@ -4229,6 +4704,19 @@ entry:
                 this.emit(r + " = call i1 @up_gmap_delete(i64 " + recv + ", i64 " + k64 + ")")
                 this.lastType = "bool"
                 return r
+            }
+            if m == "take" {
+                k = this.emitExpr(n.kids[0])
+                k64 = this.toI64(k, this.lastType)
+                vtM = this.tc.mapValType(rt)
+                rawT = this.nextTmp()
+                this.emit(rawT + " = call i64 @up_gmap_take(i64 " + recv + ", i64 " + k64 + ")")
+                resT = this.fromI64(rawT, vtM)
+                if this.isHeapHandle(vtM) {
+                    this.emit("call void @up_take_handle(i64 " + resT + ")")
+                }
+                this.lastType = vtM
+                return resT
             }
             if m == "len" {
                 r = this.nextTmp()
@@ -4382,5 +4870,58 @@ entry:
         this.emit(cs.str())
         this.lastType = retT
         return res
+    }
+
+    func emitFmtWithSpec(av: str, at: str, spec: str) -> str {
+        r = this.nextTmp()
+        if spec == "x" {
+            this.emit(r + " = call ptr @up_format_int_hex(i64 " + av + ", i1 false)")
+            this.lastType = "str"
+            return r
+        }
+        if spec == "X" {
+            this.emit(r + " = call ptr @up_format_int_hex(i64 " + av + ", i1 true)")
+            this.lastType = "str"
+            return r
+        }
+        if len(spec) >= 3 && spec[0] == "." && spec[len(spec) - 1] == "f" {
+            precS = spec.slice(1, len(spec) - 1)
+            prec = precS.toInt()
+            fv = this.coerceFloat(av, at)
+            this.emit(r + " = call ptr @up_format_float(double " + fv + ", i64 " + str(prec) + ")")
+            this.lastType = "str"
+            return r
+        }
+        if len(spec) >= 3 && spec[0] == "0" && spec[len(spec) - 1] == "d" {
+            wS = spec.slice(1, len(spec) - 1)
+            w = wS.toInt()
+            this.emit(r + " = call ptr @up_format_int_pad(i64 " + av + ", i64 " + str(w) + ")")
+            this.lastType = "str"
+            return r
+        }
+        if at == "str" {
+            this.lastType = "str"
+            return av
+        }
+        if at == "StrSpan" {
+            this.emit(r + " = call ptr @up_span_to_str(%UpSpan " + av + ")")
+            this.lastType = "str"
+            return r
+        }
+        if at == "bool" {
+            b8 = this.nextTmp()
+            this.emit(b8 + " = zext i1 " + av + " to i8")
+            this.emit(r + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if at == "float" {
+            this.emit(r + " = call ptr @up_float_to_str(double " + av + ")")
+            this.lastType = "str"
+            return r
+        }
+        this.emit(r + " = call ptr @up_int_to_str(i64 " + av + ")")
+        this.lastType = "str"
+        return r
     }
 }

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/KennethanCeyer/up/src/ast"
+	"github.com/KennethanCeyer/up/src/diag"
 	"github.com/KennethanCeyer/up/src/token"
 )
 
@@ -100,9 +101,53 @@ func Check(prog *ast.Program) *CheckResult {
 
 func (c *Checker) errorf(pos token.Pos, format string, args ...any) {
 	c.res.Diagnostics = append(c.res.Diagnostics, Diagnostic{
+		Code:    "E_TYPE",
 		Pos:     pos,
 		Message: fmt.Sprintf(format, args...),
 	})
+}
+
+func (c *Checker) errorDiag(code string, pos token.Pos, msg, help string, relPos token.Pos, relMsg string) {
+	c.res.Diagnostics = append(c.res.Diagnostics, Diagnostic{
+		Code:       code,
+		Pos:        pos,
+		Message:    msg,
+		Help:       help,
+		RelatedPos: relPos,
+		RelatedMsg: relMsg,
+	})
+}
+
+func (c *Checker) collectVisibleVarNames() ([]string, map[string]token.Pos) {
+	var names []string
+	posMap := make(map[string]token.Pos)
+	for sc := c.curScope; sc != nil; sc = sc.parent {
+		for name, ve := range sc.vars {
+			if _, ok := posMap[name]; !ok {
+				names = append(names, name)
+				posMap[name] = ve.pos
+			}
+		}
+	}
+	return names, posMap
+}
+
+func (c *Checker) collectVisibleFuncNames() []string {
+	var names []string
+	seen := make(map[string]bool)
+	for name := range c.res.Functions {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	for name := range c.res.Classes {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (c *Checker) recordSymbol(kind, name string, typ *Type, pos token.Pos) {
@@ -308,7 +353,11 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 				c.errorf(ref.Pos, "generic class %s requires type arguments (e.g. %s<int>)", ref.Name, ref.Name)
 				return TypeInvalid
 			} else {
-				c.errorf(ref.Pos, "unknown type %s", ref.Name)
+				if ref.Name == "string" {
+				c.errorDiag("E_UNKNOWN_TYPE", ref.Pos, "unknown type string", "use `str` for strings in up", token.Pos{}, "")
+			} else {
+				c.errorDiag("E_UNKNOWN_TYPE", ref.Pos, fmt.Sprintf("unknown type %s", ref.Name), "", token.Pos{}, "")
+			}
 				return TypeInvalid
 			}
 		}
@@ -599,6 +648,9 @@ func (c *Checker) run() {
 	for _, cf := range initialFuncs {
 		c.checkFuncBody(cf)
 	}
+
+	// Pass 5: Static borrow & view lifetime safety checks (E_BORROW_MUT / E_BORROW_ESCAPE)
+	c.checkBorrows()
 }
 
 func (c *Checker) hoistNestedReceivers(blk *ast.BlockStmt) {
@@ -1027,7 +1079,21 @@ func (c *Checker) checkStmt(stmt ast.Stmt) {
 				c.errorf(s.Pos, "could not fully infer wildcard type %s for variable %s", expected, s.Name)
 				declType = TypeInvalid
 			} else if !c.isAssignable(declType, valType) {
-				c.errorf(s.Pos, "cannot assign value of type %s to variable %s of type %s", valType, s.Name, declType)
+				errPos := s.Pos
+				if s.Value != nil {
+					vp := s.Value.NodePos()
+					if vp.Line > 0 {
+						errPos = vp
+					}
+				}
+				c.errorDiag(
+					"E_TYPE_MISMATCH",
+					errPos,
+					fmt.Sprintf("cannot assign value of type %s to variable %s of type %s", valType, s.Name, declType),
+					fmt.Sprintf("change the value to %s or update the annotation on `%s`", declType, s.Name),
+					s.Pos,
+					fmt.Sprintf("variable `%s` declared here with type %s", s.Name, declType),
+				)
 			}
 		} else {
 			if valType.Kind == KindNil {
@@ -1118,7 +1184,18 @@ func (c *Checker) checkStmt(stmt ast.Stmt) {
 		}
 		if c.curFunc.ReturnType != nil {
 			if !c.isAssignable(c.curFunc.ReturnType, valType) {
-				c.errorf(s.Pos, "cannot return %s from function %s expecting %s", valType, c.curFunc.SourceName, c.curFunc.ReturnType)
+				rpos := s.Pos
+				if s.Value != nil && s.Value.NodePos().Line > 0 {
+					rpos = s.Value.NodePos()
+				}
+				c.errorDiag(
+					"E_RETURN_TYPE",
+					rpos,
+					fmt.Sprintf("cannot return %s from function %s expecting %s", valType, c.curFunc.SourceName, c.curFunc.ReturnType),
+					fmt.Sprintf("return a value of type %s or update the function return type", c.curFunc.ReturnType),
+					c.curFunc.Decl.Pos,
+					fmt.Sprintf("function `%s` return type declared here", c.curFunc.SourceName),
+				)
 			}
 		} else {
 			c.returnSeen = append(c.returnSeen, valType)
@@ -1778,7 +1855,20 @@ func (c *Checker) checkExprWithExpected(expr ast.Expr, expected *Type) *Type {
 			c.res.FuncRefs[e] = fn
 			return c.setExprType(e, FuncOf(ps, ret))
 		}
-		c.errorf(e.Pos, "undefined variable %s", e.Name)
+		names, posMap := c.collectVisibleVarNames()
+		help := ""
+		var relPos token.Pos
+		relMsg := ""
+		if sug := diag.SuggestName(e.Name, names); sug != "" {
+			if sp, ok := posMap[sug]; ok && sp.Line > 0 {
+				help = fmt.Sprintf("did you mean `%s` (defined at line %d)?", sug, sp.Line)
+				relPos = sp
+				relMsg = fmt.Sprintf("`%s` defined here", sug)
+			} else {
+				help = fmt.Sprintf("did you mean `%s`?", sug)
+			}
+		}
+		c.errorDiag("E_UNDEFINED_NAME", e.Pos, fmt.Sprintf("undefined variable %s", e.Name), help, relPos, relMsg)
 		return c.setExprType(e, TypeInvalid)
 
 	case *ast.IsExpr:
@@ -1855,7 +1945,18 @@ func (c *Checker) checkExprWithExpected(expr ast.Expr, expected *Type) *Type {
 							return c.setExprType(e, TypeInt)
 						}
 					}
-					c.errorf(e.Pos, "enum %s has no member %s", en.Name, e.Field)
+					var ems []string
+					for k := range en.IntVals {
+						ems = append(ems, k)
+					}
+					for k := range en.StrVals {
+						ems = append(ems, k)
+					}
+					help := ""
+					if sug := diag.SuggestName(e.Field, ems); sug != "" {
+						help = fmt.Sprintf("did you mean `%s.%s`?", en.Name, sug)
+					}
+					c.errorDiag("E_UNDEFINED_ENUM", e.Pos, fmt.Sprintf("enum %s has no member %s", en.Name, e.Field), help, token.Pos{}, "")
 					return c.setExprType(e, TypeInvalid)
 				}
 			}
@@ -1880,7 +1981,15 @@ func (c *Checker) checkExprWithExpected(expr ast.Expr, expected *Type) *Type {
 		}
 		fi, ok := cls.FieldMap[e.Field]
 		if !ok {
-			c.errorf(e.Pos, "class %s has no field %s", cls.Name, e.Field)
+			var fnames []string
+			for _, fi := range cls.Fields {
+				fnames = append(fnames, fi.Name)
+			}
+			help := ""
+			if sug := diag.SuggestName(e.Field, fnames); sug != "" {
+				help = fmt.Sprintf("did you mean `.%s`?", sug)
+			}
+			c.errorDiag("E_UNDEFINED_FIELD", e.Pos, fmt.Sprintf("class %s has no field %s", cls.Name, e.Field), help, token.Pos{}, "")
 			return c.setExprType(e, TypeInvalid)
 		}
 		c.checkVisibility(e.Pos, fi.Visibility, fi.OwnerClass, "field", fi.Name)
@@ -2662,7 +2771,15 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				c.setCallTarget(call, &CallTarget{Kind: CallReceiver, Func: rf, VariadicStart: vs, VariadicElem: ve, HasSpread: hs})
 				return rf.ReturnType
 			}
-			c.errorf(call.Pos, "class %s has no method %s", clsName, fa.Field)
+			var mnames []string
+			for mn := range cls.Methods {
+				mnames = append(mnames, mn)
+			}
+			help := ""
+			if sug := diag.SuggestName(fa.Field, mnames); sug != "" {
+				help = fmt.Sprintf("did you mean `.%s(...)`?", sug)
+			}
+			c.errorDiag("E_UNDEFINED_METHOD", fa.Pos, fmt.Sprintf("class %s has no method %s", clsName, fa.Field), help, token.Pos{}, "")
 			return TypeInvalid
 		}
 
@@ -2874,7 +2991,7 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 		if fn.ReturnType == nil && !fn.Checked {
 			c.checkFuncBody(fn)
 		}
-		vs, ve, hs := c.verifyCallArgsWithVariadic(call.Pos, fn.SourceName, fn.Params, call.Args, argTypes)
+		vs, ve, hs := c.verifyCallArgsWithVariadic(ident.Pos, fn.SourceName, fn.Params, call.Args, argTypes)
 		c.setCallTarget(call, &CallTarget{Kind: CallFunc, Func: fn, VariadicStart: vs, VariadicElem: ve, HasSpread: hs})
 		return fn.ReturnType
 	}
@@ -2889,7 +3006,11 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 		return spec.ReturnType
 	}
 
-	c.errorf(call.Pos, "undefined function or class %s", ident.Name)
+	help := ""
+	if sug := diag.SuggestName(ident.Name, c.collectVisibleFuncNames()); sug != "" {
+		help = fmt.Sprintf("did you mean `%s`?", sug)
+	}
+	c.errorDiag("E_UNDEFINED_FUNC", ident.Pos, fmt.Sprintf("undefined function or class %s", ident.Name), help, token.Pos{}, "")
 	return TypeInvalid
 }
 

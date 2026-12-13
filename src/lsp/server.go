@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/KennethanCeyer/up/src/ast"
 	"github.com/KennethanCeyer/up/src/compiler"
+	"github.com/KennethanCeyer/up/src/diag"
 	"github.com/KennethanCeyer/up/src/lexer"
 	"github.com/KennethanCeyer/up/src/parser"
 	"github.com/KennethanCeyer/up/src/token"
@@ -281,6 +283,40 @@ func makeDiag(line1, col1 int, msg string) map[string]any {
 	}
 }
 
+func pathToFileURI(p string) string {
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "file://") {
+		return p
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return "file://" + filepath.ToSlash(p)
+}
+
+func makeLSPDiag(src string, d diag.Diagnostic) map[string]any {
+	sl, sc, el, ec := diag.LSPRange(src, d.Pos)
+	msg := d.Message
+	if d.Help != "" {
+		msg += "\nhelp: " + d.Help
+	}
+	m := map[string]any{
+		"range": map[string]any{
+			"start": map[string]any{"line": sl, "character": sc},
+			"end":   map[string]any{"line": el, "character": ec},
+		},
+		"severity": 1,
+		"source":   "up",
+		"message":  msg,
+	}
+	if d.Code != "" {
+		m["code"] = d.Code
+	}
+	return m
+}
+
 func (s *Server) analyzeAndPublish(uri, text string) {
 	doc := &docState{
 		URI:   uri,
@@ -289,59 +325,108 @@ func (s *Server) analyzeAndPublish(uri, text string) {
 	}
 	s.docs[uri] = doc
 
-	diags := make([]any, 0)
-	toks, err := lexer.Tokenize(text)
-	if err != nil {
-		line, col, msg := 1, 1, err.Error()
-		if m := posRe.FindStringSubmatch(err.Error()); len(m) == 4 {
-			line, _ = strconv.Atoi(m[1])
-			col, _ = strconv.Atoi(m[2])
-			msg = m[0]
-		}
-		diags = append(diags, makeDiag(line, col, msg))
-		s.notify("textDocument/publishDiagnostics", map[string]any{"uri": uri, "diagnostics": diags})
-		return
-	}
-
-	prog, parseErrs := parser.Parse(toks)
-	doc.Prog = prog
-	for _, pe := range parseErrs {
-		line, col, msg := 1, 1, pe
-		if m := posRe.FindStringSubmatch(pe); len(m) == 4 {
-			line, _ = strconv.Atoi(m[1])
-			col, _ = strconv.Atoi(m[2])
-			msg = m[3]
-		}
-		diags = append(diags, makeDiag(line, col, msg))
-	}
-
+	docPath := ""
 	baseDir := ""
 	if strings.HasPrefix(uri, "file://") {
 		if u, uerr := url.Parse(uri); uerr == nil && u.Path != "" {
+			docPath = u.Path
 			baseDir = filepath.Dir(u.Path)
 		}
 	}
-	if impErr := compiler.ResolveImports(prog, baseDir); impErr != nil {
-		line, col, msg := 1, 1, impErr.Error()
-		if m := posRe.FindStringSubmatch(impErr.Error()); len(m) == 4 {
-			line, _ = strconv.Atoi(m[1])
-			col, _ = strconv.Atoi(m[2])
-			msg = m[3]
+	sources := map[string]string{docPath: text, "": text}
+	byURI := map[string][]any{uri: make([]any, 0)}
+
+	addDiag := func(d diag.Diagnostic) {
+		targetURI := uri
+		targetSrc := text
+		if d.Pos.File != "" && d.Pos.File != docPath {
+			targetURI = pathToFileURI(d.Pos.File)
+			if s2, ok := sources[d.Pos.File]; ok {
+				targetSrc = s2
+			} else if b, err := os.ReadFile(d.Pos.File); err == nil {
+				targetSrc = string(b)
+				sources[d.Pos.File] = targetSrc
+			}
 		}
-		diags = append(diags, makeDiag(line, col, msg))
+		byURI[targetURI] = append(byURI[targetURI], makeLSPDiag(targetSrc, d))
+	}
+
+	publishAll := func() {
+		s.notify("textDocument/publishDiagnostics", map[string]any{
+			"uri":         uri,
+			"diagnostics": byURI[uri],
+		})
+		for u, ds := range byURI {
+			if u == uri {
+				continue
+			}
+			s.notify("textDocument/publishDiagnostics", map[string]any{
+				"uri":         u,
+				"diagnostics": ds,
+			})
+		}
+	}
+
+	toks, err := lexer.TokenizeFile(text, docPath)
+	if err != nil {
+		if se, ok := err.(*diag.SingleError); ok {
+			addDiag(se.Diag)
+		} else {
+			line, col, msg := 1, 1, err.Error()
+			if m := posRe.FindStringSubmatch(err.Error()); len(m) == 4 {
+				line, _ = strconv.Atoi(m[1])
+				col, _ = strconv.Atoi(m[2])
+				msg = m[0]
+			}
+			addDiag(diag.Diagnostic{Code: "E_LEX", Message: msg, Pos: token.Pos{File: docPath, Line: line, Col: col}})
+		}
+		publishAll()
+		return
+	}
+
+	prog, parseDiags := parser.ParseWithDiags(toks)
+	doc.Prog = prog
+	for _, pd := range parseDiags {
+		addDiag(pd)
+	}
+
+	if impErr := compiler.ResolveImportsWithSources(prog, baseDir, sources); impErr != nil {
+		if el, ok := impErr.(*diag.ErrorList); ok {
+			for k, v := range el.Sources {
+				sources[k] = v
+			}
+			for _, id := range el.Items {
+				addDiag(id)
+			}
+		} else {
+			line, col, msg := 1, 1, impErr.Error()
+			if m := posRe.FindStringSubmatch(impErr.Error()); len(m) == 4 {
+				line, _ = strconv.Atoi(m[1])
+				col, _ = strconv.Atoi(m[2])
+				msg = m[3]
+			}
+			addDiag(diag.Diagnostic{Code: "E_IMPORT", Message: msg, Pos: token.Pos{File: docPath, Line: line, Col: col}})
+		}
 	}
 
 	idx, checkRes := types.BuildTypeIndex(prog)
 	doc.Index = idx
 	doc.CheckRes = checkRes
+	var typeDiags []diag.Diagnostic
 	for _, d := range checkRes.Diagnostics {
-		diags = append(diags, makeDiag(d.Pos.Line, d.Pos.Col, d.Message))
+		typeDiags = append(typeDiags, diag.Diagnostic{
+			Code:       d.Code,
+			Message:    d.Message,
+			Help:       d.Help,
+			Pos:        d.Pos,
+			RelatedPos: d.RelatedPos,
+			RelatedMsg: d.RelatedMsg,
+		})
 	}
-
-	s.notify("textDocument/publishDiagnostics", map[string]any{
-		"uri":         uri,
-		"diagnostics": diags,
-	})
+	for _, td := range diag.Deduplicate(typeDiags) {
+		addDiag(td)
+	}
+	publishAll()
 }
 
 func wordAt(lines []string, line0, col0 int) (string, string) {

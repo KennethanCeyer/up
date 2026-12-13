@@ -1,10 +1,12 @@
 package parser
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/KennethanCeyer/up/src/ast"
+	"github.com/KennethanCeyer/up/src/diag"
 	"github.com/KennethanCeyer/up/src/lexer"
 	"github.com/KennethanCeyer/up/src/token"
 )
@@ -79,7 +81,31 @@ func (p *Parser) parseTryStmt() *ast.TryStmt {
 	return ts
 }
 
-func (p *Parser) parseFString(raw string, pos token.Pos) *ast.FStringExpr {
+func advancePosByText(base token.Pos, text string) token.Pos {
+	p := base
+	for idx := 0; idx < len(text); idx++ {
+		ch := text[idx]
+		p.Offset++
+		if ch == '\n' {
+			p.Line++
+			p.Col = 1
+		} else if ch != '\r' && (ch&0xC0) != 0x80 {
+			p.Col++
+		}
+	}
+	p.EndOffset = p.Offset
+	return p
+}
+
+func (p *Parser) parseFString(raw string, pos token.Pos, quoteLen int) *ast.FStringExpr {
+	if quoteLen <= 0 {
+		quoteLen = 1
+	}
+	contentBase := pos
+	contentBase.Offset += quoteLen
+	contentBase.Col += quoteLen
+	contentBase.EndOffset = contentBase.Offset
+
 	fs := &ast.FStringExpr{Pos: pos}
 	var lit strings.Builder
 	flushLit := func() {
@@ -99,6 +125,9 @@ func (p *Parser) parseFString(raw string, pos token.Pos) *ast.FStringExpr {
 				continue
 			}
 			flushLit()
+			openBraceIdx := i
+			bracePos := advancePosByText(contentBase, raw[:openBraceIdx])
+			bracePos.EndOffset = bracePos.Offset + 1
 			i++ // consume '{'
 			depth := 1
 			start := i
@@ -114,11 +143,20 @@ func (p *Parser) parseFString(raw string, pos token.Pos) *ast.FStringExpr {
 				i++
 			}
 			if depth != 0 {
-				p.errorf(pos, "unterminated '{' in format string")
+				p.errorDiag("E_UNTERMINATED_INTERP", bracePos, "unterminated '{' in template string", "add a closing '}' or escape a literal brace with '{{'")
 				break
 			}
-			inner := raw[start:i]
+			closeBraceIdx := i
+			inner := raw[start:closeBraceIdx]
 			i++ // consume '}'
+
+			trimLead := 0
+			for trimLead < len(inner) && (inner[trimLead] == ' ' || inner[trimLead] == '\t' || inner[trimLead] == '\r' || inner[trimLead] == '\n') {
+				trimLead++
+			}
+			exprStartPos := advancePosByText(contentBase, raw[:start+trimLead])
+			closePos := advancePosByText(contentBase, raw[:closeBraceIdx])
+			closePos.EndOffset = closePos.Offset + 1
 
 			exprSrc := strings.TrimSpace(inner)
 			spec := ""
@@ -174,10 +212,18 @@ func (p *Parser) parseFString(raw string, pos token.Pos) *ast.FStringExpr {
 				}
 			}
 
-			subToks, err := lexer.Tokenize(exprSrc)
+			subToks, err := lexer.TokenizeAt(exprSrc, exprStartPos)
 			if err != nil {
-				p.errorf(pos, "invalid expression in format string: %v", err)
+				if se, ok := err.(*diag.SingleError); ok {
+					p.errors = append(p.errors, se.Diag)
+				} else {
+					p.errorDiag("E_PARSE", exprStartPos, fmt.Sprintf("invalid expression in template string: %v", err), "")
+				}
 				continue
+			}
+			// Point EOF token of inner expression at closing '}' so missing RHS reports the '}' location
+			if len(subToks) > 0 && subToks[len(subToks)-1].Type == token.EOF {
+				subToks[len(subToks)-1].Pos = closePos
 			}
 			subP := &Parser{tokens: subToks, pos: 0}
 			subExpr := subP.parseExpr()
@@ -444,10 +490,12 @@ func (p *Parser) parseImportDecl() *ast.ImportDecl {
 	}
 
 	// Case 3: `import <mod> [as <alias>]`
+	modTok := p.cur()
 	modPath, isRemote, ok := p.parseModuleSpec()
 	if !ok {
 		return nil
 	}
+	imp.Pos = modTok.Pos
 	imp.ModulePath = modPath
 	imp.IsRemote = isRemote
 	imp.Alias = defaultModuleAlias(modPath)

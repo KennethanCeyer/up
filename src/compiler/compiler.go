@@ -10,6 +10,7 @@ import (
 
 	"github.com/KennethanCeyer/up/src/ast"
 	"github.com/KennethanCeyer/up/src/codegen"
+	"github.com/KennethanCeyer/up/src/diag"
 	"github.com/KennethanCeyer/up/src/lexer"
 	"github.com/KennethanCeyer/up/src/optimizer"
 	"github.com/KennethanCeyer/up/src/parser"
@@ -31,29 +32,59 @@ type RunResult struct {
 
 // CheckSource runs lexical analysis, parsing, import resolution, and static type checking.
 func CheckSource(src string) (*ast.Program, *types.CheckResult, error) {
-	return CheckSourceWithDir(src, "")
+	return CheckSourceWithFile(src, "", "")
 }
 
 // CheckSourceWithDir resolves local imports relative to baseDir before static type checking.
 func CheckSourceWithDir(src, baseDir string) (*ast.Program, *types.CheckResult, error) {
-	tokens, err := lexer.Tokenize(src)
+	return CheckSourceWithFile(src, "", baseDir)
+}
+
+// CheckSourceWithFile runs full static analysis and renders structured diagnostics with source excerpts.
+func CheckSourceWithFile(src, filePath, baseDir string) (*ast.Program, *types.CheckResult, error) {
+	sources := map[string]string{filePath: src}
+	if filePath != "" {
+		sources[""] = src
+	}
+	tokens, err := lexer.TokenizeFile(src, filePath)
 	if err != nil {
+		if se, ok := err.(*diag.SingleError); ok {
+			return nil, nil, &diag.ErrorList{Items: []diag.Diagnostic{se.Diag}, Sources: sources}
+		}
 		return nil, nil, fmt.Errorf("lexer error: %w", err)
 	}
-	prog, parseErrs := parser.Parse(tokens)
-	if len(parseErrs) > 0 {
-		return prog, nil, fmt.Errorf("parse error:\n  %s", strings.Join(parseErrs, "\n  "))
+	prog, parseDiags := parser.ParseWithDiags(tokens)
+	if len(parseDiags) > 0 {
+		return prog, nil, &diag.ErrorList{Items: parseDiags, Sources: sources}
 	}
-	if err := ResolveImports(prog, baseDir); err != nil {
+	if err := ResolveImportsWithSources(prog, baseDir, sources); err != nil {
+		if el, ok := err.(*diag.ErrorList); ok {
+			for k, v := range sources {
+				if el.Sources == nil {
+					el.Sources = make(map[string]string)
+				}
+				if _, exists := el.Sources[k]; !exists {
+					el.Sources[k] = v
+				}
+			}
+			return prog, nil, el
+		}
 		return prog, nil, fmt.Errorf("import error:\n  %v", err)
 	}
 	checkRes := types.Check(prog)
 	if len(checkRes.Diagnostics) > 0 {
-		var msgs []string
+		items := make([]diag.Diagnostic, 0, len(checkRes.Diagnostics))
 		for _, d := range checkRes.Diagnostics {
-			msgs = append(msgs, d.String())
+			items = append(items, diag.Diagnostic{
+				Code:       d.Code,
+				Message:    d.Message,
+				Help:       d.Help,
+				Pos:        d.Pos,
+				RelatedPos: d.RelatedPos,
+				RelatedMsg: d.RelatedMsg,
+			})
 		}
-		return prog, checkRes, fmt.Errorf("type error:\n  %s", strings.Join(msgs, "\n  "))
+		return prog, checkRes, &diag.ErrorList{Items: diag.Deduplicate(items), Sources: sources}
 	}
 	return prog, checkRes, nil
 }
@@ -68,7 +99,11 @@ func CompileSourceWithDir(src, baseDir string) (*CompileResult, error) {
 }
 
 func CompileSourceWithOpts(src, baseDir string, opts codegen.BuildOptions) (*CompileResult, error) {
-	prog, checkRes, err := CheckSourceWithDir(src, baseDir)
+	return CompileSourceWithFileOpts(src, "", baseDir, opts)
+}
+
+func CompileSourceWithFileOpts(src, filePath, baseDir string, opts codegen.BuildOptions) (*CompileResult, error) {
+	prog, checkRes, err := CheckSourceWithFile(src, filePath, baseDir)
 	if err != nil {
 		return &CompileResult{Program: prog, Check: checkRes}, err
 	}
@@ -100,7 +135,11 @@ func BuildSource(src string, opts codegen.BuildOptions) (*CompileResult, error) 
 }
 
 func BuildSourceWithDir(src, baseDir string, opts codegen.BuildOptions) (*CompileResult, error) {
-	res, err := CompileSourceWithOpts(src, baseDir, opts)
+	return BuildSourceWithFile(src, "", baseDir, opts)
+}
+
+func BuildSourceWithFile(src, filePath, baseDir string, opts codegen.BuildOptions) (*CompileResult, error) {
+	res, err := CompileSourceWithFileOpts(src, filePath, baseDir, opts)
 	if err != nil {
 		return res, err
 	}

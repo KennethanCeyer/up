@@ -511,7 +511,20 @@ func (g *LLVMGenerator) exprSafeForBorrow(e ast.Expr, vname, ownerRoot string, d
 				}
 				return true
 			}
-			return false
+			// User function call: safe if every argument mentioning vname or ownerRoot is a primitive scalar (e.g. subtotal(x.price, x.qty))
+			for _, a := range x.Args {
+				usesV := exprMentionsIdent(a, vname)
+				usesO := ownerRoot != "" && exprMentionsIdent(a, ownerRoot)
+				if usesV || usesO {
+					if !isPrimType(g.exprType(a)) {
+						return false
+					}
+					if usesV && !g.exprSafeForBorrow(a, vname, ownerRoot, true) {
+						return false
+					}
+				}
+			}
+			return true
 		}
 		if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
 			switch fa.Field {
@@ -4178,6 +4191,22 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 			}
 			res := g.nextTmp()
 			g.emit("%s = load %s, ptr %s", res, llvmStorageType(elem), ep)
+			return res
+
+		case "read_n":
+			offVal := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			nVal := g.emitNumericCast(g.emitExpr(call.Args[1]), g.exprType(call.Args[1]).UnwrapFreeze(), types.TypeInt)
+			endVal := g.nextTmp()
+			g.emit("%s = add i64 %s, %s", endVal, offVal, nVal)
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_slice(i64 %s, i64 %s, i64 %s, i32 %d, i32 %d)", res, listHandle, offVal, endVal, call.Pos.Line, call.Pos.Col)
+			return res
+
+		case "to_list":
+			ln := g.nextTmp()
+			g.emit("%s = call i64 @up_list_len(i64 %s, i32 %d, i32 %d)", ln, listHandle, call.Pos.Line, call.Pos.Col)
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_slice(i64 %s, i64 0, i64 %s, i32 %d, i32 %d)", res, listHandle, ln, call.Pos.Line, call.Pos.Col)
 			return res
 
 		case "dot":

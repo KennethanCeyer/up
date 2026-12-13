@@ -1,8 +1,9 @@
-# Self-hosted up compiler: Static type checker, fixed-array validation, and symbol table
+# Self-hosted up compiler: Static type checker, arity/field/method validation, and structured diagnostics
 
 import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
+import Diag, diagWithNote, diagSuggest, diagDedup from diag
 
 func upCanonBuiltin(s: str) -> str {
     match s {
@@ -31,6 +32,9 @@ func upCanonBuiltin(s: str) -> str {
         "downAll" => return "down_all"
         "assertEq" => return "assert_eq"
         "assertNoLeak" => return "assert_no_leak"
+        "toUpper" => return "to_upper"
+        "toLower" => return "to_lower"
+        "indexOf" => return "index_of"
         _ => return s
     }
 }
@@ -54,36 +58,78 @@ class Symbol {
 class TypeChecker {
     p: Parser
     fnRets: Map<str, str>
+    fnParamTypes: Map<str, list<str>>
+    fnParamNames: Map<str, list<str>>
+    fnLines: Map<str, int>
+    fnFiles: Map<str, str>
     fnReturnsFresh: Map<str, int>
     clsFields: Map<str, list<str>>
     clsFtypes: Map<str, list<str>>
+    clsMethods: Map<str, list<str>>
     clsIds: Map<str, int>
     clsParents: Map<str, str>
     enumIsStr: Map<str, int>
     enumVals: Map<str, str>
+    enumMembers: Map<str, list<str>>
     vars: Map<str, str>
     varDepth: Map<str, int>
+    varLines: Map<str, int>
+    varCols: Map<str, int>
+    varFiles: Map<str, str>
     scopeStack: list<str>
     curDepth: int
+    curFnName: str
+    curFnRet: str
+    curFnLine: int
+    curFnFile: str
     symbols: list<Symbol>
     errs: list<str>
+    diags: list<Diag>
 
     func init(p: Parser) {
         this.p = p
         this.fnRets = Map<str, str>()
+        this.fnParamTypes = Map<str, list<str>>()
+        this.fnParamNames = Map<str, list<str>>()
+        this.fnLines = Map<str, int>()
+        this.fnFiles = Map<str, str>()
         this.fnReturnsFresh = Map<str, int>()
         this.clsFields = Map<str, list<str>>()
         this.clsFtypes = Map<str, list<str>>()
+        this.clsMethods = Map<str, list<str>>()
         this.clsIds = Map<str, int>()
         this.clsParents = Map<str, str>()
         this.enumIsStr = Map<str, int>()
         this.enumVals = Map<str, str>()
+        this.enumMembers = Map<str, list<str>>()
         this.vars = Map<str, str>()
         this.varDepth = Map<str, int>()
+        this.varLines = Map<str, int>()
+        this.varCols = Map<str, int>()
+        this.varFiles = Map<str, str>()
         this.scopeStack = list<str>()
         this.curDepth = 0
+        this.curFnName = ""
+        this.curFnRet = "nil"
+        this.curFnLine = 0
+        this.curFnFile = ""
         this.symbols = list<Symbol>()
         this.errs = list<str>()
+        this.diags = list<Diag>()
+    }
+
+    func addErrNode(code: str, msg: str, help: str, nd: Node) -> nil {
+        this.errs.push("type error [" + code + "] at " + nd.file + ":" + str(nd.line) + ":" + str(nd.col) + ": " + msg)
+        this.diags.push(Diag(code, msg, help, nd.file, nd.line, nd.col, nd.startByte, nd.endByte))
+    }
+
+    func addErrNote(code: str, msg: str, help: str, nd: Node, rfile: str, rline: int, rcol: int, rmsg: str) -> nil {
+        this.errs.push("type error [" + code + "] at " + nd.file + ":" + str(nd.line) + ":" + str(nd.col) + ": " + msg)
+        d = Diag(code, msg, help, nd.file, nd.line, nd.col, nd.startByte, nd.endByte)
+        if rline > 0 && rmsg != "" {
+            d = diagWithNote(d, rfile, rline, rcol, rmsg)
+        }
+        this.diags.push(d)
     }
 
     func pushScope() {
@@ -104,12 +150,19 @@ class TypeChecker {
         return this.varDepth.has(name) && this.varDepth[name] >= 0
     }
 
-    func bindVar(name: str, ty: str) {
+    func bindVarAt(name: str, ty: str, file: str, line: int, col: int) {
         if !this.isVarActive(name) {
             this.varDepth[name] = this.curDepth
             this.scopeStack.push(name)
+            this.varLines[name] = line
+            this.varCols[name] = col
+            this.varFiles[name] = file
         }
         this.vars[name] = ty
+    }
+
+    func bindVar(name: str, ty: str) {
+        this.bindVarAt(name, ty, "", 0, 1)
     }
 
     func stripFrozen(t: str) -> str {
@@ -141,6 +194,26 @@ class TypeChecker {
         return "int"
     }
 
+    func mapKeyType(t: str) -> str {
+        if !t.startsWith("Map<") { return "str" }
+        i = 4
+        while i < len(t) {
+            if t[i] == "," { return t.readN(4, i - 4).toStr().trim() }
+            i += 1
+        }
+        return "str"
+    }
+
+    func mapValType(t: str) -> str {
+        if !t.startsWith("Map<") { return "int" }
+        i = 4
+        while i < len(t) {
+            if t[i] == "," { return t.readN(i + 1, len(t) - 1 - (i + 1)).toStr().trim() }
+            i += 1
+        }
+        return "int"
+    }
+
     func arrayFixedLen(t: str) -> int {
         if !t.startsWith("array[") { return -1 }
         inner = t.slice(6, len(t) - 1)
@@ -161,12 +234,74 @@ class TypeChecker {
         return t
     }
 
+    func normalizeEnumType(t: str) -> str {
+        if this.enumIsStr.has(t) {
+            if this.enumIsStr[t] == 1 { return "str" }
+            return "int"
+        }
+        return t
+    }
+
+    func isSubclass(sub: str, sup: str) -> bool {
+        cur = sub
+        steps = 0
+        while cur != "" && steps < 16 {
+            if cur == sup { return true }
+            if !this.clsParents.has(cur) { break }
+            cur = this.clsParents[cur]
+            steps += 1
+        }
+        return false
+    }
+
+    func typesCompat(expected: str, got: str) -> bool {
+        if expected == "" || got == "" || got == "unknown" || expected == "unknown" || got == "nil" { return true }
+        if expected == got { return true }
+        eBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(expected)))
+        gBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(got)))
+        if eBase == gBase { return true }
+        if eBase == "any" || gBase == "any" { return true }
+        if (eBase == "int" && gBase == "byte") || (eBase == "byte" && gBase == "int") { return true }
+        if (eBase == "str" && gBase == "StrSpan") || (eBase == "StrSpan" && gBase == "str") { return true }
+        if eBase.startsWith("Span<") && gBase.startsWith("list<") { return true }
+        if eBase.startsWith("list<") && (gBase.startsWith("array[") || gBase.startsWith("Span<")) { return true }
+        if this.clsIds.has(eBase) && this.clsIds.has(gBase) && this.isSubclass(gBase, eBase) { return true }
+        # Hard incompatible primitive mismatches
+        if (eBase == "int" || eBase == "byte") && (gBase == "str" || gBase == "bool" || gBase == "float" || gBase.startsWith("list<") || gBase.startsWith("Map<") || this.clsIds.has(gBase)) {
+            return false
+        }
+        if eBase == "str" && (gBase == "int" || gBase == "bool" || gBase == "float" || gBase == "byte" || gBase.startsWith("list<") || gBase.startsWith("Map<") || this.clsIds.has(gBase)) {
+            return false
+        }
+        if eBase == "bool" && (gBase == "int" || gBase == "str" || gBase == "float" || gBase == "byte" || this.clsIds.has(gBase)) {
+            return false
+        }
+        if eBase == "float" && (gBase == "str" || gBase == "bool" || this.clsIds.has(gBase)) {
+            return false
+        }
+        if this.clsIds.has(eBase) && (gBase == "int" || gBase == "str" || gBase == "bool" || gBase == "float") {
+            return false
+        }
+        return true
+    }
+
+    func checkTypeName(tname: str, nd: Node) -> nil {
+        if tname == "" { return }
+        b = this.stripOpt(this.stripFrozen(tname))
+        if b == "string" {
+            this.addErrNode("E_UNKNOWN_TYPE", "unknown type 'string'", "use `str` for strings in up", nd)
+        }
+    }
+
     func registerEnum(eid: int) {
         en = this.p.nodes[eid]
         this.enumIsStr[en.s1] = en.i1
+        ms = list<str>()
         for k in range(len(en.slist)) {
             this.enumVals[en.s1 + "." + en.slist[k]] = en.tlist[k]
+            ms.push(en.slist[k])
         }
+        this.enumMembers[en.s1] = ms
         et = "int"
         if en.i1 == 1 { et = "str" }
         this.symbols.push(Symbol("enum", en.s1, et, en.line, en.file))
@@ -187,21 +322,44 @@ class TypeChecker {
             this.clsParents[cn.s1] = cn.s2
             this.clsFields[cn.s1] = cn.slist
             this.clsFtypes[cn.s1] = cn.tlist
+            mlist = list<str>()
             this.symbols.push(Symbol("class", cn.s1, cn.s1, cn.line, cn.file))
             for f in range(len(cn.slist)) {
+                this.checkTypeName(cn.tlist[f], cn)
                 this.symbols.push(Symbol("field", cn.s1 + "." + cn.slist[f], cn.tlist[f], cn.line, cn.file))
             }
             for m in range(len(cn.kids)) {
                 mn = this.p.nodes[cn.kids[m]]
                 this.fnRets[mn.s1] = mn.s2
+                this.fnParamTypes[mn.s1] = mn.tlist
+                this.fnParamNames[mn.s1] = mn.slist
+                this.fnLines[mn.s1] = mn.line
+                this.fnFiles[mn.s1] = mn.file
+                prefix = cn.s1 + "__"
+                if mn.s1.startsWith(prefix) {
+                    mlist.push(mn.s1.slice(len(prefix), len(mn.s1)))
+                }
                 this.symbols.push(Symbol("method", mn.s1, mn.s2, mn.line, mn.file))
             }
+            this.clsMethods[cn.s1] = mlist
         }
-        # 2. Register all top-level functions
+        # 2. Register all top-level functions and test blocks
         for i in range(len(this.p.funcs)) {
             fn = this.p.nodes[this.p.funcs[i]]
             this.fnRets[fn.s1] = fn.s2
+            this.fnParamTypes[fn.s1] = fn.tlist
+            this.fnParamNames[fn.s1] = fn.slist
+            this.fnLines[fn.s1] = fn.line
+            this.fnFiles[fn.s1] = fn.file
             this.symbols.push(Symbol("func", fn.s1, fn.s2, fn.line, fn.file))
+        }
+        for i in range(len(this.p.tests)) {
+            tn = this.p.nodes[this.p.tests[i]]
+            this.fnRets[tn.s1] = "nil"
+            this.fnParamTypes[tn.s1] = tn.tlist
+            this.fnParamNames[tn.s1] = tn.slist
+            this.fnLines[tn.s1] = tn.line
+            this.fnFiles[tn.s1] = tn.file
         }
         # 3. Check function and method bodies
         for i in range(len(this.p.classes)) {
@@ -216,27 +374,56 @@ class TypeChecker {
         for i in range(len(this.p.tests)) {
             this.checkFunc(this.p.tests[i])
         }
+        this.diags = diagDedup(this.diags)
     }
 
     func checkFunc(fid: int) {
         fn = this.p.nodes[fid]
         this.vars = Map<str, str>()
         this.varDepth = Map<str, int>()
+        this.varLines = Map<str, int>()
+        this.varCols = Map<str, int>()
+        this.varFiles = Map<str, str>()
         this.scopeStack = list<str>()
         this.curDepth = 0
+        this.curFnName = fn.s1
+        this.curFnRet = fn.s2
+        this.curFnLine = fn.line
+        this.curFnFile = fn.file
+        this.checkTypeName(fn.s2, fn)
         for i in range(len(fn.slist)) {
-            this.bindVar(fn.slist[i], fn.tlist[i])
+            this.checkTypeName(fn.tlist[i], fn)
+            this.bindVarAt(fn.slist[i], fn.tlist[i], fn.file, fn.line, fn.col)
         }
         if fn.a >= 0 {
             this.checkStmt(fn.a)
         }
     }
 
+    func isBuiltinFunc(name: str) -> bool {
+        match name {
+            "print", "eprint", "write", "format", "input", "read_line", "readLine",
+            "str", "int", "float", "byte", "bool", "len", "abs", "sqrt", "min", "max",
+            "weak", "freeze", "is_alive", "isAlive", "is_frozen", "isFrozen", "drop",
+            "StrBuf", "Error", "list_fill", "listFill", "down_all", "downAll",
+            "clock_ms", "clockMs", "mem_live", "memLive", "mem_freed", "memFreed",
+            "mem_str_live", "memStrLive", "mem_scope_slots", "memScopeSlots",
+            "mem_scope_regions", "memScopeRegions", "map_cap", "mapCap",
+            "assert_eq", "assertEq", "assert_ne", "assertNe", "assert_true", "assertTrue",
+            "assert_false", "assertFalse", "assert_lt", "assertLt", "assert_gt", "assertGt",
+            "assert_le", "assertLe", "assert_ge", "assertGe", "assert_no_leak", "assertNoLeak",
+            "panic", "fail", "sleep", "typeof", "stacktrace", "range", "format_float",
+            "formatFloat", "hash", "list", "array", "set", "pipe", "syscall", "take",
+            "__upFmtSpec", "__upTplFilter" => return true
+            _ => return false
+        }
+    }
+
     func isKnownSymbol(name: str) -> bool {
-        if name == "" || name == "this" || name == "self" || name == "nil" || name == "true" || name == "false" { return true }
+        if name == "" || name == "this" || name == "self" || name == "nil" || name == "true" || name == "false" || name == "_" { return true }
         if this.clsFields.has(name) || this.fnRets.has(name) || this.enumIsStr.has(name) { return true }
-        # Known stdlib modules and builtins
-        if name == "io" || name == "os" || name == "file" || name == "process" || name == "math" || name == "time" || name == "json" || name == "http" || name == "net" || name == "crypto" || name == "bytes" || name == "str" || name == "regex" || name == "random" || name == "sys" || name == "env" || name == "path" || name == "fmt" || name == "sync" || name == "chan" || name == "atomic" || name == "Map" || name == "Set" || name == "StrBuf" || name == "Error" || name == "list" || name == "array" || name == "byte" || name == "int" || name == "float" || name == "bool" {
+        if this.isBuiltinFunc(name) { return true }
+        if name == "io" || name == "os" || name == "file" || name == "process" || name == "math" || name == "time" || name == "json" || name == "http" || name == "net" || name == "crypto" || name == "bytes" || name == "regex" || name == "random" || name == "sys" || name == "env" || name == "path" || name == "fmt" || name == "sync" || name == "chan" || name == "atomic" || name == "Map" || name == "Set" || name == "strings" || name == "errors" || name == "logging" || name == "lock" || name == "socket" {
             return true
         }
         for i in range(len(this.p.imports)) {
@@ -250,24 +437,108 @@ class TypeChecker {
         return false
     }
 
-    func checkVarTypeCompat(expected: str, got: str, vname: str, line: int) {
-        if expected == "" || got == "" || got == "unknown" || got == "nil" { return }
-        if expected == got { return }
-        eBase = this.stripOpt(this.stripFrozen(expected))
-        gBase = this.stripOpt(this.stripFrozen(got))
-        if eBase == gBase { return }
-        if (eBase == "int" || eBase == "byte") && (gBase == "str" || gBase == "bool" || gBase == "float") {
-            this.errs.push("type error at line " + str(line) + ": cannot assign value of type " + got + " to variable " + vname + " of type " + expected)
-            return
+    func collectActiveVarNames() -> list<str> {
+        out = list<str>()
+        seen = Map<str, int>()
+        for i in range(len(this.scopeStack)) {
+            vn = this.scopeStack[i]
+            if vn == "__MARK__" || seen.has(vn) { continue }
+            if this.isVarActive(vn) {
+                seen[vn] = 1
+                out.push(vn)
+            }
         }
-        if eBase == "str" && (gBase == "int" || gBase == "bool" || gBase == "float") {
-            this.errs.push("type error at line " + str(line) + ": cannot assign value of type " + got + " to variable " + vname + " of type " + expected)
-            return
+        return out
+    }
+
+    func collectFuncAndClassNames() -> list<str> {
+        out = list<str>()
+        for i in range(len(this.p.funcs)) {
+            out.push(this.p.nodes[this.p.funcs[i]].s1)
         }
-        if eBase == "bool" && (gBase == "int" || gBase == "str" || gBase == "float") {
-            this.errs.push("type error at line " + str(line) + ": cannot assign value of type " + got + " to variable " + vname + " of type " + expected)
-            return
+        for i in range(len(this.p.classes)) {
+            out.push(this.p.nodes[this.p.classes[i]].s1)
         }
+        return out
+    }
+
+    func findClassField(clsName: str, fieldName: str) -> str {
+        cur = clsName
+        steps = 0
+        while cur != "" && steps < 16 {
+            if this.clsFields.has(cur) {
+                fl = this.clsFields[cur]
+                ft = this.clsFtypes[cur]
+                for i in range(len(fl)) {
+                    if fl[i] == fieldName { return ft[i] }
+                }
+            }
+            if !this.clsParents.has(cur) { break }
+            cur = this.clsParents[cur]
+            steps += 1
+        }
+        return ""
+    }
+
+    func collectClassFields(clsName: str) -> list<str> {
+        out = list<str>()
+        cur = clsName
+        steps = 0
+        while cur != "" && steps < 16 {
+            if this.clsFields.has(cur) {
+                fl = this.clsFields[cur]
+                for i in range(len(fl)) { out.push(fl[i]) }
+            }
+            if !this.clsParents.has(cur) { break }
+            cur = this.clsParents[cur]
+            steps += 1
+        }
+        return out
+    }
+
+    func findClassMethodKey(clsName: str, mname: str) -> str {
+        cur = clsName
+        steps = 0
+        while cur != "" && steps < 16 {
+            mk = cur + "__" + mname
+            if this.fnRets.has(mk) { return mk }
+            if !this.clsParents.has(cur) { break }
+            cur = this.clsParents[cur]
+            steps += 1
+        }
+        return ""
+    }
+
+    func collectClassMethods(clsName: str) -> list<str> {
+        out = list<str>()
+        cur = clsName
+        steps = 0
+        while cur != "" && steps < 16 {
+            if this.clsMethods.has(cur) {
+                ml = this.clsMethods[cur]
+                for i in range(len(ml)) { out.push(ml[i]) }
+            }
+            if !this.clsParents.has(cur) { break }
+            cur = this.clsParents[cur]
+            steps += 1
+        }
+        return out
+    }
+
+    func checkVarTypeCompat(expected: str, got: str, vname: str, declNode: Node, valId: int) {
+        if this.typesCompat(expected, got) { return }
+        errNode = declNode
+        if valId >= 0 { errNode = this.p.nodes[valId] }
+        this.addErrNote(
+            "E_TYPE_MISMATCH",
+            "cannot assign value of type " + got + " to variable " + vname + " of type " + expected,
+            "change the value to " + expected + " or update the annotation on `" + vname + "`",
+            errNode,
+            declNode.file,
+            declNode.line,
+            declNode.col,
+            "variable `" + vname + "` declared here with type " + expected
+        )
     }
 
     func checkStmt(id: int) -> nil {
@@ -282,21 +553,32 @@ class TypeChecker {
             return
         }
         if n.kind == NodeKind.VarAssign {
+            if n.s2 != "" { this.checkTypeName(n.s2, n) }
             rt = this.inferExpr(n.a)
             if n.s2 != "" {
-                this.checkVarTypeCompat(n.s2, rt, n.s1, n.line)
-                this.bindVar(n.s1, n.s2)
+                this.checkVarTypeCompat(n.s2, rt, n.s1, n, n.a)
+                this.bindVarAt(n.s1, n.s2, n.file, n.line, n.col)
             } else if !this.isVarActive(n.s1) {
-                this.bindVar(n.s1, rt)
+                this.bindVarAt(n.s1, rt, n.file, n.line, n.col)
             } else if n.i1 == TokKind.Assign {
-                this.checkVarTypeCompat(this.vars[n.s1], rt, n.s1, n.line)
+                this.checkVarTypeCompat(this.vars[n.s1], rt, n.s1, n, n.a)
             }
             return
         }
         if n.kind == NodeKind.FieldAssign {
             ot = this.inferExpr(n.a)
             if ot.startsWith("Frozen<") {
-                this.errs.push("compile error [E_FROZEN_MUT] at line " + str(n.line) + ": cannot mutate field of frozen value " + ot)
+                this.addErrNode("E_FROZEN_MUT", "cannot mutate field of frozen value " + ot, "make a mutable copy before modifying fields", n)
+            }
+            otBase = this.stripOpt(this.stripFrozen(ot))
+            if this.clsFields.has(otBase) {
+                ft = this.findClassField(otBase, n.s1)
+                if ft == "" {
+                    sug = diagSuggest(n.s1, this.collectClassFields(otBase))
+                    hp = ""
+                    if sug != "" { hp = "did you mean `." + sug + "`?" }
+                    this.addErrNode("E_UNDEFINED_FIELD", "class " + otBase + " has no field '" + n.s1 + "'", hp, n)
+                }
             }
             this.inferExpr(n.b)
             return
@@ -304,7 +586,7 @@ class TypeChecker {
         if n.kind == NodeKind.IndexAssign {
             ct = this.inferExpr(n.a)
             if ct.startsWith("Frozen<") {
-                this.errs.push("compile error [E_FROZEN_MUT] at line " + str(n.line) + ": cannot mutate element of frozen value " + ct)
+                this.addErrNode("E_FROZEN_MUT", "cannot mutate element of frozen value " + ct, "make a mutable copy before modifying elements", n)
             }
             this.inferExpr(n.b)
             this.inferExpr(n.c)
@@ -340,22 +622,51 @@ class TypeChecker {
             this.pushScope()
             if n.a >= 0 { this.inferExpr(n.a) }
             if n.b >= 0 { this.inferExpr(n.b) }
-            if n.s2 != "" { this.bindVar(n.s2, "int") }
             if n.i1 == 0 {
-                this.bindVar(n.s1, "int")
+                if n.s2 != "" { this.bindVarAt(n.s2, "int", n.file, n.line, n.col) }
+                this.bindVarAt(n.s1, "int", n.file, n.line, n.col)
             } else {
                 itT = this.stripFrozen(this.inferExpr(n.a))
-                if itT == "str" {
-                    this.bindVar(n.s1, "str")
+                if itT.startsWith("Map<") {
+                    if n.s2 != "" {
+                        this.bindVarAt(n.s2, this.mapKeyType(itT), n.file, n.line, n.col)
+                        this.bindVarAt(n.s1, this.mapValType(itT), n.file, n.line, n.col)
+                    } else {
+                        this.bindVarAt(n.s1, this.mapKeyType(itT), n.file, n.line, n.col)
+                    }
                 } else {
-                    this.bindVar(n.s1, this.arrayElemType(itT))
+                    if n.s2 != "" { this.bindVarAt(n.s2, "int", n.file, n.line, n.col) }
+                    if itT == "str" {
+                        this.bindVarAt(n.s1, "str", n.file, n.line, n.col)
+                    } else {
+                        this.bindVarAt(n.s1, this.arrayElemType(itT), n.file, n.line, n.col)
+                    }
                 }
             }
             this.checkStmt(n.c)
             this.popScope()
             return
         }
-        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ExprStmt || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.DropStmt {
+        if n.kind == NodeKind.ReturnStmt {
+            if n.a >= 0 {
+                rt = this.inferExpr(n.a)
+                if this.curFnRet != "" && this.curFnRet != "nil" && !this.typesCompat(this.curFnRet, rt) {
+                    valNd = this.p.nodes[n.a]
+                    this.addErrNote(
+                        "E_RETURN_TYPE",
+                        "cannot return " + rt + " from function '" + this.curFnName + "' expecting " + this.curFnRet,
+                        "return a value of type " + this.curFnRet + " or update the function return type",
+                        valNd,
+                        this.curFnFile,
+                        this.curFnLine,
+                        1,
+                        "function `" + this.curFnName + "` return type declared here"
+                    )
+                }
+            }
+            return
+        }
+        if n.kind == NodeKind.ExprStmt || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.DropStmt {
             if n.a >= 0 { this.inferExpr(n.a) }
             return
         }
@@ -367,7 +678,7 @@ class TypeChecker {
         if n.kind == NodeKind.TryCatch {
             this.checkStmt(n.a)
             this.pushScope()
-            if n.s1 != "" { this.bindVar(n.s1, "Error") }
+            if n.s1 != "" { this.bindVarAt(n.s1, "Error", n.file, n.line, n.col) }
             if n.b >= 0 { this.checkStmt(n.b) }
             this.popScope()
             if n.c >= 0 { this.checkStmt(n.c) }
@@ -389,7 +700,7 @@ class TypeChecker {
                             vt = ft.readN(7, len(ft) - 8).toStr()
                         }
                     }
-                    this.bindVar(n.slist[i], vt)
+                    this.bindVarAt(n.slist[i], vt, n.file, n.line, n.col)
                 }
             } else if rhs.kind == NodeKind.Call && upCanonBuiltin(rhs.s1) == "down_all" {
                 for i in range(len(n.slist)) {
@@ -400,12 +711,12 @@ class TypeChecker {
                             vt = ft.readN(7, len(ft) - 8).toStr()
                         }
                     }
-                    this.bindVar(n.slist[i], vt)
+                    this.bindVarAt(n.slist[i], vt, n.file, n.line, n.col)
                 }
             } else {
                 this.inferExpr(n.a)
                 for i in range(len(n.slist)) {
-                    this.bindVar(n.slist[i], "int")
+                    this.bindVarAt(n.slist[i], "int", n.file, n.line, n.col)
                 }
             }
             return
@@ -413,10 +724,33 @@ class TypeChecker {
         if n.kind == NodeKind.WithStmt {
             rt = this.inferExpr(n.a)
             this.pushScope()
-            if n.s1 != "" { this.bindVar(n.s1, rt) }
+            if n.s1 != "" { this.bindVarAt(n.s1, rt, n.file, n.line, n.col) }
             this.checkStmt(n.b)
             this.popScope()
             return
+        }
+    }
+
+    func checkCallArgs(callNode: Node, fnName: str, pnames: list<str>, ptypes: list<str>, argIds: list<int>, argTypes: list<str>, skipFirst: int) -> nil {
+        expCnt = len(ptypes) - skipFirst
+        gotCnt = len(argIds)
+        if gotCnt != expCnt {
+            hp = "pass " + str(expCnt) + " argument(s) to `" + fnName + "`"
+            rline = 0
+            rfile = ""
+            if this.fnLines.has(fnName) { rline = this.fnLines[fnName] }
+            if this.fnFiles.has(fnName) { rfile = this.fnFiles[fnName] }
+            this.addErrNote("E_ARITY_MISMATCH", fnName + " expects " + str(expCnt) + " argument(s), got " + str(gotCnt), hp, callNode, rfile, rline, 1, "`" + fnName + "` defined here")
+            return
+        }
+        for i in range(expCnt) {
+            pt = ptypes[i + skipFirst]
+            at = argTypes[i]
+            if !this.typesCompat(pt, at) {
+                an = this.p.nodes[argIds[i]]
+                pn = pnames[i + skipFirst]
+                this.addErrNode("E_INVALID_ARG_TYPE", "argument " + str(i + 1) + " (" + pn + ") of '" + fnName + "' expects " + pt + ", got " + at, "pass a value of type " + pt + " for parameter `" + pn + "`", an)
+            }
         }
     }
 
@@ -431,7 +765,24 @@ class TypeChecker {
         if n.kind == NodeKind.Ident {
             if this.isVarActive(n.s1) { return this.vars[n.s1] }
             if !this.isKnownSymbol(n.s1) {
-                this.errs.push("type error at line " + str(n.line) + ": undefined variable " + n.s1)
+                sug = diagSuggest(n.s1, this.collectActiveVarNames())
+                hp = ""
+                rf = ""
+                rl = 0
+                rc = 1
+                rm = ""
+                if sug != "" {
+                    if this.varLines.has(sug) && this.varLines[sug] > 0 {
+                        rl = this.varLines[sug]
+                        if this.varCols.has(sug) { rc = this.varCols[sug] }
+                        if this.varFiles.has(sug) { rf = this.varFiles[sug] }
+                        hp = "did you mean `" + sug + "` (defined at line " + str(rl) + ")?"
+                        rm = "`" + sug + "` defined here"
+                    } else {
+                        hp = "did you mean `" + sug + "`?"
+                    }
+                }
+                this.addErrNote("E_UNDEFINED_NAME", "undefined variable " + n.s1, hp, n, rf, rl, rc, rm)
                 return "unknown"
             }
             return n.s1
@@ -457,28 +808,57 @@ class TypeChecker {
             return lt
         }
         if n.kind == NodeKind.Call {
-            for i in range(len(n.kids)) { this.inferExpr(n.kids[i]) }
-            if n.s1 == "str" { return "str" }
+            argTypes = list<str>()
+            for i in range(len(n.kids)) { argTypes.push(this.inferExpr(n.kids[i])) }
+            if n.s1 == "str" || n.s1 == "format" || n.s1 == "__upFmtSpec" || n.s1 == "__upTplFilter" || n.s1 == "format_float" || n.s1 == "formatFloat" { return "str" }
             if n.s1 == "int" || n.s1 == "len" || n.s1 == "clock_ms" || n.s1 == "clockMs" || n.s1 == "mem_live" || n.s1 == "memLive" || n.s1 == "mem_freed" || n.s1 == "memFreed" || n.s1 == "mem_str_live" || n.s1 == "memStrLive" || n.s1 == "mem_scope_slots" || n.s1 == "memScopeSlots" || n.s1 == "mem_scope_regions" || n.s1 == "memScopeRegions" || n.s1 == "map_cap" || n.s1 == "mapCap" { return "int" }
             if n.s1 == "float" || n.s1 == "sqrt" || n.s1 == "abs" { return "float" }
-            if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
+            if n.s1 == "is_alive" || n.s1 == "isAlive" || n.s1 == "is_frozen" || n.s1 == "isFrozen" { return "bool" }
             if n.s1 == "weak" && len(n.kids) >= 1 {
-                wt = this.stripOpt(this.inferExpr(n.kids[0]))
+                wt = this.stripOpt(argTypes[0])
                 return "Weak<" + wt + ">"
             }
             if n.s1 == "freeze" && len(n.kids) >= 1 {
-                ft = this.stripOpt(this.inferExpr(n.kids[0]))
+                ft = this.stripOpt(argTypes[0])
                 if ft.startsWith("Frozen<") { return ft }
                 return "Frozen<" + ft + ">"
+            }
+            if n.s1 == "take" && len(n.kids) == 1 {
+                return this.stripOpt(argTypes[0])
             }
             if n.s1 == "StrBuf" { return "StrBuf" }
             if n.s1 == "Error" { return "Error" }
             if (n.s1 == "list_fill" || n.s1 == "listFill") && len(n.kids) >= 2 {
-                et = this.inferExpr(n.kids[1])
-                return "list<" + et + ">"
+                return "list<" + argTypes[1] + ">"
             }
-            if this.clsFields.has(n.s1) { return n.s1 }
-            if this.fnRets.has(n.s1) { return this.fnRets[n.s1] }
+            if this.clsFields.has(n.s1) {
+                initKey = n.s1 + "__init"
+                if this.fnParamTypes.has(initKey) {
+                    this.checkCallArgs(n, initKey, this.fnParamNames[initKey], this.fnParamTypes[initKey], n.kids, argTypes, 1)
+                } else if len(n.kids) > 0 {
+                    fl = this.clsFields[n.s1]
+                    ft = this.clsFtypes[n.s1]
+                    if len(n.kids) == len(fl) {
+                        this.checkCallArgs(n, n.s1, fl, ft, n.kids, argTypes, 0)
+                    } else {
+                        this.addErrNode("E_ARITY_MISMATCH", "constructor '" + n.s1 + "' expects 0 or " + str(len(fl)) + " argument(s), got " + str(len(n.kids)), "pass " + str(len(fl)) + " field value(s) to `" + n.s1 + "`", n)
+                    }
+                }
+                return n.s1
+            }
+            if this.fnRets.has(n.s1) {
+                if this.fnParamTypes.has(n.s1) {
+                    this.checkCallArgs(n, n.s1, this.fnParamNames[n.s1], this.fnParamTypes[n.s1], n.kids, argTypes, 0)
+                }
+                return this.fnRets[n.s1]
+            }
+            if !this.isBuiltinFunc(n.s1) && !this.isVarActive(n.s1) {
+                sug = diagSuggest(n.s1, this.collectFuncAndClassNames())
+                hp = ""
+                if sug != "" { hp = "did you mean `" + sug + "`?" }
+                this.addErrNode("E_UNDEFINED_FUNC", "undefined function or class '" + n.s1 + "'", hp, n)
+                return "unknown"
+            }
             return "int"
         }
         if n.kind == NodeKind.MethodCall {
@@ -486,14 +866,15 @@ class TypeChecker {
             isFrz = rtRaw.startsWith("Frozen<")
             rt = this.stripFrozen(rtRaw)
             m = upCanonBuiltin(n.s1)
-            for i in range(len(n.kids)) { this.inferExpr(n.kids[i]) }
+            argTypes = list<str>()
+            for i in range(len(n.kids)) { argTypes.push(this.inferExpr(n.kids[i])) }
             if isFrz && (m == "push" || m == "pop" || m == "delete" || m == "clear" || m == "append" || m == "append_byte") {
-                this.errs.push("compile error [E_FROZEN_MUT] at line " + str(n.line) + ": cannot call mutating method ." + n.s1 + "() on " + rtRaw)
+                this.addErrNode("E_FROZEN_MUT", "cannot call mutating method ." + n.s1 + "() on " + rtRaw, "make a mutable copy before calling ." + n.s1 + "()", n)
             }
             if this.isFixedArray(rt) && (m == "push" || m == "pop") {
-                this.errs.push("type error at line " + str(n.line) + ": cannot call ." + n.s1 + "() on fixed-length " + rt)
+                this.addErrNode("E_FIXED_ARRAY_MUT", "cannot call ." + n.s1 + "() on fixed-length " + rt, "convert via `.to<list<" + this.arrayElemType(rt) + ">>()` first", n)
             }
-            if n.s1 == "to_str" || n.s1 == "toStr" || n.s1 == "to_float" || n.s1 == "toFloat" || n.s1 == "slice" || n.s1 == "str" || n.s1 == "message" || n.s1 == "read_all" || n.s1 == "readAll" || n.s1 == "read_line" || n.s1 == "readLine" || n.s1 == "capture" || n.s1 == "join" || n.s1 == "replace" || n.s1 == "to_upper" || n.s1 == "toUpper" || n.s1 == "to_lower" || n.s1 == "toLower" || n.s1 == "env" || n.s1 == "sha256" || n.s1 == "trim" {
+            if n.s1 == "to_str" || n.s1 == "toStr" || n.s1 == "to_float" || n.s1 == "toFloat" || n.s1 == "slice" || n.s1 == "str" || n.s1 == "message" || n.s1 == "read_all" || n.s1 == "readAll" || n.s1 == "read_line" || n.s1 == "readLine" || n.s1 == "capture" || n.s1 == "join" || n.s1 == "replace" || n.s1 == "to_upper" || n.s1 == "toUpper" || n.s1 == "to_lower" || n.s1 == "toLower" || n.s1 == "env" || n.s1 == "sha256" || n.s1 == "trim" || n.s1 == "pad_left" || n.s1 == "padLeft" || n.s1 == "pad_right" || n.s1 == "padRight" || n.s1 == "repeat" {
                 if (n.s1 == "to_float" || n.s1 == "toFloat") && len(n.kids) == 0 { return "float" }
                 return "str"
             }
@@ -504,7 +885,7 @@ class TypeChecker {
                 an = this.p.nodes[n.kids[0]]
                 return "array[" + et + "|" + an.s1 + "]"
             }
-            if n.s1 == "to_int" || n.s1 == "toInt" || n.s1 == "len" || n.s1 == "exec" || n.s1 == "write_all" || n.s1 == "writeAll" || n.s1 == "byte_at" || n.s1 == "byteAt" { return "int" }
+            if n.s1 == "to_int" || n.s1 == "toInt" || n.s1 == "len" || n.s1 == "exec" || n.s1 == "write_all" || n.s1 == "writeAll" || n.s1 == "byte_at" || n.s1 == "byteAt" || n.s1 == "index_of" || n.s1 == "indexOf" { return "int" }
             rtBase = this.stripOpt(rt)
             if rtBase.startsWith("Weak<") {
                 if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
@@ -520,14 +901,29 @@ class TypeChecker {
                     return "Span<" + this.arrayElemType(rtBase) + ">"
                 }
             }
+            if n.s1 == "take" && rt.startsWith("Map<") {
+                return this.mapValType(rt)
+            }
             if n.s1 == "pop" && (rt.startsWith("list<") || rt.startsWith("array[")) {
                 return this.arrayElemType(rt)
             }
             if n.s1 == "has" || n.s1 == "delete" || n.s1 == "exists" || n.s1 == "mkdir" || n.s1 == "starts_with" || n.s1 == "startsWith" || n.s1 == "ends_with" || n.s1 == "endsWith" || n.s1 == "contains" { return "bool" }
             if n.s1 == "args" || n.s1 == "split" { return "list<str>" }
             base = this.stripOpt(rt)
-            mkey = base + "__" + n.s1
-            if this.fnRets.has(mkey) { return this.fnRets[mkey] }
+            mkey = this.findClassMethodKey(base, n.s1)
+            if mkey != "" {
+                if this.fnParamTypes.has(mkey) {
+                    this.checkCallArgs(n, base + "." + n.s1, this.fnParamNames[mkey], this.fnParamTypes[mkey], n.kids, argTypes, 1)
+                }
+                return this.fnRets[mkey]
+            }
+            if this.clsIds.has(base) && m != "is_alive" && m != "to_str" && n.s1 != "init" && n.s1 != "deinit" && n.s1 != "close" {
+                sug = diagSuggest(n.s1, this.collectClassMethods(base))
+                hp = ""
+                if sug != "" { hp = "did you mean `." + sug + "(...)`?" }
+                this.addErrNode("E_UNDEFINED_METHOD", "class " + base + " has no method '" + n.s1 + "'", hp, n)
+                return "unknown"
+            }
             return "int"
         }
         if n.kind == NodeKind.Field {
@@ -536,17 +932,23 @@ class TypeChecker {
             if this.enumIsStr.has(ot) {
                 ek = ot + "." + n.s1
                 if !this.enumVals.has(ek) {
-                    this.errs.push("type error at line " + str(n.line) + ": unknown enum member " + ek)
+                    sug = ""
+                    if this.enumMembers.has(ot) { sug = diagSuggest(n.s1, this.enumMembers[ot]) }
+                    hp = ""
+                    if sug != "" { hp = "did you mean `" + ot + "." + sug + "`?" }
+                    this.addErrNode("E_UNDEFINED_ENUM", "unknown enum member '" + ek + "'", hp, n)
                 }
                 if this.enumIsStr[ot] == 1 { return "str" }
                 return "int"
             }
             if this.clsFields.has(ot) {
-                fl = this.clsFields[ot]
-                ft = this.clsFtypes[ot]
-                for i in range(len(fl)) {
-                    if fl[i] == n.s1 { return ft[i] }
-                }
+                ft = this.findClassField(ot, n.s1)
+                if ft != "" { return ft }
+                sug = diagSuggest(n.s1, this.collectClassFields(ot))
+                hp = ""
+                if sug != "" { hp = "did you mean `." + sug + "`?" }
+                this.addErrNode("E_UNDEFINED_FIELD", "class " + ot + " has no field '" + n.s1 + "'", hp, n)
+                return "unknown"
             }
             return "int"
         }
@@ -556,12 +958,7 @@ class TypeChecker {
             if ct == "str" || ct == "StrSpan" { return "str" }
             if ct.startsWith("Span<") { return ct.slice(5, len(ct) - 1) }
             if ct.startsWith("Map<") {
-                # Return value type after comma
-                i = 4
-                while i < len(ct) {
-                    if ct[i] == "," { return ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr() }
-                    i += 1
-                }
+                return this.mapValType(ct)
             }
             return this.arrayElemType(ct)
         }
@@ -584,6 +981,21 @@ class TypeChecker {
                 return "list<" + et + ">"
             }
             return "list<int>"
+        }
+        if n.kind == NodeKind.MapLit {
+            kt = "str"
+            vt = "int"
+            if len(n.kids) >= 2 {
+                kt = this.inferExpr(n.kids[0])
+                vt = this.inferExpr(n.kids[1])
+                i = 2
+                while i + 1 < len(n.kids) {
+                    this.inferExpr(n.kids[i])
+                    this.inferExpr(n.kids[i + 1])
+                    i += 2
+                }
+            }
+            return "Map<" + kt + "," + vt + ">"
         }
         return "int"
     }
