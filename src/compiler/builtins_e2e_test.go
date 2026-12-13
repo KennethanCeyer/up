@@ -217,3 +217,41 @@ func TestBuiltinsTrapsGoCompiler(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrencyStringArgsWaitAndRwLockGoParity(t *testing.T) {
+	src := `
+func workStr(s: str, i: int) -> str {
+	return s + "_" + str(i)
+}
+
+func main() {
+	# 1. RwLock scope-owned creation & teardown (0 B leak)
+	for i in range(100) {
+		{
+			rw = RwLock()
+			rw.write_lock()
+			rw.unlock()
+		}
+	}
+
+	# 2. String-returning flow settled via .wait() frees unclaimed result string
+	for i in range(100) {
+		f = up workStr("step", i)
+		f.wait()
+	}
+
+	# 3. Dynamic string argument cloned across thread boundary survives caller overwrite
+	for i in range(50) {
+		{
+			msg = "payload_" + str(i)
+			f = up workStr(msg, i)
+			msg = "clobbered_" + str(i)
+			got = down f
+			assertEq(got, "payload_" + str(i) + "_" + str(i))
+		}
+	}
+	print("GO_CONC_OK")
+}
+`
+	runAndExpect(t, src, "GO_CONC_OK\n")
+}

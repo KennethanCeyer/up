@@ -42,7 +42,7 @@ declare double @llvm.fabs.f64(double)
 ; UpList: { data, len, cap, elem_size, elem_kind (0=prim,1=handle,2=str), frozen, cached_hash }
 %UpList = type { ptr, i64, i64, i64, i8, i8, i64 }
 ; UpTaskBase: { pthread_t tid, i8 joined, i8 completed, i8 failed, ptr err_msg }
-%UpTaskBase = type { i64, i8, i8, i8, ptr }
+%UpTaskBase = type { i64, i8, i8, i8, ptr, i8 }
 ; UpFlowBox: { %UpTaskBase base, i64 ret_bits }
 %UpFlowBox = type { %UpTaskBase, i64 }
 ; UpFrame: { func_name, line, col }
@@ -1402,6 +1402,24 @@ do_tj:
   call void @up_task_join_base(ptr %tp, i32 0, i32 0)
   br label %tfree
 tfree:
+  %rkp = getelementptr %UpTaskBase, ptr %tp, i32 0, i32 5
+  %rk = load i8, ptr %rkp
+  %has_rs = icmp eq i8 %rk, 1
+  br i1 %has_rs, label %tfree_str, label %tfree_err
+tfree_str:
+  %rrp = getelementptr %UpFlowBox, ptr %tp, i32 0, i32 1
+  %rr64 = load i64, ptr %rrp
+  %rrp2 = inttoptr i64 %rr64 to ptr
+  %rrnz = icmp ne ptr %rrp2, null
+  br i1 %rrnz, label %tfree_str_do, label %tfree_str_clr
+tfree_str_do:
+  call void @free(ptr %rrp2)
+  br label %tfree_str_clr
+tfree_str_clr:
+  store i64 0, ptr %rrp
+  store i8 0, ptr %rkp
+  br label %tfree_err
+tfree_err:
   %emp = getelementptr %UpTaskBase, ptr %tp, i32 0, i32 4
   %em = load ptr, ptr %emp
   call void @free(ptr %em)

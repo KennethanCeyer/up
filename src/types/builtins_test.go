@@ -173,6 +173,26 @@ func TestBuiltinsSafetyRejections(t *testing.T) {
 			src:  `func main() { a = array(1, 2, 3); clear(a) }`,
 			want: "fixed-size",
 		},
+		{
+			name: "direct_call_provenance_borrow_mut",
+			src:  `func first(xs: list<int>) -> list<int> { return xs }; func main() { xs = [1, 2]; v = first(xs).readN(0, 1); xs[0] = 5; print(v[0]) }`,
+			want: "E_BORROW_MUT",
+		},
+		{
+			name: "freeze_take_field_reject",
+			src:  `class C { id: int }; class P { child: C? = nil }; func main() { p = P(); fz = freeze(p); x = take(p.child); print(fz, x) }`,
+			want: "E_FROZEN_MUT",
+		},
+		{
+			name: "linear_flow_rebind_double_consume",
+			src:  `func w(x: int) -> int { return x }; func main() { f1 = up w(1); f2 = f1; a = down f1; b = down f2; print(a + b) }`,
+			want: "E_FLOW_CONSUMED",
+		},
+		{
+			name: "weak_not_sendable",
+			src:  `class Box { id: int }; func w(x: Weak<Box>) -> int { return 1 }; func main() { b = Box(1); wk = weak(b); f = up w(wk); print(down f) }`,
+			want: "E_NOT_SENDABLE",
+		},
 	}
 
 	for _, tc := range cases {

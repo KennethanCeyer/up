@@ -30,6 +30,7 @@ class BorrowChecker {
     activeTracked: list<str>
     activeSpans: list<str>
     spanRoot: Map<str, str>
+    spanRoots: Map<str, list<str>>
     spanRootDepth: Map<str, int>
     flowState: Map<str, int>
     aliasGroup: Map<str, int>
@@ -37,9 +38,10 @@ class BorrowChecker {
     fieldAliasGrp: Map<str, int>
     droppedGrp: list<int>
     frozenGrp: list<int>
-    # Remaining-statement context stack for liveness checks across nested blocks & loops
+    # Remaining-statement and intra-statement expression context stack for liveness checks
     remBlks: list<int>
     remNextIdx: list<int>
+    remExprs: list<int>
     loopBodies: list<int>
     loopConds: list<int>
     loopDepths: list<int>
@@ -67,6 +69,7 @@ class BorrowChecker {
         this.activeTracked = list<str>()
         this.activeSpans = list<str>()
         this.spanRoot = Map<str, str>()
+        this.spanRoots = Map<str, list<str>>()
         this.spanRootDepth = Map<str, int>()
         this.flowState = Map<str, int>()
         this.aliasGroup = Map<str, int>()
@@ -76,6 +79,7 @@ class BorrowChecker {
         this.frozenGrp = list<int>()
         this.remBlks = list<int>()
         this.remNextIdx = list<int>()
+        this.remExprs = list<int>()
         this.loopBodies = list<int>()
         this.loopConds = list<int>()
         this.loopDepths = list<int>()
@@ -202,7 +206,7 @@ class BorrowChecker {
                 if !checkAll { break }
             } else if this.isVarActive(v) && this.vars.has(v) {
                 vt = this.vars[v]
-                if vt.startsWith("upflow<") {
+                if vt.startsWith("upflow<") || vt.startsWith("list<upflow<") {
                     st = 0
                     if this.flowState.has(v) { st = this.flowState[v] }
                     if st == 0 {
@@ -221,7 +225,7 @@ class BorrowChecker {
             if top == "__MARK__" { break }
             if this.isVarActive(top) && this.vars.has(top) {
                 vt = this.vars[top]
-                if vt.startsWith("upflow<") {
+                if vt.startsWith("upflow<") || vt.startsWith("list<upflow<") {
                     st = 0
                     if this.flowState.has(top) { st = this.flowState[top] }
                     if st == 0 {
@@ -231,6 +235,7 @@ class BorrowChecker {
             }
             this.varDepth[top] = -1
             this.spanRoot[top] = ""
+            if this.spanRoots.has(top) { this.spanRoots.delete(top) }
             this.spanRootDepth[top] = -1
             this.flowState[top] = 1
             this.aliasGroup[top] = -1
@@ -763,7 +768,7 @@ class BorrowChecker {
             hasM = this.fnMutatesParams.has(n.s1)
             for i in range(len(n.kids)) {
                 this.scanExprEffects(n.kids[i], vmask, vtypes, mutAcc)
-                if (i == 0 && (cn == "clear" || cn == "copy")) || (hasM && this.intListContains(this.fnMutatesParams[n.s1], i)) {
+                if (i == 0 && (cn == "clear" || cn == "copy" || cn == "take")) || (hasM && this.intListContains(this.fnMutatesParams[n.s1], i)) {
                     this.exprParamIndices(n.kids[i], vmask, vtypes, mutAcc)
                 }
             }
@@ -772,7 +777,7 @@ class BorrowChecker {
         if n.kind == NodeKind.MethodCall {
             this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
             m = upCanonBuiltin(n.s1)
-            if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" {
+            if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "take" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" {
                 this.exprParamIndices(n.a, vmask, vtypes, mutAcc)
             } else {
                 rt = this.tc.stripOpt(this.tc.stripFrozen(this.inferScanExprTy(n.a, vtypes)))
@@ -1056,24 +1061,143 @@ class BorrowChecker {
         return p.readN(i, n - i).toStr()
     }
 
-    func resolveSpanRoot(id: int) -> str {
-        if id < 0 { return "__TEMP__" }
-        n = this.p.nodes[id]
-        if n.kind == NodeKind.StrLit { return "__STATIC__" }
-        if n.kind == NodeKind.Ident {
-            if this.spanRoot.has(n.s1) && this.spanRoot[n.s1] != "" {
-                return this.spanRoot[n.s1]
+    func strListMergeUnique(dst: list<str>, src: list<str>) -> nil {
+        for i in range(len(src)) {
+            s = src[i]
+            if s == "" { continue }
+            found = false
+            for j in range(len(dst)) {
+                if dst[j] == s { found = true; break }
             }
-            return n.s1
+            if !found { dst.push(s) }
         }
-        if n.kind == NodeKind.Field || n.kind == NodeKind.Index {
+    }
+
+    func resolveSpanRoots(id: int) -> list<str> {
+        out = list<str>()
+        if id < 0 { out.push("__TEMP__"); return out }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.StrLit { out.push("__STATIC__"); return out }
+        if n.kind == NodeKind.Ident {
+            if this.spanRoots.has(n.s1) && len(this.spanRoots[n.s1]) > 0 {
+                this.strListMergeUnique(out, this.spanRoots[n.s1])
+                return out
+            }
+            if this.spanRoot.has(n.s1) && this.spanRoot[n.s1] != "" {
+                out.push(this.spanRoot[n.s1])
+                return out
+            }
+            out.push(n.s1)
+            return out
+        }
+        if n.kind == NodeKind.Field {
             op = this.resolveOwnerPath(id)
-            if op != "" { return op }
-            return "__TEMP__"
+            if op != "" { out.push(op); return out }
+            bs = this.resolveSpanRoots(n.a)
+            for i in range(len(bs)) {
+                if bs[i] != "__STATIC__" && bs[i] != "__TEMP__" {
+                    out.push(bs[i] + "." + n.s1)
+                }
+            }
+            if len(out) == 0 { out.push("__TEMP__") }
+            return out
         }
-        if n.kind == NodeKind.MethodCall && upCanonBuiltin(n.s1) == "read_n" {
-            return this.resolveSpanRoot(n.a)
+        if n.kind == NodeKind.Index {
+            op = this.resolveOwnerPath(id)
+            if op != "" { out.push(op); return out }
+            bs = this.resolveSpanRoots(n.a)
+            for i in range(len(bs)) {
+                if bs[i] != "__STATIC__" && bs[i] != "__TEMP__" {
+                    out.push(bs[i] + ".*")
+                }
+            }
+            if len(out) == 0 { out.push("__TEMP__") }
+            return out
         }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            if m == "read_n" {
+                return this.resolveSpanRoots(n.a)
+            }
+            if !this.exprIsFresh(id) {
+                rbaseT = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(n.a)))
+                mkey = rbaseT + "__" + n.s1
+                rroots = this.resolveSpanRoots(n.a)
+                if this.fnRetThisField.has(mkey) {
+                    fld = this.fnRetThisField[mkey]
+                    for i in range(len(rroots)) {
+                        if rroots[i] != "__STATIC__" && rroots[i] != "__TEMP__" {
+                            out.push(rroots[i] + "." + fld)
+                        }
+                    }
+                } else if this.fnRetParams.has(mkey) {
+                    rps = this.fnRetParams[mkey]
+                    for ri in range(len(rps)) {
+                        pi = rps[ri]
+                        if pi == 0 {
+                            for j in range(len(rroots)) {
+                                if rroots[j] != "__STATIC__" && rroots[j] != "__TEMP__" { out.push(rroots[j]) }
+                            }
+                        } else if pi - 1 >= 0 && pi - 1 < len(n.kids) {
+                            ar = this.resolveSpanRoots(n.kids[pi - 1])
+                            for j in range(len(ar)) {
+                                if ar[j] != "__STATIC__" && ar[j] != "__TEMP__" { out.push(ar[j]) }
+                            }
+                        }
+                    }
+                } else {
+                    for j in range(len(rroots)) {
+                        if rroots[j] != "__STATIC__" && rroots[j] != "__TEMP__" { out.push(rroots[j]) }
+                    }
+                    for ai in range(len(n.kids)) {
+                        aty = this.inferExprTy(n.kids[ai])
+                        if this.isHeapHandle(aty) || aty == "str" || this.isSpanType(aty) {
+                            ar = this.resolveSpanRoots(n.kids[ai])
+                            for j in range(len(ar)) {
+                                if ar[j] != "__STATIC__" && ar[j] != "__TEMP__" { out.push(ar[j]) }
+                            }
+                        }
+                    }
+                }
+            }
+            if len(out) == 0 { out.push("__TEMP__") }
+            return out
+        }
+        if n.kind == NodeKind.Call {
+            if !this.exprIsFresh(id) {
+                if this.fnRetParams.has(n.s1) {
+                    rps = this.fnRetParams[n.s1]
+                    for ri in range(len(rps)) {
+                        ai = rps[ri]
+                        if ai >= 0 && ai < len(n.kids) {
+                            ar = this.resolveSpanRoots(n.kids[ai])
+                            for j in range(len(ar)) {
+                                if ar[j] != "__STATIC__" && ar[j] != "__TEMP__" { out.push(ar[j]) }
+                            }
+                        }
+                    }
+                } else {
+                    for ai in range(len(n.kids)) {
+                        aty = this.inferExprTy(n.kids[ai])
+                        if this.isHeapHandle(aty) || aty == "str" || this.isSpanType(aty) {
+                            ar = this.resolveSpanRoots(n.kids[ai])
+                            for j in range(len(ar)) {
+                                if ar[j] != "__STATIC__" && ar[j] != "__TEMP__" { out.push(ar[j]) }
+                            }
+                        }
+                    }
+                }
+            }
+            if len(out) == 0 { out.push("__TEMP__") }
+            return out
+        }
+        out.push("__TEMP__")
+        return out
+    }
+
+    func resolveSpanRoot(id: int) -> str {
+        rs = this.resolveSpanRoots(id)
+        if len(rs) > 0 { return rs[0] }
         return "__TEMP__"
     }
 
@@ -1105,6 +1229,10 @@ class BorrowChecker {
     }
 
     func isSpanUsedLater(spName: str) -> bool {
+        # Check remaining sibling expressions in the current statement (intra-statement evaluation order)
+        for ei in range(len(this.remExprs)) {
+            if this.nodeUsesIdent(this.remExprs[ei], spName) { return true }
+        }
         spDepth = 0
         if this.varDepth.has(spName) { spDepth = this.varDepth[spName] }
         # Check remaining statements in current and all enclosing blocks
@@ -1165,36 +1293,52 @@ class BorrowChecker {
         }
     }
 
+    func spanMatchesOwner(sp: str, ownerPath: str) -> bool {
+        if ownerPath == "" { return false }
+        baseV = this.pathBaseVar(ownerPath)
+        suf = this.pathSuffix(ownerPath)
+        roots = list<str>()
+        if this.spanRoots.has(sp) && len(this.spanRoots[sp]) > 0 {
+            roots = this.spanRoots[sp]
+        } else if this.spanRoot.has(sp) && this.spanRoot[sp] != "" {
+            roots.push(this.spanRoot[sp])
+        }
+        for ri in range(len(roots)) {
+            rt = roots[ri]
+            if rt == "" || rt == "__STATIC__" || rt == "__TEMP__" { continue }
+            if rt == ownerPath || rt.startsWith(ownerPath + ".") { return true }
+            rtBase = this.pathBaseVar(rt)
+            rtSuf = this.pathSuffix(rt)
+            if (suf == "" || rtSuf == suf) && this.aliasSetsOverlap(baseV, rtBase) { return true }
+            if this.pathGroupsOverlap(ownerPath, rt) { return true }
+        }
+        return false
+    }
+
     func checkMutateOwner(ownerPath: str, line: int) {
         if ownerPath == "" { return }
         baseV = this.pathBaseVar(ownerPath)
-        suf = this.pathSuffix(ownerPath)
         if !this.isVarActive(baseV) { return }
-        if suf == "" {
-            this.checkNotFrozenPath(ownerPath, line)
-        }
+        this.checkNotFrozenPath(ownerPath, line)
         for i in range(len(this.activeSpans)) {
             sp = this.activeSpans[i]
             if !this.isVarActive(sp) { continue }
-            if !this.spanRoot.has(sp) { continue }
-            rt = this.spanRoot[sp]
-            if rt == "" || rt == "__STATIC__" || rt == "__TEMP__" { continue }
-            matches = (rt == ownerPath)
-            if !matches && rt.startsWith(ownerPath + ".") {
-                matches = true
-            }
-            if !matches {
-                rtBase = this.pathBaseVar(rt)
-                rtSuf = this.pathSuffix(rt)
-                if (suf == "" || rtSuf == suf) && this.aliasSetsOverlap(baseV, rtBase) {
-                    matches = true
-                }
-            }
-            if !matches && this.pathGroupsOverlap(ownerPath, rt) {
-                matches = true
-            }
-            if matches && this.isSpanUsedLater(sp) {
+            if this.spanMatchesOwner(sp, ownerPath) && this.isSpanUsedLater(sp) {
                 this.bcRecordErr("E_BORROW_MUT", "cannot mutate '" + ownerPath + "' while borrowed view '" + sp + "' is still in use", "finish reading '" + sp + "' first, or copy it with .toStr() / .toList()", line)
+            }
+        }
+    }
+
+    func checkCallMutViewConflict(mutPath: str, args: list<int>, skipIdx: int, line: int) {
+        if mutPath == "" { return }
+        for j in range(len(args)) {
+            if j == skipIdx { continue }
+            for si in range(len(this.activeSpans)) {
+                sp = this.activeSpans[si]
+                if !this.isVarActive(sp) { continue }
+                if this.spanMatchesOwner(sp, mutPath) && this.nodeUsesIdent(args[j], sp) {
+                    this.bcRecordErr("E_BORROW_MUT", "cannot pass mutated '" + mutPath + "' together with active borrowed view '" + sp + "'", "finish reading '" + sp + "' or copy it before mutating '" + mutPath + "'", line)
+                }
             }
         }
     }
@@ -1221,7 +1365,9 @@ class BorrowChecker {
             return this.inferExprTy(id)
         }
         if n.kind == NodeKind.Binary {
+            this.remExprs.push(n.b)
             this.checkExpr(n.a, false)
+            this.remExprs.pop()
             this.checkExpr(n.b, false)
             return this.inferExprTy(id)
         }
@@ -1260,6 +1406,15 @@ class BorrowChecker {
                 if this.isSpanType(et) {
                     this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in list literal")
                 }
+                if et.startsWith("upflow<") {
+                    kn = this.p.nodes[n.kids[i]]
+                    if kn.kind == NodeKind.Ident && this.isVarActive(kn.s1) {
+                        if this.flowState.has(kn.s1) && this.flowState[kn.s1] == 1 {
+                            this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
+                        }
+                        this.flowState[kn.s1] = 1
+                    }
+                }
             }
             return this.inferExprTy(id)
         }
@@ -1289,6 +1444,11 @@ class BorrowChecker {
                     this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + an.s1 + "' was already consumed by down")
                 }
                 this.flowState[an.s1] = 1
+            } else if an.kind == NodeKind.Index {
+                cn = this.p.nodes[an.a]
+                if cn.kind == NodeKind.Ident && this.isVarActive(cn.s1) {
+                    this.flowState[cn.s1] = 1
+                }
             }
             return this.inferExprTy(id)
         }
@@ -1329,22 +1489,32 @@ class BorrowChecker {
                 }
                 return "list<" + ft + ">"
             }
-            if (cn == "clear" || cn == "copy") && len(n.kids) >= 1 {
+            if (cn == "clear" || cn == "copy" || cn == "take") && len(n.kids) >= 1 {
                 for i in range(len(n.kids)) { this.checkExpr(n.kids[i], false) }
                 ap0 = this.resolveOwnerPath(n.kids[0])
-                if ap0 != "" { this.checkMutateOwner(ap0, n.line) }
+                if ap0 != "" {
+                    this.checkMutateOwner(ap0, n.line)
+                    this.checkCallMutViewConflict(ap0, n.kids, 0, n.line)
+                }
                 return this.inferExprTy(id)
             }
             isCtor = this.tc.clsIds.has(n.s1)
             hasMut = this.fnMutatesParams.has(n.s1)
             for i in range(len(n.kids)) {
+                # Push remaining sibling args so mutations in arg[i] detect reads in arg[i+1..]
+                remBase = len(this.remExprs)
+                for j in range(i + 1, len(n.kids)) { this.remExprs.push(n.kids[j]) }
                 at = this.checkExpr(n.kids[i], false)
+                while len(this.remExprs) > remBase { this.remExprs.pop() }
                 if isCtor && this.isSpanType(at) {
                     this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot pass borrowed view into class constructor '" + n.s1 + "'")
                 }
                 if hasMut && this.intListContains(this.fnMutatesParams[n.s1], i) {
                     ap = this.resolveOwnerPath(n.kids[i])
-                    if ap != "" { this.checkMutateOwner(ap, n.line) }
+                    if ap != "" {
+                        this.checkMutateOwner(ap, n.line)
+                        this.checkCallMutViewConflict(ap, n.kids, i, n.line)
+                    }
                 }
             }
             return this.inferExprTy(id)
@@ -1366,27 +1536,52 @@ class BorrowChecker {
                 }
                 return "tuple"
             }
+            remRecvBase = len(this.remExprs)
+            for j in range(len(n.kids)) { this.remExprs.push(n.kids[j]) }
             recvT = this.checkExpr(n.a, false)
+            while len(this.remExprs) > remRecvBase { this.remExprs.pop() }
             for i in range(len(n.kids)) {
+                remArgBase = len(this.remExprs)
+                for j in range(i + 1, len(n.kids)) { this.remExprs.push(n.kids[j]) }
                 at = this.checkExpr(n.kids[i], false)
+                while len(this.remExprs) > remArgBase { this.remExprs.pop() }
                 if m == "push" && this.isSpanType(at) {
                     this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot push borrowed view into list")
+                }
+                if m == "push" && at.startsWith("upflow<") {
+                    kn = this.p.nodes[n.kids[i]]
+                    if kn.kind == NodeKind.Ident && this.isVarActive(kn.s1) {
+                        if this.flowState.has(kn.s1) && this.flowState[kn.s1] == 1 {
+                            this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
+                        }
+                        this.flowState[kn.s1] = 1
+                    }
+                    if rn.kind == NodeKind.Ident && this.isVarActive(rn.s1) {
+                        this.flowState[rn.s1] = 0
+                    }
                 }
             }
             rpath = this.resolveOwnerPath(n.a)
             if rpath != "" {
-                if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" {
+                if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "take" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" {
                     this.checkMutateOwner(rpath, n.line)
+                    this.checkCallMutViewConflict(rpath, n.kids, -1, n.line)
                 } else {
                     rbaseT = this.tc.stripOpt(this.tc.stripFrozen(recvT))
                     mkey = rbaseT + "__" + n.s1
                     if this.fnMutatesParams.has(mkey) {
                         mps = this.fnMutatesParams[mkey]
-                        if this.intListContains(mps, 0) { this.checkMutateOwner(rpath, n.line) }
+                        if this.intListContains(mps, 0) {
+                            this.checkMutateOwner(rpath, n.line)
+                            this.checkCallMutViewConflict(rpath, n.kids, -1, n.line)
+                        }
                         for mi in range(len(n.kids)) {
                             if this.intListContains(mps, mi + 1) {
                                 mapath = this.resolveOwnerPath(n.kids[mi])
-                                if mapath != "" { this.checkMutateOwner(mapath, n.line) }
+                                if mapath != "" {
+                                    this.checkMutateOwner(mapath, n.line)
+                                    this.checkCallMutViewConflict(mapath, n.kids, mi, n.line)
+                                }
                             }
                         }
                     }
@@ -1394,7 +1589,7 @@ class BorrowChecker {
             }
             if rn.kind == NodeKind.Ident && this.isVarActive(rn.s1) {
                 if recvT.startsWith("upflow<") && (m == "down" || m == "wait" || m == "detach") {
-                    if m == "down" && this.flowState.has(rn.s1) && this.flowState[rn.s1] == 1 {
+                    if this.flowState.has(rn.s1) && this.flowState[rn.s1] == 1 {
                         this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + rn.s1 + "' was already consumed")
                     }
                     this.flowState[rn.s1] = 1
@@ -1454,20 +1649,43 @@ class BorrowChecker {
                 this.bindVar(vname, vty)
             }
             if vty.startsWith("upflow<") {
+                # Linear ownership transfer when rebinding an upflow variable (`f2 = f1`)
+                rhsFlow = this.p.nodes[n.a]
+                if rhsFlow.kind == NodeKind.Ident && this.isVarActive(rhsFlow.s1) && this.vars.has(rhsFlow.s1) && this.vars[rhsFlow.s1].startsWith("upflow<") {
+                    if this.flowState.has(rhsFlow.s1) && this.flowState[rhsFlow.s1] == 1 {
+                        this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + rhsFlow.s1 + "' was already consumed or moved")
+                    }
+                    this.flowState[rhsFlow.s1] = 1
+                }
                 this.flowState[vname] = 0
+            } else if vty.startsWith("list<upflow<") {
+                rhsList = this.p.nodes[n.a]
+                if rhsList.kind == NodeKind.ListLit && len(rhsList.kids) > 0 {
+                    this.flowState[vname] = 0
+                } else {
+                    this.flowState[vname] = 1
+                }
             }
-            # Span borrow escape & root tracking
+            # Span borrow escape & multi-root provenance tracking
             if this.isSpanType(vty) || this.isSpanType(rt) {
-                root = this.resolveSpanRoot(n.a)
-                rdep = this.resolveSpanDepth(root)
+                roots = this.resolveSpanRoots(n.a)
+                root = "__TEMP__"
+                if len(roots) > 0 { root = roots[0] }
+                rdep = -1
                 vdep = this.varDepth[vname]
-                if rdep > vdep {
-                    this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": borrowed view '" + vname + "' cannot outlive its owner '" + root + "'")
+                for ri in range(len(roots)) {
+                    rd = this.resolveSpanDepth(roots[ri])
+                    if rd > rdep { rdep = rd }
+                    if rd > vdep {
+                        this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": borrowed view '" + vname + "' cannot outlive its owner '" + roots[ri] + "'")
+                    }
                 }
                 this.spanRoot[vname] = root
+                this.spanRoots[vname] = roots
                 this.spanRootDepth[vname] = rdep
             } else if wasActive {
                 this.spanRoot[vname] = ""
+                if this.spanRoots.has(vname) { this.spanRoots.delete(vname) }
                 this.spanRootDepth[vname] = -1
             }
             # Alias group linking for heap handles (unified variable, field-path, call, and method provenance)
@@ -1540,6 +1758,9 @@ class BorrowChecker {
             if this.isSpanType(vt) {
                 this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into class field '." + n.s1 + "'")
             }
+            if vt.startsWith("upflow<") {
+                this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": cannot store unsettled upflow in field '." + n.s1 + "'; settle with down/down_all")
+            }
             fpath = this.resolveOwnerPath(n.a)
             if fpath != "" {
                 this.checkNotFrozenPath(fpath, n.line)
@@ -1553,6 +1774,9 @@ class BorrowChecker {
             vt = this.checkExpr(n.c, false)
             if this.isSpanType(vt) {
                 this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into container element")
+            }
+            if vt.startsWith("upflow<") {
+                this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": cannot store unsettled upflow in container element; settle with down/down_all")
             }
             cpath = this.resolveOwnerPath(n.a)
             if cpath != "" { this.checkMutateOwner(cpath, n.line) }
@@ -1797,7 +2021,7 @@ class BorrowChecker {
             preFlowVars = list<str>()
             for ai in range(len(this.activeTracked)) {
                 av = this.activeTracked[ai]
-                if this.isVarActive(av) && this.flowState.has(av) && this.flowState[av] == 0 {
+                if this.isVarActive(av) && this.flowState.has(av) && this.flowState[av] == 0 && (!this.vars.has(av) || !this.vars[av].startsWith("list<upflow<")) {
                     preFlowVars.push(av)
                 }
             }
@@ -1836,7 +2060,7 @@ class BorrowChecker {
             preFlowVars = list<str>()
             for ai in range(len(this.activeTracked)) {
                 av = this.activeTracked[ai]
-                if this.isVarActive(av) && this.flowState.has(av) && this.flowState[av] == 0 {
+                if this.isVarActive(av) && this.flowState.has(av) && this.flowState[av] == 0 && (!this.vars.has(av) || !this.vars[av].startsWith("list<upflow<")) {
                     preFlowVars.push(av)
                 }
             }
@@ -2157,6 +2381,7 @@ class BorrowChecker {
         this.activeTracked = list<str>()
         this.activeSpans = list<str>()
         this.spanRoot = Map<str, str>()
+        this.spanRoots = Map<str, list<str>>()
         this.spanRootDepth = Map<str, int>()
         this.flowState = Map<str, int>()
         this.aliasGroup = Map<str, int>()
@@ -2166,6 +2391,7 @@ class BorrowChecker {
         this.frozenGrp = list<int>()
         this.remBlks = list<int>()
         this.remNextIdx = list<int>()
+        this.remExprs = list<int>()
         this.loopBodies = list<int>()
         this.loopConds = list<int>()
         this.loopDepths = list<int>()

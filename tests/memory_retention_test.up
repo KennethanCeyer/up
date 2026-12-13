@@ -260,3 +260,50 @@ test "retention: 300k Weak back-pointer assignment order A and B both keep 4 liv
     assert cacheB.delete("root")
     assert memLive() - bB == 0
 }
+
+func retStrWorker(s: str, n: int) -> str {
+    return s + "_" + str(n)
+}
+
+func retFailWorker(i: int, shouldFail: bool) -> str {
+    if shouldFail { throw "boom_" + str(i) }
+    return "ok_" + str(i)
+}
+
+test "concurrency: dynamic string args, string .wait() discard, and 2k partial-failure down_all stay zero-leak" {
+    baseH = memLive()
+    baseS = memStrLive()
+
+    # 1. Dynamic string arg passed across thread boundary while caller overwrites original immediately
+    for i in range(100) {
+        {
+            msg = "dyn_payload_" + str(i)
+            f = up retStrWorker(msg, i)
+            msg = "overwritten_" + str(i)
+            res = down f
+            assert res == "dyn_payload_" + str(i) + "_" + str(i)
+        }
+    }
+
+    # 2. String-returning flow settled with .wait() discards unclaimed string result cleanly
+    for i in range(100) {
+        f = up retStrWorker("wait_step", i)
+        f.wait()
+    }
+
+    # 3. 2,000 consecutive partial failures in down_all() recycle all task records & unclaimed strings in O(1)
+    caught = 0
+    for i in range(2000) {
+        try {
+            f1 = up retFailWorker(i, true)
+            f2 = up retFailWorker(i, false)
+            a, b = down_all(f1, f2)
+            assert len(a) + len(b) >= 0
+        } catch e {
+            caught += 1
+        }
+    }
+    assert caught == 2000
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}

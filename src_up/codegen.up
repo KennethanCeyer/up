@@ -1371,6 +1371,7 @@ entry:
             cn = upCanonBuiltin(en.s1)
             if this.tc.clsIds.has(en.s1) { return true }
             if cn == "list_fill" || cn == "StrBuf" || cn == "Error" || cn == "take" { return true }
+            if cn == "expect" && len(en.kids) >= 1 { return this.exprIsFresh(en.kids[0]) }
             if this.tc.fnReturnsFresh.has(en.s1) && this.tc.fnReturnsFresh[en.s1] == 1 { return true }
             return false
         }
@@ -1380,6 +1381,7 @@ entry:
         if en.kind == NodeKind.MethodCall {
             m = upCanonBuiltin(en.s1)
             if m == "to_array" || m == "to_list" || m == "split" || m == "lines" || m == "chars" || m == "slice" || m == "clone" || m == "keys" || m == "values" || m == "args" || m == "pop" || m == "remove" || m == "swap_remove" { return true }
+            if m == "expect" { return this.exprIsFresh(en.a) }
             return false
         }
         return false
@@ -1393,7 +1395,7 @@ entry:
         }
         if n.kind == NodeKind.MethodCall {
             m = upCanonBuiltin(n.s1)
-            if m == "delete" || m == "pop" || m == "clear" || m == "push" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" { return true }
+            if m == "delete" || m == "take" || m == "pop" || m == "clear" || m == "push" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" { return true }
             # User method call may mutate owners
             if m != "is_alive" && m != "lock" && m != "len" && m != "cap" && m != "is_empty" && m != "has" && m != "read_n" && m != "to_str" && m != "to_int" && m != "to_float" && m != "starts_with" && m != "ends_with" && m != "contains" && m != "index_of" && m != "last_index_of" && m != "byte_at" {
                 return true
@@ -2794,14 +2796,54 @@ entry:
             if isDownAllMethod || isDownAllCall {
                 flowKids = rhs.kids
                 if isDownAllMethod { flowKids = this.p.nodes[rhs.a].kids }
-                # Join every flow in the tuple/call and assign its result to the corresponding variable
+                fvs = list<str>()
+                rets = list<str>()
+                # 1. Evaluate and join EVERY sibling flow first so partial failures never leak or accumulate unjoined tasks
                 for i in range(len(flowKids)) {
                     fv = this.emitExpr(flowKids[i])
                     ft = this.lastType
                     retT = "int"
                     if ft.startsWith("upflow<") { retT = ft.readN(7, len(ft) - 8).toStr() }
-                    this.emit("call void @up_task_join_base(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
-                    this.emit("call void @up_flow_assert_ok(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
+                    fvs.push(fv)
+                    rets.push(retT)
+                }
+                for i in range(len(fvs)) {
+                    this.emit("call void @up_task_join_base(ptr " + fvs[i] + ", i32 " + str(n.line) + ", i32 1)")
+                }
+                # 2. Detect first error across all joined flows
+                errBox = "null"
+                for i in range(len(fvs)) {
+                    ef = this.nextTmp()
+                    ec = this.nextTmp()
+                    isNull = this.nextTmp()
+                    takeErr = this.nextTmp()
+                    nxtErr = this.nextTmp()
+                    this.emit(ef + " = getelementptr %UpTaskBase, ptr " + fvs[i] + ", i32 0, i32 3")
+                    ev = this.nextTmp()
+                    this.emit(ev + " = load i8, ptr " + ef)
+                    this.emit(ec + " = icmp ne i8 " + ev + ", 0")
+                    this.emit(isNull + " = icmp eq ptr " + errBox + ", null")
+                    this.emit(takeErr + " = and i1 " + isNull + ", " + ec)
+                    this.emit(nxtErr + " = select i1 " + takeErr + ", ptr " + fvs[i] + ", ptr " + errBox)
+                    errBox = nxtErr
+                }
+                hasAnyErr = this.nextTmp()
+                lFailAll = this.nextLbl("da_err")
+                lOkAll = this.nextLbl("da_ok")
+                this.emit(hasAnyErr + " = icmp ne ptr " + errBox + ", null")
+                this.emit("br i1 " + hasAnyErr + ", label %" + lFailAll + ", label %" + lOkAll)
+                this.body.append(lFailAll + ":\n")
+                # Discard every flow in the batch (frees unclaimed string results + marks consumed=1 for O(1) reaping)
+                for i in range(len(fvs)) {
+                    this.emit("call void @up_flow_discard(ptr " + fvs[i] + ")")
+                }
+                this.emit("call void @up_flow_assert_ok(ptr " + errBox + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("unreachable")
+                this.body.append(lOkAll + ":\n")
+                # 3. All flows succeeded: extract results and bind variables
+                for i in range(len(fvs)) {
+                    fv = fvs[i]
+                    retT = rets[i]
                     val = "0"
                     if retT == "str" {
                         val = this.nextTmp()
@@ -3349,7 +3391,11 @@ entry:
                 this.thunks.append(", " + this.llvmTy(atypes[i]))
             }
             this.thunks.append(" }\n")
-            pureThunk = !this.opt.needsFuncScope(cname) && !this.opt.canFuncThrow(cname) && retT != "str"
+            hasStrArg = false
+            for i in range(len(atypes)) {
+                if atypes[i] == "str" { hasStrArg = true }
+            }
+            pureThunk = !this.opt.needsFuncScope(cname) && !this.opt.canFuncThrow(cname) && retT != "str" && !hasStrArg
             if pureThunk {
                 this.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
                 for i in range(len(atypes)) {
@@ -3436,6 +3482,14 @@ entry:
                 this.thunks.append("  %edup = call ptr @up_str_dup_c(ptr %emsg, i64 %elen)\n")
                 this.thunks.append("  call void @up_flow_set_err(ptr %raw, ptr %edup)\n")
                 this.thunks.append("  br label %fin\nfin:\n")
+                for i in range(len(atypes)) {
+                    if atypes[i] == "str" {
+                        this.thunks.append("  %fap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
+                        this.thunks.append("  %fav_" + str(i) + " = load ptr, ptr %fap_" + str(i) + "\n")
+                        this.thunks.append("  call void @free(ptr %fav_" + str(i) + ")\n")
+                        this.thunks.append("  store ptr null, ptr %fap_" + str(i) + "\n")
+                    }
+                }
                 this.thunks.append("  call void @up_scope_exit(i32 %sc)\n")
                 this.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
                 this.thunks.append("  ret ptr null\n}\n\n")
@@ -3450,7 +3504,15 @@ entry:
             for i in range(len(avals)) {
                 fp = this.nextTmp()
                 this.emit(fp + " = getelementptr " + sty + ", ptr " + box + ", i32 0, i32 " + str(i + 1))
-                this.emit("store " + this.llvmTy(atypes[i]) + " " + avals[i] + ", ptr " + fp)
+                if atypes[i] == "str" {
+                    slen = this.nextTmp()
+                    sdup = this.nextTmp()
+                    this.emit(slen + " = call i64 @up_str_len(ptr " + avals[i] + ")")
+                    this.emit(sdup + " = call ptr @up_str_dup_c(ptr " + avals[i] + ", i64 " + slen + ")")
+                    this.emit("store ptr " + sdup + ", ptr " + fp)
+                } else {
+                    this.emit("store " + this.llvmTy(atypes[i]) + " " + avals[i] + ", ptr " + fp)
+                }
             }
             this.emit("call void @up_flow_spawn(ptr @" + tk + ", ptr " + box + ")")
             if this.fnScope != "" {
@@ -4222,6 +4284,12 @@ entry:
         if name == "freeze" && len(n.kids) >= 1 {
             hv = this.emitExpr(n.kids[0])
             ft = this.lastType
+            bt = this.stripOpt(this.tc.stripFrozen(ft))
+            if bt.startsWith("Map<") {
+                this.emit("call i64 @up_gmap_freeze(i64 " + hv + ")")
+            } else if bt.startsWith("list<") || bt.startsWith("array[") {
+                this.emit("call i64 @up_list_freeze(i64 " + hv + ")")
+            }
             if !ft.startsWith("Frozen<") { ft = "Frozen<" + ft + ">" }
             this.lastType = ft
             return hv
@@ -4268,11 +4336,10 @@ entry:
                 } else if this.stripOpt(fty) == "str" {
                     this.emit("call void @up_str_demote_if_unique(ptr " + r + ")")
                 }
-                this.lastType = this.stripOpt(fty)
+                this.lastType = fty
                 return r
             }
             v = this.emitExpr(n.kids[0])
-            this.lastType = this.stripOpt(this.lastType)
             return v
         }
         if name == "input" || name == "read_line" {
@@ -4958,6 +5025,43 @@ entry:
             return r
         }
 
+        # upflow<T> control methods (.isDone(), .wait(), .detach(), .down())
+        if rt.startsWith("upflow<") {
+            if m == "is_done" {
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_task_is_done(ptr " + recv + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "wait" {
+                this.emit("call void @up_flow_discard(ptr " + recv + ")")
+                this.lastType = "nil"
+                return "0"
+            }
+            if m == "detach" {
+                this.emit("call void @up_flow_detach(ptr " + recv + ")")
+                this.lastType = "nil"
+                return "0"
+            }
+            if m == "down" {
+                retTF = rt.slice(7, len(rt) - 1)
+                this.emit("call void @up_task_join_base(ptr " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("call void @up_flow_assert_ok(ptr " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                this.lastType = retTF
+                if retTF == "str" {
+                    ad = this.nextTmp()
+                    this.emit(ad + " = call ptr @up_flow_take_str(ptr " + recv + ")")
+                    return ad
+                }
+                if retTF == "nil" {
+                    this.emit("call void @up_flow_discard(ptr " + recv + ")")
+                    return "0"
+                }
+                r64 = this.nextTmp()
+                this.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + recv + ")")
+                return this.fromI64(r64, retTF)
+            }
+        }
         # Error methods
         if this.stripOpt(rt) == "Error" {
             if m == "message" {
@@ -5351,7 +5455,11 @@ entry:
                 if this.isHeapHandle(vtM) {
                     this.emit("call void @up_take_handle(i64 " + resT + ")")
                 }
-                this.lastType = vtM
+                if !vtM.endsWith("?") && vtM != "int" && vtM != "float" && vtM != "bool" && vtM != "byte" {
+                    this.lastType = vtM + "?"
+                } else {
+                    this.lastType = vtM
+                }
                 return resT
             }
             if m == "len" {

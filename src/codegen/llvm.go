@@ -838,6 +838,8 @@ func (g *LLVMGenerator) ensureTaskThunk(fn *types.CheckedFunc) *taskThunkSpec {
 			fmt.Fprintf(&g.taskDefs, "  %%rs_raw = call ptr @up_str_clone_raw(ptr %%rv)\n")
 			fmt.Fprintf(&g.taskDefs, "  %%rb = ptrtoint ptr %%rs_raw to i64\n")
 			fmt.Fprintf(&g.taskDefs, "  store i64 %%rb, ptr %%rp\n")
+			fmt.Fprintf(&g.taskDefs, "  %%rkp = getelementptr %%UpTaskBase, ptr %%box, i32 0, i32 5\n")
+			fmt.Fprintf(&g.taskDefs, "  store i8 1, ptr %%rkp\n")
 		}
 	} else {
 		fmt.Fprintf(&g.taskDefs, "  call void @up_%s(%s)\n", fn.MangledName, strings.Join(callArgs, ", "))
@@ -847,6 +849,14 @@ func (g *LLVMGenerator) ensureTaskThunk(fn *types.CheckedFunc) *taskThunkSpec {
 	fmt.Fprintf(&g.taskDefs, "  %%emsg = call ptr @up_flow_err_take_msg()\n")
 	fmt.Fprintf(&g.taskDefs, "  call void @up_flow_set_err(ptr %%box, ptr %%emsg)\n")
 	fmt.Fprintf(&g.taskDefs, "  br label %%cleanup\ncleanup:\n")
+	for i, p := range fn.Params {
+		if p.Type.Kind == types.KindString {
+			fmt.Fprintf(&g.taskDefs, "  %%fap_%d = getelementptr %s, ptr %%box, i32 0, i32 %d\n", i, structTyp, i+2)
+			fmt.Fprintf(&g.taskDefs, "  %%fav_%d = load ptr, ptr %%fap_%d\n", i, i)
+			fmt.Fprintf(&g.taskDefs, "  call void @free(ptr %%fav_%d)\n", i)
+			fmt.Fprintf(&g.taskDefs, "  store ptr null, ptr %%fap_%d\n", i)
+		}
+	}
 	fmt.Fprintf(&g.taskDefs, "  call void @up_scope_exit(i32 %%rs)\n")
 	fmt.Fprintf(&g.taskDefs, "  call void @up_verify_no_leaks()\n")
 	fmt.Fprintf(&g.taskDefs, "  call void @up_thread_cleanup()\n")
@@ -3273,6 +3283,10 @@ func (g *LLVMGenerator) emitUpExpr(u *ast.UpExpr) string {
 				b8 := g.nextTmp()
 				g.emit("%s = zext i1 %s to i8", b8, val)
 				g.emit("store i8 %s, ptr %s", b8, gep)
+			} else if pt.Kind == types.KindString {
+				sdup := g.nextTmp()
+				g.emit("%s = call ptr @up_str_clone_raw(ptr %s)", sdup, val)
+				g.emit("store ptr %s, ptr %s", sdup, gep)
 			} else {
 				g.emit("store %s %s, ptr %s", llvmStorageType(pt), val, gep)
 			}
@@ -3465,6 +3479,10 @@ func (g *LLVMGenerator) emitTaskLoadResult(boxReg string, retType *types.Type) s
 		g.emit("%s = trunc i64 %s to i8", res, bits)
 		return res
 	case types.KindString:
+		rkp := g.nextTmp()
+		g.emit("%s = getelementptr %%UpTaskBase, ptr %s, i32 0, i32 5", rkp, boxReg)
+		g.emit("store i8 0, ptr %s", rkp)
+		g.emit("store i64 0, ptr %s", rp)
 		raw := g.nextTmp()
 		res := g.nextTmp()
 		g.emit("%s = inttoptr i64 %s to ptr", raw, bits)

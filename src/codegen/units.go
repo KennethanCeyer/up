@@ -95,7 +95,7 @@ declare ptr @up_atomic_xor(ptr, i64)
 declare i64 @up_atomic_min(ptr, i64)
 declare i64 @up_atomic_max(ptr, i64)
 
-%UpTaskBase = type { i64, i8, i8, i8, ptr }
+%UpTaskBase = type { i64, i8, i8, i8, ptr, i8 }
 %UpFlowBox = type { %UpTaskBase, i64 }
 %UpTypeMeta = type { i32, ptr, ptr, i64, i64, ptr, ptr, i64, ptr }
 

@@ -2057,14 +2057,34 @@ func (c *Checker) checkUpExpr(u *ast.UpExpr) *Type {
 			c.errorf(u.Pos, "use 'side %s(...)' to create a side routine; 'up' launches parallel upflows", ct.Func.SourceName)
 			return TypeInvalid
 		}
+		isNonSendable := func(t *Type) bool {
+			if t == nil || t.Kind == KindInvalid {
+				return false
+			}
+			u := t.UnwrapFreeze()
+			if u.Kind == KindOptional && u.Elem != nil {
+				u = u.Elem.UnwrapFreeze()
+			}
+			if u.IsHeapHandle() || u.Kind == KindFlow || u.Kind == KindWeak || u.Kind == KindSide {
+				return true
+			}
+			if u.Kind == KindTuple {
+				for _, pt := range u.Params {
+					if pt != nil && (pt.IsHeapHandle() || pt.Kind == KindFlow || pt.Kind == KindWeak || pt.Kind == KindSide) {
+						return true
+					}
+				}
+			}
+			return false
+		}
 		for i, a := range call.Args {
 			at := c.res.ExprTypes[a]
-			if at != nil && (at.IsHeapHandle() || at.Kind == KindFlow) {
-				c.errorf(a.NodePos(), "argument %d of parallel 'up' flow cannot pass thread-local handle of type %s", i+1, at)
+			if isNonSendable(at) {
+				c.errorDiag("E_NOT_SENDABLE", a.NodePos(), fmt.Sprintf("argument %d of parallel 'up' flow cannot pass thread-local handle of type %s", i+1, at), "pass scalar/str values or communicate via Pipe", token.Pos{}, "")
 			}
 		}
-		if retType.IsHeapHandle() || retType.Kind == KindFlow {
-			c.errorf(u.Pos, "parallel 'up' flow supports primitive, string, or nil return types, got %s", retType)
+		if isNonSendable(retType) {
+			c.errorDiag("E_NOT_SENDABLE", u.Pos, fmt.Sprintf("parallel 'up' flow supports primitive, string, or nil return types, got %s", retType), "return a scalar, str, or enum value", token.Pos{}, "")
 		}
 		return FlowOf(retType)
 	}
@@ -3762,11 +3782,7 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		if fa, ok := call.Args[0].(*ast.FieldAccessExpr); ok {
 			c.checkNotFrozenTarget(fa.Object, call.Pos, "take()")
 		}
-		resT := argTypes[0]
-		if resT != nil && resT.Kind == KindOptional && resT.Elem != nil {
-			resT = resT.Elem
-		}
-		return resT, true
+		return argTypes[0], true
 
 	case "hash":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "hash"})

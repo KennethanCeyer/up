@@ -1855,6 +1855,10 @@ entry:
   %is_err = icmp ne i8 %f, 0
   br i1 %is_err, label %fail, label %ok
 fail:
+  %jp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 1
+  %cp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 6
+  store i8 1, ptr %jp
+  store i8 1, ptr %cp
   %mp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 4
   %m = load ptr, ptr %mp
   %null = icmp eq ptr %m, null
@@ -6793,6 +6797,45 @@ entry:
   %r64 = load i64, ptr %rp
   store i8 1, ptr %cp
   ret i64 %r64
+}
+
+define internal void @up_flow_discard(ptr %box) {
+entry:
+  %z = icmp eq ptr %box, null
+  br i1 %z, label %done, label %join
+join:
+  call void @up_task_join_group(ptr %box)
+  %jp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 1
+  %jv = load i8, ptr %jp
+  %is_det = icmp eq i8 %jv, 5
+  br i1 %is_det, label %chk_str, label %mark_j
+mark_j:
+  store i8 1, ptr %jp
+  br label %chk_str
+chk_str:
+  %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
+  %rk = load i8, ptr %rkp
+  %is_str = icmp eq i8 %rk, 1
+  br i1 %is_str, label %free_str, label %mark_c
+free_str:
+  %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
+  %r64 = load i64, ptr %rp
+  %rawp = inttoptr i64 %r64 to ptr
+  %nz = icmp ne ptr %rawp, null
+  br i1 %nz, label %do_free, label %clr_str
+do_free:
+  call void @free(ptr %rawp)
+  br label %clr_str
+clr_str:
+  store i64 0, ptr %rp
+  store i8 0, ptr %rkp
+  br label %mark_c
+mark_c:
+  %cp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 6
+  store i8 1, ptr %cp
+  br label %done
+done:
+  ret void
 }
 
 ; === String helpers (scope-owned dynamic strings) ===

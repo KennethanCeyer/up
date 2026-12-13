@@ -156,6 +156,9 @@ func (c *Checker) checkMapMethod(call *ast.CallExpr, mapType *Type, method strin
 			c.errorf(call.Pos, "%s.take() expects 1 argument of type %s", mapType, kType)
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "take", MapKey: kType, MapVal: vType})
+		if vType.Kind != KindOptional && (vType.IsHeapHandle() || vType.Kind == KindString) {
+			return OptionalOf(vType)
+		}
 		return vType
 	case "len":
 		if len(argTypes) != 0 {

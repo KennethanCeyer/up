@@ -29,6 +29,7 @@ declare i64 @recvfrom(i32, ptr, i64, i32, ptr, ptr)
 @.cl_platform  = private unnamed_addr constant [6 x i8] c"linux\00", align 1
 @.cl_sock_type = private unnamed_addr constant [7 x i8] c"Socket\00", align 1
 @.cl_err_type  = private unnamed_addr constant [6 x i8] c"Error\00", align 1
+@.cl_rwlock_type = private unnamed_addr constant [7 x i8] c"RwLock\00", align 1
 @.cl_colon_sp  = private unnamed_addr constant [3 x i8] c": \00", align 1
 @.cl_mode_r    = private unnamed_addr constant [2 x i8] c"r\00", align 1
 @.cl_mode_w    = private unnamed_addr constant [2 x i8] c"w\00", align 1
@@ -541,9 +542,17 @@ entry:
 }
 
 ; === RwLock (pthread_rwlock_t — sync-shared multi-reader / single-writer lock) ===
+define internal void @up_rwlock_deinit(ptr %p) {
+entry:
+  %rc = call i32 @pthread_rwlock_destroy(ptr %p)
+  ret void
+}
+
 define internal ptr @up_rwlock_new() {
 entry:
-  %p = call ptr @calloc(i64 1, i64 64)
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483635, ptr @.cl_rwlock_type, i64 64, ptr @up_rwlock_deinit, ptr null, i32 0, i32 0)
+  %p = call ptr @up_deref(i64 %h, i32 2147483635, i32 0, i32 0)
   %rc = call i32 @pthread_rwlock_init(ptr %p, ptr null)
   ret ptr %p
 }

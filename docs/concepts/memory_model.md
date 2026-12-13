@@ -2,7 +2,7 @@
 
 `up` reclaims heap memory without a tracing garbage collector and without reference counting. The memory engine combines four mechanisms: lexical block lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions, and non-owning generational `Weak<T>` handles.
 
-Because no background collector scans the heap and no atomic reference counts run on every copy, release timing stays deterministic and predictable. At the same time, every heap access checks a generation counter so dangling handles trap cleanly rather than corrupting memory.
+Because no tracing collector scans the global heap and no atomic reference counts run on every copy, release timing stays deterministic (note that promoting or freeing a large object graph still incurs synchronous traversal cost on the calling thread). Ordinary heap handle dereferences validate a generation counter so dangling handles trap cleanly rather than corrupting memory, while zero-copy `Span<T>` and `StrSpan` views (`{ ptr, len }`) rely on compile-time borrow checking.
 
 ## Lexical Blocks as Lifetime Boundaries
 
@@ -242,8 +242,11 @@ Because `up` intentionally omits both GC and reference counting, there are five 
 
 Every memory strategy without tracing GC and without reference counting has clear boundaries that developers should understand upfront:
 
-- **Same-scope multi-root sharing**: If a single object is stored simultaneously into two independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits. Using `Weak<T>` on secondary indices or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
-- **Parallel heap access**: The current runtime stores slots on thread-local tables to avoid lock contention during allocation and dereference. Cross-thread sharing of mutable heap values uses channels (`pipe`), `atomic` primitives, or explicit synchronization while shared cross-thread heap handles are under active development.
+- **Same-scope multi-root sharing**: If a single object is stored simultaneously into two independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits. Using `Weak<T>` on secondary indices, explicit `take()` handoffs, or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
+- **Compiler implementation scope**: The self-hosted compiler (`src_up/` + `runtime/*.ll`) is the primary implementation for zero-copy `Span<T>` / `StrSpan` views, detached micro-region cycle reclamation, and the M:N work-helping `upflow` pool. The Go bootstrap compiler (`go build`) uses embedded IR and differs in view representation and container reclamation behavior.
+- **Synchronous graph traversal cost**: While there are no global stop-the-world GC pauses, promoting or reclaiming a large cyclic or tree subgraph executes synchronously on the thread that triggers the overwrite or scope exit.
+- **31-bit per-slot generation counter**: Ordinary heap handles check a 31-bit generation counter (plus 1 alive bit, skipping 0) on dereference. After 2,147,483,647 reuses of the exact same slot index, generation numbers wrap; `Span<T>` / `StrSpan` views carry `{ ptr, len }` without runtime generation tags and rely on compile-time borrow checking.
+- **Parallel heap access**: The current runtime stores slots on thread-local tables to avoid lock contention during allocation and dereference. Passing dynamic `str` values across `up` clones a task-owned copy cleaned up on task exit, while heap handles and `Weak<T>` are rejected across thread boundaries with `E_NOT_SENDABLE`.
 - **Slot indirection cost**: Checking generational safety on class handles requires an indirection through the 32-byte slot table.
 
 ## Guaranteed Cleanup (`out`, `with`) and Immutability (`Frozen<T>`)
