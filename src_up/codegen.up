@@ -320,8 +320,22 @@ class Codegen {
         return true
     }
 
+    func clsIsInline16(clsName: str) -> bool {
+        base = this.stripOpt(clsName)
+        if !this.tc.clsFtypes.has(base) { return false }
+        ft = this.tc.clsFtypes[base]
+        sz = 0
+        for i in range(len(ft)) {
+            t = this.stripOpt(ft[i])
+            if t == "StrSpan" || t.startsWith("Span<") { sz += 16 }
+            else { sz += 8 }
+        }
+        return sz <= 16
+    }
+
     func derefFn(clsName: str) -> str {
         if this.clsHasSub.has(clsName) { return "@up_deref" }
+        if this.clsIsInline16(clsName) { return "@up_deref_inline" }
         return "@up_deref_exact"
     }
 
@@ -2948,68 +2962,104 @@ entry:
                 this.thunks.append(", " + this.llvmTy(atypes[i]))
             }
             this.thunks.append(" }\n")
-            this.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
-            this.thunks.append("  %sc = call i32 @up_scope_enter()\n")
-            this.thunks.append("  %jb = call ptr @up_try_push()\n")
-            this.thunks.append("  %sj = call i32 @_setjmp(ptr %jb) returns_twice\n")
-            this.thunks.append("  %ok = icmp eq i32 %sj, 0\n")
-            this.thunks.append("  br i1 %ok, label %run, label %on_err\nrun:\n")
-            for i in range(len(atypes)) {
-                this.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
-                this.thunks.append("  %av_" + str(i) + " = load " + this.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
-            }
-            if retT == "nil" {
-                this.thunks.append("  call void @u_" + cname + "(")
+            pureThunk = !this.opt.needsFuncScope(cname) && !this.opt.canFuncThrow(cname) && retT != "str"
+            if pureThunk {
+                this.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
+                for i in range(len(atypes)) {
+                    this.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
+                    this.thunks.append("  %av_" + str(i) + " = load " + this.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
+                }
+                if retT == "nil" {
+                    this.thunks.append("  call void @u_" + cname + "(")
+                } else {
+                    this.thunks.append("  %res = call " + this.llvmTy(retT) + " @u_" + cname + "(")
+                }
+                for i in range(len(atypes)) {
+                    if i > 0 { this.thunks.append(", ") }
+                    this.thunks.append(this.llvmTy(atypes[i]) + " %av_" + str(i))
+                }
+                this.thunks.append(")\n")
+                if retT != "nil" {
+                    rbit = "%res"
+                    if this.llvmTy(retT) == "double" {
+                        this.thunks.append("  %rb = bitcast double %res to i64\n")
+                        rbit = "%rb"
+                    } else if this.llvmTy(retT) == "ptr" {
+                        this.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
+                        rbit = "%rb"
+                    } else if this.llvmTy(retT) == "i1" {
+                        this.thunks.append("  %rb = zext i1 %res to i64\n")
+                        rbit = "%rb"
+                    }
+                    this.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
+                    this.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
+                }
+                this.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
+                this.thunks.append("  ret ptr null\n}\n\n")
             } else {
-                this.thunks.append("  %res = call " + this.llvmTy(retT) + " @u_" + cname + "(")
-            }
-            for i in range(len(atypes)) {
-                if i > 0 { this.thunks.append(", ") }
-                this.thunks.append(this.llvmTy(atypes[i]) + " %av_" + str(i))
-            }
-            this.thunks.append(")\n")
-            this.thunks.append("  call void @up_try_pop()\n")
-            if retT != "nil" {
-                rbit = "%res"
-                if this.llvmTy(retT) == "double" {
-                    this.thunks.append("  %rb = bitcast double %res to i64\n")
-                    rbit = "%rb"
-                } else if retT == "str" {
-                    this.thunks.append("  %rlen = call i64 @up_str_len(ptr %res)\n")
-                    this.thunks.append("  %rdup = call ptr @up_str_dup_c(ptr %res, i64 %rlen)\n")
-                    this.thunks.append("  %rb = ptrtoint ptr %rdup to i64\n")
-                    rbit = "%rb"
-                } else if this.llvmTy(retT) == "ptr" {
-                    this.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
-                    rbit = "%rb"
-                } else if this.llvmTy(retT) == "i1" {
-                    this.thunks.append("  %rb = zext i1 %res to i64\n")
-                    rbit = "%rb"
+                this.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
+                this.thunks.append("  %sc = call i32 @up_scope_enter()\n")
+                this.thunks.append("  %jb = call ptr @up_try_push()\n")
+                this.thunks.append("  %sj = call i32 @_setjmp(ptr %jb) returns_twice\n")
+                this.thunks.append("  %ok = icmp eq i32 %sj, 0\n")
+                this.thunks.append("  br i1 %ok, label %run, label %on_err\nrun:\n")
+                for i in range(len(atypes)) {
+                    this.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
+                    this.thunks.append("  %av_" + str(i) + " = load " + this.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
                 }
-                this.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
-                this.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
-                if retT == "str" {
-                    this.thunks.append("  %rkp = getelementptr %UpTaskBase, ptr %raw, i32 0, i32 5\n")
-                    this.thunks.append("  store i8 1, ptr %rkp\n")
+                if retT == "nil" {
+                    this.thunks.append("  call void @u_" + cname + "(")
+                } else {
+                    this.thunks.append("  %res = call " + this.llvmTy(retT) + " @u_" + cname + "(")
                 }
+                for i in range(len(atypes)) {
+                    if i > 0 { this.thunks.append(", ") }
+                    this.thunks.append(this.llvmTy(atypes[i]) + " %av_" + str(i))
+                }
+                this.thunks.append(")\n")
+                this.thunks.append("  call void @up_try_pop()\n")
+                if retT != "nil" {
+                    rbit = "%res"
+                    if this.llvmTy(retT) == "double" {
+                        this.thunks.append("  %rb = bitcast double %res to i64\n")
+                        rbit = "%rb"
+                    } else if retT == "str" {
+                        this.thunks.append("  %rlen = call i64 @up_str_len(ptr %res)\n")
+                        this.thunks.append("  %rdup = call ptr @up_str_dup_c(ptr %res, i64 %rlen)\n")
+                        this.thunks.append("  %rb = ptrtoint ptr %rdup to i64\n")
+                        rbit = "%rb"
+                    } else if this.llvmTy(retT) == "ptr" {
+                        this.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
+                        rbit = "%rb"
+                    } else if this.llvmTy(retT) == "i1" {
+                        this.thunks.append("  %rb = zext i1 %res to i64\n")
+                        rbit = "%rb"
+                    }
+                    this.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
+                    this.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
+                    if retT == "str" {
+                        this.thunks.append("  %rkp = getelementptr %UpTaskBase, ptr %raw, i32 0, i32 5\n")
+                        this.thunks.append("  store i8 1, ptr %rkp\n")
+                    }
+                }
+                this.thunks.append("  br label %fin\non_err:\n")
+                this.thunks.append("  %eh = call i64 @up_exc_take_error()\n")
+                this.thunks.append("  %emsg = call ptr @up_err_msg(i64 %eh)\n")
+                this.thunks.append("  %elen = call i64 @up_str_len(ptr %emsg)\n")
+                this.thunks.append("  %edup = call ptr @up_str_dup_c(ptr %emsg, i64 %elen)\n")
+                this.thunks.append("  call void @up_flow_set_err(ptr %raw, ptr %edup)\n")
+                this.thunks.append("  br label %fin\nfin:\n")
+                this.thunks.append("  call void @up_scope_exit(i32 %sc)\n")
+                this.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
+                this.thunks.append("  ret ptr null\n}\n\n")
             }
-            this.thunks.append("  br label %fin\non_err:\n")
-            this.thunks.append("  %eh = call i64 @up_exc_take_error()\n")
-            this.thunks.append("  %emsg = call ptr @up_err_msg(i64 %eh)\n")
-            this.thunks.append("  %elen = call i64 @up_str_len(ptr %emsg)\n")
-            this.thunks.append("  %edup = call ptr @up_str_dup_c(ptr %emsg, i64 %elen)\n")
-            this.thunks.append("  call void @up_flow_set_err(ptr %raw, ptr %edup)\n")
-            this.thunks.append("  br label %fin\nfin:\n")
-            this.thunks.append("  call void @up_scope_exit(i32 %sc)\n")
-            this.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
-            this.thunks.append("  ret ptr null\n}\n\n")
 
             szp = this.nextTmp()
             sz = this.nextTmp()
             box = this.nextTmp()
             this.emit(szp + " = getelementptr " + sty + ", ptr null, i32 1")
             this.emit(sz + " = ptrtoint ptr " + szp + " to i64")
-            this.emit(box + " = call ptr @calloc(i64 1, i64 " + sz + ")")
+            this.emit(box + " = call ptr @up_flow_box_alloc(i64 " + sz + ")")
             for i in range(len(avals)) {
                 fp = this.nextTmp()
                 this.emit(fp + " = getelementptr " + sty + ", ptr " + box + ", i32 0, i32 " + str(i + 1))

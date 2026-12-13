@@ -13,6 +13,7 @@ class Optimizer {
     clsNames: Map<str, int>
     strFieldNames: Map<str, int>
     methodNeedsScope: Map<str, int>
+    fnCanThrow: Map<str, int>
     curStrVars: Map<str, int>
     blockScopeCache: Map<int, int>
 
@@ -24,6 +25,7 @@ class Optimizer {
         this.clsNames = Map<str, int>()
         this.strFieldNames = Map<str, int>()
         this.methodNeedsScope = Map<str, int>()
+        this.fnCanThrow = Map<str, int>()
         this.curStrVars = Map<str, int>()
         this.blockScopeCache = Map<int, int>()
     }
@@ -446,6 +448,62 @@ class Optimizer {
                 this.directEscape[fn.s1] = 1
             }
         }
+        # Conservative throwability fixed-point for pure lightweight upflow thunks
+        tChanged = true
+        tIter = 0
+        while tChanged && tIter < 8 {
+            tChanged = false
+            tIter += 1
+            for i in range(len(this.p.funcs)) {
+                fid = this.p.funcs[i]
+                fn = this.p.nodes[fid]
+                prevT = 0
+                if this.fnCanThrow.has(fn.s1) { prevT = this.fnCanThrow[fn.s1] }
+                if prevT == 0 && fn.a >= 0 {
+                    if this.nodeMayThrow(fn.a) {
+                        this.fnCanThrow[fn.s1] = 1
+                        tChanged = true
+                    }
+                }
+            }
+        }
+    }
+
+    func nodeMayThrow(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.AssertStmt || n.kind == NodeKind.TryCatch || n.kind == NodeKind.UpFlow || n.kind == NodeKind.DownFlow || n.kind == NodeKind.DropStmt || n.kind == NodeKind.WithStmt || n.kind == NodeKind.MethodCall || n.kind == NodeKind.Index || n.kind == NodeKind.IndexAssign || n.kind == NodeKind.Field || n.kind == NodeKind.FieldAssign {
+            return true
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn == "range" || cn == "int" || cn == "float" || cn == "bool" || cn == "abs" || cn == "min" || cn == "max" {
+                for i in range(len(n.kids)) {
+                    if this.nodeMayThrow(n.kids[i]) { return true }
+                }
+                return false
+            }
+            if this.tc.fnRets.has(n.s1) && (!this.fnCanThrow.has(n.s1) || this.fnCanThrow[n.s1] == 0) {
+                for i in range(len(n.kids)) {
+                    if this.nodeMayThrow(n.kids[i]) { return true }
+                }
+                return false
+            }
+            return true
+        }
+        if n.a >= 0 && this.nodeMayThrow(n.a) { return true }
+        if n.b >= 0 && this.nodeMayThrow(n.b) { return true }
+        if n.c >= 0 && this.nodeMayThrow(n.c) { return true }
+        for i in range(len(n.kids)) {
+            if this.nodeMayThrow(n.kids[i]) { return true }
+        }
+        return false
+    }
+
+    func canFuncThrow(fname: str) -> bool {
+        if !this.tc.fnRets.has(fname) { return true }
+        if this.fnCanThrow.has(fname) { return this.fnCanThrow[fname] == 1 }
+        return false
     }
 
     func isDirectEscape(fname: str) -> bool {
