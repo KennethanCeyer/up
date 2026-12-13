@@ -234,10 +234,17 @@ func main() {
 		}
 	}
 
-	# 2. String-returning flow settled via .wait() frees unclaimed result string
+	# 2. String-returning flow settled via .wait() and .detach() frees unclaimed result string
 	for i in range(100) {
 		f = up workStr("step", i)
 		f.wait()
+	}
+	for i in range(100) {
+		f = up workStr("det", i)
+		while !f.is_done() {
+			pass
+		}
+		f.detach()
 	}
 
 	# 3. Dynamic string argument cloned across thread boundary survives caller overwrite

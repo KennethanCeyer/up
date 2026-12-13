@@ -1219,8 +1219,17 @@ comp_body:
   %cc = load i8, ptr %ccp
   %is_j1 = icmp eq i8 %cj, 1
   %is_c1 = icmp eq i8 %cc, 1
-  %can_reap = and i1 %is_j1, %is_c1
-  br i1 %can_reap, label %comp_reap, label %comp_keep
+  %can_reap1 = and i1 %is_j1, %is_c1
+  br i1 %can_reap1, label %comp_reap, label %comp_chk_det
+comp_chk_det:
+  %is_det5 = icmp eq i8 %cj, 5
+  br i1 %is_det5, label %comp_chk_ret, label %comp_keep
+comp_chk_ret:
+  %cd_cp = getelementptr %UpTaskBase, ptr %ctp, i32 0, i32 2
+  %cd_st = load atomic i8, ptr %cd_cp acquire, align 1
+  %cd_ret = and i8 %cd_st, 4
+  %is_ret = icmp ne i8 %cd_ret, 0
+  br i1 %is_ret, label %comp_reap, label %comp_keep
 comp_reap:
   %cemp = getelementptr %UpTaskBase, ptr %ctp, i32 0, i32 4
   %cem = load ptr, ptr %cemp
@@ -1761,18 +1770,59 @@ done:
 }
 
 ; === Task join & completion helpers ===
+define internal void @up_flow_free_payload(ptr %box) {
+entry:
+  %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
+  %rk = load i8, ptr %rkp
+  %is_str = icmp eq i8 %rk, 1
+  br i1 %is_str, label %free_str, label %chk_em
+free_str:
+  %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
+  %r64 = load i64, ptr %rp
+  %rawp = inttoptr i64 %r64 to ptr
+  %nz = icmp ne ptr %rawp, null
+  br i1 %nz, label %do_fstr, label %clr_str
+do_fstr:
+  call void @free(ptr %rawp)
+  br label %clr_str
+clr_str:
+  store i64 0, ptr %rp
+  store i8 0, ptr %rkp
+  br label %chk_em
+chk_em:
+  %emp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 4
+  %em = load ptr, ptr %emp
+  %hem = icmp ne ptr %em, null
+  br i1 %hem, label %do_fem, label %done
+do_fem:
+  call void @free(ptr %em)
+  store ptr null, ptr %emp
+  br label %done
+done:
+  ret void
+}
+
 define internal i1 @up_task_is_done(ptr %task_base) inlinehint {
 entry:
   %cp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 2
   %c = load atomic i8, ptr %cp acquire, align 1
-  %done = icmp ne i8 %c, 0
+  %b0 = and i8 %c, 1
+  %done = icmp ne i8 %b0, 0
   ret i1 %done
 }
 
 define internal void @up_task_mark_done(ptr %task_base) inlinehint {
 entry:
   %cp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 2
-  store atomic i8 1, ptr %cp release, align 1
+  %prev = atomicrmw or ptr %cp, i8 1 acq_rel, align 1
+  %det = and i8 %prev, 2
+  %was_det = icmp ne i8 %det, 0
+  br i1 %was_det, label %on_det, label %done
+on_det:
+  call void @up_flow_free_payload(ptr %task_base)
+  store atomic i8 7, ptr %cp release, align 1
+  br label %done
+done:
   ret void
 }
 
@@ -1915,13 +1965,28 @@ entry:
   %jp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 1
   %j = load i8, ptr %jp
   %is_th = icmp eq i8 %j, 0
-  br i1 %is_th, label %do_det, label %chk_aio
-do_det:
+  br i1 %is_th, label %do_det_th, label %chk_pool
+do_det_th:
   %tid_p = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 0
   %tid = load i64, ptr %tid_p
   %rc = call i32 @pthread_detach(i64 %tid)
+  br label %do_atomic_det
+chk_pool:
+  %is_pool = icmp eq i8 %j, 6
+  br i1 %is_pool, label %do_atomic_det, label %chk_aio
+do_atomic_det:
   store i8 5, ptr %jp
-  ret void
+  %cons_p = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 6
+  store i8 1, ptr %cons_p
+  %cp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 2
+  %prev = atomicrmw or ptr %cp, i8 2 acq_rel, align 1
+  %b0 = and i8 %prev, 1
+  %was_done = icmp ne i8 %b0, 0
+  br i1 %was_done, label %caller_reap, label %done
+caller_reap:
+  call void @up_flow_free_payload(ptr %task_base)
+  store i8 1, ptr %jp
+  br label %done
 chk_aio:
   %is_w = icmp eq i8 %j, 3
   %is_r = icmp eq i8 %j, 4
@@ -1929,7 +1994,10 @@ chk_aio:
   br i1 %is_aio, label %do_aio, label %done
 do_aio:
   call void @up_asyncio_complete(ptr %task_base)
+  call void @up_flow_free_payload(ptr %task_base)
   store i8 1, ptr %jp
+  %cons_a = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 6
+  store i8 1, ptr %cons_a
   br label %done
 done:
   ret void
@@ -2822,7 +2890,16 @@ tbody:
   %j_p = getelementptr %UpTaskBase, ptr %tp, i32 0, i32 1
   %j = load i8, ptr %j_p
   %is_det = icmp eq i8 %j, 5
-  br i1 %is_det, label %tlatch, label %chk_tj
+  br i1 %is_det, label %det_wait, label %chk_tj
+det_wait:
+  %dcp = getelementptr %UpTaskBase, ptr %tp, i32 0, i32 2
+  %dst = load atomic i8, ptr %dcp acquire, align 1
+  %dret = and i8 %dst, 4
+  %is_dret = icmp ne i8 %dret, 0
+  br i1 %is_dret, label %tfree_box, label %det_spin
+det_spin:
+  call i32 @sched_yield()
+  br label %det_wait
 chk_tj:
   %need_j0 = icmp eq i8 %j, 0
   %need_j3 = icmp eq i8 %j, 3

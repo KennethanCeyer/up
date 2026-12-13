@@ -7,13 +7,12 @@ import (
 	"github.com/KennethanCeyer/up/src/token"
 )
 
-// checkBorrows enforces static Span/StrSpan borrow safety in the Go type checker
-// with parity to the self-hosted borrow checker (E_BORROW_MUT and E_BORROW_ESCAPE).
+// checkBorrows enforces static Span/StrSpan borrow safety, freeze immutability,
+// drop safety, and linear upflow tracking in the Go type checker with parity to
+// the self-hosted borrow checker.
 func (c *Checker) checkBorrows() {
-	// 1. Collect inter-procedural parameter mutation summary (which params each func mutates).
 	mutParams := c.computeMutatingParams()
 
-	// 2. Check every concrete function and method body.
 	for _, cf := range c.res.FuncOrder {
 		if cf != nil && cf.Decl != nil && cf.Decl.Body != nil {
 			c.checkFuncBorrows(cf, mutParams)
@@ -59,7 +58,6 @@ func (c *Checker) computeMutatingParams() map[string]map[int]bool {
 			res[cf.SourceName] = m
 		}
 	}
-	// Fixed-point propagation across call chains
 	for changed := true; changed; {
 		changed = false
 		for _, cf := range allFuncs {
@@ -136,7 +134,7 @@ func collectDirectParamMuts(blk *ast.BlockStmt, paramIdx map[string]int, out map
 							out[pi] = true
 						}
 					}
-				} else if id, ok := call.Callee.(*ast.IdentExpr); ok && (id.Name == "clear" || id.Name == "copy") && len(call.Args) >= 1 {
+				} else if id, ok := call.Callee.(*ast.IdentExpr); ok && (id.Name == "clear" || id.Name == "copy" || id.Name == "take") && len(call.Args) >= 1 {
 					if root := exprRootIdent(call.Args[0]); root != "" {
 						if pi, ok := paramIdx[root]; ok {
 							out[pi] = true
@@ -203,20 +201,107 @@ func propagateParamMuts(blk *ast.BlockStmt, paramIdx map[string]int, allMuts map
 type activeBorrow struct {
 	viewVar  string
 	ownerKey string
+	ownerDep int
 	pos      token.Pos
 }
 
-func (c *Checker) checkFuncBorrows(cf *CheckedFunc, mutParams map[string]map[int]bool) {
-	params := make(map[string]bool)
-	for _, p := range cf.Params {
-		params[p.Name] = true
+type borrowState struct {
+	depth        int
+	params       map[string]bool
+	varDepth     map[string]int
+	borrows      map[string]activeBorrow
+	aliases      map[string]string
+	frozenRoots  map[string]bool
+	droppedRoots map[string]bool
+	flowConsumed map[string]bool
+	loopStmts    []ast.Stmt
+	remExprs     []ast.Expr
+}
+
+func cloneBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = v
 	}
-	locals := make(map[string]bool)
-	borrows := make(map[string]activeBorrow) // viewVar -> activeBorrow
-	aliases := make(map[string]string)       // local alias -> root ownerKey
-	frozenRoots := make(map[string]bool)     // root ownerKey frozen via freeze(...)
-	flowConsumed := make(map[string]bool)    // linear upflow consumption/move tracking
-	c.checkBlockBorrows(cf.Decl.Body, params, locals, borrows, aliases, frozenRoots, flowConsumed, mutParams)
+	return out
+}
+
+func cloneStrMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneBorrowMap(m map[string]activeBorrow) map[string]activeBorrow {
+	out := make(map[string]activeBorrow, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneIntMap(m map[string]int) map[string]int {
+	out := make(map[string]int, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *borrowState) clone() *borrowState {
+	return &borrowState{
+		depth:        s.depth,
+		params:       s.params,
+		varDepth:     cloneIntMap(s.varDepth),
+		borrows:      cloneBorrowMap(s.borrows),
+		aliases:      cloneStrMap(s.aliases),
+		frozenRoots:  cloneBoolMap(s.frozenRoots),
+		droppedRoots: cloneBoolMap(s.droppedRoots),
+		flowConsumed: cloneBoolMap(s.flowConsumed),
+		loopStmts:    append([]ast.Stmt(nil), s.loopStmts...),
+		remExprs:     append([]ast.Expr(nil), s.remExprs...),
+	}
+}
+
+func borrowBlockAlwaysExits(blk *ast.BlockStmt) bool {
+	if blk == nil {
+		return false
+	}
+	for _, st := range blk.Stmts {
+		switch s := st.(type) {
+		case *ast.ReturnStmt, *ast.ThrowStmt:
+			return true
+		case *ast.BlockStmt:
+			if borrowBlockAlwaysExits(s) {
+				return true
+			}
+		case *ast.IfStmt:
+			if eb, ok := s.Else.(*ast.BlockStmt); ok && borrowBlockAlwaysExits(s.Then) && borrowBlockAlwaysExits(eb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Checker) checkFuncBorrows(cf *CheckedFunc, mutParams map[string]map[int]bool) {
+	st := &borrowState{
+		depth:        1,
+		params:       make(map[string]bool),
+		varDepth:     make(map[string]int),
+		borrows:      make(map[string]activeBorrow),
+		aliases:      make(map[string]string),
+		frozenRoots:  make(map[string]bool),
+		droppedRoots: make(map[string]bool),
+		flowConsumed: make(map[string]bool),
+	}
+	for _, p := range cf.Params {
+		st.params[p.Name] = true
+		st.varDepth[p.Name] = 0
+	}
+	c.checkBlockBorrows(cf.Decl.Body, st, mutParams)
 }
 
 func baseRootName(ownerKey string) string {
@@ -241,6 +326,12 @@ func ownerKeyOf(e ast.Expr, aliases map[string]string) string {
 			return base + "." + x.Field
 		}
 		return ""
+	case *ast.IndexExpr:
+		base := ownerKeyOf(x.Object, aliases)
+		if base != "" {
+			return base + ".*"
+		}
+		return ""
 	default:
 		return ""
 	}
@@ -263,7 +354,6 @@ func viewOwnerOfExpr(e ast.Expr, borrows map[string]activeBorrow, aliases map[st
 			if oc := ownerKeyOf(fa.Object, aliases); oc != "" {
 				return oc
 			}
-			// Direct call chain: `first(xs).readN(0, 1)` -> trace heap/container argument provenance
 			if innerCall, ok := fa.Object.(*ast.CallExpr); ok {
 				for _, arg := range innerCall.Args {
 					if ao := ownerKeyOf(arg, aliases); ao != "" {
@@ -276,7 +366,7 @@ func viewOwnerOfExpr(e ast.Expr, borrows map[string]activeBorrow, aliases map[st
 					}
 				}
 			}
-			return ""
+			return "__TEMP__"
 		}
 	}
 	return ""
@@ -360,25 +450,56 @@ func exprUsesIdent(e ast.Expr, name string) bool {
 	return false
 }
 
+func ownerMatchesBorrow(borrowOwner, mutOwner string) bool {
+	if borrowOwner == "" || borrowOwner == "__TEMP__" || mutOwner == "" {
+		return false
+	}
+	if borrowOwner == mutOwner {
+		return true
+	}
+	if len(borrowOwner) > len(mutOwner) && borrowOwner[:len(mutOwner)] == mutOwner && borrowOwner[len(mutOwner)] == '.' {
+		return true
+	}
+	if baseRootName(borrowOwner) == mutOwner {
+		return true
+	}
+	return false
+}
+
 func (c *Checker) checkBlockBorrows(
 	blk *ast.BlockStmt,
-	params map[string]bool,
-	locals map[string]bool,
-	borrows map[string]activeBorrow,
-	aliases map[string]string,
-	frozenRoots map[string]bool,
-	flowConsumed map[string]bool,
+	st *borrowState,
 	mutParams map[string]map[int]bool,
 ) {
 	if blk == nil {
 		return
 	}
 	stmts := blk.Stmts
+
+	isViewUsedLater := func(vname string, curIdx int) bool {
+		for _, re := range st.remExprs {
+			if exprUsesIdent(re, vname) {
+				return true
+			}
+		}
+		for j := curIdx + 1; j < len(stmts); j++ {
+			if stmtUsesIdent(stmts[j], vname) {
+				return true
+			}
+		}
+		for _, ls := range st.loopStmts {
+			if stmtUsesIdent(ls, vname) {
+				return true
+			}
+		}
+		return false
+	}
+
 	checkFrozen := func(ownerKey string, mutPos token.Pos) {
 		if ownerKey == "" {
 			return
 		}
-		if frozenRoots[ownerKey] || frozenRoots[baseRootName(ownerKey)] {
+		if st.frozenRoots[ownerKey] || st.frozenRoots[baseRootName(ownerKey)] {
 			c.errorDiag(
 				"E_FROZEN_MUT",
 				mutPos,
@@ -389,25 +510,17 @@ func (c *Checker) checkBlockBorrows(
 			)
 		}
 	}
-	var scanExprEffects func(e ast.Expr, pos token.Pos, curIdx int)
+
 	checkMut := func(ownerKey string, mutPos token.Pos, curIdx int) {
 		if ownerKey == "" {
 			return
 		}
 		checkFrozen(ownerKey, mutPos)
-		for vname, b := range borrows {
-			if b.ownerKey != ownerKey && baseRootName(b.ownerKey) != ownerKey {
+		for vname, b := range st.borrows {
+			if !ownerMatchesBorrow(b.ownerKey, ownerKey) {
 				continue
 			}
-			// Check if vname is used in any subsequent statement in this block
-			usedLater := false
-			for j := curIdx + 1; j < len(stmts); j++ {
-				if stmtUsesIdent(stmts[j], vname) {
-					usedLater = true
-					break
-				}
-			}
-			if usedLater {
+			if isViewUsedLater(vname, curIdx) {
 				c.errorDiag(
 					"E_BORROW_MUT",
 					mutPos,
@@ -419,147 +532,281 @@ func (c *Checker) checkBlockBorrows(
 			}
 		}
 	}
-	scanExprEffects = func(e ast.Expr, pos token.Pos, curIdx int) {
+
+	checkCallMutViewConflict := func(mutPath string, args []ast.Expr, skipIdx int, callPos token.Pos) {
+		if mutPath == "" {
+			return
+		}
+		for j, arg := range args {
+			if j == skipIdx {
+				continue
+			}
+			for vname, b := range st.borrows {
+				if ownerMatchesBorrow(b.ownerKey, mutPath) && exprUsesIdent(arg, vname) {
+					c.errorDiag(
+						"E_BORROW_MUT",
+						callPos,
+						fmt.Sprintf("cannot pass mutated `%s` together with active borrowed view `%s`", mutPath, vname),
+						fmt.Sprintf("finish reading `%s` or copy it before mutating `%s`", vname, mutPath),
+						b.pos,
+						fmt.Sprintf("view `%s` borrows `%s` here", vname, mutPath),
+					)
+				}
+			}
+		}
+	}
+
+	var scanExprEffects func(e ast.Expr, pos token.Pos, curIdx int, allowDropped bool)
+	scanExprEffects = func(e ast.Expr, pos token.Pos, curIdx int, allowDropped bool) {
 		if e == nil {
 			return
 		}
 		switch x := e.(type) {
-		case *ast.FreezeExpr:
-			if ok := ownerKeyOf(x.Expr, aliases); ok != "" {
-				frozenRoots[ok] = true
-				frozenRoots[baseRootName(ok)] = true
+		case *ast.IdentExpr:
+			if !allowDropped {
+				root := ownerKeyOf(x, st.aliases)
+				if st.droppedRoots[root] || st.droppedRoots[baseRootName(root)] {
+					c.errorDiag(
+						"E_USE_AFTER_DROP",
+						x.Pos,
+						fmt.Sprintf("use of `%s` after drop()", x.Name),
+						"prefer `{ ... }` block scopes over manual drop()",
+						token.Pos{},
+						"",
+					)
+				}
 			}
-			scanExprEffects(x.Expr, pos, curIdx)
+		case *ast.FreezeExpr:
+			if ok := ownerKeyOf(x.Expr, st.aliases); ok != "" {
+				st.frozenRoots[ok] = true
+				st.frozenRoots[baseRootName(ok)] = true
+			}
+			scanExprEffects(x.Expr, pos, curIdx, false)
+		case *ast.ListLit:
+			for _, el := range x.Elements {
+				scanExprEffects(el, pos, curIdx, false)
+				if viewOwnerOfExpr(el, st.borrows, st.aliases) != "" {
+					c.errorDiag("E_BORROW_ESCAPE", el.NodePos(), "cannot store borrowed view in list literal", "copy it with `.toStr()` or `.toList()` first", token.Pos{}, "")
+				}
+			}
 		case *ast.DownExpr:
 			if id, ok := x.Target.(*ast.IdentExpr); ok {
 				if t := c.res.ExprTypes[x.Target]; t != nil && t.Kind == KindFlow {
-					if flowConsumed[id.Name] {
+					if st.flowConsumed[id.Name] {
 						c.errorDiag("E_FLOW_CONSUMED", x.Pos, fmt.Sprintf("upflow `%s` was already consumed or moved", id.Name), "each upflow can only be settled once", token.Pos{}, "")
 					}
-					flowConsumed[id.Name] = true
+					st.flowConsumed[id.Name] = true
 				}
 			}
-			scanExprEffects(x.Target, pos, curIdx)
+			scanExprEffects(x.Target, pos, curIdx, false)
 		case *ast.CallExpr:
 			if id, ok := x.Callee.(*ast.IdentExpr); ok {
+				if id.Name == "isAlive" || id.Name == "is_alive" {
+					for _, a := range x.Args {
+						scanExprEffects(a, pos, curIdx, true)
+					}
+					return
+				}
+				if id.Name == "drop" && len(x.Args) == 1 {
+					scanExprEffects(x.Args[0], pos, curIdx, true)
+					root := ownerKeyOf(x.Args[0], st.aliases)
+					if root != "" {
+						if st.droppedRoots[root] || st.droppedRoots[baseRootName(root)] {
+							c.errorDiag("E_DOUBLE_DROP", x.Pos, fmt.Sprintf("`%s` was already dropped", root), "remove the duplicate drop() call", token.Pos{}, "")
+						}
+						st.droppedRoots[root] = true
+						st.droppedRoots[baseRootName(root)] = true
+						checkMut(root, x.Pos, curIdx)
+					}
+					return
+				}
 				if id.Name == "take" && len(x.Args) == 1 {
-					if ok := ownerKeyOf(x.Args[0], aliases); ok != "" {
+					scanExprEffects(x.Args[0], pos, curIdx, false)
+					if ok := ownerKeyOf(x.Args[0], st.aliases); ok != "" {
 						checkMut(ok, x.Pos, curIdx)
 					}
-				} else if (id.Name == "drop" || id.Name == "clear" || id.Name == "copy") && len(x.Args) >= 1 {
-					checkMut(ownerKeyOf(x.Args[0], aliases), x.Pos, curIdx)
-				} else if cm, ok := mutParams[id.Name]; ok {
-					for ai, arg := range x.Args {
-						if cm[ai] {
-							checkMut(ownerKeyOf(arg, aliases), arg.NodePos(), curIdx)
+					return
+				}
+				if (id.Name == "clear" || id.Name == "copy") && len(x.Args) >= 1 {
+					for _, a := range x.Args {
+						scanExprEffects(a, pos, curIdx, false)
+					}
+					if ok := ownerKeyOf(x.Args[0], st.aliases); ok != "" {
+						checkMut(ok, x.Pos, curIdx)
+						checkCallMutViewConflict(ok, x.Args, 0, x.Pos)
+					}
+					return
+				}
+				if (id.Name == "listFill" || id.Name == "list_fill") && len(x.Args) >= 2 {
+					for _, a := range x.Args {
+						scanExprEffects(a, pos, curIdx, false)
+					}
+					if viewOwnerOfExpr(x.Args[1], st.borrows, st.aliases) != "" {
+						c.errorDiag("E_BORROW_ESCAPE", x.Args[1].NodePos(), "cannot store borrowed view in listFill()", "copy it with `.toStr()` or `.toList()` first", token.Pos{}, "")
+					}
+					return
+				}
+				isCtor := c.res.Classes[id.Name] != nil
+				cm := mutParams[id.Name]
+				for ai, arg := range x.Args {
+					remBase := len(st.remExprs)
+					for j := ai + 1; j < len(x.Args); j++ {
+						st.remExprs = append(st.remExprs, x.Args[j])
+					}
+					scanExprEffects(arg, pos, curIdx, false)
+					st.remExprs = st.remExprs[:remBase]
+					if isCtor && viewOwnerOfExpr(arg, st.borrows, st.aliases) != "" {
+						c.errorDiag("E_BORROW_ESCAPE", arg.NodePos(), fmt.Sprintf("cannot pass borrowed view into class constructor `%s`", id.Name), "copy it with `.toStr()` or `.toList()` first", token.Pos{}, "")
+					}
+					if cm != nil && cm[ai] {
+						ap := ownerKeyOf(arg, st.aliases)
+						checkMut(ap, arg.NodePos(), curIdx)
+						checkCallMutViewConflict(ap, x.Args, ai, x.Pos)
+					}
+				}
+				return
+			}
+			if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
+				if fa.Field == "down" || fa.Field == "wait" || fa.Field == "detach" {
+					if fid, ok := fa.Object.(*ast.IdentExpr); ok {
+						if ft := c.res.ExprTypes[fa.Object]; ft != nil && ft.Kind == KindFlow {
+							if st.flowConsumed[fid.Name] {
+								c.errorDiag("E_FLOW_CONSUMED", x.Pos, fmt.Sprintf("upflow `%s` was already consumed or moved", fid.Name), "each upflow can only be settled once", token.Pos{}, "")
+							}
+							st.flowConsumed[fid.Name] = true
 						}
 					}
 				}
-			} else if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
-				if (fa.Field == "down" || fa.Field == "wait" || fa.Field == "detach") {
-					if fid, ok := fa.Object.(*ast.IdentExpr); ok {
-						if ft := c.res.ExprTypes[fa.Object]; ft != nil && ft.Kind == KindFlow {
-							if flowConsumed[fid.Name] {
-								c.errorDiag("E_FLOW_CONSUMED", x.Pos, fmt.Sprintf("upflow `%s` was already consumed or moved", fid.Name), "each upflow can only be settled once", token.Pos{}, "")
-							}
-							flowConsumed[fid.Name] = true
-						}
+				remRecvBase := len(st.remExprs)
+				st.remExprs = append(st.remExprs, x.Args...)
+				scanExprEffects(fa.Object, pos, curIdx, false)
+				st.remExprs = st.remExprs[:remRecvBase]
+				for ai, a := range x.Args {
+					remArgBase := len(st.remExprs)
+					for j := ai + 1; j < len(x.Args); j++ {
+						st.remExprs = append(st.remExprs, x.Args[j])
+					}
+					scanExprEffects(a, pos, curIdx, false)
+					st.remExprs = st.remExprs[:remArgBase]
+					if fa.Field == "push" && viewOwnerOfExpr(a, st.borrows, st.aliases) != "" {
+						c.errorDiag("E_BORROW_ESCAPE", a.NodePos(), "cannot push borrowed view into list", "copy it with `.toStr()` or `.toList()` first", token.Pos{}, "")
 					}
 				}
 				if isMutatingMethodName(fa.Field) {
-					checkMut(ownerKeyOf(fa.Object, aliases), x.Pos, curIdx)
+					rp := ownerKeyOf(fa.Object, st.aliases)
+					checkMut(rp, x.Pos, curIdx)
+					checkCallMutViewConflict(rp, x.Args, -1, x.Pos)
 				}
-				scanExprEffects(fa.Object, pos, curIdx)
+				return
 			}
 			for _, a := range x.Args {
-				scanExprEffects(a, pos, curIdx)
+				scanExprEffects(a, pos, curIdx, false)
 			}
 		case *ast.BinaryExpr:
-			scanExprEffects(x.Left, pos, curIdx)
-			scanExprEffects(x.Right, pos, curIdx)
+			st.remExprs = append(st.remExprs, x.Right)
+			scanExprEffects(x.Left, pos, curIdx, false)
+			st.remExprs = st.remExprs[:len(st.remExprs)-1]
+			scanExprEffects(x.Right, pos, curIdx, false)
 		case *ast.UnaryExpr:
-			scanExprEffects(x.Operand, pos, curIdx)
+			scanExprEffects(x.Operand, pos, curIdx, false)
 		case *ast.FieldAccessExpr:
-			scanExprEffects(x.Object, pos, curIdx)
+			scanExprEffects(x.Object, pos, curIdx, false)
 		case *ast.IndexExpr:
-			scanExprEffects(x.Object, pos, curIdx)
-			scanExprEffects(x.Index, pos, curIdx)
+			scanExprEffects(x.Object, pos, curIdx, false)
+			scanExprEffects(x.Index, pos, curIdx, false)
 		}
 	}
 
-	for i, st := range stmts {
-		switch s := st.(type) {
+	resolveOwnerDepth := func(owner string) int {
+		if owner == "" || owner == "__TEMP__" {
+			return st.depth
+		}
+		b := baseRootName(owner)
+		if d, ok := st.varDepth[b]; ok {
+			return d
+		}
+		return st.depth
+	}
+
+	for i, s0 := range stmts {
+		switch s := s0.(type) {
 		case *ast.VarDeclStmt:
-			scanExprEffects(s.Value, s.Pos, i)
+			scanExprEffects(s.Value, s.Pos, i, false)
 			if vt := c.res.ExprTypes[s.Value]; vt != nil && vt.Kind == KindFlow {
 				if rid, ok := s.Value.(*ast.IdentExpr); ok {
-					if flowConsumed[rid.Name] {
+					if st.flowConsumed[rid.Name] {
 						c.errorDiag("E_FLOW_CONSUMED", s.Pos, fmt.Sprintf("upflow `%s` was already consumed or moved", rid.Name), "each upflow can only be moved or settled once", token.Pos{}, "")
 					}
-					flowConsumed[rid.Name] = true
+					st.flowConsumed[rid.Name] = true
 				}
-				flowConsumed[s.Name] = false
+				st.flowConsumed[s.Name] = false
 			}
-			locals[s.Name] = true
-			if owner := viewOwnerOfExpr(s.Value, borrows, aliases); owner != "" {
-				borrows[s.Name] = activeBorrow{viewVar: s.Name, ownerKey: owner, pos: s.Pos}
-			} else if ok := ownerKeyOf(s.Value, aliases); ok != "" {
-				// Track local alias to field or container (e.g. a = h.items)
+			st.varDepth[s.Name] = st.depth
+			if owner := viewOwnerOfExpr(s.Value, st.borrows, st.aliases); owner != "" {
+				od := resolveOwnerDepth(owner)
+				st.borrows[s.Name] = activeBorrow{viewVar: s.Name, ownerKey: owner, ownerDep: od, pos: s.Pos}
+			} else if ok := ownerKeyOf(s.Value, st.aliases); ok != "" {
 				if _, isField := s.Value.(*ast.FieldAccessExpr); isField {
-					aliases[s.Name] = ok
+					st.aliases[s.Name] = ok
 				} else if _, isId := s.Value.(*ast.IdentExpr); isId {
-					aliases[s.Name] = ok
+					st.aliases[s.Name] = ok
 				}
 			}
 		case *ast.AssignStmt:
-			scanExprEffects(s.Value, s.Pos, i)
+			scanExprEffects(s.Value, s.Pos, i, false)
 			if id, ok := s.Target.(*ast.IdentExpr); ok {
 				if vt := c.res.ExprTypes[s.Value]; vt != nil && vt.Kind == KindFlow {
 					if rid, ok := s.Value.(*ast.IdentExpr); ok {
-						if flowConsumed[rid.Name] {
+						if st.flowConsumed[rid.Name] {
 							c.errorDiag("E_FLOW_CONSUMED", s.Pos, fmt.Sprintf("upflow `%s` was already consumed or moved", rid.Name), "each upflow can only be moved or settled once", token.Pos{}, "")
 						}
-						flowConsumed[rid.Name] = true
+						st.flowConsumed[rid.Name] = true
 					}
-					flowConsumed[id.Name] = false
+					st.flowConsumed[id.Name] = false
 				}
-				if !locals[id.Name] && !params[id.Name] {
-					locals[id.Name] = true
+				vdep, existed := st.varDepth[id.Name]
+				if !existed {
+					vdep = st.depth
+					st.varDepth[id.Name] = vdep
 				}
-				if owner := viewOwnerOfExpr(s.Value, borrows, aliases); owner != "" {
-					borrows[id.Name] = activeBorrow{viewVar: id.Name, ownerKey: owner, pos: s.Pos}
+				if owner := viewOwnerOfExpr(s.Value, st.borrows, st.aliases); owner != "" {
+					od := resolveOwnerDepth(owner)
+					if od > vdep {
+						c.errorDiag("E_BORROW_ESCAPE", s.Pos, fmt.Sprintf("borrowed view `%s` cannot outlive its owner `%s`", id.Name, owner), "copy it with `.toStr()` or `.toList()` before assigning to outer scope", token.Pos{}, "")
+					}
+					st.borrows[id.Name] = activeBorrow{viewVar: id.Name, ownerKey: owner, ownerDep: od, pos: s.Pos}
 				} else {
-					delete(borrows, id.Name)
+					delete(st.borrows, id.Name)
 					if s.Op == token.ASSIGN {
-						if ok2 := ownerKeyOf(s.Value, aliases); ok2 != "" {
+						if ok2 := ownerKeyOf(s.Value, st.aliases); ok2 != "" {
 							if _, isField := s.Value.(*ast.FieldAccessExpr); isField {
-								aliases[id.Name] = ok2
+								st.aliases[id.Name] = ok2
 							} else if _, isId := s.Value.(*ast.IdentExpr); isId {
-								aliases[id.Name] = ok2
+								st.aliases[id.Name] = ok2
 							}
 						}
 					}
-					checkMut(ownerKeyOf(s.Target, aliases), s.Pos, i)
+					checkMut(ownerKeyOf(s.Target, st.aliases), s.Pos, i)
 				}
 			} else if idx, ok := s.Target.(*ast.IndexExpr); ok {
-				checkMut(ownerKeyOf(idx.Object, aliases), s.Pos, i)
+				if viewOwnerOfExpr(s.Value, st.borrows, st.aliases) != "" {
+					c.errorDiag("E_BORROW_ESCAPE", s.Value.NodePos(), "cannot store borrowed view into container element", "copy it with `.toStr()` or `.toList()` first", token.Pos{}, "")
+				}
+				checkMut(ownerKeyOf(idx.Object, st.aliases), s.Pos, i)
 			} else if fa, ok := s.Target.(*ast.FieldAccessExpr); ok {
-				checkMut(ownerKeyOf(fa, aliases), s.Pos, i)
+				if viewOwnerOfExpr(s.Value, st.borrows, st.aliases) != "" {
+					c.errorDiag("E_BORROW_ESCAPE", s.Value.NodePos(), fmt.Sprintf("cannot store borrowed view into class field `.%s`", fa.Field), "copy it with `.toStr()` or `.toList()` first", token.Pos{}, "")
+				}
+				checkMut(ownerKeyOf(fa, st.aliases), s.Pos, i)
 			}
 		case *ast.ExprStmt:
-			scanExprEffects(s.Expr, s.Pos, i)
+			scanExprEffects(s.Expr, s.Pos, i, false)
 		case *ast.ReturnStmt:
-			scanExprEffects(s.Value, s.Pos, i)
+			scanExprEffects(s.Value, s.Pos, i, false)
 			if s.Value != nil {
-				if owner := viewOwnerOfExpr(s.Value, borrows, aliases); owner != "" {
-					root := owner
-					for k := 0; k < len(root); k++ {
-						if root[k] == '.' {
-							root = root[:k]
-							break
-						}
-					}
-					if locals[root] && !params[root] {
+				if owner := viewOwnerOfExpr(s.Value, st.borrows, st.aliases); owner != "" {
+					root := baseRootName(owner)
+					if owner == "__TEMP__" || !st.params[root] {
 						rpos := s.Value.NodePos()
 						if rpos.Line == 0 {
 							rpos = s.Pos
@@ -568,7 +815,7 @@ func (c *Checker) checkBlockBorrows(
 							"E_BORROW_ESCAPE",
 							rpos,
 							fmt.Sprintf("cannot return borrowed view referencing local `%s`", root),
-							"return an owned copy (e.g. `.toStr()`) or pass the buffer in as a parameter",
+							"return an owned copy (e.g. `.toStr()` or `.toList()`) or pass the buffer in as a parameter",
 							token.Pos{},
 							"",
 						)
@@ -576,18 +823,84 @@ func (c *Checker) checkBlockBorrows(
 				}
 			}
 		case *ast.BlockStmt:
-			c.checkBlockBorrows(s, params, locals, borrows, aliases, frozenRoots, flowConsumed, mutParams)
+			inner := st.clone()
+			inner.depth = st.depth + 1
+			c.checkBlockBorrows(s, inner, mutParams)
+			for k, v := range st.flowConsumed {
+				if !v && inner.flowConsumed[k] {
+					st.flowConsumed[k] = true
+				}
+			}
+			for k, v := range inner.frozenRoots {
+				if v {
+					st.frozenRoots[k] = true
+				}
+			}
+			for k, v := range inner.droppedRoots {
+				if v {
+					st.droppedRoots[k] = true
+				}
+			}
 		case *ast.IfStmt:
-			c.checkBlockBorrows(s.Then, params, locals, borrows, aliases, frozenRoots, flowConsumed, mutParams)
+			scanExprEffects(s.Cond, s.Pos, i, false)
+			thenSt := st.clone()
+			thenSt.depth = st.depth + 1
+			c.checkBlockBorrows(s.Then, thenSt, mutParams)
+			thenExits := borrowBlockAlwaysExits(s.Then)
+
+			elseSt := st.clone()
+			elseSt.depth = st.depth + 1
+			elseExits := false
 			if eb, ok := s.Else.(*ast.BlockStmt); ok {
-				c.checkBlockBorrows(eb, params, locals, borrows, aliases, frozenRoots, flowConsumed, mutParams)
+				c.checkBlockBorrows(eb, elseSt, mutParams)
+				elseExits = borrowBlockAlwaysExits(eb)
+			} else if ei, ok := s.Else.(*ast.IfStmt); ok {
+				c.checkBlockBorrows(&ast.BlockStmt{Stmts: []ast.Stmt{ei}}, elseSt, mutParams)
+			}
+
+			for k, pre := range st.flowConsumed {
+				if pre {
+					continue
+				}
+				tc := thenSt.flowConsumed[k]
+				ec := elseSt.flowConsumed[k]
+				if thenExits && !elseExits {
+					st.flowConsumed[k] = ec
+				} else if elseExits && !thenExits {
+					st.flowConsumed[k] = tc
+				} else if tc && ec {
+					st.flowConsumed[k] = true
+				} else if tc != ec {
+					c.errorDiag("E_FLOW_UNHANDLED", s.Pos, fmt.Sprintf("upflow `%s` must be settled on all branches of if/else", k), "settle the upflow on both branches or after the if/else", token.Pos{}, "")
+					st.flowConsumed[k] = true
+				}
+			}
+			for k, v := range thenSt.aliases {
+				if !thenExits {
+					st.aliases[k] = v
+				}
+			}
+			for k, v := range elseSt.aliases {
+				if !elseExits {
+					st.aliases[k] = v
+				}
 			}
 		case *ast.WhileStmt:
-			c.checkBlockBorrows(s.Body, params, locals, borrows, aliases, frozenRoots, flowConsumed, mutParams)
+			scanExprEffects(s.Cond, s.Pos, i, false)
+			loopSt := st.clone()
+			loopSt.depth = st.depth + 1
+			loopSt.loopStmts = append(loopSt.loopStmts, s)
+			c.checkBlockBorrows(s.Body, loopSt, mutParams)
 		case *ast.ForRangeStmt:
-			c.checkBlockBorrows(s.Body, params, locals, borrows, aliases, frozenRoots, flowConsumed, mutParams)
+			loopSt := st.clone()
+			loopSt.depth = st.depth + 1
+			loopSt.loopStmts = append(loopSt.loopStmts, s)
+			c.checkBlockBorrows(s.Body, loopSt, mutParams)
 		case *ast.ForEachStmt:
-			c.checkBlockBorrows(s.Body, params, locals, borrows, aliases, frozenRoots, flowConsumed, mutParams)
+			loopSt := st.clone()
+			loopSt.depth = st.depth + 1
+			loopSt.loopStmts = append(loopSt.loopStmts, s)
+			c.checkBlockBorrows(s.Body, loopSt, mutParams)
 		}
 	}
 }

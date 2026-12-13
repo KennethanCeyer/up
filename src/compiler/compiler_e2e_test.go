@@ -189,12 +189,13 @@ func main() {
 
 func TestRuntimeSafetyVerification(t *testing.T) {
 	cases := []struct {
-		name       string
-		src        string
-		wantStderr string
+		name           string
+		src            string
+		wantCompileErr string
+		wantStderr     string
 	}{
 		{
-			name: "use-after-free via alias after drop",
+			name: "use-after-free via alias after drop rejected at compile time",
 			src: `
 class User {
 	name: str
@@ -207,10 +208,27 @@ func main() {
 	print(b.name)
 }
 `,
+			wantCompileErr: "E_USE_AFTER_DROP",
+		},
+		{
+			name: "use-after-free via helper drop traps at runtime",
+			src: `
+class User {
+	name: str
+	func init(name: str) { this.name = name }
+}
+func release(u: User) { drop(u) }
+func main() {
+	a = User("kim")
+	b = a
+	release(a)
+	print(b.name)
+}
+`,
 			wantStderr: "use-after-free detected",
 		},
 		{
-			name: "double-free via drop",
+			name: "double-free via drop rejected at compile time",
 			src: `
 class User {
 	name: str
@@ -222,10 +240,10 @@ func main() {
 	drop(a)
 }
 `,
-			wantStderr: "double-free detected in down",
+			wantCompileErr: "E_DOUBLE_DROP",
 		},
 		{
-			name: "double-down on task",
+			name: "double-down on task rejected at compile time",
 			src: `
 func work() -> int { return 1 }
 func main() {
@@ -235,7 +253,7 @@ func main() {
 	print(a, b)
 }
 `,
-			wantStderr: "upflow was already downed/joined",
+			wantCompileErr: "E_FLOW_CONSUMED",
 		},
 		{
 			name: "panic includes automatic native stacktrace",
@@ -291,6 +309,15 @@ func main() {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := compiler.RunSource(tc.src, "0")
+			if tc.wantCompileErr != "" {
+				if err == nil {
+					t.Fatalf("expected compile error %q, got success (exit=%d stdout=%q)", tc.wantCompileErr, res.ExitCode, res.Stdout)
+				}
+				if !strings.Contains(err.Error(), tc.wantCompileErr) {
+					t.Fatalf("compile error = %q, want substring %q", err.Error(), tc.wantCompileErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("unexpected build error: %v", err)
 			}

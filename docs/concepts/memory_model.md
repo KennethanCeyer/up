@@ -120,6 +120,7 @@ When a child object needs to outlive its parent or move between two long-lived c
 
 - `take(obj.field)` loads the field value, clears `obj.field` to `nil` without destroying the moved value, and detaches the moved handle (along with its uniquely-owned children and dynamic strings) into the caller's current scope.
 - `map.take(key)` removes `key` from the map and returns its stored value without destroying it, keeping `unique = 1` intact so subsequent moves and deletions reclaim memory immediately.
+- For optional fields (`T?`) and maps with handle or `str` values, `take` returns an optional `T?` that must be unwrapped (for example via `.expect(...)`, `.unwrapOr(...)`, or a `nil` check) before binding to a non-optional `T`. For primitive scalar map values such as `Map<int, int>`, `take(key)` returns `int` (yielding `0` when the key is absent; check `map.has(key)` first when distinguishing a missing key from `0`).
 
 ```up
 class Job {
@@ -137,21 +138,21 @@ func handoff(parents: Map<str, Job>, queue: Map<str, Job>, i: int) {
     parents["old"] = p
 
     # Move sole ownership of `child` into `queue` before deleting `old`
-    queue["job"] = take(parents["old"].child)
+    queue["job"] = take(parents["old"].child).expect("child exists")
     assert parents.delete("old")          # frees `p` immediately; `c` stays alive
     assert !queue["job"].parent.isAlive()
 
     # Transfer `c` out of `queue` into a new parent
     next = Job(i + 2, `next_${i}`, nil, nil)
-    moved = queue.take("job")
+    moved = queue.take("job").expect("job exists")
     moved.parent = weak(next)
     next.child = moved
     parents["new"] = next
-    assert parents.delete("new")          # frees both `next` and `c` with 0 residual handles/strings
+    assert parents.delete("new")          # frees both `next` and `c` immediately
 }
 ```
 
-Both `up` (self-hosted) and Go compiler backends support `take(obj.field)` and `map.take(key)` with zero residual handles (`memLive()`) and zero residual dynamic strings (`memStrLive()`) before the enclosing scope exits.
+Both `up` (self-hosted) and Go compiler backends support `take(obj.field)` and `map.take(key)` with zero residual handles (`memLive()`) immediately after deletion and zero residual dynamic strings (`memStrLive()`) once the `handoff` function returns.
 
 ## Runtime Verification via Generational Handles
 

@@ -292,8 +292,16 @@ class TypeChecker {
     }
 
     func typesCompat(expected: str, got: str) -> bool {
-        if expected == "" || got == "" || got == "unknown" || expected == "unknown" || got == "nil" { return true }
+        if expected == "" || got == "" || got == "unknown" || expected == "unknown" { return true }
         if expected == got { return true }
+        expOpt = expected.endsWith("?")
+        gotOpt = got.endsWith("?")
+        if got == "nil" {
+            return expOpt || expected == "nil"
+        }
+        if gotOpt && !expOpt {
+            return false
+        }
         eBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(expected)))
         gBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(got)))
         if eBase == gBase { return true }
@@ -569,10 +577,14 @@ class TypeChecker {
         if this.typesCompat(expected, got) { return }
         errNode = declNode
         if valId >= 0 { errNode = this.p.nodes[valId] }
+        hp = "change the value to " + expected + " or update the annotation on `" + vname + "`"
+        if (got.endsWith("?") || got == "nil") && !expected.endsWith("?") {
+            hp = "unwrap optional value with `.expect(\"...\")` or `.unwrapOr(...)`, or annotate `" + vname + "` as `" + expected + "?`"
+        }
         this.addErrNote(
             "E_TYPE_MISMATCH",
             "cannot assign value of type " + got + " to variable " + vname + " of type " + expected,
-            "change the value to " + expected + " or update the annotation on `" + vname + "`",
+            hp,
             errNode,
             declNode.file,
             declNode.line,
@@ -611,6 +623,7 @@ class TypeChecker {
                 this.addErrNode("E_FROZEN_MUT", "cannot mutate field of frozen value " + ot, "make a mutable copy before modifying fields", n)
             }
             otBase = this.stripOpt(this.stripFrozen(ot))
+            ft = ""
             if this.clsFields.has(otBase) {
                 ft = this.findClassField(otBase, n.s1)
                 if ft == "" {
@@ -620,7 +633,15 @@ class TypeChecker {
                     this.addErrNode("E_UNDEFINED_FIELD", "class " + otBase + " has no field '" + n.s1 + "'", hp, n)
                 }
             }
-            this.inferExpr(n.b)
+            vt = this.inferExpr(n.b)
+            if ft != "" && !this.typesCompat(ft, vt) {
+                valNd = this.p.nodes[n.b]
+                hp = "assign a value of type " + ft
+                if (vt.endsWith("?") || vt == "nil") && !ft.endsWith("?") {
+                    hp = "unwrap with `.expect(\"...\")` or `.unwrapOr(...)`, or declare field `" + n.s1 + "` as `" + ft + "?`"
+                }
+                this.addErrNode("E_TYPE_MISMATCH", "cannot assign value of type " + vt + " to field '" + n.s1 + "' of type " + ft, hp, valNd)
+            }
             return
         }
         if n.kind == NodeKind.IndexAssign {
@@ -629,7 +650,22 @@ class TypeChecker {
                 this.addErrNode("E_FROZEN_MUT", "cannot mutate element of frozen value " + ct, "make a mutable copy before modifying elements", n)
             }
             this.inferExpr(n.b)
-            this.inferExpr(n.c)
+            vt = this.inferExpr(n.c)
+            ctBase = this.stripOpt(this.stripFrozen(ct))
+            expElem = ""
+            if ctBase.startsWith("Map<") {
+                expElem = this.mapValType(ctBase)
+            } else if ctBase.startsWith("list<") || ctBase.startsWith("array[") {
+                expElem = this.arrayElemType(ctBase)
+            }
+            if expElem != "" && !this.typesCompat(expElem, vt) {
+                valNd = this.p.nodes[n.c]
+                hp = "store a value of type " + expElem
+                if (vt.endsWith("?") || vt == "nil") && !expElem.endsWith("?") {
+                    hp = "unwrap optional value with `.expect(\"...\")` or `.unwrapOr(...)` before storing into `" + ctBase + "`"
+                }
+                this.addErrNode("E_TYPE_MISMATCH", "cannot assign value of type " + vt + " to element of type " + expElem, hp, valNd)
+            }
             return
         }
         if n.kind == NodeKind.IfStmt {

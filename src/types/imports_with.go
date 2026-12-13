@@ -1,6 +1,7 @@
 package types
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/KennethanCeyer/up/src/ast"
@@ -210,7 +211,7 @@ func (c *Checker) checkUnsettledFlowsOnExit(s *scope) {
 		return
 	}
 	for name, pos := range s.unsettledFlows {
-		c.errorf(pos, "unsettled upflow '%s' goes out of scope without .down(), 'down', FlowGroup.add(), or .detach()", name)
+		c.errorDiag("E_FLOW_UNHANDLED", pos, fmt.Sprintf("unsettled upflow '%s' goes out of scope without .down(), 'down', FlowGroup.add(), or .detach()", name), "settle the upflow with `down` or `.wait()` before leaving scope", token.Pos{}, "")
 	}
 }
 
@@ -300,6 +301,8 @@ func (c *Checker) checkWithStmt(s *ast.WithStmt) {
 						}
 						info.CleanupKind = WithCleanupUserClose
 						info.UserCloseMethod = cm
+					} else if len(info.DeinitHooks) == 0 && len(info.InitHooks) == 0 {
+						c.errorDiag("E_WITH_NO_CLOSE", item.Pos, fmt.Sprintf("class %s used in `with` statement has no close() method", clsName), "define `func close()` on the class or attach `.add_deinit { ... }`", token.Pos{}, "")
 					}
 				}
 			}

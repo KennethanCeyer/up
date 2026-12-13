@@ -625,7 +625,47 @@ entry:
   %len = load i64, ptr %len_p
   %cap = load i64, ptr %cap_p
   %need = icmp uge i64 %len, %cap
-  br i1 %need, label %grow, label %store
+  br i1 %need, label %try_compact, label %store
+try_compact:
+  %has_c = icmp ugt i64 %cap, 0
+  br i1 %has_c, label %comp_init, label %grow
+comp_init:
+  %carr = load ptr, ptr %arr_p
+  br label %comp_loop
+comp_loop:
+  %ci = phi i64 [ 0, %comp_init ], [ %ci_n, %comp_latch ]
+  %cw = phi i64 [ 0, %comp_init ], [ %cw_n, %comp_latch ]
+  %cdone = icmp uge i64 %ci, %len
+  br i1 %cdone, label %comp_done, label %comp_body
+comp_body:
+  %cep = getelementptr ptr, ptr %carr, i64 %ci
+  %ctp = load ptr, ptr %cep
+  %is_null = icmp eq ptr %ctp, null
+  br i1 %is_null, label %comp_drop_null, label %comp_chk
+comp_chk:
+  %cjp = getelementptr %UpTaskBase, ptr %ctp, i32 0, i32 1
+  %cj = load i8, ptr %cjp
+  %is_j1 = icmp eq i8 %cj, 1
+  br i1 %is_j1, label %comp_reap, label %comp_keep
+comp_reap:
+  call void @up_flow_free_payload(ptr %ctp)
+  call void @free(ptr %ctp)
+  br label %comp_latch
+comp_drop_null:
+  br label %comp_latch
+comp_keep:
+  %cwep = getelementptr ptr, ptr %carr, i64 %cw
+  store ptr %ctp, ptr %cwep
+  %cw_inc = add i64 %cw, 1
+  br label %comp_latch
+comp_latch:
+  %cw_n = phi i64 [ %cw, %comp_reap ], [ %cw, %comp_drop_null ], [ %cw_inc, %comp_keep ]
+  %ci_n = add i64 %ci, 1
+  br label %comp_loop
+comp_done:
+  store i64 %cw, ptr %len_p
+  %still = icmp uge i64 %cw, %cap
+  br i1 %still, label %grow, label %store
 grow:
   %is0 = icmp eq i64 %cap, 0
   %dbl = shl i64 %cap, 1
@@ -644,9 +684,10 @@ grow_ok:
   br label %store
 store:
   %arr = load ptr, ptr %arr_p
-  %ep = getelementptr ptr, ptr %arr, i64 %len
+  %cur_len = load i64, ptr %len_p
+  %ep = getelementptr ptr, ptr %arr, i64 %cur_len
   store ptr %task_ptr, ptr %ep
-  %nlen = add i64 %len, 1
+  %nlen = add i64 %cur_len, 1
   store i64 %nlen, ptr %len_p
   ret void
 }
@@ -1132,18 +1173,107 @@ done:
 }
 
 ; === Task join & completion helpers ===
+define internal void @up_flow_free_payload(ptr %box) {
+entry:
+  %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
+  %rk = load i8, ptr %rkp
+  %is_str = icmp eq i8 %rk, 1
+  br i1 %is_str, label %free_str, label %chk_em
+free_str:
+  %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
+  %r64 = load i64, ptr %rp
+  %rawp = inttoptr i64 %r64 to ptr
+  %nz = icmp ne ptr %rawp, null
+  br i1 %nz, label %do_fstr, label %clr_str
+do_fstr:
+  call void @free(ptr %rawp)
+  br label %clr_str
+clr_str:
+  store i64 0, ptr %rp
+  store i8 0, ptr %rkp
+  br label %chk_em
+chk_em:
+  %emp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 4
+  %em = load ptr, ptr %emp
+  %hem = icmp ne ptr %em, null
+  br i1 %hem, label %do_fem, label %done
+do_fem:
+  call void @free(ptr %em)
+  store ptr null, ptr %emp
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_scope_untrack_task(ptr %task_ptr) {
+entry:
+  %top = load i32, ptr @up_g_scope_top
+  %scopes = load ptr, ptr @up_g_scopes
+  %z = icmp eq ptr %scopes, null
+  br i1 %z, label %done, label %sloop
+sloop:
+  %si = phi i32 [ %top, %entry ], [ %si_dec, %snext ]
+  %s0 = icmp eq i32 %si, 0
+  br i1 %s0, label %done, label %sbody
+sbody:
+  %s64 = zext i32 %si to i64
+  %sc = getelementptr %UpScope, ptr %scopes, i64 %s64
+  %arr_p = getelementptr %UpScope, ptr %sc, i32 0, i32 6
+  %len_p = getelementptr %UpScope, ptr %sc, i32 0, i32 7
+  %len = load i64, ptr %len_p
+  %has_t = icmp ugt i64 %len, 0
+  br i1 %has_t, label %tinit, label %snext
+tinit:
+  %arr = load ptr, ptr %arr_p
+  br label %tloop
+tloop:
+  %ti = phi i64 [ %len, %tinit ], [ %ti_dec, %tloop_cont ]
+  %t0 = icmp eq i64 %ti, 0
+  br i1 %t0, label %snext, label %tbody
+tbody:
+  %ti_dec = sub i64 %ti, 1
+  %ep = getelementptr ptr, ptr %arr, i64 %ti_dec
+  %tp = load ptr, ptr %ep
+  %eq = icmp eq ptr %tp, %task_ptr
+  br i1 %eq, label %found, label %tloop_cont
+tloop_cont:
+  br label %tloop
+found:
+  store ptr null, ptr %ep
+  %last_idx = sub i64 %len, 1
+  %is_tail = icmp eq i64 %ti_dec, %last_idx
+  br i1 %is_tail, label %shrink_tail, label %done
+shrink_tail:
+  store i64 %ti_dec, ptr %len_p
+  br label %done
+snext:
+  %si_dec = sub i32 %si, 1
+  br label %sloop
+done:
+  ret void
+}
+
 define internal i1 @up_task_is_done(ptr %task_base) inlinehint {
 entry:
   %cp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 2
   %c = load atomic i8, ptr %cp acquire, align 1
-  %done = icmp ne i8 %c, 0
+  %b0 = and i8 %c, 1
+  %done = icmp ne i8 %b0, 0
   ret i1 %done
 }
 
 define internal void @up_task_mark_done(ptr %task_base) inlinehint {
 entry:
   %cp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 2
-  store atomic i8 1, ptr %cp release, align 1
+  %prev = atomicrmw or ptr %cp, i8 1 acq_rel, align 1
+  %det = and i8 %prev, 2
+  %was_det = icmp ne i8 %det, 0
+  br i1 %was_det, label %on_det, label %done
+on_det:
+  call void @up_flow_free_payload(ptr %task_base)
+  call void @free(ptr %task_base)
+  br label %done
+done:
   ret void
 }
 
@@ -1279,6 +1409,7 @@ reg:
 
 define internal void @up_flow_detach(ptr %task_base) {
 entry:
+  call void @up_scope_untrack_task(ptr %task_base)
   %jp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 1
   %j = load i8, ptr %jp
   %is_th = icmp eq i8 %j, 0
@@ -1288,7 +1419,15 @@ do_det:
   %tid = load i64, ptr %tid_p
   %rc = call i32 @pthread_detach(i64 %tid)
   store i8 5, ptr %jp
-  ret void
+  %cp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 2
+  %prev = atomicrmw or ptr %cp, i8 2 acq_rel, align 1
+  %b0 = and i8 %prev, 1
+  %was_done = icmp ne i8 %b0, 0
+  br i1 %was_done, label %caller_free, label %done
+caller_free:
+  call void @up_flow_free_payload(ptr %task_base)
+  call void @free(ptr %task_base)
+  br label %done
 chk_aio:
   %is_w = icmp eq i8 %j, 3
   %is_r = icmp eq i8 %j, 4
@@ -1296,9 +1435,19 @@ chk_aio:
   br i1 %is_aio, label %do_aio, label %done
 do_aio:
   call void @up_asyncio_complete(ptr %task_base)
-  store i8 1, ptr %jp
+  call void @up_flow_free_payload(ptr %task_base)
+  call void @free(ptr %task_base)
   br label %done
 done:
+  ret void
+}
+
+define internal void @up_flow_discard(ptr %task_base) {
+entry:
+  call void @up_task_join_group(ptr %task_base)
+  call void @up_flow_free_payload(ptr %task_base)
+  %jp = getelementptr %UpTaskBase, ptr %task_base, i32 0, i32 1
+  store i8 1, ptr %jp
   ret void
 }
 
@@ -1387,6 +1536,9 @@ tbody:
   %tarr = load ptr, ptr %tarr_p
   %tp_p = getelementptr ptr, ptr %tarr, i64 %ti
   %tp = load ptr, ptr %tp_p
+  %tp_null = icmp eq ptr %tp, null
+  br i1 %tp_null, label %tlatch, label %tbody_nn
+tbody_nn:
   %j_p = getelementptr %UpTaskBase, ptr %tp, i32 0, i32 1
   %j = load i8, ptr %j_p
   %is_det = icmp eq i8 %j, 5

@@ -130,6 +130,7 @@ declare ptr @up_stacktrace()
 declare void @up_panic(ptr, i32, i32) noreturn
 declare i1 @up_task_is_done(ptr)
 declare void @up_task_mark_done(ptr)
+declare void @up_flow_discard(ptr)
 
 declare void @up_thread_sleep_ms(i64)
 declare void @up_thread_yield()

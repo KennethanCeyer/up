@@ -4288,7 +4288,7 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 			g.emit("%s = call i1 @up_task_is_done(ptr %s)", res, taskPtr)
 			return res
 		case "wait":
-			g.emit("call void @up_task_join_group(ptr %s)", taskPtr)
+			g.emit("call void @up_flow_discard(ptr %s)", taskPtr)
 			return "0"
 		case "detach":
 			g.emit("call void @up_flow_detach(ptr %s)", taskPtr)

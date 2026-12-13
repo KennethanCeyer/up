@@ -127,9 +127,10 @@ class Box {
     v: int
     func init(v: int) { this.v = v }
 }
+func releaseBox(x: Box) { drop(x) }
 func main() {
     b = Box(42)
-    drop(b)
+    releaseBox(b)
     print(b.v)
 }
 `,

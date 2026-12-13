@@ -1137,6 +1137,9 @@ func (c *Checker) checkStmt(stmt ast.Stmt) {
 			pos:      s.Pos,
 		}
 		if declType.Kind == KindFlow {
+			if s.Value != nil {
+				c.markFlowSettled(s.Value)
+			}
 			c.recordUnsettledFlow(c.curScope, s.Name, s.Pos)
 		}
 		c.setVarType(s, declType)
@@ -1523,6 +1526,7 @@ func (c *Checker) checkAssign(s *ast.AssignStmt) {
 			}
 			c.curScope.vars[target.Name] = &varEntry{typ: valType, isConst: false, pos: s.Pos}
 			if valType.Kind == KindFlow {
+				c.markFlowSettled(s.Value)
 				c.recordUnsettledFlow(c.curScope, target.Name, s.Pos)
 			}
 			c.res.VarDecls[s] = true
@@ -1552,11 +1556,12 @@ func (c *Checker) checkAssign(s *ast.AssignStmt) {
 			for cur := c.curScope; cur != nil; cur = cur.parent {
 				if cur.unsettledFlows != nil {
 					if _, stillUnsettled := cur.unsettledFlows[target.Name]; stillUnsettled {
-						c.errorf(s.Pos, "upflow '%s' overwritten before calling .down(), FlowGroup.add(), or .detach()", target.Name)
+						c.errorf(s.Pos, "[E_FLOW_UNHANDLED] upflow '%s' overwritten before calling .down(), FlowGroup.add(), or .detach()", target.Name)
 						break
 					}
 				}
 			}
+			c.markFlowSettled(s.Value)
 			c.recordUnsettledFlow(c.curScope, target.Name, s.Pos)
 		}
 

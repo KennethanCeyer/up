@@ -193,6 +193,46 @@ func TestBuiltinsSafetyRejections(t *testing.T) {
 			src:  `class Box { id: int }; func w(x: Weak<Box>) -> int { return 1 }; func main() { b = Box(1); wk = weak(b); f = up w(wk); print(down f) }`,
 			want: "E_NOT_SENDABLE",
 		},
+		{
+			name: "use_after_drop",
+			src:  `class Box { id: int }; func main() { b = Box(1); drop(b); print(b.id) }`,
+			want: "E_USE_AFTER_DROP",
+		},
+		{
+			name: "double_drop",
+			src:  `class Box { id: int }; func main() { b = Box(1); drop(b); drop(b) }`,
+			want: "E_DOUBLE_DROP",
+		},
+		{
+			name: "borrow_escape_list_lit",
+			src:  `func main() { xs = [1, 2]; v = xs.readN(0, 1); ys = [v]; print(len(ys)) }`,
+			want: "E_BORROW_ESCAPE",
+		},
+		{
+			name: "borrow_intra_stmt_order",
+			src:  `func bump(xs: list<int>) -> int { xs[0] = 9; return 1 }; func pair(a: int, b: int) -> int { return a + b }; func main() { xs = [1, 2]; v = xs.readN(0, 1); print(pair(bump(xs), v[0])) }`,
+			want: "E_BORROW_MUT",
+		},
+		{
+			name: "borrow_same_call_mut_view",
+			src:  `func mr(xs: list<int>, v: list<int>) -> int { xs[0] = 9; return v[0] }; func main() { xs = [1, 2]; v = xs.readN(0, 1); print(mr(xs, v)) }`,
+			want: "E_BORROW_MUT",
+		},
+		{
+			name: "flow_one_branch_unsettled",
+			src:  `func w(x: int) -> int { return x }; func main() { f = up w(1); if true { print(down f) } }`,
+			want: "E_FLOW_UNHANDLED",
+		},
+		{
+			name: "with_no_close",
+			src:  `class Plain { id: int }; func main() { with Plain(1) as p { print(p.id) } }`,
+			want: "E_WITH_NO_CLOSE",
+		},
+		{
+			name: "optional_take_non_opt_reject",
+			src:  `class Box { id: int }; class H { c: Box? = nil }; func main() { h = H(); k: Box = take(h.c); print(k.id) }`,
+			want: "cannot assign",
+		},
 	}
 
 	for _, tc := range cases {
@@ -205,5 +245,37 @@ func TestBuiltinsSafetyRejections(t *testing.T) {
 				t.Fatalf("expected error containing %q, got: %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestGoBranchFlowConsumptionAccepted(t *testing.T) {
+	src := `
+func work(x: int) -> int { return x + 1 }
+func main() {
+	f = up work(10)
+	cond = true
+	if cond {
+		print(down f)
+	} else {
+		print(down f)
+	}
+}
+`
+	if _, _, err := compiler.CheckSource(src); err != nil {
+		t.Fatalf("expected valid branch flow consumption to pass, got: %v", err)
+	}
+}
+
+func TestGoLinearFlowMoveAccepted(t *testing.T) {
+	src := `
+func work(x: int) -> int { return x + 1 }
+func main() {
+	f = up work(10)
+	g = f
+	print(down g)
+}
+`
+	if _, _, err := compiler.CheckSource(src); err != nil {
+		t.Fatalf("expected valid linear flow move g = f; down g to pass, got: %v", err)
 	}
 }
