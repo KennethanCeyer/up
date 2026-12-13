@@ -3063,10 +3063,10 @@ done:
   br i1 %sm_z, label %chk_shrink_sm, label %ret_exit
 chk_shrink_sm:
   %sm_cap = load i64, ptr @up_g_strmap_cap
-  %sm_big = icmp ugt i64 %sm_cap, 4096
+  %sm_big = icmp ugt i64 %sm_cap, 65536
   br i1 %sm_big, label %do_shrink_sm, label %ret_exit
 do_shrink_sm:
-  call void @up_strmap_rehash(i64 4096)
+  call void @up_strmap_rehash(i64 32768)
   br label %ret_exit
 ret_exit:
   ret void

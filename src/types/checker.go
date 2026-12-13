@@ -268,6 +268,17 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 				c.errorf(ref.Pos, "Weak expects 1 type argument (Weak<T>), got %d", len(ref.TypeArgs))
 				return TypeInvalid
 			}
+		case "upflow":
+			if len(ref.TypeArgs) == 1 {
+				et := c.resolveTypeRef(ref.TypeArgs[0])
+				if et == nil || et.Kind == KindInvalid {
+					return TypeInvalid
+				}
+				base = FlowOf(et)
+			} else {
+				c.errorf(ref.Pos, "upflow expects 1 type argument (upflow<T>), got %d", len(ref.TypeArgs))
+				return TypeInvalid
+			}
 		case "Set":
 			if len(ref.TypeArgs) == 1 {
 				et := c.resolveTypeRef(ref.TypeArgs[0])
@@ -3324,6 +3335,28 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 			c.errorf(call.Pos, "mem_live() takes no arguments")
 		}
 		return TypeInt, true
+
+	case "mem_str_live", "memStrLive":
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "mem_str_live"})
+		if len(argTypes) != 0 {
+			c.errorf(call.Pos, "memStrLive() takes no arguments")
+		}
+		return TypeInt, true
+
+	case "take":
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "take"})
+		if len(argTypes) != 1 {
+			c.errorf(call.Pos, "take() expects 1 argument, got %d", len(argTypes))
+			return TypeInvalid, true
+		}
+		if fa, ok := call.Args[0].(*ast.FieldAccessExpr); ok {
+			c.checkNotFrozenTarget(fa.Object, call.Pos, "take()")
+		}
+		resT := argTypes[0]
+		if resT != nil && resT.Kind == KindOptional && resT.Elem != nil {
+			resT = resT.Elem
+		}
+		return resT, true
 
 	case "hash":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "hash"})

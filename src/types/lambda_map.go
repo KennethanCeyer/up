@@ -117,7 +117,7 @@ func (c *Checker) checkNotFrozenTarget(expr ast.Expr, pos token.Pos, opDesc stri
 
 func (c *Checker) checkMapMethod(call *ast.CallExpr, mapType *Type, method string, argTypes []*Type) *Type {
 	kType, vType := mapType.BaseMapTypes()
-	if fa, ok := call.Callee.(*ast.FieldAccessExpr); ok && (method == "set" || method == "delete") {
+	if fa, ok := call.Callee.(*ast.FieldAccessExpr); ok && (method == "set" || method == "delete" || method == "take") {
 		c.checkNotFrozenTarget(fa.Object, call.Pos, method+"()")
 	}
 	switch method {
@@ -145,6 +145,12 @@ func (c *Checker) checkMapMethod(call *ast.CallExpr, mapType *Type, method strin
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "delete", MapKey: kType, MapVal: vType})
 		return TypeBool
+	case "take":
+		if len(argTypes) != 1 || !c.isAssignable(kType, argTypes[0]) {
+			c.errorf(call.Pos, "%s.take() expects 1 argument of type %s", mapType, kType)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "take", MapKey: kType, MapVal: vType})
+		return vType
 	case "len":
 		if len(argTypes) != 0 {
 			c.errorf(call.Pos, "%s.len() takes no arguments", mapType)

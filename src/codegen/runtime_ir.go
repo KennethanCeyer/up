@@ -48,6 +48,8 @@ declare double @llvm.fabs.f64(double)
 %UpTimespec = type { i64, i64 }
 ; UpPromoteCtx: { target_scope, epoch }
 %UpPromoteCtx = type { i32, i32 }
+; UpDemoteCtx: { orig_owner, target_scope, epoch }
+%UpDemoteCtx = type { i32, i32, i32 }
 ; UpCollectCtx: { items_ptr, len, cap, exclude_slot, owner_scope, s_inl[4], sitems, slen, scap }
 %UpCollectCtx = type { ptr, i64, i64, i32, i32, [4 x ptr], ptr, i64, i64 }
 ; UpStrEnt: { str_ptr (0=empty, 1=tombstone), str_len (-1=lazy), owner_scope, scope_idx }
@@ -1477,6 +1479,17 @@ pop_scope:
   store i32 %new_top, ptr @up_g_scope_top
   br label %outer_cond
 done:
+  %sm_lv = load i64, ptr @up_g_strmap_live
+  %sm_z = icmp eq i64 %sm_lv, 0
+  br i1 %sm_z, label %chk_shrink_sm, label %ret_exit
+chk_shrink_sm:
+  %sm_cap = load i64, ptr @up_g_strmap_cap
+  %sm_big = icmp ugt i64 %sm_cap, 65536
+  br i1 %sm_big, label %do_shrink_sm, label %ret_exit
+do_shrink_sm:
+  call void @up_strmap_rehash(i64 32768)
+  br label %ret_exit
+ret_exit:
   ret void
 }
 
@@ -2050,6 +2063,200 @@ chk_old:
   ret ptr %res_p
 }
 
+; === Demote a uniquely-owned dynamic string into current scope ===
+define internal void @up_str_demote_if_unique(ptr %p) inlinehint {
+entry:
+  %is0 = icmp eq ptr %p, null
+  br i1 %is0, label %done, label %lookup
+lookup:
+  %ent = call ptr @up_strmap_find(ptr %p)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %done, label %chk
+chk:
+  %scp = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 2
+  %sip = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 3
+  %old_sc = load i32, ptr %scp
+  %old_raw = load i32, ptr %sip
+  %cur = load i32, ptr @up_g_scope_top
+  %is_sh = and i32 %old_raw, -2147483648
+  %c1 = icmp eq i32 %is_sh, 0
+  %c2 = icmp ne i32 %old_sc, %cur
+  %c3 = icmp ne i32 %cur, 0
+  %a1 = and i1 %c1, %c2
+  %go = and i1 %a1, %c3
+  br i1 %go, label %move, label %done
+move:
+  %old_idx32 = and i32 %old_raw, 2147483647
+  %old_idx = zext i32 %old_idx32 to i64
+  %scopes = load ptr, ptr @up_g_scopes
+  %osc64 = zext i32 %old_sc to i64
+  %sc = getelementptr %UpScope, ptr %scopes, i64 %osc64
+  %rlen_p = getelementptr %UpScope, ptr %sc, i32 0, i32 4
+  %rarr_p = getelementptr %UpScope, ptr %sc, i32 0, i32 3
+  %rlen = load i64, ptr %rlen_p
+  %rarr = load ptr, ptr %rarr_p
+  %last = sub i64 %rlen, 1
+  store i64 %last, ptr %rlen_p
+  %need_swap = icmp ult i64 %old_idx, %last
+  br i1 %need_swap, label %do_swap, label %add_cur
+do_swap:
+  %last_p = getelementptr ptr, ptr %rarr, i64 %last
+  %last_v = load ptr, ptr %last_p
+  %ep = getelementptr ptr, ptr %rarr, i64 %old_idx
+  store ptr %last_v, ptr %ep
+  %lent = call ptr @up_strmap_find(ptr %last_v)
+  %lhas = icmp ne ptr %lent, null
+  br i1 %lhas, label %swap_upd, label %add_cur
+swap_upd:
+  %lsip = getelementptr %UpStrEnt, ptr %lent, i32 0, i32 3
+  %lraw = load i32, ptr %lsip
+  %lsh = and i32 %lraw, -2147483648
+  %lnew = or i32 %old_idx32, %lsh
+  store i32 %lnew, ptr %lsip
+  br label %add_cur
+add_cur:
+  call void @up_scope_add_str(i32 %cur, ptr %p)
+  br label %done
+done:
+  ret void
+}
+
+; === Demote a uniquely-owned handle (and its uniquely-owned children) into current scope ===
+define internal void @up_demote_child_handle_cb(i64 %h, ptr %ctx) {
+entry:
+  %is0 = icmp eq i64 %h, 0
+  br i1 %is0, label %done, label %check
+check:
+  %idx = trunc i64 %h to i32
+  %gen64 = lshr i64 %h, 32
+  %gen = trunc i64 %gen64 to i32
+  %cnt = load i32, ptr @up_g_slot_count
+  %z = icmp eq i32 %idx, 0
+  %gt = icmp ugt i32 %idx, %cnt
+  %bad = or i1 %z, %gt
+  br i1 %bad, label %done, label %inspect
+inspect:
+  %slots = load ptr, ptr @up_g_slots
+  %i64 = zext i32 %idx to i64
+  %s = getelementptr %UpSlot, ptr %slots, i64 %i64
+  %gn_p = getelementptr %UpSlot, ptr %s, i32 0, i32 1
+  %sg = load i32, ptr %gn_p
+  %gok = icmp eq i32 %sg, %gen
+  br i1 %gok, label %go, label %done
+go:
+  %p0 = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 0
+  %p1 = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 1
+  %p2 = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 2
+  %orig = load i32, ptr %p0
+  %tgt = load i32, ptr %p1
+  %ep = load i32, ptr %p2
+  call void @up_demote_rec(i32 %idx, i32 %orig, i32 %tgt, i32 %ep)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_demote_child_str_cb(ptr %s, ptr %ctx) {
+entry:
+  call void @up_str_demote_if_unique(ptr %s)
+  ret void
+}
+
+define internal void @up_demote_rec(i32 %idx, i32 %orig_owner, i32 %target_scope, i32 %epoch) {
+entry:
+  %slots = load ptr, ptr @up_g_slots
+  %i64 = zext i32 %idx to i64
+  %s = getelementptr %UpSlot, ptr %slots, i64 %i64
+  %al_p = getelementptr %UpSlot, ptr %s, i32 0, i32 5
+  %uq_p = getelementptr %UpSlot, ptr %s, i32 0, i32 7
+  %pm_p = getelementptr %UpSlot, ptr %s, i32 0, i32 4
+  %ow_p = getelementptr %UpSlot, ptr %s, i32 0, i32 2
+  %al = load i8, ptr %al_p
+  %uq = load i8, ptr %uq_p
+  %pm = load i32, ptr %pm_p
+  %ow = load i32, ptr %ow_p
+  %c1 = icmp ne i8 %al, 0
+  %c2 = icmp ne i8 %uq, 0
+  %c3 = icmp ne i32 %pm, %epoch
+  %c4 = icmp eq i32 %ow, %orig_owner
+  %a1 = and i1 %c1, %c2
+  %a2 = and i1 %c3, %c4
+  %go = and i1 %a1, %a2
+  br i1 %go, label %move, label %done
+move:
+  store i32 %epoch, ptr %pm_p
+  store i32 %target_scope, ptr %ow_p
+  call void @up_scope_add_slot(i32 %target_scope, i32 %idx)
+  %slots2 = load ptr, ptr @up_g_slots
+  %s2 = getelementptr %UpSlot, ptr %slots2, i64 %i64
+  %di_p = getelementptr %UpSlot, ptr %s2, i32 0, i32 9
+  %di = load i32, ptr %di_p
+  %di64 = zext i32 %di to i64
+  %desc_p = getelementptr [2048 x %UpTypeDesc], ptr @up_g_descs, i64 0, i64 %di64
+  %vis_p = getelementptr %UpTypeDesc, ptr %desc_p, i32 0, i32 2
+  %pay_p = getelementptr %UpSlot, ptr %s2, i32 0, i32 0
+  %vis = load ptr, ptr %vis_p
+  %pay = load ptr, ptr %pay_p
+  %hv = icmp ne ptr %vis, null
+  %hp = icmp ne ptr %pay, null
+  %do_v = and i1 %hv, %hp
+  br i1 %do_v, label %visit_kids, label %done
+visit_kids:
+  %dctx = alloca %UpDemoteCtx, align 4
+  %d0 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 0
+  %d1 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 1
+  %d2 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 2
+  store i32 %orig_owner, ptr %d0
+  store i32 %target_scope, ptr %d1
+  store i32 %epoch, ptr %d2
+  call void %vis(ptr %pay, ptr @up_demote_child_handle_cb, ptr @up_demote_child_str_cb, ptr %dctx)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_take_handle(i64 %h) inlinehint {
+entry:
+  %is0 = icmp eq i64 %h, 0
+  br i1 %is0, label %done, label %check
+check:
+  %idx = trunc i64 %h to i32
+  %gen64 = lshr i64 %h, 32
+  %gen = trunc i64 %gen64 to i32
+  %cnt = load i32, ptr @up_g_slot_count
+  %z = icmp eq i32 %idx, 0
+  %gt = icmp ugt i32 %idx, %cnt
+  %bad = or i1 %z, %gt
+  br i1 %bad, label %done, label %inspect
+inspect:
+  %slots = load ptr, ptr @up_g_slots
+  %i64 = zext i32 %idx to i64
+  %s = getelementptr %UpSlot, ptr %slots, i64 %i64
+  %al_p = getelementptr %UpSlot, ptr %s, i32 0, i32 5
+  %gn_p = getelementptr %UpSlot, ptr %s, i32 0, i32 1
+  %ow_p = getelementptr %UpSlot, ptr %s, i32 0, i32 2
+  %al = load i8, ptr %al_p
+  %sg = load i32, ptr %gn_p
+  %ow = load i32, ptr %ow_p
+  %cur = load i32, ptr @up_g_scope_top
+  %c1 = icmp ne i8 %al, 0
+  %c2 = icmp eq i32 %sg, %gen
+  %c3 = icmp ne i32 %ow, %cur
+  %a1 = and i1 %c1, %c2
+  %ok = and i1 %a1, %c3
+  br i1 %ok, label %do_take, label %done
+do_take:
+  %ep0 = load i32, ptr @up_g_epoch
+  %ep1 = add i32 %ep0, 1
+  %ep_z = icmp eq i32 %ep1, 0
+  %ep = select i1 %ep_z, i32 1, i32 %ep1
+  store i32 %ep, ptr @up_g_epoch
+  call void @up_demote_rec(i32 %idx, i32 %ow, i32 %cur, i32 %ep)
+  br label %done
+done:
+  ret void
+}
+
 ; === Demote a uniquely-owned handle popped from an outer container into current scope ===
 define internal void @up_demote_if_unique(i64 %h) inlinehint {
 entry:
@@ -2371,6 +2578,12 @@ dead:
 define internal i64 @up_mem_live() alwaysinline {
 entry:
   %v = load i64, ptr @up_g_live
+  ret i64 %v
+}
+
+define internal i64 @up_mem_str_live() alwaysinline {
+entry:
+  %v = load i64, ptr @up_g_strmap_live
   ret i64 %v
 }
 

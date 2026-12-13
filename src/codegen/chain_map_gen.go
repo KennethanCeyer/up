@@ -54,7 +54,7 @@ func (g *LLVMGenerator) emitMapMethod(call *ast.CallExpr, target *types.CallTarg
 	case "set":
 		kv := g.emitExpr(call.Args[0])
 		vv := g.emitExpr(call.Args[1])
-		if vt.IsHeapHandle() && isAliasExpr(call.Args[1]) {
+		if vt.IsHeapHandle() && isAliasExpr(call.Args[1]) && !g.canMoveLocal(call.Args[1], fa.Object) {
 			g.emit("call void @up_mark_shared(i64 %s)", vv)
 		}
 		kb := g.packBits(kv, kt)
@@ -79,6 +79,16 @@ func (g *LLVMGenerator) emitMapMethod(call *ast.CallExpr, target *types.CallTarg
 		kb := g.packBits(kv, kt)
 		res := g.nextTmp()
 		g.emit("%s = call i1 @up_gmap_delete(i64 %s, i64 %s)", res, h, kb)
+		return res
+	case "take":
+		kv := g.emitExpr(call.Args[0])
+		kb := g.packBits(kv, kt)
+		bits := g.nextTmp()
+		g.emit("%s = call i64 @up_gmap_take(i64 %s, i64 %s)", bits, h, kb)
+		res := g.unpackBits(bits, vt)
+		if vt.IsHeapHandle() {
+			g.emit("call void @up_take_handle(i64 %s)", res)
+		}
 		return res
 	case "len":
 		res := g.nextTmp()
@@ -107,7 +117,7 @@ func (g *LLVMGenerator) emitMapIndexAssign(s *ast.AssignStmt, target *ast.IndexE
 	kb := g.packBits(kv, kt)
 	if s.Op == token.ASSIGN {
 		nv := g.emitExpr(s.Value)
-		if vt.IsHeapHandle() && isAliasExpr(s.Value) {
+		if vt.IsHeapHandle() && isAliasExpr(s.Value) && !g.canMoveLocal(s.Value, target) {
 			g.emit("call void @up_mark_shared(i64 %s)", nv)
 		}
 		vb := g.packBits(nv, vt)
