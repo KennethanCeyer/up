@@ -1,0 +1,219 @@
+package compiler_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/KennethanCeyer/up/src/compiler"
+)
+
+func TestBuiltinsEndToEndGoCompilerParity(t *testing.T) {
+	src := `
+class Item {
+	id: int
+	tag: str
+
+	func init(id: int, tag: str) {
+		this.id = id
+		this.tag = tag
+	}
+}
+
+func main() {
+	# Cat 1-2: dbg, chr, ord, typeof, hash, formatFloat, bool
+	assertEq(dbg(7 + 8), 15)
+	assertEq(chr(65), "A")
+	assertEq(ord("A"), 65)
+	assertEq(chr(54620), "한")
+	assertEq(ord("한"), 54620)
+	assertEq(chr(128640), "🚀")
+	assertEq(ord("🚀"), 128640)
+	assertEq(ord(""), 0)
+	assertEq(chr(-1), "")
+	assertEq(typeof(42), "int")
+	assertEq(typeof("hi"), "str")
+	assertEq(hash("abc"), hash("abc"))
+	assertNe(hash("abc"), hash("xyz"))
+	assertEq(formatFloat(3.14159, 2), "3.14")
+	assertTrue(bool(1))
+	assertFalse(bool(0))
+	assertTrue(bool("x"))
+	assertFalse(bool(""))
+
+	# Cat 3-4: math & integer bit ops
+	assertEq(min(10, 3), 3)
+	assertEq(max(10, 3), 10)
+	assertEq(min("apple", "banana"), "apple")
+	assertEq(max("apple", "banana"), "banana")
+	assertEq(clamp(5, 0, 10), 5)
+	assertEq(clamp(-3, 0, 10), 0)
+	assertEq(clamp(99, 0, 10), 10)
+	assertEq(clamp("zeta", "alpha", "gamma"), "gamma")
+	assertEq(floor(3.7), 3.0)
+	assertEq(ceil(3.2), 4.0)
+	assertEq(round(3.6), 4.0)
+	assertEq(trunc(-3.9), -3.0)
+	assertEq(pow(2.0, 10.0), 1024.0)
+	assertEq(sign(-99), -1)
+	assertEq(sign(0), 0)
+	assertEq(sign(99), 1)
+	z = 0.0
+	o = 1.0
+	assertTrue(isNaN(z / z))
+	assertTrue(isInf(o / z))
+	assertTrue(isFinite(42.0))
+	assertFalse(isFinite(o / z))
+
+	v = 240
+	assertEq(v.countOnes(), 4)
+	assertEq(v.trailingZeros(), 4)
+	assertEq(v.leadingZeros(), 56)
+	one = 1
+	assertEq(one.rotateLeft(4), 16)
+	sixteen = 16
+	assertEq(sixteen.rotateRight(4), 1)
+	assertEq(one.swapBytes().swapBytes(), 1)
+
+	# Cat 5: string methods
+	assertTrue("".isEmpty())
+	assertFalse("a".isEmpty())
+	assertEq("  hi  ".trimStart(), "hi  ")
+	assertEq("  hi  ".trimEnd(), "  hi")
+	assertEq("ababa".lastIndexOf("ab"), 2)
+	assertEq("prefix_x".stripPrefix("prefix_"), "x")
+	assertEq("file.up".stripSuffix(".up"), "file")
+	assertEq("ab".repeat(3), "ababab")
+	assertEq("42".padLeft(5, "0"), "00042")
+	assertEq("42".padRight(5, "."), "42...")
+	ls = "a\r\nb\r\n".lines()
+	assertEq(len(ls), 2)
+	assertEq(ls[0], "a")
+	assertEq(ls[1], "b")
+	cs = "A한🚀".chars()
+	assertEq(len(cs), 3)
+	assertEq(cs[1], "한")
+	assertEq(cs[2], "🚀")
+
+	# Cat 6: list methods & Go cap/clear/copy + zero-residual
+	xs = [30, 10, 50, 20, 40]
+	assertFalse(xs.isEmpty())
+	assertEq(xs.first(), 30)
+	assertEq(xs.last(), 40)
+	assertTrue(xs.contains(50))
+	assertEq(xs.indexOf(20), 3)
+	xs.sort()
+	assertEq(xs[0], 10)
+	assertEq(xs[4], 50)
+	xs.reverse()
+	assertEq(xs[0], 50)
+	xs.reserve(32)
+	assertGe(xs.cap(), 32)
+	assertGe(cap(xs), 32)
+	xs.insert(1, 99)
+	assertEq(xs[1], 99)
+	assertEq(xs.remove(1), 99)
+	sw = xs.swapRemove(0)
+	assertEq(sw, 50)
+	sl = xs.slice(0, 2)
+	assertEq(len(sl), 2)
+	cl = xs.clone()
+	cl[0] = -1
+	assertNe(xs[0], -1)
+	xs.extend([7, 8])
+	assertEq(xs.last(), 8)
+	ss = ["pear", "apple", "banana"]
+	ss.sort()
+	assertEq(ss.join(","), "apple,banana,pear")
+	dst = [0, 0, 0]
+	assertEq(copy(dst, [11, 22, 33, 44]), 3)
+	assertEq(dst[2], 33)
+	clear(dst)
+	assertTrue(dst.isEmpty())
+
+	# Cat 7: Map methods
+	mp = Map<str, int>()
+	assertTrue(mp.isEmpty())
+	mp.set("a", 10)
+	mp.set("b", 20)
+	assertGe(mp.cap(), 2)
+	assertEq(cap(mp), mp.cap())
+	assertEq(mapCap(mp), mp.cap())
+	assertEq(mp.getOr("b", -1), 20)
+	assertEq(mp.getOr("nope", -1), -1)
+	ks = mp.keys()
+	ks.sort()
+	assertEq(ks.join(","), "a,b")
+	vs = mp.values()
+	vs.sort()
+	assertEq(vs.first(), 10)
+	assertEq(vs.last(), 20)
+	mc = mp.clone()
+	mc["c"] = 30
+	assertFalse(mp.has("c"))
+	clear(mc)
+	assertTrue(mc.isEmpty())
+
+	# Cat 8-10: Optionals, Error, asserts, runtime
+	sSome: str? = "ok"
+	sNone: str? = nil
+	assertTrue(isSome(sSome))
+	assertTrue(isNil(sNone))
+	assertTrue(sSome.isSome())
+	assertTrue(sNone.isNil())
+	assertEq(unwrapOr(sNone, "fb"), "fb")
+	assertEq(sNone.unwrapOr("fb"), "fb")
+	assertEq(expect(sSome, "err"), "ok")
+	assertEq(sSome.expect("err"), "ok")
+	err = Error(500, "boom")
+	assertEq(err.code(), 500)
+	assertEq(err.message(), "boom")
+	assertTrue(err.isErr())
+	assertFalse(err.isOk())
+	w = err.wrap("ctx")
+	assertTrue(w.message().contains("ctx"))
+	assertLt(1, 2)
+	assertLe(2, 2)
+	assertGt(5, 3)
+	assertGe(5, 5)
+	fz = freeze([1, 2])
+	assertTrue(isFrozen(fz))
+	print("GO_BUILTINS_OK")
+}
+`
+	res, err := compiler.RunSource(src, "2")
+	if err != nil {
+		t.Fatalf("Go compiler builtins e2e failed: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("non-zero exit %d\nstdout: %s\nstderr: %s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if strings.TrimSpace(res.Stdout) != "GO_BUILTINS_OK" {
+		t.Fatalf("unexpected stdout: %q", res.Stdout)
+	}
+	if !strings.Contains(res.Stderr, "15") {
+		t.Fatalf("expected dbg() output in stderr, got: %q", res.Stderr)
+	}
+}
+
+func TestBuiltinsTrapsGoCompiler(t *testing.T) {
+	traps := []struct {
+		name string
+		src  string
+	}{
+		{"todo", `func main() { todo() }`},
+		{"unreachable", `func main() { unreachable("bad state") }`},
+		{"expect_nil", `func main() { x: str? = nil; print(x.expect("missing")) }`},
+		{"empty_first", `func main() { xs = list<int>(); print(xs.first()) }`},
+	}
+	for _, tc := range traps {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := compiler.RunSource(tc.src, "0")
+			if err != nil {
+				t.Fatalf("compile failed: %v", err)
+			}
+			if res.ExitCode == 0 {
+				t.Fatalf("expected non-zero trap exit code for %s", tc.name)
+			}
+		})
+	}
+}

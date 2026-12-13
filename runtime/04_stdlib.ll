@@ -427,6 +427,201 @@ entry:
   ret double %v
 }
 
+define internal ptr @up_str_trim_start(ptr %s) {
+entry:
+  %sl = call i64 @strlen(ptr %s)
+  br label %l_loop
+l_loop:
+  %lo = phi i64 [ 0, %entry ], [ %lo_n, %l_step ]
+  %l_done = icmp uge i64 %lo, %sl
+  br i1 %l_done, label %finish, label %l_chk
+l_chk:
+  %lp = getelementptr i8, ptr %s, i64 %lo
+  %lc = load i8, ptr %lp
+  %ls = call i1 @up_is_space(i8 %lc)
+  br i1 %ls, label %l_step, label %finish
+l_step:
+  %lo_n = add i64 %lo, 1
+  br label %l_loop
+finish:
+  %n = sub i64 %sl, %lo
+  %src = getelementptr i8, ptr %s, i64 %lo
+  %out = call ptr @up_str_copy_scope(ptr %src, i64 %n)
+  ret ptr %out
+}
+
+define internal ptr @up_str_trim_end(ptr %s) {
+entry:
+  %sl = call i64 @strlen(ptr %s)
+  br label %r_loop
+r_loop:
+  %hi = phi i64 [ %sl, %entry ], [ %hi_n, %r_step ]
+  %r_done = icmp eq i64 %hi, 0
+  br i1 %r_done, label %finish, label %r_chk
+r_chk:
+  %hi_m1 = sub i64 %hi, 1
+  %rp = getelementptr i8, ptr %s, i64 %hi_m1
+  %rc = load i8, ptr %rp
+  %rs = call i1 @up_is_space(i8 %rc)
+  br i1 %rs, label %r_step, label %finish
+r_step:
+  %hi_n = sub i64 %hi, 1
+  br label %r_loop
+finish:
+  %out = call ptr @up_str_copy_scope(ptr %s, i64 %hi)
+  ret ptr %out
+}
+
+define internal i64 @up_str_last_index_of(ptr %s, ptr %sub) {
+entry:
+  %sl = call i64 @strlen(ptr %s)
+  %nl = call i64 @strlen(ptr %sub)
+  %nz = icmp eq i64 %nl, 0
+  br i1 %nz, label %ret_sl, label %chk_len
+ret_sl:
+  ret i64 %sl
+chk_len:
+  %too_big = icmp ugt i64 %nl, %sl
+  br i1 %too_big, label %not_found, label %init
+init:
+  %start = sub i64 %sl, %nl
+  br label %loop
+loop:
+  %i = phi i64 [ %start, %init ], [ %i_dec, %dec ]
+  %p = getelementptr i8, ptr %s, i64 %i
+  %c = call i32 @memcmp(ptr %p, ptr %sub, i64 %nl)
+  %eq = icmp eq i32 %c, 0
+  br i1 %eq, label %found, label %step
+step:
+  %is0 = icmp eq i64 %i, 0
+  br i1 %is0, label %not_found, label %dec
+dec:
+  %i_dec = sub i64 %i, 1
+  br label %loop
+found:
+  ret i64 %i
+not_found:
+  ret i64 -1
+}
+
+define internal ptr @up_str_strip_prefix(ptr %s, ptr %pre) {
+entry:
+  %ok = call i1 @up_str_starts_with(ptr %s, ptr %pre)
+  %sl = call i64 @strlen(ptr %s)
+  br i1 %ok, label %strip, label %keep
+strip:
+  %pl = call i64 @strlen(ptr %pre)
+  %rem = sub i64 %sl, %pl
+  %p = getelementptr i8, ptr %s, i64 %pl
+  %out = call ptr @up_str_copy_scope(ptr %p, i64 %rem)
+  ret ptr %out
+keep:
+  %cp = call ptr @up_str_copy_scope(ptr %s, i64 %sl)
+  ret ptr %cp
+}
+
+define internal ptr @up_str_strip_suffix(ptr %s, ptr %suf) {
+entry:
+  %ok = call i1 @up_str_ends_with(ptr %s, ptr %suf)
+  %sl = call i64 @strlen(ptr %s)
+  br i1 %ok, label %strip, label %keep
+strip:
+  %pl = call i64 @strlen(ptr %suf)
+  %rem = sub i64 %sl, %pl
+  %out = call ptr @up_str_copy_scope(ptr %s, i64 %rem)
+  ret ptr %out
+keep:
+  %cp = call ptr @up_str_copy_scope(ptr %s, i64 %sl)
+  ret ptr %cp
+}
+
+define internal i64 @up_str_lines(ptr %s) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %sl = call i64 @strlen(ptr %s)
+  %emp = icmp eq i64 %sl, 0
+  br i1 %emp, label %done, label %loop
+loop:
+  %pos = phi i64 [ 0, %entry ], [ %next_pos, %next_line ]
+  %at_end = icmp uge i64 %pos, %sl
+  br i1 %at_end, label %done, label %scan
+scan:
+  %i = phi i64 [ %pos, %loop ], [ %i_n, %scan_step ]
+  %s_end = icmp uge i64 %i, %sl
+  br i1 %s_end, label %emit_line, label %chk_nl
+chk_nl:
+  %cp = getelementptr i8, ptr %s, i64 %i
+  %ch = load i8, ptr %cp
+  %is_nl = icmp eq i8 %ch, 10
+  br i1 %is_nl, label %emit_line, label %scan_step
+scan_step:
+  %i_n = add i64 %i, 1
+  br label %scan
+emit_line:
+  %has_cr_chk = icmp ugt i64 %i, %pos
+  br i1 %has_cr_chk, label %chk_cr, label %push_line
+chk_cr:
+  %im1 = sub i64 %i, 1
+  %crp = getelementptr i8, ptr %s, i64 %im1
+  %crc = load i8, ptr %crp
+  %is_cr = icmp eq i8 %crc, 13
+  %end_adj = select i1 %is_cr, i64 %im1, i64 %i
+  br label %push_line
+push_line:
+  %line_end = phi i64 [ %i, %emit_line ], [ %end_adj, %chk_cr ]
+  %llen = sub i64 %line_end, %pos
+  %lsrc = getelementptr i8, ptr %s, i64 %pos
+  %lstr = call ptr @up_str_copy_scope(ptr %lsrc, i64 %llen)
+  %slot = call ptr @up_list_push_slot(i64 %h, i32 0, i32 0)
+  store ptr %lstr, ptr %slot
+  br label %next_line
+next_line:
+  %next_pos = add i64 %i, 1
+  br label %loop
+done:
+  ret i64 %h
+}
+
+define internal i64 @up_str_chars(ptr %s) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %sl = call i64 @strlen(ptr %s)
+  br label %loop
+loop:
+  %pos = phi i64 [ 0, %entry ], [ %next_pos, %emit ]
+  %done = icmp uge i64 %pos, %sl
+  br i1 %done, label %ret, label %body
+body:
+  %p = getelementptr i8, ptr %s, i64 %pos
+  %b0 = load i8, ptr %p
+  %u0 = zext i8 %b0 to i64
+  %is1 = icmp ult i64 %u0, 128
+  %m2 = and i64 %u0, 224
+  %is2 = icmp eq i64 %m2, 192
+  %m3 = and i64 %u0, 240
+  %is3 = icmp eq i64 %m3, 224
+  %m4 = and i64 %u0, 248
+  %is4 = icmp eq i64 %m4, 240
+  %w4 = select i1 %is4, i64 4, i64 1
+  %w3 = select i1 %is3, i64 3, i64 %w4
+  %w2 = select i1 %is2, i64 2, i64 %w3
+  %w0 = select i1 %is1, i64 1, i64 %w2
+  %rem = sub i64 %sl, %pos
+  %clamp = icmp ugt i64 %w0, %rem
+  %w = select i1 %clamp, i64 %rem, i64 %w0
+  br label %emit
+emit:
+  %cs = call ptr @up_str_copy_scope(ptr %p, i64 %w)
+  %slot = call ptr @up_list_push_slot(i64 %h, i32 0, i32 0)
+  store ptr %cs, ptr %slot
+  %next_pos = add i64 %pos, %w
+  br label %loop
+ret:
+  ret i64 %h
+}
+
 ; =====================================================================
 ; 2. CancelToken & FlowGroup (channel-propagated multi-upflow orchestration)
 ; =====================================================================

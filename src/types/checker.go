@@ -374,8 +374,8 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 		}
 	}
 	if ref.Optional {
-		if base.Kind != KindClass && base.Kind != KindInterface && base.Kind != KindList && base.Kind != KindMap && base.Kind != KindWeak {
-			c.errorf(ref.Pos, "optional '?' is only supported on class, interface, list, map, and weak types, got %s", base)
+		if base.Kind != KindClass && base.Kind != KindInterface && base.Kind != KindList && base.Kind != KindMap && base.Kind != KindWeak && base.Kind != KindString {
+			c.errorf(ref.Pos, "optional '?' is only supported on class, interface, list, map, str, and weak types, got %s", base)
 			return TypeInvalid
 		}
 		return OptionalOf(base)
@@ -2461,6 +2461,44 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 			return c.checkMapMethod(call, objType, fa.Field, argTypes)
 		}
 
+		// 0.8 Optional helper methods (isNil, isSome, unwrapOr, expect)
+		if objType.Kind == KindOptional || objType.Kind == KindNil {
+			elem := objType.Elem
+			if elem == nil {
+				elem = TypeNil
+			}
+			switch fa.Field {
+			case "isNil", "is_nil":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.isNil() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "opt_is_nil"})
+				return TypeBool
+			case "isSome", "is_some":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.isSome() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "opt_is_some"})
+				return TypeBool
+			case "unwrapOr", "unwrap_or":
+				if len(argTypes) != 1 {
+					c.errorf(call.Pos, "%s.unwrapOr(default) expects 1 argument", objType)
+					return elem
+				}
+				if elem == TypeNil {
+					elem = argTypes[0]
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "opt_unwrap_or", TargetType: elem})
+				return elem
+			case "expect":
+				if len(argTypes) != 1 || (argTypes[0].Kind != KindString && argTypes[0].Kind != KindInvalid) {
+					c.errorf(call.Pos, "%s.expect(msg) expects 1 string argument", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "opt_expect", TargetType: elem})
+				return elem
+			}
+		}
+
 		// 0.9 Universal conversion chaining: `x.to<TargetType>([args...])`
 		if fa.Field == "to" && len(call.TypeArgs) == 1 {
 			dst := c.resolveTypeRef(call.TypeArgs[0])
@@ -2499,6 +2537,10 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 		// 1.2 Built-in string instance methods (contains, starts_with, slice, split, replace, trim, ...)
 		unwrappedObj := objType.UnwrapFreeze()
 		if unwrappedObj.Kind == KindString {
+			if (fa.Field == "isEmpty" || fa.Field == "is_empty") && len(argTypes) == 0 {
+				c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "str_is_empty"})
+				return TypeBool
+			}
 			if (fa.Field == "readN" || fa.Field == "read_n") && len(argTypes) == 2 {
 				if !argTypes[0].IsInteger() || !argTypes[1].IsInteger() {
 					c.errorf(call.Pos, "str.%s(offset, n) expects two integer arguments", fa.Field)
@@ -2555,6 +2597,31 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				}
 				c.errorf(call.Pos, "%s.to_str() takes no arguments", unwrappedObj)
 				return TypeInvalid
+			case "countOnes", "count_ones", "leadingZeros", "leading_zeros", "trailingZeros", "trailing_zeros", "swapBytes", "swap_bytes":
+				if unwrappedObj.IsInteger() && len(argTypes) == 0 {
+					bn := fa.Field
+					switch bn {
+					case "countOnes":
+						bn = "count_ones"
+					case "leadingZeros":
+						bn = "leading_zeros"
+					case "trailingZeros":
+						bn = "trailing_zeros"
+					case "swapBytes":
+						bn = "swap_bytes"
+					}
+					c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: bn})
+					return TypeInt
+				}
+			case "rotateLeft", "rotate_left", "rotateRight", "rotate_right":
+				if unwrappedObj.IsInteger() && len(argTypes) == 1 && argTypes[0].IsInteger() {
+					bn := "rotate_left"
+					if fa.Field == "rotateRight" || fa.Field == "rotate_right" {
+						bn = "rotate_right"
+					}
+					c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: bn})
+					return TypeInt
+				}
 			}
 		}
 
@@ -2614,7 +2681,7 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				dst := ListOf(elemType)
 				c.setCallTarget(call, &CallTarget{Kind: CallConvertTo, TargetType: dst})
 				return dst
-			case "to_array":
+			case "to_array", "toArray":
 				if len(call.Args) != 1 {
 					c.errorf(call.Pos, "%s.to_array(N) expects 1 constant positive integer length argument", objType)
 					return TypeInvalid
@@ -2627,6 +2694,161 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				dst := ArrayOf(elemType, lit.Value)
 				c.setCallTarget(call, &CallTarget{Kind: CallConvertTo, TargetType: dst})
 				return dst
+			case "len":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.len() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "len", ListElem: elemType})
+				return TypeInt
+			case "cap":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.cap() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "cap", ListElem: elemType})
+				return TypeInt
+			case "isEmpty", "is_empty":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.isEmpty() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "is_empty", ListElem: elemType})
+				return TypeBool
+			case "clear":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "clear()")
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.clear() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "clear", ListElem: elemType})
+				return TypeNil
+			case "reserve":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "reserve()")
+				if len(argTypes) != 1 || !argTypes[0].IsInteger() {
+					c.errorf(call.Pos, "%s.reserve(n) expects 1 int argument", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "reserve", ListElem: elemType})
+				return TypeNil
+			case "first":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.first() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "first", ListElem: elemType})
+				return elemType
+			case "last":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.last() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "last", ListElem: elemType})
+				return elemType
+			case "contains":
+				if len(argTypes) != 1 || !IsAssignable(elemType, argTypes[0]) {
+					c.errorf(call.Pos, "%s.contains(v) expects 1 argument of type %s", objType, elemType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "contains", ListElem: elemType})
+				return TypeBool
+			case "indexOf", "index_of":
+				if len(argTypes) != 1 || !IsAssignable(elemType, argTypes[0]) {
+					c.errorf(call.Pos, "%s.indexOf(v) expects 1 argument of type %s", objType, elemType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "index_of", ListElem: elemType})
+				return TypeInt
+			case "reverse":
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "reverse()")
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.reverse() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "reverse", ListElem: elemType})
+				return TypeNil
+			case "sort":
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "sort()")
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.sort() takes no arguments", objType)
+				}
+				if elemType.Kind != KindInt && elemType.Kind != KindFloat && elemType.Kind != KindString {
+					c.errorf(call.Pos, "%s.sort() requires int, float, or str elements", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "sort", ListElem: elemType})
+				return TypeNil
+			case "insert":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "insert()")
+				if len(argTypes) != 2 || !argTypes[0].IsInteger() || !IsAssignable(elemType, argTypes[1]) {
+					c.errorf(call.Pos, "%s.insert(idx, val) expects (int, %s)", objType, elemType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "insert", ListElem: elemType})
+				return TypeNil
+			case "remove":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "remove()")
+				if len(argTypes) != 1 || !argTypes[0].IsInteger() {
+					c.errorf(call.Pos, "%s.remove(idx) expects 1 int index", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "remove", ListElem: elemType})
+				return elemType
+			case "swapRemove", "swap_remove":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "swapRemove()")
+				if len(argTypes) != 1 || !argTypes[0].IsInteger() {
+					c.errorf(call.Pos, "%s.swapRemove(idx) expects 1 int index", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "swap_remove", ListElem: elemType})
+				return elemType
+			case "slice":
+				if len(argTypes) != 2 || !argTypes[0].IsInteger() || !argTypes[1].IsInteger() {
+					c.errorf(call.Pos, "%s.slice(start, end) expects 2 int arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "slice", ListElem: elemType})
+				return ListOf(elemType)
+			case "clone":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.clone() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "clone", ListElem: elemType})
+				return ListOf(elemType)
+			case "extend":
+				if objType.IsFixedArray() {
+					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
+				}
+				c.checkNotFrozenTarget(fa.Object, call.Pos, "extend()")
+				if len(argTypes) != 1 || argTypes[0].BaseListElem() == nil {
+					c.errorf(call.Pos, "%s.extend(other) expects 1 list argument", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "extend", ListElem: elemType})
+				return TypeNil
+			case "join":
+				if elemType.Kind != KindString || len(argTypes) != 1 || argTypes[0].Kind != KindString {
+					c.errorf(call.Pos, "list<str>.join(sep) expects a list<str> receiver and 1 str separator")
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "join", ListElem: elemType})
+				return TypeString
+			case "minVal":
+				if elemType.Kind == KindInt {
+					c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "min_val_i64", ListElem: elemType})
+					return TypeInt
+				}
+				if elemType.Kind == KindFloat {
+					c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "min_val", ListElem: elemType})
+					return TypeFloat
+				}
+			case "maxVal":
+				if elemType.Kind == KindInt {
+					c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "max_val_i64", ListElem: elemType})
+					return TypeInt
+				}
+				if elemType.Kind == KindFloat {
+					c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "max_val", ListElem: elemType})
+					return TypeFloat
+				}
 			case "push":
 				if objType.IsFixedArray() {
 					c.errorf(call.Pos, "cannot mutate length of fixed-size %s (convert via .to<list<%s>>() first)", objType, elemType)
@@ -3139,12 +3361,170 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		return TypeString, true
 
-	case "read_line":
+	case "read_line", "readLine":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "read_line"})
 		if len(argTypes) != 0 {
-			c.errorf(call.Pos, "read_line() takes no arguments")
+			c.errorf(call.Pos, "readLine() takes no arguments")
 		}
 		return TypeString, true
+
+	case "dbg":
+		if len(argTypes) != 1 {
+			c.errorf(call.Pos, "dbg(val) expects 1 argument, got %d", len(argTypes))
+			return TypeInvalid, true
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "dbg"})
+		return argTypes[0], true
+
+	case "todo", "unreachable":
+		if len(argTypes) > 1 || (len(argTypes) == 1 && argTypes[0].Kind != KindString && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "%s([msg]) expects 0 or 1 string argument", name)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: name})
+		return TypeNil, true
+
+	case "chr":
+		if len(argTypes) != 1 || (!argTypes[0].IsInteger() && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "chr(codepoint) expects 1 int argument")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "chr"})
+		return TypeString, true
+
+	case "ord":
+		if len(argTypes) != 1 || (argTypes[0].Kind != KindString && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "ord(str) expects 1 string argument")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "ord"})
+		return TypeInt, true
+
+	case "cap":
+		if len(argTypes) != 1 {
+			c.errorf(call.Pos, "cap(x) expects 1 list or map argument")
+			return TypeInt, true
+		}
+		mk, _ := argTypes[0].BaseMapTypes()
+		if argTypes[0].BaseListElem() == nil && mk == nil && argTypes[0].Kind != KindInvalid {
+			c.errorf(call.Pos, "cap() expects 1 list or map argument")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "cap"})
+		return TypeInt, true
+
+	case "clear":
+		if len(argTypes) != 1 {
+			c.errorf(call.Pos, "clear(x) expects 1 list or map argument")
+			return TypeNil, true
+		}
+		c.checkNotFrozenTarget(call.Args[0], call.Pos, "clear()")
+		if argTypes[0].IsFixedArray() {
+			c.errorf(call.Pos, "cannot call clear() on fixed-size %s", argTypes[0])
+		}
+		mk, _ := argTypes[0].BaseMapTypes()
+		if argTypes[0].BaseListElem() == nil && mk == nil && argTypes[0].Kind != KindInvalid {
+			c.errorf(call.Pos, "clear() expects 1 list or map argument")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "clear"})
+		return TypeNil, true
+
+	case "copy":
+		if len(argTypes) != 2 || argTypes[0].BaseListElem() == nil || argTypes[1].BaseListElem() == nil {
+			c.errorf(call.Pos, "copy(dst, src) expects 2 list arguments")
+		} else {
+			c.checkNotFrozenTarget(call.Args[0], call.Pos, "copy()")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "copy"})
+		return TypeInt, true
+
+	case "mapCap", "map_cap":
+		if len(argTypes) != 1 {
+			c.errorf(call.Pos, "mapCap(m) expects 1 map argument")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "map_cap"})
+		return TypeInt, true
+
+	case "isNil", "is_nil":
+		if len(argTypes) != 1 {
+			c.errorf(call.Pos, "isNil(x) expects 1 argument")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "is_nil"})
+		return TypeBool, true
+
+	case "isSome", "is_some":
+		if len(argTypes) != 1 {
+			c.errorf(call.Pos, "isSome(x) expects 1 argument")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "is_some"})
+		return TypeBool, true
+
+	case "unwrapOr", "unwrap_or":
+		if len(argTypes) != 2 {
+			c.errorf(call.Pos, "unwrapOr(x, default) expects 2 arguments")
+			return TypeInvalid, true
+		}
+		resT := argTypes[1]
+		if argTypes[0].Kind == KindOptional && argTypes[0].Elem != nil {
+			resT = argTypes[0].Elem
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "unwrap_or", TargetType: resT})
+		return resT, true
+
+	case "expect":
+		if len(argTypes) != 2 || (argTypes[1].Kind != KindString && argTypes[1].Kind != KindInvalid) {
+			c.errorf(call.Pos, "expect(x, msg) expects (optional, str)")
+			return TypeInvalid, true
+		}
+		resT := argTypes[0]
+		if resT.Kind == KindOptional && resT.Elem != nil {
+			resT = resT.Elem
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "expect", TargetType: resT})
+		return resT, true
+
+	case "floor", "ceil", "round", "trunc":
+		if len(argTypes) != 1 || (!argTypes[0].IsNumeric() && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "%s(x) expects 1 numeric argument", name)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: name})
+		return TypeFloat, true
+
+	case "pow":
+		if len(argTypes) != 2 || !argTypes[0].IsNumeric() || !argTypes[1].IsNumeric() {
+			c.errorf(call.Pos, "pow(base, exp) expects 2 numeric arguments")
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "pow"})
+		return TypeFloat, true
+
+	case "sign":
+		if len(argTypes) != 1 || (!argTypes[0].IsNumeric() && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "sign(x) expects 1 numeric argument")
+			return TypeInvalid, true
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "sign"})
+		return argTypes[0], true
+
+	case "isNaN", "is_nan", "isInf", "is_inf", "isFinite", "is_finite":
+		bn := "is_nan"
+		if name == "isInf" || name == "is_inf" {
+			bn = "is_inf"
+		} else if name == "isFinite" || name == "is_finite" {
+			bn = "is_finite"
+		}
+		if len(argTypes) != 1 || (!argTypes[0].IsNumeric() && argTypes[0].Kind != KindInvalid) {
+			c.errorf(call.Pos, "%s(x) expects 1 numeric argument", name)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: bn})
+		return TypeBool, true
+
+	case "clamp":
+		if len(argTypes) != 3 || (!argTypes[0].IsNumeric() && argTypes[0].Kind != KindString) {
+			c.errorf(call.Pos, "clamp(x, lo, hi) expects 3 matching numeric or str arguments")
+			return TypeInvalid, true
+		}
+		resT := argTypes[0]
+		if argTypes[1].Kind == KindFloat || argTypes[2].Kind == KindFloat {
+			resT = TypeFloat
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "clamp", TargetType: resT})
+		return resT, true
 
 	case "sleep":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "sleep"})
@@ -3187,7 +3567,22 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		return ListOf(elem), true
 
-	case "assert_eq", "assert_ne":
+	case "assert_eq", "assertEq", "assert_ne", "assertNe", "assert_lt", "assertLt", "assert_le", "assertLe", "assert_gt", "assertGt", "assert_ge", "assertGe":
+		bn := name
+		switch bn {
+		case "assertEq":
+			bn = "assert_eq"
+		case "assertNe":
+			bn = "assert_ne"
+		case "assertLt":
+			bn = "assert_lt"
+		case "assertLe":
+			bn = "assert_le"
+		case "assertGt":
+			bn = "assert_gt"
+		case "assertGe":
+			bn = "assert_ge"
+		}
 		if len(argTypes) < 2 || len(argTypes) > 3 {
 			c.errorf(call.Pos, "%s(actual, expected [, message]) expects 2 or 3 arguments, got %d", name, len(argTypes))
 			return TypeNil, true
@@ -3195,12 +3590,24 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		if len(argTypes) == 3 && argTypes[2].Kind != KindString && argTypes[2].Kind != KindInvalid {
 			c.errorf(call.Args[2].NodePos(), "%s() message must be str, got %s", name, argTypes[2])
 		}
-		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: name})
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: bn})
 		return TypeNil, true
 
-	case "assert_no_leak":
+	case "assert_true", "assertTrue", "assert_false", "assertFalse":
+		bn := "assert_true"
+		if name == "assert_false" || name == "assertFalse" {
+			bn = "assert_false"
+		}
+		if len(argTypes) < 1 || len(argTypes) > 2 {
+			c.errorf(call.Pos, "%s(cond [, message]) expects 1 or 2 arguments", name)
+			return TypeNil, true
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: bn})
+		return TypeNil, true
+
+	case "assert_no_leak", "assertNoLeak":
 		if len(argTypes) != 0 {
-			c.errorf(call.Pos, "assert_no_leak() takes no arguments")
+			c.errorf(call.Pos, "assertNoLeak() takes no arguments")
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "assert_no_leak"})
 		return TypeNil, true
@@ -3252,13 +3659,16 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 
 	case "min", "max":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: name})
-		if len(argTypes) != 2 || !argTypes[0].IsNumeric() || !argTypes[0].Equal(argTypes[1]) {
-			c.errorf(call.Pos, "%s() expects 2 matching numeric arguments", name)
+		if len(argTypes) != 2 || (!(argTypes[0].IsNumeric() && argTypes[1].IsNumeric()) && !(argTypes[0].Kind == KindString && argTypes[1].Kind == KindString)) {
+			c.errorf(call.Pos, "%s() expects 2 matching numeric or str arguments", name)
 			return TypeInvalid, true
+		}
+		if argTypes[0].Kind == KindFloat || argTypes[1].Kind == KindFloat {
+			return TypeFloat, true
 		}
 		return argTypes[0], true
 
-	case "format_float":
+	case "format_float", "formatFloat":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "format_float"})
 		if len(argTypes) != 2 || (argTypes[0].Kind != KindFloat && argTypes[0].Kind != KindInvalid) || (argTypes[1].Kind != KindInt && argTypes[1].Kind != KindInvalid) {
 			c.errorf(call.Pos, "format_float(val, precision) expects (float, int)")
@@ -3365,7 +3775,7 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		return TypeInt, true
 
-	case "is_frozen":
+	case "is_frozen", "isFrozen":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "is_frozen"})
 		if len(argTypes) != 1 {
 			c.errorf(call.Pos, "is_frozen() expects 1 argument, got %d", len(argTypes))

@@ -11,6 +11,9 @@ declare ptr @calloc(i64, i64)
 declare ptr @realloc(ptr, i64)
 declare void @free(ptr)
 declare ptr @memcpy(ptr, ptr, i64)
+declare ptr @memmove(ptr, ptr, i64)
+declare ptr @memset(ptr, i32, i64)
+declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 declare i32 @memcmp(ptr, ptr, i64)
 declare i64 @strlen(ptr)
 declare i32 @strcmp(ptr, ptr)
@@ -100,6 +103,9 @@ declare double @llvm.fabs.f64(double)
 @.rt_err_drop_nil  = private unnamed_addr constant [22 x i8] c"cannot down nil value\00", align 1
 @.rt_err_dblfree   = private unnamed_addr constant [29 x i8] c"double-free detected in down\00", align 1
 @.rt_err_task_dbl  = private unnamed_addr constant [33 x i8] c"upflow was already downed/joined\00", align 1
+@.rt_err_empty_list = private unnamed_addr constant [24 x i8] c"operation on empty list\00", align 1
+@.rt_err_todo      = private unnamed_addr constant [20 x i8] c"not yet implemented\00", align 1
+@.rt_err_unreach   = private unnamed_addr constant [25 x i8] c"entered unreachable code\00", align 1
 @.rt_err_bounds    = private unnamed_addr constant [20 x i8] c"index out of bounds\00", align 1
 @.rt_err_pop_empty = private unnamed_addr constant [23 x i8] c"pop() on an empty list\00", align 1
 @.rt_err_frozen_list = private unnamed_addr constant [26 x i8] c"cannot mutate frozen list\00", align 1
@@ -3807,5 +3813,1149 @@ entry:
   %r = call i32 @putchar(i32 10)
   %f = call i32 @fflush(ptr null)
   ret void
+}
+
+define internal i64 @up_list_cap(i64 %h, i32 %line, i32 %col) alwaysinline {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %cp = getelementptr %UpList, ptr %pay, i32 0, i32 2
+  %cap = load i64, ptr %cp, !tbaa !15
+  ret i64 %cap
+}
+
+define internal void @up_list_reserve(i64 %h, i64 %additional, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %neg = icmp sle i64 %additional, 0
+  br i1 %neg, label %done, label %chk
+chk:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %cp = getelementptr %UpList, ptr %pay, i32 0, i32 2
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %len = load i64, ptr %lp
+  %cap = load i64, ptr %cp
+  %esz = load i64, ptr %esp
+  %req = add i64 %len, %additional
+  %ovf0 = icmp slt i64 %req, %len
+  br i1 %ovf0, label %oom, label %cmp_cap
+cmp_cap:
+  %need = icmp sgt i64 %req, %cap
+  br i1 %need, label %grow, label %done
+grow:
+  %dbl = shl i64 %cap, 1
+  %use_req = icmp sgt i64 %req, %dbl
+  %ncap = select i1 %use_req, i64 %req, i64 %dbl
+  %gmul = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %ncap, i64 %esz)
+  %bytes = extractvalue { i64, i1 } %gmul, 0
+  %govf = extractvalue { i64, i1 } %gmul, 1
+  br i1 %govf, label %oom, label %do_realloc
+do_realloc:
+  %old = load ptr, ptr %dp
+  %nb = call ptr @realloc(ptr %old, i64 %bytes)
+  %ok = icmp ne ptr %nb, null
+  br i1 %ok, label %grow_ok, label %oom
+oom:
+  call void @up_oom()
+  unreachable
+grow_ok:
+  store ptr %nb, ptr %dp
+  store i64 %ncap, ptr %cp
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_list_clear(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %ekp = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %ek = load i8, ptr %ekp
+  %is_h = icmp eq i8 %ek, 1
+  br i1 %is_h, label %free_h_loop, label %chk_s
+free_h_loop:
+  %hi = phi i64 [ %len, %cont ], [ %hi_dec, %free_h_body ]
+  %h_done = icmp eq i64 %hi, 0
+  br i1 %h_done, label %reset, label %free_h_body
+free_h_body:
+  %hi_dec = sub i64 %hi, 1
+  %hp = getelementptr i64, ptr %data, i64 %hi_dec
+  %hv = load i64, ptr %hp
+  store i64 0, ptr %hp
+  call void @up_overwrite(i64 %hv, i64 0, i32 0)
+  br label %free_h_loop
+chk_s:
+  %is_s = icmp eq i8 %ek, 2
+  br i1 %is_s, label %free_s_prep, label %reset
+free_s_prep:
+  %ow = call i32 @up_handle_owner_scope(i64 %h)
+  br label %free_s_loop
+free_s_loop:
+  %si = phi i64 [ %len, %free_s_prep ], [ %si_dec, %free_s_body ]
+  %s_done = icmp eq i64 %si, 0
+  br i1 %s_done, label %reset, label %free_s_body
+free_s_body:
+  %si_dec = sub i64 %si, 1
+  %sp_p = getelementptr ptr, ptr %data, i64 %si_dec
+  %sp = load ptr, ptr %sp_p
+  store ptr null, ptr %sp_p
+  call void @up_str_free_owned(ptr %sp, i32 %ow)
+  br label %free_s_loop
+reset:
+  store i64 0, ptr %lp
+  ret void
+}
+
+define internal void @up_list_reverse(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %esz = load i64, ptr %esp
+  %small = icmp ule i64 %len, 1
+  br i1 %small, label %done, label %init
+init:
+  %r0 = sub i64 %len, 1
+  %is1 = icmp eq i64 %esz, 1
+  br i1 %is1, label %loop1, label %loop8
+loop1:
+  %l1 = phi i64 [ 0, %init ], [ %l1_n, %body1 ]
+  %r1 = phi i64 [ %r0, %init ], [ %r1_n, %body1 ]
+  %c1 = icmp ult i64 %l1, %r1
+  br i1 %c1, label %body1, label %done
+body1:
+  %pa1 = getelementptr i8, ptr %data, i64 %l1
+  %pb1 = getelementptr i8, ptr %data, i64 %r1
+  %va1 = load i8, ptr %pa1
+  %vb1 = load i8, ptr %pb1
+  store i8 %vb1, ptr %pa1
+  store i8 %va1, ptr %pb1
+  %l1_n = add i64 %l1, 1
+  %r1_n = sub i64 %r1, 1
+  br label %loop1
+loop8:
+  %l8 = phi i64 [ 0, %init ], [ %l8_n, %body8 ]
+  %r8 = phi i64 [ %r0, %init ], [ %r8_n, %body8 ]
+  %c8 = icmp ult i64 %l8, %r8
+  br i1 %c8, label %body8, label %done
+body8:
+  %pa8 = getelementptr i64, ptr %data, i64 %l8
+  %pb8 = getelementptr i64, ptr %data, i64 %r8
+  %va8 = load i64, ptr %pa8
+  %vb8 = load i64, ptr %pb8
+  store i64 %vb8, ptr %pa8
+  store i64 %va8, ptr %pb8
+  %l8_n = add i64 %l8, 1
+  %r8_n = sub i64 %r8, 1
+  br label %loop8
+done:
+  ret void
+}
+
+define internal ptr @up_list_first_slot(i64 %h, i32 %line, i32 %col) inlinehint {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %data = load ptr, ptr %dp
+  ret ptr %data
+}
+
+define internal ptr @up_list_last_slot(i64 %h, i32 %line, i32 %col) inlinehint {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %data = load ptr, ptr %dp
+  %esz = load i64, ptr %esp
+  %last = sub i64 %len, 1
+  %off = mul i64 %last, %esz
+  %ep = getelementptr i8, ptr %data, i64 %off
+  ret ptr %ep
+}
+
+define internal ptr @up_list_insert_slot(i64 %h, i64 %idx, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %chk_bounds
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_bounds:
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %gt = icmp sgt i64 %idx, %len
+  %oob = or i1 %neg, %gt
+  br i1 %oob, label %err_oob, label %do_ins
+err_oob:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+do_ins:
+  %end_slot = call ptr @up_list_push_slot(i64 %h, i32 %line, i32 %col)
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %data = load ptr, ptr %dp
+  %esz = load i64, ptr %esp
+  %off = mul i64 %idx, %esz
+  %dst_p = getelementptr i8, ptr %data, i64 %off
+  %tail_cnt = sub i64 %len, %idx
+  %need_mv = icmp sgt i64 %tail_cnt, 0
+  br i1 %need_mv, label %shift, label %ret_p
+shift:
+  %dst_next = getelementptr i8, ptr %dst_p, i64 %esz
+  %mv_bytes = mul i64 %tail_cnt, %esz
+  %ign = call ptr @memmove(ptr %dst_next, ptr %dst_p, i64 %mv_bytes)
+  br label %ret_p
+ret_p:
+  ret ptr %dst_p
+}
+
+define internal i64 @up_list_remove(i64 %h, i64 %idx, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %chk_bounds
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_bounds:
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %ge = icmp sge i64 %idx, %len
+  %oob = or i1 %neg, %ge
+  br i1 %oob, label %err_oob, label %do_rem
+err_oob:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+do_rem:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %ekp = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %data = load ptr, ptr %dp
+  %esz = load i64, ptr %esp
+  %ek = load i8, ptr %ekp
+  %off = mul i64 %idx, %esz
+  %ep = getelementptr i8, ptr %data, i64 %off
+  %is1 = icmp eq i64 %esz, 1
+  br i1 %is1, label %ld1, label %ld8
+ld1:
+  %b1 = load i8, ptr %ep
+  %v1 = zext i8 %b1 to i64
+  br label %shift_chk
+ld8:
+  %v8 = load i64, ptr %ep
+  br label %shift_chk
+shift_chk:
+  %val = phi i64 [ %v1, %ld1 ], [ %v8, %ld8 ]
+  %nlen = sub i64 %len, 1
+  store i64 %nlen, ptr %lp
+  %tail = sub i64 %nlen, %idx
+  %need_mv = icmp sgt i64 %tail, 0
+  br i1 %need_mv, label %shift, label %demote_chk
+shift:
+  %src_p = getelementptr i8, ptr %ep, i64 %esz
+  %mv_bytes = mul i64 %tail, %esz
+  %ign = call ptr @memmove(ptr %ep, ptr %src_p, i64 %mv_bytes)
+  br label %demote_chk
+demote_chk:
+  %is_h = icmp eq i8 %ek, 1
+  br i1 %is_h, label %dem_h, label %chk_s
+dem_h:
+  call void @up_demote_if_unique(i64 %val)
+  ret i64 %val
+chk_s:
+  %is_s = icmp eq i8 %ek, 2
+  br i1 %is_s, label %dem_s, label %done
+dem_s:
+  %sp = inttoptr i64 %val to ptr
+  call void @up_str_demote_if_unique(ptr %sp)
+  ret i64 %val
+done:
+  ret i64 %val
+}
+
+define internal i64 @up_list_swap_remove(i64 %h, i64 %idx, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %chk_bounds
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_bounds:
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %ge = icmp sge i64 %idx, %len
+  %oob = or i1 %neg, %ge
+  br i1 %oob, label %err_oob, label %do_rem
+err_oob:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+do_rem:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %ekp = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %data = load ptr, ptr %dp
+  %esz = load i64, ptr %esp
+  %ek = load i8, ptr %ekp
+  %nlen = sub i64 %len, 1
+  store i64 %nlen, ptr %lp
+  %off = mul i64 %idx, %esz
+  %ep = getelementptr i8, ptr %data, i64 %off
+  %loff = mul i64 %nlen, %esz
+  %lep = getelementptr i8, ptr %data, i64 %loff
+  %is1 = icmp eq i64 %esz, 1
+  br i1 %is1, label %sw1, label %sw8
+sw1:
+  %b1 = load i8, ptr %ep
+  %lb1 = load i8, ptr %lep
+  store i8 %lb1, ptr %ep
+  %v1 = zext i8 %b1 to i64
+  br label %demote_chk
+sw8:
+  %v8 = load i64, ptr %ep
+  %lv8 = load i64, ptr %lep
+  store i64 %lv8, ptr %ep
+  br label %demote_chk
+demote_chk:
+  %val = phi i64 [ %v1, %sw1 ], [ %v8, %sw8 ]
+  %is_h = icmp eq i8 %ek, 1
+  br i1 %is_h, label %dem_h, label %chk_s
+dem_h:
+  call void @up_demote_if_unique(i64 %val)
+  ret i64 %val
+chk_s:
+  %is_s = icmp eq i8 %ek, 2
+  br i1 %is_s, label %dem_s, label %done
+dem_s:
+  %sp = inttoptr i64 %val to ptr
+  call void @up_str_demote_if_unique(ptr %sp)
+  ret i64 %val
+done:
+  ret i64 %val
+}
+
+define internal i64 @up_list_index_of(i64 %h, i64 %val_bits) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 0, i32 0)
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %ekp = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %esz = load i64, ptr %esp
+  %ek = load i8, ptr %ekp
+  %is_s = icmp eq i8 %ek, 2
+  %is1 = icmp eq i64 %esz, 1
+  %target_sp = inttoptr i64 %val_bits to ptr
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %not_found, label %body
+body:
+  br i1 %is_s, label %cmp_s, label %chk1
+cmp_s:
+  %sp_p = getelementptr ptr, ptr %data, i64 %i
+  %sp = load ptr, ptr %sp_p
+  %scmp = call i32 @up_str_cmp(ptr %sp, ptr %target_sp)
+  %seq = icmp eq i32 %scmp, 0
+  br i1 %seq, label %found, label %latch
+chk1:
+  br i1 %is1, label %cmp1, label %cmp8
+cmp1:
+  %bp = getelementptr i8, ptr %data, i64 %i
+  %bv = load i8, ptr %bp
+  %bv64 = zext i8 %bv to i64
+  %beq = icmp eq i64 %bv64, %val_bits
+  br i1 %beq, label %found, label %latch
+cmp8:
+  %ip = getelementptr i64, ptr %data, i64 %i
+  %iv = load i64, ptr %ip
+  %ieq = icmp eq i64 %iv, %val_bits
+  br i1 %ieq, label %found, label %latch
+latch:
+  %i_n = add i64 %i, 1
+  br label %loop
+found:
+  ret i64 %i
+not_found:
+  ret i64 -1
+}
+
+define internal i1 @up_list_contains(i64 %h, i64 %val_bits) inlinehint {
+entry:
+  %idx = call i64 @up_list_index_of(i64 %h, i64 %val_bits)
+  %ok = icmp sge i64 %idx, 0
+  ret i1 %ok
+}
+
+define internal i64 @up_list_slice(i64 %h, i64 %start_in, i64 %end_in, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %ekp = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %esz = load i64, ptr %esp
+  %ek = load i8, ptr %ekp
+  %s_neg = icmp slt i64 %start_in, 0
+  %st0 = select i1 %s_neg, i64 0, i64 %start_in
+  %s_gt = icmp sgt i64 %st0, %len
+  %st = select i1 %s_gt, i64 %len, i64 %st0
+  %e_neg = icmp slt i64 %end_in, 0
+  %en0 = select i1 %e_neg, i64 0, i64 %end_in
+  %e_gt = icmp sgt i64 %en0, %len
+  %en = select i1 %e_gt, i64 %len, i64 %en0
+  %empty = icmp sge i64 %st, %en
+  %cnt = select i1 %empty, i64 0, i64 1
+  %diff = sub i64 %en, %st
+  %n = select i1 %empty, i64 0, i64 %diff
+  %sc = call i32 @up_scope_current()
+  %out = call i64 @up_list_new(i32 %sc, i64 %n, i64 %esz, i8 %ek, i32 %line, i32 %col)
+  %is0 = icmp eq i64 %n, 0
+  br i1 %is0, label %done, label %copy_data
+copy_data:
+  %opay = call ptr @up_deref(i64 %out, i32 2147483647, i32 %line, i32 %col)
+  %odp = getelementptr %UpList, ptr %opay, i32 0, i32 0
+  %odata = load ptr, ptr %odp
+  %soff = mul i64 %st, %esz
+  %src_p = getelementptr i8, ptr %data, i64 %soff
+  %bytes = mul i64 %n, %esz
+  %ign = call ptr @memcpy(ptr %odata, ptr %src_p, i64 %bytes)
+  %is_h = icmp eq i8 %ek, 1
+  br i1 %is_h, label %mark_h_loop, label %chk_s
+mark_h_loop:
+  %hi = phi i64 [ 0, %copy_data ], [ %hi_n, %mark_h_body ]
+  %hd = icmp uge i64 %hi, %n
+  br i1 %hd, label %done, label %mark_h_body
+mark_h_body:
+  %hp = getelementptr i64, ptr %odata, i64 %hi
+  %hv = load i64, ptr %hp
+  call void @up_mark_shared(i64 %hv)
+  call void @up_promote(i64 %hv, i32 %sc)
+  %hi_n = add i64 %hi, 1
+  br label %mark_h_loop
+chk_s:
+  %is_s = icmp eq i8 %ek, 2
+  br i1 %is_s, label %mark_s_loop, label %done
+mark_s_loop:
+  %si = phi i64 [ 0, %chk_s ], [ %si_n, %mark_s_body ]
+  %sd = icmp uge i64 %si, %n
+  br i1 %sd, label %done, label %mark_s_body
+mark_s_body:
+  %sp_p = getelementptr ptr, ptr %odata, i64 %si
+  %sp = load ptr, ptr %sp_p
+  call void @up_str_mark_shared(ptr %sp)
+  call void @up_str_promote(ptr %sp, i32 %sc)
+  %si_n = add i64 %si, 1
+  br label %mark_s_loop
+done:
+  ret i64 %out
+}
+
+define internal i64 @up_list_clone(i64 %h, i32 %line, i32 %col) inlinehint {
+entry:
+  %len = call i64 @up_list_len(i64 %h, i32 %line, i32 %col)
+  %out = call i64 @up_list_slice(i64 %h, i64 0, i64 %len, i32 %line, i32 %col)
+  ret i64 %out
+}
+
+define internal i64 @up_list_copy(i64 %dst, i64 %src, i32 %line, i32 %col) {
+entry:
+  %dp_pay = call ptr @up_deref(i64 %dst, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %dp_pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %sp_pay = call ptr @up_deref(i64 %src, i32 2147483647, i32 %line, i32 %col)
+  %dlp = getelementptr %UpList, ptr %dp_pay, i32 0, i32 1
+  %slp = getelementptr %UpList, ptr %sp_pay, i32 0, i32 1
+  %dlen = load i64, ptr %dlp
+  %slen = load i64, ptr %slp
+  %use_d = icmp ult i64 %dlen, %slen
+  %n = select i1 %use_d, i64 %dlen, i64 %slen
+  %z = icmp eq i64 %n, 0
+  %same = icmp eq i64 %dst, %src
+  %skip = or i1 %z, %same
+  br i1 %skip, label %ret_n, label %prep
+prep:
+  %ddp = getelementptr %UpList, ptr %dp_pay, i32 0, i32 0
+  %sdp = getelementptr %UpList, ptr %sp_pay, i32 0, i32 0
+  %esp = getelementptr %UpList, ptr %dp_pay, i32 0, i32 3
+  %ekp = getelementptr %UpList, ptr %dp_pay, i32 0, i32 4
+  %ddata = load ptr, ptr %ddp
+  %sdata = load ptr, ptr %sdp
+  %esz = load i64, ptr %esp
+  %ek = load i8, ptr %ekp
+  %is_h = icmp eq i8 %ek, 1
+  br i1 %is_h, label %copy_h_prep, label %chk_s
+copy_h_prep:
+  %dsc_h = call i32 @up_handle_owner_scope(i64 %dst)
+  br label %copy_h_loop
+copy_h_loop:
+  %hi = phi i64 [ 0, %copy_h_prep ], [ %hi_n, %copy_h_body ]
+  %hd = icmp uge i64 %hi, %n
+  br i1 %hd, label %ret_n, label %copy_h_body
+copy_h_body:
+  %dhp = getelementptr i64, ptr %ddata, i64 %hi
+  %shp = getelementptr i64, ptr %sdata, i64 %hi
+  %old_h = load i64, ptr %dhp
+  %new_h = load i64, ptr %shp
+  call void @up_mark_shared(i64 %new_h)
+  call void @up_overwrite(i64 %old_h, i64 %new_h, i32 %dsc_h)
+  store i64 %new_h, ptr %dhp
+  %hi_n = add i64 %hi, 1
+  br label %copy_h_loop
+chk_s:
+  %is_s = icmp eq i8 %ek, 2
+  br i1 %is_s, label %copy_s_prep, label %copy_prim
+copy_s_prep:
+  %dsc_s = call i32 @up_handle_owner_scope(i64 %dst)
+  br label %copy_s_loop
+copy_s_loop:
+  %si = phi i64 [ 0, %copy_s_prep ], [ %si_n, %copy_s_body ]
+  %sd = icmp uge i64 %si, %n
+  br i1 %sd, label %ret_n, label %copy_s_body
+copy_s_body:
+  %dsp_p = getelementptr ptr, ptr %ddata, i64 %si
+  %ssp_p = getelementptr ptr, ptr %sdata, i64 %si
+  %old_s = load ptr, ptr %dsp_p
+  %new_s = load ptr, ptr %ssp_p
+  %ow_s = call ptr @up_str_overwrite(ptr %old_s, ptr %new_s, i32 %dsc_s, i1 true)
+  store ptr %ow_s, ptr %dsp_p
+  %si_n = add i64 %si, 1
+  br label %copy_s_loop
+copy_prim:
+  %bytes = mul i64 %n, %esz
+  %ign = call ptr @memmove(ptr %ddata, ptr %sdata, i64 %bytes)
+  br label %ret_n
+ret_n:
+  ret i64 %n
+}
+
+; In-place O(N log N) heapsort for list<int>, list<float>, list<str> (O(1) stack, zero alloc)
+define internal void @up_sift_i64(ptr %data, i64 %start, i64 %end) {
+entry:
+  br label %loop
+loop:
+  %root = phi i64 [ %start, %entry ], [ %sw, %do_swap ]
+  %c1 = shl i64 %root, 1
+  %left = add i64 %c1, 1
+  %has_l = icmp slt i64 %left, %end
+  br i1 %has_l, label %chk_l, label %done
+chk_l:
+  %rp = getelementptr i64, ptr %data, i64 %root
+  %lp = getelementptr i64, ptr %data, i64 %left
+  %rv = load i64, ptr %rp
+  %lv = load i64, ptr %lp
+  %l_gt = icmp sgt i64 %lv, %rv
+  %sw0 = select i1 %l_gt, i64 %left, i64 %root
+  %swv0 = select i1 %l_gt, i64 %lv, i64 %rv
+  %right = add i64 %left, 1
+  %has_r = icmp slt i64 %right, %end
+  br i1 %has_r, label %chk_r, label %decide
+chk_r:
+  %rgp = getelementptr i64, ptr %data, i64 %right
+  %rgv = load i64, ptr %rgp
+  %r_gt = icmp sgt i64 %rgv, %swv0
+  %sw1 = select i1 %r_gt, i64 %right, i64 %sw0
+  br label %decide
+decide:
+  %sw = phi i64 [ %sw0, %chk_l ], [ %sw1, %chk_r ]
+  %same = icmp eq i64 %sw, %root
+  br i1 %same, label %done, label %do_swap
+do_swap:
+  %swp = getelementptr i64, ptr %data, i64 %sw
+  %sw_val = load i64, ptr %swp
+  store i64 %sw_val, ptr %rp
+  store i64 %rv, ptr %swp
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_i64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_i64(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr i64, ptr %data, i64 0
+  %pe = getelementptr i64, ptr %data, i64 %end_dec
+  %v0 = load i64, ptr %p0
+  %ve = load i64, ptr %pe
+  store i64 %ve, ptr %p0
+  store i64 %v0, ptr %pe
+  call void @up_sift_i64(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
+define internal void @up_sift_f64(ptr %data, i64 %start, i64 %end) {
+entry:
+  br label %loop
+loop:
+  %root = phi i64 [ %start, %entry ], [ %sw, %do_swap ]
+  %c1 = shl i64 %root, 1
+  %left = add i64 %c1, 1
+  %has_l = icmp slt i64 %left, %end
+  br i1 %has_l, label %chk_l, label %done
+chk_l:
+  %rp = getelementptr double, ptr %data, i64 %root
+  %lp = getelementptr double, ptr %data, i64 %left
+  %rv = load double, ptr %rp
+  %lv = load double, ptr %lp
+  %l_gt = fcmp ogt double %lv, %rv
+  %sw0 = select i1 %l_gt, i64 %left, i64 %root
+  %swv0 = select i1 %l_gt, double %lv, double %rv
+  %right = add i64 %left, 1
+  %has_r = icmp slt i64 %right, %end
+  br i1 %has_r, label %chk_r, label %decide
+chk_r:
+  %rgp = getelementptr double, ptr %data, i64 %right
+  %rgv = load double, ptr %rgp
+  %r_gt = fcmp ogt double %rgv, %swv0
+  %sw1 = select i1 %r_gt, i64 %right, i64 %sw0
+  br label %decide
+decide:
+  %sw = phi i64 [ %sw0, %chk_l ], [ %sw1, %chk_r ]
+  %same = icmp eq i64 %sw, %root
+  br i1 %same, label %done, label %do_swap
+do_swap:
+  %swp = getelementptr double, ptr %data, i64 %sw
+  %sw_val = load double, ptr %swp
+  store double %sw_val, ptr %rp
+  store double %rv, ptr %swp
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_f64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_f64(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr double, ptr %data, i64 0
+  %pe = getelementptr double, ptr %data, i64 %end_dec
+  %v0 = load double, ptr %p0
+  %ve = load double, ptr %pe
+  store double %ve, ptr %p0
+  store double %v0, ptr %pe
+  call void @up_sift_f64(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
+define internal void @up_sift_str(ptr %data, i64 %start, i64 %end) {
+entry:
+  br label %loop
+loop:
+  %root = phi i64 [ %start, %entry ], [ %sw, %do_swap ]
+  %c1 = shl i64 %root, 1
+  %left = add i64 %c1, 1
+  %has_l = icmp slt i64 %left, %end
+  br i1 %has_l, label %chk_l, label %done
+chk_l:
+  %rp = getelementptr ptr, ptr %data, i64 %root
+  %lp = getelementptr ptr, ptr %data, i64 %left
+  %rv = load ptr, ptr %rp
+  %lv = load ptr, ptr %lp
+  %cl = call i32 @up_str_cmp(ptr %lv, ptr %rv)
+  %l_gt = icmp sgt i32 %cl, 0
+  %sw0 = select i1 %l_gt, i64 %left, i64 %root
+  %swv0 = select i1 %l_gt, ptr %lv, ptr %rv
+  %right = add i64 %left, 1
+  %has_r = icmp slt i64 %right, %end
+  br i1 %has_r, label %chk_r, label %decide
+chk_r:
+  %rgp = getelementptr ptr, ptr %data, i64 %right
+  %rgv = load ptr, ptr %rgp
+  %cr = call i32 @up_str_cmp(ptr %rgv, ptr %swv0)
+  %r_gt = icmp sgt i32 %cr, 0
+  %sw1 = select i1 %r_gt, i64 %right, i64 %sw0
+  br label %decide
+decide:
+  %sw = phi i64 [ %sw0, %chk_l ], [ %sw1, %chk_r ]
+  %same = icmp eq i64 %sw, %root
+  br i1 %same, label %done, label %do_swap
+do_swap:
+  %swp = getelementptr ptr, ptr %data, i64 %sw
+  %sw_val = load ptr, ptr %swp
+  store ptr %sw_val, ptr %rp
+  store ptr %rv, ptr %swp
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_str(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_str(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr ptr, ptr %data, i64 0
+  %pe = getelementptr ptr, ptr %data, i64 %end_dec
+  %v0 = load ptr, ptr %p0
+  %ve = load ptr, ptr %pe
+  store ptr %ve, ptr %p0
+  store ptr %v0, ptr %pe
+  call void @up_sift_str(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
+define internal i64 @up_list_min_i64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %init
+err:
+  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+init:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %data = load ptr, ptr %dp
+  %v0 = load i64, ptr %data
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %init ], [ %i_n, %body ]
+  %best = phi i64 [ %v0, %init ], [ %nbest, %body ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %ret, label %body
+body:
+  %ep = getelementptr i64, ptr %data, i64 %i
+  %v = load i64, ptr %ep
+  %lt = icmp slt i64 %v, %best
+  %nbest = select i1 %lt, i64 %v, i64 %best
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret i64 %best
+}
+
+define internal i64 @up_list_max_i64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %init
+err:
+  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+init:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %data = load ptr, ptr %dp
+  %v0 = load i64, ptr %data
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %init ], [ %i_n, %body ]
+  %best = phi i64 [ %v0, %init ], [ %nbest, %body ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %ret, label %body
+body:
+  %ep = getelementptr i64, ptr %data, i64 %i
+  %v = load i64, ptr %ep
+  %gt = icmp sgt i64 %v, %best
+  %nbest = select i1 %gt, i64 %v, i64 %best
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret i64 %best
+}
+
+define internal double @up_list_min_f64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %init
+err:
+  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+init:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %data = load ptr, ptr %dp
+  %v0 = load double, ptr %data
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %init ], [ %i_n, %body ]
+  %best = phi double [ %v0, %init ], [ %nbest, %body ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %ret, label %body
+body:
+  %ep = getelementptr double, ptr %data, i64 %i
+  %v = load double, ptr %ep
+  %lt = fcmp olt double %v, %best
+  %nbest = select i1 %lt, double %v, double %best
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret double %best
+}
+
+define internal double @up_list_max_f64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %init
+err:
+  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+init:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %data = load ptr, ptr %dp
+  %v0 = load double, ptr %data
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %init ], [ %i_n, %body ]
+  %best = phi double [ %v0, %init ], [ %nbest, %body ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %ret, label %body
+body:
+  %ep = getelementptr double, ptr %data, i64 %i
+  %v = load double, ptr %ep
+  %gt = fcmp ogt double %v, %best
+  %nbest = select i1 %gt, double %v, double %best
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret double %best
+}
+
+; === UTF-8 chr() / ord() & Option expect() ===
+define internal ptr @up_chr(i64 %cp) {
+entry:
+  %neg = icmp slt i64 %cp, 0
+  %hi = icmp sgt i64 %cp, 1114111
+  %bad = or i1 %neg, %hi
+  br i1 %bad, label %ret_emp, label %chk1
+ret_emp:
+  %e = call ptr @up_str_alloc(i64 0)
+  ret ptr %e
+chk1:
+  %is1 = icmp ule i64 %cp, 127
+  br i1 %is1, label %b1, label %chk2
+b1:
+  %s1 = call ptr @up_str_alloc(i64 1)
+  %c1 = trunc i64 %cp to i8
+  store i8 %c1, ptr %s1
+  ret ptr %s1
+chk2:
+  %is2 = icmp ule i64 %cp, 2047
+  br i1 %is2, label %b2, label %chk3
+b2:
+  %s2 = call ptr @up_str_alloc(i64 2)
+  %t20 = lshr i64 %cp, 6
+  %t20o = or i64 %t20, 192
+  %c20 = trunc i64 %t20o to i8
+  %t21 = and i64 %cp, 63
+  %t21o = or i64 %t21, 128
+  %c21 = trunc i64 %t21o to i8
+  store i8 %c20, ptr %s2
+  %p21 = getelementptr i8, ptr %s2, i64 1
+  store i8 %c21, ptr %p21
+  ret ptr %s2
+chk3:
+  %is3 = icmp ule i64 %cp, 65535
+  br i1 %is3, label %b3, label %b4
+b3:
+  %s3 = call ptr @up_str_alloc(i64 3)
+  %t30 = lshr i64 %cp, 12
+  %t30o = or i64 %t30, 224
+  %c30 = trunc i64 %t30o to i8
+  %t31a = lshr i64 %cp, 6
+  %t31 = and i64 %t31a, 63
+  %t31o = or i64 %t31, 128
+  %c31 = trunc i64 %t31o to i8
+  %t32 = and i64 %cp, 63
+  %t32o = or i64 %t32, 128
+  %c32 = trunc i64 %t32o to i8
+  store i8 %c30, ptr %s3
+  %p31 = getelementptr i8, ptr %s3, i64 1
+  %p32 = getelementptr i8, ptr %s3, i64 2
+  store i8 %c31, ptr %p31
+  store i8 %c32, ptr %p32
+  ret ptr %s3
+b4:
+  %s4 = call ptr @up_str_alloc(i64 4)
+  %t40 = lshr i64 %cp, 18
+  %t40o = or i64 %t40, 240
+  %c40 = trunc i64 %t40o to i8
+  %t41a = lshr i64 %cp, 12
+  %t41 = and i64 %t41a, 63
+  %t41o = or i64 %t41, 128
+  %c41 = trunc i64 %t41o to i8
+  %t42a = lshr i64 %cp, 6
+  %t42 = and i64 %t42a, 63
+  %t42o = or i64 %t42, 128
+  %c42 = trunc i64 %t42o to i8
+  %t43 = and i64 %cp, 63
+  %t43o = or i64 %t43, 128
+  %c43 = trunc i64 %t43o to i8
+  store i8 %c40, ptr %s4
+  %p41 = getelementptr i8, ptr %s4, i64 1
+  %p42 = getelementptr i8, ptr %s4, i64 2
+  %p43 = getelementptr i8, ptr %s4, i64 3
+  store i8 %c41, ptr %p41
+  store i8 %c42, ptr %p42
+  store i8 %c43, ptr %p43
+  ret ptr %s4
+}
+
+define internal i64 @up_ord(ptr %s) inlinehint {
+entry:
+  %z = icmp eq ptr %s, null
+  br i1 %z, label %ret0, label %ld0
+ret0:
+  ret i64 0
+ld0:
+  %b0 = load i8, ptr %s
+  %e0 = icmp eq i8 %b0, 0
+  br i1 %e0, label %ret0, label %dec
+dec:
+  %u0 = zext i8 %b0 to i64
+  %is1 = icmp ult i64 %u0, 128
+  br i1 %is1, label %r1, label %chk2
+r1:
+  ret i64 %u0
+chk2:
+  %m2 = and i64 %u0, 224
+  %is2 = icmp eq i64 %m2, 192
+  br i1 %is2, label %d2, label %chk3
+d2:
+  %p1 = getelementptr i8, ptr %s, i64 1
+  %b1 = load i8, ptr %p1
+  %u1 = zext i8 %b1 to i64
+  %x0 = and i64 %u0, 31
+  %x1 = shl i64 %x0, 6
+  %x2 = and i64 %u1, 63
+  %r2 = or i64 %x1, %x2
+  ret i64 %r2
+chk3:
+  %m3 = and i64 %u0, 240
+  %is3 = icmp eq i64 %m3, 224
+  br i1 %is3, label %d3, label %chk4
+d3:
+  %p31 = getelementptr i8, ptr %s, i64 1
+  %p32 = getelementptr i8, ptr %s, i64 2
+  %b31 = load i8, ptr %p31
+  %b32 = load i8, ptr %p32
+  %u31 = zext i8 %b31 to i64
+  %u32 = zext i8 %b32 to i64
+  %y0 = and i64 %u0, 15
+  %y1 = shl i64 %y0, 12
+  %y2a = and i64 %u31, 63
+  %y2 = shl i64 %y2a, 6
+  %y3 = and i64 %u32, 63
+  %y12 = or i64 %y1, %y2
+  %r3 = or i64 %y12, %y3
+  ret i64 %r3
+chk4:
+  %m4 = and i64 %u0, 248
+  %is4 = icmp eq i64 %m4, 240
+  br i1 %is4, label %d4, label %r1
+d4:
+  %p41 = getelementptr i8, ptr %s, i64 1
+  %p42 = getelementptr i8, ptr %s, i64 2
+  %p43 = getelementptr i8, ptr %s, i64 3
+  %b41 = load i8, ptr %p41
+  %b42 = load i8, ptr %p42
+  %b43 = load i8, ptr %p43
+  %u41 = zext i8 %b41 to i64
+  %u42 = zext i8 %b42 to i64
+  %u43 = zext i8 %b43 to i64
+  %z0 = and i64 %u0, 7
+  %z1 = shl i64 %z0, 18
+  %z2a = and i64 %u41, 63
+  %z2 = shl i64 %z2a, 12
+  %z3a = and i64 %u42, 63
+  %z3 = shl i64 %z3a, 6
+  %z4 = and i64 %u43, 63
+  %z12 = or i64 %z1, %z2
+  %z34 = or i64 %z3, %z4
+  %r4 = or i64 %z12, %z34
+  ret i64 %r4
+}
+
+define internal i64 @up_expect_handle(i64 %h, ptr %msg, i32 %line, i32 %col) inlinehint {
+entry:
+  %z = icmp eq i64 %h, 0
+  br i1 %z, label %fail, label %ok
+fail:
+  call void @up_panic(ptr %msg, i32 %line, i32 %col)
+  unreachable
+ok:
+  ret i64 %h
+}
+
+define internal ptr @up_expect_str(ptr %s, ptr %msg, i32 %line, i32 %col) inlinehint {
+entry:
+  %z = icmp eq ptr %s, null
+  br i1 %z, label %fail, label %ok
+fail:
+  call void @up_panic(ptr %msg, i32 %line, i32 %col)
+  unreachable
+ok:
+  ret ptr %s
 }
 `

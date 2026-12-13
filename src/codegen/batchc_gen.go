@@ -232,6 +232,9 @@ func (g *LLVMGenerator) emitCoerceToTarget(val string, from, to *types.Type) str
 	if from == nil || to == nil || from.Equal(to) {
 		return val
 	}
+	if from.Kind == types.KindNil && to.Kind == types.KindOptional && to.Elem != nil && to.Elem.Kind == types.KindString {
+		return "null"
+	}
 	// Automatic cutting & zero-padding coercion between list<T> and fixed-size array[T|N]
 	if to.Kind == types.KindList && from.Kind == types.KindList && from.ArrayLen != to.ArrayLen {
 		elem := to.Elem

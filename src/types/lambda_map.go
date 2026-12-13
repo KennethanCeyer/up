@@ -117,7 +117,7 @@ func (c *Checker) checkNotFrozenTarget(expr ast.Expr, pos token.Pos, opDesc stri
 
 func (c *Checker) checkMapMethod(call *ast.CallExpr, mapType *Type, method string, argTypes []*Type) *Type {
 	kType, vType := mapType.BaseMapTypes()
-	if fa, ok := call.Callee.(*ast.FieldAccessExpr); ok && (method == "set" || method == "delete" || method == "take") {
+	if fa, ok := call.Callee.(*ast.FieldAccessExpr); ok && (method == "set" || method == "delete" || method == "take" || method == "clear") {
 		c.checkNotFrozenTarget(fa.Object, call.Pos, method+"()")
 	}
 	switch method {
@@ -132,6 +132,12 @@ func (c *Checker) checkMapMethod(call *ast.CallExpr, mapType *Type, method strin
 			c.errorf(call.Pos, "%s.get() expects 1 argument of type %s", mapType, kType)
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "get", MapKey: kType, MapVal: vType})
+		return vType
+	case "getOr", "get_or":
+		if len(argTypes) != 2 || !c.isAssignable(kType, argTypes[0]) || !c.isAssignable(vType, argTypes[1]) {
+			c.errorf(call.Pos, "%s.getOr() expects (%s, %s)", mapType, kType, vType)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "get_or", MapKey: kType, MapVal: vType})
 		return vType
 	case "has":
 		if len(argTypes) != 1 || !c.isAssignable(kType, argTypes[0]) {
@@ -157,12 +163,42 @@ func (c *Checker) checkMapMethod(call *ast.CallExpr, mapType *Type, method strin
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "len", MapKey: kType, MapVal: vType})
 		return TypeInt
+	case "cap":
+		if len(argTypes) != 0 {
+			c.errorf(call.Pos, "%s.cap() takes no arguments", mapType)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "cap", MapKey: kType, MapVal: vType})
+		return TypeInt
+	case "isEmpty", "is_empty":
+		if len(argTypes) != 0 {
+			c.errorf(call.Pos, "%s.isEmpty() takes no arguments", mapType)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "is_empty", MapKey: kType, MapVal: vType})
+		return TypeBool
+	case "clear":
+		if len(argTypes) != 0 {
+			c.errorf(call.Pos, "%s.clear() takes no arguments", mapType)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "clear", MapKey: kType, MapVal: vType})
+		return TypeNil
 	case "keys":
 		if len(argTypes) != 0 {
 			c.errorf(call.Pos, "%s.keys() takes no arguments", mapType)
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "keys", MapKey: kType, MapVal: vType})
 		return ListOf(kType)
+	case "values":
+		if len(argTypes) != 0 {
+			c.errorf(call.Pos, "%s.values() takes no arguments", mapType)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "values", MapKey: kType, MapVal: vType})
+		return ListOf(vType)
+	case "clone":
+		if len(argTypes) != 0 {
+			c.errorf(call.Pos, "%s.clone() takes no arguments", mapType)
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallMapMethod, BuiltinName: "clone", MapKey: kType, MapVal: vType})
+		return MapOf(kType, vType)
 	default:
 		c.errorf(call.Pos, "map type %s has no method %s", mapType, method)
 		return TypeInvalid

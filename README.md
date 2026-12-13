@@ -45,6 +45,7 @@ Each link below opens the corresponding concept guide and runnable examples:
 [`no` Error Guarantees](./docs/concepts/type_system.md#compile-time-error-guarantees-with-no)
 [`.to<T>()` / `.toBytes()`](./docs/concepts/chaining_and_upquery.md#conversion-and-formatting-chains)
 [`upquery` / `.lazy()`](./docs/concepts/chaining_and_upquery.md#sql-like-upquery-expressions)
+[Built-ins & Core Methods](./docs/concepts/builtins.md)
 [`watch` `.stream()`](./docs/concepts/chaining_and_upquery.md#reactive-watch-variables-and-streams)
 [`up test`](./docs/commands/test.md)
 [`up lint`](./docs/commands/lint.md)
@@ -95,6 +96,7 @@ Run a file, build a native binary, run tests in parallel, lint code, or start th
 | **Concurrency** | [Concurrency](./docs/concepts/concurrency.md) | `up` / `down`, `upflow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `side`, `atomic`, `asyncio` |
 | **Types** | [Type System](./docs/concepts/type_system.md) | Inference, fixed-width numerics, `str`, `list<T>`, `array[T|N]`, `enum`, `Weak<T>`, unions, `interface`, `no` |
 | **Data Flow** | [Chaining and upquery](./docs/concepts/chaining_and_upquery.md) | Lambdas, `.toFloat()` / `.toBytes()` / `.to<T>()`, `upquery`, `.lazy()`, `watch` streams |
+| **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Rust `std` and Go `builtin`-inspired math, bit ops, `str`, `list`, `Map`, optional, and diagnostic APIs |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--target`, `check`, `emit-llvm` |
 | **Linter** | [Linter](./docs/commands/lint.md) | `up lint`, `camelCase`/`PascalCase`, `readN` loop checks, strong-cycle and manual-`drop` checks |
 | **REPL** | [Interactive REPL](./docs/commands/repl.md) | Native LLVM 18 sessions, `:type`, `:ir`, `:vars`, `:load`, history and completion |

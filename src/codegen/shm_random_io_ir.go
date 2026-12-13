@@ -924,40 +924,4 @@ entry:
   ret ptr %s
 }
 
-define internal i64 @up_list_slice(i64 %h, i64 %start, i64 %end, i32 %line, i32 %col) {
-entry:
-  %lp = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
-  %dp = getelementptr %UpList, ptr %lp, i32 0, i32 0
-  %lenp = getelementptr %UpList, ptr %lp, i32 0, i32 1
-  %eszp = getelementptr %UpList, ptr %lp, i32 0, i32 3
-  %ekp = getelementptr %UpList, ptr %lp, i32 0, i32 4
-  %data = load ptr, ptr %dp
-  %ln = load i64, ptr %lenp
-  %esz = load i64, ptr %eszp
-  %ek = load i8, ptr %ekp
-  %s_neg = icmp slt i64 %start, 0
-  %s0 = select i1 %s_neg, i64 0, i64 %start
-  %s_hi = icmp sgt i64 %s0, %ln
-  %s = select i1 %s_hi, i64 %ln, i64 %s0
-  %e_lo = icmp slt i64 %end, %s
-  %e0 = select i1 %e_lo, i64 %s, i64 %end
-  %e_hi = icmp sgt i64 %e0, %ln
-  %e = select i1 %e_hi, i64 %ln, i64 %e0
-  %cnt = sub i64 %e, %s
-  %sc = call i32 @up_scope_current()
-  %nh = call i64 @up_list_new(i32 %sc, i64 %cnt, i64 %esz, i8 %ek, i32 %line, i32 %col)
-  %has = icmp sgt i64 %cnt, 0
-  br i1 %has, label %do_copy, label %done
-do_copy:
-  %nlp = call ptr @up_deref(i64 %nh, i32 2147483647, i32 %line, i32 %col)
-  %ndp = getelementptr %UpList, ptr %nlp, i32 0, i32 0
-  %ndata = load ptr, ptr %ndp
-  %src_off = mul i64 %s, %esz
-  %src_ptr = getelementptr i8, ptr %data, i64 %src_off
-  %bytes = mul i64 %cnt, %esz
-  call ptr @memcpy(ptr %ndata, ptr %src_ptr, i64 %bytes)
-  br label %done
-done:
-  ret i64 %nh
-}
 `

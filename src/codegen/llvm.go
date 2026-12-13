@@ -250,7 +250,12 @@ func llvmType(t *types.Type) string {
 		return "i8"
 	case types.KindString, types.KindFlow, types.KindFunc:
 		return "ptr"
-	case types.KindClass, types.KindInterface, types.KindList, types.KindSet, types.KindMap, types.KindSide, types.KindOptional, types.KindWeak:
+	case types.KindOptional:
+		if t.Elem != nil && t.Elem.Kind == types.KindString {
+			return "ptr"
+		}
+		return "i64"
+	case types.KindClass, types.KindInterface, types.KindList, types.KindSet, types.KindMap, types.KindSide, types.KindWeak:
 		return "i64"
 	case types.KindUnion:
 		return "{ i32, i64 }"
@@ -4006,6 +4011,86 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 			res := g.nextTmp()
 			g.emit("%s = call ptr @up_str_slice(ptr %s, i64 %s, i64 %s)", res, recvVal, offVal, endVal)
 			return res
+		case "str_is_empty":
+			ln := g.nextTmp()
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_str_len(ptr %s)", ln, recvVal)
+			g.emit("%s = icmp eq i64 %s, 0", res, ln)
+			return res
+		case "count_ones":
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_bits_popcount(i64 %s)", res, g.emitNumericCast(recvVal, recvType, types.TypeInt))
+			return res
+		case "leading_zeros":
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_bits_clz(i64 %s)", res, g.emitNumericCast(recvVal, recvType, types.TypeInt))
+			return res
+		case "trailing_zeros":
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_bits_ctz(i64 %s)", res, g.emitNumericCast(recvVal, recvType, types.TypeInt))
+			return res
+		case "swap_bytes":
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_bits_bswap64(i64 %s)", res, g.emitNumericCast(recvVal, recvType, types.TypeInt))
+			return res
+		case "rotate_left":
+			k := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_bits_rotl(i64 %s, i64 %s)", res, g.emitNumericCast(recvVal, recvType, types.TypeInt), k)
+			return res
+		case "rotate_right":
+			k := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_bits_rotr(i64 %s, i64 %s)", res, g.emitNumericCast(recvVal, recvType, types.TypeInt), k)
+			return res
+		case "opt_is_nil", "opt_is_some":
+			op := "eq"
+			if target.BuiltinName == "opt_is_some" {
+				op = "ne"
+			}
+			if recvType.Kind == types.KindNil {
+				if target.BuiltinName == "opt_is_nil" {
+					return "true"
+				}
+				return "false"
+			}
+			res := g.nextTmp()
+			if recvType.Kind == types.KindOptional && recvType.Elem != nil && recvType.Elem.Kind == types.KindString {
+				g.emit("%s = icmp %s ptr %s, null", res, op, recvVal)
+			} else {
+				g.emit("%s = icmp %s i64 %s, 0", res, op, recvVal)
+			}
+			return res
+		case "opt_unwrap_or":
+			defVal := g.emitExpr(call.Args[0])
+			if recvType.Kind == types.KindNil {
+				return defVal
+			}
+			c := g.nextTmp()
+			res := g.nextTmp()
+			if target.TargetType != nil && target.TargetType.Kind == types.KindString {
+				g.emit("%s = icmp eq ptr %s, null", c, recvVal)
+				g.emit("%s = select i1 %s, ptr %s, ptr %s", res, c, defVal, recvVal)
+			} else {
+				g.emit("%s = icmp eq i64 %s, 0", c, recvVal)
+				g.emit("%s = select i1 %s, i64 %s, i64 %s", res, c, defVal, recvVal)
+			}
+			return res
+		case "opt_expect":
+			msgVal := g.emitExpr(call.Args[0])
+			if recvType.Kind == types.KindNil {
+				g.emit("call void @up_panic(ptr %s, i32 %d, i32 %d)", msgVal, call.Pos.Line, call.Pos.Col)
+				g.emit("unreachable")
+				g.terminated = true
+				return "0"
+			}
+			res := g.nextTmp()
+			if target.TargetType != nil && target.TargetType.Kind == types.KindString {
+				g.emit("%s = call ptr @up_expect_str(ptr %s, ptr %s, i32 %d, i32 %d)", res, recvVal, msgVal, call.Pos.Line, call.Pos.Col)
+			} else {
+				g.emit("%s = call i64 @up_expect_handle(i64 %s, ptr %s, i32 %d, i32 %d)", res, recvVal, msgVal, call.Pos.Line, call.Pos.Col)
+			}
+			return res
 		}
 		return "0"
 
@@ -4267,6 +4352,124 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 			g.emit("%s = call i64 @up_list_len(i64 %s, i32 %d, i32 %d)", ln, listHandle, call.Pos.Line, call.Pos.Col)
 			res := g.nextTmp()
 			g.emit("%s = call i64 @up_list_slice(i64 %s, i64 0, i64 %s, i32 %d, i32 %d)", res, listHandle, ln, call.Pos.Line, call.Pos.Col)
+			return res
+
+		case "len":
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_len(i64 %s, i32 %d, i32 %d)", res, listHandle, call.Pos.Line, call.Pos.Col)
+			return res
+		case "cap":
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_cap(i64 %s, i32 %d, i32 %d)", res, listHandle, call.Pos.Line, call.Pos.Col)
+			return res
+		case "is_empty":
+			ln := g.nextTmp()
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_len(i64 %s, i32 %d, i32 %d)", ln, listHandle, call.Pos.Line, call.Pos.Col)
+			g.emit("%s = icmp eq i64 %s, 0", res, ln)
+			return res
+		case "clear":
+			g.emit("call void @up_list_clear(i64 %s, i32 %d, i32 %d)", listHandle, call.Pos.Line, call.Pos.Col)
+			return "0"
+		case "reserve":
+			addVal := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			g.emit("call void @up_list_reserve(i64 %s, i64 %s, i32 %d, i32 %d)", listHandle, addVal, call.Pos.Line, call.Pos.Col)
+			return "0"
+		case "first", "last":
+			ep := g.nextTmp()
+			fn := "up_list_first_slot"
+			if target.BuiltinName == "last" {
+				fn = "up_list_last_slot"
+			}
+			g.emit("%s = call ptr @%s(i64 %s, i32 %d, i32 %d)", ep, fn, listHandle, call.Pos.Line, call.Pos.Col)
+			if elem.Kind == types.KindBool {
+				b8 := g.nextTmp()
+				res := g.nextTmp()
+				g.emit("%s = load i8, ptr %s", b8, ep)
+				g.emit("%s = trunc i8 %s to i1", res, b8)
+				return res
+			}
+			res := g.nextTmp()
+			g.emit("%s = load %s, ptr %s", res, llvmStorageType(elem), ep)
+			return res
+		case "contains":
+			val := g.emitExpr(call.Args[0])
+			vb := g.packBits(val, elem)
+			res := g.nextTmp()
+			g.emit("%s = call i1 @up_list_contains(i64 %s, i64 %s)", res, listHandle, vb)
+			return res
+		case "index_of":
+			val := g.emitExpr(call.Args[0])
+			vb := g.packBits(val, elem)
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_index_of(i64 %s, i64 %s)", res, listHandle, vb)
+			return res
+		case "reverse":
+			g.emit("call void @up_list_reverse(i64 %s, i32 %d, i32 %d)", listHandle, call.Pos.Line, call.Pos.Col)
+			return "0"
+		case "sort":
+			if elem.Kind == types.KindFloat {
+				g.emit("call void @up_list_sort_f64(i64 %s, i32 %d, i32 %d)", listHandle, call.Pos.Line, call.Pos.Col)
+			} else if elem.Kind == types.KindString {
+				g.emit("call void @up_list_sort_str(i64 %s, i32 %d, i32 %d)", listHandle, call.Pos.Line, call.Pos.Col)
+			} else {
+				g.emit("call void @up_list_sort_i64(i64 %s, i32 %d, i32 %d)", listHandle, call.Pos.Line, call.Pos.Col)
+			}
+			return "0"
+		case "insert":
+			idxVal := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			val := g.emitExpr(call.Args[1])
+			ep := g.nextTmp()
+			g.emit("%s = call ptr @up_list_insert_slot(i64 %s, i64 %s, i32 %d, i32 %d)", ep, listHandle, idxVal, call.Pos.Line, call.Pos.Col)
+			if elem.IsHeapHandle() {
+				if isAliasExpr(call.Args[1]) {
+					g.emit("call void @up_mark_shared(i64 %s)", val)
+				}
+				sc := g.nextTmp()
+				g.emit("%s = call i32 @up_handle_owner_scope(i64 %s)", sc, listHandle)
+				g.emit("call void @up_promote(i64 %s, i32 %s)", val, sc)
+				g.emit("store i64 %s, ptr %s", val, ep)
+			} else if elem.Kind == types.KindString {
+				sc := g.nextTmp()
+				g.emit("%s = call i32 @up_handle_owner_scope(i64 %s)", sc, listHandle)
+				g.emit("call void @up_str_mark_shared(ptr %s)", val)
+				g.emit("call void @up_str_promote(ptr %s, i32 %s)", val, sc)
+				g.emit("store ptr %s, ptr %s", val, ep)
+			} else if elem.Kind == types.KindBool {
+				b8 := g.nextTmp()
+				g.emit("%s = zext i1 %s to i8", b8, val)
+				g.emit("store i8 %s, ptr %s", b8, ep)
+			} else {
+				g.emit("store %s %s, ptr %s", llvmStorageType(elem), val, ep)
+			}
+			return "0"
+		case "remove", "swap_remove":
+			idxVal := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			raw := g.nextTmp()
+			fn := "up_list_remove"
+			if target.BuiltinName == "swap_remove" {
+				fn = "up_list_swap_remove"
+			}
+			g.emit("%s = call i64 @%s(i64 %s, i64 %s, i32 %d, i32 %d)", raw, fn, listHandle, idxVal, call.Pos.Line, call.Pos.Col)
+			return g.unpackBits(raw, elem)
+		case "slice":
+			sVal := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			eVal := g.emitNumericCast(g.emitExpr(call.Args[1]), g.exprType(call.Args[1]).UnwrapFreeze(), types.TypeInt)
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_slice(i64 %s, i64 %s, i64 %s, i32 %d, i32 %d)", res, listHandle, sVal, eVal, call.Pos.Line, call.Pos.Col)
+			return res
+		case "clone":
+			res := g.nextTmp()
+			g.emit("%s = call i64 @up_list_clone(i64 %s, i32 %d, i32 %d)", res, listHandle, call.Pos.Line, call.Pos.Col)
+			return res
+		case "extend":
+			other := g.emitExpr(call.Args[0])
+			g.emit("call void @up_list_append_all(i64 %s, i64 %s)", listHandle, other)
+			return "0"
+		case "join":
+			sep := g.emitExpr(call.Args[0])
+			res := g.nextTmp()
+			g.emit("%s = call ptr @up_strings_join(i64 %s, ptr %s)", res, listHandle, sep)
 			return res
 
 		case "dot":
@@ -4592,6 +4795,234 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 		g.terminated = true
 		return "0"
 
+	case "todo", "unreachable":
+		msg := g.internString("not yet implemented")
+		if target.BuiltinName == "unreachable" {
+			msg = g.internString("entered unreachable code")
+		}
+		if len(call.Args) == 1 {
+			msg = g.emitExpr(call.Args[0])
+		}
+		g.emit("call void @up_panic(ptr %s, i32 %d, i32 %d)", msg, call.Pos.Line, call.Pos.Col)
+		g.emit("unreachable")
+		g.terminated = true
+		return "0"
+
+	case "dbg":
+		at := g.exprType(call.Args[0])
+		val := g.emitExpr(call.Args[0])
+		prefix := g.internString(fmt.Sprintf("[%s:%d] ", call.Pos.File, call.Pos.Line))
+		sb := g.nextTmp()
+		g.emit("%s = call i64 @up_strbuf_new()", sb)
+		g.emit("call i64 @up_strbuf_append(i64 %s, ptr %s)", sb, prefix)
+		fs := g.emitFormatValue(val, at, "")
+		g.emit("call i64 @up_strbuf_append(i64 %s, ptr %s)", sb, fs)
+		s := g.nextTmp()
+		g.emit("%s = call ptr @up_strbuf_str(i64 %s)", s, sb)
+		g.emit("call void @up_io_eprintln(ptr %s)", s)
+		g.emit("call void @up_down_handle(i64 %s, i32 %d, i32 %d)", sb, call.Pos.Line, call.Pos.Col)
+		return val
+
+	case "chr":
+		cp := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+		res := g.nextTmp()
+		g.emit("%s = call ptr @up_chr(i64 %s)", res, cp)
+		return res
+
+	case "ord":
+		sv := g.emitExpr(call.Args[0])
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_ord(ptr %s)", res, sv)
+		return res
+
+	case "cap":
+		at := g.exprType(call.Args[0])
+		val := g.emitExpr(call.Args[0])
+		res := g.nextTmp()
+		if mk, _ := at.BaseMapTypes(); mk != nil {
+			g.emit("%s = call i64 @up_gmap_cap(i64 %s)", res, val)
+		} else {
+			g.emit("%s = call i64 @up_list_cap(i64 %s, i32 %d, i32 %d)", res, val, call.Pos.Line, call.Pos.Col)
+		}
+		return res
+
+	case "clear":
+		at := g.exprType(call.Args[0])
+		val := g.emitExpr(call.Args[0])
+		if mk, _ := at.BaseMapTypes(); mk != nil {
+			g.emit("call void @up_gmap_clear(i64 %s)", val)
+		} else {
+			g.emit("call void @up_list_clear(i64 %s, i32 %d, i32 %d)", val, call.Pos.Line, call.Pos.Col)
+		}
+		return "0"
+
+	case "copy":
+		dst := g.emitExpr(call.Args[0])
+		src := g.emitExpr(call.Args[1])
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_list_copy(i64 %s, i64 %s, i32 %d, i32 %d)", res, dst, src, call.Pos.Line, call.Pos.Col)
+		return res
+
+	case "map_cap":
+		mh := g.emitExpr(call.Args[0])
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_gmap_cap(i64 %s)", res, mh)
+		return res
+
+	case "is_nil", "is_some":
+		at := g.exprType(call.Args[0]).UnwrapFreeze()
+		val := g.emitExpr(call.Args[0])
+		if at.Kind == types.KindNil {
+			if target.BuiltinName == "is_nil" {
+				return "true"
+			}
+			return "false"
+		}
+		op := "eq"
+		if target.BuiltinName == "is_some" {
+			op = "ne"
+		}
+		res := g.nextTmp()
+		if at.Kind == types.KindString || (at.Kind == types.KindOptional && at.Elem != nil && at.Elem.Kind == types.KindString) {
+			g.emit("%s = icmp %s ptr %s, null", res, op, val)
+		} else {
+			g.emit("%s = icmp %s i64 %s, 0", res, op, val)
+		}
+		return res
+
+	case "unwrap_or":
+		at := g.exprType(call.Args[0]).UnwrapFreeze()
+		val := g.emitExpr(call.Args[0])
+		defVal := g.emitExpr(call.Args[1])
+		if at.Kind == types.KindNil {
+			return defVal
+		}
+		c := g.nextTmp()
+		res := g.nextTmp()
+		if target.TargetType != nil && target.TargetType.Kind == types.KindString {
+			g.emit("%s = icmp eq ptr %s, null", c, val)
+			g.emit("%s = select i1 %s, ptr %s, ptr %s", res, c, defVal, val)
+		} else {
+			g.emit("%s = icmp eq i64 %s, 0", c, val)
+			g.emit("%s = select i1 %s, i64 %s, i64 %s", res, c, defVal, val)
+		}
+		return res
+
+	case "expect":
+		at := g.exprType(call.Args[0]).UnwrapFreeze()
+		val := g.emitExpr(call.Args[0])
+		msgVal := g.emitExpr(call.Args[1])
+		if at.Kind == types.KindNil {
+			g.emit("call void @up_panic(ptr %s, i32 %d, i32 %d)", msgVal, call.Pos.Line, call.Pos.Col)
+			g.emit("unreachable")
+			g.terminated = true
+			return "0"
+		}
+		res := g.nextTmp()
+		if target.TargetType != nil && target.TargetType.Kind == types.KindString {
+			g.emit("%s = call ptr @up_expect_str(ptr %s, ptr %s, i32 %d, i32 %d)", res, val, msgVal, call.Pos.Line, call.Pos.Col)
+		} else {
+			g.emit("%s = call i64 @up_expect_handle(i64 %s, ptr %s, i32 %d, i32 %d)", res, val, msgVal, call.Pos.Line, call.Pos.Col)
+		}
+		return res
+
+	case "floor", "ceil", "round", "trunc":
+		fv := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeFloat)
+		res := g.nextTmp()
+		g.emit("%s = call double @up_math_%s(double %s)", res, target.BuiltinName, fv)
+		return res
+
+	case "pow":
+		a := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeFloat)
+		b := g.emitNumericCast(g.emitExpr(call.Args[1]), g.exprType(call.Args[1]).UnwrapFreeze(), types.TypeFloat)
+		res := g.nextTmp()
+		g.emit("%s = call double @up_math_pow(double %s, double %s)", res, a, b)
+		return res
+
+	case "sign":
+		at := g.exprType(call.Args[0]).UnwrapFreeze()
+		val := g.emitExpr(call.Args[0])
+		if at.Kind == types.KindFloat {
+			gt := g.nextTmp()
+			lt := g.nextTmp()
+			s1 := g.nextTmp()
+			res := g.nextTmp()
+			g.emit("%s = fcmp ogt double %s, 0.0", gt, val)
+			g.emit("%s = fcmp olt double %s, 0.0", lt, val)
+			g.emit("%s = select i1 %s, double -1.0, double 0.0", s1, lt)
+			g.emit("%s = select i1 %s, double 1.0, double %s", res, gt, s1)
+			return res
+		}
+		iv := g.emitNumericCast(val, at, types.TypeInt)
+		gt := g.nextTmp()
+		lt := g.nextTmp()
+		s1 := g.nextTmp()
+		res := g.nextTmp()
+		g.emit("%s = icmp sgt i64 %s, 0", gt, iv)
+		g.emit("%s = icmp slt i64 %s, 0", lt, iv)
+		g.emit("%s = select i1 %s, i64 -1, i64 0", s1, lt)
+		g.emit("%s = select i1 %s, i64 1, i64 %s", res, gt, s1)
+		return res
+
+	case "is_nan", "is_inf", "is_finite":
+		fv := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeFloat)
+		fn := "up_math_isnan"
+		if target.BuiltinName == "is_inf" {
+			fn = "up_math_isinf"
+		} else if target.BuiltinName == "is_finite" {
+			fn = "up_math_isfinite"
+		}
+		res := g.nextTmp()
+		g.emit("%s = call i1 @%s(double %s)", res, fn, fv)
+		return res
+
+	case "clamp":
+		rt := target.TargetType
+		if rt != nil && rt.Kind == types.KindString {
+			x := g.emitExpr(call.Args[0])
+			lo := g.emitExpr(call.Args[1])
+			hi := g.emitExpr(call.Args[2])
+			c1 := g.nextTmp()
+			b1 := g.nextTmp()
+			t1 := g.nextTmp()
+			c2 := g.nextTmp()
+			b2 := g.nextTmp()
+			res := g.nextTmp()
+			g.emit("%s = call i32 @strcmp(ptr %s, ptr %s)", c1, x, lo)
+			g.emit("%s = icmp slt i32 %s, 0", b1, c1)
+			g.emit("%s = select i1 %s, ptr %s, ptr %s", t1, b1, lo, x)
+			g.emit("%s = call i32 @strcmp(ptr %s, ptr %s)", c2, t1, hi)
+			g.emit("%s = icmp sgt i32 %s, 0", b2, c2)
+			g.emit("%s = select i1 %s, ptr %s, ptr %s", res, b2, hi, t1)
+			return res
+		}
+		if rt != nil && rt.Kind == types.KindFloat {
+			x := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeFloat)
+			lo := g.emitNumericCast(g.emitExpr(call.Args[1]), g.exprType(call.Args[1]).UnwrapFreeze(), types.TypeFloat)
+			hi := g.emitNumericCast(g.emitExpr(call.Args[2]), g.exprType(call.Args[2]).UnwrapFreeze(), types.TypeFloat)
+			b1 := g.nextTmp()
+			t1 := g.nextTmp()
+			b2 := g.nextTmp()
+			res := g.nextTmp()
+			g.emit("%s = fcmp olt double %s, %s", b1, x, lo)
+			g.emit("%s = select i1 %s, double %s, double %s", t1, b1, lo, x)
+			g.emit("%s = fcmp ogt double %s, %s", b2, t1, hi)
+			g.emit("%s = select i1 %s, double %s, double %s", res, b2, hi, t1)
+			return res
+		}
+		x := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+		lo := g.emitNumericCast(g.emitExpr(call.Args[1]), g.exprType(call.Args[1]).UnwrapFreeze(), types.TypeInt)
+		hi := g.emitNumericCast(g.emitExpr(call.Args[2]), g.exprType(call.Args[2]).UnwrapFreeze(), types.TypeInt)
+		b1 := g.nextTmp()
+		t1 := g.nextTmp()
+		b2 := g.nextTmp()
+		res := g.nextTmp()
+		g.emit("%s = icmp slt i64 %s, %s", b1, x, lo)
+		g.emit("%s = select i1 %s, i64 %s, i64 %s", t1, b1, lo, x)
+		g.emit("%s = icmp sgt i64 %s, %s", b2, t1, hi)
+		g.emit("%s = select i1 %s, i64 %s, i64 %s", res, b2, hi, t1)
+		return res
+
 	case "syscall":
 		var argStrs []string
 		for _, a := range call.Args {
@@ -4732,7 +5163,28 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 		}
 		return res
 
-	case "assert_eq", "assert_ne":
+	case "assert_true", "assert_false":
+		cond := g.emitExpr(call.Args[0])
+		if target.BuiltinName == "assert_false" {
+			inv := g.nextTmp()
+			g.emit("%s = xor i1 %s, true", inv, cond)
+			cond = inv
+		}
+		okLbl := g.nextLabel("abool_ok")
+		failLbl := g.nextLabel("abool_fail")
+		g.emitCondBr(cond, okLbl, failLbl)
+		g.emitLabel(failLbl)
+		msgReg := g.internString(target.BuiltinName + " failed")
+		if len(call.Args) == 2 {
+			msgReg = g.emitExpr(call.Args[1])
+		}
+		g.emit("call void @up_assert_fail(ptr %s, i32 %d, i32 %d)", msgReg, call.Pos.Line, call.Pos.Col)
+		g.emit("unreachable")
+		g.terminated = true
+		g.emitLabel(okLbl)
+		return "0"
+
+	case "assert_eq", "assert_ne", "assert_lt", "assert_le", "assert_gt", "assert_ge":
 		lt := g.exprType(call.Args[0]).UnwrapFreeze()
 		rt := g.exprType(call.Args[1]).UnwrapFreeze()
 		lv := g.emitExpr(call.Args[0])
@@ -4741,27 +5193,54 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 		if lt.Kind == types.KindString && rt.Kind == types.KindString {
 			cmp := g.nextTmp()
 			g.emit("%s = call i32 @strcmp(ptr %s, ptr %s)", cmp, lv, rv)
-			if target.BuiltinName == "assert_eq" {
-				g.emit("%s = icmp eq i32 %s, 0", eqReg, cmp)
-			} else {
-				g.emit("%s = icmp ne i32 %s, 0", eqReg, cmp)
+			spred := "eq"
+			switch target.BuiltinName {
+			case "assert_ne":
+				spred = "ne"
+			case "assert_lt":
+				spred = "slt"
+			case "assert_le":
+				spred = "sle"
+			case "assert_gt":
+				spred = "sgt"
+			case "assert_ge":
+				spred = "sge"
 			}
+			g.emit("%s = icmp %s i32 %s, 0", eqReg, spred, cmp)
 		} else if lt.Kind == types.KindFloat || rt.Kind == types.KindFloat {
 			lf := g.emitNumericCast(lv, lt, types.TypeFloat)
 			rf := g.emitNumericCast(rv, rt, types.TypeFloat)
-			if target.BuiltinName == "assert_eq" {
-				g.emit("%s = fcmp oeq double %s, %s", eqReg, lf, rf)
-			} else {
-				g.emit("%s = fcmp one double %s, %s", eqReg, lf, rf)
+			fpred := "oeq"
+			switch target.BuiltinName {
+			case "assert_ne":
+				fpred = "one"
+			case "assert_lt":
+				fpred = "olt"
+			case "assert_le":
+				fpred = "ole"
+			case "assert_gt":
+				fpred = "ogt"
+			case "assert_ge":
+				fpred = "oge"
 			}
+			g.emit("%s = fcmp %s double %s, %s", eqReg, fpred, lf, rf)
 		} else {
 			li := g.emitNumericCast(lv, lt, types.TypeInt)
 			ri := g.emitNumericCast(rv, rt, types.TypeInt)
-			if target.BuiltinName == "assert_eq" {
-				g.emit("%s = icmp eq i64 %s, %s", eqReg, li, ri)
-			} else {
-				g.emit("%s = icmp ne i64 %s, %s", eqReg, li, ri)
+			ipred := "eq"
+			switch target.BuiltinName {
+			case "assert_ne":
+				ipred = "ne"
+			case "assert_lt":
+				ipred = "slt"
+			case "assert_le":
+				ipred = "sle"
+			case "assert_gt":
+				ipred = "sgt"
+			case "assert_ge":
+				ipred = "sge"
 			}
+			g.emit("%s = icmp %s i64 %s, %s", eqReg, ipred, li, ri)
 		}
 		okLbl := g.nextLabel("aeq_ok")
 		failLbl := g.nextLabel("aeq_fail")
@@ -4815,18 +5294,30 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 		return res
 
 	case "min", "max":
-		at := g.exprType(call.Args[0])
+		at := g.exprType(call.Args[0]).UnwrapFreeze()
+		bt := g.exprType(call.Args[1]).UnwrapFreeze()
 		a := g.emitExpr(call.Args[0])
 		b := g.emitExpr(call.Args[1])
 		cmp := g.nextTmp()
 		res := g.nextTmp()
-		if at.Kind == types.KindFloat {
+		if at.Kind == types.KindString {
+			sc := g.nextTmp()
+			pred := "slt"
+			if target.BuiltinName == "max" {
+				pred = "sgt"
+			}
+			g.emit("%s = call i32 @strcmp(ptr %s, ptr %s)", sc, a, b)
+			g.emit("%s = icmp %s i32 %s, 0", cmp, pred, sc)
+			g.emit("%s = select i1 %s, ptr %s, ptr %s", res, cmp, a, b)
+		} else if at.Kind == types.KindFloat || bt.Kind == types.KindFloat {
+			af := g.emitNumericCast(a, at, types.TypeFloat)
+			bf := g.emitNumericCast(b, bt, types.TypeFloat)
 			pred := "olt"
 			if target.BuiltinName == "max" {
 				pred = "ogt"
 			}
-			g.emit("%s = fcmp %s double %s, %s", cmp, pred, a, b)
-			g.emit("%s = select i1 %s, double %s, double %s", res, cmp, a, b)
+			g.emit("%s = fcmp %s double %s, %s", cmp, pred, af, bf)
+			g.emit("%s = select i1 %s, double %s, double %s", res, cmp, af, bf)
 		} else {
 			pred := "slt"
 			if target.BuiltinName == "max" {

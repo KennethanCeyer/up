@@ -94,10 +94,39 @@ func (g *LLVMGenerator) emitMapMethod(call *ast.CallExpr, target *types.CallTarg
 		res := g.nextTmp()
 		g.emit("%s = call i64 @up_gmap_len(i64 %s)", res, h)
 		return res
+	case "cap":
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_gmap_cap(i64 %s)", res, h)
+		return res
+	case "is_empty":
+		ln := g.nextTmp()
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_gmap_len(i64 %s)", ln, h)
+		g.emit("%s = icmp eq i64 %s, 0", res, ln)
+		return res
+	case "clear":
+		g.emit("call void @up_gmap_clear(i64 %s)", h)
+		return "0"
 	case "keys":
 		res := g.nextTmp()
 		g.emit("%s = call i64 @up_gmap_keys(i64 %s, i64 %d)", res, h, llvmElemSize(kt))
 		return res
+	case "values":
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_gmap_values(i64 %s, i64 %d)", res, h, llvmElemSize(vt))
+		return res
+	case "clone":
+		res := g.nextTmp()
+		g.emit("%s = call i64 @up_gmap_clone(i64 %s)", res, h)
+		return res
+	case "get_or":
+		kv := g.emitExpr(call.Args[0])
+		dv := g.emitExpr(call.Args[1])
+		kb := g.packBits(kv, kt)
+		db := g.packBits(dv, vt)
+		bits := g.nextTmp()
+		g.emit("%s = call i64 @up_gmap_get_or(i64 %s, i64 %s, i64 %s)", bits, h, kb, db)
+		return g.unpackBits(bits, vt)
 	}
 	return "0"
 }

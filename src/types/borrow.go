@@ -100,7 +100,7 @@ func exprRootIdent(e ast.Expr) string {
 
 func isMutatingMethodName(name string) bool {
 	switch name {
-	case "push", "pop", "clear", "delete", "remove", "sort", "reverse", "insert", "append", "set":
+	case "push", "pop", "clear", "delete", "remove", "swapRemove", "swap_remove", "reserve", "sort", "reverse", "insert", "extend", "append", "appendByte", "append_byte", "set":
 		return true
 	}
 	return false
@@ -132,6 +132,12 @@ func collectDirectParamMuts(blk *ast.BlockStmt, paramIdx map[string]int, out map
 			if call, ok := s.Expr.(*ast.CallExpr); ok {
 				if fa, ok := call.Callee.(*ast.FieldAccessExpr); ok && isMutatingMethodName(fa.Field) {
 					if root := exprRootIdent(fa.Object); root != "" {
+						if pi, ok := paramIdx[root]; ok {
+							out[pi] = true
+						}
+					}
+				} else if id, ok := call.Callee.(*ast.IdentExpr); ok && (id.Name == "clear" || id.Name == "copy") && len(call.Args) >= 1 {
+					if root := exprRootIdent(call.Args[0]); root != "" {
 						if pi, ok := paramIdx[root]; ok {
 							out[pi] = true
 						}
@@ -412,7 +418,7 @@ func (c *Checker) checkBlockBorrows(
 				if fa, ok := call.Callee.(*ast.FieldAccessExpr); ok && isMutatingMethodName(fa.Field) {
 					checkMut(ownerKeyOf(fa.Object, aliases), call.Pos, i)
 				} else if id, ok := call.Callee.(*ast.IdentExpr); ok {
-					if id.Name == "drop" && len(call.Args) == 1 {
+					if (id.Name == "drop" || id.Name == "clear" || id.Name == "copy") && len(call.Args) >= 1 {
 						checkMut(ownerKeyOf(call.Args[0], aliases), call.Pos, i)
 					} else if cm, ok := mutParams[id.Name]; ok {
 						for ai, arg := range call.Args {

@@ -913,4 +913,212 @@ latch:
 done:
   ret i64 %out
 }
+
+define internal i64 @up_gmap_cap(i64 %h) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %cp = getelementptr %UpGMap, ptr %m, i32 0, i32 1
+  %cap = load i64, ptr %cp
+  ret i64 %cap
+}
+
+define internal void @up_gmap_clear(i64 %h) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %fp = getelementptr %UpGMap, ptr %m, i32 0, i32 6
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.gmap_err_frozen, i32 0, i32 0)
+  unreachable
+cont:
+  %ep = getelementptr %UpGMap, ptr %m, i32 0, i32 0
+  %cp = getelementptr %UpGMap, ptr %m, i32 0, i32 1
+  %lp = getelementptr %UpGMap, ptr %m, i32 0, i32 2
+  %up = getelementptr %UpGMap, ptr %m, i32 0, i32 3
+  %ksp = getelementptr %UpGMap, ptr %m, i32 0, i32 4
+  %vkp = getelementptr %UpGMap, ptr %m, i32 0, i32 5
+  %entries = load ptr, ptr %ep
+  %cap = load i64, ptr %cp
+  %ks = load i8, ptr %ksp
+  %vk = load i8, ptr %vkp
+  %k_is_s = icmp ne i8 %ks, 0
+  %v_is_s = icmp eq i8 %vk, 2
+  %v_is_h = icmp eq i8 %vk, 1
+  %no_ent = icmp eq ptr %entries, null
+  br i1 %no_ent, label %reset, label %loop
+loop:
+  %i = phi i64 [ 0, %cont ], [ %i_n, %latch ]
+  %end = icmp uge i64 %i, %cap
+  br i1 %end, label %zero_buf, label %body
+body:
+  %ent = getelementptr %UpGMapEntry, ptr %entries, i64 %i
+  %stp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 3
+  %st = load i8, ptr %stp
+  %occ = icmp eq i8 %st, 1
+  br i1 %occ, label %free_ent, label %latch
+free_ent:
+  %kp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 0
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  br i1 %k_is_s, label %fk, label %chk_v
+fk:
+  %kb = load i64, ptr %kp
+  %kptr = inttoptr i64 %kb to ptr
+  call void @free(ptr %kptr)
+  br label %chk_v
+chk_v:
+  br i1 %v_is_s, label %fv_s, label %chk_vh
+fv_s:
+  %vb = load i64, ptr %vp
+  %vptr = inttoptr i64 %vb to ptr
+  call void @free(ptr %vptr)
+  br label %latch
+chk_vh:
+  br i1 %v_is_h, label %fv_h, label %latch
+fv_h:
+  %vh = load i64, ptr %vp
+  call void @up_overwrite(i64 %vh, i64 0, i32 0)
+  br label %latch
+latch:
+  %i_n = add i64 %i, 1
+  br label %loop
+zero_buf:
+  %esz_p = getelementptr %UpGMapEntry, ptr null, i32 1
+  %esz = ptrtoint ptr %esz_p to i64
+  %zbytes = mul i64 %cap, %esz
+  %ign = call ptr @memset(ptr %entries, i32 0, i64 %zbytes)
+  br label %reset
+reset:
+  store i64 0, ptr %lp
+  store i64 0, ptr %up
+  ret void
+}
+
+define internal i64 @up_gmap_values(i64 %h, i64 %elem_size) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %ep = getelementptr %UpGMap, ptr %m, i32 0, i32 0
+  %cp = getelementptr %UpGMap, ptr %m, i32 0, i32 1
+  %vkp = getelementptr %UpGMap, ptr %m, i32 0, i32 5
+  %entries = load ptr, ptr %ep
+  %cap = load i64, ptr %cp
+  %vk = load i8, ptr %vkp
+  %v_is_s = icmp eq i8 %vk, 2
+  %v_is_h = icmp eq i8 %vk, 1
+  %sc = call i32 @up_scope_current()
+  %list = call i64 @up_list_new(i32 %sc, i64 0, i64 %elem_size, i8 %vk, i32 0, i32 0)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
+  %end = icmp uge i64 %i, %cap
+  br i1 %end, label %ret, label %body
+body:
+  %ent = getelementptr %UpGMapEntry, ptr %entries, i64 %i
+  %stp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 3
+  %st = load i8, ptr %stp
+  %occ = icmp eq i8 %st, 1
+  br i1 %occ, label %push, label %latch
+push:
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %vb = load i64, ptr %vp
+  %slot = call ptr @up_list_push_slot(i64 %list, i32 0, i32 0)
+  br i1 %v_is_s, label %push_s, label %chk_h
+push_s:
+  %sp = inttoptr i64 %vb to ptr
+  %sl = call i64 @strlen(ptr %sp)
+  %cp_s = call ptr @up_str_copy_scope(ptr %sp, i64 %sl)
+  store ptr %cp_s, ptr %slot
+  br label %latch
+chk_h:
+  br i1 %v_is_h, label %push_h, label %push_i
+push_h:
+  call void @up_mark_shared(i64 %vb)
+  call void @up_promote(i64 %vb, i32 %sc)
+  store i64 %vb, ptr %slot
+  br label %latch
+push_i:
+  %is1 = icmp eq i64 %elem_size, 1
+  br i1 %is1, label %push_b, label %push_64
+push_b:
+  %b8 = trunc i64 %vb to i8
+  store i8 %b8, ptr %slot
+  br label %latch
+push_64:
+  store i64 %vb, ptr %slot
+  br label %latch
+latch:
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret i64 %list
+}
+
+define internal i64 @up_gmap_clone(i64 %h) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %ep = getelementptr %UpGMap, ptr %m, i32 0, i32 0
+  %cp = getelementptr %UpGMap, ptr %m, i32 0, i32 1
+  %ksp = getelementptr %UpGMap, ptr %m, i32 0, i32 4
+  %vkp = getelementptr %UpGMap, ptr %m, i32 0, i32 5
+  %entries = load ptr, ptr %ep
+  %cap = load i64, ptr %cp
+  %ks = load i8, ptr %ksp
+  %vk = load i8, ptr %vkp
+  %v_is_h = icmp eq i8 %vk, 1
+  %out = call i64 @up_gmap_new(i8 %ks, i8 %vk)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
+  %end = icmp uge i64 %i, %cap
+  br i1 %end, label %ret, label %body
+body:
+  %ent = getelementptr %UpGMapEntry, ptr %entries, i64 %i
+  %stp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 3
+  %st = load i8, ptr %stp
+  %occ = icmp eq i8 %st, 1
+  br i1 %occ, label %ins, label %latch
+ins:
+  %kp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 0
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %kb = load i64, ptr %kp
+  %vb = load i64, ptr %vp
+  br i1 %v_is_h, label %mark_h, label %do_set
+mark_h:
+  call void @up_mark_shared(i64 %vb)
+  br label %do_set
+do_set:
+  %ign = call i64 @up_gmap_set(i64 %out, i64 %kb, i64 %vb)
+  br label %latch
+latch:
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret i64 %out
+}
+
+define internal i64 @up_gmap_get_or(i64 %h, i64 %kbits, i64 %def_bits) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %ent = call ptr @up_gmap_find(ptr %m, i64 %kbits)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %ret_def, label %hit
+hit:
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %vkp = getelementptr %UpGMap, ptr %m, i32 0, i32 5
+  %vk = load i8, ptr %vkp
+  %vb = load i64, ptr %vp
+  %is_s = icmp eq i8 %vk, 2
+  br i1 %is_s, label %copy_s, label %ret_v
+copy_s:
+  %sp = inttoptr i64 %vb to ptr
+  %sl = call i64 @strlen(ptr %sp)
+  %cp = call ptr @up_str_copy_scope(ptr %sp, i64 %sl)
+  %ci = ptrtoint ptr %cp to i64
+  ret i64 %ci
+ret_v:
+  ret i64 %vb
+ret_def:
+  ret i64 %def_bits
+}
 `

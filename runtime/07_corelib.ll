@@ -11,6 +11,7 @@ declare double @log2(double)
 declare double @log10(double)
 declare double @llvm.ceil.f64(double)
 declare double @llvm.round.f64(double)
+declare double @llvm.trunc.f64(double)
 declare i32 @getpid()
 declare i32 @getppid()
 declare i32 @gethostname(ptr, i64)
@@ -145,6 +146,32 @@ define internal double @up_math_round(double %x) alwaysinline nounwind {
 entry:
   %r = call double @llvm.round.f64(double %x)
   ret double %r
+}
+
+define internal double @up_math_trunc(double %x) alwaysinline nounwind {
+entry:
+  %r = call double @llvm.trunc.f64(double %x)
+  ret double %r
+}
+
+define internal i1 @up_math_isnan(double %x) alwaysinline nounwind {
+entry:
+  %r = fcmp uno double %x, %x
+  ret i1 %r
+}
+
+define internal i1 @up_math_isinf(double %x) alwaysinline nounwind {
+entry:
+  %ax = call double @llvm.fabs.f64(double %x)
+  %r = fcmp oeq double %ax, 0x7FF0000000000000
+  ret i1 %r
+}
+
+define internal i1 @up_math_isfinite(double %x) alwaysinline nounwind {
+entry:
+  %ax = call double @llvm.fabs.f64(double %x)
+  %r = fcmp olt double %ax, 0x7FF0000000000000
+  ret i1 %r
 }
 
 define internal double @up_math_clamp(double %x, double %lo, double %hi) alwaysinline nounwind {
