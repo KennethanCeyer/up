@@ -89,7 +89,7 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 @up_fp_waiters     = internal global i32 0, align 4
 @up_fp_nworkers    = internal global i32 0, align 4
 @up_fp_stop        = internal global i8 0, align 1
-@up_fp_tids        = internal global [8 x i64] zeroinitializer, align 8
+@up_fp_tids        = internal global [32 x i64] zeroinitializer, align 8
 @up_fp_help_depth  = internal thread_local global i32 0, align 4
 @up_g_strmap       = internal thread_local global ptr null, align 8
 @up_g_strmap_cap   = internal thread_local global i64 0, align 8
@@ -1828,11 +1828,11 @@ do_stop:
   br label %jloop
 jloop:
   %ji = phi i32 [ 0, %do_stop ], [ %ji_n, %jnext ]
-  %jdone = icmp uge i32 %ji, 8
+  %jdone = icmp uge i32 %ji, 32
   br i1 %jdone, label %free_ring, label %jbody
 jbody:
   %j64 = zext i32 %ji to i64
-  %tp = getelementptr [8 x i64], ptr @up_fp_tids, i64 0, i64 %j64
+  %tp = getelementptr [32 x i64], ptr @up_fp_tids, i64 0, i64 %j64
   %tv = load i64, ptr %tp
   %has_t = icmp ne i64 %tv, 0
   br i1 %has_t, label %do_join, label %jnext
@@ -1928,7 +1928,7 @@ do_spawn_w:
   %wcr = call i32 @pthread_create(ptr %wtid, ptr null, ptr @up_flow_worker_loop, ptr null)
   %wtv = load i64, ptr %wtid
   %nw64 = zext i32 %nw to i64
-  %wslot = getelementptr [8 x i64], ptr @up_fp_tids, i64 0, i64 %nw64
+  %wslot = getelementptr [32 x i64], ptr @up_fp_tids, i64 0, i64 %nw64
   store i64 %wtv, ptr %wslot
   %nw1 = add i32 %nw, 1
   store i32 %nw1, ptr @up_fp_nworkers
@@ -1946,26 +1946,27 @@ loop:
   br i1 %done, label %fin, label %try_help
 try_help:
   %hd = load i32, ptr @up_fp_help_depth
-  %can_h = icmp ult i32 %hd, 8
-  br i1 %can_h, label %try_lock, label %yield_only
+  %can_h = icmp ult i32 %hd, 32
+  br i1 %can_h, label %try_lock, label %overflow_chk
 try_lock:
   %l1 = call i32 @pthread_mutex_lock(ptr @up_fp_mu)
   %len = load i64, ptr @up_fp_len
   %has = icmp ugt i64 %len, 0
   br i1 %has, label %pop_run, label %yield_wait
 pop_run:
+  ; LIFO pop from tail so waiting parents execute recently spawned child/leaf tasks first (O(depth) stack)
   %ring = load ptr, ptr @up_fp_ring
   %cap = load i64, ptr @up_fp_cap
-  %head = load i64, ptr @up_fp_head
-  %jp = getelementptr %UpFlowJob, ptr %ring, i64 %head
+  %tail = load i64, ptr @up_fp_tail
+  %mask = sub i64 %cap, 1
+  %t0 = sub i64 %tail, 1
+  %nt = and i64 %t0, %mask
+  store i64 %nt, ptr @up_fp_tail
+  %jp = getelementptr %UpFlowJob, ptr %ring, i64 %nt
   %fnp = getelementptr %UpFlowJob, ptr %jp, i32 0, i32 0
   %bxp = getelementptr %UpFlowJob, ptr %jp, i32 0, i32 1
   %fn = load ptr, ptr %fnp
   %bx = load ptr, ptr %bxp
-  %h1 = add i64 %head, 1
-  %mask = sub i64 %cap, 1
-  %nh = and i64 %h1, %mask
-  store i64 %nh, ptr @up_fp_head
   %nlen = sub i64 %len, 1
   store i64 %nlen, ptr @up_fp_len
   %u1 = call i32 @pthread_mutex_unlock(ptr @up_fp_mu)
@@ -1974,6 +1975,31 @@ pop_run:
   %ign = call ptr %fn(ptr %bx)
   store i32 %hd, ptr @up_fp_help_depth
   br label %loop
+overflow_chk:
+  ; If helping depth cap is hit while queued jobs remain and no worker is idle, spawn an overflow worker to guarantee progress.
+  %lo1 = call i32 @pthread_mutex_lock(ptr @up_fp_mu)
+  %olen = load i64, ptr @up_fp_len
+  %owt = load i32, ptr @up_fp_waiters
+  %onw = load i32, ptr @up_fp_nworkers
+  %ohas = icmp ugt i64 %olen, 0
+  %onow = icmp eq i32 %owt, 0
+  %ocan = icmp ult i32 %onw, 32
+  %osp0 = and i1 %ohas, %onow
+  %osp = and i1 %osp0, %ocan
+  br i1 %osp, label %overflow_spawn, label %overflow_unlk
+overflow_spawn:
+  %otid = alloca i64, align 8
+  %ocr = call i32 @pthread_create(ptr %otid, ptr null, ptr @up_flow_worker_loop, ptr null)
+  %otv = load i64, ptr %otid
+  %onw64 = zext i32 %onw to i64
+  %oslot = getelementptr [32 x i64], ptr @up_fp_tids, i64 0, i64 %onw64
+  store i64 %otv, ptr %oslot
+  %onw1 = add i32 %onw, 1
+  store i32 %onw1, ptr @up_fp_nworkers
+  br label %overflow_unlk
+overflow_unlk:
+  %uo1 = call i32 @pthread_mutex_unlock(ptr @up_fp_mu)
+  br label %yield_only
 yield_wait:
   %u2 = call i32 @pthread_mutex_unlock(ptr @up_fp_mu)
   br label %yield_only
@@ -3052,6 +3078,108 @@ done:
 define internal void @up_str_promote(ptr %p, i32 %target_scope) inlinehint {
 entry:
   call void @up_str_promote_impl(ptr %p, i32 %target_scope, i1 false)
+  ret void
+}
+
+define internal void @up_str_overwrite(ptr %old_p, ptr %new_p, i32 %target_scope) inlinehint {
+entry:
+  %has_new = icmp ne ptr %new_p, null
+  br i1 %has_new, label %prom_new, label %chk_old
+prom_new:
+  call void @up_str_promote_impl(ptr %new_p, i32 %target_scope, i1 false)
+  br label %chk_old
+chk_old:
+  %o0 = icmp eq ptr %old_p, null
+  %same = icmp eq ptr %old_p, %new_p
+  %tbad = icmp sle i32 %target_scope, 0
+  %skip0 = or i1 %o0, %same
+  %skip = or i1 %skip0, %tbad
+  br i1 %skip, label %done, label %lookup
+lookup:
+  %ent = call ptr @up_strmap_find(ptr %old_p)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %done, label %inspect
+inspect:
+  %scp = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 2
+  %sip = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 3
+  %osc = load i32, ptr %scp
+  %oraw = load i32, ptr %sip
+  %is_uniq = icmp sge i32 %oraw, 0
+  %same_sc = icmp eq i32 %osc, %target_scope
+  %ok = and i1 %is_uniq, %same_sc
+  br i1 %ok, label %do_free, label %done
+do_free:
+  %oidx = zext i32 %oraw to i64
+  %scopes = load ptr, ptr @up_g_scopes
+  %osc64 = zext i32 %osc to i64
+  %sc = getelementptr %UpScope, ptr %scopes, i64 %osc64
+  %rlen_p = getelementptr %UpScope, ptr %sc, i32 0, i32 4
+  %rarr_p = getelementptr %UpScope, ptr %sc, i32 0, i32 3
+  %rlen = load i64, ptr %rlen_p
+  %rarr = load ptr, ptr %rarr_p
+  %last = sub i64 %rlen, 1
+  store i64 %last, ptr %rlen_p
+  %need_swap = icmp ult i64 %oidx, %last
+  br i1 %need_swap, label %do_swap, label %del_free
+do_swap:
+  %last_p = getelementptr ptr, ptr %rarr, i64 %last
+  %last_v = load ptr, ptr %last_p
+  %ep = getelementptr ptr, ptr %rarr, i64 %oidx
+  store ptr %last_v, ptr %ep
+  call void @up_strmap_put(ptr %last_v, i32 %osc, i32 %oraw)
+  br label %del_free
+del_free:
+  call void @up_strmap_del(ptr %old_p)
+  call void @free(ptr %old_p)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_str_demote_if_unique(ptr %p) inlinehint {
+entry:
+  %is0 = icmp eq ptr %p, null
+  br i1 %is0, label %done, label %lookup
+lookup:
+  %ent = call ptr @up_strmap_find(ptr %p)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %done, label %inspect
+inspect:
+  %scp = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 2
+  %sip = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 3
+  %osc = load i32, ptr %scp
+  %oraw = load i32, ptr %sip
+  %cur = load i32, ptr @up_g_scope_top
+  %is_uniq = icmp sge i32 %oraw, 0
+  %is_lex = icmp sgt i32 %osc, 0
+  %shallower = icmp ult i32 %osc, %cur
+  %a1 = and i1 %is_uniq, %is_lex
+  %ok = and i1 %a1, %shallower
+  br i1 %ok, label %do_demote, label %done
+do_demote:
+  %oidx = zext i32 %oraw to i64
+  %scopes = load ptr, ptr @up_g_scopes
+  %osc64 = zext i32 %osc to i64
+  %sc = getelementptr %UpScope, ptr %scopes, i64 %osc64
+  %rlen_p = getelementptr %UpScope, ptr %sc, i32 0, i32 4
+  %rarr_p = getelementptr %UpScope, ptr %sc, i32 0, i32 3
+  %rlen = load i64, ptr %rlen_p
+  %rarr = load ptr, ptr %rarr_p
+  %last = sub i64 %rlen, 1
+  store i64 %last, ptr %rlen_p
+  %need_swap = icmp ult i64 %oidx, %last
+  br i1 %need_swap, label %do_swap, label %add_cur
+do_swap:
+  %last_p = getelementptr ptr, ptr %rarr, i64 %last
+  %last_v = load ptr, ptr %last_p
+  %ep = getelementptr ptr, ptr %rarr, i64 %oidx
+  store ptr %last_v, ptr %ep
+  call void @up_strmap_put(ptr %last_v, i32 %osc, i32 %oraw)
+  br label %add_cur
+add_cur:
+  call void @up_scope_add_str(i32 %cur, ptr %p)
+  br label %done
+done:
   ret void
 }
 

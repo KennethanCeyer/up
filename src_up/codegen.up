@@ -1255,7 +1255,11 @@ entry:
         if this.strExprIsFresh(exprId) { return }
         en = this.p.nodes[exprId]
         if en.kind == NodeKind.Ident {
-            if this.canMoveLocal(en.s1) { return }
+            if this.canMoveLocal(en.s1) {
+                mp = this.varPtrs[en.s1]
+                this.emit("store ptr null, ptr " + mp)
+                return
+            }
             this.emit("call void @up_str_mark_shared(ptr " + valReg + ")")
             return
         }
@@ -1483,9 +1487,13 @@ entry:
                             this.emit("call void @up_promote(i64 " + rv + ", i32 " + this.curScope + ")")
                         }
                     } else if this.stripOpt(vt) == "str" && this.curScope != "" {
-                        this.emitStrMarkShared(n.a, rv)
-                        if !this.strExprIsLocalOrStatic(n.a) {
-                            this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + this.curScope + ")")
+                        rhsKind = this.p.nodes[n.a].kind
+                        isReadOnlyBorrow = (rhsKind == NodeKind.Field || rhsKind == NodeKind.Index) && !this.weakLockNeedsShare(vname)
+                        if !isReadOnlyBorrow {
+                            this.emitStrMarkShared(n.a, rv)
+                            if !this.strExprIsLocalOrStatic(n.a) {
+                                this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + this.curScope + ")")
+                            }
                         }
                     }
                     if vt == "float" && rt == "int" { rv = this.coerceFloat(rv, rt) }
@@ -1514,9 +1522,9 @@ entry:
                         }
                     } else if this.stripOpt(vt2) == "str" && vsc != "" {
                         this.emitStrMarkShared(n.a, rv)
-                        if this.p.nodes[n.a].kind != NodeKind.StrLit {
-                            this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + vsc + ")")
-                        }
+                        oldStr = this.nextTmp()
+                        this.emit(oldStr + " = load ptr, ptr " + ap2)
+                        this.emit("call void @up_str_overwrite(ptr " + oldStr + ", ptr " + rv + ", i32 " + vsc + ")")
                     }
                     this.emit("store " + this.llvmTy(vt2) + " " + rv + ", ptr " + ap2)
                 }
@@ -1529,7 +1537,7 @@ entry:
                 if vt3 == "float" && rt == "int" { rv = this.coerceFloat(rv, rt) }
                 nv = this.emitCompound(n.i1, vt3, cur, rv)
                 if vt3 == "str" && vsc3 != "" {
-                    this.emit("call void @up_str_promote(ptr " + nv + ", i32 " + vsc3 + ")")
+                    this.emit("call void @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + vsc3 + ")")
                 }
                 this.emit("store " + this.llvmTy(vt3) + " " + nv + ", ptr " + ap3)
             }
@@ -1560,11 +1568,11 @@ entry:
                     this.emit("store i64 " + rv + ", ptr " + gep + ", !tbaa !16")
                 } else if this.stripOpt(ft) == "str" {
                     this.emitStrMarkShared(n.b, rv)
-                    if this.p.nodes[n.b].kind != NodeKind.StrLit {
-                        osc = this.nextTmp()
-                        this.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
-                        this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + osc + ")")
-                    }
+                    osc = this.nextTmp()
+                    this.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
+                    oldStrF = this.nextTmp()
+                    this.emit(oldStrF + " = load ptr, ptr " + gep + ", !tbaa !16")
+                    this.emit("call void @up_str_overwrite(ptr " + oldStrF + ", ptr " + rv + ", i32 " + osc + ")")
                     this.emit("store ptr " + rv + ", ptr " + gep + ", !tbaa !16")
                 } else if this.stripOpt(ft) == "bool" {
                     b8 = this.nextTmp()
@@ -1612,11 +1620,13 @@ entry:
                         this.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + v64 + ", i32 " + lsc + ")")
                     } else if this.stripOpt(et) == "str" {
                         this.emitStrMarkShared(n.c, val)
-                        if this.p.nodes[n.c].kind != NodeKind.StrLit {
-                            lsc = this.nextTmp()
-                            this.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
-                            this.emit("call void @up_str_promote(ptr " + val + ", i32 " + lsc + ")")
-                        }
+                        lsc = this.nextTmp()
+                        this.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
+                        oldS64 = this.nextTmp()
+                        this.emit(oldS64 + " = load i64, ptr " + ep + ", !tbaa !20")
+                        oldSP = this.nextTmp()
+                        this.emit(oldSP + " = inttoptr i64 " + oldS64 + " to ptr")
+                        this.emit("call void @up_str_overwrite(ptr " + oldSP + ", ptr " + val + ", i32 " + lsc + ")")
                     }
                     this.emit("store i64 " + v64 + ", ptr " + ep + ", !tbaa !20")
                 } else {
@@ -3585,8 +3595,12 @@ entry:
                 this.emit(sp + " = call ptr @up_list_pop_slot(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
                 raw = this.nextTmp()
                 this.emit(raw + " = load i64, ptr " + sp + ", !tbaa !20")
+                resPop = this.fromI64(raw, et)
+                if this.stripOpt(et) == "str" {
+                    this.emit("call void @up_str_demote_if_unique(ptr " + resPop + ")")
+                }
                 this.lastType = et
-                return this.fromI64(raw, et)
+                return resPop
             }
             if m == "len" {
                 r = this.nextTmp()

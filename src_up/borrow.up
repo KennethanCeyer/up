@@ -11,8 +11,9 @@ class BorrowChecker {
     tc: TypeChecker
     errs: list<str>
     fnReturnsFresh: Map<str, int>
-    fnMutatesParam: Map<str, int>
-    fnRetParamMask: Map<str, int>
+    fnMutatesParams: Map<str, list<int>>
+    fnRetParams: Map<str, list<int>>
+    fnRetThisField: Map<str, str>
 
     # Per-function analysis state
     curRetTy: str
@@ -27,6 +28,7 @@ class BorrowChecker {
     flowState: Map<str, int>
     aliasGroup: Map<str, int>
     aliasSets: Map<str, list<int>>
+    fieldAliasGrp: Map<str, int>
     droppedGrp: list<int>
     frozenGrp: list<int>
     # Remaining-statement context stack for liveness checks across nested blocks & loops
@@ -41,8 +43,9 @@ class BorrowChecker {
         this.tc = tc
         this.errs = list<str>()
         this.fnReturnsFresh = Map<str, int>()
-        this.fnMutatesParam = Map<str, int>()
-        this.fnRetParamMask = Map<str, int>()
+        this.fnMutatesParams = Map<str, list<int>>()
+        this.fnRetParams = Map<str, list<int>>()
+        this.fnRetThisField = Map<str, str>()
         this.curRetTy = "nil"
         this.curDepth = 0
         this.vars = Map<str, str>()
@@ -55,6 +58,7 @@ class BorrowChecker {
         this.flowState = Map<str, int>()
         this.aliasGroup = Map<str, int>()
         this.aliasSets = Map<str, list<int>>()
+        this.fieldAliasGrp = Map<str, int>()
         this.droppedGrp = list<int>()
         this.frozenGrp = list<int>()
         this.remBlks = list<int>()
@@ -379,178 +383,372 @@ class BorrowChecker {
         return true
     }
 
-    func exprParamMask(id: int, vmask: Map<str, int>) -> int {
-        if id < 0 { return 0 }
+    func intListContains(xs: list<int>, v: int) -> bool {
+        for i in range(len(xs)) {
+            if xs[i] == v { return true }
+        }
+        return false
+    }
+
+    func intListAddUnique(xs: list<int>, v: int) -> bool {
+        for i in range(len(xs)) {
+            if xs[i] == v { return false }
+        }
+        xs.push(v)
+        return true
+    }
+
+    func intListMerge(dst: list<int>, src: list<int>) -> bool {
+        added = false
+        for i in range(len(src)) {
+            if this.intListAddUnique(dst, src[i]) { added = true }
+        }
+        return added
+    }
+
+    func setAliasFromGroups(name: str, gs: list<int>) {
+        if len(gs) == 0 {
+            this.setSingleAlias(name, this.newGroup())
+            return
+        }
+        if len(gs) == 1 {
+            this.setSingleAlias(name, gs[0])
+            return
+        }
+        out = list<int>()
+        for i in range(len(gs)) {
+            this.intListAddUnique(out, gs[i])
+        }
+        if len(out) == 1 {
+            this.setSingleAlias(name, out[0])
+        } else {
+            this.aliasGroup[name] = out[0]
+            this.aliasSets[name] = out
+        }
+    }
+
+    func getVarGroups(vname: str) -> list<int> {
+        out = list<int>()
+        if this.aliasSets.has(vname) {
+            ss = this.aliasSets[vname]
+            for i in range(len(ss)) { out.push(ss[i]) }
+        } else if this.aliasGroup.has(vname) && this.aliasGroup[vname] >= 0 {
+            out.push(this.aliasGroup[vname])
+        }
+        return out
+    }
+
+    func getPathGroups(path: str) -> list<int> {
+        if path == "" || path == "__STATIC__" || path == "__TEMP__" { return list<int>() }
+        parts = path.split(".")
+        if len(parts) == 0 { return list<int>() }
+        cur = this.getVarGroups(parts[0])
+        if len(parts) == 1 || len(cur) == 0 { return cur }
+        for pi in range(1, len(parts)) {
+            fld = parts[pi]
+            nxt = list<int>()
+            for gi in range(len(cur)) {
+                fk = str(cur[gi]) + "." + fld
+                fg = 0
+                if this.fieldAliasGrp.has(fk) {
+                    fg = this.fieldAliasGrp[fk]
+                } else {
+                    fg = this.newGroup()
+                    this.fieldAliasGrp[fk] = fg
+                }
+                this.intListAddUnique(nxt, fg)
+            }
+            cur = nxt
+        }
+        return cur
+    }
+
+    func pathGroupsOverlap(a: str, b: str) -> bool {
+        if a == b { return true }
+        ga = this.getPathGroups(a)
+        gb = this.getPathGroups(b)
+        for i in range(len(ga)) {
+            for j in range(len(gb)) {
+                if ga[i] == gb[j] { return true }
+            }
+        }
+        return false
+    }
+
+    func inferScanExprTy(id: int, vtypes: Map<str, str>) -> str {
+        if id < 0 { return "" }
         n = this.p.nodes[id]
         if n.kind == NodeKind.Ident {
-            if vmask.has(n.s1) { return vmask[n.s1] }
-            return 0
+            if vtypes.has(n.s1) { return vtypes[n.s1] }
+            return ""
         }
-        if n.kind == NodeKind.Field || n.kind == NodeKind.Index {
-            return this.exprParamMask(n.a, vmask)
+        if n.kind == NodeKind.Field {
+            ot = this.tc.stripOpt(this.tc.stripFrozen(this.inferScanExprTy(n.a, vtypes)))
+            if this.tc.clsFields.has(ot) {
+                fl = this.tc.clsFields[ot]
+                ft = this.tc.clsFtypes[ot]
+                for i in range(len(fl)) {
+                    if fl[i] == n.s1 { return ft[i] }
+                }
+            }
+            return ""
         }
         if n.kind == NodeKind.Call {
-            if this.fnRetParamMask.has(n.s1) {
-                rm = this.fnRetParamMask[n.s1]
-                out = 0
-                for ai in range(len(n.kids)) {
-                    if ai < 60 && ((rm >> ai) & 1) != 0 {
-                        out = out | this.exprParamMask(n.kids[ai], vmask)
+            if this.tc.clsFields.has(n.s1) { return n.s1 }
+            if this.tc.fnRets.has(n.s1) { return this.tc.fnRets[n.s1] }
+            return ""
+        }
+        if n.kind == NodeKind.MethodCall {
+            rt = this.tc.stripOpt(this.tc.stripFrozen(this.inferScanExprTy(n.a, vtypes)))
+            mk = rt + "__" + n.s1
+            if this.tc.fnRets.has(mk) { return this.tc.fnRets[mk] }
+            return ""
+        }
+        return ""
+    }
+
+    func exprParamIndices(id: int, vmask: Map<str, list<int>>, vtypes: Map<str, str>, out: list<int>) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident {
+            if vmask.has(n.s1) { this.intListMerge(out, vmask[n.s1]) }
+            return
+        }
+        if n.kind == NodeKind.Field || n.kind == NodeKind.Index {
+            this.exprParamIndices(n.a, vmask, vtypes, out)
+            return
+        }
+        if n.kind == NodeKind.Call {
+            if this.fnRetParams.has(n.s1) {
+                rps = this.fnRetParams[n.s1]
+                for ri in range(len(rps)) {
+                    pi = rps[ri]
+                    if pi >= 0 && pi < len(n.kids) {
+                        this.exprParamIndices(n.kids[pi], vmask, vtypes, out)
                     }
                 }
-                return out
             }
-            return 0
+            return
         }
         if n.kind == NodeKind.MethodCall {
             m = upCanonBuiltin(n.s1)
-            if m == "read_n" { return this.exprParamMask(n.a, vmask) }
-            return 0
+            if m == "read_n" {
+                this.exprParamIndices(n.a, vmask, vtypes, out)
+                return
+            }
+            rt = this.tc.stripOpt(this.tc.stripFrozen(this.inferScanExprTy(n.a, vtypes)))
+            mk = rt + "__" + n.s1
+            if this.fnRetParams.has(mk) {
+                rps = this.fnRetParams[mk]
+                for ri in range(len(rps)) {
+                    pi = rps[ri]
+                    if pi == 0 {
+                        this.exprParamIndices(n.a, vmask, vtypes, out)
+                    } else if pi - 1 >= 0 && pi - 1 < len(n.kids) {
+                        this.exprParamIndices(n.kids[pi - 1], vmask, vtypes, out)
+                    }
+                }
+            }
+            return
         }
-        return 0
     }
 
-    func scanBlockEffects(id: int, vmask: Map<str, int>, acc: list<int>) -> nil {
+    func scanBlockEffects(id: int, vmask: Map<str, list<int>>, vtypes: Map<str, str>, mutAcc: list<int>, retAcc: list<int>, retFieldOut: list<str>) -> nil {
         if id < 0 { return }
         n = this.p.nodes[id]
         if n.kind == NodeKind.Block {
-            for i in range(len(n.kids)) { this.scanBlockEffects(n.kids[i], vmask, acc) }
+            for i in range(len(n.kids)) { this.scanBlockEffects(n.kids[i], vmask, vtypes, mutAcc, retAcc, retFieldOut) }
             return
         }
         if n.kind == NodeKind.VarAssign {
-            this.scanExprEffects(n.a, vmask, acc)
-            m = this.exprParamMask(n.a, vmask)
-            prev = 0
-            if vmask.has(n.s1) { prev = vmask[n.s1] }
-            vmask[n.s1] = prev | m
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            if n.s2 != "" {
+                vtypes[n.s1] = n.s2
+            } else {
+                it = this.inferScanExprTy(n.a, vtypes)
+                if it != "" { vtypes[n.s1] = it }
+            }
+            tmp = list<int>()
+            this.exprParamIndices(n.a, vmask, vtypes, tmp)
+            if len(tmp) > 0 {
+                if !vmask.has(n.s1) { vmask[n.s1] = list<int>() }
+                this.intListMerge(vmask[n.s1], tmp)
+            }
             return
         }
         if n.kind == NodeKind.FieldAssign {
-            this.scanExprEffects(n.a, vmask, acc)
-            this.scanExprEffects(n.b, vmask, acc)
-            acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            this.scanExprEffects(n.b, vmask, vtypes, mutAcc)
+            this.exprParamIndices(n.a, vmask, vtypes, mutAcc)
             return
         }
         if n.kind == NodeKind.IndexAssign {
-            this.scanExprEffects(n.a, vmask, acc)
-            this.scanExprEffects(n.b, vmask, acc)
-            this.scanExprEffects(n.c, vmask, acc)
-            acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            this.scanExprEffects(n.b, vmask, vtypes, mutAcc)
+            this.scanExprEffects(n.c, vmask, vtypes, mutAcc)
+            this.exprParamIndices(n.a, vmask, vtypes, mutAcc)
             return
         }
         if n.kind == NodeKind.DropStmt {
-            this.scanExprEffects(n.a, vmask, acc)
-            acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            this.exprParamIndices(n.a, vmask, vtypes, mutAcc)
             return
         }
         if n.kind == NodeKind.ReturnStmt {
             if n.a >= 0 {
-                this.scanExprEffects(n.a, vmask, acc)
-                acc[1] = acc[1] | this.exprParamMask(n.a, vmask)
+                this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+                this.exprParamIndices(n.a, vmask, vtypes, retAcc)
+                rn = this.p.nodes[n.a]
+                if rn.kind == NodeKind.Field && rn.a >= 0 && this.p.nodes[rn.a].kind == NodeKind.Ident && this.p.nodes[rn.a].s1 == "this" {
+                    retFieldOut.push(rn.s1)
+                }
             }
             return
         }
         if n.kind == NodeKind.ExprStmt || n.kind == NodeKind.ThrowStmt {
-            this.scanExprEffects(n.a, vmask, acc)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
             return
         }
         if n.kind == NodeKind.AssertStmt {
-            this.scanExprEffects(n.a, vmask, acc)
-            if n.b >= 0 { this.scanExprEffects(n.b, vmask, acc) }
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            if n.b >= 0 { this.scanExprEffects(n.b, vmask, vtypes, mutAcc) }
             return
         }
         if n.kind == NodeKind.IfStmt {
-            this.scanExprEffects(n.a, vmask, acc)
-            this.scanBlockEffects(n.b, vmask, acc)
-            if n.c >= 0 { this.scanBlockEffects(n.c, vmask, acc) }
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            this.scanBlockEffects(n.b, vmask, vtypes, mutAcc, retAcc, retFieldOut)
+            if n.c >= 0 { this.scanBlockEffects(n.c, vmask, vtypes, mutAcc, retAcc, retFieldOut) }
             return
         }
         if n.kind == NodeKind.WhileStmt {
-            this.scanExprEffects(n.a, vmask, acc)
-            this.scanBlockEffects(n.b, vmask, acc)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            this.scanBlockEffects(n.b, vmask, vtypes, mutAcc, retAcc, retFieldOut)
             return
         }
         if n.kind == NodeKind.ForStmt {
-            this.scanExprEffects(n.a, vmask, acc)
-            this.scanExprEffects(n.b, vmask, acc)
-            this.scanBlockEffects(n.c, vmask, acc)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            this.scanExprEffects(n.b, vmask, vtypes, mutAcc)
+            this.scanBlockEffects(n.c, vmask, vtypes, mutAcc, retAcc, retFieldOut)
             return
         }
         if n.kind == NodeKind.MatchStmt {
-            this.scanExprEffects(n.a, vmask, acc)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
             for i in range(len(n.kids)) {
                 arm = this.p.nodes[n.kids[i]]
-                this.scanBlockEffects(arm.a, vmask, acc)
+                this.scanBlockEffects(arm.a, vmask, vtypes, mutAcc, retAcc, retFieldOut)
             }
             return
         }
         if n.kind == NodeKind.TryCatch {
-            this.scanBlockEffects(n.a, vmask, acc)
-            if n.b >= 0 { this.scanBlockEffects(n.b, vmask, acc) }
-            if n.c >= 0 { this.scanBlockEffects(n.c, vmask, acc) }
+            this.scanBlockEffects(n.a, vmask, vtypes, mutAcc, retAcc, retFieldOut)
+            if n.b >= 0 { this.scanBlockEffects(n.b, vmask, vtypes, mutAcc, retAcc, retFieldOut) }
+            if n.c >= 0 { this.scanBlockEffects(n.c, vmask, vtypes, mutAcc, retAcc, retFieldOut) }
             return
         }
         if n.kind == NodeKind.WithStmt {
-            this.scanExprEffects(n.a, vmask, acc)
-            this.scanBlockEffects(n.b, vmask, acc)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
+            this.scanBlockEffects(n.b, vmask, vtypes, mutAcc, retAcc, retFieldOut)
             return
         }
         if n.kind == NodeKind.OutStmt {
-            if n.i1 == 1 { this.scanBlockEffects(n.a, vmask, acc) }
-            else { this.scanExprEffects(n.a, vmask, acc) }
+            if n.i1 == 1 { this.scanBlockEffects(n.a, vmask, vtypes, mutAcc, retAcc, retFieldOut) }
+            else { this.scanExprEffects(n.a, vmask, vtypes, mutAcc) }
             return
         }
     }
 
-    func scanExprEffects(id: int, vmask: Map<str, int>, acc: list<int>) -> nil {
+    func scanExprEffects(id: int, vmask: Map<str, list<int>>, vtypes: Map<str, str>, mutAcc: list<int>) -> nil {
         if id < 0 { return }
         n = this.p.nodes[id]
         if n.kind == NodeKind.Call {
-            mm = 0
-            if this.fnMutatesParam.has(n.s1) { mm = this.fnMutatesParam[n.s1] }
+            hasM = this.fnMutatesParams.has(n.s1)
             for i in range(len(n.kids)) {
-                this.scanExprEffects(n.kids[i], vmask, acc)
-                if i < 60 && ((mm >> i) & 1) != 0 {
-                    acc[0] = acc[0] | this.exprParamMask(n.kids[i], vmask)
+                this.scanExprEffects(n.kids[i], vmask, vtypes, mutAcc)
+                if hasM && this.intListContains(this.fnMutatesParams[n.s1], i) {
+                    this.exprParamIndices(n.kids[i], vmask, vtypes, mutAcc)
                 }
             }
             return
         }
         if n.kind == NodeKind.MethodCall {
-            this.scanExprEffects(n.a, vmask, acc)
+            this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
             m = upCanonBuiltin(n.s1)
             if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "append" || m == "append_byte" {
-                acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+                this.exprParamIndices(n.a, vmask, vtypes, mutAcc)
+            } else {
+                rt = this.tc.stripOpt(this.tc.stripFrozen(this.inferScanExprTy(n.a, vtypes)))
+                mk = rt + "__" + n.s1
+                if this.fnMutatesParams.has(mk) {
+                    mps = this.fnMutatesParams[mk]
+                    if this.intListContains(mps, 0) {
+                        this.exprParamIndices(n.a, vmask, vtypes, mutAcc)
+                    }
+                    for mi in range(len(n.kids)) {
+                        if this.intListContains(mps, mi + 1) {
+                            this.exprParamIndices(n.kids[mi], vmask, vtypes, mutAcc)
+                        }
+                    }
+                }
             }
             for i in range(len(n.kids)) {
-                this.scanExprEffects(n.kids[i], vmask, acc)
+                this.scanExprEffects(n.kids[i], vmask, vtypes, mutAcc)
             }
             return
         }
-        if n.a >= 0 { this.scanExprEffects(n.a, vmask, acc) }
-        if n.b >= 0 { this.scanExprEffects(n.b, vmask, acc) }
-        if n.c >= 0 { this.scanExprEffects(n.c, vmask, acc) }
-        for i in range(len(n.kids)) { this.scanExprEffects(n.kids[i], vmask, acc) }
+        if n.a >= 0 { this.scanExprEffects(n.a, vmask, vtypes, mutAcc) }
+        if n.b >= 0 { this.scanExprEffects(n.b, vmask, vtypes, mutAcc) }
+        if n.c >= 0 { this.scanExprEffects(n.c, vmask, vtypes, mutAcc) }
+        for i in range(len(n.kids)) { this.scanExprEffects(n.kids[i], vmask, vtypes, mutAcc) }
     }
 
-    func scanFuncEffects(fid: int) -> list<int> {
+    func scanFuncEffectsInto(fid: int) -> bool {
         fn = this.p.nodes[fid]
-        acc = list<int>()
-        acc.push(0)
-        acc.push(0)
-        if fn.a < 0 { return acc }
-        vmask = Map<str, int>()
+        if fn.a < 0 { return false }
+        vmask = Map<str, list<int>>()
+        vtypes = Map<str, str>()
         for i in range(len(fn.slist)) {
-            if i < 60 { vmask[fn.slist[i]] = 1 << i }
+            if i < len(fn.tlist) { vtypes[fn.slist[i]] = fn.tlist[i] }
+            pl = list<int>()
+            pl.push(i)
+            vmask[fn.slist[i]] = pl
         }
-        this.scanBlockEffects(fn.a, vmask, acc)
-        return acc
+        mutAcc = list<int>()
+        retAcc = list<int>()
+        retFld = list<str>()
+        this.scanBlockEffects(fn.a, vmask, vtypes, mutAcc, retAcc, retFld)
+        didChange = false
+        if len(mutAcc) > 0 {
+            if !this.fnMutatesParams.has(fn.s1) {
+                this.fnMutatesParams[fn.s1] = mutAcc
+                didChange = true
+            } else {
+                if this.intListMerge(this.fnMutatesParams[fn.s1], mutAcc) { didChange = true }
+            }
+        }
+        if len(retAcc) > 0 {
+            if !this.fnRetParams.has(fn.s1) {
+                this.fnRetParams[fn.s1] = retAcc
+                didChange = true
+            } else {
+                if this.intListMerge(this.fnRetParams[fn.s1], retAcc) { didChange = true }
+            }
+        }
+        if len(retFld) == 1 && !this.fnRetThisField.has(fn.s1) {
+            this.fnRetThisField[fn.s1] = retFld[0]
+            didChange = true
+        }
+        return didChange
     }
 
     func computeReturnProvenance() {
+        totalFns = len(this.p.funcs)
+        for i in range(len(this.p.classes)) {
+            totalFns += len(this.p.nodes[this.p.classes[i]].kids)
+        }
+        maxPasses = totalFns + 16
         changed = true
         passN = 0
-        while changed && passN < 8 {
+        while changed && passN < maxPasses {
             changed = false
             passN += 1
             for i in range(len(this.p.funcs)) {
@@ -563,21 +761,7 @@ class BorrowChecker {
                     this.tc.fnReturnsFresh[fn.s1] = 1
                     changed = true
                 }
-                eff = this.scanFuncEffects(fid)
-                pm = 0
-                pr = 0
-                if this.fnMutatesParam.has(fn.s1) { pm = this.fnMutatesParam[fn.s1] }
-                if this.fnRetParamMask.has(fn.s1) { pr = this.fnRetParamMask[fn.s1] }
-                nm = pm | eff[0]
-                nr = pr | eff[1]
-                if nm != pm {
-                    this.fnMutatesParam[fn.s1] = nm
-                    changed = true
-                }
-                if nr != pr {
-                    this.fnRetParamMask[fn.s1] = nr
-                    changed = true
-                }
+                if this.scanFuncEffectsInto(fid) { changed = true }
             }
             for i in range(len(this.p.classes)) {
                 cn = this.p.nodes[this.p.classes[i]]
@@ -591,21 +775,7 @@ class BorrowChecker {
                         this.tc.fnReturnsFresh[mn.s1] = 1
                         changed = true
                     }
-                    eff = this.scanFuncEffects(mid)
-                    pm = 0
-                    pr = 0
-                    if this.fnMutatesParam.has(mn.s1) { pm = this.fnMutatesParam[mn.s1] }
-                    if this.fnRetParamMask.has(mn.s1) { pr = this.fnRetParamMask[mn.s1] }
-                    nm = pm | eff[0]
-                    nr = pr | eff[1]
-                    if nm != pm {
-                        this.fnMutatesParam[mn.s1] = nm
-                        changed = true
-                    }
-                    if nr != pr {
-                        this.fnRetParamMask[mn.s1] = nr
-                        changed = true
-                    }
+                    if this.scanFuncEffectsInto(mid) { changed = true }
                 }
             }
         }
@@ -858,27 +1028,34 @@ class BorrowChecker {
         return false
     }
 
+    func checkNotFrozenPath(ownerPath: str, line: int) {
+        if ownerPath == "" { return }
+        baseV = this.pathBaseVar(ownerPath)
+        if !this.isVarActive(baseV) { return }
+        if this.aliasSets.has(baseV) {
+            gs = this.aliasSets[baseV]
+            for gi in range(len(gs)) {
+                g = gs[gi]
+                if g >= 0 && g < len(this.frozenGrp) && this.frozenGrp[g] == 1 {
+                    this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' after freeze()")
+                    break
+                }
+            }
+        } else if this.aliasGroup.has(baseV) {
+            g = this.aliasGroup[baseV]
+            if g >= 0 && g < len(this.frozenGrp) && this.frozenGrp[g] == 1 {
+                this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' after freeze()")
+            }
+        }
+    }
+
     func checkMutateOwner(ownerPath: str, line: int) {
         if ownerPath == "" { return }
         baseV = this.pathBaseVar(ownerPath)
         suf = this.pathSuffix(ownerPath)
         if !this.isVarActive(baseV) { return }
         if suf == "" {
-            if this.aliasSets.has(baseV) {
-                gs = this.aliasSets[baseV]
-                for gi in range(len(gs)) {
-                    g = gs[gi]
-                    if g >= 0 && g < len(this.frozenGrp) && this.frozenGrp[g] == 1 {
-                        this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' after freeze()")
-                        break
-                    }
-                }
-            } else if this.aliasGroup.has(baseV) {
-                g = this.aliasGroup[baseV]
-                if g >= 0 && g < len(this.frozenGrp) && this.frozenGrp[g] == 1 {
-                    this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' after freeze()")
-                }
-            }
+            this.checkNotFrozenPath(ownerPath, line)
         }
         for i in range(len(this.activeSpans)) {
             sp = this.activeSpans[i]
@@ -893,9 +1070,12 @@ class BorrowChecker {
             if !matches {
                 rtBase = this.pathBaseVar(rt)
                 rtSuf = this.pathSuffix(rt)
-                if rtSuf == suf && this.aliasSetsOverlap(baseV, rtBase) {
+                if (suf == "" || rtSuf == suf) && this.aliasSetsOverlap(baseV, rtBase) {
                     matches = true
                 }
+            }
+            if !matches && this.pathGroupsOverlap(ownerPath, rt) {
+                matches = true
             }
             if matches && this.isSpanUsedLater(sp) {
                 this.errs.push("compile error [E_BORROW_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' while borrowed view '" + sp + "' is still in use (hint: finish reading '" + sp + "' first, or copy it with .toStr() / .toList())")
@@ -1021,14 +1201,13 @@ class BorrowChecker {
                 return "list<" + ft + ">"
             }
             isCtor = this.tc.clsIds.has(n.s1)
-            mutMask = 0
-            if this.fnMutatesParam.has(n.s1) { mutMask = this.fnMutatesParam[n.s1] }
+            hasMut = this.fnMutatesParams.has(n.s1)
             for i in range(len(n.kids)) {
                 at = this.checkExpr(n.kids[i], false)
                 if isCtor && this.isSpanType(at) {
                     this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot pass borrowed view into class constructor '" + n.s1 + "'")
                 }
-                if i < 60 && ((mutMask >> i) & 1) != 0 {
+                if hasMut && this.intListContains(this.fnMutatesParams[n.s1], i) {
                     ap = this.resolveOwnerPath(n.kids[i])
                     if ap != "" { this.checkMutateOwner(ap, n.line) }
                 }
@@ -1066,11 +1245,11 @@ class BorrowChecker {
                 } else {
                     rbaseT = this.tc.stripOpt(this.tc.stripFrozen(recvT))
                     mkey = rbaseT + "__" + n.s1
-                    if this.fnMutatesParam.has(mkey) {
-                        mm = this.fnMutatesParam[mkey]
-                        if (mm & 1) != 0 { this.checkMutateOwner(rpath, n.line) }
+                    if this.fnMutatesParams.has(mkey) {
+                        mps = this.fnMutatesParams[mkey]
+                        if this.intListContains(mps, 0) { this.checkMutateOwner(rpath, n.line) }
                         for mi in range(len(n.kids)) {
-                            if mi + 1 < 60 && ((mm >> (mi + 1)) & 1) != 0 {
+                            if this.intListContains(mps, mi + 1) {
                                 mapath = this.resolveOwnerPath(n.kids[mi])
                                 if mapath != "" { this.checkMutateOwner(mapath, n.line) }
                             }
@@ -1154,71 +1333,59 @@ class BorrowChecker {
                 this.spanRoot[vname] = ""
                 this.spanRootDepth[vname] = -1
             }
-            # Alias group linking for heap handles (set-valued + exact interprocedural return provenance)
+            # Alias group linking for heap handles (unified variable, field-path, call, and method provenance)
             if this.isHeapHandle(vty) {
                 rhsN = this.p.nodes[n.a]
                 if rhsN.kind == NodeKind.Ident && this.isVarActive(rhsN.s1) && this.aliasGroup.has(rhsN.s1) {
                     this.copyAliasSet(vname, rhsN.s1)
+                } else if rhsN.kind == NodeKind.Field {
+                    fpath = this.resolveOwnerPath(n.a)
+                    fgs = this.getPathGroups(fpath)
+                    this.setAliasFromGroups(vname, fgs)
                 } else if rhsN.kind == NodeKind.Call && !this.exprIsFresh(n.a) {
-                    if this.fnRetParamMask.has(rhsN.s1) {
-                        rmask = this.fnRetParamMask[rhsN.s1]
+                    if this.fnRetParams.has(rhsN.s1) {
+                        rps = this.fnRetParams[rhsN.s1]
                         outS = list<int>()
-                        firstG = -1
-                        for ai in range(len(rhsN.kids)) {
-                            if ai < 60 && ((rmask >> ai) & 1) != 0 {
-                                ak = this.p.nodes[rhsN.kids[ai]]
-                                if ak.kind == NodeKind.Ident && this.isVarActive(ak.s1) {
-                                    if this.aliasSets.has(ak.s1) {
-                                        as2 = this.aliasSets[ak.s1]
-                                        for gi in range(len(as2)) {
-                                            g = as2[gi]
-                                            if firstG < 0 { firstG = g }
-                                            outS.push(g)
-                                        }
-                                    } else if this.aliasGroup.has(ak.s1) && this.aliasGroup[ak.s1] >= 0 {
-                                        g = this.aliasGroup[ak.s1]
-                                        if firstG < 0 { firstG = g }
-                                        outS.push(g)
-                                    }
-                                }
+                        for ri in range(len(rps)) {
+                            ai = rps[ri]
+                            if ai >= 0 && ai < len(rhsN.kids) {
+                                ap = this.resolveOwnerPath(rhsN.kids[ai])
+                                if ap != "" { this.intListMerge(outS, this.getPathGroups(ap)) }
                             }
                         }
-                        if len(outS) == 1 {
-                            this.setSingleAlias(vname, firstG)
-                        } else if len(outS) > 1 {
-                            this.aliasGroup[vname] = firstG
-                            this.aliasSets[vname] = outS
-                        } else {
-                            this.setSingleAlias(vname, this.newGroup())
-                        }
+                        this.setAliasFromGroups(vname, outS)
                     } else {
                         outS2 = list<int>()
-                        firstG2 = -1
                         for ai in range(len(rhsN.kids)) {
-                            ak = this.p.nodes[rhsN.kids[ai]]
-                            if ak.kind == NodeKind.Ident && this.isVarActive(ak.s1) && this.isHeapHandle(this.vars[ak.s1]) {
-                                if this.aliasSets.has(ak.s1) {
-                                    as3 = this.aliasSets[ak.s1]
-                                    for gi in range(len(as3)) {
-                                        g = as3[gi]
-                                        if firstG2 < 0 { firstG2 = g }
-                                        outS2.push(g)
-                                    }
-                                } else if this.aliasGroup.has(ak.s1) && this.aliasGroup[ak.s1] >= 0 {
-                                    g = this.aliasGroup[ak.s1]
-                                    if firstG2 < 0 { firstG2 = g }
-                                    outS2.push(g)
-                                }
+                            ap = this.resolveOwnerPath(rhsN.kids[ai])
+                            if ap != "" {
+                                aty = this.inferExprTy(rhsN.kids[ai])
+                                if this.isHeapHandle(aty) { this.intListMerge(outS2, this.getPathGroups(ap)) }
                             }
                         }
-                        if len(outS2) == 1 {
-                            this.setSingleAlias(vname, firstG2)
-                        } else if len(outS2) > 1 {
-                            this.aliasGroup[vname] = firstG2
-                            this.aliasSets[vname] = outS2
-                        } else {
-                            this.setSingleAlias(vname, this.newGroup())
+                        this.setAliasFromGroups(vname, outS2)
+                    }
+                } else if rhsN.kind == NodeKind.MethodCall && !this.exprIsFresh(n.a) {
+                    rbaseT = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(rhsN.a)))
+                    mkey = rbaseT + "__" + rhsN.s1
+                    rpath = this.resolveOwnerPath(rhsN.a)
+                    if rpath != "" && this.fnRetThisField.has(mkey) {
+                        this.setAliasFromGroups(vname, this.getPathGroups(rpath + "." + this.fnRetThisField[mkey]))
+                    } else if this.fnRetParams.has(mkey) {
+                        rps = this.fnRetParams[mkey]
+                        outSm = list<int>()
+                        for ri in range(len(rps)) {
+                            pi = rps[ri]
+                            if pi == 0 && rpath != "" {
+                                this.intListMerge(outSm, this.getPathGroups(rpath))
+                            } else if pi - 1 >= 0 && pi - 1 < len(rhsN.kids) {
+                                ap = this.resolveOwnerPath(rhsN.kids[pi - 1])
+                                if ap != "" { this.intListMerge(outSm, this.getPathGroups(ap)) }
+                            }
                         }
+                        this.setAliasFromGroups(vname, outSm)
+                    } else {
+                        this.setSingleAlias(vname, this.newGroup())
                     }
                 } else {
                     this.setSingleAlias(vname, this.newGroup())
@@ -1234,8 +1401,8 @@ class BorrowChecker {
             }
             fpath = this.resolveOwnerPath(n.a)
             if fpath != "" {
+                this.checkNotFrozenPath(fpath, n.line)
                 this.checkMutateOwner(fpath + "." + n.s1, n.line)
-                this.checkMutateOwner(fpath, n.line)
             }
             return
         }
@@ -1481,7 +1648,21 @@ class BorrowChecker {
             this.loopDepths.push(this.curDepth + 1)
             snapDrop = this.cloneIntList(this.droppedGrp)
             snapFrz = this.cloneIntList(this.frozenGrp)
+            preFlowVars = list<str>()
+            for ai in range(len(this.activeTracked)) {
+                av = this.activeTracked[ai]
+                if this.isVarActive(av) && this.flowState.has(av) && this.flowState[av] == 0 {
+                    preFlowVars.push(av)
+                }
+            }
             this.checkBlockStmts(n.b)
+            # Merge with 0-iteration path: an outer upflow consumed only inside a loop may remain unsettled
+            for pi in range(len(preFlowVars)) {
+                pv = preFlowVars[pi]
+                if this.flowState.has(pv) && this.flowState[pv] == 1 {
+                    this.flowState[pv] = 0
+                }
+            }
             this.restoreIntList(this.droppedGrp, snapDrop)
             this.restoreIntList(this.frozenGrp, snapFrz)
             this.loopConds.pop()
@@ -1506,7 +1687,21 @@ class BorrowChecker {
             this.loopDepths.push(this.curDepth + 1)
             snapDrop = this.cloneIntList(this.droppedGrp)
             snapFrz = this.cloneIntList(this.frozenGrp)
+            preFlowVars = list<str>()
+            for ai in range(len(this.activeTracked)) {
+                av = this.activeTracked[ai]
+                if this.isVarActive(av) && this.flowState.has(av) && this.flowState[av] == 0 {
+                    preFlowVars.push(av)
+                }
+            }
             this.checkBlockStmts(n.c)
+            # Merge with 0-iteration path: an outer upflow consumed only inside a loop may remain unsettled
+            for pi in range(len(preFlowVars)) {
+                pv = preFlowVars[pi]
+                if this.flowState.has(pv) && this.flowState[pv] == 1 {
+                    this.flowState[pv] = 0
+                }
+            }
             this.restoreIntList(this.droppedGrp, snapDrop)
             this.restoreIntList(this.frozenGrp, snapFrz)
             this.loopConds.pop()
@@ -1595,6 +1790,7 @@ class BorrowChecker {
         this.flowState = Map<str, int>()
         this.aliasGroup = Map<str, int>()
         this.aliasSets = Map<str, list<int>>()
+        this.fieldAliasGrp = Map<str, int>()
         this.droppedGrp = list<int>()
         this.frozenGrp = list<int>()
         this.remBlks = list<int>()
