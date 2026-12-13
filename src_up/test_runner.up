@@ -6,6 +6,8 @@ import process
 import crypto
 import lexFile from lexer
 import Parser from parser
+import loaderHashTransitiveDeps from loader
+import irLoadRuntimeRaw from ir_prune
 import compBuildCached, compCacheDir from compiler
 
 func trResolveSelfBin() -> str {
@@ -51,7 +53,7 @@ func trDiscoverFiles(targets: list<str>) -> list<str> {
     return out
 }
 
-func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, noCache: bool) -> str {
+func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, noCache: bool, envSig: str) -> str {
     raw = file.readAll(filePath)
     rawLines = trCountLines(raw)
     toks = lexFile(raw, filePath)
@@ -106,7 +108,8 @@ func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, no
     covFile = ""
     if cov { covFile = filePath }
     cdir = compCacheDir()
-    key = crypto.sha256("tr_v1|" + filePath + "|" + optLevel + "|" + covFile + "|" + h.str())
+    depHash = loaderHashTransitiveDeps(filePath, toks)
+    key = crypto.sha256("tr_v2|" + envSig + "|" + depHash + "|" + filePath + "|" + optLevel + "|" + covFile + "|" + h.str())
     binPath = cdir + "/testbin_" + key
     hitFlag = "0"
     if !noCache && file.exists(binPath) {
@@ -134,29 +137,37 @@ func trRunSuite(targets: list<str>, filterS: str, optLevel: str, cov: bool, covP
         return 0
     }
 
+    # Compute runtime + compiler fingerprint once so runtime/compiler edits invalidate cached test binaries
+    selfBinPath = trResolveSelfBin()
+    binSig = ""
+    if selfBinPath != "" {
+        binSig = process.capture("sha256sum '" + selfBinPath + "' 2>/dev/null").trim()
+    }
+    envSig = crypto.sha256(irLoadRuntimeRaw(false) + "|" + binSig)
+
     # Execute test files concurrently in parallel batches using native `up` / `down` flows
     outputs = list<str>()
     i = 0
     n = len(files)
     while i < n {
         if i + 3 < n {
-            f1 = up trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache)
-            f2 = up trBuildAndRunFile(files[i + 1], filterS, optLevel, cov, noCache)
-            f3 = up trBuildAndRunFile(files[i + 2], filterS, optLevel, cov, noCache)
-            f4 = up trBuildAndRunFile(files[i + 3], filterS, optLevel, cov, noCache)
+            f1 = up trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache, envSig)
+            f2 = up trBuildAndRunFile(files[i + 1], filterS, optLevel, cov, noCache, envSig)
+            f3 = up trBuildAndRunFile(files[i + 2], filterS, optLevel, cov, noCache, envSig)
+            f4 = up trBuildAndRunFile(files[i + 3], filterS, optLevel, cov, noCache, envSig)
             outputs.push(down f1)
             outputs.push(down f2)
             outputs.push(down f3)
             outputs.push(down f4)
             i += 4
         } else if i + 1 < n {
-            f1 = up trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache)
-            f2 = up trBuildAndRunFile(files[i + 1], filterS, optLevel, cov, noCache)
+            f1 = up trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache, envSig)
+            f2 = up trBuildAndRunFile(files[i + 1], filterS, optLevel, cov, noCache, envSig)
             outputs.push(down f1)
             outputs.push(down f2)
             i += 2
         } else {
-            outputs.push(trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache))
+            outputs.push(trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache, envSig))
             i += 1
         }
     }

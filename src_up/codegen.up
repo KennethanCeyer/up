@@ -107,6 +107,12 @@ class Codegen {
     hoistListOrder: list<str>
     hoistBoundsVar: Map<str, str>
     inVersionedLoop: bool
+    expectedListElemTy: str
+    readOnlyFns: Map<str, int>
+    curFuncReadOnly: bool
+    roDerefCache: Map<str, str>
+    simpleInitCls: Map<str, int>
+    clsNodeByName: Map<str, int>
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -159,10 +165,23 @@ class Codegen {
         this.hoistListOrder = list<str>()
         this.hoistBoundsVar = Map<str, str>()
         this.inVersionedLoop = false
+        this.expectedListElemTy = ""
+        this.readOnlyFns = Map<str, int>()
+        this.curFuncReadOnly = false
+        this.roDerefCache = Map<str, str>()
+        this.simpleInitCls = Map<str, int>()
+        this.clsNodeByName = Map<str, int>()
         for ci in range(len(p.classes)) {
             cn = p.nodes[p.classes[ci]]
+            this.clsNodeByName[cn.s1] = p.classes[ci]
             if cn.s2 != "" {
                 this.clsHasSub[cn.s2] = 1
+            }
+            for cm in range(len(cn.kids)) {
+                mn = p.nodes[cn.kids[cm]]
+                if mn.s1 == cn.s1 + "__init" && this.isSimpleFieldInit(cn, cn.kids[cm]) {
+                    this.simpleInitCls[cn.s1] = cn.kids[cm]
+                }
             }
         }
         for fi in range(len(p.funcs)) {
@@ -177,6 +196,128 @@ class Codegen {
             }
             if allSc { this.pureScalarFns[fn.s1] = 1 }
         }
+        this.computeReadOnlyFns()
+    }
+
+    func exprIsReadOnly(id: int) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.IntLit || n.kind == NodeKind.FloatLit || n.kind == NodeKind.StrLit || n.kind == NodeKind.BoolLit || n.kind == NodeKind.NilLit || n.kind == NodeKind.Ident {
+            return true
+        }
+        if n.kind == NodeKind.Unary { return this.exprIsReadOnly(n.a) }
+        if n.kind == NodeKind.Binary {
+            if n.i1 == TokKind.Plus && this.opt.exprMayBeStr(n.a) { return false }
+            return this.exprIsReadOnly(n.a) && this.exprIsReadOnly(n.b)
+        }
+        if n.kind == NodeKind.Field { return this.exprIsReadOnly(n.a) }
+        if n.kind == NodeKind.Index { return this.exprIsReadOnly(n.a) && this.exprIsReadOnly(n.b) }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if this.tc.clsIds.has(n.s1) { return false }
+            okFn = (cn == "len" || cn == "abs" || cn == "sqrt" || cn == "int" || cn == "float" || cn == "bool" || cn == "is_alive")
+            if !okFn && (!this.readOnlyFns.has(n.s1) || this.readOnlyFns[n.s1] != 1) { return false }
+            for i in range(len(n.kids)) {
+                if !this.exprIsReadOnly(n.kids[i]) { return false }
+            }
+            return true
+        }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            if m != "len" && m != "byte_at" && m != "is_alive" && m != "read_n" { return false }
+            if !this.exprIsReadOnly(n.a) { return false }
+            for i in range(len(n.kids)) {
+                if !this.exprIsReadOnly(n.kids[i]) { return false }
+            }
+            return true
+        }
+        return false
+    }
+
+    func stmtIsReadOnly(id: int) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if !this.stmtIsReadOnly(n.kids[i]) { return false }
+            }
+            return true
+        }
+        if n.kind == NodeKind.PassStmt { return true }
+        if n.kind == NodeKind.ReturnStmt { return this.exprIsReadOnly(n.a) }
+        if n.kind == NodeKind.VarAssign { return this.exprIsReadOnly(n.a) }
+        if n.kind == NodeKind.IfStmt {
+            return this.exprIsReadOnly(n.a) && this.stmtIsReadOnly(n.b) && this.stmtIsReadOnly(n.c)
+        }
+        if n.kind == NodeKind.WhileStmt {
+            return this.exprIsReadOnly(n.a) && this.stmtIsReadOnly(n.b)
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.i1 == 1 { return false }
+            return this.exprIsReadOnly(n.a) && this.exprIsReadOnly(n.b) && this.stmtIsReadOnly(n.c)
+        }
+        return false
+    }
+
+    func computeReadOnlyFns() -> nil {
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            if !this.opt.needsFuncScope(fn.s1) && !this.opt.isDirectEscape(fn.s1) && fn.a >= 0 {
+                this.readOnlyFns[fn.s1] = 1
+            }
+        }
+        changed = true
+        passes = 0
+        while changed && passes < 16 {
+            changed = false
+            passes += 1
+            for i in range(len(this.p.funcs)) {
+                fn = this.p.nodes[this.p.funcs[i]]
+                if this.readOnlyFns.has(fn.s1) && this.readOnlyFns[fn.s1] == 1 {
+                    if !this.stmtIsReadOnly(fn.a) {
+                        this.readOnlyFns[fn.s1] = 0
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    func isSimpleFieldInit(cn: Node, initId: int) -> bool {
+        if initId < 0 { return false }
+        inN = this.p.nodes[initId]
+        if inN.a < 0 { return false }
+        blk = this.p.nodes[inN.a]
+        if blk.kind != NodeKind.Block { return false }
+        seenFields = Map<str, int>()
+        paramUses = Map<str, int>()
+        for i in range(len(blk.kids)) {
+            st = this.p.nodes[blk.kids[i]]
+            if st.kind != NodeKind.FieldAssign || st.i1 != TokKind.Assign { return false }
+            lhs = this.p.nodes[st.a]
+            if lhs.kind != NodeKind.Ident || lhs.s1 != "this" { return false }
+            if seenFields.has(st.s1) { return false }
+            seenFields[st.s1] = 1
+            rn = this.p.nodes[st.b]
+            if rn.kind == NodeKind.IntLit || rn.kind == NodeKind.FloatLit || rn.kind == NodeKind.BoolLit || rn.kind == NodeKind.StrLit || rn.kind == NodeKind.NilLit {
+                continue
+            }
+            if rn.kind == NodeKind.Ident {
+                pidx = -1
+                for j in range(1, len(inN.slist)) {
+                    if inN.slist[j] == rn.s1 { pidx = j; break }
+                }
+                if pidx < 0 { return false }
+                ft = this.fieldTy(cn.s1, st.s1)
+                if this.isHeapHandle(ft) || this.stripOpt(ft) == "str" {
+                    if paramUses.has(rn.s1) { return false }
+                    paramUses[rn.s1] = 1
+                }
+                continue
+            }
+            return false
+        }
+        return true
     }
 
     func derefFn(clsName: str) -> str {
@@ -861,9 +1002,64 @@ entry:
   %sc = call i32 @up_scope_current()
   %szp = getelementptr %struct.{cname}, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
-  %h = call i64 @up_alloc(i32 %sc, i32 {tid}, ptr {tnameSym}, i64 %sz, ptr {deinitRef}, ptr {visRef}, i32 {cn.line}, i32 1)
+  %ar = call %UpAllocRes @up_alloc_pay(i32 %sc, i32 {tid}, ptr {tnameSym}, i64 %sz, ptr {deinitRef}, ptr {visRef}, i32 {cn.line}, i32 1)
+  %h = extractvalue %UpAllocRes %ar, 0
+  %pay = extractvalue %UpAllocRes %ar, 1
 ```)
-        if initId >= 0 {
+        simpleInit = this.isSimpleFieldInit(cn, initId)
+        if simpleInit {
+            this.simpleInitCls[cname] = initId
+            inN = this.p.nodes[initId]
+            blk = this.p.nodes[inN.a]
+            for si in range(len(blk.kids)) {
+                st = this.p.nodes[blk.kids[si]]
+                fidx = this.fieldIdx(cname, st.s1)
+                ft = this.fieldTy(cname, st.s1)
+                rn = this.p.nodes[st.b]
+                fp = "%fp_" + str(si)
+                this.funcs.append("  " + fp + " = getelementptr %struct." + cname + ", ptr %pay, i32 0, i32 " + str(fidx) + "\n")
+                if rn.kind == NodeKind.NilLit {
+                    # Payload is already zero-initialized
+                } else if rn.kind == NodeKind.IntLit {
+                    if ft == "float" {
+                        this.funcs.append("  store double " + rn.s1 + ".0, ptr " + fp + ", !tbaa !16\n")
+                    } else {
+                        this.funcs.append("  store i64 " + rn.s1 + ", ptr " + fp + ", !tbaa !16\n")
+                    }
+                } else if rn.kind == NodeKind.FloatLit {
+                    this.funcs.append("  store double " + rn.s1 + ", ptr " + fp + ", !tbaa !16\n")
+                } else if rn.kind == NodeKind.BoolLit {
+                    bv = "0"
+                    if rn.s1 == "true" { bv = "1" }
+                    this.funcs.append("  store i8 " + bv + ", ptr " + fp + ", !tbaa !16\n")
+                } else if rn.kind == NodeKind.StrLit {
+                    ssym = this.internStr(rn.s1)
+                    this.funcs.append("  store ptr " + ssym + ", ptr " + fp + ", !tbaa !16\n")
+                } else if rn.kind == NodeKind.Ident {
+                    pidx = -1
+                    for pj in range(1, len(inN.slist)) {
+                        if inN.slist[pj] == rn.s1 { pidx = pj; break }
+                    }
+                    argReg = "%arg_" + str(pidx - 1)
+                    pt = inN.tlist[pidx]
+                    if this.stripOpt(ft) == "bool" {
+                        this.funcs.append("  %fb_" + str(si) + " = zext i1 " + argReg + " to i8\n")
+                        this.funcs.append("  store i8 %fb_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
+                    } else if ft == "float" && pt == "int" {
+                        this.funcs.append("  %ff_" + str(si) + " = sitofp i64 " + argReg + " to double\n")
+                        this.funcs.append("  store double %ff_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
+                    } else if this.isHeapHandle(ft) {
+                        this.funcs.append("  call void @up_promote(i64 " + argReg + ", i32 %sc)\n")
+                        this.funcs.append("  store i64 " + argReg + ", ptr " + fp + ", !tbaa !16\n")
+                    } else if this.stripOpt(ft) == "str" {
+                        this.funcs.append("  %fs_" + str(si) + " = call ptr @up_str_overwrite(ptr null, ptr " + argReg + ", i32 %sc, i1 0)\n")
+                        this.funcs.append("  store ptr %fs_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
+                    } else {
+                        this.funcs.append("  store " + this.llvmTy(ft) + " " + argReg + ", ptr " + fp + ", !tbaa !16\n")
+                    }
+                }
+            }
+        } else if initId >= 0 {
             inN = this.p.nodes[initId]
             this.funcs.append("  call void @u_" + cname + "__init(i64 %h")
             for j in range(1, len(inN.tlist)) {
@@ -871,7 +1067,6 @@ entry:
             }
             this.funcs.append(")\n")
         } else if len(cn.tlist) > 0 {
-            this.funcs.append("  %pay = call ptr " + this.derefFn(cname) + "(i64 %h, i32 " + str(tid) + ", i32 " + str(cn.line) + ", i32 1)\n")
             for j in range(len(cn.tlist)) {
                 ft = cn.tlist[j]
                 this.funcs.append("  %fp_" + str(j) + " = getelementptr %struct." + cname + ", ptr %pay, i32 0, i32 " + str(j) + "\n")
@@ -882,9 +1077,13 @@ entry:
                     if this.isHeapHandle(ft) {
                         this.funcs.append("  call void @up_promote(i64 %arg_" + str(j) + ", i32 %sc)\n")
                     } else if this.stripOpt(ft) == "str" {
-                        this.funcs.append("  call void @up_str_promote(ptr %arg_" + str(j) + ", i32 %sc)\n")
+                        this.funcs.append("  %fs_" + str(j) + " = call ptr @up_str_overwrite(ptr null, ptr %arg_" + str(j) + ", i32 %sc, i1 0)\n")
                     }
-                    this.funcs.append("  store " + this.llvmTy(ft) + " %arg_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
+                    if this.stripOpt(ft) == "str" {
+                        this.funcs.append("  store ptr %fs_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
+                    } else {
+                        this.funcs.append("  store " + this.llvmTy(ft) + " %arg_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
+                    }
                 }
             }
         }
@@ -954,6 +1153,8 @@ entry:
         this.hoistListOrder = list<str>()
         this.hoistBoundsVar = Map<str, str>()
         this.inVersionedLoop = false
+        this.curFuncReadOnly = (this.readOnlyFns.has(fn.s1) && this.readOnlyFns[fn.s1] == 1)
+        this.roDerefCache = Map<str, str>()
 
         needsSc = this.opt.needsFuncScope(fn.s1)
         if needsSc {
@@ -1158,7 +1359,7 @@ entry:
         }
         if en.kind == NodeKind.MethodCall {
             m = upCanonBuiltin(en.s1)
-            if m == "to_array" || m == "to_list" || m == "split" || m == "args" { return true }
+            if m == "to_array" || m == "to_list" || m == "split" || m == "args" || m == "pop" { return true }
             return false
         }
         return false
@@ -1216,6 +1417,55 @@ entry:
         return false
     }
 
+    func stmtSafeForUniqueLocal(id: int, vname: str) -> bool {
+        if id < 0 { return true }
+        s = this.p.nodes[id]
+        if s.kind == NodeKind.FieldAssign {
+            if s.a >= 0 && this.p.nodes[s.a].kind == NodeKind.Ident && this.p.nodes[s.a].s1 == vname {
+                if this.countIdentUses(s.b, vname) == 0 && !this.stmtMayMutateOrEscape(s.b, vname) {
+                    return true
+                }
+            }
+            return false
+        }
+        if s.kind == NodeKind.IndexAssign {
+            if s.a >= 0 && this.p.nodes[s.a].kind == NodeKind.Ident && this.p.nodes[s.a].s1 == vname {
+                if this.countIdentUses(s.b, vname) == 0 && this.countIdentUses(s.c, vname) == 0 && !this.stmtMayMutateOrEscape(s.b, vname) && !this.stmtMayMutateOrEscape(s.c, vname) {
+                    return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+
+    func localHandleCanStayUnique(vname: str) -> bool {
+        if this.curBlockId < 0 || this.curStmtIdx < 0 { return false }
+        if this.varWeakLock.has(vname) && this.varWeakLock[vname] == 1 { return false }
+        if !this.varDepth.has(vname) || this.varDepth[vname] != this.curDepth { return false }
+        for ci in range(len(this.cleanKind)) {
+            if this.cleanKind[ci] == 1 && this.countIdentUses(this.cleanNode[ci], vname) > 0 {
+                return false
+            }
+        }
+        blk = this.p.nodes[this.curBlockId]
+        if this.curStmtIdx >= len(blk.kids) { return false }
+        if this.countIdentUses(blk.kids[this.curStmtIdx], vname) != 1 { return false }
+        lastUse = -1
+        j = this.curStmtIdx + 1
+        while j < len(blk.kids) {
+            if this.countIdentUses(blk.kids[j], vname) > 0 { lastUse = j }
+            j += 1
+        }
+        if lastUse < 0 { return false }
+        k = this.curStmtIdx + 1
+        while k <= lastUse {
+            if !this.stmtSafeForUniqueLocal(blk.kids[k], vname) { return false }
+            k += 1
+        }
+        return true
+    }
+
     func emitMarkSharedOrMove(exprId: int, valReg: str) -> nil {
         if exprId < 0 { return }
         if this.exprIsFresh(exprId) { return }
@@ -1224,6 +1474,9 @@ entry:
             if this.canMoveLocal(en.s1) {
                 mp = this.varPtrs[en.s1]
                 this.emit("store i64 0, ptr " + mp)
+                return
+            }
+            if this.localHandleCanStayUnique(en.s1) {
                 return
             }
             this.emit("call void @up_mark_shared(i64 " + valReg + ")")
@@ -1264,6 +1517,37 @@ entry:
             return
         }
         this.emit("call void @up_str_mark_shared(ptr " + valReg + ")")
+    }
+
+    func strRhsNeedsClone(exprId: int) -> str {
+        if exprId < 0 { return "0" }
+        if this.strExprIsFresh(exprId) { return "0" }
+        en = this.p.nodes[exprId]
+        if en.kind == NodeKind.Ident {
+            if this.canMoveLocal(en.s1) {
+                mp = this.varPtrs[en.s1]
+                this.emit("store ptr null, ptr " + mp)
+                return "0"
+            }
+            # Function parameter at top-level function block with no remaining uses:
+            # caller already marked shared if retained; runtime clones iff shared and moves zero-copy if unique.
+            if this.curDepth == 1 && this.varDepth.has(en.s1) && this.varDepth[en.s1] == 0 {
+                if this.curBlockId >= 0 && this.curStmtIdx >= 0 {
+                    blk = this.p.nodes[this.curBlockId]
+                    if this.curStmtIdx < len(blk.kids) && this.countIdentUses(blk.kids[this.curStmtIdx], en.s1) == 1 {
+                        usedLater = false
+                        j = this.curStmtIdx + 1
+                        while j < len(blk.kids) {
+                            if this.countIdentUses(blk.kids[j], en.s1) > 0 { usedLater = true; break }
+                            j += 1
+                        }
+                        if !usedLater { return "0" }
+                    }
+                }
+            }
+            return "1"
+        }
+        return "1"
     }
 
     func loopIsLayoutPure(nid: int) -> bool {
@@ -1433,6 +1717,9 @@ entry:
 
     func emitStmt(id: int) -> nil {
         if id < 0 || this.terminated { return }
+        if this.curFuncReadOnly && len(this.roDerefCache) > 0 {
+            this.roDerefCache = Map<str, str>()
+        }
         n = this.p.nodes[id]
         if n.kind == NodeKind.Block {
             this.emitScopedBlock(id)
@@ -1447,7 +1734,14 @@ entry:
         if n.kind == NodeKind.NoErrStmt { return }
         # Variable declaration / assignment
         if n.kind == NodeKind.VarAssign {
+            prevHint = this.expectedListElemTy
+            if n.s2 != "" && n.s2.startsWith("list<") {
+                this.expectedListElemTy = this.listElemTy(n.s2)
+            } else if n.s2 == "" && this.isVarActive(n.s1) && this.varTypes.has(n.s1) && this.varTypes[n.s1].startsWith("list<") {
+                this.expectedListElemTy = this.listElemTy(this.varTypes[n.s1])
+            }
             rv = this.emitExpr(n.a)
+            this.expectedListElemTy = prevHint
             rt = this.lastType
             vname = n.s1
             if n.i1 == TokKind.Assign {
@@ -1521,10 +1815,12 @@ entry:
                             this.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + rv + ", i32 " + vsc + ")")
                         }
                     } else if this.stripOpt(vt2) == "str" && vsc != "" {
-                        this.emitStrMarkShared(n.a, rv)
+                        rsh = this.strRhsNeedsClone(n.a)
                         oldStr = this.nextTmp()
                         this.emit(oldStr + " = load ptr, ptr " + ap2)
-                        this.emit("call void @up_str_overwrite(ptr " + oldStr + ", ptr " + rv + ", i32 " + vsc + ")")
+                        rv2 = this.nextTmp()
+                        this.emit(rv2 + " = call ptr @up_str_overwrite(ptr " + oldStr + ", ptr " + rv + ", i32 " + vsc + ", i1 " + rsh + ")")
+                        rv = rv2
                     }
                     this.emit("store " + this.llvmTy(vt2) + " " + rv + ", ptr " + ap2)
                 }
@@ -1537,7 +1833,9 @@ entry:
                 if vt3 == "float" && rt == "int" { rv = this.coerceFloat(rv, rt) }
                 nv = this.emitCompound(n.i1, vt3, cur, rv)
                 if vt3 == "str" && vsc3 != "" {
-                    this.emit("call void @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + vsc3 + ")")
+                    nv2 = this.nextTmp()
+                    this.emit(nv2 + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + vsc3 + ", i1 0)")
+                    nv = nv2
                 }
                 this.emit("store " + this.llvmTy(vt3) + " " + nv + ", ptr " + ap3)
             }
@@ -1554,7 +1852,10 @@ entry:
             ft = this.fieldTy(ot, n.s1)
             gep = this.nextTmp()
             this.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+            prevFHint = this.expectedListElemTy
+            if ft.startsWith("list<") { this.expectedListElemTy = this.listElemTy(ft) }
             rv = this.emitExpr(n.b)
+            this.expectedListElemTy = prevFHint
             rt = this.lastType
             if ft == "float" && rt == "int" { rv = this.coerceFloat(rv, rt) }
             if n.i1 == TokKind.Assign {
@@ -1567,13 +1868,14 @@ entry:
                     this.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + rv + ", i32 " + osc + ")")
                     this.emit("store i64 " + rv + ", ptr " + gep + ", !tbaa !16")
                 } else if this.stripOpt(ft) == "str" {
-                    this.emitStrMarkShared(n.b, rv)
+                    rshF = this.strRhsNeedsClone(n.b)
                     osc = this.nextTmp()
                     this.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
                     oldStrF = this.nextTmp()
                     this.emit(oldStrF + " = load ptr, ptr " + gep + ", !tbaa !16")
-                    this.emit("call void @up_str_overwrite(ptr " + oldStrF + ", ptr " + rv + ", i32 " + osc + ")")
-                    this.emit("store ptr " + rv + ", ptr " + gep + ", !tbaa !16")
+                    rvF = this.nextTmp()
+                    this.emit(rvF + " = call ptr @up_str_overwrite(ptr " + oldStrF + ", ptr " + rv + ", i32 " + osc + ", i1 " + rshF + ")")
+                    this.emit("store ptr " + rvF + ", ptr " + gep + ", !tbaa !16")
                 } else if this.stripOpt(ft) == "bool" {
                     b8 = this.nextTmp()
                     this.emit(b8 + " = zext i1 " + rv + " to i8")
@@ -1585,6 +1887,13 @@ entry:
                 cur = this.nextTmp()
                 this.emit(cur + " = load " + this.llvmTy(ft) + ", ptr " + gep + ", !tbaa !16")
                 nv = this.emitCompound(n.i1, ft, cur, rv)
+                if this.stripOpt(ft) == "str" {
+                    oscC = this.nextTmp()
+                    this.emit(oscC + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
+                    nvF = this.nextTmp()
+                    this.emit(nvF + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + oscC + ", i1 0)")
+                    nv = nvF
+                }
                 this.emit("store " + this.llvmTy(ft) + " " + nv + ", ptr " + gep + ", !tbaa !16")
             }
             return
@@ -1619,14 +1928,16 @@ entry:
                         this.emit(oldv + " = load i64, ptr " + ep + ", !tbaa !20")
                         this.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + v64 + ", i32 " + lsc + ")")
                     } else if this.stripOpt(et) == "str" {
-                        this.emitStrMarkShared(n.c, val)
+                        rshI = this.strRhsNeedsClone(n.c)
                         lsc = this.nextTmp()
                         this.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
                         oldS64 = this.nextTmp()
                         this.emit(oldS64 + " = load i64, ptr " + ep + ", !tbaa !20")
                         oldSP = this.nextTmp()
                         this.emit(oldSP + " = inttoptr i64 " + oldS64 + " to ptr")
-                        this.emit("call void @up_str_overwrite(ptr " + oldSP + ", ptr " + val + ", i32 " + lsc + ")")
+                        valI = this.nextTmp()
+                        this.emit(valI + " = call ptr @up_str_overwrite(ptr " + oldSP + ", ptr " + val + ", i32 " + lsc + ", i1 " + rshI + ")")
+                        v64 = this.toI64(valI, et)
                     }
                     this.emit("store i64 " + v64 + ", ptr " + ep + ", !tbaa !20")
                 } else {
@@ -1634,6 +1945,13 @@ entry:
                     this.emit(cur64 + " = load i64, ptr " + ep + ", !tbaa !20")
                     cur = this.fromI64(cur64, et)
                     nv = this.emitCompound(n.i1, et, cur, val)
+                    if this.stripOpt(et) == "str" {
+                        lscC = this.nextTmp()
+                        this.emit(lscC + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
+                        nvI = this.nextTmp()
+                        this.emit(nvI + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + lscC + ", i1 0)")
+                        nv = nvI
+                    }
                     nv64 = this.toI64(nv, et)
                     this.emit("store i64 " + nv64 + ", ptr " + ep + ", !tbaa !20")
                 }
@@ -2153,14 +2471,17 @@ entry:
             this.emit("call void @up_down_handle(i64 " + hv + ", i32 " + str(n.line) + ", i32 1)")
             return
         }
-        # Multi-assign `c1, c2, c3, c4 = (t1, t2, t3, t4).down_all()`
+        # Multi-assign `c1, c2 = (t1, t2).down_all()` or `c1, c2 = down_all(t1, t2)`
         if n.kind == NodeKind.MultiAssign {
             rhs = this.p.nodes[n.a]
-            if rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all" {
-                tup = this.p.nodes[rhs.a]
-                # Join every flow in the tuple and assign its result to the corresponding variable
-                for i in range(len(tup.kids)) {
-                    fv = this.emitExpr(tup.kids[i])
+            isDownAllMethod = (rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all")
+            isDownAllCall = (rhs.kind == NodeKind.Call && upCanonBuiltin(rhs.s1) == "down_all")
+            if isDownAllMethod || isDownAllCall {
+                flowKids = rhs.kids
+                if isDownAllMethod { flowKids = this.p.nodes[rhs.a].kids }
+                # Join every flow in the tuple/call and assign its result to the corresponding variable
+                for i in range(len(flowKids)) {
+                    fv = this.emitExpr(flowKids[i])
                     ft = this.lastType
                     retT = "int"
                     if ft.startsWith("upflow<") { retT = ft.readN(7, len(ft) - 8).toStr() }
@@ -2282,6 +2603,8 @@ entry:
         else if op == TokKind.AndAssign { this.emit(r + " = and i64 " + cur + ", " + rhs) }
         else if op == TokKind.OrAssign { this.emit(r + " = or i64 " + cur + ", " + rhs) }
         else if op == TokKind.XorAssign { this.emit(r + " = xor i64 " + cur + ", " + rhs) }
+        else if op == TokKind.ShlAssign { this.emit(r + " = shl i64 " + cur + ", " + rhs) }
+        else if op == TokKind.ShrAssign { this.emit(r + " = ashr i64 " + cur + ", " + rhs) }
         return r
     }
 
@@ -2362,10 +2685,12 @@ entry:
                     this.emit("br i1 " + lv + ", label %" + le + ", label %" + lr)
                 }
                 this.body.append(lr + ":\n")
+                if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
                 rv = this.emitExpr(n.b)
                 this.emit("store i1 " + rv + ", ptr " + resP)
                 this.emit("br label %" + le)
                 this.body.append(le + ":\n")
+                if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
                 out = this.nextTmp()
                 this.emit(out + " = load i1, ptr " + resP)
                 this.lastType = "bool"
@@ -2469,8 +2794,20 @@ entry:
             obj = this.emitExpr(n.a)
             ot = this.stripOpt(this.lastType)
             tid = this.tc.clsIds[ot]
-            pay = this.nextTmp()
-            this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            pay = ""
+            if this.curFuncReadOnly && an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
+                dk = an.s1 + "|" + ot
+                if this.roDerefCache.has(dk) {
+                    pay = this.roDerefCache[dk]
+                } else {
+                    pay = this.nextTmp()
+                    this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                    this.roDerefCache[dk] = pay
+                }
+            } else {
+                pay = this.nextTmp()
+                this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            }
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
             gep = this.nextTmp()
@@ -2558,11 +2895,14 @@ entry:
                 this.emit(sc + " = call i32 @up_scope_current()")
             }
             et = "int"
+            hintEt = this.expectedListElemTy
+            this.expectedListElemTy = ""
+            if hintEt != "" { et = hintEt }
             vals = list<str>()
             rawVals = list<str>()
             for i in range(len(n.kids)) {
                 ev = this.emitExpr(n.kids[i])
-                if i == 0 { et = this.lastType }
+                if hintEt == "" && i == 0 && this.lastType != "nil" { et = this.lastType }
                 rawVals.push(ev)
                 vals.push(this.toI64(ev, et))
             }
@@ -3040,16 +3380,101 @@ entry:
         if this.tc.clsIds.has(name) {
             avals = list<str>()
             atypes = list<str>()
+            allSameScope = this.curDirectEscape && this.clsNodeByName.has(name)
             for i in range(len(n.kids)) {
                 av = this.emitExpr(n.kids[i])
                 at = this.lastType
                 if this.isHeapHandle(at) {
                     this.emitMarkSharedOrMove(n.kids[i], av)
+                    if allSameScope && this.p.nodes[n.kids[i]].kind != NodeKind.NilLit && !this.opt.exprIsDirectFresh(n.kids[i]) {
+                        allSameScope = false
+                    }
                 } else if this.stripOpt(at) == "str" {
                     this.emitStrMarkShared(n.kids[i], av)
+                    allSameScope = false
                 }
                 avals.push(av)
                 atypes.push(at)
+            }
+            # Direct-escape fast inline construction: all handle args already belong to curScope,
+            # so skip up_ctor call, up_deref, up_overwrite, and up_promote completely!
+            if allSameScope && this.simpleInitCls.has(name) {
+                cnF = this.p.nodes[this.clsNodeByName[name]]
+                hasDeinitF = false
+                for mfi in range(len(cnF.kids)) {
+                    if this.p.nodes[cnF.kids[mfi]].s1 == name + "__deinit" { hasDeinitF = true }
+                }
+                if !hasDeinitF {
+                    tidF = this.tc.clsIds[name]
+                    tnameF = this.internStr(name)
+                    visF = "null"
+                    if this.classHasManaged(cnF) { visF = "@up_visit_" + name }
+                    scF = this.nextTmp()
+                    this.emit(scF + " = call i32 @up_scope_current()")
+                    szpF = this.nextTmp()
+                    szF = this.nextTmp()
+                    this.emit(szpF + " = getelementptr %struct." + name + ", ptr null, i32 1")
+                    this.emit(szF + " = ptrtoint ptr " + szpF + " to i64")
+                    arF = this.nextTmp()
+                    hF = this.nextTmp()
+                    payF = this.nextTmp()
+                    this.emit(arF + " = call %UpAllocRes @up_alloc_pay(i32 " + scF + ", i32 " + str(tidF) + ", ptr " + tnameF + ", i64 " + szF + ", ptr null, ptr " + visF + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit(hF + " = extractvalue %UpAllocRes " + arF + ", 0")
+                    this.emit(payF + " = extractvalue %UpAllocRes " + arF + ", 1")
+                    inNF = this.p.nodes[this.simpleInitCls[name]]
+                    blkF = this.p.nodes[inNF.a]
+                    for sfi in range(len(blkF.kids)) {
+                        stF = this.p.nodes[blkF.kids[sfi]]
+                        fidxF = this.fieldIdx(name, stF.s1)
+                        ftF = this.fieldTy(name, stF.s1)
+                        rnF = this.p.nodes[stF.b]
+                        if rnF.kind == NodeKind.NilLit { continue }
+                        if rnF.kind == NodeKind.Ident {
+                            pidxF = -1
+                            for pjf in range(1, len(inNF.slist)) {
+                                if inNF.slist[pjf] == rnF.s1 { pidxF = pjf; break }
+                            }
+                            if pidxF > 0 && pidxF - 1 < len(avals) {
+                                avF = avals[pidxF - 1]
+                                if this.p.nodes[n.kids[pidxF - 1]].kind == NodeKind.NilLit { continue }
+                                fpF = this.nextTmp()
+                                this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                                if this.stripOpt(ftF) == "bool" {
+                                    b8F = this.nextTmp()
+                                    this.emit(b8F + " = zext i1 " + avF + " to i8")
+                                    this.emit("store i8 " + b8F + ", ptr " + fpF + ", !tbaa !16")
+                                } else if ftF == "float" && atypes[pidxF - 1] == "int" {
+                                    ffF = this.nextTmp()
+                                    this.emit(ffF + " = sitofp i64 " + avF + " to double")
+                                    this.emit("store double " + ffF + ", ptr " + fpF + ", !tbaa !16")
+                                } else {
+                                    this.emit("store " + this.llvmTy(ftF) + " " + avF + ", ptr " + fpF + ", !tbaa !16")
+                                }
+                            }
+                        } else if rnF.kind == NodeKind.IntLit {
+                            fpF = this.nextTmp()
+                            this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                            if ftF == "float" { this.emit("store double " + rnF.s1 + ".0, ptr " + fpF + ", !tbaa !16") }
+                            else { this.emit("store i64 " + rnF.s1 + ", ptr " + fpF + ", !tbaa !16") }
+                        } else if rnF.kind == NodeKind.FloatLit {
+                            fpF = this.nextTmp()
+                            this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                            this.emit("store double " + rnF.s1 + ", ptr " + fpF + ", !tbaa !16")
+                        } else if rnF.kind == NodeKind.BoolLit {
+                            fpF = this.nextTmp()
+                            this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                            bvF = "0"
+                            if rnF.s1 == "true" { bvF = "1" }
+                            this.emit("store i8 " + bvF + ", ptr " + fpF + ", !tbaa !16")
+                        } else if rnF.kind == NodeKind.StrLit {
+                            fpF = this.nextTmp()
+                            this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                            this.emit("store ptr " + this.internStr(rnF.s1) + ", ptr " + fpF + ", !tbaa !16")
+                        }
+                    }
+                    this.lastType = name
+                    return hF
+                }
             }
             # Coerce args to constructor/init parameter types if needed
             r = this.nextTmp()

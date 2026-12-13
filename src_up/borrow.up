@@ -37,6 +37,8 @@ class BorrowChecker {
     loopBodies: list<int>
     loopConds: list<int>
     loopDepths: list<int>
+    outNodes: list<int>
+    outDepths: list<int>
 
     func init(p: Parser, tc: TypeChecker) {
         this.p = p
@@ -66,6 +68,8 @@ class BorrowChecker {
         this.loopBodies = list<int>()
         this.loopConds = list<int>()
         this.loopDepths = list<int>()
+        this.outNodes = list<int>()
+        this.outDepths = list<int>()
     }
 
     func isSpanType(t: str) -> bool {
@@ -151,6 +155,10 @@ class BorrowChecker {
         }
         while len(this.activeSpans) > 0 && !this.isVarActive(this.activeSpans[len(this.activeSpans) - 1]) {
             this.activeSpans.pop()
+        }
+        while len(this.outDepths) > 0 && this.outDepths[len(this.outDepths) - 1] >= this.curDepth {
+            this.outDepths.pop()
+            this.outNodes.pop()
         }
         this.curDepth -= 1
     }
@@ -929,6 +937,11 @@ class BorrowChecker {
             if base == "" { return "" }
             return base + "." + n.s1
         }
+        if n.kind == NodeKind.Index {
+            base = this.resolveOwnerPath(n.a)
+            if base == "" { return "" }
+            return base + ".*"
+        }
         return ""
     }
 
@@ -958,7 +971,7 @@ class BorrowChecker {
             }
             return n.s1
         }
-        if n.kind == NodeKind.Field {
+        if n.kind == NodeKind.Field || n.kind == NodeKind.Index {
             op = this.resolveOwnerPath(id)
             if op != "" { return op }
             return "__TEMP__"
@@ -1024,6 +1037,14 @@ class BorrowChecker {
                 if this.nodeUsesIdent(this.loopBodies[li], spName) { return true }
             }
             li -= 1
+        }
+        # Deferred out blocks execute at scope exit (after the current statement)
+        oi = len(this.outNodes) - 1
+        while oi >= 0 {
+            if spDepth <= this.outDepths[oi] {
+                if this.nodeUsesIdent(this.outNodes[oi], spName) { return true }
+            }
+            oi -= 1
         }
         return false
     }
@@ -1178,6 +1199,19 @@ class BorrowChecker {
         }
         if n.kind == NodeKind.Call {
             cn = upCanonBuiltin(n.s1)
+            if cn == "down_all" {
+                for i in range(len(n.kids)) {
+                    this.checkExpr(n.kids[i], false)
+                    kn = this.p.nodes[n.kids[i]]
+                    if kn.kind == NodeKind.Ident && this.isVarActive(kn.s1) {
+                        if this.flowState.has(kn.s1) && this.flowState[kn.s1] == 1 {
+                            this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed")
+                        }
+                        this.flowState[kn.s1] = 1
+                    }
+                }
+                return "tuple"
+            }
             if cn == "is_alive" {
                 for i in range(len(n.kids)) { this.checkExpr(n.kids[i], true) }
                 return "bool"
@@ -1310,9 +1344,7 @@ class BorrowChecker {
                 if oldTy.startsWith("upflow<") && this.flowState.has(vname) && this.flowState[vname] == 0 {
                     this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": overwriting unsettled upflow '" + vname + "'")
                 }
-                if n.i1 == TokKind.Assign {
-                    this.checkMutateOwner(vname, n.line)
-                }
+                this.checkMutateOwner(vname, n.line)
             } else {
                 this.bindVar(vname, vty)
             }
@@ -1338,10 +1370,14 @@ class BorrowChecker {
                 rhsN = this.p.nodes[n.a]
                 if rhsN.kind == NodeKind.Ident && this.isVarActive(rhsN.s1) && this.aliasGroup.has(rhsN.s1) {
                     this.copyAliasSet(vname, rhsN.s1)
-                } else if rhsN.kind == NodeKind.Field {
+                } else if rhsN.kind == NodeKind.Field || rhsN.kind == NodeKind.Index {
                     fpath = this.resolveOwnerPath(n.a)
-                    fgs = this.getPathGroups(fpath)
-                    this.setAliasFromGroups(vname, fgs)
+                    if fpath != "" {
+                        fgs = this.getPathGroups(fpath)
+                        this.setAliasFromGroups(vname, fgs)
+                    } else {
+                        this.setSingleAlias(vname, this.newGroup())
+                    }
                 } else if rhsN.kind == NodeKind.Call && !this.exprIsFresh(n.a) {
                     if this.fnRetParams.has(rhsN.s1) {
                         rps = this.fnRetParams[rhsN.s1]
@@ -1714,34 +1750,250 @@ class BorrowChecker {
             this.checkExpr(n.a, false)
             snapDrop = this.cloneIntList(this.droppedGrp)
             snapFrz = this.cloneIntList(this.frozenGrp)
+            nTrk = len(this.activeTracked)
+            if nTrk == 0 {
+                for i in range(len(n.kids)) {
+                    arm = this.p.nodes[n.kids[i]]
+                    for k in range(len(arm.kids)) { this.checkExpr(arm.kids[k], false) }
+                    this.checkBlockStmts(arm.a)
+                    this.restoreIntList(this.droppedGrp, snapDrop)
+                    this.restoreIntList(this.frozenGrp, snapFrz)
+                }
+                return
+            }
+            preVars = list<str>()
+            preFlow = list<int>()
+            preGrp = list<int>()
+            preMulti = Map<str, list<int>>()
+            mergedAliases = Map<str, list<int>>()
+            anySettled = list<int>()
+            anyUnsettled = list<int>()
+            for ai in range(nTrk) {
+                av = this.activeTracked[ai]
+                if !this.isVarActive(av) { continue }
+                preVars.push(av)
+                fs0 = -1
+                if this.flowState.has(av) { fs0 = this.flowState[av] }
+                preFlow.push(fs0)
+                pg0 = -1
+                if this.aliasGroup.has(av) { pg0 = this.aliasGroup[av] }
+                preGrp.push(pg0)
+                if this.aliasSets.has(av) {
+                    preMulti[av] = this.cloneIntList(this.aliasSets[av])
+                }
+                mergedAliases[av] = list<int>()
+                anySettled.push(0)
+                anyUnsettled.push(0)
+            }
+            hasWild = false
+            anyNonExit = false
             for i in range(len(n.kids)) {
+                if i > 0 {
+                    this.restoreIntList(this.droppedGrp, snapDrop)
+                    this.restoreIntList(this.frozenGrp, snapFrz)
+                    for pi in range(len(preVars)) {
+                        pv = preVars[pi]
+                        if preFlow[pi] >= 0 { this.flowState[pv] = preFlow[pi] }
+                        this.aliasGroup[pv] = preGrp[pi]
+                        if preMulti.has(pv) {
+                            this.aliasSets[pv] = this.cloneIntList(preMulti[pv])
+                        } else if this.aliasSets.has(pv) {
+                            this.aliasSets.delete(pv)
+                        }
+                    }
+                }
                 arm = this.p.nodes[n.kids[i]]
+                if arm.i1 == 1 { hasWild = true }
                 for k in range(len(arm.kids)) { this.checkExpr(arm.kids[k], false) }
                 this.checkBlockStmts(arm.a)
-                this.restoreIntList(this.droppedGrp, snapDrop)
-                this.restoreIntList(this.frozenGrp, snapFrz)
+                if !this.blockAlwaysExits(arm.a) {
+                    anyNonExit = true
+                    for pi in range(len(preVars)) {
+                        pv = preVars[pi]
+                        if this.aliasSets.has(pv) {
+                            this.intListMerge(mergedAliases[pv], this.aliasSets[pv])
+                        } else if this.aliasGroup.has(pv) && this.aliasGroup[pv] >= 0 {
+                            this.intListAddUnique(mergedAliases[pv], this.aliasGroup[pv])
+                        }
+                        if preFlow[pi] == 0 {
+                            af = 0
+                            if this.flowState.has(pv) { af = this.flowState[pv] }
+                            if af == 1 { anySettled[pi] = 1 } else { anyUnsettled[pi] = 1 }
+                        }
+                    }
+                }
+            }
+            if !hasWild {
+                anyNonExit = true
+                for pi in range(len(preVars)) {
+                    pv = preVars[pi]
+                    if preMulti.has(pv) {
+                        this.intListMerge(mergedAliases[pv], preMulti[pv])
+                    } else if preGrp[pi] >= 0 {
+                        this.intListAddUnique(mergedAliases[pv], preGrp[pi])
+                    }
+                    if preFlow[pi] == 0 { anyUnsettled[pi] = 1 }
+                }
+            }
+            this.restoreIntList(this.droppedGrp, snapDrop)
+            this.restoreIntList(this.frozenGrp, snapFrz)
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                if anyNonExit && len(mergedAliases[pv]) > 0 {
+                    this.setAliasFromGroups(pv, mergedAliases[pv])
+                } else if preMulti.has(pv) {
+                    this.aliasGroup[pv] = preGrp[pi]
+                    this.aliasSets[pv] = this.cloneIntList(preMulti[pv])
+                } else {
+                    this.setSingleAlias(pv, preGrp[pi])
+                }
+                if preFlow[pi] == 0 {
+                    if anySettled[pi] == 1 && anyUnsettled[pi] == 1 {
+                        this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' must be settled on all arms of match")
+                        this.flowState[pv] = 1
+                    } else if anySettled[pi] == 1 && anyUnsettled[pi] == 0 {
+                        this.flowState[pv] = 1
+                    } else {
+                        this.flowState[pv] = 0
+                    }
+                }
             }
             return
         }
         if n.kind == NodeKind.TryCatch {
             snapDrop = this.cloneIntList(this.droppedGrp)
             snapFrz = this.cloneIntList(this.frozenGrp)
+            if n.c >= 0 {
+                this.outNodes.push(n.c)
+                this.outDepths.push(this.curDepth)
+            }
+            nTrk = len(this.activeTracked)
+            if nTrk == 0 {
+                this.checkBlockStmts(n.a)
+                this.restoreIntList(this.droppedGrp, snapDrop)
+                this.restoreIntList(this.frozenGrp, snapFrz)
+                if n.b >= 0 {
+                    this.pushScope()
+                    if n.s1 != "" { this.bindVar(n.s1, "Error") }
+                    this.checkBlockStmts(n.b)
+                    this.popScope(n.line)
+                    this.restoreIntList(this.droppedGrp, snapDrop)
+                    this.restoreIntList(this.frozenGrp, snapFrz)
+                }
+                if n.c >= 0 {
+                    this.outNodes.pop()
+                    this.outDepths.pop()
+                    this.checkBlockStmts(n.c)
+                }
+                return
+            }
+            preVars = list<str>()
+            preFlow = list<int>()
+            preGrp = list<int>()
+            preMulti = Map<str, list<int>>()
+            for ai in range(nTrk) {
+                av = this.activeTracked[ai]
+                if !this.isVarActive(av) { continue }
+                preVars.push(av)
+                fs0 = -1
+                if this.flowState.has(av) { fs0 = this.flowState[av] }
+                preFlow.push(fs0)
+                pg0 = -1
+                if this.aliasGroup.has(av) { pg0 = this.aliasGroup[av] }
+                preGrp.push(pg0)
+                if this.aliasSets.has(av) {
+                    preMulti[av] = this.cloneIntList(this.aliasSets[av])
+                }
+            }
             this.checkBlockStmts(n.a)
+            tryExits = this.blockAlwaysExits(n.a)
+            tryFlow = list<int>()
+            tryAliases = Map<str, list<int>>()
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                tf = -1
+                if this.flowState.has(pv) { tf = this.flowState[pv] }
+                tryFlow.push(tf)
+                ta = list<int>()
+                if this.aliasSets.has(pv) {
+                    this.intListMerge(ta, this.aliasSets[pv])
+                } else if this.aliasGroup.has(pv) && this.aliasGroup[pv] >= 0 {
+                    this.intListAddUnique(ta, this.aliasGroup[pv])
+                }
+                tryAliases[pv] = ta
+            }
             this.restoreIntList(this.droppedGrp, snapDrop)
             this.restoreIntList(this.frozenGrp, snapFrz)
+            catchExits = false
+            catchFlow = list<int>()
+            catchAliases = Map<str, list<int>>()
             if n.b >= 0 {
+                # A throw inside try may happen before any down or alias overwrite; restore preFlow and join pre+try aliases
+                for pi in range(len(preVars)) {
+                    pv = preVars[pi]
+                    if preFlow[pi] >= 0 { this.flowState[pv] = preFlow[pi] }
+                    ca0 = list<int>()
+                    if preMulti.has(pv) { this.intListMerge(ca0, preMulti[pv]) }
+                    else if preGrp[pi] >= 0 { this.intListAddUnique(ca0, preGrp[pi]) }
+                    this.intListMerge(ca0, tryAliases[pv])
+                    if len(ca0) > 0 { this.setAliasFromGroups(pv, ca0) }
+                }
                 this.pushScope()
                 if n.s1 != "" { this.bindVar(n.s1, "Error") }
                 this.checkBlockStmts(n.b)
                 this.popScope(n.line)
+                catchExits = this.blockAlwaysExits(n.b)
+                for pi in range(len(preVars)) {
+                    pv = preVars[pi]
+                    cf = -1
+                    if this.flowState.has(pv) { cf = this.flowState[pv] }
+                    catchFlow.push(cf)
+                    ca = list<int>()
+                    if this.aliasSets.has(pv) {
+                        this.intListMerge(ca, this.aliasSets[pv])
+                    } else if this.aliasGroup.has(pv) && this.aliasGroup[pv] >= 0 {
+                        this.intListAddUnique(ca, this.aliasGroup[pv])
+                    }
+                    catchAliases[pv] = ca
+                }
                 this.restoreIntList(this.droppedGrp, snapDrop)
                 this.restoreIntList(this.frozenGrp, snapFrz)
+                for pi in range(len(preVars)) {
+                    pv = preVars[pi]
+                    mrg = list<int>()
+                    if !tryExits { this.intListMerge(mrg, tryAliases[pv]) }
+                    if !catchExits { this.intListMerge(mrg, catchAliases[pv]) }
+                    if len(mrg) > 0 { this.setAliasFromGroups(pv, mrg) }
+                    if preFlow[pi] == 0 {
+                        if tryExits && !catchExits {
+                            this.flowState[pv] = catchFlow[pi]
+                        } else if catchExits && !tryExits {
+                            this.flowState[pv] = tryFlow[pi]
+                        } else if tryFlow[pi] == 1 && catchFlow[pi] == 1 {
+                            this.flowState[pv] = 1
+                        } else if tryFlow[pi] == 0 && catchFlow[pi] == 0 {
+                            this.flowState[pv] = 0
+                        } else if n.c >= 0 {
+                            # finally block may settle remaining unsettled path
+                            this.flowState[pv] = 0
+                        } else {
+                            this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' must be settled on both try and catch paths")
+                            this.flowState[pv] = 1
+                        }
+                    }
+                }
             }
-            if n.c >= 0 { this.checkBlockStmts(n.c) }
+            if n.c >= 0 {
+                this.outNodes.pop()
+                this.outDepths.pop()
+                this.checkBlockStmts(n.c)
+            }
             return
         }
         if n.kind == NodeKind.OutStmt {
             if n.i1 == 1 { this.checkBlockStmts(n.a) } else { this.checkExpr(n.a, false) }
+            this.outNodes.push(n.a)
+            this.outDepths.push(this.curDepth)
             return
         }
         if n.kind == NodeKind.MultiAssign {
@@ -1753,6 +2005,15 @@ class BorrowChecker {
                     vt = "int"
                     if i < len(tup.kids) {
                         ft = this.inferExprTy(tup.kids[i])
+                        if ft.startsWith("upflow<") { vt = ft.readN(7, len(ft) - 8).toStr() }
+                    }
+                    this.bindVar(n.slist[i], vt)
+                }
+            } else if rhs.kind == NodeKind.Call && upCanonBuiltin(rhs.s1) == "down_all" {
+                for i in range(len(n.slist)) {
+                    vt = "int"
+                    if i < len(rhs.kids) {
+                        ft = this.inferExprTy(rhs.kids[i])
                         if ft.startsWith("upflow<") { vt = ft.readN(7, len(ft) - 8).toStr() }
                     }
                     this.bindVar(n.slist[i], vt)
@@ -1798,6 +2059,8 @@ class BorrowChecker {
         this.loopBodies = list<int>()
         this.loopConds = list<int>()
         this.loopDepths = list<int>()
+        this.outNodes = list<int>()
+        this.outDepths = list<int>()
 
         for i in range(len(fn.slist)) {
             this.bindVar(fn.slist[i], fn.tlist[i])
