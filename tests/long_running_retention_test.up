@@ -399,3 +399,112 @@ test "strategy6: mixed small and large 1024B tag request bursts return to consta
     assert memLive() == baseH
     assert memStrLive() == baseS
 }
+
+func lrSubtotal(p: int, q: int) -> int {
+    return p * q
+}
+
+class LrWeakNode {
+    id: int
+    mate: LrWeakNode?
+    observer: Weak<LrWeakNode>?
+    payload: LrWeakNode?
+
+    func init(id: int) {
+        this.id = id
+        this.mate = nil
+        this.observer = nil
+        this.payload = nil
+    }
+}
+
+test "strategy7: explicit ownership transfer take(field) and map.take(key) keeps 0 residual before scope exit" {
+    baseH = memLive()
+    baseS = memStrLive()
+    {
+        parents = Map<str, LrNode>()
+        queue = Map<str, LrNode>()
+        for i in range(5000) {
+            {
+                pOld = LrNode(i, "old_" + str(i))
+                c = LrNode(i + 10000, "child_" + str(i))
+                c.parent = weak(pOld)
+                pOld.child = c
+                parents["old"] = pOld
+            }
+            # Explicit ownership transfer: moves child out of old parent into queue keeping unique=1
+            queue["job"] = take(parents["old"].child)
+            assert parents.delete("old")
+            assert isAlive(queue["job"])
+            assert queue["job"].id == i + 10000
+            assert !queue["job"].parent.isAlive()
+
+            # Transfer ownership from queue into new parent via queue.take("job")
+            {
+                pNew = LrNode(i + 20000, "new_" + str(i))
+                movedChild = queue.take("job")
+                movedChild.parent = weak(pNew)
+                pNew.child = movedChild
+                parents["new"] = pNew
+            }
+            assert parents.delete("new")
+        }
+        # Before exiting outer block: BOTH maps empty AND 0 residual handles & 0 residual strings!
+        assert len(parents) == 0 && len(queue) == 0
+        assert memLive() == baseH + 2
+        assert memStrLive() == baseS
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}
+
+test "strategy8: assert and scalar statements between mate/weak assignments preserve 4 live nodes" {
+    baseH = memLive()
+    {
+        cache = Map<str, LrWeakNode>()
+        cache["hot"] = LrWeakNode(0)
+        for i in range(10000) {
+            {
+                a = LrWeakNode(i * 2 + 1)
+                b = LrWeakNode(i * 2 + 2)
+                a.mate = b
+                assert i >= 0
+                chk = i + 1
+                assert chk > 0
+                b.observer = weak(a)
+                cache["hot"].payload = a
+            }
+        }
+        # Only cache + root + a + b = 4 live slots before scope exit!
+        assert memLive() - baseH == 4
+        assert cache.delete("hot")
+        assert memLive() - baseH == 1
+    }
+    assert memLive() == baseH
+}
+
+test "strategy9: read-only local borrow with user scalar helper subtotal(x.price, x.qty) keeps O(1) handles" {
+    baseH = memLive()
+    baseS = memStrLive()
+    {
+        book = Map<int, LrOrder>()
+        total = 0
+        for r in range(64) {
+            for k in range(32) {
+                book[k] = LrOrder(k, 100 + r, 2, "t_" + str(r) + "_" + str(k))
+            }
+            for k in range(32) {
+                x = book[k]
+                total += lrSubtotal(x.price, x.qty)
+            }
+        }
+        assert total > 0
+        for k in range(32) {
+            book.delete(k)
+        }
+        assert memLive() - baseH == 1
+        assert memStrLive() - baseS == 0
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}

@@ -1,0 +1,226 @@
+# Comprehensive diagnostic accuracy, deprecated syntax rejection, LSP UTF-16 span,
+# arithmetic/formatting parity, and 64-item memory safety boundary regression suite.
+
+import file
+import os
+import process
+import strings
+
+func dsResolveUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" && file.exists(envBin) { return envBin }
+    if file.exists("/tmp/up3") { return "/tmp/up3" }
+    if file.exists("./up") { return "./up" }
+    return "up"
+}
+
+func dsAssertReject(upBin: str, name: str, badSrc: str, wantCode: str, wantLoc: str, wantSub: str, fixedSrc: str) -> nil {
+    dir = "/tmp/up_diag_spec_suite"
+    file.mkdir(dir)
+    badP = dir + "/" + name + "_bad.up"
+    outP = dir + "/" + name + "_stdout.txt"
+    errP = dir + "/" + name + "_stderr.txt"
+    file.writeAll(badP, badSrc)
+    rc = process.exec(upBin + " check " + badP + " >" + outP + " 2>" + errP)
+    assert rc != 0
+    sout = file.readAll(outP)
+    serr = file.readAll(errP)
+    # Diagnostics must go to stderr with empty stdout
+    assert len(sout) == 0
+    assert serr.contains("error[" + wantCode + "]")
+    assert serr.contains(wantLoc)
+    assert serr.contains("^")
+    if wantSub != "" {
+        assert serr.contains(wantSub)
+    }
+    # Fixed counterpart must pass check cleanly
+    if fixedSrc != "" {
+        okP = dir + "/" + name + "_ok.up"
+        file.writeAll(okP, fixedSrc)
+        rcOk = process.exec(upBin + " check " + okP + " >/dev/null 2>&1")
+        assert rcOk == 0
+    }
+}
+
+test "diagnostics: deprecated f-strings and adjacent string literals rejected with exact spans and help" {
+    upBin = dsResolveUpBin()
+    dsAssertReject(
+        upBin, "f_triple_assign",
+        "func main() {\n    n = 42\n    s = f\"\"\"item={n}\"\"\"\n    print(s)\n}\n",
+        "E_DEPRECATED_FSTRING", ":3:9", "help:",
+        "func main() {\n    n = 42\n    s = ```item={n}```\n    print(s)\n}\n"
+    )
+    dsAssertReject(
+        upBin, "f_simple",
+        "func main() {\n    n = 42\n    print(f\"item={n}\")\n}\n",
+        "E_DEPRECATED_FSTRING", ":3:11", "help:",
+        "func main() {\n    n = 42\n    print(`item={n}`)\n}\n"
+    )
+    dsAssertReject(
+        upBin, "adjacent_str",
+        "func main() {\n    s = \"a\" \"b\"\n    print(s)\n}\n",
+        "E_ADJACENT_LITERAL", ":2:13", "help:",
+        "func main() {\n    s = \"a\" + \"b\"\n    print(s)\n}\n"
+    )
+}
+
+test "diagnostics: silent lexer errors rejected with opening span and help" {
+    upBin = dsResolveUpBin()
+    dsAssertReject(upBin, "invalid_char", "func main() {\n    print($42)\n}\n", "E_INVALID_CHAR", ":2:11", "help:", "func main() {\n    print(42)\n}\n")
+    dsAssertReject(upBin, "invalid_tail", "func main() {\n    print(42) $\n}\n", "E_INVALID_CHAR", ":2:15", "help:", "func main() {\n    print(42)\n}\n")
+    dsAssertReject(upBin, "invalid_hex", "func main() {\n    print(0x)\n}\n", "E_INVALID_NUMBER", ":2:11", "help:", "func main() {\n    print(0x10)\n}\n")
+    dsAssertReject(upBin, "bad_binary", "func main() {\n    print(0b12)\n}\n", "E_INVALID_NUMBER", ":2:11", "help:", "func main() {\n    print(0b10)\n}\n")
+    dsAssertReject(upBin, "open_comment", "func main() {\n    print(42)\n}\n/* missing end\n", "E_UNTERMINATED_COMMENT", ":4:1", "help:", "func main() {\n    print(42)\n}\n/* ok */\n")
+    dsAssertReject(upBin, "unclosed_str", "func main() {\n    s = \"hello\n    print(s)\n}\n", "E_UNTERMINATED_STRING", ":2:9", "help:", "func main() {\n    s = \"hello\"\n    print(s)\n}\n")
+    dsAssertReject(upBin, "open_backtick", "func main() {\n    s = `hello\n    print(s)\n}\n", "E_UNTERMINATED_STRING", ":2:9", "help:", "func main() {\n    s = `hello`\n    print(s)\n}\n")
+    dsAssertReject(upBin, "template_unclosed", "func main() {\n    x = 42\n    print(`value={x`)\n}\n", "E_UNTERMINATED_INTERP", ":3:18", "help:", "func main() {\n    x = 42\n    print(`value={x}`)\n}\n")
+}
+
+test "diagnostics: static name, field, method, enum, arity, type, module, and borrow checks with suggestions" {
+    upBin = dsResolveUpBin()
+    dsAssertReject(upBin, "undef_name", "func main() {\n    total = 42\n    print(totla)\n}\n", "E_UNDEFINED_NAME", ":3:11", "did you mean `total`", "func main() {\n    total = 42\n    print(total)\n}\n")
+    dsAssertReject(upBin, "undef_func", "func double(x: int) -> int { return x * 2 }\nfunc main() {\n    print(doubel(3))\n}\n", "E_UNDEFINED_FUNC", ":3:11", "did you mean `double`", "func double(x: int) -> int { return x * 2 }\nfunc main() {\n    print(double(3))\n}\n")
+    dsAssertReject(upBin, "undef_field", "class Box {\n    value: int\n}\nfunc main() {\n    b = Box(1)\n    print(b.vaule)\n}\n", "E_UNDEFINED_FIELD", ":6:13", "did you mean `.value`", "class Box {\n    value: int\n}\nfunc main() {\n    b = Box(1)\n    print(b.value)\n}\n")
+    dsAssertReject(upBin, "undef_method", "class Box {\n    value: int\n    func show() -> int { return this.value }\n}\nfunc main() {\n    b = Box(1)\n    print(b.shwo())\n}\n", "E_UNDEFINED_METHOD", ":7:13", "did you mean `.show(...)`", "class Box {\n    value: int\n    func show() -> int { return this.value }\n}\nfunc main() {\n    b = Box(1)\n    print(b.show())\n}\n")
+    dsAssertReject(upBin, "undef_enum", "enum Color { Red, Blue }\nfunc main() {\n    c = Color.Bleu\n    print(c)\n}\n", "E_UNDEFINED_ENUM", ":3:15", "did you mean `Color.Blue`", "enum Color { Red, Blue }\nfunc main() {\n    c = Color.Blue\n    print(c)\n}\n")
+    dsAssertReject(upBin, "type_int", "func main() {\n    amount: int = \"oops\"\n    print(amount)\n}\n", "E_TYPE_MISMATCH", ":2:19", "^~~~~~", "func main() {\n    amount: int = 42\n    print(amount)\n}\n")
+    dsAssertReject(upBin, "bad_arg", "func twice(x: int) -> int { return x * 2 }\nfunc main() {\n    print(twice(\"x\"))\n}\n", "E_INVALID_ARG_TYPE", ":3:17", "help:", "func twice(x: int) -> int { return x * 2 }\nfunc main() {\n    print(twice(3))\n}\n")
+    dsAssertReject(upBin, "arity", "func twice(x: int) -> int { return x * 2 }\nfunc main() {\n    print(twice())\n}\n", "E_ARITY_MISMATCH", ":3:11", "help:", "func twice(x: int) -> int { return x * 2 }\nfunc main() {\n    print(twice(3))\n}\n")
+    dsAssertReject(upBin, "bad_ret", "func getNum() -> int {\n    return \"bad\"\n}\nfunc main() { print(getNum()) }\n", "E_RETURN_TYPE", ":2:12", "help:", "func getNum() -> int {\n    return 7\n}\nfunc main() { print(getNum()) }\n")
+    dsAssertReject(upBin, "bad_mod", "import missingAuditModule\nfunc main() { print(1) }\n", "E_UNKNOWN_MODULE", ":1:8", "help:", "func main() { print(1) }\n")
+    dsAssertReject(upBin, "string_ty", "func main() {\n    name: string = \"up\"\n    print(name)\n}\n", "E_UNKNOWN_TYPE", ":2:", "use `str`", "func main() {\n    name: str = \"up\"\n    print(name)\n}\n")
+    dsAssertReject(upBin, "borrow_mut", "func main() {\n    xs = [1, 2, 3]\n    v = xs.readN(0, 2)\n    xs[0] = 9\n    print(v[0])\n}\n", "E_BORROW_MUT", ":4:5", "help:", "func main() {\n    xs = [1, 2, 3]\n    v = xs.readN(0, 2)\n    print(v[0])\n    xs[0] = 9\n}\n")
+}
+
+test "diagnostics: unicode columns, multiline interpolation, LSP UTF-16 ranges, and import URI attribution" {
+    upBin = dsResolveUpBin()
+    # Korean CLI col (2:17) & Emoji CLI col (2:16) & multiline interpolation (4:8, 4:11)
+    dsAssertReject(upBin, "korean", "func main() {\n    print(\"한글\", missingValue)\n}\n", "E_UNDEFINED_NAME", ":2:17", "^~~~~~~~~~~~", "")
+    dsAssertReject(upBin, "emoji", "func main() {\n    print(\"😀\", missingValue)\n}\n", "E_UNDEFINED_NAME", ":2:16", "^~~~~~~~~~~~", "")
+    dsAssertReject(upBin, "ml_interp", "func main() {\n    x = 1\n    s = ```\nline2 {missingVar}\n```\n    print(s)\n}\n", "E_UNDEFINED_NAME", ":4:8", "^~~~~~~~~~", "")
+    dsAssertReject(upBin, "ml_interp_op", "func main() {\n    x = 1\n    s = ```\nline2 {x +}\n```\n    print(s)\n}\n", "E_PARSE", ":4:11", "^", "")
+
+    # LSP exact UTF-16 token range on Korean & multi-file import URI attribution
+    impDir = "/tmp/up_diag_lsp_imp"
+    file.mkdir(impDir)
+    depPath = impDir + "/invoiceLib.up"
+    mainPath = impDir + "/main.up"
+    file.writeAll(depPath, "enum Status { Ok }\nfunc helper() -> int {\n    return Status.Missing\n}\n")
+    mainSrc = "import helper from invoiceLib\nfunc main() { print(helper()) }\n"
+    file.writeAll(mainPath, mainSrc)
+
+    initB = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}"
+    openKr = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/kr.up\",\"version\":1,\"languageId\":\"up\",\"text\":\"func main() {\\n    print(\\\"\\ud55c\\uae00\\\", missingValue)\\n}\\n\"}}}"
+    openImp = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://" + mainPath + "\",\"version\":1,\"languageId\":\"up\",\"text\":\"import helper from invoiceLib\\nfunc main() { print(helper()) }\\n\"}}}"
+    shutB = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}"
+    exitB = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"
+    req = "Content-Length: " + str(len(initB)) + "\r\n\r\n" + initB +
+          "Content-Length: " + str(len(openKr)) + "\r\n\r\n" + openKr +
+          "Content-Length: " + str(len(openImp)) + "\r\n\r\n" + openImp +
+          "Content-Length: " + str(len(shutB)) + "\r\n\r\n" + shutB +
+          "Content-Length: " + str(len(exitB)) + "\r\n\r\n" + exitB
+    reqP = impDir + "/lsp_req.bin"
+    file.writeAll(reqP, req)
+    out = process.capture(upBin + " lsp < " + reqP)
+    # Korean UTF-16 range: line 1, char 16..28 (NOT 0..80)
+    assert out.contains("\"start\":{\"line\":1,\"character\":16},\"end\":{\"line\":1,\"character\":28}")
+    # Multi-file import: main.up gets [], invoiceLib.up gets E_UNDEFINED_ENUM
+    assert out.contains("\"uri\":\"file://" + mainPath + "\",\"diagnostics\":[]")
+    assert out.contains("\"uri\":\"file://" + depPath + "\"")
+    assert out.contains("E_UNDEFINED_ENUM")
+}
+
+test "spec parity: arithmetic ** and //, map literal for-in, template format specs, filters, and format()" {
+    assert 2 ** 10 == 1024
+    assert 3 ** 0 == 1
+    assert -7 // 2 == -4
+    assert 7 // 2 == 3
+    assert 7 // -2 == -4
+
+    scores = { "alice": 90, "bob": 80 }
+    msum = 0
+    for _, v in scores {
+        msum += v
+    }
+    assert msum == 170
+
+    a = 42
+    b = 3.14159
+    raw = "  hello world  "
+    empty = ""
+    assert `{a=} {b=:.2f} {a + 8=}` == "a=42 b=3.14 a + 8=50"
+    assert `user={raw|trim|upper} fallback={empty|default("guest")} code={a|pad_left(5, "0")}` == "user=HELLO WORLD fallback=guest code=00042"
+    assert `{raw|trim|replace("world", "up")|quote} short={raw|trim|truncate(5)} n={raw|trim|len}` == "\"hello up\" short=hello n=11"
+    assert format("item={:04d} hex={:x} HEX={:X}", 42, 255, 255) == "item=0042 hex=ff HEX=FF"
+    assert strings.pad_right("UP", 5, ".") == "UP..."
+    assert "abcdef".index_of("cd") == 2
+}
+
+class DsBox {
+    v: int
+    func init(v: int) { this.v = v }
+}
+
+class DsRes {
+    name: str
+    log: list<str>
+    func init(n: str, log: list<str>) {
+        this.name = n
+        this.log = log
+    }
+    func close() {
+        this.log.push("close:" + this.name)
+    }
+}
+
+func dsOutLifoHelper(log: list<str>) -> int {
+    log.push("start")
+    out log.push("first")
+    out log.push("second")
+    log.push("body")
+    return 9
+}
+
+test "memory safety matrix: zero-len views, negative repeat, self-assign, with as field read, and out LIFO" {
+    # A1: zero-length view at exact end boundary
+    xs = [10, 20, 30]
+    zv = xs.readN(3, 0)
+    assert len(zv) == 0
+    sv = "abc".readN(3, 0)
+    assert len(sv) == 0
+
+    # A3: negative repeat produces empty list safely
+    negRep = [1, 2] * -5
+    assert len(negRep) == 0
+
+    # B1: self-assignment preserves live unique objects
+    b = DsBox(77)
+    b = b
+    assert isAlive(b) && b.v == 77
+    bs = [DsBox(55)]
+    bs[0] = bs[0]
+    assert isAlive(bs[0]) && bs[0].v == 55
+
+    # F3: with + as field read + auto close(), and out LIFO on early return
+    log = list<str>()
+    with DsRes("db", log) as r {
+        log.push("use:" + r.name)
+    }
+    assert len(log) == 2 && log[0] == "use:db" && log[1] == "close:db"
+
+    log2 = list<str>()
+    assert dsOutLifoHelper(log2) == 9
+    assert len(log2) == 4 && log2[0] == "start" && log2[1] == "body" && log2[2] == "second" && log2[3] == "first"
+
+    # Runtime assert column accuracy (3:5 instead of 3:1)
+    upBin = dsResolveUpBin()
+    dir = "/tmp/up_diag_spec_suite"
+    file.mkdir(dir)
+    ap = dir + "/assert_col.up"
+    ao = dir + "/assert_col.out"
+    file.writeAll(ap, "func main() {\n    total = 1\n    assert total == 2\n}\n")
+    rcA = process.exec(upBin + " run " + ap + " >" + ao + " 2>&1")
+    assert rcA != 0
+    aout = file.readAll(ao)
+    assert aout.contains("3:5")
+}
