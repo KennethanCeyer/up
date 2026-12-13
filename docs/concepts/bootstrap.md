@@ -28,4 +28,4 @@ sha256sum /tmp/stage2.ll /tmp/stage3.ll /tmp/up2 /tmp/up3
 
 ## Verification and Current Status
 
-The Go reference driver in `src/` is currently kept alongside `src_up/` for side-by-side review and regression comparison while self-hosted parity is verified against the full test suite (`./up test --coverage tests/`, including the 25-case production memory gate in `tests/memory_gate_test.up`, compiler module unit tests in `tests/compiler_unit_test.up`, and end-to-end CLI toolchain tests in `tests/toolchains_test.up`).
+The Go reference driver in `src/` is currently kept alongside `src_up/` for side-by-side review and regression comparison while self-hosted parity is verified against the full test suite (`./up test --coverage tests/`, including the 30-case production memory gate in `tests/memory_gate_test.up`, compiler module unit tests in `tests/compiler_unit_test.up`, and end-to-end CLI toolchain tests in `tests/toolchains_test.up`).
