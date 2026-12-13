@@ -107,15 +107,43 @@ test "toolchain: repl evaluates expressions and variables over stdin" {
     assert replOut.contains("51")
 }
 
-test "toolchain: lsp handles initialize, didOpen, and shutdown JSON-RPC frames" {
+test "toolchain: lsp handles initialize, didOpen borrow diagnostics, and shutdown JSON-RPC frames" {
     upBin = resolveUpBin()
-    req = "Content-Length: 55\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}" +
-          "Content-Length: 43\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}" +
-          "Content-Length: 32\r\n\r\n{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+    initBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    badText = "func main() {\\n    xs = [1, 2, 3]\\n    v = xs.readN(0, 1)\\n    xs[0] = 9\\n    print(v[0])\\n}\\n"
+    openBody = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/up_lsp_borrow.up\",\"languageId\":\"up\",\"version\":1,\"text\":\"" + badText + "\"}}}"
+    shutBody = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"
+    exitBody = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+    req = "Content-Length: " + str(len(initBody)) + "\r\n\r\n" + initBody +
+          "Content-Length: " + str(len(openBody)) + "\r\n\r\n" + openBody +
+          "Content-Length: " + str(len(shutBody)) + "\r\n\r\n" + shutBody +
+          "Content-Length: " + str(len(exitBody)) + "\r\n\r\n" + exitBody
     reqPath = "/tmp/up_tc_lsp_req.bin"
     file.writeAll(reqPath, req)
     lspOut = process.capture(upBin + " lsp < " + reqPath)
     assert lspOut.contains("Content-Length:")
     assert lspOut.contains("\"id\":1")
     assert lspOut.contains("capabilities")
+    assert lspOut.contains("publishDiagnostics")
+    assert lspOut.contains("E_BORROW_MUT")
+}
+
+test "toolchain: partial-IR split cache hits unchanged units on incremental edit" {
+    upBin = resolveUpBin()
+    dir = "/tmp/up_tc_split_cache"
+    process.exec("rm -rf " + dir + " && mkdir -p " + dir)
+    file.writeAll(dir + "/helper.up", "func helperVal() -> int { return 100 }\n")
+    file.writeAll(dir + "/main.up", "import helperVal from helper\nfunc main() { print(helperVal() + 1) }\n")
+    binPath = dir + "/app"
+    out1 = process.capture("UP_CACHE_STATS=1 " + upBin + " build -O2 -o " + binPath + " " + dir + "/main.up 2>&1")
+    assert out1.contains("built " + binPath)
+    assert process.capture(binPath).trim() == "101"
+
+    # Edit only main.up; helper.up and runtime units must hit the partial-IR cache
+    file.writeAll(dir + "/main.up", "import helperVal from helper\nfunc main() { print(helperVal() + 2) }\n")
+    out2 = process.capture("UP_CACHE_STATS=1 " + upBin + " build -O2 -o " + binPath + " " + dir + "/main.up 2>&1")
+    assert out2.contains("built " + binPath)
+    assert out2.contains("units hit")
+    assert !out2.contains("0/")
+    assert process.capture(binPath).trim() == "102"
 }

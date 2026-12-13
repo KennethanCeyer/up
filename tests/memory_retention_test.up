@@ -1,0 +1,95 @@
+# Long-Running Retention Regression Suite
+# Verifies zero-bloat live object and dynamic string retention BEFORE outer scope exit
+# across 300k iterations of cyclic+dynamic-tag Maps, acyclic+dynamic-tag Maps,
+# cyclic list push/pop, two-variable string concatenation, and safe string escapes.
+
+class RetNode {
+    id: int
+    tag: str
+    peer: RetNode?
+
+    func init(id: int, tag: str) {
+        this.id = id
+        this.tag = tag
+        this.peer = nil
+    }
+}
+
+test "retention: 300k cyclic Map with dynamic tags leaves 0 objects and 0 strings before scope exit" {
+    mCyc = Map<str, RetNode>()
+    bObj = memLive()
+    bStr = memStrLive()
+    for i in range(300000) {
+        p = RetNode(i, "p_" + str(i))
+        c = RetNode(i + 1, "c_" + str(i))
+        p.peer = c
+        c.peer = p
+        mCyc["only"] = p
+    }
+    assert mCyc.delete("only")
+    assert memLive() - bObj == 0
+    assert memStrLive() - bStr == 0
+}
+
+test "retention: 300k acyclic Map with dynamic tag leaves 0 objects and 0 strings before scope exit" {
+    mAcyc = Map<str, RetNode>()
+    bObj = memLive()
+    bStr = memStrLive()
+    for i in range(300000) {
+        n = RetNode(i, "tag_" + str(i))
+        mAcyc["only"] = n
+    }
+    assert mAcyc.delete("only")
+    assert memLive() - bObj == 0
+    assert memStrLive() - bStr == 0
+}
+
+test "retention: 300k cyclic list push/pop leaves 0 objects before scope exit" {
+    qCyc = list<RetNode>()
+    bObj = memLive()
+    for i in range(300000) {
+        p = RetNode(i, "p")
+        c = RetNode(i + 1, "c")
+        p.peer = c
+        c.peer = p
+        qCyc.push(p)
+        popped = qCyc.pop()
+        assert popped.id == i
+    }
+    assert len(qCyc) == 0
+    assert memLive() - bObj == 0
+}
+
+test "retention: 300k two-variable string concat loop leaves 0 strings before scope exit" {
+    sa = "abc"
+    sb = "def"
+    bStr = memStrLive()
+    totLen = 0
+    for i in range(300000) {
+        tmp = sa + sb
+        totLen += len(tmp)
+    }
+    assert totLen == 1800000
+    assert memStrLive() - bStr == 0
+}
+
+test "retention: escaped dynamic strings from micro-region survive Map deletion safely" {
+    mEsc = Map<str, RetNode>()
+    kept1 = ""
+    kept2 = ""
+    {
+        s1 = "keep_" + str(42)
+        n1 = RetNode(1, s1)
+        mEsc["k1"] = n1
+        assert mEsc.delete("k1")
+        kept1 = s1
+    }
+    {
+        n2 = RetNode(2, "extract_" + str(99))
+        mEsc["k2"] = n2
+        kept2 = mEsc["k2"].tag
+        assert mEsc.delete("k2")
+    }
+    assert kept1 == "keep_42"
+    assert kept2 == "extract_99"
+}

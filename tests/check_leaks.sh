@@ -24,7 +24,11 @@ for src in "$@"; do
     bin="/tmp/up_leak_${base}_O${OPT}"
 
     "$UP_BIN" emit-llvm -o "$ll" "$src"
-    zig cc -O"$OPT" -Wno-override-module -c "$ll" -o "$obj"
+    if [ "$OPT" = "0" ]; then
+        zig cc -O0 -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument -c "$ll" -o "$obj"
+    else
+        zig cc -O"$OPT" -Xclang -O"$OPT" -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument -c "$ll" -o "$obj"
+    fi
     gcc "$obj" "$TRACKER_O" -lm -lpthread \
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
         -o "$bin"

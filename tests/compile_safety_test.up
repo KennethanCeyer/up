@@ -17,6 +17,14 @@ func assertCompileReject(upBin: str, idx: int, code: str, wantErr: str) {
     assert diag.contains(wantErr)
 }
 
+func assertCompileAccept(upBin: str, idx: int, code: str) {
+    p = "/tmp/up_ct_safety_" + str(idx) + ".up"
+    outF = "/tmp/up_ct_safety_" + str(idx) + ".out"
+    file.writeAll(p, code)
+    rc = process.exec(upBin + " check " + p + " >" + outF + " 2>&1")
+    assert rc == 0
+}
+
 test "compile-time: Span<T> and StrSpan escape rejections (E_BORROW_ESCAPE)" {
     upBin = os.env("UP_BIN")
     if upBin == "" {
@@ -190,4 +198,103 @@ func main() { xs = [1, 2]; fx = freeze(xs); xs.push(3); print(fx[0]) }
 class Plain { v: int; func init(v: int) { this.v = v } }
 func main() { with Plain(1) as p { print(p.v) } }
 """, "E_WITH_NO_CLOSE")
+}
+
+test "compile-time: interprocedural mut, field path borrow, branch alias, return provenance, and flow join" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" {
+        if file.exists("/tmp/up3") { upBin = "/tmp/up3" }
+        else { upBin = "./up" }
+    }
+    # 32. Interprocedural mutation of borrowed list via helper function
+    assertCompileReject(upBin, 32, """
+func update(xs: list<int>) { xs[0] = 9 }
+func main() {
+    xs = [1, 2, 3]
+    view = xs.readN(0, 1)
+    update(xs)
+    print(view[0])
+}
+""", "E_BORROW_MUT")
+
+    # 33. Class field path list borrow + mutation conflict
+    assertCompileReject(upBin, 33, """
+class Holder {
+    items: list<int>
+    func init() { this.items = [1, 2, 3] }
+}
+func main() {
+    h = Holder()
+    view = h.items.readN(0, 1)
+    h.items[0] = 9
+    print(view[0])
+}
+""", "E_BORROW_MUT")
+
+    # 34. Branch-created may-alias mutation conflict
+    assertCompileReject(upBin, 34, """
+func run(cond: bool) {
+    xs = [1, 2, 3]
+    ys = [4, 5, 6]
+    alias = ys
+    if cond { alias = xs }
+    view = xs.readN(0, 1)
+    alias[0] = 9
+    print(view[0])
+}
+func main() { run(true) }
+""", "E_BORROW_MUT")
+
+    # 35. Exact return provenance: pickSecond(a, b) tracks b, rejects mutating b while b's view is live
+    assertCompileReject(upBin, 35, """
+func pickSecond(a: list<int>, b: list<int>) -> list<int> { return b }
+func main() {
+    a = [1, 2, 3]
+    b = [4, 5, 6]
+    al = pickSecond(a, b)
+    view = b.readN(0, 1)
+    al[0] = 9
+    print(view[0])
+}
+""", "E_BORROW_MUT")
+
+    # 36. Exact return provenance: pickSecond(a, b) does NOT false-positive on independent a!
+    assertCompileAccept(upBin, 36, """
+func pickSecond(a: list<int>, b: list<int>) -> list<int> { return b }
+func main() {
+    a = [1, 2, 3]
+    b = [4, 5, 6]
+    al = pickSecond(a, b)
+    view = a.readN(0, 1)
+    al[0] = 9
+    print(view[0])
+}
+""")
+
+    # 37. Path-sensitive upflow join: consuming f in both if and else is valid!
+    assertCompileAccept(upBin, 37, """
+func work(x: int) -> int { return x + 1 }
+func run(cond: bool) -> int {
+    f = up work(10)
+    if cond {
+        return down f
+    } else {
+        return down f
+    }
+}
+func main() { print(run(true)) }
+""")
+
+    # 38. Path-sensitive upflow join: consuming f only in if (not else) is rejected!
+    assertCompileReject(upBin, 38, """
+func work(x: int) -> int { return x + 1 }
+func run(cond: bool) {
+    f = up work(10)
+    if cond {
+        r = down f
+        print(r)
+    }
+}
+func main() { run(true) }
+""", "E_FLOW_UNHANDLED")
 }

@@ -134,12 +134,10 @@ void *__wrap_realloc(void *ptr, size_t size) {
         __real_free(ptr);
         return NULL;
     }
-    pthread_mutex_lock(&g_mu);
-    tab_del(ptr);
-    pthread_mutex_unlock(&g_mu);
     void *p = __real_realloc(ptr, size);
     if (p) {
         pthread_mutex_lock(&g_mu);
+        tab_del(ptr);
         tab_put(p, size);
         pthread_mutex_unlock(&g_mu);
     }
