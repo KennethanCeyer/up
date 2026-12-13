@@ -438,6 +438,7 @@ class Codegen {
     }
 
     func mapValTy(ct: str) -> str {
+        ct = this.tc.stripFrozen(this.stripOpt(ct))
         if !ct.startsWith("Map<") { return "int" }
         i = 4
         while i < len(ct) {
@@ -450,6 +451,7 @@ class Codegen {
     }
 
     func mapKeyIsStr(ct: str) -> int {
+        ct = this.tc.stripFrozen(this.stripOpt(ct))
         if ct.startsWith("Map<str,") { return 1 }
         return 0
     }
@@ -1372,7 +1374,7 @@ entry:
             if this.tc.clsIds.has(en.s1) { return true }
             if cn == "list_fill" || cn == "StrBuf" || cn == "Error" || cn == "take" { return true }
             if cn == "expect" && len(en.kids) >= 1 { return this.exprIsFresh(en.kids[0]) }
-            if cn == "unwrap_or" && len(en.kids) >= 2 { return this.exprIsFresh(en.kids[0]) && this.exprIsFresh(en.kids[1]) }
+            if cn == "unwrap_or" && len(en.kids) >= 2 { return this.exprIsFresh(en.kids[0]) }
             if this.tc.fnReturnsFresh.has(en.s1) && this.tc.fnReturnsFresh[en.s1] == 1 { return true }
             return false
         }
@@ -1383,7 +1385,7 @@ entry:
             m = upCanonBuiltin(en.s1)
             if m == "to_array" || m == "to_list" || m == "split" || m == "lines" || m == "chars" || m == "slice" || m == "clone" || m == "keys" || m == "values" || m == "args" || m == "pop" || m == "remove" || m == "swap_remove" { return true }
             if m == "expect" { return this.exprIsFresh(en.a) }
-            if m == "unwrap_or" && len(en.kids) >= 1 { return this.exprIsFresh(en.a) && this.exprIsFresh(en.kids[0]) }
+            if m == "unwrap_or" && len(en.kids) >= 1 { return this.exprIsFresh(en.a) }
             return false
         }
         return false
@@ -2126,7 +2128,7 @@ entry:
         # Field assignment `obj.field = rhs`
         if n.kind == NodeKind.FieldAssign {
             obj = this.emitExpr(n.a)
-            ot = this.stripOpt(this.lastType)
+            ot = this.stripOpt(this.tc.stripFrozen(this.lastType))
             tid = this.tc.clsIds[ot]
             pay = this.nextTmp()
             this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
@@ -2399,7 +2401,7 @@ entry:
                 endV = this.emitExpr(n.b)
             } else {
                 iterList = this.emitExpr(n.a)
-                itTy = this.lastType
+                itTy = this.stripOpt(this.tc.stripFrozen(this.lastType))
                 if itTy == "str" {
                     iterIsStr = true
                     iterElemT = "str"
@@ -3195,7 +3197,7 @@ entry:
                 return ev
             }
             obj = this.emitExpr(n.a)
-            ot = this.stripOpt(this.lastType)
+            ot = this.stripOpt(this.tc.stripFrozen(this.lastType))
             tid = this.tc.clsIds[ot]
             pay = ""
             if this.curFuncReadOnly && an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
@@ -3229,7 +3231,7 @@ entry:
         # Indexing
         if n.kind == NodeKind.Index {
             cont = this.emitExpr(n.a)
-            ct = this.lastType
+            ct = this.stripOpt(this.tc.stripFrozen(this.lastType))
             idx = this.emitExpr(n.b)
             kt = this.lastType
             if ct == "str" {
@@ -3716,7 +3718,7 @@ entry:
         }
         if name == "len" {
             av = this.emitExpr(n.kids[0])
-            at = this.lastType
+            at = this.stripOpt(this.tc.stripFrozen(this.lastType))
             r = this.nextTmp()
             if at == "str" { this.emit(r + " = call i64 @up_str_len(ptr " + av + ")") }
             else if at == "StrSpan" || at.startsWith("Span<") { this.emit(r + " = extractvalue %UpSpan " + av + ", 1") }
@@ -3973,7 +3975,7 @@ entry:
         }
         if name == "hash" && len(n.kids) == 1 {
             av = this.emitExpr(n.kids[0])
-            at = this.lastType
+            at = this.stripOpt(this.tc.stripFrozen(this.lastType))
             r = this.nextTmp()
             if at == "str" {
                 this.emit(r + " = call i64 @up_hash_str(ptr " + av + ")")
@@ -3995,7 +3997,7 @@ entry:
         }
         if name == "cap" && len(n.kids) == 1 {
             av = this.emitExpr(n.kids[0])
-            at = this.lastType
+            at = this.stripOpt(this.tc.stripFrozen(this.lastType))
             r = this.nextTmp()
             if at.startsWith("Map<") {
                 this.emit(r + " = call i64 @up_gmap_cap(i64 " + av + ")")
@@ -4051,6 +4053,15 @@ entry:
                 this.emit(r + " = select i1 " + c + ", ptr " + dv + ", ptr " + av)
             } else {
                 this.emit(c + " = icmp eq i64 " + av + ", 0")
+                if this.isHeapHandle(at) && !this.exprIsFresh(n.kids[1]) {
+                    lDef = this.nextLbl("uor_def")
+                    lEnd = this.nextLbl("uor_end")
+                    this.emit("br i1 " + c + ", label %" + lDef + ", label %" + lEnd)
+                    this.body.append(lDef + ":\n")
+                    this.emit("call void @up_mark_shared(i64 " + dv + ")")
+                    this.emit("br label %" + lEnd)
+                    this.body.append(lEnd + ":\n")
+                }
                 this.emit(r + " = select i1 " + c + ", i64 " + dv + ", i64 " + av)
             }
             this.lastType = at
@@ -4864,7 +4875,7 @@ entry:
         }
 
         recv = this.emitExpr(n.a)
-        rt = this.lastType
+        rt = this.tc.stripFrozen(this.lastType)
 
         # Primitive & conversion chaining (only on non-class types so user methods like Codegen.to_float work cleanly)
         if !this.tc.clsIds.has(this.stripOpt(rt)) {
@@ -5195,6 +5206,15 @@ entry:
                     this.emit(r + " = select i1 " + c + ", ptr " + dv + ", ptr " + recv)
                 } else {
                     this.emit(c + " = icmp eq i64 " + recv + ", 0")
+                    if this.isHeapHandle(baseT) && !this.exprIsFresh(n.kids[0]) {
+                        lDef = this.nextLbl("uor_def")
+                        lEnd = this.nextLbl("uor_end")
+                        this.emit("br i1 " + c + ", label %" + lDef + ", label %" + lEnd)
+                        this.body.append(lDef + ":\n")
+                        this.emit("call void @up_mark_shared(i64 " + dv + ")")
+                        this.emit("br label %" + lEnd)
+                        this.body.append(lEnd + ":\n")
+                    }
                     this.emit(r + " = select i1 " + c + ", i64 " + dv + ", i64 " + recv)
                 }
                 this.lastType = baseT

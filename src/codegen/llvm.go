@@ -805,7 +805,13 @@ func (g *LLVMGenerator) canMoveLocal(rhs ast.Expr, target ast.Expr) bool {
 	if target != nil && exprMentionsIdent(target, id.Name) {
 		return false
 	}
-	lv, found := g.vscope.lookup(id.Name)
+	if g.vscope == nil {
+		return false
+	}
+	// Only move variables declared in the CURRENT lexical varScope frame so stores
+	// inside nested `if`/`while`/`for` blocks never move an outer variable still used
+	// after the inner block exits.
+	lv, found := g.vscope.vars[id.Name]
 	if !found || lv == nil || lv.isParam || g.curScopeID == "" || lv.scopeIDReg == "" || lv.scopeIDReg != g.curScopeID {
 		return false
 	}
@@ -843,32 +849,16 @@ func isAliasExpr(e ast.Expr) bool {
 	case *ast.CallExpr:
 		if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
 			switch fa.Field {
-			case "expect", "unwrap":
+			case "expect", "unwrap", "unwrapOr", "unwrap_or":
 				return isAliasExpr(fa.Object)
-			case "unwrapOr", "unwrap_or":
-				if isAliasExpr(fa.Object) {
-					return true
-				}
-				if len(x.Args) >= 1 && isAliasExpr(x.Args[0]) {
-					return true
-				}
-				return false
 			}
 		}
 		if id, ok := x.Callee.(*ast.IdentExpr); ok {
 			switch id.Name {
-			case "expect", "unwrap":
+			case "expect", "unwrap", "unwrapOr", "unwrap_or":
 				if len(x.Args) >= 1 {
 					return isAliasExpr(x.Args[0])
 				}
-			case "unwrapOr", "unwrap_or":
-				if len(x.Args) >= 1 && isAliasExpr(x.Args[0]) {
-					return true
-				}
-				if len(x.Args) >= 2 && isAliasExpr(x.Args[1]) {
-					return true
-				}
-				return false
 			}
 		}
 		return false
@@ -4078,9 +4068,14 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 	case types.CallSysCtor:
 		sc := target.SysClass
 		var argStrs []string
-		for i, a := range call.Args {
-			val := g.emitExpr(a)
-			argStrs = append(argStrs, fmt.Sprintf("%s %s", llvmType(sc.CtorParams[i]), val))
+		if sc.Name == "Error" && len(call.Args) == 1 {
+			msgVal := g.emitExpr(call.Args[0])
+			argStrs = append(argStrs, "i64 -1", fmt.Sprintf("ptr %s", msgVal))
+		} else {
+			for i, a := range call.Args {
+				val := g.emitExpr(a)
+				argStrs = append(argStrs, fmt.Sprintf("%s %s", llvmType(sc.CtorParams[i]), val))
+			}
 		}
 		retTy := llvmType(types.ClassOf(sc.Name))
 		res := g.nextTmp()
@@ -4223,6 +4218,9 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 		case "opt_unwrap_or":
 			defVal := g.emitExpr(call.Args[0])
 			if recvType.Kind == types.KindNil {
+				if target.TargetType != nil && target.TargetType.IsHeapHandle() && isAliasExpr(call.Args[0]) {
+					g.emit("call void @up_mark_shared(i64 %s)", defVal)
+				}
 				return defVal
 			}
 			c := g.nextTmp()
@@ -4232,6 +4230,15 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 				g.emit("%s = select i1 %s, ptr %s, ptr %s", res, c, defVal, recvVal)
 			} else {
 				g.emit("%s = icmp eq i64 %s, 0", c, recvVal)
+				if target.TargetType != nil && target.TargetType.IsHeapHandle() && isAliasExpr(call.Args[0]) {
+					lDef := g.nextLabel("uor_def")
+					lEnd := g.nextLabel("uor_end")
+					g.emit("br i1 %s, label %%%s, label %%%s", c, lDef, lEnd)
+					g.emitLabel(lDef)
+					g.emit("call void @up_mark_shared(i64 %s)", defVal)
+					g.emit("br label %%%s", lEnd)
+					g.emitLabel(lEnd)
+				}
 				g.emit("%s = select i1 %s, i64 %s, i64 %s", res, c, defVal, recvVal)
 			}
 			return res
@@ -5054,6 +5061,9 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 		val := g.emitExpr(call.Args[0])
 		defVal := g.emitExpr(call.Args[1])
 		if at.Kind == types.KindNil {
+			if target.TargetType != nil && target.TargetType.IsHeapHandle() && isAliasExpr(call.Args[1]) {
+				g.emit("call void @up_mark_shared(i64 %s)", defVal)
+			}
 			return defVal
 		}
 		c := g.nextTmp()
@@ -5063,6 +5073,15 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 			g.emit("%s = select i1 %s, ptr %s, ptr %s", res, c, defVal, val)
 		} else {
 			g.emit("%s = icmp eq i64 %s, 0", c, val)
+			if target.TargetType != nil && target.TargetType.IsHeapHandle() && isAliasExpr(call.Args[1]) {
+				lDef := g.nextLabel("uor_def")
+				lEnd := g.nextLabel("uor_end")
+				g.emit("br i1 %s, label %%%s, label %%%s", c, lDef, lEnd)
+				g.emitLabel(lDef)
+				g.emit("call void @up_mark_shared(i64 %s)", defVal)
+				g.emit("br label %%%s", lEnd)
+				g.emitLabel(lEnd)
+			}
 			g.emit("%s = select i1 %s, i64 %s, i64 %s", res, c, defVal, val)
 		}
 		return res

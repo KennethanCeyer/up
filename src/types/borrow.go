@@ -617,20 +617,41 @@ type activeBorrow struct {
 	pos       token.Pos
 }
 
+type rangeLoopInfo struct {
+	varName string
+	bound   int
+	lenOf   string
+}
+
 type borrowState struct {
-	depth        int
-	params       map[string]bool
-	varDepth     map[string]int
-	borrows      map[string]activeBorrow
-	aliases      map[string]map[string]bool // variable -> set of possible origin owner keys
-	frozenRoots  map[string]bool
-	droppedRoots map[string]bool
-	flowConsumed map[string]bool
-	flowDeclPos  map[string]token.Pos
-	loopStmts    []ast.Stmt
-	outStmts     []ast.Stmt
-	remStmts     []ast.Stmt
-	remExprs     []ast.Expr
+	depth             int
+	params            map[string]bool
+	varDepth          map[string]int
+	borrows           map[string]activeBorrow
+	aliases           map[string]map[string]bool // variable -> set of possible origin owner keys
+	frozenRoots       map[string]bool
+	droppedRoots      map[string]bool
+	flowConsumed      map[string]bool
+	flowDeclPos       map[string]token.Pos
+	flowListElems     map[string][]bool
+	flowListDynamic   map[string]bool
+	flowListPushBound map[string]int
+	rangeLoops        []rangeLoopInfo
+	branchDepth       int
+	loopStmts         []ast.Stmt
+	outStmts          []ast.Stmt
+	remStmts          []ast.Stmt
+	remExprs          []ast.Expr
+}
+
+func cloneFlowListMap(m map[string][]bool) map[string][]bool {
+	out := make(map[string][]bool, len(m))
+	for k, v := range m {
+		cp := make([]bool, len(v))
+		copy(cp, v)
+		out[k] = cp
+	}
+	return out
 }
 
 func cloneBoolMap(m map[string]bool) map[string]bool {
@@ -676,19 +697,24 @@ func clonePosMap(m map[string]token.Pos) map[string]token.Pos {
 
 func (s *borrowState) clone() *borrowState {
 	return &borrowState{
-		depth:        s.depth,
-		params:       s.params,
-		varDepth:     cloneIntMap(s.varDepth),
-		borrows:      cloneBorrowMap(s.borrows),
-		aliases:      cloneAliasMap(s.aliases),
-		frozenRoots:  cloneBoolMap(s.frozenRoots),
-		droppedRoots: cloneBoolMap(s.droppedRoots),
-		flowConsumed: cloneBoolMap(s.flowConsumed),
-		flowDeclPos:  clonePosMap(s.flowDeclPos),
-		loopStmts:    append([]ast.Stmt(nil), s.loopStmts...),
-		outStmts:     append([]ast.Stmt(nil), s.outStmts...),
-		remStmts:     append([]ast.Stmt(nil), s.remStmts...),
-		remExprs:     append([]ast.Expr(nil), s.remExprs...),
+		depth:             s.depth,
+		params:            s.params,
+		varDepth:          cloneIntMap(s.varDepth),
+		borrows:           cloneBorrowMap(s.borrows),
+		aliases:           cloneAliasMap(s.aliases),
+		frozenRoots:       cloneBoolMap(s.frozenRoots),
+		droppedRoots:      cloneBoolMap(s.droppedRoots),
+		flowConsumed:      cloneBoolMap(s.flowConsumed),
+		flowDeclPos:       clonePosMap(s.flowDeclPos),
+		flowListElems:     cloneFlowListMap(s.flowListElems),
+		flowListDynamic:   cloneBoolMap(s.flowListDynamic),
+		flowListPushBound: cloneIntMap(s.flowListPushBound),
+		rangeLoops:        append([]rangeLoopInfo(nil), s.rangeLoops...),
+		branchDepth:       s.branchDepth,
+		loopStmts:         append([]ast.Stmt(nil), s.loopStmts...),
+		outStmts:          append([]ast.Stmt(nil), s.outStmts...),
+		remStmts:          append([]ast.Stmt(nil), s.remStmts...),
+		remExprs:          append([]ast.Expr(nil), s.remExprs...),
 	}
 }
 
@@ -724,15 +750,18 @@ func (c *Checker) hasFlowUnhandledNear(pos token.Pos) bool {
 
 func (c *Checker) checkFuncBorrows(cf *CheckedFunc, mutParams map[string]map[int]bool, retProv map[string]returnProvenance) {
 	st := &borrowState{
-		depth:        1,
-		params:       make(map[string]bool),
-		varDepth:     make(map[string]int),
-		borrows:      make(map[string]activeBorrow),
-		aliases:      make(map[string]map[string]bool),
-		frozenRoots:  make(map[string]bool),
-		droppedRoots: make(map[string]bool),
-		flowConsumed: make(map[string]bool),
-		flowDeclPos:  make(map[string]token.Pos),
+		depth:             1,
+		params:            make(map[string]bool),
+		varDepth:          make(map[string]int),
+		borrows:           make(map[string]activeBorrow),
+		aliases:           make(map[string]map[string]bool),
+		frozenRoots:       make(map[string]bool),
+		droppedRoots:      make(map[string]bool),
+		flowConsumed:      make(map[string]bool),
+		flowDeclPos:       make(map[string]token.Pos),
+		flowListElems:     make(map[string][]bool),
+		flowListDynamic:   make(map[string]bool),
+		flowListPushBound: make(map[string]int),
 	}
 	for _, p := range cf.Params {
 		st.params[p.Name] = true
@@ -1129,6 +1158,118 @@ func (c *Checker) checkBlockBorrows(
 		}
 	}
 
+	recomputeFlowListState := func(vname string) {
+		if st.flowListDynamic[vname] {
+			st.flowConsumed[vname] = false
+			return
+		}
+		els, ok := st.flowListElems[vname]
+		if !ok {
+			return
+		}
+		allDone := true
+		for _, done := range els {
+			if !done {
+				allDone = false
+				break
+			}
+		}
+		st.flowConsumed[vname] = allDone
+	}
+
+	initFlowList := func(vname string, count int, pos token.Pos) {
+		els := make([]bool, count)
+		st.flowListElems[vname] = els
+		st.flowListDynamic[vname] = false
+		st.flowListPushBound[vname] = -1
+		if _, existed := st.flowDeclPos[vname]; !existed {
+			localDeclaredFlows = append(localDeclaredFlows, vname)
+		}
+		st.flowDeclPos[vname] = pos
+		st.flowConsumed[vname] = (count == 0)
+	}
+
+	pushFlowList := func(vname string) {
+		if len(st.loopStmts) > 0 || st.branchDepth > 0 {
+			st.flowListDynamic[vname] = true
+			if len(st.rangeLoops) > 0 && len(st.loopStmts) == 1 && st.branchDepth == 0 {
+				rb := st.rangeLoops[len(st.rangeLoops)-1].bound
+				if rb > 0 && st.flowListPushBound[vname] <= 0 {
+					st.flowListPushBound[vname] = rb
+				} else {
+					st.flowListPushBound[vname] = -1
+				}
+			} else {
+				st.flowListPushBound[vname] = -1
+			}
+			if _, ok := st.flowListElems[vname]; !ok {
+				st.flowListElems[vname] = nil
+			}
+			st.flowConsumed[vname] = false
+			return
+		}
+		st.flowListElems[vname] = append(st.flowListElems[vname], false)
+		st.flowConsumed[vname] = false
+	}
+
+	consumeFlowListAll := func(vname string, pos token.Pos) {
+		els := st.flowListElems[vname]
+		anyConsumed := false
+		for i := range els {
+			if els[i] {
+				anyConsumed = true
+			}
+			els[i] = true
+		}
+		st.flowListElems[vname] = els
+		if anyConsumed || (st.flowConsumed[vname] && (len(els) > 0 || st.flowListDynamic[vname])) {
+			c.errorDiag("E_FLOW_CONSUMED", pos, fmt.Sprintf("upflow list `%s` has elements that were already consumed", vname), "each upflow element can only be settled once", token.Pos{}, "")
+		}
+		st.flowListDynamic[vname] = false
+		st.flowConsumed[vname] = true
+	}
+
+	consumeFlowListIndex := func(vname string, idxExpr ast.Expr, pos token.Pos) {
+		if il, ok := idxExpr.(*ast.IntLit); ok {
+			k := int(il.Value)
+			els := st.flowListElems[vname]
+			if k >= 0 && k < len(els) {
+				if els[k] {
+					c.errorDiag("E_FLOW_CONSUMED", pos, fmt.Sprintf("upflow `%s[%d]` was already consumed", vname, k), "each upflow element can only be settled once", token.Pos{}, "")
+				} else {
+					els[k] = true
+					st.flowListElems[vname] = els
+					recomputeFlowListState(vname)
+				}
+			} else if st.flowListDynamic[vname] && k >= 0 {
+				for len(els) <= k {
+					els = append(els, false)
+				}
+				els[k] = true
+				st.flowListElems[vname] = els
+				st.flowConsumed[vname] = false
+			} else if st.flowConsumed[vname] {
+				c.errorDiag("E_FLOW_CONSUMED", pos, fmt.Sprintf("upflow `%s[%d]` was already consumed", vname, k), "each upflow element can only be settled once", token.Pos{}, "")
+			}
+			return
+		}
+		if idxId, ok := idxExpr.(*ast.IdentExpr); ok {
+			els := st.flowListElems[vname]
+			isDyn := st.flowListDynamic[vname]
+			pb := st.flowListPushBound[vname]
+			for li := len(st.rangeLoops) - 1; li >= 0; li-- {
+				rl := st.rangeLoops[li]
+				if rl.varName == idxId.Name {
+					if rl.lenOf == vname || (!isDyn && len(els) > 0 && rl.bound == len(els)) || (isDyn && pb > 0 && rl.bound == pb) {
+						consumeFlowListAll(vname, pos)
+						return
+					}
+					break
+				}
+			}
+		}
+	}
+
 	consumeFlowExpr := func(e ast.Expr, pos token.Pos) {
 		if id, ok := e.(*ast.IdentExpr); ok {
 			if t := c.exprTypeInFunc(cf, e); t != nil && t.Kind == KindFlow {
@@ -1136,6 +1277,14 @@ func (c *Checker) checkBlockBorrows(
 					c.errorDiag("E_FLOW_CONSUMED", pos, fmt.Sprintf("upflow `%s` was already consumed or moved", id.Name), "each upflow can only be settled once", token.Pos{}, "")
 				}
 				st.flowConsumed[id.Name] = true
+			}
+		} else if idx, ok := e.(*ast.IndexExpr); ok {
+			if cid, ok := idx.Object.(*ast.IdentExpr); ok {
+				if ct := c.exprTypeInFunc(cf, idx.Object); ct != nil {
+					if le := ct.BaseListElem(); le != nil && le.Kind == KindFlow {
+						consumeFlowListIndex(cid.Name, idx.Index, pos)
+					}
+				}
 			}
 		}
 	}
@@ -1151,6 +1300,12 @@ func (c *Checker) checkBlockBorrows(
 				consumeFlowExpr(el, pos)
 			}
 		case *ast.IdentExpr:
+			if t := c.exprTypeInFunc(cf, x); t != nil {
+				if le := t.BaseListElem(); le != nil && le.Kind == KindFlow {
+					consumeFlowListAll(x.Name, pos)
+					return
+				}
+			}
 			consumeFlowExpr(x, pos)
 		}
 	}
@@ -1322,6 +1477,14 @@ func (c *Checker) checkBlockBorrows(
 					if fa.Field == "push" && len(c.viewOwnerKeysOfExpr(cf, a, st.borrows, st.aliases, retProv)) > 0 {
 						c.errorDiag("E_BORROW_ESCAPE", a.NodePos(), "cannot push borrowed view into list", "copy it with `.toStr()` or `.toList()` first", token.Pos{}, "")
 					}
+					if fa.Field == "push" {
+						if at := c.exprTypeInFunc(cf, a); at != nil && at.Kind == KindFlow {
+							consumeFlowExpr(a, a.NodePos())
+							if rid, ok := fa.Object.(*ast.IdentExpr); ok {
+								pushFlowList(rid.Name)
+							}
+						}
+					}
 				}
 				mutRecv := isMutatingMethodName(fa.Field)
 				var methodMut map[int]bool
@@ -1424,6 +1587,17 @@ func (c *Checker) checkBlockBorrows(
 				st.flowConsumed[s.Name] = false
 				st.flowDeclPos[s.Name] = s.Pos
 				localDeclaredFlows = append(localDeclaredFlows, s.Name)
+			} else if vt != nil {
+				if le := vt.BaseListElem(); le != nil && le.Kind == KindFlow {
+					if ll, ok := s.Value.(*ast.ListLit); ok && len(ll.Elements) > 0 {
+						for _, el := range ll.Elements {
+							consumeFlowExpr(el, s.Pos)
+						}
+						initFlowList(s.Name, len(ll.Elements), s.Pos)
+					} else {
+						initFlowList(s.Name, 0, s.Pos)
+					}
+				}
 			}
 			st.varDepth[s.Name] = st.depth
 			if owners := c.viewOwnerKeysOfExpr(cf, s.Value, st.borrows, st.aliases, retProv); len(owners) > 0 {
@@ -1444,6 +1618,17 @@ func (c *Checker) checkBlockBorrows(
 					}
 					st.flowConsumed[id.Name] = false
 					st.flowDeclPos[id.Name] = s.Pos
+				} else if vt != nil {
+					if le := vt.BaseListElem(); le != nil && le.Kind == KindFlow {
+						if ll, ok := s.Value.(*ast.ListLit); ok && len(ll.Elements) > 0 {
+							for _, el := range ll.Elements {
+								consumeFlowExpr(el, s.Pos)
+							}
+							initFlowList(id.Name, len(ll.Elements), s.Pos)
+						} else {
+							initFlowList(id.Name, 0, s.Pos)
+						}
+					}
 				}
 				vdep, existed := st.varDepth[id.Name]
 				if !existed {
@@ -1555,7 +1740,12 @@ func (c *Checker) checkBlockBorrows(
 			inner.remStmts = append(inner.remStmts, stmts[i+1:]...)
 			c.checkBlockBorrows(cf, s, inner, mutParams, retProv)
 			for k, v := range st.flowConsumed {
-				if !v && inner.flowConsumed[k] {
+				if _, isFL := st.flowListElems[k]; isFL {
+					st.flowListElems[k] = append([]bool(nil), inner.flowListElems[k]...)
+					st.flowListDynamic[k] = inner.flowListDynamic[k]
+					st.flowListPushBound[k] = inner.flowListPushBound[k]
+					st.flowConsumed[k] = inner.flowConsumed[k]
+				} else if !v && inner.flowConsumed[k] {
 					st.flowConsumed[k] = true
 				}
 			}
@@ -1573,12 +1763,14 @@ func (c *Checker) checkBlockBorrows(
 			scanExprEffects(s.Cond, s.Pos, i, false)
 			thenSt := st.clone()
 			thenSt.depth = st.depth + 1
+			thenSt.branchDepth = st.branchDepth + 1
 			thenSt.remStmts = append(thenSt.remStmts, stmts[i+1:]...)
 			c.checkBlockBorrows(cf, s.Then, thenSt, mutParams, retProv)
 			thenExits := borrowBlockAlwaysExits(s.Then)
 
 			elseSt := st.clone()
 			elseSt.depth = st.depth + 1
+			elseSt.branchDepth = st.branchDepth + 1
 			elseSt.remStmts = append(elseSt.remStmts, stmts[i+1:]...)
 			elseExits := false
 			if eb, ok := s.Else.(*ast.BlockStmt); ok {
@@ -1589,6 +1781,40 @@ func (c *Checker) checkBlockBorrows(
 			}
 
 			for k, pre := range st.flowConsumed {
+				if preEls, isFL := st.flowListElems[k]; isFL {
+					if thenExits && !elseExits {
+						st.flowListElems[k] = append([]bool(nil), elseSt.flowListElems[k]...)
+						st.flowListDynamic[k] = elseSt.flowListDynamic[k]
+						recomputeFlowListState(k)
+					} else if elseExits && !thenExits {
+						st.flowListElems[k] = append([]bool(nil), thenSt.flowListElems[k]...)
+						st.flowListDynamic[k] = thenSt.flowListDynamic[k]
+						recomputeFlowListState(k)
+					} else {
+						mEls := make([]bool, len(preEls))
+						copy(mEls, preEls)
+						tEls := thenSt.flowListElems[k]
+						eEls := elseSt.flowListElems[k]
+						for ei := range preEls {
+							if !preEls[ei] {
+								tv := ei < len(tEls) && tEls[ei]
+								ev := ei < len(eEls) && eEls[ei]
+								if tv && ev {
+									mEls[ei] = true
+								} else if !tv && !ev {
+									mEls[ei] = false
+								} else {
+									c.errorDiag("E_FLOW_UNHANDLED", s.Pos, fmt.Sprintf("upflow `%s[%d]` must be settled on all branches of if/else", k, ei), "settle the upflow on both branches or after the if/else", token.Pos{}, "")
+									mEls[ei] = true
+								}
+							}
+						}
+						st.flowListElems[k] = mEls
+						st.flowListDynamic[k] = thenSt.flowListDynamic[k] || elseSt.flowListDynamic[k]
+						recomputeFlowListState(k)
+					}
+					continue
+				}
 				if pre {
 					continue
 				}
@@ -1748,18 +1974,76 @@ func (c *Checker) checkBlockBorrows(
 			loopSt.loopStmts = append(loopSt.loopStmts, s)
 			loopSt.remStmts = append(loopSt.remStmts, stmts[i+1:]...)
 			c.checkBlockBorrows(cf, s.Body, loopSt, mutParams, retProv)
+			for k := range st.flowListElems {
+				if loopSt.flowListDynamic[k] {
+					st.flowListDynamic[k] = true
+					st.flowConsumed[k] = false
+				}
+			}
 		case *ast.ForRangeStmt:
 			loopSt := st.clone()
 			loopSt.depth = st.depth + 1
 			loopSt.loopStmts = append(loopSt.loopStmts, s)
 			loopSt.remStmts = append(loopSt.remStmts, stmts[i+1:]...)
+			startZero := s.Start == nil
+			if il, ok := s.Start.(*ast.IntLit); ok && il.Value == 0 {
+				startZero = true
+			}
+			rl := rangeLoopInfo{varName: s.VarName, bound: -1}
+			if startZero && s.End != nil {
+				if il, ok := s.End.(*ast.IntLit); ok {
+					rl.bound = int(il.Value)
+				} else if call, ok := s.End.(*ast.CallExpr); ok {
+					if cid, ok := call.Callee.(*ast.IdentExpr); ok && cid.Name == "len" && len(call.Args) == 1 {
+						if aid, ok := call.Args[0].(*ast.IdentExpr); ok {
+							rl.lenOf = aid.Name
+						}
+					}
+				}
+			}
+			loopSt.rangeLoops = append(loopSt.rangeLoops, rl)
 			c.checkBlockBorrows(cf, s.Body, loopSt, mutParams, retProv)
+			for k := range st.flowListElems {
+				if loopSt.flowListDynamic[k] {
+					st.flowListDynamic[k] = true
+					st.flowListPushBound[k] = loopSt.flowListPushBound[k]
+					st.flowConsumed[k] = false
+				} else if loopSt.flowConsumed[k] && !st.flowConsumed[k] {
+					// Full-range consumption loop settled all elements of k.
+					st.flowListElems[k] = append([]bool(nil), loopSt.flowListElems[k]...)
+					st.flowListDynamic[k] = false
+					st.flowConsumed[k] = true
+				}
+			}
 		case *ast.ForEachStmt:
 			loopSt := st.clone()
 			loopSt.depth = st.depth + 1
 			loopSt.loopStmts = append(loopSt.loopStmts, s)
 			loopSt.remStmts = append(loopSt.remStmts, stmts[i+1:]...)
+			forInFlowList := ""
+			if itId, ok := s.Iterable.(*ast.IdentExpr); ok {
+				if itT := c.exprTypeInFunc(cf, s.Iterable); itT != nil {
+					if le := itT.BaseListElem(); le != nil && le.Kind == KindFlow {
+						forInFlowList = itId.Name
+						loopSt.flowConsumed[s.ValueName] = false
+						loopSt.flowDeclPos[s.ValueName] = s.Pos
+					}
+				}
+			}
 			c.checkBlockBorrows(cf, s.Body, loopSt, mutParams, retProv)
+			if forInFlowList != "" {
+				if loopSt.flowConsumed[s.ValueName] {
+					consumeFlowListAll(forInFlowList, s.Pos)
+				} else {
+					c.errorDiag("E_FLOW_UNHANDLED", s.Pos, fmt.Sprintf("upflow `%s` from `%s` must be settled inside for-in loop", s.ValueName, forInFlowList), "call `down`, `.wait()`, or `.detach()` on each element", token.Pos{}, "")
+				}
+			}
+			for k := range st.flowListElems {
+				if loopSt.flowListDynamic[k] {
+					st.flowListDynamic[k] = true
+					st.flowConsumed[k] = false
+				}
+			}
 		}
 	}
 

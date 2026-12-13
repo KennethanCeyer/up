@@ -563,6 +563,10 @@ func (c *Checker) checkSysCtorCall(call *ast.CallExpr, clsName string, argTypes 
 		c.errorf(call.Pos, "built-in class %s cannot be constructed directly; use its static factory methods", clsName)
 		return TypeInvalid, true
 	}
+	if clsName == "Error" && len(argTypes) == 1 && IsAssignable(TypeString, argTypes[0]) {
+		c.setCallTarget(call, &CallTarget{Kind: CallSysCtor, SysClass: sc})
+		return ClassOf(clsName), true
+	}
 	c.verifySysArgs(call.Pos, clsName, sc.CtorParams, argTypes)
 	c.setCallTarget(call, &CallTarget{Kind: CallSysCtor, SysClass: sc})
 	return ClassOf(clsName), true

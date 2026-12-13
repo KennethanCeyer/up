@@ -1360,7 +1360,7 @@ fail:
   %m = load ptr, ptr %mp
   %null = icmp eq ptr %m, null
   %msg = select i1 %null, ptr @.rt_err_task_dbl, ptr %m
-  call void @up_flow_fail_throw(ptr %msg, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr %msg, i32 %line, i32 %col)
   unreachable
 ok:
   ret void

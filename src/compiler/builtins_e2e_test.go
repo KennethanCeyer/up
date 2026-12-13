@@ -368,3 +368,107 @@ func main() {
 `
 	runAndExpect(t, src, "GO_PARITY_OK\n")
 }
+
+func TestGoCondMoveDownAllExcMapRehashAndUnwrapOr(t *testing.T) {
+	src := `
+class Item {
+	id: int
+	tag: str
+	child: Item?
+	func init(id: int, tag: str) {
+		this.id = id
+		this.tag = tag
+		this.child = nil
+	}
+}
+
+func failWorker(i: int, shouldFail: bool) -> str {
+	if shouldFail {
+		throw Error("boom_" + str(i))
+	}
+	return "ok_" + str(i)
+}
+
+func main() {
+	base = memLive()
+
+	# 1. Conditional store into Map must NOT prematurely move outer variable item
+	{
+		table = Map<int, Item>()
+		item = Item(7, "stay_alive")
+		enabled = true
+		if enabled {
+			table[1] = item
+		}
+		assert table.delete(1)
+		assert isAlive(item)
+		assertEq(item.id, 7)
+	}
+	assert memLive() == base
+
+	# 2. Functional down_all() propagates worker exceptions to caller catch (including nested try)
+	caught = 0
+	for i in range(500) {
+		try {
+			try {
+				f1 = up failWorker(i, true)
+				f2 = up failWorker(i, false)
+				a, b = down_all(f1, f2)
+				assert len(a) + len(b) >= 0
+			} catch inner {
+				assert inner.message().contains("boom_")
+				throw inner
+			}
+		} catch outer {
+			assert outer.message().contains("boom_")
+			caught += 1
+		}
+	}
+	assertEq(caught, 500)
+	assert memLive() == base
+
+	# 3. Map tombstone compaction keeps capacity <= 16 across 100k distinct insert/delete
+	{
+		m = Map<int, int>()
+		for i in range(100000) {
+			m[i] = i + 1
+			assert m.delete(i)
+		}
+		assertEq(len(m), 0)
+		assert mapCap(m) <= 16
+	}
+	assert memLive() == base
+
+	# 4. take().unwrapOr(fallback) preserves unique=1 on success path and protects fallback on nil path
+	{
+		parents = Map<str, Item>()
+		queue = Map<str, Item>()
+		fallback = Item(999, "fb")
+		for i in range(2000) {
+			{
+				p = Item(i, "p_" + str(i))
+				c = Item(i + 10000, "c_" + str(i))
+				p.child = c
+				parents["old"] = p
+			}
+			queue["job"] = take(parents["old"].child).unwrapOr(fallback)
+			assert parents.delete("old")
+			assert isAlive(queue["job"])
+			assertEq(queue["job"].id, i + 10000)
+			assert queue.delete("job")
+		}
+		assert memLive() == base + 3
+
+		empty: Item? = nil
+		queue["fb"] = empty.unwrapOr(fallback)
+		assert queue.delete("fb")
+		assert isAlive(fallback)
+		assertEq(fallback.id, 999)
+	}
+	assert memLive() == base
+
+	print("GO_ALL_7_OK")
+}
+`
+	runAndExpect(t, src, "GO_ALL_7_OK\n")
+}

@@ -71,7 +71,7 @@ All integer bit methods lower directly to LLVM intrinsics (`@llvm.ctpop`, `@llvm
 ## 7. Map (`Map<K, V>`) Methods
 
 - **Inspection:** `len()`, `cap()`, `isEmpty()`, `has(k)`, `get(k)`, `getOr(k, default)`
-- **Mutation:** `set(k, v)`, `delete(k) -> bool`, `take(k) -> V`, `clear()` (also callable via `clear(m)`, `cap(m)`, `mapCap(m)`)
+- **Mutation:** `set(k, v)`, `delete(k) -> bool`, `take(k) -> V?` (for handle/`str` values; primitive scalar maps return `V`, yielding `0` when absent), `clear()` (also callable via `clear(m)`, `cap(m)`, `mapCap(m)`)
 - **Extraction & Copying:** `keys() -> list<K>`, `values() -> list<V>`, `clone() -> Map<K, V>`
 
 ## 8. Optional (`T?`) and `Error` Helpers

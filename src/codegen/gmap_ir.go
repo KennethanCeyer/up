@@ -258,7 +258,12 @@ cont:
   %grow = icmp uge i64 %lhs, %rhs
   br i1 %grow, label %do_rehash, label %ready
 do_rehash:
-  %ncap = shl i64 %cap0, 1
+  %rh_lp = getelementptr %UpGMap, ptr %m, i32 0, i32 2
+  %rh_len = load i64, ptr %rh_lp
+  %rh_len2 = shl i64 %rh_len, 1
+  %rh_keep = icmp ult i64 %rh_len2, %cap0
+  %rh_dbl = shl i64 %cap0, 1
+  %ncap = select i1 %rh_keep, i64 %cap0, i64 %rh_dbl
   call void @up_gmap_rehash(ptr %m, i64 %ncap)
   br label %ready
 ready:

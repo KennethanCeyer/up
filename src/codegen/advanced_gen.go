@@ -114,9 +114,11 @@ func (g *LLVMGenerator) emitFlowAgg(call *ast.CallExpr, target *types.CallTarget
 		for _, fp := range fps {
 			g.emit("call void @up_task_join_base(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
 		}
+		for _, fp := range fps {
+			g.emit("call void @up_flow_assert_ok(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
+		}
 		vals := make([]string, len(call.Args))
 		for i, fp := range fps {
-			g.emit("call void @up_flow_assert_ok(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
 			if resElems[i] != nil && resElems[i].Kind != types.KindNil {
 				vals[i] = g.emitTaskLoadResult(fp, resElems[i])
 			}
@@ -160,16 +162,24 @@ func (g *LLVMGenerator) emitFlowAgg(call *ast.CallExpr, target *types.CallTarget
 			g.emit("%s = call i64 @up_fgroup_wait_any(i64 %s)", res, fg)
 			return res
 		}
+		fps := make([]string, len(objType.Params))
 		resElems := make([]*types.Type, len(objType.Params))
 		vals := make([]string, len(objType.Params))
 		for i, pt := range objType.Params {
 			fp := g.nextTmp()
 			g.emit("%s = extractvalue %s %s, %d", fp, tupTy, objVal, i)
-			g.emit("call void @up_task_join_base(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
-			g.emit("call void @up_flow_assert_ok(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
+			fps[i] = fp
 			resElems[i] = pt.Elem
-			if target.BuiltinName == "tuple_down_all" && pt.Elem != nil && pt.Elem.Kind != types.KindNil {
-				vals[i] = g.emitTaskLoadResult(fp, pt.Elem)
+			g.emit("call void @up_task_join_base(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
+		}
+		for _, fp := range fps {
+			g.emit("call void @up_flow_assert_ok(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
+		}
+		if target.BuiltinName == "tuple_down_all" {
+			for i, pt := range objType.Params {
+				if pt.Elem != nil && pt.Elem.Kind != types.KindNil {
+					vals[i] = g.emitTaskLoadResult(fps[i], pt.Elem)
+				}
 			}
 		}
 		if target.BuiltinName == "tuple_wait_all" {

@@ -322,3 +322,93 @@ test "concurrency: dynamic string args, string .wait() discard, and 2k partial-f
     assert memLive() == baseH
     assert memStrLive() == baseS
 }
+
+test "frozen map reads (int and str keys) and take().unwrapOr(fallback) zero-residual retention" {
+    baseH = memLive()
+    baseS = memStrLive()
+    # 1. Frozen<Map<int, int>> all read operations
+    {
+        m = Map<int, int>()
+        m[2] = 73
+        m[5] = 99
+        fixed = freeze(m)
+        assert fixed[2] == 73
+        assert fixed[5] == 99
+        assert len(fixed) == 2
+        assert fixed.len() == 2
+        assert fixed.has(2)
+        assert !fixed.has(99)
+        assert fixed.get(2) == 73
+        assert fixed.getOr(99, 42) == 42
+        assert !fixed.isEmpty()
+        assert fixed.cap() >= 2
+        assert cap(fixed) >= 2
+        ks = fixed.keys()
+        vs = fixed.values()
+        assert len(ks) == 2
+        assert len(vs) == 2
+        sumK = 0
+        for k in fixed {
+            sumK += k
+        }
+        assert sumK == 7
+    }
+    # 2. Frozen<Map<str, str>> all read operations
+    {
+        ms = Map<str, str>()
+        ms["alpha"] = "hello"
+        ms["beta"] = "world"
+        fs = freeze(ms)
+        assert fs["alpha"] == "hello"
+        assert fs["beta"] == "world"
+        assert len(fs) == 2
+        assert fs.len() == 2
+        assert fs.has("alpha")
+        assert !fs.has("gamma")
+        assert fs.get("beta") == "world"
+        assert fs.getOr("gamma", "def") == "def"
+        assert !fs.isEmpty()
+        assert len(fs.keys()) == 2
+        assert len(fs.values()) == 2
+        cnt = 0
+        for k in fs {
+            assert fs.has(k)
+            cnt += 1
+        }
+        assert cnt == 2
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+
+    # 3. take().unwrapOr(existingFallback) keeps 0 residual on success path and keeps fallback alive on nil path
+    {
+        parents = Map<str, RetNode>()
+        queue = Map<str, RetNode>()
+        fallback = RetNode(999, "fallback")
+        for i in range(5000) {
+            {
+                p = RetNode(i, "p_" + str(i))
+                c = RetNode(i + 10000, "c_" + str(i))
+                p.peer = c
+                parents["old"] = p
+            }
+            queue["job"] = take(parents["old"].peer).unwrapOr(fallback)
+            assert parents.delete("old")
+            assert isAlive(queue["job"])
+            assert queue["job"].id == i + 10000
+            assert queue.delete("job")
+        }
+        # Only parents, queue, and fallback remain live (3 handles, 0 dynamic strings)
+        assert memLive() == baseH + 3
+        assert memStrLive() == baseS
+
+        # Nil fallback path must mark fallback shared so deleting queue keeps fallback alive
+        empty: RetNode? = nil
+        queue["fb"] = empty.unwrapOr(fallback)
+        assert queue.delete("fb")
+        assert isAlive(fallback)
+        assert fallback.id == 999
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}

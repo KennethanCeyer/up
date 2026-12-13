@@ -33,6 +33,13 @@ class BorrowChecker {
     spanRoots: Map<str, list<str>>
     spanRootDepth: Map<str, int>
     flowState: Map<str, int>
+    flowListElems: Map<str, list<int>>
+    flowListDynamic: Map<str, int>
+    flowListPushBound: Map<str, int>
+    rangeLoopVars: list<str>
+    rangeLoopBounds: list<int>
+    rangeLoopLenOf: list<str>
+    branchDepth: int
     aliasGroup: Map<str, int>
     aliasSets: Map<str, list<int>>
     fieldAliasGrp: Map<str, int>
@@ -72,6 +79,13 @@ class BorrowChecker {
         this.spanRoots = Map<str, list<str>>()
         this.spanRootDepth = Map<str, int>()
         this.flowState = Map<str, int>()
+        this.flowListElems = Map<str, list<int>>()
+        this.flowListDynamic = Map<str, int>()
+        this.flowListPushBound = Map<str, int>()
+        this.rangeLoopVars = list<str>()
+        this.rangeLoopBounds = list<int>()
+        this.rangeLoopLenOf = list<str>()
+        this.branchDepth = 0
         this.aliasGroup = Map<str, int>()
         this.aliasSets = Map<str, list<int>>()
         this.fieldAliasGrp = Map<str, int>()
@@ -238,6 +252,9 @@ class BorrowChecker {
             if this.spanRoots.has(top) { this.spanRoots.delete(top) }
             this.spanRootDepth[top] = -1
             this.flowState[top] = 1
+            if this.flowListElems.has(top) { this.flowListElems.delete(top) }
+            if this.flowListDynamic.has(top) { this.flowListDynamic.delete(top) }
+            if this.flowListPushBound.has(top) { this.flowListPushBound.delete(top) }
             this.aliasGroup[top] = -1
             if this.aliasSets.has(top) { this.aliasSets.delete(top) }
         }
@@ -252,6 +269,131 @@ class BorrowChecker {
             this.outNodes.pop()
         }
         this.curDepth -= 1
+    }
+
+    func initFlowList(vname: str, count: int) {
+        els = list<int>()
+        for i in range(count) { els.push(0) }
+        this.flowListElems[vname] = els
+        this.flowListDynamic[vname] = 0
+        this.flowListPushBound[vname] = -1
+        if count == 0 {
+            this.flowState[vname] = 1
+        } else {
+            this.flowState[vname] = 0
+        }
+    }
+
+    func recomputeFlowListState(vname: str) {
+        if this.flowListDynamic.has(vname) && this.flowListDynamic[vname] == 1 {
+            this.flowState[vname] = 0
+            return
+        }
+        if !this.flowListElems.has(vname) {
+            return
+        }
+        els = this.flowListElems[vname]
+        allDone = true
+        for i in range(len(els)) {
+            if els[i] == 0 { allDone = false; break }
+        }
+        if allDone { this.flowState[vname] = 1 } else { this.flowState[vname] = 0 }
+    }
+
+    func pushFlowList(vname: str) {
+        if len(this.loopBodies) > 0 || this.branchDepth > 0 {
+            this.flowListDynamic[vname] = 1
+            if len(this.rangeLoopBounds) > 0 && len(this.loopBodies) == 1 && this.branchDepth == 0 {
+                rb = this.rangeLoopBounds[len(this.rangeLoopBounds) - 1]
+                if rb > 0 && (!this.flowListPushBound.has(vname) || this.flowListPushBound[vname] < 0) {
+                    this.flowListPushBound[vname] = rb
+                } else {
+                    this.flowListPushBound[vname] = -1
+                }
+            } else {
+                this.flowListPushBound[vname] = -1
+            }
+            if !this.flowListElems.has(vname) {
+                this.flowListElems[vname] = list<int>()
+            }
+            this.flowState[vname] = 0
+            return
+        }
+        if !this.flowListElems.has(vname) {
+            this.flowListElems[vname] = list<int>()
+            this.flowListDynamic[vname] = 0
+            this.flowListPushBound[vname] = -1
+        }
+        this.flowListElems[vname].push(0)
+        this.flowState[vname] = 0
+    }
+
+    func consumeFlowListAll(vname: str, line: int) {
+        hasAny = false
+        anyConsumed = false
+        if this.flowListElems.has(vname) {
+            els = this.flowListElems[vname]
+            if len(els) > 0 { hasAny = true }
+            for i in range(len(els)) {
+                if els[i] == 1 { anyConsumed = true }
+                els[i] = 1
+            }
+        }
+        isDyn = this.flowListDynamic.has(vname) && this.flowListDynamic[vname] == 1
+        if anyConsumed || (this.flowState.has(vname) && this.flowState[vname] == 1 && (hasAny || isDyn)) {
+            this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(line) + ": upflow list '" + vname + "' has elements that were already consumed")
+        }
+        this.flowListDynamic[vname] = 0
+        this.flowState[vname] = 1
+    }
+
+    func consumeFlowListIndex(vname: str, idxNodeId: int, line: int) {
+        if idxNodeId < 0 { return }
+        idxN = this.p.nodes[idxNodeId]
+        if idxN.kind == NodeKind.IntLit {
+            k = idxN.s1.toInt()
+            if !this.flowListElems.has(vname) {
+                this.flowListElems[vname] = list<int>()
+            }
+            els = this.flowListElems[vname]
+            isDyn = this.flowListDynamic.has(vname) && this.flowListDynamic[vname] == 1
+            if k >= 0 && k < len(els) {
+                if els[k] == 1 {
+                    this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(line) + ": upflow '" + vname + "[" + str(k) + "]' was already consumed")
+                } else {
+                    els[k] = 1
+                    this.recomputeFlowListState(vname)
+                }
+            } else if isDyn && k >= 0 {
+                while len(els) <= k { els.push(0) }
+                els[k] = 1
+                this.flowState[vname] = 0
+            } else if this.flowState.has(vname) && this.flowState[vname] == 1 {
+                this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(line) + ": upflow '" + vname + "[" + str(k) + "]' was already consumed")
+            }
+            return
+        }
+        if idxN.kind == NodeKind.Ident {
+            # Check if idxN.s1 matches an active full-range loop covering all elements of vname
+            isDyn = this.flowListDynamic.has(vname) && this.flowListDynamic[vname] == 1
+            elLen = 0
+            if this.flowListElems.has(vname) { elLen = len(this.flowListElems[vname]) }
+            pb = -1
+            if this.flowListPushBound.has(vname) { pb = this.flowListPushBound[vname] }
+            li = len(this.rangeLoopVars) - 1
+            while li >= 0 {
+                if this.rangeLoopVars[li] == idxN.s1 {
+                    rb = this.rangeLoopBounds[li]
+                    rlen = this.rangeLoopLenOf[li]
+                    if rlen == vname || (!isDyn && elLen > 0 && rb == elLen) || (isDyn && pb > 0 && rb == pb) {
+                        this.consumeFlowListAll(vname, line)
+                        return
+                    }
+                    break
+                }
+                li -= 1
+            }
+        }
     }
 
     func setSingleAlias(name: str, gid: int) {
@@ -1447,7 +1589,7 @@ class BorrowChecker {
             } else if an.kind == NodeKind.Index {
                 cn = this.p.nodes[an.a]
                 if cn.kind == NodeKind.Ident && this.isVarActive(cn.s1) {
-                    this.flowState[cn.s1] = 1
+                    this.consumeFlowListIndex(cn.s1, an.b, n.line)
                 }
             }
             return this.inferExprTy(id)
@@ -1463,6 +1605,11 @@ class BorrowChecker {
                             this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed")
                         }
                         this.flowState[kn.s1] = 1
+                    } else if kn.kind == NodeKind.Index {
+                        cn2 = this.p.nodes[kn.a]
+                        if cn2.kind == NodeKind.Ident && this.isVarActive(cn2.s1) {
+                            this.consumeFlowListIndex(cn2.s1, kn.b, n.line)
+                        }
                     }
                 }
                 return "tuple"
@@ -1532,6 +1679,11 @@ class BorrowChecker {
                             this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed")
                         }
                         this.flowState[kn.s1] = 1
+                    } else if kn.kind == NodeKind.Index {
+                        cn2 = this.p.nodes[kn.a]
+                        if cn2.kind == NodeKind.Ident && this.isVarActive(cn2.s1) {
+                            this.consumeFlowListIndex(cn2.s1, kn.b, n.line)
+                        }
                     }
                 }
                 return "tuple"
@@ -1557,7 +1709,7 @@ class BorrowChecker {
                         this.flowState[kn.s1] = 1
                     }
                     if rn.kind == NodeKind.Ident && this.isVarActive(rn.s1) {
-                        this.flowState[rn.s1] = 0
+                        this.pushFlowList(rn.s1)
                     }
                 }
             }
@@ -1593,6 +1745,13 @@ class BorrowChecker {
                         this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + rn.s1 + "' was already consumed")
                     }
                     this.flowState[rn.s1] = 1
+                } else if recvT.startsWith("list<upflow<") && (m == "down_all" || m == "wait_all" || m == "wait_any") {
+                    this.consumeFlowListAll(rn.s1, n.line)
+                }
+            } else if rn.kind == NodeKind.Index && recvT.startsWith("upflow<") && (m == "down" || m == "wait" || m == "detach") {
+                cn3 = this.p.nodes[rn.a]
+                if cn3.kind == NodeKind.Ident && this.isVarActive(cn3.s1) {
+                    this.consumeFlowListIndex(cn3.s1, rn.b, n.line)
                 }
             }
             return this.inferExprTy(id)
@@ -1661,9 +1820,9 @@ class BorrowChecker {
             } else if vty.startsWith("list<upflow<") {
                 rhsList = this.p.nodes[n.a]
                 if rhsList.kind == NodeKind.ListLit && len(rhsList.kids) > 0 {
-                    this.flowState[vname] = 0
+                    this.initFlowList(vname, len(rhsList.kids))
                 } else {
-                    this.flowState[vname] = 1
+                    this.initFlowList(vname, 0)
                 }
             }
             # Span borrow escape & multi-root provenance tracking
@@ -1858,6 +2017,8 @@ class BorrowChecker {
             }
             preVars = list<str>()
             preFlow = list<int>()
+            preFlowList = Map<str, list<int>>()
+            preFlowDyn = Map<str, int>()
             preGrp = list<int>()
             preMulti = Map<str, list<int>>()
             for ai in range(nTrk) {
@@ -1867,6 +2028,12 @@ class BorrowChecker {
                 fs0 = -1
                 if this.flowState.has(av) { fs0 = this.flowState[av] }
                 preFlow.push(fs0)
+                if this.flowListElems.has(av) {
+                    preFlowList[av] = this.cloneIntList(this.flowListElems[av])
+                }
+                if this.flowListDynamic.has(av) {
+                    preFlowDyn[av] = this.flowListDynamic[av]
+                }
                 pg0 = -1
                 if this.aliasGroup.has(av) { pg0 = this.aliasGroup[av] }
                 preGrp.push(pg0)
@@ -1875,9 +2042,12 @@ class BorrowChecker {
                 }
             }
 
+            this.branchDepth += 1
             this.checkBlockStmts(n.b)
             thenExits = this.blockAlwaysExits(n.b)
             thenFlow = list<int>()
+            thenFlowList = Map<str, list<int>>()
+            thenFlowDyn = Map<str, int>()
             thenGrp = list<int>()
             thenMulti = Map<str, list<int>>()
             for pi in range(len(preVars)) {
@@ -1885,6 +2055,12 @@ class BorrowChecker {
                 tf = -1
                 if this.flowState.has(pv) { tf = this.flowState[pv] }
                 thenFlow.push(tf)
+                if this.flowListElems.has(pv) {
+                    thenFlowList[pv] = this.cloneIntList(this.flowListElems[pv])
+                }
+                if this.flowListDynamic.has(pv) {
+                    thenFlowDyn[pv] = this.flowListDynamic[pv]
+                }
                 tg = -1
                 if this.aliasGroup.has(pv) { tg = this.aliasGroup[pv] }
                 thenGrp.push(tg)
@@ -1898,6 +2074,16 @@ class BorrowChecker {
             for pi in range(len(preVars)) {
                 pv = preVars[pi]
                 if preFlow[pi] >= 0 { this.flowState[pv] = preFlow[pi] }
+                if preFlowList.has(pv) {
+                    this.flowListElems[pv] = this.cloneIntList(preFlowList[pv])
+                } else if this.flowListElems.has(pv) {
+                    this.flowListElems.delete(pv)
+                }
+                if preFlowDyn.has(pv) {
+                    this.flowListDynamic[pv] = preFlowDyn[pv]
+                } else if this.flowListDynamic.has(pv) {
+                    this.flowListDynamic.delete(pv)
+                }
                 this.aliasGroup[pv] = preGrp[pi]
                 if preMulti.has(pv) {
                     this.aliasSets[pv] = this.cloneIntList(preMulti[pv])
@@ -1911,7 +2097,10 @@ class BorrowChecker {
                 this.checkBlockStmts(n.c)
                 elseExits = this.blockAlwaysExits(n.c)
             }
+            this.branchDepth -= 1
             elseFlow = list<int>()
+            elseFlowList = Map<str, list<int>>()
+            elseFlowDyn = Map<str, int>()
             elseGrp = list<int>()
             elseMulti = Map<str, list<int>>()
             for pi in range(len(preVars)) {
@@ -1919,6 +2108,12 @@ class BorrowChecker {
                 ef = -1
                 if this.flowState.has(pv) { ef = this.flowState[pv] }
                 elseFlow.push(ef)
+                if this.flowListElems.has(pv) {
+                    elseFlowList[pv] = this.cloneIntList(this.flowListElems[pv])
+                }
+                if this.flowListDynamic.has(pv) {
+                    elseFlowDyn[pv] = this.flowListDynamic[pv]
+                }
                 eg = -1
                 if this.aliasGroup.has(pv) { eg = this.aliasGroup[pv] }
                 elseGrp.push(eg)
@@ -1994,7 +2189,47 @@ class BorrowChecker {
                     }
                 }
 
-                if preFlow[pi] == 0 {
+                if preFlowList.has(pv) {
+                    pEls = preFlowList[pv]
+                    if thenExits && !elseExits {
+                        if elseFlowList.has(pv) { this.flowListElems[pv] = this.cloneIntList(elseFlowList[pv]) }
+                        if elseFlowDyn.has(pv) { this.flowListDynamic[pv] = elseFlowDyn[pv] }
+                        this.recomputeFlowListState(pv)
+                    } else if elseExits && !thenExits {
+                        if thenFlowList.has(pv) { this.flowListElems[pv] = this.cloneIntList(thenFlowList[pv]) }
+                        if thenFlowDyn.has(pv) { this.flowListDynamic[pv] = thenFlowDyn[pv] }
+                        this.recomputeFlowListState(pv)
+                    } else {
+                        mEls = this.cloneIntList(pEls)
+                        tEls = pEls
+                        if thenFlowList.has(pv) { tEls = thenFlowList[pv] }
+                        eEls = pEls
+                        if elseFlowList.has(pv) { eEls = elseFlowList[pv] }
+                        for ei in range(len(pEls)) {
+                            if pEls[ei] == 0 {
+                                tv = 0
+                                if ei < len(tEls) { tv = tEls[ei] }
+                                ev = 0
+                                if ei < len(eEls) { ev = eEls[ei] }
+                                if tv == 1 && ev == 1 {
+                                    mEls[ei] = 1
+                                } else if tv == 0 && ev == 0 {
+                                    mEls[ei] = 0
+                                } else {
+                                    this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "[" + str(ei) + "]' must be settled on all branches of if/else")
+                                    mEls[ei] = 1
+                                }
+                            }
+                        }
+                        this.flowListElems[pv] = mEls
+                        tdyn = 0
+                        if thenFlowDyn.has(pv) { tdyn = thenFlowDyn[pv] }
+                        edyn = 0
+                        if elseFlowDyn.has(pv) { edyn = elseFlowDyn[pv] }
+                        if tdyn == 1 || edyn == 1 { this.flowListDynamic[pv] = 1 } else { this.flowListDynamic[pv] = 0 }
+                        this.recomputeFlowListState(pv)
+                    }
+                } else if preFlow[pi] == 0 {
                     if thenExits && !elseExits {
                         this.flowState[pv] = elseFlow[pi]
                     } else if elseExits && !thenExits {
@@ -2045,12 +2280,37 @@ class BorrowChecker {
             if n.a >= 0 { this.checkExpr(n.a, false) }
             if n.b >= 0 { this.checkExpr(n.b, false) }
             if n.s2 != "" { this.bindVar(n.s2, "int") }
+            forInFlowList = ""
+            pushedRange = false
             if n.i1 == 0 {
                 this.bindVar(n.s1, "int")
+                startZero = n.a < 0 || (this.p.nodes[n.a].kind == NodeKind.IntLit && this.p.nodes[n.a].s1 == "0")
+                rb = -1
+                rlen = ""
+                if startZero && n.b >= 0 {
+                    bn = this.p.nodes[n.b]
+                    if bn.kind == NodeKind.IntLit {
+                        rb = bn.s1.toInt()
+                    } else if bn.kind == NodeKind.Call && upCanonBuiltin(bn.s1) == "len" && len(bn.kids) == 1 {
+                        lnArg = this.p.nodes[bn.kids[0]]
+                        if lnArg.kind == NodeKind.Ident { rlen = lnArg.s1 }
+                    }
+                }
+                this.rangeLoopVars.push(n.s1)
+                this.rangeLoopBounds.push(rb)
+                this.rangeLoopLenOf.push(rlen)
+                pushedRange = true
             } else {
                 itT = this.tc.stripFrozen(this.inferExprTy(n.a))
                 if itT == "str" { this.bindVar(n.s1, "str") }
-                else { this.bindVar(n.s1, this.tc.arrayElemType(itT)) }
+                else {
+                    etF = this.tc.arrayElemType(itT)
+                    this.bindVar(n.s1, etF)
+                    if itT.startsWith("list<upflow<") && n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident {
+                        forInFlowList = this.p.nodes[n.a].s1
+                        this.flowState[n.s1] = 0
+                    }
+                }
             }
             this.loopConds.push(n.a)
             this.loopBodies.push(n.c)
@@ -2065,6 +2325,9 @@ class BorrowChecker {
                 }
             }
             this.checkBlockStmts(n.c)
+            if forInFlowList != "" && this.flowState.has(n.s1) && this.flowState[n.s1] == 1 {
+                this.consumeFlowListAll(forInFlowList, n.line)
+            }
             # Merge with 0-iteration path: an outer upflow consumed only inside a loop may remain unsettled
             for pi in range(len(preFlowVars)) {
                 pv = preFlowVars[pi]
@@ -2077,6 +2340,11 @@ class BorrowChecker {
             this.loopConds.pop()
             this.loopBodies.pop()
             this.loopDepths.pop()
+            if pushedRange {
+                this.rangeLoopVars.pop()
+                this.rangeLoopBounds.pop()
+                this.rangeLoopLenOf.pop()
+            }
             this.popScope(n.line)
             return
         }
@@ -2384,6 +2652,13 @@ class BorrowChecker {
         this.spanRoots = Map<str, list<str>>()
         this.spanRootDepth = Map<str, int>()
         this.flowState = Map<str, int>()
+        this.flowListElems = Map<str, list<int>>()
+        this.flowListDynamic = Map<str, int>()
+        this.flowListPushBound = Map<str, int>()
+        this.rangeLoopVars = list<str>()
+        this.rangeLoopBounds = list<int>()
+        this.rangeLoopLenOf = list<str>()
+        this.branchDepth = 0
         this.aliasGroup = Map<str, int>()
         this.aliasSets = Map<str, list<int>>()
         this.fieldAliasGrp = Map<str, int>()
