@@ -120,6 +120,85 @@ Every managed heap object is referenced through a 64-bit generational handle. Th
 
 On dereference, the runtime verifies that the slot index is in bounds, that the generation matches, and that the dynamic type matches (or is a subtype of) the expected type. Even after aggressive slot reuse (ABA scenarios), a stale handle fails the generation check and stops execution with a file, line, column, and stacktrace.
 
+## Zero-Copy Borrowing (`Span<T>` and `StrSpan`)
+
+For hot loops and parsers where allocating substrings or sublists is too expensive, `readN(offset, n)` returns a lightweight borrowed view (`StrSpan` for `str`, `Span<T>` for `list<T>` and `array[T|N]`). A view is represented as two machine words `{ ptr, len }` with zero heap allocation and zero runtime reference tracking.
+
+Instead of requiring lifetime annotations (`'a`), the compiler tracks each view's source owner statically:
+
+```up
+func parseRequest(line: str) -> str {
+    # Zero-copy borrowed views: no heap allocation
+    method = line.readN(0, 4)
+    target = line.readN(4, 12)
+    if method.startsWith("GET ") {
+        # Convert to an owned `str` when returning out of the function
+        return target.toStr()
+    }
+    return ""
+}
+
+func sliceOwned(xs: list<int>) -> list<int> {
+    # Borrow inside the function, then copy explicitly with .toList() to return
+    view = xs.readN(1, 3)
+    return view.toList()
+}
+```
+
+Two compile-time rules keep every view valid without runtime overhead:
+
+1. **No escaping the owner (`E_BORROW_ESCAPE`)**: a view derived from a local variable cannot be returned from a function, stored in a class field, pushed into a `list`/`Map`, or assigned to an outer variable whose scope outlives the owner. Use `.toStr()` on `StrSpan` or `.toList()` on `Span<T>` whenever an owned copy is needed.
+2. **No mutating the owner while a view is still read (`E_BORROW_MUT`)**: while a view (or chained sub-view) has remaining reads ahead in the block or loop, mutating its owner (`push`, `pop`, element assignment, reassignment, or `drop`) is rejected at compile time. Once the view's last read has passed, mutating the owner is immediately allowed again:
+
+```up
+xs = [10, 20, 30, 40]
+sp = xs.readN(1, 2)
+total = sp[0] + sp[1]   # last use of `sp`
+xs.push(50)             # valid: `sp` is no longer live
+```
+
+```up
+xs = [10, 20, 30, 40]
+sp = xs.readN(1, 2)
+xs.push(50)             # compile error [E_BORROW_MUT]: `sp` is still used on the next line
+print(sp[0])
+```
+
+## Coming from Python or Go
+
+`up` is designed so Python and Go developers can write idiomatic code immediately without learning lifetime annotations, smart pointer wrappers (`Rc`, `Arc`, `RefCell`), or manual `malloc`/`free`.
+
+Most everyday code works the same way as Python and Go:
+
+- Ordinary local variables, class instances, lists, maps, and return values need no annotations; the compiler automatically promotes returned or stored values into the destination scope.
+- `out expr` / `out { ... }` mirrors Go's `defer` (LIFO on block exit, early `return`, `break`, and `continue`).
+- `with expr as r { ... }` mirrors Python's `with` and checks at compile time that `r` defines `close()` (`E_WITH_NO_CLOSE`).
+- `up call(...)` / `down flow` mirrors Go's goroutines with structured joining.
+
+Because `up` intentionally omits both GC and reference counting, there are five clear boundaries where the compiler guides you with an error code and hint:
+
+| Pattern in Python / Go | Behavior in `up` | Recommended Pattern |
+|---|---|---|
+| Returning a slice of a local list (`xs[1:3]`) | `readN` returns a borrowed `Span<T>`; returning it directly fails with `E_BORROW_ESCAPE` | Call `.toList()` or `.toStr()` when returning or storing, and use `readN` for zero-copy local reads |
+| Appending to a slice while holding a sub-slice view | Rejected with `E_BORROW_MUT` if the view is read after `push`/`pop` | Finish reading the view before mutating, or copy with `.toList()` |
+| Passing a mutable object to a goroutine (`go fn(obj)`) | Rejected with `E_NOT_SENDABLE` because heap slots are thread-local | Pass scalar/`str` values to `up`, or transfer data over a `Pipe` |
+| Launching a fire-and-forget goroutine | Rejected with `E_FLOW_UNHANDLED` | Settle every `upflow` with `down` or `down_all()` |
+| Keeping a long-lived server loop with shared secondary indices | Storing one object in two long-lived maps pins it until the enclosing scope exits | Use `Weak<T>` for secondary indices/observers and wrap per-request work in `{ ... }` blocks |
+
+## Compile-Time Ownership, Borrow, and Lifetime Rules
+
+`up` enforces view lifetimes, thread safety, linear flow consumption, and alias safety statically during compilation so zero-copy operations stay free of runtime overhead:
+
+| Relationship | Ownership & Reclamation Model | Compile-Time Enforcement |
+|---|---|---|
+| Local temporary objects | Enclosing lexical scope | Scope elision only when proven non-allocating; unified builtin allocation effects |
+| Sole-owned trees | Unique ownership (`unique = 1`) + last-use move | `unique = 1` is preserved only when fresh provenance or safe last-use move is proven statically; literals, `listFill`, constructors, and non-fresh returns mark shared automatically |
+| Cyclic graphs (DOM, AST, parent-child) | Detached micro-region | Internal edge updates keep the region alive; external root replacement or deletion destroys the entire micro-region |
+| Parent back-pointers & secondary indices | Primary owner + `Weak<T>` | Read-only `.lock()` keeps `unique = 1`; `.lock()` followed by mutation, deletion, or escape marks shared consistently in both outer and inner scopes |
+| Zero-copy views (`Span<T>`, `StrSpan`) | Lifetime-bound borrow (`{ ptr, i64 }`) | Returning local views, storing views in fields/containers/outer scopes (`E_BORROW_ESCAPE`), or mutating the borrowed owner/alias while a view is live (`E_BORROW_MUT`) are rejected at compile time |
+| Cross-thread `upflow<T>` | Explicit value copy / ownership transfer | Only `Sendable` types (`int`, `float`, `bool`, `nil`, `str`, enums) may cross `up`/`down` boundaries (`E_NOT_SENDABLE`); flows are linearly checked for unhandled (`E_FLOW_UNHANDLED`) and double-consumed (`E_FLOW_CONSUMED`) errors |
+| Manual `drop()` and `freeze()` | Static alias group tracking | Use-after-drop (`E_USE_AFTER_DROP`), double-drop (`E_DOUBLE_DROP`), and mutating `Frozen<T>` or its original alias (`E_FROZEN_MUT`) are rejected at compile time |
+
 ## Known Boundaries and Engineering Tradeoffs
 
 Every memory strategy without tracing GC and without reference counting has clear boundaries that developers should understand upfront:
@@ -146,11 +225,16 @@ To enforce read-only access statically, `freeze(expr)` returns a distinct `Froze
 
 ## Gate Verification and Examples
 
-All of the behaviors above—including strong parent-child cycles, DOM/AST cyclic meshes, nested container churn, re-entrant `deinit()`, partial constructor throws, self-assignment, ABA slot-reuse traps, and `Weak<T>`—are continuously enforced by [tests/memory_gate_test.up](../../tests/memory_gate_test.up).
+- [tests/memory_gate_test.up](../../tests/memory_gate_test.up): 30-case production memory gate covering ownership, aliasing, cycles, `Weak<T>`, `out`/`with`/`try`, compile-time rejections, and runtime traps.
+- [tests/memory_stress_test.up](../../tests/memory_stress_test.up): 300,000-iteration scaling stress and adversarial non-leak safety suite verifying constant `memLive()`, `memStrLive()`, `memScopeSlots()`, `memScopeRegions()`, and `mapCap()`.
+- [tests/compile_safety_test.up](../../tests/compile_safety_test.up): dedicated compile-time negative test suite for `E_BORROW_ESCAPE`, `E_BORROW_MUT`, `E_NOT_SENDABLE`, `E_FLOW_UNHANDLED`, `E_FLOW_CONSUMED`, `E_USE_AFTER_DROP`, `E_DOUBLE_DROP`, `E_FROZEN_MUT`, and `E_WITH_NO_CLOSE`.
+- [tests/check_leaks.sh](../../tests/check_leaks.sh): LD-wrap (`malloc`/`calloc`/`realloc`/`free`) byte-level allocation verifier enforcing `0` leaked bytes at process exit.
 
 - [examples/memory/block_lifetime.up](../../examples/memory/block_lifetime.up)
 - [examples/memory/scope_ownership.up](../../examples/memory/scope_ownership.up)
 - [examples/memory/unique_free.up](../../examples/memory/unique_free.up)
+- [examples/memory/borrow_views.up](../../examples/memory/borrow_views.up)
+- [examples/memory/weak_and_cycles.up](../../examples/memory/weak_and_cycles.up)
 - [examples/errors/out_cleanup.up](../../examples/errors/out_cleanup.up)
 - [examples/io/with_statement.up](../../examples/io/with_statement.up)
 - [examples/variables/freeze.up](../../examples/variables/freeze.up)

@@ -8,7 +8,7 @@
 import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
-import TypeChecker from types
+import TypeChecker, upCanonBuiltin from types
 import Optimizer from optimizer
 import irPruneRuntime, irTbaaMetadata from ir_prune
 
@@ -64,6 +64,12 @@ class Codegen {
     loopBrk: list<str>
     loopCont: list<str>
     loopScopes: list<str>
+    loopCleanBase: list<int>
+    cleanKind: list<int>
+    cleanNode: list<int>
+    cleanFlag: list<int>
+    cleanVar: list<str>
+    cleanTy: list<str>
     covEnabled: bool
     covRootFile: str
     covMaxLine: int
@@ -102,6 +108,12 @@ class Codegen {
         this.loopBrk = list<str>()
         this.loopCont = list<str>()
         this.loopScopes = list<str>()
+        this.loopCleanBase = list<int>()
+        this.cleanKind = list<int>()
+        this.cleanNode = list<int>()
+        this.cleanFlag = list<int>()
+        this.cleanVar = list<str>()
+        this.cleanTy = list<str>()
         this.covEnabled = covFile != ""
         this.covRootFile = covFile
         this.covMaxLine = covMaxLine
@@ -142,10 +154,17 @@ class Codegen {
     }
 
     func stripOpt(t: str) -> str {
-        if len(t) > 1 && t[len(t) - 1] == "?" {
-            return t.slice(0, len(t) - 1)
+        r = t
+        if r.startsWith("Frozen<") && len(r) > 8 {
+            r = r.slice(7, len(r) - 1)
         }
-        return t
+        if len(r) > 1 && r[len(r) - 1] == "?" {
+            r = r.slice(0, len(r) - 1)
+        }
+        if r.startsWith("Frozen<") && len(r) > 8 {
+            r = r.slice(7, len(r) - 1)
+        }
+        return r
     }
 
     func isHeapHandle(t: str) -> bool {
@@ -529,6 +548,7 @@ entry:
         this.funcs.append("  %root_scope = call i32 @up_scope_enter()\n")
         if len(this.p.tests) > 0 && !this.tc.fnRets.has("main") {
             # Direct test runner entry when compiled standalone
+            strFmtSym = this.internStr("%s")
             for i in range(len(this.p.tests)) {
                 tn = this.p.nodes[this.p.tests[i]]
                 tname = this.p.testNames[i]
@@ -536,13 +556,15 @@ entry:
                 this.funcs.append(```  %ts_{i} = call i32 @up_scope_enter()
   call void @u_{tn.s1}()
   call void @up_scope_exit(i32 %ts_{i})
-  call i32 (ptr, ...) @printf(ptr {passSym})
+  call i32 (ptr, ...) @printf(ptr {strFmtSym}, ptr {passSym})
 ```)
             }
         } else {
             this.funcs.append("  call void @u_main()\n")
         }
         this.funcs.append("  call void @up_scope_exit(i32 %root_scope)\n")
+        this.funcs.append("  call void @up_flow_pool_shutdown()\n")
+        this.funcs.append("  call void @up_verify_no_leaks()\n")
         this.funcs.append("  call void @up_thread_cleanup()\n")
         if this.covEnabled && len(this.covLines) > 0 {
             this.funcs.append("  call void @up_cov_dump()\n")
@@ -565,6 +587,12 @@ entry:
         this.loopBrk = list<str>()
         this.loopCont = list<str>()
         this.loopScopes = list<str>()
+        this.loopCleanBase = list<int>()
+        this.cleanKind = list<int>()
+        this.cleanNode = list<int>()
+        this.cleanFlag = list<int>()
+        this.cleanVar = list<str>()
+        this.cleanTy = list<str>()
         this.tmpCnt = 0
         this.lblCnt = 0
         this.terminated = false
@@ -595,6 +623,8 @@ entry:
         }
 
         if !this.terminated {
+            this.emitCleanupsTo(0)
+            this.truncateCleanups(0)
             if this.fnScope != "" {
                 this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
             }
@@ -664,10 +694,72 @@ entry:
         return cnt
     }
 
+    func pushCleanup(kind: int, nodeId: int, flag: int, varPtr: str, tyName: str) -> nil {
+        this.cleanKind.push(kind)
+        this.cleanNode.push(nodeId)
+        this.cleanFlag.push(flag)
+        this.cleanVar.push(varPtr)
+        this.cleanTy.push(tyName)
+    }
+
+    func emitCleanupsTo(base: int) -> nil {
+        i = len(this.cleanKind) - 1
+        while i >= base {
+            k = this.cleanKind[i]
+            if k == 1 {
+                nid = this.cleanNode[i]
+                flg = this.cleanFlag[i]
+                savedT = this.terminated
+                this.terminated = false
+                if flg == 1 { this.emitScopedBlock(nid) } else { this.emitExpr(nid) }
+                this.terminated = savedT
+            } else if k == 2 {
+                ap = this.cleanVar[i]
+                ct = this.cleanTy[i]
+                cv = this.nextTmp()
+                this.emit(cv + " = load i64, ptr " + ap)
+                this.emit("call void @u_" + ct + "__close(i64 " + cv + ")")
+            } else if k == 3 {
+                this.emit("call void @up_try_pop()")
+                finId = this.cleanNode[i]
+                if finId >= 0 {
+                    savedT2 = this.terminated
+                    this.terminated = false
+                    this.emitScopedBlock(finId)
+                    this.terminated = savedT2
+                }
+            } else if k == 4 {
+                finId2 = this.cleanNode[i]
+                if finId2 >= 0 {
+                    savedT3 = this.terminated
+                    this.terminated = false
+                    this.emitScopedBlock(finId2)
+                    this.terminated = savedT3
+                }
+            }
+            i -= 1
+        }
+    }
+
+    func truncateCleanups(base: int) -> nil {
+        while len(this.cleanKind) > base {
+            this.cleanKind.pop()
+            this.cleanNode.pop()
+            this.cleanFlag.pop()
+            this.cleanVar.pop()
+            this.cleanTy.pop()
+        }
+    }
+
     func canMoveLocal(vname: str) -> bool {
         if this.curBlockId < 0 || this.curStmtIdx < 0 { return false }
         if this.varWeakLock.has(vname) && this.varWeakLock[vname] == 1 { return false }
         if !this.varPtrs.has(vname) { return false }
+        for ci in range(len(this.cleanKind)) {
+            if this.cleanKind[ci] == 1 && this.countIdentUses(this.cleanNode[ci], vname) > 0 {
+                return false
+            }
+        }
         blk = this.p.nodes[this.curBlockId]
         if this.curStmtIdx >= len(blk.kids) { return false }
         curUses = this.countIdentUses(blk.kids[this.curStmtIdx], vname)
@@ -694,8 +786,82 @@ entry:
         return true
     }
 
+    func exprIsFresh(exprId: int) -> bool {
+        if exprId < 0 { return false }
+        en = this.p.nodes[exprId]
+        if en.kind == NodeKind.ListLit || en.kind == NodeKind.MapLit || en.kind == NodeKind.NewGen {
+            return true
+        }
+        if en.kind == NodeKind.Call {
+            cn = upCanonBuiltin(en.s1)
+            if this.tc.clsIds.has(en.s1) { return true }
+            if cn == "list_fill" || cn == "StrBuf" || cn == "Error" { return true }
+            if this.tc.fnReturnsFresh.has(en.s1) && this.tc.fnReturnsFresh[en.s1] == 1 { return true }
+            return false
+        }
+        if en.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(en.s1)
+            if m == "to_array" || m == "to_list" || m == "split" || m == "args" { return true }
+            return false
+        }
+        return false
+    }
+
+    func stmtMayMutateOrEscape(id: int, vname: str) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.DropStmt || n.kind == NodeKind.FieldAssign || n.kind == NodeKind.IndexAssign || n.kind == NodeKind.VarAssign || n.kind == NodeKind.MultiAssign {
+            return true
+        }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            if m == "delete" || m == "pop" || m == "clear" || m == "push" { return true }
+            # User method call may mutate owners
+            if m != "is_alive" && m != "lock" && m != "len" && m != "has" && m != "read_n" && m != "to_str" && m != "to_int" && m != "to_float" && m != "starts_with" && m != "ends_with" && m != "contains" && m != "byte_at" {
+                return true
+            }
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn != "print" && cn != "len" && cn != "str" && cn != "int" && cn != "float" && cn != "bool" && cn != "is_alive" && cn != "weak" && cn != "mem_live" && cn != "mem_freed" && cn != "mem_str_live" && cn != "mem_scope_slots" && cn != "mem_scope_regions" && cn != "map_cap" && cn != "assert_eq" {
+                return true
+            }
+        }
+        if n.a >= 0 && this.stmtMayMutateOrEscape(n.a, vname) { return true }
+        if n.b >= 0 && this.stmtMayMutateOrEscape(n.b, vname) { return true }
+        if n.c >= 0 && this.stmtMayMutateOrEscape(n.c, vname) { return true }
+        for i in range(len(n.kids)) {
+            if this.stmtMayMutateOrEscape(n.kids[i], vname) { return true }
+        }
+        return false
+    }
+
+    func weakLockNeedsShare(vname: str) -> bool {
+        if this.curBlockId < 0 || this.curStmtIdx < 0 { return true }
+        for ci in range(len(this.cleanKind)) {
+            if this.cleanKind[ci] == 1 && this.countIdentUses(this.cleanNode[ci], vname) > 0 {
+                return true
+            }
+        }
+        blk = this.p.nodes[this.curBlockId]
+        lastUse = -1
+        j = this.curStmtIdx + 1
+        while j < len(blk.kids) {
+            if this.countIdentUses(blk.kids[j], vname) > 0 { lastUse = j }
+            j += 1
+        }
+        if lastUse < 0 { return false }
+        k = this.curStmtIdx + 1
+        while k <= lastUse {
+            if this.stmtMayMutateOrEscape(blk.kids[k], vname) { return true }
+            k += 1
+        }
+        return false
+    }
+
     func emitMarkSharedOrMove(exprId: int, valReg: str) -> nil {
         if exprId < 0 { return }
+        if this.exprIsFresh(exprId) { return }
         en = this.p.nodes[exprId]
         if en.kind == NodeKind.Ident {
             if this.canMoveLocal(en.s1) {
@@ -706,14 +872,14 @@ entry:
             this.emit("call void @up_mark_shared(i64 " + valReg + ")")
             return
         }
-        if en.kind == NodeKind.Field || en.kind == NodeKind.Index {
-            this.emit("call void @up_mark_shared(i64 " + valReg + ")")
-        }
+        # Any non-fresh expression (Field, Index, non-fresh Call/MethodCall, DownFlow) may alias an existing handle
+        this.emit("call void @up_mark_shared(i64 " + valReg + ")")
     }
 
     func emitScopedBlock(bid: int) -> nil {
         if bid < 0 || this.terminated { return }
         prevSc = this.curScope
+        cleanBase = len(this.cleanKind)
         this.pushVarScope()
         scReg = ""
         bnode = this.p.nodes[bid]
@@ -724,9 +890,13 @@ entry:
             this.curScope = scReg
         }
         this.emitBlockStmts(bid)
-        if !this.terminated && scReg != "" {
-            this.emit("call void @up_scope_exit(i32 " + scReg + ")")
+        if !this.terminated {
+            this.emitCleanupsTo(cleanBase)
+            if scReg != "" {
+                this.emit("call void @up_scope_exit(i32 " + scReg + ")")
+            }
         }
+        this.truncateCleanups(cleanBase)
         this.popVarScope()
         this.curScope = prevSc
     }
@@ -776,7 +946,13 @@ entry:
                         this.varWeakLock[vname] = 0
                     }
                     if this.isHeapHandle(vt) && this.curScope != "" {
-                        this.emitMarkSharedOrMove(n.a, rv)
+                        if this.varWeakLock[vname] == 1 {
+                            if this.weakLockNeedsShare(vname) {
+                                this.emit("call void @up_mark_shared(i64 " + rv + ")")
+                            }
+                        } else {
+                            this.emitMarkSharedOrMove(n.a, rv)
+                        }
                         this.emit("call void @up_promote(i64 " + rv + ", i32 " + this.curScope + ")")
                     } else if this.stripOpt(vt) == "str" && this.curScope != "" {
                         this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + this.curScope + ")")
@@ -877,18 +1053,11 @@ entry:
             val = this.emitExpr(n.c)
             vt = this.lastType
             if ct.startsWith("Map<") {
-                msc = this.nextTmp()
-                this.emit(msc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
-                if this.stripOpt(kt) == "str" {
-                    this.emit("call void @up_str_promote(ptr " + idx + ", i32 " + msc + ")")
-                }
                 k64 = this.toI64(idx, kt)
                 v64 = this.toI64(val, vt)
                 mvt = this.mapValTy(ct)
                 if this.isHeapHandle(mvt) {
                     this.emitMarkSharedOrMove(n.c, v64)
-                } else if this.stripOpt(mvt) == "str" {
-                    this.emit("call void @up_str_promote(ptr " + val + ", i32 " + msc + ")")
                 }
                 this.emit("call i64 @up_gmap_set(i64 " + cont + ", i64 " + k64 + ", i64 " + v64 + ")")
             } else {
@@ -1041,17 +1210,22 @@ entry:
                 this.emit(iterSc + " = call i32 @up_scope_enter()")
                 this.curScope = iterSc
             }
+            wCleanBase = len(this.cleanKind)
             this.loopBrk.push(le)
             this.loopCont.push(lc)
             this.loopScopes.push(iterSc)
+            this.loopCleanBase.push(wCleanBase)
             this.emitBlockStmts(n.b)
             this.loopBrk = this.popStrList(this.loopBrk)
             this.loopCont = this.popStrList(this.loopCont)
             this.loopScopes = this.popStrList(this.loopScopes)
+            this.loopCleanBase.pop()
             if !this.terminated {
+                this.emitCleanupsTo(wCleanBase)
                 if iterSc != "" { this.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
                 this.emit("br label %" + lc)
             }
+            this.truncateCleanups(wCleanBase)
             this.popVarScope()
             this.curScope = prevSc
             this.body.append(le + ":\n")
@@ -1135,17 +1309,22 @@ entry:
                 this.emit(iterSc + " = call i32 @up_scope_enter()")
                 this.curScope = iterSc
             }
+            fCleanBase = len(this.cleanKind)
             this.loopBrk.push(le)
             this.loopCont.push(ls)
             this.loopScopes.push(iterSc)
+            this.loopCleanBase.push(fCleanBase)
             this.emitBlockStmts(n.c)
             this.loopBrk = this.popStrList(this.loopBrk)
             this.loopCont = this.popStrList(this.loopCont)
             this.loopScopes = this.popStrList(this.loopScopes)
+            this.loopCleanBase.pop()
             if !this.terminated {
+                this.emitCleanupsTo(fCleanBase)
                 if iterSc != "" { this.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
                 this.emit("br label %" + ls)
             }
+            this.truncateCleanups(fCleanBase)
             this.curScope = prevSc
             this.body.append(ls + ":\n")
             this.terminated = false
@@ -1163,6 +1342,7 @@ entry:
         # `return`
         if n.kind == NodeKind.ReturnStmt {
             if n.a < 0 || this.curRet == "nil" {
+                this.emitCleanupsTo(0)
                 if this.fnScope != "" {
                     this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
                 }
@@ -1171,6 +1351,7 @@ entry:
                 rv = this.emitExpr(n.a)
                 rt = this.lastType
                 if this.curRet == "float" && rt == "int" { rv = this.coerceFloat(rv, rt) }
+                this.emitCleanupsTo(0)
                 if this.fnScope != "" {
                     if this.isHeapHandle(this.curRet) {
                         psc = this.nextTmp()
@@ -1189,6 +1370,8 @@ entry:
             return
         }
         if n.kind == NodeKind.BreakStmt {
+            lbBase = this.loopCleanBase[len(this.loopCleanBase) - 1]
+            this.emitCleanupsTo(lbBase)
             lsc = this.loopScopes[len(this.loopScopes) - 1]
             if lsc != "" { this.emit("call void @up_scope_exit(i32 " + lsc + ")") }
             this.emit("br label %" + this.loopBrk[len(this.loopBrk) - 1])
@@ -1196,6 +1379,8 @@ entry:
             return
         }
         if n.kind == NodeKind.ContinueStmt {
+            lcBase = this.loopCleanBase[len(this.loopCleanBase) - 1]
+            this.emitCleanupsTo(lcBase)
             lsc = this.loopScopes[len(this.loopScopes) - 1]
             if lsc != "" { this.emit("call void @up_scope_exit(i32 " + lsc + ")") }
             this.emit("br label %" + this.loopCont[len(this.loopCont) - 1])
@@ -1234,7 +1419,10 @@ entry:
             this.emit("br i1 " + isTry + ", label %" + lTry + ", label %" + lCat)
             this.body.append(lTry + ":\n")
             this.terminated = false
+            tryCleanBase = len(this.cleanKind)
+            this.pushCleanup(3, n.c, 0, "", "")
             this.emitScopedBlock(n.a)
+            this.truncateCleanups(tryCleanBase)
             if !this.terminated {
                 this.emit("call void @up_try_pop()")
                 this.emit("br label %" + lFin)
@@ -1242,6 +1430,8 @@ entry:
             this.body.append(lCat + ":\n")
             this.terminated = false
             prevCatSc = this.curScope
+            catCleanBase = len(this.cleanKind)
+            if n.c >= 0 { this.pushCleanup(4, n.c, 0, "", "") }
             this.pushVarScope()
             catSc = this.nextTmp()
             this.emit(catSc + " = call i32 @up_scope_enter()")
@@ -1256,9 +1446,13 @@ entry:
             }
             if n.b >= 0 { this.emitBlockStmts(n.b) }
             if !this.terminated {
+                catOutBase = catCleanBase
+                if n.c >= 0 { catOutBase = catCleanBase + 1 }
+                this.emitCleanupsTo(catOutBase)
                 this.emit("call void @up_scope_exit(i32 " + catSc + ")")
                 this.emit("br label %" + lFin)
             }
+            this.truncateCleanups(catCleanBase)
             this.popVarScope()
             this.curScope = prevCatSc
             this.body.append(lFin + ":\n")
@@ -1288,7 +1482,7 @@ entry:
         # Multi-assign `c1, c2, c3, c4 = (t1, t2, t3, t4).down_all()`
         if n.kind == NodeKind.MultiAssign {
             rhs = this.p.nodes[n.a]
-            if rhs.kind == NodeKind.MethodCall && rhs.s1 == "down_all" {
+            if rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all" {
                 tup = this.p.nodes[rhs.a]
                 # Join every flow in the tuple and assign its result to the corresponding variable
                 for i in range(len(tup.kids)) {
@@ -1298,39 +1492,97 @@ entry:
                     if ft.startsWith("upflow<") { retT = ft.readN(7, len(ft) - 8).toStr() }
                     this.emit("call void @up_task_join_base(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
                     this.emit("call void @up_flow_assert_ok(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
-                    rp = this.nextTmp()
-                    this.emit(rp + " = getelementptr %UpFlowBox, ptr " + fv + ", i32 0, i32 1")
-                    r64 = this.nextTmp()
-                    this.emit(r64 + " = load i64, ptr " + rp)
-                    val = this.fromI64(r64, retT)
+                    val = "0"
+                    if retT == "str" {
+                        val = this.nextTmp()
+                        this.emit(val + " = call ptr @up_flow_take_str(ptr " + fv + ")")
+                    } else {
+                        r64 = this.nextTmp()
+                        this.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
+                        val = this.fromI64(r64, retT)
+                    }
                     vname = n.slist[i]
                     if !this.isVarActive(vname) {
                         ap = this.nextTmp()
                         this.emitAlloca(ap + " = alloca " + this.llvmTy(retT))
                         this.bindVar(vname, ap, retT, this.curScope)
+                    } else if this.stripOpt(retT) == "str" && this.varScopes[vname] != "" {
+                        this.emit("call void @up_str_promote(ptr " + val + ", i32 " + this.varScopes[vname] + ")")
                     }
                     this.emit("store " + this.llvmTy(retT) + " " + val + ", ptr " + this.varPtrs[vname])
                 }
             }
             return
         }
-        # `out` & `with`
+        # `out` (LIFO deferred cleanup on block exit) & `with` (scoped binding + guaranteed close())
         if n.kind == NodeKind.OutStmt {
-            if n.i1 == 1 { this.emitScopedBlock(n.a) } else { this.emitExpr(n.a) }
+            this.pushCleanup(1, n.a, n.i1, "", "")
             return
         }
         if n.kind == NodeKind.WithStmt {
+            prevWSc = this.curScope
+            wBase = len(this.cleanKind)
+            this.pushVarScope()
+            wSc = this.nextTmp()
+            this.emit(wSc + " = call i32 @up_scope_enter()")
+            this.curScope = wSc
             rv = this.emitExpr(n.a)
             rt = this.lastType
+            baseRt = this.stripOpt(rt)
+            ap = this.nextTmp()
+            this.emitAlloca(ap + " = alloca " + this.llvmTy(rt))
+            this.emit("store " + this.llvmTy(rt) + " " + rv + ", ptr " + ap)
             if n.s1 != "" {
-                ap = this.nextTmp()
-                this.emitAlloca(ap + " = alloca " + this.llvmTy(rt))
-                this.emit("store " + this.llvmTy(rt) + " " + rv + ", ptr " + ap)
-                this.varPtrs[n.s1] = ap
-                this.varTypes[n.s1] = rt
-                this.varScopes[n.s1] = this.curScope
+                this.bindVar(n.s1, ap, rt, wSc)
             }
-            this.emitScopedBlock(n.b)
+            hasClose = this.tc.clsIds.has(baseRt) && this.tc.fnRets.has(baseRt + "__close")
+            if hasClose {
+                this.pushCleanup(2, -1, 0, ap, baseRt)
+                wjb = this.nextTmp()
+                this.emit(wjb + " = call ptr @up_try_push()")
+                wsj = this.nextTmp()
+                this.emit(wsj + " = call i32 @_setjmp(ptr " + wjb + ") returns_twice")
+                wOk = this.nextTmp()
+                this.emit(wOk + " = icmp eq i32 " + wsj + ", 0")
+                lWBody = this.nextLbl("with_body")
+                lWExc = this.nextLbl("with_exc")
+                lWEnd = this.nextLbl("with_end")
+                this.emit("br i1 " + wOk + ", label %" + lWBody + ", label %" + lWExc)
+                this.body.append(lWBody + ":\n")
+                this.terminated = false
+                this.pushCleanup(3, -1, 0, "", "")
+                this.emitBlockStmts(n.b)
+                if !this.terminated {
+                    this.emitCleanupsTo(wBase)
+                    this.emit("call void @up_scope_exit(i32 " + wSc + ")")
+                    this.emit("br label %" + lWEnd)
+                }
+                this.truncateCleanups(wBase)
+                this.body.append(lWExc + ":\n")
+                this.terminated = false
+                weh = this.nextTmp()
+                this.emit(weh + " = call i64 @up_exc_take_error()")
+                wpsc = this.nextTmp()
+                this.emit(wpsc + " = call i32 @up_scope_parent(i32 " + wSc + ")")
+                this.emit("call void @up_promote(i64 " + weh + ", i32 " + wpsc + ")")
+                wcv = this.nextTmp()
+                this.emit(wcv + " = load i64, ptr " + ap)
+                this.emit("call void @u_" + baseRt + "__close(i64 " + wcv + ")")
+                this.emit("call void @up_scope_exit(i32 " + wSc + ")")
+                this.emit("call void @up_throw_error(i64 " + weh + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("unreachable")
+                this.body.append(lWEnd + ":\n")
+                this.terminated = false
+            } else {
+                this.emitBlockStmts(n.b)
+                if !this.terminated {
+                    this.emitCleanupsTo(wBase)
+                    this.emit("call void @up_scope_exit(i32 " + wSc + ")")
+                }
+                this.truncateCleanups(wBase)
+            }
+            this.popVarScope()
+            this.curScope = prevWSc
             return
         }
     }
@@ -1491,8 +1743,8 @@ entry:
             if n.i1 == TokKind.Plus { this.emit(r + " = add i64 " + lv + ", " + rv); this.lastType = "int"; return r }
             if n.i1 == TokKind.Minus { this.emit(r + " = sub i64 " + lv + ", " + rv); this.lastType = "int"; return r }
             if n.i1 == TokKind.Star { this.emit(r + " = mul i64 " + lv + ", " + rv); this.lastType = "int"; return r }
-            if n.i1 == TokKind.Slash || n.i1 == TokKind.FloorDiv { this.emit(r + " = sdiv i64 " + lv + ", " + rv); this.lastType = "int"; return r }
-            if n.i1 == TokKind.Percent { this.emit(r + " = srem i64 " + lv + ", " + rv); this.lastType = "int"; return r }
+            if n.i1 == TokKind.Slash || n.i1 == TokKind.FloorDiv { this.emit(r + " = call i64 @up_checked_sdiv(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)"); this.lastType = "int"; return r }
+            if n.i1 == TokKind.Percent { this.emit(r + " = call i64 @up_checked_srem(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)"); this.lastType = "int"; return r }
             if n.i1 == TokKind.Amp { this.emit(r + " = and i64 " + lv + ", " + rv); this.lastType = "int"; return r }
             if n.i1 == TokKind.Pipe { this.emit(r + " = or i64 " + lv + ", " + rv); this.lastType = "int"; return r }
             if n.i1 == TokKind.Caret { this.emit(r + " = xor i64 " + lv + ", " + rv); this.lastType = "int"; return r }
@@ -1616,15 +1868,25 @@ entry:
             }
             et = "int"
             vals = list<str>()
+            rawVals = list<str>()
             for i in range(len(n.kids)) {
                 ev = this.emitExpr(n.kids[i])
                 if i == 0 { et = this.lastType }
+                rawVals.push(ev)
                 vals.push(this.toI64(ev, et))
             }
             ek = this.elemKind(et)
             lh = this.nextTmp()
             this.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(len(vals)) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+            isH = this.isHeapHandle(et)
+            isS = (this.stripOpt(et) == "str")
             for i in range(len(vals)) {
+                if isH {
+                    this.emitMarkSharedOrMove(n.kids[i], vals[i])
+                    this.emit("call void @up_promote(i64 " + vals[i] + ", i32 " + sc + ")")
+                } else if isS {
+                    this.emit("call void @up_str_promote(ptr " + rawVals[i] + ", i32 " + sc + ")")
+                }
                 ep = this.nextTmp()
                 this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(i) + ", i32 " + str(n.line) + ", i32 1)")
                 this.emit("store i64 " + vals[i] + ", ptr " + ep + ", !tbaa !20")
@@ -1656,6 +1918,10 @@ entry:
             this.thunks.append(" }\n")
             this.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
             this.thunks.append("  %sc = call i32 @up_scope_enter()\n")
+            this.thunks.append("  %jb = call ptr @up_try_push()\n")
+            this.thunks.append("  %sj = call i32 @_setjmp(ptr %jb) returns_twice\n")
+            this.thunks.append("  %ok = icmp eq i32 %sj, 0\n")
+            this.thunks.append("  br i1 %ok, label %run, label %on_err\nrun:\n")
             for i in range(len(atypes)) {
                 this.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
                 this.thunks.append("  %av_" + str(i) + " = load " + this.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
@@ -1670,6 +1936,7 @@ entry:
                 this.thunks.append(this.llvmTy(atypes[i]) + " %av_" + str(i))
             }
             this.thunks.append(")\n")
+            this.thunks.append("  call void @up_try_pop()\n")
             if retT != "nil" {
                 rbit = "%res"
                 if this.llvmTy(retT) == "double" {
@@ -1689,7 +1956,18 @@ entry:
                 }
                 this.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
                 this.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
+                if retT == "str" {
+                    this.thunks.append("  %rkp = getelementptr %UpTaskBase, ptr %raw, i32 0, i32 5\n")
+                    this.thunks.append("  store i8 1, ptr %rkp\n")
+                }
             }
+            this.thunks.append("  br label %fin\non_err:\n")
+            this.thunks.append("  %eh = call i64 @up_exc_take_error()\n")
+            this.thunks.append("  %emsg = call ptr @up_err_msg(i64 %eh)\n")
+            this.thunks.append("  %elen = call i64 @up_str_len(ptr %emsg)\n")
+            this.thunks.append("  %edup = call ptr @up_str_dup_c(ptr %emsg, i64 %elen)\n")
+            this.thunks.append("  call void @up_flow_set_err(ptr %raw, ptr %edup)\n")
+            this.thunks.append("  br label %fin\nfin:\n")
             this.thunks.append("  call void @up_scope_exit(i32 %sc)\n")
             this.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
             this.thunks.append("  ret ptr null\n}\n\n")
@@ -1720,18 +1998,14 @@ entry:
             if ft.startsWith("upflow<") { retT = ft.slice(7, len(ft) - 1) }
             this.emit("call void @up_task_join_base(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
             this.emit("call void @up_flow_assert_ok(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
-            rp = this.nextTmp()
-            this.emit(rp + " = getelementptr %UpFlowBox, ptr " + fv + ", i32 0, i32 1")
-            r64 = this.nextTmp()
-            this.emit(r64 + " = load i64, ptr " + rp)
             this.lastType = retT
             if retT == "str" {
-                rawp = this.nextTmp()
                 ad = this.nextTmp()
-                this.emit(rawp + " = inttoptr i64 " + r64 + " to ptr")
-                this.emit(ad + " = call ptr @up_str_adopt_raw(ptr " + rawp + ")")
+                this.emit(ad + " = call ptr @up_flow_take_str(ptr " + fv + ")")
                 return ad
             }
+            r64 = this.nextTmp()
+            this.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
             return this.fromI64(r64, retT)
         }
         # Function / builtin / constructor calls
@@ -1747,26 +2021,7 @@ entry:
     }
 
     func canonName(s: str) -> str {
-        match s {
-            "readN" => return "read_n"
-            "isAlive" => return "is_alive"
-            "toStr" => return "to_str"
-            "toInt" => return "to_int"
-            "toFloat" => return "to_float"
-            "toBytes" => return "to_bytes"
-            "toArray" => return "to_array"
-            "startsWith" => return "starts_with"
-            "endsWith" => return "ends_with"
-            "byteAt" => return "byte_at"
-            "memLive" => return "mem_live"
-            "memFreed" => return "mem_freed"
-            "clockMs" => return "clock_ms"
-            "listFill" => return "list_fill"
-            "readAll" => return "read_all"
-            "writeAll" => return "write_all"
-            "appendByte" => return "append_byte"
-            _ => return s
-        }
+        return upCanonBuiltin(s)
     }
 
     func emitCall(n: Node) -> str {
@@ -1959,6 +2214,21 @@ entry:
                 sc = this.nextTmp()
                 this.emit(sc + " = call i32 @up_scope_current()")
             }
+            if this.isHeapHandle(ft) {
+                this.emitMarkSharedOrMove(n.kids[1], fv64)
+                gt1 = this.nextTmp()
+                lsh = this.nextLbl("lf_sh")
+                lsk = this.nextLbl("lf_sk")
+                this.emit(gt1 + " = icmp sgt i64 " + cnt + ", 1")
+                this.emit("br i1 " + gt1 + ", label %" + lsh + ", label %" + lsk)
+                this.body.append(lsh + ":\n")
+                this.emit("call void @up_mark_shared(i64 " + fv64 + ")")
+                this.emit("br label %" + lsk)
+                this.body.append(lsk + ":\n")
+                this.emit("call void @up_promote(i64 " + fv64 + ", i32 " + sc + ")")
+            } else if this.stripOpt(ft) == "str" {
+                this.emit("call void @up_str_promote(ptr " + fv + ", i32 " + sc + ")")
+            }
             lh = this.nextTmp()
             this.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + cnt + ", i64 8, i8 " + str(this.elemKind(ft)) + ", i32 " + str(n.line) + ", i32 1)")
             ip = this.nextTmp()
@@ -2004,6 +2274,31 @@ entry:
             this.lastType = "int"
             return r
         }
+        if name == "mem_str_live" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_mem_str_live()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "mem_scope_slots" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_mem_scope_slots()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "mem_scope_regions" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_mem_scope_regions()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "map_cap" && len(n.kids) == 1 {
+            mv = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_gmap_cap(i64 " + mv + ")")
+            this.lastType = "int"
+            return r
+        }
         if name == "is_alive" {
             hv = this.emitExpr(n.kids[0])
             b8 = this.nextTmp()
@@ -2017,6 +2312,13 @@ entry:
             hv = this.emitExpr(n.kids[0])
             wt = this.stripOpt(this.lastType)
             this.lastType = "Weak<" + wt + ">"
+            return hv
+        }
+        if name == "freeze" && len(n.kids) >= 1 {
+            hv = this.emitExpr(n.kids[0])
+            ft = this.lastType
+            if !ft.startsWith("Frozen<") { ft = "Frozen<" + ft + ">" }
+            this.lastType = ft
             return hv
         }
         if name == "Error" {
@@ -2047,8 +2349,12 @@ entry:
             atypes = list<str>()
             for i in range(len(n.kids)) {
                 av = this.emitExpr(n.kids[i])
+                at = this.lastType
+                if this.isHeapHandle(at) {
+                    this.emitMarkSharedOrMove(n.kids[i], av)
+                }
                 avals.push(av)
-                atypes.push(this.lastType)
+                atypes.push(at)
             }
             # Coerce args to constructor/init parameter types if needed
             r = this.nextTmp()
@@ -2379,6 +2685,14 @@ entry:
                 r = this.nextTmp()
                 this.emit(r + " = call %UpSpan @up_span_read_n(%UpSpan " + recv + ", i64 " + a0 + ", i64 " + a1 + ", i64 " + esz + ", i32 " + str(n.line) + ", i32 1)")
                 this.lastType = rt
+                return r
+            }
+            if rt.startsWith("Span<") && m == "to_list" {
+                et = rt.slice(5, len(rt) - 1)
+                ek = this.elemKind(et)
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_span_to_list(%UpSpan " + recv + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+                this.lastType = "list<" + et + ">"
                 return r
             }
             if rt == "StrSpan" {

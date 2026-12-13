@@ -1,0 +1,1062 @@
+# Self-hosted up compiler: Compile-time ownership, borrow, lifetime, Sendable, and linear consumption analyzer
+# Catches memory/lifetime errors statically with zero runtime overhead on views and handles.
+
+import TokKind from token
+import NodeKind, Node from ast
+import Parser from parser
+import TypeChecker, upCanonBuiltin from types
+
+class BorrowChecker {
+    p: Parser
+    tc: TypeChecker
+    errs: list<str>
+    fnReturnsFresh: Map<str, int>
+
+    # Per-function analysis state
+    curRetTy: str
+    curDepth: int
+    vars: Map<str, str>
+    varDepth: Map<str, int>
+    scopeStack: list<str>
+    activeList: list<str>
+    spanRoot: Map<str, str>
+    spanRootDepth: Map<str, int>
+    flowState: Map<str, int>
+    aliasGroup: Map<str, int>
+    droppedGrp: list<int>
+    frozenGrp: list<int>
+    # Remaining-statement context stack for liveness checks across nested blocks & loops
+    remBlks: list<int>
+    remNextIdx: list<int>
+    loopBodies: list<int>
+    loopConds: list<int>
+    loopDepths: list<int>
+
+    func init(p: Parser, tc: TypeChecker) {
+        this.p = p
+        this.tc = tc
+        this.errs = list<str>()
+        this.fnReturnsFresh = Map<str, int>()
+        this.curRetTy = "nil"
+        this.curDepth = 0
+        this.vars = Map<str, str>()
+        this.varDepth = Map<str, int>()
+        this.scopeStack = list<str>()
+        this.activeList = list<str>()
+        this.spanRoot = Map<str, str>()
+        this.spanRootDepth = Map<str, int>()
+        this.flowState = Map<str, int>()
+        this.aliasGroup = Map<str, int>()
+        this.droppedGrp = list<int>()
+        this.frozenGrp = list<int>()
+        this.remBlks = list<int>()
+        this.remNextIdx = list<int>()
+        this.loopBodies = list<int>()
+        this.loopConds = list<int>()
+        this.loopDepths = list<int>()
+    }
+
+    func isSpanType(t: str) -> bool {
+        b = this.tc.stripOpt(this.tc.stripFrozen(t))
+        return b == "StrSpan" || b.startsWith("Span<")
+    }
+
+    func isHeapHandle(t: str) -> bool {
+        b = this.tc.stripOpt(this.tc.stripFrozen(t))
+        if b == "" || b == "int" || b == "float" || b == "bool" || b == "str" || b == "nil" || b == "byte" { return false }
+        if this.tc.enumIsStr.has(b) { return false }
+        if b.startsWith("upflow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
+        return true
+    }
+
+    func isSendable(t: str) -> bool {
+        b = this.tc.stripOpt(t)
+        if b == "" || b == "nil" || b == "int" || b == "float" || b == "bool" || b == "str" || b == "byte" { return true }
+        if this.tc.enumIsStr.has(b) { return true }
+        return false
+    }
+
+    func isVarActive(name: str) -> bool {
+        return this.varDepth.has(name) && this.varDepth[name] >= 0
+    }
+
+    func newGroup() -> int {
+        gid = len(this.droppedGrp)
+        this.droppedGrp.push(0)
+        this.frozenGrp.push(0)
+        return gid
+    }
+
+    func pushScope() {
+        this.curDepth += 1
+        this.scopeStack.push("__MARK__")
+    }
+
+    func checkUnhandledInScope(checkAll: bool, retLine: int) {
+        i = len(this.scopeStack) - 1
+        while i >= 0 {
+            v = this.scopeStack[i]
+            if v == "__MARK__" {
+                if !checkAll { break }
+            } else if this.isVarActive(v) && this.vars.has(v) {
+                vt = this.vars[v]
+                if vt.startsWith("upflow<") {
+                    st = 0
+                    if this.flowState.has(v) { st = this.flowState[v] }
+                    if st == 0 {
+                        this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(retLine) + ": upflow '" + v + "' must be settled with down/down_all before leaving scope")
+                        this.flowState[v] = 1
+                    }
+                }
+            }
+            i -= 1
+        }
+    }
+
+    func popScope(endLine: int) {
+        while len(this.scopeStack) > 0 {
+            top = this.scopeStack.pop()
+            if top == "__MARK__" { break }
+            if this.isVarActive(top) && this.vars.has(top) {
+                vt = this.vars[top]
+                if vt.startsWith("upflow<") {
+                    st = 0
+                    if this.flowState.has(top) { st = this.flowState[top] }
+                    if st == 0 {
+                        this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(endLine) + ": upflow '" + top + "' must be settled with down/down_all before scope exits")
+                    }
+                }
+            }
+            this.varDepth[top] = -1
+            this.spanRoot[top] = ""
+            this.spanRootDepth[top] = -1
+            this.flowState[top] = 1
+            this.aliasGroup[top] = -1
+        }
+        this.curDepth -= 1
+    }
+
+    func bindVar(name: str, ty: str) {
+        if !this.isVarActive(name) {
+            this.varDepth[name] = this.curDepth
+            this.scopeStack.push(name)
+            this.activeList.push(name)
+        }
+        this.vars[name] = ty
+        this.aliasGroup[name] = this.newGroup()
+    }
+
+    func cloneIntList(xs: list<int>) -> list<int> {
+        out = list<int>()
+        for i in range(len(xs)) { out.push(xs[i]) }
+        return out
+    }
+
+    func restoreIntList(dst: list<int>, snap: list<int>) {
+        for i in range(len(snap)) {
+            if i < len(dst) { dst[i] = snap[i] }
+        }
+    }
+
+    # --- Return provenance (Fresh vs Aliased) fixed-point analysis ---
+    func exprIsFresh(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.ListLit || n.kind == NodeKind.MapLit || n.kind == NodeKind.NewGen {
+            return true
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if this.tc.clsIds.has(cn) { return true }
+            if cn == "list_fill" || cn == "StrBuf" || cn == "Error" { return true }
+            if this.fnReturnsFresh.has(cn) && this.fnReturnsFresh[cn] == 1 { return true }
+            return false
+        }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            if m == "to_array" || m == "to_list" || m == "split" || m == "args" { return true }
+            # Look up user method return freshness
+            rt = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(n.a)))
+            mk = rt + "__" + n.s1
+            if this.fnReturnsFresh.has(mk) && this.fnReturnsFresh[mk] == 1 { return true }
+            return false
+        }
+        return false
+    }
+
+    func scanFuncFresh(fid: int) -> bool {
+        fn = this.p.nodes[fid]
+        if !this.isHeapHandle(fn.s2) || fn.a < 0 { return false }
+        freshVars = Map<str, int>()
+        for i in range(len(fn.slist)) {
+            freshVars[fn.slist[i]] = 0
+        }
+        retCount = list<int>()
+        retCount.push(0)
+        ok = this.checkBlockReturnsFresh(fn.a, freshVars, retCount)
+        return ok && retCount[0] > 0
+    }
+
+    func exprIsFreshWithLocals(id: int, freshVars: Map<str, int>) -> bool {
+        if id < 0 { return false }
+        if this.exprIsFresh(id) { return true }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident {
+            return freshVars.has(n.s1) && freshVars[n.s1] == 1
+        }
+        return false
+    }
+
+    func markNonFreshIdent(id: int, freshVars: Map<str, int>) {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident {
+            freshVars[n.s1] = 0
+        }
+    }
+
+    func checkBlockReturnsFresh(id: int, freshVars: Map<str, int>, retCount: list<int>) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if !this.checkBlockReturnsFresh(n.kids[i], freshVars, retCount) { return false }
+            }
+            return true
+        }
+        if n.kind == NodeKind.VarAssign {
+            if n.i1 == TokKind.Assign && this.exprIsFreshWithLocals(n.a, freshVars) {
+                # If initialized from another fresh local, invalidate the source so it is not returned twice
+                if this.p.nodes[n.a].kind == NodeKind.Ident {
+                    freshVars[this.p.nodes[n.a].s1] = 0
+                }
+                freshVars[n.s1] = 1
+            } else {
+                this.markNonFreshIdent(n.a, freshVars)
+                freshVars[n.s1] = 0
+            }
+            return true
+        }
+        if n.kind == NodeKind.FieldAssign {
+            this.markNonFreshIdent(n.b, freshVars)
+            return true
+        }
+        if n.kind == NodeKind.IndexAssign {
+            this.markNonFreshIdent(n.c, freshVars)
+            return true
+        }
+        if n.kind == NodeKind.ReturnStmt {
+            retCount[0] = retCount[0] + 1
+            return this.exprIsFreshWithLocals(n.a, freshVars)
+        }
+        if n.kind == NodeKind.IfStmt {
+            ok1 = this.checkBlockReturnsFresh(n.b, freshVars, retCount)
+            ok2 = true
+            if n.c >= 0 { ok2 = this.checkBlockReturnsFresh(n.c, freshVars, retCount) }
+            return ok1 && ok2
+        }
+        if n.kind == NodeKind.WhileStmt {
+            return this.checkBlockReturnsFresh(n.b, freshVars, retCount)
+        }
+        if n.kind == NodeKind.ForStmt {
+            return this.checkBlockReturnsFresh(n.c, freshVars, retCount)
+        }
+        if n.kind == NodeKind.MatchStmt {
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                if !this.checkBlockReturnsFresh(arm.a, freshVars, retCount) { return false }
+            }
+            return true
+        }
+        if n.kind == NodeKind.TryCatch {
+            ok1 = this.checkBlockReturnsFresh(n.a, freshVars, retCount)
+            ok2 = true
+            if n.b >= 0 { ok2 = this.checkBlockReturnsFresh(n.b, freshVars, retCount) }
+            ok3 = true
+            if n.c >= 0 { ok3 = this.checkBlockReturnsFresh(n.c, freshVars, retCount) }
+            return ok1 && ok2 && ok3
+        }
+        if n.kind == NodeKind.WithStmt {
+            return this.checkBlockReturnsFresh(n.b, freshVars, retCount)
+        }
+        return true
+    }
+
+    func computeReturnProvenance() {
+        changed = true
+        passN = 0
+        while changed && passN < 8 {
+            changed = false
+            passN += 1
+            for i in range(len(this.p.funcs)) {
+                fn = this.p.nodes[this.p.funcs[i]]
+                prev = 0
+                if this.fnReturnsFresh.has(fn.s1) { prev = this.fnReturnsFresh[fn.s1] }
+                if prev == 0 && this.scanFuncFresh(this.p.funcs[i]) {
+                    this.fnReturnsFresh[fn.s1] = 1
+                    this.tc.fnReturnsFresh[fn.s1] = 1
+                    changed = true
+                }
+            }
+            for i in range(len(this.p.classes)) {
+                cn = this.p.nodes[this.p.classes[i]]
+                for m in range(len(cn.kids)) {
+                    mn = this.p.nodes[cn.kids[m]]
+                    prev = 0
+                    if this.fnReturnsFresh.has(mn.s1) { prev = this.fnReturnsFresh[mn.s1] }
+                    if prev == 0 && this.scanFuncFresh(cn.kids[m]) {
+                        this.fnReturnsFresh[mn.s1] = 1
+                        this.tc.fnReturnsFresh[mn.s1] = 1
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    # --- Local type inference using lexical BorrowChecker.vars ---
+    func inferExprTy(id: int) -> str {
+        if id < 0 { return "nil" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.IntLit { return "int" }
+        if n.kind == NodeKind.FloatLit { return "float" }
+        if n.kind == NodeKind.StrLit { return "str" }
+        if n.kind == NodeKind.BoolLit { return "bool" }
+        if n.kind == NodeKind.NilLit { return "nil" }
+        if n.kind == NodeKind.Ident {
+            if this.isVarActive(n.s1) && this.vars.has(n.s1) { return this.vars[n.s1] }
+            return n.s1
+        }
+        if n.kind == NodeKind.Unary {
+            st = this.inferExprTy(n.a)
+            if n.i1 == TokKind.Bang { return "bool" }
+            return st
+        }
+        if n.kind == NodeKind.Binary {
+            lt = this.inferExprTy(n.a)
+            rt = this.inferExprTy(n.b)
+            if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne || n.i1 == TokKind.Le || n.i1 == TokKind.Ge || n.i1 == TokKind.And || n.i1 == TokKind.Or || n.i1 == TokKind.Lt || n.i1 == TokKind.Gt {
+                return "bool"
+            }
+            if lt == "str" && n.i1 == TokKind.Plus { return "str" }
+            if lt == "float" || rt == "float" { return "float" }
+            return lt
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn == "str" { return "str" }
+            if cn == "int" || cn == "len" || cn == "clock_ms" || cn == "mem_live" || cn == "mem_freed" || cn == "mem_str_live" || cn == "mem_scope_slots" || cn == "mem_scope_regions" || cn == "map_cap" { return "int" }
+            if cn == "float" || cn == "sqrt" || cn == "abs" { return "float" }
+            if cn == "is_alive" { return "bool" }
+            if cn == "weak" && len(n.kids) >= 1 {
+                return "Weak<" + this.tc.stripOpt(this.inferExprTy(n.kids[0])) + ">"
+            }
+            if cn == "freeze" && len(n.kids) >= 1 {
+                ft = this.tc.stripOpt(this.inferExprTy(n.kids[0]))
+                if ft.startsWith("Frozen<") { return ft }
+                return "Frozen<" + ft + ">"
+            }
+            if cn == "StrBuf" { return "StrBuf" }
+            if cn == "Error" { return "Error" }
+            if cn == "list_fill" && len(n.kids) >= 2 {
+                return "list<" + this.inferExprTy(n.kids[1]) + ">"
+            }
+            if this.tc.clsFields.has(n.s1) { return n.s1 }
+            if this.tc.fnRets.has(n.s1) { return this.tc.fnRets[n.s1] }
+            return "int"
+        }
+        if n.kind == NodeKind.MethodCall {
+            rtRaw = this.inferExprTy(n.a)
+            rt = this.tc.stripFrozen(rtRaw)
+            m = upCanonBuiltin(n.s1)
+            if m == "to_str" || m == "slice" || m == "str" || m == "read_all" || m == "env" || m == "sha256" || m == "trim" { return "str" }
+            if m == "to_float" {
+                if len(n.kids) == 0 { return "float" }
+                return "str"
+            }
+            if m == "to_bytes" { return "bytes" }
+            if m == "to" && n.s2 != "" { return n.s2 }
+            if m == "to_array" && len(n.kids) == 1 {
+                et = this.tc.arrayElemType(rt)
+                an = this.p.nodes[n.kids[0]]
+                return "array[" + et + "|" + an.s1 + "]"
+            }
+            if m == "to_int" || m == "len" || m == "exec" || m == "write_all" || m == "byte_at" { return "int" }
+            rtBase = this.tc.stripOpt(rt)
+            if rtBase.startsWith("Weak<") {
+                if m == "is_alive" { return "bool" }
+                if m == "lock" { return rtBase.slice(5, len(rtBase) - 1) + "?" }
+            }
+            if m == "to_list" && rtBase.startsWith("Span<") {
+                return "list<" + rtBase.slice(5, len(rtBase) - 1) + ">"
+            }
+            if m == "read_n" {
+                if rtBase == "str" || rtBase == "StrSpan" { return "StrSpan" }
+                if rtBase.startsWith("Span<") { return rtBase }
+                if rtBase.startsWith("list<") || rtBase.startsWith("array[") {
+                    return "Span<" + this.tc.arrayElemType(rtBase) + ">"
+                }
+            }
+            if m == "pop" && (rtBase.startsWith("list<") || rtBase.startsWith("array[")) {
+                return this.tc.arrayElemType(rtBase)
+            }
+            if m == "has" || m == "delete" || m == "exists" || m == "mkdir" || m == "starts_with" || m == "ends_with" || m == "contains" { return "bool" }
+            if m == "args" || m == "split" { return "list<str>" }
+            mk = rtBase + "__" + n.s1
+            if this.tc.fnRets.has(mk) { return this.tc.fnRets[mk] }
+            return "int"
+        }
+        if n.kind == NodeKind.Field {
+            ot = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(n.a)))
+            if this.tc.enumIsStr.has(ot) {
+                if this.tc.enumIsStr[ot] == 1 { return "str" }
+                return "int"
+            }
+            if this.tc.clsFields.has(ot) {
+                fl = this.tc.clsFields[ot]
+                ft = this.tc.clsFtypes[ot]
+                for i in range(len(fl)) {
+                    if fl[i] == n.s1 { return ft[i] }
+                }
+            }
+            return "int"
+        }
+        if n.kind == NodeKind.Index {
+            ct = this.tc.stripFrozen(this.inferExprTy(n.a))
+            if ct == "str" || ct == "StrSpan" { return "str" }
+            if ct.startsWith("Span<") { return ct.slice(5, len(ct) - 1) }
+            if ct.startsWith("Map<") {
+                i = 4
+                while i < len(ct) {
+                    if ct[i] == "," { return ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr() }
+                    i += 1
+                }
+            }
+            return this.tc.arrayElemType(ct)
+        }
+        if n.kind == NodeKind.UpFlow {
+            return "upflow<" + this.inferExprTy(n.a) + ">"
+        }
+        if n.kind == NodeKind.NewGen {
+            return n.s1 + "<" + n.s2 + ">"
+        }
+        if n.kind == NodeKind.DownFlow {
+            flowT = this.inferExprTy(n.a)
+            if flowT.startsWith("upflow<") { return flowT.slice(7, len(flowT) - 1) }
+            return "int"
+        }
+        if n.kind == NodeKind.ListLit {
+            if len(n.kids) > 0 { return "list<" + this.inferExprTy(n.kids[0]) + ">" }
+            return "list<int>"
+        }
+        return "int"
+    }
+
+    # --- Borrow source resolution for Span<T> / StrSpan expressions ---
+    func resolveSpanRoot(id: int) -> str {
+        if id < 0 { return "__TEMP__" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.StrLit { return "__STATIC__" }
+        if n.kind == NodeKind.Ident {
+            if this.spanRoot.has(n.s1) && this.spanRoot[n.s1] != "" {
+                return this.spanRoot[n.s1]
+            }
+            return n.s1
+        }
+        if n.kind == NodeKind.MethodCall && upCanonBuiltin(n.s1) == "read_n" {
+            return this.resolveSpanRoot(n.a)
+        }
+        return "__TEMP__"
+    }
+
+    func resolveSpanDepth(root: str) -> int {
+        if root == "__STATIC__" { return -1 }
+        if root == "__TEMP__" { return this.curDepth }
+        if this.isVarActive(root) { return this.varDepth[root] }
+        return this.curDepth
+    }
+
+    # --- Liveness query: is variable `vname` read anywhere after current statement? ---
+    func nodeUsesIdent(id: int, vname: str) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident { return n.s1 == vname }
+        if n.kind == NodeKind.VarAssign && n.s1 == vname {
+            # Reassignment without reading RHS kills old value; only RHS reads it
+            if n.i1 == TokKind.Assign { return this.nodeUsesIdent(n.a, vname) }
+            return true
+        }
+        if n.a >= 0 && this.nodeUsesIdent(n.a, vname) { return true }
+        if n.b >= 0 && this.nodeUsesIdent(n.b, vname) { return true }
+        if n.c >= 0 && this.nodeUsesIdent(n.c, vname) { return true }
+        for i in range(len(n.kids)) {
+            if this.nodeUsesIdent(n.kids[i], vname) { return true }
+        }
+        return false
+    }
+
+    func isSpanUsedLater(spName: str) -> bool {
+        spDepth = 0
+        if this.varDepth.has(spName) { spDepth = this.varDepth[spName] }
+        # Check remaining statements in current and all enclosing blocks
+        k = len(this.remBlks) - 1
+        while k >= 0 {
+            blk = this.p.nodes[this.remBlks[k]]
+            j = this.remNextIdx[k]
+            while j < len(blk.kids) {
+                stmt = this.p.nodes[blk.kids[j]]
+                # If spName is unconditionally overwritten without being read, its previous borrow ends here
+                if stmt.kind == NodeKind.VarAssign && stmt.i1 == TokKind.Assign && stmt.s1 == spName {
+                    if this.nodeUsesIdent(stmt.a, spName) { return true }
+                    return false
+                }
+                if this.nodeUsesIdent(blk.kids[j], spName) { return true }
+                j += 1
+            }
+            k -= 1
+        }
+        # If spName outlives an enclosing loop, check loop condition and body for back-edge reads
+        li = len(this.loopDepths) - 1
+        while li >= 0 {
+            if spDepth < this.loopDepths[li] {
+                if this.nodeUsesIdent(this.loopConds[li], spName) { return true }
+                if this.nodeUsesIdent(this.loopBodies[li], spName) { return true }
+            }
+            li -= 1
+        }
+        return false
+    }
+
+    func checkMutateOwner(owner: str, line: int) {
+        if owner == "" || !this.isVarActive(owner) { return }
+        og = -1
+        if this.aliasGroup.has(owner) { og = this.aliasGroup[owner] }
+        # 1. Check frozen alias mutation
+        if og >= 0 && og < len(this.frozenGrp) && this.frozenGrp[og] == 1 {
+            this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + owner + "' after freeze()")
+        }
+        # 2. Check active borrowed Span views referencing owner or an alias of owner
+        for i in range(len(this.activeList)) {
+            sp = this.activeList[i]
+            if !this.isVarActive(sp) { continue }
+            if !this.spanRoot.has(sp) { continue }
+            rt = this.spanRoot[sp]
+            if rt == "" || rt == "__STATIC__" || rt == "__TEMP__" { continue }
+            matches = (rt == owner)
+            if !matches && og >= 0 && this.aliasGroup.has(rt) && this.aliasGroup[rt] == og {
+                matches = true
+            }
+            if matches && this.isSpanUsedLater(sp) {
+                this.errs.push("compile error [E_BORROW_MUT] at line " + str(line) + ": cannot mutate '" + owner + "' while borrowed view '" + sp + "' is still in use (hint: finish reading '" + sp + "' first, or copy it with .toStr() / .toList())")
+            }
+        }
+    }
+
+    func checkReadIdent(vname: str, line: int) {
+        if !this.isVarActive(vname) { return }
+        if !this.aliasGroup.has(vname) { return }
+        g = this.aliasGroup[vname]
+        if g >= 0 && g < len(this.droppedGrp) && this.droppedGrp[g] == 1 {
+            this.errs.push("compile error [E_USE_AFTER_DROP] at line " + str(line) + ": use of '" + vname + "' after drop() (hint: prefer { ... } block scopes or container .delete() over manual drop())")
+        }
+    }
+
+    # --- Expression checker ---
+    func checkExpr(id: int, allowDroppedIdent: bool) -> str {
+        if id < 0 { return "nil" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident {
+            if !allowDroppedIdent { this.checkReadIdent(n.s1, n.line) }
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.Unary {
+            this.checkExpr(n.a, false)
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.Binary {
+            this.checkExpr(n.a, false)
+            this.checkExpr(n.b, false)
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.Field {
+            this.checkExpr(n.a, false)
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.Index {
+            this.checkExpr(n.a, false)
+            this.checkExpr(n.b, false)
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.NewGen {
+            # Reject containers holding borrowed views: list<StrSpan>(), Map<K, StrSpan>()
+            if n.s1 == "list" && this.isSpanType(n.s2) {
+                this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type '" + n.s2 + "' inside list")
+            }
+            if n.s1 == "Map" {
+                i = 0
+                while i < len(n.s2) {
+                    if n.s2[i] == "," {
+                        vt = n.s2.readN(i + 1, len(n.s2) - 1 - i).toStr().trim()
+                        if this.isSpanType(vt) {
+                            this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type '" + vt + "' inside Map")
+                        }
+                        break
+                    }
+                    i += 1
+                }
+            }
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.ListLit {
+            for i in range(len(n.kids)) {
+                et = this.checkExpr(n.kids[i], false)
+                if this.isSpanType(et) {
+                    this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in list literal")
+                }
+            }
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.TupleLit {
+            for i in range(len(n.kids)) { this.checkExpr(n.kids[i], false) }
+            return "tuple"
+        }
+        if n.kind == NodeKind.UpFlow {
+            cn = this.p.nodes[n.a]
+            for i in range(len(cn.kids)) {
+                at = this.checkExpr(cn.kids[i], false)
+                if !this.isSendable(at) {
+                    this.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot pass non-Sendable type '" + at + "' across thread boundary in up flow (hint: pass scalar/str fields or communicate via Pipe)")
+                }
+            }
+            rt = this.inferExprTy(n.a)
+            if !this.isSendable(rt) {
+                this.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot return non-Sendable type '" + rt + "' across thread boundary in up flow (hint: return a scalar, str, or enum value)")
+            }
+            return "upflow<" + rt + ">"
+        }
+        if n.kind == NodeKind.DownFlow {
+            this.checkExpr(n.a, false)
+            an = this.p.nodes[n.a]
+            if an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
+                if this.flowState.has(an.s1) && this.flowState[an.s1] == 1 {
+                    this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + an.s1 + "' was already consumed by down")
+                }
+                this.flowState[an.s1] = 1
+            }
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn == "is_alive" {
+                for i in range(len(n.kids)) { this.checkExpr(n.kids[i], true) }
+                return "bool"
+            }
+            if cn == "freeze" && len(n.kids) >= 1 {
+                ft = this.checkExpr(n.kids[0], false)
+                kn = this.p.nodes[n.kids[0]]
+                if kn.kind == NodeKind.Ident && this.isVarActive(kn.s1) && this.aliasGroup.has(kn.s1) {
+                    fg = this.aliasGroup[kn.s1]
+                    if fg >= 0 && fg < len(this.frozenGrp) { this.frozenGrp[fg] = 1 }
+                }
+                if ft.startsWith("Frozen<") { return ft }
+                return "Frozen<" + ft + ">"
+            }
+            if cn == "list_fill" && len(n.kids) >= 2 {
+                this.checkExpr(n.kids[0], false)
+                ft = this.checkExpr(n.kids[1], false)
+                if this.isSpanType(ft) {
+                    this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in listFill()")
+                }
+                return "list<" + ft + ">"
+            }
+            isCtor = this.tc.clsIds.has(n.s1)
+            for i in range(len(n.kids)) {
+                at = this.checkExpr(n.kids[i], false)
+                if isCtor && this.isSpanType(at) {
+                    this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot pass borrowed view into class constructor '" + n.s1 + "'")
+                }
+            }
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            rn = this.p.nodes[n.a]
+            # Handle (f1, f2).down_all()
+            if m == "down_all" && rn.kind == NodeKind.TupleLit {
+                for i in range(len(rn.kids)) {
+                    this.checkExpr(rn.kids[i], false)
+                    kn = this.p.nodes[rn.kids[i]]
+                    if kn.kind == NodeKind.Ident && this.isVarActive(kn.s1) {
+                        if this.flowState.has(kn.s1) && this.flowState[kn.s1] == 1 {
+                            this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed")
+                        }
+                        this.flowState[kn.s1] = 1
+                    }
+                }
+                return "tuple"
+            }
+            recvT = this.checkExpr(n.a, false)
+            for i in range(len(n.kids)) {
+                at = this.checkExpr(n.kids[i], false)
+                if m == "push" && this.isSpanType(at) {
+                    this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot push borrowed view into list")
+                }
+            }
+            if rn.kind == NodeKind.Ident && this.isVarActive(rn.s1) {
+                if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "append" || m == "append_byte" {
+                    this.checkMutateOwner(rn.s1, n.line)
+                }
+                if recvT.startsWith("upflow<") && (m == "down" || m == "wait" || m == "detach") {
+                    if m == "down" && this.flowState.has(rn.s1) && this.flowState[rn.s1] == 1 {
+                        this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + rn.s1 + "' was already consumed")
+                    }
+                    this.flowState[rn.s1] = 1
+                }
+            }
+            return this.inferExprTy(id)
+        }
+        return this.inferExprTy(id)
+    }
+
+    # --- Statement checker ---
+    func checkBlockStmts(bid: int) -> nil {
+        if bid < 0 { return }
+        b = this.p.nodes[bid]
+        if b.kind != NodeKind.Block {
+            this.checkStmt(bid)
+            return
+        }
+        this.pushScope()
+        this.remBlks.push(bid)
+        this.remNextIdx.push(0)
+        slotIdx = len(this.remNextIdx) - 1
+        for i in range(len(b.kids)) {
+            this.remNextIdx[slotIdx] = i + 1
+            this.checkStmt(b.kids[i])
+        }
+        this.remBlks.pop()
+        this.remNextIdx.pop()
+        this.popScope(b.line)
+    }
+
+    func checkStmt(id: int) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            this.checkBlockStmts(id)
+            return
+        }
+        if n.kind == NodeKind.VarAssign {
+            rt = this.checkExpr(n.a, false)
+            vname = n.s1
+            vty = rt
+            if n.s2 != "" { vty = n.s2 }
+            wasActive = this.isVarActive(vname)
+            if wasActive {
+                # Reassigning an existing variable
+                oldTy = this.vars[vname]
+                if oldTy.startsWith("upflow<") && this.flowState.has(vname) && this.flowState[vname] == 0 {
+                    this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": overwriting unsettled upflow '" + vname + "'")
+                }
+                if n.i1 == TokKind.Assign {
+                    this.checkMutateOwner(vname, n.line)
+                }
+            } else {
+                this.bindVar(vname, vty)
+            }
+            if vty.startsWith("upflow<") {
+                this.flowState[vname] = 0
+            }
+            # Span borrow escape & root tracking
+            if this.isSpanType(vty) || this.isSpanType(rt) {
+                root = this.resolveSpanRoot(n.a)
+                rdep = this.resolveSpanDepth(root)
+                vdep = this.varDepth[vname]
+                if rdep > vdep {
+                    this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": borrowed view '" + vname + "' cannot outlive its owner '" + root + "'")
+                }
+                this.spanRoot[vname] = root
+                this.spanRootDepth[vname] = rdep
+            } else if wasActive {
+                this.spanRoot[vname] = ""
+                this.spanRootDepth[vname] = -1
+            }
+            # Alias group linking for heap handles
+            if this.isHeapHandle(vty) {
+                rhsN = this.p.nodes[n.a]
+                if rhsN.kind == NodeKind.Ident && this.isVarActive(rhsN.s1) && this.aliasGroup.has(rhsN.s1) {
+                    this.aliasGroup[vname] = this.aliasGroup[rhsN.s1]
+                } else if rhsN.kind == NodeKind.Call && !this.exprIsFresh(n.a) {
+                    # Non-fresh call may return an alias of one of its handle arguments
+                    linked = false
+                    for ai in range(len(rhsN.kids)) {
+                        ak = this.p.nodes[rhsN.kids[ai]]
+                        if ak.kind == NodeKind.Ident && this.isVarActive(ak.s1) && this.aliasGroup.has(ak.s1) && this.isHeapHandle(this.vars[ak.s1]) {
+                            this.aliasGroup[vname] = this.aliasGroup[ak.s1]
+                            linked = true
+                            break
+                        }
+                    }
+                    if !linked { this.aliasGroup[vname] = this.newGroup() }
+                } else {
+                    this.aliasGroup[vname] = this.newGroup()
+                }
+            }
+            return
+        }
+        if n.kind == NodeKind.FieldAssign {
+            this.checkExpr(n.a, false)
+            vt = this.checkExpr(n.b, false)
+            if this.isSpanType(vt) {
+                this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into class field '." + n.s1 + "'")
+            }
+            objN = this.p.nodes[n.a]
+            if objN.kind == NodeKind.Ident { this.checkMutateOwner(objN.s1, n.line) }
+            return
+        }
+        if n.kind == NodeKind.IndexAssign {
+            this.checkExpr(n.a, false)
+            this.checkExpr(n.b, false)
+            vt = this.checkExpr(n.c, false)
+            if this.isSpanType(vt) {
+                this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into container element")
+            }
+            contN = this.p.nodes[n.a]
+            if contN.kind == NodeKind.Ident { this.checkMutateOwner(contN.s1, n.line) }
+            return
+        }
+        if n.kind == NodeKind.ReturnStmt {
+            if n.a >= 0 {
+                rt = this.checkExpr(n.a, false)
+                if this.isSpanType(this.curRetTy) || this.isSpanType(rt) {
+                    root = this.resolveSpanRoot(n.a)
+                    if root != "__STATIC__" {
+                        this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot return borrowed view from function (hint: return an owned copy with .toStr() or .toList())")
+                    }
+                }
+                rn = this.p.nodes[n.a]
+                if rn.kind == NodeKind.Ident && this.isVarActive(rn.s1) && this.vars.has(rn.s1) && this.vars[rn.s1].startsWith("upflow<") {
+                    this.flowState[rn.s1] = 1
+                }
+            }
+            this.checkUnhandledInScope(true, n.line)
+            return
+        }
+        if n.kind == NodeKind.DropStmt {
+            this.checkExpr(n.a, true)
+            dn = this.p.nodes[n.a]
+            if dn.kind == NodeKind.Ident && this.isVarActive(dn.s1) {
+                this.checkMutateOwner(dn.s1, n.line)
+                if this.aliasGroup.has(dn.s1) {
+                    g = this.aliasGroup[dn.s1]
+                    if g >= 0 && g < len(this.droppedGrp) {
+                        if this.droppedGrp[g] == 1 {
+                            this.errs.push("compile error [E_DOUBLE_DROP] at line " + str(n.line) + ": '" + dn.s1 + "' was already dropped")
+                        } else {
+                            this.droppedGrp[g] = 1
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if n.kind == NodeKind.ExprStmt {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.UpFlow {
+                this.checkExpr(n.a, false)
+                this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": discarded upflow must be bound and settled with down")
+                return
+            }
+            this.checkExpr(n.a, false)
+            return
+        }
+        if n.kind == NodeKind.AssertStmt {
+            this.checkExpr(n.a, false)
+            if n.b >= 0 { this.checkExpr(n.b, false) }
+            return
+        }
+        if n.kind == NodeKind.ThrowStmt {
+            if n.a >= 0 { this.checkExpr(n.a, false) }
+            return
+        }
+        if n.kind == NodeKind.IfStmt {
+            this.checkExpr(n.a, false)
+            snapDrop = this.cloneIntList(this.droppedGrp)
+            snapFrz = this.cloneIntList(this.frozenGrp)
+            this.checkBlockStmts(n.b)
+            this.restoreIntList(this.droppedGrp, snapDrop)
+            this.restoreIntList(this.frozenGrp, snapFrz)
+            if n.c >= 0 {
+                this.checkBlockStmts(n.c)
+                this.restoreIntList(this.droppedGrp, snapDrop)
+                this.restoreIntList(this.frozenGrp, snapFrz)
+            }
+            return
+        }
+        if n.kind == NodeKind.WhileStmt {
+            this.checkExpr(n.a, false)
+            this.loopConds.push(n.a)
+            this.loopBodies.push(n.b)
+            this.loopDepths.push(this.curDepth + 1)
+            snapDrop = this.cloneIntList(this.droppedGrp)
+            snapFrz = this.cloneIntList(this.frozenGrp)
+            this.checkBlockStmts(n.b)
+            this.restoreIntList(this.droppedGrp, snapDrop)
+            this.restoreIntList(this.frozenGrp, snapFrz)
+            this.loopConds.pop()
+            this.loopBodies.pop()
+            this.loopDepths.pop()
+            return
+        }
+        if n.kind == NodeKind.ForStmt {
+            this.pushScope()
+            if n.a >= 0 { this.checkExpr(n.a, false) }
+            if n.b >= 0 { this.checkExpr(n.b, false) }
+            if n.s2 != "" { this.bindVar(n.s2, "int") }
+            if n.i1 == 0 {
+                this.bindVar(n.s1, "int")
+            } else {
+                itT = this.tc.stripFrozen(this.inferExprTy(n.a))
+                if itT == "str" { this.bindVar(n.s1, "str") }
+                else { this.bindVar(n.s1, this.tc.arrayElemType(itT)) }
+            }
+            this.loopConds.push(n.a)
+            this.loopBodies.push(n.c)
+            this.loopDepths.push(this.curDepth + 1)
+            snapDrop = this.cloneIntList(this.droppedGrp)
+            snapFrz = this.cloneIntList(this.frozenGrp)
+            this.checkBlockStmts(n.c)
+            this.restoreIntList(this.droppedGrp, snapDrop)
+            this.restoreIntList(this.frozenGrp, snapFrz)
+            this.loopConds.pop()
+            this.loopBodies.pop()
+            this.loopDepths.pop()
+            this.popScope(n.line)
+            return
+        }
+        if n.kind == NodeKind.MatchStmt {
+            this.checkExpr(n.a, false)
+            snapDrop = this.cloneIntList(this.droppedGrp)
+            snapFrz = this.cloneIntList(this.frozenGrp)
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                for k in range(len(arm.kids)) { this.checkExpr(arm.kids[k], false) }
+                this.checkBlockStmts(arm.a)
+                this.restoreIntList(this.droppedGrp, snapDrop)
+                this.restoreIntList(this.frozenGrp, snapFrz)
+            }
+            return
+        }
+        if n.kind == NodeKind.TryCatch {
+            snapDrop = this.cloneIntList(this.droppedGrp)
+            snapFrz = this.cloneIntList(this.frozenGrp)
+            this.checkBlockStmts(n.a)
+            this.restoreIntList(this.droppedGrp, snapDrop)
+            this.restoreIntList(this.frozenGrp, snapFrz)
+            if n.b >= 0 {
+                this.pushScope()
+                if n.s1 != "" { this.bindVar(n.s1, "Error") }
+                this.checkBlockStmts(n.b)
+                this.popScope(n.line)
+                this.restoreIntList(this.droppedGrp, snapDrop)
+                this.restoreIntList(this.frozenGrp, snapFrz)
+            }
+            if n.c >= 0 { this.checkBlockStmts(n.c) }
+            return
+        }
+        if n.kind == NodeKind.OutStmt {
+            if n.i1 == 1 { this.checkBlockStmts(n.a) } else { this.checkExpr(n.a, false) }
+            return
+        }
+        if n.kind == NodeKind.MultiAssign {
+            this.checkExpr(n.a, false)
+            rhs = this.p.nodes[n.a]
+            if rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all" {
+                tup = this.p.nodes[rhs.a]
+                for i in range(len(n.slist)) {
+                    vt = "int"
+                    if i < len(tup.kids) {
+                        ft = this.inferExprTy(tup.kids[i])
+                        if ft.startsWith("upflow<") { vt = ft.readN(7, len(ft) - 8).toStr() }
+                    }
+                    this.bindVar(n.slist[i], vt)
+                }
+            } else {
+                for i in range(len(n.slist)) { this.bindVar(n.slist[i], "int") }
+            }
+            return
+        }
+        if n.kind == NodeKind.WithStmt {
+            rt = this.checkExpr(n.a, false)
+            baseT = this.tc.stripOpt(this.tc.stripFrozen(rt))
+            if this.tc.clsIds.has(baseT) && !this.tc.fnRets.has(baseT + "__close") {
+                this.errs.push("compile error [E_WITH_NO_CLOSE] at line " + str(n.line) + ": class '" + baseT + "' used in with statement must define a close() method (hint: add 'func close()' to class " + baseT + ")")
+            }
+            this.pushScope()
+            if n.s1 != "" { this.bindVar(n.s1, rt) }
+            this.checkBlockStmts(n.b)
+            this.popScope(n.line)
+            return
+        }
+    }
+
+    func checkFunc(fid: int) {
+        fn = this.p.nodes[fid]
+        this.curRetTy = fn.s2
+        this.curDepth = 0
+        this.vars = Map<str, str>()
+        this.varDepth = Map<str, int>()
+        this.scopeStack = list<str>()
+        this.activeList = list<str>()
+        this.spanRoot = Map<str, str>()
+        this.spanRootDepth = Map<str, int>()
+        this.flowState = Map<str, int>()
+        this.aliasGroup = Map<str, int>()
+        this.droppedGrp = list<int>()
+        this.frozenGrp = list<int>()
+        this.remBlks = list<int>()
+        this.remNextIdx = list<int>()
+        this.loopBodies = list<int>()
+        this.loopConds = list<int>()
+        this.loopDepths = list<int>()
+
+        for i in range(len(fn.slist)) {
+            this.bindVar(fn.slist[i], fn.tlist[i])
+            if this.isSpanType(fn.tlist[i]) {
+                this.spanRoot[fn.slist[i]] = fn.slist[i]
+                this.spanRootDepth[fn.slist[i]] = 0
+            }
+        }
+        if fn.a >= 0 {
+            this.checkBlockStmts(fn.a)
+        }
+        this.checkUnhandledInScope(true, fn.line)
+    }
+
+    func checkProgram() {
+        # 1. Verify no class field stores a borrowed view type (Span<T> / StrSpan)
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            for f in range(len(cn.tlist)) {
+                ft = cn.tlist[f]
+                if this.isSpanType(ft) {
+                    this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(cn.line) + ": cannot store borrowed view type '" + ft + "' in class field '" + cn.s1 + "." + cn.slist[f] + "'")
+                }
+            }
+        }
+        # 2. Compute interprocedural return provenance (Fresh vs Aliased)
+        this.computeReturnProvenance()
+        # 3. Check all class methods, top-level functions, and tests
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            for m in range(len(cn.kids)) {
+                this.checkFunc(cn.kids[m])
+            }
+        }
+        for i in range(len(this.p.funcs)) {
+            this.checkFunc(this.p.funcs[i])
+        }
+        for i in range(len(this.p.tests)) {
+            this.checkFunc(this.p.tests[i])
+        }
+    }
+}

@@ -1,0 +1,193 @@
+# Compile-Time Static Safety Rejection Suite
+# Verifies that borrow escapes, view/owner mutation conflicts, non-Sendable thread crossings,
+# linear upflow violations, use-after-drop, double-drop, Frozen<T> alias mutation, and
+# missing with.close() are ALL rejected at compile time with zero runtime overhead.
+
+import os
+import file
+import process
+
+func assertCompileReject(upBin: str, idx: int, code: str, wantErr: str) {
+    p = "/tmp/up_ct_safety_" + str(idx) + ".up"
+    outF = "/tmp/up_ct_safety_" + str(idx) + ".out"
+    file.writeAll(p, code)
+    rc = process.exec(upBin + " check " + p + " >" + outF + " 2>&1")
+    assert rc != 0
+    diag = file.readAll(outF)
+    assert diag.contains(wantErr)
+}
+
+test "compile-time: Span<T> and StrSpan escape rejections (E_BORROW_ESCAPE)" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" {
+        if file.exists("/tmp/up3") { upBin = "/tmp/up3" }
+        else { upBin = "./up" }
+    }
+    # 1. Return local list Span<int>
+    assertCompileReject(upBin, 1, """
+func bad() -> Span<int> { xs = [1, 2, 3]; return xs.readN(0, 2) }
+func main() { s = bad(); print(s[0]) }
+""", "E_BORROW_ESCAPE")
+
+    # 2. Return local dynamic StrSpan
+    assertCompileReject(upBin, 2, """
+func bad(n: int) -> StrSpan { s = "hi_" + str(n); return s.readN(0, 2) }
+func main() { v = bad(1); print(v.toStr()) }
+""", "E_BORROW_ESCAPE")
+
+    # 3. Store StrSpan in class field
+    assertCompileReject(upBin, 3, """
+class Holder { view: StrSpan }
+func main() { print(1) }
+""", "E_BORROW_ESCAPE")
+
+    # 4. Store Span in list<Span<int>> or list literal
+    assertCompileReject(upBin, 4, """
+func main() { xs = [1, 2, 3]; sp = xs.readN(0, 2); bag = [sp]; print(len(bag)) }
+""", "E_BORROW_ESCAPE")
+
+    # 5. Store StrSpan in Map<str, StrSpan>
+    assertCompileReject(upBin, 5, """
+func main() { m = Map<str, StrSpan>(); print(m.len()) }
+""", "E_BORROW_ESCAPE")
+
+    # 6. Assign inner-scope Span to outer-scope variable
+    assertCompileReject(upBin, 6, """
+func main() {
+    base = [10, 20, 30]
+    outer = base.readN(0, 1)
+    {
+        inner = [1, 2, 3]
+        outer = inner.readN(0, 2)
+    }
+    print(outer[0])
+}
+""", "E_BORROW_ESCAPE")
+
+    # 7. Store Span via listFill
+    assertCompileReject(upBin, 7, """
+func main() { xs = [1, 2]; sp = xs.readN(0, 1); ys = listFill(2, sp); print(len(ys)) }
+""", "E_BORROW_ESCAPE")
+}
+
+test "compile-time: view mutation conflict rejections (E_BORROW_MUT)" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" {
+        if file.exists("/tmp/up3") { upBin = "/tmp/up3" }
+        else { upBin = "./up" }
+    }
+    # 1. push while Span is still used later
+    assertCompileReject(upBin, 10, """
+func main() { xs = [1, 2, 3]; sp = xs.readN(0, 2); xs.push(4); print(sp[0]) }
+""", "E_BORROW_MUT")
+
+    # 2. pop while chained sub-Span is still used later
+    assertCompileReject(upBin, 11, """
+func main() { xs = [1, 2, 3]; sp = xs.readN(0, 3); sub = sp.readN(1, 1); _ = xs.pop(); print(sub[0]) }
+""", "E_BORROW_MUT")
+
+    # 3. Reassign owner while Span is still used later
+    assertCompileReject(upBin, 12, """
+func main() { xs = [1, 2, 3]; sp = xs.readN(0, 2); xs = [9, 8]; print(sp[0]) }
+""", "E_BORROW_MUT")
+
+    # 4. Mutate owner through alias while Span is still used later
+    assertCompileReject(upBin, 13, """
+func main() { xs = [1, 2, 3]; ys = xs; sp = xs.readN(0, 2); ys.push(4); print(sp[0]) }
+""", "E_BORROW_MUT")
+
+    # 5. Mutate element while Span is live
+    assertCompileReject(upBin, 14, """
+func main() { xs = [1, 2, 3]; sp = xs.readN(0, 2); xs[0] = 99; print(sp[0]) }
+""", "E_BORROW_MUT")
+
+    # 6. Mutate owner inside loop while outer Span is read on next iteration
+    assertCompileReject(upBin, 15, """
+func main() {
+    xs = [1, 2, 3]
+    sp = xs.readN(0, 2)
+    for i in range(3) {
+        print(sp[0])
+        xs.push(i)
+    }
+}
+""", "E_BORROW_MUT")
+}
+
+test "compile-time: Sendable, linear upflow, drop, freeze, and with rejections" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" {
+        if file.exists("/tmp/up3") { upBin = "/tmp/up3" }
+        else { upBin = "./up" }
+    }
+    # Non-Sendable class argument to upflow
+    assertCompileReject(upBin, 20, """
+class Node { v: int; func init(v: int) { this.v = v } }
+func worker(n: Node) -> int { return n.v }
+func main() { n = Node(1); f = up worker(n); print(down f) }
+""", "E_NOT_SENDABLE")
+
+    # Non-Sendable class return from upflow
+    assertCompileReject(upBin, 21, """
+class Node { v: int; func init(v: int) { this.v = v } }
+func makeNode(x: int) -> Node { return Node(x) }
+func main() { f = up makeNode(1); r = down f; print(r.v) }
+""", "E_NOT_SENDABLE")
+
+    # Non-Sendable list argument to upflow
+    assertCompileReject(upBin, 22, """
+func sumList(xs: list<int>) -> int { return len(xs) }
+func main() { xs = [1, 2]; f = up sumList(xs); print(down f) }
+""", "E_NOT_SENDABLE")
+
+    # Unhandled upflow at block exit
+    assertCompileReject(upBin, 23, """
+func work(x: int) -> int { return x + 1 }
+func main() { f = up work(1) }
+""", "E_FLOW_UNHANDLED")
+
+    # Discarded upflow statement
+    assertCompileReject(upBin, 24, """
+func work(x: int) -> int { return x + 1 }
+func main() { up work(1) }
+""", "E_FLOW_UNHANDLED")
+
+    # Double down on same upflow
+    assertCompileReject(upBin, 25, """
+func work(x: int) -> int { return x + 1 }
+func main() { f = up work(1); a = down f; b = down f; print(a, b) }
+""", "E_FLOW_CONSUMED")
+
+    # Use after drop (direct and via static alias)
+    assertCompileReject(upBin, 26, """
+class Box { v: int; func init(v: int) { this.v = v } }
+func main() { a = Box(1); drop(a); print(a.v) }
+""", "E_USE_AFTER_DROP")
+
+    assertCompileReject(upBin, 27, """
+class Box { v: int; func init(v: int) { this.v = v } }
+func echoBox(b: Box) -> Box { return b }
+func main() { a = Box(1); b = echoBox(a); drop(a); print(b.v) }
+""", "E_USE_AFTER_DROP")
+
+    # Double drop
+    assertCompileReject(upBin, 28, """
+class Box { v: int; func init(v: int) { this.v = v } }
+func main() { a = Box(1); b = a; drop(a); drop(b) }
+""", "E_DOUBLE_DROP")
+
+    # Mutate Frozen<T> or original alias after freeze()
+    assertCompileReject(upBin, 29, """
+func main() { xs = [1, 2]; fx = freeze(xs); fx.push(3) }
+""", "E_FROZEN_MUT")
+
+    assertCompileReject(upBin, 30, """
+func main() { xs = [1, 2]; fx = freeze(xs); xs.push(3); print(fx[0]) }
+""", "E_FROZEN_MUT")
+
+    # with target missing close()
+    assertCompileReject(upBin, 31, """
+class Plain { v: int; func init(v: int) { this.v = v } }
+func main() { with Plain(1) as p { print(p.v) } }
+""", "E_WITH_NO_CLOSE")
+}

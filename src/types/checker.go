@@ -205,6 +205,16 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 				c.errorf(ref.Pos, "Frozen expects 1 type argument (Frozen<T>), got %d", len(ref.TypeArgs))
 				return TypeInvalid
 			}
+		case "StrSpan":
+			base = TypeString
+		case "Span":
+			if len(ref.TypeArgs) == 1 {
+				et := c.resolveTypeRef(ref.TypeArgs[0])
+				base = ListOf(et)
+			} else {
+				c.errorf(ref.Pos, "Span expects 1 type argument (Span<T>), got %d", len(ref.TypeArgs))
+				return TypeInvalid
+			}
 		case "Weak":
 			if len(ref.TypeArgs) == 1 {
 				et := c.resolveTypeRef(ref.TypeArgs[0])
@@ -2313,7 +2323,7 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				wt = wt.Elem
 			}
 			switch fa.Field {
-			case "is_alive":
+			case "is_alive", "isAlive":
 				c.setCallTarget(call, &CallTarget{Kind: CallWeakMethod, BuiltinName: "is_alive", ListElem: wt.Elem})
 				return TypeBool
 			case "lock":
@@ -2369,7 +2379,18 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 		// 1.2 Built-in string instance methods (contains, starts_with, slice, split, replace, trim, ...)
 		unwrappedObj := objType.UnwrapFreeze()
 		if unwrappedObj.Kind == KindString {
-			if fa.Field == "to_float" && len(argTypes) == 1 {
+			if (fa.Field == "readN" || fa.Field == "read_n") && len(argTypes) == 2 {
+				if !argTypes[0].IsInteger() || !argTypes[1].IsInteger() {
+					c.errorf(call.Pos, "str.%s(offset, n) expects two integer arguments", fa.Field)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "str_read_n"})
+				return TypeString
+			}
+			if (fa.Field == "toStr" || fa.Field == "to_str") && len(argTypes) == 0 {
+				c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "str_to_str"})
+				return TypeString
+			}
+			if (fa.Field == "to_float" || fa.Field == "toFloat") && len(argTypes) == 1 {
 				if !argTypes[0].IsInteger() {
 					c.errorf(call.Pos, "str.to_float(precision) expects an integer precision, got %s", argTypes[0])
 				}
@@ -2386,7 +2407,7 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 		// 1.3 Built-in primitive chaining methods (e.g. val.to_float(2), val.to_float(), val.to_int(), val.to_str())
 		if unwrappedObj.IsNumeric() || unwrappedObj.Kind == KindBool {
 			switch fa.Field {
-			case "to_float":
+			case "to_float", "toFloat":
 				if len(argTypes) == 0 && unwrappedObj.IsNumeric() {
 					c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "to_float"})
 					return TypeFloat
@@ -2400,14 +2421,14 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				}
 				c.errorf(call.Pos, "%s.to_float() expects 0 arguments (returns float) or 1 integer precision argument (returns formatted str)", unwrappedObj)
 				return TypeInvalid
-			case "to_int":
+			case "to_int", "toInt":
 				if len(argTypes) == 0 {
 					c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "to_int"})
 					return TypeInt
 				}
 				c.errorf(call.Pos, "%s.to_int() takes no arguments", unwrappedObj)
 				return TypeInvalid
-			case "to_str":
+			case "to_str", "toStr":
 				if len(argTypes) == 0 {
 					c.setCallTarget(call, &CallTarget{Kind: CallPrimMethod, BuiltinName: "to_str"})
 					return TypeString
@@ -3040,7 +3061,7 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "assert_no_leak"})
 		return TypeNil, true
 
-	case "list_fill":
+	case "list_fill", "listFill":
 		if len(argTypes) != 2 {
 			c.errorf(call.Pos, "list_fill(count, fill) expects 2 arguments, got %d", len(argTypes))
 			return TypeInvalid, true
@@ -3100,7 +3121,7 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		return TypeString, true
 
-	case "clock_ms":
+	case "clock_ms", "clockMs":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "clock_ms"})
 		if len(argTypes) != 0 {
 			c.errorf(call.Pos, "clock_ms() takes no arguments")
@@ -3149,7 +3170,7 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		return TypeString, true
 
-	case "is_alive":
+	case "is_alive", "isAlive":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "is_alive"})
 		if len(argTypes) != 1 || (!argTypes[0].IsHeapHandle() && argTypes[0].Kind != KindWeak && argTypes[0].Kind != KindInvalid) {
 			c.errorf(call.Pos, "is_alive() expects 1 class, list, or weak handle argument")
@@ -3164,7 +3185,7 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		return WeakOf(argTypes[0]), true
 
-	case "mem_live":
+	case "mem_live", "memLive":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "mem_live"})
 		if len(argTypes) != 0 {
 			c.errorf(call.Pos, "mem_live() takes no arguments")
@@ -3185,7 +3206,7 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		return TypeBool, true
 
-	case "mem_freed":
+	case "mem_freed", "memFreed":
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "mem_freed"})
 		if len(argTypes) != 0 {
 			c.errorf(call.Pos, "mem_freed() takes no arguments")

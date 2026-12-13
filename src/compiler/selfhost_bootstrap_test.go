@@ -94,3 +94,54 @@ func TestSelfHostThreeStageBootstrap(t *testing.T) {
 		t.Fatalf("unexpected upc3 test output:\n%s", s)
 	}
 }
+
+func TestSelfHostSrcUpThreeStageBootstrap(t *testing.T) {
+	root := filepath.Join("..", "..")
+	srcPath := filepath.Join(root, "src_up", "main.up")
+	if _, err := os.Stat(srcPath); err != nil {
+		t.Fatalf("missing src_up compiler %s: %v", srcPath, err)
+	}
+
+	tmp := t.TempDir()
+	up1 := filepath.Join(tmp, "up1")
+	up2 := filepath.Join(tmp, "up2")
+	up3 := filepath.Join(tmp, "up3")
+	stage2LL := filepath.Join(tmp, "stage2.ll")
+	stage3LL := filepath.Join(tmp, "stage3.ll")
+
+	srcBytes, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatalf("read src_up main: %v", err)
+	}
+	if _, err := compiler.BuildSourceWithDir(string(srcBytes), filepath.Dir(srcPath), codegen.BuildOptions{
+		OutputPath: up1,
+		OptLevel:   "2",
+	}); err != nil {
+		t.Fatalf("stage 0 -> up1 failed: %v", err)
+	}
+
+	run := func(bin string, args ...string) {
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s %v failed: %v\n%s", bin, args, err, string(out))
+		}
+	}
+
+	run(up1, "emit-llvm", "-o", stage2LL, "src_up/main.up")
+	run(up1, "build", "-O2", "--no-cache", "-o", up2, "src_up/main.up")
+	run(up2, "emit-llvm", "-o", stage3LL, "src_up/main.up")
+	run(up2, "build", "-O2", "--no-cache", "-o", up3, "src_up/main.up")
+
+	h2 := sha256File(t, stage2LL)
+	h3 := sha256File(t, stage3LL)
+	if h2 != h3 {
+		t.Fatalf("src_up bootstrap IR fixed-point mismatch: stage2.ll=%s != stage3.ll=%s", h2, h3)
+	}
+	b2 := sha256File(t, up2)
+	b3 := sha256File(t, up3)
+	if b2 != b3 {
+		t.Fatalf("src_up bootstrap binary fixed-point mismatch: up2=%s != up3=%s", b2, b3)
+	}
+	t.Logf("src_up 3-stage fixed point verified: ir=%s bin=%s", h2, b2)
+}

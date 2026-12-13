@@ -4,6 +4,37 @@ import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
 
+func upCanonBuiltin(s: str) -> str {
+    match s {
+        "readN" => return "read_n"
+        "isAlive" => return "is_alive"
+        "toStr" => return "to_str"
+        "toInt" => return "to_int"
+        "toFloat" => return "to_float"
+        "toBytes" => return "to_bytes"
+        "toArray" => return "to_array"
+        "toList" => return "to_list"
+        "startsWith" => return "starts_with"
+        "endsWith" => return "ends_with"
+        "byteAt" => return "byte_at"
+        "memLive" => return "mem_live"
+        "memFreed" => return "mem_freed"
+        "memStrLive" => return "mem_str_live"
+        "memScopeSlots" => return "mem_scope_slots"
+        "memScopeRegions" => return "mem_scope_regions"
+        "mapCap" => return "map_cap"
+        "clockMs" => return "clock_ms"
+        "listFill" => return "list_fill"
+        "readAll" => return "read_all"
+        "writeAll" => return "write_all"
+        "appendByte" => return "append_byte"
+        "downAll" => return "down_all"
+        "assertEq" => return "assert_eq"
+        "assertNoLeak" => return "assert_no_leak"
+        _ => return s
+    }
+}
+
 class Symbol {
     kind: str
     name: str
@@ -23,6 +54,7 @@ class Symbol {
 class TypeChecker {
     p: Parser
     fnRets: Map<str, str>
+    fnReturnsFresh: Map<str, int>
     clsFields: Map<str, list<str>>
     clsFtypes: Map<str, list<str>>
     clsIds: Map<str, int>
@@ -30,12 +62,16 @@ class TypeChecker {
     enumIsStr: Map<str, int>
     enumVals: Map<str, str>
     vars: Map<str, str>
+    varDepth: Map<str, int>
+    scopeStack: list<str>
+    curDepth: int
     symbols: list<Symbol>
     errs: list<str>
 
     func init(p: Parser) {
         this.p = p
         this.fnRets = Map<str, str>()
+        this.fnReturnsFresh = Map<str, int>()
         this.clsFields = Map<str, list<str>>()
         this.clsFtypes = Map<str, list<str>>()
         this.clsIds = Map<str, int>()
@@ -43,8 +79,44 @@ class TypeChecker {
         this.enumIsStr = Map<str, int>()
         this.enumVals = Map<str, str>()
         this.vars = Map<str, str>()
+        this.varDepth = Map<str, int>()
+        this.scopeStack = list<str>()
+        this.curDepth = 0
         this.symbols = list<Symbol>()
         this.errs = list<str>()
+    }
+
+    func pushScope() {
+        this.curDepth += 1
+        this.scopeStack.push("__MARK__")
+    }
+
+    func popScope() {
+        while len(this.scopeStack) > 0 {
+            top = this.scopeStack.pop()
+            if top == "__MARK__" { break }
+            this.varDepth[top] = -1
+        }
+        this.curDepth -= 1
+    }
+
+    func isVarActive(name: str) -> bool {
+        return this.varDepth.has(name) && this.varDepth[name] >= 0
+    }
+
+    func bindVar(name: str, ty: str) {
+        if !this.isVarActive(name) {
+            this.varDepth[name] = this.curDepth
+            this.scopeStack.push(name)
+        }
+        this.vars[name] = ty
+    }
+
+    func stripFrozen(t: str) -> str {
+        if t.startsWith("Frozen<") && len(t) > 8 {
+            return t.slice(7, len(t) - 1)
+        }
+        return t
     }
 
     func isFixedArray(t: str) -> bool {
@@ -106,6 +178,9 @@ class TypeChecker {
             this.registerEnum(this.p.enums[i])
         }
         # 1. Register all classes and methods
+        if len(this.p.classes) >= 960 {
+            this.errs.push("compile error [E_TYPE_LIMIT]: program defines " + str(len(this.p.classes)) + " classes, exceeding runtime descriptor table limit (959)")
+        }
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
             this.clsIds[cn.s1] = i + 1
@@ -146,8 +221,11 @@ class TypeChecker {
     func checkFunc(fid: int) {
         fn = this.p.nodes[fid]
         this.vars = Map<str, str>()
+        this.varDepth = Map<str, int>()
+        this.scopeStack = list<str>()
+        this.curDepth = 0
         for i in range(len(fn.slist)) {
-            this.vars[fn.slist[i]] = fn.tlist[i]
+            this.bindVar(fn.slist[i], fn.tlist[i])
         }
         if fn.a >= 0 {
             this.checkStmt(fn.a)
@@ -158,27 +236,35 @@ class TypeChecker {
         if id < 0 { return }
         n = this.p.nodes[id]
         if n.kind == NodeKind.Block {
+            this.pushScope()
             for i in range(len(n.kids)) {
                 this.checkStmt(n.kids[i])
             }
+            this.popScope()
             return
         }
         if n.kind == NodeKind.VarAssign {
             rt = this.inferExpr(n.a)
             if n.s2 != "" {
-                this.vars[n.s1] = n.s2
-            } else if !this.vars.has(n.s1) {
-                this.vars[n.s1] = rt
+                this.bindVar(n.s1, n.s2)
+            } else if !this.isVarActive(n.s1) {
+                this.bindVar(n.s1, rt)
             }
             return
         }
         if n.kind == NodeKind.FieldAssign {
-            this.inferExpr(n.a)
+            ot = this.inferExpr(n.a)
+            if ot.startsWith("Frozen<") {
+                this.errs.push("compile error [E_FROZEN_MUT] at line " + str(n.line) + ": cannot mutate field of frozen value " + ot)
+            }
             this.inferExpr(n.b)
             return
         }
         if n.kind == NodeKind.IndexAssign {
-            this.inferExpr(n.a)
+            ct = this.inferExpr(n.a)
+            if ct.startsWith("Frozen<") {
+                this.errs.push("compile error [E_FROZEN_MUT] at line " + str(n.line) + ": cannot mutate element of frozen value " + ct)
+            }
             this.inferExpr(n.b)
             this.inferExpr(n.c)
             return
@@ -210,20 +296,22 @@ class TypeChecker {
             return
         }
         if n.kind == NodeKind.ForStmt {
+            this.pushScope()
             if n.a >= 0 { this.inferExpr(n.a) }
             if n.b >= 0 { this.inferExpr(n.b) }
-            if n.s2 != "" { this.vars[n.s2] = "int" }
+            if n.s2 != "" { this.bindVar(n.s2, "int") }
             if n.i1 == 0 {
-                this.vars[n.s1] = "int"
+                this.bindVar(n.s1, "int")
             } else {
-                itT = this.inferExpr(n.a)
+                itT = this.stripFrozen(this.inferExpr(n.a))
                 if itT == "str" {
-                    this.vars[n.s1] = "str"
+                    this.bindVar(n.s1, "str")
                 } else {
-                    this.vars[n.s1] = this.arrayElemType(itT)
+                    this.bindVar(n.s1, this.arrayElemType(itT))
                 }
             }
             this.checkStmt(n.c)
+            this.popScope()
             return
         }
         if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ExprStmt || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.DropStmt {
@@ -237,8 +325,10 @@ class TypeChecker {
         }
         if n.kind == NodeKind.TryCatch {
             this.checkStmt(n.a)
-            if n.s1 != "" { this.vars[n.s1] = "Error" }
+            this.pushScope()
+            if n.s1 != "" { this.bindVar(n.s1, "Error") }
             if n.b >= 0 { this.checkStmt(n.b) }
+            this.popScope()
             if n.c >= 0 { this.checkStmt(n.c) }
             return
         }
@@ -247,16 +337,33 @@ class TypeChecker {
             return
         }
         if n.kind == NodeKind.MultiAssign {
-            this.inferExpr(n.a)
-            for i in range(len(n.slist)) {
-                this.vars[n.slist[i]] = "int"
+            rhs = this.p.nodes[n.a]
+            if rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all" {
+                tup = this.p.nodes[rhs.a]
+                for i in range(len(n.slist)) {
+                    vt = "int"
+                    if i < len(tup.kids) {
+                        ft = this.inferExpr(tup.kids[i])
+                        if ft.startsWith("upflow<") {
+                            vt = ft.slice(7, len(ft) - 1)
+                        }
+                    }
+                    this.bindVar(n.slist[i], vt)
+                }
+            } else {
+                this.inferExpr(n.a)
+                for i in range(len(n.slist)) {
+                    this.bindVar(n.slist[i], "int")
+                }
             }
             return
         }
         if n.kind == NodeKind.WithStmt {
             rt = this.inferExpr(n.a)
-            if n.s1 != "" { this.vars[n.s1] = rt }
+            this.pushScope()
+            if n.s1 != "" { this.bindVar(n.s1, rt) }
             this.checkStmt(n.b)
+            this.popScope()
             return
         }
     }
@@ -270,7 +377,7 @@ class TypeChecker {
         if n.kind == NodeKind.BoolLit { return "bool" }
         if n.kind == NodeKind.NilLit { return "nil" }
         if n.kind == NodeKind.Ident {
-            if this.vars.has(n.s1) { return this.vars[n.s1] }
+            if this.isVarActive(n.s1) { return this.vars[n.s1] }
             return n.s1
         }
         if n.kind == NodeKind.Unary {
@@ -291,12 +398,17 @@ class TypeChecker {
         if n.kind == NodeKind.Call {
             for i in range(len(n.kids)) { this.inferExpr(n.kids[i]) }
             if n.s1 == "str" { return "str" }
-            if n.s1 == "int" || n.s1 == "len" || n.s1 == "clock_ms" || n.s1 == "clockMs" || n.s1 == "mem_live" || n.s1 == "memLive" || n.s1 == "mem_freed" || n.s1 == "memFreed" { return "int" }
+            if n.s1 == "int" || n.s1 == "len" || n.s1 == "clock_ms" || n.s1 == "clockMs" || n.s1 == "mem_live" || n.s1 == "memLive" || n.s1 == "mem_freed" || n.s1 == "memFreed" || n.s1 == "mem_str_live" || n.s1 == "memStrLive" || n.s1 == "mem_scope_slots" || n.s1 == "memScopeSlots" || n.s1 == "mem_scope_regions" || n.s1 == "memScopeRegions" || n.s1 == "map_cap" || n.s1 == "mapCap" { return "int" }
             if n.s1 == "float" || n.s1 == "sqrt" || n.s1 == "abs" { return "float" }
             if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
             if n.s1 == "weak" && len(n.kids) >= 1 {
                 wt = this.stripOpt(this.inferExpr(n.kids[0]))
                 return "Weak<" + wt + ">"
+            }
+            if n.s1 == "freeze" && len(n.kids) >= 1 {
+                ft = this.stripOpt(this.inferExpr(n.kids[0]))
+                if ft.startsWith("Frozen<") { return ft }
+                return "Frozen<" + ft + ">"
             }
             if n.s1 == "StrBuf" { return "StrBuf" }
             if n.s1 == "Error" { return "Error" }
@@ -309,9 +421,15 @@ class TypeChecker {
             return "int"
         }
         if n.kind == NodeKind.MethodCall {
-            rt = this.inferExpr(n.a)
+            rtRaw = this.inferExpr(n.a)
+            isFrz = rtRaw.startsWith("Frozen<")
+            rt = this.stripFrozen(rtRaw)
+            m = upCanonBuiltin(n.s1)
             for i in range(len(n.kids)) { this.inferExpr(n.kids[i]) }
-            if this.isFixedArray(rt) && (n.s1 == "push" || n.s1 == "pop") {
+            if isFrz && (m == "push" || m == "pop" || m == "delete" || m == "clear" || m == "append" || m == "append_byte") {
+                this.errs.push("compile error [E_FROZEN_MUT] at line " + str(n.line) + ": cannot call mutating method ." + n.s1 + "() on " + rtRaw)
+            }
+            if this.isFixedArray(rt) && (m == "push" || m == "pop") {
                 this.errs.push("type error at line " + str(n.line) + ": cannot call ." + n.s1 + "() on fixed-length " + rt)
             }
             if n.s1 == "to_str" || n.s1 == "toStr" || n.s1 == "to_float" || n.s1 == "toFloat" || n.s1 == "slice" || n.s1 == "str" || n.s1 == "read_all" || n.s1 == "readAll" || n.s1 == "env" || n.s1 == "sha256" || n.s1 == "trim" {
@@ -331,7 +449,10 @@ class TypeChecker {
                 if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
                 if n.s1 == "lock" { return rtBase.slice(5, len(rtBase) - 1) + "?" }
             }
-            if n.s1 == "read_n" || n.s1 == "readN" {
+            if m == "to_list" && rtBase.startsWith("Span<") {
+                return "list<" + rtBase.slice(5, len(rtBase) - 1) + ">"
+            }
+            if m == "read_n" {
                 if rtBase == "str" || rtBase == "StrSpan" { return "StrSpan" }
                 if rtBase.startsWith("Span<") { return rtBase }
                 if rtBase.startsWith("list<") || rtBase.startsWith("array[") {
@@ -349,7 +470,7 @@ class TypeChecker {
             return "int"
         }
         if n.kind == NodeKind.Field {
-            ot = this.stripOpt(this.inferExpr(n.a))
+            ot = this.stripOpt(this.stripFrozen(this.inferExpr(n.a)))
             if this.enumIsStr.has(ot) {
                 ek = ot + "." + n.s1
                 if !this.enumVals.has(ek) {
@@ -368,7 +489,7 @@ class TypeChecker {
             return "int"
         }
         if n.kind == NodeKind.Index {
-            ct = this.inferExpr(n.a)
+            ct = this.stripFrozen(this.inferExpr(n.a))
             this.inferExpr(n.b)
             if ct == "str" || ct == "StrSpan" { return "str" }
             if ct.startsWith("Span<") { return ct.slice(5, len(ct) - 1) }

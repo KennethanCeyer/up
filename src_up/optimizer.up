@@ -3,6 +3,7 @@
 import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
+import upCanonBuiltin from types
 
 class Optimizer {
     p: Parser
@@ -32,8 +33,9 @@ class Optimizer {
             return this.exprAllocates(n.a) || this.exprAllocates(n.b)
         }
         if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
             if this.clsNames.has(n.s1) { return true }
-            if n.s1 == "str" || n.s1 == "StrBuf" || n.s1 == "list_fill" || n.s1 == "Error" { return true }
+            if cn == "str" || cn == "StrBuf" || cn == "list_fill" || cn == "Error" { return true }
             if this.fnNeedsScope.has(n.s1) && this.fnNeedsScope[n.s1] == 1 { return true }
             for i in range(len(n.kids)) {
                 if this.exprAllocates(n.kids[i]) { return true }
@@ -41,7 +43,8 @@ class Optimizer {
             return false
         }
         if n.kind == NodeKind.MethodCall {
-            if n.s1 == "slice" || n.s1 == "str" || n.s1 == "to_str" || n.s1 == "to_float" || n.s1 == "to_bytes" || n.s1 == "to" || n.s1 == "to_array" || n.s1 == "read_all" || n.s1 == "args" || n.s1 == "sha256" || n.s1 == "split" || n.s1 == "trim" {
+            m = upCanonBuiltin(n.s1)
+            if m == "slice" || m == "str" || m == "to_str" || m == "to_float" || m == "to_bytes" || m == "to" || m == "to_array" || m == "to_list" || m == "read_all" || m == "args" || m == "sha256" || m == "split" || m == "trim" || m == "read_line" || m == "capture" {
                 return true
             }
             if this.exprAllocates(n.a) { return true }
@@ -126,17 +129,36 @@ class Optimizer {
         return false
     }
 
+    func exprIsDirectFresh(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.ListLit || n.kind == NodeKind.MapLit || n.kind == NodeKind.NewGen {
+            return true
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if this.clsNames.has(n.s1) || cn == "list_fill" || cn == "StrBuf" || cn == "Error" {
+                return !this.exprForbidsDirect(id)
+            }
+            if this.directEscape.has(n.s1) && this.directEscape[n.s1] == 1 {
+                return !this.exprForbidsDirect(id)
+            }
+        }
+        return false
+    }
+
     func blockIsDirectEscape(bid: int) -> bool {
         if bid < 0 { return true }
         b = this.p.nodes[bid]
         if b.kind == NodeKind.Block {
+            if len(b.kids) == 0 { return false }
             for i in range(len(b.kids)) {
                 if !this.blockIsDirectEscape(b.kids[i]) { return false }
             }
             return true
         }
         if b.kind == NodeKind.ReturnStmt {
-            return !this.exprForbidsDirect(b.a)
+            return this.exprIsDirectFresh(b.a)
         }
         if b.kind == NodeKind.IfStmt {
             if this.exprForbidsDirect(b.a) { return false }

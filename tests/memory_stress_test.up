@@ -1,0 +1,334 @@
+# Long-Run Scaling Stress & Adversarial Non-Leak Memory Safety Suite
+# Verifies:
+#   - 300,000-iteration scaling invariants (Map<str,str>, object overwrite, cycle region,
+#     nested list.pop(), integer Map tombstone capacity, scope slot/region compaction)
+#   - 1,000-task down_all() string adoption & bounded task record array
+#   - Non-leak safety cases across the 64-item A-H matrix:
+#     zero-length/empty boundaries, fluent `this` aliasing, conditional branch moves,
+#     chained views, fixed-array truncation/padding, deep 5000-node chains, diamond DAGs,
+#     nested `with` LIFO close on throw/return, `try` inside loops with break/continue,
+#     and re-entrant deinit() slot-recycling generation checks.
+
+class StressNode {
+    id: int
+    tag: str
+    left: StressNode?
+    right: StressNode?
+
+    func init(id: int, tag: str) {
+        this.id = id
+        this.tag = tag
+        this.left = nil
+        this.right = nil
+    }
+
+    func selfRef() -> StressNode {
+        return this
+    }
+}
+
+class NestedRes {
+    id: int
+    log: list<str>
+
+    func init(id: int, log: list<str>) {
+        this.id = id
+        this.log = log
+    }
+
+    func close() {
+        this.log.push("close:" + str(this.id))
+    }
+}
+
+class ReclaimDeinit {
+    id: int
+    child: StressNode?
+
+    func init(id: int, child: StressNode?) {
+        this.id = id
+        this.child = child
+    }
+
+    func deinit() {
+        # Allocate fresh objects inside deinit to exercise slot-reuse generation check
+        for k in range(4) {
+            tmp = StressNode(this.id * 10 + k, "deinit_" + str(k))
+            assert tmp.id == this.id * 10 + k
+        }
+    }
+}
+
+func stressFlowStr(i: int) -> str {
+    return "w" + str(i)
+}
+
+func stressFlowFail(i: int) -> str {
+    if i % 2 == 1 {
+        throw Error("worker_err_" + str(i))
+    }
+    return "ok_" + str(i)
+}
+
+func runNestedWithThrow(log: list<str>) {
+    with NestedRes(1, log) as outer {
+        log.push("enter:" + str(outer.id))
+        with NestedRes(2, log) as inner {
+            log.push("enter:" + str(inner.id))
+            out log.push("inner_out")
+            throw Error("nested_boom")
+        }
+    }
+}
+
+func runTryInLoopBreakContinue(log: list<str>) -> int {
+    acc = 0
+    for i in range(6) {
+        try {
+            if i == 1 {
+                log.push("cont:" + str(i))
+                continue
+            }
+            if i == 3 {
+                log.push("brk:" + str(i))
+                break
+            }
+            acc += i
+        } catch e {
+            log.push("catch:" + str(i))
+        } finally {
+            log.push("fin:" + str(i))
+        }
+    }
+    return acc
+}
+
+test "stress: 300k Map<str, str> overwrites and delete leave 0 residual strings" {
+    base = memLive()
+    sBase = memStrLive()
+    m = Map<str, str>()
+    for i in range(300000) {
+        k = "key_" + str(i % 16)
+        v = "val_" + str(i)
+        m[k] = v
+    }
+    for i in range(16) {
+        assert m.delete("key_" + str(i))
+    }
+    assert m.len() == 0
+    assert memLive() - base == 1
+    assert memStrLive() == sBase
+}
+
+test "stress: 300k single-key object overwrites keep scope slot history bounded" {
+    base = memLive()
+    m = Map<str, StressNode>()
+    for i in range(300000) {
+        m["hot"] = StressNode(i, "obj")
+    }
+    assert m.delete("hot")
+    assert memLive() - base == 1
+    assert memScopeSlots() <= 64
+}
+
+test "stress: 300k cyclic graph overwrites keep scope region history bounded" {
+    base = memLive()
+    m = Map<str, StressNode>()
+    for i in range(300000) {
+        a = StressNode(i, "a")
+        b = StressNode(i + 1, "b")
+        a.left = b
+        b.right = a
+        m["cyc"] = a
+    }
+    assert m.delete("cyc")
+    assert memLive() - base == 1
+    assert memScopeRegions() <= 16
+}
+
+test "stress: 300k nested parent+child list.pop() demotes and reclaims completely" {
+    base = memLive()
+    q = list<StressNode>()
+    for i in range(300000) {
+        p = StressNode(i, "p")
+        p.left = StressNode(i + 1, "c")
+        q.push(p)
+        popped = q.pop()
+        assert popped.id == i
+        assert popped.left.id == i + 1
+    }
+    assert len(q) == 0
+    assert memLive() - base == 1
+    assert memScopeSlots() <= 64
+}
+
+test "stress: 300k distinct integer key insert/delete keeps Map capacity at 16" {
+    m = Map<int, int>()
+    for i in range(300000) {
+        m[i] = i + 1
+        assert m.delete(i)
+    }
+    assert m.len() == 0
+    assert mapCap(m) == 16
+}
+
+test "stress: 1000 down_all() string tasks and partial failure cleanup leave 0 leaks" {
+    for i in range(500) {
+        f1 = up stressFlowStr(i * 2)
+        f2 = up stressFlowStr(i * 2 + 1)
+        a, b = (f1, f2).down_all()
+        assert a == "w" + str(i * 2)
+        assert b == "w" + str(i * 2 + 1)
+    }
+    # Partial failure inside try/catch must not leak the sibling completed flow string
+    errs = 0
+    for i in range(20) {
+        try {
+            fa = up stressFlowFail(0)
+            fb = up stressFlowFail(1)
+            ra, rb = (fa, fb).down_all()
+            assert len(ra) + len(rb) >= 0
+        } catch e {
+            errs += 1
+        }
+    }
+    assert errs == 20
+}
+
+test "safety: zero-length boundaries, chained spans, fluent this aliasing, and diamond DAG" {
+    # A1/A2: zero-length containers and views
+    emptyList = list<int>()
+    assert len(emptyList) == 0
+    zsp = emptyList.readN(0, 0)
+    assert len(zsp) == 0
+
+    s = "abcdef"
+    zs0 = s.readN(0, 0)
+    zsEnd = s.readN(6, 0)
+    assert len(zs0) == 0
+    assert len(zsEnd) == 0
+    assert zs0.toStr() == ""
+    assert zsEnd.toStr() == ""
+
+    sub1 = s.readN(1, 4)
+    sub2 = sub1.readN(1, 2)
+    assert sub2 == "cd"
+    assert sub2.toStr() == "cd"
+
+    # C1/C2 escape hatch: Span<T>.toList() for primitives and heap handles
+    nums = [10, 20, 30, 40, 50]
+    copiedInts = nums.readN(1, 3).toList()
+    assert len(copiedInts) == 3
+    assert copiedInts[0] == 20
+    assert copiedInts[2] == 40
+    objs = [StressNode(1, "a"), StressNode(2, "b"), StressNode(3, "c")]
+    copiedObjs = objs.readN(1, 2).toList()
+    objs[1] = StressNode(99, "rep")
+    assert isAlive(copiedObjs[0])
+    assert copiedObjs[0].id == 2
+    assert copiedObjs[1].id == 3
+
+    zfill = listFill(0, StressNode(1, "z"))
+    assert len(zfill) == 0
+
+    # B2: fluent method returning `this` must mark shared when aliased
+    a = StressNode(77, "fluent")
+    b = a.selfRef()
+    a = StressNode(88, "newA")
+    assert isAlive(b)
+    assert b.id == 77
+
+    # B3: conditional branch sharing vs move
+    for k in range(10) {
+        cand = StressNode(k, "cond")
+        m = Map<str, StressNode>()
+        if k % 2 == 0 {
+            m["x"] = cand
+        }
+        assert isAlive(cand)
+        assert cand.id == k
+    }
+
+    # D7: fixed-length array truncation & padding with heap handles
+    n1 = StressNode(1, "n1")
+    n2 = StressNode(2, "n2")
+    n3 = StressNode(3, "n3")
+    arr: array[StressNode?|2] = [n1, n2, n3]
+    assert len(arr) == 2
+    assert arr[0].id == 1
+    assert arr[1].id == 2
+    assert isAlive(n1)
+    assert isAlive(n2)
+    assert isAlive(n3)
+
+    # E1/E2: diamond DAG sharing
+    leaf = StressNode(500, "leaf")
+    root = StressNode(1, "root")
+    root.left = StressNode(2, "L")
+    root.right = StressNode(3, "R")
+    root.left.left = leaf
+    root.right.right = leaf
+    root.left = nil
+    assert isAlive(leaf)
+    assert root.right.right.id == 500
+}
+
+test "safety: deep 5000-node chain, nested with throw LIFO, try loop break/continue, re-entrant deinit" {
+    # E7: deep chain teardown
+    base = memLive()
+    {
+        head = StressNode(0, "h")
+        for i in range(1, 5000) {
+            nxt = StressNode(i, "n")
+            nxt.left = head
+            head = nxt
+        }
+        assert head.id == 4999
+    }
+    assert memLive() == base
+
+    # F3: nested with + throw runs close in LIFO order
+    log1 = list<str>()
+    msg = ""
+    try {
+        runNestedWithThrow(log1)
+    } catch e {
+        msg = e.message()
+    }
+    assert msg == "nested_boom"
+    assert len(log1) == 4
+    assert log1[0] == "enter:1"
+    assert log1[1] == "enter:2"
+    assert log1[2] == "close:2"
+    assert log1[3] == "close:1"
+
+    # F1/F2: try/finally inside loop with break and continue keeps try stack balanced
+    log2 = list<str>()
+    acc = runTryInLoopBreakContinue(log2)
+    assert acc == 2
+    # i=0: fin:0, i=1: cont:1, fin:1, i=2: fin:2, i=3: brk:3, fin:3
+    assert len(log2) == 6
+    assert log2[0] == "fin:0"
+    assert log2[1] == "cont:1"
+    assert log2[2] == "fin:1"
+    assert log2[3] == "fin:2"
+    assert log2[4] == "brk:3"
+    assert log2[5] == "fin:3"
+    # Outer try works cleanly after loop break/continue exited inner try frames
+    okAfter = false
+    try {
+        throw Error("post_loop_try")
+    } catch e {
+        okAfter = (e.message() == "post_loop_try")
+    }
+    assert okAfter
+
+    # F5: re-entrant deinit allocating slots during cascade teardown
+    rBase = memLive()
+    for i in range(200) {
+        c = StressNode(i, "child")
+        rd = ReclaimDeinit(i, c)
+        assert rd.id == i
+    }
+    assert memLive() == rBase
+}

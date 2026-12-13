@@ -3565,6 +3565,16 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 			return g.emitNumericCast(recvVal, recvType, types.TypeInt)
 		case "to_str":
 			return g.emitStrSingleVal(recvVal, recvType)
+		case "str_to_str":
+			return recvVal
+		case "str_read_n":
+			offVal := g.emitNumericCast(g.emitExpr(call.Args[0]), g.exprType(call.Args[0]).UnwrapFreeze(), types.TypeInt)
+			nVal := g.emitNumericCast(g.emitExpr(call.Args[1]), g.exprType(call.Args[1]).UnwrapFreeze(), types.TypeInt)
+			endVal := g.nextTmp()
+			g.emit("%s = add i64 %s, %s", endVal, offVal, nVal)
+			res := g.nextTmp()
+			g.emit("%s = call ptr @up_str_slice(ptr %s, i64 %s, i64 %s)", res, recvVal, offVal, endVal)
+			return res
 		}
 		return "0"
 

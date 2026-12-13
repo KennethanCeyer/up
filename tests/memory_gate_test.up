@@ -544,31 +544,347 @@ test "gate: zero-copy readN on array, list, and str allocates zero heap objects"
     assert memLive() == afterSetup
 }
 
-test "gate: bad paths (UAF, ABA, double-drop, nil, OOB, readN OOB, div0, mod0, double-down, assert) trap cleanly" {
+func echoGateNode(n: GateNode) -> GateNode {
+    return n
+}
+
+func flowStrWorker(id: int) -> str {
+    return "s" + str(id)
+}
+
+class TrackedRes {
+    id: int
+    log: list<str>
+
+    func init(id: int, log: list<str>) {
+        this.id = id
+        this.log = log
+    }
+
+    func close() {
+        this.log.push("close:" + str(this.id))
+    }
+}
+
+func runOutOrder(log: list<str>) {
+    log.push("start")
+    out log.push("first")
+    out {
+        log.push("second")
+    }
+    log.push("body")
+}
+
+func runOutEarlyReturn(log: list<str>, early: bool) -> int {
+    out log.push("outer_out")
+    if early {
+        out log.push("inner_out")
+        return 7
+    }
+    return 0
+}
+
+func runWithEarlyReturn(log: list<str>) -> int {
+    with TrackedRes(42, log) as r {
+        log.push("body:" + str(r.id))
+        if r.id == 42 { return r.id }
+    }
+    return 0
+}
+
+func runTryEarlyReturn(log: list<str>) -> int {
+    try {
+        out log.push("try_out")
+        return 99
+    } catch e {
+        log.push("catch")
+    } finally {
+        log.push("finally")
+    }
+    return 0
+}
+
+test "gate: function-return aliasing, list literal, listFill, and constructor preserve live aliases" {
+    base = memLive()
+    # 1. Function return aliasing
+    x = GateNode(10, "orig")
+    y = echoGateNode(x)
+    x = GateNode(20, "replaced")
+    assert isAlive(y)
+    assert y.id == 10
+
+    # 2. List literal ownership
+    a = GateNode(30, "litElem")
+    q = [a]
+    q[0] = GateNode(31, "litNew")
+    assert isAlive(a)
+    assert a.id == 30
+
+    # 3. listFill object sharing
+    shared = listFill(3, GateNode(40, "fillElem"))
+    shared[0] = GateNode(41, "fillNew")
+    assert isAlive(shared[1])
+    assert isAlive(shared[2])
+    assert shared[1].id == 40
+    assert shared[2].id == 40
+
+    # 4. Constructor argument aliasing
+    inner = GateNode(50, "ctorArg")
+    holder = GateNode(51, "holder")
+    holder.left = inner
+    holder.left = nil
+    assert isAlive(inner)
+    assert inner.id == 50
+    assert memLive() > base
+}
+
+test "gate: Weak.lock() survives owner deletion consistently in outer and inner scopes" {
+    # Outer scope lock + delete
+    m1 = Map<str, GateNode>()
+    m1["k"] = GateNode(101, "outer")
+    w1 = weak(m1["k"])
+    p1 = w1.lock()
+    assert m1.delete("k")
+    assert isAlive(p1)
+    assert p1.id == 101
+
+    # Inner block lock + delete
+    m2 = Map<str, GateNode>()
+    m2["k"] = GateNode(202, "inner")
+    w2 = weak(m2["k"])
+    {
+        p2 = w2.lock()
+        assert m2.delete("k")
+        assert isAlive(p2)
+        assert p2.id == 202
+    }
+}
+
+test "gate: nested object list.pop() demotes unique children while preserving shared children" {
+    base = memLive()
+    q = list<GateNode>()
+    sharedLeaf = GateNode(999, "shared")
+    for i in range(2000) {
+        p = GateNode(i, "parent")
+        p.left = GateNode(i + 1, "uniqueChild")
+        p.right = sharedLeaf
+        q.push(p)
+        popped = q.pop()
+        assert popped.id == i
+        assert popped.left.id == i + 1
+        assert popped.right.id == 999
+    }
+    assert isAlive(sharedLeaf)
+    assert sharedLeaf.id == 999
+    # Only q and sharedLeaf remain live!
+    assert memLive() - base == 2
+}
+
+test "gate: Map<str, str> churn, integer key tombstone churn, listFill loop, and down_all zero-leak" {
+    # 1. Dynamic string Map churn leaves 0 residual dynamic strings
+    sBase = memStrLive()
+    sm = Map<str, str>()
+    for i in range(3000) {
+        k = "k_" + str(i % 16)
+        v = "v_" + str(i)
+        sm[k] = v
+    }
+    for i in range(16) {
+        sm.delete("k_" + str(i))
+    }
+    assert sm.len() == 0
+    assert memStrLive() == sBase
+
+    # 2. Integer Map insert/delete churn does not bloat capacity from tombstones
+    im = Map<int, int>()
+    for i in range(5000) {
+        im[i] = i * 2
+        assert im.delete(i)
+    }
+    assert im.len() == 0
+    assert mapCap(im) <= 16
+
+    # 3. listFill camelCase loop does not leak into enclosing scope
+    lBase = memLive()
+    acc = 0
+    for i in range(3000) {
+        xs = listFill(8, i)
+        acc += xs[0]
+    }
+    assert acc == 4498500
+    assert memLive() == lBase
+
+    # 4. down_all() string adoption leaves 0 leaked raw copies
+    for i in range(100) {
+        f1 = up flowStrWorker(i * 2)
+        f2 = up flowStrWorker(i * 2 + 1)
+        a, b = (f1, f2).down_all()
+        assert a == "s" + str(i * 2)
+        assert b == "s" + str(i * 2 + 1)
+    }
+}
+
+test "gate: out LIFO, with auto-close, try early-return finally, and micro-region internal edit" {
+    # 1. out LIFO order
+    log1 = list<str>()
+    runOutOrder(log1)
+    assert len(log1) == 4
+    assert log1[0] == "start"
+    assert log1[1] == "body"
+    assert log1[2] == "second"
+    assert log1[3] == "first"
+
+    # 2. out LIFO on early return
+    log2 = list<str>()
+    assert runOutEarlyReturn(log2, true) == 7
+    assert len(log2) == 2
+    assert log2[0] == "inner_out"
+    assert log2[1] == "outer_out"
+
+    # 3. with binds variable field cleanly and closes on normal, early return, and throw
+    log3 = list<str>()
+    with TrackedRes(1, log3) as r {
+        log3.push("use:" + str(r.id))
+    }
+    assert len(log3) == 2
+    assert log3[0] == "use:1"
+    assert log3[1] == "close:1"
+
+    log4 = list<str>()
+    assert runWithEarlyReturn(log4) == 42
+    assert len(log4) == 2
+    assert log4[0] == "body:42"
+    assert log4[1] == "close:42"
+
+    log5 = list<str>()
+    caught = ""
+    try {
+        with TrackedRes(7, log5) as r {
+            log5.push("before_throw:" + str(r.id))
+            throw Error("with_boom")
+        }
+    } catch e {
+        caught = e.message()
+    }
+    assert caught == "with_boom"
+    assert len(log5) == 2
+    assert log5[0] == "before_throw:7"
+    assert log5[1] == "close:7"
+
+    # 4. try early return pops try frame and runs out + finally
+    log6 = list<str>()
+    assert runTryEarlyReturn(log6) == 99
+    assert len(log6) == 2
+    assert log6[0] == "try_out"
+    assert log6[1] == "finally"
+    # Verify outer try still works cleanly after early return popped inner try frame
+    outerOk = false
+    try {
+        throw Error("after_early_ret")
+    } catch e {
+        outerOk = (e.message() == "after_early_ret")
+    }
+    assert outerOk
+
+    # 5. Modifying an internal edge of a detached micro-region must NOT destroy the region
+    rm = Map<str, GateNode>()
+    {
+        a = GateNode(1, "A")
+        b = GateNode(2, "B")
+        a.left = b
+        b.right = a
+        rm["cyc"] = a
+    }
+    rm["cyc"].left = GateNode(3, "C")
+    assert isAlive(rm["cyc"])
+    assert rm["cyc"].id == 1
+    assert rm["cyc"].left.id == 3
+    assert rm.delete("cyc")
+}
+
+test "gate: compile-time rejections and runtime traps verify exact diagnostics" {
     upBin = os.env("UP_BIN")
     if upBin == "" {
         if file.exists("/tmp/up3") { upBin = "/tmp/up3" }
         else if file.exists("./up") { upBin = "./up" }
         else { upBin = "/tmp/bench_tools/up" }
     }
-    cases = [
+    # A. Compile-time statically caught safety violations (zero runtime cost)
+    compileRejects = [
         """
 class Box { v: int; func init(v: int) { this.v = v } }
 func main() { a = Box(1); b = a; drop(a); print(b.v) }
 """,
         """
 class Box { v: int; func init(v: int) { this.v = v } }
-func main() {
-    a = Box(1)
-    alias = a
-    drop(a)
-    for i in range(128) { x = Box(i) }
-    print(alias.v)
-}
+func main() { a = Box(1); drop(a); drop(a) }
+""",
+        """
+func work(x: int) -> int { return x + 1 }
+func main() { f = up work(1); a = down f; b = down f; print(a, b) }
+""",
+        """
+func work(x: int) -> int { return x + 1 }
+func main() { f = up work(1) }
+""",
+        """
+func badView() -> Span<int> { xs = [1, 2, 3]; return xs.readN(0, 2) }
+func main() { sp = badView(); print(sp[0]) }
+""",
+        """
+func main() { xs = [1, 2, 3]; sp = xs.readN(0, 2); xs.push(4); print(sp[0]) }
 """,
         """
 class Box { v: int; func init(v: int) { this.v = v } }
-func main() { a = Box(1); drop(a); drop(a) }
+func takeBox(b: Box) -> int { return b.v }
+func main() { b = Box(1); f = up takeBox(b); print(down f) }
+""",
+        """
+func main() { xs = [1, 2, 3]; fx = freeze(xs); xs.push(4); print(fx[0]) }
+""",
+        """
+class NoClose { v: int; func init(v: int) { this.v = v } }
+func main() { with NoClose(1) as x { print(x.v) } }
+"""
+    ]
+    wantCodes = [
+        "E_USE_AFTER_DROP",
+        "E_DOUBLE_DROP",
+        "E_FLOW_CONSUMED",
+        "E_FLOW_UNHANDLED",
+        "E_BORROW_ESCAPE",
+        "E_BORROW_MUT",
+        "E_NOT_SENDABLE",
+        "E_FROZEN_MUT",
+        "E_WITH_NO_CLOSE"
+    ]
+    for i in range(len(compileRejects)) {
+        p = "/tmp/up_mem_gate_ct_" + str(i) + ".up"
+        outF = "/tmp/up_mem_gate_ct_" + str(i) + ".out"
+        file.writeAll(p, compileRejects[i])
+        brc = process.exec(upBin + " check " + p + " >" + outF + " 2>&1")
+        assert brc != 0
+        diag = file.readAll(outF)
+        assert diag.contains(wantCodes[i])
+    }
+
+    # B. Dynamic runtime bad paths (dynamic conditional UAF/ABA, nil, OOB, overflow, div0, mod0, assert)
+    runtimeTraps = [
+        """
+class Box { v: int; func init(v: int) { this.v = v } }
+func maybeDrop(b: Box, flag: bool) { if flag { drop(b) } }
+func main() { a = Box(1); b = a; maybeDrop(a, true); print(b.v) }
+""",
+        """
+class Box { v: int; func init(v: int) { this.v = v } }
+func maybeDrop(b: Box, flag: bool) { if flag { drop(b) } }
+func main() {
+    a = Box(1)
+    alias = a
+    maybeDrop(a, true)
+    for i in range(128) { x = Box(i) }
+    print(alias.v)
+}
 """,
         """
 class Box { v: int; func init(v: int) { this.v = v } }
@@ -581,26 +897,39 @@ func main() { xs = [1, 2, 3]; print(xs[9]) }
 func main() { xs = [1, 2, 3]; sp = xs.readN(2, 5); print(sp[0]) }
 """,
         """
+func main() { xs = [1, 2, 3]; sp = xs.readN(9223372036854775807, 1); print(sp[0]) }
+""",
+        """
 func main() { x = 10; y = 0; print(x / y) }
 """,
         """
 func main() { x = 10; y = 0; print(x % y) }
 """,
         """
-func work(x: int) -> int { return x + 1 }
-func main() { f = up work(1); a = down f; b = down f; print(a, b) }
-""",
-        """
 func main() { assert false, "expected gate failure" }
 """
     ]
-    for i in range(len(cases)) {
+    wantErrs = [
+        "use-after-free",
+        "use-after-free",
+        "nil",
+        "bounds",
+        "bounds",
+        "bounds",
+        "division by zero",
+        "modulo by zero",
+        "expected gate failure"
+    ]
+    for i in range(len(runtimeTraps)) {
         p = "/tmp/up_mem_gate_bad_" + str(i) + ".up"
         b = "/tmp/up_mem_gate_bad_" + str(i)
-        file.writeAll(p, cases[i])
+        errF = "/tmp/up_mem_gate_bad_" + str(i) + ".err"
+        file.writeAll(p, runtimeTraps[i])
         brc = process.exec(upBin + " build -O0 --no-cache -o " + b + " " + p + " >/dev/null 2>&1")
         assert brc == 0
-        rrc = process.exec(b + " >/dev/null 2>&1")
+        rrc = process.exec(b + " >/dev/null 2>" + errF)
         assert rrc != 0
+        emsg = file.readAll(errF)
+        assert emsg.contains(wantErrs[i])
     }
 }

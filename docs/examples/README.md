@@ -63,6 +63,8 @@ Every file under `examples/` is compiled and executed as part of the test suite.
 - [memory/block_lifetime.up](../../examples/memory/block_lifetime.up) — Block-scoped lifetimes, shadowing, and `.to_float()` chains
 - [memory/scope_ownership.up](../../examples/memory/scope_ownership.up) — `scope`, `up obj`, `drop()`, and `mem_live()`
 - [memory/unique_free.up](../../examples/memory/unique_free.up) — 1-bit unique immediate free on overwrite
+- [memory/borrow_views.up](../../examples/memory/borrow_views.up) — Zero-copy `Span<T>` / `StrSpan` borrowing and `.toStr()` / `.toList()` copies
+- [memory/weak_and_cycles.up](../../examples/memory/weak_and_cycles.up) — Detached micro-region cycle reclamation and `Weak<T>` observers
 - [concurrency/up.up](../../examples/concurrency/up.up) — Spawning and joining parallel flows
 - [concurrency/upflow.up](../../examples/concurrency/upflow.up) — `.then()`, `.recover()`, `.or_else()` flow pipelines
 - [concurrency/flow_group.up](../../examples/concurrency/flow_group.up) — `FlowGroup` coordination

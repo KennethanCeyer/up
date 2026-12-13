@@ -6,6 +6,7 @@ import lexFile, lexSource from src_up.lexer
 import NodeKind, Node, astIsExpr, astIsStmt, astIsDecl from src_up.ast
 import Parser from src_up.parser
 import TypeChecker from src_up.types
+import BorrowChecker from src_up.borrow
 import Optimizer from src_up.optimizer
 import irPruneRuntime, irTbaaMetadata from src_up.ir_prune
 import Codegen from src_up.codegen
@@ -333,4 +334,58 @@ test "template interpolation: backtick, triple-backtick, f-string, braces, and d
   return {ver + 40}
 }}```
     assert s3 == "fn up() {\n  return 42\n}"
+}
+
+test "borrow checker: static provenance, view escape/mut, Sendable, and linear upflow" {
+    src = """
+class Box {
+    v: int
+    func init(v: int) { this.v = v }
+}
+func makeFresh(x: int) -> Box { return Box(x) }
+func echoBox(b: Box) -> Box { return b }
+func badReturnView() -> Span<int> {
+    xs = [1, 2, 3]
+    return xs.readN(0, 2)
+}
+func badMutWhileBorrowed() {
+    xs = [1, 2, 3]
+    sp = xs.readN(0, 2)
+    xs.push(4)
+    print(sp[0])
+}
+func takeBox(b: Box) -> int { return b.v }
+func badSendable() {
+    b = Box(1)
+    f = up takeBox(b)
+    _ = down f
+}
+func work(x: int) -> int { return x + 1 }
+func badUnhandledFlow() {
+    f = up work(1)
+}
+"""
+    p = Parser(lexSource(src))
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assert tc.fnReturnsFresh.has("makeFresh") && tc.fnReturnsFresh["makeFresh"] == 1
+    assert !tc.fnReturnsFresh.has("echoBox") || tc.fnReturnsFresh["echoBox"] == 0
+    sawEsc = false
+    sawMut = false
+    sawSend = false
+    sawFlow = false
+    for i in range(len(bc.errs)) {
+        e = bc.errs[i]
+        if e.contains("E_BORROW_ESCAPE") { sawEsc = true }
+        if e.contains("E_BORROW_MUT") { sawMut = true }
+        if e.contains("E_NOT_SENDABLE") { sawSend = true }
+        if e.contains("E_FLOW_UNHANDLED") { sawFlow = true }
+    }
+    assert sawEsc
+    assert sawMut
+    assert sawSend
+    assert sawFlow
 }

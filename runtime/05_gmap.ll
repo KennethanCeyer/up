@@ -251,7 +251,12 @@ cont:
   %grow = icmp uge i64 %lhs, %rhs
   br i1 %grow, label %do_rehash, label %ready
 do_rehash:
-  %ncap = shl i64 %cap0, 1
+  %lp0 = getelementptr %UpGMap, ptr %m, i32 0, i32 2
+  %len0_r = load i64, ptr %lp0
+  %len2_r = shl i64 %len0_r, 1
+  %keep_cap = icmp ult i64 %len2_r, %cap0
+  %dbl_cap = shl i64 %cap0, 1
+  %ncap = select i1 %keep_cap, i64 %cap0, i64 %dbl_cap
   call void @up_gmap_rehash(ptr %m, i64 %ncap)
   br label %ready
 ready:
@@ -512,6 +517,14 @@ entry:
   %lp = getelementptr %UpGMap, ptr %m, i32 0, i32 2
   %len = load i64, ptr %lp
   ret i64 %len
+}
+
+define internal i64 @up_gmap_cap(i64 %h) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %cp = getelementptr %UpGMap, ptr %m, i32 0, i32 1
+  %cap = load i64, ptr %cp
+  ret i64 %cap
 }
 
 define internal i64 @up_gmap_keys(i64 %h, i64 %elem_size) {

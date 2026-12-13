@@ -17,7 +17,9 @@ func main() {
 }
 ```
 
-Every `upflow<T>` created in a block must be settled (`down`, `.down()`, `.wait()`, `.detach()`, or added to a group) before the block exits. Leaving an unhandled flow is a compile-time error.
+Every `upflow<T>` created in a block must be settled (`down`, `.down()`, `down_all()`, `.wait()`, or `.detach()`) before the block exits. Leaving an unhandled flow (`E_FLOW_UNHANDLED`) or consuming a flow twice (`E_FLOW_CONSUMED`) is a compile-time error.
+
+Because heap slots live on thread-local tables for lock-free allocation, arguments and return values crossing an `up` task boundary must be `Sendable` (`int`, `float`, `bool`, `nil`, `str`, or `enum`). Passing or returning thread-local heap handles (`class`, `list`, `Map`, `Weak<T>`, `Span<T>`) across `up` is rejected at compile time (`E_NOT_SENDABLE`). String results are copied into the task box on completion and adopted into the caller's scope by both single `down` and `(f1, f2).down_all()`, while any unconsumed string result from a partial failure is freed automatically during scope exit.
 
 Flows can also be chained without intermediate blocking:
 
