@@ -1,6 +1,8 @@
 package types
 
 import (
+	"fmt"
+
 	"github.com/KennethanCeyer/up/src/ast"
 	"github.com/KennethanCeyer/up/src/token"
 )
@@ -96,13 +98,13 @@ func (c *Checker) checkNotFrozenTarget(expr ast.Expr, pos token.Pos, opDesc stri
 	cur := expr
 	for {
 		if t := c.res.ExprTypes[cur]; t != nil && t.IsFrozenType() {
-			c.errorf(pos, "cannot mutate frozen type %s (%s)", t, opDesc)
+			c.errorDiag("E_FROZEN_MUT", pos, fmt.Sprintf("cannot mutate frozen type %s (%s)", t, opDesc), "make a mutable copy before mutating", token.Pos{}, "")
 			return
 		}
 		switch e := cur.(type) {
 		case *ast.IdentExpr:
 			if entry, ok := c.curScope.lookup(e.Name); ok && entry.typ.IsFrozenType() {
-				c.errorf(pos, "cannot mutate frozen type %s (%s)", entry.typ, opDesc)
+				c.errorDiag("E_FROZEN_MUT", pos, fmt.Sprintf("cannot mutate frozen type %s (%s)", entry.typ, opDesc), "make a mutable copy before mutating", token.Pos{}, "")
 			}
 			return
 		case *ast.FieldAccessExpr:

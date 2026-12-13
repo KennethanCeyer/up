@@ -1179,7 +1179,7 @@ func (c *Checker) checkStmt(stmt ast.Stmt) {
 		}
 		et := c.checkExpr(s.Expr)
 		if et != nil && et.Kind == KindFlow {
-			c.errorf(s.Pos, "unsettled upflow discarded; call .down(), 'down', FlowGroup.add(), or .detach()")
+			c.errorDiag("E_FLOW_UNHANDLED", s.Pos, "unsettled upflow discarded; call .down(), 'down', FlowGroup.add(), or .detach()", "assign the upflow to a variable and settle it with down or .detach()", token.Pos{}, "")
 		}
 
 	case *ast.ReturnStmt:
@@ -3472,6 +3472,29 @@ func (c *Checker) checkBuiltinCall(call *ast.CallExpr, name string, argTypes []*
 		}
 		c.setCallTarget(call, &CallTarget{Kind: CallBuiltin, BuiltinName: "is_nil"})
 		return TypeBool, true
+
+	case "down_all", "downAll":
+		if len(argTypes) == 0 {
+			c.errorf(call.Pos, "down_all(...) expects at least 1 upflow argument")
+			return TypeNil, true
+		}
+		resElems := make([]*Type, len(argTypes))
+		for i, at := range argTypes {
+			if at.Kind != KindFlow && at.Kind != KindInvalid {
+				c.errorf(call.Args[i].NodePos(), "down_all() argument %d must be an upflow, got %s", i+1, at)
+				resElems[i] = TypeInvalid
+			} else if at.Kind == KindFlow {
+				c.markFlowSettled(call.Args[i])
+				resElems[i] = at.Elem
+			} else {
+				resElems[i] = TypeInvalid
+			}
+		}
+		c.setCallTarget(call, &CallTarget{Kind: CallFlowAgg, BuiltinName: "call_down_all"})
+		if len(resElems) == 1 {
+			return resElems[0], true
+		}
+		return TupleOf(resElems), true
 
 	case "isSome", "is_some":
 		if len(argTypes) != 1 {

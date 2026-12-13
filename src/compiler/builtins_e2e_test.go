@@ -262,3 +262,109 @@ func main() {
 `
 	runAndExpect(t, src, "GO_CONC_OK\n")
 }
+
+func TestGoExpectOwnershipAndWeakRetentionParity(t *testing.T) {
+	src := `
+class Node {
+	id: int
+	tag: str
+	child: Node?
+	parent: Weak<Node>?
+	func init(id: int, tag: str) {
+		this.id = id
+		this.tag = tag
+		this.child = nil
+		this.parent = nil
+	}
+}
+
+class WNode {
+	id: int
+	mate: WNode?
+	observer: Weak<WNode>?
+	payload: WNode?
+	func init(id: int) {
+		this.id = id
+		this.mate = nil
+		this.observer = nil
+		this.payload = nil
+	}
+}
+
+func leaf(x: int) -> str { return "v_" + str(x) }
+
+func main() {
+	base = memLive()
+	# 1. Shared child via .expect() stays alive after parent deletion
+	{
+		parents = Map<str, Node>()
+		queue = Map<str, Node>()
+		for i in range(50) {
+			{
+				p = Node(i, "p_" + str(i))
+				c = Node(i + 100, "c_" + str(i))
+				c.parent = weak(p)
+				p.child = c
+				parents["old"] = p
+			}
+			queue["job"] = parents["old"].child.expect("missing child")
+			assert parents.delete("old")
+			assert isAlive(queue["job"])
+			assert queue["job"].id == i + 100
+			assert !queue["job"].parent.isAlive()
+			assert queue.delete("job")
+		}
+	}
+	assert memLive() == base
+
+	# 2. Explicit take().expect() preserves unique=1 (no over-sharing)
+	{
+		parents = Map<str, Node>()
+		queue = Map<str, Node>()
+		for i in range(500) {
+			{
+				p = Node(i, "p_" + str(i))
+				c = Node(i + 1000, "c_" + str(i))
+				c.parent = weak(p)
+				p.child = c
+				parents["old"] = p
+			}
+			queue["job"] = take(parents["old"].child).expect("missing child")
+			assert parents.delete("old")
+			assert isAlive(queue["job"])
+			assert queue.delete("job")
+		}
+		assert memLive() == base + 2
+	}
+	assert memLive() == base
+
+	# 3. Weak back-pointer replacement stays O(1) (4 live before delete, 1 after)
+	{
+		cache = Map<str, WNode>()
+		cache["hot"] = WNode(0)
+		for i in range(2000) {
+			a = WNode(i * 2 + 1)
+			b = WNode(i * 2 + 2)
+			a.mate = b
+			assert i >= 0
+			b.observer = weak(a)
+			cache["hot"].payload = a
+		}
+		assert memLive() - base == 4
+		assert cache.delete("hot")
+		assert memLive() - base == 1
+	}
+	assert memLive() == base
+
+	# 4. Functional down_all(f0, f1) works end-to-end
+	f0 = up leaf(1)
+	f1 = up leaf(2)
+	s0, s1 = down_all(f0, f1)
+	assertEq(s0, "v_1")
+	assertEq(s1, "v_2")
+
+	print("GO_PARITY_OK")
+}
+`
+	runAndExpect(t, src, "GO_PARITY_OK\n")
+}

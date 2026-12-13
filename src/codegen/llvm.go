@@ -701,6 +701,96 @@ func (g *LLVMGenerator) isReadOnlyLocalBorrow(vname string, rhs ast.Expr) bool {
 	return true
 }
 
+func (g *LLVMGenerator) exprMayMutateOrEscapeForUnique(e ast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.BoolLit, *ast.NilLit, *ast.IdentExpr, *ast.ThisExpr:
+		return false
+	case *ast.UnaryExpr:
+		return g.exprMayMutateOrEscapeForUnique(x.Operand)
+	case *ast.BinaryExpr:
+		return g.exprMayMutateOrEscapeForUnique(x.Left) || g.exprMayMutateOrEscapeForUnique(x.Right)
+	case *ast.FieldAccessExpr:
+		return g.exprMayMutateOrEscapeForUnique(x.Object)
+	case *ast.IndexExpr:
+		return g.exprMayMutateOrEscapeForUnique(x.Object) || g.exprMayMutateOrEscapeForUnique(x.Index)
+	case *ast.CallExpr:
+		if id, ok := x.Callee.(*ast.IdentExpr); ok {
+			switch id.Name {
+			case "weak", "len", "str", "int", "float", "bool", "isAlive", "is_alive", "memLive", "mem_live", "memStrLive", "mem_str_live", "abs", "min", "max":
+				for _, a := range x.Args {
+					if g.exprMayMutateOrEscapeForUnique(a) {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
+			switch fa.Field {
+			case "isAlive", "is_alive", "len", "cap", "isEmpty", "is_empty", "has", "isSome", "is_some", "isNil", "is_nil":
+				if g.exprMayMutateOrEscapeForUnique(fa.Object) {
+					return true
+				}
+				for _, a := range x.Args {
+					if g.exprMayMutateOrEscapeForUnique(a) {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func (g *LLVMGenerator) stmtSafeForUniqueLocal(st ast.Stmt, vname string) bool {
+	if st == nil {
+		return true
+	}
+	if !stmtMentionsIdent(st, vname) {
+		switch s := st.(type) {
+		case *ast.PassStmt:
+			return true
+		case *ast.AssertStmt:
+			return !g.exprMayMutateOrEscapeForUnique(s.Cond)
+		case *ast.VarDeclStmt:
+			return isPrimType(g.exprType(s.Value)) && !g.exprMayMutateOrEscapeForUnique(s.Value)
+		case *ast.AssignStmt:
+			if id, ok := s.Target.(*ast.IdentExpr); ok && id.Name != vname {
+				return isPrimType(g.exprType(s.Value)) && !g.exprMayMutateOrEscapeForUnique(s.Value)
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	// Statement mentions vname: allow ONLY direct field/index initialization on vname itself
+	// (e.g. `b.observer = weak(a)` after `a.mate = b`) where RHS does not alias/escape vname.
+	if as, ok := st.(*ast.AssignStmt); ok {
+		switch tgt := as.Target.(type) {
+		case *ast.FieldAccessExpr:
+			if id, ok := tgt.Object.(*ast.IdentExpr); ok && id.Name == vname {
+				vt := g.exprType(as.Value)
+				if vt != nil && vt.IsHeapHandle() && isAliasExpr(as.Value) {
+					return false
+				}
+				return !exprMentionsIdent(as.Value, vname) && !g.exprMayMutateOrEscapeForUnique(as.Value)
+			}
+		case *ast.IndexExpr:
+			if id, ok := tgt.Object.(*ast.IdentExpr); ok && id.Name == vname {
+				return !exprMentionsIdent(tgt.Index, vname) && !exprMentionsIdent(as.Value, vname) &&
+					!g.exprMayMutateOrEscapeForUnique(tgt.Index) && !g.exprMayMutateOrEscapeForUnique(as.Value)
+			}
+		}
+	}
+	return false
+}
+
 func (g *LLVMGenerator) canMoveLocal(rhs ast.Expr, target ast.Expr) bool {
 	id, ok := rhs.(*ast.IdentExpr)
 	if !ok {
@@ -719,18 +809,69 @@ func (g *LLVMGenerator) canMoveLocal(rhs ast.Expr, target ast.Expr) bool {
 	if !found || lv == nil || lv.isParam || g.curScopeID == "" || lv.scopeIDReg == "" || lv.scopeIDReg != g.curScopeID {
 		return false
 	}
+	lastUse := -1
 	for j := g.curStmtIdx + 1; j < len(g.curBlockStmts); j++ {
 		if stmtMentionsIdent(g.curBlockStmts[j], id.Name) {
-			return false
+			lastUse = j
 		}
 	}
-	return true
+	if lastUse < 0 {
+		return true
+	}
+	// Mirror self-hosted localHandleCanStayUnique: for direct field/index stores
+	// (e.g. `a.mate = b` followed by `b.observer = weak(a)`), preserve uniqueness
+	// when every statement through the last mention of `b` only initializes fields
+	// on `b` or performs pure scalar checks without escaping `b`.
+	if target != nil {
+		switch target.(type) {
+		case *ast.FieldAccessExpr, *ast.IndexExpr:
+			for k := g.curStmtIdx + 1; k <= lastUse; k++ {
+				if !g.stmtSafeForUniqueLocal(g.curBlockStmts[k], id.Name) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func isAliasExpr(e ast.Expr) bool {
-	switch e.(type) {
+	switch x := e.(type) {
 	case *ast.IdentExpr, *ast.FieldAccessExpr, *ast.IndexExpr, *ast.ThisExpr:
 		return true
+	case *ast.CallExpr:
+		if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
+			switch fa.Field {
+			case "expect", "unwrap":
+				return isAliasExpr(fa.Object)
+			case "unwrapOr", "unwrap_or":
+				if isAliasExpr(fa.Object) {
+					return true
+				}
+				if len(x.Args) >= 1 && isAliasExpr(x.Args[0]) {
+					return true
+				}
+				return false
+			}
+		}
+		if id, ok := x.Callee.(*ast.IdentExpr); ok {
+			switch id.Name {
+			case "expect", "unwrap":
+				if len(x.Args) >= 1 {
+					return isAliasExpr(x.Args[0])
+				}
+			case "unwrapOr", "unwrap_or":
+				if len(x.Args) >= 1 && isAliasExpr(x.Args[0]) {
+					return true
+				}
+				if len(x.Args) >= 2 && isAliasExpr(x.Args[1]) {
+					return true
+				}
+				return false
+			}
+		}
+		return false
 	default:
 		return false
 	}

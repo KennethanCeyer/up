@@ -279,3 +279,206 @@ func main() {
 		t.Fatalf("expected valid linear flow move g = f; down g to pass, got: %v", err)
 	}
 }
+
+func TestGoBorrowRegressionAndParityCases(t *testing.T) {
+	rejectCases := []struct {
+		name string
+		src  string
+		code string
+	}{
+		{
+			name: "branch_may_alias_merge_34",
+			src: `
+func run(cond: bool) {
+	xs = [1, 2, 3]
+	ys = [4, 5, 6]
+	alias = ys
+	if cond { alias = xs }
+	view = xs.readN(0, 1)
+	alias[0] = 9
+	print(view[0])
+}
+func main() { run(true) }
+`,
+			code: "E_BORROW_MUT",
+		},
+		{
+			name: "return_provenance_pick_second_35",
+			src: `
+func pickSecond(a: list<int>, b: list<int>) -> list<int> { return b }
+func main() {
+	a = [1, 2, 3]
+	b = [4, 5, 6]
+	al = pickSecond(a, b)
+	view = b.readN(0, 1)
+	al[0] = 9
+	print(view[0])
+}
+`,
+			code: "E_BORROW_MUT",
+		},
+		{
+			name: "method_return_provenance_41",
+			src: `
+class Holder {
+	items: list<int>
+	func init() { this.items = [1, 2, 3] }
+	func readItems() -> list<int> { return this.items }
+}
+func main() {
+	h = Holder()
+	a = h.readItems()
+	v = h.items.readN(0, 1)
+	a[0] = 9
+	print(v[0])
+}
+`,
+			code: "E_BORROW_MUT",
+		},
+		{
+			name: "wrapper_mutating_method_42",
+			src: `
+class Holder {
+	items: list<int>
+	func init() { this.items = [1, 2, 3] }
+	func change() { this.items[0] = 9 }
+}
+func wrap(h: Holder) { h.change() }
+func main() {
+	h = Holder()
+	v = h.items.readN(0, 1)
+	wrap(h)
+	print(v[0])
+}
+`,
+			code: "E_BORROW_MUT",
+		},
+		{
+			name: "direct_method_return_borrow_58",
+			src: `
+class Holder {
+	items: list<int>
+	func init() { this.items = [1, 2] }
+	func getList() -> list<int> { return this.items }
+}
+func main() {
+	h = Holder()
+	v = h.getList().readN(0, 1)
+	h.items[0] = 9
+	print(v[0])
+}
+`,
+			code: "E_BORROW_MUT",
+		},
+		{
+			name: "zero_iter_for_loop_flow_46",
+			src: `
+func work(x: int) -> int { return x + 1 }
+func run(n: int) {
+	f = up work(10)
+	for i in range(n) {
+		r = down f
+		print(r)
+	}
+}
+func main() { run(0) }
+`,
+			code: "E_FLOW_UNHANDLED",
+		},
+		{
+			name: "try_catch_partial_flow_49",
+			src: `
+func work(x: int) -> int { return x + 1 }
+func mayThrow(k: int) { if k == 0 { throw Error("boom") } }
+func run(k: int) {
+	f = up work(10)
+	try {
+		mayThrow(k)
+		r = down f
+		print(r)
+	} catch e {
+		print(e.message())
+	}
+}
+func main() { run(0) }
+`,
+			code: "E_FLOW_UNHANDLED",
+		},
+		{
+			name: "class_field_strspan_3",
+			src: `
+class Holder { view: StrSpan }
+func main() { print(1) }
+`,
+			code: "E_BORROW_ESCAPE",
+		},
+		{
+			name: "map_strspan_5",
+			src: `
+func main() { m = Map<str, StrSpan>(); print(m.len()) }
+`,
+			code: "E_BORROW_ESCAPE",
+		},
+		{
+			name: "return_prov_use_after_drop_27",
+			src: `
+class Box { v: int; func init(v: int) { this.v = v } }
+func echoBox(b: Box) -> Box { return b }
+func main() { a = Box(1); b = echoBox(a); drop(a); print(b.v) }
+`,
+			code: "E_USE_AFTER_DROP",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := compiler.CheckSource(tc.src)
+			if err == nil {
+				t.Fatalf("expected compile error %s, got success", tc.code)
+			}
+			if !strings.Contains(err.Error(), tc.code) {
+				t.Fatalf("expected %s, got: %v", tc.code, err)
+			}
+		})
+	}
+
+	// Independent argument #36 and functional down_all #56 must pass cleanly.
+	acceptCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "independent_arg_36",
+			src: `
+func pickSecond(a: list<int>, b: list<int>) -> list<int> { return b }
+func main() {
+	a = [1, 2, 3]
+	b = [4, 5, 6]
+	al = pickSecond(a, b)
+	view = a.readN(0, 1)
+	al[0] = 9
+	print(view[0])
+}
+`,
+		},
+		{
+			name: "functional_down_all_56",
+			src: `
+func leaf(x: int) -> str { return "v_" + str(x) }
+func main() {
+	f0 = up leaf(0)
+	f1 = up leaf(1)
+	s0, s1 = down_all(f0, f1)
+	print(len(s0) + len(s1))
+}
+`,
+		},
+	}
+	for _, tc := range acceptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := compiler.CheckSource(tc.src); err != nil {
+				t.Fatalf("expected valid program %s to pass, got: %v", tc.name, err)
+			}
+		})
+	}
+}

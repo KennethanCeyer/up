@@ -99,6 +99,48 @@ func (g *LLVMGenerator) emitFlowGroupCtor(call *ast.CallExpr) string {
 }
 
 func (g *LLVMGenerator) emitFlowAgg(call *ast.CallExpr, target *types.CallTarget) string {
+	if target.BuiltinName == "call_down_all" {
+		fps := make([]string, len(call.Args))
+		resElems := make([]*types.Type, len(call.Args))
+		for i, arg := range call.Args {
+			ft := g.exprType(arg)
+			fps[i] = g.emitExpr(arg)
+			if ft != nil && ft.Kind == types.KindFlow {
+				resElems[i] = ft.Elem
+			} else {
+				resElems[i] = types.TypeNil
+			}
+		}
+		for _, fp := range fps {
+			g.emit("call void @up_task_join_base(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
+		}
+		vals := make([]string, len(call.Args))
+		for i, fp := range fps {
+			g.emit("call void @up_flow_assert_ok(ptr %s, i32 %d, i32 %d)", fp, call.Pos.Line, call.Pos.Col)
+			if resElems[i] != nil && resElems[i].Kind != types.KindNil {
+				vals[i] = g.emitTaskLoadResult(fp, resElems[i])
+			}
+		}
+		if len(resElems) == 1 {
+			if vals[0] == "" {
+				return "0"
+			}
+			return vals[0]
+		}
+		outTup := types.TupleOf(resElems)
+		outTy := llvmType(outTup)
+		cur := "undef"
+		for i, et := range resElems {
+			nxt := g.nextTmp()
+			v := vals[i]
+			if v == "" {
+				v = "0"
+			}
+			g.emit("%s = insertvalue %s %s, %s %s, %d", nxt, outTy, cur, llvmType(et), v, i)
+			cur = nxt
+		}
+		return cur
+	}
 	fa := call.Callee.(*ast.FieldAccessExpr)
 	objType := g.exprType(fa.Object)
 	objVal := g.emitExpr(fa.Object)
