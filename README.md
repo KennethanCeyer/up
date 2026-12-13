@@ -112,7 +112,7 @@ Run a file, build a native binary, run tests in parallel, lint code, or start th
 > [!NOTE]
 > **Benchmarking environment and caveats:** The measurements below were collected on a shared local development machine (**AMD Ryzen 9 3900X 12-Core / 24-Thread, 31 GiB RAM, Linux 5.15 WSL2**), not on a dedicated isolated bare-metal benchmark runner. Background OS activity and virtualization overhead can introduce variance. Isolated bare-metal benchmark results will be published in a future update.
 
-Toolchains compared: **up** (self-hosted `src_up/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 11.5`), **C++** (`g++ 11.5`), **Rust** (`rustc 1.100`), **Go** (`go build`), **C#** (`.NET 8 Release`), **Kotlin** (`kotlinc 2.5` on Temurin JDK 21), and **Python** (`CPython 3.13.5`, omitted from AOT compile time). Every implementation produces identical verified output.
+Toolchains compared: **up** (self-hosted `src_up/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 11.5`), **C++** (`g++ 11.5`), **Rust** (`rustc 1.100`), **Go** (`go build`), **C#** (`.NET 8 Release`), **Kotlin** (`kotlinc 2.5` on Temurin JDK 21), and **Python** (`CPython 3.13.5`, omitted from AOT compile time). Every implementation produces identical verified output; full multi-language sources and the reproducible runner are kept under [benchmarks/](benchmarks/README.md).
 
 - **Execution Time and Peak Memory:** Scaled Benchmarks Game (`nbody` N=5M, `spectral norm` N=2000, `fannkuch` N=10, `binary trees` D=16).
 - **Multi-Module Compile Time:** Cold builds of 10, 25, and 50 interconnected modules using classes/structs, maps, lists, strings, and cross-module calls.
