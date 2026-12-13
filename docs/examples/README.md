@@ -11,7 +11,7 @@ Every file under `examples/` is compiled and executed as part of the test suite.
 - [primitives/fixed_width_types.up](../../examples/primitives/fixed_width_types.up) — `int4`..`int64`, `uint`..`uint64`, `float32`, `float64`
 - [primitives/strings.up](../../examples/primitives/strings.up) — `str` literals, indexing, and methods
 - [primitives/string_processing.up](../../examples/primitives/string_processing.up) — Trimming, splitting, replacing, joining
-- [primitives/formatting.up](../../examples/primitives/formatting.up) — `f"..."` and `format()`
+- [primitives/formatting.up](../../examples/primitives/formatting.up) — Backtick `` `...` `` formatting and `format()`
 - [primitives/template_interpolation.up](../../examples/primitives/template_interpolation.up) — `{a=}`, format specs, and `{v|trim|upper}` template filters
 - [variables/inference.up](../../examples/variables/inference.up) — Type inference and `const`
 - [variables/destructure.up](../../examples/variables/destructure.up) — Tuple, list, object, map destructuring, and `from` unpack

@@ -75,7 +75,7 @@ temp = 35   # prints "alert: 70"
 
 ## Template Interpolation
 
-Both `f"..."` and backtick `` `...` `` strings support `{expr}`, debug `{expr=}`, format specs `{val:.2f}`, and chained filters (`trim`, `upper`, `lower`, `default`, `pad_left`, `pad_right`, `replace`, `truncate`, `quote`, `len`, `repeat`):
+Backtick template strings (`` `...` `` and multi-line ```` ```...``` ````) are the single unified interpolation syntax in `up`. They support `{expr}`, debug `{expr=}`, format specs `{val:.2f}`, and chained filters (`trim`, `upper`, `lower`, `default`, `pad_left`, `pad_right`, `replace`, `truncate`, `quote`, `len`, `repeat`). The legacy `f"..."` prefix is rejected at compile time (`E_DEPRECATED_FSTRING`):
 
 ```up
 name = "  hello world  "

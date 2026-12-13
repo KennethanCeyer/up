@@ -17,21 +17,21 @@ Every heap object (`class`, `[T]`, `side<T>`, and scope-owned system handles) is
 
 ```up
 class Animal {
-    name: string
-    func init(name: string) { this.name = name }
-    func speak() -> string { return this.name + ": ..." }
+    name: str
+    func init(name: str) { this.name = name }
+    func speak() -> str { return this.name + ": ..." }
 }
 
 class Dog : Animal {
-    breed: string
-    func init(name: string, breed: string) {
+    breed: str
+    func init(name: str, breed: str) {
         super(name)
         this.breed = breed
     }
-    func speak() -> string {
+    func speak() -> str {
         return this.name + " (" + this.breed + "): woof"
     }
-    func base_speak() -> string {
+    func baseSpeak() -> str {
         return super.speak()
     }
 }
@@ -75,7 +75,7 @@ func max_of<T>(a: T, b: T) -> T where T: Comparable {
     return b
 }
 
-func greet_pet<T>(pet: T) -> string where T: Animal {
+func greetPet<T>(pet: T) -> str where T: Animal {
     return "hi " + pet.speak()
 }
 
@@ -177,7 +177,7 @@ match score {
   - `throw Errors.new(404, "missing")` or `throw "timeout"` deterministically unwinds nested scopes with zero memory leaks.
   - `try { ... } catch { 404 => ...; 500..599 => ...; "timeout" => ...; e if e.code() == 403 => ...; e => ... } finally { ... }` and direct `match err { ... }` on `Error` values.
 - **String Formatting, List Repetition, Multi-Assignment & Control Flow:**
-  - `f"val={x:.2f} hex={n:x} pad={k:04d}"` and `format("id={:04d} ok={}", id, ok)`.
+  - Backtick template interpolation `` `val={x:.2f} hex={n:x} pad={k:04d}` ``, multi-line ```` ```...``` ````, and `format("id={:04d} ok={}", id, ok)` (deprecated `f"..."` is rejected with `E_DEPRECATED_FSTRING`).
   - `[0] * 15`, `[1, 2] * 3`, `"- " * 5`.
   - Parallel swap & multi-assignment: `a, b = b, a`, `a, b = f1(), f2()`, `arr[i], arr[j] = arr[j], arr[i]`.
   - Automatic SIMD lowering on `[float]`/`[int]` operators (`a + b`, `a - b`, `a * b`, `a / b`, `a * 2.0`) and LLVM loop auto-vectorization metadata on pure `for` loops.
