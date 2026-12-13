@@ -13,7 +13,7 @@ declare i64 @time(ptr)
 ; UpWinSize: { i16 ws_row, i16 ws_col, i16 ws_xpixel, i16 ws_ypixel }
 %UpWinSize = type { i16, i16, i16, i16 }
 
-@up_g_try_stack = internal thread_local global [64 x %UpTryFrame] zeroinitializer, align 16
+@up_g_try_stack = internal thread_local global [256 x %UpTryFrame] zeroinitializer, align 16
 @up_g_try_depth = internal thread_local global i32 0, align 4
 @up_g_exc_code  = internal thread_local global i64 0, align 8
 @up_g_exc_msg   = internal thread_local global ptr null, align 8
@@ -730,20 +730,20 @@ entry:
   ret i64 %d
 }
 
-@.rt_err_try_ovf = private unnamed_addr constant [38 x i8] c"try nesting depth exceeded limit (64)\00", align 1
+@.rt_err_try_ovf = private unnamed_addr constant [39 x i8] c"try nesting depth exceeded limit (256)\00", align 1
 
 ; === Zero-leak structured exception stack (try / catch / finally / throw) ===
 define internal ptr @up_try_push() {
 entry:
   %d = load i32, ptr @up_g_try_depth
-  %ovf = icmp uge i32 %d, 64
+  %ovf = icmp uge i32 %d, 256
   br i1 %ovf, label %err, label %ok
 err:
   call void @up_fail(ptr @.rt_err_try_ovf, i32 0, i32 0)
   unreachable
 ok:
   %d64 = zext i32 %d to i64
-  %fr = getelementptr [64 x %UpTryFrame], ptr @up_g_try_stack, i64 0, i64 %d64
+  %fr = getelementptr [256 x %UpTryFrame], ptr @up_g_try_stack, i64 0, i64 %d64
   %sc_top = load i32, ptr @up_g_scope_top
   %fr_dep = load i32, ptr @up_g_frame_depth
   %p1 = getelementptr %UpTryFrame, ptr %fr, i32 0, i32 1
@@ -785,7 +785,7 @@ unwind:
   %top_i = sub i32 %d, 1
   store i32 %top_i, ptr @up_g_try_depth
   %t64 = zext i32 %top_i to i64
-  %fr = getelementptr [64 x %UpTryFrame], ptr @up_g_try_stack, i64 0, i64 %t64
+  %fr = getelementptr [256 x %UpTryFrame], ptr @up_g_try_stack, i64 0, i64 %t64
   %p1 = getelementptr %UpTryFrame, ptr %fr, i32 0, i32 1
   %p2 = getelementptr %UpTryFrame, ptr %fr, i32 0, i32 2
   %target_sc = load i32, ptr %p1

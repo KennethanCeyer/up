@@ -707,7 +707,7 @@ entry:
 define internal i64 @up_strbuf_append(i64 %h, ptr %s) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483629, i32 0, i32 0)
-  %n = call i64 @up_str_len(ptr %s)
+  %n = call i64 @strlen(ptr %s)
   call void @up_rawbuf_append_bytes(ptr %p, ptr %s, i64 %n)
   ret i64 %h
 }

@@ -1,21 +1,135 @@
-# Self-hosted up compiler: Static optimizer (scope elision, loop scope elision, direct-escape)
+# Self-hosted up compiler: Static optimizer (type-aware scope elision, loop scope elision, direct-escape)
 
 import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
-import upCanonBuiltin from types
+import TypeChecker, upCanonBuiltin from types
 
 class Optimizer {
     p: Parser
+    tc: TypeChecker
     fnNeedsScope: Map<str, int>
     directEscape: Map<str, int>
     clsNames: Map<str, int>
+    strFieldNames: Map<str, int>
+    curStrVars: Map<str, int>
+    blockScopeCache: Map<int, int>
 
-    func init(p: Parser) {
+    func init(p: Parser, tc: TypeChecker) {
         this.p = p
+        this.tc = tc
         this.fnNeedsScope = Map<str, int>()
         this.directEscape = Map<str, int>()
         this.clsNames = Map<str, int>()
+        this.strFieldNames = Map<str, int>()
+        this.curStrVars = Map<str, int>()
+        this.blockScopeCache = Map<int, int>()
+    }
+
+    func exprMayBeStr(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.StrLit { return true }
+        if n.kind == NodeKind.Ident {
+            return this.curStrVars.has(n.s1) && this.curStrVars[n.s1] == 1
+        }
+        if n.kind == NodeKind.Binary && n.i1 == TokKind.Plus {
+            return this.exprMayBeStr(n.a) || this.exprMayBeStr(n.b)
+        }
+        if n.kind == NodeKind.Field {
+            return this.strFieldNames.has(n.s1)
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn == "str" { return true }
+            if this.tc.fnRets.has(n.s1) && this.tc.stripOpt(this.tc.fnRets[n.s1]) == "str" { return true }
+            return false
+        }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            if m == "str" || m == "to_str" || m == "to_float" || m == "slice" || m == "trim" || m == "read_all" || m == "read_line" || m == "capture" || m == "sha256" || m == "env" {
+                return true
+            }
+            return false
+        }
+        if n.kind == NodeKind.Index {
+            # Conservative: indexing a string or list<str>/Map<K, str> may produce str
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident {
+                v = this.p.nodes[n.a].s1
+                if this.curStrVars.has(v) { return true }
+            }
+            return false
+        }
+        return false
+    }
+
+    func collectStrVarsStmt(id: int) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) { this.collectStrVarsStmt(n.kids[i]) }
+            return
+        }
+        if n.kind == NodeKind.VarAssign {
+            if n.s2 != "" {
+                bt = this.tc.stripOpt(n.s2)
+                if bt == "str" || bt.contains("str") {
+                    this.curStrVars[n.s1] = 1
+                }
+            }
+            if this.exprMayBeStr(n.a) {
+                this.curStrVars[n.s1] = 1
+            }
+            return
+        }
+        if n.kind == NodeKind.IfStmt {
+            this.collectStrVarsStmt(n.b)
+            if n.c >= 0 { this.collectStrVarsStmt(n.c) }
+            return
+        }
+        if n.kind == NodeKind.WhileStmt {
+            this.collectStrVarsStmt(n.b)
+            return
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.i1 == 1 && this.exprMayBeStr(n.a) {
+                this.curStrVars[n.s1] = 1
+            }
+            this.collectStrVarsStmt(n.c)
+            return
+        }
+        if n.kind == NodeKind.MatchStmt {
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                this.collectStrVarsStmt(arm.a)
+            }
+            return
+        }
+        if n.kind == NodeKind.TryCatch {
+            this.collectStrVarsStmt(n.a)
+            if n.b >= 0 { this.collectStrVarsStmt(n.b) }
+            if n.c >= 0 { this.collectStrVarsStmt(n.c) }
+            return
+        }
+        if n.kind == NodeKind.WithStmt {
+            this.collectStrVarsStmt(n.b)
+            return
+        }
+    }
+
+    func prepareFuncStrVars(fid: int) -> nil {
+        this.curStrVars = Map<str, int>()
+        fn = this.p.nodes[fid]
+        for i in range(len(fn.slist)) {
+            bt = this.tc.stripOpt(fn.tlist[i])
+            if bt == "str" || bt.contains("str") {
+                this.curStrVars[fn.slist[i]] = 1
+            }
+        }
+        if fn.a >= 0 {
+            this.collectStrVarsStmt(fn.a)
+            this.collectStrVarsStmt(fn.a)
+        }
     }
 
     func exprAllocates(id: int) -> bool {
@@ -27,8 +141,7 @@ class Optimizer {
         if n.kind == NodeKind.Unary { return this.exprAllocates(n.a) }
         if n.kind == NodeKind.Binary {
             if n.i1 == TokKind.Plus {
-                # String concat can allocate; conservative if either side allocates or is string literal
-                if this.p.nodes[n.a].kind == NodeKind.StrLit || this.p.nodes[n.b].kind == NodeKind.StrLit { return true }
+                if this.exprMayBeStr(n.a) || this.exprMayBeStr(n.b) { return true }
             }
             return this.exprAllocates(n.a) || this.exprAllocates(n.b)
         }
@@ -111,6 +224,56 @@ class Optimizer {
         return false
     }
 
+    func cacheBlockScopes(id: int) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            if n.i1 == 1 || this.stmtNeedsScope(id, true) {
+                this.blockScopeCache[id] = 1
+            } else {
+                this.blockScopeCache[id] = 0
+            }
+            for i in range(len(n.kids)) {
+                this.cacheBlockScopes(n.kids[i])
+            }
+            return
+        }
+        if n.kind == NodeKind.IfStmt {
+            this.cacheBlockScopes(n.b)
+            if n.c >= 0 { this.cacheBlockScopes(n.c) }
+            return
+        }
+        if n.kind == NodeKind.WhileStmt {
+            this.cacheBlockScopes(n.b)
+            return
+        }
+        if n.kind == NodeKind.ForStmt {
+            this.cacheBlockScopes(n.c)
+            return
+        }
+        if n.kind == NodeKind.MatchStmt {
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                this.cacheBlockScopes(arm.a)
+            }
+            return
+        }
+        if n.kind == NodeKind.TryCatch {
+            this.cacheBlockScopes(n.a)
+            if n.b >= 0 { this.cacheBlockScopes(n.b) }
+            if n.c >= 0 { this.cacheBlockScopes(n.c) }
+            return
+        }
+        if n.kind == NodeKind.WithStmt {
+            this.cacheBlockScopes(n.b)
+            return
+        }
+        if n.kind == NodeKind.OutStmt && n.i1 == 1 {
+            this.cacheBlockScopes(n.a)
+            return
+        }
+    }
+
     func exprForbidsDirect(id: int) -> bool {
         if id < 0 { return false }
         n = this.p.nodes[id]
@@ -181,41 +344,87 @@ class Optimizer {
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
             this.clsNames[cn.s1] = 1
+            for fi in range(len(cn.slist)) {
+                ft = this.tc.stripOpt(cn.tlist[fi])
+                if ft == "str" || ft.contains("str") {
+                    this.strFieldNames[cn.slist[fi]] = 1
+                }
+            }
         }
-        # Monotonic fixed-point for funcNeedsScope (handles recursion like checkTree cleanly)
+        # Monotonic fixed-point for funcNeedsScope with per-function string variable tracking
         changed = true
         passN = 0
         while changed && passN < 16 {
             changed = false
             passN += 1
             for i in range(len(this.p.funcs)) {
-                fn = this.p.nodes[this.p.funcs[i]]
+                fid = this.p.funcs[i]
+                fn = this.p.nodes[fid]
                 prev = 0
                 if this.fnNeedsScope.has(fn.s1) { prev = this.fnNeedsScope[fn.s1] }
-                if prev == 0 && fn.a >= 0 && this.stmtNeedsScope(fn.a, false) {
-                    this.fnNeedsScope[fn.s1] = 1
-                    changed = true
+                if prev == 0 && fn.a >= 0 {
+                    this.prepareFuncStrVars(fid)
+                    if this.stmtNeedsScope(fn.a, false) {
+                        this.fnNeedsScope[fn.s1] = 1
+                        changed = true
+                    }
                 }
             }
             for i in range(len(this.p.tests)) {
-                tn = this.p.nodes[this.p.tests[i]]
+                tid = this.p.tests[i]
+                tn = this.p.nodes[tid]
                 prev = 0
                 if this.fnNeedsScope.has(tn.s1) { prev = this.fnNeedsScope[tn.s1] }
-                if prev == 0 && tn.a >= 0 && this.stmtNeedsScope(tn.a, false) {
-                    this.fnNeedsScope[tn.s1] = 1
-                    changed = true
+                if prev == 0 && tn.a >= 0 {
+                    this.prepareFuncStrVars(tid)
+                    if this.stmtNeedsScope(tn.a, false) {
+                        this.fnNeedsScope[tn.s1] = 1
+                        changed = true
+                    }
                 }
             }
             for i in range(len(this.p.classes)) {
                 cn = this.p.nodes[this.p.classes[i]]
                 for m in range(len(cn.kids)) {
-                    mn = this.p.nodes[cn.kids[m]]
+                    mid = cn.kids[m]
+                    mn = this.p.nodes[mid]
                     prev = 0
                     if this.fnNeedsScope.has(mn.s1) { prev = this.fnNeedsScope[mn.s1] }
-                    if prev == 0 && mn.a >= 0 && this.stmtNeedsScope(mn.a, false) {
-                        this.fnNeedsScope[mn.s1] = 1
-                        changed = true
+                    if prev == 0 && mn.a >= 0 {
+                        this.prepareFuncStrVars(mid)
+                        if this.stmtNeedsScope(mn.a, false) {
+                            this.fnNeedsScope[mn.s1] = 1
+                            changed = true
+                        }
                     }
+                }
+            }
+        }
+        # Precompute exact per-block scope needs using each function's string variable map
+        for i in range(len(this.p.funcs)) {
+            fid = this.p.funcs[i]
+            fn = this.p.nodes[fid]
+            if fn.a >= 0 {
+                this.prepareFuncStrVars(fid)
+                this.cacheBlockScopes(fn.a)
+            }
+        }
+        for i in range(len(this.p.tests)) {
+            tid = this.p.tests[i]
+            tn = this.p.nodes[tid]
+            if tn.a >= 0 {
+                this.prepareFuncStrVars(tid)
+                this.cacheBlockScopes(tn.a)
+            }
+        }
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            for m in range(len(cn.kids)) {
+                mid = cn.kids[m]
+                mn = this.p.nodes[mid]
+                if mn.a >= 0 {
+                    this.prepareFuncStrVars(mid)
+                    this.cacheBlockScopes(mn.a)
                 }
             }
         }
@@ -246,6 +455,9 @@ class Optimizer {
 
     func needsBlockScope(bid: int) -> bool {
         if bid < 0 { return false }
+        if this.blockScopeCache.has(bid) {
+            return this.blockScopeCache[bid] == 1
+        }
         b = this.p.nodes[bid]
         if b.i1 == 1 { return true }
         return this.stmtNeedsScope(bid, true)

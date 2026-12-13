@@ -1,4 +1,4 @@
-# Self-hosted up compiler: Demand-driven pure LLVM 18 IR pruner over runtime/*.ll
+# Self-hosted up compiler: Demand-driven pure LLVM 18 IR pruner & split-unit runtime builder
 
 import os
 import file
@@ -7,24 +7,69 @@ func irIsSymChar(c: int) -> bool {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46
 }
 
-func irExtractRefs(text: str) -> list<str> {
-    res = list<str>()
-    n = len(text)
-    i = 0
-    while i < n {
-        if text[i] == "@" {
+func irExtractRefsRange(text: str, startPos: int, endPos: int, out: list<str>) -> nil {
+    sp = text.readN(0, len(text))
+    seen = Map<str, int>()
+    i = startPos
+    while i < endPos {
+        if sp.byteAt(i) == 64 {
             st = i
             i += 1
-            while i < n && irIsSymChar(text.byteAt(i)) {
-                i += 1
-            }
-            if i > st + 1 {
-                res.push(text.readN(st, i - st).toStr())
+            if i < endPos && sp.byteAt(i) == 117 {
+                while i < endPos && irIsSymChar(sp.byteAt(i)) {
+                    i += 1
+                }
+                if i > st + 1 {
+                    {
+                        sym = sp.readN(st, i - st).toStr()
+                        if !seen.has(sym) {
+                            seen[sym] = 1
+                            out.push(sym)
+                        }
+                    }
+                }
             }
         } else {
             i += 1
         }
     }
+}
+
+func irExtractUpRefsRange(text: str, startPos: int, endPos: int, out: list<str>) -> nil {
+    sp = text.readN(0, len(text))
+    seen = Map<str, int>()
+    i = startPos
+    while i < endPos {
+        if sp.byteAt(i) == 64 {
+            st = i
+            i += 1
+            if i + 2 < endPos && sp.byteAt(i) == 117 && sp.byteAt(i + 1) == 112 && sp.byteAt(i + 2) == 95 {
+                while i < endPos && irIsSymChar(sp.byteAt(i)) {
+                    i += 1
+                }
+                {
+                    sym = sp.readN(st, i - st).toStr()
+                    if !seen.has(sym) {
+                        seen[sym] = 1
+                        out.push(sym)
+                    }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+func irExtractUpRefs(text: str) -> list<str> {
+    res = list<str>()
+    irExtractUpRefsRange(text, 0, len(text), res)
+    return res
+}
+
+func irExtractRefs(text: str) -> list<str> {
+    res = list<str>()
+    irExtractRefsRange(text, 0, len(text), res)
     return res
 }
 
@@ -39,7 +84,7 @@ func irFindRuntimeDir() -> str {
     if len(args) > 0 {
         exe = args[0]
         j = len(exe) - 1
-        while j >= 0 && exe[j] != "/" { j -= 1 }
+        while j >= 0 && exe.byteAt(j) != 47 { j -= 1 }
         if j > 0 {
             ed = exe.slice(0, j)
             if file.exists(ed + "/runtime/01_core_runtime.ll") { return ed + "/runtime" }
@@ -98,40 +143,43 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
     raw = irLoadRuntimeRaw(includeSide)
     pre = StrBuf()
     fnNames = list<str>()
-    fnBodies = list<str>()
+    fnStart = list<int>()
+    fnEnd = list<int>()
     byName = Map<str, int>()
 
     n = len(raw)
+    rawSp = raw.readN(0, n)
     i = 0
     inFn = false
     curName = ""
-    curBuf = StrBuf()
+    curStart = 0
 
     while i < n {
         st = i
-        while i < n && raw.byteAt(i) != 10 { i += 1 }
-        line = raw.readN(st, i - st)
-        if i < n { i += 1 }
+        while i < n && rawSp.byteAt(i) != 10 { i += 1 }
+        lineLen = i - st
+        line = rawSp.readN(st, lineLen)
+        lineEnd = i
+        if i < n {
+            i += 1
+            lineEnd = i
+        }
 
         if !inFn {
             dname = irParseDefNameSpan(line)
             if dname != "" {
                 inFn = true
                 curName = dname
-                curBuf = StrBuf()
-                curBuf.append(line)
-                curBuf.append("\n")
+                curStart = st
                 continue
             }
-            pre.append(line)
-            pre.append("\n")
+            pre.append(rawSp.readN(st, lineEnd - st))
         } else {
-            curBuf.append(line)
-            curBuf.append("\n")
-            if line == "}" {
+            if lineLen == 1 && rawSp.byteAt(st) == 125 {
                 idx = len(fnNames)
                 fnNames.push(curName)
-                fnBodies.push(curBuf.str())
+                fnStart.push(curStart)
+                fnEnd.push(lineEnd)
                 byName[curName] = idx
                 inFn = false
                 curName = ""
@@ -139,11 +187,11 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
         }
     }
 
-    # BFS from user_ir + preamble references
+    # BFS from user_ir + preamble references (zero-copy scan over raw)
     need = Map<str, int>()
     queue = list<str>()
 
-    urefs = irExtractRefs(userIr)
+    urefs = irExtractUpRefs(userIr)
     for k in range(len(urefs)) {
         sym = urefs[k]
         if byName.has(sym) && !need.has(sym) {
@@ -152,7 +200,7 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
         }
     }
     preStr = pre.str()
-    prefs = irExtractRefs(preStr)
+    prefs = irExtractUpRefs(preStr)
     for k in range(len(prefs)) {
         sym = prefs[k]
         if byName.has(sym) && !need.has(sym) {
@@ -166,7 +214,8 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
         sym = queue[qpos]
         qpos += 1
         idx = byName[sym]
-        refs = irExtractRefs(fnBodies[idx])
+        refs = list<str>()
+        irExtractUpRefsRange(raw, fnStart[idx], fnEnd[idx], refs)
         for k in range(len(refs)) {
             r = refs[k]
             if byName.has(r) && !need.has(r) {
@@ -180,11 +229,279 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
     out.append(preStr)
     for k in range(len(fnNames)) {
         if need.has(fnNames[k]) {
-            out.append(fnBodies[k])
+            out.append(raw.readN(fnStart[k], fnEnd[k] - fnStart[k]))
             out.append("\n")
         }
     }
     return out.str()
+}
+
+func irIsHotInlineRt(sym: str) -> bool {
+    match sym {
+        "@up_deref", "@up_deref_exact", "@up_list_elem_ptr_8", "@up_raw_elem_ptr_8", "@up_list_len",
+        "@up_mark_shared", "@up_scope_current", "@up_handle_owner_scope",
+        "@up_promote", "@up_overwrite", "@up_alloc",
+        "@up_span_elem_ptr_8", "@up_span_byte_at", "@up_span_read_n",
+        "@up_list_read_n", "@up_div_i64", "@up_mod_i64",
+        "@up_checked_sdiv", "@up_checked_srem" => return true
+        _ => return false
+    }
+}
+
+func irMakeDeclareFromDef(defLine: str) -> str {
+    # Convert `define internal <ret> @fn(<type> %p, ...) [attrs] {` -> `declare <ret> @fn(<type>, ...) [call-attrs]`
+    n = len(defLine)
+    pos = 0
+    if defLine.startsWith("define internal ") { pos = 16 }
+    else if defLine.startsWith("define dso_local ") { pos = 17 }
+    else if defLine.startsWith("define ") { pos = 7 }
+
+    lp = pos
+    while lp < n && defLine.byteAt(lp) != 40 { lp += 1 }
+    rp = lp
+    while rp < n && defLine.byteAt(rp) != 41 { rp += 1 }
+    if lp >= n || rp >= n { return "" }
+
+    sb = StrBuf()
+    sb.append("declare ")
+    sb.append(defLine.readN(pos, lp - pos))
+    sb.append("(")
+
+    # Strip parameter names (`%ident`) inside `(...)`
+    p = lp + 1
+    first = true
+    while p < rp {
+        # Find next comma outside nested brackets/braces/angles
+        st = p
+        depth = 0
+        while p < rp {
+            b = defLine.byteAt(p)
+            if b == 123 || b == 60 || b == 91 || b == 40 { depth += 1 }
+            else if b == 125 || b == 62 || b == 93 || b == 41 {
+                if depth > 0 { depth -= 1 }
+            } else if b == 44 && depth == 0 {
+                break
+            }
+            p += 1
+        }
+        # Trim spaces around [st, p)
+        a = st
+        e = p
+        while a < e && defLine.byteAt(a) == 32 { a += 1 }
+        while e > a && defLine.byteAt(e - 1) == 32 { e -= 1 }
+        if e > a {
+            # If last token starts with `%`, strip it
+            ls = e - 1
+            while ls > a && defLine.byteAt(ls) != 32 { ls -= 1 }
+            if ls > a && ls + 1 < e && defLine.byteAt(ls + 1) == 37 {
+                e = ls
+                while e > a && defLine.byteAt(e - 1) == 32 { e -= 1 }
+            }
+            if !first { sb.append(", ") }
+            sb.append(defLine.readN(a, e - a))
+            first = false
+        }
+        if p < rp && defLine.byteAt(p) == 44 { p += 1 }
+    }
+    sb.append(")")
+
+    # Preserve safe declaration attributes after `)`
+    tail = defLine.readN(rp + 1, n - (rp + 1)).toStr()
+    if tail.contains("cold") { sb.append(" cold") }
+    if tail.contains("noreturn") { sb.append(" noreturn") }
+    if tail.contains("nounwind") { sb.append(" nounwind") }
+    if tail.contains("returns_twice") { sb.append(" returns_twice") }
+    if tail.contains("memory(read)") { sb.append(" memory(read)") }
+    return sb.str()
+}
+
+class SplitRuntimeData {
+    rtUnitIr: str
+    baseHeader: str
+    rtDecls: Map<str, str>
+    hotBodies: Map<str, str>
+    hotDeps: Map<str, list<str>>
+
+    func init() {
+        this.rtUnitIr = ""
+        this.baseHeader = ""
+        this.rtDecls = Map<str, str>()
+        this.hotBodies = Map<str, str>()
+        this.hotDeps = Map<str, list<str>>()
+    }
+}
+
+func irBuildSplitRuntime(allUserIr: str, includeSide: bool) -> SplitRuntimeData {
+    res = SplitRuntimeData()
+    raw = irLoadRuntimeRaw(includeSide)
+    rtPre = StrBuf()
+    usrPre = StrBuf()
+    fnNames = list<str>()
+    fnStart = list<int>()
+    fnEnd = list<int>()
+    fnFirstEnd = list<int>()
+    byName = Map<str, int>()
+
+    n = len(raw)
+    rawSp = raw.readN(0, n)
+    i = 0
+    inFn = false
+    curName = ""
+    curStart = 0
+    curFirstEnd = 0
+
+    while i < n {
+        st = i
+        while i < n && rawSp.byteAt(i) != 10 { i += 1 }
+        lineLen = i - st
+        line = rawSp.readN(st, lineLen)
+        lineEnd = i
+        if i < n {
+            i += 1
+            lineEnd = i
+        }
+
+        if !inFn {
+            dname = irParseDefNameSpan(line)
+            if dname != "" {
+                inFn = true
+                curName = dname
+                curStart = st
+                curFirstEnd = st + lineLen
+                continue
+            }
+            # Rewrite hot TLS globals to dso_local localexec in rt.o so user inline helpers use 1-cycle %fs: loads
+            if line.startsWith("@up_g_slots        = internal ") {
+                rtPre.append("@up_g_slots        = dso_local thread_local(localexec) global ptr null, align 8\n")
+            } else if line.startsWith("@up_g_slot_count   = internal ") {
+                rtPre.append("@up_g_slot_count   = dso_local thread_local(localexec) global i32 0, align 4\n")
+            } else if line.startsWith("@up_g_scope_top    = internal ") {
+                rtPre.append("@up_g_scope_top    = dso_local thread_local(localexec) global i32 0, align 4\n")
+            } else if line.startsWith("@up_g_free_slots   = internal ") {
+                rtPre.append("@up_g_free_slots   = dso_local thread_local(localexec) global ptr null, align 8\n")
+            } else if line.startsWith("@up_g_free_len     = internal ") {
+                rtPre.append("@up_g_free_len     = dso_local thread_local(localexec) global i64 0, align 8\n")
+            } else if line.startsWith("@up_g_scopes       = internal ") {
+                rtPre.append("@up_g_scopes       = dso_local thread_local(localexec) global ptr null, align 8\n")
+            } else if line.startsWith("@up_g_live         = internal ") {
+                rtPre.append("@up_g_live         = dso_local thread_local(localexec) global i64 0, align 8\n")
+            } else if line.startsWith("@up_g_slab_free    = internal ") {
+                rtPre.append("@up_g_slab_free    = dso_local thread_local(localexec) global ptr null, align 8\n")
+            } else if line.startsWith("@up_g_slab16_free  = internal ") {
+                rtPre.append("@up_g_slab16_free  = dso_local thread_local(localexec) global ptr null, align 8\n")
+            } else if line.startsWith("@up_g_descs        = internal ") {
+                rtPre.append("@up_g_descs        = dso_local thread_local(localexec) global [2048 x %UpTypeDesc] zeroinitializer, align 8\n")
+            } else {
+                rtPre.append(rawSp.readN(st, lineEnd - st))
+            }
+            # User unit base header gets only type layouts, libc declares, and the 7 private error strings
+            if line.startsWith("declare ") || line.startsWith("%") {
+                usrPre.append(rawSp.readN(st, lineEnd - st))
+            } else if line.startsWith("@.rt_err_nil ") || line.startsWith("@.rt_err_invalid ") || line.startsWith("@.rt_err_uaf ") || line.startsWith("@.rt_err_type ") || line.startsWith("@.rt_err_bounds ") || line.startsWith("@.rt_err_div0 ") || line.startsWith("@.rt_err_mod0 ") {
+                usrPre.append(rawSp.readN(st, lineEnd - st))
+            }
+        } else {
+            if lineLen == 1 && rawSp.byteAt(st) == 125 {
+                idx = len(fnNames)
+                fnNames.push(curName)
+                fnStart.push(curStart)
+                fnEnd.push(lineEnd)
+                fnFirstEnd.push(curFirstEnd)
+                byName[curName] = idx
+                inFn = false
+                curName = ""
+            }
+        }
+    }
+
+    usrPre.append("""@up_g_slots = external dso_local thread_local(localexec) global ptr, align 8
+@up_g_slot_count = external dso_local thread_local(localexec) global i32, align 4
+@up_g_scope_top = external dso_local thread_local(localexec) global i32, align 4
+@up_g_free_slots = external dso_local thread_local(localexec) global ptr, align 8
+@up_g_free_len = external dso_local thread_local(localexec) global i64, align 8
+@up_g_scopes = external dso_local thread_local(localexec) global ptr, align 8
+@up_g_live = external dso_local thread_local(localexec) global i64, align 8
+@up_g_slab_free = external dso_local thread_local(localexec) global ptr, align 8
+@up_g_slab16_free = external dso_local thread_local(localexec) global ptr, align 8
+@up_g_descs = external dso_local thread_local(localexec) global [2048 x %UpTypeDesc], align 8
+
+""")
+    res.baseHeader = usrPre.str()
+
+    # BFS from allUserIr + rtPre references
+    need = Map<str, int>()
+    queue = list<str>()
+
+    urefs = irExtractUpRefs(allUserIr)
+    for k in range(len(urefs)) {
+        sym = urefs[k]
+        if byName.has(sym) && !need.has(sym) {
+            need[sym] = 1
+            queue.push(sym)
+        }
+    }
+    rtPreStr = rtPre.str()
+    prefs = irExtractUpRefs(rtPreStr)
+    for k in range(len(prefs)) {
+        sym = prefs[k]
+        if byName.has(sym) && !need.has(sym) {
+            need[sym] = 1
+            queue.push(sym)
+        }
+    }
+
+    qpos = 0
+    while qpos < len(queue) {
+        sym = queue[qpos]
+        qpos += 1
+        idx = byName[sym]
+        refs = list<str>()
+        irExtractUpRefsRange(raw, fnStart[idx], fnEnd[idx], refs)
+        for k in range(len(refs)) {
+            r = refs[k]
+            if byName.has(r) && !need.has(r) {
+                need[r] = 1
+                queue.push(r)
+            }
+        }
+    }
+
+    rtOut = StrBuf()
+    rtOut.append("; Generated by up compiler (split runtime unit)\n")
+    rtOut.append(rtPreStr)
+    for k in range(len(fnNames)) {
+        sym = fnNames[k]
+        if !need.has(sym) { continue }
+        st = fnStart[k]
+        en = fnEnd[k]
+        fe = fnFirstEnd[k]
+        # Emit dso_local definition in rt.o
+        firstLine = raw.readN(st, fe - st).toStr()
+        if firstLine.startsWith("define internal ") {
+            rtOut.append("define dso_local ")
+            rtOut.append(raw.readN(st + 16, en - (st + 16)))
+            rtOut.append("\n")
+        } else {
+            rtOut.append(raw.readN(st, en - st))
+            rtOut.append("\n")
+        }
+
+        if irIsHotInlineRt(sym) {
+            bodyStr = raw.readN(st, en - st).toStr()
+            res.hotBodies[sym] = bodyStr
+            drefs = list<str>()
+            irExtractRefsRange(raw, st, en, drefs)
+            res.hotDeps[sym] = drefs
+        } else {
+            declStr = irMakeDeclareFromDef(firstLine)
+            if declStr != "" {
+                res.rtDecls[sym] = declStr
+            }
+        }
+    }
+    rtOut.append(irTbaaMetadata())
+    res.rtUnitIr = rtOut.str()
+    return res
 }
 
 func irTbaaMetadata() -> str {

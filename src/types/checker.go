@@ -314,8 +314,8 @@ func (c *Checker) resolveTypeRef(ref *ast.TypeRef) *Type {
 		}
 	}
 	if ref.Optional {
-		if base.Kind != KindClass && base.Kind != KindInterface && base.Kind != KindList && base.Kind != KindMap {
-			c.errorf(ref.Pos, "optional '?' is only supported on class, interface, list, and map types, got %s", base)
+		if base.Kind != KindClass && base.Kind != KindInterface && base.Kind != KindList && base.Kind != KindMap && base.Kind != KindWeak {
+			c.errorf(ref.Pos, "optional '?' is only supported on class, interface, list, map, and weak types, got %s", base)
 			return TypeInvalid
 		}
 		return OptionalOf(base)
@@ -2527,6 +2527,18 @@ func (c *Checker) checkCall(call *ast.CallExpr) *Type {
 				}
 				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "pop", ListElem: elemType})
 				return elemType
+			case "readN", "read_n":
+				if len(argTypes) != 2 || !argTypes[0].IsInteger() || !argTypes[1].IsInteger() {
+					c.errorf(call.Pos, "%s.%s(offset, n) expects two integer arguments", objType, fa.Field)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "read_n", ListElem: elemType})
+				return ListOf(elemType)
+			case "toList":
+				if len(argTypes) != 0 {
+					c.errorf(call.Pos, "%s.toList() takes no arguments", objType)
+				}
+				c.setCallTarget(call, &CallTarget{Kind: CallListMethod, BuiltinName: "to_list", ListElem: elemType})
+				return ListOf(elemType)
 			}
 			// Built-in SIMD + Superscalar ILP accelerated methods directly on [float]
 			if elemType.Kind == KindFloat {

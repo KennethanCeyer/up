@@ -11,6 +11,8 @@ class BorrowChecker {
     tc: TypeChecker
     errs: list<str>
     fnReturnsFresh: Map<str, int>
+    fnMutatesParam: Map<str, int>
+    fnRetParamMask: Map<str, int>
 
     # Per-function analysis state
     curRetTy: str
@@ -18,11 +20,13 @@ class BorrowChecker {
     vars: Map<str, str>
     varDepth: Map<str, int>
     scopeStack: list<str>
-    activeList: list<str>
+    activeTracked: list<str>
+    activeSpans: list<str>
     spanRoot: Map<str, str>
     spanRootDepth: Map<str, int>
     flowState: Map<str, int>
     aliasGroup: Map<str, int>
+    aliasSets: Map<str, list<int>>
     droppedGrp: list<int>
     frozenGrp: list<int>
     # Remaining-statement context stack for liveness checks across nested blocks & loops
@@ -37,16 +41,20 @@ class BorrowChecker {
         this.tc = tc
         this.errs = list<str>()
         this.fnReturnsFresh = Map<str, int>()
+        this.fnMutatesParam = Map<str, int>()
+        this.fnRetParamMask = Map<str, int>()
         this.curRetTy = "nil"
         this.curDepth = 0
         this.vars = Map<str, str>()
         this.varDepth = Map<str, int>()
         this.scopeStack = list<str>()
-        this.activeList = list<str>()
+        this.activeTracked = list<str>()
+        this.activeSpans = list<str>()
         this.spanRoot = Map<str, str>()
         this.spanRootDepth = Map<str, int>()
         this.flowState = Map<str, int>()
         this.aliasGroup = Map<str, int>()
+        this.aliasSets = Map<str, list<int>>()
         this.droppedGrp = list<int>()
         this.frozenGrp = list<int>()
         this.remBlks = list<int>()
@@ -132,18 +140,107 @@ class BorrowChecker {
             this.spanRootDepth[top] = -1
             this.flowState[top] = 1
             this.aliasGroup[top] = -1
+            if this.aliasSets.has(top) { this.aliasSets.delete(top) }
+        }
+        while len(this.activeTracked) > 0 && !this.isVarActive(this.activeTracked[len(this.activeTracked) - 1]) {
+            this.activeTracked.pop()
+        }
+        while len(this.activeSpans) > 0 && !this.isVarActive(this.activeSpans[len(this.activeSpans) - 1]) {
+            this.activeSpans.pop()
         }
         this.curDepth -= 1
+    }
+
+    func setSingleAlias(name: str, gid: int) {
+        this.aliasGroup[name] = gid
+        if this.aliasSets.has(name) { this.aliasSets.delete(name) }
+    }
+
+    func copyAliasSet(dst: str, src: str) {
+        if this.aliasGroup.has(src) { this.aliasGroup[dst] = this.aliasGroup[src] }
+        else { this.aliasGroup[dst] = -1 }
+        if this.aliasSets.has(src) {
+            out = list<int>()
+            ss = this.aliasSets[src]
+            for i in range(len(ss)) { out.push(ss[i]) }
+            this.aliasSets[dst] = out
+        } else if this.aliasSets.has(dst) {
+            this.aliasSets.delete(dst)
+        }
+    }
+
+    func aliasSetsOverlap(a: str, b: str) -> bool {
+        if a == b { return true }
+        hasA = this.aliasSets.has(a)
+        hasB = this.aliasSets.has(b)
+        if !hasA && !hasB {
+            if !this.aliasGroup.has(a) || !this.aliasGroup.has(b) { return false }
+            ga = this.aliasGroup[a]
+            gb = this.aliasGroup[b]
+            return ga >= 0 && ga == gb
+        }
+        if !hasA {
+            if !this.aliasGroup.has(a) { return false }
+            ga = this.aliasGroup[a]
+            if ga < 0 { return false }
+            sb = this.aliasSets[b]
+            for j in range(len(sb)) {
+                if ga == sb[j] { return true }
+            }
+            return false
+        }
+        if !hasB {
+            if !this.aliasGroup.has(b) { return false }
+            gb = this.aliasGroup[b]
+            if gb < 0 { return false }
+            sa = this.aliasSets[a]
+            for i in range(len(sa)) {
+                if sa[i] == gb { return true }
+            }
+            return false
+        }
+        sa = this.aliasSets[a]
+        sb = this.aliasSets[b]
+        for i in range(len(sa)) {
+            ga = sa[i]
+            for j in range(len(sb)) {
+                if ga == sb[j] { return true }
+            }
+        }
+        return false
+    }
+
+    func blockAlwaysExits(bid: int) -> bool {
+        if bid < 0 { return false }
+        n = this.p.nodes[bid]
+        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ThrowStmt { return true }
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if this.blockAlwaysExits(n.kids[i]) { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.IfStmt {
+            return n.c >= 0 && this.blockAlwaysExits(n.b) && this.blockAlwaysExits(n.c)
+        }
+        return false
     }
 
     func bindVar(name: str, ty: str) {
         if !this.isVarActive(name) {
             this.varDepth[name] = this.curDepth
             this.scopeStack.push(name)
-            this.activeList.push(name)
+            if this.isHeapHandle(ty) || ty.startsWith("upflow<") {
+                this.activeTracked.push(name)
+            }
+            if this.isSpanType(ty) {
+                this.activeSpans.push(name)
+            }
         }
         this.vars[name] = ty
-        this.aliasGroup[name] = this.newGroup()
+        if this.isHeapHandle(ty) {
+            this.setSingleAlias(name, this.newGroup())
+        }
     }
 
     func cloneIntList(xs: list<int>) -> list<int> {
@@ -282,6 +379,174 @@ class BorrowChecker {
         return true
     }
 
+    func exprParamMask(id: int, vmask: Map<str, int>) -> int {
+        if id < 0 { return 0 }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident {
+            if vmask.has(n.s1) { return vmask[n.s1] }
+            return 0
+        }
+        if n.kind == NodeKind.Field || n.kind == NodeKind.Index {
+            return this.exprParamMask(n.a, vmask)
+        }
+        if n.kind == NodeKind.Call {
+            if this.fnRetParamMask.has(n.s1) {
+                rm = this.fnRetParamMask[n.s1]
+                out = 0
+                for ai in range(len(n.kids)) {
+                    if ai < 60 && ((rm >> ai) & 1) != 0 {
+                        out = out | this.exprParamMask(n.kids[ai], vmask)
+                    }
+                }
+                return out
+            }
+            return 0
+        }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            if m == "read_n" { return this.exprParamMask(n.a, vmask) }
+            return 0
+        }
+        return 0
+    }
+
+    func scanBlockEffects(id: int, vmask: Map<str, int>, acc: list<int>) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) { this.scanBlockEffects(n.kids[i], vmask, acc) }
+            return
+        }
+        if n.kind == NodeKind.VarAssign {
+            this.scanExprEffects(n.a, vmask, acc)
+            m = this.exprParamMask(n.a, vmask)
+            prev = 0
+            if vmask.has(n.s1) { prev = vmask[n.s1] }
+            vmask[n.s1] = prev | m
+            return
+        }
+        if n.kind == NodeKind.FieldAssign {
+            this.scanExprEffects(n.a, vmask, acc)
+            this.scanExprEffects(n.b, vmask, acc)
+            acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+            return
+        }
+        if n.kind == NodeKind.IndexAssign {
+            this.scanExprEffects(n.a, vmask, acc)
+            this.scanExprEffects(n.b, vmask, acc)
+            this.scanExprEffects(n.c, vmask, acc)
+            acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+            return
+        }
+        if n.kind == NodeKind.DropStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+            return
+        }
+        if n.kind == NodeKind.ReturnStmt {
+            if n.a >= 0 {
+                this.scanExprEffects(n.a, vmask, acc)
+                acc[1] = acc[1] | this.exprParamMask(n.a, vmask)
+            }
+            return
+        }
+        if n.kind == NodeKind.ExprStmt || n.kind == NodeKind.ThrowStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            return
+        }
+        if n.kind == NodeKind.AssertStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            if n.b >= 0 { this.scanExprEffects(n.b, vmask, acc) }
+            return
+        }
+        if n.kind == NodeKind.IfStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            this.scanBlockEffects(n.b, vmask, acc)
+            if n.c >= 0 { this.scanBlockEffects(n.c, vmask, acc) }
+            return
+        }
+        if n.kind == NodeKind.WhileStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            this.scanBlockEffects(n.b, vmask, acc)
+            return
+        }
+        if n.kind == NodeKind.ForStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            this.scanExprEffects(n.b, vmask, acc)
+            this.scanBlockEffects(n.c, vmask, acc)
+            return
+        }
+        if n.kind == NodeKind.MatchStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                this.scanBlockEffects(arm.a, vmask, acc)
+            }
+            return
+        }
+        if n.kind == NodeKind.TryCatch {
+            this.scanBlockEffects(n.a, vmask, acc)
+            if n.b >= 0 { this.scanBlockEffects(n.b, vmask, acc) }
+            if n.c >= 0 { this.scanBlockEffects(n.c, vmask, acc) }
+            return
+        }
+        if n.kind == NodeKind.WithStmt {
+            this.scanExprEffects(n.a, vmask, acc)
+            this.scanBlockEffects(n.b, vmask, acc)
+            return
+        }
+        if n.kind == NodeKind.OutStmt {
+            if n.i1 == 1 { this.scanBlockEffects(n.a, vmask, acc) }
+            else { this.scanExprEffects(n.a, vmask, acc) }
+            return
+        }
+    }
+
+    func scanExprEffects(id: int, vmask: Map<str, int>, acc: list<int>) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Call {
+            mm = 0
+            if this.fnMutatesParam.has(n.s1) { mm = this.fnMutatesParam[n.s1] }
+            for i in range(len(n.kids)) {
+                this.scanExprEffects(n.kids[i], vmask, acc)
+                if i < 60 && ((mm >> i) & 1) != 0 {
+                    acc[0] = acc[0] | this.exprParamMask(n.kids[i], vmask)
+                }
+            }
+            return
+        }
+        if n.kind == NodeKind.MethodCall {
+            this.scanExprEffects(n.a, vmask, acc)
+            m = upCanonBuiltin(n.s1)
+            if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "append" || m == "append_byte" {
+                acc[0] = acc[0] | this.exprParamMask(n.a, vmask)
+            }
+            for i in range(len(n.kids)) {
+                this.scanExprEffects(n.kids[i], vmask, acc)
+            }
+            return
+        }
+        if n.a >= 0 { this.scanExprEffects(n.a, vmask, acc) }
+        if n.b >= 0 { this.scanExprEffects(n.b, vmask, acc) }
+        if n.c >= 0 { this.scanExprEffects(n.c, vmask, acc) }
+        for i in range(len(n.kids)) { this.scanExprEffects(n.kids[i], vmask, acc) }
+    }
+
+    func scanFuncEffects(fid: int) -> list<int> {
+        fn = this.p.nodes[fid]
+        acc = list<int>()
+        acc.push(0)
+        acc.push(0)
+        if fn.a < 0 { return acc }
+        vmask = Map<str, int>()
+        for i in range(len(fn.slist)) {
+            if i < 60 { vmask[fn.slist[i]] = 1 << i }
+        }
+        this.scanBlockEffects(fn.a, vmask, acc)
+        return acc
+    }
+
     func computeReturnProvenance() {
         changed = true
         passN = 0
@@ -289,24 +554,56 @@ class BorrowChecker {
             changed = false
             passN += 1
             for i in range(len(this.p.funcs)) {
-                fn = this.p.nodes[this.p.funcs[i]]
+                fid = this.p.funcs[i]
+                fn = this.p.nodes[fid]
                 prev = 0
                 if this.fnReturnsFresh.has(fn.s1) { prev = this.fnReturnsFresh[fn.s1] }
-                if prev == 0 && this.scanFuncFresh(this.p.funcs[i]) {
+                if prev == 0 && this.scanFuncFresh(fid) {
                     this.fnReturnsFresh[fn.s1] = 1
                     this.tc.fnReturnsFresh[fn.s1] = 1
+                    changed = true
+                }
+                eff = this.scanFuncEffects(fid)
+                pm = 0
+                pr = 0
+                if this.fnMutatesParam.has(fn.s1) { pm = this.fnMutatesParam[fn.s1] }
+                if this.fnRetParamMask.has(fn.s1) { pr = this.fnRetParamMask[fn.s1] }
+                nm = pm | eff[0]
+                nr = pr | eff[1]
+                if nm != pm {
+                    this.fnMutatesParam[fn.s1] = nm
+                    changed = true
+                }
+                if nr != pr {
+                    this.fnRetParamMask[fn.s1] = nr
                     changed = true
                 }
             }
             for i in range(len(this.p.classes)) {
                 cn = this.p.nodes[this.p.classes[i]]
                 for m in range(len(cn.kids)) {
-                    mn = this.p.nodes[cn.kids[m]]
+                    mid = cn.kids[m]
+                    mn = this.p.nodes[mid]
                     prev = 0
                     if this.fnReturnsFresh.has(mn.s1) { prev = this.fnReturnsFresh[mn.s1] }
-                    if prev == 0 && this.scanFuncFresh(cn.kids[m]) {
+                    if prev == 0 && this.scanFuncFresh(mid) {
                         this.fnReturnsFresh[mn.s1] = 1
                         this.tc.fnReturnsFresh[mn.s1] = 1
+                        changed = true
+                    }
+                    eff = this.scanFuncEffects(mid)
+                    pm = 0
+                    pr = 0
+                    if this.fnMutatesParam.has(mn.s1) { pm = this.fnMutatesParam[mn.s1] }
+                    if this.fnRetParamMask.has(mn.s1) { pr = this.fnRetParamMask[mn.s1] }
+                    nm = pm | eff[0]
+                    nr = pr | eff[1]
+                    if nm != pm {
+                        this.fnMutatesParam[mn.s1] = nm
+                        changed = true
+                    }
+                    if nr != pr {
+                        this.fnRetParamMask[mn.s1] = nr
                         changed = true
                     }
                 }
@@ -452,7 +749,35 @@ class BorrowChecker {
         return "int"
     }
 
-    # --- Borrow source resolution for Span<T> / StrSpan expressions ---
+    # --- Owner path & Borrow source resolution for Span<T> / StrSpan expressions ---
+    func resolveOwnerPath(id: int) -> str {
+        if id < 0 { return "" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident { return n.s1 }
+        if n.kind == NodeKind.Field {
+            base = this.resolveOwnerPath(n.a)
+            if base == "" { return "" }
+            return base + "." + n.s1
+        }
+        return ""
+    }
+
+    func pathBaseVar(p: str) -> str {
+        n = len(p)
+        i = 0
+        while i < n && p.byteAt(i) != 46 { i += 1 }
+        if i == n { return p }
+        return p.readN(0, i).toStr()
+    }
+
+    func pathSuffix(p: str) -> str {
+        n = len(p)
+        i = 0
+        while i < n && p.byteAt(i) != 46 { i += 1 }
+        if i == n { return "" }
+        return p.readN(i, n - i).toStr()
+    }
+
     func resolveSpanRoot(id: int) -> str {
         if id < 0 { return "__TEMP__" }
         n = this.p.nodes[id]
@@ -463,6 +788,11 @@ class BorrowChecker {
             }
             return n.s1
         }
+        if n.kind == NodeKind.Field {
+            op = this.resolveOwnerPath(id)
+            if op != "" { return op }
+            return "__TEMP__"
+        }
         if n.kind == NodeKind.MethodCall && upCanonBuiltin(n.s1) == "read_n" {
             return this.resolveSpanRoot(n.a)
         }
@@ -472,7 +802,8 @@ class BorrowChecker {
     func resolveSpanDepth(root: str) -> int {
         if root == "__STATIC__" { return -1 }
         if root == "__TEMP__" { return this.curDepth }
-        if this.isVarActive(root) { return this.varDepth[root] }
+        bv = this.pathBaseVar(root)
+        if this.isVarActive(bv) { return this.varDepth[bv] }
         return this.curDepth
     }
 
@@ -527,27 +858,47 @@ class BorrowChecker {
         return false
     }
 
-    func checkMutateOwner(owner: str, line: int) {
-        if owner == "" || !this.isVarActive(owner) { return }
-        og = -1
-        if this.aliasGroup.has(owner) { og = this.aliasGroup[owner] }
-        # 1. Check frozen alias mutation
-        if og >= 0 && og < len(this.frozenGrp) && this.frozenGrp[og] == 1 {
-            this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + owner + "' after freeze()")
+    func checkMutateOwner(ownerPath: str, line: int) {
+        if ownerPath == "" { return }
+        baseV = this.pathBaseVar(ownerPath)
+        suf = this.pathSuffix(ownerPath)
+        if !this.isVarActive(baseV) { return }
+        if suf == "" {
+            if this.aliasSets.has(baseV) {
+                gs = this.aliasSets[baseV]
+                for gi in range(len(gs)) {
+                    g = gs[gi]
+                    if g >= 0 && g < len(this.frozenGrp) && this.frozenGrp[g] == 1 {
+                        this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' after freeze()")
+                        break
+                    }
+                }
+            } else if this.aliasGroup.has(baseV) {
+                g = this.aliasGroup[baseV]
+                if g >= 0 && g < len(this.frozenGrp) && this.frozenGrp[g] == 1 {
+                    this.errs.push("compile error [E_FROZEN_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' after freeze()")
+                }
+            }
         }
-        # 2. Check active borrowed Span views referencing owner or an alias of owner
-        for i in range(len(this.activeList)) {
-            sp = this.activeList[i]
+        for i in range(len(this.activeSpans)) {
+            sp = this.activeSpans[i]
             if !this.isVarActive(sp) { continue }
             if !this.spanRoot.has(sp) { continue }
             rt = this.spanRoot[sp]
             if rt == "" || rt == "__STATIC__" || rt == "__TEMP__" { continue }
-            matches = (rt == owner)
-            if !matches && og >= 0 && this.aliasGroup.has(rt) && this.aliasGroup[rt] == og {
+            matches = (rt == ownerPath)
+            if !matches && rt.startsWith(ownerPath + ".") {
                 matches = true
             }
+            if !matches {
+                rtBase = this.pathBaseVar(rt)
+                rtSuf = this.pathSuffix(rt)
+                if rtSuf == suf && this.aliasSetsOverlap(baseV, rtBase) {
+                    matches = true
+                }
+            }
             if matches && this.isSpanUsedLater(sp) {
-                this.errs.push("compile error [E_BORROW_MUT] at line " + str(line) + ": cannot mutate '" + owner + "' while borrowed view '" + sp + "' is still in use (hint: finish reading '" + sp + "' first, or copy it with .toStr() / .toList())")
+                this.errs.push("compile error [E_BORROW_MUT] at line " + str(line) + ": cannot mutate '" + ownerPath + "' while borrowed view '" + sp + "' is still in use (hint: finish reading '" + sp + "' first, or copy it with .toStr() / .toList())")
             }
         }
     }
@@ -670,10 +1021,16 @@ class BorrowChecker {
                 return "list<" + ft + ">"
             }
             isCtor = this.tc.clsIds.has(n.s1)
+            mutMask = 0
+            if this.fnMutatesParam.has(n.s1) { mutMask = this.fnMutatesParam[n.s1] }
             for i in range(len(n.kids)) {
                 at = this.checkExpr(n.kids[i], false)
                 if isCtor && this.isSpanType(at) {
                     this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot pass borrowed view into class constructor '" + n.s1 + "'")
+                }
+                if i < 60 && ((mutMask >> i) & 1) != 0 {
+                    ap = this.resolveOwnerPath(n.kids[i])
+                    if ap != "" { this.checkMutateOwner(ap, n.line) }
                 }
             }
             return this.inferExprTy(id)
@@ -702,10 +1059,26 @@ class BorrowChecker {
                     this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot push borrowed view into list")
                 }
             }
-            if rn.kind == NodeKind.Ident && this.isVarActive(rn.s1) {
+            rpath = this.resolveOwnerPath(n.a)
+            if rpath != "" {
                 if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "append" || m == "append_byte" {
-                    this.checkMutateOwner(rn.s1, n.line)
+                    this.checkMutateOwner(rpath, n.line)
+                } else {
+                    rbaseT = this.tc.stripOpt(this.tc.stripFrozen(recvT))
+                    mkey = rbaseT + "__" + n.s1
+                    if this.fnMutatesParam.has(mkey) {
+                        mm = this.fnMutatesParam[mkey]
+                        if (mm & 1) != 0 { this.checkMutateOwner(rpath, n.line) }
+                        for mi in range(len(n.kids)) {
+                            if mi + 1 < 60 && ((mm >> (mi + 1)) & 1) != 0 {
+                                mapath = this.resolveOwnerPath(n.kids[mi])
+                                if mapath != "" { this.checkMutateOwner(mapath, n.line) }
+                            }
+                        }
+                    }
                 }
+            }
+            if rn.kind == NodeKind.Ident && this.isVarActive(rn.s1) {
                 if recvT.startsWith("upflow<") && (m == "down" || m == "wait" || m == "detach") {
                     if m == "down" && this.flowState.has(rn.s1) && this.flowState[rn.s1] == 1 {
                         this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + rn.s1 + "' was already consumed")
@@ -781,25 +1154,74 @@ class BorrowChecker {
                 this.spanRoot[vname] = ""
                 this.spanRootDepth[vname] = -1
             }
-            # Alias group linking for heap handles
+            # Alias group linking for heap handles (set-valued + exact interprocedural return provenance)
             if this.isHeapHandle(vty) {
                 rhsN = this.p.nodes[n.a]
                 if rhsN.kind == NodeKind.Ident && this.isVarActive(rhsN.s1) && this.aliasGroup.has(rhsN.s1) {
-                    this.aliasGroup[vname] = this.aliasGroup[rhsN.s1]
+                    this.copyAliasSet(vname, rhsN.s1)
                 } else if rhsN.kind == NodeKind.Call && !this.exprIsFresh(n.a) {
-                    # Non-fresh call may return an alias of one of its handle arguments
-                    linked = false
-                    for ai in range(len(rhsN.kids)) {
-                        ak = this.p.nodes[rhsN.kids[ai]]
-                        if ak.kind == NodeKind.Ident && this.isVarActive(ak.s1) && this.aliasGroup.has(ak.s1) && this.isHeapHandle(this.vars[ak.s1]) {
-                            this.aliasGroup[vname] = this.aliasGroup[ak.s1]
-                            linked = true
-                            break
+                    if this.fnRetParamMask.has(rhsN.s1) {
+                        rmask = this.fnRetParamMask[rhsN.s1]
+                        outS = list<int>()
+                        firstG = -1
+                        for ai in range(len(rhsN.kids)) {
+                            if ai < 60 && ((rmask >> ai) & 1) != 0 {
+                                ak = this.p.nodes[rhsN.kids[ai]]
+                                if ak.kind == NodeKind.Ident && this.isVarActive(ak.s1) {
+                                    if this.aliasSets.has(ak.s1) {
+                                        as2 = this.aliasSets[ak.s1]
+                                        for gi in range(len(as2)) {
+                                            g = as2[gi]
+                                            if firstG < 0 { firstG = g }
+                                            outS.push(g)
+                                        }
+                                    } else if this.aliasGroup.has(ak.s1) && this.aliasGroup[ak.s1] >= 0 {
+                                        g = this.aliasGroup[ak.s1]
+                                        if firstG < 0 { firstG = g }
+                                        outS.push(g)
+                                    }
+                                }
+                            }
+                        }
+                        if len(outS) == 1 {
+                            this.setSingleAlias(vname, firstG)
+                        } else if len(outS) > 1 {
+                            this.aliasGroup[vname] = firstG
+                            this.aliasSets[vname] = outS
+                        } else {
+                            this.setSingleAlias(vname, this.newGroup())
+                        }
+                    } else {
+                        outS2 = list<int>()
+                        firstG2 = -1
+                        for ai in range(len(rhsN.kids)) {
+                            ak = this.p.nodes[rhsN.kids[ai]]
+                            if ak.kind == NodeKind.Ident && this.isVarActive(ak.s1) && this.isHeapHandle(this.vars[ak.s1]) {
+                                if this.aliasSets.has(ak.s1) {
+                                    as3 = this.aliasSets[ak.s1]
+                                    for gi in range(len(as3)) {
+                                        g = as3[gi]
+                                        if firstG2 < 0 { firstG2 = g }
+                                        outS2.push(g)
+                                    }
+                                } else if this.aliasGroup.has(ak.s1) && this.aliasGroup[ak.s1] >= 0 {
+                                    g = this.aliasGroup[ak.s1]
+                                    if firstG2 < 0 { firstG2 = g }
+                                    outS2.push(g)
+                                }
+                            }
+                        }
+                        if len(outS2) == 1 {
+                            this.setSingleAlias(vname, firstG2)
+                        } else if len(outS2) > 1 {
+                            this.aliasGroup[vname] = firstG2
+                            this.aliasSets[vname] = outS2
+                        } else {
+                            this.setSingleAlias(vname, this.newGroup())
                         }
                     }
-                    if !linked { this.aliasGroup[vname] = this.newGroup() }
                 } else {
-                    this.aliasGroup[vname] = this.newGroup()
+                    this.setSingleAlias(vname, this.newGroup())
                 }
             }
             return
@@ -810,8 +1232,11 @@ class BorrowChecker {
             if this.isSpanType(vt) {
                 this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into class field '." + n.s1 + "'")
             }
-            objN = this.p.nodes[n.a]
-            if objN.kind == NodeKind.Ident { this.checkMutateOwner(objN.s1, n.line) }
+            fpath = this.resolveOwnerPath(n.a)
+            if fpath != "" {
+                this.checkMutateOwner(fpath + "." + n.s1, n.line)
+                this.checkMutateOwner(fpath, n.line)
+            }
             return
         }
         if n.kind == NodeKind.IndexAssign {
@@ -821,8 +1246,8 @@ class BorrowChecker {
             if this.isSpanType(vt) {
                 this.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into container element")
             }
-            contN = this.p.nodes[n.a]
-            if contN.kind == NodeKind.Ident { this.checkMutateOwner(contN.s1, n.line) }
+            cpath = this.resolveOwnerPath(n.a)
+            if cpath != "" { this.checkMutateOwner(cpath, n.line) }
             return
         }
         if n.kind == NodeKind.ReturnStmt {
@@ -882,13 +1307,170 @@ class BorrowChecker {
             this.checkExpr(n.a, false)
             snapDrop = this.cloneIntList(this.droppedGrp)
             snapFrz = this.cloneIntList(this.frozenGrp)
-            this.checkBlockStmts(n.b)
-            this.restoreIntList(this.droppedGrp, snapDrop)
-            this.restoreIntList(this.frozenGrp, snapFrz)
-            if n.c >= 0 {
-                this.checkBlockStmts(n.c)
+            nTrk = len(this.activeTracked)
+            if nTrk == 0 {
+                this.checkBlockStmts(n.b)
                 this.restoreIntList(this.droppedGrp, snapDrop)
                 this.restoreIntList(this.frozenGrp, snapFrz)
+                if n.c >= 0 {
+                    this.checkBlockStmts(n.c)
+                    this.restoreIntList(this.droppedGrp, snapDrop)
+                    this.restoreIntList(this.frozenGrp, snapFrz)
+                }
+                return
+            }
+            preVars = list<str>()
+            preFlow = list<int>()
+            preGrp = list<int>()
+            preMulti = Map<str, list<int>>()
+            for ai in range(nTrk) {
+                av = this.activeTracked[ai]
+                if !this.isVarActive(av) { continue }
+                preVars.push(av)
+                fs0 = -1
+                if this.flowState.has(av) { fs0 = this.flowState[av] }
+                preFlow.push(fs0)
+                pg0 = -1
+                if this.aliasGroup.has(av) { pg0 = this.aliasGroup[av] }
+                preGrp.push(pg0)
+                if this.aliasSets.has(av) {
+                    preMulti[av] = this.cloneIntList(this.aliasSets[av])
+                }
+            }
+
+            this.checkBlockStmts(n.b)
+            thenExits = this.blockAlwaysExits(n.b)
+            thenFlow = list<int>()
+            thenGrp = list<int>()
+            thenMulti = Map<str, list<int>>()
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                tf = -1
+                if this.flowState.has(pv) { tf = this.flowState[pv] }
+                thenFlow.push(tf)
+                tg = -1
+                if this.aliasGroup.has(pv) { tg = this.aliasGroup[pv] }
+                thenGrp.push(tg)
+                if this.aliasSets.has(pv) {
+                    thenMulti[pv] = this.cloneIntList(this.aliasSets[pv])
+                }
+            }
+
+            this.restoreIntList(this.droppedGrp, snapDrop)
+            this.restoreIntList(this.frozenGrp, snapFrz)
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                if preFlow[pi] >= 0 { this.flowState[pv] = preFlow[pi] }
+                this.aliasGroup[pv] = preGrp[pi]
+                if preMulti.has(pv) {
+                    this.aliasSets[pv] = this.cloneIntList(preMulti[pv])
+                } else if this.aliasSets.has(pv) {
+                    this.aliasSets.delete(pv)
+                }
+            }
+
+            elseExits = false
+            if n.c >= 0 {
+                this.checkBlockStmts(n.c)
+                elseExits = this.blockAlwaysExits(n.c)
+            }
+            elseFlow = list<int>()
+            elseGrp = list<int>()
+            elseMulti = Map<str, list<int>>()
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                ef = -1
+                if this.flowState.has(pv) { ef = this.flowState[pv] }
+                elseFlow.push(ef)
+                eg = -1
+                if this.aliasGroup.has(pv) { eg = this.aliasGroup[pv] }
+                elseGrp.push(eg)
+                if this.aliasSets.has(pv) {
+                    elseMulti[pv] = this.cloneIntList(this.aliasSets[pv])
+                }
+            }
+
+            this.restoreIntList(this.droppedGrp, snapDrop)
+            this.restoreIntList(this.frozenGrp, snapFrz)
+
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                tHasM = thenMulti.has(pv)
+                eHasM = elseMulti.has(pv)
+                if !tHasM && !eHasM {
+                    tg = thenGrp[pi]
+                    eg = elseGrp[pi]
+                    if thenExits && !elseExits {
+                        this.setSingleAlias(pv, eg)
+                    } else if elseExits && !thenExits {
+                        this.setSingleAlias(pv, tg)
+                    } else if tg == eg {
+                        this.setSingleAlias(pv, tg)
+                    } else if tg < 0 {
+                        this.setSingleAlias(pv, eg)
+                    } else if eg < 0 {
+                        this.setSingleAlias(pv, tg)
+                    } else {
+                        merged2 = list<int>()
+                        merged2.push(tg)
+                        merged2.push(eg)
+                        this.aliasGroup[pv] = tg
+                        this.aliasSets[pv] = merged2
+                    }
+                } else {
+                    merged = list<int>()
+                    if !thenExits {
+                        if tHasM {
+                            ta2 = thenMulti[pv]
+                            for gi in range(len(ta2)) { merged.push(ta2[gi]) }
+                        } else if thenGrp[pi] >= 0 {
+                            merged.push(thenGrp[pi])
+                        }
+                    }
+                    if !elseExits {
+                        if eHasM {
+                            ea2 = elseMulti[pv]
+                            for gi in range(len(ea2)) {
+                                g = ea2[gi]
+                                found = false
+                                for mi in range(len(merged)) {
+                                    if merged[mi] == g { found = true; break }
+                                }
+                                if !found { merged.push(g) }
+                            }
+                        } else if elseGrp[pi] >= 0 {
+                            g = elseGrp[pi]
+                            found = false
+                            for mi in range(len(merged)) {
+                                if merged[mi] == g { found = true; break }
+                            }
+                            if !found { merged.push(g) }
+                        }
+                    }
+                    if len(merged) == 1 {
+                        this.setSingleAlias(pv, merged[0])
+                    } else if len(merged) > 1 {
+                        this.aliasGroup[pv] = merged[0]
+                        this.aliasSets[pv] = merged
+                    } else {
+                        this.setSingleAlias(pv, preGrp[pi])
+                    }
+                }
+
+                if preFlow[pi] == 0 {
+                    if thenExits && !elseExits {
+                        this.flowState[pv] = elseFlow[pi]
+                    } else if elseExits && !thenExits {
+                        this.flowState[pv] = thenFlow[pi]
+                    } else if thenFlow[pi] == 1 && elseFlow[pi] == 1 {
+                        this.flowState[pv] = 1
+                    } else if thenFlow[pi] == 0 && elseFlow[pi] == 0 {
+                        this.flowState[pv] = 0
+                    } else {
+                        this.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' must be settled on all branches of if/else")
+                        this.flowState[pv] = 1
+                    }
+                }
             }
             return
         }
@@ -1006,11 +1588,13 @@ class BorrowChecker {
         this.vars = Map<str, str>()
         this.varDepth = Map<str, int>()
         this.scopeStack = list<str>()
-        this.activeList = list<str>()
+        this.activeTracked = list<str>()
+        this.activeSpans = list<str>()
         this.spanRoot = Map<str, str>()
         this.spanRootDepth = Map<str, int>()
         this.flowState = Map<str, int>()
         this.aliasGroup = Map<str, int>()
+        this.aliasSets = Map<str, list<int>>()
         this.droppedGrp = list<int>()
         this.frozenGrp = list<int>()
         this.remBlks = list<int>()
