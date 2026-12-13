@@ -37,11 +37,19 @@ func (g *LLVMGenerator) emitBlockStmtsWithOut(blk *ast.BlockStmt) {
 		return
 	}
 	outs := collectDirectOuts(blk)
+	prevStmts := g.curBlockStmts
+	prevIdx := g.curStmtIdx
+	g.curBlockStmts = blk.Stmts
+	defer func() {
+		g.curBlockStmts = prevStmts
+		g.curStmtIdx = prevIdx
+	}()
 	if len(outs) == 0 {
-		for _, stmt := range blk.Stmts {
+		for i, stmt := range blk.Stmts {
 			if g.terminated {
 				break
 			}
+			g.curStmtIdx = i
 			g.emitStmt(stmt)
 		}
 		return

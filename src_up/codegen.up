@@ -1364,6 +1364,9 @@ entry:
         if en.kind == NodeKind.ListLit || en.kind == NodeKind.MapLit || en.kind == NodeKind.NewGen {
             return true
         }
+        if en.kind == NodeKind.Binary && en.i1 == TokKind.Star {
+            return true
+        }
         if en.kind == NodeKind.Call {
             cn = upCanonBuiltin(en.s1)
             if this.tc.clsIds.has(en.s1) { return true }
@@ -1406,6 +1409,182 @@ entry:
             if this.stmtMayMutateOrEscape(n.kids[i], vname) { return true }
         }
         return false
+    }
+
+    func exprRootVar(id: int) -> str {
+        cur = id
+        while cur >= 0 {
+            n = this.p.nodes[cur]
+            if n.kind == NodeKind.Ident { return n.s1 }
+            if n.kind == NodeKind.Index || n.kind == NodeKind.Field {
+                cur = n.a
+            } else {
+                return ""
+            }
+        }
+        return ""
+    }
+
+    func isPrimTy(t: str) -> bool {
+        return t == "int" || t == "float" || t == "bool" || t == "byte"
+    }
+
+    func containerHasPrimElem(ct: str) -> bool {
+        if ct.startsWith("list<") || ct.startsWith("array[") {
+            return this.isPrimTy(this.tc.arrayElemType(ct))
+        }
+        if ct.startsWith("Map<") {
+            i = 4
+            while i < len(ct) {
+                if ct[i] == "," {
+                    vt = ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr().trim()
+                    return this.isPrimTy(vt)
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+
+    func exprSafeForBorrow(id: int, vname: str, ownerRoot: str, directOk: bool) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.IntLit || n.kind == NodeKind.FloatLit || n.kind == NodeKind.StrLit || n.kind == NodeKind.BoolLit || n.kind == NodeKind.NilLit {
+            return true
+        }
+        if n.kind == NodeKind.Ident {
+            if n.s1 == vname { return directOk }
+            return true
+        }
+        if n.kind == NodeKind.Field {
+            # Reading a field of vname (e.g. x.owner, x.price, x.tag) never escapes vname itself
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true)
+        }
+        if n.kind == NodeKind.Index {
+            # Indexing into vname or using a field read as index never escapes vname itself
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true) && this.exprSafeForBorrow(n.b, vname, ownerRoot, true)
+        }
+        if n.kind == NodeKind.Unary {
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true)
+        }
+        if n.kind == NodeKind.Binary {
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true) && this.exprSafeForBorrow(n.b, vname, ownerRoot, true)
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn != "print" && cn != "len" && cn != "str" && cn != "int" && cn != "float" && cn != "bool" && cn != "is_alive" && cn != "mem_live" && cn != "mem_freed" && cn != "mem_str_live" && cn != "mem_scope_slots" && cn != "mem_scope_regions" && cn != "map_cap" && cn != "assert_eq" && cn != "assert_ne" && cn != "abs" && cn != "min" && cn != "max" && cn != "sqrt" {
+                return false
+            }
+            for i in range(len(n.kids)) {
+                if !this.exprSafeForBorrow(n.kids[i], vname, ownerRoot, true) { return false }
+            }
+            return true
+        }
+        if n.kind == NodeKind.MethodCall {
+            m = upCanonBuiltin(n.s1)
+            if m != "is_alive" && m != "len" && m != "has" && m != "read_n" && m != "to_str" && m != "to_int" && m != "to_float" && m != "starts_with" && m != "ends_with" && m != "contains" && m != "byte_at" && m != "trim" {
+                return false
+            }
+            if !this.exprSafeForBorrow(n.a, vname, ownerRoot, true) { return false }
+            for i in range(len(n.kids)) {
+                if !this.exprSafeForBorrow(n.kids[i], vname, ownerRoot, true) { return false }
+            }
+            return true
+        }
+        return false
+    }
+
+    func stmtSafeForBorrow(id: int, vname: str, ownerRoot: str, ownerTy: str) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.PassStmt || n.kind == NodeKind.NoErrStmt || n.kind == NodeKind.BreakStmt || n.kind == NodeKind.ContinueStmt {
+            return true
+        }
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if !this.stmtSafeForBorrow(n.kids[i], vname, ownerRoot, ownerTy) { return false }
+            }
+            return true
+        }
+        if n.kind == NodeKind.ExprStmt {
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true)
+        }
+        if n.kind == NodeKind.AssertStmt {
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true) && this.exprSafeForBorrow(n.b, vname, ownerRoot, true)
+        }
+        if n.kind == NodeKind.IfStmt {
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true) && this.stmtSafeForBorrow(n.b, vname, ownerRoot, ownerTy) && this.stmtSafeForBorrow(n.c, vname, ownerRoot, ownerTy)
+        }
+        if n.kind == NodeKind.WhileStmt {
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true) && this.stmtSafeForBorrow(n.b, vname, ownerRoot, ownerTy)
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.s1 == vname || n.s1 == ownerRoot { return false }
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, true) && this.exprSafeForBorrow(n.b, vname, ownerRoot, true) && this.stmtSafeForBorrow(n.c, vname, ownerRoot, ownerTy)
+        }
+        if n.kind == NodeKind.VarAssign {
+            if n.s1 == vname || n.s1 == ownerRoot { return false }
+            lt = n.s2
+            if lt == "" && this.varTypes.has(n.s1) { lt = this.varTypes[n.s1] }
+            if lt == "" {
+                rhsN = this.p.nodes[n.a]
+                if rhsN.kind == NodeKind.IntLit || rhsN.kind == NodeKind.FloatLit || rhsN.kind == NodeKind.BoolLit {
+                    lt = "int"
+                } else if rhsN.kind == NodeKind.Binary {
+                    lt = "int"
+                }
+            }
+            if !this.isPrimTy(lt) { return false }
+            return this.exprSafeForBorrow(n.a, vname, ownerRoot, false)
+        }
+        if n.kind == NodeKind.IndexAssign {
+            tRoot = this.exprRootVar(n.a)
+            if tRoot == "" || tRoot == ownerRoot || tRoot == vname { return false }
+            if !this.varTypes.has(tRoot) { return false }
+            tTy = this.varTypes[tRoot]
+            if tTy == ownerTy { return false }
+            if !this.containerHasPrimElem(tTy) { return false }
+            return this.exprSafeForBorrow(n.b, vname, ownerRoot, false) && this.exprSafeForBorrow(n.c, vname, ownerRoot, false)
+        }
+        if n.kind == NodeKind.FieldAssign {
+            tRoot = this.exprRootVar(n.a)
+            if tRoot == "" || tRoot == ownerRoot || tRoot == vname { return false }
+            if !this.varTypes.has(tRoot) { return false }
+            tTy = this.stripOpt(this.varTypes[tRoot])
+            if tTy == this.stripOpt(ownerTy) { return false }
+            ft = this.fieldTy(tTy, n.s1)
+            if !this.isPrimTy(ft) { return false }
+            return this.exprSafeForBorrow(n.b, vname, ownerRoot, false)
+        }
+        return false
+    }
+
+    func isReadOnlyLocalBorrow(vname: str, rhsId: int) -> bool {
+        if rhsId < 0 || this.curBlockId < 0 || this.curStmtIdx < 0 { return false }
+        rhs = this.p.nodes[rhsId]
+        if rhs.kind != NodeKind.Index && rhs.kind != NodeKind.Field { return false }
+        ownerRoot = this.exprRootVar(rhs.a)
+        if ownerRoot == "" || !this.varTypes.has(ownerRoot) { return false }
+        ownerTy = this.varTypes[ownerRoot]
+        for ci in range(len(this.cleanKind)) {
+            if this.cleanKind[ci] == 1 && this.countIdentUses(this.cleanNode[ci], vname) > 0 {
+                return false
+            }
+        }
+        blk = this.p.nodes[this.curBlockId]
+        lastUse = -1
+        j = this.curStmtIdx + 1
+        while j < len(blk.kids) {
+            if this.countIdentUses(blk.kids[j], vname) > 0 { lastUse = j }
+            j += 1
+        }
+        if lastUse < 0 { return true }
+        k = this.curStmtIdx + 1
+        while k <= lastUse {
+            if !this.stmtSafeForBorrow(blk.kids[k], vname, ownerRoot, ownerTy) { return false }
+            k += 1
+        }
+        return true
     }
 
     func weakLockNeedsShare(vname: str) -> bool {
@@ -1788,15 +1967,20 @@ entry:
                             if this.weakLockNeedsShare(vname) {
                                 this.emit("call void @up_mark_shared(i64 " + rv + ")")
                             }
+                            if !this.exprIsFresh(n.a) {
+                                this.emit("call void @up_promote(i64 " + rv + ", i32 " + this.curScope + ")")
+                            }
+                        } else if this.isReadOnlyLocalBorrow(vname, n.a) {
+                            # Read-only non-escaping local alias of an unmutated owner: no share, no promote!
                         } else {
                             this.emitMarkSharedOrMove(n.a, rv)
-                        }
-                        if !this.exprIsFresh(n.a) {
-                            this.emit("call void @up_promote(i64 " + rv + ", i32 " + this.curScope + ")")
+                            if !this.exprIsFresh(n.a) {
+                                this.emit("call void @up_promote(i64 " + rv + ", i32 " + this.curScope + ")")
+                            }
                         }
                     } else if this.stripOpt(vt) == "str" && this.curScope != "" {
                         rhsKind = this.p.nodes[n.a].kind
-                        isReadOnlyBorrow = (rhsKind == NodeKind.Field || rhsKind == NodeKind.Index) && !this.weakLockNeedsShare(vname)
+                        isReadOnlyBorrow = ((rhsKind == NodeKind.Field || rhsKind == NodeKind.Index) && !this.weakLockNeedsShare(vname)) || this.isReadOnlyLocalBorrow(vname, n.a)
                         if !isReadOnlyBorrow {
                             this.emitStrMarkShared(n.a, rv)
                             if !this.strExprIsLocalOrStatic(n.a) {
@@ -2738,6 +2922,28 @@ entry:
                 else { this.emit(r + " = icmp ne i32 " + cm + ", 0") }
                 this.lastType = "bool"
                 return r
+            }
+            if n.i1 == TokKind.Star {
+                if (lt.startsWith("list<") || lt.startsWith("array[")) && rt == "int" {
+                    this.emit(r + " = call i64 @up_list_repeat(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
+                    this.lastType = "list<" + this.tc.arrayElemType(lt) + ">"
+                    return r
+                }
+                if lt == "int" && (rt.startsWith("list<") || rt.startsWith("array[")) {
+                    this.emit(r + " = call i64 @up_list_repeat(i64 " + rv + ", i64 " + lv + ", i32 " + str(n.line) + ", i32 1)")
+                    this.lastType = "list<" + this.tc.arrayElemType(rt) + ">"
+                    return r
+                }
+                if lt == "str" && rt == "int" {
+                    this.emit(r + " = call ptr @up_strings_repeat(ptr " + lv + ", i64 " + rv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if lt == "int" && rt == "str" {
+                    this.emit(r + " = call ptr @up_strings_repeat(ptr " + rv + ", i64 " + lv + ")")
+                    this.lastType = "str"
+                    return r
+                }
             }
             if lt == "float" || rt == "float" {
                 fl = this.coerceFloat(lv, lt)

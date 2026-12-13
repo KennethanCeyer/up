@@ -1237,6 +1237,7 @@ ok:
 
 define internal void @up_env_exit(i64 %code) {
 entry:
+  call void @up_stdout_flush()
   %c32 = trunc i64 %code to i32
   call void @exit(i32 %c32)
   unreachable

@@ -111,8 +111,10 @@ type LLVMGenerator struct {
 	hasFrame     bool
 	vscope       *varScope
 	thisReg      string
-	loops        []loopCtx
-	withFrames   []withCleanupFrame
+	loops         []loopCtx
+	withFrames    []withCleanupFrame
+	curBlockStmts []ast.Stmt
+	curStmtIdx    int
 	outFrames    []outBlockFrame
 	paramAllocas []string
 	tcoLoopLabel string
@@ -342,6 +344,316 @@ func llvmZeroValue(t *types.Type) string {
 	default:
 		return "0"
 	}
+}
+
+func isStrFreshExpr(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.StringLit:
+		return true
+	case *ast.BinaryExpr:
+		return x.Op == token.ADD || x.Op == token.MUL
+	case *ast.CallExpr:
+		if id, ok := x.Callee.(*ast.IdentExpr); ok {
+			switch id.Name {
+			case "str", "format", "input", "read_line":
+				return true
+			}
+		}
+		if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
+			switch fa.Field {
+			case "to_str", "toStr", "str", "trim", "to_upper", "to_lower", "replace", "slice", "join", "read_all", "readAll", "sha256", "read_line", "readLine":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprRootIdent(e ast.Expr) string {
+	for e != nil {
+		switch x := e.(type) {
+		case *ast.IdentExpr:
+			return x.Name
+		case *ast.IndexExpr:
+			e = x.Object
+		case *ast.FieldAccessExpr:
+			e = x.Object
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func isPrimType(t *types.Type) bool {
+	if t == nil {
+		return false
+	}
+	return t.Kind == types.KindInt || t.Kind == types.KindFloat || t.Kind == types.KindBool || t.Kind == types.KindByte
+}
+
+func containerHasPrimElemType(t *types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if el := t.BaseListElem(); el != nil {
+		return isPrimType(el)
+	}
+	if t.Kind == types.KindMap && len(t.Params) >= 2 {
+		return isPrimType(t.Params[1])
+	}
+	return false
+}
+
+func stmtMentionsIdent(st ast.Stmt, name string) bool {
+	if st == nil {
+		return false
+	}
+	switch s := st.(type) {
+	case *ast.BlockStmt:
+		for _, sub := range s.Stmts {
+			if stmtMentionsIdent(sub, name) {
+				return true
+			}
+		}
+	case *ast.VarDeclStmt:
+		return s.Name == name || exprMentionsIdent(s.Value, name)
+	case *ast.AssignStmt:
+		return exprMentionsIdent(s.Target, name) || exprMentionsIdent(s.Value, name)
+	case *ast.ExprStmt:
+		return exprMentionsIdent(s.Expr, name)
+	case *ast.AssertStmt:
+		return exprMentionsIdent(s.Cond, name) || exprMentionsIdent(s.Message, name)
+	case *ast.ReturnStmt:
+		return exprMentionsIdent(s.Value, name)
+	case *ast.IfStmt:
+		return exprMentionsIdent(s.Cond, name) || stmtMentionsIdent(s.Then, name) || stmtMentionsIdent(s.Else, name)
+	case *ast.WhileStmt:
+		return exprMentionsIdent(s.Cond, name) || stmtMentionsIdent(s.Body, name)
+	case *ast.ForRangeStmt:
+		return exprMentionsIdent(s.Start, name) || exprMentionsIdent(s.End, name) || exprMentionsIdent(s.Step, name) || stmtMentionsIdent(s.Body, name)
+	case *ast.ForEachStmt:
+		return exprMentionsIdent(s.Iterable, name) || stmtMentionsIdent(s.Body, name)
+	case *ast.OutStmt:
+		return stmtMentionsIdent(s.Body, name) || exprMentionsIdent(s.Expr, name)
+	default:
+		return true
+	}
+	return false
+}
+
+func exprMentionsIdent(e ast.Expr, name string) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *ast.IdentExpr:
+		return x.Name == name
+	case *ast.FieldAccessExpr:
+		return exprMentionsIdent(x.Object, name)
+	case *ast.IndexExpr:
+		return exprMentionsIdent(x.Object, name) || exprMentionsIdent(x.Index, name)
+	case *ast.UnaryExpr:
+		return exprMentionsIdent(x.Operand, name)
+	case *ast.BinaryExpr:
+		return exprMentionsIdent(x.Left, name) || exprMentionsIdent(x.Right, name)
+	case *ast.CallExpr:
+		if exprMentionsIdent(x.Callee, name) {
+			return true
+		}
+		for _, a := range x.Args {
+			if exprMentionsIdent(a, name) {
+				return true
+			}
+		}
+	case *ast.ListLit:
+		for _, el := range x.Elements {
+			if exprMentionsIdent(el, name) {
+				return true
+			}
+		}
+	case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.BoolLit, *ast.NilLit, *ast.ThisExpr:
+		return false
+	default:
+		return true
+	}
+	return false
+}
+
+func (g *LLVMGenerator) exprSafeForBorrow(e ast.Expr, vname, ownerRoot string, directOk bool) bool {
+	if e == nil {
+		return true
+	}
+	switch x := e.(type) {
+	case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.BoolLit, *ast.NilLit:
+		return true
+	case *ast.IdentExpr:
+		if x.Name == vname {
+			return directOk
+		}
+		return true
+	case *ast.FieldAccessExpr:
+		return g.exprSafeForBorrow(x.Object, vname, ownerRoot, true)
+	case *ast.IndexExpr:
+		return g.exprSafeForBorrow(x.Object, vname, ownerRoot, true) && g.exprSafeForBorrow(x.Index, vname, ownerRoot, true)
+	case *ast.UnaryExpr:
+		return g.exprSafeForBorrow(x.Operand, vname, ownerRoot, true)
+	case *ast.BinaryExpr:
+		return g.exprSafeForBorrow(x.Left, vname, ownerRoot, true) && g.exprSafeForBorrow(x.Right, vname, ownerRoot, true)
+	case *ast.CallExpr:
+		if id, ok := x.Callee.(*ast.IdentExpr); ok {
+			switch id.Name {
+			case "print", "len", "str", "int", "float", "bool", "is_alive", "isAlive", "mem_live", "memLive", "mem_freed", "memFreed", "assert_eq", "assertEq", "assert_ne", "assertNe", "abs", "min", "max", "sqrt":
+				for _, a := range x.Args {
+					if !g.exprSafeForBorrow(a, vname, ownerRoot, true) {
+						return false
+					}
+				}
+				return true
+			}
+			return false
+		}
+		if fa, ok := x.Callee.(*ast.FieldAccessExpr); ok {
+			switch fa.Field {
+			case "is_alive", "isAlive", "len", "has", "read_n", "readN", "to_str", "toStr", "to_int", "toInt", "to_float", "toFloat", "starts_with", "startsWith", "ends_with", "endsWith", "contains", "byte_at", "byteAt", "trim":
+				if !g.exprSafeForBorrow(fa.Object, vname, ownerRoot, true) {
+					return false
+				}
+				for _, a := range x.Args {
+					if !g.exprSafeForBorrow(a, vname, ownerRoot, true) {
+						return false
+					}
+				}
+				return true
+			}
+			return false
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (g *LLVMGenerator) stmtSafeForBorrow(st ast.Stmt, vname, ownerRoot string, ownerTy *types.Type) bool {
+	if st == nil {
+		return true
+	}
+	switch s := st.(type) {
+	case *ast.BlockStmt:
+		for _, sub := range s.Stmts {
+			if !g.stmtSafeForBorrow(sub, vname, ownerRoot, ownerTy) {
+				return false
+			}
+		}
+		return true
+	case *ast.ExprStmt:
+		return g.exprSafeForBorrow(s.Expr, vname, ownerRoot, true)
+	case *ast.AssertStmt:
+		return g.exprSafeForBorrow(s.Cond, vname, ownerRoot, true) && g.exprSafeForBorrow(s.Message, vname, ownerRoot, true)
+	case *ast.IfStmt:
+		return g.exprSafeForBorrow(s.Cond, vname, ownerRoot, true) && g.stmtSafeForBorrow(s.Then, vname, ownerRoot, ownerTy) && g.stmtSafeForBorrow(s.Else, vname, ownerRoot, ownerTy)
+	case *ast.WhileStmt:
+		return g.exprSafeForBorrow(s.Cond, vname, ownerRoot, true) && g.stmtSafeForBorrow(s.Body, vname, ownerRoot, ownerTy)
+	case *ast.ForRangeStmt:
+		if s.VarName == vname || s.VarName == ownerRoot {
+			return false
+		}
+		return g.exprSafeForBorrow(s.Start, vname, ownerRoot, true) && g.exprSafeForBorrow(s.End, vname, ownerRoot, true) && g.exprSafeForBorrow(s.Step, vname, ownerRoot, true) && g.stmtSafeForBorrow(s.Body, vname, ownerRoot, ownerTy)
+	case *ast.ForEachStmt:
+		if s.ValueName == vname || s.ValueName == ownerRoot || s.IndexName == vname || s.IndexName == ownerRoot {
+			return false
+		}
+		return g.exprSafeForBorrow(s.Iterable, vname, ownerRoot, true) && g.stmtSafeForBorrow(s.Body, vname, ownerRoot, ownerTy)
+	case *ast.VarDeclStmt:
+		if s.Name == vname || s.Name == ownerRoot {
+			return false
+		}
+		vt := g.exprType(s.Value)
+		if !isPrimType(vt) {
+			return false
+		}
+		return g.exprSafeForBorrow(s.Value, vname, ownerRoot, false)
+	case *ast.AssignStmt:
+		switch tgt := s.Target.(type) {
+		case *ast.IdentExpr:
+			if tgt.Name == vname || tgt.Name == ownerRoot {
+				return false
+			}
+			lv, ok := g.vscope.lookup(tgt.Name)
+			if !ok || lv == nil || !isPrimType(lv.typ) {
+				return false
+			}
+			return g.exprSafeForBorrow(s.Value, vname, ownerRoot, false)
+		case *ast.IndexExpr:
+			tRoot := exprRootIdent(tgt.Object)
+			if tRoot == "" || tRoot == ownerRoot || tRoot == vname {
+				return false
+			}
+			lv, ok := g.vscope.lookup(tRoot)
+			if !ok || lv == nil || lv.typ.String() == ownerTy.String() || !containerHasPrimElemType(lv.typ) {
+				return false
+			}
+			return g.exprSafeForBorrow(tgt.Index, vname, ownerRoot, false) && g.exprSafeForBorrow(s.Value, vname, ownerRoot, false)
+		case *ast.FieldAccessExpr:
+			tRoot := exprRootIdent(tgt.Object)
+			if tRoot == "" || tRoot == ownerRoot || tRoot == vname {
+				return false
+			}
+			lv, ok := g.vscope.lookup(tRoot)
+			if !ok || lv == nil || lv.typ.String() == ownerTy.String() {
+				return false
+			}
+			ft := g.exprType(tgt)
+			if !isPrimType(ft) {
+				return false
+			}
+			return g.exprSafeForBorrow(s.Value, vname, ownerRoot, false)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (g *LLVMGenerator) isReadOnlyLocalBorrow(vname string, rhs ast.Expr) bool {
+	if g.curBlockStmts == nil || g.curStmtIdx < 0 || g.curStmtIdx >= len(g.curBlockStmts) {
+		return false
+	}
+	var base ast.Expr
+	switch r := rhs.(type) {
+	case *ast.IndexExpr:
+		base = r.Object
+	case *ast.FieldAccessExpr:
+		base = r.Object
+	default:
+		return false
+	}
+	ownerRoot := exprRootIdent(base)
+	if ownerRoot == "" {
+		return false
+	}
+	ownerVar, ok := g.vscope.lookup(ownerRoot)
+	if !ok || ownerVar == nil {
+		return false
+	}
+	if len(g.outFrames) > 0 {
+		return false
+	}
+	lastUse := -1
+	for j := g.curStmtIdx + 1; j < len(g.curBlockStmts); j++ {
+		if stmtMentionsIdent(g.curBlockStmts[j], vname) {
+			lastUse = j
+		}
+	}
+	if lastUse < 0 {
+		return true
+	}
+	for k := g.curStmtIdx + 1; k <= lastUse; k++ {
+		if !g.stmtSafeForBorrow(g.curBlockStmts[k], vname, ownerRoot, ownerVar.typ) {
+			return false
+		}
+	}
+	return true
 }
 
 func isAliasExpr(e ast.Expr) bool {
@@ -874,13 +1186,15 @@ func (g *LLVMGenerator) emitConstructorBody(cls *types.ClassInfo, fnName string,
 }
 
 func (g *LLVMGenerator) storeField(cls *types.ClassInfo, payloadPtr string, f *types.FieldInfo, valReg string, objScopeReg string) {
+	gep := g.nextTmp()
+	g.emit("%s = getelementptr %%struct.%s, ptr %s, i32 0, i32 %d", gep, cls.Name, payloadPtr, f.Index)
 	if f.Type.IsHeapHandle() {
 		g.emit("call void @up_promote(i64 %s, i32 %s)", valReg, objScopeReg)
 	} else if f.Type.Kind == types.KindString {
-		g.emit("call void @up_str_promote(ptr %s, i32 %s)", valReg, objScopeReg)
+		owVal := g.nextTmp()
+		g.emit("%s = call ptr @up_str_overwrite(ptr null, ptr %s, i32 %s, i1 1)", owVal, valReg, objScopeReg)
+		valReg = owVal
 	}
-	gep := g.nextTmp()
-	g.emit("%s = getelementptr %%struct.%s, ptr %s, i32 0, i32 %d", gep, cls.Name, payloadPtr, f.Index)
 	if f.Type.Kind == types.KindBool {
 		b8 := g.nextTmp()
 		g.emit("%s = zext i1 %s to i8", b8, valReg)
@@ -1445,14 +1759,21 @@ func (g *LLVMGenerator) emitStmt(stmt ast.Stmt) {
 		g.emitEntry("%s = alloca %s", alloca, lt)
 		valReg = g.emitCoerceToTarget(valReg, g.exprType(s.Value), vt)
 		if vt.IsHeapHandle() {
-			if isAliasExpr(s.Value) {
-				g.emit("call void @up_mark_shared(i64 %s)", valReg)
-			}
-			if g.curScopeID != "" {
-				g.emit("call void @up_promote(i64 %s, i32 %s)", valReg, g.curScopeID)
+			if !g.isReadOnlyLocalBorrow(s.Name, s.Value) {
+				if isAliasExpr(s.Value) {
+					g.emit("call void @up_mark_shared(i64 %s)", valReg)
+				}
+				if g.curScopeID != "" {
+					g.emit("call void @up_promote(i64 %s, i32 %s)", valReg, g.curScopeID)
+				}
 			}
 		} else if vt.Kind == types.KindString && g.curScopeID != "" {
-			g.emit("call void @up_str_promote(ptr %s, i32 %s)", valReg, g.curScopeID)
+			if !g.isReadOnlyLocalBorrow(s.Name, s.Value) {
+				if !isStrFreshExpr(s.Value) {
+					g.emit("call void @up_str_mark_shared(ptr %s)", valReg)
+				}
+				g.emit("call void @up_str_promote(ptr %s, i32 %s)", valReg, g.curScopeID)
+			}
 		}
 		g.emit("store %s %s, ptr %s", lt, valReg, alloca)
 		g.vscope.vars[s.Name] = &localVar{
@@ -1579,6 +1900,9 @@ func (g *LLVMGenerator) emitStmt(stmt ast.Stmt) {
 				g.emit("%s = call i32 @up_scope_parent(i32 %s)", parentSc, g.fnScopeReg)
 				g.emit("call void @up_promote(i64 %s, i32 %s)", valReg, parentSc)
 			} else if retTy.Kind == types.KindString {
+				if !isStrFreshExpr(s.Value) {
+					g.emit("call void @up_str_mark_shared(ptr %s)", valReg)
+				}
 				parentSc := g.nextTmp()
 				g.emit("%s = call i32 @up_scope_parent(i32 %s)", parentSc, g.fnScopeReg)
 				g.emit("call void @up_str_promote(ptr %s, i32 %s)", valReg, parentSc)
@@ -1618,6 +1942,9 @@ func (g *LLVMGenerator) emitStmt(stmt ast.Stmt) {
 					}
 					g.emit("call void @up_promote(i64 %s, i32 %s)", valReg, outerSc)
 				} else if retTy.Kind == types.KindString {
+					if !isStrFreshExpr(s.Value) {
+						g.emit("call void @up_str_mark_shared(ptr %s)", valReg)
+					}
 					g.emit("call void @up_str_promote(ptr %s, i32 %s)", valReg, outerSc)
 				} else if retTy.Kind == types.KindTuple {
 					tupTy := llvmType(retTy)
@@ -1762,14 +2089,21 @@ func (g *LLVMGenerator) emitAssign(s *ast.AssignStmt) {
 			lt := llvmType(vt)
 			g.emitEntry("%s = alloca %s", alloca, lt)
 			if vt.IsHeapHandle() {
-				if isAliasExpr(s.Value) && g.curScopeID != "" {
-					g.emit("call void @up_mark_shared(i64 %s)", valReg)
-				}
-				if g.curScopeID != "" {
-					g.emit("call void @up_promote(i64 %s, i32 %s)", valReg, g.curScopeID)
+				if !g.isReadOnlyLocalBorrow(target.Name, s.Value) {
+					if isAliasExpr(s.Value) && g.curScopeID != "" {
+						g.emit("call void @up_mark_shared(i64 %s)", valReg)
+					}
+					if g.curScopeID != "" {
+						g.emit("call void @up_promote(i64 %s, i32 %s)", valReg, g.curScopeID)
+					}
 				}
 			} else if vt.Kind == types.KindString && g.curScopeID != "" {
-				g.emit("call void @up_str_promote(ptr %s, i32 %s)", valReg, g.curScopeID)
+				if !g.isReadOnlyLocalBorrow(target.Name, s.Value) {
+					if !isStrFreshExpr(s.Value) {
+						g.emit("call void @up_str_mark_shared(ptr %s)", valReg)
+					}
+					g.emit("call void @up_str_promote(ptr %s, i32 %s)", valReg, g.curScopeID)
+				}
 			}
 			g.emit("store %s %s, ptr %s", lt, valReg, alloca)
 			g.vscope.vars[target.Name] = &localVar{
@@ -1841,7 +2175,15 @@ func (g *LLVMGenerator) emitAssign(s *ast.AssignStmt) {
 					g.emit("call void @up_overwrite(i64 %s, i64 %s, i32 %s)", oldVal, newVal, lv.scopeIDReg)
 				}
 			} else if lv.typ.Kind == types.KindString && lv.scopeIDReg != "" {
-				g.emit("call void @up_str_promote(ptr %s, i32 %s)", newVal, lv.scopeIDReg)
+				rsh := "1"
+				if isStrFreshExpr(s.Value) {
+					rsh = "0"
+				}
+				oldStr := g.nextTmp()
+				g.emit("%s = load ptr, ptr %s", oldStr, lv.allocaReg)
+				owVal := g.nextTmp()
+				g.emit("%s = call ptr @up_str_overwrite(ptr %s, ptr %s, i32 %s, i1 %s)", owVal, oldStr, newVal, lv.scopeIDReg, rsh)
+				newVal = owVal
 			}
 			g.emit("store %s %s, ptr %s", lt, newVal, lv.allocaReg)
 			return
@@ -1900,8 +2242,15 @@ func (g *LLVMGenerator) emitAssign(s *ast.AssignStmt) {
 				g.emit("call void @up_overwrite(i64 %s, i64 %s, i32 %s)", oldVal, newVal, objScope)
 				g.emit("store i64 %s, ptr %s, !tbaa !16", newVal, gep)
 			} else if fi.Type.Kind == types.KindString {
-				g.emit("call void @up_str_promote(ptr %s, i32 %s)", newVal, objScope)
-				g.emit("store ptr %s, ptr %s", newVal, gep)
+				rsh := "1"
+				if isStrFreshExpr(s.Value) {
+					rsh = "0"
+				}
+				oldStr := g.nextTmp()
+				g.emit("%s = load ptr, ptr %s", oldStr, gep)
+				owVal := g.nextTmp()
+				g.emit("%s = call ptr @up_str_overwrite(ptr %s, ptr %s, i32 %s, i1 %s)", owVal, oldStr, newVal, objScope, rsh)
+				g.emit("store ptr %s, ptr %s", owVal, gep)
 			} else if fi.Type.Kind == types.KindBool {
 				b8 := g.nextTmp()
 				g.emit("%s = zext i1 %s to i8", b8, newVal)
@@ -1954,8 +2303,15 @@ func (g *LLVMGenerator) emitAssign(s *ast.AssignStmt) {
 				g.emit("call void @up_overwrite(i64 %s, i64 %s, i32 %s)", oldVal, newVal, listScope)
 				g.emit("store i64 %s, ptr %s", newVal, elemPtr)
 			} else if elemType.Kind == types.KindString {
-				g.emit("call void @up_str_promote(ptr %s, i32 %s)", newVal, listScope)
-				g.emit("store ptr %s, ptr %s", newVal, elemPtr)
+				rsh := "1"
+				if isStrFreshExpr(s.Value) {
+					rsh = "0"
+				}
+				oldStr := g.nextTmp()
+				g.emit("%s = load ptr, ptr %s", oldStr, elemPtr)
+				owVal := g.nextTmp()
+				g.emit("%s = call ptr @up_str_overwrite(ptr %s, ptr %s, i32 %s, i1 %s)", owVal, oldStr, newVal, listScope, rsh)
+				g.emit("store ptr %s, ptr %s", owVal, elemPtr)
 			} else if elemType.Kind == types.KindBool {
 				b8 := g.nextTmp()
 				g.emit("%s = zext i1 %s to i8", b8, newVal)
@@ -2546,6 +2902,7 @@ func (g *LLVMGenerator) emitExpr(expr ast.Expr) string {
 					g.emit("call void @up_promote(i64 %s, i32 %s)", val, g.curScopeID)
 					g.emit("store i64 %s, ptr %s", val, ep)
 				} else if elem.Kind == types.KindString {
+					g.emit("call void @up_str_mark_shared(ptr %s)", val)
 					g.emit("call void @up_str_promote(ptr %s, i32 %s)", val, g.curScopeID)
 					g.emit("store ptr %s, ptr %s", val, ep)
 				} else if elem.Kind == types.KindBool {
@@ -2574,6 +2931,7 @@ func (g *LLVMGenerator) emitExpr(expr ast.Expr) string {
 				g.emit("call void @up_promote(i64 %s, i32 %s)", val, g.curScopeID)
 				g.emit("store i64 %s, ptr %s", val, ep)
 			} else if elem.Kind == types.KindString {
+				g.emit("call void @up_str_mark_shared(ptr %s)", val)
 				g.emit("call void @up_str_promote(ptr %s, i32 %s)", val, g.curScopeID)
 				g.emit("store ptr %s, ptr %s", val, ep)
 			} else if elem.Kind == types.KindBool {
@@ -3796,6 +4154,7 @@ func (g *LLVMGenerator) emitCall(call *ast.CallExpr) string {
 			} else if elem.Kind == types.KindString {
 				sc := g.nextTmp()
 				g.emit("%s = call i32 @up_handle_owner_scope(i64 %s)", sc, listHandle)
+				g.emit("call void @up_str_mark_shared(ptr %s)", val)
 				g.emit("call void @up_str_promote(ptr %s, i32 %s)", val, sc)
 				g.emit("store ptr %s, ptr %s", val, ep)
 			} else if elem.Kind == types.KindBool {
@@ -4237,6 +4596,7 @@ func (g *LLVMGenerator) emitBuiltinCall(call *ast.CallExpr, target *types.CallTa
 			g.emit("call void @up_mark_shared(i64 %s)", fillVal)
 			g.emit("call void @up_promote(i64 %s, i32 %s)", fillVal, g.curScopeID)
 		} else if elem.Kind == types.KindString {
+			g.emit("call void @up_str_mark_shared(ptr %s)", fillVal)
 			g.emit("call void @up_str_promote(ptr %s, i32 %s)", fillVal, g.curScopeID)
 		}
 		// Fill loop

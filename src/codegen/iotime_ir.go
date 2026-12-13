@@ -161,28 +161,114 @@ entry:
   ret void
 }
 
+@up_stdin_buf = internal global [16384 x i8] zeroinitializer, align 16
+@up_stdin_pos = internal global i64 0, align 8
+@up_stdin_len = internal global i64 0, align 8
+
+define internal i64 @up_io_read_byte() inlinehint {
+entry:
+  %pos = load i64, ptr @up_stdin_pos
+  %len = load i64, ptr @up_stdin_len
+  %avail = icmp ult i64 %pos, %len
+  br i1 %avail, label %fast, label %refill
+fast:
+  %p = getelementptr [16384 x i8], ptr @up_stdin_buf, i64 0, i64 %pos
+  %b = load i8, ptr %p
+  %pos1 = add i64 %pos, 1
+  store i64 %pos1, ptr @up_stdin_pos
+  %r = zext i8 %b to i64
+  ret i64 %r
+refill:
+  %n = call i64 @read(i32 0, ptr @up_stdin_buf, i64 16384)
+  %ok = icmp sgt i64 %n, 0
+  br i1 %ok, label %got, label %eof
+got:
+  store i64 1, ptr @up_stdin_pos
+  store i64 %n, ptr @up_stdin_len
+  %b0 = load i8, ptr @up_stdin_buf
+  %r0 = zext i8 %b0 to i64
+  ret i64 %r0
+eof:
+  store i64 0, ptr @up_stdin_pos
+  store i64 0, ptr @up_stdin_len
+  ret i64 -1
+}
+
 define internal ptr @up_io_read_line() {
 entry:
-  %sb = call i64 @up_strbuf_new()
-  %ch = alloca i8, align 1
+  %stk = alloca [256 x i8], align 16
   br label %loop
 loop:
-  %n = call i64 @read(i32 0, ptr %ch, i64 1)
-  %ok = icmp eq i64 %n, 1
-  br i1 %ok, label %got, label %done
+  %buf = phi ptr [ %stk, %entry ], [ %buf_n, %append_done ], [ %buf, %chk_cr ]
+  %cap = phi i64 [ 256, %entry ], [ %cap_n, %append_done ], [ %cap, %chk_cr ]
+  %out_len = phi i64 [ 0, %entry ], [ %out_len_n, %append_done ], [ %out_len, %chk_cr ]
+  %is_heap = phi i1 [ false, %entry ], [ %is_heap_n, %append_done ], [ %is_heap, %chk_cr ]
+  %c = call i64 @up_io_read_byte()
+  %is_eof = icmp slt i64 %c, 0
+  br i1 %is_eof, label %done, label %got
 got:
-  %b = load i8, ptr %ch
-  %is_nl = icmp eq i8 %b, 10
+  %is_nl = icmp eq i64 %c, 10
   br i1 %is_nl, label %done, label %chk_cr
 chk_cr:
-  %is_cr = icmp eq i8 %b, 13
-  br i1 %is_cr, label %loop, label %append
-append:
-  %s1 = call i64 @up_strbuf_append_byte(i64 %sb, i8 %b)
+  %is_cr = icmp eq i64 %c, 13
+  br i1 %is_cr, label %loop, label %need_chk
+need_chk:
+  %need = icmp uge i64 %out_len, %cap
+  br i1 %need, label %grow, label %store_b
+grow:
+  %ncap = shl i64 %cap, 1
+  br i1 %is_heap, label %grow_realloc, label %grow_malloc
+grow_malloc:
+  %m0 = call ptr @malloc(i64 %ncap)
+  %mok0 = icmp ne ptr %m0, null
+  br i1 %mok0, label %grow_m_ok, label %oom
+grow_m_ok:
+  %cp0 = call ptr @memcpy(ptr %m0, ptr %buf, i64 %out_len)
+  br label %store_b
+grow_realloc:
+  %m1 = call ptr @realloc(ptr %buf, i64 %ncap)
+  %mok1 = icmp ne ptr %m1, null
+  br i1 %mok1, label %store_b, label %oom
+oom:
+  call void @up_oom()
+  unreachable
+store_b:
+  %buf_n = phi ptr [ %buf, %need_chk ], [ %m0, %grow_m_ok ], [ %m1, %grow_realloc ]
+  %cap_n = phi i64 [ %cap, %need_chk ], [ %ncap, %grow_m_ok ], [ %ncap, %grow_realloc ]
+  %is_heap_n = phi i1 [ %is_heap, %need_chk ], [ true, %grow_m_ok ], [ true, %grow_realloc ]
+  %b8 = trunc i64 %c to i8
+  %dp = getelementptr i8, ptr %buf_n, i64 %out_len
+  store i8 %b8, ptr %dp
+  %out_len_n = add i64 %out_len, 1
+  br label %append_done
+append_done:
   br label %loop
 done:
-  %res = call ptr @up_strbuf_str(i64 %sb)
-  call void @up_down_handle(i64 %sb, i32 0, i32 0)
+  %is0 = icmp eq i64 %out_len, 0
+  br i1 %is0, label %ret_empty, label %alloc_res
+ret_empty:
+  br i1 %is_heap, label %free_emp, label %ret_emp_go
+free_emp:
+  call void @free(ptr %buf)
+  br label %ret_emp_go
+ret_emp_go:
+  ret ptr @.rt_str_empty
+alloc_res:
+  %res_sz = add i64 %out_len, 1
+  %res = call ptr @malloc(i64 %res_sz)
+  %rok = icmp ne ptr %res, null
+  br i1 %rok, label %res_ok, label %oom
+res_ok:
+  %cp1 = call ptr @memcpy(ptr %res, ptr %buf, i64 %out_len)
+  %zp = getelementptr i8, ptr %res, i64 %out_len
+  store i8 0, ptr %zp
+  br i1 %is_heap, label %free_tmp, label %reg_res
+free_tmp:
+  call void @free(ptr %buf)
+  br label %reg_res
+reg_res:
+  %cur_sc = load i32, ptr @up_g_scope_top
+  call void @up_scope_add_str(i32 %cur_sc, ptr %res)
   ret ptr %res
 }
 
@@ -197,42 +283,19 @@ entry:
 define internal ptr @up_io_read_all() {
 entry:
   %sb = call i64 @up_strbuf_new()
-  %buf = alloca [1024 x i8], align 1
   br label %loop
 loop:
-  %n = call i64 @read(i32 0, ptr %buf, i64 1024)
-  %gt0 = icmp sgt i64 %n, 0
-  br i1 %gt0, label %copy, label %done
-copy:
-  br label %bloop
-bloop:
-  %i = phi i64 [ 0, %copy ], [ %i_n, %bbody ]
-  %bd = icmp uge i64 %i, %n
-  br i1 %bd, label %loop, label %bbody
-bbody:
-  %p = getelementptr [1024 x i8], ptr %buf, i64 0, i64 %i
-  %b = load i8, ptr %p
+  %c = call i64 @up_io_read_byte()
+  %eof = icmp slt i64 %c, 0
+  br i1 %eof, label %done, label %body
+body:
+  %b = trunc i64 %c to i8
   %s1 = call i64 @up_strbuf_append_byte(i64 %sb, i8 %b)
-  %i_n = add i64 %i, 1
-  br label %bloop
+  br label %loop
 done:
   %res = call ptr @up_strbuf_str(i64 %sb)
   call void @up_down_handle(i64 %sb, i32 0, i32 0)
   ret ptr %res
-}
-
-define internal i64 @up_io_read_byte() {
-entry:
-  %ch = alloca i8, align 1
-  %n = call i64 @read(i32 0, ptr %ch, i64 1)
-  %ok = icmp eq i64 %n, 1
-  br i1 %ok, label %got, label %eof
-got:
-  %b = load i8, ptr %ch
-  %r = zext i8 %b to i64
-  ret i64 %r
-eof:
-  ret i64 -1
 }
 
 define internal void @up_io_cursor_move(i64 %row, i64 %col) {

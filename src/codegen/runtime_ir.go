@@ -48,8 +48,8 @@ declare double @llvm.fabs.f64(double)
 %UpTimespec = type { i64, i64 }
 ; UpPromoteCtx: { target_scope, epoch }
 %UpPromoteCtx = type { i32, i32 }
-; UpCollectCtx: { items_ptr, len, cap, exclude_slot }
-%UpCollectCtx = type { ptr, i64, i64, i32 }
+; UpCollectCtx: { items_ptr, len, cap, exclude_slot, owner_scope, s_inl[4], sitems, slen, scap }
+%UpCollectCtx = type { ptr, i64, i64, i32, i32, [4 x ptr], ptr, i64, i64 }
 ; UpStrEnt: { str_ptr (0=empty, 1=tombstone), str_len (-1=lazy), owner_scope, scope_idx }
 %UpStrEnt = type { ptr, i64, i32, i32 }
 
@@ -76,6 +76,7 @@ declare double @llvm.fabs.f64(double)
 @up_g_slab16_free  = internal thread_local global ptr null, align 8
 @up_g_slab16_cur   = internal thread_local global ptr null, align 8
 @up_g_slab16_end   = internal thread_local global ptr null, align 8
+@up_g_slab_chunks  = internal thread_local global ptr null, align 8
 @up_g_descs        = internal thread_local global [2048 x %UpTypeDesc] zeroinitializer, align 8
 @up_g_frames       = internal thread_local global [256 x %UpFrame] zeroinitializer, align 8
 @up_g_frame_depth  = internal thread_local global i32 0, align 4
@@ -258,7 +259,69 @@ entry:
   %len = load i64, ptr %len_p
   %cap = load i64, ptr %cap_p
   %need = icmp uge i64 %len, %cap
-  br i1 %need, label %grow, label %store
+  br i1 %need, label %try_compact, label %store
+try_compact:
+  %has_c = icmp ugt i64 %cap, 0
+  br i1 %has_c, label %comp_init, label %grow
+comp_init:
+  %carr = load ptr, ptr %arr_p
+  %cslots = load ptr, ptr @up_g_slots
+  %ccnt = load i32, ptr @up_g_slot_count
+  br label %comp_loop
+comp_loop:
+  %ci = phi i64 [ 0, %comp_init ], [ %ci_n, %comp_latch ]
+  %cw = phi i64 [ 0, %comp_init ], [ %cw_n, %comp_latch ]
+  %cdone = icmp uge i64 %ci, %len
+  br i1 %cdone, label %comp_unmark_init, label %comp_body
+comp_body:
+  %cep = getelementptr i32, ptr %carr, i64 %ci
+  %cidx = load i32, ptr %cep
+  %cidx_m1 = sub i32 %cidx, 1
+  %c_in = icmp ult i32 %cidx_m1, %ccnt
+  br i1 %c_in, label %comp_chk, label %comp_drop
+comp_chk:
+  %c64 = zext i32 %cidx to i64
+  %cs = getelementptr %UpSlot, ptr %cslots, i64 %c64
+  %cal_p = getelementptr %UpSlot, ptr %cs, i32 0, i32 5
+  %cow_p = getelementptr %UpSlot, ptr %cs, i32 0, i32 2
+  %cal = load i8, ptr %cal_p
+  %cow = load i32, ptr %cow_p
+  %c_ok1 = icmp eq i8 %cal, 1
+  %c_ok2 = icmp eq i32 %cow, %scope_id
+  %c_keep = and i1 %c_ok1, %c_ok2
+  br i1 %c_keep, label %comp_do_keep, label %comp_drop
+comp_do_keep:
+  store i8 3, ptr %cal_p
+  %cwep = getelementptr i32, ptr %carr, i64 %cw
+  store i32 %cidx, ptr %cwep
+  %cw_inc = add i64 %cw, 1
+  br label %comp_latch
+comp_drop:
+  br label %comp_latch
+comp_latch:
+  %cw_n = phi i64 [ %cw_inc, %comp_do_keep ], [ %cw, %comp_drop ]
+  %ci_n = add i64 %ci, 1
+  br label %comp_loop
+comp_unmark_init:
+  br label %comp_unmark
+comp_unmark:
+  %ui = phi i64 [ 0, %comp_unmark_init ], [ %ui_n, %comp_unmark_body ]
+  %udone = icmp uge i64 %ui, %cw
+  br i1 %udone, label %comp_done, label %comp_unmark_body
+comp_unmark_body:
+  %uep = getelementptr i32, ptr %carr, i64 %ui
+  %uidx = load i32, ptr %uep
+  %u64 = zext i32 %uidx to i64
+  %us = getelementptr %UpSlot, ptr %cslots, i64 %u64
+  %ual_p = getelementptr %UpSlot, ptr %us, i32 0, i32 5
+  store i8 1, ptr %ual_p
+  %ui_n = add i64 %ui, 1
+  br label %comp_unmark
+comp_done:
+  store i64 %cw, ptr %len_p
+  %cw2 = shl i64 %cw, 1
+  %still_full = icmp uge i64 %cw2, %cap
+  br i1 %still_full, label %grow, label %store
 grow:
   %is0 = icmp eq i64 %cap, 0
   %dbl = shl i64 %cap, 1
@@ -277,9 +340,10 @@ grow_ok:
   br label %store
 store:
   %arr = load ptr, ptr %arr_p
-  %ep = getelementptr i32, ptr %arr, i64 %len
+  %len_s = load i64, ptr %len_p
+  %ep = getelementptr i32, ptr %arr, i64 %len_s
   store i32 %slot_idx, ptr %ep
-  %nlen = add i64 %len, 1
+  %nlen = add i64 %len_s, 1
   store i64 %nlen, ptr %len_p
   ret void
 }
@@ -724,6 +788,125 @@ entry:
   ret void
 }
 
+define internal void @up_str_free_owned(ptr %old_p, i32 %target_scope) inlinehint {
+entry:
+  %o0 = icmp eq ptr %old_p, null
+  %t0 = icmp eq i32 %target_scope, 0
+  %skip = or i1 %o0, %t0
+  br i1 %skip, label %done, label %lookup
+lookup:
+  %ent = call ptr @up_strmap_find(ptr %old_p)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %done, label %inspect
+inspect:
+  %scp = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 2
+  %sip = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 3
+  %osc = load i32, ptr %scp
+  %oraw = load i32, ptr %sip
+  %is_uniq = icmp sge i32 %oraw, 0
+  %same_sc = icmp eq i32 %osc, %target_scope
+  %ok = and i1 %is_uniq, %same_sc
+  br i1 %ok, label %do_free, label %done
+do_free:
+  %oidx = zext i32 %oraw to i64
+  %scopes = load ptr, ptr @up_g_scopes
+  %osc64 = zext i32 %osc to i64
+  %sc = getelementptr %UpScope, ptr %scopes, i64 %osc64
+  %rlen_p = getelementptr %UpScope, ptr %sc, i32 0, i32 4
+  %rarr_p = getelementptr %UpScope, ptr %sc, i32 0, i32 3
+  %rlen = load i64, ptr %rlen_p
+  %rarr = load ptr, ptr %rarr_p
+  %last = sub i64 %rlen, 1
+  store i64 %last, ptr %rlen_p
+  %need_swap = icmp ult i64 %oidx, %last
+  br i1 %need_swap, label %do_swap, label %del_free
+do_swap:
+  %last_p = getelementptr ptr, ptr %rarr, i64 %last
+  %last_v = load ptr, ptr %last_p
+  %ep = getelementptr ptr, ptr %rarr, i64 %oidx
+  store ptr %last_v, ptr %ep
+  %lent = call ptr @up_strmap_find(ptr %last_v)
+  %lhas = icmp ne ptr %lent, null
+  br i1 %lhas, label %swap_upd, label %del_free
+swap_upd:
+  %lsip = getelementptr %UpStrEnt, ptr %lent, i32 0, i32 3
+  %lraw = load i32, ptr %lsip
+  %lsh = and i32 %lraw, -2147483648
+  %lnew = or i32 %oraw, %lsh
+  store i32 %lnew, ptr %lsip
+  br label %del_free
+del_free:
+  call void @up_strmap_del(ptr %old_p)
+  call void @free(ptr %old_p)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_collect_unique_str_cb(ptr %s, ptr %ctx) {
+entry:
+  %is0 = icmp eq ptr %s, null
+  br i1 %is0, label %done, label %chk
+chk:
+  %ent = call ptr @up_strmap_find(ptr %s)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %done, label %inspect
+inspect:
+  %scp = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 2
+  %sip = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 3
+  %osc = load i32, ptr %scp
+  %oraw = load i32, ptr %sip
+  %owp = getelementptr %UpCollectCtx, ptr %ctx, i32 0, i32 4
+  %ow = load i32, ptr %owp
+  %is_uniq = icmp sge i32 %oraw, 0
+  %same_ow = icmp eq i32 %osc, %ow
+  %ok = and i1 %is_uniq, %same_ow
+  br i1 %ok, label %append, label %done
+append:
+  %slen_p = getelementptr %UpCollectCtx, ptr %ctx, i32 0, i32 7
+  %slen = load i64, ptr %slen_p
+  %use_inl = icmp ult i64 %slen, 4
+  br i1 %use_inl, label %store_inl, label %store_heap
+store_inl:
+  %inlp = getelementptr %UpCollectCtx, ptr %ctx, i32 0, i32 5, i64 %slen
+  store ptr %s, ptr %inlp
+  %slen_n1 = add i64 %slen, 1
+  store i64 %slen_n1, ptr %slen_p
+  ret void
+store_heap:
+  %hidx = sub i64 %slen, 4
+  %sitems_p = getelementptr %UpCollectCtx, ptr %ctx, i32 0, i32 6
+  %scap_p = getelementptr %UpCollectCtx, ptr %ctx, i32 0, i32 8
+  %scap = load i64, ptr %scap_p
+  %need = icmp uge i64 %hidx, %scap
+  br i1 %need, label %sgrow, label %sstore
+sgrow:
+  %sz0 = icmp eq i64 %scap, 0
+  %sdbl = shl i64 %scap, 1
+  %nscap = select i1 %sz0, i64 8, i64 %sdbl
+  %nsbytes = shl i64 %nscap, 3
+  %sold = load ptr, ptr %sitems_p
+  %sni = call ptr @realloc(ptr %sold, i64 %nsbytes)
+  %smok = icmp ne ptr %sni, null
+  br i1 %smok, label %sgrow_ok, label %soom
+soom:
+  call void @up_oom()
+  unreachable
+sgrow_ok:
+  store ptr %sni, ptr %sitems_p
+  store i64 %nscap, ptr %scap_p
+  br label %sstore
+sstore:
+  %sitems = load ptr, ptr %sitems_p
+  %sep = getelementptr ptr, ptr %sitems, i64 %hidx
+  store ptr %s, ptr %sep
+  %slen_n2 = add i64 %slen, 1
+  store i64 %slen_n2, ptr %slen_p
+  br label %done
+done:
+  ret void
+}
+
 define internal void @up_destroy_slot(i32 %idx, i1 %cascade, i32 %exclude_slot) {
 entry:
   %cnt = load i32, ptr @up_g_slot_count
@@ -745,6 +928,8 @@ check:
   br i1 %live, label %run_deinit_check, label %done
 run_deinit_check:
   store i8 1, ptr %dest_p
+  %p_ow_p = getelementptr %UpSlot, ptr %s, i32 0, i32 2
+  %p_ow = load i32, ptr %p_ow_p
   %cctx = alloca %UpCollectCtx, align 8
   %di_p = getelementptr %UpSlot, ptr %s, i32 0, i32 9
   %di = load i32, ptr %di_p
@@ -764,7 +949,9 @@ do_collect:
   store %UpCollectCtx zeroinitializer, ptr %cctx
   %excl_p = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 3
   store i32 %exclude_slot, ptr %excl_p
-  call void %visit(ptr %pay, ptr @up_collect_unique_cb, ptr @up_noop_str_cb, ptr %cctx)
+  %ow_cp = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 4
+  store i32 %p_ow, ptr %ow_cp
+  call void %visit(ptr %pay, ptr @up_collect_unique_cb, ptr @up_collect_unique_str_cb, ptr %cctx)
   br label %deinit_check
 deinit_check:
   %do_c = phi i1 [ false, %run_deinit_check ], [ false, %check_visit ], [ true, %do_collect ]
@@ -859,13 +1046,51 @@ fpush:
   ; Cascade unique children only when collected
   br i1 %do_c, label %cascade_start, label %done
 cascade_start:
+  %cslen_p = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 7
+  %cslen = load i64, ptr %cslen_p
+  %has_cs = icmp ugt i64 %cslen, 0
+  br i1 %has_cs, label %cstr_init, label %chandle_init
+cstr_init:
+  %csitems_p = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 6
+  %csitems = load ptr, ptr %csitems_p
+  br label %cstr_loop
+cstr_loop:
+  %csi = phi i64 [ 0, %cstr_init ], [ %csi_next, %cstr_latch ]
+  %csdone = icmp uge i64 %csi, %cslen
+  br i1 %csdone, label %cstr_free, label %cstr_body
+cstr_body:
+  %cs_in = icmp ult i64 %csi, 4
+  br i1 %cs_in, label %cstr_inl, label %cstr_heap
+cstr_inl:
+  %cs_ip = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 5, i64 %csi
+  %cs_iv = load ptr, ptr %cs_ip
+  br label %cstr_do
+cstr_heap:
+  %cs_hi = sub i64 %csi, 4
+  %cs_hp = getelementptr ptr, ptr %csitems, i64 %cs_hi
+  %cs_hv = load ptr, ptr %cs_hp
+  br label %cstr_do
+cstr_do:
+  %cs_p = phi ptr [ %cs_iv, %cstr_inl ], [ %cs_hv, %cstr_heap ]
+  call void @up_str_free_owned(ptr %cs_p, i32 %p_ow)
+  br label %cstr_latch
+cstr_latch:
+  %csi_next = add i64 %csi, 1
+  br label %cstr_loop
+cstr_free:
+  %has_csbuf = icmp ne ptr %csitems, null
+  br i1 %has_csbuf, label %cstr_free_do, label %chandle_init
+cstr_free_do:
+  call void @free(ptr %csitems)
+  br label %chandle_init
+chandle_init:
   %clen_p = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 1
   %citems_p = getelementptr %UpCollectCtx, ptr %cctx, i32 0, i32 0
   %clen = load i64, ptr %clen_p
   %citems = load ptr, ptr %citems_p
   br label %cloop
 cloop:
-  %ci = phi i64 [ 0, %cascade_start ], [ %ci_next, %cloop_latch ]
+  %ci = phi i64 [ 0, %chandle_init ], [ %ci_next, %cloop_latch ]
   %cdone = icmp uge i64 %ci, %clen
   br i1 %cdone, label %cfree, label %cbody
 cbody:
@@ -1343,8 +1568,12 @@ slab16_refill:
   %c16ok = icmp ne ptr %c16, null
   br i1 %c16ok, label %slab16_refill_ok, label %poom
 slab16_refill_ok:
+  %prev_ch16 = load ptr, ptr @up_g_slab_chunks
+  store ptr %prev_ch16, ptr %c16
+  store ptr %c16, ptr @up_g_slab_chunks
   %c16end = getelementptr i8, ptr %c16, i64 65536
-  %c16nxt = getelementptr i8, ptr %c16, i64 16
+  %c16obj = getelementptr i8, ptr %c16, i64 16
+  %c16nxt = getelementptr i8, ptr %c16, i64 32
   store ptr %c16nxt, ptr @up_g_slab16_cur
   store ptr %c16end, ptr @up_g_slab16_end
   br label %slab16_zero
@@ -1353,7 +1582,7 @@ slab16_bump:
   store ptr %s16nxt, ptr @up_g_slab16_cur
   br label %slab16_zero
 slab16_zero:
-  %s16pay = phi ptr [ %sf16_hd, %slab16_pop ], [ %c16, %slab16_refill_ok ], [ %s16cur, %slab16_bump ]
+  %s16pay = phi ptr [ %sf16_hd, %slab16_pop ], [ %c16obj, %slab16_refill_ok ], [ %s16cur, %slab16_bump ]
   %s16z0 = getelementptr i64, ptr %s16pay, i64 0
   %s16z1 = getelementptr i64, ptr %s16pay, i64 1
   store i64 0, ptr %s16z0
@@ -1380,8 +1609,12 @@ slab_refill:
   %cok = icmp ne ptr %chunk, null
   br i1 %cok, label %slab_refill_ok, label %poom
 slab_refill_ok:
+  %prev_ch32 = load ptr, ptr @up_g_slab_chunks
+  store ptr %prev_ch32, ptr %chunk
+  store ptr %chunk, ptr @up_g_slab_chunks
   %cend = getelementptr i8, ptr %chunk, i64 65536
-  %cnxt = getelementptr i8, ptr %chunk, i64 32
+  %cobj = getelementptr i8, ptr %chunk, i64 32
+  %cnxt = getelementptr i8, ptr %chunk, i64 64
   store ptr %cnxt, ptr @up_g_slab_cur
   store ptr %cend, ptr @up_g_slab_end
   br label %slab_zero
@@ -1390,7 +1623,7 @@ slab_bump:
   store ptr %snxt, ptr @up_g_slab_cur
   br label %slab_zero
 slab_zero:
-  %spay = phi ptr [ %sf_hd, %slab_pop ], [ %chunk, %slab_refill_ok ], [ %scur, %slab_bump ]
+  %spay = phi ptr [ %sf_hd, %slab_pop ], [ %cobj, %slab_refill_ok ], [ %scur, %slab_bump ]
   %sz0p = getelementptr i64, ptr %spay, i64 0
   %sz1p = getelementptr i64, ptr %spay, i64 1
   %sz2p = getelementptr i64, ptr %spay, i64 2
@@ -1695,7 +1928,9 @@ chk_sc:
   %deeper = icmp ugt i32 %old_sc, %target_scope
   br i1 %deeper, label %move, label %done
 move:
-  %old_idx32 = load i32, ptr %sip
+  %old_raw = load i32, ptr %sip
+  %old_sh = and i32 %old_raw, -2147483648
+  %old_idx32 = and i32 %old_raw, 2147483647
   %old_idx = zext i32 %old_idx32 to i64
   %scopes = load ptr, ptr @up_g_scopes
   %osc64 = zext i32 %old_sc to i64
@@ -1713,13 +1948,106 @@ do_swap:
   %last_v = load ptr, ptr %last_p
   %ep = getelementptr ptr, ptr %rarr, i64 %old_idx
   store ptr %last_v, ptr %ep
-  call void @up_strmap_put(ptr %last_v, i32 %old_sc, i32 %old_idx32)
+  %lent = call ptr @up_strmap_find(ptr %last_v)
+  %lhas = icmp ne ptr %lent, null
+  br i1 %lhas, label %swap_upd, label %add_target
+swap_upd:
+  %lsip = getelementptr %UpStrEnt, ptr %lent, i32 0, i32 3
+  %lraw = load i32, ptr %lsip
+  %lsh = and i32 %lraw, -2147483648
+  %lnew = or i32 %old_idx32, %lsh
+  store i32 %lnew, ptr %lsip
   br label %add_target
 add_target:
   call void @up_scope_add_str(i32 %target_scope, ptr %p)
+  %was_sh = icmp ne i32 %old_sh, 0
+  br i1 %was_sh, label %restore_sh, label %done
+restore_sh:
+  %nent2 = call ptr @up_strmap_find(ptr %p)
+  %nhas2 = icmp ne ptr %nent2, null
+  br i1 %nhas2, label %restore_sh_do, label %done
+restore_sh_do:
+  %nsip2 = getelementptr %UpStrEnt, ptr %nent2, i32 0, i32 3
+  %nraw2 = load i32, ptr %nsip2
+  %nraw2_sh = or i32 %nraw2, -2147483648
+  store i32 %nraw2_sh, ptr %nsip2
   br label %done
 done:
   ret void
+}
+
+define internal void @up_str_mark_shared(ptr %p) inlinehint {
+entry:
+  %is0 = icmp eq ptr %p, null
+  br i1 %is0, label %done, label %lookup
+lookup:
+  %ent = call ptr @up_strmap_find(ptr %p)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %done, label %mark
+mark:
+  %sip = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 3
+  %raw = load i32, ptr %sip
+  %sh = or i32 %raw, -2147483648
+  store i32 %sh, ptr %sip
+  br label %done
+done:
+  ret void
+}
+
+define internal ptr @up_str_overwrite(ptr %old_p, ptr %new_p, i32 %target_scope, i1 %rhs_shared) inlinehint {
+entry:
+  %same_ptr = icmp eq ptr %old_p, %new_p
+  %tbad = icmp eq i32 %target_scope, 0
+  %early_skip = or i1 %same_ptr, %tbad
+  br i1 %early_skip, label %ret_orig, label %chk_new
+ret_orig:
+  ret ptr %new_p
+chk_new:
+  %has_new = icmp ne ptr %new_p, null
+  br i1 %has_new, label %find_new, label %chk_old
+find_new:
+  %nent = call ptr @up_strmap_find(ptr %new_p)
+  %nmiss = icmp eq ptr %nent, null
+  br i1 %nmiss, label %chk_old, label %inspect_new
+inspect_new:
+  %nscp = getelementptr %UpStrEnt, ptr %nent, i32 0, i32 2
+  %nsip = getelementptr %UpStrEnt, ptr %nent, i32 0, i32 3
+  %nsc = load i32, ptr %nscp
+  %nraw = load i32, ptr %nsip
+  %nis_sh = icmp slt i32 %nraw, 0
+  %need_clone = or i1 %rhs_shared, %nis_sh
+  br i1 %need_clone, label %do_clone, label %chk_keep_outer
+chk_keep_outer:
+  %nsc_outer = icmp ult i32 %nsc, %target_scope
+  br i1 %nsc_outer, label %chk_old, label %prom_new
+do_clone:
+  %nlenp = getelementptr %UpStrEnt, ptr %nent, i32 0, i32 1
+  %ncached = load i64, ptr %nlenp
+  %has_clen = icmp sge i64 %ncached, 0
+  br i1 %has_clen, label %clone_alloc, label %clone_strlen
+clone_strlen:
+  %csl = call i64 @strlen(ptr %new_p)
+  br label %clone_alloc
+clone_alloc:
+  %clen = phi i64 [ %ncached, %do_clone ], [ %csl, %clone_strlen ]
+  %csz = add i64 %clen, 1
+  %cdst = call ptr @malloc(i64 %csz)
+  %cok = icmp ne ptr %cdst, null
+  br i1 %cok, label %clone_ok, label %clone_oom
+clone_oom:
+  call void @up_oom()
+  unreachable
+clone_ok:
+  %cm = call ptr @memcpy(ptr %cdst, ptr %new_p, i64 %csz)
+  call void @up_scope_add_str(i32 %target_scope, ptr %cdst)
+  br label %chk_old
+prom_new:
+  call void @up_str_promote(ptr %new_p, i32 %target_scope)
+  br label %chk_old
+chk_old:
+  %res_p = phi ptr [ %new_p, %chk_new ], [ %new_p, %find_new ], [ %new_p, %chk_keep_outer ], [ %cdst, %clone_ok ], [ %new_p, %prom_new ]
+  call void @up_str_free_owned(ptr %old_p, i32 %target_scope)
+  ret ptr %res_p
 }
 
 ; === Demote a uniquely-owned handle popped from an outer container into current scope ===
@@ -2092,6 +2420,30 @@ free_rest:
   store ptr null, ptr @up_g_free_slots
   store i64 0, ptr @up_g_free_cap
   store i64 0, ptr @up_g_free_len
+  %sm = load ptr, ptr @up_g_strmap
+  call void @free(ptr %sm)
+  store ptr null, ptr @up_g_strmap
+  store i64 0, ptr @up_g_strmap_cap
+  store i64 0, ptr @up_g_strmap_used
+  store i64 0, ptr @up_g_strmap_live
+  %ch0 = load ptr, ptr @up_g_slab_chunks
+  br label %free_slabs
+free_slabs:
+  %ch = phi ptr [ %ch0, %free_rest ], [ %ch_next, %free_slab_body ]
+  %ch_ok = icmp ne ptr %ch, null
+  br i1 %ch_ok, label %free_slab_body, label %slabs_done
+free_slab_body:
+  %ch_next = load ptr, ptr %ch
+  call void @free(ptr %ch)
+  br label %free_slabs
+slabs_done:
+  store ptr null, ptr @up_g_slab_chunks
+  store ptr null, ptr @up_g_slab_free
+  store ptr null, ptr @up_g_slab_cur
+  store ptr null, ptr @up_g_slab_end
+  store ptr null, ptr @up_g_slab16_free
+  store ptr null, ptr @up_g_slab16_cur
+  store ptr null, ptr @up_g_slab16_end
   ret void
 }
 
