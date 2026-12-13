@@ -1,9 +1,11 @@
 package main
 import ("fmt"; "os"; "strconv"; "sync")
 func taskWork(id int64) int64 {
+    x := (id*2654435761 + 1013904223) & 2147483647
     var acc int64
-    for j := int64(0); j < 200; j++ {
-        acc += ((id*31 + j) ^ (j * 7)) & 1023
+    for j := int64(0); j < 2000; j++ {
+        x = ((x*1103515245 + 12345) ^ (x >> 13)) & 2147483647
+        acc += x & 1023
     }
     return acc
 }

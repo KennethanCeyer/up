@@ -1,8 +1,12 @@
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 fun taskWork(id: Long): Long {
+    var x = (id * 2654435761L + 1013904223L) and 2147483647L
     var acc = 0L
-    for (j in 0L until 200L) acc += ((id * 31L + j) xor (j * 7L)) and 1023L
+    for (j in 0L until 2000L) {
+        x = ((x * 1103515245L + 12345L) xor (x shr 13)) and 2147483647L
+        acc += x and 1023L
+    }
     return acc
 }
 fun main(args: Array<String>) {

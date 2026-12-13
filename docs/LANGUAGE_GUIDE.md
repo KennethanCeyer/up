@@ -8,8 +8,9 @@ Every heap object (`class`, `[T]`, `side<T>`, and scope-owned system handles) is
 
 - **Deterministic LIFO Teardown:** Exiting a function, block, or `scope { ... }` joins any active `upflow`s created in that scope, runs `deinit()` on live slots in reverse allocation order, and frees scope-owned dynamic strings.
 - **Automatic Scope Promotion:** Returning a handle or storing it into an outer-scope variable, field, or list promotes the reachable object graph (cycle-safe) into the enclosing scope. `up obj` explicitly lifts a handle one scope level up.
-- **1-Bit Unique Immediate Reclamation:** Reassigning a variable that holds an unaliased handle frees the overwritten object immediately without waiting for scope exit.
+- **1-Bit Unique Immediate Reclamation & Explicit Transfer (`take`):** Reassigning a variable that holds an unaliased handle frees the overwritten object immediately without waiting for scope exit. Use `take(obj.field)` or `map.take(key)` to transfer sole ownership between long-lived parents or containers without falling back to shared retention.
 - **Generational Safety Checks & `Weak<T>`:** Every heap handle carries a 32-bit generation counter checked on dereference so stale handles trap with a native stacktrace. Use `{ ... }` blocks, container eviction, detached micro-regions for cyclic subgraphs, and `Weak<T>` (`.lock() -> T?`) for non-owning references rather than manual `drop()`.
+- **String Interpolation & Diagnostics:** Use backtick interpolation (`` `value=${x}` ``, with optional format specs and filters such as `` `${n:04d}` `` and `` `${name|upper}` ``). Legacy `f"..."` / `f"""..."""` syntax is rejected with `E_DEPRECATED_FSTRING`. All compile errors print structured `error[E_...]` diagnostics with `^~~~` source spans and `help:` hints to `stderr` and report exact UTF-16 ranges in `up lsp`.
 
 ## 2. Class Inheritance (`class Derived : Base`)
 

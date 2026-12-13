@@ -114,6 +114,45 @@ func main() {
 }
 ```
 
+## Explicit Ownership Transfer (`take`)
+
+When a child object needs to outlive its parent or move between two long-lived containers without entering shared-ownership mode, use `take(obj.field)` or `map.take(key)`.
+
+- `take(obj.field)` loads the field value, clears `obj.field` to `nil` without destroying the moved value, and detaches the moved handle (along with its uniquely-owned children and dynamic strings) into the caller's current scope.
+- `map.take(key)` removes `key` from the map and returns its stored value without destroying it, keeping `unique = 1` intact so subsequent moves and deletions reclaim memory immediately.
+
+```up
+class Job {
+    id: int
+    tag: str
+    child: Job?
+    parent: Weak<Job>?
+}
+
+func handoff(parents: Map<str, Job>, queue: Map<str, Job>, i: int) {
+    p = Job(i, `parent_${i}`, nil, nil)
+    c = Job(i + 1, `child_${i}`, nil, nil)
+    c.parent = weak(p)
+    p.child = c
+    parents["old"] = p
+
+    # Move sole ownership of `child` into `queue` before deleting `old`
+    queue["job"] = take(parents["old"].child)
+    assert parents.delete("old")          # frees `p` immediately; `c` stays alive
+    assert !queue["job"].parent.isAlive()
+
+    # Transfer `c` out of `queue` into a new parent
+    next = Job(i + 2, `next_${i}`, nil, nil)
+    moved = queue.take("job")
+    moved.parent = weak(next)
+    next.child = moved
+    parents["new"] = next
+    assert parents.delete("new")          # frees both `next` and `c` with 0 residual handles/strings
+}
+```
+
+Both `up` (self-hosted) and Go compiler backends support `take(obj.field)` and `map.take(key)` with zero residual handles (`memLive()`) and zero residual dynamic strings (`memStrLive()`) before the enclosing scope exits.
+
 ## Runtime Verification via Generational Handles
 
 Every managed heap object is referenced through a 64-bit generational handle. The low 32 bits index a thread-local slot table of 32-byte entries, and the high 32 bits hold a generation counter whose top bit marks liveness. Destroying a slot clears the live bit, increments the generation counter, and returns the slot index to a freelist for reuse.
@@ -183,7 +222,7 @@ Because `up` intentionally omits both GC and reference counting, there are five 
 | Appending to a slice while holding a sub-slice view | Rejected with `E_BORROW_MUT` if the view is read after `push`/`pop` | Finish reading the view before mutating, or copy with `.toList()` |
 | Passing a mutable object to a goroutine (`go fn(obj)`) | Rejected with `E_NOT_SENDABLE` because heap slots are thread-local | Pass scalar/`str` values to `up`, or transfer data over a `Pipe` |
 | Launching a fire-and-forget goroutine | Rejected with `E_FLOW_UNHANDLED` | Settle every `upflow` with `down` or `down_all()` |
-| Keeping a long-lived server loop with shared secondary indices | Storing one object in two long-lived maps pins it until the enclosing scope exits | Use `Weak<T>` for secondary indices/observers and wrap per-request work in `{ ... }` blocks |
+| Keeping a long-lived server loop with shared secondary indices | Storing one object in two long-lived maps pins it until the enclosing scope exits | Use `Weak<T>` for secondary indices/observers, `take(obj.field)` / `map.take(key)` for container-to-container handoffs, and `{ ... }` blocks for per-request work |
 
 ## Compile-Time Ownership, Borrow, and Lifetime Rules
 
@@ -192,7 +231,7 @@ Because `up` intentionally omits both GC and reference counting, there are five 
 | Relationship | Ownership & Reclamation Model | Compile-Time Enforcement |
 |---|---|---|
 | Local temporary objects | Enclosing lexical scope | Scope elision only when proven non-allocating; unified builtin allocation effects |
-| Sole-owned trees | Unique ownership (`unique = 1`) + last-use move | `unique = 1` is preserved only when fresh provenance or safe last-use move is proven statically; literals, `listFill`, constructors, and non-fresh returns mark shared automatically |
+| Sole-owned trees | Unique ownership (`unique = 1`) + last-use move / `take()` | `unique = 1` is preserved when fresh provenance, safe last-use move, or explicit `take(obj.field)` / `map.take(key)` transfer is proven statically; pure scalar statements and read-only helper calls keep local borrows intact |
 | Cyclic graphs (DOM, AST, parent-child) | Detached micro-region | Internal edge updates keep the region alive; external root replacement or deletion destroys the entire micro-region |
 | Parent back-pointers & secondary indices | Primary owner + `Weak<T>` | Read-only `.lock()` keeps `unique = 1`; `.lock()` followed by mutation, deletion, or escape marks shared consistently in both outer and inner scopes |
 | Zero-copy views (`Span<T>`, `StrSpan`) | Lifetime-bound borrow (`{ ptr, i64 }`) | Returning local views, storing views in fields/containers/outer scopes (`E_BORROW_ESCAPE`), or mutating the borrowed owner/alias while a view is live (`E_BORROW_MUT`) are rejected at compile time |
@@ -227,7 +266,9 @@ To enforce read-only access statically, `freeze(expr)` returns a distinct `Froze
 
 - [tests/memory_gate_test.up](../../tests/memory_gate_test.up): 30-case production memory gate covering ownership, aliasing, cycles, `Weak<T>`, `out`/`with`/`try`, compile-time rejections, and runtime traps.
 - [tests/memory_stress_test.up](../../tests/memory_stress_test.up): 300,000-iteration scaling stress and adversarial non-leak safety suite verifying constant `memLive()`, `memStrLive()`, `memScopeSlots()`, `memScopeRegions()`, and `mapCap()`.
+- [tests/long_running_retention_test.up](../../tests/long_running_retention_test.up): long-running server retention suite covering fixed-size order books, semantic equivalence across helper refactors, explicit `take()` handoffs, compiler error recovery, and LSP `didClose` cleanup.
 - [tests/compile_safety_test.up](../../tests/compile_safety_test.up): dedicated compile-time negative test suite for `E_BORROW_ESCAPE`, `E_BORROW_MUT`, `E_NOT_SENDABLE`, `E_FLOW_UNHANDLED`, `E_FLOW_CONSUMED`, `E_USE_AFTER_DROP`, `E_DOUBLE_DROP`, `E_FROZEN_MUT`, and `E_WITH_NO_CLOSE`.
+- [tests/diagnostics_and_spec_test.up](../../tests/diagnostics_and_spec_test.up): unified CLI/LSP diagnostic span, Unicode/UTF-16 range, Levenshtein `help:` suggestion, and specification parity suite.
 - [tests/check_leaks.sh](../../tests/check_leaks.sh): LD-wrap (`malloc`/`calloc`/`realloc`/`free`) byte-level allocation verifier enforcing `0` leaked bytes at process exit.
 
 - [examples/memory/block_lifetime.up](../../examples/memory/block_lifetime.up)

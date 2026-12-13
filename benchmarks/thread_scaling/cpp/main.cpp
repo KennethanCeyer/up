@@ -4,8 +4,12 @@
 #include <thread>
 #include <vector>
 static int64_t taskWork(int64_t id) {
+    int64_t x = (id * 2654435761LL + 1013904223LL) & 2147483647LL;
     int64_t acc = 0;
-    for (int64_t j = 0; j < 200; j++) acc += ((id * 31 + j) ^ (j * 7)) & 1023;
+    for (int64_t j = 0; j < 2000; j++) {
+        x = ((x * 1103515245LL + 12345LL) ^ (x >> 13)) & 2147483647LL;
+        acc += x & 1023LL;
+    }
     return acc;
 }
 int main(int argc, char** argv) {

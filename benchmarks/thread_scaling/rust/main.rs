@@ -1,8 +1,12 @@
 use std::env;
 use std::thread;
 fn task_work(id: i64) -> i64 {
+    let mut x: i64 = (id * 2654435761 + 1013904223) & 2147483647;
     let mut acc: i64 = 0;
-    for j in 0..200i64 { acc += ((id * 31 + j) ^ (j * 7)) & 1023; }
+    for _ in 0..2000i64 {
+        x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647;
+        acc += x & 1023;
+    }
     acc
 }
 fn main() {

@@ -42,11 +42,25 @@ testkit = "github.com/acme/testkit"
 
 Resolved commit hashes are recorded in `up.lock`, and cached packages live under `$UP_PKG_DIR` (default `~/.up/pkg`).
 
-## Language Server (`up lsp`) and VS Code
+## Language Server (`up lsp`) and Diagnostics
+
+Both CLI commands (`up check`, `up build`, `up run`, `up test`) and `up lsp` share a unified byte-span diagnostic engine across the Go and self-hosted compilers.
+
+CLI diagnostics are written to `stderr` with structured error codes, Unicode-aware `file:line:col` locations, `^~~~` source token underlines, and actionable `help:` suggestions (including Levenshtein closest-name hints for typos and backtick migration hints for removed `f"..."` syntax):
+
+```text
+error[E_UNDEFINED_NAME]: undefined variable totla
+  --> main.up:3:11
+    |
+  3 |     print(totla)
+    |           ^~~~~
+  help: did you mean `total`?
+```
 
 `up lsp` starts a stdio Language Server Protocol server providing:
 
-- Real-time diagnostics for lexer, parser, and type errors
+- Real-time diagnostics with exact UTF-16 token ranges (handling multibyte Unicode and surrogate pairs) and per-file URI attribution for errors in imported modules
+- Clean document lifecycle management (`textDocument/didClose` removes closed documents from the server cache immediately)
 - Hover signatures for variables, functions, classes, methods, and standard library modules
 - Dot-completion and keyword/builtin completion
 - Inlay type hints for inferred variables

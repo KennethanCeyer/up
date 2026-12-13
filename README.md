@@ -31,7 +31,8 @@ Each link below opens the corresponding concept guide and runnable examples:
 
 [Memory Reclamation & Cycles](./docs/concepts/memory_model.md#container-overwrites-evictions-and-strong-cycles)
 [`Weak<T>`](./docs/concepts/memory_model.md#non-owning-generational-weakt)
-[`readN` Zero-Copy Views](./docs/concepts/memory_model.md#zero-copy-views-with-readn)
+[`readN` Zero-Copy Views](./docs/concepts/memory_model.md#zero-copy-borrowing-spant-and-strspan)
+[Explicit Transfer (`take`)](./docs/concepts/memory_model.md#explicit-ownership-transfer-take)
 [`out` / `with` Cleanup](./docs/concepts/memory_model.md#guaranteed-cleanup-out-with-and-immutability-frozent)
 [`Frozen<T>`](./docs/concepts/memory_model.md#guaranteed-cleanup-out-with-and-immutability-frozent)
 [`up` / `down` / `upflow<T>`](./docs/concepts/concurrency.md#parallel-execution-with-up-and-down)
@@ -116,7 +117,7 @@ Toolchains compared: **up** (self-hosted `src_up/` LLVM 18 `-O3` / `-O2`), **C**
 
 - **Execution Time and Peak Memory:** Scaled Benchmarks Game (`nbody` N=5M, `spectral norm` N=2000, `fannkuch` N=10, `binary trees` D=16).
 - **Multi-Module Compile Time:** Cold builds of 10, 25, and 50 interconnected modules using classes/structs, maps, lists, strings, and cross-module calls.
-- **Lightweight Thread Scaling:** Spawning and joining 1,000, 2,000, 4,000, 8,000, and 16,000 concurrent tasks (`up` M:N `upflow`, `Go` goroutines, `C#` `Task.Run`, `Kotlin` JDK 21 virtual threads, `Rust` `std::thread`, `C++` `std::thread`, `Python` `threading.Thread`).
+- **Lightweight Thread Scaling:** Spawning and joining 1,000, 2,000, 4,000, 8,000, and 16,000 concurrent tasks, each running a 2,000-iteration data-dependent LCG+xorshift loop (`up` M:N `upflow`, `Go` goroutines, `C#` `Task.Run`, `Kotlin` JDK 21 virtual threads, `Rust` `std::thread`, `C++` `std::thread`, `Python` `threading.Thread`).
 
 ![Execution Time](./docs/assets/bench_time_dark.svg#gh-dark-mode-only)
 ![Execution Time](./docs/assets/bench_time_light.svg#gh-light-mode-only)

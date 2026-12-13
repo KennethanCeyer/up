@@ -23,7 +23,7 @@ benchmarks/
    - `mandelbrot_mt`: `4000x4000`, `maxIter=50`, 4 equal horizontal bands combined with XOR checksum.
    - `nbody`: 5-body symplectic integrator, `5,000,000` steps, `dt=0.01`, matching 9-decimal start and end energy (`-0.169075164`, `-0.169096567`).
    - `spectral_norm`: `N=2000`, 10 power iterations of `evalA` / `evalAu` / `evalAtu`, matching `1.274224153`.
-   - `thread_scaling`: `N ∈ {1000, 2000, 4000, 8000, 16000}` concurrent tasks, each executing the same 200-iteration integer bit-mix loop `((id * 31 + j) ^ (j * 7)) & 1023`, summed after joining all tasks.
+   - `thread_scaling`: `N ∈ {1000, 2000, 4000, 8000, 16000}` concurrent tasks, each executing a 2,000-iteration data-dependent LCG+xorshift loop (`x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647`, `acc += x & 1023`, overflow-free across signed 64-bit integers and non-vectorizable), summed after joining all tasks.
 2. **Standard library only:** No third-party packages, crates, or external runtimes. In `thread_scaling`, languages with built-in M:N schedulers use their standard concurrency primitive (`up` `upflow`, Go goroutines, C# `Task.Run`, Kotlin JDK 21 virtual threads), while languages without a stdlib M:N runtime use standard OS threads (`C++` `std::thread`, `Rust` `std::thread`, `Python` `threading.Thread`).
 3. **Byte-for-byte output verification:** `run.py` asserts that every language produces the exact same stdout on every benchmark before recording timings or RSS.
 4. **Standard release flags:**
@@ -45,3 +45,46 @@ UP_BIN=/path/to/up python3 benchmarks/run.py
 # Run a single suite or subset of languages
 UP_BIN=/path/to/up python3 benchmarks/run.py --only binary_trees,thread_scaling --langs up,c,rust,go
 ```
+
+## Latest Measured Results
+
+Measured on **AMD Ryzen 9 3900X (12C/24T), 31 GiB RAM, Linux 5.15 WSL2** with the self-hosted `src_up/` compiler (`-O3` for runtime benchmarks, `-O2` for multi-module compile time). All outputs were verified byte-for-byte identical across all languages.
+
+### Benchmarks Game (Median Time / Peak RSS)
+
+| Language | `nbody` (5M) | `spectral_norm` (2000) | `fannkuch_redux` (10) | `binary_trees` (D=16) | `mandelbrot_mt` (4000×4000) |
+|---|---:|---:|---:|---:|---:|
+| **up** (`src_up` `-O3`) | **462.2 ms** / 1.8 MB | **199.8 ms** / 1.9 MB | **167.6 ms** / 1.5 MB | **192.7 ms** / 10.5 MB | **361.7 ms** / 1.9 MB |
+| **C** (`gcc -O3`) | 492.6 ms / 2.0 MB | 205.0 ms / 1.9 MB | 228.8 ms / 1.5 MB | 215.5 ms / 9.5 MB | 361.4 ms / 1.7 MB |
+| **C++** (`g++ -O3`) | 488.2 ms / 1.8 MB | 203.1 ms / 1.9 MB | 225.6 ms / 1.5 MB | 203.0 ms / 9.5 MB | 353.3 ms / 3.9 MB |
+| **Rust** (`rustc -O`) | 263.4 ms / 2.0 MB | 199.2 ms / 2.1 MB | 155.2 ms / 1.9 MB | 304.1 ms / 10.1 MB | 363.7 ms / 2.3 MB |
+| **Go** (`go build`) | 422.9 ms / 3.6 MB | 199.0 ms / 3.6 MB | 192.1 ms / 3.6 MB | 788.0 ms / 18.5 MB | 357.1 ms / 3.6 MB |
+| **C#** (`.NET 8 Release`) | 674.4 ms / 27.2 MB | 328.3 ms / 27.1 MB | 280.5 ms / 29.1 MB | 399.8 ms / 51.8 MB | 468.3 ms / 27.6 MB |
+| **Kotlin** (JDK 21) | 556.0 ms / 50.8 MB | 407.7 ms / 50.1 MB | 286.0 ms / 46.8 MB | 194.0 ms / 299.5 MB | 464.2 ms / 46.3 MB |
+| **Python** (3.13.5) | 25.99 s / 9.5 MB | 28.42 s / 9.6 MB | 5.67 s / 9.3 MB | 1.98 s / 17.0 MB | 43.64 s / 9.8 MB |
+
+### Lightweight Thread Scaling (`1K` → `16K` Tasks, 2,000-step Data-Dependent Work/Task)
+
+Sequential baseline for 16,000 tasks in `up` is `55.3 ms`; parallel `upflow` completes in `9.9 ms` (`5.6×` multi-core speedup including spawn/join).
+
+| Language | 1K Tasks | 4K Tasks | 16K Tasks | 16K Peak RSS |
+|---|---:|---:|---:|---:|
+| **up** (`upflow`) | 4.2 ms | 5.2 ms | **9.9 ms** | **5.5 MB** |
+| **Go** (goroutines) | 4.0 ms | 7.2 ms | 13.5 ms | 10.6 MB |
+| **C#** (`Task.Run`) | 112.0 ms | 123.3 ms | 160.8 ms | 36.7 MB |
+| **Kotlin** (JDK 21 VT) | 132.3 ms | 152.8 ms | 198.3 ms | 81.7 MB |
+| **Rust** (`std::thread`) | 72.7 ms | 287.2 ms | 1,131.7 ms | 135.0 MB |
+| **C++** (`std::thread`) | 66.3 ms | 269.5 ms | 1,141.8 ms | 134.8 MB |
+| **Python** (`threading`) | 663.7 ms | 2,232.3 ms | 9,172.3 ms | 178.6 MB |
+
+### Multi-Module Cold User Compile Time (Median)
+
+| Language | 10 Modules | 25 Modules | 50 Modules |
+|---|---:|---:|---:|
+| **up** (`src_up -O2 --no-cache`) | 701.0 ms | 1,323.9 ms | 1,396.3 ms |
+| **Rust** (`rustc -O`) | 511.7 ms | 570.4 ms | 556.8 ms |
+| **Go** (`go build`, stdlib cached) | 331.0 ms | 570.1 ms | 747.0 ms |
+| **C** (`gcc -O2`) | 325.8 ms | 898.7 ms | 1,342.6 ms |
+| **C#** (`dotnet build -c Release`) | 2,053.0 ms | 2,094.5 ms | 1,407.5 ms |
+| **Kotlin** (`kotlinc`) | 9,947.9 ms | 12,574.0 ms | 12,469.3 ms |
+| **C++** (`g++ -O2`) | 4,595.9 ms | 11,035.6 ms | 18,319.2 ms |

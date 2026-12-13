@@ -1,8 +1,10 @@
 import sys, threading
 def task_work(idx, out):
+    x = (idx * 2654435761 + 1013904223) & 2147483647
     acc = 0
-    for j in range(200):
-        acc += ((idx * 31 + j) ^ (j * 7)) & 1023
+    for _ in range(2000):
+        x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647
+        acc += x & 1023
     out[idx] = acc
 
 n = int(sys.argv[1])

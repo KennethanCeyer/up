@@ -2,8 +2,12 @@ using System;
 using System.Threading.Tasks;
 class Program {
     static long TaskWork(long id) {
+        long x = (id * 2654435761L + 1013904223L) & 2147483647L;
         long acc = 0;
-        for (long j = 0; j < 200; j++) acc += ((id * 31 + j) ^ (j * 7)) & 1023;
+        for (long j = 0; j < 2000; j++) {
+            x = ((x * 1103515245L + 12345L) ^ (x >> 13)) & 2147483647L;
+            acc += x & 1023L;
+        }
         return acc;
     }
     static void Main(string[] args) {
