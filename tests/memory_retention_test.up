@@ -93,3 +93,71 @@ test "retention: escaped dynamic strings from micro-region survive Map deletion 
     assert kept1 == "keep_42"
     assert kept2 == "extract_99"
 }
+
+test "retention: 300k local string borrow, outer string overwrite (var/field/list), and list<str> push/pop leave 0 strings" {
+    # 1. Local read-only borrow `label = cache["hot"].tag` must not promote out of micro-region
+    cache = Map<str, RetNode>()
+    bObj1 = memLive()
+    bStr1 = memStrLive()
+    for i in range(300000) {
+        n = RetNode(i, "hot_" + str(i))
+        cache["hot"] = n
+        label = cache["hot"].tag
+        assert len(label) >= 5
+    }
+    assert cache.delete("hot")
+    assert memLive() - bObj1 == 0
+    assert memStrLive() - bStr1 == 0
+
+    # 2. Outer str variable, object str field, and list<str> slot overwritten 300k times
+    outerS = ""
+    holder = RetNode(0, "")
+    strSlot = [""]
+    bStr2 = memStrLive()
+    for i in range(300000) {
+        outerS = "v_" + str(i)
+        holder.tag = "f_" + str(i)
+        strSlot[0] = "e_" + str(i)
+    }
+    outerS = ""
+    holder.tag = ""
+    strSlot[0] = ""
+    assert memStrLive() - bStr2 == 0
+
+    # 3. Outer list<str> push + pop 300k times
+    qStr = list<str>()
+    bStr3 = memStrLive()
+    for i in range(300000) {
+        qStr.push("q_" + str(i))
+        popped = qStr.pop()
+        assert len(popped) >= 3
+    }
+    assert len(qStr) == 0
+    assert memStrLive() - bStr3 == 0
+}
+
+func fanoutChild(x: int) -> int {
+    return x * 2 + 1
+}
+
+func fanoutParent(i: int) -> int {
+    c0 = up fanoutChild(i * 3)
+    c1 = up fanoutChild(i * 3 + 1)
+    c2 = up fanoutChild(i * 3 + 2)
+    return (down c0) + (down c1) + (down c2)
+}
+
+test "concurrency: 256 simultaneous parents x 3 children (768 nested upflows) completes deadlock-free with zero leak" {
+    base = memLive()
+    flows = list<upflow<int>>()
+    for i in range(256) {
+        flows.push(up fanoutParent(i))
+    }
+    total = 0
+    for i in range(256) {
+        total += down flows[i]
+    }
+    # Expected sum_{k=0}^{767} (2k + 1) = 768^2 = 589824
+    assert total == 589824
+    assert memLive() - base == 1
+}
