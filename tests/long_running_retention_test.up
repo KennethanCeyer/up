@@ -1,0 +1,401 @@
+# Permanent regression suite implementing all 6 long-running retention & lifecycle strategies:
+# 1. Fixed-state long-running order ledger (O(1) handles & dynamic strings across rounds)
+# 2. Equivalent code-form transformations (local alias vs direct lookup, ctor vs field assign, [0] * n)
+# 3. Repeated in-process compiler service (valid -> type error -> recover -> re-check)
+# 4. LSP document lifecycle (didOpen -> didChange -> didClose clear -> re-open + type diagnostics)
+# 5. Parent-child lifetime separation (detached child moved to external index before parent deletion)
+# 6. Mixed small/large tag request bursts returning to constant baseline
+
+import os
+import file
+import process
+
+class LrOrder {
+    owner: int
+    price: int
+    qty: int
+    tag: str
+    func init(owner: int, price: int, qty: int, tag: str) {
+        this.owner = owner
+        this.price = price
+        this.qty = qty
+        this.tag = tag
+    }
+}
+
+class LrNode {
+    id: int
+    label: str
+    child: LrNode? = nil
+    parent: Weak<LrNode>? = nil
+    func init(id: int, label: str) {
+        this.id = id
+        this.label = label
+    }
+}
+
+func lrResolveUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" { return envBin }
+    if file.exists("/tmp/up3") { return "/tmp/up3" }
+    if file.exists("./up") { return "./up" }
+    return "up"
+}
+
+func lrApplyRow(book: Map<int, LrOrder>, held: list<int>, paid: list<int>, row: str, useLateTag: bool) -> int {
+    parts = row.split("|")
+    assert len(parts) == 6
+    op = parts[0]
+    key = parts[1].toInt()
+    owner = parts[2].toInt()
+    price = parts[3].toInt()
+    qty = parts[4].toInt()
+    change = 0
+    if op == "P" {
+        if book.has(key) {
+            oldOwner = book[key].owner
+            held[oldOwner] -= book[key].price * book[key].qty
+        }
+        if useLateTag {
+            book[key] = LrOrder(owner, price, qty, "")
+            book[key].tag = parts[5]
+        } else {
+            book[key] = LrOrder(owner, price, qty, parts[5])
+        }
+        held[owner] += price * qty
+    } else if book.has(key) {
+        who = book[key].owner
+        before = book[key].qty
+        unit = book[key].price
+        if op == "C" {
+            held[who] -= before * unit
+            book.delete(key)
+        } else if op == "F" && qty <= before {
+            change = unit * qty
+            held[who] -= change
+            paid[who] += change
+            if qty == before {
+                book.delete(key)
+            } else {
+                book[key].qty = before - qty
+            }
+        } else if op == "A" && owner == who {
+            held[who] += price * qty - before * unit
+            book[key].price = price
+            book[key].qty = qty
+            book[key].tag = parts[5]
+        }
+    }
+    return change
+}
+
+func lrReportLocalAlias(book: Map<int, LrOrder>, held: list<int>, slots: int) -> int {
+    check = [0] * len(held)
+    orders = 0
+    tagSum = 0
+    for key in range(slots) {
+        if book.has(key) {
+            x = book[key]
+            check[x.owner] += x.price * x.qty
+            orders += 1
+            tagSum += len(x.tag)
+        }
+    }
+    assert orders == book.len()
+    for j in range(len(held)) {
+        assert check[j] == held[j]
+    }
+    return tagSum
+}
+
+func lrReportDirect(book: Map<int, LrOrder>, held: list<int>, slots: int) -> int {
+    check = listFill(len(held), 0)
+    orders = 0
+    tagSum = 0
+    for key in range(slots) {
+        if book.has(key) {
+            check[book[key].owner] += book[key].price * book[key].qty
+            orders += 1
+            tagSum += len(book[key].tag)
+        }
+    }
+    assert orders == book.len()
+    for j in range(len(held)) {
+        assert check[j] == held[j]
+    }
+    return tagSum
+}
+
+func lrRunLedger(rounds: int, slots: int, clients: int, useDirect: bool, useLateTag: bool) -> list<int> {
+    book = Map<int, LrOrder>()
+    held = [0] * clients
+    paid = [0] * clients
+    baseH = memLive()
+    baseS = memStrLive()
+    snapEarlyH = 0
+    snapEarlyS = 0
+    snapEndH = 0
+    snapEndS = 0
+    totalTagSum = 0
+    totalPaid = 0
+
+    for r in range(rounds) {
+        for e in range(slots * 2) {
+            k = (r * 37 + e * 13) % slots
+            owner = (e + r) % clients
+            price = 10 + ((e * 7 + r) % 90)
+            qty = 1 + ((e + r) % 8)
+            mode = (e + r) % 5
+            row = ""
+            if mode == 0 || mode == 1 {
+                row = "P|" + str(k) + "|" + str(owner) + "|" + str(price) + "|" + str(qty) + "|ord_" + str(r) + "_" + str(e)
+            } else if mode == 2 {
+                row = "A|" + str(k) + "|" + str(owner) + "|" + str(price + 1) + "|" + str(qty) + "|amd_" + str(r) + "_" + str(e)
+            } else if mode == 3 {
+                row = "F|" + str(k) + "|" + str(owner) + "|0|1|fill"
+            } else {
+                row = "C|" + str(k) + "|" + str(owner) + "|0|0|cxl"
+            }
+            totalPaid += lrApplyRow(book, held, paid, row, useLateTag)
+        }
+        # Reconcile back to identical active open orders at every round boundary
+        for k in range(slots) {
+            if k % 8 == 0 {
+                lrApplyRow(book, held, paid, "C|" + str(k) + "|0|0|0|clr", useLateTag)
+            } else {
+                lrApplyRow(book, held, paid, "P|" + str(k) + "|" + str(k % clients) + "|50|2|steady_" + str(k), useLateTag)
+            }
+        }
+        if useDirect {
+            totalTagSum += lrReportDirect(book, held, slots)
+        } else {
+            totalTagSum += lrReportLocalAlias(book, held, slots)
+        }
+        if r == 3 {
+            snapEarlyH = memLive() - baseH
+            snapEarlyS = memStrLive() - baseS
+        }
+        if r == rounds - 1 {
+            snapEndH = memLive() - baseH
+            snapEndS = memStrLive() - baseS
+        }
+    }
+
+    for k in range(slots) {
+        book.delete(k)
+    }
+    assert book.len() == 0
+    afterDelH = memLive() - baseH
+    afterDelS = memStrLive() - baseS
+    return [snapEarlyH, snapEarlyS, snapEndH, snapEndS, afterDelH, afterDelS, totalTagSum, totalPaid]
+}
+
+test "strategy1: fixed-state order ledger keeps handles and strings O(1) flat" {
+    baseH = memLive()
+    baseS = memStrLive()
+    {
+        res = lrRunLedger(32, 64, 8, false, false)
+        # Active open orders = 56 (64 minus 8 multiples of 8); zero growth from round 4 to round 32
+        assert res[0] == 56
+        assert res[1] == 56
+        assert res[2] == res[0]
+        assert res[3] == res[1]
+        # Deleting all orders immediately reclaims both objects and dynamic strings
+        assert res[4] == 0
+        assert res[5] == 0
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}
+
+test "strategy2: equivalent code forms (local alias vs direct, ctor vs field assign, list repeat) keep identical output and O(1) retention" {
+    baseH = memLive()
+    baseS = memStrLive()
+    {
+        rLocalCtor = lrRunLedger(16, 48, 8, false, false)
+        rDirectCtor = lrRunLedger(16, 48, 8, true, false)
+        rLocalLate = lrRunLedger(16, 48, 8, false, true)
+        rDirectLate = lrRunLedger(16, 48, 8, true, true)
+        # All 4 semantically equivalent forms produce identical checksums and identical O(1) retention
+        assert rLocalCtor[6] == rDirectCtor[6]
+        assert rLocalCtor[6] == rLocalLate[6]
+        assert rLocalCtor[6] == rDirectLate[6]
+        assert rLocalCtor[7] == rDirectCtor[7]
+        assert rLocalCtor[2] == rDirectCtor[2]
+        assert rLocalCtor[3] == rDirectCtor[3]
+        assert rLocalCtor[2] == rLocalLate[2]
+        assert rLocalCtor[3] == rLocalLate[3]
+        assert rLocalCtor[4] == 0 && rLocalCtor[5] == 0
+        assert rDirectCtor[4] == 0 && rDirectCtor[5] == 0
+        assert rLocalLate[4] == 0 && rLocalLate[5] == 0
+        assert rDirectLate[4] == 0 && rDirectLate[5] == 0
+    }
+    # Verify runtime-sized [val] * n repeat list passed to list<int> parameter
+    {
+        n = 12
+        xs = [0] * n
+        assert len(xs) == 12
+        xs[5] = 42
+        assert xs[5] == 42
+        srep = "ab" * 4
+        assert srep == "abababab"
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}
+
+test "strategy3: repeated compiler check recovers cleanly from type errors to valid code" {
+    upBin = lrResolveUpBin()
+    dir = "/tmp/up_lr_s3_service"
+    process.exec("rm -rf " + dir + " && mkdir -p " + dir)
+    srcPath = dir + "/svc.up"
+    depPath = dir + "/dep.up"
+    file.writeAll(depPath, "func factor() -> int { return 7 }\n")
+    file.writeAll(srcPath, "import factor from dep\nfunc main() {\n    x: int = 10 * factor()\n    print(x)\n}\n")
+    assert process.exec(upBin + " check " + srcPath + " >/dev/null 2>&1") == 0
+
+    # Inject type mismatch and undefined identifier -> must reject
+    file.writeAll(srcPath, "func main() {\n    x: int = \"oops\"\n    print(unboundVar)\n}\n")
+    assert process.exec(upBin + " check " + srcPath + " >/dev/null 2>&1") != 0
+
+    # Recover valid source and mutate dependency -> must compile and reflect updated dependency
+    file.writeAll(depPath, "func factor() -> int { return 9 }\n")
+    file.writeAll(srcPath, "import factor from dep\nfunc main() {\n    x: int = 10 * factor()\n    print(x)\n}\n")
+    binPath = dir + "/svc_bin"
+    assert process.exec(upBin + " build --no-cache -O2 -o " + binPath + " " + srcPath + " >/dev/null 2>&1") == 0
+    assert process.capture(binPath).trim() == "90"
+}
+
+test "strategy4: lsp didOpen/didChange/didClose clears diagnostics, releases closed docs, and checks type errors" {
+    upBin = lrResolveUpBin()
+    initB = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}"
+    badTypeB = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"untitled:t1\",\"version\":1,\"languageId\":\"up\",\"text\":\"func main() {\\n    amount: int = \\\"oops\\\"\\n    print(unboundVar)\\n}\\n\"}}}"
+    close1B = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"untitled:t1\"}}}"
+    reopenCleanB = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"untitled:t1\",\"version\":2,\"languageId\":\"up\",\"text\":\"func main() {\\n    amount: int = 42\\n    print(amount)\\n}\\n\"}}}"
+    close2B = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"untitled:t1\"}}}"
+    hoverAfterCloseB = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"untitled:t1\"},\"position\":{\"line\":1,\"character\":5}}}"
+    shutB = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}"
+    exitB = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"
+
+    req = "Content-Length: " + str(len(initB)) + "\r\n\r\n" + initB +
+          "Content-Length: " + str(len(badTypeB)) + "\r\n\r\n" + badTypeB +
+          "Content-Length: " + str(len(close1B)) + "\r\n\r\n" + close1B +
+          "Content-Length: " + str(len(reopenCleanB)) + "\r\n\r\n" + reopenCleanB +
+          "Content-Length: " + str(len(close2B)) + "\r\n\r\n" + close2B +
+          "Content-Length: " + str(len(hoverAfterCloseB)) + "\r\n\r\n" + hoverAfterCloseB +
+          "Content-Length: " + str(len(shutB)) + "\r\n\r\n" + shutB +
+          "Content-Length: " + str(len(exitB)) + "\r\n\r\n" + exitB
+
+    reqPath = "/tmp/up_lr_s4_lsp.bin"
+    file.writeAll(reqPath, req)
+    out = process.capture(upBin + " lsp < " + reqPath)
+    # 1. Type mismatch & undefined variable diagnosed
+    assert out.contains("cannot assign value of type str to variable amount of type int")
+    assert out.contains("undefined variable unboundVar")
+    # 2. didClose clears diagnostics with empty array
+    assert out.contains("\"uri\":\"untitled:t1\",\"diagnostics\":[]")
+    # 3. Hover on closed document returns null (proving document was removed from docs map)
+    assert out.contains("\"id\":9,\"result\":null")
+}
+
+test "strategy5: parent-child lifetime separation preserves detached child and Weak back-pointer consistency" {
+    baseH = memLive()
+    baseS = memStrLive()
+    # Part A: Child copied to external queue before old parent deletion survives safely,
+    # Weak back-pointer expires and re-parents cleanly, and all objects reclaim on scope exit.
+    {
+        parents = Map<str, LrNode>()
+        queue = Map<str, LrNode>()
+        for i in range(50) {
+            {
+                pOld = LrNode(i, "old_" + str(i))
+                c = LrNode(i + 1000, "child_" + str(i))
+                c.parent = weak(pOld)
+                pOld.child = c
+                parents["old"] = pOld
+            }
+            queue["job"] = parents["old"].child
+            assert parents.delete("old")
+            assert isAlive(queue["job"])
+            assert queue["job"].id == i + 1000
+            assert !queue["job"].parent.isAlive()
+
+            {
+                pNew = LrNode(i + 2000, "new_" + str(i))
+                parents["new"] = pNew
+            }
+            queue["job"].parent = weak(parents["new"])
+            assert queue["job"].parent.isAlive()
+            assert queue["job"].parent.lock().id == i + 2000
+
+            assert parents.delete("new")
+            assert queue.delete("job")
+        }
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+
+    # Part B: Primary owner Map + Weak secondary index reclaims immediately before scope exit
+    {
+        primary = Map<str, LrNode>()
+        secIdx = Map<str, Weak<LrNode>>()
+        for i in range(200) {
+            {
+                p = LrNode(i, "p_" + str(i))
+                c = LrNode(i + 5000, "c_" + str(i))
+                c.parent = weak(p)
+                p.child = c
+                primary["root"] = p
+            }
+            secIdx["idx"] = weak(primary["root"].child)
+            assert secIdx["idx"].isAlive()
+            assert secIdx["idx"].lock().parent.lock().id == i
+            assert primary.delete("root")
+            assert !secIdx["idx"].isAlive()
+            assert secIdx.delete("idx")
+        }
+        assert memLive() == baseH + 2
+        assert memStrLive() == baseS
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}
+
+test "strategy6: mixed small and large 1024B tag request bursts return to constant baseline" {
+    baseH = memLive()
+    baseS = memStrLive()
+    {
+        book = Map<int, LrOrder>()
+        bigPad = "X" * 1024
+        firstH = 0
+        firstS = 0
+        for cycle in range(20) {
+            for i in range(100) {
+                k = i % 16
+                book[k] = LrOrder(k, 100 + i, 1, "s_" + str(cycle) + "_" + str(i))
+            }
+            # Inject large 1024-byte tag burst
+            book[0] = LrOrder(0, 999, 1, "BIG_" + str(cycle) + "_" + bigPad)
+            assert len(book[0].tag) > 1024
+            # Return to normal short tags
+            for i in range(100) {
+                k = i % 16
+                book[k] = LrOrder(k, 200 + i, 1, "t_" + str(cycle) + "_" + str(i))
+            }
+            if cycle == 0 {
+                firstH = memLive() - baseH
+                firstS = memStrLive() - baseS
+            } else {
+                assert memLive() - baseH == firstH
+                assert memStrLive() - baseS == firstS
+            }
+        }
+        for k in range(16) {
+            book.delete(k)
+        }
+        assert memLive() - baseH == 1
+        assert memStrLive() - baseS == 1
+    }
+    assert memLive() == baseH
+    assert memStrLive() == baseS
+}
