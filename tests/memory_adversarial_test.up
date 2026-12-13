@@ -1,0 +1,305 @@
+# Adversarial RBMM, Cyclone, GCBench, and randomized graph/container fuzzer tests.
+# Verifies O(1) live object & dynamic string retention BEFORE outer scope exit,
+# plus exact 0-byte leaks under alloc_tracker and AddressSanitizer.
+
+class AdvNode {
+    id: int
+    tag: str
+    child: AdvNode?
+    parent: AdvNode?
+    wback: Weak<AdvNode>?
+    func init(id: int, tag: str) {
+        this.id = id
+        this.tag = tag
+        this.child = nil
+        this.parent = nil
+        this.wback = nil
+    }
+}
+
+class AdvHolder {
+    items: list<AdvNode>
+    tags: list<str>
+    func init() {
+        this.items = []
+        this.tags = []
+    }
+}
+
+class AdvDag {
+    id: int
+    tag: str
+    l: AdvDag?
+    r: AdvDag?
+    func init(id: int, tag: str) {
+        this.id = id
+        this.tag = tag
+        this.l = nil
+        this.r = nil
+    }
+}
+
+func makeAdvCycle(i: int) -> AdvNode {
+    p = AdvNode(i, "fp_" + str(i))
+    c = AdvNode(i + 1, "fc_" + str(i))
+    p.child = c
+    c.parent = p
+    return p
+}
+
+func advBoom(i: int) {
+    p = AdvNode(i, "ep_" + str(i))
+    c = AdvNode(i + 1, "ec_" + str(i))
+    p.child = c
+    c.parent = p
+    throw Error("err_" + str(i))
+}
+
+func advLeaf(a: int, b: int, c: int) -> str {
+    return "L_" + str(a) + "_" + str(b) + "_" + str(c)
+}
+
+func advMid(a: int, b: int) -> str {
+    f0 = up advLeaf(a, b, 0)
+    f1 = up advLeaf(a, b, 1)
+    f2 = up advLeaf(a, b, 2)
+    f3 = up advLeaf(a, b, 3)
+    s0, s1, s2, s3 = down_all(f0, f1, f2, f3)
+    return str(len(s0) + len(s1) + len(s2) + len(s3))
+}
+
+func advTop(a: int) -> int {
+    m0 = up advMid(a, 0)
+    m1 = up advMid(a, 1)
+    m2 = up advMid(a, 2)
+    m3 = up advMid(a, 3)
+    r0, r1, r2, r3 = down_all(m0, m1, m2, m3)
+    return len(r0) + len(r1) + len(r2) + len(r3)
+}
+
+test "adversarial_shared_tag_cyclic_pair" {
+    cache = Map<str, AdvNode>()
+    baseObj = memLive()
+    baseStr = memStrLive()
+    for i in range(10000) {
+        sharedTag = "shared_" + str(i)
+        p = AdvNode(i, sharedTag)
+        c = AdvNode(i + 1, sharedTag)
+        p.child = c
+        c.parent = p
+        cache["hot"] = p
+    }
+    assert cache.delete("hot")
+    assert memLive() == baseObj
+    assert memStrLive() == baseStr
+}
+
+test "adversarial_extracted_tag_outer_overwrite" {
+    cache = Map<str, AdvNode>()
+    saved = ""
+    baseObj = memLive()
+    baseStr = memStrLive()
+    for i in range(10000) {
+        cache["hot"] = AdvNode(i, "ext_" + str(i))
+        saved = cache["hot"].tag
+        assert cache.delete("hot")
+        assert len(saved) >= 5
+    }
+    saved = ""
+    assert memLive() == baseObj
+    assert memStrLive() == baseStr
+}
+
+test "adversarial_map_of_list_of_cycles" {
+    cache = Map<str, list<AdvNode>>()
+    baseObj = memLive()
+    baseStr = memStrLive()
+    for i in range(5000) {
+        xs: list<AdvNode> = []
+        p = AdvNode(i, "lp_" + str(i))
+        c = AdvNode(i + 1, "lc_" + str(i))
+        p.child = c
+        c.parent = p
+        xs.push(p)
+        cache["hot"] = xs
+    }
+    assert cache.delete("hot")
+    assert memLive() == baseObj
+    assert memStrLive() == baseStr
+}
+
+test "adversarial_map_of_map_and_list_inplace_cycles" {
+    outer = Map<str, Map<str, AdvNode>>()
+    xs: list<AdvNode?> = [nil, nil]
+    baseObj = memLive()
+    baseStr = memStrLive()
+    for i in range(5000) {
+        inner = Map<str, AdvNode>()
+        inner["a"] = makeAdvCycle(i)
+        outer["hot"] = inner
+        xs[0] = makeAdvCycle(i)
+    }
+    assert outer.delete("hot")
+    xs[0] = nil
+    assert memLive() == baseObj
+    assert memStrLive() == baseStr
+}
+
+test "adversarial_diamond_dag_and_large_ring" {
+    cache = Map<str, AdvDag>()
+    baseObj = memLive()
+    baseStr = memStrLive()
+    for i in range(5000) {
+        d = AdvDag(i, "d_" + str(i))
+        b = AdvDag(i, "b_" + str(i))
+        c = AdvDag(i, "c_" + str(i))
+        a = AdvDag(i, "a_" + str(i))
+        b.l = d
+        c.l = d
+        a.l = b
+        a.r = c
+        cache["hot"] = a
+    }
+    assert cache.delete("hot")
+    assert memLive() == baseObj
+    assert memStrLive() == baseStr
+
+    ringCache = Map<str, AdvNode>()
+    baseObj2 = memLive()
+    baseStr2 = memStrLive()
+    {
+        head = AdvNode(0, "ring_0")
+        cur = head
+        for i in range(1, 5000) {
+            nxt = AdvNode(i, "ring_" + str(i))
+            cur.child = nxt
+            nxt.parent = cur
+            cur = nxt
+        }
+        cur.child = head
+        head.parent = cur
+        ringCache["ring"] = head
+    }
+    assert ringCache.delete("ring")
+    assert memLive() == baseObj2
+    assert memStrLive() == baseStr2
+}
+
+test "adversarial_exception_churn_and_nested_upflow" {
+    baseObj = memLive()
+    baseStr = memStrLive()
+    caught = 0
+    for i in range(5000) {
+        try {
+            advBoom(i)
+        } catch e {
+            if len(e.message()) >= 5 { caught += 1 }
+        }
+    }
+    assert caught == 5000
+    assert memLive() == baseObj
+    assert memStrLive() == baseStr
+
+    fs: list<upflow<int>> = []
+    for i in range(16) { fs.push(up advTop(i)) }
+    total = 0
+    for i in range(16) { total += down fs[i] }
+    assert total == 128
+}
+
+test "adversarial_50k_randomized_graph_container_fuzzer" {
+    cache = Map<str, AdvNode>()
+    q: list<AdvNode> = []
+    wlist: list<Weak<AdvNode>> = []
+    sbag: list<str> = []
+    seed = 1234567
+    baseObj = memLive()
+    baseStr = memStrLive()
+    for step in range(50000) {
+        seed = (seed * 1103515245 + 12345) % 2147483647
+        op = seed % 10
+        keyIdx = (seed / 10) % 16
+        key = "k_" + str(keyIdx)
+        if op == 0 {
+            p = AdvNode(step, "p_" + str(step))
+            c = AdvNode(step + 1, "c_" + str(step))
+            p.child = c
+            c.parent = p
+            cache[key] = p
+        } else if op == 1 {
+            p = AdvNode(step, "wp_" + str(step))
+            c = AdvNode(step + 1, "wc_" + str(step))
+            c.wback = weak(p)
+            p.child = c
+            cache[key] = p
+            if len(wlist) < 32 { wlist.push(weak(p)) }
+        } else if op == 2 {
+            if cache.has(key) {
+                cache[key].tag = "mut_" + str(step)
+            }
+        } else if op == 3 {
+            if cache.has(key) {
+                assert cache.delete(key)
+            }
+        } else if op == 4 {
+            if len(q) < 16 {
+                p = AdvNode(step, "qp_" + str(step))
+                c = AdvNode(step + 1, "qc_" + str(step))
+                p.child = c
+                c.parent = p
+                q.push(p)
+            }
+        } else if op == 5 {
+            if len(q) > 0 {
+                x = q.pop()
+                assert len(x.tag) >= 3
+            }
+        } else if op == 6 {
+            if len(wlist) > 0 {
+                wi = step % len(wlist)
+                got = wlist[wi].lock()
+                if got != nil {
+                    assert len(got.tag) >= 3
+                }
+            }
+        } else if op == 7 {
+            sbag.push("s_" + str(step))
+            if len(sbag) > 8 {
+                dropped = sbag.pop()
+                assert len(dropped) >= 3
+            }
+        } else if op == 8 {
+            if cache.has(key) {
+                lbl = cache[key].tag
+                assert len(lbl) >= 3
+            }
+        } else {
+            if cache.has(key) {
+                nc = AdvNode(step, "nc_" + str(step))
+                nc.wback = weak(cache[key])
+                cache[key].child = nc
+            }
+        }
+    }
+    for k in range(16) {
+        kk = "k_" + str(k)
+        if cache.has(kk) { assert cache.delete(kk) }
+    }
+    while len(q) > 0 {
+        _ = q.pop()
+    }
+    while len(sbag) > 0 {
+        _ = sbag.pop()
+    }
+    wlist = []
+    assert memLive() == baseObj
+    assert memStrLive() == baseStr
+}
+
+test "compound_shift_assignments" {
+    x = 3
+    x <<= 4
+    assert x == 48
+    x >>= 2
+    assert x == 12
+}

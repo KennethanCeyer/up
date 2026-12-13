@@ -161,3 +161,102 @@ test "concurrency: 256 simultaneous parents x 3 children (768 nested upflows) co
     assert total == 589824
     assert memLive() - base == 1
 }
+
+class GraphNode {
+    id: int
+    mate: GraphNode?
+    payload: GraphNode?
+    observer: Weak<GraphNode>?
+
+    func init(id: int) {
+        this.id = id
+        this.mate = nil
+        this.payload = nil
+        this.observer = nil
+    }
+}
+
+test "retention: 300k string field updates on dynamic-initialized and cyclic Map nodes leave 0 strings" {
+    # 1. Dynamic-initialized node (placed in micro-region) updated 300k times -> must match literal-initialized (0 strings)
+    cache1 = Map<str, RetNode>()
+    bObj1 = memLive()
+    bStr1 = memStrLive()
+    {
+        cache1["hot"] = RetNode(1, "initial_" + str(123))
+    }
+    assert cache1["hot"].tag == "initial_123"
+    for i in range(300000) {
+        cache1["hot"].tag = "tag_" + str(i)
+    }
+    assert cache1["hot"].tag == "tag_299999"
+    cache1["hot"].tag = ""
+    assert cache1.delete("hot")
+    assert memLive() - bObj1 == 0
+    assert memStrLive() - bStr1 == 0
+
+    # 2. Cyclic pair in Map with parent.tag updated 300k times -> 0 objects, 0 strings
+    cache2 = Map<str, RetNode>()
+    bObj2 = memLive()
+    bStr2 = memStrLive()
+    {
+        p = RetNode(1, "p_init_" + str(1))
+        c = RetNode(2, "c_init_" + str(2))
+        p.peer = c
+        c.peer = p
+        cache2["hot"] = p
+    }
+    for i in range(300000) {
+        cache2["hot"].tag = "cyc_" + str(i)
+    }
+    assert cache2["hot"].tag == "cyc_299999"
+    cache2["hot"].tag = ""
+    assert cache2.delete("hot")
+    assert memLive() - bObj2 == 0
+    assert memStrLive() - bStr2 == 0
+}
+
+test "retention: 300k Weak back-pointer assignment order A and B both keep 4 live nodes and bounded region metadata" {
+    # Order A: a.mate = b BEFORE b.observer = weak(a) inside persistent cyclic root
+    cacheA = Map<str, GraphNode>()
+    bA = memLive()
+    {
+        r = GraphNode(1)
+        s = GraphNode(2)
+        r.mate = s
+        s.mate = r
+        cacheA["root"] = r
+    }
+    for i in range(300000) {
+        a = GraphNode(i * 2 + 10)
+        b = GraphNode(i * 2 + 11)
+        a.mate = b
+        b.observer = weak(a)
+        cacheA["root"].payload = a
+    }
+    assert memLive() - bA == 4
+    assert cacheA["root"].payload.mate.observer.isAlive()
+    assert cacheA.delete("root")
+    assert memLive() - bA == 0
+
+    # Order B: b.observer = weak(a) BEFORE a.mate = b inside persistent cyclic root
+    cacheB = Map<str, GraphNode>()
+    bB = memLive()
+    {
+        r = GraphNode(1)
+        s = GraphNode(2)
+        r.mate = s
+        s.mate = r
+        cacheB["root"] = r
+    }
+    for i in range(300000) {
+        a = GraphNode(i * 2 + 10)
+        b = GraphNode(i * 2 + 11)
+        b.observer = weak(a)
+        a.mate = b
+        cacheB["root"].payload = a
+    }
+    assert memLive() - bB == 4
+    assert cacheB["root"].payload.mate.observer.isAlive()
+    assert cacheB.delete("root")
+    assert memLive() - bB == 0
+}

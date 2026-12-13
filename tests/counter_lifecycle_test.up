@@ -1,0 +1,203 @@
+# Mutation-Proof Counter Observability & Deinit Lifecycle Suite
+# Ensures runtime counters (memLive, memStrLive, memScopeSlots, memScopeRegions, mapCap)
+# actually increase while data is live, and verifies user-defined deinit() executes with
+# exact counts and LIFO order across scope exit, return, throw, break/continue, Map, and pop.
+
+class TrackedItem {
+    id: int
+    log: list<str>
+
+    func init(id: int, log: list<str>) {
+        this.id = id
+        this.log = log
+    }
+
+    func deinit() {
+        this.log.push("d:" + str(this.id))
+    }
+}
+
+class CycProbe {
+    id: int
+    peer: CycProbe?
+
+    func init(id: int) {
+        this.id = id
+        this.peer = nil
+    }
+}
+
+func runEarlyReturnDeinit(log: list<str>) -> int {
+    a = TrackedItem(1, log)
+    b = TrackedItem(2, log)
+    assert a.id + b.id == 3
+    return 99
+}
+
+func runThrowDeinit(log: list<str>) {
+    a = TrackedItem(10, log)
+    b = TrackedItem(20, log)
+    assert a.id + b.id == 30
+    throw Error("boom")
+}
+
+func runLoopControlDeinit(log: list<str>) -> int {
+    acc = 0
+    for i in range(5) {
+        item = TrackedItem(i, log)
+        if i == 1 { continue }
+        if i == 3 { break }
+        acc += item.id
+    }
+    return acc
+}
+
+test "counter: memLive() observes live object count before and after scope exit" {
+    base = memLive()
+    {
+        a = CycProbe(1)
+        b = CycProbe(2)
+        c = CycProbe(3)
+        d = CycProbe(4)
+        assert memLive() - base == 4
+        assert a.id + b.id + c.id + d.id == 10
+    }
+    assert memLive() - base == 0
+}
+
+test "counter: memStrLive() observes live dynamic strings before and after reclamation" {
+    base = memStrLive()
+    p1 = "alpha_"
+    p2 = "beta_"
+    p3 = "gamma_"
+    suf = "val"
+    {
+        s1 = p1 + suf
+        s2 = p2 + suf
+        s3 = p3 + suf
+        assert memStrLive() - base == 3
+        assert len(s1) + len(s2) + len(s3) > 0
+    }
+    assert memStrLive() - base == 0
+}
+
+test "counter: memScopeSlots() observes live slot registrations in current scope" {
+    {
+        s0 = memScopeSlots()
+        a = CycProbe(1)
+        b = CycProbe(2)
+        c = CycProbe(3)
+        assert memScopeSlots() - s0 >= 3
+        assert a.id + b.id + c.id == 6
+    }
+}
+
+test "counter: memScopeRegions() observes micro-region registrations while cyclic entries are live" {
+    {
+        r0 = memScopeRegions()
+        m = Map<str, CycProbe>()
+        {
+            p1 = CycProbe(1)
+            c1 = CycProbe(2)
+            p1.peer = c1
+            c1.peer = p1
+            m["k1"] = p1
+        }
+        {
+            p2 = CycProbe(3)
+            c2 = CycProbe(4)
+            p2.peer = c2
+            c2.peer = p2
+            m["k2"] = p2
+        }
+        assert memScopeRegions() - r0 >= 2
+        assert m.delete("k1")
+        assert m.delete("k2")
+    }
+}
+
+test "counter: mapCap() grows with active entries and reflects actual table capacity" {
+    m = Map<int, int>()
+    for i in range(100) {
+        m[i] = i * 2
+    }
+    assert m.len() == 100
+    assert mapCap(m) >= 128
+    for i in range(100) {
+        assert m.delete(i)
+    }
+    assert m.len() == 0
+}
+
+test "lifecycle: user-defined deinit() runs in exact LIFO order on normal block exit" {
+    log = list<str>()
+    {
+        a = TrackedItem(1, log)
+        b = TrackedItem(2, log)
+        c = TrackedItem(3, log)
+        assert len(log) == 0
+        assert a.id + b.id + c.id == 6
+    }
+    assert len(log) == 3
+    assert log[0] == "d:3"
+    assert log[1] == "d:2"
+    assert log[2] == "d:1"
+}
+
+test "lifecycle: user-defined deinit() runs on early return, throw unwinding, and loop break/continue" {
+    logRet = list<str>()
+    assert runEarlyReturnDeinit(logRet) == 99
+    assert len(logRet) == 2
+    assert logRet[0] == "d:2"
+    assert logRet[1] == "d:1"
+
+    logThrow = list<str>()
+    caught = ""
+    try {
+        runThrowDeinit(logThrow)
+    } catch e {
+        caught = e.message()
+    }
+    assert caught == "boom"
+    assert len(logThrow) == 2
+    assert logThrow[0] == "d:20"
+    assert logThrow[1] == "d:10"
+
+    logLoop = list<str>()
+    assert runLoopControlDeinit(logLoop) == 2
+    assert len(logLoop) == 4
+    assert logLoop[0] == "d:0"
+    assert logLoop[1] == "d:1"
+    assert logLoop[2] == "d:2"
+    assert logLoop[3] == "d:3"
+}
+
+test "lifecycle: user-defined deinit() runs immediately on Map overwrite/delete and list.pop() exit" {
+    log = list<str>()
+    m = Map<str, TrackedItem>()
+    {
+        m["k"] = TrackedItem(1, log)
+    }
+    assert len(log) == 0
+    {
+        m["k"] = TrackedItem(2, log)
+    }
+    assert len(log) == 1
+    assert log[0] == "d:1"
+    assert m.delete("k")
+    assert len(log) == 2
+    assert log[1] == "d:2"
+
+    q = list<TrackedItem>()
+    {
+        q.push(TrackedItem(3, log))
+    }
+    assert len(log) == 2
+    {
+        popped = q.pop()
+        assert popped.id == 3
+        assert len(log) == 2
+    }
+    assert len(log) == 3
+    assert log[2] == "d:3"
+}
