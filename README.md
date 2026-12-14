@@ -1,5 +1,6 @@
 <p align="center">
-  <img src="./docs/logo.svg" width="128" alt="up logo" />
+  <img src="./docs/logo_dark.svg#gh-dark-mode-only" width="144" alt="up logo" />
+  <img src="./docs/logo_light.svg#gh-light-mode-only" width="144" alt="up logo" />
 </p>
 
 <h1 align="center">up</h1>
@@ -28,6 +29,25 @@
 > **Experimental project under active development.** `up` is not finished and is not intended for production use. Language syntax, runtime internals, standard library packages, and compiler flags can change without notice.
 
 `up` compiles directly to native machine code through [LLVM 18 IR](https://llvm.org/docs/LangRef.html) without a [tracing garbage collector](https://en.wikipedia.org/wiki/Tracing_garbage_collection), object [reference counting](https://en.wikipedia.org/wiki/Reference_counting), or C runtime files. The [self-hosted](https://en.wikipedia.org/wiki/Self-hosting_%28compilers%29) compiler (`src/` and `runtime/*.ll`) reclaims owned subtrees synchronously on lexical scope exit, isolates eligible cyclic graphs in detached micro-regions, validates non-owning handles with generational checks (`Weak<T>`), and compiles high-level pipelines, DSLs, and lightweight threads directly to native code.
+
+## Isomorphic Language & Platform Support
+
+A core goal of `up` is serving as a single isomorphic language across systems programming, backend services, data pipelines, web apps, desktop GUIs, and mobile targets:
+
+- **Dependency Reuse**: Share domain models, parsers, validators, and cryptography directly across server, browser, desktop, and CLI without rewrites or glue layers.
+- **Real Threading in Scripts**: Run `.up` scripts on `upx` or compile natively with `upflow` M:N threads and `.lazy().parallel(n)` without a GIL or single-threaded ceiling.
+- **Identical Logic Everywhere**: Execute the exact same business rules and validation on both client and server, eliminating drift and duplicate maintenance.
+- **Cross-Device Screen Portability**: Port shared state and declarative UI layouts across web (`uptrans`), desktop (`upkit`), and upcoming mobile targets.
+
+| Domain | Status | Platforms | Toolchain & Stack |
+| --- | --- | --- | --- |
+| Systems Programming | ✅ Supported | Linux, macOS, Windows | `up` LLVM 18, `@c.extern`, `CMem`, `atomic`, `io_uring` |
+| Backend & Networking | ✅ Supported | Linux, macOS, Windows | [`uplift`](https://uplift.uplang.dev) async HTTP/SSE/WS, `tcp`/`udp`/`net`, `upflow`, OpenAPI |
+| Data Analysis & Pipelines | ✅ Supported | Linux, macOS, Windows | `upquery`, fused `.lazy().parallel(n)`, reactive `watch` streams, SIMD `-O3` |
+| Web & SSR | ✅ Supported | Browser, SSR / Node | [`uptrans`](https://uptrans.uplang.dev) ES2022 + `.upx` React 19 JSX + zero-dep native bundler |
+| Desktop GUI Applications | ✅ Supported | macOS, Linux, Windows | [`upkit`](https://upkit.uplang.dev) cross-platform GUI toolkit, [`upterm`](https://upterm.uplang.dev) |
+| Mobile (Android) | ⬜ In Progress | Android (`aarch64`) | LLVM NDK cross-compile (`--target aarch64-linux-android`) & shared UI bridge |
+| Mobile (iOS) | ⬜ Planned | iOS (`aarch64`) | LLVM iOS backend (`--target aarch64-apple-ios`) & native UI bridge |
 
 ## Key Strengths
 
