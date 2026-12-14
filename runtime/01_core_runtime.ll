@@ -2352,7 +2352,8 @@ chk_handoff:
   br i1 %more_mq, label %do_handoff_sel, label %run_loop
 do_handoff_sel:
   %busy_h = load atomic i32, ptr @up_fp_busy monotonic, align 4
-  %idle_h = sub i32 %nw_h, %busy_h
+  %not_awake = add i32 %busy_h, %wt_h
+  %idle_h = sub i32 %nw_h, %not_awake
   %idle_h64 = sext i32 %idle_h to i64
   %short_h = icmp slt i64 %idle_h64, %rem_mq
   %sp_h = load atomic i32, ptr @up_fp_spinning monotonic, align 4
