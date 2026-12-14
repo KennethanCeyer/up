@@ -57,10 +57,13 @@ Each link below opens the corresponding concept guide and runnable examples:
 [Built-ins & Core Methods](./docs/concepts/builtins.md)
 [`watch` `.stream()`](./docs/concepts/chaining_and_upquery.md#reactive-watch-variables-and-streams)
 [`up test`](./docs/commands/test.md)
+[`mock`](./docs/concepts/mocking.md)
 [`up lint`](./docs/commands/lint.md)
 [`up doc`](./docs/commands/doc.md)
 [`up repl`](./docs/commands/repl.md)
 [`upkg` / `up lsp`](./docs/commands/pkg_and_lsp.md)
+[Language Guide](./docs/LANGUAGE_GUIDE.md)
+[Reference Docs](./docs/REFERENCE.md)
 
 ## A Quick Look
 
@@ -96,6 +99,8 @@ up repl
 
 | Area | Guide | What it covers |
 | --- | --- | --- |
+| **Reference** | [Reference Documentation](./docs/REFERENCE.md) | Complete index of CLI commands, built-ins, test assertions, standard library modules, and `Mock` APIs |
+| **Language Guide** | [Language Guide](./docs/LANGUAGE_GUIDE.md) | End-to-end walkthrough of `up` syntax, control flow, classes, generics, memory, and concurrency |
 | **Philosophy** | [Design Philosophy](./docs/concepts/philosophy.md) | Engineering goals behind `up` |
 | **Conventions** | [Naming & Style Conventions](./docs/concepts/conventions.md) | `camelCase` identifiers and `@` decorators, `PascalCase` types, docstrings, and `up lint` rules |
 | **Memory** | [Memory Model](./docs/concepts/memory_model.md) | Block lifetimes, scope promotion, detached micro-regions, `Weak<T>`, `readN`, generational handles, known boundaries |
@@ -105,7 +110,7 @@ up repl
 | **Data Flow** | [Chaining and upquery](./docs/concepts/chaining_and_upquery.md) | Lambdas, `.toFloat()` / `.toBytes()` / `.to<T>()`, `upquery`, `.lazy()`, `watch` streams |
 | **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Rust `std` and Go `builtin`-inspired math, bit ops, `str`, `list`, `Map`, optional, and diagnostic APIs |
 | **Annotations** | [Annotations & Reflect](./docs/concepts/annotations.md) | Declarative `@` annotations on classes, methods, fields, functions, and enums with compile-time `reflect` |
-| **Mocking** | [Mocking, Spies & Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module with spies, stubs, `stubOnce`, `stubWhen`, and verification assertions |
+| **Mocking** | [Mocking, Spies & Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module with fluent `Mock` handles, `with` RAII cleanup, prefix/contains matchers, and rich verification diagnostics |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--target`, `check`, `emit-llvm` |
 | **Linter** | [Linter](./docs/commands/lint.md) | `up lint`, `camelCase`/`PascalCase`, `readN` loop checks, strong-cycle and manual-`drop` checks |
 | **Docs** | [Doc Generator](./docs/commands/doc.md) | `up doc`, `##` / `/** ... */` docstring spec, Markdown/JSON reference generation, doc coverage gates |

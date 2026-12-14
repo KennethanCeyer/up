@@ -102,3 +102,65 @@ test "mock registry is thread-safe across parallel upflow workers" {
     mock.verifyCalledWith("parallel.spy", "w2-9")
     mock.resetAll()
 }
+
+## Helper demonstrating passing a first-class `Mock` handle to functions.
+## @param m Fluent mock handle to configure.
+## @returns The same `Mock` handle for chaining.
+func configureUpstreamMock(m: Mock) -> Mock {
+    return m
+        .returns("200:default")
+        .returnsOnce("503:warming")
+        .when("/api/status", "200:ok")
+        .whenPrefix("/admin/", "403:forbidden")
+        .whenContains("timeout", "504:timeout")
+}
+
+test "fluent Mock handle chaining, prefix/contains matchers, clearCalls/clearStubs, and with RAII cleanup" {
+    mock.resetAll()
+    with mock.fn("http.upstream") as m {
+        configureUpstreamMock(m)
+        assertEq(m.name(), "http.upstream")
+        assertTrue(m.hasStub())
+        m.expectNotCalled()
+
+        # Priority: exact > prefix > contains > returnsOnce > returns
+        assertEq(dispatchWithSeam("/api/status"), "200:ok")
+        assertEq(dispatchWithSeam("/admin/users"), "403:forbidden")
+        assertEq(dispatchWithSeam("/slow?mode=timeout"), "504:timeout")
+        assertEq(dispatchWithSeam("/jobs"), "503:warming")
+        assertEq(dispatchWithSeam("/jobs"), "200:default")
+
+        assertTrue(m.calledWithPrefix("/admin/"))
+        assertTrue(m.calledWithContains("timeout"))
+        assertEq(m.firstArg(), "/api/status")
+        assertEq(m.lastArg(), "/jobs")
+        assertEq(m.argAt(1), "/admin/users")
+
+        m.expectCalled()
+         .expectTimes(5)
+         .expectAtLeast(3)
+         .expectAtMost(5)
+         .expectCalledWith("/api/status")
+         .expectNotCalledWith("/never")
+         .expectCalledWithPrefix("/admin/")
+         .expectCalledWithContains("timeout")
+         .expectFirstArg("/api/status")
+         .expectNthArg(1, "/admin/users")
+         .expectLastArg("/jobs")
+
+        # clearCalls resets call history while preserving stubs
+        m.clearCalls().expectNotCalled()
+        assertTrue(m.hasStub())
+        assertEq(m.call("/api/status"), "200:ok")
+        m.expectCalledOnce()
+
+        # clearStubs removes stubs while preserving call history
+        m.clearStubs()
+        assertFalse(m.hasStub())
+        m.expectCalledOnce()
+    }
+
+    # Exiting `with` automatically resets the Mock entry (no leaked state across tests)
+    assertFalse(mock.called("http.upstream"))
+    assertFalse(mock.hasStub("http.upstream"))
+}

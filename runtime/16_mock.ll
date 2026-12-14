@@ -1,16 +1,23 @@
 ; === Built-in Thread-Safe Mock / Spy / Stub Runtime ===
 
-%UpMockEntry = type { ptr, ptr, i64, i64, ptr, i8, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
+%UpMockEntry = type { ptr, ptr, i64, i64, ptr, i8, ptr, i64, i64, i64, ptr, ptr, i64, i64, ptr }
 
 @up_g_mock_lock = internal global i32 0, align 4
 @up_g_mock_entries = internal global ptr null, align 8
 @up_g_mock_len = internal global i64 0, align 8
 @up_g_mock_cap = internal global i64 0, align 8
 
-@.mock_err_called = private unnamed_addr constant [32 x i8] c"mock.verifyCalled: never called\00", align 1
-@.mock_err_not_called = private unnamed_addr constant [40 x i8] c"mock.verifyNotCalled: unexpectedly used\00", align 1
-@.mock_err_times = private unnamed_addr constant [38 x i8] c"mock.verifyTimes: call count mismatch\00", align 1
-@.mock_err_with = private unnamed_addr constant [39 x i8] c"mock.verifyCalledWith: arg not matched\00", align 1
+@.mock_fmt_called = private unnamed_addr constant [40 x i8] c"mock '%s': expected to be called, got 0\00", align 1
+@.mock_fmt_not_called = private unnamed_addr constant [45 x i8] c"mock '%s': expected 0 calls, got %lld (last)\00", align 1
+@.mock_fmt_times = private unnamed_addr constant [46 x i8] c"mock '%s': expected %lld call(s), got %lld\00\00\00\00", align 1
+@.mock_fmt_at_least = private unnamed_addr constant [52 x i8] c"mock '%s': expected at least %lld call(s), got %lld\00", align 1
+@.mock_fmt_at_most = private unnamed_addr constant [51 x i8] c"mock '%s': expected at most %lld call(s), got %lld\00", align 1
+@.mock_fmt_with = private unnamed_addr constant [57 x i8] c"mock '%s': expected call matching '%s' (total=%lld)\00\00\00\00\00\00", align 1
+@.mock_fmt_not_with = private unnamed_addr constant [51 x i8] c"mock '%s': unexpected call with '%s' (total=%lld)\00\00", align 1
+@.mock_fmt_prefix = private unnamed_addr constant [56 x i8] c"mock '%s': expected call with prefix '%s' (total=%lld)\00\00", align 1
+@.mock_fmt_contains = private unnamed_addr constant [54 x i8] c"mock '%s': expected call containing '%s' (total=%lld)\00", align 1
+@.mock_fmt_last = private unnamed_addr constant [48 x i8] c"mock '%s': expected lastArg='%s', got '%s'\00\00\00\00\00\00", align 1
+@.mock_fmt_nth = private unnamed_addr constant [52 x i8] c"mock '%s': expected arg[%lld]='%s', got '%s'\00\00\00\00\00\00\00\00", align 1
 
 define internal void @up_mock_acquire() inlinehint {
 entry:
@@ -56,6 +63,71 @@ dup:
   %len = call i64 @strlen(ptr %s_in)
   %out = call ptr @up_str_copy_scope(ptr %s_in, i64 %len)
   ret ptr %out
+}
+
+define internal i1 @up_mock_has_prefix(ptr %s, ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %cont ]
+  %pp = getelementptr i8, ptr %p, i64 %i
+  %pc = load i8, ptr %pp
+  %pend = icmp eq i8 %pc, 0
+  br i1 %pend, label %ret_t, label %chk
+chk:
+  %sp = getelementptr i8, ptr %s, i64 %i
+  %sc = load i8, ptr %sp
+  %eq = icmp eq i8 %sc, %pc
+  br i1 %eq, label %cont, label %ret_f
+cont:
+  %in = add i64 %i, 1
+  br label %loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal i1 @up_mock_contains(ptr %s, ptr %sub) {
+entry:
+  %c0 = load i8, ptr %sub
+  %emp = icmp eq i8 %c0, 0
+  br i1 %emp, label %ret_t, label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %in, %next_outer ]
+  %sp = getelementptr i8, ptr %s, i64 %i
+  %sc = load i8, ptr %sp
+  %send = icmp eq i8 %sc, 0
+  br i1 %send, label %ret_f, label %try_match
+try_match:
+  %ok = call i1 @up_mock_has_prefix(ptr %sp, ptr %sub)
+  br i1 %ok, label %ret_t, label %next_outer
+next_outer:
+  %in = add i64 %i, 1
+  br label %outer
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal i1 @up_mock_match_kind(ptr %s, ptr %pat, i8 %kind) {
+entry:
+  %is0 = icmp eq i8 %kind, 0
+  br i1 %is0, label %do_eq, label %chk1
+do_eq:
+  %cmp = call i32 @strcmp(ptr %s, ptr %pat)
+  %eq = icmp eq i32 %cmp, 0
+  ret i1 %eq
+chk1:
+  %is1 = icmp eq i8 %kind, 1
+  br i1 %is1, label %do_pre, label %do_sub
+do_pre:
+  %pr = call i1 @up_mock_has_prefix(ptr %s, ptr %pat)
+  ret i1 %pr
+do_sub:
+  %sb = call i1 @up_mock_contains(ptr %s, ptr %pat)
+  ret i1 %sb
 }
 
 define internal ptr @up_mock_find_nolock(ptr %name) {
@@ -123,9 +195,8 @@ ins:
   ret ptr %e
 }
 
-define internal void @up_mock_clear_entry_nolock(ptr %e) {
+define internal void @up_mock_clear_calls_nolock(ptr %e) {
 entry:
-  ; Free recorded calls
   %cp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 1
   %calls = load ptr, ptr %cp
   %cntp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 2
@@ -143,15 +214,20 @@ cbody:
   br label %cloop
 cfree:
   %has_c = icmp ne ptr %calls, null
-  br i1 %has_c, label %do_cfree, label %clr_def
+  br i1 %has_c, label %do_cfree, label %done
 do_cfree:
   call void @free(ptr %calls)
-  br label %clr_def
-clr_def:
+  br label %done
+done:
   store ptr null, ptr %cp
   store i64 0, ptr %cntp
   %ccapp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 3
   store i64 0, ptr %ccapp
+  ret void
+}
+
+define internal void @up_mock_clear_stubs_nolock(ptr %e) {
+entry:
   %dp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 4
   %dval = load ptr, ptr %dp
   %has_d = icmp ne ptr %dval, null
@@ -195,9 +271,11 @@ clr_when:
   %wrp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 11
   %wlp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 12
   %wcp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 13
+  %wkp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 14
   %wa = load ptr, ptr %wap
   %wr = load ptr, ptr %wrp
   %wl = load i64, ptr %wlp
+  %wk = load ptr, ptr %wkp
   br label %wloop
 wloop:
   %wi = phi i64 [ 0, %clr_when ], [ %win, %wbody ]
@@ -220,15 +298,29 @@ do_wafree:
   br label %chk_wr
 chk_wr:
   %has_wr = icmp ne ptr %wr, null
-  br i1 %has_wr, label %do_wrfree, label %finish
+  br i1 %has_wr, label %do_wrfree, label %chk_wk
 do_wrfree:
   call void @free(ptr %wr)
+  br label %chk_wk
+chk_wk:
+  %has_wk = icmp ne ptr %wk, null
+  br i1 %has_wk, label %do_wkfree, label %finish
+do_wkfree:
+  call void @free(ptr %wk)
   br label %finish
 finish:
   store ptr null, ptr %wap
   store ptr null, ptr %wrp
   store i64 0, ptr %wlp
   store i64 0, ptr %wcp
+  store ptr null, ptr %wkp
+  ret void
+}
+
+define internal void @up_mock_clear_entry_nolock(ptr %e) {
+entry:
+  call void @up_mock_clear_calls_nolock(ptr %e)
+  call void @up_mock_clear_stubs_nolock(ptr %e)
   ret void
 }
 
@@ -267,6 +359,17 @@ entry:
   %e = call ptr @up_mock_get_or_create_nolock(ptr %name)
   call void @up_mock_release()
   ret void
+}
+
+define internal ptr @up_mock_handle(ptr %name_in) {
+entry:
+  %is_null = icmp eq ptr %name_in, null
+  %name = select i1 %is_null, ptr @.rt_str_empty, ptr %name_in
+  call void @up_mock_acquire()
+  %e = call ptr @up_mock_get_or_create_nolock(ptr %name)
+  call void @up_mock_release()
+  %out = call ptr @up_mock_ret_str(ptr %name)
+  ret ptr %out
 }
 
 define internal void @up_mock_record(ptr %name, ptr %arg) {
@@ -330,7 +433,7 @@ push:
   ret void
 }
 
-define internal void @up_mock_stub_when(ptr %name, ptr %arg_in, ptr %ret_val) {
+define internal void @up_mock_stub_when_kind(ptr %name, ptr %arg_in, ptr %ret_val, i8 %kind) {
 entry:
   %anull = icmp eq ptr %arg_in, null
   %arg = select i1 %anull, ptr @.rt_str_empty, ptr %arg_in
@@ -340,15 +443,22 @@ entry:
   %wrp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 11
   %wlp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 12
   %wcp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 13
+  %wkp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 14
   %wa = load ptr, ptr %wap
   %wr = load ptr, ptr %wrp
   %wl = load i64, ptr %wlp
+  %wk = load ptr, ptr %wkp
   br label %scan
 scan:
   %i = phi i64 [ 0, %entry ], [ %in, %cont ]
   %done = icmp sge i64 %i, %wl
   br i1 %done, label %append, label %chk
 chk:
+  %kp = getelementptr i8, ptr %wk, i64 %i
+  %kv = load i8, ptr %kp
+  %keq = icmp eq i8 %kv, %kind
+  br i1 %keq, label %chk_str, label %cont
+chk_str:
   %ap = getelementptr ptr, ptr %wa, i64 %i
   %as = load ptr, ptr %ap
   %cmp = call i32 @strcmp(ptr %as, ptr %arg)
@@ -376,22 +486,45 @@ grow:
   %bsz = mul i64 %nc, 8
   %nwa = call ptr @realloc(ptr %wa, i64 %bsz)
   %nwr = call ptr @realloc(ptr %wr, i64 %bsz)
+  %nwk = call ptr @realloc(ptr %wk, i64 %nc)
   store ptr %nwa, ptr %wap
   store ptr %nwr, ptr %wrp
+  store ptr %nwk, ptr %wkp
   store i64 %nc, ptr %wcp
   br label %ins
 ins:
   %wa2 = load ptr, ptr %wap
   %wr2 = load ptr, ptr %wrp
+  %wk2 = load ptr, ptr %wkp
   %adup = call ptr @up_mock_strdup(ptr %arg)
   %rdup = call ptr @up_mock_strdup(ptr %ret_val)
   %aslot = getelementptr ptr, ptr %wa2, i64 %wl
   %rslot = getelementptr ptr, ptr %wr2, i64 %wl
+  %kslot = getelementptr i8, ptr %wk2, i64 %wl
   store ptr %adup, ptr %aslot
   store ptr %rdup, ptr %rslot
+  store i8 %kind, ptr %kslot
   %nwl = add i64 %wl, 1
   store i64 %nwl, ptr %wlp
   call void @up_mock_release()
+  ret void
+}
+
+define internal void @up_mock_stub_when(ptr %name, ptr %arg_in, ptr %ret_val) {
+entry:
+  call void @up_mock_stub_when_kind(ptr %name, ptr %arg_in, ptr %ret_val, i8 0)
+  ret void
+}
+
+define internal void @up_mock_stub_when_prefix(ptr %name, ptr %arg_in, ptr %ret_val) {
+entry:
+  call void @up_mock_stub_when_kind(ptr %name, ptr %arg_in, ptr %ret_val, i8 1)
+  ret void
+}
+
+define internal void @up_mock_stub_when_contains(ptr %name, ptr %arg_in, ptr %ret_val) {
+entry:
+  call void @up_mock_stub_when_kind(ptr %name, ptr %arg_in, ptr %ret_val, i8 2)
   ret void
 }
 
@@ -424,6 +557,42 @@ ret_false:
   ret i1 false
 }
 
+define internal ptr @up_mock_find_when_nolock(ptr %e, ptr %arg, i8 %target_kind) {
+entry:
+  %wap = getelementptr %UpMockEntry, ptr %e, i32 0, i32 10
+  %wrp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 11
+  %wlp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 12
+  %wkp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 14
+  %wa = load ptr, ptr %wap
+  %wr = load ptr, ptr %wrp
+  %wl = load i64, ptr %wlp
+  %wk = load ptr, ptr %wkp
+  br label %scan
+scan:
+  %i = phi i64 [ 0, %entry ], [ %in, %cont ]
+  %done = icmp sge i64 %i, %wl
+  br i1 %done, label %miss, label %chk
+chk:
+  %kp = getelementptr i8, ptr %wk, i64 %i
+  %kv = load i8, ptr %kp
+  %keq = icmp eq i8 %kv, %target_kind
+  br i1 %keq, label %chk_pat, label %cont
+chk_pat:
+  %ap = getelementptr ptr, ptr %wa, i64 %i
+  %pat = load ptr, ptr %ap
+  %ok = call i1 @up_mock_match_kind(ptr %arg, ptr %pat, i8 %target_kind)
+  br i1 %ok, label %hit, label %cont
+hit:
+  %rp = getelementptr ptr, ptr %wr, i64 %i
+  %rs = load ptr, ptr %rp
+  ret ptr %rs
+cont:
+  %in = add i64 %i, 1
+  br label %scan
+miss:
+  ret ptr null
+}
+
 define internal ptr @up_mock_call(ptr %name, ptr %arg_in) {
 entry:
   %anull = icmp eq ptr %arg_in, null
@@ -431,35 +600,34 @@ entry:
   call void @up_mock_acquire()
   %e = call ptr @up_mock_get_or_create_nolock(ptr %name)
   call void @up_mock_record_nolock(ptr %e, ptr %arg)
-  ; Priority 1: exact stubWhen match
-  %wap = getelementptr %UpMockEntry, ptr %e, i32 0, i32 10
-  %wrp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 11
-  %wlp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 12
-  %wa = load ptr, ptr %wap
-  %wr = load ptr, ptr %wrp
-  %wl = load i64, ptr %wlp
-  br label %wscan
-wscan:
-  %wi = phi i64 [ 0, %entry ], [ %win, %wcont ]
-  %wdone = icmp sge i64 %wi, %wl
-  br i1 %wdone, label %chk_seq, label %wchk
-wchk:
-  %ap = getelementptr ptr, ptr %wa, i64 %wi
-  %as = load ptr, ptr %ap
-  %cmp = call i32 @strcmp(ptr %as, ptr %arg)
-  %eq = icmp eq i32 %cmp, 0
-  br i1 %eq, label %whit, label %wcont
-whit:
-  %rp = getelementptr ptr, ptr %wr, i64 %wi
-  %rs = load ptr, ptr %rp
-  %wout = call ptr @up_mock_ret_str(ptr %rs)
+  ; Priority 1: exact match
+  %m0 = call ptr @up_mock_find_when_nolock(ptr %e, ptr %arg, i8 0)
+  %h0 = icmp ne ptr %m0, null
+  br i1 %h0, label %ret_m0, label %p1
+ret_m0:
+  %o0 = call ptr @up_mock_ret_str(ptr %m0)
   call void @up_mock_release()
-  ret ptr %wout
-wcont:
-  %win = add i64 %wi, 1
-  br label %wscan
+  ret ptr %o0
+p1:
+  ; Priority 2: prefix match
+  %m1 = call ptr @up_mock_find_when_nolock(ptr %e, ptr %arg, i8 1)
+  %h1 = icmp ne ptr %m1, null
+  br i1 %h1, label %ret_m1, label %p2
+ret_m1:
+  %o1 = call ptr @up_mock_ret_str(ptr %m1)
+  call void @up_mock_release()
+  ret ptr %o1
+p2:
+  ; Priority 3: contains match
+  %m2 = call ptr @up_mock_find_when_nolock(ptr %e, ptr %arg, i8 2)
+  %h2 = icmp ne ptr %m2, null
+  br i1 %h2, label %ret_m2, label %chk_seq
+ret_m2:
+  %o2 = call ptr @up_mock_ret_str(ptr %m2)
+  call void @up_mock_release()
+  ret ptr %o2
 chk_seq:
-  ; Priority 2: FIFO stubOnce queue
+  ; Priority 4: FIFO stubOnce queue
   %sqp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 6
   %sqhp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 7
   %sqlp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 8
@@ -477,7 +645,7 @@ pop_seq:
   call void @up_mock_release()
   ret ptr %sout
 chk_def:
-  ; Priority 3: default stub return value
+  ; Priority 5: default stub return value
   %hdp = getelementptr %UpMockEntry, ptr %e, i32 0, i32 5
   %hd = load i8, ptr %hdp
   %has_d = icmp ne i8 %hd, 0
@@ -518,7 +686,7 @@ entry:
   ret i1 %ok
 }
 
-define internal i1 @up_mock_called_with(ptr %name_in, ptr %arg_in) {
+define internal i1 @up_mock_called_with_kind(ptr %name_in, ptr %arg_in, i8 %kind) {
 entry:
   %nnull = icmp eq ptr %name_in, null
   %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
@@ -541,9 +709,8 @@ loop:
 chk:
   %sp = getelementptr ptr, ptr %calls, i64 %i
   %s = load ptr, ptr %sp
-  %cmp = call i32 @strcmp(ptr %s, ptr %arg)
-  %eq = icmp eq i32 %cmp, 0
-  br i1 %eq, label %ret_t, label %cont
+  %ok = call i1 @up_mock_match_kind(ptr %s, ptr %arg, i8 %kind)
+  br i1 %ok, label %ret_t, label %cont
 cont:
   %in = add i64 %i, 1
   br label %loop
@@ -553,6 +720,24 @@ ret_t:
 ret_f:
   call void @up_mock_release()
   ret i1 false
+}
+
+define internal i1 @up_mock_called_with(ptr %name_in, ptr %arg_in) {
+entry:
+  %r = call i1 @up_mock_called_with_kind(ptr %name_in, ptr %arg_in, i8 0)
+  ret i1 %r
+}
+
+define internal i1 @up_mock_called_with_prefix(ptr %name_in, ptr %arg_in) {
+entry:
+  %r = call i1 @up_mock_called_with_kind(ptr %name_in, ptr %arg_in, i8 1)
+  ret i1 %r
+}
+
+define internal i1 @up_mock_called_with_contains(ptr %name_in, ptr %arg_in) {
+entry:
+  %r = call i1 @up_mock_called_with_kind(ptr %name_in, ptr %arg_in, i8 2)
+  ret i1 %r
 }
 
 define internal ptr @up_mock_arg_at(ptr %name_in, i64 %idx) {
@@ -581,6 +766,12 @@ hit:
 ret_emp:
   call void @up_mock_release()
   ret ptr @.rt_str_empty
+}
+
+define internal ptr @up_mock_first_arg(ptr %name_in) {
+entry:
+  %r = call ptr @up_mock_arg_at(ptr %name_in, i64 0)
+  ret ptr %r
 }
 
 define internal ptr @up_mock_last_arg(ptr %name_in) {
@@ -643,49 +834,232 @@ done:
   ret i64 %list
 }
 
-define internal void @up_mock_verify_called(ptr %name, i32 %line, i32 %col) {
+define internal void @up_mock_verify_called(ptr %name_in, i32 %line, i32 %col) {
 entry:
-  %ok = call i1 @up_mock_called(ptr %name)
+  %ok = call i1 @up_mock_called(ptr %name_in)
   br i1 %ok, label %pass, label %fail
 fail:
-  call void @up_assert_fail(ptr @.mock_err_called, i32 %line, i32 %col)
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_called, ptr %name)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
   unreachable
 pass:
   ret void
 }
 
-define internal void @up_mock_verify_not_called(ptr %name, i32 %line, i32 %col) {
+define internal void @up_mock_verify_not_called(ptr %name_in, i32 %line, i32 %col) {
 entry:
-  %c = call i64 @up_mock_call_count(ptr %name)
+  %c = call i64 @up_mock_call_count(ptr %name_in)
   %ok = icmp eq i64 %c, 0
   br i1 %ok, label %pass, label %fail
 fail:
-  call void @up_assert_fail(ptr @.mock_err_not_called, i32 %line, i32 %col)
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_not_called, ptr %name, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
   unreachable
 pass:
   ret void
 }
 
-define internal void @up_mock_verify_times(ptr %name, i64 %expected, i32 %line, i32 %col) {
+define internal void @up_mock_verify_times(ptr %name_in, i64 %expected, i32 %line, i32 %col) {
 entry:
-  %c = call i64 @up_mock_call_count(ptr %name)
+  %c = call i64 @up_mock_call_count(ptr %name_in)
   %ok = icmp eq i64 %c, %expected
   br i1 %ok, label %pass, label %fail
 fail:
-  call void @up_assert_fail(ptr @.mock_err_times, i32 %line, i32 %col)
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_times, ptr %name, i64 %expected, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
   unreachable
 pass:
   ret void
 }
 
-define internal void @up_mock_verify_called_with(ptr %name, ptr %arg, i32 %line, i32 %col) {
+define internal void @up_mock_verify_at_least(ptr %name_in, i64 %min_c, i32 %line, i32 %col) {
 entry:
-  %ok = call i1 @up_mock_called_with(ptr %name, ptr %arg)
+  %c = call i64 @up_mock_call_count(ptr %name_in)
+  %ok = icmp sge i64 %c, %min_c
   br i1 %ok, label %pass, label %fail
 fail:
-  call void @up_assert_fail(ptr @.mock_err_with, i32 %line, i32 %col)
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_at_least, ptr %name, i64 %min_c, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
   unreachable
 pass:
+  ret void
+}
+
+define internal void @up_mock_verify_at_most(ptr %name_in, i64 %max_c, i32 %line, i32 %col) {
+entry:
+  %c = call i64 @up_mock_call_count(ptr %name_in)
+  %ok = icmp sle i64 %c, %max_c
+  br i1 %ok, label %pass, label %fail
+fail:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_at_most, ptr %name, i64 %max_c, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
+  unreachable
+pass:
+  ret void
+}
+
+define internal void @up_mock_verify_called_with(ptr %name_in, ptr %arg_in, i32 %line, i32 %col) {
+entry:
+  %ok = call i1 @up_mock_called_with(ptr %name_in, ptr %arg_in)
+  br i1 %ok, label %pass, label %fail
+fail:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %anull = icmp eq ptr %arg_in, null
+  %arg = select i1 %anull, ptr @.rt_str_empty, ptr %arg_in
+  %c = call i64 @up_mock_call_count(ptr %name)
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_with, ptr %name, ptr %arg, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
+  unreachable
+pass:
+  ret void
+}
+
+define internal void @up_mock_verify_not_called_with(ptr %name_in, ptr %arg_in, i32 %line, i32 %col) {
+entry:
+  %hit = call i1 @up_mock_called_with(ptr %name_in, ptr %arg_in)
+  br i1 %hit, label %fail, label %pass
+fail:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %anull = icmp eq ptr %arg_in, null
+  %arg = select i1 %anull, ptr @.rt_str_empty, ptr %arg_in
+  %c = call i64 @up_mock_call_count(ptr %name)
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_not_with, ptr %name, ptr %arg, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
+  unreachable
+pass:
+  ret void
+}
+
+define internal void @up_mock_verify_called_with_prefix(ptr %name_in, ptr %arg_in, i32 %line, i32 %col) {
+entry:
+  %ok = call i1 @up_mock_called_with_prefix(ptr %name_in, ptr %arg_in)
+  br i1 %ok, label %pass, label %fail
+fail:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %anull = icmp eq ptr %arg_in, null
+  %arg = select i1 %anull, ptr @.rt_str_empty, ptr %arg_in
+  %c = call i64 @up_mock_call_count(ptr %name)
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_prefix, ptr %name, ptr %arg, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
+  unreachable
+pass:
+  ret void
+}
+
+define internal void @up_mock_verify_called_with_contains(ptr %name_in, ptr %arg_in, i32 %line, i32 %col) {
+entry:
+  %ok = call i1 @up_mock_called_with_contains(ptr %name_in, ptr %arg_in)
+  br i1 %ok, label %pass, label %fail
+fail:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %anull = icmp eq ptr %arg_in, null
+  %arg = select i1 %anull, ptr @.rt_str_empty, ptr %arg_in
+  %c = call i64 @up_mock_call_count(ptr %name)
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_contains, ptr %name, ptr %arg, i64 %c)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
+  unreachable
+pass:
+  ret void
+}
+
+define internal void @up_mock_verify_last_arg(ptr %name_in, ptr %exp_in, i32 %line, i32 %col) {
+entry:
+  %actual = call ptr @up_mock_last_arg(ptr %name_in)
+  %enull = icmp eq ptr %exp_in, null
+  %exp = select i1 %enull, ptr @.rt_str_empty, ptr %exp_in
+  %c = call i64 @up_mock_call_count(ptr %name_in)
+  %has = icmp sgt i64 %c, 0
+  %cmp = call i32 @strcmp(ptr %actual, ptr %exp)
+  %eq = icmp eq i32 %cmp, 0
+  %ok = and i1 %has, %eq
+  br i1 %ok, label %pass, label %fail
+fail:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_last, ptr %name, ptr %exp, ptr %actual)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
+  unreachable
+pass:
+  ret void
+}
+
+define internal void @up_mock_verify_nth_arg(ptr %name_in, i64 %idx, ptr %exp_in, i32 %line, i32 %col) {
+entry:
+  %c = call i64 @up_mock_call_count(ptr %name_in)
+  %ge0 = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %inb = and i1 %ge0, %lt
+  %actual = call ptr @up_mock_arg_at(ptr %name_in, i64 %idx)
+  %enull = icmp eq ptr %exp_in, null
+  %exp = select i1 %enull, ptr @.rt_str_empty, ptr %exp_in
+  %cmp = call i32 @strcmp(ptr %actual, ptr %exp)
+  %eq = icmp eq i32 %cmp, 0
+  %ok = and i1 %inb, %eq
+  br i1 %ok, label %pass, label %fail
+fail:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  %buf = alloca [256 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.mock_fmt_nth, ptr %name, i64 %idx, ptr %exp, ptr %actual)
+  call void @up_assert_fail(ptr %buf, i32 %line, i32 %col)
+  unreachable
+pass:
+  ret void
+}
+
+define internal void @up_mock_clear_calls(ptr %name_in) {
+entry:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  call void @up_mock_acquire()
+  %e = call ptr @up_mock_find_nolock(ptr %name)
+  %has = icmp ne ptr %e, null
+  br i1 %has, label %clr, label %done
+clr:
+  call void @up_mock_clear_calls_nolock(ptr %e)
+  br label %done
+done:
+  call void @up_mock_release()
+  ret void
+}
+
+define internal void @up_mock_clear_stubs(ptr %name_in) {
+entry:
+  %nnull = icmp eq ptr %name_in, null
+  %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
+  call void @up_mock_acquire()
+  %e = call ptr @up_mock_find_nolock(ptr %name)
+  %has = icmp ne ptr %e, null
+  br i1 %has, label %clr, label %done
+clr:
+  call void @up_mock_clear_stubs_nolock(ptr %e)
+  br label %done
+done:
+  call void @up_mock_release()
   ret void
 }
 

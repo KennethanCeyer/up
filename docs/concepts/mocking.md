@@ -2,73 +2,17 @@
 
 `up` provides a native, thread-safe `mock` standard library module compiled directly into the runtime with zero external dependencies. When a binary does not import `mock`, the LLVM IR pruner omits the mock runtime completely.
 
+For the full symbol index across all standard library modules, see the [up Reference Documentation](../REFERENCE.md#standard-library-modules).
+
 ## Importing
 
 ```up
 import mock
 ```
 
-## Capabilities
+## Fluent `Mock` Handle and Automatic `with` Cleanup
 
-| Category | Function | Signature | Description |
-| --- | --- | --- | --- |
-| **Spy** | `mock.spy` | `(name: str) -> nil` | Registers a named spy entry. |
-| **Spy** | `mock.record` | `(name: str, arg: str) -> nil` | Records an invocation and its serialized argument payload without altering control flow. |
-| **Spy** | `mock.callCount` | `(name: str) -> int` | Returns total recorded invocations for `name`. |
-| **Spy** | `mock.called` | `(name: str) -> bool` | Returns `true` when `callCount(name) > 0`. |
-| **Spy** | `mock.calledWith` | `(name: str, arg: str) -> bool` | Returns `true` if any recorded call matched `arg` exactly. |
-| **Spy** | `mock.lastArg` | `(name: str) -> str` | Returns the most recent argument recorded for `name`, or `""`. |
-| **Spy** | `mock.argAt` | `(name: str, idx: int) -> str` | Returns the 0-based `idx`-th argument recorded for `name`, or `""`. |
-| **Spy** | `mock.args` | `(name: str) -> list<str>` | Returns all recorded arguments in invocation order. |
-| **Stub** | `mock.stub` | `(name: str, retVal: str) -> nil` | Sets the default return value for `mock.call(name, arg)`. |
-| **Stub** | `mock.stubOnce` | `(name: str, retVal: str) -> nil` | Enqueues a one-shot return value consumed in FIFO order. |
-| **Stub** | `mock.stubWhen` | `(name: str, arg: str, retVal: str) -> nil` | Returns `retVal` whenever `mock.call(name, arg)` is invoked with exact `arg`. |
-| **Stub** | `mock.hasStub` | `(name: str) -> bool` | Returns `true` if any default, queued, or conditional stub is active for `name`. |
-| **Call** | `mock.call` | `(name: str, arg: str) -> str` | Records the call (acting as a spy) and resolves the return value using priority `stubWhen` > `stubOnce` > `stub` > `""`. |
-| **Verify** | `mock.verifyCalled` | `(name: str) -> nil` | Fails the test if `name` was never called. |
-| **Verify** | `mock.verifyNotCalled` | `(name: str) -> nil` | Fails the test if `name` was called at least once. |
-| **Verify** | `mock.verifyTimes` | `(name: str, expected: int) -> nil` | Fails the test if `callCount(name) != expected`. |
-| **Verify** | `mock.verifyCalledWith` | `(name: str, arg: str) -> nil` | Fails the test if no recorded call matched `arg`. |
-| **Lifecycle** | `mock.reset` | `(name: str) -> nil` | Clears recorded calls and stubs for a single mock entry. |
-| **Lifecycle** | `mock.resetAll` | `() -> nil` | Clears every registered spy, stub, and call history. |
-
-## Resolution Order in `mock.call`
-
-When `mock.call(name, arg)` executes, it always appends `arg` to the spy history first, then resolves its return value in deterministic priority order:
-
-1. **`mock.stubWhen(name, arg, val)`**: Exact argument match (always wins when matched).
-2. **`mock.stubOnce(name, val)`**: Next unread value from the FIFO queue.
-3. **`mock.stub(name, val)`**: Default fallback stub return value.
-4. **`""`**: Empty string if no stub matched.
-
-## Patterns
-
-### 1. Spying on Side Effects
-
-```up
-import mock
-
-func sendAuditEvent(event: str) -> nil {
-    mock.record("audit.log", event)
-}
-
-test "spy verifies audit calls" {
-    mock.resetAll()
-    mock.spy("audit.log")
-
-    sendAuditEvent("vault_unlock")
-    sendAuditEvent("queue_enqueue")
-
-    mock.verifyCalled("audit.log")
-    mock.verifyTimes("audit.log", 2)
-    mock.verifyCalledWith("audit.log", "vault_unlock")
-    assertEq(mock.lastArg("audit.log"), "queue_enqueue")
-    assertEq(len(mock.args("audit.log")), 2)
-    mock.resetAll()
-}
-```
-
-### 2. Stubbing Sequential and Conditional Responses
+The recommended way to define spies and stubs is through a first-class `Mock` handle created with `mock.fn(name)` (aliases: `mock.on(name)`, `mock.create(name)`). Every setup and verification method returns the same `Mock` handle for left-to-right chaining, and binding it in a `with` block resets the mock automatically on block exit (even if an assertion or exception aborts the block):
 
 ```up
 import mock
@@ -77,24 +21,91 @@ func fetchUpstream(path: str) -> str {
     if mock.hasStub("upstream.http") {
         return mock.call("upstream.http", path)
     }
-    return "live-response"
+    return "live:" + path
 }
 
-test "stubOnce and stubWhen priority" {
-    mock.resetAll()
-    mock.stub("upstream.http", "200:default")
-    mock.stubOnce("upstream.http", "503:warming")
-    mock.stubWhen("upstream.http", "/api/status", "200:ok")
+test "fluent Mock handle with automatic RAII cleanup" {
+    with mock.fn("upstream.http") as upstream {
+        upstream
+            .returns("200:default")
+            .returnsOnce("503:warming")
+            .when("/api/status", "200:ok")
+            .whenPrefix("/admin/", "403:forbidden")
+            .whenContains("timeout", "504:timeout")
 
-    assertEq(fetchUpstream("/api/status"), "200:ok")
-    assertEq(fetchUpstream("/api/queue"), "503:warming")
-    assertEq(fetchUpstream("/api/queue"), "200:default")
+        assertEq(fetchUpstream("/api/status"), "200:ok")
+        assertEq(fetchUpstream("/admin/users"), "403:forbidden")
+        assertEq(fetchUpstream("/jobs?mode=timeout"), "504:timeout")
+        assertEq(fetchUpstream("/jobs"), "503:warming")
+        assertEq(fetchUpstream("/jobs"), "200:default")
 
-    mock.verifyTimes("upstream.http", 3)
-    mock.resetAll()
+        upstream
+            .expectCalled()
+            .expectTimes(5)
+            .expectAtLeast(3)
+            .expectAtMost(5)
+            .expectCalledWith("/api/status")
+            .expectNotCalledWith("/never")
+            .expectCalledWithPrefix("/admin/")
+            .expectCalledWithContains("timeout")
+            .expectFirstArg("/api/status")
+            .expectNthArg(1, "/admin/users")
+            .expectLastArg("/jobs")
+    }
+    // `upstream` is reset automatically when the `with` block exits
 }
 ```
 
-### 3. Thread-Safe Spies Across `upflow` Workers
+You can also pass `Mock` handles into helper functions (`func configureAuthMock(m: Mock) -> Mock`) to reuse test fixtures across suites.
 
-The internal mock registry is synchronized with an atomic spinlock, making `mock.record`, `mock.call`, and `mock.callCount` safe when handlers execute across multiple `upflow` worker threads.
+## Resolution Priority in `call`
+
+When `m.call(arg)` or `mock.call(name, arg)` executes, it always records `arg` in the spy history first, then resolves its return value in deterministic priority order:
+
+1. **Exact match** (`m.when(arg, val)` / `mock.stubWhen`)
+2. **Prefix match** (`m.whenPrefix(prefix, val)` / `mock.stubWhenPrefix`)
+3. **Substring match** (`m.whenContains(sub, val)` / `mock.stubWhenContains`)
+4. **One-shot FIFO queue** (`m.returnsOnce(val)` / `mock.stubOnce`)
+5. **Default fallback** (`m.returns(val)` / `mock.stub`)
+6. **`""`** (empty string when no stub matched)
+
+## Fluent `Mock` Handle API
+
+| Category | Method | Return | Description |
+| --- | --- | --- | --- |
+| **Create** | `mock.fn(name)` / `mock.on(name)` | `Mock` | Registers and returns a fluent `Mock` handle bound to `name`. |
+| **Stub** | `m.returns(val)` | `Mock` | Sets the default fallback return value. |
+| **Stub** | `m.returnsOnce(val)` | `Mock` | Enqueues a one-shot FIFO return value. |
+| **Stub** | `m.when(arg, val)` | `Mock` | Returns `val` when invoked with exact `arg`. |
+| **Stub** | `m.whenPrefix(prefix, val)` | `Mock` | Returns `val` when invoked with an argument starting with `prefix`. |
+| **Stub** | `m.whenContains(sub, val)` | `Mock` | Returns `val` when invoked with an argument containing `sub`. |
+| **Invoke** | `m.call(arg)` | `str` | Records `arg` and resolves the highest-priority stub. |
+| **Invoke** | `m.record(arg)` | `Mock` | Records an invocation without resolving a stub. |
+| **Inspect** | `m.name()` / `m.hasStub()` / `m.called()` / `m.callCount()` | `str` / `bool` / `int` | Reads metadata, stub state, and invocation counts. |
+| **Inspect** | `m.calledWith(a)` / `m.calledWithPrefix(p)` / `m.calledWithContains(s)` | `bool` | Checks whether any recorded call matched. |
+| **Inspect** | `m.firstArg()` / `m.lastArg()` / `m.argAt(i)` / `m.args()` | `str` / `list<str>` | Reads recorded argument history. |
+| **Verify** | `m.expectCalled()` / `m.expectNotCalled()` / `m.expectCalledOnce()` | `Mock` | Asserts invocation presence with formatted diagnostics (mock name + counts). |
+| **Verify** | `m.expectTimes(n)` / `m.expectAtLeast(n)` / `m.expectAtMost(n)` | `Mock` | Asserts exact or bounded call counts. |
+| **Verify** | `m.expectCalledWith(a)` / `m.expectNotCalledWith(a)` | `Mock` | Asserts exact argument presence or absence. |
+| **Verify** | `m.expectCalledWithPrefix(p)` / `m.expectCalledWithContains(s)` | `Mock` | Asserts prefix or substring argument matches. |
+| **Verify** | `m.expectFirstArg(a)` / `m.expectLastArg(a)` / `m.expectNthArg(i, a)` | `Mock` | Asserts positional call arguments. |
+| **Lifecycle** | `m.clearCalls()` / `m.clearStubs()` / `m.reset()` / `m.close()` | `Mock` / `nil` | Clears call history, clears stubs, or resets both (`close()` runs automatically on `with` exit). |
+
+## Module-Level `mock.*` Functions
+
+Every capability is also available as a standalone function under `mock.*` for lightweight seams and backward compatibility:
+
+- **Spy & inspect:** `mock.spy`, `mock.record`, `mock.callCount`, `mock.called`, `mock.calledWith`, `mock.calledWithPrefix`, `mock.calledWithContains`, `mock.firstArg`, `mock.lastArg`, `mock.argAt`, `mock.args`
+- **Stub & call:** `mock.stub`, `mock.stubOnce`, `mock.stubWhen`, `mock.stubWhenPrefix`, `mock.stubWhenContains`, `mock.hasStub`, `mock.call`
+- **Verify:** `mock.verifyCalled`, `mock.verifyNotCalled`, `mock.verifyCalledOnce`, `mock.verifyTimes`, `mock.verifyAtLeast`, `mock.verifyAtMost`, `mock.verifyCalledWith`, `mock.verifyNotCalledWith`, `mock.verifyCalledWithPrefix`, `mock.verifyCalledWithContains`, `mock.verifyLastArg`, `mock.verifyNthArg`
+- **Lifecycle:** `mock.clearCalls`, `mock.clearStubs`, `mock.reset`, `mock.resetAll`
+
+## Thread-Safe Spies Across `upflow` Workers
+
+The internal mock registry is synchronized with an atomic spinlock, making `m.record`, `m.call`, `mock.record`, and `mock.callCount` safe when handlers execute concurrently across multiple `upflow` worker threads.
+
+## Related Documentation
+
+- [Testing (`up test`)](../commands/test.md)
+- [up Reference Documentation](../REFERENCE.md)
+- [Language Guide](../LANGUAGE_GUIDE.md)

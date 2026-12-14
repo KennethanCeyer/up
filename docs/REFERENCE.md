@@ -1,0 +1,71 @@
+# `up` Reference Documentation
+
+Complete quick-reference index for the `up` language, built-in functions, standard library modules, `mock` testing API, and CLI commands. For narrative tutorials and design rationale, see the [Language Guide](./LANGUAGE_GUIDE.md) and the topic guides linked below.
+
+## Language and Runtime Guides
+
+| Topic | Document |
+| --- | --- |
+| Complete Language Tour | [docs/LANGUAGE_GUIDE.md](./LANGUAGE_GUIDE.md) |
+| Naming & Style Conventions | [docs/concepts/conventions.md](./concepts/conventions.md) |
+| Scope-Based Memory Model & `Weak<T>` / `readN` | [docs/concepts/memory_model.md](./concepts/memory_model.md) |
+| Concurrency (`up`/`down`, `FlowPool`, `Pipe`, `side`, `asyncio`) | [docs/concepts/concurrency.md](./concepts/concurrency.md) |
+| Type System (`enum`, `interface`, unions, `no` errors) | [docs/concepts/type_system.md](./concepts/type_system.md) |
+| Chaining, `upquery`, `.lazy()`, and `watch` Streams | [docs/concepts/chaining_and_upquery.md](./concepts/chaining_and_upquery.md) |
+| Built-ins & Core Methods | [docs/concepts/builtins.md](./concepts/builtins.md) |
+| Annotations (`@...`) & Compile-Time `reflect` | [docs/concepts/annotations.md](./concepts/annotations.md) |
+| Networking (`tcp`, `udp`, `net`, `http`) & Crypto | [docs/concepts/networking.md](./concepts/networking.md) |
+| Mocking, Spies & Fluent `Mock` Handles | [docs/concepts/mocking.md](./concepts/mocking.md) |
+
+## CLI Command Reference
+
+| Command | Summary | Guide |
+| --- | --- | --- |
+| `up run [-O0\|-O2\|-O3] <file.up>` | Compile and execute a source file | [run_and_build.md](./commands/run_and_build.md) |
+| `up build [-O0\|-O2\|-O3] [-o out] [--target t] <file.up>` | Build a native binary (supports `x86_64-windows-gnu` cross-compile) | [run_and_build.md](./commands/run_and_build.md) |
+| `up check <file.up>` | Run lexer, parser, type checker, and borrow checker without codegen | [run_and_build.md](./commands/run_and_build.md) |
+| `up emit-llvm [-o out.ll] <file.up>` | Emit pruned LLVM 18 IR | [run_and_build.md](./commands/run_and_build.md) |
+| `up test [--coverage] [--cov-profile f] [-f pat] [--no-cache] [paths...]` | Run `test "..."` suites in parallel with native statement coverage | [test.md](./commands/test.md) |
+| `up lint [paths...]` | Enforce `camelCase` / `PascalCase`, `readN` loops, and cycle rules | [lint.md](./commands/lint.md) |
+| `up doc [paths...] [-o dir] [--single f] [--check] [--min-coverage N]` | Generate Markdown/JSON API docs and verify docstring coverage | [doc.md](./commands/doc.md) |
+| `up pkg <init\|add\|install\|remove\|list>` | Manage `upkg.toml`, `$UP_PKG_DIR` (`~/.up/pkg`), and `up.lock` | [pkg_and_lsp.md](./commands/pkg_and_lsp.md) |
+| `up repl` | Start persistent LLVM 18 interactive REPL | [repl.md](./commands/repl.md) |
+| `up lsp` | Start stdio Language Server Protocol server | [pkg_and_lsp.md](./commands/pkg_and_lsp.md) |
+
+## Test Assertion Built-Ins
+
+| Function | Behavior |
+| --- | --- |
+| `assert cond [, msg]` | Fails the test if `cond` is false |
+| `assertTrue(cond)` / `assertFalse(cond)` | Boolean assertions |
+| `assertEq(actual, expected)` / `assertNe(actual, unexpected)` | Structural equality / inequality assertions |
+| `assertGt(a, b)` / `assertGe(a, b)` / `assertLt(a, b)` / `assertLe(a, b)` | Ordering assertions |
+| `assertNoLeak()` | Fails if live managed heap allocations (`memLive()`) are non-zero |
+
+## Standard Library Modules
+
+Import any standard library module by its lowercase name (`import json`, `import mock`, `import tcp`):
+
+| Module | Key APIs | Guide |
+| --- | --- | --- |
+| `mock` | Fluent `Mock` handle (`mock.fn(name)` / `with mock.fn(name) as m`), `.returns`, `.returnsOnce`, `.when`, `.whenPrefix`, `.whenContains`, `.expectCalled`, `.expectTimes`, `.expectAtLeast`, `.expectAtMost`, `.expectCalledWith`, `.expectCalledWithPrefix`, `.expectCalledWithContains`, `.expectFirstArg`, `.expectLastArg`, `.expectNthArg`, `.clearCalls`, `.clearStubs`, `.reset`, plus module-level `mock.*` helpers | [mocking.md](./concepts/mocking.md) |
+| `json` | `json.parse`, `json.object`, `json.array`, `.get`, `.at`, `.has`, `.kind`, `.asStr`, `.asInt`, `.asBool`, `.setStr`, `.setInt`, `.setBool`, `.set`, `.push`, `.keys`, `.stringify` | [builtins.md](./concepts/builtins.md) |
+| `crypto` | `sha256`, `hmacSha256`, `base64Encode`, `base64Decode`, `hexEncode`, `hexDecode`, `randomHex`, `constEq`, AEAD primitives | [networking.md](./concepts/networking.md) |
+| `net` / `tcp` / `udp` / `http` | `TcpListener`, `TcpStream`, `UdpSocket`, `net.bindReusePort`, `net.connect`, `net.readFd`, `net.writeAllFd`, `net.writev2`, `net.sendfile`, `http.get`, `http.post` | [networking.md](./concepts/networking.md) |
+| `asyncio` | Non-blocking `epoll` / `WSAPoll` event loop (`loopCreate`, `loopAdd`, `loopMod`, `loopDel`, `loopWait`, `loopClose`) | [concurrency.md](./concepts/concurrency.md) |
+| `cancel` | Lock-free hierarchical cancellation tokens (`newRoot`, `newChild`, `trigger`, `triggerReason`, `isCancelled`, `setDeadlineMs`, `release`) | [concurrency.md](./concepts/concurrency.md) |
+| `atomic` | Lock-free atomic integer counters and CAS operations | [concurrency.md](./concepts/concurrency.md) |
+| `file` / `path` / `os` / `process` / `io` | `file.open`, `file.readAll`, `file.writeAll`, `file.exists`, `os.args`, `os.env`, `os.exit`, `process.exec`, `process.capture`, `io.print`, `io.flush` | [builtins.md](./concepts/builtins.md) |
+| `term` | Terminal dimensions, TTY detection, raw mode, ANSI colors, line reading (`readLinePrompt`, `eof`), and PTY (`ptySpawn`, `ptyWrite`, `ptyResize`, `ptyClose`) | [builtins.md](./concepts/builtins.md) |
+| `reflect` | Compile-time `@` annotation metadata (`annotationsJson`) and O(1) handler dispatch (`invokeId`, `invoke`) | [annotations.md](./concepts/annotations.md) |
+| `time` / `date` / `math` / `random` / `regex` / `strings` / `bytes` / `log` / `errors` / `signal` / `pipe` / `lock` / `dynlib` | Timers (`nowMs`, `nowUs`, `sleepMs`), math, PRNG, regex matching, string/byte buffers, structured logging, POSIX signals, typed pipes, mutexes, dynamic C library FFI | [builtins.md](./concepts/builtins.md) |
+
+## Core Type Methods
+
+| Type | Common Methods |
+| --- | --- |
+| `str` | `.trim()`, `.toLower()`, `.toUpper()`, `.split(sep)`, `.contains(sub)`, `.startsWith(pre)`, `.endsWith(suf)`, `.indexOf(sub)`, `.replace(old, new)`, `.readN(off, n)`, `.byteAt(i)`, `.toInt()`, `.toFloat()`, `.toBytes()` |
+| `list<T>` | `.push(v)`, `.pop()`, `.readN(off, n)`, `.clear()`, `.lazy()`, `.parallel(n)` |
+| `Map<K, V>` | `.has(k)`, `.delete(k)`, `.take(k)`, `.keys()`, `.len()` |
+| `StrBuf` | `.append(s)`, `.appendByte(b)`, `.str()`, `.len()`, `.clear()` |
+| `Mock` | `.returns(v)`, `.returnsOnce(v)`, `.when(a, v)`, `.whenPrefix(p, v)`, `.whenContains(s, v)`, `.call(a)`, `.record(a)`, `.expectCalled()`, `.expectTimes(n)`, `.expectCalledWith(a)`, `.clearCalls()`, `.clearStubs()`, `.reset()`, `.close()` |

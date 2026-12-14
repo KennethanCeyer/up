@@ -8,21 +8,24 @@ Declare tests directly inside `*_test.up` files (or alongside code) with `test "
 
 ```up
 test "conversion chains" {
-    assert_eq((3.14159).toFloat(2), "3.14")
+    assertEq((3.14159).toFloat(2), "3.14")
     bs = "hello".toBytes()
-    assert_eq(bs.len(), 5)
-    assert_eq(bs.to<str>(), "hello")
-    assert_no_leak()
+    assertEq(bs.len(), 5)
+    assertEq(bs.to<str>(), "hello")
+    assertNoLeak()
 }
 
-test "arithmetic" => assert_eq(2 + 2, 4)
+test "arithmetic" => assertEq(2 + 2, 4)
 ```
 
-Built-in test helpers:
+Built-in test assertions:
 - `assert cond, "message"`: fails with the message when `cond` is false.
-- `assert_eq(actual, expected)`: fails when values differ.
-- `assert_ne(actual, unexpected)`: fails when values are equal.
-- `assert_no_leak()`: fails if `memLive()` is non-zero.
+- `assertTrue(cond)` / `assertFalse(cond)`: boolean assertions.
+- `assertEq(actual, expected)` / `assertNe(actual, unexpected)`: equality and inequality assertions.
+- `assertGt(a, b)` / `assertGe(a, b)` / `assertLt(a, b)` / `assertLe(a, b)`: ordering assertions.
+- `assertNoLeak()`: fails if `memLive()` is non-zero.
+
+For spies, stubs, and `with mock.fn(...) as m` scoped mocking, see [Mocking, Spies & Stubs](../concepts/mocking.md). For the full standard library and built-in index, see [up Reference Documentation](../REFERENCE.md).
 
 ## Running Tests
 

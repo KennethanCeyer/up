@@ -616,7 +616,7 @@ class Codegen {
 
     func isHeapHandle(t: str) -> bool {
         b = this.stripOpt(t)
-        if b == "int" || b == "float" || b == "bool" || b == "str" || b == "nil" { return false }
+        if b == "int" || b == "float" || b == "bool" || b == "str" || b == "Mock" || b == "nil" { return false }
         if this.tc.enumIsStr.has(b) { return false }
         if b.startsWith("upflow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
         return true
@@ -628,7 +628,7 @@ class Codegen {
         if b == "int" { return "i64" }
         if b == "float" { return "double" }
         if b == "bool" { return "i1" }
-        if b == "str" { return "ptr" }
+        if b == "str" || b == "Mock" { return "ptr" }
         if b == "StrSpan" || b.startsWith("Span<") { return "%UpSpan" }
         if this.tc.enumIsStr.has(b) {
             if this.tc.enumIsStr[b] == 1 { return "ptr" }
@@ -645,7 +645,7 @@ class Codegen {
 
     func elemKind(t: str) -> int {
         b = this.stripOpt(t)
-        if b == "str" { return 2 }
+        if b == "str" || b == "Mock" { return 2 }
         if this.isHeapHandle(b) { return 1 }
         return 0
     }
@@ -1514,8 +1514,13 @@ entry:
                 ap = this.cleanVar[i]
                 ct = this.cleanTy[i]
                 cv = this.nextTmp()
-                this.emit(cv + " = load i64, ptr " + ap)
-                this.emit("call void @u_" + ct + "__close(i64 " + cv + ")")
+                if ct == "Mock" {
+                    this.emit(cv + " = load ptr, ptr " + ap)
+                    this.emit("call void @up_mock_reset(ptr " + cv + ")")
+                } else {
+                    this.emit(cv + " = load i64, ptr " + ap)
+                    this.emit("call void @u_" + ct + "__close(i64 " + cv + ")")
+                }
             } else if k == 3 {
                 this.emit("call void @up_try_pop()")
                 finId = this.cleanNode[i]
@@ -3145,7 +3150,8 @@ entry:
             if n.s1 != "" {
                 this.bindVar(n.s1, ap, rt, wSc)
             }
-            hasClose = this.tc.clsIds.has(baseRt) && this.tc.fnRets.has(baseRt + "__close")
+            isMockClose = baseRt == "Mock"
+            hasClose = isMockClose || (this.tc.clsIds.has(baseRt) && this.tc.fnRets.has(baseRt + "__close"))
             if hasClose {
                 this.pushCleanup(2, -1, 0, ap, baseRt)
                 wjb = this.nextTmp()
@@ -3176,8 +3182,13 @@ entry:
                 this.emit(wpsc + " = call i32 @up_scope_parent(i32 " + wSc + ")")
                 this.emit("call void @up_promote(i64 " + weh + ", i32 " + wpsc + ")")
                 wcv = this.nextTmp()
-                this.emit(wcv + " = load i64, ptr " + ap)
-                this.emit("call void @u_" + baseRt + "__close(i64 " + wcv + ")")
+                if isMockClose {
+                    this.emit(wcv + " = load ptr, ptr " + ap)
+                    this.emit("call void @up_mock_reset(ptr " + wcv + ")")
+                } else {
+                    this.emit(wcv + " = load i64, ptr " + ap)
+                    this.emit("call void @u_" + baseRt + "__close(i64 " + wcv + ")")
+                }
                 this.emit("call void @up_scope_exit(i32 " + wSc + ")")
                 this.emit("call void @up_throw_error(i64 " + weh + ", i32 " + str(n.line) + ", i32 1)")
                 this.emit("unreachable")
@@ -6898,6 +6909,13 @@ entry:
                 }
             }
             if mod == "mock" {
+                if m == "fn" || m == "on" || m == "create" {
+                    nm = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_mock_handle(ptr " + nm + ")")
+                    this.lastType = "Mock"
+                    return r
+                }
                 if m == "spy" {
                     nm = this.emitExpr(n.kids[0])
                     this.emit("call void @up_mock_spy(ptr " + nm + ")")
@@ -6931,6 +6949,22 @@ entry:
                     ag = this.emitExpr(n.kids[1])
                     rv = this.emitExpr(n.kids[2])
                     this.emit("call void @up_mock_stub_when(ptr " + nm + ", ptr " + ag + ", ptr " + rv + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "stub_when_prefix" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    rv = this.emitExpr(n.kids[2])
+                    this.emit("call void @up_mock_stub_when_prefix(ptr " + nm + ", ptr " + ag + ", ptr " + rv + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "stub_when_contains" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    rv = this.emitExpr(n.kids[2])
+                    this.emit("call void @up_mock_stub_when_contains(ptr " + nm + ", ptr " + ag + ", ptr " + rv + ")")
                     this.lastType = "nil"
                     return "0"
                 }
@@ -6972,6 +7006,29 @@ entry:
                     this.lastType = "bool"
                     return r
                 }
+                if m == "called_with_prefix" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i1 @up_mock_called_with_prefix(ptr " + nm + ", ptr " + ag + ")")
+                    this.lastType = "bool"
+                    return r
+                }
+                if m == "called_with_contains" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i1 @up_mock_called_with_contains(ptr " + nm + ", ptr " + ag + ")")
+                    this.lastType = "bool"
+                    return r
+                }
+                if m == "first_arg" {
+                    nm = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_mock_first_arg(ptr " + nm + ")")
+                    this.lastType = "str"
+                    return r
+                }
                 if m == "last_arg" {
                     nm = this.emitExpr(n.kids[0])
                     r = this.nextTmp()
@@ -7006,6 +7063,12 @@ entry:
                     this.lastType = "nil"
                     return "0"
                 }
+                if m == "verify_called_once" {
+                    nm = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_mock_verify_times(ptr " + nm + ", i64 1, i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
                 if m == "verify_times" {
                     nm = this.emitExpr(n.kids[0])
                     ex = this.emitExpr(n.kids[1])
@@ -7013,10 +7076,72 @@ entry:
                     this.lastType = "nil"
                     return "0"
                 }
+                if m == "verify_at_least" {
+                    nm = this.emitExpr(n.kids[0])
+                    ex = this.emitExpr(n.kids[1])
+                    this.emit("call void @up_mock_verify_at_least(ptr " + nm + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "verify_at_most" {
+                    nm = this.emitExpr(n.kids[0])
+                    ex = this.emitExpr(n.kids[1])
+                    this.emit("call void @up_mock_verify_at_most(ptr " + nm + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
                 if m == "verify_called_with" {
                     nm = this.emitExpr(n.kids[0])
                     ag = this.emitExpr(n.kids[1])
                     this.emit("call void @up_mock_verify_called_with(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "verify_not_called_with" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    this.emit("call void @up_mock_verify_not_called_with(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "verify_called_with_prefix" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    this.emit("call void @up_mock_verify_called_with_prefix(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "verify_called_with_contains" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    this.emit("call void @up_mock_verify_called_with_contains(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "verify_last_arg" {
+                    nm = this.emitExpr(n.kids[0])
+                    ag = this.emitExpr(n.kids[1])
+                    this.emit("call void @up_mock_verify_last_arg(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "verify_nth_arg" {
+                    nm = this.emitExpr(n.kids[0])
+                    ix = this.emitExpr(n.kids[1])
+                    ag = this.emitExpr(n.kids[2])
+                    this.emit("call void @up_mock_verify_nth_arg(ptr " + nm + ", i64 " + ix + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "clear_calls" {
+                    nm = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_mock_clear_calls(ptr " + nm + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "clear_stubs" {
+                    nm = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_mock_clear_stubs(ptr " + nm + ")")
                     this.lastType = "nil"
                     return "0"
                 }
@@ -8247,6 +8372,221 @@ entry:
                 this.emit(r + " = call ptr @up_json_stringify(i64 " + recv + ")")
                 this.lastType = "str"
                 return r
+            }
+        }
+        # First-class fluent Mock handle methods (`m = mock.fn("name")` / `with m = mock.fn("name")`)
+        if !this.tc.clsIds.has(this.stripOpt(rt)) && this.stripOpt(rt) == "Mock" {
+            if m == "name" {
+                this.lastType = "str"
+                return recv
+            }
+            if m == "returns" || m == "stub" {
+                rv = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_stub(ptr " + recv + ", ptr " + rv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "returns_once" || m == "stub_once" {
+                rv = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_stub_once(ptr " + recv + ", ptr " + rv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "when" || m == "stub_when" {
+                ag = this.emitExpr(n.kids[0])
+                rv = this.emitExpr(n.kids[1])
+                this.emit("call void @up_mock_stub_when(ptr " + recv + ", ptr " + ag + ", ptr " + rv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "when_prefix" || m == "stub_when_prefix" {
+                ag = this.emitExpr(n.kids[0])
+                rv = this.emitExpr(n.kids[1])
+                this.emit("call void @up_mock_stub_when_prefix(ptr " + recv + ", ptr " + ag + ", ptr " + rv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "when_contains" || m == "stub_when_contains" {
+                ag = this.emitExpr(n.kids[0])
+                rv = this.emitExpr(n.kids[1])
+                this.emit("call void @up_mock_stub_when_contains(ptr " + recv + ", ptr " + ag + ", ptr " + rv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "record" {
+                ag = this.internStr("")
+                if len(n.kids) >= 1 { ag = this.emitExpr(n.kids[0]) }
+                this.emit("call void @up_mock_record(ptr " + recv + ", ptr " + ag + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "call" {
+                ag = this.internStr("")
+                if len(n.kids) >= 1 { ag = this.emitExpr(n.kids[0]) }
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_mock_call(ptr " + recv + ", ptr " + ag + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "has_stub" {
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_mock_has_stub(ptr " + recv + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "called" {
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_mock_called(ptr " + recv + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "call_count" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_mock_call_count(ptr " + recv + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "called_with" {
+                ag = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_mock_called_with(ptr " + recv + ", ptr " + ag + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "called_with_prefix" {
+                ag = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_mock_called_with_prefix(ptr " + recv + ", ptr " + ag + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "called_with_contains" {
+                ag = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_mock_called_with_contains(ptr " + recv + ", ptr " + ag + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "first_arg" {
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_mock_first_arg(ptr " + recv + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "last_arg" {
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_mock_last_arg(ptr " + recv + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "arg_at" {
+                ix = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_mock_arg_at(ptr " + recv + ", i64 " + ix + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "args" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_mock_args(ptr " + recv + ")")
+                this.lastType = "list<str>"
+                return r
+            }
+            if m == "expect_called" || m == "verify_called" {
+                this.emit("call void @up_mock_verify_called(ptr " + recv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_not_called" || m == "verify_not_called" {
+                this.emit("call void @up_mock_verify_not_called(ptr " + recv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_called_once" || m == "verify_called_once" {
+                this.emit("call void @up_mock_verify_times(ptr " + recv + ", i64 1, i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_times" || m == "verify_times" {
+                ex = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_times(ptr " + recv + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_at_least" || m == "verify_at_least" {
+                ex = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_at_least(ptr " + recv + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_at_most" || m == "verify_at_most" {
+                ex = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_at_most(ptr " + recv + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_called_with" || m == "verify_called_with" {
+                ag = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_called_with(ptr " + recv + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_not_called_with" || m == "verify_not_called_with" {
+                ag = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_not_called_with(ptr " + recv + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_called_with_prefix" || m == "verify_called_with_prefix" {
+                ag = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_called_with_prefix(ptr " + recv + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_called_with_contains" || m == "verify_called_with_contains" {
+                ag = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_called_with_contains(ptr " + recv + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_first_arg" {
+                ag = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_nth_arg(ptr " + recv + ", i64 0, ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_last_arg" || m == "verify_last_arg" {
+                ag = this.emitExpr(n.kids[0])
+                this.emit("call void @up_mock_verify_last_arg(ptr " + recv + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "expect_nth_arg" || m == "verify_nth_arg" {
+                ix = this.emitExpr(n.kids[0])
+                ag = this.emitExpr(n.kids[1])
+                this.emit("call void @up_mock_verify_nth_arg(ptr " + recv + ", i64 " + ix + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "clear_calls" {
+                this.emit("call void @up_mock_clear_calls(ptr " + recv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "clear_stubs" {
+                this.emit("call void @up_mock_clear_stubs(ptr " + recv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "reset" {
+                this.emit("call void @up_mock_reset(ptr " + recv + ")")
+                this.lastType = "Mock"
+                return recv
+            }
+            if m == "close" {
+                this.emit("call void @up_mock_reset(ptr " + recv + ")")
+                this.lastType = "nil"
+                return "0"
             }
         }
         # bytes methods
