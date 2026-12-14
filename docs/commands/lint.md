@@ -14,7 +14,7 @@ When passed one or more directories, `up lint` discovers all `.up` files recursi
 
 | Rule | What it checks |
 | --- | --- |
-| `naming/camel-case` | Functions, methods, fields, parameters, and variables use `camelCase` (`UPPER_SNAKE_CASE` allowed for constants). |
+| `naming/camel-case` | Functions, methods, fields, parameters, variables, and `@` decorators/annotations use `camelCase` (`UPPER_SNAKE_CASE` allowed for constants). See [Naming and Style Conventions](../concepts/conventions.md). |
 | `naming/pascal-case` | Classes and `enum` declarations use `PascalCase`. |
 | `perf/prefer-read-n` | Flags heap-allocating `slice()` calls inside `for`/`while` loops where zero-copy `readN(offset, n)` applies. |
 | `memory/strong-cycle` | Detects mutual strong class-field cycles (`A <-> B`) and notes where `Weak<T>` can break non-owning back-edges. |

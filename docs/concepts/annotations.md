@@ -4,13 +4,13 @@
 
 ## Syntax
 
-Annotations start with `@` followed by a PascalCase identifier (or dotted qualified name) and an optional argument list:
+Annotations (decorators) start with `@` followed by a `camelCase` identifier (or dotted qualified name where every segment is `camelCase`) and an optional argument list:
 
 ```up
-@Marker
-@Controller("/api/v1/users")
-@ApiParam(name = "id", in = "path", type = "string", required = true)
-@RateLimit(100, windowSec = 60)
+@marker
+@routeGroup("/api/v1/users")
+@apiParam(name = "id", in = "path", type = "string", required = true)
+@rateLimit(100, windowSec = 60)
 ```
 
 ### Supported Targets
@@ -38,7 +38,7 @@ Positional and named (`key = value`) arguments may be freely combined inside `(.
 - **Null**: `nil`
 - **Identifiers / dotted names**: `UserDto`, `Status.Ok` (serialized as string names)
 
-Keywords such as `in` or `type` are accepted as named argument keys (for example, `@ApiParam(name = "id", in = "path", type = "string")`).
+Keywords such as `in` or `type` are accepted as named argument keys (for example, `@apiParam(name = "id", in = "path", type = "string")`).
 
 ## Compile-Time Introspection (`import reflect`)
 
@@ -56,7 +56,7 @@ Each entry in `reflect.annotationsJson()` has the following shape:
 
 ```json
 {
-  "name": "ApiParam",
+  "name": "apiParam",
   "kind": "method",
   "owner": "UserController",
   "target": "getUser",
@@ -80,20 +80,20 @@ import reflect
 import json
 
 class UserDto {
-    @SchemaField(type = "string", required = true, example = "42")
+    @schemaField(type = "string", required = true, example = "42")
     id: str
 
-    @SchemaField(type = "string", required = true, example = "Ada Lovelace")
+    @schemaField(type = "string", required = true, example = "Ada Lovelace")
     name: str
 }
 
-@Controller("/api/v1/users")
-@ApiTag("users", description = "User management endpoints")
+@routeGroup("/api/v1/users")
+@apiTag("users", description = "User management endpoints")
 class UserController {
-    @Get("/:id")
-    @ApiSummary("Fetch a user by ID")
-    @ApiParam(name = "id", in = "path", type = "string", required = true)
-    @ApiResponse(status = 200, schema = "UserDto", description = "User found")
+    @get("/:id")
+    @apiSummary("Fetch a user by ID")
+    @apiParam(name = "id", in = "path", type = "string", required = true)
+    @apiResponse(status = 200, schema = "UserDto", description = "User found")
     func getUser(id: str) -> str {
         return "{\"id\":\"" + id + "\"}"
     }
@@ -108,4 +108,4 @@ func main() {
 
 ## Linting Rules
 
-`up lint` validates that annotation names use PascalCase (`naming/pascal-case`). For dotted annotations such as `@http.Get`, the final segment (`Get`) is checked.
+`up lint` validates that decorator/annotation names use `camelCase` (`naming/camel-case`). For dotted decorators such as `@http.get`, every dot-separated segment (`http`, `get`) is checked. See [Naming and Style Conventions](./conventions.md) for the full language convention guide.

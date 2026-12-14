@@ -10,7 +10,7 @@ Tracing garbage collectors introduce pause windows and extra heap overhead, whil
 
 ## Expressive, Consistent Syntax (`camelCase`)
 
-`up` uses `camelCase` for functions, methods, fields, and variables and `PascalCase` for classes, interfaces, and enums (`up lint` enforces these rules statically). Left-to-right chaining (`.toFloat(2)`, `.toBytes()`, `.to<T>()`, `.readN(offset, n)`), single-line `=>` bodies, destructuring, `match` statements, first-class `enum` declarations, multi-line strings, and template interpolation keep common code direct. See [Chaining and upquery](./chaining_and_upquery.md).
+`up` uses `camelCase` for functions, methods, fields, variables, and `@` decorators, and `PascalCase` for classes, interfaces, and enums (`up lint` enforces these rules statically; see [Naming and Style Conventions](./conventions.md)). Left-to-right chaining (`.toFloat(2)`, `.toBytes()`, `.to<T>()`, `.readN(offset, n)`), single-line `=>` bodies, destructuring, `match` statements, first-class `enum` declarations, multi-line strings, and template interpolation keep common code direct. See [Chaining and upquery](./chaining_and_upquery.md).
 
 ## Concurrency Built Into the Language
 
