@@ -3,6 +3,7 @@
 import os
 import file
 import process
+import json
 
 func pkgShellQuote(s: str) -> str {
     sb = StrBuf()
@@ -391,9 +392,100 @@ func pkgInstall(dir: str, updateExisting: bool) -> int {
     return 0
 }
 
+func pkgRegistryUrl() -> str {
+    envUrl = os.env("UPKG_REGISTRY_URL").trim()
+    if envUrl != "" {
+        return pkgStripTrailingSlash(envUrl)
+    }
+    return "https://upkg.uplang.dev"
+}
+
+func pkgFetchText(url: str) -> str {
+    if url.startsWith("file://") {
+        fp = url.readN(7, len(url) - 7).toStr()
+        if !file.exists(fp) { return "" }
+        return file.readAll(fp)
+    }
+    return process.capture("curl -fsSL --max-time 10 " + pkgShellQuote(url) + " 2>/dev/null")
+}
+
+func pkgResolveRegistrySpec(shortSpec: str) -> list<str> {
+    out = list<str>()
+    s = shortSpec.trim()
+    if s == "" || s.contains("/") { return out }
+    pkgName = s
+    reqRef = ""
+    atIdx = s.indexOf("@")
+    if atIdx > 0 {
+        pkgName = s.readN(0, atIdx).toStr().trim()
+        reqRef = s.readN(atIdx + 1, len(s) - atIdx - 1).toStr().trim()
+    }
+    if pkgName == "" { return out }
+    url = pkgRegistryUrl() + "/p/" + pkgName + ".json"
+    raw = pkgFetchText(url).trim()
+    if raw == "" { return out }
+    doc = json.parse(raw)
+    if !doc.isValid() || doc.kind() != "object" { return out }
+    repo = doc.get("repo").asStr().trim()
+    spec = doc.get("spec").asStr().trim()
+    resolvedName = doc.get("name").asStr().trim()
+    if resolvedName == "" { resolvedName = pkgName }
+    finalSpec = spec
+    if reqRef != "" && repo != "" {
+        finalSpec = repo + "@" + reqRef
+    } else if finalSpec == "" && repo != "" {
+        finalSpec = repo
+    }
+    if finalSpec == "" { return out }
+    out.push(resolvedName)
+    out.push(finalSpec)
+    return out
+}
+
+func pkgSearch(query: str) -> int {
+    url = pkgRegistryUrl() + "/index.json"
+    raw = pkgFetchText(url).trim()
+    if raw == "" {
+        print("error: could not fetch upkg index from", url)
+        return 1
+    }
+    doc = json.parse(raw)
+    if !doc.isValid() || doc.kind() != "object" {
+        print("error: invalid upkg index JSON from", url)
+        return 1
+    }
+    arr = doc.get("packages")
+    if !arr.isValid() || arr.kind() != "array" {
+        print("no packages found in registry")
+        return 0
+    }
+    q = query.trim().toLower()
+    matched = 0
+    for i in range(arr.len()) {
+        p = arr.at(i)
+        nm = p.get("name").asStr()
+        ver = p.get("version").asStr()
+        cat = p.get("category").asStr()
+        desc = p.get("description").asStr()
+        own = p.get("owner").asStr()
+        if q != "" {
+            hit = nm.toLower().contains(q) || desc.toLower().contains(q) || cat.toLower().contains(q) || own.toLower().contains(q)
+            if !hit { continue }
+        }
+        print(nm + " v" + ver + " [" + cat + "] - " + desc)
+        matched += 1
+    }
+    if matched == 0 {
+        print("no packages matched:", query)
+    } else {
+        print(str(matched) + " package(s) found. Install with: up pkg add <name>")
+    }
+    return 0
+}
+
 func pkgRunCli(args: list<str>, startIdx: int) -> int {
     if startIdx >= len(args) {
-        print("upkg commands: init [name], add [--dev] [name] <url>, install [--update], remove <name>, list")
+        print("upkg commands: init [name], search [query], add [--dev] <name|repo> [url], install [--update], remove <name>, list")
         return 0
     }
     sub = args[startIdx]
@@ -401,6 +493,11 @@ func pkgRunCli(args: list<str>, startIdx: int) -> int {
         nm = ""
         if startIdx + 1 < len(args) { nm = args[startIdx + 1] }
         return pkgInit(".", nm)
+    }
+    if sub == "search" {
+        q = ""
+        if startIdx + 1 < len(args) { q = args[startIdx + 1] }
+        return pkgSearch(q)
     }
     if sub == "add" {
         isDev = false
@@ -410,13 +507,21 @@ func pkgRunCli(args: list<str>, startIdx: int) -> int {
             idx += 1
         }
         if idx >= len(args) {
-            print("usage: up pkg add [--dev] [name] <url>")
+            print("usage: up pkg add [--dev] <name|repo> [url]")
             return 1
         }
         if idx + 1 >= len(args) {
             spec = args[idx]
+            if !spec.contains("/") {
+                resolved = pkgResolveRegistrySpec(spec)
+                if len(resolved) == 2 {
+                    return pkgAdd(".", resolved[0], resolved[1], isDev)
+                }
+                print("error: package not found in upkg registry:", spec)
+                return 1
+            }
             inferred = pkgInferNameFromSpec(spec)
-            if inferred == "" || !spec.contains("/") {
+            if inferred == "" {
                 print("usage: up pkg add [--dev] <name> <url>")
                 return 1
             }
