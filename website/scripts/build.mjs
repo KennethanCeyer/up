@@ -10,8 +10,9 @@ const ssrDir = path.join(rootDir, ".ssr");
 const cacheDir = path.join(rootDir, ".cache");
 const SITE_URL = "https://uplang.dev";
 const UPX_RELEASE_URL =
+  process.env.UPTRANS_DOWNLOAD_URL ||
   process.env.UPX_DOWNLOAD_URL ||
-  "https://github.com/KennethanCeyer/upx/releases/download/v0.1.0/upx-linux-x86_64";
+  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.1.0/uptrans-linux-x86_64";
 
 function isExecutable(filePath) {
   try {
