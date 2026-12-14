@@ -282,8 +282,15 @@ class Parser {
                 continue
             }
             if t.kind == TokKind.KwFunc || t.kind == TokKind.KwSide {
-                if t.kind == TokKind.KwSide { this.adv() }
+                isSide = false
+                if t.kind == TokKind.KwSide {
+                    isSide = true
+                    this.adv()
+                }
                 fid = this.parseFunc("")
+                if isSide {
+                    this.nodes[fid].i1 = 2
+                }
                 this.funcs.push(fid)
                 continue
             }
@@ -398,18 +405,50 @@ class Parser {
         return cid
     }
 
+    func sanitizeRecvType(t: str) -> str {
+        sb = StrBuf()
+        for i in range(len(t)) {
+            b = t.byteAt(i)
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                sb.appendByte(byte(b))
+            } else {
+                sb.append("_")
+            }
+        }
+        return sb.str()
+    }
+
     func parseFunc(clsName: str) -> int {
         t0 = this.expect(TokKind.KwFunc)
-        fname = this.expect(TokKind.Ident).val
+        recvType = ""
+        fname = ""
+        if clsName == "" {
+            if this.cur().kind == TokKind.LBracket || (this.cur().kind == TokKind.Ident && (this.peek(1).kind == TokKind.Dot || this.peek(1).kind == TokKind.Lt)) {
+                recvType = this.parseTypeStr()
+                this.expect(TokKind.Dot)
+                fname = this.expect(TokKind.Ident).val
+            } else {
+                fname = this.expect(TokKind.Ident).val
+            }
+        } else {
+            fname = this.expect(TokKind.Ident).val
+        }
         fullName = fname
+        fnFlag = 0
         if clsName != "" {
             fullName = clsName + "__" + fname
+        } else if recvType != "" {
+            fullName = "__recv_" + this.sanitizeRecvType(recvType) + "__" + fname
+            fnFlag = 3
         }
         this.expect(TokKind.LParen)
-        fid = this.addNode(NodeKind.FuncDecl, fullName, "nil", 0, -1, -1, -1, t0.line, t0.file)
+        fid = this.addNode(NodeKind.FuncDecl, fullName, "nil", fnFlag, -1, -1, -1, t0.line, t0.file)
         if clsName != "" {
             this.pushS(fid, "this")
             this.pushT(fid, clsName)
+        } else if recvType != "" {
+            this.pushS(fid, "this")
+            this.pushT(fid, recvType)
         }
         while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
             pname = this.expect(TokKind.Ident).val
@@ -909,6 +948,11 @@ class Parser {
             sub = this.parsePostfix()
             return this.addNode(NodeKind.DownFlow, "", "", 0, sub, -1, -1, t.line, t.file)
         }
+        if t.kind == TokKind.KwSide {
+            this.adv()
+            sub = this.parsePostfix()
+            return this.addNode(NodeKind.SideCall, "", "", 0, sub, -1, -1, t.line, t.file)
+        }
         return this.parsePostfix()
     }
 
@@ -1001,6 +1045,48 @@ class Parser {
         if t.kind == TokKind.KwNil {
             this.adv()
             return this.addNode(NodeKind.NilLit, "", "", 0, -1, -1, -1, t.line, t.file)
+        }
+        # SQL-like upquery expression: from x in xs [where cond] [orderby key [asc|desc]] [skip n] [take n] select proj
+        if t.kind == TokKind.KwFrom {
+            this.adv()
+            vname = this.expect(TokKind.Ident).val
+            this.expect(TokKind.KwIn)
+            srcE = this.parseExpr()
+            whereE = -1
+            orderE = -1
+            orderDir = "asc"
+            skipE = -1
+            takeE = -1
+            if this.cur().kind == TokKind.KwWhere {
+                this.adv()
+                whereE = this.parseExpr()
+            }
+            if this.cur().kind == TokKind.Ident && this.cur().val == "orderby" {
+                this.adv()
+                orderE = this.parseExpr()
+                if this.cur().kind == TokKind.Ident && (this.cur().val == "asc" || this.cur().val == "desc") {
+                    orderDir = this.adv().val
+                }
+            }
+            if this.cur().kind == TokKind.Ident && this.cur().val == "skip" {
+                this.adv()
+                skipE = this.parseExpr()
+            }
+            if this.cur().kind == TokKind.Ident && this.cur().val == "take" {
+                this.adv()
+                takeE = this.parseExpr()
+            }
+            if this.cur().kind == TokKind.Ident && this.cur().val == "select" {
+                this.adv()
+            } else {
+                this.addErr("E_PARSE", "expected 'select' in upquery expression", "add `select <expr>` to finish the upquery", this.cur())
+            }
+            selE = this.parseExpr()
+            qid = this.addNode(NodeKind.UpQuery, vname, orderDir, 0, srcE, whereE, selE, t.line, t.file)
+            this.pushKid(qid, orderE)
+            this.pushKid(qid, skipE)
+            this.pushKid(qid, takeE)
+            return qid
         }
         # Parenthesized expr or tuple literal `(a, b, ...)`
         if t.kind == TokKind.LParen {

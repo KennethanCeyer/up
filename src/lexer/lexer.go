@@ -113,6 +113,19 @@ func (l *Lexer) advance() byte {
 	return ch
 }
 
+func hexVal(b byte) int {
+	if b >= '0' && b <= '9' {
+		return int(b - '0')
+	}
+	if b >= 'A' && b <= 'F' {
+		return int(b - 'A' + 10)
+	}
+	if b >= 'a' && b <= 'f' {
+		return int(b - 'a' + 10)
+	}
+	return -1
+}
+
 func isAlpha(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
 }
@@ -657,6 +670,22 @@ func (l *Lexer) readString(startPos token.Pos) (string, error) {
 				sb.WriteByte('\t')
 			case 'r':
 				sb.WriteByte('\r')
+			case 'e':
+				sb.WriteByte(0x1b)
+			case 'x':
+				if l.pos+1 < len(l.input) {
+					h1 := hexVal(l.input[l.pos])
+					h2 := hexVal(l.input[l.pos+1])
+					if h1 >= 0 && h2 >= 0 {
+						l.advance()
+						l.advance()
+						sb.WriteByte(byte(h1*16 + h2))
+					} else {
+						sb.WriteByte('x')
+					}
+				} else {
+					sb.WriteByte('x')
+				}
 			case '\\':
 				sb.WriteByte('\\')
 			case '"':

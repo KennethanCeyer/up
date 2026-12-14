@@ -137,11 +137,21 @@ done:
   ret void
 }
 
-define internal i64 @up_sig_hup() alwaysinline nounwind { ret i64 1 }
-define internal i64 @up_sig_int() alwaysinline nounwind { ret i64 2 }
-define internal i64 @up_sig_usr1() alwaysinline nounwind { ret i64 10 }
-define internal i64 @up_sig_usr2() alwaysinline nounwind { ret i64 12 }
-define internal i64 @up_sig_term() alwaysinline nounwind { ret i64 15 }
+define internal i64 @up_sig_hup() alwaysinline nounwind {
+  ret i64 1
+}
+define internal i64 @up_sig_int() alwaysinline nounwind {
+  ret i64 2
+}
+define internal i64 @up_sig_usr1() alwaysinline nounwind {
+  ret i64 10
+}
+define internal i64 @up_sig_usr2() alwaysinline nounwind {
+  ret i64 12
+}
+define internal i64 @up_sig_term() alwaysinline nounwind {
+  ret i64 15
+}
 
 define internal i1 @up_sig_watch(i64 %sig) {
 entry:

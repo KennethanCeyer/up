@@ -49,6 +49,7 @@ Each link below opens the corresponding concept guide and runnable examples:
 [`watch` `.stream()`](./docs/concepts/chaining_and_upquery.md#reactive-watch-variables-and-streams)
 [`up test`](./docs/commands/test.md)
 [`up lint`](./docs/commands/lint.md)
+[`up doc`](./docs/commands/doc.md)
 [`up repl`](./docs/commands/repl.md)
 [`upkg` / `up lsp`](./docs/commands/pkg_and_lsp.md)
 
@@ -99,6 +100,7 @@ Run a file, build a native binary, run tests in parallel, lint code, or start th
 | **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Rust `std` and Go `builtin`-inspired math, bit ops, `str`, `list`, `Map`, optional, and diagnostic APIs |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--target`, `check`, `emit-llvm` |
 | **Linter** | [Linter](./docs/commands/lint.md) | `up lint`, `camelCase`/`PascalCase`, `readN` loop checks, strong-cycle and manual-`drop` checks |
+| **Docs** | [Doc Generator](./docs/commands/doc.md) | `up doc`, `##` / `/** ... */` docstring spec, Markdown/JSON reference generation, doc coverage gates |
 | **REPL** | [Interactive REPL](./docs/commands/repl.md) | Native LLVM 18 sessions, `:type`, `:ir`, `:vars`, `:load`, history and completion |
 | **Testing** | [Testing](./docs/commands/test.md) | `test "..."` blocks, parallel `up test`, native `--coverage` and `--cov-profile` |
 | **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |

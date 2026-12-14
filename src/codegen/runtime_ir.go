@@ -3650,6 +3650,8 @@ oom:
   call void @up_oom()
   unreachable
 reg:
+  %zp = getelementptr i8, ptr %p, i64 %len
+  store i8 0, ptr %zp
   %top = load i32, ptr @up_g_scope_top
   %z = icmp eq i32 %top, 0
   %sc = select i1 %z, i32 1, i32 %top

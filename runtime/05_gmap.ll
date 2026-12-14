@@ -502,7 +502,8 @@ chk_fh:
   br i1 %v_is_h, label %fh, label %finish_del
 fh:
   %vh = load i64, ptr %vp
-  call void @up_overwrite(i64 %vh, i64 0, i32 0)
+  %mow = call i32 @up_handle_owner_scope(i64 %h)
+  call void @up_overwrite(i64 %vh, i64 0, i32 %mow)
   br label %finish_del
 finish_del:
   store i64 0, ptr %kp

@@ -212,7 +212,7 @@ quit:
 func GenerateReplHostLLVM() (string, string) {
 	allRT := runtimeLLVMIR + systemsLLVMIR + accelLLVMIR + stdlibLLVMIR + gmapLLVMIR +
 		jsonRegexLLVMIR + corelibLLVMIR + iotimeLLVMIR + bytesBitsCryptoLLVMIR +
-		schedPoolWatchLLVMIR + shmRandomIoLLVMIR
+		schedPoolWatchLLVMIR + shmRandomIoLLVMIR + termLLVMIR
 	exportedRT := strings.ReplaceAll(allRT, "define internal ", "define ")
 	ir := "; up persistent native REPL host (pure LLVM 18 IR)\n" + exportedRT + "\n" + replHostIR + upTBAAMetadata
 	sum := sha256.Sum256([]byte(ir))

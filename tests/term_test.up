@@ -1,0 +1,207 @@
+# Comprehensive tests for built-in `term` module, Json.keys(), and file directory APIs
+
+import term
+import os
+import file
+import path
+import json
+import process
+
+test "term capabilities and color env overrides" {
+    assertTrue(term.width() > 0)
+    assertTrue(term.height() > 0)
+    assertFalse(term.isTty() && !term.isTty())
+    assertFalse(term.isStdinTty() && !term.isStdinTty())
+
+    term.setColor(true)
+    assertTrue(term.colorEnabled())
+    b = term.bold("upped")
+    assertTrue(b.contains("\x1b[1m"))
+    assertTrue(b.contains("upped"))
+    assertTrue(b.contains("\x1b[0m"))
+
+    term.setColor(false)
+    assertFalse(term.colorEnabled())
+    plain = term.bold("upped")
+    assertEq(plain, "upped")
+    assertEq(term.red("warn"), "warn")
+    assertEq(term.rgb("hi", 10, 20, 30), "hi")
+
+    term.resetColor()
+    os.setEnv("NO_COLOR", "1")
+    assertFalse(term.colorEnabled())
+    os.setEnv("NO_COLOR", "")
+    os.setEnv("FORCE_COLOR", "1")
+    assertTrue(term.colorEnabled())
+    os.setEnv("FORCE_COLOR", "0")
+    os.setEnv("COLORTERM", "truecolor")
+    assertTrue(term.supportsTrueColor())
+    os.setEnv("COLORTERM", "24bit")
+    assertTrue(term.supportsTrueColor())
+    os.setEnv("COLORTERM", "")
+    assertFalse(term.supportsTrueColor())
+}
+
+test "term ANSI styles, 256-color, truecolor, stripAnsi, and visibleLen" {
+    term.setColor(true)
+    assertEq(term.style("ok", "1;32"), "\x1b[1;32mok\x1b[0m")
+    assertEq(term.style("ok", ""), "ok")
+    assertEq(term.dim("sub"), "\x1b[2msub\x1b[0m")
+    assertEq(term.italic("em"), "\x1b[3mem\x1b[0m")
+    assertEq(term.underline("link"), "\x1b[4mlink\x1b[0m")
+    assertEq(term.inverse("tag"), "\x1b[7mtag\x1b[0m")
+    assertEq(term.red("e"), "\x1b[31me\x1b[0m")
+    assertEq(term.green("ok"), "\x1b[32mok\x1b[0m")
+    assertEq(term.yellow("w"), "\x1b[33mw\x1b[0m")
+    assertEq(term.blue("b"), "\x1b[34mb\x1b[0m")
+    assertEq(term.magenta("m"), "\x1b[35mm\x1b[0m")
+    assertEq(term.cyan("c"), "\x1b[36mc\x1b[0m")
+    assertEq(term.gray("g"), "\x1b[90mg\x1b[0m")
+    assertEq(term.white("w"), "\x1b[97mw\x1b[0m")
+
+    assertEq(term.fg("x", 245), "\x1b[38;5;245mx\x1b[0m")
+    assertEq(term.fg("x", -10), "\x1b[38;5;0mx\x1b[0m")
+    assertEq(term.fg("x", 999), "\x1b[38;5;255mx\x1b[0m")
+    assertEq(term.bg("y", 236), "\x1b[48;5;236my\x1b[0m")
+    assertEq(term.rgb("z", 16, 18, 22), "\x1b[38;2;16;18;22mz\x1b[0m")
+    assertEq(term.bgRgb("z", 255, 255, 255), "\x1b[48;2;255;255;255mz\x1b[0m")
+
+    styled = term.bold("upped") + " " + term.gray("ready")
+    assertEq(term.stripAnsi(styled), "upped ready")
+    assertEq(term.visibleLen(styled), 11)
+    assertEq(term.visibleLen(term.green(chr(0xFF21) + chr(0xFF22))), 4)
+    assertEq(term.visibleLen("abc"), 3)
+    term.resetColor()
+}
+
+test "term minimal drawing hr and bar" {
+    line = term.hr(8)
+    assertEq(term.visibleLen(line), 8)
+    assertEq(term.hr(0), "")
+
+    b0 = term.bar(0.0, 10)
+    b5 = term.bar(0.5, 10)
+    b1 = term.bar(1.0, 10)
+    bOver = term.bar(1.5, 10)
+    bUnder = term.bar(-0.5, 10)
+    assertEq(term.visibleLen(b0), 10)
+    assertEq(term.visibleLen(b5), 10)
+    assertEq(term.visibleLen(b1), 10)
+    assertEq(bOver, b1)
+    assertEq(bUnder, b0)
+    assertNe(b0, b1)
+    assertNe(b5, b0)
+    assertNe(b5, b1)
+}
+
+test "term command history add, dedup, persist, and reload" {
+    term.historyClear()
+    assertEq(term.historyLen(), 0)
+    term.historyAdd("")
+    assertEq(term.historyLen(), 0)
+    term.historyAdd("status")
+    term.historyAdd("status")
+    term.historyAdd("doctor")
+    term.historyAdd("sync")
+    assertEq(term.historyLen(), 3)
+    assertEq(term.historyGet(0), "status")
+    assertEq(term.historyGet(1), "doctor")
+    assertEq(term.historyGet(2), "sync")
+    assertEq(term.historyGet(-1), "")
+    assertEq(term.historyGet(99), "")
+
+    hp = path.join(file.tempDir(), "up_term_hist_test.txt")
+    assertTrue(term.historySave(hp))
+    term.historyClear()
+    assertEq(term.historyLen(), 0)
+    loaded = term.historyLoad(hp)
+    assertEq(loaded, 3)
+    assertEq(term.historyLen(), 3)
+    assertEq(term.historyGet(1), "doctor")
+    assertTrue(file.remove(hp))
+    term.historyClear()
+    assertEq(term.historyLoad(hp), 0)
+}
+
+test "json keys and file dir helpers" {
+    doc = json.parse("{\"alpha\":1,\"beta\":\"two\",\"gamma\":true}")
+    assertTrue(doc.isValid())
+    ks = doc.keys()
+    assertEq(len(ks), 3)
+    assertEq(ks[0], "alpha")
+    assertEq(ks[1], "beta")
+    assertEq(ks[2], "gamma")
+
+    arr = json.parse("[1,2,3]")
+    assertEq(len(arr.keys()), 0)
+
+    # Regression: Json in-place update and borrowed-node re-parenting must never double-free or duplicate keys
+    d1 = json.object()
+    d1.setStr("k", "v1")
+    d1.setStr("k", "v2")
+    assertEq(len(d1.keys()), 1)
+    assertEq(d1.get("k").asStr(), "v2")
+    sub = json.object()
+    sub.setInt("n", 42)
+    d1.set("sub", sub)
+    subView = d1.get("sub")
+    subView.setInt("n", 99)
+    d1.set("sub", subView)
+    d2 = json.object()
+    d2.set("copied", d1.get("sub"))
+    assertEq(d2.get("copied").get("n").asInt(), 99)
+    a1 = json.parse("[{\"a\":1},{\"a\":2}]")
+    a2 = json.array()
+    a2.push(a1.at(0))
+    a2.push(a1.at(1))
+    assertEq(a2.len(), 2)
+    assertEq(a2.at(1).get("a").asInt(), 2)
+
+    root = path.join(file.tempDir(), "up_fs_dir_test_" + str(os.pid()))
+    nested = path.join(root, "a/b/c")
+    assertTrue(file.mkdirAll(nested))
+    assertTrue(file.isDir(nested))
+    assertFalse(file.isDir(path.join(nested, "missing")))
+
+    f1 = path.join(nested, "one.txt")
+    f2 = path.join(nested, "two.txt")
+    file.writeAll(f1, "1")
+    file.writeAll(f2, "2")
+    assertFalse(file.isDir(f1))
+
+    entries = file.listDir(nested)
+    entries.sort()
+    assertEq(len(entries), 2)
+    assertEq(entries[0], "one.txt")
+    assertEq(entries[1], "two.txt")
+
+    process.exec("rm -rf '" + root + "'")
+    assertFalse(file.exists(root))
+}
+
+test "term piped interactive prompt, EOF detection, and confirm" {
+    td = file.tempDir()
+    prog = path.join(td, "term_pipe_e2e_" + str(os.pid()) + ".up")
+    bin = path.join(td, "term_pipe_e2e_" + str(os.pid()))
+    src = """import term
+func main() {
+    a = term.readLinePrompt("up> ")
+    e1 = term.eof()
+    b = term.readLinePrompt("up> ")
+    e2 = term.eof()
+    c = term.confirm("Proceed?", false)
+    d = term.readLinePrompt("up> ")
+    e3 = term.eof()
+    print(a + "|" + str(e1) + "|" + b + "|" + str(e2) + "|" + str(c) + "|" + d + "|" + str(e3))
+}
+"""
+    file.writeAll(prog, src)
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+    rc = process.exec("'" + upBin + "' build -O0 -o '" + bin + "' '" + prog + "' >/dev/null 2>&1")
+    assertEq(rc, 0)
+    out = process.capture("printf 'hello\\n\\ny\\n' | '" + bin + "'").trim()
+    assertEq(out, "Proceed? [y/N] hello|false||false|true||true")
+    file.remove(prog)
+    file.remove(bin)
+}

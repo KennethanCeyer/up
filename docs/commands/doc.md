@@ -1,0 +1,59 @@
+# Documentation Generator (`up doc`)
+
+`up doc` parses structured docstrings from `.up` source files, generates Markdown or JSON API reference documentation, and enforces documentation coverage gates.
+
+## Docstring Specification
+
+`up` recognizes three docstring forms that coexist cleanly with ordinary `#` line comments and `/* ... */` block comments:
+
+1. **Module-level docstrings (`##!` or `/**! ... */`)**: Placed at the top of a file before declarations to document the module's purpose and architecture.
+2. **Line docstrings (`## ...`)**: Consecutive `##` lines immediately preceding an `enum`, `class`, method, `func`, `side func`, or type receiver extension `func T.method`.
+3. **Block docstrings (`/** ... */`)**: Multi-line block doc comments immediately preceding a declaration. Optional leading `* ` prefixes on interior lines are stripped automatically.
+
+### Structured Tags
+
+Inside any docstring, the following tags are parsed into structured reference sections:
+
+| Tag | Meaning |
+| --- | --- |
+| `@param <name> <description>` | Documents a function or method parameter |
+| `@returns <description>` | Documents the return value (`@return` is also accepted) |
+| `@throws <description>` | Documents a thrown error condition |
+| `@example` | Starts a runnable `up` code example block |
+| `@since <version>` | Records the version introducing the symbol |
+| `@deprecated <reason>` | Marks a symbol as deprecated with migration guidance |
+
+### Example
+
+```up
+##! HTTP routing and parameter extraction primitives.
+
+## Matches an incoming request path against a registered pattern.
+## @param pattern Route pattern such as `/users/:id`.
+## @param path Incoming request path.
+## @returns `true` when every static and dynamic segment matches.
+## @example
+## ok = matchRoute("/users/:id", "/users/42")
+func matchRoute(pattern: str, path: str) -> bool {
+    return len(pattern) > 0 && len(path) > 0
+}
+```
+
+## CLI Usage
+
+```bash
+# Inspect documentation coverage across a directory
+up doc src/
+
+# Generate per-module Markdown files plus INDEX.md
+up doc src/ -o docs/api
+
+# Generate a single combined Markdown or JSON reference file
+up doc src/ --single docs/REFERENCE.md
+up doc src/ --format json --single docs/api.json
+
+# Enforce a minimum documentation coverage quality gate
+up doc src/ --check --min-coverage 90
+```
+
+Internal symbols whose names begin with `_` (excluding receiver extensions) and the `main` entry point are omitted from public coverage totals. When `--check` or `--min-coverage` fails, `up doc` prints each undocumented symbol with `file:line` and exits with status `1`.

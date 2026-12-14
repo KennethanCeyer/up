@@ -97,4 +97,13 @@ Available both as standalone functions and as methods on optional values (`Class
   - Calling mutating operations on a `Frozen<T>` value is rejected at compile time with `E_FROZEN_MUT`.
   - Calling length-changing operations (`push`, `pop`, `clear`, `reserve`, `insert`, `remove`, `swapRemove`, `extend`, `clear(arr)`) on a fixed-length `array[T|N]` is rejected at compile time with `E_FIXED_ARRAY_MUT`.
 
-See [tests/builtins_test.up](../../tests/builtins_test.up) for executable examples covering all ten categories.
+## 11. Built-in Terminal & Interactive Shell (`import term`)
+
+`import term` provides zero-GC, scope-owned ANSI styling, capability detection, key decoding, command history, and an interactive line editor in pure LLVM 18 IR (`runtime/13_term.ll`):
+
+- **Capabilities & Color Control:** `term.isTty()`, `term.isStdinTty()`, `term.width()`, `term.height()`, `term.colorEnabled()` (respects `NO_COLOR`, `FORCE_COLOR`, `TERM=dumb`, and `isatty`), `term.supportsTrueColor()`, `term.setColor(enabled)`, `term.resetColor()`
+- **Composable Styling:** `term.style(text, codes)`, `term.fg(text, code256)`, `term.bg(text, code256)`, `term.rgb(text, r, g, b)`, `term.bgRgb(text, r, g, b)`, `term.bold`, `term.dim`, `term.italic`, `term.underline`, `term.inverse`, `term.red`, `term.green`, `term.yellow`, `term.blue`, `term.magenta`, `term.cyan`, `term.gray`, `term.white`
+- **Layout & Measurement:** `term.stripAnsi(s)`, `term.visibleLen(s)` (UTF-8 and East Asian wide-character aware), `term.hr(width)`, `term.bar(ratio, width)`
+- **Interactive Shell & History:** `term.readLinePrompt(prompt)`, `term.eof()`, `term.confirm(prompt, defaultYes)`, `term.readKey()`, `term.rawMode(enable)`, `term.stdinReady(timeoutMs)`, `term.clear()`, `term.clearLine()`, `term.moveTo(row, col)`, `term.hideCursor()`, `term.showCursor()`, `term.historyAdd(line)`, `term.historyLen()`, `term.historyGet(i)`, `term.historyClear()`, `term.historyLoad(path)`, `term.historySave(path)`
+
+See [tests/builtins_test.up](../../tests/builtins_test.up) and [tests/term_test.up](../../tests/term_test.up) for executable examples covering all eleven categories.

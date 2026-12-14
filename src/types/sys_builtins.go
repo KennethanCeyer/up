@@ -463,6 +463,7 @@ func init() {
 				"push_str":  {Owner: "Json", Name: "push_str", Params: []*Type{TypeString}, ReturnType: tJson, LLVMFunc: "up_json_push_str"},
 				"push_int":  {Owner: "Json", Name: "push_int", Params: []*Type{TypeInt}, ReturnType: tJson, LLVMFunc: "up_json_push_int"},
 				"push":      {Owner: "Json", Name: "push", Params: []*Type{tJson}, ReturnType: tJson, LLVMFunc: "up_json_push"},
+				"keys":      {Owner: "Json", Name: "keys", Params: nil, ReturnType: tStrList, LLVMFunc: "up_json_keys"},
 				"stringify": {Owner: "Json", Name: "stringify", Params: nil, ReturnType: TypeString, LLVMFunc: "up_json_stringify"},
 			},
 		},

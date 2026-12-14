@@ -369,12 +369,14 @@ entry:
 
 define internal void @up_io_clear() {
 entry:
+  call void @up_stdout_flush()
   %w = call i64 @write(i32 1, ptr @.io_seq_clear, i64 7)
   ret void
 }
 
 define internal void @up_io_clear_line() {
 entry:
+  call void @up_stdout_flush()
   %w = call i64 @write(i32 1, ptr @.io_seq_clrln, i64 5)
   ret void
 }

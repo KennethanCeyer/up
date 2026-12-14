@@ -1488,6 +1488,10 @@ rdone:
   ret ptr %out
 }
 
+declare ptr @opendir(ptr)
+declare ptr @readdir(ptr)
+declare i32 @closedir(ptr)
+
 define internal i1 @up_fs_exists(ptr %path) {
 entry:
   %rc = call i32 @access(ptr %path, i32 0)
@@ -1495,11 +1499,161 @@ entry:
   ret i1 %ok
 }
 
+define internal i1 @up_fs_is_dir(ptr %path) {
+entry:
+  %d = call ptr @opendir(ptr %path)
+  %ok = icmp ne ptr %d, null
+  br i1 %ok, label %cls, label %ret_f
+cls:
+  call i32 @closedir(ptr %d)
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define internal i1 @up_fs_mkdir(ptr %path) {
 entry:
   %rc = call i32 @mkdir(ptr %path, i32 493)
   %ok = icmp eq i32 %rc, 0
   ret i1 %ok
+}
+
+define internal i1 @up_fs_mkdir_all(ptr %path) {
+entry:
+  %n = call i64 @strlen(ptr %path)
+  %emp = icmp eq i64 %n, 0
+  br i1 %emp, label %ret_f, label %prep
+ret_f:
+  ret i1 false
+prep:
+  %alloc = add i64 %n, 1
+  %buf = call ptr @malloc(i64 %alloc)
+  call ptr @memcpy(ptr %buf, ptr %path, i64 %alloc)
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %prep ], [ %i_n, %step ]
+  %end = icmp uge i64 %i, %n
+  br i1 %end, label %final_mk, label %chk
+chk:
+  %p = getelementptr i8, ptr %buf, i64 %i
+  %c = load i8, ptr %p
+  %is_sl = icmp eq i8 %c, 47
+  br i1 %is_sl, label %mk_sub, label %step
+mk_sub:
+  store i8 0, ptr %p
+  call i32 @mkdir(ptr %buf, i32 493)
+  store i8 47, ptr %p
+  br label %step
+step:
+  %i_n = add i64 %i, 1
+  br label %loop
+final_mk:
+  call i32 @mkdir(ptr %buf, i32 493)
+  call void @free(ptr %buf)
+  %ok = call i1 @up_fs_is_dir(ptr %path)
+  ret i1 %ok
+}
+
+define internal i64 @up_fs_list_dir(ptr %path) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %list = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %d = call ptr @opendir(ptr %path)
+  %ok = icmp ne ptr %d, null
+  br i1 %ok, label %loop, label %done
+loop:
+  %ent = call ptr @readdir(ptr %d)
+  %eof = icmp eq ptr %ent, null
+  br i1 %eof, label %cls, label %chk
+chk:
+  %np = getelementptr i8, ptr %ent, i64 19
+  %c0 = load i8, ptr %np
+  %is_dot = icmp eq i8 %c0, 46
+  br i1 %is_dot, label %chk_dot, label %add
+chk_dot:
+  %np1 = getelementptr i8, ptr %np, i64 1
+  %c1 = load i8, ptr %np1
+  %is_cur = icmp eq i8 %c1, 0
+  br i1 %is_cur, label %loop, label %chk_dot2
+chk_dot2:
+  %is_d2 = icmp eq i8 %c1, 46
+  br i1 %is_d2, label %chk_dot2_end, label %add
+chk_dot2_end:
+  %np2 = getelementptr i8, ptr %np, i64 2
+  %c2 = load i8, ptr %np2
+  %is_par = icmp eq i8 %c2, 0
+  br i1 %is_par, label %loop, label %add
+add:
+  %nl = call i64 @strlen(ptr %np)
+  %cp = call ptr @up_str_copy_scope(ptr %np, i64 %nl)
+  %slot = call ptr @up_list_push_slot(i64 %list, i32 0, i32 0)
+  store ptr %cp, ptr %slot
+  br label %loop
+cls:
+  call i32 @closedir(ptr %d)
+  br label %done
+done:
+  ret i64 %list
+}
+
+define internal i64 @up_file_write_byte_list(ptr %path, i64 %list_h) {
+entry:
+  %lp = call ptr @up_deref(i64 %list_h, i32 2147483647, i32 0, i32 0)
+  %dp = getelementptr %UpList, ptr %lp, i32 0, i32 0
+  %lenp = getelementptr %UpList, ptr %lp, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %n = load i64, ptr %lenp
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 577, i32 420)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_err, label %chk_emp
+ret_err:
+  ret i64 -1
+chk_emp:
+  %emp = icmp sle i64 %n, 0
+  br i1 %emp, label %cls_zero, label %alloc_buf
+cls_zero:
+  call i32 @close(i32 %fd)
+  ret i64 0
+alloc_buf:
+  %buf = call ptr @malloc(i64 %n)
+  %ok = icmp ne ptr %buf, null
+  br i1 %ok, label %pack_loop, label %oom
+oom:
+  call i32 @close(i32 %fd)
+  call void @up_oom()
+  unreachable
+pack_loop:
+  %i = phi i64 [ 0, %alloc_buf ], [ %i_n, %pack_body ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %wr_loop_pre, label %pack_body
+pack_body:
+  %sp = getelementptr i64, ptr %data, i64 %i
+  %v64 = load i64, ptr %sp
+  %v8 = trunc i64 %v64 to i8
+  %bp = getelementptr i8, ptr %buf, i64 %i
+  store i8 %v8, ptr %bp
+  %i_n = add i64 %i, 1
+  br label %pack_loop
+wr_loop_pre:
+  br label %wr_loop
+wr_loop:
+  %off = phi i64 [ 0, %wr_loop_pre ], [ %off_n, %wr_ok ]
+  %rem = sub i64 %n, %off
+  %wdone = icmp sle i64 %rem, 0
+  br i1 %wdone, label %fin, label %wr_step
+wr_step:
+  %wp = getelementptr i8, ptr %buf, i64 %off
+  %w = call i64 @write(i32 %fd, ptr %wp, i64 %rem)
+  %wbad = icmp sle i64 %w, 0
+  br i1 %wbad, label %fin, label %wr_ok
+wr_ok:
+  %off_n = add i64 %off, %w
+  br label %wr_loop
+fin:
+  %written = phi i64 [ %off, %wr_loop ], [ %off, %wr_step ]
+  call void @free(ptr %buf)
+  call i32 @close(i32 %fd)
+  ret i64 %written
 }
 
 define internal ptr @up_fs_temp_dir() {
@@ -1573,7 +1727,7 @@ ret0:
   ret i64 0
 }
 
-define internal i64 @up_dynlib_call0(i64 %h, i64 %fn_addr) {
+define internal i64 @up_dynlib_call0(i64 %h, i64 %fn_addr) alwaysinline {
 entry:
   %z = icmp eq i64 %fn_addr, 0
   br i1 %z, label %err, label %do_call
@@ -1586,7 +1740,7 @@ do_call:
   ret i64 %r
 }
 
-define internal i64 @up_dynlib_call1(i64 %h, i64 %fn_addr, i64 %a1) {
+define internal i64 @up_dynlib_call1(i64 %h, i64 %fn_addr, i64 %a1) alwaysinline {
 entry:
   %z = icmp eq i64 %fn_addr, 0
   br i1 %z, label %err, label %do_call
@@ -1599,7 +1753,7 @@ do_call:
   ret i64 %r
 }
 
-define internal i64 @up_dynlib_call2(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2) {
+define internal i64 @up_dynlib_call2(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2) alwaysinline {
 entry:
   %z = icmp eq i64 %fn_addr, 0
   br i1 %z, label %err, label %do_call
@@ -1612,7 +1766,7 @@ do_call:
   ret i64 %r
 }
 
-define internal i64 @up_dynlib_call3(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2, i64 %a3) {
+define internal i64 @up_dynlib_call3(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2, i64 %a3) alwaysinline {
 entry:
   %z = icmp eq i64 %fn_addr, 0
   br i1 %z, label %err, label %do_call
@@ -1625,7 +1779,7 @@ do_call:
   ret i64 %r
 }
 
-define internal i64 @up_dynlib_call_str1(i64 %h, i64 %fn_addr, ptr %s) {
+define internal i64 @up_dynlib_call_str1(i64 %h, i64 %fn_addr, ptr %s) alwaysinline {
 entry:
   %z = icmp eq i64 %fn_addr, 0
   br i1 %z, label %err, label %do_call
@@ -1638,7 +1792,7 @@ do_call:
   ret i64 %r
 }
 
-define internal double @up_dynlib_call_f64_1(i64 %h, i64 %fn_addr, double %x) {
+define internal double @up_dynlib_call_f64_1(i64 %h, i64 %fn_addr, double %x) alwaysinline {
 entry:
   %z = icmp eq i64 %fn_addr, 0
   br i1 %z, label %err, label %do_call
@@ -1649,5 +1803,140 @@ do_call:
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call double %fn(double %x)
   ret double %r
+}
+
+define internal i64 @up_dynlib_call4(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2, i64 %a3, i64 %a4) alwaysinline {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %r = call i64 %fn(i64 %a1, i64 %a2, i64 %a3, i64 %a4)
+  ret i64 %r
+}
+
+define internal i64 @up_dynlib_call_str2(i64 %h, i64 %fn_addr, ptr %s1, ptr %s2) alwaysinline {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %r = call i64 %fn(ptr %s1, ptr %s2)
+  ret i64 %r
+}
+
+define internal i64 @up_dynlib_call_i64_str1(i64 %h, i64 %fn_addr, i64 %a1, ptr %s1) alwaysinline {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %r = call i64 %fn(i64 %a1, ptr %s1)
+  ret i64 %r
+}
+
+define internal i64 @up_dynlib_call_i64_2_str1(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2, ptr %s1) alwaysinline {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %r = call i64 %fn(i64 %a1, i64 %a2, ptr %s1)
+  ret i64 %r
+}
+
+define internal ptr @up_dynlib_copy_cstr(ptr %raw) {
+entry:
+  %isnull = icmp eq ptr %raw, null
+  br i1 %isnull, label %empty, label %copy
+empty:
+  %e = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %e
+copy:
+  %n = call i64 @strlen(ptr %raw)
+  %out = call ptr @up_str_copy_scope(ptr %raw, i64 %n)
+  ret ptr %out
+}
+
+define internal ptr @up_dynlib_call0_str(i64 %h, i64 %fn_addr) {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %raw = call ptr %fn()
+  %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
+  ret ptr %out
+}
+
+define internal ptr @up_dynlib_call1_str(i64 %h, i64 %fn_addr, i64 %a1) {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %raw = call ptr %fn(i64 %a1)
+  %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
+  ret ptr %out
+}
+
+define internal ptr @up_dynlib_call_str1_str(i64 %h, i64 %fn_addr, ptr %s1) {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %raw = call ptr %fn(ptr %s1)
+  %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
+  ret ptr %out
+}
+
+define internal ptr @up_dynlib_call_str2_str(i64 %h, i64 %fn_addr, ptr %s1, ptr %s2) {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %raw = call ptr %fn(ptr %s1, ptr %s2)
+  %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
+  ret ptr %out
+}
+
+define internal ptr @up_dynlib_call_i64_str1_str(i64 %h, i64 %fn_addr, i64 %a1, ptr %s1) {
+entry:
+  %z = icmp eq i64 %fn_addr, 0
+  br i1 %z, label %err, label %do_call
+err:
+  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  unreachable
+do_call:
+  %fn = inttoptr i64 %fn_addr to ptr
+  %raw = call ptr %fn(i64 %a1, ptr %s1)
+  %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
+  ret ptr %out
 }
 

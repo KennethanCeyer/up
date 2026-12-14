@@ -6931,6 +6931,8 @@ oom:
   call void @up_oom()
   unreachable
 reg:
+  %zp = getelementptr i8, ptr %p, i64 %len
+  store i8 0, ptr %zp
   %top = load i32, ptr @up_g_scope_top
   %z = icmp eq i32 %top, 0
   %sc = select i1 %z, i32 1, i32 %top
@@ -6944,8 +6946,8 @@ entry:
   %bz = icmp eq ptr %b_in, null
   %a = select i1 %az, ptr @.rt_str_empty, ptr %a_in
   %b = select i1 %bz, ptr @.rt_str_empty, ptr %b_in
-  %la = call i64 @strlen(ptr %a)
-  %lb = call i64 @strlen(ptr %b)
+  %la = call i64 @up_str_len(ptr %a)
+  %lb = call i64 @up_str_len(ptr %b)
   %tot = add i64 %la, %lb
   %res = call ptr @up_str_alloc(i64 %tot)
   %m1 = call ptr @memcpy(ptr %res, ptr %a, i64 %la)

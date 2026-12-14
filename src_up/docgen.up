@@ -1,0 +1,720 @@
+# Self-hosted up compiler: Docstring parser, Markdown/JSON reference generator, and doc coverage gate (`up doc`)
+
+import file
+import process
+import TokKind from token
+import NodeKind, Node from ast
+import lexFile from lexer
+import Parser from parser
+
+class DocTag {
+    kind: str
+    name: str
+    text: str
+
+    func init(k: str, n: str, t: str) {
+        this.kind = k
+        this.name = n
+        this.text = t
+    }
+}
+
+class DocEntry {
+    kind: str
+    name: str
+    sig: str
+    line: int
+    rawDoc: str
+    summary: str
+    params: list<DocTag>
+    returnsDoc: str
+    throwsDoc: list<str>
+    examples: list<str>
+    sinceDoc: str
+    deprecatedDoc: str
+    members: list<DocEntry>
+
+    func init(k: str, n: str, s: str, ln: int, raw: str) {
+        this.kind = k
+        this.name = n
+        this.sig = s
+        this.line = ln
+        this.rawDoc = raw
+        this.summary = ""
+        this.params = list<DocTag>()
+        this.returnsDoc = ""
+        this.throwsDoc = list<str>()
+        this.examples = list<str>()
+        this.sinceDoc = ""
+        this.deprecatedDoc = ""
+        this.members = list<DocEntry>()
+    }
+}
+
+class ModuleDoc {
+    filePath: str
+    modName: str
+    moduleDoc: str
+    entries: list<DocEntry>
+    totalPub: int
+    documentedPub: int
+    missing: list<str>
+
+    func init(fp: str, mn: str) {
+        this.filePath = fp
+        this.modName = mn
+        this.moduleDoc = ""
+        this.entries = list<DocEntry>()
+        this.totalPub = 0
+        this.documentedPub = 0
+        this.missing = list<str>()
+    }
+}
+
+func docDiscoverFiles(targets: list<str>) -> list<str> {
+    out = list<str>()
+    for i in range(len(targets)) {
+        t = targets[i]
+        if t.endsWith(".up") && file.exists(t) {
+            out.push(t)
+        } else {
+            found = process.capture("find " + t + " -name '*.up' 2>/dev/null | sort")
+            lines = found.split("\n")
+            for j in range(len(lines)) {
+                ln = lines[j].trim()
+                if ln != "" && ln.endsWith(".up") { out.push(ln) }
+            }
+        }
+    }
+    return out
+}
+
+func docModNameFromPath(fp: str) -> str {
+    s = fp
+    if s.startsWith("./") { s = s.slice(2, len(s)) }
+    if s.startsWith("src/") { s = s.slice(4, len(s)) }
+    if s.endsWith(".up") { s = s.slice(0, len(s) - 3) }
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 47 { sb.append(".") }
+        else { sb.appendByte(byte(b)) }
+    }
+    res = sb.str()
+    if res == "" { return fp }
+    return res
+}
+
+func docSlugFromMod(modName: str) -> str {
+    sb = StrBuf()
+    for i in range(len(modName)) {
+        b = modName.byteAt(i)
+        if b == 46 || b == 47 { sb.append("_") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+func docStripDocLine(line: str) -> str {
+    t = line.trim()
+    if t.startsWith("##!") {
+        rest = t.slice(3, len(t))
+        if rest.startsWith(" ") { return rest.slice(1, len(rest)) }
+        return rest
+    }
+    if t.startsWith("##") {
+        rest = t.slice(2, len(t))
+        if rest.startsWith(" ") { return rest.slice(1, len(rest)) }
+        return rest
+    }
+    if t.startsWith("*") && !t.startsWith("*/") {
+        rest = t.slice(1, len(t))
+        if rest.startsWith(" ") { return rest.slice(1, len(rest)) }
+        return rest
+    }
+    return t
+}
+
+func docExtractModuleDoc(lines: list<str>) -> str {
+    sb = StrBuf()
+    cnt = 0
+    inBlock = false
+    for i in range(len(lines)) {
+        t = lines[i].trim()
+        if !inBlock {
+            if t == "" {
+                if cnt > 0 { break }
+                continue
+            }
+            if t.startsWith("##!") {
+                if cnt > 0 { sb.append("\n") }
+                sb.append(docStripDocLine(t))
+                cnt += 1
+                continue
+            }
+            if t.startsWith("/**!") {
+                inBlock = true
+                rest = t.readN(4, len(t) - 4).toStr().trim()
+                if rest.endsWith("*/") {
+                    rest = rest.readN(0, len(rest) - 2).toStr().trim()
+                    if rest != "" {
+                        if cnt > 0 { sb.append("\n") }
+                        sb.append(rest)
+                        cnt += 1
+                    }
+                    inBlock = false
+                    break
+                }
+                if rest != "" {
+                    if cnt > 0 { sb.append("\n") }
+                    sb.append(rest)
+                    cnt += 1
+                }
+                continue
+            }
+            break
+        } else {
+            if t.endsWith("*/") {
+                body = t.readN(0, len(t) - 2).toStr()
+                cleaned = docStripDocLine(body).trim()
+                if cleaned != "" {
+                    if cnt > 0 { sb.append("\n") }
+                    sb.append(cleaned)
+                    cnt += 1
+                }
+                inBlock = false
+                break
+            }
+            if cnt > 0 { sb.append("\n") }
+            sb.append(docStripDocLine(t))
+            cnt += 1
+        }
+    }
+    return sb.str().trim()
+}
+
+func docExtractBeforeLine(lines: list<str>, targetLine: int) -> str {
+    # targetLine is 1-based; look immediately above (lines[targetLine - 2] upward)
+    idx = targetLine - 2
+    if idx < 0 || idx >= len(lines) { return "" }
+    t0 = lines[idx].trim()
+    # Case 1: Block docstring ending with `*/`
+    if t0.endsWith("*/") {
+        collected = list<str>()
+        j = idx
+        foundStart = false
+        while j >= 0 {
+            tj = lines[j].trim()
+            if tj.startsWith("/**") && !tj.startsWith("/**!") {
+                foundStart = true
+                inner = tj.readN(3, len(tj) - 3).toStr()
+                if j == idx && inner.endsWith("*/") {
+                    inner = inner.readN(0, len(inner) - 2).toStr()
+                }
+                collected.push(inner.trim())
+                break
+            }
+            if tj.startsWith("/*") {
+                # Ordinary /* ... */ block comment, not a /** docstring
+                return ""
+            }
+            if j == idx {
+                body = tj.readN(0, len(tj) - 2).toStr()
+                collected.push(docStripDocLine(body))
+            } else {
+                collected.push(docStripDocLine(tj))
+            }
+            j -= 1
+        }
+        if !foundStart { return "" }
+        sb = StrBuf()
+        k = len(collected) - 1
+        first = true
+        while k >= 0 {
+            ln = collected[k]
+            if !first || ln != "" {
+                if !first { sb.append("\n") }
+                sb.append(ln)
+                first = false
+            }
+            k -= 1
+        }
+        return sb.str().trim()
+    }
+    # Case 2: Consecutive `##` line doc comments (excluding `##!`)
+    if !t0.startsWith("##") || t0.startsWith("##!") { return "" }
+    collected2 = list<str>()
+    j2 = idx
+    while j2 >= 0 {
+        tj2 = lines[j2].trim()
+        if tj2.startsWith("##") && !tj2.startsWith("##!") {
+            collected2.push(docStripDocLine(tj2))
+            j2 -= 1
+        } else {
+            break
+        }
+    }
+    sb2 = StrBuf()
+    k2 = len(collected2) - 1
+    while k2 >= 0 {
+        if k2 < len(collected2) - 1 { sb2.append("\n") }
+        sb2.append(collected2[k2])
+        k2 -= 1
+    }
+    return sb2.str().trim()
+}
+
+func docParseTags(entry: DocEntry) -> nil {
+    raw = entry.rawDoc
+    if raw == "" { return }
+    lines = raw.split("\n")
+    sumBuf = StrBuf()
+    exBuf = StrBuf()
+    inEx = false
+    for i in range(len(lines)) {
+        ln = lines[i]
+        t = ln.trim()
+        if t.startsWith("@param ") {
+            if inEx {
+                entry.examples.push(exBuf.str().trim())
+                exBuf = StrBuf()
+                inEx = false
+            }
+            rest = t.readN(7, len(t) - 7).toStr().trim()
+            sp = rest.indexOf(" ")
+            if sp > 0 {
+                pn = rest.readN(0, sp).toStr().trim()
+                pd = rest.readN(sp + 1, len(rest) - sp - 1).toStr().trim()
+                entry.params.push(DocTag("param", pn, pd))
+            } else {
+                entry.params.push(DocTag("param", rest, ""))
+            }
+            continue
+        }
+        if t.startsWith("@returns ") || t.startsWith("@return ") {
+            if inEx {
+                entry.examples.push(exBuf.str().trim())
+                exBuf = StrBuf()
+                inEx = false
+            }
+            off = 9
+            if t.startsWith("@return ") { off = 8 }
+            entry.returnsDoc = t.readN(off, len(t) - off).toStr().trim()
+            continue
+        }
+        if t.startsWith("@throws ") {
+            if inEx {
+                entry.examples.push(exBuf.str().trim())
+                exBuf = StrBuf()
+                inEx = false
+            }
+            entry.throwsDoc.push(t.readN(8, len(t) - 8).toStr().trim())
+            continue
+        }
+        if t.startsWith("@since ") {
+            if inEx {
+                entry.examples.push(exBuf.str().trim())
+                exBuf = StrBuf()
+                inEx = false
+            }
+            entry.sinceDoc = t.readN(7, len(t) - 7).toStr().trim()
+            continue
+        }
+        if t.startsWith("@deprecated") {
+            if inEx {
+                entry.examples.push(exBuf.str().trim())
+                exBuf = StrBuf()
+                inEx = false
+            }
+            restD = t.readN(11, len(t) - 11).toStr().trim()
+            if restD == "" { restD = "Deprecated." }
+            entry.deprecatedDoc = restD
+            continue
+        }
+        if t == "@example" || t.startsWith("@example ") {
+            if inEx {
+                entry.examples.push(exBuf.str().trim())
+                exBuf = StrBuf()
+            }
+            inEx = true
+            after = t.readN(8, len(t) - 8).toStr().trim()
+            if after != "" {
+                exBuf.append(after + "\n")
+            }
+            continue
+        }
+        if inEx {
+            exBuf.append(ln + "\n")
+        } else {
+            if len(sumBuf.str()) > 0 { sumBuf.append("\n") }
+            sumBuf.append(ln)
+        }
+    }
+    if inEx {
+        exText = exBuf.str().trim()
+        if exText != "" { entry.examples.push(exText) }
+    }
+    entry.summary = sumBuf.str().trim()
+}
+
+func docFormatFuncSig(fn: Node, isMethod: bool) -> str {
+    sb = StrBuf()
+    if fn.i1 == 2 { sb.append("side ") }
+    sb.append("func ")
+    displayName = fn.s1
+    startParam = 0
+    if isMethod {
+        pos = displayName.lastIndexOf("__")
+        if pos >= 0 { displayName = displayName.slice(pos + 2, len(displayName)) }
+        startParam = 1
+    } else if fn.i1 == 3 && len(fn.tlist) > 0 {
+        pos = displayName.lastIndexOf("__")
+        mname = displayName
+        if pos >= 0 { mname = displayName.slice(pos + 2, len(displayName)) }
+        displayName = fn.tlist[0] + "." + mname
+        startParam = 1
+    }
+    sb.append(displayName + "(")
+    pidx = 0
+    for i in range(startParam, len(fn.slist)) {
+        if pidx > 0 { sb.append(", ") }
+        sb.append(fn.slist[i] + ": " + fn.tlist[i])
+        pidx += 1
+    }
+    sb.append(")")
+    if fn.s2 != "" && fn.s2 != "nil" {
+        sb.append(" -> " + fn.s2)
+    }
+    return sb.str()
+}
+
+func docIsInternalName(name: str) -> bool {
+    if name == "main" { return true }
+    if name.startsWith("_") && !name.startsWith("__recv_") { return true }
+    return false
+}
+
+func docAnalyzeFile(fp: str) -> ModuleDoc {
+    md = ModuleDoc(fp, docModNameFromPath(fp))
+    src = file.readAll(fp)
+    lines = src.split("\n")
+    md.moduleDoc = docExtractModuleDoc(lines)
+
+    toks = lexFile(src, fp)
+    p = Parser(toks)
+    p.parseProgram()
+
+    # Enums
+    for i in range(len(p.enums)) {
+        en = p.nodes[p.enums[i]]
+        if docIsInternalName(en.s1) { continue }
+        raw = docExtractBeforeLine(lines, en.line)
+        sig = "enum " + en.s1
+        ent = DocEntry("enum", en.s1, sig, en.line, raw)
+        docParseTags(ent)
+        for k in range(len(en.slist)) {
+            ent.members.push(DocEntry("variant", en.slist[k], en.slist[k] + " = " + en.tlist[k], en.line, ""))
+        }
+        md.entries.push(ent)
+        md.totalPub += 1
+        if raw != "" { md.documentedPub += 1 }
+        else { md.missing.push(fp + ":" + str(en.line) + ": missing docstring for enum " + en.s1) }
+    }
+
+    # Classes and methods
+    for i in range(len(p.classes)) {
+        cn = p.nodes[p.classes[i]]
+        if docIsInternalName(cn.s1) { continue }
+        raw = docExtractBeforeLine(lines, cn.line)
+        sig = "class " + cn.s1
+        if cn.s2 != "" { sig = sig + " : " + cn.s2 }
+        ent = DocEntry("class", cn.s1, sig, cn.line, raw)
+        docParseTags(ent)
+        for f in range(len(cn.slist)) {
+            ent.members.push(DocEntry("field", cn.slist[f], cn.slist[f] + ": " + cn.tlist[f], cn.line, ""))
+        }
+        for m in range(len(cn.kids)) {
+            mn = p.nodes[cn.kids[m]]
+            mname = mn.s1
+            pos = mname.lastIndexOf("__")
+            if pos >= 0 { mname = mname.readN(pos + 2, len(mname) - pos - 2).toStr() }
+            if mname.startsWith("_") { continue }
+            mraw = docExtractBeforeLine(lines, mn.line)
+            msig = docFormatFuncSig(mn, true)
+            ment = DocEntry("method", mname, msig, mn.line, mraw)
+            docParseTags(ment)
+            ent.members.push(ment)
+            if mname != "init" && mname != "deinit" {
+                md.totalPub += 1
+                if mraw != "" { md.documentedPub += 1 }
+                else { md.missing.push(fp + ":" + str(mn.line) + ": missing docstring for method " + cn.s1 + "." + mname) }
+            }
+        }
+        md.entries.push(ent)
+        md.totalPub += 1
+        if raw != "" { md.documentedPub += 1 }
+        else { md.missing.push(fp + ":" + str(cn.line) + ": missing docstring for class " + cn.s1) }
+    }
+
+    # Functions, receiver extensions, and side coroutines
+    for i in range(len(p.funcs)) {
+        fn = p.nodes[p.funcs[i]]
+        if docIsInternalName(fn.s1) { continue }
+        kind = "func"
+        disp = fn.s1
+        if fn.i1 == 2 { kind = "side" }
+        else if fn.i1 == 3 && len(fn.tlist) > 0 {
+            kind = "receiver"
+            pos = fn.s1.lastIndexOf("__")
+            mname = fn.s1
+            if pos >= 0 { mname = fn.s1.readN(pos + 2, len(fn.s1) - pos - 2).toStr() }
+            disp = fn.tlist[0] + "." + mname
+        }
+        raw = docExtractBeforeLine(lines, fn.line)
+        sig = docFormatFuncSig(fn, false)
+        ent = DocEntry(kind, disp, sig, fn.line, raw)
+        docParseTags(ent)
+        md.entries.push(ent)
+        md.totalPub += 1
+        if raw != "" { md.documentedPub += 1 }
+        else { md.missing.push(fp + ":" + str(fn.line) + ": missing docstring for " + kind + " " + disp) }
+    }
+
+    return md
+}
+
+func docRenderEntryMd(sb: StrBuf, ent: DocEntry, headingLvl: str) -> nil {
+    sb.append(headingLvl + " `" + ent.name + "`\n\n")
+    sb.append("```up\n" + ent.sig + "\n```\n\n")
+    if ent.deprecatedDoc != "" {
+        sb.append("> **Deprecated:** " + ent.deprecatedDoc + "\n\n")
+    }
+    if ent.summary != "" {
+        sb.append(ent.summary + "\n\n")
+    }
+    if ent.sinceDoc != "" {
+        sb.append("Since: `" + ent.sinceDoc + "`\n\n")
+    }
+    if len(ent.params) > 0 {
+        sb.append("| Parameter | Description |\n| --- | --- |\n")
+        for i in range(len(ent.params)) {
+            sb.append("| `" + ent.params[i].name + "` | " + ent.params[i].text + " |\n")
+        }
+        sb.append("\n")
+    }
+    if ent.returnsDoc != "" {
+        sb.append("**Returns:** " + ent.returnsDoc + "\n\n")
+    }
+    if len(ent.throwsDoc) > 0 {
+        sb.append("**Throws:**\n")
+        for i in range(len(ent.throwsDoc)) {
+            sb.append("- " + ent.throwsDoc[i] + "\n")
+        }
+        sb.append("\n")
+    }
+    for i in range(len(ent.examples)) {
+        sb.append("**Example:**\n\n```up\n" + ent.examples[i] + "\n```\n\n")
+    }
+    if ent.kind == "enum" && len(ent.members) > 0 {
+        sb.append("| Variant | Value |\n| --- | --- |\n")
+        for i in range(len(ent.members)) {
+            sb.append("| `" + ent.members[i].name + "` | `" + ent.members[i].sig + "` |\n")
+        }
+        sb.append("\n")
+    }
+    if ent.kind == "class" && len(ent.members) > 0 {
+        hasFields = false
+        for i in range(len(ent.members)) {
+            if ent.members[i].kind == "field" { hasFields = true; break }
+        }
+        if hasFields {
+            sb.append("#### Fields\n\n| Field | Declaration |\n| --- | --- |\n")
+            for i in range(len(ent.members)) {
+                if ent.members[i].kind == "field" {
+                    sb.append("| `" + ent.members[i].name + "` | `" + ent.members[i].sig + "` |\n")
+                }
+            }
+            sb.append("\n")
+        }
+        for i in range(len(ent.members)) {
+            if ent.members[i].kind == "method" {
+                docRenderEntryMd(sb, ent.members[i], "####")
+            }
+        }
+    }
+}
+
+func docRenderModuleMd(md: ModuleDoc) -> str {
+    sb = StrBuf()
+    sb.append("# Module `" + md.modName + "`\n\n")
+    sb.append("Source: `" + md.filePath + "`\n\n")
+    if md.moduleDoc != "" {
+        sb.append(md.moduleDoc + "\n\n")
+    }
+    # Sections: Enums, Classes, Receivers, Side Routines, Functions
+    kinds = ["enum", "class", "receiver", "side", "func"]
+    titles = ["Enums", "Classes", "Type Receiver Extensions", "Side Coroutines", "Functions"]
+    for ki in range(len(kinds)) {
+        k = kinds[ki]
+        hasAny = false
+        for ei in range(len(md.entries)) {
+            if md.entries[ei].kind == k { hasAny = true; break }
+        }
+        if !hasAny { continue }
+        sb.append("## " + titles[ki] + "\n\n")
+        for ei in range(len(md.entries)) {
+            if md.entries[ei].kind == k {
+                docRenderEntryMd(sb, md.entries[ei], "###")
+            }
+        }
+    }
+    return sb.str()
+}
+
+func docJsonEsc(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 34 { sb.append("\\\"") }
+        else if b == 92 { sb.append("\\\\") }
+        else if b == 10 { sb.append("\\n") }
+        else if b == 13 { sb.append("\\r") }
+        else if b == 9 { sb.append("\\t") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+func docRenderJson(mods: list<ModuleDoc>, totalDoc: int, totalPub: int) -> str {
+    sb = StrBuf()
+    pct = 100.0
+    if totalPub > 0 { pct = float(totalDoc * 100) / float(totalPub) }
+    sb.append("{\n  \"documented\": " + str(totalDoc) + ",\n  \"total\": " + str(totalPub) + ",\n  \"coveragePercent\": " + pct.toFloat(1) + ",\n  \"modules\": [\n")
+    for mi in range(len(mods)) {
+        md = mods[mi]
+        if mi > 0 { sb.append(",\n") }
+        sb.append("    {\"module\": \"" + docJsonEsc(md.modName) + "\", \"file\": \"" + docJsonEsc(md.filePath) + "\", \"doc\": \"" + docJsonEsc(md.moduleDoc) + "\", \"documented\": " + str(md.documentedPub) + ", \"total\": " + str(md.totalPub) + ", \"symbols\": [")
+        for ei in range(len(md.entries)) {
+            ent = md.entries[ei]
+            if ei > 0 { sb.append(", ") }
+            sb.append("{\"kind\": \"" + ent.kind + "\", \"name\": \"" + docJsonEsc(ent.name) + "\", \"signature\": \"" + docJsonEsc(ent.sig) + "\", \"line\": " + str(ent.line) + ", \"summary\": \"" + docJsonEsc(ent.summary) + "\"}")
+        }
+        sb.append("]}")
+    }
+    sb.append("\n  ]\n}\n")
+    return sb.str()
+}
+
+func docRunCli(args: list<str>, startIdx: int) -> int {
+    targets = list<str>()
+    outDir = ""
+    singleFile = ""
+    fmt = "md"
+    checkMode = false
+    minCov = 0
+    i = startIdx
+    while i < len(args) {
+        a = args[i]
+        if (a == "-o" || a == "--out") && i + 1 < len(args) {
+            i += 1
+            outDir = args[i]
+        } else if a == "--single" && i + 1 < len(args) {
+            i += 1
+            singleFile = args[i]
+        } else if a == "--format" && i + 1 < len(args) {
+            i += 1
+            fmt = args[i]
+        } else if a == "--check" {
+            checkMode = true
+            if minCov == 0 { minCov = 90 }
+        } else if a == "--min-coverage" && i + 1 < len(args) {
+            i += 1
+            minCov = args[i].toInt()
+            checkMode = true
+        } else if !a.startsWith("-") {
+            targets.push(a)
+        }
+        i += 1
+    }
+    if len(targets) == 0 { targets.push(".") }
+
+    files = docDiscoverFiles(targets)
+    if len(files) == 0 {
+        print("up doc: no .up files found")
+        return 0
+    }
+
+    mods = list<ModuleDoc>()
+    totalPub = 0
+    totalDoc = 0
+    allMissing = list<str>()
+
+    for fi in range(len(files)) {
+        md = docAnalyzeFile(files[fi])
+        mods.push(md)
+        totalPub += md.totalPub
+        totalDoc += md.documentedPub
+        for mi in range(len(md.missing)) {
+            allMissing.push(md.missing[mi])
+        }
+    }
+
+    if outDir != "" {
+        file.mkdirAll(outDir)
+        idxBuf = StrBuf()
+        idxBuf.append("# API Reference Index\n\n")
+        idxBuf.append("Generated by `up doc`.\n\n")
+        idxBuf.append("| Module | Source | Symbols | Doc Coverage |\n| --- | --- | ---: | ---: |\n")
+        for mi in range(len(mods)) {
+            md = mods[mi]
+            slug = docSlugFromMod(md.modName)
+            modPath = outDir + "/" + slug + ".md"
+            file.writeAll(modPath, docRenderModuleMd(md))
+            mpct = 100.0
+            if md.totalPub > 0 { mpct = float(md.documentedPub * 100) / float(md.totalPub) }
+            idxBuf.append("| [`" + md.modName + "`](./" + slug + ".md) | `" + md.filePath + "` | " + str(md.totalPub) + " | " + mpct.toFloat(1) + "% |\n")
+        }
+        file.writeAll(outDir + "/INDEX.md", idxBuf.str())
+        print("up doc: generated " + str(len(mods)) + " module reference file(s) in " + outDir)
+    }
+
+    if singleFile != "" {
+        if fmt == "json" {
+            file.writeAll(singleFile, docRenderJson(mods, totalDoc, totalPub))
+        } else {
+            allBuf = StrBuf()
+            allBuf.append("# API Reference\n\nGenerated by `up doc`.\n\n")
+            for mi in range(len(mods)) {
+                allBuf.append(docRenderModuleMd(mods[mi]))
+                allBuf.append("---\n\n")
+            }
+            file.writeAll(singleFile, allBuf.str())
+        }
+        print("up doc: wrote " + singleFile)
+    }
+
+    pct = 100.0
+    if totalPub > 0 { pct = float(totalDoc * 100) / float(totalPub) }
+    print("up doc coverage: " + str(totalDoc) + "/" + str(totalPub) + " (" + pct.toFloat(1) + "%) across " + str(len(mods)) + " module(s)")
+    for mi in range(len(mods)) {
+        md = mods[mi]
+        if md.totalPub > 0 {
+            mpct = float(md.documentedPub * 100) / float(md.totalPub)
+            print("  " + md.filePath + "  " + str(md.documentedPub) + "/" + str(md.totalPub) + "  " + mpct.toFloat(1) + "%")
+        }
+    }
+
+    if checkMode {
+        for k in range(len(allMissing)) {
+            print("  [doc/missing] " + allMissing[k])
+        }
+        pctInt = 100
+        if totalPub > 0 { pctInt = (totalDoc * 100) / totalPub }
+        if pctInt < minCov {
+            print("up doc: FAIL coverage " + pct.toFloat(1) + "% is below required " + str(minCov) + "%")
+            return 1
+        }
+        print("up doc: PASS coverage " + pct.toFloat(1) + "% >= " + str(minCov) + "%")
+    }
+    return 0
+}

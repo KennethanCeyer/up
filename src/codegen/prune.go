@@ -115,6 +115,7 @@ func getBaseRuntimeParsed() *parsedRuntimeIR {
 		all.WriteString(bytesBitsCryptoLLVMIR)
 		all.WriteString(schedPoolWatchLLVMIR)
 		all.WriteString(shmRandomIoLLVMIR)
+		all.WriteString(termLLVMIR)
 		rtBaseParsed = parseRuntimeIRBlob(all.String())
 	})
 	return rtBaseParsed

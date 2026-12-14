@@ -1,5 +1,6 @@
 # Self-hosted up compiler: Multi-file recursive module loader with source preservation and import diagnostics
 
+import os
 import file
 import crypto
 import Tok, TokKind from token
@@ -11,8 +12,9 @@ import Diag, diagDedup from diag
 func loaderIsStdlib(modPath: str) -> bool {
     match modPath {
         "os", "file", "path", "process", "crypto", "math",
-        "strings", "json", "regex", "time", "random", "net",
-        "http", "socket", "errors", "logging", "lock", "bytes", "io" => return true
+        "strings", "json", "regex", "time", "date", "random", "net",
+        "http", "socket", "errors", "logging", "lock", "bytes", "io",
+        "dynlib", "term", "asyncio", "cancel", "atomic", "pipe", "signal" => return true
         _ => return false
     }
 }
@@ -40,6 +42,39 @@ func loaderDotToSlash(p: str) -> str {
     return sb.str()
 }
 
+func loaderResolveUpkgDep(pkgName: str, baseDir: str) -> str {
+    dirs = [baseDir, loaderDirOf(baseDir), "."]
+    for di in range(len(dirs)) {
+        d = dirs[di]
+        mp = d + "/upkg.toml"
+        if d == "." { mp = "upkg.toml" }
+        if !file.exists(mp) { continue }
+        raw = file.readAll(mp)
+        lines = raw.split("\n")
+        inDeps = false
+        for li in range(len(lines)) {
+            t = lines[li].trim()
+            if t.startsWith("[") {
+                inDeps = t == "[dependencies]" || t == "[dev]"
+                continue
+            }
+            if !inDeps || !t.contains("=") { continue }
+            eqIdx = t.indexOf("=")
+            if eqIdx <= 0 { continue }
+            k = t.readN(0, eqIdx).toStr().trim()
+            if k != pkgName { continue }
+            v = t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim()
+            if len(v) >= 2 && v.startsWith("\"") && v.endsWith("\"") {
+                v = v.readN(1, len(v) - 2).toStr()
+            }
+            if v.startsWith("/") { return v }
+            if d == "." { return v }
+            return d + "/" + v
+        }
+    }
+    return ""
+}
+
 func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
     rel = loaderDotToSlash(modPath)
     c0 = rel + ".up"
@@ -57,6 +92,45 @@ func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
     if file.exists(c5) { return c5 }
     c6 = par + "/" + rel + "/mod.up"
     if file.exists(c6) { return c6 }
+    curPar = loaderDirOf(curDir)
+    c7 = curPar + "/" + rel + ".up"
+    if file.exists(c7) { return c7 }
+    c8 = par + "/src/" + rel + ".up"
+    if file.exists(c8) { return c8 }
+    c9 = rootDir + "/src/" + rel + ".up"
+    if file.exists(c9) { return c9 }
+    # Check local package dependencies declared in upkg.toml (e.g., upkit = "../upkit")
+    slashIdx = rel.indexOf("/")
+    if slashIdx > 0 {
+        pkgName = rel.slice(0, slashIdx)
+        subRel = rel.slice(slashIdx + 1, len(rel))
+        pkgDir = loaderResolveUpkgDep(pkgName, rootDir)
+        if pkgDir != "" {
+            p1 = pkgDir + "/" + subRel + ".up"
+            if file.exists(p1) { return p1 }
+            p2 = pkgDir + "/src/" + subRel + ".up"
+            if file.exists(p2) { return p2 }
+            p3 = pkgDir + "/" + subRel + "/mod.up"
+            if file.exists(p3) { return p3 }
+            p4 = pkgDir + "/src/" + subRel + "/mod.up"
+            if file.exists(p4) { return p4 }
+        }
+    }
+    # Check UP_PATH colon-separated module search roots
+    upPath = os.env("UP_PATH")
+    if upPath != "" {
+        roots = upPath.split(":")
+        for ri in range(len(roots)) {
+            rt = roots[ri].trim()
+            if rt == "" { continue }
+            u1 = rt + "/" + rel + ".up"
+            if file.exists(u1) { return u1 }
+            u2 = rt + "/src/" + rel + ".up"
+            if file.exists(u2) { return u2 }
+            u3 = rt + "/" + rel + "/mod.up"
+            if file.exists(u3) { return u3 }
+        }
+    }
     return ""
 }
 

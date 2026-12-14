@@ -834,6 +834,91 @@ ret0:
   ret i1 false
 }
 
+define internal ptr @up_json_clone_node(ptr %n) {
+entry:
+  %null = icmp eq ptr %n, null
+  br i1 %null, label %ret_null, label %chk
+ret_null:
+  ret ptr null
+chk:
+  %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
+  %k = load i8, ptr %kp
+  %c = call ptr @up_json_alloc_node(i8 %k)
+  %bp0 = getelementptr %UpJsonNode, ptr %n, i32 0, i32 1
+  %bv = load i8, ptr %bp0
+  %bp1 = getelementptr %UpJsonNode, ptr %c, i32 0, i32 1
+  store i8 %bv, ptr %bp1
+  %ip0 = getelementptr %UpJsonNode, ptr %n, i32 0, i32 2
+  %iv = load i64, ptr %ip0
+  %ip1 = getelementptr %UpJsonNode, ptr %c, i32 0, i32 2
+  store i64 %iv, ptr %ip1
+  %fp0 = getelementptr %UpJsonNode, ptr %n, i32 0, i32 3
+  %fv = load double, ptr %fp0
+  %fp1 = getelementptr %UpJsonNode, ptr %c, i32 0, i32 3
+  store double %fv, ptr %fp1
+  %is_str = icmp eq i8 %k, 5
+  br i1 %is_str, label %cl_str, label %chk_arr
+cl_str:
+  %sp0 = getelementptr %UpJsonNode, ptr %n, i32 0, i32 4
+  %sv = load ptr, ptr %sp0
+  %sn = icmp ne ptr %sv, null
+  br i1 %sn, label %cl_str_do, label %ret_c
+cl_str_do:
+  %sl = call i64 @strlen(ptr %sv)
+  %sd = call ptr @up_str_dup_c(ptr %sv, i64 %sl)
+  %sp1 = getelementptr %UpJsonNode, ptr %c, i32 0, i32 4
+  store ptr %sd, ptr %sp1
+  ret ptr %c
+chk_arr:
+  %is_arr = icmp eq i8 %k, 6
+  br i1 %is_arr, label %cl_arr, label %chk_obj
+cl_arr:
+  %alp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 7
+  %alen = load i64, ptr %alp
+  %avsp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 6
+  %avals = load ptr, ptr %avsp
+  br label %aloop
+aloop:
+  %ai = phi i64 [ 0, %cl_arr ], [ %ai_n, %abody ]
+  %aend = icmp uge i64 %ai, %alen
+  br i1 %aend, label %ret_c, label %abody
+abody:
+  %avp = getelementptr ptr, ptr %avals, i64 %ai
+  %avi = load ptr, ptr %avp
+  %ac = call ptr @up_json_clone_node(ptr %avi)
+  call void @up_json_arr_append(ptr %c, ptr %ac)
+  %ai_n = add i64 %ai, 1
+  br label %aloop
+chk_obj:
+  %is_obj = icmp eq i8 %k, 7
+  br i1 %is_obj, label %cl_obj, label %ret_c
+cl_obj:
+  %olp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 7
+  %olen = load i64, ptr %olp
+  %oksp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 5
+  %ovsp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 6
+  %okeys = load ptr, ptr %oksp
+  %ovals = load ptr, ptr %ovsp
+  br label %oloop
+oloop:
+  %oi = phi i64 [ 0, %cl_obj ], [ %oi_n, %obody ]
+  %oend = icmp uge i64 %oi, %olen
+  br i1 %oend, label %ret_c, label %obody
+obody:
+  %okp = getelementptr ptr, ptr %okeys, i64 %oi
+  %ovp = getelementptr ptr, ptr %ovals, i64 %oi
+  %oki = load ptr, ptr %okp
+  %ovi = load ptr, ptr %ovp
+  %okl = call i64 @strlen(ptr %oki)
+  %okd = call ptr @up_str_dup_c(ptr %oki, i64 %okl)
+  %ovc = call ptr @up_json_clone_node(ptr %ovi)
+  call void @up_json_obj_put_owned(ptr %c, ptr %okd, ptr %ovc)
+  %oi_n = add i64 %oi, 1
+  br label %oloop
+ret_c:
+  ret ptr %c
+}
+
 define internal void @up_json_obj_set_node(ptr %obj, ptr %key, ptr %val) {
 entry:
   %null = icmp eq ptr %obj, null
@@ -842,7 +927,39 @@ chk:
   %kp = getelementptr %UpJsonNode, ptr %obj, i32 0, i32 0
   %k = load i8, ptr %kp
   %is_obj = icmp eq i8 %k, 7
-  br i1 %is_obj, label %put, label %drop
+  br i1 %is_obj, label %scan, label %drop
+scan:
+  %lp = getelementptr %UpJsonNode, ptr %obj, i32 0, i32 7
+  %len = load i64, ptr %lp
+  %ksp = getelementptr %UpJsonNode, ptr %obj, i32 0, i32 5
+  %vsp = getelementptr %UpJsonNode, ptr %obj, i32 0, i32 6
+  %keys = load ptr, ptr %ksp
+  %vals = load ptr, ptr %vsp
+  br label %sloop
+sloop:
+  %i = phi i64 [ 0, %scan ], [ %i_n, %snext ]
+  %end = icmp uge i64 %i, %len
+  br i1 %end, label %put, label %sbody
+sbody:
+  %kip = getelementptr ptr, ptr %keys, i64 %i
+  %ki = load ptr, ptr %kip
+  %cmp = call i32 @strcmp(ptr %ki, ptr %key)
+  %eq = icmp eq i32 %cmp, 0
+  br i1 %eq, label %replace, label %snext
+snext:
+  %i_n = add i64 %i, 1
+  br label %sloop
+replace:
+  %vip = getelementptr ptr, ptr %vals, i64 %i
+  %old = load ptr, ptr %vip
+  %same = icmp eq ptr %old, %val
+  br i1 %same, label %ret_done, label %do_rep
+do_rep:
+  call void @up_json_free_node(ptr %old)
+  store ptr %val, ptr %vip
+  ret void
+ret_done:
+  ret void
 put:
   %kl = call i64 @strlen(ptr %key)
   %kd = call ptr @up_str_dup_c(ptr %key, i64 %kl)
@@ -904,10 +1021,22 @@ entry:
   %cop = getelementptr %UpJsonHandle, ptr %cbox, i32 0, i32 1
   %cnode = load ptr, ptr %cnp
   %ok = icmp ne ptr %cnode, null
-  br i1 %ok, label %attach, label %ret
-attach:
+  br i1 %ok, label %chk_own, label %ret
+chk_own:
+  %owns = load i8, ptr %cop
+  %is_own = icmp ne i8 %owns, 0
+  br i1 %is_own, label %attach_move, label %chk_same
+attach_move:
   store i8 0, ptr %cop
   call void @up_json_obj_set_node(ptr %obj, ptr %key, ptr %cnode)
+  br label %ret
+chk_same:
+  %ex = call ptr @up_json_obj_find(ptr %obj, ptr %key)
+  %same = icmp eq ptr %ex, %cnode
+  br i1 %same, label %ret, label %attach_clone
+attach_clone:
+  %cloned = call ptr @up_json_clone_node(ptr %cnode)
+  call void @up_json_obj_set_node(ptr %obj, ptr %key, ptr %cloned)
   br label %ret
 ret:
   ret i64 %h
@@ -955,10 +1084,18 @@ entry:
   %ok1 = icmp ne ptr %arr, null
   %ok2 = icmp ne ptr %cnode, null
   %ok = and i1 %ok1, %ok2
-  br i1 %ok, label %attach, label %ret
-attach:
+  br i1 %ok, label %chk_own, label %ret
+chk_own:
+  %owns = load i8, ptr %cop
+  %is_own = icmp ne i8 %owns, 0
+  br i1 %is_own, label %attach_move, label %attach_clone
+attach_move:
   store i8 0, ptr %cop
   call void @up_json_arr_append(ptr %arr, ptr %cnode)
+  br label %ret
+attach_clone:
+  %cloned = call ptr @up_json_clone_node(ptr %cnode)
+  call void @up_json_arr_append(ptr %arr, ptr %cloned)
   br label %ret
 ret:
   ret i64 %h
@@ -1120,6 +1257,41 @@ olatch:
 odone:
   call void @up_rawbuf_append_byte(ptr %buf, i8 125)
   ret void
+}
+
+define internal i64 @up_json_keys(i64 %h) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %list = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %n = call ptr @up_json_node_of(i64 %h)
+  %null = icmp eq ptr %n, null
+  br i1 %null, label %done, label %chk
+chk:
+  %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
+  %k = load i8, ptr %kp
+  %is_obj = icmp eq i8 %k, 7
+  br i1 %is_obj, label %scan, label %done
+scan:
+  %lp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 7
+  %len = load i64, ptr %lp
+  %ksp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 5
+  %keys = load ptr, ptr %ksp
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %scan ], [ %i_n, %body ]
+  %end = icmp uge i64 %i, %len
+  br i1 %end, label %done, label %body
+body:
+  %kip = getelementptr ptr, ptr %keys, i64 %i
+  %ki = load ptr, ptr %kip
+  %kl = call i64 @strlen(ptr %ki)
+  %cp = call ptr @up_str_copy_scope(ptr %ki, i64 %kl)
+  %slot = call ptr @up_list_push_slot(i64 %list, i32 0, i32 0)
+  store ptr %cp, ptr %slot
+  %i_n = add i64 %i, 1
+  br label %loop
+done:
+  ret i64 %list
 }
 
 define internal ptr @up_json_stringify(i64 %h) {

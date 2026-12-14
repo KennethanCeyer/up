@@ -1,0 +1,222 @@
+##! Integration test suite for receiver functions, side coroutines, upquery, async net, cancellation, and up doc.
+
+import net
+import asyncio
+import cancel
+import atomic
+import lock
+import pipe
+import os
+import file
+import crypto
+import time
+
+## Doubles an integer value via a type receiver extension.
+## @returns Twice the receiver integer.
+func int.twice() -> int {
+    return this * 2
+}
+
+## Uppercases a string and appends an exclamation mark.
+## @returns Exclaimed uppercase string.
+func str.exclaim() -> str {
+    return this.toUpper() + "!"
+}
+
+## Sums every element in an integer list via a list receiver.
+## @returns Sum of all elements.
+func list<int>.sumRecv() -> int {
+    tot = 0
+    for i in range(len(this)) {
+        tot += this[i]
+    }
+    return tot
+}
+
+## Generates a bounded sequence of SSE-formatted event strings via a stackful side coroutine.
+## @param count Number of events to yield.
+## @returns Final terminator message.
+side func sseGen(count: int) -> str {
+    i = 0
+    while i < count {
+        msg = "id: " + str(i) + "\ndata: tick-" + str(i) + "\n\n"
+        down msg
+        i += 1
+    }
+    return "done"
+}
+
+## Worker function used to test Sendable atomic and pipe across upflow threads.
+## @param atomH Atomic counter handle.
+## @param pipeH Bounded pipe handle.
+## @returns Number of items sent.
+func flowProducer(atomH: int, pipeH: int) -> int {
+    for i in range(1, 6) {
+        atomic.add(atomH, i)
+        pipe.send(pipeH, i * 10)
+    }
+    pipe.close(pipeH)
+    return 5
+}
+
+test "receiver extension functions" {
+    v = 21
+    assertEq(v.twice(), 42)
+    s = "uplift"
+    assertEq(s.exclaim(), "UPLIFT!")
+    xs = [3, 7, 10, 22]
+    assertEq(xs.sumRecv(), 42)
+}
+
+test "stackful side coroutines" {
+    gen = side sseGen(3)
+    assertFalse(gen.done())
+    e0 = down gen
+    assertEq(e0, "id: 0\ndata: tick-0\n\n")
+    e1 = gen.next()
+    assertEq(e1, "id: 1\ndata: tick-1\n\n")
+    e2 = down gen
+    assertEq(e2, "id: 2\ndata: tick-2\n\n")
+    fin = down gen
+    assertEq(fin, "done")
+    assertTrue(gen.done())
+}
+
+test "upquery fused and sorted queries" {
+    nums = [9, 2, 7, 4, 1, 8, 6, 3, 5]
+    evens = from x in nums where x % 2 == 0 select x * 10
+    assertEq(len(evens), 4)
+    assertEq(evens[0], 20)
+    assertEq(evens[3], 60)
+
+    top3 = from x in nums where x > 2 orderby x desc skip 1 take 3 select x
+    assertEq(len(top3), 3)
+    assertEq(top3[0], 8)
+    assertEq(top3[1], 7)
+    assertEq(top3[2], 6)
+
+    words = ["zeta", "alpha", "beta", "gamma"]
+    sorted = from w in words orderby w asc take 2 select w
+    assertEq(len(sorted), 2)
+    assertEq(sorted[0], "alpha")
+    assertEq(sorted[1], "beta")
+}
+
+test "rfc6455 websocket sha1 base64 and zero-copy StrSpan ops" {
+    key = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    accept = crypto.sha1B64(key)
+    assertEq(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    raw = "GET /users/42 HTTP/1.1\r\nContent-Length: 128\r\n\r\n"
+    sp = raw.readN(0, len(raw))
+    sp1 = sp.indexOfByte(32, 0)
+    assertEq(sp1, 3)
+    meth = sp.readN(0, sp1)
+    assertTrue(meth.eqStr("GET"))
+    numSp = sp.readN(40, 3)
+    assertEq(numSp.toInt(), 128)
+}
+
+test "hierarchical cancel tokens and deadlines" {
+    root = cancel.new()
+    child = cancel.child(root)
+    assertFalse(cancel.isCancelled(root))
+    assertFalse(cancel.isCancelled(child))
+
+    cancel.triggerReason(root, "shutdown")
+    assertTrue(cancel.isCancelled(root))
+    assertTrue(cancel.isCancelled(child))
+    assertEq(cancel.reason(child), "shutdown")
+
+    timed = cancel.withTimeout(30)
+    assertFalse(cancel.isCancelled(timed))
+    assertTrue(cancel.remainingMs(timed) > 0)
+    time.sleepMs(45)
+    assertTrue(cancel.isCancelled(timed))
+    assertEq(cancel.reason(timed), "deadline_exceeded")
+
+    cancel.free(child)
+    cancel.free(root)
+    cancel.free(timed)
+}
+
+test "sendable atomic lock pipe and upflow concurrency" {
+    a = atomic.new(0)
+    p = pipe.new(8)
+    lk = lock.new()
+    f = up flowProducer(a, p)
+    sumPipe = 0
+    while true {
+        v = pipe.recv(p)
+        if v < 0 { break }
+        lock.acquire(lk)
+        sumPipe += v
+        lock.release(lk)
+    }
+    sent = down f
+    assertEq(sent, 5)
+    assertEq(atomic.load(a), 15)
+    assertEq(sumPipe, 150)
+    assertTrue(os.cpuCount() >= 1)
+    assertTrue(os.rssBytes() > 0)
+    atomic.free(a)
+    pipe.free(p)
+    lock.free(lk)
+}
+
+test "async epoll tcp writev2 sendfile and udp" {
+    lfd = net.listenReuse("127.0.0.1", 0, 128)
+    assertTrue(lfd >= 0)
+    port = net.port(lfd)
+    assertTrue(port > 0)
+
+    lp = asyncio.loopNew(64)
+    assertTrue(lp != 0)
+    assertTrue(asyncio.loopAdd(lp, lfd, 1, lfd))
+
+    cfd = net.connect("127.0.0.1", port)
+    assertTrue(cfd >= 0)
+
+    nEv = asyncio.loopWait(lp, 500)
+    assertTrue(nEv >= 1)
+    assertEq(asyncio.loopEventTag(lp, 0), lfd)
+
+    sfd = net.acceptNb(lfd)
+    assertTrue(sfd >= 0)
+    assertFalse(net.peerClosed(sfd))
+
+    # Zero-copy writev2 header + body
+    w = net.writev2Fd(sfd, "HEAD:", "BODY123")
+    assertEq(w, 12)
+    got = net.readFd(cfd, 64)
+    assertEq(got, "HEAD:BODY123")
+
+    # Zero-copy sendfile
+    tmpP = "/tmp/up_sendfile_test.txt"
+    file.writeAll(tmpP, "ZERO_COPY_PAYLOAD_OK")
+    ffd = net.openReadFd(tmpP)
+    assertTrue(ffd >= 0)
+    fsz = net.fileSizeFd(ffd)
+    assertEq(fsz, 20)
+    sf = net.sendFileFd(sfd, ffd, 0, fsz)
+    assertEq(sf, 20)
+    gotFile = net.readFd(cfd, 64)
+    assertEq(gotFile, "ZERO_COPY_PAYLOAD_OK")
+
+    net.closeFd(ffd)
+    net.closeFd(sfd)
+    net.closeFd(cfd)
+    asyncio.loopDel(lp, lfd)
+    asyncio.loopClose(lp)
+    net.closeFd(lfd)
+
+    # UDP round-trip
+    uSrv = net.udpBind("127.0.0.1", 0)
+    uPort = net.port(uSrv)
+    uCli = net.udpNew()
+    net.udpSendTo(uCli, "127.0.0.1", uPort, "ping-udp")
+    uGot = net.udpRecvFrom(uSrv, 64)
+    assertEq(uGot, "ping-udp")
+    net.closeFd(uCli)
+    net.closeFd(uSrv)
+}

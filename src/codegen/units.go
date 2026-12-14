@@ -691,7 +691,7 @@ func GenerateSplitUnits(prog *ast.Program, res *types.CheckResult, opt *optimize
 	}
 
 	// 1. Exported runtime IR unit (compiled once & cached across all builds!)
-	rtIR := strings.ReplaceAll(runtimeLLVMIR+systemsLLVMIR+accelLLVMIR+stdlibLLVMIR+gmapLLVMIR+jsonRegexLLVMIR+corelibLLVMIR+iotimeLLVMIR+bytesBitsCryptoLLVMIR+schedPoolWatchLLVMIR+shmRandomIoLLVMIR, "define internal ", "define ") + upTBAAMetadata
+	rtIR := strings.ReplaceAll(runtimeLLVMIR+systemsLLVMIR+accelLLVMIR+stdlibLLVMIR+gmapLLVMIR+jsonRegexLLVMIR+corelibLLVMIR+iotimeLLVMIR+bytesBitsCryptoLLVMIR+schedPoolWatchLLVMIR+shmRandomIoLLVMIR+termLLVMIR, "define internal ", "define ") + upTBAAMetadata
 	rtUnit := CompilationUnit{
 		Name: "up_runtime",
 		Hash: sha256Short(rtIR),

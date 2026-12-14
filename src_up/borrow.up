@@ -516,7 +516,7 @@ class BorrowChecker {
         }
         if n.kind == NodeKind.MethodCall {
             m = upCanonBuiltin(n.s1)
-            if m == "to_array" || m == "to_list" || m == "split" || m == "args" { return true }
+            if m == "to_array" || m == "to_list" || m == "split" || m == "args" || m == "open" || m == "bind" || m == "accept" || m == "parse" || m == "object" || m == "array" { return true }
             # Look up user method return freshness
             rt = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(n.a)))
             mk = rt + "__" + n.s1
@@ -1117,10 +1117,18 @@ class BorrowChecker {
             if m == "pop" && (rtBase.startsWith("list<") || rtBase.startsWith("array[")) {
                 return this.tc.arrayElemType(rtBase)
             }
+            if rtBase.startsWith("side<") {
+                if m == "done" { return "bool" }
+                if m == "next" { return rtBase.slice(5, len(rtBase) - 1) }
+            }
             if m == "has" || m == "delete" || m == "exists" || m == "mkdir" || m == "starts_with" || m == "ends_with" || m == "contains" { return "bool" }
             if m == "args" || m == "split" { return "list<str>" }
             mk = rtBase + "__" + n.s1
             if this.tc.fnRets.has(mk) { return this.tc.fnRets[mk] }
+            if this.tc.receiverFuncs.has(rtBase + "." + n.s1) {
+                rk = this.tc.receiverFuncs[rtBase + "." + n.s1]
+                if this.tc.fnRets.has(rk) { return this.tc.fnRets[rk] }
+            }
             return "int"
         }
         if n.kind == NodeKind.Field {
@@ -1160,7 +1168,20 @@ class BorrowChecker {
         if n.kind == NodeKind.DownFlow {
             flowT = this.inferExprTy(n.a)
             if flowT.startsWith("upflow<") { return flowT.slice(7, len(flowT) - 1) }
+            if flowT.startsWith("side<") { return flowT.slice(5, len(flowT) - 1) }
             return "int"
+        }
+        if n.kind == NodeKind.SideCall {
+            return "side<" + this.inferExprTy(n.a) + ">"
+        }
+        if n.kind == NodeKind.UpQuery {
+            srcT = this.tc.stripFrozen(this.inferExprTy(n.a))
+            elemT = this.tc.arrayElemType(srcT)
+            this.pushScope()
+            this.bindVar(n.s1, elemT)
+            selT = this.inferExprTy(n.c)
+            this.popScope(n.line)
+            return "list<" + selT + ">"
         }
         if n.kind == NodeKind.ListLit {
             if len(n.kids) > 0 { return "list<" + this.inferExprTy(n.kids[0]) + ">" }
@@ -1579,20 +1600,42 @@ class BorrowChecker {
             return "upflow<" + rt + ">"
         }
         if n.kind == NodeKind.DownFlow {
-            this.checkExpr(n.a, false)
-            an = this.p.nodes[n.a]
-            if an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
-                if this.flowState.has(an.s1) && this.flowState[an.s1] == 1 {
-                    this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + an.s1 + "' was already consumed by down")
-                }
-                this.flowState[an.s1] = 1
-            } else if an.kind == NodeKind.Index {
-                cn = this.p.nodes[an.a]
-                if cn.kind == NodeKind.Ident && this.isVarActive(cn.s1) {
-                    this.consumeFlowListIndex(cn.s1, an.b, n.line)
+            dt = this.checkExpr(n.a, false)
+            if dt.startsWith("upflow<") {
+                an = this.p.nodes[n.a]
+                if an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
+                    if this.flowState.has(an.s1) && this.flowState[an.s1] == 1 {
+                        this.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + an.s1 + "' was already consumed by down")
+                    }
+                    this.flowState[an.s1] = 1
+                } else if an.kind == NodeKind.Index {
+                    cn = this.p.nodes[an.a]
+                    if cn.kind == NodeKind.Ident && this.isVarActive(cn.s1) {
+                        this.consumeFlowListIndex(cn.s1, an.b, n.line)
+                    }
                 }
             }
             return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.SideCall {
+            cn = this.p.nodes[n.a]
+            for i in range(len(cn.kids)) {
+                this.checkExpr(cn.kids[i], false)
+            }
+            return "side<" + this.inferExprTy(n.a) + ">"
+        }
+        if n.kind == NodeKind.UpQuery {
+            srcT = this.tc.stripFrozen(this.checkExpr(n.a, false))
+            elemT = this.tc.arrayElemType(srcT)
+            this.pushScope()
+            this.bindVar(n.s1, elemT)
+            if n.b >= 0 { this.checkExpr(n.b, false) }
+            if len(n.kids) >= 1 && n.kids[0] >= 0 { this.checkExpr(n.kids[0], false) }
+            if len(n.kids) >= 2 && n.kids[1] >= 0 { this.checkExpr(n.kids[1], false) }
+            if len(n.kids) >= 3 && n.kids[2] >= 0 { this.checkExpr(n.kids[2], false) }
+            selT = this.checkExpr(n.c, false)
+            this.popScope(n.line)
+            return "list<" + selT + ">"
         }
         if n.kind == NodeKind.Call {
             cn = upCanonBuiltin(n.s1)

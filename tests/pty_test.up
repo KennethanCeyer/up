@@ -1,0 +1,70 @@
+# Tests for POSIX PTY primitives, OSC color query, and binary file.writeByteList
+
+import term
+import file
+import path
+import os
+import process
+
+test "term PTY spawn, interactive write/read, resize, and clean exit" {
+    h = term.ptySpawn("stty size; read line; echo GOT:$line; exit 0", 90, 28)
+    assertGt(h, 0)
+    assertTrue(term.ptyResize(h, 100, 30))
+
+    sb = StrBuf()
+    sent = false
+    for i in range(60) {
+        chunk = term.ptyRead(h, 25)
+        if len(chunk) > 0 {
+            sb.append(chunk)
+        }
+        if !sent && sb.str().contains("28 90") {
+            term.ptyWrite(h, "hello-pty\n")
+            sent = true
+        }
+        if !term.ptyAlive(h) {
+            tail = term.ptyRead(h, 20)
+            if len(tail) > 0 { sb.append(tail) }
+            break
+        }
+    }
+    ec = term.ptyClose(h)
+    assertEq(ec, 0)
+    out = sb.str()
+    assertTrue(out.contains("28 90"))
+    assertTrue(out.contains("GOT:hello-pty"))
+}
+
+test "term PTY captures ANSI colors and invalid handle safety" {
+    h = term.ptySpawn("printf '\\033[32mgreen\\033[0m\\n'", 80, 24)
+    assertGt(h, 0)
+    sb = StrBuf()
+    for i in range(40) {
+        chunk = term.ptyRead(h, 25)
+        if len(chunk) > 0 { sb.append(chunk) }
+        if !term.ptyAlive(h) {
+            tail = term.ptyRead(h, 20)
+            if len(tail) > 0 { sb.append(tail) }
+            break
+        }
+    }
+    assertEq(term.ptyClose(h), 0)
+    assertTrue(sb.str().contains("\x1b[32mgreen\x1b[0m"))
+
+    assertEq(term.ptyRead(0, 1), "")
+    assertEq(term.ptyWrite(0, "x"), -1)
+    assertFalse(term.ptyResize(0, 80, 24))
+    assertFalse(term.ptyAlive(0))
+    assertEq(term.ptyClose(0), 0)
+    assertEq(term.queryOsc(11, 10), "")
+}
+
+test "file.writeByteList writes exact binary payload including null bytes" {
+    p = path.join(file.tempDir(), "up_bin_write_" + str(os.pid()) + ".bin")
+    payload = [71, 73, 70, 56, 57, 97, 0, 255, 16, 0]
+    written = file.writeByteList(p, payload)
+    assertEq(written, 10)
+    sz = process.capture("wc -c < '" + p + "'").trim().toInt()
+    assertEq(sz, 10)
+    file.remove(p)
+}
