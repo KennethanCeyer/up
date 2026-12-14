@@ -400,6 +400,9 @@ err:
 ok:
   %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
   %r0 = call i64 @lseek(i32 %fd, i64 0, i32 0)
+  %has_sz = icmp sgt i64 %sz, 0
+  br i1 %has_sz, label %fast_path, label %stream_init
+fast_path:
   %buf = call ptr @up_str_alloc(i64 %sz)
   %n = call i64 @read(i32 %fd, ptr %buf, i64 %sz)
   %neg = icmp slt i64 %n, 0
@@ -408,6 +411,56 @@ ok:
   store i8 0, ptr %endp
   %c = call i32 @close(i32 %fd)
   ret ptr %buf
+stream_init:
+  %init_cap = add i64 0, 4096
+  %tmp0 = call ptr @malloc(i64 %init_cap)
+  %tmp_ok = icmp ne ptr %tmp0, null
+  br i1 %tmp_ok, label %stream_loop, label %stream_oom
+stream_oom:
+  %coom = call i32 @close(i32 %fd)
+  call void @up_oom()
+  unreachable
+stream_loop:
+  %ptr_cur = phi ptr [ %tmp0, %stream_init ], [ %ptr_next, %stream_step ]
+  %cap_cur = phi i64 [ %init_cap, %stream_init ], [ %cap_next, %stream_step ]
+  %len_cur = phi i64 [ 0, %stream_init ], [ %len_next, %stream_step ]
+  %avail = sub i64 %cap_cur, %len_cur
+  %need_grow = icmp slt i64 %avail, 1024
+  br i1 %need_grow, label %stream_grow, label %stream_read
+stream_grow:
+  %new_cap = mul i64 %cap_cur, 2
+  %grown = call ptr @realloc(ptr %ptr_cur, i64 %new_cap)
+  %g_ok = icmp ne ptr %grown, null
+  br i1 %g_ok, label %stream_read, label %stream_grow_fail
+stream_grow_fail:
+  call void @free(ptr %ptr_cur)
+  %cfail = call i32 @close(i32 %fd)
+  call void @up_oom()
+  unreachable
+stream_read:
+  %p_rd = phi ptr [ %ptr_cur, %stream_loop ], [ %grown, %stream_grow ]
+  %c_rd = phi i64 [ %cap_cur, %stream_loop ], [ %new_cap, %stream_grow ]
+  %dst = getelementptr i8, ptr %p_rd, i64 %len_cur
+  %room = sub i64 %c_rd, %len_cur
+  %got = call i64 @read(i32 %fd, ptr %dst, i64 %room)
+  %more = icmp sgt i64 %got, 0
+  br i1 %more, label %stream_step, label %stream_done
+stream_step:
+  %len_next = add i64 %len_cur, %got
+  %ptr_next = getelementptr i8, ptr %p_rd, i64 0
+  %cap_next = add i64 %c_rd, 0
+  br label %stream_loop
+stream_done:
+  %c2 = call i32 @close(i32 %fd)
+  %out = call ptr @up_str_alloc(i64 %len_cur)
+  %has_bytes = icmp sgt i64 %len_cur, 0
+  br i1 %has_bytes, label %stream_copy, label %stream_ret
+stream_copy:
+  %mc = call ptr @memcpy(ptr %out, ptr %p_rd, i64 %len_cur)
+  br label %stream_ret
+stream_ret:
+  call void @free(ptr %p_rd)
+  ret ptr %out
 }
 
 define internal i64 @up_file_write_all(ptr %path, ptr %data) {

@@ -9,6 +9,12 @@ declare i64 @writev(i32, ptr, i32)
 declare i32 @eventfd(i32, i32)
 declare ptr @__errno_location()
 declare ptr @memchr(ptr, i32, i64)
+declare i32 @chdir(ptr)
+
+@.net_sh_bin  = private unnamed_addr constant [8 x i8] c"/bin/sh\00", align 1
+@.net_sh_arg0 = private unnamed_addr constant [3 x i8] c"sh\00", align 1
+@.net_sh_arg1 = private unnamed_addr constant [3 x i8] c"-c\00", align 1
+@.net_devnull = private unnamed_addr constant [10 x i8] c"/dev/null\00", align 1
 
 %UpIovec = type { ptr, i64 }
 %UpTimeval = type { i64, i64 }
@@ -1751,4 +1757,80 @@ tail2:
   store i8 %ya2, ptr %o26
   store i8 61, ptr %o27
   ret ptr %out
+}
+
+; =====================================================================
+; Background Process Group Spawn & Clean Process-Group Termination
+; =====================================================================
+define internal i64 @up_proc_spawn_bg(ptr %cmd, ptr %cwd) {
+entry:
+  %fl = call i32 @fflush(ptr null)
+  %pid = call i32 @fork()
+  %neg = icmp slt i32 %pid, 0
+  br i1 %neg, label %err, label %chk_child
+err:
+  ret i64 -1
+chk_child:
+  %is_ch = icmp eq i32 %pid, 0
+  br i1 %is_ch, label %child, label %parent
+child:
+  %sid = call i32 @setsid()
+  %has_cwd = icmp ne ptr %cwd, null
+  br i1 %has_cwd, label %chk_cwd_len, label %redir
+chk_cwd_len:
+  %c0 = load i8, ptr %cwd
+  %non_emp = icmp ne i8 %c0, 0
+  br i1 %non_emp, label %do_cd, label %redir
+do_cd:
+  %cdrc = call i32 @chdir(ptr %cwd)
+  br label %redir
+redir:
+  %dn = call i32 (ptr, i32, ...) @open(ptr @.net_devnull, i32 2, i32 0)
+  %dn_ok = icmp sge i32 %dn, 0
+  br i1 %dn_ok, label %do_dup, label %do_exec
+do_dup:
+  %d0 = call i32 @dup2(i32 %dn, i32 0)
+  %d1 = call i32 @dup2(i32 %dn, i32 1)
+  %d2 = call i32 @dup2(i32 %dn, i32 2)
+  %gt2 = icmp sgt i32 %dn, 2
+  br i1 %gt2, label %cl_dn, label %do_exec
+cl_dn:
+  %cd = call i32 @close(i32 %dn)
+  br label %do_exec
+do_exec:
+  %erc = call i32 (ptr, ptr, ...) @execl(ptr @.net_sh_bin, ptr @.net_sh_arg0, ptr @.net_sh_arg1, ptr %cmd, ptr null)
+  call void @_exit(i32 127)
+  unreachable
+parent:
+  %p64 = sext i32 %pid to i64
+  ret i64 %p64
+}
+
+define internal i64 @up_proc_kill_group(i64 %pid64) {
+entry:
+  %bad = icmp sle i64 %pid64, 0
+  br i1 %bad, label %done, label %send_term
+send_term:
+  %pid = trunc i64 %pid64 to i32
+  %neg_pid = sub i32 0, %pid
+  %k1 = call i32 @kill(i32 %neg_pid, i32 15)
+  br label %wloop
+wloop:
+  %i = phi i64 [ 0, %send_term ], [ %in, %nap ]
+  %wp = call i32 @waitpid(i32 %pid, ptr null, i32 1)
+  %reaped = icmp ne i32 %wp, 0
+  br i1 %reaped, label %done, label %chk_lim
+chk_lim:
+  %over = icmp sge i64 %i, 30
+  br i1 %over, label %force_kill, label %nap
+nap:
+  call void @up_time_sleep_ms(i64 10)
+  %in = add i64 %i, 1
+  br label %wloop
+force_kill:
+  %k2 = call i32 @kill(i32 %neg_pid, i32 9)
+  %wp2 = call i32 @waitpid(i32 %pid, ptr null, i32 0)
+  br label %done
+done:
+  ret i64 0
 }
