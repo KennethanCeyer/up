@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.13.0 (LLVM 18 driver)
+        run: |
+          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
+          curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
+            | tar -xJ -C "$HOME/.local/opt"
+          ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/zig" version
+
+      - name: Install latest released up bootstrap binary
+        run: |
+          sh ./install.sh
+          up version
+
+      - name: 3-stage self-hosting fixed-point verification
+        run: |
+          up build -O2 --no-cache -o /tmp/up1 src/main.up
+          /tmp/up1 emit-llvm -o /tmp/stage2.ll src/main.up
+          /tmp/up1 build -O2 --no-cache -o /tmp/up2 src/main.up
+          /tmp/up2 emit-llvm -o /tmp/stage3.ll src/main.up
+          /tmp/up2 build -O2 --no-cache -o /tmp/up3 src/main.up
+          cmp -s /tmp/stage2.ll /tmp/stage3.ll
+          cmp -s /tmp/up2 /tmp/up3
+          sha256sum /tmp/stage2.ll /tmp/stage3.ll /tmp/up2 /tmp/up3
+          cp -f /tmp/up3 "$HOME/.local/bin/up"
+          rm -rf "$HOME/.local/share/up/runtime"
+          cp -R runtime "$HOME/.local/share/up/runtime"
+
+      - name: Run full test suite
+        run: |
+          up version
+          up test --no-cache tests/
+
+      - name: Run 0-byte memory leak checks
+        run: |
+          UP_BIN="$HOME/.local/bin/up" UP_LEAK_STRICT=1 bash tests/check_leaks.sh \
+            tests/memory_gate_test.up \
+            tests/memory_retention_test.up \
+            tests/compiler_unit_test.up \
+            tests/mock_test.up

@@ -1,0 +1,140 @@
+#!/bin/sh
+# Install a prebuilt up compiler release and its LLVM 18 IR runtime onto PATH.
+set -eu
+
+REPO="${UP_REPO:-KennethanCeyer/up}"
+INSTALL_DIR="${UP_INSTALL_DIR:-$HOME/.local/bin}"
+SHARE_DIR="${UP_SHARE_DIR:-$HOME/.local/share/up}"
+VERSION="${UP_VERSION:-latest}"
+
+fetch() {
+    url="$1"
+    dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$dest"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$dest" "$url"
+    else
+        printf 'err  curl or wget is required to download %s\n' "$url" >&2
+        exit 1
+    fi
+}
+
+fetch_text() {
+    url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- "$url"
+    else
+        printf 'err  curl or wget is required to fetch %s\n' "$url" >&2
+        exit 1
+    fi
+}
+
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m)
+case "$OS" in
+    linux) OS="linux" ;;
+    darwin) OS="darwin" ;;
+    *)
+        printf 'err  unsupported operating system: %s\n' "$OS" >&2
+        exit 1
+        ;;
+esac
+case "$ARCH" in
+    x86_64|amd64) ARCH="x86_64" ;;
+    aarch64|arm64) ARCH="aarch64" ;;
+    *)
+        printf 'err  unsupported architecture: %s\n' "$ARCH" >&2
+        exit 1
+        ;;
+esac
+
+if [ "$VERSION" = "latest" ]; then
+    API_URL="https://api.github.com/repos/$REPO/releases/latest"
+    TAG=$(fetch_text "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    if [ -z "$TAG" ]; then
+        printf 'err  could not resolve latest release tag from %s\n' "$API_URL" >&2
+        exit 1
+    fi
+else
+    case "$VERSION" in
+        v*) TAG="$VERSION" ;;
+        *) TAG="v$VERSION" ;;
+    esac
+fi
+
+ARCHIVE="up-${TAG}-${OS}-${ARCH}.tar.gz"
+BASE_URL="https://github.com/$REPO/releases/download/$TAG"
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/up-install.XXXXXX")
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+fetch "$BASE_URL/$ARCHIVE" "$TMP_DIR/$ARCHIVE"
+
+if fetch "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
+    EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "$TMP_DIR/SHA256SUMS.txt")
+    if [ -n "$EXPECTED" ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL=$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print $1}')
+        elif command -v shasum >/dev/null 2>&1; then
+            ACTUAL=$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print $1}')
+        else
+            ACTUAL=""
+        fi
+        if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+            printf 'err  checksum mismatch for %s\n' "$ARCHIVE" >&2
+            printf '     expected %s\n' "$EXPECTED" >&2
+            printf '     got      %s\n' "$ACTUAL" >&2
+            exit 1
+        fi
+    fi
+fi
+
+mkdir -p "$TMP_DIR/extract" "$INSTALL_DIR" "$SHARE_DIR"
+tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract"
+
+if [ ! -f "$TMP_DIR/extract/bin/up" ] || [ ! -d "$TMP_DIR/extract/runtime" ]; then
+    printf 'err  unexpected archive layout in %s\n' "$ARCHIVE" >&2
+    exit 1
+fi
+
+cp -f "$TMP_DIR/extract/bin/up" "$INSTALL_DIR/up"
+chmod +x "$INSTALL_DIR/up"
+rm -rf "$SHARE_DIR/runtime"
+cp -R "$TMP_DIR/extract/runtime" "$SHARE_DIR/runtime"
+
+DISPLAY_BIN="$INSTALL_DIR/up"
+DISPLAY_RT="$SHARE_DIR/runtime"
+case "$DISPLAY_BIN" in
+    "$HOME"/*) DISPLAY_BIN="~/${DISPLAY_BIN#"$HOME"/}" ;;
+esac
+case "$DISPLAY_RT" in
+    "$HOME"/*) DISPLAY_RT="~/${DISPLAY_RT#"$HOME"/}" ;;
+esac
+
+VER_STR=$("$INSTALL_DIR/up" version 2>/dev/null || printf 'up %s' "$TAG")
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    printf '\033[1;32mok\033[0m   installed \033[1m%s\033[0m -> \033[36m%s\033[0m (runtime: %s)\n' "$VER_STR" "$DISPLAY_BIN" "$DISPLAY_RT"
+else
+    printf 'ok   installed %s -> %s (runtime: %s)\n' "$VER_STR" "$DISPLAY_BIN" "$DISPLAY_RT"
+fi
+
+case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *)
+        DIR_DISPLAY="$INSTALL_DIR"
+        case "$DIR_DISPLAY" in
+            "$HOME"/*) DIR_DISPLAY="~/${DIR_DISPLAY#"$HOME"/}" ;;
+        esac
+        printf 'info add %s to PATH to run up from any directory\n' "$DIR_DISPLAY"
+        ;;
+esac
+
+if ! command -v zig >/dev/null 2>&1 && ! command -v clang-18 >/dev/null 2>&1 && [ -z "${UP_LLVM_DRIVER:-}" ]; then
+    printf 'warn no LLVM 18 driver found on PATH (install zig 0.13+ or clang-18, or set UP_LLVM_DRIVER)\n'
+fi

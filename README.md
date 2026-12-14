@@ -5,7 +5,14 @@
 <h1 align="center">up</h1>
 
 <p align="center">
-  A compiled systems language built on LLVM 18 with scope-based memory, native concurrency, and an interactive REPL.
+  A self-hosted LLVM 18 compiled systems language with scope-based memory, native concurrency, and an interactive REPL.
+</p>
+
+<p align="center">
+  <a href="https://github.com/KennethanCeyer/up/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/KennethanCeyer/up/ci.yml?branch=main&style=flat&label=CI&labelColor=222222" alt="CI" /></a>
+  <a href="https://github.com/KennethanCeyer/up/releases"><img src="https://img.shields.io/github/v/release/KennethanCeyer/up?style=flat&label=release&labelColor=222222&color=555555" alt="Release" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/KennethanCeyer/up?style=flat&label=license&labelColor=222222&color=555555" alt="License" /></a>
+  <a href="./docs/concepts/bootstrap.md"><img src="https://img.shields.io/badge/self--hosted-LLVM%2018-555555?style=flat&labelColor=222222" alt="Self-hosted LLVM 18" /></a>
 </p>
 
 <p align="center">
@@ -75,15 +82,50 @@ Each link below opens the corresponding concept guide and runnable examples:
 
 Temporary heap values created inside the block are reclaimed on exit, while parallel `up` calls run on the M:N work-helping pool and join via `down`.
 
-## Quick Start
+## Install
 
-Rebuild the self-hosted compiler (`src/`) with an existing `up` binary and an LLVM 18 driver (`zig cc` by default, or configure `UP_LLVM_DRIVER`):
+Install the latest prebuilt release (`up` binary and LLVM 18 IR runtime) with one command:
 
 ```bash
-up build -O2 -o up_self src/main.up
-./up_self test --coverage tests/
-./up_self lint tests/memory_gate_test.up
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh
 ```
+
+Requires an LLVM 18 driver on `PATH` (`zig` 0.13+ by default, or `clang-18` via `UP_LLVM_DRIVER`).
+
+<details>
+<summary>Other install options (wget, pinned version, release tarball, build from source)</summary>
+
+With `wget`:
+
+```bash
+wget -qO- https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh
+```
+
+Pin a specific release or choose a custom install directory:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | UP_VERSION=v0.1.0 UP_INSTALL_DIR=~/.local/bin sh
+```
+
+Manual download from [GitHub Releases](https://github.com/KennethanCeyer/up/releases):
+
+```bash
+curl -fsSLO https://github.com/KennethanCeyer/up/releases/download/v0.1.0/up-v0.1.0-linux-x86_64.tar.gz
+tar -xzf up-v0.1.0-linux-x86_64.tar.gz -C ~/.local
+mv ~/.local/runtime ~/.local/share/up/runtime
+```
+
+Rebuild the self-hosted compiler from a local clone once `up` is installed:
+
+```bash
+up build -O2 -o ~/.local/bin/up src/main.up
+up test --coverage tests/
+up lint tests/memory_gate_test.up
+```
+
+</details>
+
+## Quick Start
 
 Run a file, build a native binary, run tests in parallel, lint code, generate docs, or start the REPL:
 
@@ -94,6 +136,15 @@ up test --coverage tests/
 up doc src/ -o docs/api
 up repl
 ```
+
+### Interactive Native REPL
+
+`up repl` compiles functions, bindings, and expressions to native LLVM 18 code across a persistent session with `:type`, `:ir`, `:vars`, and `:load` commands ([Interactive REPL](./docs/commands/repl.md)).
+
+<p align="center">
+  <img src="./docs/assets/repl_dark.svg#gh-dark-mode-only" width="680" alt="up interactive native REPL demo" />
+  <img src="./docs/assets/repl_light.svg#gh-light-mode-only" width="680" alt="up interactive native REPL demo" />
+</p>
 
 ## Documentation
 
