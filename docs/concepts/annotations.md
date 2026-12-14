@@ -45,7 +45,10 @@ Keywords such as `in` or `type` are accepted as named argument keys (for example
 At compile time, the `up` compiler collects every `@` annotation across the entry file and all transitively imported modules, serializes them once into an immutable read-only string constant in the binary, and exposes them through the `reflect` standard library module:
 
 - `reflect.annotationCount() -> int`: Returns the total number of annotations compiled into the binary as an immediate compile-time integer constant.
-- `reflect.annotationsJson() -> str`: Returns a JSON array describing every compiled annotation.
+- `reflect.annotationsJson() -> str`: Returns a JSON array describing every compiled annotation, including each invocable function or method's deterministic `callableId`.
+- `reflect.callableId(key: str) -> int`: Resolves the 1-based dispatch ID for an annotated 1-argument function (`"health"`) or 0-arg constructible class method (`"UserController.getUser"`), or `0` if absent.
+- `reflect.invokeId(id: int, arg: T) -> bool`: Dispatches directly to the annotated function or class method identified by `id` using an O(1) LLVM `switch` jump table, instantiating the enclosing class automatically when invoking a method.
+- `reflect.invoke(key: str, arg: T) -> bool`: Invokes the annotated function or class method named `key` with `arg` and returns `true` when matched.
 
 ### JSON Schema
 

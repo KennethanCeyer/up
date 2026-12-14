@@ -26,6 +26,27 @@ alloc:
   ret ptr %fresh
 }
 
+define internal void @up_side_stk_drain() {
+entry:
+  %cnt = load i32, ptr @up_g_side_stk_cnt
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %in, %body ]
+  %done = icmp sge i32 %i, %cnt
+  br i1 %done, label %fin, label %body
+body:
+  %i64 = sext i32 %i to i64
+  %slot = getelementptr [16 x ptr], ptr @up_g_side_stk_pool, i64 0, i64 %i64
+  %p = load ptr, ptr %slot
+  call void @free(ptr %p)
+  store ptr null, ptr %slot
+  %in = add i32 %i, 1
+  br label %loop
+fin:
+  store i32 0, ptr @up_g_side_stk_cnt
+  ret void
+}
+
 define internal void @up_side_stk_release(ptr %stk) inlinehint {
 entry:
   %is_null = icmp eq ptr %stk, null
@@ -35,6 +56,7 @@ chk:
   %room = icmp slt i32 %cnt, 16
   br i1 %room, label %push, label %do_free
 push:
+  store atomic ptr @up_side_stk_drain, ptr @up_g_side_cleanup_fn release, align 8
   %idx = sext i32 %cnt to i64
   %slot = getelementptr [16 x ptr], ptr @up_g_side_stk_pool, i64 0, i64 %idx
   store ptr %stk, ptr %slot

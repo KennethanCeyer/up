@@ -83,6 +83,22 @@ func cgUnitTag(filePath: str) -> str {
     return t
 }
 
+class ReflectCallable {
+    id: int
+    key: str
+    clsName: str
+    llvmSym: str
+    paramTy: str
+
+    func init(id: int, key: str, clsName: str, llvmSym: str, paramTy: str) {
+        this.id = id
+        this.key = key
+        this.clsName = clsName
+        this.llvmSym = llvmSym
+        this.paramTy = paramTy
+    }
+}
+
 class Codegen {
     p: Parser
     tc: TypeChecker
@@ -142,6 +158,7 @@ class Codegen {
     clsNodeByName: Map<str, int>
     hasSide: bool
     curIsSide: bool
+    hasUpFlow: bool
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -189,6 +206,7 @@ class Codegen {
         this.splitMode = false
         this.hasSide = false
         this.curIsSide = false
+        this.hasUpFlow = false
         this.clsHasSub = Map<str, int>()
         this.pureScalarFns = Map<str, int>()
         this.hoistListData = Map<str, str>()
@@ -265,6 +283,25 @@ class Codegen {
         return false
     }
 
+    func fieldNameIsScalarOnly(fname: str) -> bool {
+        found = false
+        for ci in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[ci]]
+            cName = cn.s1
+            if !this.tc.clsFields.has(cName) { continue }
+            fs = this.tc.clsFields[cName]
+            fts = this.tc.clsFtypes[cName]
+            for fi in range(len(fs)) {
+                if fs[fi] == fname {
+                    found = true
+                    ft = this.stripOpt(fts[fi])
+                    if ft != "int" && ft != "float" && ft != "bool" && ft != "byte" { return false }
+                }
+            }
+        }
+        return found
+    }
+
     func stmtIsReadOnly(id: int) -> bool {
         if id < 0 { return true }
         n = this.p.nodes[id]
@@ -277,6 +314,9 @@ class Codegen {
         if n.kind == NodeKind.PassStmt { return true }
         if n.kind == NodeKind.ReturnStmt { return this.exprIsReadOnly(n.a) }
         if n.kind == NodeKind.VarAssign { return this.exprIsReadOnly(n.a) }
+        if n.kind == NodeKind.FieldAssign {
+            return this.fieldNameIsScalarOnly(n.s1) && this.exprIsReadOnly(n.a) && this.exprIsReadOnly(n.b)
+        }
         if n.kind == NodeKind.IfStmt {
             return this.exprIsReadOnly(n.a) && this.stmtIsReadOnly(n.b) && this.stmtIsReadOnly(n.c)
         }
@@ -367,7 +407,7 @@ class Codegen {
     func derefFn(clsName: str) -> str {
         if this.clsHasSub.has(clsName) { return "@up_deref" }
         if this.clsIsInline16(clsName) { return "@up_deref_inline" }
-        return "@up_deref_exact"
+        return "@up_deref_heap"
     }
 
     func strExprIsLocalOrStatic(exprId: int) -> bool {
@@ -391,6 +431,10 @@ class Codegen {
     func nextLbl(pre: str) -> str {
         this.lblCnt += 1
         return pre + "_" + str(this.lblCnt)
+    }
+
+    func emitLbl(lbl: str) {
+        this.body.append(lbl + ":\n")
     }
 
     func emit(line: str) {
@@ -432,7 +476,67 @@ class Codegen {
         }
     }
 
+    func isZeroArgConstructible(cname: str) -> bool {
+        if !this.clsNodeByName.has(cname) { return false }
+        cn = this.p.nodes[this.clsNodeByName[cname]]
+        for m in range(len(cn.kids)) {
+            mn = this.p.nodes[cn.kids[m]]
+            if mn.s1 == cname + "__init" {
+                return len(mn.tlist) == 1
+            }
+        }
+        return len(cn.tlist) == 0
+    }
+
+    func collectReflectCallables() -> list<ReflectCallable> {
+        out = list<ReflectCallable>()
+        seen = Map<str, int>()
+        fnByName = Map<str, int>()
+        for fi in range(len(this.p.funcs)) {
+            fid = this.p.funcs[fi]
+            fnByName[this.p.nodes[fid].s1] = fid
+        }
+        nextId = 1
+        for i in range(len(this.p.annotations)) {
+            nd = this.p.nodes[this.p.annotations[i]]
+            parts = nd.s2.split("|")
+            if len(parts) < 3 { continue }
+            aKind = parts[0]
+            aOwner = parts[1]
+            aTarget = parts[2]
+            if aKind == "func" {
+                if seen.has(aTarget) || !fnByName.has(aTarget) { continue }
+                fn = this.p.nodes[fnByName[aTarget]]
+                if len(fn.tlist) == 1 && fn.s2 == "nil" {
+                    seen[aTarget] = nextId
+                    out.push(ReflectCallable(nextId, aTarget, "", "@u_" + fn.s1, this.stripOpt(fn.tlist[0])))
+                    nextId += 1
+                }
+            } else if aKind == "method" && aOwner != "" {
+                key = aOwner + "." + aTarget
+                if seen.has(key) || !this.isZeroArgConstructible(aOwner) { continue }
+                cn = this.p.nodes[this.clsNodeByName[aOwner]]
+                fullM = aOwner + "__" + aTarget
+                for mi in range(len(cn.kids)) {
+                    mn = this.p.nodes[cn.kids[mi]]
+                    if mn.s1 == fullM && len(mn.tlist) == 2 && mn.s2 == "nil" {
+                        seen[key] = nextId
+                        out.push(ReflectCallable(nextId, key, aOwner, "@u_" + mn.s1, this.stripOpt(mn.tlist[1])))
+                        nextId += 1
+                        break
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     func buildReflectAnnotationsJson() -> str {
+        callables = this.collectReflectCallables()
+        cidByKey = Map<str, int>()
+        for ci in range(len(callables)) {
+            cidByKey[callables[ci].key] = callables[ci].id
+        }
         sb = StrBuf()
         sb.append("[")
         for i in range(len(this.p.annotations)) {
@@ -447,6 +551,12 @@ class Codegen {
             if len(parts) > 1 { aOwner = parts[1] }
             if len(parts) > 2 { aTarget = parts[2] }
             if len(parts) > 3 { aMeta = parts[3] }
+            cKey = aTarget
+            if aKind == "method" && aOwner != "" { cKey = aOwner + "." + aTarget }
+            cId = 0
+            if (aKind == "func" || aKind == "method") && cidByKey.has(cKey) {
+                cId = cidByKey[cKey]
+            }
             sb.append("{\"name\":\"")
             sb.append(cgJsonEscape(nd.s1))
             sb.append("\",\"kind\":\"")
@@ -457,7 +567,9 @@ class Codegen {
             sb.append(cgJsonEscape(aTarget))
             sb.append("\",\"meta\":\"")
             sb.append(cgJsonEscape(aMeta))
-            sb.append("\",\"file\":\"")
+            sb.append("\",\"callableId\":")
+            sb.append(str(cId))
+            sb.append(",\"file\":\"")
             sb.append(cgJsonEscape(nd.file))
             sb.append("\",\"line\":")
             sb.append(str(nd.line))
@@ -792,6 +904,7 @@ fin:
 
         out = StrBuf()
         out.append("; Generated by up compiler\n")
+        out.append("source_filename = \"up_module.ll\"\n")
         out.append(irPruneRuntime(userIr, this.hasSide))
         out.append(userIr)
         out.append(irTbaaMetadata())
@@ -994,7 +1107,7 @@ fin:
 
         res = list<str>()
         res.push("rt")
-        res.push(rt.rtUnitIr)
+        res.push("source_filename = \"up_rt.ll\"\n" + rt.rtUnitIr)
 
         tbaa = irTbaaMetadata()
         for ui in range(len(unitNames)) {
@@ -1035,6 +1148,7 @@ fin:
 
             uOut = StrBuf()
             uOut.append("; Generated by up compiler (split unit " + unitNames[ui] + ")\n")
+            uOut.append("source_filename = \"" + unitNames[ui] + ".ll\"\n")
             uOut.append(rt.baseHeader)
             uOut.append(layoutsStr)
             for ri in range(len(rDeclsList)) {
@@ -1232,7 +1346,9 @@ entry:
             this.funcs.append("  call void @u_main()\n")
         }
         this.funcs.append("  call void @up_scope_exit(i32 %root_scope)\n")
-        this.funcs.append("  call void @up_flow_pool_shutdown()\n")
+        if this.hasUpFlow {
+            this.funcs.append("  call void @up_flow_pool_shutdown()\n")
+        }
         this.funcs.append("  call void @up_verify_no_leaks()\n")
         this.funcs.append("  call void @up_thread_cleanup()\n")
         if this.covEnabled && len(this.covLines) > 0 {
@@ -1883,6 +1999,7 @@ entry:
 
     func emitStrMarkShared(exprId: int, valReg: str) -> nil {
         if exprId < 0 { return }
+        if this.strExprIsFresh(exprId) { return }
         en = this.p.nodes[exprId]
         if en.kind == NodeKind.StrLit { return }
         if en.kind == NodeKind.Ident {
@@ -2093,14 +2210,30 @@ entry:
         this.curScope = prevSc
     }
 
+    func clearRoCacheForVar(vname: str) -> nil {
+        if !this.curFuncReadOnly || len(this.roDerefCache) == 0 { return }
+        pre = vname + "|"
+        ks = this.roDerefCache.keys()
+        for i in range(len(ks)) {
+            if ks[i].startsWith(pre) {
+                this.roDerefCache.delete(ks[i])
+            }
+        }
+    }
+
     func emitStmt(id: int) -> nil {
         if id < 0 || this.terminated { return }
-        if this.curFuncReadOnly && len(this.roDerefCache) > 0 {
-            this.roDerefCache = Map<str, str>()
-        }
         n = this.p.nodes[id]
+        if this.curFuncReadOnly && len(this.roDerefCache) > 0 {
+            if n.kind != NodeKind.VarAssign && n.kind != NodeKind.FieldAssign && n.kind != NodeKind.ReturnStmt && n.kind != NodeKind.PassStmt && n.kind != NodeKind.NoErrStmt {
+                this.roDerefCache = Map<str, str>()
+            }
+        }
         if n.kind == NodeKind.Block {
             this.emitScopedBlock(id)
+            if this.curFuncReadOnly && len(this.roDerefCache) > 0 {
+                this.roDerefCache = Map<str, str>()
+            }
             return
         }
         if this.covEnabled {
@@ -2122,6 +2255,7 @@ entry:
             this.expectedListElemTy = prevHint
             rt = this.lastType
             vname = n.s1
+            this.clearRoCacheForVar(vname)
             if n.i1 == TokKind.Assign {
                 vt = rt
                 if n.s2 != "" { vt = n.s2 }
@@ -2237,8 +2371,21 @@ entry:
             obj = this.emitExpr(n.a)
             ot = this.stripOpt(this.tc.stripFrozen(this.lastType))
             tid = this.tc.clsIds[ot]
-            pay = this.nextTmp()
-            this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            pay = ""
+            anF = this.p.nodes[n.a]
+            if this.curFuncReadOnly && anF.kind == NodeKind.Ident && this.isVarActive(anF.s1) {
+                dkF = anF.s1 + "|" + ot
+                if this.roDerefCache.has(dkF) {
+                    pay = this.roDerefCache[dkF]
+                } else {
+                    pay = this.nextTmp()
+                    this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                    this.roDerefCache[dkF] = pay
+                }
+            } else {
+                pay = this.nextTmp()
+                this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            }
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
             gep = this.nextTmp()
@@ -3482,6 +3629,7 @@ entry:
         }
         # `up call(...)` parallel pthread flow
         if n.kind == NodeKind.UpFlow {
+            this.hasUpFlow = true
             cn = this.p.nodes[n.a]
             cname = cn.s1
             retT = "int"
@@ -6614,6 +6762,140 @@ entry:
                     this.lastType = "int"
                     return str(len(this.p.annotations))
                 }
+                if m == "callable_id" {
+                    kVal = this.emitExpr(n.kids[0])
+                    allC = this.collectReflectCallables()
+                    if len(allC) == 0 {
+                        this.lastType = "int"
+                        return "0"
+                    }
+                    resPtr = this.nextTmp()
+                    this.emitAlloca(resPtr + " = alloca i64, align 8")
+                    this.emit("store i64 0, ptr " + resPtr)
+                    doneLbl = this.nextLbl("rcid_done")
+                    for ci in range(len(allC)) {
+                        c = allC[ci]
+                        ksym = this.internStr(c.key)
+                        cmpR = this.nextTmp()
+                        eqR = this.nextTmp()
+                        hitLbl = this.nextLbl("rcid_hit")
+                        nxLbl = this.nextLbl("rcid_nx")
+                        this.emit(cmpR + " = call i32 @strcmp(ptr " + kVal + ", ptr " + ksym + ")")
+                        this.emit(eqR + " = icmp eq i32 " + cmpR + ", 0")
+                        this.emit("br i1 " + eqR + ", label %" + hitLbl + ", label %" + nxLbl)
+                        this.emitLbl(hitLbl)
+                        this.emit("store i64 " + str(c.id) + ", ptr " + resPtr)
+                        this.emit("br label %" + doneLbl)
+                        this.emitLbl(nxLbl)
+                    }
+                    this.emit("br label %" + doneLbl)
+                    this.emitLbl(doneLbl)
+                    outR = this.nextTmp()
+                    this.emit(outR + " = load i64, ptr " + resPtr)
+                    this.lastType = "int"
+                    return outR
+                }
+                if m == "invoke_id" {
+                    idVal = this.emitExpr(n.kids[0])
+                    argVal = this.emitExpr(n.kids[1])
+                    argTy = this.stripOpt(this.lastType)
+                    argLlvm = this.llvmTy(argTy)
+                    allC = this.collectReflectCallables()
+                    matchedC = list<ReflectCallable>()
+                    for ci in range(len(allC)) {
+                        if allC[ci].paramTy == argTy {
+                            matchedC.push(allC[ci])
+                        }
+                    }
+                    if len(matchedC) == 0 {
+                        this.lastType = "bool"
+                        return "0"
+                    }
+                    resPtr = this.nextTmp()
+                    this.emitAlloca(resPtr + " = alloca i1, align 1")
+                    this.emit("store i1 0, ptr " + resPtr)
+                    defLbl = this.nextLbl("rinv_def")
+                    doneLbl = this.nextLbl("rinv_done")
+                    caseLbls = list<str>()
+                    swSb = StrBuf()
+                    swSb.append("switch i64 " + idVal + ", label %" + defLbl + " [")
+                    for ci in range(len(matchedC)) {
+                        cl = this.nextLbl("rinv_c")
+                        caseLbls.push(cl)
+                        swSb.append(" i64 " + str(matchedC[ci].id) + ", label %" + cl)
+                    }
+                    swSb.append(" ]")
+                    this.emit(swSb.str())
+                    for ci in range(len(matchedC)) {
+                        c = matchedC[ci]
+                        this.emitLbl(caseLbls[ci])
+                        if c.clsName == "" {
+                            this.emit("call void " + c.llvmSym + "(" + argLlvm + " " + argVal + ")")
+                        } else {
+                            instR = this.nextTmp()
+                            this.emit(instR + " = call i64 @up_ctor_" + c.clsName + "()")
+                            this.emit("call void " + c.llvmSym + "(i64 " + instR + ", " + argLlvm + " " + argVal + ")")
+                        }
+                        this.emit("store i1 1, ptr " + resPtr)
+                        this.emit("br label %" + doneLbl)
+                    }
+                    this.emitLbl(defLbl)
+                    this.emit("br label %" + doneLbl)
+                    this.emitLbl(doneLbl)
+                    outR = this.nextTmp()
+                    this.emit(outR + " = load i1, ptr " + resPtr)
+                    this.lastType = "bool"
+                    return outR
+                }
+                if m == "invoke" {
+                    kVal = this.emitExpr(n.kids[0])
+                    argVal = this.emitExpr(n.kids[1])
+                    argTy = this.stripOpt(this.lastType)
+                    argLlvm = this.llvmTy(argTy)
+                    allC = this.collectReflectCallables()
+                    matchedC = list<ReflectCallable>()
+                    for ci in range(len(allC)) {
+                        if allC[ci].paramTy == argTy {
+                            matchedC.push(allC[ci])
+                        }
+                    }
+                    if len(matchedC) == 0 {
+                        this.lastType = "bool"
+                        return "0"
+                    }
+                    resPtr = this.nextTmp()
+                    this.emitAlloca(resPtr + " = alloca i1, align 1")
+                    this.emit("store i1 0, ptr " + resPtr)
+                    doneLbl = this.nextLbl("rik_done")
+                    for ci in range(len(matchedC)) {
+                        c = matchedC[ci]
+                        ksym = this.internStr(c.key)
+                        cmpR = this.nextTmp()
+                        eqR = this.nextTmp()
+                        hitLbl = this.nextLbl("rik_hit")
+                        nxLbl = this.nextLbl("rik_nx")
+                        this.emit(cmpR + " = call i32 @strcmp(ptr " + kVal + ", ptr " + ksym + ")")
+                        this.emit(eqR + " = icmp eq i32 " + cmpR + ", 0")
+                        this.emit("br i1 " + eqR + ", label %" + hitLbl + ", label %" + nxLbl)
+                        this.emitLbl(hitLbl)
+                        if c.clsName == "" {
+                            this.emit("call void " + c.llvmSym + "(" + argLlvm + " " + argVal + ")")
+                        } else {
+                            instR = this.nextTmp()
+                            this.emit(instR + " = call i64 @up_ctor_" + c.clsName + "()")
+                            this.emit("call void " + c.llvmSym + "(i64 " + instR + ", " + argLlvm + " " + argVal + ")")
+                        }
+                        this.emit("store i1 1, ptr " + resPtr)
+                        this.emit("br label %" + doneLbl)
+                        this.emitLbl(nxLbl)
+                    }
+                    this.emit("br label %" + doneLbl)
+                    this.emitLbl(doneLbl)
+                    outR = this.nextTmp()
+                    this.emit(outR + " = load i1, ptr " + resPtr)
+                    this.lastType = "bool"
+                    return outR
+                }
             }
             if mod == "mock" {
                 if m == "spy" {
@@ -8417,11 +8699,11 @@ entry:
                 k64 = this.toI64(k, this.lastType)
                 vtM = this.tc.mapValType(rt)
                 vv = this.emitExpr(n.kids[1])
-                if this.isHeapHandle(vtM) && !this.exprIsFresh(n.kids[1]) {
-                    this.emit("call void @up_mark_shared(i64 " + vv + ")")
-                }
                 v64 = this.toI64(vv, vtM)
-                this.emit("call void @up_gmap_set(i64 " + recv + ", i64 " + k64 + ", i64 " + v64 + ")")
+                if this.isHeapHandle(vtM) {
+                    this.emitMarkSharedOrMove(n.kids[1], v64)
+                }
+                this.emit("call i64 @up_gmap_set(i64 " + recv + ", i64 " + k64 + ", i64 " + v64 + ")")
                 this.lastType = "nil"
                 return "0"
             }

@@ -271,14 +271,7 @@ ready:
   %cap = load i64, ptr %cp
   %ks = load i8, ptr %ksp
   %vk = load i8, ptr %vkp
-  ; Promote heap handle values to map's owner scope
   %v_is_h = icmp eq i8 %vk, 1
-  br i1 %v_is_h, label %prom_h, label %prep_v
-prom_h:
-  %msc = call i32 @up_handle_owner_scope(i64 %h)
-  call void @up_overwrite(i64 0, i64 %vbits_in, i32 %msc)
-  br label %prep_v
-prep_v:
   %v_is_s = icmp eq i8 %vk, 2
   br i1 %v_is_s, label %dup_v, label %hash_k
 dup_v:
@@ -288,7 +281,7 @@ dup_v:
   %vd_b = ptrtoint ptr %vd to i64
   br label %hash_k
 hash_k:
-  %vbits = phi i64 [ %vbits_in, %prep_v ], [ %vd_b, %dup_v ]
+  %vbits = phi i64 [ %vbits_in, %ready ], [ %vd_b, %dup_v ]
   %mask = sub i64 %cap, 1
   %hash = call i64 @up_gmap_hash_key(i64 %kbits, i8 %ks)
   %idx0 = and i64 %hash, %mask
@@ -342,6 +335,12 @@ store_upd:
   store i64 %vbits, ptr %vp
   ret i64 %h
 ins_new:
+  br i1 %v_is_h, label %prom_new_h, label %ins_new_cont
+prom_new_h:
+  %msc = call i32 @up_handle_owner_scope(i64 %h)
+  call void @up_overwrite(i64 0, i64 %vbits, i32 %msc)
+  br label %ins_new_cont
+ins_new_cont:
   %use_t = icmp ne i64 %tomb, -1
   %sidx = select i1 %use_t, i64 %tomb, i64 %idx
   %dst = getelementptr %UpGMapEntry, ptr %entries, i64 %sidx
@@ -354,7 +353,7 @@ dup_k:
   %kd_b = ptrtoint ptr %kd to i64
   br label %place_new
 place_new:
-  %final_k = phi i64 [ %kbits, %ins_new ], [ %kd_b, %dup_k ]
+  %final_k = phi i64 [ %kbits, %ins_new_cont ], [ %kd_b, %dup_k ]
   %dkp = getelementptr %UpGMapEntry, ptr %dst, i32 0, i32 0
   %dvp = getelementptr %UpGMapEntry, ptr %dst, i32 0, i32 1
   %dhp = getelementptr %UpGMapEntry, ptr %dst, i32 0, i32 2

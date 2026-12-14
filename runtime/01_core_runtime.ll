@@ -24,6 +24,10 @@ declare i32 @pthread_cond_wait(ptr, ptr)
 declare i32 @pthread_cond_signal(ptr)
 declare i32 @pthread_cond_broadcast(ptr)
 declare i32 @sched_yield()
+declare i32 @poll(ptr, i64, i32)
+declare i32 @epoll_create1(i32)
+declare i32 @epoll_ctl(i32, i32, i32, ptr)
+declare i32 @epoll_wait(i32, ptr, i32, i32)
 declare i32 @clock_gettime(i32, ptr)
 declare i32 @_setjmp(ptr) returns_twice
 declare void @_longjmp(ptr, i32) noreturn
@@ -77,6 +81,7 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 
 @up_g_stdout_buf   = internal thread_local global [16384 x i8] zeroinitializer, align 16
 @up_g_stdout_pos   = internal thread_local global i64 0, align 8
+@up_g_side_cleanup_fn = internal global ptr null, align 8
 
 ; === Thread-local memory engine state (zero lock contention across parallel 'up' tasks) ===
 @up_g_slot_pages   = internal thread_local global ptr null, align 8
@@ -3686,6 +3691,47 @@ ret_pay:
   ret ptr %s
 }
 
+define internal ptr @up_deref_heap(i64 %h, i32 %expected_type_id, i32 %line, i32 %col) alwaysinline {
+entry:
+  %idx = trunc i64 %h to i32
+  %gen64 = lshr i64 %h, 32
+  %gen = trunc i64 %gen64 to i32
+  %cnt = load i32, ptr @up_g_slot_count, !tbaa !14
+  %idx_m1 = sub i32 %idx, 1
+  %oob = icmp uge i32 %idx_m1, %cnt
+  br i1 %oob, label %err_oob, label %check_gen
+err_oob:
+  %is0 = icmp eq i64 %h, 0
+  br i1 %is0, label %err_nil, label %err_inv
+err_nil:
+  call void @up_fail(ptr @.rt_err_nil, i32 %line, i32 %col)
+  unreachable
+err_inv:
+  call void @up_fail(ptr @.rt_err_invalid, i32 %line, i32 %col)
+  unreachable
+check_gen:
+  %s = call ptr @up_slot_ptr(i32 %idx)
+  %gn_p = getelementptr %UpSlot, ptr %s, i32 0, i32 2
+  %sg = load i32, ptr %gn_p, !tbaa !14
+  %ok = icmp eq i32 %sg, %gen
+  br i1 %ok, label %do_type, label %err_uaf
+err_uaf:
+  call void @up_fail(ptr @.rt_err_uaf, i32 %line, i32 %col)
+  unreachable
+do_type:
+  %tid_p = getelementptr %UpSlot, ptr %s, i32 0, i32 5
+  %tid16 = load i16, ptr %tid_p, !tbaa !14
+  %exp16 = trunc i32 %expected_type_id to i16
+  %tok = icmp eq i16 %tid16, %exp16
+  br i1 %tok, label %ret_pay, label %err_type
+err_type:
+  call void @up_fail(ptr @.rt_err_type, i32 %line, i32 %col)
+  unreachable
+ret_pay:
+  %pay = load ptr, ptr %s, !tbaa !14
+  ret ptr %pay
+}
+
 define internal void @up_mark_shared(i64 %h) alwaysinline {
 entry:
   %is0 = icmp eq i64 %h, 0
@@ -4188,7 +4234,7 @@ done:
   ret void
 }
 
-define internal void @up_demote_if_unique(i64 %h) inlinehint {
+define internal void @up_demote_from_container(i64 %h, i32 %container_ow) inlinehint {
 entry:
   %is0 = icmp eq i64 %h, 0
   br i1 %is0, label %done, label %check
@@ -4217,7 +4263,10 @@ inspect:
   br i1 %a1, label %chk_kind, label %done
 chk_kind:
   %is_reg = icmp slt i32 %ow, 0
-  br i1 %is_reg, label %demote_reg, label %chk_uniq
+  br i1 %is_reg, label %chk_dem_reg, label %chk_uniq
+chk_dem_reg:
+  %diff_reg = icmp ne i32 %ow, %container_ow
+  br i1 %diff_reg, label %demote_reg, label %done
 demote_reg:
   %ridx = and i32 %ow, 2147483647
   %regs = load ptr, ptr @up_g_regions
@@ -4238,7 +4287,8 @@ do_demote_reg:
 chk_uniq:
   %uq = and i8 %st, 4
   %c3 = icmp ne i8 %uq, 0
-  %c4 = icmp ult i32 %ow, %cur
+  %ow_d = call i32 @up_scope_depth(i32 %ow)
+  %c4 = icmp ult i32 %ow_d, %cur
   %ok = and i1 %c3, %c4
   br i1 %ok, label %do_demote, label %done
 do_demote:
@@ -4250,6 +4300,12 @@ do_demote:
   call void @up_demote_rec(i32 %idx, i32 %ow, i32 %cur, i32 %ep)
   br label %done
 done:
+  ret void
+}
+
+define internal void @up_demote_if_unique(i64 %h) inlinehint {
+entry:
+  call void @up_demote_from_container(i64 %h, i32 0)
   ret void
 }
 
@@ -4871,6 +4927,13 @@ ch_fin:
   store ptr null, ptr @up_g_fbox_cur
   store ptr null, ptr @up_g_fbox_end
   store i64 4096, ptr @up_g_fbox_sz
+  %sc_fn = load atomic ptr, ptr @up_g_side_cleanup_fn acquire, align 8
+  %has_sc_fn = icmp ne ptr %sc_fn, null
+  br i1 %has_sc_fn, label %run_sc_fn, label %done_clean
+run_sc_fn:
+  call void %sc_fn()
+  br label %done_clean
+done_clean:
   ret void
 }
 
@@ -5130,7 +5193,8 @@ ok:
   br i1 %is_h, label %demote_h, label %ret_ep
 demote_h:
   %pop_h = load i64, ptr %ep
-  call void @up_demote_if_unique(i64 %pop_h)
+  %cow_p = call i32 @up_handle_owner_scope(i64 %h)
+  call void @up_demote_from_container(i64 %pop_h, i32 %cow_p)
   br label %ret_ep
 ret_ep:
   ret ptr %ep
@@ -5982,7 +6046,8 @@ demote_chk:
   %is_h = icmp eq i8 %ek, 1
   br i1 %is_h, label %dem_h, label %chk_s
 dem_h:
-  call void @up_demote_if_unique(i64 %val)
+  %cow_r = call i32 @up_handle_owner_scope(i64 %h)
+  call void @up_demote_from_container(i64 %val, i32 %cow_r)
   ret i64 %val
 chk_s:
   %is_s = icmp eq i8 %ek, 2
@@ -6046,7 +6111,8 @@ demote_chk:
   %is_h = icmp eq i8 %ek, 1
   br i1 %is_h, label %dem_h, label %chk_s
 dem_h:
-  call void @up_demote_if_unique(i64 %val)
+  %cow_r = call i32 @up_handle_owner_scope(i64 %h)
+  call void @up_demote_from_container(i64 %val, i32 %cow_r)
   ret i64 %val
 chk_s:
   %is_s = icmp eq i8 %ek, 2

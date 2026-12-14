@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-UP_BIN="${UP_BIN:-/tmp/up3}"
+UP_BIN="${UP_BIN:-up}"
 OPT="${OPT:-0}"
 STRICT="${UP_LEAK_STRICT:-1}"
 
@@ -29,7 +29,7 @@ for src in "$@"; do
     else
         zig cc -O"$OPT" -Xclang -O"$OPT" -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument -c "$ll" -o "$obj"
     fi
-    gcc "$obj" "$TRACKER_O" -lm -lpthread \
+    gcc "$obj" "$TRACKER_O" -lm -lpthread -ldl \
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
         -o "$bin"
 

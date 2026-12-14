@@ -726,7 +726,10 @@ body:
   %in = add i64 %i, 1
   br label %loop
 done:
+  call void @free(ptr %arr)
+  store ptr null, ptr @up_g_mock_entries
   store i64 0, ptr @up_g_mock_len
+  store i64 0, ptr @up_g_mock_cap
   call void @up_mock_release()
   ret void
 }

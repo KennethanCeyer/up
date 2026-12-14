@@ -418,6 +418,22 @@ entry:
   unreachable
 }
 
+; POSIX termios / ioctl shims for Windows terminal CLI cross-compilation
+define i32 @tcgetattr(i32 %fd, ptr %termios_p) {
+entry:
+  ret i32 -1
+}
+
+define i32 @tcsetattr(i32 %fd, i32 %opt, ptr %termios_p) {
+entry:
+  ret i32 -1
+}
+
+define i32 @ioctl(i32 %fd, i64 %req, ...) {
+entry:
+  ret i32 -1
+}
+
 define i32 @accept4(i32 %fd, ptr %addr, ptr %addrlen, i32 %flags) {
 entry:
   %cfd = call i32 @accept(i32 %fd, ptr %addr, ptr %addrlen)

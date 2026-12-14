@@ -1,6 +1,4 @@
-declare i32 @epoll_create1(i32)
-declare i32 @epoll_ctl(i32, i32, i32, ptr)
-declare i32 @epoll_wait(i32, ptr, i32, i32)
+; epoll declarations live in 01_core_runtime.ll for standalone asyncio pruning
 declare ptr @signal(i32, ptr)
 declare i32 @raise(i32)
 declare i32 @fork()

@@ -969,10 +969,10 @@ chk_inprog:
   %waitable = or i1 %is_inp, %is_wb
   br i1 %waitable, label %do_poll, label %err_close
 do_poll:
-  %pfd = alloca %UpPollFd, align 4
-  %p0 = getelementptr %UpPollFd, ptr %pfd, i32 0, i32 0
-  %p1 = getelementptr %UpPollFd, ptr %pfd, i32 0, i32 1
-  %p2 = getelementptr %UpPollFd, ptr %pfd, i32 0, i32 2
+  %pfd = alloca { i32, i16, i16 }, align 4
+  %p0 = getelementptr { i32, i16, i16 }, ptr %pfd, i32 0, i32 0
+  %p1 = getelementptr { i32, i16, i16 }, ptr %pfd, i32 0, i32 1
+  %p2 = getelementptr { i32, i16, i16 }, ptr %pfd, i32 0, i32 2
   store i32 %fd, ptr %p0
   store i16 4, ptr %p1
   store i16 0, ptr %p2
@@ -1456,9 +1456,9 @@ entry:
 go:
   %lp = inttoptr i64 %lid to ptr
   %epfd = load i32, ptr %lp
-  %ev = alloca %UpEpollEvent, align 4
-  %e0 = getelementptr %UpEpollEvent, ptr %ev, i32 0, i32 0
-  %e1 = getelementptr %UpEpollEvent, ptr %ev, i32 0, i32 1
+  %ev = alloca <{ i32, i64 }>, align 4
+  %e0 = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 0
+  %e1 = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 1
   %em = call i32 @up_aio_to_epoll(i64 %ev_mask)
   store i32 %em, ptr %e0
   store i64 %tag, ptr %e1
@@ -1477,9 +1477,9 @@ entry:
 go:
   %lp = inttoptr i64 %lid to ptr
   %epfd = load i32, ptr %lp
-  %ev = alloca %UpEpollEvent, align 4
-  %e0 = getelementptr %UpEpollEvent, ptr %ev, i32 0, i32 0
-  %e1 = getelementptr %UpEpollEvent, ptr %ev, i32 0, i32 1
+  %ev = alloca <{ i32, i64 }>, align 4
+  %e0 = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 0
+  %e1 = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 1
   %em = call i32 @up_aio_to_epoll(i64 %ev_mask)
   store i32 %em, ptr %e0
   store i64 %tag, ptr %e1
@@ -1534,8 +1534,8 @@ entry:
   %lp = inttoptr i64 %lid to ptr
   %ep = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 3
   %evbuf = load ptr, ptr %ep
-  %ev = getelementptr %UpEpollEvent, ptr %evbuf, i64 %idx
-  %dp = getelementptr %UpEpollEvent, ptr %ev, i32 0, i32 1
+  %ev = getelementptr <{ i32, i64 }>, ptr %evbuf, i64 %idx
+  %dp = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 1
   %tag = load i64, ptr %dp
   ret i64 %tag
 }
@@ -1545,8 +1545,8 @@ entry:
   %lp = inttoptr i64 %lid to ptr
   %ep = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 3
   %evbuf = load ptr, ptr %ep
-  %ev = getelementptr %UpEpollEvent, ptr %evbuf, i64 %idx
-  %fp = getelementptr %UpEpollEvent, ptr %ev, i32 0, i32 0
+  %ev = getelementptr <{ i32, i64 }>, ptr %evbuf, i64 %idx
+  %fp = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 0
   %raw = load i32, ptr %fp
   %r1 = and i32 %raw, 1
   %hr = icmp ne i32 %r1, 0
