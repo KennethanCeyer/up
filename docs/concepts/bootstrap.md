@@ -1,8 +1,8 @@
 # Self-Hosting Bootstrap and Achievements
 
-`up` is a fully self-hosted compiler and unified toolchain. Every front-end, middle-end, code generator, and CLI tool lives in [`src/`](../../src/) (19 modules, 20,617 lines of pure `up`), paired with 16 pure LLVM 18 IR runtime modules in [`runtime/`](../../runtime/) (26,580 lines, with 0 C runtime source files).
+`up` is a fully [self-hosted](https://en.wikipedia.org/wiki/Self-hosting_%28compilers%29) compiler and unified toolchain. Every front-end, middle-end, code generator, and CLI tool lives in [`src/`](../../src/) (19 modules, 20,617 lines of pure `up`), paired with 16 pure [LLVM 18 IR](https://llvm.org/docs/LangRef.html) runtime modules in [`runtime/`](../../runtime/) (26,580 lines, with 0 C runtime source files).
 
-This document records how the compiler transitioned from the initial Go-based bootstrap compiler to pure self-hosting, compares execution speed, memory usage, and codebase size against the retired Go compiler, and provides reproducible commands for 3-stage fixed-point and 0-byte leak verification.
+This document records how the compiler transitioned from the initial Go-based [bootstrap](https://en.wikipedia.org/wiki/Bootstrapping_%28compilers%29) compiler to pure self-hosting, compares execution speed, memory usage, and codebase size against the retired Go compiler, and provides reproducible commands for 3-stage [fixed-point](https://en.wikipedia.org/wiki/Fixed_point_%28mathematics%29) ([reproducible builds](https://en.wikipedia.org/wiki/Reproducible_builds)) and 0-byte leak verification.
 
 ## Summary of Bootstrap Outcomes
 
@@ -46,7 +46,7 @@ Several targeted compiler and runtime improvements produced these gains:
 - **Conditional runtime shutdown and selective IR loading**: Guarded `@up_flow_pool_shutdown` emission behind `hasUpFlow` so single-threaded binaries avoid pulling thread-pool teardown, and added `irLoadRuntimeFor` in [`src/ir_prune.up`](../../src/ir_prune.up) to skip scanning unused optional runtime modules.
 - **Optimization and build fast paths**: Added `-fvectorize` and `-fslp-vectorize` at `-O3`, plus a monolithic `--no-cache` path for single-file builds in [`src/compiler.up`](../../src/compiler.up).
 
-With these optimizations in place, the self-hosted compiler matched or outperformed the retired Go compiler across every benchmark category while maintaining strict IEEE-754 output parity.
+With these optimizations in place, the self-hosted compiler matched or outperformed the retired Go compiler across every benchmark category while maintaining strict [IEEE 754](https://en.wikipedia.org/wiki/IEEE_754) output parity.
 
 ## Bootstrap Milestones
 
@@ -89,21 +89,21 @@ The self-hosted compiler organizes its 20,617 lines into 19 focused modules with
 | [`token.up`](../../src/token.up) | 179 | `TokKind` enum and token metadata |
 | [`lexer.up`](../../src/lexer.up) | 895 | Zero-copy `readN` scanner (`enum`, `@` annotations, multi-line strings, `/* ... */`, hex/bin/oct literals) |
 | [`ast.up`](../../src/ast.up) | 106 | Flat-arena `NodeKind` and AST node representation |
-| [`parser.up`](../../src/parser.up) | 1,329 | Recursive-descent and Pratt parser into the flat arena |
+| [`parser.up`](../../src/parser.up) | 1,329 | [Recursive-descent](https://en.wikipedia.org/wiki/Recursive_descent_parser) and [Pratt parser](https://en.wikipedia.org/wiki/Operator-precedence_parser#Pratt_parsing) into the flat arena |
 | [`loader.up`](../../src/loader.up) | 299 | Recursive local module resolver supporting dot-separated subpaths (`import Foo from dir.mod`) |
 | [`diag.up`](../../src/diag.up) | 431 | Byte-span diagnostic formatter and deduplication |
 | [`types.up`](../../src/types.up) | 1,577 | Static type checker (`Weak<T>`, `Span<T>`, `StrSpan`, `array[T\|N]`, `enum`, unions, `no`, `reflect`) |
 | [`borrow.up`](../../src/borrow.up) | 2,774 | Static borrow, lifetime, `Sendable`, `take`, and `upflow` settlement checker |
 | [`optimizer.up`](../../src/optimizer.up) | 536 | Scope-elision and direct-escape analysis pass |
 | [`ir_prune.up`](../../src/ir_prune.up) | 565 | Demand-driven runtime IR pruner and selective module loader (`irLoadRuntimeFor`) |
-| [`codegen.up`](../../src/codegen.up) | 9,110 | LLVM 18 IR generator with TBAA metadata, `@up_deref_heap`, `roDerefCache`, M:N `upflow` thunks, and lock-free line coverage |
+| [`codegen.up`](../../src/codegen.up) | 9,110 | LLVM 18 IR generator with [TBAA](https://llvm.org/docs/LangRef.html#tbaa-metadata) metadata, `@up_deref_heap`, `roDerefCache`, M:N `upflow` thunks, and lock-free line coverage |
 | [`compiler.up`](../../src/compiler.up) | 351 | Content-addressed split-IR build cache, atomic temp-object writes, and LLVM driver invocation |
 | [`test_runner.up`](../../src/test_runner.up) | 298 | Parallel `up test` orchestrator with `--coverage` and `--cov-profile` reporting |
 | [`linter.up`](../../src/linter.up) | 429 | Static style, `readN` loop, strong-cycle, and manual-`drop` checks (`up lint`) |
 | [`docgen.up`](../../src/docgen.up) | 728 | Docstring parser and Markdown/JSON API generator (`up doc`) |
 | [`pkgmgr.up`](../../src/pkgmgr.up) | 151 | Package manifest (`upkg.toml`) and dependency CLI (`up pkg`) |
 | [`repl.up`](../../src/repl.up) | 128 | Persistent native LLVM 18 interactive session (`up repl`) |
-| [`lsp.up`](../../src/lsp.up) | 525 | JSON-RPC Language Server Protocol implementation (`up lsp`) |
+| [`lsp.up`](../../src/lsp.up) | 525 | [JSON-RPC](https://en.wikipedia.org/wiki/JSON-RPC) [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) implementation (`up lsp`) |
 | [`main.up`](../../src/main.up) | 206 | Unified `up` CLI entrypoint |
 
 The supporting runtime in [`runtime/`](../../runtime/) consists of 16 hand-written LLVM 18 IR modules ([`01_core_runtime.ll`](../../runtime/01_core_runtime.ll) through [`16_mock.ll`](../../runtime/16_mock.ll)) pruned per binary so executables link only the runtime functions they actually reach.

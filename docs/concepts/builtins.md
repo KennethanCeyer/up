@@ -36,11 +36,11 @@
 | `floor(x)`, `ceil(x)`, `round(x)`, `trunc(x)` | Rounding and truncation (`float -> float`) | Rust `f64::floor`/`ceil`/`round`/`trunc`, Go `math.Floor`/`Ceil`/`Round`/`Trunc` |
 | `pow(base, exp)` | Floating-point exponentiation (`float`) | Rust `f64::powf`, Go `math.Pow` |
 | `sign(x)` | Returns `-1`, `0`, or `1` (matching `int` or `float` input) | Rust `signum` |
-| `isNaN(x)`, `isInf(x)`, `isFinite(x)` | IEEE 754 floating-point classification | Rust `f64::is_nan`/`is_infinite`/`is_finite`, Go `math.IsNaN`/`IsInf` |
+| `isNaN(x)`, `isInf(x)`, `isFinite(x)` | [IEEE 754](https://en.wikipedia.org/wiki/IEEE_754) floating-point classification | Rust `f64::is_nan`/`is_infinite`/`is_finite`, Go `math.IsNaN`/`IsInf` |
 
 ## 4. Integer Bit Operations (`int` Methods)
 
-All integer bit methods lower directly to LLVM intrinsics (`@llvm.ctpop`, `@llvm.ctlz`, `@llvm.cttz`, `@llvm.fshl`, `@llvm.fshr`, `@llvm.bswap`):
+All integer bit methods lower directly to [LLVM intrinsics](https://llvm.org/docs/LangRef.html#bit-manipulation-intrinsics) (`@llvm.ctpop`, `@llvm.ctlz`, `@llvm.cttz`, `@llvm.fshl`, `@llvm.fshr`, `@llvm.bswap`):
 
 - `x.countOnes() -> int` (Rust `count_ones`, Go `bits.OnesCount64`)
 - `x.leadingZeros() -> int` (Rust `leading_zeros`, Go `bits.LeadingZeros64`)
@@ -61,7 +61,7 @@ All integer bit methods lower directly to LLVM intrinsics (`@llvm.ctpop`, `@llvm
 
 - **Capacity & Emptiness:** `len()`, `cap()`, `isEmpty()`, `reserve(additional)`, `clear()`
 - **Access & Search:** `first()`, `last()`, `contains(v)`, `indexOf(v)`, `readN(offset, n) -> Span<T>` (`Span<T>` supports `len()`, `isEmpty()`, `readN(...)`, `toList()`)
-- **Mutation & Ordering:** `push(v)`, `pop()`, `insert(idx, v)`, `remove(idx)`, `swapRemove(idx)`, `reverse()`, `sort()` (in-place O(N log N) heapsort for `int`, `float`, and `str`), `extend(other)`
+- **Mutation & Ordering:** `push(v)`, `pop()`, `insert(idx, v)`, `remove(idx)`, `swapRemove(idx)`, `reverse()`, `sort()` (in-place O(N log N) [heapsort](https://en.wikipedia.org/wiki/Heapsort) for `int`, `float`, and `str`), `extend(other)`
 - **Copying & Aggregation:** `slice(start, end)`, `clone()`, `join(sep)` (`list<str>`), `sum()`, `minVal()`, `maxVal()`, `toArray(N)`
 - **Go-style Collection Built-ins:** `len(x)`, `cap(x)`, `clear(x)`, `copy(dst, src) -> int`
 
@@ -99,9 +99,9 @@ Available both as standalone functions and as methods on optional values (`Class
 
 ## 11. Built-in Terminal & Interactive Shell (`import term`)
 
-`import term` provides zero-GC, scope-owned ANSI styling, capability detection, key decoding, command history, and an interactive line editor in pure LLVM 18 IR (`runtime/13_term.ll`):
+`import term` provides zero-GC, scope-owned [ANSI escape code](https://en.wikipedia.org/wiki/ANSI_escape_code) styling, capability detection, key decoding, command history, and an interactive line editor in pure LLVM 18 IR ([`runtime/13_term.ll`](../../runtime/13_term.ll)):
 
-- **Capabilities & Color Control:** `term.isTty()`, `term.isStdinTty()`, `term.width()`, `term.height()`, `term.colorEnabled()` (respects `NO_COLOR`, `FORCE_COLOR`, `TERM=dumb`, and `isatty`), `term.supportsTrueColor()`, `term.setColor(enabled)`, `term.resetColor()`
+- **Capabilities & Color Control:** `term.isTty()`, `term.isStdinTty()`, `term.width()`, `term.height()`, `term.colorEnabled()` (respects [`NO_COLOR`](https://no-color.org/), `FORCE_COLOR`, `TERM=dumb`, and `isatty`), `term.supportsTrueColor()`, `term.setColor(enabled)`, `term.resetColor()`
 - **Composable Styling:** `term.style(text, codes)`, `term.fg(text, code256)`, `term.bg(text, code256)`, `term.rgb(text, r, g, b)`, `term.bgRgb(text, r, g, b)`, `term.bold`, `term.dim`, `term.italic`, `term.underline`, `term.inverse`, `term.red`, `term.green`, `term.yellow`, `term.blue`, `term.magenta`, `term.cyan`, `term.gray`, `term.white`
 - **Layout & Measurement:** `term.stripAnsi(s)`, `term.visibleLen(s)` (UTF-8 and East Asian wide-character aware), `term.hr(width)`, `term.bar(ratio, width)`
 - **Interactive Shell & History:** `term.readLinePrompt(prompt)`, `term.eof()`, `term.confirm(prompt, defaultYes)`, `term.readKey()`, `term.rawMode(enable)`, `term.stdinReady(timeoutMs)`, `term.clear()`, `term.clearLine()`, `term.moveTo(row, col)`, `term.hideCursor()`, `term.showCursor()`, `term.historyAdd(line)`, `term.historyLen()`, `term.historyGet(i)`, `term.historyClear()`, `term.historyLoad(path)`, `term.historySave(path)`

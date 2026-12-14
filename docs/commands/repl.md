@@ -1,6 +1,6 @@
 # Interactive REPL
 
-Running `up` with no arguments or `up repl` starts a native LLVM 18 interactive session.
+Running `up` with no arguments or `up repl` starts a native [LLVM 18](https://llvm.org/) interactive [REPL](https://en.wikipedia.org/wiki/Read%E2%80%93eval%E2%80%93print_loop) session.
 
 ```bash
 up

@@ -1,6 +1,6 @@
 # Built-in Mocking, Spies, and Stubs (`mock`)
 
-`up` provides a native, thread-safe `mock` standard library module compiled directly into the runtime with zero external dependencies. When a binary does not import `mock`, the LLVM IR pruner omits the mock runtime completely.
+`up` provides a native, thread-safe `mock` ([test double / mock object](https://en.wikipedia.org/wiki/Mock_object)) standard library module compiled directly into the runtime with 0 external dependencies. When a binary does not import `mock`, the LLVM IR pruner omits the mock runtime completely.
 
 For the full symbol index across all standard library modules, see the [up Reference Documentation](../REFERENCE.md#standard-library-modules).
 
@@ -102,7 +102,7 @@ Every capability is also available as a standalone function under `mock.*` for l
 
 ## Thread-Safe Spies Across `upflow` Workers
 
-The internal mock registry is synchronized with an atomic spinlock, making `m.record`, `m.call`, `mock.record`, and `mock.callCount` safe when handlers execute concurrently across multiple `upflow` worker threads.
+The internal mock registry is synchronized with an atomic [spinlock](https://en.wikipedia.org/wiki/Spinlock), making `m.record`, `m.call`, `mock.record`, and `mock.callCount` safe when handlers execute concurrently across multiple `upflow` worker threads.
 
 ## Related Documentation
 

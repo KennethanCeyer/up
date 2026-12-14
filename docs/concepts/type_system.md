@@ -1,6 +1,6 @@
 # Type System
 
-`up` is statically typed with local and inter-procedural type inference. You can omit annotations when the compiler can derive types from initializers or call sites, and write explicit types wherever you want strict contracts.
+`up` is statically typed with local and inter-procedural [type inference](https://en.wikipedia.org/wiki/Type_inference). You can omit annotations when the compiler can derive types from initializers or call sites, and write explicit types wherever you want strict contracts.
 
 ## Primitives and Fixed-Width Numerics
 
@@ -49,7 +49,7 @@ See [examples/collections/array_constraints.up](../../examples/collections/array
 Classes support single inheritance, `pub` / `priv` / `prot` visibility, `get` / `set` properties, and constructor or method overloading.
 
 - Use `abstract class` and bodyless `abstract func` when subclasses must supply an implementation. Attempting to instantiate an abstract class or omitting an abstract method is a compile-time error.
-- Use `virtual func` and `override func` for polymorphic dispatch, compiled to zero-vtable LLVM `switch` dispatch.
+- Use `virtual func` and `override func` for polymorphic dispatch, compiled to zero-[vtable](https://en.wikipedia.org/wiki/Virtual_method_table) LLVM `switch` dispatch.
 - Use `interface` for multiple behavioral contracts (`class User : Entity, Identifiable, Serializable`), including interface inheritance (`interface Detailed : Printable`).
 
 ```up
@@ -74,7 +74,7 @@ func maxOf<T>(a: T, b: T) -> T where T: Comparable {
 }
 ```
 
-Generics are monomorphized at compile time so there is no boxing overhead.
+Generics are [monomorphized](https://en.wikipedia.org/wiki/Monomorphization) at compile time so there is no boxing overhead.
 
 ## Type Expressions: Unions, `Pick`, `Omit`, and `&`
 
@@ -87,7 +87,7 @@ type UserBadge = Pick<User, "id" | "name">
 type Combined = Profile & Timestamps
 ```
 
-Tagged unions (`int | float`) live on the stack and narrow inside `if v is int` or `match v { x: int => ... }`.
+[Tagged unions](https://en.wikipedia.org/wiki/Tagged_union) (`int | float`) live on the stack and narrow inside `if v is int` or `match v { x: int => ... }`.
 
 ## Compile-Time Error Guarantees with `no`
 

@@ -15,7 +15,7 @@ Standard library packages are lowercase (`file`, `path`, `math`, `strings`, `os`
 
 ## Package Management (`upkg` / `up pkg`)
 
-`upkg` and `up pkg` are aliases for the same command. External GitHub repositories are mapped to short names inside `upkg.toml` so remote URLs stay out of `.up` source files.
+`upkg` and `up pkg` are aliases for the same command. External GitHub repositories are mapped to short names inside `upkg.toml` ([TOML](https://toml.io/en/)) so remote URLs stay out of `.up` source files.
 
 ```bash
 upkg init myapp
@@ -46,7 +46,7 @@ Resolved commit hashes are recorded in `up.lock`, and cached packages live under
 
 Both CLI commands (`up check`, `up build`, `up run`, `up test`) and `up lsp` share a unified byte-span diagnostic engine.
 
-CLI diagnostics are written to `stderr` with structured error codes, Unicode-aware `file:line:col` locations, `^~~~` source token underlines, and actionable `help:` suggestions (including Levenshtein closest-name hints for typos and backtick migration hints for removed `f"..."` syntax):
+CLI diagnostics are written to `stderr` with structured error codes, Unicode-aware `file:line:col` locations, `^~~~` source token underlines, and actionable `help:` suggestions (including [Levenshtein distance](https://en.wikipedia.org/wiki/Levenshtein_distance) closest-name hints for typos and backtick migration hints for removed `f"..."` syntax):
 
 ```text
 error[E_UNDEFINED_NAME]: undefined variable totla
@@ -57,13 +57,13 @@ error[E_UNDEFINED_NAME]: undefined variable totla
   help: did you mean `total`?
 ```
 
-`up lsp` starts a stdio Language Server Protocol server providing:
+`up lsp` starts a stdio [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server providing:
 
-- Real-time diagnostics with exact UTF-16 token ranges (handling multibyte Unicode and surrogate pairs) and per-file URI attribution for errors in imported modules
+- Real-time diagnostics with exact [UTF-16](https://en.wikipedia.org/wiki/UTF-16) token ranges (handling multibyte Unicode and surrogate pairs) and per-file URI attribution for errors in imported modules
 - Clean document lifecycle management (`textDocument/didClose` removes closed documents from the server cache immediately)
 - Hover signatures for variables, functions, classes, methods, and standard library modules
 - Dot-completion and keyword/builtin completion
 - Inlay type hints for inferred variables
 - Go-to-definition
 
-The VS Code extension source lives in [editors/vscode-up](../../editors/vscode-up) with TextMate syntax highlighting (`syntaxes/up.tmLanguage.json`) wired directly to `up lsp`.
+The VS Code extension source lives in [editors/vscode-up](../../editors/vscode-up) with [TextMate grammar](https://macromates.com/manual/en/language_grammars) syntax highlighting (`syntaxes/up.tmLanguage.json`) wired directly to `up lsp`.

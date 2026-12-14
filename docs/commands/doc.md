@@ -4,7 +4,7 @@
 
 ## Docstring Specification
 
-`up` recognizes three docstring forms that coexist cleanly with ordinary `#` line comments and `/* ... */` block comments:
+`up` recognizes 3 docstring forms that coexist cleanly with ordinary `#` line comments and `/* ... */` block comments:
 
 1. **Module-level docstrings (`##!` or `/**! ... */`)**: Placed at the top of a file before declarations to document the module's purpose and architecture.
 2. **Line docstrings (`## ...`)**: Consecutive `##` lines immediately preceding an `enum`, `class`, method, `func`, `side func`, or type receiver extension `func T.method`.

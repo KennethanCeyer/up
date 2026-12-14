@@ -21,9 +21,9 @@ benchmarks/
    - `binary_trees`: `minDepth=4`, `maxDepth=16`, `stretchDepth=17`, single-threaded recursive allocation, checksum traversal, and deallocation (`malloc`/`free` in C/C++, `Box` in Rust, lexical scopes in `up`, GC in Go/C#/Kotlin/Python). No custom arenas or node pools in any language.
    - `fannkuch_redux`: `N=10`, identical permutation-flipping inner loop across all 8 languages (`73196` / `Pfannkuchen(10) = 38`).
    - `mandelbrot_mt`: `4000x4000`, `maxIter=50`, 4 equal horizontal bands combined with XOR checksum.
-   - `nbody`: 5-body symplectic integrator, `5,000,000` steps, `dt=0.01`, matching 9-decimal start and end energy (`-0.169075164`, `-0.169096567`).
-   - `spectral_norm`: `N=2000`, 10 power iterations of `evalA` / `evalAu` / `evalAtu`, matching `1.274224153`.
-   - `thread_scaling`: `N ∈ {1000, 2000, 4000, 8000, 16000}` concurrent tasks, each executing a 2,000-iteration data-dependent LCG+xorshift loop (`x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647`, `acc += x & 1023`, overflow-free across signed 64-bit integers and non-vectorizable), summed after joining all tasks.
+   - `nbody`: 5-body [symplectic integrator](https://en.wikipedia.org/wiki/Symplectic_integrator), `5,000,000` steps, `dt=0.01`, matching 9-decimal start and end energy (`-0.169075164`, `-0.169096567`).
+   - `spectral_norm`: `N=2000`, 10 [power iterations](https://en.wikipedia.org/wiki/Power_iteration) of `evalA` / `evalAu` / `evalAtu`, matching `1.274224153`.
+   - `thread_scaling`: `N ∈ {1000, 2000, 4000, 8000, 16000}` concurrent tasks, each executing a 2,000-iteration data-dependent [LCG](https://en.wikipedia.org/wiki/Linear_congruential_generator)+[xorshift](https://en.wikipedia.org/wiki/Xorshift) loop (`x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647`, `acc += x & 1023`, overflow-free across signed 64-bit integers and non-vectorizable), summed after joining all tasks.
 2. **Standard library only:** No third-party packages, crates, or external runtimes. In `thread_scaling`, languages with built-in M:N schedulers use their standard concurrency primitive (`up` `upflow`, Go goroutines, C# `Task.Run`, Kotlin JDK 21 virtual threads), while languages without a stdlib M:N runtime use standard OS threads (`C++` `std::thread`, `Rust` `std::thread`, `Python` `threading.Thread`).
 3. **Byte-for-byte output verification:** `run.py` asserts that every language produces the exact same stdout on every benchmark before recording timings or RSS.
 4. **Standard release flags:**

@@ -1,10 +1,10 @@
 # Design Philosophy
 
-`up` is designed around seven practical engineering goals that shape its syntax, type system, memory model, and toolchain.
+`up` is designed around 7 practical engineering goals that shape its syntax, type system, memory model, and toolchain.
 
 ## Deterministic Memory Without GC or Reference Counting
 
-Tracing garbage collectors introduce pause windows and extra heap overhead, while reference counting adds atomic updates on copies and struggles with reference cycles. Borrow checkers avoid both at the cost of explicit lifetime annotations across everyday code.
+[Tracing garbage collectors](https://en.wikipedia.org/wiki/Tracing_garbage_collection) introduce pause windows and extra heap overhead, while [reference counting](https://en.wikipedia.org/wiki/Reference_counting) adds atomic updates on copies and struggles with [reference cycles](https://en.wikipedia.org/wiki/Circular_reference). Borrow checkers avoid both at the cost of explicit lifetime annotations across everyday code.
 
 `up` ties heap lifetimes to lexical `{ ... }` blocks, adds container-level reclamation and detached micro-regions for strong cyclic subgraphs, provides non-owning generational `Weak<T>` handles, and validates handles with 32-bit generation counters at runtime. For the full walkthrough including known tradeoffs, see [Memory Model](./memory_model.md).
 

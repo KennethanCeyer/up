@@ -1,6 +1,6 @@
 # Memory Model
 
-`up` reclaims heap memory without a tracing garbage collector and without reference counting. The memory engine combines 4 mechanisms: lexical block lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions, and non-owning generational `Weak<T>` handles.
+`up` reclaims heap memory without a [tracing garbage collector](https://en.wikipedia.org/wiki/Tracing_garbage_collection) and without [reference counting](https://en.wikipedia.org/wiki/Reference_counting). The memory engine combines 4 mechanisms: [lexical scope](https://en.wikipedia.org/wiki/Scope_%28computer_science%29#Lexical_scope) lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions ([region-based memory management](https://en.wikipedia.org/wiki/Region-based_memory_management)), and non-owning generational `Weak<T>` ([weak reference](https://en.wikipedia.org/wiki/Weak_reference)) handles.
 
 Because no tracing collector scans the global heap and no atomic reference counts run on every copy, release timing stays deterministic (note that promoting or freeing a large object graph still incurs synchronous traversal cost on the calling thread). Ordinary heap handle dereferences validate a generation counter so dangling handles trap cleanly rather than corrupting memory, while zero-copy `Span<T>` and `StrSpan` views (`{ ptr, len }`) rely on compile-time borrow checking.
 
@@ -54,7 +54,7 @@ func buildConfig(prod: bool) -> Config {
 }
 ```
 
-In `buildConfig`, `scratch` is released when the function returns while the returned `Config` moves to the caller's scope. For pure constructor helpers that only return freshly allocated values (such as recursive tree builders), the static optimizer applies direct-escape allocation so the objects are allocated directly into the caller's scope without pushing an intermediate scope frame.
+In `buildConfig`, `scratch` is released when the function returns while the returned `Config` moves to the caller's scope. For pure constructor helpers that only return freshly allocated values (such as recursive tree builders), the static optimizer applies direct-escape allocation ([escape analysis](https://en.wikipedia.org/wiki/Escape_analysis)) so the objects are allocated directly into the caller's scope without pushing an intermediate scope frame.
 
 ## Container Overwrites, Evictions, and Strong Cycles
 
@@ -159,7 +159,7 @@ At end of '}' : Scope +2 tears down -> Slot #5 freed right away
 
 ### 3. Strong Cycles and Detached Micro-Regions (`owner_scope < 0`)
 
-1-bit uniqueness alone cannot free a **strong reference cycle** such as a parent and child pointing at each other (`parent.left = child; child.right = parent`) or a cyclic AST/DOM subgraph. Because both nodes hold strong pointers to each other, their `unique` bits are cleared to `0`, so the runtime cannot blindly free one node without checking the rest of the cycle.
+1-bit uniqueness alone cannot free a **strong [reference cycle](https://en.wikipedia.org/wiki/Circular_reference)** such as a parent and child pointing at each other (`parent.left = child; child.right = parent`) or a cyclic AST/DOM subgraph. Because both nodes hold strong pointers to each other, their `unique` bits are cleared to `0`, so the runtime cannot blindly free one node without checking the rest of the cycle.
 
 If the runtime simply promoted `parent` and `child` into `main`'s lexical scope (`owner_scope = +1`), overwriting `cache["hot"]` in a loop would leak every old cycle until `main` returned.
 
@@ -256,12 +256,49 @@ During `cache.delete("k")`:
   `saved` remains completely valid and is freed when `main()` exits.
 ```
 
+#### Breaking Non-Owning Back-Edges (`memory/strong-cycle`)
+
+Even though detached micro-regions reclaim self-contained cycles on eviction, `up lint` proactively reports mutual strong class fields with `[memory/strong-cycle]`. Whenever a back-pointer (such as `child.parent`) only needs to inspect the parent and does not need to keep the parent alive, `up` guides you to replace the strong back-edge with `Weak<T>`. That keeps every node on the `unique = 1` fast path with 0 micro-region overhead:
+
+```up
+# Flagged by `up lint` [memory/strong-cycle]: both directions hold strong handles
+class TreeNode {
+    id: int
+    child: TreeNode?
+    parent: TreeNode?               # strong back-edge clears `unique` to 0
+}
+
+# Recommended in `up`: parent owns child (`unique = 1`), child holds non-owning Weak<TreeNode>
+class TreeNode {
+    id: int
+    child: TreeNode?
+    parent: Weak<TreeNode>?         # non-owning back-edge keeps `unique = 1`
+    func init(id: int) {
+        this.id = id
+        this.child = nil
+        this.parent = nil
+    }
+}
+
+func main() {
+    cache = Map<str, TreeNode>()
+    for i in range(1000) {
+        p = TreeNode(i)
+        c = TreeNode(i * 10)
+        c.parent = weak(p)
+        p.child = c
+        cache["hot"] = p            # freed directly via unique = 1, no micro-region needed
+    }
+    cache.delete("hot")             # frees both p and c immediately
+}
+```
+
 ### 4. Shared Roots Across Two Strong Containers
 
 Detached micro-regions reclaim cycles that belong to a single owning container entry. If you intentionally store the **same** object strongly in 2 independent long-lived containers at the same scope depth, neither container owns it exclusively:
 
 ```up
-# Both maps hold strong references at scope +1 -> `unique` becomes 0
+# Retention pitfall: both maps hold strong references at scope +1 -> `unique` becomes 0
 primary = Map<str, Entry>()
 secondary = Map<str, Entry>()
 e = Entry(42)
@@ -269,7 +306,9 @@ primary["a"] = e
 secondary["b"] = e                  # shared at scope +1; deleting from primary will not free `e` yet
 ```
 
-When only 1 container should own the object's lifetime and the second container is an index or observer, store `Weak<T>` in the secondary container so the primary container keeps `unique = 1` and frees the object immediately on eviction:
+Depending on intent, `up` guides you to prevent shared-root retention in 1 of 2 ways:
+
+1. **Keep 1 owner and make the secondary index `Weak<T>`** (when both maps need to read the object while the primary map owns its lifetime):
 
 ```up
 primary = Map<str, Entry>()
@@ -282,16 +321,56 @@ secondary = Map<str, Weak<Entry>>()
 primary.delete("a")                 # frees Entry(42) immediately; secondary["b"].isAlive() is now false
 ```
 
-### Why Manual `drop()` Is Discouraged
+2. **Transfer ownership explicitly with `take()`** (when the object is moving from one container to another):
 
-Explicit manual `drop()` is discouraged (and flagged by `up lint`) because freeing a non-optional `T` mid-scope breaks the invariant that a variable of type `T` stays valid until its block ends. By contrast, a `{ ... }` block cannot exit while a synchronous child call is still on the stack, and any value stored into an outer scope is promoted before the block closes.
+```up
+staging = Map<str, Entry>()
+active = Map<str, Entry>()
+staging["a"] = Entry(42)
+active["b"] = staging.take("a").expect("entry exists")  # moves with unique = 1 intact
+active.delete("b")                                      # frees Entry(42) immediately
+```
 
-When you want deterministic early release, prefer one of these 4 structured patterns:
+### Why Manual `drop()` Is Discouraged (`memory/avoid-manual-drop`)
 
-1. Isolate temporary allocations inside a `{ ... }` block.
-2. Overwrite or clear an optional variable (`val = nil`).
-3. Overwrite or delete a container entry (`cache.delete(key)` or `list.pop()`).
-4. Hold secondary references as `Weak<T>`, whose `.lock() -> T?` makes absence explicit in the type system.
+Explicit manual `drop()` is discouraged (flagged by `up lint` as `[memory/avoid-manual-drop]`, and rejected by the compiler with `E_USE_AFTER_DROP` / `E_DOUBLE_DROP` if accessed again) because freeing a non-optional `T` mid-scope breaks the invariant that a variable of type `T` stays valid until its block ends:
+
+```up
+# Avoid: flagged by `up lint` [memory/avoid-manual-drop] and fails with E_USE_AFTER_DROP on reuse
+func bad() {
+    buf = Entry(1)
+    drop(buf)
+    print(buf.id)                   # compile error [E_USE_AFTER_DROP]
+}
+```
+
+Instead of calling `drop()`, `up` guides you to express early release through the type system and lexical blocks:
+
+```up
+# 1. Isolate temporary allocations in a `{ ... }` block (freed deterministically at `}`)
+func scopedRelease() {
+    {
+        buf = Entry(1)
+        print(buf.id)
+    }                               # `buf` is freed here before the next step runs
+}
+
+# 2. Use an optional `T?` and clear it with `nil` (compiler forces nil handling before reuse)
+func optionalRelease() {
+    conn: Entry? = Entry(1)
+    print(conn.expect("open").id)
+    conn = nil                      # frees Entry(1) immediately; `conn` is now explicitly nil
+}
+
+# 3. Evict from an owning container (or hold a `Weak<T>` observer with `.lock() -> T?`)
+func containerRelease() {
+    sessions = Map<str, Entry>()
+    sessions["s1"] = Entry(1)
+    observer = weak(sessions["s1"])
+    sessions.delete("s1")           # frees Entry(1) immediately
+    assert observer.lock() == nil   # absence is explicit in the type system
+}
+```
 
 ## Non-Owning Generational `Weak<T>`
 
@@ -320,7 +399,7 @@ When a child object needs to outlive its parent or move between two long-lived c
 
 - `take(obj.field)` loads the field value, clears `obj.field` to `nil` without destroying the moved value, and detaches the moved handle (along with its uniquely-owned children and dynamic strings) into the caller's current scope.
 - `map.take(key)` removes `key` from the map and returns its stored value without destroying it, keeping `unique = 1` intact so subsequent moves and deletions reclaim memory immediately.
-- For optional fields (`T?`) and maps with handle or `str` values, `take` returns an optional `T?` that must be explicitly unwrapped via `.expect(...)` or `.unwrapOr(...)` before binding to a non-optional `T` (flow-sensitive `if opt != nil` narrowing is not performed). For primitive scalar map values such as `Map<int, int>`, `take(key)` returns `int` (yielding `0` when the key is absent; check `map.has(key)` first when distinguishing a missing key from `0`).
+- For optional fields (`T?`) and maps with handle or `str` values, `take` returns an optional `T?` that must be explicitly unwrapped via `.expect(...)` or `.unwrapOr(...)` before binding to a non-optional `T` ([flow-sensitive typing](https://en.wikipedia.org/wiki/Flow-sensitive_typing) `if opt != nil` narrowing is not performed). For primitive scalar map values such as `Map<int, int>`, `take(key)` returns `int` (yielding `0` when the key is absent; check `map.has(key)` first when distinguishing a missing key from `0`).
 
 ```up
 class Job {
@@ -358,11 +437,11 @@ Both `take(obj.field)` and `map.take(key)` leave zero residual handles (`memLive
 
 Every managed heap object is referenced through a 64-bit generational handle. The low 32 bits index a thread-local slot table of 32-byte entries, and the high 32 bits hold a generation counter whose top bit marks liveness. Destroying a slot clears the live bit, increments the generation counter, and returns the slot index to a freelist for reuse.
 
-On dereference, the runtime verifies that the slot index is in bounds, that the generation matches, and that the dynamic type matches (or is a subtype of) the expected type. Even after aggressive slot reuse (ABA scenarios), a stale handle fails the generation check and stops execution with a file, line, column, and stacktrace.
+On dereference, the runtime verifies that the slot index is in bounds, that the generation matches, and that the dynamic type matches (or is a subtype of) the expected type. Even after aggressive slot reuse ([ABA problem](https://en.wikipedia.org/wiki/ABA_problem) scenarios), a stale handle fails the generation check and stops execution with a file, line, column, and stacktrace.
 
 ## Zero-Copy Borrowing (`Span<T>` and `StrSpan`)
 
-For hot loops and parsers where allocating substrings or sublists is too expensive, `readN(offset, n)` returns a lightweight borrowed view (`StrSpan` for `str`, `Span<T>` for `list<T>` and `array[T|N]`). A view is represented as two machine words `{ ptr, len }` with zero heap allocation and zero runtime reference tracking.
+For hot loops and parsers where allocating substrings or sublists is too expensive, `readN(offset, n)` returns a lightweight [zero-copy](https://en.wikipedia.org/wiki/Zero-copy) borrowed view (`StrSpan` for `str`, `Span<T>` for `list<T>` and `array[T|N]`). A view is represented as 2 machine words `{ ptr, len }` with 0 heap allocation and 0 runtime reference tracking.
 
 Instead of requiring lifetime annotations (`'a`), the compiler tracks each view's source owner statically:
 
@@ -402,6 +481,15 @@ xs = [10, 20, 30, 40]
 sp = xs.readN(1, 2)
 xs.push(50)             # compile error [E_BORROW_MUT]: `sp` is still used on the next line
 print(sp[0])
+```
+
+When you do need to mutate `xs` while preserving the sliced elements afterward, materialize an owned copy with `.toList()` (or `.toStr()` for `StrSpan`) before mutating:
+
+```up
+xs = [10, 20, 30, 40]
+saved = xs.readN(1, 2).toList()     # owned copy detached from `xs`
+xs.push(50)                         # valid: no live borrow on `xs`
+print(saved[0])                     # 20
 ```
 
 ## Coming from Python or Go
@@ -452,7 +540,7 @@ Every memory strategy without tracing GC and without reference counting has clea
 
 ## Guaranteed Cleanup (`out`, `with`) and Immutability (`Frozen<T>`)
 
-For non-memory resources such as files, sockets, and locks, `out` registers LIFO cleanup actions on block exit (covering normal exit, early `return`, and thrown errors), and `with` binds resources with automatic `close()` and inline lifecycle hooks.
+For non-memory resources such as files, sockets, and locks, `out` registers [LIFO](https://en.wikipedia.org/wiki/LIFO_%28computing%29) cleanup actions on block exit (covering normal exit, early `return`, and thrown errors), and `with` binds resources with automatic `close()` ([RAII](https://en.wikipedia.org/wiki/Resource_acquisition_is_initialization)) and inline lifecycle hooks.
 
 ```up
 func writeLog(steps: list<str>) {

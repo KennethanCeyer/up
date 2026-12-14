@@ -33,7 +33,7 @@ total = [1, 2, 3, 4, 5]
 
 ## SQL-Like `upquery` Expressions
 
-`upquery` provides declarative filtering, sorting, slicing, and projection over lists of primitives or class instances:
+`upquery` provides declarative [SQL](https://en.wikipedia.org/wiki/SQL)- and [LINQ](https://en.wikipedia.org/wiki/Language_Integrated_Query)-style filtering, sorting, slicing, and projection over lists of primitives or class instances:
 
 ```up
 top = from x in nums
@@ -46,7 +46,7 @@ top = from x in nums
 
 ## Fused `.lazy()` and `.lazy().parallel(n)` Pipelines
 
-Calling `.lazy()` fuses chained `.filter`, `.map`, `.skip`, `.take`, `.to_list`, `.sum`, `.count`, `.first`, `.any`, `.all`, `.for_each`, and `.reduce` stages into a single native loop with zero intermediate list allocations:
+Calling `.lazy()` fuses chained `.filter`, `.map`, `.skip`, `.take`, `.to_list`, `.sum`, `.count`, `.first`, `.any`, `.all`, `.for_each`, and `.reduce` stages ([loop fusion](https://en.wikipedia.org/wiki/Loop_fission_and_fusion)) into a single native loop with 0 intermediate list allocations:
 
 ```up
 sum = nums.lazy().filter { it > 5 }.map { it * 2 }.sum()
@@ -60,7 +60,7 @@ squares = nums.lazy().parallel(4).filter { it % 2 == 0 }.map { it * it }.to_list
 
 ## Reactive `watch` Variables and Streams
 
-Prefixing a primitive declaration with `watch` lets listeners react whenever its value changes, without garbage collection. Chain `.stream()` to filter and transform updates before subscribing:
+Prefixing a primitive declaration with `watch` lets listeners react whenever its value changes ([reactive programming](https://en.wikipedia.org/wiki/Reactive_programming)), without garbage collection. Chain `.stream()` to filter and transform updates before subscribing:
 
 ```up
 watch temp = 20

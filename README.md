@@ -27,13 +27,13 @@
 > [!WARNING]
 > **Experimental project under active development.** `up` is not finished and is not intended for production use. Language syntax, runtime internals, standard library packages, and compiler flags can change without notice.
 
-`up` compiles to native machine code through LLVM 18 IR with no tracing garbage collector, no object reference counting, and no C runtime files. The self-hosted compiler (`src/` + `runtime/*.ll`) reclaims owned subtrees synchronously on scope exit and container overwrite, isolates eligible cyclic subgraphs in detached micro-regions for batch reclamation on eviction, validates ordinary heap handles with generational checks (`Weak<T>`), and provides zero-copy `readN` views checked statically by the borrow checker.
+`up` compiles to native machine code through [LLVM 18 IR](https://llvm.org/docs/LangRef.html) with no [tracing garbage collector](https://en.wikipedia.org/wiki/Tracing_garbage_collection), no object [reference counting](https://en.wikipedia.org/wiki/Reference_counting), and no C runtime files. The [self-hosted](https://en.wikipedia.org/wiki/Self-hosting_%28compilers%29) compiler (`src/` + `runtime/*.ll`) reclaims owned subtrees synchronously on [lexical scope](https://en.wikipedia.org/wiki/Scope_%28computer_science%29#Lexical_scope) exit and container overwrite, isolates eligible cyclic subgraphs in detached micro-regions ([region-based memory management](https://en.wikipedia.org/wiki/Region-based_memory_management)) for batch reclamation on eviction, validates ordinary heap handles with generational checks (`Weak<T>`), and provides [zero-copy](https://en.wikipedia.org/wiki/Zero-copy) `readN` views checked statically by the borrow checker.
 
 ## Design Philosophy
 
 - **Automatic reclamation without GC or reference counting:** Owned heap objects are freed deterministically on scope exit and container overwrite without stop-the-world GC cycles (large graph promotion and teardown execute synchronously on the calling thread). Eligible strong cyclic subgraphs stored in long-lived containers are isolated in detached micro-regions and freed on eviction, while generational handles validate ordinary heap dereferences ([Memory Model](./docs/concepts/memory_model.md)).
 - **Consistent `camelCase` syntax:** Left-to-right chaining (`.toFloat(2)`, `.toBytes()`, `.to<T>()`, `.readN(offset, n)`), single-line `=>` bodies, destructuring, `match` statements, first-class `enum` statements, multi-line strings, and template interpolation ([Chaining and upquery](./docs/concepts/chaining_and_upquery.md)).
-- **Native concurrency:** Parallel `up` / `down` flows (`upflow<T>`) backed by an M:N work-helping pool, `FlowPool`, `<...>` `Pipe` literals, `atomic` primitives, stackful `side` routines, and `asyncio` / `io_uring` ([Concurrency](./docs/concepts/concurrency.md)).
+- **Native concurrency:** Parallel `up` / `down` flows (`upflow<T>`) backed by an M:N [work-stealing](https://en.wikipedia.org/wiki/Work_stealing) pool, `FlowPool`, `<...>` `Pipe` literals, `atomic` primitives, stackful `side` [coroutines](https://en.wikipedia.org/wiki/Coroutine), and `asyncio` / [`io_uring`](https://en.wikipedia.org/wiki/Io_uring) ([Concurrency](./docs/concepts/concurrency.md)).
 - **Fast native builds:** Demand-driven runtime IR pruning via zero-copy `readN` scanning and content-addressed build caching ([Run and Build](./docs/commands/run_and_build.md)).
 - **Static type inference with constraints:** Local, return, and generic inference alongside strict checks for `list<T>`, fixed-length `array[T|N]`, `Weak<T>`, `Frozen<T>`, `interface`, `abstract`/`virtual`, and `no` error guarantees ([Type System](./docs/concepts/type_system.md)).
 - **Interactive native REPL and linter:** Persistent LLVM 18 REPL sessions ([Interactive REPL](./docs/commands/repl.md)) and static `camelCase` / performance / cycle checks via `up lint` ([Linter](./docs/commands/lint.md)).
@@ -90,7 +90,7 @@ Install the latest prebuilt release (`up` binary and LLVM 18 IR runtime) with on
 curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh
 ```
 
-Requires an LLVM 18 driver on `PATH` (`zig` 0.13+ by default, or `clang-18` via `UP_LLVM_DRIVER`).
+Requires an [LLVM 18](https://llvm.org/) driver on `PATH` ([`zig`](https://github.com/ziglang/zig) 0.13+ by default, or [`clang-18`](https://clang.llvm.org/) via `UP_LLVM_DRIVER`).
 
 <details>
 <summary>Other install options (wget, pinned version, release tarball, build from source)</summary>
@@ -183,7 +183,7 @@ up repl
 
 Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 11.5`), **C++** (`g++ 11.5`), **Rust** (`rustc 1.100`), **Go** (`go build`), **C#** (`.NET 8 Release`), **Kotlin** (`kotlinc 2.5` on Temurin JDK 21), and **Python** (`CPython 3.13.5`, omitted from AOT compile time). Every implementation produces identical verified output; full multi-language sources and the reproducible runner are kept under [benchmarks/](benchmarks/README.md).
 
-- **Execution Time and Peak Memory:** Scaled Benchmarks Game (`nbody` N=5M, `spectral norm` N=2000, `fannkuch` N=10, `binary trees` D=16).
+- **Execution Time and Peak Memory:** Scaled [Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/) (`nbody` N=5M, `spectral norm` N=2000, `fannkuch` N=10, `binary trees` D=16).
 - **Multi-Module Compile Time:** Cold builds of 10, 25, and 50 interconnected modules using classes/structs, maps, lists, strings, and cross-module calls.
 - **Lightweight Thread Scaling:** Spawning and joining 1,000, 2,000, 4,000, 8,000, and 16,000 concurrent tasks, each running a 2,000-iteration data-dependent LCG+xorshift loop (`up` M:N `upflow`, `Go` goroutines, `C#` `Task.Run`, `Kotlin` JDK 21 virtual threads, `Rust` `std::thread`, `C++` `std::thread`, `Python` `threading.Thread`).
 

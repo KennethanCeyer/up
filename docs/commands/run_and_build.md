@@ -15,7 +15,7 @@ up examples/primitives/hello_world.up       # shorthand for `up run`
 Optimization levels:
 - `-O0`: fastest compile time for quick edits.
 - `-O2`: default balanced optimization.
-- `-O3`: aggressive LLVM optimization, inlining, and SIMD auto-vectorization.
+- `-O3`: aggressive [LLVM](https://llvm.org/) optimization, inlining, and [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [auto-vectorization](https://en.wikipedia.org/wiki/Automatic_vectorization).
 
 ## `up build`
 
@@ -36,7 +36,7 @@ up build --incremental -O2 -o app main.up
 
 ### Cross-Compilation (`--target`)
 
-Compiles to another architecture or OS using an LLVM target triple:
+Compiles to another architecture or OS using an [LLVM target triple](https://llvm.org/docs/LangRef.html#target-triple):
 
 ```bash
 up build --target aarch64-linux-gnu -O2 -o app-arm64 main.up
@@ -60,7 +60,7 @@ up emit-llvm examples/benchmarks/spectral_norm.up
 
 ## Selecting the LLVM Driver
 
-By default `up` invokes `zig cc` (embedded Clang 18 + LLD). Set `UP_LLVM_DRIVER` to use another Clang 18 toolchain:
+By default `up` invokes [`zig cc`](https://github.com/ziglang/zig) (embedded [Clang 18](https://clang.llvm.org/) + [LLD](https://lld.llvm.org/)). Set `UP_LLVM_DRIVER` to use another Clang 18 toolchain:
 
 ```bash
 UP_LLVM_DRIVER=clang-18 up build -O3 main.up
