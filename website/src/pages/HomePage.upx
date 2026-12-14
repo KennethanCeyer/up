@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AsciiHeroCanvas } from '../components/AsciiHeroCanvas.upx'
 import { BenchmarkChart } from '../components/BenchmarkChart.upx'
 import { Accordion } from '../components/Accordion.upx'
 import { TermrecCastPlayer } from '../components/TermrecCastPlayer.upx'
 import { UpflowScrollVisualizer } from '../components/UpflowScrollVisualizer.upx'
 import { UP_HOME_CAST } from '../data/casts.upx'
-import { runUpInBrowser } from '../lib/upRunner.upx'
+import { runUpRemote } from '../lib/upRunner.upx'
 
 const HERO_TABS = [
     {
@@ -23,13 +23,15 @@ class Service {
         this.port = port
     }
 
-    func addr() -> str => \`{this.name}:{this.port}\`
+    func addr() -> str => \`\${this.name}:\${this.port}\`
 }
 
 func main() {
     svc: Service? = Service("api", 8080)
-    endpoint = svc?.addr() ?: "offline"
-    print(\`{endpoint} running on {TARGET}\`)
+    backup: Service? = nil
+    endpoint = svc != nil ? svc.addr() : "offline"
+    fallback = backup?.name ?: "none"
+    print(\`\${endpoint} running on \${TARGET} (backup: \${fallback})\`)
 }`
     },
     {
@@ -83,8 +85,10 @@ const ADVANTAGES = [
         bullets: [
             "No stop-the-world GC spikes, no atomic reference counting on copies",
             "Zero-copy readN() slices checked statically at compile time",
-            "Flat peak RSS across long-running servers and tight loops (1.8 MB on nbody)"
-        ]
+            "Flat peak RSS across long-running servers and tight loops (1.8 MB on [nbody](/benchmarks#nbody))"
+        ],
+        docHref: "/docs/memory-model",
+        docLabel: "Read Memory Model"
     },
     {
         id: "llvm-speed",
@@ -93,10 +97,12 @@ const ADVANTAGES = [
         meta: "192.7 ms binary_trees",
         body: "up compiles straight to LLVM 18 IR with monomorphized generics, zero-vtable interface switch dispatch, and SIMD auto-vectorization while keeping everyday code concise.",
         bullets: [
-            "192.7 ms on binary_trees D=16 and 167.6 ms on fannkuch_redux N=10",
+            "192.7 ms on [binary_trees D=16](/benchmarks#binary_trees) and 167.6 ms on [fannkuch_redux N=10](/benchmarks#fannkuch_redux)",
             "Byte-for-byte stdout parity across all 7 multi-language benchmark suites",
             "Cross-compile cleanly with up build --target <triple> -O3"
-        ]
+        ],
+        docHref: "/benchmarks#binary_trees",
+        docLabel: "Inspect Benchmarks"
     },
     {
         id: "upflow",
@@ -105,10 +111,12 @@ const ADVANTAGES = [
         meta: "1.6M tasks/sec",
         body: "Launch work-stealing tasks with up expr and join typed results with down handle. The compiler statically rejects unhandled or double-consumed flows and non-Sendable heap handles crossing thread boundaries.",
         bullets: [
-            "16,000 concurrent upflow tasks complete in 9.9 ms at 5.5 MB peak RSS",
+            "[16,000 concurrent upflow tasks](/benchmarks#thread_scaling) complete in 9.9 ms at 5.5 MB peak RSS",
             "Lock-free Pipe<T> channels, FlowPool, ProcessPool, and hardware atomic primitives",
             "Non-blocking asyncio epoll/WSAPoll reactor and Linux io_uring support"
-        ]
+        ],
+        docHref: "/benchmarks#thread_scaling",
+        docLabel: "View Thread Scaling Benchmark"
     },
     {
         id: "c-and-reflect",
@@ -182,6 +190,17 @@ const ISOMORPHIC_TARGETS = [
         platforms: [
             { icon: "ri-global-line", label: "Browser" },
             { icon: "ri-terminal-box-line", label: "SSR / Node" }
+        ]
+    },
+    {
+        domain: "WebAssembly (wasm32)",
+        icon: "ri-code-box-line",
+        done: false,
+        status: "Planned",
+        stack: "LLVM 18 wasm32 target for browser & WASI runtimes",
+        platforms: [
+            { icon: "ri-global-line", label: "Browser WASM" },
+            { icon: "ri-cpu-line", label: "WASI" }
         ]
     },
     {
@@ -348,7 +367,7 @@ const FAQ_ITEMS = [
     {
         id: "faq-editor",
         title: "Is there an integrated IDE or editor plugin for `up`?",
-        body: "Today we provide a VS Code extension (`editors/vscode-up`) with full syntax highlighting, static diagnostics, hover docs, and completions for `.up` and `.upx` files — follow our setup guide to get started in under a minute. A dedicated integrated IDE for the `up` ecosystem is also in development and coming soon, so stay tuned.",
+        body: "Today we provide a VS Code extension (`editors/vscode-up`) with full syntax highlighting, static diagnostics, hover docs, and completions for `.up` and `.upx` files; follow our setup guide to get started in under a minute. A dedicated integrated IDE for the `up` ecosystem is also in development and coming soon, so stay tuned.",
         docHref: "/docs/editor-setup",
         docLabel: "Show more in Editor Setup"
     },
@@ -380,9 +399,11 @@ const INSTALL_CMD = "curl -fsSL https://raw.githubusercontent.com/KennethanCeyer
 export func HomePage({ navigate, openPlaygroundWith, theme }) {
     const [copiedInstall, setCopiedInstall] = useState(false)
     const [heroTabId, setHeroTabId] = useState(HERO_TABS[0].id)
+    const [heroRunning, setHeroRunning] = useState(false)
     const [heroResult, setHeroResult] = useState(null)
     const [animReady, setAnimReady] = useState(false)
     const [replayTick, setReplayTick] = useState(0)
+    const heroRunSeqRef = useRef(0)
 
     useEffect(() => {
         const t = setTimeout(() => setAnimReady(true), 60)
@@ -416,12 +437,21 @@ export func HomePage({ navigate, openPlaygroundWith, theme }) {
     }
 
     const selectHeroTab = (id) => {
+        heroRunSeqRef.current = heroRunSeqRef.current + 1
         setHeroTabId(id)
+        setHeroRunning(false)
         setHeroResult(null)
     }
 
-    const runHeroSnippet = () => {
-        setHeroResult(runUpInBrowser(activeHero.code))
+    const runHeroSnippet = async () => {
+        if heroRunning { return }
+        const seq = heroRunSeqRef.current + 1
+        heroRunSeqRef.current = seq
+        setHeroRunning(true)
+        const res = await runUpRemote(activeHero.code, null)
+        if heroRunSeqRef.current !== seq { return }
+        setHeroResult(res)
+        setHeroRunning(false)
     }
 
     return <div>
@@ -483,13 +513,17 @@ export func HomePage({ navigate, openPlaygroundWith, theme }) {
 
                         <pre className="hero-runner-code"><code>{activeHero.code}</code></pre>
 
-                        <button type="button" className="pg-run-bar" onClick={runHeroSnippet}>
+                        <button type="button" className="pg-run-bar" onClick={runHeroSnippet} disabled={heroRunning}>
                             <span className="pg-run-bar-main">
-                                <i className="ri-play-fill" aria-hidden="true" />
-                                <span>Run {activeHero.file}</span>
+                                <i className={heroRunning ? "ri-loader-4-line" : "ri-play-fill"} aria-hidden="true" />
+                                <span>{heroRunning ? "Running..." : "Run " + activeHero.file}</span>
                             </span>
                             <span className="pg-run-bar-kbd tnum">
-                                {heroResult ? (heroResult.ok ? "ok, " + heroResult.elapsedMs + " ms" : "error") : "live in browser"}
+                                {heroRunning
+                                    ? "upx VM"
+                                    : (heroResult
+                                        ? ((heroResult.engine || "upx VM") + " | " + (heroResult.ok ? heroResult.elapsedMs + " ms" : "error"))
+                                        : "upx VM")}
                             </span>
                         </button>
 
@@ -514,7 +548,10 @@ export func HomePage({ navigate, openPlaygroundWith, theme }) {
                 <div className="impact-card">
                     <div className="impact-top">
                         <span className="impact-num tnum">192 ms</span>
-                        <span className="impact-tag">binary_trees</span>
+                        <a href="/benchmarks#binary_trees" className="impact-tag impact-tag-link" onClick={(e) => { e.preventDefault(); navigate("/benchmarks", "binary_trees") }}>
+                            <span>binary_trees</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
                     </div>
                     <p className="impact-sub">Depth-16 recursive tree allocation and scope teardown</p>
                     <div className="mini-bars">
@@ -529,12 +566,25 @@ export func HomePage({ navigate, openPlaygroundWith, theme }) {
                             <span className="mini-bar-val tnum">10.5 MB</span>
                         </div>
                     </div>
+                    <div className="impact-foot">
+                        <a href="/benchmarks#binary_trees" className="impact-link" onClick={(e) => { e.preventDefault(); navigate("/benchmarks", "binary_trees") }}>
+                            <span>Inspect benchmark</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                        <a href="https://github.com/KennethanCeyer/up/tree/main/benchmarks/binary_trees" target="_blank" rel="noopener noreferrer" className="impact-link impact-link-muted">
+                            <span>Source</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                    </div>
                 </div>
 
                 <div className="impact-card">
                     <div className="impact-top">
                         <span className="impact-num tnum">1.8 MB</span>
-                        <span className="impact-tag">peak RSS</span>
+                        <a href="/benchmarks#nbody" className="impact-tag impact-tag-link" onClick={(e) => { e.preventDefault(); navigate("/benchmarks", "nbody") }}>
+                            <span>nbody peak RSS</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
                     </div>
                     <p className="impact-sub">nbody 5M steps with deterministic scope memory</p>
                     <div className="mini-bars">
@@ -549,12 +599,25 @@ export func HomePage({ navigate, openPlaygroundWith, theme }) {
                             <span className="mini-bar-val tnum">1.5 MB</span>
                         </div>
                     </div>
+                    <div className="impact-foot">
+                        <a href="/benchmarks#nbody" className="impact-link" onClick={(e) => { e.preventDefault(); navigate("/benchmarks", "nbody") }}>
+                            <span>Inspect benchmark</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                        <a href="https://github.com/KennethanCeyer/up/tree/main/benchmarks/nbody" target="_blank" rel="noopener noreferrer" className="impact-link impact-link-muted">
+                            <span>Source</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                    </div>
                 </div>
 
                 <div className="impact-card">
                     <div className="impact-top">
                         <span className="impact-num tnum">1.6M</span>
-                        <span className="impact-tag">tasks / sec</span>
+                        <a href="/benchmarks#thread_scaling" className="impact-tag impact-tag-link" onClick={(e) => { e.preventDefault(); navigate("/benchmarks", "thread_scaling") }}>
+                            <span>tasks / sec</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
                     </div>
                     <p className="impact-sub">16,000 upflow tasks in 9.9 ms on 5.5 MB RSS</p>
                     <div className="pulse-lanes" aria-hidden="true">
@@ -563,17 +626,40 @@ export func HomePage({ navigate, openPlaygroundWith, theme }) {
                         <span className={animReady ? "pulse-lane is-active" : "pulse-lane"} style={{ animationDelay: "360ms" }} />
                         <span className={animReady ? "pulse-lane is-active" : "pulse-lane"} style={{ animationDelay: "540ms" }} />
                     </div>
+                    <div className="impact-foot">
+                        <a href="/benchmarks#thread_scaling" className="impact-link" onClick={(e) => { e.preventDefault(); navigate("/benchmarks", "thread_scaling") }}>
+                            <span>Inspect benchmark</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                        <a href="https://github.com/KennethanCeyer/up/tree/main/benchmarks/thread_scaling" target="_blank" rel="noopener noreferrer" className="impact-link impact-link-muted">
+                            <span>Source</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                    </div>
                 </div>
 
                 <div className="impact-card">
                     <div className="impact-top">
                         <span className="impact-num tnum">0 ms</span>
-                        <span className="impact-tag">GC pauses</span>
+                        <a href="/docs/memory-model" className="impact-tag impact-tag-link" onClick={(e) => go(e, "/docs/memory-model")}>
+                            <span>GC pauses</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
                     </div>
                     <p className="impact-sub">Flat frame latency with lexical scope release</p>
                     <svg className="gc-spark" viewBox="0 0 180 34" aria-hidden="true">
                         <path className={animReady ? "gc-spark-up is-drawn" : "gc-spark-up"} d="M2 22 L178 22" fill="none" strokeWidth="2" />
                     </svg>
+                    <div className="impact-foot">
+                        <a href="/docs/memory-model" className="impact-link" onClick={(e) => go(e, "/docs/memory-model")}>
+                            <span>Memory model</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                        <a href="/benchmarks#binary_trees" className="impact-link impact-link-muted" onClick={(e) => { e.preventDefault(); navigate("/benchmarks", "binary_trees") }}>
+                            <span>Benchmarks</span>
+                            <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                        </a>
+                    </div>
                 </div>
             </div>
         </section>
@@ -690,7 +776,7 @@ export func HomePage({ navigate, openPlaygroundWith, theme }) {
         <section className="section section-muted">
             <div className="container">
                 <h2 className="section-title">Why teams switch to up.</h2>
-                <Accordion items={ADVANTAGES} defaultOpenIndex={0} />
+                <Accordion items={ADVANTAGES} defaultOpenIndex={0} navigate={navigate} />
             </div>
         </section>
 
