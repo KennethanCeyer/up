@@ -400,10 +400,30 @@ entry:
   %blen = call i64 @up_str_len(ptr %body)
   %total = add i64 %hlen, %blen
   %is_zero = icmp sle i64 %total, 0
-  br i1 %is_zero, label %ret_zero, label %init_iov
+  br i1 %is_zero, label %ret_zero, label %chk_contig
 ret_zero:
   store i64 0, ptr @up_g_net_last_rc
   ret i64 0
+chk_contig:
+  %fits_tx = icmp sle i64 %total, 16384
+  br i1 %fits_tx, label %fast_contig, label %init_iov
+fast_contig:
+  %has_h = icmp sgt i64 %hlen, 0
+  br i1 %has_h, label %cp_h, label %chk_b
+cp_h:
+  %cph = call ptr @memcpy(ptr @up_g_net_tx_buf, ptr %head, i64 %hlen)
+  br label %chk_b
+chk_b:
+  %has_b = icmp sgt i64 %blen, 0
+  br i1 %has_b, label %cp_b, label %send_contig
+cp_b:
+  %dst_b = getelementptr i8, ptr @up_g_net_tx_buf, i64 %hlen
+  %cpb = call ptr @memcpy(ptr %dst_b, ptr %body, i64 %blen)
+  br label %send_contig
+send_contig:
+  %wc = call i64 @up_net_send_raw_all(i32 %fd, ptr @up_g_net_tx_buf, i64 %total)
+  store i64 %wc, ptr @up_g_net_last_rc
+  ret i64 %wc
 init_iov:
   %iov = alloca [2 x %UpIovec], align 8
   %p0 = getelementptr [2 x %UpIovec], ptr %iov, i64 0, i64 0, i32 0
