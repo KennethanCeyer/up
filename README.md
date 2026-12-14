@@ -60,7 +60,7 @@ Expand any section below for verified examples and implementation details.
 
 ```up
 # Receiver extension methods and single-expression bodies
-func int.clamp(lo: int, hi: int) -> int => if this < lo { lo } else if this > hi { hi } else { this }
+func int.clamp(lo: int, hi: int) -> int => if it < lo { lo } else if it > hi { hi } else { it }
 
 # Declarative upquery compiled to native loops
 highScores = upquery items where item.score >= 80 orderby item.score desc select item.name
