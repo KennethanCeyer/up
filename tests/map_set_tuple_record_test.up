@@ -1,0 +1,464 @@
+# Comprehensive tests for dynamic map keys, Set literals, hashable tuple keys, and structural records
+
+import os
+import file
+import process
+
+type Point2D = {x: int, y: int}
+type UserRec = {active: bool, id: int, name: str}
+
+func sumPoint(p: Point2D) -> int {
+    return p.x + p.y
+}
+
+func makePoint(x: int, y: int) -> Point2D {
+    return {x: x, y: y}
+}
+
+func formatRec(r: {a: int, b: str}) -> str {
+    return r.b + ":" + str(r.a)
+}
+
+func makePair(k: str, n: int) -> (str, int) {
+    return (k, n)
+}
+
+func buildTupleMap(n: int) -> Map<(str, int), str> {
+    out = Map<(str, int), str>()
+    for i in range(n) {
+        out[("k_" + str(i), i)] = "v_" + str(i)
+    }
+    return out
+}
+
+func buildTupleSet(n: int) -> Set<(int, str)> {
+    out = Set<(int, str)>()
+    for i in range(n) {
+        out.add((i, "s_" + str(i)))
+    }
+    return out
+}
+
+func buildComplexRec(n: int) -> {ok: bool, pos: (int, int), score: float, tag: str} {
+    return {pos: (n, n + 1), score: 9.5, ok: true, tag: "t_" + str(n)} as record
+}
+
+func assertRecReject(upBin: str, idx: int, code: str, wantErr: str) {
+    p = "/tmp/up_mstr_ct_" + str(idx) + ".up"
+    outF = "/tmp/up_mstr_ct_" + str(idx) + ".out"
+    file.writeAll(p, code)
+    rc = process.exec(upBin + " check " + p + " >" + outF + " 2>&1")
+    assertTrue(rc != 0)
+    diag = file.readAll(outF)
+    assertTrue(diag.contains(wantErr))
+}
+
+test "map literals: bare keys, quoted keys, and dynamic computed keys" {
+    # Bare identifier keys infer Map<str, int> (with trailing comma)
+    m1 = {a: 1, b: 2, c: 3,}
+    assertEq(len(m1), 3)
+    assertEq(m1["a"], 1)
+    assertEq(m1["b"], 2)
+    assertEq(m1["c"], 3)
+
+    # Dynamic computed key: b = "a"; a = {[b]: 1}
+    b = "a"
+    a = {[b]: 1}
+    assertEq(len(a), 1)
+    assertEq(a["a"], 1)
+    assertTrue(a.has("a"))
+    assertFalse(a.has("b"))
+
+    # Mixed bare, quoted, and computed expression keys
+    prefix = "dyn"
+    idx = 3
+    mix = {a: 1, "b-key": 2, [prefix + "_" + str(idx)]: 3}
+    assertEq(len(mix), 3)
+    assertEq(mix["a"], 1)
+    assertEq(mix["b-key"], 2)
+    assertEq(mix["dyn_3"], 3)
+
+    # Computed int and tuple keys
+    ik = 40 + 2
+    mi = {[ik]: "answer", 7: "lucky"}
+    assertEq(mi[42], "answer")
+    assertEq(mi[7], "lucky")
+
+    tk = (10, 20)
+    mt = {[tk]: 99, (30, 40): 123}
+    assertEq(mt[(10, 20)], 99)
+    assertEq(mt[(30, 40)], 123)
+
+    # Empty map with target annotation
+    emptyM: Map<(int, int), str> = {}
+    emptyM[(1, 2)] = "hello"
+    assertEq(emptyM[(1, 2)], "hello")
+}
+
+test "tuples: literals, positional access, destructuring, equality, and hashing" {
+    t1 = (10, "hi")
+    t2 = (10, "h" + "i")
+    t3 = (10, "bye")
+    assertEq(t1.0, 10)
+    assertEq(t1.1, "hi")
+    assertTrue(t1 == t2)
+    assertFalse(t1 != t2)
+    assertTrue(t1 != t3)
+    assertEq(hash(t1), hash(t2))
+
+    # Destructuring assignment
+    n, s = makePair("key", 77)
+    assertEq(n, "key")
+    assertEq(s, 77)
+
+    # Nested tuples & chained positional access
+    nt1 = ((1, 2), "ok")
+    nt2 = ((1, 2), "o" + "k")
+    nt3 = ((1, 3), "ok")
+    assertTrue(nt1 == nt2)
+    assertTrue(nt1 != nt3)
+    assertEq(nt1.0.0, 1)
+    assertEq(nt1.0.1, 2)
+    assertEq(nt1.1, "ok")
+}
+
+test "map with hashable tuple keys: int, str, nested, float, bool, clone, escape" {
+    # Map<(int, int), int> literal
+    grid = {(1, 2): 10, (3, 4): 20, (5, 6): 30}
+    assertEq(len(grid), 3)
+    assertEq(grid[(1, 2)], 10)
+    assertEq(grid[(3, 4)], 20)
+    assertTrue(grid.has((5, 6)))
+    assertFalse(grid.has((2, 1)))
+
+    # set / get / take / overwrite / delete
+    grid.set((7, 8), 40)
+    assertEq(grid.get((7, 8)), 40)
+    grid[(1, 2)] = 99
+    assertEq(grid[(1, 2)], 99)
+    taken = grid.take((7, 8))
+    assertEq(taken, 40)
+    assertFalse(grid.has((7, 8)))
+    assertTrue(grid.delete((3, 4)))
+    assertFalse(grid.has((3, 4)))
+    assertEq(len(grid), 2)
+    assertEq(grid.getOr((3, 4), -1), -1)
+
+    # Iteration and keys() over Map<(int, int), int>
+    sumK = 0
+    sumV = 0
+    for k, v in grid {
+        sumK += k.0 + k.1
+        sumV += v
+    }
+    assertEq(sumK, 1 + 2 + 5 + 6)
+    assertEq(sumV, 99 + 30)
+    ks = grid.keys()
+    assertEq(len(ks), 2)
+
+    # Escaping Map<(str, int), str> returned from helper + clone independence
+    sm = buildTupleMap(25)
+    assertEq(len(sm), 25)
+    assertEq(sm[("k_0", 0)], "v_0")
+    assertEq(sm[("k_24", 24)], "v_24")
+    smCopy = sm.clone()
+    sm.clear()
+    assertEq(len(sm), 0)
+    assertEq(len(smCopy), 25)
+    assertEq(smCopy[("k_12", 12)], "v_12")
+
+    # Nested tuple keys: ((int, int), str)
+    nm = {((1, 2), "a"): 42, ((3, 4), "b"): 77}
+    assertEq(nm[((1, 2), "a")], 42)
+    assertEq(nm[((3, 4), "b")], 77)
+    assertFalse(nm.has(((1, 2), "b")))
+
+    # Float + bool tuple keys (-0.0 == +0.0)
+    fb = {(0.0, true): 1, (1.5, false): 2}
+    assertEq(fb[(-0.0, true)], 1)
+    assertEq(fb[(1.5, false)], 2)
+    assertFalse(fb.has((0.0, false)))
+}
+
+test "set literals and Set<T> operations with scalars, strings, and tuples" {
+    # Single-element set literal & trailing comma
+    single = {42}
+    assertEq(len(single), 1)
+    assertTrue(single.has(42))
+
+    # Integer set literal with duplicates
+    si = {1, 2, 2, 3, 1,}
+    assertEq(len(si), 3)
+    assertTrue(si.has(1))
+    assertTrue(si.has(2))
+    assertTrue(si.has(3))
+    assertFalse(si.has(4))
+    si.add(4)
+    assertEq(len(si), 4)
+    assertTrue(si.delete(2))
+    assertFalse(si.has(2))
+    assertEq(len(si), 3)
+
+    # String set literal
+    ss = {"alpha", "beta", "alpha"}
+    assertEq(len(ss), 2)
+    assertTrue(ss.has("alp" + "ha"))
+    ss.add("gamma")
+    assertEq(len(ss), 3)
+
+    # Tuple set literal {(1, 2), (3, 4)}
+    st = {(1, 2), (1, 2), (3, 4)}
+    assertEq(len(st), 2)
+    assertTrue(st.has((1, 2)))
+    assertTrue(st.has((3, 4)))
+    assertFalse(st.has((2, 1)))
+    st.add((5, 6))
+    assertEq(len(st), 3)
+
+    # Set algebra: union, intersect, diff, clone, equality, freeze
+    s1 = {(1, "a"), (2, "b")}
+    s2 = {(2, "b"), (3, "c")}
+    su = s1.union(s2)
+    assertEq(len(su), 3)
+    assertTrue(su.has((1, "a")))
+    assertTrue(su.has((2, "b")))
+    assertTrue(su.has((3, "c")))
+
+    si2 = s1.intersect(s2)
+    assertEq(len(si2), 1)
+    assertTrue(si2.has((2, "b")))
+
+    sd = s1.diff(s2)
+    assertEq(len(sd), 1)
+    assertTrue(sd.has((1, "a")))
+
+    assertTrue(si2 == {(2, "b")})
+    assertTrue(si2 != s1)
+
+    # Escaping Set<(int, str)> + clone + clear isolation
+    esc = buildTupleSet(20)
+    escCopy = esc.clone()
+    esc.clear()
+    assertEq(len(esc), 0)
+    assertEq(len(escCopy), 20)
+    assertTrue(escCopy.has((19, "s_19")))
+
+    # Iteration over Set<(int, int)> & toList
+    acc = 0
+    for pt in st {
+        acc += pt.0 * 10 + pt.1
+    }
+    assertEq(acc, 12 + 34 + 56)
+    stList = st.toList()
+    assertEq(len(stList), 3)
+
+    # Empty constructor Set<T>() + freeze
+    es = Set<(int, str)>()
+    assertTrue(es.isEmpty())
+    es.add((9, "nine"))
+    assertFalse(es.isEmpty())
+    assertEq(es.len(), 1)
+    fs = freeze(es)
+    assertTrue(isFrozen(fs))
+}
+
+test "structural records: as record, explicit type, Map<{...}>, Record<{...}>, type alias, optional" {
+    # 1. `as record` inferred fixed-field structural record
+    v = {a: 1, b: 2} as record
+    assertEq(v.a, 1)
+    assertEq(v.b, 2)
+    v.a = 42
+    assertEq(v.a, 42)
+
+    # 2. Heterogeneous fields via `as record` + alias match
+    u: UserRec = {id: 7, name: "alice", active: true} as record
+    assertEq(u.id, 7)
+    assertEq(u.name, "alice")
+    assertTrue(u.active)
+    u.name = "bob"
+    assertEq(u.name, "bob")
+
+    # 3. Explicit structural record type annotation & order-independent compatibility
+    r1: {a: int, b: str} = {a: 10, b: "ok"}
+    r2: {b: str, a: int,} = {b: "yes", a: 20}
+    assertEq(formatRec(r1), "ok:10")
+    assertEq(formatRec(r2), "yes:20")
+    assertEq(formatRec({b: "inline", a: 3}), "inline:3")
+    assertEq(formatRec({a: 9, b: "asrec"} as record), "asrec:9")
+
+    # 4. `Map<{...}>` and `Record<{...}>` structural record sugar
+    vm: Map<{a: int, b: int}> = {a: 11, b: 22}
+    vr: Record<{a: int, b: int}> = {a: 33, b: 44}
+    assertEq(vm.a + vm.b, 33)
+    assertEq(vr.a + vr.b, 77)
+
+    # 5. Type alias `type Point2D = {x: int, y: int}` + optional chaining
+    p1: Point2D = {x: 5, y: 8}
+    assertEq(sumPoint(p1), 13)
+    p2 = makePoint(10, 15)
+    assertEq(p2.x, 10)
+    assertEq(p2.y, 15)
+    pOpt: Point2D? = p2
+    assertEq(pOpt?.x ?? -1, 10)
+    pNil: Point2D? = nil
+    assertEq(pNil?.x ?? -1, -1)
+
+    # 6. Escaping record with tuple, float, bool, dynamic str fields
+    cr = buildComplexRec(5)
+    assertTrue(cr.ok)
+    assertEq(cr.pos.0, 5)
+    assertEq(cr.pos.1, 6)
+    assertEq(cr.tag, "t_5")
+
+    # 7. Nested structural records & records inside containers
+    cfg: {host: str, db: {port: int, name: str}} = {
+        host: "localhost",
+        db: {port: 5432, name: "app"}
+    }
+    assertEq(cfg.host, "localhost")
+    assertEq(cfg.db.port, 5432)
+    assertEq(cfg.db.name, "app")
+
+    pts: list<Point2D> = [{x: 1, y: 2}, {x: 3, y: 4}]
+    assertEq(len(pts), 2)
+    assertEq(pts[0].x + pts[1].y, 5)
+}
+
+test "memory safety: zero leaks under tuple-key map/set and structural record churn" {
+    # Warm up allocator
+    {
+        warm = {(1, "w"): 1}
+        assertEq(warm[(1, "w")], 1)
+    }
+    baseLive = memLive()
+    baseStr = memStrLive()
+
+    # Heavy churn: 300 tuple keys with dynamic strings, rehashes, overwrites, deletes, sets, records
+    {
+        m = Map<(int, str), str>()
+        s = Set<(str, int)>()
+        for i in range(300) {
+            k = (i, "key_" + str(i))
+            m[k] = "val_" + str(i)
+            s.add(("el_" + str(i), i))
+            rec = {idx: i, label: "rec_" + str(i), nums: [i, i + 1]} as record
+            assertEq(rec.idx, i)
+        }
+        assertEq(len(m), 300)
+        assertEq(len(s), 300)
+        for i in range(150) {
+            assertTrue(m.delete((i, "key_" + str(i))))
+            assertTrue(s.delete(("el_" + str(i), i)))
+        }
+        assertEq(len(m), 150)
+        assertEq(len(s), 150)
+        assertEq(m[(299, "key_299")], "val_299")
+        assertTrue(s.has(("el_299", 299)))
+        m.clear()
+        s.clear()
+        assertEq(len(m), 0)
+        assertEq(len(s), 0)
+    }
+
+    assertEq(memLive(), baseLive)
+    assertEq(memStrLive(), baseStr)
+}
+
+test "compile-time safety: reject invalid record fields, dynamic record keys, and unhashable keys" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" {
+        if file.exists("/tmp/up_stage3") { upBin = "/tmp/up_stage3" }
+        else if file.exists("/tmp/up_stage1") { upBin = "/tmp/up_stage1" }
+        else { upBin = "up" }
+    }
+
+    # 1. Unknown field on structural record
+    assertRecReject(upBin, 1, """
+func main() {
+    v = {a: 1, b: 2} as record
+    print(v.z)
+}
+""", "E_UNDEFINED_FIELD")
+
+    # 2. Missing required field on typed structural record
+    assertRecReject(upBin, 2, """
+func main() {
+    v: {a: int, b: int} = {a: 1}
+    print(v.a)
+}
+""", "E_RECORD_MISSING_FIELD")
+
+    # 3. Extra unknown field on typed structural record
+    assertRecReject(upBin, 3, """
+func main() {
+    v: {a: int, b: int} = {a: 1, b: 2, c: 3}
+    print(v.a)
+}
+""", "E_RECORD_EXTRA_FIELD")
+
+    # 4. Computed dynamic key inside fixed-field record
+    assertRecReject(upBin, 4, """
+func main() {
+    b = "a"
+    v = {[b]: 1} as record
+    print(v.a)
+}
+""", "E_RECORD_DYNAMIC_KEY")
+
+    # 5. Duplicate field in record literal
+    assertRecReject(upBin, 5, """
+func main() {
+    v = {a: 1, a: 2} as record
+    print(v.a)
+}
+""", "E_RECORD_DUP_FIELD")
+
+    # 6. Unhashable tuple key in Map constructor
+    assertRecReject(upBin, 6, """
+func main() {
+    m = Map<(int, list<int>), int>()
+    print(len(m))
+}
+""", "E_UNHASHABLE_KEY")
+
+    # 7. Unhashable element in Set literal
+    assertRecReject(upBin, 7, """
+func main() {
+    s = {[1, 2], [3, 4]}
+    print(len(s))
+}
+""", "E_UNHASHABLE_KEY")
+
+    # 8. Unhashable tuple key in Map literal
+    assertRecReject(upBin, 8, """
+func main() {
+    m = {(1, [2]): 3}
+    print(len(m))
+}
+""", "E_UNHASHABLE_KEY")
+
+    # 9. Structural record field type mismatch
+    assertRecReject(upBin, 9, """
+func main() {
+    v: {a: int, b: str} = {a: 1, b: 2}
+    print(v.a)
+}
+""", "E_TYPE_MISMATCH")
+
+    # 10. Structural record mismatch across function call
+    assertRecReject(upBin, 10, """
+func acceptRec(x: {a: int, b: str}) -> int { return x.a }
+func main() {
+    v = {a: 1, c: "hi"} as record
+    print(acceptRec(v))
+}
+""", "E_INVALID_ARG_TYPE")
+
+    # 11. Frozen Set mutation rejected
+    assertRecReject(upBin, 11, """
+func main() {
+    s = freeze({1, 2, 3})
+    s.add(4)
+}
+""", "E_FROZEN_MUT")
+}

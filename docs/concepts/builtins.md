@@ -68,11 +68,20 @@ All integer bit methods lower directly to [LLVM intrinsics](https://llvm.org/doc
 > [!NOTE]
 > `clear()`, `remove()`, and `swapRemove()` immediately reclaim owned heap elements and dynamic strings before scope exit, preserving `up`'s zero-residual memory guarantee in long-running loops.
 
-## 7. Map (`Map<K, V>`) Methods
+## 7. Map (`Map<K, V>`) and Set (`Set<T>`) Methods
 
+`Map<K, V>` and `Set<T>` accept any hashable key or element type: primitives, `str`, enums, and hashable tuples such as `(int, int)` or `(str, int)`.
+
+**`Map<K, V>`:**
 - **Inspection:** `len()`, `cap()`, `isEmpty()`, `has(k)`, `get(k)`, `getOr(k, default)`
 - **Mutation:** `set(k, v)`, `delete(k) -> bool`, `take(k) -> V?` (for handle/`str` values; primitive scalar maps return `V`, yielding `0` when absent), `clear()` (also callable via `clear(m)`, `cap(m)`, `mapCap(m)`)
 - **Extraction & Copying:** `keys() -> list<K>`, `values() -> list<V>`, `clone() -> Map<K, V>`
+
+**`Set<T>`:**
+- **Inspection:** `len()`, `cap()`, `isEmpty()`, `has(x)` / `contains(x)`
+- **Mutation:** `add(x)` / `insert(x)`, `delete(x)` / `remove(x) -> bool`, `clear()`
+- **Algebra & Conversion:** `union(other)`, `intersect(other)`, `diff(other)` / `difference(other)`, `clone()`, `toList() -> list<T>`
+- **Iteration & Equality:** `for x in s`, `s1 == s2`, `s1 != s2`, `hash(s)`, `freeze(s)`, `isFrozen(s)`
 
 ## 8. Optional (`T?`) and `Error` Helpers
 

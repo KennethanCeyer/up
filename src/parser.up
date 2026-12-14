@@ -22,6 +22,8 @@ class Parser {
     emptyKids: list<int>
     emptyS: list<str>
     emptyT: list<str>
+    inWithHeader: bool
+    typeAliases: Map<str, str>
 
     func init(toks: list<Tok>) {
         this.toks = toks
@@ -41,6 +43,8 @@ class Parser {
         this.emptyKids = list<int>()
         this.emptyS = list<str>()
         this.emptyT = list<str>()
+        this.inWithHeader = false
+        this.typeAliases = Map<str, str>()
     }
 
     func cur() -> Tok {
@@ -144,8 +148,76 @@ class Parser {
         this.addErr("E_PARSE", "expected '>', got '" + t.val + "'", "", t)
     }
 
+    func strGt(a: str, b: str) -> bool {
+        la = len(a)
+        lb = len(b)
+        lim = la
+        if lb < lim { lim = lb }
+        for i in range(lim) {
+            ba = a.byteAt(i)
+            bb = b.byteAt(i)
+            if ba != bb { return ba > bb }
+        }
+        return la > lb
+    }
+
+    func canonicalRecordType(names: list<str>, types: list<str>) -> str {
+        # Insertion-sort by field name ascending for canonical structural identity
+        sn = list<str>()
+        st = list<str>()
+        for i in range(len(names)) {
+            sn.push(names[i])
+            st.push(types[i])
+        }
+        i = 1
+        while i < len(sn) {
+            kn = sn[i]
+            kt = st[i]
+            j = i - 1
+            while j >= 0 && this.strGt(sn[j], kn) {
+                sn[j + 1] = sn[j]
+                st[j + 1] = st[j]
+                j -= 1
+            }
+            sn[j + 1] = kn
+            st[j + 1] = kt
+            i += 1
+        }
+        res = "{"
+        for k in range(len(sn)) {
+            if k > 0 { res += "," }
+            res = res + sn[k] + ":" + st[k]
+        }
+        return res + "}"
+    }
+
     func parseTypeStr() -> str {
         t = this.cur()
+        # Structural record type `{a: int, b: str}`
+        if t.kind == TokKind.LBrace {
+            this.adv()
+            fnames = list<str>()
+            ftypes = list<str>()
+            while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+                fnTok = this.cur()
+                fname = ""
+                if fnTok.kind == TokKind.Ident || fnTok.kind == TokKind.Str {
+                    fname = this.adv().val
+                } else {
+                    this.addErr("E_PARSE", "expected field name in record type", "use `{field: Type, ...}` syntax", fnTok)
+                    break
+                }
+                this.expect(TokKind.Colon)
+                ftype = this.parseTypeStr()
+                fnames.push(fname)
+                ftypes.push(ftype)
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            this.expect(TokKind.RBrace)
+            res = this.canonicalRecordType(fnames, ftypes)
+            if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+            return res
+        }
         # Function type `func(A, B) -> R`
         if t.kind == TokKind.KwFunc && this.peek(1).kind == TokKind.LParen {
             this.adv()
@@ -229,9 +301,18 @@ class Parser {
                 return res
             }
             this.expectGt()
+            # Structural record sugar: `Record<{a: int, b: str}>` or `Map<{a: int, b: str}>`
+            if (name == "Record" || name == "Map") && a1.startsWith("{") {
+                res = a1
+                if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+                return res
+            }
             res = name + "<" + a1 + ">"
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
+        }
+        if this.typeAliases.has(name) {
+            name = this.typeAliases[name]
         }
         if this.cur().kind == TokKind.Question {
             this.adv()
@@ -454,15 +535,20 @@ class Parser {
                 continue
             }
             if t.kind == TokKind.KwType {
-                # `type Alias = ...` — consume cleanly
+                # `type Alias = TargetType` (register alias for non-union definitions)
                 this.adv()
-                this.adv()
+                aliasName = this.adv().val
                 if this.cur().kind == TokKind.Assign {
                     this.adv()
-                    this.parseTypeStr()
+                    firstTy = this.parseTypeStr()
+                    isUnion = false
                     while this.cur().kind == TokKind.Pipe {
+                        isUnion = true
                         this.adv()
                         this.parseTypeStr()
+                    }
+                    if !isUnion && aliasName != "" {
+                        this.typeAliases[aliasName] = firstTy
                     }
                 }
                 continue
@@ -893,7 +979,10 @@ class Parser {
         # `with expr as name { ... }`
         if t.kind == TokKind.KwWith {
             this.adv()
+            prevWith = this.inWithHeader
+            this.inWithHeader = true
             re = this.parseExpr()
+            this.inWithHeader = prevWith
             vname = ""
             if this.cur().kind == TokKind.KwAs {
                 this.adv()
@@ -1256,6 +1345,24 @@ class Parser {
             }
             if t.kind == TokKind.Dot {
                 this.adv()
+                # Tuple positional access `t.0`, `t.1`, or chained `t.0.1` (lexed as Float `0.1`)
+                if this.cur().kind == TokKind.Int {
+                    itok = this.adv()
+                    fid = this.addNode(NodeKind.Field, "_" + itok.val, "", 0, expr, -1, -1, itok.line, itok.file)
+                    expr = this.setSpan(fid, itok)
+                    continue
+                }
+                if this.cur().kind == TokKind.Float {
+                    ftok = this.adv()
+                    parts = ftok.val.split(".")
+                    for pi in range(len(parts)) {
+                        if parts[pi] != "" {
+                            fid = this.addNode(NodeKind.Field, "_" + parts[pi], "", 0, expr, -1, -1, ftok.line, ftok.file)
+                            expr = this.setSpan(fid, ftok)
+                        }
+                    }
+                    continue
+                }
                 mtok = this.expect(TokKind.Ident)
                 mname = mtok.val
                 targ = ""
@@ -1321,6 +1428,17 @@ class Parser {
                 idx = this.parseExpr()
                 this.expect(TokKind.RBracket)
                 expr = this.addNode(NodeKind.Index, "", "", 0, expr, idx, -1, t.line, t.file)
+                continue
+            }
+            if t.kind == TokKind.KwAs && !this.inWithHeader {
+                this.adv()
+                if this.cur().kind == TokKind.Ident && this.cur().val == "record" {
+                    this.adv()
+                    expr = this.addNode(NodeKind.CastExpr, "record", "", 0, expr, -1, -1, t.line, t.file)
+                } else {
+                    targetTy = this.parseTypeStr()
+                    expr = this.addNode(NodeKind.CastExpr, targetTy, "", 0, expr, -1, -1, t.line, t.file)
+                }
                 continue
             }
             break
@@ -1504,17 +1622,98 @@ class Parser {
             this.expect(TokKind.RBracket)
             return lid
         }
-        # Map literal `{k: v, ...}`
+        # Map literal `{a: 1, [dyn]: 2, (1, 2): 3}` or Set literal `{1, 2, 3}`
         if t.kind == TokKind.LBrace {
             this.adv()
+            if this.cur().kind == TokKind.RBrace {
+                this.adv()
+                return this.addNode(NodeKind.MapLit, "", "", 0, -1, -1, -1, t.line, t.file)
+            }
+            # Inspect first item to distinguish MapLit (`k: v`) from SetLit (`e1, e2, ...`)
+            firstIsMap = false
+            firstKey = -1
+            firstTag = "lit"
+            if this.cur().kind == TokKind.Ident && this.peek(1).kind == TokKind.Colon {
+                kt = this.adv()
+                firstKey = this.addNode(NodeKind.StrLit, kt.val, "", 1, -1, -1, -1, kt.line, kt.file)
+                firstIsMap = true
+                firstTag = "bare"
+            } else if this.cur().kind == TokKind.LBracket {
+                savePosM = this.pos
+                saveErrM = len(this.errs)
+                saveDiagM = len(this.diags)
+                this.adv()
+                candK = this.parseExpr()
+                if this.cur().kind == TokKind.RBracket && this.peek(1).kind == TokKind.Colon {
+                    this.adv()
+                    firstKey = candK
+                    firstIsMap = true
+                    firstTag = "dyn"
+                } else {
+                    this.pos = savePosM
+                    while len(this.errs) > saveErrM { this.errs.pop() }
+                    while len(this.diags) > saveDiagM { this.diags.pop() }
+                }
+            }
+            if !firstIsMap {
+                firstKey = this.parseExpr()
+                if this.cur().kind == TokKind.Colon {
+                    firstIsMap = true
+                    firstTag = "lit"
+                }
+            }
+            if !firstIsMap {
+                # Set literal `{e1, e2, ...}`
+                sid = this.addNode(NodeKind.SetLit, "", "", 0, -1, -1, -1, t.line, t.file)
+                this.pushKid(sid, firstKey)
+                while this.cur().kind == TokKind.Comma {
+                    this.adv()
+                    if this.cur().kind == TokKind.RBrace { break }
+                    this.pushKid(sid, this.parseExpr())
+                }
+                this.expect(TokKind.RBrace)
+                return sid
+            }
+            # Map literal
             mid = this.addNode(NodeKind.MapLit, "", "", 0, -1, -1, -1, t.line, t.file)
-            while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
-                k = this.parseExpr()
+            this.expect(TokKind.Colon)
+            firstVal = this.parseExpr()
+            this.pushKid(mid, firstKey)
+            this.pushKid(mid, firstVal)
+            this.pushS(mid, firstTag)
+            while this.cur().kind == TokKind.Comma {
+                this.adv()
+                if this.cur().kind == TokKind.RBrace { break }
+                entryKey = -1
+                entryTag = "lit"
+                if this.cur().kind == TokKind.Ident && this.peek(1).kind == TokKind.Colon {
+                    ekt = this.adv()
+                    entryKey = this.addNode(NodeKind.StrLit, ekt.val, "", 1, -1, -1, -1, ekt.line, ekt.file)
+                    entryTag = "bare"
+                } else if this.cur().kind == TokKind.LBracket {
+                    savePosE = this.pos
+                    saveErrE = len(this.errs)
+                    saveDiagE = len(this.diags)
+                    this.adv()
+                    candEK = this.parseExpr()
+                    if this.cur().kind == TokKind.RBracket && this.peek(1).kind == TokKind.Colon {
+                        this.adv()
+                        entryKey = candEK
+                        entryTag = "dyn"
+                    } else {
+                        this.pos = savePosE
+                        while len(this.errs) > saveErrE { this.errs.pop() }
+                        while len(this.diags) > saveDiagE { this.diags.pop() }
+                        entryKey = this.parseExpr()
+                    }
+                } else {
+                    entryKey = this.parseExpr()
+                }
                 this.expect(TokKind.Colon)
-                v = this.parseExpr()
-                this.pushKid(mid, k)
-                this.pushKid(mid, v)
-                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                entryVal = this.parseExpr()
+                this.pushKid(mid, entryKey)
+                this.pushKid(mid, entryVal)
+                this.pushS(mid, entryTag)
             }
             this.expect(TokKind.RBrace)
             return mid

@@ -31,6 +31,57 @@ window = cut.readN(1, 2)            # zero-copy Span<int> view: [20, 30]
 grown = cut.to<list<int>>()
 ```
 
+## Maps, Sets, Tuples, and Structural Records
+
+### Map Literals and Computed Keys
+
+Map literals infer `Map<K, V>` directly from their entries:
+
+- Bare identifiers before `:` are treated as string literal keys (`{a: 1, b: 2}` infers `Map<str, int>`).
+- Quoted strings and scalar expressions work as keys (`{"hello-world": 1}`, `{1: "one"}`).
+- Bracketed expressions `[expr]: val` evaluate dynamic computed keys at runtime (`b = "a"; m = {[b]: 1}`).
+- All keys in a map must share one hashable type: primitives (`int`, `float`, `bool`, `byte`), `str`, enums, or tuples of hashable types. Unhashable keys such as `list<int>` or `(int, list<int>)` are rejected at compile time with `E_UNHASHABLE_KEY`.
+
+```up
+b = "a"
+m = {[b]: 1, c: 2}                  # Map<str, int>
+grid = {(1, 2): 10, (3, 4): 20}     # Map<(int, int), int>
+```
+
+### Set Literals and `Set<T>`
+
+Braced value lists `{e1, e2, ...}` infer `Set<T>` when entries have no `:`. Empty sets use the typed constructor `Set<T>()`:
+
+```up
+nums = {1, 2, 2, 3}                 # Set<int> (len == 3)
+coords = {(1, 2), (3, 4)}           # Set<(int, int)>
+both = coords.union({(5, 6)})
+```
+
+### Tuples
+
+Tuple literals `(a, b)` compile to canonical scope-managed struct handles with positional access (`t.0`, `t.1`), destructuring (`x, y = t`), structural equality (`==`, `!=`), and structural hashing (`hash(t)`). Any tuple composed recursively of hashable types can be used directly as a `Map` key or `Set` element.
+
+### Fixed-Field Structural Records
+
+When you need a fixed set of named fields checked at compile time with heterogeneous types and flat struct layout, use a structural record:
+
+- **Inferred from a literal:** `v = {a: 1, b: "ok"} as record` infers `{a: int, b: str}`. Computed keys `[expr]` are rejected with `E_RECORD_DYNAMIC_KEY`.
+- **Explicit annotation:** `v: {a: int, b: str} = {a: 1, b: "ok"}` (also accepted as `Record<{a: int, b: str}>` or `Map<{a: int, b: str}>`).
+- **Named alias:** `type Point = {x: int, y: int}` can be used in variable annotations, parameters, and return types.
+
+Structural record identity is field-order independent (`{a: int, b: str}` and `{b: str, a: int}` are identical types). Accessing an unknown field fails at compile time with `E_UNDEFINED_FIELD`, and missing or extra fields fail with `E_RECORD_MISSING_FIELD` or `E_RECORD_EXTRA_FIELD`.
+
+```up
+type Point = {x: int, y: int}
+
+func sumPoint(p: Point) -> int => p.x + p.y
+
+v = {a: 1, b: "hi"} as record
+typed: Map<{a: int, b: int}> = {a: 10, b: 20}
+p: Point = {x: 3, y: 4}
+```
+
 ## First-Class `enum` and `Weak<T>`
 
 `enum` is a statement usable both at module level and inside local blocks. Values default to auto-incrementing integers (`0, 1, 2, ...`) and can assign explicit integer or `str` values:

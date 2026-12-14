@@ -404,7 +404,7 @@ class Codegen {
     }
 
     func clsIsInline16(clsName: str) -> bool {
-        base = this.stripOpt(clsName)
+        base = this.tc.resolveCls(this.stripOpt(clsName))
         if !this.tc.clsFtypes.has(base) { return false }
         ft = this.tc.clsFtypes[base]
         sz = 0
@@ -417,10 +417,10 @@ class Codegen {
     }
 
     func derefFn(clsName: str) -> str {
-        base = this.stripOpt(clsName)
+        base = this.tc.resolveCls(this.stripOpt(clsName))
         if this.tc.cStructs.has(base) { return "@up_deref" }
-        if this.clsHasSub.has(clsName) { return "@up_deref" }
-        if this.clsIsInline16(clsName) { return "@up_deref_inline" }
+        if this.clsHasSub.has(base) { return "@up_deref" }
+        if this.clsIsInline16(base) { return "@up_deref_inline" }
         return "@up_deref_heap"
     }
 
@@ -874,26 +874,34 @@ class Codegen {
     }
 
     func mapValTy(ct: str) -> str {
-        ct = this.tc.stripFrozen(this.stripOpt(ct))
-        if !ct.startsWith("Map<") { return "int" }
-        i = 4
-        while i < len(ct) {
-            if ct[i] == "," {
-                return ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr()
-            }
-            i += 1
-        }
-        return "int"
+        return this.tc.mapValType(ct)
     }
 
     func mapKeyIsStr(ct: str) -> int {
-        ct = this.tc.stripFrozen(this.stripOpt(ct))
-        if ct.startsWith("Map<str,") { return 1 }
+        kt = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(this.tc.mapKeyType(ct))))
+        if kt == "str" { return 1 }
+        if this.tc.isTupleType(kt) { return 2 }
         return 0
     }
 
+    func emitGmapNew(keyTy: str, valKind: int) -> str {
+        kb = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(keyTy)))
+        r = this.nextTmp()
+        if kb == "str" {
+            this.emit(r + " = call i64 @up_gmap_new(i8 1, i8 " + str(valKind) + ")")
+            return r
+        }
+        if this.tc.isTupleType(kb) {
+            tcls = this.tc.resolveCls(kb)
+            this.emit(r + " = call i64 @up_gmap_new_custom(i8 2, i8 " + str(valKind) + ", ptr @up_hash_" + tcls + ", ptr @up_eq_" + tcls + ")")
+            return r
+        }
+        this.emit(r + " = call i64 @up_gmap_new(i8 0, i8 " + str(valKind) + ")")
+        return r
+    }
+
     func fieldIdx(clsName: str, fname: str) -> int {
-        base = this.stripOpt(clsName)
+        base = this.tc.resolveCls(this.stripOpt(clsName))
         if !this.tc.clsFields.has(base) { return 0 }
         fl = this.tc.clsFields[base]
         for i in range(len(fl)) {
@@ -903,7 +911,7 @@ class Codegen {
     }
 
     func fieldTy(clsName: str, fname: str) -> str {
-        base = this.stripOpt(clsName)
+        base = this.tc.resolveCls(this.stripOpt(clsName))
         if !this.tc.clsFields.has(base) { return "int" }
         fl = this.tc.clsFields[base]
         ft = this.tc.clsFtypes[base]
@@ -1104,6 +1112,9 @@ fin:
                 this.emitFunc(cn.kids[m])
             }
             this.emitClassCtor(cn)
+            if this.tc.clsToTupleType.has(cn.s1) && this.tc.isHashableType(this.tc.clsToTupleType[cn.s1]) {
+                this.emitTupleHashEq(cn)
+            }
         }
         # Emit top-level functions & tests
         for i in range(len(this.p.funcs)) {
@@ -1221,6 +1232,10 @@ fin:
             if isCS {
                 userDecls["@up_ctor0_" + cname] = "declare dso_local i64 @up_ctor0_" + cname + "()"
             }
+            if this.tc.clsToTupleType.has(cname) && this.tc.isHashableType(this.tc.clsToTupleType[cname]) {
+                userDecls["@up_hash_" + cname] = "declare dso_local i64 @up_hash_" + cname + "(i64)"
+                userDecls["@up_eq_" + cname] = "declare dso_local i1 @up_eq_" + cname + "(i64, i64)"
+            }
             for m in range(len(cn.kids)) {
                 mf = this.p.nodes[cn.kids[m]]
                 userDecls["@u_" + mf.s1] = this.funcDeclProto(cn.kids[m])
@@ -1334,6 +1349,11 @@ fin:
                         if this.classHasManaged(cn) { defs.push("@up_visit_" + cn.s1) }
                         defs.push("@up_ctor_" + cn.s1)
                         if this.tc.cStructs.has(cn.s1) { defs.push("@up_ctor0_" + cn.s1) }
+                        if this.tc.clsToTupleType.has(cn.s1) && this.tc.isHashableType(this.tc.clsToTupleType[cn.s1]) {
+                            this.emitTupleHashEq(cn)
+                            defs.push("@up_hash_" + cn.s1)
+                            defs.push("@up_eq_" + cn.s1)
+                        }
                     } else {
                         fn = this.p.nodes[nid]
                         this.emitFunc(nid)
@@ -1465,6 +1485,86 @@ fin:
             }
         }
         this.funcs.append("  ret void\n}\n\n")
+    }
+
+    func emitTupleHashEq(cn: Node) {
+        cname = cn.s1
+        tid = this.tc.clsIds[cname]
+        lnk = "internal"
+        if this.splitMode { lnk = "dso_local" }
+        df = this.derefFn(cname)
+        # 1. Structural hash: @up_hash_<cname>(i64 %h) -> i64
+        this.funcs.append("define " + lnk + " i64 @up_hash_" + cname + "(i64 %h) {\nentry:\n")
+        this.funcs.append("  %z = icmp eq i64 %h, 0\n  br i1 %z, label %ret0, label %go\nret0:\n  ret i64 0\ngo:\n")
+        this.funcs.append("  %pay = call ptr " + df + "(i64 %h, i32 " + str(tid) + ", i32 0, i32 0)\n")
+        acc = "14695981039346656037"
+        for i in range(len(cn.tlist)) {
+            ft = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(cn.tlist[i])))
+            this.funcs.append("  %p_" + str(i) + " = getelementptr %struct." + cname + ", ptr %pay, i32 0, i32 " + str(i) + "\n")
+            fh = "%fh_" + str(i)
+            if ft == "str" {
+                this.funcs.append("  %v_" + str(i) + " = load ptr, ptr %p_" + str(i) + "\n")
+                this.funcs.append("  " + fh + " = call i64 @up_hash_str(ptr %v_" + str(i) + ")\n")
+            } else if upIsFloatType(ft) {
+                this.funcs.append("  %v_" + str(i) + " = load double, ptr %p_" + str(i) + "\n")
+                this.funcs.append("  " + fh + " = call i64 @up_hash_f64(double %v_" + str(i) + ")\n")
+            } else if ft == "bool" {
+                this.funcs.append("  %vb_" + str(i) + " = load i8, ptr %p_" + str(i) + "\n")
+                this.funcs.append("  %v_" + str(i) + " = zext i8 %vb_" + str(i) + " to i64\n")
+                this.funcs.append("  " + fh + " = call i64 @up_hash_i64(i64 %v_" + str(i) + ")\n")
+            } else if this.tc.isTupleType(ft) {
+                subCls = this.tc.resolveCls(ft)
+                this.funcs.append("  %v_" + str(i) + " = load i64, ptr %p_" + str(i) + "\n")
+                this.funcs.append("  " + fh + " = call i64 @up_hash_" + subCls + "(i64 %v_" + str(i) + ")\n")
+            } else {
+                this.funcs.append("  %v_" + str(i) + " = load i64, ptr %p_" + str(i) + "\n")
+                this.funcs.append("  " + fh + " = call i64 @up_hash_i64(i64 %v_" + str(i) + ")\n")
+            }
+            this.funcs.append("  %m_" + str(i) + " = mul i64 " + acc + ", -7046029254386353131\n  %x_" + str(i) + " = xor i64 %m_" + str(i) + ", " + fh + "\n  %a_" + str(i) + " = call i64 @up_hash_i64(i64 %x_" + str(i) + ")\n")
+            acc = "%a_" + str(i)
+        }
+        this.funcs.append(```  ret i64 {acc}
+}}
+
+define {lnk} i1 @up_eq_{cname}(i64 %a, i64 %b) {{
+entry:
+  %same = icmp eq i64 %a, %b
+  br i1 %same, label %ret_t, label %chk_nil
+chk_nil:
+  %za = icmp eq i64 %a, 0
+  %zb = icmp eq i64 %b, 0
+  %anyz = or i1 %za, %zb
+  br i1 %anyz, label %ret_f, label %deref
+deref:
+  %pa = call ptr {df}(i64 %a, i32 {tid}, i32 0, i32 0)
+  %pb = call ptr {df}(i64 %b, i32 {tid}, i32 0, i32 0)
+```)
+        for i in range(len(cn.tlist)) {
+            ft = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(cn.tlist[i])))
+            if i > 0 {
+                this.funcs.append("f_" + str(i) + ":\n")
+            }
+            this.funcs.append("  %pa_" + str(i) + " = getelementptr %struct." + cname + ", ptr %pa, i32 0, i32 " + str(i) + "\n  %pb_" + str(i) + " = getelementptr %struct." + cname + ", ptr %pb, i32 0, i32 " + str(i) + "\n")
+            if ft == "str" {
+                this.funcs.append("  %va_" + str(i) + " = load ptr, ptr %pa_" + str(i) + "\n  %vb_" + str(i) + " = load ptr, ptr %pb_" + str(i) + "\n  %sc_" + str(i) + " = call i32 @up_str_cmp(ptr %va_" + str(i) + ", ptr %vb_" + str(i) + ")\n  %eq_" + str(i) + " = icmp eq i32 %sc_" + str(i) + ", 0\n")
+            } else if upIsFloatType(ft) {
+                this.funcs.append("  %va_" + str(i) + " = load double, ptr %pa_" + str(i) + "\n  %vb_" + str(i) + " = load double, ptr %pb_" + str(i) + "\n  %eq_" + str(i) + " = fcmp oeq double %va_" + str(i) + ", %vb_" + str(i) + "\n")
+            } else if ft == "bool" {
+                this.funcs.append("  %va_" + str(i) + " = load i8, ptr %pa_" + str(i) + "\n  %vb_" + str(i) + " = load i8, ptr %pb_" + str(i) + "\n  %eq_" + str(i) + " = icmp eq i8 %va_" + str(i) + ", %vb_" + str(i) + "\n")
+            } else if this.tc.isTupleType(ft) {
+                subCls = this.tc.resolveCls(ft)
+                this.funcs.append("  %va_" + str(i) + " = load i64, ptr %pa_" + str(i) + "\n  %vb_" + str(i) + " = load i64, ptr %pb_" + str(i) + "\n  %eq_" + str(i) + " = call i1 @up_eq_" + subCls + "(i64 %va_" + str(i) + ", i64 %vb_" + str(i) + ")\n")
+            } else {
+                this.funcs.append("  %va_" + str(i) + " = load i64, ptr %pa_" + str(i) + "\n  %vb_" + str(i) + " = load i64, ptr %pb_" + str(i) + "\n  %eq_" + str(i) + " = icmp eq i64 %va_" + str(i) + ", %vb_" + str(i) + "\n")
+            }
+            nextLbl = "ret_t"
+            if i + 1 < len(cn.tlist) { nextLbl = "f_" + str(i + 1) }
+            this.funcs.append("  br i1 %eq_" + str(i) + ", label %" + nextLbl + ", label %ret_f\n")
+        }
+        if len(cn.tlist) == 0 {
+            this.funcs.append("  br label %ret_t\n")
+        }
+        this.funcs.append("ret_t:\n  ret i1 true\nret_f:\n  ret i1 false\n}\n\n")
     }
 
     func emitClassCtor(cn: Node) {
@@ -2344,8 +2444,11 @@ entry:
     func exprIsFresh(exprId: int) -> bool {
         if exprId < 0 { return false }
         en = this.p.nodes[exprId]
-        if en.kind == NodeKind.ListLit || en.kind == NodeKind.MapLit || en.kind == NodeKind.NewGen {
+        if en.kind == NodeKind.ListLit || en.kind == NodeKind.MapLit || en.kind == NodeKind.SetLit || en.kind == NodeKind.TupleLit || en.kind == NodeKind.NewGen {
             return true
+        }
+        if en.kind == NodeKind.CastExpr {
+            return this.exprIsFresh(en.a)
         }
         if en.kind == NodeKind.Binary && en.i1 == TokKind.Star {
             return true
@@ -2364,7 +2467,7 @@ entry:
         }
         if en.kind == NodeKind.MethodCall {
             m = upCanonBuiltin(en.s1)
-            if m == "to_array" || m == "to_list" || m == "split" || m == "lines" || m == "chars" || m == "slice" || m == "clone" || m == "keys" || m == "values" || m == "args" || m == "pop" || m == "remove" || m == "swap_remove" || m == "open" || m == "bind" || m == "accept" || m == "parse" || m == "object" || m == "array" { return true }
+            if m == "to_array" || m == "to_list" || m == "split" || m == "lines" || m == "chars" || m == "slice" || m == "clone" || m == "keys" || m == "values" || m == "union" || m == "intersect" || m == "diff" || m == "difference" || m == "args" || m == "pop" || m == "remove" || m == "swap_remove" || m == "open" || m == "bind" || m == "accept" || m == "parse" || m == "object" || m == "array" { return true }
             if m == "expect" { return this.exprIsFresh(en.a) }
             if m == "unwrap_or" && len(en.kids) >= 1 { return this.exprIsFresh(en.a) }
             return false
@@ -2433,7 +2536,7 @@ entry:
             return ""
         }
         if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
-            ot = this.stripOpt(this.inferBorrowExprTy(n.a))
+            ot = this.tc.resolveCls(this.stripOpt(this.inferBorrowExprTy(n.a)))
             if ot != "" && this.tc.clsFields.has(ot) {
                 ft = this.tc.findClassField(ot, n.s1)
                 if n.kind == NodeKind.OptField { return this.tc.makeOpt(ft) }
@@ -2476,14 +2579,7 @@ entry:
             return this.isPrimTy(this.tc.arrayElemType(ct))
         }
         if ct.startsWith("Map<") {
-            i = 4
-            while i < len(ct) {
-                if ct[i] == "," {
-                    vt = ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr().trim()
-                    return this.isPrimTy(vt)
-                }
-                i += 1
-            }
+            return this.isPrimTy(this.tc.mapValType(ct))
         }
         return false
     }
@@ -3144,7 +3240,7 @@ entry:
         # Field assignment `obj.field = rhs`
         if n.kind == NodeKind.FieldAssign {
             obj = this.emitExpr(n.a)
-            ot = this.stripOpt(this.tc.stripFrozen(this.lastType))
+            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.lastType)))
             tid = this.tc.clsIds[ot]
             pay = ""
             anF = this.p.nodes[n.a]
@@ -3234,7 +3330,11 @@ entry:
             if ct.startsWith("Map<") {
                 k64 = this.toI64(idx, kt)
                 v64 = this.toI64(val, vt)
+                mkt = this.tc.mapKeyType(ct)
                 mvt = this.mapValTy(ct)
+                if this.isHeapHandle(mkt) {
+                    this.emitMarkSharedOrMove(n.b, k64)
+                }
                 if this.isHeapHandle(mvt) {
                     this.emitMarkSharedOrMove(n.c, v64)
                 }
@@ -3455,6 +3555,13 @@ entry:
                     iterElemT = this.tc.mapValType(itTy)
                     iterList = this.nextTmp()
                     this.emit(iterList + " = call i64 @up_gmap_keys(i64 " + iterMapH + ", i64 8)")
+                    endV = this.nextTmp()
+                    this.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+                } else if itTy.startsWith("Set<") {
+                    iterElemT = this.tc.setElemType(itTy)
+                    setH = iterList
+                    iterList = this.nextTmp()
+                    this.emit(iterList + " = call i64 @up_gmap_keys(i64 " + setH + ", i64 8)")
                     endV = this.nextTmp()
                     this.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
                 } else {
@@ -3908,6 +4015,47 @@ entry:
                     }
                     this.emit("store " + this.llvmTy(retT) + " " + val + ", ptr " + this.varPtrs[vname])
                 }
+            } else {
+                # Tuple destructuring: `a, b = tupExpr`
+                tv = this.emitExpr(n.a)
+                tt = this.stripOpt(this.tc.stripFrozen(this.lastType))
+                if this.tc.isTupleType(tt) {
+                    tcls = this.tc.resolveCls(tt)
+                    tid = this.tc.clsIds[tcls]
+                    pay = this.nextTmp()
+                    this.emit(pay + " = call ptr " + this.derefFn(tcls) + "(i64 " + tv + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                    ets = this.tc.tupleElemTypes(tt)
+                    for i in range(len(n.slist)) {
+                        et = "int"
+                        if i < len(ets) { et = ets[i] }
+                        gep = this.nextTmp()
+                        this.emit(gep + " = getelementptr %struct." + tcls + ", ptr " + pay + ", i32 0, i32 " + str(i))
+                        val = ""
+                        if this.stripOpt(et) == "bool" {
+                            b8 = this.nextTmp()
+                            val = this.nextTmp()
+                            this.emit(b8 + " = load i8, ptr " + gep + ", !tbaa !16")
+                            this.emit(val + " = icmp ne i8 " + b8 + ", 0")
+                        } else {
+                            val = this.nextTmp()
+                            this.emit(val + " = load " + this.llvmTy(et) + ", ptr " + gep + ", !tbaa !16")
+                        }
+                        vname = n.slist[i]
+                        if !this.isVarActive(vname) {
+                            ap = this.nextTmp()
+                            this.emitAlloca(ap + " = alloca " + this.llvmTy(et))
+                            this.bindVar(vname, ap, et, this.curScope)
+                        }
+                        if this.isHeapHandle(et) && this.curScope != "" {
+                            this.emit("call void @up_mark_shared(i64 " + val + ")")
+                            this.emit("call void @up_promote(i64 " + val + ", i32 " + this.curScope + ")")
+                        } else if this.stripOpt(et) == "str" && this.curScope != "" {
+                            this.emit("call void @up_str_mark_shared(ptr " + val + ")")
+                            this.emit("call void @up_str_promote(ptr " + val + ", i32 " + this.curScope + ")")
+                        }
+                        this.emit("store " + this.llvmTy(et) + " " + val + ", ptr " + this.varPtrs[vname])
+                    }
+                }
             }
             return
         }
@@ -4330,6 +4478,33 @@ entry:
                 if n.i1 == TokKind.Eq { this.emit(r + " = fcmp oeq double " + lvC + ", " + rvC); this.lastType = "bool"; return r }
                 if n.i1 == TokKind.Ne { this.emit(r + " = fcmp one double " + lvC + ", " + rvC); this.lastType = "bool"; return r }
             }
+            if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne {
+                lb = this.stripOpt(this.tc.stripFrozen(lt))
+                rb = this.stripOpt(this.tc.stripFrozen(rt))
+                if lb == rb && this.tc.isTupleType(lb) && this.tc.isHashableType(lb) {
+                    tcls = this.tc.resolveCls(lb)
+                    eqR = this.nextTmp()
+                    this.emit(eqR + " = call i1 @up_eq_" + tcls + "(i64 " + lv + ", i64 " + rv + ")")
+                    if n.i1 == TokKind.Eq {
+                        this.lastType = "bool"
+                        return eqR
+                    }
+                    this.emit(r + " = xor i1 " + eqR + ", true")
+                    this.lastType = "bool"
+                    return r
+                }
+                if lb == rb && (lb.startsWith("Map<") || lb.startsWith("Set<")) {
+                    eqR = this.nextTmp()
+                    this.emit(eqR + " = call i1 @up_gmap_eq(i64 " + lv + ", i64 " + rv + ")")
+                    if n.i1 == TokKind.Eq {
+                        this.lastType = "bool"
+                        return eqR
+                    }
+                    this.emit(r + " = xor i1 " + eqR + ", true")
+                    this.lastType = "bool"
+                    return r
+                }
+            }
             if n.i1 == TokKind.Eq { this.emit(r + " = icmp eq " + cty + " " + lvC + ", " + rvC); this.lastType = "bool"; return r }
             if n.i1 == TokKind.Ne { this.emit(r + " = icmp ne " + cty + " " + lvC + ", " + rvC); this.lastType = "bool"; return r }
             if n.i1 == TokKind.Lt { this.emit(r + " = icmp slt i64 " + lv + ", " + rv); this.lastType = "bool"; return r }
@@ -4454,7 +4629,7 @@ entry:
                 return ev
             }
             obj = this.emitExpr(n.a)
-            ot = this.stripOpt(this.tc.stripFrozen(this.lastType))
+            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.lastType)))
             tid = this.tc.clsIds[ot]
             pay = ""
             if this.curFuncReadOnly && an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
@@ -4499,7 +4674,7 @@ entry:
                 this.lastType = "nil"
                 return "0"
             }
-            ot = this.stripOpt(this.tc.stripFrozen(otRaw))
+            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRaw)))
             tid = this.tc.clsIds[ot]
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
@@ -4659,14 +4834,20 @@ entry:
             this.lastType = resTy
             return out
         }
-        # Generic container constructors: list<T>(), Map<K, V>()
+        # Generic container constructors: list<T>(), Map<K, V>(), Set<T>()
         if n.kind == NodeKind.NewGen {
             if n.s1 == "Map" {
                 ct = "Map<" + n.s2 + ">"
-                kis = this.mapKeyIsStr(ct)
+                ktM = this.tc.mapKeyType(ct)
                 vk = this.elemKind(this.mapValTy(ct))
-                r = this.nextTmp()
-                this.emit(r + " = call i64 @up_gmap_new(i8 " + str(kis) + ", i8 " + str(vk) + ")")
+                r = this.emitGmapNew(ktM, vk)
+                this.lastType = ct
+                return r
+            }
+            if n.s1 == "Set" {
+                ct = "Set<" + n.s2 + ">"
+                etS = this.tc.setElemType(ct)
+                r = this.emitGmapNew(etS, 0)
                 this.lastType = ct
                 return r
             }
@@ -4720,10 +4901,133 @@ entry:
             this.lastType = "list<" + et + ">"
             return lh
         }
-        # Map literal `{k: v, ...}`
+        # Tuple literal `(a, b, ...)`
+        if n.kind == NodeKind.TupleLit {
+            tvals = list<str>()
+            ttypes = list<str>()
+            for i in range(len(n.kids)) {
+                tv = this.emitExpr(n.kids[i])
+                tt = this.lastType
+                tvals.push(tv)
+                ttypes.push(tt)
+            }
+            tupTy = "("
+            for i in range(len(ttypes)) {
+                if i > 0 { tupTy += "," }
+                tupTy += ttypes[i]
+            }
+            tupTy += ")"
+            tcls = this.tc.resolveCls(tupTy)
+            ftList = this.tc.clsFtypes[tcls]
+            callArgs = StrBuf()
+            for i in range(len(tvals)) {
+                ft = ftList[i]
+                cv = this.coerceToLlvm(tvals[i], ttypes[i], this.llvmTy(ft))
+                if this.isHeapHandle(ft) {
+                    this.emitMarkSharedOrMove(n.kids[i], cv)
+                } else if this.stripOpt(ft) == "str" {
+                    this.emitStrMarkShared(n.kids[i], cv)
+                }
+                if i > 0 { callArgs.append(", ") }
+                callArgs.append(this.llvmTy(ft) + " " + cv)
+            }
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_ctor_" + tcls + "(" + callArgs.str() + ")")
+            this.lastType = tupTy
+            return r
+        }
+        # Cast / record assertion: `expr as record` or `expr as Type`
+        if n.kind == NodeKind.CastExpr {
+            v = this.emitExpr(n.a)
+            st = this.lastType
+            if n.s1 == "record" || this.tc.isRecordType(n.s1) {
+                return v
+            }
+            dst = this.stripOpt(this.tc.stripFrozen(n.s1))
+            if upIsFloatType(dst) && upIsIntType(this.stripOpt(st)) {
+                r = this.coerceFloat(v, st)
+                this.lastType = n.s1
+                return r
+            }
+            if upIsIntType(dst) && upIsFloatType(this.stripOpt(st)) {
+                r = this.nextTmp()
+                this.emit(r + " = fptosi double " + v + " to i64")
+                this.lastType = n.s1
+                return r
+            }
+            this.lastType = n.s1
+            return v
+        }
+        # Set literal `{e1, e2, ...}`
+        if n.kind == NodeKind.SetLit {
+            et = "int"
+            evals = list<str>()
+            eraws = list<str>()
+            for i in range(len(n.kids)) {
+                ev = this.emitExpr(n.kids[i])
+                if i == 0 && this.lastType != "nil" { et = this.lastType }
+                eraws.push(ev)
+                evals.push(this.toI64(ev, et))
+            }
+            sh = this.emitGmapNew(et, 0)
+            isEH = this.isHeapHandle(et)
+            for si in range(len(evals)) {
+                if isEH {
+                    this.emitMarkSharedOrMove(n.kids[si], evals[si])
+                }
+                this.emit("call i64 @up_gmap_set(i64 " + sh + ", i64 " + evals[si] + ", i64 1)")
+            }
+            this.lastType = "Set<" + et + ">"
+            return sh
+        }
+        # Map literal `{k: v, ...}` or structural record literal
         if n.kind == NodeKind.MapLit {
+            if this.tc.recordLitCls.has(id) {
+                recTy = this.tc.recordLitCls[id]
+                rcls = this.tc.resolveCls(recTy)
+                fl = this.tc.clsFields[rcls]
+                ftList = this.tc.clsFtypes[rcls]
+                valByName = Map<str, str>()
+                tyByName = Map<str, str>()
+                nodeByName = Map<str, int>()
+                ki = 0
+                while ki + 1 < len(n.kids) {
+                    kn = this.p.nodes[n.kids[ki]]
+                    fname = kn.s1
+                    vv = this.emitExpr(n.kids[ki + 1])
+                    valByName[fname] = vv
+                    tyByName[fname] = this.lastType
+                    nodeByName[fname] = n.kids[ki + 1]
+                    ki += 2
+                }
+                callArgs = StrBuf()
+                for fi in range(len(fl)) {
+                    fname = fl[fi]
+                    ft = ftList[fi]
+                    rawV = valByName[fname]
+                    rawT = tyByName[fname]
+                    nidV = nodeByName[fname]
+                    cv = this.coerceToLlvm(rawV, rawT, this.llvmTy(ft))
+                    if this.isHeapHandle(ft) {
+                        this.emitMarkSharedOrMove(nidV, cv)
+                    } else if this.stripOpt(ft) == "str" {
+                        this.emitStrMarkShared(nidV, cv)
+                    }
+                    if fi > 0 { callArgs.append(", ") }
+                    callArgs.append(this.llvmTy(ft) + " " + cv)
+                }
+                rh = this.nextTmp()
+                this.emit(rh + " = call i64 @up_ctor_" + rcls + "(" + callArgs.str() + ")")
+                this.lastType = recTy
+                return rh
+            }
             kt = "str"
             vt = "int"
+            if this.tc.mapLitTypes.has(id) {
+                mt0 = this.tc.mapLitTypes[id]
+                kt = this.tc.mapKeyType(mt0)
+                vt = this.tc.mapValType(mt0)
+            }
             kvals = list<str>()
             vvals = list<str>()
             kraws = list<str>()
@@ -4731,25 +5035,26 @@ entry:
             ki = 0
             while ki + 1 < len(n.kids) {
                 kv = this.emitExpr(n.kids[ki])
-                if ki == 0 { kt = this.lastType }
+                if ki == 0 && !this.tc.mapLitTypes.has(id) { kt = this.lastType }
                 vv = this.emitExpr(n.kids[ki + 1])
-                if ki == 0 && this.lastType != "nil" { vt = this.lastType }
+                if ki == 0 && !this.tc.mapLitTypes.has(id) && this.lastType != "nil" { vt = this.lastType }
                 kraws.push(kv)
                 vraws.push(vv)
                 kvals.push(this.toI64(kv, kt))
                 vvals.push(this.toI64(vv, vt))
                 ki += 2
             }
-            kis = 0
-            if kt == "str" { kis = 1 }
             vk = this.elemKind(vt)
-            mh = this.nextTmp()
-            this.emit(mh + " = call i64 @up_gmap_new(i8 " + str(kis) + ", i8 " + str(vk) + ")")
+            mh = this.emitGmapNew(kt, vk)
             scM = this.nextTmp()
             this.emit(scM + " = call i32 @up_handle_owner_scope(i64 " + mh + ")")
+            isKH = this.isHeapHandle(kt)
             isVH = this.isHeapHandle(vt)
             isVS = (this.stripOpt(vt) == "str")
             for mi in range(len(kvals)) {
+                if isKH {
+                    this.emitMarkSharedOrMove(n.kids[mi * 2], kvals[mi])
+                }
                 if isVH {
                     this.emitMarkSharedOrMove(n.kids[mi * 2 + 1], vvals[mi])
                     this.emit("call void @up_promote(i64 " + vvals[mi] + ", i32 " + scM + ")")
@@ -5612,7 +5917,7 @@ entry:
             r = this.nextTmp()
             if at == "str" { this.emit(r + " = call i64 @up_str_len(ptr " + av + ")") }
             else if at == "StrSpan" || at.startsWith("Span<") { this.emit(r + " = extractvalue %UpSpan " + av + ", 1") }
-            else if at.startsWith("Map<") { this.emit(r + " = call i64 @up_gmap_len(i64 " + av + ")") }
+            else if at.startsWith("Map<") || at.startsWith("Set<") { this.emit(r + " = call i64 @up_gmap_len(i64 " + av + ")") }
             else if at == "bytes" { this.emit(r + " = call i64 @up_bytes_len(i64 " + av + ")") }
             else { this.emit(r + " = call i64 @up_list_len(i64 " + av + ", i32 " + str(n.line) + ", i32 1)") }
             this.lastType = "int"
@@ -5877,8 +6182,11 @@ entry:
                 this.emit(r + " = call i64 @up_hash_i64(i64 " + z + ")")
             } else if at.startsWith("list<") || at.startsWith("array[") {
                 this.emit(r + " = call i64 @up_list_hash(i64 " + av + ")")
-            } else if at.startsWith("Map<") {
+            } else if at.startsWith("Map<") || at.startsWith("Set<") {
                 this.emit(r + " = call i64 @up_gmap_hash(i64 " + av + ")")
+            } else if this.tc.isTupleType(at) && this.tc.isHashableType(at) {
+                tclsH = this.tc.resolveCls(at)
+                this.emit(r + " = call i64 @up_hash_" + tclsH + "(i64 " + av + ")")
             } else {
                 this.emit(r + " = call i64 @up_hash_i64(i64 " + av + ")")
             }
@@ -5889,7 +6197,7 @@ entry:
             av = this.emitExpr(n.kids[0])
             at = this.stripOpt(this.tc.stripFrozen(this.lastType))
             r = this.nextTmp()
-            if at.startsWith("Map<") {
+            if at.startsWith("Map<") || at.startsWith("Set<") {
                 this.emit(r + " = call i64 @up_gmap_cap(i64 " + av + ")")
             } else {
                 this.emit(r + " = call i64 @up_list_cap(i64 " + av + ", i32 " + str(n.line) + ", i32 1)")
@@ -5900,7 +6208,7 @@ entry:
         if name == "clear" && len(n.kids) == 1 {
             av = this.emitExpr(n.kids[0])
             at = this.lastType
-            if at.startsWith("Map<") {
+            if at.startsWith("Map<") || at.startsWith("Set<") {
                 this.emit("call void @up_gmap_clear(i64 " + av + ")")
             } else if at == "StrBuf" {
                 this.emit("call i64 @up_strbuf_clear(i64 " + av + ")")
@@ -5983,7 +6291,7 @@ entry:
                 this.lastType = "bool"
                 return r
             }
-            if at.startsWith("Map<") {
+            if at.startsWith("Map<") || at.startsWith("Set<") {
                 r = this.nextTmp()
                 this.emit(r + " = call i1 @up_gmap_is_frozen(i64 " + av + ")")
                 this.lastType = "bool"
@@ -6198,7 +6506,7 @@ entry:
             hv = this.emitExpr(n.kids[0])
             ft = this.lastType
             bt = this.stripOpt(this.tc.stripFrozen(ft))
-            if bt.startsWith("Map<") {
+            if bt.startsWith("Map<") || bt.startsWith("Set<") {
                 this.emit("call i64 @up_gmap_freeze(i64 " + hv + ")")
             } else if bt.startsWith("list<") || bt.startsWith("array[") {
                 this.emit("call i64 @up_list_freeze(i64 " + hv + ")")
@@ -10600,6 +10908,94 @@ entry:
                 return r
             }
         }
+        # Set methods
+        if rt.startsWith("Set<") {
+            seT = this.tc.setElemType(rt)
+            if (m == "add" || m == "insert") && len(n.kids) == 1 {
+                k = this.emitExpr(n.kids[0])
+                k64 = this.toI64(k, seT)
+                if this.isHeapHandle(seT) {
+                    this.emitMarkSharedOrMove(n.kids[0], k64)
+                }
+                this.emit("call i64 @up_gmap_set(i64 " + recv + ", i64 " + k64 + ", i64 1)")
+                this.lastType = "nil"
+                return "0"
+            }
+            if (m == "has" || m == "contains") && len(n.kids) == 1 {
+                k = this.emitExpr(n.kids[0])
+                k64 = this.toI64(k, seT)
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_gmap_has(i64 " + recv + ", i64 " + k64 + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if (m == "delete" || m == "remove") && len(n.kids) == 1 {
+                k = this.emitExpr(n.kids[0])
+                k64 = this.toI64(k, seT)
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_gmap_delete(i64 " + recv + ", i64 " + k64 + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "len" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_gmap_len(i64 " + recv + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "cap" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_gmap_cap(i64 " + recv + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "is_empty" {
+                ln = this.nextTmp()
+                r = this.nextTmp()
+                this.emit(ln + " = call i64 @up_gmap_len(i64 " + recv + ")")
+                this.emit(r + " = icmp eq i64 " + ln + ", 0")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "clear" {
+                this.emit("call void @up_gmap_clear(i64 " + recv + ")")
+                this.lastType = "nil"
+                return "0"
+            }
+            if m == "clone" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_gmap_clone(i64 " + recv + ")")
+                this.lastType = rt
+                return r
+            }
+            if m == "to_list" || m == "values" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_gmap_keys(i64 " + recv + ", i64 8)")
+                this.lastType = "list<" + seT + ">"
+                return r
+            }
+            if m == "union" && len(n.kids) == 1 {
+                ov = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_gmap_union(i64 " + recv + ", i64 " + ov + ")")
+                this.lastType = rt
+                return r
+            }
+            if m == "intersect" && len(n.kids) == 1 {
+                ov = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_gmap_intersect(i64 " + recv + ", i64 " + ov + ")")
+                this.lastType = rt
+                return r
+            }
+            if (m == "diff" || m == "difference") && len(n.kids) == 1 {
+                ov = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_gmap_diff(i64 " + recv + ", i64 " + ov + ")")
+                this.lastType = rt
+                return r
+            }
+        }
         # Map methods
         if rt.startsWith("Map<") {
             if m == "has" {
@@ -10691,10 +11087,14 @@ entry:
             }
             if m == "set" && len(n.kids) == 2 {
                 k = this.emitExpr(n.kids[0])
-                k64 = this.toI64(k, this.lastType)
+                ktM = this.tc.mapKeyType(rt)
+                k64 = this.toI64(k, ktM)
                 vtM = this.tc.mapValType(rt)
                 vv = this.emitExpr(n.kids[1])
                 v64 = this.toI64(vv, vtM)
+                if this.isHeapHandle(ktM) {
+                    this.emitMarkSharedOrMove(n.kids[0], k64)
+                }
                 if this.isHeapHandle(vtM) {
                     this.emitMarkSharedOrMove(n.kids[1], v64)
                 }
