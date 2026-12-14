@@ -25,7 +25,8 @@ function isExecutable(filePath) {
 async function resolveUpxBinary() {
   const candidates = [
     process.env.UPX_BIN,
-    path.join(os.homedir(), ".local/bin/upx"),
+    process.env.UPTRANS_BIN,
+    path.join(os.homedir(), ".local/bin/uptrans"),
     path.join(cacheDir, "upx"),
     "/usr/local/bin/upx",
     "/usr/bin/upx",
