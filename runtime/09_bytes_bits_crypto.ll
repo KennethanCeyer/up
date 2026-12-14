@@ -1294,3 +1294,539 @@ done:
   ret i1 %eq
 }
 
+@up_g_rng_ctr = internal global i64 1, align 8
+@.ext_aead_enc_pre = private unnamed_addr constant [5 x i8] c"enc|\00", align 1
+@.ext_aead_mac_pre = private unnamed_addr constant [5 x i8] c"mac|\00", align 1
+
+; Binary-safe CSPRNG returning 2*n lowercase hex chars
+define internal ptr @up_crypto_random_hex(i64 %n_in) {
+entry:
+  %le0 = icmp sle i64 %n_in, 0
+  br i1 %le0, label %ret_emp, label %alloc
+ret_emp:
+  ret ptr @.rt_str_empty
+alloc:
+  %buf = call ptr @calloc(i64 %n_in, i64 1)
+  %fd = call i32 (ptr, i32, ...) @open(ptr @.ext_urandom, i32 0, i32 0)
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %rd_loop, label %fb_init
+rd_loop:
+  %off = phi i64 [ 0, %alloc ], [ %off2, %rd_cont ]
+  %rd_done = icmp uge i64 %off, %n_in
+  br i1 %rd_done, label %rd_close, label %rd_step
+rd_step:
+  %rem = sub i64 %n_in, %off
+  %dst = getelementptr i8, ptr %buf, i64 %off
+  %got = call i64 @read(i32 %fd, ptr %dst, i64 %rem)
+  %bad = icmp sle i64 %got, 0
+  br i1 %bad, label %rd_close, label %rd_cont
+rd_cont:
+  %off2 = add i64 %off, %got
+  br label %rd_loop
+rd_close:
+  %cl = call i32 @close(i32 %fd)
+  %got_all = icmp uge i64 %off, %n_in
+  br i1 %got_all, label %encode, label %fb_init
+fb_init:
+  ; Fallback entropy mixer (clock_gettime + atomic counter + SHA-256) when /dev/urandom unavailable
+  %ts = alloca %UpTimespec, align 8
+  %seed = alloca [32 x i8], align 8
+  %blk = alloca [32 x i8], align 8
+  br label %fb_loop
+fb_loop:
+  %fo = phi i64 [ 0, %fb_init ], [ %fo_n, %fb_copy ]
+  %fdone = icmp uge i64 %fo, %n_in
+  br i1 %fdone, label %encode, label %fb_gen
+fb_gen:
+  %ck = call i32 @clock_gettime(i32 0, ptr %ts)
+  %ctr = atomicrmw add ptr @up_g_rng_ctr, i64 1 seq_cst, align 8
+  %s0 = getelementptr i64, ptr %seed, i64 0
+  %s1 = getelementptr i64, ptr %seed, i64 1
+  %s2 = getelementptr i64, ptr %seed, i64 2
+  %s3 = getelementptr i64, ptr %seed, i64 3
+  %t0p = getelementptr i64, ptr %ts, i64 0
+  %t1p = getelementptr i64, ptr %ts, i64 1
+  %t0 = load i64, ptr %t0p
+  %t1 = load i64, ptr %t1p
+  store i64 %t0, ptr %s0
+  store i64 %t1, ptr %s1
+  store i64 %ctr, ptr %s2
+  store i64 %fo, ptr %s3
+  call void @up_crypto_sha256_raw(ptr %seed, i64 32, ptr %blk)
+  %remf = sub i64 %n_in, %fo
+  %gt32 = icmp ugt i64 %remf, 32
+  %take = select i1 %gt32, i64 32, i64 %remf
+  %fdst = getelementptr i8, ptr %buf, i64 %fo
+  %mc = call ptr @memcpy(ptr %fdst, ptr %blk, i64 %take)
+  br label %fb_copy
+fb_copy:
+  %fo_n = add i64 %fo, 32
+  br label %fb_loop
+encode:
+  %hex = call ptr @up_raw_to_hex(ptr %buf, i64 %n_in)
+  call void @free(ptr %buf)
+  ret ptr %hex
+}
+
+; Internal raw ChaCha20 XOR over exact byte buffer (binary-safe, handles 0x00 bytes)
+define internal void @up_chacha20_raw_buf(ptr %k32, ptr %n32, i64 %ctr, ptr %in_buf, ptr %out_buf, i64 %dlen) {
+entry:
+  %st = alloca [16 x i32], align 4
+  %wk = alloca [16 x i32], align 4
+  %ks = alloca [64 x i8], align 4
+  store i32 1634760805, ptr %st
+  %c1 = getelementptr i32, ptr %st, i64 1
+  store i32 857760878, ptr %c1
+  %c2 = getelementptr i32, ptr %st, i64 2
+  store i32 2036477234, ptr %c2
+  %c3 = getelementptr i32, ptr %st, i64 3
+  store i32 1797285236, ptr %c3
+  br label %kloop
+kloop:
+  %ki = phi i64 [ 0, %entry ], [ %ki_n, %kbody ]
+  %kdone = icmp uge i64 %ki, 8
+  br i1 %kdone, label %init_nonce, label %kbody
+kbody:
+  %ko = shl i64 %ki, 2
+  %kp = getelementptr i8, ptr %k32, i64 %ko
+  %kv = call i32 @up_load_u32_le_raw(ptr %kp)
+  %si = add i64 %ki, 4
+  %sp = getelementptr i32, ptr %st, i64 %si
+  store i32 %kv, ptr %sp
+  %ki_n = add i64 %ki, 1
+  br label %kloop
+init_nonce:
+  %n0 = call i32 @up_load_u32_le_raw(ptr %n32)
+  %np1 = getelementptr i8, ptr %n32, i64 4
+  %n1 = call i32 @up_load_u32_le_raw(ptr %np1)
+  %np2 = getelementptr i8, ptr %n32, i64 8
+  %n2 = call i32 @up_load_u32_le_raw(ptr %np2)
+  %s13 = getelementptr i32, ptr %st, i64 13
+  %s14 = getelementptr i32, ptr %st, i64 14
+  %s15 = getelementptr i32, ptr %st, i64 15
+  store i32 %n0, ptr %s13
+  store i32 %n1, ptr %s14
+  store i32 %n2, ptr %s15
+  %ctr32 = trunc i64 %ctr to i32
+  br label %blk_loop
+blk_loop:
+  %off = phi i64 [ 0, %init_nonce ], [ %off_n, %blk_done ]
+  %bc = phi i32 [ %ctr32, %init_nonce ], [ %bc_n, %blk_done ]
+  %bdone = icmp uge i64 %off, %dlen
+  br i1 %bdone, label %finish, label %blk_gen
+blk_gen:
+  %s12 = getelementptr i32, ptr %st, i64 12
+  store i32 %bc, ptr %s12
+  %mcw = call ptr @memcpy(ptr %wk, ptr %st, i64 64)
+  br label %dr_loop
+dr_loop:
+  %dr = phi i64 [ 0, %blk_gen ], [ %dr_n, %dr_body ]
+  %dr_end = icmp uge i64 %dr, 10
+  br i1 %dr_end, label %add_st, label %dr_body
+dr_body:
+  call void @up_chacha_qr(ptr %wk, i64 0, i64 4, i64 8, i64 12)
+  call void @up_chacha_qr(ptr %wk, i64 1, i64 5, i64 9, i64 13)
+  call void @up_chacha_qr(ptr %wk, i64 2, i64 6, i64 10, i64 14)
+  call void @up_chacha_qr(ptr %wk, i64 3, i64 7, i64 11, i64 15)
+  call void @up_chacha_qr(ptr %wk, i64 0, i64 5, i64 10, i64 15)
+  call void @up_chacha_qr(ptr %wk, i64 1, i64 6, i64 11, i64 12)
+  call void @up_chacha_qr(ptr %wk, i64 2, i64 7, i64 8, i64 13)
+  call void @up_chacha_qr(ptr %wk, i64 3, i64 4, i64 9, i64 14)
+  %dr_n = add i64 %dr, 1
+  br label %dr_loop
+add_st:
+  %ai = phi i64 [ 0, %dr_loop ], [ %ai_n, %add_body ]
+  %adone = icmp uge i64 %ai, 16
+  br i1 %adone, label %xor_loop, label %add_body
+add_body:
+  %wp = getelementptr i32, ptr %wk, i64 %ai
+  %stp = getelementptr i32, ptr %st, i64 %ai
+  %wv = load i32, ptr %wp
+  %sv = load i32, ptr %stp
+  %sum = add i32 %wv, %sv
+  %kso = shl i64 %ai, 2
+  %ks0 = getelementptr i8, ptr %ks, i64 %kso
+  %kso1 = add i64 %kso, 1
+  %ks1 = getelementptr i8, ptr %ks, i64 %kso1
+  %kso2 = add i64 %kso, 2
+  %ks2 = getelementptr i8, ptr %ks, i64 %kso2
+  %kso3 = add i64 %kso, 3
+  %ks3 = getelementptr i8, ptr %ks, i64 %kso3
+  %sb0 = trunc i32 %sum to i8
+  %sm1 = lshr i32 %sum, 8
+  %sb1 = trunc i32 %sm1 to i8
+  %sm2 = lshr i32 %sum, 16
+  %sb2 = trunc i32 %sm2 to i8
+  %sm3 = lshr i32 %sum, 24
+  %sb3 = trunc i32 %sm3 to i8
+  store i8 %sb0, ptr %ks0
+  store i8 %sb1, ptr %ks1
+  store i8 %sb2, ptr %ks2
+  store i8 %sb3, ptr %ks3
+  %ai_n = add i64 %ai, 1
+  br label %add_st
+xor_loop:
+  %xi = phi i64 [ 0, %add_st ], [ %xi_n, %xor_body ]
+  %pos = add i64 %off, %xi
+  %xend1 = icmp uge i64 %xi, 64
+  %xend2 = icmp uge i64 %pos, %dlen
+  %xend = or i1 %xend1, %xend2
+  br i1 %xend, label %blk_done, label %xor_body
+xor_body:
+  %dp = getelementptr i8, ptr %in_buf, i64 %pos
+  %kp2 = getelementptr i8, ptr %ks, i64 %xi
+  %op = getelementptr i8, ptr %out_buf, i64 %pos
+  %dv = load i8, ptr %dp
+  %kv2 = load i8, ptr %kp2
+  %xv = xor i8 %dv, %kv2
+  store i8 %xv, ptr %op
+  %xi_n = add i64 %xi, 1
+  br label %xor_loop
+blk_done:
+  %off_n = add i64 %off, 64
+  %bc_n = add i32 %bc, 1
+  br label %blk_loop
+finish:
+  ret void
+}
+
+; Binary-safe hex decode into caller-allocated buffer
+define internal void @up_hex_decode_into(ptr %hex, ptr %dst, i64 %n_bytes) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %body ]
+  %done = icmp uge i64 %i, %n_bytes
+  br i1 %done, label %ret_blk, label %body
+body:
+  %o0 = shl i64 %i, 1
+  %o1 = add i64 %o0, 1
+  %p0 = getelementptr i8, ptr %hex, i64 %o0
+  %p1 = getelementptr i8, ptr %hex, i64 %o1
+  %c0 = load i8, ptr %p0
+  %c1 = load i8, ptr %p1
+  %h0 = call i8 @up_hex_val(i8 %c0)
+  %h1 = call i8 @up_hex_val(i8 %c1)
+  %hi = shl i8 %h0, 4
+  %bv = or i8 %hi, %h1
+  %op = getelementptr i8, ptr %dst, i64 %i
+  store i8 %bv, ptr %op
+  %in = add i64 %i, 1
+  br label %loop
+ret_blk:
+  ret void
+}
+
+; Binary-safe ChaCha20 XOR on hex-encoded payload
+define internal ptr @up_crypto_chacha20_hex(ptr %key, ptr %nonce, i64 %ctr, ptr %data_hex) {
+entry:
+  %hn = call i64 @strlen(ptr %data_hex)
+  %n = lshr i64 %hn, 1
+  %is0 = icmp eq i64 %n, 0
+  br i1 %is0, label %ret_emp, label %run
+ret_emp:
+  ret ptr @.rt_str_empty
+run:
+  %k32 = alloca [32 x i8], align 4
+  %n32 = alloca [32 x i8], align 4
+  %klen = call i64 @strlen(ptr %key)
+  %nlen = call i64 @strlen(ptr %nonce)
+  call void @up_crypto_sha256_raw(ptr %key, i64 %klen, ptr %k32)
+  call void @up_crypto_sha256_raw(ptr %nonce, i64 %nlen, ptr %n32)
+  %in_b = call ptr @malloc(i64 %n)
+  %out_b = call ptr @malloc(i64 %n)
+  call void @up_hex_decode_into(ptr %data_hex, ptr %in_b, i64 %n)
+  call void @up_chacha20_raw_buf(ptr %k32, ptr %n32, i64 %ctr, ptr %in_b, ptr %out_b, i64 %n)
+  %res = call ptr @up_raw_to_hex(ptr %out_b, i64 %n)
+  call void @free(ptr %in_b)
+  call void @free(ptr %out_b)
+  ret ptr %res
+}
+
+; Internal domain-separated 32-byte subkey derivation: SHA256(prefix4 || key)
+define internal void @up_aead_subkey(ptr %prefix4, ptr %key, ptr %out32) {
+entry:
+  %klen = call i64 @strlen(ptr %key)
+  %tot = add i64 4, %klen
+  %buf = call ptr @malloc(i64 %tot)
+  %m0 = call ptr @memcpy(ptr %buf, ptr %prefix4, i64 4)
+  %dst = getelementptr i8, ptr %buf, i64 4
+  %m1 = call ptr @memcpy(ptr %dst, ptr %key, i64 %klen)
+  call void @up_crypto_sha256_raw(ptr %buf, i64 %tot, ptr %out32)
+  call void @free(ptr %buf)
+  ret void
+}
+
+; Internal raw HMAC-SHA256(k32[32], msg, msg_len) -> out32[32]
+define internal void @up_aead_hmac_raw(ptr %k32, ptr %msg, i64 %mlen, ptr %out32) {
+entry:
+  %in_sz = add i64 64, %mlen
+  %inbuf = call ptr @malloc(i64 %in_sz)
+  %outbuf = call ptr @malloc(i64 96)
+  br label %pad_loop
+pad_loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %wr_p ]
+  %done = icmp uge i64 %i, 64
+  br i1 %done, label %hash_it, label %pad_body
+pad_body:
+  %in32 = icmp ult i64 %i, 32
+  br i1 %in32, label %ld_k, label %zero_k
+ld_k:
+  %kp = getelementptr i8, ptr %k32, i64 %i
+  %kb0 = load i8, ptr %kp
+  br label %wr_p
+zero_k:
+  br label %wr_p
+wr_p:
+  %kb = phi i8 [ %kb0, %ld_k ], [ 0, %zero_k ]
+  %ib = xor i8 %kb, 54
+  %ob = xor i8 %kb, 92
+  %ip = getelementptr i8, ptr %inbuf, i64 %i
+  %op = getelementptr i8, ptr %outbuf, i64 %i
+  store i8 %ib, ptr %ip
+  store i8 %ob, ptr %op
+  %in = add i64 %i, 1
+  br label %pad_loop
+hash_it:
+  %mdst = getelementptr i8, ptr %inbuf, i64 64
+  %mc = call ptr @memcpy(ptr %mdst, ptr %msg, i64 %mlen)
+  %ih = getelementptr i8, ptr %outbuf, i64 64
+  call void @up_crypto_sha256_raw(ptr %inbuf, i64 %in_sz, ptr %ih)
+  call void @up_crypto_sha256_raw(ptr %outbuf, i64 96, ptr %out32)
+  call void @free(ptr %inbuf)
+  call void @free(ptr %outbuf)
+  ret void
+}
+
+; Internal AEAD MAC tag computation over (nonce || "|" || aad || "|" || ct_raw) -> out32
+define internal void @up_aead_compute_tag(ptr %kmac32, ptr %nonce, ptr %aad, ptr %ct_buf, i64 %ct_len, ptr %out32) {
+entry:
+  %nl = call i64 @strlen(ptr %nonce)
+  %al = call i64 @strlen(ptr %aad)
+  %s1 = add i64 %nl, 1
+  %s2 = add i64 %s1, %al
+  %s3 = add i64 %s2, 1
+  %tot = add i64 %s3, %ct_len
+  %m = call ptr @malloc(i64 %tot)
+  %c0 = call ptr @memcpy(ptr %m, ptr %nonce, i64 %nl)
+  %p1 = getelementptr i8, ptr %m, i64 %nl
+  store i8 124, ptr %p1
+  %p2 = getelementptr i8, ptr %m, i64 %s1
+  %c1 = call ptr @memcpy(ptr %p2, ptr %aad, i64 %al)
+  %p3 = getelementptr i8, ptr %m, i64 %s2
+  store i8 124, ptr %p3
+  %has_ct = icmp ugt i64 %ct_len, 0
+  br i1 %has_ct, label %cp_ct, label %do_mac
+cp_ct:
+  %p4 = getelementptr i8, ptr %m, i64 %s3
+  %c2 = call ptr @memcpy(ptr %p4, ptr %ct_buf, i64 %ct_len)
+  br label %do_mac
+do_mac:
+  call void @up_aead_hmac_raw(ptr %kmac32, ptr %m, i64 %tot, ptr %out32)
+  call void @free(ptr %m)
+  ret void
+}
+
+; Encrypt-then-MAC AEAD Seal: returns lowercase hex(tag[32] || ciphertext[n])
+define internal ptr @up_crypto_aead_seal(ptr %key, ptr %nonce, ptr %aad, ptr %pt_hex) {
+entry:
+  %hn = call i64 @strlen(ptr %pt_hex)
+  %n = lshr i64 %hn, 1
+  %kenc = alloca [32 x i8], align 4
+  %kmac = alloca [32 x i8], align 4
+  %n32 = alloca [32 x i8], align 4
+  call void @up_aead_subkey(ptr @.ext_aead_enc_pre, ptr %key, ptr %kenc)
+  call void @up_aead_subkey(ptr @.ext_aead_mac_pre, ptr %key, ptr %kmac)
+  %nlen = call i64 @strlen(ptr %nonce)
+  call void @up_crypto_sha256_raw(ptr %nonce, i64 %nlen, ptr %n32)
+  %tot = add i64 32, %n
+  %out_raw = call ptr @malloc(i64 %tot)
+  %ct_ptr = getelementptr i8, ptr %out_raw, i64 32
+  %has_pt = icmp ugt i64 %n, 0
+  br i1 %has_pt, label %do_enc, label %do_tag
+do_enc:
+  %in_raw = call ptr @malloc(i64 %n)
+  call void @up_hex_decode_into(ptr %pt_hex, ptr %in_raw, i64 %n)
+  call void @up_chacha20_raw_buf(ptr %kenc, ptr %n32, i64 1, ptr %in_raw, ptr %ct_ptr, i64 %n)
+  call void @free(ptr %in_raw)
+  br label %do_tag
+do_tag:
+  call void @up_aead_compute_tag(ptr %kmac, ptr %nonce, ptr %aad, ptr %ct_ptr, i64 %n, ptr %out_raw)
+  %res = call ptr @up_raw_to_hex(ptr %out_raw, i64 %tot)
+  call void @free(ptr %out_raw)
+  ret ptr %res
+}
+
+; Constant-time AEAD tag verification
+define internal i1 @up_crypto_aead_verify(ptr %key, ptr %nonce, ptr %aad, ptr %sealed_hex) {
+entry:
+  %hn = call i64 @strlen(ptr %sealed_hex)
+  %too_short = icmp ult i64 %hn, 64
+  %odd = and i64 %hn, 1
+  %is_odd = icmp ne i64 %odd, 0
+  %bad = or i1 %too_short, %is_odd
+  br i1 %bad, label %ret_f, label %check
+ret_f:
+  ret i1 false
+check:
+  %tot = lshr i64 %hn, 1
+  %ct_len = sub i64 %tot, 32
+  %kmac = alloca [32 x i8], align 4
+  %exp_tag = alloca [32 x i8], align 4
+  call void @up_aead_subkey(ptr @.ext_aead_mac_pre, ptr %key, ptr %kmac)
+  %raw = call ptr @malloc(i64 %tot)
+  call void @up_hex_decode_into(ptr %sealed_hex, ptr %raw, i64 %tot)
+  %ct_ptr = getelementptr i8, ptr %raw, i64 32
+  call void @up_aead_compute_tag(ptr %kmac, ptr %nonce, ptr %aad, ptr %ct_ptr, i64 %ct_len, ptr %exp_tag)
+  br label %cmp_loop
+cmp_loop:
+  %i = phi i64 [ 0, %check ], [ %in, %cmp_body ]
+  %acc = phi i64 [ 0, %check ], [ %acc_n, %cmp_body ]
+  %done = icmp uge i64 %i, 32
+  br i1 %done, label %fin, label %cmp_body
+cmp_body:
+  %p0 = getelementptr i8, ptr %raw, i64 %i
+  %p1 = getelementptr i8, ptr %exp_tag, i64 %i
+  %b0 = load i8, ptr %p0
+  %b1 = load i8, ptr %p1
+  %x = xor i8 %b0, %b1
+  %x64 = zext i8 %x to i64
+  %acc_n = or i64 %acc, %x64
+  %in = add i64 %i, 1
+  br label %cmp_loop
+fin:
+  call void @free(ptr %raw)
+  %ok = icmp eq i64 %acc, 0
+  ret i1 %ok
+}
+
+; Authenticated AEAD Open: verifies MAC in constant time, returns plaintext hex (or "" on auth failure)
+define internal ptr @up_crypto_aead_open(ptr %key, ptr %nonce, ptr %aad, ptr %sealed_hex) {
+entry:
+  %valid = call i1 @up_crypto_aead_verify(ptr %key, ptr %nonce, ptr %aad, ptr %sealed_hex)
+  br i1 %valid, label %decrypt, label %ret_emp
+ret_emp:
+  ret ptr @.rt_str_empty
+decrypt:
+  %hn = call i64 @strlen(ptr %sealed_hex)
+  %tot = lshr i64 %hn, 1
+  %ct_len = sub i64 %tot, 32
+  %is0 = icmp eq i64 %ct_len, 0
+  br i1 %is0, label %ret_emp, label %run
+run:
+  %kenc = alloca [32 x i8], align 4
+  %n32 = alloca [32 x i8], align 4
+  call void @up_aead_subkey(ptr @.ext_aead_enc_pre, ptr %key, ptr %kenc)
+  %nlen = call i64 @strlen(ptr %nonce)
+  call void @up_crypto_sha256_raw(ptr %nonce, i64 %nlen, ptr %n32)
+  %ct_hex = getelementptr i8, ptr %sealed_hex, i64 64
+  %in_b = call ptr @malloc(i64 %ct_len)
+  %out_b = call ptr @malloc(i64 %ct_len)
+  call void @up_hex_decode_into(ptr %ct_hex, ptr %in_b, i64 %ct_len)
+  call void @up_chacha20_raw_buf(ptr %kenc, ptr %n32, i64 1, ptr %in_b, ptr %out_b, i64 %ct_len)
+  %res = call ptr @up_raw_to_hex(ptr %out_b, i64 %ct_len)
+  call void @free(ptr %in_b)
+  call void @free(ptr %out_b)
+  ret ptr %res
+}
+
+; Binary-safe file hex I/O (preserves arbitrary 0x00 bytes cleanly)
+define internal i64 @up_file_size_path(ptr %path) {
+entry:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 0, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_neg, label %ok
+ok:
+  %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %cl = call i32 @close(i32 %fd)
+  ret i64 %sz
+ret_neg:
+  ret i64 -1
+}
+
+define internal ptr @up_file_read_hex(ptr %path) {
+entry:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 0, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_emp, label %rd_init
+ret_emp:
+  ret ptr @.rt_str_empty
+rd_init:
+  %buf0 = call ptr @malloc(i64 4096)
+  br label %loop
+loop:
+  %buf = phi ptr [ %buf0, %rd_init ], [ %cbuf, %cont ]
+  %cap = phi i64 [ 4096, %rd_init ], [ %ccap, %cont ]
+  %len = phi i64 [ 0, %rd_init ], [ %len2, %cont ]
+  %space = sub i64 %cap, %len
+  %need = icmp ult i64 %space, 4096
+  br i1 %need, label %grow, label %do_rd
+grow:
+  %ncap = shl i64 %cap, 1
+  %nbuf = call ptr @realloc(ptr %buf, i64 %ncap)
+  br label %do_rd
+do_rd:
+  %cbuf = phi ptr [ %buf, %loop ], [ %nbuf, %grow ]
+  %ccap = phi i64 [ %cap, %loop ], [ %ncap, %grow ]
+  %dst = getelementptr i8, ptr %cbuf, i64 %len
+  %n = call i64 @read(i32 %fd, ptr %dst, i64 4096)
+  %pos = icmp sgt i64 %n, 0
+  br i1 %pos, label %cont, label %done
+cont:
+  %len2 = add i64 %len, %n
+  br label %loop
+done:
+  %cl = call i32 @close(i32 %fd)
+  %is0 = icmp eq i64 %len, 0
+  br i1 %is0, label %free_emp, label %enc
+free_emp:
+  call void @free(ptr %cbuf)
+  ret ptr @.rt_str_empty
+enc:
+  %hex = call ptr @up_raw_to_hex(ptr %cbuf, i64 %len)
+  call void @free(ptr %cbuf)
+  ret ptr %hex
+}
+
+define internal i64 @up_file_write_hex(ptr %path, ptr %hex) {
+entry:
+  %hn = call i64 @strlen(ptr %hex)
+  %n = lshr i64 %hn, 1
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 577, i32 420)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_neg, label %chk_empty
+ret_neg:
+  ret i64 -1
+chk_empty:
+  %is0 = icmp eq i64 %n, 0
+  br i1 %is0, label %close_zero, label %write_it
+close_zero:
+  %c0 = call i32 @close(i32 %fd)
+  ret i64 0
+write_it:
+  %buf = call ptr @malloc(i64 %n)
+  call void @up_hex_decode_into(ptr %hex, ptr %buf, i64 %n)
+  br label %wloop
+wloop:
+  %off = phi i64 [ 0, %write_it ], [ %off2, %wcont ]
+  %wdone = icmp uge i64 %off, %n
+  br i1 %wdone, label %wok, label %wstep
+wstep:
+  %rem = sub i64 %n, %off
+  %p = getelementptr i8, ptr %buf, i64 %off
+  %w = call i64 @write(i32 %fd, ptr %p, i64 %rem)
+  %wbad = icmp sle i64 %w, 0
+  br i1 %wbad, label %wfail, label %wcont
+wcont:
+  %off2 = add i64 %off, %w
+  br label %wloop
+wok:
+  call void @free(ptr %buf)
+  %c1 = call i32 @close(i32 %fd)
+  ret i64 %n
+wfail:
+  call void @free(ptr %buf)
+  %c2 = call i32 @close(i32 %fd)
+  ret i64 -1
+}
+

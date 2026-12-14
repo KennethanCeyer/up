@@ -1,0 +1,180 @@
+##! Comprehensive test suite for first-class TCP, UDP, timeout dial, peer inspection, binary-safe AEAD crypto, and binary file hex I/O.
+
+import tcp
+import udp
+import net
+import asyncio
+import crypto
+import file
+import time
+
+test "first-class TcpListener and TcpStream scope lifecycle and peer metadata" {
+    listener = tcp.listen("127.0.0.1", 0, 16)
+    assertTrue(listener.isValid())
+    assertTrue(listener.fd() >= 0)
+    port = listener.port()
+    assertTrue(port > 0)
+
+    client = tcp.dial("127.0.0.1", port, 2000)
+    assertTrue(client.isValid())
+    assertTrue(client.setNoDelay(true))
+    assertTrue(client.setKeepAlive(true))
+    assertTrue(client.setTimeout(2000, 2000))
+    assertEq(client.peerHost(), "127.0.0.1")
+    assertEq(client.peerPort(), port)
+    assertTrue(client.localPort() > 0)
+
+    server = listener.accept()
+    assertTrue(server.isValid())
+    assertEq(server.peerHost(), "127.0.0.1")
+    assertEq(server.peerPort(), client.localPort())
+    assertFalse(server.peerClosed())
+
+    sent = client.writeAll("hello-tcp-stream")
+    assertEq(sent, 16)
+    got = server.read(64)
+    assertEq(got, "hello-tcp-stream")
+
+    replied = server.write("ack-tcp")
+    assertEq(replied, 7)
+    gotReply = client.read(64)
+    assertEq(gotReply, "ack-tcp")
+
+    assertEq(client.shutdownWrite(), 0)
+    eofRead = server.read(64)
+    assertEq(eofRead, "")
+    assertEq(net.lastStatus(), 0)
+
+    assertEq(client.close(), 0)
+    assertEq(server.close(), 0)
+    assertEq(listener.close(), 0)
+    assertFalse(listener.isValid())
+    assertFalse(client.isValid())
+}
+
+test "non-blocking TcpListener with asyncio event loop and connect timeout" {
+    listener = tcp.listenNb("127.0.0.1", 0, 32)
+    assertTrue(listener.isValid())
+    port = listener.port()
+
+    loopId = asyncio.loopNew(32)
+    assertTrue(loopId != 0)
+    assertTrue(asyncio.loopAdd(loopId, listener.fd(), 1, 9001))
+
+    client = tcp.connect("127.0.0.1", port)
+    assertTrue(client.isValid())
+
+    evCount = asyncio.loopWait(loopId, 500)
+    assertTrue(evCount >= 1)
+    assertEq(asyncio.loopEventTag(loopId, 0), 9001)
+
+    accepted = listener.acceptNb()
+    assertTrue(accepted.isValid())
+    assertTrue(accepted.setNonBlocking(false))
+    assertEq(client.writeAll("nb-ok"), 5)
+    assertEq(accepted.read(32), "nb-ok")
+
+    asyncio.loopDel(loopId, listener.fd())
+    asyncio.loopClose(loopId)
+
+    # Dialing a closed port fails cleanly without trapping or hanging
+    badClient = tcp.dial("127.0.0.1", 1, 150)
+    assertFalse(badClient.isValid())
+    badFd = net.connectTimeout("127.0.0.1", 1, 150)
+    assertEq(badFd, -1)
+}
+
+test "first-class UdpSocket send recv peer address and broadcast option" {
+    srv = udp.bind("127.0.0.1", 0)
+    assertTrue(srv.isValid())
+    assertTrue(srv.fd() >= 0)
+    srvPort = srv.port()
+    assertTrue(srvPort > 0)
+    assertTrue(srv.setTimeout(1000, 1000))
+    assertTrue(srv.setBroadcast(true))
+
+    cli = udp.bind("127.0.0.1", 0)
+    assertTrue(cli.isValid())
+    cliPort = cli.port()
+    assertTrue(cli.setTimeout(1000, 1000))
+
+    nSent = cli.sendTo("127.0.0.1", srvPort, "ping-from-client")
+    assertEq(nSent, 16)
+
+    msg = srv.recv(128)
+    assertEq(msg, "ping-from-client")
+    assertEq(srv.lastPeerHost(), "127.0.0.1")
+    assertEq(srv.lastPeerPort(), cliPort)
+    assertEq(net.udpLastPeerHost(), "127.0.0.1")
+    assertEq(net.udpLastPeerPort(), cliPort)
+
+    # Reply directly to the learned peer address
+    nReply = srv.sendTo(srv.lastPeerHost(), srv.lastPeerPort(), "pong-from-server")
+    assertEq(nReply, 16)
+    reply = cli.recv(128)
+    assertEq(reply, "pong-from-server")
+    assertEq(cli.lastPeerPort(), srvPort)
+
+    # Unbound UdpSocket creation and non-blocking mode
+    ephemeral = udp.new()
+    assertTrue(ephemeral.isValid())
+    assertTrue(ephemeral.setNonBlocking(true))
+    assertEq(ephemeral.close(), 0)
+    assertFalse(ephemeral.isValid())
+
+    # Local IPv4 discovery returns a dotted IPv4 address
+    localIp = net.localIpv4()
+    assertTrue(len(localIp) >= 7)
+    assertTrue(localIp.contains("."))
+}
+
+test "binary-safe crypto randomHex constEq chacha20Hex and AEAD seal/open" {
+    r1 = crypto.randomHex(16)
+    r2 = crypto.randomHex(16)
+    assertEq(len(r1), 32)
+    assertEq(len(r2), 32)
+    assertNe(r1, r2)
+
+    assertTrue(crypto.constEq("abcdef", "abcdef"))
+    assertFalse(crypto.constEq("abcdef", "abcdeg"))
+    assertFalse(crypto.constEq("abc", "abcd"))
+
+    # Payload with embedded 0x00 and 0xff bytes stays lossless in hex form
+    ptHex = "00010200fffe0041424300"
+    ctHex = crypto.chacha20Hex("shared-key-v1", "nonce-001", 1, ptHex)
+    assertEq(len(ctHex), len(ptHex))
+    assertNe(ctHex, ptHex)
+    decHex = crypto.chacha20Hex("shared-key-v1", "nonce-001", 1, ctHex)
+    assertEq(decHex, ptHex)
+
+    # Authenticated encryption (Encrypt-then-MAC ChaCha20 + HMAC-SHA256)
+    sealed = crypto.aeadSeal("room-secret-key", "c2s:1", "hdr:msg:1", ptHex)
+    assertEq(len(sealed), 64 + len(ptHex))
+    assertTrue(crypto.aeadVerify("room-secret-key", "c2s:1", "hdr:msg:1", sealed))
+    opened = crypto.aeadOpen("room-secret-key", "c2s:1", "hdr:msg:1", sealed)
+    assertEq(opened, ptHex)
+
+    # Reject wrong key, wrong nonce, wrong AAD, or tampered ciphertext/tag
+    assertFalse(crypto.aeadVerify("wrong-key", "c2s:1", "hdr:msg:1", sealed))
+    assertEq(crypto.aeadOpen("wrong-key", "c2s:1", "hdr:msg:1", sealed), "")
+    assertFalse(crypto.aeadVerify("room-secret-key", "c2s:2", "hdr:msg:1", sealed))
+    assertFalse(crypto.aeadVerify("room-secret-key", "c2s:1", "hdr:msg:2", sealed))
+    tampered = "00" + sealed.slice(2, len(sealed))
+    if sealed.startsWith("00") {
+        tampered = "ff" + sealed.slice(2, len(sealed))
+    }
+    assertFalse(crypto.aeadVerify("room-secret-key", "c2s:1", "hdr:msg:1", tampered))
+    assertEq(crypto.aeadOpen("room-secret-key", "c2s:1", "hdr:msg:1", tampered), "")
+}
+
+test "binary-safe file readHex writeHex and size with null bytes" {
+    binPath = "/tmp/up_bin_hex_test.dat"
+    rawHex = "89504e470d0a1a0a0000000d4948445200ff807f0001"
+    written = file.writeHex(binPath, rawHex)
+    assertEq(written, 22)
+    assertEq(file.fileSize(binPath), 22)
+    loaded = file.readHex(binPath)
+    assertEq(loaded, rawHex)
+    assertTrue(file.remove(binPath))
+    assertEq(file.fileSize(binPath), -1)
+}

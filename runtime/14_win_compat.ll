@@ -352,6 +352,43 @@ entry:
   ret i32 -1
 }
 
+; POSIX poll(2) shim over WSAPoll for single-fd timeout connects & probes
+%WinPosixPollFd = type { i32, i16, i16 }
+
+define i32 @poll(ptr %fds, i64 %nfds, i32 %timeout_ms) {
+entry:
+  %empty = icmp eq i64 %nfds, 0
+  br i1 %empty, label %ret0, label %do_one
+do_one:
+  %fdp = getelementptr %WinPosixPollFd, ptr %fds, i64 0, i32 0
+  %evp = getelementptr %WinPosixPollFd, ptr %fds, i64 0, i32 1
+  %revp = getelementptr %WinPosixPollFd, ptr %fds, i64 0, i32 2
+  %fd32 = load i32, ptr %fdp
+  %ev16 = load i16, ptr %evp
+  %wp = alloca %WinPollEntry, align 8
+  %w0 = getelementptr %WinPollEntry, ptr %wp, i32 0, i32 0
+  %w1 = getelementptr %WinPollEntry, ptr %wp, i32 0, i32 1
+  %w2 = getelementptr %WinPollEntry, ptr %wp, i32 0, i32 2
+  %fd64 = zext i32 %fd32 to i64
+  store i64 %fd64, ptr %w0
+  ; Map POSIX POLLIN(1)->0x0100, POLLOUT(4)->0x0010
+  %has_in = and i16 %ev16, 1
+  %is_in = icmp ne i16 %has_in, 0
+  %has_out = and i16 %ev16, 4
+  %is_out = icmp ne i16 %has_out, 0
+  %m1 = select i1 %is_in, i16 256, i16 0
+  %m2 = select i1 %is_out, i16 16, i16 0
+  %wev = or i16 %m1, %m2
+  store i16 %wev, ptr %w1
+  store i16 0, ptr %w2
+  %rc = call i32 @WSAPoll(ptr %wp, i32 1, i32 %timeout_ms)
+  %wrev = load i16, ptr %w2
+  store i16 %wrev, ptr %revp
+  ret i32 %rc
+ret0:
+  ret i32 0
+}
+
 ; POSIX nanosleep + _setjmp/_longjmp wrappers for MinGW/Windows CRT
 declare void @longjmp(ptr, i32) noreturn
 
@@ -378,4 +415,22 @@ define void @_longjmp(ptr %buf, i32 %val) noreturn {
 entry:
   call void @longjmp(ptr %buf, i32 %val)
   unreachable
+}
+
+define i32 @accept4(i32 %fd, ptr %addr, ptr %addrlen, i32 %flags) {
+entry:
+  %cfd = call i32 @accept(i32 %fd, ptr %addr, ptr %addrlen)
+  %bad = icmp slt i32 %cfd, 0
+  br i1 %bad, label %done, label %set_nb
+set_nb:
+  %nb_bit = and i32 %flags, 2048
+  %want_nb = icmp ne i32 %nb_bit, 0
+  br i1 %want_nb, label %do_nb, label %done
+do_nb:
+  %mode = alloca i32, align 4
+  store i32 1, ptr %mode
+  %ir = call i32 @ioctlsocket(i32 %cfd, i32 -2147195266, ptr %mode)
+  br label %done
+done:
+  ret i32 %cfd
 }
