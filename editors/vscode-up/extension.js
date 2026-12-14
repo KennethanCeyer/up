@@ -2,8 +2,9 @@ const vscode = require("vscode");
 const fs = require("fs");
 const { spawn } = require("child_process");
 
-class UpLspClient {
-  constructor(serverPath, diagCollection, onRestarted) {
+class LspClient {
+  constructor(name, serverPath, diagCollection, onRestarted) {
+    this.name = name;
     this.serverPath = serverPath;
     this.diagCollection = diagCollection;
     this.onRestarted = onRestarted;
@@ -31,6 +32,13 @@ class UpLspClient {
     this.lastMtimeMs = this.getServerMtime();
     this.proc = spawn(this.serverPath, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdout.on("data", (chunk) => this.onData(chunk));
+    this.proc.on("error", () => {
+      this.ready = false;
+      for (const [, p] of this.pending) {
+        p.resolve(null);
+      }
+      this.pending.clear();
+    });
     this.proc.on("exit", () => {
       this.ready = false;
       for (const [, p] of this.pending) {
@@ -38,7 +46,7 @@ class UpLspClient {
       }
       this.pending.clear();
       if (!this.stopped) {
-        setTimeout(() => this.restart(), 300);
+        setTimeout(() => this.restart(), 400);
       }
     });
 
@@ -152,7 +160,7 @@ class UpLspClient {
           d.range.end.character
         );
         const diag = new vscode.Diagnostic(range, d.message, vscode.DiagnosticSeverity.Error);
-        diag.source = "up";
+        diag.source = this.name;
         return diag;
       });
       this.diagCollection.set(uri, diags);
@@ -160,20 +168,32 @@ class UpLspClient {
   }
 }
 
-let client = null;
+let upClient = null;
+let upxClient = null;
+
+function pickClient(languageId) {
+  if (languageId === "up") return upClient;
+  if (languageId === "upx") return upxClient;
+  return null;
+}
 
 async function activate(context) {
-  const cfg = vscode.workspace.getConfiguration("up");
-  const serverPath = cfg.get("serverPath") || "up";
-  const diags = vscode.languages.createDiagnosticCollection("up");
-  context.subscriptions.push(diags);
+  const upCfg = vscode.workspace.getConfiguration("up");
+  const upxCfg = vscode.workspace.getConfiguration("upx");
+  const upServerPath = upCfg.get("serverPath") || "up";
+  const upxServerPath = upxCfg.get("serverPath") || "upx";
+
+  const upDiags = vscode.languages.createDiagnosticCollection("up");
+  const upxDiags = vscode.languages.createDiagnosticCollection("upx");
+  context.subscriptions.push(upDiags, upxDiags);
 
   const syncOpen = (doc) => {
-    if (!client || !client.ready || doc.languageId !== "up") return;
-    client.notify("textDocument/didOpen", {
+    const c = pickClient(doc.languageId);
+    if (!c || !c.ready) return;
+    c.notify("textDocument/didOpen", {
       textDocument: {
         uri: doc.uri.toString(),
-        languageId: "up",
+        languageId: doc.languageId,
         version: doc.version,
         text: doc.getText(),
       },
@@ -186,47 +206,50 @@ async function activate(context) {
     }
   };
 
-  client = new UpLspClient(serverPath, diags, syncAllOpen);
-  try {
-    await client.start();
-  } catch (err) {
-    vscode.window.showErrorMessage(`up LSP failed to start (${serverPath}): ${err.message}`);
-    return;
-  }
+  upClient = new LspClient("up", upServerPath, upDiags, syncAllOpen);
+  upxClient = new LspClient("upx", upxServerPath, upxDiags, syncAllOpen);
 
+  await Promise.allSettled([upClient.start(), upxClient.start()]);
   syncAllOpen();
+
+  const selectors = ["up", "upx"];
 
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument(syncOpen),
     vscode.workspace.onDidChangeTextDocument((e) => {
-      if (!client || !client.ready || e.document.languageId !== "up") return;
-      client.notify("textDocument/didChange", {
+      const c = pickClient(e.document.languageId);
+      if (!c || !c.ready) return;
+      c.notify("textDocument/didChange", {
         textDocument: { uri: e.document.uri.toString(), version: e.document.version },
         contentChanges: [{ text: e.document.getText() }],
       });
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
-      if (!client || !client.ready || doc.languageId !== "up") return;
-      client.notify("textDocument/didClose", {
+      const c = pickClient(doc.languageId);
+      if (!c || !c.ready) return;
+      c.notify("textDocument/didClose", {
         textDocument: { uri: doc.uri.toString() },
       });
     }),
-    vscode.languages.registerHoverProvider("up", {
+    vscode.languages.registerHoverProvider(selectors, {
       async provideHover(doc, pos) {
-        if (!client || !client.ready) return null;
-        const res = await client.request("textDocument/hover", {
+        const c = pickClient(doc.languageId);
+        if (!c || !c.ready) return null;
+        const res = await c.request("textDocument/hover", {
           textDocument: { uri: doc.uri.toString() },
           position: { line: pos.line, character: pos.character },
         });
         if (!res || !res.contents) return null;
         const val = typeof res.contents === "string" ? res.contents : res.contents.value;
-        return new vscode.Hover(new vscode.MarkdownString(val));
+        const md = new vscode.MarkdownString(val);
+        md.isTrusted = true;
+        return new vscode.Hover(md);
       },
     }),
     vscode.languages.registerInlayHintsProvider("up", {
       async provideInlayHints(doc) {
-        if (!client || !client.ready) return [];
-        const res = await client.request("textDocument/inlayHint", {
+        if (!upClient || !upClient.ready) return [];
+        const res = await upClient.request("textDocument/inlayHint", {
           textDocument: { uri: doc.uri.toString() },
         });
         if (!Array.isArray(res)) return [];
@@ -243,11 +266,12 @@ async function activate(context) {
       },
     }),
     vscode.languages.registerCompletionItemProvider(
-      "up",
+      selectors,
       {
         async provideCompletionItems(doc, pos) {
-          if (!client || !client.ready) return [];
-          const res = await client.request("textDocument/completion", {
+          const c = pickClient(doc.languageId);
+          if (!c || !c.ready) return [];
+          const res = await c.request("textDocument/completion", {
             textDocument: { uri: doc.uri.toString() },
             position: { line: pos.line, character: pos.character },
           });
@@ -261,10 +285,11 @@ async function activate(context) {
       },
       "."
     ),
-    vscode.languages.registerDefinitionProvider("up", {
+    vscode.languages.registerDefinitionProvider(selectors, {
       async provideDefinition(doc, pos) {
-        if (!client || !client.ready) return null;
-        const res = await client.request("textDocument/definition", {
+        const c = pickClient(doc.languageId);
+        if (!c || !c.ready) return null;
+        const res = await c.request("textDocument/definition", {
           textDocument: { uri: doc.uri.toString() },
           position: { line: pos.line, character: pos.character },
         });
@@ -284,9 +309,13 @@ async function activate(context) {
 }
 
 function deactivate() {
-  if (client) {
-    client.stop();
-    client = null;
+  if (upClient) {
+    upClient.stop();
+    upClient = null;
+  }
+  if (upxClient) {
+    upxClient.stop();
+    upxClient = null;
   }
 }
 
