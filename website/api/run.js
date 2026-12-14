@@ -7,7 +7,7 @@ import { performance } from "node:perf_hooks";
 
 const UPX_VM_RELEASE_URL =
   "https://github.com/KennethanCeyer/upx/releases/download/vm-v0.1.0/upx-vm-linux-x86_64";
-const TMP_VM_BIN = "/tmp/upx-vm-0.1.0";
+const TMP_VM_BIN = "/tmp/upx-vm-0.1.1";
 const MAX_CODE_BYTES = 16384;
 const MIN_STEPS = 100;
 const MAX_STEPS = 200000;
