@@ -8,7 +8,7 @@
 import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
-import TypeChecker, upCanonBuiltin, upIsIntType, upIsFloatType from types
+import TypeChecker, upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from types
 import Optimizer from optimizer
 import irPruneRuntime, irTbaaMetadata, irExtractRefs, irBuildSplitRuntime, SplitRuntimeData from ir_prune
 
@@ -161,6 +161,10 @@ class Codegen {
     curIsSide: bool
     hasUpFlow: bool
     cDeclaredSyms: Map<str, int>
+    pendingLambdas: list<int>
+    emittedLambdas: Map<int, int>
+    pendingWraps: list<str>
+    emittedWraps: Map<str, int>
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -224,6 +228,10 @@ class Codegen {
         this.simpleInitCls = Map<str, int>()
         this.clsNodeByName = Map<str, int>()
         this.cDeclaredSyms = Map<str, int>()
+        this.pendingLambdas = list<int>()
+        this.emittedLambdas = Map<int, int>()
+        this.pendingWraps = list<str>()
+        this.emittedWraps = Map<str, int>()
         for ci in range(len(p.classes)) {
             cn = p.nodes[p.classes[ci]]
             this.clsNodeByName[cn.s1] = p.classes[ci]
@@ -1104,6 +1112,7 @@ fin:
         for i in range(len(this.p.tests)) {
             this.emitFunc(this.p.tests[i])
         }
+        this.drainPendingLambdas()
 
         if this.covEnabled && len(this.covLines) > 0 {
             this.emitCovTables()
@@ -1308,6 +1317,10 @@ fin:
                 this.strCnt = 0
                 this.thunkCnt = 0
                 this.cDeclaredSyms = Map<str, int>()
+                this.pendingLambdas = list<int>()
+                this.emittedLambdas = Map<int, int>()
+                this.pendingWraps = list<str>()
+                this.emittedWraps = Map<str, int>()
                 defs = list<str>()
 
                 k = pos
@@ -1329,6 +1342,7 @@ fin:
                     }
                     k += 1
                 }
+                this.drainPendingLambdas()
                 if isLastFile && end >= total {
                     this.emitEntryMain()
                     defs.push("@main")
@@ -1762,6 +1776,209 @@ entry:
         if this.tc.cCallbacks.has(fn.s1) {
             this.emitCCallbackWrapper(fid)
         }
+    }
+
+    func emitLambdaDef(nid: int) {
+        nd = this.p.nodes[nid]
+        lamName = nd.s1
+        if lamName == "" { lamName = "__up_lam_" + str(nid) }
+        retTy = nd.s2
+        if retTy == "" { retTy = "nil" }
+        caps = list<str>()
+        capTypes = list<str>()
+        if this.tc.lambdaCaps.has(nid) {
+            caps = this.tc.lambdaCaps[nid]
+            capTypes = this.tc.lambdaCapTypes[nid]
+        }
+
+        this.body = StrBuf()
+        this.allocaBuf = StrBuf()
+        this.varPtrs = Map<str, str>()
+        this.varTypes = Map<str, str>()
+        this.varScopes = Map<str, str>()
+        this.varDepth = Map<str, int>()
+        this.varWeakLock = Map<str, int>()
+        this.scopeVarStack = list<str>()
+        this.curDepth = 0
+        this.loopBrk = list<str>()
+        this.loopCont = list<str>()
+        this.loopScopes = list<str>()
+        this.loopCleanBase = list<int>()
+        this.cleanKind = list<int>()
+        this.cleanNode = list<int>()
+        this.cleanFlag = list<int>()
+        this.cleanVar = list<str>()
+        this.cleanTy = list<str>()
+        this.tmpCnt = 0
+        this.lblCnt = 0
+        this.terminated = false
+        this.curRet = retTy
+        this.curIsSide = false
+        this.curScope = ""
+        this.fnScope = ""
+        this.curDirectEscape = false
+        this.hoistListData = Map<str, str>()
+        this.hoistListLen = Map<str, str>()
+        this.hoistListOrder = list<str>()
+        this.hoistBoundsVar = Map<str, str>()
+        this.inVersionedLoop = false
+        this.curFuncReadOnly = false
+        this.roDerefCache = Map<str, str>()
+
+        this.fnScope = this.nextTmp()
+        this.emit(this.fnScope + " = call i32 @up_scope_enter()")
+        this.curScope = this.fnScope
+
+        # Unpack captured environment variables from slots 1..k of closure handle %__env
+        for ci in range(len(caps)) {
+            cnm = caps[ci]
+            cty = capTypes[ci]
+            lt = this.llvmTy(cty)
+            ep = this.nextTmp()
+            this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 %__env, i64 " + str(ci + 1) + ", i32 " + str(nd.line) + ", i32 1)")
+            raw64 = this.nextTmp()
+            this.emit(raw64 + " = load i64, ptr " + ep + ", !tbaa !20")
+            val = this.fromI64(raw64, cty)
+            ap = this.nextTmp()
+            this.emitAlloca(ap + " = alloca " + lt)
+            this.emit("store " + lt + " " + val + ", ptr " + ap)
+            this.bindVar(cnm, ap, cty, this.curScope)
+        }
+
+        # Bind lambda parameters %p0..%pN
+        for i in range(len(nd.slist)) {
+            pn = nd.slist[i]
+            pt = nd.tlist[i]
+            lt = this.llvmTy(pt)
+            ap = this.nextTmp()
+            this.emitAlloca(ap + " = alloca " + lt)
+            this.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
+            this.bindVar(pn, ap, pt, this.curScope)
+        }
+
+        if nd.i1 == 1 {
+            rv = this.emitExpr(nd.a)
+            rvTy = this.lastType
+            rLlvm = this.llvmTy(retTy)
+            if rLlvm != "void" {
+                rv = this.coerceToLlvm(rv, rvTy, rLlvm)
+                if this.isHeapHandle(retTy) {
+                    psc = this.nextTmp()
+                    this.emit(psc + " = call i32 @up_scope_parent(i32 " + this.fnScope + ")")
+                    this.emit("call void @up_promote(i64 " + rv + ", i32 " + psc + ")")
+                } else if this.stripOpt(retTy) == "str" {
+                    psc = this.nextTmp()
+                    this.emit(psc + " = call i32 @up_scope_parent(i32 " + this.fnScope + ")")
+                    this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
+                }
+            }
+            this.emitCleanupsTo(0)
+            this.truncateCleanups(0)
+            this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            if rLlvm == "void" {
+                this.emit("ret void")
+            } else {
+                this.emit("ret " + rLlvm + " " + rv)
+            }
+            this.terminated = true
+        } else if nd.a >= 0 {
+            this.emitBlockStmts(nd.a)
+        }
+
+        if !this.terminated {
+            this.emitCleanupsTo(0)
+            this.truncateCleanups(0)
+            this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            rLlvm = this.llvmTy(retTy)
+            if rLlvm == "void" { this.emit("ret void") }
+            else { this.emit("ret " + rLlvm + " " + this.nullValForLlvm(rLlvm)) }
+        }
+
+        this.funcs.append("define internal " + this.llvmTy(retTy) + " @" + lamName + "(i64 %__env")
+        for i in range(len(nd.slist)) {
+            this.funcs.append(", " + this.llvmTy(nd.tlist[i]) + " %p" + str(i))
+        }
+        this.funcs.append(") {\nentry:\n")
+        this.funcs.append(this.allocaBuf.str())
+        this.funcs.append("  br label %body\nbody:\n")
+        this.funcs.append(this.body.str())
+        this.funcs.append("}\n\n")
+    }
+
+    func emitFnWrapDef(fname: str) {
+        retTy = "nil"
+        if this.tc.fnRets.has(fname) { retTy = this.tc.fnRets[fname] }
+        pts = list<str>()
+        if this.tc.fnParamTypes.has(fname) { pts = this.tc.fnParamTypes[fname] }
+        rLlvm = this.llvmTy(retTy)
+        this.funcs.append("define internal " + rLlvm + " @__up_fnwrap_" + fname + "(i64 %__env")
+        for i in range(len(pts)) {
+            this.funcs.append(", " + this.llvmTy(pts[i]) + " %p" + str(i))
+        }
+        this.funcs.append(") {\nentry:\n")
+        argSb = StrBuf()
+        for i in range(len(pts)) {
+            if i > 0 { argSb.append(", ") }
+            argSb.append(this.llvmTy(pts[i]) + " %p" + str(i))
+        }
+        if rLlvm == "void" {
+            this.funcs.append("  call void @u_" + fname + "(" + argSb.str() + ")\n  ret void\n}\n\n")
+        } else {
+            this.funcs.append("  %r = call " + rLlvm + " @u_" + fname + "(" + argSb.str() + ")\n  ret " + rLlvm + " %r\n}\n\n")
+        }
+    }
+
+    func drainPendingLambdas() {
+        li = 0
+        while li < len(this.pendingLambdas) {
+            nid = this.pendingLambdas[li]
+            li += 1
+            if !this.emittedLambdas.has(nid) {
+                this.emittedLambdas[nid] = 1
+                this.emitLambdaDef(nid)
+            }
+        }
+        wi = 0
+        while wi < len(this.pendingWraps) {
+            fnm = this.pendingWraps[wi]
+            wi += 1
+            if !this.emittedWraps.has(fnm) {
+                this.emittedWraps[fnm] = 1
+                this.emitFnWrapDef(fnm)
+            }
+        }
+    }
+
+    func emitIndirectCall(closH: str, fnTy: str, argIds: list<int>, line: int) -> str {
+        pts = upFnParamTypes(fnTy)
+        retTy = upFnRetType(fnTy)
+        rLlvm = this.llvmTy(retTy)
+        ep = this.nextTmp()
+        this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + closH + ", i64 0, i32 " + str(line) + ", i32 1)")
+        fnInt = this.nextTmp()
+        this.emit(fnInt + " = load i64, ptr " + ep + ", !tbaa !20")
+        fnPtr = this.nextTmp()
+        this.emit(fnPtr + " = inttoptr i64 " + fnInt + " to ptr")
+        argSb = StrBuf()
+        argSb.append("i64 " + closH)
+        for i in range(len(argIds)) {
+            av = this.emitExpr(argIds[i])
+            at = this.lastType
+            pt = at
+            if i < len(pts) { pt = pts[i] }
+            plt = this.llvmTy(pt)
+            av = this.coerceToLlvm(av, at, plt)
+            argSb.append(", " + plt + " " + av)
+        }
+        if rLlvm == "void" {
+            this.emit("call void " + fnPtr + "(" + argSb.str() + ")")
+            this.lastType = "nil"
+            return "0"
+        }
+        res = this.nextTmp()
+        this.emit(res + " = call " + rLlvm + " " + fnPtr + "(" + argSb.str() + ")")
+        this.lastType = retTy
+        return res
     }
 
     func emitCExternFunc(fid: int) {
@@ -3838,8 +4055,68 @@ entry:
                 this.lastType = ct
                 return cv
             }
+            if this.tc.fnRets.has(n.s1) {
+                this.pendingWraps.push(n.s1)
+                sc = "0"
+                if this.curScope != "" { sc = this.curScope }
+                lh = this.nextTmp()
+                this.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 1, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+                fpInt = this.nextTmp()
+                this.emit(fpInt + " = ptrtoint ptr @__up_fnwrap_" + n.s1 + " to i64")
+                ep = this.nextTmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+                this.emit("store i64 " + fpInt + ", ptr " + ep + ", !tbaa !20")
+                pts = list<str>()
+                if this.tc.fnParamTypes.has(n.s1) { pts = this.tc.fnParamTypes[n.s1] }
+                this.lastType = upMakeFnType(pts, this.tc.fnRets[n.s1])
+                return lh
+            }
             this.lastType = n.s1
             return "null"
+        }
+        if n.kind == NodeKind.Lambda {
+            lamName = n.s1
+            if lamName == "" { lamName = "__up_lam_" + str(id) }
+            this.pendingLambdas.push(id)
+            caps = list<str>()
+            capTypes = list<str>()
+            if this.tc.lambdaCaps.has(id) {
+                caps = this.tc.lambdaCaps[id]
+                capTypes = this.tc.lambdaCapTypes[id]
+            }
+            sc = "0"
+            if this.curScope != "" { sc = this.curScope }
+            lh = this.nextTmp()
+            this.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(1 + len(caps)) + ", i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+            fpInt = this.nextTmp()
+            this.emit(fpInt + " = ptrtoint ptr @" + lamName + " to i64")
+            ep0 = this.nextTmp()
+            this.emit(ep0 + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+            this.emit("store i64 " + fpInt + ", ptr " + ep0 + ", !tbaa !20")
+            for ci in range(len(caps)) {
+                cnm = caps[ci]
+                cty = capTypes[ci]
+                lt = this.llvmTy(cty)
+                cv = this.nextTmp()
+                this.emit(cv + " = load " + lt + ", ptr " + this.varPtrs[cnm])
+                c64 = this.toI64(cv, cty)
+                if this.isHeapHandle(cty) {
+                    this.emit("call void @up_mark_shared(i64 " + c64 + ")")
+                    this.emit("call void @up_promote(i64 " + c64 + ", i32 " + sc + ")")
+                } else if this.stripOpt(cty) == "str" {
+                    this.emit("call void @up_str_promote(ptr " + cv + ", i32 " + sc + ")")
+                }
+                epi = this.nextTmp()
+                this.emit(epi + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(ci + 1) + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("store i64 " + c64 + ", ptr " + epi + ", !tbaa !20")
+            }
+            this.lastType = upMakeFnType(n.tlist, n.s2)
+            return lh
+        }
+        if n.kind == NodeKind.IndirectCall {
+            closH = this.emitExpr(n.a)
+            fnTy = this.stripOpt(this.lastType)
+            return this.emitIndirectCall(closH, fnTy, n.kids, n.line)
         }
         # Unary
         if n.kind == NodeKind.Unary {
@@ -5162,6 +5439,12 @@ entry:
     }
 
     func emitCall(n: Node) -> str {
+        if this.isVarActive(n.s1) && upIsFnType(this.stripOpt(this.varTypes[n.s1])) {
+            ft = this.stripOpt(this.varTypes[n.s1])
+            closH = this.nextTmp()
+            this.emit(closH + " = load i64, ptr " + this.varPtrs[n.s1])
+            return this.emitIndirectCall(closH, ft, n.kids, n.line)
+        }
         name = this.canonName(n.s1)
         if name == "print" {
             for i in range(len(n.kids)) {

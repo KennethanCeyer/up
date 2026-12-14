@@ -146,10 +146,11 @@ class Parser {
 
     func parseTypeStr() -> str {
         t = this.cur()
-        # Tuple type `(A, B)`
-        if t.kind == TokKind.LParen {
+        # Function type `func(A, B) -> R`
+        if t.kind == TokKind.KwFunc && this.peek(1).kind == TokKind.LParen {
             this.adv()
-            res = "("
+            this.adv()
+            res = "fn("
             idx = 0
             while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
                 if idx > 0 { res += "," }
@@ -158,7 +159,35 @@ class Parser {
                 if this.cur().kind == TokKind.Comma { this.adv() } else { break }
             }
             this.expect(TokKind.RParen)
-            res += ")"
+            retT = "nil"
+            if this.cur().kind == TokKind.Arrow {
+                this.adv()
+                retT = this.parseTypeStr()
+            }
+            res = res + ")->" + retT
+            if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+            return res
+        }
+        # Tuple type `(A, B)` or Function type `(A, B) -> R`
+        if t.kind == TokKind.LParen {
+            this.adv()
+            inner = ""
+            idx = 0
+            while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                if idx > 0 { inner += "," }
+                inner += this.parseTypeStr()
+                idx += 1
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            this.expect(TokKind.RParen)
+            if this.cur().kind == TokKind.Arrow {
+                this.adv()
+                retT = this.parseTypeStr()
+                res = "fn(" + inner + ")->" + retT
+                if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+                return res
+            }
+            res = "(" + inner + ")"
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
@@ -1211,6 +1240,18 @@ class Parser {
                     expr = cid
                     continue
                 }
+                if t.line == en.line {
+                    this.adv()
+                    cid2 = this.addNode(NodeKind.IndirectCall, "", "", 0, expr, -1, -1, t.line, t.file)
+                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                        arg2 = this.parseExpr()
+                        this.pushKid(cid2, arg2)
+                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                    }
+                    this.expect(TokKind.RParen)
+                    expr = cid2
+                    continue
+                }
                 break
             }
             if t.kind == TokKind.Dot {
@@ -1355,8 +1396,86 @@ class Parser {
             this.pushKid(qid, takeE)
             return qid
         }
-        # Parenthesized expr or tuple literal `(a, b, ...)`
+        # Function / closure literal `func(x: int) -> int { ... }` or `func(x: int) => x * 2`
+        if t.kind == TokKind.KwFunc && this.peek(1).kind == TokKind.LParen {
+            this.adv()
+            this.adv()
+            lid = this.addNode(NodeKind.Lambda, "", "", 0, -1, -1, -1, t.line, t.file)
+            while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                pn = this.expect(TokKind.Ident).val
+                pt = ""
+                if this.cur().kind == TokKind.Colon {
+                    this.adv()
+                    pt = this.parseTypeStr()
+                }
+                this.pushS(lid, pn)
+                this.pushT(lid, pt)
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            this.expect(TokKind.RParen)
+            if this.cur().kind == TokKind.Arrow {
+                this.adv()
+                this.nodes[lid].s2 = this.parseTypeStr()
+            }
+            if this.cur().kind == TokKind.FatArrow {
+                this.adv()
+                this.nodes[lid].i1 = 1
+                this.nodes[lid].a = this.parseExpr()
+            } else {
+                this.nodes[lid].i1 = 0
+                this.nodes[lid].a = this.parseBlock(0)
+            }
+            return lid
+        }
+        # Parenthesized lambda `(x: int, y: int) => expr`, `() => expr`, or grouped/tuple expr
         if t.kind == TokKind.LParen {
+            savePos = this.pos
+            saveErrLen = len(this.errs)
+            saveDiagLen = len(this.diags)
+            this.adv()
+            lamOk = true
+            lNames = list<str>()
+            lTypes = list<str>()
+            while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                if this.cur().kind != TokKind.Ident { lamOk = false; break }
+                pn = this.adv().val
+                pt = ""
+                if this.cur().kind == TokKind.Colon {
+                    this.adv()
+                    pt = this.parseTypeStr()
+                }
+                lNames.push(pn)
+                lTypes.push(pt)
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            lRet = ""
+            if lamOk && this.cur().kind == TokKind.RParen {
+                this.adv()
+                if this.cur().kind == TokKind.Arrow {
+                    this.adv()
+                    lRet = this.parseTypeStr()
+                }
+                if this.cur().kind == TokKind.FatArrow {
+                    this.adv()
+                    lid = this.addNode(NodeKind.Lambda, "", lRet, 0, -1, -1, -1, t.line, t.file)
+                    for li in range(len(lNames)) {
+                        this.pushS(lid, lNames[li])
+                        this.pushT(lid, lTypes[li])
+                    }
+                    if this.cur().kind == TokKind.LBrace {
+                        this.nodes[lid].i1 = 0
+                        this.nodes[lid].a = this.parseBlock(0)
+                    } else {
+                        this.nodes[lid].i1 = 1
+                        this.nodes[lid].a = this.parseExpr()
+                    }
+                    return lid
+                }
+            }
+            # Not a lambda — restore and parse as parenthesized expression or tuple literal
+            this.pos = savePos
+            while len(this.errs) > saveErrLen { this.errs.pop() }
+            while len(this.diags) > saveDiagLen { this.diags.pop() }
             this.adv()
             first = this.parseExpr()
             if this.cur().kind == TokKind.Comma {
@@ -1401,6 +1520,22 @@ class Parser {
             return mid
         }
         if t.kind == TokKind.Ident {
+            # Single-parameter arrow lambda: `x => x * 2` or `x => { ... }`
+            if this.peek(1).kind == TokKind.FatArrow {
+                pn = this.adv().val
+                this.adv()
+                lid = this.addNode(NodeKind.Lambda, "", "", 0, -1, -1, -1, t.line, t.file)
+                this.pushS(lid, pn)
+                this.pushT(lid, "")
+                if this.cur().kind == TokKind.LBrace {
+                    this.nodes[lid].i1 = 0
+                    this.nodes[lid].a = this.parseBlock(0)
+                } else {
+                    this.nodes[lid].i1 = 1
+                    this.nodes[lid].a = this.parseExpr()
+                }
+                return lid
+            }
             name = this.adv().val
             if (name == "list" || name == "Map" || name == "Set") && this.cur().kind == TokKind.Lt {
                 this.adv()

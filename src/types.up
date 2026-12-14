@@ -367,6 +367,66 @@ func upIsFloatType(t: str) -> bool {
     return t == "float" || t == "float32" || t == "float64"
 }
 
+func upIsFnType(t: str) -> bool {
+    return t.startsWith("fn(") && t.contains(")->")
+}
+
+func upFnFindCloseParen(t: str) -> int {
+    depth = 0
+    for i in range(len(t)) {
+        b = t.byteAt(i)
+        if b == 40 { depth += 1 }
+        else if b == 41 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    return -1
+}
+
+func upFnParamTypes(t: str) -> list<str> {
+    out = list<str>()
+    if !upIsFnType(t) { return out }
+    rp = upFnFindCloseParen(t)
+    if rp <= 3 { return out }
+    inner = t.readN(3, rp - 3).toStr().trim()
+    if inner == "" { return out }
+    depth = 0
+    start = 0
+    for i in range(len(inner)) {
+        b = inner.byteAt(i)
+        if b == 40 || b == 60 || b == 91 { depth += 1 }
+        else if b == 41 || b == 62 || b == 93 { depth -= 1 }
+        else if b == 44 && depth == 0 {
+            seg = inner.readN(start, i - start).toStr().trim()
+            if seg != "" { out.push(seg) }
+            start = i + 1
+        }
+    }
+    last = inner.readN(start, len(inner) - start).toStr().trim()
+    if last != "" { out.push(last) }
+    return out
+}
+
+func upFnRetType(t: str) -> str {
+    if !upIsFnType(t) { return "nil" }
+    rp = upFnFindCloseParen(t)
+    if rp < 0 || rp + 3 > len(t) { return "nil" }
+    return t.readN(rp + 3, len(t) - (rp + 3)).toStr().trim()
+}
+
+func upMakeFnType(pts: list<str>, ret: str) -> str {
+    sb = StrBuf()
+    sb.append("fn(")
+    for i in range(len(pts)) {
+        if i > 0 { sb.append(",") }
+        sb.append(pts[i])
+    }
+    sb.append(")->")
+    if ret == "" { sb.append("nil") } else { sb.append(ret) }
+    return sb.str()
+}
+
 class Symbol {
     kind: str
     name: str
@@ -424,6 +484,11 @@ class TypeChecker {
     symbols: list<Symbol>
     errs: list<str>
     diags: list<Diag>
+    lambdaCaps: Map<int, list<str>>
+    lambdaCapTypes: Map<int, list<str>>
+    lambdaNames: Map<int, str>
+    lambdaCounter: int
+    expectedFnHint: str
 
     func init(p: Parser) {
         this.p = p
@@ -466,6 +531,11 @@ class TypeChecker {
         this.symbols = list<Symbol>()
         this.errs = list<str>()
         this.diags = list<Diag>()
+        this.lambdaCaps = Map<int, list<str>>()
+        this.lambdaCapTypes = Map<int, list<str>>()
+        this.lambdaNames = Map<int, str>()
+        this.lambdaCounter = 0
+        this.expectedFnHint = ""
     }
 
     func addErrNode(code: str, msg: str, help: str, nd: Node) -> nil {
@@ -1071,7 +1141,12 @@ class TypeChecker {
         }
         if n.kind == NodeKind.VarAssign {
             if n.s2 != "" { this.checkTypeName(n.s2, n) }
+            prevHint = this.expectedFnHint
+            if upIsFnType(this.stripOpt(n.s2)) {
+                this.expectedFnHint = this.stripOpt(n.s2)
+            }
             rt = this.inferExpr(n.a)
+            this.expectedFnHint = prevHint
             isConstDecl = n.c == 1
             if !isConstDecl && ((this.isVarActive(n.s1) && this.varConst.has(n.s1) && this.varConst[n.s1] == 1) || (!this.isVarActive(n.s1) && this.constTypes.has(n.s1))) {
                 this.addErrNode("E_CONST_MUT", "cannot reassign immutable const variable '" + n.s1 + "'", "declare '" + n.s1 + "' without 'const' if it needs to be mutated", n)
@@ -1197,7 +1272,12 @@ class TypeChecker {
         }
         if n.kind == NodeKind.ReturnStmt {
             if n.a >= 0 {
+                prevHint = this.expectedFnHint
+                if upIsFnType(this.stripOpt(this.curFnRet)) {
+                    this.expectedFnHint = this.stripOpt(this.curFnRet)
+                }
                 rt = this.inferExpr(n.a)
+                this.expectedFnHint = prevHint
                 if this.curFnRet != "" && this.curFnRet != "nil" && !this.typesCompat(this.curFnRet, rt) {
                     valNd = this.p.nodes[n.a]
                     this.addErrNote(
@@ -1313,6 +1393,11 @@ class TypeChecker {
         if n.kind == NodeKind.Ident {
             if this.isVarActive(n.s1) { return this.vars[n.s1] }
             if this.constTypes.has(n.s1) { return this.constTypes[n.s1] }
+            if this.fnRets.has(n.s1) {
+                pts = list<str>()
+                if this.fnParamTypes.has(n.s1) { pts = this.fnParamTypes[n.s1] }
+                return upMakeFnType(pts, this.fnRets[n.s1])
+            }
             if !this.isKnownSymbol(n.s1) {
                 sug = diagSuggest(n.s1, this.collectActiveVarNames())
                 hp = ""
@@ -1358,8 +1443,42 @@ class TypeChecker {
             return lt
         }
         if n.kind == NodeKind.Call {
+            # Propagate expected function parameter types into lambda arguments!
+            expPts = list<str>()
+            hasExpPts = false
+            if this.isVarActive(n.s1) && upIsFnType(this.stripOpt(this.vars[n.s1])) {
+                expPts = upFnParamTypes(this.stripOpt(this.vars[n.s1]))
+                hasExpPts = true
+            } else if this.fnParamTypes.has(n.s1) {
+                expPts = this.fnParamTypes[n.s1]
+                hasExpPts = true
+            }
             argTypes = list<str>()
-            for i in range(len(n.kids)) { argTypes.push(this.inferExpr(n.kids[i])) }
+            for i in range(len(n.kids)) {
+                prevH = this.expectedFnHint
+                if hasExpPts && i < len(expPts) && upIsFnType(this.stripOpt(expPts[i])) {
+                    this.expectedFnHint = this.stripOpt(expPts[i])
+                } else {
+                    this.expectedFnHint = ""
+                }
+                argTypes.push(this.inferExpr(n.kids[i]))
+                this.expectedFnHint = prevH
+            }
+            # Direct call to a function-typed local variable or parameter (`f(x)`)!
+            if this.isVarActive(n.s1) && upIsFnType(this.stripOpt(this.vars[n.s1])) {
+                ft = this.stripOpt(this.vars[n.s1])
+                pts = upFnParamTypes(ft)
+                if len(argTypes) != len(pts) {
+                    this.addErrNode("E_ARITY_MISMATCH", "function value '" + n.s1 + "' expects " + str(len(pts)) + " argument(s), got " + str(len(argTypes)), "", n)
+                } else {
+                    for ai in range(len(argTypes)) {
+                        if !this.typesCompat(pts[ai], argTypes[ai]) {
+                            this.addErrNode("E_TYPE_MISMATCH", "argument " + str(ai + 1) + " of '" + n.s1 + "' expects " + pts[ai] + ", got " + argTypes[ai], "", this.p.nodes[n.kids[ai]])
+                        }
+                    }
+                }
+                return upFnRetType(ft)
+            }
             if n.s1 == "str" || n.s1 == "format" || n.s1 == "input" || n.s1 == "read_line" || n.s1 == "readLine" || n.s1 == "chr" || n.s1 == "typeof" || n.s1 == "stacktrace" || n.s1 == "__upFmtSpec" || n.s1 == "__upTplFilter" || n.s1 == "format_float" || n.s1 == "formatFloat" { return "str" }
             if n.s1 == "copy" {
                 if len(argTypes) >= 1 && argTypes[0].startsWith("Frozen<") {
@@ -1973,6 +2092,39 @@ class TypeChecker {
             if (upIsIntType(tt) && upIsFloatType(ft)) || (upIsFloatType(tt) && upIsIntType(ft)) { return "float" }
             return tt
         }
+        if n.kind == NodeKind.Lambda {
+            return this.inferLambda(id)
+        }
+        if n.kind == NodeKind.IndirectCall {
+            ct = this.stripOpt(this.inferExpr(n.a))
+            expPts = list<str>()
+            if upIsFnType(ct) { expPts = upFnParamTypes(ct) }
+            argTypes = list<str>()
+            for i in range(len(n.kids)) {
+                prevH = this.expectedFnHint
+                if i < len(expPts) && upIsFnType(this.stripOpt(expPts[i])) {
+                    this.expectedFnHint = this.stripOpt(expPts[i])
+                } else {
+                    this.expectedFnHint = ""
+                }
+                argTypes.push(this.inferExpr(n.kids[i]))
+                this.expectedFnHint = prevH
+            }
+            if !upIsFnType(ct) {
+                this.addErrNode("E_TYPE_MISMATCH", "cannot call value of non-function type " + ct, "callee must have function type `(A) -> R`", n)
+                return "unknown"
+            }
+            if len(argTypes) != len(expPts) {
+                this.addErrNode("E_ARITY_MISMATCH", "function value expects " + str(len(expPts)) + " argument(s), got " + str(len(argTypes)), "", n)
+            } else {
+                for ai in range(len(argTypes)) {
+                    if !this.typesCompat(expPts[ai], argTypes[ai]) {
+                        this.addErrNode("E_TYPE_MISMATCH", "argument " + str(ai + 1) + " expects " + expPts[ai] + ", got " + argTypes[ai], "", this.p.nodes[n.kids[ai]])
+                    }
+                }
+            }
+            return upFnRetType(ct)
+        }
         if n.kind == NodeKind.ListLit {
             if len(n.kids) > 0 {
                 et = this.inferExpr(n.kids[0])
@@ -1997,5 +2149,140 @@ class TypeChecker {
             return "Map<" + kt + "," + vt + ">"
         }
         return "int"
+    }
+
+    func collectLambdaCaps(nid: int, bound: Map<str, int>, seen: Map<str, int>, caps: list<str>, capTypes: list<str>) -> nil {
+        if nid < 0 || nid >= len(this.p.nodes) { return }
+        nd = this.p.nodes[nid]
+        if nd.kind == NodeKind.Ident {
+            nm = nd.s1
+            if !bound.has(nm) && !seen.has(nm) && this.isVarActive(nm) {
+                seen[nm] = 1
+                caps.push(nm)
+                capTypes.push(this.vars[nm])
+            }
+            return
+        }
+        if nd.kind == NodeKind.Call {
+            nm = nd.s1
+            if !bound.has(nm) && !seen.has(nm) && this.isVarActive(nm) && upIsFnType(this.stripOpt(this.vars[nm])) {
+                seen[nm] = 1
+                caps.push(nm)
+                capTypes.push(this.vars[nm])
+            }
+            for i in range(len(nd.kids)) { this.collectLambdaCaps(nd.kids[i], bound, seen, caps, capTypes) }
+            return
+        }
+        if nd.kind == NodeKind.VarAssign {
+            this.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+            bound[nd.s1] = 1
+            return
+        }
+        if nd.kind == NodeKind.Lambda {
+            innerBound = Map<str, int>()
+            bks = bound.keys()
+            for bi in range(len(bks)) { innerBound[bks[bi]] = 1 }
+            for pi in range(len(nd.slist)) { innerBound[nd.slist[pi]] = 1 }
+            this.collectLambdaCaps(nd.a, innerBound, seen, caps, capTypes)
+            return
+        }
+        if nd.kind == NodeKind.ForStmt {
+            this.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+            this.collectLambdaCaps(nd.b, bound, seen, caps, capTypes)
+            innerB = Map<str, int>()
+            bks = bound.keys()
+            for bi in range(len(bks)) { innerB[bks[bi]] = 1 }
+            if nd.s1 != "" { innerB[nd.s1] = 1 }
+            if nd.s2 != "" { innerB[nd.s2] = 1 }
+            this.collectLambdaCaps(nd.c, innerB, seen, caps, capTypes)
+            return
+        }
+        if nd.a >= 0 { this.collectLambdaCaps(nd.a, bound, seen, caps, capTypes) }
+        if nd.b >= 0 { this.collectLambdaCaps(nd.b, bound, seen, caps, capTypes) }
+        if nd.c >= 0 { this.collectLambdaCaps(nd.c, bound, seen, caps, capTypes) }
+        for i in range(len(nd.kids)) { this.collectLambdaCaps(nd.kids[i], bound, seen, caps, capTypes) }
+    }
+
+    func findBlockReturnType(bid: int) -> str {
+        if bid < 0 || bid >= len(this.p.nodes) { return "nil" }
+        nd = this.p.nodes[bid]
+        if nd.kind == NodeKind.ReturnStmt && nd.a >= 0 {
+            return this.inferExpr(nd.a)
+        }
+        if nd.kind == NodeKind.Block {
+            for i in range(len(nd.kids)) {
+                rt = this.findBlockReturnType(nd.kids[i])
+                if rt != "nil" { return rt }
+            }
+        }
+        if nd.kind == NodeKind.IfStmt {
+            r1 = this.findBlockReturnType(nd.b)
+            if r1 != "nil" { return r1 }
+            if nd.c >= 0 { return this.findBlockReturnType(nd.c) }
+        }
+        return "nil"
+    }
+
+    func inferLambda(nid: int) -> str {
+        nd = this.p.nodes[nid]
+        if !this.lambdaNames.has(nid) {
+            this.lambdaNames[nid] = "__up_lam_" + str(this.lambdaCounter)
+            this.lambdaCounter += 1
+        }
+        # Resolve parameter types from annotations or contextual hint
+        hintPts = list<str>()
+        hintRet = ""
+        if upIsFnType(this.expectedFnHint) {
+            hintPts = upFnParamTypes(this.expectedFnHint)
+            hintRet = upFnRetType(this.expectedFnHint)
+        }
+        finalPts = list<str>()
+        for i in range(len(nd.slist)) {
+            pt = ""
+            if i < len(nd.tlist) { pt = nd.tlist[i] }
+            if pt == "" && i < len(hintPts) { pt = hintPts[i] }
+            if pt == "" { pt = "int" }
+            finalPts.push(pt)
+            if i < len(nd.tlist) { nd.tlist[i] = pt }
+        }
+        # Collect outer captured variables BEFORE pushing lambda params
+        bound = Map<str, int>()
+        for i in range(len(nd.slist)) { bound[nd.slist[i]] = 1 }
+        seen = Map<str, int>()
+        caps = list<str>()
+        capTypes = list<str>()
+        this.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+        this.lambdaCaps[nid] = caps
+        this.lambdaCapTypes[nid] = capTypes
+
+        # Type-check lambda body in a child scope with parameters bound
+        prevRet = this.curFnRet
+        prevHint = this.expectedFnHint
+        expRet = nd.s2
+        if expRet == "" && hintRet != "" { expRet = hintRet }
+        this.curFnRet = expRet
+        this.expectedFnHint = ""
+        if upIsFnType(this.stripOpt(expRet)) { this.expectedFnHint = this.stripOpt(expRet) }
+        this.pushScope()
+        for i in range(len(nd.slist)) {
+            this.bindVarAt(nd.slist[i], finalPts[i], nd.file, nd.line, nd.col)
+        }
+        inferredRet = expRet
+        if nd.i1 == 1 {
+            bt = this.inferExpr(nd.a)
+            if inferredRet == "" { inferredRet = bt }
+        } else {
+            this.checkStmt(nd.a)
+            if inferredRet == "" {
+                inferredRet = this.findBlockReturnType(nd.a)
+            }
+        }
+        if inferredRet == "" { inferredRet = "nil" }
+        this.popScope()
+        this.curFnRet = prevRet
+        this.expectedFnHint = prevHint
+        nd.s2 = inferredRet
+        nd.s1 = this.lambdaNames[nid]
+        return upMakeFnType(finalPts, inferredRet)
     }
 }

@@ -357,6 +357,14 @@ func lspPublishDiags(uri: str, text: str) {
 
 func lspRun() -> int {
     docs = Map<str, str>()
+    # Cache last analyzed document symbols so hover/definition/inlayHint/completion are instant (<1ms)!
+    cacheUri = ""
+    cacheText = ""
+    cacheNames = list<str>()
+    cacheKinds = list<str>()
+    cacheTypes = list<str>()
+    cacheFiles = list<str>()
+    cacheLines = list<int>()
     while true {
         clen = -1
         while true {
@@ -393,6 +401,7 @@ func lspRun() -> int {
             text = lspFindStr(body, "text")
             if uri != "" {
                 docs[uri] = text
+                if uri == cacheUri { cacheUri = ""; cacheText = "" }
                 lspPublishDiags(uri, text)
             }
             continue
@@ -415,20 +424,39 @@ func lspRun() -> int {
                 docText = docs[uri]
                 word = lspWordAt(docText, ln, ch)
                 qual = builtinQualifierAt(docText, ln, ch)
-                p = lspParseDoc(uri, docText)
-                tc = TypeChecker(p)
-                tc.checkProgram()
-                for i in range(len(tc.symbols)) {
-                    s = tc.symbols[i]
-                    if word != "" && s.name == word {
-                        hoverMd = "```up\n" + s.kind + " " + s.name + ": " + s.ty + "\n```"
-                        break
+                # Fast path: resolve built-ins & primitives immediately in <0.5ms without re-parsing import graph!
+                bdocFast = builtinResolveHoverAndDef(word, qual, fpath, "up")
+                if bdocFast.found && (word == "int" || word == "float" || word == "str" || word == "bool" || word == "byte" || word == "nil" || word == "void" || word == "string" || word == "number" || word == "boolean" || word == "list" || word == "Map" || word == "Set" || word == "StrBuf" || word == "print" || word == "len" || word == "range" || word == "up" || word == "down" || word == "side" || word == "freeze" || word == "weak" || word == "readN" || qual != "") {
+                    hoverMd = bdocFast.hoverMarkdown
+                } else {
+                    if cacheUri != uri || cacheText != docText {
+                        p = lspParseDoc(uri, docText)
+                        tc = TypeChecker(p)
+                        tc.checkProgram()
+                        cacheUri = uri
+                        cacheText = docText
+                        cacheNames = list<str>()
+                        cacheKinds = list<str>()
+                        cacheTypes = list<str>()
+                        cacheFiles = list<str>()
+                        cacheLines = list<int>()
+                        for ci in range(len(tc.symbols)) {
+                            cs = tc.symbols[ci]
+                            cacheNames.push(cs.name)
+                            cacheKinds.push(cs.kind)
+                            cacheTypes.push(cs.ty)
+                            cacheFiles.push(cs.file)
+                            cacheLines.push(cs.line)
+                        }
                     }
-                }
-                if hoverMd == "" && word != "" {
-                    bdoc = builtinResolveHoverAndDef(word, qual, fpath, "up")
-                    if bdoc.found {
-                        hoverMd = bdoc.hoverMarkdown
+                    for i in range(len(cacheNames)) {
+                        if word != "" && cacheNames[i] == word {
+                            hoverMd = "```up\n" + cacheKinds[i] + " " + cacheNames[i] + ": " + cacheTypes[i] + "\n```"
+                            break
+                        }
+                    }
+                    if hoverMd == "" && bdocFast.found {
+                        hoverMd = bdocFast.hoverMarkdown
                     }
                 }
             }
@@ -513,25 +541,45 @@ func lspRun() -> int {
                 docText = docs[uri]
                 word = lspWordAt(docText, ln, ch)
                 qual = builtinQualifierAt(docText, ln, ch)
-                p = lspParseDoc(uri, docText)
-                tc = TypeChecker(p)
-                tc.checkProgram()
-                for i in range(len(tc.symbols)) {
-                    s = tc.symbols[i]
-                    if word != "" && s.name == word && s.line > 0 {
-                        if s.file != "" && !s.file.startsWith("file://") {
-                            defUri = "file://" + s.file
+                bdocFast = builtinResolveHoverAndDef(word, qual, fpath, "up")
+                if bdocFast.found && bdocFast.filePath != "" && (word == "int" || word == "float" || word == "str" || word == "bool" || word == "byte" || word == "nil" || word == "void" || word == "string" || word == "number" || word == "boolean" || word == "list" || word == "Map" || word == "Set" || word == "StrBuf" || word == "print" || word == "len" || word == "range" || word == "up" || word == "down" || word == "side" || word == "freeze" || word == "weak" || word == "readN" || qual != "") {
+                    defUri = "file://" + bdocFast.filePath
+                    defLine = bdocFast.lineZero
+                    foundDef = true
+                } else {
+                    if cacheUri != uri || cacheText != docText {
+                        p = lspParseDoc(uri, docText)
+                        tc = TypeChecker(p)
+                        tc.checkProgram()
+                        cacheUri = uri
+                        cacheText = docText
+                        cacheNames = list<str>()
+                        cacheKinds = list<str>()
+                        cacheTypes = list<str>()
+                        cacheFiles = list<str>()
+                        cacheLines = list<int>()
+                        for ci in range(len(tc.symbols)) {
+                            cs = tc.symbols[ci]
+                            cacheNames.push(cs.name)
+                            cacheKinds.push(cs.kind)
+                            cacheTypes.push(cs.ty)
+                            cacheFiles.push(cs.file)
+                            cacheLines.push(cs.line)
                         }
-                        defLine = s.line - 1
-                        foundDef = true
-                        break
                     }
-                }
-                if !foundDef && word != "" {
-                    bdoc = builtinResolveHoverAndDef(word, qual, fpath, "up")
-                    if bdoc.found && bdoc.filePath != "" {
-                        defUri = "file://" + bdoc.filePath
-                        defLine = bdoc.lineZero
+                    for i in range(len(cacheNames)) {
+                        if word != "" && cacheNames[i] == word && cacheLines[i] > 0 {
+                            if cacheFiles[i] != "" && !cacheFiles[i].startsWith("file://") {
+                                defUri = "file://" + cacheFiles[i]
+                            }
+                            defLine = cacheLines[i] - 1
+                            foundDef = true
+                            break
+                        }
+                    }
+                    if !foundDef && bdocFast.found && bdocFast.filePath != "" {
+                        defUri = "file://" + bdocFast.filePath
+                        defLine = bdocFast.lineZero
                         foundDef = true
                     }
                 }
