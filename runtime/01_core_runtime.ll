@@ -111,6 +111,7 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 @up_fp_waiters     = internal global i32 0, align 64
 @up_fp_notified    = internal global i32 0, align 4
 @up_fp_nworkers    = internal global i32 0, align 64
+@up_fp_busy        = internal global i32 0, align 64
 @up_fp_stop        = internal global i8 0, align 4
 @up_fp_tids        = internal global [32 x i64] zeroinitializer, align 8
 @up_fp_help_depth  = internal thread_local global i32 0, align 4
@@ -2336,6 +2337,7 @@ steal_next:
   br label %steal_loop
 run_batch:
   %nb = phi i64 [ %got_own, %loop ], [ %got_mq, %try_mq ], [ %got_st, %steal_body ]
+  %busy_inc = atomicrmw add ptr @up_fp_busy, i32 1 seq_cst, align 4
   %wt_h = load atomic i32, ptr @up_fp_waiters monotonic, align 4
   %nw_h = load atomic i32, ptr @up_fp_nworkers monotonic, align 4
   %need_w = icmp sgt i32 %wt_h, 0
@@ -2349,10 +2351,15 @@ chk_handoff:
   %more_mq = icmp sgt i64 %rem_mq, 0
   br i1 %more_mq, label %do_handoff_sel, label %run_loop
 do_handoff_sel:
+  %busy_h = load atomic i32, ptr @up_fp_busy monotonic, align 4
+  %idle_h = sub i32 %nw_h, %busy_h
+  %idle_h64 = sext i32 %idle_h to i64
+  %short_h = icmp slt i64 %idle_h64, %rem_mq
   %sp_h = load atomic i32, ptr @up_fp_spinning monotonic, align 4
   %no_sp = icmp sle i32 %sp_h, 0
   %big_rem = icmp sge i64 %rem_mq, 64
-  %ok_h = or i1 %no_sp, %big_rem
+  %ok_h0 = or i1 %no_sp, %big_rem
+  %ok_h = and i1 %ok_h0, %short_h
   br i1 %ok_h, label %do_handoff_go, label %run_loop
 do_handoff_go:
   br i1 %need_w, label %do_handoff, label %do_handoff_spawn
@@ -2365,7 +2372,10 @@ do_handoff_spawn:
 run_loop:
   %ri = phi i64 [ 0, %run_batch ], [ 0, %chk_handoff ], [ 0, %do_handoff_sel ], [ 0, %do_handoff ], [ 0, %do_handoff_spawn ], [ %ri_n, %run_body ]
   %rdone = icmp uge i64 %ri, %nb
-  br i1 %rdone, label %loop, label %run_body
+  br i1 %rdone, label %run_done, label %run_body
+run_done:
+  %busy_dec = atomicrmw sub ptr @up_fp_busy, i32 1 seq_cst, align 4
+  br label %loop
 run_body:
   %jp = getelementptr %UpFlowJob, ptr %batch, i64 %ri
   %fnp = getelementptr %UpFlowJob, ptr %jp, i32 0, i32 0
@@ -2467,6 +2477,7 @@ do_init:
   store atomic i32 0, ptr @up_fp_waiters release, align 4
   store atomic i32 0, ptr @up_fp_notified release, align 4
   store atomic i32 0, ptr @up_fp_nworkers release, align 4
+  store atomic i32 0, ptr @up_fp_busy release, align 4
   store atomic i8 0, ptr @up_fp_stop release, align 1
   br label %init_sh
 init_sh:
@@ -2542,6 +2553,7 @@ reset_all:
   store atomic i32 0, ptr @up_fp_notified release, align 4
   store atomic i8 0, ptr @up_fp_stop release, align 1
   store atomic i32 0, ptr @up_fp_nworkers release, align 4
+  store atomic i32 0, ptr @up_fp_busy release, align 4
   store atomic i8 0, ptr @up_fp_inited release, align 1
   br label %done
 done:
@@ -2588,7 +2600,18 @@ mq_wake_chk:
 mq_nw_chk:
   %nw_m = load atomic i32, ptr @up_fp_nworkers monotonic, align 4
   %is_nw0 = icmp eq i32 %nw_m, 0
-  br i1 %is_nw0, label %mq_spawn0, label %done
+  br i1 %is_nw0, label %mq_spawn0, label %mq_sp_chk
+mq_sp_chk:
+  %under_cap = icmp ult i32 %nw_m, 8
+  br i1 %under_cap, label %mq_need_chk, label %done
+mq_need_chk:
+  %busy_m = load atomic i32, ptr @up_fp_busy monotonic, align 4
+  %idle_m = sub i32 %nw_m, %busy_m
+  %idle_m64 = sext i32 %idle_m to i64
+  %mh_m = load atomic i64, ptr @up_fp_mq_head monotonic, align 8
+  %rem_m = sub i64 %mt1, %mh_m
+  %need_sp_m = icmp slt i64 %idle_m64, %rem_m
+  br i1 %need_sp_m, label %mq_spawn0, label %done
 mq_spawn0:
   call void @up_fp_spawn_one_worker()
   ret void

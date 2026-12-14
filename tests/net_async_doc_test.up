@@ -392,3 +392,83 @@ test "annotations reflect introspection and safe tryReadAll" {
     assertFalse(reflect.invoke("missingHandler", c3))
     assertFalse(reflect.invokeId(999999, c3))
 }
+
+func spacedBlockingFlow(started: int, delayMs: int) -> int {
+    atomic.add(started, 1)
+    time.sleepMs(delayMs)
+    return 1
+}
+
+test "upflow spawns additional workers when existing workers are busy, plus fdq and zero-alloc socket echo" {
+    # Regression test for up_flow_spawn starvation when spaced blocking flows arrive while existing workers are busy
+    started = atomic.new(0)
+    f0 = up spacedBlockingFlow(started, 150)
+    time.sleepMs(15)
+    f1 = up spacedBlockingFlow(started, 150)
+    time.sleepMs(15)
+    f2 = up spacedBlockingFlow(started, 150)
+    time.sleepMs(15)
+    f3 = up spacedBlockingFlow(started, 150)
+    time.sleepMs(40)
+    assertEq(atomic.load(started), 4)
+    assertEq((down f0) + (down f1) + (down f2) + (down f3), 4)
+    atomic.free(started)
+
+    # Lock-free fd handoff queue
+    q = asyncio.fdqNew(32)
+    assertTrue(q != 0)
+    assertEq(asyncio.fdqPop(q), -1)
+    assertTrue(asyncio.fdqPush(q, 11))
+    assertTrue(asyncio.fdqPush(q, 22))
+    assertEq(asyncio.fdqPop(q), 11)
+    assertEq(asyncio.fdqPop(q), 22)
+    assertEq(asyncio.fdqPop(q), -1)
+    asyncio.fdqFree(q)
+
+    # Zero-alloc TCP echoOnceFd and WebSocket wsEchoFd (fast path + lossless -3 fallback)
+    lfd = net.listenReuse("127.0.0.1", 0, 16)
+    port = net.port(lfd)
+    cfd = net.connect("127.0.0.1", port)
+    sfd = net.acceptNb(lfd)
+    assertTrue(sfd >= 0)
+
+    net.writeAllFd(cfd, "ping-tcp")
+    time.sleepMs(5)
+    assertEq(net.echoOnceFd(sfd, 1024), 8)
+    assertEq(net.readFd(cfd, 64), "ping-tcp")
+
+    # Masked RFC 6455 text frame ("hi" masked with 0x11 0x22 0x33 0x44)
+    sb = StrBuf()
+    sb.appendByte(byte(129))
+    sb.appendByte(byte(130))
+    sb.appendByte(byte(17))
+    sb.appendByte(byte(34))
+    sb.appendByte(byte(51))
+    sb.appendByte(byte(68))
+    sb.appendByte(byte(104 ^ 17))
+    sb.appendByte(byte(105 ^ 34))
+    net.writeAllFd(cfd, sb.str())
+    time.sleepMs(5)
+    assertEq(net.wsEchoFd(sfd, 1024), 1)
+    wsResp = net.readFd(cfd, 64)
+    assertEq(len(wsResp), 4)
+    assertEq(wsResp.readN(2, 2).toStr(), "hi")
+
+    # Control frame (Close opcode 8) triggers lossless -3 fallback with raw bytes available via net.lastReadBuf()
+    sbClose = StrBuf()
+    sbClose.appendByte(byte(136))
+    sbClose.appendByte(byte(128))
+    sbClose.appendByte(byte(1))
+    sbClose.appendByte(byte(2))
+    sbClose.appendByte(byte(3))
+    sbClose.appendByte(byte(4))
+    net.writeAllFd(cfd, sbClose.str())
+    time.sleepMs(5)
+    assertEq(net.wsEchoFd(sfd, 1024), -3)
+    rawClose = net.lastReadBuf()
+    assertEq(len(rawClose), 6)
+
+    net.closeFd(cfd)
+    net.closeFd(sfd)
+    net.closeFd(lfd)
+}
