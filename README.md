@@ -8,6 +8,15 @@
   A compiled systems language built on LLVM 18 with scope-based memory, native concurrency, and an interactive REPL.
 </p>
 
+<p align="center">
+  <img src="./docs/assets/demo_dark.svg#gh-dark-mode-only" width="680" alt="up coding and execution demo" />
+  <img src="./docs/assets/demo_light.svg#gh-light-mode-only" width="680" alt="up coding and execution demo" />
+</p>
+
+<p align="center">
+  <sub>Writing parallel <code>up</code> / <code>down</code> code, running with <code>up run</code>, and compiling an LLVM <code>-O3</code> native binary. Recorded with <a href="https://github.com/KennethanCeyer/termrec">termrec</a>.</sub>
+</p>
+
 > [!WARNING]
 > **Experimental project under active development.** `up` is not finished and is not intended for production use. Language syntax, runtime internals, standard library packages, and compiler flags can change without notice.
 
