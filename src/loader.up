@@ -21,6 +21,39 @@ func loaderIsStdlib(modPath: str) -> bool {
     }
 }
 
+func loaderCanonPath(p: str) -> str {
+    if p == "" { return "" }
+    full = p
+    if !full.startsWith("/") {
+        cwd = os.cwd()
+        if cwd != "" {
+            full = cwd + "/" + full
+        }
+    }
+    parts = full.split("/")
+    stack = list<str>()
+    for i in range(len(parts)) {
+        seg = parts[i]
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if len(stack) > 0 { stack.pop() }
+            continue
+        }
+        stack.push(seg)
+    }
+    if len(stack) == 0 {
+        if full.startsWith("/") { return "/" }
+        return "."
+    }
+    sb = StrBuf()
+    if full.startsWith("/") { sb.append("/") }
+    for i in range(len(stack)) {
+        if i > 0 { sb.append("/") }
+        sb.append(stack[i])
+    }
+    return sb.str()
+}
+
 func loaderDirOf(p: str) -> str {
     n = len(p)
     i = n - 1
@@ -187,7 +220,19 @@ func loaderScanImportRefs(toks: list<Tok>) -> list<LoaderImportRef> {
         }
         if depth == 0 && tk == TokKind.KwImport {
             i += 1
-            if i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom) {
+            if i < n && toks[i].kind == TokKind.LBrace {
+                # Selective braced import: `import { A, B } from mod.path`
+                i += 1
+                while i < n && toks[i].kind != TokKind.RBrace && toks[i].kind != TokKind.EOF {
+                    i += 1
+                }
+                if i < n && toks[i].kind == TokKind.RBrace {
+                    i += 1
+                }
+                if i < n && toks[i].kind == TokKind.KwFrom {
+                    i += 1
+                }
+            } else if i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom) {
                 while i < n && toks[i].kind != TokKind.KwFrom && toks[i].kind != TokKind.EOF {
                     i += 1
                 }
@@ -242,8 +287,9 @@ func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, i
             diags.push(Diag("E_UNKNOWN_MODULE", "cannot resolve module '" + mp + "'", hint, mt.file, mt.line, mt.col, mt.startByte, mt.endByte))
             continue
         }
-        if visited.has(target) { continue }
-        visited[target] = 1
+        canonTarget = loaderCanonPath(target)
+        if visited.has(canonTarget) { continue }
+        visited[canonTarget] = 1
         subSrc = file.readAll(target)
         sources[target] = subSrc
         subRes = lexFileWithDiags(subSrc, target, 1, 1, 0)
@@ -258,7 +304,7 @@ func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, i
 func loaderParseWithImports(entryPath: str, entrySrc: str) -> Parser {
     rootDir = loaderDirOf(entryPath)
     visited = Map<str, int>()
-    visited[entryPath] = 1
+    visited[loaderCanonPath(entryPath)] = 1
     sources = Map<str, str>()
     sources[entryPath] = entrySrc
     if entryPath != "" { sources[""] = entrySrc }
@@ -308,10 +354,11 @@ func loaderCollectDepHashes(curFile: str, rootDir: str, visited: Map<str, int>, 
         if loaderIsStdlib(mp) { continue }
         target = loaderLocate(mp, curDir, rootDir)
         if target == "" { continue }
-        if visited.has(target) { continue }
-        visited[target] = 1
+        canonTarget = loaderCanonPath(target)
+        if visited.has(canonTarget) { continue }
+        visited[canonTarget] = 1
         subSrc = file.readAll(target)
-        acc.append(target)
+        acc.append(canonTarget)
         acc.append("|")
         acc.append(crypto.sha256(subSrc))
         acc.append("\n")
@@ -323,7 +370,7 @@ func loaderCollectDepHashes(curFile: str, rootDir: str, visited: Map<str, int>, 
 func loaderHashTransitiveDeps(entryPath: str, entryToks: list<Tok>) -> str {
     rootDir = loaderDirOf(entryPath)
     visited = Map<str, int>()
-    visited[entryPath] = 1
+    visited[loaderCanonPath(entryPath)] = 1
     acc = StrBuf()
     loaderCollectDepHashes(entryPath, rootDir, visited, entryToks, acc)
     return crypto.sha256(acc.str())

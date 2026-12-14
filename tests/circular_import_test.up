@@ -1,0 +1,329 @@
+# Regression test suite for C#-style circular imports:
+# - Path-canonicalized deduplication (relative, ./relative, absolute, subdirectory cycles)
+# - Order-independent multi-pass class/enum/function registration
+# - Cross-cycle single and multi-level class inheritance layout, managed fields, and runtime subtype dispatch
+# - Braced selective imports (`import { A, B } from mod`)
+# - Diamond + cycle dependency graphs
+# - Strong object cycles across circularly imported modules (micro-region reclamation)
+# - Clean rejection of class inheritance cycles (`E_INHERIT_CYCLE`)
+
+import os
+import file
+import process
+
+func circUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" { return envBin }
+    if file.exists("/tmp/up3") { return "/tmp/up3" }
+    if file.exists("./up") { return "./up" }
+    return "up"
+}
+
+func circMakeDir(tag: str) -> str {
+    d = "/tmp/up_circ_" + tag + "_" + str(os.pid())
+    process.exec("rm -rf '" + d + "'")
+    file.mkdirAll(d)
+    return d
+}
+
+test "circular import: 2-file cycle works identically via relative, dot-slash, and absolute entry paths" {
+    upBin = circUpBin()
+    dir = circMakeDir("paths")
+    cdir = dir + "/cache"
+
+    file.writeAll(dir + "/a.up", """import B, pingB from b
+
+class A {
+    id: int
+    peer: B?
+    func init(id: int) {
+        this.id = id
+        this.peer = nil
+    }
+}
+
+func pingA(n: int) -> int {
+    if n <= 0 { return 100 }
+    return pingB(n - 1) + 1
+}
+
+func main() {
+    a = A(1)
+    b = B(2)
+    a.peer = b
+    b.owner = weak(a)
+    print(a.peer.expect("b").id, b.owner.expect("a").lock().expect("alive").id, pingA(4))
+}
+""")
+
+    file.writeAll(dir + "/b.up", """import A, pingA from a
+
+class B {
+    id: int
+    owner: Weak<A>?
+    func init(id: int) {
+        this.id = id
+        this.owner = nil
+    }
+}
+
+func pingB(n: int) -> int {
+    if n <= 0 { return 200 }
+    return pingA(n - 1) + 2
+}
+""")
+
+    outRel = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run a.up 2>&1")
+    assertEq(outRel.trim(), "2 1 106")
+
+    outDot = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run ./a.up 2>&1")
+    assertEq(outDot.trim(), "2 1 106")
+
+    outAbs = process.capture("UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run '" + dir + "/a.up' 2>&1")
+    assertEq(outAbs.trim(), "2 1 106")
+
+    process.exec("rm -rf '" + dir + "'")
+}
+
+test "circular import: 3-file cycle with mutual classes, enums, and functions" {
+    upBin = circUpBin()
+    dir = circMakeDir("three")
+    cdir = dir + "/cache"
+
+    file.writeAll(dir + "/a.up", """import B, stepB from b
+import Phase from c
+
+class A {
+    val: int
+    phase: int
+    func init(v: int, ph: int) {
+        this.val = v
+        this.phase = ph
+    }
+}
+
+func stepA(n: int) -> int {
+    if n <= 0 { return 1 }
+    return stepB(n - 1) + 10
+}
+
+func main() {
+    b = B(A(7, Phase.Init))
+    print(b.a.val, b.a.phase, stepA(3))
+}
+""")
+
+    file.writeAll(dir + "/b.up", """import A from a
+import stepC from c
+
+class B {
+    a: A
+    func init(a: A) { this.a = a }
+}
+
+func stepB(n: int) -> int {
+    if n <= 0 { return 2 }
+    return stepC(n - 1) + 20
+}
+""")
+
+    file.writeAll(dir + "/c.up", """import stepA from a
+
+enum Phase { Init = 1, Active = 2 }
+
+func stepC(n: int) -> int {
+    if n <= 0 { return 3 }
+    return stepA(n - 1) + 30
+}
+""")
+
+    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run a.up 2>&1")
+    assertEq(out.trim(), "7 1 61")
+    process.exec("rm -rf '" + dir + "'")
+}
+
+test "circular import: cross-cycle multi-level inheritance preserves fields, managed strings, and subtype dispatch" {
+    upBin = circUpBin()
+    dir = circMakeDir("inherit")
+    cdir = dir + "/cache"
+
+    file.writeAll(dir + "/a.up", """import Child from b
+import GrandChild from c
+
+class Parent {
+    baseVal: int
+    label: str
+    func init(v: int, lbl: str) {
+        this.baseVal = v
+        this.label = lbl
+    }
+    func getBase() -> int => this.baseVal
+    func getLabel() -> str => this.label
+}
+
+func readAsParent(p: Parent) -> int => p.getBase()
+
+func main() {
+    {
+        c = Child(7, "mid", 3)
+        gc = GrandChild(11, "leaf", 13, 19)
+        print(c.baseVal, c.extra, c.getBase(), c.getLabel(), readAsParent(c))
+        print(gc.baseVal, gc.extra, gc.leafVal, gc.getBase(), gc.getMidSum(), gc.getLabel(), readAsParent(gc))
+    }
+    print("live:", memLive())
+}
+""")
+
+    file.writeAll(dir + "/b.up", """import Parent from a
+import GrandChild from c
+
+class Child : Parent {
+    extra: int
+    func init(v: int, lbl: str, e: int) {
+        this.baseVal = v
+        this.label = lbl
+        this.extra = e
+    }
+    func getMidSum() -> int => this.baseVal + this.extra
+}
+""")
+
+    file.writeAll(dir + "/c.up", """import Child from b
+import Parent from a
+
+class GrandChild : Child {
+    leafVal: int
+    func init(v: int, lbl: str, e: int, lv: int) {
+        this.baseVal = v
+        this.label = lbl
+        this.extra = e
+        this.leafVal = lv
+    }
+}
+""")
+
+    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run a.up 2>&1")
+    lines = out.trim().split("\n")
+    assertEq(len(lines), 3)
+    assertEq(lines[0].trim(), "7 3 7 mid 7")
+    assertEq(lines[1].trim(), "11 13 19 11 24 leaf 11")
+    assertEq(lines[2].trim(), "live: 0")
+    process.exec("rm -rf '" + dir + "'")
+}
+
+test "circular import: braced selective imports in subdirectory cycle and diamond graph" {
+    upBin = circUpBin()
+    dir = circMakeDir("braced")
+    cdir = dir + "/cache"
+    file.mkdirAll(dir + "/sub")
+
+    file.writeAll(dir + "/sub/x.up", """import { Y, yVal } from sub.y
+
+class X {
+    v: int
+    func init(v: int) { this.v = v }
+}
+
+func xVal() -> int => 10
+""")
+
+    file.writeAll(dir + "/sub/y.up", """import { X, xVal } from sub.x
+
+class Y {
+    x: X
+    func init(x: X) { this.x = x }
+}
+
+func yVal() -> int => xVal() + 5
+""")
+
+    file.writeAll(dir + "/main.up", """import { X, xVal } from sub.x
+import { Y, yVal } from sub.y
+
+func main() {
+    y = Y(X(9))
+    print(y.x.v, xVal(), yVal())
+}
+""")
+
+    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run main.up 2>&1")
+    assertEq(out.trim(), "9 10 15")
+    process.exec("rm -rf '" + dir + "'")
+}
+
+test "circular import: strong cyclic objects across circular modules reclaim via detached micro-regions" {
+    upBin = circUpBin()
+    dir = circMakeDir("mem")
+    cdir = dir + "/cache"
+
+    file.writeAll(dir + "/left.up", """import RightNode from right
+
+class LeftNode {
+    id: int
+    right: RightNode?
+    func init(id: int) {
+        this.id = id
+        this.right = nil
+    }
+}
+
+func main() {
+    cache = Map<str, LeftNode>()
+    for i in range(400) {
+        l = LeftNode(i)
+        r = RightNode(i * 2)
+        l.right = r
+        r.left = l
+        cache["hot"] = l
+    }
+    before = memLive()
+    cache.delete("hot")
+    after = memLive()
+    print(before, after)
+}
+""")
+
+    file.writeAll(dir + "/right.up", """import LeftNode from left
+
+class RightNode {
+    id: int
+    left: LeftNode?
+    func init(id: int) {
+        this.id = id
+        this.left = nil
+    }
+}
+""")
+
+    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run left.up 2>&1")
+    assertEq(out.trim(), "3 1")
+    process.exec("rm -rf '" + dir + "'")
+}
+
+test "circular import: inheritance cycles are rejected cleanly with E_INHERIT_CYCLE" {
+    upBin = circUpBin()
+    dir = circMakeDir("badinh")
+    cdir = dir + "/cache"
+
+    file.writeAll(dir + "/a.up", """import B from b
+class A : B { x: int }
+func main() { print(1) }
+""")
+    file.writeAll(dir + "/b.up", """import A from a
+class B : A { y: int }
+""")
+    rc1 = process.exec("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' check a.up >'" + dir + "/out1.txt' 2>&1")
+    assertTrue(rc1 != 0)
+    out1 = file.readAll(dir + "/out1.txt")
+    assertTrue(out1.contains("E_INHERIT_CYCLE"))
+
+    file.writeAll(dir + "/self_inh.up", """class Self : Self { x: int }
+func main() { print(1) }
+""")
+    rc2 = process.exec("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' check self_inh.up >'" + dir + "/out2.txt' 2>&1")
+    assertTrue(rc2 != 0)
+    out2 = file.readAll(dir + "/out2.txt")
+    assertTrue(out2.contains("E_INHERIT_CYCLE"))
+
+    process.exec("rm -rf '" + dir + "'")
+}

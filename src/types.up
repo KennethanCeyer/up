@@ -599,20 +599,23 @@ class TypeChecker {
         for i in range(len(this.p.enums)) {
             this.registerEnum(this.p.enums[i])
         }
-        # 1. Register all classes and methods
+        # 1a. Register all classes and methods first (order-independent across circular imports)
         if len(this.p.classes) >= 960 {
             this.errs.push("compile error [E_TYPE_LIMIT]: program defines " + str(len(this.p.classes)) + " classes, exceeding runtime descriptor table limit (959)")
         }
+        origFields = Map<str, list<str>>()
+        origFtypes = Map<str, list<str>>()
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
             this.clsIds[cn.s1] = i + 1
             this.clsParents[cn.s1] = cn.s2
             this.clsFields[cn.s1] = cn.slist
             this.clsFtypes[cn.s1] = cn.tlist
+            origFields[cn.s1] = cn.slist
+            origFtypes[cn.s1] = cn.tlist
             mlist = list<str>()
             this.symbols.push(Symbol("class", cn.s1, cn.s1, cn.line, cn.file))
             for f in range(len(cn.slist)) {
-                this.checkTypeName(cn.tlist[f], cn)
                 this.symbols.push(Symbol("field", cn.s1 + "." + cn.slist[f], cn.tlist[f], cn.line, cn.file))
             }
             for m in range(len(cn.kids)) {
@@ -629,6 +632,70 @@ class TypeChecker {
                 this.symbols.push(Symbol("method", mn.s1, mn.s2, mn.line, mn.file))
             }
             this.clsMethods[cn.s1] = mlist
+        }
+        # 1b. Validate field types, detect inheritance cycles (E_INHERIT_CYCLE), and flatten inherited layouts
+        for i in range(len(this.p.classes)) {
+            cid = this.p.classes[i]
+            cn = this.p.nodes[cid]
+            for f in range(len(cn.slist)) {
+                this.checkTypeName(cn.tlist[f], cn)
+            }
+            if cn.s2 != "" {
+                # Walk ancestor chain to detect inheritance cycles (e.g. A : B and B : A)
+                chain = list<str>()
+                seenAnc = Map<str, int>()
+                seenAnc[cn.s1] = 1
+                curAnc = cn.s2
+                hasCycle = false
+                while curAnc != "" {
+                    if seenAnc.has(curAnc) {
+                        hasCycle = true
+                        this.addErrNode("E_INHERIT_CYCLE", "circular class inheritance involving '" + cn.s1 + "' and '" + curAnc + "'", "break the inheritance cycle or use composition / Weak<T>", cn)
+                        break
+                    }
+                    seenAnc[curAnc] = 1
+                    chain.push(curAnc)
+                    if !this.clsParents.has(curAnc) { break }
+                    curAnc = this.clsParents[curAnc]
+                }
+                if !hasCycle && len(chain) > 0 {
+                    flatNames = list<str>()
+                    flatTypes = list<str>()
+                    seenField = Map<str, int>()
+                    # Base-most ancestor fields first so subclass structs share exact prefix layout with parent
+                    ci = len(chain) - 1
+                    while ci >= 0 {
+                        ancName = chain[ci]
+                        if origFields.has(ancName) {
+                            afl = origFields[ancName]
+                            aft = origFtypes[ancName]
+                            for afi in range(len(afl)) {
+                                fnm = afl[afi]
+                                if !seenField.has(fnm) {
+                                    seenField[fnm] = 1
+                                    flatNames.push(fnm)
+                                    flatTypes.push(aft[afi])
+                                }
+                            }
+                        }
+                        ci -= 1
+                    }
+                    selfFl = origFields[cn.s1]
+                    selfFt = origFtypes[cn.s1]
+                    for sfi in range(len(selfFl)) {
+                        fnm = selfFl[sfi]
+                        if !seenField.has(fnm) {
+                            seenField[fnm] = 1
+                            flatNames.push(fnm)
+                            flatTypes.push(selfFt[sfi])
+                        }
+                    }
+                    this.clsFields[cn.s1] = flatNames
+                    this.clsFtypes[cn.s1] = flatTypes
+                    this.p.nodes[cid].slist = flatNames
+                    this.p.nodes[cid].tlist = flatTypes
+                }
+            }
         }
         # 2. Register all top-level functions and test blocks
         for i in range(len(this.p.funcs)) {
@@ -1447,6 +1514,16 @@ class TypeChecker {
             if m == "cap" && (rt.startsWith("list<") || rt.startsWith("array[") || rt.startsWith("Map<")) { return "int" }
             if m == "clear" || m == "reserve" || m == "reverse" || m == "sort" || m == "insert" || m == "extend" {
                 if rt.startsWith("list<") || rt.startsWith("array[") || rt.startsWith("Map<") { return "nil" }
+            }
+            baseCls = this.stripOpt(rt)
+            if this.clsIds.has(baseCls) {
+                mkey0 = this.findClassMethodKey(baseCls, n.s1)
+                if mkey0 != "" {
+                    if this.fnParamTypes.has(mkey0) {
+                        this.checkCallArgs(n, baseCls + "." + n.s1, this.fnParamNames[mkey0], this.fnParamTypes[mkey0], n.kids, argTypes, 1)
+                    }
+                    return this.fnRets[mkey0]
+                }
             }
             if n.s1 == "to_str" || n.s1 == "toStr" || n.s1 == "to_float" || n.s1 == "toFloat" || n.s1 == "slice" || n.s1 == "str" || n.s1 == "message" || n.s1 == "read_all" || n.s1 == "readAll" || n.s1 == "read_line" || n.s1 == "readLine" || n.s1 == "capture" || n.s1 == "join" || n.s1 == "replace" || n.s1 == "to_upper" || n.s1 == "toUpper" || n.s1 == "to_lower" || n.s1 == "toLower" || n.s1 == "env" || n.s1 == "sha256" || n.s1 == "trim" || n.s1 == "pad_left" || n.s1 == "padLeft" || n.s1 == "pad_right" || n.s1 == "padRight" || n.s1 == "repeat" {
                 if (n.s1 == "to_float" || n.s1 == "toFloat") && len(n.kids) == 0 { return "float" }

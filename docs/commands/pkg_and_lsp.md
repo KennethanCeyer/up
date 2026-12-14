@@ -13,6 +13,14 @@ import { area, Circle } from sub.geometry
 
 Standard library packages are lowercase (`file`, `path`, `math`, `strings`, `os`, `io`, `time`, `date`, `net`, `http`, `json`, `regex`, `crypto`, `random`, `shm`, `asyncio`, `dynlib`, `log`, `errors`).
 
+### Circular Imports
+
+Like C# assemblies, `up` compiles all reachable modules into a single multi-pass compilation unit. Circular imports across 2 or more files (`a.up` importing `b.up` while `b.up` imports `a.up`), mutual class references, mutual function recursion, enums, braced selective imports (`import { A, B } from mod`), and cross-file class inheritance are resolved independent of declaration order:
+
+- Module paths are canonicalized before deduplication so relative (`a.up`, `./a.up`), absolute, and subdirectory cycles load each file once.
+- Class and method tables are registered before validating field types or flattening inherited layouts, so subclasses share exact field prefix layouts with base classes regardless of module order.
+- Only structural **class inheritance cycles** (`class A : B` and `class B : A`, or `class Self : Self`) are rejected at compile time with `E_INHERIT_CYCLE`.
+
 ## Package Management (`upkg` / `up pkg`)
 
 `upkg` and `up pkg` are aliases for the same command. External GitHub repositories are mapped to short names inside `upkg.toml` ([TOML](https://toml.io/en/)) so remote URLs stay out of `.up` source files.
