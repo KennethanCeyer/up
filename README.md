@@ -136,16 +136,16 @@ Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`
 
 ### Self-Hosted Compiler vs Retired Go Compiler
 
-Before retiring the original Go compiler (`45bea8c`, 72 files / 59,863 lines), the self-hosted `src/` compiler (19 `.up` files / 20,617 lines) was benchmarked against it across all 6 suites with identical stdout and verified at 0 leaked bytes across all 18 test suites, all 6 benchmarks, and the compiler binary itself. See [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for the full audit, milestones, and 3-stage fixed-point hashes.
+Before retiring the original Go compiler ([`45bea8c`](https://github.com/KennethanCeyer/up/commit/45bea8c), 72 files / 59,863 lines), the self-hosted [`src/`](./src/) compiler (19 `.up` files / 20,617 lines) was benchmarked against it across all 6 suites with identical stdout and verified at 0 leaked bytes across all 18 test suites, all 6 benchmarks, and the compiler binary itself ([`c5b0263`](https://github.com/KennethanCeyer/up/commit/c5b0263)). See [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for the full audit, milestones, and 3-stage fixed-point hashes.
 
 | Benchmark | Self-Hosted `src/` (`-O3`) | Retired Go Compiler | Speedup / Memory Gain |
 | --- | ---: | ---: | --- |
-| `binary_trees` (D=16) | 232.6 ms / 10.5 MB | 545.0 ms / 19.3 MB | 2.34x faster, 46% lower RSS |
-| `fannkuch_redux` (N=10) | 190.1 ms / 1.6 MB | 234.2 ms | 1.23x faster |
-| `mandelbrot_mt` (4000x4000) | 374.6 ms / 1.8 MB | 374.8 ms | 1.00x parity |
-| `nbody` (5M steps) | 628.4 ms / 1.7 MB | 619.7 ms / 1.7 MB | 0.99x parity |
-| `spectral_norm` (N=2000) | 209.3 ms / 1.8 MB | 276.4 ms | 1.32x faster |
-| `thread_scaling` (N=8000) | 8.9 ms / 4.8 MB | 1,066.0 ms / 476.2 MB | 120x faster, 99% lower RSS |
+| [`binary_trees`](./benchmarks/binary_trees/up/main.up) (D=16) | 232.6 ms / 10.5 MB | 545.0 ms / 19.3 MB | 2.34x faster, 46% lower RSS |
+| [`fannkuch_redux`](./benchmarks/fannkuch_redux/up/main.up) (N=10) | 190.1 ms / 1.6 MB | 234.2 ms | 1.23x faster |
+| [`mandelbrot_mt`](./benchmarks/mandelbrot_mt/up/main.up) (4000x4000) | 374.6 ms / 1.8 MB | 374.8 ms | 1.00x parity |
+| [`nbody`](./benchmarks/nbody/up/main.up) (5M steps) | 628.4 ms / 1.7 MB | 619.7 ms / 1.7 MB | 0.99x parity |
+| [`spectral_norm`](./benchmarks/spectral_norm/up/main.up) (N=2000) | 209.3 ms / 1.8 MB | 276.4 ms | 1.32x faster |
+| [`thread_scaling`](./benchmarks/thread_scaling/up/main.up) (N=8000) | 8.9 ms / 4.8 MB | 1,066.0 ms / 476.2 MB | 120x faster, 99% lower RSS |
 
 ![Self-Hosted up vs Go Compiler: Execution Time](./docs/assets/bootstrap_perf_dark.svg#gh-dark-mode-only)
 ![Self-Hosted up vs Go Compiler: Execution Time](./docs/assets/bootstrap_perf_light.svg#gh-light-mode-only)
