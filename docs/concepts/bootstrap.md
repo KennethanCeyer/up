@@ -1,59 +1,65 @@
 # Self-Hosting Bootstrap and Achievements
 
-`up` is a fully self-hosted compiler and unified toolchain. Every front-end, middle-end, code generator, and CLI tool lives in `src/` (19 modules, 20,617 lines of pure `up`), paired with 16 pure LLVM 18 IR runtime modules in `runtime/` (26,580 lines, with zero C runtime source files).
+`up` is a fully self-hosted compiler and unified toolchain. Every front-end, middle-end, code generator, and CLI tool lives in `src/` (19 modules, 20,617 lines of pure `up`), paired with 16 pure LLVM 18 IR runtime modules in `runtime/` (26,580 lines, with 0 C runtime source files).
 
-This document records how the compiler reached full self-hosting, the engineering milestones achieved before retiring the Stage-0 bootstrap compiler, and how to reproduce the three-stage fixed-point and zero-byte memory leak checks.
+This document records how the compiler transitioned from the initial Go-based bootstrap compiler to pure self-hosting, compares execution speed, memory usage, and codebase size against the retired Go compiler, and provides reproducible commands for 3-stage fixed-point and 0-byte leak verification.
 
 ## Summary of Bootstrap Outcomes
 
-Transitioning from the Stage-0 bootstrap compiler to the self-hosted `src/` compiler produced measurable reductions in codebase size, runtime latency, peak memory usage, and memory leaks.
+Retiring the Go bootstrap compiler (`45bea8c`) and completing the self-hosted optimizations and leak fixes (`c5b0263`) reduced codebase size by 66%, cut peak memory usage by up to 99%, and accelerated concurrent workloads by up to 120x.
 
-| Metric | Retired Stage-0 Compiler | Self-Hosted `src/` Compiler |
-| --- | --- | --- |
-| Compiler codebase size | 72 files / 59,863 lines | 19 `.up` files / 20,617 lines |
-| Compiled native compiler binary | External bootstrap toolchain | 2.2 MB native ELF (`-O2`) |
-| 3-stage IR and binary fixed point | N/A | Bit-for-bit identical (`stage2 == stage3`) |
-| Full test suite (`up test tests/`) | Partial coverage | 18 files / 140 tests passing |
-| Strict leak check (`tests/*_test.up`) | Unverified | 0 leaked bytes, 0 bad frees |
-| Strict leak check (`benchmarks/*`) | Unverified | 0 leaked bytes, 0 bad frees |
-| Strict leak check (`up` compiler itself) | Unverified | 0 leaked bytes (8,768 to 17,209 allocs) |
+| Metric | Retired Go Compiler | Self-Hosted `src/` Compiler | Improvement |
+| --- | --- | --- | --- |
+| Compiler source size | 72 files / 59,863 lines | 19 `.up` files / 20,617 lines | 74% fewer files, 66% smaller |
+| Native compiler binary | Go-built host binary | 2.2 MB native ELF (`-O2`) | Self-compiled |
+| 3-stage IR and binary fixed point | N/A | Bit-for-bit identical (`stage2 == stage3`) | Deterministic |
+| Full test suite (`up test tests/`) | Partial coverage | 18 files / 140 tests passing | Full coverage |
+| Strict leak check (`tests/*_test.up`) | Unverified | 0 leaked bytes, 0 bad frees | 0-byte verified |
+| Strict leak check (`benchmarks/*`) | Unverified | 0 leaked bytes, 0 bad frees | 0-byte verified |
+| Strict leak check (`up` compiler itself) | Unverified | 0 leaked bytes (8,768 to 17,209 allocs) | 0-byte verified |
 
-These measurements established the release gate required to remove the retired Stage-0 compiler (`45bea8c`) and keep `src/` as the sole compiler implementation.
+![Self-Hosted up vs Go Compiler: Memory and Codebase](../assets/bootstrap_footprint_dark.svg#gh-dark-mode-only)
+![Self-Hosted up vs Go Compiler: Memory and Codebase](../assets/bootstrap_footprint_light.svg#gh-light-mode-only)
 
-## Bootstrap Milestones
+These measurements established the release gate required to remove the retired Go compiler and keep `src/` as the sole compiler implementation.
 
-The transition proceeded in four incremental phases, each verified against the full language and memory safety suite before moving to the next phase.
+## Performance Comparison Against the Retired Go Compiler
 
-1. **Initial self-hosting subset (`0d88ecd`)**: Built the first self-hosted compiler capable of compiling itself through three stages alongside fixed-length arrays, native `up test`, and scaled multi-language benchmarks.
-2. **Modular full-toolchain parity (`0c78b51`, `2d0b8c8`, `9e486b6`)**: Split the compiler into modular `.up` files covering lexing, parsing, module loading, type checking, borrow checking, optimization, IR pruning, code generation, linting, documentation generation, package management, REPL, and LSP. Migrated the compiler itself to `camelCase` and zero-copy `readN` scanning, and added a 41-test compiler unit suite, end-to-end toolchain tests, and the production memory gate.
-3. **Runtime and codegen maturation (`0a5d53e`, `59a3888`, `7e0aaef`, `6a4ff49`)**: Introduced the inline16 segmented slot table, lock-free M:N `upflow` scheduler, 10-category core built-ins, first-class `tcp`/`udp`/AEAD crypto networking, compile-time `@` annotations with `reflect`, and the built-in thread-safe `mock` module.
-4. **Performance parity, zero-byte leak audit, and Stage-0 retirement (`45bea8c`, `c5b0263`)**: Closed all remaining runtime performance gaps against the Stage-0 compiler, eliminated every remaining allocator leak across tests, benchmarks, and compiler execution, verified bit-for-bit three-stage reproducibility, and retired the 72-file Stage-0 bootstrap codebase.
+Before removing the Go compiler, both compilers were benchmarked side by side across all 6 suites under `benchmarks/` with strict byte-for-byte stdout verification.
 
-Each milestone preserved backward compatibility with the test suite so regressions could be isolated immediately at the commit level.
+![Self-Hosted up vs Go Compiler: Execution Time](../assets/bootstrap_perf_dark.svg#gh-dark-mode-only)
+![Self-Hosted up vs Go Compiler: Execution Time](../assets/bootstrap_perf_light.svg#gh-light-mode-only)
 
-## Performance Comparison Against the Retired Stage-0 Compiler
-
-Before removing the Stage-0 compiler, both compilers were benchmarked side by side across all six suites under `benchmarks/` with strict byte-for-byte stdout verification.
-
-| Benchmark | Self-Hosted `src/` (`-O3`) | Retired Stage-0 Compiler | Outcome |
+| Benchmark | Self-Hosted `src/` (`-O3`) | Retired Go Compiler | Speedup / Memory Gain |
 | --- | ---: | ---: | --- |
 | `binary_trees` (D=16) | 232.6 ms / 10.5 MB | 545.0 ms / 19.3 MB | 2.34x faster, 46% lower RSS |
 | `fannkuch_redux` (N=10) | 190.1 ms / 1.6 MB | 234.2 ms | 1.23x faster |
-| `mandelbrot_mt` (4000x4000) | 374.6 ms / 1.8 MB | 374.8 ms | Parity |
-| `nbody` (5M steps) | 628.4 ms / 1.7 MB | 619.7 ms / 1.7 MB | Parity (down from 670.6 ms) |
+| `mandelbrot_mt` (4000x4000) | 374.6 ms / 1.8 MB | 374.8 ms | 1.00x parity |
+| `nbody` (5M steps) | 628.4 ms / 1.7 MB | 619.7 ms / 1.7 MB | 0.99x parity (improved from 670.6 ms) |
 | `spectral_norm` (N=2000) | 209.3 ms / 1.8 MB | 276.4 ms | 1.32x faster |
 | `thread_scaling` (N=8000) | 8.9 ms / 4.8 MB | 1,066.0 ms / 476.2 MB | 120x faster, 99% lower RSS |
 
-Several targeted compiler and runtime improvements produced these results:
+Several targeted compiler and runtime improvements produced these gains:
 
 - **Non-inline heap dereference fast path (`@up_deref_heap`)**: Added `@up_deref_heap` in `runtime/01_core_runtime.ll` and wired non-inline heap classes (size greater than 16 bytes, no subclasses) in `src/codegen.up` to bypass the inline status-byte branch.
 - **Scalar field mutation dereference caching (`roDerefCache`)**: Extended read-only dereference caching in `src/codegen.up` so loops that only read and overwrite scalar fields (such as the `nbody` integrator) reuse already dereferenced object pointers across iterations.
 - **Conditional runtime shutdown and selective IR loading**: Guarded `@up_flow_pool_shutdown` emission behind `hasUpFlow` so single-threaded binaries avoid pulling thread-pool teardown, and added `irLoadRuntimeFor` in `src/ir_prune.up` to skip scanning unused optional runtime modules.
 - **Optimization and build fast paths**: Added `-fvectorize` and `-fslp-vectorize` at `-O3`, plus a monolithic `--no-cache` path for single-file builds in `src/compiler.up`.
 
-With these optimizations in place, the self-hosted compiler matched or outperformed the retired Stage-0 compiler across every benchmark category while maintaining strict IEEE-754 output parity.
+With these optimizations in place, the self-hosted compiler matched or outperformed the retired Go compiler across every benchmark category while maintaining strict IEEE-754 output parity.
 
-## Zero-Byte Memory Leak Audit
+## Bootstrap Milestones
+
+The transition proceeded in 4 incremental phases, each verified against the full language and memory safety suite before moving to the next phase.
+
+1. **Initial self-hosting subset (`0d88ecd`)**: Built the first self-hosted compiler capable of compiling itself through 3 stages alongside fixed-length arrays, native `up test`, and scaled multi-language benchmarks.
+2. **Modular full-toolchain parity (`0c78b51`, `2d0b8c8`, `9e486b6`)**: Split the compiler into modular `.up` files covering lexing, parsing, module loading, type checking, borrow checking, optimization, IR pruning, code generation, linting, documentation generation, package management, REPL, and LSP. Migrated the compiler itself to `camelCase` and zero-copy `readN` scanning, and added a 41-test compiler unit suite, end-to-end toolchain tests, and the production memory gate.
+3. **Runtime and codegen maturation (`0a5d53e`, `59a3888`, `7e0aaef`, `6a4ff49`)**: Introduced the inline16 segmented slot table, lock-free M:N `upflow` scheduler, 10-category core built-ins, first-class `tcp`/`udp`/AEAD crypto networking, compile-time `@` annotations with `reflect`, and the built-in thread-safe `mock` module.
+4. **Performance parity, 0-byte leak audit, and Go compiler retirement (`45bea8c`, `c5b0263`)**: Closed all remaining runtime performance gaps against the Go compiler, eliminated every remaining allocator leak across tests, benchmarks, and compiler execution, verified bit-for-bit 3-stage reproducibility, and removed the 72-file Go codebase.
+
+Each milestone preserved backward compatibility with the test suite so regressions could be isolated immediately at the commit level.
+
+## 0-Byte Memory Leak Audit
 
 Memory safety was audited with `tests/check_leaks.sh` and `tests/alloc_tracker.c` under `UP_LEAK_STRICT=1`, which intercepts `malloc`, `calloc`, `realloc`, and `free` and fails the run if any allocation remains live or any invalid free occurs at process exit.
 
@@ -102,9 +108,9 @@ The self-hosted compiler organizes its 20,617 lines into 19 focused modules with
 
 The supporting runtime in `runtime/` consists of 16 hand-written LLVM 18 IR modules (`01_core_runtime.ll` through `16_mock.ll`) pruned per binary so executables link only the runtime functions they actually reach.
 
-## Three-Stage Fixed-Point Verification
+## 3-Stage Fixed-Point Verification
 
-To guarantee that `src/` reproduces itself bit for bit across consecutive self-hosted compilations, `src/codegen.up` emits deterministic `source_filename` headers independent of temporary file paths or process IDs. Run the three-stage check as follows:
+To guarantee that `src/` reproduces itself bit for bit across consecutive self-hosted compilations, `src/codegen.up` emits deterministic `source_filename` headers independent of temporary file paths or process IDs. Run the 3-stage check as follows:
 
 ```bash
 up build -O2 --no-cache -o /tmp/up1 src/main.up
@@ -131,4 +137,4 @@ up test --coverage tests/
 bash tests/check_leaks.sh tests/*_test.up
 ```
 
-This executes all 18 test files (140 test cases, including the 30-case production memory gate in `tests/memory_gate_test.up`, compiler module unit tests in `tests/compiler_unit_test.up`, networking and crypto tests in `tests/tcp_udp_crypto_test.up`, and end-to-end CLI toolchain tests in `tests/toolchains_test.up`) and confirms zero leaked bytes across every suite.
+This executes all 18 test files (140 test cases, including the 30-case production memory gate in `tests/memory_gate_test.up`, compiler module unit tests in `tests/compiler_unit_test.up`, networking and crypto tests in `tests/tcp_udp_crypto_test.up`, and end-to-end CLI toolchain tests in `tests/toolchains_test.up`) and confirms 0 leaked bytes across every suite.
