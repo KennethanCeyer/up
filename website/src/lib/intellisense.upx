@@ -1,0 +1,541 @@
+// Lightweight live static IntelliSense engine for the .up / .upx Playground editor.
+// Extracts local declarations (func, method, class, field, enum, const, var, param) and combines them
+// with built-in stdlib modules, receiver methods, camelCase decorators, and keywords.
+
+export const KIND_META = {
+    func: { icon: "ri-function-line", label: "func" },
+    method: { icon: "ri-flashlight-line", label: "method" },
+    field: { icon: "ri-layout-column-line", label: "field" },
+    var: { icon: "ri-hashtag", label: "var" },
+    const: { icon: "ri-lock-2-line", label: "const" },
+    param: { icon: "ri-price-tag-3-line", label: "param" },
+    class: { icon: "ri-shape-line", label: "class" },
+    enum: { icon: "ri-list-check-2", label: "enum" },
+    module: { icon: "ri-folder-3-line", label: "mod" },
+    keyword: { icon: "ri-key-2-line", label: "kw" },
+    decorator: { icon: "ri-at-line", label: "dec" }
+}
+
+const BUILTIN_FUNCS = [
+    { label: "print", kind: "func", detail: "(...args) -> nil", insert: "print()", cursorBack: 1 },
+    { label: "len", kind: "func", detail: "(xs) -> int", insert: "len()", cursorBack: 1 },
+    { label: "range", kind: "func", detail: "(start, end?) -> iter", insert: "range()", cursorBack: 1 },
+    { label: "str", kind: "func", detail: "(v) -> str", insert: "str()", cursorBack: 1 },
+    { label: "int", kind: "func", detail: "(v) -> int", insert: "int()", cursorBack: 1 },
+    { label: "float", kind: "func", detail: "(v) -> float", insert: "float()", cursorBack: 1 },
+    { label: "bool", kind: "func", detail: "(v) -> bool", insert: "bool()", cursorBack: 1 },
+    { label: "list", kind: "func", detail: "<T>() -> [T]", insert: "list<>()", cursorBack: 3 },
+    { label: "Map", kind: "class", detail: "<K, V>()", insert: "Map<>()", cursorBack: 3 },
+    { label: "StrBuf", kind: "class", detail: "()", insert: "StrBuf()", cursorBack: 0 },
+    { label: "assertEq", kind: "func", detail: "(a, b) -> nil", insert: "assertEq(, )", cursorBack: 3 },
+    { label: "assertTrue", kind: "func", detail: "(cond) -> nil", insert: "assertTrue()", cursorBack: 1 },
+    { label: "assertFalse", kind: "func", detail: "(cond) -> nil", insert: "assertFalse()", cursorBack: 1 }
+]
+
+const KEYWORDS = [
+    "func", "class", "enum", "interface", "const", "import", "from", "return",
+    "if", "else", "for", "in", "while", "match", "where", "orderby", "select",
+    "up", "down", "side", "try", "catch", "with", "out", "test", "true", "false", "nil", "this", "super"
+]
+
+const DECORATORS = [
+    { label: "@routeGroup", detail: "(\"/prefix\", parent?, tag?)", insert: "@routeGroup(\"\")", cursorBack: 2 },
+    { label: "@controller", detail: "(\"/prefix\")", insert: "@controller(\"\")", cursorBack: 2 },
+    { label: "@get", detail: "(\"/path\")", insert: "@get(\"/\")", cursorBack: 2 },
+    { label: "@post", detail: "(\"/path\")", insert: "@post(\"/\")", cursorBack: 2 },
+    { label: "@put", detail: "(\"/path\")", insert: "@put(\"/\")", cursorBack: 2 },
+    { label: "@patch", detail: "(\"/path\")", insert: "@patch(\"/\")", cursorBack: 2 },
+    { label: "@delete", detail: "(\"/path\")", insert: "@delete(\"/\")", cursorBack: 2 },
+    { label: "@middleware", detail: "(\"name\")", insert: "@middleware(\"\")", cursorBack: 2 },
+    { label: "@middlewareDef", detail: "(\"name\")", insert: "@middlewareDef(\"\")", cursorBack: 2 },
+    { label: "@before", detail: "global pre-hook", insert: "@before", cursorBack: 0 },
+    { label: "@after", detail: "global post-hook", insert: "@after", cursorBack: 0 },
+    { label: "@rateLimit", detail: "(rpm)", insert: "@rateLimit(60)", cursorBack: 1 },
+    { label: "@apiSchema", detail: "(description?)", insert: "@apiSchema(description = \"\")", cursorBack: 2 },
+    { label: "@schemaField", detail: "(type, required?)", insert: "@schemaField(type = \"string\", required = true)", cursorBack: 0 },
+    { label: "@apiSummary", detail: "(\"summary\")", insert: "@apiSummary(\"\")", cursorBack: 2 },
+    { label: "@apiParam", detail: "(name, in, type)", insert: "@apiParam(name = \"id\", in = \"path\", type = \"string\")", cursorBack: 0 },
+    { label: "@apiResponse", detail: "(status, schema?)", insert: "@apiResponse(status = 200)", cursorBack: 1 }
+]
+
+const STDLIB_MODULES = {
+    fs: [
+        { label: "read", kind: "func", detail: "(path: str) -> str", insert: "read()", cursorBack: 1 },
+        { label: "write", kind: "func", detail: "(path: str, data: str) -> nil", insert: "write(, )", cursorBack: 3 },
+        { label: "exists", kind: "func", detail: "(path: str) -> bool", insert: "exists()", cursorBack: 1 }
+    ],
+    file: [
+        { label: "readAll", kind: "func", detail: "(path: str) -> str", insert: "readAll()", cursorBack: 1 },
+        { label: "tryReadAll", kind: "func", detail: "(path: str) -> str", insert: "tryReadAll()", cursorBack: 1 },
+        { label: "writeAll", kind: "func", detail: "(path: str, data: str) -> nil", insert: "writeAll(, )", cursorBack: 3 },
+        { label: "exists", kind: "func", detail: "(path: str) -> bool", insert: "exists()", cursorBack: 1 },
+        { label: "isDir", kind: "func", detail: "(path: str) -> bool", insert: "isDir()", cursorBack: 1 },
+        { label: "mkdirAll", kind: "func", detail: "(dir: str) -> nil", insert: "mkdirAll()", cursorBack: 1 }
+    ],
+    math: [
+        { label: "abs", kind: "func", detail: "(x) -> num", insert: "abs()", cursorBack: 1 },
+        { label: "min", kind: "func", detail: "(a, b) -> num", insert: "min(, )", cursorBack: 3 },
+        { label: "max", kind: "func", detail: "(a, b) -> num", insert: "max(, )", cursorBack: 3 },
+        { label: "sqrt", kind: "func", detail: "(x: float) -> float", insert: "sqrt()", cursorBack: 1 },
+        { label: "pow", kind: "func", detail: "(a: float, b: float) -> float", insert: "pow(, )", cursorBack: 3 },
+        { label: "floor", kind: "func", detail: "(x: float) -> int", insert: "floor()", cursorBack: 1 },
+        { label: "ceil", kind: "func", detail: "(x: float) -> int", insert: "ceil()", cursorBack: 1 }
+    ],
+    json: [
+        { label: "parse", kind: "func", detail: "(raw: str) -> Json", insert: "parse()", cursorBack: 1 },
+        { label: "object", kind: "func", detail: "() -> Json", insert: "object()", cursorBack: 0 },
+        { label: "array", kind: "func", detail: "() -> Json", insert: "array()", cursorBack: 0 }
+    ],
+    os: [
+        { label: "hostname", kind: "func", detail: "() -> str", insert: "hostname()", cursorBack: 0 },
+        { label: "platform", kind: "func", detail: "() -> str", insert: "platform()", cursorBack: 0 },
+        { label: "getEnv", kind: "func", detail: "(key: str) -> str", insert: "getEnv()", cursorBack: 1 },
+        { label: "rssBytes", kind: "func", detail: "() -> int", insert: "rssBytes()", cursorBack: 0 }
+    ],
+    time: [
+        { label: "nowMs", kind: "func", detail: "() -> int", insert: "nowMs()", cursorBack: 0 },
+        { label: "sleepMs", kind: "func", detail: "(ms: int) -> nil", insert: "sleepMs()", cursorBack: 1 }
+    ],
+    crypto: [
+        { label: "sha256", kind: "func", detail: "(data: str) -> str", insert: "sha256()", cursorBack: 1 },
+        { label: "hmacSha256", kind: "func", detail: "(key, msg) -> str", insert: "hmacSha256(, )", cursorBack: 3 },
+        { label: "randomHex", kind: "func", detail: "(bytes: int) -> str", insert: "randomHex()", cursorBack: 1 },
+        { label: "constEq", kind: "func", detail: "(a: str, b: str) -> bool", insert: "constEq(, )", cursorBack: 3 }
+    ],
+    mock: [
+        { label: "record", kind: "func", detail: "(name: str, arg: str)", insert: "record(, )", cursorBack: 3 },
+        { label: "stub", kind: "func", detail: "(name: str, ret: str)", insert: "stub(, )", cursorBack: 3 },
+        { label: "stubOnce", kind: "func", detail: "(name: str, ret: str)", insert: "stubOnce(, )", cursorBack: 3 },
+        { label: "stubWhen", kind: "func", detail: "(name, arg, ret)", insert: "stubWhen(, , )", cursorBack: 5 },
+        { label: "verifyCalled", kind: "func", detail: "(name: str)", insert: "verifyCalled()", cursorBack: 1 },
+        { label: "verifyTimes", kind: "func", detail: "(name: str, n: int)", insert: "verifyTimes(, )", cursorBack: 3 },
+        { label: "resetAll", kind: "func", detail: "()", insert: "resetAll()", cursorBack: 0 }
+    ],
+    reflect: [
+        { label: "annotationCount", kind: "func", detail: "() -> int", insert: "annotationCount()", cursorBack: 0 },
+        { label: "annotationsJson", kind: "func", detail: "() -> str", insert: "annotationsJson()", cursorBack: 0 },
+        { label: "callableId", kind: "func", detail: "(key: str) -> int", insert: "callableId()", cursorBack: 1 },
+        { label: "invokeId", kind: "func", detail: "(id: int, arg) -> bool", insert: "invokeId(, )", cursorBack: 3 },
+        { label: "invoke", kind: "func", detail: "(key: str, arg) -> bool", insert: "invoke(, )", cursorBack: 3 }
+    ]
+}
+
+const TYPE_METHODS = {
+    str: [
+        { label: "trim", kind: "method", detail: "() -> str", insert: "trim()", cursorBack: 0 },
+        { label: "toUpper", kind: "method", detail: "() -> str", insert: "toUpper()", cursorBack: 0 },
+        { label: "toLower", kind: "method", detail: "() -> str", insert: "toLower()", cursorBack: 0 },
+        { label: "split", kind: "method", detail: "(sep: str) -> [str]", insert: "split()", cursorBack: 1 },
+        { label: "startsWith", kind: "method", detail: "(pfx: str) -> bool", insert: "startsWith()", cursorBack: 1 },
+        { label: "endsWith", kind: "method", detail: "(sfx: str) -> bool", insert: "endsWith()", cursorBack: 1 },
+        { label: "contains", kind: "method", detail: "(sub: str) -> bool", insert: "contains()", cursorBack: 1 },
+        { label: "replace", kind: "method", detail: "(a, b) -> str", insert: "replace(, )", cursorBack: 3 },
+        { label: "readN", kind: "method", detail: "(off, n) -> StrSpan", insert: "readN(, )", cursorBack: 3 },
+        { label: "len", kind: "method", detail: "() -> int", insert: "len()", cursorBack: 0 }
+    ],
+    list: [
+        { label: "push", kind: "method", detail: "(item: T) -> nil", insert: "push()", cursorBack: 1 },
+        { label: "pop", kind: "method", detail: "() -> T", insert: "pop()", cursorBack: 0 },
+        { label: "len", kind: "method", detail: "() -> int", insert: "len()", cursorBack: 0 },
+        { label: "filter", kind: "method", detail: "(fn) -> [T]", insert: "filter(x => )", cursorBack: 1 },
+        { label: "map", kind: "method", detail: "(fn) -> [U]", insert: "map(x => )", cursorBack: 1 },
+        { label: "reduce", kind: "method", detail: "(init, fn) -> U", insert: "reduce(0, (acc, x) => )", cursorBack: 1 },
+        { label: "join", kind: "method", detail: "(sep: str) -> str", insert: "join(\", \")", cursorBack: 0 },
+        { label: "clear", kind: "method", detail: "() -> nil", insert: "clear()", cursorBack: 0 }
+    ],
+    Map: [
+        { label: "has", kind: "method", detail: "(key: K) -> bool", insert: "has()", cursorBack: 1 },
+        { label: "keys", kind: "method", detail: "() -> [K]", insert: "keys()", cursorBack: 0 },
+        { label: "delete", kind: "method", detail: "(key: K) -> nil", insert: "delete()", cursorBack: 1 },
+        { label: "len", kind: "method", detail: "() -> int", insert: "len()", cursorBack: 0 }
+    ],
+    int: [
+        { label: "toFloat", kind: "method", detail: "() -> float", insert: "toFloat()", cursorBack: 0 },
+        { label: "toStr", kind: "method", detail: "() -> str", insert: "toStr()", cursorBack: 0 }
+    ],
+    float: [
+        { label: "toInt", kind: "method", detail: "() -> int", insert: "toInt()", cursorBack: 0 },
+        { label: "toStr", kind: "method", detail: "() -> str", insert: "toStr()", cursorBack: 0 }
+    ]
+}
+
+func isWordChar(ch) {
+    if !ch { return false }
+    const c = ch.charCodeAt(0)
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95
+}
+
+func fuzzyScore(label, query) {
+    const q = query.toLowerCase()
+    const l = label.toLowerCase()
+    if q === "" { return 100 }
+    if l === q { return 420 }
+    if l.startsWith(q) { return 320 - l.length }
+    const sub = l.indexOf(q)
+    if sub > 0 { return 190 - sub }
+    let qi = 0
+    for (let i = 0; i < l.length && qi < q.length; i = i + 1) {
+        if l[i] === q[qi] { qi = qi + 1 }
+    }
+    return qi === q.length ? 90 - l.length : 0
+}
+
+func inferTypeFromRhs(rhs, classMap) {
+    const r = rhs.trim()
+    if r.startsWith("\"") || r.startsWith("`") { return "str" }
+    if r.startsWith("[") || r.startsWith("list<") { return "list" }
+    if r.startsWith("Map<") { return "Map" }
+    if r.startsWith("from ") { return "list" }
+    const ctor = r.match(/^([A-Z][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(/)
+    if ctor && classMap[ctor[1]] { return ctor[1] }
+    if /^-?\d+\.\d+/.test(r) { return "float" }
+    if /^-?\d+/.test(r) { return "int" }
+    return ""
+}
+
+export func analyzeUpSource(code, cursorOffset) {
+    const lines = code.split("\n")
+    const classes = {}
+    const enums = {}
+    const funcs = []
+    const consts = []
+    const vars = []
+    const params = []
+    const varTypes = {}
+    const recvMethods = {}
+    let activeClass = ""
+
+    let curClass = ""
+    let curEnum = ""
+    let braceDepth = 0
+    let classDepth = -1
+    let enumDepth = -1
+    let pos = 0
+
+    for (let li = 0; li < lines.length; li = li + 1) {
+        const line = lines[li]
+        const lineStart = pos
+        const lineEnd = pos + line.length
+        pos = lineEnd + 1
+        const tr = line.trim()
+        const isBeforeCursor = lineStart <= cursorOffset
+
+        if curClass && cursorOffset >= lineStart && cursorOffset <= lineEnd + 1 {
+            activeClass = curClass
+        }
+
+        if tr.startsWith("#") || tr.startsWith("//") { continue }
+
+        // class Foo : Bar {
+        const cm = tr.match(/^class\s+([A-Z][A-Za-z0-9_]*)/)
+        if cm {
+            curClass = cm[1]
+            classDepth = braceDepth
+            if !classes[curClass] { classes[curClass] = { fields: [], methods: [] } }
+        }
+
+        // enum Status {
+        const em = tr.match(/^enum\s+([A-Z][A-Za-z0-9_]*)/)
+        if em {
+            curEnum = em[1]
+            enumDepth = braceDepth
+            if !enums[curEnum] { enums[curEnum] = [] }
+        }
+
+        // const NAME = ...
+        const kMatch = tr.match(/^const\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([A-Za-z0-9_<>\[\]?]+))?\s*=\s*(.+)$/)
+        if kMatch {
+            const cType = kMatch[2] || inferTypeFromRhs(kMatch[3], classes) || "const"
+            consts.push({ label: kMatch[1], kind: "const", detail: cType, insert: kMatch[1], cursorBack: 0 })
+            if cType { varTypes[kMatch[1]] = cType.replace("?", "") }
+        }
+
+        // Receiver method: func Type.method(params) -> ret
+        const rm = tr.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*->\s*([A-Za-z0-9_<>\[\]?]+))?/)
+        if rm {
+            const recvT = rm[1]
+            const mName = rm[2]
+            const mParams = rm[3].trim()
+            const mRet = rm[4] || "nil"
+            if !recvMethods[recvT] { recvMethods[recvT] = [] }
+            recvMethods[recvT].push({
+                label: mName,
+                kind: "method",
+                detail: "(" + mParams + ") -> " + mRet,
+                insert: mName + "()",
+                cursorBack: mParams ? 1 : 0
+            })
+        } else {
+            // Function or class method: func name(params) -> ret
+            const fm = tr.match(/^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(([^)]*)\)(?:\s*->\s*([A-Za-z0-9_<>\[\]?]+))?/)
+            if fm {
+                const fnName = fm[1]
+                const pStr = fm[2].trim()
+                const retT = fm[3] || "nil"
+                if curClass && braceDepth > classDepth {
+                    if fnName !== "init" {
+                        classes[curClass].methods.push({
+                            label: fnName,
+                            kind: "method",
+                            detail: "(" + pStr + ") -> " + retT,
+                            insert: fnName + "()",
+                            cursorBack: pStr ? 1 : 0
+                        })
+                    }
+                } else {
+                    funcs.push({
+                        label: fnName,
+                        kind: "func",
+                        detail: "(" + pStr + ") -> " + retT,
+                        insert: fnName + "()",
+                        cursorBack: pStr ? 1 : 0
+                    })
+                }
+                if pStr && isBeforeCursor {
+                    const pParts = pStr.split(",")
+                    for (let pi = 0; pi < pParts.length; pi = pi + 1) {
+                        const pm = pParts[pi].trim().match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([A-Za-z0-9_<>\[\]?]+))?/)
+                        if pm {
+                            const pt = pm[2] || "any"
+                            params.push({ label: pm[1], kind: "param", detail: pt, insert: pm[1], cursorBack: 0 })
+                            varTypes[pm[1]] = pt.replace("?", "")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Class field inside class body at depth == classDepth + 1
+        if curClass && braceDepth === classDepth + 1 && !tr.startsWith("func ") && !tr.startsWith("@") {
+            const fld = tr.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_<>\[\]?]+)$/)
+            if fld {
+                classes[curClass].fields.push({
+                    label: fld[1],
+                    kind: "field",
+                    detail: fld[2],
+                    insert: fld[1],
+                    cursorBack: 0
+                })
+            }
+        }
+
+        // Enum variant inside enum body
+        if curEnum && braceDepth === enumDepth + 1 && tr !== "}" && tr !== "" {
+            const ev = tr.match(/^([A-Z][A-Za-z0-9_]*)/)
+            if ev {
+                enums[curEnum].push({
+                    label: ev[1],
+                    kind: "field",
+                    detail: curEnum,
+                    insert: ev[1],
+                    cursorBack: 0
+                })
+            }
+        }
+
+        // Local variable binding (x = ... or x: Type = ... or for x in ...)
+        if isBeforeCursor && braceDepth > 0 {
+            const forM = tr.match(/^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+/)
+            if forM && forM[1] !== "_" {
+                vars.push({ label: forM[1], kind: "var", detail: "loop var", insert: forM[1], cursorBack: 0 })
+            }
+            const vm = tr.match(/^([a-z_][A-Za-z0-9_]*)(?:\s*:\s*([A-Za-z0-9_<>\[\]?]+))?\s*=\s*(.+)$/)
+            if vm && vm[1] !== "_" && !tr.startsWith("const ") && !tr.startsWith("return ") {
+                const vName = vm[1]
+                const vType = vm[2] ? vm[2].replace("?", "") : inferTypeFromRhs(vm[3], classes)
+                vars.push({ label: vName, kind: "var", detail: vType || "var", insert: vName, cursorBack: 0 })
+                if vType { varTypes[vName] = vType }
+            }
+        }
+
+        for (let ci = 0; ci < line.length; ci = ci + 1) {
+            if line[ci] === "{" { braceDepth = braceDepth + 1 }
+            else if line[ci] === "}" {
+                braceDepth = braceDepth - 1
+                if curClass && braceDepth <= classDepth { curClass = ""; classDepth = -1 }
+                if curEnum && braceDepth <= enumDepth { curEnum = ""; enumDepth = -1 }
+            }
+        }
+    }
+
+    return { classes, enums, funcs, consts, vars, params, varTypes, recvMethods, activeClass }
+}
+
+export func getUpCompletions(code, cursorOffset, forceOpen) {
+    const before = code.slice(0, cursorOffset)
+    const lineStart = before.lastIndexOf("\n") + 1
+    const linePrefix = before.slice(lineStart)
+
+    // Skip inside single-line comment
+    if linePrefix.trim().startsWith("#") || linePrefix.trim().startsWith("//") {
+        return { items: [], replaceStart: cursorOffset, trigger: "" }
+    }
+
+    const analysis = analyzeUpSource(code, cursorOffset)
+
+    // 1. Decorator completion: @prefix
+    const decMatch = linePrefix.match(/@([A-Za-z0-9_]*)$/)
+    if decMatch {
+        const q = decMatch[1]
+        const replaceStart = cursorOffset - decMatch[0].length
+        const scored = []
+        for (let i = 0; i < DECORATORS.length; i = i + 1) {
+            const d = DECORATORS[i]
+            const sc = fuzzyScore(d.label.slice(1), q)
+            if sc > 0 {
+                scored.push({
+                    label: d.label,
+                    kind: "decorator",
+                    detail: d.detail,
+                    insert: d.insert,
+                    cursorBack: d.cursorBack,
+                    score: sc
+                })
+            }
+        }
+        scored.sort((a, b) => b.score - a.score)
+        return { items: scored.slice(0, 8), replaceStart: replaceStart, trigger: "@" }
+    }
+
+    // 2. Member / dot completion (supports chained access like ada.profile. or ada?.profile?.)
+    const dotMatch = linePrefix.match(/([A-Za-z_][A-Za-z0-9_]*(?:\s*\??\.\s*[A-Za-z_][A-Za-z0-9_]*)*|\))\s*\??\.([A-Za-z0-9_]*)$/)
+    if dotMatch {
+        const recvChain = dotMatch[1]
+        const memberQ = dotMatch[2]
+        const replaceStart = cursorOffset - memberQ.length
+        const pool = []
+
+        const parts = recvChain === ")" ? [")"] : recvChain.split(/\s*\??\.\s*/)
+        const rootName = parts[0]
+
+        if parts.length === 1 && rootName === "this" && analysis.activeClass && analysis.classes[analysis.activeClass] {
+            const cls = analysis.classes[analysis.activeClass]
+            for (let i = 0; i < cls.fields.length; i = i + 1) { pool.push(cls.fields[i]) }
+            for (let i = 0; i < cls.methods.length; i = i + 1) { pool.push(cls.methods[i]) }
+        } else if parts.length === 1 && STDLIB_MODULES[rootName] {
+            const mods = STDLIB_MODULES[rootName]
+            for (let i = 0; i < mods.length; i = i + 1) { pool.push(mods[i]) }
+        } else if parts.length === 1 && analysis.enums[rootName] {
+            const evs = analysis.enums[rootName]
+            for (let i = 0; i < evs.length; i = i + 1) { pool.push(evs[i]) }
+        } else {
+            let inferred = rootName === ")" ? "int" : (rootName === "this" ? analysis.activeClass : (analysis.varTypes[rootName] || ""))
+            for (let pi = 1; pi < parts.length && inferred; pi = pi + 1) {
+                const seg = parts[pi]
+                const clsObj = analysis.classes[inferred]
+                if !clsObj { inferred = ""; break }
+                let nextT = ""
+                for (let fi = 0; fi < clsObj.fields.length; fi = fi + 1) {
+                    if clsObj.fields[fi].label === seg {
+                        nextT = clsObj.fields[fi].detail.replace("?", "")
+                        break
+                    }
+                }
+                inferred = nextT
+            }
+            if inferred && analysis.classes[inferred] {
+                const cls = analysis.classes[inferred]
+                for (let i = 0; i < cls.fields.length; i = i + 1) { pool.push(cls.fields[i]) }
+                for (let i = 0; i < cls.methods.length; i = i + 1) { pool.push(cls.methods[i]) }
+            }
+            if inferred && analysis.recvMethods[inferred] {
+                const rms = analysis.recvMethods[inferred]
+                for (let i = 0; i < rms.length; i = i + 1) { pool.push(rms[i]) }
+            }
+            if inferred && TYPE_METHODS[inferred] {
+                const tms = TYPE_METHODS[inferred]
+                for (let i = 0; i < tms.length; i = i + 1) { pool.push(tms[i]) }
+            }
+            if pool.length === 0 {
+                // Fallback: merge user receiver methods + common str/list methods
+                const rKeys = Object.keys(analysis.recvMethods)
+                for (let rk = 0; rk < rKeys.length; rk = rk + 1) {
+                    const rms = analysis.recvMethods[rKeys[rk]]
+                    for (let i = 0; i < rms.length; i = i + 1) { pool.push(rms[i]) }
+                }
+                const sm = TYPE_METHODS.str
+                for (let i = 0; i < sm.length; i = i + 1) { pool.push(sm[i]) }
+                const lm = TYPE_METHODS.list
+                for (let i = 0; i < lm.length; i = i + 1) { pool.push(lm[i]) }
+            }
+        }
+
+        const seen = {}
+        const scored = []
+        for (let i = 0; i < pool.length; i = i + 1) {
+            const item = pool[i]
+            if seen[item.label] { continue }
+            const sc = fuzzyScore(item.label, memberQ)
+            if sc > 0 {
+                seen[item.label] = true
+                const kindBoost = item.kind === "field" ? 30 : 20
+                scored.push({
+                    label: item.label,
+                    kind: item.kind,
+                    detail: item.detail,
+                    insert: item.insert,
+                    cursorBack: item.cursorBack || 0,
+                    score: sc + kindBoost
+                })
+            }
+        }
+        scored.sort((a, b) => b.score - a.score)
+        return { items: scored.slice(0, 8), replaceStart: replaceStart, trigger: "." }
+    }
+
+    // 3. Bare identifier completion
+    let start = cursorOffset
+    while start > lineStart && isWordChar(code[start - 1]) {
+        start = start - 1
+    }
+    const word = code.slice(start, cursorOffset)
+    if word.length === 0 && !forceOpen {
+        return { items: [], replaceStart: cursorOffset, trigger: "" }
+    }
+
+    const candidates = []
+    for (let i = 0; i < analysis.params.length; i = i + 1) { candidates.push({ ...analysis.params[i], boost: 65 }) }
+    for (let i = 0; i < analysis.vars.length; i = i + 1) { candidates.push({ ...analysis.vars[i], boost: 60 }) }
+    for (let i = 0; i < analysis.consts.length; i = i + 1) { candidates.push({ ...analysis.consts[i], boost: 55 }) }
+    for (let i = 0; i < analysis.funcs.length; i = i + 1) { candidates.push({ ...analysis.funcs[i], boost: 50 }) }
+
+    const clsNames = Object.keys(analysis.classes)
+    for (let i = 0; i < clsNames.length; i = i + 1) {
+        candidates.push({ label: clsNames[i], kind: "class", detail: "class", insert: clsNames[i] + "()", cursorBack: 1, boost: 45 })
+    }
+    const enumNames = Object.keys(analysis.enums)
+    for (let i = 0; i < enumNames.length; i = i + 1) {
+        candidates.push({ label: enumNames[i], kind: "enum", detail: "enum", insert: enumNames[i] + ".", cursorBack: 0, boost: 45 })
+    }
+    for (let i = 0; i < BUILTIN_FUNCS.length; i = i + 1) { candidates.push({ ...BUILTIN_FUNCS[i], boost: 30 }) }
+
+    const modNames = Object.keys(STDLIB_MODULES)
+    for (let i = 0; i < modNames.length; i = i + 1) {
+        candidates.push({ label: modNames[i], kind: "module", detail: "stdlib", insert: modNames[i] + ".", cursorBack: 0, boost: 25 })
+    }
+    for (let i = 0; i < KEYWORDS.length; i = i + 1) {
+        candidates.push({ label: KEYWORDS[i], kind: "keyword", detail: "keyword", insert: KEYWORDS[i], cursorBack: 0, boost: 10 })
+    }
+
+    const seen = {}
+    const scored = []
+    for (let i = 0; i < candidates.length; i = i + 1) {
+        const c = candidates[i]
+        if seen[c.label] { continue }
+        if !forceOpen && c.label === word { continue }
+        const sc = fuzzyScore(c.label, word)
+        if sc > 0 {
+            seen[c.label] = true
+            scored.push({
+                label: c.label,
+                kind: c.kind,
+                detail: c.detail,
+                insert: c.insert,
+                cursorBack: c.cursorBack || 0,
+                score: sc + (c.boost || 0)
+            })
+        }
+    }
+    scored.sort((a, b) => b.score - a.score)
+    return { items: scored.slice(0, 8), replaceStart: start, trigger: "word" }
+}

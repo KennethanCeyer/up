@@ -1,0 +1,177 @@
+import { useEffect, useRef, useState } from 'react'
+import { KIND_META, getUpCompletions } from '../lib/intellisense.upx'
+
+func computeCaretCoords(code, cursorOffset, scrollTop, scrollLeft) {
+    const before = code.slice(0, cursorOffset)
+    const lines = before.split("\n")
+    const lineIdx = lines.length - 1
+    const colIdx = lines[lineIdx].length
+    const lineHeight = 22.75
+    const charWidth = 7.9
+    const padTop = 16
+    const padLeft = 16
+    const rawTop = padTop + (lineIdx + 1) * lineHeight - scrollTop + 4
+    const rawLeft = padLeft + colIdx * charWidth - scrollLeft
+    const top = rawTop > 200 ? Math.max(12, rawTop - 168) : Math.max(28, rawTop)
+    const left = Math.max(12, Math.min(rawLeft, 240))
+    return { top: top, left: left, line: lineIdx + 1, col: colIdx + 1 }
+}
+
+export func PlaygroundEditor({ value, onChange, onRun, ariaLabel }) {
+    const [items, setItems] = useState([])
+    const [activeIdx, setActiveIdx] = useState(0)
+    const [replaceStart, setReplaceStart] = useState(0)
+    const [caret, setCaret] = useState({ top: 44, left: 16, line: 1, col: 1 })
+    const taRef = useRef(null)
+
+    const closePopup = () => {
+        setItems([])
+        setActiveIdx(0)
+    }
+
+    const updateSuggestions = (nextCode, cursorPos, forceOpen) => {
+        const el = taRef.current
+        const st = el ? el.scrollTop : 0
+        const sl = el ? el.scrollLeft : 0
+        setCaret(computeCaretCoords(nextCode, cursorPos, st, sl))
+        const res = getUpCompletions(nextCode, cursorPos, forceOpen)
+        setItems(res.items)
+        setReplaceStart(res.replaceStart)
+        setActiveIdx(0)
+    }
+
+    const applyItem = (item) => {
+        const el = taRef.current
+        const cursorPos = el ? el.selectionStart : value.length
+        const nextCode = value.slice(0, replaceStart) + item.insert + value.slice(cursorPos)
+        const nextCursor = replaceStart + item.insert.length - (item.cursorBack || 0)
+        onChange(nextCode)
+        closePopup()
+        setTimeout(() => {
+            if taRef.current {
+                taRef.current.focus()
+                taRef.current.setSelectionRange(nextCursor, nextCursor)
+                if item.insert.endsWith(".") {
+                    updateSuggestions(nextCode, nextCursor, true)
+                } else {
+                    setCaret(computeCaretCoords(nextCode, nextCursor, taRef.current.scrollTop, taRef.current.scrollLeft))
+                }
+            }
+        }, 0)
+    }
+
+    useEffect(() => {
+        closePopup()
+    }, [ariaLabel])
+
+    const handleChange = (e) => {
+        const nextCode = e.target.value
+        const cursorPos = e.target.selectionStart
+        onChange(nextCode)
+        updateSuggestions(nextCode, cursorPos, false)
+    }
+
+    const handleKeyDown = (e) => {
+        if (e.ctrlKey || e.metaKey) && e.key === "Enter" {
+            e.preventDefault()
+            closePopup()
+            if onRun { onRun() }
+            return
+        }
+        if e.ctrlKey && e.code === "Space" {
+            e.preventDefault()
+            const pos = e.target.selectionStart
+            updateSuggestions(value, pos, true)
+            return
+        }
+        if items.length > 0 {
+            if e.key === "ArrowDown" {
+                e.preventDefault()
+                setActiveIdx((activeIdx + 1) % items.length)
+                return
+            }
+            if e.key === "ArrowUp" {
+                e.preventDefault()
+                setActiveIdx((activeIdx - 1 + items.length) % items.length)
+                return
+            }
+            if e.key === "Tab" || e.key === "Enter" {
+                e.preventDefault()
+                applyItem(items[activeIdx] || items[0])
+                return
+            }
+            if e.key === "Escape" {
+                e.preventDefault()
+                closePopup()
+                return
+            }
+        }
+        if e.key === "Tab" {
+            e.preventDefault()
+            const pos = e.target.selectionStart
+            const endPos = e.target.selectionEnd
+            const nextCode = value.slice(0, pos) + "    " + value.slice(endPos)
+            onChange(nextCode)
+            setTimeout(() => {
+                if taRef.current {
+                    taRef.current.setSelectionRange(pos + 4, pos + 4)
+                    setCaret(computeCaretCoords(nextCode, pos + 4, taRef.current.scrollTop, taRef.current.scrollLeft))
+                }
+            }, 0)
+        }
+    }
+
+    const handleClickOrSelect = (e) => {
+        const pos = e.target.selectionStart
+        setCaret(computeCaretCoords(value, pos, e.target.scrollTop, e.target.scrollLeft))
+        if items.length > 0 { closePopup() }
+    }
+
+    return <div className="pg-editor-wrap">
+        <textarea
+            ref={taRef}
+            className="pg-editor"
+            value={value}
+            onChange={handleChange}
+            onKeyDown={handleKeyDown}
+            onClick={handleClickOrSelect}
+            onBlur={() => setTimeout(closePopup, 140)}
+            spellCheck={false}
+            aria-label={ariaLabel || "up source editor"}
+            aria-autocomplete="list"
+            aria-expanded={items.length > 0}
+        />
+
+        {items.length > 0 && <div
+            className="pg-intellisense"
+            role="listbox"
+            aria-label="IntelliSense suggestions"
+            style={{ top: caret.top + "px", left: caret.left + "px" }}
+        >
+            {items.map((item, idx) => {
+                const meta = KIND_META[item.kind] || KIND_META.var
+                return <button
+                    key={item.kind + ":" + item.label}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === activeIdx}
+                    className={idx === activeIdx ? "pg-is-item is-active" : "pg-is-item"}
+                    onMouseDown={(ev) => { ev.preventDefault(); applyItem(item) }}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                >
+                    <span className={"pg-is-icon kind-" + item.kind} aria-hidden="true">
+                        <i className={meta.icon} />
+                    </span>
+                    <span className="pg-is-label">{item.label}</span>
+                    <span className="pg-is-detail">{item.detail}</span>
+                    <span className="pg-is-kind">{meta.label}</span>
+                </button>
+            })}
+        </div>}
+
+        <div className="pg-editor-foot">
+            <span className="tnum">Ln {caret.line}, Col {caret.col}</span>
+            <span className="pg-editor-hints">Ctrl+Space IntelliSense, Tab accept, Ctrl+Enter run</span>
+        </div>
+    </div>
+}
