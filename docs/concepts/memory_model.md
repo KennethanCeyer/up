@@ -1,6 +1,6 @@
 # Memory Model
 
-`up` reclaims heap memory without a tracing garbage collector and without reference counting. The memory engine combines four mechanisms: lexical block lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions, and non-owning generational `Weak<T>` handles.
+`up` reclaims heap memory without a tracing garbage collector and without reference counting. The memory engine combines 4 mechanisms: lexical block lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions, and non-owning generational `Weak<T>` handles.
 
 Because no tracing collector scans the global heap and no atomic reference counts run on every copy, release timing stays deterministic (note that promoting or freeing a large object graph still incurs synchronous traversal cost on the calling thread). Ordinary heap handle dereferences validate a generation counter so dangling handles trap cleanly rather than corrupting memory, while zero-copy `Span<T>` and `StrSpan` views (`{ ptr, len }`) rely on compile-time borrow checking.
 
@@ -56,14 +56,114 @@ func buildConfig(prod: bool) -> Config {
 
 In `buildConfig`, `scratch` is released when the function returns while the returned `Config` moves to the caller's scope. For pure constructor helpers that only return freshly allocated values (such as recursive tree builders), the static optimizer applies direct-escape allocation so the objects are allocated directly into the caller's scope without pushing an intermediate scope frame.
 
-## Immediate Reclamation, Last-Use Move, and Detached Micro-Regions
+## Container Overwrites, Evictions, and Strong Cycles
 
-Relying only on lexical scope exit would let memory accumulate inside long-lived scopes such as server loops or persistent caches. `up` handles long-lived updates at three levels without introducing reference counting:
+Lexical block exit handles short-lived allocations cleanly, but long-lived scopes (such as an event loop, a server main function, or a persistent `Map` cache) do not exit until the program finishes. If overwriting `cache["hot"]` left every displaced object attached to `main`'s scope, memory would grow without bound.
 
-1. **1-bit uniqueness and last-use move**: Every freshly allocated slot starts with a 1-bit `unique` flag set. When a variable, class field, `list` slot, or `Map` entry is overwritten, the runtime frees the displaced object and its unique children right away. When a local variable is passed to an outer container or field at its last use in a block (for example `tmp = Node(i); cache["hot"] = tmp`), the compiler transfers sole ownership directly without clearing the `unique` bit. Calling `list.pop()` on an outer list demotes a unique popped element back into the caller's current scope so loop-local pops free on iteration exit.
-2. **Detached micro-regions for strong cycles**: If a subgraph built inside a block, loop, or helper contains mutual strong references (such as `parent.child = child; child.parent = parent` or a DOM/AST cyclic mesh), its `unique` bit is cleared. When that subgraph is stored into a long-lived `Map` entry or outer variable, the runtime isolates it inside a detached micro-region rather than flattening it into the outer lexical scope. Overwriting or deleting that `Map` entry (or overwriting the outer variable) destroys the entire micro-region immediately, reclaiming both `parent` and `child` right on that line. If another outer variable extracts a node out of the entry before deletion (`escaped = m["k"].child`), `up_promote` lifts the escaped subgraph out of the micro-region into the outer scope so it stays valid.
+To reclaim displaced objects immediately without adding reference counters, `up` tracks ownership metadata directly inside a thread-local 32-byte slot table ([`runtime/01_core_runtime.ll`](../../runtime/01_core_runtime.ll)).
 
-Explicit manual `drop()` is discouraged (and flagged by `up lint`) because releasing a non-optional `T` mid-scope breaks the type contract that a value of type `T` stays valid while in scope. By contrast, a `{ ... }` block cannot exit while a synchronous child call is still on the stack, and any value stored into an outer scope is promoted before the block closes. When early release is needed, isolate the allocation inside a `{ ... }` block, clear an optional `T? = nil`, delete from a container, or hold a `Weak<T>` whose `.lock() -> T?` makes absence explicit in the type system.
+### Internal Layout: Handle, Slot, Scope, and Micro-Region
+
+Every managed heap value in `up` is a 64-bit handle pointing into a 32-byte `UpSlot` entry:
+
+```text
+64-bit Handle (passed by value in a register)
+ 63     62                           32 31                            0
++------+------------------------------+------------------------------+
+| live |       31-bit generation      |       32-bit slot index      |
++------+------------------------------+------------------------------+
+                                                    |
+                                                    v
+UpSlot (exact 32 bytes in thread-local segmented table)
++---------------------+----------------------------------------------+
+| pay0, pay1 (16 B)   | heap/slab32 ptr, or inline payload (<=16 B)  |
+| gen (4 B)           | bit 31 = alive, bits 0..30 = generation      |
+| owner_scope (4 B)   | > 0 : lexical scope depth (1, 2, 3, ...)     |
+|                     | < 0 : detached micro-region ID (-1, -2, ...) |
+| promote_mark (4 B)  | 32-bit epoch used for cycle-safe graph walk  |
+| type_id (2 B)       | runtime type ID (user class or builtin)      |
+| state (1 B)         | bit 0 = alive, bit 1 = destroying,           |
+|                     | bit 2 = unique (1-bit sole ownership)        |
+| kind (1 B)          | alloc kind (heap/slab32/inline16) + hooks    |
++---------------------+----------------------------------------------+
+```
+
+Two fields drive immediate reclamation:
+
+- **`state` bit 2 (`unique`)**: Every freshly allocated slot starts with `unique = 1`, meaning only 1 strong reference owns it. If a second strong alias is kept live in the same scope, the compiler emits a mark that clears `unique` to `0`.
+- **`owner_scope` sign**: A positive number (`1`, `2`, `3`, ...) attaches the slot to a lexical `{ ... }` frame (`UpScope`). A negative number (`-1`, `-2`, ...) attaches the slot to a **detached micro-region** (`UpRegion`), which is owned by a single container entry or outer variable instead of an enclosing `{ ... }` block.
+
+With those 2 fields in place, the runtime handles overwrites, pops, and cyclic graphs across 4 concrete scenarios.
+
+### 1. Immediate Overwrite Reclamation (`unique = 1`) and Last-Use Move
+
+When a variable, class field, `list` slot, or `Map` entry is overwritten, the runtime checks the displaced slot's `unique` bit. If `unique == 1`, the runtime destroys the displaced object and recursively frees any of its children that also have `unique == 1` right on the assignment line.
+
+To keep `unique == 1` across everyday helper variables, the compiler performs **last-use move analysis**: if a local variable is passed into a container or field and is never read again in that block, the compiler transfers sole ownership directly without clearing `unique`.
+
+```up
+class Entry {
+    id: int
+    func init(id: int) { this.id = id }
+}
+
+func main() {
+    cache = Map<str, Entry>()       # scope 1 (main)
+    for i in range(1000) {          # scope 2 (loop body)
+        tmp = Entry(i)              # slot #2: owner_scope = +2, unique = 1
+        cache["hot"] = tmp          # last use of `tmp` -> moves with unique = 1
+    }
+    print("live:", memLive())       # 2 objects total: `cache` + latest Entry(999)
+}
+```
+
+Here is what happens inside the slot table between iteration `i = 0` and iteration `i = 1`:
+
+```text
+After i = 0:
+  cache["hot"] ---> Slot #2 { Entry(0), owner_scope = +1, unique = 1 }
+
+During i = 1 (cache["hot"] = Entry(1)):
+  1. New Entry(1) allocated at Slot #3 { owner_scope = +2, unique = 1 }.
+  2. up_gmap_set / up_overwrite sees old value Slot #2 has unique == 1.
+  3. Slot #2 is freed immediately (alive = 0, gen += 1, returned to freelist).
+  4. Slot #3 moves into cache["hot"] { owner_scope = +1, unique = 1 }.
+
+After i = 1:
+  cache["hot"] ---> Slot #3 { Entry(1), owner_scope = +1, unique = 1 }
+  Live objects stay flat at 2 across all 1,000 iterations.
+```
+
+If another local variable keeps reading `tmp` after the store (for example `cache["hot"] = tmp; print(tmp.id)`), `tmp` is no longer a last-use move. In that case the compiler clears `unique` to `0` so the local read stays valid, and ownership lifts to the shared scope.
+
+### 2. Demoting Popped Elements on `list.pop()`
+
+A similar lifetime transition happens in reverse when a loop pops items out of a long-lived outer `list`. While an element lives in `queue` (scope 1), its `owner_scope` is `+1`. If `pop()` left `owner_scope` at `+1`, popped elements would pile up until `main()` exited.
+
+Instead, `list.pop()` invokes `up_demote_from_container`: if the popped element has `unique == 1`, its `owner_scope` (along with its unique children) is moved down from the container's outer scope (`+1`) into the caller's active scope (`+2`).
+
+```up
+func drain(queue: list<Entry>) {    # queue lives in scope 1
+    while len(queue) > 0 {          # scope 2 (loop iteration)
+        item = queue.pop()          # item.owner_scope demoted: +1 -> +2
+        # Process `item` here.
+    }                               # scope 2 exits -> `item` is freed immediately
+}
+```
+
+```text
+Before pop():  queue[last] -> Slot #5 { owner_scope = +1 (outer), unique = 1 }
+After pop():   item        -> Slot #5 { owner_scope = +2 (loop),  unique = 1 }
+At end of '}' : Scope +2 tears down -> Slot #5 freed right away
+```
+
+### 3. Strong Cycles and Detached Micro-Regions (`owner_scope < 0`)
+
+1-bit uniqueness alone cannot free a **strong reference cycle** such as a parent and child pointing at each other (`parent.left = child; child.right = parent`) or a cyclic AST/DOM subgraph. Because both nodes hold strong pointers to each other, their `unique` bits are cleared to `0`, so the runtime cannot blindly free one node without checking the rest of the cycle.
+
+If the runtime simply promoted `parent` and `child` into `main`'s lexical scope (`owner_scope = +1`), overwriting `cache["hot"]` in a loop would leak every old cycle until `main` returned.
+
+To prevent that retention, `up` isolates the cyclic subgraph inside a **detached micro-region** (`UpRegion`) with a negative `owner_scope` (`-1`, `-2`, ...) owned exclusively by the container entry:
 
 ```up
 class Node {
@@ -78,20 +178,120 @@ class Node {
 }
 
 func main() {
-    cache = Map<str, Node>()
-    for i in range(1000) {
-        parent = Node(i)
-        child = Node(i * 10)
+    cache = Map<str, Node>()        # scope 1
+    for i in range(1000) {          # scope 2
+        parent = Node(i)            # initially owner_scope = +2
+        child = Node(i * 10)        # initially owner_scope = +2
         parent.left = child
-        child.right = parent
-        cache["hot"] = parent
+        child.right = parent        # mutual cycle -> unique cleared to 0
+        cache["hot"] = parent       # isolates {parent, child} in micro-region -1
     }
-    # Only the Map and the latest (parent, child) cycle remain live (3 objects total).
+    # Only `cache` + the latest (parent, child) cycle remain live (3 objects total).
     print("live:", memLive())
-    cache.delete("hot")
-    print("after delete:", memLive())
+    cache.delete("hot")             # destroys micro-region -1 in one batch
+    print("after delete:", memLive())   # 1 object total (`cache`)
 }
 ```
+
+Step by step, here is what happens inside the runtime on each iteration:
+
+```text
+Step A: Inside loop body (scope +2), build the cycle
+  Slot #10 { Node(0), owner_scope = +2, unique = 0 } <---+
+       | left                                            | right
+       v                                                 |
+  Slot #11 { Node(0), owner_scope = +2, unique = 0 } ----+
+
+Step B: Store `cache["hot"] = parent` (up_gmap_set -> up_overwrite)
+  1. Runtime detects a non-unique subgraph leaving inner scope +2 into Map entry.
+  2. Allocates detached micro-region R(-1) attached to cache["hot"].
+  3. Runs cycle-safe DFS (stamping `promote_mark = ++epoch` on each visited slot)
+     so the cycle terminates in O(edges) without looping forever.
+  4. Moves both slots into R(-1):
+       R(-1).slots = [ Slot #10, Slot #11 ]
+       Slot #10.owner_scope = -1
+       Slot #11.owner_scope = -1
+  5. Scope +2 exits with nothing left to free.
+
+Step C: Next iteration overwrites `cache["hot"]` (or calls `cache.delete("hot")`)
+  1. Runtime reads evicted entry Slot #10 -> sees owner_scope == -1 (micro-region).
+  2. Calls up_region_destroy(R(-1)):
+     - Marks every slot in R(-1) as destroying, invokes deinit hooks, frees payloads.
+     - Frees any dynamic strings owned by R(-1).
+     - Recycles R(-1) ID onto the region freelist.
+  3. Both Node(0) slots are reclaimed immediately on that line.
+```
+
+#### What If a Node Escapes Before Eviction?
+
+Sometimes a program reads a node out of a cyclic cache entry and stores it in an outer variable before deleting the entry:
+
+```up
+func main() {
+    cache = Map<str, Node>()
+    {
+        p = Node(1)
+        c = Node(2)
+        p.left = c
+        c.right = p
+        cache["k"] = p              # both p and c live in micro-region R(-1)
+    }
+
+    saved = cache["k"].left         # escape into scope +1 -> up_promote lifts c (and reachable p) out of R(-1)
+    cache.delete("k")               # destroys R(-1), skipping slots already lifted to scope +1
+    print("still valid:", saved.expect("node").id)
+}
+```
+
+```text
+Before `saved = cache["k"].left`:
+  R(-1) owns: [ Slot(p), Slot(c) ]
+
+During `saved = cache["k"].left`:
+  up_promote walks from Slot(c) -> updates owner_scope from -1 to +1 (main)
+  Scope +1 now owns: [ Slot(c), Slot(p) ]
+
+During `cache.delete("k")`:
+  up_region_destroy(R(-1)) skips any slot whose owner_scope != -1.
+  `saved` remains completely valid and is freed when `main()` exits.
+```
+
+### 4. Shared Roots Across Two Strong Containers
+
+Detached micro-regions reclaim cycles that belong to a single owning container entry. If you intentionally store the **same** object strongly in 2 independent long-lived containers at the same scope depth, neither container owns it exclusively:
+
+```up
+# Both maps hold strong references at scope +1 -> `unique` becomes 0
+primary = Map<str, Entry>()
+secondary = Map<str, Entry>()
+e = Entry(42)
+primary["a"] = e
+secondary["b"] = e                  # shared at scope +1; deleting from primary will not free `e` yet
+```
+
+When only 1 container should own the object's lifetime and the second container is an index or observer, store `Weak<T>` in the secondary container so the primary container keeps `unique = 1` and frees the object immediately on eviction:
+
+```up
+primary = Map<str, Entry>()
+secondary = Map<str, Weak<Entry>>()
+{
+    e = Entry(42)
+    secondary["b"] = weak(e)        # non-owning: does NOT clear `unique`
+    primary["a"] = e                # sole strong owner: keeps unique = 1
+}
+primary.delete("a")                 # frees Entry(42) immediately; secondary["b"].isAlive() is now false
+```
+
+### Why Manual `drop()` Is Discouraged
+
+Explicit manual `drop()` is discouraged (and flagged by `up lint`) because freeing a non-optional `T` mid-scope breaks the invariant that a variable of type `T` stays valid until its block ends. By contrast, a `{ ... }` block cannot exit while a synchronous child call is still on the stack, and any value stored into an outer scope is promoted before the block closes.
+
+When you want deterministic early release, prefer one of these 4 structured patterns:
+
+1. Isolate temporary allocations inside a `{ ... }` block.
+2. Overwrite or clear an optional variable (`val = nil`).
+3. Overwrite or delete a container entry (`cache.delete(key)` or `list.pop()`).
+4. Hold secondary references as `Weak<T>`, whose `.lock() -> T?` makes absence explicit in the type system.
 
 ## Non-Owning Generational `Weak<T>`
 
@@ -215,7 +415,7 @@ Most everyday code works the same way as Python and Go:
 - `with expr as r { ... }` mirrors Python's `with` and checks at compile time that `r` defines `close()` (`E_WITH_NO_CLOSE`).
 - `up call(...)` / `down flow` mirrors Go's goroutines with structured joining.
 
-Because `up` intentionally omits both GC and reference counting, there are five clear boundaries where the compiler guides you with an error code and hint:
+Because `up` intentionally omits both GC and reference counting, there are 5 clear boundaries where the compiler guides you with an error code and hint:
 
 | Pattern in Python / Go | Behavior in `up` | Recommended Pattern |
 |---|---|---|
