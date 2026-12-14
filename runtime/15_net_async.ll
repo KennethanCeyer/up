@@ -30,6 +30,7 @@ declare i32 @accept4(i32, ptr, ptr, i32)
 @up_g_net_last_rc = internal thread_local global i64 0, align 8
 @up_g_net_rx_buf = internal thread_local global [131072 x i8] zeroinitializer, align 16
 @up_g_net_tx_buf = internal thread_local global [16416 x i8] zeroinitializer, align 16
+@up_g_aio_evbuf  = internal thread_local global [512 x <{ i32, i64 }>] zeroinitializer, align 16
 @up_g_udp_peer_host = internal thread_local global [64 x i8] zeroinitializer, align 16
 @up_g_udp_peer_port = internal thread_local global i64 0, align 8
 @up_g_sigpipe_ign = internal global i64 0, align 8
@@ -1698,7 +1699,7 @@ done:
 
 ; =====================================================================
 ; Async Multiplexed Event Loop (epoll / cross-platform compat)
-; Portable event bits: 1=READ, 2=WRITE, 4=ET/ERR, 8=RDHUP
+; Portable event bits: 1=READ, 2=WRITE, 4=ET/ERR, 8=RDHUP, 16=ONESHOT, 32=EXCLUSIVE
 ; =====================================================================
 define internal i32 @up_aio_to_epoll(i64 %mask) alwaysinline nounwind {
 entry:
@@ -1714,18 +1715,26 @@ entry:
   %b_rh = and i64 %mask, 8
   %h_rh = icmp ne i64 %b_rh, 0
   %e4 = select i1 %h_rh, i32 8192, i32 0
+  %b_os = and i64 %mask, 16
+  %h_os = icmp ne i64 %b_os, 0
+  %e5 = select i1 %h_os, i32 1073741824, i32 0
+  %b_ex = and i64 %mask, 32
+  %h_ex = icmp ne i64 %b_ex, 0
+  %e6 = select i1 %h_ex, i32 268435456, i32 0
   %o1 = or i32 %e1, %e2
   %o2 = or i32 %e3, %e4
-  %res = or i32 %o1, %o2
+  %o3 = or i32 %e5, %e6
+  %o12 = or i32 %o1, %o2
+  %res = or i32 %o12, %o3
   ret i32 %res
 }
 
 define internal i64 @up_aio_loop_new(i64 %max_ev_in) {
 entry:
-  %lt16 = icmp slt i64 %max_ev_in, 16
-  %m1 = select i1 %lt16, i64 256, i64 %max_ev_in
-  %gt4k = icmp sgt i64 %m1, 4096
-  %cap = select i1 %gt4k, i64 4096, i64 %m1
+  %lt1 = icmp slt i64 %max_ev_in, 1
+  %m1 = select i1 %lt1, i64 64, i64 %max_ev_in
+  %gt512 = icmp sgt i64 %m1, 512
+  %cap = select i1 %gt512, i64 512, i64 %m1
   %epfd = call i32 @epoll_create1(i32 0)
   %bad = icmp slt i32 %epfd, 0
   br i1 %bad, label %fail, label %alloc
@@ -1733,7 +1742,6 @@ alloc:
   %szp = getelementptr %UpAioLoop, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
   %lp = call ptr @calloc(i64 1, i64 %sz)
-  %evbuf = call ptr @calloc(i64 %cap, i64 12)
   %p0 = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 0
   %p1 = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 1
   %p2 = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 2
@@ -1742,7 +1750,7 @@ alloc:
   store i32 %epfd, ptr %p0
   store i32 %cap32, ptr %p1
   store i32 0, ptr %p2
-  store ptr %evbuf, ptr %p3
+  store ptr null, ptr %p3
   %id = ptrtoint ptr %lp to i64
   ret i64 %id
 fail:
@@ -1814,15 +1822,11 @@ go:
   %lp = inttoptr i64 %lid to ptr
   %epfd = load i32, ptr %lp
   %cp = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 1
-  %np = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 2
-  %ep = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 3
   %cap = load i32, ptr %cp
-  %evbuf = load ptr, ptr %ep
   %tms = trunc i64 %timeout_ms to i32
-  %n = call i32 @epoll_wait(i32 %epfd, ptr %evbuf, i32 %cap, i32 %tms)
+  %n = call i32 @epoll_wait(i32 %epfd, ptr @up_g_aio_evbuf, i32 %cap, i32 %tms)
   %neg = icmp slt i32 %n, 0
   %cnt = select i1 %neg, i32 0, i32 %n
-  store i32 %cnt, ptr %np
   %n64 = sext i32 %cnt to i64
   ret i64 %n64
 fail:
@@ -1831,10 +1835,7 @@ fail:
 
 define internal i64 @up_aio_loop_event_tag(i64 %lid, i64 %idx) inlinehint {
 entry:
-  %lp = inttoptr i64 %lid to ptr
-  %ep = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 3
-  %evbuf = load ptr, ptr %ep
-  %ev = getelementptr <{ i32, i64 }>, ptr %evbuf, i64 %idx
+  %ev = getelementptr <{ i32, i64 }>, ptr @up_g_aio_evbuf, i64 %idx
   %dp = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 1
   %tag = load i64, ptr %dp
   ret i64 %tag
@@ -1842,10 +1843,7 @@ entry:
 
 define internal i64 @up_aio_loop_event_flags(i64 %lid, i64 %idx) inlinehint {
 entry:
-  %lp = inttoptr i64 %lid to ptr
-  %ep = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 3
-  %evbuf = load ptr, ptr %ep
-  %ev = getelementptr <{ i32, i64 }>, ptr %evbuf, i64 %idx
+  %ev = getelementptr <{ i32, i64 }>, ptr @up_g_aio_evbuf, i64 %idx
   %fp = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 0
   %raw = load i32, ptr %fp
   %r1 = and i32 %raw, 1
@@ -1869,9 +1867,6 @@ entry:
 do_cl:
   %lp = inttoptr i64 %lid to ptr
   %epfd = load i32, ptr %lp
-  %ep = getelementptr %UpAioLoop, ptr %lp, i32 0, i32 3
-  %evbuf = load ptr, ptr %ep
-  call void @free(ptr %evbuf)
   %rc = call i32 @close(i32 %epfd)
   call void @free(ptr %lp)
   br label %done
