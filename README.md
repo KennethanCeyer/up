@@ -35,7 +35,7 @@
 A core goal of `up` is serving as a single isomorphic language across systems programming, backend services, data pipelines, web apps, desktop GUIs, and mobile targets:
 
 - **Dependency Reuse**: Share domain models, parsers, validators, and cryptography directly across server, browser, desktop, and CLI without rewrites or glue layers.
-- **Real Threading in Scripts**: Run `.up` scripts on `upx` or compile natively with `upflow` M:N threads and `.lazy().parallel(n)` without a GIL or single-threaded ceiling.
+- **Real Threading in Scripts**: Run `.up` scripts instantly with `up --script` (powered by the decoupled `upx` Bytecode VM and JIT) or compile natively with `upflow` M:N threads and `.lazy().parallel(n)` without a GIL or single-threaded ceiling.
 - **Identical Logic Everywhere**: Execute the exact same business rules and validation on both client and server, eliminating drift and duplicate maintenance.
 - **Cross-Device Screen Portability**: Port shared state and declarative UI layouts across web (`uptrans`), desktop (`upkit`), and upcoming mobile targets.
 
@@ -157,7 +157,7 @@ Guide: [C Interoperability](./docs/concepts/c_interop.md).
 | Project | Role | Execution / Output |
 | --- | --- | --- |
 | [**up**](https://github.com/KennethanCeyer/up) | Native AOT compiler and toolchain | LLVM 18 `-O0`/`-O2`/`-O3` native binaries, 1.4 - 1.8 MB RSS |
-| [**upx**](https://github.com/KennethanCeyer/upx) | Scripting VM and sandbox engine | Native x86-64 JIT + portable register Bytecode VM, 3.2 - 3.4 MB RSS |
+| [**upx**](https://github.com/KennethanCeyer/upx) | Scripting VM and sandbox engine (`up --script`) | Native x86-64 JIT + portable register Bytecode VM, 3.2 - 3.4 MB RSS |
 | [**uptrans**](https://github.com/KennethanCeyer/uptrans) | JavaScript transpiler and web bundler | ES2022 + Source Map v3, `.upx` JSX, zero-dependency web bundles |
 
 </details>
@@ -218,12 +218,25 @@ up lint tests/memory_gate_test.up
 ## Quick Start
 
 ```bash
+up --script examples/primitives/hello_world.up
 up run examples/benchmarks/nbody.up
 up build -O3 -o nbody examples/benchmarks/nbody.up
 up test --coverage tests/
 up doc src/ -o docs/api
 up repl
 ```
+
+### Script Mode (`up --script`)
+
+Use `up --script` (or `up script`) to execute any `.up` file immediately on the decoupled [`upx`](https://github.com/KennethanCeyer/upx) Bytecode VM and JIT engine without waiting for an LLVM compile step. The exact same source file can run as a script during rapid iteration or automation, then compile ahead-of-time to a native `-O3` executable with `up build` when you are ready to ship:
+
+```bash
+up --script task.up                         # instant VM/JIT execution (zero LLVM compile wait)
+up --script task.up --sandbox --max-steps 500000  # forward capability sandbox flags to upx
+up --script check task.up                   # forward any upx subcommand directly
+```
+
+When the first argument ends in `.up`, `.upx`, or `.us`, `up --script` invokes `upx run` automatically; otherwise it forwards the subcommand straight to `upx` on `PATH` ([Run and Build Commands](./docs/commands/run_and_build.md#up---script)).
 
 <details>
 <summary>Interactive native REPL preview</summary>

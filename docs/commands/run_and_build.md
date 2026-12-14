@@ -17,6 +17,22 @@ Optimization levels:
 - `-O2`: default balanced optimization.
 - `-O3`: aggressive [LLVM](https://llvm.org/) optimization, inlining, and [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [auto-vectorization](https://en.wikipedia.org/wiki/Automatic_vectorization).
 
+## `up --script`
+
+Executes a `.up` source file directly on the decoupled [`upx`](https://github.com/KennethanCeyer/upx) Bytecode VM and JIT engine with no LLVM compilation step. Use `up --script` (or the shorthand `up script`) for fast iteration, shell automation, and capability-sandboxed execution on the exact same `.up` files you compile with `up build`:
+
+```bash
+up --script examples/primitives/hello_world.up
+up script examples/primitives/hello_world.up
+up --script task.up --sandbox --max-steps 500000
+up --script repl
+```
+
+Dispatch rules:
+- When the first argument ends in `.up`, `.upx`, or `.us`, `up --script` automatically runs `upx run <file> [extra args...]`.
+- Any other first argument is forwarded verbatim to `upx <subcmd...>`.
+- Requires the `upx` binary on `PATH` ([upx installation guide](https://upx.uplang.dev/install)).
+
 ## `up build`
 
 Compiles a `.up` file into a standalone native binary:
