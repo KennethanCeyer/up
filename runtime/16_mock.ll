@@ -1068,11 +1068,44 @@ entry:
   %nnull = icmp eq ptr %name_in, null
   %name = select i1 %nnull, ptr @.rt_str_empty, ptr %name_in
   call void @up_mock_acquire()
-  %e = call ptr @up_mock_find_nolock(ptr %name)
-  %has = icmp ne ptr %e, null
-  br i1 %has, label %clr, label %done
-clr:
+  %n = load i64, ptr @up_g_mock_len
+  %arr = load ptr, ptr @up_g_mock_entries
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %cont ]
+  %fin = icmp sge i64 %i, %n
+  br i1 %fin, label %done, label %chk
+chk:
+  %ep = getelementptr ptr, ptr %arr, i64 %i
+  %e = load ptr, ptr %ep
+  %np = getelementptr %UpMockEntry, ptr %e, i32 0, i32 0
+  %en = load ptr, ptr %np
+  %cmp = call i32 @strcmp(ptr %en, ptr %name)
+  %eq = icmp eq i32 %cmp, 0
+  br i1 %eq, label %remove, label %cont
+cont:
+  %inext = add i64 %i, 1
+  br label %loop
+remove:
   call void @up_mock_clear_entry_nolock(ptr %e)
+  call void @free(ptr %en)
+  call void @free(ptr %e)
+  %last = sub i64 %n, 1
+  %is_last = icmp eq i64 %i, %last
+  br i1 %is_last, label %shrink, label %swap_last
+swap_last:
+  %lp = getelementptr ptr, ptr %arr, i64 %last
+  %le = load ptr, ptr %lp
+  store ptr %le, ptr %ep
+  br label %shrink
+shrink:
+  store i64 %last, ptr @up_g_mock_len
+  %empty = icmp eq i64 %last, 0
+  br i1 %empty, label %free_arr, label %done
+free_arr:
+  call void @free(ptr %arr)
+  store ptr null, ptr @up_g_mock_entries
+  store i64 0, ptr @up_g_mock_cap
   br label %done
 done:
   call void @up_mock_release()
