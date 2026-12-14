@@ -88,6 +88,7 @@ up repl
 | Area | Guide | What it covers |
 | --- | --- | --- |
 | **Philosophy** | [Design Philosophy](./docs/concepts/philosophy.md) | Engineering goals behind `up` |
+| **Conventions** | [Naming & Style Conventions](./docs/concepts/conventions.md) | `camelCase` identifiers and `@` decorators, `PascalCase` types, docstrings, and `up lint` rules |
 | **Memory** | [Memory Model](./docs/concepts/memory_model.md) | Block lifetimes, scope promotion, detached micro-regions, `Weak<T>`, `readN`, generational handles, known boundaries |
 | **Concurrency** | [Concurrency](./docs/concepts/concurrency.md) | `up` / `down`, `upflow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `side`, `atomic`, `asyncio` |
 | **Networking** | [Networking & Crypto](./docs/concepts/networking.md) | First-class `tcp` (`TcpListener`, `TcpStream`), `udp` (`UdpSocket`), `net`, AEAD crypto, and binary file hex I/O |
@@ -102,7 +103,7 @@ up repl
 | **REPL** | [Interactive REPL](./docs/commands/repl.md) | Native LLVM 18 sessions, `:type`, `:ir`, `:vars`, `:load`, history and completion |
 | **Testing** | [Testing](./docs/commands/test.md) | `test "..."` blocks, parallel `up test`, native `--coverage` and `--cov-profile` |
 | **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |
-| **Bootstrap** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) | Modular `src/` compiler, `runtime/*.ll`, 3-stage fixed-point verification |
+| **Bootstrap** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) | Bootstrap milestones, Stage-0 retirement benchmarks, 0-byte leak audit, modular `src/` architecture, and 3-stage fixed-point proof |
 | **Examples** | [Examples Index](./docs/examples/README.md) | Runnable programs grouped by topic |
 
 ## Type System Overview
