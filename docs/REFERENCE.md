@@ -66,8 +66,11 @@ Import any standard library module by its lowercase name (`import json`, `import
 
 | Type | Common Methods |
 | --- | --- |
-| `str` | `.trim()`, `.toLower()`, `.toUpper()`, `.split(sep)`, `.contains(sub)`, `.startsWith(pre)`, `.endsWith(suf)`, `.indexOf(sub)`, `.replace(old, new)`, `.readN(off, n)`, `.byteAt(i)`, `.toInt()`, `.toFloat()`, `.toBytes()` |
-| `list<T>` | `.push(v)`, `.pop()`, `.readN(off, n)`, `.clear()`, `.lazy()`, `.parallel(n)` |
-| `Map<K, V>` | `.has(k)`, `.delete(k)`, `.take(k)`, `.keys()`, `.len()` |
+| `str` | `.trim()`, `.trimStart()`, `.trimEnd()`, `.stripPrefix(p)`, `.stripSuffix(s)`, `.toLower()`, `.toUpper()`, `.split(sep)`, `.lines()`, `.chars()`, `.contains(sub)`, `.startsWith(pre)`, `.endsWith(suf)`, `.indexOf(sub)`, `.lastIndexOf(sub)`, `.replace(old, new)`, `.repeat(n)`, `.padLeft(w, c)`, `.padRight(w, c)`, `.readN(off, n)`, `.byteAt(i)`, `.toInt()`, `.toFloat()`, `.toBytes()` |
+| `List<T>` | `.push(v)`, `.pop()`, `.insert(i, v)`, `.remove(i)`, `.swapRemove(i)`, `.first()`, `.last()`, `.contains(v)`, `.indexOf(v)`, `.reverse()`, `.sort()`, `.extend(xs)`, `.slice(s, e)`, `.clone()`, `.readN(off, n)`, `.toArray(n)`, `.join(sep)`, `.sum()`, `.minVal()`, `.maxVal()`, `.clear()`, `.reserve(n)`, `.lazy()`, `.parallel(n)` |
+| `Array[T\|N]` | `.len()`, `.readN(off, n)`, `.to<List<T>>()` |
+| `Map<K, V>` | `.has(k)`, `.get(k)`, `.getOr(k, def)`, `.set(k, v)`, `.delete(k)`, `.take(k)`, `.keys()`, `.values()`, `.clone()`, `.len()`, `.cap()`, `.isEmpty()`, `.clear()` |
+| `Set<T>` | `.add(v)`, `.has(v)`, `.delete(v)`, `.union(o)`, `.intersect(o)`, `.diff(o)`, `.clone()`, `.toList()`, `.len()`, `.cap()`, `.isEmpty()`, `.clear()` |
+| `Bytes` | `.len()`, `.toStr()`, `.ptr()` |
 | `StrBuf` | `.append(s)`, `.appendByte(b)`, `.str()`, `.len()`, `.clear()` |
-| `Mock` | `.returns(v)`, `.returnsOnce(v)`, `.when(a, v)`, `.whenPrefix(p, v)`, `.whenContains(s, v)`, `.call(a)`, `.record(a)`, `.expectCalled()`, `.expectTimes(n)`, `.expectCalledWith(a)`, `.clearCalls()`, `.clearStubs()`, `.reset()`, `.close()` |
+| `Mock` | `.returns(v)`, `.returnsOnce(v)`, `.when(a, v)`, `.whenPrefix(p, v)`, `.whenContains(s, v)`, `.call(a)`, `.record(a)`, `.expectCalled()`, `.expectTimes(n)`, `.expectAtLeast(n)`, `.expectAtMost(n)`, `.expectCalledWith(a)`, `.clearCalls()`, `.clearStubs()`, `.reset()`, `.close()` |

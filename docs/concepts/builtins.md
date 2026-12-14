@@ -57,12 +57,12 @@ All integer bit methods lower directly to [LLVM intrinsics](https://llvm.org/doc
 - **Transformation & Splitting:** `replace(old, new)`, `split(sep)`, `lines()`, `chars()` (UTF-8 codepoints), `repeat(n)`, `padLeft(width, ch)`, `padRight(width, ch)`, `toUpper()`, `toLower()`
 - **Parsing & Bytes:** `toInt()`, `toFloat()`, `toBytes()`
 
-## 6. List (`list<T>`, `Span<T>`) Methods and Go Collection Built-ins
+## 6. List (`List<T>`, `Span<T>`) Methods and Go Collection Built-ins
 
 - **Capacity & Emptiness:** `len()`, `cap()`, `isEmpty()`, `reserve(additional)`, `clear()`
 - **Access & Search:** `first()`, `last()`, `contains(v)`, `indexOf(v)`, `readN(offset, n) -> Span<T>` (`Span<T>` supports `len()`, `isEmpty()`, `readN(...)`, `toList()`)
 - **Mutation & Ordering:** `push(v)`, `pop()`, `insert(idx, v)`, `remove(idx)`, `swapRemove(idx)`, `reverse()`, `sort()` (in-place O(N log N) [heapsort](https://en.wikipedia.org/wiki/Heapsort) for `int`, `float`, and `str`), `extend(other)`
-- **Copying & Aggregation:** `slice(start, end)`, `clone()`, `join(sep)` (`list<str>`), `sum()`, `minVal()`, `maxVal()`, `toArray(N)`
+- **Copying & Aggregation:** `slice(start, end)`, `clone()`, `join(sep)` (`List<str>`), `sum()`, `minVal()`, `maxVal()`, `toArray(N)`
 - **Go-style Collection Built-ins:** `len(x)`, `cap(x)`, `clear(x)`, `copy(dst, src) -> int`
 
 > [!NOTE]
@@ -75,17 +75,17 @@ All integer bit methods lower directly to [LLVM intrinsics](https://llvm.org/doc
 **`Map<K, V>`:**
 - **Inspection:** `len()`, `cap()`, `isEmpty()`, `has(k)`, `get(k)`, `getOr(k, default)`
 - **Mutation:** `set(k, v)`, `delete(k) -> bool`, `take(k) -> V?` (for handle/`str` values; primitive scalar maps return `V`, yielding `0` when absent), `clear()` (also callable via `clear(m)`, `cap(m)`, `mapCap(m)`)
-- **Extraction & Copying:** `keys() -> list<K>`, `values() -> list<V>`, `clone() -> Map<K, V>`
+- **Extraction & Copying:** `keys() -> List<K>`, `values() -> List<V>`, `clone() -> Map<K, V>`
 
 **`Set<T>`:**
 - **Inspection:** `len()`, `cap()`, `isEmpty()`, `has(x)` / `contains(x)`
 - **Mutation:** `add(x)` / `insert(x)`, `delete(x)` / `remove(x) -> bool`, `clear()`
-- **Algebra & Conversion:** `union(other)`, `intersect(other)`, `diff(other)` / `difference(other)`, `clone()`, `toList() -> list<T>`
+- **Algebra & Conversion:** `union(other)`, `intersect(other)`, `diff(other)` / `difference(other)`, `clone()`, `toList() -> List<T>`
 - **Iteration & Equality:** `for x in s`, `s1 == s2`, `s1 != s2`, `hash(s)`, `freeze(s)`, `isFrozen(s)`
 
 ## 8. Optional (`T?`) and `Error` Helpers
 
-Available both as standalone functions and as methods on optional values (`Class?`, `list<T>?`, `Map<K, V>?`, `str?`):
+Available both as standalone functions and as methods on optional values (`Class?`, `List<T>?`, `Map<K, V>?`, `str?`):
 
 - `isNil(x)` / `x.isNil() -> bool`
 - `isSome(x)` / `x.isSome() -> bool`
@@ -104,7 +104,7 @@ Available both as standalone functions and as methods on optional values (`Class
 - **Compile-Time Safety Guarantees:**
   - Mutating any list or map via `clear`, `reserve`, `insert`, `remove`, `swapRemove`, `reverse`, `sort`, `extend`, `set`, `clear(x)`, or `copy(dst, src)` while a borrowed `readN` view is still live is rejected at compile time with `E_BORROW_MUT`.
   - Calling mutating operations on a `Frozen<T>` value is rejected at compile time with `E_FROZEN_MUT`.
-  - Calling length-changing operations (`push`, `pop`, `clear`, `reserve`, `insert`, `remove`, `swapRemove`, `extend`, `clear(arr)`) on a fixed-length `array[T|N]` is rejected at compile time with `E_FIXED_ARRAY_MUT`.
+  - Calling length-changing operations (`push`, `pop`, `clear`, `reserve`, `insert`, `remove`, `swapRemove`, `extend`, `clear(arr)`) on a fixed-length `Array[T|N]` is rejected at compile time with `E_FIXED_ARRAY_MUT`.
 
 ## 11. Built-in Terminal & Interactive Shell (`import term`)
 

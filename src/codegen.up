@@ -647,7 +647,7 @@ class Codegen {
         b = this.stripOpt(t)
         if b == "bool" || b == "str" || b == "Mock" || b == "nil" || b == "Ptr" || upIsIntType(b) || upIsFloatType(b) { return false }
         if this.tc.enumIsStr.has(b) { return false }
-        if b.startsWith("upflow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
+        if b.startsWith("UpFlow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
         return true
     }
 
@@ -663,7 +663,7 @@ class Codegen {
             if this.tc.enumIsStr[b] == 1 { return "ptr" }
             return "i64"
         }
-        if b.startsWith("upflow<") { return "ptr" }
+        if b.startsWith("UpFlow<") { return "ptr" }
         return "i64"
     }
 
@@ -1834,6 +1834,9 @@ entry:
             this.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
             this.bindVar(pn, ap, pt, this.curScope)
         }
+        if fn.i1 == 3 && len(fn.slist) > 0 && this.varPtrs.has(fn.slist[0]) {
+            this.bindVar("this", this.varPtrs[fn.slist[0]], fn.tlist[0], this.curScope)
+        }
 
         if fn.a >= 0 {
             this.emitBlockStmts(fn.a)
@@ -2064,6 +2067,38 @@ entry:
         for i in range(len(argIds)) {
             av = this.emitExpr(argIds[i])
             at = this.lastType
+            pt = at
+            if i < len(pts) { pt = pts[i] }
+            plt = this.llvmTy(pt)
+            av = this.coerceToLlvm(av, at, plt)
+            argSb.append(", " + plt + " " + av)
+        }
+        if rLlvm == "void" {
+            this.emit("call void " + fnPtr + "(" + argSb.str() + ")")
+            this.lastType = "nil"
+            return "0"
+        }
+        res = this.nextTmp()
+        this.emit(res + " = call " + rLlvm + " " + fnPtr + "(" + argSb.str() + ")")
+        this.lastType = retTy
+        return res
+    }
+
+    func emitIndirectCallVals(closH: str, fnTy: str, argVals: list<str>, argTys: list<str>, line: int) -> str {
+        pts = upFnParamTypes(fnTy)
+        retTy = upFnRetType(fnTy)
+        rLlvm = this.llvmTy(retTy)
+        ep = this.nextTmp()
+        this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + closH + ", i64 0, i32 " + str(line) + ", i32 1)")
+        fnInt = this.nextTmp()
+        this.emit(fnInt + " = load i64, ptr " + ep + ", !tbaa !20")
+        fnPtr = this.nextTmp()
+        this.emit(fnPtr + " = inttoptr i64 " + fnInt + " to ptr")
+        argSb = StrBuf()
+        argSb.append("i64 " + closH)
+        for i in range(len(argVals)) {
+            av = argVals[i]
+            at = argTys[i]
             pt = at
             if i < len(pts) { pt = pts[i] }
             plt = this.llvmTy(pt)
@@ -2575,7 +2610,7 @@ entry:
     }
 
     func containerHasPrimElem(ct: str) -> bool {
-        if ct.startsWith("list<") || ct.startsWith("array[") {
+        if ct.startsWith("List<") || ct.startsWith("Array[") {
             return this.isPrimTy(this.tc.arrayElemType(ct))
         }
         if ct.startsWith("Map<") {
@@ -2955,7 +2990,7 @@ entry:
     func isHoistableListType(vt: str) -> bool {
         if vt.endsWith("?") { return false }
         b = this.stripOpt(vt)
-        if b.startsWith("list<") || b.startsWith("array[") || b.startsWith("[") { return true }
+        if b.startsWith("List<") || b.startsWith("Array[") || b.startsWith("[") { return true }
         return false
     }
 
@@ -3117,9 +3152,9 @@ entry:
         # Variable declaration / assignment
         if n.kind == NodeKind.VarAssign {
             prevHint = this.expectedListElemTy
-            if n.s2 != "" && n.s2.startsWith("list<") {
+            if n.s2 != "" && n.s2.startsWith("List<") {
                 this.expectedListElemTy = this.listElemTy(n.s2)
-            } else if n.s2 == "" && this.isVarActive(n.s1) && this.varTypes.has(n.s1) && this.varTypes[n.s1].startsWith("list<") {
+            } else if n.s2 == "" && this.isVarActive(n.s1) && this.varTypes.has(n.s1) && this.varTypes[n.s1].startsWith("List<") {
                 this.expectedListElemTy = this.listElemTy(this.varTypes[n.s1])
             }
             rv = this.emitExpr(n.a)
@@ -3262,7 +3297,7 @@ entry:
             gep = this.nextTmp()
             this.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
             prevFHint = this.expectedListElemTy
-            if ft.startsWith("list<") { this.expectedListElemTy = this.listElemTy(ft) }
+            if ft.startsWith("List<") { this.expectedListElemTy = this.listElemTy(ft) }
             rv = this.emitExpr(n.b)
             this.expectedListElemTy = prevFHint
             rt = this.lastType
@@ -3955,7 +3990,7 @@ entry:
                     fv = this.emitExpr(flowKids[i])
                     ft = this.lastType
                     retT = "int"
-                    if ft.startsWith("upflow<") { retT = ft.readN(7, len(ft) - 8).toStr() }
+                    if ft.startsWith("UpFlow<") { retT = ft.readN(7, len(ft) - 8).toStr() }
                     fvs.push(fv)
                     rets.push(retT)
                 }
@@ -4385,14 +4420,14 @@ entry:
                 return r
             }
             if n.i1 == TokKind.Star {
-                if (lt.startsWith("list<") || lt.startsWith("array[")) && rt == "int" {
+                if (lt.startsWith("List<") || lt.startsWith("Array[")) && rt == "int" {
                     this.emit(r + " = call i64 @up_list_repeat(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
-                    this.lastType = "list<" + this.tc.arrayElemType(lt) + ">"
+                    this.lastType = "List<" + this.tc.arrayElemType(lt) + ">"
                     return r
                 }
-                if lt == "int" && (rt.startsWith("list<") || rt.startsWith("array[")) {
+                if lt == "int" && (rt.startsWith("List<") || rt.startsWith("Array[")) {
                     this.emit(r + " = call i64 @up_list_repeat(i64 " + rv + ", i64 " + lv + ", i32 " + str(n.line) + ", i32 1)")
-                    this.lastType = "list<" + this.tc.arrayElemType(rt) + ">"
+                    this.lastType = "List<" + this.tc.arrayElemType(rt) + ">"
                     return r
                 }
                 if lt == "str" && rt == "int" {
@@ -4859,7 +4894,7 @@ entry:
             ek = this.elemKind(n.s2)
             r = this.nextTmp()
             this.emit(r + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
-            this.lastType = "list<" + n.s2 + ">"
+            this.lastType = "List<" + n.s2 + ">"
             return r
         }
         # List literal `[a, b, ...]`
@@ -4898,7 +4933,7 @@ entry:
                 this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(i) + ", i32 " + str(n.line) + ", i32 1)")
                 this.emit("store i64 " + vals[i] + ", ptr " + ep + ", !tbaa !20")
             }
-            this.lastType = "list<" + et + ">"
+            this.lastType = "List<" + et + ">"
             return lh
         }
         # Tuple literal `(a, b, ...)`
@@ -5217,7 +5252,7 @@ entry:
             if this.fnScope != "" {
                 this.emit("call void @up_scope_add_task(i32 " + this.fnScope + ", ptr " + box + ")")
             }
-            this.lastType = "upflow<" + retT + ">"
+            this.lastType = "UpFlow<" + retT + ">"
             return box
         }
         # `down flow` / `down side` / `down yieldVal` inside side func
@@ -5241,7 +5276,7 @@ entry:
             }
             fv = this.emitExpr(n.a)
             ft = this.lastType
-            if ft.startsWith("side<") {
+            if ft.startsWith("Side<") {
                 this.hasSide = true
                 retS = ft.slice(5, len(ft) - 1)
                 r64 = this.nextTmp()
@@ -5250,7 +5285,7 @@ entry:
                 return this.fromI64(r64, retS)
             }
             retT = "int"
-            if ft.startsWith("upflow<") { retT = ft.slice(7, len(ft) - 1) }
+            if ft.startsWith("UpFlow<") { retT = ft.slice(7, len(ft) - 1) }
             this.emit("call void @up_task_join_base(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
             this.emit("call void @up_flow_assert_ok(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
             this.lastType = retT
@@ -5332,7 +5367,7 @@ entry:
             }
             sh = this.nextTmp()
             this.emit(sh + " = call i64 @up_side_new(ptr @" + tk + ", ptr " + box + ", i32 " + str(n.line) + ", i32 1)")
-            this.lastType = "side<" + retT + ">"
+            this.lastType = "Side<" + retT + ">"
             return sh
         }
         # SQL-like upquery expression: from x in xs [where ...] [orderby ... [asc|desc]] [skip ...] [take ...] select ...
@@ -5543,7 +5578,7 @@ entry:
             this.emit("br label %" + lc)
 
             this.body.append(le + ":\n")
-            this.lastType = "list<" + selT + ">"
+            this.lastType = "List<" + selT + ">"
             return outList
         }
 
@@ -5735,7 +5770,7 @@ entry:
         this.emit("store i64 " + iv2n + ", ptr " + ip)
         this.emit("br label %" + lc2)
         this.body.append(le2 + ":\n")
-        this.lastType = "list<" + selT + ">"
+        this.lastType = "List<" + selT + ">"
         return outList
     }
 
@@ -5918,7 +5953,7 @@ entry:
             if at == "str" { this.emit(r + " = call i64 @up_str_len(ptr " + av + ")") }
             else if at == "StrSpan" || at.startsWith("Span<") { this.emit(r + " = extractvalue %UpSpan " + av + ", 1") }
             else if at.startsWith("Map<") || at.startsWith("Set<") { this.emit(r + " = call i64 @up_gmap_len(i64 " + av + ")") }
-            else if at == "bytes" { this.emit(r + " = call i64 @up_bytes_len(i64 " + av + ")") }
+            else if at == "Bytes" { this.emit(r + " = call i64 @up_bytes_len(i64 " + av + ")") }
             else { this.emit(r + " = call i64 @up_list_len(i64 " + av + ", i32 " + str(n.line) + ", i32 1)") }
             this.lastType = "int"
             return r
@@ -6180,7 +6215,7 @@ entry:
                 z = this.nextTmp()
                 this.emit(z + " = zext i1 " + av + " to i64")
                 this.emit(r + " = call i64 @up_hash_i64(i64 " + z + ")")
-            } else if at.startsWith("list<") || at.startsWith("array[") {
+            } else if at.startsWith("List<") || at.startsWith("Array[") {
                 this.emit(r + " = call i64 @up_list_hash(i64 " + av + ")")
             } else if at.startsWith("Map<") || at.startsWith("Set<") {
                 this.emit(r + " = call i64 @up_gmap_hash(i64 " + av + ")")
@@ -6285,7 +6320,7 @@ entry:
                 this.lastType = "bool"
                 return "true"
             }
-            if at.startsWith("list<") || at.startsWith("array[") {
+            if at.startsWith("List<") || at.startsWith("Array[") {
                 r = this.nextTmp()
                 this.emit(r + " = call i1 @up_list_is_frozen(i64 " + av + ")")
                 this.lastType = "bool"
@@ -6441,7 +6476,7 @@ entry:
             this.emit("store i64 " + iv2 + ", ptr " + ip)
             this.emit("br label %" + lc)
             this.body.append(le + ":\n")
-            this.lastType = "list<" + ft + ">"
+            this.lastType = "List<" + ft + ">"
             return lh
         }
         if name == "clock_ms" {
@@ -6508,7 +6543,7 @@ entry:
             bt = this.stripOpt(this.tc.stripFrozen(ft))
             if bt.startsWith("Map<") || bt.startsWith("Set<") {
                 this.emit("call i64 @up_gmap_freeze(i64 " + hv + ")")
-            } else if bt.startsWith("list<") || bt.startsWith("array[") {
+            } else if bt.startsWith("List<") || bt.startsWith("Array[") {
                 this.emit("call i64 @up_list_freeze(i64 " + hv + ")")
             }
             if !ft.startsWith("Frozen<") { ft = "Frozen<" + ft + ">" }
@@ -7014,7 +7049,7 @@ entry:
                     p = this.emitExpr(n.kids[0])
                     r = this.nextTmp()
                     this.emit(r + " = call i64 @up_fs_list_dir(ptr " + p + ")")
-                    this.lastType = "list<str>"
+                    this.lastType = "List<str>"
                     return r
                 }
                 if m == "remove" {
@@ -7065,7 +7100,7 @@ entry:
                 if m == "args" {
                     r = this.nextTmp()
                     this.emit(r + " = call i64 @up_env_args()")
-                    this.lastType = "list<str>"
+                    this.lastType = "List<str>"
                     return r
                 }
                 if m == "env" {
@@ -7330,7 +7365,7 @@ entry:
                     cnt = this.emitExpr(n.kids[0])
                     r = this.nextTmp()
                     this.emit(r + " = call i64 @up_crypto_random_bytes(i64 " + cnt + ")")
-                    this.lastType = "bytes"
+                    this.lastType = "Bytes"
                     return r
                 }
                 if m == "const_eq" {
@@ -8840,7 +8875,7 @@ entry:
                     nm = this.emitExpr(n.kids[0])
                     r = this.nextTmp()
                     this.emit(r + " = call i64 @up_mock_args(ptr " + nm + ")")
-                    this.lastType = "list<str>"
+                    this.lastType = "List<str>"
                     return r
                 }
                 if m == "verify_called" {
@@ -9317,7 +9352,7 @@ entry:
                 if rt == "str" { this.lastType = "str"; return recv }
                 r = this.nextTmp()
                 if rt == "StrSpan" { this.emit(r + " = call ptr @up_span_to_str(%UpSpan " + recv + ")") }
-                else if rt == "bytes" { this.emit(r + " = call ptr @up_bytes_to_str(i64 " + recv + ")") }
+                else if rt == "Bytes" { this.emit(r + " = call ptr @up_bytes_to_str(i64 " + recv + ")") }
                 else if rt == "float" { this.emit(r + " = call ptr @up_float_to_str(double " + recv + ")") }
                 else if rt == "bool" {
                     b8 = this.nextTmp()
@@ -9331,24 +9366,24 @@ entry:
         if m == "to_bytes" && rt == "str" {
             r = this.nextTmp()
             this.emit(r + " = call i64 @up_bytes_from_str(ptr " + recv + ")")
-            this.lastType = "bytes"
+            this.lastType = "Bytes"
             return r
         }
         if m == "to" && n.s2 != "" {
             tgt = n.s2
-            if tgt == "bytes" && rt == "str" {
+            if tgt == "Bytes" && rt == "str" {
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_bytes_from_str(ptr " + recv + ")")
-                this.lastType = "bytes"
+                this.lastType = "Bytes"
                 return r
             }
-            if tgt == "str" && rt == "bytes" {
+            if tgt == "str" && rt == "Bytes" {
                 r = this.nextTmp()
                 this.emit(r + " = call ptr @up_bytes_to_str(i64 " + recv + ")")
                 this.lastType = "str"
                 return r
             }
-            if tgt.startsWith("list<") {
+            if tgt.startsWith("List<") {
                 et = this.tc.arrayElemType(tgt)
                 ln = this.nextTmp()
                 this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
@@ -9403,12 +9438,12 @@ entry:
             et = this.listElemTy(rt)
             r = this.nextTmp()
             this.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + fl + ", i64 8, i8 " + str(this.elemKind(et)) + ", i32 " + str(n.line) + ", i32 1)")
-            this.lastType = "array[" + et + "|" + this.p.nodes[n.kids[0]].s1 + "]"
+            this.lastType = "Array[" + et + "|" + this.p.nodes[n.kids[0]].s1 + "]"
             return r
         }
 
         # side<T> cooperative coroutine methods (.done(), .next())
-        if rt.startsWith("side<") {
+        if rt.startsWith("Side<") {
             this.hasSide = true
             if m == "done" {
                 r = this.nextTmp()
@@ -9425,7 +9460,7 @@ entry:
             }
         }
         # upflow<T> control methods (.isDone(), .wait(), .detach(), .down())
-        if rt.startsWith("upflow<") {
+        if rt.startsWith("UpFlow<") {
             if m == "is_done" {
                 r = this.nextTmp()
                 this.emit(r + " = call i1 @up_task_is_done(ptr " + recv + ")")
@@ -10162,7 +10197,7 @@ entry:
             if m == "keys" {
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_json_keys(i64 " + recv + ")")
-                this.lastType = "list<str>"
+                this.lastType = "List<str>"
                 return r
             }
             if m == "stringify" {
@@ -10287,7 +10322,7 @@ entry:
             if m == "args" {
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_mock_args(ptr " + recv + ")")
-                this.lastType = "list<str>"
+                this.lastType = "List<str>"
                 return r
             }
             if m == "expect_called" || m == "verify_called" {
@@ -10388,7 +10423,7 @@ entry:
             }
         }
         # bytes methods
-        if rt == "bytes" {
+        if rt == "Bytes" {
             if m == "len" {
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_bytes_len(i64 " + recv + ")")
@@ -10592,7 +10627,7 @@ entry:
                 ek = this.elemKind(et)
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_span_to_list(%UpSpan " + recv + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
-                this.lastType = "list<" + et + ">"
+                this.lastType = "List<" + et + ">"
                 return r
             }
             if rt == "StrSpan" {
@@ -10760,13 +10795,13 @@ entry:
             if m == "lines" {
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_str_lines(ptr " + recv + ")")
-                this.lastType = "list<str>"
+                this.lastType = "List<str>"
                 return r
             }
             if m == "chars" {
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_str_chars(ptr " + recv + ")")
-                this.lastType = "list<str>"
+                this.lastType = "List<str>"
                 return r
             }
             if m == "read_n" {
@@ -10850,7 +10885,7 @@ entry:
                 a0 = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_str_split(ptr " + recv + ", ptr " + a0 + ")")
-                this.lastType = "list<str>"
+                this.lastType = "List<str>"
                 return r
             }
         }
@@ -10971,7 +11006,7 @@ entry:
             if m == "to_list" || m == "values" {
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_gmap_keys(i64 " + recv + ", i64 8)")
-                this.lastType = "list<" + seT + ">"
+                this.lastType = "List<" + seT + ">"
                 return r
             }
             if m == "union" && len(n.kids) == 1 {
@@ -11060,14 +11095,14 @@ entry:
                 ktM = this.tc.mapKeyType(rt)
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_gmap_keys(i64 " + recv + ", i64 8)")
-                this.lastType = "list<" + ktM + ">"
+                this.lastType = "List<" + ktM + ">"
                 return r
             }
             if m == "values" {
                 vtM = this.tc.mapValType(rt)
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_gmap_values(i64 " + recv + ", i64 8)")
-                this.lastType = "list<" + vtM + ">"
+                this.lastType = "List<" + vtM + ">"
                 return r
             }
             if m == "clone" {
@@ -11115,7 +11150,7 @@ entry:
             }
         }
         # list / array methods
-        if rt.startsWith("list<") || rt.startsWith("array[") {
+        if rt.startsWith("List<") || rt.startsWith("Array[") {
             if m == "read_n" {
                 a0 = this.emitExpr(n.kids[0])
                 a1 = this.emitExpr(n.kids[1])
@@ -11275,14 +11310,14 @@ entry:
                 et = this.listElemTy(rt)
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_list_slice(i64 " + recv + ", i64 " + sV + ", i64 " + eV + ", i32 " + str(n.line) + ", i32 1)")
-                this.lastType = "list<" + et + ">"
+                this.lastType = "List<" + et + ">"
                 return r
             }
             if m == "clone" {
                 et = this.listElemTy(rt)
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_list_clone(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
-                this.lastType = "list<" + et + ">"
+                this.lastType = "List<" + et + ">"
                 return r
             }
             if m == "extend" && len(n.kids) == 1 {
@@ -11293,10 +11328,305 @@ entry:
             }
             if m == "join" && len(n.kids) == 1 {
                 sep = this.emitExpr(n.kids[0])
-                r = this.nextTmp()
-                this.emit(r + " = call ptr @up_strings_join(i64 " + recv + ", ptr " + sep + ")")
+                et = this.listElemTy(rt)
+                if this.stripOpt(et) == "str" {
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_strings_join(i64 " + recv + ", ptr " + sep + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                sbH = this.nextTmp()
+                this.emit(sbH + " = call i64 @up_strbuf_new()")
+                ln = this.nextTmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                ip = this.nextTmp()
+                this.emitAlloca(ip + " = alloca i64")
+                this.emit("store i64 0, ptr " + ip)
+                lc = this.nextLbl("jn_c")
+                lb = this.nextLbl("jn_b")
+                ls = this.nextLbl("jn_s")
+                lnos = this.nextLbl("jn_n")
+                le = this.nextLbl("jn_e")
+                this.emit("br label %" + lc)
+                this.body.append(lc + ":\n")
+                iv = this.nextTmp()
+                this.emit(iv + " = load i64, ptr " + ip)
+                cm = this.nextTmp()
+                this.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+                this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+                this.body.append(lb + ":\n")
+                hasSep = this.nextTmp()
+                this.emit(hasSep + " = icmp sgt i64 " + iv + ", 0")
+                this.emit("br i1 " + hasSep + ", label %" + ls + ", label %" + lnos)
+                this.body.append(ls + ":\n")
+                this.emit("call i64 @up_strbuf_append(i64 " + sbH + ", ptr " + sep + ")")
+                this.emit("br label %" + lnos)
+                this.body.append(lnos + ":\n")
+                ep = this.nextTmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.nextTmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                ev = this.fromI64(raw, et)
+                sv = this.nextTmp()
+                if et == "float" {
+                    this.emit(sv + " = call ptr @up_float_to_str(double " + ev + ")")
+                } else if et == "bool" {
+                    b8 = this.nextTmp()
+                    this.emit(b8 + " = zext i1 " + ev + " to i8")
+                    this.emit(sv + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+                } else {
+                    this.emit(sv + " = call ptr @up_int_to_str(i64 " + raw + ")")
+                }
+                this.emit("call i64 @up_strbuf_append(i64 " + sbH + ", ptr " + sv + ")")
+                ni = this.nextTmp()
+                this.emit(ni + " = add i64 " + iv + ", 1")
+                this.emit("store i64 " + ni + ", ptr " + ip)
+                this.emit("br label %" + lc)
+                this.body.append(le + ":\n")
+                resJ = this.nextTmp()
+                this.emit(resJ + " = call ptr @up_strbuf_str(i64 " + sbH + ")")
                 this.lastType = "str"
-                return r
+                return resJ
+            }
+            if m == "filter" && len(n.kids) == 1 {
+                closH = this.emitExpr(n.kids[0])
+                fnTy = this.stripOpt(this.lastType)
+                et = this.listElemTy(rt)
+                sc = this.curScope
+                if sc == "" {
+                    sc = this.nextTmp()
+                    this.emit(sc + " = call i32 @up_scope_current()")
+                }
+                outL = this.nextTmp()
+                this.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(this.elemKind(et)) + ", i32 " + str(n.line) + ", i32 1)")
+                ln = this.nextTmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                ip = this.nextTmp()
+                this.emitAlloca(ip + " = alloca i64")
+                this.emit("store i64 0, ptr " + ip)
+                lc = this.nextLbl("flt_c")
+                lb = this.nextLbl("flt_b")
+                lp = this.nextLbl("flt_p")
+                lnxt = this.nextLbl("flt_n")
+                le = this.nextLbl("flt_e")
+                this.emit("br label %" + lc)
+                this.body.append(lc + ":\n")
+                iv = this.nextTmp()
+                this.emit(iv + " = load i64, ptr " + ip)
+                cm = this.nextTmp()
+                this.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+                this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+                this.body.append(lb + ":\n")
+                ep = this.nextTmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.nextTmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                ev = this.fromI64(raw, et)
+                keep = this.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+                keep1 = this.coerceToLlvm(keep, this.lastType, "i1")
+                this.emit("br i1 " + keep1 + ", label %" + lp + ", label %" + lnxt)
+                this.body.append(lp + ":\n")
+                if this.isHeapHandle(et) {
+                    this.emit("call void @up_mark_shared(i64 " + raw + ")")
+                    this.emit("call void @up_promote(i64 " + raw + ", i32 " + sc + ")")
+                } else if this.stripOpt(et) == "str" {
+                    this.emit("call void @up_str_promote(ptr " + ev + ", i32 " + sc + ")")
+                }
+                sp = this.nextTmp()
+                this.emit(sp + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("store i64 " + raw + ", ptr " + sp + ", !tbaa !20")
+                this.emit("br label %" + lnxt)
+                this.body.append(lnxt + ":\n")
+                ni = this.nextTmp()
+                this.emit(ni + " = add i64 " + iv + ", 1")
+                this.emit("store i64 " + ni + ", ptr " + ip)
+                this.emit("br label %" + lc)
+                this.body.append(le + ":\n")
+                this.lastType = "List<" + et + ">"
+                return outL
+            }
+            if m == "map" && len(n.kids) == 1 {
+                closH = this.emitExpr(n.kids[0])
+                fnTy = this.stripOpt(this.lastType)
+                et = this.listElemTy(rt)
+                outEt = upFnRetType(fnTy)
+                if outEt == "" || outEt == "nil" { outEt = et }
+                sc = this.curScope
+                if sc == "" {
+                    sc = this.nextTmp()
+                    this.emit(sc + " = call i32 @up_scope_current()")
+                }
+                outL = this.nextTmp()
+                this.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(this.elemKind(outEt)) + ", i32 " + str(n.line) + ", i32 1)")
+                ln = this.nextTmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                ip = this.nextTmp()
+                this.emitAlloca(ip + " = alloca i64")
+                this.emit("store i64 0, ptr " + ip)
+                lc = this.nextLbl("map_c")
+                lb = this.nextLbl("map_b")
+                le = this.nextLbl("map_e")
+                this.emit("br label %" + lc)
+                this.body.append(lc + ":\n")
+                iv = this.nextTmp()
+                this.emit(iv + " = load i64, ptr " + ip)
+                cm = this.nextTmp()
+                this.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+                this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+                this.body.append(lb + ":\n")
+                ep = this.nextTmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.nextTmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                ev = this.fromI64(raw, et)
+                mv = this.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+                m64 = this.toI64(mv, outEt)
+                if this.isHeapHandle(outEt) {
+                    this.emit("call void @up_promote(i64 " + m64 + ", i32 " + sc + ")")
+                } else if this.stripOpt(outEt) == "str" {
+                    this.emit("call void @up_str_promote(ptr " + mv + ", i32 " + sc + ")")
+                }
+                sp = this.nextTmp()
+                this.emit(sp + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("store i64 " + m64 + ", ptr " + sp + ", !tbaa !20")
+                ni = this.nextTmp()
+                this.emit(ni + " = add i64 " + iv + ", 1")
+                this.emit("store i64 " + ni + ", ptr " + ip)
+                this.emit("br label %" + lc)
+                this.body.append(le + ":\n")
+                this.lastType = "List<" + outEt + ">"
+                return outL
+            }
+            if (m == "any" || m == "all") && len(n.kids) == 1 {
+                closH = this.emitExpr(n.kids[0])
+                fnTy = this.stripOpt(this.lastType)
+                et = this.listElemTy(rt)
+                ln = this.nextTmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                ip = this.nextTmp()
+                rp = this.nextTmp()
+                this.emitAlloca(ip + " = alloca i64")
+                this.emitAlloca(rp + " = alloca i1")
+                this.emit("store i64 0, ptr " + ip)
+                if m == "all" { this.emit("store i1 true, ptr " + rp) } else { this.emit("store i1 false, ptr " + rp) }
+                lc = this.nextLbl("an_c")
+                lb = this.nextLbl("an_b")
+                lhit = this.nextLbl("an_h")
+                lnxt = this.nextLbl("an_n")
+                le = this.nextLbl("an_e")
+                this.emit("br label %" + lc)
+                this.body.append(lc + ":\n")
+                iv = this.nextTmp()
+                this.emit(iv + " = load i64, ptr " + ip)
+                cm = this.nextTmp()
+                this.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+                this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+                this.body.append(lb + ":\n")
+                ep = this.nextTmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.nextTmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                ev = this.fromI64(raw, et)
+                pred = this.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+                pred1 = this.coerceToLlvm(pred, this.lastType, "i1")
+                if m == "all" {
+                    this.emit("br i1 " + pred1 + ", label %" + lnxt + ", label %" + lhit)
+                } else {
+                    this.emit("br i1 " + pred1 + ", label %" + lhit + ", label %" + lnxt)
+                }
+                this.body.append(lhit + ":\n")
+                if m == "all" { this.emit("store i1 false, ptr " + rp) } else { this.emit("store i1 true, ptr " + rp) }
+                this.emit("br label %" + le)
+                this.body.append(lnxt + ":\n")
+                ni = this.nextTmp()
+                this.emit(ni + " = add i64 " + iv + ", 1")
+                this.emit("store i64 " + ni + ", ptr " + ip)
+                this.emit("br label %" + lc)
+                this.body.append(le + ":\n")
+                resB = this.nextTmp()
+                this.emit(resB + " = load i1, ptr " + rp)
+                this.lastType = "bool"
+                return resB
+            }
+            if m == "for_each" && len(n.kids) == 1 {
+                closH = this.emitExpr(n.kids[0])
+                fnTy = this.stripOpt(this.lastType)
+                et = this.listElemTy(rt)
+                ln = this.nextTmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                ip = this.nextTmp()
+                this.emitAlloca(ip + " = alloca i64")
+                this.emit("store i64 0, ptr " + ip)
+                lc = this.nextLbl("fe_c")
+                lb = this.nextLbl("fe_b")
+                le = this.nextLbl("fe_e")
+                this.emit("br label %" + lc)
+                this.body.append(lc + ":\n")
+                iv = this.nextTmp()
+                this.emit(iv + " = load i64, ptr " + ip)
+                cm = this.nextTmp()
+                this.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+                this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+                this.body.append(lb + ":\n")
+                ep = this.nextTmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.nextTmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                ev = this.fromI64(raw, et)
+                this.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+                ni = this.nextTmp()
+                this.emit(ni + " = add i64 " + iv + ", 1")
+                this.emit("store i64 " + ni + ", ptr " + ip)
+                this.emit("br label %" + lc)
+                this.body.append(le + ":\n")
+                this.lastType = "nil"
+                return "0"
+            }
+            if (m == "reduce" || m == "fold") && len(n.kids) == 2 {
+                initV = this.emitExpr(n.kids[0])
+                accTy = this.lastType
+                closH = this.emitExpr(n.kids[1])
+                fnTy = this.stripOpt(this.lastType)
+                et = this.listElemTy(rt)
+                accLlvm = this.llvmTy(accTy)
+                ln = this.nextTmp()
+                this.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+                ip = this.nextTmp()
+                ap = this.nextTmp()
+                this.emitAlloca(ip + " = alloca i64")
+                this.emitAlloca(ap + " = alloca " + accLlvm)
+                this.emit("store i64 0, ptr " + ip)
+                this.emit("store " + accLlvm + " " + initV + ", ptr " + ap)
+                lc = this.nextLbl("red_c")
+                lb = this.nextLbl("red_b")
+                le = this.nextLbl("red_e")
+                this.emit("br label %" + lc)
+                this.body.append(lc + ":\n")
+                iv = this.nextTmp()
+                this.emit(iv + " = load i64, ptr " + ip)
+                cm = this.nextTmp()
+                this.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+                this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+                this.body.append(lb + ":\n")
+                ep = this.nextTmp()
+                this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+                raw = this.nextTmp()
+                this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                ev = this.fromI64(raw, et)
+                curA = this.nextTmp()
+                this.emit(curA + " = load " + accLlvm + ", ptr " + ap)
+                nxtA = this.emitIndirectCallVals(closH, fnTy, [curA, ev], [accTy, et], n.line)
+                nxtAC = this.coerceToLlvm(nxtA, this.lastType, accLlvm)
+                this.emit("store " + accLlvm + " " + nxtAC + ", ptr " + ap)
+                ni = this.nextTmp()
+                this.emit(ni + " = add i64 " + iv + ", 1")
+                this.emit("store i64 " + ni + ", ptr " + ip)
+                this.emit("br label %" + lc)
+                this.body.append(le + ":\n")
+                resR = this.nextTmp()
+                this.emit(resR + " = load " + accLlvm + ", ptr " + ap)
+                this.lastType = accTy
+                return resR
             }
             if m == "min_val" || m == "max_val" {
                 et = this.listElemTy(rt)

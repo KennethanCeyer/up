@@ -268,25 +268,25 @@ class Parser {
             this.adv()
             inner = this.parseTypeStr()
             this.expect(TokKind.RBracket)
-            res = "list<" + inner + ">"
+            res = "List<" + inner + ">"
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
         name = this.adv().val
-        # Fixed-length constrained array: `array[T|N]`
-        if name == "array" && this.cur().kind == TokKind.LBracket {
+        # Fixed-length constrained array: `Array[T|N]` (legacy `array[T|N]` also accepted)
+        if (name == "Array" || name == "array") && this.cur().kind == TokKind.LBracket {
             this.adv()
             elem = this.parseTypeStr()
             if this.cur().kind == TokKind.Pipe {
                 this.adv()
                 sz = this.adv().val
                 this.expect(TokKind.RBracket)
-                res = "array[" + elem + "|" + sz + "]"
+                res = "Array[" + elem + "|" + sz + "]"
                 if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
                 return res
             }
             this.expect(TokKind.RBracket)
-            return "list<" + elem + ">"
+            return "List<" + elem + ">"
         }
         # Generic type `Name<A>` or `Name<A, B>`
         if this.cur().kind == TokKind.Lt {
@@ -307,10 +307,15 @@ class Parser {
                 if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
                 return res
             }
+            # Canonicalize PascalCase container/handle types (accepting lowercase aliases)
+            if name == "list" { name = "List" }
+            else if name == "upflow" { name = "UpFlow" }
+            else if name == "side" { name = "Side" }
             res = name + "<" + a1 + ">"
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
+        if name == "bytes" { name = "Bytes" }
         if this.typeAliases.has(name) {
             name = this.typeAliases[name]
         }
@@ -771,7 +776,7 @@ class Parser {
             this.pushS(fid, "this")
             this.pushT(fid, clsName)
         } else if recvType != "" {
-            this.pushS(fid, "this")
+            this.pushS(fid, "it")
             this.pushT(fid, recvType)
         }
         while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
@@ -1307,6 +1312,38 @@ class Parser {
         return this.parsePostfix()
     }
 
+    func parseTrailingLambda() -> int {
+        t0 = this.expect(TokKind.LBrace)
+        savedPos = this.pos
+        params = list<str>()
+        hasArrow = false
+        if this.cur().kind == TokKind.Ident {
+            while this.cur().kind == TokKind.Ident {
+                params.push(this.adv().val)
+                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+            }
+            if this.cur().kind == TokKind.FatArrow {
+                this.adv()
+                hasArrow = true
+            } else {
+                this.pos = savedPos
+                params = list<str>()
+            }
+        }
+        if !hasArrow {
+            params.push("it")
+        }
+        lid = this.addNode(NodeKind.Lambda, "", "", 1, -1, -1, -1, t0.line, t0.file)
+        for pi in range(len(params)) {
+            this.pushS(lid, params[pi])
+            this.pushT(lid, "")
+        }
+        ev = this.parseExpr()
+        this.expect(TokKind.RBrace)
+        this.nodes[lid].a = ev
+        return lid
+    }
+
     func parsePostfix() -> int {
         expr = this.parsePrimary()
         while true {
@@ -1382,6 +1419,14 @@ class Parser {
                         if this.cur().kind == TokKind.Comma { this.adv() } else { break }
                     }
                     this.expect(TokKind.RParen)
+                    if this.cur().kind == TokKind.LBrace && this.cur().line == mtok.line && (mname == "reduce" || mname == "fold") {
+                        this.pushKid(mid, this.parseTrailingLambda())
+                    }
+                    expr = mid
+                } else if this.cur().kind == TokKind.LBrace && this.cur().line == mtok.line && (mname == "map" || mname == "filter" || mname == "forEach" || mname == "for_each" || mname == "any" || mname == "all" || mname == "then" || mname == "recover") {
+                    mid = this.addNode(NodeKind.MethodCall, mname, targ, 0, expr, -1, -1, mtok.line, mtok.file)
+                    this.setSpan(mid, mtok)
+                    this.pushKid(mid, this.parseTrailingLambda())
                     expr = mid
                 } else {
                     fid = this.addNode(NodeKind.Field, mname, "", 0, expr, -1, -1, mtok.line, mtok.file)
@@ -1736,7 +1781,8 @@ class Parser {
                 return lid
             }
             name = this.adv().val
-            if (name == "list" || name == "Map" || name == "Set") && this.cur().kind == TokKind.Lt {
+            if (name == "List" || name == "list" || name == "Map" || name == "Set") && this.cur().kind == TokKind.Lt {
+                if name == "list" { name = "List" }
                 this.adv()
                 a1 = this.parseTypeStr()
                 targ = a1

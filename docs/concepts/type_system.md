@@ -15,20 +15,21 @@ Numeric literals support `_` separators (`1_000_000`) and `0b`, `0o`, `0x` bases
 
 ## Collections and Fixed-Length Arrays
 
-`up` separates growable lists (`list<T>`, also accepted via shorthand `[T]`) from length-constrained fixed arrays (`array[T|N]`):
+`up` separates growable lists (`List<T>`, also accepted via shorthand `[T]` or legacy alias `list<T>`) from length-constrained fixed arrays (`Array[T|N]`):
 
-- `list<T>` grows and shrinks dynamically with `.push()` and `.pop()`.
-- `array[T|N]` enforces exact length `N` at compile time and rejects `.push()` or `.pop()`.
-- Assigning or converting a `list<T>` into `array[T|N]` (via `arr: array[int|3] = xs`, `xs.to<array[int|3]>()`, or `xs.toArray(3)`) automatically cuts extra elements when longer than `N` and zero-pads missing elements when shorter than `N`.
-- Converting back with `arr.to<list<int>>()` produces a growable list copy.
+- `List<T>` grows and shrinks dynamically with `.push()` and `.pop()`.
+- `Array[T|N]` enforces exact length `N` at compile time and rejects `.push()` or `.pop()`.
+- Assigning or converting a `List<T>` into `Array[T|N]` (via `arr: Array[int|3] = xs`, `xs.to<Array[int|3]>()`, or `xs.toArray(3)`) automatically cuts extra elements when longer than `N` and zero-pads missing elements when shorter than `N`.
+- Converting back with `arr.to<List<int>>()` produces a growable list copy.
 - Reading a contiguous window without allocating a copy uses `arr.readN(offset, n)` (or `str.readN(offset, n)`), returning a 2-word register view (`Span<T>` / `StrSpan`).
+- All container, buffer, and handle types follow consistent PascalCase naming: `List<T>`, `Array[T|N]`, `Map<K, V>`, `Set<T>`, `Bytes`, `Span<T>`, `StrSpan`, `StrBuf`, `Weak<T>`, `Frozen<T>`, `UpFlow<T>`, `Side<T>` (lowercase `list`, `array`, `bytes`, `upflow`, `side` remain accepted as compatibility aliases).
 
 ```up
-xs: list<int> = [10, 20, 30, 40, 50]
-cut: array[int|3] = xs              # [10, 20, 30]
-pad: array[int|5] = [7, 8]          # [7, 8, 0, 0, 0]
+xs: List<int> = [10, 20, 30, 40, 50]
+cut: Array[int|3] = xs              # [10, 20, 30]
+pad: Array[int|5] = [7, 8]          # [7, 8, 0, 0, 0]
 window = cut.readN(1, 2)            # zero-copy Span<int> view: [20, 30]
-grown = cut.to<list<int>>()
+grown = cut.to<List<int>>()
 ```
 
 ## Maps, Sets, Tuples, and Structural Records
