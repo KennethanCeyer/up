@@ -27,7 +27,7 @@ declare i32 @accept4(i32, ptr, ptr, i32)
 %UpRawPipe = type { [64 x i8], [64 x i8], [64 x i8], ptr, i64, i64, i64, i64, i8 }
 
 @up_g_net_last_rc = internal thread_local global i64 0, align 8
-@up_g_net_rx_buf = internal thread_local global [65536 x i8] zeroinitializer, align 16
+@up_g_net_rx_buf = internal thread_local global [131072 x i8] zeroinitializer, align 16
 @up_g_udp_peer_host = internal thread_local global [64 x i8] zeroinitializer, align 16
 @up_g_udp_peer_port = internal thread_local global i64 0, align 8
 @up_g_sigpipe_ign = internal global i64 0, align 8
@@ -269,8 +269,8 @@ entry:
   %fd = trunc i64 %fd64 to i32
   %le0 = icmp sle i64 %max_in, 0
   %m1 = select i1 %le0, i64 4096, i64 %max_in
-  %big = icmp ugt i64 %m1, 65536
-  %cap = select i1 %big, i64 65536, i64 %m1
+  %big = icmp ugt i64 %m1, 131072
+  %cap = select i1 %big, i64 131072, i64 %m1
   %n = call i64 @recv(i32 %fd, ptr @up_g_net_rx_buf, i64 %cap, i32 0)
   %pos = icmp sgt i64 %n, 0
   br i1 %pos, label %got_bytes, label %no_bytes
@@ -390,12 +390,19 @@ fail:
   ret i64 -1
 }
 
-; Zero-copy scatter-gather writev(2) for HTTP response header + body in 1 syscall
+; Zero-copy scatter-gather writev(2) for HTTP response header + body (handles partial writes & EAGAIN)
 define internal i64 @up_net_writev2_fd(i64 %fd64, ptr %head, ptr %body) {
 entry:
   %fd = trunc i64 %fd64 to i32
   %hlen = call i64 @up_str_len(ptr %head)
   %blen = call i64 @up_str_len(ptr %body)
+  %total = add i64 %hlen, %blen
+  %is_zero = icmp sle i64 %total, 0
+  br i1 %is_zero, label %ret_zero, label %init_iov
+ret_zero:
+  store i64 0, ptr @up_g_net_last_rc
+  ret i64 0
+init_iov:
   %iov = alloca [2 x %UpIovec], align 8
   %p0 = getelementptr [2 x %UpIovec], ptr %iov, i64 0, i64 0, i32 0
   %l0 = getelementptr [2 x %UpIovec], ptr %iov, i64 0, i64 0, i32 1
@@ -405,20 +412,67 @@ entry:
   store i64 %hlen, ptr %l0
   store ptr %body, ptr %p1
   store i64 %blen, ptr %l1
-  %w = call i64 @writev(i32 %fd, ptr %iov, i32 2)
-  %ok = icmp sge i64 %w, 0
-  br i1 %ok, label %ok_blk, label %err_blk
-ok_blk:
-  store i64 %w, ptr @up_g_net_last_rc
-  ret i64 %w
-err_blk:
+  %w0 = call i64 @writev(i32 %fd, ptr %iov, i32 2)
+  %all_ok = icmp eq i64 %w0, %total
+  br i1 %all_ok, label %ok_full, label %check_first
+ok_full:
+  store i64 %total, ptr @up_g_net_last_rc
+  ret i64 %total
+check_first:
+  %gt0 = icmp sgt i64 %w0, 0
+  br i1 %gt0, label %loop_init, label %first_err
+first_err:
+  %en0 = call i32 @up_net_get_errno()
+  %ag0 = icmp eq i32 %en0, 11
+  %in0 = icmp eq i32 %en0, 4
+  %ret0 = or i1 %ag0, %in0
+  br i1 %ret0, label %loop_zero, label %err_blk
+loop_zero:
+  %y0 = call i32 @sched_yield()
+  br label %loop_hdr
+loop_init:
+  br label %loop_hdr
+loop_hdr:
+  %sent = phi i64 [ %w0, %loop_init ], [ 0, %loop_zero ], [ %sent_n, %loop_adv ], [ %sent, %loop_yield ]
+  %done = icmp sge i64 %sent, %total
+  br i1 %done, label %ok_full, label %prep_rem
+prep_rem:
+  %in_head = icmp slt i64 %sent, %hlen
+  br i1 %in_head, label %both_vecs, label %body_only
+both_vecs:
+  %hptr = getelementptr i8, ptr %head, i64 %sent
+  %hrem = sub i64 %hlen, %sent
+  store ptr %hptr, ptr %p0
+  store i64 %hrem, ptr %l0
+  store ptr %body, ptr %p1
+  store i64 %blen, ptr %l1
+  %w1 = call i64 @writev(i32 %fd, ptr %iov, i32 2)
+  br label %chk_w
+body_only:
+  %boff = sub i64 %sent, %hlen
+  %bptr = getelementptr i8, ptr %body, i64 %boff
+  %brem = sub i64 %blen, %boff
+  %w2 = call i64 @send(i32 %fd, ptr %bptr, i64 %brem, i32 16384)
+  br label %chk_w
+chk_w:
+  %w = phi i64 [ %w1, %both_vecs ], [ %w2, %body_only ]
+  %wok = icmp sgt i64 %w, 0
+  br i1 %wok, label %loop_adv, label %loop_err
+loop_adv:
+  %sent_n = add i64 %sent, %w
+  br label %loop_hdr
+loop_err:
   %en = call i32 @up_net_get_errno()
   %is_again = icmp eq i32 %en, 11
   %is_intr = icmp eq i32 %en, 4
   %retry = or i1 %is_again, %is_intr
-  %rc = select i1 %retry, i64 -2, i64 -1
-  store i64 %rc, ptr @up_g_net_last_rc
-  ret i64 %rc
+  br i1 %retry, label %loop_yield, label %err_blk
+loop_yield:
+  %y = call i32 @sched_yield()
+  br label %loop_hdr
+err_blk:
+  store i64 -1, ptr @up_g_net_last_rc
+  ret i64 -1
 }
 
 ; Kernel zero-copy sendfile(2) with explicit offset & byte count (supports Range and Keep-Alive)
@@ -780,8 +834,8 @@ entry:
   %fd = trunc i64 %fd64 to i32
   %le0 = icmp sle i64 %max_in, 0
   %m1 = select i1 %le0, i64 4096, i64 %max_in
-  %big = icmp ugt i64 %m1, 65536
-  %cap = select i1 %big, i64 65536, i64 %m1
+  %big = icmp ugt i64 %m1, 131072
+  %cap = select i1 %big, i64 131072, i64 %m1
   %sa = alloca %UpSockAddrIn, align 4
   store %UpSockAddrIn zeroinitializer, ptr %sa
   %slen = alloca i32, align 4

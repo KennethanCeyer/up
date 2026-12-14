@@ -186,6 +186,7 @@ entry:
 
 ; Additional POSIX sync / socket / async compatibility shims for Windows builds
 declare dllimport i32 @ioctlsocket(i64, i32, ptr)
+declare i32 @accept(i32, ptr, ptr)
 declare dllimport i32 @WSAGetLastError()
 declare dllimport i32 @WSAPoll(ptr, i32, i32)
 declare dllimport void @GetSystemInfo(ptr)
@@ -429,7 +430,8 @@ set_nb:
 do_nb:
   %mode = alloca i32, align 4
   store i32 1, ptr %mode
-  %ir = call i32 @ioctlsocket(i32 %cfd, i32 -2147195266, ptr %mode)
+  %cfd64 = sext i32 %cfd to i64
+  %ir = call i32 @ioctlsocket(i64 %cfd64, i32 -2147195266, ptr %mode)
   br label %done
 done:
   ret i32 %cfd
