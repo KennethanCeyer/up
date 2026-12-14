@@ -106,4 +106,12 @@ Available both as standalone functions and as methods on optional values (`Class
 - **Layout & Measurement:** `term.stripAnsi(s)`, `term.visibleLen(s)` (UTF-8 and East Asian wide-character aware), `term.hr(width)`, `term.bar(ratio, width)`
 - **Interactive Shell & History:** `term.readLinePrompt(prompt)`, `term.eof()`, `term.confirm(prompt, defaultYes)`, `term.readKey()`, `term.rawMode(enable)`, `term.stdinReady(timeoutMs)`, `term.clear()`, `term.clearLine()`, `term.moveTo(row, col)`, `term.hideCursor()`, `term.showCursor()`, `term.historyAdd(line)`, `term.historyLen()`, `term.historyGet(i)`, `term.historyClear()`, `term.historyLoad(path)`, `term.historySave(path)`
 
-See [tests/builtins_test.up](../../tests/builtins_test.up) and [tests/term_test.up](../../tests/term_test.up) for executable examples covering all eleven categories.
+## 12. Built-in Mocking, Spies, and Stubs (`import mock`)
+
+`import mock` provides a thread-safe native mocking, spying, and stubbing registry in pure LLVM 18 IR (`runtime/16_mock.ll`) that is automatically pruned out of binaries that do not import `mock`:
+
+- **Spies & History:** `mock.spy(name)`, `mock.record(name, arg)`, `mock.callCount(name) -> int`, `mock.called(name) -> bool`, `mock.calledWith(name, arg) -> bool`, `mock.lastArg(name) -> str`, `mock.argAt(name, idx) -> str`, `mock.args(name) -> list<str>`
+- **Stubs & Calls:** `mock.stub(name, retVal)`, `mock.stubOnce(name, retVal)` (FIFO sequence), `mock.stubWhen(name, arg, retVal)` (exact argument matcher), `mock.hasStub(name) -> bool`, `mock.call(name, arg) -> str` (records the call and resolves `stubWhen` > `stubOnce` > `stub` > `""`)
+- **Verification & Reset:** `mock.verifyCalled(name)`, `mock.verifyNotCalled(name)`, `mock.verifyTimes(name, expected)`, `mock.verifyCalledWith(name, arg)`, `mock.reset(name)`, `mock.resetAll()`
+
+See [docs/concepts/mocking.md](./mocking.md) for full usage patterns, and [tests/builtins_test.up](../../tests/builtins_test.up), [tests/term_test.up](../../tests/term_test.up), and [tests/mock_test.up](../../tests/mock_test.up) for executable examples covering all twelve categories.

@@ -1,0 +1,104 @@
+##! Unit tests for up's built-in thread-safe mock, spy, stub, stubOnce, stubWhen, and verification assertions.
+
+import mock
+
+## Worker function exercising thread-safe mock recording across upflow threads.
+## @param prefix Worker tag prefix.
+## @param count Number of invocations to record.
+## @returns Total calls recorded by this worker.
+func spyWorker(prefix: str, count: int) -> int {
+    for i in range(count) {
+        mock.record("parallel.spy", prefix + "-" + str(i))
+    }
+    return count
+}
+
+## Wrapper demonstrating the hybrid spy/stub seam pattern.
+## @param route Simulated route key.
+## @returns Stubbed or live response string.
+func dispatchWithSeam(route: str) -> str {
+    if mock.hasStub("http.upstream") {
+        return mock.call("http.upstream", route)
+    }
+    mock.record("http.upstream", route)
+    return "live:" + route
+}
+
+test "mock spy records calls arguments and verifies assertions" {
+    mock.resetAll()
+    mock.spy("audit.emit")
+    assertFalse(mock.called("audit.emit"))
+    assertEq(mock.callCount("audit.emit"), 0)
+    mock.verifyNotCalled("audit.emit")
+
+    mock.record("audit.emit", "login:alice")
+    mock.record("audit.emit", "write:readme")
+    mock.record("audit.emit", "logout:alice")
+
+    assertTrue(mock.called("audit.emit"))
+    assertEq(mock.callCount("audit.emit"), 3)
+    assertTrue(mock.calledWith("audit.emit", "write:readme"))
+    assertFalse(mock.calledWith("audit.emit", "delete:all"))
+    assertEq(mock.argAt("audit.emit", 0), "login:alice")
+    assertEq(mock.argAt("audit.emit", 1), "write:readme")
+    assertEq(mock.lastArg("audit.emit"), "logout:alice")
+    assertEq(mock.argAt("audit.emit", 99), "")
+
+    allArgs = mock.args("audit.emit")
+    assertEq(len(allArgs), 3)
+    assertEq(allArgs[0], "login:alice")
+    assertEq(allArgs[2], "logout:alice")
+
+    mock.verifyCalled("audit.emit")
+    mock.verifyTimes("audit.emit", 3)
+    mock.verifyCalledWith("audit.emit", "write:readme")
+
+    mock.reset("audit.emit")
+    assertEq(mock.callCount("audit.emit"), 0)
+    mock.verifyNotCalled("audit.emit")
+    mock.resetAll()
+}
+
+test "mock stub stubOnce stubWhen priority and hybrid seam" {
+    mock.resetAll()
+    assertFalse(mock.hasStub("http.upstream"))
+    assertEq(dispatchWithSeam("/live"), "live:/live")
+    assertEq(mock.callCount("http.upstream"), 1)
+
+    mock.reset("http.upstream")
+    mock.stub("http.upstream", "200:default")
+    mock.stubOnce("http.upstream", "503:first")
+    mock.stubOnce("http.upstream", "202:second")
+    mock.stubWhen("http.upstream", "/health", "200:healthy")
+    assertTrue(mock.hasStub("http.upstream"))
+
+    # stubWhen beats stubOnce and default stub
+    assertEq(dispatchWithSeam("/health"), "200:healthy")
+    # stubOnce drains in FIFO order
+    assertEq(dispatchWithSeam("/jobs"), "503:first")
+    assertEq(dispatchWithSeam("/jobs"), "202:second")
+    # Default stub applies after stubOnce queue empties
+    assertEq(dispatchWithSeam("/jobs"), "200:default")
+
+    # Overwriting stubWhen updates matched value in place
+    mock.stubWhen("http.upstream", "/health", "503:degraded")
+    assertEq(dispatchWithSeam("/health"), "503:degraded")
+
+    mock.verifyTimes("http.upstream", 5)
+    mock.verifyCalledWith("http.upstream", "/jobs")
+    mock.resetAll()
+    assertFalse(mock.hasStub("http.upstream"))
+}
+
+test "mock registry is thread-safe across parallel upflow workers" {
+    mock.resetAll()
+    f1 = up spyWorker("w1", 10)
+    f2 = up spyWorker("w2", 10)
+    r1 = down f1
+    r2 = down f2
+    assertEq(r1 + r2, 20)
+    mock.verifyTimes("parallel.spy", 20)
+    mock.verifyCalledWith("parallel.spy", "w1-0")
+    mock.verifyCalledWith("parallel.spy", "w2-9")
+    mock.resetAll()
+}

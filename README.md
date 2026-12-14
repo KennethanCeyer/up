@@ -99,6 +99,8 @@ Run a file, build a native binary, run tests in parallel, lint code, or start th
 | **Types** | [Type System](./docs/concepts/type_system.md) | Inference, fixed-width numerics, `str`, `list<T>`, `array[T|N]`, `enum`, `Weak<T>`, unions, `interface`, `no` |
 | **Data Flow** | [Chaining and upquery](./docs/concepts/chaining_and_upquery.md) | Lambdas, `.toFloat()` / `.toBytes()` / `.to<T>()`, `upquery`, `.lazy()`, `watch` streams |
 | **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Rust `std` and Go `builtin`-inspired math, bit ops, `str`, `list`, `Map`, optional, and diagnostic APIs |
+| **Annotations** | [Annotations & Reflect](./docs/concepts/annotations.md) | Declarative `@` annotations on classes, methods, fields, functions, and enums with compile-time `reflect` |
+| **Mocking** | [Mocking, Spies & Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module with spies, stubs, `stubOnce`, `stubWhen`, and verification assertions |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--target`, `check`, `emit-llvm` |
 | **Linter** | [Linter](./docs/commands/lint.md) | `up lint`, `camelCase`/`PascalCase`, `readN` loop checks, strong-cycle and manual-`drop` checks |
 | **Docs** | [Doc Generator](./docs/commands/doc.md) | `up doc`, `##` / `/** ... */` docstring spec, Markdown/JSON reference generation, doc coverage gates |
