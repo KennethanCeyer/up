@@ -12,7 +12,7 @@ benchmarks/
   nbody/           {up, c, cpp, rust, go, csharp, kotlin, python}/
   spectral_norm/   {up, c, cpp, rust, go, csharp, kotlin, python}/
   thread_scaling/  {up, cpp, rust, go, csharp, kotlin, python}/
-  run.py           Reproducible build, output-verification, and timing runner
+  run.up           Reproducible pure-up build, output-verification, and timing runner
 ```
 
 ## Fairness Rules
@@ -25,7 +25,7 @@ benchmarks/
    - `spectral_norm`: `N=2000`, 10 [power iterations](https://en.wikipedia.org/wiki/Power_iteration) of `evalA` / `evalAu` / `evalAtu`, matching `1.274224153`.
    - `thread_scaling`: `N ∈ {1000, 2000, 4000, 8000, 16000}` concurrent tasks, each executing a 2,000-iteration data-dependent [LCG](https://en.wikipedia.org/wiki/Linear_congruential_generator)+[xorshift](https://en.wikipedia.org/wiki/Xorshift) loop (`x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647`, `acc += x & 1023`, overflow-free across signed 64-bit integers and non-vectorizable), summed after joining all tasks.
 2. **Standard library only:** No third-party packages, crates, or external runtimes. In `thread_scaling`, languages with built-in M:N schedulers use their standard concurrency primitive (`up` `upflow`, Go goroutines, C# `Task.Run`, Kotlin JDK 21 virtual threads), while languages without a stdlib M:N runtime use standard OS threads (`C++` `std::thread`, `Rust` `std::thread`, `Python` `threading.Thread`).
-3. **Byte-for-byte output verification:** `run.py` asserts that every language produces the exact same stdout on every benchmark before recording timings or RSS.
+3. **Byte-for-byte output verification:** `run.up` asserts that every language produces the exact same stdout on every benchmark before recording timings or RSS.
 4. **Standard release flags:**
    - `up`: `up build -O3 --no-cache`
    - `c`: `gcc -O3 ... -lm` (`-lpthread` for `mandelbrot_mt`)
@@ -40,10 +40,10 @@ benchmarks/
 
 ```bash
 # Verify stdout parity and measure all available toolchains
-UP_BIN=/path/to/up python3 benchmarks/run.py
+UP_BIN=/path/to/up up run benchmarks/run.up
 
 # Run a single suite or subset of languages
-UP_BIN=/path/to/up python3 benchmarks/run.py --only binary_trees,thread_scaling --langs up,c,rust,go
+UP_BIN=/path/to/up BENCH_ONLY=binary_trees,thread_scaling BENCH_LANGS=up,c,rust,go up run benchmarks/run.up
 ```
 
 ## Latest Measured Results

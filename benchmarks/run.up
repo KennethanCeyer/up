@@ -1,0 +1,374 @@
+##! Pure-up reproducible multi-language benchmark runner with strict output parity checks.
+
+import os
+import io
+import file
+import time
+import process
+
+class MeasureResult {
+    medianMs: float
+    rssKb: int
+    output: str
+
+    func init(medianMs: float, rssKb: int, output: str) {
+        this.medianMs = medianMs
+        this.rssKb = rssKb
+        this.output = output
+    }
+}
+
+## Shell-quotes an argument safely with single quotes.
+func shQuote(s: str) -> str {
+    return "'" + s.replace("'", "'\\''") + "'"
+}
+
+## Pads a string on the right with spaces to reach `width`.
+func alignLeft(s: str, width: int) -> str {
+    if len(s) >= width { return s }
+    return s + " ".repeat(width - len(s))
+}
+
+## Pads a string on the left with spaces to reach `width`.
+func alignRight(s: str, width: int) -> str {
+    if len(s) >= width { return s }
+    return " ".repeat(width - len(s)) + s
+}
+
+## Splits a comma-separated option string into trimmed non-empty items.
+func splitCsv(s: str) -> list<str> {
+    res = list<str>()
+    parts = s.split(",")
+    for i in range(len(parts)) {
+        t = parts[i].trim()
+        if t != "" { res.push(t) }
+    }
+    return res
+}
+
+## Computes the median of a non-empty list of floats.
+func medianFloat(vals: list<float>) -> float {
+    n = len(vals)
+    if n == 0 { return 0.0 }
+    arr = list<float>()
+    for i in range(n) { arr.push(vals[i]) }
+    for i in range(1, n) {
+        key = arr[i]
+        j = i - 1
+        while j >= 0 && arr[j] > key {
+            arr[j + 1] = arr[j]
+            j -= 1
+        }
+        arr[j + 1] = key
+    }
+    mid = n / 2
+    if (n % 2) == 1 { return arr[mid] }
+    return (arr[mid - 1] + arr[mid]) / 2.0
+}
+
+## Computes the median of a non-empty list of ints.
+func medianInt(vals: list<int>) -> int {
+    n = len(vals)
+    if n == 0 { return 0 }
+    arr = list<int>()
+    for i in range(n) { arr.push(vals[i]) }
+    for i in range(1, n) {
+        key = arr[i]
+        j = i - 1
+        while j >= 0 && arr[j] > key {
+            arr[j + 1] = arr[j]
+            j -= 1
+        }
+        arr[j + 1] = key
+    }
+    mid = n / 2
+    if (n % 2) == 1 { return arr[mid] }
+    return (arr[mid - 1] + arr[mid]) / 2
+}
+
+## Produces an env prefix that strips empty entries from LD_LIBRARY_PATH when set.
+func cleanEnvPrefix() -> str {
+    if !os.hasEnv("LD_LIBRARY_PATH") { return "" }
+    raw = os.env("LD_LIBRARY_PATH")
+    parts = raw.split(":")
+    kept = list<str>()
+    for i in range(len(parts)) {
+        if parts[i] != "" { kept.push(parts[i]) }
+    }
+    if len(kept) == 0 {
+        return "env -u LD_LIBRARY_PATH "
+    }
+    sb = StrBuf()
+    for i in range(len(kept)) {
+        if i > 0 { sb.append(":") }
+        sb.append(kept[i])
+    }
+    return "LD_LIBRARY_PATH=" + shQuote(sb.str()) + " "
+}
+
+## Executes a command with optional working directory, returning trimmed stdout or exiting on error.
+func runChecked(cmd: str, envPrefix: str, cwd: str, outFile: str, errFile: str) -> str {
+    fullCmd = envPrefix + cmd + " >" + shQuote(outFile) + " 2>" + shQuote(errFile)
+    if cwd != "" {
+        fullCmd = "cd " + shQuote(cwd) + " && " + fullCmd
+    }
+    rc = process.exec(fullCmd)
+    out = ""
+    if file.exists(outFile) { out = file.readAll(outFile).trim() }
+    if rc != 0 {
+        err = ""
+        if file.exists(errFile) { err = file.readAll(errFile).trim() }
+        print("Error: command failed (rc=" + str(rc) + "): " + cmd)
+        if out != "" { print(out) }
+        if err != "" { print(err) }
+        os.exit(1)
+    }
+    return out
+}
+
+## Returns the substring following `prefix` (assumes `s.startsWith(prefix)`).
+func dropPrefix(s: str, prefix: str) -> str {
+    return s.slice(len(prefix), len(s))
+}
+
+## Parses maximum resident set size (kbytes) from `/usr/bin/time -v` stderr output.
+func parseMaxRssKb(stderrText: str) -> int {
+    marker = "Maximum resident set size (kbytes):"
+    lines = stderrText.split("\n")
+    for i in range(len(lines)) {
+        ln = lines[i]
+        idx = ln.indexOf(marker)
+        if idx >= 0 {
+            parts = ln.split(marker)
+            if len(parts) >= 2 {
+                valStr = parts[1].trim()
+                if valStr != "" { return valStr.toInt() }
+            }
+        }
+    }
+    return 0
+}
+
+## Runs warmup, timed iterations, and `/usr/bin/time -v` RSS measurements for `cmd`.
+func runMeasured(cmd: str, envPrefix: str, runs: int, rssRuns: int, warmup: int, tmpDir: str) -> MeasureResult {
+    outFile = tmpDir + "/_stdout.txt"
+    errFile = tmpDir + "/_stderr.txt"
+    out0 = ""
+    hasOut = false
+    for _ in range(warmup) {
+        out0 = runChecked(cmd, envPrefix, "", outFile, errFile)
+        hasOut = true
+    }
+    times = list<float>()
+    for _ in range(runs) {
+        t0 = time.nowNs()
+        out = runChecked(cmd, envPrefix, "", outFile, errFile)
+        dt = float(time.nowNs() - t0) / 1000000.0
+        times.push(dt)
+        if !hasOut {
+            out0 = out
+            hasOut = true
+        }
+    }
+    rss = list<int>()
+    rssErr = tmpDir + "/_rss.txt"
+    for _ in range(rssRuns) {
+        _ = process.exec(envPrefix + "/usr/bin/time -v " + cmd + " >/dev/null 2>" + shQuote(rssErr))
+        if file.exists(rssErr) {
+            kb = parseMaxRssKb(file.readAll(rssErr))
+            if kb > 0 { rss.push(kb) }
+        }
+    }
+    return MeasureResult(medianFloat(times), medianInt(rss), out0)
+}
+
+## Builds one benchmark language target and returns the shell command to execute it.
+func buildLang(suite: str, lang: str, srcDir: str, buildDir: str, upBin: str, envPrefix: str) -> str {
+    outBin = buildDir + "/" + suite + "_" + lang
+    outFile = buildDir + "/_bld_out.txt"
+    errFile = buildDir + "/_bld_err.txt"
+
+    if lang == "up" {
+        cdir = buildDir + "/up_cache_" + suite + "_" + str(time.nowMs())
+        file.mkdirAll(cdir)
+        cmd = shQuote(upBin) + " build -O3 --no-cache -o " + shQuote(outBin) + " " + shQuote(srcDir + "/main.up")
+        runChecked(cmd, envPrefix + "UP_CACHE_DIR=" + shQuote(cdir) + " ", "", outFile, errFile)
+        _ = process.exec("rm -rf " + shQuote(cdir))
+        return shQuote(outBin)
+    }
+    if lang == "c" {
+        cmd = "gcc -O3 " + shQuote(srcDir + "/main.c") + " -o " + shQuote(outBin) + " -lm"
+        if suite == "mandelbrot_mt" { cmd = cmd + " -lpthread" }
+        runChecked(cmd, envPrefix, "", outFile, errFile)
+        return shQuote(outBin)
+    }
+    if lang == "cpp" {
+        cmd = "g++ -O3 -std=c++17 " + shQuote(srcDir + "/main.cpp") + " -o " + shQuote(outBin) + " -lm"
+        if suite == "mandelbrot_mt" || suite == "thread_scaling" { cmd = cmd + " -lpthread" }
+        runChecked(cmd, envPrefix, "", outFile, errFile)
+        return shQuote(outBin)
+    }
+    if lang == "rust" {
+        cmd = "rustc -O " + shQuote(srcDir + "/main.rs") + " -o " + shQuote(outBin)
+        runChecked(cmd, envPrefix, "", outFile, errFile)
+        return shQuote(outBin)
+    }
+    if lang == "go" {
+        cmd = "go build -o " + shQuote(outBin) + " " + shQuote(srcDir + "/main.go")
+        runChecked(cmd, envPrefix, srcDir, outFile, errFile)
+        return shQuote(outBin)
+    }
+    if lang == "csharp" {
+        csWork = buildDir + "/cs_" + suite
+        _ = process.exec("rm -rf " + shQuote(csWork) + " && cp -r " + shQuote(srcDir) + " " + shQuote(csWork))
+        runChecked("dotnet build -c Release --nologo -v q", envPrefix, csWork, outFile, errFile)
+        dll = process.capture("ls " + shQuote(csWork) + "/bin/Release/net*/bench.dll 2>/dev/null | sort | head -n 1").trim()
+        if dll == "" {
+            print("Error: bench.dll not found in " + csWork)
+            os.exit(1)
+        }
+        return "dotnet " + shQuote(dll)
+    }
+    if lang == "kotlin" {
+        jar = buildDir + "/" + suite + "_kt.jar"
+        kotlinc = os.env("KOTLINC_BIN")
+        if kotlinc == "" { kotlinc = "kotlinc" }
+        javaBin = os.env("JAVA_BIN")
+        if javaBin == "" { javaBin = "java" }
+        cmd = shQuote(kotlinc) + " " + shQuote(srcDir + "/Main.kt") + " -include-runtime -d " + shQuote(jar)
+        runChecked(cmd, envPrefix, "", outFile, errFile)
+        return shQuote(javaBin) + " -jar " + shQuote(jar)
+    }
+    if lang == "python" {
+        pyFile = srcDir + "/main.py"
+        if suite == "thread_scaling" { pyFile = srcDir + "/main_threads.py" }
+        return "python3 " + shQuote(pyFile)
+    }
+    print("Error: unknown language '" + lang + "'")
+    os.exit(1)
+    return ""
+}
+
+func main() {
+    onlyArg = os.env("BENCH_ONLY")
+    if onlyArg == "" { onlyArg = "binary_trees,fannkuch_redux,mandelbrot_mt,nbody,spectral_norm,thread_scaling" }
+    langsArg = os.env("BENCH_LANGS")
+    if langsArg == "" { langsArg = "up,c,cpp,rust,go,csharp,kotlin,python" }
+    runsArg = 5
+    runsEnv = os.env("BENCH_RUNS")
+    if runsEnv != "" { runsArg = runsEnv.toInt() }
+    verifyOnly = (os.env("BENCH_VERIFY_ONLY") == "1")
+
+    args = os.args()
+    ai = 1
+    while ai < len(args) {
+        a = args[ai]
+        if a == "--only" && ai + 1 < len(args) {
+            ai += 1
+            onlyArg = args[ai]
+        } else if a.startsWith("--only=") {
+            onlyArg = dropPrefix(a, "--only=")
+        } else if a == "--langs" && ai + 1 < len(args) {
+            ai += 1
+            langsArg = args[ai]
+        } else if a.startsWith("--langs=") {
+            langsArg = dropPrefix(a, "--langs=")
+        } else if a == "--runs" && ai + 1 < len(args) {
+            ai += 1
+            runsArg = args[ai].toInt()
+        } else if a.startsWith("--runs=") {
+            runsArg = dropPrefix(a, "--runs=").toInt()
+        } else if a == "--verify-only" {
+            verifyOnly = true
+        }
+        ai += 1
+    }
+
+    suites = splitCsv(onlyArg)
+    langs = splitCsv(langsArg)
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+    envPrefix = cleanEnvPrefix()
+
+    cwd = os.cwd()
+    benchDir = cwd
+    if file.exists(cwd + "/benchmarks/binary_trees") {
+        benchDir = cwd + "/benchmarks"
+    }
+
+    bdir = "/tmp/up_bench_build_" + str(os.pid()) + "_" + str(time.nowMs())
+    file.mkdirAll(bdir)
+
+    threadCounts = [1000, 2000, 4000, 8000, 16000]
+
+    for si in range(len(suites)) {
+        suite = suites[si]
+        print("\n=== " + suite + " ===")
+        io.flush()
+
+        if suite == "thread_scaling" {
+            expected = Map<int, str>()
+            for li in range(len(langs)) {
+                lang = langs[li]
+                sdir = benchDir + "/" + suite + "/" + lang
+                if !file.isDir(sdir) { continue }
+                cmd = buildLang(suite, lang, sdir, bdir, upBin, envPrefix)
+                counts = threadCounts
+                if verifyOnly { counts = [1000] }
+                for ci in range(len(counts)) {
+                    n = counts[ci]
+                    rCount = runsArg
+                    rssCount = 3
+                    warm = 1
+                    if verifyOnly {
+                        rCount = 1
+                        rssCount = 1
+                        warm = 0
+                    }
+                    m = runMeasured(cmd + " " + str(n), envPrefix, rCount, rssCount, warm, bdir)
+                    if !expected.has(n) {
+                        expected[n] = m.output
+                    } else if m.output != expected[n] {
+                        print("OUTPUT MISMATCH in " + suite + " " + lang + " N=" + str(n) + ": " + m.output + " != " + expected[n])
+                        _ = process.exec("rm -rf " + shQuote(bdir))
+                        os.exit(1)
+                    }
+                    mb = float(m.rssKb) / 1024.0
+                    print("  " + alignLeft(lang, 8) + " N=" + alignRight(str(n), 5) + " | " + alignRight(m.medianMs.toFloat(2), 7) + " ms | " + alignRight(mb.toFloat(2), 6) + " MB | OK")
+                    io.flush()
+                }
+            }
+        } else {
+            refOut = ""
+            hasRef = false
+            for li in range(len(langs)) {
+                lang = langs[li]
+                sdir = benchDir + "/" + suite + "/" + lang
+                if !file.isDir(sdir) { continue }
+                cmd = buildLang(suite, lang, sdir, bdir, upBin, envPrefix)
+                rCount = runsArg
+                rssCount = 3
+                warm = 1
+                if verifyOnly || lang == "python" {
+                    rCount = 1
+                    rssCount = 1
+                    warm = 0
+                }
+                m = runMeasured(cmd, envPrefix, rCount, rssCount, warm, bdir)
+                if !hasRef {
+                    refOut = m.output
+                    hasRef = true
+                } else if m.output != refOut {
+                    print("OUTPUT MISMATCH in " + suite + " " + lang + ":\nGOT:\n" + m.output + "\nEXPECTED:\n" + refOut)
+                    _ = process.exec("rm -rf " + shQuote(bdir))
+                    os.exit(1)
+                }
+                mb = float(m.rssKb) / 1024.0
+                print("  " + alignLeft(lang, 8) + " | " + alignRight(m.medianMs.toFloat(2), 8) + " ms | " + alignRight(mb.toFloat(2), 6) + " MB | OK")
+                io.flush()
+            }
+        }
+    }
+
+    _ = process.exec("rm -rf " + shQuote(bdir))
+}
