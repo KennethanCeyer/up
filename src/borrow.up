@@ -4,7 +4,7 @@
 import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
-import TypeChecker, upCanonBuiltin from types
+import TypeChecker, upCanonBuiltin, upIsIntType, upIsFloatType from types
 import Diag, diagDedup, diagLineStartByte from diag
 
 class BorrowChecker {
@@ -183,7 +183,7 @@ class BorrowChecker {
 
     func isHeapHandle(t: str) -> bool {
         b = this.tc.stripOpt(this.tc.stripFrozen(t))
-        if b == "" || b == "int" || b == "float" || b == "bool" || b == "str" || b == "nil" || b == "byte" { return false }
+        if b == "" || b == "bool" || b == "str" || b == "nil" || b == "Ptr" || upIsIntType(b) || upIsFloatType(b) { return false }
         if this.tc.enumIsStr.has(b) { return false }
         if b.startsWith("upflow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
         return true
@@ -191,7 +191,7 @@ class BorrowChecker {
 
     func isSendable(t: str) -> bool {
         b = this.tc.stripOpt(t)
-        if b == "" || b == "nil" || b == "int" || b == "float" || b == "bool" || b == "str" || b == "byte" { return true }
+        if b == "" || b == "nil" || b == "bool" || b == "str" || b == "Ptr" || upIsIntType(b) || upIsFloatType(b) { return true }
         if this.tc.enumIsStr.has(b) { return true }
         return false
     }
@@ -514,7 +514,7 @@ class BorrowChecker {
             if this.fnReturnsFresh.has(cn) && this.fnReturnsFresh[cn] == 1 { return true }
             return false
         }
-        if n.kind == NodeKind.MethodCall {
+        if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
             m = upCanonBuiltin(n.s1)
             if m == "to_array" || m == "to_list" || m == "split" || m == "args" || m == "open" || m == "bind" || m == "accept" || m == "parse" || m == "object" || m == "array" { return true }
             # Look up user method return freshness
@@ -725,15 +725,19 @@ class BorrowChecker {
         n = this.p.nodes[id]
         if n.kind == NodeKind.Ident {
             if vtypes.has(n.s1) { return vtypes[n.s1] }
+            if this.tc.constTypes.has(n.s1) { return this.tc.constTypes[n.s1] }
             return ""
         }
-        if n.kind == NodeKind.Field {
+        if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
             ot = this.tc.stripOpt(this.tc.stripFrozen(this.inferScanExprTy(n.a, vtypes)))
             if this.tc.clsFields.has(ot) {
                 fl = this.tc.clsFields[ot]
                 ft = this.tc.clsFtypes[ot]
                 for i in range(len(fl)) {
-                    if fl[i] == n.s1 { return ft[i] }
+                    if fl[i] == n.s1 {
+                        if n.kind == NodeKind.OptField { return this.tc.makeOpt(ft[i]) }
+                        return ft[i]
+                    }
                 }
             }
             return ""
@@ -743,11 +747,24 @@ class BorrowChecker {
             if this.tc.fnRets.has(n.s1) { return this.tc.fnRets[n.s1] }
             return ""
         }
-        if n.kind == NodeKind.MethodCall {
+        if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
             rt = this.tc.stripOpt(this.tc.stripFrozen(this.inferScanExprTy(n.a, vtypes)))
             mk = rt + "__" + n.s1
-            if this.tc.fnRets.has(mk) { return this.tc.fnRets[mk] }
+            if this.tc.fnRets.has(mk) {
+                if n.kind == NodeKind.OptMethodCall { return this.tc.makeOpt(this.tc.fnRets[mk]) }
+                return this.tc.fnRets[mk]
+            }
             return ""
+        }
+        if n.kind == NodeKind.Elvis {
+            lt = this.inferScanExprTy(n.a, vtypes)
+            if lt != "" && lt != "nil" { return this.tc.stripOpt(lt) }
+            return this.inferScanExprTy(n.b, vtypes)
+        }
+        if n.kind == NodeKind.Ternary {
+            tt = this.inferScanExprTy(n.b, vtypes)
+            if tt != "" && tt != "nil" { return tt }
+            return this.inferScanExprTy(n.c, vtypes)
         }
         return ""
     }
@@ -759,8 +776,18 @@ class BorrowChecker {
             if vmask.has(n.s1) { this.intListMerge(out, vmask[n.s1]) }
             return
         }
-        if n.kind == NodeKind.Field || n.kind == NodeKind.Index {
+        if n.kind == NodeKind.Field || n.kind == NodeKind.OptField || n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
             this.exprParamIndices(n.a, vmask, vtypes, out)
+            return
+        }
+        if n.kind == NodeKind.Elvis {
+            this.exprParamIndices(n.a, vmask, vtypes, out)
+            this.exprParamIndices(n.b, vmask, vtypes, out)
+            return
+        }
+        if n.kind == NodeKind.Ternary {
+            this.exprParamIndices(n.b, vmask, vtypes, out)
+            this.exprParamIndices(n.c, vmask, vtypes, out)
             return
         }
         if n.kind == NodeKind.Call {
@@ -775,7 +802,7 @@ class BorrowChecker {
             }
             return
         }
-        if n.kind == NodeKind.MethodCall {
+        if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
             m = upCanonBuiltin(n.s1)
             if m == "read_n" {
                 this.exprParamIndices(n.a, vmask, vtypes, out)
@@ -916,7 +943,7 @@ class BorrowChecker {
             }
             return
         }
-        if n.kind == NodeKind.MethodCall {
+        if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
             this.scanExprEffects(n.a, vmask, vtypes, mutAcc)
             m = upCanonBuiltin(n.s1)
             if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "take" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" {
@@ -1042,7 +1069,28 @@ class BorrowChecker {
         if n.kind == NodeKind.NilLit { return "nil" }
         if n.kind == NodeKind.Ident {
             if this.isVarActive(n.s1) && this.vars.has(n.s1) { return this.vars[n.s1] }
+            if this.tc.constTypes.has(n.s1) { return this.tc.constTypes[n.s1] }
             return n.s1
+        }
+        if n.kind == NodeKind.Elvis {
+            lt = this.inferExprTy(n.a)
+            rt = this.inferExprTy(n.b)
+            if lt == "nil" { return rt }
+            base = this.tc.stripOpt(lt)
+            if rt == "nil" || rt.endsWith("?") { return this.tc.makeOpt(base) }
+            if base == "int" && rt == "float" { return "float" }
+            if base == "float" && rt == "int" { return "float" }
+            return base
+        }
+        if n.kind == NodeKind.Ternary {
+            tt = this.inferExprTy(n.b)
+            et = this.inferExprTy(n.c)
+            if tt == "nil" && et == "nil" { return "nil" }
+            if tt == "nil" { return this.tc.makeOpt(et) }
+            if et == "nil" { return this.tc.makeOpt(tt) }
+            if (tt == "int" && et == "float") || (tt == "float" && et == "int") { return "float" }
+            if tt.endsWith("?") || et.endsWith("?") { return this.tc.makeOpt(this.tc.stripOpt(tt)) }
+            return tt
         }
         if n.kind == NodeKind.Unary {
             st = this.inferExprTy(n.a)
@@ -1082,82 +1130,79 @@ class BorrowChecker {
             if this.tc.fnRets.has(n.s1) { return this.tc.fnRets[n.s1] }
             return "int"
         }
-        if n.kind == NodeKind.MethodCall {
+        if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
             rtRaw = this.inferExprTy(n.a)
             rt = this.tc.stripFrozen(rtRaw)
             m = upCanonBuiltin(n.s1)
-            if m == "to_str" || m == "slice" || m == "str" || m == "read_all" || m == "env" || m == "sha256" || m == "trim" { return "str" }
-            if m == "to_float" {
-                if len(n.kids) == 0 { return "float" }
-                return "str"
+            isOptMc = (n.kind == NodeKind.OptMethodCall)
+            resMc = "int"
+            if m == "to_str" || m == "slice" || m == "str" || m == "read_all" || m == "env" || m == "sha256" || m == "trim" || m == "to_upper" || m == "to_lower" || m == "replace" { resMc = "str" }
+            else if m == "to_float" {
+                if len(n.kids) == 0 { resMc = "float" } else { resMc = "str" }
             }
-            if m == "to_bytes" { return "bytes" }
-            if m == "to" && n.s2 != "" { return n.s2 }
-            if m == "to_array" && len(n.kids) == 1 {
+            else if m == "to_bytes" { resMc = "bytes" }
+            else if m == "to" && n.s2 != "" { resMc = n.s2 }
+            else if m == "to_array" && len(n.kids) == 1 {
                 et = this.tc.arrayElemType(rt)
                 an = this.p.nodes[n.kids[0]]
-                return "array[" + et + "|" + an.s1 + "]"
+                resMc = "array[" + et + "|" + an.s1 + "]"
             }
-            if m == "to_int" || m == "len" || m == "exec" || m == "write_all" || m == "byte_at" { return "int" }
-            rtBase = this.tc.stripOpt(rt)
-            if rtBase.startsWith("Weak<") {
-                if m == "is_alive" { return "bool" }
-                if m == "lock" { return rtBase.slice(5, len(rtBase) - 1) + "?" }
-            }
-            if m == "to_list" && rtBase.startsWith("Span<") {
-                return "list<" + rtBase.slice(5, len(rtBase) - 1) + ">"
-            }
-            if m == "read_n" {
-                if rtBase == "str" || rtBase == "StrSpan" { return "StrSpan" }
-                if rtBase.startsWith("Span<") { return rtBase }
-                if rtBase.startsWith("list<") || rtBase.startsWith("array[") {
-                    return "Span<" + this.tc.arrayElemType(rtBase) + ">"
+            else if m == "to_int" || m == "len" || m == "exec" || m == "write_all" || m == "byte_at" { resMc = "int" }
+            else {
+                rtBase = this.tc.stripOpt(rt)
+                if rtBase.startsWith("Weak<") && m == "is_alive" { resMc = "bool" }
+                else if rtBase.startsWith("Weak<") && m == "lock" { resMc = rtBase.slice(5, len(rtBase) - 1) + "?" }
+                else if m == "to_list" && rtBase.startsWith("Span<") { resMc = "list<" + rtBase.slice(5, len(rtBase) - 1) + ">" }
+                else if m == "read_n" && (rtBase == "str" || rtBase == "StrSpan") { resMc = "StrSpan" }
+                else if m == "read_n" && rtBase.startsWith("Span<") { resMc = rtBase }
+                else if m == "read_n" && (rtBase.startsWith("list<") || rtBase.startsWith("array[")) { resMc = "Span<" + this.tc.arrayElemType(rtBase) + ">" }
+                else if m == "pop" && (rtBase.startsWith("list<") || rtBase.startsWith("array[")) { resMc = this.tc.arrayElemType(rtBase) }
+                else if rtBase.startsWith("side<") && m == "done" { resMc = "bool" }
+                else if rtBase.startsWith("side<") && m == "next" { resMc = rtBase.slice(5, len(rtBase) - 1) }
+                else if m == "has" || m == "delete" || m == "exists" || m == "mkdir" || m == "starts_with" || m == "ends_with" || m == "contains" { resMc = "bool" }
+                else if m == "args" || m == "split" { resMc = "list<str>" }
+                else {
+                    mk = rtBase + "__" + n.s1
+                    if this.tc.fnRets.has(mk) { resMc = this.tc.fnRets[mk] }
+                    else if this.tc.receiverFuncs.has(rtBase + "." + n.s1) {
+                        rk = this.tc.receiverFuncs[rtBase + "." + n.s1]
+                        if this.tc.fnRets.has(rk) { resMc = this.tc.fnRets[rk] }
+                    }
                 }
             }
-            if m == "pop" && (rtBase.startsWith("list<") || rtBase.startsWith("array[")) {
-                return this.tc.arrayElemType(rtBase)
-            }
-            if rtBase.startsWith("side<") {
-                if m == "done" { return "bool" }
-                if m == "next" { return rtBase.slice(5, len(rtBase) - 1) }
-            }
-            if m == "has" || m == "delete" || m == "exists" || m == "mkdir" || m == "starts_with" || m == "ends_with" || m == "contains" { return "bool" }
-            if m == "args" || m == "split" { return "list<str>" }
-            mk = rtBase + "__" + n.s1
-            if this.tc.fnRets.has(mk) { return this.tc.fnRets[mk] }
-            if this.tc.receiverFuncs.has(rtBase + "." + n.s1) {
-                rk = this.tc.receiverFuncs[rtBase + "." + n.s1]
-                if this.tc.fnRets.has(rk) { return this.tc.fnRets[rk] }
-            }
-            return "int"
+            if isOptMc { return this.tc.makeOpt(resMc) }
+            return resMc
         }
-        if n.kind == NodeKind.Field {
+        if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
             ot = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(n.a)))
+            resF = "int"
             if this.tc.enumIsStr.has(ot) {
-                if this.tc.enumIsStr[ot] == 1 { return "str" }
-                return "int"
-            }
-            if this.tc.clsFields.has(ot) {
+                if this.tc.enumIsStr[ot] == 1 { resF = "str" }
+                else { resF = "int" }
+            } else if this.tc.clsFields.has(ot) {
                 fl = this.tc.clsFields[ot]
                 ft = this.tc.clsFtypes[ot]
                 for i in range(len(fl)) {
-                    if fl[i] == n.s1 { return ft[i] }
+                    if fl[i] == n.s1 { resF = ft[i]; break }
                 }
             }
-            return "int"
+            if n.kind == NodeKind.OptField { return this.tc.makeOpt(resF) }
+            return resF
         }
-        if n.kind == NodeKind.Index {
-            ct = this.tc.stripFrozen(this.inferExprTy(n.a))
-            if ct == "str" || ct == "StrSpan" { return "str" }
-            if ct.startsWith("Span<") { return ct.slice(5, len(ct) - 1) }
-            if ct.startsWith("Map<") {
+        if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
+            ct = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(n.a)))
+            resI = this.tc.arrayElemType(ct)
+            if ct == "str" || ct == "StrSpan" { resI = "str" }
+            else if ct.startsWith("Span<") { resI = ct.slice(5, len(ct) - 1) }
+            else if ct.startsWith("Map<") {
                 i = 4
                 while i < len(ct) {
-                    if ct[i] == "," { return ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr() }
+                    if ct[i] == "," { resI = ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr(); break }
                     i += 1
                 }
             }
-            return this.tc.arrayElemType(ct)
+            if n.kind == NodeKind.OptIndex { return this.tc.makeOpt(resI) }
+            return resI
         }
         if n.kind == NodeKind.UpFlow {
             return "upflow<" + this.inferExprTy(n.a) + ">"
@@ -1195,12 +1240,12 @@ class BorrowChecker {
         if id < 0 { return "" }
         n = this.p.nodes[id]
         if n.kind == NodeKind.Ident { return n.s1 }
-        if n.kind == NodeKind.Field {
+        if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
             base = this.resolveOwnerPath(n.a)
             if base == "" { return "" }
             return base + "." + n.s1
         }
-        if n.kind == NodeKind.Index {
+        if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
             base = this.resolveOwnerPath(n.a)
             if base == "" { return "" }
             return base + ".*"
@@ -1253,7 +1298,19 @@ class BorrowChecker {
             out.push(n.s1)
             return out
         }
-        if n.kind == NodeKind.Field {
+        if n.kind == NodeKind.Elvis {
+            this.strListMergeUnique(out, this.resolveSpanRoots(n.a))
+            this.strListMergeUnique(out, this.resolveSpanRoots(n.b))
+            if len(out) == 0 { out.push("__TEMP__") }
+            return out
+        }
+        if n.kind == NodeKind.Ternary {
+            this.strListMergeUnique(out, this.resolveSpanRoots(n.b))
+            this.strListMergeUnique(out, this.resolveSpanRoots(n.c))
+            if len(out) == 0 { out.push("__TEMP__") }
+            return out
+        }
+        if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
             op = this.resolveOwnerPath(id)
             if op != "" { out.push(op); return out }
             bs = this.resolveSpanRoots(n.a)
@@ -1265,7 +1322,7 @@ class BorrowChecker {
             if len(out) == 0 { out.push("__TEMP__") }
             return out
         }
-        if n.kind == NodeKind.Index {
+        if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
             op = this.resolveOwnerPath(id)
             if op != "" { out.push(op); return out }
             bs = this.resolveSpanRoots(n.a)
@@ -1277,7 +1334,7 @@ class BorrowChecker {
             if len(out) == 0 { out.push("__TEMP__") }
             return out
         }
-        if n.kind == NodeKind.MethodCall {
+        if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
             m = upCanonBuiltin(n.s1)
             if m == "read_n" {
                 return this.resolveSpanRoots(n.a)
@@ -1527,18 +1584,28 @@ class BorrowChecker {
             this.checkExpr(n.a, false)
             return this.inferExprTy(id)
         }
-        if n.kind == NodeKind.Binary {
+        if n.kind == NodeKind.Binary || n.kind == NodeKind.Elvis {
             this.remExprs.push(n.b)
             this.checkExpr(n.a, false)
             this.remExprs.pop()
             this.checkExpr(n.b, false)
             return this.inferExprTy(id)
         }
-        if n.kind == NodeKind.Field {
+        if n.kind == NodeKind.Ternary {
+            this.remExprs.push(n.b)
+            this.remExprs.push(n.c)
+            this.checkExpr(n.a, false)
+            this.remExprs.pop()
+            this.remExprs.pop()
+            this.checkExpr(n.b, false)
+            this.checkExpr(n.c, false)
+            return this.inferExprTy(id)
+        }
+        if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
             this.checkExpr(n.a, false)
             return this.inferExprTy(id)
         }
-        if n.kind == NodeKind.Index {
+        if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
             this.checkExpr(n.a, false)
             this.checkExpr(n.b, false)
             return this.inferExprTy(id)
@@ -1709,7 +1776,7 @@ class BorrowChecker {
             }
             return this.inferExprTy(id)
         }
-        if n.kind == NodeKind.MethodCall {
+        if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
             m = upCanonBuiltin(n.s1)
             rn = this.p.nodes[n.a]
             # Handle (f1, f2).down_all()
@@ -1895,7 +1962,7 @@ class BorrowChecker {
                 rhsN = this.p.nodes[n.a]
                 if rhsN.kind == NodeKind.Ident && this.isVarActive(rhsN.s1) && this.aliasGroup.has(rhsN.s1) {
                     this.copyAliasSet(vname, rhsN.s1)
-                } else if rhsN.kind == NodeKind.Field || rhsN.kind == NodeKind.Index {
+                } else if rhsN.kind == NodeKind.Field || rhsN.kind == NodeKind.OptField || rhsN.kind == NodeKind.Index || rhsN.kind == NodeKind.OptIndex {
                     fpath = this.resolveOwnerPath(n.a)
                     if fpath != "" {
                         fgs = this.getPathGroups(fpath)
@@ -1926,7 +1993,7 @@ class BorrowChecker {
                         }
                         this.setAliasFromGroups(vname, outS2)
                     }
-                } else if rhsN.kind == NodeKind.MethodCall && !this.exprIsFresh(n.a) {
+                } else if (rhsN.kind == NodeKind.MethodCall || rhsN.kind == NodeKind.OptMethodCall) && !this.exprIsFresh(n.a) {
                     rbaseT = this.tc.stripOpt(this.tc.stripFrozen(this.inferExprTy(rhsN.a)))
                     mkey = rbaseT + "__" + rhsN.s1
                     rpath = this.resolveOwnerPath(rhsN.a)

@@ -1,0 +1,267 @@
+# Comprehensive tests for up native C interop (`import c`, Ptr, CMem, @c.struct, @c.extern, @c.callback)
+
+import c
+
+@c.struct
+class RectC {
+    left: int32
+    top: int32
+    right: int32
+    bottom: int32
+}
+
+@c.struct
+class PaintC {
+    tag: uint8
+    rect: RectC
+    label: array[uint8|16]
+    extra: Ptr
+}
+
+@c.struct(packed = true)
+class PackedHdrC {
+    kind: uint8
+    size: uint32
+    flags: uint16
+}
+
+@c.struct
+class FloatPairC {
+    x: float32
+    y: float64
+}
+
+class CallbackState {
+    count: int
+    label: str
+
+    func init(label: str) {
+        this.count = 0
+        this.label = label
+    }
+}
+
+@c.extern("strlen")
+func cStrlen(s: Ptr) -> int
+
+@c.extern(lib = "libc.so.6", sym = "memcmp")
+func cMemcmp(a: Ptr, b: Ptr, n: int) -> int32
+
+@c.extern(lib = "libdefinitely_missing_xyz.so.9|libc.so.6", sym = "abs")
+func cAbs(x: int32) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "snprintf", variadic = true)
+func cSnprintf2(buf: Ptr, sz: int, fmt: str, a: int32, b: str) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "qsort")
+func cQsort(base: Ptr, nmemb: int, size: int, compar: Ptr) -> nil
+
+@c.callback
+func cmpI32Asc(a: Ptr, b: Ptr) -> int32 {
+    va = a.readI32(0)
+    vb = b.readI32(0)
+    if va < vb { return -1 }
+    if va > vb { return 1 }
+    return 0
+}
+
+@c.callback
+func workerEntry(arg: Ptr) -> Ptr {
+    # Exercise allocations inside a foreign OS thread callback
+    msg = "thread-" + str(arg.readI32(0))
+    arg.writeI32(4, len(msg))
+    arg.writeI32(8, arg.readI32(0) * 3)
+    return arg
+}
+
+@c.callback
+func cmpWithGlobalState(a: Ptr, b: Ptr) -> int32 {
+    sp = c.getGlobal(7)
+    if !sp.isNull() {
+        st = c.fromHandle<CallbackState>(sp)
+        st.count += 1
+    }
+    return a.readI32(0) - b.readI32(0)
+}
+
+test "Ptr and CMem typed reads, writes, UTF-16, and zero-leak scope cleanup" {
+    {
+        np = c.null()
+        assertTrue(np.isNull())
+        assertEq(np.addr(), 0)
+
+        mem = c.alloc(128)
+        assertEq(mem.len(), 128)
+        p = mem.ptr()
+        assertFalse(p.isNull())
+
+        p.writeI8(0, -42)
+        p.writeU8(1, 250)
+        p.writeI16(2, -1234)
+        p.writeU16(4, 65000)
+        p.writeI32(8, -100000)
+        p.writeU32(12, 3000000000)
+        p.writeI64(16, -9000000000000)
+        p.writeF32(24, 3.5)
+        p.writeF64(32, 123.456789)
+        p.writePtr(40, p.offset(64))
+
+        assertEq(p.readI8(0), -42)
+        assertEq(p.readU8(1), 250)
+        assertEq(p.readI16(2), -1234)
+        assertEq(p.readU16(4), 65000)
+        assertEq(p.readI32(8), -100000)
+        assertEq(p.readU32(12), 3000000000)
+        assertEq(p.readI64(16), -9000000000000)
+        assertTrue(p.readF32(24) > 3.49 && p.readF32(24) < 3.51)
+        assertTrue(p.readF64(32) > 123.456 && p.readF64(32) < 123.457)
+        assertEq(p.readPtr(40).addr(), p.offset(64).addr())
+
+        wn = p.writeStr(64, "up-c-interop")
+        assertEq(wn, 12)
+        assertEq(p.offset(64).readStr(), "up-c-interop")
+        assertEq(p.offset(64).readStrN(4), "up-c")
+
+        # UTF-16LE round-trip: ASCII + Korean Hangul + 4-byte supplementary codepoint
+        sample = "upkit 한글 🚀 OK"
+        w16 = c.utf16(sample)
+        assertEq(w16.readUtf16(), sample)
+
+        # Bytes zero-copy pointer
+        b = "hello-bytes".toBytes()
+        assertEq(b.ptr().readStrN(5), "hello")
+        assertEq(c.bytesPtr(b).addr(), b.ptr().addr())
+
+        # Explicit raw C heap alloc/realloc/free
+        raw = c.malloc(32)
+        assertFalse(raw.isNull())
+        raw.fill(65, 4)
+        raw.writeI8(4, 0)
+        assertEq(raw.readStr(), "AAAA")
+        raw2 = c.realloc(raw, 64)
+        assertEq(raw2.readStr(), "AAAA")
+        c.free(raw2)
+    }
+    assertNoLeak()
+}
+
+test "@c.struct layout, alignment, packed, nested, fieldPtr, load/store" {
+    {
+        assertEq(c.sizeOf<RectC>(), 16)
+        assertEq(c.alignOf<RectC>(), 4)
+        assertEq(c.offsetOf<RectC>("left"), 0)
+        assertEq(c.offsetOf<RectC>("top"), 4)
+        assertEq(c.offsetOf<RectC>("right"), 8)
+        assertEq(c.offsetOf<RectC>("bottom"), 12)
+
+        assertEq(c.sizeOf<PackedHdrC>(), 7)
+        assertEq(c.alignOf<PackedHdrC>(), 1)
+        assertEq(c.offsetOf<PackedHdrC>("kind"), 0)
+        assertEq(c.offsetOf<PackedHdrC>("size"), 1)
+        assertEq(c.offsetOf<PackedHdrC>("flags"), 5)
+
+        assertEq(c.offsetOf<PaintC>("tag"), 0)
+        assertEq(c.offsetOf<PaintC>("rect"), 4)
+        assertEq(c.offsetOf<PaintC>("label"), 20)
+        assertEq(c.offsetOf<PaintC>("extra"), 40)
+        assertEq(c.sizeOf<PaintC>(), 48)
+
+        r = RectC()
+        assertEq(r.left, 0)
+        assertEq(r.bottom, 0)
+        r.left = -10
+        r.top = 20
+        r.right = 800
+        r.bottom = 600
+        assertEq(r.left, -10)
+        assertEq(r.right - r.left, 810)
+
+        rp = r.cPtr()
+        assertEq(rp.readI32(0), -10)
+        assertEq(rp.readI32(4), 20)
+        assertEq(rp.readI32(8), 800)
+        assertEq(rp.readI32(12), 600)
+
+        buf = c.alloc(c.sizeOf<RectC>())
+        c.store(buf.ptr(), r)
+        r2 = c.load<RectC>(buf.ptr())
+        assertEq(r2.left, -10)
+        assertEq(r2.right, 800)
+        assertEq(r2.bottom, 600)
+
+        pt = PaintC()
+        pt.tag = 7
+        lblPtr = c.fieldPtr(pt, "label")
+        lblPtr.writeStr(0, "window")
+        assertEq(lblPtr.readStr(), "window")
+
+        fp = FloatPairC()
+        fp.x = 2.25
+        fp.y = 9.75
+        assertTrue(fp.x > 2.24 && fp.x < 2.26)
+        assertTrue(fp.y > 9.74 && fp.y < 9.76)
+    }
+    assertNoLeak()
+}
+
+test "@c.extern static, dynamic, fallback chain, and variadic calls" {
+    {
+        assertTrue(c.hasLib("libc.so.6"))
+        assertFalse(c.hasLib("libnonexistent_up_test_999.so"))
+        assertTrue(c.hasSym("libc.so.6", "qsort"))
+
+        assertEq(cStrlen(c.cstr("up-native")), 9)
+        assertEq(cAbs(-77), 77)
+        assertEq(cMemcmp(c.cstr("abcd"), c.cstr("abcd"), 4), 0)
+        assertTrue(cMemcmp(c.cstr("abce"), c.cstr("abcd"), 4) > 0)
+
+        out = c.alloc(64)
+        n = cSnprintf2(out.ptr(), 64, "n=%d s=%s", 42, "ok")
+        assertEq(n, 9)
+        assertEq(out.readStr(), "n=42 s=ok")
+    }
+    assertNoLeak()
+}
+
+test "@c.callback with libc qsort, handleOf/fromHandle, and OS thread spawn" {
+    {
+        arr = c.alloc(20)
+        p = arr.ptr()
+        p.writeI32(0, 50)
+        p.writeI32(4, 10)
+        p.writeI32(8, 40)
+        p.writeI32(12, -5)
+        p.writeI32(16, 20)
+
+        cQsort(p, 5, 4, c.fnPtr(cmpI32Asc))
+        assertEq(p.readI32(0), -5)
+        assertEq(p.readI32(4), 10)
+        assertEq(p.readI32(8), 20)
+        assertEq(p.readI32(12), 40)
+        assertEq(p.readI32(16), 50)
+
+        # Callback accessing up class state safely via handleOf / fromHandle + global slot
+        st = CallbackState("sorter")
+        c.setGlobal(7, c.handleOf(st))
+        p.writeI32(0, 9)
+        p.writeI32(4, 3)
+        p.writeI32(8, 7)
+        cQsort(p, 3, 4, c.fnPtr(cmpWithGlobalState))
+        c.setGlobal(7, c.null())
+        assertEq(p.readI32(0), 3)
+        assertEq(p.readI32(4), 7)
+        assertEq(p.readI32(8), 9)
+        assertTrue(st.count > 0)
+
+        # Foreign OS thread calling @c.callback
+        tbuf = c.alloc(16)
+        tbuf.writeI32(0, 14)
+        tid = c.spawnThread(c.fnPtr(workerEntry), tbuf.ptr())
+        assertTrue(tid != 0)
+        rc = c.joinThread(tid)
+        assertEq(rc, 0)
+        assertEq(tbuf.readI32(4), 9)
+        assertEq(tbuf.readI32(8), 42)
+    }
+    assertNoLeak()
+}

@@ -12,6 +12,7 @@ class Parser {
     enums: list<int>
     classes: list<int>
     funcs: list<int>
+    consts: list<int>
     annotations: list<int>
     tests: list<int>
     testNames: list<str>
@@ -30,6 +31,7 @@ class Parser {
         this.enums = list<int>()
         this.classes = list<int>()
         this.funcs = list<int>()
+        this.consts = list<int>()
         this.annotations = list<int>()
         this.tests = list<int>()
         this.testNames = list<str>()
@@ -436,6 +438,21 @@ class Parser {
                 }
                 continue
             }
+            if t.kind == TokKind.KwConst {
+                this.adv()
+                ctok = this.expect(TokKind.Ident)
+                ctann = ""
+                if this.cur().kind == TokKind.Colon {
+                    this.adv()
+                    ctann = this.parseTypeStr()
+                }
+                this.expect(TokKind.Assign)
+                crhs = this.parseExpr()
+                cid = this.addNode(NodeKind.VarAssign, ctok.val, ctann, TokKind.Assign, crhs, -1, 1, ctok.line, ctok.file)
+                this.setSpan(cid, ctok)
+                this.consts.push(cid)
+                continue
+            }
             if t.kind == TokKind.KwEnum {
                 eid = this.parseEnum()
                 this.enums.push(eid)
@@ -745,7 +762,8 @@ class Parser {
         # `const name [: type] = expr`
         if t.kind == TokKind.KwConst {
             this.adv()
-            vname = this.expect(TokKind.Ident).val
+            vtok = this.expect(TokKind.Ident)
+            vname = vtok.val
             tann = ""
             if this.cur().kind == TokKind.Colon {
                 this.adv()
@@ -753,7 +771,8 @@ class Parser {
             }
             this.expect(TokKind.Assign)
             rhs = this.parseExpr()
-            return this.addNode(NodeKind.VarAssign, vname, tann, TokKind.Assign, rhs, -1, -1, t.line, t.file)
+            vid = this.addNode(NodeKind.VarAssign, vname, tann, TokKind.Assign, rhs, -1, 1, vtok.line, vtok.file)
+            return this.setSpan(vid, vtok)
         }
         # `return [expr]`
         if t.kind == TokKind.KwReturn {
@@ -1020,7 +1039,29 @@ class Parser {
     }
 
     func parseExpr() -> int {
-        return this.parseOr()
+        return this.parseTernary()
+    }
+
+    func parseTernary() -> int {
+        cond = this.parseElvis()
+        if this.cur().kind == TokKind.Question {
+            t = this.adv()
+            thenE = this.parseExpr()
+            this.expect(TokKind.Colon)
+            elseE = this.parseTernary()
+            return this.addNode(NodeKind.Ternary, "", "", 0, cond, thenE, elseE, t.line, t.file)
+        }
+        return cond
+    }
+
+    func parseElvis() -> int {
+        left = this.parseOr()
+        while this.cur().kind == TokKind.QuestionColon || this.cur().kind == TokKind.QuestionQuestion {
+            t = this.adv()
+            right = this.parseOr()
+            left = this.addNode(NodeKind.Elvis, "", "", t.kind, left, right, -1, t.line, t.file)
+        }
+        return left
     }
 
     func parseOr() -> int {
@@ -1177,8 +1218,8 @@ class Parser {
                 mtok = this.expect(TokKind.Ident)
                 mname = mtok.val
                 targ = ""
-                # Generic method call like `.to<bytes>()` or `.to<array[int|3]>()`
-                if mname == "to" && this.cur().kind == TokKind.Lt {
+                # Generic method call like `.to<bytes>()`, `.to<array[int|3]>()`, or `c.sizeOf<WinRect>()`
+                if (mname == "to" || mname == "sizeOf" || mname == "alignOf" || mname == "offsetOf" || mname == "load" || mname == "fromHandle") && this.cur().kind == TokKind.Lt {
                     this.adv()
                     targ = this.parseTypeStr()
                     this.expectGt()
@@ -1197,6 +1238,40 @@ class Parser {
                 } else {
                     fid = this.addNode(NodeKind.Field, mname, "", 0, expr, -1, -1, mtok.line, mtok.file)
                     expr = this.setSpan(fid, mtok)
+                }
+                continue
+            }
+            if t.kind == TokKind.QuestionDot {
+                this.adv()
+                if this.cur().kind == TokKind.LBracket {
+                    this.adv()
+                    idxQ = this.parseExpr()
+                    this.expect(TokKind.RBracket)
+                    expr = this.addNode(NodeKind.OptIndex, "", "", 0, expr, idxQ, -1, t.line, t.file)
+                    continue
+                }
+                mtokQ = this.expect(TokKind.Ident)
+                mnameQ = mtokQ.val
+                targQ = ""
+                if (mnameQ == "to" || mnameQ == "sizeOf" || mnameQ == "alignOf" || mnameQ == "offsetOf" || mnameQ == "load" || mnameQ == "fromHandle") && this.cur().kind == TokKind.Lt {
+                    this.adv()
+                    targQ = this.parseTypeStr()
+                    this.expectGt()
+                }
+                if this.cur().kind == TokKind.LParen {
+                    this.adv()
+                    midQ = this.addNode(NodeKind.OptMethodCall, mnameQ, targQ, 0, expr, -1, -1, mtokQ.line, mtokQ.file)
+                    this.setSpan(midQ, mtokQ)
+                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                        argQ = this.parseExpr()
+                        this.pushKid(midQ, argQ)
+                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                    }
+                    this.expect(TokKind.RParen)
+                    expr = midQ
+                } else {
+                    fidQ = this.addNode(NodeKind.OptField, mnameQ, "", 0, expr, -1, -1, mtokQ.line, mtokQ.file)
+                    expr = this.setSpan(fidQ, mtokQ)
                 }
                 continue
             }

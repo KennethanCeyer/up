@@ -14,6 +14,7 @@ Complete quick-reference index for the `up` language, built-in functions, standa
 | Chaining, `upquery`, `.lazy()`, and `watch` Streams | [docs/concepts/chaining_and_upquery.md](./concepts/chaining_and_upquery.md) |
 | Built-ins & Core Methods | [docs/concepts/builtins.md](./concepts/builtins.md) |
 | Annotations (`@...`) & Compile-Time `reflect` | [docs/concepts/annotations.md](./concepts/annotations.md) |
+| C Interoperability (`import c`, `@c.extern`, `@c.struct`, `@c.callback`) | [docs/concepts/c_interop.md](./concepts/c_interop.md) |
 | Networking (`tcp`, `udp`, `net`, `http`) & Crypto | [docs/concepts/networking.md](./concepts/networking.md) |
 | Mocking, Spies & Fluent `Mock` Handles | [docs/concepts/mocking.md](./concepts/mocking.md) |
 
@@ -58,6 +59,7 @@ Import any standard library module by its lowercase name (`import json`, `import
 | `file` / `path` / `os` / `process` / `io` | `file.open`, `file.readAll`, `file.writeAll`, `file.exists`, `os.args`, `os.env`, `os.exit`, `process.exec`, `process.capture`, `io.print`, `io.flush` | [builtins.md](./concepts/builtins.md) |
 | `term` | Terminal dimensions, TTY detection, raw mode, ANSI colors, line reading (`readLinePrompt`, `eof`), and PTY (`ptySpawn`, `ptyWrite`, `ptyResize`, `ptyClose`) | [builtins.md](./concepts/builtins.md) |
 | `reflect` | Compile-time `@` annotation metadata (`annotationsJson`) and O(1) handler dispatch (`invokeId`, `invoke`) | [annotations.md](./concepts/annotations.md) |
+| `c` | Direct C ABI interop: `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, scope-owned `CMem`, UTF-16 helpers, `c.sizeOf<T>()`, `c.load<T>()`, `c.store()`, `c.fnPtr()`, `c.handleOf()`, `c.spawnThread()` | [c_interop.md](./concepts/c_interop.md) |
 | `time` / `date` / `math` / `random` / `regex` / `strings` / `bytes` / `log` / `errors` / `signal` / `pipe` / `lock` / `dynlib` | Timers (`nowMs`, `nowUs`, `sleepMs`), math, PRNG, regex matching, string/byte buffers, structured logging, POSIX signals, typed pipes, mutexes, dynamic C library FFI | [builtins.md](./concepts/builtins.md) |
 
 ## Core Type Methods

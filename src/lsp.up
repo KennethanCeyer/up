@@ -7,6 +7,7 @@ import TypeChecker from types
 import BorrowChecker from borrow
 import loaderParseWithImports from loader
 import Diag, diagFormatLspItem, diagDedup from diag
+import builtinResolveHoverAndDef, builtinQualifierAt from builtin_docs
 
 func lspJsonEscape(s: str) -> str {
     sb = StrBuf()
@@ -408,28 +409,33 @@ func lspRun() -> int {
             uri = lspFindStr(body, "uri")
             ln = lspFindInt(body, "line")
             ch = lspFindInt(body, "character")
-            info = ""
+            fpath = lspUriToPath(uri)
+            hoverMd = ""
             if docs.has(uri) {
-                word = lspWordAt(docs[uri], ln, ch)
-                p = lspParseDoc(uri, docs[uri])
+                docText = docs[uri]
+                word = lspWordAt(docText, ln, ch)
+                qual = builtinQualifierAt(docText, ln, ch)
+                p = lspParseDoc(uri, docText)
                 tc = TypeChecker(p)
                 tc.checkProgram()
                 for i in range(len(tc.symbols)) {
                     s = tc.symbols[i]
                     if word != "" && s.name == word {
-                        info = s.kind + " " + s.name + ": " + s.ty
+                        hoverMd = "```up\n" + s.kind + " " + s.name + ": " + s.ty + "\n```"
                         break
                     }
                 }
-                if info == "" && len(tc.symbols) > 0 {
-                    s0 = tc.symbols[0]
-                    info = s0.kind + " " + s0.name + ": " + s0.ty
+                if hoverMd == "" && word != "" {
+                    bdoc = builtinResolveHoverAndDef(word, qual, fpath, "up")
+                    if bdoc.found {
+                        hoverMd = bdoc.hoverMarkdown
+                    }
                 }
             }
-            if info == "" {
+            if hoverMd == "" {
                 lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
             } else {
-                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```up\\n" + lspJsonEscape(info) + "\\n```\"}}}")
+                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + lspJsonEscape(hoverMd) + "\"}}}")
             }
             continue
         }
@@ -499,11 +505,15 @@ func lspRun() -> int {
             uri = lspFindStr(body, "uri")
             ln = lspFindInt(body, "line")
             ch = lspFindInt(body, "character")
+            fpath = lspUriToPath(uri)
+            foundDef = false
             defUri = uri
             defLine = 0
             if docs.has(uri) {
-                word = lspWordAt(docs[uri], ln, ch)
-                p = lspParseDoc(uri, docs[uri])
+                docText = docs[uri]
+                word = lspWordAt(docText, ln, ch)
+                qual = builtinQualifierAt(docText, ln, ch)
+                p = lspParseDoc(uri, docText)
                 tc = TypeChecker(p)
                 tc.checkProgram()
                 for i in range(len(tc.symbols)) {
@@ -513,11 +523,24 @@ func lspRun() -> int {
                             defUri = "file://" + s.file
                         }
                         defLine = s.line - 1
+                        foundDef = true
                         break
                     }
                 }
+                if !foundDef && word != "" {
+                    bdoc = builtinResolveHoverAndDef(word, qual, fpath, "up")
+                    if bdoc.found && bdoc.filePath != "" {
+                        defUri = "file://" + bdoc.filePath
+                        defLine = bdoc.lineZero
+                        foundDef = true
+                    }
+                }
             }
-            lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"uri\":\"" + lspJsonEscape(defUri) + "\",\"range\":{\"start\":{\"line\":" + str(defLine) + ",\"character\":0},\"end\":{\"line\":" + str(defLine) + ",\"character\":1}}}}")
+            if !foundDef {
+                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
+            } else {
+                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"uri\":\"" + lspJsonEscape(defUri) + "\",\"range\":{\"start\":{\"line\":" + str(defLine) + ",\"character\":0},\"end\":{\"line\":" + str(defLine) + ",\"character\":1}}}}")
+            }
             continue
         }
     }

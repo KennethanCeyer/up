@@ -35,6 +35,7 @@
 - **Consistent `camelCase` syntax:** Left-to-right chaining (`.toFloat(2)`, `.toBytes()`, `.to<T>()`, `.readN(offset, n)`), single-line `=>` bodies, destructuring, `match` statements, first-class `enum` statements, multi-line strings, and template interpolation ([Chaining and upquery](./docs/concepts/chaining_and_upquery.md)).
 - **Native concurrency:** Parallel `up` / `down` flows (`upflow<T>`) backed by an M:N [work-stealing](https://en.wikipedia.org/wiki/Work_stealing) pool, `FlowPool`, `<...>` `Pipe` literals, `atomic` primitives, stackful `side` [coroutines](https://en.wikipedia.org/wiki/Coroutine), and `asyncio` / [`io_uring`](https://en.wikipedia.org/wiki/Io_uring) ([Concurrency](./docs/concepts/concurrency.md)).
 - **Fast native builds:** Demand-driven runtime IR pruning via zero-copy `readN` scanning and content-addressed build caching ([Run and Build](./docs/commands/run_and_build.md)).
+- **Direct C ABI interoperability:** Declarative `@c.extern` (static and lazy dynamic fallback chains), `@c.struct` (regular and packed layouts), `@c.callback`, and scope-managed `CMem` buffers with zero C wrapper files ([C Interoperability](./docs/concepts/c_interop.md)).
 - **Static type inference with constraints:** Local, return, and generic inference alongside strict checks for `list<T>`, fixed-length `array[T|N]`, `Weak<T>`, `Frozen<T>`, `interface`, `abstract`/`virtual`, and `no` error guarantees ([Type System](./docs/concepts/type_system.md)).
 - **Interactive native REPL and linter:** Persistent LLVM 18 REPL sessions ([Interactive REPL](./docs/commands/repl.md)) and static `camelCase` / performance / cycle checks via `up lint` ([Linter](./docs/commands/lint.md)).
 - **Declarative queries and reactive streams:** `upquery`, fused `.lazy()` and `.lazy().parallel(n)` pipelines, and reactive `watch` `.stream()` compile to native loops ([Chaining and upquery](./docs/concepts/chaining_and_upquery.md)).
@@ -62,6 +63,7 @@ Each link below opens the corresponding concept guide and runnable examples:
 [`.to<T>()` / `.toBytes()`](./docs/concepts/chaining_and_upquery.md#conversion-and-formatting-chains)
 [`upquery` / `.lazy()`](./docs/concepts/chaining_and_upquery.md#sql-like-upquery-expressions)
 [Built-ins & Core Methods](./docs/concepts/builtins.md)
+[C Interoperability (`import c`)](./docs/concepts/c_interop.md)
 [`watch` `.stream()`](./docs/concepts/chaining_and_upquery.md#reactive-watch-variables-and-streams)
 [`up test`](./docs/commands/test.md)
 [`mock`](./docs/concepts/mocking.md)

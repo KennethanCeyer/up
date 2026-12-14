@@ -1,0 +1,209 @@
+# Shared built-in documentation, hover Markdown, and Ctrl+Click go-to-reference resolver.
+# Used by BOTH `up lsp` (../src/lsp.up) and `upx lsp` (upx/src/us_lsp.up) so `.up`, `.us`,
+# and `.usx` files share one single source of truth for built-in types, signatures, and docs.
+
+import os
+import file
+import upCanonBuiltin from types
+
+class BuiltinDocEntry {
+    name: str
+    sig: str
+    summary: str
+    docRelPath: str
+    docAnchor: str
+
+    func init(name: str, sig: str, summary: str, docRelPath: str, docAnchor: str) {
+        this.name = name
+        this.sig = sig
+        this.summary = summary
+        this.docRelPath = docRelPath
+        this.docAnchor = docAnchor
+    }
+}
+
+class BuiltinDocLocation {
+    found: bool
+    filePath: str
+    lineZero: int
+    hoverMarkdown: str
+
+    func init(found: bool, filePath: str, lineZero: int, hoverMarkdown: str) {
+        this.found = found
+        this.filePath = filePath
+        this.lineZero = lineZero
+        this.hoverMarkdown = hoverMarkdown
+    }
+}
+
+func builtinResolveDocRoot(activeFile: str) -> str {
+    envRoot = os.env("UP_DOC_ROOT")
+    if envRoot != "" && file.exists(envRoot + "/concepts/builtins.md") {
+        return envRoot
+    }
+    # Walk up from active file directory looking for `docs/concepts/builtins.md`
+    cur = activeFile
+    for step in range(8) {
+        slash = cur.lastIndexOf("/")
+        if slash <= 0 { break }
+        cur = cur.readN(0, slash).toStr()
+        if file.exists(cur + "/docs/concepts/builtins.md") {
+            return cur + "/docs"
+        }
+    }
+    home = os.env("HOME")
+    if home != "" {
+        c1 = home + "/.local/share/up/docs"
+        if file.exists(c1 + "/concepts/builtins.md") { return c1 }
+        c2 = home + "/Desktop/up/docs"
+        if file.exists(c2 + "/concepts/builtins.md") { return c2 }
+    }
+    if file.exists("docs/concepts/builtins.md") { return os.cwd() + "/docs" }
+    if file.exists("../docs/concepts/builtins.md") { return os.cwd() + "/../docs" }
+    return ""
+}
+
+func builtinFindDocLine(docPath: str, anchor: str) -> int {
+    if docPath == "" || !file.exists(docPath) { return 0 }
+    raw = file.readAll(docPath)
+    lines = raw.split("\n")
+    for i in range(len(lines)) {
+        if lines[i].contains(anchor) { return i }
+    }
+    return 0
+}
+
+func builtinLookupEntry(rawName: str, qualifier: str) -> BuiltinDocEntry {
+    name = rawName
+    canon = upCanonBuiltin(rawName)
+    # 1. Qualified module/type calls (`file.readAll`, `math.floor`, `json.parse`, `mock.spy`, etc.)
+    if qualifier != "" {
+        q = qualifier + "." + name
+        match q {
+            "file.readAll", "file.read_all" => return BuiltinDocEntry(q, "func file.readAll(path: str) -> str", "Reads the entire UTF-8 file contents at `path` into a string.", "REFERENCE.md", "`file`")
+            "file.writeAll", "file.write_all" => return BuiltinDocEntry(q, "func file.writeAll(path: str, content: str) -> nil", "Writes `content` to `path`, creating or overwriting the file.", "REFERENCE.md", "`file`")
+            "file.exists" => return BuiltinDocEntry(q, "func file.exists(path: str) -> bool", "Returns true if a file or directory exists at `path`.", "REFERENCE.md", "`file`")
+            "file.mkdirAll", "file.mkdir_all" => return BuiltinDocEntry(q, "func file.mkdirAll(path: str) -> nil", "Recursively creates directory `path` and any missing parent directories.", "REFERENCE.md", "`file`")
+            "file.size" => return BuiltinDocEntry(q, "func file.size(path: str) -> int", "Returns the size of the file at `path` in bytes.", "REFERENCE.md", "`file`")
+            "os.args" => return BuiltinDocEntry(q, "func os.args() -> list<str>", "Returns the process command-line arguments list.", "REFERENCE.md", "`os`")
+            "os.env" => return BuiltinDocEntry(q, "func os.env(key: str) -> str", "Reads environment variable `key` (returns empty string if unset).", "REFERENCE.md", "`os`")
+            "os.cwd" => return BuiltinDocEntry(q, "func os.cwd() -> str", "Returns the current working directory path.", "REFERENCE.md", "`os`")
+            "os.exit" => return BuiltinDocEntry(q, "func os.exit(code: int) -> nil", "Terminates the current process with exit status `code`.", "REFERENCE.md", "`os`")
+            "math.floor", "Math.floor" => return BuiltinDocEntry(q, "func floor(x: float) -> int", "Returns the largest integer less than or equal to `x`.", "concepts/builtins.md", "`floor(x)`")
+            "math.ceil", "Math.ceil" => return BuiltinDocEntry(q, "func ceil(x: float) -> int", "Returns the smallest integer greater than or equal to `x`.", "concepts/builtins.md", "`floor(x)`")
+            "math.sqrt", "Math.sqrt" => return BuiltinDocEntry(q, "func sqrt(x: float) -> float", "Returns the square root of `x`.", "concepts/builtins.md", "`sqrt(x)`")
+            "json.parse", "JSON.parse" => return BuiltinDocEntry(q, "func parse(raw: str) -> Json", "Parses a JSON string into a structured value.", "REFERENCE.md", "`json`")
+            "json.stringify", "JSON.stringify" => return BuiltinDocEntry(q, "func stringify(val: unknown) -> str", "Serializes a value into a JSON string.", "REFERENCE.md", "`json`")
+            "console.log" => return BuiltinDocEntry(q, "func console.log(...args: unknown) -> nil", "Writes formatted values to standard output.", "concepts/builtins.md", "`print(...)`")
+            _ => pass
+        }
+    }
+
+    # 2. Top-level built-in functions, core types, concurrency primitives, and core methods
+    match name {
+        "print", "println" => return BuiltinDocEntry(name, "func print(...args: Printable) -> nil", "Prints space-separated values followed by a newline to stdout.", "concepts/builtins.md", "`print(...)`")
+        "eprint" => return BuiltinDocEntry(name, "func eprint(...args: Printable) -> nil", "Prints space-separated values followed by a newline to stderr.", "concepts/builtins.md", "`eprint(...)`")
+        "write" => return BuiltinDocEntry(name, "func write(...args: Printable) -> nil", "Prints space-separated values without a trailing newline and flushes stdout.", "concepts/builtins.md", "`write(...)`")
+        "format" => return BuiltinDocEntry(name, "func format(fmt: str, ...args: Printable) -> str", "Formats `{}` placeholders into an owned `str`.", "concepts/builtins.md", "`format(fmt, ...)`")
+        "input" => return BuiltinDocEntry(name, "func input(prompt?: str) -> str", "Optionally writes a prompt and reads one line from stdin.", "concepts/builtins.md", "`input([prompt])`")
+        "readLine", "read_line" => return BuiltinDocEntry(name, "func readLine() -> str", "Reads one line from stdin without a prompt.", "concepts/builtins.md", "`readLine()`")
+        "dbg" => return BuiltinDocEntry(name, "func dbg<T>(x: T) -> T", "Prints `[file:line] <value>` to stderr and returns `x` unchanged.", "concepts/builtins.md", "`dbg(x)`")
+        "len" => return BuiltinDocEntry(name, "func len(x: str | list<T> | array[T|N] | Map<K, V> | Set<T>) -> int", "Returns the byte length of `str` or element count of a collection.", "concepts/builtins.md", "## 6. List")
+        "range" => return BuiltinDocEntry(name, "func range(end: int) | range(start: int, end: int) -> Iterable<int>", "Generates half-open integer range `[start, end)` for `for` loops.", "LANGUAGE_GUIDE.md", "## 8. Built-in")
+        "int" => return BuiltinDocEntry(name, "type int / func int(x: Numeric | str | bool) -> int", "64-bit signed integer type and explicit conversion built-in.", "concepts/builtins.md", "`int(x)`")
+        "float" => return BuiltinDocEntry(name, "type float / func float(x: Numeric | str) -> float", "64-bit IEEE-754 floating-point type and explicit conversion built-in.", "concepts/builtins.md", "`int(x)`")
+        "str" => return BuiltinDocEntry(name, "type str / func str(x: Printable) -> str", "UTF-8 string type and explicit string conversion built-in.", "concepts/builtins.md", "`int(x)`")
+        "bool" => return BuiltinDocEntry(name, "type bool / func bool(x: unknown) -> bool", "Boolean type (`true` / `false`) and truthiness conversion built-in.", "concepts/builtins.md", "`int(x)`")
+        "byte" => return BuiltinDocEntry(name, "type byte / func byte(x: int) -> byte", "8-bit unsigned byte type and explicit conversion built-in.", "concepts/builtins.md", "`int(x)`")
+        "typeof" => return BuiltinDocEntry(name, "func typeof(x: T) -> str", "Returns the static type name string of `x`.", "concepts/builtins.md", "`typeof(x)`")
+        "hash" => return BuiltinDocEntry(name, "func hash(x: Equatable) -> int", "Returns a deterministic 64-bit structural hash (O(1) on frozen collections).", "concepts/builtins.md", "`hash(x)`")
+        "abs" => return BuiltinDocEntry(name, "func abs<T: Numeric>(x: T) -> T", "Returns the absolute value of `x`.", "concepts/builtins.md", "`abs(x)`")
+        "sqrt" => return BuiltinDocEntry(name, "func sqrt(x: float) -> float", "Returns the square root of `x`.", "concepts/builtins.md", "`sqrt(x)`")
+        "min" => return BuiltinDocEntry(name, "func min<T: Comparable>(a: T, b: T) -> T", "Returns the smaller of `a` and `b`.", "concepts/builtins.md", "`min(a, b)`")
+        "max" => return BuiltinDocEntry(name, "func max<T: Comparable>(a: T, b: T) -> T", "Returns the larger of `a` and `b`.", "concepts/builtins.md", "`min(a, b)`")
+        "clamp" => return BuiltinDocEntry(name, "func clamp<T: Comparable>(x: T, lo: T, hi: T) -> T", "Clamps `x` into `[lo, hi]`.", "concepts/builtins.md", "`clamp(x, lo, hi)`")
+        "floor", "ceil", "round", "trunc" => return BuiltinDocEntry(name, "func " + name + "(x: float) -> float", "Floating-point rounding and truncation built-in.", "concepts/builtins.md", "`floor(x)`")
+        "pow" => return BuiltinDocEntry(name, "func pow(base: float, exp: float) -> float", "Raises `base` to the power `exp`.", "concepts/builtins.md", "`pow(base, exp)`")
+        "clockMs", "clock_ms" => return BuiltinDocEntry(name, "func clockMs() -> int", "Returns monotonic wall-clock timestamp in milliseconds.", "REFERENCE.md", "`time`")
+        "freeze" => return BuiltinDocEntry(name, "func freeze<T>(x: T) -> Frozen<T>", "Locks a variable or collection as immutable and caches its structural hash.", "concepts/memory_model.md", "Frozen")
+        "isFrozen", "is_frozen" => return BuiltinDocEntry(name, "func isFrozen(x: unknown) -> bool", "Returns true if `x` is frozen/immutable.", "concepts/memory_model.md", "Frozen")
+        "readN", "read_n" => return BuiltinDocEntry(name, "method (s: str | list<T>).readN(offset: int, n: int) -> StrSpan | Span<T>", "Creates a zero-copy borrow view over `[offset, offset + n)` checked statically by the borrow checker.", "concepts/memory_model.md", "readN")
+        "Weak", "weak" => return BuiltinDocEntry(name, "type Weak<T> / func weak(obj: T) -> Weak<T>", "Non-owning generational weak handle (`.lock() -> T?`) that prevents reference cycles.", "concepts/memory_model.md", "Weak")
+        "Frozen" => return BuiltinDocEntry(name, "type Frozen<T>", "Compile-time and runtime immutable wrapper around `T`.", "concepts/memory_model.md", "Frozen")
+        "Span", "StrSpan" => return BuiltinDocEntry(name, "type " + name, "Zero-copy non-owning slice view created by `.readN(offset, n)`.", "concepts/memory_model.md", "readN")
+        "StrBuf" => return BuiltinDocEntry(name, "class StrBuf", "Mutable UTF-8 string builder (`.append(s)`, `.appendByte(b)`, `.str()`).", "REFERENCE.md", "StrBuf")
+        "Map" => return BuiltinDocEntry(name, "class Map<K, V>", "Hash map container (`m[k]`, `.has(k)`, `.get(k)`, `.set(k, v)`, `.delete(k)`, `.keys()`).", "concepts/builtins.md", "## 7. Map")
+        "Set" => return BuiltinDocEntry(name, "class Set<T>", "Hash set container storing unique elements of type `T`.", "concepts/type_system.md", "Set")
+        "list" => return BuiltinDocEntry(name, "class list<T>", "Growable contiguous sequence (`.push()`, `.pop()`, `.map()`, `.filter()`, `.reduce()`, `.join()`, `.slice()`).", "concepts/builtins.md", "## 6. List")
+        "array" => return BuiltinDocEntry(name, "type array[T|N]", "Fixed-length compile-time constrained array of `N` elements of type `T`.", "concepts/type_system.md", "array[T|N]")
+        "Pipe" => return BuiltinDocEntry(name, "class Pipe<T>(capacity?: int)", "Bounded concurrent message channel (`.send(v)`, `.recv()`, `.close()`, `.isClosed()`).", "concepts/concurrency.md", "Pipe")
+        "FlowGroup" => return BuiltinDocEntry(name, "class FlowGroup()", "Structured concurrency group orchestrating multiple `upflow<T>` tasks (`.add(f)`, `.waitAll()`, `.waitAny()`, `.cancel()`).", "concepts/concurrency.md", "FlowGroup")
+        "upflow" => return BuiltinDocEntry(name, "type upflow<T>", "Handle to a lightweight concurrent execution flow spawned with `up fn(...)` and settled with `down f`.", "concepts/concurrency.md", "upflow")
+        "up" => return BuiltinDocEntry(name, "keyword up <call> -> upflow<T>", "Spawns a lightweight concurrent flow on the native M:N work-stealing pool (or cooperative/worker runtime on web).", "concepts/concurrency.md", "up")
+        "down" => return BuiltinDocEntry(name, "keyword down <flow|side> -> T", "Joins an `upflow<T>` (or yields/resumes inside a `side` coroutine) and returns its result.", "concepts/concurrency.md", "down")
+        "side" => return BuiltinDocEntry(name, "keyword side func / side <call> -> side<T>", "Stackful cooperative coroutine yielding values via `down val` and resumed via `down s` or `s.next()`.", "concepts/concurrency.md", "side")
+        "assertEq", "assert_eq", "assertNe", "assertTrue", "assertFalse", "assertNoLeak" => return BuiltinDocEntry(name, "func " + name + "(...) -> nil", "Built-in test assertion helper verifying expected values or 0-byte memory leaks.", "REFERENCE.md", "## Test Assertion")
+        "trim", "trimStart", "trimEnd", "split", "join", "replace", "slice", "startsWith", "endsWith", "contains", "includes", "indexOf", "lastIndexOf", "toUpper", "toLower", "toInt", "toFloat", "toStr", "byteAt" => return BuiltinDocEntry(name, "method ." + name + "(...)", "Core built-in string/collection method shared across `up` and `upx`.", "concepts/builtins.md", "## 5. String")
+        "push", "pop", "map", "filter", "reduce", "forEach", "reverse", "sort" => return BuiltinDocEntry(name, "method list<T>." + name + "(...)", "Core built-in list/array method.", "concepts/builtins.md", "## 6. List")
+        "has", "get", "set", "delete", "keys", "values" => return BuiltinDocEntry(name, "method Map<K, V>." + name + "(...)", "Core built-in Map/object container method.", "concepts/builtins.md", "## 7. Map")
+        "memLive", "memFreed", "isAlive", "take" => return BuiltinDocEntry(name, "func " + name + "(...)", "Scope-based memory model introspection and explicit ownership transfer built-in.", "concepts/memory_model.md", "## ")
+        "file", "os", "io", "math", "json", "regex", "time", "date", "crypto", "net", "tcp", "udp", "http", "process", "path", "errors", "log", "mock", "reflect", "term", "asyncio", "atomic", "signal", "pipe", "cancel", "dynlib", "c" => return BuiltinDocEntry(name, "module " + name, "Standard library module `" + name + "` (`import " + name + "`).", "REFERENCE.md", "`" + name + "`")
+        _ => {
+            if canon != name && canon != "" {
+                return builtinLookupEntry(canon, qualifier)
+            }
+            return BuiltinDocEntry("", "", "", "", "")
+        }
+    }
+}
+
+# Extract optional qualifier before `.` at cursor position (e.g. `file` in `file.readAll`).
+func builtinQualifierAt(text: str, targetLine: int, targetCh: int) -> str {
+    lines = text.split("\n")
+    if targetLine < 0 || targetLine >= len(lines) { return "" }
+    ln = lines[targetLine]
+    n = len(ln)
+    if n == 0 { return "" }
+    pos = targetCh
+    if pos >= n { pos = n - 1 }
+    if pos < 0 { pos = 0 }
+    l = pos
+    while l > 0 {
+        b = ln.byteAt(l - 1)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 { l -= 1 }
+        else { break }
+    }
+    if l >= 2 && ln.byteAt(l - 1) == 46 {
+        r = l - 1
+        q = r
+        while q > 0 {
+            b = ln.byteAt(q - 1)
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 { q -= 1 }
+            else { break }
+        }
+        if r > q { return ln.readN(q, r - q).toStr() }
+    }
+    return ""
+}
+
+# Resolve rich Markdown hover + exact reference doc file & 0-based line for Ctrl+Click!
+func builtinResolveHoverAndDef(word: str, qualifier: str, activeFile: str, langTag: str) -> BuiltinDocLocation {
+    if word == "" { return BuiltinDocLocation(false, "", 0, "") }
+    ent = builtinLookupEntry(word, qualifier)
+    if ent.name == "" { return BuiltinDocLocation(false, "", 0, "") }
+    docRoot = builtinResolveDocRoot(activeFile)
+    docPath = ""
+    docLine = 0
+    if docRoot != "" && ent.docRelPath != "" {
+        cand = docRoot + "/" + ent.docRelPath
+        if file.exists(cand) {
+            docPath = cand
+            docLine = builtinFindDocLine(docPath, ent.docAnchor)
+        }
+    }
+    md = "```" + langTag + "\n" + ent.sig + "\n```\n\n" + ent.summary
+    if docPath != "" {
+        md = md + "\n\n[Open Reference (" + ent.docRelPath + ":" + str(docLine + 1) + ")](file://" + docPath + "#L" + str(docLine + 1) + ")"
+    }
+    return BuiltinDocLocation(true, docPath, docLine, md)
+}
