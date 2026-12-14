@@ -33,7 +33,7 @@ if listener.isValid() {
 ### `TcpListener` and `TcpStream` Methods
 
 - **`TcpListener`**: `isValid() -> bool`, `fd() -> int`, `port() -> int`, `accept() -> TcpStream`, `acceptNb() -> TcpStream`, `setNonBlocking(en: bool) -> bool`, `close() -> int`
-- **`TcpStream`**: `isValid() -> bool`, `fd() -> int`, `read(maxBytes: int) -> str`, `write(data: str) -> int`, `writeAll(data: str) -> int`, `peerHost() -> str`, `peerPort() -> int`, `localPort() -> int`, `setNoDelay(en: bool) -> bool`, `setKeepAlive(en: bool) -> bool`, `setTimeout(readMs: int, writeMs: int) -> bool`, `setNonBlocking(en: bool) -> bool`, `shutdownWrite() -> int`, `peerClosed() -> bool`, `close() -> int`
+- **`TcpStream`**: `isValid() -> bool`, `fd() -> int`, `read(maxBytes: int) -> str`, `write(data: str) -> int`, `writeAll(data: str) -> int`, `sendFile(f: File) -> int`, `peerHost() -> str`, `peerPort() -> int`, `localPort() -> int`, `setNoDelay(en: bool) -> bool`, `setKeepAlive(en: bool) -> bool`, `setTimeout(readMs: int, writeMs: int) -> bool`, `setNonBlocking(en: bool) -> bool`, `shutdownWrite() -> int`, `peerClosed() -> bool`, `close() -> int`
 
 ## First-Class UDP (`import udp`)
 
@@ -52,13 +52,14 @@ srv.sendTo(srv.lastPeerHost(), srv.lastPeerPort(), "pong")
 ### `udp` Module and `UdpSocket` Methods
 
 - **Constructors**: `udp.bind(host: str, port: int) -> UdpSocket`, `udp.new() -> UdpSocket`
-- **Methods**: `isValid() -> bool`, `fd() -> int`, `port() -> int`, `sendTo(host: str, port: int, data: str) -> int`, `recv(maxBytes: int) -> str`, `lastPeerHost() -> str`, `lastPeerPort() -> int`, `setBroadcast(en: bool) -> bool`, `setTimeout(readMs: int, writeMs: int) -> bool`, `setNonBlocking(en: bool) -> bool`, `close() -> int`
+- **Methods**: `isValid() -> bool`, `fd() -> int`, `port() -> int`, `sendTo(host: str, port: int, data: str) -> int`, `recv(maxBytes: int) -> str` (alias: `recvFrom`), `lastPeerHost() -> str`, `lastPeerPort() -> int`, `setBroadcast(en: bool) -> bool`, `setTimeout(readMs: int, writeMs: int) -> bool`, `setNonBlocking(en: bool) -> bool`, `close() -> int`
 
 ## Low-Level Descriptor Networking (`import net`)
 
 When multiplexing hundreds of sockets on an `asyncio` event loop, use raw descriptor operations from `import net`:
 
-- **TCP descriptors**: `net.listenReuse(host, port, backlog)`, `net.listenBlocking(host, port, backlog)`, `net.accept(fd)`, `net.acceptNb(fd)`, `net.connect(host, port)`, `net.connectTimeout(host, port, timeoutMs)`, `net.readFd(fd, max)`, `net.writeFd(fd, data)`, `net.writeAllFd(fd, data)`, `net.writev2Fd(fd, head, body)`, `net.sendFileFd(sfd, ffd, off, cnt)`, `net.peerHost(fd)`, `net.peerPort(fd)`, `net.port(fd)`, `net.peerClosed(fd)`, `net.shutdownWrite(fd)`, `net.closeFd(fd)`, `net.lastStatus()`
+- **TCP descriptors**: `net.listenReuse(host, port, backlog)`, `net.listenBlocking(host, port, backlog)`, `net.accept(fd)`, `net.acceptNb(fd)`, `net.connect(host, port)`, `net.connectTimeout(host, port, timeoutMs)`, `net.readFd(fd, max)`, `net.writeFd(fd, data)`, `net.writeAllFd(fd, data)`, `net.writeSliceFd(fd, data, off, cnt)`, `net.writev2Fd(fd, head, body)`, `net.sendFileFd(sfd, ffd, off, cnt)`, `net.sendFileRespFd(sfd, hdr, ffd, off, cnt)`, `net.openReadFd(path)`, `net.fileSizeFd(ffd)`, `net.peerHost(fd)`, `net.peerPort(fd)`, `net.port(fd)`, `net.peerClosed(fd)`, `net.shutdownWrite(fd)`, `net.closeFd(fd)`, `net.lastStatus()`, `net.setNonBlocking(fd, en)`, `net.setNoDelay(fd, en)`, `net.setKeepAlive(fd, en)`, `net.setTimeout(fd, readMs, writeMs)`, `net.setQuickAck(fd)`
+- **WebSocket frame helpers**: `net.wsUnmask(raw, dataOff, payLen, maskOff)`, `net.writeWsFrameFd(fd, opcode, fin, payload)`
 - **UDP descriptors**: `net.udpNew()`, `net.udpBind(host, port)`, `net.udpSendTo(fd, host, port, data)`, `net.udpRecvFrom(fd, max)`, `net.udpLastPeerHost()`, `net.udpLastPeerPort()`, `net.udpSetBroadcast(fd, en)`
 - **Local interface discovery**: `net.localIpv4() -> str` determines the active outbound LAN IPv4 address using the OS routing table without sending network packets.
 
@@ -67,11 +68,12 @@ When multiplexing hundreds of sockets on an `asyncio` event loop, use raw descri
 For end-to-end encrypted protocols and arbitrary binary payloads (including embedded `0x00` bytes):
 
 - **`crypto.randomHex(nBytes: int) -> str`**: Cryptographically random bytes encoded as lowercase hex.
-- **`crypto.constEq(a: str, b: str) -> bool`**: Constant-time string comparison.
-- **`crypto.chacha20Hex(key, nonce, ctr, dataHex) -> str`**: Binary-safe ChaCha20 XOR on hex-encoded payloads.
+- **`crypto.constEq(a: str, b: str) -> bool`** (alias: `crypto.constTimeEq`): Constant-time string comparison.
+- **`crypto.base64Encode(s)` / `crypto.base64Decode(s)`** (aliases: `b64Enc` / `b64Dec`), **`crypto.hexEncode(s)` / `crypto.hexDecode(s)`** (aliases: `hexEnc` / `hexDec`), **`crypto.sha256(s)`**, **`crypto.hmacSha256(key, msg)`**, **`crypto.sha1B64(s)`**.
+- **`crypto.chacha20Hex(key, nonce, ctr, dataHex) -> str`**: Binary-safe ChaCha20 XOR on hex-encoded payloads (`crypto.chacha20Xor` for string payloads).
 - **`crypto.aeadSeal(key, nonce, aad, ptHex) -> str`**: Encrypt-then-MAC AEAD using domain-separated ChaCha20 encryption and HMAC-SHA256 authentication tag.
 - **`crypto.aeadVerify(key, nonce, aad, sealedHex) -> bool`**: Constant-time authentication tag verification.
 - **`crypto.aeadOpen(key, nonce, aad, sealedHex) -> str`**: Verifies the tag in constant time and decrypts to plaintext hex, returning `""` on any authentication failure.
-- **`file.readHex(path) -> str`**, **`file.writeHex(path, hex) -> int`**, **`file.fileSize(path) -> int`**: Lossless binary file I/O preserving all zero bytes.
+- **`file.readHex(path) -> str`**, **`file.writeHex(path, hex) -> int`**, **`file.size(path) -> int`** (alias: `file.fileSize`): Lossless binary file I/O preserving all zero bytes.
 
 See [tests/tcp_udp_crypto_test.up](../../tests/tcp_udp_crypto_test.up) and [tests/net_async_doc_test.up](../../tests/net_async_doc_test.up) for executable verification suites.

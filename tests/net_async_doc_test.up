@@ -11,6 +11,8 @@ import file
 import crypto
 import time
 import process
+import reflect
+import json
 
 ## Doubles an integer value via a type receiver extension.
 ## @returns Twice the receiver integer.
@@ -58,6 +60,46 @@ func flowProducer(atomH: int, pipeH: int) -> int {
     }
     pipe.close(pipeH)
     return 5
+}
+
+## Annotated user DTO for testing @ annotations on classes and fields.
+@ApiSchema(title = "SampleUser", version = 1)
+class AnnotatedUserDto {
+    @SchemaField(type = "string", required = true, example = "u-42")
+    id: str
+    @SchemaField(type = "integer", minimum = 0, offset = -1)
+    age: int
+
+    func init(id: str, age: int) {
+        this.id = id
+        this.age = age
+    }
+}
+
+## Annotated controller class for testing MVC-style @ annotations.
+@Controller("/api/v1/users")
+@ApiTag("users", description = "User routes")
+class AnnotatedUserController {
+    ## Fetches a user record by path parameter.
+    @Get("/:id")
+    @ApiParam(name = "id", in = "path", type = "string", required = true)
+    @ApiResponse(status = 200, schema = AnnotatedUserDto, description = "User found")
+    func getUser(id: str) -> str {
+        return id
+    }
+}
+
+## Annotated helper function for testing top-level function annotations.
+@Deprecated(since = "0.2.0", fallback = nil)
+func annotatedHelper() -> int {
+    return 7
+}
+
+## Annotated enum for testing enum annotations.
+@EnumMeta("status")
+enum AnnotatedStatus {
+    Ok = 200
+    Missing = 404
 }
 
 test "receiver extension functions" {
@@ -225,4 +267,81 @@ test "async epoll tcp writev2 sendfile and udp" {
     bgPid = process.spawnBg("sleep 30", "/tmp")
     assertTrue(bgPid > 0)
     assertEq(process.killGroup(bgPid), 0)
+}
+
+test "annotations reflect introspection and safe tryReadAll" {
+    cnt = reflect.annotationCount()
+    assertTrue(cnt >= 10)
+    raw = reflect.annotationsJson()
+    arr = json.parse(raw)
+    assertEq(arr.len(), cnt)
+
+    foundCtrl = false
+    foundGet = false
+    foundParam = false
+    foundResp = false
+    foundField = false
+    foundFunc = false
+    foundEnum = false
+    for i in range(arr.len()) {
+        rec = arr.at(i)
+        nm = rec.get("name").asStr()
+        kd = rec.get("kind").asStr()
+        ow = rec.get("owner").asStr()
+        tg = rec.get("target").asStr()
+        if nm == "Controller" && kd == "class" && tg == "AnnotatedUserController" {
+            assertEq(rec.get("args").at(0).asStr(), "/api/v1/users")
+            foundCtrl = true
+        }
+        if nm == "Get" && kd == "method" && ow == "AnnotatedUserController" && tg == "getUser" {
+            assertEq(rec.get("args").at(0).asStr(), "/:id")
+            assertEq(rec.get("meta").asStr(), "str")
+            foundGet = true
+        }
+        if nm == "ApiParam" && kd == "method" && ow == "AnnotatedUserController" && tg == "getUser" {
+            named = rec.get("named")
+            assertEq(named.get("name").asStr(), "id")
+            assertEq(named.get("in").asStr(), "path")
+            assertEq(named.get("type").asStr(), "string")
+            assertTrue(named.get("required").asBool())
+            foundParam = true
+        }
+        if nm == "ApiResponse" && kd == "method" && ow == "AnnotatedUserController" && tg == "getUser" {
+            named = rec.get("named")
+            assertEq(named.get("status").asInt(), 200)
+            assertEq(named.get("schema").asStr(), "AnnotatedUserDto")
+            foundResp = true
+        }
+        if nm == "SchemaField" && kd == "field" && ow == "AnnotatedUserDto" && tg == "age" {
+            named = rec.get("named")
+            assertEq(rec.get("meta").asStr(), "int")
+            assertEq(named.get("minimum").asInt(), 0)
+            assertEq(named.get("offset").asInt(), -1)
+            foundField = true
+        }
+        if nm == "Deprecated" && kd == "func" && tg == "annotatedHelper" {
+            named = rec.get("named")
+            assertEq(named.get("since").asStr(), "0.2.0")
+            foundFunc = true
+        }
+        if nm == "EnumMeta" && kd == "enum" && tg == "AnnotatedStatus" {
+            assertEq(rec.get("args").at(0).asStr(), "status")
+            foundEnum = true
+        }
+    }
+    assertTrue(foundCtrl)
+    assertTrue(foundGet)
+    assertTrue(foundParam)
+    assertTrue(foundResp)
+    assertTrue(foundField)
+    assertTrue(foundFunc)
+    assertTrue(foundEnum)
+
+    # Verify file.tryReadAll returns "" on missing paths and contents on existing paths
+    missing = file.tryReadAll("/tmp/definitely_nonexistent_up_path_987654321")
+    assertEq(missing, "")
+    okPath = "/tmp/up_try_read_all_ok.txt"
+    file.writeAll(okPath, "try_read_ok")
+    assertEq(file.tryReadAll(okPath), "try_read_ok")
+    assertEq(annotatedHelper(), 7)
 }

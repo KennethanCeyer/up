@@ -35,6 +35,33 @@ func cgIrEscape(s: str) -> str {
     return sb.str()
 }
 
+func cgJsonEscape(s: str) -> str {
+    sb = StrBuf()
+    n = len(s)
+    sp = s.readN(0, n)
+    i = 0
+    while i < n {
+        c = sp.byteAt(i)
+        if c == 34 {
+            sb.append("\\\"")
+        } else if c == 92 {
+            sb.append("\\\\")
+        } else if c == 10 {
+            sb.append("\\n")
+        } else if c == 13 {
+            sb.append("\\r")
+        } else if c == 9 {
+            sb.append("\\t")
+        } else if c >= 32 && c < 127 {
+            sb.appendByte(byte(c))
+        } else {
+            sb.append(" ")
+        }
+        i += 1
+    }
+    return sb.str()
+}
+
 func cgUnitTag(filePath: str) -> str {
     n = len(filePath)
     st = n - 1
@@ -385,6 +412,80 @@ class Codegen {
         n = len(s) + 1
         this.globs.append(sym + " = private unnamed_addr constant [" + str(n) + " x i8] c\"" + esc + "\\00\", align 1\n")
         return sym
+    }
+
+    func emitJsonTypedVal(sb: StrBuf, enc: str) -> nil {
+        if len(enc) < 2 {
+            sb.append("null")
+            return
+        }
+        tag = enc.byteAt(0)
+        raw = enc.readN(2, len(enc) - 2).toStr()
+        if tag == 115 {
+            sb.append("\"")
+            sb.append(cgJsonEscape(raw))
+            sb.append("\"")
+        } else if tag == 105 || tag == 102 || tag == 98 {
+            sb.append(raw)
+        } else {
+            sb.append("null")
+        }
+    }
+
+    func buildReflectAnnotationsJson() -> str {
+        sb = StrBuf()
+        sb.append("[")
+        for i in range(len(this.p.annotations)) {
+            if i > 0 { sb.append(",") }
+            nd = this.p.nodes[this.p.annotations[i]]
+            parts = nd.s2.split("|")
+            aKind = ""
+            aOwner = ""
+            aTarget = ""
+            aMeta = ""
+            if len(parts) > 0 { aKind = parts[0] }
+            if len(parts) > 1 { aOwner = parts[1] }
+            if len(parts) > 2 { aTarget = parts[2] }
+            if len(parts) > 3 { aMeta = parts[3] }
+            sb.append("{\"name\":\"")
+            sb.append(cgJsonEscape(nd.s1))
+            sb.append("\",\"kind\":\"")
+            sb.append(cgJsonEscape(aKind))
+            sb.append("\",\"owner\":\"")
+            sb.append(cgJsonEscape(aOwner))
+            sb.append("\",\"target\":\"")
+            sb.append(cgJsonEscape(aTarget))
+            sb.append("\",\"meta\":\"")
+            sb.append(cgJsonEscape(aMeta))
+            sb.append("\",\"file\":\"")
+            sb.append(cgJsonEscape(nd.file))
+            sb.append("\",\"line\":")
+            sb.append(str(nd.line))
+            sb.append(",\"args\":[")
+            posCnt = 0
+            for ai in range(len(nd.slist)) {
+                if nd.slist[ai] == "" {
+                    if posCnt > 0 { sb.append(",") }
+                    this.emitJsonTypedVal(sb, nd.tlist[ai])
+                    posCnt += 1
+                }
+            }
+            sb.append("],\"named\":{")
+            namedCnt = 0
+            for ai in range(len(nd.slist)) {
+                if nd.slist[ai] != "" {
+                    if namedCnt > 0 { sb.append(",") }
+                    sb.append("\"")
+                    sb.append(cgJsonEscape(nd.slist[ai]))
+                    sb.append("\":")
+                    this.emitJsonTypedVal(sb, nd.tlist[ai])
+                    namedCnt += 1
+                }
+            }
+            sb.append("}}")
+        }
+        sb.append("]")
+        return sb.str()
     }
 
     func stripOpt(t: str) -> str {
@@ -5153,10 +5254,25 @@ entry:
         if rn.kind == NodeKind.Ident && !this.isVarActive(rn.s1) {
             mod = rn.s1
             if mod == "file" {
+                if m == "open" {
+                    p = this.emitExpr(n.kids[0])
+                    md = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_file_open(ptr " + p + ", ptr " + md + ")")
+                    this.lastType = "File"
+                    return r
+                }
                 if m == "read_all" {
                     p = this.emitExpr(n.kids[0])
                     r = this.nextTmp()
                     this.emit(r + " = call ptr @up_file_read_all(ptr " + p + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "try_read_all" {
+                    p = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_file_try_read_all(ptr " + p + ")")
                     this.lastType = "str"
                     return r
                 }
@@ -5396,9 +5512,36 @@ entry:
                     this.lastType = "int"
                     return r
                 }
+                if m == "since_ms" {
+                    s0 = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_time_since_ms(i64 " + s0 + ")")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "since_ns" {
+                    s0 = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_time_since_ns(i64 " + s0 + ")")
+                    this.lastType = "int"
+                    return r
+                }
                 if m == "sleep_ms" {
                     ms = this.emitExpr(n.kids[0])
                     this.emit("call void @up_time_sleep_ms(i64 " + ms + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "sleep_us" {
+                    us = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_time_sleep_us(i64 " + us + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "sleep_sec" {
+                    sc = this.emitExpr(n.kids[0])
+                    scF = this.coerceFloat(sc, this.lastType)
+                    this.emit("call void @up_time_sleep_sec(double " + scF + ")")
                     this.lastType = "nil"
                     return "0"
                 }
@@ -5493,12 +5636,29 @@ entry:
                     this.lastType = "str"
                     return r
                 }
+                if m == "random_bytes" {
+                    cnt = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_crypto_random_bytes(i64 " + cnt + ")")
+                    this.lastType = "bytes"
+                    return r
+                }
                 if m == "const_eq" {
                     a = this.emitExpr(n.kids[0])
                     b = this.emitExpr(n.kids[1])
                     r = this.nextTmp()
                     this.emit(r + " = call i1 @up_crypto_const_eq(ptr " + a + ", ptr " + b + ")")
                     this.lastType = "bool"
+                    return r
+                }
+                if m == "chacha20_xor" {
+                    k = this.emitExpr(n.kids[0])
+                    nc = this.emitExpr(n.kids[1])
+                    ctr = this.emitExpr(n.kids[2])
+                    dt = this.emitExpr(n.kids[3])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_crypto_chacha20_xor(ptr " + k + ", ptr " + nc + ", i64 " + ctr + ", ptr " + dt + ")")
+                    this.lastType = "str"
                     return r
                 }
                 if m == "chacha20_hex" {
@@ -6338,6 +6498,44 @@ entry:
                     return "0"
                 }
             }
+            if mod == "log" {
+                if m == "set_level" {
+                    lv = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_log_set_level(i64 " + lv + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "level" {
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_log_get_level()")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "debug" {
+                    msg = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_log_debug(ptr " + msg + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "info" {
+                    msg = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_log_info(ptr " + msg + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "warn" {
+                    msg = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_log_warn(ptr " + msg + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+                if m == "error" {
+                    msg = this.emitExpr(n.kids[0])
+                    this.emit("call void @up_log_error(ptr " + msg + ")")
+                    this.lastType = "nil"
+                    return "0"
+                }
+            }
             if mod == "signal" {
                 if m == "sig_int" {
                     r = this.nextTmp()
@@ -6351,7 +6549,25 @@ entry:
                     this.lastType = "int"
                     return r
                 }
-                if m == "watch" {
+                if m == "sig_usr1" {
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_sig_usr1()")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "sig_usr2" {
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_sig_usr2()")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "sig_hup" {
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_sig_hup()")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "watch" || m == "listen" {
                     sg = this.emitExpr(n.kids[0])
                     r = this.nextTmp()
                     this.emit(r + " = call i1 @up_sig_watch(i64 " + sg + ")")
@@ -6370,6 +6586,33 @@ entry:
                     this.emit("call void @up_sig_clear(i64 " + sg + ")")
                     this.lastType = "nil"
                     return "0"
+                }
+                if m == "raise" {
+                    sg = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i1 @up_sig_raise(i64 " + sg + ")")
+                    this.lastType = "bool"
+                    return r
+                }
+                if m == "wait" {
+                    sg = this.emitExpr(n.kids[0])
+                    tm = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i1 @up_sig_wait(i64 " + sg + ", i64 " + tm + ")")
+                    this.lastType = "bool"
+                    return r
+                }
+            }
+            if mod == "reflect" {
+                if m == "annotations_json" {
+                    js = this.buildReflectAnnotationsJson()
+                    sym = this.internStr(js)
+                    this.lastType = "str"
+                    return sym
+                }
+                if m == "annotation_count" {
+                    this.lastType = "int"
+                    return str(len(this.p.annotations))
                 }
             }
             if mod == "term" {
@@ -7058,6 +7301,80 @@ entry:
                 return r
             }
         }
+        # File handle methods
+        if !this.tc.clsIds.has(this.stripOpt(rt)) && this.stripOpt(rt) == "File" {
+            if m == "read" {
+                mx = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_file_read(i64 " + recv + ", i64 " + mx + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "write" {
+                d = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_write(i64 " + recv + ", ptr " + d + ")")
+                this.lastType = "File"
+                return r
+            }
+            if m == "seek" {
+                off = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_seek(i64 " + recv + ", i64 " + off + ")")
+                this.lastType = "File"
+                return r
+            }
+            if m == "seek_cur" {
+                dl = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_seek_cur(i64 " + recv + ", i64 " + dl + ")")
+                this.lastType = "File"
+                return r
+            }
+            if m == "seek_end" {
+                dl = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_seek_end(i64 " + recv + ", i64 " + dl + ")")
+                this.lastType = "File"
+                return r
+            }
+            if m == "tell" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_tell(i64 " + recv + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "flush" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_flush(i64 " + recv + ")")
+                this.lastType = "File"
+                return r
+            }
+            if m == "size" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_size(i64 " + recv + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "fd" {
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_fd(i64 " + recv + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "copy_to" {
+                dst = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_file_copy_to(i64 " + recv + ", i64 " + dst + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "close" {
+                this.emit("call void @up_fd_deinit(i64 " + recv + ")")
+                this.lastType = "nil"
+                return "0"
+            }
+        }
         # HttpServer / HttpRequest / HttpResponse methods
         if !this.tc.clsIds.has(this.stripOpt(rt)) && this.stripOpt(rt) == "HttpServer" {
             if m == "port" {
@@ -7071,6 +7388,11 @@ entry:
                 this.emit(r + " = call i64 @up_http_accept(i64 " + recv + ")")
                 this.lastType = "HttpRequest"
                 return r
+            }
+            if m == "close" {
+                this.emit("call void @up_fd_deinit(i64 " + recv + ")")
+                this.lastType = "nil"
+                return "0"
             }
         }
         if !this.tc.clsIds.has(this.stripOpt(rt)) && this.stripOpt(rt) == "HttpRequest" {
@@ -7096,7 +7418,7 @@ entry:
                 c = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_http_req_status(i64 " + recv + ", i64 " + c + ")")
-                this.lastType = "int"
+                this.lastType = "HttpRequest"
                 return r
             }
             if m == "header" && len(n.kids) == 2 {
@@ -7104,13 +7426,20 @@ entry:
                 v = this.emitExpr(n.kids[1])
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_http_req_header(i64 " + recv + ", ptr " + k + ", ptr " + v + ")")
-                this.lastType = "int"
+                this.lastType = "HttpRequest"
                 return r
             }
             if m == "send" && len(n.kids) == 1 {
                 bd = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_http_req_send(i64 " + recv + ", ptr " + bd + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "send_file" && len(n.kids) == 1 {
+                fh = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_http_req_send_file(i64 " + recv + ", i64 " + fh + ")")
                 this.lastType = "int"
                 return r
             }
@@ -7209,6 +7538,13 @@ entry:
                 this.lastType = "int"
                 return r
             }
+            if m == "send_file" {
+                fh = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_tcp_send_file(i64 " + recv + ", i64 " + fh + ")")
+                this.lastType = "int"
+                return r
+            }
             if m == "peer_host" {
                 r = this.nextTmp()
                 this.emit(r + " = call ptr @up_tcp_stream_peer_host(i64 " + recv + ")")
@@ -7303,7 +7639,7 @@ entry:
                 this.lastType = "int"
                 return r
             }
-            if m == "recv" {
+            if m == "recv" || m == "recv_from" {
                 mx = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
                 this.emit(r + " = call ptr @up_udp_sock_recv(i64 " + recv + ", i64 " + mx + ")")

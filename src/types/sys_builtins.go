@@ -324,6 +324,18 @@ func init() {
 				"unlock":     {Owner: "RwLock", Name: "unlock", Params: nil, ReturnType: tRwLock, LLVMFunc: "up_rwlock_unlock"},
 			},
 		},
+		"UdpSocket": {
+			Name:      "UdpSocket",
+			StaticMap: map[string]*BuiltinSysMethod{},
+			MethodMap: map[string]*BuiltinSysMethod{
+				"fd":        {Owner: "UdpSocket", Name: "fd", Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sock_fd"},
+				"port":      {Owner: "UdpSocket", Name: "port", Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sock_port"},
+				"send_to":   {Owner: "UdpSocket", Name: "send_to", Params: []*Type{TypeString, TypeInt, TypeString}, ReturnType: TypeInt, LLVMFunc: "up_sock_send_to"},
+				"recv":      {Owner: "UdpSocket", Name: "recv", Params: []*Type{TypeInt}, ReturnType: TypeString, LLVMFunc: "up_sock_recv_from"},
+				"recv_from": {Owner: "UdpSocket", Name: "recv_from", Params: []*Type{TypeInt}, ReturnType: TypeString, LLVMFunc: "up_sock_recv_from"},
+				"close":     {Owner: "UdpSocket", Name: "close", Params: nil, ReturnType: TypeNil, LLVMFunc: "up_sock_deinit"},
+			},
+		},
 		"Socket": {
 			Name:      "Socket",
 			StaticMap: map[string]*BuiltinSysMethod{},
@@ -331,6 +343,7 @@ func init() {
 				"fd":        {Owner: "Socket", Name: "fd", Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sock_fd"},
 				"port":      {Owner: "Socket", Name: "port", Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sock_port"},
 				"send_to":   {Owner: "Socket", Name: "send_to", Params: []*Type{TypeString, TypeInt, TypeString}, ReturnType: TypeInt, LLVMFunc: "up_sock_send_to"},
+				"recv":      {Owner: "Socket", Name: "recv", Params: []*Type{TypeInt}, ReturnType: TypeString, LLVMFunc: "up_sock_recv_from"},
 				"recv_from": {Owner: "Socket", Name: "recv_from", Params: []*Type{TypeInt}, ReturnType: TypeString, LLVMFunc: "up_sock_recv_from"},
 				"close":     {Owner: "Socket", Name: "close", Params: nil, ReturnType: TypeNil, LLVMFunc: "up_sock_deinit"},
 			},

@@ -424,8 +424,8 @@ func TestExamplesAndBenchmarksGame(t *testing.T) {
 		// modules
 		{"examples/modules/imports.up", []string{"mod: 12 17 18 19 25 30 21 pkg/mod.up\n"}},
 		// net
-		{"examples/net/socket_udp.up", []string{"udp: 8 1\n"}},
-		{"examples/net/net_tcp.up", []string{"tcp: 16 tcp-zero-copy-ok\n"}},
+		{"examples/net/udp.up", []string{"udp: 8 1\n"}},
+		{"examples/net/tcp.up", []string{"tcp: 16 tcp-zero-copy-ok\n"}},
 		{"examples/net/http.up", []string{"get: 200 hello:/health\n", "post: 201 echo:id=9 handled: 2\n"}},
 		// stdlib
 		{"examples/stdlib/math.up", []string{"trig: 1.00 1.00\n", "logs: 6.0 3.0\n", "round: 3.0 4.0 10.0\n"}},

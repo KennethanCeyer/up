@@ -12,6 +12,7 @@ class Parser {
     enums: list<int>
     classes: list<int>
     funcs: list<int>
+    annotations: list<int>
     tests: list<int>
     testNames: list<str>
     errs: list<str>
@@ -29,6 +30,7 @@ class Parser {
         this.enums = list<int>()
         this.classes = list<int>()
         this.funcs = list<int>()
+        this.annotations = list<int>()
         this.tests = list<int>()
         this.testNames = list<str>()
         this.errs = list<str>()
@@ -246,12 +248,154 @@ class Parser {
         return this.addNode(NodeKind.ImportDecl, modP, alias, 0, -1, -1, -1, t0.line, t0.file)
     }
 
+    func parseAnnotationVal() -> str {
+        t = this.cur()
+        if t.kind == TokKind.Str {
+            this.adv()
+            return "s:" + t.val
+        }
+        if t.kind == TokKind.Int {
+            this.adv()
+            return "i:" + t.val
+        }
+        if t.kind == TokKind.Float {
+            this.adv()
+            return "f:" + t.val
+        }
+        if t.kind == TokKind.Minus {
+            this.adv()
+            nt = this.cur()
+            if nt.kind == TokKind.Int {
+                this.adv()
+                return "i:-" + nt.val
+            }
+            if nt.kind == TokKind.Float {
+                this.adv()
+                return "f:-" + nt.val
+            }
+            this.addErr("E_PARSE", "expected number after '-' in annotation argument", "", nt)
+            return "i:0"
+        }
+        if t.kind == TokKind.KwTrue {
+            this.adv()
+            return "b:true"
+        }
+        if t.kind == TokKind.KwFalse {
+            this.adv()
+            return "b:false"
+        }
+        if t.kind == TokKind.KwNil {
+            this.adv()
+            return "n:"
+        }
+        if t.kind == TokKind.Ident || t.kind >= TokKind.KwFunc {
+            v = this.adv().val
+            while this.cur().kind == TokKind.Dot && (this.peek(1).kind == TokKind.Ident || this.peek(1).kind >= TokKind.KwFunc) {
+                this.adv()
+                v = v + "." + this.adv().val
+            }
+            return "s:" + v
+        }
+        this.addErr("E_PARSE", "unexpected token '" + t.val + "' in annotation argument", "annotation arguments must be string, int, float, bool, nil, or identifier literals", t)
+        this.adv()
+        return "n:"
+    }
+
+    func parseAnnotations() -> list<int> {
+        res = list<int>()
+        while this.cur().kind == TokKind.At {
+            t0 = this.adv()
+            nameTok = this.cur()
+            if nameTok.kind != TokKind.Ident && nameTok.kind < TokKind.KwFunc {
+                this.addErr("E_PARSE", "expected annotation name after '@'", "write e.g. @Controller(\"/api\")", nameTok)
+                break
+            }
+            annName = this.adv().val
+            while this.cur().kind == TokKind.Dot && (this.peek(1).kind == TokKind.Ident || this.peek(1).kind >= TokKind.KwFunc) {
+                this.adv()
+                annName = annName + "." + this.adv().val
+            }
+            aid = this.addNode(NodeKind.AnnotationDecl, annName, "", 0, -1, -1, -1, t0.line, t0.file)
+            this.setSpan(aid, t0)
+            if this.cur().kind == TokKind.LParen {
+                this.adv()
+                while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+                    this.skipSemi()
+                    if this.cur().kind == TokKind.RParen || this.cur().kind == TokKind.EOF { break }
+                    if (this.cur().kind == TokKind.Ident || this.cur().kind >= TokKind.KwFunc) && this.peek(1).kind == TokKind.Assign {
+                        argKey = this.adv().val
+                        this.adv()
+                        argVal = this.parseAnnotationVal()
+                        this.pushS(aid, argKey)
+                        this.pushT(aid, argVal)
+                    } else {
+                        argVal = this.parseAnnotationVal()
+                        this.pushS(aid, "")
+                        this.pushT(aid, argVal)
+                    }
+                    if this.cur().kind == TokKind.Comma {
+                        this.adv()
+                    } else {
+                        break
+                    }
+                }
+                this.expect(TokKind.RParen)
+            }
+            res.push(aid)
+            this.skipSemi()
+        }
+        return res
+    }
+
+    func attachAnnotations(anns: list<int>, kind: str, owner: str, target: str, meta: str) -> nil {
+        info = kind + "|" + owner + "|" + target + "|" + meta
+        for i in range(len(anns)) {
+            aid = anns[i]
+            this.nodes[aid].s2 = info
+            this.annotations.push(aid)
+        }
+    }
+
     func parseProgram() {
         testIdx = 0
         while this.cur().kind != TokKind.EOF {
             this.skipSemi()
             t = this.cur()
             if t.kind == TokKind.EOF { break }
+            declAnns = this.parseAnnotations()
+            t = this.cur()
+            if len(declAnns) > 0 {
+                if t.kind == TokKind.KwEnum {
+                    eid = this.parseEnum()
+                    this.enums.push(eid)
+                    this.attachAnnotations(declAnns, "enum", "", this.nodes[eid].s1, "")
+                    continue
+                }
+                if t.kind == TokKind.KwClass || t.kind == TokKind.KwInterface || t.kind == TokKind.KwAbstract {
+                    cid = this.parseClass()
+                    this.classes.push(cid)
+                    cn = this.nodes[cid]
+                    this.attachAnnotations(declAnns, "class", "", cn.s1, cn.s2)
+                    continue
+                }
+                if t.kind == TokKind.KwFunc || t.kind == TokKind.KwSide {
+                    isSide = false
+                    if t.kind == TokKind.KwSide {
+                        isSide = true
+                        this.adv()
+                    }
+                    fid = this.parseFunc("")
+                    if isSide {
+                        this.nodes[fid].i1 = 2
+                    }
+                    this.funcs.push(fid)
+                    fn = this.nodes[fid]
+                    this.attachAnnotations(declAnns, "func", "", fn.s1, fn.s2)
+                    continue
+                }
+                this.addErr("E_PARSE", "annotation must precede a class, enum, or function declaration", "place @Annotation directly above a class, enum, or func", t)
+                continue
+            }
             if t.kind == TokKind.KwImport {
                 iid = this.parseImport()
                 this.imports.push(iid)
@@ -385,10 +529,34 @@ class Parser {
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
             if this.cur().kind == TokKind.RBrace { break }
+            memberAnns = this.parseAnnotations()
+            if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF {
+                if len(memberAnns) > 0 {
+                    this.addErr("E_PARSE", "dangling annotation inside class body", "place @Annotation directly above a method or field", this.cur())
+                }
+                break
+            }
             if this.cur().kind == TokKind.KwVirtual { this.adv() }
-            if this.cur().kind == TokKind.KwFunc {
+            if this.cur().kind == TokKind.KwFunc || this.cur().kind == TokKind.KwSide {
+                isSideM = false
+                if this.cur().kind == TokKind.KwSide {
+                    isSideM = true
+                    this.adv()
+                }
                 mid = this.parseFunc(cname)
+                if isSideM {
+                    this.nodes[mid].i1 = 2
+                }
                 this.pushKid(cid, mid)
+                if len(memberAnns) > 0 {
+                    mn = this.nodes[mid]
+                    mShort = mn.s1
+                    mPos = mShort.lastIndexOf("__")
+                    if mPos >= 0 {
+                        mShort = mShort.readN(mPos + 2, len(mShort) - (mPos + 2)).toStr()
+                    }
+                    this.attachAnnotations(memberAnns, "method", cname, mShort, mn.s2)
+                }
             } else {
                 fname = this.expect(TokKind.Ident).val
                 this.expect(TokKind.Colon)
@@ -399,6 +567,9 @@ class Parser {
                 }
                 this.pushS(cid, fname)
                 this.pushT(cid, ftype)
+                if len(memberAnns) > 0 {
+                    this.attachAnnotations(memberAnns, "field", cname, fname, ftype)
+                }
             }
         }
         this.expect(TokKind.RBrace)

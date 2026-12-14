@@ -398,6 +398,24 @@ err:
   call void @up_fail(ptr @.sys_err_open, i32 0, i32 0)
   unreachable
 ok:
+  %res = call ptr @up_file_read_all_fd(i32 %fd)
+  ret ptr %res
+}
+
+define internal ptr @up_file_try_read_all(ptr %path) {
+entry:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 0, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_empty, label %ok
+ret_empty:
+  ret ptr @.rt_str_empty
+ok:
+  %res = call ptr @up_file_read_all_fd(i32 %fd)
+  ret ptr %res
+}
+
+define internal ptr @up_file_read_all_fd(i32 %fd) {
+entry:
   %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
   %r0 = call i64 @lseek(i32 %fd, i64 0, i32 0)
   %has_sz = icmp sgt i64 %sz, 0

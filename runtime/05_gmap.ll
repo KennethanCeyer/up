@@ -335,7 +335,8 @@ chk_old_h:
   br i1 %v_is_h, label %free_old_h, label %store_upd
 free_old_h:
   %old_h = load i64, ptr %vp
-  call void @up_overwrite(i64 %old_h, i64 %vbits, i32 0)
+  %mow_u = call i32 @up_handle_owner_scope(i64 %h)
+  call void @up_overwrite(i64 %old_h, i64 %vbits, i32 %mow_u)
   br label %store_upd
 store_upd:
   store i64 %vbits, ptr %vp
@@ -751,7 +752,8 @@ chk_vh:
   br i1 %v_is_h, label %fv_h, label %latch
 fv_h:
   %vh = load i64, ptr %vp
-  call void @up_overwrite(i64 %vh, i64 0, i32 0)
+  %mow_c = call i32 @up_handle_owner_scope(i64 %h)
+  call void @up_overwrite(i64 %vh, i64 0, i32 %mow_c)
   br label %latch
 latch:
   %i_n = add i64 %i, 1

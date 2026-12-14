@@ -14,7 +14,7 @@ func initStdlibModules() {
 	tTcpStream := ClassOf("TcpStream")
 	tHttpServer := ClassOf("HttpServer")
 	tHttpResponse := ClassOf("HttpResponse")
-	tSocket := ClassOf("Socket")
+	tUdpSocket := ClassOf("UdpSocket")
 	tError := ClassOf("Error")
 	tDate := ClassOf("Date")
 	tDynLib := ClassOf("DynLib")
@@ -289,20 +289,36 @@ func initStdlibModules() {
 				"of":        {Owner: "date", Name: "of", IsStatic: true, Params: []*Type{TypeInt, TypeInt, TypeInt, TypeInt, TypeInt, TypeInt}, ReturnType: tDate, LLVMFunc: "up_date_of"},
 			},
 		},
+		"tcp": {
+			Name: "tcp",
+			Functions: map[string]*BuiltinSysMethod{
+				"listen":  {Owner: "tcp", Name: "listen", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tTcpListener, LLVMFunc: "up_tcp_bind"},
+				"bind":    {Owner: "tcp", Name: "bind", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tTcpListener, LLVMFunc: "up_tcp_bind"},
+				"dial":    {Owner: "tcp", Name: "dial", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tTcpStream, LLVMFunc: "up_tcp_connect"},
+				"connect": {Owner: "tcp", Name: "connect", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tTcpStream, LLVMFunc: "up_tcp_connect"},
+			},
+		},
+		"udp": {
+			Name: "udp",
+			Functions: map[string]*BuiltinSysMethod{
+				"bind": {Owner: "udp", Name: "bind", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tUdpSocket, LLVMFunc: "up_sock_udp_bind"},
+				"new":  {Owner: "udp", Name: "new", IsStatic: true, Params: nil, ReturnType: tUdpSocket, LLVMFunc: "up_sock_udp_new"},
+			},
+		},
 		"net": {
 			Name: "net",
 			Functions: map[string]*BuiltinSysMethod{
 				"listen":   {Owner: "net", Name: "listen", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tTcpListener, LLVMFunc: "up_tcp_bind"},
 				"dial":     {Owner: "net", Name: "dial", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tTcpStream, LLVMFunc: "up_tcp_connect"},
-				"udp_bind": {Owner: "net", Name: "udp_bind", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tSocket, LLVMFunc: "up_sock_udp_bind"},
-				"udp_new":  {Owner: "net", Name: "udp_new", IsStatic: true, Params: nil, ReturnType: tSocket, LLVMFunc: "up_sock_udp_new"},
+				"udp_bind": {Owner: "net", Name: "udp_bind", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tUdpSocket, LLVMFunc: "up_sock_udp_bind"},
+				"udp_new":  {Owner: "net", Name: "udp_new", IsStatic: true, Params: nil, ReturnType: tUdpSocket, LLVMFunc: "up_sock_udp_new"},
 			},
 		},
 		"socket": {
 			Name: "socket",
 			Functions: map[string]*BuiltinSysMethod{
-				"udp_new":  {Owner: "socket", Name: "udp_new", IsStatic: true, Params: nil, ReturnType: tSocket, LLVMFunc: "up_sock_udp_new"},
-				"udp_bind": {Owner: "socket", Name: "udp_bind", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tSocket, LLVMFunc: "up_sock_udp_bind"},
+				"udp_new":  {Owner: "socket", Name: "udp_new", IsStatic: true, Params: nil, ReturnType: tUdpSocket, LLVMFunc: "up_sock_udp_new"},
+				"udp_bind": {Owner: "socket", Name: "udp_bind", IsStatic: true, Params: []*Type{TypeString, TypeInt}, ReturnType: tUdpSocket, LLVMFunc: "up_sock_udp_bind"},
 			},
 		},
 		"http": {
@@ -406,15 +422,41 @@ func initStdlibModules() {
 				"random_bytes":  {Owner: "crypto", Name: "random_bytes", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: tBytes, LLVMFunc: "up_crypto_random_bytes"},
 				"base64_encode": {Owner: "crypto", Name: "base64_encode", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_b64_enc"},
 				"base64_decode": {Owner: "crypto", Name: "base64_decode", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_b64_dec"},
+				"b64_enc":       {Owner: "crypto", Name: "b64_enc", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_b64_enc"},
+				"b64_dec":       {Owner: "crypto", Name: "b64_dec", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_b64_dec"},
 				"hex_encode":    {Owner: "crypto", Name: "hex_encode", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_hex_enc"},
 				"hex_decode":    {Owner: "crypto", Name: "hex_decode", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_hex_dec"},
+				"hex_enc":       {Owner: "crypto", Name: "hex_enc", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_hex_enc"},
+				"hex_dec":       {Owner: "crypto", Name: "hex_dec", IsStatic: true, Params: []*Type{TypeString}, ReturnType: TypeString, LLVMFunc: "up_crypto_hex_dec"},
 				"const_time_eq": {Owner: "crypto", Name: "const_time_eq", IsStatic: true, Params: []*Type{TypeString, TypeString}, ReturnType: TypeBool, LLVMFunc: "up_crypto_const_eq"},
+				"const_eq":      {Owner: "crypto", Name: "const_eq", IsStatic: true, Params: []*Type{TypeString, TypeString}, ReturnType: TypeBool, LLVMFunc: "up_crypto_const_eq"},
 			},
 		},
 		"scheduler": {
 			Name: "scheduler",
 			Functions: map[string]*BuiltinSysMethod{
 				"new": {Owner: "scheduler", Name: "new", IsStatic: true, Params: nil, ReturnType: tScheduler, LLVMFunc: "up_sched_new"},
+			},
+		},
+		"signal": {
+			Name: "signal",
+			Functions: map[string]*BuiltinSysMethod{
+				"SIGINT":   {Owner: "signal", Name: "SIGINT", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_int"},
+				"SIGTERM":  {Owner: "signal", Name: "SIGTERM", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_term"},
+				"SIGUSR1":  {Owner: "signal", Name: "SIGUSR1", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr1"},
+				"SIGUSR2":  {Owner: "signal", Name: "SIGUSR2", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr2"},
+				"SIGHUP":   {Owner: "signal", Name: "SIGHUP", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_hup"},
+				"sig_int":  {Owner: "signal", Name: "sig_int", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_int"},
+				"sig_term": {Owner: "signal", Name: "sig_term", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_term"},
+				"sig_usr1": {Owner: "signal", Name: "sig_usr1", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr1"},
+				"sig_usr2": {Owner: "signal", Name: "sig_usr2", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr2"},
+				"sig_hup":  {Owner: "signal", Name: "sig_hup", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_hup"},
+				"watch":    {Owner: "signal", Name: "watch", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_watch"},
+				"listen":   {Owner: "signal", Name: "listen", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_watch"},
+				"received": {Owner: "signal", Name: "received", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_received"},
+				"clear":    {Owner: "signal", Name: "clear", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeNil, LLVMFunc: "up_sig_clear"},
+				"raise":    {Owner: "signal", Name: "raise", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_raise"},
+				"wait":     {Owner: "signal", Name: "wait", IsStatic: true, Params: []*Type{TypeInt, TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_wait"},
 			},
 		},
 		"signals": {
@@ -425,6 +467,12 @@ func initStdlibModules() {
 				"SIGUSR1":  {Owner: "signals", Name: "SIGUSR1", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr1"},
 				"SIGUSR2":  {Owner: "signals", Name: "SIGUSR2", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr2"},
 				"SIGHUP":   {Owner: "signals", Name: "SIGHUP", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_hup"},
+				"sig_int":  {Owner: "signals", Name: "sig_int", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_int"},
+				"sig_term": {Owner: "signals", Name: "sig_term", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_term"},
+				"sig_usr1": {Owner: "signals", Name: "sig_usr1", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr1"},
+				"sig_usr2": {Owner: "signals", Name: "sig_usr2", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_usr2"},
+				"sig_hup":  {Owner: "signals", Name: "sig_hup", IsStatic: true, Params: nil, ReturnType: TypeInt, LLVMFunc: "up_sig_hup"},
+				"watch":    {Owner: "signals", Name: "watch", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_watch"},
 				"listen":   {Owner: "signals", Name: "listen", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_watch"},
 				"received": {Owner: "signals", Name: "received", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeBool, LLVMFunc: "up_sig_received"},
 				"clear":    {Owner: "signals", Name: "clear", IsStatic: true, Params: []*Type{TypeInt}, ReturnType: TypeNil, LLVMFunc: "up_sig_clear"},
@@ -453,6 +501,44 @@ func initStdlibModules() {
 			},
 		},
 	}
+	registerCamelAliases := func(m map[string]*BuiltinSysMethod) {
+		add := make(map[string]*BuiltinSysMethod)
+		for k, v := range m {
+			var b []byte
+			upNext := false
+			hasUnderscore := false
+			for i := 0; i < len(k); i++ {
+				ch := k[i]
+				if ch == '_' {
+					hasUnderscore = true
+					upNext = true
+					continue
+				}
+				if upNext && ch >= 'a' && ch <= 'z' {
+					ch -= 32
+				}
+				upNext = false
+				b = append(b, ch)
+			}
+			if hasUnderscore {
+				camel := string(b)
+				if _, exists := m[camel]; !exists {
+					add[camel] = v
+				}
+			}
+		}
+		for k, v := range add {
+			m[k] = v
+		}
+	}
+	for _, mod := range BuiltinStdModules {
+		registerCamelAliases(mod.Functions)
+	}
+	for _, cls := range BuiltinSysClasses {
+		registerCamelAliases(cls.StaticMap)
+		registerCamelAliases(cls.MethodMap)
+	}
+	registerCamelAliases(BuiltinStringMethods)
 }
 
 func IsStdlibModule(name string) bool {

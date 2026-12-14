@@ -102,7 +102,7 @@ class Accum<T> where T: Numeric {
 }
 
 b1 = Box<int>(42)
-b2 = Box("inferred")       # inferred as Box<string>
+b2 = Box("inferred")       # inferred as Box<str>
 b3 = Box(Box(99))          # inferred as Box<Box<int>>
 acc = Accum(10)            # inferred as Accum<int>
 ```
@@ -111,7 +111,7 @@ acc = Accum(10)            # inferred as Accum<int>
 
 - `Numeric`: `int`, `float`, `byte`
 - `Integer`: `int`, `byte`
-- `Comparable`: `int`, `float`, `byte`, `string`
+- `Comparable`: `int`, `float`, `byte`, `str`
 - `Equatable`: any non-`nil` type
 - `Printable`: any valid type
 - `<BaseClass>`: any class equal to or inheriting from `<BaseClass>`
@@ -136,7 +136,7 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
 ## 6. Operators, `Map<K, V>`, Native `Atomic`, SIMD/ML, and Lambdas
 
 - **Comments & Numbers:** `#` single-line comments, `/* ... */` block comments, numeric underscores (`123_456`, `3.14_15`), Python power `**` / `**=`, and floor division `//` / `//=`.
-- **First-Class `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, string>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
+- **First-Class `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, str>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
 - **Native Ergonomic `Atomic`:** Direct operators (`a += 1`, `a -= 1`, `a |= mask`, `a &= mask`, `a ^= mask`, `a = 0`, `print(a)`) compiled directly to LLVM `atomicrmw`/`store atomic`, plus `.load()`, `.get()`, `.inc()`, `.dec()`, `.min()`, `.max()`, `.swap()`, `.cas()`.
 - **Hardware SIMD & Superscalar ILP Acceleration (`accel_ir.go`, `@`, `Accel`, `Simd`):**
   - Direct list-native SIMD & 16-wide superscalar FMA on `[float]` (4 independent `<4 x double>` accumulators to saturate CPU execution ports): `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.div(b)`, `.scale(s)`, `.fma(b, c)`, `.abs()`, `.sqrt()`, `.clamp(lo, hi)`, `.norm()`, `.relu()`, `.softmax()`, `.sigmoid()`.
@@ -154,8 +154,8 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
   - JS-style list & object/map destructuring: `[first, second, ...rest] = xs`, `{ name, age } = user`, `{ name: alias } = user`, `{ host, port } = cfgMap`.
   - Pattern unpack (`from`): `ok = { _, ok: ? } from try_parse("8080")`, `val = { ?, true } from try_parse("8080")`, `name = { name: ?, active: true } from user`.
 - **Deep Type Inference (Partial Map Enforcement & Inheritance LUB):**
-  - Partial wildcard enforcement: `scores: Map<string, _> = { "a": 1 }` enforces `string` keys and infers `int` values; `labels: Map<_, string> = { 1: "one" }` enforces `string` values and infers `int` keys.
-  - Automatic Least-Upper-Bound (LUB) inference across class inheritance: `[Dog(...), Cat(...)]` infers `[Animal]`, `{ "d": Dog(...), "c": Cat(...) }` infers `Map<string, Animal>`, and multi-branch returns infer the common superclass `Animal`.
+  - Partial wildcard enforcement: `scores: Map<str, _> = { "a": 1 }` enforces `str` keys and infers `int` values; `labels: Map<_, str> = { 1: "one" }` enforces `str` values and infers `int` keys.
+  - Automatic Least-Upper-Bound (LUB) inference across class inheritance: `[Dog(...), Cat(...)]` infers `[Animal]`, `{ "d": Dog(...), "c": Cat(...) }` infers `Map<str, Animal>`, and multi-branch returns infer the common superclass `Animal`.
 - **Lambdas & Kotlin-Style Collection Chaining:**
   - `(x: int) => x * 2`, `x => x + 1`, `{ it * 2 }`, `{ acc, x => acc + x }`, and function type `(int) -> int`.
   - Zero-allocation inline list chains: `.filter { it > 0 }.map { it * 2 }.reduce(0) { acc, x => acc + x }`, `.for_each { ... }`, `.any { ... }`, `.all { ... }`, `.count_where { ... }`.
@@ -175,7 +175,7 @@ match score {
 ## 8. Built-in Systems & Standard Libraries
 
 - **Structured Exceptions & Error Pattern Matching (`try` / `catch` / `finally` / `throw`):**
-  - `throw Errors.new(404, "missing")` or `throw "timeout"` deterministically unwinds nested scopes with zero memory leaks.
+  - `throw errors.new(404, "missing")` or `throw "timeout"` deterministically unwinds nested scopes with zero memory leaks.
   - `try { ... } catch { 404 => ...; 500..599 => ...; "timeout" => ...; e if e.code() == 403 => ...; e => ... } finally { ... }` and direct `match err { ... }` on `Error` values.
 - **String Formatting, List Repetition, Multi-Assignment & Control Flow:**
   - Backtick template interpolation `` `val={x:.2f} hex={n:x} pad={k:04d}` ``, multi-line ```` ```...``` ````, and `format("id={:04d} ok={}", id, ok)` (deprecated `f"..."` is rejected with `E_DEPRECATED_FSTRING`).
@@ -184,9 +184,9 @@ match score {
   - Automatic SIMD lowering on `[float]`/`[int]` operators (`a + b`, `a - b`, `a * b`, `a / b`, `a * 2.0`) and LLVM loop auto-vectorization metadata on pure `for` loops.
   - Polymorphism: top-level function overloading, class method & `init` constructor overloading, and verified `override func` with runtime virtual dispatch.
   - Flow control: `pass`, `for x in xs`, `for i, x in xs`, `for k, v in m`, labeled loops (`outer: for ... { break outer; continue outer }`).
-- **Math, Strings, Console I/O, Time & Date:** `Math`, `Strings`, `Io` (`print`, `println`, `eprint`, `read_line`, `input`, `read_all`, `read_byte`, `cursor_move`, `cursor_up`/`down`/`left`/`right`, `cursor_save`/`restore`, `cursor_hide`/`show`, `clear`, `clear_line`, `is_tty`, `term_width`, `term_height`), top-level `write`, `eprint`, `input`, `read_line`, `format`, `sleep(ms)`, `Time` (`now_ms`, `now_us`, `now_ns`, `now_sec`, `since_ms`, `since_ns`, `sleep_ms`, `sleep_us`, `sleep_sec`), `Date` (`now`, `utc`, `from_unix`, `of`, `.year`/`.month`/`.day`/`.hour`/`.minute`/`.second`/`.weekday`/`.unix`/`.iso`/`.format_date`/`.format_time`/`.add_days`/`.add_seconds`/`.diff_seconds`), and `File` cursor methods (`.tell()`, `.seek_cur()`, `.seek_end()`, `.flush()`).
-- **Data structures & Hashing:** `StrBuf`, `Map<K, V>`, `freeze`, `is_frozen(x)`, `hash(x)`
-- **Systems, Sync, I/O & Networking:** `Accel`, `Simd`, `Atomic`, `Lock`, `RwLock` (`read_lock`, `write_lock`, `unlock`), `Thread`, `File` (with zero-copy `copy_to`), `IoRing` (Linux `io_uring`), `AsyncIo` (`read_file`, `write_file`, `copy_zero_copy`), `Socket` (UDP `udp_new`, `udp_bind`, `send_to`, `recv_from`, `port`, `fd`), `Net` (`listen`, `dial`, `udp_bind`, `udp_new`), `TcpListener`, `TcpStream`, `Http`, `HttpServer`, `HttpRequest`, `HttpResponse`
-- **OS, Path, Errors, Logging & FFI:** `Os` (`pid`, `ppid`, `hostname`, `platform`, `cpu_count`, `sleep_ms`, `time_ms`, `env`, `set_env`, `args`, `cwd`, `exit`), `Path` (`join`, `base`, `dir`, `ext`, `is_abs`), `Fs` (`exists`, `mkdir`, `temp_dir`, `rename`, `remove`), `Env`, `Process`, `Errors` (`new`, `wrap`, `ok` -> `Error` with `.code()`, `.message()`, `.is_ok()`, `.is_err()`), `Log` (`set_level`, `level`, `debug`, `info`, `warn`, `error`), `DynLib`
-- **Native Parsers:** `Json`, `Regex`
-- **Introspection & Core Built-ins:** `reflect(x)` -> `TypeInfo`, `typeof(x)`, `stacktrace()`, `panic(msg)`, `todo([msg])`, `unreachable([msg])`, `dbg(x)`. For the full 10-category reference of built-in functions and `int`/`str`/`list`/`Map`/optional methods, see [Built-in Functions and Core Methods](./concepts/builtins.md).
+- **Math, Strings, Console I/O, Terminal, Time & Date:** `import math`, `import strings`, `import io` (`print`, `println`, `eprint`, `readLine`, `input`, `readAll`, `readByte`, cursor and terminal helpers), `import term` (ANSI styling, interactive prompts, PTY), top-level `write`, `eprint`, `input`, `readLine`, `format`, `sleep(ms)`, `import time` (`nowMs`, `nowUs`, `nowNs`, `nowSec`, `sinceMs`, `sinceNs`, `sleepMs`, `sleepUs`, `sleepSec`), `import date` (`now`, `utc`, `fromUnix`, `of`, `.year`/`.month`/`.day`/`.hour`/`.minute`/`.second`/`.weekday`/`.unix`/`.iso`/`.formatDate`/`.formatTime`/`.addDays`/`.addSeconds`/`.diffSeconds`), and `File` cursor methods (`.tell()`, `.seekCur()`, `.seekEnd()`, `.flush()`).
+- **Data Structures & Hashing:** `StrBuf`, `Map<K, V>`, `Set<T>`, `freeze`, `isFrozen(x)`, `hash(x)`.
+- **Systems, Sync, I/O & Networking:** `import accel`, `Simd`, `Atomic` / `import atomic`, `Lock` / `import lock`, `RwLock`, `import thread`, `import file` (`open` -> `File` with zero-copy `copyTo`, `readAll`, `writeAll`, `readHex`, `writeHex`, `size`, `exists`, `mkdir`, `mkdirAll`, `listDir`, `tempDir`, `rename`, `remove`), `IoRing` (Linux `io_uring`), `import asyncio` (`loopNew`, `loopAdd`, `loopWait`, `readFile`, `writeFile`, `copyZeroCopy`), `import tcp` (`listen`, `listenNb`, `bind`, `connect`, `dial` -> `TcpListener`, `TcpStream`), `import udp` (`bind`, `new` -> `UdpSocket`), `import net` (low-level descriptor and WebSocket helpers), `import http` (`bind`, `get`, `post` -> `HttpServer`, `HttpRequest`, `HttpResponse`), `import signal` (`sigInt`, `sigTerm`, `sigUsr1`, `sigUsr2`, `sigHup`, `listen`, `received`, `clear`, `raise`, `wait`), `import cancel`, `import pipe`, `import crypto`. See [Networking & Crypto](./concepts/networking.md).
+- **OS, Path, Errors, Logging & FFI:** `import os` (`pid`, `ppid`, `hostname`, `platform`, `cpuCount`, `rssBytes`, `env`, `hasEnv`, `setEnv`, `args`, `cwd`, `exit`), `import path` (`join`, `base`, `dir`, `ext`, `isAbs`), `import env`, `import process` (`exec`, `capture`, `spawnBg`, `killGroup`), `import errors` (`new`, `wrap`, `ok` -> `Error` with `.code()`, `.message()`, `.isOk()`, `.isErr()`), `import log` (`setLevel`, `level`, `debug`, `info`, `warn`, `error`), `import dynlib` (`open` -> `DynLib`).
+- **Native Parsers:** `import json` (`parse`, `object`, `array`, `fromMap`, `stringify` -> `Json`), `import regex` (`compile` -> `Regex`).
+- **Introspection & Core Built-ins:** `import reflect` (compile-time `@` annotations), `reflect(x)` -> `TypeInfo`, `typeof(x)`, `stacktrace()`, `panic(msg)`, `todo([msg])`, `unreachable([msg])`, `dbg(x)`. For the full 10-category reference of built-in functions and `int`/`str`/`list`/`Map`/optional methods, see [Built-in Functions and Core Methods](./concepts/builtins.md).

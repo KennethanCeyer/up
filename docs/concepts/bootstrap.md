@@ -1,6 +1,6 @@
 # Self-Hosting Bootstrap
 
-`src_up/` contains the modular self-hosted `up` compiler and toolchain written in `up`, backed by the 12 pure LLVM 18 IR runtime modules in `runtime/`.
+`src_up/` contains the modular self-hosted `up` compiler and toolchain written in `up`, backed by the 15 pure LLVM 18 IR runtime modules in `runtime/`.
 
 ## Compiler and Toolchain Modules (`src_up/`)
 

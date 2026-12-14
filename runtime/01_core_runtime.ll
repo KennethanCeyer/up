@@ -5757,9 +5757,12 @@ cont:
   %len = load i64, ptr %lp
   %ek = load i8, ptr %ekp
   %is_h = icmp eq i8 %ek, 1
-  br i1 %is_h, label %free_h_loop, label %chk_s
+  br i1 %is_h, label %free_h_prep, label %chk_s
+free_h_prep:
+  %ow_h = call i32 @up_handle_owner_scope(i64 %h)
+  br label %free_h_loop
 free_h_loop:
-  %hi = phi i64 [ %len, %cont ], [ %hi_dec, %free_h_body ]
+  %hi = phi i64 [ %len, %free_h_prep ], [ %hi_dec, %free_h_body ]
   %h_done = icmp eq i64 %hi, 0
   br i1 %h_done, label %reset, label %free_h_body
 free_h_body:
@@ -5767,7 +5770,7 @@ free_h_body:
   %hp = getelementptr i64, ptr %data, i64 %hi_dec
   %hv = load i64, ptr %hp
   store i64 0, ptr %hp
-  call void @up_overwrite(i64 %hv, i64 0, i32 0)
+  call void @up_overwrite(i64 %hv, i64 0, i32 %ow_h)
   br label %free_h_loop
 chk_s:
   %is_s = icmp eq i8 %ek, 2
