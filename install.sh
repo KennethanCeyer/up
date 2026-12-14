@@ -51,11 +51,33 @@ case "$ARCH" in
         ;;
 esac
 
+resolve_latest_tag() {
+    latest_url="https://github.com/$REPO/releases/latest"
+    if command -v curl >/dev/null 2>&1; then
+        eff=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)
+        case "$eff" in
+            */releases/tag/*)
+                printf '%s\n' "${eff##*/releases/tag/}"
+                return 0
+                ;;
+        esac
+    elif command -v wget >/dev/null 2>&1; then
+        loc=$(wget --max-redirect=0 -S "$latest_url" 2>&1 | sed -n 's/^[[:space:]]*[Ll]ocation:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1 || true)
+        case "$loc" in
+            */releases/tag/*)
+                printf '%s\n' "${loc##*/releases/tag/}"
+                return 0
+                ;;
+        esac
+    fi
+    api_url="https://api.github.com/repos/$REPO/releases/latest"
+    fetch_text "$api_url" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
 if [ "$VERSION" = "latest" ]; then
-    API_URL="https://api.github.com/repos/$REPO/releases/latest"
-    TAG=$(fetch_text "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    TAG=$(resolve_latest_tag)
     if [ -z "$TAG" ]; then
-        printf 'err  could not resolve latest release tag from %s\n' "$API_URL" >&2
+        printf 'err  could not resolve latest release tag for %s\n' "$REPO" >&2
         exit 1
     fi
 else
