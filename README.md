@@ -90,7 +90,7 @@ Install the latest prebuilt release (`up` binary and LLVM 18 IR runtime) with on
 curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh
 ```
 
-Requires an [LLVM 18](https://llvm.org/) driver on `PATH` ([`zig`](https://github.com/ziglang/zig) 0.13+ by default, or [`clang-18`](https://clang.llvm.org/) via `UP_LLVM_DRIVER`).
+Requires an [LLVM 18](https://llvm.org/) driver on `PATH` ([`zig`](https://github.com/ziglang/zig) 0.13+ by default, or [`clang-18`](https://clang.llvm.org/) via `UP_LLVM_DRIVER`). `up` emits LLVM 18 IR (`.ll`) and currently delegates lowering, `-O2`/`-O3` optimization, linking, and cross-target sysroots to `zig cc` (embedded Clang 18 and LLD). Removing this external driver requirement is tracked in the [Roadmap](#roadmap) below.
 
 <details>
 <summary>Other install options (wget, pinned version, release tarball, build from source)</summary>
@@ -217,6 +217,22 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 
 ![Self-Hosted up vs Go Compiler: Memory and Codebase](./docs/assets/bootstrap_footprint_dark.svg#gh-dark-mode-only)
 ![Self-Hosted up vs Go Compiler: Memory and Codebase](./docs/assets/bootstrap_footprint_light.svg#gh-light-mode-only)
+
+## Roadmap
+
+The `0.1.0` milestone completed the self-hosted compiler, 3-stage fixed-point proof, and 0-byte memory leak verification. The next stages focus on removing the external `zig cc` / `clang-18` driver dependency, expanding prebuilt platform coverage, and publishing isolated bare-metal benchmarks.
+
+| Area | Target | Status | Scope |
+| --- | --- | --- | --- |
+| **Self-hosted compiler & runtime** | `v0.1.0` | Done | 19-module self-hosted compiler (`src/`), 16 LLVM 18 IR runtime modules (`runtime/*.ll`), 3-stage fixed-point verification, and 0-byte leak checks |
+| **Unified CLI toolchain** | `v0.1.0` | Done | `up run`, `up build`, `up test --coverage`, `up lint`, `up doc`, `up pkg`, `up repl`, `up lsp`, and built-in `mock` |
+| **Embedded LLVM / LLD backend** | `v0.2.0` | Planned | Link `libLLVM` and `lld` in-process (or bundle a self-contained toolchain archive) so `up` requires zero separate `zig` or `clang-18` installation while keeping full `-O3` codegen and cross-linking |
+| **Prebuilt macOS & Windows releases** | `v0.2.0` | Planned | Publish `darwin-arm64`, `darwin-x86_64`, and `windows-x86_64` prebuilt binaries alongside `linux-x86_64` via `install.sh` and GitHub Releases |
+| **Self-hosted runtime migration** | `v0.3.0` | Planned | Migrate core runtime logic from raw LLVM 18 IR (`runtime/*.ll`) into `.up` modules with minimal target assembly so multiple backends can share one runtime |
+| **Built-in `-O0` native backend & linker** | `v0.3.0` | Planned | Direct x86-64/ARM64 machine-code emission and native ELF/PE/Mach-O linking for fast zero-dependency `up run` and `up test`, keeping LLVM for `-O2`/`-O3` release builds |
+| **Bare-metal benchmark suite** | `v0.3.0` | Planned | Re-run and publish cross-language execution, memory, compile-time, and thread-scaling benchmarks on an isolated bare-metal runner |
+
+Suggestions and design proposals for upcoming milestones are welcome through the repository issue tracker.
 
 ## Contributing and License
 

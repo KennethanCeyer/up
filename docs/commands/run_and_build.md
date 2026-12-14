@@ -60,8 +60,12 @@ up emit-llvm examples/benchmarks/spectral_norm.up
 
 ## Selecting the LLVM Driver
 
-By default `up` invokes [`zig cc`](https://github.com/ziglang/zig) (embedded [Clang 18](https://clang.llvm.org/) + [LLD](https://lld.llvm.org/)). Set `UP_LLVM_DRIVER` to use another Clang 18 toolchain:
+`up` compiles `.up` source files into LLVM 18 IR (`.ll`) and invokes an external LLVM 18 driver for machine-code lowering, optimization, linking, and cross-target C library sysroots. By default `up` invokes [`zig cc`](https://github.com/ziglang/zig) because a single Zig 0.13+ archive bundles [Clang 18](https://clang.llvm.org/), [LLD](https://lld.llvm.org/), and Linux/Windows/macOS cross-compilation sysroots without requiring a full system LLVM or MinGW installation.
+
+Set `UP_LLVM_DRIVER` to use another Clang 18 toolchain instead:
 
 ```bash
 UP_LLVM_DRIVER=clang-18 up build -O3 main.up
 ```
+
+Work toward removing this external driver requirement through an embedded LLVM/LLD backend and a built-in native `-O0` backend is tracked in the [Roadmap](../../README.md#roadmap).
