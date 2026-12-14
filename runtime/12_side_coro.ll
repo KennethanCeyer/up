@@ -3,8 +3,50 @@
 %UpSide = type { [8 x i64], [8 x i64], ptr, i64, i8, i8, ptr }
 
 @up_g_active_side = internal thread_local global ptr null, align 8
+@up_g_side_stk_pool = internal thread_local global [16 x ptr] zeroinitializer, align 8
+@up_g_side_stk_cnt  = internal thread_local global i32 0, align 4
 @.side_type_name  = private unnamed_addr constant [5 x i8] c"side\00", align 1
 @.side_err_done   = private unnamed_addr constant [37 x i8] c"cannot resume completed side routine\00", align 1
+
+define internal ptr @up_side_stk_acquire() inlinehint {
+entry:
+  %cnt = load i32, ptr @up_g_side_stk_cnt
+  %has = icmp sgt i32 %cnt, 0
+  br i1 %has, label %pop, label %alloc
+pop:
+  %n1 = sub i32 %cnt, 1
+  store i32 %n1, ptr @up_g_side_stk_cnt
+  %idx = sext i32 %n1 to i64
+  %slot = getelementptr [16 x ptr], ptr @up_g_side_stk_pool, i64 0, i64 %idx
+  %p = load ptr, ptr %slot
+  store ptr null, ptr %slot
+  ret ptr %p
+alloc:
+  %fresh = call ptr @malloc(i64 65536)
+  ret ptr %fresh
+}
+
+define internal void @up_side_stk_release(ptr %stk) inlinehint {
+entry:
+  %is_null = icmp eq ptr %stk, null
+  br i1 %is_null, label %done, label %chk
+chk:
+  %cnt = load i32, ptr @up_g_side_stk_cnt
+  %room = icmp slt i32 %cnt, 16
+  br i1 %room, label %push, label %do_free
+push:
+  %idx = sext i32 %cnt to i64
+  %slot = getelementptr [16 x ptr], ptr @up_g_side_stk_pool, i64 0, i64 %idx
+  store ptr %stk, ptr %slot
+  %n1 = add i32 %cnt, 1
+  store i32 %n1, ptr @up_g_side_stk_cnt
+  ret void
+do_free:
+  call void @free(ptr %stk)
+  ret void
+done:
+  ret void
+}
 
 define internal void @up_side_swap(ptr %from, ptr %to) noinline naked {
   call void asm sideeffect "
@@ -38,7 +80,7 @@ entry:
   %ap = getelementptr %UpSide, ptr %c, i32 0, i32 6
   %stk = load ptr, ptr %sp
   %ab = load ptr, ptr %ap
-  call void @free(ptr %stk)
+  call void @up_side_stk_release(ptr %stk)
   call void @free(ptr %ab)
   store ptr null, ptr %sp
   store ptr null, ptr %ap
@@ -52,7 +94,7 @@ entry:
   %sz = ptrtoint ptr %szp to i64
   %h = call i64 @up_alloc(i32 %sc, i32 2147483637, ptr @.side_type_name, i64 %sz, ptr @up_side_deinit, ptr null, i32 %line, i32 %col)
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
-  %stk = call ptr @malloc(i64 65536)
+  %stk = call ptr @up_side_stk_acquire()
   %sp_field = getelementptr %UpSide, ptr %c, i32 0, i32 2
   %ab_field = getelementptr %UpSide, ptr %c, i32 0, i32 6
   store ptr %stk, ptr %sp_field
