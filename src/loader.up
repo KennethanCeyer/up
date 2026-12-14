@@ -8,6 +8,7 @@ import lexFile, lexFileWithDiags from lexer
 import Node from ast
 import Parser from parser
 import Diag, diagDedup from diag
+import pkgIsRemoteSpec, pkgResolveCacheDir, pkgStripTrailingSlash from pkgmgr
 
 func loaderIsStdlib(modPath: str) -> bool {
     match modPath {
@@ -68,9 +69,12 @@ func loaderResolveUpkgDep(pkgName: str, baseDir: str) -> str {
             if len(v) >= 2 && v.startsWith("\"") && v.endsWith("\"") {
                 v = v.readN(1, len(v) - 2).toStr()
             }
-            if v.startsWith("/") { return v }
-            if d == "." { return v }
-            return d + "/" + v
+            if pkgIsRemoteSpec(v) {
+                return pkgStripTrailingSlash(pkgResolveCacheDir(v))
+            }
+            if v.startsWith("/") { return pkgStripTrailingSlash(v) }
+            if d == "." { return pkgStripTrailingSlash(v) }
+            return pkgStripTrailingSlash(d + "/" + v)
         }
     }
     return ""
@@ -96,16 +100,22 @@ func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
     curPar = loaderDirOf(curDir)
     c7 = curPar + "/" + rel + ".up"
     if file.exists(c7) { return c7 }
+    c7m = curPar + "/" + rel + "/mod.up"
+    if file.exists(c7m) { return c7m }
+    curGrandPar = loaderDirOf(curPar)
+    c7g = curGrandPar + "/" + rel + ".up"
+    if file.exists(c7g) { return c7g }
     c8 = par + "/src/" + rel + ".up"
     if file.exists(c8) { return c8 }
     c9 = rootDir + "/src/" + rel + ".up"
     if file.exists(c9) { return c9 }
-    # Check local package dependencies declared in upkg.toml (e.g., upkit = "../upkit")
+    # Check local and remote ($UP_PKG_DIR / ~/.up/pkg) dependencies declared in upkg.toml
     slashIdx = rel.indexOf("/")
     if slashIdx > 0 {
         pkgName = rel.slice(0, slashIdx)
         subRel = rel.slice(slashIdx + 1, len(rel))
         pkgDir = loaderResolveUpkgDep(pkgName, rootDir)
+        if pkgDir == "" { pkgDir = loaderResolveUpkgDep(pkgName, curDir) }
         if pkgDir != "" {
             p1 = pkgDir + "/" + subRel + ".up"
             if file.exists(p1) { return p1 }
@@ -115,6 +125,19 @@ func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
             if file.exists(p3) { return p3 }
             p4 = pkgDir + "/src/" + subRel + "/mod.up"
             if file.exists(p4) { return p4 }
+        }
+    } else {
+        pkgDir = loaderResolveUpkgDep(rel, rootDir)
+        if pkgDir == "" { pkgDir = loaderResolveUpkgDep(rel, curDir) }
+        if pkgDir != "" {
+            r1 = pkgDir + "/src/mod.up"
+            if file.exists(r1) { return r1 }
+            r2 = pkgDir + "/mod.up"
+            if file.exists(r2) { return r2 }
+            r3 = pkgDir + "/src/" + rel + ".up"
+            if file.exists(r3) { return r3 }
+            r4 = pkgDir + "/" + rel + ".up"
+            if file.exists(r4) { return r4 }
         }
     }
     # Check UP_PATH colon-separated module search roots
@@ -208,7 +231,15 @@ func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, i
         target = loaderLocate(mp, curDir, rootDir)
         if target == "" {
             mt = rf.tok
-            diags.push(Diag("E_UNKNOWN_MODULE", "cannot resolve module '" + mp + "'", "check the module path or create " + loaderDotToSlash(mp) + ".up", mt.file, mt.line, mt.col, mt.startByte, mt.endByte))
+            hint = "check the module path or create " + loaderDotToSlash(mp) + ".up"
+            dotIdx = mp.indexOf(".")
+            topPkg = mp
+            if dotIdx > 0 { topPkg = mp.readN(0, dotIdx).toStr() }
+            depDir = loaderResolveUpkgDep(topPkg, rootDir)
+            if depDir != "" && !file.exists(depDir) {
+                hint = "run 'up pkg install' to fetch dependency '" + topPkg + "'"
+            }
+            diags.push(Diag("E_UNKNOWN_MODULE", "cannot resolve module '" + mp + "'", hint, mt.file, mt.line, mt.col, mt.startByte, mt.endByte))
             continue
         }
         if visited.has(target) { continue }

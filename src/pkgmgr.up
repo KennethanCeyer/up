@@ -1,10 +1,205 @@
 # Self-hosted up package manager (`up pkg` / `upkg`)
 
+import os
 import file
+import process
+
+func pkgShellQuote(s: str) -> str {
+    sb = StrBuf()
+    sb.append("'")
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 39 {
+            sb.append("'\\''")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    sb.append("'")
+    return sb.str()
+}
+
+func pkgStripTrailingSlash(p: str) -> str {
+    out = p.trim()
+    while len(out) > 1 && out.endsWith("/") {
+        out = out.readN(0, len(out) - 1).toStr()
+    }
+    return out
+}
+
+func pkgCacheRoot() -> str {
+    envDir = os.env("UP_PKG_DIR").trim()
+    if envDir != "" {
+        return pkgStripTrailingSlash(envDir)
+    }
+    home = os.env("HOME").trim()
+    if home != "" {
+        return pkgStripTrailingSlash(home) + "/.up/pkg"
+    }
+    return "/tmp/.up/pkg"
+}
+
+func pkgIsRemoteSpec(spec: str) -> bool {
+    s = spec.trim()
+    if s == "" { return false }
+    if s.startsWith("https://") || s.startsWith("http://") || s.startsWith("ssh://") || s.startsWith("git@") || s.startsWith("file://") {
+        return true
+    }
+    if s.startsWith("./") || s.startsWith("../") || s.startsWith("/") || s.startsWith("~") {
+        return false
+    }
+    slashIdx = s.indexOf("/")
+    if slashIdx <= 0 { return false }
+    host = s.readN(0, slashIdx).toStr()
+    return host.contains(".")
+}
+
+func pkgSplitSpec(spec: str) -> list<str> {
+    s = spec.trim()
+    base = s
+    ref = ""
+    slashIdx = s.indexOf("/")
+    if slashIdx >= 0 {
+        atIdx = -1
+        for i in range(slashIdx + 1, len(s)) {
+            if s.byteAt(i) == 64 {
+                atIdx = i
+            }
+        }
+        if atIdx > slashIdx {
+            base = s.readN(0, atIdx).toStr().trim()
+            ref = s.readN(atIdx + 1, len(s) - atIdx - 1).toStr().trim()
+        }
+    }
+    res = list<str>()
+    res.push(base)
+    res.push(ref)
+    return res
+}
+
+func pkgGitCloneUrl(base: str) -> str {
+    b = base.trim()
+    if b.startsWith("https://") || b.startsWith("http://") || b.startsWith("ssh://") || b.startsWith("git@") || b.startsWith("file://") {
+        return b
+    }
+    if b.endsWith(".git") {
+        return "https://" + b
+    }
+    return "https://" + b + ".git"
+}
+
+func pkgCacheRelPath(spec: str) -> str {
+    parts = pkgSplitSpec(spec)
+    base = parts[0]
+    ref = parts[1]
+    clean = base
+    if clean.startsWith("https://") {
+        clean = clean.readN(8, len(clean) - 8).toStr()
+    } else if clean.startsWith("http://") {
+        clean = clean.readN(7, len(clean) - 7).toStr()
+    } else if clean.startsWith("ssh://") {
+        clean = clean.readN(6, len(clean) - 6).toStr()
+    } else if clean.startsWith("file://") {
+        clean = "local/" + clean.readN(7, len(clean) - 7).toStr()
+    } else if clean.startsWith("git@") {
+        clean = clean.readN(4, len(clean) - 4).toStr()
+    }
+    if clean.endsWith(".git") {
+        clean = clean.readN(0, len(clean) - 4).toStr()
+    }
+    sb = StrBuf()
+    for i in range(len(clean)) {
+        b = clean.byteAt(i)
+        if b == 58 {
+            sb.append("/")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    norm = pkgStripTrailingSlash(sb.str())
+    while norm.startsWith("/") {
+        norm = norm.readN(1, len(norm) - 1).toStr()
+    }
+    if ref != "" {
+        return norm + "@" + ref
+    }
+    return norm
+}
+
+func pkgResolveCacheDir(spec: str) -> str {
+    return pkgCacheRoot() + "/" + pkgCacheRelPath(spec)
+}
+
+func pkgInferNameFromSpec(spec: str) -> str {
+    parts = pkgSplitSpec(spec)
+    base = pkgStripTrailingSlash(parts[0])
+    if base.endsWith(".git") {
+        base = base.readN(0, len(base) - 4).toStr()
+    }
+    lastSlash = -1
+    for i in range(len(base)) {
+        if base.byteAt(i) == 47 || base.byteAt(i) == 58 {
+            lastSlash = i
+        }
+    }
+    if lastSlash >= 0 && lastSlash + 1 < len(base) {
+        return base.readN(lastSlash + 1, len(base) - lastSlash - 1).toStr()
+    }
+    return base
+}
+
+func pkgParentDir(p: str) -> str {
+    n = len(p)
+    i = n - 1
+    while i >= 0 {
+        if p.byteAt(i) == 47 {
+            if i == 0 { return "/" }
+            return p.readN(0, i).toStr()
+        }
+        i -= 1
+    }
+    return "."
+}
 
 func pkgManifestPath(dir: str) -> str {
     if dir == "" || dir == "." { return "upkg.toml" }
-    return dir + "/upkg.toml"
+    return pkgStripTrailingSlash(dir) + "/upkg.toml"
+}
+
+func pkgLockPath(dir: str) -> str {
+    if dir == "" || dir == "." { return "up.lock" }
+    return pkgStripTrailingSlash(dir) + "/up.lock"
+}
+
+func pkgParseManifestDeps(mp: str) -> list<list<str>> {
+    deps = list<list<str>>()
+    if !file.exists(mp) { return deps }
+    raw = file.readAll(mp)
+    lines = raw.split("\n")
+    inDeps = false
+    for i in range(len(lines)) {
+        t = lines[i].trim()
+        if t == "" || t.startsWith("#") { continue }
+        if t.startsWith("[") {
+            inDeps = t == "[dependencies]" || t == "[dev]"
+            continue
+        }
+        if !inDeps || !t.contains("=") { continue }
+        eqIdx = t.indexOf("=")
+        if eqIdx <= 0 { continue }
+        k = t.readN(0, eqIdx).toStr().trim()
+        v = t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim()
+        if len(v) >= 2 && v.startsWith("\"") && v.endsWith("\"") {
+            v = v.readN(1, len(v) - 2).toStr()
+        }
+        if k != "" && v != "" {
+            pair = list<str>()
+            pair.push(k)
+            pair.push(v)
+            deps.push(pair)
+        }
+    }
+    return deps
 }
 
 func pkgInit(dir: str, name: str) -> int {
@@ -112,9 +307,93 @@ func pkgList(dir: str) -> int {
     return 0
 }
 
+func pkgFetchRemote(spec: str, updateExisting: bool) -> str {
+    parts = pkgSplitSpec(spec)
+    base = parts[0]
+    ref = parts[1]
+    gitUrl = pkgGitCloneUrl(base)
+    destDir = pkgResolveCacheDir(spec)
+    qUrl = pkgShellQuote(gitUrl)
+    qDest = pkgShellQuote(destDir)
+    qParent = pkgShellQuote(pkgParentDir(destDir))
+
+    if !file.exists(destDir + "/.git") {
+        if process.exec("mkdir -p " + qParent) != 0 {
+            print("error: failed to create package cache directory:", pkgParentDir(destDir))
+            return ""
+        }
+        process.exec("rm -rf " + qDest)
+        rc = 1
+        if ref != "" {
+            qRef = pkgShellQuote(ref)
+            rc = process.exec("git clone --quiet --depth 1 --branch " + qRef + " " + qUrl + " " + qDest + " 2>/dev/null")
+            if rc != 0 {
+                process.exec("rm -rf " + qDest)
+                rc = process.exec("git clone --quiet " + qUrl + " " + qDest + " && git -C " + qDest + " checkout --quiet " + qRef)
+            }
+        } else {
+            rc = process.exec("git clone --quiet --depth 1 " + qUrl + " " + qDest)
+        }
+        if rc != 0 {
+            print("error: git clone failed for", spec)
+            return ""
+        }
+    } else if updateExisting && ref == "" {
+        process.exec("git -C " + qDest + " pull --quiet --ff-only 2>/dev/null")
+    }
+    return destDir
+}
+
+func pkgInstall(dir: str, updateExisting: bool) -> int {
+    mp = pkgManifestPath(dir)
+    if !file.exists(mp) {
+        print("upkg.toml not found")
+        return 1
+    }
+    deps = pkgParseManifestDeps(mp)
+    lockBuf = StrBuf()
+    lockBuf.append("# Auto-generated by up pkg install. Do not edit manually.\n")
+    installedCount = 0
+
+    for i in range(len(deps)) {
+        name = deps[i][0]
+        spec = deps[i][1]
+        if pkgIsRemoteSpec(spec) {
+            destDir = pkgFetchRemote(spec, updateExisting)
+            if destDir == "" { return 1 }
+            sha = process.capture("git -C " + pkgShellQuote(destDir) + " rev-parse HEAD 2>/dev/null").trim()
+            lockBuf.append(
+                "\n[[package]]\nname = \"" + name + "\"\nsource = \"" + spec + "\"\ncommit = \"" + sha + "\"\npath = \"" + destDir + "\"\n"
+            )
+            shortSha = sha
+            if len(shortSha) > 12 { shortSha = shortSha.readN(0, 12).toStr() }
+            print("installed", name, spec, "(" + shortSha + ")", "->", destDir)
+            installedCount += 1
+        } else {
+            localPath = spec
+            if !localPath.startsWith("/") && dir != "" && dir != "." {
+                localPath = pkgStripTrailingSlash(dir) + "/" + localPath
+            }
+            if !file.exists(localPath) {
+                print("error: local dependency path not found for", name, "->", localPath)
+                return 1
+            }
+            lockBuf.append(
+                "\n[[package]]\nname = \"" + name + "\"\nsource = \"" + spec + "\"\npath = \"" + pkgStripTrailingSlash(localPath) + "\"\n"
+            )
+            print("linked", name, "->", localPath)
+            installedCount += 1
+        }
+    }
+
+    file.writeAll(pkgLockPath(dir), lockBuf.str())
+    print("wrote", pkgLockPath(dir), "(" + str(installedCount) + " package(s))")
+    return 0
+}
+
 func pkgRunCli(args: list<str>, startIdx: int) -> int {
     if startIdx >= len(args) {
-        print("upkg commands: init [name], add [--dev] <name> <url>, remove <name>, list")
+        print("upkg commands: init [name], add [--dev] [name] <url>, install [--update], remove <name>, list")
         return 0
     }
     sub = args[startIdx]
@@ -130,11 +409,31 @@ func pkgRunCli(args: list<str>, startIdx: int) -> int {
             isDev = true
             idx += 1
         }
-        if idx + 1 >= len(args) {
-            print("usage: up pkg add [--dev] <name> <url>")
+        if idx >= len(args) {
+            print("usage: up pkg add [--dev] [name] <url>")
             return 1
         }
+        if idx + 1 >= len(args) {
+            spec = args[idx]
+            inferred = pkgInferNameFromSpec(spec)
+            if inferred == "" || !spec.contains("/") {
+                print("usage: up pkg add [--dev] <name> <url>")
+                return 1
+            }
+            return pkgAdd(".", inferred, spec, isDev)
+        }
         return pkgAdd(".", args[idx], args[idx + 1], isDev)
+    }
+    if sub == "install" {
+        updateExisting = false
+        idx = startIdx + 1
+        while idx < len(args) {
+            if args[idx] == "--update" || args[idx] == "-u" {
+                updateExisting = true
+            }
+            idx += 1
+        }
+        return pkgInstall(".", updateExisting)
     }
     if sub == "remove" {
         if startIdx + 1 >= len(args) {

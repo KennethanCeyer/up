@@ -101,6 +101,39 @@ test "toolchain: pkg init, add, list, remove manage upkg.toml" {
     assert process.exec("cd " + pkgDir + " && " + upBin + " pkg remove http >/dev/null 2>&1") == 0
 }
 
+test "toolchain: pkg add, install, up.lock, and remote git dependency module resolution" {
+    upBin = resolveUpBin()
+    remoteRepo = "/tmp/up_tc_remote_lib"
+    appDir = "/tmp/up_tc_remote_app"
+    cacheDir = "/tmp/up_tc_pkg_cache"
+    process.exec("rm -rf " + remoteRepo + " " + appDir + " " + cacheDir + " && mkdir -p " + remoteRepo + "/src/core " + remoteRepo + "/src/api " + appDir + " " + cacheDir)
+
+    file.writeAll(remoteRepo + "/src/core/mathutil.up", "func triple(n: int) -> int { return n * 3 }\n")
+    file.writeAll(remoteRepo + "/src/api/greeter.up", "import triple from core.mathutil\nfunc greetScore(n: int) -> str { return \"score:\" + str(triple(n)) }\n")
+    gitSetup = "cd " + remoteRepo + " && git init -q && git config user.email test@up.dev && git config user.name tester && git add . && git commit -q -m init && git tag v1.0.0"
+    assert process.exec(gitSetup) == 0
+
+    file.writeAll(appDir + "/main.up", "import greetScore from mylib.api.greeter\nfunc main() { print(greetScore(14)) }\n")
+    assert process.exec("cd " + appDir + " && " + upBin + " pkg init remote_app >/dev/null 2>&1") == 0
+    assert process.exec("cd " + appDir + " && " + upBin + " pkg add mylib file://" + remoteRepo + "@v1.0.0 >/dev/null 2>&1") == 0
+
+    # Before install, up check gives an actionable 'up pkg install' hint
+    beforeOut = process.capture("cd " + appDir + " && UP_PKG_DIR=" + cacheDir + " " + upBin + " check main.up 2>&1")
+    assert beforeOut.contains("up pkg install")
+
+    # Install fetches the tagged git repo into UP_PKG_DIR and writes up.lock
+    instOut = process.capture("cd " + appDir + " && UP_PKG_DIR=" + cacheDir + " " + upBin + " pkg install 2>&1")
+    assert instOut.contains("installed mylib")
+    assert file.exists(appDir + "/up.lock")
+    lockTxt = file.readAll(appDir + "/up.lock")
+    assert lockTxt.contains("name = \"mylib\"")
+    assert lockTxt.contains("commit = \"")
+
+    # Running main.up resolves mylib.api.greeter and its internal core.mathutil import
+    runOut = process.capture("cd " + appDir + " && UP_PKG_DIR=" + cacheDir + " " + upBin + " run main.up 2>&1")
+    assert runOut.trim() == "score:42"
+}
+
 test "toolchain: repl evaluates expressions and variables over stdin" {
     upBin = resolveUpBin()
     replOut = process.capture("printf 'x = 17\\nx * 3\\n:quit\\n' | " + upBin + " repl 2>&1")
