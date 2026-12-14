@@ -11,11 +11,11 @@
 > [!WARNING]
 > **Experimental project under active development.** `up` is not finished and is not intended for production use. Language syntax, runtime internals, standard library packages, and compiler flags can change without notice.
 
-`up` compiles to native machine code through LLVM 18 IR with no tracing garbage collector, no object reference counting, and no C runtime files. The self-hosted compiler (`src_up/`) reclaims owned subtrees synchronously on scope exit and container overwrite, isolates eligible cyclic subgraphs in detached micro-regions for batch reclamation on eviction, validates ordinary heap handles with generational checks (`Weak<T>`), and provides zero-copy `readN` views checked statically by the borrow checker. Note that the Go bootstrap compiler (`go build`) and the self-hosted compiler differ in runtime internals, supported syntax, and reclamation behavior.
+`up` compiles to native machine code through LLVM 18 IR with no tracing garbage collector, no object reference counting, and no C runtime files. The self-hosted compiler (`src/` + `runtime/*.ll`) reclaims owned subtrees synchronously on scope exit and container overwrite, isolates eligible cyclic subgraphs in detached micro-regions for batch reclamation on eviction, validates ordinary heap handles with generational checks (`Weak<T>`), and provides zero-copy `readN` views checked statically by the borrow checker.
 
 ## Design Philosophy
 
-- **Automatic reclamation without GC or reference counting:** Owned heap objects are freed deterministically on scope exit and container overwrite without stop-the-world GC cycles (large graph promotion and teardown execute synchronously on the calling thread). In the self-hosted runtime, eligible strong cyclic subgraphs stored in long-lived containers are isolated in detached micro-regions and freed on eviction, while generational handles validate ordinary heap dereferences ([Memory Model](./docs/concepts/memory_model.md)).
+- **Automatic reclamation without GC or reference counting:** Owned heap objects are freed deterministically on scope exit and container overwrite without stop-the-world GC cycles (large graph promotion and teardown execute synchronously on the calling thread). Eligible strong cyclic subgraphs stored in long-lived containers are isolated in detached micro-regions and freed on eviction, while generational handles validate ordinary heap dereferences ([Memory Model](./docs/concepts/memory_model.md)).
 - **Consistent `camelCase` syntax:** Left-to-right chaining (`.toFloat(2)`, `.toBytes()`, `.to<T>()`, `.readN(offset, n)`), single-line `=>` bodies, destructuring, `match` statements, first-class `enum` statements, multi-line strings, and template interpolation ([Chaining and upquery](./docs/concepts/chaining_and_upquery.md)).
 - **Native concurrency:** Parallel `up` / `down` flows (`upflow<T>`) backed by an M:N work-helping pool, `FlowPool`, `<...>` `Pipe` literals, `atomic` primitives, stackful `side` routines, and `asyncio` / `io_uring` ([Concurrency](./docs/concepts/concurrency.md)).
 - **Fast native builds:** Demand-driven runtime IR pruning via zero-copy `readN` scanning and content-addressed build caching ([Run and Build](./docs/commands/run_and_build.md)).
@@ -65,27 +65,22 @@ Temporary heap values created inside the block are reclaimed on exit, while para
 
 ## Quick Start
 
-Build the compiler with Go 1.22+ and an LLVM 18 driver (`zig cc` by default, or configure `UP_LLVM_DRIVER`):
+Rebuild the self-hosted compiler (`src/`) with an existing `up` binary and an LLVM 18 driver (`zig cc` by default, or configure `UP_LLVM_DRIVER`):
 
 ```bash
-go build -o up .
-```
-
-Or bootstrap the self-hosted compiler in `src_up/`:
-
-```bash
-./up build -O2 -o up_self src_up/main.up
+up build -O2 -o up_self src/main.up
 ./up_self test --coverage tests/
 ./up_self lint tests/memory_gate_test.up
 ```
 
-Run a file, build a native binary, run tests in parallel, lint code, or start the REPL:
+Run a file, build a native binary, run tests in parallel, lint code, generate docs, or start the REPL:
 
 ```bash
-./up run examples/benchmarks/nbody.up
-./up build -O3 -o nbody examples/benchmarks/nbody.up
-./up test --coverage tests/
-./up repl
+up run examples/benchmarks/nbody.up
+up build -O3 -o nbody examples/benchmarks/nbody.up
+up test --coverage tests/
+up doc src/ -o docs/api
+up repl
 ```
 
 ## Documentation
@@ -107,7 +102,7 @@ Run a file, build a native binary, run tests in parallel, lint code, or start th
 | **REPL** | [Interactive REPL](./docs/commands/repl.md) | Native LLVM 18 sessions, `:type`, `:ir`, `:vars`, `:load`, history and completion |
 | **Testing** | [Testing](./docs/commands/test.md) | `test "..."` blocks, parallel `up test`, native `--coverage` and `--cov-profile` |
 | **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |
-| **Bootstrap** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) | Modular `src_up/` compiler, `runtime/*.ll`, 3-stage fixed-point verification |
+| **Bootstrap** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) | Modular `src/` compiler, `runtime/*.ll`, 3-stage fixed-point verification |
 | **Examples** | [Examples Index](./docs/examples/README.md) | Runnable programs grouped by topic |
 
 ## Type System Overview
@@ -120,7 +115,7 @@ Run a file, build a native binary, run tests in parallel, lint code, or start th
 > [!NOTE]
 > **Benchmarking environment and caveats:** The measurements below were collected on a shared local development machine (**AMD Ryzen 9 3900X 12-Core / 24-Thread, 31 GiB RAM, Linux 5.15 WSL2**), not on a dedicated isolated bare-metal benchmark runner. Background OS activity and virtualization overhead can introduce variance. Isolated bare-metal benchmark results will be published in a future update.
 
-Toolchains compared: **up** (self-hosted `src_up/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 11.5`), **C++** (`g++ 11.5`), **Rust** (`rustc 1.100`), **Go** (`go build`), **C#** (`.NET 8 Release`), **Kotlin** (`kotlinc 2.5` on Temurin JDK 21), and **Python** (`CPython 3.13.5`, omitted from AOT compile time). Every implementation produces identical verified output; full multi-language sources and the reproducible runner are kept under [benchmarks/](benchmarks/README.md).
+Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 11.5`), **C++** (`g++ 11.5`), **Rust** (`rustc 1.100`), **Go** (`go build`), **C#** (`.NET 8 Release`), **Kotlin** (`kotlinc 2.5` on Temurin JDK 21), and **Python** (`CPython 3.13.5`, omitted from AOT compile time). Every implementation produces identical verified output; full multi-language sources and the reproducible runner are kept under [benchmarks/](benchmarks/README.md).
 
 - **Execution Time and Peak Memory:** Scaled Benchmarks Game (`nbody` N=5M, `spectral norm` N=2000, `fannkuch` N=10, `binary trees` D=16).
 - **Multi-Module Compile Time:** Cold builds of 10, 25, and 50 interconnected modules using classes/structs, maps, lists, strings, and cross-module calls.

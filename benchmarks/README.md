@@ -48,13 +48,13 @@ UP_BIN=/path/to/up python3 benchmarks/run.py --only binary_trees,thread_scaling 
 
 ## Latest Measured Results
 
-Measured on **AMD Ryzen 9 3900X (12C/24T), 31 GiB RAM, Linux 5.15 WSL2** with the self-hosted `src_up/` compiler (`-O3` for runtime benchmarks, `-O2` for multi-module compile time). All outputs were verified byte-for-byte identical across all languages.
+Measured on **AMD Ryzen 9 3900X (12C/24T), 31 GiB RAM, Linux 5.15 WSL2** with the self-hosted `src/` compiler (`-O3` for runtime benchmarks, `-O2` for multi-module compile time). All outputs were verified byte-for-byte identical across all languages.
 
 ### Benchmarks Game (Median Time / Peak RSS)
 
 | Language | `nbody` (5M) | `spectral_norm` (2000) | `fannkuch_redux` (10) | `binary_trees` (D=16) | `mandelbrot_mt` (4000×4000) |
 |---|---:|---:|---:|---:|---:|
-| **up** (`src_up` `-O3`) | **462.2 ms** / 1.8 MB | **199.8 ms** / 1.9 MB | **167.6 ms** / 1.5 MB | **192.7 ms** / 10.5 MB | **361.7 ms** / 1.9 MB |
+| **up** (`src` `-O3`) | **462.2 ms** / 1.8 MB | **199.8 ms** / 1.9 MB | **167.6 ms** / 1.5 MB | **192.7 ms** / 10.5 MB | **361.7 ms** / 1.9 MB |
 | **C** (`gcc -O3`) | 492.6 ms / 2.0 MB | 205.0 ms / 1.9 MB | 228.8 ms / 1.5 MB | 215.5 ms / 9.5 MB | 361.4 ms / 1.7 MB |
 | **C++** (`g++ -O3`) | 488.2 ms / 1.8 MB | 203.1 ms / 1.9 MB | 225.6 ms / 1.5 MB | 203.0 ms / 9.5 MB | 353.3 ms / 3.9 MB |
 | **Rust** (`rustc -O`) | 263.4 ms / 2.0 MB | 199.2 ms / 2.1 MB | 155.2 ms / 1.9 MB | 304.1 ms / 10.1 MB | 363.7 ms / 2.3 MB |
@@ -81,7 +81,7 @@ Sequential baseline for 16,000 tasks in `up` is `55.3 ms`; parallel `upflow` com
 
 | Language | 10 Modules | 25 Modules | 50 Modules |
 |---|---:|---:|---:|
-| **up** (`src_up -O2 --no-cache`) | 701.0 ms | 1,323.9 ms | 1,396.3 ms |
+| **up** (`src -O2 --no-cache`) | 701.0 ms | 1,323.9 ms | 1,396.3 ms |
 | **Rust** (`rustc -O`) | 511.7 ms | 570.4 ms | 556.8 ms |
 | **Go** (`go build`, stdlib cached) | 331.0 ms | 570.1 ms | 747.0 ms |
 | **C** (`gcc -O2`) | 325.8 ms | 898.7 ms | 1,342.6 ms |

@@ -138,7 +138,7 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
 - **Comments & Numbers:** `#` single-line comments, `/* ... */` block comments, numeric underscores (`123_456`, `3.14_15`), Python power `**` / `**=`, and floor division `//` / `//=`.
 - **First-Class `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, str>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
 - **Native Ergonomic `Atomic`:** Direct operators (`a += 1`, `a -= 1`, `a |= mask`, `a &= mask`, `a ^= mask`, `a = 0`, `print(a)`) compiled directly to LLVM `atomicrmw`/`store atomic`, plus `.load()`, `.get()`, `.inc()`, `.dec()`, `.min()`, `.max()`, `.swap()`, `.cas()`.
-- **Hardware SIMD & Superscalar ILP Acceleration (`accel_ir.go`, `@`, `Accel`, `Simd`):**
+- **Hardware SIMD & Superscalar ILP Acceleration (`runtime/03_accel_simd.ll`, `@`, `accel`, `Simd`):**
   - Direct list-native SIMD & 16-wide superscalar FMA on `[float]` (4 independent `<4 x double>` accumulators to saturate CPU execution ports): `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.div(b)`, `.scale(s)`, `.fma(b, c)`, `.abs()`, `.sqrt()`, `.clamp(lo, hi)`, `.norm()`, `.relu()`, `.softmax()`, `.sigmoid()`.
   - Direct list-native SIMD & 16-wide superscalar ops on `[int]`: `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.scale(s)`.
   - Vectorized 2D matrix multiplication: `[[float]] @ [[float]] -> [[float]]`.

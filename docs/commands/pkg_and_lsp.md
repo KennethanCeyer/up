@@ -44,7 +44,7 @@ Resolved commit hashes are recorded in `up.lock`, and cached packages live under
 
 ## Language Server (`up lsp`) and Diagnostics
 
-Both CLI commands (`up check`, `up build`, `up run`, `up test`) and `up lsp` share a unified byte-span diagnostic engine across the Go and self-hosted compilers.
+Both CLI commands (`up check`, `up build`, `up run`, `up test`) and `up lsp` share a unified byte-span diagnostic engine.
 
 CLI diagnostics are written to `stderr` with structured error codes, Unicode-aware `file:line:col` locations, `^~~~` source token underlines, and actionable `help:` suggestions (including Levenshtein closest-name hints for typos and backtick migration hints for removed `f"..."` syntax):
 
