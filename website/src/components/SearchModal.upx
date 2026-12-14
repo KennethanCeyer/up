@@ -1,0 +1,344 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { DOC_CHAPTERS } from '../data/docs.upx'
+import { PLAYGROUND_PRESETS } from '../data/presets.upx'
+
+func cleanText(s) {
+    if !s { return "" }
+    return String(s).split("`").join("").split("**").join("").replace(/\s+/g, " ").trim()
+}
+
+func makeSnippet(text, query) {
+    const clean = cleanText(text)
+    if clean.length <= 120 { return clean }
+    if !query { return clean.slice(0, 117) + "..." }
+    const lower = clean.toLowerCase()
+    const idx = lower.indexOf(query)
+    if idx < 0 { return clean.slice(0, 117) + "..." }
+    const start = idx > 36 ? idx - 36 : 0
+    const end = start + 116 < clean.length ? start + 116 : clean.length
+    const prefix = start > 0 ? "..." : ""
+    const suffix = end < clean.length ? "..." : ""
+    return prefix + clean.slice(start, end) + suffix
+}
+
+func buildIndex() {
+    const items = [
+        {
+            id: "page-install",
+            kind: "page",
+            icon: "ri-download-line",
+            title: "Install up",
+            crumb: "Page",
+            excerpt: "Install the self-hosted up LLVM 18 compiler, CLI tools, and VS Code extension.",
+            searchText: "install setup download homebrew curl binary vscode extension compiler",
+            path: "/install",
+            hash: ""
+        },
+        {
+            id: "page-benchmarks",
+            kind: "page",
+            icon: "ri-bar-chart-horizontal-line",
+            title: "Benchmarks",
+            crumb: "Page",
+            excerpt: "Latency and peak RSS comparisons against C, C++, Rust, Go, C#, Kotlin, and Python.",
+            searchText: "benchmarks performance speed latency rss memory comparison c rust go python binary trees fannkuch spectral nbody mandelbrot threads compile time",
+            path: "/benchmarks",
+            hash: ""
+        },
+        {
+            id: "page-playground",
+            kind: "page",
+            icon: "ri-terminal-box-line",
+            title: "Playground",
+            crumb: "Page",
+            excerpt: "Edit and run .up code in the browser with live IntelliSense.",
+            searchText: "playground sandbox run browser editor intellisense live",
+            path: "/playground",
+            hash: ""
+        }
+    ]
+
+    for (let i = 0; i < DOC_CHAPTERS.length; i = i + 1) {
+        const ch = DOC_CHAPTERS[i]
+        items.push({
+            id: "ch-" + ch.slug,
+            kind: "chapter",
+            icon: "ri-book-open-line",
+            title: ch.title,
+            crumb: "Docs / " + ch.group,
+            excerpt: cleanText(ch.description),
+            searchText: (ch.title + " " + ch.subtitle + " " + ch.group + " " + ch.description).toLowerCase(),
+            path: "/docs/" + ch.slug,
+            hash: ""
+        })
+
+        for (let j = 0; j < ch.sections.length; j = j + 1) {
+            const sec = ch.sections[j]
+            let blob = sec.heading + " " + (sec.body || "") + " " + (sec.note || "") + " " + (sec.codeTitle || "")
+            if sec.paragraphs {
+                blob = blob + " " + sec.paragraphs.join(" ")
+            }
+            if sec.bullets {
+                blob = blob + " " + sec.bullets.join(" ")
+            }
+            if sec.steps {
+                for (let k = 0; k < sec.steps.length; k = k + 1) {
+                    blob = blob + " " + sec.steps[k].title + " " + sec.steps[k].text
+                }
+            }
+            if sec.table && sec.table.rows {
+                for (let r = 0; r < sec.table.rows.length; r = r + 1) {
+                    blob = blob + " " + sec.table.rows[r].join(" ")
+                }
+            }
+            const excerptSource = sec.body || (sec.paragraphs && sec.paragraphs[0]) || (sec.bullets && sec.bullets[0]) || sec.note || ch.description
+            items.push({
+                id: "sec-" + ch.slug + "-" + sec.id,
+                kind: "section",
+                icon: "ri-hashtag",
+                title: sec.heading,
+                crumb: ch.title,
+                excerpt: cleanText(excerptSource),
+                fullText: cleanText(blob),
+                searchText: (ch.title + " " + blob).toLowerCase(),
+                path: "/docs/" + ch.slug,
+                hash: sec.id
+            })
+        }
+    }
+
+    for (let p = 0; p < PLAYGROUND_PRESETS.length; p = p + 1) {
+        const preset = PLAYGROUND_PRESETS[p]
+        items.push({
+            id: "preset-" + preset.id,
+            kind: "preset",
+            icon: "ri-play-circle-line",
+            title: preset.label,
+            crumb: "Playground Preset",
+            excerpt: cleanText(preset.code).slice(0, 100),
+            searchText: ("playground preset " + preset.label + " " + preset.code).toLowerCase(),
+            code: preset.code,
+            path: "/playground",
+            hash: ""
+        })
+    }
+
+    return items
+}
+
+func scoreEntry(item, q, tokens) {
+    const titleLow = item.title.toLowerCase()
+    const crumbLow = item.crumb.toLowerCase()
+    const hay = item.searchText
+
+    for (let i = 0; i < tokens.length; i = i + 1) {
+        if hay.indexOf(tokens[i]) < 0 && titleLow.indexOf(tokens[i]) < 0 {
+            return 0
+        }
+    }
+
+    let score = 10
+    if titleLow === q { score = score + 120 }
+    else if titleLow.startsWith(q) { score = score + 80 }
+    else if titleLow.indexOf(q) >= 0 { score = score + 55 }
+
+    if crumbLow.indexOf(q) >= 0 { score = score + 20 }
+    if hay.indexOf(q) >= 0 { score = score + 25 }
+    if item.kind === "chapter" { score = score + 12 }
+    else if item.kind === "page" { score = score + 8 }
+    return score
+}
+
+export func SearchModal({ open, onClose, navigate, openPlaygroundWith }) {
+    const [query, setQuery] = useState("")
+    const [activeIdx, setActiveIdx] = useState(0)
+    const inputRef = useRef(null)
+    const listRef = useRef(null)
+
+    const allItems = useMemo(() => buildIndex(), [])
+
+    const results = useMemo(() => {
+        const q = query.trim().toLowerCase()
+        if q === "" {
+            const featured = []
+            for (let i = 0; i < allItems.length; i = i + 1) {
+                const it = allItems[i]
+                if it.kind === "chapter" || it.kind === "page" {
+                    featured.push(it)
+                }
+                if featured.length >= 10 { break }
+            }
+            return featured
+        }
+        const rawTokens = q.split(/\s+/)
+        const tokens = rawTokens.filter((t) => t.length > 0)
+        const scored = []
+        for (let i = 0; i < allItems.length; i = i + 1) {
+            const it = allItems[i]
+            const sc = scoreEntry(it, q, tokens)
+            if sc > 0 {
+                scored.push({ item: it, score: sc })
+            }
+        }
+        scored.sort((a, b) => b.score - a.score)
+        const out = []
+        const limit = scored.length < 14 ? scored.length : 14
+        for (let i = 0; i < limit; i = i + 1) {
+            out.push(scored[i].item)
+        }
+        return out
+    }, [query, allItems])
+
+    useEffect(() => {
+        setActiveIdx(0)
+    }, [query, open])
+
+    useEffect(() => {
+        if !open { return }
+        setQuery("")
+        setActiveIdx(0)
+        if typeof document !== "undefined" {
+            const prevOverflow = document.body.style.overflow
+            document.body.style.overflow = "hidden"
+            setTimeout(() => {
+                if inputRef.current { inputRef.current.focus() }
+            }, 20)
+            return () => {
+                document.body.style.overflow = prevOverflow
+            }
+        }
+    }, [open])
+
+    useEffect(() => {
+        if !open || !listRef.current { return }
+        const activeEl = listRef.current.querySelector(".search-item.is-active")
+        if activeEl && activeEl.scrollIntoView {
+            activeEl.scrollIntoView({ block: "nearest" })
+        }
+    }, [activeIdx, open])
+
+    if !open { return null }
+
+    const activate = (item) => {
+        if !item { return }
+        onClose()
+        if item.kind === "preset" && openPlaygroundWith {
+            openPlaygroundWith(item.code)
+            return
+        }
+        navigate(item.path, item.hash)
+    }
+
+    const onKeyDown = (e) => {
+        if e.key === "Escape" {
+            e.preventDefault()
+            onClose()
+            return
+        }
+        if e.key === "ArrowDown" {
+            e.preventDefault()
+            if results.length > 0 {
+                setActiveIdx((activeIdx + 1) % results.length)
+            }
+            return
+        }
+        if e.key === "ArrowUp" {
+            e.preventDefault()
+            if results.length > 0 {
+                setActiveIdx((activeIdx - 1 + results.length) % results.length)
+            }
+            return
+        }
+        if e.key === "Enter" {
+            e.preventDefault()
+            if results[activeIdx] {
+                activate(results[activeIdx])
+            }
+        }
+    }
+
+    const qTrim = query.trim().toLowerCase()
+
+    return <div
+        className="search-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search up documentation"
+        onClick={(e) => {
+            if e.target === e.currentTarget { onClose() }
+        }}
+    >
+        <div className="search-modal" onKeyDown={onKeyDown}>
+            <div className="search-input-row">
+                <i className="ri-search-line search-lead-icon" aria-hidden="true" />
+                <input
+                    ref={inputRef}
+                    type="search"
+                    className="search-input"
+                    placeholder="Search guides, syntax, operators, CLI, presets..."
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    aria-label="Search documentation and presets"
+                />
+                {query !== "" && <button
+                    type="button"
+                    className="search-clear-btn"
+                    onClick={() => {
+                        setQuery("")
+                        if inputRef.current { inputRef.current.focus() }
+                    }}
+                    aria-label="Clear search"
+                >
+                    <i className="ri-close-line" aria-hidden="true" />
+                </button>}
+                <button type="button" className="search-esc-btn" onClick={onClose} aria-label="Close search">
+                    ESC
+                </button>
+            </div>
+
+            <div className="search-results" ref={listRef} role="listbox" aria-label="Search results">
+                {results.length === 0 ? <div className="search-empty">
+                    <i className="ri-file-search-line" aria-hidden="true" />
+                    <p>No matches for <code>{query}</code>. Try searching for <code>upflow</code>, <code>reflect</code>, <code>mock</code>, or <code>null</code>.</p>
+                </div> : <>
+                    <p className="search-section-label">
+                        {qTrim === "" ? "Quick Navigation" : String(results.length) + " instant matches"}
+                    </p>
+                    {results.map((item, idx) => {
+                        const isAct = idx === activeIdx
+                        const preview = qTrim !== "" && item.fullText
+                            ? makeSnippet(item.fullText, qTrim)
+                            : makeSnippet(item.excerpt, qTrim)
+                        return <button
+                            key={item.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isAct}
+                            className={isAct ? "search-item is-active" : "search-item"}
+                            onMouseEnter={() => setActiveIdx(idx)}
+                            onClick={() => activate(item)}
+                        >
+                            <span className="search-item-icon">
+                                <i className={item.icon} aria-hidden="true" />
+                            </span>
+                            <span className="search-item-body">
+                                <span className="search-item-top">
+                                    <span className="search-item-title">{item.title}</span>
+                                    <span className="search-item-crumb">{item.crumb}</span>
+                                </span>
+                                {preview && <span className="search-item-excerpt">{preview}</span>}
+                            </span>
+                            <i className="ri-corner-down-left-line search-item-enter" aria-hidden="true" />
+                        </button>
+                    })}
+                </>}
+            </div>
+
+            <div className="search-footer">
+                <span className="search-hint"><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+                <span className="search-hint"><kbd>Enter</kbd> Open</span>
+                <span className="search-hint"><kbd>Esc</kbd> Close</span>
+            </div>
+        </div>
+    </div>
+}
