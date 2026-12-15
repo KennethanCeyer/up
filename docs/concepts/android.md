@@ -2,28 +2,39 @@
 
 `up` cross-compiles `.up` programs directly into native Android executables and JNI shared libraries (`libupapp.so`) through LLVM 18 and the Android NDK without C wrapper files, a garbage collector, or Gradle boilerplate.
 
-## Quick Start
+<p align="center">
+  <img src="../assets/android_up_apps.webp" width="300" alt="Animated recording of up Android 14 apps: Flutter Counter, TODO App, Complex Dashboard, and Android Widgets" />
+  <img src="../assets/android_sdk_demo.webp" width="300" alt="Animated recording of SdkDemoActivity on Android 14 with live SharedPreferences persistence and native Android Toast" />
+</p>
 
-Cross-compile a native CLI executable for Android (`os.platform()` returns `"android"`):
+<p align="center">
+  <sub>Left: Real Android 14 (API 34) emulator showcase cycling through <code>flutter_counter.up</code>, <code>todo_app.up</code>, <code>complex_dashboard.up</code>, and <code>android_widgets.up</code>. Right: <code>SdkDemoActivity.up</code> transpiled via <code>uptrans emit-java --android</code> running live with <code>SharedPreferences</code> and native <code>Toast</code>.</sub>
+</p>
 
-```bash
-up build --target aarch64-linux-android -O2 -o app-arm64 main.up
-up build --target x86_64-linux-android24 -O2 -o app-x64 main.up
-```
+## Step-by-Step Setup & Build Guide
 
-Build a JNI shared library (`--shared`) for an Android APK:
+1. **Install prerequisites**: Install `up`, Android SDK Platform 34 (`android-34`), Build-Tools 35 (`aapt2`, `d8`, `apksigner`), `platform-tools` (`adb`), and Android NDK 27+.
+2. **Export environment variables**:
+   ```bash
+   export ANDROID_SDK_ROOT="$HOME/Android/Sdk"
+   export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+   export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"
+   ```
+3. **Cross-compile native binaries or JNI shared libraries**:
+   ```bash
+   # Standalone CLI executable (os.platform() returns "android")
+   up build --target aarch64-linux-android -O2 -o app-arm64 main.up
 
-```bash
-UP_PATH=examples/android up build --shared --target aarch64-linux-android -O2 -o libupapp.so examples/android/todo_app.up
-```
-
-Package and install any of the showcase apps onto a connected Android device or emulator (`x86_64` and `arm64-v8a` dual-ABI APK):
-
-```bash
-./examples/android/build_apk.sh examples/android/todo_app.up dev.uplang.todo "up TODO" /tmp/todo.apk
-adb install -r /tmp/todo.apk
-adb shell am start -n dev.uplang.todo/dev.uplang.android.UpActivity
-```
+   # Native JNI shared library (.so) for an Android APK
+   UP_PATH=examples/android up build --shared --target aarch64-linux-android -O2 -o libupapp.so examples/android/todo_app.up
+   ```
+4. **Package, sign, and install a dual-ABI (`arm64-v8a` + `x86_64`) APK**:
+   ```bash
+   ./examples/android/build_apk.sh examples/android/todo_app.up dev.uplang.todo "up TODO" /tmp/todo.apk
+   adb install -r /tmp/todo.apk
+   adb shell am start -n dev.uplang.todo/dev.uplang.android.UpActivity
+   ```
+5. **Verify zero native memory leaks**: Run `adb logcat -d -s UpAndroid` and confirm `memLive=0` after every render and tap frame.
 
 ## Toolchain Discovery & Runtime Bridge
 

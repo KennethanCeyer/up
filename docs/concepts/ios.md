@@ -2,28 +2,42 @@
 
 `up` cross-compiles `.up` programs directly into native iOS Mach-O static libraries (`libupapp.a`) and object files (`.o`) through LLVM 18 and Zig's Clang/LLD driver without C wrapper files or a garbage collector.
 
-## Quick Start
+<p align="center">
+  <img src="../assets/ios_workflow_dark.webp#gh-dark-mode-only" width="820" alt="Animated recording of uptrans emit-swift, SwiftPM bridge generation, and Mach-O arm64 cross-compilation" />
+  <img src="../assets/ios_workflow_light.webp#gh-light-mode-only" width="820" alt="Animated recording of uptrans emit-swift, SwiftPM bridge generation, and Mach-O arm64 cross-compilation" />
+</p>
 
-Cross-compile any isomorphic `.up` app into Mach-O static libraries for iPhone devices and both iOS Simulator architectures directly from Linux or macOS:
+<p align="center">
+  <sub>Live recording of <code>uptrans emit-swift</code>, <code>uptrans ios bridge --spm</code>, <code>up build --target aarch64-apple-ios</code>, and Mach-O exported symbol verification (<code>_up_ios_*</code>, <code>_up_native_*</code>).</sub>
+</p>
 
-```bash
-# iPhone device (Mach-O arm64)
-UP_PATH=examples/android:src up build --target aarch64-apple-ios -O2 -o libupapp_arm64.a examples/ios/ios_showcase.up
+## Step-by-Step Build & Xcode Integration Guide
 
-# Apple Silicon iOS Simulator (Mach-O arm64-simulator)
-UP_PATH=examples/android:src up build --target aarch64-apple-ios-simulator -O2 -o libupapp_sim_arm64.a examples/ios/ios_showcase.up
+1. **Cross-compile Mach-O static libraries (Linux or macOS)**:
+   ```bash
+   # Build all three slices: iPhone arm64, Apple Silicon Simulator arm64, Intel Simulator x86_64
+   ./examples/ios/build_ios_lib.sh examples/ios/ios_showcase.up /tmp/up_ios_build
 
-# Intel iOS Simulator (Mach-O x86_64-simulator)
-UP_PATH=examples/android:src up build --target x86_64-apple-ios-simulator -O2 -o libupapp_sim_x64.a examples/ios/ios_showcase.up
-```
-
-Shorthand targets `--target ios` (`aarch64-ios`) and `--target ios-sim` (`aarch64-ios-simulator`) are also supported, and `os.platform()` automatically returns `"ios"`.
-
-Build all three Mach-O slices (plus a universal `UpApp.xcframework` on macOS with Xcode):
-
-```bash
-./examples/ios/build_ios_lib.sh examples/ios/ios_showcase.up /tmp/up_ios_build
-```
+   # Or compile a single slice manually (shorthand --target ios and --target ios-sim also work)
+   UP_PATH=examples/android:src up build --target aarch64-apple-ios -O2 -o libupapp_arm64.a examples/ios/ios_showcase.up
+   ```
+2. **Generate custom C-ABI bridges and Swift Package layout (`uptrans`)**:
+   ```bash
+   uptrans ios bridge uptrans/examples/native_bridge/calc_engine.up --module CalcEngine --spm -o /tmp/ios-calc
+   UP_EXTRA_IR=/tmp/ios-calc/CalcEngine_ios.ll \
+     up build -O2 --target aarch64-apple-ios -o /tmp/ios-calc/libcalcengine_arm64.a \
+     uptrans/examples/native_bridge/calc_engine.up
+   ```
+3. **Create a universal `.xcframework` (macOS with Xcode 15+)**:
+   ```bash
+   lipo -create /tmp/up_ios_build/libupapp_sim_arm64.a /tmp/up_ios_build/libupapp_sim_x64.a -output /tmp/up_ios_build/libupapp_sim.a
+   xcodebuild -create-xcframework \
+     -library /tmp/up_ios_build/libupapp_arm64.a -headers examples/ios/host \
+     -library /tmp/up_ios_build/libupapp_sim.a   -headers examples/ios/host \
+     -output /tmp/up_ios_build/UpApp.xcframework
+   ```
+4. **Link in Xcode**: Open your iOS app project -> `File -> Add Package Dependencies -> Add Local...` -> select `examples/ios/` (or drag `UpApp.xcframework` into `Frameworks, Libraries, and Embedded Content`).
+5. **Mount in SwiftUI or UIKit**: Present `UpSwiftUIHost()` (or `UpUIKitViewController`) and verify `up_ios_mem_live() == 0` after every call.
 
 ## Runtime Compatibility & Zero-Leak C-ABI Bridge
 
