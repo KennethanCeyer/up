@@ -1,0 +1,439 @@
+# Self-hosted up compiler: LLVM 18 wasm32-wasi & wasm32-freestanding IR Lowering Pass
+# Transforms pruned LLVM 18 IR for 32-bit WebAssembly targets:
+#   - 32-bit wasm32 datalayout & target triple
+#   - Zero-overhead i64 -> i32 size_t/ssize_t ABI bridging (bulk-memory memcpy/memset)
+#   - Compact 16 KiB (512-slot) runtime slot pages for minimal WASM linear memory
+#   - Single-threaded global promotion (strips thread_local)
+#   - Cooperative zero-dependency exceptions, upflow, side coroutines, WASI clock/random/fs
+#   - Zero-import freestanding browser reactor exports (`@wasm.export` / top-level fns)
+
+import file
+import irFindRuntimeDir, irParseDefNameSpan from ir_prune
+
+func wasmIsTarget(target: str) -> bool {
+    if target == "" { return false }
+    lo = target.toLower()
+    return lo == "wasi" || lo.startsWith("wasm32")
+}
+
+func wasmIsFreestanding(target: str) -> bool {
+    if target == "" { return false }
+    lo = target.toLower()
+    return lo == "wasm32" || lo.contains("freestanding") || lo.contains("unknown-unknown")
+}
+
+func wasmNormalizeTarget(target: str) -> str {
+    lo = target.toLower()
+    if wasmIsFreestanding(lo) { return "wasm32-freestanding" }
+    if wasmIsTarget(lo) { return "wasm32-wasi" }
+    return target
+}
+
+func wasmIsOverriddenDef(dname: str) -> bool {
+    match dname {
+        "@up_try_push", "@up_try_pop", "@up_throw_code_msg", "@up_throw_error",
+        "@up_exc_rethrow", "@up_flow_fail_throw",
+        "@up_flow_spawn", "@up_flow_wait_pooled", "@up_flow_pool_init",
+        "@up_flow_pool_shutdown", "@up_flow_worker_loop",
+        "@up_side_swap", "@up_side_stk_acquire", "@up_side_stk_drain",
+        "@up_side_stk_release", "@up_side_deinit", "@up_side_new",
+        "@up_side_arg_box", "@up_side_yield", "@up_side_finish",
+        "@up_side_resume", "@up_side_done",
+        "@up_time_now_ns", "@up_time_now_us", "@up_time_now_ms",
+        "@up_time_now_sec", "@up_time_sleep_ns",
+        "@up_os_rss_bytes", "@up_os_cpu_count", "@up_os_pid", "@up_os_ppid",
+        "@up_rand_ensure_init", "@up_file_size_path", "@up_fs_is_dir" => return true
+        _ => return false
+    }
+}
+
+func wasmShouldDropDeclare(line: str, freestanding: bool) -> bool {
+    if !line.startsWith("declare ") { return false }
+    if line.contains("@malloc(") || line.contains("@calloc(") || line.contains("@realloc(") { return true }
+    if line.contains("@memcpy(") || line.contains("@memmove(") || line.contains("@memset(") { return true }
+    if line.contains("@strlen(") || line.contains("@memcmp(") || line.contains("@memchr(") { return true }
+    if line.contains("@snprintf(") || line.contains("@write(") || line.contains("@read(") { return true }
+    if line.contains("@fread(") || line.contains("@getcwd(") || line.contains("@gethostname(") { return true }
+    if line.contains("@regexec(") || line.contains("@_setjmp(") || line.contains("@_longjmp(") { return true }
+    if line.contains("@pthread_") || line.contains("@sched_yield(") || line.contains("@syscall(") { return true }
+    if line.contains("@open(") || line.contains("@stat(") || line.contains("@dlopen(") || line.contains("@dlsym(") || line.contains("@dlclose(") { return true }
+    if line.contains("@epoll_") || line.contains("@eventfd(") || line.contains("@sendfile(") || line.contains("@sysconf(") { return true }
+    if line.contains("@fork(") || line.contains("@waitpid(") || line.contains("@execl(") || line.contains("@setsid(") { return true }
+    if line.contains("@posix_openpt(") || line.contains("@grantpt(") || line.contains("@unlockpt(") || line.contains("@ptsname(") { return true }
+    if line.contains("@tcgetattr(") || line.contains("@tcsetattr(") || line.contains("@tcflush(") { return true }
+    if line.contains("@popen(") || line.contains("@pclose(") || line.contains("@system(") || line.contains("@pipe(") || line.contains("@dup2(") { return true }
+    if freestanding {
+        if line.contains("@free(") || line.contains("@strcmp(") || line.contains("@exit(") || line.contains("@_exit(") { return true }
+        if line.contains("@printf(") || line.contains("@putchar(") || line.contains("@fflush(") { return true }
+        if line.contains("@__wasi_") || line.contains("@llvm.wasm.memory.size") { return true }
+    }
+    return false
+}
+
+func wasmRewriteSnprintfLine(line: str, tmpId: int) -> str {
+    idx = line.indexOf("@snprintf(")
+    if idx < 0 { return line }
+    # Rewrite signature `(ptr, i64, ptr, ...)` -> `(ptr, i32, ptr, ...)`
+    s = line.replace("call i32 (ptr, i64, ptr, ...) @snprintf(", "call i32 (ptr, i32, ptr, ...) @snprintf(")
+    # Find 2nd argument (`i64 <val>,`) after `@snprintf(`
+    sp = s.indexOf("@snprintf(")
+    if sp < 0 { return s }
+    after = s.slice(sp + 10, len(s))
+    c1 = after.indexOf(",")
+    if c1 < 0 { return s }
+    rest1 = after.slice(c1 + 1, len(after))
+    c2 = rest1.indexOf(",")
+    if c2 < 0 { return s }
+    arg2 = rest1.slice(0, c2).trim()
+    if !arg2.startsWith("i64 ") { return s }
+    valStr = arg2.slice(4, len(arg2)).trim()
+    prefix = s.slice(0, sp + 10 + c1 + 1)
+    suffix = rest1.slice(c2, len(rest1))
+    if valStr.startsWith("%") {
+        tname = "%__wsn_" + str(tmpId)
+        return "  " + tname + " = trunc i64 " + valStr + " to i32\n" + prefix + " i32 " + tname + suffix
+    }
+    return prefix + " i32 " + valStr + suffix
+}
+
+func wasmRewriteLine(rawLine: str, tmpId: int) -> str {
+    s = rawLine
+    if s.contains("thread_local ") {
+        s = s.replace("thread_local ", "")
+    }
+    # Platform identity string -> "wasm32"
+    if s.contains("@.cl_platform") {
+        s = s.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [7 x i8] c\"wasm32\\00\", align 1")
+        s = s.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 6)")
+    }
+    # Compact 4 KiB (128-slot) runtime slot pages for minimal WASM linear memory (2-page baseline)
+    if s.contains("lshr i32 %idx, 12") {
+        s = s.replace("lshr i32 %idx, 12", "lshr i32 %idx, 7")
+    }
+    if s.contains("and i32 %idx, 4095") {
+        s = s.replace("and i32 %idx, 4095", "and i32 %idx, 127")
+    }
+    if s.contains("lshr i32 %nidx, 12") {
+        s = s.replace("lshr i32 %nidx, 12", "lshr i32 %nidx, 7")
+    }
+    if s.contains("call ptr @calloc(i64 4096, i64 32)") {
+        s = s.replace("call ptr @calloc(i64 4096, i64 32)", "call ptr @__up_w_calloc(i64 128, i64 32)")
+    }
+    # Compact 2 KiB stdout buffer on WASM (saves 14 KiB static .bss -> 2-page linear memory)
+    if s.contains("@up_g_stdout_buf") {
+        s = s.replace("[16384 x i8]", "[2048 x i8]")
+    }
+    if s.contains("%full = icmp uge i64 %pos, 16384") {
+        s = s.replace("%full = icmp uge i64 %pos, 16384", "%full = icmp uge i64 %pos, 2048")
+    }
+    if s.contains("%fits = icmp ule i64 %end, 16384") {
+        s = s.replace("%fits = icmp ule i64 %end, 16384", "%fits = icmp ule i64 %end, 2048")
+    }
+    if s.contains("%big = icmp uge i64 %n, 16384") {
+        s = s.replace("%big = icmp uge i64 %n, 16384", "%big = icmp uge i64 %n, 2048")
+    }
+    # WASI dirent.d_name offset (9 vs Linux 19)
+    if s.contains("getelementptr i8, ptr %ent, i64 19") {
+        s = s.replace("getelementptr i8, ptr %ent, i64 19", "getelementptr i8, ptr %ent, i64 9")
+    }
+    # C size_t / ssize_t ABI bridges
+    if s.contains("call ptr @malloc(") { s = s.replace("call ptr @malloc(", "call ptr @__up_w_malloc(") }
+    if s.contains("call ptr @calloc(") { s = s.replace("call ptr @calloc(", "call ptr @__up_w_calloc(") }
+    if s.contains("call ptr @realloc(") { s = s.replace("call ptr @realloc(", "call ptr @__up_w_realloc(") }
+    if s.contains("call ptr @memcpy(") { s = s.replace("call ptr @memcpy(", "call ptr @__up_w_memcpy(") }
+    if s.contains("call ptr @memmove(") { s = s.replace("call ptr @memmove(", "call ptr @__up_w_memmove(") }
+    if s.contains("call ptr @memset(") { s = s.replace("call ptr @memset(", "call ptr @__up_w_memset(") }
+    if s.contains("call i64 @strlen(") { s = s.replace("call i64 @strlen(", "call i64 @__up_w_strlen(") }
+    if s.contains("call i32 @memcmp(") { s = s.replace("call i32 @memcmp(", "call i32 @__up_w_memcmp(") }
+    if s.contains("call ptr @memchr(") { s = s.replace("call ptr @memchr(", "call ptr @__up_w_memchr(") }
+    if s.contains("call i64 @write(") { s = s.replace("call i64 @write(", "call i64 @__up_w_write(") }
+    if s.contains("call i64 @read(") { s = s.replace("call i64 @read(", "call i64 @__up_w_read(") }
+    if s.contains("call i64 @fread(") { s = s.replace("call i64 @fread(", "call i64 @__up_w_fread(") }
+    if s.contains("call ptr @getcwd(") { s = s.replace("call ptr @getcwd(", "call ptr @__up_w_getcwd(") }
+    if s.contains("call i32 @gethostname(") { s = s.replace("call i32 @gethostname(", "call i32 @__up_w_gethostname(") }
+    if s.contains("call i32 @regexec(") { s = s.replace("call i32 @regexec(", "call i32 @__up_w_regexec(") }
+    if s.contains("call i32 (ptr, i32, ...) @open(") { s = s.replace("call i32 (ptr, i32, ...) @open(", "call i32 (ptr, i32, ...) @__up_w_open(") }
+    if s.contains("@snprintf(") { s = wasmRewriteSnprintfLine(s, tmpId) }
+    # Single-threaded POSIX sync / process stubs
+    if s.contains("@pthread_") || s.contains("@sched_yield(") || s.contains("@sysconf(") || s.contains("@dlopen(") || s.contains("@dlsym(") || s.contains("@dlclose(") || s.contains("@system(") {
+        s = s.replace("call i32 @pthread_mutex_lock(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_mutex_unlock(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_mutex_trylock(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_mutex_destroy(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_mutex_init(", "call i32 @__up_w_noop_i32_2(")
+        s = s.replace("call i32 @pthread_rwlock_init(", "call i32 @__up_w_noop_i32_2(")
+        s = s.replace("call i32 @pthread_rwlock_rdlock(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_rwlock_wrlock(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_rwlock_unlock(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_rwlock_destroy(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_cond_init(", "call i32 @__up_w_noop_i32_2(")
+        s = s.replace("call i32 @pthread_cond_wait(", "call i32 @__up_w_noop_i32_2(")
+        s = s.replace("call i32 @pthread_cond_signal(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_cond_broadcast(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_cond_destroy(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @pthread_create(", "call i32 @__up_w_noop_i32_4(")
+        s = s.replace("call i32 @pthread_join(", "call i32 @__up_w_noop_i32_join(")
+        s = s.replace("call i32 @pthread_detach(", "call i32 @__up_w_noop_i32_detach(")
+        s = s.replace("call i32 @sched_yield()", "call i32 @__up_w_noop_i32_0()")
+        s = s.replace("call i64 @sysconf(", "call i64 @__up_w_noop_i64_i32(")
+        s = s.replace("call ptr @dlopen(", "call ptr @__up_w_noop_ptr_2(")
+        s = s.replace("call ptr @dlsym(", "call ptr @__up_w_noop_ptr_2p(")
+        s = s.replace("call i32 @dlclose(", "call i32 @__up_w_noop_i32_1(")
+        s = s.replace("call i32 @system(", "call i32 @__up_w_noop_i32_s(")
+    }
+    # Redirect overridden runtime calls -> @up_wasm_*
+    if s.contains("@up_") {
+        s = s.replace("@up_try_push(", "@up_wasm_try_push(")
+        s = s.replace("@up_try_pop(", "@up_wasm_try_pop(")
+        s = s.replace("@up_throw_code_msg(", "@up_wasm_throw_code_msg(")
+        s = s.replace("@up_throw_error(", "@up_wasm_throw_error(")
+        s = s.replace("@up_exc_rethrow(", "@up_wasm_exc_rethrow(")
+        s = s.replace("@up_flow_fail_throw(", "@up_wasm_flow_fail_throw(")
+        s = s.replace("@up_flow_spawn(", "@up_wasm_flow_spawn(")
+        s = s.replace("@up_flow_wait_pooled(", "@up_wasm_flow_wait_pooled(")
+        s = s.replace("@up_flow_pool_init(", "@up_wasm_flow_pool_init(")
+        s = s.replace("@up_flow_pool_shutdown(", "@up_wasm_flow_pool_shutdown(")
+        s = s.replace("@up_side_new(", "@up_wasm_side_new(")
+        s = s.replace("@up_side_arg_box(", "@up_wasm_side_arg_box(")
+        s = s.replace("@up_side_yield(", "@up_wasm_side_yield(")
+        s = s.replace("@up_side_finish(", "@up_wasm_side_finish(")
+        s = s.replace("@up_side_resume(", "@up_wasm_side_resume(")
+        s = s.replace("@up_side_done(", "@up_wasm_side_done(")
+        s = s.replace("@up_time_now_ns(", "@up_wasm_time_now_ns(")
+        s = s.replace("@up_time_now_us(", "@up_wasm_time_now_us(")
+        s = s.replace("@up_time_now_ms(", "@up_wasm_time_now_ms(")
+        s = s.replace("@up_time_now_sec(", "@up_wasm_time_now_sec(")
+        s = s.replace("@up_time_sleep_ns(", "@up_wasm_time_sleep_ns(")
+        s = s.replace("@up_os_rss_bytes(", "@up_wasm_os_rss_bytes(")
+        s = s.replace("@up_os_cpu_count(", "@up_wasm_os_cpu_count(")
+        s = s.replace("@up_os_pid(", "@up_wasm_os_pid(")
+        s = s.replace("@up_os_ppid(", "@up_wasm_os_ppid(")
+        s = s.replace("@up_rand_ensure_init(", "@up_wasm_rand_ensure_init(")
+        s = s.replace("@up_file_size_path(", "@up_wasm_file_size_path(")
+        s = s.replace("@up_fs_is_dir(", "@up_wasm_fs_is_dir(")
+    }
+    return s
+}
+
+func wasmPruneCompat(compatRaw: str, mainIr: str, freestanding: bool) -> str {
+    pre = StrBuf()
+    fnNames = list<str>()
+    fnBody = list<str>()
+    byName = Map<str, int>()
+
+    n = len(compatRaw)
+    sp = compatRaw.readN(0, n)
+    i = 0
+    inFn = false
+    curName = ""
+    curBuf = StrBuf()
+
+    while i < n {
+        st = i
+        while i < n && sp.byteAt(i) != 10 { i += 1 }
+        lineLen = i - st
+        lineSpan = sp.readN(st, lineLen)
+        if i < n { i += 1 }
+        lineStr = lineSpan.toStr()
+
+        if !inFn {
+            if lineSpan.startsWith("define ") {
+                dname = irParseDefNameSpan(lineSpan)
+                if dname != "" {
+                    inFn = true
+                    curName = dname
+                    curBuf = StrBuf()
+                    curBuf.append(lineStr)
+                    curBuf.append("\n")
+                    continue
+                }
+            }
+            if freestanding {
+                if lineStr.startsWith("declare ptr @malloc(") || lineStr.startsWith("declare noalias ptr @malloc(") || lineStr.startsWith("declare ptr @calloc(") || lineStr.startsWith("declare noalias ptr @calloc(") || lineStr.startsWith("declare ptr @realloc(") || lineStr.startsWith("declare i32 @strlen(") || lineStr.startsWith("declare i32 @memcmp(") || lineStr.startsWith("declare ptr @memchr(") || lineStr.startsWith("declare i32 @write(") || lineStr.startsWith("declare i32 @read(") || lineStr.startsWith("declare i32 @__wasi_") || lineStr.startsWith("attributes #90") || lineStr.startsWith("attributes #91") {
+                    continue
+                }
+            }
+            pre.append(lineStr)
+            pre.append("\n")
+        } else {
+            curBuf.append(lineStr)
+            curBuf.append("\n")
+            if lineLen == 1 && sp.byteAt(st) == 125 {
+                idx = len(fnNames)
+                fnNames.push(curName)
+                fnBody.push(curBuf.str())
+                byName[curName] = idx
+                inFn = false
+                curName = ""
+            }
+        }
+    }
+
+    # BFS reachability from mainIr into compat functions
+    need = Map<str, int>()
+    queue = list<str>()
+    for fi in range(len(fnNames)) {
+        nm = fnNames[fi]
+        if mainIr.contains(nm + "(") || mainIr.contains(nm + " ") || mainIr.contains(nm + ",") {
+            need[nm] = 1
+            queue.push(nm)
+        }
+    }
+    qi = 0
+    while qi < len(queue) {
+        cur = queue[qi]
+        qi += 1
+        body = fnBody[byName[cur]]
+        for fi in range(len(fnNames)) {
+            nm = fnNames[fi]
+            if !need.has(nm) && (body.contains(nm + "(") || body.contains(nm + " ") || body.contains(nm + ",")) {
+                need[nm] = 1
+                queue.push(nm)
+            }
+        }
+    }
+
+    # Filter WASI imports if unused so compute-only WASM modules stay minimal
+    usedBody = StrBuf()
+    for fi in range(len(fnNames)) {
+        if need.has(fnNames[fi]) {
+            usedBody.append(fnBody[fi])
+            usedBody.append("\n")
+        }
+    }
+    usedStr = usedBody.str()
+    preRaw = pre.str()
+    out = StrBuf()
+    pn = len(preRaw)
+    psp = preRaw.readN(0, pn)
+    pi = 0
+    while pi < pn {
+        pst = pi
+        while pi < pn && psp.byteAt(pi) != 10 { pi += 1 }
+        pl = psp.readN(pst, pi - pst).toStr()
+        if pi < pn { pi += 1 }
+        if pl.contains("@__wasi_clock_time_get(") && !usedStr.contains("@__wasi_clock_time_get(") { continue }
+        if pl.contains("@__wasi_random_get(") && !usedStr.contains("@__wasi_random_get(") { continue }
+        if pl.contains("@regexec(") && !usedStr.contains("@regexec(") { continue }
+        if pl.contains("@stat(") && !usedStr.contains("@stat(") { continue }
+        if pl.contains("@open(") && !usedStr.contains("@open(") && !mainIr.contains("@open(") { continue }
+        if pl.contains("@fread(") && !usedStr.contains("@fread(") { continue }
+        if pl.contains("@getcwd(") && !usedStr.contains("@getcwd(") { continue }
+        if pl.contains("@gethostname(") && !usedStr.contains("@gethostname(") { continue }
+        if (pl.contains("@up_g_warena_") || pl.contains("%UpWasmArena")) && !usedStr.contains("@up_wasm_arena_") { continue }
+        out.append(pl)
+        out.append("\n")
+    }
+    out.append(usedStr)
+    return out.str()
+}
+
+func wasmLowerIr(ir: str, target: str, exportedFns: list<str>) -> str {
+    freestanding = wasmIsFreestanding(target)
+    out = StrBuf()
+    out.append("source_filename = \"up_wasm.ll\"\n")
+    out.append("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20\"\n")
+    if freestanding {
+        out.append("target triple = \"wasm32-unknown-unknown\"\n")
+    } else {
+        out.append("target triple = \"wasm32-unknown-wasi\"\n")
+        out.append("declare i32 @snprintf(ptr, i32, ptr, ...)\n")
+    }
+
+    exportSet = Map<str, int>()
+    for ei in range(len(exportedFns)) {
+        exportSet["@u_" + exportedFns[ei]] = ei + 1
+    }
+    exportAttrs = StrBuf()
+
+    n = len(ir)
+    sp = ir.readN(0, n)
+    i = 0
+    skippingFn = false
+    tmpId = 0
+
+    while i < n {
+        st = i
+        while i < n && sp.byteAt(i) != 10 { i += 1 }
+        lineLen = i - st
+        lineSpan = sp.readN(st, lineLen)
+        if i < n { i += 1 }
+
+        if skippingFn {
+            if lineLen == 1 && sp.byteAt(st) == 125 {
+                skippingFn = false
+            }
+            continue
+        }
+
+        if lineSpan.startsWith("define ") {
+            dname = irParseDefNameSpan(lineSpan)
+            if wasmIsOverriddenDef(dname) {
+                skippingFn = true
+                continue
+            }
+            if freestanding && dname == "@main" {
+                skippingFn = true
+                continue
+            }
+            lineStr = lineSpan.toStr()
+            if exportSet.has(dname) {
+                exName = dname.slice(3, len(dname))
+                attrId = 940 + exportSet[dname]
+                lineStr = lineStr.replace("define internal ", "define ")
+                bracePos = lineStr.indexOf("{")
+                if bracePos > 0 {
+                    lineStr = lineStr.slice(0, bracePos) + "#" + str(attrId) + " " + lineStr.slice(bracePos, len(lineStr))
+                    exportAttrs.append("attributes #" + str(attrId) + " = { \"wasm-export-name\"=\"" + exName + "\" }\n")
+                }
+            }
+            out.append(lineStr)
+            out.append("\n")
+            continue
+        }
+
+        if lineSpan.startsWith("target datalayout") || lineSpan.startsWith("target triple") || lineSpan.startsWith("source_filename") {
+            continue
+        }
+
+        lineStr = lineSpan.toStr()
+        if wasmShouldDropDeclare(lineStr, freestanding) {
+            continue
+        }
+
+        tmpId += 1
+        out.append(wasmRewriteLine(lineStr, tmpId))
+        out.append("\n")
+    }
+
+    mainBody = out.str()
+    if mainBody.contains("@up_wasm_arena_alloc(") {
+        mainBody = mainBody.replace("call i32 @up_scope_enter()", "call i32 @up_wasm_scope_enter()")
+        mainBody = mainBody.replace("call void @up_scope_exit(", "call void @up_wasm_scope_exit(")
+    }
+    finalOut = StrBuf()
+    finalOut.append(mainBody)
+
+    # Append demand-pruned wasm32 compatibility layer
+    rdir = irFindRuntimeDir()
+    compatPath = rdir + "/18_wasm_compat.ll"
+    if file.exists(compatPath) {
+        compatRaw = file.readAll(compatPath)
+        finalOut.append("\n")
+        finalOut.append(wasmPruneCompat(compatRaw, mainBody, freestanding))
+    }
+    if freestanding {
+        fsPath = rdir + "/19_wasm_freestanding.ll"
+        if file.exists(fsPath) {
+            finalOut.append("\n")
+            finalOut.append(file.readAll(fsPath))
+            finalOut.append("\n")
+        }
+    }
+
+    if len(exportAttrs.str()) > 0 {
+        finalOut.append("\n")
+        finalOut.append(exportAttrs.str())
+    }
+    return finalOut.str()
+}

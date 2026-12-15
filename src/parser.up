@@ -23,6 +23,7 @@ class Parser {
     emptyS: list<str>
     emptyT: list<str>
     inWithHeader: bool
+    inCondHeader: bool
     typeAliases: Map<str, str>
 
     func init(toks: list<Tok>) {
@@ -44,6 +45,7 @@ class Parser {
         this.emptyS = list<str>()
         this.emptyT = list<str>()
         this.inWithHeader = false
+        this.inCondHeader = false
         this.typeAliases = Map<str, str>()
     }
 
@@ -240,16 +242,22 @@ class Parser {
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
-        # Tuple type `(A, B)` or Function type `(A, B) -> R`
+        # Tuple type `(A, B)` or Function type `(A, B) -> R` or grouped `(T)`
         if t.kind == TokKind.LParen {
             this.adv()
             inner = ""
             idx = 0
+            hadComma = false
             while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
                 if idx > 0 { inner += "," }
                 inner += this.parseTypeStr()
                 idx += 1
-                if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                if this.cur().kind == TokKind.Comma {
+                    hadComma = true
+                    this.adv()
+                } else {
+                    break
+                }
             }
             this.expect(TokKind.RParen)
             if this.cur().kind == TokKind.Arrow {
@@ -260,6 +268,7 @@ class Parser {
                 return res
             }
             res = "(" + inner + ")"
+            if idx == 1 && !hadComma { res = inner }
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
@@ -775,9 +784,11 @@ class Parser {
         if clsName != "" {
             this.pushS(fid, "this")
             this.pushT(fid, clsName)
+            this.pushKid(fid, -1)
         } else if recvType != "" {
             this.pushS(fid, "it")
             this.pushT(fid, recvType)
+            this.pushKid(fid, -1)
         }
         while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
             pname = this.expect(TokKind.Ident).val
@@ -786,8 +797,17 @@ class Parser {
                 this.adv()
                 ptype = this.parseTypeStr()
             }
+            defExpr = -1
+            if this.cur().kind == TokKind.Assign {
+                this.adv()
+                prevCond = this.inCondHeader
+                this.inCondHeader = false
+                defExpr = this.parseExpr()
+                this.inCondHeader = prevCond
+            }
             this.pushS(fid, pname)
             this.pushT(fid, ptype)
+            this.pushKid(fid, defExpr)
             if this.cur().kind == TokKind.Comma {
                 this.adv()
             } else {
@@ -985,9 +1005,12 @@ class Parser {
         if t.kind == TokKind.KwWith {
             this.adv()
             prevWith = this.inWithHeader
+            prevCond = this.inCondHeader
             this.inWithHeader = true
+            this.inCondHeader = true
             re = this.parseExpr()
             this.inWithHeader = prevWith
+            this.inCondHeader = prevCond
             vname = ""
             if this.cur().kind == TokKind.KwAs {
                 this.adv()
@@ -999,7 +1022,7 @@ class Parser {
         # `match subject { pat1, pat2 => body ... _ => body }`
         if t.kind == TokKind.KwMatch {
             this.adv()
-            subj = this.parseExpr()
+            subj = this.parseCondExpr()
             this.expect(TokKind.LBrace)
             mid = this.addNode(NodeKind.MatchStmt, "", "", 0, subj, -1, -1, t.line, t.file)
             while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
@@ -1041,7 +1064,7 @@ class Parser {
         # `if cond { ... } [else ...]` or `if cond => stmt`
         if t.kind == TokKind.KwIf {
             this.adv()
-            cond = this.parseExpr()
+            cond = this.parseCondExpr()
             thenB = -1
             if this.cur().kind == TokKind.FatArrow {
                 this.adv()
@@ -1070,7 +1093,7 @@ class Parser {
         # `while cond { ... }`
         if t.kind == TokKind.KwWhile {
             this.adv()
-            cond = this.parseExpr()
+            cond = this.parseCondExpr()
             body = this.parseBlock(0)
             return this.addNode(NodeKind.WhileStmt, "", "", 0, cond, body, -1, t.line, t.file)
         }
@@ -1100,7 +1123,7 @@ class Parser {
                 body = this.parseBlock(0)
                 return this.addNode(NodeKind.ForStmt, vname, "", 0, startE, endE, body, t.line, t.file)
             }
-            iterE = this.parseExpr()
+            iterE = this.parseCondExpr()
             body = this.parseBlock(0)
             return this.addNode(NodeKind.ForStmt, vname, iname, 1, iterE, -1, body, t.line, t.file)
         }
@@ -1163,6 +1186,50 @@ class Parser {
 
     func parseExpr() -> int {
         return this.parseTernary()
+    }
+
+    func parseCondExpr() -> int {
+        prev = this.inCondHeader
+        this.inCondHeader = true
+        e = this.parseExpr()
+        this.inCondHeader = prev
+        return e
+    }
+
+    func parseCallArgs(callId: int) -> nil {
+        prevCond = this.inCondHeader
+        this.inCondHeader = false
+        while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
+            argName = ""
+            if this.cur().kind == TokKind.Ident && this.peek(1).kind == TokKind.Assign {
+                argName = this.adv().val
+                this.adv()
+            }
+            arg = this.parseExpr()
+            this.pushKid(callId, arg)
+            this.pushS(callId, argName)
+            if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+        }
+        this.inCondHeader = prevCond
+    }
+
+    func parseIfExpr(t: Tok) -> int {
+        cond = this.parseCondExpr()
+        this.expect(TokKind.LBrace)
+        thenE = this.parseExpr()
+        this.expect(TokKind.RBrace)
+        this.expect(TokKind.KwElse)
+        elseE = -1
+        if this.cur().kind == TokKind.KwIf {
+            it2 = this.adv()
+            elseE = this.parseIfExpr(it2)
+        } else {
+            this.expect(TokKind.LBrace)
+            elseE = this.parseExpr()
+            this.expect(TokKind.RBrace)
+        }
+        tid = this.addNode(NodeKind.Ternary, "", "", 0, cond, thenE, elseE, t.line, t.file)
+        return this.setSpan(tid, t)
     }
 
     func parseTernary() -> int {
@@ -1318,8 +1385,26 @@ class Parser {
         return this.parsePostfix()
     }
 
+    func isTrailingLambdaInCond() -> bool {
+        if this.cur().kind != TokKind.LBrace { return false }
+        i = this.pos + 1
+        depth = 1
+        n = len(this.toks)
+        while i < n && depth > 0 {
+            k = this.toks[i].kind
+            if k == TokKind.LBrace { depth += 1 }
+            else if k == TokKind.RBrace { depth -= 1 }
+            i += 1
+        }
+        if depth != 0 || i >= n { return false }
+        nk = this.toks[i].kind
+        return nk == TokKind.LBrace || nk == TokKind.FatArrow || nk == TokKind.Dot || nk == TokKind.And || nk == TokKind.Or || nk == TokKind.Eq || nk == TokKind.Ne || nk == TokKind.Lt || nk == TokKind.Gt || nk == TokKind.Le || nk == TokKind.Ge || nk == TokKind.RParen
+    }
+
     func parseTrailingLambda() -> int {
         t0 = this.expect(TokKind.LBrace)
+        prevCond = this.inCondHeader
+        this.inCondHeader = false
         savedPos = this.pos
         params = list<str>()
         hasArrow = false
@@ -1339,14 +1424,30 @@ class Parser {
         if !hasArrow {
             params.push("it")
         }
-        lid = this.addNode(NodeKind.Lambda, "", "", 1, -1, -1, -1, t0.line, t0.file)
+        lid = this.addNode(NodeKind.Lambda, "", "", 0, -1, -1, -1, t0.line, t0.file)
         for pi in range(len(params)) {
             this.pushS(lid, params[pi])
             this.pushT(lid, "")
         }
-        ev = this.parseExpr()
+        bid = this.addNode(NodeKind.Block, "", "", 0, -1, -1, -1, t0.line, t0.file)
+        this.setSpan(bid, t0)
+        while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+            this.skipSemi()
+            if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
+            st = this.parseStmt()
+            if st >= 0 { this.pushKid(bid, st) }
+            this.skipSemi()
+        }
         this.expect(TokKind.RBrace)
-        this.nodes[lid].a = ev
+        this.inCondHeader = prevCond
+        bn = this.nodes[bid]
+        if len(bn.kids) == 1 && this.nodes[bn.kids[0]].kind == NodeKind.ExprStmt {
+            this.nodes[lid].i1 = 1
+            this.nodes[lid].a = this.nodes[bn.kids[0]].a
+        } else {
+            this.nodes[lid].i1 = 0
+            this.nodes[lid].a = bid
+        }
         return lid
     }
 
@@ -1363,28 +1464,38 @@ class Parser {
                     cnd.col = en.col
                     cnd.startByte = en.startByte
                     cnd.endByte = en.endByte
-                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
-                        arg = this.parseExpr()
-                        this.pushKid(cid, arg)
-                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                    this.parseCallArgs(cid)
+                    rp = this.expect(TokKind.RParen)
+                    if !this.inCondHeader && this.cur().kind == TokKind.LBrace && this.cur().line == rp.line {
+                        this.pushKid(cid, this.parseTrailingLambda())
+                        this.pushS(cid, "__trailing__")
                     }
-                    this.expect(TokKind.RParen)
                     expr = cid
                     continue
                 }
                 if t.line == en.line {
                     this.adv()
                     cid2 = this.addNode(NodeKind.IndirectCall, "", "", 0, expr, -1, -1, t.line, t.file)
-                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
-                        arg2 = this.parseExpr()
-                        this.pushKid(cid2, arg2)
-                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
-                    }
+                    this.parseCallArgs(cid2)
                     this.expect(TokKind.RParen)
                     expr = cid2
                     continue
                 }
                 break
+            }
+            if !this.inCondHeader && t.kind == TokKind.LBrace {
+                enB = this.nodes[expr]
+                if enB.kind == NodeKind.Ident && t.line == enB.line {
+                    cidB = this.addNode(NodeKind.Call, enB.s1, "", 0, -1, -1, -1, enB.line, enB.file)
+                    cndB = this.nodes[cidB]
+                    cndB.col = enB.col
+                    cndB.startByte = enB.startByte
+                    cndB.endByte = enB.endByte
+                    this.pushKid(cidB, this.parseTrailingLambda())
+                    this.pushS(cidB, "__trailing__")
+                    expr = cidB
+                    continue
+                }
             }
             if t.kind == TokKind.Dot {
                 this.adv()
@@ -1419,20 +1530,18 @@ class Parser {
                     this.adv()
                     mid = this.addNode(NodeKind.MethodCall, mname, targ, 0, expr, -1, -1, mtok.line, mtok.file)
                     this.setSpan(mid, mtok)
-                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
-                        arg = this.parseExpr()
-                        this.pushKid(mid, arg)
-                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
-                    }
-                    this.expect(TokKind.RParen)
-                    if this.cur().kind == TokKind.LBrace && this.cur().line == mtok.line && (mname == "reduce" || mname == "fold") {
+                    this.parseCallArgs(mid)
+                    rpM = this.expect(TokKind.RParen)
+                    if this.cur().kind == TokKind.LBrace && this.cur().line == rpM.line && (!this.inCondHeader || ((mname == "reduce" || mname == "fold") && this.isTrailingLambdaInCond())) {
                         this.pushKid(mid, this.parseTrailingLambda())
+                        this.pushS(mid, "__trailing__")
                     }
                     expr = mid
-                } else if this.cur().kind == TokKind.LBrace && this.cur().line == mtok.line && (mname == "map" || mname == "filter" || mname == "forEach" || mname == "for_each" || mname == "any" || mname == "all" || mname == "then" || mname == "recover") {
+                } else if this.cur().kind == TokKind.LBrace && this.cur().line == mtok.line && (!this.inCondHeader || ((mname == "map" || mname == "filter" || mname == "forEach" || mname == "for_each" || mname == "any" || mname == "all" || mname == "then" || mname == "recover") && this.isTrailingLambdaInCond())) {
                     mid = this.addNode(NodeKind.MethodCall, mname, targ, 0, expr, -1, -1, mtok.line, mtok.file)
                     this.setSpan(mid, mtok)
                     this.pushKid(mid, this.parseTrailingLambda())
+                    this.pushS(mid, "__trailing__")
                     expr = mid
                 } else {
                     fid = this.addNode(NodeKind.Field, mname, "", 0, expr, -1, -1, mtok.line, mtok.file)
@@ -1461,11 +1570,7 @@ class Parser {
                     this.adv()
                     midQ = this.addNode(NodeKind.OptMethodCall, mnameQ, targQ, 0, expr, -1, -1, mtokQ.line, mtokQ.file)
                     this.setSpan(midQ, mtokQ)
-                    while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
-                        argQ = this.parseExpr()
-                        this.pushKid(midQ, argQ)
-                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
-                    }
+                    this.parseCallArgs(midQ)
                     this.expect(TokKind.RParen)
                     expr = midQ
                 } else {
@@ -1529,6 +1634,52 @@ class Parser {
         if t.kind == TokKind.KwNil {
             this.adv()
             return this.addNode(NodeKind.NilLit, "", "", 0, -1, -1, -1, t.line, t.file)
+        }
+        # `if cond { thenExpr } else { elseExpr }` expression
+        if t.kind == TokKind.KwIf {
+            this.adv()
+            return this.parseIfExpr(t)
+        }
+        # `match subj { pat1, pat2 => expr ... _ => expr }` expression
+        if t.kind == TokKind.KwMatch {
+            this.adv()
+            subj = this.parseCondExpr()
+            this.expect(TokKind.LBrace)
+            prevCondM = this.inCondHeader
+            this.inCondHeader = false
+            midM = this.addNode(NodeKind.MatchExpr, "", "", 0, subj, -1, -1, t.line, t.file)
+            while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+                this.skipSemi()
+                if this.cur().kind == TokKind.RBrace { break }
+                atM = this.cur()
+                isWildM = 0
+                armM = this.addNode(NodeKind.MatchArm, "", "", 0, -1, -1, -1, atM.line, atM.file)
+                if atM.kind == TokKind.Ident && atM.val == "_" {
+                    this.adv()
+                    isWildM = 1
+                } else {
+                    while true {
+                        patM = this.parseExpr()
+                        this.pushKid(armM, patM)
+                        if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+                    }
+                }
+                this.nodes[armM].i1 = isWildM
+                this.expect(TokKind.FatArrow)
+                if this.cur().kind == TokKind.LBrace {
+                    this.adv()
+                    this.nodes[armM].a = this.parseExpr()
+                    this.expect(TokKind.RBrace)
+                } else {
+                    this.nodes[armM].a = this.parseExpr()
+                }
+                this.pushKid(midM, armM)
+                if this.cur().kind == TokKind.Comma { this.adv() }
+                this.skipSemi()
+            }
+            this.expect(TokKind.RBrace)
+            this.inCondHeader = prevCondM
+            return midM
         }
         # SQL-like upquery expression: from x in xs [where cond] [orderby key [asc|desc]] [skip n] [take n] select proj
         if t.kind == TokKind.KwFrom {
@@ -1653,6 +1804,8 @@ class Parser {
             while len(this.errs) > saveErrLen { this.errs.pop() }
             while len(this.diags) > saveDiagLen { this.diags.pop() }
             this.adv()
+            prevCondP = this.inCondHeader
+            this.inCondHeader = false
             first = this.parseExpr()
             if this.cur().kind == TokKind.Comma {
                 tid = this.addNode(NodeKind.TupleLit, "", "", 0, -1, -1, -1, t.line, t.file)
@@ -1662,9 +1815,11 @@ class Parser {
                     if this.cur().kind == TokKind.RParen { break }
                     this.pushKid(tid, this.parseExpr())
                 }
+                this.inCondHeader = prevCondP
                 this.expect(TokKind.RParen)
                 return tid
             }
+            this.inCondHeader = prevCondP
             this.expect(TokKind.RParen)
             return first
         }

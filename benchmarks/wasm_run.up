@@ -1,0 +1,141 @@
+# Reproducible WebAssembly (wasm32-wasi) multi-language benchmark runner
+# Compiles and verifies identical stdout across up, C, Rust, and Go on Node.js WASI,
+# measuring execution time (median of 5 interleaved runs), peak linear memory, and .wasm size.
+
+import os
+import io
+import file
+import process
+
+func fmt1(v: float) -> str {
+    return v.to_float(1)
+}
+
+func fmt2(v: float) -> str {
+    return v.to_float(2)
+}
+
+func main() {
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+    runs = os.env("WASM_BENCH_RUNS")
+    if runs == "" { runs = "5" }
+
+    work = "/tmp/up-wasm-bench"
+    file.mkdir(work)
+
+    # Write minimal Node.js WASI timing & memory-page harness
+    runnerJs = """const fs = require("fs");
+const { WASI } = require("node:wasi");
+const { performance } = require("perf_hooks");
+const wasmPath = process.argv[2];
+const runs = parseInt(process.argv[3] || "5", 10);
+const captureOnly = process.argv[4] === "--stdout";
+(async () => {
+    const bytes = fs.readFileSync(wasmPath);
+    const mod = await WebAssembly.compile(bytes);
+    if (captureOnly) {
+        const wasi = new WASI({ version: "preview1", args: [wasmPath], stdout: 1, stderr: 2 });
+        const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+        wasi.start(inst);
+        return;
+    }
+    // 1 warmup run for V8 TurboFan tier-up consistency
+    {
+        const wasi = new WASI({ version: "preview1", args: [wasmPath], stdout: 1, stderr: 2 });
+        const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+        wasi.start(inst);
+    }
+    const times = [];
+    let memBytes = 0;
+    for (let i = 0; i < runs; i++) {
+        const wasi = new WASI({ version: "preview1", args: [wasmPath], stdout: 1, stderr: 2 });
+        const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+        const t0 = performance.now();
+        wasi.start(inst);
+        const t1 = performance.now();
+        times.push(t1 - t0);
+        if (inst.exports.memory && inst.exports.memory.buffer.byteLength > memBytes) {
+            memBytes = inst.exports.memory.buffer.byteLength;
+        }
+    }
+    times.sort((a, b) => a - b);
+    const med = times[Math.floor(times.length / 2)];
+    console.error(`RESULT|${med.toFixed(2)}|${memBytes}|${bytes.length}`);
+})();
+"""
+    runnerPath = work + "/runner.js"
+    file.writeAll(runnerPath, runnerJs)
+
+    benches = ["binary_trees", "nbody", "spectral_norm", "fannkuch_redux"]
+    langs = ["up", "c", "rust", "go"]
+
+    print("Building wasm32-wasi release binaries (up, C, Rust, Go)...")
+    for bi in range(len(benches)) {
+        b = benches[bi]
+        rcUp = process.exec(upBin + " build --target wasm32-wasi -O3 --no-cache benchmarks/" + b + "/up/main.up -o " + work + "/" + b + "_up.wasm >/dev/null")
+        if rcUp != 0 {
+            io.eprintln("FAILED building up " + b)
+            os.exit(1)
+        }
+        rcC = process.exec("zig cc -target wasm32-wasi -O3 -msimd128 -mbulk-memory -fno-math-errno -Wl,-z,stack-size=32768 -Wl,--gc-sections -Wl,--strip-all benchmarks/" + b + "/c/main.c -lm -o " + work + "/" + b + "_c.wasm")
+        if rcC != 0 {
+            io.eprintln("FAILED building c " + b)
+            os.exit(1)
+        }
+        rcRs = process.exec("rustc --target wasm32-wasip1 -C opt-level=3 -C lto=fat -C target-feature=+simd128,+bulk-memory -C strip=symbols benchmarks/" + b + "/rust/main.rs -o " + work + "/" + b + "_rust.wasm")
+        if rcRs != 0 {
+            io.eprintln("FAILED building rust " + b)
+            os.exit(1)
+        }
+        rcGo = process.exec("cd benchmarks/" + b + "/go && GOOS=wasip1 GOARCH=wasm go build -ldflags=\"-s -w\" -o " + work + "/" + b + "_go.wasm main.go")
+        if rcGo != 0 {
+            io.eprintln("FAILED building go " + b)
+            os.exit(1)
+        }
+    }
+
+    print("Verifying byte-for-byte stdout parity across all 4 languages...")
+    for bi in range(len(benches)) {
+        b = benches[bi]
+        refOut = process.capture("node " + runnerPath + " " + work + "/" + b + "_c.wasm 1 --stdout 2>/dev/null")
+        for li in range(len(langs)) {
+            lang = langs[li]
+            got = process.capture("node " + runnerPath + " " + work + "/" + b + "_" + lang + ".wasm 1 --stdout 2>/dev/null")
+            if got != refOut {
+                io.eprintln("OUTPUT MISMATCH on " + b + " (" + lang + " vs c)")
+                os.exit(1)
+            }
+        }
+        print("  [OK] " + b + " (up == c == rust == go)")
+    }
+
+    print("")
+    print("| Benchmark | Language | Time (ms) | Peak Linear Memory | WASM Pages | Binary Size |")
+    print("|---|---|---:|---:|---:|---:|")
+    for bi in range(len(benches)) {
+        b = benches[bi]
+        for li in range(len(langs)) {
+            lang = langs[li]
+            wpath = work + "/" + b + "_" + lang + ".wasm"
+            raw = process.capture("node " + runnerPath + " " + wpath + " " + runs + " 2>&1 >/dev/null")
+            lines = raw.split("\n")
+            resLine = ""
+            for k in range(len(lines)) {
+                if lines[k].startsWith("RESULT|") { resLine = lines[k] }
+            }
+            parts = resLine.split("|")
+            if len(parts) < 4 {
+                io.eprintln("Missing RESULT for " + b + " " + lang)
+                os.exit(1)
+            }
+            tStr = parts[1]
+            memBytes = int(parts[2])
+            szBytes = int(parts[3])
+            pages = memBytes / 65536
+            memKib = float(memBytes) / 1024.0
+            szKib = float(szBytes) / 1024.0
+            print("| `" + b + "` | `" + lang + "` | " + tStr + " | " + fmt1(memKib) + " KiB | " + str(pages) + " | " + fmt1(szKib) + " KiB |")
+        }
+    }
+}

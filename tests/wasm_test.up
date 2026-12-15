@@ -1,0 +1,576 @@
+# Comprehensive WebAssembly (wasm32-wasi & wasm32-freestanding) Compiler & End-to-End Tests
+# Covers:
+#   1. Direct unit tests for src/wasm_lower.up (target detection, ABI lowering, pruning, freestanding exports)
+#   2. Full-language wasm32-wasi execution tests (classes, inheritance, arena classes, casting, collections,
+#      closures, upquery, enum/match, try/catch/finally/throw, upflow, side, json, regex, crypto, time,
+#      WASI file I/O with preopens, os.args/env/platform/rssBytes, and 0-leak scope verification)
+#   3. Zero-import wasm32-freestanding browser reactor exports (@wasm.export, auto-exports, memory reuse,
+#      up_wasm_alloc/up_wasm_free) and optimization levels (-O0, -O2, -O3, -Os)
+
+import os
+import file
+import process
+import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmIsOverriddenDef, wasmShouldDropDeclare, wasmRewriteSnprintfLine, wasmRewriteLine, wasmPruneCompat, wasmLowerIr from src.wasm_lower
+
+func findUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" { return envBin }
+    return "up"
+}
+
+func hasNodeWasi() -> bool {
+    return process.exec("node -e \"require('node:wasi')\" >/dev/null 2>&1") == 0
+}
+
+test "wasm target detection and normalization" {
+    assert(!wasmIsTarget(""))
+    assert(!wasmIsTarget("x86_64-linux-gnu"))
+    assert(wasmIsTarget("wasi"))
+    assert(wasmIsTarget("WASI"))
+    assert(wasmIsTarget("wasm32"))
+    assert(wasmIsTarget("wasm32-wasi"))
+    assert(wasmIsTarget("wasm32-wasip1"))
+    assert(wasmIsTarget("wasm32-freestanding"))
+    assert(wasmIsTarget("wasm32-unknown-unknown"))
+
+    assert(!wasmIsFreestanding(""))
+    assert(!wasmIsFreestanding("wasi"))
+    assert(!wasmIsFreestanding("wasm32-wasi"))
+    assert(!wasmIsFreestanding("wasm32-wasip1"))
+    assert(wasmIsFreestanding("wasm32"))
+    assert(wasmIsFreestanding("wasm32-freestanding"))
+    assert(wasmIsFreestanding("wasm32-unknown-unknown"))
+
+    assert(wasmNormalizeTarget("wasi") == "wasm32-wasi")
+    assert(wasmNormalizeTarget("wasm32-wasip1") == "wasm32-wasi")
+    assert(wasmNormalizeTarget("wasm32") == "wasm32-freestanding")
+    assert(wasmNormalizeTarget("wasm32-unknown-unknown") == "wasm32-freestanding")
+    assert(wasmNormalizeTarget("aarch64-linux-gnu") == "aarch64-linux-gnu")
+}
+
+test "wasm overridden runtime definitions and declare filtering" {
+    assert(wasmIsOverriddenDef("@up_try_push"))
+    assert(wasmIsOverriddenDef("@up_throw_error"))
+    assert(wasmIsOverriddenDef("@up_flow_spawn"))
+    assert(wasmIsOverriddenDef("@up_side_new"))
+    assert(wasmIsOverriddenDef("@up_time_now_ns"))
+    assert(wasmIsOverriddenDef("@up_os_rss_bytes"))
+    assert(wasmIsOverriddenDef("@up_rand_ensure_init"))
+    assert(wasmIsOverriddenDef("@up_file_size_path"))
+    assert(wasmIsOverriddenDef("@up_fs_is_dir"))
+    assert(!wasmIsOverriddenDef("@u_main"))
+    assert(!wasmIsOverriddenDef("@up_alloc"))
+
+    assert(!wasmShouldDropDeclare("define void @u_main() {", false))
+    assert(wasmShouldDropDeclare("declare ptr @malloc(i64)", false))
+    assert(wasmShouldDropDeclare("declare ptr @memcpy(ptr, ptr, i64)", false))
+    assert(wasmShouldDropDeclare("declare i64 @strlen(ptr)", false))
+    assert(wasmShouldDropDeclare("declare i32 @snprintf(ptr, i64, ptr, ...)", false))
+    assert(wasmShouldDropDeclare("declare i64 @fread(ptr, i64, i64, ptr)", false))
+    assert(wasmShouldDropDeclare("declare i32 @regexec(ptr, ptr, i64, ptr, i32)", false))
+    assert(wasmShouldDropDeclare("declare i32 @pthread_mutex_lock(ptr)", false))
+    assert(wasmShouldDropDeclare("declare i32 @open(ptr, i32, ...)", false))
+    assert(wasmShouldDropDeclare("declare i32 @epoll_create1(i32)", false))
+    assert(wasmShouldDropDeclare("declare i32 @fork()", false))
+    assert(wasmShouldDropDeclare("declare i32 @posix_openpt(i32)", false))
+    assert(wasmShouldDropDeclare("declare i32 @tcgetattr(i32, ptr)", false))
+    assert(wasmShouldDropDeclare("declare ptr @popen(ptr, ptr)", false))
+
+    assert(!wasmShouldDropDeclare("declare void @free(ptr)", false))
+    assert(!wasmShouldDropDeclare("declare i32 @printf(ptr, ...)", false))
+    assert(wasmShouldDropDeclare("declare void @free(ptr)", true))
+    assert(wasmShouldDropDeclare("declare i32 @printf(ptr, ...)", true))
+    assert(wasmShouldDropDeclare("declare i32 @__wasi_clock_time_get(i32, i64, ptr)", true))
+    assert(!wasmShouldDropDeclare("declare double @llvm.sqrt.f64(double)", true))
+}
+
+test "wasm snprintf and line-level IR ABI rewrites" {
+    assert(wasmRewriteSnprintfLine("  %x = add i64 1, 2", 1) == "  %x = add i64 1, 2")
+    sConst = wasmRewriteSnprintfLine("  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 256, ptr @.f, i64 %v)", 1)
+    assert(sConst.contains("(ptr, i32, ptr, ...) @snprintf(ptr %b, i32 256, ptr @.f"))
+
+    sSsa = wasmRewriteSnprintfLine("  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 %cap, ptr @.f)", 7)
+    assert(sSsa.contains("%__wsn_7 = trunc i64 %cap to i32"))
+    assert(sSsa.contains("i32 %__wsn_7, ptr @.f"))
+
+    sAlready = wasmRewriteSnprintfLine("  %n = call i32 (ptr, i32, ptr, ...) @snprintf(ptr %b, i32 64, ptr @.f)", 2)
+    assert(sAlready.contains("i32 64"))
+
+    assert(!wasmRewriteLine("@g = internal thread_local global i32 0", 1).contains("thread_local"))
+    assert(wasmRewriteLine("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", 1).contains("wasm32\\00"))
+    assert(wasmRewriteLine("  %p = call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", 1).contains("i64 6"))
+    assert(wasmRewriteLine("  %p = lshr i32 %idx, 12", 1).contains("lshr i32 %idx, 7"))
+    assert(wasmRewriteLine("  %o = and i32 %idx, 4095", 1).contains("and i32 %idx, 127"))
+    assert(wasmRewriteLine("  %p = lshr i32 %nidx, 12", 1).contains("lshr i32 %nidx, 7"))
+    assert(wasmRewriteLine("  %pg = call ptr @calloc(i64 4096, i64 32)", 1).contains("@__up_w_calloc(i64 128, i64 32)"))
+    assert(wasmRewriteLine("@up_g_stdout_buf = internal global [16384 x i8] zeroinitializer", 1).contains("[2048 x i8]"))
+    assert(wasmRewriteLine("  %full = icmp uge i64 %pos, 16384", 1).contains("2048"))
+    assert(wasmRewriteLine("  %fits = icmp ule i64 %end, 16384", 1).contains("2048"))
+    assert(wasmRewriteLine("  %big = icmp uge i64 %n, 16384", 1).contains("2048"))
+    assert(wasmRewriteLine("  %nm = getelementptr i8, ptr %ent, i64 19", 1).contains("i64 9"))
+
+    assert(wasmRewriteLine("  %a = call ptr @malloc(i64 16)", 1).contains("@__up_w_malloc("))
+    assert(wasmRewriteLine("  %a = call ptr @calloc(i64 4, i64 8)", 1).contains("@__up_w_calloc("))
+    assert(wasmRewriteLine("  %a = call ptr @realloc(ptr %p, i64 32)", 1).contains("@__up_w_realloc("))
+    assert(wasmRewriteLine("  %a = call ptr @memcpy(ptr %d, ptr %s, i64 8)", 1).contains("@__up_w_memcpy("))
+    assert(wasmRewriteLine("  %a = call ptr @memmove(ptr %d, ptr %s, i64 8)", 1).contains("@__up_w_memmove("))
+    assert(wasmRewriteLine("  %a = call ptr @memset(ptr %d, i32 0, i64 8)", 1).contains("@__up_w_memset("))
+    assert(wasmRewriteLine("  %a = call i64 @strlen(ptr %s)", 1).contains("@__up_w_strlen("))
+    assert(wasmRewriteLine("  %a = call i32 @memcmp(ptr %a, ptr %b, i64 4)", 1).contains("@__up_w_memcmp("))
+    assert(wasmRewriteLine("  %a = call ptr @memchr(ptr %a, i32 10, i64 4)", 1).contains("@__up_w_memchr("))
+    assert(wasmRewriteLine("  %a = call i64 @write(i32 1, ptr %b, i64 4)", 1).contains("@__up_w_write("))
+    assert(wasmRewriteLine("  %a = call i64 @read(i32 0, ptr %b, i64 4)", 1).contains("@__up_w_read("))
+    assert(wasmRewriteLine("  %a = call i64 @fread(ptr %b, i64 1, i64 4, ptr %f)", 1).contains("@__up_w_fread("))
+    assert(wasmRewriteLine("  %a = call ptr @getcwd(ptr %b, i64 64)", 1).contains("@__up_w_getcwd("))
+    assert(wasmRewriteLine("  %a = call i32 @gethostname(ptr %b, i64 64)", 1).contains("@__up_w_gethostname("))
+    assert(wasmRewriteLine("  %a = call i32 @regexec(ptr %r, ptr %s, i64 1, ptr %m, i32 0)", 1).contains("@__up_w_regexec("))
+    assert(wasmRewriteLine("  %fd = call i32 (ptr, i32, ...) @open(ptr %p, i32 577, i32 420)", 1).contains("@__up_w_open("))
+    assert(wasmRewriteLine("  %a = call i32 @pthread_mutex_lock(ptr %m)", 1).contains("@__up_w_noop_i32_1("))
+    assert(wasmRewriteLine("  %a = call i32 @sched_yield()", 1).contains("@__up_w_noop_i32_0()"))
+    assert(wasmRewriteLine("  %a = call i64 @sysconf(i32 84)", 1).contains("@__up_w_noop_i64_i32("))
+    assert(wasmRewriteLine("  %a = call ptr @dlopen(ptr %p, i32 1)", 1).contains("@__up_w_noop_ptr_2("))
+    assert(wasmRewriteLine("  %a = call i32 @system(ptr %p)", 1).contains("@__up_w_noop_i32_s("))
+    assert(wasmRewriteLine("  %a = call i64 @up_time_now_ns()", 1).contains("@up_wasm_time_now_ns("))
+    assert(wasmRewriteLine("  call void @up_try_push(ptr %b)", 1).contains("@up_wasm_try_push("))
+    assert(wasmRewriteLine("  %f = call ptr @up_flow_spawn(ptr %fn, ptr %a)", 1).contains("@up_wasm_flow_spawn("))
+    assert(wasmRewriteLine("  %s = call i64 @up_side_new(ptr %fn, ptr %a, i32 1, i32 1)", 1).contains("@up_wasm_side_new("))
+}
+
+test "wasm compat pruner and full IR lowering for WASI and freestanding" {
+    compatSample = """declare noalias ptr @malloc(i32)
+declare i32 @__wasi_clock_time_get(i32, i64, ptr) #90
+declare i32 @__wasi_random_get(ptr, i32) #91
+declare i32 @regexec(ptr, ptr, i32, ptr, i32)
+declare i32 @stat(ptr, ptr)
+declare i32 @open(ptr, i32, ...)
+declare i32 @fread(ptr, i32, i32, ptr)
+declare ptr @getcwd(ptr, i32)
+declare i32 @gethostname(ptr, i32)
+@up_g_warena_head = internal global ptr null, align 4
+attributes #90 = { "wasm-import-module"="wasi_snapshot_preview1" }
+
+define internal i64 @helper_a() {
+  %x = call i64 @helper_b()
+  ret i64 %x
+}
+
+define internal i64 @helper_b() {
+  ret i64 42
+}
+
+define internal i64 @unused_fn() {
+  ret i64 99
+}
+"""
+    prunedWasi = wasmPruneCompat(compatSample, "  %r = call i64 @helper_a()\n", false)
+    assert(prunedWasi.contains("@helper_a"))
+    assert(prunedWasi.contains("@helper_b"))
+    assert(!prunedWasi.contains("@unused_fn"))
+    assert(!prunedWasi.contains("@__wasi_clock_time_get"))
+    assert(!prunedWasi.contains("@up_g_warena_head"))
+
+    prunedFs = wasmPruneCompat(compatSample, "  %r = call i64 @helper_a()\n", true)
+    assert(!prunedFs.contains("declare noalias ptr @malloc("))
+    assert(!prunedFs.contains("attributes #90"))
+    assert(prunedFs.contains("@helper_a"))
+
+    fakeIr = """source_filename = "test.ll"
+target datalayout = "e-m:e-p270:32:32"
+target triple = "x86_64-pc-linux-gnu"
+declare ptr @malloc(i64)
+declare void @free(ptr)
+
+define internal i64 @up_time_now_ns() {
+  ret i64 0
+}
+
+define internal i64 @u_add(i64 %a, i64 %b) {
+  %sc = call i32 @up_scope_enter()
+  %p = call ptr @up_wasm_arena_alloc(i32 8)
+  %s = add i64 %a, %b
+  call void @up_scope_exit(i32 %sc)
+  ret i64 %s
+}
+
+define i32 @main(i32 %argc, ptr %argv) {
+  ret i32 0
+}
+"""
+    wasiIr = wasmLowerIr(fakeIr, "wasm32-wasi", list<str>())
+    assert(wasiIr.contains("target triple = \"wasm32-unknown-wasi\""))
+    assert(!wasiIr.contains("define internal i64 @up_time_now_ns("))
+    assert(wasiIr.contains("call i32 @up_wasm_scope_enter()"))
+    assert(wasiIr.contains("call void @up_wasm_scope_exit("))
+    assert(wasiIr.contains("define i32 @main("))
+
+    fsIr = wasmLowerIr(fakeIr, "wasm32-freestanding", ["add"])
+    assert(fsIr.contains("target triple = \"wasm32-unknown-unknown\""))
+    assert(!fsIr.contains("define i32 @main("))
+    assert(fsIr.contains("define i64 @u_add("))
+    assert(fsIr.contains("\"wasm-export-name\"=\"add\""))
+}
+
+test "wasm32-wasi end-to-end full language features, WASI fs, and 0-leak verification" {
+    if !hasNodeWasi() { return }
+    upBin = findUpBin()
+    work = "/tmp/up-wasm-e2e-test"
+    file.mkdir(work)
+    preDir = work + "/sandbox"
+    file.mkdir(preDir)
+
+    src = """import os
+import file
+import json
+import regex
+import crypto
+import time
+import math
+
+enum Color { Red = 1, Green = 2, Blue = 3 }
+enum Status { Ok = "ok", Err = "err" }
+
+class Animal {
+    name: str
+    func init(name: str) { this.name = name }
+    func speak() -> str { return this.name + ":?" }
+}
+
+class Dog : Animal {
+    power: int
+    func init(name: str, power: int) {
+        this.name = name
+        this.power = power
+    }
+    func speak() -> str { return this.name + ":woof:" + str(this.power) }
+}
+
+# Arena-eligible value-graph class (no deinit, no inheritance, primitive/self fields)
+class Node {
+    val: int
+    left: Node? = nil
+    right: Node? = nil
+    func init(v: int, l: Node?, r: Node?) {
+        this.val = v
+        this.left = l
+        this.right = r
+    }
+}
+
+func makeTree(d: int) -> Node {
+    if d == 0 { return Node(1, nil, nil) }
+    return Node(1, makeTree(d - 1), makeTree(d - 1))
+}
+
+func sumTree(n: Node?) -> int {
+    if n == nil { return 0 }
+    return n.val + sumTree(n.left) + sumTree(n.right)
+}
+
+# Non-arena class with deterministic deinit
+class Resource {
+    tag: str
+    log: [str]
+    func init(tag: str, log: [str]) {
+        this.tag = tag
+        this.log = log
+    }
+    func deinit() {
+        this.log.push("deinit:" + this.tag)
+    }
+}
+
+func mightFail(x: int) -> int {
+    if x < 0 { throw Error(42, "neg:" + str(x)) }
+    return x * 2
+}
+
+func innerThrow(x: int) -> int {
+    return mightFail(x) + 1
+}
+
+side func genFib(limit: int) -> int {
+    a = 0
+    b = 1
+    for i in range(limit) {
+        down a
+        t = a + b
+        a = b
+        b = t
+    }
+    return 0
+}
+
+func workFlow(n: int) -> int {
+    s = 0
+    for i in range(1, n + 1) { s += i }
+    return s
+}
+
+func main() {
+    # 1. Platform, args, env, memory stats
+    assert(os.platform() == "wasm32")
+    assert(os.env("UP_WASM_TEST_ENV") == "hello_wasi")
+    assert(len(os.args()) >= 2 && os.args()[1] == "arg_ok")
+    assert(os.rssBytes() >= 65536)
+
+    # 2. Inheritance, casting (as / as? / is), flow narrowing, int <-> float boundary
+    a: Animal = Dog("Rex", 7)
+    assert(a.speak() == "Rex:?")
+    assert(a is Dog)
+    narrowed = ""
+    if a is Dog {
+        narrowed = a.speak()
+    }
+    assert(narrowed == "Rex:woof:7")
+    d = a as Dog
+    assert(d.power == 7 && d.speak() == "Rex:woof:7")
+    maybeD = a as? Dog
+    assert(maybeD != nil)
+    fval: float = 3.9
+    ival: int = fval as int
+    assert(ival == 3)
+
+    # 3. Arena value-graph tree allocation + scoped teardown
+    {
+        t = makeTree(8)
+        assert(sumTree(t) == 511)
+    }
+
+    # 4. Deterministic LIFO deinit
+    dlog = list<str>()
+    {
+        r1 = Resource("A", dlog)
+        r2 = Resource("B", dlog)
+    }
+    assert(len(dlog) == 2 && dlog[0] == "deinit:B" && dlog[1] == "deinit:A")
+
+    # 5. Collections, closures, pipelines, upquery, enum, match
+    nums = [1, 2, 3, 4, 5, 6]
+    base = 10
+    adder = func(x: int) -> int { return x + base }
+    assert(adder(5) == 15)
+    evens = from x in nums where x % 2 == 0 select x * 10
+    assert(len(evens) == 3 && evens[0] == 20 && evens[2] == 60)
+
+    mp = Map<str, int>()
+    mp["k1"] = 100
+    mp["k2"] = 200
+    assert(mp["k1"] + mp["k2"] == 300)
+    st = Set<int>()
+    st.add(7); st.add(7); st.add(9)
+    assert(len(st) == 2 && st.has(9))
+
+    c = Color.Green
+    cv = match c {
+        Color.Red => 10
+        Color.Green => 20
+        Color.Blue => 30
+    }
+    assert(cv == 20)
+    assert(Status.Ok == "ok")
+
+    # 6. Structured exceptions (cross-function throw, catch, finally, bad cast)
+    caught = ""
+    finRan = false
+    try {
+        _ = innerThrow(-5)
+    } catch e {
+        caught = e.message()
+        assert(e.code() == 42)
+    } finally {
+        finRan = true
+    }
+    assert(caught == "neg:-5" && finRan)
+
+    castCaught = false
+    baseA = Animal("Plain")
+    try {
+        _ = baseA as Dog
+    } catch e {
+        castCaught = true
+    }
+    assert(castCaught)
+
+    # 7. Cooperative upflow & portable side coroutine
+    f1 = up workFlow(10)
+    f2 = up workFlow(20)
+    assert((down f1) + (down f2) == 265)
+
+    g = side genFib(7)
+    fibSum = 0
+    while !g.done() {
+        fibSum += g.next()
+    }
+    assert(fibSum == 20)
+
+    # 8. JSON (including unboxed boundary extraction), Regex, Crypto, Time, Math
+    doc = json.parse("{\\\"n\\\": 42, \\\"pi\\\": 3.5, \\\"ok\\\": true, \\\"name\\\": \\\"up\\\"}")
+    jn: int = doc["n"] as int
+    jpi: float = doc["pi"] as float
+    jok: bool = doc["ok"] as bool
+    jnm: str = doc["name"] as str
+    assert(jn == 42 && jpi == 3.5 && jok == true && jnm == "up")
+
+    re = regex.compile("[0-9]+")
+    assert(re.isValid())
+    assert(re.isMatch("id=12345"))
+    assert(re.find("id=12345") == "12345")
+    assert(re.count("a1b22c333") == 3)
+    assert(re.replaceAll("a1b22", "#") == "a#b#")
+
+    assert(crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(time.nowNs() > 0)
+    assert(sqrt(81.0) == 9.0)
+
+    # 9. WASI File I/O inside preopened directory
+    p = "/sandbox/hello.txt"
+    assert(file.writeAll(p, "wasm_file_ok") == 12)
+    assert(file.exists(p))
+    assert(file.readAll(p) == "wasm_file_ok")
+    assert(file.size(p) == 12)
+    assert(file.isDir("/sandbox"))
+    assert(!file.isDir(p))
+    file.mkdir("/sandbox/sub")
+    assert(file.isDir("/sandbox/sub"))
+    entries = file.listDir("/sandbox")
+    assert(len(entries) >= 2)
+    _ = file.remove(p)
+    assert(!file.exists(p))
+
+    print("WASM_FULL_SUITE_OK")
+}
+"""
+    srcPath = work + "/full_suite.up"
+    wasmPath = work + "/full_suite.wasm"
+    file.writeAll(srcPath, src)
+
+    # Build with -O2 and run on Node WASI with preopened /sandbox
+    rcB = process.exec(upBin + " build --target wasm32-wasi -O2 --no-cache " + srcPath + " -o " + wasmPath + " >/dev/null")
+    assert(rcB == 0)
+    assert(file.exists(wasmPath))
+
+    runJs = work + "/run_wasi.js"
+    file.writeAll(runJs, """const fs = require("fs");
+const { WASI } = require("node:wasi");
+(async () => {
+    const bytes = fs.readFileSync(process.argv[2]);
+    const mod = await WebAssembly.compile(bytes);
+    const wasi = new WASI({
+        version: "preview1",
+        args: ["full_suite.wasm", "arg_ok"],
+        env: { UP_WASM_TEST_ENV: "hello_wasi", UP_LEAK_STRICT: "1" },
+        preopens: { "/sandbox": process.argv[3] },
+        stdout: 1,
+        stderr: 2,
+    });
+    const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+    wasi.start(inst);
+})();
+""")
+    out = process.capture("node " + runJs + " " + wasmPath + " " + preDir + " 2>&1")
+    assert(out.contains("WASM_FULL_SUITE_OK"))
+    assert(!out.contains("memory leak detected"))
+}
+
+test "wasm32 freestanding zero-import browser exports and bounded memory" {
+    if !hasNodeWasi() { return }
+    upBin = findUpBin()
+    work = "/tmp/up-wasm-fs-test"
+    file.mkdir(work)
+
+    src = """class Pair {
+    a: int
+    b: int
+    func init(a: int, b: int) { this.a = a; this.b = b }
+}
+
+@wasm.export
+func add(a: int, b: int) -> int {
+    return a + b
+}
+
+@wasm.export
+func fib(n: int) -> int {
+    if n <= 1 { return n }
+    a = 0
+    b = 1
+    for i in range(2, n + 1) {
+        c = a + b
+        a = b
+        b = c
+    }
+    return b
+}
+
+@wasm.export
+func sumAlloc(n: int) -> int {
+    xs = list<int>()
+    for i in range(1, n + 1) {
+        p = Pair(i, i * 2)
+        xs.push(p.a + p.b)
+    }
+    s = 0
+    for i in range(len(xs)) { s += xs[i] }
+    return s
+}
+
+@wasm.export
+func hypot2(x: float, y: float) -> float {
+    return sqrt(x * x + y * y)
+}
+"""
+    srcPath = work + "/browser.up"
+    wasmPath = work + "/browser.wasm"
+    file.writeAll(srcPath, src)
+
+    # Test --target wasm32 (alias for wasm32-freestanding) and -Os size optimization
+    rc = process.exec(upBin + " build --target wasm32 -Os --no-cache " + srcPath + " -o " + wasmPath + " >/dev/null")
+    assert(rc == 0)
+
+    runJs = work + "/run_browser.js"
+    file.writeAll(runJs, """const fs = require("fs");
+(async () => {
+    const bytes = fs.readFileSync(process.argv[2]);
+    const mod = await WebAssembly.compile(bytes);
+    const imports = WebAssembly.Module.imports(mod);
+    if (imports.length !== 0) {
+        console.error("EXPECTED 0 IMPORTS, GOT:", imports);
+        process.exit(2);
+    }
+    const inst = await WebAssembly.instantiate(mod, {});
+    const ex = inst.exports;
+    if (ex.add(19n, 23n) !== 42n) process.exit(3);
+    if (ex.fib(30n) !== 832040n) process.exit(4);
+    if (Math.abs(ex.hypot2(3.0, 4.0) - 5.0) > 1e-9) process.exit(5);
+    const first = ex.sumAlloc(100n);
+    if (first !== 15150n) process.exit(6);
+    const memBefore = ex.memory.buffer.byteLength;
+    for (let i = 0; i < 100; i++) {
+        if (ex.sumAlloc(100n) !== 15150n) process.exit(7);
+    }
+    const memAfter = ex.memory.buffer.byteLength;
+    if (memAfter !== memBefore) {
+        console.error("MEMORY GREW:", memBefore, "->", memAfter);
+        process.exit(8);
+    }
+    // Verify exported raw allocator bridge
+    const ptr = ex.up_wasm_alloc(64);
+    if (ptr <= 0) process.exit(9);
+    ex.up_wasm_free(ptr);
+    console.log("BROWSER_ZERO_IMPORT_OK|" + memAfter);
+})();
+""")
+    out = process.capture("node " + runJs + " " + wasmPath + " 2>&1")
+    assert(out.contains("BROWSER_ZERO_IMPORT_OK"))
+
+    # Also test auto-export mode (no @wasm.export annotation) and -O0/-O3 + emit-llvm
+    autoSrc = work + "/auto_export.up"
+    autoWasm = work + "/auto_export.wasm"
+    file.writeAll(autoSrc, "func mul3(x: int) -> int { return x * 3 }\n")
+    assert(process.exec(upBin + " build --target wasm32-unknown-unknown -O0 --no-cache " + autoSrc + " -o " + autoWasm + " >/dev/null") == 0)
+    autoOut = process.capture("node -e \"const fs=require('fs');(async()=>{const m=await WebAssembly.compile(fs.readFileSync('" + autoWasm + "'));if(WebAssembly.Module.imports(m).length!==0)process.exit(2);const i=await WebAssembly.instantiate(m,{});console.log(i.exports.mul3(14n).toString());})()\" 2>&1")
+    assert(autoOut.trim() == "42")
+
+    irOut = process.capture(upBin + " emit-llvm --target wasi " + autoSrc)
+    assert(irOut.contains("target triple = \"wasm32-unknown-wasi\""))
+}

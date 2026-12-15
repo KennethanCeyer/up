@@ -45,6 +45,7 @@ A core goal of `up` is serving as a single isomorphic language across systems pr
 | Backend & Networking | ✅ Supported | Linux, macOS, Windows | [`uplift`](https://uplift.uplang.dev) async HTTP/SSE/WS, `tcp`/`udp`/`net`, `upflow`, OpenAPI |
 | Data Analysis & Pipelines | ✅ Supported | Linux, macOS, Windows | `upquery`, fused `.lazy().parallel(n)`, reactive `watch` streams, SIMD `-O3` |
 | Web & SSR | ✅ Supported | Browser, SSR / Node | [`uptrans`](https://uptrans.uplang.dev) ES2022 + `.upx` React 19 JSX + zero-dep native bundler |
+| WebAssembly (`wasm32`) | ✅ Supported | Browser WASM, WASI (Node, Wasmtime, Edge) | LLVM 18 `--target wasm32-wasi` & zero-import `--target wasm32` (`@wasm.export`, SIMD128) |
 | Desktop GUI Applications | ✅ Supported | macOS, Linux, Windows | [`upkit`](https://upkit.uplang.dev) cross-platform GUI toolkit, [`upterm`](https://upterm.uplang.dev) |
 | Mobile (Android) | ⬜ In Progress | Android (`aarch64`) | LLVM NDK cross-compile (`--target aarch64-linux-android`) & shared UI bridge |
 | Mobile (iOS) | ⬜ Planned | iOS (`aarch64`) | LLVM iOS backend (`--target aarch64-apple-ios`) & native UI bridge |
@@ -313,6 +314,7 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Math, bit ops, `str`, `list`, `Map`, optional, and diagnostic APIs |
 | **Annotations** | [Annotations and Reflect](./docs/concepts/annotations.md) | Declarative `@` annotations on classes, methods, fields, functions, and enums with compile-time `reflect` |
 | **C Interop** | [C Interoperability](./docs/concepts/c_interop.md) | `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, `CMem` |
+| **WebAssembly** | [WebAssembly (`wasm32`)](./docs/concepts/wasm.md) | `--target wasm32-wasi`, zero-import `--target wasm32`, `@wasm.export`, SIMD128, WASI benchmarks |
 | **Mocking** | [Mocking, Spies and Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module, `with` cleanup, matchers, verification diagnostics |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--target`, `check`, `emit-llvm` |
 | **Linter / Docs** | [Linter](./docs/commands/lint.md), [Doc Generator](./docs/commands/doc.md) | `up lint` static checks, `up doc` Markdown/JSON reference generation |

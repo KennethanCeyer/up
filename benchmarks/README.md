@@ -13,6 +13,7 @@ benchmarks/
   spectral_norm/   {up, c, cpp, rust, go, csharp, kotlin, python}/
   thread_scaling/  {up, cpp, rust, go, csharp, kotlin, python}/
   run.up           Reproducible pure-up build, output-verification, and timing runner
+  wasm_run.up      Reproducible wasm32-wasi build, parity, time, linear-memory, and size runner
 ```
 
 ## Fairness Rules
@@ -44,6 +45,9 @@ UP_BIN=/path/to/up up run benchmarks/run.up
 
 # Run a single suite or subset of languages
 UP_BIN=/path/to/up BENCH_ONLY=binary_trees,thread_scaling BENCH_LANGS=up,c,rust,go up run benchmarks/run.up
+
+# Run WebAssembly (wasm32-wasi) comparison across up, C, Rust, and Go on Node.js WASI
+UP_BIN=/path/to/up up run benchmarks/wasm_run.up
 ```
 
 ## Latest Measured Results
@@ -88,3 +92,14 @@ Sequential baseline for 16,000 tasks in `up` is `55.3 ms`; parallel `upflow` com
 | **C#** (`dotnet build -c Release`) | 2,053.0 ms | 2,094.5 ms | 1,407.5 ms |
 | **Kotlin** (`kotlinc`) | 9,947.9 ms | 12,574.0 ms | 12,469.3 ms |
 | **C++** (`g++ -O2`) | 4,595.9 ms | 11,035.6 ms | 18,319.2 ms |
+
+### WebAssembly (`wasm32-wasi`, Node.js v24 V8 WASI, Median of 5 Runs)
+
+All 4 languages are compiled with release optimizations (`up -O3`, `zig cc -O3 -msimd128 -mbulk-memory -fno-math-errno`, `rustc -C opt-level=3 -C lto=fat -C target-feature=+simd128,+bulk-memory`, `GOOS=wasip1 GOARCH=wasm go build -ldflags="-s -w"`) and verified for byte-for-byte stdout parity via `up run benchmarks/wasm_run.up`.
+
+| Language | `binary_trees` (D=16) | `fannkuch_redux` (10) | `spectral_norm` (2000) | `nbody` (5M) |
+|---|---:|---:|---:|---:|
+| **up** (`wasm32-wasi -O3`) | **126.1 ms** / **2.1 MiB (33p)** / 35.2 KiB | 334.2 ms / **128 KiB (2p)** / 42.8 KiB | 533.4 ms / **128 KiB (2p)** / 40.2 KiB | 1378.3 ms / **128 KiB (2p)** / 40.9 KiB |
+| **C** (`zig cc -O3 -msimd128`) | 546.4 ms / 4.1 MiB (65p) / 26.8 KiB | 315.3 ms / 64 KiB (1p) / 23.6 KiB | 500.5 ms / 128 KiB (2p) / 26.3 KiB | 1084.5 ms / 64 KiB (1p) / 23.9 KiB |
+| **Rust** (`wasm32-wasip1 -O3 LTO`) | 366.8 ms / 5.1 MiB (81p) / 39.6 KiB | 300.6 ms / 1088 KiB (17p) / 41.1 KiB | 430.4 ms / 1088 KiB (17p) / 62.1 KiB | 921.6 ms / 1088 KiB (17p) / 63.2 KiB |
+| **Go** (`wasip1/wasm -s -w`) | 6383.5 ms / 20.0 MiB (320p) / 2338.7 KiB | 1317.6 ms / 8192 KiB (128p) / 2337.6 KiB | 951.7 ms / 8192 KiB (128p) / 2337.0 KiB | 1653.9 ms / 8192 KiB (128p) / 2338.0 KiB |

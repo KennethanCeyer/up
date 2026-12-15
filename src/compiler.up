@@ -13,6 +13,7 @@ import Optimizer from optimizer
 import Codegen from codegen
 import Diag, diagRender, diagDedup from diag
 import irFindRuntimeDir from ir_prune
+import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmLowerIr from wasm_lower
 
 func compPrintDiags(diags: list<Diag>, fallbackErrs: list<str>, sources: Map<str, str>) -> nil {
     if len(diags) > 0 {
@@ -43,7 +44,41 @@ func compRunCc(cmd: str) -> int {
     return process.exec(cmd)
 }
 
-func compEmitIr(entryPath: str, entrySrc: str, covFile: str, covMaxLine: int) -> str {
+func compCollectWasmExports(p: Parser, entryPath: str, freestanding: bool) -> list<str> {
+    out = list<str>()
+    seen = Map<str, int>()
+    for i in range(len(p.annotations)) {
+        an = p.nodes[p.annotations[i]]
+        if (an.s1 == "wasm.export" || an.s1 == "export") && an.s2 != "" {
+            parts = an.s2.split("|")
+            if len(parts) >= 3 && parts[0] == "func" && parts[2] != "" && !seen.has(parts[2]) {
+                seen[parts[2]] = 1
+                out.push(parts[2])
+            }
+        }
+    }
+    if freestanding && len(out) == 0 {
+        for i in range(len(p.funcs)) {
+            fn = p.nodes[p.funcs[i]]
+            if fn.file == entryPath && fn.s1 != "main" && !fn.s1.contains("__") && !seen.has(fn.s1) {
+                seen[fn.s1] = 1
+                out.push(fn.s1)
+            }
+        }
+        if len(out) == 0 {
+            for i in range(len(p.funcs)) {
+                fn = p.nodes[p.funcs[i]]
+                if fn.s1 == "main" && !seen.has("main") {
+                    seen["main"] = 1
+                    out.push("main")
+                }
+            }
+        }
+    }
+    return out
+}
+
+func compEmitIrForTarget(entryPath: str, entrySrc: str, target: str, covFile: str, covMaxLine: int) -> str {
     p = loaderParseWithImports(entryPath, entrySrc)
     if len(p.errs) > 0 || len(p.diags) > 0 {
         compPrintDiags(p.diags, p.errs, p.sources)
@@ -64,12 +99,75 @@ func compEmitIr(entryPath: str, entrySrc: str, covFile: str, covMaxLine: int) ->
     opt = Optimizer(p, tc)
     opt.analyze()
     cg = Codegen(p, tc, opt, covFile, covMaxLine)
-    return cg.generate()
+    isWasm = wasmIsTarget(target)
+    if isWasm {
+        cg.wasmMode = true
+    }
+    ir = cg.generate()
+    if isWasm {
+        exports = compCollectWasmExports(p, entryPath, wasmIsFreestanding(target))
+        return wasmLowerIr(ir, target, exports)
+    }
+    return compPatchTargetPlatform(ir, target)
+}
+
+func compEmitIr(entryPath: str, entrySrc: str, covFile: str, covMaxLine: int) -> str {
+    return compEmitIrForTarget(entryPath, entrySrc, "", covFile, covMaxLine)
+}
+
+func compBuildWasm(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {
+    normT = wasmNormalizeTarget(target)
+    freestanding = wasmIsFreestanding(normT)
+    ir = compEmitIrForTarget(entryPath, entrySrc, normT, "", 0)
+    if ir == "" { return 1 }
+
+    stackSz = os.env("UP_WASM_STACK_SIZE")
+    if stackSz == "" { stackSz = "32768" }
+
+    cdir = compCacheDir()
+    key = crypto.sha256("up_wasm_v4|" + optLevel + "|" + normT + "|" + stackSz + "|" + ir)
+    cachedBin = cdir + "/wasm_" + key + ".wasm"
+    if !noCache && file.exists(cachedBin) {
+        if outPath != cachedBin {
+            return process.exec("cp " + cachedBin + " " + outPath)
+        }
+        return 0
+    }
+
+    llPath = cdir + "/wasm_" + key + ".ll"
+    file.writeAll(llPath, ir)
+
+    driver = os.env("UP_LLVM_DRIVER")
+    if driver == "" { driver = "zig cc" }
+
+    flags = "-target " + normT + " -O" + optLevel
+    if optLevel != "0" {
+        flags = flags + " -Xclang -O" + optLevel + " -msimd128 -mbulk-memory -mmutable-globals -msign-ext -mnontrapping-fptoint -fno-math-errno -fno-trapping-math"
+    }
+    if optLevel == "3" {
+        flags = flags + " -fvectorize -fslp-vectorize"
+    }
+    if freestanding {
+        flags = flags + " -nostdlib -Wl,--no-entry -Wl,--export-dynamic"
+    }
+    flags = flags + " -Wl,-z,stack-size=" + stackSz + " -Wl,--gc-sections -Wl,--strip-all"
+    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + " -o " + cachedBin
+    rc = process.exec(cmd)
+    if rc != 0 { return rc }
+
+    if outPath != cachedBin {
+        return process.exec("cp " + cachedBin + " " + outPath)
+    }
+    return 0
 }
 
 func compPatchTargetPlatform(ir: str, target: str) -> str {
     if target == "" || !ir.contains("@.cl_platform") { return ir }
     lo = target.toLower()
+    if lo.contains("android") {
+        s1 = ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"android\\00\", align 1")
+        return s1.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
+    }
     if lo.contains("windows") {
         s1 = ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"windows\\00\", align 1")
         return s1.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
@@ -80,12 +178,94 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
     return ir
 }
 
+func compIsAndroidTarget(target: str) -> bool {
+    return target.toLower().contains("android")
+}
+
+func compFindAndroidNdkClang(target: str) -> str {
+    lo = target.toLower()
+    arch = "aarch64"
+    if lo.startsWith("x86_64") { arch = "x86_64" }
+    else if lo.startsWith("i686") || lo.startsWith("x86-") { arch = "i686" }
+    else if lo.startsWith("armv7") || lo.startsWith("arm") { arch = "armv7a" }
+    api = "24"
+    if lo.contains("android") {
+        apos = lo.indexOf("android")
+        tail = lo.slice(apos + 7, len(lo))
+        if len(tail) >= 2 && tail.byteAt(0) >= 48 && tail.byteAt(0) <= 57 {
+            api = tail
+        }
+    }
+    tripleBin = arch + "-linux-android" + api + "-clang"
+    if arch == "armv7a" { tripleBin = "armv7a-linux-androideabi" + api + "-clang" }
+
+    roots = list<str>()
+    envNdk = os.env("ANDROID_NDK_HOME")
+    if envNdk != "" { roots.push(envNdk) }
+    envNdk2 = os.env("ANDROID_NDK_ROOT")
+    if envNdk2 != "" { roots.push(envNdk2) }
+    sdkDirs = list<str>()
+    if os.env("ANDROID_SDK_ROOT") != "" { sdkDirs.push(os.env("ANDROID_SDK_ROOT")) }
+    if os.env("ANDROID_HOME") != "" { sdkDirs.push(os.env("ANDROID_HOME")) }
+    home = os.env("HOME")
+    if home != "" {
+        sdkDirs.push(home + "/.local/opt/android-sdk")
+        sdkDirs.push(home + "/Android/Sdk")
+    }
+    for si in range(len(sdkDirs)) {
+        ndkBase = sdkDirs[si] + "/ndk"
+        if file.isDir(ndkBase) {
+            vers = file.listDir(ndkBase)
+            for vi in range(len(vers)) {
+                roots.push(ndkBase + "/" + vers[vi])
+            }
+        }
+    }
+    for ri in range(len(roots)) {
+        cand = roots[ri] + "/toolchains/llvm/prebuilt/linux-x86_64/bin/" + tripleBin
+        if file.exists(cand) { return cand }
+        candMac = roots[ri] + "/toolchains/llvm/prebuilt/darwin-x86_64/bin/" + tripleBin
+        if file.exists(candMac) { return candMac }
+    }
+    return ""
+}
+
+func compResolveDriver(target: str) -> str {
+    driver = os.env("UP_LLVM_DRIVER")
+    if driver != "" { return driver }
+    if compIsAndroidTarget(target) {
+        ndkClang = compFindAndroidNdkClang(target)
+        if ndkClang != "" { return ndkClang }
+    }
+    return "zig cc"
+}
+
 func compBuildMonolithic(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool) -> int {
+    return compBuildMonolithicEx(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache, false)
+}
+
+func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool, sharedLib: bool) -> int {
     ir = compPatchTargetPlatform(compEmitIr(entryPath, entrySrc, covFile, covMaxLine), target)
     if ir == "" { return 1 }
 
+    isAnd = compIsAndroidTarget(target)
+    if sharedLib && isAnd {
+        jniPath = irFindRuntimeDir() + "/19_android_jni.ll"
+        if file.exists(jniPath) {
+            if !ir.contains("define internal i64 @up_mem_live()") {
+                ir = ir + "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
+            }
+            if !ir.contains("define internal i32 @up_scope_enter()") {
+                ir = ir + "\ndefine internal i32 @up_scope_enter() {\nentry:\n  ret i32 0\n}\ndefine internal void @up_scope_exit(i32 %s) {\nentry:\n  ret void\n}\n"
+            }
+            ir = ir + "\n" + file.readAll(jniPath)
+        }
+    }
+
     cdir = compCacheDir()
-    key = crypto.sha256("up_sh_v2|" + optLevel + "|" + target + "|" + ir)
+    shTag = "0"
+    if sharedLib { shTag = "1" }
+    key = crypto.sha256("up_sh_v3|" + optLevel + "|" + target + "|" + shTag + "|" + ir)
     cachedBin = cdir + "/bin_" + key
 
     if !noCache && file.exists(cachedBin) {
@@ -98,28 +278,35 @@ func compBuildMonolithic(entryPath: str, entrySrc: str, outPath: str, optLevel: 
     llPath = cdir + "/mod_" + key + ".ll"
     file.writeAll(llPath, ir)
 
-    driver = os.env("UP_LLVM_DRIVER")
-    if driver == "" { driver = "zig cc" }
+    driver = compResolveDriver(target)
 
     flags = "-O" + optLevel + " -Xclang -O" + optLevel
     if optLevel == "3" {
         flags = flags + " -fvectorize -fslp-vectorize"
     }
-    if target != "" {
+    if sharedLib {
+        flags = flags + " -fPIC -shared"
+    }
+    if target != "" && !driver.contains("linux-android") {
         flags = flags + " -target " + target
-    } else if optLevel != "0" {
+    } else if target == "" && optLevel != "0" {
         flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
     }
     linkLibs = " -lpthread -lm -ldl"
-    winCompatArg = ""
+    compatArg = ""
     if target.contains("windows") {
         linkLibs = " -lkernel32 -lws2_32"
         wcPath = irFindRuntimeDir() + "/14_win_compat.ll"
-        if file.exists(wcPath) { winCompatArg = " " + wcPath }
+        if file.exists(wcPath) { compatArg = " " + wcPath }
+    } else if isAnd {
+        linkLibs = " -lm -llog"
+        if sharedLib { linkLibs = " -lm -llog -landroid" }
+        acPath = irFindRuntimeDir() + "/18_android_compat.ll"
+        if file.exists(acPath) { compatArg = " " + acPath }
     }
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" { extraObjs = " " + extraObjs }
-    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + winCompatArg + extraObjs + linkLibs + " -o " + cachedBin
+    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + compatArg + extraObjs + linkLibs + " -o " + cachedBin
     rc = process.exec(cmd)
     if rc != 0 { return rc }
 
@@ -129,7 +316,14 @@ func compBuildMonolithic(entryPath: str, entrySrc: str, outPath: str, optLevel: 
     return 0
 }
 
+func compBuildShared(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {
+    return compBuildMonolithicEx(entryPath, entrySrc, outPath, optLevel, target, "", 0, noCache, true)
+}
+
 func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool) -> int {
+    if wasmIsTarget(target) {
+        return compBuildWasm(entryPath, entrySrc, outPath, optLevel, target, noCache)
+    }
     if covFile != "" || os.env("UP_NO_SPLIT") == "1" {
         return compBuildMonolithic(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache)
     }
@@ -160,8 +354,8 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     units = cg.generateSplitUnits()
 
     cdir = compCacheDir()
-    driver = os.env("UP_LLVM_DRIVER")
-    if driver == "" { driver = "zig cc" }
+    driver = compResolveDriver(target)
+    isAnd = compIsAndroidTarget(target)
 
     tkey = target
     if tkey == "" { tkey = "host" }
@@ -173,9 +367,9 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     if optLevel == "3" {
         flags = flags + " -fvectorize -fslp-vectorize"
     }
-    if target != "" {
+    if target != "" && !driver.contains("linux-android") {
         flags = flags + " -target " + target
-    } else if optLevel != "0" {
+    } else if target == "" && optLevel != "0" {
         flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
     }
     commonWarn = " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument "
@@ -302,7 +496,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     # Link all cached + newly compiled object files into final binary
     lcmd = StrBuf()
     lcmd.append(driver + " -Wno-unused-command-line-argument")
-    if target != "" {
+    if target != "" && !driver.contains("linux-android") {
         lcmd.append(" -target " + target)
     }
     for oi in range(len(objPaths)) {
@@ -313,6 +507,11 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         if file.exists(wcPath) {
             lcmd.append(" -Wno-override-module " + wcPath)
         }
+    } else if isAnd {
+        acPath = irFindRuntimeDir() + "/18_android_compat.ll"
+        if file.exists(acPath) {
+            lcmd.append(" -Wno-override-module " + acPath)
+        }
     }
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" {
@@ -320,6 +519,8 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     }
     if target.contains("windows") {
         lcmd.append(" -lkernel32 -lws2_32 -o " + cachedBin)
+    } else if isAnd {
+        lcmd.append(" -lm -llog -o " + cachedBin)
     } else {
         lcmd.append(" -lpthread -lm -ldl -o " + cachedBin)
     }

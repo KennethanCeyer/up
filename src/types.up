@@ -125,6 +125,9 @@ func upCanonBuiltin(s: str) -> str {
         "asFloat" => return "as_float"
         "asBool" => return "as_bool"
         "isNull" => return "is_null"
+        "isMatch" => return "is_match"
+        "findIndex" => return "find_index"
+        "replaceAll" => return "replace_all"
         "setStr" => return "set_str"
         "setInt" => return "set_int"
         "setFloat" => return "set_float"
@@ -310,6 +313,7 @@ func upCanonBuiltin(s: str) -> str {
         "resetAll" => return "reset_all"
         "hasLib" => return "has_lib"
         "hasSym" => return "has_sym"
+        "forEach" => return "for_each"
         "fnPtr" => return "fn_ptr"
         "handleOf" => return "handle_of"
         "fromHandle" => return "from_handle"
@@ -448,6 +452,7 @@ class TypeChecker {
     fnRets: Map<str, str>
     fnParamTypes: Map<str, list<str>>
     fnParamNames: Map<str, list<str>>
+    fnParamDefaults: Map<str, list<int>>
     fnLines: Map<str, int>
     fnFiles: Map<str, str>
     fnReturnsFresh: Map<str, int>
@@ -503,6 +508,7 @@ class TypeChecker {
         this.fnRets = Map<str, str>()
         this.fnParamTypes = Map<str, list<str>>()
         this.fnParamNames = Map<str, list<str>>()
+        this.fnParamDefaults = Map<str, list<int>>()
         this.fnLines = Map<str, int>()
         this.fnFiles = Map<str, str>()
         this.fnReturnsFresh = Map<str, int>()
@@ -1078,6 +1084,7 @@ class TypeChecker {
                 this.fnRets[mn.s1] = mn.s2
                 this.fnParamTypes[mn.s1] = mn.tlist
                 this.fnParamNames[mn.s1] = mn.slist
+                this.fnParamDefaults[mn.s1] = mn.kids
                 this.fnLines[mn.s1] = mn.line
                 this.fnFiles[mn.s1] = mn.file
                 prefix = cn.s1 + "__"
@@ -1158,6 +1165,7 @@ class TypeChecker {
             this.fnRets[fn.s1] = fn.s2
             this.fnParamTypes[fn.s1] = fn.tlist
             this.fnParamNames[fn.s1] = fn.slist
+            this.fnParamDefaults[fn.s1] = fn.kids
             this.fnLines[fn.s1] = fn.line
             this.fnFiles[fn.s1] = fn.file
             if fn.i1 == 2 {
@@ -1177,6 +1185,7 @@ class TypeChecker {
             this.fnRets[tn.s1] = "nil"
             this.fnParamTypes[tn.s1] = tn.tlist
             this.fnParamNames[tn.s1] = tn.slist
+            this.fnParamDefaults[tn.s1] = tn.kids
             this.fnLines[tn.s1] = tn.line
             this.fnFiles[tn.s1] = tn.file
         }
@@ -1274,6 +1283,22 @@ class TypeChecker {
         this.checkTypeName(fn.s2, fn)
         for i in range(len(fn.slist)) {
             this.checkTypeName(fn.tlist[i], fn)
+            if i < len(fn.kids) && fn.kids[i] >= 0 {
+                prevTH = this.expectedTypeHint
+                prevFH = this.expectedFnHint
+                this.expectedTypeHint = fn.tlist[i]
+                if upIsFnType(this.stripOpt(fn.tlist[i])) {
+                    this.expectedFnHint = this.stripOpt(fn.tlist[i])
+                } else {
+                    this.expectedFnHint = ""
+                }
+                dt = this.inferExpr(fn.kids[i])
+                this.expectedTypeHint = prevTH
+                this.expectedFnHint = prevFH
+                if !this.typesCompat(fn.tlist[i], dt) {
+                    this.addErrNode("E_TYPE_MISMATCH", "default value for parameter '" + fn.slist[i] + "' expects " + fn.tlist[i] + ", got " + dt, "", this.p.nodes[fn.kids[i]])
+                }
+            }
             this.bindVarAt(fn.slist[i], fn.tlist[i], fn.file, fn.line, fn.col)
         }
         if fn.i1 == 3 && len(fn.tlist) > 0 {
@@ -1463,6 +1488,12 @@ class TypeChecker {
             isConstDecl = n.c == 1
             if n.s1 == "_" && n.i1 != TokKind.Assign {
                 this.addErrNode("E_INVALID_DISCARD", "cannot apply compound assignment to '_'", "'_' is a discard placeholder and cannot be mutated", n)
+                return
+            }
+            if n.s1 == "_" {
+                if n.s2 != "" {
+                    this.checkVarTypeCompat(n.s2, rt, n.s1, n, n.a)
+                }
                 return
             }
             if !isConstDecl && ((this.isVarActive(n.s1) && this.varConst.has(n.s1) && this.varConst[n.s1] == 1) || (!this.isVarActive(n.s1) && this.constTypes.has(n.s1))) {
@@ -1715,6 +1746,112 @@ class TypeChecker {
         }
     }
 
+    func normalizeCallArgs(callNode: Node, fnName: str, pnames: list<str>, ptypes: list<str>, pdefaults: list<int>, skipFirst: int) -> bool {
+        expCnt = len(ptypes) - skipFirst
+        if expCnt < 0 { return false }
+        # Check if normalization is needed (named args, trailing lambda, or fewer args with defaults)
+        hasNamed = false
+        hasTrailing = false
+        for i in range(len(callNode.slist)) {
+            anm = callNode.slist[i]
+            if anm == "__trailing__" { hasTrailing = true }
+            else if anm != "" { hasNamed = true }
+        }
+        hasDefaults = false
+        for j in range(expCnt) {
+            if j + skipFirst < len(pdefaults) && pdefaults[j + skipFirst] >= 0 {
+                hasDefaults = true
+                break
+            }
+        }
+        if !hasNamed && !hasTrailing && len(callNode.kids) == expCnt {
+            return true
+        }
+        if !hasNamed && !hasTrailing && !hasDefaults {
+            return true
+        }
+        if len(callNode.kids) > expCnt {
+            return true
+        }
+        slots = list<int>()
+        filled = list<int>()
+        for j in range(expCnt) {
+            slots.push(-1)
+            filled.push(0)
+        }
+        seenNamed = false
+        posIdx = 0
+        ok = true
+        for i in range(len(callNode.kids)) {
+            kidId = callNode.kids[i]
+            anm = ""
+            if i < len(callNode.slist) { anm = callNode.slist[i] }
+            if anm == "__trailing__" {
+                # Bind trailing lambda to final parameter if it accepts a function, else next free positional slot
+                tSlot = -1
+                if expCnt > 0 && filled[expCnt - 1] == 0 && upIsFnType(this.stripOpt(ptypes[skipFirst + expCnt - 1])) {
+                    tSlot = expCnt - 1
+                } else {
+                    while posIdx < expCnt && filled[posIdx] == 1 { posIdx += 1 }
+                    if posIdx < expCnt { tSlot = posIdx }
+                }
+                if tSlot < 0 {
+                    this.addErrNode("E_ARITY_MISMATCH", "unexpected trailing block for '" + fnName + "'", "", this.p.nodes[kidId])
+                    ok = false
+                } else {
+                    slots[tSlot] = kidId
+                    filled[tSlot] = 1
+                }
+            } else if anm != "" {
+                seenNamed = true
+                foundIdx = -1
+                for j in range(expCnt) {
+                    if pnames[j + skipFirst] == anm {
+                        foundIdx = j
+                        break
+                    }
+                }
+                if foundIdx < 0 {
+                    this.addErrNode("E_UNKNOWN_ARG", "unknown named argument '" + anm + "' in call to '" + fnName + "'", "", this.p.nodes[kidId])
+                    ok = false
+                } else if filled[foundIdx] == 1 {
+                    this.addErrNode("E_DUP_ARG", "duplicate argument for parameter '" + anm + "' in call to '" + fnName + "'", "", this.p.nodes[kidId])
+                    ok = false
+                } else {
+                    slots[foundIdx] = kidId
+                    filled[foundIdx] = 1
+                }
+            } else {
+                if seenNamed {
+                    this.addErrNode("E_ARG_ORDER", "positional argument cannot follow a named argument in call to '" + fnName + "'", "", this.p.nodes[kidId])
+                    ok = false
+                } else if posIdx >= expCnt {
+                    ok = false
+                } else {
+                    slots[posIdx] = kidId
+                    filled[posIdx] = 1
+                    posIdx += 1
+                }
+            }
+        }
+        if !ok { return false }
+        for j in range(expCnt) {
+            if filled[j] == 0 {
+                if j + skipFirst < len(pdefaults) && pdefaults[j + skipFirst] >= 0 {
+                    slots[j] = pdefaults[j + skipFirst]
+                    filled[j] = 1
+                } else {
+                    pn = pnames[j + skipFirst]
+                    this.addErrNode("E_ARITY_MISMATCH", "missing required argument '" + pn + "' in call to '" + fnName + "'", "pass `" + pn + " = ...`", callNode)
+                    return false
+                }
+            }
+        }
+        callNode.kids = slots
+        callNode.slist = list<str>()
+        return true
+    }
+
     func checkCallArgs(callNode: Node, fnName: str, pnames: list<str>, ptypes: list<str>, argIds: list<int>, argTypes: list<str>, skipFirst: int) -> nil {
         expCnt = len(ptypes) - skipFirst
         gotCnt = len(argIds)
@@ -1815,13 +1952,34 @@ class TypeChecker {
             return lt
         }
         if n.kind == NodeKind.Call {
-            # Propagate expected function parameter types into lambda arguments!
+            # Resolve named arguments & defaults before inferring arguments so expectedFnHint matches target slots!
             expPts = list<str>()
             hasExpPts = false
+            expSkip = 0
+            normOk = true
             if this.isVarActive(n.s1) && upIsFnType(this.stripOpt(this.vars[n.s1])) {
                 expPts = upFnParamTypes(this.stripOpt(this.vars[n.s1]))
                 hasExpPts = true
+            } else if this.clsFields.has(n.s1) {
+                initKey = n.s1 + "__init"
+                if this.fnParamTypes.has(initKey) {
+                    pdefs = list<int>()
+                    if this.fnParamDefaults.has(initKey) { pdefs = this.fnParamDefaults[initKey] }
+                    normOk = this.normalizeCallArgs(n, n.s1, this.fnParamNames[initKey], this.fnParamTypes[initKey], pdefs, 1)
+                    expPts = this.fnParamTypes[initKey]
+                    expSkip = 1
+                    hasExpPts = true
+                } else if len(n.kids) > 0 {
+                    fl0 = this.clsFields[n.s1]
+                    ft0 = this.clsFtypes[n.s1]
+                    normOk = this.normalizeCallArgs(n, n.s1, fl0, ft0, list<int>(), 0)
+                    expPts = ft0
+                    hasExpPts = true
+                }
             } else if this.fnParamTypes.has(n.s1) {
+                pdefs2 = list<int>()
+                if this.fnParamDefaults.has(n.s1) { pdefs2 = this.fnParamDefaults[n.s1] }
+                normOk = this.normalizeCallArgs(n, n.s1, this.fnParamNames[n.s1], this.fnParamTypes[n.s1], pdefs2, 0)
                 expPts = this.fnParamTypes[n.s1]
                 hasExpPts = true
             }
@@ -1829,13 +1987,13 @@ class TypeChecker {
             for i in range(len(n.kids)) {
                 prevH = this.expectedFnHint
                 prevTH = this.expectedTypeHint
-                if hasExpPts && i < len(expPts) && upIsFnType(this.stripOpt(expPts[i])) {
-                    this.expectedFnHint = this.stripOpt(expPts[i])
+                if hasExpPts && i + expSkip < len(expPts) && upIsFnType(this.stripOpt(expPts[i + expSkip])) {
+                    this.expectedFnHint = this.stripOpt(expPts[i + expSkip])
                 } else {
                     this.expectedFnHint = ""
                 }
-                if hasExpPts && i < len(expPts) {
-                    this.expectedTypeHint = expPts[i]
+                if hasExpPts && i + expSkip < len(expPts) {
+                    this.expectedTypeHint = expPts[i + expSkip]
                 } else {
                     this.expectedTypeHint = ""
                 }
@@ -1925,20 +2083,22 @@ class TypeChecker {
             if this.clsFields.has(n.s1) {
                 initKey = n.s1 + "__init"
                 if this.fnParamTypes.has(initKey) {
-                    this.checkCallArgs(n, initKey, this.fnParamNames[initKey], this.fnParamTypes[initKey], n.kids, argTypes, 1)
+                    if normOk {
+                        this.checkCallArgs(n, initKey, this.fnParamNames[initKey], this.fnParamTypes[initKey], n.kids, argTypes, 1)
+                    }
                 } else if len(n.kids) > 0 {
                     fl = this.clsFields[n.s1]
                     ft = this.clsFtypes[n.s1]
                     if len(n.kids) == len(fl) {
-                        this.checkCallArgs(n, n.s1, fl, ft, n.kids, argTypes, 0)
-                    } else {
+                        if normOk { this.checkCallArgs(n, n.s1, fl, ft, n.kids, argTypes, 0) }
+                    } else if normOk {
                         this.addErrNode("E_ARITY_MISMATCH", "constructor '" + n.s1 + "' expects 0 or " + str(len(fl)) + " argument(s), got " + str(len(n.kids)), "pass " + str(len(fl)) + " field value(s) to `" + n.s1 + "`", n)
                     }
                 }
                 return n.s1
             }
             if this.fnRets.has(n.s1) {
-                if this.fnParamTypes.has(n.s1) {
+                if normOk && this.fnParamTypes.has(n.s1) {
                     this.checkCallArgs(n, n.s1, this.fnParamNames[n.s1], this.fnParamTypes[n.s1], n.kids, argTypes, 0)
                 }
                 return this.fnRets[n.s1]
@@ -1957,13 +2117,44 @@ class TypeChecker {
             isFrz = rtRaw.startsWith("Frozen<")
             rt = this.stripFrozen(rtRaw)
             m = upCanonBuiltin(n.s1)
+            # Pre-resolve class or receiver method signature for named args, defaults, and trailing lambda type hints
+            mBasePre = this.stripOpt(rt)
+            preKey = ""
+            if this.clsIds.has(mBasePre) {
+                preKey = this.findClassMethodKey(mBasePre, n.s1)
+            }
+            if preKey == "" {
+                if this.receiverFuncs.has(mBasePre + "." + n.s1) {
+                    preKey = this.receiverFuncs[mBasePre + "." + n.s1]
+                } else if this.receiverFuncs.has(rt + "." + n.s1) {
+                    preKey = this.receiverFuncs[rt + "." + n.s1]
+                }
+            }
+            mNormOk = true
+            mExpPts = list<str>()
+            hasMExpPts = false
+            if preKey != "" && this.fnParamTypes.has(preKey) {
+                mpdefs = list<int>()
+                if this.fnParamDefaults.has(preKey) { mpdefs = this.fnParamDefaults[preKey] }
+                mNormOk = this.normalizeCallArgs(n, mBasePre + "." + n.s1, this.fnParamNames[preKey], this.fnParamTypes[preKey], mpdefs, 1)
+                mExpPts = this.fnParamTypes[preKey]
+                hasMExpPts = true
+            }
             argTypes = list<str>()
             isListLike = rt.startsWith("List<") || rt.startsWith("Array[")
             listEt = ""
             if isListLike { listEt = this.arrayElemType(rt) }
             for i in range(len(n.kids)) {
                 prevH = this.expectedFnHint
-                if isListLike && i == 0 && (m == "filter" || m == "any" || m == "all") {
+                prevTH = this.expectedTypeHint
+                if hasMExpPts && i + 1 < len(mExpPts) {
+                    if upIsFnType(this.stripOpt(mExpPts[i + 1])) {
+                        this.expectedFnHint = this.stripOpt(mExpPts[i + 1])
+                    } else {
+                        this.expectedFnHint = ""
+                    }
+                    this.expectedTypeHint = mExpPts[i + 1]
+                } else if isListLike && i == 0 && (m == "filter" || m == "any" || m == "all") {
                     this.expectedFnHint = "fn(" + listEt + ")->bool"
                 } else if isListLike && i == 0 && m == "map" {
                     this.expectedFnHint = "fn(" + listEt + ")->?"
@@ -1974,6 +2165,7 @@ class TypeChecker {
                 }
                 argTypes.push(this.inferExpr(n.kids[i]))
                 this.expectedFnHint = prevH
+                this.expectedTypeHint = prevTH
             }
             if isListLike {
                 if m == "filter" && len(argTypes) == 1 { return "List<" + listEt + ">" }
@@ -2138,6 +2330,10 @@ class TypeChecker {
                 }
                 if mod0 == "json" {
                     if m == "parse" || m == "object" || m == "array" { return "Json" }
+                    if m == "stringify" { return "str" }
+                }
+                if mod0 == "regex" {
+                    if m == "compile" { return "Regex" }
                 }
                 if mod0 == "term" {
                     if m == "is_tty" || m == "is_stdin_tty" || m == "color_enabled" || m == "supports_truecolor" || m == "raw_mode" || m == "stdin_ready" || m == "history_save" || m == "eof" || m == "confirm" || m == "pty_resize" || m == "pty_alive" { return "bool" }
@@ -2217,6 +2413,11 @@ class TypeChecker {
                 if m == "get" || m == "at" || m == "set_str" || m == "set_int" || m == "set_float" || m == "set_bool" || m == "set" || m == "push_str" || m == "push_int" || m == "push" { return "Json" }
                 if m == "keys" { return "List<str>" }
             }
+            if this.stripOpt(rt) == "Regex" {
+                if m == "is_valid" || m == "is_match" { return "bool" }
+                if m == "find" || m == "replace_all" { return "str" }
+                if m == "find_index" || m == "count" { return "int" }
+            }
             if m == "slice" && (rt.startsWith("List<") || rt.startsWith("Array[")) {
                 return "List<" + this.arrayElemType(rt) + ">"
             }
@@ -2264,7 +2465,7 @@ class TypeChecker {
             if this.clsIds.has(baseCls) {
                 mkey0 = this.findClassMethodKey(baseCls, n.s1)
                 if mkey0 != "" {
-                    if this.fnParamTypes.has(mkey0) {
+                    if mNormOk && this.fnParamTypes.has(mkey0) {
                         this.checkCallArgs(n, baseCls + "." + n.s1, this.fnParamNames[mkey0], this.fnParamTypes[mkey0], n.kids, argTypes, 1)
                     }
                     return this.fnRets[mkey0]
@@ -2325,7 +2526,7 @@ class TypeChecker {
             base = this.stripOpt(rt)
             mkey = this.findClassMethodKey(base, n.s1)
             if mkey != "" {
-                if this.fnParamTypes.has(mkey) {
+                if mNormOk && this.fnParamTypes.has(mkey) {
                     this.checkCallArgs(n, base + "." + n.s1, this.fnParamNames[mkey], this.fnParamTypes[mkey], n.kids, argTypes, 1)
                 }
                 return this.fnRets[mkey]
@@ -2337,7 +2538,7 @@ class TypeChecker {
                 rkey = this.receiverFuncs[rt + "." + n.s1]
             }
             if rkey != "" {
-                if this.fnParamTypes.has(rkey) {
+                if mNormOk && this.fnParamTypes.has(rkey) {
                     this.checkCallArgs(n, base + "." + n.s1, this.fnParamNames[rkey], this.fnParamTypes[rkey], n.kids, argTypes, 1)
                 }
                 return this.fnRets[rkey]
@@ -2441,13 +2642,37 @@ class TypeChecker {
         if n.kind == NodeKind.OptMethodCall {
             rtRaw = this.inferExpr(n.a)
             base = this.stripOpt(this.stripFrozen(rtRaw))
+            qPreKey = ""
+            if this.clsIds.has(base) { qPreKey = this.findClassMethodKey(base, n.s1) }
+            if qPreKey == "" && this.receiverFuncs.has(base + "." + n.s1) { qPreKey = this.receiverFuncs[base + "." + n.s1] }
+            qNormOk = true
+            qExpPts = list<str>()
+            hasQExp = false
+            if qPreKey != "" && this.fnParamTypes.has(qPreKey) {
+                qpdefs = list<int>()
+                if this.fnParamDefaults.has(qPreKey) { qpdefs = this.fnParamDefaults[qPreKey] }
+                qNormOk = this.normalizeCallArgs(n, base + "." + n.s1, this.fnParamNames[qPreKey], this.fnParamTypes[qPreKey], qpdefs, 1)
+                qExpPts = this.fnParamTypes[qPreKey]
+                hasQExp = true
+            }
             argTypes = list<str>()
-            for i in range(len(n.kids)) { argTypes.push(this.inferExpr(n.kids[i])) }
+            for i in range(len(n.kids)) {
+                prevH = this.expectedFnHint
+                prevTH = this.expectedTypeHint
+                if hasQExp && i + 1 < len(qExpPts) {
+                    if upIsFnType(this.stripOpt(qExpPts[i + 1])) { this.expectedFnHint = this.stripOpt(qExpPts[i + 1]) }
+                    else { this.expectedFnHint = "" }
+                    this.expectedTypeHint = qExpPts[i + 1]
+                }
+                argTypes.push(this.inferExpr(n.kids[i]))
+                this.expectedFnHint = prevH
+                this.expectedTypeHint = prevTH
+            }
             if base == "nil" { return "nil" }
             if this.clsIds.has(base) {
                 mkey = this.findClassMethodKey(base, n.s1)
                 if mkey != "" {
-                    if this.fnParamTypes.has(mkey) {
+                    if qNormOk && this.fnParamTypes.has(mkey) {
                         this.checkCallArgs(n, base + "." + n.s1, this.fnParamNames[mkey], this.fnParamTypes[mkey], n.kids, argTypes, 1)
                     }
                     retM = this.fnRets[mkey]
@@ -2458,7 +2683,7 @@ class TypeChecker {
             rkey = ""
             if this.receiverFuncs.has(base + "." + n.s1) { rkey = this.receiverFuncs[base + "." + n.s1] }
             if rkey != "" {
-                if this.fnParamTypes.has(rkey) {
+                if qNormOk && this.fnParamTypes.has(rkey) {
                     this.checkCallArgs(n, base + "." + n.s1, this.fnParamNames[rkey], this.fnParamTypes[rkey], n.kids, argTypes, 1)
                 }
                 retR = this.fnRets[rkey]
@@ -2528,6 +2753,32 @@ class TypeChecker {
         }
         if n.kind == NodeKind.Lambda {
             return this.inferLambda(id)
+        }
+        if n.kind == NodeKind.MatchExpr {
+            subjT = this.inferExpr(n.a)
+            resT = ""
+            hasNilArm = false
+            for ai in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[ai]]
+                for pi in range(len(arm.kids)) {
+                    this.inferExpr(arm.kids[pi])
+                }
+                at = this.inferExpr(arm.a)
+                if at == "nil" {
+                    hasNilArm = true
+                } else if resT == "" {
+                    resT = at
+                } else if resT != at && this.typesCompat(resT, at) {
+                    # keep resT
+                } else if resT != at && this.typesCompat(at, resT) {
+                    resT = at
+                } else if resT != at && this.isSubclass(resT, at) {
+                    resT = at
+                }
+            }
+            if resT == "" { return "nil" }
+            if hasNilArm { return this.makeOpt(resT) }
+            return resT
         }
         if n.kind == NodeKind.IndirectCall {
             ct = this.stripOpt(this.inferExpr(n.a))

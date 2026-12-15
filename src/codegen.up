@@ -151,6 +151,8 @@ class Codegen {
     hoistListLen: Map<str, str>
     hoistListOrder: list<str>
     hoistBoundsVar: Map<str, str>
+    hoistRevBoundsVar: Map<str, str>
+    hoistNextBoundsVar: Map<str, str>
     inVersionedLoop: bool
     expectedListElemTy: str
     readOnlyFns: Map<str, int>
@@ -166,6 +168,13 @@ class Codegen {
     emittedLambdas: Map<int, int>
     pendingWraps: list<str>
     emittedWraps: Map<str, int>
+    wasmMode: bool
+    wasmHasTryCatch: bool
+    wasmCatchStack: list<str>
+    wasmArenaCls: Map<str, int>
+    wasmLeaf32: Map<str, int>
+    wasmSmallIntVars: Map<str, int>
+    localConstListLen: Map<str, str>
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -222,6 +231,12 @@ class Codegen {
         this.hoistListLen = Map<str, str>()
         this.hoistListOrder = list<str>()
         this.hoistBoundsVar = Map<str, str>()
+        this.hoistRevBoundsVar = Map<str, str>()
+        this.hoistNextBoundsVar = Map<str, str>()
+        this.wasmSmallIntVars = Map<str, int>()
+        this.localConstListLen = Map<str, str>()
+        this.hoistRevBoundsVar = Map<str, str>()
+        this.hoistNextBoundsVar = Map<str, str>()
         this.inVersionedLoop = false
         this.expectedListElemTy = ""
         this.readOnlyFns = Map<str, int>()
@@ -234,6 +249,19 @@ class Codegen {
         this.emittedLambdas = Map<int, int>()
         this.pendingWraps = list<str>()
         this.emittedWraps = Map<str, int>()
+        this.wasmMode = false
+        this.wasmHasTryCatch = false
+        this.wasmCatchStack = list<str>()
+        this.wasmArenaCls = Map<str, int>()
+        this.wasmLeaf32 = Map<str, int>()
+        this.wasmSmallIntVars = Map<str, int>()
+        this.localConstListLen = Map<str, str>()
+        for ni in range(len(p.nodes)) {
+            if p.nodes[ni].kind == NodeKind.TryCatch {
+                this.wasmHasTryCatch = true
+                break
+            }
+        }
         for ci in range(len(p.classes)) {
             cn = p.nodes[p.classes[ci]]
             this.clsNodeByName[cn.s1] = p.classes[ci]
@@ -418,8 +446,437 @@ class Codegen {
         return sz <= 16
     }
 
+    func isWasmArenaCls(t: str) -> bool {
+        if !this.wasmMode || len(this.wasmArenaCls) == 0 { return false }
+        b = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(t)))
+        return this.wasmArenaCls.has(b)
+    }
+
+    func wasmExprClsTag(nid: int, varCls: Map<str, str>) -> str {
+        if nid < 0 { return "" }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.Ident {
+            if varCls.has(n.s1) { return varCls[n.s1] }
+            return ""
+        }
+        if n.kind == NodeKind.Call {
+            if this.wasmArenaCls.has(n.s1) { return n.s1 }
+            if this.tc.fnRets.has(n.s1) {
+                rb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.tc.fnRets[n.s1])))
+                if this.wasmArenaCls.has(rb) { return rb }
+            }
+            return ""
+        }
+        if n.kind == NodeKind.ListLit {
+            for li in range(len(n.kids)) {
+                et = this.wasmExprClsTag(n.kids[li], varCls)
+                if et != "" && !et.startsWith("list:") { return "list:" + et }
+            }
+            return ""
+        }
+        if n.kind == NodeKind.Index {
+            ct = this.wasmExprClsTag(n.a, varCls)
+            if ct.startsWith("list:") { return ct.slice(5, len(ct)) }
+            return ""
+        }
+        if n.kind == NodeKind.Field {
+            ot = this.wasmExprClsTag(n.a, varCls)
+            if ot != "" && !ot.startsWith("list:") && this.tc.clsFields.has(ot) {
+                ft = this.fieldTy(ot, n.s1)
+                fb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(ft)))
+                if this.wasmArenaCls.has(fb) { return fb }
+            }
+            return ""
+        }
+        return ""
+    }
+
+    func wasmScanArenaSafety(nid: int, depth: int, curFnName: str, varDepths: Map<str, int>, varCls: Map<str, str>, ban: Map<str, int>) -> nil {
+        if nid < 0 { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.Block {
+            nd = depth + 1
+            for ki in range(len(n.kids)) {
+                this.wasmScanArenaSafety(n.kids[ki], nd, curFnName, varDepths, varCls, ban)
+            }
+            return
+        }
+        if n.kind == NodeKind.DropStmt || n.kind == NodeKind.CastExpr || n.kind == NodeKind.IsExpr || n.kind == NodeKind.Lambda || n.kind == NodeKind.UpFlow || n.kind == NodeKind.SideCall || n.kind == NodeKind.TryCatch || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.NewGen || n.kind == NodeKind.OptField || n.kind == NodeKind.OptMethodCall {
+            # Conservative: disqualify any candidate class referenced in this function
+            for k in varCls {
+                cv = varCls[k]
+                if cv.startsWith("list:") { ban[cv.slice(5, len(cv))] = 1 }
+                else if cv != "" { ban[cv] = 1 }
+            }
+            if n.s1 != "" && this.wasmArenaCls.has(this.stripOpt(n.s1)) { ban[this.stripOpt(n.s1)] = 1 }
+            if n.s2 != "" && this.wasmArenaCls.has(this.stripOpt(n.s2)) { ban[this.stripOpt(n.s2)] = 1 }
+        }
+        if n.kind == NodeKind.VarAssign {
+            this.wasmScanArenaSafety(n.a, depth, curFnName, varDepths, varCls, ban)
+            rhsTag = this.wasmExprClsTag(n.a, varCls)
+            if n.s2 != "" {
+                tb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(n.s2)))
+                if this.wasmArenaCls.has(tb) { rhsTag = tb }
+                else if tb.startsWith("List<") || tb.startsWith("[") {
+                    eb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.listElemTy(tb))))
+                    if this.wasmArenaCls.has(eb) { rhsTag = "list:" + eb }
+                }
+            }
+            if varDepths.has(n.s1) {
+                if varDepths[n.s1] < depth {
+                    # Reassigning an outer variable from an inner scope -> disqualify!
+                    if varCls.has(n.s1) {
+                        cv = varCls[n.s1]
+                        if cv.startsWith("list:") { ban[cv.slice(5, len(cv))] = 1 }
+                        else if cv != "" { ban[cv] = 1 }
+                    }
+                    if rhsTag != "" {
+                        if rhsTag.startsWith("list:") { ban[rhsTag.slice(5, len(rhsTag))] = 1 }
+                        else { ban[rhsTag] = 1 }
+                    }
+                }
+            } else {
+                varDepths[n.s1] = depth
+                if rhsTag != "" { varCls[n.s1] = rhsTag }
+            }
+            return
+        }
+        if n.kind == NodeKind.FieldAssign {
+            ot = this.wasmExprClsTag(n.a, varCls)
+            if ot != "" && !ot.startsWith("list:") && this.tc.clsFields.has(ot) {
+                ft = this.fieldTy(ot, n.s1)
+                fb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(ft)))
+                if this.wasmArenaCls.has(fb) && curFnName != ot + "__init" {
+                    ban[fb] = 1
+                    ban[ot] = 1
+                }
+            }
+            rt = this.wasmExprClsTag(n.b, varCls)
+            if rt != "" && !rt.startsWith("list:") && curFnName != ot + "__init" { ban[rt] = 1 }
+        }
+        if n.kind == NodeKind.IndexAssign {
+            ct = this.wasmExprClsTag(n.a, varCls)
+            if ct.startsWith("list:") { ban[ct.slice(5, len(ct))] = 1 }
+            rt = this.wasmExprClsTag(n.c, varCls)
+            if rt != "" && !rt.startsWith("list:") { ban[rt] = 1 }
+        }
+        if n.kind == NodeKind.MethodCall {
+            ct = this.wasmExprClsTag(n.a, varCls)
+            m = this.canonName(n.s1)
+            if ct.startsWith("list:") && (m == "push" || m == "insert" || m == "set" || m == "extend" || m == "concat" || m == "pop" || m == "remove") {
+                ban[ct.slice(5, len(ct))] = 1
+            }
+        }
+        if n.kind == NodeKind.Call {
+            cnm = upCanonBuiltin(n.s1)
+            if cnm == "weak" || cnm == "take" || cnm == "drop" || cnm == "down" || cnm == "print" || cnm == "eprint" || cnm == "str" {
+                for ki in range(len(n.kids)) {
+                    kt = this.wasmExprClsTag(n.kids[ki], varCls)
+                    if kt.startsWith("list:") { ban[kt.slice(5, len(kt))] = 1 }
+                    else if kt != "" { ban[kt] = 1 }
+                }
+            }
+        }
+        this.wasmScanArenaSafety(n.a, depth, curFnName, varDepths, varCls, ban)
+        this.wasmScanArenaSafety(n.b, depth, curFnName, varDepths, varCls, ban)
+        this.wasmScanArenaSafety(n.c, depth, curFnName, varDepths, varCls, ban)
+        for ki in range(len(n.kids)) {
+            this.wasmScanArenaSafety(n.kids[ki], depth, curFnName, varDepths, varCls, ban)
+        }
+    }
+
+    func computeWasmArenaClasses() -> nil {
+        if !this.wasmMode || this.covEnabled || this.wasmHasTryCatch || this.hasSide || this.hasUpFlow { return }
+        cand = Map<str, int>()
+        for ci in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[ci]]
+            cname = cn.s1
+            if this.tc.cStructs.has(cname) || this.tc.clsToTupleType.has(cname) || cname.startsWith("__up_") { continue }
+            if cn.s2 != "" || this.clsHasSub.has(cname) { continue }
+            hasDeinit = false
+            for mi in range(len(cn.kids)) {
+                if this.p.nodes[cn.kids[mi]].s1 == cname + "__deinit" { hasDeinit = true }
+            }
+            if hasDeinit { continue }
+            cand[cname] = 1
+        }
+        if len(cand) == 0 { return }
+        # Fixed-point field type purity: only primitives or other candidate arena classes
+        changed = true
+        while changed {
+            changed = false
+            for ci in range(len(this.p.classes)) {
+                cn = this.p.nodes[this.p.classes[ci]]
+                cname = cn.s1
+                if !cand.has(cname) { continue }
+                ok = true
+                for fi in range(len(cn.tlist)) {
+                    fb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(cn.tlist[fi])))
+                    if upIsIntType(fb) || upIsFloatType(fb) || fb == "bool" { continue }
+                    if this.tc.enumIsStr.has(fb) && this.tc.enumIsStr[fb] == 0 { continue }
+                    if cand.has(fb) { continue }
+                    ok = false
+                    break
+                }
+                if !ok {
+                    cand.delete(cname)
+                    changed = true
+                }
+            }
+        }
+        if len(cand) == 0 { return }
+        this.wasmArenaCls = cand
+        ban = Map<str, int>()
+        # Disqualify if referenced inside Weak/Map/Set/any/Json or non-arena class fields
+        for ni in range(len(this.p.nodes)) {
+            nd = this.p.nodes[ni]
+            if nd.s2 != "" {
+                for ci in range(len(this.p.classes)) {
+                    cname = this.p.nodes[this.p.classes[ci]].s1
+                    if cand.has(cname) && (nd.s2.contains("Weak<" + cname) || nd.s2.contains("Map<") && nd.s2.contains(cname) || nd.s2.contains("Set<" + cname)) {
+                        ban[cname] = 1
+                    }
+                }
+            }
+            for ti in range(len(nd.tlist)) {
+                ts = nd.tlist[ti]
+                for ci in range(len(this.p.classes)) {
+                    cname = this.p.nodes[this.p.classes[ci]].s1
+                    if cand.has(cname) && (ts.contains("Weak<" + cname) || ts.contains("Map<") && ts.contains(cname) || ts.contains("Set<" + cname)) {
+                        ban[cname] = 1
+                    }
+                }
+            }
+        }
+        for ci in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[ci]]
+            if !cand.has(cn.s1) {
+                for fi in range(len(cn.tlist)) {
+                    fb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(cn.tlist[fi])))
+                    if cand.has(fb) { ban[fb] = 1 }
+                }
+            }
+        }
+        # Scan every function & method for scope escape, mutation, or slot-requiring ops
+        allFns = list<int>()
+        for fi in range(len(this.p.funcs)) { allFns.push(this.p.funcs[fi]) }
+        for ti in range(len(this.p.tests)) { allFns.push(this.p.tests[ti]) }
+        for ci in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[ci]]
+            for mi in range(len(cn.kids)) { allFns.push(cn.kids[mi]) }
+        }
+        for ai in range(len(allFns)) {
+            fid = allFns[ai]
+            fn = this.p.nodes[fid]
+            if this.opt.needsFuncScope(fn.s1) && fn.s2 != "" {
+                rb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(fn.s2)))
+                if cand.has(rb) { ban[rb] = 1 }
+                if rb.startsWith("List<") || rb.startsWith("[") {
+                    eb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.listElemTy(rb))))
+                    if cand.has(eb) { ban[eb] = 1 }
+                }
+            }
+            vd = Map<str, int>()
+            vc = Map<str, str>()
+            for pi in range(len(fn.slist)) {
+                pn = fn.slist[pi]
+                vd[pn] = 0
+                if pi < len(fn.tlist) {
+                    pt = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(fn.tlist[pi])))
+                    if cand.has(pt) { vc[pn] = pt }
+                    else if pt.startsWith("List<") || pt.startsWith("[") {
+                        eb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.listElemTy(pt))))
+                        if cand.has(eb) { vc[pn] = "list:" + eb }
+                    }
+                }
+            }
+            this.wasmScanArenaSafety(fn.a, 0, fn.s1, vd, vc, ban)
+        }
+        # Propagate bans across arena-class references
+        for bk in ban { cand.delete(bk) }
+        changed = true
+        while changed {
+            changed = false
+            for ci in range(len(this.p.classes)) {
+                cn = this.p.nodes[this.p.classes[ci]]
+                if !cand.has(cn.s1) { continue }
+                for fi in range(len(cn.tlist)) {
+                    fb = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(cn.tlist[fi])))
+                    if this.tc.clsIds.has(fb) && !cand.has(fb) {
+                        cand.delete(cn.s1)
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+        this.wasmArenaCls = cand
+    }
+
+    func wasmLeaf32CheckIntExpr(nid: int, mulDepth: int, locals: Map<str, int>) -> int {
+        if nid < 0 || mulDepth > 1 { return -1 }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.Ident {
+            if locals.has(n.s1) { return mulDepth }
+            return -1
+        }
+        if n.kind == NodeKind.IntLit {
+            v = int(n.s1)
+            if v >= -1000 && v <= 1000 { return mulDepth }
+            return -1
+        }
+        if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+            return this.wasmLeaf32CheckIntExpr(n.a, mulDepth, locals)
+        }
+        if n.kind == NodeKind.Binary {
+            if n.i1 == TokKind.Plus || n.i1 == TokKind.Minus {
+                dl = this.wasmLeaf32CheckIntExpr(n.a, mulDepth, locals)
+                dr = this.wasmLeaf32CheckIntExpr(n.b, mulDepth, locals)
+                if dl < 0 || dr < 0 { return -1 }
+                if dl > dr { return dl }
+                return dr
+            }
+            if n.i1 == TokKind.Star {
+                if mulDepth >= 1 { return -1 }
+                dl = this.wasmLeaf32CheckIntExpr(n.a, 0, locals)
+                dr = this.wasmLeaf32CheckIntExpr(n.b, 0, locals)
+                if dl != 0 || dr != 0 { return -1 }
+                return 1
+            }
+            if n.i1 == TokKind.Slash {
+                rn = this.p.nodes[n.b]
+                if rn.kind != NodeKind.IntLit || int(rn.s1) <= 0 { return -1 }
+                return this.wasmLeaf32CheckIntExpr(n.a, mulDepth, locals)
+            }
+        }
+        return -1
+    }
+
+    func wasmLeaf32CheckFloatExpr(nid: int, locals: Map<str, int>, hasCast: list<int>) -> bool {
+        if nid < 0 { return false }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.FloatLit { return true }
+        if n.kind == NodeKind.Call && n.s1 == "float" && len(n.kids) == 1 {
+            if this.wasmLeaf32CheckIntExpr(n.kids[0], 0, locals) >= 0 {
+                hasCast.push(1)
+                return true
+            }
+            return false
+        }
+        if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+            return this.wasmLeaf32CheckFloatExpr(n.a, locals, hasCast)
+        }
+        if n.kind == NodeKind.Binary && (n.i1 == TokKind.Plus || n.i1 == TokKind.Minus || n.i1 == TokKind.Star || n.i1 == TokKind.Slash) {
+            return this.wasmLeaf32CheckFloatExpr(n.a, locals, hasCast) && this.wasmLeaf32CheckFloatExpr(n.b, locals, hasCast)
+        }
+        return false
+    }
+
+    func wasmLeaf32EmitInt(nid: int, locals: Map<str, str>, buf: StrBuf, tc: list<int>) -> str {
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.Ident { return locals[n.s1] }
+        if n.kind == NodeKind.IntLit { return n.s1 }
+        if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+            a = this.wasmLeaf32EmitInt(n.a, locals, buf, tc)
+            tc[0] = tc[0] + 1
+            r = "%w" + str(tc[0])
+            buf.append("  " + r + " = sub nsw i32 0, " + a + "\n")
+            return r
+        }
+        l = this.wasmLeaf32EmitInt(n.a, locals, buf, tc)
+        r2 = this.wasmLeaf32EmitInt(n.b, locals, buf, tc)
+        tc[0] = tc[0] + 1
+        res = "%w" + str(tc[0])
+        if n.i1 == TokKind.Plus { buf.append("  " + res + " = add nsw i32 " + l + ", " + r2 + "\n") }
+        else if n.i1 == TokKind.Minus { buf.append("  " + res + " = sub nsw i32 " + l + ", " + r2 + "\n") }
+        else if n.i1 == TokKind.Star { buf.append("  " + res + " = mul nsw i32 " + l + ", " + r2 + "\n") }
+        else if n.i1 == TokKind.Slash { buf.append("  " + res + " = sdiv i32 " + l + ", " + r2 + "\n") }
+        return res
+    }
+
+    func wasmLeaf32EmitFloat(nid: int, locals: Map<str, str>, buf: StrBuf, tc: list<int>) -> str {
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.FloatLit { return n.s1 }
+        if n.kind == NodeKind.Call && n.s1 == "float" && len(n.kids) == 1 {
+            iv = this.wasmLeaf32EmitInt(n.kids[0], locals, buf, tc)
+            tc[0] = tc[0] + 1
+            r = "%w" + str(tc[0])
+            buf.append("  " + r + " = sitofp i32 " + iv + " to double\n")
+            return r
+        }
+        if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+            a = this.wasmLeaf32EmitFloat(n.a, locals, buf, tc)
+            tc[0] = tc[0] + 1
+            r = "%w" + str(tc[0])
+            buf.append("  " + r + " = fneg double " + a + "\n")
+            return r
+        }
+        l = this.wasmLeaf32EmitFloat(n.a, locals, buf, tc)
+        r2 = this.wasmLeaf32EmitFloat(n.b, locals, buf, tc)
+        tc[0] = tc[0] + 1
+        res = "%w" + str(tc[0])
+        if n.i1 == TokKind.Plus { buf.append("  " + res + " = fadd double " + l + ", " + r2 + "\n") }
+        else if n.i1 == TokKind.Minus { buf.append("  " + res + " = fsub double " + l + ", " + r2 + "\n") }
+        else if n.i1 == TokKind.Star { buf.append("  " + res + " = fmul double " + l + ", " + r2 + "\n") }
+        else if n.i1 == TokKind.Slash { buf.append("  " + res + " = fdiv double " + l + ", " + r2 + "\n") }
+        return res
+    }
+
+    func wasmTryEmitLeaf32(fid: int) -> nil {
+        if !this.wasmMode || this.covEnabled { return }
+        fn = this.p.nodes[fid]
+        if fn.s2 != "float" || len(fn.tlist) == 0 || fn.a < 0 { return }
+        for pi in range(len(fn.tlist)) {
+            if fn.tlist[pi] != "int" { return }
+        }
+        blk = this.p.nodes[fn.a]
+        if blk.kind != NodeKind.Block || len(blk.kids) == 0 { return }
+        locals = Map<str, int>()
+        for pi in range(len(fn.slist)) { locals[fn.slist[pi]] = 1 }
+        hasCast = list<int>()
+        retId = -1
+        for si in range(len(blk.kids)) {
+            st = this.p.nodes[blk.kids[si]]
+            if st.kind == NodeKind.VarAssign && si < len(blk.kids) - 1 {
+                if this.wasmLeaf32CheckIntExpr(st.a, 0, locals) != 0 { return }
+                locals[st.s1] = 1
+            } else if st.kind == NodeKind.ReturnStmt && si == len(blk.kids) - 1 {
+                if !this.wasmLeaf32CheckFloatExpr(st.a, locals, hasCast) { return }
+                retId = st.a
+            } else {
+                return
+            }
+        }
+        if retId < 0 || len(hasCast) == 0 { return }
+        this.wasmLeaf32[fn.s1] = fid
+        buf = StrBuf()
+        buf.append("define internal double @u_" + fn.s1 + "__w32(")
+        lmap = Map<str, str>()
+        for pi in range(len(fn.slist)) {
+            if pi > 0 { buf.append(", ") }
+            pn = "%p" + str(pi)
+            buf.append("i32 " + pn)
+            lmap[fn.slist[pi]] = pn
+        }
+        buf.append(") nounwind alwaysinline {\nentry:\n")
+        tc = [0]
+        for si in range(len(blk.kids) - 1) {
+            st = this.p.nodes[blk.kids[si]]
+            v = this.wasmLeaf32EmitInt(st.a, lmap, buf, tc)
+            lmap[st.s1] = v
+        }
+        rv = this.wasmLeaf32EmitFloat(retId, lmap, buf, tc)
+        buf.append("  ret double " + rv + "\n}\n\n")
+        this.funcs.append(buf.str())
+    }
+
     func derefFn(clsName: str) -> str {
+        isOpt = clsName.endsWith("?")
         base = this.tc.resolveCls(this.stripOpt(clsName))
+        if this.isWasmArenaCls(base) {
+            if isOpt { return "@up_wasm_arena_deref" }
+            return "@up_wasm_arena_deref_nn"
+        }
         if this.tc.cStructs.has(base) { return "@up_deref" }
         if this.clsHasSub.has(base) { return "@up_deref" }
         if this.clsIsInline16(base) { return "@up_deref_inline" }
@@ -650,6 +1107,7 @@ class Codegen {
         if b == "bool" || b == "str" || b == "Mock" || b == "nil" || b == "Ptr" || upIsIntType(b) || upIsFloatType(b) { return false }
         if this.tc.enumIsStr.has(b) { return false }
         if b.startsWith("UpFlow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
+        if this.isWasmArenaCls(b) { return false }
         return true
     }
 
@@ -859,8 +1317,14 @@ class Codegen {
         return sb.str()
     }
 
+    func fieldTbaa(fidx: int) -> str {
+        if fidx >= 0 && fidx < 16 { return "!tbaa !" + str(30 + fidx) }
+        return "!tbaa !16"
+    }
+
     func storageTy(t: str) -> str {
         if this.stripOpt(t) == "bool" { return "i8" }
+        if this.isWasmArenaCls(t) { return "ptr" }
         return this.llvmTy(t)
     }
 
@@ -1074,6 +1538,12 @@ fin:
     }
 
     func generate() -> str {
+        if this.wasmMode {
+            this.computeWasmArenaClasses()
+            for fi in range(len(this.p.funcs)) {
+                this.wasmTryEmitLeaf32(this.p.funcs[fi])
+            }
+        }
         layouts = StrBuf()
         layouts.append("\n; === User class layouts ===\n")
         for i in range(len(this.p.classes)) {
@@ -1597,7 +2067,18 @@ deref:
                 this.funcs.append(this.llvmTy(cn.tlist[j]) + " %arg_" + str(j))
             }
         }
-        this.funcs.append(```) inlinehint {{
+        isArena = this.isWasmArenaCls(cname)
+        if isArena {
+            this.funcs.append(```) inlinehint {{
+entry:
+  %szp = getelementptr %struct.{cname}, ptr null, i32 1
+  %sz32 = ptrtoint ptr %szp to i32
+  %pay = call ptr @up_wasm_arena_alloc(i32 %sz32)
+  %h32 = ptrtoint ptr %pay to i32
+  %h = zext i32 %h32 to i64
+```)
+        } else {
+            this.funcs.append(```) inlinehint {{
 entry:
   %sc = call i32 @up_scope_current()
   %szp = getelementptr %struct.{cname}, ptr null, i32 1
@@ -1606,7 +2087,11 @@ entry:
   %h = extractvalue %UpAllocRes %ar, 0
   %pay = extractvalue %UpAllocRes %ar, 1
 ```)
+        }
         simpleInit = !this.covEnabled && this.isSimpleFieldInit(cn, initId)
+        if isArena && (!simpleInit || (initId >= 0 && len(this.p.nodes[this.p.nodes[initId].a].kids) < len(cn.tlist))) {
+            this.funcs.append("  call void @llvm.memset.p0.i32(ptr %pay, i8 0, i32 %sz32, i1 false)\n")
+        }
         if simpleInit {
             this.simpleInitCls[cname] = initId
             inN = this.p.nodes[initId]
@@ -1619,7 +2104,10 @@ entry:
                 fp = "%fp_" + str(si)
                 this.funcs.append("  " + fp + " = getelementptr %struct." + cname + ", ptr %pay, i32 0, i32 " + str(fidx) + "\n")
                 if rn.kind == NodeKind.NilLit {
-                    # Payload is already zero-initialized
+                    if isArena {
+                        stTy = this.storageTy(ft)
+                        this.funcs.append("  store " + stTy + " " + this.nullValForLlvm(stTy) + ", ptr " + fp + ", !tbaa !16\n")
+                    }
                 } else if rn.kind == NodeKind.IntLit {
                     if ft == "float" {
                         this.funcs.append("  store double " + rn.s1 + ".0, ptr " + fp + ", !tbaa !16\n")
@@ -1630,7 +2118,7 @@ entry:
                     this.funcs.append("  store double " + rn.s1 + ", ptr " + fp + ", !tbaa !16\n")
                 } else if rn.kind == NodeKind.BoolLit {
                     bv = "0"
-                    if rn.s1 == "true" { bv = "1" }
+                    if rn.i1 == 1 || rn.s1 == "true" { bv = "1" }
                     this.funcs.append("  store i8 " + bv + ", ptr " + fp + ", !tbaa !16\n")
                 } else if rn.kind == NodeKind.StrLit {
                     ssym = this.internStr(rn.s1)
@@ -1645,6 +2133,10 @@ entry:
                     if this.stripOpt(ft) == "bool" {
                         this.funcs.append("  %fb_" + str(si) + " = zext i1 " + argReg + " to i8\n")
                         this.funcs.append("  store i8 %fb_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
+                    } else if this.isWasmArenaCls(ft) {
+                        this.funcs.append("  %fa32_" + str(si) + " = trunc i64 " + argReg + " to i32\n")
+                        this.funcs.append("  %fap_" + str(si) + " = inttoptr i32 %fa32_" + str(si) + " to ptr\n")
+                        this.funcs.append("  store ptr %fap_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
                     } else if ft == "float" && pt == "int" {
                         this.funcs.append("  %ff_" + str(si) + " = sitofp i64 " + argReg + " to double\n")
                         this.funcs.append("  store double %ff_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
@@ -1697,6 +2189,10 @@ entry:
                 } else if this.stripOpt(ft) == "bool" {
                     this.funcs.append("  %fb_" + str(j) + " = zext i1 %arg_" + str(j) + " to i8\n")
                     this.funcs.append("  store i8 %fb_" + str(j) + ", ptr %fp_" + str(j) + "\n")
+                } else if this.isWasmArenaCls(ft) {
+                    this.funcs.append("  %fa32_" + str(j) + " = trunc i64 %arg_" + str(j) + " to i32\n")
+                    this.funcs.append("  %fap_" + str(j) + " = inttoptr i32 %fa32_" + str(j) + " to ptr\n")
+                    this.funcs.append("  store ptr %fap_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
                 } else {
                     if this.isHeapHandle(ft) {
                         this.funcs.append("  call void @up_promote(i64 %arg_" + str(j) + ", i32 %sc)\n")
@@ -1817,6 +2313,10 @@ entry:
         this.hoistListLen = Map<str, str>()
         this.hoistListOrder = list<str>()
         this.hoistBoundsVar = Map<str, str>()
+        this.hoistRevBoundsVar = Map<str, str>()
+        this.hoistNextBoundsVar = Map<str, str>()
+        this.wasmSmallIntVars = Map<str, int>()
+        this.localConstListLen = Map<str, str>()
         this.inVersionedLoop = false
         this.curFuncReadOnly = (this.readOnlyFns.has(fn.s1) && this.readOnlyFns[fn.s1] == 1)
         this.roDerefCache = Map<str, str>()
@@ -1928,6 +2428,10 @@ entry:
         this.hoistListLen = Map<str, str>()
         this.hoistListOrder = list<str>()
         this.hoistBoundsVar = Map<str, str>()
+        this.hoistRevBoundsVar = Map<str, str>()
+        this.hoistNextBoundsVar = Map<str, str>()
+        this.wasmSmallIntVars = Map<str, int>()
+        this.localConstListLen = Map<str, str>()
         this.inVersionedLoop = false
         this.curFuncReadOnly = false
         this.roDerefCache = Map<str, str>()
@@ -2344,11 +2848,37 @@ entry:
         this.funcs.append("}\n\n")
     }
 
+    func emitWasmUnwindReturn() -> nil {
+        if len(this.wasmCatchStack) > 0 {
+            this.emit("br label %" + this.wasmCatchStack[len(this.wasmCatchStack) - 1])
+            return
+        }
+        lt = this.llvmTy(this.curRet)
+        if lt == "void" {
+            this.emit("ret void")
+        } else {
+            this.emit("ret " + lt + " " + this.nullValForLlvm(lt))
+        }
+    }
+
+    func emitWasmExcCheckAfterStmt() -> nil {
+        if !this.wasmMode || !this.wasmHasTryCatch || this.terminated { return }
+        ex = this.nextTmp()
+        this.emit(ex + " = call i1 @up_wasm_exc_check()")
+        lUnw = this.nextLbl("wunw")
+        lOk = this.nextLbl("wok")
+        this.emit("br i1 " + ex + ", label %" + lUnw + ", label %" + lOk)
+        this.body.append(lUnw + ":\n")
+        this.emitWasmUnwindReturn()
+        this.body.append(lOk + ":\n")
+    }
+
     func emitBlockStmts(bid: int) -> nil {
         if bid < 0 || this.terminated { return }
         b = this.p.nodes[bid]
         if b.kind != NodeKind.Block {
             this.emitStmt(bid)
+            this.emitWasmExcCheckAfterStmt()
             return
         }
         prevBlk = this.curBlockId
@@ -2358,6 +2888,7 @@ entry:
             if this.terminated { break }
             this.curStmtIdx = i
             this.emitStmt(b.kids[i])
+            this.emitWasmExcCheckAfterStmt()
         }
         this.curBlockId = prevBlk
         this.curStmtIdx = prevIdx
@@ -3057,7 +3588,11 @@ entry:
             this.emit(dp + " = getelementptr %UpList, ptr " + pay + ", i32 0, i32 0")
             this.emit(lp + " = getelementptr %UpList, ptr " + pay + ", i32 0, i32 1")
             this.emit(dat + " = load ptr, ptr " + dp + ", !tbaa !15")
-            this.emit(ln + " = load i64, ptr " + lp + ", !tbaa !15")
+            if this.localConstListLen.has(v) {
+                ln = this.localConstListLen[v]
+            } else {
+                this.emit(ln + " = load i64, ptr " + lp + ", !tbaa !15")
+            }
             this.hoistListData[v] = dat
             this.hoistListLen[v] = ln
             this.hoistListOrder.push(v)
@@ -3072,7 +3607,68 @@ entry:
             this.hoistListData.delete(v)
             this.hoistListLen.delete(v)
             this.hoistBoundsVar.delete(v)
+            this.hoistRevBoundsVar.delete(v)
+            this.hoistNextBoundsVar.delete(v)
             if len(this.hoistListOrder) > 0 { this.hoistListOrder.pop() }
+        }
+    }
+
+    func collectRevListIdx(nid: int, ivName: str, outMap: Map<str, str>, mutated: Map<str, int>) -> nil {
+        if nid < 0 { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.VarAssign {
+            mutated[n.s1] = 1
+        } else if n.kind == NodeKind.MultiAssign {
+            for si in range(len(n.slist)) { mutated[n.slist[si]] = 1 }
+        } else if (n.kind == NodeKind.Index || n.kind == NodeKind.IndexAssign) && n.a >= 0 && n.b >= 0 {
+            an = this.p.nodes[n.a]
+            bn = this.p.nodes[n.b]
+            if an.kind == NodeKind.Ident && bn.kind == NodeKind.Binary && bn.i1 == TokKind.Minus {
+                ln = this.p.nodes[bn.a]
+                rn = this.p.nodes[bn.b]
+                if ln.kind == NodeKind.Ident && rn.kind == NodeKind.Ident && rn.s1 == ivName && this.isVarActive(ln.s1) && this.varTypes[ln.s1] == "int" {
+                    if !outMap.has(an.s1) {
+                        outMap[an.s1] = ln.s1
+                    }
+                }
+            }
+        }
+        this.collectRevListIdx(n.a, ivName, outMap, mutated)
+        this.collectRevListIdx(n.b, ivName, outMap, mutated)
+        this.collectRevListIdx(n.c, ivName, outMap, mutated)
+        for ki in range(len(n.kids)) {
+            this.collectRevListIdx(n.kids[ki], ivName, outMap, mutated)
+        }
+    }
+
+    func collectWasmLeaf32Args(nid: int, ivName: str, outVars: list<str>, seen: Map<str, int>, hasHit: list<int>) -> nil {
+        if nid < 0 { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.Call && this.wasmLeaf32.has(n.s1) {
+            allId = true
+            for ki in range(len(n.kids)) {
+                ak = this.p.nodes[n.kids[ki]]
+                if ak.kind != NodeKind.Ident || (ak.s1 != ivName && (!this.isVarActive(ak.s1) || this.varTypes[ak.s1] != "int")) {
+                    allId = false
+                    break
+                }
+            }
+            if allId && len(n.kids) > 0 {
+                hasHit.push(1)
+                for ki in range(len(n.kids)) {
+                    anm = this.p.nodes[n.kids[ki]].s1
+                    if anm != ivName && !seen.has(anm) {
+                        seen[anm] = 1
+                        outVars.push(anm)
+                    }
+                }
+            }
+        }
+        this.collectWasmLeaf32Args(n.a, ivName, outVars, seen, hasHit)
+        this.collectWasmLeaf32Args(n.b, ivName, outVars, seen, hasHit)
+        this.collectWasmLeaf32Args(n.c, ivName, outVars, seen, hasHit)
+        for ki in range(len(n.kids)) {
+            this.collectWasmLeaf32Args(n.kids[ki], ivName, outVars, seen, hasHit)
         }
     }
 
@@ -3083,9 +3679,24 @@ entry:
             if this.hoistListData.has(v) {
                 dat = this.hoistListData[v]
                 ln = this.hoistListLen[v]
-                if this.hoistBoundsVar.has(v) && idxNodeId >= 0 && this.p.nodes[idxNodeId].kind == NodeKind.Ident && this.p.nodes[idxNodeId].s1 == this.hoistBoundsVar[v] {
-                    this.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
-                    return ep
+                if idxNodeId >= 0 {
+                    idxN = this.p.nodes[idxNodeId]
+                    if this.hoistBoundsVar.has(v) && idxN.kind == NodeKind.Ident && idxN.s1 == this.hoistBoundsVar[v] {
+                        this.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
+                        return ep
+                    }
+                    if this.hoistNextBoundsVar.has(v) && idxN.kind == NodeKind.Ident && idxN.s1 == this.hoistNextBoundsVar[v] {
+                        this.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
+                        return ep
+                    }
+                    if this.hoistRevBoundsVar.has(v) && idxN.kind == NodeKind.Binary && idxN.i1 == TokKind.Minus {
+                        ln2 = this.p.nodes[idxN.a]
+                        rn2 = this.p.nodes[idxN.b]
+                        if ln2.kind == NodeKind.Ident && rn2.kind == NodeKind.Ident && (ln2.s1 + "|" + rn2.s1) == this.hoistRevBoundsVar[v] {
+                            this.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
+                            return ep
+                        }
+                    }
                 }
                 this.emit(ep + " = call ptr @up_raw_elem_ptr_8(ptr " + dat + ", i64 " + ln + ", i64 " + idxReg + ", i32 " + str(line) + ", i32 1)")
                 return ep
@@ -3166,6 +3777,9 @@ entry:
             this.expectedListElemTy = prevHint
             rt = this.lastType
             vname = n.s1
+            if vname == "_" {
+                return
+            }
             this.clearRoCacheForVar(vname)
             if n.i1 == TokKind.Assign {
                 vt = rt
@@ -3224,6 +3838,19 @@ entry:
                     }
                     rv = this.coerceToLlvm(rv, rt, lt)
                     this.emit("store " + lt + " " + rv + ", ptr " + ap)
+                    rhsLn = this.p.nodes[n.a]
+                    if rhsLn.kind == NodeKind.Call && upCanonBuiltin(rhsLn.s1) == "list_fill" && len(rhsLn.kids) >= 2 && this.isHoistableListType(vt) {
+                        szArg = this.p.nodes[rhsLn.kids[0]]
+                        if szArg.kind == NodeKind.IntLit {
+                            this.localConstListLen[vname] = szArg.s1
+                        } else if szArg.kind == NodeKind.Ident && this.isVarActive(szArg.s1) && this.varTypes[szArg.s1] == "int" {
+                            kl = this.nextTmp()
+                            this.emit(kl + " = load i64, ptr " + this.varPtrs[szArg.s1])
+                            this.localConstListLen[vname] = kl
+                        }
+                    } else if rhsLn.kind == NodeKind.ListLit && this.isHoistableListType(vt) {
+                        this.localConstListLen[vname] = str(len(rhsLn.kids))
+                    }
                     if vt.endsWith("?") && this.isPrimTy(this.stripOpt(vt)) {
                         hp = this.nextTmp()
                         this.emitAlloca(hp + " = alloca i1")
@@ -3240,6 +3867,7 @@ entry:
                         }
                     }
                 } else {
+                    if this.localConstListLen.has(vname) { this.localConstListLen.delete(vname) }
                     ap2 = this.varPtrs[vname]
                     vt2 = this.varTypes[vname]
                     vsc = this.varScopes[vname]
@@ -3308,7 +3936,8 @@ entry:
         # Field assignment `obj.field = rhs`
         if n.kind == NodeKind.FieldAssign {
             obj = this.emitExpr(n.a)
-            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.lastType)))
+            otRawA = this.lastType
+            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRawA)))
             tid = this.tc.clsIds[ot]
             pay = ""
             anF = this.p.nodes[n.a]
@@ -3318,15 +3947,16 @@ entry:
                     pay = this.roDerefCache[dkF]
                 } else {
                     pay = this.nextTmp()
-                    this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit(pay + " = call ptr " + this.derefFn(otRawA) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
                     this.roDerefCache[dkF] = pay
                 }
             } else {
                 pay = this.nextTmp()
-                this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit(pay + " = call ptr " + this.derefFn(otRawA) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
             }
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
+            ftb = this.fieldTbaa(fidx)
             gep = this.nextTmp()
             this.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
             prevFHint = this.expectedListElemTy
@@ -3338,42 +3968,48 @@ entry:
             if n.i1 == TokKind.Assign {
                 if this.tc.cStructs.has(ot) {
                     cv = this.emitToCStorage(rv, rt, ft)
-                    this.emit("store " + this.cStorageTy(ft) + " " + cv + ", ptr " + gep + ", !tbaa !16")
+                    this.emit("store " + this.cStorageTy(ft) + " " + cv + ", ptr " + gep + ", " + ftb)
                 } else if this.isHeapHandle(ft) {
                     osc = this.nextTmp()
                     this.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
                     this.emitMarkSharedOrMove(n.b, rv)
                     oldv = this.nextTmp()
-                    this.emit(oldv + " = load i64, ptr " + gep + ", !tbaa !16")
+                    this.emit(oldv + " = load i64, ptr " + gep + ", " + ftb)
                     this.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + rv + ", i32 " + osc + ")")
-                    this.emit("store i64 " + rv + ", ptr " + gep + ", !tbaa !16")
+                    this.emit("store i64 " + rv + ", ptr " + gep + ", " + ftb)
                 } else if this.stripOpt(ft) == "str" {
                     rshF = this.strRhsNeedsClone(n.b)
                     osc = this.nextTmp()
                     this.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
                     oldStrF = this.nextTmp()
-                    this.emit(oldStrF + " = load ptr, ptr " + gep + ", !tbaa !16")
+                    this.emit(oldStrF + " = load ptr, ptr " + gep + ", " + ftb)
                     rvF = this.nextTmp()
                     this.emit(rvF + " = call ptr @up_str_overwrite(ptr " + oldStrF + ", ptr " + rv + ", i32 " + osc + ", i1 " + rshF + ")")
-                    this.emit("store ptr " + rvF + ", ptr " + gep + ", !tbaa !16")
+                    this.emit("store ptr " + rvF + ", ptr " + gep + ", " + ftb)
                 } else if this.stripOpt(ft) == "bool" {
                     b8 = this.nextTmp()
                     this.emit(b8 + " = zext i1 " + rv + " to i8")
-                    this.emit("store i8 " + b8 + ", ptr " + gep + ", !tbaa !16")
+                    this.emit("store i8 " + b8 + ", ptr " + gep + ", " + ftb)
+                } else if this.isWasmArenaCls(ft) {
+                    a32 = this.nextTmp()
+                    ap = this.nextTmp()
+                    this.emit(a32 + " = trunc i64 " + rv + " to i32")
+                    this.emit(ap + " = inttoptr i32 " + a32 + " to ptr")
+                    this.emit("store ptr " + ap + ", ptr " + gep + ", " + ftb)
                 } else {
-                    this.emit("store " + this.llvmTy(ft) + " " + rv + ", ptr " + gep + ", !tbaa !16")
+                    this.emit("store " + this.llvmTy(ft) + " " + rv + ", ptr " + gep + ", " + ftb)
                 }
             } else {
                 if this.tc.cStructs.has(ot) {
                     rawC = this.nextTmp()
-                    this.emit(rawC + " = load " + this.cStorageTy(ft) + ", ptr " + gep + ", !tbaa !16")
+                    this.emit(rawC + " = load " + this.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
                     cur = this.emitFromCStorage(rawC, ft)
                     nv = this.emitCompound(n.i1, ft, cur, rv)
                     cv = this.emitToCStorage(nv, ft, ft)
-                    this.emit("store " + this.cStorageTy(ft) + " " + cv + ", ptr " + gep + ", !tbaa !16")
+                    this.emit("store " + this.cStorageTy(ft) + " " + cv + ", ptr " + gep + ", " + ftb)
                 } else {
                     cur = this.nextTmp()
-                    this.emit(cur + " = load " + this.llvmTy(ft) + ", ptr " + gep + ", !tbaa !16")
+                    this.emit(cur + " = load " + this.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
                     nv = this.emitCompound(n.i1, ft, cur, rv)
                     if this.stripOpt(ft) == "str" {
                         oscC = this.nextTmp()
@@ -3382,7 +4018,7 @@ entry:
                         this.emit(nvF + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + oscC + ", i1 0)")
                         nv = nvF
                     }
-                    this.emit("store " + this.llvmTy(ft) + " " + nv + ", ptr " + gep + ", !tbaa !16")
+                    this.emit("store " + this.llvmTy(ft) + " " + nv + ", ptr " + gep + ", " + ftb)
                 }
             }
             return
@@ -3589,6 +4225,130 @@ entry:
         if n.kind == NodeKind.WhileStmt {
             wIvDummy = Map<str, int>()
             wHoisted = this.hoistListsBeforeLoop(n.b, n.line, "", wIvDummy)
+            # Fast-path versioning for simple ascending `while iv < bound` shift loops (e.g. `j = i + 1; a[i] = a[j]; i = j`)
+            wCanVer = false
+            wIvName = ""
+            wBoundName = ""
+            wNextVar = ""
+            wVerLists = list<str>()
+            if !this.inVersionedLoop && !this.opt.needsBlockScope(n.b) && !this.loopHasInnerControl(n.b) && this.loopIsLayoutPure(n.b) && n.a >= 0 {
+                cnW = this.p.nodes[n.a]
+                if cnW.kind == NodeKind.Binary && cnW.i1 == TokKind.Lt && cnW.a >= 0 && cnW.b >= 0 {
+                    lnW = this.p.nodes[cnW.a]
+                    rnW = this.p.nodes[cnW.b]
+                    if lnW.kind == NodeKind.Ident && rnW.kind == NodeKind.Ident && this.isVarActive(lnW.s1) && this.isVarActive(rnW.s1) && this.varTypes[lnW.s1] == "int" && this.varTypes[rnW.s1] == "int" && lnW.s1 != rnW.s1 {
+                        wIvName = lnW.s1
+                        wBoundName = rnW.s1
+                        blkW = this.p.nodes[n.b]
+                        # Verify monotonic step: `nextVar = iv + 1; ...; iv = nextVar` (with no other writes to iv/bound/nextVar)
+                        if blkW.kind == NodeKind.Block && len(blkW.kids) >= 2 {
+                            stFirst = this.p.nodes[blkW.kids[0]]
+                            stLast = this.p.nodes[blkW.kids[len(blkW.kids) - 1]]
+                            if stFirst.kind == NodeKind.VarAssign && stFirst.i1 == TokKind.Assign && stFirst.s1 != wIvName && stFirst.s1 != wBoundName && stFirst.a >= 0 {
+                                rhs0 = this.p.nodes[stFirst.a]
+                                if rhs0.kind == NodeKind.Binary && rhs0.i1 == TokKind.Plus && rhs0.a >= 0 && rhs0.b >= 0 {
+                                    ra0 = this.p.nodes[rhs0.a]
+                                    rb0 = this.p.nodes[rhs0.b]
+                                    if ra0.kind == NodeKind.Ident && ra0.s1 == wIvName && rb0.kind == NodeKind.IntLit && rb0.s1 == "1" {
+                                        if stLast.kind == NodeKind.VarAssign && stLast.i1 == TokKind.Assign && stLast.s1 == wIvName && stLast.a >= 0 && this.p.nodes[stLast.a].kind == NodeKind.Ident && this.p.nodes[stLast.a].s1 == stFirst.s1 {
+                                            wNextVar = stFirst.s1
+                                            okMid = true
+                                            for mwi in range(1, len(blkW.kids) - 1) {
+                                                ms = this.p.nodes[blkW.kids[mwi]]
+                                                if ms.kind == NodeKind.VarAssign && (ms.s1 == wIvName || ms.s1 == wBoundName || ms.s1 == wNextVar) {
+                                                    okMid = false
+                                                    break
+                                                }
+                                                if ms.kind != NodeKind.IndexAssign && ms.kind != NodeKind.VarAssign {
+                                                    okMid = false
+                                                    break
+                                                }
+                                            }
+                                            if okMid {
+                                                for hki in range(len(this.hoistListOrder)) {
+                                                    hk = this.hoistListOrder[hki]
+                                                    if !this.hoistBoundsVar.has(hk) && this.countIdentUses(n.b, hk) > 0 {
+                                                        wVerLists.push(hk)
+                                                    }
+                                                }
+                                                if len(wVerLists) > 0 { wCanVer = true }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if wCanVer {
+                this.inVersionedLoop = true
+                lWf = this.nextLbl("wver_fast")
+                lWs = this.nextLbl("wver_slow")
+                lWj = this.nextLbl("wver_join")
+                iv0 = this.nextTmp()
+                bd0 = this.nextTmp()
+                this.emit(iv0 + " = load i64, ptr " + this.varPtrs[wIvName])
+                this.emit(bd0 + " = load i64, ptr " + this.varPtrs[wBoundName])
+                wok = this.nextTmp()
+                this.emit(wok + " = icmp sge i64 " + iv0 + ", 0")
+                for wvi in range(len(wVerLists)) {
+                    wln = this.hoistListLen[wVerLists[wvi]]
+                    wc1 = this.nextTmp()
+                    wc2 = this.nextTmp()
+                    # Need bound < len so both iv (<= bound - 1) and nextVar = iv + 1 (<= bound) are in [0, len)
+                    this.emit(wc1 + " = icmp slt i64 " + bd0 + ", " + wln)
+                    this.emit(wc2 + " = and i1 " + wok + ", " + wc1)
+                    wok = wc2
+                }
+                this.emit("br i1 " + wok + ", label %" + lWf + ", label %" + lWs)
+
+                # Fast versioned while loop (zero bounds checks!)
+                this.body.append(lWf + ":\n")
+                this.terminated = false
+                for wvi in range(len(wVerLists)) {
+                    this.hoistBoundsVar[wVerLists[wvi]] = wIvName
+                    this.hoistNextBoundsVar[wVerLists[wvi]] = wNextVar
+                }
+                lcfW = this.nextLbl("wcond")
+                lbfW = this.nextLbl("wbody")
+                this.emit("br label %" + lcfW)
+                this.body.append(lcfW + ":\n")
+                condfW = this.emitExpr(n.a)
+                this.emit("br i1 " + condfW + ", label %" + lbfW + ", label %" + lWj)
+                this.body.append(lbfW + ":\n")
+                this.terminated = false
+                this.pushVarScope()
+                this.emitBlockStmts(n.b)
+                if !this.terminated { this.emit("br label %" + lcfW) }
+                this.popVarScope()
+                for wvi in range(len(wVerLists)) {
+                    this.hoistBoundsVar.delete(wVerLists[wvi])
+                    this.hoistNextBoundsVar.delete(wVerLists[wvi])
+                }
+
+                # Slow fallback while loop
+                this.body.append(lWs + ":\n")
+                this.terminated = false
+                lcsW = this.nextLbl("wcond")
+                lbsW = this.nextLbl("wbody")
+                this.emit("br label %" + lcsW)
+                this.body.append(lcsW + ":\n")
+                condsW = this.emitExpr(n.a)
+                this.emit("br i1 " + condsW + ", label %" + lbsW + ", label %" + lWj)
+                this.body.append(lbsW + ":\n")
+                this.terminated = false
+                this.pushVarScope()
+                this.emitBlockStmts(n.b)
+                if !this.terminated { this.emit("br label %" + lcsW) }
+                this.popVarScope()
+
+                this.body.append(lWj + ":\n")
+                this.unhoistLists(wHoisted)
+                this.inVersionedLoop = false
+                this.terminated = false
+                return
+            }
             lc = this.nextLbl("wcond")
             lb = this.nextLbl("wbody")
             le = this.nextLbl("wend")
@@ -3710,47 +4470,167 @@ entry:
                     this.emit(c2 + " = and i1 " + okCond + ", " + c1)
                     okCond = c2
                 }
+                # Check for reverse indexing `list[base - iv]` inside loop body
+                revRaw = Map<str, str>()
+                revMut = Map<str, int>()
+                this.collectRevListIdx(n.c, n.s1, revRaw, revMut)
+                revActive = list<str>()
+                for vi in range(len(verLists)) {
+                    vl = verLists[vi]
+                    if revRaw.has(vl) {
+                        bvar = revRaw[vl]
+                        if !revMut.has(bvar) {
+                            bvReg = this.nextTmp()
+                            this.emit(bvReg + " = load i64, ptr " + this.varPtrs[bvar])
+                            vln = this.hoistListLen[vl]
+                            rb1 = this.nextTmp()
+                            rb2 = this.nextTmp()
+                            rb3 = this.nextTmp()
+                            rb4 = this.nextTmp()
+                            rb5 = this.nextTmp()
+                            rb6 = this.nextTmp()
+                            # 0 <= base < len AND end <= base + 1  =>  0 <= base - iv <= base < len for 0 <= iv < end
+                            this.emit(rb1 + " = icmp ult i64 " + bvReg + ", " + vln)
+                            this.emit(rb2 + " = add i64 " + bvReg + ", 1")
+                            this.emit(rb3 + " = icmp sle i64 " + endV + ", " + rb2)
+                            this.emit(rb4 + " = and i1 " + rb1 + ", " + rb3)
+                            this.emit(rb5 + " = and i1 " + okCond + ", " + rb4)
+                            okCond = rb5
+                            revActive.push(vl)
+                        }
+                    }
+                }
+                # Check for wasm32 quadratic 32-bit leaf calls (`evalA(i, j)`) with small-range guard [0, 20000)
+                w32Outer = list<str>()
+                w32Seen = Map<str, int>()
+                w32Hit = list<int>()
+                if this.wasmMode && len(this.wasmLeaf32) > 0 {
+                    this.collectWasmLeaf32Args(n.c, n.s1, w32Outer, w32Seen, w32Hit)
+                    if len(w32Hit) > 0 {
+                        ec1 = this.nextTmp()
+                        ec2 = this.nextTmp()
+                        this.emit(ec1 + " = icmp sle i64 " + endV + ", 20000")
+                        this.emit(ec2 + " = and i1 " + okCond + ", " + ec1)
+                        okCond = ec2
+                        for wi in range(len(w32Outer)) {
+                            ovReg = this.nextTmp()
+                            this.emit(ovReg + " = load i64, ptr " + this.varPtrs[w32Outer[wi]])
+                            oc1 = this.nextTmp()
+                            oc2 = this.nextTmp()
+                            this.emit(oc1 + " = icmp ult i64 " + ovReg + ", 20000")
+                            this.emit(oc2 + " = and i1 " + okCond + ", " + oc1)
+                            okCond = oc2
+                        }
+                    }
+                }
+                useWasmI32Iv = this.wasmMode && startV == "0"
+                if useWasmI32Iv {
+                    i32c1 = this.nextTmp()
+                    i32c2 = this.nextTmp()
+                    this.emit(i32c1 + " = icmp sle i64 " + endV + ", 2147483647")
+                    this.emit(i32c2 + " = and i1 " + okCond + ", " + i32c1)
+                    okCond = i32c2
+                }
                 this.emit("br i1 " + okCond + ", label %" + lFast + ", label %" + lSlow)
 
-                # Fast versioned loop: 0 <= start <= iv < end <= L.len (ZERO bounds checks!)
+                # Fast versioned loop: 0 <= start <= iv < end <= L.len (ZERO bounds checks! + i32 induction var on wasm32)
                 this.body.append(lFast + ":\n")
                 this.terminated = false
                 for vi in range(len(verLists)) {
                     this.hoistBoundsVar[verLists[vi]] = n.s1
                 }
-                idxPf = this.nextTmp()
-                this.emitAlloca(idxPf + " = alloca i64")
-                this.emit("store i64 " + startV + ", ptr " + idxPf)
-                this.pushVarScope()
-                apf = this.nextTmp()
-                this.emitAlloca(apf + " = alloca i64")
-                this.bindVar(n.s1, apf, "int", this.curScope)
-                vpf = this.varPtrs[n.s1]
-                lcf = this.nextLbl("fcond")
-                lbf = this.nextLbl("fbody")
-                lsf = this.nextLbl("fstep")
-                this.emit("br label %" + lcf)
-                this.body.append(lcf + ":\n")
-                ivf = this.nextTmp()
-                this.emit(ivf + " = load i64, ptr " + idxPf)
-                cmpf = this.nextTmp()
-                this.emit(cmpf + " = icmp slt i64 " + ivf + ", " + endV)
-                this.emit("br i1 " + cmpf + ", label %" + lbf + ", label %" + lJoin)
-                this.body.append(lbf + ":\n")
-                this.terminated = false
-                this.emit("store i64 " + ivf + ", ptr " + vpf)
-                this.emitBlockStmts(n.c)
-                if !this.terminated { this.emit("br label %" + lsf) }
-                this.body.append(lsf + ":\n")
-                ivf2 = this.nextTmp()
-                this.emit(ivf2 + " = load i64, ptr " + idxPf)
-                ivf3 = this.nextTmp()
-                this.emit(ivf3 + " = add i64 " + ivf2 + ", 1")
-                this.emit("store i64 " + ivf3 + ", ptr " + idxPf)
-                this.emit("br label %" + lcf)
-                this.popVarScope()
+                for ri in range(len(revActive)) {
+                    rl = revActive[ri]
+                    this.hoistRevBoundsVar[rl] = revRaw[rl] + "|" + n.s1
+                }
+                if len(w32Hit) > 0 {
+                    this.wasmSmallIntVars[n.s1] = 1
+                    for wi in range(len(w32Outer)) {
+                        this.wasmSmallIntVars[w32Outer[wi]] = 1
+                    }
+                }
+                if useWasmI32Iv {
+                    st32 = this.nextTmp()
+                    en32 = this.nextTmp()
+                    this.emit(st32 + " = trunc i64 " + startV + " to i32")
+                    this.emit(en32 + " = trunc i64 " + endV + " to i32")
+                    idxPf = this.nextTmp()
+                    this.emitAlloca(idxPf + " = alloca i32")
+                    this.emit("store i32 " + st32 + ", ptr " + idxPf)
+                    this.pushVarScope()
+                    apf = this.nextTmp()
+                    this.emitAlloca(apf + " = alloca i64")
+                    this.bindVar(n.s1, apf, "int", this.curScope)
+                    vpf = this.varPtrs[n.s1]
+                    lcf = this.nextLbl("fcond")
+                    lbf = this.nextLbl("fbody")
+                    lsf = this.nextLbl("fstep")
+                    this.emit("br label %" + lcf)
+                    this.body.append(lcf + ":\n")
+                    ivf32 = this.nextTmp()
+                    this.emit(ivf32 + " = load i32, ptr " + idxPf)
+                    cmpf = this.nextTmp()
+                    this.emit(cmpf + " = icmp slt i32 " + ivf32 + ", " + en32)
+                    this.emit("br i1 " + cmpf + ", label %" + lbf + ", label %" + lJoin)
+                    this.body.append(lbf + ":\n")
+                    this.terminated = false
+                    ivf64 = this.nextTmp()
+                    this.emit(ivf64 + " = zext i32 " + ivf32 + " to i64")
+                    this.emit("store i64 " + ivf64 + ", ptr " + vpf)
+                    this.emitBlockStmts(n.c)
+                    if !this.terminated { this.emit("br label %" + lsf) }
+                    this.body.append(lsf + ":\n")
+                    ivf2 = this.nextTmp()
+                    this.emit(ivf2 + " = load i32, ptr " + idxPf)
+                    ivf3 = this.nextTmp()
+                    this.emit(ivf3 + " = add nuw nsw i32 " + ivf2 + ", 1")
+                    this.emit("store i32 " + ivf3 + ", ptr " + idxPf)
+                    this.emit("br label %" + lcf)
+                    this.popVarScope()
+                } else {
+                    idxPf = this.nextTmp()
+                    this.emitAlloca(idxPf + " = alloca i64")
+                    this.emit("store i64 " + startV + ", ptr " + idxPf)
+                    this.pushVarScope()
+                    apf = this.nextTmp()
+                    this.emitAlloca(apf + " = alloca i64")
+                    this.bindVar(n.s1, apf, "int", this.curScope)
+                    vpf = this.varPtrs[n.s1]
+                    lcf = this.nextLbl("fcond")
+                    lbf = this.nextLbl("fbody")
+                    lsf = this.nextLbl("fstep")
+                    this.emit("br label %" + lcf)
+                    this.body.append(lcf + ":\n")
+                    ivf = this.nextTmp()
+                    this.emit(ivf + " = load i64, ptr " + idxPf)
+                    cmpf = this.nextTmp()
+                    this.emit(cmpf + " = icmp slt i64 " + ivf + ", " + endV)
+                    this.emit("br i1 " + cmpf + ", label %" + lbf + ", label %" + lJoin)
+                    this.body.append(lbf + ":\n")
+                    this.terminated = false
+                    this.emit("store i64 " + ivf + ", ptr " + vpf)
+                    this.emitBlockStmts(n.c)
+                    if !this.terminated { this.emit("br label %" + lsf) }
+                    this.body.append(lsf + ":\n")
+                    ivf2 = this.nextTmp()
+                    this.emit(ivf2 + " = load i64, ptr " + idxPf)
+                    ivf3 = this.nextTmp()
+                    this.emit(ivf3 + " = add i64 " + ivf2 + ", 1")
+                    this.emit("store i64 " + ivf3 + ", ptr " + idxPf)
+                    this.emit("br label %" + lcf)
+                    this.popVarScope()
+                }
                 for vi in range(len(verLists)) {
                     this.hoistBoundsVar.delete(verLists[vi])
+                }
+                for ri in range(len(revActive)) {
+                    this.hoistRevBoundsVar.delete(revActive[ri])
+                }
+                if len(w32Hit) > 0 {
+                    this.wasmSmallIntVars.delete(n.s1)
+                    for wi in range(len(w32Outer)) {
+                        this.wasmSmallIntVars.delete(w32Outer[wi])
+                    }
                 }
 
                 # Slow fallback loop: exact original checked semantics
@@ -3973,26 +4853,42 @@ entry:
         if n.kind == NodeKind.TryCatch {
             jb = this.nextTmp()
             this.emit(jb + " = call ptr @up_try_push()")
-            sj = this.nextTmp()
-            this.emit(sj + " = call i32 @_setjmp(ptr " + jb + ") returns_twice")
-            isTry = this.nextTmp()
-            this.emit(isTry + " = icmp eq i32 " + sj + ", 0")
             lTry = this.nextLbl("try_body")
             lCat = this.nextLbl("try_catch")
             lFin = this.nextLbl("try_end")
-            this.emit("br i1 " + isTry + ", label %" + lTry + ", label %" + lCat)
+            if this.wasmMode {
+                this.emit("br label %" + lTry)
+            } else {
+                sj = this.nextTmp()
+                this.emit(sj + " = call i32 @_setjmp(ptr " + jb + ") returns_twice")
+                isTry = this.nextTmp()
+                this.emit(isTry + " = icmp eq i32 " + sj + ", 0")
+                this.emit("br i1 " + isTry + ", label %" + lTry + ", label %" + lCat)
+            }
             this.body.append(lTry + ":\n")
             this.terminated = false
             tryCleanBase = len(this.cleanKind)
             this.pushCleanup(3, n.c, 0, "", "")
+            if this.wasmMode { this.wasmCatchStack.push(lCat) }
             this.emitScopedBlock(n.a)
+            if this.wasmMode { _ = this.wasmCatchStack.pop() }
             this.truncateCleanups(tryCleanBase)
             if !this.terminated {
+                if this.wasmMode {
+                    wex = this.nextTmp()
+                    this.emit(wex + " = call i1 @up_wasm_exc_check()")
+                    lNoEx = this.nextLbl("try_noex")
+                    this.emit("br i1 " + wex + ", label %" + lCat + ", label %" + lNoEx)
+                    this.body.append(lNoEx + ":\n")
+                }
                 this.emit("call void @up_try_pop()")
                 this.emit("br label %" + lFin)
             }
             this.body.append(lCat + ":\n")
             this.terminated = false
+            if this.wasmMode {
+                this.emit("call void @up_wasm_exc_clear()")
+            }
             prevCatSc = this.curScope
             catCleanBase = len(this.cleanKind)
             if n.c >= 0 { this.pushCleanup(4, n.c, 0, "", "") }
@@ -4033,7 +4929,11 @@ entry:
             } else {
                 this.emit("call void @up_throw_error(i64 " + ev + ", i32 " + str(n.line) + ", i32 1)")
             }
-            this.emit("unreachable")
+            if this.wasmMode {
+                this.emitWasmUnwindReturn()
+            } else {
+                this.emit("unreachable")
+            }
             this.terminated = true
             return
         }
@@ -4743,6 +5643,107 @@ entry:
             this.lastType = resTy
             return out
         }
+        # Match expression: match subj { pat1, pat2 => expr ... _ => expr }
+        if n.kind == NodeKind.MatchExpr {
+            sv = this.emitExpr(n.a)
+            st = this.lastType
+            lEnd = this.nextLbl("mex_end")
+            armFinLbls = list<str>()
+            armVals = list<str>()
+            armTys = list<str>()
+            hasWild = false
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                lBody = this.nextLbl("mex_arm")
+                lFin = this.nextLbl("mex_fin")
+                lNext = this.nextLbl("mex_nxt")
+                if arm.i1 == 1 {
+                    hasWild = true
+                    this.emit("br label %" + lBody)
+                } else {
+                    matched = "false"
+                    for k in range(len(arm.kids)) {
+                        pv = this.emitExpr(arm.kids[k])
+                        cm = this.nextTmp()
+                        if st == "str" {
+                            sc = this.nextTmp()
+                            this.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                            this.emit(cm + " = icmp eq i32 " + sc + ", 0")
+                        } else if st == "float" {
+                            this.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
+                        } else {
+                            this.emit(cm + " = icmp eq " + this.llvmTy(st) + " " + sv + ", " + pv)
+                        }
+                        if k == 0 {
+                            matched = cm
+                        } else {
+                            orv = this.nextTmp()
+                            this.emit(orv + " = or i1 " + matched + ", " + cm)
+                            matched = orv
+                        }
+                    }
+                    this.emit("br i1 " + matched + ", label %" + lBody + ", label %" + lNext)
+                }
+                this.body.append(lBody + ":\n")
+                if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
+                av = this.emitExpr(arm.a)
+                at = this.lastType
+                this.emit("br label %" + lFin)
+                armFinLbls.push(lFin)
+                armVals.push(av)
+                armTys.push(at)
+                if arm.i1 != 1 {
+                    this.body.append(lNext + ":\n")
+                }
+            }
+            lDef = this.nextLbl("mex_def")
+            if !hasWild {
+                this.emit("br label %" + lDef)
+            }
+            resTy = "nil"
+            hasNilArm = false
+            for i in range(len(armTys)) {
+                at = armTys[i]
+                if at == "nil" { hasNilArm = true }
+                else if resTy == "nil" { resTy = at }
+                else if resTy != at && this.tc.typesCompat(at, resTy) { resTy = at }
+            }
+            if hasNilArm && resTy != "nil" { resTy = this.tc.makeOpt(resTy) }
+            resLlvm = this.llvmTy(resTy)
+            if resTy == "nil" || resLlvm == "void" {
+                for i in range(len(armFinLbls)) {
+                    this.body.append(armFinLbls[i] + ":\n")
+                    this.emit("br label %" + lEnd)
+                }
+                if !hasWild {
+                    this.body.append(lDef + ":\n")
+                    this.emit("br label %" + lEnd)
+                }
+                this.body.append(lEnd + ":\n")
+                if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
+                this.lastType = "nil"
+                return "0"
+            }
+            resP = this.nextTmp()
+            this.emitAlloca(resP + " = alloca " + resLlvm)
+            for i in range(len(armFinLbls)) {
+                this.body.append(armFinLbls[i] + ":\n")
+                av2 = this.coerceToLlvm(armVals[i], armTys[i], resLlvm)
+                this.emit("store " + resLlvm + " " + av2 + ", ptr " + resP)
+                this.emit("br label %" + lEnd)
+            }
+            if !hasWild {
+                this.body.append(lDef + ":\n")
+                this.emit("store " + resLlvm + " " + this.nullValForLlvm(resLlvm) + ", ptr " + resP)
+                this.emit("br label %" + lEnd)
+            }
+            this.body.append(lEnd + ":\n")
+            if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
+            outM = this.nextTmp()
+            this.emit(outM + " = load " + resLlvm + ", ptr " + resP)
+            this.lastType = resTy
+            return outM
+        }
         # Field access / Enum member access
         if n.kind == NodeKind.Field {
             an = this.p.nodes[n.a]
@@ -4757,7 +5758,8 @@ entry:
                 return ev
             }
             obj = this.emitExpr(n.a)
-            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(this.lastType)))
+            otRawE = this.lastType
+            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRawE)))
             tid = this.tc.clsIds[ot]
             pay = ""
             if this.curFuncReadOnly && an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
@@ -4766,30 +5768,38 @@ entry:
                     pay = this.roDerefCache[dk]
                 } else {
                     pay = this.nextTmp()
-                    this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit(pay + " = call ptr " + this.derefFn(otRawE) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
                     this.roDerefCache[dk] = pay
                 }
             } else {
                 pay = this.nextTmp()
-                this.emit(pay + " = call ptr " + this.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit(pay + " = call ptr " + this.derefFn(otRawE) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
             }
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
+            ftb = this.fieldTbaa(fidx)
             gep = this.nextTmp()
             this.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
             r = ""
             if this.tc.cStructs.has(ot) {
                 rawF = this.nextTmp()
-                this.emit(rawF + " = load " + this.cStorageTy(ft) + ", ptr " + gep + ", !tbaa !16")
+                this.emit(rawF + " = load " + this.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
                 r = this.emitFromCStorage(rawF, ft)
             } else if this.stripOpt(ft) == "bool" {
                 r = this.nextTmp()
                 b8 = this.nextTmp()
-                this.emit(b8 + " = load i8, ptr " + gep + ", !tbaa !16")
+                this.emit(b8 + " = load i8, ptr " + gep + ", " + ftb)
                 this.emit(r + " = icmp ne i8 " + b8 + ", 0")
+            } else if this.isWasmArenaCls(ft) {
+                ap = this.nextTmp()
+                a32 = this.nextTmp()
+                r = this.nextTmp()
+                this.emit(ap + " = load ptr, ptr " + gep + ", " + ftb)
+                this.emit(a32 + " = ptrtoint ptr " + ap + " to i32")
+                this.emit(r + " = zext i32 " + a32 + " to i64")
             } else {
                 r = this.nextTmp()
-                this.emit(r + " = load " + this.llvmTy(ft) + ", ptr " + gep + ", !tbaa !16")
+                this.emit(r + " = load " + this.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
             }
             this.lastType = ft
             return r
@@ -4806,6 +5816,7 @@ entry:
             tid = this.tc.clsIds[ot]
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
+            ftb = this.fieldTbaa(fidx)
             resTy = this.tc.makeOpt(ft)
             resLlvm = this.llvmTy(resTy)
             resP = this.nextTmp()
@@ -4827,16 +5838,23 @@ entry:
             fv = ""
             if this.tc.cStructs.has(ot) {
                 rawF = this.nextTmp()
-                this.emit(rawF + " = load " + this.cStorageTy(ft) + ", ptr " + gep + ", !tbaa !16")
+                this.emit(rawF + " = load " + this.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
                 fv = this.emitFromCStorage(rawF, ft)
             } else if this.stripOpt(ft) == "bool" {
                 fv = this.nextTmp()
                 b8 = this.nextTmp()
-                this.emit(b8 + " = load i8, ptr " + gep + ", !tbaa !16")
+                this.emit(b8 + " = load i8, ptr " + gep + ", " + ftb)
                 this.emit(fv + " = icmp ne i8 " + b8 + ", 0")
+            } else if this.isWasmArenaCls(ft) {
+                ap = this.nextTmp()
+                a32 = this.nextTmp()
+                fv = this.nextTmp()
+                this.emit(ap + " = load ptr, ptr " + gep + ", " + ftb)
+                this.emit(a32 + " = ptrtoint ptr " + ap + " to i32")
+                this.emit(fv + " = zext i32 " + a32 + " to i64")
             } else {
                 fv = this.nextTmp()
-                this.emit(fv + " = load " + this.llvmTy(ft) + ", ptr " + gep + ", !tbaa !16")
+                this.emit(fv + " = load " + this.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
             }
             this.emit("store " + resLlvm + " " + fv + ", ptr " + resP)
             this.emit("store i1 true, ptr " + hasP)
@@ -5120,7 +6138,7 @@ entry:
                     this.body.append(lFail + ":\n")
                     ms = this.internStr("bad cast: expected Json integer for 'as " + dstBase + "'")
                     this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
-                    this.emit("unreachable")
+                    if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
                     this.body.append(lOk + ":\n")
                     out = this.nextTmp()
                     this.emit(out + " = call i64 @up_json_as_int(i64 " + v + ")")
@@ -5159,7 +6177,7 @@ entry:
                     this.body.append(lFail + ":\n")
                     ms = this.internStr("bad cast: expected Json number for 'as " + dstBase + "'")
                     this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
-                    this.emit("unreachable")
+                    if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
                     this.body.append(lOk + ":\n")
                     out = this.nextTmp()
                     this.emit(out + " = call double @up_json_as_float(i64 " + v + ")")
@@ -5193,7 +6211,7 @@ entry:
                     this.body.append(lFail + ":\n")
                     ms = this.internStr("bad cast: expected Json string for 'as str'")
                     this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
-                    this.emit("unreachable")
+                    if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
                     this.body.append(lOk + ":\n")
                     out = this.nextTmp()
                     this.emit(out + " = call ptr @up_json_as_str(i64 " + v + ")")
@@ -5228,7 +6246,7 @@ entry:
                     this.body.append(lFail + ":\n")
                     ms = this.internStr("bad cast: expected Json bool for 'as bool'")
                     this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
-                    this.emit("unreachable")
+                    if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
                     this.body.append(lOk + ":\n")
                     out = this.nextTmp()
                     this.emit(out + " = call i1 @up_json_as_bool(i64 " + v + ")")
@@ -5252,6 +6270,19 @@ entry:
                     return r
                 }
                 ms = this.internStr("bad cast: cannot cast " + srcBase + " to " + dstBase)
+                if this.wasmMode {
+                    okH = this.nextTmp()
+                    this.emit(okH + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
+                    lOk = this.nextLbl("chk_ok")
+                    lFail = this.nextLbl("chk_fail")
+                    this.emit("br i1 " + okH + ", label %" + lOk + ", label %" + lFail)
+                    this.body.append(lFail + ":\n")
+                    this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emitWasmUnwindReturn()
+                    this.body.append(lOk + ":\n")
+                    this.lastType = resTy
+                    return v
+                }
                 r = this.nextTmp()
                 this.emit(r + " = call i64 @up_check_cast_handle(i64 " + v + ", i32 " + str(dstTid) + ", ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
                 this.lastType = resTy
@@ -5383,7 +6414,7 @@ entry:
                 this.body.append(lFail + ":\n")
                 ms = this.internStr("bad cast: cannot parse str as " + dstBase)
                 this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
-                this.emit("unreachable")
+                if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
                 this.body.append(lOk + ":\n")
                 this.lastType = resTy
                 return iv
@@ -5406,7 +6437,7 @@ entry:
                 this.body.append(lFail + ":\n")
                 ms = this.internStr("bad cast: cannot parse str as " + dstBase)
                 this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
-                this.emit("unreachable")
+                if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
                 this.body.append(lOk + ":\n")
                 this.lastType = resTy
                 return fv
@@ -5459,7 +6490,7 @@ entry:
                 this.body.append(lFail + ":\n")
                 ms = this.internStr("bad cast: cannot cast nil to " + resTy)
                 this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
-                this.emit("unreachable")
+                if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
                 this.body.append(lOk + ":\n")
                 this.lastType = resTy
                 return this.coerceToLlvm(v, st, this.llvmTy(resTy))
@@ -5734,9 +6765,13 @@ entry:
                 this.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
                 this.thunks.append("  %sc = call i32 @up_scope_enter()\n")
                 this.thunks.append("  %jb = call ptr @up_try_push()\n")
-                this.thunks.append("  %sj = call i32 @_setjmp(ptr %jb) returns_twice\n")
-                this.thunks.append("  %ok = icmp eq i32 %sj, 0\n")
-                this.thunks.append("  br i1 %ok, label %run, label %on_err\nrun:\n")
+                if this.wasmMode {
+                    this.thunks.append("  br label %run\nrun:\n")
+                } else {
+                    this.thunks.append("  %sj = call i32 @_setjmp(ptr %jb) returns_twice\n")
+                    this.thunks.append("  %ok = icmp eq i32 %sj, 0\n")
+                    this.thunks.append("  br i1 %ok, label %run, label %on_err\nrun:\n")
+                }
                 for i in range(len(atypes)) {
                     this.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
                     this.thunks.append("  %av_" + str(i) + " = load " + this.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
@@ -5751,6 +6786,10 @@ entry:
                     this.thunks.append(this.llvmTy(atypes[i]) + " %av_" + str(i))
                 }
                 this.thunks.append(")\n")
+                if this.wasmMode {
+                    this.thunks.append("  %wex = call i1 @up_wasm_exc_check()\n")
+                    this.thunks.append("  br i1 %wex, label %on_err, label %ok_pop\nok_pop:\n")
+                }
                 this.thunks.append("  call void @up_try_pop()\n")
                 if retT != "nil" {
                     rbit = "%res"
@@ -5777,6 +6816,9 @@ entry:
                     }
                 }
                 this.thunks.append("  br label %fin\non_err:\n")
+                if this.wasmMode {
+                    this.thunks.append("  call void @up_wasm_exc_clear()\n")
+                }
                 this.thunks.append("  %eh = call i64 @up_exc_take_error()\n")
                 this.thunks.append("  %emsg = call ptr @up_err_msg(i64 %eh)\n")
                 this.thunks.append("  %elen = call i64 @up_str_len(ptr %emsg)\n")
@@ -5919,7 +6961,11 @@ entry:
                 }
                 this.thunks.append("  call void @up_side_finish(i64 " + rbit + ")\n")
             }
-            this.thunks.append("  unreachable\n}\n\n")
+            if this.wasmMode {
+                this.thunks.append("  ret void\n}\n\n")
+            } else {
+                this.thunks.append("  unreachable\n}\n\n")
+            }
 
             szp = this.nextTmp()
             sz = this.nextTmp()
@@ -6357,7 +7403,7 @@ entry:
             for i in range(len(n.kids)) {
                 if i > 0 { this.emit("call void @up_print_space()") }
                 av = this.emitExpr(n.kids[i])
-                at = this.lastType
+                at = this.stripOpt(this.lastType)
                 if at == "str" { this.emit("call void @up_print_str(ptr " + av + ")") }
                 else if upIsFloatType(at) { this.emit("call void @up_print_float(double " + av + ")") }
                 else if at == "Ptr" {
@@ -7394,30 +8440,57 @@ entry:
                     if this.p.nodes[cnF.kids[mfi]].s1 == name + "__deinit" { hasDeinitF = true }
                 }
                 if !hasDeinitF {
-                    tidF = this.tc.clsIds[name]
-                    tnameF = this.internStr(name)
-                    visF = "null"
-                    if this.classHasManaged(cnF) { visF = "@up_visit_" + name }
-                    scF = this.nextTmp()
-                    this.emit(scF + " = call i32 @up_scope_current()")
-                    szpF = this.nextTmp()
-                    szF = this.nextTmp()
-                    this.emit(szpF + " = getelementptr %struct." + name + ", ptr null, i32 1")
-                    this.emit(szF + " = ptrtoint ptr " + szpF + " to i64")
-                    arF = this.nextTmp()
+                    isArenaF = this.isWasmArenaCls(name)
                     hF = this.nextTmp()
                     payF = this.nextTmp()
-                    this.emit(arF + " = call %UpAllocRes @up_alloc_pay(i32 " + scF + ", i32 " + str(tidF) + ", ptr " + tnameF + ", i64 " + szF + ", ptr null, ptr " + visF + ", i32 " + str(n.line) + ", i32 1)")
-                    this.emit(hF + " = extractvalue %UpAllocRes " + arF + ", 0")
-                    this.emit(payF + " = extractvalue %UpAllocRes " + arF + ", 1")
+                    if isArenaF {
+                        szpF = this.nextTmp()
+                        sz32F = this.nextTmp()
+                        h32F = this.nextTmp()
+                        this.emit(szpF + " = getelementptr %struct." + name + ", ptr null, i32 1")
+                        this.emit(sz32F + " = ptrtoint ptr " + szpF + " to i32")
+                        this.emit(payF + " = call ptr @up_wasm_arena_alloc(i32 " + sz32F + ")")
+                        this.emit(h32F + " = ptrtoint ptr " + payF + " to i32")
+                        this.emit(hF + " = zext i32 " + h32F + " to i64")
+                    } else {
+                        tidF = this.tc.clsIds[name]
+                        tnameF = this.internStr(name)
+                        visF = "null"
+                        if this.classHasManaged(cnF) { visF = "@up_visit_" + name }
+                        scF = this.nextTmp()
+                        this.emit(scF + " = call i32 @up_scope_current()")
+                        szpF = this.nextTmp()
+                        szF = this.nextTmp()
+                        this.emit(szpF + " = getelementptr %struct." + name + ", ptr null, i32 1")
+                        this.emit(szF + " = ptrtoint ptr " + szpF + " to i64")
+                        arF = this.nextTmp()
+                        this.emit(arF + " = call %UpAllocRes @up_alloc_pay(i32 " + scF + ", i32 " + str(tidF) + ", ptr " + tnameF + ", i64 " + szF + ", ptr null, ptr " + visF + ", i32 " + str(n.line) + ", i32 1)")
+                        this.emit(hF + " = extractvalue %UpAllocRes " + arF + ", 0")
+                        this.emit(payF + " = extractvalue %UpAllocRes " + arF + ", 1")
+                    }
                     inNF = this.p.nodes[this.simpleInitCls[name]]
                     blkF = this.p.nodes[inNF.a]
+                    if isArenaF && len(blkF.kids) < len(cnF.tlist) {
+                        szpZ = this.nextTmp()
+                        sz32Z = this.nextTmp()
+                        this.emit(szpZ + " = getelementptr %struct." + name + ", ptr null, i32 1")
+                        this.emit(sz32Z + " = ptrtoint ptr " + szpZ + " to i32")
+                        this.emit("call void @llvm.memset.p0.i32(ptr " + payF + ", i8 0, i32 " + sz32Z + ", i1 false)")
+                    }
                     for sfi in range(len(blkF.kids)) {
                         stF = this.p.nodes[blkF.kids[sfi]]
                         fidxF = this.fieldIdx(name, stF.s1)
                         ftF = this.fieldTy(name, stF.s1)
                         rnF = this.p.nodes[stF.b]
-                        if rnF.kind == NodeKind.NilLit { continue }
+                        if rnF.kind == NodeKind.NilLit {
+                            if isArenaF {
+                                fpF = this.nextTmp()
+                                stTyF = this.storageTy(ftF)
+                                this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                                this.emit("store " + stTyF + " " + this.nullValForLlvm(stTyF) + ", ptr " + fpF + ", !tbaa !16")
+                            }
+                            continue
+                        }
                         if rnF.kind == NodeKind.Ident {
                             pidxF = -1
                             for pjf in range(1, len(inNF.slist)) {
@@ -7425,13 +8498,27 @@ entry:
                             }
                             if pidxF > 0 && pidxF - 1 < len(avals) {
                                 avF = avals[pidxF - 1]
-                                if this.p.nodes[n.kids[pidxF - 1]].kind == NodeKind.NilLit { continue }
+                                if this.p.nodes[n.kids[pidxF - 1]].kind == NodeKind.NilLit {
+                                    if isArenaF {
+                                        fpF = this.nextTmp()
+                                        stTyF = this.storageTy(ftF)
+                                        this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                                        this.emit("store " + stTyF + " " + this.nullValForLlvm(stTyF) + ", ptr " + fpF + ", !tbaa !16")
+                                    }
+                                    continue
+                                }
                                 fpF = this.nextTmp()
                                 this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
                                 if this.stripOpt(ftF) == "bool" {
                                     b8F = this.nextTmp()
                                     this.emit(b8F + " = zext i1 " + avF + " to i8")
                                     this.emit("store i8 " + b8F + ", ptr " + fpF + ", !tbaa !16")
+                                } else if this.isWasmArenaCls(ftF) {
+                                    a32F = this.nextTmp()
+                                    apF = this.nextTmp()
+                                    this.emit(a32F + " = trunc i64 " + avF + " to i32")
+                                    this.emit(apF + " = inttoptr i32 " + a32F + " to ptr")
+                                    this.emit("store ptr " + apF + ", ptr " + fpF + ", !tbaa !16")
                                 } else if ftF == "float" && atypes[pidxF - 1] == "int" {
                                     ffF = this.nextTmp()
                                     this.emit(ffF + " = sitofp i64 " + avF + " to double")
@@ -7453,7 +8540,7 @@ entry:
                             fpF = this.nextTmp()
                             this.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
                             bvF = "0"
-                            if rnF.s1 == "true" { bvF = "1" }
+                            if rnF.i1 == 1 || rnF.s1 == "true" { bvF = "1" }
                             this.emit("store i8 " + bvF + ", ptr " + fpF + ", !tbaa !16")
                         } else if rnF.kind == NodeKind.StrLit {
                             fpF = this.nextTmp()
@@ -7497,6 +8584,10 @@ entry:
         avals = list<str>()
         atypes = list<str>()
         for i in range(len(n.kids)) {
+            akN = this.p.nodes[n.kids[i]]
+            if akN.kind == NodeKind.Ident && this.localConstListLen.has(akN.s1) {
+                this.localConstListLen.delete(akN.s1)
+            }
             av = this.emitExpr(n.kids[i])
             at = this.lastType
             if this.stripOpt(at) == "str" {
@@ -7504,6 +8595,30 @@ entry:
             }
             avals.push(av)
             atypes.push(at)
+        }
+        # wasm32 quadratic 32-bit leaf fast-path when all args are proven in [0, 20000)
+        if this.wasmMode && this.wasmLeaf32.has(name) && len(this.wasmSmallIntVars) > 0 && len(n.kids) > 0 {
+            allSmall = true
+            for ai in range(len(n.kids)) {
+                ak = this.p.nodes[n.kids[ai]]
+                if ak.kind != NodeKind.Ident || !this.wasmSmallIntVars.has(ak.s1) {
+                    allSmall = false
+                    break
+                }
+            }
+            if allSmall {
+                w32Args = StrBuf()
+                for ai in range(len(avals)) {
+                    tr = this.nextTmp()
+                    this.emit(tr + " = trunc i64 " + avals[ai] + " to i32")
+                    if ai > 0 { w32Args.append(", ") }
+                    w32Args.append("i32 " + tr)
+                }
+                res32 = this.nextTmp()
+                this.emit(res32 + " = call double @u_" + name + "__w32(" + w32Args.str() + ")")
+                this.lastType = "float"
+                return res32
+            }
         }
         retT = "nil"
         if this.tc.fnRets.has(name) { retT = this.tc.fnRets[name] }
@@ -7542,6 +8657,9 @@ entry:
     func emitMethodCall(n: Node) -> str {
         rn = this.p.nodes[n.a]
         m = this.canonName(n.s1)
+        if rn.kind == NodeKind.Ident && this.localConstListLen.has(rn.s1) && (m == "push" || m == "pop" || m == "insert" || m == "remove" || m == "clear" || m == "extend" || m == "resize") {
+            this.localConstListLen.delete(rn.s1)
+        }
         # Module-qualified built-in stdlib calls
         if rn.kind == NodeKind.Ident && !this.isVarActive(rn.s1) {
             mod = rn.s1
@@ -8258,6 +9376,22 @@ entry:
                     r = this.nextTmp()
                     this.emit(r + " = call i64 @up_json_array()")
                     this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify" && len(n.kids) >= 1 {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_json_stringify(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
+            if mod == "regex" {
+                if m == "compile" && len(n.kids) == 1 {
+                    pat = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_regex_compile(ptr " + pat + ")")
+                    this.lastType = "Regex"
                     return r
                 }
             }
@@ -10793,6 +11927,51 @@ entry:
             if m == "stringify" {
                 r = this.nextTmp()
                 this.emit(r + " = call ptr @up_json_stringify(i64 " + recv + ")")
+                this.lastType = "str"
+                return r
+            }
+        }
+        # Regex methods
+        if this.stripOpt(rt) == "Regex" {
+            if m == "is_valid" {
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_regex_is_valid(i64 " + recv + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "is_match" && len(n.kids) == 1 {
+                tx = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_regex_is_match(i64 " + recv + ", ptr " + tx + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if m == "find" && len(n.kids) == 1 {
+                tx = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_regex_find(i64 " + recv + ", ptr " + tx + ")")
+                this.lastType = "str"
+                return r
+            }
+            if m == "find_index" && len(n.kids) == 1 {
+                tx = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_regex_find_index(i64 " + recv + ", ptr " + tx + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "count" && len(n.kids) == 1 {
+                tx = this.emitExpr(n.kids[0])
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_regex_count(i64 " + recv + ", ptr " + tx + ")")
+                this.lastType = "int"
+                return r
+            }
+            if m == "replace_all" && len(n.kids) == 2 {
+                tx = this.emitExpr(n.kids[0])
+                rp = this.emitExpr(n.kids[1])
+                r = this.nextTmp()
+                this.emit(r + " = call ptr @up_regex_replace_all(i64 " + recv + ", ptr " + tx + ", ptr " + rp + ")")
                 this.lastType = "str"
                 return r
             }

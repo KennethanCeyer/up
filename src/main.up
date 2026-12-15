@@ -6,7 +6,8 @@ import file
 import process
 import crypto
 import io
-import compEmitIr, compBuildCached, compCheckFile, compCacheDir from compiler
+import compEmitIr, compEmitIrForTarget, compBuildCached, compBuildShared, compCheckFile, compCacheDir from compiler
+import wasmIsTarget from wasm_lower
 import pkgRunCli from pkgmgr
 import trRunSuite from test_runner
 import replRun from repl
@@ -20,7 +21,7 @@ func printUsage() {
 Usage:
   up run [-O0|-O2|-O3] <file.up>              Compile and run
   up --script <file.up|subcmd...>             Run via decoupled upx Bytecode VM engine
-  up build [-O0|-O2|-O3] [-o out] [--target t] <file.up>  Build binary
+  up build [-O0|-O2|-O3] [-o out] [--target t] [--shared] <file.up>  Build binary or shared library
   up check <file.up>                          Type-check and print symbols
   up emit-llvm <file.up> [-o out.ll]          Emit LLVM IR
   up test [--coverage] [--cov-profile f] [-f pat] [--no-cache] [paths...]
@@ -117,12 +118,16 @@ func main() {
         }
         inFile = ""
         outFile = ""
+        emitTarget = ""
         ei = 2
         while ei < len(args) {
             ea = args[ei]
             if ea == "-o" && ei + 1 < len(args) {
                 ei += 1
                 outFile = args[ei]
+            } else if ea == "--target" && ei + 1 < len(args) {
+                ei += 1
+                emitTarget = args[ei]
             } else if !ea.startsWith("-") {
                 inFile = ea
             }
@@ -133,7 +138,7 @@ func main() {
             os.exit(1)
         }
         src = file.readAll(inFile)
-        ir = compEmitIr(inFile, src, "", 0)
+        ir = compEmitIrForTarget(inFile, src, emitTarget, "", 0)
         if ir == "" { os.exit(1) }
         if outFile != "" {
             file.writeAll(outFile, ir)
@@ -150,6 +155,7 @@ func main() {
         target = ""
         inFile = ""
         noCache = false
+        sharedLib = false
         i = 2
         while i < len(args) {
             a = args[i]
@@ -157,7 +163,10 @@ func main() {
             else if a == "-O1" { opt = "1" }
             else if a == "-O2" { opt = "2" }
             else if a == "-O3" { opt = "3" }
+            else if a == "-Os" { opt = "s" }
+            else if a == "-Oz" { opt = "z" }
             else if a == "--no-cache" { noCache = true }
+            else if a == "--shared" { sharedLib = true }
             else if a == "-o" && i + 1 < len(args) {
                 i += 1
                 outPath = args[i]
@@ -174,10 +183,23 @@ func main() {
             os.exit(1)
         }
         if outPath == "" {
-            outPath = compCacheDir() + "/run_" + crypto.sha256(inFile)
+            if cmd == "build" && wasmIsTarget(target) {
+                if inFile.endsWith(".up") {
+                    outPath = inFile.slice(0, len(inFile) - 3) + ".wasm"
+                } else {
+                    outPath = inFile + ".wasm"
+                }
+            } else {
+                outPath = compCacheDir() + "/run_" + crypto.sha256(inFile)
+            }
         }
         src = file.readAll(inFile)
-        rc = compBuildCached(inFile, src, outPath, opt, target, "", 0, noCache)
+        rc = 0
+        if sharedLib {
+            rc = compBuildShared(inFile, src, outPath, opt, target, noCache)
+        } else {
+            rc = compBuildCached(inFile, src, outPath, opt, target, "", 0, noCache)
+        }
         if rc != 0 { os.exit(1) }
         if cmd == "build" {
             print("built", outPath, "(LLVM -O" + opt + ")")

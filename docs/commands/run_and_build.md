@@ -52,11 +52,16 @@ up build --incremental -O2 -o app main.up
 
 ### Cross-Compilation (`--target`)
 
-Compiles to another architecture or OS using an [LLVM target triple](https://llvm.org/docs/LangRef.html#target-triple):
+Compiles to another architecture, OS, or WebAssembly runtime using an [LLVM target triple](https://llvm.org/docs/LangRef.html#target-triple):
 
 ```bash
 up build --target aarch64-linux-gnu -O2 -o app-arm64 main.up
+up build --target wasm32-wasi -O3 app.up                   # WASI executable (outputs app.wasm)
+up build --target wasm32 -Os -o lib.wasm browser_mod.up    # Zero-import browser WASM reactor
+up emit-llvm --target wasm32-wasi app.up                   # Inspect lowered wasm32 LLVM 18 IR
 ```
+
+See [WebAssembly (`wasm32`) Target](../concepts/wasm.md) for `@wasm.export`, WASI preopens, `UP_WASM_STACK_SIZE`, and full language/benchmark details.
 
 ## `up check`
 
