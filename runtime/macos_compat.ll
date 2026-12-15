@@ -10,22 +10,39 @@ declare ptr @malloc(i64)
 declare void @free(ptr)
 declare i32 @getrusage(i32, ptr)
 declare i64 @read(i32, ptr, i64)
+declare i64 @pread(i32, ptr, i64, i64)
 declare i64 @write(i32, ptr, i64)
 declare i64 @send(i32, ptr, i64, i32)
 
 define i64 @up_mac_sendfile(i32 %sfd, i32 %ffd, ptr %off_ptr, i64 %count) {
 entry:
   %buf = call ptr @malloc(i64 65536)
+  %has_off = icmp ne ptr %off_ptr, null
+  br i1 %has_off, label %load_off, label %loop_init
+load_off:
+  %off_loaded = load i64, ptr %off_ptr
+  br label %loop_init
+loop_init:
+  %off0 = phi i64 [ 0, %entry ], [ %off_loaded, %load_off ]
   br label %loop
 loop:
-  %sent = phi i64 [ 0, %entry ], [ %sent2, %cont ]
+  %sent = phi i64 [ 0, %loop_init ], [ %sent2, %cont ]
   %rem = sub i64 %count, %sent
   %done = icmp sle i64 %rem, 0
   br i1 %done, label %fin, label %step
 step:
   %gt = icmp sgt i64 %rem, 65536
   %chunk = select i1 %gt, i64 65536, i64 %rem
-  %rn = call i64 @read(i32 %ffd, ptr %buf, i64 %chunk)
+  br i1 %has_off, label %do_pread, label %do_read
+do_pread:
+  %cur_off = add i64 %off0, %sent
+  %rn_p = call i64 @pread(i32 %ffd, ptr %buf, i64 %chunk, i64 %cur_off)
+  br label %rd_chk
+do_read:
+  %rn_r = call i64 @read(i32 %ffd, ptr %buf, i64 %chunk)
+  br label %rd_chk
+rd_chk:
+  %rn = phi i64 [ %rn_p, %do_pread ], [ %rn_r, %do_read ]
   %eof = icmp sle i64 %rn, 0
   br i1 %eof, label %fin, label %wr
 wr:
@@ -43,6 +60,12 @@ cont:
   %sent2 = add i64 %sent, %wn
   br label %loop
 fin:
+  br i1 %has_off, label %store_off, label %cleanup
+store_off:
+  %off_end = add i64 %off0, %sent
+  store i64 %off_end, ptr %off_ptr
+  br label %cleanup
+cleanup:
   call void @free(ptr %buf)
   ret i64 %sent
 }

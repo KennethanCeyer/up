@@ -29,6 +29,7 @@ declare i32 @_open(ptr, i32, i32)
 declare i32 @_close(i32)
 declare i32 @_read(i32, ptr, i32)
 declare i32 @_write(i32, ptr, i32)
+declare i64 @_lseeki64(i32, i64, i32)
 declare i32 @_putenv_s(ptr, ptr)
 declare dllimport i32 @WSAStartup(i16, ptr)
 declare dllimport i32 @closesocket(i64)
@@ -543,9 +544,17 @@ ret_err:
 define i64 @sendfile(i32 %sfd, i32 %ffd, ptr %off_ptr, i64 %count) {
 entry:
   %buf = call ptr @malloc(i64 65536)
+  %has_off = icmp ne ptr %off_ptr, null
+  br i1 %has_off, label %seek_off, label %loop_init
+seek_off:
+  %off_loaded = load i64, ptr %off_ptr
+  %sk = call i64 @_lseeki64(i32 %ffd, i64 %off_loaded, i32 0)
+  br label %loop_init
+loop_init:
+  %off0 = phi i64 [ 0, %entry ], [ %off_loaded, %seek_off ]
   br label %loop
 loop:
-  %sent = phi i64 [ 0, %entry ], [ %sent2, %cont ]
+  %sent = phi i64 [ 0, %loop_init ], [ %sent2, %cont ]
   %rem = sub i64 %count, %sent
   %done = icmp sle i64 %rem, 0
   br i1 %done, label %fin, label %step
@@ -570,6 +579,12 @@ cont:
   %sent2 = add i64 %sent, %wn
   br label %loop
 fin:
+  br i1 %has_off, label %store_off, label %cleanup
+store_off:
+  %off_end = add i64 %off0, %sent
+  store i64 %off_end, ptr %off_ptr
+  br label %cleanup
+cleanup:
   call void @free(ptr %buf)
   ret i64 %sent
 }
