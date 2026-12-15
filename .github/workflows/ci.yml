@@ -90,25 +90,27 @@ jobs:
           mkdir -p "$STAGE_DIR"
           export UP_RUNTIME_DIR="$PWD/runtime"
 
-          BOOT_ARGS=""
-          if [ -n "${{ matrix.bootstrap_target }}" ]; then
-            BOOT_ARGS="--target ${{ matrix.bootstrap_target }}"
-          fi
-
           # Stage 1: bootstrap with released compiler
-          up build -O2 --no-cache $BOOT_ARGS -o "$STAGE_DIR/up1" src/main.up
-          # Stage 2 & 3: pure native host self-hosting (no --target override)
-          "$STAGE_DIR/up1" emit-llvm -o "$STAGE_DIR/stage2.ll" src/main.up
-          "$STAGE_DIR/up1" build -O2 --no-cache -o "$STAGE_DIR/up2" src/main.up
-          "$STAGE_DIR/up2" emit-llvm -o "$STAGE_DIR/stage3.ll" src/main.up
-          "$STAGE_DIR/up2" build -O2 --no-cache -o "$STAGE_DIR/up3" src/main.up
-
-          cmp -s "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll"
-          cmp -s "$STAGE_DIR/up2" "$STAGE_DIR/up3"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll" "$STAGE_DIR/up2" "$STAGE_DIR/up3"
-          else
+          if [ -n "${{ matrix.bootstrap_target }}" ]; then
+            # Legacy v0.1.0 lacks Darwin 64-byte pthread_mutex_t; keep bootstrap single-threaded until stage2
+            UP_NO_SPLIT=1 up build -O2 --no-cache --target ${{ matrix.bootstrap_target }} -o "$STAGE_DIR/up1" src/main.up
+            UP_NO_SPLIT=1 "$STAGE_DIR/up1" emit-llvm -o "$STAGE_DIR/stage2.ll" src/main.up
+            UP_NO_SPLIT=1 "$STAGE_DIR/up1" build -O2 --no-cache -o "$STAGE_DIR/up2" src/main.up
+            # Stage 3: full parallel native macOS self-hosting (no UP_NO_SPLIT, no --target)
+            "$STAGE_DIR/up2" emit-llvm -o "$STAGE_DIR/stage3.ll" src/main.up
+            "$STAGE_DIR/up2" build -O2 --no-cache -o "$STAGE_DIR/up3" src/main.up
+            cmp -s "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll"
             shasum -a 256 "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll" "$STAGE_DIR/up2" "$STAGE_DIR/up3"
+            "$STAGE_DIR/up3" version
+          else
+            up build -O2 --no-cache -o "$STAGE_DIR/up1" src/main.up
+            "$STAGE_DIR/up1" emit-llvm -o "$STAGE_DIR/stage2.ll" src/main.up
+            "$STAGE_DIR/up1" build -O2 --no-cache -o "$STAGE_DIR/up2" src/main.up
+            "$STAGE_DIR/up2" emit-llvm -o "$STAGE_DIR/stage3.ll" src/main.up
+            "$STAGE_DIR/up2" build -O2 --no-cache -o "$STAGE_DIR/up3" src/main.up
+            cmp -s "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll"
+            cmp -s "$STAGE_DIR/up2" "$STAGE_DIR/up3"
+            sha256sum "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll" "$STAGE_DIR/up2" "$STAGE_DIR/up3"
           fi
 
           cp -f "$STAGE_DIR/up3" "$HOME/.local/bin/up"
@@ -192,7 +194,9 @@ jobs:
                   print(f'PE {sec}: {s2[sec]} (identical)')
           print(f'PE fixed-point verified ({len(b2)} bytes)')
           '@
-          python -c $PeCheck $Up2 $Up3
+          $PeScript = Join-Path $StageDir "check_pe.py"
+          Set-Content -Path $PeScript -Value $PeCheck -Encoding UTF8
+          & python $PeScript $Up2 $Up3
           if ($LASTEXITCODE -ne 0) { throw "Windows PE fixed-point verification failed" }
 
           $UpRoot = Join-Path $env:LOCALAPPDATA "up"
