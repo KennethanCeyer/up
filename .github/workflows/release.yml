@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-binaries:
@@ -163,11 +165,30 @@ jobs:
           name: staging-macos
           path: staging
 
-      - name: Verify arm64 binary and build .dmg disk images
+      - name: Verify arm64 binary, build .dmg disk images, and sign/notarize if configured
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           TAG="${{ needs.build-binaries.outputs.tag }}"
           chmod +x staging/darwin-arm64/bin/up staging/darwin-x86_64/bin/up
           UP_RUNTIME_DIR="$PWD/staging/darwin-arm64/runtime" ./staging/darwin-arm64/bin/up version
+
+          # Optional Apple Developer ID codesign setup
+          SIGN_READY=0
+          if [ -n "$APPLE_CERT_P12_BASE64" ] && [ -n "$APPLE_CERT_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "$APPLE_CERT_P12_BASE64" | base64 --decode > /tmp/devid.p12
+            security create-keychain -p "build-temp" build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p "build-temp" build.keychain
+            security import /tmp/devid.p12 -k build.keychain -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "build-temp" build.keychain
+            SIGN_READY=1
+          fi
 
           mkdir -p out
           for ARCH in arm64 x86_64; do
@@ -175,6 +196,9 @@ jobs:
             mkdir -p "$STAGE/bin"
             cp "staging/darwin-${ARCH}/bin/up" "$STAGE/bin/up"
             chmod +x "$STAGE/bin/up"
+            if [ "$SIGN_READY" = "1" ]; then
+              codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/bin/up"
+            fi
             cp -R "staging/darwin-${ARCH}/runtime" "$STAGE/runtime"
 
             cat > "$STAGE/Install up.command" <<'INSTALL_EOF'
@@ -208,12 +232,25 @@ jobs:
           Website: https://uplang.dev/downloads
           EOF
 
+            DMG_PATH="out/up-${TAG}-darwin-${ARCH}.dmg"
             hdiutil create \
               -volname "up ${TAG} (${ARCH})" \
               -srcfolder "$STAGE" \
               -ov \
               -format UDZO \
-              "out/up-${TAG}-darwin-${ARCH}.dmg"
+              "$DMG_PATH"
+
+            if [ "$SIGN_READY" = "1" ]; then
+              codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+              if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+                xcrun notarytool submit "$DMG_PATH" \
+                  --apple-id "$APPLE_ID" \
+                  --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                  --team-id "$APPLE_TEAM_ID" \
+                  --wait
+                xcrun stapler staple "$DMG_PATH"
+              fi
+            fi
           done
           ls -lh out/
 
@@ -227,6 +264,9 @@ jobs:
     needs: build-binaries
     runs-on: windows-latest
     steps:
+      - name: Checkout packaging assets
+        uses: actions/checkout@v4
+
       - name: Download Windows staging
         uses: actions/download-artifact@v4
         with:
@@ -239,13 +279,26 @@ jobs:
           $env:UP_RUNTIME_DIR = (Resolve-Path "staging\runtime").Path
           .\staging\bin\up.exe version
 
-      - name: Build Windows Installer (.msi) with WiX v4
+      - name: Build branded Windows Installer (.msi) with WiX v4 UI Wizard
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $Tag = "${{ needs.build-binaries.outputs.tag }}"
           $Ver = "${{ needs.build-binaries.outputs.version }}"
           dotnet tool install --global wix --version 4.0.5
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix extension add -g WixToolset.UI.wixext/4.0.5
+
+          $SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          $PfxPath = "$env:TEMP\up-codesign.pfx"
+          $CanSign = $false
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD -and $SignTool) {
+            [IO.File]::WriteAllBytes($PfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $CanSign = $true
+            & $SignTool.FullName sign /f $PfxPath /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 "staging\bin\up.exe"
+          }
 
           $RuntimeComps = Get-ChildItem -Path "staging\runtime" -File | ForEach-Object {
             $id = "Rt_" + ($_.Name -replace '[^A-Za-z0-9_]', '_')
@@ -254,10 +307,17 @@ jobs:
           $RuntimeXml = $RuntimeComps -join "`n"
 
           $Wxs = @(
-            '<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">',
+            '<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">',
             "  <Package Name=`"up Programming Language`" Manufacturer=`"up Language Project`" Version=`"$Ver`" UpgradeCode=`"4B9D7E31-8C1A-4D52-9F0E-6A2B5E8C31D4`" Scope=`"perMachine`">",
             '    <MajorUpgrade DowngradeErrorMessage="A newer version of up is already installed." />',
             '    <MediaTemplate EmbedCab="yes" />',
+            '    <Icon Id="UpIcon.ico" SourceFile="packaging\windows\up.ico" />',
+            '    <Property Id="ARPPRODUCTICON" Value="UpIcon.ico" />',
+            '    <Property Id="ARPURLINFOABOUT" Value="https://uplang.dev" />',
+            '    <WixVariable Id="WixUIBannerBmp" Value="packaging\windows\banner.bmp" />',
+            '    <WixVariable Id="WixUIDialogBmp" Value="packaging\windows\dialog.bmp" />',
+            '    <WixVariable Id="WixUILicenseRtf" Value="packaging\windows\License.rtf" />',
+            '    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />',
             '    <StandardDirectory Id="ProgramFiles64Folder">',
             '      <Directory Id="INSTALLFOLDER" Name="up">',
             '        <Directory Id="BINDIR" Name="bin" />',
@@ -281,14 +341,103 @@ jobs:
 
           New-Item -ItemType Directory -Path out -Force | Out-Null
           Set-Content -Path "up.wxs" -Value $Wxs -Encoding UTF8
-          wix build -arch x64 -o "out\up-$Tag-windows-x86_64.msi" up.wxs
+          wix build -arch x64 -ext WixToolset.UI.wixext -o "out\up-$Tag-windows-x86_64.msi" up.wxs
+
+          if ($CanSign) {
+            & $SignTool.FullName sign /f $PfxPath /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 "out\up-$Tag-windows-x86_64.msi"
+            Remove-Item $PfxPath -Force -ErrorAction SilentlyContinue
+          }
           Get-ChildItem out\
+
+      - name: Capture real MSI wizard window and verify MSI installation on Windows
+        shell: pwsh
+        run: |
+          $Tag = "${{ needs.build-binaries.outputs.tag }}"
+          $MsiPath = (Resolve-Path "out\up-$Tag-windows-x86_64.msi").Path
+          New-Item -ItemType Directory -Path shots -Force | Out-Null
+
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type @"
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public class WinCap {
+            public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+            public static IntPtr FindByTitle(string sub) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, l) => {
+                if (!IsWindowVisible(h)) return true;
+                var sb = new StringBuilder(256);
+                GetWindowText(h, sb, 256);
+                if (sb.ToString().IndexOf(sub, StringComparison.OrdinalIgnoreCase) >= 0) {
+                  found = h;
+                  return false;
+                }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+          }
+          "@
+
+          # Launch interactive MSI wizard and capture the real Windows Setup dialog
+          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$MsiPath`"" -PassThru
+          $hwnd = [IntPtr]::Zero
+          for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 300
+            $hwnd = [WinCap]::FindByTitle("up Programming Language")
+            if ($hwnd -ne [IntPtr]::Zero) { break }
+          }
+          if ($hwnd -ne [IntPtr]::Zero) {
+            Start-Sleep -Milliseconds 600
+            [WinCap]::SetForegroundWindow($hwnd) | Out-Null
+            $rect = New-Object WinCap+RECT
+            [WinCap]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+            $w = $rect.Right - $rect.Left
+            $h = $rect.Bottom - $rect.Top
+            if ($w -gt 100 -and $h -gt 100) {
+              $bmp = New-Object System.Drawing.Bitmap($w, $h)
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $hdc = $g.GetHdc()
+              [WinCap]::PrintWindow($hwnd, $hdc, 2) | Out-Null
+              $g.ReleaseHdc($hdc)
+              $g.Dispose()
+              $bmp.Save("shots\windows_msi_wizard_real.png", [System.Drawing.Imaging.ImageFormat]::Png)
+              $bmp.Dispose()
+              Write-Host "Captured real MSI window (${w}x${h}) -> shots\windows_msi_wizard_real.png"
+            }
+          }
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+
+          # Verify actual silent MSI install + installed up.exe execution
+          $p2 = Start-Process msiexec.exe -ArgumentList "/i `"$MsiPath`" /qn /l*v msi_test.log" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) {
+            Get-Content msi_test.log | Select-Object -Last 60
+            throw "msiexec silent install failed with exit code $($p2.ExitCode)"
+          }
+          & "C:\Program Files\up\bin\up.exe" version
 
       - name: Upload Windows MSI package
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-msi
           path: out/*.msi
+
+      - name: Upload real Windows MSI screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-screenshots
+          path: shots/*
+          if-no-files-found: ignore
 
   publish-release:
     needs: [build-binaries, package-macos-dmg, package-windows-msi]
@@ -319,3 +468,8 @@ jobs:
               --title "up ${TAG}" \
               --generate-notes
           fi
+
+      - name: Attest build provenance for all release packages
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'final/up-*'
