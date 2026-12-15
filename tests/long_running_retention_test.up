@@ -246,24 +246,39 @@ test "strategy2: equivalent code forms (local alias vs direct, ctor vs field ass
 
 test "strategy3: repeated compiler check recovers cleanly from type errors to valid code" {
     upBin = lrResolveUpBin()
-    dir = "/tmp/up_lr_s3_service"
-    process.exec("rm -rf " + dir + " && mkdir -p " + dir)
+    isWin = os.platform() == "windows"
+    dir = file.tempDir().replace("\\", "/") + "/up_lr_s3_service_" + str(os.pid())
+    if isWin {
+        process.exec("rmdir /S /Q \"" + dir.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + dir + "'")
+    }
+    file.mkdirAll(dir)
     srcPath = dir + "/svc.up"
     depPath = dir + "/dep.up"
     file.writeAll(depPath, "func factor() -> int { return 7 }\n")
     file.writeAll(srcPath, "import factor from dep\nfunc main() {\n    x: int = 10 * factor()\n    print(x)\n}\n")
-    assert process.exec(upBin + " check " + srcPath + " >/dev/null 2>&1") == 0
+    chkCmd = "\"" + upBin + "\" check \"" + srcPath + "\" >/dev/null 2>&1"
+    if isWin { chkCmd = "call \"" + upBin + "\" check \"" + srcPath + "\" >NUL 2>&1" }
+    assert process.exec(chkCmd) == 0
 
     # Inject type mismatch and undefined identifier -> must reject
     file.writeAll(srcPath, "func main() {\n    x: int = \"oops\"\n    print(unboundVar)\n}\n")
-    assert process.exec(upBin + " check " + srcPath + " >/dev/null 2>&1") != 0
+    assert process.exec(chkCmd) != 0
 
     # Recover valid source and mutate dependency -> must compile and reflect updated dependency
     file.writeAll(depPath, "func factor() -> int { return 9 }\n")
     file.writeAll(srcPath, "import factor from dep\nfunc main() {\n    x: int = 10 * factor()\n    print(x)\n}\n")
     binPath = dir + "/svc_bin"
-    assert process.exec(upBin + " build --no-cache -O2 -o " + binPath + " " + srcPath + " >/dev/null 2>&1") == 0
-    assert process.capture(binPath).trim() == "90"
+    if isWin { binPath = binPath + ".exe" }
+    bldCmd = "\"" + upBin + "\" build --no-cache -O2 -o \"" + binPath + "\" \"" + srcPath + "\" >/dev/null 2>&1"
+    runBinCmd = "\"" + binPath + "\""
+    if isWin {
+        bldCmd = "call \"" + upBin + "\" build --no-cache -O2 -o \"" + binPath + "\" \"" + srcPath + "\" >NUL 2>&1"
+        runBinCmd = "call \"" + binPath.replace("/", "\\") + "\""
+    }
+    assert process.exec(bldCmd) == 0
+    assert process.capture(runBinCmd).trim() == "90"
 }
 
 test "strategy4: lsp didOpen/didChange/didClose clears diagnostics, releases closed docs, and checks type errors" {
@@ -286,9 +301,13 @@ test "strategy4: lsp didOpen/didChange/didClose clears diagnostics, releases clo
           "Content-Length: " + str(len(shutB)) + "\r\n\r\n" + shutB +
           "Content-Length: " + str(len(exitB)) + "\r\n\r\n" + exitB
 
-    reqPath = "/tmp/up_lr_s4_lsp.bin"
+    reqPath = file.tempDir().replace("\\", "/") + "/up_lr_s4_lsp_" + str(os.pid()) + ".bin"
     file.writeAll(reqPath, req)
-    out = process.capture(upBin + " lsp < " + reqPath)
+    lspCmd = "\"" + upBin + "\" lsp < \"" + reqPath + "\""
+    if os.platform() == "windows" {
+        lspCmd = "call \"" + upBin + "\" lsp < \"" + reqPath.replace("/", "\\") + "\""
+    }
+    out = process.capture(lspCmd)
     # 1. Type mismatch & undefined variable diagnosed
     assert out.contains("cannot assign value of type str to variable amount of type int")
     assert out.contains("undefined variable unboundVar")

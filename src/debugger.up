@@ -6,7 +6,7 @@ import io
 import file
 import process
 import crypto
-import compCacheDir, compBuildDebug from compiler
+import compCacheDir, compBuildDebug, compHostPlatform from compiler
 
 class UdbBreakSpec {
     file: str
@@ -1250,29 +1250,40 @@ func udbRunCli(args: list<str>, startIdx: int) -> int {
         return 1
     }
 
+    isWin = compHostPlatform() == "windows"
     if useVm {
         upxBin = udbFindUpxBin()
         cmd = StrBuf()
-        cmd.append(udbShellQuote(upxBin) + " debug")
-        for bi in range(len(initBreaks)) {
-            cmd.append(" -b " + udbShellQuote(initBreaks[bi]))
+        if isWin {
+            cmd.append("call \"" + upxBin + "\" debug")
+            for bi in range(len(initBreaks)) {
+                cmd.append(" -b \"" + initBreaks[bi] + "\"")
+            }
+            if batchCmds != "" {
+                cmd.append(" --batch \"" + batchCmds + "\"")
+            }
+            if noStopEntry { cmd.append(" --no-stop-entry") }
+            if traceOn { cmd.append(" --trace") }
+            cmd.append(" \"" + inFile + "\"")
+        } else {
+            cmd.append(udbShellQuote(upxBin) + " debug")
+            for bi in range(len(initBreaks)) {
+                cmd.append(" -b " + udbShellQuote(initBreaks[bi]))
+            }
+            if batchCmds != "" {
+                cmd.append(" --batch " + udbShellQuote(batchCmds))
+            }
+            if noStopEntry { cmd.append(" --no-stop-entry") }
+            if traceOn { cmd.append(" --trace") }
+            cmd.append(" " + udbShellQuote(inFile))
         }
-        if batchCmds != "" {
-            cmd.append(" --batch " + udbShellQuote(batchCmds))
-        }
-        if noStopEntry {
-            cmd.append(" --no-stop-entry")
-        }
-        if traceOn {
-            cmd.append(" --trace")
-        }
-        cmd.append(" " + udbShellQuote(inFile))
         return process.exec(cmd.str())
     }
 
     src = file.readAll(inFile)
     rtSrc = udbRuntimeSource()
     outBin = compCacheDir() + "/udb_run_" + crypto.sha256(inFile + "|" + src)
+    if isWin { outBin = outBin + ".exe" }
     rc = compBuildDebug(inFile, src, rtSrc, outBin, noCache)
     if rc != 0 { return rc }
 
@@ -1280,6 +1291,23 @@ func udbRunCli(args: list<str>, startIdx: int) -> int {
     for bi in range(len(initBreaks)) {
         if bi > 0 { bpJoined.append("||") }
         bpJoined.append(initBreaks[bi])
+    }
+
+    if isWin {
+        prevBrk = os.env("UP_UDB_INIT_BREAK")
+        prevScr = os.env("UP_UDB_SCRIPT")
+        prevNse = os.env("UP_UDB_NO_STOP_ENTRY")
+        prevTr  = os.env("UP_UDB_TRACE")
+        os.setEnv("UP_UDB_INIT_BREAK", bpJoined.str())
+        os.setEnv("UP_UDB_SCRIPT", batchCmds)
+        if noStopEntry { os.setEnv("UP_UDB_NO_STOP_ENTRY", "1") } else { os.setEnv("UP_UDB_NO_STOP_ENTRY", "") }
+        if traceOn { os.setEnv("UP_UDB_TRACE", "1") } else { os.setEnv("UP_UDB_TRACE", "") }
+        rrc = process.exec("call \"" + outBin.replace("/", "\\") + "\"")
+        os.setEnv("UP_UDB_INIT_BREAK", prevBrk)
+        os.setEnv("UP_UDB_SCRIPT", prevScr)
+        os.setEnv("UP_UDB_NO_STOP_ENTRY", prevNse)
+        os.setEnv("UP_UDB_TRACE", prevTr)
+        return rrc
     }
 
     runCmd = StrBuf()

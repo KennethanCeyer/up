@@ -647,6 +647,24 @@ func profExtractCases(raw: str, filePath: str) -> list<str> {
     return out
 }
 
+func profWalkDir(dir: str, out: list<str>) {
+    if !file.isDir(dir) { return }
+    entries = file.listDir(dir)
+    entries.sort()
+    base = dir
+    if base.endsWith("/") && len(base) > 1 { base = base.slice(0, len(base) - 1) }
+    for i in range(len(entries)) {
+        e = entries[i]
+        if e == ".git" || e == "." || e == ".." { continue }
+        full = base + "/" + e
+        if file.isDir(full) {
+            profWalkDir(full, out)
+        } else if e.endsWith("_prof.up") {
+            out.push(full)
+        }
+    }
+}
+
 func profDiscoverFiles(targets: list<str>) -> list<str> {
     out = list<str>()
     search = list<str>()
@@ -666,14 +684,7 @@ func profDiscoverFiles(targets: list<str>) -> list<str> {
             continue
         }
         if file.isDir(t) {
-            found = process.capture("find " + t + " -name '*_prof.up' -not -path '*/.git/*' | sort")
-            lines = found.split("\n")
-            for j in range(len(lines)) {
-                ln = lines[j].trim()
-                if ln != "" && ln.endsWith("_prof.up") {
-                    out.push(ln)
-                }
-            }
+            profWalkDir(t, out)
         }
     }
     return out
@@ -783,6 +794,7 @@ func profRunInProcessFile(filePath: str, raw: str, casesSpec: list<str>, filterS
     isWasm = wasmIsTarget(target)
     ext = ""
     if isWasm { ext = ".wasm" }
+    else if os.platform() == "windows" { ext = ".exe" }
     key = crypto.sha256("up_prof_v1|" + filePath + "|" + optLevel + "|" + target + "|" + harnessSrc)
     binPath = cdir + "/prof_" + key + ext
 
@@ -798,7 +810,11 @@ func profRunInProcessFile(filePath: str, raw: str, casesSpec: list<str>, filterS
     rawOut = ""
     if isWasm {
         runner = profEnsureWasiRunner(cdir)
-        rawOut = process.capture("node " + runner + " " + binPath + " exec 2>/dev/null")
+        nullR = " 2>/dev/null"
+        if os.platform() == "windows" { nullR = " 2>NUL" }
+        rawOut = process.capture("node \"" + runner + "\" \"" + binPath + "\" exec" + nullR)
+    } else if os.platform() == "windows" {
+        rawOut = process.capture("call \"" + binPath.replace("/", "\\") + "\"")
     } else {
         rawOut = process.capture(binPath)
     }
@@ -840,6 +856,7 @@ func profRunWholeFile(filePath: str, raw: str, filterS: str, optLevel: str, targ
     isWasm = wasmIsTarget(target)
     ext = ""
     if isWasm { ext = ".wasm" }
+    else if os.platform() == "windows" { ext = ".exe" }
     key = crypto.sha256("up_prof_whole_v1|" + filePath + "|" + optLevel + "|" + target + "|" + raw)
     binPath = cdir + "/profw_" + key + ext
 
@@ -854,13 +871,18 @@ func profRunWholeFile(filePath: str, raw: str, filterS: str, optLevel: str, targ
 
     samples = list<float>()
     peakRssKib = 0.0
+    isWin = os.platform() == "windows"
     if isWasm {
         runner = profEnsureWasiRunner(cdir)
+        nullAll = " >/dev/null 2>&1"
+        if isWin { nullAll = " >NUL 2>&1" }
         for wi in range(warmup) {
-            _ = process.exec("node " + runner + " " + binPath + " exec >/dev/null 2>&1")
+            _ = process.exec("node \"" + runner + "\" \"" + binPath + "\" exec" + nullAll)
         }
         for ri in range(runs) {
-            res = process.capture("node " + runner + " " + binPath + " timed 2>&1 >/dev/null")
+            timedRedir = " 2>&1 >/dev/null"
+            if isWin { timedRedir = " 2>&1 >NUL" }
+            res = process.capture("node \"" + runner + "\" \"" + binPath + "\" timed" + timedRedir)
             rlines = res.split("\n")
             for k in range(len(rlines)) {
                 rl = rlines[k].trim()
@@ -875,22 +897,26 @@ func profRunWholeFile(filePath: str, raw: str, filterS: str, optLevel: str, targ
             }
         }
     } else {
+        runCmd = binPath + " >/dev/null 2>&1"
+        if isWin { runCmd = "call \"" + binPath.replace("/", "\\") + "\" >NUL 2>&1" }
         for wi in range(warmup) {
-            _ = process.exec(binPath + " >/dev/null 2>&1")
+            _ = process.exec(runCmd)
         }
         for ri in range(runs) {
             t0 = time.nowNs()
-            _ = process.exec(binPath + " >/dev/null 2>&1")
+            _ = process.exec(runCmd)
             dtMs = float(time.nowNs() - t0) / 1000000.0
             samples.push(dtMs)
         }
-        # Measure peak RSS via /usr/bin/time -v if available
-        tOut = process.capture("/usr/bin/time -v " + binPath + " 2>&1 >/dev/null | grep -i 'Maximum resident' || true").trim()
-        if tOut != "" {
-            colon = tOut.indexOf(":")
-            if colon >= 0 {
-                kbStr = tOut.slice(colon + 1, len(tOut)).trim()
-                peakRssKib = float(int(kbStr))
+        # Measure peak RSS via /usr/bin/time -v on Linux if available
+        if os.platform() == "linux" {
+            tOut = process.capture("/usr/bin/time -v " + binPath + " 2>&1 >/dev/null | grep -i 'Maximum resident' || true").trim()
+            if tOut != "" {
+                colon = tOut.indexOf(":")
+                if colon >= 0 {
+                    kbStr = tOut.slice(colon + 1, len(tOut)).trim()
+                    peakRssKib = float(int(kbStr))
+                }
             }
         }
     }
@@ -901,24 +927,30 @@ func profRunWholeFile(filePath: str, raw: str, filterS: str, optLevel: str, targ
 }
 
 func profCollectEnvGitCommit() -> str {
-    c = process.capture("git rev-parse --short HEAD 2>/dev/null").trim()
+    r = " 2>/dev/null"
+    if os.platform() == "windows" { r = " 2>NUL" }
+    c = process.capture("git rev-parse --short HEAD" + r).trim()
     if c == "" { return "unknown" }
     return c
 }
 
 func profCollectEnvGitBranch() -> str {
-    b = process.capture("git rev-parse --abbrev-ref HEAD 2>/dev/null").trim()
+    r = " 2>/dev/null"
+    if os.platform() == "windows" { r = " 2>NUL" }
+    b = process.capture("git rev-parse --abbrev-ref HEAD" + r).trim()
     if b == "" { return "unknown" }
     return b
 }
 
 func profCollectTimestamp() -> str {
+    if os.platform() == "windows" { return str(time.nowMs()) }
     ts = process.capture("date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null").trim()
     if ts == "" { return str(time.nowMs()) }
     return ts
 }
 
 func profCollectCpuName() -> str {
+    if os.platform() != "linux" { return os.platform() }
     cpu = process.capture("grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2").trim()
     if cpu == "" { return "unknown" }
     return cpu

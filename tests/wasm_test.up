@@ -19,7 +19,24 @@ func findUpBin() -> str {
 }
 
 func hasNodeWasi() -> bool {
+    if os.platform() == "windows" {
+        return process.exec("node -e \"require('node:wasi')\" >NUL 2>&1") == 0
+    }
     return process.exec("node -e \"require('node:wasi')\" >/dev/null 2>&1") == 0
+}
+
+func wasmUpExec(upBin: str, args: str) -> int {
+    if os.platform() == "windows" {
+        return process.exec("call \"" + upBin + "\" " + args + " >NUL 2>&1")
+    }
+    return process.exec("'" + upBin + "' " + args + " >/dev/null")
+}
+
+func wasmUpCapture(upBin: str, args: str) -> str {
+    if os.platform() == "windows" {
+        return process.capture("call \"" + upBin + "\" " + args)
+    }
+    return process.capture("'" + upBin + "' " + args)
 }
 
 test "wasm target detection and normalization" {
@@ -213,10 +230,10 @@ define i32 @main(i32 %argc, ptr %argv) {
 test "wasm32-wasi end-to-end full language features, WASI fs, and 0-leak verification" {
     if !hasNodeWasi() { return }
     upBin = findUpBin()
-    work = "/tmp/up-wasm-e2e-test"
-    file.mkdir(work)
+    work = file.tempDir().replace("\\", "/") + "/up-wasm-e2e-test-" + str(os.pid())
+    file.mkdirAll(work)
     preDir = work + "/sandbox"
-    file.mkdir(preDir)
+    file.mkdirAll(preDir)
 
     src = """import os
 import file
@@ -445,7 +462,7 @@ func main() {
     file.writeAll(srcPath, src)
 
     # Build with -O2 and run on Node WASI with preopened /sandbox
-    rcB = process.exec(upBin + " build --target wasm32-wasi -O2 --no-cache " + srcPath + " -o " + wasmPath + " >/dev/null")
+    rcB = wasmUpExec(upBin, "build --target wasm32-wasi -O2 --no-cache \"" + srcPath + "\" -o \"" + wasmPath + "\"")
     assert(rcB == 0)
     assert(file.exists(wasmPath))
 
@@ -475,8 +492,8 @@ const { WASI } = require("node:wasi");
 test "wasm32 freestanding zero-import browser exports and bounded memory" {
     if !hasNodeWasi() { return }
     upBin = findUpBin()
-    work = "/tmp/up-wasm-fs-test"
-    file.mkdir(work)
+    work = file.tempDir().replace("\\", "/") + "/up-wasm-fs-test-" + str(os.pid())
+    file.mkdirAll(work)
 
     src = """class Pair {
     a: int
@@ -524,7 +541,7 @@ func hypot2(x: float, y: float) -> float {
     file.writeAll(srcPath, src)
 
     # Test --target wasm32 (alias for wasm32-freestanding) and -Os size optimization
-    rc = process.exec(upBin + " build --target wasm32 -Os --no-cache " + srcPath + " -o " + wasmPath + " >/dev/null")
+    rc = wasmUpExec(upBin, "build --target wasm32 -Os --no-cache \"" + srcPath + "\" -o \"" + wasmPath + "\"")
     assert(rc == 0)
 
     runJs = work + "/run_browser.js"
@@ -567,10 +584,10 @@ func hypot2(x: float, y: float) -> float {
     autoSrc = work + "/auto_export.up"
     autoWasm = work + "/auto_export.wasm"
     file.writeAll(autoSrc, "func mul3(x: int) -> int { return x * 3 }\n")
-    assert(process.exec(upBin + " build --target wasm32-unknown-unknown -O0 --no-cache " + autoSrc + " -o " + autoWasm + " >/dev/null") == 0)
+    assert(wasmUpExec(upBin, "build --target wasm32-unknown-unknown -O0 --no-cache \"" + autoSrc + "\" -o \"" + autoWasm + "\"") == 0)
     autoOut = process.capture("node -e \"const fs=require('fs');(async()=>{const m=await WebAssembly.compile(fs.readFileSync('" + autoWasm + "'));if(WebAssembly.Module.imports(m).length!==0)process.exit(2);const i=await WebAssembly.instantiate(m,{});console.log(i.exports.mul3(14n).toString());})()\" 2>&1")
     assert(autoOut.trim() == "42")
 
-    irOut = process.capture(upBin + " emit-llvm --target wasi " + autoSrc)
+    irOut = wasmUpCapture(upBin, "emit-llvm --target wasi \"" + autoSrc + "\"")
     assert(irOut.contains("target triple = \"wasm32-unknown-wasi\""))
 }

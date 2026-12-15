@@ -1414,7 +1414,20 @@ do_rs:
   %cp = getelementptr %UpWinSize, ptr %ws, i32 0, i32 1
   store i16 %r16, ptr %rp
   store i16 %c16, ptr %cp
+  br label %try_io
+try_io:
+  %att = phi i32 [ 0, %do_rs ], [ %natt, %retry_io ]
   %rc = call i32 (i32, i64, ...) @ioctl(i32 %fd, i64 21524, ptr %ws)
+  %io_ok = icmp eq i32 %rc, 0
+  br i1 %io_ok, label %after_io, label %chk_retry
+chk_retry:
+  %can_retry = icmp slt i32 %att, 10
+  br i1 %can_retry, label %retry_io, label %after_io
+retry_io:
+  call i32 @usleep(i32 5000)
+  %natt = add i32 %att, 1
+  br label %try_io
+after_io:
   %has_p = icmp sgt i32 %pid, 0
   br i1 %has_p, label %sig, label %ret_ok
 sig:

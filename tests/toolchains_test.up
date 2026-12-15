@@ -10,17 +10,53 @@ func resolveUpBin() -> str {
     if envBin != "" { return envBin }
     if file.exists("/tmp/up3") { return "/tmp/up3" }
     if file.exists("./up") { return "./up" }
-    return "/tmp/bench_tools/up"
+    return "up"
+}
+
+func tcTmpDir() -> str {
+    return file.tempDir().replace("\\", "/")
+}
+
+func tcRmDir(d: str) {
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + d.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + d + "'")
+    }
+}
+
+func tcExec(cmd: str) -> int {
+    if os.platform() == "windows" {
+        return process.exec(cmd + " >NUL 2>&1")
+    }
+    return process.exec(cmd + " >/dev/null 2>&1")
+}
+
+func tcUpPrefix(upBin: str) -> str {
+    if os.platform() == "windows" {
+        return "call \"" + upBin + "\""
+    }
+    return "'" + upBin + "'"
+}
+
+func tcCdPrefix(dir: str) -> str {
+    if os.platform() == "windows" {
+        return "cd /d \"" + dir.replace("/", "\\") + "\" && "
+    }
+    return "cd '" + dir + "' && "
 }
 
 test "toolchain: version, check, emit-llvm, build, and run" {
     upBin = resolveUpBin()
-    ver = process.capture(upBin + " version")
+    upP = tcUpPrefix(upBin)
+    ver = process.capture(upP + " version")
     assert ver.trim() == "up 0.1.0"
 
-    samplePath = "/tmp/up_tc_sample.up"
-    binPath = "/tmp/up_tc_sample_bin"
-    llPath = "/tmp/up_tc_sample.ll"
+    td = tcTmpDir()
+    samplePath = td + "/up_tc_sample_" + str(os.pid()) + ".up"
+    binPath = td + "/up_tc_sample_bin_" + str(os.pid())
+    if os.platform() == "windows" { binPath = binPath + ".exe" }
+    llPath = td + "/up_tc_sample_" + str(os.pid()) + ".ll"
     file.writeAll(samplePath, """
 func addPair(a: int, b: int) -> int {
     return a + b
@@ -29,23 +65,27 @@ func main() {
     print("sum:", addPair(19, 23))
 }
 """)
-    assert process.exec(upBin + " check " + samplePath + " >/dev/null 2>&1") == 0
-    assert process.exec(upBin + " emit-llvm -o " + llPath + " " + samplePath + " >/dev/null 2>&1") == 0
+    assert tcExec(upP + " check \"" + samplePath + "\"") == 0
+    assert tcExec(upP + " emit-llvm -o \"" + llPath + "\" \"" + samplePath + "\"") == 0
     llText = file.readAll(llPath)
     assert llText.contains("define internal i64 @u_addPair")
 
-    assert process.exec(upBin + " build -O2 --no-cache -o " + binPath + " " + samplePath + " >/dev/null 2>&1") == 0
-    out1 = process.capture(binPath)
+    assert tcExec(upP + " build -O2 --no-cache -o \"" + binPath + "\" \"" + samplePath + "\"") == 0
+    runB = "\"" + binPath + "\""
+    if os.platform() == "windows" { runB = "call \"" + binPath.replace("/", "\\") + "\"" }
+    out1 = process.capture(runB)
     assert out1.trim() == "sum: 42"
 
-    out2 = process.capture(upBin + " run " + samplePath)
+    out2 = process.capture(upP + " run \"" + samplePath + "\"")
     assert out2.trim() == "sum: 42"
 }
 
 test "toolchain: lint passes on clean camelCase and fails on snake_case" {
     upBin = resolveUpBin()
-    cleanPath = "/tmp/up_tc_clean.up"
-    dirtyPath = "/tmp/up_tc_dirty.up"
+    upP = tcUpPrefix(upBin)
+    td = tcTmpDir()
+    cleanPath = td + "/up_tc_clean_" + str(os.pid()) + ".up"
+    dirtyPath = td + "/up_tc_dirty_" + str(os.pid()) + ".up"
     file.writeAll(cleanPath, """
 class GoodBox {
     itemCount: int
@@ -63,66 +103,83 @@ func bad_snake_fn() {
     print(bad_var)
 }
 """)
-    assert process.exec(upBin + " lint " + cleanPath + " >/dev/null 2>&1") == 0
-    assert process.exec(upBin + " lint " + dirtyPath + " >/dev/null 2>&1") != 0
+    assert tcExec(upP + " lint \"" + cleanPath + "\"") == 0
+    assert tcExec(upP + " lint \"" + dirtyPath + "\"") != 0
 }
 
 test "toolchain: test --coverage emits profile and hits warm cache" {
     upBin = resolveUpBin()
-    tPath = "/tmp/up_tc_mini_test.up"
-    profPath = "/tmp/up_tc_mini.cov"
+    upP = tcUpPrefix(upBin)
+    td = tcTmpDir()
+    tPath = td + "/up_tc_mini_test_" + str(os.pid()) + ".up"
+    profPath = td + "/up_tc_mini_" + str(os.pid()) + ".cov"
     file.writeAll(tPath, """
 func sq(n: int) -> int { return n * n }
 test "mini square" {
     assert sq(6) == 36
 }
 """)
-    coldOut = process.capture(upBin + " test --coverage --cov-profile " + profPath + " --no-cache " + tPath)
+    coldOut = process.capture(upP + " test --coverage --cov-profile \"" + profPath + "\" --no-cache \"" + tPath + "\"")
     assert coldOut.contains("1 passed, 0 failed")
     assert coldOut.contains("coverage:")
     assert file.exists(profPath)
     profText = file.readAll(profPath)
     assert profText.startsWith("mode: count")
 
-    warmOut = process.capture(upBin + " test --coverage " + tPath)
+    warmOut = process.capture(upP + " test --coverage \"" + tPath + "\"")
     assert warmOut.contains("1 passed, 0 failed")
     assert warmOut.contains("cache hits: 1")
 }
 
 test "toolchain: pkg init, add, list, remove manage upkg.toml" {
     upBin = resolveUpBin()
-    pkgDir = "/tmp/up_tc_pkg_sandbox"
-    process.exec("rm -rf " + pkgDir + " && mkdir -p " + pkgDir)
-    assert process.exec("cd " + pkgDir + " && " + upBin + " pkg init demo >/dev/null 2>&1") == 0
+    upP = tcUpPrefix(upBin)
+    pkgDir = tcTmpDir() + "/up_tc_pkg_sandbox_" + str(os.pid())
+    tcRmDir(pkgDir)
+    file.mkdirAll(pkgDir)
+    cdP = tcCdPrefix(pkgDir)
+    assert tcExec(cdP + upP + " pkg init demo") == 0
     assert file.exists(pkgDir + "/upkg.toml")
-    assert process.exec("cd " + pkgDir + " && " + upBin + " pkg add http github.com/up-lang/http >/dev/null 2>&1") == 0
-    listed = process.capture("cd " + pkgDir + " && " + upBin + " pkg list")
+    assert tcExec(cdP + upP + " pkg add http github.com/up-lang/http") == 0
+    listed = process.capture(cdP + upP + " pkg list")
     assert listed.contains("http")
-    assert process.exec("cd " + pkgDir + " && " + upBin + " pkg remove http >/dev/null 2>&1") == 0
+    assert tcExec(cdP + upP + " pkg remove http") == 0
 }
 
 test "toolchain: pkg add, install, up.lock, and remote git dependency module resolution" {
     upBin = resolveUpBin()
-    remoteRepo = "/tmp/up_tc_remote_lib"
-    appDir = "/tmp/up_tc_remote_app"
-    cacheDir = "/tmp/up_tc_pkg_cache"
-    process.exec("rm -rf " + remoteRepo + " " + appDir + " " + cacheDir + " && mkdir -p " + remoteRepo + "/src/core " + remoteRepo + "/src/api " + appDir + " " + cacheDir)
+    upP = tcUpPrefix(upBin)
+    td = tcTmpDir()
+    remoteRepo = td + "/up_tc_remote_lib_" + str(os.pid())
+    appDir = td + "/up_tc_remote_app_" + str(os.pid())
+    cacheDir = td + "/up_tc_pkg_cache_" + str(os.pid())
+    tcRmDir(remoteRepo)
+    tcRmDir(appDir)
+    tcRmDir(cacheDir)
+    file.mkdirAll(remoteRepo + "/src/core")
+    file.mkdirAll(remoteRepo + "/src/api")
+    file.mkdirAll(appDir)
+    file.mkdirAll(cacheDir)
 
     file.writeAll(remoteRepo + "/src/core/mathutil.up", "func triple(n: int) -> int { return n * 3 }\n")
     file.writeAll(remoteRepo + "/src/api/greeter.up", "import triple from core.mathutil\nfunc greetScore(n: int) -> str { return \"score:\" + str(triple(n)) }\n")
-    gitSetup = "cd " + remoteRepo + " && git init -q && git config user.email test@up.dev && git config user.name tester && git add . && git commit -q -m init && git tag v1.0.0"
+    gitSetup = tcCdPrefix(remoteRepo) + "git init -q && git config user.email test@up.dev && git config user.name tester && git add . && git commit -q -m init && git tag v1.0.0"
     assert process.exec(gitSetup) == 0
 
     file.writeAll(appDir + "/main.up", "import greetScore from mylib.api.greeter\nfunc main() { print(greetScore(14)) }\n")
-    assert process.exec("cd " + appDir + " && " + upBin + " pkg init remote_app >/dev/null 2>&1") == 0
-    assert process.exec("cd " + appDir + " && " + upBin + " pkg add mylib file://" + remoteRepo + "@v1.0.0 >/dev/null 2>&1") == 0
+    cdApp = tcCdPrefix(appDir)
+    assert tcExec(cdApp + upP + " pkg init remote_app") == 0
+    assert tcExec(cdApp + upP + " pkg add mylib file://" + remoteRepo + "@v1.0.0") == 0
+
+    prevPkg = os.env("UP_PKG_DIR")
+    os.setEnv("UP_PKG_DIR", cacheDir)
 
     # Before install, up check gives an actionable 'up pkg install' hint
-    beforeOut = process.capture("cd " + appDir + " && UP_PKG_DIR=" + cacheDir + " " + upBin + " check main.up 2>&1")
+    beforeOut = process.capture(cdApp + upP + " check main.up 2>&1")
     assert beforeOut.contains("up pkg install")
 
     # Install fetches the tagged git repo into UP_PKG_DIR and writes up.lock
-    instOut = process.capture("cd " + appDir + " && UP_PKG_DIR=" + cacheDir + " " + upBin + " pkg install 2>&1")
+    instOut = process.capture(cdApp + upP + " pkg install 2>&1")
     assert instOut.contains("installed mylib")
     assert file.exists(appDir + "/up.lock")
     lockTxt = file.readAll(appDir + "/up.lock")
@@ -130,18 +187,28 @@ test "toolchain: pkg add, install, up.lock, and remote git dependency module res
     assert lockTxt.contains("commit = \"")
 
     # Running main.up resolves mylib.api.greeter and its internal core.mathutil import
-    runOut = process.capture("cd " + appDir + " && UP_PKG_DIR=" + cacheDir + " " + upBin + " run main.up 2>&1")
+    runOut = process.capture(cdApp + upP + " run main.up 2>&1")
+    os.setEnv("UP_PKG_DIR", prevPkg)
     assert runOut.trim() == "score:42"
 }
 
 test "toolchain: repl evaluates expressions and variables over stdin" {
     upBin = resolveUpBin()
-    replOut = process.capture("printf 'x = 17\\nx * 3\\n:quit\\n' | " + upBin + " repl 2>&1")
+    upP = tcUpPrefix(upBin)
+    inPath = tcTmpDir() + "/up_tc_repl_in_" + str(os.pid()) + ".txt"
+    file.writeAll(inPath, "x = 17\nx * 3\n:quit\n")
+    cmd = upP + " repl < \"" + inPath + "\" 2>&1"
+    if os.platform() == "windows" {
+        cmd = upP + " repl < \"" + inPath.replace("/", "\\") + "\" 2>&1"
+    }
+    replOut = process.capture(cmd)
+    file.remove(inPath)
     assert replOut.contains("51")
 }
 
 test "toolchain: lsp handles initialize, didOpen borrow diagnostics, and shutdown JSON-RPC frames" {
     upBin = resolveUpBin()
+    upP = tcUpPrefix(upBin)
     initBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
     badText = "func main() {\\n    xs = [1, 2, 3]\\n    v = xs.readN(0, 1)\\n    xs[0] = 9\\n    print(v[0])\\n}\\n"
     openBody = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/up_lsp_borrow.up\",\"languageId\":\"up\",\"version\":1,\"text\":\"" + badText + "\"}}}"
@@ -151,9 +218,13 @@ test "toolchain: lsp handles initialize, didOpen borrow diagnostics, and shutdow
           "Content-Length: " + str(len(openBody)) + "\r\n\r\n" + openBody +
           "Content-Length: " + str(len(shutBody)) + "\r\n\r\n" + shutBody +
           "Content-Length: " + str(len(exitBody)) + "\r\n\r\n" + exitBody
-    reqPath = "/tmp/up_tc_lsp_req.bin"
+    reqPath = tcTmpDir() + "/up_tc_lsp_req_" + str(os.pid()) + ".bin"
     file.writeAll(reqPath, req)
-    lspOut = process.capture(upBin + " lsp < " + reqPath)
+    lspCmd = upP + " lsp < \"" + reqPath + "\""
+    if os.platform() == "windows" {
+        lspCmd = upP + " lsp < \"" + reqPath.replace("/", "\\") + "\""
+    }
+    lspOut = process.capture(lspCmd)
     assert lspOut.contains("Content-Length:")
     assert lspOut.contains("\"id\":1")
     assert lspOut.contains("capabilities")
@@ -164,45 +235,68 @@ test "toolchain: lsp handles initialize, didOpen borrow diagnostics, and shutdow
 
 test "toolchain: partial-IR split cache hits unchanged units on incremental edit" {
     upBin = resolveUpBin()
-    dir = "/tmp/up_tc_split_cache"
-    process.exec("rm -rf " + dir + " && mkdir -p " + dir)
+    upP = tcUpPrefix(upBin)
+    dir = tcTmpDir() + "/up_tc_split_cache_" + str(os.pid())
+    tcRmDir(dir)
+    file.mkdirAll(dir)
     file.writeAll(dir + "/helper.up", "func helperVal() -> int { return 100 }\n")
     file.writeAll(dir + "/main.up", "import helperVal from helper\nfunc main() { print(helperVal() + 1) }\n")
     binPath = dir + "/app"
-    out1 = process.capture("UP_CACHE_STATS=1 " + upBin + " build -O2 -o " + binPath + " " + dir + "/main.up 2>&1")
+    if os.platform() == "windows" { binPath = binPath + ".exe" }
+    runB = "\"" + binPath + "\""
+    if os.platform() == "windows" { runB = "call \"" + binPath.replace("/", "\\") + "\"" }
+
+    prevStats = os.env("UP_CACHE_STATS")
+    os.setEnv("UP_CACHE_STATS", "1")
+    out1 = process.capture(upP + " build -O2 -o \"" + binPath + "\" \"" + dir + "/main.up\" 2>&1")
     assert out1.contains("built " + binPath)
-    assert process.capture(binPath).trim() == "101"
+    assert process.capture(runB).trim() == "101"
 
     # Edit only main.up; helper.up and runtime units must hit the partial-IR cache
     file.writeAll(dir + "/main.up", "import helperVal from helper\nfunc main() { print(helperVal() + 2) }\n")
-    out2 = process.capture("UP_CACHE_STATS=1 " + upBin + " build -O2 -o " + binPath + " " + dir + "/main.up 2>&1")
+    out2 = process.capture(upP + " build -O2 -o \"" + binPath + "\" \"" + dir + "/main.up\" 2>&1")
+    os.setEnv("UP_CACHE_STATS", prevStats)
     assert out2.contains("built " + binPath)
     assert out2.contains("units hit")
     assert !out2.contains("0/")
-    assert process.capture(binPath).trim() == "102"
+    assert process.capture(runB).trim() == "102"
 }
 
 test "toolchain: up test cache invalidates automatically when an imported module changes" {
     upBin = resolveUpBin()
-    dir = "/tmp/up_tc_dep_cache"
-    cdir = "/tmp/up_tc_dep_cache_store"
-    process.exec("rm -rf " + dir + " " + cdir + " && mkdir -p " + dir + " " + cdir)
+    upP = tcUpPrefix(upBin)
+    td = tcTmpDir()
+    dir = td + "/up_tc_dep_cache_" + str(os.pid())
+    cdir = td + "/up_tc_dep_cache_store_" + str(os.pid())
+    tcRmDir(dir)
+    tcRmDir(cdir)
+    file.mkdirAll(dir)
+    file.mkdirAll(cdir)
     file.writeAll(dir + "/dep_mod.up", "func depVal() -> int { return 7 }\n")
     file.writeAll(dir + "/dep_case_test.up", "import depVal from dep_mod\ntest \"dep check\" {\n    assert depVal() == 7\n}\n")
 
-    out1 = process.capture("UP_CACHE_DIR=" + cdir + " " + upBin + " test " + dir + "/dep_case_test.up 2>&1")
+    prevC = os.env("UP_CACHE_DIR")
+    os.setEnv("UP_CACHE_DIR", cdir)
+
+    out1 = process.capture(upP + " test \"" + dir + "/dep_case_test.up\" 2>&1")
     assert out1.contains("1 passed, 0 failed")
 
     # Warm run without changes must hit cache
-    outWarm = process.capture("UP_CACHE_DIR=" + cdir + " " + upBin + " test " + dir + "/dep_case_test.up 2>&1")
+    outWarm = process.capture(upP + " test \"" + dir + "/dep_case_test.up\" 2>&1")
     assert outWarm.contains("1 passed, 0 failed")
     assert outWarm.contains("cache hits: 1")
 
     # Mutate ONLY the imported module; cached test binary MUST invalidate and fail!
     file.writeAll(dir + "/dep_mod.up", "func depVal() -> int { return 8 }\n")
-    rcFail = process.exec("UP_CACHE_DIR=" + cdir + " " + upBin + " test " + dir + "/dep_case_test.up >/tmp/up_tc_dep_fail.out 2>&1")
+    failOutPath = td + "/up_tc_dep_fail_" + str(os.pid()) + ".out"
+    failCmd = upP + " test \"" + dir + "/dep_case_test.up\" >\"" + failOutPath + "\" 2>&1"
+    if os.platform() == "windows" {
+        failCmd = upP + " test \"" + dir + "/dep_case_test.up\" >\"" + failOutPath.replace("/", "\\") + "\" 2>&1"
+    }
+    rcFail = process.exec(failCmd)
+    os.setEnv("UP_CACHE_DIR", prevC)
     assert rcFail != 0
-    outFail = file.readAll("/tmp/up_tc_dep_fail.out")
+    outFail = file.readAll(failOutPath)
     assert outFail.contains("0 passed, 1 failed")
     assert outFail.contains("cache hits: 0")
 }

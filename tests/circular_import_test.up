@@ -19,11 +19,48 @@ func circUpBin() -> str {
     return "up"
 }
 
+func circRmDir(d: str) {
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + d.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + d + "'")
+    }
+}
+
 func circMakeDir(tag: str) -> str {
-    d = "/tmp/up_circ_" + tag + "_" + str(os.pid())
-    process.exec("rm -rf '" + d + "'")
+    d = file.tempDir().replace("\\", "/") + "/up_circ_" + tag + "_" + str(os.pid())
+    circRmDir(d)
     file.mkdirAll(d)
     return d
+}
+
+func circCaptureRun(upBin: str, dir: str, cdir: str, entry: str, useCd: bool) -> str {
+    if os.platform() == "windows" {
+        prevC = os.env("UP_CACHE_DIR")
+        os.setEnv("UP_CACHE_DIR", cdir)
+        cmd = "call \"" + upBin + "\" run \"" + entry + "\" 2>&1"
+        if useCd {
+            cmd = "cd /d \"" + dir.replace("/", "\\") + "\" && call \"" + upBin + "\" run \"" + entry + "\" 2>&1"
+        }
+        out = process.capture(cmd)
+        os.setEnv("UP_CACHE_DIR", prevC)
+        return out
+    }
+    if useCd {
+        return process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run " + entry + " 2>&1")
+    }
+    return process.capture("UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run '" + entry + "' 2>&1")
+}
+
+func circExecCheck(upBin: str, dir: str, cdir: str, entry: str, outFile: str) -> int {
+    if os.platform() == "windows" {
+        prevC = os.env("UP_CACHE_DIR")
+        os.setEnv("UP_CACHE_DIR", cdir)
+        rc = process.exec("cd /d \"" + dir.replace("/", "\\") + "\" && call \"" + upBin + "\" check \"" + entry + "\" >\"" + outFile.replace("/", "\\") + "\" 2>&1")
+        os.setEnv("UP_CACHE_DIR", prevC)
+        return rc
+    }
+    return process.exec("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' check " + entry + " >'" + outFile + "' 2>&1")
 }
 
 test "circular import: 2-file cycle works identically via relative, dot-slash, and absolute entry paths" {
@@ -73,16 +110,16 @@ func pingB(n: int) -> int {
 }
 """)
 
-    outRel = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run a.up 2>&1")
+    outRel = circCaptureRun(upBin, dir, cdir, "a.up", true)
     assertEq(outRel.trim(), "2 1 106")
 
-    outDot = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run ./a.up 2>&1")
+    outDot = circCaptureRun(upBin, dir, cdir, "./a.up", true)
     assertEq(outDot.trim(), "2 1 106")
 
-    outAbs = process.capture("UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run '" + dir + "/a.up' 2>&1")
+    outAbs = circCaptureRun(upBin, dir, cdir, dir + "/a.up", false)
     assertEq(outAbs.trim(), "2 1 106")
 
-    process.exec("rm -rf '" + dir + "'")
+    circRmDir(dir)
 }
 
 test "circular import: 3-file cycle with mutual classes, enums, and functions" {
@@ -137,9 +174,9 @@ func stepC(n: int) -> int {
 }
 """)
 
-    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run a.up 2>&1")
+    out = circCaptureRun(upBin, dir, cdir, "a.up", true)
     assertEq(out.trim(), "7 1 61")
-    process.exec("rm -rf '" + dir + "'")
+    circRmDir(dir)
 }
 
 test "circular import: cross-cycle multi-level inheritance preserves fields, managed strings, and subtype dispatch" {
@@ -202,13 +239,13 @@ class GrandChild : Child {
 }
 """)
 
-    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run a.up 2>&1")
+    out = circCaptureRun(upBin, dir, cdir, "a.up", true)
     lines = out.trim().split("\n")
     assertEq(len(lines), 3)
     assertEq(lines[0].trim(), "7 3 7 mid 7")
     assertEq(lines[1].trim(), "11 13 19 11 24 leaf 11")
     assertEq(lines[2].trim(), "live: 0")
-    process.exec("rm -rf '" + dir + "'")
+    circRmDir(dir)
 }
 
 test "circular import: braced selective imports in subdirectory cycle and diamond graph" {
@@ -246,9 +283,9 @@ func main() {
 }
 """)
 
-    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run main.up 2>&1")
+    out = circCaptureRun(upBin, dir, cdir, "main.up", true)
     assertEq(out.trim(), "9 10 15")
-    process.exec("rm -rf '" + dir + "'")
+    circRmDir(dir)
 }
 
 test "circular import: strong cyclic objects across circular modules reclaim via detached micro-regions" {
@@ -295,9 +332,9 @@ class RightNode {
 }
 """)
 
-    out = process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run left.up 2>&1")
+    out = circCaptureRun(upBin, dir, cdir, "left.up", true)
     assertEq(out.trim(), "3 1")
-    process.exec("rm -rf '" + dir + "'")
+    circRmDir(dir)
 }
 
 test "circular import: inheritance cycles are rejected cleanly with E_INHERIT_CYCLE" {
@@ -312,7 +349,7 @@ func main() { print(1) }
     file.writeAll(dir + "/b.up", """import A from a
 class B : A { y: int }
 """)
-    rc1 = process.exec("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' check a.up >'" + dir + "/out1.txt' 2>&1")
+    rc1 = circExecCheck(upBin, dir, cdir, "a.up", dir + "/out1.txt")
     assertTrue(rc1 != 0)
     out1 = file.readAll(dir + "/out1.txt")
     assertTrue(out1.contains("E_INHERIT_CYCLE"))
@@ -320,10 +357,10 @@ class B : A { y: int }
     file.writeAll(dir + "/self_inh.up", """class Self : Self { x: int }
 func main() { print(1) }
 """)
-    rc2 = process.exec("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' check self_inh.up >'" + dir + "/out2.txt' 2>&1")
+    rc2 = circExecCheck(upBin, dir, cdir, "self_inh.up", dir + "/out2.txt")
     assertTrue(rc2 != 0)
     out2 = file.readAll(dir + "/out2.txt")
     assertTrue(out2.contains("E_INHERIT_CYCLE"))
 
-    process.exec("rm -rf '" + dir + "'")
+    circRmDir(dir)
 }

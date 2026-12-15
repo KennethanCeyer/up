@@ -22,6 +22,97 @@ declare ptr @malloc(i64)
 declare ptr @calloc(i64, i64)
 declare void @free(ptr)
 declare i32 @_open(ptr, i32, i32)
+declare i32 @_close(i32)
+declare i32 @_putenv_s(ptr, ptr)
+declare dllimport i32 @WSAStartup(i16, ptr)
+declare dllimport i32 @closesocket(i64)
+declare dllimport i32 @setsockopt(i64, i32, i32, ptr, i32)
+declare i64 @recv(i32, ptr, i64, i32)
+
+%WinPollEntry = type { i64, i16, i16 }
+%WinEpollReg  = type { i32, i32, i64 }
+%WinEpollBox  = type { i32, [256 x %WinEpollReg] }
+%WinEpollEv   = type <{ i32, i64 }>
+
+@up_win_ep_table = internal global [16 x ptr] zeroinitializer, align 8
+
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @up_win_wsa_init, ptr null }]
+
+define internal void @up_win_wsa_init() {
+entry:
+  %wsa = alloca [512 x i8], align 8
+  %rc = call i32 @WSAStartup(i16 514, ptr %wsa)
+  ret void
+}
+
+define i32 @up_win_close_sock(i32 %fd) {
+entry:
+  %is_ep = icmp sge i32 %fd, 100001
+  br i1 %is_ep, label %ep_close, label %do_cs
+ep_close:
+  %idx = sub i32 %fd, 100001
+  %valid = icmp ult i32 %idx, 16
+  br i1 %valid, label %clr_ep, label %ret0
+clr_ep:
+  %i64 = zext i32 %idx to i64
+  %p = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
+  %box = load ptr, ptr %p
+  store ptr null, ptr %p
+  %nonnull = icmp ne ptr %box, null
+  br i1 %nonnull, label %do_free, label %ret0
+do_free:
+  call void @free(ptr %box)
+  br label %ret0
+ret0:
+  ret i32 0
+do_cs:
+  %s64 = zext i32 %fd to i64
+  %rc = call i32 @closesocket(i64 %s64)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %ret0, label %try_crt
+try_crt:
+  %crc = call i32 @_close(i32 %fd)
+  ret i32 %crc
+}
+
+define i32 @up_win_set_timeout_opt(i32 %fd, i32 %opt, ptr %tv) {
+entry:
+  %sp = getelementptr i64, ptr %tv, i64 0
+  %up = getelementptr i64, ptr %tv, i64 1
+  %sec = load i64, ptr %sp
+  %usec = load i64, ptr %up
+  %ms_s = mul i64 %sec, 1000
+  %ms_u = sdiv i64 %usec, 1000
+  %ms64 = add i64 %ms_s, %ms_u
+  %ms32 = trunc i64 %ms64 to i32
+  %val = alloca i32, align 4
+  store i32 %ms32, ptr %val
+  %s64 = zext i32 %fd to i64
+  %rc = call i32 @setsockopt(i64 %s64, i32 65535, i32 %opt, ptr %val, i32 4)
+  ret i32 %rc
+}
+
+define i64 @up_win_peek_nb(i32 %fd, ptr %buf) {
+entry:
+  %wp = alloca %WinPollEntry, align 8
+  %w0 = getelementptr %WinPollEntry, ptr %wp, i32 0, i32 0
+  %w1 = getelementptr %WinPollEntry, ptr %wp, i32 0, i32 1
+  %w2 = getelementptr %WinPollEntry, ptr %wp, i32 0, i32 2
+  %s64 = zext i32 %fd to i64
+  store i64 %s64, ptr %w0
+  store i16 256, ptr %w1
+  store i16 0, ptr %w2
+  %prc = call i32 @WSAPoll(ptr %wp, i32 1, i32 0)
+  %ready = icmp sgt i32 %prc, 0
+  br i1 %ready, label %do_peek, label %not_ready
+do_peek:
+  ; MSG_PEEK = 2
+  %n = call i64 @recv(i32 %fd, ptr %buf, i64 1, i32 2)
+  ret i64 %n
+not_ready:
+  ; Socket still open with no unread data -> return 1 so peer_closed returns false
+  ret i64 1
+}
 
 ; Translate Linux O_RDONLY/O_WRONLY|O_CREAT|O_TRUNC/O_APPEND/O_RDWR flags to Win32 CRT _open flags (with _O_BINARY)
 define i32 @open(ptr %path, i32 %flags, i32 %mode) {
@@ -157,6 +248,7 @@ entry:
 define i32 @setenv(ptr %key, ptr %val, i32 %overwrite) {
 entry:
   %ok = call i32 @SetEnvironmentVariableA(ptr %key, ptr %val)
+  %pr = call i32 @_putenv_s(ptr %key, ptr %val)
   %is0 = icmp eq i32 %ok, 0
   %rc = select i1 %is0, i32 -1, i32 0
   ret i32 %rc
@@ -207,7 +299,9 @@ define ptr @__errno_location() {
 entry:
   %e = call i32 @WSAGetLastError()
   %is_wb = icmp eq i32 %e, 10035
-  %mapped = select i1 %is_wb, i32 11, i32 %e
+  %is_inp = icmp eq i32 %e, 10036
+  %m1 = select i1 %is_wb, i32 11, i32 %e
+  %mapped = select i1 %is_inp, i32 115, i32 %m1
   store i32 %mapped, ptr @up_win_errno_tls
   ret ptr @up_win_errno_tls
 }
@@ -246,13 +340,16 @@ entry:
   ret i64 %res
 }
 
-define i32 @fcntl(i32 %fd, i32 %cmd, ...) {
+define i32 @fcntl(i32 %fd, i32 %cmd, i32 %arg) {
 entry:
   %is_set = icmp eq i32 %cmd, 4
   br i1 %is_set, label %do_nb, label %ret0
 do_nb:
+  %nb_bit = and i32 %arg, 2048
+  %want_nb = icmp ne i32 %nb_bit, 0
+  %mval = select i1 %want_nb, i32 1, i32 0
   %mode = alloca i32, align 4
-  store i32 1, ptr %mode
+  store i32 %mval, ptr %mode
   %fd64 = zext i32 %fd to i64
   %rc = call i32 @ioctlsocket(i64 %fd64, i32 -2147195266, ptr %mode)
   ret i32 %rc
@@ -325,34 +422,227 @@ fin:
 }
 
 ; Cross-platform epoll shim over WSAPoll on Windows
-%WinPollEntry = type { i64, i16, i16 }
-%WinEpollReg  = type { i32, i32, i64 }
-%WinEpollBox  = type { i32, [256 x %WinEpollReg] }
-%WinEpollEv   = type <{ i32, i64 }>
 
 define i32 @epoll_create1(i32 %flags) {
 entry:
+  br label %find
+find:
+  %i = phi i64 [ 0, %entry ], [ %ni, %next ]
+  %done = icmp uge i64 %i, 16
+  br i1 %done, label %fail, label %chk
+chk:
+  %slot = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i
+  %cur = load ptr, ptr %slot
+  %free = icmp eq ptr %cur, null
+  br i1 %free, label %alloc, label %next
+next:
+  %ni = add i64 %i, 1
+  br label %find
+alloc:
   %szp = getelementptr %WinEpollBox, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
   %box = call ptr @calloc(i64 1, i64 %sz)
-  %h = ptrtoint ptr %box to i64
-  %h32 = trunc i64 %h to i32
-  ret i32 %h32
+  store ptr %box, ptr %slot
+  %i32 = trunc i64 %i to i32
+  %id = add i32 %i32, 100001
+  ret i32 %id
+fail:
+  ret i32 -1
 }
 
 define i32 @epoll_ctl(i32 %epfd, i32 %op, i32 %fd, ptr %ev) {
 entry:
+  %idx = sub i32 %epfd, 100001
+  %ok = icmp ult i32 %idx, 16
+  br i1 %ok, label %load_box, label %fail
+load_box:
+  %i64 = zext i32 %idx to i64
+  %slot = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
+  %box = load ptr, ptr %slot
+  %nonnull = icmp ne ptr %box, null
+  br i1 %nonnull, label %go, label %fail
+go:
+  %cntp = getelementptr %WinEpollBox, ptr %box, i32 0, i32 0
+  %cnt = load i32, ptr %cntp
+  %is_del = icmp eq i32 %op, 2
+  br i1 %is_del, label %del_loop, label %upsert_scan
+del_loop:
+  %di = phi i32 [ 0, %go ], [ %dni, %del_next ]
+  %ddone = icmp sge i32 %di, %cnt
+  br i1 %ddone, label %ret0, label %del_chk
+del_chk:
+  %di64 = sext i32 %di to i64
+  %drp = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %di64, i32 0
+  %dfd = load i32, ptr %drp
+  %dmatch = icmp eq i32 %dfd, %fd
+  br i1 %dmatch, label %do_del, label %del_next
+do_del:
+  %last = sub i32 %cnt, 1
+  %last64 = sext i32 %last to i64
+  %src_reg = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %last64
+  %dst_reg = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %di64
+  %lv = load %WinEpollReg, ptr %src_reg
+  store %WinEpollReg %lv, ptr %dst_reg
+  store i32 %last, ptr %cntp
   ret i32 0
+del_next:
+  %dni = add i32 %di, 1
+  br label %del_loop
+upsert_scan:
+  %ev_null = icmp eq ptr %ev, null
+  br i1 %ev_null, label %fail, label %read_ev
+read_ev:
+  %ev_mp = getelementptr %WinEpollEv, ptr %ev, i32 0, i32 0
+  %ev_tp = getelementptr %WinEpollEv, ptr %ev, i32 0, i32 1
+  %emask = load i32, ptr %ev_mp, align 4
+  %tag = load i64, ptr %ev_tp, align 4
+  br label %scan_loop
+scan_loop:
+  %si = phi i32 [ 0, %read_ev ], [ %sni, %scan_next ]
+  %sdone = icmp sge i32 %si, %cnt
+  br i1 %sdone, label %append_new, label %scan_chk
+scan_chk:
+  %si64 = sext i32 %si to i64
+  %srp = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %si64, i32 0
+  %sfd = load i32, ptr %srp
+  %smatch = icmp eq i32 %sfd, %fd
+  br i1 %smatch, label %update_slot, label %scan_next
+update_slot:
+  %um = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %si64, i32 1
+  %ut = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %si64, i32 2
+  store i32 %emask, ptr %um
+  store i64 %tag, ptr %ut
+  ret i32 0
+scan_next:
+  %sni = add i32 %si, 1
+  br label %scan_loop
+append_new:
+  %full = icmp sge i32 %cnt, 256
+  br i1 %full, label %fail, label %do_append
+do_append:
+  %c64 = sext i32 %cnt to i64
+  %nf = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %c64, i32 0
+  %nm = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %c64, i32 1
+  %nt = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %c64, i32 2
+  store i32 %fd, ptr %nf
+  store i32 %emask, ptr %nm
+  store i64 %tag, ptr %nt
+  %ncnt = add i32 %cnt, 1
+  store i32 %ncnt, ptr %cntp
+  ret i32 0
+ret0:
+  ret i32 0
+fail:
+  ret i32 -1
 }
 
 define i32 @epoll_wait(i32 %epfd, ptr %events, i32 %maxev, i32 %timeout_ms) {
 entry:
+  %idx = sub i32 %epfd, 100001
+  %ok = icmp ult i32 %idx, 16
+  br i1 %ok, label %load_box, label %nap_ret0
+load_box:
+  %i64 = zext i32 %idx to i64
+  %slot = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
+  %box = load ptr, ptr %slot
+  %nonnull = icmp ne ptr %box, null
+  br i1 %nonnull, label %chk_cnt, label %nap_ret0
+chk_cnt:
+  %cntp = getelementptr %WinEpollBox, ptr %box, i32 0, i32 0
+  %cnt = load i32, ptr %cntp
+  %has_fds = icmp sgt i32 %cnt, 0
+  br i1 %has_fds, label %prep, label %nap_ret0
+prep:
+  %pbuf = alloca [256 x %WinPollEntry], align 8
+  br label %fill_loop
+fill_loop:
+  %fi = phi i32 [ 0, %prep ], [ %fni, %fill_body ]
+  %fdone = icmp sge i32 %fi, %cnt
+  br i1 %fdone, label %do_poll, label %fill_body
+fill_body:
+  %fi64 = sext i32 %fi to i64
+  %rfdp = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %fi64, i32 0
+  %rmp = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %fi64, i32 1
+  %rfd = load i32, ptr %rfdp
+  %rm = load i32, ptr %rmp
+  %rfd64 = zext i32 %rfd to i64
+  %hin_b = and i32 %rm, 1
+  %hin = icmp ne i32 %hin_b, 0
+  %hout_b = and i32 %rm, 4
+  %hout = icmp ne i32 %hout_b, 0
+  %wm1 = select i1 %hin, i16 256, i16 0
+  %wm2 = select i1 %hout, i16 16, i16 0
+  %wmask = or i16 %wm1, %wm2
+  %pe = getelementptr [256 x %WinPollEntry], ptr %pbuf, i64 0, i64 %fi64
+  %pe0 = getelementptr %WinPollEntry, ptr %pe, i32 0, i32 0
+  %pe1 = getelementptr %WinPollEntry, ptr %pe, i32 0, i32 1
+  %pe2 = getelementptr %WinPollEntry, ptr %pe, i32 0, i32 2
+  store i64 %rfd64, ptr %pe0
+  store i16 %wmask, ptr %pe1
+  store i16 0, ptr %pe2
+  %fni = add i32 %fi, 1
+  br label %fill_loop
+do_poll:
+  %p0 = getelementptr [256 x %WinPollEntry], ptr %pbuf, i64 0, i64 0
+  %prc = call i32 @WSAPoll(ptr %p0, i32 %cnt, i32 %timeout_ms)
+  %any = icmp sgt i32 %prc, 0
+  br i1 %any, label %collect_loop, label %ret_zero
+collect_loop:
+  %ci = phi i32 [ 0, %do_poll ], [ %cni, %collect_next ]
+  %outn = phi i32 [ 0, %do_poll ], [ %outn2, %collect_next ]
+  %cdone1 = icmp sge i32 %ci, %cnt
+  %cdone2 = icmp sge i32 %outn, %maxev
+  %cdone = or i1 %cdone1, %cdone2
+  br i1 %cdone, label %ret_out, label %collect_chk
+collect_chk:
+  %ci64 = sext i32 %ci to i64
+  %cpe = getelementptr [256 x %WinPollEntry], ptr %pbuf, i64 0, i64 %ci64
+  %crevp = getelementptr %WinPollEntry, ptr %cpe, i32 0, i32 2
+  %crev = load i16, ptr %crevp
+  %got = icmp ne i16 %crev, 0
+  br i1 %got, label %emit_ev, label %skip_ev
+emit_ev:
+  ; Map WSAPoll revents: POLLRDNORM(0x0100)->EPOLLIN(1), POLLWRNORM(0x0010)->EPOLLOUT(4), POLLERR(1)->8, POLLHUP(2)->16
+  %r_in_b = and i16 %crev, 256
+  %r_in = icmp ne i16 %r_in_b, 0
+  %r_out_b = and i16 %crev, 16
+  %r_out = icmp ne i16 %r_out_b, 0
+  %r_err_b = and i16 %crev, 1
+  %r_err = icmp ne i16 %r_err_b, 0
+  %r_hup_b = and i16 %crev, 2
+  %r_hup = icmp ne i16 %r_hup_b, 0
+  %e1 = select i1 %r_in, i32 1, i32 0
+  %e2 = select i1 %r_out, i32 4, i32 0
+  %e3 = select i1 %r_err, i32 8, i32 0
+  %e4 = select i1 %r_hup, i32 16, i32 0
+  %e12 = or i32 %e1, %e2
+  %e34 = or i32 %e3, %e4
+  %efin = or i32 %e12, %e34
+  %tagp = getelementptr %WinEpollBox, ptr %box, i32 0, i32 1, i64 %ci64, i32 2
+  %tag = load i64, ptr %tagp
+  %o64 = sext i32 %outn to i64
+  %dst = getelementptr %WinEpollEv, ptr %events, i64 %o64
+  %d0 = getelementptr %WinEpollEv, ptr %dst, i32 0, i32 0
+  %d1 = getelementptr %WinEpollEv, ptr %dst, i32 0, i32 1
+  store i32 %efin, ptr %d0, align 4
+  store i64 %tag, ptr %d1, align 4
+  %outn_inc = add i32 %outn, 1
+  br label %collect_next
+skip_ev:
+  br label %collect_next
+collect_next:
+  %outn2 = phi i32 [ %outn_inc, %emit_ev ], [ %outn, %skip_ev ]
+  %cni = add i32 %ci, 1
+  br label %collect_loop
+ret_out:
+  ret i32 %outn
+ret_zero:
+  ret i32 0
+nap_ret0:
   %has_to = icmp sgt i32 %timeout_ms, 0
-  br i1 %has_to, label %nap, label %ret0
+  br i1 %has_to, label %nap, label %ret_zero
 nap:
   call void @Sleep(i32 %timeout_ms)
-  br label %ret0
-ret0:
   ret i32 0
 }
 

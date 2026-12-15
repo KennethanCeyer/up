@@ -6,6 +6,9 @@ import process
 import json
 
 func pkgShellQuote(s: str) -> str {
+    if os.platform() == "windows" {
+        return "\"" + s + "\""
+    }
     sb = StrBuf()
     sb.append("'")
     for i in range(len(s)) {
@@ -34,10 +37,11 @@ func pkgCacheRoot() -> str {
         return pkgStripTrailingSlash(envDir)
     }
     home = os.env("HOME").trim()
+    if home == "" { home = os.env("USERPROFILE").trim().replace("\\", "/") }
     if home != "" {
         return pkgStripTrailingSlash(home) + "/.up/pkg"
     }
-    return "/tmp/.up/pkg"
+    return pkgStripTrailingSlash(file.tempDir().replace("\\", "/")) + "/.up/pkg"
 }
 
 func pkgIsRemoteSpec(spec: str) -> bool {
@@ -319,17 +323,30 @@ func pkgFetchRemote(spec: str, updateExisting: bool) -> str {
     qParent = pkgShellQuote(pkgParentDir(destDir))
 
     if !file.exists(destDir + "/.git") {
-        if process.exec("mkdir -p " + qParent) != 0 {
+        if !file.mkdirAll(pkgParentDir(destDir)) {
             print("error: failed to create package cache directory:", pkgParentDir(destDir))
             return ""
         }
-        process.exec("rm -rf " + qDest)
+        isWin = os.platform() == "windows"
+        nullRedir = " 2>/dev/null"
+        if isWin { nullRedir = " 2>NUL" }
+        if file.exists(destDir) {
+            if isWin {
+                process.exec("rmdir /S /Q \"" + destDir.replace("/", "\\") + "\" >NUL 2>&1")
+            } else {
+                process.exec("rm -rf " + qDest)
+            }
+        }
         rc = 1
         if ref != "" {
             qRef = pkgShellQuote(ref)
-            rc = process.exec("git clone --quiet --depth 1 --branch " + qRef + " " + qUrl + " " + qDest + " 2>/dev/null")
+            rc = process.exec("git clone --quiet --depth 1 --branch " + qRef + " " + qUrl + " " + qDest + nullRedir)
             if rc != 0 {
-                process.exec("rm -rf " + qDest)
+                if isWin {
+                    process.exec("rmdir /S /Q \"" + destDir.replace("/", "\\") + "\" >NUL 2>&1")
+                } else {
+                    process.exec("rm -rf " + qDest)
+                }
                 rc = process.exec("git clone --quiet " + qUrl + " " + qDest + " && git -C " + qDest + " checkout --quiet " + qRef)
             }
         } else {
@@ -340,7 +357,11 @@ func pkgFetchRemote(spec: str, updateExisting: bool) -> str {
             return ""
         }
     } else if updateExisting && ref == "" {
-        process.exec("git -C " + qDest + " pull --quiet --ff-only 2>/dev/null")
+        if os.platform() == "windows" {
+            process.exec("git -C " + qDest + " pull --quiet --ff-only 2>NUL")
+        } else {
+            process.exec("git -C " + qDest + " pull --quiet --ff-only 2>/dev/null")
+        }
     }
     return destDir
 }
@@ -362,7 +383,9 @@ func pkgInstall(dir: str, updateExisting: bool) -> int {
         if pkgIsRemoteSpec(spec) {
             destDir = pkgFetchRemote(spec, updateExisting)
             if destDir == "" { return 1 }
-            sha = process.capture("git -C " + pkgShellQuote(destDir) + " rev-parse HEAD 2>/dev/null").trim()
+            shaRedir = " 2>/dev/null"
+            if os.platform() == "windows" { shaRedir = " 2>NUL" }
+            sha = process.capture("git -C " + pkgShellQuote(destDir) + " rev-parse HEAD" + shaRedir).trim()
             lockBuf.append(
                 "\n[[package]]\nname = \"" + name + "\"\nsource = \"" + spec + "\"\ncommit = \"" + sha + "\"\npath = \"" + destDir + "\"\n"
             )
@@ -405,6 +428,9 @@ func pkgFetchText(url: str) -> str {
         fp = url.readN(7, len(url) - 7).toStr()
         if !file.exists(fp) { return "" }
         return file.readAll(fp)
+    }
+    if os.platform() == "windows" {
+        return process.capture("curl -fsSL --max-time 10 " + pkgShellQuote(url) + " 2>NUL")
     }
     return process.capture("curl -fsSL --max-time 10 " + pkgShellQuote(url) + " 2>/dev/null")
 }
