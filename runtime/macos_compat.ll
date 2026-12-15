@@ -9,6 +9,35 @@ declare i32 @kevent(i32, ptr, i32, ptr, i32, ptr)
 declare ptr @malloc(i64)
 declare void @free(ptr)
 declare i32 @getrusage(i32, ptr)
+declare i64 @read(i32, ptr, i64)
+declare i64 @send(i32, ptr, i64, i32)
+
+define i64 @up_mac_sendfile(i32 %sfd, i32 %ffd, ptr %off_ptr, i64 %count) {
+entry:
+  %buf = call ptr @malloc(i64 65536)
+  br label %loop
+loop:
+  %sent = phi i64 [ 0, %entry ], [ %sent2, %cont ]
+  %rem = sub i64 %count, %sent
+  %done = icmp sle i64 %rem, 0
+  br i1 %done, label %fin, label %step
+step:
+  %gt = icmp sgt i64 %rem, 65536
+  %chunk = select i1 %gt, i64 65536, i64 %rem
+  %rn = call i64 @read(i32 %ffd, ptr %buf, i64 %chunk)
+  %eof = icmp sle i64 %rn, 0
+  br i1 %eof, label %fin, label %wr
+wr:
+  %wn = call i64 @send(i32 %sfd, ptr %buf, i64 %rn, i32 0)
+  %wbad = icmp sle i64 %wn, 0
+  br i1 %wbad, label %fin, label %cont
+cont:
+  %sent2 = add i64 %sent, %wn
+  br label %loop
+fin:
+  call void @free(ptr %buf)
+  ret i64 %sent
+}
 
 define i64 @up_mac_rss_bytes() {
 entry:
