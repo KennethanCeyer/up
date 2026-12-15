@@ -355,6 +355,7 @@ declare dllimport i32 @WSAGetLastError()
 declare dllimport i32 @WSAPoll(ptr, i32, i32)
 declare dllimport void @GetSystemInfo(ptr)
 declare i64 @read(i32, ptr, i64)
+declare i64 @write(i32, ptr, i64)
 declare i64 @send(i32, ptr, i64, i32)
 
 @up_win_errno_tls = internal thread_local global i32 0, align 4
@@ -474,7 +475,14 @@ step:
   %eof = icmp sle i64 %rn, 0
   br i1 %eof, label %fin, label %wr
 wr:
-  %wn = call i64 @send(i32 %sfd, ptr %buf, i64 %rn, i32 0)
+  %wn0 = call i64 @send(i32 %sfd, ptr %buf, i64 %rn, i32 0)
+  %sfail = icmp slt i64 %wn0, 0
+  br i1 %sfail, label %wr_file, label %wr_chk
+wr_file:
+  %wn1 = call i64 @write(i32 %sfd, ptr %buf, i64 %rn)
+  br label %wr_chk
+wr_chk:
+  %wn = phi i64 [ %wn0, %wr ], [ %wn1, %wr_file ]
   %wbad = icmp sle i64 %wn, 0
   br i1 %wbad, label %fin, label %cont
 cont:
