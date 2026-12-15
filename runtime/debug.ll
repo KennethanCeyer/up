@@ -3,9 +3,9 @@
 ; All metadata lives outside user heap/string scopes so memory telemetry stays exact.
 
 @up_dbg_g_depth = internal global i64 0, align 8
-@up_dbg_g_fn = internal global [64 x ptr] zeroinitializer, align 8
-@up_dbg_g_file = internal global [64 x ptr] zeroinitializer, align 8
-@up_dbg_g_line = internal global [64 x i64] zeroinitializer, align 8
+@up_dbg_g_fn = internal global [128 x ptr] zeroinitializer, align 8
+@up_dbg_g_file = internal global [128 x ptr] zeroinitializer, align 8
+@up_dbg_g_line = internal global [128 x i64] zeroinitializer, align 8
 
 @up_dbg_g_v_cnt = internal global i64 0, align 8
 @up_dbg_g_v_name = internal global [64 x ptr] zeroinitializer, align 8
@@ -89,14 +89,14 @@ entry:
   br i1 %skip, label %done, label %push
 push:
   %d = load i64, ptr @up_dbg_g_depth, align 8
-  %ok = icmp slt i64 %d, 64
+  %ok = icmp slt i64 %d, 128
   br i1 %ok, label %store, label %inc
 store:
-  %pfn = getelementptr [64 x ptr], ptr @up_dbg_g_fn, i64 0, i64 %d
+  %pfn = getelementptr [128 x ptr], ptr @up_dbg_g_fn, i64 0, i64 %d
   store ptr %fn, ptr %pfn, align 8
-  %pfile = getelementptr [64 x ptr], ptr @up_dbg_g_file, i64 0, i64 %d
+  %pfile = getelementptr [128 x ptr], ptr @up_dbg_g_file, i64 0, i64 %d
   store ptr %file, ptr %pfile, align 8
-  %pline = getelementptr [64 x i64], ptr @up_dbg_g_line, i64 0, i64 %d
+  %pline = getelementptr [128 x i64], ptr @up_dbg_g_line, i64 0, i64 %d
   store i64 %line, ptr %pline, align 8
   br label %inc
 inc:
@@ -104,7 +104,8 @@ inc:
   store i64 %d2, ptr @up_dbg_g_depth, align 8
   store i64 1, ptr @up_dbg_g_just_entered, align 8
   %tr_on = load i64, ptr @up_dbg_g_tr_enabled, align 8
-  %do_tr = icmp ne i64 %tr_on, 0
+  %do_tr1 = icmp ne i64 %tr_on, 0
+  %do_tr = and i1 %do_tr1, %ok
   br i1 %do_tr, label %rec_tr, label %done
 rec_tr:
   call void @up_dbg_tr_record(i64 1, ptr %fn, ptr %file, i64 %line, i64 %d2)
@@ -128,14 +129,14 @@ dec:
   br i1 %do_tr, label %rec_exit, label %do_sub
 rec_exit:
   %idx = sub i64 %d, 1
-  %inb = icmp slt i64 %idx, 64
+  %inb = icmp slt i64 %idx, 128
   br i1 %inb, label %rec_rd, label %do_sub
 rec_rd:
-  %pfn = getelementptr [64 x ptr], ptr @up_dbg_g_fn, i64 0, i64 %idx
+  %pfn = getelementptr [128 x ptr], ptr @up_dbg_g_fn, i64 0, i64 %idx
   %fnv = load ptr, ptr %pfn, align 8
-  %pfl = getelementptr [64 x ptr], ptr @up_dbg_g_file, i64 0, i64 %idx
+  %pfl = getelementptr [128 x ptr], ptr @up_dbg_g_file, i64 0, i64 %idx
   %flv = load ptr, ptr %pfl, align 8
-  %pln = getelementptr [64 x i64], ptr @up_dbg_g_line, i64 0, i64 %idx
+  %pln = getelementptr [128 x i64], ptr @up_dbg_g_line, i64 0, i64 %idx
   %lnv = load i64, ptr %pln, align 8
   call void @up_dbg_tr_record(i64 2, ptr %fnv, ptr %flv, i64 %lnv, i64 %d)
   br label %do_sub
@@ -147,6 +148,20 @@ done:
   ret void
 }
 
+define internal void @up_dbg_unwind_to(i64 %target) {
+entry:
+  br label %loop
+loop:
+  %d = load i64, ptr @up_dbg_g_depth, align 8
+  %more = icmp sgt i64 %d, %target
+  br i1 %more, label %step, label %done
+step:
+  call void @up_dbg_leave()
+  br label %loop
+done:
+  ret void
+}
+
 define internal void @up_dbg_set_loc(ptr %file, i64 %line) {
 entry:
   %d = load i64, ptr @up_dbg_g_depth, align 8
@@ -154,12 +169,12 @@ entry:
   br i1 %ok, label %chk, label %done
 chk:
   %idx = sub i64 %d, 1
-  %inb = icmp slt i64 %idx, 64
+  %inb = icmp slt i64 %idx, 128
   br i1 %inb, label %upd, label %done
 upd:
-  %pfile = getelementptr [64 x ptr], ptr @up_dbg_g_file, i64 0, i64 %idx
+  %pfile = getelementptr [128 x ptr], ptr @up_dbg_g_file, i64 0, i64 %idx
   store ptr %file, ptr %pfile, align 8
-  %pline = getelementptr [64 x i64], ptr @up_dbg_g_line, i64 0, i64 %idx
+  %pline = getelementptr [128 x i64], ptr @up_dbg_g_line, i64 0, i64 %idx
   store i64 %line, ptr %pline, align 8
   br label %done
 done:
@@ -177,12 +192,12 @@ entry:
   %d = load i64, ptr @up_dbg_g_depth, align 8
   %ge0 = icmp sge i64 %idx, 0
   %lt = icmp slt i64 %idx, %d
-  %lt64 = icmp slt i64 %idx, 64
+  %lt128 = icmp slt i64 %idx, 128
   %a1 = and i1 %ge0, %lt
-  %ok = and i1 %a1, %lt64
+  %ok = and i1 %a1, %lt128
   br i1 %ok, label %rd, label %empty
 rd:
-  %p = getelementptr [64 x ptr], ptr @up_dbg_g_fn, i64 0, i64 %idx
+  %p = getelementptr [128 x ptr], ptr @up_dbg_g_fn, i64 0, i64 %idx
   %v = load ptr, ptr %p, align 8
   %s = call ptr @up_dbg_safe_str(ptr %v)
   ret ptr %s
@@ -195,12 +210,12 @@ entry:
   %d = load i64, ptr @up_dbg_g_depth, align 8
   %ge0 = icmp sge i64 %idx, 0
   %lt = icmp slt i64 %idx, %d
-  %lt64 = icmp slt i64 %idx, 64
+  %lt128 = icmp slt i64 %idx, 128
   %a1 = and i1 %ge0, %lt
-  %ok = and i1 %a1, %lt64
+  %ok = and i1 %a1, %lt128
   br i1 %ok, label %rd, label %empty
 rd:
-  %p = getelementptr [64 x ptr], ptr @up_dbg_g_file, i64 0, i64 %idx
+  %p = getelementptr [128 x ptr], ptr @up_dbg_g_file, i64 0, i64 %idx
   %v = load ptr, ptr %p, align 8
   %s = call ptr @up_dbg_safe_str(ptr %v)
   ret ptr %s
@@ -213,12 +228,12 @@ entry:
   %d = load i64, ptr @up_dbg_g_depth, align 8
   %ge0 = icmp sge i64 %idx, 0
   %lt = icmp slt i64 %idx, %d
-  %lt64 = icmp slt i64 %idx, 64
+  %lt128 = icmp slt i64 %idx, 128
   %a1 = and i1 %ge0, %lt
-  %ok = and i1 %a1, %lt64
+  %ok = and i1 %a1, %lt128
   br i1 %ok, label %rd, label %zero
 rd:
-  %p = getelementptr [64 x i64], ptr @up_dbg_g_line, i64 0, i64 %idx
+  %p = getelementptr [128 x i64], ptr @up_dbg_g_line, i64 0, i64 %idx
   %v = load i64, ptr %p, align 8
   ret i64 %v
 zero:
@@ -639,6 +654,43 @@ fail:
 
 define internal void @up_dbg_bp_clear() {
 entry:
+  %c = load i64, ptr @up_dbg_g_bp_cnt, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %next ]
+  %more = icmp slt i64 %i, %c
+  br i1 %more, label %body, label %done
+body:
+  %pf = getelementptr [64 x ptr], ptr @up_dbg_g_bp_file, i64 0, i64 %i
+  %vf = load ptr, ptr %pf, align 8
+  %hf = icmp ne ptr %vf, null
+  br i1 %hf, label %ff, label %c2
+ff:
+  call void @free(ptr %vf)
+  store ptr null, ptr %pf, align 8
+  br label %c2
+c2:
+  %pfn = getelementptr [64 x ptr], ptr @up_dbg_g_bp_fn, i64 0, i64 %i
+  %vfn = load ptr, ptr %pfn, align 8
+  %hfn = icmp ne ptr %vfn, null
+  br i1 %hfn, label %ffn, label %c3
+ffn:
+  call void @free(ptr %vfn)
+  store ptr null, ptr %pfn, align 8
+  br label %c3
+c3:
+  %pc = getelementptr [64 x ptr], ptr @up_dbg_g_bp_cond, i64 0, i64 %i
+  %vc = load ptr, ptr %pc, align 8
+  %hc = icmp ne ptr %vc, null
+  br i1 %hc, label %fc, label %next
+fc:
+  call void @free(ptr %vc)
+  store ptr null, ptr %pc, align 8
+  br label %next
+next:
+  %i2 = add i64 %i, 1
+  br label %loop
+done:
   store i64 0, ptr @up_dbg_g_bp_cnt, align 8
   ret void
 }
