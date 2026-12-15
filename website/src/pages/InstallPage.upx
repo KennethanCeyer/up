@@ -1,47 +1,387 @@
+import { useEffect, useState } from 'react'
 import { CodeBlock } from '../components/CodeBlock.upx'
+import { SHELL_INSTALL_UNIX, SHELL_INSTALL_WIN, UP_RELEASES } from '../data/releases.upx'
+
+const OS_TABS = [
+    { id: "macos", label: "macOS", icon: "ri-apple-line" },
+    { id: "windows", label: "Windows", icon: "ri-windows-line" },
+    { id: "linux", label: "Linux", icon: "ri-ubuntu-line" }
+]
+
+func detectInitialPlatform() {
+    if typeof navigator === "undefined" {
+        return { os: "linux", arch: "x86_64", detected: false }
+    }
+    const uaDataPlat = navigator.userAgentData && navigator.userAgentData.platform ? String(navigator.userAgentData.platform) : ""
+    const plat = (uaDataPlat || navigator.platform || navigator.userAgent || "").toLowerCase()
+    const ua = (navigator.userAgent || "").toLowerCase()
+
+    let os = "linux"
+    if plat.indexOf("mac") >= 0 || ua.indexOf("mac os x") >= 0 || ua.indexOf("macintosh") >= 0 {
+        os = "macos"
+    } else if plat.indexOf("win") >= 0 || ua.indexOf("windows") >= 0 {
+        os = "windows"
+    } else {
+        os = "linux"
+    }
+
+    let arch = os === "macos" ? "arm64" : "x86_64"
+    if os === "linux" && (ua.indexOf("aarch64") >= 0 || ua.indexOf("arm64") >= 0 || plat.indexOf("aarch64") >= 0) {
+        arch = "aarch64"
+    } else if os === "macos" {
+        // Check WebGL renderer on macOS when available; Apple Silicon GPUs report "Apple".
+        try {
+            if typeof document !== "undefined" {
+                const canvas = document.createElement("canvas")
+                const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl")
+                if gl {
+                    const dbg = gl.getExtension("WEBGL_debug_renderer_info")
+                    const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : ""
+                    if renderer && renderer.toLowerCase().indexOf("intel") >= 0 && renderer.toLowerCase().indexOf("apple") < 0 {
+                        arch = "x86_64"
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+
+    return { os: os, arch: arch, detected: true }
+}
+
+func formatDetectedLabel(os, arch) {
+    if os === "macos" {
+        return arch === "arm64" ? "macOS (Apple Silicon)" : "macOS (Intel)"
+    }
+    if os === "windows" {
+        return "Windows (64-bit)"
+    }
+    return arch === "aarch64" ? "Linux (ARM64)" : "Linux (x86_64)"
+}
+
+func pickPrimaryPackage(packages, os, arch) {
+    for (let i = 0; i < packages.length; i = i + 1) {
+        const p = packages[i]
+        if p.os === os && p.arch === arch && p.recommended {
+            return p
+        }
+    }
+    for (let i = 0; i < packages.length; i = i + 1) {
+        const p = packages[i]
+        if p.os === os && p.recommended {
+            return p
+        }
+    }
+    return packages[0]
+}
+
+func pickSecondaryPackage(packages, os, arch) {
+    for (let i = 0; i < packages.length; i = i + 1) {
+        const p = packages[i]
+        if p.os === os && p.arch === arch && !p.recommended {
+            return p
+        }
+    }
+    return null
+}
 
 export func InstallPage({ navigate }) {
+    const latest = UP_RELEASES[0]
+    const [selectedOs, setSelectedOs] = useState("linux")
+    const [selectedArch, setSelectedArch] = useState("x86_64")
+    const [detectedInfo, setDetectedInfo] = useState(null)
+    const [expandedVersions, setExpandedVersions] = useState({})
+    const [copiedCmd, setCopiedCmd] = useState(false)
+
+    useEffect(() => {
+        const det = detectInitialPlatform()
+        setSelectedOs(det.os)
+        setSelectedArch(det.arch)
+        setDetectedInfo(det)
+
+        if typeof navigator !== "undefined" && navigator.userAgentData && navigator.userAgentData.getHighEntropyValues {
+            navigator.userAgentData.getHighEntropyValues(["architecture"]).then((vals) => {
+                if !vals || !vals.architecture { return }
+                const a = String(vals.architecture).toLowerCase()
+                if det.os === "macos" {
+                    const nextArch = a.indexOf("arm") >= 0 ? "arm64" : "x86_64"
+                    setSelectedArch(nextArch)
+                    setDetectedInfo({ os: det.os, arch: nextArch, detected: true })
+                } else if det.os === "linux" && a.indexOf("arm") >= 0 {
+                    setSelectedArch("aarch64")
+                    setDetectedInfo({ os: det.os, arch: "aarch64", detected: true })
+                }
+            }).catch(() => {})
+        }
+    }, [])
+
     const go = (e, path) => {
         e.preventDefault()
         navigate(path)
     }
 
+    const handleSelectOs = (osId) => {
+        setSelectedOs(osId)
+        if osId === "macos" {
+            setSelectedArch(detectedInfo && detectedInfo.os === "macos" ? detectedInfo.arch : "arm64")
+        } else if osId === "windows" {
+            setSelectedArch("x86_64")
+        } else {
+            setSelectedArch(detectedInfo && detectedInfo.os === "linux" ? detectedInfo.arch : "x86_64")
+        }
+    }
+
+    const toggleVersion = (tag) => {
+        const next = Object.assign({}, expandedVersions)
+        next[tag] = !next[tag]
+        setExpandedVersions(next)
+    }
+
+    const primaryPkg = pickPrimaryPackage(latest.packages, selectedOs, selectedArch)
+    const secondaryPkg = pickSecondaryPackage(latest.packages, selectedOs, selectedArch)
+    const osPackages = latest.packages.filter((p) => p.os === selectedOs)
+    const shellCmd = selectedOs === "windows" ? SHELL_INSTALL_WIN : SHELL_INSTALL_UNIX
+
+    const copyShellCmd = () => {
+        if typeof navigator !== "undefined" && navigator.clipboard {
+            navigator.clipboard.writeText(shellCmd).catch(() => {})
+        }
+        setCopiedCmd(true)
+        setTimeout(() => setCopiedCmd(false), 1600)
+    }
+
+    const archChoices = selectedOs === "macos"
+        ? [
+            { id: "arm64", label: "Apple Silicon (arm64)" },
+            { id: "x86_64", label: "Intel (x86_64)" }
+        ]
+        : (selectedOs === "linux"
+            ? [
+                { id: "x86_64", label: "x86_64 (amd64)" },
+                { id: "aarch64", label: "ARM64 (aarch64)" }
+            ]
+            : [
+                { id: "x86_64", label: "64-bit (x86_64)" }
+            ])
+
     return <div className="section">
-        <div className="container" style={{ maxWidth: "820px" }}>
-            <h1 className="section-title">Install up</h1>
-            <p className="section-lead">
-                One native binary includes the LLVM 18 compiler, test runner, linter, documentation generator, package manager, REPL, and Language Server.
-            </p>
-
-            <h2 style={{ fontSize: "20px", marginTop: "32px" }}>Linux & macOS</h2>
-            <CodeBlock
-                title="shell"
-                lang="bash"
-                code="curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh"
-            />
-
-            <h2 style={{ fontSize: "20px", marginTop: "32px" }}>Verify & Run</h2>
-            <CodeBlock
-                title="shell"
-                lang="bash"
-                code={`up version\nup repl\n\n# Compile an optimized native binary\nup build -O3 main.up -o app\n\n# Cross-compile for Windows x86_64\nup build -O3 --target x86_64-windows-gnu main.up -o app.exe`}
-            />
-
-            <h2 style={{ fontSize: "20px", marginTop: "32px" }}>VS Code Extension (.up &amp; .upx)</h2>
-            <p style={{ color: "var(--text-secondary)" }}>
-                Install the bundled extension from <code className="inline-code">editors/vscode-up</code> for <code className="inline-code">.up</code> and <code className="inline-code">.upx</code> syntax highlighting, live static diagnostics, hover docs, and completions via <code className="inline-code">up lsp</code>. A dedicated integrated IDE is also in development and coming soon.{" "}
-                <a href="/docs/editor-setup" className="inline-link" onClick={(e) => go(e, "/docs/editor-setup")}>Read the Editor Setup guide</a>
-            </p>
-
-            <div className="btn-row" style={{ marginTop: "32px" }}>
-                <a href="/docs/getting-started" className="btn-primary" onClick={(e) => go(e, "/docs/getting-started")}>
-                    <span>Continue to Quick Start</span>
-                    <i className="ri-arrow-right-line" aria-hidden="true" />
-                </a>
-                <a href="/playground" className="btn-secondary" onClick={(e) => go(e, "/playground")}>
-                    <span>Open Browser Playground</span>
-                </a>
+        <div className="container" style={{ maxWidth: "920px" }}>
+            <div className="dl-head">
+                <div>
+                    <p className="section-eyebrow">Downloads</p>
+                    <h1 className="section-title">Download up {latest.tag}</h1>
+                    <p className="section-lead">
+                        Installers and portable packages for macOS, Windows, and Linux. One binary includes the LLVM 18 compiler, runtime, profiler, udb debugger, test runner, linter, and LSP.
+                    </p>
+                </div>
+                {detectedInfo && detectedInfo.detected && <span className="dl-detected-pill">
+                    <i className={detectedInfo.os === "macos" ? "ri-apple-line" : (detectedInfo.os === "windows" ? "ri-windows-line" : "ri-ubuntu-line")} aria-hidden="true" />
+                    <span>Detected {formatDetectedLabel(detectedInfo.os, detectedInfo.arch)}</span>
+                </span>}
             </div>
+
+            <div className="dl-os-bar" role="tablist" aria-label="Operating system">
+                {OS_TABS.map((tab) => <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selectedOs === tab.id}
+                    className={selectedOs === tab.id ? "dl-os-tab is-active" : "dl-os-tab"}
+                    onClick={() => handleSelectOs(tab.id)}
+                >
+                    <i className={tab.icon} aria-hidden="true" />
+                    <span>{tab.label}</span>
+                </button>)}
+            </div>
+
+            <section className="dl-hero-card" aria-label="Recommended installer">
+                <div className="dl-hero-top">
+                    <div>
+                        <div className="dl-hero-title-row">
+                            <h2 className="dl-hero-title">up {latest.tag} for {primaryPkg.osLabel}</h2>
+                            <span className="dl-format-tag tnum">{primaryPkg.format}</span>
+                        </div>
+                        <p className="dl-hero-sub">{primaryPkg.note}</p>
+                    </div>
+                    {archChoices.length > 1 && <div className="dl-arch-switch" role="group" aria-label="CPU architecture">
+                        {archChoices.map((a) => <button
+                            key={a.id}
+                            type="button"
+                            className={selectedArch === a.id ? "dl-arch-btn is-active" : "dl-arch-btn"}
+                            onClick={() => setSelectedArch(a.id)}
+                        >
+                            {a.label}
+                        </button>)}
+                    </div>}
+                </div>
+
+                <div className="dl-hero-actions">
+                    <a href={primaryPkg.url} className="btn-primary">
+                        <i className="ri-download-line" aria-hidden="true" />
+                        <span>Download {primaryPkg.format} ({primaryPkg.archLabel})</span>
+                    </a>
+                    {secondaryPkg && <a href={secondaryPkg.url} className="btn-secondary">
+                        <i className="ri-archive-line" aria-hidden="true" />
+                        <span>Portable {secondaryPkg.format}</span>
+                    </a>}
+                    <a href={latest.checksumsUrl} className="btn-secondary">
+                        <i className="ri-shield-check-line" aria-hidden="true" />
+                        <span>SHA256SUMS.txt</span>
+                    </a>
+                </div>
+
+                <div className="dl-hero-meta">
+                    <code className="dl-filename">{primaryPkg.filename}</code>
+                    <span className="dl-date tnum">Released {latest.date}</span>
+                </div>
+
+                <div className="dl-cli-box">
+                    <div className="dl-cli-label">
+                        <i className="ri-terminal-line" aria-hidden="true" />
+                        <span>{selectedOs === "windows" ? "Or install via PowerShell" : "Or install via terminal"}</span>
+                    </div>
+                    <div className="install-bar" style={{ marginTop: "8px", maxWidth: "100%" }}>
+                        <code className="install-cmd">{shellCmd}</code>
+                        <button type="button" className="code-action-btn" onClick={copyShellCmd} aria-label="Copy install command">
+                            <i className={copiedCmd ? "ri-check-line" : "ri-file-copy-line"} aria-hidden="true" />
+                        </button>
+                    </div>
+                </div>
+
+                <div className="dl-pkg-list">
+                    <p className="dl-pkg-list-title">All {primaryPkg.osLabel} packages for {latest.tag}</p>
+                    <div className="dl-pkg-rows">
+                        {osPackages.map((pkg) => <div key={pkg.id} className="dl-pkg-row">
+                            <div className="dl-pkg-info">
+                                <span className="dl-pkg-name">{pkg.filename}</span>
+                                <span className="dl-pkg-desc">{pkg.archLabel} | {pkg.kind} | {pkg.note}</span>
+                            </div>
+                            <a href={pkg.url} className="dl-pkg-btn">
+                                <i className="ri-download-2-line" aria-hidden="true" />
+                                <span>{pkg.format}</span>
+                            </a>
+                        </div>)}
+                    </div>
+                </div>
+            </section>
+
+            <section className="dl-section" id="versions">
+                <div className="dl-section-head">
+                    <div>
+                        <h2 className="dl-section-title">All Versions & Archive</h2>
+                        <p className="dl-section-desc">
+                            Minor release history with full installer and archive listings. Expand any release to inspect and download individual platform packages.
+                        </p>
+                    </div>
+                    <a
+                        href="https://github.com/KennethanCeyer/up/releases"
+                        className="inline-link"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        <span>GitHub Releases</span>
+                        <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                    </a>
+                </div>
+
+                <div className="dl-archive-list">
+                    {UP_RELEASES.map((rel) => {
+                        const isOpen = !!expandedVersions[rel.tag]
+                        return <div key={rel.tag} className="dl-release-item">
+                            <div className="dl-release-row">
+                                <div className="dl-release-meta">
+                                    <div className="dl-release-title-row">
+                                        <span className="dl-release-ver tnum">{rel.tag}</span>
+                                        <span className="dl-minor-chip tnum">{rel.minor}.x</span>
+                                        {rel.latest && <span className="dl-latest-chip">Latest</span>}
+                                        <span className="dl-release-date tnum">{rel.date}</span>
+                                    </div>
+                                    <p className="dl-release-summary">{rel.summary}</p>
+                                </div>
+                                <div className="dl-release-actions">
+                                    <button
+                                        type="button"
+                                        className="btn-secondary dl-expand-btn"
+                                        aria-expanded={isOpen}
+                                        onClick={() => toggleVersion(rel.tag)}
+                                    >
+                                        <span>{isOpen ? "Hide packages" : "Show packages (" + rel.packages.length + ")"}</span>
+                                        <i className={isOpen ? "ri-arrow-up-s-line" : "ri-arrow-down-s-line"} aria-hidden="true" />
+                                    </button>
+                                </div>
+                            </div>
+
+                            {isOpen && <div className="dl-release-detail">
+                                <div style={{ overflowX: "auto" }}>
+                                    <table className="docs-table dl-table">
+                                        <thead>
+                                            <tr>
+                                                <th>Platform</th>
+                                                <th>Architecture</th>
+                                                <th>Kind</th>
+                                                <th>Package</th>
+                                                <th>Download</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {rel.packages.map((pkg) => <tr key={pkg.id}>
+                                                <td>{pkg.osLabel}</td>
+                                                <td>{pkg.archLabel}</td>
+                                                <td>{pkg.kind}</td>
+                                                <td><code>{pkg.filename}</code></td>
+                                                <td>
+                                                    <a href={pkg.url} className="inline-link dl-table-link">
+                                                        <i className="ri-download-2-line" aria-hidden="true" />
+                                                        <span>{pkg.format}</span>
+                                                    </a>
+                                                </td>
+                                            </tr>)}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <div className="dl-release-detail-foot">
+                                    <a href={rel.checksumsUrl} className="inline-link">
+                                        <i className="ri-shield-check-line" aria-hidden="true" />
+                                        <span>SHA256SUMS.txt</span>
+                                    </a>
+                                    <a href={rel.releaseUrl} className="inline-link" target="_blank" rel="noopener noreferrer">
+                                        <span>Release notes on GitHub</span>
+                                        <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                                    </a>
+                                </div>
+                            </div>}
+                        </div>
+                    })}
+                </div>
+            </section>
+
+            <section className="dl-section">
+                <h2 className="dl-section-title">Verify & First Run</h2>
+                <CodeBlock
+                    title={selectedOs === "windows" ? "powershell" : "shell"}
+                    lang={selectedOs === "windows" ? "powershell" : "bash"}
+                    code={selectedOs === "windows"
+                        ? `up version\nup repl\n\n# Compile a native Windows binary\nup build -O3 main.up -o app.exe`
+                        : `up version\nup repl\n\n# Compile an optimized native binary\nup build -O3 main.up -o app\n\n# Cross-compile for Windows x86_64 or macOS\nup build -O3 --target x86_64-windows-gnu main.up -o app.exe`}
+                />
+            </section>
+
+            <section className="dl-section">
+                <h2 className="dl-section-title">VS Code Extension (.up & .upx)</h2>
+                <p style={{ color: "var(--text-secondary)", marginTop: "8px" }}>
+                    Install the bundled extension from <code className="inline-code">editors/vscode-up</code> for <code className="inline-code">.up</code> and <code className="inline-code">.upx</code> syntax highlighting, static diagnostics, hover docs, and completions via <code className="inline-code">up lsp</code>.{" "}
+                    <a href="/docs/editor-setup" className="inline-link" onClick={(e) => go(e, "/docs/editor-setup")}>Read the Editor Setup guide</a>
+                </p>
+
+                <div className="btn-row" style={{ marginTop: "24px" }}>
+                    <a href="/docs/getting-started" className="btn-primary" onClick={(e) => go(e, "/docs/getting-started")}>
+                        <span>Continue to Quick Start</span>
+                        <i className="ri-arrow-right-line" aria-hidden="true" />
+                    </a>
+                    <a href="/playground" className="btn-secondary" onClick={(e) => go(e, "/playground")}>
+                        <span>Open Browser Playground</span>
+                    </a>
+                </div>
+            </section>
         </div>
     </div>
 }
