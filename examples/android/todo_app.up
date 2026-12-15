@@ -1,0 +1,258 @@
+# Full Interactive TODO App in isomorphic `up`
+# Add tasks, toggle completion, filter (All / Active / Done), prioritize, delete, clear completed, dark/light theme.
+
+import os
+import json
+import Widget, scaffold from up_ui
+
+class TodoItem {
+    id: int
+    title: str
+    priority: str
+    done: bool
+
+    func init(id: int, title: str, priority: str = "med", done: bool = false) {
+        this.id = id
+        this.title = title
+        this.priority = priority
+        this.done = done
+    }
+}
+
+class TodoState {
+    items: list<TodoItem>
+    nextId: int
+    filter: str
+    dark: bool
+    draft: str
+    snackbar: str
+    confirmClear: bool
+
+    func init() {
+        this.items = [
+            TodoItem(1, "Compile up LLVM IR to Android arm64", priority = "high", done = true),
+            TodoItem(2, "Verify Flutter & Android widget trees", priority = "high", done = false),
+            TodoItem(3, "Test interactive TODO flow on emulator", priority = "med", done = false),
+            TodoItem(4, "Reach 95% test coverage in up & upx", priority = "low", done = false),
+        ]
+        this.nextId = 5
+        this.filter = "all"
+        this.dark = false
+        this.draft = ""
+        this.snackbar = ""
+        this.confirmClear = false
+    }
+}
+
+func saveTodo(s: TodoState) -> nil {
+    o = json.object()
+    o.setInt("nextId", s.nextId)
+    o.setStr("filter", s.filter)
+    o.setBool("dark", s.dark)
+    o.setStr("draft", s.draft)
+    o.setStr("snackbar", s.snackbar)
+    o.setBool("confirmClear", s.confirmClear)
+    arr = json.array()
+    for item in s.items {
+        itObj = json.object()
+        itObj.setInt("id", item.id)
+        itObj.setStr("title", item.title)
+        itObj.setStr("priority", item.priority)
+        itObj.setBool("done", item.done)
+        arr.push(itObj)
+    }
+    o.set("items", arr)
+    os.setEnv("UP_TODO_STATE", json.stringify(o))
+}
+
+func loadTodo() -> TodoState {
+    s = TodoState()
+    raw = os.env("UP_TODO_STATE")
+    if raw == "" { return s }
+    d = json.parse(raw)
+    if !d.isValid() { return s }
+    s.nextId = (d["nextId"] as? int) ?: 5
+    s.filter = (d["filter"] as? str) ?: "all"
+    s.dark = (d["dark"] as? bool) ?: false
+    s.draft = (d["draft"] as? str) ?: ""
+    s.snackbar = (d["snackbar"] as? str) ?: ""
+    s.confirmClear = (d["confirmClear"] as? bool) ?: false
+    s.items = list<TodoItem>()
+    arr = d["items"]
+    n = arr.len()
+    for i in range(n) {
+        el = arr[i]
+        tid = (el["id"] as? int) ?: i
+        tt = (el["title"] as? str) ?: ""
+        tp = (el["priority"] as? str) ?: "med"
+        td = (el["done"] as? bool) ?: false
+        s.items.push(TodoItem(tid, tt, priority = tp, done = td))
+    }
+    return s
+}
+
+func renderTodo(s: TodoState) -> Widget {
+    total = len(s.items)
+    doneCnt = 0
+    for itm in s.items {
+        if itm.done { doneCnt += 1 }
+    }
+    activeCnt = total - doneCnt
+    pct = if total > 0 { (doneCnt * 100) // total } else { 0 }
+
+    filtered = list<TodoItem>()
+    for itm in s.items {
+        keep = match s.filter {
+            "active" => !itm.done
+            "done" => itm.done
+            _ => true
+        }
+        if keep { filtered.push(itm) }
+    }
+
+    return scaffold(
+        title = "Tasks",
+        subtitle = `${activeCnt} open · ${doneCnt} done`,
+        dark = s.dark,
+        fabLabel = "+",
+        fabAction = "quick_add",
+        snackbar = s.snackbar,
+        snackbarAction = if s.snackbar != "" { "OK" } else { "" },
+        snackbarActionId = "dismiss_snack",
+        appBarActionLabel = if s.dark { "Light" } else { "Dark" },
+        appBarActionId = "toggle_theme",
+        dialogTitle = if s.confirmClear { "Clear Completed" } else { "" },
+        dialogMessage = if s.confirmClear { `Remove ${doneCnt} completed task(s)?` } else { "" },
+        dialogConfirmLabel = "Clear",
+        dialogConfirmAction = "confirm_clear",
+        dialogCancelAction = "cancel_clear",
+    ) {
+        it.scroll(padding = 16, flex = 1) {
+            it.column(gap = 14) {
+                # Progress summary card
+                it.card(padding = 14, gap = 8, id = "stats_card") {
+                    it.row(gap = 8, align = "center") {
+                        it.text("Sprint Completion", size = 14, bold = true, flex = 1)
+                        it.badge(`${pct}%`, variant = "solid", id = "pct_badge")
+                    }
+                    it.progress(value = doneCnt, maxVal = if total > 0 { total } else { 1 }, label = `${doneCnt} of ${total} tasks completed`, id = "todo_progress")
+                }
+
+                # New task composer row
+                it.row(gap = 8, align = "center") {
+                    it.input("todoInput", value = s.draft, placeholder = "Add a new task...", onChange = "set_draft", onSubmit = "add_task", flex = 1)
+                    it.button("Add", variant = "primary", onClick = "add_task", id = "btn_add")
+                }
+
+                # Filter chips row
+                it.row(gap = 8, align = "center") {
+                    it.chip(`All (${total})`, selected = s.filter == "all", onClick = "filter_all", id = "chip_all")
+                    it.chip(`Active (${activeCnt})`, selected = s.filter == "active", onClick = "filter_active", id = "chip_active")
+                    it.chip(`Done (${doneCnt})`, selected = s.filter == "done", onClick = "filter_done", id = "chip_done")
+                    it.spacer(flex = 1)
+                    if doneCnt > 0 {
+                        it.button("Clear", variant = "ghost", onClick = "ask_clear", id = "btn_clear")
+                    }
+                }
+
+                # Task list
+                if len(filtered) == 0 {
+                    it.card(padding = 24, gap = 6) {
+                        it.text("No tasks in this view", size = 15, bold = true, align = "center")
+                        it.text("Add a task above or tap + to create one.", size = 13, color = "muted", align = "center")
+                    }
+                } else {
+                    for item in filtered {
+                        prioVariant = if item.priority == "high" { "solid" } else { "subtle" }
+                        it.card(padding = 12, gap = 6, id = `task_card_${item.id}`) {
+                            it.row(gap = 8, align = "center") {
+                                it.checkbox(`chk_${item.id}`, "", checked = item.done, onToggle = `toggle:${item.id}`)
+                                it.text(item.title, size = 15, strike = item.done, color = if item.done { "muted" } else { "primary" }, flex = 1, id = `task_title_${item.id}`)
+                                it.badge(item.priority.toUpper(), variant = prioVariant)
+                                it.button("Del", variant = "ghost", onClick = `del:${item.id}`, id = `btn_del_${item.id}`)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+func upAndroidInit() -> str {
+    s = TodoState()
+    saveTodo(s)
+    return renderTodo(s).toJson()
+}
+
+func upAndroidRender() -> str {
+    return renderTodo(loadTodo()).toJson()
+}
+
+func upAndroidDispatch(action: str, payload: str) -> str {
+    s = loadTodo()
+    if action == "add_task" {
+        title = payload.trim()
+        if title == "" { title = s.draft.trim() }
+        if title != "" {
+            s.items.push(TodoItem(s.nextId, title, priority = "med", done = false))
+            s.nextId += 1
+            s.draft = ""
+            s.snackbar = `Added "${title}"`
+        }
+    } else if action == "quick_add" {
+        s.items.push(TodoItem(s.nextId, `Quick Task #${s.nextId}`, priority = "high", done = false))
+        s.nextId += 1
+        s.snackbar = "Added quick task"
+    } else if action == "set_draft" {
+        s.draft = payload
+    } else if action.startsWith("toggle:") {
+        tid = action.slice(7, len(action)).toInt()
+        for i in range(len(s.items)) {
+            if s.items[i].id == tid {
+                s.items[i].done = !s.items[i].done
+                break
+            }
+        }
+    } else if action.startsWith("del:") {
+        tid = action.slice(4, len(action)).toInt()
+        kept = list<TodoItem>()
+        for item in s.items {
+            if item.id != tid { kept.push(item) }
+        }
+        s.items = kept
+        s.snackbar = "Deleted task"
+    } else if action == "filter_all" {
+        s.filter = "all"
+    } else if action == "filter_active" {
+        s.filter = "active"
+    } else if action == "filter_done" {
+        s.filter = "done"
+    } else if action == "ask_clear" {
+        s.confirmClear = true
+    } else if action == "cancel_clear" {
+        s.confirmClear = false
+    } else if action == "confirm_clear" {
+        kept2 = list<TodoItem>()
+        for item in s.items {
+            if !item.done { kept2.push(item) }
+        }
+        s.items = kept2
+        s.confirmClear = false
+        s.snackbar = "Cleared completed tasks"
+    } else if action == "toggle_theme" {
+        s.dark = !s.dark
+    } else if action == "dismiss_snack" {
+        s.snackbar = ""
+    }
+    saveTodo(s)
+    return renderTodo(s).toJson()
+}
+
+func main() {
+    _ = upAndroidInit()
+    _ = upAndroidDispatch("add_task", "Ship Android APK")
+    _ = upAndroidDispatch("toggle:2", "true")
+    j = upAndroidDispatch("filter_active", "")
+    print("todo_app ok | jsonLen=" + str(len(j)) + " | hasShip=" + str(j.contains("Ship Android APK")))
+}

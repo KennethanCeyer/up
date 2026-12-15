@@ -50,18 +50,23 @@ Splits compilation into per-function and per-class LLVM units backed by a conten
 up build --incremental -O2 -o app main.up
 ```
 
-### Cross-Compilation (`--target`)
+### Cross-Compilation (`--target`) and Shared Libraries (`--shared`)
 
-Compiles to another architecture, OS, or WebAssembly runtime using an [LLVM target triple](https://llvm.org/docs/LangRef.html#target-triple):
+Compiles to another architecture, OS, Android NDK target, or WebAssembly runtime using an [LLVM target triple](https://llvm.org/docs/LangRef.html#target-triple). Pass `--shared` to emit a position-independent shared library (`.so`) instead of a standalone executable:
 
 ```bash
 up build --target aarch64-linux-gnu -O2 -o app-arm64 main.up
+up build --target aarch64-linux-android -O2 -o app-android main.up
+up build --shared --target aarch64-linux-android -O2 -o libupapp.so app.up
+up build --shared --target x86_64-linux-android24 -O2 -o libupapp.so app.up
 up build --target wasm32-wasi -O3 app.up                   # WASI executable (outputs app.wasm)
 up build --target wasm32 -Os -o lib.wasm browser_mod.up    # Zero-import browser WASM reactor
 up emit-llvm --target wasm32-wasi app.up                   # Inspect lowered wasm32 LLVM 18 IR
 ```
 
-See [WebAssembly (`wasm32`) Target](../concepts/wasm.md) for `@wasm.export`, WASI preopens, `UP_WASM_STACK_SIZE`, and full language/benchmark details.
+For Android targets, `up` automatically discovers the Android NDK LLVM 18 clang toolchain via `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `ANDROID_SDK_ROOT`, `ANDROID_HOME`, `~/.local/opt/android-sdk/ndk/*`, or `~/Android/Sdk/ndk/*`, links against Bionic (`-lm -llog`, plus `-landroid` with `--shared`), and attaches `runtime/18_android_compat.ll` (and `runtime/19_android_jni.ll` for `--shared` JNI libraries).
+
+See [Android Target](../concepts/android.md) and [WebAssembly (`wasm32`) Target](../concepts/wasm.md) for platform-specific setup, JNI UI apps, and packaging scripts.
 
 ## `up check`
 

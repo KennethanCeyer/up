@@ -10,7 +10,7 @@ Every heap object (`class`, `[T]`, `side<T>`, and scope-owned system handles) is
 - **Automatic Scope Promotion:** Returning a handle or storing it into an outer-scope variable, field, or list promotes the reachable object graph (cycle-safe) into the enclosing scope. `up obj` explicitly lifts a handle one scope level up.
 - **1-Bit Unique Immediate Reclamation & Explicit Transfer (`take`):** Reassigning a variable that holds an unaliased handle frees the overwritten object immediately without waiting for scope exit. Use `take(obj.field)` or `map.take(key)` to transfer sole ownership between long-lived parents or containers without falling back to shared retention.
 - **Generational Safety Checks & `Weak<T>`:** Every heap handle carries a 32-bit generation counter checked on dereference so stale handles trap with a native stacktrace. Use `{ ... }` blocks, container eviction, detached micro-regions for cyclic subgraphs, and `Weak<T>` (`.lock() -> T?`) for non-owning references rather than manual `drop()`.
-- **String Interpolation & Diagnostics:** Use backtick interpolation (`` `value=${x}` ``, with optional format specs and filters such as `` `${n:04d}` `` and `` `${name|upper}` ``). Legacy `f"..."` / `f"""..."""` syntax is rejected with `E_DEPRECATED_FSTRING`. All compile errors print structured `error[E_...]` diagnostics with `^~~~` source spans and `help:` hints to `stderr` and report exact UTF-16 ranges in `up lsp`.
+- **String Interpolation & Diagnostics:** Use backtick interpolation (`` `value=${x}` `` or `` `value={x}` ``, with optional format specs and filters such as `` `${n:04d}` `` and `` `${name|upper}` ``). Legacy `f"..."` / `f"""..."""` syntax is rejected with `E_DEPRECATED_FSTRING`. All compile errors print structured `error[E_...]` diagnostics with `^~~~` source spans and `help:` hints to `stderr` and report exact UTF-16 ranges in `up lsp`.
 
 ## 2. Class Inheritance (`class Derived : Base`)
 
@@ -161,9 +161,13 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
 - **Deep Type Inference (Partial Map Enforcement & Inheritance LUB):**
   - Partial wildcard enforcement: `scores: Map<str, _> = { "a": 1 }` enforces `str` keys and infers `int` values; `labels: Map<_, str> = { 1: "one" }` enforces `str` values and infers `int` keys.
   - Automatic Least-Upper-Bound (LUB) inference across class inheritance: `[Dog(...), Cat(...)]` infers `[Animal]`, `{ "d": Dog(...), "c": Cat(...) }` infers `Map<str, Animal>`, and multi-branch returns infer the common superclass `Animal`.
-- **Lambdas & Kotlin-Style Collection Chaining:**
-  - `(x: int) => x * 2`, `x => x + 1`, `{ it * 2 }`, `{ acc, x => acc + x }`, and function type `(int) -> int`.
-  - Zero-allocation inline list chains: `.filter { it > 0 }.map { it * 2 }.reduce(0) { acc, x => acc + x }`, `.for_each { ... }`, `.any { ... }`, `.all { ... }`, `.count_where { ... }`.
+- **Lambdas, Default/Named Arguments, Trailing Blocks, and Expression Control Flow:**
+  - Arrow and block lambdas: `(x: int) => x * 2`, `x => x + 1`, `{ it * 2 }`, `{ acc, x => acc + x }`, and function types `(int) -> int` or optional `((UiNode) -> nil)?`.
+  - Default parameter values and named arguments across functions, constructors, methods, and receiver methods: `func text(v: str, size: int = 16, bold: bool = false)` called as `text("Hello", bold = true)`.
+  - Multi-statement trailing block lambdas: `column(gap = 12) { it.text("Header", bold = true); it.button("Save", onClick = "save") }` and bare trailing blocks `center { ... }`, with nested `it` scope shadowing and identical syntax in both `up` and `upx`.
+  - Value-producing `if` and `match` expressions: `label = if active { "On" } else { "Off" }` and `title = match tab { 0 => "All" 1 => "Active" _ => "Done" }`.
+  - Polymorphic discard placeholder `_`: `_ = expr1` and `_ = expr2` may discard expressions of different types in the same scope without creating a variable binding.
+  - Zero-allocation inline list chains: `.filter { it > 0 }.map { it * 2 }.reduce(0) { acc, x => acc + x }`, `.forEach { ... }`, `.any { ... }`, `.all { ... }`, `.countWhere { ... }`.
 
 ## 7. Pattern Matching (`match`)
 

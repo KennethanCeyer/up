@@ -1,0 +1,256 @@
+# Comprehensive in-process compiler pipeline coverage suite for `up`
+# Exercises token, lexer, ast, parser, loader, types, borrow, optimizer, ir_prune, codegen, diag, linter, pkgmgr, compiler.
+
+import file
+import os
+import process
+import TokKind, Tok, tokKeywordKind, tokKindName from src.token
+import lexFile, lexSource from src.lexer
+import NodeKind, Node, astIsExpr, astIsStmt, astIsDecl from src.ast
+import Parser from src.parser
+import loaderParseWithImports, loaderCanonPath, loaderDirOf, loaderIsStdlib, loaderDotToSlash, loaderHashTransitiveDeps from src.loader
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import irPruneRuntime, irTbaaMetadata, irExtractRefs, irExtractUpRefs, irBuildSplitRuntime, irFindRuntimeDir from src.ir_prune
+import Codegen from src.codegen
+import Diag, diagWithNote, diagLineCol, diagInferEndByte, diagCountCodePoints, diagLineSlice, diagLineStartByte, diagIsWideUtf8, diagCaretLead, diagRepeatCh, diagRender, diagLspJsonEscape, diagFormatLspItem, diagEditDist, diagSuggest, diagDedup from src.diag
+import Linter, lintIsCamelCase, lintIsPascalCase, lintRunCli from src.linter
+import pkgShellQuote, pkgStripTrailingSlash, pkgCacheRoot, pkgIsRemoteSpec, pkgSplitSpec, pkgGitCloneUrl, pkgCacheRelPath, pkgResolveCacheDir, pkgInferNameFromSpec, pkgParentDir, pkgManifestPath, pkgLockPath, pkgParseManifestDeps, pkgInit, pkgAdd, pkgRemove, pkgList, pkgRunCli from src.pkgmgr
+import compPatchTargetPlatform, compIsAndroidTarget, compFindAndroidNdkClang, compResolveDriver, compCacheDir, compPrintDiags from src.compiler
+
+func compilePathInProcess(path: str, withCov: bool, doSplit: bool) -> int {
+    if !file.exists(path) { return 0 }
+    src = file.readAll(path)
+    p = loaderParseWithImports(path, src)
+    if len(p.errs) > 0 { return -1 }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.errs) > 0 { return -2 }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 { return -3 }
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    covF = ""
+    covMax = 0
+    if withCov {
+        covF = path
+        covMax = 200
+    }
+    cg = Codegen(p, tc, opt, covF, covMax)
+    if doSplit {
+        units = cg.generateSplitUnits()
+        return len(units)
+    }
+    ir = cg.generate()
+    return len(ir)
+}
+
+func checkErrSnippet(src: str, fname: str) -> str {
+    toks = lexFile(src, fname)
+    p = Parser(toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    diags = list<Diag>()
+    for i in range(len(p.diags)) { diags.push(p.diags[i]) }
+    if len(p.errs) == 0 {
+        tc = TypeChecker(p)
+        tc.checkProgram()
+        for i in range(len(tc.diags)) { diags.push(tc.diags[i]) }
+        if len(tc.errs) == 0 {
+            bc = BorrowChecker(p, tc)
+            bc.checkProgram()
+            for i in range(len(bc.diags)) { diags.push(bc.diags[i]) }
+        }
+    }
+    ded = diagDedup(diags)
+    sb = StrBuf()
+    for i in range(len(ded)) {
+        sb.append(diagRender(ded[i], p.sources))
+        _ = diagFormatLspItem(ded[i], src)
+    }
+    return sb.str()
+}
+
+test "in-process full compiler pipeline covers all language test suites and examples" {
+    files = [
+        "tests/builtins_test.up",
+        "tests/c_interop_test.up",
+        "tests/circular_import_test.up",
+        "tests/core_features_test.up",
+        "tests/counter_lifecycle_test.up",
+        "tests/declarative_ui_dsl_test.up",
+        "tests/diagnostics_and_spec_test.up",
+        "tests/functional_closures_test.up",
+        "tests/long_running_retention_test.up",
+        "tests/map_set_tuple_record_test.up",
+        "tests/memory_adversarial_test.up",
+        "tests/memory_gate_test.up",
+        "tests/memory_retention_test.up",
+        "tests/memory_stress_test.up",
+        "tests/mock_test.up",
+        "tests/net_async_doc_test.up",
+        "tests/null_safe_ternary_const_test.up",
+        "tests/pty_test.up",
+        "tests/stdlib_ffi_test.up",
+        "tests/tcp_udp_crypto_test.up",
+        "tests/term_test.up",
+        "tests/toolchains_test.up",
+        "tests/type_casting_test.up",
+        "examples/functional_programming.up",
+        "examples/android/flutter_counter.up",
+        "examples/android/android_widgets.up",
+        "examples/android/todo_app.up",
+        "examples/android/complex_dashboard.up",
+    ]
+    prevUpPath = os.env("UP_PATH")
+    os.setEnv("UP_PATH", "examples/android:src")
+    for i in range(len(files)) {
+        fp = files[i]
+        withCov = i == 0 || i == 5
+        sz = compilePathInProcess(fp, withCov, false)
+        assertTrue(sz > 100)
+    }
+    # Also exercise split-unit codegen on the multi-module self-hosted compiler entry!
+    uCnt = compilePathInProcess("src/main.up", false, true)
+    assertTrue(uCnt >= 4)
+    os.setEnv("UP_PATH", prevUpPath)
+}
+
+test "in-process diagnostics, lexer, parser, types, and borrow error coverage matrix" {
+    # Direct diag utility coverage (UTF-8 wide chars, tabs, notes, LSP escape, edit distance, suggestions)
+    sampleSrc = "line1\n\t한글 ident\nline3"
+    lc = diagLineCol(sampleSrc, 8)
+    assertEq(len(lc), 3)
+    assertTrue(diagInferEndByte(sampleSrc, 0) > 0)
+    assertTrue(diagCountCodePoints(sampleSrc, 0, len(sampleSrc)) > 0)
+    assertEq(diagLineSlice(sampleSrc, 1), "line1")
+    assertEq(diagLineSlice(sampleSrc, 0), "")
+    assertEq(diagLineStartByte(sampleSrc, 1), 0)
+    assertTrue(diagLineStartByte(sampleSrc, 2) > 0)
+    assertTrue(diagIsWideUtf8("한글", 0))
+    assertFalse(diagIsWideUtf8("ab", 0))
+    assertTrue(len(diagCaretLead("\tabc", 3)) >= 3)
+    assertEq(diagRepeatCh("~", 4), "~~~~")
+    assertTrue(diagLspJsonEscape("a\"b\\c\nd\te").contains("\\\""))
+    assertEq(diagEditDist("kitten", "sitting"), 3)
+    assertEq(diagSuggest("prnt", ["print", "parse", "other"]), "print")
+    d0 = Diag("E_DEMO", "demo error", "try fixing it", "demo.up", 2, 2, 7, 10)
+    d1 = diagWithNote(d0, "demo.up", 1, 1, "origin here")
+    srcs = Map<str, str>()
+    srcs["demo.up"] = sampleSrc
+    ren = diagRender(d1, srcs)
+    assertTrue(ren.contains("E_DEMO"))
+    assertTrue(ren.contains("origin here"))
+    lspJson = diagFormatLspItem(d1, sampleSrc)
+    assertTrue(lspJson.contains("E_DEMO"))
+
+    # Lexer + Parser + TypeChecker + BorrowChecker error snippets
+    snippets = [
+        "func main() { s = f\"legacy {1}\" }",
+        "func main() { s = `unterminated {1` }",
+        "func main() { x = @@@ }",
+        "func main() { x = 1 + }",
+        "func main() { count = 1; y = cont + 1 }",
+        "func main() { x = _ }",
+        "func main() { const c = 1; c = 2 }",
+        "func main() { xs = freeze([1, 2]); xs.push(3) }",
+        "func main() { a: Array[int|2] = [1, 2]; a.push(3) }",
+        "func main() { x = 1 + 2.5 }",
+        "func main() { x = \"a\" + 1 }",
+        "class A { x: int }\nclass B { y: int }\nfunc main() { a = A(1); b = a as B }",
+        "class C1 : C2 { x: int }\nclass C2 : C1 { y: int }\nfunc main() {}",
+        "func f(a: int, b: int = 1) -> int { return a + b }\nfunc main() { _ = f(1, c = 2); _ = f(a = 1, a = 2); _ = f(b = 1, 2); _ = f() }",
+        "func work() -> int { return 1 }\nfunc main() { f = up work() }",
+        "func main() { xs = [1, 2, 3]; sp = xs.readN(0, 2); xs.push(4); print(len(sp)) }",
+        "class N { v: int }\nfunc main() { n = N(1); print(n.nope); n.badMeth() }",
+        "func main() { nopeFn(1) }",
+        "func main() { x = 1; x(2) }",
+        "func main() { s = `val={1|upper|lower|trim|replace(\"a\",\"b\")}` ; f = `{3.14:.2f} {15:x} {7:b} {9:o} {4:04d}` ; print(s, f) }",
+    ]
+    totalOut = 0
+    for si in range(len(snippets)) {
+        out = checkErrSnippet(snippets[si], "err_" + str(si) + ".up")
+        totalOut += len(out)
+    }
+    assertTrue(totalOut > 200)
+}
+
+test "in-process linter, pkgmgr, loader, ir_prune, and compiler target helpers" {
+    # Linter clean & violation checks
+    assertTrue(lintIsCamelCase("goodName"))
+    assertFalse(lintIsCamelCase("bad_name"))
+    assertTrue(lintIsPascalCase("GoodClass"))
+    assertFalse(lintIsPascalCase("badClass"))
+    badSrc = "class bad_cls {\n    bad_field: int\n    func bad_meth(bad_arg: int) {\n        bad_var = bad_arg\n    }\n}\nfunc bad_fn() {}\n"
+    lp = Parser(lexFile(badSrc, "bad_style.up"))
+    lp.parseProgram()
+    l = Linter(lp, "bad_style.up")
+    l.run()
+    assertTrue(len(l.diags) >= 4)
+
+    # Loader helpers
+    assertTrue(loaderIsStdlib("os"))
+    assertFalse(loaderIsStdlib("my_custom_mod"))
+    assertEq(loaderDotToSlash("a.b.c"), "a/b/c")
+    assertEq(loaderDirOf("/tmp/foo/bar.up"), "/tmp/foo")
+    assertTrue(len(loaderCanonPath("./src/main.up")) > 0)
+
+    # Compiler Android/Windows/macOS target helpers
+    assertTrue(compIsAndroidTarget("aarch64-linux-android"))
+    assertTrue(compIsAndroidTarget("x86_64-linux-android24"))
+    assertFalse(compIsAndroidTarget("x86_64-unknown-linux-gnu"))
+    basePlatIr = "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1\ncall ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)"
+    assertTrue(compPatchTargetPlatform(basePlatIr, "aarch64-linux-android").contains("android\\00"))
+    assertTrue(compPatchTargetPlatform(basePlatIr, "x86_64-windows-gnu").contains("windows\\00"))
+    assertTrue(compPatchTargetPlatform(basePlatIr, "aarch64-apple-darwin").contains("macos\\00"))
+    assertEq(compPatchTargetPlatform(basePlatIr, ""), basePlatIr)
+    _ = compFindAndroidNdkClang("aarch64-linux-android")
+    _ = compFindAndroidNdkClang("x86_64-linux-android24")
+    _ = compResolveDriver("aarch64-linux-android")
+    _ = compResolveDriver("")
+    assertTrue(len(compCacheDir()) > 0)
+
+    # IR pruner helpers
+    assertTrue(len(irFindRuntimeDir()) > 0)
+    assertTrue(len(irTbaaMetadata()) > 50)
+    refs = irExtractRefs("call void @up_print_int(i64 1)\ncall void @u_foo()")
+    assertTrue(len(refs) >= 2)
+    urefs = irExtractUpRefs("call void @up_print_int(i64 1)")
+    assertTrue(len(urefs) >= 1)
+    pruned = irPruneRuntime("call void @up_print_int(i64 1)\n", false)
+    assertTrue(pruned.contains("@up_print_int"))
+    srd = irBuildSplitRuntime("call void @up_print_int(i64 1)\n", false)
+    assertTrue(len(srd.rtUnitIr) > 0)
+
+    # PkgMgr full lifecycle in temp dir
+    tmpPkg = "/tmp/up_cov_pkg_test"
+    rcRm1 = process.exec("rm -rf '" + tmpPkg + "'")
+    assertEq(rcRm1, 0)
+    file.mkdirAll(tmpPkg)
+    assertEq(pkgShellQuote("a'b"), "'a'\\''b'")
+    assertEq(pkgStripTrailingSlash("/a/b/"), "/a/b")
+    assertTrue(len(pkgCacheRoot()) > 0)
+    assertTrue(pkgIsRemoteSpec("github.com/org/repo@v1"))
+    assertFalse(pkgIsRemoteSpec("../local"))
+    sp = pkgSplitSpec("github.com/org/repo@v1.0")
+    assertEq(sp[0], "github.com/org/repo")
+    assertEq(sp[1], "v1.0")
+    assertTrue(pkgGitCloneUrl("github.com/org/repo").startsWith("https://"))
+    assertTrue(len(pkgCacheRelPath("github.com/org/repo@v1")) > 0)
+    assertTrue(len(pkgResolveCacheDir("github.com/org/repo@v1")) > 0)
+    assertEq(pkgInferNameFromSpec("github.com/org/my-pkg@v1"), "my-pkg")
+    assertEq(pkgParentDir("/a/b/c"), "/a/b")
+    assertTrue(pkgManifestPath(tmpPkg).endsWith("upkg.toml"))
+    assertTrue(pkgLockPath(tmpPkg).endsWith("up.lock"))
+    assertEq(pkgInit(tmpPkg, "covapp"), 0)
+    assertEq(pkgAdd(tmpPkg, "demo", "../demo", false), 0)
+    assertEq(pkgAdd(tmpPkg, "devdemo", "../devdemo", true), 0)
+    deps = pkgParseManifestDeps(pkgManifestPath(tmpPkg))
+    assertTrue(len(deps) >= 2)
+    assertEq(pkgList(tmpPkg), 0)
+    assertEq(pkgRemove(tmpPkg, "demo"), 0)
+    rcRm2 = process.exec("rm -rf '" + tmpPkg + "'")
+    assertEq(rcRm2, 0)
+}

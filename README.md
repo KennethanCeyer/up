@@ -37,7 +37,7 @@ A core goal of `up` is serving as a single isomorphic language across systems pr
 - **Dependency Reuse**: Share domain models, parsers, validators, and cryptography directly across server, browser, desktop, and CLI without rewrites or glue layers.
 - **Real Threading in Scripts**: Run `.up` scripts instantly with `up --script` (powered by the decoupled `upx` Bytecode VM and JIT) or compile natively with `upflow` M:N threads and `.lazy().parallel(n)` without a GIL or single-threaded ceiling.
 - **Identical Logic Everywhere**: Execute the exact same business rules and validation on both client and server, eliminating drift and duplicate maintenance.
-- **Cross-Device Screen Portability**: Port shared state and declarative UI layouts across web (`uptrans`), desktop (`upkit`), and upcoming mobile targets.
+- **Cross-Device Screen Portability**: Port shared state and declarative UI layouts across web (`uptrans`), desktop (`upkit`), Android (`examples/android`), and upcoming iOS targets.
 
 | Domain | Status | Platforms | Toolchain & Stack |
 | --- | --- | --- | --- |
@@ -47,7 +47,7 @@ A core goal of `up` is serving as a single isomorphic language across systems pr
 | Web & SSR | ✅ Supported | Browser, SSR / Node | [`uptrans`](https://uptrans.uplang.dev) ES2022 + `.upx` React 19 JSX + zero-dep native bundler |
 | WebAssembly (`wasm32`) | ✅ Supported | Browser WASM, WASI (Node, Wasmtime, Edge) | LLVM 18 `--target wasm32-wasi` & zero-import `--target wasm32` (`@wasm.export`, SIMD128) |
 | Desktop GUI Applications | ✅ Supported | macOS, Linux, Windows | [`upkit`](https://upkit.uplang.dev) cross-platform GUI toolkit, [`upterm`](https://upterm.uplang.dev) |
-| Mobile (Android) | ⬜ In Progress | Android (`aarch64`) | LLVM NDK cross-compile (`--target aarch64-linux-android`) & shared UI bridge |
+| Mobile (Android) | ✅ Supported | Android (`aarch64`, `x86_64`) | LLVM NDK cross-compile (`--target aarch64-linux-android`, `--shared`), JNI bridge, declarative `up_ui` |
 | Mobile (iOS) | ⬜ Planned | iOS (`aarch64`) | LLVM iOS backend (`--target aarch64-apple-ios`) & native UI bridge |
 
 ## Key Strengths
@@ -315,6 +315,7 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Annotations** | [Annotations and Reflect](./docs/concepts/annotations.md) | Declarative `@` annotations on classes, methods, fields, functions, and enums with compile-time `reflect` |
 | **C Interop** | [C Interoperability](./docs/concepts/c_interop.md) | `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, `CMem` |
 | **WebAssembly** | [WebAssembly (`wasm32`)](./docs/concepts/wasm.md) | `--target wasm32-wasi`, zero-import `--target wasm32`, `@wasm.export`, SIMD128, WASI benchmarks |
+| **Android** | [Android Target](./docs/concepts/android.md) | `--target aarch64-linux-android`, `--shared` JNI bridge, zero-leak native View apps, `examples/android` |
 | **Mocking** | [Mocking, Spies and Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module, `with` cleanup, matchers, verification diagnostics |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--target`, `check`, `emit-llvm` |
 | **Linter / Docs** | [Linter](./docs/commands/lint.md), [Doc Generator](./docs/commands/doc.md) | `up lint` static checks, `up doc` Markdown/JSON reference generation |

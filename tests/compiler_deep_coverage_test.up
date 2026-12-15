@@ -1,0 +1,1389 @@
+# Deep in-process compiler coverage suite for `up`:
+# Exercises wasm_lower, compiler drivers, wasmArena/leaf32 codegen, full stdlib codegen matrix,
+# pkgmgr offline registry/git flows, loader resolution order, linter CLI, borrow flow-lists, and types casts.
+
+import file
+import os
+import process
+import TokKind, tokKeywordKind, tokKindName from src.token
+import lexFile from src.lexer
+import Parser from src.parser
+import loaderParseWithImports, loaderLocate, loaderResolveUpkgDep, loaderHashTransitiveDeps from src.loader
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import irLoadRuntimeRaw, irFindRuntimeDir, irPruneRuntime from src.ir_prune
+import Codegen from src.codegen
+import Diag, diagRender, diagDedup from src.diag
+import lintDiscoverFiles, lintRunCli from src.linter
+import pkgInstall, pkgRegistryUrl, pkgFetchText, pkgResolveRegistrySpec, pkgSearch, pkgRunCli, pkgInit, pkgAdd, pkgFetchRemote from src.pkgmgr
+import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmIsOverriddenDef, wasmShouldDropDeclare, wasmRewriteSnprintfLine, wasmRewriteLine, wasmLowerIr from src.wasm_lower
+import compPrintDiags, compEmitIr, compEmitIrForTarget, compCheckFile, compBuildMonolithic, compBuildCached, compBuildShared, compBuildWasm, compFindAndroidNdkClang from src.compiler
+
+func compileSnippet(src: str, fname: str, target: str) -> str {
+    return compEmitIrForTarget(fname, src, target, "", 0)
+}
+
+test "deep cov: wasm_lower, wasmArena, wasmLeaf32, and compiler drivers" {
+    # Direct wasm_lower predicate and rewrite helpers
+    assertFalse(wasmIsTarget(""))
+    assertTrue(wasmIsTarget("wasi"))
+    assertTrue(wasmIsTarget("wasm32-wasi"))
+    assertTrue(wasmIsFreestanding("wasm32"))
+    assertTrue(wasmIsFreestanding("wasm32-freestanding"))
+    assertTrue(wasmIsFreestanding("wasm32-unknown-unknown"))
+    assertFalse(wasmIsFreestanding(""))
+    assertEq(wasmNormalizeTarget("wasm32"), "wasm32-freestanding")
+    assertEq(wasmNormalizeTarget("wasi"), "wasm32-wasi")
+    assertEq(wasmNormalizeTarget("x86_64-linux"), "x86_64-linux")
+
+    assertTrue(wasmIsOverriddenDef("@up_try_push"))
+    assertTrue(wasmIsOverriddenDef("@up_flow_spawn"))
+    assertTrue(wasmIsOverriddenDef("@up_side_new"))
+    assertTrue(wasmIsOverriddenDef("@up_time_now_ns"))
+    assertFalse(wasmIsOverriddenDef("@u_my_fn"))
+
+    assertTrue(wasmShouldDropDeclare("declare ptr @malloc(i64)", false))
+    assertTrue(wasmShouldDropDeclare("declare ptr @memcpy(ptr, ptr, i64)", false))
+    assertTrue(wasmShouldDropDeclare("declare i64 @strlen(ptr)", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @snprintf(ptr, i64, ptr, ...)", false))
+    assertTrue(wasmShouldDropDeclare("declare i64 @fread(ptr, i64, i64, ptr)", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @regexec(ptr, ptr, i64, ptr, i32)", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @pthread_mutex_lock(ptr)", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @open(ptr, i32)", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @epoll_create1(i32)", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @fork()", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @posix_openpt(i32)", false))
+    assertTrue(wasmShouldDropDeclare("declare i32 @tcgetattr(i32, ptr)", false))
+    assertTrue(wasmShouldDropDeclare("declare ptr @popen(ptr, ptr)", false))
+    assertTrue(wasmShouldDropDeclare("declare void @free(ptr)", true))
+    assertTrue(wasmShouldDropDeclare("declare i32 @printf(ptr, ...)", true))
+    assertTrue(wasmShouldDropDeclare("declare i32 @__wasi_clock_time_get(i32, i64, ptr)", true))
+    assertFalse(wasmShouldDropDeclare("define void @foo() {", false))
+
+    assertTrue(wasmRewriteSnprintfLine("  %r = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 %n, ptr %f)", 1).contains("trunc i64 %n to i32"))
+    assertTrue(wasmRewriteSnprintfLine("  %r = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 64, ptr %f)", 2).contains("i32 64"))
+    assertEq(wasmRewriteSnprintfLine("  %r = add i64 1, 2", 3), "  %r = add i64 1, 2")
+
+    rwLines = [
+        "@g = thread_local global i64 0",
+        "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1",
+        "  %a = lshr i32 %idx, 12",
+        "  %b = and i32 %idx, 4095",
+        "  %c = lshr i32 %nidx, 12",
+        "  %d = call ptr @calloc(i64 4096, i64 32)",
+        "  %e = getelementptr i8, ptr %ent, i64 19",
+        "  %f = call ptr @malloc(i64 16)",
+        "  %g = call ptr @realloc(ptr %f, i64 32)",
+        "  %h = call ptr @memcpy(ptr %f, ptr %g, i64 8)",
+        "  %i = call ptr @memmove(ptr %f, ptr %g, i64 8)",
+        "  %j = call ptr @memset(ptr %f, i32 0, i64 8)",
+        "  %k = call i64 @strlen(ptr %f)",
+        "  %l = call i32 @memcmp(ptr %f, ptr %g, i64 8)",
+        "  %m = call ptr @memchr(ptr %f, i32 0, i64 8)",
+        "  %n = call i64 @write(i32 1, ptr %f, i64 4)",
+        "  %o = call i64 @read(i32 0, ptr %f, i64 4)",
+        "  %p = call i64 @fread(ptr %f, i64 1, i64 4, ptr null)",
+        "  %q = call ptr @getcwd(ptr %f, i64 64)",
+        "  %r = call i32 @gethostname(ptr %f, i64 64)",
+        "  %s = call i32 @regexec(ptr null, ptr %f, i64 0, ptr null, i32 0)",
+        "  %t = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %f, i64 32, ptr null)",
+        "  %u = call i32 @pthread_mutex_lock(ptr null)",
+        "  %v = call i32 @sched_yield()",
+        "  %w = call i64 @sysconf(i32 84)",
+        "  %x = call ptr @dlopen(ptr null, i32 1)",
+        "  %y = call i32 @system(ptr null)",
+        "  %z = call i64 @up_time_now_ns()",
+    ]
+    for ri in range(len(rwLines)) {
+        _ = wasmRewriteLine(rwLines[ri], ri + 1)
+    }
+
+    # Pure recursive tree class (primitive + arena-class fields ONLY!) -> triggers computeWasmArenaClasses(),
+    # isWasmArenaCls, wasmTryEmitLeaf32, collectWasmLeaf32Args, revActive, useWasmI32Iv, and freestanding exports!
+    wasmTreeSrc = """
+class TreeNode {
+    left: TreeNode?
+    right: TreeNode?
+    val: int
+    weight: float
+    active: bool
+
+    func init(left: TreeNode?, right: TreeNode?, val: int) {
+        this.left = left
+        this.right = right
+        this.val = val
+        this.weight = 1.5
+        this.active = true
+    }
+}
+
+class Holder {
+    node: TreeNode?
+    func init(n: TreeNode?) {
+        this.node = n
+    }
+}
+
+class PartialArena {
+    left: PartialArena?
+    val: int
+    extra: int
+    func init(v: int) {
+        this.left = nil
+        this.val = v
+    }
+}
+
+func makePartial(v: int) -> PartialArena {
+    return PartialArena(v)
+}
+
+func makeTree(depth: int) -> TreeNode {
+    if depth <= 0 {
+        return TreeNode(nil, nil, 1)
+    }
+    return TreeNode(makeTree(depth - 1), makeTree(depth - 1), depth)
+}
+
+func checkTree(n: TreeNode?) -> int {
+    if n == nil { return 0 }
+    return n.val + checkTree(n.left) + checkTree(n.right)
+}
+
+func readArenaField(h: Holder, xs: list<TreeNode>) -> int {
+    t: TreeNode? = nil
+    t = h.node
+    u = xs[0]
+    if t != nil { return u.val + t.val }
+    return u.val
+}
+
+func evalA(i: int, j: int) -> float {
+    ij = i + j
+    ni = -i
+    return -1.0 / float(ij * (ij + 1) / 2 + i - ni + 1)
+}
+
+@wasm.export
+func wasmVecTest(xs: list<float>, ys: list<float>, n: int) -> float {
+    base = n - 1
+    acc = 0.0
+    for i in range(n) {
+        for j in range(n) {
+            acc = acc + evalA(i, j) * xs[j] + ys[base - j]
+        }
+    }
+    return acc
+}
+
+func main() {
+    t = makeTree(4)
+    p = makePartial(5)
+    xs = [1.0, 2.0, 3.0, 4.0]
+    ys = [4.0, 3.0, 2.0, 1.0]
+    print(checkTree(t), p.val, readArenaField(Holder(t), [t]), wasmVecTest(xs, ys, 4))
+}
+"""
+    irNativeTree = compileSnippet(wasmTreeSrc, "/tmp/up_cov_wasm_tree.up", "")
+    assertTrue(len(irNativeTree) > 500)
+    irWasi = compileSnippet(wasmTreeSrc, "/tmp/up_cov_wasm_tree.up", "wasm32-wasi")
+    assertTrue(len(irWasi) > 500)
+    assertTrue(irWasi.contains("wasm32-unknown-wasi"))
+
+    irFree = compileSnippet(wasmTreeSrc, "/tmp/up_cov_wasm_tree.up", "wasm32-freestanding")
+    assertTrue(len(irFree) > 500)
+    assertTrue(irFree.contains("wasm32-unknown-unknown"))
+    assertTrue(irFree.contains("wasm-export-name"))
+
+    # Second freestanding module WITHOUT explicit @wasm.export (triggers auto-export fallback for top-level funcs and main-only)
+    irFreeAuto = compileSnippet("func add2(a: int, b: int) -> int { return a + b }\nfunc main() { print(add2(1, 2)) }\n", "/tmp/up_cov_free_auto.up", "wasm32")
+    assertTrue(irFreeAuto.contains("wasm-export-name"))
+    irFreeMainOnly = compileSnippet("func main() { print(42) }\n", "/tmp/up_cov_free_main.up", "wasm32-freestanding")
+    assertTrue(len(irFreeMainOnly) > 200)
+
+    # WASI module exercising runtime overrides (try/catch, up/down, side, time, os, random, file)
+    wasmFullSrc = """
+import time
+import os
+import random
+import file
+
+func worker(x: int) -> int { return x + 1 }
+
+side func gen() -> int {
+    down 10
+    return 20
+}
+
+func main() {
+    try {
+        f = up worker(5)
+        r = down f
+        g = side gen()
+        v = g.next()
+        print(r, v, time.nowNs(), os.pid(), random.intRange(1, 10), file.isDir("/tmp"))
+    } catch e {
+        print(e)
+    }
+}
+"""
+    irWasiFull = compileSnippet(wasmFullSrc, "/tmp/up_cov_wasm_full.up", "wasm32-wasi")
+    assertTrue(irWasiFull.contains("@up_wasm_time_now_ns"))
+
+    # Compiler drivers in temp dir: compCheckFile (valid/missing/parse/type/borrow), compBuildCached (split + cache hit), compBuildMonolithic, compBuildShared
+    tmpDir = "/tmp/up_cov_driver_test"
+    _ = process.exec("rm -rf '" + tmpDir + "'")
+    file.mkdirAll(tmpDir)
+    file.writeAll(tmpDir + "/helper.up", "func helperAdd(a: int, b: int) -> int { return a + b }\n")
+    mainSrc = "import helperAdd from helper\nfunc main() { print(helperAdd(20, 22)) }\n"
+    file.writeAll(tmpDir + "/main.up", mainSrc)
+    file.writeAll(tmpDir + "/bad_parse.up", "func main() { x = 1 + }\n")
+    file.writeAll(tmpDir + "/bad_type.up", "func main() { x: int = \"oops\" }\n")
+    file.writeAll(tmpDir + "/bad_borrow.up", "func main() { xs = [1, 2]; sp = xs.readN(0, 1); xs.push(3); print(len(sp)) }\n")
+
+    assertEq(compCheckFile(tmpDir + "/main.up"), 0)
+    assertEq(compCheckFile(tmpDir + "/does_not_exist.up"), 1)
+    assertEq(compCheckFile(tmpDir + "/bad_parse.up"), 1)
+    assertEq(compCheckFile(tmpDir + "/bad_type.up"), 1)
+    assertEq(compCheckFile(tmpDir + "/bad_borrow.up"), 1)
+    assertEq(compEmitIr(tmpDir + "/bad_parse.up", file.readAll(tmpDir + "/bad_parse.up"), "", 0), "")
+    assertEq(compEmitIr(tmpDir + "/bad_type.up", file.readAll(tmpDir + "/bad_type.up"), "", 0), "")
+    assertEq(compEmitIr(tmpDir + "/bad_borrow.up", file.readAll(tmpDir + "/bad_borrow.up"), "", 0), "")
+    compPrintDiags(list<Diag>(), ["fallback error line"], Map<str, str>())
+
+    prevStats = os.env("UP_CACHE_STATS")
+    os.setEnv("UP_CACHE_STATS", "1")
+    outBin1 = tmpDir + "/out_split"
+    outBin2 = tmpDir + "/out_mono"
+    assertEq(compBuildCached(tmpDir + "/main.up", mainSrc, outBin1, "0", "", "", 0, true), 0)
+    # Warm cache hit path
+    assertEq(compBuildCached(tmpDir + "/main.up", mainSrc, outBin1, "0", "", "", 0, false), 0)
+    # Error branches in compBuildCached
+    assertEq(compBuildCached(tmpDir + "/bad_parse.up", file.readAll(tmpDir + "/bad_parse.up"), outBin1, "0", "", "", 0, false), 1)
+    assertEq(compBuildCached(tmpDir + "/bad_type.up", file.readAll(tmpDir + "/bad_type.up"), outBin1, "0", "", "", 0, false), 1)
+    assertEq(compBuildCached(tmpDir + "/bad_borrow.up", file.readAll(tmpDir + "/bad_borrow.up"), outBin1, "0", "", "", 0, false), 1)
+    # Monolithic noCache=true with -O3 + cache hit path
+    assertEq(compBuildMonolithic(tmpDir + "/main.up", mainSrc, outBin2, "3", "", "", 0, true), 0)
+    assertEq(compBuildMonolithic(tmpDir + "/main.up", mainSrc, outBin2, "3", "", "", 0, false), 0)
+    # Shared lib build & split build on Android target if NDK is installed
+    if compFindAndroidNdkClang("x86_64-linux-android24") != "" {
+        andSrc = """
+func upAndroidInit(w: int, h: int) -> int { return w + h }
+func upAndroidRender() -> str { return "{}" }
+func upAndroidDispatch(a: str, b: str) -> str { return a + b }
+func main() {}
+"""
+        file.writeAll(tmpDir + "/and_app.up", andSrc)
+        assertEq(compBuildShared(tmpDir + "/and_app.up", andSrc, tmpDir + "/liband_app.so", "0", "x86_64-linux-android24", true), 0)
+        assertEq(compBuildCached(tmpDir + "/main.up", mainSrc, tmpDir + "/out_and_cli", "2", "x86_64-linux-android24", "", 0, true), 0)
+    }
+    # WASM build path via compBuildCached & compBuildWasm (noCache=true & false)
+    _ = compBuildCached("/tmp/up_cov_free_auto.up", "func add2(a: int, b: int) -> int { return a + b }\nfunc main() { print(add2(1, 2)) }\n", tmpDir + "/out.wasm", "3", "wasm32-freestanding", "", 0, true)
+    _ = compBuildWasm("/tmp/up_cov_free_auto.up", "func add2(a: int, b: int) -> int { return a + b }\nfunc main() { print(add2(1, 2)) }\n", tmpDir + "/out2.wasm", "3", "wasm32-freestanding", false)
+    os.setEnv("UP_CACHE_STATS", prevStats)
+    _ = process.exec("rm -rf '" + tmpDir + "'")
+}
+
+test "deep cov: full stdlib, handle methods, while-versioning, casts, c-interop, and simpleInit fast paths" {
+    kitchenSink = """
+import os
+import time
+import process
+import crypto
+import c
+import http
+import json
+import strings
+import io
+import net
+import tcp
+import udp
+import asyncio
+import cancel
+import atomic
+import lock
+import pipe
+import log
+import signal
+import reflect
+import mock
+import term
+import regex
+import file
+import math
+import random
+import dynlib
+
+@c.struct
+class CRec {
+    a: int8
+    b: int16
+    c: int32
+    d: uint8
+    e: uint16
+    f: uint32
+    g: float32
+    h: float64
+    flag: bool
+}
+
+@c.extern("libc.so.6", "strlen")
+func cExtStrlen(s: str) -> int
+
+@c.extern("libm.so.6", "sin")
+func cExtSin(x: float64) -> float64
+
+@c.extern("libc.so.6", "getenv")
+func cExtGetenv(name: str) -> str
+
+@c.extern("libc.so.6", "isalpha")
+func cExtIsAlpha(ch: int32) -> bool
+
+@c.extern("libc.so.6", "malloc")
+func cExtMalloc(sz: int) -> Ptr
+
+@c.callback
+func cCbFull(a: int8, b: int16, c: int32, d: uint8, e: float32, f: float64, g: bool, s: str, p: Ptr) -> int {
+    return int(a) + int(b) + int(c) + int(d) + int(e) + int(f) + len(s)
+}
+
+class FastObj {
+    n: int
+    f: float
+    b: bool
+    s: str
+    opt: FastObj?
+
+    func init(n: int, f: float, b: bool, s: str, opt: FastObj?) {
+        this.n = n
+        this.f = f
+        this.b = b
+        this.s = s
+        this.opt = opt
+    }
+}
+
+class FastLit {
+    n: int
+    f: float
+    f2: float
+    b1: bool
+    b2: bool
+    s: str
+    o: FastObj?
+
+    func init() {
+        this.n = 7
+        this.f = 3.5
+        this.f2 = 2.0
+        this.b1 = true
+        this.b2 = false
+        this.s = "hi"
+        this.o = nil
+    }
+}
+
+side func counterSide() -> int {
+    down 1
+    return 2
+}
+
+func whileLoopVersioned(xs: list<int>, ys: list<float>) -> float {
+    s = 0.0
+    n = len(xs)
+    for outer in range(2) {
+        j = 0
+        while j < n {
+            nxt = j + 1
+            xs[j] = xs[j] + 1
+            j = nxt
+        }
+    }
+    base = n - 1
+    for i in range(n) {
+        s = s + float(xs[i]) + ys[base - i]
+    }
+    return s
+}
+
+func flowWork(x: int) -> int { return x + 1 }
+
+func exerciseStdlibAndHandles() {
+    # os / time / process / crypto / strings / io
+    _ = os.rssBytes()
+    t0 = time.nowMs()
+    _ = time.sinceMs(t0)
+    time.sleepMs(1)
+    time.sleepUs(1)
+    _ = process.exec("true")
+    _ = process.capture("echo ok")
+    _ = crypto.chacha20Xor("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "00112233445566778899aabb", 1, "hello")
+    _ = strings.padRight("a", 4, ".")
+    _ = strings.join(["a", "b"], ",")
+    _ = io.readLine()
+    _ = io.readByte()
+    io.flush()
+
+    # c / Ptr / CMem
+    m = c.alloc(64)
+    p = m.ptr()
+    p.writeU16(0, 12)
+    p.writeU32(4, 34)
+    p.writeU64(8, 56)
+    p.fill(0, 16)
+    hnd = c.handleOf(FastLit())
+    c.free(m)
+    cr = CRec()
+    _ = cr.a
+    _ = cr.b
+    _ = cr.c
+    _ = cr.d
+    _ = cr.e
+    _ = cr.f
+    _ = cr.g
+    _ = cr.h
+    _ = cr.flag
+    _ = cExtStrlen("abc")
+
+    # http / HttpServer / HttpRequest / HttpResponse
+    srv = http.bind("127.0.0.1", 0)
+    _ = srv.port()
+    req = srv.accept()
+    _ = req.method()
+    _ = req.path()
+    _ = req.body()
+    _ = req.status(200)
+    _ = req.header("X-Test", "1")
+    _ = req.send("ok")
+    fh = file.open("/tmp/nonexist", "r")
+    _ = req.sendFile(fh)
+    srv.close()
+    res1 = http.get("127.0.0.1", 80, "/")
+    res2 = http.post("127.0.0.1", 80, "/", "body")
+    _ = res1.status()
+    _ = res2.body()
+
+    # File handle methods
+    _ = fh.read(16)
+    _ = fh.write("hi")
+    _ = fh.seek(0)
+    _ = fh.seekCur(1)
+    _ = fh.seekEnd(0)
+    _ = fh.tell()
+    _ = fh.flush()
+    _ = fh.size()
+    _ = fh.fd()
+    fh2 = file.open("/tmp/nonexist2", "w")
+    _ = fh.copyTo(fh2)
+    fh.close()
+    fh2.close()
+
+    # net / tcp / udp / asyncio / cancel / atomic / lock / pipe / log / signal / reflect
+    lfd = net.listenReuse("127.0.0.1", 0, 16)
+    _ = net.port(lfd)
+    cfd = net.accept(lfd)
+    _ = net.setKeepalive(cfd, true)
+    _ = net.setTimeout(cfd, 100, 100)
+    _ = net.readFd(cfd, 64)
+    _ = net.lastStatus(cfd)
+    _ = net.writeSliceFd(cfd, "abcd", 0, 2)
+    _ = net.sendfileFd(cfd, 0, 0, 10)
+    _ = net.wsUnmask("abcd", 0, 2, 123)
+    _ = net.writeWsFrameFd(cfd, 1, "hi", 2)
+    _ = net.echoOnceFd(cfd, 64)
+    _ = net.wsEchoFd(cfd, 64)
+    _ = net.fileSizeFd(0)
+    ufd = net.udpNew()
+    _ = net.peerHost(cfd)
+    _ = net.localIpv4()
+    _ = net.closeFd(lfd)
+    _ = net.closeFd(ufd)
+
+    tl = tcp.listen("127.0.0.1", 0, 16)
+    _ = tl.isValid()
+    _ = tl.fd()
+    ts = tcp.connect("127.0.0.1", 80)
+    _ = ts.isValid()
+    _ = ts.write("hi")
+    _ = ts.peerPort()
+
+    lp = asyncio.loopNew(16)
+    _ = asyncio.loopWait(lp, 10)
+    wk = asyncio.wakeNew()
+    asyncio.wakeDrain(wk)
+    fq = asyncio.fdqNew(16)
+    _ = asyncio.fdqPush(fq, 1)
+    _ = asyncio.copyZeroCopy(0, 1, 64)
+
+    ct = cancel.new()
+    ct2 = cancel.withTimeout(100)
+    cancel.triggerReason(ct, "stop")
+    _ = cancel.isCancelled(ct2)
+
+    at = atomic.new(10)
+    _ = atomic.sub(at, 1)
+    atomic.free(at)
+    lk = lock.new()
+    lock.lock(lk)
+    lock.unlock(lk)
+    lock.free(lk)
+
+    pp = pipe.new(4)
+    pipe.close(pp)
+    _ = pipe.isClosed(pp)
+
+    log.setLevel(1)
+    log.debug("d")
+    log.info("i")
+    log.warn("w")
+    log.error("e")
+
+    _ = signal.sigInt()
+    _ = signal.sigTerm()
+    _ = signal.sigUsr1()
+    _ = signal.sigUsr2()
+    signal.watch(signal.sigInt())
+    _ = signal.received(signal.sigInt())
+
+    _ = reflect.annotationCount()
+
+    # mock module & fluent Mock handle
+    mk = mock.create("svc")
+    _ = mk.name()
+    _ = mk.returns("ok")
+    _ = mk.hasStub()
+    _ = mock.hasStub("svc")
+    _ = mock.call("svc", "arg1")
+    _ = mock.firstArg("svc")
+    _ = mock.lastArg("svc")
+    _ = mock.argAt("svc", 0)
+    _ = mk.calledWith("arg1")
+    _ = mk.calledWithPrefix("arg")
+    _ = mk.calledWithContains("rg")
+    mock.verifyCalledWith("svc", "arg1")
+    mock.verifyNotCalledWith("svc", "nope")
+    mock.verifyCalledWithContains("svc", "rg")
+    mock.verifyLastArg("svc", "arg1")
+    mock.verifyNthArg("svc", 0, "arg1")
+    mk.verifyCalledOnce()
+    mock.clearCalls("svc")
+    mock.clearStubs("svc")
+
+    # term & pty
+    term.hideCursor()
+    term.showCursor()
+    term.rawMode(true)
+    _ = term.readKey()
+    _ = term.confirm("ok?", true)
+    pid = term.ptySpawn("echo hi", 80, 24)
+    _ = term.ptyRead(pid, 64)
+
+    # DynLib methods
+    dl = dynlib.open("libc.so.6")
+    sym = dl.sym("strlen")
+    _ = dl.call0(sym)
+    _ = dl.call2(sym, 1, 2)
+    _ = dl.call3(sym, 1, 2, 3)
+    _ = dl.call4(sym, 1, 2, 3, 4)
+    _ = dl.callStr1(sym, "a")
+    _ = dl.callStr2(sym, "a", "b")
+    _ = dl.callI64Str1(sym, 1, "a")
+    _ = dl.callI642Str1(sym, 1, 2, "a")
+    _ = dl.call0Str(sym)
+    _ = dl.call1Str(sym, 1)
+    _ = dl.callStr1Str(sym, "a")
+    _ = dl.callStr2Str(sym, "a", "b")
+    _ = dl.callI64Str1Str(sym, 1, "a")
+    _ = dl.callF64(sym, 1.0)
+
+    # Json & Regex
+    jo = json.object()
+    jo.setInt("k", 1)
+    jo.set("s", json.parse("1"))
+    _ = jo.isNull()
+    ja = json.array()
+    ja.pushStr("a")
+    ja.push(jo)
+    rx = regex.compile("[0-9]+")
+    _ = rx.find("abc123")
+    _ = rx.findIndex("abc123")
+    _ = rx.count("1 2 3")
+    _ = rx.replaceAll("1 2", "x")
+
+    # Bytes, StrSpan, Optional, Set, list.swapRemove, Error, side, to<T>, dbg, upquery, casts
+    bs = "abc".toBytes()
+    _ = bs.len()
+    _ = bs.ptr()
+    sp = "hello".readN(0, 3)
+    _ = sp.len()
+    _ = sp as str
+    oi: int? = 5
+    _ = oi.isNil()
+    _ = oi.isSome()
+    _ = oi.expect("has int")
+    osOpt: str? = "ok"
+    _ = osOpt.expect("has str")
+    ooOpt: FastLit? = FastLit()
+    _ = ooOpt.expect("has obj")
+    _ = expect(oi, "top")
+    _ = expect(osOpt, "top2")
+    _ = expect(ooOpt, "top3")
+    st = Set<int>()
+    st.add(1)
+    st.clear()
+    xs = [1, 2, 3, 4]
+    _ = xs.swapRemove(1)
+    _ = whileLoopVersioned(xs, [1.0, 2.0, 3.0])
+    s1 = side counterSide()
+    _ = s1.next()
+    _ = s1.done()
+    try {
+        throw Error("boom", 42)
+    } catch err {
+        _ = err.message()
+        _ = err.code()
+    }
+    _ = "42".to<int>()
+    _ = (123).to<str>()
+    _ = dbg(1 + 2)
+    _ = dbg("s")
+    _ = dbg(1.5)
+    _ = dbg(true)
+
+    # Casts across integer widths, floats, strings, optionals
+    iv = 65
+    _ = iv as int8
+    _ = iv as int16
+    _ = iv as int32
+    _ = iv as uint4
+    _ = iv as uint8
+    _ = iv as uint16
+    _ = iv as uint32
+    _ = iv as float32
+    _ = (3.14) as str
+    _ = (3.14) as int
+
+    # upquery take/skip/where/select
+    q = from x in xs where x > 1 orderby x desc skip 0 take 2 select x * 2
+    _ = len(q)
+
+    # SimpleInit fast constructor call with literals & params & nil
+    fo = FastObj(1, 2.5, true, "ok", nil)
+    fl = FastLit()
+    _ = take(fl.s)
+    _ = take(fo.opt)
+
+    # More builtins: isFrozen(Map/Set), panic/fail/todo/unreachable, sleep, stacktrace, write, input, eprint
+    mpF = Map<str, int>()
+    mpF["a"] = 1
+    _ = isFrozen(mpF)
+    _ = isFrozen(st)
+    _ = isFrozen(123)
+    sleep(1)
+    _ = stacktrace()
+    write("a", 1, 2.5, true, p)
+    _ = input()
+    _ = input("prompt: ")
+    eprint("err", 1, 2.5, true)
+    if false {
+        panic("p")
+    }
+    if false {
+        fail("f")
+    }
+    if false {
+        todo()
+    }
+    if false {
+        unreachable()
+    }
+
+    # Optional checked unwrap (`as`) & `is` checks & optional methods
+    _ = oi as int
+    _ = osOpt as str
+    _ = oi is nil
+    _ = (1) is nil
+    _ = nil is nil
+    _ = nil is int
+    _ = oi is int
+    _ = osOpt is str
+    _ = (1) is str
+    _ = jo is nil
+    _ = jo is int
+    _ = jo is float
+    _ = jo is str
+    _ = jo is bool
+    optList: list<int>? = [1, 2]
+    _ = optList?.isEmpty()
+    _ = optList?.contains(1)
+
+    # list.forEach, upflow .down(), non-orderby upquery skip+take, StrSpan format spec, term.clear
+    xs.forEach((v: int) => { print(v) })
+    uf = up flowWork(10)
+    _ = down uf
+    q2 = from x in xs where x > 0 skip 1 take 2 select x
+    _ = len(q2)
+    _ = `{sp:s}`
+    term.clear()
+    _ = cExtSin(1.0)
+    _ = cExtGetenv("PATH")
+    _ = cExtIsAlpha(65)
+    _ = cExtMalloc(8)
+    _ = time.sinceNs(time.nowNs())
+    _ = file.readFile("/tmp/nonexist")
+    print(fo.n, fl.n, hnd)
+}
+
+func main() {
+    exerciseStdlibAndHandles()
+}
+"""
+    ir = compileSnippet(kitchenSink, "/tmp/up_cov_kitchen_sink.up", "")
+    assertTrue(len(ir) > 20000)
+}
+
+test "deep cov: offline pkgmgr registry/git, loader resolution order, linter CLI, and irLoadRuntimeRaw" {
+    # irLoadRuntimeRaw both modes
+    rt0 = irLoadRuntimeRaw(false)
+    rt1 = irLoadRuntimeRaw(true)
+    assertTrue(len(rt1) > len(rt0))
+
+    # Build temporary workspace with local package, local git remote, and file:// registry
+    base = "/tmp/up_cov_ws"
+    _ = process.exec("rm -rf '" + base + "'")
+    file.mkdirAll(base + "/app/sub")
+    file.mkdirAll(base + "/localpkg/src/submod")
+    file.mkdirAll(base + "/reg/p")
+    file.mkdirAll(base + "/uppath_root/src")
+    file.mkdirAll(base + "/uppath_root/upmod")
+
+    file.writeAll(base + "/localpkg/src/mod.up", "func lpRoot() -> int { return 1 }\n")
+    file.writeAll(base + "/localpkg/src/submod/mod.up", "func lpSub() -> int { return 2 }\n")
+    file.writeAll(base + "/app/sub/mod.up", "func appSub() -> int { return 3 }\n")
+    file.writeAll(base + "/app/parent_mod.up", "func appPar() -> int { return 4 }\n")
+    file.writeAll(base + "/uppath_root/upmod/mod.up", "func upPathFn() -> int { return 5 }\n")
+    file.writeAll(base + "/uppath_root/src/upsrc.up", "func upSrcFn() -> int { return 6 }\n")
+    file.writeAll(base + "/app/clean.up", "func goodFn() -> int {\n    x = 1\n    return x\n}\n")
+    file.writeAll(base + "/app/bad_parse.up", "func broken( {\n")
+
+    # upkg.toml in base/app + real local git repo remote for offline pkgFetchRemote/pkgInstall
+    file.mkdirAll(base + "/gitremote/src")
+    file.writeAll(base + "/gitremote/src/mod.up", "func gitFn() -> int { return 9 }\n")
+    _ = process.exec("git -C '" + base + "/gitremote' init -q && git -C '" + base + "/gitremote' config user.email test@up.dev && git -C '" + base + "/gitremote' config user.name UpTest && git -C '" + base + "/gitremote' add . && git -C '" + base + "/gitremote' commit -q -m init")
+    prevPkgDir = os.env("UP_PKG_DIR")
+    os.setEnv("UP_PKG_DIR", base + "/pkgcache")
+    gitSpec = "file://" + base + "/gitremote"
+    assertTrue(pkgFetchRemote(gitSpec, false) != "")
+    assertTrue(pkgFetchRemote(gitSpec, true) != "")
+    assertTrue(pkgFetchRemote(gitSpec + "@HEAD", false) != "")
+
+    assertEq(pkgInit(base + "/app", "covproj"), 0)
+    assertEq(pkgInit(base + "/app", "covproj"), 0)
+    assertEq(pkgAdd(base + "/app", "localpkg", "../localpkg", false), 0)
+    assertEq(pkgAdd(base + "/app", "gitpkg", gitSpec, false), 0)
+    assertEq(pkgInstall(base + "/app", false), 0)
+    assertEq(pkgInstall(base + "/app", true), 0)
+    assertEq(pkgInstall(base + "/nonexistent_dir", false), 1)
+    os.setEnv("UP_PKG_DIR", prevPkgDir)
+
+    # file:// registry offline test for pkgSearch, pkgResolveRegistrySpec, pkgFetchText
+    idxJson = "{\"packages\":[{\"name\":\"ui\",\"version\":\"1.0.0\",\"category\":\"gui\",\"description\":\"Declarative UI\",\"owner\":\"up\"}]}"
+    pkgJson = "{\"name\":\"ui\",\"repo\":\"github.com/up/ui\",\"spec\":\"github.com/up/ui@v1\"}"
+    file.writeAll(base + "/reg/index.json", idxJson)
+    file.writeAll(base + "/reg/p/ui.json", pkgJson)
+    prevReg = os.env("UPKG_REGISTRY_URL")
+    os.setEnv("UPKG_REGISTRY_URL", "file://" + base + "/reg")
+    assertTrue(pkgRegistryUrl().startsWith("file://"))
+    assertTrue(len(pkgFetchText("file://" + base + "/reg/index.json")) > 10)
+    assertEq(pkgFetchText("file://" + base + "/reg/missing.json"), "")
+    res1 = pkgResolveRegistrySpec("ui")
+    assertEq(len(res1), 2)
+    res2 = pkgResolveRegistrySpec("ui@v2")
+    assertEq(len(res2), 2)
+    assertEq(len(pkgResolveRegistrySpec("missingpkg")), 0)
+    assertEq(pkgSearch("ui"), 0)
+    assertEq(pkgSearch("zzzz_no_match"), 0)
+    assertEq(pkgSearch(""), 0)
+
+    # pkgRunCli subcommands (using safe non-mutating or error branches)
+    assertEq(pkgRunCli(["up", "pkg"], 2), 0)
+    assertEq(pkgRunCli(["up", "pkg", "search", "ui"], 2), 0)
+    assertEq(pkgRunCli(["up", "pkg", "add"], 2), 1)
+    assertEq(pkgRunCli(["up", "pkg", "add", "--dev"], 2), 1)
+    assertEq(pkgRunCli(["up", "pkg", "add", "missingpkg"], 2), 1)
+    assertEq(pkgRunCli(["up", "pkg", "remove"], 2), 1)
+    assertEq(pkgRunCli(["up", "pkg", "unknown_sub"], 2), 1)
+    os.setEnv("UPKG_REGISTRY_URL", prevReg)
+
+    # loaderLocate & loaderResolveUpkgDep & loaderHashTransitiveDeps
+    prevUp = os.env("UP_PATH")
+    os.setEnv("UP_PATH", base + "/uppath_root")
+    file.mkdirAll(base + "/localpkg2")
+    file.mkdirAll(base + "/localpkg3")
+    file.writeAll(base + "/localpkg2/mod.up", "func lp2() -> int { return 2 }\n")
+    file.writeAll(base + "/localpkg3/localpkg3.up", "func lp3() -> int { return 3 }\n")
+    assertEq(pkgAdd(base + "/app", "localpkg2", "../localpkg2", false), 0)
+    assertEq(pkgAdd(base + "/app", "localpkg3", "../localpkg3", false), 0)
+    assertTrue(loaderResolveUpkgDep("localpkg", base + "/app") != "")
+    assertTrue(loaderLocate("localpkg2", base + "/app", base + "/app").endsWith("localpkg2/mod.up"))
+    assertTrue(loaderLocate("localpkg3", base + "/app", base + "/app").endsWith("localpkg3/localpkg3.up"))
+    assertTrue(loaderLocate("sub", base + "/app", base + "/app").endsWith("sub/mod.up"))
+    assertTrue(loaderLocate("parent_mod", base + "/app/sub", base + "/app").endsWith("parent_mod.up"))
+    assertTrue(loaderLocate("localpkg", base + "/app", base + "/app").endsWith("localpkg/src/mod.up"))
+    assertTrue(loaderLocate("localpkg.submod", base + "/app", base + "/app").endsWith("submod/mod.up"))
+    assertTrue(loaderLocate("upmod", base + "/app", base + "/app").endsWith("upmod/mod.up"))
+    assertTrue(loaderLocate("upsrc", base + "/app", base + "/app").endsWith("upsrc.up"))
+    assertEq(loaderLocate("totally_missing_xyz", base + "/app", base + "/app"), "")
+    entryPath = base + "/app/entry.up"
+    entrySrc = "import lpRoot from localpkg\nimport lpSub from localpkg.submod\nimport appSub from sub\nfunc main() { print(lpRoot(), lpSub(), appSub()) }\n"
+    file.writeAll(entryPath, entrySrc)
+    assertTrue(len(loaderHashTransitiveDeps(entryPath, lexFile(entrySrc, entryPath))) > 10)
+    # Missing import diagnostic in loaderCollectDeps
+    pMiss = loaderParseWithImports(base + "/app/miss.up", "import missing_mod_abc_xyz\nfunc main() {}\n")
+    assertTrue(len(pMiss.errs) >= 1)
+    os.setEnv("UP_PATH", prevUp)
+
+    # linter CLI & directory discovery + deep lint rules (while/for/strong-cycle/field-slice)
+    lintBad = """
+class CycA {
+    b: CycB?
+    bs: list<CycB>
+    bm: Map<str, CycB>
+    func init() {}
+}
+class CycB {
+    a: CycA?
+    func init() {}
+}
+class BoxL {
+    items: list<int>
+    func init() { this.items = [1, 2, 3] }
+}
+enum bad_enum { A, B }
+func testLint(b: BoxL, k: int) {
+    i = 0
+    while i < 3 {
+        _ = b.items.slice(0, 1)
+        i += 1
+    }
+    b.items[0] = 9
+    for bad_idx in range(3) {
+        if bad_idx == 1 {}
+    }
+    match k {
+        0 => { assert true }
+        _ => {
+            try {
+                tmp = [1, 2]
+                drop tmp
+            } catch e {}
+        }
+    }
+}
+test "lint test body" {
+    bad_test_var = 1
+    assertEq(bad_test_var, 1)
+}
+"""
+    file.writeAll(base + "/app/lint_rules.up", lintBad)
+    found = lintDiscoverFiles([base + "/app"])
+    assertTrue(len(found) >= 4)
+    assertEq(lintRunCli([base + "/app/clean.up"]), 0)
+    assertEq(lintRunCli([base + "/app/lint_rules.up"]), 1)
+    assertEq(lintRunCli([base + "/app/bad_parse.up"]), 1)
+    assertEq(lintRunCli([base + "/empty_nonexistent_dir_xyz"]), 0)
+
+    _ = process.exec("rm -rf '" + base + "'")
+}
+
+test "deep cov: borrow flow-list/span-roots/try-exit, types casts/records, lexer/parser edge cases" {
+    # Valid borrow + types + lexer + parser rich edge cases
+    validRich = """
+import math as m
+
+func work(x: int) -> int { return x * 2 }
+
+func makeSpanLen(s: str, takeFirst: bool) -> int {
+    sp = if takeFirst { s.readN(0, 2) } else { s.readN(1, 2) }
+    return len(sp)
+}
+
+func testFlowLists(flag: bool) -> int {
+    fs = [up work(1), up work(2)]
+    a = down fs[0]
+    b = 0
+    if flag {
+        b = down fs[1]
+    } else {
+        b = down fs[1]
+    }
+    fs2 = list<upflow<int>>()
+    for i in range(2) {
+        fs2.push(up work(i))
+    }
+    tot = 0
+    for i in range(len(fs2)) {
+        tot += down fs2[i]
+    }
+    return a + b + tot
+}
+
+func testTryExit(flag: bool) -> int {
+    try {
+        if flag { return 1 }
+        throw Error("e", 1)
+    } catch e {
+        return 2
+    }
+}
+
+func testTryExitOnly(flag: bool) -> int {
+    x = 0
+    try {
+        return 1
+    } catch e {
+        x = 2
+    }
+    return x
+}
+
+class SpanBox {
+    items: list<int>
+    label: str
+    func init(items: list<int>, label: str) {
+        this.items = items
+        this.label = label
+    }
+    func getItems() -> list<int> { return this.items }
+    func selfRef() -> SpanBox { return this }
+    func pickArg(other: list<int>) -> list<int> { return other }
+}
+
+func idList(xs: list<int>) -> list<int> { return xs }
+
+@demo(1.5, true, nil, "ok")
+func testSpanRootsAndAlias(flag: bool, optS: str?) -> int {
+    s1 = "hello"
+    s2 = "world"
+    sp1 = (optS ?? s1).readN(0, 2)
+    sp2 = (if flag { s1 } else { s2 }).readN(0, 2)
+    sp3 = (match flag { true => s1 _ => s2 }).readN(0, 2)
+    b1 = SpanBox([1, 2, 3], "a")
+    b2 = SpanBox([4, 5, 6], "b")
+    sp4 = (if flag { b1 } else { b2 }).items.readN(0, 1)
+    sp5 = b1.getItems().readN(0, 1)
+    sp6 = b1.selfRef().items.readN(0, 1)
+    sp7 = b1.pickArg(b2.items).readN(0, 1)
+    sp8 = idList(b1.items).readN(0, 1)
+    mat1 = [[1, 2], [3, 4]]
+    mat2 = [[5, 6], [7, 8]]
+    sp9 = (if flag { mat1 } else { mat2 })[0].readN(0, 1)
+    return len(sp1) + len(sp2) + len(sp3) + len(sp4) + len(sp5) + len(sp6) + len(sp7) + len(sp8) + len(sp9)
+}
+
+func testLexerTokens() -> int {
+    h = 0x1A + 0b1010 + 0o17
+    f = 1.25e2 + 3e-1
+    t = ~h
+    s1 = "a\\nb\\tc\\r\\\"\\\\\\0\\x41"
+    s2 = `hello ${h} and {f} and {{braces}} and $$100`
+    s3 = ```multi line {h} and ${h}```
+    return t + len(s1) + len(s2) + len(s3)
+}
+
+func main() {
+    s = "abcdef"
+    print(makeSpanLen(s, true), testFlowLists(true), testTryExit(false), testTryExitOnly(true), testSpanRootsAndAlias(true, nil), testLexerTokens(), m.abs(-5))
+}
+"""
+    irValid = compileSnippet(validRich, "/tmp/up_cov_rich.up", "")
+    assertTrue(len(irValid) > 1000)
+
+    # Error matrix for borrow, types, parser, lexer
+    errCases = [
+        # Flow list double consume on static index & branch mismatch
+        "func w(x: int) -> int { return x }\nfunc main() { fs = [up w(1), up w(2)]; _ = down fs[0]; _ = down fs[0]; _ = down fs[1] }",
+        "func w(x: int) -> int { return x }\nfunc main() { fs = [up w(1)]; if true { _ = down fs[0] } }",
+        # Alias overlap & multi-alias-set overlap borrow conflict
+        "func main() { a = [1, 2, 3]; b = [4, 5, 6]; c = [7, 8, 9]; p = a; q = b; if true { p = b; q = c }; sp = p.readN(0, 2); a.push(4); q.push(5); print(len(sp)) }",
+        # Record dynamic computed key & non-ident key errors
+        "type Rec = { a: int }\nfunc main() { k = \"a\"; r: Rec = { [k]: 1 }; print(r.a) }",
+        "type Rec = { a: int }\nfunc main() { r: Rec = { 123: 1 }; print(r.a) }",
+        # Invalid list/array/span casts
+        "func main() { xs = [1, 2]; ys = xs as Array[int|2]; zs = xs as Span<int>; print(len(ys), len(zs)) }",
+        # Optional & generic type mismatch + opt field suggestion + arity mismatch
+        "class Foo { alpha: int }\nfunc f(x: list<str>, y: int) {}\nfunc main() { f([1, 2]); o: Foo? = nil; _ = o?.alpa }",
+        # Unterminated string, bad number literals (0x, 0b, 0o), bad escapes, unterminated comment
+        "func main() { s = \"unterminated\n }",
+        "func main() { s = \"\"\"unterminated }",
+        "func main() { /* unterminated block comment }",
+        "func main() { a = 0x ; b = 0b ; c = 0o ; d = 1.2e }",
+        # Bad top-level tokens, adjacent strings in block, import syntax variants
+        "123 + 456",
+        "func main() { \"a\" \"b\" }",
+        "import * as allm from os\nfunc main() {}",
+        "import { abs as myAbs } from math\nfunc main() { print(myAbs(-1)) }",
+        "@demo([1, 2])\nfunc main() {}",
+    ]
+    for ci in range(len(errCases)) {
+        _ = compileSnippet(errCases[ci], "/tmp/up_cov_err_" + str(ci) + ".up", "")
+    }
+    # Direct token keyword coverage
+    kws = ["func", "class", "enum", "import", "from", "return", "if", "else", "while", "for", "in", "match", "try", "catch", "finally", "throw", "up", "down", "side", "yield", "const", "type", "as", "is", "true", "false", "nil", "test", "out", "with"]
+    for ki in range(len(kws)) {
+        k = tokKeywordKind(kws[ki])
+        assertTrue(len(tokKindName(k)) > 0)
+    }
+}
+
+test "deep cov: remaining codegen/borrow/types/lexer/parser/linter/pkgmgr/ir_prune branches" {
+    # 1. Extra codegen branches: net/asyncio/mock/cancel/pipe/atomic/signal/c/time/strings/term/regex/json/cstruct/casts/floats/spans/filters
+    extraCg = """
+import net
+import asyncio
+import mock
+import cancel
+import pipe
+import atomic
+import signal
+import c
+import time
+import strings
+import term
+import regex
+import json
+import dynlib
+import crypto
+
+@c.callback
+func cCbRef(x: int) -> int { return x + 1 }
+
+@negAnn(-1.5)
+enum NegE { N = -1, Z = 0 }
+
+type UnionT = int | str
+
+func int.addTen(delta: int = 10) -> int { return it + delta }
+
+class FldMut {
+    f: float
+    s: str
+    func init(f: float, s: str) {
+        this.f = f
+        this.s = s
+    }
+    func addVal(v: int = 1) -> int { return v }
+}
+
+func roRead(b: FldMut) -> float {
+    x = b.f + b.f
+    return x
+}
+
+@c.struct
+class CS2 {
+    a: int8
+    b: int16
+    c: int32
+    d: uint8
+    e: float32
+    f: float64
+    g: bool
+    p: Ptr
+}
+
+@c.extern("libc.so.6", "abs")
+func extI8(x: int8) -> int8
+
+@c.extern("libc.so.6", "abs")
+func extI16(x: int16) -> int16
+
+@c.extern("libc.so.6", "abs")
+func extU8(x: uint8) -> uint8
+
+@c.extern("libm.so.6", "sinf")
+func extF32(x: float32) -> float32
+
+func fltWork(x: float) -> float { return x + 1.0 }
+
+class BaseC {
+    v: int
+    func init(v: int) { this.v = v }
+}
+class SubC : BaseC {
+    w: int
+    func init(v: int, w: int) { this.v = v; this.w = w }
+}
+
+func runAll(flag: bool) {
+    # net / asyncio / mock / cancel / pipe / atomic / signal / c / time / strings / term / regex / json
+    lfd = net.listenBlocking("127.0.0.1", 0, 16)
+    _ = net.set_nonblocking(lfd, true)
+    _ = net.set_nodelay(lfd, true)
+    _ = net.set_keepalive(lfd, true)
+    _ = net.writeFd(lfd, "hi")
+    _ = net.sendfile_resp_fd(lfd, 0, 0, 1, "HTTP/1.1 200 OK")
+    _ = net.udpSetBroadcast(lfd, true)
+    lp = asyncio.loopNew(16)
+    _ = asyncio.loopMod(lp, lfd, 1, 0)
+    _ = asyncio.loopEventFlags(lp, 0)
+    _ = asyncio.readFile("/tmp/nonexist", 64)
+    _ = asyncio.writeFile("/tmp/nonexist", "x")
+    mock.stubWhenPrefix("s", "a", "b")
+    mock.stubWhenContains("s", "a", "b")
+    _ = mock.calledWithPrefix("s", "a")
+    _ = mock.calledWithContains("s", "a")
+    mock.verifyAtLeast("s", 0)
+    mk = mock.create("s")
+    _ = mk.called()
+    mk.reset()
+    ct = cancel.new()
+    _ = cancel.childWithTimeout(ct, 10)
+    pp = pipe.new(4)
+    _ = pipe.tryRecv(pp)
+    at = atomic.new(1)
+    _ = atomic.cas(at, 1, 2)
+    _ = signal.SIGINT()
+    _ = signal.SIGTERM()
+    _ = signal.SIGUSR1()
+    _ = signal.SIGUSR2()
+    _ = signal.SIGHUP()
+    _ = signal.raise(signal.sigInt())
+    _ = signal.wait(signal.sigInt(), 10)
+    _ = crypto.randomBytes(16)
+    cm = c.calloc(4, 8)
+    _ = cm.write_utf16(0, "hi", 4)
+    pt = cm.ptr()
+    _ = pt.write_utf16(0, "hi", 4)
+    _ = c.resolve("libc.so.6", "strlen")
+    time.sleepSec(0)
+    _ = strings.padLeft("a", 4, ".")
+    _ = strings.repeat("a", 3)
+    term.clearLine()
+    _ = term.eof()
+    rx = regex.compile("a+")
+    _ = rx.isValid()
+    jo = json.object()
+    jo.setFloat("f", 1.5)
+    _ = jo as? float
+    _ = jo as? int
+    _ = jo as? str
+    _ = jo as? bool
+
+    # DynLib call1
+    dl1 = dynlib.open("libc.so.6")
+    s1 = dl1.sym("abs")
+    _ = dl1.call1(s1, -5)
+
+    # C struct field writes & extern scalar returns + callback proto
+    cs = CS2()
+    cs.a = 1 as int8
+    cs.b = 2 as int16
+    cs.c = 3 as int32
+    cs.d = 4 as uint8
+    cs.e = 1.5 as float32
+    cs.f = 2.5
+    cs.g = true
+    _ = cs.a
+    _ = cs.b
+    _ = cs.c
+    _ = cs.d
+    _ = cs.e
+    _ = cs.f
+    _ = cs.g
+    _ = extI8(cs.a)
+    _ = extI16(cs.b)
+    _ = extU8(cs.d)
+    _ = extF32(cs.e)
+    _ = c.callbackPtr(cCbRef)
+
+    # Float floor div, float map key, float list min/max/sum/orderby, float upflow
+    _ = 10.0 // 3.0
+    fm = Map<float, int>()
+    fm[1.5] = 10
+    _ = fm[1.5]
+    fls = [3.0, 1.0, 2.0]
+    _ = fls.minVal()
+    _ = fls.maxVal()
+    _ = fls.sum()
+    _ = from x in fls orderby x asc select x
+    uf = up fltWork(2.0)
+    _ = down uf
+
+    # Optional comparisons (both orders), primitive optional reassignment with optHas, safe casts as?
+    of: float? = 1.5
+    of = nil
+    of = jo as? float
+    _ = of == nil
+    _ = nil == of
+    _ = of != nil
+    _ = nil != of
+    oi: int? = 3
+    oi = nil
+    oi = jo as? int
+    _ = oi == nil
+    _ = nil == oi
+    _ = expect(oi, "i")
+    ob: bool? = true
+    ob = nil
+    _ = ob == nil
+    _ = nil == ob
+    os1: str? = "x"
+    _ = os1 == nil
+    _ = nil == os1
+    _ = os1 != nil
+    _ = (1.5 as float32) as float64
+    bObj: BaseC = SubC(1, 2)
+    _ = bObj as? SubC
+    _ = "123" as? int
+    _ = "1.5" as? float
+
+    # StrSpan indexing, conversions .toStr()/.to<T>, toArray, list<obj>.insert, format spec bool, template filters
+    sp = "hello".readN(0, 4)
+    _ = sp[1]
+    _ = (1.5).toStr()
+    _ = (1.5).to<str>()
+    _ = (1.5).to<float>()
+    ints: [int] = [1, 2, 3]
+    _ = ints.to<Array[int|2]>()
+    _ = ints.toArray(2)
+    objs = [BaseC(1)]
+    objs.insert(0, BaseC(2))
+    _ = `{true:s}`
+    _ = `{"a"|pad_right(4,".")|repeat(2)}`
+
+    # Void if-expr / match-expr, shorthand if => / else =>, assert with msg, no Err, multi-stmt lambda return inference
+    _ = if flag { print(1) } else { print(2) }
+    _ = match flag {
+        true => print(1)
+        _ => print(2)
+    }
+    fnInf = (k: int) => {
+        if k > 0 { return k + 1 }
+        return 0
+    }
+    _ = fnInf(3)
+    if flag == true => print(1)
+    if flag { print(1) } else => print(2)
+    assert true, "ok"
+    no MyErr, true
+    match flag {
+        true => print(1)
+        _ => print(2)
+    }
+    optL: list<int>? = [1, 2]
+    _ = optL?.first()
+    _ = optL?.last()
+    _ = optL?.pop()
+    _ = optL?.push(3)
+    _ = optL?.clear()
+    _ = optL?.get(0)
+    _ = optL?.to<str>()
+    optM: Map<str, int>? = Map<str, int>()
+    _ = optM?.has("a")
+    _ = optM?.get("a")
+    _ = optM?.len()
+    _ = optM?.keys()
+    _ = optM?.values()
+    _ = optM?.isEmpty()
+    _ = optM?.clear()
+    optInt: int? = 5
+    _ = optInt?.addTen(delta = 2)
+
+    # Compound float & str field/index assigns, hash(bool/list/Map), roDerefCache, try/finally without catch
+    fmObj = FldMut(2.0, "a")
+    _ = roRead(fmObj)
+    _ = fmObj.addVal(v = 3)
+    fmObj.f += 1.0
+    fmObj.f -= 0.5
+    fmObj.f *= 2.0
+    fmObj.f /= 2.0
+    fmObj.s += "b"
+    fls[0] += 1.0
+    fls[0] -= 0.5
+    fls[0] *= 2.0
+    fls[0] /= 2.0
+    strs = ["x"]
+    strs[0] += "y"
+    _ = hash(true)
+    _ = hash(ints)
+    _ = hash(fm)
+    try {
+        _ = 1 + 1
+    } finally {
+        _ = 2 + 2
+    }
+}
+
+test "split unit test block" {
+    runAll(true)
+}
+
+func main() {
+    runAll(true)
+}
+""" + "\ntest \"escaped \\\"q\\\" \\\\ test\" {\n    runAll(true)\n}\n"
+    irEx = compileSnippet(extraCg, "/tmp/up_cov_extra_cg.up", "")
+    assertTrue(len(irEx) > 5000)
+    # Also compile extraCg in wasm32-wasi mode AND split-unit mode (covers generateSplitUnits test loop + wasmMode safe casts!)
+    irExWasm = compileSnippet(extraCg, "/tmp/up_cov_extra_cg.up", "wasm32-wasi")
+    assertTrue(len(irExWasm) > 2000)
+    pSplit = loaderParseWithImports("/tmp/up_cov_extra_cg.up", extraCg)
+    tcS = TypeChecker(pSplit)
+    tcS.checkProgram()
+    bcS = BorrowChecker(pSplit, tcS)
+    bcS.checkProgram()
+    optS = Optimizer(pSplit, tcS)
+    optS.analyze()
+    cgS = Codegen(pSplit, tcS, optS, "", 0)
+    assertTrue(len(cgS.generateSplitUnits()) >= 2)
+
+    # 2. Lexer + Parser + Borrow + Types deep edge snippets
+    moreSnippets = [
+        "func main() { s = f\"\"\"legacy\n\"\"\" }",
+        "func main() { s = `plain {{braces}} \\n\\t\\r\\`\\\\` }",
+        "func main() { s = \"\"\"esc \\n\\t\\r\\\"\\\\\\0\\z\"\"\" }",
+        "func main() { a = 0xZZ ; b = 0b22 ; c = 0o99 }",
+        "func main() { x = § }",
+        "func main() { x = [1, 2]; drop x; drop x }",
+        "func w(x: int) -> int { return x }\nfunc main() { up w(1) }",
+        "func w(x: int) -> int { return x }\nfunc main() { f = up w(1); k = 0; match k { 0 => _ = down f } }",
+        "func w(x: int) -> int { return x }\nfunc main() { fs = list<upflow<int>>(); for i in range(2) { fs.push(up w(i)) } }",
+        "func f(x: int) {}\nfunc main() { o: int? = 1; f(o) }",
+        "enum E { A = 1, B = 2 }\nfunc main() { print(E.A) }",
+        # Borrow tryExits && !catchExits with unsettled upflow, dynamic+static flow list consume, checkBlockReturnsFresh TryCatch, UpQuery infer
+        "func w(x: int) -> int { return x }\nfunc f() -> int { fl = up w(1); try { return 1 } catch e { _ = down fl }; return 0 }\nfunc main() { print(f()) }",
+        "func w(x: int) -> int { return x }\nfunc main() { fs = [up w(1), up w(2)]; for i in range(2) { _ = down fs[i] }; _ = down fs[0] }",
+        "func mkFresh() -> list<int> { try { return [1, 2] } catch e { return [3, 4] } }\nfunc main() { xs = mkFresh(); ys = from x in xs select x; print(len(ys)) }",
+        # Types errors: tuple compat, bad enum member suggest, bad field assign suggest, bad field type, bad index assign type, bad return type
+        "enum E2 { Alpha = 1, Beta = 2 }\nclass C2 { count: int }\nfunc badRet() -> int { return \"nope\" }\nfunc main() { t: (int, str) = (1, 2); t2: (int, int) = 5; _ = E2.Alpa; c = C2(1); c.cont = 2; c.count = \"bad\"; xs = [1, 2]; xs[0] = \"bad\" }",
+        # Borrow catchExits && !tryExits, try-only settle, opaque method span root, multi-vs-single alias overlap, UpQuery readN
+        "func w(x: int) -> int { return x }\nfunc f1() -> int { fl = up w(1); try { _ = down fl } catch e { return 1 }; return 0 }\nfunc f2() -> int { fl = up w(1); try { _ = down fl } catch e { _ = 1 }; return 0 }\nfunc main() { print(f1(), f2()) }",
+        "class Opaque { xs: list<int>; func init(xs: list<int>) { this.xs = xs }; func pick(a: list<int>, flag: bool) -> list<int> { if flag { return a } else { return this.xs } } }\nfunc main() { a = [1, 2]; b = [3, 4]; c = [5, 6]; p = a; if true { p = b }; sp = c.readN(0, 1); p.push(9); print(len(sp)); o = Opaque(a); sp2 = o.pick(b, true).readN(0, 1); sp3 = (from x in a select x).readN(0, 1); print(len(sp2), len(sp3)) }",
+        # Trailing annotation inside class
+        "class BadAnn { @foo }\nfunc main() {}",
+    ]
+    for si in range(len(moreSnippets)) {
+        _ = compileSnippet(moreSnippets[si], "/tmp/up_cov_more_" + str(si) + ".up", "")
+    }
+
+    # 3. irFindRuntimeDir UP_RUNTIME_DIR env override + pkgSearch invalid/missing registry + pkgRunCli init/list/remove in temp dir
+    prevRt = os.env("UP_RUNTIME_DIR")
+    os.setEnv("UP_RUNTIME_DIR", irFindRuntimeDir())
+    assertTrue(len(irFindRuntimeDir()) > 0)
+    os.setEnv("UP_RUNTIME_DIR", prevRt)
+
+    prevReg2 = os.env("UPKG_REGISTRY_URL")
+    os.setEnv("UPKG_REGISTRY_URL", "file:///tmp/up_nonexistent_reg_xyz")
+    assertEq(pkgSearch("anything"), 1)
+    badReg = "/tmp/up_cov_bad_reg"
+    file.mkdirAll(badReg)
+    file.writeAll(badReg + "/index.json", "{not valid json")
+    os.setEnv("UPKG_REGISTRY_URL", "file://" + badReg)
+    assertEq(pkgSearch("anything"), 1)
+    file.writeAll(badReg + "/index.json", "{}")
+    assertEq(pkgSearch("anything"), 0)
+    os.setEnv("UPKG_REGISTRY_URL", prevReg2)
+    _ = process.exec("rm -rf '" + badReg + "'")
+}

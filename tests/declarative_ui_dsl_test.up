@@ -1,0 +1,198 @@
+# Tests for declarative UI language features: default parameters, named arguments,
+# multi-statement trailing block lambdas, bare Ident { ... }, nested `it` shadowing,
+# `if` expressions, `match` expressions, `${expr}` template parity, and `json.stringify`.
+
+import json
+import file
+import os
+
+class UiBox {
+    tag: str
+    title: str
+    gap: int
+    padding: int
+    bold: bool
+    children: list<UiBox>
+
+    func init(tag: str, title: str = "", gap: int = 8, padding: int = 0, bold: bool = false) {
+        this.tag = tag
+        this.title = title
+        this.gap = gap
+        this.padding = padding
+        this.bold = bold
+        this.children = list<UiBox>()
+    }
+
+    func add(c: UiBox) -> UiBox {
+        this.children.push(c)
+        return c
+    }
+
+    func label(text: str, bold: bool = false) -> UiBox {
+        return this.add(UiBox("text", title = text, bold = bold))
+    }
+
+    func row(gap: int = 8, padding: int = 0, body: ((UiBox) -> nil)? = nil) -> UiBox {
+        r = UiBox("row", gap = gap, padding = padding)
+        if body != nil { body(r) }
+        return this.add(r)
+    }
+
+    func summary() -> str {
+        sb = StrBuf()
+        sb.append(this.tag)
+        if this.title != "" { sb.append(":" + this.title) }
+        if this.bold { sb.append(":B") }
+        if this.gap != 8 { sb.append(":g" + str(this.gap)) }
+        if this.padding > 0 { sb.append(":p" + str(this.padding)) }
+        if len(this.children) > 0 {
+            sb.append("[")
+            for i in range(len(this.children)) {
+                if i > 0 { sb.append(",") }
+                sb.append(this.children[i].summary())
+            }
+            sb.append("]")
+        }
+        return sb.str()
+    }
+}
+
+func column(gap: int = 8, padding: int = 0, body: ((UiBox) -> nil)? = nil) -> UiBox {
+    c = UiBox("col", gap = gap, padding = padding)
+    if body != nil { body(c) }
+    return c
+}
+
+func center(body: ((UiBox) -> nil)? = nil) -> UiBox {
+    c = UiBox("center")
+    if body != nil { body(c) }
+    return c
+}
+
+func formatMetric(name: str, val: int = 0, unit: str = "ms", showSign: bool = false) -> str {
+    prefix = if showSign && val > 0 { "+" } else { "" }
+    return `${name}=${prefix}${val}${unit}`
+}
+
+func UiBox.badge(text: str, bold: bool = true) -> UiBox {
+    return it.add(UiBox("badge", title = text, bold = bold))
+}
+
+func int.clampBetween(lo: int, hi: int) -> int => if it < lo { lo } else if it > hi { hi } else { it }
+
+func priorityLabel(p: int) -> str => match p {
+    0 => "low"
+    1, 2 => "medium"
+    _ => "high"
+}
+
+test "default parameters and named arguments across functions, constructors, methods, and receivers" {
+    assertEq(formatMetric("rss"), "rss=0ms")
+    assertEq(formatMetric("rss", val = 16, unit = "MB"), "rss=16MB")
+    assertEq(formatMetric("delta", showSign = true, val = 5, unit = "%"), "delta=+5%")
+
+    b1 = UiBox("card")
+    assertEq(b1.gap, 8)
+    assertEq(b1.padding, 0)
+    assertFalse(b1.bold)
+
+    b2 = UiBox("card", padding = 16, bold = true, title = "Header")
+    assertEq(b2.title, "Header")
+    assertEq(b2.gap, 8)
+    assertEq(b2.padding, 16)
+    assertTrue(b2.bold)
+
+    _ = b2.badge("NEW")
+    _ = b2.badge("muted", bold = false)
+    assertEq(len(b2.children), 2)
+    assertTrue(b2.children[0].bold)
+    assertFalse(b2.children[1].bold)
+}
+
+test "multi-statement trailing block lambdas, bare Ident blocks, nested it shadowing, and captures" {
+    tags = ["alpha", "beta"]
+    root = center {
+        it.add(column(gap = 12, padding = 16) {
+            it.label("Title", bold = true)
+            it.row(gap = 4) {
+                for tg in tags {
+                    it.label(tg)
+                }
+            }
+            it.badge("v1")
+        })
+    }
+    assertEq(root.summary(), "center[col:g12:p16[text:Title:B,row:g4[text:alpha,text:beta],badge:v1:B]]")
+}
+
+test "if expressions, match expressions, template ${} parity, and json.stringify" {
+    assertEq((-5).clampBetween(0, 100), 0)
+    assertEq((42).clampBetween(0, 100), 42)
+    assertEq((250).clampBetween(0, 100), 100)
+
+    assertEq(priorityLabel(0), "low")
+    assertEq(priorityLabel(1), "medium")
+    assertEq(priorityLabel(2), "medium")
+    assertEq(priorityLabel(9), "high")
+
+    tag = "done"
+    v = match tag {
+        "active" => 1
+        "done" => 2
+        _ => 0
+    }
+    assertEq(v, 2)
+
+    n = 7
+    assertEq(`a=${n} b={n}`, "a=7 b=7")
+
+    obj = json.object()
+    obj.setStr("app", "up")
+    obj.setInt("ver", 1)
+    s = json.stringify(obj)
+    assertTrue(s.contains("\"app\":\"up\""))
+    assertTrue(s.contains("\"ver\":1"))
+}
+
+class FilterHolder {
+    filter: str
+    func init(f: str) { this.filter = f }
+}
+
+test "field named filter in match header is not confused with trailing lambda" {
+    st = FilterHolder("active")
+    r = match st.filter {
+        "active" => 10
+        "done" => 20
+        _ => 0
+    }
+    assertEq(r, 10)
+}
+
+class SimpleBoolState {
+    enabled: bool
+    disabled: bool
+    count: int
+    func init() {
+        this.enabled = true
+        this.disabled = false
+        this.count = 1
+    }
+}
+
+test "simple init bool literal true, polymorphic discard underscore, and list forEach" {
+    s = SimpleBoolState()
+    assertTrue(s.enabled)
+    assertFalse(s.disabled)
+    assertEq(s.count, 1)
+
+    _ = 42
+    _ = "discard string"
+    _ = true
+    _ = 3.14
+
+    sum = [0]
+    xs = [1, 2, 3, 4]
+    xs.forEach((v: int) => { sum[0] = sum[0] + v })
+    assertEq(sum[0], 10)
+}

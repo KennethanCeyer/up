@@ -95,3 +95,11 @@ Every file under `examples/` is compiled and executed as part of the test suite.
 - [stdlib/bytes_bits.up](../../examples/stdlib/bytes_bits.up), [stdlib/crypto.up](../../examples/stdlib/crypto.up), [stdlib/json.up](../../examples/stdlib/json.up), [stdlib/regex.up](../../examples/stdlib/regex.up), [stdlib/c_interop.up](../../examples/stdlib/c_interop.up), [stdlib/ffi_dynlib.up](../../examples/stdlib/ffi_dynlib.up)
 - [modules/imports.up](../../examples/modules/imports.up) — Local and subdirectory module imports
 - [benchmarks/nbody.up](../../examples/benchmarks/nbody.up), [benchmarks/spectral_norm.up](../../examples/benchmarks/spectral_norm.up), [benchmarks/fannkuch_redux.up](../../examples/benchmarks/fannkuch_redux.up), [benchmarks/binary_trees.up](../../examples/benchmarks/binary_trees.up), [benchmarks/mandelbrot.up](../../examples/benchmarks/mandelbrot.up) — Benchmarks Game suite
+
+## Android Declarative UI
+
+- [android/up_ui.up](../../examples/android/up_ui.up) — Pure `up` declarative UI widget library (`scaffold`, `column`, `row`, `stack`, `grid`, `card`, `barChart`, JSON and HTML output)
+- [android/flutter_counter.up](../../examples/android/flutter_counter.up) — Flutter-style counter app with FAB, Light/Dark theme toggle, and action history
+- [android/android_widgets.up](../../examples/android/android_widgets.up) — Native Android widget showcase (`Switch`, `CheckBox`, `RadioGroup`, `SeekBar`, `ProgressBar`, `AlertDialog`, `Snackbar`, `BottomNav`)
+- [android/todo_app.up](../../examples/android/todo_app.up) — Interactive TODO app with filters, search, completion progress, and strikethrough rendering
+- [android/complex_dashboard.up](../../examples/android/complex_dashboard.up) — Multi-section dashboard with `Stack`/`Positioned`, 2-column KPI `Grid`, segmented tabs, custom `Canvas` `BarChart`, drawer, and nested 3x2 grid
