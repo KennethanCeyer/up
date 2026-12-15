@@ -94,7 +94,7 @@ Pressing Enter on an empty prompt repeats the last command (for example, tapping
 
 | Command | Aliases | Description |
 | --- | --- | --- |
-| `list [line]` | `l [line]` | Display a 7-line source window with `->` (current line) and `*` (breakpoints) |
+| `list [line]` | `l [line]` | Display a 7 line source window with `->` (current line) and `*` (breakpoints) |
 | `backtrace` | `bt`, `where` | Print active call stack frames (`#0 func() at file:line`) |
 | `locals` | `lv`, `info locals` | Print all active local variables in the current frame with types and values |
 | `print <expr>` | `p <expr>` | Evaluate a local variable, expression, `len(x)`, or `is_alive(x)` |

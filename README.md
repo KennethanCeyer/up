@@ -37,7 +37,7 @@ A core goal of `up` is serving as a single isomorphic language across systems pr
 - **Dependency Reuse**: Share domain models, parsers, validators, and cryptography directly across server, browser, desktop, and CLI without rewrites or glue layers.
 - **Real Threading in Scripts**: Run `.up` scripts instantly with `up --script` (powered by the decoupled `upx` Bytecode VM and JIT) or compile natively with `upflow` M:N threads and `.lazy().parallel(n)` without a GIL or single-threaded ceiling.
 - **Identical Logic Everywhere**: Execute the exact same business rules and validation on both client and server, eliminating drift and duplicate maintenance.
-- **Cross-Device Screen Portability**: Port shared state and declarative UI layouts across web (`uptrans`), desktop (`upkit`), Android (`examples/android`), and upcoming iOS targets.
+- **Cross-Device Screen Portability**: Port shared state and declarative UI layouts across web (`uptrans`), desktop (`upkit`), Android (`examples/android`), and iOS (`examples/ios`).
 
 | Domain | Status | Platforms | Toolchain & Stack |
 | --- | --- | --- | --- |
@@ -47,8 +47,8 @@ A core goal of `up` is serving as a single isomorphic language across systems pr
 | Web & SSR | ✅ Supported | Browser, SSR / Node | [`uptrans`](https://uptrans.uplang.dev) ES2022 + `.upx` React 19 JSX + zero-dep native bundler |
 | WebAssembly (`wasm32`) | ✅ Supported | Browser WASM, WASI (Node, Wasmtime, Edge) | LLVM 18 `--target wasm32-wasi` & zero-import `--target wasm32` (`@wasm.export`, SIMD128) |
 | Desktop GUI Applications | ✅ Supported | macOS, Linux, Windows | [`upkit`](https://upkit.uplang.dev) cross-platform GUI toolkit, [`upterm`](https://upterm.uplang.dev) |
-| Mobile (Android) | ✅ Supported | Android (`aarch64`, `x86_64`) | LLVM NDK cross-compile (`--target aarch64-linux-android`, `--shared`), JNI bridge, declarative `up_ui` |
-| Mobile (iOS) | ⬜ Planned | iOS (`aarch64`) | LLVM iOS backend (`--target aarch64-apple-ios`) & native UI bridge |
+| Mobile (Android) | ✅ Supported | Android (`aarch64`, `x86_64`) | LLVM NDK cross-compile (`--target aarch64-linux-android`, `--shared`), `uptrans emit-java` & native JNI bridge, declarative `up_ui` |
+| Mobile (iOS) | ✅ Supported | iOS (`aarch64` device, `arm64` & `x86_64` simulator) | LLVM Mach-O cross-compile (`--target aarch64-apple-ios`), `uptrans emit-swift` & C-ABI bridge (`UpBridge.h`), SwiftUI/UIKit host |
 
 ## Key Strengths
 
@@ -293,12 +293,12 @@ Toolchains compared: **up** (`0.1.0` self-hosted `src/` LLVM 18 `-O3` / `-O2`), 
 ![Lightweight Thread Scaling](./docs/assets/bench_threads_dark.svg#gh-dark-mode-only)
 ![Lightweight Thread Scaling](./docs/assets/bench_threads_light.svg#gh-light-mode-only)
 
-### Android 4-Stack Comparison (`up` vs Native C++ NDK, Kotlin, and Flutter)
+### Android 4 Stack Comparison (`up` vs Native C++ NDK, Kotlin, and Flutter)
 
 Measured on the same isolated GCP `n2-standard-8` host inside a KVM-accelerated **Android 14 (API 34 `x86_64`, 4 vCPU, 4 GiB RAM)** emulator with `am force-stop`, `pm clear`, `dumpsys gfxinfo reset`, `am kill-all`, and host page-cache drops before every single trial. All four stacks render the identical TODO widget tree and verify byte-for-byte parity checksums (`ui_chk=491475398`, `energy=-0.169096567`, `trees_chk=3222190`, `json_chk=510850816`). Full methodology and raw data live in [benchmarks/android/](benchmarks/android/README.md).
 
-![Android 4-Stack Benchmarks](./docs/assets/bench_android_dark.svg#gh-dark-mode-only)
-![Android 4-Stack Benchmarks](./docs/assets/bench_android_light.svg#gh-light-mode-only)
+![Android 4 Stack Benchmarks](./docs/assets/bench_android_dark.svg#gh-dark-mode-only)
+![Android 4 Stack Benchmarks](./docs/assets/bench_android_light.svg#gh-light-mode-only)
 
 | Stack | APK (`x86_64` / dual) | Cold Start (median of 7) | Idle PSS | Post-Compute PSS | `nbody` (500k) | UI Build (100f med) | `gfxinfo` p50 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -313,7 +313,7 @@ Measured on the same isolated GCP `n2-standard-8` host inside a KVM-accelerated 
 ![Multi-Module Compile Time](./docs/assets/bench_compile_dark.svg#gh-dark-mode-only)
 ![Multi-Module Compile Time](./docs/assets/bench_compile_light.svg#gh-light-mode-only)
 
-Before retiring the original Go compiler ([`45bea8c`](https://github.com/KennethanCeyer/up/commit/45bea8c), 72 files / 59,863 lines), the self-hosted [`src/`](./src/) compiler (19 `.up` files / 20,617 lines) was verified at 0 leaked bytes across all 18 test suites, all 6 benchmarks, and the compiler binary itself ([`c5b0263`](https://github.com/KennethanCeyer/up/commit/c5b0263)). See [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for the full audit and 3-stage fixed-point hashes.
+Before retiring the original Go compiler ([`45bea8c`](https://github.com/KennethanCeyer/up/commit/45bea8c), 72 files / 59,863 lines), the self-hosted [`src/`](./src/) compiler (19 `.up` files / 20,617 lines) was verified at 0 leaked bytes across all 18 test suites, all 6 benchmarks, and the compiler binary itself ([`c5b0263`](https://github.com/KennethanCeyer/up/commit/c5b0263)). See [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for the full audit and 3 stage fixed-point hashes.
 
 | Benchmark | Self-Hosted `src/` (`-O3`) | Retired Go Compiler | Measured Delta |
 | --- | ---: | ---: | --- |
@@ -355,7 +355,7 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Annotations** | [Annotations and Reflect](./docs/concepts/annotations.md) | Declarative `@` annotations on classes, methods, fields, functions, and enums with compile-time `reflect` |
 | **C Interop** | [C Interoperability](./docs/concepts/c_interop.md) | `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, `CMem` |
 | **WebAssembly** | [WebAssembly (`wasm32`)](./docs/concepts/wasm.md) | `--target wasm32-wasi`, zero-import `--target wasm32`, `@wasm.export`, SIMD128, WASI benchmarks |
-| **Android** | [Android Target](./docs/concepts/android.md) | `--target aarch64-linux-android`, `--shared` JNI bridge, Android SDK interop (`uptrans`), 4-stack benchmarks |
+| **Android** | [Android Target](./docs/concepts/android.md) | `--target aarch64-linux-android`, `--shared` JNI bridge, Android SDK interop (`uptrans`), 4 stack benchmarks |
 | **iOS** | [iOS Target](./docs/concepts/ios.md) | `--target aarch64-apple-ios`, Mach-O `.a` / XCFramework, zero-leak C-ABI bridge, SwiftUI/UIKit host |
 | **Mocking** | [Mocking, Spies and Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module, `with` cleanup, matchers, verification diagnostics |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `-g`, `--target`, `check`, `emit-llvm` |
@@ -364,7 +364,7 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Linter / Docs** | [Linter](./docs/commands/lint.md), [Doc Generator](./docs/commands/doc.md) | `up lint` static checks, `up doc` Markdown/JSON reference generation |
 | **REPL / Test** | [Interactive REPL](./docs/commands/repl.md), [Testing](./docs/commands/test.md) | Native LLVM 18 REPL, parallel `up test --coverage` |
 | **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |
-| **Bootstrap** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) | Milestones, 0-byte leak audit, modular `src/` architecture, 3-stage fixed-point proof |
+| **Bootstrap** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) | Milestones, 0 byte leak audit, modular `src/` architecture, 3 stage fixed-point proof |
 | **Examples** | [Examples Index](./docs/examples/README.md) | Runnable programs grouped by topic |
 
 </details>
@@ -374,17 +374,18 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 <details>
 <summary>Milestones and planned work (v0.1.0 - v0.3.0)</summary>
 
-The `0.1.0` milestone completed the self-hosted compiler, 3-stage fixed-point proof, and 0-byte memory leak verification. Upcoming stages focus on removing the external `zig cc` / `clang-18` driver dependency, expanding prebuilt platform coverage, and publishing isolated bare-metal benchmarks.
+The `0.1.0` milestone completed the self-hosted compiler, 3 stage fixed-point proof, and 0 byte memory leak verification. Upcoming stages focus on removing the external `zig cc` / `clang-18` driver dependency, expanding prebuilt platform coverage, and publishing isolated bare-metal benchmarks.
 
 | Area | Target | Status | Scope |
 | --- | --- | --- | --- |
-| **Self-hosted compiler and runtime** | `v0.1.0` | Done | 19-module self-hosted compiler (`src/`), 16 LLVM 18 IR runtime modules (`runtime/*.ll`), 3-stage fixed-point verification, 0-byte leak checks |
+| **Self-hosted compiler and runtime** | `v0.1.0` | Done | 19 module self-hosted compiler (`src/`), 16 LLVM 18 IR runtime modules (`runtime/*.ll`), 3 stage fixed-point verification, 0 byte leak checks |
 | **Unified CLI toolchain** | `v0.1.0` | Done | `up run`, `up build`, `up debug` (`udb`), `up profile`, `up test --coverage`, `up lint`, `up doc`, `up pkg`, `up repl`, `up lsp`, built-in `mock` |
 | **Embedded LLVM / LLD backend** | `v0.2.0` | Planned | Link `libLLVM` and `lld` in-process so `up` requires no separate `zig` or `clang-18` install while keeping `-O3` codegen and cross-linking |
 | **Prebuilt macOS and Windows releases** | `v0.2.0` | Planned | Publish `darwin-arm64`, `darwin-x86_64`, and `windows-x86_64` binaries alongside `linux-x86_64` |
 | **Self-hosted runtime migration** | `v0.3.0` | Planned | Migrate core runtime logic from raw LLVM 18 IR (`runtime/*.ll`) into `.up` modules |
 | **Built-in `-O0` native backend and linker** | `v0.3.0` | Planned | Direct x86-64/ARM64 machine-code emission and native linking for fast zero-dependency `up run` and `up test` |
-| **Isolated fixed-spec benchmark suite** | `v0.1.0` | Done | Cross-language execution, memory, compile-time, thread-scaling, `wasm32-wasi`, `upx`, and Android 4-stack benchmarks on an isolated GCP `n2-standard-8` runner with per-run cache cleanup |
+| **Mobile targets (Android & iOS)** | `v0.1.0` | Done | Android NDK (`aarch64`/`x86_64` `--shared` JNI + `uptrans emit-java` & native JNI bridge), iOS Mach-O (`aarch64-apple-ios` & simulator `.a` + `uptrans emit-swift` & zero-leak C-ABI bridge), SwiftUI/UIKit & Android hosts |
+| **Isolated fixed-spec benchmark suite** | `v0.1.0` | Done | Cross-language execution, memory, compile-time, thread-scaling, `wasm32-wasi`, `upx`, and Android 4 stack benchmarks on an isolated GCP `n2-standard-8` runner with per-run cache cleanup |
 
 </details>
 

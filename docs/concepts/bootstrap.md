@@ -2,7 +2,7 @@
 
 `up` is a fully [self-hosted](https://en.wikipedia.org/wiki/Self-hosting_%28compilers%29) compiler and unified toolchain. Every front-end, middle-end, code generator, and CLI tool lives in [`src/`](../../src/) (19 modules, 20,617 lines of pure `up`), paired with 16 pure [LLVM 18 IR](https://llvm.org/docs/LangRef.html) runtime modules in [`runtime/`](../../runtime/) (26,580 lines, with 0 C runtime source files).
 
-This document records how the compiler transitioned from the initial Go-based [bootstrap](https://en.wikipedia.org/wiki/Bootstrapping_%28compilers%29) compiler to pure self-hosting, compares execution speed, memory usage, and codebase size against the retired Go compiler, and provides reproducible commands for 3-stage [fixed-point](https://en.wikipedia.org/wiki/Fixed_point_%28mathematics%29) ([reproducible builds](https://en.wikipedia.org/wiki/Reproducible_builds)) and 0-byte leak verification.
+This document records how the compiler transitioned from the initial Go-based [bootstrap](https://en.wikipedia.org/wiki/Bootstrapping_%28compilers%29) compiler to pure self-hosting, compares execution speed, memory usage, and codebase size against the retired Go compiler, and provides reproducible commands for 3 stage [fixed-point](https://en.wikipedia.org/wiki/Fixed_point_%28mathematics%29) ([reproducible builds](https://en.wikipedia.org/wiki/Reproducible_builds)) and 0 byte leak verification.
 
 ## Summary of Bootstrap Outcomes
 
@@ -12,11 +12,11 @@ Retiring the Go bootstrap compiler ([`45bea8c`](https://github.com/KennethanCeye
 | --- | --- | --- | --- |
 | Compiler source size | 72 files / 59,863 lines | 19 `.up` files / 20,617 lines | 74% fewer files, 66% smaller |
 | Native compiler binary | Go-built host binary | 2.2 MB native ELF (`-O2`) | Self-compiled |
-| 3-stage IR and binary fixed point | N/A | Bit-for-bit identical (`stage2 == stage3`) | Deterministic |
+| 3 stage IR and binary fixed point | N/A | Bit-for-bit identical (`stage2 == stage3`) | Deterministic |
 | Full test suite (`up test tests/`) | Partial coverage | 18 files / 140 tests passing | Full coverage |
-| Strict leak check (`tests/*_test.up`) | Unverified | 0 leaked bytes, 0 bad frees | 0-byte verified |
-| Strict leak check (`benchmarks/*`) | Unverified | 0 leaked bytes, 0 bad frees | 0-byte verified |
-| Strict leak check (`up` compiler itself) | Unverified | 0 leaked bytes (8,768 to 17,209 allocs) | 0-byte verified |
+| Strict leak check (`tests/*_test.up`) | Unverified | 0 leaked bytes, 0 bad frees | 0 byte verified |
+| Strict leak check (`benchmarks/*`) | Unverified | 0 leaked bytes, 0 bad frees | 0 byte verified |
+| Strict leak check (`up` compiler itself) | Unverified | 0 leaked bytes (8,768 to 17,209 allocs) | 0 byte verified |
 
 ![Self-Hosted up vs Go Compiler: Memory and Codebase](../assets/bootstrap_footprint_dark.svg#gh-dark-mode-only)
 ![Self-Hosted up vs Go Compiler: Memory and Codebase](../assets/bootstrap_footprint_light.svg#gh-light-mode-only)
@@ -53,20 +53,20 @@ With these optimizations in place, the self-hosted compiler matched or outperfor
 The transition proceeded in 4 incremental phases, each verified against the full language and memory safety suite before moving to the next phase.
 
 1. **Initial self-hosting subset ([`0d88ecd`](https://github.com/KennethanCeyer/up/commit/0d88ecd))**: Built the first self-hosted compiler capable of compiling itself through 3 stages alongside fixed-length arrays, native `up test`, and scaled multi-language benchmarks.
-2. **Modular full-toolchain parity ([`0c78b51`](https://github.com/KennethanCeyer/up/commit/0c78b51), [`2d0b8c8`](https://github.com/KennethanCeyer/up/commit/2d0b8c8), [`9e486b6`](https://github.com/KennethanCeyer/up/commit/9e486b6))**: Split the compiler into modular `.up` files covering lexing, parsing, module loading, type checking, borrow checking, optimization, IR pruning, code generation, linting, documentation generation, package management, REPL, and LSP. Migrated the compiler itself to `camelCase` and zero-copy `readN` scanning, and added a 41-test compiler unit suite, end-to-end toolchain tests, and the production memory gate.
-3. **Runtime and codegen maturation ([`0a5d53e`](https://github.com/KennethanCeyer/up/commit/0a5d53e), [`59a3888`](https://github.com/KennethanCeyer/up/commit/59a3888), [`7e0aaef`](https://github.com/KennethanCeyer/up/commit/7e0aaef), [`6a4ff49`](https://github.com/KennethanCeyer/up/commit/6a4ff49))**: Introduced the inline16 segmented slot table, lock-free M:N `upflow` scheduler, 10-category core built-ins, first-class `tcp`/`udp`/AEAD crypto networking, compile-time `@` annotations with `reflect`, and the built-in thread-safe `mock` module.
-4. **Performance parity, 0-byte leak audit, and Go compiler retirement ([`45bea8c`](https://github.com/KennethanCeyer/up/commit/45bea8c), [`c5b0263`](https://github.com/KennethanCeyer/up/commit/c5b0263))**: Closed all remaining runtime performance gaps against the Go compiler, eliminated every remaining allocator leak across tests, benchmarks, and compiler execution, verified bit-for-bit 3-stage reproducibility, and removed the 72-file Go codebase.
+2. **Modular full-toolchain parity ([`0c78b51`](https://github.com/KennethanCeyer/up/commit/0c78b51), [`2d0b8c8`](https://github.com/KennethanCeyer/up/commit/2d0b8c8), [`9e486b6`](https://github.com/KennethanCeyer/up/commit/9e486b6))**: Split the compiler into modular `.up` files covering lexing, parsing, module loading, type checking, borrow checking, optimization, IR pruning, code generation, linting, documentation generation, package management, REPL, and LSP. Migrated the compiler itself to `camelCase` and zero-copy `readN` scanning, and added a 41 test compiler unit suite, end-to-end toolchain tests, and the production memory gate.
+3. **Runtime and codegen maturation ([`0a5d53e`](https://github.com/KennethanCeyer/up/commit/0a5d53e), [`59a3888`](https://github.com/KennethanCeyer/up/commit/59a3888), [`7e0aaef`](https://github.com/KennethanCeyer/up/commit/7e0aaef), [`6a4ff49`](https://github.com/KennethanCeyer/up/commit/6a4ff49))**: Introduced the inline16 segmented slot table, lock-free M:N `upflow` scheduler, 10 category core built-ins, first-class `tcp`/`udp`/AEAD crypto networking, compile-time `@` annotations with `reflect`, and the built-in thread-safe `mock` module.
+4. **Performance parity, 0 byte leak audit, and Go compiler retirement ([`45bea8c`](https://github.com/KennethanCeyer/up/commit/45bea8c), [`c5b0263`](https://github.com/KennethanCeyer/up/commit/c5b0263))**: Closed all remaining runtime performance gaps against the Go compiler, eliminated every remaining allocator leak across tests, benchmarks, and compiler execution, verified bit-for-bit 3 stage reproducibility, and removed the 72 file Go codebase.
 
 Each milestone preserved backward compatibility with the test suite so regressions could be isolated immediately at the commit level.
 
-## 0-Byte Memory Leak Audit
+## 0 Byte Memory Leak Audit
 
 Memory safety was audited with [`tests/check_leaks.sh`](../../tests/check_leaks.sh) and [`tests/alloc_tracker.c`](../../tests/alloc_tracker.c) under `UP_LEAK_STRICT=1`, which intercepts `malloc`, `calloc`, `realloc`, and `free` and fails the run if any allocation remains live or any invalid free occurs at process exit.
 
 ### Verified Coverage
 
 - **All 18 test suites ([`tests/`](../../tests/))**: Every test binary exited with `live_allocs=0`, `leaked_bytes=0`, and `bad_frees=0`.
-- **All 6 benchmarks ([`benchmarks/`](../../benchmarks/README.md))**: Every benchmark workload, including recursive tree allocation ([`binary_trees`](../../benchmarks/binary_trees/up/main.up)) and 8,000-task concurrency ([`thread_scaling`](../../benchmarks/thread_scaling/up/main.up)), exited with `0` leaked bytes and `0` bad frees.
+- **All 6 benchmarks ([`benchmarks/`](../../benchmarks/README.md))**: Every benchmark workload, including recursive tree allocation ([`binary_trees`](../../benchmarks/binary_trees/up/main.up)) and 8,000 task concurrency ([`thread_scaling`](../../benchmarks/thread_scaling/up/main.up)), exited with `0` leaked bytes and `0` bad frees.
 - **Self-hosted `up` compiler execution**: Running the instrumented compiler itself on `emit-llvm` (8,768 allocations) and `check` (17,209 allocations) exited with `live_allocs=0`, `leaked_bytes=0`, and `bad_frees=0`.
 
 ### Root Causes Resolved During the Audit
@@ -108,9 +108,9 @@ The self-hosted compiler organizes its 20,617 lines into 19 focused modules with
 
 The supporting runtime in [`runtime/`](../../runtime/) consists of 16 hand-written LLVM 18 IR modules ([`core_runtime.ll`](../../runtime/core_runtime.ll) through [`mock.ll`](../../runtime/mock.ll)) pruned per binary so executables link only the runtime functions they actually reach.
 
-## 3-Stage Fixed-Point Verification
+## 3 Stage Fixed-Point Verification
 
-To guarantee that [`src/`](../../src/) reproduces itself bit for bit across consecutive self-hosted compilations, [`src/codegen.up`](../../src/codegen.up) emits deterministic `source_filename` headers independent of temporary file paths or process IDs. Run the 3-stage check as follows:
+To guarantee that [`src/`](../../src/) reproduces itself bit for bit across consecutive self-hosted compilations, [`src/codegen.up`](../../src/codegen.up) emits deterministic `source_filename` headers independent of temporary file paths or process IDs. Run the 3 stage check as follows:
 
 ```bash
 up build -O2 --no-cache -o /tmp/up1 src/main.up
@@ -137,4 +137,4 @@ up test --coverage tests/
 bash tests/check_leaks.sh tests/*_test.up
 ```
 
-This executes all 18 test files (140 test cases, including the 30-case production memory gate in [`tests/memory_gate_test.up`](../../tests/memory_gate_test.up), compiler module unit tests in [`tests/compiler_unit_test.up`](../../tests/compiler_unit_test.up), networking and crypto tests in [`tests/tcp_udp_crypto_test.up`](../../tests/tcp_udp_crypto_test.up), and end-to-end CLI toolchain tests in [`tests/toolchains_test.up`](../../tests/toolchains_test.up)) and confirms 0 leaked bytes across every suite.
+This executes all 18 test files (140 test cases, including the 30 case production memory gate in [`tests/memory_gate_test.up`](../../tests/memory_gate_test.up), compiler module unit tests in [`tests/compiler_unit_test.up`](../../tests/compiler_unit_test.up), networking and crypto tests in [`tests/tcp_udp_crypto_test.up`](../../tests/tcp_udp_crypto_test.up), and end-to-end CLI toolchain tests in [`tests/toolchains_test.up`](../../tests/toolchains_test.up)) and confirms 0 leaked bytes across every suite.

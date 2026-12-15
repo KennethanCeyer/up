@@ -13,10 +13,10 @@
 
 ## Quick Start
 
-Run the built-in 25-feature suite or target individual files with explicit iteration counts, warmup rounds, and target triples:
+Run the built-in 25 feature suite or target individual files with explicit iteration counts, warmup rounds, and target triples:
 
 ```bash
-# Run the built-in 25-feature profile suite (default: -O3, N=10, warmup=2)
+# Run the built-in 25 feature profile suite (default: -O3, N=10, warmup=2)
 up profile
 
 # Profile a single feature file or filter by category/name

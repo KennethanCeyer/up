@@ -4,7 +4,7 @@
 
 ## Primitives and Fluid Numeric Families
 
-The canonical text type is `str`. Standard numeric types are 64-bit `int` and `float`, alongside fixed-width systems types lowered directly to native LLVM integers and floats:
+The canonical text type is `str`. Standard numeric types are 64 bit `int` and `float`, alongside fixed-width systems types lowered directly to native LLVM integers and floats:
 
 - **Integer family:** `int` (`int64`), `uint` (`uint64`), `int4`, `int8`, `int16`, `int32`, `uint4`, `uint8`, `uint16`, `uint32`, `byte`
 - **Floating-point family:** `float` (`float64`), `float32`, `float64`
@@ -125,7 +125,7 @@ Floats in JSON (`1.5`) are not silently truncated by `as? int` (which returns `n
 - `Array[T|N]` enforces exact length `N` at compile time and rejects `.push()` or `.pop()`.
 - Assigning or converting a `List<T>` into `Array[T|N]` (via `arr: Array[int|3] = xs`, `xs.to<Array[int|3]>()`, or `xs.toArray(3)`) automatically cuts extra elements when longer than `N` and zero-pads missing elements when shorter than `N`.
 - Converting back with `arr.to<List<int>>()` produces a growable list copy.
-- Reading a contiguous window without allocating a copy uses `arr.readN(offset, n)` (or `str.readN(offset, n)`), returning a 2-word register view (`Span<T>` / `StrSpan`).
+- Reading a contiguous window without allocating a copy uses `arr.readN(offset, n)` (or `str.readN(offset, n)`), returning a 2 word register view (`Span<T>` / `StrSpan`).
 - All container, buffer, and handle types follow consistent PascalCase naming: `List<T>`, `Array[T|N]`, `Map<K, V>`, `Set<T>`, `Bytes`, `Span<T>`, `StrSpan`, `StrBuf`, `Weak<T>`, `Frozen<T>`, `UpFlow<T>`, `Side<T>` (lowercase `list`, `array`, `bytes`, `upflow`, `side` remain accepted as compatibility aliases).
 
 ```up

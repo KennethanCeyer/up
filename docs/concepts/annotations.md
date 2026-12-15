@@ -46,7 +46,7 @@ At compile time, the `up` compiler collects every `@` annotation across the entr
 
 - `reflect.annotationCount() -> int`: Returns the total number of annotations compiled into the binary as an immediate compile-time integer constant.
 - `reflect.annotationsJson() -> str`: Returns a JSON array describing every compiled annotation, including each invocable function or method's deterministic `callableId`.
-- `reflect.callableId(key: str) -> int`: Resolves the 1-based dispatch ID for an annotated 1-argument function (`"health"`) or 0-arg constructible class method (`"UserController.getUser"`), or `0` if absent.
+- `reflect.callableId(key: str) -> int`: Resolves the 1 based dispatch ID for an annotated 1 argument function (`"health"`) or 0 argument constructible class method (`"UserController.getUser"`), or `0` if absent.
 - `reflect.invokeId(id: int, arg: T) -> bool`: Dispatches directly to the annotated function or class method identified by `id` using an O(1) LLVM `switch` [jump table](https://en.wikipedia.org/wiki/Branch_table), instantiating the enclosing class automatically when invoking a method.
 - `reflect.invoke(key: str, arg: T) -> bool`: Invokes the annotated function or class method named `key` with `arg` and returns `true` when matched.
 

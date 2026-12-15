@@ -1,6 +1,6 @@
 # WebAssembly (`wasm32`) Target
 
-`up` compiles `.up` source files directly to 32-bit [WebAssembly](https://webassembly.org/) (`.wasm`) through LLVM 18 with SIMD128, bulk-memory, and demand-pruned runtime lowering. Both **WASI** (`wasm32-wasi`) for server/edge/CLI runtimes and **zero-import freestanding** (`wasm32-freestanding`) for browser and embedded hosts are supported out of the box.
+`up` compiles `.up` source files directly to 32 bit [WebAssembly](https://webassembly.org/) (`.wasm`) through LLVM 18 with SIMD128, bulk-memory, and demand-pruned runtime lowering. Both **WASI** (`wasm32-wasi`) for server/edge/CLI runtimes and **zero-import freestanding** (`wasm32-freestanding`) for browser and embedded hosts are supported out of the box.
 
 ## Quick Start
 
@@ -76,7 +76,7 @@ Freestanding builds also export `up_wasm_alloc(bytes: i32) -> i32` and `up_wasm_
 | Flag / Alias | Normalized Target | Runtime Mode |
 | --- | --- | --- |
 | `--target wasm32-wasi`, `--target wasm32-wasip1`, `--target wasi` | `wasm32-wasi` | Full WASI Preview 1 (`wasi-libc`, stdio, args, env, clock, random, preopened filesystem) |
-| `--target wasm32`, `--target wasm32-freestanding`, `--target wasm32-unknown-unknown` | `wasm32-freestanding` | Zero-import browser/embedded reactor with built-in bump + 13-bucket free-list allocator |
+| `--target wasm32`, `--target wasm32-freestanding`, `--target wasm32-unknown-unknown` | `wasm32-freestanding` | Zero-import browser/embedded reactor with built-in bump + 13 bucket free-list allocator |
 
 Optimization and tuning options:
 - `-O0`, `-O2`, `-O3`, `-Os`, `-Oz`: selects LLVM 18 optimization level. Non-`-O0` builds automatically enable `-msimd128 -mbulk-memory -mmutable-globals -msign-ext -mnontrapping-fptoint`.
@@ -88,22 +88,22 @@ Optimization and tuning options:
 
 | Feature | WASM Implementation |
 | --- | --- |
-| Primitives, fixed-width numerics, strings, `StrBuf`, `StrSpan` | Native 32-bit pointers with zero-overhead `alwaysinline` `i64 <-> i32` `size_t` bridges and bulk-memory `memcpy`/`memset` |
+| Primitives, fixed-width numerics, strings, `StrBuf`, `StrSpan` | Native 32 bit pointers with zero-overhead `alwaysinline` `i64 <-> i32` `size_t` bridges and bulk-memory `memcpy`/`memset` |
 | Classes, inheritance, `deinit`, `as` / `as?` / `is`, narrowing | Full generational handle runtime with deterministic LIFO `deinit` and runtime type-parent checks |
-| Pure value-graph classes (`no deinit`, non-escaping) | Statically verified **scoped bump arena** with compact 32-bit pointer fields, direct deref, O(1) bulk scope teardown, and slab recycling |
+| Pure value-graph classes (`no deinit`, non-escaping) | Statically verified **scoped bump arena** with compact 32 bit pointer fields, direct deref, O(1) bulk scope teardown, and slab recycling |
 | `List`, `Array`, `Map`, `Set`, `Tuple`, `Record` | Full support with bounds-checked and versioned zero-check loops |
 | Generics, closures, receivers, pipelines, `upquery`, `enum`, `match` | Identical IR lowering as native targets |
 | Structured exceptions (`try` / `catch` / `finally` / `throw`) | Zero-dependency MVP WASM cooperative unwinding (runs on all WASM engines with zero overhead on non-throwing programs) |
 | Concurrency (`up` / `down`, `upflow`, `side` coroutines) | Single-threaded cooperative `upflow` execution and portable yield-buffered `side` coroutines (no x86-64 assembly or POSIX threads required) |
 | Standard library (`json`, `regex`, `crypto`, `time`, `file`, `os`, `math`) | WASI `clock_time_get`, `random_get`, `memory.size`, Linux-to-WASI `open()` flag translation, WASI `stat` & `dirent` offsets, `os.platform() == "wasm32"` |
-| Memory safety & leak verification | Deterministic scope cleanup with 0-byte leak verification (`UP_LEAK_STRICT=1`) |
+| Memory safety & leak verification | Deterministic scope cleanup with 0 byte leak verification (`UP_LEAK_STRICT=1`) |
 
 ## Architecture & Performance Optimizations
 
 1. **Demand-driven IR pruning (`src/wasm_lower.up`)**: Only referenced runtime compatibility helpers and WASI imports are linked into the final `.wasm`, keeping release binaries around 35–43 KiB (smaller than equivalent Rust WASI binaries and ~55x smaller than Go WASI binaries).
 2. **Compact linear memory layout**: Runtime slot pages shrink to 4 KiB (128 slots), stdout buffer shrinks to 2 KiB, and default stack is 32 KiB, allowing compute workloads to fit in just **2 WASM pages (128 KiB)**.
-3. **Scoped bump arena for value-graph classes**: Statically verified classes without `deinit`, inheritance, `Weak<T>`, or cross-scope escape allocate in adaptive 4 KiB -> 64 KiB slabs with 2-instruction bump allocation, compact 4-byte `ptr` fields on `wasm32`, direct pointer dereference, and O(1) bulk scope reset with slab reuse.
-4. **32-bit loop & leaf specialization + per-field TBAA**: Fast versioned loops use native 32-bit WASM induction variables, per-field TBAA metadata enables register promotion across struct updates, and quadratic `int -> float` pure leaf kernels specialize to native `i32` + `f64.convert_i32_s`.
+3. **Scoped bump arena for value-graph classes**: Statically verified classes without `deinit`, inheritance, `Weak<T>`, or cross-scope escape allocate in adaptive 4 KiB -> 64 KiB slabs with 2 instruction bump allocation, compact 4 byte `ptr` fields on `wasm32`, direct pointer dereference, and O(1) bulk scope reset with slab reuse.
+4. **32 bit loop & leaf specialization + per-field TBAA**: Fast versioned loops use native 32 bit WASM induction variables, per-field TBAA metadata enables register promotion across struct updates, and quadratic `int -> float` pure leaf kernels specialize to native `i32` + `f64.convert_i32_s`.
 
 ## Benchmark Comparison (wasm32-wasi: `up` vs C, Rust, Go)
 
@@ -121,4 +121,4 @@ Measured on Node.js v24 (V8 TurboFan WASI) with identical algorithms, byte-for-b
 | `spectral_norm` | 533.4 ms / **128 KiB (2p)** / 40.2 KiB | 500.5 ms / 128 KiB (2p) / 26.3 KiB | 430.4 ms / 1088 KiB (17p) / 62.1 KiB | 951.7 ms / 8192 KiB (128p) / 2337.0 KiB |
 | `nbody` | 1378.3 ms / **128 KiB (2p)** / 40.9 KiB | 1084.5 ms / 64 KiB (1p) / 23.9 KiB | 921.6 ms / 1088 KiB (17p) / 63.2 KiB | 1653.9 ms / 8192 KiB (128p) / 2338.0 KiB |
 
-Across the 4-benchmark geometric mean, `up` achieves **1.32x faster execution than C**, **1.09x faster execution than Rust**, and **4.54x faster execution than Go**, while using **6.2x less peak linear memory than Rust** and **39.9x less peak linear memory than Go**.
+Across the 4 benchmark geometric mean, `up` achieves **1.32x faster execution than C**, **1.09x faster execution than Rust**, and **4.54x faster execution than Go**, while using **6.2x less peak linear memory than Rust** and **39.9x less peak linear memory than Go**.

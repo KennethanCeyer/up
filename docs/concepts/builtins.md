@@ -22,7 +22,7 @@
 | `chr(cp)` | Encodes a Unicode scalar value (`0..0x10FFFF`) into a UTF-8 `str` (`""` if invalid) | Rust `char::from_u32`, Go `string(rune)` |
 | `ord(s)` | Decodes the first UTF-8 codepoint of `s` (`0` if empty) | Rust `s.chars().next()`, Go `utf8.DecodeRuneInString` |
 | `typeof(x)` | Returns the static type name string of `x` | Go `reflect.TypeOf` |
-| `hash(x)` | Returns a deterministic 64-bit hash (`int`, `float`, `bool`, `str`, `list`, `Map`) | Rust `Hash` |
+| `hash(x)` | Returns a deterministic 64 bit hash (`int`, `float`, `bool`, `str`, `list`, `Map`) | Rust `Hash` |
 | `formatFloat(x, prec)` | Formats `float` with `prec` decimal digits | Go `strconv.FormatFloat` |
 
 ## 3. Comparison and Math Primitives

@@ -66,7 +66,7 @@ All four example apps under [examples/android/](../../examples/android/) compile
 | Flutter Counter | [flutter_counter.up](../../examples/android/flutter_counter.up) | ~224 KB | `scaffold`, `center`, `card`, FAB, Light/Dark toggle, action history |
 | Android Widgets | [android_widgets.up](../../examples/android/android_widgets.up) | ~252 KB | `switchToggle`, `checkbox`, `radioGroup`, `slider`, `progress`, `input`, `AlertDialog`, `Snackbar`, `BottomNav` |
 | Interactive TODO | [todo_app.up](../../examples/android/todo_app.up) | ~288 KB | Progress summary, `EditText` input, Add/FAB, strikethrough completion, filter `chip`s, search, delete |
-| Complex Dashboard | [complex_dashboard.up](../../examples/android/complex_dashboard.up) | ~272 KB | `stack` + `positioned` badge, 2-column `grid`, segmented `tabs`, native `Canvas` `barChart`, drawer, `wrap` chips, `listTile`, nested 3x2 grid |
+| Complex Dashboard | [complex_dashboard.up](../../examples/android/complex_dashboard.up) | ~272 KB | `stack` + `positioned` badge, 2 column `grid`, segmented `tabs`, native `Canvas` `barChart`, drawer, `wrap` chips, `listTile`, nested 3x2 grid |
 
 See [examples/android/README.md](../../examples/android/README.md) for build prerequisites and step-by-step emulator instructions.
 
@@ -79,7 +79,7 @@ When an Android app needs direct access to Android SDK APIs (`Activity`, `Shared
 
 See [uptrans Android Ecosystem Interop Guide](../../uptrans/docs/android_interop.md) for full examples, SDK mapping tables, and Gradle setup.
 
-## Android 4-Stack Performance Benchmarks
+## Android 4 Stack Performance Benchmarks
 
 Measured on an isolated GCP `n2-standard-8` (Intel Ice Lake, 8 vCPU, 31.3 GiB RAM) running KVM-accelerated Android 14 (API 34 `x86_64`, 4 vCPU, 4 GiB RAM) with `am force-stop`, `pm clear`, `dumpsys gfxinfo reset`, `am kill-all`, and host page-cache drops before every trial. All four stacks render the identical TODO widget tree and verify byte-for-byte parity checksums (`ui_chk=491475398`, `energy=-0.169096567`, `trees_chk=3222190`, `json_chk=510850816`):
 

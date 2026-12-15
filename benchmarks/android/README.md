@@ -1,4 +1,4 @@
-# Android 4-Stack Benchmarks (`up` vs Native C++ NDK, Kotlin, and Flutter)
+# Android 4 Stack Benchmarks (`up` vs Native C++ NDK, Kotlin, and Flutter)
 
 This directory contains the complete, reproducible source code, APK build scripts, and isolated measurement harness comparing `up` against **Native Android Kit (C++17 NDK)**, **Kotlin Android (ART)**, and **Flutter 3 Release (AOT Dart)** on identical Android workloads with byte-for-byte verified output parity.
 
@@ -20,11 +20,11 @@ All measurements in [`results.json`](./results.json) were collected on a dedicat
 ## Fairness, Parity & Cleanup Protocol
 
 1. **Identical Workloads Across All 4 Stacks:**
-   - **UI State + List Re-Render (`--es bench ui`):** Starts with 50 TODO items in a `Scaffold` containing a summary card, progress bar, 3 filter chips (`All`, `Active`, `Done`), and a scrollable column of `CheckBox` + priority `Badge` rows. Over 100 consecutive `Choreographer` / `SchedulerBinding` frames, each frame appends a new item (`51..150`), toggles item `(k * 7) % len`, rotates the filter (`all` -> `active` -> `done`), rebuilds the visible widget tree, and updates a rolling 31-bit checksum. All 4 stacks must match **`ui_chk = 491475398`**.
+   - **UI State + List Re-Render (`--es bench ui`):** Starts with 50 TODO items in a `Scaffold` containing a summary card, progress bar, 3 filter chips (`All`, `Active`, `Done`), and a scrollable column of `CheckBox` + priority `Badge` rows. Over 100 consecutive `Choreographer` / `SchedulerBinding` frames, each frame appends a new item (`51..150`), toggles item `(k * 7) % len`, rotates the filter (`all` -> `active` -> `done`), rebuilds the visible widget tree, and updates a rolling 31 bit checksum. All 4 stacks must match **`ui_chk = 491475398`**.
    - **On-Device Compute (`--es bench compute`):** Runs 1 warmup + 5 measured iterations (reporting per-kernel medians) of:
-     - `nbody` (5-body symplectic integrator, `500,000` steps) -> **`energy = -0.169096567`**
+     - `nbody` (5 body symplectic integrator, `500,000` steps) -> **`energy = -0.169096567`**
      - `binary_trees` (recursive allocation, traversal, and deallocation, `maxDepth = 14`, no custom node pools) -> **`trees_chk = 3222190`**
-     - `todo_json` (50-item TODO JSON array serialization, `2,000` cycles) -> **`json_chk = 510850816`**
+     - `todo_json` (50 item TODO JSON array serialization, `2,000` cycles) -> **`json_chk = 510850816`**
 2. **Strict Pre-Run Cleanup (Zero Cache/Warmup Contamination):**
    Before every single cold-start, UI, and compute trial, [`run_android_bench.py`](./run_android_bench.py) executes:
    - `adb shell am force-stop <pkg>`
@@ -36,12 +36,12 @@ All measurements in [`results.json`](./results.json) were collected on a dedicat
 3. **Sample Sizes & Aggregation:**
    - Cold start: median of 7 clean launches (`am start -W -S`, window/transition/animator scales set to `0`, unlocked display).
    - Idle memory: median of 3 clean launches measured 2.5 s after startup via `dumpsys meminfo <pkg>` and `/proc/<pid>/status`.
-   - 100-frame UI & on-device compute: median across 3 clean app launches per stack.
+   - 100 frame UI & on-device compute: median across 3 clean app launches per stack.
 
 ## Measured Results
 
-![Android 4-Stack Benchmarks](../../docs/assets/bench_android_dark.svg#gh-dark-mode-only)
-![Android 4-Stack Benchmarks](../../docs/assets/bench_android_light.svg#gh-light-mode-only)
+![Android 4 Stack Benchmarks](../../docs/assets/bench_android_dark.svg#gh-dark-mode-only)
+![Android 4 Stack Benchmarks](../../docs/assets/bench_android_light.svg#gh-light-mode-only)
 
 ### Startup, Footprint & Packaging
 
@@ -52,7 +52,7 @@ All measurements in [`results.json`](./results.json) were collected on a dedicat
 | **Kotlin Android (ART)** | 1,344.4 KB | 1,344.4 KB | 761 ms | 33.3 MB | 26.9 MB | 34.7 MB |
 | **Flutter 3 Release (AOT Dart)** | 16,235.7 KB | 30,859.8 KB | 904 ms | 65.6 MB | 40.3 MB | 74.9 MB |
 
-### 100-Frame UI State + List Re-Render (`chk = 491475398`)
+### 100 Frame UI State + List Re-Render (`chk = 491475398`)
 
 | Stack | Build Median / Frame | Build p95 / Frame | `gfxinfo` p50 | `gfxinfo` p95 | Post-UI Total PSS | Native `memLive` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -88,7 +88,7 @@ benchmarks/android/
   results.json           Checked-in raw measurements & hardware metadata
 ```
 
-Reproduce the full 4-stack Android benchmark and regenerate the SVG charts on any Linux x86-64 host with KVM, Android SDK/NDK, `kotlinc`, Flutter, and `up`:
+Reproduce the full 4 stack Android benchmark and regenerate the SVG charts on any Linux x86-64 host with KVM, Android SDK/NDK, `kotlinc`, Flutter, and `up`:
 
 ```bash
 python3 -u benchmarks/android/run_android_bench.py

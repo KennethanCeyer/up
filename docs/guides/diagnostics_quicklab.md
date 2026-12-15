@@ -19,7 +19,7 @@ flowchart LR
 The lab uses two runnable programs in `examples/quicklab_diagnostics/` that compute the exact same verified output:
 
 - **Baseline**: [pipeline_slow.up](../../examples/quicklab_diagnostics/pipeline_slow.up) — computes a pairwise XOR score with a nested loop in `scoreHotspot()` and builds a CSV summary with repeated string concatenation in `formatReport()`.
-- **Optimized**: [pipeline_fast.up](../../examples/quicklab_diagnostics/pipeline_fast.up) — replaces the quadratic scan with a 64-bucket frequency histogram and switches `formatReport()` to `StrBuf`.
+- **Optimized**: [pipeline_fast.up](../../examples/quicklab_diagnostics/pipeline_fast.up) — replaces the quadratic scan with a 64 bucket frequency histogram and switches `formatReport()` to `StrBuf`.
 
 Verify both produce identical output first:
 
@@ -39,7 +39,7 @@ Start by measuring the baseline across multiple runs and generating a monochrome
 # Save a named baseline snapshot
 up profile save quicklab-before -n 10 -w 2 -O3 examples/quicklab_diagnostics/pipeline_slow.up
 
-# Render Dark & Light distribution charts from the 25-feature baseline snapshot
+# Render Dark & Light distribution charts from the 25 feature baseline snapshot
 up profile chart v0.1.0-native-features -o docs/assets/profile_chart
 ```
 
@@ -143,7 +143,7 @@ up trace inspect <pid>
 
 ## Step 5: Optimize and Verify with Before/After Diff Charts
 
-Switch to `pipeline_fast.up` (O(N) 64-bucket histogram in `scoreHotspot()` and `StrBuf` in `formatReport()`), capture the new snapshot, and render a diverging diff chart:
+Switch to `pipeline_fast.up` (O(N) 64 bucket histogram in `scoreHotspot()` and `StrBuf` in `formatReport()`), capture the new snapshot, and render a diverging diff chart:
 
 ```bash
 up profile save quicklab-after -n 10 -w 2 -O3 examples/quicklab_diagnostics/pipeline_fast.up

@@ -35,9 +35,9 @@ All results below and in [results.json](./results.json) were collected on a sing
    - `binary_trees`: `minDepth=4`, `maxDepth=16`, `stretchDepth=17`, single-threaded recursive allocation, checksum traversal, and deallocation (`malloc`/`free` in C/C++, `Box` in Rust, lexical scopes in `up`, GC in Go/C#/Kotlin/Python). No custom arenas or node pools in any language.
    - `fannkuch_redux`: `N=10`, identical permutation-flipping inner loop across all 8 languages (`73196` / `Pfannkuchen(10) = 38`).
    - `mandelbrot_mt`: `4000x4000`, `maxIter=50`, 4 equal horizontal bands combined with XOR checksum.
-   - `nbody`: 5-body [symplectic integrator](https://en.wikipedia.org/wiki/Symplectic_integrator), `5,000,000` steps, `dt=0.01`, matching 9-decimal start and end energy (`-0.169075164`, `-0.169096567`).
+   - `nbody`: 5 body [symplectic integrator](https://en.wikipedia.org/wiki/Symplectic_integrator), `5,000,000` steps, `dt=0.01`, matching 9 decimal start and end energy (`-0.169075164`, `-0.169096567`).
    - `spectral_norm`: `N=2000`, 10 [power iterations](https://en.wikipedia.org/wiki/Power_iteration) of `evalA` / `evalAu` / `evalAtu`, matching `1.274224153`.
-   - `thread_scaling`: `N in {1000, 2000, 4000, 8000, 16000}` concurrent tasks, each executing a 2,000-iteration data-dependent [LCG](https://en.wikipedia.org/wiki/Linear_congruential_generator) + [xorshift](https://en.wikipedia.org/wiki/Xorshift) loop, summed after joining all tasks.
+   - `thread_scaling`: `N in {1000, 2000, 4000, 8000, 16000}` concurrent tasks, each executing a 2,000 iteration data-dependent [LCG](https://en.wikipedia.org/wiki/Linear_congruential_generator) + [xorshift](https://en.wikipedia.org/wiki/Xorshift) loop, summed after joining all tasks.
 2. **Standard library only:** No third-party packages, crates, or external runtimes. In `thread_scaling`, languages with built-in M:N schedulers use their standard concurrency primitive (`up` `upflow`, Go goroutines, C# `Task.Run`, Kotlin JDK 21 virtual threads), while languages without a stdlib M:N runtime use standard OS threads (`C++` `std::thread`, `Rust` `std::thread`, `Python` `threading.Thread`).
 3. **Byte-for-byte output verification:** Every runner asserts that every language produces the exact same stdout or parity checksum before recording timings or memory.
 4. **Standard release flags:**
@@ -53,7 +53,7 @@ All results below and in [results.json](./results.json) were collected on a sing
 ## Running
 
 ```bash
-# Run the complete isolated campaign (up, upx, wasm32-wasi, and Android 4-stack)
+# Run the complete isolated campaign (up, upx, wasm32-wasi, and Android 4 stack)
 python3 -u benchmarks/run_all_isolated.py
 
 # Regenerate all monochrome Light/Dark SVG charts from checked-in JSON baselines
@@ -81,7 +81,7 @@ UP_BIN=$(which up) up run benchmarks/wasm_run.up
 | **Kotlin** (`2.1.10` / JDK 21) | 454.8 ms / 45.4 MB | 637.8 ms / 44.5 MB | 304.6 ms / 43.5 MB | 221.5 ms / 319.9 MB | 645.3 ms / 42.9 MB |
 | **Python** (`3.12.3`) | 21.11 s / 10.4 MB | 21.25 s / 10.6 MB | 5.60 s / 10.0 MB | 1.61 s / 18.0 MB | 40.65 s / 10.4 MB |
 
-### Lightweight Thread Scaling (`1K` to `16K` Tasks, 2,000-step Data-Dependent Work/Task)
+### Lightweight Thread Scaling (`1K` to `16K` Tasks, 2,000 step Data-Dependent Work/Task)
 
 | Language | 1K Tasks | 4K Tasks | 16K Tasks | 16K Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -116,7 +116,7 @@ All 4 languages are compiled with release optimizations (`up -O3`, `zig cc -O3 -
 | **Rust** (`wasm32-wasip1 -O3 LTO`) | 261.2 ms / 5.1 MiB (81p) / 39.6 KiB | **196.0 ms** / 1088 KiB (17p) / 41.1 KiB | 210.8 ms / 1088 KiB (17p) / 62.1 KiB | **323.8 ms** / 1088 KiB (17p) / 63.2 KiB |
 | **Go** (`wasip1/wasm -s -w`) | 2,807.1 ms / 49.4 MiB (791p) / 2,283.0 KiB | 483.6 ms / 25.4 MiB (407p) / 2,281.8 KiB | 359.6 ms / 25.4 MiB (407p) / 2,281.3 KiB | 554.3 ms / 25.4 MiB (407p) / 2,282.6 KiB |
 
-### Android 4-Stack Summary (`up` vs Native C++ NDK, Kotlin, and Flutter)
+### Android 4 Stack Summary (`up` vs Native C++ NDK, Kotlin, and Flutter)
 
 Measured on Android 14 (API 34 `x86_64` KVM, 4 vCPU, 4 GiB RAM) on the same isolated GCP `n2-standard-8` host. See [benchmarks/android/README.md](./android/README.md) for the complete breakdown, memory metrics (`PSS`, `Private Dirty`, `VmRSS`, `VmHWM`), `gfxinfo` percentiles, and per-kernel timings.
 

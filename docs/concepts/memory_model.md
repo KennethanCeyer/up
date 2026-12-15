@@ -1,6 +1,6 @@
 # Memory Model
 
-`up` reclaims heap memory without a [tracing garbage collector](https://en.wikipedia.org/wiki/Tracing_garbage_collection) and without [reference counting](https://en.wikipedia.org/wiki/Reference_counting). The memory engine combines 4 mechanisms: [lexical scope](https://en.wikipedia.org/wiki/Scope_%28computer_science%29#Lexical_scope) lifetimes, automatic scope promotion, immediate reclamation via 1-bit uniqueness and detached micro-regions ([region-based memory management](https://en.wikipedia.org/wiki/Region-based_memory_management)), and non-owning generational `Weak<T>` ([weak reference](https://en.wikipedia.org/wiki/Weak_reference)) handles.
+`up` reclaims heap memory without a [tracing garbage collector](https://en.wikipedia.org/wiki/Tracing_garbage_collection) and without [reference counting](https://en.wikipedia.org/wiki/Reference_counting). The memory engine combines 4 mechanisms: [lexical scope](https://en.wikipedia.org/wiki/Scope_%28computer_science%29#Lexical_scope) lifetimes, automatic scope promotion, immediate reclamation via 1 bit uniqueness and detached micro-regions ([region-based memory management](https://en.wikipedia.org/wiki/Region-based_memory_management)), and non-owning generational `Weak<T>` ([weak reference](https://en.wikipedia.org/wiki/Weak_reference)) handles.
 
 Because no tracing collector scans the global heap and no atomic reference counts run on every copy, release timing stays deterministic (note that promoting or freeing a large object graph still incurs synchronous traversal cost on the calling thread). Ordinary heap handle dereferences validate a generation counter so dangling handles trap cleanly rather than corrupting memory, while zero-copy `Span<T>` and `StrSpan` views (`{ ptr, len }`) rely on compile-time borrow checking.
 
@@ -60,11 +60,11 @@ In `buildConfig`, `scratch` is released when the function returns while the retu
 
 Lexical block exit handles short-lived allocations cleanly, but long-lived scopes (such as an event loop, a server main function, or a persistent `Map` cache) do not exit until the program finishes. If overwriting `cache["hot"]` left every displaced object attached to `main`'s scope, memory would grow without bound.
 
-To reclaim displaced objects immediately without adding reference counters, `up` tracks ownership metadata directly inside a thread-local 32-byte slot table ([`runtime/core_runtime.ll`](../../runtime/core_runtime.ll)).
+To reclaim displaced objects immediately without adding reference counters, `up` tracks ownership metadata directly inside a thread-local 32 byte slot table ([`runtime/core_runtime.ll`](../../runtime/core_runtime.ll)).
 
 ### Internal Layout: Handle, Slot, Scope, and Micro-Region
 
-Every managed heap value in `up` is a 64-bit handle pointing into a 32-byte `UpSlot` entry:
+Every managed heap value in `up` is a 64 bit handle pointing into a 32 byte `UpSlot` entry:
 
 ```text
 64-bit Handle (passed by value in a register)
@@ -159,7 +159,7 @@ At end of '}' : Scope +2 tears down -> Slot #5 freed right away
 
 ### 3. Strong Cycles and Detached Micro-Regions (`owner_scope < 0`)
 
-1-bit uniqueness alone cannot free a **strong [reference cycle](https://en.wikipedia.org/wiki/Circular_reference)** such as a parent and child pointing at each other (`parent.left = child; child.right = parent`) or a cyclic AST/DOM subgraph. Because both nodes hold strong pointers to each other, their `unique` bits are cleared to `0`, so the runtime cannot blindly free one node without checking the rest of the cycle.
+1 bit uniqueness alone cannot free a **strong [reference cycle](https://en.wikipedia.org/wiki/Circular_reference)** such as a parent and child pointing at each other (`parent.left = child; child.right = parent`) or a cyclic AST/DOM subgraph. Because both nodes hold strong pointers to each other, their `unique` bits are cleared to `0`, so the runtime cannot blindly free one node without checking the rest of the cycle.
 
 If the runtime simply promoted `parent` and `child` into `main`'s lexical scope (`owner_scope = +1`), overwriting `cache["hot"]` in a loop would leak every old cycle until `main` returned.
 
@@ -377,7 +377,7 @@ func containerRelease() {
 Some patterns intentionally avoid keeping targets alive: event observer lists, weak caches, and secondary index maps. Because every handle in `up` already carries a `(slot_idx, generation)` pair, `Weak<T>` requires no heap control block and no reference counter.
 
 - `weak(x)` creates a `Weak<T>` without promoting `x` and without clearing `x`'s `unique` bit.
-- `w.isAlive()` checks the slot's live flag and 32-bit generation counter.
+- `w.isAlive()` checks the slot's live flag and 32 bit generation counter.
 - `w.lock()` returns `T?` if the target is still alive, or `nil` if the target has been reclaimed (including after the slot index has been reused by a newer object).
 
 ```up
@@ -435,7 +435,7 @@ Both `take(obj.field)` and `map.take(key)` leave zero residual handles (`memLive
 
 ## Runtime Verification via Generational Handles
 
-Every managed heap object is referenced through a 64-bit generational handle. The low 32 bits index a thread-local slot table of 32-byte entries, and the high 32 bits hold a generation counter whose top bit marks liveness. Destroying a slot clears the live bit, increments the generation counter, and returns the slot index to a freelist for reuse.
+Every managed heap object is referenced through a 64 bit generational handle. The low 32 bits index a thread-local slot table of 32 byte entries, and the high 32 bits hold a generation counter whose top bit marks liveness. Destroying a slot clears the live bit, increments the generation counter, and returns the slot index to a freelist for reuse.
 
 On dereference, the runtime verifies that the slot index is in bounds, that the generation matches, and that the dynamic type matches (or is a subtype of) the expected type. Even after aggressive slot reuse ([ABA problem](https://en.wikipedia.org/wiki/ABA_problem) scenarios), a stale handle fails the generation check and stops execution with a file, line, column, and stacktrace.
 
@@ -534,9 +534,9 @@ Every memory strategy without tracing GC and without reference counting has clea
 - **Same-scope multi-root sharing**: If a single object is stored simultaneously into two independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits. Using `Weak<T>` on secondary indices, explicit `take()` handoffs, or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
 - **`.detach()` scope contract**: Calling `f.detach()` settles a linear `upflow` and discards its result, reclaiming any unclaimed payload and task box atomically with zero leaked bytes. `upflow` tasks are registered on the enclosing **function scope** (`fnScope`), so inner `{ ... }` blocks exit without waiting on detached tasks, already-finished detached tasks are recycled immediately inside long-running loops, and any still-running detached task finishes before the enclosing function returns so thread-local task slabs stay safe.
 - **Synchronous graph traversal cost**: While there are no global stop-the-world GC pauses, promoting or reclaiming a large cyclic or tree subgraph executes synchronously on the thread that triggers the overwrite or scope exit.
-- **31-bit per-slot generation counter**: Ordinary heap handles check a 31-bit generation counter (plus 1 alive bit, skipping 0) on dereference. After 2,147,483,647 reuses of the exact same slot index, generation numbers wrap; `Span<T>` / `StrSpan` views carry `{ ptr, len }` without runtime generation tags and rely on compile-time borrow checking.
+- **31 bit per-slot generation counter**: Ordinary heap handles check a 31 bit generation counter (plus 1 alive bit, skipping 0) on dereference. After 2,147,483,647 reuses of the exact same slot index, generation numbers wrap; `Span<T>` / `StrSpan` views carry `{ ptr, len }` without runtime generation tags and rely on compile-time borrow checking.
 - **Parallel heap access**: The current runtime stores slots on thread-local tables to avoid lock contention during allocation and dereference. Passing dynamic `str` values across `up` clones a task-owned copy cleaned up on task exit, while heap handles and `Weak<T>` are rejected across thread boundaries with `E_NOT_SENDABLE`.
-- **Slot indirection cost**: Checking generational safety on class handles requires an indirection through the 32-byte slot table.
+- **Slot indirection cost**: Checking generational safety on class handles requires an indirection through the 32 byte slot table.
 
 ## Guaranteed Cleanup (`out`, `with`) and Immutability (`Frozen<T>`)
 
@@ -556,8 +556,8 @@ To enforce read-only access statically, `freeze(expr)` returns a distinct `Froze
 
 ## Gate Verification and Examples
 
-- [tests/memory_gate_test.up](../../tests/memory_gate_test.up): 30-case production memory gate covering ownership, aliasing, cycles, `Weak<T>`, `out`/`with`/`try`, compile-time rejections, and runtime traps.
-- [tests/memory_stress_test.up](../../tests/memory_stress_test.up): 300,000-iteration scaling stress and adversarial non-leak safety suite verifying constant `memLive()`, `memStrLive()`, `memScopeSlots()`, `memScopeRegions()`, and `mapCap()`.
+- [tests/memory_gate_test.up](../../tests/memory_gate_test.up): 30 case production memory gate covering ownership, aliasing, cycles, `Weak<T>`, `out`/`with`/`try`, compile-time rejections, and runtime traps.
+- [tests/memory_stress_test.up](../../tests/memory_stress_test.up): 300,000 iteration scaling stress and adversarial non-leak safety suite verifying constant `memLive()`, `memStrLive()`, `memScopeSlots()`, `memScopeRegions()`, and `mapCap()`.
 - [tests/long_running_retention_test.up](../../tests/long_running_retention_test.up): long-running server retention suite covering fixed-size order books, semantic equivalence across helper refactors, explicit `take()` handoffs, compiler error recovery, and LSP `didClose` cleanup.
 - [tests/compile_safety_test.up](../../tests/compile_safety_test.up): dedicated compile-time negative test suite for `E_BORROW_ESCAPE`, `E_BORROW_MUT`, `E_NOT_SENDABLE`, `E_FLOW_UNHANDLED`, `E_FLOW_CONSUMED`, `E_USE_AFTER_DROP`, `E_DOUBLE_DROP`, `E_FROZEN_MUT`, and `E_WITH_NO_CLOSE`.
 - [tests/diagnostics_and_spec_test.up](../../tests/diagnostics_and_spec_test.up): unified CLI/LSP diagnostic span, Unicode/UTF-16 range, Levenshtein `help:` suggestion, and specification parity suite.

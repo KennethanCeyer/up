@@ -78,10 +78,10 @@ Parameters and return types in `@c.extern` and `@c.callback` follow standard C A
 
 | `up` Type | C / LLVM ABI Type | Notes |
 | --- | --- | --- |
-| `int8`, `uint8`, `byte` | `int8_t`, `uint8_t` (`i8`) | Exact 8-bit integer |
-| `int16`, `uint16` | `int16_t`, `uint16_t` (`i16`) | Exact 16-bit integer |
-| `int32`, `uint32` | `int32_t`, `uint32_t` (`i32`) | Exact 32-bit integer |
-| `int64`, `uint64`, `int` | `int64_t`, `uint64_t` (`i64`) | 64-bit integer |
+| `int8`, `uint8`, `byte` | `int8_t`, `uint8_t` (`i8`) | Exact 8 bit integer |
+| `int16`, `uint16` | `int16_t`, `uint16_t` (`i16`) | Exact 16 bit integer |
+| `int32`, `uint32` | `int32_t`, `uint32_t` (`i32`) | Exact 32 bit integer |
+| `int64`, `uint64`, `int` | `int64_t`, `uint64_t` (`i64`) | 64 bit integer |
 | `float32` | `float` (`float`) | IEEE 754 single precision |
 | `float64`, `float` | `double` (`double`) | IEEE 754 double precision |
 | `bool` | `i1` / `int32` | Zero-extended to integer where C expects `int` |
@@ -93,7 +93,7 @@ Parameters and return types in `@c.extern` and `@c.callback` follow standard C A
 
 Two types separate non-owning addresses from owned allocations:
 
-- **`Ptr`**: A raw 64-bit pointer value. `Ptr` is copyable, sendable across threads, and never freed automatically. Construct pointers with `c.null()`, `c.ptr(addr)`, `c.fnPtr(callback)`, `mem.ptr()`, `bytes.ptr()`, or `structVal.cPtr()`.
+- **`Ptr`**: A raw 64 bit pointer value. `Ptr` is copyable, sendable across threads, and never freed automatically. Construct pointers with `c.null()`, `c.ptr(addr)`, `c.fnPtr(callback)`, `mem.ptr()`, `bytes.ptr()`, or `structVal.cPtr()`.
 - **`CMem`**: A scope-owned heap buffer returned by `c.alloc(size)` (zero-initialized) or `c.utf16(s)` (NUL-terminated UTF-16LE). Exiting the enclosing lexical scope frees the buffer automatically with zero leaked bytes.
 
 ### Pointer and Buffer Operations
@@ -124,10 +124,10 @@ Key methods on `Ptr` (and forwarded directly on `CMem`):
 | Method | Signature | Description |
 | --- | --- | --- |
 | `isNull()` | `() -> bool` | Returns `true` when the address is `0` |
-| `addr()` | `() -> int` | Converts the pointer address to a 64-bit integer |
+| `addr()` | `() -> int` | Converts the pointer address to a 64 bit integer |
 | `offset(bytes)` | `(int) -> Ptr` | Returns a pointer shifted by `bytes` |
 | `readI8` / `readU8` / `readI16` / `readU16` / `readI32` / `readU32` / `readI64` | `(off: int) -> int` | Reads a fixed-width integer at byte offset `off` |
-| `readF32` / `readF64` | `(off: int) -> float` | Reads a 32-bit or 64-bit floating-point value at `off` |
+| `readF32` / `readF64` | `(off: int) -> float` | Reads a 32 bit or 64 bit floating-point value at `off` |
 | `readPtr(off)` | `(int) -> Ptr` | Reads a pointer-sized field at `off` |
 | `readStr()` / `readStrN(n)` | `() -> str` / `(int) -> str` | Copies a NUL-terminated or length-bounded UTF-8 string into the current scope |
 | `readUtf16()` / `readUtf16N(units)` | `() -> str` / `(int) -> str` | Decodes UTF-16LE (including surrogate pairs) into a scope-owned UTF-8 `str` |
@@ -156,7 +156,7 @@ func winPathExists(p: str) -> bool {
 
 ## 3. C-Compatible Structs (`@c.struct`)
 
-Annotate a `class` with `@c.struct` to give it standard C struct layout, field alignment, and padding. Add `packed = true` for 1-byte packed binary headers and protocol frames.
+Annotate a `class` with `@c.struct` to give it standard C struct layout, field alignment, and padding. Add `packed = true` for 1 byte packed binary headers and protocol frames.
 
 ```up
 import c

@@ -10,7 +10,7 @@ This document records reproducible per-feature and macro performance baselines g
 | `v0.1.0-native-macros` | `cb217e5` | `native` | `-O3` | 5 (1) | 4 | `up profile save v0.1.0-native-macros -n 5 -w 1 -O3 --no-cache benchmarks/*/up/main.up` |
 | `v0.1.0-wasm-features` | `cb217e5` | `wasm32-wasi` | `-O3` | 5 (1) | 25 | `up profile save v0.1.0-wasm-features --target wasm32-wasi -n 5 -w 1 -O3 --no-cache benchmarks/profile/features_prof.up` |
 
-- **Environment**: Linux (`x86_64`), AMD Ryzen 9 3900X (12-Core), `up 0.1.0` (LLVM 18), Node.js v24 WASI.
+- **Environment**: Linux (`x86_64`), AMD Ryzen 9 3900X (12 Core), `up 0.1.0` (LLVM 18), Node.js v24 WASI.
 - **Leak Guarantee**: Every single profiled case verified `Leak = 0` after each iteration scope exit.
 
 ## 1. Per-Feature Performance Matrix (Native `-O3`, N = 10)
@@ -18,8 +18,8 @@ This document records reproducible per-feature and macro performance baselines g
 Suite: [`benchmarks/profile/features_prof.up`](../benchmarks/profile/features_prof.up) (cold compile: `2660.3 ms`, stripped binary: `159.3 KiB`).
 
 <p align="center">
-  <img src="./assets/profile_chart_dark.svg#gh-dark-mode-only" width="680" alt="25-feature latency distribution chart dark" />
-  <img src="./assets/profile_chart_light.svg#gh-light-mode-only" width="680" alt="25-feature latency distribution chart light" />
+  <img src="./assets/profile_chart_dark.svg#gh-dark-mode-only" width="680" alt="25 feature latency distribution chart dark" />
+  <img src="./assets/profile_chart_light.svg#gh-light-mode-only" width="680" alt="25 feature latency distribution chart light" />
 </p>
 
 | Category | Case | Workload | N | Min (ms) | Mean (ms) | Median (ms) | P95 (ms) | Max (ms) | StdDev (ms) | Peak RSS (KiB) | Leak |
