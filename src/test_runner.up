@@ -16,6 +16,17 @@ func trResolveSelfBin() -> str {
     args = os.args()
     if len(args) == 0 { return "" }
     exe = args[0]
+    if os.platform() == "windows" {
+        if exe.contains("\\") || exe.contains("/") || exe.contains(":") {
+            return exe
+        }
+        wOut = process.capture("where " + exe + " 2>NUL")
+        wLines = wOut.split("\n")
+        if len(wLines) > 0 && wLines[0].trim() != "" {
+            return wLines[0].trim()
+        }
+        return exe
+    }
     if exe.startsWith("/") { return exe }
     if exe.contains("/") {
         absP = process.capture("realpath -e " + exe + " 2>/dev/null").trim()
@@ -35,25 +46,62 @@ func trCountLines(s: str) -> int {
     return c
 }
 
+func trWalkDir(dir: str, out: list<str>) {
+    entries = file.listDir(dir)
+    for i in range(len(entries)) {
+        name = entries[i]
+        if name == "" || name == ".git" { continue }
+        full = dir + "/" + name
+        if file.isDir(full) {
+            trWalkDir(full, out)
+        } else if name.endsWith("_test.up") {
+            out.push(full)
+        }
+    }
+}
+
+func trStrLess(a: str, b: str) -> bool {
+    na = len(a)
+    nb = len(b)
+    n = na
+    if nb < n { n = nb }
+    for i in range(n) {
+        ba = a.byteAt(i)
+        bb = b.byteAt(i)
+        if ba != bb { return ba < bb }
+    }
+    return na < nb
+}
+
 func trDiscoverFiles(targets: list<str>) -> list<str> {
     out = list<str>()
     if len(targets) == 0 {
         targets.push(".")
     }
     for i in range(len(targets)) {
-        t = targets[i]
+        t = targets[i].replace("\\", "/")
+        while len(t) > 1 && t.endsWith("/") {
+            t = t.slice(0, len(t) - 1)
+        }
         if t.endsWith(".up") && file.exists(t) {
             out.push(t)
             continue
         }
-        found = process.capture("find " + t + " -name '*_test.up' -not -path '*/.git/*' | sort")
-        lines = found.split("\n")
-        for j in range(len(lines)) {
-            ln = lines[j].trim()
-            if ln != "" && ln.endsWith("_test.up") {
-                out.push(ln)
-            }
+        if file.isDir(t) {
+            trWalkDir(t, out)
         }
+    }
+    # Deterministic lexicographical sort across platforms
+    si = 1
+    while si < len(out) {
+        cur = out[si]
+        sj = si - 1
+        while sj >= 0 && trStrLess(cur, out[sj]) {
+            out[sj + 1] = out[sj]
+            sj -= 1
+        }
+        out[sj + 1] = cur
+        si += 1
     }
     return out
 }
@@ -116,6 +164,9 @@ func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, no
     depHash = loaderHashTransitiveDeps(filePath, toks)
     key = crypto.sha256("tr_v2|" + envSig + "|" + depHash + "|" + filePath + "|" + optLevel + "|" + covFile + "|" + h.str())
     binPath = cdir + "/testbin_" + key
+    if os.platform() == "windows" {
+        binPath = binPath + ".exe"
+    }
     hitFlag = "0"
     if !noCache && file.exists(binPath) {
         hitFlag = "1"
@@ -125,12 +176,18 @@ func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, no
             return "ERR|" + filePath + "|compile failed"
         }
     }
-    selfBin = trResolveSelfBin()
-    runCmd = binPath
-    if selfBin != "" {
-        runCmd = "UP_BIN='" + selfBin + "' " + binPath
+    out = ""
+    if os.platform() == "windows" {
+        winBin = binPath.replace("/", "\\")
+        out = process.capture("\"" + winBin + "\" <NUL")
+    } else {
+        selfBin = trResolveSelfBin()
+        runCmd = "'" + binPath + "'"
+        if selfBin != "" {
+            runCmd = "UP_BIN='" + selfBin + "' '" + binPath + "'"
+        }
+        out = process.capture(runCmd + " </dev/null")
     }
-    out = process.capture(runCmd + " </dev/null")
     return "HIT|" + hitFlag + "|" + filePath + "\n" + out
 }
 
@@ -146,7 +203,18 @@ func trRunSuite(targets: list<str>, filterS: str, optLevel: str, cov: bool, covP
     selfBinPath = trResolveSelfBin()
     binSig = ""
     if selfBinPath != "" {
-        binSig = process.capture("sha256sum '" + selfBinPath + "' 2>/dev/null").trim()
+        os.setEnv("UP_BIN", selfBinPath)
+        if os.platform() == "windows" {
+            binSig = str(file.size(selfBinPath)) + "|" + selfBinPath
+        } else {
+            binSig = process.capture("sha256sum '" + selfBinPath + "' 2>/dev/null").trim()
+            if binSig == "" {
+                binSig = process.capture("shasum -a 256 '" + selfBinPath + "' 2>/dev/null").trim()
+            }
+            if binSig == "" {
+                binSig = str(file.size(selfBinPath)) + "|" + selfBinPath
+            }
+        }
     }
     envSig = crypto.sha256(irLoadRuntimeRaw(false) + "|" + binSig)
 

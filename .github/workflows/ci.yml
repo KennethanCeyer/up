@@ -9,45 +9,183 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    name: Build & Test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-latest
+            zig_arch: linux-x86_64
+            bootstrap_target: ""
+            leak_check: true
+          - label: macOS arm64
+            os: macos-latest
+            zig_arch: macos-aarch64
+            bootstrap_target: "aarch64-macos"
+            leak_check: false
+          - label: Windows x86_64
+            os: windows-latest
+            zig_arch: windows-x86_64
+            bootstrap_target: "x86_64-windows-gnu"
+            leak_check: false
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Zig 0.13.0 (LLVM 18 driver)
+      - name: Install Zig 0.13.0 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
-          curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
+          curl -fsSL "https://ziglang.org/download/0.13.0/zig-${{ matrix.zig_arch }}-0.13.0.tar.xz" \
             | tar -xJ -C "$HOME/.local/opt"
-          ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
+          ln -sf "$HOME/.local/opt/zig-${{ matrix.zig_arch }}-0.13.0/zig" "$HOME/.local/bin/zig"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/zig" version
 
-      - name: Install latest released up bootstrap binary
+      - name: Install Zig 0.13.0 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ZigDir = Join-Path $env:RUNNER_TEMP "zig"
+          New-Item -ItemType Directory -Path $ZigDir -Force | Out-Null
+          $ZipPath = Join-Path $ZigDir "zig.zip"
+          Invoke-WebRequest -Uri "https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip" -OutFile $ZipPath -UseBasicParsing
+          Expand-Archive -Path $ZipPath -DestinationPath $ZigDir -Force
+          $ZigBin = Join-Path $ZigDir "zig-windows-x86_64-0.13.0"
+          Add-Content -Path $env:GITHUB_PATH -Value $ZigBin
+          & (Join-Path $ZigBin "zig.exe") version
+
+      - name: Install latest released up bootstrap binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           sh ./install.sh
           up version
 
-      - name: 3-stage self-hosting fixed-point verification
+      - name: Install latest released up bootstrap binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          up build -O2 --no-cache -o /tmp/up1 src/main.up
-          /tmp/up1 emit-llvm -o /tmp/stage2.ll src/main.up
-          /tmp/up1 build -O2 --no-cache -o /tmp/up2 src/main.up
-          /tmp/up2 emit-llvm -o /tmp/stage3.ll src/main.up
-          /tmp/up2 build -O2 --no-cache -o /tmp/up3 src/main.up
-          cmp -s /tmp/stage2.ll /tmp/stage3.ll
-          cmp -s /tmp/up2 /tmp/up3
-          sha256sum /tmp/stage2.ll /tmp/stage3.ll /tmp/up2 /tmp/up3
-          cp -f /tmp/up3 "$HOME/.local/bin/up"
+          pwsh -NoProfile -File .\install.ps1
+          $UpBinDir = Join-Path $env:LOCALAPPDATA "up\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $UpBinDir
+          & (Join-Path $UpBinDir "up.exe") version
+
+      - name: 3-stage self-hosting fixed-point verification (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP:-/tmp}/up-stage"
+          mkdir -p "$STAGE_DIR"
+          export UP_RUNTIME_DIR="$PWD/runtime"
+
+          BOOT_ARGS=""
+          if [ -n "${{ matrix.bootstrap_target }}" ]; then
+            BOOT_ARGS="--target ${{ matrix.bootstrap_target }}"
+          fi
+
+          # Stage 1: bootstrap with released compiler
+          up build -O2 --no-cache $BOOT_ARGS -o "$STAGE_DIR/up1" src/main.up
+          # Stage 2 & 3: pure native host self-hosting (no --target override)
+          "$STAGE_DIR/up1" emit-llvm -o "$STAGE_DIR/stage2.ll" src/main.up
+          "$STAGE_DIR/up1" build -O2 --no-cache -o "$STAGE_DIR/up2" src/main.up
+          "$STAGE_DIR/up2" emit-llvm -o "$STAGE_DIR/stage3.ll" src/main.up
+          "$STAGE_DIR/up2" build -O2 --no-cache -o "$STAGE_DIR/up3" src/main.up
+
+          cmp -s "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll"
+          cmp -s "$STAGE_DIR/up2" "$STAGE_DIR/up3"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll" "$STAGE_DIR/up2" "$STAGE_DIR/up3"
+          else
+            shasum -a 256 "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll" "$STAGE_DIR/up2" "$STAGE_DIR/up3"
+          fi
+
+          cp -f "$STAGE_DIR/up3" "$HOME/.local/bin/up"
+          chmod +x "$HOME/.local/bin/up"
           rm -rf "$HOME/.local/share/up/runtime"
+          mkdir -p "$HOME/.local/share/up"
           cp -R runtime "$HOME/.local/share/up/runtime"
 
-      - name: Run full test suite
+      - name: 3-stage self-hosting fixed-point verification (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $StageDir = Join-Path $env:RUNNER_TEMP "up-stage"
+          New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+          $env:UP_RUNTIME_DIR = (Resolve-Path "runtime").Path
+
+          # Stage 1: bootstrap using released v0.1.0 compiler (needs Git usr/bin for legacy cp call)
+          $OrigPath = $env:PATH
+          $env:PATH = "C:\Program Files\Git\usr\bin;$OrigPath"
+          $env:UP_NO_SPLIT = "1"
+          $env:UP_CACHE_DIR = Join-Path $env:RUNNER_TEMP "up-boot-cache"
+          & up.exe build -O2 --no-cache --target x86_64-windows-gnu -o (Join-Path $StageDir "up1.exe") src/main.up
+          if ($LASTEXITCODE -ne 0) { throw "Stage 1 bootstrap build failed (exit $LASTEXITCODE)" }
+
+          # Stage 2 & 3: pure native Windows self-hosting (clean PATH, no Git usr/bin, no --target)
+          $env:PATH = $OrigPath
+          Remove-Item Env:\UP_NO_SPLIT -ErrorAction SilentlyContinue
+          $env:UP_CACHE_DIR = Join-Path $env:RUNNER_TEMP "up-native-cache"
+
+          $Up1 = Join-Path $StageDir "up1.exe"
+          $Up2 = Join-Path $StageDir "up2.exe"
+          $Up3 = Join-Path $StageDir "up3.exe"
+          $Ll2 = Join-Path $StageDir "stage2.ll"
+          $Ll3 = Join-Path $StageDir "stage3.ll"
+
+          & $Up1 emit-llvm -o $Ll2 src/main.up
+          if ($LASTEXITCODE -ne 0) { throw "Stage 2 emit-llvm failed" }
+          & $Up1 build -O2 --no-cache -o $Up2 src/main.up
+          if ($LASTEXITCODE -ne 0) { throw "Stage 2 build failed" }
+          & $Up2 emit-llvm -o $Ll3 src/main.up
+          if ($LASTEXITCODE -ne 0) { throw "Stage 3 emit-llvm failed" }
+          & $Up2 build -O2 --no-cache -o $Up3 src/main.up
+          if ($LASTEXITCODE -ne 0) { throw "Stage 3 build failed" }
+
+          $H2Ll = (Get-FileHash $Ll2 -Algorithm SHA256).Hash
+          $H3Ll = (Get-FileHash $Ll3 -Algorithm SHA256).Hash
+          $H2Bin = (Get-FileHash $Up2 -Algorithm SHA256).Hash
+          $H3Bin = (Get-FileHash $Up3 -Algorithm SHA256).Hash
+          Write-Host "stage2.ll: $H2Ll"
+          Write-Host "stage3.ll: $H3Ll"
+          Write-Host "up2.exe:   $H2Bin"
+          Write-Host "up3.exe:   $H3Bin"
+          if ($H2Ll -ne $H3Ll) { throw "LLVM IR fixed-point mismatch between stage 2 and stage 3" }
+          if ($H2Bin -ne $H3Bin) { throw "Binary fixed-point mismatch between stage 2 and stage 3" }
+
+          $UpRoot = Join-Path $env:LOCALAPPDATA "up"
+          Copy-Item -Path $Up3 -Destination (Join-Path $UpRoot "bin\up.exe") -Force
+          $RtDst = Join-Path $UpRoot "runtime"
+          if (Test-Path $RtDst) { Remove-Item -Path $RtDst -Recurse -Force }
+          Copy-Item -Path "runtime" -Destination $RtDst -Recurse -Force
+
+      - name: Run full test suite (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           up version
           up test --no-cache tests/
 
-      - name: Run 0-byte memory leak checks
+      - name: Run full test suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:UP_RUNTIME_DIR = (Resolve-Path "runtime").Path
+          up.exe version
+          up.exe test --no-cache tests/
+          if ($LASTEXITCODE -ne 0) { throw "up test suite failed on Windows (exit $LASTEXITCODE)" }
+
+      - name: Run 0-byte memory leak checks (Linux)
+        if: matrix.leak_check
+        shell: bash
         run: |
           UP_BIN="$HOME/.local/bin/up" UP_LEAK_STRICT=1 bash tests/check_leaks.sh \
             tests/memory_gate_test.up \

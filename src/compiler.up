@@ -31,17 +31,51 @@ func compPrintDiags(diags: list<Diag>, fallbackErrs: list<str>, sources: Map<str
 func compCacheDir() -> str {
     envD = os.env("UP_CACHE_DIR")
     if envD != "" {
-        file.mkdir(envD)
-        return envD
+        d = envD.replace("\\", "/")
+        file.mkdirAll(d)
+        return d
+    }
+    base = os.env("TEMP")
+    if base == "" { base = os.env("TMP") }
+    if base == "" { base = os.env("TMPDIR") }
+    if base != "" {
+        norm = base.replace("\\", "/")
+        while len(norm) > 1 && norm.endsWith("/") {
+            norm = norm.slice(0, len(norm) - 1)
+        }
+        d = norm + "/up-selfhost-cache"
+        file.mkdirAll(d)
+        return d
     }
     d = "/tmp/up-selfhost-cache"
     file.mkdir(d)
     return d
 }
 
+func compCopyFile(srcPath: str, dstPath: str) -> int {
+    if os.platform() == "windows" {
+        s = srcPath.replace("/", "\\")
+        d = dstPath.replace("/", "\\")
+        return process.exec("copy /Y \"" + s + "\" \"" + d + "\" >NUL")
+    }
+    return process.exec("cp '" + srcPath + "' '" + dstPath + "'")
+}
+
 func compRunCc(cmd: str) -> int {
     if cmd == "" { return 0 }
     return process.exec(cmd)
+}
+
+func compRunCcUnit(cmd: str, tmpObj: str, objPath: str, llPath: str) -> int {
+    if cmd == "" { return 0 }
+    rc = process.exec(cmd)
+    if rc != 0 { return rc }
+    if file.exists(objPath) {
+        file.remove(objPath)
+    }
+    file.rename(tmpObj, objPath)
+    file.remove(llPath)
+    return 0
 }
 
 func compCollectWasmExports(p: Parser, entryPath: str, freestanding: bool) -> list<str> {
@@ -141,15 +175,16 @@ func compEmitIrDebug(entryPath: str, entrySrc: str, extraSrc: str) -> str {
 }
 
 func compBuildDebug(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, noCache: bool) -> int {
-    ir = compEmitIrDebug(entryPath, entrySrc, extraSrc)
+    ir = compPatchTargetPlatform(compEmitIrDebug(entryPath, entrySrc, extraSrc), "")
     if ir == "" { return 1 }
 
     cdir = compCacheDir()
-    key = crypto.sha256("up_udb_v1|" + ir)
+    key = crypto.sha256("up_udb_v2|" + os.platform() + "|" + ir)
     cachedBin = cdir + "/udb_" + key
+    if compIsWinTarget("") { cachedBin = cachedBin + ".exe" }
     if !noCache && file.exists(cachedBin) {
         if outPath != cachedBin {
-            return process.exec("cp " + cachedBin + " " + outPath)
+            return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
@@ -159,12 +194,12 @@ func compBuildDebug(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, 
     driver = compResolveDriver("")
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" { extraObjs = " " + extraObjs }
-    cmd = driver + " -g -O0 -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + extraObjs + " -lpthread -lm -ldl -o " + cachedBin
+    cmd = driver + " -g -O0 -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compCompatArg("") + extraObjs + compLinkLibs("", false) + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
     if rc != 0 { return rc }
 
     if outPath != cachedBin {
-        return process.exec("cp " + cachedBin + " " + outPath)
+        return compCopyFile(cachedBin, outPath)
     }
     return 0
 }
@@ -195,15 +230,16 @@ func compEmitIrTrace(entryPath: str, entrySrc: str, extraSrc: str) -> str {
 }
 
 func compBuildTrace(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, optLevel: str, noCache: bool) -> int {
-    ir = compEmitIrTrace(entryPath, entrySrc, extraSrc)
+    ir = compPatchTargetPlatform(compEmitIrTrace(entryPath, entrySrc, extraSrc), "")
     if ir == "" { return 1 }
 
     cdir = compCacheDir()
-    key = crypto.sha256("up_trace_v1|" + optLevel + "|" + ir)
+    key = crypto.sha256("up_trace_v2|" + os.platform() + "|" + optLevel + "|" + ir)
     cachedBin = cdir + "/tr_" + key
+    if compIsWinTarget("") { cachedBin = cachedBin + ".exe" }
     if !noCache && file.exists(cachedBin) {
         if outPath != cachedBin {
-            return process.exec("cp " + cachedBin + " " + outPath)
+            return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
@@ -217,26 +253,27 @@ func compBuildTrace(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, 
     }
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" { extraObjs = " " + extraObjs }
-    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + extraObjs + " -lpthread -lm -ldl -o " + cachedBin
+    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compCompatArg("") + extraObjs + compLinkLibs("", false) + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
     if rc != 0 { return rc }
 
     if outPath != cachedBin {
-        return process.exec("cp " + cachedBin + " " + outPath)
+        return compCopyFile(cachedBin, outPath)
     }
     return 0
 }
 
 func compBuildWithDebugInfo(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {
-    ir = compPatchTargetPlatform(compEmitIr(entryPath, entrySrc, "", 0), target)
+    ir = compEmitIrForTarget(entryPath, entrySrc, target, "", 0)
     if ir == "" { return 1 }
 
     cdir = compCacheDir()
-    key = crypto.sha256("up_dbginfo_v1|" + optLevel + "|" + target + "|" + ir)
+    key = crypto.sha256("up_dbginfo_v2|" + optLevel + "|" + compEffectiveTarget(target) + "|" + ir)
     cachedBin = cdir + "/dbgi_" + key
+    if compIsWinTarget(target) { cachedBin = cachedBin + ".exe" }
     if !noCache && file.exists(cachedBin) {
         if outPath != cachedBin {
-            return process.exec("cp " + cachedBin + " " + outPath)
+            return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
@@ -251,14 +288,18 @@ func compBuildWithDebugInfo(entryPath: str, entrySrc: str, outPath: str, optLeve
     if target != "" && !driver.contains("linux-android") {
         flags = flags + " -target " + target
     }
+    rdyn = ""
+    if !compIsWinTarget(target) && !compIsMacTarget(target) {
+        rdyn = " -rdynamic"
+    }
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" { extraObjs = " " + extraObjs }
-    cmd = driver + " " + flags + " -rdynamic -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + extraObjs + " -lpthread -lm -ldl -o " + cachedBin
+    cmd = driver + " " + flags + rdyn + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compCompatArg(target) + extraObjs + compLinkLibs(target, false) + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
     if rc != 0 { return rc }
 
     if outPath != cachedBin {
-        return process.exec("cp " + cachedBin + " " + outPath)
+        return compCopyFile(cachedBin, outPath)
     }
     return 0
 }
@@ -277,7 +318,7 @@ func compBuildWasm(entryPath: str, entrySrc: str, outPath: str, optLevel: str, t
     cachedBin = cdir + "/wasm_" + key + ".wasm"
     if !noCache && file.exists(cachedBin) {
         if outPath != cachedBin {
-            return process.exec("cp " + cachedBin + " " + outPath)
+            return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
@@ -299,35 +340,118 @@ func compBuildWasm(entryPath: str, entrySrc: str, outPath: str, optLevel: str, t
         flags = flags + " -nostdlib -Wl,--no-entry -Wl,--export-dynamic"
     }
     flags = flags + " -Wl,-z,stack-size=" + stackSz + " -Wl,--gc-sections -Wl,--strip-all"
-    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + " -o " + cachedBin
+    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\" -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
     if rc != 0 { return rc }
 
     if outPath != cachedBin {
-        return process.exec("cp " + cachedBin + " " + outPath)
+        return compCopyFile(cachedBin, outPath)
     }
     return 0
 }
 
+func compEffectiveTarget(target: str) -> str {
+    if target != "" { return target }
+    return os.platform()
+}
+
+func compIsWinTarget(target: str) -> bool {
+    return compEffectiveTarget(target).toLower().contains("windows")
+}
+
+func compIsMacTarget(target: str) -> bool {
+    lo = compEffectiveTarget(target).toLower()
+    return lo.contains("macos") || lo.contains("darwin")
+}
+
+func compCompatArg(target: str) -> str {
+    if compIsWinTarget(target) {
+        wcPath = irFindRuntimeDir() + "/win_compat.ll"
+        if file.exists(wcPath) { return " -Wno-override-module \"" + wcPath + "\"" }
+        return ""
+    }
+    if compIsMacTarget(target) {
+        mcPath = irFindRuntimeDir() + "/macos_compat.ll"
+        if file.exists(mcPath) { return " -Wno-override-module \"" + mcPath + "\"" }
+        return ""
+    }
+    if compIsAndroidTarget(target) {
+        acPath = irFindRuntimeDir() + "/android_compat.ll"
+        if file.exists(acPath) { return " -Wno-override-module \"" + acPath + "\"" }
+        return ""
+    }
+    return ""
+}
+
+func compLinkLibs(target: str, sharedLib: bool) -> str {
+    if compIsWinTarget(target) { return " -lkernel32 -lws2_32" }
+    if compIsMacTarget(target) { return " -lpthread -lm" }
+    if compIsAndroidTarget(target) {
+        if sharedLib { return " -lm -llog -landroid" }
+        return " -lm -llog"
+    }
+    return " -lpthread -lm -ldl"
+}
+
 func compPatchTargetPlatform(ir: str, target: str) -> str {
-    if target == "" || !ir.contains("@.cl_platform") { return ir }
-    lo = target.toLower()
+    eff = compEffectiveTarget(target)
+    if eff == "" { return ir }
+    lo = eff.toLower()
+    if lo == "linux" { return ir }
+    out = ir
     if lo.contains("android") {
-        s1 = ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"android\\00\", align 1")
-        return s1.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
+        if out.contains("@.cl_platform") {
+            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"android\\00\", align 1")
+            out = out.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
+        }
+        return out
     }
     if lo.contains("windows") {
-        s1 = ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"windows\\00\", align 1")
-        return s1.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
+        if out.contains("@.cl_platform") {
+            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"windows\\00\", align 1")
+            out = out.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
+        }
+        if out.contains("getelementptr i8, ptr %ent, i64 19") {
+            out = out.replace("getelementptr i8, ptr %ent, i64 19", "getelementptr i8, ptr %ent, i64 8")
+        }
+        if out.contains("%shifted = lshr i32 %rc, 8") {
+            out = out.replace("%shifted = lshr i32 %rc, 8", "%shifted = add i32 %rc, 0")
+        }
+        return out
     }
     if lo.contains("ios") {
-        s1 = ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [4 x i8] c\"ios\\00\", align 1")
-        return s1.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 3)")
+        if out.contains("@.cl_platform") {
+            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [4 x i8] c\"ios\\00\", align 1")
+            out = out.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 3)")
+        }
+        return out
     }
     if lo.contains("macos") || lo.contains("darwin") {
-        return ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"macos\\00\", align 1")
+        if out.contains("@.cl_platform") {
+            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"macos\\00\", align 1")
+        }
+        if out.contains("@up_fp_mu") {
+            out = out.replace("@up_fp_mu          = internal global [48 x i8] zeroinitializer, align 64", "@up_fp_mu          = internal global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }, align 64")
+        }
+        if out.contains("@up_fp_cv") {
+            out = out.replace("@up_fp_cv          = internal global [48 x i8] zeroinitializer, align 64", "@up_fp_cv          = internal global { i64, [40 x i8] } { i64 1018212795, [40 x i8] zeroinitializer }, align 64")
+        }
+        if out.contains("@up_c_lib_mtx") {
+            out = out.replace("@up_c_lib_mtx = internal global [64 x i8] zeroinitializer, align 8", "@up_c_lib_mtx = internal global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }, align 8")
+        }
+        if out.contains("getelementptr i8, ptr %ent, i64 19") {
+            out = out.replace("getelementptr i8, ptr %ent, i64 19", "getelementptr i8, ptr %ent, i64 21")
+        }
+        if out.contains("@open(") {
+            out = out.replace("select i1 %is_w, i32 577, i32 0", "select i1 %is_w, i32 1537, i32 0")
+            out = out.replace("select i1 %is_a, i32 1089, i32 %f0", "select i1 %is_a, i32 521, i32 %f0")
+            out = out.replace("select i1 %is_rw, i32 66, i32 %f1", "select i1 %is_rw, i32 514, i32 %f1")
+            out = out.replace("@open(ptr %path, i32 577, i32 420)", "@open(ptr %path, i32 1537, i32 420)")
+            out = out.replace("@open(ptr %path, i32 66, i32 384)", "@open(ptr %path, i32 514, i32 384)")
+        }
+        return out
     }
-    return ir
+    return out
 }
 
 func compIsAndroidTarget(target: str) -> bool {
@@ -409,7 +533,7 @@ func compBuildMonolithic(entryPath: str, entrySrc: str, outPath: str, optLevel: 
 }
 
 func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool, sharedLib: bool) -> int {
-    ir = compPatchTargetPlatform(compEmitIr(entryPath, entrySrc, covFile, covMaxLine), target)
+    ir = compEmitIrForTarget(entryPath, entrySrc, target, covFile, covMaxLine)
     if ir == "" { return 1 }
 
     isAnd = compIsAndroidTarget(target)
@@ -475,14 +599,15 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     cdir = compCacheDir()
     shTag = "0"
     if sharedLib { shTag = "1" }
-    key = crypto.sha256("up_sh_v4|" + optLevel + "|" + target + "|" + shTag + "|" + ir)
+    key = crypto.sha256("up_sh_v5|" + optLevel + "|" + compEffectiveTarget(target) + "|" + shTag + "|" + ir)
     cachedBin = cdir + "/bin_" + key
     if isIos && outPath.endsWith(".o") { cachedBin = cdir + "/obj_" + key + ".o" }
     else if isIos { cachedBin = cdir + "/lib_" + key + ".a" }
+    else if compIsWinTarget(target) && !sharedLib { cachedBin = cachedBin + ".exe" }
 
     if !noCache && file.exists(cachedBin) {
         if outPath != cachedBin {
-            return process.exec("cp " + cachedBin + " " + outPath)
+            return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
@@ -497,19 +622,19 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
         objPath = cdir + "/ios_" + key + ".o"
         iosFlags = "-O" + optLevel + " -Xclang -O" + optLevel + " -fPIC -c -target " + zigTgt
         if optLevel == "3" { iosFlags = iosFlags + " -fvectorize -fslp-vectorize" }
-        ccCmd = driver + " " + iosFlags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + " -o " + objPath
+        ccCmd = driver + " " + iosFlags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\" -o \"" + objPath + "\""
         rc = process.exec(ccCmd)
         if rc != 0 { return rc }
         if outPath.endsWith(".o") {
-            rc2 = process.exec("cp " + objPath + " " + cachedBin)
+            rc2 = compCopyFile(objPath, cachedBin)
             if rc2 != 0 { return rc2 }
         } else {
-            arCmd = "zig ar rcs " + cachedBin + " " + objPath
+            arCmd = "zig ar rcs \"" + cachedBin + "\" \"" + objPath + "\""
             rc2 = process.exec(arCmd)
             if rc2 != 0 { return rc2 }
         }
         if outPath != cachedBin {
-            return process.exec("cp " + cachedBin + " " + outPath)
+            return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
@@ -523,33 +648,19 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     }
     if target != "" && !driver.contains("linux-android") {
         flags = flags + " -target " + target
-    } else if target == "" && optLevel != "0" {
+    } else if target == "" && optLevel != "0" && os.platform() == "linux" {
         flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
     }
-    linkLibs = " -lpthread -lm -ldl"
-    compatArg = ""
-    if target.contains("windows") {
-        linkLibs = " -lkernel32 -lws2_32"
-        wcPath = irFindRuntimeDir() + "/win_compat.ll"
-        if file.exists(wcPath) { compatArg = " " + wcPath }
-    } else if target.contains("macos") || target.contains("darwin") {
-        linkLibs = " -lpthread -lm"
-        mcPath = irFindRuntimeDir() + "/macos_compat.ll"
-        if file.exists(mcPath) { compatArg = " " + mcPath }
-    } else if isAnd {
-        linkLibs = " -lm -llog"
-        if sharedLib { linkLibs = " -lm -llog -landroid" }
-        acPath = irFindRuntimeDir() + "/android_compat.ll"
-        if file.exists(acPath) { compatArg = " " + acPath }
-    }
+    linkLibs = compLinkLibs(target, sharedLib)
+    compatArg = compCompatArg(target)
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" { extraObjs = " " + extraObjs }
-    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + compatArg + extraObjs + linkLibs + " -o " + cachedBin
+    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compatArg + extraObjs + linkLibs + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
     if rc != 0 { return rc }
 
     if outPath != cachedBin {
-        return process.exec("cp " + cachedBin + " " + outPath)
+        return compCopyFile(cachedBin, outPath)
     }
     return 0
 }
@@ -598,7 +709,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     driver = compResolveDriver(target)
     isAnd = compIsAndroidTarget(target)
 
-    tkey = target
+    tkey = compEffectiveTarget(target)
     if tkey == "" { tkey = "host" }
 
     flags = "-c -O" + optLevel
@@ -610,15 +721,18 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     }
     if target != "" && !driver.contains("linux-android") {
         flags = flags + " -target " + target
-    } else if target == "" && optLevel != "0" {
+    } else if target == "" && optLevel != "0" && os.platform() == "linux" {
         flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
     }
     commonWarn = " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument "
 
     objPaths = list<str>()
     linkKeyBuf = StrBuf()
-    linkKeyBuf.append("up_split_v3|" + optLevel + "|" + tkey)
+    linkKeyBuf.append("up_split_v4|" + optLevel + "|" + tkey)
     missCmds = list<str>()
+    missTmpObjs = list<str>()
+    missObjs = list<str>()
+    missLls = list<str>()
     missSizes = list<int>()
     seenMiss = Map<str, int>()
     totalUnits = 0
@@ -631,7 +745,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         ui += 2
         totalUnits += 1
 
-        uhash = crypto.sha256("u3|" + optLevel + "|" + tkey + "|" + uir)
+        uhash = crypto.sha256("u4|" + optLevel + "|" + tkey + "|" + uir)
         shortH = uhash.readN(0, 24).toStr()
         objPath = cdir + "/" + uname + "_" + shortH + "_O" + optLevel + ".o"
         objPaths.push(objPath)
@@ -645,8 +759,11 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
             llPath = objPath + "." + pidTag + ".ll"
             tmpObj = objPath + "." + pidTag + ".tmp.o"
             file.writeAll(llPath, uir)
-            cmd = driver + " " + flags + commonWarn + llPath + " -o " + tmpObj + " && mv -f " + tmpObj + " " + objPath + " && rm -f " + llPath
+            cmd = driver + " " + flags + commonWarn + "\"" + llPath + "\" -o \"" + tmpObj + "\""
             missCmds.push(cmd)
+            missTmpObjs.push(tmpObj)
+            missObjs.push(objPath)
+            missLls.push(llPath)
             missSizes.push(len(uir))
         }
     }
@@ -656,14 +773,23 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         si = 1
         while si < len(missCmds) {
             curCmd = missCmds[si]
+            curTmp = missTmpObjs[si]
+            curObj = missObjs[si]
+            curLl = missLls[si]
             curSz = missSizes[si]
             sj = si - 1
             while sj >= 0 && missSizes[sj] < curSz {
                 missCmds[sj + 1] = missCmds[sj]
+                missTmpObjs[sj + 1] = missTmpObjs[sj]
+                missObjs[sj + 1] = missObjs[sj]
+                missLls[sj + 1] = missLls[sj]
                 missSizes[sj + 1] = missSizes[sj]
                 sj -= 1
             }
             missCmds[sj + 1] = curCmd
+            missTmpObjs[sj + 1] = curTmp
+            missObjs[sj + 1] = curObj
+            missLls[sj + 1] = curLl
             missSizes[sj + 1] = curSz
             si += 1
         }
@@ -675,44 +801,48 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
 
     binKey = crypto.sha256(linkKeyBuf.str())
     cachedBin = cdir + "/bin_" + binKey
+    if compIsWinTarget(target) { cachedBin = cachedBin + ".exe" }
     if !noCache && len(missCmds) == 0 && file.exists(cachedBin) {
         if outPath != cachedBin {
-            return process.exec("cp " + cachedBin + " " + outPath)
+            return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
 
     # Compile cache-miss IR units in parallel across native upflow worker pool
     if len(missCmds) == 1 {
-        rc1 = process.exec(missCmds[0])
+        rc1 = compRunCcUnit(missCmds[0], missTmpObjs[0], missObjs[0], missLls[0])
         if rc1 != 0 { return rc1 }
     } else if len(missCmds) > 1 {
         failRc = 0
         mi = 0
         while mi < len(missCmds) {
             c0 = missCmds[mi]
-            c1 = ""
-            c2 = ""
-            c3 = ""
-            c4 = ""
-            c5 = ""
-            c6 = ""
-            c7 = ""
-            if mi + 1 < len(missCmds) { c1 = missCmds[mi + 1] }
-            if mi + 2 < len(missCmds) { c2 = missCmds[mi + 2] }
-            if mi + 3 < len(missCmds) { c3 = missCmds[mi + 3] }
-            if mi + 4 < len(missCmds) { c4 = missCmds[mi + 4] }
-            if mi + 5 < len(missCmds) { c5 = missCmds[mi + 5] }
-            if mi + 6 < len(missCmds) { c6 = missCmds[mi + 6] }
-            if mi + 7 < len(missCmds) { c7 = missCmds[mi + 7] }
-            f0 = up compRunCc(c0)
-            f1 = up compRunCc(c1)
-            f2 = up compRunCc(c2)
-            f3 = up compRunCc(c3)
-            f4 = up compRunCc(c4)
-            f5 = up compRunCc(c5)
-            f6 = up compRunCc(c6)
-            f7 = up compRunCc(c7)
+            t0 = missTmpObjs[mi]
+            o0 = missObjs[mi]
+            l0 = missLls[mi]
+            c1 = ""; t1 = ""; o1 = ""; l1 = ""
+            c2 = ""; t2 = ""; o2 = ""; l2 = ""
+            c3 = ""; t3 = ""; o3 = ""; l3 = ""
+            c4 = ""; t4 = ""; o4 = ""; l4 = ""
+            c5 = ""; t5 = ""; o5 = ""; l5 = ""
+            c6 = ""; t6 = ""; o6 = ""; l6 = ""
+            c7 = ""; t7 = ""; o7 = ""; l7 = ""
+            if mi + 1 < len(missCmds) { c1 = missCmds[mi + 1]; t1 = missTmpObjs[mi + 1]; o1 = missObjs[mi + 1]; l1 = missLls[mi + 1] }
+            if mi + 2 < len(missCmds) { c2 = missCmds[mi + 2]; t2 = missTmpObjs[mi + 2]; o2 = missObjs[mi + 2]; l2 = missLls[mi + 2] }
+            if mi + 3 < len(missCmds) { c3 = missCmds[mi + 3]; t3 = missTmpObjs[mi + 3]; o3 = missObjs[mi + 3]; l3 = missLls[mi + 3] }
+            if mi + 4 < len(missCmds) { c4 = missCmds[mi + 4]; t4 = missTmpObjs[mi + 4]; o4 = missObjs[mi + 4]; l4 = missLls[mi + 4] }
+            if mi + 5 < len(missCmds) { c5 = missCmds[mi + 5]; t5 = missTmpObjs[mi + 5]; o5 = missObjs[mi + 5]; l5 = missLls[mi + 5] }
+            if mi + 6 < len(missCmds) { c6 = missCmds[mi + 6]; t6 = missTmpObjs[mi + 6]; o6 = missObjs[mi + 6]; l6 = missLls[mi + 6] }
+            if mi + 7 < len(missCmds) { c7 = missCmds[mi + 7]; t7 = missTmpObjs[mi + 7]; o7 = missObjs[mi + 7]; l7 = missLls[mi + 7] }
+            f0 = up compRunCcUnit(c0, t0, o0, l0)
+            f1 = up compRunCcUnit(c1, t1, o1, l1)
+            f2 = up compRunCcUnit(c2, t2, o2, l2)
+            f3 = up compRunCcUnit(c3, t3, o3, l3)
+            f4 = up compRunCcUnit(c4, t4, o4, l4)
+            f5 = up compRunCcUnit(c5, t5, o5, l5)
+            f6 = up compRunCcUnit(c6, t6, o6, l6)
+            f7 = up compRunCcUnit(c7, t7, o7, l7)
             r0 = down f0
             r1 = down f1
             r2 = down f2
@@ -741,42 +871,19 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         lcmd.append(" -target " + target)
     }
     for oi in range(len(objPaths)) {
-        lcmd.append(" " + objPaths[oi])
+        lcmd.append(" \"" + objPaths[oi] + "\"")
     }
-    if target.contains("windows") {
-        wcPath = irFindRuntimeDir() + "/win_compat.ll"
-        if file.exists(wcPath) {
-            lcmd.append(" -Wno-override-module " + wcPath)
-        }
-    } else if target.contains("macos") || target.contains("darwin") {
-        mcPath = irFindRuntimeDir() + "/macos_compat.ll"
-        if file.exists(mcPath) {
-            lcmd.append(" -Wno-override-module " + mcPath)
-        }
-    } else if isAnd {
-        acPath = irFindRuntimeDir() + "/android_compat.ll"
-        if file.exists(acPath) {
-            lcmd.append(" -Wno-override-module " + acPath)
-        }
-    }
+    lcmd.append(compCompatArg(target))
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" {
         lcmd.append(" " + extraObjs)
     }
-    if target.contains("windows") {
-        lcmd.append(" -lkernel32 -lws2_32 -o " + cachedBin)
-    } else if target.contains("macos") || target.contains("darwin") {
-        lcmd.append(" -lpthread -lm -o " + cachedBin)
-    } else if isAnd {
-        lcmd.append(" -lm -llog -o " + cachedBin)
-    } else {
-        lcmd.append(" -lpthread -lm -ldl -o " + cachedBin)
-    }
+    lcmd.append(compLinkLibs(target, false) + " -o \"" + cachedBin + "\"")
     lrc = process.exec(lcmd.str())
     if lrc != 0 { return lrc }
 
     if outPath != cachedBin {
-        return process.exec("cp " + cachedBin + " " + outPath)
+        return compCopyFile(cachedBin, outPath)
     }
     return 0
 }

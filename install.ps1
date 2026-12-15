@@ -9,7 +9,25 @@ $Version = if ($env:UP_VERSION) { $env:UP_VERSION } else { "latest" }
 
 function Resolve-LatestTag {
     param([string]$RepoName)
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases/latest" -Headers @{ "User-Agent" = "up-installer" }
+    try {
+        $resp = Invoke-WebRequest -Uri "https://github.com/$RepoName/releases/latest" -MaximumRedirection 0 -ErrorAction SilentlyContinue
+        $loc = $resp.Headers["Location"]
+        if ($loc -and $loc -match "/releases/tag/([^/?#]+)") {
+            return $Matches[1]
+        }
+    } catch {
+        $loc = $null
+        if ($_.Exception.Response -and $_.Exception.Response.Headers) {
+            $loc = $_.Exception.Response.Headers.Location
+            if ($loc) { $loc = $loc.ToString() }
+        }
+        if ($loc -and $loc -match "/releases/tag/([^/?#]+)") {
+            return $Matches[1]
+        }
+    }
+    $headers = @{ "User-Agent" = "up-installer" }
+    if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases/latest" -Headers $headers
     return $release.tag_name
 }
 

@@ -42,6 +42,8 @@ declare void @regfree(ptr)
 @.std_type_dynlib  = private unnamed_addr constant [7 x i8] c"DynLib\00", align 1
 @.std_mode_r       = private unnamed_addr constant [2 x i8] c"r\00", align 1
 @.std_env_tmpdir   = private unnamed_addr constant [7 x i8] c"TMPDIR\00", align 1
+@.std_env_temp     = private unnamed_addr constant [5 x i8] c"TEMP\00", align 1
+@.std_env_tmp      = private unnamed_addr constant [4 x i8] c"TMP\00", align 1
 @.std_tmp_default  = private unnamed_addr constant [5 x i8] c"/tmp\00", align 1
 @.std_err_dlopen   = private unnamed_addr constant [19 x i8] c"DynLib.open failed\00", align 1
 @.std_err_dlsym    = private unnamed_addr constant [27 x i8] c"DynLib.call on null symbol\00", align 1
@@ -1598,11 +1600,13 @@ chk:
   %p = getelementptr i8, ptr %buf, i64 %i
   %c = load i8, ptr %p
   %is_sl = icmp eq i8 %c, 47
-  br i1 %is_sl, label %mk_sub, label %step
+  %is_bs = icmp eq i8 %c, 92
+  %is_sep = or i1 %is_sl, %is_bs
+  br i1 %is_sep, label %mk_sub, label %step
 mk_sub:
   store i8 0, ptr %p
   call i32 @mkdir(ptr %buf, i32 493)
-  store i8 47, ptr %p
+  store i8 %c, ptr %p
   br label %step
 step:
   %i_n = add i64 %i, 1
@@ -1718,17 +1722,41 @@ fin:
 
 define internal ptr @up_fs_temp_dir() {
 entry:
-  %v = call ptr @getenv(ptr @.std_env_tmpdir)
-  %has = icmp ne ptr %v, null
-  br i1 %has, label %chk_nonempty, label %def
-chk_nonempty:
-  %c = load i8, ptr %v
-  %ne = icmp ne i8 %c, 0
-  br i1 %ne, label %use_env, label %def
-use_env:
-  %n = call i64 @strlen(ptr %v)
-  %out = call ptr @up_str_copy_scope(ptr %v, i64 %n)
-  ret ptr %out
+  %v0 = call ptr @getenv(ptr @.std_env_tmpdir)
+  %h0 = icmp ne ptr %v0, null
+  br i1 %h0, label %c0, label %try_temp
+c0:
+  %ch0 = load i8, ptr %v0
+  %ne0 = icmp ne i8 %ch0, 0
+  br i1 %ne0, label %use0, label %try_temp
+use0:
+  %n0 = call i64 @strlen(ptr %v0)
+  %o0 = call ptr @up_str_copy_scope(ptr %v0, i64 %n0)
+  ret ptr %o0
+try_temp:
+  %v1 = call ptr @getenv(ptr @.std_env_temp)
+  %h1 = icmp ne ptr %v1, null
+  br i1 %h1, label %c1, label %try_tmp
+c1:
+  %ch1 = load i8, ptr %v1
+  %ne1 = icmp ne i8 %ch1, 0
+  br i1 %ne1, label %use1, label %try_tmp
+use1:
+  %n1 = call i64 @strlen(ptr %v1)
+  %o1 = call ptr @up_str_copy_scope(ptr %v1, i64 %n1)
+  ret ptr %o1
+try_tmp:
+  %v2 = call ptr @getenv(ptr @.std_env_tmp)
+  %h2 = icmp ne ptr %v2, null
+  br i1 %h2, label %c2, label %def
+c2:
+  %ch2 = load i8, ptr %v2
+  %ne2 = icmp ne i8 %ch2, 0
+  br i1 %ne2, label %use2, label %def
+use2:
+  %n2 = call i64 @strlen(ptr %v2)
+  %o2 = call ptr @up_str_copy_scope(ptr %v2, i64 %n2)
+  ret ptr %o2
 def:
   %d = call ptr @up_str_copy_scope(ptr @.std_tmp_default, i64 4)
   ret ptr %d

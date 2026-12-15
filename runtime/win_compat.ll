@@ -23,12 +23,20 @@ declare ptr @calloc(i64, i64)
 declare void @free(ptr)
 declare i32 @_open(ptr, i32, i32)
 
-; Translate Linux O_RDONLY/O_WRONLY|O_CREAT|O_TRUNC flags to Win32 CRT _open flags (with _O_BINARY)
+; Translate Linux O_RDONLY/O_WRONLY|O_CREAT|O_TRUNC/O_APPEND/O_RDWR flags to Win32 CRT _open flags (with _O_BINARY)
 define i32 @open(ptr %path, i32 %flags, i32 %mode) {
 entry:
   %is_w = icmp eq i32 %flags, 577
-  %wflags = select i1 %is_w, i32 33537, i32 32768
-  %pmode = select i1 %is_w, i32 384, i32 0
+  %is_a = icmp eq i32 %flags, 1089
+  %is_rwc = icmp eq i32 %flags, 66
+  %is_rw = icmp eq i32 %flags, 2
+  %f0 = select i1 %is_w, i32 33537, i32 32768
+  %f1 = select i1 %is_a, i32 33033, i32 %f0
+  %f2 = select i1 %is_rwc, i32 33026, i32 %f1
+  %wflags = select i1 %is_rw, i32 32770, i32 %f2
+  %need_mode = or i1 %is_w, %is_a
+  %need_mode2 = or i1 %need_mode, %is_rwc
+  %pmode = select i1 %need_mode2, i32 384, i32 0
   %fd = call i32 @_open(ptr %path, i32 %wflags, i32 %pmode)
   ret i32 %fd
 }
