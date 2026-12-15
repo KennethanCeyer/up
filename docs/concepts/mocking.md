@@ -6,6 +6,8 @@ For the full symbol index across all standard library modules, see the [up Refer
 
 ## Importing
 
+Bring the built-in `mock` module into scope at the top of any test file:
+
 ```up
 import mock
 ```

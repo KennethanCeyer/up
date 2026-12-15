@@ -13,7 +13,7 @@
 
 ## Why Exact Subtree Tracing
 
-Aggregate benchmark tables tell you that a program is slow, while a call-tree trace isolates which exact subtree and leaf function own the latency and allocations. `up trace` compiles with lightweight function entry/exit hooks (`runtime/20_debug.ll`) at `-O2` (default) without per-statement pauses, so loop bodies execute at native LLVM speed while every call edge records nanosecond timestamps and live object/string counts.
+Aggregate benchmark tables tell you that a program is slow, while a call-tree trace isolates which exact subtree and leaf function own the latency and allocations. `up trace` compiles with lightweight function entry/exit hooks (`runtime/debug.ll`) at `-O2` (default) without per-statement pauses, so loop bodies execute at native LLVM speed while every call edge records nanosecond timestamps and live object/string counts.
 
 ## Visual Output: Flamegraph and Subtree Diagram
 
@@ -30,6 +30,8 @@ Aggregate benchmark tables tell you that a program is slow, while a call-tree tr
 Both SVG views use pure declarative markup (zero `<script>` tags) with adaptive Light (`#FFFFFF`) and Dark (`#000000`) monochrome palettes. In the subtree diagram, any callee contributing 35% or more of total inclusive runtime is highlighted in high-contrast primary fill along the critical call path.
 
 ## Quick Start
+
+Start with a terminal call-tree summary, then export monochrome SVG diagrams, Perfetto timelines, or inspect live running processes as needed:
 
 ```bash
 # 1. Print hierarchical ASCII call tree and Top Hotspots by Self Time
@@ -53,6 +55,8 @@ up trace events --limit 30 examples/quicklab_diagnostics/pipeline_slow.up
 up trace ps
 up trace inspect <pid>
 ```
+
+Once a slow subtree stands out in the call tree or flamegraph, attach `udb --trace` on that function to inspect its local variables and lexical scope ownership line by line.
 
 ## Subcommands and Flags
 

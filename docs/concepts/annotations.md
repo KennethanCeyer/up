@@ -75,6 +75,8 @@ Each entry in `reflect.annotationsJson()` has the following shape:
 
 ## Example: Declarative MVC Controller and Schema DTO
 
+Combine `@schemaField` and `@routeGroup` annotations with `reflect` to inspect DTO schemas and route handlers at runtime without manual registration tables:
+
 ```up
 import reflect
 import json

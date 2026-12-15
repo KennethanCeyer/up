@@ -13,6 +13,8 @@
 
 ## Quick Start
 
+Run the built-in 25-feature suite or target individual files with explicit iteration counts, warmup rounds, and target triples:
+
 ```bash
 # Run the built-in 25-feature profile suite (default: -O3, N=10, warmup=2)
 up profile
@@ -26,6 +28,8 @@ up profile -n 10 benchmarks/nbody/up/main.up
 # Profile on WebAssembly (wasm32-wasi via Node.js WASI)
 up profile --target wasm32-wasi -n 5 benchmarks/profile/features_prof.up
 ```
+
+Each run prints an aligned summary table containing latency percentiles, dispersion (`StdDev` and `CV%`), peak memory, and managed heap leaks so you can judge both speed and measurement stability immediately.
 
 ## Versioned Snapshot Workflow
 

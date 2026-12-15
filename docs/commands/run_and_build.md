@@ -42,6 +42,17 @@ up build examples/benchmarks/nbody.up
 up build -O3 -o nbody examples/benchmarks/nbody.up
 ```
 
+### Debug Symbol Builds (`-g` / `--debug`)
+
+Pass `-g` (or `--debug`) to `up build` to emit an unstripped native executable with `-rdynamic` symbols for external debuggers and profilers (`gdb`, `lldb`, Linux `perf`). When no explicit `-O*` flag is passed alongside `-g`, the compiler defaults to `-O0` so function frames stay uninlined and easy to inspect:
+
+```bash
+up build -g -o app main.up
+up build -g -O2 -o app-opt main.up
+```
+
+For source-level interactive breakpoints, stepping, lexical scope memory inspection, and exact call-tree tracing, use [Interactive Debugger (`udb`)](./debug.md) and [Exact Tracing (`up trace`)](./trace.md).
+
 ### Incremental Caching (`--incremental` / `-i`)
 
 Splits compilation into per-function and per-class LLVM units backed by a content-addressed `.o` cache. Only modified units are recompiled in parallel before linking:
@@ -64,7 +75,7 @@ up build --target wasm32 -Os -o lib.wasm browser_mod.up    # Zero-import browser
 up emit-llvm --target wasm32-wasi app.up                   # Inspect lowered wasm32 LLVM 18 IR
 ```
 
-For Android targets, `up` automatically discovers the Android NDK LLVM 18 clang toolchain via `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `ANDROID_SDK_ROOT`, `ANDROID_HOME`, `~/.local/opt/android-sdk/ndk/*`, or `~/Android/Sdk/ndk/*`, links against Bionic (`-lm -llog`, plus `-landroid` with `--shared`), and attaches `runtime/18_android_compat.ll` (and `runtime/19_android_jni.ll` for `--shared` JNI libraries).
+For Android targets, `up` automatically discovers the Android NDK LLVM 18 clang toolchain via `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `ANDROID_SDK_ROOT`, `ANDROID_HOME`, `~/.local/opt/android-sdk/ndk/*`, or `~/Android/Sdk/ndk/*`, links against Bionic (`-lm -llog`, plus `-landroid` with `--shared`), and attaches `runtime/android_compat.ll` (and `runtime/android_jni.ll` for `--shared` JNI libraries).
 
 See [Android Target](../concepts/android.md) and [WebAssembly (`wasm32`) Target](../concepts/wasm.md) for platform-specific setup, JNI UI apps, and packaging scripts.
 

@@ -103,3 +103,8 @@ Every file under `examples/` is compiled and executed as part of the test suite.
 - [android/android_widgets.up](../../examples/android/android_widgets.up) — Native Android widget showcase (`Switch`, `CheckBox`, `RadioGroup`, `SeekBar`, `ProgressBar`, `AlertDialog`, `Snackbar`, `BottomNav`)
 - [android/todo_app.up](../../examples/android/todo_app.up) — Interactive TODO app with filters, search, completion progress, and strikethrough rendering
 - [android/complex_dashboard.up](../../examples/android/complex_dashboard.up) — Multi-section dashboard with `Stack`/`Positioned`, 2-column KPI `Grid`, segmented tabs, custom `Canvas` `BarChart`, drawer, and nested 3x2 grid
+
+## Diagnostics, Profiling, and Tracing Quicklab
+
+- [quicklab_diagnostics/pipeline_slow.up](../../examples/quicklab_diagnostics/pipeline_slow.up) — Multi-stage pipeline with intentional quadratic and string-concatenation bottlenecks for `up trace`, `udb`, and `up profile`
+- [quicklab_diagnostics/pipeline_fast.up](../../examples/quicklab_diagnostics/pipeline_fast.up) — Optimized O(N) histogram and `StrBuf` version producing identical verified output (`quicklab_result 6606`) for [Diagnostics Quicklab](../guides/diagnostics_quicklab.md)

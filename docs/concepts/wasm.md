@@ -6,6 +6,8 @@
 
 ### WASI Executable (`wasm32-wasi`)
 
+Compile a standard `main()` program to a standalone WASI binary that runs under Node.js WASI, Wasmtime, or edge runtimes:
+
 ```bash
 # Build a standalone WASI module (default output: <stem>.wasm)
 up build --target wasm32-wasi -O3 app.up

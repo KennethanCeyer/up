@@ -29,6 +29,8 @@ For spies, stubs, and `with mock.fn(...) as m` scoped mocking, see [Mocking, Spi
 
 ## Running Tests
 
+Invoke `up test` on the current repository, specific directories, or single files, and add `--coverage` or `-f` to inspect line hits or focus on a subset of cases:
+
 ```bash
 up test                                  # discover and run *_test.up under current directory
 up test tests/                           # run all tests in a directory

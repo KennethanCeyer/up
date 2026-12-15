@@ -25,6 +25,8 @@ Inside any docstring, the following tags are parsed into structured reference se
 
 ### Example
 
+Place module-level `##!` comments at the top of the file and attach `##` blocks directly above exported functions or classes:
+
 ```up
 ##! HTTP routing and parameter extraction primitives.
 
@@ -40,6 +42,8 @@ func matchRoute(pattern: str, path: str) -> bool {
 ```
 
 ## CLI Usage
+
+Inspect docstring coverage, generate multi-file or single-file API references, or fail CI when public coverage falls below a threshold:
 
 ```bash
 # Inspect documentation coverage across a directory

@@ -104,6 +104,8 @@ Analyzing the per-feature baseline numbers highlights four concrete compiler and
 
 ## 5. Reproducing and Tracking Regressions
 
+Re-run the feature suite after any compiler or runtime change, save a new snapshot, compare against the baseline with a regression gate, and render updated monochrome SVG charts:
+
 ```bash
 # Re-run the full feature suite and compare directly against the saved baseline
 up profile -n 10 -w 2 -O3 --baseline v0.1.0-native-features benchmarks/profile/features_prof.up
@@ -111,6 +113,12 @@ up profile -n 10 -w 2 -O3 --baseline v0.1.0-native-features benchmarks/profile/f
 # Save a new post-optimization snapshot and export updated Markdown delta tables
 up profile save v0.1.1-opt -n 10 -w 2 -O3 --baseline v0.1.0-native-features --md /tmp/perf_delta.md benchmarks/profile/features_prof.up
 
+# Render monochrome distribution and delta SVG charts from saved snapshots
+up profile chart v0.1.1-opt -o docs/assets/profile_chart
+up profile diff-chart v0.1.0-native-features v0.1.1-opt -o docs/assets/profile_diff
+
 # Gate CI on >5% mean latency regressions
 up profile compare v0.1.0-native-features v0.1.1-opt --threshold 5.0 --fail-on-regression
 ```
+
+For an end-to-end walkthrough that connects `up profile` charts to call-subtree flamegraphs and interactive `udb` inspection, see the [Diagnostics Quicklab](./guides/diagnostics_quicklab.md).

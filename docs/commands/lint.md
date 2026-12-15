@@ -4,6 +4,8 @@
 
 ## Usage
 
+Pass one or more source files or project directories to run all built-in rules statically:
+
 ```bash
 up lint <file.up | directory...>
 ```

@@ -218,6 +218,8 @@ up lint tests/memory_gate_test.up
 
 ## Quick Start
 
+Install or build `up`, then run, compile, test, profile, trace, or debug any `.up` source file through the single CLI binary:
+
 ```bash
 up --script examples/primitives/hello_world.up
 up run examples/benchmarks/nbody.up

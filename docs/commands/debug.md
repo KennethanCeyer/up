@@ -13,6 +13,8 @@
 
 ## Quick Start
 
+Launch `udb` against a compiled native binary, switch to the `upx` VM for instant startup without LLVM compilation, or drive scripted sessions in CI:
+
 ```bash
 # Debug a compiled native binary (default --native mode)
 up debug app.up
@@ -33,6 +35,8 @@ udb --batch "b compute; c; bt; lv; mem; mem scopes; q" app.up
 up build -g app.up -o app
 ```
 
+Choose `--native` when investigating exact LLVM codegen behavior, OS RSS, or lexical scope lifetimes; choose `--vm` when you want zero compile latency and arbitrary live expression evaluation inside `p <expr>`.
+
 ## Architecture: Native LLVM vs `upx` VM
 
 Both execution modes share the same `udb` command grammar while exposing telemetry tailored to each runtime:
@@ -40,7 +44,7 @@ Both execution modes share the same `udb` command grammar while exposing telemet
 | Aspect | Native Mode (`up debug` / `udb`) | VM Mode (`udb --vm` / `upx debug`) |
 | --- | --- | --- |
 | Compilation | Compiles with debug hooks and `-g -O0` (SHA-256 cached) | Instant startup (zero LLVM compile step) |
-| Runtime hooks | Demand-pruned `runtime/20_debug.ll` (0 overhead in release builds) | Statement hook inside `UsInterp.execStmt` and `invokeFunc` |
+| Runtime hooks | Demand-pruned `runtime/debug.ll` (0 overhead in release builds) | Statement hook inside `UsInterp.execStmt` and `invokeFunc` |
 | Debugger isolation | Debugger REPL runs in its own lexical scope with raw `malloc` metadata so user `mem_live()` and `mem_str_live()` counts stay exact | Separate `UpxDbgState` arena counters and `active` re-entrancy guard |
 | Expression evaluation (`p`) | Locals, arithmetic (`+ - * / %`), comparisons (`== != < <= > >=`), `len(x)`, `is_alive(x)` | Full `up` expression parser and evaluator in the live lexical environment (`obj.field`, `xs[i]`, method calls) |
 | Memory inspection (`mem`) | Live heap objects, live strings, per-step/baseline deltas, lexical scope stack (`scope[0..N]`), process RSS | VM arena lists, objects, environments, step counter, lexical scope chain (`env[0..N]`), process RSS |

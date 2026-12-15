@@ -305,6 +305,15 @@ func trBuildTree(events: list<TraceEvent>, rssKib: int, dropped: int) -> TraceRe
     return rep
 }
 
+func trHasSameFnAncestor(rep: TraceReport, nid: int, fnName: str) -> bool {
+    cur = rep.nodes[nid].parentId
+    while cur >= 0 {
+        if rep.nodes[cur].fn == fnName { return true }
+        cur = rep.nodes[cur].parentId
+    }
+    return false
+}
+
 func trTopFunctions(rep: TraceReport) -> list<TraceNode> {
     idxByFn = Map<str, int>()
     agg = list<TraceNode>()
@@ -316,7 +325,9 @@ func trTopFunctions(rep: TraceReport) -> list<TraceNode> {
         }
         ai = idxByFn[nd.fn]
         agg[ai].calls = agg[ai].calls + nd.calls
-        agg[ai].inclNs = agg[ai].inclNs + nd.inclNs
+        if !trHasSameFnAncestor(rep, nd.id, nd.fn) {
+            agg[ai].inclNs = agg[ai].inclNs + nd.inclNs
+        }
         agg[ai].selfNs = agg[ai].selfNs + nd.selfNs
         agg[ai].allocObj = agg[ai].allocObj + nd.allocObj
         agg[ai].allocStr = agg[ai].allocStr + nd.allocStr
@@ -679,14 +690,19 @@ func trRenderSubtreeDiagramSvg(rep: TraceReport, title: str, dark: bool) -> str 
     levelH = 92.0
     width = float(totalLeaves) * 204.0 + 56.0
     if width < 760.0 { width = 760.0 }
-    if width > 1200.0 { width = 1200.0 }
+    if width > 2200.0 { width = 2200.0 }
+    usableW = width - 56.0
+    cellW = usableW / float(totalLeaves)
+    if cellW - 14.0 < boxW {
+        boxW = cellW - 14.0
+        if boxW < 110.0 { boxW = 110.0 }
+    }
     topY = 84.0
     height = topY + float(maxD + 1) * levelH + 34.0
 
     nodeX = Map<int, float>()
     nodeY = Map<int, float>()
     curX = 28.0
-    usableW = width - 56.0
     for ri in range(len(rep.roots)) {
         rid = rep.roots[ri]
         rl = trCountLeaves(rep, rid)
@@ -814,7 +830,10 @@ func trRenderProfileChartSvg(snap: ProfSnapshot, dark: bool) -> str {
     height = topY + float(len(sorted)) * rowH + 46.0
     if height < 200.0 { height = 200.0 }
 
-    title = "up profile  " + snap.name + " (" + snap.target + ", -O" + snap.optLevel + ")"
+    optTag = snap.optLevel
+    if optTag == "" { optTag = "O3" }
+    else if !optTag.startsWith("O") { optTag = "O" + optTag }
+    title = "up profile  " + snap.name + " (" + snap.target + ", -" + optTag + ")"
     sb = StrBuf()
     sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
     sb.append("  <defs><style>\n")
@@ -985,7 +1004,19 @@ func trListProcesses() -> str {
     return sb.str()
 }
 
+func trIsDigits(s: str) -> bool {
+    if len(s) == 0 { return false }
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b < 48 || b > 57 { return false }
+    }
+    return true
+}
+
 func trInspectPid(pidStr: str) -> str {
+    if !trIsDigits(pidStr) {
+        return "up trace inspect: invalid pid: " + pidStr
+    }
     sp = "/proc/" + pidStr + "/status"
     if !file.exists(sp) {
         return "up trace inspect: process not found: " + pidStr
@@ -1222,7 +1253,8 @@ func trRunProfileChartCli(args: list<str>, startIdx: int) -> int {
         return trRunCli(subArgs, 2)
     }
 
-    snapDir = ".up-profiles"
+    snapDir = os.env("UP_PROFILE_DIR")
+    if snapDir == "" { snapDir = ".up-profiles" }
     outPrefix = ""
     threshold = 5.0
     pos = list<str>()

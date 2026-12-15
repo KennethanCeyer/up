@@ -4,6 +4,8 @@ This hands-on lab walks through a complete performance and memory investigation 
 
 ## End-to-End Diagnostic Workflow
 
+Each tool in the diagnostic chain answers a different question: `up profile` establishes statistical latency and dispersion, `up trace` isolates the slow call subtree, `udb` exposes live variables and scope ownership inside that subtree, and `up profile diff-chart` confirms the optimization quantitatively.
+
 ```mermaid
 flowchart LR
   A["1. Baseline Profile (up profile save + chart)"] --> B["2. Subtree Trace (up trace --svg --tree-svg)"]
@@ -91,11 +93,13 @@ Inspect the two generated SVG views to confirm both the width proportion (flameg
 
 ## Step 3: Step Into the Hotspot with `udb --trace` and `jcmd`
 
-Now attach `udb` with live tracing enabled, break on `formatReport`, and inspect lexical scope allocations and runtime diagnostics:
+Now attach `udb` with live tracing enabled, break on `scoreHotspot` and `formatReport`, and inspect lexical scope allocations and runtime diagnostics:
 
 ```bash
 udb --trace examples/quicklab_diagnostics/pipeline_slow.up
 ```
+
+At the `udb>` prompt, step through both hotspots and inspect the live trace summary, lexical scope stack, and `jcmd` runtime status:
 
 ```text
 udb> b scoreHotspot
