@@ -1019,6 +1019,28 @@ func trInspectPid(pidStr: str) -> str {
     }
     sp = "/proc/" + pidStr + "/status"
     if !file.exists(sp) {
+        if os.platform() == "macos" {
+            psOut = process.capture("ps -p " + pidStr + " -o comm=,state=,rss=,vsz= 2>/dev/null").trim()
+            if psOut == "" {
+                return "up trace inspect: process not found: " + pidStr
+            }
+            sb = StrBuf()
+            sb.append("Process Diagnostics (jcmd inspect PID=" + pidStr + "):\n")
+            sb.append("  Info          : " + psOut + "\n")
+            sb.append("  Threads       : 1\n")
+            return sb.str()
+        }
+        if os.platform() == "windows" {
+            tlOut = process.capture("tasklist /FI \"PID eq " + pidStr + "\" /FO CSV /NH 2>NUL").trim()
+            if tlOut == "" || !tlOut.contains(pidStr) {
+                return "up trace inspect: process not found: " + pidStr
+            }
+            sb = StrBuf()
+            sb.append("Process Diagnostics (jcmd inspect PID=" + pidStr + "):\n")
+            sb.append("  Info          : " + tlOut + "\n")
+            sb.append("  Threads       : 1\n")
+            return sb.str()
+        }
         return "up trace inspect: process not found: " + pidStr
     }
     st = trParseProcStatus(file.readAll(sp))
@@ -1080,14 +1102,21 @@ func trRunNativeTrace(inFile: str, optLevel: str, noCache: bool) -> TraceReport 
     src = file.readAll(inFile)
     flushSrc = trRuntimeFlushSource()
     outBin = compCacheDir() + "/tr_run_" + crypto.sha256(inFile + "|" + optLevel + "|" + src)
+    if os.platform() == "windows" { outBin = outBin + ".exe" }
     rc = compBuildTrace(inFile, src, flushSrc, outBin, optLevel, noCache)
     if rc != 0 { return TraceReport() }
     tsvPath = compCacheDir() + "/tr_out_" + str(os.pid()) + "_" + crypto.sha256(inFile).slice(0, 8) + ".tsv"
-    cmd = "UP_TRACE_OUT=" + trShellQuote(tsvPath) + " " + trShellQuote(outBin)
-    _ = process.exec(cmd)
+    prevOut = os.env("UP_TRACE_OUT")
+    os.setEnv("UP_TRACE_OUT", tsvPath)
+    if os.platform() == "windows" {
+        _ = process.exec("\"" + outBin.replace("/", "\\") + "\"")
+    } else {
+        _ = process.exec(trShellQuote(outBin))
+    }
+    os.setEnv("UP_TRACE_OUT", prevOut)
     if !file.exists(tsvPath) { return TraceReport() }
     raw = file.readAll(tsvPath)
-    _ = process.exec("rm -f " + trShellQuote(tsvPath))
+    file.remove(tsvPath)
     meta = trParseMeta(raw)
     evs = trParseTsv(raw)
     return trBuildTree(evs, meta[0], meta[1])

@@ -7,10 +7,18 @@ declare i32 @fcntl(i32, i32, ...)
 declare i32 @usleep(i32)
 declare ptr @calloc(i64, i64)
 
+@up_mac_errno_tls = internal thread_local global i32 0, align 4
+
 define ptr @__errno_location() {
 entry:
   %p = call ptr @__error()
-  ret ptr %p
+  %e = load i32, ptr %p
+  %is_again = icmp eq i32 %e, 35
+  %is_inp = icmp eq i32 %e, 36
+  %m1 = select i1 %is_again, i32 11, i32 %e
+  %m2 = select i1 %is_inp, i32 115, i32 %m1
+  store i32 %m2, ptr @up_mac_errno_tls
+  ret ptr @up_mac_errno_tls
 }
 
 define i32 @accept4(i32 %fd, ptr %addr, ptr %addrlen, i32 %flags) {

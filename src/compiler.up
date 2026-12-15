@@ -409,63 +409,140 @@ func compLinkLibs(target: str, sharedLib: bool) -> str {
     return " -lpthread -lm -ldl"
 }
 
+func compPatchSideSwapWin(ir: str) -> str {
+    oldSwap = "define internal void @up_side_" + "swap(ptr %from, ptr %to) noinline naked {\n  call void asm sideeffect \"\n    movq %rbx, 0(%rdi)\n    movq %rbp, 8(%rdi)\n    movq %r12, 16(%rdi)\n    movq %r13, 24(%rdi)\n    movq %r14, 32(%rdi)\n    movq %r15, 40(%rdi)\n    movq (%rsp), %rax\n    movq %rax, 56(%rdi)\n    leaq 8(%rsp), %rax\n    movq %rax, 48(%rdi)\n\n    movq 0(%rsi), %rbx\n    movq 8(%rsi), %rbp\n    movq 16(%rsi), %r12\n    movq 24(%rsi), %r13\n    movq 32(%rsi), %r14\n    movq 40(%rsi), %r15\n    movq 48(%rsi), %rsp\n    jmpq *56(%rsi)\n  \", \"\"()\n  unreachable\n}"
+    if !ir.contains(oldSwap) { return ir }
+    winSwap = "define internal void @up_side_" + "swap(ptr %from, ptr %to) noinline naked {\n  call void asm sideeffect \"\n    movq %rbx, 0(%rcx)\n    movq %rbp, 8(%rcx)\n    movq %rdi, 16(%rcx)\n    movq %rsi, 24(%rcx)\n    movq %r12, 32(%rcx)\n    movq %r13, 40(%rcx)\n    movq %r14, 48(%rcx)\n    movq %r15, 56(%rcx)\n    leaq 8(%rsp), %rax\n    movq %rax, 64(%rcx)\n    movq (%rsp), %rax\n    movq %rax, 72(%rcx)\n\n    movq 0(%rdx), %rbx\n    movq 8(%rdx), %rbp\n    movq 16(%rdx), %rdi\n    movq 24(%rdx), %rsi\n    movq 32(%rdx), %r12\n    movq 40(%rdx), %r13\n    movq 48(%rdx), %r14\n    movq 56(%rdx), %r15\n    movq 64(%rdx), %rsp\n    jmpq *72(%rdx)\n  \", \"\"()\n  unreachable\n}"
+    out = ir.replace(oldSwap, winSwap)
+    out = out.replace("  %rsp_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, " + "i64 6\n  %rip_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 7\n", "  %rsp_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 8\n  %rip_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 9\n")
+    return out
+}
+
+func compPatchSideSwapArm64(ir: str) -> str {
+    oldSwap = "define internal void @up_side_" + "swap(ptr %from, ptr %to) noinline naked {\n  call void asm sideeffect \"\n    movq %rbx, 0(%rdi)\n    movq %rbp, 8(%rdi)\n    movq %r12, 16(%rdi)\n    movq %r13, 24(%rdi)\n    movq %r14, 32(%rdi)\n    movq %r15, 40(%rdi)\n    movq (%rsp), %rax\n    movq %rax, 56(%rdi)\n    leaq 8(%rsp), %rax\n    movq %rax, 48(%rdi)\n\n    movq 0(%rsi), %rbx\n    movq 8(%rsi), %rbp\n    movq 16(%rsi), %r12\n    movq 24(%rsi), %r13\n    movq 32(%rsi), %r14\n    movq 40(%rsi), %r15\n    movq 48(%rsi), %rsp\n    jmpq *56(%rsi)\n  \", \"\"()\n  unreachable\n}"
+    if !ir.contains(oldSwap) { return ir }
+    armSwap = "define internal void @up_side_" + "swap(ptr %from, ptr %to) noinline naked {\n  call void asm sideeffect \"\n    stp x19, x20, [x0, #0]\n    stp x21, x22, [x0, #16]\n    stp x23, x24, [x0, #32]\n    stp x25, x26, [x0, #48]\n    stp x27, x28, [x0, #64]\n    stp x29, x30, [x0, #80]\n    mov x9, sp\n    str x9, [x0, #96]\n    stp d8, d9, [x0, #104]\n    stp d10, d11, [x0, #120]\n    stp d12, d13, [x0, #136]\n    stp d14, d15, [x0, #152]\n\n    ldp x19, x20, [x1, #0]\n    ldp x21, x22, [x1, #16]\n    ldp x23, x24, [x1, #32]\n    ldp x25, x26, [x1, #48]\n    ldp x27, x28, [x1, #64]\n    ldp x29, x30, [x1, #80]\n    ldr x9, [x1, #96]\n    mov sp, x9\n    ldp d8, d9, [x1, #104]\n    ldp d10, d11, [x1, #120]\n    ldp d12, d13, [x1, #136]\n    ldp d14, d15, [x1, #152]\n    ret\n  \", \"\"()\n  unreachable\n}"
+    out = ir.replace(oldSwap, armSwap)
+    out = out.replace("  %rsp_init = sub i64 %aligned, " + "8\n", "  %rsp_init = add i64 %aligned, 0\n")
+    out = out.replace("  %rsp_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, " + "i64 6\n  %rip_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 7\n", "  %rsp_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 12\n  %rip_p = getelementptr %UpSide, ptr %c, i32 0, i32 1, i64 11\n")
+    return out
+}
+
 func compPatchTargetPlatform(ir: str, target: str) -> str {
     eff = compEffectiveTarget(target)
     if eff == "" { return ir }
     lo = eff.toLower()
     if lo == "linux" { return ir }
     out = ir
+    # Build search literals dynamically so self-hosting never mutates compiler.up's own constants
+    patPlat = "@.cl_" + "platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1"
+    patCopy = "call ptr @up_str_" + "copy_scope(ptr @.cl_platform, i64 5)"
     if lo.contains("android") {
         if out.contains("@.cl_platform") {
-            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"android\\00\", align 1")
-            out = out.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
+            out = out.replace(patPlat, "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"android\\00\", align 1")
+            out = out.replace(patCopy, "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
         }
+        if lo.contains("aarch64") { out = compPatchSideSwapArm64(out) }
         return out
     }
     if lo.contains("windows") {
         if out.contains("@.cl_platform") {
-            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"windows\\00\", align 1")
-            out = out.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
+            out = out.replace(patPlat, "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"windows\\00\", align 1")
+            out = out.replace(patCopy, "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
         }
-        if out.contains("\n  %np = getelementptr i8, ptr %ent, i64 19\n") {
-            out = out.replace("\n  %np = getelementptr i8, ptr %ent, i64 19\n", "\n  %np = getelementptr i8, ptr %ent, i64 8\n")
+        patDirent = "\n  %np = getelementptr i8, ptr %ent, " + "i64 19\n"
+        if out.contains(patDirent) {
+            out = out.replace(patDirent, "\n  %np = getelementptr i8, ptr %ent, i64 8\n")
         }
-        if out.contains("\n  %shifted = lshr i32 %rc, 8\n") {
-            out = out.replace("\n  %shifted = lshr i32 %rc, 8\n", "\n  %shifted = add i32 %rc, 0\n")
+        patShift = "\n  %shifted = lshr i32 %rc, " + "8\n"
+        if out.contains(patShift) {
+            out = out.replace(patShift, "\n  %shifted = add i32 %rc, 0\n")
         }
+        out = compPatchSideSwapWin(out)
         return out
     }
     if lo.contains("ios") {
         if out.contains("@.cl_platform") {
-            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [4 x i8] c\"ios\\00\", align 1")
-            out = out.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 3)")
+            out = out.replace(patPlat, "@.cl_platform  = private unnamed_addr constant [4 x i8] c\"ios\\00\", align 1")
+            out = out.replace(patCopy, "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 3)")
         }
+        if !lo.contains("x86_64") { out = compPatchSideSwapArm64(out) }
         return out
     }
     if lo.contains("macos") || lo.contains("darwin") {
         if out.contains("@.cl_platform") {
-            out = out.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"macos\\00\", align 1")
+            out = out.replace(patPlat, "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"macos\\00\", align 1")
         }
-        if out.contains("\n@up_fp_mu          = ") {
-            out = out.replace("\n@up_fp_mu          = internal global [48 x i8] zeroinitializer, align 64\n", "\n@up_fp_mu          = internal global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }, align 64\n")
+        patMu = "\n@up_fp_" + "mu          = internal global [48 x i8] zeroinitializer, align 64\n"
+        if out.contains(patMu) {
+            out = out.replace(patMu, "\n@up_fp_mu          = internal global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }, align 64\n")
         }
-        if out.contains("\n@up_fp_cv          = ") {
-            out = out.replace("\n@up_fp_cv          = internal global [48 x i8] zeroinitializer, align 64\n", "\n@up_fp_cv          = internal global { i64, [40 x i8] } { i64 1018212795, [40 x i8] zeroinitializer }, align 64\n")
+        patCv = "\n@up_fp_" + "cv          = internal global [48 x i8] zeroinitializer, align 64\n"
+        if out.contains(patCv) {
+            out = out.replace(patCv, "\n@up_fp_cv          = internal global { i64, [40 x i8] } { i64 1018212795, [40 x i8] zeroinitializer }, align 64\n")
         }
-        if out.contains("\n@up_c_lib_mtx = ") {
-            out = out.replace("\n@up_c_lib_mtx = internal global [64 x i8] zeroinitializer, align 8\n", "\n@up_c_lib_mtx = internal global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }, align 8\n")
+        patCMtx = "\n@up_c_lib_" + "mtx = internal global [64 x i8] zeroinitializer, align 8\n"
+        if out.contains(patCMtx) {
+            out = out.replace(patCMtx, "\n@up_c_lib_mtx = internal global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }, align 8\n")
         }
-        if out.contains("\n  %np = getelementptr i8, ptr %ent, i64 19\n") {
-            out = out.replace("\n  %np = getelementptr i8, ptr %ent, i64 19\n", "\n  %np = getelementptr i8, ptr %ent, i64 21\n")
+        patDirentM = "\n  %np = getelementptr i8, ptr %ent, " + "i64 19\n"
+        if out.contains(patDirentM) {
+            out = out.replace(patDirentM, "\n  %np = getelementptr i8, ptr %ent, i64 21\n")
+        }
+        patClk = "\n  %rc = call i32 @clock_" + "gettime(i32 1, ptr %ts)\n"
+        if out.contains(patClk) {
+            out = out.replace(patClk, "\n  %rc = call i32 @clock_gettime(i32 6, ptr %ts)\n")
         }
         if out.contains("@open(") {
-            out = out.replace("\n  %f0 = select i1 %is_w, i32 577, i32 0\n", "\n  %f0 = select i1 %is_w, i32 1537, i32 0\n")
-            out = out.replace("\n  %f1 = select i1 %is_a, i32 1089, i32 %f0\n", "\n  %f1 = select i1 %is_a, i32 521, i32 %f0\n")
-            out = out.replace("\n  %flags = select i1 %is_rw, i32 66, i32 %f1\n", "\n  %flags = select i1 %is_rw, i32 514, i32 %f1\n")
-            out = out.replace("\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 577, i32 420)\n", "\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 1537, i32 420)\n")
-            out = out.replace("\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 66, i32 384)\n", "\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 514, i32 384)\n")
+            out = out.replace("\n  %f0 = select i1 %is_w, i32 " + "577, i32 0\n", "\n  %f0 = select i1 %is_w, i32 1537, i32 0\n")
+            out = out.replace("\n  %f1 = select i1 %is_a, i32 " + "1089, i32 %f0\n", "\n  %f1 = select i1 %is_a, i32 521, i32 %f0\n")
+            out = out.replace("\n  %flags = select i1 %is_rw, i32 " + "66, i32 %f1\n", "\n  %flags = select i1 %is_rw, i32 514, i32 %f1\n")
+            out = out.replace("\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 " + "577, i32 420)\n", "\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 1537, i32 420)\n")
+            out = out.replace("\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 " + "66, i32 384)\n", "\n  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 514, i32 384)\n")
+        }
+        # Darwin sockaddr_in { u8 sin_len=16, u8 sin_family=AF_INET(2) } -> LE i16 0x0210 = 528
+        patFam = "\n  store i16 " + "2, ptr %fam_p\n"
+        if out.contains(patFam) {
+            out = out.replace(patFam, "\n  store i16 528, ptr %fam_p\n")
+        }
+        patF0 = "\n  store i16 " + "2, ptr %f0\n"
+        if out.contains(patF0) {
+            out = out.replace(patF0, "\n  store i16 528, ptr %f0\n")
+        }
+        # Darwin SOL_SOCKET=65535 & SO_* options + O_NONBLOCK=4
+        if out.contains("@setsockopt(") {
+            out = out.replace("@setsockopt(i32 %fd, i32 " + "1, i32 2, ", "@setsockopt(i32 %fd, i32 65535, i32 4, ")
+            out = out.replace("@setsockopt(i32 %fd, i32 " + "1, i32 15, ", "@setsockopt(i32 %fd, i32 65535, i32 512, ")
+            out = out.replace("@setsockopt(i32 %fd, i32 " + "1, i32 9, ", "@setsockopt(i32 %fd, i32 65535, i32 8, ")
+            out = out.replace("@setsockopt(i32 %fd, i32 " + "1, i32 6, ", "@setsockopt(i32 %fd, i32 65535, i32 32, ")
+            out = out.replace("@setsockopt(i32 %fd, i32 " + "1, i32 20, ", "@setsockopt(i32 %fd, i32 65535, i32 4102, ")
+            out = out.replace("@setsockopt(i32 %fd, i32 " + "1, i32 21, ", "@setsockopt(i32 %fd, i32 65535, i32 4101, ")
+        }
+        patNb1 = "\n  %setv = or i32 %fl, " + "2048\n"
+        if out.contains(patNb1) {
+            out = out.replace(patNb1, "\n  %setv = or i32 %fl, 4\n")
+            out = out.replace("\n  %clrv = and i32 %fl, " + "-2049\n", "\n  %clrv = and i32 %fl, -5\n")
+        }
+        # Darwin PTY constants: O_RDWR|O_NOCTTY=131074, TIOCSWINSZ=0x80087467, TIOCSCTTY=0x20007461
+        patOpenPt = "@posix_" + "openpt(i32 258)"
+        if out.contains(patOpenPt) {
+            out = out.replace(patOpenPt, "@posix_openpt(i32 131074)")
+        }
+        patWinsz = ", i64 " + "21524, ptr %ws)"
+        if out.contains(patWinsz) {
+            out = out.replace(patWinsz, ", i64 2148037735, ptr %ws)")
+        }
+        patSctty = ", i64 " + "21518, i64 0)"
+        if out.contains(patSctty) {
+            out = out.replace(patSctty, ", i64 536900705, i64 0)")
+        }
+        if !lo.contains("x86_64") {
+            out = compPatchSideSwapArm64(out)
         }
         return out
+    }
+    if lo.contains("aarch64") {
+        out = compPatchSideSwapArm64(out)
     }
     return out
 }
