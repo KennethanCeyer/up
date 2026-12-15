@@ -4577,7 +4577,7 @@ prom_chk_sh_or_str:
   %is_sh = icmp eq i8 %nuq, 0
   br i1 %is_sh, label %prom_reg, label %prom_chk_str
 prom_chk_str:
-  ; Check list<Handle> first (even without dynamic strings) so cyclic list elements are isolated per-element.
+  ; Check List<Handle> first (even without dynamic strings) so cyclic list elements are isolated per-element.
   %di_ps = call i32 @up_slot_desc_idx(ptr %ns)
   %di_ps64 = zext i32 %di_ps to i64
   %desc_ps = getelementptr [2048 x %UpTypeDesc], ptr @up_g_descs, i64 0, i64 %di_ps64
@@ -5317,7 +5317,7 @@ entry:
   ret i64 %len
 }
 
-; Convert list<T> or array[T|M] into fixed-length array[T|N] (or growable list<T> copy when target_len < 0)
+; Convert List<T> or Array[T|M] into fixed-length Array[T|N] (or growable List<T> copy when target_len < 0)
 ; Truncates when src.len > target_len, zero/empty-pads when src.len < target_len.
 define internal i64 @up_list_fit_array(i64 %src_h, i64 %target_len, i64 %elem_size, i8 %elem_kind, i32 %line, i32 %col) {
 entry:
@@ -6440,7 +6440,7 @@ ret_n:
   ret i64 %n
 }
 
-; In-place O(N log N) heapsort for list<int>, list<float>, list<str> (O(1) stack, zero alloc)
+; In-place O(N log N) heapsort for List<int>, List<float>, List<str> (O(1) stack, zero alloc)
 define internal void @up_sift_i64(ptr %data, i64 %start, i64 %end) {
 entry:
   br label %loop

@@ -78,7 +78,7 @@ Guides: [Chaining and upquery](./docs/concepts/chaining_and_upquery.md), [Annota
 <details>
 <summary>Lightweight M:N concurrency with compile-time flow settlement</summary>
 
-Parallel work is launched with `up` (`upflow<T>`) on an M:N work-stealing pool and joined with `down`. The compiler rejects unhandled flows at compile time (`E_FLOW_UNHANDLED`). `FlowPool`, `<...>` `Pipe` literals, stackful `side` coroutines, `atomic` primitives, and `asyncio` / `io_uring` are built into the language:
+Parallel work is launched with `up` (`UpFlow<T>`) on an M:N work-stealing pool and joined with `down`. The compiler rejects unhandled flows at compile time (`E_FLOW_UNHANDLED`). `FlowPool`, `<...>` `Pipe` literals, stackful `side` coroutines, `atomic` primitives, and `asyncio` / `io_uring` are built into the language:
 
 ```up
 func taskWork(id: int) -> int {
@@ -92,7 +92,7 @@ func taskWork(id: int) -> int {
 }
 
 func runParallel(n: int) -> int {
-    flows = list<upflow<int>>()
+    flows = List<UpFlow<int>>()
     for i in range(n) { flows.push(up taskWork(i)) }
     tot = 0
     for i in range(len(flows)) { tot += down flows[i] }
@@ -107,7 +107,7 @@ In the `thread_scaling` benchmark below, spawning and joining 8,000 concurrent t
 <details>
 <summary>Strict static types and deterministic scope-based memory</summary>
 
-Local, return, and generic type inference work alongside fixed-width numerics, fixed-length `array[T|N]`, first-class `enum`, `interface`, `abstract`/`virtual`, union types (`A | B`), `Pick`/`Omit`, `Frozen<T>`, `Weak<T>`, and compile-time `no` error guarantees. Owned heap subtrees are freed deterministically on scope exit and container overwrite, verified at 0 leaked bytes across all 18 test suites and 6 benchmarks:
+Local, return, and generic type inference work alongside fixed-width numerics, fixed-length `Array[T|N]`, first-class `enum`, `interface`, `abstract`/`virtual`, union types (`A | B`), `Pick`/`Omit`, `Frozen<T>`, `Weak<T>`, and compile-time `no` error guarantees. Owned heap subtrees are freed deterministically on scope exit and container overwrite, verified at 0 leaked bytes across all 18 test suites and 6 benchmarks:
 
 ```up
 type UserSummary = Pick<User, "id" | "name">
@@ -239,7 +239,7 @@ up --script task.up --sandbox --max-steps 500000  # forward capability sandbox f
 up --script check task.up                   # forward any upx subcommand directly
 ```
 
-When the first argument ends in `.up`, `.upx`, or `.us`, `up --script` invokes `upx run` automatically; otherwise it forwards the subcommand straight to `upx` on `PATH` ([Run and Build Commands](./docs/commands/run_and_build.md#up---script)).
+When the first argument ends in `.up` (or legacy `.us`), `up --script` invokes `upx run` automatically; otherwise it forwards the subcommand straight to `upx` on `PATH` ([Run and Build Commands](./docs/commands/run_and_build.md#up---script)). For `.upx` JSX web apps, use [`uptrans`](https://github.com/KennethanCeyer/uptrans).
 
 <details>
 <summary>Interactive native REPL preview</summary>
@@ -349,11 +349,11 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Philosophy** | [Design Philosophy](./docs/concepts/philosophy.md) | Engineering goals behind `up` |
 | **Conventions** | [Naming and Style Conventions](./docs/concepts/conventions.md) | `camelCase` identifiers and `@` decorators, `PascalCase` types, docstrings, and `up lint` rules |
 | **Memory** | [Memory Model](./docs/concepts/memory_model.md) | Block lifetimes, scope promotion, detached micro-regions, `Weak<T>`, `readN`, generational handles |
-| **Concurrency** | [Concurrency](./docs/concepts/concurrency.md) | `up` / `down`, `upflow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `side`, `atomic`, `asyncio` |
+| **Concurrency** | [Concurrency](./docs/concepts/concurrency.md) | `up` / `down`, `UpFlow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `side`, `atomic`, `asyncio` |
 | **Networking** | [Networking and Crypto](./docs/concepts/networking.md) | First-class `tcp` (`TcpListener`, `TcpStream`), `udp` (`UdpSocket`), `net`, AEAD crypto, hex I/O |
-| **Types** | [Type System](./docs/concepts/type_system.md) | Inference, fixed-width numerics, `str`, `list<T>`, `array[T|N]`, `enum`, `Weak<T>`, unions, `interface`, `no` |
+| **Types** | [Type System](./docs/concepts/type_system.md) | Inference, fixed-width numerics, `str`, `List<T>`, `Array[T|N]`, `enum`, `Weak<T>`, unions, `interface`, `no` |
 | **Data Flow** | [Chaining and upquery](./docs/concepts/chaining_and_upquery.md) | Lambdas, `.toFloat()` / `.toBytes()` / `.to<T>()`, `upquery`, `.lazy()`, `watch` streams |
-| **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Math, bit ops, `str`, `list`, `Map`, optional, and diagnostic APIs |
+| **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Math, bit ops, `str`, `List`, `Map`, optional, and diagnostic APIs |
 | **Annotations** | [Annotations and Reflect](./docs/concepts/annotations.md) | Declarative `@` annotations on classes, methods, fields, functions, and enums with compile-time `reflect` |
 | **C Interop** | [C Interoperability](./docs/concepts/c_interop.md) | `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, `CMem` |
 | **WebAssembly** | [WebAssembly (`wasm32`)](./docs/concepts/wasm.md) | `--target wasm32-wasi`, zero-import `--target wasm32`, `@wasm.export`, SIMD128, WASI benchmarks |
@@ -365,7 +365,7 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Profiling** | [Profiler](./docs/commands/profile.md), [Performance Ledger](./docs/PERFORMANCE.md), [Diagnostics Quicklab](./docs/guides/diagnostics_quicklab.md) | `up profile` statistical benchmarks (`min`/`mean`/`p95`/`CV%`), monochrome SVG charts, versioned snapshots, hands-on Quicklab |
 | **Linter / Docs** | [Linter](./docs/commands/lint.md), [Doc Generator](./docs/commands/doc.md) | `up lint` static checks, `up doc` Markdown/JSON reference generation |
 | **REPL / Test** | [Interactive REPL](./docs/commands/repl.md), [Testing](./docs/commands/test.md) | Native LLVM 18 REPL, parallel `up test --coverage` |
-| **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |
+| **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md), [VS Code Extension](./docs/editors/vscode.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code Marketplace install and publishing guide |
 | **Bootstrap** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) | Milestones, 0 byte leak audit, modular `src/` architecture, 3 stage fixed-point proof |
 | **Examples** | [Examples Index](./docs/examples/README.md) | Runnable programs grouped by topic |
 

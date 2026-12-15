@@ -31,7 +31,7 @@ Suite: [`benchmarks/profile/features_prof.up`](../benchmarks/profile/features_pr
 | `strings` | `prof_strings_readn_scan` | 1.31M zero-copy `StrSpan` byte scans | 10 | 0.213 | 0.225 | 0.225 | 0.239 | 0.239 | 0.010 | 2572.0 | 0 |
 | `strings` | `prof_strings_split_replace` | 4K `trim/toLower/replace/split` | 10 | 3.24 | 5.37 | 3.42 | 9.89 | 10.72 | 2.94 | 2836.0 | 0 |
 | `collections` | `prof_collections_list_push_sum` | 200K `list.push` + sum | 10 | 1.09 | 2.11 | 1.14 | 5.90 | 8.02 | 2.19 | 3368.0 | 0 |
-| `collections` | `prof_collections_list_indexed_kernel` | 2M versioned `list<float>` kernel ops | 10 | 0.624 | 1.23 | 0.701 | 3.20 | 3.49 | 1.05 | 4160.0 | 0 |
+| `collections` | `prof_collections_list_indexed_kernel` | 2M versioned `List<float>` kernel ops | 10 | 0.624 | 1.23 | 0.701 | 3.20 | 3.49 | 1.05 | 4160.0 | 0 |
 | `collections` | `prof_collections_map_str_int` | 8K insert + 24K `Map<str,int>` lookups | 10 | 3.91 | 7.31 | 5.84 | 13.18 | 13.87 | 3.77 | 4424.0 | 0 |
 | `collections` | `prof_collections_set_int` | 20K `Set<int>` add + 40K membership probes | 10 | 1.80 | 2.84 | 1.89 | 7.13 | 11.27 | 2.96 | 4688.0 | 0 |
 | `memory` | `prof_memory_scope_tree` | 8x depth-13 binary trees (131K nodes) | 10 | 2.36 | 5.25 | 2.56 | 12.30 | 12.46 | 4.48 | 4688.0 | 0 |

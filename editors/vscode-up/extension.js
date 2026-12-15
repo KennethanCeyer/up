@@ -4,27 +4,89 @@ const path = require("path");
 const os = require("os");
 const { spawn } = require("child_process");
 
-function resolveServerBinary(name) {
-  if (name.includes("/") || name.includes("\\")) return name;
-  const candidates = [
-    path.join(os.homedir(), ".local", "bin", name),
-    path.join("/usr/local/bin", name),
-    path.join("/usr/bin", name),
-  ];
-  for (const c of candidates) {
-    try {
-      if (fs.existsSync(c)) return c;
-    } catch (_) {}
+function expandHome(inputPath) {
+  if (!inputPath || typeof inputPath !== "string") return "";
+  const trimmed = inputPath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
   }
-  return name;
+  return trimmed;
+}
+
+function resolveServerBinary(rawName) {
+  const expanded = expandHome(rawName);
+  if (!expanded) return rawName;
+
+  const isWin = process.platform === "win32";
+  if (expanded.includes("/") || expanded.includes("\\")) {
+    if (fs.existsSync(expanded)) return expanded;
+    if (isWin && !expanded.toLowerCase().endsWith(".exe") && fs.existsSync(`${expanded}.exe`)) {
+      return `${expanded}.exe`;
+    }
+    return expanded;
+  }
+
+  const dirs = [];
+  if (isWin) {
+    if (process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, "up", "bin"));
+    if (process.env.ProgramFiles) dirs.push(path.join(process.env.ProgramFiles, "up", "bin"));
+    dirs.push(path.join(os.homedir(), ".local", "bin"));
+    dirs.push(path.join(os.homedir(), ".up", "bin"));
+  } else {
+    dirs.push(path.join(os.homedir(), ".local", "bin"));
+    dirs.push(path.join(os.homedir(), ".up", "bin"));
+    dirs.push("/usr/local/bin");
+    dirs.push("/opt/homebrew/bin");
+    dirs.push("/usr/bin");
+  }
+
+  const names = isWin && !expanded.toLowerCase().endsWith(".exe")
+    ? [`${expanded}.exe`, expanded]
+    : [expanded];
+
+  for (const dir of dirs) {
+    for (const fileName of names) {
+      const candidate = path.join(dir, fileName);
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch (_) {}
+    }
+  }
+  return expanded;
+}
+
+function mapDiagnosticSeverity(sev) {
+  switch (sev) {
+    case 2:
+      return vscode.DiagnosticSeverity.Warning;
+    case 3:
+      return vscode.DiagnosticSeverity.Information;
+    case 4:
+      return vscode.DiagnosticSeverity.Hint;
+    case 1:
+    default:
+      return vscode.DiagnosticSeverity.Error;
+  }
+}
+
+function getWorkspaceRootUri() {
+  const folders = vscode.workspace.workspaceFolders;
+  if (folders && folders.length > 0) {
+    return folders[0].uri.toString();
+  }
+  return null;
 }
 
 class LspClient {
-  constructor(name, serverPath, diagCollection, onRestarted) {
+  constructor(name, serverPath, diagCollection, outputChannel, onRestarted, onMissingBinary) {
     this.name = name;
+    this.rawServerPath = serverPath;
     this.serverPath = resolveServerBinary(serverPath);
     this.diagCollection = diagCollection;
+    this.output = outputChannel;
     this.onRestarted = onRestarted;
+    this.onMissingBinary = onMissingBinary;
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -32,8 +94,19 @@ class LspClient {
     this.buffer = Buffer.alloc(0);
     this.ready = false;
     this.stopped = false;
+    this.missingBinary = false;
+    this.notifiedMissing = false;
+    this.consecutiveFailures = 0;
+    this.maxRetries = 5;
+    this.restartTimer = null;
     this.lastMtimeMs = this.getServerMtime();
     this.watcher = null;
+  }
+
+  log(msg) {
+    if (this.output) {
+      this.output.appendLine(`[${this.name}] ${msg}`);
+    }
   }
 
   getServerMtime() {
@@ -44,38 +117,101 @@ class LspClient {
     }
   }
 
+  clearPending() {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.resolve(null);
+    }
+    this.pending.clear();
+  }
+
+  clearRestartTimer() {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
+
   start() {
     this.stopped = false;
+    this.clearRestartTimer();
     this.buffer = Buffer.alloc(0);
     this.syncedUris.clear();
+    this.serverPath = resolveServerBinary(this.rawServerPath);
     this.lastMtimeMs = this.getServerMtime();
-    this.proc = spawn(this.serverPath, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
-    this.proc.stdout.on("data", (chunk) => this.onData(chunk));
-    this.proc.on("error", () => {
+    this.log(`starting ${this.serverPath} lsp`);
+
+    let proc;
+    try {
+      proc = spawn(this.serverPath, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (err) {
       this.ready = false;
-      for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
-        p.resolve(null);
+      this.log(`spawn failed: ${err && err.message ? err.message : String(err)}`);
+      if (err && err.code === "ENOENT") {
+        this.handleMissingBinary();
       }
-      this.pending.clear();
+      return Promise.resolve();
+    }
+
+    this.proc = proc;
+    proc.stdout.on("data", (chunk) => this.onData(chunk));
+    proc.stderr.on("data", (chunk) => {
+      const text = chunk.toString("utf8").trim();
+      if (text) this.log(`stderr: ${text}`);
     });
-    this.proc.on("exit", () => {
+    proc.stdin.on("error", () => {});
+
+    proc.on("error", (err) => {
+      if (this.proc !== proc) return;
       this.ready = false;
-      for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
-        p.resolve(null);
+      this.clearPending();
+      this.log(`process error: ${err && err.message ? err.message : String(err)}`);
+      if (err && err.code === "ENOENT") {
+        this.handleMissingBinary();
       }
-      this.pending.clear();
-      if (!this.stopped) {
-        setTimeout(() => this.restart(), 400);
+    });
+
+    proc.on("exit", (code, signal) => {
+      if (this.proc !== proc) return;
+      this.proc = null;
+      this.ready = false;
+      this.clearPending();
+      this.log(`exited (code=${code}, signal=${signal})`);
+      if (this.stopped || this.missingBinary) return;
+
+      this.consecutiveFailures += 1;
+      if (this.consecutiveFailures <= this.maxRetries) {
+        const delay = Math.min(400 * Math.pow(2, this.consecutiveFailures - 1), 10000);
+        this.log(`scheduling restart #${this.consecutiveFailures} in ${delay}ms`);
+        this.restartTimer = setTimeout(() => {
+          this.restartTimer = null;
+          this.restart();
+        }, delay);
+      } else {
+        this.log(`reached max restart attempts (${this.maxRetries}); run "up: Restart Language Server" to retry`);
       }
     });
 
     if (!this.watcher) {
       this.watcher = setInterval(() => {
         if (this.stopped) return;
+        const resolved = resolveServerBinary(this.rawServerPath);
+        if (resolved !== this.serverPath) {
+          this.serverPath = resolved;
+        }
         const m = this.getServerMtime();
+        if (this.missingBinary) {
+          if (m > 0) {
+            this.log(`binary detected at ${this.serverPath}; restarting`);
+            this.missingBinary = false;
+            this.consecutiveFailures = 0;
+            this.restart();
+          }
+          return;
+        }
         if (m && m !== this.lastMtimeMs) {
+          this.log(`binary updated on disk; restarting`);
+          this.consecutiveFailures = 0;
           this.restart();
         }
       }, 2000);
@@ -83,26 +219,59 @@ class LspClient {
 
     return this.request("initialize", {
       processId: process.pid,
-      rootUri: null,
-      capabilities: {},
+      rootUri: getWorkspaceRootUri(),
+      capabilities: {
+        textDocument: {
+          completion: {
+            completionItem: {
+              snippetSupport: true,
+            },
+          },
+        },
+      },
     }, 5000).then((res) => {
-      if (res) {
+      if (res && this.proc === proc) {
         this.notify("initialized", {});
         this.ready = true;
+        this.missingBinary = false;
+        this.consecutiveFailures = 0;
+        const info = res.serverInfo && res.serverInfo.name ? `${res.serverInfo.name} ${res.serverInfo.version || ""}`.trim() : "ready";
+        this.log(`initialized (${info})`);
       }
     });
   }
 
+  handleMissingBinary() {
+    this.missingBinary = true;
+    this.clearRestartTimer();
+    if (!this.notifiedMissing && this.onMissingBinary) {
+      this.notifiedMissing = true;
+      this.onMissingBinary(this.name, this.rawServerPath);
+    }
+  }
+
+  async setServerPath(newPath) {
+    this.rawServerPath = newPath;
+    this.missingBinary = false;
+    this.notifiedMissing = false;
+    this.consecutiveFailures = 0;
+    await this.restart();
+  }
+
   async restart() {
     if (this.stopped) return;
+    this.clearRestartTimer();
     if (this.proc) {
       const old = this.proc;
       this.proc = null;
       try {
         old.removeAllListeners("exit");
+        old.removeAllListeners("error");
         old.kill();
       } catch (_) {}
     }
+    this.ready = false;
+    this.clearPending();
     this.diagCollection.clear();
     try {
       await this.start();
@@ -112,24 +281,32 @@ class LspClient {
 
   stop() {
     this.stopped = true;
+    this.clearRestartTimer();
+    this.clearPending();
     if (this.watcher) {
       clearInterval(this.watcher);
       this.watcher = null;
     }
     if (this.proc) {
-      try {
-        this.notify("exit", {});
-        this.proc.kill();
-      } catch (_) {}
+      const old = this.proc;
       this.proc = null;
+      try {
+        old.removeAllListeners("exit");
+        old.removeAllListeners("error");
+        this.notify("exit", {});
+        old.kill();
+      } catch (_) {}
     }
+    this.ready = false;
   }
 
   sendRaw(obj) {
-    if (!this.proc || !this.proc.stdin.writable) return;
+    if (!this.proc || !this.proc.stdin || !this.proc.stdin.writable) return;
     const body = Buffer.from(JSON.stringify(obj), "utf8");
     const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "utf8");
-    this.proc.stdin.write(Buffer.concat([header, body]));
+    try {
+      this.proc.stdin.write(Buffer.concat([header, body]));
+    } catch (_) {}
   }
 
   notify(method, params) {
@@ -205,8 +382,9 @@ class LspClient {
           d.range.end.line,
           d.range.end.character
         );
-        const diag = new vscode.Diagnostic(range, d.message, vscode.DiagnosticSeverity.Error);
+        const diag = new vscode.Diagnostic(range, d.message, mapDiagnosticSeverity(d.severity));
         diag.source = this.name;
+        if (d.code !== undefined) diag.code = d.code;
         return diag;
       });
       this.diagCollection.set(uri, diags);
@@ -215,32 +393,65 @@ class LspClient {
 }
 
 let upClient = null;
-let upxClient = null;
+let uptransClient = null;
 
 function pickPrimaryClient(doc) {
-  if (doc.languageId === "upx") return upxClient;
+  if (doc.languageId === "upx") return uptransClient;
   if (doc.languageId === "up") {
     const txt = doc.getText();
-    // If `.up` uses JS/TS web-bundler exports/imports, prefer upxClient directly!
-    if (/^\s*export\s+/m.test(txt) || /^\s*import\s+[\{*]/m.test(txt)) {
-      return upxClient && upxClient.ready ? upxClient : upClient;
+    // If a `.up` file uses ES module exports for the web bundler, prefer uptransClient when ready.
+    if (/^\s*export\s+/m.test(txt)) {
+      return uptransClient && uptransClient.ready ? uptransClient : upClient;
     }
     return upClient;
   }
   return null;
 }
 
-async function activate(context) {
+function getConfiguredPaths() {
   const upCfg = vscode.workspace.getConfiguration("up");
-  const upxCfg = vscode.workspace.getConfiguration("upx");
-  const upServerPath = upCfg.get("serverPath") || "up";
-  const upxServerPath = upxCfg.get("serverPath") || "upx";
+  const uptransCfg = vscode.workspace.getConfiguration("uptrans");
+  const legacyUpxCfg = vscode.workspace.getConfiguration("upx");
 
+  const upServerPath = (upCfg.get("serverPath") || "up").trim() || "up";
+  const uptransInspect = uptransCfg.inspect("serverPath");
+  const uptransCustom = (uptransInspect && (uptransInspect.workspaceFolderValue || uptransInspect.workspaceValue || uptransInspect.globalValue)) || "";
+  const legacyPath = (legacyUpxCfg.get("serverPath") || "").trim();
+  const uptransServerPath = (uptransCustom || legacyPath || uptransCfg.get("serverPath") || "uptrans").trim() || "uptrans";
+
+  return { upServerPath, uptransServerPath };
+}
+
+function notifyMissingBinary(clientName, binaryPath) {
+  const settingKey = clientName === "up" ? "up.serverPath" : "uptrans.serverPath";
+  const msg = `The ${clientName} language server binary (${binaryPath}) was not found. Syntax highlighting remains active; install the toolchain or set ${settingKey} for diagnostics and type inference.`;
+  vscode.window.showWarningMessage(msg, "Install Guide", "Open Settings").then((choice) => {
+    if (choice === "Install Guide") {
+      vscode.env.openExternal(vscode.Uri.parse("https://uplang.dev/install"));
+    } else if (choice === "Open Settings") {
+      vscode.commands.executeCommand("workbench.action.openSettings", settingKey);
+    }
+  });
+}
+
+async function activate(context) {
+  const { upServerPath, uptransServerPath } = getConfiguredPaths();
+
+  const output = vscode.window.createOutputChannel("up Language Server");
   const upDiags = vscode.languages.createDiagnosticCollection("up");
-  const upxDiags = vscode.languages.createDiagnosticCollection("upx");
-  context.subscriptions.push(upDiags, upxDiags);
+  const uptransDiags = vscode.languages.createDiagnosticCollection("uptrans");
+  context.subscriptions.push(output, upDiags, uptransDiags);
+
+  let uptransMissingPrompted = false;
+  const maybeNotifyUptransMissing = (doc) => {
+    if (doc && doc.languageId === "upx" && uptransClient && uptransClient.missingBinary && !uptransMissingPrompted) {
+      uptransMissingPrompted = true;
+      notifyMissingBinary("uptrans", uptransClient.rawServerPath);
+    }
+  };
 
   const syncOpen = (doc) => {
+    maybeNotifyUptransMissing(doc);
     const c = pickPrimaryClient(doc);
     if (!c || !c.ready) return;
     c.ensureSynced(doc);
@@ -252,15 +463,44 @@ async function activate(context) {
     }
   };
 
-  upClient = new LspClient("up", upServerPath, upDiags, syncAllOpen);
-  upxClient = new LspClient("upx", upxServerPath, upxDiags, syncAllOpen);
+  upClient = new LspClient("up", upServerPath, upDiags, output, syncAllOpen, notifyMissingBinary);
+  uptransClient = new LspClient("uptrans", uptransServerPath, uptransDiags, output, syncAllOpen, (name, bin) => {
+    const hasUpxOpen = vscode.workspace.textDocuments.some((d) => d.languageId === "upx");
+    if (hasUpxOpen && !uptransMissingPrompted) {
+      uptransMissingPrompted = true;
+      notifyMissingBinary(name, bin);
+    }
+  });
 
-  await Promise.allSettled([upClient.start(), upxClient.start()]);
+  await Promise.allSettled([upClient.start(), uptransClient.start()]);
   syncAllOpen();
 
   const selectors = ["up", "upx"];
 
   context.subscriptions.push(
+    vscode.commands.registerCommand("up.restartLsp", async () => {
+      const next = getConfiguredPaths();
+      uptransMissingPrompted = false;
+      await Promise.allSettled([
+        upClient ? upClient.setServerPath(next.upServerPath) : Promise.resolve(),
+        uptransClient ? uptransClient.setServerPath(next.uptransServerPath) : Promise.resolve(),
+      ]);
+      syncAllOpen();
+      vscode.window.setStatusBarMessage("up language servers restarted", 3000);
+    }),
+    vscode.workspace.onDidChangeConfiguration(async (e) => {
+      if (e.affectsConfiguration("up.serverPath") && upClient) {
+        const next = getConfiguredPaths();
+        await upClient.setServerPath(next.upServerPath);
+        syncAllOpen();
+      }
+      if ((e.affectsConfiguration("uptrans.serverPath") || e.affectsConfiguration("upx.serverPath")) && uptransClient) {
+        const next = getConfiguredPaths();
+        uptransMissingPrompted = false;
+        await uptransClient.setServerPath(next.uptransServerPath);
+        syncAllOpen();
+      }
+    }),
     vscode.workspace.onDidOpenTextDocument(syncOpen),
     vscode.workspace.onDidChangeTextDocument((e) => {
       const c = pickPrimaryClient(e.document);
@@ -274,7 +514,7 @@ async function activate(context) {
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       const u = doc.uri.toString();
-      for (const c of [upClient, upxClient]) {
+      for (const c of [upClient, uptransClient]) {
         if (c && c.ready && c.syncedUris.has(u)) {
           c.syncedUris.delete(u);
           c.notify("textDocument/didClose", { textDocument: { uri: u } });
@@ -284,7 +524,7 @@ async function activate(context) {
     vscode.languages.registerHoverProvider(selectors, {
       async provideHover(doc, pos) {
         const primary = pickPrimaryClient(doc);
-        const order = primary === upClient ? [upClient, upxClient] : [upxClient, upClient];
+        const order = primary === upClient ? [upClient, uptransClient] : [uptransClient, upClient];
         for (const c of order) {
           if (!c || !c.ready) continue;
           c.ensureSynced(doc);
@@ -338,6 +578,15 @@ async function activate(context) {
           return items.map((item) => {
             const ci = new vscode.CompletionItem(item.label, item.kind);
             if (item.detail) ci.detail = item.detail;
+            if (item.documentation) {
+              const docVal = typeof item.documentation === "string" ? item.documentation : item.documentation.value;
+              if (docVal) ci.documentation = new vscode.MarkdownString(docVal);
+            }
+            if (item.insertText) {
+              ci.insertText = item.insertTextFormat === 2
+                ? new vscode.SnippetString(item.insertText)
+                : item.insertText;
+            }
             return ci;
           });
         },
@@ -347,7 +596,7 @@ async function activate(context) {
     vscode.languages.registerDefinitionProvider(selectors, {
       async provideDefinition(doc, pos) {
         const primary = pickPrimaryClient(doc);
-        const order = primary === upClient ? [upClient, upxClient] : [upxClient, upClient];
+        const order = primary === upClient ? [upClient, uptransClient] : [uptransClient, upClient];
         for (const c of order) {
           if (!c || !c.ready) continue;
           c.ensureSynced(doc);
@@ -379,9 +628,9 @@ function deactivate() {
     upClient.stop();
     upClient = null;
   }
-  if (upxClient) {
-    upxClient.stop();
-    upxClient = null;
+  if (uptransClient) {
+    uptransClient.stop();
+    uptransClient = null;
   }
 }
 

@@ -179,7 +179,7 @@ class PackedHeader {
 @c.struct
 class WindowInfo {
     bounds: WinRect
-    titleBuf: array[uint8|32]
+    titleBuf: Array[uint8|32]
     visible: int32
 }
 ```
@@ -240,7 +240,7 @@ func compareI32(a: Ptr, b: Ptr) -> int32 {
     return 0
 }
 
-func sortFive() -> list<int> {
+func sortFive() -> List<int> {
     buf = c.alloc(20)
     buf.writeI32(0, 40)
     buf.writeI32(4, 10)
@@ -250,7 +250,7 @@ func sortFive() -> list<int> {
 
     qsort(buf.ptr(), 5, 4, c.fnPtr(compareI32))
 
-    out = list<int>()
+    out = List<int>()
     for i in range(5) {
         out.push(buf.readI32(i * 4))
     }
@@ -277,7 +277,7 @@ For process-wide state needed inside callbacks that do not accept a `userData` p
 
 ### OS Threads and Thread-Local Handle Safety
 
-`up`'s managed heap handles use thread-local storage for lock-free scope allocation. Never dereference a managed `up` handle (`class`, `list`, `Map`, `str`) on a different OS thread than the one that allocated it.
+`up`'s managed heap handles use thread-local storage for lock-free scope allocation. Never dereference a managed `up` handle (`class`, `List`, `Map`, `str`) on a different OS thread than the one that allocated it.
 
 When spawning a background OS thread with `c.spawnThread(c.fnPtr(entry), argPtr)` and joining it with `c.joinThread(tid)`:
 

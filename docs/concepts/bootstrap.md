@@ -75,7 +75,7 @@ Memory safety was audited with [`tests/check_leaks.sh`](../../tests/check_leaks.
 2. **Same-region container demotion ([`runtime/core_runtime.ll`](../../runtime/core_runtime.ll))**: Fixed `up_demote_from_container` so objects sharing the same owner region as their container do not fall through into unique-slot demotion.
 3. **Thread-local coroutine stack pool cleanup ([`runtime/side_coro.ll`](../../runtime/side_coro.ll), [`runtime/core_runtime.ll`](../../runtime/core_runtime.ll))**: Added `@up_side_stk_drain` and registered it on `@up_g_side_cleanup_fn` so every worker thread frees its pooled 64 KB `side` coroutine stacks on thread exit.
 4. **Mock registry teardown ([`runtime/mock.ll`](../../runtime/mock.ll))**: Updated `@up_mock_reset_all` to free `@up_g_mock_entries` and zero its pointer and capacity.
-5. **Fresh string list retention ([`src/codegen.up`](../../src/codegen.up))**: Restored the `strExprIsFresh` guard in `emitStrMarkShared` so freshly constructed strings stored into `list<str>` are freed immediately on `clear()` and `pop()`, and fixed `Map.set` IR emission to call `i64 @up_gmap_set` consistently.
+5. **Fresh string list retention ([`src/codegen.up`](../../src/codegen.up))**: Restored the `strExprIsFresh` guard in `emitStrMarkShared` so freshly constructed strings stored into `List<str>` are freed immediately on `clear()` and `pop()`, and fixed `Map.set` IR emission to call `i64 @up_gmap_set` consistently.
 6. **Concurrent build cache safety ([`src/compiler.up`](../../src/compiler.up))**: Isolated temporary `.ll` and `.tmp.o` build artifacts per process ID and committed them into the object cache with atomic renames.
 
 Together, these fixes closed every observed retention and leak path across both compiled user programs and the compiler itself.
@@ -92,7 +92,7 @@ The self-hosted compiler organizes its 20,617 lines into 19 focused modules with
 | [`parser.up`](../../src/parser.up) | 1,329 | [Recursive-descent](https://en.wikipedia.org/wiki/Recursive_descent_parser) and [Pratt parser](https://en.wikipedia.org/wiki/Operator-precedence_parser#Pratt_parsing) into the flat arena |
 | [`loader.up`](../../src/loader.up) | 299 | Recursive local module resolver supporting dot-separated subpaths (`import Foo from dir.mod`) |
 | [`diag.up`](../../src/diag.up) | 431 | Byte-span diagnostic formatter and deduplication |
-| [`types.up`](../../src/types.up) | 1,577 | Static type checker (`Weak<T>`, `Span<T>`, `StrSpan`, `array[T\|N]`, `enum`, unions, `no`, `reflect`) |
+| [`types.up`](../../src/types.up) | 1,577 | Static type checker (`Weak<T>`, `Span<T>`, `StrSpan`, `Array[T\|N]`, `enum`, unions, `no`, `reflect`) |
 | [`borrow.up`](../../src/borrow.up) | 2,774 | Static borrow, lifetime, `Sendable`, `take`, and `upflow` settlement checker |
 | [`optimizer.up`](../../src/optimizer.up) | 536 | Scope-elision and direct-escape analysis pass |
 | [`ir_prune.up`](../../src/ir_prune.up) | 565 | Demand-driven runtime IR pruner and selective module loader (`irLoadRuntimeFor`) |

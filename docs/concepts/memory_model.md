@@ -6,7 +6,7 @@ Because no tracing collector scans the global heap and no atomic reference count
 
 ## Lexical Blocks as Lifetime Boundaries
 
-Every `{ ... }` block defines a scope frame on a thread-local scope stack. Function bodies, `if` branches, loop iterations, and standalone brace blocks all use the same mechanism. When a class instance, `list`, `Map`, or dynamic `str` is allocated, the runtime records it in the currently active scope frame.
+Every `{ ... }` block defines a scope frame on a thread-local scope stack. Function bodies, `if` branches, loop iterations, and standalone brace blocks all use the same mechanism. When a class instance, `List`, `Map`, or dynamic `str` is allocated, the runtime records it in the currently active scope frame.
 
 When control leaves the block through normal fallthrough, `return`, `break`, `continue`, or `throw`, the runtime tears down the frame in reverse creation order, invokes any `deinit()` hook, and frees the backing memory immediately.
 
@@ -97,7 +97,7 @@ With those 2 fields in place, the runtime handles overwrites, pops, and cyclic g
 
 ### 1. Immediate Overwrite Reclamation (`unique = 1`) and Last-Use Move
 
-When a variable, class field, `list` slot, or `Map` entry is overwritten, the runtime checks the displaced slot's `unique` bit. If `unique == 1`, the runtime destroys the displaced object and recursively frees any of its children that also have `unique == 1` right on the assignment line.
+When a variable, class field, `List` slot, or `Map` entry is overwritten, the runtime checks the displaced slot's `unique` bit. If `unique == 1`, the runtime destroys the displaced object and recursively frees any of its children that also have `unique == 1` right on the assignment line.
 
 To keep `unique == 1` across everyday helper variables, the compiler performs **last-use move analysis**: if a local variable is passed into a container or field and is never read again in that block, the compiler transfers sole ownership directly without clearing `unique`.
 
@@ -138,12 +138,12 @@ If another local variable keeps reading `tmp` after the store (for example `cach
 
 ### 2. Demoting Popped Elements on `list.pop()`
 
-A similar lifetime transition happens in reverse when a loop pops items out of a long-lived outer `list`. While an element lives in `queue` (scope 1), its `owner_scope` is `+1`. If `pop()` left `owner_scope` at `+1`, popped elements would pile up until `main()` exited.
+A similar lifetime transition happens in reverse when a loop pops items out of a long-lived outer `List`. While an element lives in `queue` (scope 1), its `owner_scope` is `+1`. If `pop()` left `owner_scope` at `+1`, popped elements would pile up until `main()` exited.
 
 Instead, `list.pop()` invokes `up_demote_from_container`: if the popped element has `unique == 1`, its `owner_scope` (along with its unique children) is moved down from the container's outer scope (`+1`) into the caller's active scope (`+2`).
 
 ```up
-func drain(queue: list<Entry>) {    # queue lives in scope 1
+func drain(queue: List<Entry>) {    # queue lives in scope 1
     while len(queue) > 0 {          # scope 2 (loop iteration)
         item = queue.pop()          # item.owner_scope demoted: +1 -> +2
         # Process `item` here.
@@ -382,7 +382,7 @@ Some patterns intentionally avoid keeping targets alive: event observer lists, w
 
 ```up
 func main() {
-    observers = list<Weak<Node>>()
+    observers = List<Weak<Node>>()
     {
         listener = Node(1)
         observers.push(weak(listener))
@@ -441,7 +441,7 @@ On dereference, the runtime verifies that the slot index is in bounds, that the 
 
 ## Zero-Copy Borrowing (`Span<T>` and `StrSpan`)
 
-For hot loops and parsers where allocating substrings or sublists is too expensive, `readN(offset, n)` returns a lightweight [zero-copy](https://en.wikipedia.org/wiki/Zero-copy) borrowed view (`StrSpan` for `str`, `Span<T>` for `list<T>` and `array[T|N]`). A view is represented as 2 machine words `{ ptr, len }` with 0 heap allocation and 0 runtime reference tracking.
+For hot loops and parsers where allocating substrings or sublists is too expensive, `readN(offset, n)` returns a lightweight [zero-copy](https://en.wikipedia.org/wiki/Zero-copy) borrowed view (`StrSpan` for `str`, `Span<T>` for `List<T>` and `Array[T|N]`). A view is represented as 2 machine words `{ ptr, len }` with 0 heap allocation and 0 runtime reference tracking.
 
 Instead of requiring lifetime annotations (`'a`), the compiler tracks each view's source owner statically:
 
@@ -457,7 +457,7 @@ func parseRequest(line: str) -> str {
     return ""
 }
 
-func sliceOwned(xs: list<int>) -> list<int> {
+func sliceOwned(xs: List<int>) -> List<int> {
     # Borrow inside the function, then copy explicitly with .toList() to return
     view = xs.readN(1, 3)
     return view.toList()
@@ -466,7 +466,7 @@ func sliceOwned(xs: list<int>) -> list<int> {
 
 Two compile-time rules keep every view valid without runtime overhead:
 
-1. **No escaping the owner (`E_BORROW_ESCAPE`)**: a view derived from a local variable cannot be returned from a function, stored in a class field, pushed into a `list`/`Map`, or assigned to an outer variable whose scope outlives the owner. Use `.toStr()` on `StrSpan` or `.toList()` on `Span<T>` whenever an owned copy is needed.
+1. **No escaping the owner (`E_BORROW_ESCAPE`)**: a view derived from a local variable cannot be returned from a function, stored in a class field, pushed into a `List`/`Map`, or assigned to an outer variable whose scope outlives the owner. Use `.toStr()` on `StrSpan` or `.toList()` on `Span<T>` whenever an owned copy is needed.
 2. **No mutating the owner while a view is still read (`E_BORROW_MUT`)**: while a view (or chained sub-view) has remaining reads ahead in the block or loop, mutating its owner (`push`, `pop`, element assignment, reassignment, or `drop`) is rejected at compile time. Once the view's last read has passed, mutating the owner is immediately allowed again:
 
 ```up
@@ -524,7 +524,7 @@ Because `up` intentionally omits both GC and reference counting, there are 5 cle
 | Cyclic graphs (DOM, AST, parent-child) | Detached micro-region | Internal edge updates keep the region alive; external root replacement or deletion destroys the entire micro-region |
 | Parent back-pointers & secondary indices | Primary owner + `Weak<T>` | Read-only `.lock()` keeps `unique = 1`; `.lock()` followed by mutation, deletion, or escape marks shared consistently in both outer and inner scopes |
 | Zero-copy views (`Span<T>`, `StrSpan`) | Lifetime-bound borrow (`{ ptr, i64 }`) | Returning local views, storing views in fields/containers/outer scopes (`E_BORROW_ESCAPE`), or mutating the borrowed owner/alias while a view is live (`E_BORROW_MUT`) are rejected at compile time |
-| Cross-thread `upflow<T>` | Explicit value copy / ownership transfer | Only `Sendable` types (`int`, `float`, `bool`, `nil`, `str`, enums) may cross `up`/`down` boundaries (`E_NOT_SENDABLE`); flows are linearly checked for unhandled (`E_FLOW_UNHANDLED`) and double-consumed (`E_FLOW_CONSUMED`) errors |
+| Cross-thread `UpFlow<T>` | Explicit value copy / ownership transfer | Only `Sendable` types (`int`, `float`, `bool`, `nil`, `str`, enums) may cross `up`/`down` boundaries (`E_NOT_SENDABLE`); flows are linearly checked for unhandled (`E_FLOW_UNHANDLED`) and double-consumed (`E_FLOW_CONSUMED`) errors |
 | Manual `drop()` and `freeze()` | Static alias group tracking | Use-after-drop (`E_USE_AFTER_DROP`), double-drop (`E_DOUBLE_DROP`), and mutating `Frozen<T>` or its original alias (`E_FROZEN_MUT`) are rejected at compile time |
 
 ## Known Boundaries and Engineering Tradeoffs
@@ -543,7 +543,7 @@ Every memory strategy without tracing GC and without reference counting has clea
 For non-memory resources such as files, sockets, and locks, `out` registers [LIFO](https://en.wikipedia.org/wiki/LIFO_%28computing%29) cleanup actions on block exit (covering normal exit, early `return`, and thrown errors), and `with` binds resources with automatic `close()` ([RAII](https://en.wikipedia.org/wiki/Resource_acquisition_is_initialization)) and inline lifecycle hooks.
 
 ```up
-func writeLog(steps: list<str>) {
+func writeLog(steps: List<str>) {
     out steps.push("closeOuter")
     out {
         steps.push("closeInner")

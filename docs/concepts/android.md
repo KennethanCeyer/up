@@ -55,7 +55,7 @@ func renderView(count: int, dark: bool) -> UiNode {
     return scaffold("Counter", dark = dark, fab = "+", fabAction = "inc") {
         it.column(gap = 12) {
             it.card(padding = 20) {
-                it.text(`Count: ${count}`, size = 28, bold = true)
+                it.text(`Count: {count}`, size = 28, bold = true)
                 it.row(gap = 8) {
                     it.button("Decrement", onClick = "dec", variant = "outline")
                     it.button("Increment", onClick = "inc", variant = "primary")
@@ -66,7 +66,7 @@ func renderView(count: int, dark: bool) -> UiNode {
 }
 ```
 
-Key language features supporting Flutter and Android declarative layouts include default parameter values, named arguments, multi-statement trailing block lambdas with nested `it` scoping, `if` and `match` expressions, `${expr}` / `{expr}` backtick interpolation, and `json.stringify`.
+Key language features supporting Flutter and Android declarative layouts include default parameter values, named arguments, multi-statement trailing block lambdas with nested `it` scoping, `if` and `match` expressions, `{expr}` backtick interpolation, and `json.stringify`.
 
 ## Verified Android 14 Showcase Applications
 

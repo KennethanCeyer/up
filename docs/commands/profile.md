@@ -64,7 +64,7 @@ Files ending in `_prof.up` (without `main()`) are compiled into an isolated in-p
 ```up
 @profile("collections")
 func prof_collections_list_push_sum() {
-    xs = list<int>()
+    xs = List<int>()
     for i in range(200000) {
         xs.push(i * 3 + 1)
     }

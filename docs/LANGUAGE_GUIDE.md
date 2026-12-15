@@ -4,7 +4,7 @@ This guide documents the current syntax, type system, memory model, concurrency 
 
 ## 1. Memory Model (No GC, No Refcount)
 
-Every heap object (`class`, `[T]`, `side<T>`, and scope-owned system handles) is allocated in the current thread-local lexical scope and tracked through a generation-tagged 64 bit handle.
+Every heap object (`class`, `[T]`, `Side<T>`, and scope-owned system handles) is allocated in the current thread-local lexical scope and tracked through a generation-tagged 64 bit handle.
 
 - **Deterministic LIFO Teardown:** Exiting a function, block, or `scope { ... }` joins any active `upflow`s created in that scope, runs `deinit()` on live slots in reverse allocation order, and frees scope-owned dynamic strings.
 - **Automatic Scope Promotion:** Returning a handle or storing it into an outer-scope variable, field, or list promotes the reachable object graph (cycle-safe) into the enclosing scope. `up obj` explicitly lifts a handle one scope level up.
@@ -121,9 +121,9 @@ acc = Accum(10)            # inferred as Accum<int>
 
 Functions that omit parameter types (`func double(x) { return x + x }`) automatically specialize per call-site argument types.
 
-## 5. Concurrency: `upflow<T>`, `FlowGroup`, `Pipe`, `CancelToken`, `side<T>`, and Pipeline Error Handling
+## 5. Concurrency: `UpFlow<T>`, `FlowGroup`, `Pipe`, `CancelToken`, `Side<T>`, and Pipeline Error Handling
 
-- **`up fn(args...)` -> `upflow<R>`:** Launches a parallel execution flow with Kotlin-style fluent chaining and structured error handling:
+- **`up fn(args...)` -> `UpFlow<R>`:** Launches a parallel execution flow with Kotlin-style fluent chaining and structured error handling:
   - `up compute(4).then { it + 2 }.pipe_to(p).then { it * 2 }.down()`
   - Pipe operators: `acc >> p` (send `int` or `Atomic`), `p >> a` and `a <<= p` (receive into `a`).
   - `fail("msg")` triggers a structured recoverable flow error (deterministically unwinding the stage scope with zero leaks). Downstream `.then { ... }` stages short-circuit automatically; `.recover { err => fallback }` or `.or_else(defaultVal)` recovers cleanly; `.is_err()` and `.error()` inspect error state.
@@ -131,7 +131,7 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
 - **`FlowGroup`, `Pipe`, and `CancelToken`:** Orchestrates multiple `upflow`s and pipe-driven dataflows:
   - `g = FlowGroup()`, `tok = g.token()`, `p = g.pipe(cap)` (or `Pipe(cap)`)
   - `g.add(f1).add(f2)`, `winner = g.wait_any()`, `g.cancel().wait_all()`, `g.count()`, `g.done_count()`
-- **Side Routines (`side func` / `side fn(...)` -> `side<T>`):** User-space stackful cooperative routines. Inside a `side func`, `down val` suspends and yields `val`; outside, `down s` or `s.next()` resumes until `s.done()` is true.
+- **Side Routines (`side func` / `side fn(...)` -> `Side<T>`):** User-space stackful cooperative routines. Inside a `side func`, `down val` suspends and yields `val`; outside, `down s` or `s.next()` resumes until `s.done()` is true.
 
 ## 6. Operators, `Map<K, V>`, Native `Atomic`, SIMD/ML, and Lambdas
 
@@ -198,4 +198,4 @@ match score {
 - **Systems, Sync, I/O & Networking:** `import accel`, `Simd`, `Atomic` / `import atomic`, `Lock` / `import lock`, `RwLock`, `import thread`, `import file` (`open` -> `File` with zero-copy `copyTo`, `readAll`, `writeAll`, `readHex`, `writeHex`, `size`, `exists`, `mkdir`, `mkdirAll`, `listDir`, `tempDir`, `rename`, `remove`), `IoRing` (Linux `io_uring`), `import asyncio` (`loopNew`, `loopAdd`, `loopWait`, `readFile`, `writeFile`, `copyZeroCopy`), `import tcp` (`listen`, `listenNb`, `bind`, `connect`, `dial` -> `TcpListener`, `TcpStream`), `import udp` (`bind`, `new` -> `UdpSocket`), `import net` (low-level descriptor and WebSocket helpers), `import http` (`bind`, `get`, `post` -> `HttpServer`, `HttpRequest`, `HttpResponse`), `import signal` (`sigInt`, `sigTerm`, `sigUsr1`, `sigUsr2`, `sigHup`, `listen`, `received`, `clear`, `raise`, `wait`), `import cancel`, `import pipe`, `import crypto`. See [Networking & Crypto](./concepts/networking.md).
 - **OS, Path, Errors, Logging & C Interop:** `import os` (`pid`, `ppid`, `hostname`, `platform`, `cpuCount`, `rssBytes`, `env`, `hasEnv`, `setEnv`, `args`, `cwd`, `exit`), `import path` (`join`, `base`, `dir`, `ext`, `isAbs`), `import env`, `import process` (`exec`, `capture`, `spawnBg`, `killGroup`), `import errors` (`new`, `wrap`, `ok` -> `Error` with `.code()`, `.message()`, `.isOk()`, `.isErr()`), `import log` (`setLevel`, `level`, `debug`, `info`, `warn`, `error`), `import c` (`@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, `CMem`, `c.alloc`, `c.utf16`, `c.fnPtr`, `c.sizeOf<T>()`, `c.load<T>()`, `c.store()`; see [C Interoperability](./concepts/c_interop.md)), `import dynlib` (`open` -> `DynLib`).
 - **Native Parsers:** `import json` (`parse`, `object`, `array`, `fromMap`, `stringify` -> `Json`), `import regex` (`compile` -> `Regex`).
-- **Introspection, Testing & Core Built-ins:** `import reflect` (compile-time `@` annotations), `import mock` (thread-safe spies, stubs, `stubOnce`, `stubWhen`, verification assertions; see [Mocking, Spies & Stubs](./concepts/mocking.md)), `reflect(x)` -> `TypeInfo`, `typeof(x)`, `stacktrace()`, `panic(msg)`, `todo([msg])`, `unreachable([msg])`, `dbg(x)`. For the full 12 category reference of built-in functions and `int`/`str`/`list`/`Map`/optional methods, see [Built-in Functions and Core Methods](./concepts/builtins.md).
+- **Introspection, Testing & Core Built-ins:** `import reflect` (compile-time `@` annotations), `import mock` (thread-safe spies, stubs, `stubOnce`, `stubWhen`, verification assertions; see [Mocking, Spies & Stubs](./concepts/mocking.md)), `reflect(x)` -> `TypeInfo`, `typeof(x)`, `stacktrace()`, `panic(msg)`, `todo([msg])`, `unreachable([msg])`, `dbg(x)`. For the full 12 category reference of built-in functions and `int`/`str`/`List`/`Map`/optional methods, see [Built-in Functions and Core Methods](./concepts/builtins.md).

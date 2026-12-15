@@ -5,48 +5,50 @@ import NodeKind, Node from ast
 import Diag, diagDedup from diag
 
 class Parser {
-    toks: list<Tok>
+    toks: List<Tok>
     pos: int
-    nodes: list<Node>
-    imports: list<int>
-    enums: list<int>
-    classes: list<int>
-    funcs: list<int>
-    consts: list<int>
-    annotations: list<int>
-    tests: list<int>
-    testNames: list<str>
-    errs: list<str>
-    diags: list<Diag>
+    nodes: List<Node>
+    imports: List<int>
+    enums: List<int>
+    classes: List<int>
+    funcs: List<int>
+    consts: List<int>
+    annotations: List<int>
+    tests: List<int>
+    testNames: List<str>
+    errs: List<str>
+    diags: List<Diag>
     sources: Map<str, str>
-    emptyKids: list<int>
-    emptyS: list<str>
-    emptyT: list<str>
+    emptyKids: List<int>
+    emptyS: List<str>
+    emptyT: List<str>
     inWithHeader: bool
     inCondHeader: bool
     typeAliases: Map<str, str>
+    unionTypes: Map<str, str>
 
-    func init(toks: list<Tok>) {
+    func init(toks: List<Tok>) {
         this.toks = toks
         this.pos = 0
-        this.nodes = list<Node>()
-        this.imports = list<int>()
-        this.enums = list<int>()
-        this.classes = list<int>()
-        this.funcs = list<int>()
-        this.consts = list<int>()
-        this.annotations = list<int>()
-        this.tests = list<int>()
-        this.testNames = list<str>()
-        this.errs = list<str>()
-        this.diags = list<Diag>()
+        this.nodes = List<Node>()
+        this.imports = List<int>()
+        this.enums = List<int>()
+        this.classes = List<int>()
+        this.funcs = List<int>()
+        this.consts = List<int>()
+        this.annotations = List<int>()
+        this.tests = List<int>()
+        this.testNames = List<str>()
+        this.errs = List<str>()
+        this.diags = List<Diag>()
         this.sources = Map<str, str>()
-        this.emptyKids = list<int>()
-        this.emptyS = list<str>()
-        this.emptyT = list<str>()
+        this.emptyKids = List<int>()
+        this.emptyS = List<str>()
+        this.emptyT = List<str>()
         this.inWithHeader = false
         this.inCondHeader = false
         this.typeAliases = Map<str, str>()
+        this.unionTypes = Map<str, str>()
     }
 
     func cur() -> Tok {
@@ -104,19 +106,19 @@ class Parser {
 
     func pushKid(nid: int, v: int) -> nil {
         nd = this.nodes[nid]
-        if len(nd.kids) == 0 { nd.kids = list<int>() }
+        if len(nd.kids) == 0 { nd.kids = List<int>() }
         nd.kids.push(v)
     }
 
     func pushS(nid: int, v: str) -> nil {
         nd = this.nodes[nid]
-        if len(nd.slist) == 0 { nd.slist = list<str>() }
+        if len(nd.slist) == 0 { nd.slist = List<str>() }
         nd.slist.push(v)
     }
 
     func pushT(nid: int, v: str) -> nil {
         nd = this.nodes[nid]
-        if len(nd.tlist) == 0 { nd.tlist = list<str>() }
+        if len(nd.tlist) == 0 { nd.tlist = List<str>() }
         nd.tlist.push(v)
     }
 
@@ -163,10 +165,10 @@ class Parser {
         return la > lb
     }
 
-    func canonicalRecordType(names: list<str>, types: list<str>) -> str {
+    func canonicalRecordType(names: List<str>, types: List<str>) -> str {
         # Insertion-sort by field name ascending for canonical structural identity
-        sn = list<str>()
-        st = list<str>()
+        sn = List<str>()
+        st = List<str>()
         for i in range(len(names)) {
             sn.push(names[i])
             st.push(types[i])
@@ -198,8 +200,8 @@ class Parser {
         # Structural record type `{a: int, b: str}`
         if t.kind == TokKind.LBrace {
             this.adv()
-            fnames = list<str>()
-            ftypes = list<str>()
+            fnames = List<str>()
+            ftypes = List<str>()
             while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
                 fnTok = this.cur()
                 fname = ""
@@ -282,20 +284,25 @@ class Parser {
             return res
         }
         name = this.adv().val
-        # Fixed-length constrained array: `Array[T|N]` (legacy `array[T|N]` also accepted)
-        if (name == "Array" || name == "array") && this.cur().kind == TokKind.LBracket {
-            this.adv()
+        # Fixed-length constrained array: `Array[T|N]`
+        if name == "Array" && this.cur().kind == TokKind.LBracket {
+            arrTok = this.adv()
             elem = this.parseTypeStr()
-            if this.cur().kind == TokKind.Pipe {
-                this.adv()
-                sz = this.adv().val
-                this.expect(TokKind.RBracket)
-                res = "Array[" + elem + "|" + sz + "]"
-                if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
-                return res
+            if this.cur().kind != TokKind.Pipe {
+                this.addErr("E_PARSE", "fixed-length Array requires '|N' size", "use `Array[T|N]` for fixed-length arrays or `List<T>` for growable lists", arrTok)
+                if this.cur().kind == TokKind.RBracket { this.adv() }
+                return "Array[" + elem + "|0]"
+            }
+            this.adv()
+            szTok = this.cur()
+            sz = this.adv().val
+            if szTok.kind != TokKind.Int {
+                this.addErr("E_PARSE", "fixed-length Array size must be a positive integer literal, got '" + sz + "'", "use a positive integer literal such as `Array[" + elem + "|4]`", szTok)
             }
             this.expect(TokKind.RBracket)
-            return "List<" + elem + ">"
+            res = "Array[" + elem + "|" + sz + "]"
+            if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
+            return res
         }
         # Generic type `Name<A>` or `Name<A, B>`
         if this.cur().kind == TokKind.Lt {
@@ -316,15 +323,10 @@ class Parser {
                 if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
                 return res
             }
-            # Canonicalize PascalCase container/handle types (accepting lowercase aliases)
-            if name == "list" { name = "List" }
-            else if name == "upflow" { name = "UpFlow" }
-            else if name == "side" { name = "Side" }
             res = name + "<" + a1 + ">"
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
-        if name == "bytes" { name = "Bytes" }
         if this.typeAliases.has(name) {
             name = this.typeAliases[name]
         }
@@ -349,7 +351,7 @@ class Parser {
         # Check `import { a, b } from mod.path`
         if this.cur().kind == TokKind.LBrace {
             this.adv()
-            names = list<str>()
+            names = List<str>()
             while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
                 names.push(this.adv().val)
                 if this.cur().kind == TokKind.Comma {
@@ -369,7 +371,7 @@ class Parser {
         }
         # Check `import a, b from mod.path` vs `import mod.path [as alias]`
         if this.peek(1).kind == TokKind.Comma || this.peek(1).kind == TokKind.KwFrom {
-            names = list<str>()
+            names = List<str>()
             while true {
                 names.push(this.adv().val)
                 if this.cur().kind == TokKind.Comma {
@@ -448,8 +450,8 @@ class Parser {
         return "n:"
     }
 
-    func parseAnnotations() -> list<int> {
-        res = list<int>()
+    func parseAnnotations() -> List<int> {
+        res = List<int>()
         while this.cur().kind == TokKind.At {
             t0 = this.adv()
             nameTok = this.cur()
@@ -494,7 +496,7 @@ class Parser {
         return res
     }
 
-    func attachAnnotations(anns: list<int>, kind: str, owner: str, target: str, meta: str) -> nil {
+    func attachAnnotations(anns: List<int>, kind: str, owner: str, target: str, meta: str) -> nil {
         info = kind + "|" + owner + "|" + target + "|" + meta
         for i in range(len(anns)) {
             aid = anns[i]
@@ -555,14 +557,20 @@ class Parser {
                 if this.cur().kind == TokKind.Assign {
                     this.adv()
                     firstTy = this.parseTypeStr()
+                    unionParts = firstTy
                     isUnion = false
                     while this.cur().kind == TokKind.Pipe {
                         isUnion = true
                         this.adv()
-                        this.parseTypeStr()
+                        nextTy = this.parseTypeStr()
+                        unionParts = unionParts + "|" + nextTy
                     }
-                    if !isUnion && aliasName != "" {
-                        this.typeAliases[aliasName] = firstTy
+                    if aliasName != "" {
+                        if !isUnion {
+                            this.typeAliases[aliasName] = firstTy
+                        } else {
+                            this.unionTypes[aliasName] = unionParts
+                        }
                     }
                 }
                 continue
@@ -1130,7 +1138,7 @@ class Parser {
         # Multi-variable tuple assignment: `a, b, c = expr`
         if t.kind == TokKind.Ident && this.peek(1).kind == TokKind.Comma {
             save = this.pos
-            names = list<str>()
+            names = List<str>()
             ok = true
             while true {
                 if this.cur().kind != TokKind.Ident { ok = false; break }
@@ -1406,7 +1414,7 @@ class Parser {
         prevCond = this.inCondHeader
         this.inCondHeader = false
         savedPos = this.pos
-        params = list<str>()
+        params = List<str>()
         hasArrow = false
         if this.cur().kind == TokKind.Ident {
             while this.cur().kind == TokKind.Ident {
@@ -1418,7 +1426,7 @@ class Parser {
                 hasArrow = true
             } else {
                 this.pos = savedPos
-                params = list<str>()
+                params = List<str>()
             }
         }
         if !hasArrow {
@@ -1520,7 +1528,7 @@ class Parser {
                 mtok = this.expect(TokKind.Ident)
                 mname = mtok.val
                 targ = ""
-                # Generic method call like `.to<bytes>()`, `.to<array[int|3]>()`, or `c.sizeOf<WinRect>()`
+                # Generic method call like `.to<Bytes>()`, `.to<Array[int|3]>()`, or `c.sizeOf<WinRect>()`
                 if (mname == "to" || mname == "sizeOf" || mname == "alignOf" || mname == "offsetOf" || mname == "load" || mname == "fromHandle") && this.cur().kind == TokKind.Lt {
                     this.adv()
                     targ = this.parseTypeStr()
@@ -1761,8 +1769,8 @@ class Parser {
             saveDiagLen = len(this.diags)
             this.adv()
             lamOk = true
-            lNames = list<str>()
-            lTypes = list<str>()
+            lNames = List<str>()
+            lTypes = List<str>()
             while this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.EOF {
                 if this.cur().kind != TokKind.Ident { lamOk = false; break }
                 pn = this.adv().val
@@ -1949,15 +1957,18 @@ class Parser {
                 return lid
             }
             name = this.adv().val
-            if (name == "List" || name == "list" || name == "Map" || name == "Set") && this.cur().kind == TokKind.Lt {
-                if name == "list" { name = "List" }
+            if (name == "List" || name == "Map" || name == "Set") && this.cur().kind == TokKind.Lt {
                 this.adv()
                 a1 = this.parseTypeStr()
                 targ = a1
-                if this.cur().kind == TokKind.Comma {
-                    this.adv()
+                if name == "Map" {
+                    this.expect(TokKind.Comma)
                     a2 = this.parseTypeStr()
                     targ = a1 + "," + a2
+                } else if this.cur().kind == TokKind.Comma {
+                    cTok = this.adv()
+                    this.addErr("E_TYPE_ARITY", name + " takes exactly 1 type argument", "use `" + name + "<T>()`", cTok)
+                    this.parseTypeStr()
                 }
                 this.expectGt()
                 this.expect(TokKind.LParen)

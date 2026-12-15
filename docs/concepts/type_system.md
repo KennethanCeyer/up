@@ -119,14 +119,14 @@ Floats in JSON (`1.5`) are not silently truncated by `as? int` (which returns `n
 
 ## Collections and Fixed-Length Arrays
 
-`up` separates growable lists (`List<T>`, also accepted via shorthand `[T]` or legacy alias `list<T>`) from length-constrained fixed arrays (`Array[T|N]`):
+`up` separates growable lists (`List<T>`, also accepted via shorthand `[T]`) from length-constrained fixed arrays (`Array[T|N]`):
 
 - `List<T>` grows and shrinks dynamically with `.push()` and `.pop()`.
 - `Array[T|N]` enforces exact length `N` at compile time and rejects `.push()` or `.pop()`.
 - Assigning or converting a `List<T>` into `Array[T|N]` (via `arr: Array[int|3] = xs`, `xs.to<Array[int|3]>()`, or `xs.toArray(3)`) automatically cuts extra elements when longer than `N` and zero-pads missing elements when shorter than `N`.
 - Converting back with `arr.to<List<int>>()` produces a growable list copy.
 - Reading a contiguous window without allocating a copy uses `arr.readN(offset, n)` (or `str.readN(offset, n)`), returning a 2 word register view (`Span<T>` / `StrSpan`).
-- All container, buffer, and handle types follow consistent PascalCase naming: `List<T>`, `Array[T|N]`, `Map<K, V>`, `Set<T>`, `Bytes`, `Span<T>`, `StrSpan`, `StrBuf`, `Weak<T>`, `Frozen<T>`, `UpFlow<T>`, `Side<T>` (lowercase `list`, `array`, `bytes`, `upflow`, `side` remain accepted as compatibility aliases).
+- All container, buffer, and handle types follow strict PascalCase naming: `List<T>`, `Array[T|N]`, `Map<K, V>`, `Set<T>`, `Bytes`, `Span<T>`, `StrSpan`, `StrBuf`, `Weak<T>`, `Frozen<T>`, `UpFlow<T>`, `Side<T>`. Lowercase names such as `list<T>`, `array[T|N]`, `bytes`, `upflow<T>`, and `side<T>` are rejected at compile time (while `side` remains a statement/expression keyword and `bytes` remains the standard library module namespace).
 
 ```up
 xs: List<int> = [10, 20, 30, 40, 50]
@@ -145,7 +145,7 @@ Map literals infer `Map<K, V>` directly from their entries:
 - Bare identifiers before `:` are treated as string literal keys (`{a: 1, b: 2}` infers `Map<str, int>`).
 - Quoted strings and scalar expressions work as keys (`{"hello-world": 1}`, `{1: "one"}`).
 - Bracketed expressions `[expr]: val` evaluate dynamic computed keys at runtime (`b = "a"; m = {[b]: 1}`).
-- All keys in a map must share one hashable type: primitives (`int`, `float`, `bool`, `byte`), `str`, enums, or tuples of hashable types. Unhashable keys such as `list<int>` or `(int, list<int>)` are rejected at compile time with `E_UNHASHABLE_KEY`.
+- All keys in a map must share one hashable type: primitives (`int`, `float`, `bool`, `byte`), `str`, enums, or tuples of hashable types. Unhashable keys such as `List<int>` or `(int, List<int>)` are rejected at compile time with `E_UNHASHABLE_KEY`.
 
 ```up
 b = "a"

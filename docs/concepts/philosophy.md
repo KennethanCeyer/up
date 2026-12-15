@@ -16,7 +16,7 @@
 
 Concurrency separates parallel execution from cooperative suspension:
 
-- `up fn(...)` schedules parallel work as a lightweight `upflow<T>` backed by an M:N work-helping worker pool, and the compiler verifies that flows are settled before scope exit.
+- `up fn(...)` schedules parallel work as a lightweight `UpFlow<T>` backed by an M:N work-helping worker pool, and the compiler verifies that flows are settled before scope exit.
 - `FlowGroup`, `FlowPool`, `ProcessPool`, `<...>` `Pipe` literals, and `atomic` primitives coordinate multi-core work directly.
 - `side func` provides user-space stackful routines that suspend and resume on the calling thread via `down`.
 - `asyncio` and Linux `io_uring` integrate directly into standard functions and `up` calls.
@@ -29,7 +29,7 @@ See [Concurrency](./concurrency.md) for runnable examples.
 
 ## Static Type Inference With Constraints
 
-`up` infers local variable types, return types, generic type arguments, and partial container types (`Map<str, _>`), while checking types, visibility (`pub`/`priv`/`prot`), `list<T>` and fixed-length `array[T|N]` bounds, `Weak<T>`, `Frozen<T>`, `interface` contracts, and `no` error guarantees at compile time. See [Type System](./type_system.md).
+`up` infers local variable types, return types, generic type arguments, and partial container types (`Map<str, _>`), while checking types, visibility (`pub`/`priv`/`prot`), `List<T>` and fixed-length `Array[T|N]` bounds, `Weak<T>`, `Frozen<T>`, `interface` contracts, and `no` error guarantees at compile time. See [Type System](./type_system.md).
 
 ## Interactive Native REPL
 

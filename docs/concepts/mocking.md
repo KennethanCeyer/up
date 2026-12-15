@@ -85,7 +85,7 @@ When `m.call(arg)` or `mock.call(name, arg)` executes, it always records `arg` i
 | **Invoke** | `m.record(arg)` | `Mock` | Records an invocation without resolving a stub. |
 | **Inspect** | `m.name()` / `m.hasStub()` / `m.called()` / `m.callCount()` | `str` / `bool` / `int` | Reads metadata, stub state, and invocation counts. |
 | **Inspect** | `m.calledWith(a)` / `m.calledWithPrefix(p)` / `m.calledWithContains(s)` | `bool` | Checks whether any recorded call matched. |
-| **Inspect** | `m.firstArg()` / `m.lastArg()` / `m.argAt(i)` / `m.args()` | `str` / `list<str>` | Reads recorded argument history. |
+| **Inspect** | `m.firstArg()` / `m.lastArg()` / `m.argAt(i)` / `m.args()` | `str` / `List<str>` | Reads recorded argument history. |
 | **Verify** | `m.expectCalled()` / `m.expectNotCalled()` / `m.expectCalledOnce()` | `Mock` | Asserts invocation presence with formatted diagnostics (mock name + counts). |
 | **Verify** | `m.expectTimes(n)` / `m.expectAtLeast(n)` / `m.expectAtMost(n)` | `Mock` | Asserts exact or bounded call counts. |
 | **Verify** | `m.expectCalledWith(a)` / `m.expectNotCalledWith(a)` | `Mock` | Asserts exact argument presence or absence. |

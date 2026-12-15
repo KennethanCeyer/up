@@ -22,7 +22,7 @@
 | `chr(cp)` | Encodes a Unicode scalar value (`0..0x10FFFF`) into a UTF-8 `str` (`""` if invalid) | Rust `char::from_u32`, Go `string(rune)` |
 | `ord(s)` | Decodes the first UTF-8 codepoint of `s` (`0` if empty) | Rust `s.chars().next()`, Go `utf8.DecodeRuneInString` |
 | `typeof(x)` | Returns the static type name string of `x` | Go `reflect.TypeOf` |
-| `hash(x)` | Returns a deterministic 64 bit hash (`int`, `float`, `bool`, `str`, `list`, `Map`) | Rust `Hash` |
+| `hash(x)` | Returns a deterministic 64 bit hash (`int`, `float`, `bool`, `str`, `List`, `Map`) | Rust `Hash` |
 | `formatFloat(x, prec)` | Formats `float` with `prec` decimal digits | Go `strconv.FormatFloat` |
 
 ## 3. Comparison and Math Primitives
@@ -119,7 +119,7 @@ Available both as standalone functions and as methods on optional values (`Class
 
 `import mock` provides a thread-safe native mocking, spying, and stubbing registry in pure LLVM 18 IR (`runtime/mock.ll`) that is automatically pruned out of binaries that do not import `mock`:
 
-- **Spies & History:** `mock.spy(name)`, `mock.record(name, arg)`, `mock.callCount(name) -> int`, `mock.called(name) -> bool`, `mock.calledWith(name, arg) -> bool`, `mock.lastArg(name) -> str`, `mock.argAt(name, idx) -> str`, `mock.args(name) -> list<str>`
+- **Spies & History:** `mock.spy(name)`, `mock.record(name, arg)`, `mock.callCount(name) -> int`, `mock.called(name) -> bool`, `mock.calledWith(name, arg) -> bool`, `mock.lastArg(name) -> str`, `mock.argAt(name, idx) -> str`, `mock.args(name) -> List<str>`
 - **Stubs & Calls:** `mock.stub(name, retVal)`, `mock.stubOnce(name, retVal)` (FIFO sequence), `mock.stubWhen(name, arg, retVal)` (exact argument matcher), `mock.hasStub(name) -> bool`, `mock.call(name, arg) -> str` (records the call and resolves `stubWhen` > `stubOnce` > `stub` > `""`)
 - **Verification & Reset:** `mock.verifyCalled(name)`, `mock.verifyNotCalled(name)`, `mock.verifyTimes(name, expected)`, `mock.verifyCalledWith(name, arg)`, `mock.reset(name)`, `mock.resetAll()`
 

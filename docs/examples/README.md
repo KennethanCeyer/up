@@ -50,8 +50,8 @@ Every file under `examples/` is compiled and executed as part of the test suite.
 - [classes/generics.up](../../examples/classes/generics.up) — Generic classes/functions and `where` constraints
 - [classes/type_expressions.up](../../examples/classes/type_expressions.up) — Tagged unions `A | B`, `Pick`, `Omit`, `&`
 - [classes/reflect.up](../../examples/classes/reflect.up) — Runtime type reflection
-- [collections/list.up](../../examples/collections/list.up) — Contiguous `list<T>` and methods
-- [collections/array_constraints.up](../../examples/collections/array_constraints.up) — Fixed-size `array[T|N]` cutting/padding and `.to<T>()` / `.to_bytes()` chaining
+- [collections/list.up](../../examples/collections/list.up) — Contiguous `List<T>` and methods
+- [collections/array_constraints.up](../../examples/collections/array_constraints.up) — Fixed-size `Array[T|N]` cutting/padding and `.to<T>()` / `.to_bytes()` chaining
 - [collections/map.up](../../examples/collections/map.up) — Typed `Map<K, V>` and partial type inference
 - [collections/set_flatmap.up](../../examples/collections/set_flatmap.up) — `Set<T>` and `.flat_map`
 - [collections/spread_set_ops.up](../../examples/collections/spread_set_ops.up) — Spread literals and `|` / `&` collection operators

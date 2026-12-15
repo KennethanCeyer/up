@@ -14,7 +14,7 @@ print("2.718".to_float(2))    # "2.72"
 print(pi.to_int(), (42).to_str())
 
 bs = "hello".to_bytes()       # Bytes (len 5)
-b2 = "up!".to<bytes>()        # generic .to<T>() chain
+b2 = "up!".to<Bytes>()        # generic .to<T>() chain
 print(bs.to<str>(), "42".to<int>(), pi.to<str>(2))
 ```
 
