@@ -60,7 +60,7 @@ In `buildConfig`, `scratch` is released when the function returns while the retu
 
 Lexical block exit handles short-lived allocations cleanly, but long-lived scopes (such as an event loop, a server main function, or a persistent `Map` cache) do not exit until the program finishes. If overwriting `cache["hot"]` left every displaced object attached to `main`'s scope, memory would grow without bound.
 
-To reclaim displaced objects immediately without adding reference counters, `up` tracks ownership metadata directly inside a thread-local 32-byte slot table ([`runtime/01_core_runtime.ll`](../../runtime/01_core_runtime.ll)).
+To reclaim displaced objects immediately without adding reference counters, `up` tracks ownership metadata directly inside a thread-local 32-byte slot table ([`runtime/core_runtime.ll`](../../runtime/core_runtime.ll)).
 
 ### Internal Layout: Handle, Slot, Scope, and Micro-Region
 

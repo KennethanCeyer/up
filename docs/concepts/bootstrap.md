@@ -41,7 +41,7 @@ Before removing the Go compiler, both compilers were benchmarked side by side ac
 
 Several targeted compiler and runtime improvements produced these gains:
 
-- **Non-inline heap dereference fast path (`@up_deref_heap`)**: Added `@up_deref_heap` in [`runtime/01_core_runtime.ll`](../../runtime/01_core_runtime.ll) and wired non-inline heap classes (size greater than 16 bytes, no subclasses) in [`src/codegen.up`](../../src/codegen.up) to bypass the inline status-byte branch.
+- **Non-inline heap dereference fast path (`@up_deref_heap`)**: Added `@up_deref_heap` in [`runtime/core_runtime.ll`](../../runtime/core_runtime.ll) and wired non-inline heap classes (size greater than 16 bytes, no subclasses) in [`src/codegen.up`](../../src/codegen.up) to bypass the inline status-byte branch.
 - **Scalar field mutation dereference caching (`roDerefCache`)**: Extended read-only dereference caching in [`src/codegen.up`](../../src/codegen.up) so loops that only read and overwrite scalar fields (such as the [`nbody`](../../benchmarks/nbody/up/main.up) integrator) reuse already dereferenced object pointers across iterations.
 - **Conditional runtime shutdown and selective IR loading**: Guarded `@up_flow_pool_shutdown` emission behind `hasUpFlow` so single-threaded binaries avoid pulling thread-pool teardown, and added `irLoadRuntimeFor` in [`src/ir_prune.up`](../../src/ir_prune.up) to skip scanning unused optional runtime modules.
 - **Optimization and build fast paths**: Added `-fvectorize` and `-fslp-vectorize` at `-O3`, plus a monolithic `--no-cache` path for single-file builds in [`src/compiler.up`](../../src/compiler.up).
@@ -71,10 +71,10 @@ Memory safety was audited with [`tests/check_leaks.sh`](../../tests/check_leaks.
 
 ### Root Causes Resolved During the Audit
 
-1. **Map overwrite double promotion ([`runtime/05_gmap.ll`](../../runtime/05_gmap.ll))**: `up_gmap_set` previously promoted incoming values before checking whether an existing key was being updated, stripping detached micro-region isolation for cyclic map values. Moving promotion to the new-insertion path restored exact micro-region reclamation on eviction.
-2. **Same-region container demotion ([`runtime/01_core_runtime.ll`](../../runtime/01_core_runtime.ll))**: Fixed `up_demote_from_container` so objects sharing the same owner region as their container do not fall through into unique-slot demotion.
-3. **Thread-local coroutine stack pool cleanup ([`runtime/12_side_coro.ll`](../../runtime/12_side_coro.ll), [`runtime/01_core_runtime.ll`](../../runtime/01_core_runtime.ll))**: Added `@up_side_stk_drain` and registered it on `@up_g_side_cleanup_fn` so every worker thread frees its pooled 64 KB `side` coroutine stacks on thread exit.
-4. **Mock registry teardown ([`runtime/16_mock.ll`](../../runtime/16_mock.ll))**: Updated `@up_mock_reset_all` to free `@up_g_mock_entries` and zero its pointer and capacity.
+1. **Map overwrite double promotion ([`runtime/gmap.ll`](../../runtime/gmap.ll))**: `up_gmap_set` previously promoted incoming values before checking whether an existing key was being updated, stripping detached micro-region isolation for cyclic map values. Moving promotion to the new-insertion path restored exact micro-region reclamation on eviction.
+2. **Same-region container demotion ([`runtime/core_runtime.ll`](../../runtime/core_runtime.ll))**: Fixed `up_demote_from_container` so objects sharing the same owner region as their container do not fall through into unique-slot demotion.
+3. **Thread-local coroutine stack pool cleanup ([`runtime/side_coro.ll`](../../runtime/side_coro.ll), [`runtime/core_runtime.ll`](../../runtime/core_runtime.ll))**: Added `@up_side_stk_drain` and registered it on `@up_g_side_cleanup_fn` so every worker thread frees its pooled 64 KB `side` coroutine stacks on thread exit.
+4. **Mock registry teardown ([`runtime/mock.ll`](../../runtime/mock.ll))**: Updated `@up_mock_reset_all` to free `@up_g_mock_entries` and zero its pointer and capacity.
 5. **Fresh string list retention ([`src/codegen.up`](../../src/codegen.up))**: Restored the `strExprIsFresh` guard in `emitStrMarkShared` so freshly constructed strings stored into `list<str>` are freed immediately on `clear()` and `pop()`, and fixed `Map.set` IR emission to call `i64 @up_gmap_set` consistently.
 6. **Concurrent build cache safety ([`src/compiler.up`](../../src/compiler.up))**: Isolated temporary `.ll` and `.tmp.o` build artifacts per process ID and committed them into the object cache with atomic renames.
 
@@ -106,7 +106,7 @@ The self-hosted compiler organizes its 20,617 lines into 19 focused modules with
 | [`lsp.up`](../../src/lsp.up) | 525 | [JSON-RPC](https://en.wikipedia.org/wiki/JSON-RPC) [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) implementation (`up lsp`) |
 | [`main.up`](../../src/main.up) | 206 | Unified `up` CLI entrypoint |
 
-The supporting runtime in [`runtime/`](../../runtime/) consists of 16 hand-written LLVM 18 IR modules ([`01_core_runtime.ll`](../../runtime/01_core_runtime.ll) through [`16_mock.ll`](../../runtime/16_mock.ll)) pruned per binary so executables link only the runtime functions they actually reach.
+The supporting runtime in [`runtime/`](../../runtime/) consists of 16 hand-written LLVM 18 IR modules ([`core_runtime.ll`](../../runtime/core_runtime.ll) through [`mock.ll`](../../runtime/mock.ll)) pruned per binary so executables link only the runtime functions they actually reach.
 
 ## 3-Stage Fixed-Point Verification
 

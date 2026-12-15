@@ -1,5 +1,5 @@
 ; Pure LLVM 18 IR native C interop runtime for `import c`, `Ptr`, `CMem`, `@c.extern`, `@c.callback`, and `@c.struct`.
-; Zero C runtime files; cross-platform across Linux (POSIX dlopen/pthread) and Windows (via 14_win_compat.ll).
+; Zero C runtime files; cross-platform across Linux (POSIX dlopen/pthread) and Windows (via win_compat.ll).
 
 %UpCMem = type { ptr, i64 }
 %UpCLibEnt = type { ptr, ptr }

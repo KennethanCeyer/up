@@ -108,7 +108,7 @@ Available both as standalone functions and as methods on optional values (`Class
 
 ## 11. Built-in Terminal & Interactive Shell (`import term`)
 
-`import term` provides zero-GC, scope-owned [ANSI escape code](https://en.wikipedia.org/wiki/ANSI_escape_code) styling, capability detection, key decoding, command history, and an interactive line editor in pure LLVM 18 IR ([`runtime/13_term.ll`](../../runtime/13_term.ll)):
+`import term` provides zero-GC, scope-owned [ANSI escape code](https://en.wikipedia.org/wiki/ANSI_escape_code) styling, capability detection, key decoding, command history, and an interactive line editor in pure LLVM 18 IR ([`runtime/term.ll`](../../runtime/term.ll)):
 
 - **Capabilities & Color Control:** `term.isTty()`, `term.isStdinTty()`, `term.width()`, `term.height()`, `term.colorEnabled()` (respects [`NO_COLOR`](https://no-color.org/), `FORCE_COLOR`, `TERM=dumb`, and `isatty`), `term.supportsTrueColor()`, `term.setColor(enabled)`, `term.resetColor()`
 - **Composable Styling:** `term.style(text, codes)`, `term.fg(text, code256)`, `term.bg(text, code256)`, `term.rgb(text, r, g, b)`, `term.bgRgb(text, r, g, b)`, `term.bold`, `term.dim`, `term.italic`, `term.underline`, `term.inverse`, `term.red`, `term.green`, `term.yellow`, `term.blue`, `term.magenta`, `term.cyan`, `term.gray`, `term.white`
@@ -117,7 +117,7 @@ Available both as standalone functions and as methods on optional values (`Class
 
 ## 12. Built-in Mocking, Spies, and Stubs (`import mock`)
 
-`import mock` provides a thread-safe native mocking, spying, and stubbing registry in pure LLVM 18 IR (`runtime/16_mock.ll`) that is automatically pruned out of binaries that do not import `mock`:
+`import mock` provides a thread-safe native mocking, spying, and stubbing registry in pure LLVM 18 IR (`runtime/mock.ll`) that is automatically pruned out of binaries that do not import `mock`:
 
 - **Spies & History:** `mock.spy(name)`, `mock.record(name, arg)`, `mock.callCount(name) -> int`, `mock.called(name) -> bool`, `mock.calledWith(name, arg) -> bool`, `mock.lastArg(name) -> str`, `mock.argAt(name, idx) -> str`, `mock.args(name) -> list<str>`
 - **Stubs & Calls:** `mock.stub(name, retVal)`, `mock.stubOnce(name, retVal)` (FIFO sequence), `mock.stubWhen(name, arg, retVal)` (exact argument matcher), `mock.hasStub(name) -> bool`, `mock.call(name, arg) -> str` (records the call and resolves `stubWhen` > `stubOnce` > `stub` > `""`)

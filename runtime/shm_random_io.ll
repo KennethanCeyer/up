@@ -2,7 +2,7 @@ declare i32 @ftruncate(i32, i64)
 declare i32 @tcgetattr(i32, ptr)
 declare i32 @tcsetattr(i32, i32, ptr)
 declare i32 @tcflush(i32, i32)
-; @poll declared in 01_core_runtime.ll for standalone net/tcp pruning
+; @poll declared in core_runtime.ll for standalone net/tcp pruning
 declare float @llvm.pow.f32(float, float)
 declare float @llvm.floor.f32(float)
 

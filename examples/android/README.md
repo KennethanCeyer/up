@@ -38,5 +38,5 @@ UP_PATH=examples/android up run examples/android/todo_app.up
 ## Architecture
 
 1. **Application Logic (`.up`)**: Owns all state, layout composition, event handlers, and validation. Exports `upAndroidInit(w, h)`, `upAndroidRender() -> str`, and `upAndroidDispatch(action, payload) -> str`.
-2. **JNI Bridge (`runtime/19_android_jni.ll`)**: Pure LLVM 18 IR trampolines for `dev.uplang.android.UpBridge`. Every call executes inside a deterministic lexical scope so `nativeMemLive()` stays at `0` between frames.
+2. **JNI Bridge (`runtime/android_jni.ll`)**: Pure LLVM 18 IR trampolines for `dev.uplang.android.UpBridge`. Every call executes inside a deterministic lexical scope so `nativeMemLive()` stays at `0` between frames.
 3. **Native Android Host (`host/src/dev/uplang/android/UpActivity.java`)**: Renders the widget tree into native Android `View` widgets (`LinearLayout`, `FrameLayout`, `ScrollView`, `TextView`, `Button`, `EditText`, `CheckBox`, `Switch`, `SeekBar`, `ProgressBar`, `RadioGroup`, `AlertDialog`, and a custom `Canvas` `BarChartView`) with Light and Dark monochrome themes.

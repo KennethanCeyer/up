@@ -1,4 +1,4 @@
-; epoll declarations live in 01_core_runtime.ll for standalone asyncio pruning
+; epoll declarations live in core_runtime.ll for standalone asyncio pruning
 declare ptr @signal(i32, ptr)
 declare i32 @raise(i32)
 declare i32 @fork()

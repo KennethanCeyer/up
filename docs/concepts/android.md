@@ -30,8 +30,8 @@ adb shell am start -n dev.uplang.todo/dev.uplang.android.UpActivity
 When `--target` contains `android`, the compiler configures the Android target automatically:
 
 - **NDK Clang Discovery**: Resolves `<arch>-linux-android<api>-clang` (default API 24) from `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `ANDROID_SDK_ROOT`, `ANDROID_HOME`, `~/.local/opt/android-sdk/ndk/*`, or `~/Android/Sdk/ndk/*`. Override with `UP_LLVM_DRIVER` if needed.
-- **Bionic Compatibility (`runtime/18_android_compat.ll`)**: Maps glibc `@__errno_location` to Bionic `@__errno` and declares `@__android_log_write`, linking with `-lm -llog` (and `-landroid` under `--shared`).
-- **Pure LLVM 18 JNI Bridge (`runtime/19_android_jni.ll`)**: Under `--shared`, exports `Java_dev_uplang_android_UpBridge_nativeInit`, `nativeRender`, `nativeDispatch`, and `nativeMemLive` directly from LLVM IR. Each JNI frame wraps calls in `@up_scope_enter` and `@up_scope_exit`, keeping `memLive` at `0` after every render and interaction frame.
+- **Bionic Compatibility (`runtime/android_compat.ll`)**: Maps glibc `@__errno_location` to Bionic `@__errno` and declares `@__android_log_write`, linking with `-lm -llog` (and `-landroid` under `--shared`).
+- **Pure LLVM 18 JNI Bridge (`runtime/android_jni.ll`)**: Under `--shared`, exports `Java_dev_uplang_android_UpBridge_nativeInit`, `nativeRender`, `nativeDispatch`, and `nativeMemLive` directly from LLVM IR. Each JNI frame wraps calls in `@up_scope_enter` and `@up_scope_exit`, keeping `memLive` at `0` after every render and interaction frame.
 
 ## Declarative UI in Isomorphic `up`
 
@@ -69,6 +69,15 @@ All four example apps under [examples/android/](../../examples/android/) compile
 | Complex Dashboard | [complex_dashboard.up](../../examples/android/complex_dashboard.up) | ~272 KB | `stack` + `positioned` badge, 2-column `grid`, segmented `tabs`, native `Canvas` `barChart`, drawer, `wrap` chips, `listTile`, nested 3x2 grid |
 
 See [examples/android/README.md](../../examples/android/README.md) for build prerequisites and step-by-step emulator instructions.
+
+## Android SDK & Java/Kotlin Ecosystem Interop (`uptrans`)
+
+When an Android app needs direct access to Android SDK APIs (`Activity`, `SharedPreferences`, `Toast`, `Intent`, `ClipboardManager`, `Build`, `NotificationManager`, Jetpack Compose, or existing Kotlin/Gradle libraries), pair `up` with [`uptrans`](../../uptrans/docs/android_interop.md):
+
+- **`uptrans emit-java <app.up> --android`**: Transpiles `.up` classes and Android `Activity` subclasses into Java 8+ source compiled cleanly by `javac -classpath android.jar` and `d8 --release`.
+- **`uptrans android bridge <app.up> --gradle`**: Generates a typed `public static native` JNI bridge (`*Bridge.java`), pure LLVM 18 IR JNI thunks (`*_jni.ll`, linked via `UP_EXTRA_IR`), an Android SDK helper adapter (`*Sdk.java`), a Gradle `build.gradle.kts` AAR module, and a Kotlin/Jetpack Compose client wrapper.
+
+See [uptrans Android Ecosystem Interop Guide](../../uptrans/docs/android_interop.md) for full examples, SDK mapping tables, and Gradle setup.
 
 ## Android 4-Stack Performance Benchmarks
 

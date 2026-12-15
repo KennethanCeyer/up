@@ -320,6 +320,10 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         s1 = ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [8 x i8] c\"windows\\00\", align 1")
         return s1.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 7)")
     }
+    if lo.contains("ios") {
+        s1 = ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [4 x i8] c\"ios\\00\", align 1")
+        return s1.replace("call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", "call ptr @up_str_copy_scope(ptr @.cl_platform, i64 3)")
+    }
     if lo.contains("macos") || lo.contains("darwin") {
         return ir.replace("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"macos\\00\", align 1")
     }
@@ -328,6 +332,18 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
 
 func compIsAndroidTarget(target: str) -> bool {
     return target.toLower().contains("android")
+}
+
+func compIsIosTarget(target: str) -> bool {
+    lo = target.toLower()
+    return lo == "ios" || lo == "ios-sim" || lo.contains("-ios") || lo.contains("apple-ios")
+}
+
+func compNormalizeIosTarget(target: str) -> str {
+    lo = target.toLower()
+    if lo.contains("x86_64") { return "x86_64-ios-simulator" }
+    if lo.contains("sim") { return "aarch64-ios-simulator" }
+    return "aarch64-ios"
 }
 
 func compFindAndroidNdkClang(target: str) -> str {
@@ -397,8 +413,9 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     if ir == "" { return 1 }
 
     isAnd = compIsAndroidTarget(target)
-    if sharedLib && isAnd {
-        jniPath = irFindRuntimeDir() + "/19_android_jni.ll"
+    isIos = compIsIosTarget(target)
+    if sharedLib && isAnd && ir.contains("@u_upAndroidInit()") {
+        jniPath = irFindRuntimeDir() + "/android_jni.ll"
         if file.exists(jniPath) {
             if !ir.contains("define internal i64 @up_mem_live()") {
                 ir = ir + "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
@@ -409,12 +426,59 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
             ir = ir + "\n" + file.readAll(jniPath)
         }
     }
+    if isIos {
+        # Patch Darwin/iOS pthread_mutex_t (64 bytes, sig 0x32AAABA7) and pthread_cond_t (48 bytes, sig 0x3CB0B1BB)
+        ir = ir.replace("@up_fp_mu          = internal global [48 x i8] zeroinitializer, align 64", "@up_fp_mu          = internal global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }, align 64")
+        ir = ir.replace("@up_fp_cv          = internal global [48 x i8] zeroinitializer, align 64", "@up_fp_cv          = internal global { i64, [40 x i8] } { i64 1018212795, [40 x i8] zeroinitializer }, align 64")
+        # Hide program main() inside static iOS libraries so it never collides with Swift @main / UIApplicationMain
+        ir = ir.replace("define i32 @main(", "define internal i32 @__up_ios_unused_main(")
+        # Replace Linux syscall declaration with App-Store-safe internal Darwin shim in runtime/ios_compat.ll
+        ir = ir.replace("declare i64 @syscall(i64, ...)\n", "")
+        iosCompatPath = irFindRuntimeDir() + "/ios_compat.ll"
+        if file.exists(iosCompatPath) {
+            ir = ir + "\n" + file.readAll(iosCompatPath)
+        }
+        hasIosHooks = ir.contains("@u_upIosInit()")
+        hasAppHooks = ir.contains("@u_upAppInit()")
+        hasAndHooks = ir.contains("@u_upAndroidInit()")
+        if hasIosHooks || hasAppHooks || hasAndHooks {
+            iosBridgePath = irFindRuntimeDir() + "/ios_bridge.ll"
+            if file.exists(iosBridgePath) {
+                if !ir.contains("define internal i64 @up_mem_live()") {
+                    ir = ir + "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
+                }
+                if !ir.contains("define internal i32 @up_scope_enter()") {
+                    ir = ir + "\ndefine internal i32 @up_scope_enter() {\nentry:\n  ret i32 0\n}\ndefine internal void @up_scope_exit(i32 %s) {\nentry:\n  ret void\n}\n"
+                }
+                bridgeIr = file.readAll(iosBridgePath)
+                if !hasIosHooks && hasAppHooks {
+                    bridgeIr = bridgeIr.replace("@u_upIosInit", "@u_upAppInit").replace("@u_upIosRender", "@u_upAppRender").replace("@u_upIosDispatch", "@u_upAppDispatch")
+                } else if !hasIosHooks && hasAndHooks {
+                    bridgeIr = bridgeIr.replace("@u_upIosInit", "@u_upAndroidInit").replace("@u_upIosRender", "@u_upAndroidRender").replace("@u_upIosDispatch", "@u_upAndroidDispatch")
+                }
+                ir = ir + "\n" + bridgeIr
+            }
+        }
+    }
+
+    extraIrPath = os.env("UP_EXTRA_IR")
+    if extraIrPath != "" && file.exists(extraIrPath) {
+        if !ir.contains("define internal i64 @up_mem_live()") {
+            ir = ir + "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
+        }
+        if !ir.contains("define internal i32 @up_scope_enter()") {
+            ir = ir + "\ndefine internal i32 @up_scope_enter() {\nentry:\n  ret i32 0\n}\ndefine internal void @up_scope_exit(i32 %s) {\nentry:\n  ret void\n}\n"
+        }
+        ir = ir + "\n" + file.readAll(extraIrPath)
+    }
 
     cdir = compCacheDir()
     shTag = "0"
     if sharedLib { shTag = "1" }
-    key = crypto.sha256("up_sh_v3|" + optLevel + "|" + target + "|" + shTag + "|" + ir)
+    key = crypto.sha256("up_sh_v4|" + optLevel + "|" + target + "|" + shTag + "|" + ir)
     cachedBin = cdir + "/bin_" + key
+    if isIos && outPath.endsWith(".o") { cachedBin = cdir + "/obj_" + key + ".o" }
+    else if isIos { cachedBin = cdir + "/lib_" + key + ".a" }
 
     if !noCache && file.exists(cachedBin) {
         if outPath != cachedBin {
@@ -427,6 +491,28 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     file.writeAll(llPath, ir)
 
     driver = compResolveDriver(target)
+
+    if isIos {
+        zigTgt = compNormalizeIosTarget(target)
+        objPath = cdir + "/ios_" + key + ".o"
+        iosFlags = "-O" + optLevel + " -Xclang -O" + optLevel + " -fPIC -c -target " + zigTgt
+        if optLevel == "3" { iosFlags = iosFlags + " -fvectorize -fslp-vectorize" }
+        ccCmd = driver + " " + iosFlags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + " -o " + objPath
+        rc = process.exec(ccCmd)
+        if rc != 0 { return rc }
+        if outPath.endsWith(".o") {
+            rc2 = process.exec("cp " + objPath + " " + cachedBin)
+            if rc2 != 0 { return rc2 }
+        } else {
+            arCmd = "zig ar rcs " + cachedBin + " " + objPath
+            rc2 = process.exec(arCmd)
+            if rc2 != 0 { return rc2 }
+        }
+        if outPath != cachedBin {
+            return process.exec("cp " + cachedBin + " " + outPath)
+        }
+        return 0
+    }
 
     flags = "-O" + optLevel + " -Xclang -O" + optLevel
     if optLevel == "3" {
@@ -444,12 +530,12 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     compatArg = ""
     if target.contains("windows") {
         linkLibs = " -lkernel32 -lws2_32"
-        wcPath = irFindRuntimeDir() + "/14_win_compat.ll"
+        wcPath = irFindRuntimeDir() + "/win_compat.ll"
         if file.exists(wcPath) { compatArg = " " + wcPath }
     } else if isAnd {
         linkLibs = " -lm -llog"
         if sharedLib { linkLibs = " -lm -llog -landroid" }
-        acPath = irFindRuntimeDir() + "/18_android_compat.ll"
+        acPath = irFindRuntimeDir() + "/android_compat.ll"
         if file.exists(acPath) { compatArg = " " + acPath }
     }
     extraObjs = os.env("UP_EXTRA_OBJS")
@@ -471,6 +557,9 @@ func compBuildShared(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
 func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool) -> int {
     if wasmIsTarget(target) {
         return compBuildWasm(entryPath, entrySrc, outPath, optLevel, target, noCache)
+    }
+    if compIsIosTarget(target) {
+        return compBuildMonolithicEx(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache, false)
     }
     if covFile != "" || os.env("UP_NO_SPLIT") == "1" {
         return compBuildMonolithic(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache)
@@ -651,12 +740,12 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         lcmd.append(" " + objPaths[oi])
     }
     if target.contains("windows") {
-        wcPath = irFindRuntimeDir() + "/14_win_compat.ll"
+        wcPath = irFindRuntimeDir() + "/win_compat.ll"
         if file.exists(wcPath) {
             lcmd.append(" -Wno-override-module " + wcPath)
         }
     } else if isAnd {
-        acPath = irFindRuntimeDir() + "/18_android_compat.ll"
+        acPath = irFindRuntimeDir() + "/android_compat.ll"
         if file.exists(acPath) {
             lcmd.append(" -Wno-override-module " + acPath)
         }

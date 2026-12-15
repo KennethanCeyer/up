@@ -159,7 +159,7 @@ Guide: [C Interoperability](./docs/concepts/c_interop.md).
 | --- | --- | --- |
 | [**up**](https://github.com/KennethanCeyer/up) | Native AOT compiler and toolchain | LLVM 18 `-O0`/`-O2`/`-O3` native binaries, 1.4 - 1.8 MB RSS |
 | [**upx**](https://github.com/KennethanCeyer/upx) | Scripting VM and sandbox engine (`up --script`) | Native x86-64 JIT + portable register Bytecode VM, 3.2 - 3.4 MB RSS |
-| [**uptrans**](https://github.com/KennethanCeyer/uptrans) | JavaScript transpiler and web bundler | ES2022 + Source Map v3, `.upx` JSX, zero-dependency web bundles |
+| [**uptrans**](https://github.com/KennethanCeyer/uptrans) | Multi-target transpiler and ecosystem bridge | ES2022/JSX web bundles, Java 8 Android SDK + JNI bridges, Swift 5.9 iOS + Mach-O C-ABI bridges |
 
 </details>
 
@@ -355,7 +355,8 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Annotations** | [Annotations and Reflect](./docs/concepts/annotations.md) | Declarative `@` annotations on classes, methods, fields, functions, and enums with compile-time `reflect` |
 | **C Interop** | [C Interoperability](./docs/concepts/c_interop.md) | `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, `CMem` |
 | **WebAssembly** | [WebAssembly (`wasm32`)](./docs/concepts/wasm.md) | `--target wasm32-wasi`, zero-import `--target wasm32`, `@wasm.export`, SIMD128, WASI benchmarks |
-| **Android** | [Android Target](./docs/concepts/android.md) | `--target aarch64-linux-android`, `--shared` JNI bridge, zero-leak native View apps, `examples/android` |
+| **Android** | [Android Target](./docs/concepts/android.md) | `--target aarch64-linux-android`, `--shared` JNI bridge, Android SDK interop (`uptrans`), 4-stack benchmarks |
+| **iOS** | [iOS Target](./docs/concepts/ios.md) | `--target aarch64-apple-ios`, Mach-O `.a` / XCFramework, zero-leak C-ABI bridge, SwiftUI/UIKit host |
 | **Mocking** | [Mocking, Spies and Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module, `with` cleanup, matchers, verification diagnostics |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `-g`, `--target`, `check`, `emit-llvm` |
 | **Debug (`udb`)** | [Interactive Debugger](./docs/commands/debug.md), [Exact Tracing (`up trace`)](./docs/commands/trace.md) | `up debug`, `udb`, `upx debug`, `up trace` (`jcmd`): breakpoints, stepping, watchpoints, call-tree flamegraphs, live PID inspection |

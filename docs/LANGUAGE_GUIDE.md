@@ -143,7 +143,7 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
   - Immutable bindings (`const`): both block-local `const limit = 100` and module-level `const MAX_CONN: int = 1024`; reassignment is rejected at compile time with `E_CONST_MUT`.
 - **First-Class `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, str>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
 - **Native Ergonomic `Atomic`:** Direct operators (`a += 1`, `a -= 1`, `a |= mask`, `a &= mask`, `a ^= mask`, `a = 0`, `print(a)`) compiled directly to LLVM `atomicrmw`/`store atomic`, plus `.load()`, `.get()`, `.inc()`, `.dec()`, `.min()`, `.max()`, `.swap()`, `.cas()`.
-- **Hardware SIMD & Superscalar ILP Acceleration (`runtime/03_accel_simd.ll`, `@`, `accel`, `Simd`):**
+- **Hardware SIMD & Superscalar ILP Acceleration (`runtime/accel_simd.ll`, `@`, `accel`, `Simd`):**
   - Direct list-native SIMD & 16-wide superscalar FMA on `[float]` (4 independent `<4 x double>` accumulators to saturate CPU execution ports): `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.div(b)`, `.scale(s)`, `.fma(b, c)`, `.abs()`, `.sqrt()`, `.clamp(lo, hi)`, `.norm()`, `.relu()`, `.softmax()`, `.sigmoid()`.
   - Direct list-native SIMD & 16-wide superscalar ops on `[int]`: `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.scale(s)`.
   - Vectorized 2D matrix multiplication: `[[float]] @ [[float]] -> [[float]]`.

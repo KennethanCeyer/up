@@ -1,0 +1,54 @@
+# Unit & integration tests for semantic runtime LL names and iOS Mach-O cross-compilation target.
+
+import file
+import process
+import irFindRuntimeDir from ir_prune
+import compIsIosTarget, compNormalizeIosTarget, compPatchTargetPlatform from compiler
+
+test "runtime directory uses clean semantic filenames without numeric prefixes" {
+    rdir = irFindRuntimeDir()
+    assert file.exists(rdir + "/core_runtime.ll")
+    assert file.exists(rdir + "/android_compat.ll")
+    assert file.exists(rdir + "/android_jni.ll")
+    assert file.exists(rdir + "/ios_compat.ll")
+    assert file.exists(rdir + "/ios_bridge.ll")
+    assert file.exists(rdir + "/wasm_compat.ll")
+    assert file.exists(rdir + "/wasm_freestanding.ll")
+    assert file.exists(rdir + "/debug.ll")
+    assert !file.exists(rdir + "/01_core_runtime.ll")
+    assert !file.exists(rdir + "/18_android_compat.ll")
+    assert !file.exists(rdir + "/19_android_jni.ll")
+}
+
+test "iOS target detection, triple normalization, and os.platform patching" {
+    assert compIsIosTarget("aarch64-apple-ios")
+    assert compIsIosTarget("aarch64-apple-ios-simulator")
+    assert compIsIosTarget("x86_64-apple-ios-simulator")
+    assert compIsIosTarget("ios")
+    assert compIsIosTarget("ios-sim")
+    assert !compIsIosTarget("aarch64-linux-android")
+    assert !compIsIosTarget("wasm32-wasi")
+
+    assert compNormalizeIosTarget("aarch64-apple-ios") == "aarch64-ios"
+    assert compNormalizeIosTarget("ios") == "aarch64-ios"
+    assert compNormalizeIosTarget("aarch64-apple-ios-simulator") == "aarch64-ios-simulator"
+    assert compNormalizeIosTarget("ios-sim") == "aarch64-ios-simulator"
+    assert compNormalizeIosTarget("x86_64-apple-ios-simulator") == "x86_64-ios-simulator"
+
+    sampleIr = "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1\n  %s = call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)"
+    patched = compPatchTargetPlatform(sampleIr, "aarch64-apple-ios")
+    assert patched.contains("c\"ios\\00\"")
+    assert patched.contains("i64 3)")
+}
+
+test "ios_showcase.up builds cleanly to Mach-O arm64 with clean LC_SYMTAB exports and zero forbidden symbols" {
+    outObj = "/tmp/up_test_ios_showcase_arm64.o"
+    rc = process.exec("UP_PATH=examples/android:src up build --no-cache -O2 --target aarch64-apple-ios -o " + outObj + " examples/ios/ios_showcase.up")
+    assert rc == 0
+    assert file.exists(outObj)
+    finfo = process.capture("file " + outObj)
+    assert finfo.contains("Mach-O 64-bit arm64")
+    # Strict Mach-O LC_SYMTAB verification (exact N_EXT|N_SECT exports and N_EXT|N_UNDF check)
+    audit = process.capture("python3 -c 'import struct; d=open(\"" + outObj + "\",\"rb\").read(); m,ct,_,_,nc,_,_,_=struct.unpack_from(\"<IIIIIIII\",d,0); assert m==0xFEEDFACF and ct==0x100000c; off=32; exp=[]; und=[]\nfor _ in range(nc):\n c,sz=struct.unpack_from(\"<II\",d,off)\n if c==2:\n  so,ns,sto,_=struct.unpack_from(\"<IIII\",d,off+8)\n  for i in range(ns):\n   sx,nt,_,_,_=struct.unpack_from(\"<IBBHQ\",d,so+i*16); nm=d[sto+sx:d.index(0,sto+sx)].decode()\n   if (nt&1) and (nt&14)==14: exp.append(nm)\n   elif (nt&1) and (nt&14)==0: und.append(nm)\n off+=sz\nassert \"_main\" not in exp and \"___errno_location\" not in exp and \"_syscall\" not in und\nfor r in [\"_up_ios_init\",\"_up_ios_render\",\"_up_ios_dispatch\",\"_up_ios_mem_live\",\"_up_ios_free_str\"]: assert r in exp\nprint(\"MACHO_SYMTAB_OK\")'")
+    assert audit.contains("MACHO_SYMTAB_OK")
+}
