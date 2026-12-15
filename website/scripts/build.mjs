@@ -9,10 +9,12 @@ const distDir = path.join(rootDir, "dist");
 const ssrDir = path.join(rootDir, ".ssr");
 const cacheDir = path.join(rootDir, ".cache");
 const SITE_URL = "https://uplang.dev";
-const UPX_RELEASE_URL =
-  process.env.UPTRANS_DOWNLOAD_URL ||
-  process.env.UPX_DOWNLOAD_URL ||
-  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.1.0/uptrans-linux-x86_64";
+const UPTRANS_DOWNLOAD_URLS = [
+  process.env.UPTRANS_DOWNLOAD_URL,
+  process.env.UPX_DOWNLOAD_URL,
+  "https://github.com/KennethanCeyer/uptrans/releases/latest/download/uptrans-linux-x86_64",
+  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.1.0/uptrans-linux-x86_64",
+].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
 
 function isExecutable(filePath) {
   try {
@@ -23,42 +25,89 @@ function isExecutable(filePath) {
   }
 }
 
-async function resolveUpxBinary() {
+function supportsWebBundle(filePath) {
+  if (!isExecutable(filePath)) return false;
+  try {
+    const out = execFileSync(filePath, ["--help"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5000,
+    });
+    return out.includes("web bundle") && out.includes("emit-js");
+  } catch {
+    return false;
+  }
+}
+
+async function downloadWithRetry(url, attempts = 3) {
+  let lastErr = null;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      const resp = await fetch(url, { redirect: "follow" });
+      if (resp.ok) {
+        return Buffer.from(await resp.arrayBuffer());
+      }
+      lastErr = new Error(`HTTP ${resp.status} ${resp.statusText}`.trim());
+      if (resp.status === 404) break;
+    } catch (err) {
+      lastErr = err;
+    }
+    if (i < attempts) {
+      await new Promise((r) => setTimeout(r, 400 * i));
+    }
+  }
+  throw lastErr || new Error("download failed");
+}
+
+async function resolveBundlerBinary() {
   const candidates = [
-    process.env.UPX_BIN,
     process.env.UPTRANS_BIN,
+    process.env.UPX_BIN,
     path.join(os.homedir(), ".local/bin/uptrans"),
-    path.join(cacheDir, "upx"),
-    "/usr/local/bin/upx",
-    "/usr/bin/upx",
+    path.join(cacheDir, "uptrans"),
+    "/usr/local/bin/uptrans",
+    "/usr/bin/uptrans",
   ].filter(Boolean);
 
   for (const c of candidates) {
-    if (isExecutable(c)) return c;
+    if (supportsWebBundle(c)) return c;
   }
 
   try {
-    const found = execFileSync("which", ["upx"], { encoding: "utf8" }).trim();
-    if (found && isExecutable(found)) return found;
+    const found = execFileSync("which", ["uptrans"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (found && supportsWebBundle(found)) return found;
   } catch {}
 
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error(
-      `upx binary not found on PATH. Install upx or set UPX_BIN before building on ${process.platform}/${process.arch}.`
+      `uptrans binary not found on PATH. Install uptrans or set UPTRANS_BIN before building on ${process.platform}/${process.arch}.`
     );
   }
 
   fs.mkdirSync(cacheDir, { recursive: true });
-  const target = path.join(cacheDir, "upx");
-  console.log(`[build] downloading upx binary from ${UPX_RELEASE_URL}`);
-  const resp = await fetch(UPX_RELEASE_URL, { redirect: "follow" });
-  if (!resp.ok) {
-    throw new Error(`Failed to download upx (${resp.status} ${resp.statusText})`);
+  const target = path.join(cacheDir, "uptrans");
+  const errors = [];
+  for (const url of UPTRANS_DOWNLOAD_URLS) {
+    console.log(`[build] downloading uptrans binary from ${url}`);
+    try {
+      const buf = await downloadWithRetry(url, 3);
+      const tmp = `${target}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, buf, { mode: 0o755 });
+      fs.chmodSync(tmp, 0o755);
+      if (!supportsWebBundle(tmp)) {
+        fs.rmSync(tmp, { force: true });
+        throw new Error("downloaded binary does not support web bundle / emit-js");
+      }
+      fs.renameSync(tmp, target);
+      return target;
+    } catch (err) {
+      errors.push(`${url}: ${err.message}`);
+    }
   }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  fs.writeFileSync(target, buf, { mode: 0o755 });
-  fs.chmodSync(target, 0o755);
-  return target;
+  throw new Error(`Failed to download uptrans binary:\n  ${errors.join("\n  ")}`);
 }
 
 function escapeAttr(str) {
@@ -122,13 +171,13 @@ function injectSeo(templateHtml, route, ssrHtml, meta) {
 }
 
 async function main() {
-  const upxBin = await resolveUpxBinary();
+  const bundlerBin = await resolveBundlerBinary();
   fs.rmSync(distDir, { recursive: true, force: true });
   fs.rmSync(ssrDir, { recursive: true, force: true });
 
-  console.log(`[build] bundling client app with ${upxBin}`);
+  console.log(`[build] bundling client app with ${bundlerBin}`);
   execFileSync(
-    upxBin,
+    bundlerBin,
     [
       "web",
       "bundle",
@@ -146,8 +195,8 @@ async function main() {
     { cwd: rootDir, stdio: "inherit" }
   );
 
-  console.log("[build] emitting SSR modules via upx emit-js");
-  execFileSync(upxBin, ["emit-js", "src", "-o", ".ssr", "--no-check"], {
+  console.log(`[build] emitting SSR modules via ${path.basename(bundlerBin)} emit-js`);
+  execFileSync(bundlerBin, ["emit-js", "src", "-o", ".ssr", "--no-check"], {
     cwd: rootDir,
     stdio: "inherit",
   });
