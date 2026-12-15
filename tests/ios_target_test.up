@@ -1,5 +1,6 @@
 # Unit & integration tests for semantic runtime LL names and iOS Mach-O cross-compilation target.
 
+import os
 import file
 import process
 import irFindRuntimeDir from ir_prune
@@ -42,13 +43,27 @@ test "iOS target detection, triple normalization, and os.platform patching" {
 }
 
 test "ios_showcase.up builds cleanly to Mach-O arm64 with clean LC_SYMTAB exports and zero forbidden symbols" {
-    outObj = "/tmp/up_test_ios_showcase_arm64.o"
-    rc = process.exec("UP_PATH=examples/android:src up build --no-cache -O2 --target aarch64-apple-ios -o " + outObj + " examples/ios/ios_showcase.up")
+    td = file.tempDir().replace("\\", "/")
+    outObj = td + "/up_test_ios_showcase_arm64.o"
+    prevUpPath = os.env("UP_PATH")
+    os.setEnv("UP_PATH", "examples/android;src")
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+    rc = process.exec("\"" + upBin + "\" build --no-cache -O2 --target aarch64-apple-ios -o \"" + outObj + "\" examples/ios/ios_showcase.up")
+    os.setEnv("UP_PATH", prevUpPath)
     assert rc == 0
     assert file.exists(outObj)
-    finfo = process.capture("file " + outObj)
-    assert finfo.contains("Mach-O 64-bit arm64")
+    if os.platform() != "windows" {
+        finfo = process.capture("file \"" + outObj + "\"")
+        assert finfo.contains("Mach-O 64-bit arm64")
+    }
     # Strict Mach-O LC_SYMTAB verification (exact N_EXT|N_SECT exports and N_EXT|N_UNDF check)
-    audit = process.capture("python3 -c 'import struct; d=open(\"" + outObj + "\",\"rb\").read(); m,ct,_,_,nc,_,_,_=struct.unpack_from(\"<IIIIIIII\",d,0); assert m==0xFEEDFACF and ct==0x100000c; off=32; exp=[]; und=[]\nfor _ in range(nc):\n c,sz=struct.unpack_from(\"<II\",d,off)\n if c==2:\n  so,ns,sto,_=struct.unpack_from(\"<IIII\",d,off+8)\n  for i in range(ns):\n   sx,nt,_,_,_=struct.unpack_from(\"<IBBHQ\",d,so+i*16); nm=d[sto+sx:d.index(0,sto+sx)].decode()\n   if (nt&1) and (nt&14)==14: exp.append(nm)\n   elif (nt&1) and (nt&14)==0: und.append(nm)\n off+=sz\nassert \"_main\" not in exp and \"___errno_location\" not in exp and \"_syscall\" not in und\nfor r in [\"_up_ios_init\",\"_up_ios_render\",\"_up_ios_dispatch\",\"_up_ios_mem_live\",\"_up_ios_free_str\"]: assert r in exp\nprint(\"MACHO_SYMTAB_OK\")'")
+    pyFile = td + "/up_test_ios_audit.py"
+    pyCode = "import struct, sys\nd=open(sys.argv[1],'rb').read()\nm,ct,_,_,nc,_,_,_=struct.unpack_from('<IIIIIIII',d,0)\nassert m==0xFEEDFACF and ct==0x100000c\noff=32; exp=[]; und=[]\nfor _ in range(nc):\n c,sz=struct.unpack_from('<II',d,off)\n if c==2:\n  so,ns,sto,_=struct.unpack_from('<IIII',d,off+8)\n  for i in range(ns):\n   sx,nt,_,_,_=struct.unpack_from('<IBBHQ',d,so+i*16); nm=d[sto+sx:d.index(0,sto+sx)].decode()\n   if (nt&1) and (nt&14)==14: exp.append(nm)\n   elif (nt&1) and (nt&14)==0: und.append(nm)\n off+=sz\nassert '_main' not in exp and '___errno_location' not in exp and '_syscall' not in und\nfor r in ['_up_ios_init','_up_ios_render','_up_ios_dispatch','_up_ios_mem_live','_up_ios_free_str']: assert r in exp\nprint('MACHO_SYMTAB_OK')\n"
+    file.writeAll(pyFile, pyCode)
+    pyCmd = "python3"
+    if os.platform() == "windows" { pyCmd = "python" }
+    audit = process.capture(pyCmd + " \"" + pyFile + "\" \"" + outObj + "\"")
+    file.remove(pyFile)
     assert audit.contains("MACHO_SYMTAB_OK")
 }

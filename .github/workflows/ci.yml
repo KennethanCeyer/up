@@ -164,14 +164,36 @@ jobs:
 
           $H2Ll = (Get-FileHash $Ll2 -Algorithm SHA256).Hash
           $H3Ll = (Get-FileHash $Ll3 -Algorithm SHA256).Hash
-          $H2Bin = (Get-FileHash $Up2 -Algorithm SHA256).Hash
-          $H3Bin = (Get-FileHash $Up3 -Algorithm SHA256).Hash
           Write-Host "stage2.ll: $H2Ll"
           Write-Host "stage3.ll: $H3Ll"
-          Write-Host "up2.exe:   $H2Bin"
-          Write-Host "up3.exe:   $H3Bin"
           if ($H2Ll -ne $H3Ll) { throw "LLVM IR fixed-point mismatch between stage 2 and stage 3" }
-          if ($H2Bin -ne $H3Bin) { throw "Binary fixed-point mismatch between stage 2 and stage 3" }
+
+          # Verify deterministic PE code/data sections (COFF header embeds build timestamp + PDB filename)
+          $PeCheck = @'
+          import hashlib, struct, sys
+          b2, b3 = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+          assert len(b2) == len(b3), f'PE size mismatch: {len(b2)} vs {len(b3)}'
+          def pe_sections(b):
+              pe = struct.unpack_from('<I', b, 0x3c)[0]
+              nsec = struct.unpack_from('<H', b, pe + 6)[0]
+              opt = struct.unpack_from('<H', b, pe + 20)[0]
+              off = pe + 24 + opt
+              out = {}
+              for i in range(nsec):
+                  name = b[off:off+8].rstrip(b'\0').decode('ascii', 'ignore')
+                  vsz, rva, rsz, rptr = struct.unpack_from('<IIII', b, off + 8)
+                  out[name] = hashlib.sha256(b[rptr:rptr+rsz]).hexdigest()
+                  off += 40
+              return out
+          s2, s3 = pe_sections(b2), pe_sections(b3)
+          for sec in ('.text', '.data', '.pdata', '.xdata'):
+              if sec in s2:
+                  assert s2[sec] == s3[sec], f'PE section {sec} mismatch: {s2[sec]} vs {s3[sec]}'
+                  print(f'PE {sec}: {s2[sec]} (identical)')
+          print(f'PE fixed-point verified ({len(b2)} bytes)')
+          '@
+          python -c $PeCheck $Up2 $Up3
+          if ($LASTEXITCODE -ne 0) { throw "Windows PE fixed-point verification failed" }
 
           $UpRoot = Join-Path $env:LOCALAPPDATA "up"
           Copy-Item -Path $Up3 -Destination (Join-Path $UpRoot "bin\up.exe") -Force
