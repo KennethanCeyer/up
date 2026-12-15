@@ -1,6 +1,6 @@
 # Visual Studio Code Extension (`up-lang`)
 
-The official Visual Studio Code extension for `up` (`kennethanceyer.up-lang`, source in [editors/vscode-up](../../editors/vscode-up)) adds language support for `.up`, `.up.d.type`, and `.upx` files. Syntax highlighting works without external binaries, while diagnostics, hover types, inlay hints, completions, and go-to-definition connect directly to `up lsp` and `uptrans lsp`.
+The official Visual Studio Code extension for `up` (`kennethceyer.up-lang`, source in [editors/vscode-up](../../editors/vscode-up)) adds language support for `.up`, `.up.d.type`, and `.upx` files. Syntax highlighting works without external binaries, while diagnostics, hover types, inlay hints, completions, and go-to-definition connect directly to `up lsp` and `uptrans lsp`.
 
 ## Features
 
@@ -21,10 +21,10 @@ Install the `up` toolchain first so `up` (and `uptrans` when working with `.upx`
 Install from the terminal with the `code` CLI:
 
 ```bash
-code --install-extension kennethanceyer.up-lang
+code --install-extension kennethceyer.up-lang
 ```
 
-Alternatively, open the Extensions view in VS Code (`Ctrl+Shift+X` or `Cmd+Shift+X`), search for `kennethanceyer.up-lang`, and select **Install**.
+Alternatively, open the Extensions view in VS Code (`Ctrl+Shift+X` or `Cmd+Shift+X`), search for `kennethceyer.up-lang`, and select **Install**.
 
 ### Option 2: Prebuilt `.vsix` Package
 
@@ -43,14 +43,14 @@ When contributing to the grammar or LSP client in `editors/vscode-up`, link the 
 ```bash
 git clone https://github.com/KennethanCeyer/up.git
 mkdir -p ~/.vscode/extensions
-ln -sfn "$(pwd)/up/editors/vscode-up" ~/.vscode/extensions/kennethanceyer.up-lang-0.2.0
+ln -sfn "$(pwd)/up/editors/vscode-up" ~/.vscode/extensions/kennethceyer.up-lang-0.2.0
 ```
 
 On Windows PowerShell, copy the folder or create a directory junction instead:
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.vscode\extensions" | Out-Null
-New-Item -ItemType Junction -Path "$env:USERPROFILE\.vscode\extensions\kennethanceyer.up-lang-0.2.0" -Target "$PWD\up\editors\vscode-up"
+New-Item -ItemType Junction -Path "$env:USERPROFILE\.vscode\extensions\kennethceyer.up-lang-0.2.0" -Target "$PWD\up\editors\vscode-up"
 ```
 
 Run `Developer: Reload Window` from the Command Palette after linking.
@@ -86,7 +86,7 @@ The legacy `upx.serverPath` setting remains supported as a deprecated alias for 
 
 ## Publishing to Visual Studio Code Marketplace (Maintainers)
 
-This section documents how maintainers package and publish `kennethanceyer.up-lang` to the Visual Studio Code Marketplace and optionally to the Open VSX Registry (for VSCodium, Cursor, Windsurf, and other VS Code derivatives).
+This section documents how maintainers package and publish `kennethceyer.up-lang` to the Visual Studio Code Marketplace and optionally to the Open VSX Registry (for VSCodium, Cursor, Windsurf, and other VS Code derivatives).
 
 ### 1. One-Time Marketplace and Publisher Setup
 
@@ -96,7 +96,7 @@ This section documents how maintainers package and publish `kennethanceyer.up-la
    - **Expiration**: choose a rotation period (for example 90 days or 1 year).
    - **Scopes**: select **Custom defined**, click **Show all scopes**, locate **Marketplace**, and enable **Manage**.
    - Copy the generated token immediately; Azure DevOps does not display it again.
-3. Open the [Visual Studio Marketplace Management Portal](https://marketplace.visualstudio.com/manage) and create the publisher with ID `kennethanceyer` (matching `"publisher"` in [editors/vscode-up/package.json](../../editors/vscode-up/package.json)).
+3. Open the [Visual Studio Marketplace Management Portal](https://marketplace.visualstudio.com/manage) and create the publisher with ID `kennethceyer` (matching `"publisher"` in [editors/vscode-up/package.json](../../editors/vscode-up/package.json)).
 
 ### 2. Local Packaging and Verification
 
@@ -117,11 +117,11 @@ Authenticate once with `vsce` using your Azure DevOps PAT, then publish:
 
 ```bash
 cd editors/vscode-up
-npx --yes @vscode/vsce login kennethanceyer
+npx --yes @vscode/vsce login kennethceyer
 npx --yes @vscode/vsce publish
 ```
 
-To also publish to the [Open VSX Registry](https://open-vsx.org/), create an access token in your Open VSX account settings, ensure the `kennethanceyer` namespace is created (`npx --yes ovsx create-namespace kennethanceyer -p "$OVSX_PAT"`), and run:
+To also publish to the [Open VSX Registry](https://open-vsx.org/), create an access token in your Open VSX account settings, ensure the `kennethceyer` namespace is created (`npx --yes ovsx create-namespace kennethceyer -p "$OVSX_PAT"`), and run:
 
 ```bash
 npx --yes ovsx publish -p "$OVSX_PAT"

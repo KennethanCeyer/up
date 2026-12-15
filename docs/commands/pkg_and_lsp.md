@@ -74,4 +74,4 @@ error[E_UNDEFINED_NAME]: undefined variable totla
 - Inlay type hints for inferred variables
 - Go-to-definition
 
-The official VS Code extension (`kennethanceyer.up-lang`, source in [editors/vscode-up](../../editors/vscode-up)) provides [TextMate grammar](https://macromates.com/manual/en/language_grammars) syntax highlighting for `.up`, `.up.d.type`, and `.upx` files wired directly to `up lsp` and `uptrans lsp`. See the [Visual Studio Code Extension Guide](../editors/vscode.md) for Marketplace installation, `.vsix` packaging, configuration, and maintainer publishing steps.
+The official VS Code extension (`kennethceyer.up-lang`, source in [editors/vscode-up](../../editors/vscode-up)) provides [TextMate grammar](https://macromates.com/manual/en/language_grammars) syntax highlighting for `.up`, `.up.d.type`, and `.upx` files wired directly to `up lsp` and `uptrans lsp`. See the [Visual Studio Code Extension Guide](../editors/vscode.md) for Marketplace installation, `.vsix` packaging, configuration, and maintainer publishing steps.
