@@ -14,6 +14,7 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -36,6 +37,7 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -87,6 +89,73 @@ public class UpActivity extends Activity {
         renderTree(treeJson);
         long ms = (System.nanoTime() - t0) / 1000000L;
         Log.i(TAG, "init complete | memLive=" + mem + " | renderMs=" + ms);
+        maybeRunBench();
+    }
+
+    private void maybeRunBench() {
+        String mode = getIntent() != null ? getIntent().getStringExtra("bench") : null;
+        if (mode == null || mode.isEmpty()) return;
+        if ("ui".equals(mode)) {
+            final int totalFrames = 100;
+            final double[] frameMs = new double[totalFrames];
+            final int[] idx = {0};
+            final long[] maxMem = {0};
+            Choreographer.getInstance().postFrameCallback(new Choreographer.FrameCallback() {
+                @Override
+                public void doFrame(long frameTimeNanos) {
+                    int k = idx[0];
+                    long t0 = System.nanoTime();
+                    String treeJson = UpBridge.nativeDispatch("bench_ui_step", "");
+                    renderTree(treeJson);
+                    long t1 = System.nanoTime();
+                    frameMs[k] = (t1 - t0) / 1000000.0;
+                    long m = UpBridge.nativeMemLive();
+                    if (m > maxMem[0]) maxMem[0] = m;
+                    idx[0] = k + 1;
+                    if (idx[0] < totalFrames) {
+                        Choreographer.getInstance().postFrameCallback(this);
+                    } else {
+                        String chk = UpBridge.nativeDispatch("bench_ui_checksum", "");
+                        Arrays.sort(frameMs);
+                        double sum = 0.0;
+                        for (double v : frameMs) sum += v;
+                        double avg = sum / totalFrames;
+                        double med = (frameMs[49] + frameMs[50]) / 2.0;
+                        double p95 = frameMs[94];
+                        Log.i(TAG, String.format(java.util.Locale.US,
+                            "BENCH_UI|frames=%d|build_median_ms=%.3f|build_p95_ms=%.3f|build_avg_ms=%.3f|checksum=%s|memLive=%d",
+                            totalFrames, med, p95, avg, chk, maxMem[0]));
+                    }
+                }
+            });
+        } else if ("compute".equals(mode)) {
+            rootHost.post(new Runnable() {
+                @Override
+                public void run() {
+                    // 1 warmup + 5 measured runs -> report median per kernel
+                    String last = UpBridge.nativeDispatch("bench_compute", "");
+                    int runs = 5;
+                    double[] nb = new double[runs];
+                    double[] bt = new double[runs];
+                    double[] js = new double[runs];
+                    double[] tot = new double[runs];
+                    for (int r = 0; r < runs; r++) {
+                        last = UpBridge.nativeDispatch("bench_compute", "");
+                        for (String part : last.split("\\|")) {
+                            if (part.startsWith("nbody_ms=")) nb[r] = Double.parseDouble(part.substring(9));
+                            else if (part.startsWith("trees_ms=")) bt[r] = Double.parseDouble(part.substring(9));
+                            else if (part.startsWith("json_ms=")) js[r] = Double.parseDouble(part.substring(8));
+                            else if (part.startsWith("total_ms=")) tot[r] = Double.parseDouble(part.substring(9));
+                        }
+                    }
+                    Arrays.sort(nb); Arrays.sort(bt); Arrays.sort(js); Arrays.sort(tot);
+                    long mem = UpBridge.nativeMemLive();
+                    Log.i(TAG, String.format(java.util.Locale.US,
+                        "BENCH_COMPUTE_MEDIAN|nbody_ms=%.2f|trees_ms=%.2f|json_ms=%.2f|total_ms=%.2f|memLive=%d|raw=%s",
+                        nb[2], bt[2], js[2], tot[2], mem, last));
+                }
+            });
+        }
     }
 
     private void dispatch(String action, String payload) {

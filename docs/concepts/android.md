@@ -69,3 +69,16 @@ All four example apps under [examples/android/](../../examples/android/) compile
 | Complex Dashboard | [complex_dashboard.up](../../examples/android/complex_dashboard.up) | ~272 KB | `stack` + `positioned` badge, 2-column `grid`, segmented `tabs`, native `Canvas` `barChart`, drawer, `wrap` chips, `listTile`, nested 3x2 grid |
 
 See [examples/android/README.md](../../examples/android/README.md) for build prerequisites and step-by-step emulator instructions.
+
+## Android 4-Stack Performance Benchmarks
+
+Measured on an isolated GCP `n2-standard-8` (Intel Ice Lake, 8 vCPU, 31.3 GiB RAM) running KVM-accelerated Android 14 (API 34 `x86_64`, 4 vCPU, 4 GiB RAM) with `am force-stop`, `pm clear`, `dumpsys gfxinfo reset`, `am kill-all`, and host page-cache drops before every trial. All four stacks render the identical TODO widget tree and verify byte-for-byte parity checksums (`ui_chk=491475398`, `energy=-0.169096567`, `trees_chk=3222190`, `json_chk=510850816`):
+
+| Stack | APK Size (`x86_64` / dual) | Cold Start (median of 7) | Idle PSS | Post-Compute PSS | `nbody` (500k) | `gfxinfo` p50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`up` (LLVM 18 -O2 JNI)** | **148.5 KB** / **256.6 KB** | **634 ms** | **26.7 MB** | 31.9 MB | **33.4 ms** | **65.0 ms** |
+| **Native C++ NDK (`-O2`)** | 564.5 KB / 1,160.6 KB | 669 ms | 27.0 MB | **29.6 MB** | 36.8 ms | **65.0 ms** |
+| **Kotlin Android (ART)** | 1,344.4 KB | 761 ms | 33.3 MB | 34.7 MB | 37.7 ms | **65.0 ms** |
+| **Flutter 3 Release (AOT Dart)** | 16,235.7 KB / 30,859.8 KB | 904 ms | 65.6 MB | 74.9 MB | 135.2 ms | 150.0 ms |
+
+Full benchmark sources, charts, and reproduction instructions live in [benchmarks/android/README.md](../../benchmarks/android/README.md).

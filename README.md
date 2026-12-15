@@ -278,9 +278,9 @@ When the first argument ends in `.up`, `.upx`, or `.us`, `up --script` invokes `
 ## Benchmarks
 
 > [!NOTE]
-> **Benchmarking environment:** Collected on a shared local machine (**AMD Ryzen 9 3900X 12-Core / 24-Thread, 31 GiB RAM, Linux 5.15 WSL2**), not an isolated bare-metal runner. All language implementations produce identical verified output; full sources and the runner live under [benchmarks/](benchmarks/README.md).
+> **Benchmarking environment:** Collected on an isolated, fixed-spec **GCP `n2-standard-8` (Intel Ice Lake Xeon @ 2.60 GHz, 8 vCPU, 31.3 GiB RAM, Ubuntu 24.04 LTS, Linux 7.0, KVM enabled)** provisioned solely for benchmarking and torn down afterward. Temporary build caches and Linux page caches (`sync && echo 3 > /proc/sys/vm/drop_caches`) are cleared before every suite and target so warmup or disk caching cannot skew results. All language implementations produce identical verified output; full sources, raw JSON baselines, and the isolated runner live under [benchmarks/](benchmarks/README.md).
 
-Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 11.5`), **C++** (`g++ 11.5`), **Rust** (`rustc 1.100`), **Go** (`go build`), **C#** (`.NET 8 Release`), **Kotlin** (`kotlinc 2.5` on Temurin JDK 21), and **Python** (`CPython 3.13.5`, omitted from AOT compile time).
+Toolchains compared: **up** (`0.1.0` self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 13.3.0`), **C++** (`g++ 13.3.0`), **Rust** (`rustc 1.100.1`), **Go** (`go 1.23.6`), **C#** (`.NET 8.0.134 Release`), **Kotlin** (`kotlinc 2.1.10` on OpenJDK 21.0.13.1), **Python** (`CPython 3.12.3`, omitted from AOT compile time), **Android NDK** (`27.2.12479018`), and **Flutter** (`3.50.3` Release AOT).
 
 ![Execution Time](./docs/assets/bench_time_dark.svg#gh-dark-mode-only)
 ![Execution Time](./docs/assets/bench_time_light.svg#gh-light-mode-only)
@@ -290,6 +290,20 @@ Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`
 
 ![Lightweight Thread Scaling](./docs/assets/bench_threads_dark.svg#gh-dark-mode-only)
 ![Lightweight Thread Scaling](./docs/assets/bench_threads_light.svg#gh-light-mode-only)
+
+### Android 4-Stack Comparison (`up` vs Native C++ NDK, Kotlin, and Flutter)
+
+Measured on the same isolated GCP `n2-standard-8` host inside a KVM-accelerated **Android 14 (API 34 `x86_64`, 4 vCPU, 4 GiB RAM)** emulator with `am force-stop`, `pm clear`, `dumpsys gfxinfo reset`, `am kill-all`, and host page-cache drops before every single trial. All four stacks render the identical TODO widget tree and verify byte-for-byte parity checksums (`ui_chk=491475398`, `energy=-0.169096567`, `trees_chk=3222190`, `json_chk=510850816`). Full methodology and raw data live in [benchmarks/android/](benchmarks/android/README.md).
+
+![Android 4-Stack Benchmarks](./docs/assets/bench_android_dark.svg#gh-dark-mode-only)
+![Android 4-Stack Benchmarks](./docs/assets/bench_android_light.svg#gh-light-mode-only)
+
+| Stack | APK (`x86_64` / dual) | Cold Start (median of 7) | Idle PSS | Post-Compute PSS | `nbody` (500k) | UI Build (100f med) | `gfxinfo` p50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`up` (LLVM 18 -O2 JNI)** | **148.5 KB** / **256.6 KB** | **634 ms** | **26.7 MB** | 31.9 MB | **33.4 ms** | 25.67 ms (`memLive=0`) | **65.0 ms** |
+| **Native C++ NDK (`-O2`)** | 564.5 KB / 1,160.6 KB | 669 ms | 27.0 MB | **29.6 MB** | 36.8 ms | 21.77 ms | **65.0 ms** |
+| **Kotlin Android (ART)** | 1,344.4 KB | 761 ms | 33.3 MB | 34.7 MB | 37.7 ms | 19.28 ms | **65.0 ms** |
+| **Flutter 3 Release (AOT Dart)** | 16,235.7 KB / 30,859.8 KB | 904 ms | 65.6 MB | 74.9 MB | 135.2 ms | **15.37 ms** | 150.0 ms |
 
 <details>
 <summary>Multi-module compile time and self-hosted compiler vs retired Go compiler</summary>
@@ -367,7 +381,7 @@ The `0.1.0` milestone completed the self-hosted compiler, 3-stage fixed-point pr
 | **Prebuilt macOS and Windows releases** | `v0.2.0` | Planned | Publish `darwin-arm64`, `darwin-x86_64`, and `windows-x86_64` binaries alongside `linux-x86_64` |
 | **Self-hosted runtime migration** | `v0.3.0` | Planned | Migrate core runtime logic from raw LLVM 18 IR (`runtime/*.ll`) into `.up` modules |
 | **Built-in `-O0` native backend and linker** | `v0.3.0` | Planned | Direct x86-64/ARM64 machine-code emission and native linking for fast zero-dependency `up run` and `up test` |
-| **Bare-metal benchmark suite** | `v0.3.0` | Planned | Re-run cross-language execution, memory, compile-time, and thread-scaling benchmarks on an isolated bare-metal runner |
+| **Isolated fixed-spec benchmark suite** | `v0.1.0` | Done | Cross-language execution, memory, compile-time, thread-scaling, `wasm32-wasi`, `upx`, and Android 4-stack benchmarks on an isolated GCP `n2-standard-8` runner with per-run cache cleanup |
 
 </details>
 

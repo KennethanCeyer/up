@@ -1,0 +1,367 @@
+##! Pure-up monochrome Light/Dark SVG benchmark chart generator for `up` and Android 4-stack comparisons.
+##! Reads `benchmarks/results.json` and `benchmarks/android/results.json` and renders reproducible SVGs to `docs/assets/`.
+
+import os
+import file
+import json
+
+class ChartPanel {
+    title: str
+    unitMode: str
+    names: list<str>
+    vals: list<float>
+
+    func init(title: str, unitMode: str, names: list<str>, vals: list<float>) {
+        this.title = title
+        this.unitMode = unitMode
+        this.names = names
+        this.vals = vals
+    }
+}
+
+func xmlEscape(s: str) -> str {
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+func fmtVal(v: float, unitMode: str) -> str {
+    if unitMode == "mb" {
+        return v.toFloat(1) + " MB"
+    }
+    if unitMode == "kb" {
+        if v >= 1024.0 {
+            return (v / 1024.0).toFloat(2) + " MB"
+        }
+        return v.toFloat(0) + " KB"
+    }
+    if unitMode == "ms_fine" {
+        return v.toFloat(2) + " ms"
+    }
+    if v >= 1000.0 {
+        return (v / 1000.0).toFloat(2) + " s"
+    }
+    return v.toFloat(1) + " ms"
+}
+
+func renderSvg(title: str, subtitle: str, panels: list<ChartPanel>, dark: bool, outPath: str) -> nil {
+    bg = "#ffffff"
+    fg = "#101216"
+    muted = "#52525b"
+    grid = "#eaeaea"
+    axis = "#101216"
+    barHi = "#101216"
+    barBg1 = "#fafafa"
+    barBg2 = "#f0f0f2"
+    barStroke = "#52525b"
+
+    if dark {
+        bg = "#000000"
+        fg = "#ffffff"
+        muted = "#a1a1aa"
+        grid = "#262626"
+        axis = "#ffffff"
+        barHi = "#ffffff"
+        barBg1 = "#111111"
+        barBg2 = "#1c1c1e"
+        barStroke = "#71717a"
+    }
+
+    cols = 1
+    if len(panels) > 1 { cols = 2 }
+    rows = (len(panels) + cols - 1) / cols
+    width = 972
+    panelW = (width - 48 - (cols - 1) * 24) / cols
+    maxItems = 4
+    for i in range(len(panels)) {
+        if len(panels[i].names) > maxItems {
+            maxItems = len(panels[i].names)
+        }
+    }
+    panelH = 44 + maxItems * 24
+    if panelH < 136 { panelH = 136 }
+    height = 88 + rows * panelH
+
+    headerTmpl = """<svg xmlns="http://www.w3.org/2000/svg" width="__W__" height="__H__" viewBox="0 0 __W__ __H__">
+  <style>
+    .title { font: 700 18px 'Gilroy', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; fill: __FG__; }
+    .sub { font: 400 12px 'Gilroy', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; fill: __MUTED__; }
+    .panel { font: 700 13px 'Gilroy', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; fill: __FG__; }
+    .lbl { font: 500 11px 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: __MUTED__; }
+    .lbl-hi { font: 700 11px 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: __FG__; }
+    .val { font: 500 11px 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: __MUTED__; font-variant-numeric: tabular-nums; }
+    .val-hi { font: 700 11px 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: __FG__; font-variant-numeric: tabular-nums; }
+  </style>
+  <rect width="__W__" height="__H__" rx="10" fill="__BG__"/>
+  <text x="24" y="34" class="title">__TITLE__</text>
+  <text x="24" y="54" class="sub">__SUB__</text>
+"""
+    hdr = headerTmpl.replace("__W__", str(width))
+        .replace("__H__", str(height))
+        .replace("__FG__", fg)
+        .replace("__MUTED__", muted)
+        .replace("__BG__", bg)
+        .replace("__TITLE__", xmlEscape(title))
+        .replace("__SUB__", xmlEscape(subtitle))
+
+    sb = StrBuf()
+    sb.append(hdr)
+
+    gridFracs = [0.25, 0.5, 0.75, 1.0]
+    for idx in range(len(panels)) {
+        p = panels[idx]
+        c = idx % cols
+        r = idx / cols
+        tx = 24 + c * (panelW + 24)
+        ty = 78 + r * panelH
+        maxV = 1.0
+        if len(p.vals) > 0 {
+            maxV = p.vals[0]
+            for vi in range(1, len(p.vals)) {
+                if p.vals[vi] > maxV { maxV = p.vals[vi] }
+            }
+        }
+        if maxV <= 0.0 { maxV = 1.0 }
+
+        axisX = 148
+        barMax = float(panelW - axisX - 88)
+        yEnd = 26 + len(p.names) * 24
+
+        sb.append("  <g transform=\"translate(" + str(tx) + "," + str(ty) + ")\">\n" +
+            "    <text x=\"0\" y=\"14\" class=\"panel\">" + xmlEscape(p.title) + "</text>\n")
+        for gi in range(len(gridFracs)) {
+            gx = float(axisX) + gridFracs[gi] * barMax
+            sb.append("    <line x1=\"" + gx.toFloat(1) + "\" y1=\"24\" x2=\"" + gx.toFloat(1) + "\" y2=\"" + str(yEnd) + "\" stroke=\"" + grid + "\" stroke-width=\"1\"/>\n")
+        }
+        sb.append("    <line x1=\"" + str(axisX) + "\" y1=\"24\" x2=\"" + str(axisX) + "\" y2=\"" + str(yEnd) + "\" stroke=\"" + axis + "\" stroke-width=\"1.5\"/>\n")
+
+        for bi in range(len(p.names)) {
+            name = p.names[bi]
+            val = p.vals[bi]
+            y = 30 + bi * 24
+            w = (val / maxV) * barMax
+            if w < 4.0 { w = 4.0 }
+            low = name.toLower()
+            isUp = low == "up" || low.startsWith("up ") || low.startsWith("up(")
+            lcls = "lbl"
+            vcls = "val"
+            fill = barBg2
+            if (bi % 2) == 0 { fill = barBg1 }
+            stroke = barStroke
+            if isUp {
+                lcls = "lbl-hi"
+                vcls = "val-hi"
+                fill = barHi
+                stroke = barHi
+            }
+            yTxt = (float(y) + 10.5).toFloat(1)
+            valX = (float(axisX) + w + 8.0).toFloat(1)
+            sb.append("    <text x=\"" + str(axisX - 10) + "\" y=\"" + yTxt + "\" text-anchor=\"end\" class=\"" + lcls + "\">" + xmlEscape(name) + "</text>\n" +
+                "    <rect x=\"" + str(axisX) + "\" y=\"" + str(y) + "\" width=\"" + w.toFloat(1) + "\" height=\"14\" rx=\"3\" ry=\"3\" fill=\"" + fill + "\" stroke=\"" + stroke + "\" stroke-width=\"1\"/>\n" +
+                "    <text x=\"" + valX + "\" y=\"" + yTxt + "\" class=\"" + vcls + "\">" + xmlEscape(fmtVal(val, p.unitMode)) + "</text>\n")
+        }
+        sb.append("  </g>\n")
+    }
+
+    sb.append("</svg>\n")
+    file.writeAll(outPath, sb.str())
+}
+
+func langLabel(k: str) -> str {
+    match k {
+        "up" => return "up (LLVM -O3)"
+        "c" => return "C (gcc -O3)"
+        "cpp" => return "C++ (g++ -O3)"
+        "rust" => return "Rust (rustc -O)"
+        "go" => return "Go (go build)"
+        "csharp" => return "C# (.NET 8)"
+        "kotlin" => return "Kotlin (JDK 21)"
+        "python" => return "Python 3"
+        _ => return k
+    }
+}
+
+func threadLabel(k: str) -> str {
+    match k {
+        "up" => return "up (upflow)"
+        "go" => return "Go (goroutines)"
+        "csharp" => return "C# (Task.Run)"
+        "kotlin" => return "Kotlin (JDK21 VT)"
+        "rust" => return "Rust (std::thread)"
+        "cpp" => return "C++ (std::thread)"
+        _ => return k
+    }
+}
+
+func compileLabel(k: str) -> str {
+    match k {
+        "up" => return "up (src -O2)"
+        "c" => return "C (gcc -O2)"
+        "cpp" => return "C++ (g++ -O2)"
+        "rust" => return "Rust (rustc -O)"
+        "go" => return "Go (go build)"
+        "csharp" => return "C# (.NET 8)"
+        "kotlin" => return "Kotlin (kotlinc)"
+        _ => return k
+    }
+}
+
+func buildGamePanels(bg: Json, field: str, unitMode: str, includePy: bool) -> list<ChartPanel> {
+    suites = ["nbody", "spectral_norm", "fannkuch_redux", "binary_trees", "mandelbrot_mt"]
+    titles = [
+        "nbody 5M steps (lower is better)",
+        "spectral_norm N=2000 (lower is better)",
+        "fannkuch_redux N=10 (lower is better)",
+        "binary_trees D=16 (lower is better)",
+        "mandelbrot_mt 4000x4000 (lower is better)",
+    ]
+    order = ["up", "c", "cpp", "rust", "go", "csharp", "kotlin", "python"]
+    panels = list<ChartPanel>()
+    for si in range(len(suites)) {
+        so = bg.get(suites[si])
+        if !so.isValid() { continue }
+        names = list<str>()
+        vals = list<float>()
+        for li in range(len(order)) {
+            k = order[li]
+            if k == "python" && !includePy { continue }
+            entry = so.get(k)
+            if !entry.isValid() { continue }
+            names.push(langLabel(k))
+            vals.push(entry.get(field).asFloat())
+        }
+        panels.push(ChartPanel(titles[si], unitMode, names, vals))
+    }
+    return panels
+}
+
+func main() {
+    cwd = os.cwd()
+    repoDir = cwd
+    if !file.exists(repoDir + "/benchmarks/results.json") && file.exists(cwd + "/results.json") {
+        repoDir = cwd + "/.."
+    }
+    assetsDir = repoDir + "/docs/assets"
+    file.mkdirAll(assetsDir)
+
+    # 1. Core up Benchmarks Game + Thread Scaling + Compile Time
+    upResPath = repoDir + "/benchmarks/results.json"
+    if file.exists(upResPath) {
+        data = json.parse(file.readAll(upResPath))
+        meta = data.get("meta")
+        mType = meta.get("gcp_machine_type").asStr()
+        cpuPlat = meta.get("gcp_cpu_platform").asStr()
+        subEnv = "Isolated GCP " + mType + " (" + cpuPlat + ", 8 vCPU, 31 GiB RAM, Ubuntu 24.04, page cache dropped per run)"
+
+        bg = data.get("benchmarks_game")
+        timePanels = buildGamePanels(bg, "median_ms", "ms", false)
+        renderSvg("Execution Time (Compiled Languages)", subEnv, timePanels, true, assetsDir + "/bench_time_dark.svg")
+        renderSvg("Execution Time (Compiled Languages)", subEnv, timePanels, false, assetsDir + "/bench_time_light.svg")
+
+        memPanels = buildGamePanels(bg, "rss_mb", "mb", true)
+        renderSvg("Peak Memory Footprint (RSS)", subEnv, memPanels, true, assetsDir + "/bench_memory_dark.svg")
+        renderSvg("Peak Memory Footprint (RSS)", subEnv, memPanels, false, assetsDir + "/bench_memory_light.svg")
+
+        # Thread Scaling panels
+        ts = data.get("thread_scaling")
+        tsOrder = ["up", "go", "csharp", "kotlin", "rust", "cpp"]
+        tsPanels = list<ChartPanel>()
+        counts = ["1000", "4000", "16000"]
+        cTitles = ["1,000 tasks wall time (lower is faster)", "4,000 tasks wall time (lower is faster)", "16,000 tasks wall time (lower is faster)"]
+        for ci in range(len(counts)) {
+            names = list<str>()
+            vals = list<float>()
+            for li in range(len(tsOrder)) {
+                k = tsOrder[li]
+                eo = ts.get(k).get(counts[ci])
+                if eo.isValid() {
+                    names.push(threadLabel(k))
+                    vals.push(eo.get("median_ms").asFloat())
+                }
+            }
+            tsPanels.push(ChartPanel(cTitles[ci], "ms", names, vals))
+        }
+        rssNames = list<str>()
+        rssVals = list<float>()
+        for li in range(len(tsOrder)) {
+            k = tsOrder[li]
+            eo = ts.get(k).get("16000")
+            if eo.isValid() {
+                rssNames.push(threadLabel(k))
+                rssVals.push(eo.get("rss_mb").asFloat())
+            }
+        }
+        tsPanels.push(ChartPanel("16,000 tasks peak RSS (lower is better)", "mb", rssNames, rssVals))
+        renderSvg("Lightweight Thread Scaling (1K to 16K Tasks)", subEnv, tsPanels, true, assetsDir + "/bench_threads_dark.svg")
+        renderSvg("Lightweight Thread Scaling (1K to 16K Tasks)", subEnv, tsPanels, false, assetsDir + "/bench_threads_light.svg")
+
+        # Multi-module cold compile time panels
+        ct = data.get("compile_time_ms")
+        ctOrder = ["up", "c", "rust", "go", "csharp", "cpp", "kotlin"]
+        ctPanels = list<ChartPanel>()
+        mCounts = ["10", "25", "50"]
+        mTitles = ["10 modules cold build (lower is faster)", "25 modules cold build (lower is faster)", "50 modules cold build (lower is faster)"]
+        for mi in range(len(mCounts)) {
+            names = list<str>()
+            vals = list<float>()
+            for li in range(len(ctOrder)) {
+                k = ctOrder[li]
+                v = ct.get(k).get(mCounts[mi])
+                if v.isValid() {
+                    names.push(compileLabel(k))
+                    vals.push(v.asFloat())
+                }
+            }
+            ctPanels.push(ChartPanel(mTitles[mi], "ms", names, vals))
+        }
+        renderSvg("Multi-Module Cold Compile Time", subEnv, ctPanels, true, assetsDir + "/bench_compile_dark.svg")
+        renderSvg("Multi-Module Cold Compile Time", subEnv, ctPanels, false, assetsDir + "/bench_compile_light.svg")
+    }
+
+    # 2. Android 4-Stack Comparison Charts (up vs Native C++ NDK vs Kotlin ART vs Flutter Release)
+    andResPath = repoDir + "/benchmarks/android/results.json"
+    if file.exists(andResPath) {
+        ad = json.parse(file.readAll(andResPath))
+        ameta = ad.get("meta")
+        mTypeA = ameta.get("gcp_machine_type").asStr()
+        cpuPlatA = ameta.get("gcp_cpu_platform").asStr()
+        andSub = "Android 14 (API 34 x86_64 KVM, 4 vCPU, 4 GiB RAM) on isolated GCP " + mTypeA + " (" + cpuPlatA + ")"
+
+        stacks = ad.get("stacks")
+        sNames = list<str>()
+        coldVals = list<float>()
+        pssIdleVals = list<float>()
+        pssUiVals = list<float>()
+        uiBuildVals = list<float>()
+        compVals = list<float>()
+        apkVals = list<float>()
+
+        for i in range(stacks.len()) {
+            st = stacks.at(i)
+            sid = st.get("id").asStr()
+            lbl = sid
+            if sid == "up" { lbl = "up (LLVM -O2 JNI)" }
+            else if sid == "native_cpp" { lbl = "Native C++ NDK" }
+            else if sid == "kotlin" { lbl = "Kotlin (ART)" }
+            else if sid == "flutter" { lbl = "Flutter Release" }
+            sNames.push(lbl)
+            coldVals.push(st.get("cold_start_ms").get("median").asFloat())
+            pssIdleVals.push(st.get("memory_idle_mb").get("total_pss_kb").asFloat())
+            pssUiVals.push(st.get("ui_100frames").get("memory_after_ui_mb").get("total_pss_kb").asFloat())
+            uiBuildVals.push(st.get("ui_100frames").get("build_median_ms").asFloat())
+            compVals.push(st.get("compute").get("total_ms").asFloat())
+            apkVals.push(st.get("apk_x64_kb").asFloat())
+        }
+
+        andPanels = list<ChartPanel>()
+        andPanels.push(ChartPanel("Cold start latency (median of 7, lower is faster)", "ms", sNames, coldVals))
+        andPanels.push(ChartPanel("Idle memory footprint (Total PSS, lower is better)", "mb", sNames, pssIdleVals))
+        andPanels.push(ChartPanel("Post-UI workload memory (Total PSS, lower is better)", "mb", sNames, pssUiVals))
+        andPanels.push(ChartPanel("100-frame UI state + render build (median/frame)", "ms_fine", sNames, uiBuildVals))
+        andPanels.push(ChartPanel("On-device compute total (nbody + trees + json)", "ms", sNames, compVals))
+        andPanels.push(ChartPanel("Release APK size x86_64 (lower is smaller)", "kb", sNames, apkVals))
+
+        renderSvg("Android 4-Stack Benchmarks: up vs Native C++ NDK, Kotlin, and Flutter", andSub, andPanels, true, assetsDir + "/bench_android_dark.svg")
+        renderSvg("Android 4-Stack Benchmarks: up vs Native C++ NDK, Kotlin, and Flutter", andSub, andPanels, false, assetsDir + "/bench_android_light.svg")
+    }
+
+    print("Rendered all monochrome Light/Dark benchmark SVG charts to " + assetsDir)
+}

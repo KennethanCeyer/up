@@ -1,0 +1,383 @@
+# Android 4-Stack Benchmark App — `up` Implementation (LLVM 18 -O2 --shared JNI)
+# Implements the exact shared specification across `up`, Native C++ NDK, Kotlin, and Flutter:
+#   1. Launch screen: 50 preloaded TODO items + summary card + filter chips + scrollable list
+#   2. `bench_ui_step`: deterministic state mutation + filter + checksum + full JSON UI render
+#   3. `bench_compute`: identical nbody(500k) + binary_trees(D=14) + todo_json(2000x) with verified checksums
+
+import time
+import math
+import json
+import os
+import Widget, scaffold from up_ui
+
+class TodoItem {
+    id: int
+    title: str
+    done: bool
+    priority: int
+
+    func init(id: int, title: str, done: bool, priority: int) {
+        this.id = id
+        this.title = title
+        this.done = done
+        this.priority = priority
+    }
+}
+
+class BenchState {
+    items: list<TodoItem>
+    filter: str
+    step: int
+    checksum: int
+    lastComputeSummary: str
+
+    func init() {
+        this.items = list<TodoItem>()
+        for i in range(50) {
+            this.items.push(TodoItem(i + 1, "Task #" + str(i + 1), (i % 3) == 0, i % 3))
+        }
+        this.filter = "all"
+        this.step = 0
+        this.checksum = 0
+        this.lastComputeSummary = ""
+    }
+}
+
+func saveBench(s: BenchState) -> nil {
+    sb = StrBuf()
+    sb.append(str(s.step))
+    sb.append("|")
+    sb.append(str(s.checksum))
+    sb.append("|")
+    sb.append(s.filter)
+    sb.append("|")
+    for i in range(len(s.items)) {
+        if i > 0 { sb.append(";") }
+        itItem = s.items[i]
+        sb.append(str(itItem.id))
+        sb.append(",")
+        if itItem.done { sb.append("1") } else { sb.append("0") }
+        sb.append(",")
+        sb.append(str(itItem.priority))
+        sb.append(",")
+        sb.append(itItem.title)
+    }
+    os.setEnv("UP_BENCH_STATE", sb.str())
+}
+
+func loadBench() -> BenchState {
+    s = BenchState()
+    raw = os.env("UP_BENCH_STATE")
+    if raw == "" { return s }
+    p1 = raw.indexOf("|")
+    if p1 < 0 { return s }
+    r1 = raw.slice(p1 + 1, len(raw))
+    p2 = r1.indexOf("|")
+    if p2 < 0 { return s }
+    r2 = r1.slice(p2 + 1, len(r1))
+    p3 = r2.indexOf("|")
+    if p3 < 0 { return s }
+    s.step = raw.slice(0, p1).toInt()
+    s.checksum = r1.slice(0, p2).toInt()
+    s.filter = r2.slice(0, p3)
+    itemsRaw = r2.slice(p3 + 1, len(r2))
+    s.items = list<TodoItem>()
+    if itemsRaw != "" {
+        recs = itemsRaw.split(";")
+        for i in range(len(recs)) {
+            rec = recs[i]
+            c1 = rec.indexOf(",")
+            if c1 < 0 { continue }
+            t1 = rec.slice(c1 + 1, len(rec))
+            c2 = t1.indexOf(",")
+            if c2 < 0 { continue }
+            t2 = t1.slice(c2 + 1, len(t1))
+            c3 = t2.indexOf(",")
+            if c3 < 0 { continue }
+            tid = rec.slice(0, c1).toInt()
+            tdone = t1.slice(0, c2) == "1"
+            tprio = t2.slice(0, c3).toInt()
+            ttitle = t2.slice(c3 + 1, len(t2))
+            s.items.push(TodoItem(tid, ttitle, tdone, tprio))
+        }
+    }
+    return s
+}
+
+# --- Compute Kernel 1: N-Body (500,000 steps) ---
+
+func benchNbody(steps: int) -> float {
+    pi = 3.141592653589793
+    solarMass = 4.0 * pi * pi
+    daysPerYear = 365.24
+
+    x = [0.0, 4.84143144246472090, 8.34336671824457987, 12.8943695621391310, 15.3796971148509165]
+    y = [0.0, -1.16032004402742839, 4.12479856412430479, -15.1111514016986312, -25.9193146099879641]
+    z = [0.0, -0.103622044471123109, -0.403523417114321381, -0.223307578892655734, 0.179258772950371181]
+    vx = [0.0, 1.66007664274403694e-03 * daysPerYear, -2.76742510726862411e-03 * daysPerYear, 2.96460137564761618e-03 * daysPerYear, 2.68067772490389322e-03 * daysPerYear]
+    vy = [0.0, 7.69901118419740425e-03 * daysPerYear, 4.99852801234917238e-03 * daysPerYear, 2.37847173959480950e-03 * daysPerYear, 1.62824170038242295e-03 * daysPerYear]
+    vz = [0.0, -6.90460016972063023e-05 * daysPerYear, 2.30417297573763929e-05 * daysPerYear, -2.96589568540237556e-05 * daysPerYear, -9.51592254519715870e-05 * daysPerYear]
+    mass = [solarMass, 9.54791938424326609e-04 * solarMass, 2.85885980666130812e-04 * solarMass, 4.36624404335156298e-05 * solarMass, 5.15138902046611451e-05 * solarMass]
+
+    px = 0.0
+    py = 0.0
+    pz = 0.0
+    for i in range(5) {
+        px = px + vx[i] * mass[i]
+        py = py + vy[i] * mass[i]
+        pz = pz + vz[i] * mass[i]
+    }
+    vx[0] = -px / solarMass
+    vy[0] = -py / solarMass
+    vz[0] = -pz / solarMass
+
+    dt = 0.01
+    for _ in range(steps) {
+        for i in range(5) {
+            for j in range(i + 1, 5) {
+                dx = x[i] - x[j]
+                dy = y[i] - y[j]
+                dz = z[i] - z[j]
+                d2 = dx * dx + dy * dy + dz * dz
+                mag = dt / (d2 * sqrt(d2))
+                mi = mass[i] * mag
+                mj = mass[j] * mag
+                vx[i] = vx[i] - dx * mj
+                vy[i] = vy[i] - dy * mj
+                vz[i] = vz[i] - dz * mj
+                vx[j] = vx[j] + dx * mi
+                vy[j] = vy[j] + dy * mi
+                vz[j] = vz[j] + dz * mi
+            }
+        }
+        for i in range(5) {
+            x[i] = x[i] + dt * vx[i]
+            y[i] = y[i] + dt * vy[i]
+            z[i] = z[i] + dt * vz[i]
+        }
+    }
+
+    e = 0.0
+    for i in range(5) {
+        e = e + 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i])
+        for j in range(i + 1, 5) {
+            dx = x[i] - x[j]
+            dy = y[i] - y[j]
+            dz = z[i] - z[j]
+            e = e - (mass[i] * mass[j]) / sqrt(dx * dx + dy * dy + dz * dz)
+        }
+    }
+    return e
+}
+
+# --- Compute Kernel 2: Binary Trees (maxDepth = 14) ---
+
+class BNode {
+    left: BNode?
+    right: BNode?
+
+    func init(left: BNode?, right: BNode?) {
+        this.left = left
+        this.right = right
+    }
+}
+
+func makeBTree(depth: int) -> BNode {
+    if depth <= 0 {
+        return BNode(nil, nil)
+    }
+    return BNode(makeBTree(depth - 1), makeBTree(depth - 1))
+}
+
+func checkBTree(n: BNode?) -> int {
+    if n == nil { return 0 }
+    if n.left == nil { return 1 }
+    return 1 + checkBTree(n.left) + checkBTree(n.right)
+}
+
+func benchBinaryTrees(maxDepth: int) -> int {
+    stretchDepth = maxDepth + 1
+    totalCheck = checkBTree(makeBTree(stretchDepth))
+    longLived = makeBTree(maxDepth)
+    d = 4
+    while d <= maxDepth {
+        iters = 1 << (maxDepth - d + 4)
+        c = 0
+        for _ in range(iters) {
+            c += checkBTree(makeBTree(d))
+        }
+        totalCheck += c
+        d += 2
+    }
+    totalCheck += checkBTree(longLived)
+    return totalCheck
+}
+
+# --- Compute Kernel 3: TODO State + JSON Serialization (2,000 cycles) ---
+
+func benchTodoJson(cycles: int) -> int {
+    acc = 0
+    for c in range(cycles) {
+        sb = StrBuf()
+        sb.append("[")
+        doneCnt = 0
+        for i in range(50) {
+            if i > 0 { sb.append(",") }
+            isDone = ((i + c) % 3) == 0
+            if isDone { doneCnt += 1 }
+            sb.append("{\"id\":")
+            sb.append(str(i + 1))
+            sb.append(",\"title\":\"Task #")
+            sb.append(str(i + 1))
+            sb.append("\",\"done\":")
+            if isDone { sb.append("true") } else { sb.append("false") }
+            sb.append("}")
+        }
+        sb.append("]")
+        s = sb.str()
+        acc = (acc * 31 + len(s) + doneCnt) & 2147483647
+    }
+    return acc
+}
+
+# --- Shared UI Render & Event Bridge ---
+
+func buildBenchUi(st: BenchState) -> Widget {
+    total = len(st.items)
+    doneCnt = 0
+    for i in range(total) {
+        if st.items[i].done { doneCnt += 1 }
+    }
+    activeCnt = total - doneCnt
+    pct = 0
+    if total > 0 { pct = (doneCnt * 100) / total }
+
+    return scaffold("up Bench TODO", dark = false) {
+        it.column(gap = 12, padding = 16) {
+            it.card(padding = 14) {
+                it.text(`Total: ${total} | Active: ${activeCnt} | Done: ${doneCnt}`, size = 16, bold = true)
+                it.progress(pct, maxVal = 100)
+                if st.lastComputeSummary != "" {
+                    it.text(st.lastComputeSummary, size = 12, color = "secondary")
+                }
+            }
+            it.row(gap = 8) {
+                it.chip("All", selected = st.filter == "all", onClick = "filter:all")
+                it.chip("Active", selected = st.filter == "active", onClick = "filter:active")
+                it.chip("Done", selected = st.filter == "done", onClick = "filter:done")
+            }
+            it.scroll {
+                it.column(gap = 6) {
+                    for i in range(total) {
+                        item = st.items[i]
+                        show = if st.filter == "all" { true } else if st.filter == "active" { !item.done } else { item.done }
+                        if show {
+                            pLbl = match item.priority {
+                                0 => "Low"
+                                1 => "Med"
+                                _ => "High"
+                            }
+                            it.row(gap = 8, padding = 8) {
+                                it.checkbox("cb_" + str(item.id), label = item.title, checked = item.done, onToggle = "toggle:" + str(item.id))
+                                it.badge(pLbl)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+func runUiStep(st: BenchState) -> nil {
+    k = st.step
+    newId = 51 + k
+    st.items.push(TodoItem(newId, "Bench Task #" + str(newId), false, k % 3))
+    n = len(st.items)
+    tIdx = (k * 7) % n
+    st.items[tIdx].done = !st.items[tIdx].done
+    st.filter = match k % 3 {
+        0 => "all"
+        1 => "active"
+        _ => "done"
+    }
+    doneCnt = 0
+    visCnt = 0
+    for i in range(n) {
+        itItem = st.items[i]
+        if itItem.done { doneCnt += 1 }
+        show = if st.filter == "all" { true } else if st.filter == "active" { !itItem.done } else { itItem.done }
+        if show { visCnt += 1 }
+    }
+    activeCnt = n - doneCnt
+    st.checksum = (st.checksum * 31 + n * 7 + activeCnt * 13 + doneCnt * 17 + visCnt * 23) & 2147483647
+    st.step += 1
+}
+
+func upAndroidInit() -> str {
+    os.setEnv("UP_BENCH_STATE", "")
+    st = BenchState()
+    saveBench(st)
+    return buildBenchUi(st).toJson()
+}
+
+func upAndroidRender() -> str {
+    st = loadBench()
+    return buildBenchUi(st).toJson()
+}
+
+func upAndroidDispatch(action: str, payload: str) -> str {
+    st = loadBench()
+    if action == "bench_reset" {
+        fresh = BenchState()
+        saveBench(fresh)
+        return buildBenchUi(fresh).toJson()
+    }
+    if action == "bench_ui_step" {
+        runUiStep(st)
+        saveBench(st)
+        return buildBenchUi(st).toJson()
+    }
+    if action == "bench_ui_checksum" {
+        return str(st.checksum)
+    }
+    if action == "bench_compute" {
+        t0 = time.nowNs()
+        nb = benchNbody(500000)
+        t1 = time.nowNs()
+        bt = benchBinaryTrees(14)
+        t2 = time.nowNs()
+        tj = benchTodoJson(2000)
+        t3 = time.nowNs()
+        nbMs = float(t1 - t0) / 1000000.0
+        btMs = float(t2 - t1) / 1000000.0
+        tjMs = float(t3 - t2) / 1000000.0
+        totMs = float(t3 - t0) / 1000000.0
+        res = "BENCH_COMPUTE|nbody_ms=" + nbMs.toFloat(2) + "|trees_ms=" + btMs.toFloat(2) + "|json_ms=" + tjMs.toFloat(2) + "|total_ms=" + totMs.toFloat(2) + "|energy=" + nb.toFloat(9) + "|trees_chk=" + str(bt) + "|json_chk=" + str(tj)
+        st.lastComputeSummary = res
+        return res
+    }
+    if action.startsWith("filter:") {
+        st.filter = action.slice(7, len(action))
+    } else if action.startsWith("toggle:") {
+        tid = action.slice(7, len(action)).toInt()
+        for i in range(len(st.items)) {
+            if st.items[i].id == tid {
+                st.items[i].done = !st.items[i].done
+                break
+            }
+        }
+    }
+    saveBench(st)
+    return buildBenchUi(st).toJson()
+}
+
+func main() {
+    _ = upAndroidInit()
+    for _ in range(100) {
+        _ = upAndroidDispatch("bench_ui_step", "")
+    }
+    uiChk = upAndroidDispatch("bench_ui_checksum", "")
+    cRes = upAndroidDispatch("bench_compute", "")
+    print("UP_ANDROID_BENCH_PARITY|ui_chk=" + uiChk + "|" + cRes)
+}
