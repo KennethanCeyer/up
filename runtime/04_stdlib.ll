@@ -427,6 +427,66 @@ entry:
   ret double %v
 }
 
+define internal i64 @up_str_try_int(ptr %s, ptr %out_ok) {
+entry:
+  %null = icmp eq ptr %s, null
+  br i1 %null, label %fail, label %parse
+parse:
+  %ep = alloca ptr, align 8
+  store ptr null, ptr %ep, align 8
+  %v = call i64 @strtoll(ptr %s, ptr %ep, i32 10)
+  %end = load ptr, ptr %ep, align 8
+  %no_adv = icmp eq ptr %end, %s
+  br i1 %no_adv, label %fail, label %ws_loop
+ws_loop:
+  %p = phi ptr [ %end, %parse ], [ %pn, %ws_step ]
+  %c = load i8, ptr %p
+  %is0 = icmp eq i8 %c, 0
+  br i1 %is0, label %ok, label %chk_sp
+chk_sp:
+  %sp = call i1 @up_is_space(i8 %c)
+  br i1 %sp, label %ws_step, label %fail
+ws_step:
+  %pn = getelementptr i8, ptr %p, i64 1
+  br label %ws_loop
+ok:
+  store i1 true, ptr %out_ok
+  ret i64 %v
+fail:
+  store i1 false, ptr %out_ok
+  ret i64 0
+}
+
+define internal double @up_str_try_float(ptr %s, ptr %out_ok) {
+entry:
+  %null = icmp eq ptr %s, null
+  br i1 %null, label %fail, label %parse
+parse:
+  %ep = alloca ptr, align 8
+  store ptr null, ptr %ep, align 8
+  %v = call double @strtod(ptr %s, ptr %ep)
+  %end = load ptr, ptr %ep, align 8
+  %no_adv = icmp eq ptr %end, %s
+  br i1 %no_adv, label %fail, label %ws_loop
+ws_loop:
+  %p = phi ptr [ %end, %parse ], [ %pn, %ws_step ]
+  %c = load i8, ptr %p
+  %is0 = icmp eq i8 %c, 0
+  br i1 %is0, label %ok, label %chk_sp
+chk_sp:
+  %sp = call i1 @up_is_space(i8 %c)
+  br i1 %sp, label %ws_step, label %fail
+ws_step:
+  %pn = getelementptr i8, ptr %p, i64 1
+  br label %ws_loop
+ok:
+  store i1 true, ptr %out_ok
+  ret double %v
+fail:
+  store i1 false, ptr %out_ok
+  ret double 0.0
+}
+
 define internal ptr @up_str_trim_start(ptr %s) {
 entry:
   %sl = call i64 @strlen(ptr %s)

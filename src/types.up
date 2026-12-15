@@ -358,7 +358,7 @@ func upCanonBuiltin(s: str) -> str {
 
 func upIsIntType(t: str) -> bool {
     match t {
-        "int", "byte", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "uint" => return true
+        "int", "byte", "int4", "uint4", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "uint" => return true
         _ => return false
     }
 }
@@ -903,7 +903,14 @@ class TypeChecker {
         if (eBase == "str" && gBase == "StrSpan") || (eBase == "StrSpan" && gBase == "str") { return true }
         if eBase.startsWith("Span<") && gBase.startsWith("List<") { return true }
         if eBase.startsWith("List<") && (gBase.startsWith("Array[") || gBase.startsWith("Span<")) { return true }
-        if this.clsIds.has(eBase) && this.clsIds.has(gBase) && this.isSubclass(gBase, eBase) { return true }
+        # Class inheritance: implicit upcast (Derived -> Base) is valid; downcast & unrelated classes are rejected
+        if this.clsIds.has(eBase) || this.clsIds.has(gBase) {
+            return this.clsIds.has(eBase) && this.clsIds.has(gBase) && this.isSubclass(gBase, eBase)
+        }
+        # Json boundary: must be extracted explicitly via `as T`, `as? T`, or `.asInt()`/`.asFloat()`/`.asStr()`/`.asBool()`
+        if eBase == "Json" || gBase == "Json" {
+            return eBase == gBase
+        }
         # Structural record compatibility: exact field names & types
         if this.isRecordType(eBase) || this.isRecordType(gBase) {
             if !this.isRecordType(eBase) || !this.isRecordType(gBase) { return false }
@@ -929,23 +936,75 @@ class TypeChecker {
         if (eBase.startsWith("Set<") && !gBase.startsWith("Set<")) || (!eBase.startsWith("Set<") && gBase.startsWith("Set<")) {
             return false
         }
-        # Hard incompatible primitive mismatches
-        if upIsIntType(eBase) && (gBase == "str" || gBase == "bool" || upIsFloatType(gBase) || gBase.startsWith("List<") || gBase.startsWith("Map<") || gBase.startsWith("Set<") || this.clsIds.has(gBase)) {
-            return false
-        }
-        if eBase == "str" && (upIsIntType(gBase) || gBase == "bool" || upIsFloatType(gBase) || gBase.startsWith("List<") || gBase.startsWith("Map<") || gBase.startsWith("Set<") || this.clsIds.has(gBase)) {
-            return false
-        }
-        if eBase == "bool" && (upIsIntType(gBase) || gBase == "str" || upIsFloatType(gBase) || this.clsIds.has(gBase)) {
-            return false
-        }
-        if upIsFloatType(eBase) && (gBase == "str" || gBase == "bool" || this.clsIds.has(gBase)) {
-            return false
-        }
-        if this.clsIds.has(eBase) && (upIsIntType(gBase) || gBase == "str" || gBase == "bool" || upIsFloatType(gBase)) {
-            return false
-        }
+        # Strict cross-domain primitive boundaries (no silent int <-> float, str, bool, or container coercions)
+        if upIsIntType(eBase) && !upIsIntType(gBase) { return false }
+        if upIsFloatType(eBase) && !upIsFloatType(gBase) { return false }
+        if eBase == "str" && gBase != "str" && gBase != "StrSpan" { return false }
+        if eBase == "bool" && gBase != "bool" { return false }
         return true
+    }
+
+    func classifyCast(src: str, dst: str) -> str {
+        if src == "" || dst == "" || src == "unknown" || dst == "unknown" { return "dynamic" }
+        sBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(src)))
+        dBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(dst)))
+        if sBase == "any" || dBase == "any" { return "dynamic" }
+        if src == "nil" {
+            if dst.endsWith("?") || dst == "nil" { return "identity" }
+            return "unwrap"
+        }
+        if sBase == dBase {
+            if src.endsWith("?") && !dst.endsWith("?") { return "unwrap" }
+            if !src.endsWith("?") && dst.endsWith("?") { return "wrap" }
+            return "identity"
+        }
+        if sBase == "Json" {
+            if upIsIntType(dBase) || upIsFloatType(dBase) || dBase == "str" || dBase == "bool" || dBase == "Json" {
+                return "json"
+            }
+            return "invalid"
+        }
+        if upIsIntType(sBase) && upIsIntType(dBase) { return "numeric" }
+        if upIsFloatType(sBase) && upIsFloatType(dBase) { return "numeric" }
+        if (upIsIntType(sBase) && upIsFloatType(dBase)) || (upIsFloatType(sBase) && upIsIntType(dBase)) {
+            return "numeric"
+        }
+        if (upIsIntType(sBase) || upIsFloatType(sBase) || sBase == "bool") && dBase == "str" { return "convert" }
+        if sBase == "str" && (upIsIntType(dBase) || upIsFloatType(dBase) || dBase == "bool") { return "convert" }
+        if (upIsIntType(sBase) || upIsFloatType(sBase)) && dBase == "bool" { return "convert" }
+        if sBase == "bool" && (upIsIntType(dBase) || upIsFloatType(dBase)) { return "convert" }
+        if (sBase == "str" && dBase == "StrSpan") || (sBase == "StrSpan" && dBase == "str") { return "identity" }
+        if this.clsIds.has(sBase) && this.clsIds.has(dBase) {
+            if this.isSubclass(sBase, dBase) { return "upcast" }
+            if this.isSubclass(dBase, sBase) { return "downcast" }
+            return "invalid"
+        }
+        if (sBase.startsWith("List<") && (dBase.startsWith("Array[") || dBase.startsWith("Span<") || dBase.startsWith("List<"))) || (sBase.startsWith("Array[") && dBase.startsWith("List<")) || (sBase.startsWith("Span<") && dBase.startsWith("List<")) {
+            return "container"
+        }
+        if (sBase == "Ptr" && upIsIntType(dBase)) || (upIsIntType(sBase) && dBase == "Ptr") { return "convert" }
+        return "invalid"
+    }
+
+    func castHelpHint(expected: str, got: str) -> str {
+        eBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(expected)))
+        gBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(got)))
+        if (got.endsWith("?") || got == "nil") && !expected.endsWith("?") {
+            return "unwrap optional value with `?:`, `.expect(\"...\")`, `.unwrapOr(...)`, or `as " + eBase + "`"
+        }
+        if upIsIntType(eBase) && upIsFloatType(gBase) {
+            return "cast explicitly with `as " + eBase + "` or `int(...)` (truncates fractional part)"
+        }
+        if upIsFloatType(eBase) && upIsIntType(gBase) {
+            return "cast explicitly with `as " + eBase + "` or `float(...)`"
+        }
+        if this.clsIds.has(eBase) && this.clsIds.has(gBase) && this.isSubclass(eBase, gBase) {
+            return "downcast explicitly with `as " + eBase + "` (checked) or `as? " + eBase + "` (safe optional)"
+        }
+        if gBase == "Json" && (upIsIntType(eBase) || upIsFloatType(eBase) || eBase == "str" || eBase == "bool") {
+            return "extract from Json with `as " + eBase + "` (checked) or `as? " + eBase + "` (safe optional)"
+        }
+        return ""
     }
 
     func checkTypeName(tname: str, nd: Node) -> nil {
@@ -1357,9 +1416,9 @@ class TypeChecker {
         if this.typesCompat(expected, got) { return }
         errNode = declNode
         if valId >= 0 { errNode = this.p.nodes[valId] }
-        hp = "change the value to " + expected + " or update the annotation on `" + vname + "`"
-        if (got.endsWith("?") || got == "nil") && !expected.endsWith("?") {
-            hp = "unwrap optional value with `.expect(\"...\")` or `.unwrapOr(...)`, or annotate `" + vname + "` as `" + expected + "?`"
+        hp = this.castHelpHint(expected, got)
+        if hp == "" {
+            hp = "change the value to " + expected + " or update the annotation on `" + vname + "`"
         }
         this.addErrNote(
             "E_TYPE_MISMATCH",
@@ -1445,10 +1504,8 @@ class TypeChecker {
             this.expectedTypeHint = prevTyH
             if ft != "" && !this.typesCompat(ft, vt) {
                 valNd = this.p.nodes[n.b]
-                hp = "assign a value of type " + ft
-                if (vt.endsWith("?") || vt == "nil") && !ft.endsWith("?") {
-                    hp = "unwrap with `.expect(\"...\")` or `.unwrapOr(...)`, or declare field `" + n.s1 + "` as `" + ft + "?`"
-                }
+                hp = this.castHelpHint(ft, vt)
+                if hp == "" { hp = "assign a value of type " + ft }
                 this.addErrNode("E_TYPE_MISMATCH", "cannot assign value of type " + vt + " to field '" + n.s1 + "' of type " + ft, hp, valNd)
             }
             return
@@ -1469,17 +1526,37 @@ class TypeChecker {
             }
             if expElem != "" && !this.typesCompat(expElem, vt) {
                 valNd = this.p.nodes[n.c]
-                hp = "store a value of type " + expElem
-                if (vt.endsWith("?") || vt == "nil") && !expElem.endsWith("?") {
-                    hp = "unwrap optional value with `.expect(\"...\")` or `.unwrapOr(...)` before storing into `" + ctBase + "`"
-                }
+                hp = this.castHelpHint(expElem, vt)
+                if hp == "" { hp = "store a value of type " + expElem }
                 this.addErrNode("E_TYPE_MISMATCH", "cannot assign value of type " + vt + " to element of type " + expElem, hp, valNd)
             }
             return
         }
         if n.kind == NodeKind.IfStmt {
             this.inferExpr(n.a)
+            narrowVar = ""
+            prevVarTy = ""
+            if n.a >= 0 {
+                cn = this.p.nodes[n.a]
+                if cn.kind == NodeKind.IsExpr && cn.a >= 0 {
+                    vn = this.p.nodes[cn.a]
+                    if vn.kind == NodeKind.Ident && this.isVarActive(vn.s1) {
+                        curT = this.vars[vn.s1]
+                        curB = this.stripOpt(this.stripFrozen(curT))
+                        tgtB = this.stripOpt(this.stripFrozen(cn.s1))
+                        canNarrow = (this.clsIds.has(curB) && this.clsIds.has(tgtB) && this.isSubclass(tgtB, curB)) || (curT.endsWith("?") && curB == tgtB)
+                        if canNarrow {
+                            narrowVar = vn.s1
+                            prevVarTy = curT
+                            this.vars[narrowVar] = cn.s1
+                        }
+                    }
+                }
+            }
             this.checkStmt(n.b)
+            if narrowVar != "" {
+                this.vars[narrowVar] = prevVarTy
+            }
             if n.c >= 0 { this.checkStmt(n.c) }
             return
         }
@@ -1548,10 +1625,12 @@ class TypeChecker {
                 this.expectedTypeHint = prevTyHint
                 if this.curFnRet != "" && this.curFnRet != "nil" && !this.typesCompat(this.curFnRet, rt) {
                     valNd = this.p.nodes[n.a]
+                    hpRet = this.castHelpHint(this.curFnRet, rt)
+                    if hpRet == "" { hpRet = "return a value of type " + this.curFnRet + " or update the function return type" }
                     this.addErrNote(
                         "E_RETURN_TYPE",
                         "cannot return " + rt + " from function '" + this.curFnName + "' expecting " + this.curFnRet,
-                        "return a value of type " + this.curFnRet + " or update the function return type",
+                        hpRet,
                         valNd,
                         this.curFnFile,
                         this.curFnLine,
@@ -1654,7 +1733,9 @@ class TypeChecker {
             if !this.typesCompat(pt, at) {
                 an = this.p.nodes[argIds[i]]
                 pn = pnames[i + skipFirst]
-                this.addErrNode("E_INVALID_ARG_TYPE", "argument " + str(i + 1) + " (" + pn + ") of '" + fnName + "' expects " + pt + ", got " + at, "pass a value of type " + pt + " for parameter `" + pn + "`", an)
+                hpArg = this.castHelpHint(pt, at)
+                if hpArg == "" { hpArg = "pass a value of type " + pt + " for parameter `" + pn + "`" }
+                this.addErrNode("E_INVALID_ARG_TYPE", "argument " + str(i + 1) + " (" + pn + ") of '" + fnName + "' expects " + pt + ", got " + at, hpArg, an)
             }
         }
     }
@@ -1710,17 +1791,27 @@ class TypeChecker {
         if n.kind == NodeKind.Binary {
             lt = this.inferExpr(n.a)
             rt = this.inferExpr(n.b)
+            lBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(lt)))
+            rBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(rt)))
+            if (upIsIntType(lBase) && upIsFloatType(rBase)) || (upIsFloatType(lBase) && upIsIntType(rBase)) {
+                this.addErrNode("E_TYPE_MISMATCH", "cannot mix " + lt + " and " + rt + " without explicit cast", "cast explicitly with `as float` or `as int`", n)
+            }
             if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne || n.i1 == TokKind.Le || n.i1 == TokKind.Ge || n.i1 == TokKind.And || n.i1 == TokKind.Or || n.i1 == TokKind.Lt || n.i1 == TokKind.Gt {
                 return "bool"
             }
-            if lt == "str" && n.i1 == TokKind.Plus { return "str" }
+            if n.i1 == TokKind.Plus && (lBase == "str" || rBase == "str") {
+                if (lBase != "str" && lBase != "StrSpan" && lBase != "unknown") || (rBase != "str" && rBase != "StrSpan" && rBase != "unknown") {
+                    this.addErrNode("E_TYPE_MISMATCH", "cannot concatenate " + lt + " and " + rt + " with '+'", "convert explicitly with `as str` or `str(...)`", n)
+                }
+                return "str"
+            }
             if n.i1 == TokKind.Star {
                 if lt.startsWith("List<") || lt.startsWith("Array[") { return "List<" + this.arrayElemType(lt) + ">" }
                 if rt.startsWith("List<") || rt.startsWith("Array[") { return "List<" + this.arrayElemType(rt) + ">" }
                 if lt == "str" || rt == "str" { return "str" }
             }
-            if upIsFloatType(lt) || upIsFloatType(rt) { return "float" }
-            if upIsIntType(lt) && upIsIntType(rt) { return "int" }
+            if upIsFloatType(lBase) || upIsFloatType(rBase) { return "float" }
+            if upIsIntType(lBase) && upIsIntType(rBase) { return "int" }
             return lt
         }
         if n.kind == NodeKind.Call {
@@ -2291,6 +2382,7 @@ class TypeChecker {
             ct = this.stripFrozen(this.inferExpr(n.a))
             this.inferExpr(n.b)
             if ct == "str" || ct == "StrSpan" { return "str" }
+            if ct == "Json" { return "Json" }
             if ct.startsWith("Span<") { return ct.slice(5, len(ct) - 1) }
             if ct.startsWith("Map<") {
                 return this.mapValType(ct)
@@ -2416,6 +2508,9 @@ class TypeChecker {
             rt = this.inferExpr(n.b)
             if lt == "nil" { return rt }
             baseL = this.stripOpt(lt)
+            if (upIsIntType(baseL) && upIsFloatType(this.stripOpt(rt))) || (upIsFloatType(baseL) && upIsIntType(this.stripOpt(rt))) {
+                this.addErrNode("E_TYPE_MISMATCH", "cannot mix " + lt + " and " + rt + " in '?:'", "cast explicitly with `as float` or `as int`", n)
+            }
             if rt == "nil" || rt.endsWith("?") { return this.makeOpt(baseL) }
             return baseL
         }
@@ -2425,8 +2520,10 @@ class TypeChecker {
             ft = this.inferExpr(n.c)
             if tt == "nil" && ft != "nil" { return this.makeOpt(ft) }
             if ft == "nil" && tt != "nil" { return this.makeOpt(tt) }
+            if (upIsIntType(this.stripOpt(tt)) && upIsFloatType(this.stripOpt(ft))) || (upIsFloatType(this.stripOpt(tt)) && upIsIntType(this.stripOpt(ft))) {
+                this.addErrNode("E_TYPE_MISMATCH", "ternary branches cannot mix " + tt + " and " + ft, "cast explicitly with `as float` or `as int`", n)
+            }
             if tt.endsWith("?") || ft.endsWith("?") { return this.makeOpt(this.stripOpt(tt)) }
-            if (upIsIntType(tt) && upIsFloatType(ft)) || (upIsFloatType(tt) && upIsIntType(ft)) { return "float" }
             return tt
         }
         if n.kind == NodeKind.Lambda {
@@ -2491,9 +2588,28 @@ class TypeChecker {
             this.checkTypeName(n.s1, n)
             prevTH = this.expectedTypeHint
             this.expectedTypeHint = n.s1
-            this.inferExpr(n.a)
+            srcT = this.inferExpr(n.a)
             this.expectedTypeHint = prevTH
+            ck = this.classifyCast(srcT, n.s1)
+            if ck == "invalid" {
+                opS = "as"
+                if n.i1 == 1 { opS = "as?" }
+                this.addErrNode("E_INVALID_CAST", "cannot cast value of type " + srcT + " to " + n.s1 + " using '" + opS + "'", "casts are allowed across numeric/scalar conversions, class inheritance hierarchies, optionals, and Json values", n)
+            }
+            if n.i1 == 1 {
+                return this.makeOpt(n.s1)
+            }
             return n.s1
+        }
+        if n.kind == NodeKind.IsExpr {
+            this.checkTypeName(n.s1, n)
+            srcT = this.inferExpr(n.a)
+            sBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(srcT)))
+            dBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(n.s1)))
+            if this.clsIds.has(sBase) && this.clsIds.has(dBase) && !this.isSubclass(sBase, dBase) && !this.isSubclass(dBase, sBase) {
+                this.addErrNode("E_INVALID_CAST", "value of type " + srcT + " can never be an instance of unrelated class " + n.s1, "`is` checks require an inheritance relationship between classes", n)
+            }
+            return "bool"
         }
         if n.kind == NodeKind.ListLit {
             expElem = ""

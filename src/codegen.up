@@ -122,6 +122,7 @@ class Codegen {
     lastType: str
     lastOptHasVal: str
     varPtrs: Map<str, str>
+    varOptHasPtrs: Map<str, str>
     varTypes: Map<str, str>
     varScopes: Map<str, str>
     varDepth: Map<str, int>
@@ -189,6 +190,7 @@ class Codegen {
         this.lastType = "int"
         this.lastOptHasVal = ""
         this.varPtrs = Map<str, str>()
+        this.varOptHasPtrs = Map<str, str>()
         this.varTypes = Map<str, str>()
         this.varScopes = Map<str, str>()
         this.varDepth = Map<str, int>()
@@ -1786,6 +1788,7 @@ entry:
         this.body = StrBuf()
         this.allocaBuf = StrBuf()
         this.varPtrs = Map<str, str>()
+        this.varOptHasPtrs = Map<str, str>()
         this.varTypes = Map<str, str>()
         this.varScopes = Map<str, str>()
         this.varDepth = Map<str, int>()
@@ -1897,6 +1900,7 @@ entry:
         this.body = StrBuf()
         this.allocaBuf = StrBuf()
         this.varPtrs = Map<str, str>()
+        this.varOptHasPtrs = Map<str, str>()
         this.varTypes = Map<str, str>()
         this.varScopes = Map<str, str>()
         this.varDepth = Map<str, int>()
@@ -3158,6 +3162,7 @@ entry:
                 this.expectedListElemTy = this.listElemTy(this.varTypes[n.s1])
             }
             rv = this.emitExpr(n.a)
+            rvOptHas = this.lastOptHasVal
             this.expectedListElemTy = prevHint
             rt = this.lastType
             vname = n.s1
@@ -3219,6 +3224,21 @@ entry:
                     }
                     rv = this.coerceToLlvm(rv, rt, lt)
                     this.emit("store " + lt + " " + rv + ", ptr " + ap)
+                    if vt.endsWith("?") && this.isPrimTy(this.stripOpt(vt)) {
+                        hp = this.nextTmp()
+                        this.emitAlloca(hp + " = alloca i1")
+                        this.varOptHasPtrs[vname] = hp
+                        if rt == "nil" {
+                            this.emit("store i1 false, ptr " + hp)
+                        } else if rvOptHas != "" {
+                            this.emit("store i1 " + rvOptHas + ", ptr " + hp)
+                        } else if !rt.endsWith("?") {
+                            this.emit("store i1 true, ptr " + hp)
+                        } else {
+                            nnOpt = this.emitIsNonNil(rv, lt)
+                            this.emit("store i1 " + nnOpt + ", ptr " + hp)
+                        }
+                    }
                 } else {
                     ap2 = this.varPtrs[vname]
                     vt2 = this.varTypes[vname]
@@ -3254,6 +3274,19 @@ entry:
                         }
                     }
                     this.emit("store " + this.llvmTy(vt2) + " " + rv + ", ptr " + ap2)
+                    if this.varOptHasPtrs.has(vname) {
+                        hp2 = this.varOptHasPtrs[vname]
+                        if rt == "nil" {
+                            this.emit("store i1 false, ptr " + hp2)
+                        } else if rvOptHas != "" {
+                            this.emit("store i1 " + rvOptHas + ", ptr " + hp2)
+                        } else if !rt.endsWith("?") {
+                            this.emit("store i1 true, ptr " + hp2)
+                        } else {
+                            nnOpt2 = this.emitIsNonNil(rv, this.llvmTy(vt2))
+                            this.emit("store i1 " + nnOpt2 + ", ptr " + hp2)
+                        }
+                    }
                 }
             } else {
                 ap3 = this.varPtrs[vname]
@@ -3362,7 +3395,20 @@ entry:
             kt = this.lastType
             val = this.emitExpr(n.c)
             vt = this.lastType
-            if ct.startsWith("Map<") {
+            if ct == "Json" {
+                vb = this.stripOpt(this.tc.stripFrozen(vt))
+                if vb == "str" {
+                    this.emit("call i64 @up_json_set_str(i64 " + cont + ", ptr " + idx + ", ptr " + val + ")")
+                } else if upIsIntType(vb) {
+                    this.emit("call i64 @up_json_set_int(i64 " + cont + ", ptr " + idx + ", i64 " + val + ")")
+                } else if upIsFloatType(vb) {
+                    this.emit("call i64 @up_json_set_float(i64 " + cont + ", ptr " + idx + ", double " + val + ")")
+                } else if vb == "bool" {
+                    this.emit("call i64 @up_json_set_bool(i64 " + cont + ", ptr " + idx + ", i1 " + val + ")")
+                } else {
+                    this.emit("call i64 @up_json_set(i64 " + cont + ", ptr " + idx + ", i64 " + val + ")")
+                }
+            } else if ct.startsWith("Map<") {
                 k64 = this.toI64(idx, kt)
                 v64 = this.toI64(val, vt)
                 mkt = this.tc.mapKeyType(ct)
@@ -3494,7 +3540,29 @@ entry:
             }
             this.body.append(lThen + ":\n")
             this.terminated = false
+            narrowVar = ""
+            prevNarrowTy = ""
+            if n.a >= 0 {
+                cnIf = this.p.nodes[n.a]
+                if cnIf.kind == NodeKind.IsExpr && cnIf.a >= 0 {
+                    vnIf = this.p.nodes[cnIf.a]
+                    if vnIf.kind == NodeKind.Ident && this.isVarActive(vnIf.s1) {
+                        curTIf = this.varTypes[vnIf.s1]
+                        curBIf = this.stripOpt(this.tc.stripFrozen(curTIf))
+                        tgtBIf = this.stripOpt(this.tc.stripFrozen(cnIf.s1))
+                        canNIf = (this.tc.clsIds.has(curBIf) && this.tc.clsIds.has(tgtBIf) && this.tc.isSubclass(tgtBIf, curBIf)) || (curTIf.endsWith("?") && curBIf == tgtBIf)
+                        if canNIf {
+                            narrowVar = vnIf.s1
+                            prevNarrowTy = curTIf
+                            this.varTypes[narrowVar] = cnIf.s1
+                        }
+                    }
+                }
+            }
             this.emitScopedBlock(n.b)
+            if narrowVar != "" {
+                this.varTypes[narrowVar] = prevNarrowTy
+            }
             thenTerm = this.terminated
             if !thenTerm { this.emit("br label %" + lEnd) }
             elseTerm = false
@@ -4228,6 +4296,11 @@ entry:
                 vt = this.varTypes[n.s1]
                 r = this.nextTmp()
                 this.emit(r + " = load " + this.llvmTy(vt) + ", ptr " + this.varPtrs[n.s1])
+                if this.varOptHasPtrs.has(n.s1) {
+                    hv = this.nextTmp()
+                    this.emit(hv + " = load i1, ptr " + this.varOptHasPtrs[n.s1])
+                    this.lastOptHasVal = hv
+                }
                 this.lastType = vt
                 return r
             }
@@ -4357,9 +4430,29 @@ entry:
             }
             lv = this.emitExpr(n.a)
             lt = this.lastType
+            lOptHas = this.lastOptHasVal
             rv = this.emitExpr(n.b)
             rt = this.lastType
+            rOptHas = this.lastOptHasVal
             r = this.nextTmp()
+            if (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) && rt == "nil" && lOptHas != "" {
+                if n.i1 == TokKind.Eq {
+                    this.emit(r + " = xor i1 " + lOptHas + ", true")
+                    this.lastType = "bool"
+                    return r
+                }
+                this.lastType = "bool"
+                return lOptHas
+            }
+            if (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) && lt == "nil" && rOptHas != "" {
+                if n.i1 == TokKind.Eq {
+                    this.emit(r + " = xor i1 " + rOptHas + ", true")
+                    this.lastType = "bool"
+                    return r
+                }
+                this.lastType = "bool"
+                return rOptHas
+            }
             if lt == "str" && n.i1 == TokKind.Plus {
                 this.emit(r + " = call ptr @up_str_concat(ptr " + lv + ", ptr " + rv + ")")
                 this.lastType = "str"
@@ -4786,6 +4879,16 @@ entry:
                 this.lastType = et
                 return this.fromI64(raw, et)
             }
+            if ct == "Json" {
+                r = this.nextTmp()
+                if upIsIntType(this.stripOpt(kt)) {
+                    this.emit(r + " = call i64 @up_json_at(i64 " + cont + ", i64 " + idx + ")")
+                } else {
+                    this.emit(r + " = call i64 @up_json_get(i64 " + cont + ", ptr " + idx + ")")
+                }
+                this.lastType = "Json"
+                return r
+            }
             if ct.startsWith("Map<") {
                 k64 = this.toI64(idx, kt)
                 raw = this.nextTmp()
@@ -4971,27 +5074,491 @@ entry:
             this.lastType = tupTy
             return r
         }
-        # Cast / record assertion: `expr as record` or `expr as Type`
+        # Cast / safe cast / record assertion: `expr as T`, `expr as? T`, `expr as record`
         if n.kind == NodeKind.CastExpr {
             v = this.emitExpr(n.a)
             st = this.lastType
+            vOptHas = this.lastOptHasVal
             if n.s1 == "record" || this.tc.isRecordType(n.s1) {
                 return v
             }
-            dst = this.stripOpt(this.tc.stripFrozen(n.s1))
-            if upIsFloatType(dst) && upIsIntType(this.stripOpt(st)) {
-                r = this.coerceFloat(v, st)
-                this.lastType = n.s1
+            isSafe = (n.i1 == 1)
+            srcBase = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(st)))
+            dstBase = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(n.s1)))
+            resTy = n.s1
+            if isSafe { resTy = this.tc.makeOpt(dstBase) }
+
+            # 1. Json -> native scalar (`as int/float/str/bool` and `as? int/float/str/bool`)
+            if srcBase == "Json" && dstBase != "Json" {
+                kid = this.nextTmp()
+                this.emit(kid + " = call i8 @up_json_kind_id(i64 " + v + ")")
+                if upIsIntType(dstBase) {
+                    ok = this.nextTmp()
+                    this.emit(ok + " = icmp eq i8 " + kid + ", 3")
+                    if isSafe {
+                        resP = this.nextTmp()
+                        this.emitAlloca(resP + " = alloca i64")
+                        this.emit("store i64 0, ptr " + resP)
+                        lOk = this.nextLbl("jci_ok")
+                        lEnd = this.nextLbl("jci_end")
+                        this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                        this.body.append(lOk + ":\n")
+                        jv = this.nextTmp()
+                        this.emit(jv + " = call i64 @up_json_as_int(i64 " + v + ")")
+                        this.emit("store i64 " + jv + ", ptr " + resP)
+                        this.emit("br label %" + lEnd)
+                        this.body.append(lEnd + ":\n")
+                        out = this.nextTmp()
+                        this.emit(out + " = load i64, ptr " + resP)
+                        this.lastOptHasVal = ok
+                        this.lastType = resTy
+                        return out
+                    }
+                    lOk = this.nextLbl("jci_ok")
+                    lFail = this.nextLbl("jci_fail")
+                    this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+                    this.body.append(lFail + ":\n")
+                    ms = this.internStr("bad cast: expected Json integer for 'as " + dstBase + "'")
+                    this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit("unreachable")
+                    this.body.append(lOk + ":\n")
+                    out = this.nextTmp()
+                    this.emit(out + " = call i64 @up_json_as_int(i64 " + v + ")")
+                    this.lastType = resTy
+                    return out
+                }
+                if upIsFloatType(dstBase) {
+                    isF = this.nextTmp()
+                    isI = this.nextTmp()
+                    ok = this.nextTmp()
+                    this.emit(isF + " = icmp eq i8 " + kid + ", 4")
+                    this.emit(isI + " = icmp eq i8 " + kid + ", 3")
+                    this.emit(ok + " = or i1 " + isF + ", " + isI)
+                    if isSafe {
+                        resP = this.nextTmp()
+                        this.emitAlloca(resP + " = alloca double")
+                        this.emit("store double 0.0, ptr " + resP)
+                        lOk = this.nextLbl("jcf_ok")
+                        lEnd = this.nextLbl("jcf_end")
+                        this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                        this.body.append(lOk + ":\n")
+                        jv = this.nextTmp()
+                        this.emit(jv + " = call double @up_json_as_float(i64 " + v + ")")
+                        this.emit("store double " + jv + ", ptr " + resP)
+                        this.emit("br label %" + lEnd)
+                        this.body.append(lEnd + ":\n")
+                        out = this.nextTmp()
+                        this.emit(out + " = load double, ptr " + resP)
+                        this.lastOptHasVal = ok
+                        this.lastType = resTy
+                        return out
+                    }
+                    lOk = this.nextLbl("jcf_ok")
+                    lFail = this.nextLbl("jcf_fail")
+                    this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+                    this.body.append(lFail + ":\n")
+                    ms = this.internStr("bad cast: expected Json number for 'as " + dstBase + "'")
+                    this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit("unreachable")
+                    this.body.append(lOk + ":\n")
+                    out = this.nextTmp()
+                    this.emit(out + " = call double @up_json_as_float(i64 " + v + ")")
+                    this.lastType = resTy
+                    return out
+                }
+                if dstBase == "str" {
+                    ok = this.nextTmp()
+                    this.emit(ok + " = icmp eq i8 " + kid + ", 5")
+                    if isSafe {
+                        resP = this.nextTmp()
+                        this.emitAlloca(resP + " = alloca ptr")
+                        this.emit("store ptr null, ptr " + resP)
+                        lOk = this.nextLbl("jcs_ok")
+                        lEnd = this.nextLbl("jcs_end")
+                        this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                        this.body.append(lOk + ":\n")
+                        jv = this.nextTmp()
+                        this.emit(jv + " = call ptr @up_json_as_str(i64 " + v + ")")
+                        this.emit("store ptr " + jv + ", ptr " + resP)
+                        this.emit("br label %" + lEnd)
+                        this.body.append(lEnd + ":\n")
+                        out = this.nextTmp()
+                        this.emit(out + " = load ptr, ptr " + resP)
+                        this.lastType = resTy
+                        return out
+                    }
+                    lOk = this.nextLbl("jcs_ok")
+                    lFail = this.nextLbl("jcs_fail")
+                    this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+                    this.body.append(lFail + ":\n")
+                    ms = this.internStr("bad cast: expected Json string for 'as str'")
+                    this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit("unreachable")
+                    this.body.append(lOk + ":\n")
+                    out = this.nextTmp()
+                    this.emit(out + " = call ptr @up_json_as_str(i64 " + v + ")")
+                    this.lastType = resTy
+                    return out
+                }
+                if dstBase == "bool" {
+                    ok = this.nextTmp()
+                    this.emit(ok + " = icmp eq i8 " + kid + ", 2")
+                    if isSafe {
+                        resP = this.nextTmp()
+                        this.emitAlloca(resP + " = alloca i1")
+                        this.emit("store i1 false, ptr " + resP)
+                        lOk = this.nextLbl("jcb_ok")
+                        lEnd = this.nextLbl("jcb_end")
+                        this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                        this.body.append(lOk + ":\n")
+                        jv = this.nextTmp()
+                        this.emit(jv + " = call i1 @up_json_as_bool(i64 " + v + ")")
+                        this.emit("store i1 " + jv + ", ptr " + resP)
+                        this.emit("br label %" + lEnd)
+                        this.body.append(lEnd + ":\n")
+                        out = this.nextTmp()
+                        this.emit(out + " = load i1, ptr " + resP)
+                        this.lastOptHasVal = ok
+                        this.lastType = resTy
+                        return out
+                    }
+                    lOk = this.nextLbl("jcb_ok")
+                    lFail = this.nextLbl("jcb_fail")
+                    this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+                    this.body.append(lFail + ":\n")
+                    ms = this.internStr("bad cast: expected Json bool for 'as bool'")
+                    this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit("unreachable")
+                    this.body.append(lOk + ":\n")
+                    out = this.nextTmp()
+                    this.emit(out + " = call i1 @up_json_as_bool(i64 " + v + ")")
+                    this.lastType = resTy
+                    return out
+                }
+            }
+
+            # 2. Class inheritance upcast / downcast (`Animal as Dog`, `Animal as? Dog`, `Dog as Animal`)
+            if this.tc.clsIds.has(srcBase) && this.tc.clsIds.has(dstBase) {
+                dstTid = this.tc.clsIds[dstBase]
+                if this.tc.isSubclass(srcBase, dstBase) {
+                    # Upcast is statically guaranteed (if non-nil)
+                    this.lastType = resTy
+                    return v
+                }
+                if isSafe {
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_safe_cast_handle(i64 " + v + ", i32 " + str(dstTid) + ")")
+                    this.lastType = resTy
+                    return r
+                }
+                ms = this.internStr("bad cast: cannot cast " + srcBase + " to " + dstBase)
+                r = this.nextTmp()
+                this.emit(r + " = call i64 @up_check_cast_handle(i64 " + v + ", i32 " + str(dstTid) + ", ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                this.lastType = resTy
                 return r
             }
-            if upIsIntType(dst) && upIsFloatType(this.stripOpt(st)) {
+
+            # 3. Numeric conversions (`int <-> float`, integer family widths, `bool <-> int/float`)
+            if upIsFloatType(dstBase) && upIsIntType(srcBase) {
+                r = this.coerceFloat(v, st)
+                if isSafe { this.lastOptHasVal = "true" }
+                this.lastType = resTy
+                return r
+            }
+            if upIsIntType(dstBase) && upIsFloatType(srcBase) {
+                if isSafe {
+                    isFin = this.nextTmp()
+                    this.emit(isFin + " = call i1 @up_math_isfinite(double " + v + ")")
+                    resP = this.nextTmp()
+                    this.emitAlloca(resP + " = alloca i64")
+                    this.emit("store i64 0, ptr " + resP)
+                    lOk = this.nextLbl("f2i_ok")
+                    lEnd = this.nextLbl("f2i_end")
+                    this.emit("br i1 " + isFin + ", label %" + lOk + ", label %" + lEnd)
+                    this.body.append(lOk + ":\n")
+                    ti = this.nextTmp()
+                    this.emit(ti + " = fptosi double " + v + " to i64")
+                    this.emit("store i64 " + ti + ", ptr " + resP)
+                    this.emit("br label %" + lEnd)
+                    this.body.append(lEnd + ":\n")
+                    out = this.nextTmp()
+                    this.emit(out + " = load i64, ptr " + resP)
+                    this.lastOptHasVal = isFin
+                    this.lastType = resTy
+                    return out
+                }
                 r = this.nextTmp()
                 this.emit(r + " = fptosi double " + v + " to i64")
-                this.lastType = n.s1
+                this.lastType = resTy
                 return r
             }
-            this.lastType = n.s1
+            if upIsIntType(dstBase) && upIsIntType(srcBase) {
+                r = v
+                if dstBase == "int8" {
+                    t8 = this.nextTmp()
+                    this.emit(t8 + " = trunc i64 " + v + " to i8")
+                    r = this.nextTmp()
+                    this.emit(r + " = sext i8 " + t8 + " to i64")
+                } else if dstBase == "uint8" || dstBase == "byte" {
+                    r = this.nextTmp()
+                    this.emit(r + " = and i64 " + v + ", 255")
+                } else if dstBase == "int16" {
+                    t16 = this.nextTmp()
+                    this.emit(t16 + " = trunc i64 " + v + " to i16")
+                    r = this.nextTmp()
+                    this.emit(r + " = sext i16 " + t16 + " to i64")
+                } else if dstBase == "uint16" {
+                    r = this.nextTmp()
+                    this.emit(r + " = and i64 " + v + ", 65535")
+                } else if dstBase == "int32" {
+                    t32 = this.nextTmp()
+                    this.emit(t32 + " = trunc i64 " + v + " to i32")
+                    r = this.nextTmp()
+                    this.emit(r + " = sext i32 " + t32 + " to i64")
+                } else if dstBase == "uint32" {
+                    r = this.nextTmp()
+                    this.emit(r + " = and i64 " + v + ", 4294967295")
+                } else if dstBase == "uint4" {
+                    r = this.nextTmp()
+                    this.emit(r + " = and i64 " + v + ", 15")
+                } else if dstBase == "int4" {
+                    t4 = this.nextTmp()
+                    this.emit(t4 + " = trunc i64 " + v + " to i4")
+                    r = this.nextTmp()
+                    this.emit(r + " = sext i4 " + t4 + " to i64")
+                }
+                if isSafe {
+                    if st.endsWith("?") && vOptHas != "" { this.lastOptHasVal = vOptHas } else { this.lastOptHasVal = "true" }
+                }
+                this.lastType = resTy
+                return r
+            }
+            if upIsFloatType(dstBase) && upIsFloatType(srcBase) {
+                r = v
+                if dstBase == "float32" {
+                    tf = this.nextTmp()
+                    this.emit(tf + " = fptrunc double " + v + " to float")
+                    r = this.nextTmp()
+                    this.emit(r + " = fpext float " + tf + " to double")
+                }
+                if isSafe {
+                    if st.endsWith("?") && vOptHas != "" { this.lastOptHasVal = vOptHas } else { this.lastOptHasVal = "true" }
+                }
+                this.lastType = resTy
+                return r
+            }
+
+            # 4. Scalar conversions (`str <-> int/float/bool`, `bool <-> int/float`)
+            if dstBase == "str" && srcBase != "str" {
+                r = this.nextTmp()
+                if upIsIntType(srcBase) {
+                    this.emit(r + " = call ptr @up_int_to_str(i64 " + v + ")")
+                } else if upIsFloatType(srcBase) {
+                    this.emit(r + " = call ptr @up_float_to_str(double " + v + ")")
+                } else if srcBase == "bool" {
+                    this.emit(r + " = call ptr @up_bool_to_str(i1 " + v + ")")
+                } else if srcBase == "StrSpan" {
+                    this.emit(r + " = call ptr @up_span_to_str(%UpSpan " + v + ")")
+                } else {
+                    r = v
+                }
+                this.lastType = resTy
+                return r
+            }
+            if srcBase == "str" && upIsIntType(dstBase) {
+                okP = this.nextTmp()
+                this.emitAlloca(okP + " = alloca i1")
+                iv = this.nextTmp()
+                this.emit(iv + " = call i64 @up_str_try_int(ptr " + v + ", ptr " + okP + ")")
+                ok = this.nextTmp()
+                this.emit(ok + " = load i1, ptr " + okP)
+                if isSafe {
+                    this.lastOptHasVal = ok
+                    this.lastType = resTy
+                    return iv
+                }
+                lOk = this.nextLbl("s2i_ok")
+                lFail = this.nextLbl("s2i_fail")
+                this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+                this.body.append(lFail + ":\n")
+                ms = this.internStr("bad cast: cannot parse str as " + dstBase)
+                this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("unreachable")
+                this.body.append(lOk + ":\n")
+                this.lastType = resTy
+                return iv
+            }
+            if srcBase == "str" && upIsFloatType(dstBase) {
+                okP = this.nextTmp()
+                this.emitAlloca(okP + " = alloca i1")
+                fv = this.nextTmp()
+                this.emit(fv + " = call double @up_str_try_float(ptr " + v + ", ptr " + okP + ")")
+                ok = this.nextTmp()
+                this.emit(ok + " = load i1, ptr " + okP)
+                if isSafe {
+                    this.lastOptHasVal = ok
+                    this.lastType = resTy
+                    return fv
+                }
+                lOk = this.nextLbl("s2f_ok")
+                lFail = this.nextLbl("s2f_fail")
+                this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+                this.body.append(lFail + ":\n")
+                ms = this.internStr("bad cast: cannot parse str as " + dstBase)
+                this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("unreachable")
+                this.body.append(lOk + ":\n")
+                this.lastType = resTy
+                return fv
+            }
+            if dstBase == "bool" && srcBase != "bool" {
+                r = this.nextTmp()
+                if upIsIntType(srcBase) {
+                    this.emit(r + " = icmp ne i64 " + v + ", 0")
+                } else if upIsFloatType(srcBase) {
+                    this.emit(r + " = fcmp one double " + v + ", 0.0")
+                } else if srcBase == "str" {
+                    sl = this.nextTmp()
+                    this.emit(sl + " = call i64 @up_str_len(ptr " + v + ")")
+                    this.emit(r + " = icmp ne i64 " + sl + ", 0")
+                } else {
+                    this.emit(r + " = icmp ne i64 " + v + ", 0")
+                }
+                if isSafe { this.lastOptHasVal = "true" }
+                this.lastType = resTy
+                return r
+            }
+            if srcBase == "bool" && upIsIntType(dstBase) {
+                r = this.nextTmp()
+                this.emit(r + " = zext i1 " + v + " to i64")
+                if isSafe { this.lastOptHasVal = "true" }
+                this.lastType = resTy
+                return r
+            }
+            if srcBase == "bool" && upIsFloatType(dstBase) {
+                r = this.nextTmp()
+                this.emit(r + " = uitofp i1 " + v + " to double")
+                if isSafe { this.lastOptHasVal = "true" }
+                this.lastType = resTy
+                return r
+            }
+
+            # 5. Optional checked unwrap (`T? as T`)
+            if !isSafe && (st.endsWith("?") || st == "nil") && !resTy.endsWith("?") {
+                nn = ""
+                if st == "nil" {
+                    nn = "false"
+                } else if vOptHas != "" {
+                    nn = vOptHas
+                } else {
+                    nn = this.emitIsNonNil(v, this.llvmTy(st))
+                }
+                lOk = this.nextLbl("unw_ok")
+                lFail = this.nextLbl("unw_fail")
+                this.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lFail)
+                this.body.append(lFail + ":\n")
+                ms = this.internStr("bad cast: cannot cast nil to " + resTy)
+                this.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("unreachable")
+                this.body.append(lOk + ":\n")
+                this.lastType = resTy
+                return this.coerceToLlvm(v, st, this.llvmTy(resTy))
+            }
+
+            if isSafe && this.isPrimTy(dstBase) {
+                if st == "nil" { this.lastOptHasVal = "false" }
+                else if vOptHas != "" { this.lastOptHasVal = vOptHas }
+                else { this.lastOptHasVal = "true" }
+            }
+            this.lastType = resTy
             return v
+        }
+        # Runtime type check: `expr is Type` -> bool
+        if n.kind == NodeKind.IsExpr {
+            v = this.emitExpr(n.a)
+            st = this.lastType
+            vOptHas = this.lastOptHasVal
+            srcBase = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(st)))
+            dstBase = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(n.s1)))
+            if dstBase == "nil" {
+                if st == "nil" {
+                    this.lastType = "bool"
+                    return "true"
+                }
+                if !st.endsWith("?") && srcBase != "Json" {
+                    this.lastType = "bool"
+                    return "false"
+                }
+                if srcBase == "Json" {
+                    kid = this.nextTmp()
+                    this.emit(kid + " = call i8 @up_json_kind_id(i64 " + v + ")")
+                    isN = this.nextTmp()
+                    isI = this.nextTmp()
+                    r = this.nextTmp()
+                    this.emit(isN + " = icmp eq i8 " + kid + ", 1")
+                    this.emit(isI + " = icmp eq i8 " + kid + ", 0")
+                    this.emit(r + " = or i1 " + isN + ", " + isI)
+                    this.lastType = "bool"
+                    return r
+                }
+                if vOptHas != "" {
+                    r = this.nextTmp()
+                    this.emit(r + " = xor i1 " + vOptHas + ", true")
+                    this.lastType = "bool"
+                    return r
+                }
+                nn = this.emitIsNonNil(v, this.llvmTy(st))
+                r = this.nextTmp()
+                this.emit(r + " = xor i1 " + nn + ", true")
+                this.lastType = "bool"
+                return r
+            }
+            if srcBase == "Json" && dstBase != "Json" {
+                kid = this.nextTmp()
+                this.emit(kid + " = call i8 @up_json_kind_id(i64 " + v + ")")
+                r = this.nextTmp()
+                if upIsIntType(dstBase) {
+                    this.emit(r + " = icmp eq i8 " + kid + ", 3")
+                } else if upIsFloatType(dstBase) {
+                    this.emit(r + " = icmp eq i8 " + kid + ", 4")
+                } else if dstBase == "str" {
+                    this.emit(r + " = icmp eq i8 " + kid + ", 5")
+                } else if dstBase == "bool" {
+                    this.emit(r + " = icmp eq i8 " + kid + ", 2")
+                } else {
+                    this.lastType = "bool"
+                    return "false"
+                }
+                this.lastType = "bool"
+                return r
+            }
+            if this.tc.clsIds.has(srcBase) && this.tc.clsIds.has(dstBase) {
+                dstTid = this.tc.clsIds[dstBase]
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
+                this.lastType = "bool"
+                return r
+            }
+            if st == "nil" {
+                this.lastType = "bool"
+                return "false"
+            }
+            matched = (srcBase == dstBase) || (upIsIntType(srcBase) && upIsIntType(dstBase)) || (upIsFloatType(srcBase) && upIsFloatType(dstBase))
+            if !matched {
+                this.lastType = "bool"
+                return "false"
+            }
+            if st.endsWith("?") {
+                if vOptHas != "" {
+                    this.lastType = "bool"
+                    return vOptHas
+                }
+                nn = this.emitIsNonNil(v, this.llvmTy(st))
+                this.lastType = "bool"
+                return nn
+            }
+            this.lastType = "bool"
+            return "true"
         }
         # Set literal `{e1, e2, ...}`
         if n.kind == NodeKind.SetLit {
@@ -9277,6 +9844,7 @@ entry:
     }
 
     func emitMethodCallWithRecv(n: Node, recv: str, rt: str) -> str {
+        recvOptHas = this.lastOptHasVal
         m = this.canonName(n.s1)
         rn = this.p.nodes[n.a]
 
@@ -10168,8 +10736,19 @@ entry:
             if m == "set" && len(n.kids) == 2 {
                 k = this.emitExpr(n.kids[0])
                 v = this.emitExpr(n.kids[1])
+                vtJ = this.stripOpt(this.tc.stripFrozen(this.lastType))
                 r = this.nextTmp()
-                this.emit(r + " = call i64 @up_json_set(i64 " + recv + ", ptr " + k + ", i64 " + v + ")")
+                if vtJ == "str" {
+                    this.emit(r + " = call i64 @up_json_set_str(i64 " + recv + ", ptr " + k + ", ptr " + v + ")")
+                } else if upIsIntType(vtJ) {
+                    this.emit(r + " = call i64 @up_json_set_int(i64 " + recv + ", ptr " + k + ", i64 " + v + ")")
+                } else if upIsFloatType(vtJ) {
+                    this.emit(r + " = call i64 @up_json_set_float(i64 " + recv + ", ptr " + k + ", double " + v + ")")
+                } else if vtJ == "bool" {
+                    this.emit(r + " = call i64 @up_json_set_bool(i64 " + recv + ", ptr " + k + ", i1 " + v + ")")
+                } else {
+                    this.emit(r + " = call i64 @up_json_set(i64 " + recv + ", ptr " + k + ", i64 " + v + ")")
+                }
                 this.lastType = "Json"
                 return r
             }
@@ -10189,8 +10768,19 @@ entry:
             }
             if m == "push" && len(n.kids) == 1 {
                 v = this.emitExpr(n.kids[0])
+                vtJ = this.stripOpt(this.tc.stripFrozen(this.lastType))
                 r = this.nextTmp()
-                this.emit(r + " = call i64 @up_json_push(i64 " + recv + ", i64 " + v + ")")
+                if vtJ == "str" {
+                    this.emit(r + " = call i64 @up_json_push_str(i64 " + recv + ", ptr " + v + ")")
+                } else if upIsIntType(vtJ) {
+                    this.emit(r + " = call i64 @up_json_push_int(i64 " + recv + ", i64 " + v + ")")
+                } else if upIsFloatType(vtJ) {
+                    this.emit(r + " = call i64 @up_json_push_float(i64 " + recv + ", double " + v + ")")
+                } else if vtJ == "bool" {
+                    this.emit(r + " = call i64 @up_json_push_bool(i64 " + recv + ", i1 " + v + ")")
+                } else {
+                    this.emit(r + " = call i64 @up_json_push(i64 " + recv + ", i64 " + v + ")")
+                }
                 this.lastType = "Json"
                 return r
             }
@@ -10673,37 +11263,58 @@ entry:
         # Optional helper methods (isNil, isSome, unwrapOr, expect)
         if rt.endsWith("?") || rt == "nil" {
             if m == "is_nil" || m == "is_some" {
-                r = this.nextTmp()
-                op = "eq"
-                if m == "is_some" { op = "ne" }
-                if this.stripOpt(rt) == "str" {
-                    this.emit(r + " = icmp " + op + " ptr " + recv + ", null")
-                } else {
-                    this.emit(r + " = icmp " + op + " i64 " + recv + ", 0")
+                if rt == "nil" {
+                    this.lastType = "bool"
+                    if m == "is_nil" { return "true" }
+                    return "false"
                 }
+                if recvOptHas != "" {
+                    this.lastType = "bool"
+                    if m == "is_some" { return recvOptHas }
+                    r = this.nextTmp()
+                    this.emit(r + " = xor i1 " + recvOptHas + ", true")
+                    return r
+                }
+                nn = this.emitIsNonNil(recv, this.llvmTy(rt))
                 this.lastType = "bool"
+                if m == "is_some" { return nn }
+                r = this.nextTmp()
+                this.emit(r + " = xor i1 " + nn + ", true")
                 return r
             }
             if m == "unwrap_or" && len(n.kids) == 1 {
                 baseT = this.stripOpt(rt)
                 dv = this.emitExpr(n.kids[0])
-                c = this.nextTmp()
-                r = this.nextTmp()
-                if baseT == "str" {
-                    this.emit(c + " = icmp eq ptr " + recv + ", null")
-                    this.emit(r + " = select i1 " + c + ", ptr " + dv + ", ptr " + recv)
+                bLlvm = this.llvmTy(baseT)
+                isNilC = ""
+                if rt == "nil" {
+                    isNilC = "true"
+                } else if recvOptHas != "" {
+                    isNilC = this.nextTmp()
+                    this.emit(isNilC + " = xor i1 " + recvOptHas + ", true")
                 } else {
-                    this.emit(c + " = icmp eq i64 " + recv + ", 0")
+                    nn = this.emitIsNonNil(recv, bLlvm)
+                    isNilC = this.nextTmp()
+                    this.emit(isNilC + " = xor i1 " + nn + ", true")
+                }
+                r = this.nextTmp()
+                if bLlvm == "ptr" {
+                    this.emit(r + " = select i1 " + isNilC + ", ptr " + dv + ", ptr " + recv)
+                } else if bLlvm == "double" {
+                    this.emit(r + " = select i1 " + isNilC + ", double " + dv + ", double " + recv)
+                } else if bLlvm == "i1" {
+                    this.emit(r + " = select i1 " + isNilC + ", i1 " + dv + ", i1 " + recv)
+                } else {
                     if this.isHeapHandle(baseT) && !this.exprIsFresh(n.kids[0]) {
                         lDef = this.nextLbl("uor_def")
                         lEnd = this.nextLbl("uor_end")
-                        this.emit("br i1 " + c + ", label %" + lDef + ", label %" + lEnd)
+                        this.emit("br i1 " + isNilC + ", label %" + lDef + ", label %" + lEnd)
                         this.body.append(lDef + ":\n")
                         this.emit("call void @up_mark_shared(i64 " + dv + ")")
                         this.emit("br label %" + lEnd)
                         this.body.append(lEnd + ":\n")
                     }
-                    this.emit(r + " = select i1 " + c + ", i64 " + dv + ", i64 " + recv)
+                    this.emit(r + " = select i1 " + isNilC + ", i64 " + dv + ", i64 " + recv)
                 }
                 this.lastType = baseT
                 return r
@@ -10711,6 +11322,20 @@ entry:
             if m == "expect" && len(n.kids) == 1 {
                 baseT = this.stripOpt(rt)
                 mv = this.emitExpr(n.kids[0])
+                bLlvm = this.llvmTy(baseT)
+                if recvOptHas != "" || bLlvm == "double" || bLlvm == "i1" {
+                    nn = recvOptHas
+                    if nn == "" { nn = this.emitIsNonNil(recv, bLlvm) }
+                    lOk = this.nextLbl("exp_ok")
+                    lFail = this.nextLbl("exp_fail")
+                    this.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lFail)
+                    this.body.append(lFail + ":\n")
+                    this.emit("call void @up_panic(ptr " + mv + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit("unreachable")
+                    this.body.append(lOk + ":\n")
+                    this.lastType = baseT
+                    return recv
+                }
                 r = this.nextTmp()
                 if baseT == "str" {
                     this.emit(r + " = call ptr @up_expect_str(ptr " + recv + ", ptr " + mv + ", i32 " + str(n.line) + ", i32 1)")

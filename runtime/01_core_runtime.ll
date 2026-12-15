@@ -3543,12 +3543,18 @@ entry:
 
 define internal i1 @up_is_subtype(i32 %actual, i32 %expected) cold nounwind memory(read) {
 entry:
+  %z0 = icmp eq i32 %actual, 0
+  br i1 %z0, label %ret_f, label %chk_eq0
+chk_eq0:
+  %eq0 = icmp eq i32 %actual, %expected
+  br i1 %eq0, label %ret_t, label %chk_tbl
+chk_tbl:
   %tbl = load ptr, ptr @up_g_type_parents
   %cnt = load i32, ptr @up_g_type_count
   %has = icmp ne ptr %tbl, null
   br i1 %has, label %loop, label %ret_f
 loop:
-  %cur = phi i32 [ %actual, %entry ], [ %par, %step ]
+  %cur = phi i32 [ %actual, %chk_tbl ], [ %par, %step ]
   %eq = icmp eq i32 %cur, %expected
   br i1 %eq, label %ret_t, label %chk
 chk:
@@ -3565,6 +3571,36 @@ ret_t:
   ret i1 true
 ret_f:
   ret i1 false
+}
+
+define internal i1 @up_is_handle_type(i64 %h, i32 %expected) inlinehint nounwind {
+entry:
+  %z = icmp eq i64 %h, 0
+  br i1 %z, label %ret_f, label %chk
+chk:
+  %tid = call i32 @up_handle_type_id(i64 %h)
+  %ok = call i1 @up_is_subtype(i32 %tid, i32 %expected)
+  ret i1 %ok
+ret_f:
+  ret i1 false
+}
+
+define internal i64 @up_safe_cast_handle(i64 %h, i32 %expected) inlinehint nounwind {
+entry:
+  %ok = call i1 @up_is_handle_type(i64 %h, i32 %expected)
+  %res = select i1 %ok, i64 %h, i64 0
+  ret i64 %res
+}
+
+define internal i64 @up_check_cast_handle(i64 %h, i32 %expected, ptr %msg, i32 %line, i32 %col) inlinehint {
+entry:
+  %ok = call i1 @up_is_handle_type(i64 %h, i32 %expected)
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 %h
+fail:
+  call void @up_throw_code_msg(i64 -1, ptr %msg, i32 %line, i32 %col)
+  unreachable
 }
 
 define internal i32 @up_handle_type_id(i64 %h) inlinehint nounwind {

@@ -39,7 +39,7 @@ class Dog : Animal {
 ```
 
 - **Prefix-Compatible Layout:** `Derived` inherits all fields of `Base` at identical struct offsets, followed by its own fields.
-- **Subtype Verification:** `Derived` is assignable to `Base` and `Base?`. At runtime, `up_deref` validates exact `type_id` on the fast path and walks the static parent table on polymorphic base handles.
+- **Subtype Verification & Explicit Downcasting (`as`, `as?`, `is`):** Upcasting (`Derived -> Base` and `Base?`) is implicit and zero-cost. Downcasting (`Base -> Derived`) requires an explicit checked cast (`pet as Dog`, throwing a catchable `Error` on mismatch), a safe optional cast (`pet as? Dog` -> `Dog?`), or a runtime type check (`if pet is Dog { ... }`) with automatic flow-sensitive narrowing. Unrelated class casts (`Cat as Dog`) are rejected at compile time with `E_INVALID_CAST`.
 - **Dynamic Dispatch:** Calling an overridden method on a `Base`-typed reference dispatches via an inline LLVM `switch` on the object's runtime `type_id`. Methods without overrides compile to direct static calls.
 - **Constructor & Destructor Chaining:** `super(...)` delegates initialization to the parent class inside `func init(...)`. `super.method(...)` invokes the parent implementation statically. On teardown, `deinit()` chains automatically from subclass to base class.
 

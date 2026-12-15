@@ -1,0 +1,357 @@
+# Comprehensive Domain-Strong / Family-Fluid Type System & Casting Suite
+# Verifies:
+#   1. Fluid integer family (int, uint, int4..int64, uint4..uint64, byte) & float family (float, float32, float64)
+#   2. Strict cross-domain boundary (int <-> float, str, bool, Json, Class)
+#   3. Checked cast `as`, safe cast `as?`, runtime check `is`, and flow-sensitive narrowing
+#   4. Class inheritance upcast, checked downcast, safe downcast, multi-level hierarchy, and invalid casts
+#   5. Ergonomic JSON boundary (`doc["k"]`, `as`, `as?`, `is`, `doc["k"] = v`) with 0-byte leaks
+
+import os
+import file
+import process
+import json
+
+class Animal {
+    name: str
+    func init(name: str) {
+        this.name = name
+    }
+    func sound() -> str {
+        return this.name + ": ..."
+    }
+}
+
+class Dog : Animal {
+    breed: str
+    func init(name: str, breed: str) {
+        this.name = name
+        this.breed = breed
+    }
+    func sound() -> str {
+        return this.name + "(" + this.breed + "): woof"
+    }
+    func fetch(item: str) -> str {
+        return this.name + " fetched " + item
+    }
+}
+
+class Puppy : Dog {
+    months: int
+    func init(name: str, breed: str, months: int) {
+        this.name = name
+        this.breed = breed
+        this.months = months
+    }
+}
+
+class Cat : Animal {
+    indoor: bool
+    func init(name: str, indoor: bool) {
+        this.name = name
+        this.indoor = indoor
+    }
+    func sound() -> str {
+        return this.name + ": meow"
+    }
+}
+
+func assertCheckReject(idx: int, code: str, wantErr: str) {
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+    p = "/tmp/up_cast_chk_" + str(idx) + ".up"
+    outF = "/tmp/up_cast_chk_" + str(idx) + ".out"
+    file.writeAll(p, code)
+    rc = process.exec(upBin + " check " + p + " >" + outF + " 2>&1")
+    assertTrue(rc != 0)
+    diag = file.readAll(outF)
+    assertTrue(diag.contains(wantErr))
+}
+
+func takeFloat(x: float) -> float => x * 2.0
+func takeInt(x: int) -> int => x + 1
+
+test "fluid numeric families: integer widths and float widths interoperate without cast noise" {
+    a: int = 100
+    b: uint = a
+    c: int8 = 12
+    d: uint8 = 200
+    e: int4 = 5
+    f: uint4 = 9
+    g: byte = 65
+    total: int = a + b + c + d + e + f + g
+    assertEq(total, 491)
+    assertEq(takeInt(c), 13)
+    assertEq(takeInt(d), 201)
+
+    # Explicit width narrowing with `as`
+    masked = 300 as uint8
+    assertEq(masked, 44)
+    nib = 21 as uint4
+    assertEq(nib, 5)
+
+    # Float family fluidity
+    f32: float32 = 1.5
+    f64: float64 = f32
+    f0: float = f64 + 0.5
+    assertEq(takeFloat(f32), 3.0)
+    assertEq(f0, 2.0)
+}
+
+test "explicit scalar casts: int <-> float, str <-> int/float, bool, and safe as?" {
+    i: int = 7
+    f: float = i as float
+    assertEq(f, 7.0)
+    assertEq((i as float) + 0.5, 7.5)
+
+    pi: float = 3.99
+    truncI: int = pi as int
+    assertEq(truncI, 3)
+
+    # Safe float -> int handles NaN/Inf cleanly
+    zero = 0.0
+    nanV = zero / zero
+    optNan = nanV as? int
+    assertTrue(optNan.isNil())
+    assertEq(optNan ?: -1, -1)
+    optFin = 4.9 as? int
+    assertTrue(optFin.isSome())
+    assertEq(optFin ?: -1, 4)
+
+    # Scalar <-> str & bool
+    assertEq(42 as str, "42")
+    assertEq(true as str, "true")
+    assertEq(true as int, 1)
+    assertEq(false as int, 0)
+    assertEq(true as float, 1.0)
+    assertEq(1 as bool, true)
+    assertEq(0 as bool, false)
+    assertEq("" as bool, false)
+    assertEq("ok" as bool, true)
+
+    # Checked and safe string parsing casts
+    assertEq("123" as int, 123)
+    assertEq(" -45 " as int, -45)
+    assertEq("3.5" as float, 3.5)
+
+    okNum = "0" as? int
+    assertTrue(okNum.isSome())
+    assertFalse(okNum.isNil())
+    assertEq(okNum ?: 99, 0)
+
+    badNum = "not_a_number" as? int
+    assertTrue(badNum.isNil())
+    assertEq(badNum ?: 99, 99)
+
+    floatAsInt = "3.14" as? int
+    assertTrue(floatAsInt.isNil())
+
+    badFlt = "xyz" as? float
+    assertTrue(badFlt.isNil())
+    assertEq(badFlt ?: 1.25, 1.25)
+
+    caughtStr = false
+    try {
+        _ = "oops" as int
+    } catch e {
+        caughtStr = e.message().contains("bad cast")
+    }
+    assertTrue(caughtStr)
+}
+
+test "class inheritance: implicit upcast, checked downcast, safe as?, is, and flow narrowing" {
+    # Multi-level inheritance: Puppy -> Dog -> Animal
+    pet: Animal = Puppy("Milo", "Beagle", 6)
+    other: Animal = Cat("Nori", true)
+
+    assertTrue(pet is Animal)
+    assertTrue(pet is Dog)
+    assertTrue(pet is Puppy)
+    assertFalse(pet is Cat)
+    assertTrue(other is Animal)
+    assertTrue(other is Cat)
+    assertFalse(other is Dog)
+
+    # Flow-sensitive narrowing inside `if pet is Dog`
+    fetched = ""
+    if pet is Dog {
+        fetched = pet.fetch("ball")
+    }
+    assertEq(fetched, "Milo fetched ball")
+
+    # Checked downcast succeeds for valid subtype
+    asDog = pet as Dog
+    assertEq(asDog.breed, "Beagle")
+    asPup = pet as Puppy
+    assertEq(asPup.months, 6)
+
+    # Checked downcast throws catchable Error on wrong runtime class
+    caughtClass = false
+    try {
+        _ = other as Dog
+    } catch e {
+        caughtClass = e.message().contains("bad cast")
+    }
+    assertTrue(caughtClass)
+
+    # Safe downcast `as?` returns optional without throwing
+    maybeDog = pet as? Dog
+    assertTrue(maybeDog.isSome())
+    assertEq(maybeDog?.fetch("stick") ?: "none", "Milo fetched stick")
+
+    notDog = other as? Dog
+    assertTrue(notDog.isNil())
+    assertEq(notDog?.fetch("stick") ?: "none", "none")
+
+    # Optional nil handle downcast stays safe
+    emptyPet: Animal? = nil
+    assertFalse(emptyPet is Dog)
+    assertTrue(emptyPet is nil)
+    assertTrue((emptyPet as? Dog).isNil())
+}
+
+test "json boundary: ergonomic indexing, as, as?, is, and zero-leak scope cleanup" {
+    raw = "{\"app\":\"up\",\"port\":8080,\"zero\":0,\"rate\":1.5,\"active\":true,\"none\":null,\"items\":[10,\"hi\",2.5]}"
+    doc = json.parse(raw)
+
+    assertTrue(doc["app"] is str)
+    assertTrue(doc["port"] is int)
+    assertTrue(doc["rate"] is float)
+    assertTrue(doc["active"] is bool)
+    assertTrue(doc["none"] is nil)
+    assertFalse(doc["port"] is str)
+
+    # Checked casts into native unboxed types
+    app: str = doc["app"] as str
+    port: int = doc["port"] as int
+    rate: float = doc["rate"] as float
+    portF: float = doc["port"] as float
+    active: bool = doc["active"] as bool
+    assertEq(app, "up")
+    assertEq(port, 8080)
+    assertEq(rate, 1.5)
+    assertEq(portF, 8080.0)
+    assertTrue(active)
+
+    # Array indexing + extraction
+    assertEq(doc["items"][0] as int, 10)
+    assertEq(doc["items"][1] as str, "hi")
+    assertEq(doc["items"][2] as float, 2.5)
+
+    # Safe casts preserve zero/false and return nil on mismatch or missing keys
+    zOpt = doc["zero"] as? int
+    assertTrue(zOpt.isSome())
+    assertEq(zOpt ?: 77, 0)
+
+    missOpt = doc["missing"] as? int
+    assertTrue(missOpt.isNil())
+    assertEq(missOpt ?: 3000, 3000)
+
+    # Float in JSON is NOT silently truncated by `as? int`
+    rateAsInt = doc["rate"] as? int
+    assertTrue(rateAsInt.isNil())
+
+    # Checked Json cast throws on kind mismatch
+    caughtJson = false
+    try {
+        _ = doc["app"] as int
+    } catch e {
+        caughtJson = e.message().contains("bad cast")
+    }
+    assertTrue(caughtJson)
+
+    # Ergonomic Json construction with index assignment and typed .set() / .push()
+    out = json.object()
+    out["name"] = "service"
+    out["retries"] = 3
+    out["timeout"] = 2.5
+    out["tls"] = true
+    arr = json.array()
+    arr.push(1)
+    arr.push("two")
+    arr.push(3.5)
+    arr.push(false)
+    out.set("list", arr)
+    s = out.stringify()
+    assertTrue(s.contains("\"name\":\"service\""))
+    assertTrue(s.contains("\"retries\":3"))
+    assertTrue(s.contains("\"tls\":true"))
+    assertTrue(s.contains("\"list\":[1,\"two\",3.5,false]"))
+}
+
+test "compile-time strict boundaries: reject implicit int<->float, implicit downcast, and invalid casts" {
+    # 1. Implicit int -> float assignment rejected
+    assertCheckReject(1, """
+func main() {
+    f: float = 42
+    print(f)
+}
+""", "E_TYPE_MISMATCH")
+
+    # 2. Implicit float -> int assignment rejected
+    assertCheckReject(2, """
+func main() {
+    i: int = 3.14
+    print(i)
+}
+""", "E_TYPE_MISMATCH")
+
+    # 3. Implicit int + float mixing rejected
+    assertCheckReject(3, """
+func main() {
+    x = 1 + 2.5
+    print(x)
+}
+""", "E_TYPE_MISMATCH")
+
+    # 4. Implicit int == float comparison rejected
+    assertCheckReject(4, """
+func main() {
+    ok = 1 < 2.5
+    print(ok)
+}
+""", "E_TYPE_MISMATCH")
+
+    # 5. Implicit parent -> child downcast rejected
+    assertCheckReject(5, """
+class Base { v: int; func init(v: int) { this.v = v } }
+class Sub : Base { k: int; func init(v: int, k: int) { this.v = v; this.k = k } }
+func main() {
+    b: Base = Sub(1, 2)
+    s: Sub = b
+    print(s.k)
+}
+""", "E_TYPE_MISMATCH")
+
+    # 6. Unrelated class cast rejected at compile time (E_INVALID_CAST)
+    assertCheckReject(6, """
+class A { x: int; func init(x: int) { this.x = x } }
+class B { y: int; func init(y: int) { this.y = y } }
+func main() {
+    a = A(1)
+    b = a as B
+    print(b.y)
+}
+""", "E_INVALID_CAST")
+
+    # 7. Unrelated class `is` check rejected at compile time
+    assertCheckReject(7, """
+class A { x: int; func init(x: int) { this.x = x } }
+class B { y: int; func init(y: int) { this.y = y } }
+func main() {
+    a = A(1)
+    print(a is B)
+}
+""", "E_INVALID_CAST")
+
+    # 8. Implicit Json -> int without cast rejected
+    assertCheckReject(8, "import json\nfunc main() {\n    d = json.object()\n    n: int = d[\"n\"]\n    print(n)\n}\n", "E_TYPE_MISMATCH")
+
+    # 9. Nonsense cast List<int> as int rejected
+    assertCheckReject(9, """
+func main() {
+    xs = [1, 2, 3]
+    n = xs as int
+    print(n)
+}
+""", "E_INVALID_CAST")
+}

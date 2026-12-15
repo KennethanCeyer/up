@@ -1,17 +1,121 @@
 # Type System
 
-`up` is statically typed with local and inter-procedural [type inference](https://en.wikipedia.org/wiki/Type_inference). You can omit annotations when the compiler can derive types from initializers or call sites, and write explicit types wherever you want strict contracts.
+`up` and `upx` use a **domain-strong, family-fluid** static type system with local and inter-procedural [type inference](https://en.wikipedia.org/wiki/Type_inference). Every value belongs to an unboxed native domain (integer, floating-point, text, boolean, nominal class, or typed collection) so compiled code avoids heap boxing and unboxing overhead, while related numeric widths stay fluid and JSON data bridges cleanly into everyday `int`, `float`, `str`, and `bool` types.
 
-## Primitives and Fixed-Width Numerics
+## Primitives and Fluid Numeric Families
 
 The canonical text type is `str`. Standard numeric types are 64-bit `int` and `float`, alongside fixed-width systems types lowered directly to native LLVM integers and floats:
 
-- Signed integers: `int4`, `int8`, `int16`, `int32`, `int64` (`int`)
-- Unsigned integers: `uint4`, `uint8`, `uint16`, `uint32`, `uint64` (`uint`)
-- Floating point: `float32`, `float64` (`float`)
-- Other primitives: `bool`, `byte`, `nil`
+- **Integer family:** `int` (`int64`), `uint` (`uint64`), `int4`, `int8`, `int16`, `int32`, `uint4`, `uint8`, `uint16`, `uint32`, `byte`
+- **Floating-point family:** `float` (`float64`), `float32`, `float64`
+- **Other primitives:** `bool`, `nil`
+
+Within the same numeric family, widths and signedness interoperate without mandatory cast ceremony: everyday application code simply writes `int`, `float`, and `str`, and fixed-width fields (`uint8`, `int4`, `int32`, `float32`) mix seamlessly with `int` or `float` inside their own family. Across distinct numeric domains (`int <-> float`), conversions must be explicit so fractional truncation or domain changes are always visible in source code.
 
 Numeric literals support `_` separators (`1_000_000`) and `0b`, `0o`, `0x` bases.
+
+## Type Casting and Runtime Type Checking (`as`, `as?`, `is`)
+
+`up` and `upx` provide three explicit type operators with identical static and runtime rules:
+
+- `expr as T` — **checked cast / explicit conversion**. Succeeds with zero boxing when valid; throws a catchable `Error` at runtime if a checked downcast, string parse, optional unwrap, or `Json` extraction fails.
+- `expr as? T` — **safe cast**. Always returns `T?`, producing `nil` instead of throwing when a downcast, string parse, non-finite float-to-int conversion, or `Json` extraction does not match.
+- `expr is T` — **runtime type check**. Returns `bool` and narrows local variables inside `if x is Derived { ... }`.
+
+### Conversion and Casting Matrix
+
+| Source -> Target | Implicit? | Explicit Operator | Behavior |
+|---|---|---|---|
+| Integer family <-> Integer family (`int`, `uint`, `int4`..`int64`, `uint4`..`uint64`, `byte`) | Yes | `as uint8`, `as int4` | Fluid by default; explicit `as` masks/sign-extends to the target bit width |
+| Float family <-> Float family (`float`, `float32`, `float64`) | Yes | `as float32`, `as float` | Fluid by default; `as float32` rounds to IEEE-754 binary32 |
+| `int` <-> `float` (cross numeric domain) | **No** (`E_TYPE_MISMATCH`) | `x as float`, `y as int`, `y as? int` | Explicit conversion; `float as int` truncates toward zero; `as? int` returns `nil` for `NaN`/`Inf` |
+| Primitives <-> `str` / `bool` | **No** (`E_TYPE_MISMATCH`) | `x as str`, `s as int`, `s as? int`, `x as bool` | Strict full-string parsing for `str -> int/float`; `as?` returns `nil` on invalid input |
+| `Derived` -> `Base` (class upcast) | **Yes** (zero-cost) | `d as Base` | Prefix-compatible struct layout; zero runtime cost |
+| `Base` -> `Derived` (class downcast) | **No** (`E_TYPE_MISMATCH`) | `b as Derived`, `b as? Derived` | Verifies runtime `type_id` via static parent table; zero boxing |
+| `ClassA` -> unrelated `ClassB` | **No** (`E_TYPE_MISMATCH`) | **Compile error** (`E_INVALID_CAST`) | Disjoint single-inheritance classes are rejected statically |
+| `Json` -> `int` / `float` / `str` / `bool` | **No** (`E_TYPE_MISMATCH`) | `doc["k"] as T`, `doc["k"] as? T` | Checks runtime JSON kind once at the boundary; extracted values are native unboxed scalars |
+| `T?` -> `T` (optional unwrap) | **No** (`E_TYPE_MISMATCH`) | `opt as T`, `opt ?: fallback`, `.expect()` | Checked unwrap throws on `nil` |
+
+### Explicit `int` <-> `float` and Scalar Conversions
+
+Mixing `int` and `float` in assignments, function arguments, returns, arithmetic (`+`, `-`, `*`, `/`), comparisons (`<`, `==`), or ternary branches is rejected at compile time with `E_TYPE_MISMATCH`:
+
+```up
+count: int = 7
+ratio: float = (count as float) / 2.0      # 3.5 (explicit int -> float)
+whole: int = ratio as int                  # 3   (explicit truncation)
+
+parsed = "42" as? int                      # int? -> Some(42)
+fallback = ("bad" as? int) ?: 0            # 0
+```
+
+### Class Inheritance Upcasting, Downcasting, and Narrowing
+
+Single class inheritance uses prefix-compatible struct layouts and a static `type_id` parent table, so upcasts are implicit and downcasts verify the exact runtime hierarchy without heap wrappers:
+
+```up
+class Animal {
+    name: str
+    func init(name: str) { this.name = name }
+}
+
+class Dog : Animal {
+    breed: str
+    func init(name: str, breed: str) {
+        this.name = name
+        this.breed = breed
+    }
+    func fetch(item: str) -> str => `${this.name} fetched ${item}`
+}
+
+class Cat : Animal {
+    func init(name: str) { this.name = name }
+}
+
+func handle(pet: Animal) -> str {
+    # 1. Runtime type check with automatic flow-sensitive narrowing
+    if pet is Dog {
+        return pet.fetch("ball")
+    }
+
+    # 2. Safe optional downcast (`as?` -> `Cat?`)
+    maybeCat = pet as? Cat
+    if maybeCat.isSome() {
+        return (maybeCat?.name ?: "") + " purrs"
+    }
+
+    # 3. Checked downcast (`as` throws catchable Error on mismatch)
+    dog = pet as Dog
+    return dog.breed
+}
+```
+
+Unrelated class casts (such as `cat as Dog` or `cat is Dog` when `cat` has static type `Cat`) are rejected at compile time with `E_INVALID_CAST`.
+
+### JSON and Dynamic Map Boundaries
+
+Unstructured JSON payloads stay isolated behind the `Json` type and extract directly into `up`'s everyday unboxed types (`int`, `float`, `str`, `bool`). Because JSON uses standard `int`, `float`, and `str` rather than forcing narrow bit-width casts, parsing and building payloads stays concise while business logic remains 100% unboxed:
+
+```up
+import json
+
+doc = json.parse("{\"service\":\"api\",\"port\":8080,\"rate\":1.5,\"tls\":true}")
+
+name: str = doc["service"] as str
+port: int = (doc["port"] as? int) ?: 3000
+rate: float = doc["rate"] as float
+tls: bool = doc["tls"] as bool
+
+if doc["port"] is int {
+    print(name, port, rate, tls)
+}
+
+out = json.object()
+out["ok"] = true
+out["port"] = port
+```
+
+Floats in JSON (`1.5`) are not silently truncated by `as? int` (which returns `nil`) or `as int` (which throws a catchable cast error); extract as `float` first and truncate explicitly with `(doc["rate"] as float) as int` when desired.
 
 ## Collections and Fixed-Length Arrays
 

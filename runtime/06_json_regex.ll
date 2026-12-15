@@ -579,6 +579,19 @@ entry:
   ret i1 %ok
 }
 
+define internal i8 @up_json_kind_id(i64 %h) inlinehint {
+entry:
+  %n = call ptr @up_json_node_of(i64 %h)
+  %null = icmp eq ptr %n, null
+  br i1 %null, label %ret0, label %ok
+ok:
+  %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
+  %k = load i8, ptr %kp
+  ret i8 %k
+ret0:
+  ret i8 0
+}
+
 define internal ptr @up_json_kind(i64 %h) {
 entry:
   %n = call ptr @up_json_node_of(i64 %h)
@@ -1069,6 +1082,37 @@ do_push:
   %ip = getelementptr %UpJsonNode, ptr %in, i32 0, i32 2
   store i64 %v, ptr %ip
   call void @up_json_arr_append(ptr %arr, ptr %in)
+  br label %ret
+ret:
+  ret i64 %h
+}
+
+define internal i64 @up_json_push_float(i64 %h, double %v) {
+entry:
+  %arr = call ptr @up_json_node_of(i64 %h)
+  %ok = icmp ne ptr %arr, null
+  br i1 %ok, label %do_push, label %ret
+do_push:
+  %fn = call ptr @up_json_alloc_node(i8 4)
+  %fp = getelementptr %UpJsonNode, ptr %fn, i32 0, i32 3
+  store double %v, ptr %fp
+  call void @up_json_arr_append(ptr %arr, ptr %fn)
+  br label %ret
+ret:
+  ret i64 %h
+}
+
+define internal i64 @up_json_push_bool(i64 %h, i1 %v) {
+entry:
+  %arr = call ptr @up_json_node_of(i64 %h)
+  %ok = icmp ne ptr %arr, null
+  br i1 %ok, label %do_push, label %ret
+do_push:
+  %bn = call ptr @up_json_alloc_node(i8 2)
+  %bp = getelementptr %UpJsonNode, ptr %bn, i32 0, i32 1
+  %b8 = zext i1 %v to i8
+  store i8 %b8, ptr %bp
+  call void @up_json_arr_append(ptr %arr, ptr %bn)
   br label %ret
 ret:
   ret i64 %h
