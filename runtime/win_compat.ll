@@ -452,3 +452,91 @@ do_nb:
 done:
   ret i32 %cfd
 }
+
+; Additional POSIX process, memory-mapping, fsync, regex, and PTY shims for self-hosted Windows builds
+declare i32 @_commit(i32)
+
+define i32 @pthread_detach(i64 %tid) {
+entry:
+  %h = inttoptr i64 %tid to ptr
+  %is_null = icmp eq ptr %h, null
+  br i1 %is_null, label %done, label %do_close
+do_close:
+  %c = call i32 @CloseHandle(ptr %h)
+  br label %done
+done:
+  ret i32 0
+}
+
+define i32 @fsync(i32 %fd) {
+entry:
+  %rc = call i32 @_commit(i32 %fd)
+  ret i32 %rc
+}
+
+define ptr @mmap(ptr %addr, i64 %len, i32 %prot, i32 %flags, i32 %fd, i64 %off) {
+entry:
+  %p = call ptr @calloc(i64 1, i64 %len)
+  ret ptr %p
+}
+
+define i32 @munmap(ptr %addr, i64 %len) {
+entry:
+  call void @free(ptr %addr)
+  ret i32 0
+}
+
+define i32 @regcomp(ptr %preg, ptr %regex, i32 %cflags) {
+entry:
+  ret i32 -1
+}
+
+define i32 @regexec(ptr %preg, ptr %str, i64 %nmatch, ptr %pmatch, i32 %eflags) {
+entry:
+  ret i32 1
+}
+
+define void @regfree(ptr %preg) {
+entry:
+  ret void
+}
+
+define i32 @posix_openpt(i32 %flags) {
+entry:
+  ret i32 -1
+}
+
+define i32 @grantpt(i32 %fd) {
+entry:
+  ret i32 -1
+}
+
+define i32 @unlockpt(i32 %fd) {
+entry:
+  ret i32 -1
+}
+
+define ptr @ptsname(i32 %fd) {
+entry:
+  ret ptr null
+}
+
+define i32 @fork() {
+entry:
+  ret i32 -1
+}
+
+define i32 @setsid() {
+entry:
+  ret i32 -1
+}
+
+define i32 @kill(i32 %pid, i32 %sig) {
+entry:
+  ret i32 -1
+}
+
+define i32 @waitpid(i32 %pid, ptr %status, i32 %opts) {
+entry:
+  ret i32 -1
+}

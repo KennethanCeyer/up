@@ -44,7 +44,13 @@ case "$OS" in
 esac
 case "$ARCH" in
     x86_64|amd64) ARCH="x86_64" ;;
-    aarch64|arm64) ARCH="aarch64" ;;
+    aarch64|arm64)
+        if [ "$OS" = "darwin" ]; then
+            ARCH="arm64"
+        else
+            ARCH="aarch64"
+        fi
+        ;;
     *)
         printf 'err  unsupported architecture: %s\n' "$ARCH" >&2
         exit 1

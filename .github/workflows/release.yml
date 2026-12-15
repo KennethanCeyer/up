@@ -4,16 +4,37 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package and publish (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
 
 permissions:
   contents: write
 
 jobs:
-  release-linux:
+  build-binaries:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release tag and semver
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Install Zig 0.13.0 (LLVM 18 driver)
         run: |
@@ -28,31 +49,272 @@ jobs:
           sh ./install.sh
           up version
 
-      - name: Build and verify self-hosted release binary
+      - name: Build verified self-hosted Linux x86_64 and cross-compiled platform binaries
         run: |
-          up build -O2 --no-cache -o /tmp/up1 src/main.up
-          /tmp/up1 build -O2 --no-cache -o /tmp/up2 src/main.up
-          /tmp/up2 build -O2 --no-cache -o /tmp/up3 src/main.up
-          cmp -s /tmp/up2 /tmp/up3
-          mkdir -p dist/pkg/bin
-          cp /tmp/up3 dist/pkg/bin/up
-          chmod +x dist/pkg/bin/up
-          cp -R runtime dist/pkg/runtime
-          UP_RUNTIME_DIR="$PWD/dist/pkg/runtime" ./dist/pkg/bin/up version
-          ARCHIVE="up-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
-          tar -czf "dist/$ARCHIVE" -C dist/pkg bin runtime
-          (cd dist && sha256sum "$ARCHIVE" > SHA256SUMS.txt)
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
 
-      - name: Publish GitHub Release
+          # Bootstrap and verify bit-identical self-host
+          up build -O2 --no-cache -o /tmp/up1 src/main.up
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up1 build -O2 --no-cache -o /tmp/up2 src/main.up
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up2 build -O2 --no-cache -o /tmp/up3 src/main.up
+          cmp -s /tmp/up2 /tmp/up3
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 version
+
+          # Cross-compile all release targets with the verified compiler
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 build -O2 --no-cache --target aarch64-linux-gnu src/main.up -o /tmp/up-linux-aarch64
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 build -O2 --no-cache --target aarch64-macos src/main.up -o /tmp/up-darwin-arm64
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 build -O2 --no-cache --target x86_64-macos src/main.up -o /tmp/up-darwin-x86_64
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 build -O2 --no-cache --target x86_64-windows-gnu src/main.up -o /tmp/up-windows-x86_64.exe
+
+          mkdir -p dist/release dist/staging/darwin-arm64/bin dist/staging/darwin-x86_64/bin dist/staging/windows-x86_64/bin
+
+          # 1. Linux x86_64 (.tar.gz + .deb)
+          mkdir -p dist/pkg-linux-x86_64/bin
+          cp /tmp/up3 dist/pkg-linux-x86_64/bin/up
+          chmod +x dist/pkg-linux-x86_64/bin/up
+          cp -R runtime dist/pkg-linux-x86_64/runtime
+          tar -czf "dist/release/up-${TAG}-linux-x86_64.tar.gz" -C dist/pkg-linux-x86_64 bin runtime
+
+          mkdir -p dist/deb-amd64/DEBIAN dist/deb-amd64/usr/local/bin dist/deb-amd64/usr/local/share/up
+          cp /tmp/up3 dist/deb-amd64/usr/local/bin/up
+          chmod 755 dist/deb-amd64/usr/local/bin/up
+          cp -R runtime dist/deb-amd64/usr/local/share/up/runtime
+          cat > dist/deb-amd64/DEBIAN/control <<EOF
+          Package: up-lang
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Maintainer: KennethanCeyer <kenneth@pigno.se>
+          Homepage: https://uplang.dev
+          Description: Native LLVM 18 programming language compiler and toolchain
+           Self-hosted up compiler, test runner, linter, package manager, profiler, debugger, and LSP.
+          EOF
+          dpkg-deb --build --root-owner-group dist/deb-amd64 "dist/release/up-${TAG}-linux-x86_64.deb"
+
+          # 2. Linux aarch64 (.tar.gz + .deb)
+          mkdir -p dist/pkg-linux-aarch64/bin
+          cp /tmp/up-linux-aarch64 dist/pkg-linux-aarch64/bin/up
+          chmod +x dist/pkg-linux-aarch64/bin/up
+          cp -R runtime dist/pkg-linux-aarch64/runtime
+          tar -czf "dist/release/up-${TAG}-linux-aarch64.tar.gz" -C dist/pkg-linux-aarch64 bin runtime
+
+          mkdir -p dist/deb-arm64/DEBIAN dist/deb-arm64/usr/local/bin dist/deb-arm64/usr/local/share/up
+          cp /tmp/up-linux-aarch64 dist/deb-arm64/usr/local/bin/up
+          chmod 755 dist/deb-arm64/usr/local/bin/up
+          cp -R runtime dist/deb-arm64/usr/local/share/up/runtime
+          cat > dist/deb-arm64/DEBIAN/control <<EOF
+          Package: up-lang
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: arm64
+          Maintainer: KennethanCeyer <kenneth@pigno.se>
+          Homepage: https://uplang.dev
+          Description: Native LLVM 18 programming language compiler and toolchain
+           Self-hosted up compiler, test runner, linter, package manager, profiler, debugger, and LSP.
+          EOF
+          dpkg-deb --build --root-owner-group dist/deb-arm64 "dist/release/up-${TAG}-linux-aarch64.deb"
+
+          # 3. macOS arm64 & x86_64 (.tar.gz + staging for .dmg)
+          cp /tmp/up-darwin-arm64 dist/staging/darwin-arm64/bin/up
+          chmod +x dist/staging/darwin-arm64/bin/up
+          cp -R runtime dist/staging/darwin-arm64/runtime
+          tar -czf "dist/release/up-${TAG}-darwin-arm64.tar.gz" -C dist/staging/darwin-arm64 bin runtime
+
+          cp /tmp/up-darwin-x86_64 dist/staging/darwin-x86_64/bin/up
+          chmod +x dist/staging/darwin-x86_64/bin/up
+          cp -R runtime dist/staging/darwin-x86_64/runtime
+          tar -czf "dist/release/up-${TAG}-darwin-x86_64.tar.gz" -C dist/staging/darwin-x86_64 bin runtime
+
+          # 4. Windows x86_64 (.zip + staging for .msi)
+          cp /tmp/up-windows-x86_64.exe dist/staging/windows-x86_64/bin/up.exe
+          cp -R runtime dist/staging/windows-x86_64/runtime
+          (cd dist/staging/windows-x86_64 && zip -rq "../../release/up-${TAG}-windows-x86_64.zip" bin runtime)
+
+      - name: Upload Linux/Archive release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-base
+          path: dist/release/*
+
+      - name: Upload macOS staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-macos
+          path: |
+            dist/staging/darwin-arm64
+            dist/staging/darwin-x86_64
+
+      - name: Upload Windows staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-windows
+          path: dist/staging/windows-x86_64
+
+  package-macos-dmg:
+    needs: build-binaries
+    runs-on: macos-14
+    steps:
+      - name: Download macOS staging
+        uses: actions/download-artifact@v4
+        with:
+          name: staging-macos
+          path: staging
+
+      - name: Verify arm64 binary and build .dmg disk images
+        run: |
+          TAG="${{ needs.build-binaries.outputs.tag }}"
+          chmod +x staging/darwin-arm64/bin/up staging/darwin-x86_64/bin/up
+          UP_RUNTIME_DIR="$PWD/staging/darwin-arm64/runtime" ./staging/darwin-arm64/bin/up version
+
+          mkdir -p out
+          for ARCH in arm64 x86_64; do
+            STAGE="dmg-${ARCH}"
+            mkdir -p "$STAGE/bin"
+            cp "staging/darwin-${ARCH}/bin/up" "$STAGE/bin/up"
+            chmod +x "$STAGE/bin/up"
+            cp -R "staging/darwin-${ARCH}/runtime" "$STAGE/runtime"
+
+            cat > "$STAGE/Install up.command" <<'INSTALL_EOF'
+          #!/bin/bash
+          set -euo pipefail
+          SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+          TARGET_BIN="$HOME/.local/bin"
+          TARGET_SHARE="$HOME/.local/share/up"
+          mkdir -p "$TARGET_BIN" "$TARGET_SHARE"
+          cp -f "$SRC_DIR/bin/up" "$TARGET_BIN/up"
+          chmod +x "$TARGET_BIN/up"
+          rm -rf "$TARGET_SHARE/runtime"
+          cp -R "$SRC_DIR/runtime" "$TARGET_SHARE/runtime"
+          echo "Installed up to $TARGET_BIN/up"
+          echo "Runtime copied to $TARGET_SHARE/runtime"
+          if [[ ":$PATH:" != *":$TARGET_BIN:"* ]]; then
+            echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc"
+            echo "Added $TARGET_BIN to ~/.zshrc (open a new terminal to run up)."
+          fi
+          "$TARGET_BIN/up" version || true
+          INSTALL_EOF
+            chmod +x "$STAGE/Install up.command"
+
+            cat > "$STAGE/README.txt" <<EOF
+          up ${TAG} (macOS ${ARCH})
+          =========================
+
+          Double-click "Install up.command" to install up into ~/.local/bin/up
+          and copy the LLVM 18 IR runtime to ~/.local/share/up/runtime.
+
+          Website: https://uplang.dev/downloads
+          EOF
+
+            hdiutil create \
+              -volname "up ${TAG} (${ARCH})" \
+              -srcfolder "$STAGE" \
+              -ov \
+              -format UDZO \
+              "out/up-${TAG}-darwin-${ARCH}.dmg"
+          done
+          ls -lh out/
+
+      - name: Upload macOS DMG packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-dmg
+          path: out/*.dmg
+
+  package-windows-msi:
+    needs: build-binaries
+    runs-on: windows-latest
+    steps:
+      - name: Download Windows staging
+        uses: actions/download-artifact@v4
+        with:
+          name: staging-windows
+          path: staging
+
+      - name: Verify up.exe natively on Windows
+        shell: pwsh
+        run: |
+          $env:UP_RUNTIME_DIR = (Resolve-Path "staging\runtime").Path
+          .\staging\bin\up.exe version
+
+      - name: Build Windows Installer (.msi) with WiX v4
+        shell: pwsh
+        run: |
+          $Tag = "${{ needs.build-binaries.outputs.tag }}"
+          $Ver = "${{ needs.build-binaries.outputs.version }}"
+          dotnet tool install --global wix --version 4.0.5
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+
+          $RuntimeComps = Get-ChildItem -Path "staging\runtime" -File | ForEach-Object {
+            $id = "Rt_" + ($_.Name -replace '[^A-Za-z0-9_]', '_')
+            "      <Component Id=`"Comp_$id`" Directory=`"RUNTIMEDIR`"><File Id=`"$id`" Source=`"staging\runtime\$($_.Name)`" KeyPath=`"yes`" /></Component>"
+          }
+          $RuntimeXml = $RuntimeComps -join "`n"
+
+          $Wxs = @(
+            '<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">',
+            "  <Package Name=`"up Programming Language`" Manufacturer=`"up Language Project`" Version=`"$Ver`" UpgradeCode=`"4B9D7E31-8C1A-4D52-9F0E-6A2B5E8C31D4`" Scope=`"perMachine`">",
+            '    <MajorUpgrade DowngradeErrorMessage="A newer version of up is already installed." />',
+            '    <MediaTemplate EmbedCab="yes" />',
+            '    <StandardDirectory Id="ProgramFiles64Folder">',
+            '      <Directory Id="INSTALLFOLDER" Name="up">',
+            '        <Directory Id="BINDIR" Name="bin" />',
+            '        <Directory Id="RUNTIMEDIR" Name="runtime" />',
+            '      </Directory>',
+            '    </StandardDirectory>',
+            '    <ComponentGroup Id="UpFiles">',
+            '      <Component Id="UpExeComp" Directory="BINDIR" Guid="8E51A442-1F3C-4896-A60F-41D22E5A9B11">',
+            '        <File Id="UpExe" Source="staging\bin\up.exe" KeyPath="yes" />',
+            '        <Environment Id="UpPath" Name="PATH" Value="[BINDIR]" Permanent="no" Part="last" Action="set" System="yes" />',
+            '        <Environment Id="UpRuntimeEnv" Name="UP_RUNTIME_DIR" Value="[RUNTIMEDIR]" Permanent="no" Part="all" Action="set" System="yes" />',
+            '      </Component>',
+            $RuntimeXml,
+            '    </ComponentGroup>',
+            '    <Feature Id="MainFeature" Title="up Compiler &amp; Runtime" Level="1">',
+            '      <ComponentGroupRef Id="UpFiles" />',
+            '    </Feature>',
+            '  </Package>',
+            '</Wix>'
+          ) -join "`n"
+
+          New-Item -ItemType Directory -Path out -Force | Out-Null
+          Set-Content -Path "up.wxs" -Value $Wxs -Encoding UTF8
+          wix build -arch x64 -o "out\up-$Tag-windows-x86_64.msi" up.wxs
+          Get-ChildItem out\
+
+      - name: Upload Windows MSI package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-msi
+          path: out/*.msi
+
+  publish-release:
+    needs: [build-binaries, package-macos-dmg, package-windows-msi]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          ARCHIVE="dist/up-${TAG}-linux-x86_64.tar.gz"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ARCHIVE" dist/SHA256SUMS.txt --clobber
+          TAG="${{ needs.build-binaries.outputs.tag }}"
+          mkdir -p final
+          find collected -type f -exec mv {} final/ \;
+          (cd final && sha256sum up-* | sort -k2 > SHA256SUMS.txt)
+          cat final/SHA256SUMS.txt
+          ls -lh final/
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" final/* --repo "${{ github.repository }}" --clobber
           else
-            gh release create "$TAG" "$ARCHIVE" dist/SHA256SUMS.txt \
+            gh release create "$TAG" final/* \
+              --repo "${{ github.repository }}" \
               --title "up ${TAG}" \
               --generate-notes
           fi
