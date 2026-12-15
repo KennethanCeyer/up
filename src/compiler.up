@@ -6,7 +6,7 @@ import file
 import process
 import crypto
 import Parser from parser
-import loaderParseWithImports, loaderDirOf from loader
+import loaderParseWithImports, loaderParseWithExtra, loaderDirOf from loader
 import TypeChecker from types
 import BorrowChecker from borrow
 import Optimizer from optimizer
@@ -113,6 +113,96 @@ func compEmitIrForTarget(entryPath: str, entrySrc: str, target: str, covFile: st
 
 func compEmitIr(entryPath: str, entrySrc: str, covFile: str, covMaxLine: int) -> str {
     return compEmitIrForTarget(entryPath, entrySrc, "", covFile, covMaxLine)
+}
+
+func compEmitIrDebug(entryPath: str, entrySrc: str, extraSrc: str) -> str {
+    p = loaderParseWithExtra(entryPath, entrySrc, "<udb>", extraSrc)
+    if len(p.errs) > 0 || len(p.diags) > 0 {
+        compPrintDiags(p.diags, p.errs, p.sources)
+        return ""
+    }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.errs) > 0 || len(tc.diags) > 0 {
+        compPrintDiags(tc.diags, tc.errs, p.sources)
+        return ""
+    }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 || len(bc.diags) > 0 {
+        compPrintDiags(bc.diags, bc.errs, p.sources)
+        return ""
+    }
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    cg.debugMode = true
+    return cg.generate()
+}
+
+func compBuildDebug(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, noCache: bool) -> int {
+    ir = compEmitIrDebug(entryPath, entrySrc, extraSrc)
+    if ir == "" { return 1 }
+
+    cdir = compCacheDir()
+    key = crypto.sha256("up_udb_v1|" + ir)
+    cachedBin = cdir + "/udb_" + key
+    if !noCache && file.exists(cachedBin) {
+        if outPath != cachedBin {
+            return process.exec("cp " + cachedBin + " " + outPath)
+        }
+        return 0
+    }
+
+    llPath = cdir + "/udb_" + key + ".ll"
+    file.writeAll(llPath, ir)
+    driver = compResolveDriver("")
+    extraObjs = os.env("UP_EXTRA_OBJS")
+    if extraObjs != "" { extraObjs = " " + extraObjs }
+    cmd = driver + " -g -O0 -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + extraObjs + " -lpthread -lm -ldl -o " + cachedBin
+    rc = process.exec(cmd)
+    if rc != 0 { return rc }
+
+    if outPath != cachedBin {
+        return process.exec("cp " + cachedBin + " " + outPath)
+    }
+    return 0
+}
+
+func compBuildWithDebugInfo(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {
+    ir = compPatchTargetPlatform(compEmitIr(entryPath, entrySrc, "", 0), target)
+    if ir == "" { return 1 }
+
+    cdir = compCacheDir()
+    key = crypto.sha256("up_dbginfo_v1|" + optLevel + "|" + target + "|" + ir)
+    cachedBin = cdir + "/dbgi_" + key
+    if !noCache && file.exists(cachedBin) {
+        if outPath != cachedBin {
+            return process.exec("cp " + cachedBin + " " + outPath)
+        }
+        return 0
+    }
+
+    llPath = cdir + "/dbgi_" + key + ".ll"
+    file.writeAll(llPath, ir)
+    driver = compResolveDriver(target)
+    flags = "-g -O" + optLevel
+    if optLevel != "0" {
+        flags = flags + " -Xclang -O" + optLevel
+    }
+    if target != "" && !driver.contains("linux-android") {
+        flags = flags + " -target " + target
+    }
+    extraObjs = os.env("UP_EXTRA_OBJS")
+    if extraObjs != "" { extraObjs = " " + extraObjs }
+    cmd = driver + " " + flags + " -rdynamic -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + extraObjs + " -lpthread -lm -ldl -o " + cachedBin
+    rc = process.exec(cmd)
+    if rc != 0 { return rc }
+
+    if outPath != cachedBin {
+        return process.exec("cp " + cachedBin + " " + outPath)
+    }
+    return 0
 }
 
 func compBuildWasm(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {

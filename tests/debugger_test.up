@@ -1,0 +1,192 @@
+# Comprehensive unit and end-to-end tests for udb (`src/debugger.up`)
+# Covers breakpoint parsing, expression/condition evaluation, formatting, CLI flags,
+# native LLVM debug hooks (breakpoints, stepping, watchpoints, memory/scope/leak inspection),
+# and VM delegation.
+
+import os
+import file
+import process
+import UdbBreakSpec, udbIsDigits, udbBaseName, udbFileMatches, udbShellQuote, udbFormatDelta, udbPadLeft, udbParseBreakSpec, udbFormatHandleVal, udbFormatLocal, udbLookupVar, udbIsIntLit, udbIsFloatLit, udbEvalAtom, udbEvalExpr, udbEvalCond, udbFormatSourceWindow, udbRuntimeSource, udbPrintHelp, udbFindUpxBin, udbRunCli from src.debugger
+
+test "udb breakpoint parsing, file matching, and formatting helpers" {
+    assert(udbIsDigits("123"))
+    assert(!udbIsDigits(""))
+    assert(!udbIsDigits("12a"))
+
+    assert(udbBaseName("/a/b/app.up") == "app.up")
+    assert(udbBaseName("app.up") == "app.up")
+
+    assert(udbFileMatches("", "/tmp/app.up"))
+    assert(udbFileMatches("/tmp/app.up", "/tmp/app.up"))
+    assert(udbFileMatches("app.up", "/tmp/demo/app.up"))
+    assert(udbFileMatches("other/app.up", "/tmp/demo/app.up"))
+    assert(!udbFileMatches("other.up", "/tmp/demo/app.up"))
+
+    assert(udbShellQuote("abc") == "'abc'")
+    assert(udbShellQuote("a'b") == "'a'\"'\"'b'")
+
+    assert(udbFormatDelta(10, 4) == "+6")
+    assert(udbFormatDelta(2, 5) == "-3")
+    assert(udbPadLeft("7", 4) == "   7")
+    assert(udbPadLeft("12345", 4) == "12345")
+
+    b1 = udbParseBreakSpec("42", "app.up")
+    assert(b1.valid && b1.file == "app.up" && b1.line == 42 && b1.fn == "" && b1.cond == "")
+
+    b2 = udbParseBreakSpec("math.up:15 if x > 10", "app.up")
+    assert(b2.valid && b2.file == "math.up" && b2.line == 15 && b2.cond == "x > 10")
+
+    b3 = udbParseBreakSpec("compute if n == 5", "app.up")
+    assert(b3.valid && b3.fn == "compute" && b3.line == 0 && b3.cond == "n == 5")
+
+    bBad1 = udbParseBreakSpec("", "app.up")
+    assert(!bBad1.valid)
+    bBad2 = udbParseBreakSpec(" if x == 1", "app.up")
+    assert(!bBad2.valid)
+    bBad3 = udbParseBreakSpec("0", "app.up")
+    assert(!bBad3.valid)
+    bBad4 = udbParseBreakSpec("app.up:abc", "app.up")
+    assert(!bBad4.valid)
+    bBad5 = udbParseBreakSpec("app.up:0", "app.up")
+    assert(!bBad5.valid)
+
+    assert(udbFormatHandleVal("Node", 0, 0) == "nil")
+    assert(udbFormatHandleVal("List<int>", 16, 3).contains("len=3"))
+    assert(udbFormatHandleVal("List<int>", 16, -1).contains("freed"))
+    assert(udbFormatHandleVal("Map<str,int>", 32, 2).contains("len=2"))
+    assert(udbFormatHandleVal("Map<str,int>", 32, -1).contains("freed"))
+    assert(udbFormatHandleVal("Node", 48, 1).contains("alive"))
+    assert(udbFormatHandleVal("Node", 48, 0).contains("freed"))
+
+    assert(udbFormatLocal("a", "int", 0, 7, 0.0, "", 0) == "a: int = 7")
+    assert(udbFormatLocal("f", "float", 1, 0, 2.5, "", 0) == "f: float = 2.5")
+    assert(udbFormatLocal("ok", "bool", 2, 1, 0.0, "", 0) == "ok: bool = true")
+    assert(udbFormatLocal("noOk", "bool", 2, 0, 0.0, "", 0) == "noOk: bool = false")
+    assert(udbFormatLocal("s", "str", 3, 0, 0.0, "hi", 0) == "s: str = \"hi\"")
+    assert(udbFormatLocal("nd", "Node", 4, 64, 0.0, "", 1).contains("<Node"))
+
+    src = "line1\nline2\nline3\nline4\nline5"
+    win = udbFormatSourceWindow(src, 3, 3, 1, [2, 3])
+    assert(win.contains(" * ") && win.contains("*->") && win.contains("line4"))
+    win2 = udbFormatSourceWindow(src, 1, 1, 2, list<int>())
+    assert(win2.contains(" ->"))
+}
+
+test "udb expression and conditional breakpoint evaluator" {
+    assert(udbIsIntLit("0") && udbIsIntLit("-42") && !udbIsIntLit("") && !udbIsIntLit("-") && !udbIsIntLit("1a"))
+    assert(udbIsFloatLit("3.14") && udbIsFloatLit("-0.5") && !udbIsFloatLit("3") && !udbIsFloatLit("1.2.3") && !udbIsFloatLit("1.a"))
+
+    vn = ["x", "y", "f", "ok", "msg", "xs", "nd", "dead"]
+    vt = ["int", "int", "float", "bool", "str", "List<int>", "Node", "Node"]
+    vk = [0, 0, 1, 2, 3, 4, 4, 4]
+    vi = [10, 3, 0, 1, 0, 100, 200, 300]
+    vf = [0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+    vs = ["", "", "", "", "hello", "", "", ""]
+    vx = [0, 0, 0, 0, 0, 4, 1, 0]
+
+    assert(udbLookupVar("msg", vn) == 4)
+    assert(udbLookupVar("missing", vn) == -1)
+
+    assert(udbEvalAtom("", vn, vt, vk, vi, vf, vs, vx) == "<empty>")
+    assert(udbEvalAtom("true", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalAtom("\"abc\"", vn, vt, vk, vi, vf, vs, vx) == "\"abc\"")
+    assert(udbEvalAtom("x", vn, vt, vk, vi, vf, vs, vx) == "10")
+    assert(udbEvalAtom("f", vn, vt, vk, vi, vf, vs, vx) == "2.5")
+    assert(udbEvalAtom("ok", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalAtom("msg", vn, vt, vk, vi, vf, vs, vx) == "\"hello\"")
+    assert(udbEvalAtom("missing", vn, vt, vk, vi, vf, vs, vx).startsWith("<undefined"))
+    assert(udbEvalAtom("len(msg)", vn, vt, vk, vi, vf, vs, vx) == "5")
+    assert(udbEvalAtom("len(xs)", vn, vt, vk, vi, vf, vs, vx) == "4")
+    assert(udbEvalAtom("len(x)", vn, vt, vk, vi, vf, vs, vx).contains("unsupported"))
+    assert(udbEvalAtom("len(missing)", vn, vt, vk, vi, vf, vs, vx).startsWith("<undefined"))
+    assert(udbEvalAtom("is_alive(xs)", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalAtom("is_alive(nd)", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalAtom("is_alive(dead)", vn, vt, vk, vi, vf, vs, vx) == "false")
+    assert(udbEvalAtom("is_alive(x)", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalAtom("is_alive(missing)", vn, vt, vk, vi, vf, vs, vx).startsWith("<undefined"))
+
+    assert(udbEvalExpr("x + y", vn, vt, vk, vi, vf, vs, vx) == "13")
+    assert(udbEvalExpr("x - y", vn, vt, vk, vi, vf, vs, vx) == "7")
+    assert(udbEvalExpr("x * y", vn, vt, vk, vi, vf, vs, vx) == "30")
+    assert(udbEvalExpr("x / y", vn, vt, vk, vi, vf, vs, vx) == "3")
+    assert(udbEvalExpr("x % y", vn, vt, vk, vi, vf, vs, vx) == "1")
+    assert(udbEvalExpr("x / 0", vn, vt, vk, vi, vf, vs, vx).contains("division by zero"))
+    assert(udbEvalExpr("x % 0", vn, vt, vk, vi, vf, vs, vx).contains("modulo by zero"))
+    assert(udbEvalExpr("f + 1.5", vn, vt, vk, vi, vf, vs, vx) == "4")
+    assert(udbEvalExpr("f - 0.5", vn, vt, vk, vi, vf, vs, vx) == "2")
+    assert(udbEvalExpr("f * 2.0", vn, vt, vk, vi, vf, vs, vx) == "5")
+    assert(udbEvalExpr("f / 0.5", vn, vt, vk, vi, vf, vs, vx) == "5")
+    assert(udbEvalExpr("f / 0.0", vn, vt, vk, vi, vf, vs, vx).contains("division by zero"))
+
+    assert(udbEvalExpr("x == 10", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("x != 5", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("x <= 10", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("x >= 10", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("y < x", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("x > y", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("msg == \"hello\"", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("msg != \"world\"", vn, vt, vk, vi, vf, vs, vx) == "true")
+    assert(udbEvalExpr("missing == 1", vn, vt, vk, vi, vf, vs, vx) == "false")
+
+    assert(udbEvalCond("", vn, vt, vk, vi, vf, vs, vx))
+    assert(udbEvalCond("x > 5", vn, vt, vk, vi, vf, vs, vx))
+    assert(!udbEvalCond("x < 5", vn, vt, vk, vi, vf, vs, vx))
+    assert(!udbEvalCond("0", vn, vt, vk, vi, vf, vs, vx))
+
+    rt = udbRuntimeSource()
+    assert(rt.contains("func __udb_pause("))
+    assert(udbFindUpxBin() != "")
+}
+
+test "udb CLI end-to-end native debugging: breakpoints, step over/into/out, watchpoints, and memory" {
+    assert(udbRunCli(["up", "debug", "--help"], 2) == 0)
+    assert(udbRunCli(["up", "debug"], 2) == 1)
+    assert(udbRunCli(["up", "debug", "--bad-flag"], 2) == 1)
+    assert(udbRunCli(["up", "debug", "/tmp/does_not_exist_udb_999.up"], 2) == 1)
+
+    tmpDir = "/tmp/up-udb-test"
+    file.mkdir(tmpDir)
+    sample = tmpDir + "/sample.up"
+    code = """class Box {
+    val: int
+    func init(v: int) {
+        this.val = v
+    }
+}
+
+func sumScaled(n: int) -> int {
+    acc = 0
+    for i in range(n) {
+        acc += i * 2
+    }
+    return acc
+}
+
+func main() {
+    xs = [1, 2, 3, 4]
+    bx = Box(99)
+    total = sumScaled(5)
+    total = total + bx.val
+    label = "res=" + str(total)
+    print(label, len(xs))
+}
+"""
+    file.writeAll(sample, code)
+
+    # Full interactive scripted session via udbRunCli (in-process CLI coverage!)
+    batch = "h; l; b sumScaled; b 11 if i == 3; bl; c; bt; lv; c; lv; p acc + i; fin; lv; mem; mem scopes; mem leaks; mem mark; w total; wl; n; mem; bd 1; wd 1; clear; u 22; c"
+    rc = udbRunCli(["up", "debug", "--native", "-b", "22", "--batch", batch, sample], 2)
+    assert(rc == 0)
+
+    # Verify --no-stop-entry with initial breakpoint and early quit
+    rc2 = udbRunCli(["up", "debug", "--no-stop-entry", "-b", "sumScaled", "--batch", "bt; q", sample], 2)
+    assert(rc2 == 0)
+
+    # Verify --vm delegation when upx binary is available
+    if file.exists("/tmp/upx-udb") || file.exists(os.env("HOME") + "/.local/bin/upx") {
+        rcVm = udbRunCli(["up", "debug", "--vm", "--no-stop-entry", "-b", "sumScaled", "--batch", "bt; lv; mem; q", sample], 2)
+        assert(rcVm == 0)
+    }
+
+    process.exec("rm -rf '" + tmpDir + "'")
+}

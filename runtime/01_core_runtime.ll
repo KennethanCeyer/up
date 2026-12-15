@@ -4799,6 +4799,55 @@ entry:
   ret i64 %v
 }
 
+define internal i64 @up_dbg_scope_top() alwaysinline {
+entry:
+  %t32 = load i32, ptr @up_g_scope_top
+  %t64 = zext i32 %t32 to i64
+  ret i64 %t64
+}
+
+define internal i64 @up_dbg_scope_slots(i64 %sc) alwaysinline {
+entry:
+  %top32 = load i32, ptr @up_g_scope_top
+  %top64 = zext i32 %top32 to i64
+  %neg = icmp slt i64 %sc, 0
+  %oob = icmp sgt i64 %sc, %top64
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %zero, label %ok
+ok:
+  %scopes = load ptr, ptr @up_g_scopes
+  %isnull = icmp eq ptr %scopes, null
+  br i1 %isnull, label %zero, label %rd
+rd:
+  %idx = trunc i64 %sc to i32
+  %lp = getelementptr %UpScope, ptr %scopes, i32 %idx, i32 1
+  %v = load i64, ptr %lp
+  ret i64 %v
+zero:
+  ret i64 0
+}
+
+define internal i64 @up_dbg_scope_strs(i64 %sc) alwaysinline {
+entry:
+  %top32 = load i32, ptr @up_g_scope_top
+  %top64 = zext i32 %top32 to i64
+  %neg = icmp slt i64 %sc, 0
+  %oob = icmp sgt i64 %sc, %top64
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %zero, label %ok
+ok:
+  %scopes = load ptr, ptr @up_g_scopes
+  %isnull = icmp eq ptr %scopes, null
+  br i1 %isnull, label %zero, label %rd
+rd:
+  %idx = trunc i64 %sc to i32
+  %lp = getelementptr %UpScope, ptr %scopes, i32 %idx, i32 4
+  %v = load i64, ptr %lp
+  ret i64 %v
+zero:
+  ret i64 0
+}
+
 define internal i64 @up_checked_sdiv(i64 %a, i64 %b, i32 %line, i32 %col) alwaysinline {
 entry:
   %z = icmp eq i64 %b, 0

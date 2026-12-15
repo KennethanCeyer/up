@@ -175,6 +175,8 @@ class Codegen {
     wasmLeaf32: Map<str, int>
     wasmSmallIntVars: Map<str, int>
     localConstListLen: Map<str, str>
+    debugMode: bool
+    curDebugFn: bool
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -256,6 +258,8 @@ class Codegen {
         this.wasmLeaf32 = Map<str, int>()
         this.wasmSmallIntVars = Map<str, int>()
         this.localConstListLen = Map<str, str>()
+        this.debugMode = false
+        this.curDebugFn = false
         for ni in range(len(p.nodes)) {
             if p.nodes[ni].kind == NodeKind.TryCatch {
                 this.wasmHasTryCatch = true
@@ -1500,6 +1504,93 @@ class Codegen {
         this.emit("store i64 " + nv + ", ptr " + p)
     }
 
+    func emitDbgSyncVars() {
+        this.emit("call void @up_dbg_vars_clear()")
+        seen = Map<str, int>()
+        i = len(this.scopeVarStack) - 1
+        while i >= 0 {
+            vn = this.scopeVarStack[i]
+            i -= 1
+            if seen.has(vn) || vn.startsWith("__") || !this.isVarActive(vn) { continue }
+            if !this.varPtrs.has(vn) || !this.varTypes.has(vn) { continue }
+            seen[vn] = 1
+            ap = this.varPtrs[vn]
+            vt = this.varTypes[vn]
+            lt = this.llvmTy(vt)
+            if lt != "i64" && lt != "double" && lt != "i1" && lt != "ptr" { continue }
+            nsym = this.internStr(vn)
+            tsym = this.internStr(vt)
+            lv = this.nextTmp()
+            this.emit(lv + " = load " + lt + ", ptr " + ap)
+            if lt == "double" {
+                this.emit("call void @up_dbg_var_float(ptr " + nsym + ", ptr " + tsym + ", double " + lv + ")")
+            } else if lt == "i1" {
+                this.emit("call void @up_dbg_var_bool(ptr " + nsym + ", ptr " + tsym + ", i1 " + lv + ")")
+            } else if lt == "ptr" {
+                this.emit("call void @up_dbg_var_str(ptr " + nsym + ", ptr " + tsym + ", ptr " + lv + ")")
+            } else {
+                baseVt = this.stripOpt(vt)
+                isH = this.isHeapHandle(baseVt) || baseVt.startsWith("Weak<") || baseVt.startsWith("Frozen<")
+                if isH {
+                    a8 = this.nextTmp()
+                    this.emit(a8 + " = call i8 @up_is_alive(i64 " + lv + ")")
+                    isList = baseVt.startsWith("List<") || this.tc.isFixedArray(baseVt)
+                    isMap = baseVt.startsWith("Map<") || baseVt.startsWith("Set<")
+                    if isList || isMap {
+                        exPtr = this.nextTmp()
+                        this.emitAlloca(exPtr + " = alloca i64")
+                        this.emit("store i64 -1, ptr " + exPtr)
+                        acmp = this.nextTmp()
+                        this.emit(acmp + " = icmp ne i8 " + a8 + ", 0")
+                        lAlive = this.nextLbl("dbga")
+                        lDone = this.nextLbl("dbgd")
+                        this.emit("br i1 " + acmp + ", label %" + lAlive + ", label %" + lDone)
+                        this.body.append(lAlive + ":\n")
+                        lnv = this.nextTmp()
+                        if isList {
+                            this.emit(lnv + " = call i64 @up_list_len(i64 " + lv + ", i32 0, i32 0)")
+                        } else {
+                            this.emit(lnv + " = call i64 @up_gmap_len(i64 " + lv + ")")
+                        }
+                        this.emit("store i64 " + lnv + ", ptr " + exPtr)
+                        this.emit("br label %" + lDone)
+                        this.body.append(lDone + ":\n")
+                        exVal = this.nextTmp()
+                        this.emit(exVal + " = load i64, ptr " + exPtr)
+                        this.emit("call void @up_dbg_var_handle(ptr " + nsym + ", ptr " + tsym + ", i64 " + lv + ", i64 " + exVal + ")")
+                    } else {
+                        a64 = this.nextTmp()
+                        this.emit(a64 + " = zext i8 " + a8 + " to i64")
+                        this.emit("call void @up_dbg_var_handle(ptr " + nsym + ", ptr " + tsym + ", i64 " + lv + ", i64 " + a64 + ")")
+                    }
+                } else {
+                    this.emit("call void @up_dbg_var_int(ptr " + nsym + ", ptr " + tsym + ", i64 " + lv + ")")
+                }
+            }
+        }
+    }
+
+    func emitDbgStep(ln: int, fn: str) {
+        if !this.curDebugFn || ln <= 0 { return }
+        fsym = this.internStr(fn)
+        cond = this.nextTmp()
+        this.emit(cond + " = call i1 @up_dbg_should_pause(ptr " + fsym + ", i64 " + str(ln) + ")")
+        lHit = this.nextLbl("dbgh")
+        lCont = this.nextLbl("dbgc")
+        this.emit("br i1 " + cond + ", label %" + lHit + ", label %" + lCont)
+        this.body.append(lHit + ":\n")
+        liveV = this.nextTmp()
+        strLiveV = this.nextTmp()
+        scTopV = this.nextTmp()
+        this.emit(liveV + " = call i64 @up_mem_live()")
+        this.emit(strLiveV + " = call i64 @up_mem_str_live()")
+        this.emit(scTopV + " = call i64 @up_dbg_scope_top()")
+        this.emitDbgSyncVars()
+        this.emit("call void @u___udb_pause(ptr " + fsym + ", i64 " + str(ln) + ", i64 " + liveV + ", i64 " + strLiveV + ", i64 " + scTopV + ")")
+        this.emit("br label %" + lCont)
+        this.body.append(lCont + ":\n")
+    }
+
     func emitCovTables() {
         m = len(this.covLines)
         if m == 0 { return }
@@ -2329,9 +2420,16 @@ entry:
         this.localConstListLen = Map<str, str>()
         this.inVersionedLoop = false
         this.curFuncReadOnly = (this.readOnlyFns.has(fn.s1) && this.readOnlyFns[fn.s1] == 1)
+        this.curDebugFn = this.debugMode && fn.file != "<udb>" && !fn.s1.startsWith("__udb_")
+        if this.curDebugFn {
+            this.curFuncReadOnly = false
+        }
         this.roDerefCache = Map<str, str>()
 
         needsSc = this.opt.needsFuncScope(fn.s1)
+        if this.debugMode && fn.s1 == "__udb_pause" {
+            needsSc = true
+        }
         if needsSc {
             this.fnScope = this.nextTmp()
             this.emit(this.fnScope + " = call i32 @up_scope_enter()")
@@ -2350,6 +2448,11 @@ entry:
         if fn.i1 == 3 && len(fn.slist) > 0 && this.varPtrs.has(fn.slist[0]) {
             this.bindVar("this", this.varPtrs[fn.slist[0]], fn.tlist[0], this.curScope)
         }
+        if this.curDebugFn {
+            fnSym = this.internStr(fn.s1)
+            flSym = this.internStr(fn.file)
+            this.emit("call void @up_dbg_enter(ptr " + fnSym + ", ptr " + flSym + ", i64 " + str(fn.line) + ")")
+        }
 
         if fn.a >= 0 {
             this.emitBlockStmts(fn.a)
@@ -2360,6 +2463,9 @@ entry:
             this.truncateCleanups(0)
             if this.fnScope != "" {
                 this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            }
+            if this.curDebugFn {
+                this.emit("call void @up_dbg_leave()")
             }
             if fn.s2 == "nil" {
                 this.emit("ret void")
@@ -2376,7 +2482,7 @@ entry:
         }
 
         hint = ""
-        if !needsSc && !this.curDirectEscape { hint = " nounwind inlinehint" }
+        if !needsSc && !this.curDirectEscape && !this.curDebugFn { hint = " nounwind inlinehint" }
         lnk = "internal"
         if this.splitMode { lnk = "dso_local" }
         this.funcs.append("define " + lnk + " " + this.llvmTy(fn.s2) + " @u_" + fn.s1 + "(")
@@ -3774,6 +3880,9 @@ entry:
         if n.kind == NodeKind.PassStmt || n.kind == NodeKind.EnumDecl { return }
         # `no <Err>`
         if n.kind == NodeKind.NoErrStmt { return }
+        if this.curDebugFn {
+            this.emitDbgStep(n.line, n.file)
+        }
         # Variable declaration / assignment
         if n.kind == NodeKind.VarAssign {
             prevHint = this.expectedListElemTy
@@ -4800,6 +4909,9 @@ entry:
                 if this.fnScope != "" {
                     this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
                 }
+                if this.curDebugFn {
+                    this.emit("call void @up_dbg_leave()")
+                }
                 this.emit("ret void")
             } else {
                 rv = this.emitExpr(n.a)
@@ -4817,6 +4929,9 @@ entry:
                         this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
                     }
                     this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+                }
+                if this.curDebugFn {
+                    this.emit("call void @up_dbg_leave()")
                 }
                 this.emit("ret " + this.llvmTy(this.curRet) + " " + rv)
             }
@@ -8137,6 +8252,258 @@ entry:
             this.emit(r + " = call i64 @up_mem_scope_regions()")
             this.lastType = "int"
             return r
+        }
+        if name == "__udb_scope_top" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_scope_top()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_scope_slots" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_scope_slots(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_scope_strs" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_scope_strs(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_depth" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_depth()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_frame_fn" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_frame_fn(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_frame_file" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_frame_file(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_frame_line" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_frame_line(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_var_count" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_var_count()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_var_name" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_var_name(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_var_type" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_var_type(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_var_kind" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_var_kind(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_var_i64" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_var_i64(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_var_f64" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call double @up_dbg_var_f64(i64 " + a0 + ")")
+            this.lastType = "float"
+            return r
+        }
+        if name == "__udb_var_ptr" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_var_ptr(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_var_extra" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_var_extra(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_get_state" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_get_state(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_set_state" && len(n.kids) == 2 {
+            a0 = this.emitExpr(n.kids[0])
+            a1 = this.emitExpr(n.kids[1])
+            this.emit("call void @up_dbg_set_state(i64 " + a0 + ", i64 " + a1 + ")")
+            this.lastType = "nil"
+            return "0"
+        }
+        if name == "__udb_get_last_cmd" {
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_get_last_cmd()")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_set_last_cmd" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            this.emit("call void @up_dbg_set_last_cmd(ptr " + a0 + ")")
+            this.lastType = "nil"
+            return "0"
+        }
+        if name == "__udb_bp_add" && len(n.kids) == 4 {
+            a0 = this.emitExpr(n.kids[0])
+            a1 = this.emitExpr(n.kids[1])
+            a2 = this.emitExpr(n.kids[2])
+            a3 = this.emitExpr(n.kids[3])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_bp_add(ptr " + a0 + ", i64 " + a1 + ", ptr " + a2 + ", ptr " + a3 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_bp_del" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_bp_del(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_bp_clear" {
+            this.emit("call void @up_dbg_bp_clear()")
+            this.lastType = "nil"
+            return "0"
+        }
+        if name == "__udb_bp_count" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_bp_count()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_bp_active" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_bp_active(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_bp_line" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_bp_line(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_bp_file" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_bp_file(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_bp_fn" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_bp_fn(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_bp_cond" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_bp_cond(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_bp_hits" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_bp_hits(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_bp_inc_hit" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            this.emit("call void @up_dbg_bp_inc_hit(i64 " + a0 + ")")
+            this.lastType = "nil"
+            return "0"
+        }
+        if name == "__udb_wp_add" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_wp_add(ptr " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_wp_del" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_wp_del(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_wp_count" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_wp_count()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_wp_active" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_wp_active(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_wp_var" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_wp_var(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_wp_last" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_wp_last(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_wp_set_last" && len(n.kids) == 2 {
+            a0 = this.emitExpr(n.kids[0])
+            a1 = this.emitExpr(n.kids[1])
+            this.emit("call void @up_dbg_wp_set_last(i64 " + a0 + ", ptr " + a1 + ")")
+            this.lastType = "nil"
+            return "0"
         }
         if name == "map_cap" && len(n.kids) == 1 {
             mv = this.emitExpr(n.kids[0])

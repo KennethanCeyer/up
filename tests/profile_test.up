@@ -1,0 +1,172 @@
+# Comprehensive unit & end-to-end tests for `up profile` (`src/profiler.up`)
+# Covers statistics (min/mean/median/p95/p99/max/stddev/CV%/geomean), snapshot persistence,
+# version comparison & regression gates, Markdown/terminal rendering, and CLI subcommands.
+
+import os
+import file
+import process
+import ProfStats, ProfCase, ProfSnapshot, ProfDiffRow, profSortFloats, profPercentile, profComputeStats, profGeomean, profDeltaPct, profClassifyDelta, profFormatDelta, profFmtMs, profPadRight, profPadLeft, profSanitizeName, profCompareSnapshots, profCountRegressions, profDiffGeomeanSpeedup, profSnapshotToJson, profSnapshotFromJson, profSaveSnapshot, profLoadSnapshot, profListSnapshots, profDeleteSnapshot, profRenderTable, profRenderDiffTable, profRenderMarkdown, profInferCategory, profExtractCases, profDiscoverFiles, profStripMainForHarness, profBaseStem, profParseFloatList, profStrGt, profRunCli from src.profiler
+
+test "profiler statistics: sort, percentiles, mean, stddev, CV%, and geomean" {
+    empty = profComputeStats(list<float>())
+    assert(empty.n == 0 && empty.meanMs == 0.0)
+    assert(profPercentile(list<float>(), 50.0) == 0.0)
+
+    one = profComputeStats([4.5])
+    assert(one.n == 1 && one.minMs == 4.5 && one.maxMs == 4.5 && one.meanMs == 4.5 && one.medianMs == 4.5 && one.stddevMs == 0.0)
+    assert(profPercentile([4.5], 95.0) == 4.5)
+
+    xs = [10.0, 2.0, 8.0, 4.0, 6.0]
+    s = profSortFloats(xs)
+    assert(s[0] == 2.0 && s[1] == 4.0 && s[2] == 6.0 && s[3] == 8.0 && s[4] == 10.0)
+    st = profComputeStats(xs)
+    assert(st.n == 5)
+    assert(st.minMs == 2.0)
+    assert(st.maxMs == 10.0)
+    assert(st.meanMs == 6.0)
+    assert(st.medianMs == 6.0)
+    assert(st.p95Ms > 9.0 && st.p95Ms <= 10.0)
+    assert(st.p99Ms > 9.5 && st.p99Ms <= 10.0)
+    assert(st.stddevMs > 3.1 && st.stddevMs < 3.2)
+    assert(st.cvPct > 50.0 && st.cvPct < 55.0)
+
+    evenSt = profComputeStats([1.0, 2.0, 3.0, 4.0])
+    assert(evenSt.medianMs == 2.5)
+
+    assert(profGeomean(list<float>()) == 1.0)
+    gm = profGeomean([2.0, 8.0])
+    assert(gm > 3.99 && gm < 4.01)
+
+    assert(profDeltaPct(10.0, 8.0) == -20.0)
+    assert(profDeltaPct(10.0, 12.0) == 20.0)
+    assert(profDeltaPct(0.0, 0.0) == 0.0)
+    assert(profDeltaPct(0.0, 5.0) == 100.0)
+    assert(profClassifyDelta(-6.0, 5.0) == "FASTER")
+    assert(profClassifyDelta(6.0, 5.0) == "SLOWER")
+    assert(profClassifyDelta(1.5, 5.0) == "SAME")
+    assert(profFormatDelta(12.34) == "+12.3%")
+    assert(profFormatDelta(-7.5) == "-7.5%")
+    assert(profFormatDelta(0.01) == "0.0%")
+    assert(profFmtMs(150.26) == "150.3")
+    assert(profFmtMs(12.346) == "12.35")
+    assert(profFmtMs(0.1234) == "0.123")
+    assert(profPadRight("hi", 5) == "hi   ")
+    assert(profPadRight("hello", 3) == "hello")
+    assert(profPadLeft("7", 4) == "   7")
+    assert(profPadLeft("12345", 3) == "12345")
+    assert(profStrGt("b", "a") && !profStrGt("a", "b") && profStrGt("ab", "a"))
+    assert(profSanitizeName("../v1.0/bad name") == "_v1.0_bad_name")
+    assert(profSanitizeName("...") == "snapshot")
+}
+
+test "profiler snapshot JSON roundtrip, diffing, regression counts, and rendering" {
+    dir = "/tmp/up-prof-unit-snaps"
+    file.mkdir(dir)
+    c1 = ProfCase("compute", "int_loop", "f.up", profComputeStats([10.0, 10.2, 9.8]), 120.0, 65536, 1024.0, 0)
+    c2 = ProfCase("memory", "scope_tree", "f.up", profComputeStats([5.0, 5.0, 5.0]), 120.0, 65536, 2048.0, 0)
+    cOld = ProfCase("legacy", "removed_case", "f.up", profComputeStats([2.0, 2.0]), 100.0, 40960, 512.0, 0)
+    baseSnap = ProfSnapshot("v1", "2026-12-15T00:00:00Z", "aaa111", "main", "up 0.1.0", "native", "O3", 3, 1, "linux", "test-cpu", [c1, c2, cOld])
+
+    h1 = ProfCase("compute", "int_loop", "f.up", profComputeStats([8.0, 8.0, 8.0]), 110.0, 65536, 1024.0, 0)
+    h2 = ProfCase("memory", "scope_tree", "f.up", profComputeStats([6.0, 6.0, 6.0]), 115.0, 65536, 2560.0, 0)
+    hNew = ProfCase("stdlib", "new_case", "f.up", profComputeStats([1.5, 1.5]), 115.0, 65536, 1024.0, 0)
+    headSnap = ProfSnapshot("v2", "2026-12-15T01:00:00Z", "bbb222", "main", "up 0.1.0", "native", "O3", 3, 1, "linux", "test-cpu", [h1, h2, hNew])
+
+    saved1 = profSaveSnapshot(dir, baseSnap)
+    saved2 = profSaveSnapshot(dir, headSnap)
+    assert(file.exists(saved1) && file.exists(saved2))
+
+    loadedOpt = profLoadSnapshot(dir, "v1")
+    assert(loadedOpt != nil)
+    loaded = loadedOpt as ProfSnapshot
+    assert(loaded.name == "v1" && loaded.gitCommit == "aaa111" && len(loaded.cases) == 3)
+    assert(profLoadSnapshot(dir, "does-not-exist") == nil)
+
+    names = profListSnapshots(dir)
+    assert(len(names) >= 2)
+
+    rows = profCompareSnapshots(baseSnap, headSnap, 5.0)
+    assert(len(rows) == 4)
+    assert(rows[0].status == "FASTER")
+    assert(rows[1].status == "SLOWER")
+    assert(rows[2].status == "NEW")
+    assert(rows[3].status == "REMOVED")
+    assert(profCountRegressions(rows) == 1)
+    assert(profDiffGeomeanSpeedup(rows) > 1.0)
+
+    tbl = profRenderTable(headSnap)
+    assert(tbl.contains("int_loop") && tbl.contains("scope_tree"))
+    dtbl = profRenderDiffTable("v1", "v2", rows, 5.0)
+    assert(dtbl.contains("FASTER") && dtbl.contains("SLOWER") && dtbl.contains("NEW") && dtbl.contains("REMOVED"))
+    md = profRenderMarkdown(headSnap, baseSnap, rows)
+    assert(md.contains("## Profile Snapshot: `v2`") && md.contains("### Delta vs Baseline (`v1`"))
+
+    assert(profDeleteSnapshot(dir, "v1"))
+    assert(!profDeleteSnapshot(dir, "v1"))
+    assert(profDeleteSnapshot(dir, "v2"))
+}
+
+test "profiler case extraction, file discovery, and CLI subcommands" {
+    assert(profInferCategory("prof_compute_add") == "compute")
+    assert(profInferCategory("bench_map_get") == "map")
+    assert(profInferCategory("simple") == "general")
+    assert(profBaseStem("/a/b/foo_prof.up") == "foo_prof")
+    assert(profStripMainForHarness("func a() {}\nfunc main() { a() }") == "func a() {}")
+    fl = profParseFloatList("1.25, 2.5, 3.75")
+    assert(len(fl) == 3 && fl[0] == 1.25 && fl[2] == 3.75)
+
+    sampleSrc = """@profile("math")
+func prof_math_sum() {
+    s = 0
+    for i in range(1000) { s += i }
+    assert(s == 499500)
+}
+
+func prof_str_len() {
+    assert(len("hello") == 5)
+}
+"""
+    work = "/tmp/up-prof-cli-test"
+    file.mkdir(work)
+    profFile = work + "/mini_prof.up"
+    file.writeAll(profFile, sampleSrc)
+    cases = profExtractCases(sampleSrc, profFile)
+    assert(len(cases) == 2 && cases[0] == "math|prof_math_sum" && cases[1] == "str|prof_str_len")
+
+    disc = profDiscoverFiles([work])
+    assert(len(disc) >= 1 && disc[0].endsWith("mini_prof.up"))
+
+    # Whole-file sample with main()
+    wholeFile = work + "/whole_prog.up"
+    file.writeAll(wholeFile, "func main() {\n    s = 0\n    for i in range(5000) { s += i }\n    assert(s > 0)\n}\n")
+
+    snapDir = work + "/snaps"
+    mdPath = work + "/report.md"
+    jsonPath = work + "/report.json"
+
+    assert(profRunCli(["up", "profile", "--help"], 2) == 0)
+    assert(profRunCli(["up", "profile", "save", "snap_a", "-n", "3", "-w", "1", "-O2", "--dir", snapDir, "--json", jsonPath, profFile], 2) == 0)
+    assert(file.exists(jsonPath))
+    assert(profRunCli(["up", "profile", "save", "snap_b", "-n", "3", "-w", "1", "-O2", "-f", "math", "--threshold", "5.0", "--dir", snapDir, "--baseline", "snap_a", "--md", mdPath, profFile], 2) == 0)
+    assert(file.exists(mdPath) && file.readAll(mdPath).contains("prof_math_sum"))
+    assert(profRunCli(["up", "profile", "run", "-n", "2", "-w", "0", "-O0", "--no-cache", "--dir", snapDir, wholeFile], 2) == 0)
+    assert(profRunCli(["up", "profile", "run", "-n", "2", "-w", "0", "-O2", "--target", "wasm32-wasi", "--dir", snapDir, profFile], 2) == 0)
+    assert(profRunCli(["up", "profile", "run", "-n", "2", "-w", "0", "-O2", "--target", "wasm32-wasi", "--dir", snapDir, wholeFile], 2) == 0)
+    assert(profRunCli(["up", "profile", "list", "--dir", snapDir], 2) == 0)
+    assert(profRunCli(["up", "profile", "show", "snap_a", "--dir", snapDir, "--md", work + "/show.md"], 2) == 0)
+    assert(profRunCli(["up", "profile", "compare", "snap_a", "snap_b", "--dir", snapDir, "--md", work + "/diff.md"], 2) == 0)
+    # Regression gate exit code 2 test
+    regBase = ProfSnapshot("reg_base", "2026-12-15T00:00:00Z", "aaa", "main", "up 0.1.0", "native", "O3", 3, 1, "linux", "cpu", [ProfCase("c", "k", "f.up", profComputeStats([1.0, 1.0]), 10.0, 1024, 512.0, 0)])
+    regHead = ProfSnapshot("reg_head", "2026-12-15T00:01:00Z", "bbb", "main", "up 0.1.0", "native", "O3", 3, 1, "linux", "cpu", [ProfCase("c", "k", "f.up", profComputeStats([2.0, 2.0]), 10.0, 1024, 512.0, 0)])
+    _ = profSaveSnapshot(snapDir, regBase)
+    _ = profSaveSnapshot(snapDir, regHead)
+    assert(profRunCli(["up", "profile", "compare", "reg_base", "reg_head", "--threshold", "5.0", "--fail-on-regression", "--dir", snapDir], 2) == 2)
+    assert(profRunCli(["up", "profile", "delete", "reg_base", "--dir", snapDir], 2) == 0)
+    assert(profRunCli(["up", "profile", "delete", "reg_head", "--dir", snapDir], 2) == 0)
+    assert(profRunCli(["up", "profile", "delete", "snap_a", "--dir", snapDir], 2) == 0)
+    assert(profRunCli(["up", "profile", "delete", "snap_b", "--dir", snapDir], 2) == 0)
+    assert(profRunCli(["up", "profile", "delete", "missing_snap", "--dir", snapDir], 2) == 1)
+    assert(profRunCli(["up", "profile", "show", "missing_snap", "--dir", snapDir], 2) == 1)
+    assert(profRunCli(["up", "profile", "compare", "missing_a", "missing_b", "--dir", snapDir], 2) == 1)
+    assert(profRunCli(["up", "profile", "list", "--dir", work + "/empty_dir"], 2) == 0)
+}

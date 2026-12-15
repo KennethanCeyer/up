@@ -1,0 +1,1135 @@
+# Self-hosted up interactive debugger (udb)
+# Supports native LLVM-instrumented debugging and delegation to the upx VM debugger.
+
+import os
+import io
+import file
+import process
+import crypto
+import compCacheDir, compBuildDebug from compiler
+
+class UdbBreakSpec {
+    file: str
+    line: int
+    fn: str
+    cond: str
+    valid: bool
+    err: str
+
+    func init(file: str, line: int, fn: str, cond: str, valid: bool, err: str) {
+        this.file = file
+        this.line = line
+        this.fn = fn
+        this.cond = cond
+        this.valid = valid
+        this.err = err
+    }
+}
+
+func udbIsDigits(s: str) -> bool {
+    if len(s) == 0 { return false }
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b < 48 || b > 57 { return false }
+    }
+    return true
+}
+
+func udbBaseName(p: str) -> str {
+    n = len(p)
+    i = n - 1
+    while i >= 0 {
+        if p.byteAt(i) == 47 {
+            return p.slice(i + 1, n)
+        }
+        i -= 1
+    }
+    return p
+}
+
+func udbFileMatches(bpFile: str, curFile: str) -> bool {
+    if bpFile == "" || bpFile == curFile { return true }
+    if curFile.endsWith("/" + bpFile) { return true }
+    return udbBaseName(bpFile) == udbBaseName(curFile)
+}
+
+func udbShellQuote(s: str) -> str {
+    sb = StrBuf()
+    sb.append("'")
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 39 {
+            sb.append("'\"'\"'")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    sb.append("'")
+    return sb.str()
+}
+
+func udbFormatDelta(cur: int, prev: int) -> str {
+    d = cur - prev
+    if d >= 0 { return "+" + str(d) }
+    return str(d)
+}
+
+func udbPadLeft(s: str, width: int) -> str {
+    if len(s) >= width { return s }
+    sb = StrBuf()
+    for i in range(width - len(s)) {
+        sb.append(" ")
+    }
+    sb.append(s)
+    return sb.str()
+}
+
+func udbParseBreakSpec(rawArg: str, defaultFile: str) -> UdbBreakSpec {
+    s = rawArg.trim()
+    if s == "" {
+        return UdbBreakSpec("", 0, "", "", false, "usage: break <line | file:line | func> [if <cond>]")
+    }
+    cond = ""
+    ifPos = s.indexOf(" if ")
+    if ifPos >= 0 {
+        cond = s.slice(ifPos + 4, len(s)).trim()
+        s = s.slice(0, ifPos).trim()
+    }
+    if s == "" || s.startsWith("if ") {
+        return UdbBreakSpec("", 0, "", "", false, "missing breakpoint location")
+    }
+    if udbIsDigits(s) {
+        ln = s.toInt()
+        if ln <= 0 {
+            return UdbBreakSpec("", 0, "", "", false, "line number must be positive")
+        }
+        return UdbBreakSpec(defaultFile, ln, "", cond, true, "")
+    }
+    colonPos = s.indexOf(":")
+    if colonPos >= 0 {
+        fPart = s.slice(0, colonPos).trim()
+        lPart = s.slice(colonPos + 1, len(s)).trim()
+        if fPart == "" || !udbIsDigits(lPart) {
+            return UdbBreakSpec("", 0, "", "", false, "invalid file:line breakpoint: " + s)
+        }
+        ln = lPart.toInt()
+        if ln <= 0 {
+            return UdbBreakSpec("", 0, "", "", false, "line number must be positive")
+        }
+        return UdbBreakSpec(fPart, ln, "", cond, true, "")
+    }
+    if s.contains(" ") {
+        return UdbBreakSpec("", 0, "", "", false, "invalid breakpoint target: " + s)
+    }
+    return UdbBreakSpec("", 0, s, cond, true, "")
+}
+
+func udbFormatHandleVal(ty: str, h: int, ex: int) -> str {
+    if h == 0 { return "nil" }
+    hx = "0x" + format("{:x}", h)
+    if ty.startsWith("List<") || ty.startsWith("Array[") {
+        if ex < 0 { return "[freed handle=" + hx + "]" }
+        return "[len=" + str(ex) + ", handle=" + hx + ", alive]"
+    }
+    if ty.startsWith("Map<") || ty.startsWith("Set<") {
+        if ex < 0 { return "{freed handle=" + hx + "}" }
+        return "{len=" + str(ex) + ", handle=" + hx + ", alive}"
+    }
+    st = "freed"
+    if ex != 0 { st = "alive" }
+    return "<" + ty + " handle=" + hx + " " + st + ">"
+}
+
+func udbFormatLocal(name: str, ty: str, kind: int, iv: int, fv: float, sv: str, ex: int) -> str {
+    valStr = ""
+    if kind == 0 { valStr = str(iv) }
+    else if kind == 1 { valStr = str(fv) }
+    else if kind == 2 {
+        if iv != 0 { valStr = "true" }
+        else { valStr = "false" }
+    } else if kind == 3 {
+        valStr = "\"" + sv + "\""
+    } else {
+        valStr = udbFormatHandleVal(ty, iv, ex)
+    }
+    return name + ": " + ty + " = " + valStr
+}
+
+func udbLookupVar(name: str, vnames: list<str>) -> int {
+    for i in range(len(vnames)) {
+        if vnames[i] == name { return i }
+    }
+    return -1
+}
+
+func udbIsIntLit(s: str) -> bool {
+    if len(s) == 0 { return false }
+    st = 0
+    if s.byteAt(0) == 45 {
+        if len(s) == 1 { return false }
+        st = 1
+    }
+    for i in range(st, len(s)) {
+        b = s.byteAt(i)
+        if b < 48 || b > 57 { return false }
+    }
+    return true
+}
+
+func udbIsFloatLit(s: str) -> bool {
+    if !s.contains(".") { return false }
+    st = 0
+    if len(s) > 0 && s.byteAt(0) == 45 { st = 1 }
+    dots = 0
+    digits = 0
+    for i in range(st, len(s)) {
+        b = s.byteAt(i)
+        if b == 46 { dots += 1 }
+        else if b >= 48 && b <= 57 { digits += 1 }
+        else { return false }
+    }
+    return dots == 1 && digits > 0
+}
+
+func udbEvalAtom(raw: str, vnames: list<str>, vtypes: list<str>, vkinds: list<int>, vi64: list<int>, vf64: list<float>, vstr: list<str>, vextra: list<int>) -> str {
+    e = raw.trim()
+    if e == "" { return "<empty>" }
+    if e == "true" || e == "false" || e == "nil" { return e }
+    if len(e) >= 2 && e.startsWith("\"") && e.endsWith("\"") { return e }
+    if udbIsIntLit(e) || udbIsFloatLit(e) { return e }
+    if e.startsWith("len(") && e.endsWith(")") {
+        inner = e.slice(4, len(e) - 1).trim()
+        idx = udbLookupVar(inner, vnames)
+        if idx < 0 { return "<undefined: " + inner + ">" }
+        if vkinds[idx] == 3 { return str(len(vstr[idx])) }
+        if vkinds[idx] == 4 { return str(vextra[idx]) }
+        return "<len unsupported for " + vtypes[idx] + ">"
+    }
+    if e.startsWith("is_alive(") && e.endsWith(")") {
+        inner = e.slice(9, len(e) - 1).trim()
+        idx = udbLookupVar(inner, vnames)
+        if idx < 0 { return "<undefined: " + inner + ">" }
+        if vkinds[idx] == 4 {
+            ty = vtypes[idx]
+            if ty.startsWith("List<") || ty.startsWith("Array[") || ty.startsWith("Map<") || ty.startsWith("Set<") {
+                if vextra[idx] >= 0 { return "true" }
+                return "false"
+            }
+            if vextra[idx] != 0 { return "true" }
+            return "false"
+        }
+        return "true"
+    }
+    idx = udbLookupVar(e, vnames)
+    if idx < 0 { return "<undefined: " + e + ">" }
+    k = vkinds[idx]
+    if k == 0 { return str(vi64[idx]) }
+    if k == 1 { return str(vf64[idx]) }
+    if k == 2 {
+        if vi64[idx] != 0 { return "true" }
+        return "false"
+    }
+    if k == 3 { return "\"" + vstr[idx] + "\"" }
+    return udbFormatHandleVal(vtypes[idx], vi64[idx], vextra[idx])
+}
+
+func udbFindOpOutsideQuotes(s: str, op: str) -> int {
+    inQ = false
+    n = len(s)
+    on = len(op)
+    i = 0
+    while i + on <= n {
+        b = s.byteAt(i)
+        if b == 34 { inQ = !inQ }
+        if !inQ && s.slice(i, i + on) == op {
+            if i > 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+func udbEvalExpr(raw: str, vnames: list<str>, vtypes: list<str>, vkinds: list<int>, vi64: list<int>, vf64: list<float>, vstr: list<str>, vextra: list<int>) -> str {
+    e = raw.trim()
+    cmpOps = ["==", "!=", "<=", ">=", "<", ">"]
+    for ci in range(len(cmpOps)) {
+        op = cmpOps[ci]
+        pos = udbFindOpOutsideQuotes(e, op)
+        if pos > 0 {
+            lv = udbEvalExpr(e.slice(0, pos), vnames, vtypes, vkinds, vi64, vf64, vstr, vextra)
+            rv = udbEvalExpr(e.slice(pos + len(op), len(e)), vnames, vtypes, vkinds, vi64, vf64, vstr, vextra)
+            if lv.startsWith("<") || rv.startsWith("<") { return "false" }
+            if (udbIsIntLit(lv) || udbIsFloatLit(lv)) && (udbIsIntLit(rv) || udbIsFloatLit(rv)) {
+                lf = lv.toFloat()
+                rf = rv.toFloat()
+                res = false
+                if op == "==" { res = lf == rf }
+                else if op == "!=" { res = lf != rf }
+                else if op == "<=" { res = lf <= rf }
+                else if op == ">=" { res = lf >= rf }
+                else if op == "<" { res = lf < rf }
+                else if op == ">" { res = lf > rf }
+                if res { return "true" }
+                return "false"
+            }
+            if op == "==" {
+                if lv == rv { return "true" }
+                return "false"
+            }
+            if op == "!=" {
+                if lv != rv { return "true" }
+                return "false"
+            }
+            return "false"
+        }
+    }
+    arithOps = ["+", "-", "*", "/", "%"]
+    for ai in range(len(arithOps)) {
+        op = arithOps[ai]
+        pos = udbFindOpOutsideQuotes(e, " " + op + " ")
+        if pos > 0 {
+            lv = udbEvalAtom(e.slice(0, pos), vnames, vtypes, vkinds, vi64, vf64, vstr, vextra)
+            rv = udbEvalAtom(e.slice(pos + 3, len(e)), vnames, vtypes, vkinds, vi64, vf64, vstr, vextra)
+            if udbIsIntLit(lv) && udbIsIntLit(rv) {
+                li = lv.toInt()
+                ri = rv.toInt()
+                if op == "+" { return str(li + ri) }
+                if op == "-" { return str(li - ri) }
+                if op == "*" { return str(li * ri) }
+                if op == "/" {
+                    if ri == 0 { return "<division by zero>" }
+                    return str(li / ri)
+                }
+                if op == "%" {
+                    if ri == 0 { return "<modulo by zero>" }
+                    return str(li % ri)
+                }
+            }
+            if (udbIsIntLit(lv) || udbIsFloatLit(lv)) && (udbIsIntLit(rv) || udbIsFloatLit(rv)) {
+                lf = lv.toFloat()
+                rf = rv.toFloat()
+                if op == "+" { return str(lf + rf) }
+                if op == "-" { return str(lf - rf) }
+                if op == "*" { return str(lf * rf) }
+                if op == "/" {
+                    if rf == 0.0 { return "<division by zero>" }
+                    return str(lf / rf)
+                }
+            }
+        }
+    }
+    return udbEvalAtom(e, vnames, vtypes, vkinds, vi64, vf64, vstr, vextra)
+}
+
+func udbEvalCond(cond: str, vnames: list<str>, vtypes: list<str>, vkinds: list<int>, vi64: list<int>, vf64: list<float>, vstr: list<str>, vextra: list<int>) -> bool {
+    if cond.trim() == "" { return true }
+    v = udbEvalExpr(cond, vnames, vtypes, vkinds, vi64, vf64, vstr, vextra)
+    if v == "false" || v == "0" || v == "0.0" || v == "nil" || v == "\"\"" || v.startsWith("<") {
+        return false
+    }
+    return true
+}
+
+func udbFormatSourceWindow(src: str, curLine: int, centerLine: int, radius: int, bpLines: list<int>) -> str {
+    lines = src.split("\n")
+    total = len(lines)
+    startL = centerLine - radius
+    if startL < 1 { startL = 1 }
+    endL = centerLine + radius
+    if endL > total { endL = total }
+    bpMap = Map<int, int>()
+    for i in range(len(bpLines)) {
+        bpMap[bpLines[i]] = 1
+    }
+    sb = StrBuf()
+    ln = startL
+    while ln <= endL {
+        mark = "   "
+        isCur = ln == curLine
+        isBp = bpMap.has(ln)
+        if isCur && isBp { mark = "*->" }
+        else if isCur { mark = " ->" }
+        else if isBp { mark = " * " }
+        sb.append(mark)
+        sb.append(" ")
+        sb.append(udbPadLeft(str(ln), 4))
+        sb.append(" | ")
+        sb.append(lines[ln - 1])
+        sb.append("\n")
+        ln += 1
+    }
+    return sb.str()
+}
+
+func udbRuntimeSource() -> str {
+    sb = StrBuf()
+    sb.append("func __udb_is_digits(s: str) -> bool {\n")
+    sb.append("    if len(s) == 0 { return false }\n")
+    sb.append("    for i in range(len(s)) {\n")
+    sb.append("        b = s.byteAt(i)\n")
+    sb.append("        if b < 48 || b > 57 { return false }\n")
+    sb.append("    }\n")
+    sb.append("    return true\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_is_int(s: str) -> bool {\n")
+    sb.append("    if len(s) == 0 { return false }\n")
+    sb.append("    st = 0\n")
+    sb.append("    if s.byteAt(0) == 45 {\n")
+    sb.append("        if len(s) == 1 { return false }\n")
+    sb.append("        st = 1\n")
+    sb.append("    }\n")
+    sb.append("    for i in range(st, len(s)) {\n")
+    sb.append("        b = s.byteAt(i)\n")
+    sb.append("        if b < 48 || b > 57 { return false }\n")
+    sb.append("    }\n")
+    sb.append("    return true\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_is_float(s: str) -> bool {\n")
+    sb.append("    if !s.contains(\".\") { return false }\n")
+    sb.append("    st = 0\n")
+    sb.append("    if len(s) > 0 && s.byteAt(0) == 45 { st = 1 }\n")
+    sb.append("    dots = 0\n")
+    sb.append("    digs = 0\n")
+    sb.append("    for i in range(st, len(s)) {\n")
+    sb.append("        b = s.byteAt(i)\n")
+    sb.append("        if b == 46 { dots += 1 }\n")
+    sb.append("        else if b >= 48 && b <= 57 { digs += 1 }\n")
+    sb.append("        else { return false }\n")
+    sb.append("    }\n")
+    sb.append("    return dots == 1 && digs > 0\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_basename(p: str) -> str {\n")
+    sb.append("    n = len(p)\n")
+    sb.append("    i = n - 1\n")
+    sb.append("    while i >= 0 {\n")
+    sb.append("        if p.byteAt(i) == 47 { return p.slice(i + 1, n) }\n")
+    sb.append("        i -= 1\n")
+    sb.append("    }\n")
+    sb.append("    return p\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_file_match(bpFile: str, curFile: str) -> bool {\n")
+    sb.append("    if bpFile == \"\" || bpFile == curFile { return true }\n")
+    sb.append("    if curFile.endsWith(\"/\" + bpFile) { return true }\n")
+    sb.append("    return __udb_basename(bpFile) == __udb_basename(curFile)\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_delta(cur: int, prev: int) -> str {\n")
+    sb.append("    d = cur - prev\n")
+    sb.append("    if d >= 0 { return \"+\" + str(d) }\n")
+    sb.append("    return str(d)\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_pad(s: str, w: int) -> str {\n")
+    sb.append("    if len(s) >= w { return s }\n")
+    sb.append("    sb = StrBuf()\n")
+    sb.append("    for i in range(w - len(s)) { sb.append(\" \") }\n")
+    sb.append("    sb.append(s)\n")
+    sb.append("    return sb.str()\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_fmt_handle(ty: str, h: int, ex: int) -> str {\n")
+    sb.append("    if h == 0 { return \"nil\" }\n")
+    sb.append("    hx = \"0x\" + format(\"{:x}\", h)\n")
+    sb.append("    if ty.startsWith(\"List<\") || ty.startsWith(\"Array[\") {\n")
+    sb.append("        if ex < 0 { return \"[freed handle=\" + hx + \"]\" }\n")
+    sb.append("        return \"[len=\" + str(ex) + \", handle=\" + hx + \", alive]\"\n")
+    sb.append("    }\n")
+    sb.append("    if ty.startsWith(\"Map<\") || ty.startsWith(\"Set<\") {\n")
+    sb.append("        if ex < 0 { return \"{freed handle=\" + hx + \"}\" }\n")
+    sb.append("        return \"{len=\" + str(ex) + \", handle=\" + hx + \", alive}\"\n")
+    sb.append("    }\n")
+    sb.append("    st = \"freed\"\n")
+    sb.append("    if ex != 0 { st = \"alive\" }\n")
+    sb.append("    return \"<\" + ty + \" handle=\" + hx + \" \" + st + \">\"\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_find_var(name: str) -> int {\n")
+    sb.append("    vc = __udb_var_count()\n")
+    sb.append("    for i in range(vc) {\n")
+    sb.append("        if __udb_var_name(i) == name { return i }\n")
+    sb.append("    }\n")
+    sb.append("    return -1\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_var_val_str(idx: int) -> str {\n")
+    sb.append("    k = __udb_var_kind(idx)\n")
+    sb.append("    if k == 0 { return str(__udb_var_i64(idx)) }\n")
+    sb.append("    if k == 1 { return str(__udb_var_f64(idx)) }\n")
+    sb.append("    if k == 2 {\n")
+    sb.append("        if __udb_var_i64(idx) != 0 { return \"true\" }\n")
+    sb.append("        return \"false\"\n")
+    sb.append("    }\n")
+    sb.append("    if k == 3 { return \"\\\"\" + __udb_var_ptr(idx) + \"\\\"\" }\n")
+    sb.append("    return __udb_fmt_handle(__udb_var_type(idx), __udb_var_i64(idx), __udb_var_extra(idx))\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_eval_atom(raw: str) -> str {\n")
+    sb.append("    e = raw.trim()\n")
+    sb.append("    if e == \"\" { return \"<empty>\" }\n")
+    sb.append("    if e == \"true\" || e == \"false\" || e == \"nil\" { return e }\n")
+    sb.append("    if len(e) >= 2 && e.startsWith(\"\\\"\") && e.endsWith(\"\\\"\") { return e }\n")
+    sb.append("    if __udb_is_int(e) || __udb_is_float(e) { return e }\n")
+    sb.append("    if e.startsWith(\"len(\") && e.endsWith(\")\") {\n")
+    sb.append("        inner = e.slice(4, len(e) - 1).trim()\n")
+    sb.append("        idx = __udb_find_var(inner)\n")
+    sb.append("        if idx < 0 { return \"<undefined: \" + inner + \">\" }\n")
+    sb.append("        if __udb_var_kind(idx) == 3 { return str(len(__udb_var_ptr(idx))) }\n")
+    sb.append("        if __udb_var_kind(idx) == 4 { return str(__udb_var_extra(idx)) }\n")
+    sb.append("        return \"<len unsupported>\"\n")
+    sb.append("    }\n")
+    sb.append("    if e.startsWith(\"is_alive(\") && e.endsWith(\")\") {\n")
+    sb.append("        inner = e.slice(9, len(e) - 1).trim()\n")
+    sb.append("        idx = __udb_find_var(inner)\n")
+    sb.append("        if idx < 0 { return \"<undefined: \" + inner + \">\" }\n")
+    sb.append("        if __udb_var_kind(idx) == 4 {\n")
+    sb.append("            ty = __udb_var_type(idx)\n")
+    sb.append("            ex = __udb_var_extra(idx)\n")
+    sb.append("            if ty.startsWith(\"List<\") || ty.startsWith(\"Array[\") || ty.startsWith(\"Map<\") || ty.startsWith(\"Set<\") {\n")
+    sb.append("                if ex >= 0 { return \"true\" }\n")
+    sb.append("                return \"false\"\n")
+    sb.append("            }\n")
+    sb.append("            if ex != 0 { return \"true\" }\n")
+    sb.append("            return \"false\"\n")
+    sb.append("        }\n")
+    sb.append("        return \"true\"\n")
+    sb.append("    }\n")
+    sb.append("    idx = __udb_find_var(e)\n")
+    sb.append("    if idx < 0 { return \"<undefined: \" + e + \">\" }\n")
+    sb.append("    return __udb_var_val_str(idx)\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_find_op(s: str, op: str) -> int {\n")
+    sb.append("    inQ = false\n")
+    sb.append("    n = len(s)\n")
+    sb.append("    on = len(op)\n")
+    sb.append("    i = 0\n")
+    sb.append("    while i + on <= n {\n")
+    sb.append("        if s.byteAt(i) == 34 { inQ = !inQ }\n")
+    sb.append("        if !inQ && i > 0 && s.slice(i, i + on) == op { return i }\n")
+    sb.append("        i += 1\n")
+    sb.append("    }\n")
+    sb.append("    return -1\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_eval(raw: str) -> str {\n")
+    sb.append("    e = raw.trim()\n")
+    sb.append("    cmps = [\"==\", \"!=\", \"<=\", \">=\", \"<\", \">\"]\n")
+    sb.append("    for ci in range(len(cmps)) {\n")
+    sb.append("        op = cmps[ci]\n")
+    sb.append("        pos = __udb_find_op(e, op)\n")
+    sb.append("        if pos > 0 {\n")
+    sb.append("            lv = __udb_eval(e.slice(0, pos))\n")
+    sb.append("            rv = __udb_eval(e.slice(pos + len(op), len(e)))\n")
+    sb.append("            if lv.startsWith(\"<\") || rv.startsWith(\"<\") { return \"false\" }\n")
+    sb.append("            if (__udb_is_int(lv) || __udb_is_float(lv)) && (__udb_is_int(rv) || __udb_is_float(rv)) {\n")
+    sb.append("                lf = lv.toFloat()\n")
+    sb.append("                rf = rv.toFloat()\n")
+    sb.append("                res = false\n")
+    sb.append("                if op == \"==\" { res = lf == rf }\n")
+    sb.append("                else if op == \"!=\" { res = lf != rf }\n")
+    sb.append("                else if op == \"<=\" { res = lf <= rf }\n")
+    sb.append("                else if op == \">=\" { res = lf >= rf }\n")
+    sb.append("                else if op == \"<\" { res = lf < rf }\n")
+    sb.append("                else if op == \">\" { res = lf > rf }\n")
+    sb.append("                if res { return \"true\" }\n")
+    sb.append("                return \"false\"\n")
+    sb.append("            }\n")
+    sb.append("            if op == \"==\" {\n")
+    sb.append("                if lv == rv { return \"true\" }\n")
+    sb.append("                return \"false\"\n")
+    sb.append("            }\n")
+    sb.append("            if op == \"!=\" {\n")
+    sb.append("                if lv != rv { return \"true\" }\n")
+    sb.append("                return \"false\"\n")
+    sb.append("            }\n")
+    sb.append("            return \"false\"\n")
+    sb.append("        }\n")
+    sb.append("    }\n")
+    sb.append("    aops = [\"+\", \"-\", \"*\", \"/\", \"%\"]\n")
+    sb.append("    for ai in range(len(aops)) {\n")
+    sb.append("        op = aops[ai]\n")
+    sb.append("        pos = __udb_find_op(e, \" \" + op + \" \")\n")
+    sb.append("        if pos > 0 {\n")
+    sb.append("            lv = __udb_eval_atom(e.slice(0, pos))\n")
+    sb.append("            rv = __udb_eval_atom(e.slice(pos + 3, len(e)))\n")
+    sb.append("            if __udb_is_int(lv) && __udb_is_int(rv) {\n")
+    sb.append("                li = lv.toInt()\n")
+    sb.append("                ri = rv.toInt()\n")
+    sb.append("                if op == \"+\" { return str(li + ri) }\n")
+    sb.append("                if op == \"-\" { return str(li - ri) }\n")
+    sb.append("                if op == \"*\" { return str(li * ri) }\n")
+    sb.append("                if op == \"/\" {\n")
+    sb.append("                    if ri == 0 { return \"<division by zero>\" }\n")
+    sb.append("                    return str(li / ri)\n")
+    sb.append("                }\n")
+    sb.append("                if op == \"%\" {\n")
+    sb.append("                    if ri == 0 { return \"<modulo by zero>\" }\n")
+    sb.append("                    return str(li % ri)\n")
+    sb.append("                }\n")
+    sb.append("            }\n")
+    sb.append("            if (__udb_is_int(lv) || __udb_is_float(lv)) && (__udb_is_int(rv) || __udb_is_float(rv)) {\n")
+    sb.append("                lf = lv.toFloat()\n")
+    sb.append("                rf = rv.toFloat()\n")
+    sb.append("                if op == \"+\" { return str(lf + rf) }\n")
+    sb.append("                if op == \"-\" { return str(lf - rf) }\n")
+    sb.append("                if op == \"*\" { return str(lf * rf) }\n")
+    sb.append("                if op == \"/\" {\n")
+    sb.append("                    if rf == 0.0 { return \"<division by zero>\" }\n")
+    sb.append("                    return str(lf / rf)\n")
+    sb.append("                }\n")
+    sb.append("            }\n")
+    sb.append("        }\n")
+    sb.append("    }\n")
+    sb.append("    return __udb_eval_atom(e)\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_eval_cond(cond: str) -> bool {\n")
+    sb.append("    if cond.trim() == \"\" { return true }\n")
+    sb.append("    v = __udb_eval(cond)\n")
+    sb.append("    if v == \"false\" || v == \"0\" || v == \"0.0\" || v == \"nil\" || v == \"\\\"\\\"\" || v.startsWith(\"<\") { return false }\n")
+    sb.append("    return true\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_add_bp_spec(specRaw: str, curFile: str, silent: bool) -> nil {\n")
+    sb.append("    s = specRaw.trim()\n")
+    sb.append("    if s == \"\" {\n")
+    sb.append("        if !silent { print(\"usage: break <line | file:line | func> [if <cond>]\") }\n")
+    sb.append("        return\n")
+    sb.append("    }\n")
+    sb.append("    cond = \"\"\n")
+    sb.append("    ifPos = s.indexOf(\" if \")\n")
+    sb.append("    if ifPos >= 0 {\n")
+    sb.append("        cond = s.slice(ifPos + 4, len(s)).trim()\n")
+    sb.append("        s = s.slice(0, ifPos).trim()\n")
+    sb.append("    }\n")
+    sb.append("    bfile = \"\"\n")
+    sb.append("    bline = 0\n")
+    sb.append("    bfn = \"\"\n")
+    sb.append("    if __udb_is_digits(s) {\n")
+    sb.append("        bfile = curFile\n")
+    sb.append("        bline = s.toInt()\n")
+    sb.append("    } else if s.contains(\":\") {\n")
+    sb.append("        cp = s.indexOf(\":\")\n")
+    sb.append("        bfile = s.slice(0, cp).trim()\n")
+    sb.append("        lp = s.slice(cp + 1, len(s)).trim()\n")
+    sb.append("        if !__udb_is_digits(lp) {\n")
+    sb.append("            if !silent { print(\"invalid breakpoint: \" + s) }\n")
+    sb.append("            return\n")
+    sb.append("        }\n")
+    sb.append("        bline = lp.toInt()\n")
+    sb.append("    } else {\n")
+    sb.append("        bfn = s\n")
+    sb.append("    }\n")
+    sb.append("    id = __udb_bp_add(bfile, bline, bfn, cond)\n")
+    sb.append("    if !silent {\n")
+    sb.append("        loc = bfn + \"()\"\n")
+    sb.append("        if bline > 0 { loc = __udb_basename(bfile) + \":\" + str(bline) }\n")
+    sb.append("        extra = \"\"\n")
+    sb.append("        if cond != \"\" { extra = \" if \" + cond }\n")
+    sb.append("        print(\"Breakpoint \" + str(id) + \" set at \" + loc + extra)\n")
+    sb.append("    }\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_read_cmd() -> str {\n")
+    sb.append("    script = os.env(\"UP_UDB_SCRIPT\")\n")
+    sb.append("    if script != \"\" {\n")
+    sb.append("        parts = script.split(\";\")\n")
+    sb.append("        idx = __udb_get_state(10)\n")
+    sb.append("        if idx < len(parts) {\n")
+    sb.append("            __udb_set_state(10, idx + 1)\n")
+    sb.append("            cmd = parts[idx].trim()\n")
+    sb.append("            print(\"udb> \" + cmd)\n")
+    sb.append("            io.flush()\n")
+    sb.append("            return cmd\n")
+    sb.append("        }\n")
+    sb.append("        return \"q\"\n")
+    sb.append("    }\n")
+    sb.append("    io.print(\"udb> \")\n")
+    sb.append("    io.flush()\n")
+    sb.append("    sb = StrBuf()\n")
+    sb.append("    gotAny = false\n")
+    sb.append("    while true {\n")
+    sb.append("        b = io.readByte()\n")
+    sb.append("        if b < 0 {\n")
+    sb.append("            if !gotAny { return \"__EOF__\" }\n")
+    sb.append("            break\n")
+    sb.append("        }\n")
+    sb.append("        gotAny = true\n")
+    sb.append("        if b == 10 { break }\n")
+    sb.append("        if b != 13 { sb.appendByte(byte(b)) }\n")
+    sb.append("    }\n")
+    sb.append("    return sb.str()\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_show_list(curFile: str, curLine: int, centerLine: int) -> nil {\n")
+    sb.append("    if curFile == \"\" || !file.exists(curFile) {\n")
+    sb.append("        print(\"(source unavailable: \" + curFile + \")\")\n")
+    sb.append("        return\n")
+    sb.append("    }\n")
+    sb.append("    src = file.readAll(curFile)\n")
+    sb.append("    lines = src.split(\"\\n\")\n")
+    sb.append("    total = len(lines)\n")
+    sb.append("    st = centerLine - 3\n")
+    sb.append("    if st < 1 { st = 1 }\n")
+    sb.append("    en = centerLine + 3\n")
+    sb.append("    if en > total { en = total }\n")
+    sb.append("    bc = __udb_bp_count()\n")
+    sb.append("    ln = st\n")
+    sb.append("    while ln <= en {\n")
+    sb.append("        isBp = false\n")
+    sb.append("        for bi in range(bc) {\n")
+    sb.append("            if __udb_bp_active(bi) != 0 && __udb_bp_line(bi) == ln && __udb_file_match(__udb_bp_file(bi), curFile) {\n")
+    sb.append("                isBp = true\n")
+    sb.append("            }\n")
+    sb.append("        }\n")
+    sb.append("        mark = \"   \"\n")
+    sb.append("        if ln == curLine && isBp { mark = \"*->\" }\n")
+    sb.append("        else if ln == curLine { mark = \" ->\" }\n")
+    sb.append("        else if isBp { mark = \" * \" }\n")
+    sb.append("        print(mark + \" \" + __udb_pad(str(ln), 4) + \" | \" + lines[ln - 1])\n")
+    sb.append("        ln += 1\n")
+    sb.append("    }\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_show_mem(live: int, strLive: int, scopeTop: int) -> nil {\n")
+    sb.append("    prevL = __udb_get_state(8)\n")
+    sb.append("    prevS = __udb_get_state(9)\n")
+    sb.append("    baseL = __udb_get_state(6)\n")
+    sb.append("    baseS = __udb_get_state(7)\n")
+    sb.append("    rssKb = os.rssBytes() / 1024\n")
+    sb.append("    print(\"Memory stats (native runtime):\")\n")
+    sb.append("    print(\"  live objects : \" + str(live) + \" (step \" + __udb_delta(live, prevL) + \", baseline \" + __udb_delta(live, baseL) + \")\")\n")
+    sb.append("    print(\"  live strings : \" + str(strLive) + \" (step \" + __udb_delta(strLive, prevS) + \", baseline \" + __udb_delta(strLive, baseS) + \")\")\n")
+    sb.append("    print(\"  scope depth  : \" + str(scopeTop + 1))\n")
+    sb.append("    print(\"  process RSS  : \" + str(rssKb) + \" KiB\")\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_show_scopes(scopeTop: int) -> nil {\n")
+    sb.append("    print(\"Lexical scope ownership stack (depth=\" + str(scopeTop + 1) + \"):\")\n")
+    sb.append("    sc = 0\n")
+    sb.append("    while sc <= scopeTop {\n")
+    sb.append("        sl = __udb_scope_slots(sc)\n")
+    sb.append("        ss = __udb_scope_strs(sc)\n")
+    sb.append("        tag = \"scope[\" + str(sc) + \"]\"\n")
+    sb.append("        if sc == 0 { tag = tag + \" (root)\" }\n")
+    sb.append("        else if sc == scopeTop { tag = tag + \" (current)\" }\n")
+    sb.append("        print(\"  \" + tag + \": objects=\" + str(sl) + \", strings=\" + str(ss))\n")
+    sb.append("        sc += 1\n")
+    sb.append("    }\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_show_leaks(live: int, strLive: int, scopeTop: int) -> nil {\n")
+    sb.append("    baseL = __udb_get_state(6)\n")
+    sb.append("    baseS = __udb_get_state(7)\n")
+    sb.append("    dL = live - baseL\n")
+    sb.append("    dS = strLive - baseS\n")
+    sb.append("    status = \"CLEAN (0 leaked objects, 0 leaked strings)\"\n")
+    sb.append("    if dL > 0 || dS > 0 {\n")
+    sb.append("        status = \"ACTIVE ALLOCATIONS (\" + __udb_delta(live, baseL) + \" objects, \" + __udb_delta(strLive, baseS) + \" strings above baseline)\"\n")
+    sb.append("    }\n")
+    sb.append("    print(\"Leak report: \" + status)\n")
+    sb.append("    if dL > 0 || dS > 0 {\n")
+    sb.append("        __udb_show_scopes(scopeTop)\n")
+    sb.append("    }\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_show_help() -> nil {\n")
+    sb.append("    print(\"udb commands:\")\n")
+    sb.append("    print(\"  b <line|file:line|func> [if <cond>]  Set breakpoint\")\n")
+    sb.append("    print(\"  bl | info breakpoints                List breakpoints\")\n")
+    sb.append("    print(\"  bd <id> | clear                      Delete one or all breakpoints\")\n")
+    sb.append("    print(\"  r | c | continue                     Run / continue execution\")\n")
+    sb.append("    print(\"  n | next                             Step over (same or outer frame)\")\n")
+    sb.append("    print(\"  s | step                             Step into next statement\")\n")
+    sb.append("    print(\"  fin | finish                         Step out of current function\")\n")
+    sb.append("    print(\"  u <line> | until <line>              Run until line in current frame\")\n")
+    sb.append("    print(\"  l [line] | list                      Show source around current line\")\n")
+    sb.append("    print(\"  bt | backtrace                       Show call stack\")\n")
+    sb.append("    print(\"  lv | locals                          Show local variables\")\n")
+    sb.append("    print(\"  p <expr> | print <expr>              Evaluate expression or variable\")\n")
+    sb.append("    print(\"  w <var> | wl | wd <id>               Add, list, or delete watchpoints\")\n")
+    sb.append("    print(\"  mem | mem scopes | mem leaks | mem mark  Memory and scope diagnostics\")\n")
+    sb.append("    print(\"  h | help | q | quit                  Help or exit debugger\")\n")
+    sb.append("}\n\n")
+
+    sb.append("func __udb_pause(curFile: str, curLine: int, live: int, strLive: int, scopeTop: int) -> nil {\n")
+    sb.append("    if __udb_get_state(1) != 0 { return }\n")
+    sb.append("    __udb_set_state(1, 1)\n")
+    sb.append("    depth = __udb_depth()\n")
+    sb.append("    curFn = \"<main>\"\n")
+    sb.append("    if depth > 0 { curFn = __udb_frame_fn(depth - 1) }\n")
+    sb.append("    justEnt = __udb_get_state(5)\n")
+    sb.append("    __udb_set_state(5, 0)\n")
+    sb.append("    reason = \"\"\n")
+    sb.append("    shouldStop = false\n")
+    sb.append("    if __udb_get_state(0) == 0 {\n")
+    sb.append("        __udb_set_state(0, 1)\n")
+    sb.append("        __udb_set_state(6, live)\n")
+    sb.append("        __udb_set_state(7, strLive)\n")
+    sb.append("        __udb_set_state(8, live)\n")
+    sb.append("        __udb_set_state(9, strLive)\n")
+    sb.append("        initBps = os.env(\"UP_UDB_INIT_BREAK\")\n")
+    sb.append("        if initBps != \"\" {\n")
+    sb.append("            bparts = initBps.split(\"||\")\n")
+    sb.append("            for bi in range(len(bparts)) {\n")
+    sb.append("                if bparts[bi].trim() != \"\" {\n")
+    sb.append("                    __udb_add_bp_spec(bparts[bi], curFile, false)\n")
+    sb.append("                }\n")
+    sb.append("            }\n")
+    sb.append("        }\n")
+    sb.append("        if os.env(\"UP_UDB_NO_STOP_ENTRY\") == \"1\" {\n")
+    sb.append("            __udb_set_state(2, 0)\n")
+    sb.append("        } else {\n")
+    sb.append("            print(\"udb (up native debugger) attached to \" + __udb_basename(curFile))\n")
+    sb.append("            reason = \"Entry\"\n")
+    sb.append("            shouldStop = true\n")
+    sb.append("        }\n")
+    sb.append("    }\n")
+
+    sb.append("    # Check stepping modes\n")
+    sb.append("    mode = __udb_get_state(2)\n")
+    sb.append("    td = __udb_get_state(3)\n")
+    sb.append("    ul = __udb_get_state(4)\n")
+    sb.append("    if !shouldStop {\n")
+    sb.append("        if mode == 1 { shouldStop = true; reason = \"Step\" }\n")
+    sb.append("        else if mode == 2 && depth <= td { shouldStop = true; reason = \"Next\" }\n")
+    sb.append("        else if mode == 3 && depth < td { shouldStop = true; reason = \"Finish\" }\n")
+    sb.append("        else if mode == 4 && (depth < td || (curLine == ul && depth <= td)) { shouldStop = true; reason = \"Until\" }\n")
+    sb.append("    }\n")
+
+    sb.append("    # Check breakpoints\n")
+    sb.append("    bc = __udb_bp_count()\n")
+    sb.append("    for bi in range(bc) {\n")
+    sb.append("        if __udb_bp_active(bi) == 0 { continue }\n")
+    sb.append("        bl = __udb_bp_line(bi)\n")
+    sb.append("        matched = false\n")
+    sb.append("        if bl > 0 {\n")
+    sb.append("            if bl == curLine && __udb_file_match(__udb_bp_file(bi), curFile) { matched = true }\n")
+    sb.append("        } else if justEnt != 0 {\n")
+    sb.append("            if __udb_bp_fn(bi) == curFn { matched = true }\n")
+    sb.append("        }\n")
+    sb.append("        if matched {\n")
+    sb.append("            cond = __udb_bp_cond(bi)\n")
+    sb.append("            if __udb_eval_cond(cond) {\n")
+    sb.append("                __udb_bp_inc_hit(bi)\n")
+    sb.append("                shouldStop = true\n")
+    sb.append("                reason = \"Breakpoint \" + str(bi + 1) + \" (hits=\" + str(__udb_bp_hits(bi)) + \")\"\n")
+    sb.append("            }\n")
+    sb.append("        }\n")
+    sb.append("    }\n")
+
+    sb.append("    # Check watchpoints\n")
+    sb.append("    wc = __udb_wp_count()\n")
+    sb.append("    for wi in range(wc) {\n")
+    sb.append("        if __udb_wp_active(wi) == 0 { continue }\n")
+    sb.append("        wvar = __udb_wp_var(wi)\n")
+    sb.append("        vidx = __udb_find_var(wvar)\n")
+    sb.append("        if vidx >= 0 {\n")
+    sb.append("            curVal = __udb_var_val_str(vidx)\n")
+    sb.append("            oldVal = __udb_wp_last(wi)\n")
+    sb.append("            if oldVal == \"\" {\n")
+    sb.append("                __udb_wp_set_last(wi, curVal)\n")
+    sb.append("            } else if oldVal != curVal {\n")
+    sb.append("                __udb_wp_set_last(wi, curVal)\n")
+    sb.append("                print(\"Watchpoint \" + str(wi + 1) + \" triggered: \" + wvar + \" changed \" + oldVal + \" -> \" + curVal)\n")
+    sb.append("                shouldStop = true\n")
+    sb.append("                if reason == \"\" { reason = \"Watchpoint \" + str(wi + 1) }\n")
+    sb.append("            }\n")
+    sb.append("        }\n")
+    sb.append("    }\n")
+
+    sb.append("    if !shouldStop {\n")
+    sb.append("        __udb_set_state(1, 0)\n")
+    sb.append("        return\n")
+    sb.append("    }\n")
+
+    sb.append("    # Print stop header and source context\n")
+    sb.append("    dObj = __udb_delta(live, __udb_get_state(8))\n")
+    sb.append("    dStr = __udb_delta(strLive, __udb_get_state(9))\n")
+    sb.append("    print(\"[\" + reason + \"] \" + curFn + \"() at \" + __udb_basename(curFile) + \":\" + str(curLine) + \"  [mem: \" + str(live) + \" obj (\" + dObj + \"), \" + str(strLive) + \" str (\" + dStr + \")]\")\n")
+    sb.append("    if curFile != \"\" && file.exists(curFile) {\n")
+    sb.append("        slines = file.readAll(curFile).split(\"\\n\")\n")
+    sb.append("        if curLine >= 1 && curLine <= len(slines) {\n")
+    sb.append("            print(\" -> \" + __udb_pad(str(curLine), 4) + \" | \" + slines[curLine - 1])\n")
+    sb.append("        }\n")
+    sb.append("    }\n")
+    sb.append("    io.flush()\n")
+
+    sb.append("    # Interactive command loop\n")
+    sb.append("    while true {\n")
+    sb.append("        rawCmd = __udb_read_cmd()\n")
+    sb.append("        if rawCmd == \"__EOF__\" {\n")
+    sb.append("            print(\"\")\n")
+    sb.append("            os.exit(0)\n")
+    sb.append("        }\n")
+    sb.append("        cmdLine = rawCmd.trim()\n")
+    sb.append("        if cmdLine == \"\" {\n")
+    sb.append("            cmdLine = __udb_get_last_cmd()\n")
+    sb.append("            if cmdLine == \"\" { continue }\n")
+    sb.append("        } else {\n")
+    sb.append("            __udb_set_last_cmd(cmdLine)\n")
+    sb.append("        }\n")
+    sb.append("        sp = cmdLine.indexOf(\" \")\n")
+    sb.append("        head = cmdLine\n")
+    sb.append("        rest = \"\"\n")
+    sb.append("        if sp >= 0 {\n")
+    sb.append("            head = cmdLine.slice(0, sp).trim()\n")
+    sb.append("            rest = cmdLine.slice(sp + 1, len(cmdLine)).trim()\n")
+    sb.append("        }\n")
+    sb.append("        if head == \"q\" || head == \"quit\" || head == \"exit\" {\n")
+    sb.append("            print(\"udb session ended.\")\n")
+    sb.append("            os.exit(0)\n")
+    sb.append("        } else if head == \"c\" || head == \"continue\" || head == \"r\" || head == \"run\" {\n")
+    sb.append("            __udb_set_state(2, 0)\n")
+    sb.append("            break\n")
+    sb.append("        } else if head == \"s\" || head == \"step\" {\n")
+    sb.append("            __udb_set_state(2, 1)\n")
+    sb.append("            break\n")
+    sb.append("        } else if head == \"n\" || head == \"next\" {\n")
+    sb.append("            __udb_set_state(2, 2)\n")
+    sb.append("            __udb_set_state(3, depth)\n")
+    sb.append("            break\n")
+    sb.append("        } else if head == \"fin\" || head == \"finish\" {\n")
+    sb.append("            __udb_set_state(2, 3)\n")
+    sb.append("            __udb_set_state(3, depth)\n")
+    sb.append("            break\n")
+    sb.append("        } else if head == \"u\" || head == \"until\" {\n")
+    sb.append("            if !__udb_is_digits(rest) {\n")
+    sb.append("                print(\"usage: until <line>\")\n")
+    sb.append("                continue\n")
+    sb.append("            }\n")
+    sb.append("            __udb_set_state(2, 4)\n")
+    sb.append("            __udb_set_state(3, depth)\n")
+    sb.append("            __udb_set_state(4, rest.toInt())\n")
+    sb.append("            break\n")
+    sb.append("        } else if head == \"b\" || head == \"break\" {\n")
+    sb.append("            __udb_add_bp_spec(rest, curFile, false)\n")
+    sb.append("        } else if head == \"bl\" || (head == \"info\" && (rest == \"b\" || rest == \"breakpoints\")) {\n")
+    sb.append("            bc2 = __udb_bp_count()\n")
+    sb.append("            shown = 0\n")
+    sb.append("            for bi in range(bc2) {\n")
+    sb.append("                if __udb_bp_active(bi) == 0 { continue }\n")
+    sb.append("                shown += 1\n")
+    sb.append("                bl = __udb_bp_line(bi)\n")
+    sb.append("                loc = __udb_bp_fn(bi) + \"()\"\n")
+    sb.append("                if bl > 0 { loc = __udb_basename(__udb_bp_file(bi)) + \":\" + str(bl) }\n")
+    sb.append("                cond = __udb_bp_cond(bi)\n")
+    sb.append("                cs = \"\"\n")
+    sb.append("                if cond != \"\" { cs = \" if \" + cond }\n")
+    sb.append("                print(\"  #\" + str(bi + 1) + \" \" + loc + cs + \" (hits=\" + str(__udb_bp_hits(bi)) + \")\")\n")
+    sb.append("            }\n")
+    sb.append("            if shown == 0 { print(\"No active breakpoints.\") }\n")
+    sb.append("        } else if head == \"bd\" || head == \"delete\" || head == \"d\" {\n")
+    sb.append("            if !__udb_is_digits(rest) {\n")
+    sb.append("                print(\"usage: bd <id>\")\n")
+    sb.append("            } else {\n")
+    sb.append("                ok = __udb_bp_del(rest.toInt())\n")
+    sb.append("                if ok != 0 { print(\"Deleted breakpoint #\" + rest) }\n")
+    sb.append("                else { print(\"No active breakpoint #\" + rest) }\n")
+    sb.append("            }\n")
+    sb.append("        } else if head == \"clear\" {\n")
+    sb.append("            __udb_bp_clear()\n")
+    sb.append("            print(\"Cleared all breakpoints.\")\n")
+    sb.append("        } else if head == \"l\" || head == \"list\" {\n")
+    sb.append("            ctr = curLine\n")
+    sb.append("            if __udb_is_digits(rest) { ctr = rest.toInt() }\n")
+    sb.append("            __udb_show_list(curFile, curLine, ctr)\n")
+    sb.append("        } else if head == \"bt\" || head == \"backtrace\" || head == \"where\" {\n")
+    sb.append("            fi = depth - 1\n")
+    sb.append("            num = 0\n")
+    sb.append("            while fi >= 0 {\n")
+    sb.append("                print(\"  #\" + str(num) + \" \" + __udb_frame_fn(fi) + \"() at \" + __udb_basename(__udb_frame_file(fi)) + \":\" + str(__udb_frame_line(fi)))\n")
+    sb.append("                fi -= 1\n")
+    sb.append("                num += 1\n")
+    sb.append("            }\n")
+    sb.append("        } else if head == \"lv\" || head == \"locals\" || (head == \"info\" && rest == \"locals\") {\n")
+    sb.append("            vc = __udb_var_count()\n")
+    sb.append("            if vc == 0 {\n")
+    sb.append("                print(\"  (no local variables)\")\n")
+    sb.append("            } else {\n")
+    sb.append("                for vi in range(vc) {\n")
+    sb.append("                    print(\"  \" + __udb_var_name(vi) + \": \" + __udb_var_type(vi) + \" = \" + __udb_var_val_str(vi))\n")
+    sb.append("                }\n")
+    sb.append("            }\n")
+    sb.append("        } else if head == \"p\" || head == \"print\" {\n")
+    sb.append("            if rest == \"\" { print(\"usage: p <expr>\") }\n")
+    sb.append("            else { print(\"  \" + rest + \" = \" + __udb_eval(rest)) }\n")
+    sb.append("        } else if head == \"w\" || head == \"watch\" {\n")
+    sb.append("            if rest == \"\" {\n")
+    sb.append("                print(\"usage: watch <var>\")\n")
+    sb.append("            } else {\n")
+    sb.append("                wid = __udb_wp_add(rest)\n")
+    sb.append("                vidx = __udb_find_var(rest)\n")
+    sb.append("                if vidx >= 0 { __udb_wp_set_last(wid - 1, __udb_var_val_str(vidx)) }\n")
+    sb.append("                print(\"Watchpoint \" + str(wid) + \" set on \" + rest)\n")
+    sb.append("            }\n")
+    sb.append("        } else if head == \"wl\" || (head == \"info\" && rest == \"watch\") {\n")
+    sb.append("            wc2 = __udb_wp_count()\n")
+    sb.append("            wshown = 0\n")
+    sb.append("            for wi in range(wc2) {\n")
+    sb.append("                if __udb_wp_active(wi) == 0 { continue }\n")
+    sb.append("                wshown += 1\n")
+    sb.append("                print(\"  #\" + str(wi + 1) + \" watch \" + __udb_wp_var(wi) + \" (last=\" + __udb_wp_last(wi) + \")\")\n")
+    sb.append("            }\n")
+    sb.append("            if wshown == 0 { print(\"No active watchpoints.\") }\n")
+    sb.append("        } else if head == \"wd\" {\n")
+    sb.append("            if !__udb_is_digits(rest) { print(\"usage: wd <id>\") }\n")
+    sb.append("            else if __udb_wp_del(rest.toInt()) != 0 { print(\"Deleted watchpoint #\" + rest) }\n")
+    sb.append("            else { print(\"No active watchpoint #\" + rest) }\n")
+    sb.append("        } else if head == \"mem\" {\n")
+    sb.append("            if rest == \"\" || rest == \"stats\" { __udb_show_mem(live, strLive, scopeTop) }\n")
+    sb.append("            else if rest == \"scopes\" { __udb_show_scopes(scopeTop) }\n")
+    sb.append("            else if rest == \"leaks\" { __udb_show_leaks(live, strLive, scopeTop) }\n")
+    sb.append("            else if rest == \"mark\" || rest == \"baseline\" {\n")
+    sb.append("                __udb_set_state(6, live)\n")
+    sb.append("                __udb_set_state(7, strLive)\n")
+    sb.append("                print(\"Memory baseline updated: objects=\" + str(live) + \", strings=\" + str(strLive))\n")
+    sb.append("            } else {\n")
+    sb.append("                print(\"usage: mem [stats | scopes | leaks | mark]\")\n")
+    sb.append("            }\n")
+    sb.append("        } else if head == \"ms\" {\n")
+    sb.append("            __udb_show_scopes(scopeTop)\n")
+    sb.append("        } else if head == \"ml\" {\n")
+    sb.append("            __udb_show_leaks(live, strLive, scopeTop)\n")
+    sb.append("        } else if head == \"h\" || head == \"help\" {\n")
+    sb.append("            __udb_show_help()\n")
+    sb.append("        } else {\n")
+    sb.append("            print(\"unknown udb command: \" + head + \" (type 'help' for commands)\")\n")
+    sb.append("        }\n")
+    sb.append("        io.flush()\n")
+    sb.append("    }\n")
+    sb.append("    __udb_set_state(8, live)\n")
+    sb.append("    __udb_set_state(9, strLive)\n")
+    sb.append("    __udb_set_state(1, 0)\n")
+    sb.append("}\n")
+    return sb.str()
+}
+
+func udbPrintHelp() -> nil {
+    print("udb — interactive debugger for up (native LLVM) and upx (VM)")
+    print("usage:")
+    print("  up debug [options] <file.up>       Launch interactive udb session")
+    print("  up udb   [options] <file.up>       Alias for up debug")
+    print("  udb      [options] <file.up>       Direct wrapper command")
+    print("")
+    print("options:")
+    print("  --native                  Debug compiled native binary with debug hooks (default)")
+    print("  --vm                      Debug using the upx bytecode VM debugger")
+    print("  -b, --break <spec>        Set initial breakpoint (<line>, <file:line>, <func>, ... if <cond>)")
+    print("  --batch <cmds>            Run semicolon-separated udb commands non-interactively")
+    print("  --no-stop-entry           Start running immediately until first breakpoint")
+    print("  --no-cache                Force rebuild of instrumented debug binary")
+    print("  -h, --help                Show this help")
+    print("")
+    print("interactive commands:")
+    print("  b <spec> [if <cond>]      Set breakpoint (line, file:line, or function)")
+    print("  bl / bd <id> / clear      List, delete, or clear breakpoints")
+    print("  r / c / n / s / fin / u   Run, continue, step over, step into, finish, until")
+    print("  l [line] / bt / lv / p    List source, backtrace, locals, print expression")
+    print("  w <var> / wl / wd <id>    Watchpoints for value change detection")
+    print("  mem [stats|scopes|leaks|mark]  Live heap, string, scope, and leak diagnostics")
+}
+
+func udbFindUpxBin() -> str {
+    envP = os.env("UPX_BIN")
+    if envP != "" && file.exists(envP) { return envP }
+    if file.exists("./upx/upx") { return "./upx/upx" }
+    home = os.env("HOME")
+    if home != "" && file.exists(home + "/.local/bin/upx") {
+        return home + "/.local/bin/upx"
+    }
+    return "upx"
+}
+
+func udbRunCli(args: list<str>, startIdx: int) -> int {
+    useVm = false
+    noStopEntry = false
+    noCache = false
+    batchCmds = ""
+    inFile = ""
+    initBreaks = list<str>()
+
+    i = startIdx
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" {
+            udbPrintHelp()
+            return 0
+        } else if a == "--vm" {
+            useVm = true
+        } else if a == "--native" {
+            useVm = false
+        } else if a == "--no-stop-entry" {
+            noStopEntry = true
+        } else if a == "--no-cache" {
+            noCache = true
+        } else if (a == "-b" || a == "--break") && i + 1 < len(args) {
+            i += 1
+            initBreaks.push(args[i])
+        } else if a == "--batch" && i + 1 < len(args) {
+            i += 1
+            batchCmds = args[i]
+        } else if !a.startsWith("-") && inFile == "" {
+            inFile = a
+        } else {
+            io.eprintln("udb: unknown option: " + a)
+            return 1
+        }
+        i += 1
+    }
+
+    if inFile == "" {
+        udbPrintHelp()
+        return 1
+    }
+    if !file.exists(inFile) {
+        io.eprintln("udb: file not found: " + inFile)
+        return 1
+    }
+
+    if useVm {
+        upxBin = udbFindUpxBin()
+        cmd = StrBuf()
+        cmd.append(udbShellQuote(upxBin) + " debug")
+        for bi in range(len(initBreaks)) {
+            cmd.append(" -b " + udbShellQuote(initBreaks[bi]))
+        }
+        if batchCmds != "" {
+            cmd.append(" --batch " + udbShellQuote(batchCmds))
+        }
+        if noStopEntry {
+            cmd.append(" --no-stop-entry")
+        }
+        cmd.append(" " + udbShellQuote(inFile))
+        return process.exec(cmd.str())
+    }
+
+    src = file.readAll(inFile)
+    rtSrc = udbRuntimeSource()
+    outBin = compCacheDir() + "/udb_run_" + crypto.sha256(inFile + "|" + src)
+    rc = compBuildDebug(inFile, src, rtSrc, outBin, noCache)
+    if rc != 0 { return rc }
+
+    bpJoined = StrBuf()
+    for bi in range(len(initBreaks)) {
+        if bi > 0 { bpJoined.append("||") }
+        bpJoined.append(initBreaks[bi])
+    }
+
+    runCmd = StrBuf()
+    if len(initBreaks) > 0 {
+        runCmd.append("UP_UDB_INIT_BREAK=" + udbShellQuote(bpJoined.str()) + " ")
+    }
+    if batchCmds != "" {
+        runCmd.append("UP_UDB_SCRIPT=" + udbShellQuote(batchCmds) + " ")
+    }
+    if noStopEntry {
+        runCmd.append("UP_UDB_NO_STOP_ENTRY=1 ")
+    }
+    runCmd.append(udbShellQuote(outBin))
+    return process.exec(runCmd.str())
+}

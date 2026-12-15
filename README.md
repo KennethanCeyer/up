@@ -251,6 +251,25 @@ When the first argument ends in `.up`, `.upx`, or `.us`, `up --script` invokes `
 
 </details>
 
+<details>
+<summary>Interactive debugger (udb) and profiler (up profile) previews</summary>
+
+`udb` (`up debug` / `upx debug`) supports breakpoints, conditional breakpoints, step over/into/out, watchpoints, expression evaluation, and scope-aware memory and leak debugging across both native LLVM binaries and the `upx` VM ([Interactive Debugger](./docs/commands/debug.md)).
+
+<p align="center">
+  <img src="./docs/assets/udb_dark.svg#gh-dark-mode-only" width="680" alt="udb interactive debugger demo" />
+  <img src="./docs/assets/udb_light.svg#gh-light-mode-only" width="680" alt="udb interactive debugger demo" />
+</p>
+
+`up profile` measures individual language features and whole programs across `N` iterations with distribution statistics (`min`, `mean`, `median`, `p95`, `p99`, `max`, `CV%`), persists versioned JSON snapshots, and flags regressions ([Profiler Guide](./docs/commands/profile.md), [Performance Ledger](./docs/PERFORMANCE.md)).
+
+<p align="center">
+  <img src="./docs/assets/profile_dark.svg#gh-dark-mode-only" width="680" alt="up profile and snapshot comparison demo" />
+  <img src="./docs/assets/profile_light.svg#gh-light-mode-only" width="680" alt="up profile and snapshot comparison demo" />
+</p>
+
+</details>
+
 ## Benchmarks
 
 > [!NOTE]
@@ -317,7 +336,9 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **WebAssembly** | [WebAssembly (`wasm32`)](./docs/concepts/wasm.md) | `--target wasm32-wasi`, zero-import `--target wasm32`, `@wasm.export`, SIMD128, WASI benchmarks |
 | **Android** | [Android Target](./docs/concepts/android.md) | `--target aarch64-linux-android`, `--shared` JNI bridge, zero-leak native View apps, `examples/android` |
 | **Mocking** | [Mocking, Spies and Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module, `with` cleanup, matchers, verification diagnostics |
-| **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `--target`, `check`, `emit-llvm` |
+| **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `-g`, `--target`, `check`, `emit-llvm` |
+| **Debug (`udb`)** | [Interactive Debugger](./docs/commands/debug.md) | `up debug`, `udb`, `upx debug`: breakpoints, step over/into/out, watchpoints, scope and leak debugging |
+| **Profiling** | [Profiler](./docs/commands/profile.md), [Performance Ledger](./docs/PERFORMANCE.md) | `up profile` statistical benchmarks (`min`/`mean`/`p95`/`CV%`), versioned JSON snapshots, regression diffing |
 | **Linter / Docs** | [Linter](./docs/commands/lint.md), [Doc Generator](./docs/commands/doc.md) | `up lint` static checks, `up doc` Markdown/JSON reference generation |
 | **REPL / Test** | [Interactive REPL](./docs/commands/repl.md), [Testing](./docs/commands/test.md) | Native LLVM 18 REPL, parallel `up test --coverage` |
 | **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |
@@ -336,7 +357,7 @@ The `0.1.0` milestone completed the self-hosted compiler, 3-stage fixed-point pr
 | Area | Target | Status | Scope |
 | --- | --- | --- | --- |
 | **Self-hosted compiler and runtime** | `v0.1.0` | Done | 19-module self-hosted compiler (`src/`), 16 LLVM 18 IR runtime modules (`runtime/*.ll`), 3-stage fixed-point verification, 0-byte leak checks |
-| **Unified CLI toolchain** | `v0.1.0` | Done | `up run`, `up build`, `up test --coverage`, `up lint`, `up doc`, `up pkg`, `up repl`, `up lsp`, built-in `mock` |
+| **Unified CLI toolchain** | `v0.1.0` | Done | `up run`, `up build`, `up debug` (`udb`), `up profile`, `up test --coverage`, `up lint`, `up doc`, `up pkg`, `up repl`, `up lsp`, built-in `mock` |
 | **Embedded LLVM / LLD backend** | `v0.2.0` | Planned | Link `libLLVM` and `lld` in-process so `up` requires no separate `zig` or `clang-18` install while keeping `-O3` codegen and cross-linking |
 | **Prebuilt macOS and Windows releases** | `v0.2.0` | Planned | Publish `darwin-arm64`, `darwin-x86_64`, and `windows-x86_64` binaries alongside `linux-x86_64` |
 | **Self-hosted runtime migration** | `v0.3.0` | Planned | Migrate core runtime logic from raw LLVM 18 IR (`runtime/*.ll`) into `.up` modules |

@@ -1,0 +1,1215 @@
+# Self-hosted up profiler & versioned performance snapshot engine (`up profile`)
+# Measures per-feature micro-benchmarks (`@profile` / `prof_*`) and whole-file programs
+# over N runs with warmup, computes min/mean/median/p95/p99/max/stddev/CV%/RSS/size/compile-time,
+# persists named JSON snapshots, compares versions for regressions, and renders Markdown tables.
+
+import os
+import io
+import file
+import process
+import time
+import crypto
+import json
+import lexFile from lexer
+import Parser from parser
+import compBuildCached, compCacheDir from compiler
+import wasmIsTarget, wasmNormalizeTarget from wasm_lower
+
+class ProfStats {
+    n: int
+    minMs: float
+    meanMs: float
+    medianMs: float
+    p95Ms: float
+    p99Ms: float
+    maxMs: float
+    stddevMs: float
+    cvPct: float
+
+    func init(n: int, minMs: float, meanMs: float, medianMs: float, p95Ms: float, p99Ms: float, maxMs: float, stddevMs: float, cvPct: float) {
+        this.n = n
+        this.minMs = minMs
+        this.meanMs = meanMs
+        this.medianMs = medianMs
+        this.p95Ms = p95Ms
+        this.p99Ms = p99Ms
+        this.maxMs = maxMs
+        this.stddevMs = stddevMs
+        this.cvPct = cvPct
+    }
+}
+
+class ProfCase {
+    category: str
+    name: str
+    filePath: str
+    n: int
+    minMs: float
+    meanMs: float
+    medianMs: float
+    p95Ms: float
+    p99Ms: float
+    maxMs: float
+    stddevMs: float
+    cvPct: float
+    compileMs: float
+    binBytes: int
+    peakRssKib: float
+    leaked: int
+
+    func init(category: str, name: str, filePath: str, st: ProfStats, compileMs: float, binBytes: int, peakRssKib: float, leaked: int) {
+        this.category = category
+        this.name = name
+        this.filePath = filePath
+        this.n = st.n
+        this.minMs = st.minMs
+        this.meanMs = st.meanMs
+        this.medianMs = st.medianMs
+        this.p95Ms = st.p95Ms
+        this.p99Ms = st.p99Ms
+        this.maxMs = st.maxMs
+        this.stddevMs = st.stddevMs
+        this.cvPct = st.cvPct
+        this.compileMs = compileMs
+        this.binBytes = binBytes
+        this.peakRssKib = peakRssKib
+        this.leaked = leaked
+    }
+}
+
+class ProfSnapshot {
+    schema: int
+    name: str
+    timestamp: str
+    gitCommit: str
+    gitBranch: str
+    upVersion: str
+    target: str
+    optLevel: str
+    runs: int
+    warmup: int
+    osName: str
+    cpuName: str
+    cases: list<ProfCase>
+
+    func init(name: str, timestamp: str, gitCommit: str, gitBranch: str, upVersion: str, target: str, optLevel: str, runs: int, warmup: int, osName: str, cpuName: str, cases: list<ProfCase>) {
+        this.schema = 1
+        this.name = name
+        this.timestamp = timestamp
+        this.gitCommit = gitCommit
+        this.gitBranch = gitBranch
+        this.upVersion = upVersion
+        this.target = target
+        this.optLevel = optLevel
+        this.runs = runs
+        this.warmup = warmup
+        this.osName = osName
+        this.cpuName = cpuName
+        this.cases = cases
+    }
+}
+
+class ProfDiffRow {
+    category: str
+    name: str
+    status: str
+    baseMean: float
+    headMean: float
+    deltaPct: float
+    baseMedian: float
+    headMedian: float
+    medDeltaPct: float
+    baseMin: float
+    headMin: float
+    baseMemKib: float
+    headMemKib: float
+    memDeltaPct: float
+
+    func init(category: str, name: str, status: str, baseMean: float, headMean: float, deltaPct: float, baseMedian: float, headMedian: float, medDeltaPct: float, baseMin: float, headMin: float, baseMemKib: float, headMemKib: float, memDeltaPct: float) {
+        this.category = category
+        this.name = name
+        this.status = status
+        this.baseMean = baseMean
+        this.headMean = headMean
+        this.deltaPct = deltaPct
+        this.baseMedian = baseMedian
+        this.headMedian = headMedian
+        this.medDeltaPct = medDeltaPct
+        this.baseMin = baseMin
+        this.headMin = headMin
+        this.baseMemKib = baseMemKib
+        this.headMemKib = headMemKib
+        this.memDeltaPct = memDeltaPct
+    }
+}
+
+func profSortFloats(xs: list<float>) -> list<float> {
+    out = list<float>()
+    for i in range(len(xs)) {
+        out.push(xs[i])
+    }
+    n = len(out)
+    for i in range(1, n) {
+        key = out[i]
+        j = i - 1
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+    }
+    return out
+}
+
+func profPercentile(sorted: list<float>, p: float) -> float {
+    n = len(sorted)
+    if n == 0 { return 0.0 }
+    if n == 1 { return sorted[0] }
+    pos = (p / 100.0) * float(n - 1)
+    lo = pos as int
+    hi = lo + 1
+    if hi >= n { return sorted[n - 1] }
+    frac = pos - float(lo)
+    return sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+func profComputeStats(samples: list<float>) -> ProfStats {
+    n = len(samples)
+    if n == 0 {
+        return ProfStats(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    s = profSortFloats(samples)
+    sum = 0.0
+    for i in range(n) { sum += s[i] }
+    mean = sum / float(n)
+    med = profPercentile(s, 50.0)
+    p95 = profPercentile(s, 95.0)
+    p99 = profPercentile(s, 99.0)
+    sd = 0.0
+    if n > 1 {
+        sq = 0.0
+        for i in range(n) {
+            d = s[i] - mean
+            sq += d * d
+        }
+        sd = sqrt(sq / float(n - 1))
+    }
+    cv = 0.0
+    if mean > 0.0 {
+        cv = (sd / mean) * 100.0
+    }
+    return ProfStats(n, s[0], mean, med, p95, p99, s[n - 1], sd, cv)
+}
+
+func profGeomean(ratios: list<float>) -> float {
+    n = len(ratios)
+    if n == 0 { return 1.0 }
+    invN = 1.0 / float(n)
+    prod = 1.0
+    for i in range(n) {
+        r = ratios[i]
+        if r > 0.0 {
+            prod = prod * pow(r, invN)
+        }
+    }
+    return prod
+}
+
+func profDeltaPct(baseVal: float, headVal: float) -> float {
+    if baseVal <= 0.0 {
+        if headVal <= 0.0 { return 0.0 }
+        return 100.0
+    }
+    return ((headVal - baseVal) / baseVal) * 100.0
+}
+
+func profClassifyDelta(deltaPct: float, threshold: float) -> str {
+    if deltaPct <= -threshold { return "FASTER" }
+    if deltaPct >= threshold { return "SLOWER" }
+    return "SAME"
+}
+
+func profFormatDelta(pct: float) -> str {
+    if pct > 0.05 { return "+" + pct.to_float(1) + "%" }
+    if pct < -0.05 { return pct.to_float(1) + "%" }
+    return "0.0%"
+}
+
+func profFmtMs(v: float) -> str {
+    if v >= 100.0 { return v.to_float(1) }
+    if v >= 1.0 { return v.to_float(2) }
+    return v.to_float(3)
+}
+
+func profPadRight(s: str, width: int) -> str {
+    if len(s) >= width { return s }
+    sb = StrBuf()
+    sb.append(s)
+    for i in range(width - len(s)) { sb.append(" ") }
+    return sb.str()
+}
+
+func profPadLeft(s: str, width: int) -> str {
+    if len(s) >= width { return s }
+    sb = StrBuf()
+    for i in range(width - len(s)) { sb.append(" ") }
+    sb.append(s)
+    return sb.str()
+}
+
+func profSanitizeName(name: str) -> str {
+    sb = StrBuf()
+    for i in range(len(name)) {
+        b = name.byteAt(i)
+        ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 46
+        if ok {
+            sb.appendByte(byte(b))
+        } else {
+            sb.append("_")
+        }
+    }
+    out = sb.str()
+    while out.startsWith(".") {
+        out = out.slice(1, len(out))
+    }
+    if out == "" { return "snapshot" }
+    return out
+}
+
+func profCompareSnapshots(base: ProfSnapshot, head: ProfSnapshot, threshold: float) -> list<ProfDiffRow> {
+    rows = list<ProfDiffRow>()
+    baseMap = Map<str, int>()
+    for i in range(len(base.cases)) {
+        c = base.cases[i]
+        baseMap[c.category + "::" + c.name] = i
+    }
+    seenHead = Map<str, int>()
+    for i in range(len(head.cases)) {
+        hc = head.cases[i]
+        k = hc.category + "::" + hc.name
+        seenHead[k] = 1
+        if baseMap.has(k) {
+            bc = base.cases[baseMap[k]]
+            dp = profDeltaPct(bc.meanMs, hc.meanMs)
+            mdp = profDeltaPct(bc.medianMs, hc.medianMs)
+            memDp = profDeltaPct(bc.peakRssKib, hc.peakRssKib)
+            st = profClassifyDelta(dp, threshold)
+            rows.push(ProfDiffRow(hc.category, hc.name, st, bc.meanMs, hc.meanMs, dp, bc.medianMs, hc.medianMs, mdp, bc.minMs, hc.minMs, bc.peakRssKib, hc.peakRssKib, memDp))
+        } else {
+            rows.push(ProfDiffRow(hc.category, hc.name, "NEW", 0.0, hc.meanMs, 0.0, 0.0, hc.medianMs, 0.0, 0.0, hc.minMs, 0.0, hc.peakRssKib, 0.0))
+        }
+    }
+    for i in range(len(base.cases)) {
+        bc = base.cases[i]
+        k = bc.category + "::" + bc.name
+        if !seenHead.has(k) {
+            rows.push(ProfDiffRow(bc.category, bc.name, "REMOVED", bc.meanMs, 0.0, 0.0, bc.medianMs, 0.0, 0.0, bc.minMs, 0.0, bc.peakRssKib, 0.0, 0.0))
+        }
+    }
+    return rows
+}
+
+func profCountRegressions(rows: list<ProfDiffRow>) -> int {
+    cnt = 0
+    for i in range(len(rows)) {
+        if rows[i].status == "SLOWER" { cnt += 1 }
+    }
+    return cnt
+}
+
+func profDiffGeomeanSpeedup(rows: list<ProfDiffRow>) -> float {
+    ratios = list<float>()
+    for i in range(len(rows)) {
+        r = rows[i]
+        if (r.status == "FASTER" || r.status == "SLOWER" || r.status == "SAME") && r.baseMean > 0.0 && r.headMean > 0.0 {
+            ratios.push(r.baseMean / r.headMean)
+        }
+    }
+    return profGeomean(ratios)
+}
+
+func profSnapshotToJson(snap: ProfSnapshot) -> str {
+    root = json.object()
+    root["schema"] = snap.schema
+    root["name"] = snap.name
+    root["timestamp"] = snap.timestamp
+    root["gitCommit"] = snap.gitCommit
+    root["gitBranch"] = snap.gitBranch
+    root["upVersion"] = snap.upVersion
+    root["target"] = snap.target
+    root["optLevel"] = snap.optLevel
+    root["runs"] = snap.runs
+    root["warmup"] = snap.warmup
+    root["osName"] = snap.osName
+    root["cpuName"] = snap.cpuName
+
+    arr = json.array()
+    for i in range(len(snap.cases)) {
+        c = snap.cases[i]
+        obj = json.object()
+        obj["category"] = c.category
+        obj["name"] = c.name
+        obj["filePath"] = c.filePath
+        obj["n"] = c.n
+        obj["minMs"] = c.minMs
+        obj["meanMs"] = c.meanMs
+        obj["medianMs"] = c.medianMs
+        obj["p95Ms"] = c.p95Ms
+        obj["p99Ms"] = c.p99Ms
+        obj["maxMs"] = c.maxMs
+        obj["stddevMs"] = c.stddevMs
+        obj["cvPct"] = c.cvPct
+        obj["compileMs"] = c.compileMs
+        obj["binBytes"] = c.binBytes
+        obj["peakRssKib"] = c.peakRssKib
+        obj["leaked"] = c.leaked
+        arr.push(obj)
+    }
+    root.set("cases", arr)
+    return root.stringify()
+}
+
+func profSnapshotFromJson(raw: str) -> ProfSnapshot {
+    doc = json.parse(raw)
+    cases = list<ProfCase>()
+    arr = doc["cases"]
+    acnt = arr.len()
+    for i in range(acnt) {
+        it = arr[i]
+        st = ProfStats(
+            it["n"] as int,
+            it["minMs"] as float,
+            it["meanMs"] as float,
+            it["medianMs"] as float,
+            it["p95Ms"] as float,
+            it["p99Ms"] as float,
+            it["maxMs"] as float,
+            it["stddevMs"] as float,
+            it["cvPct"] as float
+        )
+        cases.push(ProfCase(
+            it["category"] as str,
+            it["name"] as str,
+            it["filePath"] as str,
+            st,
+            it["compileMs"] as float,
+            it["binBytes"] as int,
+            it["peakRssKib"] as float,
+            it["leaked"] as int
+        ))
+    }
+    return ProfSnapshot(
+        doc["name"] as str,
+        doc["timestamp"] as str,
+        doc["gitCommit"] as str,
+        doc["gitBranch"] as str,
+        doc["upVersion"] as str,
+        doc["target"] as str,
+        doc["optLevel"] as str,
+        doc["runs"] as int,
+        doc["warmup"] as int,
+        doc["osName"] as str,
+        doc["cpuName"] as str,
+        cases
+    )
+}
+
+func profSaveSnapshot(dir: str, snap: ProfSnapshot) -> str {
+    file.mkdir(dir)
+    safe = profSanitizeName(snap.name)
+    outPath = dir + "/" + safe + ".json"
+    file.writeAll(outPath, profSnapshotToJson(snap) + "\n")
+    return outPath
+}
+
+func profLoadSnapshot(dir: str, name: str) -> ProfSnapshot? {
+    path = name
+    if !file.exists(path) {
+        safe = profSanitizeName(name)
+        path = dir + "/" + safe + ".json"
+    }
+    if !file.exists(path) { return nil }
+    raw = file.readAll(path)
+    if raw == "" { return nil }
+    return profSnapshotFromJson(raw)
+}
+
+func profStrGt(a: str, b: str) -> bool {
+    na = len(a)
+    nb = len(b)
+    m = na
+    if nb < m { m = nb }
+    for i in range(m) {
+        ba = a.byteAt(i)
+        bb = b.byteAt(i)
+        if ba != bb { return ba > bb }
+    }
+    return na > nb
+}
+
+func profListSnapshots(dir: str) -> list<str> {
+    out = list<str>()
+    if !file.isDir(dir) { return out }
+    entries = file.listDir(dir)
+    for i in range(1, len(entries)) {
+        k = entries[i]
+        j = i - 1
+        while j >= 0 && profStrGt(entries[j], k) {
+            entries[j + 1] = entries[j]
+            j -= 1
+        }
+        entries[j + 1] = k
+    }
+    for i in range(len(entries)) {
+        e = entries[i]
+        if e.endsWith(".json") {
+            out.push(e.slice(0, len(e) - 5))
+        }
+    }
+    return out
+}
+
+func profDeleteSnapshot(dir: str, name: str) -> bool {
+    safe = profSanitizeName(name)
+    p = dir + "/" + safe + ".json"
+    if !file.exists(p) { return false }
+    _ = file.remove(p)
+    return !file.exists(p)
+}
+
+func profRenderTable(snap: ProfSnapshot) -> str {
+    sb = StrBuf()
+    sb.append("up profile (" + snap.upVersion + " | target=" + snap.target + " | -" + snap.optLevel + " | N=" + str(snap.runs) + ", warmup=" + str(snap.warmup) + " | git=" + snap.gitCommit + ")\n")
+    sb.append(profPadRight("Category", 13) + " " + profPadRight("Case", 35) + " " + profPadLeft("Min(ms)", 9) + " " + profPadLeft("Mean(ms)", 9) + " " + profPadLeft("Med(ms)", 9) + " " + profPadLeft("P95(ms)", 9) + " " + profPadLeft("Max(ms)", 9) + " " + profPadLeft("SD(ms)", 8) + " " + profPadLeft("RSS(KiB)", 9) + " " + profPadLeft("Leak", 5) + "\n")
+    sb.append("---------------------------------------------------------------------------------------------------------------------------\n")
+    for i in range(len(snap.cases)) {
+        c = snap.cases[i]
+        sb.append(
+            profPadRight(c.category, 13) + " " +
+            profPadRight(c.name, 35) + " " +
+            profPadLeft(profFmtMs(c.minMs), 9) + " " +
+            profPadLeft(profFmtMs(c.meanMs), 9) + " " +
+            profPadLeft(profFmtMs(c.medianMs), 9) + " " +
+            profPadLeft(profFmtMs(c.p95Ms), 9) + " " +
+            profPadLeft(profFmtMs(c.maxMs), 9) + " " +
+            profPadLeft(profFmtMs(c.stddevMs), 8) + " " +
+            profPadLeft(c.peakRssKib.to_float(1), 9) + " " +
+            profPadLeft(str(c.leaked), 5) + "\n"
+        )
+    }
+    return sb.str()
+}
+
+func profRenderDiffTable(baseName: str, headName: str, rows: list<ProfDiffRow>, threshold: float) -> str {
+    sb = StrBuf()
+    sb.append("Snapshot comparison: " + baseName + " -> " + headName + " (threshold=" + threshold.to_float(1) + "%)\n")
+    sb.append(profPadRight("Category", 13) + " " + profPadRight("Case", 35) + " " + profPadLeft("Base(ms)", 10) + " " + profPadLeft("Head(ms)", 10) + " " + profPadLeft("Delta", 9) + " " + profPadLeft("MedDelta", 9) + " " + profPadLeft("MemDelta", 9) + "  Status\n")
+    sb.append("-------------------------------------------------------------------------------------------------------------------\n")
+    faster = 0
+    slower = 0
+    same = 0
+    added = 0
+    removed = 0
+    for i in range(len(rows)) {
+        r = rows[i]
+        if r.status == "FASTER" { faster += 1 }
+        else if r.status == "SLOWER" { slower += 1 }
+        else if r.status == "SAME" { same += 1 }
+        else if r.status == "NEW" { added += 1 }
+        else { removed += 1 }
+        sb.append(
+            profPadRight(r.category, 13) + " " +
+            profPadRight(r.name, 35) + " " +
+            profPadLeft(profFmtMs(r.baseMean), 10) + " " +
+            profPadLeft(profFmtMs(r.headMean), 10) + " " +
+            profPadLeft(profFormatDelta(r.deltaPct), 9) + " " +
+            profPadLeft(profFormatDelta(r.medDeltaPct), 9) + " " +
+            profPadLeft(profFormatDelta(r.memDeltaPct), 9) + "  " +
+            r.status + "\n"
+        )
+    }
+    gm = profDiffGeomeanSpeedup(rows)
+    sb.append("\nSummary: " + str(faster) + " faster, " + str(same) + " same, " + str(slower) + " slower, " + str(added) + " new, " + str(removed) + " removed | Geomean speedup: " + gm.to_float(2) + "x\n")
+    return sb.str()
+}
+
+func profRenderMarkdown(snap: ProfSnapshot, baseSnap: ProfSnapshot?, diffRows: list<ProfDiffRow>) -> str {
+    sb = StrBuf()
+    sb.append("## Profile Snapshot: `" + snap.name + "`\n\n")
+    sb.append("- **Version**: `" + snap.upVersion + "` (`" + snap.gitBranch + "` @ `" + snap.gitCommit + "`)\n")
+    sb.append("- **Timestamp**: `" + snap.timestamp + "`\n")
+    sb.append("- **Build**: target=`" + snap.target + "`, opt=`-" + snap.optLevel + "`, runs=`N=" + str(snap.runs) + "` (warmup=`" + str(snap.warmup) + "`)\n")
+    sb.append("- **Environment**: " + snap.osName + " / " + snap.cpuName + "\n\n")
+    sb.append("| Category | Case | N | Min (ms) | Mean (ms) | Median (ms) | P95 (ms) | Max (ms) | StdDev (ms) | CV (%) | Peak RSS (KiB) | Compile (ms) | Size (KiB) | Leak |\n")
+    sb.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+    for i in range(len(snap.cases)) {
+        c = snap.cases[i]
+        szKib = float(c.binBytes) / 1024.0
+        sb.append(
+            "| `" + c.category + "` | `" + c.name + "` | " + str(c.n) +
+            " | " + profFmtMs(c.minMs) +
+            " | " + profFmtMs(c.meanMs) +
+            " | " + profFmtMs(c.medianMs) +
+            " | " + profFmtMs(c.p95Ms) +
+            " | " + profFmtMs(c.maxMs) +
+            " | " + profFmtMs(c.stddevMs) +
+            " | " + c.cvPct.to_float(1) + "%" +
+            " | " + c.peakRssKib.to_float(1) +
+            " | " + c.compileMs.to_float(1) +
+            " | " + szKib.to_float(1) +
+            " | " + str(c.leaked) + " |\n"
+        )
+    }
+    if baseSnap != nil && len(diffRows) > 0 {
+        sb.append("\n### Delta vs Baseline (`" + baseSnap.name + "` @ `" + baseSnap.gitCommit + "`)\n\n")
+        sb.append("| Category | Case | Base Mean (ms) | Head Mean (ms) | Mean Delta | Median Delta | RSS Delta | Status |\n")
+        sb.append("|---|---|---:|---:|---:|---:|---:|---|\n")
+        for i in range(len(diffRows)) {
+            r = diffRows[i]
+            sb.append(
+                "| `" + r.category + "` | `" + r.name + "` | " +
+                profFmtMs(r.baseMean) + " | " + profFmtMs(r.headMean) + " | " +
+                profFormatDelta(r.deltaPct) + " | " + profFormatDelta(r.medDeltaPct) + " | " +
+                profFormatDelta(r.memDeltaPct) + " | " + r.status + " |\n"
+            )
+        }
+        gm = profDiffGeomeanSpeedup(diffRows)
+        sb.append("\n- **Geometric Mean Speedup**: `" + gm.to_float(2) + "x` (`" + str(profCountRegressions(diffRows)) + "` regressions)\n")
+    }
+    return sb.str()
+}
+
+func profInferCategory(fnName: str) -> str {
+    body = fnName
+    if body.startsWith("prof_") {
+        body = body.slice(5, len(body))
+    } else if body.startsWith("bench_") {
+        body = body.slice(6, len(body))
+    }
+    u = body.indexOf("_")
+    if u > 0 {
+        return body.slice(0, u)
+    }
+    return "general"
+}
+
+func profExtractCases(raw: str, filePath: str) -> list<str> {
+    out = list<str>()
+    toks = lexFile(raw, filePath)
+    p = Parser(toks)
+    p.parseProgram()
+    if len(p.errs) > 0 { return out }
+
+    # Map @profile("category") annotations onto function names
+    annCat = Map<str, str>()
+    for i in range(len(p.annotations)) {
+        an = p.nodes[p.annotations[i]]
+        if an.s1 == "profile" && an.s2 != "" {
+            parts = an.s2.split("|")
+            if len(parts) >= 3 && parts[0] == "func" && parts[2] != "" {
+                cat = ""
+                if len(an.tlist) > 0 {
+                    cv = an.tlist[0].trim()
+                    if cv.startsWith("s:") {
+                        cv = cv.slice(2, len(cv))
+                    }
+                    if len(cv) >= 2 && cv.startsWith("\"") && cv.endsWith("\"") {
+                        cv = cv.slice(1, len(cv) - 1)
+                    }
+                    cat = cv
+                }
+                if cat == "" { cat = profInferCategory(parts[2]) }
+                annCat[parts[2]] = cat
+            }
+        }
+    }
+
+    hasMain = false
+    for i in range(len(p.funcs)) {
+        fn = p.nodes[p.funcs[i]]
+        if fn.s1 == "main" { hasMain = true }
+    }
+    if hasMain && len(annCat) == 0 {
+        return out
+    }
+
+    for i in range(len(p.funcs)) {
+        fn = p.nodes[p.funcs[i]]
+        if fn.file != "" && fn.file != filePath { continue }
+        if fn.s1 == "main" { continue }
+        if len(fn.tlist) != 0 { continue }
+        if annCat.has(fn.s1) {
+            out.push(annCat[fn.s1] + "|" + fn.s1)
+        } else if fn.s1.startsWith("prof_") || fn.s1.startsWith("bench_") {
+            out.push(profInferCategory(fn.s1) + "|" + fn.s1)
+        }
+    }
+    return out
+}
+
+func profDiscoverFiles(targets: list<str>) -> list<str> {
+    out = list<str>()
+    search = list<str>()
+    if len(targets) == 0 {
+        if file.isDir("benchmarks/profile") {
+            search.push("benchmarks/profile")
+        } else {
+            search.push(".")
+        }
+    } else {
+        for i in range(len(targets)) { search.push(targets[i]) }
+    }
+    for i in range(len(search)) {
+        t = search[i]
+        if t.endsWith(".up") && file.exists(t) {
+            out.push(t)
+            continue
+        }
+        if file.isDir(t) {
+            found = process.capture("find " + t + " -name '*_prof.up' -not -path '*/.git/*' | sort")
+            lines = found.split("\n")
+            for j in range(len(lines)) {
+                ln = lines[j].trim()
+                if ln != "" && ln.endsWith("_prof.up") {
+                    out.push(ln)
+                }
+            }
+        }
+    }
+    return out
+}
+
+func profStripMainForHarness(raw: str) -> str {
+    idx = raw.indexOf("\nfunc main(")
+    if idx < 0 { return raw }
+    return raw.slice(0, idx)
+}
+
+func profBaseStem(path: str) -> str {
+    s = path
+    slash = -1
+    for i in range(len(s)) {
+        if s.byteAt(i) == 47 { slash = i }
+    }
+    if slash >= 0 { s = s.slice(slash + 1, len(s)) }
+    if s.endsWith(".up") { s = s.slice(0, len(s) - 3) }
+    return s
+}
+
+func profEnsureWasiRunner(cdir: str) -> str {
+    p = cdir + "/prof_wasi_runner.js"
+    if !file.exists(p) {
+        js = """const fs = require("fs");
+const { WASI } = require("node:wasi");
+const { performance } = require("perf_hooks");
+const wasmPath = process.argv[2];
+const mode = process.argv[3] || "exec";
+(async () => {
+    const bytes = fs.readFileSync(wasmPath);
+    const mod = await WebAssembly.compile(bytes);
+    const wasi = new WASI({ version: "preview1", args: [wasmPath], stdout: 1, stderr: 2 });
+    const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+    const t0 = performance.now();
+    wasi.start(inst);
+    const t1 = performance.now();
+    const mem = inst.exports.memory ? inst.exports.memory.buffer.byteLength : 0;
+    if (mode === "timed") {
+        console.error("WASI_TIMED|" + (t1 - t0).toFixed(4) + "|" + mem);
+    }
+})();
+"""
+        file.writeAll(p, js)
+    }
+    return p
+}
+
+func profParseFloatList(csv: str) -> list<float> {
+    out = list<float>()
+    parts = csv.split(",")
+    for i in range(len(parts)) {
+        t = parts[i].trim()
+        if t != "" {
+            out.push(float(t))
+        }
+    }
+    return out
+}
+
+func profRunInProcessFile(filePath: str, raw: str, casesSpec: list<str>, filterS: str, optLevel: str, target: str, runs: int, warmup: int, noCache: bool) -> list<ProfCase> {
+    out = list<ProfCase>()
+    chosenCat = list<str>()
+    chosenFn = list<str>()
+    for i in range(len(casesSpec)) {
+        ps = casesSpec[i].split("|")
+        if len(ps) < 2 { continue }
+        cat = ps[0]
+        fnm = ps[1]
+        if filterS != "" && !fnm.contains(filterS) && !cat.contains(filterS) { continue }
+        chosenCat.push(cat)
+        chosenFn.push(fnm)
+    }
+    if len(chosenFn) == 0 { return out }
+
+    h = StrBuf()
+    if !raw.contains("import time") { h.append("import time\n") }
+    if !raw.contains("import os") { h.append("import os\n") }
+    h.append(profStripMainForHarness(raw))
+    h.append("\n\nfunc main() {\n")
+    for i in range(len(chosenFn)) {
+        cat = chosenCat[i]
+        fnm = chosenFn[i]
+        h.append("    {\n")
+        h.append("        for __wi in range(" + str(warmup) + ") { " + fnm + "() }\n")
+        h.append("        __sb = StrBuf()\n")
+        h.append("        __leak = 0\n")
+        h.append("        for __ri in range(" + str(runs) + ") {\n")
+        h.append("            __bLive = mem_live()\n")
+        h.append("            __t0 = time.nowNs()\n")
+        h.append("            { " + fnm + "() }\n")
+        h.append("            __dt = time.nowNs() - __t0\n")
+        h.append("            __aLive = mem_live()\n")
+        h.append("            if __aLive > __bLive { __leak = __aLive - __bLive }\n")
+        h.append("            if __ri > 0 { __sb.append(\",\") }\n")
+        h.append("            __sb.append((float(__dt) / 1000000.0).to_float(4))\n")
+        h.append("        }\n")
+        h.append("        __rss = os.rssBytes()\n")
+        h.append("        print(\"UP_PROF_CASE|" + cat + "|" + fnm + "|\" + __sb.str() + \"|\" + str(__rss) + \"|\" + str(__leak))\n")
+        h.append("    }\n")
+    }
+    h.append("}\n")
+
+    harnessSrc = h.str()
+    cdir = compCacheDir()
+    isWasm = wasmIsTarget(target)
+    ext = ""
+    if isWasm { ext = ".wasm" }
+    key = crypto.sha256("up_prof_v1|" + filePath + "|" + optLevel + "|" + target + "|" + harnessSrc)
+    binPath = cdir + "/prof_" + key + ext
+
+    tComp0 = time.nowNs()
+    rc = compBuildCached(filePath, harnessSrc, binPath, optLevel, target, "", 0, noCache)
+    compileMs = float(time.nowNs() - tComp0) / 1000000.0
+    if rc != 0 {
+        io.eprintln("up profile: failed to compile " + filePath)
+        return out
+    }
+    binBytes = file.size(binPath)
+
+    rawOut = ""
+    if isWasm {
+        runner = profEnsureWasiRunner(cdir)
+        rawOut = process.capture("node " + runner + " " + binPath + " exec 2>/dev/null")
+    } else {
+        rawOut = process.capture(binPath)
+    }
+
+    lines = rawOut.split("\n")
+    for i in range(len(lines)) {
+        ln = lines[i].trim()
+        if !ln.startsWith("UP_PROF_CASE|") { continue }
+        ps = ln.split("|")
+        if len(ps) < 6 { continue }
+        cat = ps[1]
+        fnm = ps[2]
+        samples = profParseFloatList(ps[3])
+        rssBytes = int(ps[4])
+        leakCnt = int(ps[5])
+        st = profComputeStats(samples)
+        out.push(ProfCase(cat, fnm, filePath, st, compileMs, binBytes, float(rssBytes) / 1024.0, leakCnt))
+    }
+    return out
+}
+
+func profRunWholeFile(filePath: str, raw: str, filterS: str, optLevel: str, target: str, runs: int, warmup: int, noCache: bool) -> list<ProfCase> {
+    out = list<ProfCase>()
+    stem = profBaseStem(filePath)
+    if stem == "main" {
+        # Use parent directory name for benchmarks/<name>/up/main.up
+        parts = filePath.split("/")
+        if len(parts) >= 3 && parts[len(parts) - 2] == "up" {
+            stem = parts[len(parts) - 3]
+        } else if len(parts) >= 2 {
+            stem = parts[len(parts) - 2]
+        }
+    }
+    if filterS != "" && !stem.contains(filterS) && !filePath.contains(filterS) {
+        return out
+    }
+
+    cdir = compCacheDir()
+    isWasm = wasmIsTarget(target)
+    ext = ""
+    if isWasm { ext = ".wasm" }
+    key = crypto.sha256("up_prof_whole_v1|" + filePath + "|" + optLevel + "|" + target + "|" + raw)
+    binPath = cdir + "/profw_" + key + ext
+
+    tComp0 = time.nowNs()
+    rc = compBuildCached(filePath, raw, binPath, optLevel, target, "", 0, noCache)
+    compileMs = float(time.nowNs() - tComp0) / 1000000.0
+    if rc != 0 {
+        io.eprintln("up profile: failed to compile " + filePath)
+        return out
+    }
+    binBytes = file.size(binPath)
+
+    samples = list<float>()
+    peakRssKib = 0.0
+    if isWasm {
+        runner = profEnsureWasiRunner(cdir)
+        for wi in range(warmup) {
+            _ = process.exec("node " + runner + " " + binPath + " exec >/dev/null 2>&1")
+        }
+        for ri in range(runs) {
+            res = process.capture("node " + runner + " " + binPath + " timed 2>&1 >/dev/null")
+            rlines = res.split("\n")
+            for k in range(len(rlines)) {
+                rl = rlines[k].trim()
+                if rl.startsWith("WASI_TIMED|") {
+                    ps = rl.split("|")
+                    if len(ps) >= 3 {
+                        samples.push(float(ps[1]))
+                        mk = float(int(ps[2])) / 1024.0
+                        if mk > peakRssKib { peakRssKib = mk }
+                    }
+                }
+            }
+        }
+    } else {
+        for wi in range(warmup) {
+            _ = process.exec(binPath + " >/dev/null 2>&1")
+        }
+        for ri in range(runs) {
+            t0 = time.nowNs()
+            _ = process.exec(binPath + " >/dev/null 2>&1")
+            dtMs = float(time.nowNs() - t0) / 1000000.0
+            samples.push(dtMs)
+        }
+        # Measure peak RSS via /usr/bin/time -v if available
+        tOut = process.capture("/usr/bin/time -v " + binPath + " 2>&1 >/dev/null | grep -i 'Maximum resident' || true").trim()
+        if tOut != "" {
+            colon = tOut.indexOf(":")
+            if colon >= 0 {
+                kbStr = tOut.slice(colon + 1, len(tOut)).trim()
+                peakRssKib = float(int(kbStr))
+            }
+        }
+    }
+
+    st = profComputeStats(samples)
+    out.push(ProfCase("macro", stem, filePath, st, compileMs, binBytes, peakRssKib, 0))
+    return out
+}
+
+func profCollectEnvGitCommit() -> str {
+    c = process.capture("git rev-parse --short HEAD 2>/dev/null").trim()
+    if c == "" { return "unknown" }
+    return c
+}
+
+func profCollectEnvGitBranch() -> str {
+    b = process.capture("git rev-parse --abbrev-ref HEAD 2>/dev/null").trim()
+    if b == "" { return "unknown" }
+    return b
+}
+
+func profCollectTimestamp() -> str {
+    ts = process.capture("date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null").trim()
+    if ts == "" { return str(time.nowMs()) }
+    return ts
+}
+
+func profCollectCpuName() -> str {
+    cpu = process.capture("grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2").trim()
+    if cpu == "" { return "unknown" }
+    return cpu
+}
+
+func profPrintUsage() {
+    print("""up profile - statistical profiler & versioned snapshot tracker
+
+Usage:
+  up profile [run] [paths...] [options]            Profile *_prof.up feature suites or .up programs
+  up profile save <name> [paths...] [options]      Profile and save a named snapshot
+  up profile compare <base> <head> [options]       Compare two saved snapshots
+  up profile list [--dir <dir>]                    List saved snapshots
+  up profile show <name> [--md <file>] [--dir d]   Display a saved snapshot
+  up profile delete <name> [--dir <dir>]           Delete a saved snapshot
+
+Options:
+  -n, --runs <N>            Measured runs per case (default: 10)
+  -w, --warmup <W>          Warmup runs per case (default: 2)
+  -O0|-O1|-O2|-O3|-Os       LLVM optimization level (default: -O3)
+  --target <triple>         Target triple (default: native; supports wasm32-wasi)
+  -f, --filter <pat>        Filter cases or files by substring
+  --save <name>             Save run as named snapshot
+  --baseline <name>         Compare run immediately against saved baseline snapshot
+  --threshold <pct>         Regression/improvement threshold % (default: 5.0)
+  --fail-on-regression      Exit with code 2 if any case regresses above threshold
+  --md <file>               Write Markdown performance report table to file
+  --json <file>             Write JSON snapshot to file
+  --no-cache                Force fresh compilation (accurate cold compile time)
+  --dir <dir>               Snapshot directory (default: .up-profiles)""")
+}
+
+func profRunCli(args: list<str>, startIdx: int) -> int {
+    sub = "run"
+    i = startIdx
+    if i < len(args) {
+        a0 = args[i]
+        if a0 == "-h" || a0 == "--help" || a0 == "help" {
+            profPrintUsage()
+            return 0
+        }
+        if a0 == "run" || a0 == "save" || a0 == "compare" || a0 == "diff" || a0 == "list" || a0 == "ls" || a0 == "show" || a0 == "delete" || a0 == "rm" {
+            sub = a0
+            i += 1
+        }
+    }
+
+    snapDir = os.env("UP_PROFILE_DIR")
+    if snapDir == "" { snapDir = ".up-profiles" }
+    runs = 10
+    warmup = 2
+    optLevel = "3"
+    target = ""
+    filterS = ""
+    saveName = ""
+    baselineName = ""
+    threshold = 5.0
+    failOnReg = false
+    mdOut = ""
+    jsonOut = ""
+    noCache = false
+    posArgs = list<str>()
+
+    while i < len(args) {
+        a = args[i]
+        if (a == "-n" || a == "--runs") && i + 1 < len(args) {
+            i += 1
+            runs = int(args[i])
+            if runs < 1 { runs = 1 }
+        } else if (a == "-w" || a == "--warmup") && i + 1 < len(args) {
+            i += 1
+            warmup = int(args[i])
+            if warmup < 0 { warmup = 0 }
+        } else if a == "-O0" { optLevel = "0" }
+        else if a == "-O1" { optLevel = "1" }
+        else if a == "-O2" { optLevel = "2" }
+        else if a == "-O3" { optLevel = "3" }
+        else if a == "-Os" { optLevel = "s" }
+        else if a == "--target" && i + 1 < len(args) {
+            i += 1
+            target = args[i]
+        } else if (a == "-f" || a == "--filter") && i + 1 < len(args) {
+            i += 1
+            filterS = args[i]
+        } else if a == "--save" && i + 1 < len(args) {
+            i += 1
+            saveName = args[i]
+        } else if a == "--baseline" && i + 1 < len(args) {
+            i += 1
+            baselineName = args[i]
+        } else if a == "--threshold" && i + 1 < len(args) {
+            i += 1
+            threshold = float(args[i])
+        } else if a == "--fail-on-regression" {
+            failOnReg = true
+        } else if a == "--md" && i + 1 < len(args) {
+            i += 1
+            mdOut = args[i]
+        } else if a == "--json" && i + 1 < len(args) {
+            i += 1
+            jsonOut = args[i]
+        } else if a == "--no-cache" {
+            noCache = true
+        } else if a == "--dir" && i + 1 < len(args) {
+            i += 1
+            snapDir = args[i]
+        } else if !a.startsWith("-") {
+            posArgs.push(a)
+        }
+        i += 1
+    }
+
+    if sub == "list" || sub == "ls" {
+        names = profListSnapshots(snapDir)
+        if len(names) == 0 {
+            print("No profile snapshots found in " + snapDir)
+            return 0
+        }
+        print(profPadRight("Snapshot", 24) + " " + profPadRight("Git", 10) + " " + profPadRight("Target", 14) + " " + profPadRight("Opt", 5) + " " + profPadLeft("N", 4) + " " + profPadLeft("Cases", 6) + "  Timestamp")
+        print("-----------------------------------------------------------------------------------------")
+        for ni in range(len(names)) {
+            sn = profLoadSnapshot(snapDir, names[ni])
+            if sn != nil {
+                print(
+                    profPadRight(sn.name, 24) + " " +
+                    profPadRight(sn.gitCommit, 10) + " " +
+                    profPadRight(sn.target, 14) + " " +
+                    profPadRight("-" + sn.optLevel, 5) + " " +
+                    profPadLeft(str(sn.runs), 4) + " " +
+                    profPadLeft(str(len(sn.cases)), 6) + "  " +
+                    sn.timestamp
+                )
+            }
+        }
+        return 0
+    }
+
+    if sub == "delete" || sub == "rm" {
+        if len(posArgs) < 1 {
+            io.eprintln("up profile delete: snapshot name required")
+            return 1
+        }
+        if profDeleteSnapshot(snapDir, posArgs[0]) {
+            print("deleted snapshot " + posArgs[0])
+            return 0
+        }
+        io.eprintln("up profile delete: snapshot not found: " + posArgs[0])
+        return 1
+    }
+
+    if sub == "show" {
+        if len(posArgs) < 1 {
+            io.eprintln("up profile show: snapshot name required")
+            return 1
+        }
+        snOpt = profLoadSnapshot(snapDir, posArgs[0])
+        if snOpt == nil {
+            io.eprintln("up profile show: snapshot not found: " + posArgs[0])
+            return 1
+        }
+        sn = snOpt as ProfSnapshot
+        io.print(profRenderTable(sn))
+        if mdOut != "" {
+            file.writeAll(mdOut, profRenderMarkdown(sn, nil, list<ProfDiffRow>()))
+            print("wrote markdown report to " + mdOut)
+        }
+        return 0
+    }
+
+    if sub == "compare" || sub == "diff" {
+        if len(posArgs) < 2 {
+            io.eprintln("up profile compare: expected <base> <head>")
+            return 1
+        }
+        baseOpt = profLoadSnapshot(snapDir, posArgs[0])
+        if baseOpt == nil {
+            io.eprintln("up profile compare: baseline snapshot not found: " + posArgs[0])
+            return 1
+        }
+        headOpt = profLoadSnapshot(snapDir, posArgs[1])
+        if headOpt == nil {
+            io.eprintln("up profile compare: head snapshot not found: " + posArgs[1])
+            return 1
+        }
+        baseSnap = baseOpt as ProfSnapshot
+        headSnap = headOpt as ProfSnapshot
+        rows = profCompareSnapshots(baseSnap, headSnap, threshold)
+        io.print(profRenderDiffTable(baseSnap.name, headSnap.name, rows, threshold))
+        if mdOut != "" {
+            file.writeAll(mdOut, profRenderMarkdown(headSnap, baseSnap, rows))
+            print("wrote markdown diff report to " + mdOut)
+        }
+        if failOnReg && profCountRegressions(rows) > 0 {
+            return 2
+        }
+        return 0
+    }
+
+    # sub == "run" or "save"
+    targetPaths = list<str>()
+    if sub == "save" {
+        if len(posArgs) < 1 {
+            io.eprintln("up profile save: snapshot name required")
+            return 1
+        }
+        saveName = posArgs[0]
+        for pi in range(1, len(posArgs)) {
+            targetPaths.push(posArgs[pi])
+        }
+    } else {
+        for pi in range(len(posArgs)) {
+            targetPaths.push(posArgs[pi])
+        }
+    }
+
+    files = profDiscoverFiles(targetPaths)
+    if len(files) == 0 {
+        io.eprintln("up profile: no *_prof.up or .up target files found")
+        return 1
+    }
+
+    allCases = list<ProfCase>()
+    for fi in range(len(files)) {
+        fp = files[fi]
+        raw = file.readAll(fp)
+        spec = profExtractCases(raw, fp)
+        if len(spec) > 0 {
+            cs = profRunInProcessFile(fp, raw, spec, filterS, optLevel, target, runs, warmup, noCache)
+            for ci in range(len(cs)) { allCases.push(cs[ci]) }
+        } else {
+            cs = profRunWholeFile(fp, raw, filterS, optLevel, target, runs, warmup, noCache)
+            for ci in range(len(cs)) { allCases.push(cs[ci]) }
+        }
+    }
+
+    if len(allCases) == 0 {
+        io.eprintln("up profile: no matching profile cases executed")
+        return 1
+    }
+
+    snapName = saveName
+    if snapName == "" { snapName = "adhoc" }
+    normTarget = "native"
+    if target != "" { normTarget = wasmNormalizeTarget(target) }
+    snap = ProfSnapshot(
+        snapName,
+        profCollectTimestamp(),
+        profCollectEnvGitCommit(),
+        profCollectEnvGitBranch(),
+        "up 0.1.0",
+        normTarget,
+        "O" + optLevel,
+        runs,
+        warmup,
+        os.platform(),
+        profCollectCpuName(),
+        allCases
+    )
+
+    io.print(profRenderTable(snap))
+
+    if saveName != "" {
+        savedPath = profSaveSnapshot(snapDir, snap)
+        print("saved snapshot: " + savedPath)
+    }
+    if jsonOut != "" {
+        file.writeAll(jsonOut, profSnapshotToJson(snap) + "\n")
+        print("wrote json report: " + jsonOut)
+    }
+
+    baseSnap: ProfSnapshot? = nil
+    diffRows = list<ProfDiffRow>()
+    if baselineName != "" {
+        bOpt = profLoadSnapshot(snapDir, baselineName)
+        if bOpt == nil {
+            io.eprintln("up profile: baseline snapshot not found: " + baselineName)
+            return 1
+        }
+        bVal = bOpt as ProfSnapshot
+        baseSnap = bVal
+        diffRows = profCompareSnapshots(bVal, snap, threshold)
+        io.print("\n" + profRenderDiffTable(bVal.name, snap.name, diffRows, threshold))
+    }
+
+    if mdOut != "" {
+        file.writeAll(mdOut, profRenderMarkdown(snap, baseSnap, diffRows))
+        print("wrote markdown report: " + mdOut)
+    }
+
+    if failOnReg && len(diffRows) > 0 && profCountRegressions(diffRows) > 0 {
+        return 2
+    }
+    return 0
+}

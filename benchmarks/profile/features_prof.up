@@ -1,0 +1,447 @@
+# Comprehensive Per-Feature Performance Profile Suite for `up`
+# Covers 24 individual language, memory, concurrency, and standard-library features across 8 categories.
+# Run with: up profile -n 10 benchmarks/profile/features_prof.up
+# Or on WASM: up profile --target wasm32-wasi -n 5 benchmarks/profile/features_prof.up
+
+import json
+import regex
+import crypto
+
+# --- Shared fixtures ---
+
+enum OpCode { Add = 1, Sub = 2, Mul = 3, Xor = 4 }
+
+class ProfTreeNode {
+    left: ProfTreeNode? = nil
+    right: ProfTreeNode? = nil
+    func init(l: ProfTreeNode?, r: ProfTreeNode?) {
+        this.left = l
+        this.right = r
+    }
+}
+
+func makeProfTree(d: int) -> ProfTreeNode {
+    if d == 0 { return ProfTreeNode(nil, nil) }
+    return ProfTreeNode(makeProfTree(d - 1), makeProfTree(d - 1))
+}
+
+func sumProfTree(n: ProfTreeNode?) -> int {
+    if n == nil { return 0 }
+    return 1 + sumProfTree(n.left) + sumProfTree(n.right)
+}
+
+class Shape {
+    tag: int
+    func init(tag: int) { this.tag = tag }
+    func area() -> int { return this.tag }
+}
+
+class Rect : Shape {
+    w: int
+    h: int
+    func init(w: int, h: int) {
+        this.tag = 1
+        this.w = w
+        this.h = h
+    }
+    func area() -> int { return this.w * this.h }
+}
+
+class BoxVal {
+    v: int
+    func init(v: int) { this.v = v }
+}
+
+func flowTask(seed: int) -> int {
+    x = seed + 1
+    acc = 0
+    for i in range(500) {
+        x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647
+        acc += x & 1023
+    }
+    return acc
+}
+
+side func yieldSeq(n: int) -> int {
+    s = 0
+    for i in range(n) {
+        s = (s + i * 3 + 1) & 65535
+        down s
+    }
+    return 0
+}
+
+func throwHelper(x: int) -> int {
+    if x < 0 { throw Error(1, "neg") }
+    return x + 1
+}
+
+# ============================================================
+# 1. Compute (Primitives, Float Math, Numeric Casts)
+# ============================================================
+
+@profile("compute")
+func prof_compute_int_loop() {
+    x = 1234567
+    acc = 0
+    for i in range(1000000) {
+        x = ((x * 1103515245 + 12345) ^ (x >> 13)) & 2147483647
+        acc += x & 255
+    }
+    assert(acc > 0)
+}
+
+@profile("compute")
+func prof_compute_float_math() {
+    acc = 0.0
+    for i in range(1, 250001) {
+        f = float(i)
+        acc += 1.0 / sqrt(f * f + 1.0)
+    }
+    assert(acc > 10.0)
+}
+
+@profile("compute")
+func prof_compute_numeric_casts() {
+    acc = 0
+    for i in range(500000) {
+        u: uint32 = i
+        f: float = (u as float) * 1.25 + 0.5
+        acc += (f as int) & 15
+    }
+    assert(acc > 0)
+}
+
+# ============================================================
+# 2. Strings (StrBuf, Zero-Copy StrSpan readN, Split/Replace)
+# ============================================================
+
+@profile("strings")
+func prof_strings_strbuf_append() {
+    sb = StrBuf()
+    for i in range(40000) {
+        sb.append("item_")
+        sb.append(str(i & 255))
+        sb.append(",")
+    }
+    s = sb.str()
+    assert(len(s) > 200000)
+}
+
+@profile("strings")
+func prof_strings_readn_scan() {
+    # Build a 64 KiB ASCII payload and scan with zero-copy readN StrSpan
+    sb = StrBuf()
+    for i in range(2048) {
+        sb.append("alpha=1234;beta=5678;gamma=9012\n")
+    }
+    hay = sb.str()
+    n = len(hay)
+    sp = hay.readN(0, n)
+    hits = 0
+    for rep in range(20) {
+        i = 0
+        while i < n {
+            if sp.byteAt(i) == 61 { hits += 1 }
+            i += 1
+        }
+    }
+    assert(hits == 2048 * 3 * 20)
+}
+
+@profile("strings")
+func prof_strings_split_replace() {
+    line = "  Alpha,Beta,Gamma,Delta,Epsilon,Zeta,Eta,Theta  "
+    total = 0
+    for i in range(4000) {
+        t = line.trim().toLower().replace(",", "|")
+        parts = t.split("|")
+        total += len(parts)
+    }
+    assert(total == 32000)
+}
+
+# ============================================================
+# 3. Collections (List, Map, Set)
+# ============================================================
+
+@profile("collections")
+func prof_collections_list_push_sum() {
+    xs = list<int>()
+    for i in range(200000) {
+        xs.push(i * 3 + 1)
+    }
+    sum = 0
+    for i in range(len(xs)) {
+        sum += xs[i]
+    }
+    assert(sum > 0)
+}
+
+@profile("collections")
+func prof_collections_list_indexed_kernel() {
+    n = 100000
+    a = list_fill(n, 1.5)
+    b = list_fill(n, 2.25)
+    c = list_fill(n, 0.0)
+    for rep in range(20) {
+        for i in range(n) {
+            c[i] = a[i] * b[i] + float(i & 7)
+        }
+    }
+    assert(c[n - 1] > 0.0)
+}
+
+@profile("collections")
+func prof_collections_map_str_int() {
+    mp = Map<str, int>()
+    keys = list<str>()
+    for i in range(8000) {
+        k = "key_" + str(i)
+        keys.push(k)
+        mp[k] = i * 7
+    }
+    sum = 0
+    for rep in range(3) {
+        for i in range(len(keys)) {
+            k = keys[i]
+            if mp.has(k) {
+                sum += mp[k]
+            }
+        }
+    }
+    assert(sum > 0)
+}
+
+@profile("collections")
+func prof_collections_set_int() {
+    st = Set<int>()
+    for i in range(20000) {
+        st.add(i * 2)
+    }
+    hits = 0
+    for i in range(40000) {
+        if st.has(i) { hits += 1 }
+    }
+    assert(hits == 20000)
+}
+
+# ============================================================
+# 4. Memory & Classes (Scope Allocation, Inheritance Cast, Weak)
+# ============================================================
+
+@profile("memory")
+func prof_memory_scope_tree() {
+    total = 0
+    for i in range(8) {
+        t = makeProfTree(13)
+        total += sumProfTree(t)
+    }
+    assert(total == 8 * 16383)
+}
+
+@profile("memory")
+func prof_memory_inheritance_cast() {
+    s: Shape = Rect(6, 7)
+    acc = 0
+    for i in range(300000) {
+        if s is Rect {
+            acc += s.area()
+        }
+        r = s as Rect
+        acc += r.w
+    }
+    assert(acc == 300000 * 48)
+}
+
+@profile("memory")
+func prof_memory_weak_lock() {
+    owner = BoxVal(42)
+    w = weak(owner)
+    acc = 0
+    for i in range(150000) {
+        lk = w.lock()
+        if lk != nil {
+            acc += lk.v
+        }
+    }
+    assert(acc == 150000 * 42)
+}
+
+# ============================================================
+# 5. Abstractions (Enum/Match, Closures, upquery, Optionals)
+# ============================================================
+
+@profile("abstraction")
+func prof_abstraction_enum_match() {
+    acc = 1
+    for i in range(500000) {
+        op = OpCode.Add
+        r = i & 3
+        if r == 1 { op = OpCode.Sub }
+        else if r == 2 { op = OpCode.Mul }
+        else if r == 3 { op = OpCode.Xor }
+        v = match op {
+            OpCode.Add => acc + 3
+            OpCode.Sub => acc - 1
+            OpCode.Mul => (acc * 3) & 65535
+            OpCode.Xor => acc ^ (i & 255)
+        }
+        acc = v
+    }
+    assert(acc >= 0)
+}
+
+@profile("abstraction")
+func prof_abstraction_closure_call() {
+    factor = 3
+    bias = 7
+    fn = func(x: int) -> int { return x * factor + bias }
+    acc = 0
+    for i in range(250000) {
+        acc += fn(i & 1023)
+    }
+    assert(acc > 0)
+}
+
+@profile("abstraction")
+func prof_abstraction_upquery() {
+    xs = list<int>()
+    for i in range(80000) { xs.push(i) }
+    res = from x in xs where (x & 3) == 0 select x * 2 + 1
+    sum = 0
+    for i in range(len(res)) { sum += res[i] }
+    assert(len(res) == 20000 && sum > 0)
+}
+
+@profile("abstraction")
+func prof_abstraction_optional_elvis() {
+    acc = 0
+    for i in range(300000) {
+        v: int? = nil
+        if (i & 1) == 0 { v = i & 63 }
+        picked = v ?: (i & 15)
+        acc += picked > 10 ? picked : 10
+    }
+    assert(acc > 0)
+}
+
+# ============================================================
+# 6. Error Handling (try/catch Hot Path vs Throw/Catch Unwind)
+# ============================================================
+
+@profile("exceptions")
+func prof_exceptions_try_no_throw() {
+    acc = 0
+    for i in range(200000) {
+        try {
+            acc += throwHelper(i & 15)
+        } catch e {
+            acc -= 1
+        }
+    }
+    assert(acc > 0)
+}
+
+@profile("exceptions")
+func prof_exceptions_throw_catch() {
+    caught = 0
+    finCnt = 0
+    for i in range(5000) {
+        try {
+            _ = throwHelper(-1)
+        } catch e {
+            caught += e.code()
+        } finally {
+            finCnt += 1
+        }
+    }
+    assert(caught == 5000 && finCnt == 5000)
+}
+
+# ============================================================
+# 7. Concurrency & Coroutines (upflow M:N & side Coroutines)
+# ============================================================
+
+@profile("concurrency")
+func prof_concurrency_upflow_1k() {
+    fs = list<upflow<int>>()
+    for i in range(1000) {
+        fs.push(up flowTask(i))
+    }
+    total = 0
+    for i in range(len(fs)) {
+        total += down fs[i]
+    }
+    assert(total > 0)
+}
+
+@profile("concurrency")
+func prof_concurrency_side_coro() {
+    g = side yieldSeq(25000)
+    sum = 0
+    while !g.done() {
+        sum += g.next()
+    }
+    assert(sum > 0)
+}
+
+# ============================================================
+# 8. Standard Library (JSON, Regex, Crypto)
+# ============================================================
+
+@profile("stdlib")
+func prof_stdlib_json_parse_extract() {
+    raw = "{\"id\":42,\"name\":\"up-lang\",\"rate\":3.14159,\"active\":true,\"tags\":[\"fast\",\"safe\",\"native\"],\"meta\":{\"v\":1,\"ok\":true}}"
+    acc = 0
+    for i in range(2000) {
+        doc = json.parse(raw)
+        id = doc["id"] as int
+        rate = doc["rate"] as float
+        nm = doc["name"] as str
+        acc += id + (rate as int) + len(nm)
+    }
+    assert(acc == 2000 * 52)
+}
+
+@profile("stdlib")
+func prof_stdlib_json_build_stringify() {
+    totalLen = 0
+    for i in range(2000) {
+        obj = json.object()
+        obj["id"] = i
+        obj["name"] = "worker"
+        obj["score"] = 98.5
+        obj["ok"] = true
+        arr = json.array()
+        arr.push(1); arr.push(2); arr.push(3)
+        obj.set("nums", arr)
+        s = obj.stringify()
+        totalLen += len(s)
+    }
+    assert(totalLen > 100000)
+}
+
+@profile("stdlib")
+func prof_stdlib_regex_ops() {
+    re = regex.compile("[a-z]+=[0-9]+")
+    assert(re.isValid())
+    sample = "host=10 port=8080 workers=16 timeout=30"
+    hits = 0
+    for i in range(3000) {
+        hits += re.count(sample)
+        if re.isMatch(sample) { hits += 1 }
+    }
+    assert(hits == 3000 * 5)
+}
+
+@profile("stdlib")
+func prof_stdlib_crypto_sha256() {
+    payload = "up language deterministic memory safety and LLVM 18 native performance benchmark payload"
+    acc = 0
+    for i in range(5000) {
+        h = crypto.sha256(payload)
+        acc += len(h)
+    }
+    assert(acc == 5000 * 64)
+}

@@ -23,10 +23,12 @@ Complete quick-reference index for the `up` language, built-in functions, standa
 | Command | Summary | Guide |
 | --- | --- | --- |
 | `up run [-O0\|-O2\|-O3] <file.up>` | Compile and execute a source file | [run_and_build.md](./commands/run_and_build.md) |
-| `up build [-O0\|-O2\|-O3\|-Os] [-o out] [--target t] <file.up>` | Build native or cross-target binary (supports `wasm32-wasi`, `wasm32`, `x86_64-windows-gnu`, Android) | [run_and_build.md](./commands/run_and_build.md), [wasm.md](./concepts/wasm.md) |
+| `up build [-O0\|-O2\|-O3\|-Os] [-g] [-o out] [--target t] <file.up>` | Build native or cross-target binary (supports `wasm32-wasi`, `wasm32`, `x86_64-windows-gnu`, Android, `-g` symbols) | [run_and_build.md](./commands/run_and_build.md), [wasm.md](./concepts/wasm.md), [debug.md](./commands/debug.md) |
+| `up debug [--native\|--vm] [-b spec] [--batch cmds] <file.up>` | Launch interactive `udb` debugger (breakpoints, stepping, watchpoints, memory/scope/leak inspection) | [debug.md](./commands/debug.md) |
 | `up check <file.up>` | Run lexer, parser, type checker, and borrow checker without codegen | [run_and_build.md](./commands/run_and_build.md) |
 | `up emit-llvm [-o out.ll] <file.up>` | Emit pruned LLVM 18 IR | [run_and_build.md](./commands/run_and_build.md) |
 | `up test [--coverage] [--cov-profile f] [-f pat] [--no-cache] [paths...]` | Run `test "..."` suites in parallel with native statement coverage | [test.md](./commands/test.md) |
+| `up profile [run\|save\|compare\|list\|show\|delete] [-n N] [--baseline b] [--md f]` | Measure per-feature and whole-program statistics, persist versioned snapshots, and detect regressions | [profile.md](./commands/profile.md), [PERFORMANCE.md](./PERFORMANCE.md) |
 | `up lint [paths...]` | Enforce `camelCase` / `PascalCase`, `readN` loops, and cycle rules | [lint.md](./commands/lint.md) |
 | `up doc [paths...] [-o dir] [--single f] [--check] [--min-coverage N]` | Generate Markdown/JSON API docs and verify docstring coverage | [doc.md](./commands/doc.md) |
 | `up pkg <init\|add\|install\|remove\|list>` | Manage `upkg.toml`, `$UP_PKG_DIR` (`~/.up/pkg`), and `up.lock` | [pkg_and_lsp.md](./commands/pkg_and_lsp.md) |
