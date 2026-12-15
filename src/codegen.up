@@ -177,6 +177,9 @@ class Codegen {
     localConstListLen: Map<str, str>
     debugMode: bool
     curDebugFn: bool
+    traceMode: bool
+    curTraceFn: bool
+    curIsMainFn: bool
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -260,6 +263,9 @@ class Codegen {
         this.localConstListLen = Map<str, str>()
         this.debugMode = false
         this.curDebugFn = false
+        this.traceMode = false
+        this.curTraceFn = false
+        this.curIsMainFn = false
         for ni in range(len(p.nodes)) {
             if p.nodes[ni].kind == NodeKind.TryCatch {
                 this.wasmHasTryCatch = true
@@ -2421,13 +2427,15 @@ entry:
         this.inVersionedLoop = false
         this.curFuncReadOnly = (this.readOnlyFns.has(fn.s1) && this.readOnlyFns[fn.s1] == 1)
         this.curDebugFn = this.debugMode && fn.file != "<udb>" && !fn.s1.startsWith("__udb_")
-        if this.curDebugFn {
+        this.curTraceFn = (this.debugMode || this.traceMode) && fn.file != "<udb>" && !fn.s1.startsWith("__udb_")
+        this.curIsMainFn = (fn.s1 == "main")
+        if this.curDebugFn || this.curTraceFn {
             this.curFuncReadOnly = false
         }
         this.roDerefCache = Map<str, str>()
 
         needsSc = this.opt.needsFuncScope(fn.s1)
-        if this.debugMode && fn.s1 == "__udb_pause" {
+        if (this.debugMode && fn.s1 == "__udb_pause") || (this.traceMode && fn.s1 == "__udb_trace_flush") {
             needsSc = true
         }
         if needsSc {
@@ -2448,7 +2456,10 @@ entry:
         if fn.i1 == 3 && len(fn.slist) > 0 && this.varPtrs.has(fn.slist[0]) {
             this.bindVar("this", this.varPtrs[fn.slist[0]], fn.tlist[0], this.curScope)
         }
-        if this.curDebugFn {
+        if this.traceMode && this.curIsMainFn {
+            this.emit("call void @up_dbg_tr_set(i64 1)")
+        }
+        if this.curTraceFn {
             fnSym = this.internStr(fn.s1)
             flSym = this.internStr(fn.file)
             this.emit("call void @up_dbg_enter(ptr " + fnSym + ", ptr " + flSym + ", i64 " + str(fn.line) + ")")
@@ -2464,8 +2475,11 @@ entry:
             if this.fnScope != "" {
                 this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
             }
-            if this.curDebugFn {
+            if this.curTraceFn {
                 this.emit("call void @up_dbg_leave()")
+            }
+            if this.traceMode && this.curIsMainFn {
+                this.emit("call void @u___udb_trace_flush()")
             }
             if fn.s2 == "nil" {
                 this.emit("ret void")
@@ -2482,7 +2496,7 @@ entry:
         }
 
         hint = ""
-        if !needsSc && !this.curDirectEscape && !this.curDebugFn { hint = " nounwind inlinehint" }
+        if !needsSc && !this.curDirectEscape && !this.curTraceFn { hint = " nounwind inlinehint" }
         lnk = "internal"
         if this.splitMode { lnk = "dso_local" }
         this.funcs.append("define " + lnk + " " + this.llvmTy(fn.s2) + " @u_" + fn.s1 + "(")
@@ -4909,8 +4923,11 @@ entry:
                 if this.fnScope != "" {
                     this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
                 }
-                if this.curDebugFn {
+                if this.curTraceFn {
                     this.emit("call void @up_dbg_leave()")
+                }
+                if this.traceMode && this.curIsMainFn {
+                    this.emit("call void @u___udb_trace_flush()")
                 }
                 this.emit("ret void")
             } else {
@@ -4930,8 +4947,11 @@ entry:
                     }
                     this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
                 }
-                if this.curDebugFn {
+                if this.curTraceFn {
                     this.emit("call void @up_dbg_leave()")
+                }
+                if this.traceMode && this.curIsMainFn {
+                    this.emit("call void @u___udb_trace_flush()")
                 }
                 this.emit("ret " + this.llvmTy(this.curRet) + " " + rv)
             }
@@ -8504,6 +8524,91 @@ entry:
             this.emit("call void @up_dbg_wp_set_last(i64 " + a0 + ", ptr " + a1 + ")")
             this.lastType = "nil"
             return "0"
+        }
+        if name == "__udb_tr_set" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            this.emit("call void @up_dbg_tr_set(i64 " + a0 + ")")
+            this.lastType = "nil"
+            return "0"
+        }
+        if name == "__udb_tr_reset" {
+            this.emit("call void @up_dbg_tr_reset()")
+            this.lastType = "nil"
+            return "0"
+        }
+        if name == "__udb_tr_enabled" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_enabled()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_count" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_count()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_dropped" {
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_dropped()")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_kind" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_kind(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_ts" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_ts(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_fn" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_tr_fn(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_tr_file" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call ptr @up_dbg_tr_file(i64 " + a0 + ")")
+            this.lastType = "str"
+            return r
+        }
+        if name == "__udb_tr_line" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_line(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_depth" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_depth(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_live" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_live(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
+        }
+        if name == "__udb_tr_str" && len(n.kids) == 1 {
+            a0 = this.emitExpr(n.kids[0])
+            r = this.nextTmp()
+            this.emit(r + " = call i64 @up_dbg_tr_str(i64 " + a0 + ")")
+            this.lastType = "int"
+            return r
         }
         if name == "map_cap" && len(n.kids) == 1 {
             mv = this.emitExpr(n.kids[0])

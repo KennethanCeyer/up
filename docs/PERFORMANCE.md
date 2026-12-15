@@ -17,6 +17,11 @@ This document records reproducible per-feature and macro performance baselines g
 
 Suite: [`benchmarks/profile/features_prof.up`](../benchmarks/profile/features_prof.up) (cold compile: `2660.3 ms`, stripped binary: `159.3 KiB`).
 
+<p align="center">
+  <img src="./assets/profile_chart_dark.svg#gh-dark-mode-only" width="680" alt="25-feature latency distribution chart dark" />
+  <img src="./assets/profile_chart_light.svg#gh-light-mode-only" width="680" alt="25-feature latency distribution chart light" />
+</p>
+
 | Category | Case | Workload | N | Min (ms) | Mean (ms) | Median (ms) | P95 (ms) | Max (ms) | StdDev (ms) | Peak RSS (KiB) | Leak |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `compute` | `prof_compute_int_loop` | 1M LCG/bit-op iters | 10 | 1.54 | 2.16 | 1.57 | 4.41 | 5.96 | 1.38 | 1364.0 | 0 |

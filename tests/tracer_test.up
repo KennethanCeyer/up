@@ -1,0 +1,197 @@
+# Comprehensive unit and end-to-end tests for `up trace`, call-tree profiling,
+# monochrome SVG charts/flamegraphs/subtree diagrams, Perfetto JSON, and jcmd diagnostics.
+
+import os
+import file
+import process
+import TraceEvent, TraceNode, TraceReport, trXmlEscape, trJsonEscape, trBaseName, trTrunc, trFmtPct, trFmtNsMs, trShellQuote, trParseTsv, trBuildTree, trTopFunctions, trRenderAsciiTree, trRenderTopTable, trRenderMemHistogram, trRenderEventsTimeline, trRenderMermaidTree, trExportPerfettoJson, trRenderFlameSvg, trRenderSubtreeDiagramSvg, trRenderProfileChartSvg, trRenderDiffChartSvg, trParseProcStatus, trReadCmdline, trListProcesses, trInspectPid, trRuntimeFlushSource, trParseMeta, trWriteSvgPair, trPrintHelp, trRunCli, trRunProfileChartCli from src.tracer
+import ProfStats, ProfCase, ProfSnapshot, profSaveSnapshot from src.profiler
+
+test "tracer helpers, TSV parsing, call-tree aggregation, and renderers" {
+    assert(trXmlEscape("a&b<c>\"'d") == "a&amp;b&lt;c&gt;&quot;&#39;d")
+    assert(trJsonEscape("a\"b\\c\nd\re\tf") == "a\\\"b\\\\c\\nd\\re\\tf")
+    assert(trBaseName("/x/y/app.up") == "app.up")
+    assert(trBaseName("app.up") == "app.up")
+    assert(trTrunc("abcdef", 10) == "abcdef")
+    assert(trTrunc("abcdef", 3) == "abc")
+    assert(trTrunc("abcdefgh", 6) == "abc...")
+    assert(trFmtPct(50.0, 100.0) == "50.0%")
+    assert(trFmtPct(1.0, 0.0) == "0.0%")
+    assert(trFmtNsMs(1500000) == "1.50")
+    assert(trShellQuote("a'b") == "'a'\"'\"'b'")
+
+    assert(len(trParseTsv("")) == 0)
+    tsv = """#meta	1024	2
+1	0	main	/tmp/app.up	20	1	0	0
+1	1000000	pipeline	/tmp/app.up	10	2	1	0
+1	2000000	slowStep	/tmp/app.up	5	3	2	1
+2	9000000	slowStep	/tmp/app.up	5	3	6	4
+1	9100000	fastStep	/tmp/app.up	8	3	6	4
+2	9600000	fastStep	/tmp/app.up	8	3	7	4
+2	10000000	pipeline	/tmp/app.up	10	2	7	5
+1	10200000	openFrame	/tmp/app.up	15	2	7	5
+2	11000000	main	/tmp/app.up	20	1	7	5
+bad_row
+9	0	skip	x	1	1	0	0
+"""
+    meta = trParseMeta(tsv)
+    assert(meta[0] == 1024 && meta[1] == 2)
+    evs = trParseTsv(tsv)
+    assert(len(evs) == 9)
+
+    rep = trBuildTree(evs, 1024, 2)
+    assert(len(rep.roots) == 1)
+    assert(rep.totalNs >= 10000000)
+    assert(rep.peakObj == 7 && rep.peakStr == 5)
+
+    ascii = trRenderAsciiTree(rep)
+    assert(ascii.contains("main()") && ascii.contains("pipeline()") && ascii.contains("slowStep()") && ascii.contains("[HOTSPOT]") && ascii.contains("dropped"))
+
+    emptyRep = trBuildTree(list<TraceEvent>(), 0, 0)
+    assert(trRenderAsciiTree(emptyRep).contains("no trace events"))
+
+    top = trTopFunctions(rep)
+    assert(len(top) >= 4)
+    assert(top[0].fn == "slowStep")
+
+    topTbl = trRenderTopTable(rep)
+    assert(topTbl.contains("Top Hotspots") && topTbl.contains("slowStep()"))
+
+    hist = trRenderMemHistogram(rep)
+    assert(hist.contains("Memory Allocation Histogram") && hist.contains("slowStep()"))
+
+    evTbl = trRenderEventsTimeline(rep, 4)
+    assert(evTbl.contains("fn.enter") && evTbl.contains("omitted"))
+
+    mmd = trRenderMermaidTree(rep)
+    assert(mmd.startsWith("flowchart TD") && mmd.contains("slowStep()"))
+
+    pjson = trExportPerfettoJson(rep)
+    assert(pjson.contains("\"traceEvents\"") && pjson.contains("\"ph\": \"B\"") && pjson.contains("\"ph\": \"E\""))
+
+    # Light & Dark Flamegraph and Subtree Diagram SVGs
+    fDark = trRenderFlameSvg(rep, "Demo Flame", true)
+    fLight = trRenderFlameSvg(rep, "Demo Flame", false)
+    assert(fDark.contains("<svg") && fDark.contains("#000000") && !fDark.contains("<script") && fDark.contains("slowStep()"))
+    assert(fLight.contains("<svg") && fLight.contains("#FFFFFF") && !fLight.contains("<script"))
+
+    tDark = trRenderSubtreeDiagramSvg(rep, "Demo Subtree", true)
+    tLight = trRenderSubtreeDiagramSvg(rep, "Demo Subtree", false)
+    assert(tDark.contains("<svg") && tDark.contains("<path") && tDark.contains("slowStep()"))
+    assert(tLight.contains("<svg") && tLight.contains("#FFFFFF"))
+}
+
+test "profile chart SVG, diff chart SVG, and jcmd /proc diagnostics" {
+    st1 = ProfStats(10, 1.0, 2.0, 1.9, 2.5, 2.7, 2.8, 0.4, 20.0)
+    st2 = ProfStats(10, 4.0, 6.0, 5.8, 7.2, 7.5, 7.8, 0.8, 13.3)
+    st3 = ProfStats(10, 1.0, 1.4, 1.4, 1.6, 1.7, 1.8, 0.2, 14.2)
+    st4 = ProfStats(10, 5.0, 7.5, 7.4, 8.1, 8.3, 8.5, 0.7, 9.3)
+    baseSnap = ProfSnapshot("v1", "2026-01-01T00:00:00Z", "abc1234", "main", "0.1.0", "native", "3", 10, 2, "linux", "x86_64", [
+        ProfCase("compute", "fast_op", "f.up", st1, 100.0, 65000, 1400.0, 0),
+        ProfCase("strings", "slow_op", "f.up", st2, 100.0, 65000, 1400.0, 0)
+    ])
+    currSnap = ProfSnapshot("v2", "2026-01-02T00:00:00Z", "def5678", "main", "0.1.0", "native", "3", 10, 2, "linux", "x86_64", [
+        ProfCase("compute", "fast_op", "f.up", st3, 100.0, 65000, 1400.0, 0),
+        ProfCase("strings", "slow_op", "f.up", st4, 100.0, 65000, 1400.0, 0)
+    ])
+
+    cDark = trRenderProfileChartSvg(baseSnap, true)
+    cLight = trRenderProfileChartSvg(baseSnap, false)
+    assert(cDark.contains("<svg") && cDark.contains("#000000") && cDark.contains("slow_op") && !cDark.contains("<script"))
+    assert(cLight.contains("<svg") && cLight.contains("#FFFFFF") && cLight.contains("fast_op"))
+
+    dDark = trRenderDiffChartSvg(baseSnap, currSnap, 5.0, true)
+    dLight = trRenderDiffChartSvg(baseSnap, currSnap, 5.0, false)
+    assert(dDark.contains("<svg") && dDark.contains("Geomean speedup") && dDark.contains("fast_op"))
+    assert(dLight.contains("<svg") && dLight.contains("#FFFFFF"))
+
+    # jcmd /proc status parsing and live self-inspection
+    stMap = trParseProcStatus("Name:\tup\nState:\tR (running)\nThreads:\t2\nVmRSS:\t2048 kB\n")
+    assert(stMap["Name"] == "up" && stMap["Threads"] == "2")
+    psOut = trListProcesses()
+    assert(psOut.contains("Active up / upx / udb processes"))
+    selfPid = str(os.pid())
+    insp = trInspectPid(selfPid)
+    assert(insp.contains("Process Diagnostics") && insp.contains("Threads"))
+    assert(trInspectPid("99999999").contains("process not found"))
+    assert(trReadCmdline("99999999") == "")
+
+    # CLI profile chart & diff-chart subcommands
+    tmpDir = "/tmp/up-tracer-unit"
+    file.mkdir(tmpDir)
+    _ = profSaveSnapshot(tmpDir, baseSnap)
+    _ = profSaveSnapshot(tmpDir, currSnap)
+    assert(trRunProfileChartCli(["up", "profile", "chart"], 2) == 1)
+    assert(trRunProfileChartCli(["up", "profile", "chart", "missing", "--dir", tmpDir], 2) == 1)
+    assert(trRunProfileChartCli(["up", "profile", "chart", "v1", "--dir", tmpDir, "-o", tmpDir + "/c1"], 2) == 0)
+    assert(file.exists(tmpDir + "/c1_dark.svg") && file.exists(tmpDir + "/c1_light.svg"))
+    assert(trRunProfileChartCli(["up", "profile", "diff-chart"], 2) == 1)
+    assert(trRunProfileChartCli(["up", "profile", "diff-chart", "v1", "missing", "--dir", tmpDir], 2) == 1)
+    assert(trRunProfileChartCli(["up", "profile", "diff-chart", "v1", "v2", "--dir", tmpDir, "--threshold", "5", "-o", tmpDir + "/dc1"], 2) == 0)
+    assert(file.exists(tmpDir + "/dc1_dark.svg") && file.exists(tmpDir + "/dc1_light.svg"))
+    assert(trRunProfileChartCli(["up", "profile", "unknown"], 2) == 1)
+    process.exec("rm -rf '" + tmpDir + "'")
+}
+
+test "up trace CLI end-to-end native call-tree, flamegraph, subtree SVG, Perfetto JSON, and jcmd" {
+    assert(trRunCli(["up", "trace"], 2) == 0)
+    assert(trRunCli(["up", "trace", "--help"], 2) == 0)
+    assert(trRunCli(["up", "trace", "ps"], 2) == 0)
+    assert(trRunCli(["up", "trace", "inspect"], 2) == 1)
+    assert(trRunCli(["up", "trace", "inspect", str(os.pid())], 2) == 0)
+    assert(trRunCli(["up", "trace", "inspect", "99999999"], 2) == 1)
+    assert(trRunCli(["up", "trace", "run"], 2) == 1)
+    assert(trRunCli(["up", "trace", "run", "--bad-flag"], 2) == 1)
+    assert(trRunCli(["up", "trace", "run", "/tmp/no_such_trace_file.up"], 2) == 1)
+
+    tmpDir = "/tmp/up-tracer-e2e"
+    file.mkdir(tmpDir)
+    prog = tmpDir + "/work.up"
+    file.writeAll(prog, """func heavySubtree(n: int) -> int {
+    acc = 0
+    for i in range(n) {
+        acc += (i * 31) ^ (i >> 1)
+    }
+    return acc
+}
+
+func allocHelper(k: int) -> int {
+    xs = list<int>()
+    for i in range(k) { xs.push(i) }
+    return len(xs)
+}
+
+func runPipeline() -> int {
+    a = heavySubtree(200000)
+    b = allocHelper(50)
+    return a + b
+}
+
+func main() {
+    r = runPipeline()
+    print(r)
+}
+""")
+
+    rc = trRunCli([
+        "up", "trace", "vm.stats", "-O2",
+        "--svg", tmpDir + "/flame",
+        "--tree-svg", tmpDir + "/tree",
+        "--json", tmpDir + "/trace.json",
+        "--mermaid", tmpDir + "/tree.mmd",
+        "--events", "--limit", "20",
+        prog
+    ], 2)
+    assert(rc == 0)
+    assert(file.exists(tmpDir + "/flame_dark.svg") && file.exists(tmpDir + "/flame_light.svg"))
+    assert(file.exists(tmpDir + "/tree_dark.svg") && file.exists(tmpDir + "/tree_light.svg"))
+    assert(file.exists(tmpDir + "/trace.json") && file.readAll(tmpDir + "/trace.json").contains("heavySubtree"))
+    assert(file.exists(tmpDir + "/tree.mmd") && file.readAll(tmpDir + "/tree.mmd").contains("flowchart TD"))
+
+    # Also test `up profile tree` and `up profile flame` wrappers
+    assert(trRunProfileChartCli(["up", "profile", "tree", prog], 2) == 0)
+    assert(trRunProfileChartCli(["up", "profile", "flame", "-o", tmpDir + "/pf", prog], 2) == 0)
+    assert(file.exists(tmpDir + "/pf_dark.svg"))
+
+    process.exec("rm -rf '" + tmpDir + "'")
+}

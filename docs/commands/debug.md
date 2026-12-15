@@ -109,6 +109,26 @@ Every stop banner includes live allocation deltas since the previous pause (`[me
 | `mem leaks` | `ml` | Compare current live allocations against the baseline and list owning scopes when non-zero |
 | `mem mark` | `mem baseline` | Reset the leak baseline to the current live counts (useful before stepping through a suspected hotspot) |
 
+### Exact Function Tracing and `jcmd`-Style Diagnostics
+
+Start `udb` with `--trace` (or run `trace on` at any breakpoint) to capture exact nanosecond function enter/exit events and live object/string counts without leaving the debug session. `jcmd` / `diag` provides instant JVM `jcmd`-style runtime inspection:
+
+| Command | Aliases | Description |
+| --- | --- | --- |
+| `trace on` / `trace off` | | Enable or pause nanosecond function entry/exit tracing |
+| `trace reset` / `trace status` | | Clear trace buffer or inspect event count and drop count |
+| `trace tree` | `trace top` | Show live per-function calls, inclusive ms, self ms, and object allocations |
+| `trace events [N]` | | Print the most recent `N` chronological `fn.enter` / `fn.exit` events |
+| `trace export <file.json>` | | Export Chrome Trace / Perfetto JSON directly from the active session |
+| `jcmd [vm\|mem\|stack]` | `diag [vm\|mem\|stack]` | Print PID, RSS, call depth, lexical scope ownership, and thread stack dump |
+
+<p align="center">
+  <img src="../assets/trace_dark.svg#gh-dark-mode-only" width="680" alt="up trace and udb jcmd tracing demo" />
+  <img src="../assets/trace_light.svg#gh-light-mode-only" width="680" alt="up trace and udb jcmd tracing demo" />
+</p>
+
+For standalone `-O2` call-tree profiling, flamegraph and subtree SVG generation, and live PID inspection (`up trace ps`, `up trace inspect <pid>`), see [Exact Tracing (`up trace`)](./trace.md) and the [Diagnostics Quicklab](../guides/diagnostics_quicklab.md).
+
 ## Native Symbol Builds (`up build -g`)
 
 When profiling with Linux `perf` or inspecting low-level machine state in `gdb` or `lldb`, compile with `-g`:

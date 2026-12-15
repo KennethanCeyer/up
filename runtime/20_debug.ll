@@ -43,6 +43,19 @@
 @up_dbg_g_script_idx = internal global i64 0, align 8
 @up_dbg_g_last_cmd = internal global ptr null, align 8
 
+@up_dbg_g_tr_enabled = internal global i64 0, align 8
+@up_dbg_g_tr_cnt = internal global i64 0, align 8
+@up_dbg_g_tr_dropped = internal global i64 0, align 8
+@up_dbg_g_tr_t0 = internal global i64 0, align 8
+@up_dbg_g_tr_kind = internal global [4096 x i64] zeroinitializer, align 8
+@up_dbg_g_tr_ts = internal global [4096 x i64] zeroinitializer, align 8
+@up_dbg_g_tr_fn = internal global [4096 x ptr] zeroinitializer, align 8
+@up_dbg_g_tr_file = internal global [4096 x ptr] zeroinitializer, align 8
+@up_dbg_g_tr_line = internal global [4096 x i64] zeroinitializer, align 8
+@up_dbg_g_tr_depth = internal global [4096 x i64] zeroinitializer, align 8
+@up_dbg_g_tr_live = internal global [4096 x i64] zeroinitializer, align 8
+@up_dbg_g_tr_str = internal global [4096 x i64] zeroinitializer, align 8
+
 define internal ptr @up_dbg_strdup(ptr %s_in) {
 entry:
   %is_null = icmp eq ptr %s_in, null
@@ -90,6 +103,11 @@ inc:
   %d2 = add i64 %d, 1
   store i64 %d2, ptr @up_dbg_g_depth, align 8
   store i64 1, ptr @up_dbg_g_just_entered, align 8
+  %tr_on = load i64, ptr @up_dbg_g_tr_enabled, align 8
+  %do_tr = icmp ne i64 %tr_on, 0
+  br i1 %do_tr, label %rec_tr, label %done
+rec_tr:
+  call void @up_dbg_tr_record(i64 1, ptr %fn, ptr %file, i64 %line, i64 %d2)
   br label %done
 done:
   ret void
@@ -105,6 +123,23 @@ pop:
   %ok = icmp sgt i64 %d, 0
   br i1 %ok, label %dec, label %done
 dec:
+  %tr_on = load i64, ptr @up_dbg_g_tr_enabled, align 8
+  %do_tr = icmp ne i64 %tr_on, 0
+  br i1 %do_tr, label %rec_exit, label %do_sub
+rec_exit:
+  %idx = sub i64 %d, 1
+  %inb = icmp slt i64 %idx, 64
+  br i1 %inb, label %rec_rd, label %do_sub
+rec_rd:
+  %pfn = getelementptr [64 x ptr], ptr @up_dbg_g_fn, i64 0, i64 %idx
+  %fnv = load ptr, ptr %pfn, align 8
+  %pfl = getelementptr [64 x ptr], ptr @up_dbg_g_file, i64 0, i64 %idx
+  %flv = load ptr, ptr %pfl, align 8
+  %pln = getelementptr [64 x i64], ptr @up_dbg_g_line, i64 0, i64 %idx
+  %lnv = load i64, ptr %pln, align 8
+  call void @up_dbg_tr_record(i64 2, ptr %fnv, ptr %flv, i64 %lnv, i64 %d)
+  br label %do_sub
+do_sub:
   %d2 = sub i64 %d, 1
   store i64 %d2, ptr @up_dbg_g_depth, align 8
   br label %done
@@ -930,4 +965,216 @@ ret_true:
   ret i1 true
 ret_false:
   ret i1 false
+}
+
+; --- Exact Call-Tree & Event Trace Recorder ---
+
+define internal void @up_dbg_tr_record(i64 %kind, ptr %fn, ptr %file, i64 %line, i64 %depth) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ok = icmp slt i64 %c, 4096
+  br i1 %ok, label %store, label %drop
+drop:
+  %dr = load i64, ptr @up_dbg_g_tr_dropped, align 8
+  %dr2 = add i64 %dr, 1
+  store i64 %dr2, ptr @up_dbg_g_tr_dropped, align 8
+  ret void
+store:
+  %t0 = load i64, ptr @up_dbg_g_tr_t0, align 8
+  %now = call i64 @up_time_now_ns()
+  %need_t0 = icmp eq i64 %t0, 0
+  br i1 %need_t0, label %init_t0, label %have_t0
+init_t0:
+  store i64 %now, ptr @up_dbg_g_tr_t0, align 8
+  br label %have_t0
+have_t0:
+  %base = phi i64 [ %now, %init_t0 ], [ %t0, %store ]
+  %rel = sub i64 %now, %base
+  %lv = call i64 @up_mem_live()
+  %sv = call i64 @up_mem_str_live()
+  %pk = getelementptr [4096 x i64], ptr @up_dbg_g_tr_kind, i64 0, i64 %c
+  store i64 %kind, ptr %pk, align 8
+  %pt = getelementptr [4096 x i64], ptr @up_dbg_g_tr_ts, i64 0, i64 %c
+  store i64 %rel, ptr %pt, align 8
+  %pfn = getelementptr [4096 x ptr], ptr @up_dbg_g_tr_fn, i64 0, i64 %c
+  store ptr %fn, ptr %pfn, align 8
+  %pfl = getelementptr [4096 x ptr], ptr @up_dbg_g_tr_file, i64 0, i64 %c
+  store ptr %file, ptr %pfl, align 8
+  %pln = getelementptr [4096 x i64], ptr @up_dbg_g_tr_line, i64 0, i64 %c
+  store i64 %line, ptr %pln, align 8
+  %pd = getelementptr [4096 x i64], ptr @up_dbg_g_tr_depth, i64 0, i64 %c
+  store i64 %depth, ptr %pd, align 8
+  %plv = getelementptr [4096 x i64], ptr @up_dbg_g_tr_live, i64 0, i64 %c
+  store i64 %lv, ptr %plv, align 8
+  %psv = getelementptr [4096 x i64], ptr @up_dbg_g_tr_str, i64 0, i64 %c
+  store i64 %sv, ptr %psv, align 8
+  %c2 = add i64 %c, 1
+  store i64 %c2, ptr @up_dbg_g_tr_cnt, align 8
+  ret void
+}
+
+define internal void @up_dbg_tr_set(i64 %on) {
+entry:
+  store i64 %on, ptr @up_dbg_g_tr_enabled, align 8
+  %nz = icmp ne i64 %on, 0
+  br i1 %nz, label %chk_t0, label %done
+chk_t0:
+  %t0 = load i64, ptr @up_dbg_g_tr_t0, align 8
+  %is0 = icmp eq i64 %t0, 0
+  br i1 %is0, label %set_t0, label %done
+set_t0:
+  %now = call i64 @up_time_now_ns()
+  store i64 %now, ptr @up_dbg_g_tr_t0, align 8
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_dbg_tr_reset() {
+entry:
+  store i64 0, ptr @up_dbg_g_tr_cnt, align 8
+  store i64 0, ptr @up_dbg_g_tr_dropped, align 8
+  %now = call i64 @up_time_now_ns()
+  store i64 %now, ptr @up_dbg_g_tr_t0, align 8
+  ret void
+}
+
+define internal i64 @up_dbg_tr_enabled() {
+entry:
+  %v = load i64, ptr @up_dbg_g_tr_enabled, align 8
+  ret i64 %v
+}
+
+define internal i64 @up_dbg_tr_count() {
+entry:
+  %v = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  ret i64 %v
+}
+
+define internal i64 @up_dbg_tr_dropped() {
+entry:
+  %v = load i64, ptr @up_dbg_g_tr_dropped, align 8
+  ret i64 %v
+}
+
+define internal i64 @up_dbg_tr_kind(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x i64], ptr @up_dbg_g_tr_kind, i64 0, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+z:
+  ret i64 0
+}
+
+define internal i64 @up_dbg_tr_ts(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x i64], ptr @up_dbg_g_tr_ts, i64 0, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+z:
+  ret i64 0
+}
+
+define internal ptr @up_dbg_tr_fn(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x ptr], ptr @up_dbg_g_tr_fn, i64 0, i64 %idx
+  %v = load ptr, ptr %p, align 8
+  %s = call ptr @up_dbg_safe_str(ptr %v)
+  ret ptr %s
+z:
+  ret ptr @.rt_str_empty
+}
+
+define internal ptr @up_dbg_tr_file(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x ptr], ptr @up_dbg_g_tr_file, i64 0, i64 %idx
+  %v = load ptr, ptr %p, align 8
+  %s = call ptr @up_dbg_safe_str(ptr %v)
+  ret ptr %s
+z:
+  ret ptr @.rt_str_empty
+}
+
+define internal i64 @up_dbg_tr_line(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x i64], ptr @up_dbg_g_tr_line, i64 0, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+z:
+  ret i64 0
+}
+
+define internal i64 @up_dbg_tr_depth(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x i64], ptr @up_dbg_g_tr_depth, i64 0, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+z:
+  ret i64 0
+}
+
+define internal i64 @up_dbg_tr_live(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x i64], ptr @up_dbg_g_tr_live, i64 0, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+z:
+  ret i64 0
+}
+
+define internal i64 @up_dbg_tr_str(i64 %idx) {
+entry:
+  %c = load i64, ptr @up_dbg_g_tr_cnt, align 8
+  %ge = icmp sge i64 %idx, 0
+  %lt = icmp slt i64 %idx, %c
+  %ok = and i1 %ge, %lt
+  br i1 %ok, label %rd, label %z
+rd:
+  %p = getelementptr [4096 x i64], ptr @up_dbg_g_tr_str, i64 0, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+z:
+  ret i64 0
 }

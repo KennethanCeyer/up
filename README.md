@@ -261,11 +261,16 @@ When the first argument ends in `.up`, `.upx`, or `.us`, `up --script` invokes `
   <img src="./docs/assets/udb_light.svg#gh-light-mode-only" width="680" alt="udb interactive debugger demo" />
 </p>
 
-`up profile` measures individual language features and whole programs across `N` iterations with distribution statistics (`min`, `mean`, `median`, `p95`, `p99`, `max`, `CV%`), persists versioned JSON snapshots, and flags regressions ([Profiler Guide](./docs/commands/profile.md), [Performance Ledger](./docs/PERFORMANCE.md)).
+`up profile` measures individual language features and whole programs across `N` iterations with distribution statistics (`min`, `mean`, `median`, `p95`, `p99`, `max`, `CV%`), renders monochrome SVG distribution/diff charts and call-tree flamegraphs, and flags regressions ([Profiler Guide](./docs/commands/profile.md), [Exact Tracing](./docs/commands/trace.md), [Diagnostics Quicklab](./docs/guides/diagnostics_quicklab.md)).
 
 <p align="center">
   <img src="./docs/assets/profile_dark.svg#gh-dark-mode-only" width="680" alt="up profile and snapshot comparison demo" />
   <img src="./docs/assets/profile_light.svg#gh-light-mode-only" width="680" alt="up profile and snapshot comparison demo" />
+</p>
+
+<p align="center">
+  <img src="./docs/assets/trace_flame_dark.svg#gh-dark-mode-only" width="680" alt="up trace call-tree flamegraph dark" />
+  <img src="./docs/assets/trace_flame_light.svg#gh-light-mode-only" width="680" alt="up trace call-tree flamegraph light" />
 </p>
 
 </details>
@@ -337,8 +342,8 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Android** | [Android Target](./docs/concepts/android.md) | `--target aarch64-linux-android`, `--shared` JNI bridge, zero-leak native View apps, `examples/android` |
 | **Mocking** | [Mocking, Spies and Stubs](./docs/concepts/mocking.md) | Thread-safe built-in `mock` module, `with` cleanup, matchers, verification diagnostics |
 | **CLI** | [Run and Build](./docs/commands/run_and_build.md) | `run`, `build`, `-O0`/`-O2`/`-O3`, `-g`, `--target`, `check`, `emit-llvm` |
-| **Debug (`udb`)** | [Interactive Debugger](./docs/commands/debug.md) | `up debug`, `udb`, `upx debug`: breakpoints, step over/into/out, watchpoints, scope and leak debugging |
-| **Profiling** | [Profiler](./docs/commands/profile.md), [Performance Ledger](./docs/PERFORMANCE.md) | `up profile` statistical benchmarks (`min`/`mean`/`p95`/`CV%`), versioned JSON snapshots, regression diffing |
+| **Debug (`udb`)** | [Interactive Debugger](./docs/commands/debug.md), [Exact Tracing (`up trace`)](./docs/commands/trace.md) | `up debug`, `udb`, `upx debug`, `up trace` (`jcmd`): breakpoints, stepping, watchpoints, call-tree flamegraphs, live PID inspection |
+| **Profiling** | [Profiler](./docs/commands/profile.md), [Performance Ledger](./docs/PERFORMANCE.md), [Diagnostics Quicklab](./docs/guides/diagnostics_quicklab.md) | `up profile` statistical benchmarks (`min`/`mean`/`p95`/`CV%`), monochrome SVG charts, versioned snapshots, hands-on Quicklab |
 | **Linter / Docs** | [Linter](./docs/commands/lint.md), [Doc Generator](./docs/commands/doc.md) | `up lint` static checks, `up doc` Markdown/JSON reference generation |
 | **REPL / Test** | [Interactive REPL](./docs/commands/repl.md), [Testing](./docs/commands/test.md) | Native LLVM 18 REPL, parallel `up test --coverage` |
 | **Tooling** | [Packages and LSP](./docs/commands/pkg_and_lsp.md) | `upkg` (`up pkg`), `upkg.toml`, `up lsp`, VS Code extension |

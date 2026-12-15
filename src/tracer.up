@@ -1,0 +1,1273 @@
+# Exact call-tree tracer, flat monochrome SVG charts/flamegraphs/subtree diagrams,
+# Perfetto/Chrome trace JSON exporter, and jcmd-style live process diagnostics (`up trace`).
+
+import os
+import io
+import file
+import process
+import crypto
+import compCacheDir, compBuildTrace from compiler
+import ProfSnapshot, ProfCase, ProfDiffRow, profCompareSnapshots, profDiffGeomeanSpeedup, profFmtMs, profPadRight, profPadLeft, profFormatDelta, profLoadSnapshot from profiler
+
+class TraceEvent {
+    kind: int       # 1 = enter, 2 = exit
+    tsNs: int
+    fn: str
+    file: str
+    line: int
+    depth: int
+    live: int
+    strLive: int
+
+    func init(kind: int, tsNs: int, fn: str, file: str, line: int, depth: int, live: int, strLive: int) {
+        this.kind = kind
+        this.tsNs = tsNs
+        this.fn = fn
+        this.file = file
+        this.line = line
+        this.depth = depth
+        this.live = live
+        this.strLive = strLive
+    }
+}
+
+class TraceNode {
+    id: int
+    parentId: int
+    fn: str
+    file: str
+    line: int
+    depth: int
+    calls: int
+    inclNs: int
+    selfNs: int
+    allocObj: int
+    allocStr: int
+    peakLive: int
+    children: list<int>
+
+    func init(id: int, parentId: int, fn: str, file: str, line: int, depth: int) {
+        this.id = id
+        this.parentId = parentId
+        this.fn = fn
+        this.file = file
+        this.line = line
+        this.depth = depth
+        this.calls = 0
+        this.inclNs = 0
+        this.selfNs = 0
+        this.allocObj = 0
+        this.allocStr = 0
+        this.peakLive = 0
+        this.children = list<int>()
+    }
+}
+
+class TraceReport {
+    events: list<TraceEvent>
+    nodes: list<TraceNode>
+    roots: list<int>
+    totalNs: int
+    peakObj: int
+    peakStr: int
+    rssKib: int
+    dropped: int
+
+    func init() {
+        this.events = list<TraceEvent>()
+        this.nodes = list<TraceNode>()
+        this.roots = list<int>()
+        this.totalNs = 0
+        this.peakObj = 0
+        this.peakStr = 0
+        this.rssKib = 0
+        this.dropped = 0
+    }
+}
+
+func trXmlEscape(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 38 { sb.append("&amp;") }
+        else if b == 60 { sb.append("&lt;") }
+        else if b == 62 { sb.append("&gt;") }
+        else if b == 34 { sb.append("&quot;") }
+        else if b == 39 { sb.append("&#39;") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+func trJsonEscape(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 34 { sb.append("\\\"") }
+        else if b == 92 { sb.append("\\\\") }
+        else if b == 10 { sb.append("\\n") }
+        else if b == 13 { sb.append("\\r") }
+        else if b == 9 { sb.append("\\t") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+func trBaseName(p: str) -> str {
+    n = len(p)
+    i = n - 1
+    while i >= 0 {
+        if p.byteAt(i) == 47 { return p.slice(i + 1, n) }
+        i -= 1
+    }
+    return p
+}
+
+func trTrunc(s: str, maxLen: int) -> str {
+    if len(s) <= maxLen { return s }
+    if maxLen <= 3 { return s.slice(0, maxLen) }
+    return s.slice(0, maxLen - 3) + "..."
+}
+
+func trFmtPct(part: float, total: float) -> str {
+    if total <= 0.0 { return "0.0%" }
+    return format("{:.1f}", (part / total) * 100.0) + "%"
+}
+
+func trFmtNsMs(ns: int) -> str {
+    return profFmtMs(float(ns) / 1000000.0)
+}
+
+func trShellQuote(s: str) -> str {
+    sb = StrBuf()
+    sb.append("'")
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 39 { sb.append("'\"'\"'") }
+        else { sb.appendByte(byte(b)) }
+    }
+    sb.append("'")
+    return sb.str()
+}
+
+func trParseTsv(raw: str) -> list<TraceEvent> {
+    out = list<TraceEvent>()
+    if raw.trim() == "" { return out }
+    lines = raw.split("\n")
+    for i in range(len(lines)) {
+        ln = lines[i].trim()
+        if ln == "" || ln.startsWith("#") { continue }
+        cols = ln.split("\t")
+        if len(cols) < 8 { continue }
+        k = cols[0].toInt()
+        if k != 1 && k != 2 { continue }
+        out.push(TraceEvent(
+            k,
+            cols[1].toInt(),
+            cols[2],
+            cols[3],
+            cols[4].toInt(),
+            cols[5].toInt(),
+            cols[6].toInt(),
+            cols[7].toInt()
+        ))
+    }
+    return out
+}
+
+func trFindOrAddNode(rep: TraceReport, parentId: int, fn: str, filePath: str, line: int, depth: int) -> int {
+    if parentId < 0 {
+        for i in range(len(rep.roots)) {
+            nid = rep.roots[i]
+            if rep.nodes[nid].fn == fn { return nid }
+        }
+    } else {
+        ch = rep.nodes[parentId].children
+        for i in range(len(ch)) {
+            nid = ch[i]
+            if rep.nodes[nid].fn == fn { return nid }
+        }
+    }
+    nid = len(rep.nodes)
+    rep.nodes.push(TraceNode(nid, parentId, fn, filePath, line, depth))
+    if parentId < 0 { rep.roots.push(nid) }
+    else { rep.nodes[parentId].children.push(nid) }
+    return nid
+}
+
+func trSortNodeIds(rep: TraceReport, ids: list<int>) -> list<int> {
+    out = list<int>()
+    for i in range(len(ids)) { out.push(ids[i]) }
+    i = 1
+    while i < len(out) {
+        keyId = out[i]
+        keyVal = rep.nodes[keyId].inclNs
+        j = i - 1
+        while j >= 0 && rep.nodes[out[j]].inclNs < keyVal {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = keyId
+        i += 1
+    }
+    return out
+}
+
+func trBuildTree(events: list<TraceEvent>, rssKib: int, dropped: int) -> TraceReport {
+    rep = TraceReport()
+    rep.events = events
+    rep.rssKib = rssKib
+    rep.dropped = dropped
+
+    stkNode = list<int>()
+    stkEnterTs = list<int>()
+    stkChildNs = list<int>()
+    stkEnterObj = list<int>()
+    stkEnterStr = list<int>()
+
+    for i in range(len(events)) {
+        ev = events[i]
+        if ev.live > rep.peakObj { rep.peakObj = ev.live }
+        if ev.strLive > rep.peakStr { rep.peakStr = ev.strLive }
+        if ev.kind == 1 {
+            parentId = -1
+            if len(stkNode) > 0 { parentId = stkNode[len(stkNode) - 1] }
+            nid = trFindOrAddNode(rep, parentId, ev.fn, ev.file, ev.line, ev.depth)
+            rep.nodes[nid].calls = rep.nodes[nid].calls + 1
+            if ev.live > rep.nodes[nid].peakLive { rep.nodes[nid].peakLive = ev.live }
+            stkNode.push(nid)
+            stkEnterTs.push(ev.tsNs)
+            stkChildNs.push(0)
+            stkEnterObj.push(ev.live)
+            stkEnterStr.push(ev.strLive)
+        } else if ev.kind == 2 && len(stkNode) > 0 {
+            top = len(stkNode) - 1
+            nid = stkNode[top]
+            dur = ev.tsNs - stkEnterTs[top]
+            if dur < 0 { dur = 0 }
+            chDur = stkChildNs[top]
+            selfD = dur - chDur
+            if selfD < 0 { selfD = 0 }
+            dObj = ev.live - stkEnterObj[top]
+            dStr = ev.strLive - stkEnterStr[top]
+            if dObj > 0 { rep.nodes[nid].allocObj = rep.nodes[nid].allocObj + dObj }
+            if dStr > 0 { rep.nodes[nid].allocStr = rep.nodes[nid].allocStr + dStr }
+            if ev.live > rep.nodes[nid].peakLive { rep.nodes[nid].peakLive = ev.live }
+            rep.nodes[nid].inclNs = rep.nodes[nid].inclNs + dur
+            rep.nodes[nid].selfNs = rep.nodes[nid].selfNs + selfD
+            stkNode.pop()
+            stkEnterTs.pop()
+            stkChildNs.pop()
+            stkEnterObj.pop()
+            stkEnterStr.pop()
+            if len(stkChildNs) > 0 {
+                pTop = len(stkChildNs) - 1
+                stkChildNs[pTop] = stkChildNs[pTop] + dur
+            }
+        }
+    }
+
+    # Close any still-open frames at the latest timestamp (e.g. live udb mid-run snapshot)
+    lastTs = 0
+    if len(events) > 0 { lastTs = events[len(events) - 1].tsNs }
+    while len(stkNode) > 0 {
+        top = len(stkNode) - 1
+        nid = stkNode[top]
+        dur = lastTs - stkEnterTs[top]
+        if dur < 0 { dur = 0 }
+        selfD = dur - stkChildNs[top]
+        if selfD < 0 { selfD = 0 }
+        rep.nodes[nid].inclNs = rep.nodes[nid].inclNs + dur
+        rep.nodes[nid].selfNs = rep.nodes[nid].selfNs + selfD
+        stkNode.pop()
+        stkEnterTs.pop()
+        stkChildNs.pop()
+        stkEnterObj.pop()
+        stkEnterStr.pop()
+        if len(stkChildNs) > 0 {
+            pTop = len(stkChildNs) - 1
+            stkChildNs[pTop] = stkChildNs[pTop] + dur
+        }
+    }
+
+    rep.roots = trSortNodeIds(rep, rep.roots)
+    for ni in range(len(rep.nodes)) {
+        rep.nodes[ni].children = trSortNodeIds(rep, rep.nodes[ni].children)
+    }
+    tot = 0
+    for ri in range(len(rep.roots)) {
+        tot += rep.nodes[rep.roots[ri]].inclNs
+    }
+    if tot <= 0 && len(events) >= 2 {
+        tot = events[len(events) - 1].tsNs - events[0].tsNs
+    }
+    rep.totalNs = tot
+    return rep
+}
+
+func trTopFunctions(rep: TraceReport) -> list<TraceNode> {
+    idxByFn = Map<str, int>()
+    agg = list<TraceNode>()
+    for i in range(len(rep.nodes)) {
+        nd = rep.nodes[i]
+        if !idxByFn.has(nd.fn) {
+            idxByFn[nd.fn] = len(agg)
+            agg.push(TraceNode(len(agg), -1, nd.fn, nd.file, nd.line, nd.depth))
+        }
+        ai = idxByFn[nd.fn]
+        agg[ai].calls = agg[ai].calls + nd.calls
+        agg[ai].inclNs = agg[ai].inclNs + nd.inclNs
+        agg[ai].selfNs = agg[ai].selfNs + nd.selfNs
+        agg[ai].allocObj = agg[ai].allocObj + nd.allocObj
+        agg[ai].allocStr = agg[ai].allocStr + nd.allocStr
+        if nd.peakLive > agg[ai].peakLive { agg[ai].peakLive = nd.peakLive }
+    }
+    i = 1
+    while i < len(agg) {
+        cur = agg[i]
+        j = i - 1
+        while j >= 0 && agg[j].selfNs < cur.selfNs {
+            agg[j + 1] = agg[j]
+            j -= 1
+        }
+        agg[j + 1] = cur
+        i += 1
+    }
+    return agg
+}
+
+func trRenderAsciiNode(rep: TraceReport, nid: int, prefix: str, isLast: bool, isRoot: bool, sb: StrBuf) -> nil {
+    nd = rep.nodes[nid]
+    conn = ""
+    if !isRoot {
+        if isLast { conn = "└── " }
+        else { conn = "├── " }
+    }
+    pct = trFmtPct(float(nd.inclNs), float(rep.totalNs))
+    hot = ""
+    if !isRoot && rep.totalNs > 0 && float(nd.inclNs) / float(rep.totalNs) >= 0.35 {
+        hot = " [HOTSPOT]"
+    }
+    sb.append(prefix + conn + nd.fn + "()  " + pct + "  incl=" + trFmtNsMs(nd.inclNs) + "ms  self=" + trFmtNsMs(nd.selfNs) + "ms  calls=" + str(nd.calls) + "  +" + str(nd.allocObj) + " obj  +" + str(nd.allocStr) + " str" + hot + "\n")
+    nextPfx = prefix
+    if !isRoot {
+        if isLast { nextPfx = prefix + "    " }
+        else { nextPfx = prefix + "│   " }
+    }
+    for ci in range(len(nd.children)) {
+        trRenderAsciiNode(rep, nd.children[ci], nextPfx, ci == len(nd.children) - 1, false, sb)
+    }
+}
+
+func trRenderAsciiTree(rep: TraceReport) -> str {
+    sb = StrBuf()
+    sb.append("Call-Tree Subtree Profile (total=" + trFmtNsMs(rep.totalNs) + "ms, events=" + str(len(rep.events)) + ", peak_obj=" + str(rep.peakObj) + ", peak_str=" + str(rep.peakStr) + ", rss=" + str(rep.rssKib) + " KiB)\n")
+    if rep.dropped > 0 {
+        sb.append("  note: " + str(rep.dropped) + " trace events dropped (buffer limit 4096)\n")
+    }
+    if len(rep.roots) == 0 {
+        sb.append("  (no trace events recorded)\n")
+        return sb.str()
+    }
+    for ri in range(len(rep.roots)) {
+        trRenderAsciiNode(rep, rep.roots[ri], "  ", ri == len(rep.roots) - 1, true, sb)
+    }
+    return sb.str()
+}
+
+func trRenderTopTable(rep: TraceReport) -> str {
+    top = trTopFunctions(rep)
+    sb = StrBuf()
+    sb.append("Top Hotspots by Self Time:\n")
+    sb.append(profPadRight("Function", 28) + " " + profPadLeft("Calls", 7) + " " + profPadLeft("Self ms", 9) + " " + profPadLeft("Self %", 7) + " " + profPadLeft("Incl ms", 9) + " " + profPadLeft("Incl %", 7) + " " + profPadLeft("+Obj", 7) + " " + profPadLeft("+Str", 7) + "\n")
+    sb.append("--------------------------------------------------------------------------------------\n")
+    for i in range(len(top)) {
+        nd = top[i]
+        sb.append(profPadRight(trTrunc(nd.fn + "()", 28), 28) + " " + profPadLeft(str(nd.calls), 7) + " " + profPadLeft(trFmtNsMs(nd.selfNs), 9) + " " + profPadLeft(trFmtPct(float(nd.selfNs), float(rep.totalNs)), 7) + " " + profPadLeft(trFmtNsMs(nd.inclNs), 9) + " " + profPadLeft(trFmtPct(float(nd.inclNs), float(rep.totalNs)), 7) + " " + profPadLeft("+" + str(nd.allocObj), 7) + " " + profPadLeft("+" + str(nd.allocStr), 7) + "\n")
+    }
+    return sb.str()
+}
+
+func trRenderMemHistogram(rep: TraceReport) -> str {
+    top = trTopFunctions(rep)
+    i = 1
+    while i < len(top) {
+        cur = top[i]
+        curTot = cur.allocObj + cur.allocStr
+        j = i - 1
+        while j >= 0 && (top[j].allocObj + top[j].allocStr) < curTot {
+            top[j + 1] = top[j]
+            j -= 1
+        }
+        top[j + 1] = cur
+        i += 1
+    }
+    sb = StrBuf()
+    sb.append("Memory Allocation Histogram (jcmd mem.histogram):\n")
+    sb.append("  peak live objects: " + str(rep.peakObj) + ", peak live strings: " + str(rep.peakStr) + ", process RSS: " + str(rep.rssKib) + " KiB\n")
+    sb.append(profPadRight("Function", 28) + " " + profPadLeft("Calls", 7) + " " + profPadLeft("+Objects", 10) + " " + profPadLeft("+Strings", 10) + " " + profPadLeft("Peak Live", 10) + "\n")
+    sb.append("---------------------------------------------------------------------\n")
+    for k in range(len(top)) {
+        nd = top[k]
+        sb.append(profPadRight(trTrunc(nd.fn + "()", 28), 28) + " " + profPadLeft(str(nd.calls), 7) + " " + profPadLeft("+" + str(nd.allocObj), 10) + " " + profPadLeft("+" + str(nd.allocStr), 10) + " " + profPadLeft(str(nd.peakLive), 10) + "\n")
+    }
+    return sb.str()
+}
+
+func trRenderEventsTimeline(rep: TraceReport, maxRows: int) -> str {
+    sb = StrBuf()
+    sb.append("Exact Flight Recorder Events (" + str(len(rep.events)) + " total):\n")
+    sb.append(profPadLeft("#", 5) + " " + profPadLeft("Time ms", 10) + " " + profPadRight("Event", 9) + " " + profPadLeft("Depth", 5) + " " + profPadRight("Location", 30) + " " + profPadLeft("Obj", 6) + " " + profPadLeft("Str", 6) + "\n")
+    sb.append("-----------------------------------------------------------------------------\n")
+    lim = len(rep.events)
+    if maxRows > 0 && lim > maxRows { lim = maxRows }
+    for i in range(lim) {
+        ev = rep.events[i]
+        kname = "fn.enter"
+        if ev.kind == 2 { kname = "fn.exit" }
+        loc = ev.fn + "() " + trBaseName(ev.file) + ":" + str(ev.line)
+        sb.append(profPadLeft(str(i + 1), 5) + " " + profPadLeft(trFmtNsMs(ev.tsNs), 10) + " " + profPadRight(kname, 9) + " " + profPadLeft(str(ev.depth), 5) + " " + profPadRight(trTrunc(loc, 30), 30) + " " + profPadLeft(str(ev.live), 6) + " " + profPadLeft(str(ev.strLive), 6) + "\n")
+    }
+    if lim < len(rep.events) {
+        sb.append("  ... (" + str(len(rep.events) - lim) + " more events omitted)\n")
+    }
+    return sb.str()
+}
+
+func trRenderMermaidTree(rep: TraceReport) -> str {
+    sb = StrBuf()
+    sb.append("flowchart TD\n")
+    for i in range(len(rep.nodes)) {
+        nd = rep.nodes[i]
+        pct = trFmtPct(float(nd.inclNs), float(rep.totalNs))
+        lbl = nd.fn + "() " + pct + " (" + trFmtNsMs(nd.inclNs) + "ms, self " + trFmtNsMs(nd.selfNs) + "ms)"
+        sb.append("  n" + str(nd.id) + "[\"" + trJsonEscape(lbl) + "\"]\n")
+    }
+    for i in range(len(rep.nodes)) {
+        nd = rep.nodes[i]
+        for ci in range(len(nd.children)) {
+            cid = nd.children[ci]
+            ch = rep.nodes[cid]
+            sb.append("  n" + str(nd.id) + " -->|" + str(ch.calls) + "x| n" + str(cid) + "\n")
+        }
+    }
+    return sb.str()
+}
+
+func trExportPerfettoJson(rep: TraceReport) -> str {
+    sb = StrBuf()
+    sb.append("{\n  \"displayTimeUnit\": \"ms\",\n  \"traceEvents\": [\n")
+    for i in range(len(rep.events)) {
+        ev = rep.events[i]
+        if i > 0 { sb.append(",\n") }
+        ph = "B"
+        if ev.kind == 2 { ph = "E" }
+        tsUs = format("{:.3f}", float(ev.tsNs) / 1000.0)
+        sb.append("    {\"name\": \"" + trJsonEscape(ev.fn) + "\", \"cat\": \"up.fn\", \"ph\": \"" + ph + "\", \"ts\": " + tsUs + ", \"pid\": 1, \"tid\": 1, \"args\": {\"file\": \"" + trJsonEscape(trBaseName(ev.file)) + "\", \"line\": " + str(ev.line) + ", \"depth\": " + str(ev.depth) + ", \"live_obj\": " + str(ev.live) + ", \"live_str\": " + str(ev.strLive) + "}}")
+    }
+    sb.append("\n  ]\n}\n")
+    return sb.str()
+}
+
+# --- Flat Monochrome Light & Dark SVG Renderers ---
+
+func trMaxDepth(rep: TraceReport, nid: int, curD: int) -> int {
+    best = curD
+    ch = rep.nodes[nid].children
+    for i in range(len(ch)) {
+        d = trMaxDepth(rep, ch[i], curD + 1)
+        if d > best { best = d }
+    }
+    return best
+}
+
+func trFlameRectFill(share: float, dark: bool) -> str {
+    if dark {
+        if share >= 0.50 { return "#FFFFFF" }
+        if share >= 0.25 { return "#D4D4D8" }
+        if share >= 0.10 { return "#71717A" }
+        if share >= 0.03 { return "#3F3F46" }
+        return "#1E1E22"
+    }
+    if share >= 0.50 { return "#101216" }
+    if share >= 0.25 { return "#3F3F46" }
+    if share >= 0.10 { return "#71717A" }
+    if share >= 0.03 { return "#D4D4D8" }
+    return "#F4F4F5"
+}
+
+func trFlameTextFill(share: float, dark: bool) -> str {
+    if dark {
+        if share >= 0.25 { return "#000000" }
+        return "#FFFFFF"
+    }
+    if share >= 0.10 { return "#FFFFFF" }
+    return "#101216"
+}
+
+func trEmitFlameNode(rep: TraceReport, nid: int, x: float, availW: float, depthIdx: int, topY: float, rowH: float, dark: bool, strokeCol: str, sb: StrBuf) -> nil {
+    nd = rep.nodes[nid]
+    share = 0.0
+    if rep.totalNs > 0 { share = float(nd.inclNs) / float(rep.totalNs) }
+    w = availW
+    if w < 2.0 { w = 2.0 }
+    y = topY + float(depthIdx) * (rowH + 4.0)
+    fill = trFlameRectFill(share, dark)
+    txtCol = trFlameTextFill(share, dark)
+    pct = trFmtPct(float(nd.inclNs), float(rep.totalNs))
+    tip = nd.fn + "() | incl " + trFmtNsMs(nd.inclNs) + " ms (" + pct + ") | self " + trFmtNsMs(nd.selfNs) + " ms | calls " + str(nd.calls) + " | +" + str(nd.allocObj) + " obj +" + str(nd.allocStr) + " str"
+
+    sb.append("  <g>\n")
+    sb.append("    <title>" + trXmlEscape(tip) + "</title>\n")
+    sb.append("    <rect x=\"" + format("{:.1f}", x) + "\" y=\"" + format("{:.1f}", y) + "\" width=\"" + format("{:.1f}", w) + "\" height=\"" + format("{:.1f}", rowH) + "\" rx=\"3\" fill=\"" + fill + "\" stroke=\"" + strokeCol + "\" stroke-width=\"1\"/>\n")
+    if w >= 48.0 {
+        maxChars = int((w - 14.0) / 7.2)
+        lbl = nd.fn + "() " + pct
+        if w >= 190.0 { lbl = nd.fn + "() " + pct + " " + trFmtNsMs(nd.inclNs) + "ms" }
+        lbl = trTrunc(lbl, maxChars)
+        sb.append("    <text x=\"" + format("{:.1f}", x + 7.0) + "\" y=\"" + format("{:.1f}", y + 18.0) + "\" fill=\"" + txtCol + "\" class=\"mono\" font-size=\"11.5\">" + trXmlEscape(lbl) + "</text>\n")
+    }
+    sb.append("  </g>\n")
+
+    curX = x
+    denom = float(nd.inclNs)
+    if denom <= 0.0 { denom = 1.0 }
+    for ci in range(len(nd.children)) {
+        cid = nd.children[ci]
+        ch = rep.nodes[cid]
+        cw = w * (float(ch.inclNs) / denom)
+        if cw < 3.0 && len(nd.children) <= 12 { cw = 3.0 }
+        if curX + cw > x + w { cw = (x + w) - curX }
+        if cw >= 2.0 {
+            trEmitFlameNode(rep, cid, curX, cw, depthIdx + 1, topY, rowH, dark, strokeCol, sb)
+            curX += cw + 1.5
+        }
+    }
+}
+
+func trRenderFlameSvg(rep: TraceReport, title: str, dark: bool) -> str {
+    bg = "#FFFFFF"
+    surf = "#FAFAFA"
+    border = "#EAEAEA"
+    ink = "#101216"
+    sub = "#52525B"
+    muted = "#A1A1AA"
+    if dark {
+        bg = "#000000"
+        surf = "#111111"
+        border = "#262626"
+        ink = "#FFFFFF"
+        sub = "#A1A1AA"
+        muted = "#52525B"
+    }
+
+    maxD = 0
+    for ri in range(len(rep.roots)) {
+        d = trMaxDepth(rep, rep.roots[ri], 0)
+        if d > maxD { maxD = d }
+    }
+    width = 960.0
+    padX = 28.0
+    topY = 82.0
+    rowH = 28.0
+    height = topY + float(maxD + 1) * (rowH + 4.0) + 54.0
+    if height < 220.0 { height = 220.0 }
+
+    sb = StrBuf()
+    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
+    sb.append("  <defs><style>\n")
+    sb.append("    .title { font-family: 'Gilroy', 'Plus Jakarta Sans', -apple-system, sans-serif; font-weight: 700; }\n")
+    sb.append("    .sub { font-family: 'Gilroy', 'Plus Jakarta Sans', -apple-system, sans-serif; font-weight: 500; }\n")
+    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
+    sb.append("  </style></defs>\n")
+    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
+    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
+    meta = "Total " + trFmtNsMs(rep.totalNs) + " ms   Events " + str(len(rep.events)) + "   Peak " + str(rep.peakObj) + " obj, " + str(rep.peakStr) + " str   RSS " + str(rep.rssKib) + " KiB"
+    sb.append("  <text x=\"28\" y=\"56\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11.5\">" + trXmlEscape(meta) + "</text>\n")
+    sb.append("  <line x1=\"28\" y1=\"68\" x2=\"" + str(int(width) - 28) + "\" y2=\"68\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+
+    availW = width - padX * 2.0
+    curX = padX
+    totF = float(rep.totalNs)
+    if totF <= 0.0 { totF = 1.0 }
+    for ri in range(len(rep.roots)) {
+        rid = rep.roots[ri]
+        rw = availW * (float(rep.nodes[rid].inclNs) / totF)
+        if len(rep.roots) == 1 { rw = availW }
+        trEmitFlameNode(rep, rid, curX, rw, 0, topY, rowH, dark, bg, sb)
+        curX += rw + 2.0
+    }
+
+    # Monochrome tonal legend along bottom
+    ly = height - 22.0
+    sb.append("  <text x=\"28\" y=\"" + format("{:.1f}", ly) + "\" fill=\"" + muted + "\" class=\"sub\" font-size=\"11\">Subtree share:</text>\n")
+    shares = [0.60, 0.30, 0.15, 0.05, 0.01]
+    labels = [">=50%", "25-49%", "10-24%", "3-9%", "<3%"]
+    lx = 122.0
+    for li in range(len(shares)) {
+        fc = trFlameRectFill(shares[li], dark)
+        sb.append("  <rect x=\"" + format("{:.1f}", lx) + "\" y=\"" + format("{:.1f}", ly - 10.0) + "\" width=\"12\" height=\"12\" rx=\"2\" fill=\"" + fc + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+        sb.append("  <text x=\"" + format("{:.1f}", lx + 17.0) + "\" y=\"" + format("{:.1f}", ly) + "\" fill=\"" + sub + "\" class=\"mono\" font-size=\"10.5\">" + trXmlEscape(labels[li]) + "</text>\n")
+        lx += 78.0
+    }
+    sb.append("  <text x=\"" + str(int(width) - 28) + "\" y=\"" + format("{:.1f}", ly) + "\" text-anchor=\"end\" fill=\"" + muted + "\" class=\"mono\" font-size=\"10.5\">up trace flamegraph</text>\n")
+    sb.append("</svg>\n")
+    return sb.str()
+}
+
+func trCountLeaves(rep: TraceReport, nid: int) -> int {
+    ch = rep.nodes[nid].children
+    if len(ch) == 0 { return 1 }
+    sum = 0
+    for i in range(len(ch)) {
+        sum += trCountLeaves(rep, ch[i])
+    }
+    return sum
+}
+
+func trLayoutSubtree(rep: TraceReport, nid: int, depth: int, xStart: float, xSpan: float, nodeX: Map<int, float>, nodeY: Map<int, float>, topY: float, levelH: float) -> nil {
+    nodeX[nid] = xStart + xSpan * 0.5
+    nodeY[nid] = topY + float(depth) * levelH
+    ch = rep.nodes[nid].children
+    if len(ch) == 0 { return }
+    totalLeaves = trCountLeaves(rep, nid)
+    if totalLeaves <= 0 { totalLeaves = 1 }
+    curX = xStart
+    for i in range(len(ch)) {
+        cid = ch[i]
+        cl = trCountLeaves(rep, cid)
+        span = xSpan * (float(cl) / float(totalLeaves))
+        trLayoutSubtree(rep, cid, depth + 1, curX, span, nodeX, nodeY, topY, levelH)
+        curX += span
+    }
+}
+
+func trRenderSubtreeDiagramSvg(rep: TraceReport, title: str, dark: bool) -> str {
+    bg = "#FFFFFF"
+    surf = "#FAFAFA"
+    border = "#EAEAEA"
+    ink = "#101216"
+    sub = "#52525B"
+    muted = "#A1A1AA"
+    hotBg = "#101216"
+    hotTxt = "#FFFFFF"
+    hotSub = "#D4D4D8"
+    if dark {
+        bg = "#000000"
+        surf = "#111111"
+        border = "#262626"
+        ink = "#FFFFFF"
+        sub = "#A1A1AA"
+        muted = "#52525B"
+        hotBg = "#FFFFFF"
+        hotTxt = "#000000"
+        hotSub = "#3F3F46"
+    }
+
+    maxD = 0
+    totalLeaves = 0
+    for ri in range(len(rep.roots)) {
+        d = trMaxDepth(rep, rep.roots[ri], 0)
+        if d > maxD { maxD = d }
+        totalLeaves += trCountLeaves(rep, rep.roots[ri])
+    }
+    if totalLeaves < 1 { totalLeaves = 1 }
+
+    boxW = 176.0
+    boxH = 54.0
+    levelH = 92.0
+    width = float(totalLeaves) * 204.0 + 56.0
+    if width < 760.0 { width = 760.0 }
+    if width > 1200.0 { width = 1200.0 }
+    topY = 84.0
+    height = topY + float(maxD + 1) * levelH + 34.0
+
+    nodeX = Map<int, float>()
+    nodeY = Map<int, float>()
+    curX = 28.0
+    usableW = width - 56.0
+    for ri in range(len(rep.roots)) {
+        rid = rep.roots[ri]
+        rl = trCountLeaves(rep, rid)
+        span = usableW * (float(rl) / float(totalLeaves))
+        trLayoutSubtree(rep, rid, 0, curX, span, nodeX, nodeY, topY, levelH)
+        curX += span
+    }
+
+    sb = StrBuf()
+    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
+    sb.append("  <defs><style>\n")
+    sb.append("    .title { font-family: 'Gilroy', 'Plus Jakarta Sans', -apple-system, sans-serif; font-weight: 700; }\n")
+    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
+    sb.append("  </style></defs>\n")
+    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
+    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
+    sb.append("  <text x=\"28\" y=\"54\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11.5\">Critical subtree highlighted in solid primary contrast   Total " + trFmtNsMs(rep.totalNs) + " ms</text>\n")
+    sb.append("  <line x1=\"28\" y1=\"66\" x2=\"" + str(int(width) - 28) + "\" y2=\"66\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+
+    # Draw edges first
+    for i in range(len(rep.nodes)) {
+        nd = rep.nodes[i]
+        if !nodeX.has(nd.id) { continue }
+        px = nodeX[nd.id]
+        py = nodeY[nd.id] + boxH
+        for ci in range(len(nd.children)) {
+            cid = nd.children[ci]
+            if !nodeX.has(cid) { continue }
+            cx = nodeX[cid]
+            cy = nodeY[cid]
+            midY = (py + cy) * 0.5
+            ch = rep.nodes[cid]
+            isHot = rep.totalNs > 0 && (float(ch.inclNs) / float(rep.totalNs)) >= 0.35
+            eCol = border
+            eW = "1.2"
+            if isHot { eCol = ink; eW = "2.2" }
+            sb.append("  <path d=\"M " + format("{:.1f}", px) + " " + format("{:.1f}", py) + " L " + format("{:.1f}", px) + " " + format("{:.1f}", midY) + " L " + format("{:.1f}", cx) + " " + format("{:.1f}", midY) + " L " + format("{:.1f}", cx) + " " + format("{:.1f}", cy) + "\" fill=\"none\" stroke=\"" + eCol + "\" stroke-width=\"" + eW + "\"/>\n")
+        }
+    }
+
+    # Draw nodes
+    for i in range(len(rep.nodes)) {
+        nd = rep.nodes[i]
+        if !nodeX.has(nd.id) { continue }
+        bx = nodeX[nd.id] - boxW * 0.5
+        by = nodeY[nd.id]
+        share = 0.0
+        if rep.totalNs > 0 { share = float(nd.inclNs) / float(rep.totalNs) }
+        isHot = nd.parentId >= 0 && share >= 0.35
+        nFill = surf
+        nStroke = border
+        nTitleCol = ink
+        nSubCol = sub
+        if isHot {
+            nFill = hotBg
+            nStroke = hotBg
+            nTitleCol = hotTxt
+            nSubCol = hotSub
+        } else if nd.parentId < 0 {
+            nStroke = ink
+        }
+        pct = trFmtPct(float(nd.inclNs), float(rep.totalNs))
+        sb.append("  <g>\n")
+        sb.append("    <rect x=\"" + format("{:.1f}", bx) + "\" y=\"" + format("{:.1f}", by) + "\" width=\"" + format("{:.1f}", boxW) + "\" height=\"" + format("{:.1f}", boxH) + "\" rx=\"6\" fill=\"" + nFill + "\" stroke=\"" + nStroke + "\" stroke-width=\"1.2\"/>\n")
+        sb.append("    <text x=\"" + format("{:.1f}", bx + 10.0) + "\" y=\"" + format("{:.1f}", by + 20.0) + "\" fill=\"" + nTitleCol + "\" class=\"mono\" font-size=\"12\" font-weight=\"700\">" + trXmlEscape(trTrunc(nd.fn + "()", 20)) + "</text>\n")
+        sb.append("    <text x=\"" + format("{:.1f}", bx + boxW - 10.0) + "\" y=\"" + format("{:.1f}", by + 20.0) + "\" text-anchor=\"end\" fill=\"" + nTitleCol + "\" class=\"mono\" font-size=\"11\">" + pct + "</text>\n")
+        metaL = trFmtNsMs(nd.inclNs) + "ms  self " + trFmtNsMs(nd.selfNs) + "ms"
+        metaR = str(nd.calls) + "x  +" + str(nd.allocObj) + "o"
+        sb.append("    <text x=\"" + format("{:.1f}", bx + 10.0) + "\" y=\"" + format("{:.1f}", by + 39.0) + "\" fill=\"" + nSubCol + "\" class=\"mono\" font-size=\"10\">" + trXmlEscape(trTrunc(metaL + "  " + metaR, 26)) + "</text>\n")
+        sb.append("  </g>\n")
+    }
+    sb.append("</svg>\n")
+    return sb.str()
+}
+
+func trRenderProfileChartSvg(snap: ProfSnapshot, dark: bool) -> str {
+    bg = "#FFFFFF"
+    surf = "#F4F4F5"
+    border = "#EAEAEA"
+    ink = "#101216"
+    sub = "#52525B"
+    muted = "#A1A1AA"
+    barFill = "#101216"
+    medStroke = "#FFFFFF"
+    if dark {
+        bg = "#000000"
+        surf = "#161618"
+        border = "#262626"
+        ink = "#FFFFFF"
+        sub = "#A1A1AA"
+        muted = "#52525B"
+        barFill = "#FFFFFF"
+        medStroke = "#000000"
+    }
+
+    # Sort copy of cases descending by meanMs so bottlenecks sit at the top
+    sorted = list<ProfCase>()
+    for i in range(len(snap.cases)) { sorted.push(snap.cases[i]) }
+    si = 1
+    while si < len(sorted) {
+        cur = sorted[si]
+        sj = si - 1
+        while sj >= 0 && sorted[sj].meanMs < cur.meanMs {
+            sorted[sj + 1] = sorted[sj]
+            sj -= 1
+        }
+        sorted[sj + 1] = cur
+        si += 1
+    }
+
+    maxMs = 0.001
+    for i in range(len(sorted)) {
+        if sorted[i].maxMs > maxMs { maxMs = sorted[i].maxMs }
+        if sorted[i].meanMs > maxMs { maxMs = sorted[i].meanMs }
+    }
+
+    width = 960.0
+    labelX = 28.0
+    barX = 250.0
+    barW = 430.0
+    valX = 696.0
+    topY = 88.0
+    rowH = 26.0
+    height = topY + float(len(sorted)) * rowH + 46.0
+    if height < 200.0 { height = 200.0 }
+
+    title = "up profile  " + snap.name + " (" + snap.target + ", -O" + snap.optLevel + ")"
+    sb = StrBuf()
+    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
+    sb.append("  <defs><style>\n")
+    sb.append("    .title { font-family: 'Gilroy', 'Plus Jakarta Sans', -apple-system, sans-serif; font-weight: 700; }\n")
+    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
+    sb.append("  </style></defs>\n")
+    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
+    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
+    subTxt = "Cases " + str(len(sorted)) + "   Runs N=" + str(snap.runs) + " (warmup " + str(snap.warmup) + ")   Bar = mean ms   Whisker = min..p95   Commit " + snap.gitCommit
+    sb.append("  <text x=\"28\" y=\"54\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11\">" + trXmlEscape(subTxt) + "</text>\n")
+    sb.append("  <line x1=\"28\" y1=\"68\" x2=\"" + str(int(width) - 28) + "\" y2=\"68\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+
+    for i in range(len(sorted)) {
+        c = sorted[i]
+        y = topY + float(i) * rowH
+        bw = (c.meanMs / maxMs) * barW
+        if bw < 2.0 { bw = 2.0 }
+        minX = barX + (c.minMs / maxMs) * barW
+        p95X = barX + (c.p95Ms / maxMs) * barW
+        medX = barX + (c.medianMs / maxMs) * barW
+        sb.append("  <text x=\"" + format("{:.1f}", labelX) + "\" y=\"" + format("{:.1f}", y + 15.0) + "\" fill=\"" + ink + "\" class=\"mono\" font-size=\"11.5\">" + trXmlEscape(trTrunc(c.name, 26)) + "</text>\n")
+        sb.append("  <rect x=\"" + format("{:.1f}", barX) + "\" y=\"" + format("{:.1f}", y + 4.0) + "\" width=\"" + format("{:.1f}", barW) + "\" height=\"14\" rx=\"2\" fill=\"" + surf + "\"/>\n")
+        sb.append("  <rect x=\"" + format("{:.1f}", barX) + "\" y=\"" + format("{:.1f}", y + 4.0) + "\" width=\"" + format("{:.1f}", bw) + "\" height=\"14\" rx=\"2\" fill=\"" + barFill + "\"/>\n")
+        sb.append("  <line x1=\"" + format("{:.1f}", minX) + "\" y1=\"" + format("{:.1f}", y + 11.0) + "\" x2=\"" + format("{:.1f}", p95X) + "\" y2=\"" + format("{:.1f}", y + 11.0) + "\" stroke=\"" + sub + "\" stroke-width=\"1.2\"/>\n")
+        sb.append("  <line x1=\"" + format("{:.1f}", p95X) + "\" y1=\"" + format("{:.1f}", y + 6.0) + "\" x2=\"" + format("{:.1f}", p95X) + "\" y2=\"" + format("{:.1f}", y + 16.0) + "\" stroke=\"" + sub + "\" stroke-width=\"1.2\"/>\n")
+        if medX > barX + 3.0 && medX < barX + bw - 2.0 {
+            sb.append("  <line x1=\"" + format("{:.1f}", medX) + "\" y1=\"" + format("{:.1f}", y + 5.0) + "\" x2=\"" + format("{:.1f}", medX) + "\" y2=\"" + format("{:.1f}", y + 17.0) + "\" stroke=\"" + medStroke + "\" stroke-width=\"1.2\"/>\n")
+        }
+        statStr = profPadLeft(profFmtMs(c.meanMs), 7) + "ms  p95 " + profPadLeft(profFmtMs(c.p95Ms), 7) + "  CV " + format("{:.1f}", c.cvPct) + "%"
+        sb.append("  <text x=\"" + format("{:.1f}", valX) + "\" y=\"" + format("{:.1f}", y + 15.0) + "\" fill=\"" + sub + "\" class=\"mono\" font-size=\"10.5\">" + trXmlEscape(statStr) + "</text>\n")
+    }
+    sb.append("  <text x=\"" + str(int(width) - 28) + "\" y=\"" + format("{:.1f}", height - 14.0) + "\" text-anchor=\"end\" fill=\"" + muted + "\" class=\"mono\" font-size=\"10.5\">lower is faster</text>\n")
+    sb.append("</svg>\n")
+    return sb.str()
+}
+
+func trRenderDiffChartSvg(base: ProfSnapshot, curr: ProfSnapshot, threshold: float, dark: bool) -> str {
+    bg = "#FFFFFF"
+    surf = "#F4F4F5"
+    border = "#EAEAEA"
+    ink = "#101216"
+    sub = "#52525B"
+    muted = "#A1A1AA"
+    fastFill = "#101216"
+    slowFill = "#71717A"
+    if dark {
+        bg = "#000000"
+        surf = "#161618"
+        border = "#262626"
+        ink = "#FFFFFF"
+        sub = "#A1A1AA"
+        muted = "#52525B"
+        fastFill = "#FFFFFF"
+        slowFill = "#71717A"
+    }
+
+    rows = profCompareSnapshots(base, curr, threshold)
+    maxAbs = 10.0
+    for i in range(len(rows)) {
+        a = rows[i].deltaPct
+        if a < 0.0 { a = -a }
+        if a > maxAbs { maxAbs = a }
+    }
+
+    width = 960.0
+    zeroX = 485.0
+    halfW = 200.0
+    topY = 88.0
+    rowH = 26.0
+    height = topY + float(len(rows)) * rowH + 46.0
+    if height < 200.0 { height = 200.0 }
+
+    gm = profDiffGeomeanSpeedup(rows)
+    title = "up profile diff  " + base.name + " -> " + curr.name
+    sb = StrBuf()
+    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
+    sb.append("  <defs><style>\n")
+    sb.append("    .title { font-family: 'Gilroy', 'Plus Jakarta Sans', -apple-system, sans-serif; font-weight: 700; }\n")
+    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
+    sb.append("  </style></defs>\n")
+    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
+    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
+    sb.append("  <text x=\"28\" y=\"54\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11\">Geomean speedup " + format("{:.2f}", gm) + "x   Threshold +/-" + format("{:.1f}", threshold) + "%   Left = faster, Right = slower</text>\n")
+    sb.append("  <line x1=\"28\" y1=\"68\" x2=\"" + str(int(width) - 28) + "\" y2=\"68\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    sb.append("  <line x1=\"" + format("{:.1f}", zeroX) + "\" y1=\"" + format("{:.1f}", topY - 6.0) + "\" x2=\"" + format("{:.1f}", zeroX) + "\" y2=\"" + format("{:.1f}", height - 30.0) + "\" stroke=\"" + muted + "\" stroke-width=\"1\"/>\n")
+
+    for i in range(len(rows)) {
+        r = rows[i]
+        y = topY + float(i) * rowH
+        sb.append("  <text x=\"28\" y=\"" + format("{:.1f}", y + 15.0) + "\" fill=\"" + ink + "\" class=\"mono\" font-size=\"11.5\">" + trXmlEscape(trTrunc(r.name, 26)) + "</text>\n")
+        d = r.deltaPct
+        mag = d
+        if mag < 0.0 { mag = -mag }
+        bw = (mag / maxAbs) * halfW
+        if bw < 2.0 { bw = 2.0 }
+        if d <= 0.0 {
+            sb.append("  <rect x=\"" + format("{:.1f}", zeroX - bw) + "\" y=\"" + format("{:.1f}", y + 4.0) + "\" width=\"" + format("{:.1f}", bw) + "\" height=\"14\" rx=\"2\" fill=\"" + fastFill + "\"/>\n")
+        } else {
+            sb.append("  <rect x=\"" + format("{:.1f}", zeroX) + "\" y=\"" + format("{:.1f}", y + 4.0) + "\" width=\"" + format("{:.1f}", bw) + "\" height=\"14\" rx=\"2\" fill=\"" + slowFill + "\"/>\n")
+        }
+        lbl = profFormatDelta(d) + "  (" + profFmtMs(r.baseMean) + " -> " + profFmtMs(r.headMean) + "ms)  " + r.status
+        sb.append("  <text x=\"702\" y=\"" + format("{:.1f}", y + 15.0) + "\" fill=\"" + sub + "\" class=\"mono\" font-size=\"10.5\">" + trXmlEscape(lbl) + "</text>\n")
+    }
+    sb.append("</svg>\n")
+    return sb.str()
+}
+
+# --- jcmd-style Live Process Inspector (/proc) ---
+
+func trParseProcStatus(text: str) -> Map<str, str> {
+    out = Map<str, str>()
+    lines = text.split("\n")
+    for i in range(len(lines)) {
+        ln = lines[i]
+        cp = ln.indexOf(":")
+        if cp <= 0 { continue }
+        k = ln.slice(0, cp).trim()
+        v = ln.slice(cp + 1, len(ln)).trim()
+        out[k] = v
+    }
+    return out
+}
+
+func trReadCmdline(pidStr: str) -> str {
+    p = "/proc/" + pidStr + "/cmdline"
+    if !file.exists(p) { return "" }
+    raw = file.readAll(p)
+    sb = StrBuf()
+    for i in range(len(raw)) {
+        b = raw.byteAt(i)
+        if b == 0 { sb.append(" ") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str().trim()
+}
+
+func trListProcesses() -> str {
+    sb = StrBuf()
+    sb.append("Active up / upx / udb processes (jcmd ps):\n")
+    sb.append(profPadLeft("PID", 8) + " " + profPadRight("Name", 14) + " " + profPadLeft("Threads", 7) + " " + profPadLeft("RSS", 12) + " Command\n")
+    sb.append("--------------------------------------------------------------------------\n")
+    myPid = str(os.pid())
+    found = 0
+    if file.isDir("/proc") {
+        ents = file.listDir("/proc")
+        for i in range(len(ents)) {
+            e = ents[i]
+            if len(e) == 0 || e.byteAt(0) < 48 || e.byteAt(0) > 57 { continue }
+            sp = "/proc/" + e + "/status"
+            if !file.exists(sp) { continue }
+            st = trParseProcStatus(file.readAll(sp))
+            nm = ""
+            if st.has("Name") { nm = st["Name"] }
+            cmd = trReadCmdline(e)
+            isTarget = (e == myPid) || nm == "up" || nm == "upx" || nm == "udb" || cmd.contains("/up ") || cmd.contains("/upx ") || cmd.contains("/udb ")
+            if !isTarget { continue }
+            th = "1"
+            if st.has("Threads") { th = st["Threads"] }
+            rss = "0 kB"
+            if st.has("VmRSS") { rss = st["VmRSS"] }
+            sb.append(profPadLeft(e, 8) + " " + profPadRight(trTrunc(nm, 14), 14) + " " + profPadLeft(th, 7) + " " + profPadLeft(rss, 12) + " " + trTrunc(cmd, 42) + "\n")
+            found += 1
+        }
+    }
+    if found == 0 { sb.append("  (no matching processes found)\n") }
+    return sb.str()
+}
+
+func trInspectPid(pidStr: str) -> str {
+    sp = "/proc/" + pidStr + "/status"
+    if !file.exists(sp) {
+        return "up trace inspect: process not found: " + pidStr
+    }
+    st = trParseProcStatus(file.readAll(sp))
+    cmd = trReadCmdline(pidStr)
+    fdCnt = 0
+    fdDir = "/proc/" + pidStr + "/fd"
+    if file.isDir(fdDir) { fdCnt = len(file.listDir(fdDir)) }
+    sb = StrBuf()
+    sb.append("Process Diagnostics (jcmd inspect PID=" + pidStr + "):\n")
+    if st.has("Name") { sb.append("  Name          : " + st["Name"] + "\n") }
+    if st.has("State") { sb.append("  State         : " + st["State"] + "\n") }
+    if cmd != "" { sb.append("  Command       : " + cmd + "\n") }
+    if st.has("Threads") { sb.append("  Threads       : " + st["Threads"] + "\n") }
+    if st.has("VmRSS") { sb.append("  VmRSS         : " + st["VmRSS"] + "\n") }
+    if st.has("VmPeak") { sb.append("  VmPeak        : " + st["VmPeak"] + "\n") }
+    if st.has("VmSize") { sb.append("  VmSize        : " + st["VmSize"] + "\n") }
+    sb.append("  Open FDs      : " + str(fdCnt) + "\n")
+    if st.has("voluntary_ctxt_switches") { sb.append("  Vol CtxSw     : " + st["voluntary_ctxt_switches"] + "\n") }
+    if st.has("nonvoluntary_ctxt_switches") { sb.append("  NonVol CtxSw  : " + st["nonvoluntary_ctxt_switches"] + "\n") }
+    return sb.str()
+}
+
+func trRuntimeFlushSource() -> str {
+    sb = StrBuf()
+    sb.append("func __udb_trace_flush() -> nil {\n")
+    sb.append("    __udb_tr_set(0)\n")
+    sb.append("    outPath = os.env(\"UP_TRACE_OUT\")\n")
+    sb.append("    if outPath == \"\" { return }\n")
+    sb.append("    n = __udb_tr_count()\n")
+    sb.append("    dr = __udb_tr_dropped()\n")
+    sb.append("    rssKb = os.rssBytes() / 1024\n")
+    sb.append("    buf = StrBuf()\n")
+    sb.append("    buf.append(\"#meta\\t\" + str(rssKb) + \"\\t\" + str(dr) + \"\\n\")\n")
+    sb.append("    for i in range(n) {\n")
+    sb.append("        buf.append(str(__udb_tr_kind(i)) + \"\\t\" + str(__udb_tr_ts(i)) + \"\\t\" + __udb_tr_fn(i) + \"\\t\" + __udb_tr_file(i) + \"\\t\" + str(__udb_tr_line(i)) + \"\\t\" + str(__udb_tr_depth(i)) + \"\\t\" + str(__udb_tr_live(i)) + \"\\t\" + str(__udb_tr_str(i)) + \"\\n\")\n")
+    sb.append("    }\n")
+    sb.append("    file.writeAll(outPath, buf.str())\n")
+    sb.append("}\n")
+    return sb.str()
+}
+
+func trParseMeta(raw: str) -> list<int> {
+    rssKb = 0
+    dr = 0
+    if raw.startsWith("#meta\t") {
+        nl = raw.indexOf("\n")
+        hdr = raw
+        if nl >= 0 { hdr = raw.slice(0, nl) }
+        parts = hdr.split("\t")
+        if len(parts) >= 3 {
+            rssKb = parts[1].toInt()
+            dr = parts[2].toInt()
+        }
+    }
+    return [rssKb, dr]
+}
+
+func trRunNativeTrace(inFile: str, optLevel: str, noCache: bool) -> TraceReport {
+    src = file.readAll(inFile)
+    flushSrc = trRuntimeFlushSource()
+    outBin = compCacheDir() + "/tr_run_" + crypto.sha256(inFile + "|" + optLevel + "|" + src)
+    rc = compBuildTrace(inFile, src, flushSrc, outBin, optLevel, noCache)
+    if rc != 0 { return TraceReport() }
+    tsvPath = compCacheDir() + "/tr_out_" + str(os.pid()) + "_" + crypto.sha256(inFile).slice(0, 8) + ".tsv"
+    cmd = "UP_TRACE_OUT=" + trShellQuote(tsvPath) + " " + trShellQuote(outBin)
+    _ = process.exec(cmd)
+    if !file.exists(tsvPath) { return TraceReport() }
+    raw = file.readAll(tsvPath)
+    _ = process.exec("rm -f " + trShellQuote(tsvPath))
+    meta = trParseMeta(raw)
+    evs = trParseTsv(raw)
+    return trBuildTree(evs, meta[0], meta[1])
+}
+
+func trWriteSvgPair(prefix: str, darkSvg: str, lightSvg: str) -> nil {
+    file.writeAll(prefix + "_dark.svg", darkSvg)
+    file.writeAll(prefix + "_light.svg", lightSvg)
+}
+
+func trPrintHelp() -> nil {
+    print("up trace — exact call-tree tracing, flamegraphs, subtree diagrams, and jcmd-style diagnostics")
+    print("usage:")
+    print("  up trace [run|calltree] [options] <file.up>   Run with exact function call-tree tracing")
+    print("  up trace flame -o <prefix> <file.up>          Generate monochrome dark/light flamegraph SVGs")
+    print("  up trace events [--limit N] <file.up>         Print exact chronological flight-recorder events")
+    print("  up trace mem.histogram <file.up>              Allocation histogram by function (objects/strings)")
+    print("  up trace vm.stats <file.up>                   Combined call-tree, top hotspots, and memory report")
+    print("  up trace ps                                   List active up / upx / udb processes (jcmd -l)")
+    print("  up trace inspect <pid>                        Inspect live process RSS, threads, FDs, ctx switches")
+    print("")
+    print("options:")
+    print("  -O0 | -O2 | -O3            Optimization level for traced binary (default: -O2)")
+    print("  --svg <prefix>             Write flamegraph <prefix>_dark.svg and <prefix>_light.svg")
+    print("  --tree-svg <prefix>        Write call-subtree diagram <prefix>_dark.svg and <prefix>_light.svg")
+    print("  --json <path.json>         Export Chrome Trace / Perfetto JSON")
+    print("  --mermaid <path.mmd>       Export Mermaid flowchart call tree")
+    print("  --top                      Include Top Hotspots by Self Time table")
+    print("  --events                   Include chronological event timeline")
+    print("  --hist                     Include memory allocation histogram")
+    print("  --limit <N>                Max rows for event timeline (default: 40)")
+    print("  --no-cache                 Force rebuild of traced binary")
+}
+
+func trRunCli(args: list<str>, startIdx: int) -> int {
+    if startIdx >= len(args) {
+        trPrintHelp()
+        return 0
+    }
+    sub = "run"
+    i = startIdx
+    first = args[startIdx]
+    if first == "-h" || first == "--help" || first == "help" {
+        trPrintHelp()
+        return 0
+    }
+    if first == "run" || first == "calltree" || first == "flame" || first == "events" || first == "mem.histogram" || first == "vm.stats" || first == "ps" || first == "inspect" {
+        sub = first
+        i += 1
+    }
+
+    if sub == "ps" {
+        io.print(trListProcesses())
+        return 0
+    }
+    if sub == "inspect" {
+        if i >= len(args) {
+            io.eprintln("usage: up trace inspect <pid>")
+            return 1
+        }
+        out = trInspectPid(args[i])
+        print(out)
+        if out.startsWith("up trace inspect:") { return 1 }
+        return 0
+    }
+
+    opt = "2"
+    noCache = false
+    svgPrefix = ""
+    treeSvgPrefix = ""
+    jsonOut = ""
+    mermaidOut = ""
+    showTop = (sub == "vm.stats" || sub == "calltree" || sub == "run")
+    showEvents = (sub == "events")
+    showHist = (sub == "mem.histogram" || sub == "vm.stats")
+    limitRows = 40
+    inFile = ""
+
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" { trPrintHelp(); return 0 }
+        else if a == "-O0" { opt = "0" }
+        else if a == "-O2" { opt = "2" }
+        else if a == "-O3" { opt = "3" }
+        else if a == "--no-cache" { noCache = true }
+        else if a == "--top" { showTop = true }
+        else if a == "--events" { showEvents = true }
+        else if a == "--hist" { showHist = true }
+        else if (a == "--svg" || a == "-o") && i + 1 < len(args) { i += 1; svgPrefix = args[i] }
+        else if a == "--tree-svg" && i + 1 < len(args) { i += 1; treeSvgPrefix = args[i] }
+        else if a == "--json" && i + 1 < len(args) { i += 1; jsonOut = args[i] }
+        else if a == "--mermaid" && i + 1 < len(args) { i += 1; mermaidOut = args[i] }
+        else if a == "--limit" && i + 1 < len(args) { i += 1; limitRows = args[i].toInt() }
+        else if !a.startsWith("-") && inFile == "" { inFile = a }
+        else {
+            io.eprintln("up trace: unknown option: " + a)
+            return 1
+        }
+        i += 1
+    }
+
+    if inFile == "" {
+        io.eprintln("up trace: specify a .up source file")
+        return 1
+    }
+    if !file.exists(inFile) {
+        io.eprintln("up trace: file not found: " + inFile)
+        return 1
+    }
+
+    rep = trRunNativeTrace(inFile, opt, noCache)
+    if len(rep.events) == 0 {
+        io.eprintln("up trace: no trace events captured from " + inFile)
+        return 1
+    }
+
+    if sub == "run" || sub == "calltree" || sub == "vm.stats" || sub == "flame" {
+        io.print(trRenderAsciiTree(rep))
+    }
+    if showTop {
+        io.print("\n" + trRenderTopTable(rep))
+    }
+    if showHist {
+        io.print("\n" + trRenderMemHistogram(rep))
+    }
+    if showEvents {
+        io.print("\n" + trRenderEventsTimeline(rep, limitRows))
+    }
+    if svgPrefix != "" {
+        title = "up trace flamegraph  " + trBaseName(inFile)
+        trWriteSvgPair(svgPrefix, trRenderFlameSvg(rep, title, true), trRenderFlameSvg(rep, title, false))
+        print("wrote " + svgPrefix + "_dark.svg and " + svgPrefix + "_light.svg")
+    }
+    if treeSvgPrefix != "" {
+        title = "up trace call subtree  " + trBaseName(inFile)
+        trWriteSvgPair(treeSvgPrefix, trRenderSubtreeDiagramSvg(rep, title, true), trRenderSubtreeDiagramSvg(rep, title, false))
+        print("wrote " + treeSvgPrefix + "_dark.svg and " + treeSvgPrefix + "_light.svg")
+    }
+    if jsonOut != "" {
+        file.writeAll(jsonOut, trExportPerfettoJson(rep))
+        print("wrote Perfetto/Chrome trace JSON: " + jsonOut)
+    }
+    if mermaidOut != "" {
+        file.writeAll(mermaidOut, trRenderMermaidTree(rep))
+        print("wrote Mermaid call tree: " + mermaidOut)
+    }
+    return 0
+}
+
+func trRunProfileChartCli(args: list<str>, startIdx: int) -> int {
+    sub = args[startIdx]
+    if sub == "tree" || sub == "flame" {
+        subArgs = list<str>()
+        subArgs.push("up")
+        subArgs.push("trace")
+        if sub == "tree" { subArgs.push("calltree") }
+        else { subArgs.push("flame") }
+        k = startIdx + 1
+        while k < len(args) {
+            subArgs.push(args[k])
+            k += 1
+        }
+        return trRunCli(subArgs, 2)
+    }
+
+    snapDir = ".up-profiles"
+    outPrefix = ""
+    threshold = 5.0
+    pos = list<str>()
+    i = startIdx + 1
+    while i < len(args) {
+        a = args[i]
+        if (a == "-o" || a == "--out" || a == "--chart") && i + 1 < len(args) { i += 1; outPrefix = args[i] }
+        else if a == "--dir" && i + 1 < len(args) { i += 1; snapDir = args[i] }
+        else if a == "--threshold" && i + 1 < len(args) { i += 1; threshold = args[i].toFloat() }
+        else if !a.startsWith("-") { pos.push(a) }
+        i += 1
+    }
+
+    if sub == "chart" {
+        if len(pos) < 1 {
+            io.eprintln("usage: up profile chart <snapshot> [-o <prefix>] [--dir <snapDir>]")
+            return 1
+        }
+        snap = profLoadSnapshot(snapDir, pos[0])
+        if snap == nil {
+            io.eprintln("up profile chart: snapshot not found: " + pos[0])
+            return 1
+        }
+        s = snap as ProfSnapshot
+        if outPrefix == "" { outPrefix = pos[0] + "_chart" }
+        trWriteSvgPair(outPrefix, trRenderProfileChartSvg(s, true), trRenderProfileChartSvg(s, false))
+        print("wrote " + outPrefix + "_dark.svg and " + outPrefix + "_light.svg")
+        return 0
+    }
+
+    if sub == "diff-chart" {
+        if len(pos) < 2 {
+            io.eprintln("usage: up profile diff-chart <base> <curr> [-o <prefix>] [--threshold N]")
+            return 1
+        }
+        bSnap = profLoadSnapshot(snapDir, pos[0])
+        cSnap = profLoadSnapshot(snapDir, pos[1])
+        if bSnap == nil || cSnap == nil {
+            io.eprintln("up profile diff-chart: snapshot not found")
+            return 1
+        }
+        if outPrefix == "" { outPrefix = pos[0] + "_vs_" + pos[1] }
+        trWriteSvgPair(outPrefix, trRenderDiffChartSvg(bSnap as ProfSnapshot, cSnap as ProfSnapshot, threshold, true), trRenderDiffChartSvg(bSnap as ProfSnapshot, cSnap as ProfSnapshot, threshold, false))
+        print("wrote " + outPrefix + "_dark.svg and " + outPrefix + "_light.svg")
+        return 0
+    }
+    return 1
+}

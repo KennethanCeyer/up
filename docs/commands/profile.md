@@ -105,4 +105,30 @@ Every profiled case records:
 | `--no-cache` | off | Bypass build cache to measure cold compile time |
 | `--dir <dir>` | `.up-profiles` | Snapshot storage directory |
 
-See [Performance Ledger](../PERFORMANCE.md) for the recorded baseline tables across all 25 language features, macro benchmarks, and WebAssembly targets.
+## Charts, Diff Charts, and Call-Tree Subtree Views
+
+Generate adaptive Light and Dark monochrome SVGs directly from any saved snapshot or profile a program's exact call subtree to identify which callee owns the latency:
+
+```bash
+# Distribution chart (mean bar, median tick, min..p95 whisker, CV%)
+up profile chart v0.1.0-native-features -o docs/assets/profile_chart
+
+# Diverging delta chart comparing two snapshots
+up profile diff-chart quicklab-before quicklab-after -o docs/assets/profile_diff
+
+# Exact call-tree subtree and flamegraph view for a program
+up profile tree examples/quicklab_diagnostics/pipeline_slow.up
+up profile flame -o out/flame examples/quicklab_diagnostics/pipeline_slow.up
+```
+
+<p align="center">
+  <img src="../assets/profile_chart_dark.svg#gh-dark-mode-only" width="680" alt="up profile distribution chart dark" />
+  <img src="../assets/profile_chart_light.svg#gh-light-mode-only" width="680" alt="up profile distribution chart light" />
+</p>
+
+<p align="center">
+  <img src="../assets/profile_diff_dark.svg#gh-dark-mode-only" width="680" alt="up profile diff chart dark" />
+  <img src="../assets/profile_diff_light.svg#gh-light-mode-only" width="680" alt="up profile diff chart light" />
+</p>
+
+See [Performance Ledger](../PERFORMANCE.md), [Exact Call-Tree Tracing (`up trace`)](./trace.md), and the [Diagnostics Quicklab](../guides/diagnostics_quicklab.md) for a step-by-step optimization walkthrough.

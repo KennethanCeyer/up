@@ -169,6 +169,64 @@ func compBuildDebug(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, 
     return 0
 }
 
+func compEmitIrTrace(entryPath: str, entrySrc: str, extraSrc: str) -> str {
+    p = loaderParseWithExtra(entryPath, entrySrc, "<udb>", extraSrc)
+    if len(p.errs) > 0 || len(p.diags) > 0 {
+        compPrintDiags(p.diags, p.errs, p.sources)
+        return ""
+    }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.errs) > 0 || len(tc.diags) > 0 {
+        compPrintDiags(tc.diags, tc.errs, p.sources)
+        return ""
+    }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 || len(bc.diags) > 0 {
+        compPrintDiags(bc.diags, bc.errs, p.sources)
+        return ""
+    }
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    cg.traceMode = true
+    return cg.generate()
+}
+
+func compBuildTrace(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, optLevel: str, noCache: bool) -> int {
+    ir = compEmitIrTrace(entryPath, entrySrc, extraSrc)
+    if ir == "" { return 1 }
+
+    cdir = compCacheDir()
+    key = crypto.sha256("up_trace_v1|" + optLevel + "|" + ir)
+    cachedBin = cdir + "/tr_" + key
+    if !noCache && file.exists(cachedBin) {
+        if outPath != cachedBin {
+            return process.exec("cp " + cachedBin + " " + outPath)
+        }
+        return 0
+    }
+
+    llPath = cdir + "/tr_" + key + ".ll"
+    file.writeAll(llPath, ir)
+    driver = compResolveDriver("")
+    flags = "-O" + optLevel
+    if optLevel != "0" {
+        flags = flags + " -Xclang -O" + optLevel
+    }
+    extraObjs = os.env("UP_EXTRA_OBJS")
+    if extraObjs != "" { extraObjs = " " + extraObjs }
+    cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument " + llPath + extraObjs + " -lpthread -lm -ldl -o " + cachedBin
+    rc = process.exec(cmd)
+    if rc != 0 { return rc }
+
+    if outPath != cachedBin {
+        return process.exec("cp " + cachedBin + " " + outPath)
+    }
+    return 0
+}
+
 func compBuildWithDebugInfo(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {
     ir = compPatchTargetPlatform(compEmitIr(entryPath, entrySrc, "", 0), target)
     if ir == "" { return 1 }
