@@ -27,11 +27,16 @@ declare ptr @calloc(i64, i64)
 declare void @free(ptr)
 declare i32 @_open(ptr, i32, i32)
 declare i32 @_close(i32)
+declare i32 @_read(i32, ptr, i32)
+declare i32 @_write(i32, ptr, i32)
 declare i32 @_putenv_s(ptr, ptr)
 declare dllimport i32 @WSAStartup(i16, ptr)
 declare dllimport i32 @closesocket(i64)
 declare dllimport i32 @setsockopt(i64, i32, i32, ptr, i32)
-declare i64 @recv(i32, ptr, i64, i32)
+declare dllimport i32 @recv(i64, ptr, i32, i32)
+declare dllimport i32 @send(i64, ptr, i32, i32)
+declare dllimport i32 @recvfrom(i64, ptr, i32, i32, ptr, ptr)
+declare dllimport i32 @sendto(i64, ptr, i32, i32, ptr, i32)
 
 %WinPollEntry = type { i64, i16, i16 }
 %WinEpollReg  = type { i32, i32, i64 }
@@ -156,6 +161,85 @@ entry:
   ret i32 %rc
 }
 
+; Sign-extending Win64 ABI wrappers for 32-bit int returning Winsock2 / CRT I/O functions.
+; Without sext i32->i64, SOCKET_ERROR (-1 = 0xFFFFFFFF in eax) zero-extends to +4294967295 in rax.
+
+define i64 @up_win_recv(i32 %fd, ptr %buf, i64 %len, i32 %flags) {
+entry:
+  %s64 = sext i32 %fd to i64
+  %neg = icmp slt i64 %len, 0
+  %cl0 = select i1 %neg, i64 0, i64 %len
+  %big = icmp sgt i64 %cl0, 2147483647
+  %cl = select i1 %big, i64 2147483647, i64 %cl0
+  %l32 = trunc i64 %cl to i32
+  %r32 = call i32 @recv(i64 %s64, ptr %buf, i32 %l32, i32 %flags)
+  %r64 = sext i32 %r32 to i64
+  ret i64 %r64
+}
+
+define i64 @up_win_send(i32 %fd, ptr %buf, i64 %len, i32 %flags) {
+entry:
+  %s64 = sext i32 %fd to i64
+  %neg = icmp slt i64 %len, 0
+  %cl0 = select i1 %neg, i64 0, i64 %len
+  %big = icmp sgt i64 %cl0, 2147483647
+  %cl = select i1 %big, i64 2147483647, i64 %cl0
+  %l32 = trunc i64 %cl to i32
+  %r32 = call i32 @send(i64 %s64, ptr %buf, i32 %l32, i32 %flags)
+  %r64 = sext i32 %r32 to i64
+  ret i64 %r64
+}
+
+define i64 @up_win_recvfrom(i32 %fd, ptr %buf, i64 %len, i32 %flags, ptr %src, ptr %srclen) {
+entry:
+  %s64 = sext i32 %fd to i64
+  %neg = icmp slt i64 %len, 0
+  %cl0 = select i1 %neg, i64 0, i64 %len
+  %big = icmp sgt i64 %cl0, 2147483647
+  %cl = select i1 %big, i64 2147483647, i64 %cl0
+  %l32 = trunc i64 %cl to i32
+  %r32 = call i32 @recvfrom(i64 %s64, ptr %buf, i32 %l32, i32 %flags, ptr %src, ptr %srclen)
+  %r64 = sext i32 %r32 to i64
+  ret i64 %r64
+}
+
+define i64 @up_win_sendto(i32 %fd, ptr %buf, i64 %len, i32 %flags, ptr %dst, i32 %dstlen) {
+entry:
+  %s64 = sext i32 %fd to i64
+  %neg = icmp slt i64 %len, 0
+  %cl0 = select i1 %neg, i64 0, i64 %len
+  %big = icmp sgt i64 %cl0, 2147483647
+  %cl = select i1 %big, i64 2147483647, i64 %cl0
+  %l32 = trunc i64 %cl to i32
+  %r32 = call i32 @sendto(i64 %s64, ptr %buf, i32 %l32, i32 %flags, ptr %dst, i32 %dstlen)
+  %r64 = sext i32 %r32 to i64
+  ret i64 %r64
+}
+
+define i64 @up_win_read(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  %neg = icmp slt i64 %len, 0
+  %cl0 = select i1 %neg, i64 0, i64 %len
+  %big = icmp sgt i64 %cl0, 2147483647
+  %cl = select i1 %big, i64 2147483647, i64 %cl0
+  %l32 = trunc i64 %cl to i32
+  %r32 = call i32 @_read(i32 %fd, ptr %buf, i32 %l32)
+  %r64 = sext i32 %r32 to i64
+  ret i64 %r64
+}
+
+define i64 @up_win_write(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  %neg = icmp slt i64 %len, 0
+  %cl0 = select i1 %neg, i64 0, i64 %len
+  %big = icmp sgt i64 %cl0, 2147483647
+  %cl = select i1 %big, i64 2147483647, i64 %cl0
+  %l32 = trunc i64 %cl to i32
+  %r32 = call i32 @_write(i32 %fd, ptr %buf, i32 %l32)
+  %r64 = sext i32 %r32 to i64
+  ret i64 %r64
+}
+
 define i64 @up_win_peek_nb(i32 %fd, ptr %buf) {
 entry:
   %wp = alloca %WinPollEntry, align 8
@@ -171,7 +255,7 @@ entry:
   br i1 %ready, label %do_peek, label %not_ready
 do_peek:
   ; MSG_PEEK = 2
-  %n = call i64 @recv(i32 %fd, ptr %buf, i64 1, i32 2)
+  %n = call i64 @up_win_recv(i32 %fd, ptr %buf, i64 1, i32 2)
   ret i64 %n
 not_ready:
   ; Socket still open with no unread data -> return 1 so peer_closed returns false
@@ -354,9 +438,6 @@ declare i32 @accept(i32, ptr, ptr)
 declare dllimport i32 @WSAGetLastError()
 declare dllimport i32 @WSAPoll(ptr, i32, i32)
 declare dllimport void @GetSystemInfo(ptr)
-declare i64 @read(i32, ptr, i64)
-declare i64 @write(i32, ptr, i64)
-declare i64 @send(i32, ptr, i64, i32)
 
 @up_win_errno_tls = internal thread_local global i32 0, align 4
 
@@ -441,7 +522,7 @@ body:
   %z = icmp sle i64 %len, 0
   br i1 %z, label %skip, label %do_s
 do_s:
-  %w = call i64 @send(i32 %fd, ptr %base, i64 %len, i32 0)
+  %w = call i64 @up_win_send(i32 %fd, ptr %base, i64 %len, i32 0)
   %bad = icmp slt i64 %w, 0
   br i1 %bad, label %ret_err, label %add_w
 skip:
@@ -471,15 +552,15 @@ loop:
 step:
   %gt = icmp sgt i64 %rem, 65536
   %chunk = select i1 %gt, i64 65536, i64 %rem
-  %rn = call i64 @read(i32 %ffd, ptr %buf, i64 %chunk)
+  %rn = call i64 @up_win_read(i32 %ffd, ptr %buf, i64 %chunk)
   %eof = icmp sle i64 %rn, 0
   br i1 %eof, label %fin, label %wr
 wr:
-  %wn0 = call i64 @send(i32 %sfd, ptr %buf, i64 %rn, i32 0)
+  %wn0 = call i64 @up_win_send(i32 %sfd, ptr %buf, i64 %rn, i32 0)
   %sfail = icmp slt i64 %wn0, 0
   br i1 %sfail, label %wr_file, label %wr_chk
 wr_file:
-  %wn1 = call i64 @write(i32 %sfd, ptr %buf, i64 %rn)
+  %wn1 = call i64 @up_win_write(i32 %sfd, ptr %buf, i64 %rn)
   br label %wr_chk
 wr_chk:
   %wn = phi i64 [ %wn0, %wr ], [ %wn1, %wr_file ]
