@@ -18,6 +18,10 @@ declare dllimport i32 @SetEnvironmentVariableA(ptr, ptr)
 declare dllimport void @Sleep(i32)
 declare dllimport i32 @GetComputerNameA(ptr, ptr)
 declare dllimport i32 @GetCurrentProcessId()
+declare dllimport ptr @GetCurrentProcess()
+declare dllimport i32 @K32GetProcessMemoryInfo(ptr, ptr, i32)
+declare ptr @signal(i32, ptr)
+declare i32 @raise(i32)
 declare ptr @malloc(i64)
 declare ptr @calloc(i64, i64)
 declare void @free(ptr)
@@ -35,6 +39,66 @@ declare i64 @recv(i32, ptr, i64, i32)
 %WinEpollEv   = type <{ i32, i64 }>
 
 @up_win_ep_table = internal global [16 x ptr] zeroinitializer, align 8
+@up_win_sig_handlers = internal global [64 x ptr] zeroinitializer, align 8
+
+define i64 @up_win_rss_bytes() {
+entry:
+  %pmc = alloca [9 x i64], align 8
+  store i32 72, ptr %pmc
+  %proc = call ptr @GetCurrentProcess()
+  %ok = call i32 @K32GetProcessMemoryInfo(ptr %proc, ptr %pmc, i32 72)
+  %good = icmp ne i32 %ok, 0
+  br i1 %good, label %got, label %ret0
+got:
+  %wsp = getelementptr [9 x i64], ptr %pmc, i64 0, i64 2
+  %ws = load i64, ptr %wsp
+  ret i64 %ws
+ret0:
+  ret i64 0
+}
+
+define ptr @up_win_signal(i32 %sig, ptr %handler) {
+entry:
+  %is_hup = icmp eq i32 %sig, 1
+  %is_u1 = icmp eq i32 %sig, 10
+  %is_u2 = icmp eq i32 %sig, 12
+  %s1 = or i1 %is_hup, %is_u1
+  %is_soft = or i1 %s1, %is_u2
+  br i1 %is_soft, label %soft, label %crt
+soft:
+  %idx = zext i32 %sig to i64
+  %slot = getelementptr [64 x ptr], ptr @up_win_sig_handlers, i64 0, i64 %idx
+  %prev = load ptr, ptr %slot
+  store ptr %handler, ptr %slot
+  ret ptr %prev
+crt:
+  %r = call ptr @signal(i32 %sig, ptr %handler)
+  ret ptr %r
+}
+
+define i32 @up_win_raise(i32 %sig) {
+entry:
+  %is_hup = icmp eq i32 %sig, 1
+  %is_u1 = icmp eq i32 %sig, 10
+  %is_u2 = icmp eq i32 %sig, 12
+  %s1 = or i1 %is_hup, %is_u1
+  %is_soft = or i1 %s1, %is_u2
+  br i1 %is_soft, label %soft, label %crt
+soft:
+  %idx = zext i32 %sig to i64
+  %slot = getelementptr [64 x ptr], ptr @up_win_sig_handlers, i64 0, i64 %idx
+  %fn = load ptr, ptr %slot
+  %has = icmp ne ptr %fn, null
+  br i1 %has, label %call_fn, label %ret0
+call_fn:
+  call void %fn(i32 %sig)
+  br label %ret0
+ret0:
+  ret i32 0
+crt:
+  %r = call i32 @raise(i32 %sig)
+  ret i32 %r
+}
 
 @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @up_win_wsa_init, ptr null }]
 

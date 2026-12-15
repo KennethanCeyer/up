@@ -8,6 +8,21 @@ declare i32 @kqueue()
 declare i32 @kevent(i32, ptr, i32, ptr, i32, ptr)
 declare ptr @malloc(i64)
 declare void @free(ptr)
+declare i32 @getrusage(i32, ptr)
+
+define i64 @up_mac_rss_bytes() {
+entry:
+  %ru = alloca [18 x i64], align 8
+  %rc = call i32 @getrusage(i32 0, ptr %ru)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %got, label %ret0
+got:
+  %p = getelementptr [18 x i64], ptr %ru, i64 0, i64 4
+  %rss = load i64, ptr %p
+  ret i64 %rss
+ret0:
+  ret i64 0
+}
 
 @up_mac_errno_tls = internal thread_local global i32 0, align 4
 
