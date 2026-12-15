@@ -13,6 +13,48 @@ declare i64 @read(i32, ptr, i64)
 declare i64 @pread(i32, ptr, i64, i64)
 declare i64 @write(i32, ptr, i64)
 declare i64 @send(i32, ptr, i64, i32)
+declare i32 @tcgetattr(i32, ptr)
+declare i32 @tcsetattr(i32, i32, ptr)
+declare ptr @memcpy(ptr, ptr, i64)
+
+@up_mac_term_saved = internal global [128 x i8] zeroinitializer, align 8
+@up_mac_raw_active = internal global i1 false, align 1
+
+define i1 @up_mac_set_raw_mode(i1 %enable) {
+entry:
+  %tmp = alloca [128 x i8], align 8
+  br i1 %enable, label %do_en, label %do_dis
+do_en:
+  %rc = call i32 @tcgetattr(i32 0, ptr @up_mac_term_saved)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %apply_raw, label %ret_f
+apply_raw:
+  call ptr @memcpy(ptr %tmp, ptr @up_mac_term_saved, i64 128)
+  ; Darwin 64-bit struct termios: c_lflag is unsigned long (i64) at byte offset 24.
+  ; Clear ICANON (0x100) | ECHO (0x008) = 0x108 (264), mask = -265 (preserving ISIG).
+  %lfp = getelementptr i8, ptr %tmp, i64 24
+  %lf = load i64, ptr %lfp
+  %nlf = and i64 %lf, -265
+  store i64 %nlf, ptr %lfp
+  ; Set c_cc[VMIN=16] = 1 (offset 48) and c_cc[VTIME=17] = 0 (offset 49)
+  %vminp = getelementptr i8, ptr %tmp, i64 48
+  store i8 1, ptr %vminp
+  %vtimep = getelementptr i8, ptr %tmp, i64 49
+  store i8 0, ptr %vtimep
+  %sr = call i32 @tcsetattr(i32 0, i32 0, ptr %tmp)
+  %sok = icmp eq i32 %sr, 0
+  store i1 %sok, ptr @up_mac_raw_active
+  ret i1 %sok
+do_dis:
+  %act = load i1, ptr @up_mac_raw_active
+  br i1 %act, label %restore_term, label %ret_f
+restore_term:
+  call i32 @tcsetattr(i32 0, i32 0, ptr @up_mac_term_saved)
+  store i1 false, ptr @up_mac_raw_active
+  ret i1 true
+ret_f:
+  ret i1 false
+}
 
 define i64 @up_mac_sendfile(i32 %sfd, i32 %ffd, ptr %off_ptr, i64 %count) {
 entry:

@@ -594,7 +594,7 @@ ret0:
 ; === Interactive Console io & Input Buffering ===
 %UpPollFd = type { i32, i16, i16 }
 
-@up_io_term_saved = internal global [64 x i8] zeroinitializer, align 8
+@up_io_term_saved = internal global [128 x i8] zeroinitializer, align 8
 @up_io_raw_active = internal global i1 false, align 1
 @up_io_inbuf_ptr  = internal global ptr null, align 8
 @up_io_inbuf_cap  = internal global i64 4096, align 8
@@ -605,14 +605,14 @@ ret0:
 
 define internal i1 @up_io_set_raw_mode(i1 %enable) {
 entry:
-  %tmp = alloca [64 x i8], align 8
+  %tmp = alloca [128 x i8], align 8
   br i1 %enable, label %do_en, label %do_dis
 do_en:
   %rc = call i32 @tcgetattr(i32 0, ptr @up_io_term_saved)
   %ok = icmp eq i32 %rc, 0
   br i1 %ok, label %apply_raw, label %ret_f
 apply_raw:
-  call ptr @memcpy(ptr %tmp, ptr @up_io_term_saved, i64 64)
+  call ptr @memcpy(ptr %tmp, ptr @up_io_term_saved, i64 128)
   ; c_lflag is at byte offset 12 on Linux x86_64/aarch64; clear ICANON(2) | ECHO(8) = 10
   %lfp = getelementptr i8, ptr %tmp, i64 12
   %lf = load i32, ptr %lfp
