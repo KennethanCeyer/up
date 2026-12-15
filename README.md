@@ -391,6 +391,14 @@ The `0.1.0` milestone completed the self-hosted compiler, 3 stage fixed-point pr
 
 </details>
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Committers and reviewers**: [@KennethanCeyer](https://github.com/KennethanCeyer)
+- **Approvers**: [@KennethanCeyer](https://github.com/KennethanCeyer)
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
 ## Contributing and License
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before opening issues or pull requests. `up` is released under the [Apache License 2.0](LICENSE).
