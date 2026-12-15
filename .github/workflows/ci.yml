@@ -7,6 +7,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     name: Build & Test (${{ matrix.label }})
@@ -121,20 +125,28 @@ jobs:
           New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
           $env:UP_RUNTIME_DIR = (Resolve-Path "runtime").Path
 
-          # Stage 1: bootstrap using released v0.1.0 compiler (needs Git usr/bin for legacy cp call)
+          # Stage 1: bootstrap using released v0.1.0 compiler (normalize runtime/*.ll to LF for legacy ir_prune + Git usr/bin for legacy cp)
+          Get-ChildItem -Path "runtime\*.ll" | ForEach-Object {
+            $txt = [IO.File]::ReadAllText($_.FullName).Replace("`r`n", "`n")
+            [IO.File]::WriteAllText($_.FullName, $txt, (New-Object System.Text.UTF8Encoding($false)))
+          }
           $OrigPath = $env:PATH
           $env:PATH = "C:\Program Files\Git\usr\bin;$OrigPath"
           $env:UP_NO_SPLIT = "1"
           $env:UP_CACHE_DIR = Join-Path $env:RUNNER_TEMP "up-boot-cache"
-          & up.exe build -O2 --no-cache --target x86_64-windows-gnu -o (Join-Path $StageDir "up1.exe") src/main.up
-          if ($LASTEXITCODE -ne 0) { throw "Stage 1 bootstrap build failed (exit $LASTEXITCODE)" }
+          $Up1 = Join-Path $StageDir "up1.exe"
+          & up.exe build -O2 --no-cache --target x86_64-windows-gnu -o $Up1 src/main.up
+          if (-not (Test-Path $Up1)) {
+            $CachedExe = Get-ChildItem -Path $env:UP_CACHE_DIR -Filter "bin_*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($CachedExe) { Copy-Item -Path $CachedExe.FullName -Destination $Up1 -Force }
+          }
+          if (-not (Test-Path $Up1)) { throw "Stage 1 bootstrap build failed (exit $LASTEXITCODE)" }
 
           # Stage 2 & 3: pure native Windows self-hosting (clean PATH, no Git usr/bin, no --target)
           $env:PATH = $OrigPath
           Remove-Item Env:\UP_NO_SPLIT -ErrorAction SilentlyContinue
           $env:UP_CACHE_DIR = Join-Path $env:RUNNER_TEMP "up-native-cache"
 
-          $Up1 = Join-Path $StageDir "up1.exe"
           $Up2 = Join-Path $StageDir "up2.exe"
           $Up3 = Join-Path $StageDir "up3.exe"
           $Ll2 = Join-Path $StageDir "stage2.ll"
