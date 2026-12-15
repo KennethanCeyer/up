@@ -1,0 +1,81 @@
+name: Deploy Website to GCS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/deploy-web.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-web-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "website/package-lock.json"
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Build static site
+        working-directory: website
+        run: |
+          npm run build
+          test -f dist/index.html
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: "projects/273130293226/locations/global/workloadIdentityPools/github-actions-pool/providers/github-oidc"
+          service_account: "github-web-deploy@uplang-web-prod.iam.gserviceaccount.com"
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Sync dist/ to GCS bucket
+        run: |
+          gcloud storage rsync -r --delete-unmatched-destination-objects \
+            --project="uplang-web-prod" \
+            "website/dist" \
+            "gs://uplang-web-prod-sites/up"
+
+      - name: Update deployment manifest
+        run: |
+          FILE_COUNT=$(find "website/dist" -type f | wc -l | tr -d ' ')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          DEPLOYED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat <<MANIFEST > /tmp/manifest.json
+          {
+            "id": "up",
+            "domain": "uplang.dev",
+            "project": "uplang-web-prod",
+            "bucket": "uplang-web-prod-sites",
+            "commit": "${SHORT_SHA}",
+            "files": ${FILE_COUNT},
+            "deployedAt": "${DEPLOYED_AT}",
+            "source": "github-actions"
+          }
+          MANIFEST
+          gcloud storage cp /tmp/manifest.json \
+            "gs://uplang-web-prod-sites/manifests/up.json" \
+            --project="uplang-web-prod" \
+            --cache-control="no-cache"
+
+      - name: Verify live HTTPS endpoint
+        run: |
+          curl -sfL --max-time 20 -o /dev/null -w "https://uplang.dev/ -> HTTP %{http_code} (%{time_total}s)\n" "https://uplang.dev/"
