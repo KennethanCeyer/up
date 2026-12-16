@@ -28,12 +28,36 @@ func compPrintDiags(diags: List<Diag>, fallbackErrs: List<str>, sources: Map<str
     }
 }
 
+func compSanitizeUser(raw: str) -> str {
+    sb = StrBuf()
+    for i in range(len(raw)) {
+        b = raw.byteAt(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 {
+            sb.appendByte(byte(b))
+        }
+    }
+    return sb.str()
+}
+
 func compCacheDir() -> str {
     envD = os.env("UP_CACHE_DIR")
     if envD != "" {
         d = envD.replace("\\", "/")
         file.mkdirAll(d)
         return d
+    }
+    userTag = compSanitizeUser(os.env("USER"))
+    if userTag == "" { userTag = compSanitizeUser(os.env("LOGNAME")) }
+    if userTag == "" { userTag = compSanitizeUser(os.env("USERNAME")) }
+    if userTag == "" {
+        homeD = os.env("HOME")
+        if homeD != "" {
+            userTag = crypto.sha256(homeD).slice(0, 12)
+        }
+    }
+    suffix = "up-selfhost-cache"
+    if userTag != "" {
+        suffix = "up-selfhost-cache-" + userTag
     }
     base = os.env("TEMP")
     if base == "" { base = os.env("TMP") }
@@ -43,13 +67,52 @@ func compCacheDir() -> str {
         while len(norm) > 1 && norm.endsWith("/") {
             norm = norm.slice(0, len(norm) - 1)
         }
-        d = norm + "/up-selfhost-cache"
+        d = norm + "/" + suffix
         file.mkdirAll(d)
         return d
     }
-    d = "/tmp/up-selfhost-cache"
-    file.mkdir(d)
+    d = "/tmp/" + suffix
+    file.mkdirAll(d)
     return d
+}
+
+func compShellQuote(s: str) -> str {
+    if compHostPlatform() == "windows" {
+        return "\"" + s.replace("\"", "\\\"") + "\""
+    }
+    return "'" + s.replace("'", "'\\''") + "'"
+}
+
+func compHostIsX86_64() -> bool {
+    return file.exists("/lib64/ld-linux-x86-64.so.2") || file.exists("/lib/x86_64-linux-gnu/libc.so.6") || file.exists("/lib/ld-musl-x86_64.so.1")
+}
+
+func compIsMuslTarget(target: str) -> bool {
+    if target != "" {
+        return target.toLower().contains("musl")
+    }
+    if compHostPlatform() != "linux" { return false }
+    if os.env("UP_LIBC") == "musl" { return true }
+    if file.exists("/lib/ld-musl-x86_64.so.1") || file.exists("/lib/ld-musl-aarch64.so.1") {
+        if !file.exists("/lib64/ld-linux-x86-64.so.2") && !file.exists("/lib/x86_64-linux-gnu/libc.so.6") && !file.exists("/lib/ld-linux-aarch64.so.1") {
+            return true
+        }
+    }
+    return false
+}
+
+func compPatchRegMatch64(ir: str) -> str {
+    if !ir.contains("@up_regmatch_so") && !ir.contains("@up_regmatch_eo") {
+        return ir
+    }
+    out = ir
+    patSo = "@up_regmatch_" + "so(ptr %pm) alwaysinline nounwind {\nentry:\n  %v32 = load i32, ptr %pm\n  %v64 = sext i32 %v32 to i64\n  ret i64 %v64\n}"
+    repSo = "@up_regmatch_so(ptr %pm) alwaysinline nounwind {\nentry:\n  %v64 = load i64, ptr %pm\n  ret i64 %v64\n}"
+    patEo = "@up_regmatch_" + "eo(ptr %pm) alwaysinline nounwind {\nentry:\n  %ep = getelementptr i8, ptr %pm, i64 4\n  %v32 = load i32, ptr %ep\n  %v64 = sext i32 %v32 to i64\n  ret i64 %v64\n}"
+    repEo = "@up_regmatch_eo(ptr %pm) alwaysinline nounwind {\nentry:\n  %ep = getelementptr i8, ptr %pm, i64 8\n  %v64 = load i64, ptr %ep\n  ret i64 %v64\n}"
+    if out.contains(patSo) { out = out.replace(patSo, repSo) }
+    if out.contains(patEo) { out = out.replace(patEo, repEo) }
+    return out
 }
 
 func compHostPlatform() -> str {
@@ -66,7 +129,7 @@ func compCopyFile(srcPath: str, dstPath: str) -> int {
         d = dstPath.replace("/", "\\")
         return process.exec("copy /Y \"" + s + "\" \"" + d + "\" >NUL")
     }
-    return process.exec("cp '" + srcPath + "' '" + dstPath + "'")
+    return process.exec("cp " + compShellQuote(srcPath) + " " + compShellQuote(dstPath))
 }
 
 func compRunCc(cmd: str) -> int {
@@ -507,8 +570,13 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
     eff = compEffectiveTarget(target)
     if eff == "" { return ir }
     lo = eff.toLower()
-    if lo == "linux" { return ir }
     out = ir
+    if lo == "linux" {
+        if compIsMuslTarget(target) {
+            out = compPatchRegMatch64(out)
+        }
+        return out
+    }
     # Build search literals dynamically and anchor with trailing newline so string constants are never mutated
     patPlat = "@.cl_" + "platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1\n"
     patCopy = "call ptr @up_str_" + "copy_scope(ptr @.cl_platform, i64 5)\n"
@@ -553,7 +621,7 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
             out = compReplaceOnInstrLines(out, "@getsockopt(i32 %fd, i32 " + "1, i32 4, ", "@getsockopt(i32 %fd, i32 65535, i32 4103, ")
         }
         if out.contains("@send(") {
-            out = out.replace(", i32 " + "16384)\n", ", i32 0)\n")
+            out = compReplaceOnInstrLines(out, ", i32 " + "16384)", ", i32 0)")
         }
         patPeek = "call i64 @" + "recv(i32 %fd, ptr %b, i64 1, i32 " + "66)\n"
         if out.contains(patPeek) {
@@ -661,7 +729,7 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
             out = compReplaceOnInstrLines(out, "@getsockopt(i32 %fd, i32 " + "1, i32 4, ", "@getsockopt(i32 %fd, i32 65535, i32 4103, ")
         }
         if out.contains("@send(") {
-            out = out.replace(", i32 " + "16384)\n", ", i32 0)\n")
+            out = compReplaceOnInstrLines(out, ", i32 " + "16384)", ", i32 0)")
         }
         patPeekM = "call i64 @recv(i32 %fd, ptr %b, i64 1, i32 " + "66)\n"
         if out.contains(patPeekM) {
@@ -708,10 +776,14 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         if macDecls != "" {
             out = out + "\n" + macDecls
         }
+        out = compPatchRegMatch64(out)
         if !lo.contains("x86_64") {
             out = compPatchSideSwapArm64(out)
         }
         return out
+    }
+    if compIsMuslTarget(target) {
+        out = compPatchRegMatch64(out)
     }
     if lo.contains("aarch64") {
         out = compPatchSideSwapArm64(out)
@@ -912,7 +984,7 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
         flags = flags + " -fPIC -shared"
     }
     flags = flags + compZigTargetFlag(driver, target)
-    if target == "" && optLevel != "0" && compHostPlatform() == "linux" {
+    if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX86_64() {
         flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
     }
     linkLibs = compLinkLibs(target, sharedLib)
@@ -984,7 +1056,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         flags = flags + " -fvectorize -fslp-vectorize"
     }
     flags = flags + compZigTargetFlag(driver, target)
-    if target == "" && optLevel != "0" && compHostPlatform() == "linux" {
+    if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX86_64() {
         flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
     }
     commonWarn = " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument "

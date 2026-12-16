@@ -5091,7 +5091,42 @@ setup:
   br i1 %dnull, label %done, label %setup_go
 setup_go:
   %is_h = icmp eq i8 %ek, 1
-  br i1 %is_h, label %hloop, label %sloop
+  br i1 %is_h, label %hloop, label %chk_clos
+chk_clos:
+  %is_c = icmp eq i8 %ek, 3
+  br i1 %is_c, label %cloop_init, label %sloop
+cloop_init:
+  %kp_p = getelementptr %UpList, ptr %pay, i32 0, i32 6
+  %kp64 = load i64, ptr %kp_p
+  %kp = inttoptr i64 %kp64 to ptr
+  %knull = icmp eq ptr %kp, null
+  br i1 %knull, label %done, label %cloop
+cloop:
+  %ci = phi i64 [ 1, %cloop_init ], [ %ci_next, %cnext ]
+  %cdone = icmp uge i64 %ci, %len
+  br i1 %cdone, label %done, label %cbody
+cbody:
+  %kbp = getelementptr i8, ptr %kp, i64 %ci
+  %kb = load i8, ptr %kbp
+  %ck_h = icmp eq i8 %kb, 49
+  br i1 %ck_h, label %c_handle, label %c_chk_s
+c_handle:
+  %chep = getelementptr i64, ptr %data, i64 %ci
+  %chv = load i64, ptr %chep
+  call void %hcb(i64 %chv, ptr %ctx)
+  br label %cnext
+c_chk_s:
+  %ck_s = icmp eq i8 %kb, 50
+  br i1 %ck_s, label %c_str, label %cnext
+c_str:
+  %csep = getelementptr i64, ptr %data, i64 %ci
+  %cs64 = load i64, ptr %csep
+  %csv = inttoptr i64 %cs64 to ptr
+  call void %scb(ptr %csv, ptr %ctx)
+  br label %cnext
+cnext:
+  %ci_next = add i64 %ci, 1
+  br label %cloop
 hloop:
   %hi = phi i64 [ 0, %setup_go ], [ %hi_next, %hbody ]
   %hdone = icmp uge i64 %hi, %len
@@ -5103,7 +5138,7 @@ hbody:
   %hi_next = add i64 %hi, 1
   br label %hloop
 sloop:
-  %si = phi i64 [ 0, %setup_go ], [ %si_next, %sbody ]
+  %si = phi i64 [ 0, %chk_clos ], [ %si_next, %sbody ]
   %sdone = icmp uge i64 %si, %len
   br i1 %sdone, label %done, label %sbody
 sbody:
@@ -5165,6 +5200,40 @@ fill:
   store i8 %elem_kind, ptr %p4
   store i8 0, ptr %p5
   store i64 0, ptr %p6
+  ret i64 %h
+}
+
+define internal i64 @up_closure_new(i32 %scope_id, i64 %count, ptr %kinds_str, i32 %line, i32 %col) {
+entry:
+  %sz_p = getelementptr %UpList, ptr null, i32 1
+  %sz = ptrtoint ptr %sz_p to i64
+  %h = call i64 @up_alloc(i32 %scope_id, i32 2147483647, ptr @.rt_type_list, i64 %sz, ptr @up_list_deinit, ptr @up_list_visit, i32 %line, i32 %col)
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lt4 = icmp ult i64 %count, 4
+  %cap = select i1 %lt4, i64 4, i64 %count
+  %bytes = shl i64 %cap, 3
+  %buf = call ptr @calloc(i64 1, i64 %bytes)
+  %ok = icmp ne ptr %buf, null
+  br i1 %ok, label %fill, label %oom
+oom:
+  call void @up_oom()
+  unreachable
+fill:
+  %p0 = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %p1 = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %p2 = getelementptr %UpList, ptr %pay, i32 0, i32 2
+  %p3 = getelementptr %UpList, ptr %pay, i32 0, i32 3
+  %p4 = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %p5 = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %p6 = getelementptr %UpList, ptr %pay, i32 0, i32 6
+  %k64 = ptrtoint ptr %kinds_str to i64
+  store ptr %buf, ptr %p0
+  store i64 %count, ptr %p1
+  store i64 %cap, ptr %p2
+  store i64 8, ptr %p3
+  store i8 3, ptr %p4
+  store i8 0, ptr %p5
+  store i64 %k64, ptr %p6
   ret i64 %h
 }
 
@@ -7584,10 +7653,17 @@ entry:
 define internal i64 @up_div_i64(i64 %a, i64 %b, i32 %line, i32 %col) inlinehint {
 entry:
   %z = icmp eq i64 %b, 0
-  br i1 %z, label %err, label %ok
+  br i1 %z, label %err, label %chk_ovf
 err:
   call void @up_fail(ptr @.rt_err_div0, i32 %line, i32 %col)
   unreachable
+chk_ovf:
+  %is_min = icmp eq i64 %a, -9223372036854775808
+  %is_m1 = icmp eq i64 %b, -1
+  %ovf = and i1 %is_min, %is_m1
+  br i1 %ovf, label %ret_min, label %ok
+ret_min:
+  ret i64 -9223372036854775808
 ok:
   %r = sdiv i64 %a, %b
   ret i64 %r
@@ -7596,10 +7672,17 @@ ok:
 define internal i64 @up_mod_i64(i64 %a, i64 %b, i32 %line, i32 %col) inlinehint {
 entry:
   %z = icmp eq i64 %b, 0
-  br i1 %z, label %err, label %ok
+  br i1 %z, label %err, label %chk_ovf
 err:
   call void @up_fail(ptr @.rt_err_mod0, i32 %line, i32 %col)
   unreachable
+chk_ovf:
+  %is_min = icmp eq i64 %a, -9223372036854775808
+  %is_m1 = icmp eq i64 %b, -1
+  %ovf = and i1 %is_min, %is_m1
+  br i1 %ovf, label %ret0, label %ok
+ret0:
+  ret i64 0
 ok:
   %r = srem i64 %a, %b
   ret i64 %r
@@ -7608,10 +7691,17 @@ ok:
 define internal i64 @up_floordiv_i64(i64 %a, i64 %b, i32 %line, i32 %col) inlinehint {
 entry:
   %z = icmp eq i64 %b, 0
-  br i1 %z, label %err, label %ok
+  br i1 %z, label %err, label %chk_ovf
 err:
   call void @up_fail(ptr @.rt_err_div0, i32 %line, i32 %col)
   unreachable
+chk_ovf:
+  %is_min = icmp eq i64 %a, -9223372036854775808
+  %is_m1 = icmp eq i64 %b, -1
+  %ovf = and i1 %is_min, %is_m1
+  br i1 %ovf, label %ret_min, label %ok
+ret_min:
+  ret i64 -9223372036854775808
 ok:
   %q = sdiv i64 %a, %b
   %r = srem i64 %a, %b

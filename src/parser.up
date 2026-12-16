@@ -26,6 +26,8 @@ class Parser {
     inCondHeader: bool
     typeAliases: Map<str, str>
     unionTypes: Map<str, str>
+    depth: int
+    depthExceeded: bool
 
     func init(toks: List<Tok>) {
         this.toks = toks
@@ -49,6 +51,25 @@ class Parser {
         this.inCondHeader = false
         this.typeAliases = Map<str, str>()
         this.unionTypes = Map<str, str>()
+        this.depth = 0
+        this.depthExceeded = false
+    }
+
+    func reportNestingLimit() -> nil {
+        if !this.depthExceeded {
+            this.depthExceeded = true
+            this.addErr("E_NESTING_LIMIT", "maximum nesting depth (256) exceeded", "simplify deeply nested expressions, blocks, or generic types", this.cur())
+        }
+        if len(this.toks) > 0 {
+            this.pos = len(this.toks) - 1
+        }
+    }
+
+    func failNestingExpr() -> int {
+        this.reportNestingLimit()
+        this.depth -= 1
+        t = this.cur()
+        return this.addNode(NodeKind.IntLit, "0", "", 0, -1, -1, -1, t.line, t.file)
     }
 
     func cur() -> Tok {
@@ -196,6 +217,18 @@ class Parser {
     }
 
     func parseTypeStr() -> str {
+        this.depth += 1
+        if this.depth > 256 {
+            this.reportNestingLimit()
+            this.depth -= 1
+            return "int"
+        }
+        res = this.parseTypeStrInner()
+        this.depth -= 1
+        return res
+    }
+
+    func parseTypeStrInner() -> str {
         t = this.cur()
         # Structural record type `{a: int, b: str}`
         if t.kind == TokKind.LBrace {
@@ -553,6 +586,7 @@ class Parser {
             if t.kind == TokKind.KwType {
                 # `type Alias = TargetType` (register alias for non-union definitions)
                 this.adv()
+                aliasTok = this.cur()
                 aliasName = this.adv().val
                 if this.cur().kind == TokKind.Assign {
                     this.adv()
@@ -567,7 +601,19 @@ class Parser {
                     }
                     if aliasName != "" {
                         if !isUnion {
-                            this.typeAliases[aliasName] = firstTy
+                            isCycle = firstTy == aliasName
+                            curT = firstTy
+                            steps = 0
+                            while !isCycle && steps < 32 && this.typeAliases.has(curT) {
+                                curT = this.typeAliases[curT]
+                                if curT == aliasName { isCycle = true }
+                                steps += 1
+                            }
+                            if isCycle {
+                                this.addErr("E_TYPE_CYCLE", "cyclic type alias involving '" + aliasName + "'", "break the cycle so the type alias resolves to a concrete type", aliasTok)
+                            } else {
+                                this.typeAliases[aliasName] = firstTy
+                            }
                         } else {
                             this.unionTypes[aliasName] = unionParts
                         }
@@ -658,8 +704,13 @@ class Parser {
         isStr = 0
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
-            if this.cur().kind == TokKind.RBrace { break }
+            if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
+            beforePos = this.pos
             mname = this.expect(TokKind.Ident).val
+            if this.pos == beforePos {
+                this.adv()
+                continue
+            }
             mval = str(nextV)
             if this.cur().kind == TokKind.Assign {
                 this.adv()
@@ -703,7 +754,8 @@ class Parser {
         cid = this.addNode(NodeKind.ClassDecl, cname, parent, 0, -1, -1, -1, t0.line, t0.file)
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
-            if this.cur().kind == TokKind.RBrace { break }
+            if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
+            beforePos = this.pos
             memberAnns = this.parseAnnotations()
             if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF {
                 if len(memberAnns) > 0 {
@@ -745,6 +797,9 @@ class Parser {
                 if len(memberAnns) > 0 {
                     this.attachAnnotations(memberAnns, "field", cname, fname, ftype)
                 }
+            }
+            if this.pos == beforePos {
+                this.adv()
             }
         }
         this.expect(TokKind.RBrace)
@@ -849,6 +904,12 @@ class Parser {
         t0 = this.expect(TokKind.LBrace)
         bid = this.addNode(NodeKind.Block, "", "", explicitScope, -1, -1, -1, t0.line, t0.file)
         this.setSpan(bid, t0)
+        this.depth += 1
+        if this.depth > 256 {
+            this.reportNestingLimit()
+            this.depth -= 1
+            return bid
+        }
         stmtCnt = 0
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
@@ -884,6 +945,7 @@ class Parser {
             }
         }
         this.expect(TokKind.RBrace)
+        this.depth -= 1
         return bid
     }
 
@@ -1035,7 +1097,8 @@ class Parser {
             mid = this.addNode(NodeKind.MatchStmt, "", "", 0, subj, -1, -1, t.line, t.file)
             while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
                 this.skipSemi()
-                if this.cur().kind == TokKind.RBrace { break }
+                if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
+                beforeArm = this.pos
                 at = this.cur()
                 isWild = 0
                 arm = this.addNode(NodeKind.MatchArm, "", "", 0, -1, -1, -1, at.line, at.file)
@@ -1065,6 +1128,7 @@ class Parser {
                 }
                 this.pushKid(mid, arm)
                 this.skipSemi()
+                if this.pos == beforeArm { this.adv() }
             }
             this.expect(TokKind.RBrace)
             return mid
@@ -1193,7 +1257,13 @@ class Parser {
     }
 
     func parseExpr() -> int {
-        return this.parseTernary()
+        this.depth += 1
+        if this.depth > 256 {
+            return this.failNestingExpr()
+        }
+        res = this.parseTernary()
+        this.depth -= 1
+        return res
     }
 
     func parseCondExpr() -> int {

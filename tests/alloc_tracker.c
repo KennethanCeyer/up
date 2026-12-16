@@ -16,6 +16,7 @@ typedef struct {
 } AllocEnt;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int g_in_tracker = 0;
 static AllocEnt *g_tab = NULL;
 static size_t g_cap = 0;
 static size_t g_used = 0;
@@ -106,32 +107,41 @@ static int tab_del(void *p) {
 }
 
 void *__wrap_malloc(size_t size) {
+    if (g_in_tracker) return __real_malloc(size);
+    g_in_tracker++;
     void *p = __real_malloc(size);
     if (p) {
         pthread_mutex_lock(&g_mu);
         tab_put(p, size);
         pthread_mutex_unlock(&g_mu);
     }
+    g_in_tracker--;
     return p;
 }
 
 void *__wrap_calloc(size_t nmemb, size_t size) {
+    if (g_in_tracker) return __real_calloc(nmemb, size);
+    g_in_tracker++;
     void *p = __real_calloc(nmemb, size);
     if (p) {
         pthread_mutex_lock(&g_mu);
         tab_put(p, nmemb * size);
         pthread_mutex_unlock(&g_mu);
     }
+    g_in_tracker--;
     return p;
 }
 
 void *__wrap_realloc(void *ptr, size_t size) {
+    if (g_in_tracker) return __real_realloc(ptr, size);
     if (!ptr) return __wrap_malloc(size);
+    g_in_tracker++;
     if (size == 0) {
         pthread_mutex_lock(&g_mu);
         tab_del(ptr);
         pthread_mutex_unlock(&g_mu);
         __real_free(ptr);
+        g_in_tracker--;
         return NULL;
     }
     void *p = __real_realloc(ptr, size);
@@ -141,21 +151,29 @@ void *__wrap_realloc(void *ptr, size_t size) {
         tab_put(p, size);
         pthread_mutex_unlock(&g_mu);
     }
+    g_in_tracker--;
     return p;
 }
 
 void __wrap_free(void *ptr) {
     if (!ptr) return;
+    if (g_in_tracker) {
+        __real_free(ptr);
+        return;
+    }
+    g_in_tracker++;
     pthread_mutex_lock(&g_mu);
     if (!tab_del(ptr)) {
         g_bad_frees++;
     }
     pthread_mutex_unlock(&g_mu);
     __real_free(ptr);
+    g_in_tracker--;
 }
 
 __attribute__((destructor))
 static void up_alloc_tracker_report(void) {
+    g_in_tracker++;
     const char *strict = getenv("UP_LEAK_STRICT");
     const char *quiet = getenv("UP_LEAK_QUIET");
     const char *dump = getenv("UP_LEAK_DUMP");

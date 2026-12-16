@@ -222,12 +222,153 @@ jobs:
           up.exe test --coverage --min-coverage 95 --no-cache tests/
           if ($LASTEXITCODE -ne 0) { throw "up test suite failed on Windows (exit $LASTEXITCODE)" }
 
-      - name: Run 0-byte memory leak checks (Linux)
+      - name: Run 0-byte memory leak checks at -O0 and -O2 (Linux)
         if: matrix.leak_check
         shell: bash
         run: |
-          UP_BIN="$HOME/.local/bin/up" UP_LEAK_STRICT=1 bash tests/check_leaks.sh \
+          set -euo pipefail
+          for opt in 0 2; do
+            OPT="$opt" UP_BIN="$HOME/.local/bin/up" UP_LEAK_STRICT=1 bash tests/check_leaks.sh \
+              tests/memory_gate_test.up \
+              tests/memory_retention_test.up \
+              tests/memory_unwinding_leak_test.up \
+              tests/compiler_unit_test.up \
+              tests/mock_test.up
+          done
+
+      - name: Build native musl bootstrap binary for Alpine Linux CI
+        if: matrix.leak_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP:-/tmp}/up-musl-art"
+          export UP_RUNTIME_DIR="$PWD/runtime"
+          "$HOME/.local/bin/up" build -O2 --no-cache --target x86_64-linux-musl -o "${RUNNER_TEMP:-/tmp}/up-musl-art/up-musl" src/main.up
+          chmod +x "${RUNNER_TEMP:-/tmp}/up-musl-art/up-musl"
+
+      - name: Upload musl bootstrap artifact
+        if: matrix.leak_check
+        uses: actions/upload-artifact@v4
+        with:
+          name: up-musl-x86_64
+          path: ${{ runner.temp }}/up-musl-art/up-musl
+          retention-days: 1
+
+  linux-distros:
+    name: Linux Distro (${{ matrix.label }})
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Ubuntu 24.04 (glibc)
+            image: ubuntu:24.04
+            distro: ubuntu
+            musl: false
+          - label: Debian 12 (glibc)
+            image: debian:bookworm-slim
+            distro: debian
+            musl: false
+          - label: Alpine 3.20 (musl)
+            image: alpine:3.20
+            distro: alpine
+            musl: true
+          - label: Fedora 41 (glibc)
+            image: fedora:41
+            distro: fedora
+            musl: false
+          - label: Arch Linux (glibc)
+            image: archlinux:latest
+            distro: arch
+            musl: false
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Install minimal distro prerequisites
+        shell: sh
+        run: |
+          set -eu
+          case "${{ matrix.distro }}" in
+            ubuntu|debian)
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends bash ca-certificates curl git tar xz-utils diffutils coreutils
+              ;;
+            alpine)
+              apk add --no-cache bash ca-certificates curl git tar xz diffutils coreutils
+              ;;
+            fedora)
+              dnf install -y -q bash ca-certificates curl-minimal git-core tar xz diffutils coreutils findutils
+              ;;
+            arch)
+              pacman -Sy --noconfirm --needed bash ca-certificates curl git tar xz diffutils coreutils
+              ;;
+          esac
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download musl bootstrap binary (Alpine)
+        if: matrix.musl
+        uses: actions/download-artifact@v4
+        with:
+          name: up-musl-x86_64
+          path: /tmp/up-musl-boot
+
+      - name: Install Zig 0.13.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
+          curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz" \
+            | tar -xJ -C "$HOME/.local/opt"
+          ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/zig" version
+
+      - name: Bootstrap, self-host fixed-point, test, and leak-check (${{ matrix.label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          export UP_RUNTIME_DIR="$PWD/runtime"
+          STAGE_DIR="$(mktemp -d /tmp/up-distro-stage.XXXXXX)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            chmod +x /tmp/up-musl-boot/up-musl
+            BOOT_UP="/tmp/up-musl-boot/up-musl"
+            "$BOOT_UP" version
+          else
+            # Verify install.sh portability on each glibc distro's /bin/sh
+            sh ./install.sh
+            BOOT_UP="$HOME/.local/bin/up"
+            "$BOOT_UP" version
+          fi
+
+          # Native distro self-hosting fixed-point verification
+          "$BOOT_UP" build -O2 --no-cache -o "$STAGE_DIR/up1" src/main.up
+          "$STAGE_DIR/up1" emit-llvm -o "$STAGE_DIR/stage2.ll" src/main.up
+          "$STAGE_DIR/up1" build -O2 --no-cache -o "$STAGE_DIR/up2" src/main.up
+          "$STAGE_DIR/up2" emit-llvm -o "$STAGE_DIR/stage3.ll" src/main.up
+          cmp -s "$STAGE_DIR/stage2.ll" "$STAGE_DIR/stage3.ll"
+          cp -f "$STAGE_DIR/up2" "$HOME/.local/bin/up"
+          chmod +x "$HOME/.local/bin/up"
+
+          # Run core, adversarial, memory, regex/json, and networking tests natively on distro
+          "$HOME/.local/bin/up" test --no-cache \
+            tests/core_features_test.up \
+            tests/builtins_test.up \
+            tests/adversarial_stability_test.up \
+            tests/memory_unwinding_leak_test.up \
             tests/memory_gate_test.up \
-            tests/memory_retention_test.up \
-            tests/compiler_unit_test.up \
-            tests/mock_test.up
+            tests/stdlib_ffi_test.up \
+            tests/tcp_udp_crypto_test.up \
+            tests/type_casting_test.up \
+            tests/null_safe_ternary_const_test.up
+
+          # Verify 0-byte strict memory leaks using zig cc (zero gcc dependency!)
+          UP_BIN="$HOME/.local/bin/up" UP_LEAK_STRICT=1 OPT=0 bash tests/check_leaks.sh \
+            tests/memory_unwinding_leak_test.up \
+            tests/memory_gate_test.up

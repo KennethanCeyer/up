@@ -1,0 +1,271 @@
+# Permanent 0-byte memory leak & unwinding safety regression test suite.
+# Verified both under `up test` (runtime mem_live() == 0) and `tests/check_leaks.sh`
+# (malloc/calloc/realloc/free tracker with UP_LEAK_STRICT=1 at -O0 and -O2).
+
+import json
+import regex
+import file
+import crypto
+import tcp
+
+class LeakNode {
+    name: str
+    items: List<str>
+    meta: Map<str, str>
+
+    func init(n: str) {
+        this.name = n
+        this.items = [n + "_a", n + "_b"]
+        this.meta = Map<str, str>()
+        this.meta["k"] = n + "_v"
+    }
+}
+
+class LeakResource {
+    tag: str
+    data: List<str>
+    closed: bool
+
+    func init(t: str) {
+        this.tag = t
+        this.data = [t + "_1", t + "_2"]
+        this.closed = false
+    }
+
+    func close() {
+        this.closed = true
+        this.data.clear()
+    }
+}
+
+func leakThrowMidAlloc(depth: int) -> str {
+    s = "depth_" + str(depth)
+    xs = [s, s + "_2", s + "_3"]
+    m = Map<str, LeakNode>()
+    m["n"] = LeakNode(s)
+    if depth <= 0 {
+        throw "mid_alloc_boom_" + s
+    }
+    return leakThrowMidAlloc(depth - 1) + xs[0]
+}
+
+func leakEarlyReturnHeap(k: int) -> str {
+    a = "heap_" + str(k)
+    xs = [a, a + "_x"]
+    m = Map<str, str>()
+    m["k"] = a
+    n = LeakNode(a)
+    if k % 2 == 0 {
+        return n.name + "_" + xs[1]
+    }
+    return m["k"]
+}
+
+func leakMakeEscapingClosure(seed: str) -> func(int) -> str {
+    captured = [seed + "_a", seed + "_b"]
+    tag = seed + "_tag"
+    node = LeakNode(seed)
+    return (k: int) => captured[0] + "|" + tag + "|" + node.name + "|" + str(k)
+}
+
+func leakMakeThrowingClosure(seed: str) -> func(int) -> str {
+    captured = [seed + "_x", seed + "_y"]
+    tag = seed + "_err"
+    return (k: int) => {
+        tmp = captured[1] + "_" + tag + "_" + str(k)
+        if k > 0 { throw "closure_boom_" + tmp }
+        return tmp
+    }
+}
+
+side func leakSideGen(n: int) -> int {
+    buf = List<str>()
+    for i in range(n) {
+        s = "yield_" + str(i)
+        buf.push(s)
+        down len(s)
+    }
+    return len(buf)
+}
+
+func leakWorkerThrow(id: int) -> str {
+    s = "worker_" + str(id)
+    xs = [s, s + "_payload"]
+    if id % 2 == 0 {
+        throw "flow_err_" + xs[1]
+    }
+    return xs[0]
+}
+
+func leakNestedFinallyReturn(k: int) -> str {
+    res = "init_" + str(k)
+    try {
+        local1 = "try_" + str(k)
+        xs = [local1, local1 + "_2"]
+        if k % 2 == 0 {
+            throw "inner_" + xs[0]
+        }
+        return xs[1]
+    } catch e {
+        res = "caught_" + e.message()
+        if k == 4 {
+            throw "rethrow_" + res
+        }
+        return res
+    } finally {
+        finTmp = "fin_" + res
+        _ = len(finTmp)
+    }
+}
+
+test "memory: escaping closures capturing heap objects and strings have zero UAF and zero leak" {
+    fns = List<func(int) -> str>()
+    for i in range(40) {
+        f = leakMakeEscapingClosure("cl_" + str(i))
+        got = f(i)
+        assertTrue(got.startsWith("cl_" + str(i) + "_a|cl_" + str(i) + "_tag|cl_" + str(i) + "|"))
+        fns.push(f)
+    }
+    for i in range(len(fns)) {
+        f2 = fns[i]
+        assertTrue(f2(99).endsWith("|99"))
+    }
+    for i in range(30) {
+        ft = leakMakeThrowingClosure("tcl_" + str(i))
+        assertTrue(ft(0).startsWith("tcl_"))
+        caught = false
+        try {
+            _ = ft(1)
+        } catch e {
+            caught = e.message().startsWith("closure_boom_")
+        }
+        assertTrue(caught)
+    }
+}
+
+test "memory: deep exception unwinding mid-allocation and break/continue/early-return" {
+    for i in range(80) {
+        caught = false
+        try {
+            _ = leakThrowMidAlloc(5)
+        } catch e {
+            caught = e.message().startsWith("mid_alloc_boom_")
+        }
+        assertTrue(caught)
+    }
+    for i in range(80) {
+        s = "iter_" + str(i)
+        xs = [s, s + "_2"]
+        m = Map<str, str>()
+        m[s] = xs[1]
+        if i % 3 == 0 { continue }
+        r = leakEarlyReturnHeap(i)
+        assertTrue(len(r) > 0)
+        if i == 65 { break }
+    }
+    for i in range(25) {
+        try {
+            with LeakResource("r_" + str(i)) as r {
+                _ = r.tag + "_used"
+                if i % 2 == 0 { throw "with_boom" }
+            }
+        } catch e {
+            assertEq(e.message(), "with_boom")
+        }
+        try {
+            _ = leakNestedFinallyReturn(i)
+        } catch e {
+            assertTrue(e.message().startsWith("rethrow_"))
+        }
+    }
+}
+
+test "memory: abandoned side coroutines and throwing upflow workers stay zero-leak" {
+    for i in range(25) {
+        g = side leakSideGen(10)
+        assertEq(g.next(), 7)
+        assertEq(g.next(), 7)
+        # Abandon coroutine mid-yield while holding List<str> locals
+    }
+    for i in range(20) {
+        try {
+            fl = up leakWorkerThrow(i)
+            v = down fl
+            assertTrue(v.startsWith("worker_"))
+        } catch e {
+            assertTrue(e.message().startsWith("flow_err_"))
+        }
+    }
+}
+
+test "memory: json, regex, file, socket error paths and container churn stay zero-leak" {
+    badJsons = [
+        "[1, \"hello\", {\"a\": [1, 2, INVALID",
+        "{\"k1\": \"v1\", \"k2\": [1, 2], \"k3\":",
+        "{\"a\": 1, \"a\": \"dup\", \"b\": bad}",
+        "\"unterminated string",
+        "{\"x\": \"\\u12\", \"y\": 123}",
+        "123 trailing",
+        "{\"ok\": true} extra",
+        "", "   ", "f", "t", "n"
+    ]
+    for i in range(25) {
+        for j in range(len(badJsons)) {
+            d = json.parse(badJsons[j])
+            assertFalse(d.isValid())
+        }
+    }
+    # Deeply nested JSON (exceeds depth limit 512) must reject cleanly without stack overflow or leak
+    deepArr = ""
+    for i in range(600) { deepArr = deepArr + "[" }
+    for i in range(600) { deepArr = deepArr + "]" }
+    assertFalse(json.parse(deepArr).isValid())
+
+    j = json.object()
+    for i in range(100) {
+        k = "k" + str(i % 10)
+        j.set(k, "val_" + str(i))
+        arr = json.array()
+        arr.push("a_" + str(i))
+        arr.push(i)
+        j.set("arr", arr)
+        _ = j.stringify()
+    }
+
+    for i in range(20) {
+        r1 = regex.compile("[unclosed")
+        assertFalse(r1.isValid())
+        r2 = regex.compile("([a-z]+)")
+        assertTrue(r2.isValid())
+        assertEq(r2.find("123 hello 456"), "hello")
+        assertEq(r2.replaceAll("a1 b2", "X"), "X1 X2")
+        r3 = regex.compile("a*")
+        assertEq(r3.count("bbb"), 3)
+        assertEq(r3.replaceAll("bbb", "X"), "XbXbXb")
+    }
+
+    for i in range(15) {
+        assertEq(file.tryReadAll("/tmp/definitely_missing_up_leak_" + str(i)), "")
+        assertEq(len(file.listDir("/tmp/definitely_missing_up_dir_" + str(i))), 0)
+    }
+    try {
+        _ = tcp.connect("127.0.0.1", 1, 25)
+    } catch e {
+        assertTrue(len(e.message()) > 0)
+    }
+
+    big = List<str>()
+    bm = Map<str, List<str>>()
+    st = Set<str>()
+    for i in range(200) {
+        k = "k_" + str(i % 20)
+        v = "val_" + str(i)
+        big.push(v)
+        bm[k] = [v, v + "_2"]
+        h = crypto.sha256(v)
+        st.add(h)
+        if len(big) > 30 { _ = big.pop() }
+        if i % 3 == 0 { st.remove(h) }
+        if i % 50 == 0 { big.clear(); bm.clear(); st.clear() }
+    }
+}

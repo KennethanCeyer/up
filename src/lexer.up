@@ -37,6 +37,33 @@ func lexHexVal(c: int) -> int {
     return 0
 }
 
+func lexIntOverflowsU64Max(digits: str) -> bool {
+    # Fast path: any literal shorter than 19 digits cannot overflow i64
+    n = len(digits)
+    if n < 19 { return false }
+    # Strip leading zeros; allow up to 9223372036854775808 (i64 min magnitude)
+    st = 0
+    while st < n && digits.byteAt(st) == 48 { st += 1 }
+    rem = n - st
+    if rem < 19 { return false }
+    if rem > 19 { return true }
+    lim = "9223372036854775808"
+    for k in range(19) {
+        a = digits.byteAt(st + k)
+        b = lim.byteAt(k)
+        if a < b { return false }
+        if a > b { return true }
+    }
+    return false
+}
+
+func lexHexByteStr(b: int) -> str {
+    hex = "0123456789abcdef"
+    hi = (b >> 4) & 15
+    lo = b & 15
+    return "\\x" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1)
+}
+
 func lexParseBased(raw: str, base: int) -> str {
     acc = 0
     n = len(raw)
@@ -167,9 +194,25 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
             i += 1
             depth = 1
             est = i
+            inStrQ = false
             while i < n && depth > 0 {
-                if raw[i] == "{" { depth += 1 }
-                else if raw[i] == "}" {
+                cbI = raw.byteAt(i)
+                if inStrQ {
+                    if cbI == 92 && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if cbI == 34 { inStrQ = false }
+                    i += 1
+                    continue
+                }
+                if cbI == 34 {
+                    inStrQ = true
+                    i += 1
+                    continue
+                }
+                if cbI == 123 { depth += 1 }
+                else if cbI == 125 {
                     depth -= 1
                     if depth == 0 { break }
                 }
@@ -192,6 +235,10 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
             }
             epos = lexAdvancePos(contentLine, contentCol, contentByte, raw, est + leadWs)
             inner = rawInner.trim()
+            if inner == "" {
+                diags.push(Diag("E_EMPTY_INTERP", "empty interpolation '{}' in template string", "provide an expression inside '{...}' or escape literal braces with '{{}}'", filename, bpos[0], bpos[1], bpos[2], cpos[2] + 1))
+                continue
+            }
 
             # 1. Extract trailing template filters `{expr | trim | upper}` (single '|' not '||')
             filterNames = List<str>()
@@ -381,6 +428,10 @@ func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, base
     i = 0
     line = baseLine
     col = baseCol
+    # Skip leading UTF-8 BOM (EF BB BF) cleanly
+    if baseByte == 0 && n >= 3 && sp.byteAt(0) == 239 && sp.byteAt(1) == 187 && sp.byteAt(2) == 191 {
+        i = 3
+    }
     while i < n {
         b = sp.byteAt(i)
         if b == 32 || b == 9 {
@@ -641,15 +692,15 @@ func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, base
                     else if eb == 116 { sb.appendByte(byte(9)) }
                     else if eb == 114 { sb.appendByte(byte(13)) }
                     else if eb == 101 { sb.appendByte(byte(27)) }
-                    else if eb == 120 && i + 2 < n {
-                        h1 = lexHexVal(sp.byteAt(i + 1))
-                        h2 = lexHexVal(sp.byteAt(i + 2))
-                        if h1 >= 0 && h2 >= 0 {
+                    else if eb == 120 {
+                        if i + 2 < n && lexIsHex(sp.byteAt(i + 1)) && lexIsHex(sp.byteAt(i + 2)) {
+                            h1 = lexHexVal(sp.byteAt(i + 1))
+                            h2 = lexHexVal(sp.byteAt(i + 2))
                             sb.appendByte(byte(h1 * 16 + h2))
                             i += 2
                             col += 2
                         } else {
-                            sb.appendByte(byte(eb))
+                            diags.push(Diag("E_INVALID_ESCAPE", "invalid hexadecimal escape sequence '\\x'", "provide two hex digits after '\\x', such as '\\x1b'", filename, line, col, baseByte + i - 1, baseByte + i + 1))
                         }
                     }
                     else if eb == 34 { sb.appendByte(byte(34)) }
@@ -790,11 +841,17 @@ func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, base
                     i += 1
                     col += 1
                 }
+                expDigits = 0
                 while i < n {
                     db = sp.byteAt(i)
-                    if lexIsDigit(db) { i += 1; col += 1 }
+                    if lexIsDigit(db) { expDigits += 1; i += 1; col += 1 }
                     else if db == 95 { hasU = true; i += 1; col += 1 }
                     else { break }
+                }
+                if expDigits == 0 {
+                    diags.push(Diag("E_INVALID_NUMBER", "invalid float exponent with no digits", "add at least one exponent digit, such as 1e5 or 1e-3", filename, stLine, stCol, stByte, baseByte + i))
+                    toks.push(Tok(TokKind.Float, "0.0", stLine, stCol, stByte, baseByte + i, filename))
+                    continue
                 }
             }
             numS = sp.readN(st, i - st).toStr()
@@ -802,7 +859,12 @@ func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, base
             if isFlt {
                 toks.push(Tok(TokKind.Float, numS, stLine, stCol, stByte, baseByte + i, filename))
             } else {
-                toks.push(Tok(TokKind.Int, numS, stLine, stCol, stByte, baseByte + i, filename))
+                if lexIntOverflowsU64Max(numS) {
+                    diags.push(Diag("E_INVALID_NUMBER", "integer literal '" + numS + "' overflows 64-bit signed int range", "use a value within 64-bit signed int range or a float literal", filename, stLine, stCol, stByte, baseByte + i))
+                    toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                } else {
+                    toks.push(Tok(TokKind.Int, numS, stLine, stCol, stByte, baseByte + i, filename))
+                }
             }
             continue
         }
@@ -878,7 +940,12 @@ func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, base
                 else if b >= 224 { badLen = 3 }
                 else if b >= 192 { badLen = 2 }
                 if i + badLen > n { badLen = n - i }
-                badStr = sp.readN(i, badLen).toStr()
+                badStr = ""
+                if b < 32 || b == 127 {
+                    badStr = lexHexByteStr(b)
+                } else {
+                    badStr = sp.readN(i, badLen).toStr()
+                }
                 diags.push(Diag("E_INVALID_CHAR", "unexpected character '" + badStr + "'", "remove or escape the invalid character", filename, stLine, stCol, stByte, stByte + badLen))
                 i += badLen
                 col += 1

@@ -1,0 +1,219 @@
+# Adversarial stability, boundary, and cross-platform regression tests for `up`.
+# Covers lexer, parser, typechecker, codegen, runtime, WASM, musl/Darwin ABI,
+# and CLI bad-path invariants.
+
+import os
+import file
+import json
+import regex
+import process
+import lexFileWithDiags from lexer
+import Parser from parser
+import TypeChecker from types
+import loaderCanonPath, loaderDirOf from loader
+import compSanitizeUser, compCacheDir, compShellQuote, compHostIsX86_64, compIsMuslTarget, compPatchRegMatch64, compPatchTargetPlatform, compEmitIrForTarget from compiler
+import wasmLowerIr from wasm_lower
+import trResolveSelfBin from test_runner
+
+func checkSrcHasCode(src: str, wantCode: str) -> bool {
+    lr = lexFileWithDiags(src, "adv.up", 1, 1, 0)
+    for i in range(len(lr.diags)) {
+        if lr.diags[i].code == wantCode { return true }
+    }
+    p = Parser(lr.toks)
+    p.parseProgram()
+    for i in range(len(p.diags)) {
+        if p.diags[i].code == wantCode { return true }
+    }
+    if len(lr.diags) > 0 || len(p.diags) > 0 || len(p.errs) > 0 { return false }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) {
+        if tc.diags[i].code == wantCode { return true }
+    }
+    return false
+}
+
+test "adversarial lexer: UTF-8 BOM, NUL escaping, hex escapes, float exponents, i64 overflow, templates" {
+    # UTF-8 BOM (EF BB BF) must be skipped cleanly
+    bomSrc = "\xef\xbb\xbffunc main() { x = 42 }\n"
+    lrBom = lexFileWithDiags(bomSrc, "bom.up", 1, 1, 0)
+    assertEq(len(lrBom.diags), 0)
+    pBom = Parser(lrBom.toks)
+    pBom.parseProgram()
+    assertEq(len(pBom.errs), 0)
+
+    # Embedded NUL byte produces clean escaped hex diagnostic (never truncates)
+    nulBuf = StrBuf()
+    nulBuf.append("func main() { x = 1")
+    nulBuf.appendByte(byte(0))
+    nulBuf.append(" }")
+    lrNul = lexFileWithDiags(nulBuf.str(), "nul.up", 1, 1, 0)
+    assertTrue(len(lrNul.diags) > 0)
+    assertEq(lrNul.diags[0].code, "E_INVALID_CHAR")
+    assertTrue(lrNul.diags[0].msg.contains("\\x00"))
+
+    # Invalid \x hex escape must report E_INVALID_ESCAPE (never silent NUL)
+    assertTrue(checkSrcHasCode("func main() { s = \"\\xZZ\" }\n", "E_INVALID_ESCAPE"))
+    assertTrue(checkSrcHasCode("func main() { s = \"\\x1\" }\n", "E_INVALID_ESCAPE"))
+
+    # Malformed float exponents must report E_INVALID_NUMBER
+    assertTrue(checkSrcHasCode("func main() { x = 1e }\n", "E_INVALID_NUMBER"))
+    assertTrue(checkSrcHasCode("func main() { x = 1e+ }\n", "E_INVALID_NUMBER"))
+    assertTrue(checkSrcHasCode("func main() { x = 1e- }\n", "E_INVALID_NUMBER"))
+
+    # Decimal integer overflow beyond i64 range must report E_INVALID_NUMBER
+    assertTrue(checkSrcHasCode("func main() { x = 99999999999999999999999999999 }\n", "E_INVALID_NUMBER"))
+    assertTrue(checkSrcHasCode("func main() { x = 9223372036854775809 }\n", "E_INVALID_NUMBER"))
+    # i64 max boundary must still lex cleanly
+    lrMax = lexFileWithDiags("func main() { x = 9223372036854775807 }\n", "max.up", 1, 1, 0)
+    assertEq(len(lrMax.diags), 0)
+
+    # Empty template interpolation `{}` must report E_EMPTY_INTERP
+    assertTrue(checkSrcHasCode("func main() { s = `{}` }\n", "E_EMPTY_INTERP"))
+    assertTrue(checkSrcHasCode("func main() { s = `{   }` }\n", "E_EMPTY_INTERP"))
+
+    # String literal containing `}` inside template interpolation must lex cleanly
+    lrBrace = lexFileWithDiags("func main() { s = `{\"}\"}` }\n", "brace.up", 1, 1, 0)
+    assertEq(len(lrBrace.diags), 0)
+    sBrace = `{"}"}`
+    assertEq(sBrace, "}")
+}
+
+test "adversarial parser: malformed enum/class/match recovery and nesting depth limit" {
+    # Previously hung forever on malformed enum/class/match tokens
+    assertTrue(checkSrcHasCode("enum E { + }\n", "E_PARSE"))
+    assertTrue(checkSrcHasCode("enum E { 123 }\n", "E_PARSE"))
+    assertTrue(checkSrcHasCode("class C { + }\n", "E_PARSE"))
+    assertTrue(checkSrcHasCode("func main() { match 1 { ) } }\n", "E_PARSE"))
+
+    # Deeply nested expressions, blocks, and generic types must hit E_NESTING_LIMIT (never stack overflow)
+    sbP = StrBuf()
+    sbP.append("func main() { x = ")
+    for i in range(320) { sbP.append("(") }
+    sbP.append("1")
+    for i in range(320) { sbP.append(")") }
+    sbP.append(" }\n")
+    assertTrue(checkSrcHasCode(sbP.str(), "E_NESTING_LIMIT"))
+
+    sbB = StrBuf()
+    sbB.append("func main() ")
+    for i in range(320) { sbB.append("{") }
+    sbB.append("x = 1")
+    for i in range(320) { sbB.append("}") }
+    sbB.append("\n")
+    assertTrue(checkSrcHasCode(sbB.str(), "E_NESTING_LIMIT"))
+
+    sbG = StrBuf()
+    sbG.append("func f(x: ")
+    for i in range(320) { sbG.append("List<") }
+    sbG.append("int")
+    for i in range(320) { sbG.append(">") }
+    sbG.append(") {}\n")
+    assertTrue(checkSrcHasCode(sbG.str(), "E_NESTING_LIMIT"))
+}
+
+test "adversarial typechecker: cyclic aliases, unknown base class, duplicate fields, undefined primitive methods" {
+    assertTrue(checkSrcHasCode("type A = A\nfunc main() {}\n", "E_TYPE_CYCLE"))
+    assertTrue(checkSrcHasCode("type A = B\ntype B = A\nfunc main() {}\n", "E_TYPE_CYCLE"))
+    assertTrue(checkSrcHasCode("type A = B\ntype B = C\ntype C = A\nfunc main() {}\n", "E_TYPE_CYCLE"))
+    assertTrue(checkSrcHasCode("class Dog extends Ghost {}\nfunc main() {}\n", "E_UNDEFINED_TYPE"))
+    assertTrue(checkSrcHasCode("class Dup { a: int\n a: str }\nfunc main() {}\n", "E_DUPLICATE_FIELD"))
+    assertTrue(checkSrcHasCode("func main() { x = 1; x.nonexistent() }\n", "E_UNDEFINED_METHOD"))
+    assertTrue(checkSrcHasCode("func main() { s = \"hi\"; s.nonexistent() }\n", "E_UNDEFINED_METHOD"))
+}
+
+test "adversarial runtime: IEEE 754 NaN, INT64_MIN floor-div, out-on-throw, JSON & Regex boundaries" {
+    # IEEE 754 NaN comparisons
+    z = 0.0
+    nan = z / z
+    assertFalse(nan == nan)
+    assertTrue(nan != nan)
+    assertNe(nan, nan)
+    assertFalse(nan < 0.0)
+    assertFalse(nan > 0.0)
+    assertFalse(nan <= 0.0)
+    assertFalse(nan >= 0.0)
+
+    # Signed 64-bit INT64_MIN boundaries without SIGFPE
+    iMin = -9223372036854775807 - 1
+    m1 = -1
+    assertEq(iMin / m1, iMin)
+    assertEq(iMin % m1, 0)
+    assertEq(iMin // m1, iMin)
+    x = iMin
+    x /= m1
+    assertEq(x, iMin)
+    y = iMin
+    y %= m1
+    assertEq(y, 0)
+
+    # `out` LIFO cleanup executes on normal exit & continue; `catch`/`finally` unwind on `throw`
+    log = List<str>()
+    for i in range(3) {
+        try {
+            out { log.push("out_" + str(i)) }
+            if i == 1 { continue }
+            if i == 2 { throw "boom" }
+            log.push("body_" + str(i))
+        } catch e {
+            log.push("catch_" + e.message())
+        } finally {
+            log.push("fin_" + str(i))
+        }
+    }
+    assertEq(log.join(","), "body_0,out_0,fin_0,out_1,fin_1,catch_boom,fin_2")
+
+    # JSON strictness: trailing garbage, short literals, unicode \uXXXX decoding & validation
+    assertFalse(json.parse("123 garbage").isValid())
+    assertFalse(json.parse("true false").isValid())
+    assertFalse(json.parse("\"\\u12\"").isValid())
+    assertFalse(json.parse("\"\\uZZZZ\"").isValid())
+    assertFalse(json.parse("\"\\q\"").isValid())
+    assertFalse(json.parse("t").isValid())
+    assertFalse(json.parse("f").isValid())
+    assertFalse(json.parse("n").isValid())
+    assertEq(json.parse("\"\\u0041\\u00e9\\u2603\"").asStr(), "A\xc3\xa9\xe2\x98\x83")
+
+    # Regex match, findIndex, count, replaceAll, and zero-length safety
+    rx = regex.compile("[0-9]+")
+    assertTrue(rx.isValid())
+    assertEq(rx.find("abc 12345 xyz"), "12345")
+    assertEq(rx.findIndex("abc 12345 xyz"), 4)
+    assertEq(rx.count("a1 b22 c333"), 3)
+    assertEq(rx.replaceAll("a1 b22 c333", "#"), "a# b# c#")
+}
+
+test "adversarial platform: UID-scoped cache, shell quoting, Windows loader paths, musl/Darwin regmatch, WASM @.str" {
+    assertEq(compSanitizeUser("alice_1-2!@#"), "alice_1-2")
+    assertTrue(len(compCacheDir()) > 0)
+    q = compShellQuote("a'b c")
+    assertTrue(len(q) > 5)
+    _ = compHostIsX86_64()
+    assertTrue(compIsMuslTarget("x86_64-linux-musl"))
+    assertFalse(compIsMuslTarget("x86_64-linux-gnu"))
+    _ = compIsMuslTarget("")
+    _ = trResolveSelfBin()
+
+    # Windows backslash path normalization in loader
+    assertEq(loaderCanonPath("C:\\foo\\bar\\..\\baz.up"), "C:/foo/baz.up")
+    assertEq(loaderDirOf("C:\\foo\\bar\\baz.up"), "C:\\foo\\bar")
+
+    # 64-bit regmatch patching for musl and macOS targets
+    fakeRt = "define internal i64 @up_regmatch_so(ptr %pm) alwaysinline nounwind {\nentry:\n  %v32 = load i32, ptr %pm\n  %v64 = sext i32 %v32 to i64\n  ret i64 %v64\n}\ndefine internal i64 @up_regmatch_eo(ptr %pm) alwaysinline nounwind {\nentry:\n  %ep = getelementptr i8, ptr %pm, i64 4\n  %v32 = load i32, ptr %ep\n  %v64 = sext i32 %v32 to i64\n  ret i64 %v64\n}\n"
+    patchedMusl = compPatchTargetPlatform(fakeRt, "x86_64-linux-musl")
+    assertTrue(patchedMusl.contains("%v64 = load i64, ptr %pm"))
+    assertTrue(patchedMusl.contains("getelementptr i8, ptr %pm, i64 8"))
+    patchedMac = compPatchTargetPlatform(fakeRt, "aarch64-macos")
+    assertTrue(patchedMac.contains("%v64 = load i64, ptr %pm"))
+    assertTrue(patchedMac.contains("getelementptr i8, ptr %pm, i64 8"))
+    assertEq(compPatchRegMatch64("define void @noop() {\n  ret void\n}\n"), "define void @noop() {\n  ret void\n}\n")
+
+    # WASM lowering must NEVER corrupt @.us.* string constants containing runtime-like substrings or CRLF
+    wasmSrc = "func main() { s = \"call ptr @malloc( @up_try_push( thread_local \"; print(len(s)) }\n"
+    wasmIr = compEmitIrForTarget("wasm_str_guard.up", wasmSrc, "wasm32-wasi", "", 0)
+    assertTrue(wasmIr.contains("call ptr @malloc( @up_try_push( thread_local "))
+    crlfIr = "define internal void @u_x() {\r\n  ret void\r\n}\r\n"
+    lowCrlf = wasmLowerIr(crlfIr, "wasm32-wasi", List<str>())
+    assertTrue(lowCrlf.contains("define internal void @u_x()"))
+}
