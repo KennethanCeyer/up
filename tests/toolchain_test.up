@@ -1,0 +1,451 @@
+import os
+import file
+import path
+import time
+import process
+import UpResolvedVersion, UpReleaseInfo, tcShellQuote, tcIsDigits, tcNormalizeVersion, tcIsValidSemver, tcParseSemverParts, tcCompareSemver, tcNormalizeOs, tcNormalizeArch, tcDetectOs, tcDetectArch, tcBinName, tcAssetName, tcHomeDir, tcRootDir, tcInstallDir, tcVersionsDir, tcVersionDir, tcVersionBinPath, tcVersionRuntimeDir, tcVersionLibDir, tcDefaultFile, tcRepoSlug, tcReleasesApiUrl, tcIsTruthy, tcReadTomlToolchainPin, tcWriteTomlToolchainPin, tcReadGlobalDefault, tcListInstalled, tcResolveVersion, tcIsCliTag, tcParseReleasesJson, tcParseSha256Sums, tcExtractHex64, tcComputeFileSha256, tcFetchText, tcCopyFile, tcCopyDir, tcDownloadFile, tcRemoveTree, tcExtractArchive, tcLocatePackageRoot, tcAtomicPlaceBin, tcActivateVersion, tcRenderShimScript, tcDetectShellName, tcRenderEnvExports, tcMaybeAutoDispatch, tcCmdPin, tcCmdEnv, tcCmdUpgrade from toolchain
+
+func upTcTmpDir(tag: str) -> str {
+    d = path.join(file.tempDir().replace("\\", "/"), "up-tc-test-" + tag + "-" + str(os.pid()) + "-" + str(time.nowMs()))
+    _ = file.mkdirAll(d)
+    return d.replace("\\", "/")
+}
+
+func upTcClearEnv() -> nil {
+    _ = os.setEnv("UP_HOME", "")
+    _ = os.setEnv("UP_SHARE_DIR", "")
+    _ = os.setEnv("UP_INSTALL_DIR", "")
+    _ = os.setEnv("UP_VERSION", "")
+    _ = os.setEnv("UP_REPO", "")
+    _ = os.setEnv("UP_RELEASES_API_URL", "")
+    _ = os.setEnv("UP_RELEASE_BASE_URL", "")
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", "")
+    _ = os.setEnv("UP_TEST_OS", "")
+    _ = os.setEnv("UP_TEST_ARCH", "")
+    _ = os.setEnv("UP_NO_AUTO_DISPATCH", "")
+    _ = os.setEnv("UP_DISPATCHED_VERSION", "")
+    _ = os.setEnv("UP_PIN_DIR", "")
+}
+
+test "up toolchain: semver, release parsing, toml pinning, and precedence chain" {
+    upTcClearEnv()
+    assert(tcIsDigits("42"))
+    assert(!tcIsDigits(""))
+    assert(!tcIsDigits("4a"))
+    assertEq(tcNormalizeVersion("v0.2.0 # pinned"), "0.2.0")
+    assert(tcIsValidSemver("0.2.0"))
+    assert(tcIsValidSemver("v1.0.0-rc1"))
+    assert(!tcIsValidSemver(""))
+    assert(!tcIsValidSemver("1.2"))
+    assert(!tcIsValidSemver("1.2.3-"))
+    assert(tcIsCliTag("v0.2.0"))
+    assert(!tcIsCliTag("0.2.0"))
+    assertEq(tcParseSemverParts("nope")[0], 0)
+    assertEq(tcCompareSemver("0.1.0", "0.2.0"), -1)
+    assertEq(tcCompareSemver("0.2.0", "0.1.0"), 1)
+    assertEq(tcCompareSemver("0.2.0", "v0.2.0"), 0)
+    assertEq(tcCompareSemver("0.2.0-rc1", "0.2.0"), -1)
+    assertEq(tcCompareSemver("0.2.0", "0.2.0-rc1"), 1)
+
+    assertEq(tcNormalizeOs("macos"), "darwin")
+    assertEq(tcNormalizeOs("windows"), "windows")
+    assertEq(tcNormalizeOs("linux"), "linux")
+    assertEq(tcNormalizeArch("darwin", "arm64"), "arm64")
+    assertEq(tcNormalizeArch("linux", "aarch64"), "aarch64")
+    assertEq(tcNormalizeArch("linux", "amd64"), "x86_64")
+    assertEq(tcBinName("windows"), "up.exe")
+    assertEq(tcBinName("linux"), "up")
+    assertEq(tcAssetName("v0.2.0", "windows", "x86_64"), "up-v0.2.0-windows-x86_64.zip")
+    assertEq(tcAssetName("v0.2.0", "linux", "x86_64"), "up-v0.2.0-linux-x86_64.tar.gz")
+    assert(tcIsTruthy("1"))
+    assert(!tcIsTruthy("0"))
+    assert(tcHomeDir() != "")
+    assert(tcRootDir().contains("up"))
+    assert(tcInstallDir().contains("bin"))
+    assert(tcReleasesApiUrl().contains("api.github.com"))
+
+    sample = """[
+        {"tag_name":"v0.9.0","draft":true,"prerelease":false,"assets":[]},
+        {"tag_name":"v0.4.0-rc1","draft":false,"prerelease":true,"assets":[]},
+        {"tag_name":"v0.1.0","draft":false,"prerelease":false,"assets":[{"name":"up-v0.1.0-linux-x86_64.tar.gz","browser_download_url":"https://example.com/v010.tar.gz"}]},
+        {"tag_name":"v0.3.0","draft":false,"prerelease":false,"html_url":"https://example.com/v0.3.0","assets":[{"name":"up-v0.3.0-linux-x86_64.tar.gz","browser_download_url":"https://example.com/v030.tar.gz"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.com/SHA256SUMS.txt"}]}
+    ]"""
+    r = tcParseReleasesJson(sample, "latest", "linux", "x86_64", false)
+    assert(r.ok)
+    assertEq(r.version, "0.3.0")
+    assertEq(tcParseReleasesJson(sample, "latest", "linux", "x86_64", true).version, "0.4.0-rc1")
+    assertEq(tcParseReleasesJson(sample, "0.1.0", "linux", "x86_64", false).version, "0.1.0")
+    assert(!tcParseReleasesJson(sample, "9.9.9", "linux", "x86_64", false).ok)
+    assert(tcParseReleasesJson("""{"tag_name":"v0.4.0","draft":false,"prerelease":false,"assets":[{"name":"up-v0.4.0-windows-x86_64.zip","browser_download_url":"https://example.com/w.zip"}]}""", "latest", "windows", "x86_64", false).assetName == "up-v0.4.0-windows-x86_64.zip")
+    assert(!tcParseReleasesJson("""{"tag_name":"v0.4.0","draft":true,"prerelease":false}""", "latest", "linux", "x86_64", false).ok)
+    assert(!tcParseReleasesJson("""{"tag_name":"v0.4.0-rc1","draft":false,"prerelease":true}""", "latest", "linux", "x86_64", false).ok)
+    assert(!tcParseReleasesJson("""{"tag_name":"v0.4.0","draft":false,"prerelease":false}""", "0.1.0", "linux", "x86_64", false).ok)
+    assert(!tcParseReleasesJson("""{"tag_name":"bad","draft":false,"prerelease":false}""", "latest", "linux", "x86_64", false).ok)
+    assert(!tcParseReleasesJson("", "latest", "linux", "x86_64", false).ok)
+    assert(!tcParseReleasesJson("123", "latest", "linux", "x86_64", false).ok)
+    assert(!tcParseReleasesJson("[]", "latest", "linux", "x86_64", false).ok)
+
+    # Pinning precedence: UP_VERSION > .up-version > upkg.toml [toolchain] > default > binary
+    tmp = upTcTmpDir("prec")
+    homeDir = path.join(tmp, "home")
+    projDir = path.join(tmp, "proj")
+    subDir = path.join(projDir, "nested/src")
+    _ = file.mkdirAll(homeDir)
+    _ = file.mkdirAll(subDir)
+    _ = os.setEnv("UP_HOME", homeDir)
+
+    assertEq(tcResolveVersion(subDir).source, "binary")
+    _ = file.writeAll(tcDefaultFile(), "0.2.0\n")
+    assertEq(tcResolveVersion(subDir).source, "default")
+
+    tomlPath = path.join(projDir, "upkg.toml")
+    _ = file.writeAll(tomlPath, "[package]\nname = \"demo\"\n")
+    assert(tcWriteTomlToolchainPin(tomlPath, "up", "0.3.0"))
+    assertEq(tcReadTomlToolchainPin(tomlPath, "up"), "0.3.0")
+    assert(tcWriteTomlToolchainPin(tomlPath, "up", "0.3.1"))
+    assertEq(tcReadTomlToolchainPin(tomlPath, "up"), "0.3.1")
+    rToml = tcResolveVersion(subDir)
+    assertEq(rToml.version, "0.3.1")
+    assertEq(rToml.source, "toml:upkg.toml")
+
+    _ = file.writeAll(path.join(projDir, ".up-version"), "v0.4.0 # pinned\n")
+    rFile = tcResolveVersion(subDir)
+    assertEq(rFile.version, "0.4.0")
+    assertEq(rFile.source, "file:.up-version")
+
+    _ = os.setEnv("UP_VERSION", "0.5.0")
+    rEnv = tcResolveVersion(subDir)
+    assertEq(rEnv.version, "0.5.0")
+    assertEq(rEnv.source, "env:UP_VERSION")
+    _ = os.setEnv("UP_VERSION", "")
+
+    assert(tcRenderEnvExports("bash", "0.2.0", "/b", "/r", "/h").contains("export UP_RUNTIME_DIR=\"/r\""))
+    assert(tcRenderEnvExports("fish", "0.2.0", "/b", "/r", "/h").contains("set -gx UP_RUNTIME_DIR"))
+    assert(tcRenderEnvExports("pwsh", "0.2.0", "/b", "/r", "/h").contains("$env:UP_RUNTIME_DIR"))
+    assert(tcRenderEnvExports("dotenv", "0.2.0", "/b", "/r", "/h").contains("UP_RUNTIME_DIR=/r"))
+    assert(tcRenderShimScript().contains("UP_RUNTIME_DIR"))
+    assertEq(tcDetectShellName("zsh"), "zsh")
+    assert(tcDetectShellName("") != "")
+
+    tcRemoveTree(tmp)
+    upTcClearEnv()
+}
+
+test "up toolchain: end-to-end upgrade with runtime/lib, multi-version store, pin, env, and shim" {
+    upTcClearEnv()
+    tmp = upTcTmpDir("e2e")
+    upHome = path.join(tmp, "up-home")
+    installDir = path.join(tmp, "bin")
+    pkg3 = path.join(tmp, "pkg3")
+    pkg1 = path.join(tmp, "pkg1")
+    _ = file.mkdirAll(upHome)
+    _ = file.mkdirAll(installDir)
+    _ = file.mkdirAll(path.join(pkg3, "bin"))
+    _ = file.mkdirAll(path.join(pkg3, "runtime"))
+    _ = file.mkdirAll(path.join(pkg3, "lib"))
+    _ = file.mkdirAll(path.join(pkg1, "bin"))
+    _ = file.mkdirAll(path.join(pkg1, "runtime"))
+
+    osName = tcDetectOs()
+    archName = tcDetectArch(osName)
+    binName = tcBinName(osName)
+    archive3 = "up-v0.3.0-" + osName + "-" + archName + ".tar.gz"
+    archive1 = "up-v0.1.0-" + osName + "-" + archName + ".tar.gz"
+
+    _ = file.writeAll(path.join(path.join(pkg3, "bin"), binName), "#!/bin/sh\necho 'up 0.3.0'\n")
+    _ = file.writeAll(path.join(path.join(pkg3, "runtime"), "core_runtime.ll"), "; runtime 0.3.0\n")
+    _ = file.writeAll(path.join(path.join(pkg3, "lib"), "libup_llvm.so"), "stub")
+    _ = file.writeAll(path.join(path.join(pkg1, "bin"), binName), "#!/bin/sh\necho 'up 0.1.0'\n")
+    _ = file.writeAll(path.join(path.join(pkg1, "runtime"), "core_runtime.ll"), "; runtime 0.1.0\n")
+
+    archive3Path = path.join(tmp, archive3)
+    archive1Path = path.join(tmp, archive1)
+    tar3 = "tar -czf " + tcShellQuote(archive3Path) + " -C " + tcShellQuote(pkg3) + " bin runtime lib"
+    tar1 = "tar -czf " + tcShellQuote(archive1Path) + " -C " + tcShellQuote(pkg1) + " bin runtime"
+    if os.platform() == "windows" {
+        tar3 = "C:\\Windows\\System32\\tar.exe -czf \"" + archive3Path.replace("/", "\\") + "\" -C \"" + pkg3.replace("/", "\\") + "\" bin runtime lib"
+        tar1 = "C:\\Windows\\System32\\tar.exe -czf \"" + archive1Path.replace("/", "\\") + "\" -C \"" + pkg1.replace("/", "\\") + "\" bin runtime"
+    }
+    assertEq(process.exec(tar3), 0)
+    assertEq(process.exec(tar1), 0)
+
+    digest3 = tcComputeFileSha256(archive3Path)
+    assertEq(len(digest3), 64)
+    sumsPath = path.join(tmp, "SHA256SUMS.txt")
+    _ = file.writeAll(sumsPath, digest3 + "  " + archive3 + "\n9999 *sub/other.tar.gz\n")
+    assertEq(tcParseSha256Sums(file.readAll(sumsPath), archive3), digest3)
+    assertEq(tcParseSha256Sums(file.readAll(sumsPath), "other.tar.gz"), "9999")
+    assertEq(tcParseSha256Sums(file.readAll(sumsPath), "nope"), "")
+
+    mockJson = "[{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://example.com/v0.3.0\",\"assets\":[{\"name\":\"" + archive3 + "\",\"browser_download_url\":\"file://" + archive3Path + "\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"file://" + sumsPath + "\"}]},{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"" + archive1 + "\",\"browser_download_url\":\"file://" + archive1Path + "\"}]}]"
+
+    _ = os.setEnv("UP_HOME", upHome)
+    _ = os.setEnv("UP_INSTALL_DIR", installDir)
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", mockJson)
+    _ = os.setEnv("UP_NO_AUTO_DISPATCH", "1")
+
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--help"]), 0)
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--bad-flag"]), 1)
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--version", "not-semver"]), 1)
+    assertEq(tcCmdPin(["up", "pin", "--help"]), 0)
+    assertEq(tcCmdPin(["up", "pin", "--bad"]), 1)
+    assertEq(tcCmdPin(["up", "pin", "invalid"]), 1)
+    assertEq(tcCmdEnv(["up", "env", "--help"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--bad"]), 1)
+    assertEq(tcCmdEnv(["up", "env", "--version", "bad"]), 1)
+
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--check"]), 0)
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--check", "--json"]), 0)
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--dry-run"]), 0)
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--dry-run", "--json"]), 0)
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--list"]), 0)
+
+    # Install v0.3.0 with bin + runtime + lib and verify SHA256
+    assertEq(tcCmdUpgrade(["up", "upgrade"]), 0)
+    assert(file.exists(tcVersionBinPath("0.3.0", osName)))
+    assert(file.exists(path.join(tcVersionRuntimeDir("0.3.0"), "core_runtime.ll")))
+    assert(file.exists(path.join(tcVersionLibDir("0.3.0"), "libup_llvm.so")))
+    assert(file.exists(path.join(upHome, "runtime/core_runtime.ll")))
+    assertEq(tcReadGlobalDefault(), "0.3.0")
+
+    # Install v0.1.0 side-by-side with --no-default
+    assertEq(tcCmdUpgrade(["up", "upgrade", "0.1.0", "--no-default", "--json"]), 0)
+    assert(file.exists(tcVersionBinPath("0.1.0", osName)))
+    assertEq(tcReadGlobalDefault(), "0.3.0")
+
+    # Fast local switch between installed versions
+    assertEq(tcCmdUpgrade(["up", "upgrade", "0.1.0"]), 0)
+    assertEq(tcReadGlobalDefault(), "0.1.0")
+    assertEq(tcCmdUpgrade(["up", "upgrade", "0.3.0", "--json"]), 0)
+    assertEq(tcReadGlobalDefault(), "0.3.0")
+
+    assertEq(len(tcListInstalled()), 2)
+    assertEq(tcCmdEnv(["up", "env"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--list"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--which"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--export", "--shell", "bash"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--version", "0.1.0", "--shell", "fish"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--json"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--shim"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--install-shim"]), 0)
+
+    assertEq(tcCmdPin(["up", "pin"]), 0)
+    assertEq(tcCmdPin(["up", "pin", "--json"]), 0)
+    assertEq(tcCmdPin(["up", "pin", "--global", "0.1.0"]), 0)
+    assertEq(tcCmdPin(["up", "pin", "--global", "0.3.0", "--json"]), 0)
+    assertEq(tcCmdPin(["up", "pin", "--global", "--unset"]), 0)
+    assertEq(tcCmdPin(["up", "pin", "--global", "--unset", "--json"]), 0)
+
+    # Tampered SHA256 rejected
+    _ = file.writeAll(sumsPath, "0000000000000000000000000000000000000000000000000000000000000000  " + archive3 + "\n")
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--force"]), 1)
+
+    # Up-to-date & error paths
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", """[{"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[]}]""")
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--check"]), 0)
+    _ = file.mkdirAll(path.join(tcVersionDir("0.2.0"), "bin"))
+    _ = file.writeAll(tcVersionBinPath("0.2.0", osName), "stub")
+    assertEq(tcCmdUpgrade(["up", "upgrade"]), 0)
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--json"]), 0)
+
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", "[]")
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--check"]), 1)
+
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", "[{\"tag_name\":\"v0.5.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"up-v0.5.0-" + osName + "-" + archName + ".tar.gz\",\"browser_download_url\":\"file://" + path.join(tmp, "missing.tar.gz") + "\"}]}]")
+    assertEq(tcCmdUpgrade(["up", "upgrade"]), 1)
+
+    badTar = path.join(tmp, "bad.tar.gz")
+    _ = file.writeAll(badTar, "corrupt")
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", "[{\"tag_name\":\"v0.5.1\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"up-v0.5.1-" + osName + "-" + archName + ".tar.gz\",\"browser_download_url\":\"" + badTar + "\"}]}]")
+    assertEq(tcCmdUpgrade(["up", "upgrade"]), 1)
+
+    # Auto-dispatch guard check
+    _ = os.setEnv("UP_NO_AUTO_DISPATCH", "")
+    _ = os.setEnv("UP_DISPATCHED_VERSION", "0.3.0")
+    assertEq(tcMaybeAutoDispatch(["up", "version"]), -1)
+    _ = os.setEnv("UP_DISPATCHED_VERSION", "")
+    assertEq(tcMaybeAutoDispatch(["up", "upgrade"]), -1)
+
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", "")
+    assert(tcLocatePackageRoot(pkg3, osName) != "")
+    assertEq(tcLocatePackageRoot(path.join(tmp, "empty-none"), osName), "")
+    assert(tcFetchText("file://" + sumsPath).contains(archive3))
+    assertEq(tcFetchText("file://" + path.join(tmp, "nope")), "")
+    assert(!tcDownloadFile("", ""))
+
+    tcRemoveTree(tmp)
+    upTcClearEnv()
+}
+
+test "up toolchain: additional edge branches for env overrides, nested layouts, and zip/toml errors" {
+    upTcClearEnv()
+    tmp = upTcTmpDir("more")
+
+    _ = os.setEnv("UP_TEST_OS", "macos")
+    _ = os.setEnv("UP_TEST_ARCH", "arm64")
+    assertEq(tcDetectOs(), "darwin")
+    assertEq(tcDetectArch("darwin"), "arm64")
+    _ = os.setEnv("UP_TEST_OS", "")
+    _ = os.setEnv("UP_TEST_ARCH", "")
+
+    _ = os.setEnv("UP_SHARE_DIR", path.join(tmp, "share"))
+    assert(tcRootDir().contains("share"))
+    _ = os.setEnv("UP_SHARE_DIR", "")
+    _ = os.setEnv("UP_REPO", "KennethanCeyer/up")
+    assertEq(tcRepoSlug(), "KennethanCeyer/up")
+    _ = os.setEnv("UP_REPO", "")
+
+    _ = os.setEnv("UP_RELEASE_BASE_URL", "https://mirror.example.com/v0.4.0")
+    relB = tcParseReleasesJson("""[{"tag_name":"v0.4.0","draft":false,"prerelease":false,"assets":[]}]""", "latest", "linux", "x86_64", false)
+    assert(relB.ok)
+    assertEq(relB.assetUrl, "https://mirror.example.com/v0.4.0/up-v0.4.0-linux-x86_64.tar.gz")
+    assertEq(relB.checksumsUrl, "https://mirror.example.com/v0.4.0/SHA256SUMS.txt")
+    _ = os.setEnv("UP_RELEASE_BASE_URL", "")
+
+    # Write new upkg.toml from scratch and update existing with other sections
+    t1 = path.join(tmp, "new.toml")
+    assert(tcWriteTomlToolchainPin(t1, "up", "0.2.0"))
+    assertEq(tcReadTomlToolchainPin(t1, "up"), "0.2.0")
+    assert(!tcWriteTomlToolchainPin(t1, "up", "bad"))
+    t2 = path.join(tmp, "multi.toml")
+    _ = file.writeAll(t2, "[package]\nname = \"x\"\n\n[toolchain]\nupx = \"0.1.0\"\n\n[dependencies]\n")
+    assert(tcWriteTomlToolchainPin(t2, "up", "0.2.5"))
+    assertEq(tcReadTomlToolchainPin(t2, "up"), "0.2.5")
+    assertEq(tcReadTomlToolchainPin(t2, "upx"), "0.1.0")
+    assertEq(tcReadTomlToolchainPin(path.join(tmp, "missing.toml"), "up"), "")
+
+    # Nested extract layout + flat bin layout
+    nested = path.join(tmp, "nested")
+    _ = file.mkdirAll(path.join(path.join(nested, "up-v0.3.0"), "bin"))
+    _ = file.writeAll(path.join(path.join(path.join(nested, "up-v0.3.0"), "bin"), tcBinName(tcDetectOs())), "x")
+    assert(tcLocatePackageRoot(nested, tcDetectOs()).endsWith("up-v0.3.0"))
+
+    flat = path.join(tmp, "flat")
+    _ = file.mkdirAll(flat)
+    _ = file.writeAll(path.join(flat, tcBinName(tcDetectOs())), "x")
+    assertEq(tcLocatePackageRoot(flat, tcDetectOs()), flat)
+
+    # Error paths: copyDir missing, atomicPlaceBin missing, activate missing, bad zip
+    assert(!tcCopyFile("", ""))
+    assert(!tcCopyDir(path.join(tmp, "nope"), path.join(tmp, "dst")))
+    assert(!tcAtomicPlaceBin(path.join(tmp, "nope"), path.join(tmp, "out"), tcDetectOs()))
+    assertEq(tcActivateVersion("9.9.9", tcDetectOs(), false), "")
+    badZip = path.join(tmp, "bad.zip")
+    _ = file.writeAll(badZip, "not-a-zip")
+    assert(!tcExtractArchive(badZip, path.join(tmp, "zout")))
+    assert(tcFetchText(badZip).contains("not-a-zip"))
+    assert(tcDownloadFile(badZip, path.join(tmp, "bad2.zip")))
+
+    # Shell detect branches
+    assertEq(tcDetectShellName("fish"), "fish")
+    assertEq(tcDetectShellName("pwsh"), "pwsh")
+    assertEq(tcDetectShellName("dotenv"), "dotenv")
+
+    tcRemoveTree(tmp)
+    upTcClearEnv()
+}
+
+test "up toolchain: live auto-dispatch, certutil parser, local/toml pin, empty archive, and windows swap" {
+    upTcClearEnv()
+    tmp = upTcTmpDir("cov95")
+    upHome = path.join(tmp, "home")
+    installDir = path.join(tmp, "bin")
+    workDir = path.join(tmp, "proj")
+    _ = file.mkdirAll(upHome)
+    _ = file.mkdirAll(installDir)
+    _ = file.mkdirAll(workDir)
+    _ = os.setEnv("UP_HOME", upHome)
+    _ = os.setEnv("UP_INSTALL_DIR", installDir)
+    _ = os.setEnv("UP_PIN_DIR", workDir)
+
+    # Empty env list output + invalid global default
+    assertEq(tcCmdEnv(["up", "env"]), 0)
+    assertEq(tcCmdEnv(["up", "env", "--list"]), 0)
+    assertEq(tcCmdPin(["up", "pin", "--toml", "0.9.8", "--json"]), 0)
+    _ = file.writeAll(tcDefaultFile(), "not-semver\n")
+    assertEq(tcReadGlobalDefault(), "")
+
+    # Certutil 64-hex output parser (valid + invalid)
+    hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assertEq(tcExtractHex64("SHA256 hash of file:\n" + hex64 + "\nCertUtil: ok\n"), hex64)
+    assertEq(tcExtractHex64("not a hash at all"), "")
+
+    # Windows arch detection with PROCESSOR_ARCHITECTURE + single-quote TOML + EOF append
+    savedPa = os.env("PROCESSOR_ARCHITECTURE")
+    _ = os.setEnv("PROCESSOR_ARCHITECTURE", "AMD64")
+    assertEq(tcDetectArch("windows"), "x86_64")
+    _ = os.setEnv("PROCESSOR_ARCHITECTURE", "")
+    assertEq(tcDetectArch("windows"), "x86_64")
+    _ = os.setEnv("PROCESSOR_ARCHITECTURE", savedPa)
+
+    sqToml = path.join(workDir, "sq.toml")
+    _ = file.writeAll(sqToml, "[toolchain]\nup = '0.2.1'\n")
+    assertEq(tcReadTomlToolchainPin(sqToml, "up"), "0.2.1")
+    assertEq(tcReadTomlToolchainPin(sqToml, "missing"), "")
+    eofToml = path.join(workDir, "eof.toml")
+    _ = file.writeAll(eofToml, "[toolchain]\nupx = \"0.1.0\"")
+    assert(tcWriteTomlToolchainPin(eofToml, "up", "0.2.2"))
+    assertEq(tcReadTomlToolchainPin(eofToml, "up"), "0.2.2")
+
+    # Local project pin (.up-version), --toml pin, and --unset + not-installed note
+    assertEq(tcCmdPin(["up", "pin", "0.9.8"]), 0)
+    assert(file.exists(path.join(workDir, ".up-version")))
+    assertEq(tcCmdPin(["up", "pin", "--toml", "0.9.8"]), 0)
+    assertEq(tcReadTomlToolchainPin(path.join(workDir, "upkg.toml"), "up"), "0.9.8")
+    assertEq(tcCmdPin(["up", "pin", "--unset"]), 0)
+    assert(!file.exists(path.join(workDir, ".up-version")))
+
+    # Windows atomic swap backup path (safe on all OSes using temp files)
+    wSrc = path.join(tmp, "wsrc.exe")
+    wDst = path.join(tmp, "wdst.exe")
+    _ = file.writeAll(wSrc, "v2")
+    _ = file.writeAll(wDst, "v1")
+    assert(tcAtomicPlaceBin(wSrc, wDst, "windows"))
+    assertEq(file.readAll(wDst), "v2")
+    assert(tcAtomicPlaceBin(wSrc, wDst, "windows"))
+    pDst = path.join(tmp, "pdst")
+    assert(tcAtomicPlaceBin(wSrc, pDst, "linux"))
+    assertEq(file.readAll(pDst), "v2")
+
+    # Valid tar.gz missing up binary -> clean error
+    emptyDir = path.join(tmp, "empty-pkg")
+    _ = file.mkdirAll(emptyDir)
+    _ = file.writeAll(path.join(emptyDir, "README.txt"), "hi")
+    osName = tcDetectOs()
+    archName = tcDetectArch(osName)
+    emptyTar = path.join(tmp, "up-v0.8.8-" + osName + "-" + archName + ".tar.gz")
+    tarCmd = "tar -czf " + tcShellQuote(emptyTar) + " -C " + tcShellQuote(emptyDir) + " README.txt"
+    if os.platform() == "windows" {
+        tarCmd = "C:\\Windows\\System32\\tar.exe -czf \"" + emptyTar.replace("/", "\\") + "\" -C \"" + emptyDir.replace("/", "\\") + "\" README.txt"
+    }
+    assertEq(process.exec(tarCmd), 0)
+    _ = os.setEnv("UP_UPDATE_MOCK_JSON", "[{\"tag_name\":\"v0.8.8\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"up-v0.8.8-" + osName + "-" + archName + ".tar.gz\",\"browser_download_url\":\"" + emptyTar + "\"}]}]")
+    assertEq(tcCmdUpgrade(["up", "upgrade", "--pre"]), 1)
+
+    # Live auto-dispatch & upgrade --pin on ALL platforms (POSIX + Windows)
+    vDir = tcVersionDir("0.9.7")
+    _ = file.mkdirAll(path.join(vDir, "bin"))
+    _ = file.mkdirAll(path.join(vDir, "runtime"))
+    vBin = tcVersionBinPath("0.9.7", osName)
+    if os.platform() == "windows" {
+        _ = tcCopyFile("C:/Windows/System32/whoami.exe", vBin)
+    } else {
+        _ = file.writeAll(vBin, "#!/bin/sh\nexit 0\n")
+        _ = process.exec("chmod +x " + tcShellQuote(vBin))
+    }
+    _ = os.setEnv("UP_VERSION", "0.9.7")
+    _ = os.setEnv("UP_NO_AUTO_DISPATCH", "")
+    _ = os.setEnv("UP_DISPATCHED_VERSION", "")
+    if file.exists(vBin) {
+        if os.platform() == "windows" {
+            assertEq(tcMaybeAutoDispatch(["up"]), 0)
+        } else {
+            assertEq(tcMaybeAutoDispatch(["up", "version"]), 0)
+        }
+        assertEq(tcCmdUpgrade(["up", "upgrade", "0.9.7", "--pin"]), 0)
+        assert(file.exists(path.join(workDir, ".up-version")))
+    }
+
+    tcRemoveTree(tmp)
+    upTcClearEnv()
+}

@@ -1,0 +1,1231 @@
+# up compiler version upgrade, per-environment version pinning, and shell env configuration.
+# By design, up never emits unsolicited auto-update banners during normal compiler runs.
+
+import os
+import io
+import file
+import path
+import time
+import json
+import process
+
+const UP_CURRENT_VERSION = "0.2.0"
+const UP_DEFAULT_REPO = "KennethanCeyer/up"
+
+class UpResolvedVersion {
+    version: str
+    source: str
+    sourcePath: str
+    installed: bool
+    binPath: str
+    runtimeDir: str
+    libDir: str
+
+    func init() {
+        this.version = UP_CURRENT_VERSION
+        this.source = "binary"
+        this.sourcePath = ""
+        this.installed = false
+        this.binPath = ""
+        this.runtimeDir = ""
+        this.libDir = ""
+    }
+}
+
+class UpReleaseInfo {
+    ok: bool
+    tag: str
+    version: str
+    releaseUrl: str
+    assetName: str
+    assetUrl: str
+    checksumsUrl: str
+    err: str
+
+    func init() {
+        this.ok = false
+        this.tag = ""
+        this.version = ""
+        this.releaseUrl = ""
+        this.assetName = ""
+        this.assetUrl = ""
+        this.checksumsUrl = ""
+        this.err = ""
+    }
+}
+
+func tcShellQuote(s: str) -> str {
+    if os.platform() == "windows" {
+        return "\"" + s.replace("\"", "\\\"") + "\""
+    }
+    return "'" + s.replace("'", "'\\''") + "'"
+}
+
+func tcIsDigits(s: str) -> bool {
+    if len(s) == 0 { return false }
+    for i in range(len(s)) {
+        ch = s.byteAt(i)
+        if ch < 48 || ch > 57 { return false }
+    }
+    return true
+}
+
+func tcNormalizeVersion(raw: str) -> str {
+    t = raw.trim()
+    hashIdx = t.indexOf("#")
+    if hashIdx >= 0 { t = t.slice(0, hashIdx).trim() }
+    if t.startsWith("v") || t.startsWith("V") {
+        t = t.slice(1, len(t))
+    }
+    return t
+}
+
+func tcIsValidSemver(raw: str) -> bool {
+    v = tcNormalizeVersion(raw)
+    if v == "" { return false }
+    core = v
+    dashIdx = v.indexOf("-")
+    if dashIdx >= 0 {
+        pre = v.slice(dashIdx + 1, len(v))
+        if pre == "" { return false }
+        core = v.slice(0, dashIdx)
+    }
+    parts = core.split(".")
+    if len(parts) != 3 { return false }
+    return tcIsDigits(parts[0]) && tcIsDigits(parts[1]) && tcIsDigits(parts[2])
+}
+
+func tcParseSemverParts(raw: str) -> List<int> {
+    out = [0, 0, 0, 0]
+    if !tcIsValidSemver(raw) { return out }
+    v = tcNormalizeVersion(raw)
+    core = v
+    isPre = 0
+    dashIdx = v.indexOf("-")
+    if dashIdx >= 0 {
+        isPre = 1
+        core = v.slice(0, dashIdx)
+    }
+    parts = core.split(".")
+    out[0] = parts[0].toInt()
+    out[1] = parts[1].toInt()
+    out[2] = parts[2].toInt()
+    out[3] = isPre
+    return out
+}
+
+func tcCompareSemver(a: str, b: str) -> int {
+    pa = tcParseSemverParts(a)
+    pb = tcParseSemverParts(b)
+    for i in range(3) {
+        if pa[i] < pb[i] { return -1 }
+        if pa[i] > pb[i] { return 1 }
+    }
+    if pa[3] != pb[3] {
+        if pa[3] == 1 { return -1 }
+        return 1
+    }
+    return 0
+}
+
+func tcNormalizeOs(raw: str) -> str {
+    lo = raw.toLower().trim()
+    if lo == "darwin" || lo == "macos" { return "darwin" }
+    if lo == "windows" || lo == "win32" || lo == "win" { return "windows" }
+    return "linux"
+}
+
+func tcNormalizeArch(osName: str, raw: str) -> str {
+    lo = raw.toLower().trim()
+    if lo == "arm64" || lo == "aarch64" {
+        if osName == "darwin" { return "arm64" }
+        return "aarch64"
+    }
+    return "x86_64"
+}
+
+func tcDetectOs() -> str {
+    ov = os.env("UP_TEST_OS")
+    if ov != "" { return tcNormalizeOs(ov) }
+    return tcNormalizeOs(os.platform())
+}
+
+func tcDetectArch(osName: str) -> str {
+    ov = os.env("UP_TEST_ARCH")
+    if ov != "" { return tcNormalizeArch(osName, ov) }
+    raw = os.env("PROCESSOR_ARCHITECTURE")
+    if osName != "windows" { raw = process.capture("uname -m 2>/dev/null").trim() }
+    if raw == "" { return "x86_64" }
+    return tcNormalizeArch(osName, raw)
+}
+
+func tcBinName(osName: str) -> str {
+    if osName == "windows" { return "up.exe" }
+    return "up"
+}
+
+func tcAssetName(tag: str, osName: str, archName: str) -> str {
+    if osName == "windows" {
+        return "up-" + tag + "-windows-" + archName + ".zip"
+    }
+    return "up-" + tag + "-" + osName + "-" + archName + ".tar.gz"
+}
+
+func tcHomeDir() -> str {
+    h = os.env("HOME")
+    if h != "" { return h }
+    u = os.env("USERPROFILE")
+    if u != "" { return u }
+    return os.cwd()
+}
+
+func tcRootDir() -> str {
+    ov = os.env("UP_HOME")
+    if ov != "" { return ov }
+    sh = os.env("UP_SHARE_DIR")
+    if sh != "" { return sh }
+    if os.platform() == "windows" {
+        lad = os.env("LOCALAPPDATA")
+        if lad != "" { return path.join(lad, "up") }
+    }
+    return path.join(path.join(path.join(tcHomeDir(), ".local"), "share"), "up")
+}
+
+func tcInstallDir() -> str {
+    ov = os.env("UP_INSTALL_DIR")
+    if ov != "" { return ov }
+    if os.platform() == "windows" {
+        return path.join(tcRootDir(), "bin")
+    }
+    return path.join(path.join(tcHomeDir(), ".local"), "bin")
+}
+
+func tcVersionsDir() -> str {
+    return path.join(tcRootDir(), "versions")
+}
+
+func tcVersionDir(ver: str) -> str {
+    return path.join(tcVersionsDir(), tcNormalizeVersion(ver))
+}
+
+func tcVersionBinPath(ver: str, osName: str) -> str {
+    return path.join(path.join(tcVersionDir(ver), "bin"), tcBinName(osName))
+}
+
+func tcVersionRuntimeDir(ver: str) -> str {
+    return path.join(tcVersionDir(ver), "runtime")
+}
+
+func tcVersionLibDir(ver: str) -> str {
+    return path.join(tcVersionDir(ver), "lib")
+}
+
+func tcDefaultFile() -> str {
+    return path.join(tcRootDir(), "default")
+}
+
+func tcRepoSlug() -> str {
+    ov = os.env("UP_REPO")
+    if ov != "" { return ov }
+    return UP_DEFAULT_REPO
+}
+
+func tcReleasesApiUrl() -> str {
+    ov = os.env("UP_RELEASES_API_URL")
+    if ov != "" { return ov }
+    return "https://api.github.com/repos/" + tcRepoSlug() + "/releases?per_page=30"
+}
+
+func tcIsTruthy(val: str) -> bool {
+    lo = val.trim().toLower()
+    return lo == "1" || lo == "true" || lo == "yes" || lo == "on"
+}
+
+func tcReadTomlToolchainPin(tomlPath: str, toolKey: str) -> str {
+    if !file.exists(tomlPath) || file.isDir(tomlPath) { return "" }
+    lines = file.readAll(tomlPath).split("\n")
+    inTc = false
+    for i in range(len(lines)) {
+        ln = lines[i].trim()
+        if ln == "" || ln.startsWith("#") { continue }
+        if ln.startsWith("[") && ln.endsWith("]") {
+            inTc = ln == "[toolchain]"
+            continue
+        }
+        if !inTc { continue }
+        eq = ln.indexOf("=")
+        if eq <= 0 { continue }
+        k = ln.readN(0, eq).toStr().trim()
+        if k != toolKey { continue }
+        val = ln.readN(eq + 1, len(ln) - eq - 1).toStr().trim()
+        if val.startsWith("\"") && val.endsWith("\"") && len(val) >= 2 {
+            val = val.readN(1, len(val) - 2).toStr()
+        } else if val.startsWith("'") && val.endsWith("'") && len(val) >= 2 {
+            val = val.readN(1, len(val) - 2).toStr()
+        }
+        norm = tcNormalizeVersion(val)
+        if tcIsValidSemver(norm) { return norm }
+    }
+    return ""
+}
+
+func tcWriteTomlToolchainPin(tomlPath: str, toolKey: str, ver: str) -> bool {
+    norm = tcNormalizeVersion(ver)
+    if !tcIsValidSemver(norm) { return false }
+    if !file.exists(tomlPath) {
+        return file.writeAll(tomlPath, "[toolchain]\n" + toolKey + " = \"" + norm + "\"\n") >= 0
+    }
+    lines = file.readAll(tomlPath).split("\n")
+    out = List<str>()
+    inTc = false
+    sawTc = false
+    replaced = false
+    for i in range(len(lines)) {
+        ln = lines[i]
+        tr = ln.trim()
+        if tr.startsWith("[") && tr.endsWith("]") {
+            if inTc && !replaced {
+                out.push(toolKey + " = \"" + norm + "\"")
+                replaced = true
+            }
+            inTc = tr == "[toolchain]"
+            if inTc { sawTc = true }
+            out.push(ln)
+            continue
+        }
+        if inTc {
+            eq = tr.indexOf("=")
+            if eq > 0 && tr.readN(0, eq).toStr().trim() == toolKey {
+                out.push(toolKey + " = \"" + norm + "\"")
+                replaced = true
+                continue
+            }
+        }
+        out.push(ln)
+    }
+    if inTc && !replaced {
+        out.push(toolKey + " = \"" + norm + "\"")
+        replaced = true
+    }
+    if !sawTc {
+        if len(out) > 0 && out[len(out) - 1].trim() != "" { out.push("") }
+        out.push("[toolchain]")
+        out.push(toolKey + " = \"" + norm + "\"")
+    }
+    return file.writeAll(tomlPath, out.join("\n") + "\n") >= 0
+}
+
+func tcReadGlobalDefault() -> str {
+    df = tcDefaultFile()
+    if !file.exists(df) || file.isDir(df) { return "" }
+    v = tcNormalizeVersion(file.readAll(df))
+    if tcIsValidSemver(v) { return v }
+    return ""
+}
+
+func tcListInstalled() -> List<str> {
+    out = List<str>()
+    vd = tcVersionsDir()
+    if !file.exists(vd) || !file.isDir(vd) { return out }
+    entries = file.listDir(vd)
+    osName = tcDetectOs()
+    for i in range(len(entries)) {
+        nm = entries[i]
+        if tcIsValidSemver(nm) && file.exists(tcVersionBinPath(nm, osName)) {
+            out.push(nm)
+        }
+    }
+    out.sort()
+    return out
+}
+
+func tcResolveVersion(startDir: str) -> UpResolvedVersion {
+    res = UpResolvedVersion()
+    osName = tcDetectOs()
+
+    envVer = tcNormalizeVersion(os.env("UP_VERSION"))
+    if envVer != "" && envVer != "latest" && tcIsValidSemver(envVer) {
+        res.version = envVer
+        res.source = "env:UP_VERSION"
+    } else {
+        cur = startDir
+        if cur == "" { cur = os.cwd() }
+        found = false
+        for step in range(64) {
+            vf = path.join(cur, ".up-version")
+            if file.exists(vf) && !file.isDir(vf) {
+                v = tcNormalizeVersion(file.readAll(vf))
+                if tcIsValidSemver(v) {
+                    res.version = v
+                    res.source = "file:.up-version"
+                    res.sourcePath = vf
+                    found = true
+                    break
+                }
+            }
+            tf = path.join(cur, "upkg.toml")
+            tv = tcReadTomlToolchainPin(tf, "up")
+            if tv != "" {
+                res.version = tv
+                res.source = "toml:upkg.toml"
+                res.sourcePath = tf
+                found = true
+                break
+            }
+            parent = path.dir(cur)
+            if parent == "" || parent == cur { break }
+            cur = parent
+        }
+        if !found {
+            defVer = tcReadGlobalDefault()
+            if defVer != "" {
+                res.version = defVer
+                res.source = "default"
+                res.sourcePath = tcDefaultFile()
+            }
+        }
+    }
+
+    candBin = tcVersionBinPath(res.version, osName)
+    if file.exists(candBin) && !file.isDir(candBin) {
+        res.installed = true
+        res.binPath = candBin
+        res.runtimeDir = tcVersionRuntimeDir(res.version)
+        res.libDir = tcVersionLibDir(res.version)
+    } else {
+        res.binPath = path.join(tcInstallDir(), tcBinName(osName))
+        res.runtimeDir = path.join(tcRootDir(), "runtime")
+        res.libDir = path.join(tcRootDir(), "lib")
+    }
+    return res
+}
+
+func tcJsonStr(obj: Json, key: str) -> str {
+    if obj.kind() == "object" && obj.has(key) { return obj.get(key).asStr() }
+    return ""
+}
+
+func tcJsonBool(obj: Json, key: str) -> bool {
+    if obj.kind() == "object" && obj.has(key) { return obj.get(key).asBool() }
+    return false
+}
+
+func tcIsCliTag(tag: str) -> bool {
+    if !tag.startsWith("v") { return false }
+    return tcIsValidSemver(tag)
+}
+
+func tcExtractRelease(obj: Json, osName: str, archName: str) -> UpReleaseInfo {
+    info = UpReleaseInfo()
+    tag = tcJsonStr(obj, "tag_name")
+    if !tcIsCliTag(tag) {
+        info.err = "release tag is not an up compiler version: " + tag
+        return info
+    }
+    info.ok = true
+    info.tag = tag
+    info.version = tcNormalizeVersion(tag)
+    info.releaseUrl = tcJsonStr(obj, "html_url")
+    if info.releaseUrl == "" {
+        info.releaseUrl = "https://github.com/" + tcRepoSlug() + "/releases/tag/" + tag
+    }
+
+    wantAsset = tcAssetName(tag, osName, archName)
+    altTar = "up-" + tag + "-" + osName + "-" + archName + ".tar.gz"
+    info.assetName = wantAsset
+
+    if obj.has("assets") && obj.get("assets").kind() == "array" {
+        assets = obj.get("assets")
+        for i in range(assets.len()) {
+            it = assets.at(i)
+            nm = tcJsonStr(it, "name")
+            dl = tcJsonStr(it, "browser_download_url")
+            if nm == wantAsset || nm == altTar {
+                info.assetName = nm
+                info.assetUrl = dl
+            } else if nm == "SHA256SUMS.txt" {
+                info.checksumsUrl = dl
+            }
+        }
+    }
+
+    baseUrl = os.env("UP_RELEASE_BASE_URL")
+    if info.assetUrl == "" {
+        if baseUrl != "" {
+            info.assetUrl = baseUrl + "/" + info.assetName
+        } else {
+            info.assetUrl = "https://github.com/" + tcRepoSlug() + "/releases/download/" + tag + "/" + info.assetName
+        }
+    }
+    if info.checksumsUrl == "" && baseUrl != "" {
+        info.checksumsUrl = baseUrl + "/SHA256SUMS.txt"
+    }
+    return info
+}
+
+func tcParseReleasesJson(rawJson: str, targetVer: str, osName: str, archName: str, includePre: bool) -> UpReleaseInfo {
+    res = UpReleaseInfo()
+    if rawJson.trim() == "" {
+        res.err = "empty release metadata response"
+        return res
+    }
+    doc = json.parse(rawJson)
+    wantVer = ""
+    if targetVer != "" && targetVer != "latest" {
+        wantVer = tcNormalizeVersion(targetVer)
+    }
+
+    if doc.kind() == "object" {
+        if tcJsonBool(doc, "draft") { res.err = "release is marked as draft"; return res }
+        if tcJsonBool(doc, "prerelease") && !includePre && wantVer == "" { res.err = "release is a prerelease"; return res }
+        cand = tcExtractRelease(doc, osName, archName)
+        if !cand.ok { return cand }
+        if wantVer != "" && cand.version != wantVer { res.err = "requested version " + wantVer + " not found"; return res }
+        return cand
+    }
+
+    if doc.kind() != "array" {
+        res.err = "unexpected release metadata JSON format"
+        return res
+    }
+
+    best = UpReleaseInfo()
+    for i in range(doc.len()) {
+        item = doc.at(i)
+        if item.kind() != "object" || tcJsonBool(item, "draft") { continue }
+        tag = tcJsonStr(item, "tag_name")
+        if !tcIsCliTag(tag) { continue }
+        ver = tcNormalizeVersion(tag)
+        if wantVer != "" {
+            if ver == wantVer { return tcExtractRelease(item, osName, archName) }
+            continue
+        }
+        if tcJsonBool(item, "prerelease") && !includePre { continue }
+        cand = tcExtractRelease(item, osName, archName)
+        if !cand.ok { continue }
+        if !best.ok || tcCompareSemver(cand.version, best.version) > 0 { best = cand }
+    }
+
+    if !best.ok {
+        if wantVer != "" { res.err = "release version v" + wantVer + " not found in " + tcRepoSlug() }
+        else { res.err = "no matching up compiler release found in " + tcRepoSlug() }
+        return res
+    }
+    return best
+}
+
+func tcParseSha256Line(rawLine: str, filename: str) -> str {
+    line = rawLine.trim()
+    if line == "" { return "" }
+    sp = line.indexOf(" ")
+    if sp <= 0 { return "" }
+    digest = line.slice(0, sp).trim().toLower()
+    rest = line.slice(sp + 1, len(line)).trim()
+    if rest.startsWith("*") { rest = rest.slice(1, len(rest)) }
+    if rest == filename || path.base(rest) == filename { return digest }
+    return ""
+}
+
+func tcParseSha256Sums(text: str, filename: str) -> str {
+    lines = text.split("\n")
+    for i in range(len(lines)) {
+        hit = tcParseSha256Line(lines[i], filename)
+        if hit != "" { return hit }
+    }
+    return ""
+}
+
+func tcExtractHex64(raw: str) -> str {
+    lines = raw.split("\n")
+    for i in range(len(lines)) {
+        cand = lines[i].trim().replace(" ", "").replace("\r", "").toLower()
+        if len(cand) == 64 {
+            ok = true
+            for j in range(64) {
+                b = cand.byteAt(j)
+                if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { ok = false; break }
+            }
+            if ok { return cand }
+        }
+        sp = lines[i].trim().indexOf(" ")
+        if sp == 64 {
+            head = lines[i].trim().readN(0, 64).toStr().toLower()
+            return head
+        }
+    }
+    return ""
+}
+
+func tcComputeFileSha256(filePath: str) -> str {
+    if os.platform() == "windows" {
+        return tcExtractHex64(process.capture("certutil -hashfile \"" + filePath.replace("/", "\\") + "\" SHA256 2>NUL"))
+    }
+    q = tcShellQuote(filePath)
+    out = process.capture("sha256sum " + q + " 2>/dev/null")
+    if out.trim() == "" { out = process.capture("shasum -a 256 " + q + " 2>/dev/null") }
+    return tcExtractHex64(out)
+}
+
+func tcFetchText(url: str) -> str {
+    mock = os.env("UP_UPDATE_MOCK_JSON")
+    if mock != "" { return mock }
+    if url.startsWith("file://") {
+        fp = url.slice(7, len(url))
+        if file.exists(fp) && !file.isDir(fp) { return file.readAll(fp) }
+        return ""
+    }
+    if file.exists(url) && !file.isDir(url) { return file.readAll(url) }
+    if os.platform() == "windows" {
+        return process.capture("curl.exe -fsSL --connect-timeout 3 --max-time 8 -H \"Accept: application/vnd.github+json\" -H \"User-Agent: up\" \"" + url.replace("'", "''") + "\" 2>NUL")
+    }
+    q = tcShellQuote(url)
+    return process.capture("curl -fsSL --connect-timeout 3 --max-time 8 -H 'Accept: application/vnd.github+json' -H 'User-Agent: up' " + q + " 2>/dev/null || wget -qO- --timeout=5 --header='Accept: application/vnd.github+json' --header='User-Agent: up' " + q + " 2>/dev/null")
+}
+
+func tcCopyFile(srcPath: str, destPath: str) -> bool {
+    if srcPath == "" || destPath == "" || !file.exists(srcPath) || file.isDir(srcPath) { return false }
+    if os.platform() == "windows" {
+        return process.exec("copy /Y \"" + srcPath.replace("/", "\\") + "\" \"" + destPath.replace("/", "\\") + "\" >NUL 2>&1") == 0 && file.exists(destPath)
+    }
+    return process.exec("cp -f " + tcShellQuote(srcPath) + " " + tcShellQuote(destPath) + " >/dev/null 2>&1") == 0 && file.exists(destPath)
+}
+
+func tcCopyDir(srcDir: str, destDir: str) -> bool {
+    if srcDir == "" || destDir == "" || !file.exists(srcDir) || !file.isDir(srcDir) { return false }
+    tcRemoveTree(destDir)
+    parent = path.dir(destDir)
+    if parent != "" && parent != "." { _ = file.mkdirAll(parent) }
+    if os.platform() == "windows" {
+        return process.exec("xcopy /E /I /Q /Y \"" + srcDir.replace("/", "\\") + "\" \"" + destDir.replace("/", "\\") + "\" >NUL 2>&1") == 0
+    }
+    return process.exec("cp -R " + tcShellQuote(srcDir) + " " + tcShellQuote(destDir) + " >/dev/null 2>&1") == 0
+}
+
+func tcDownloadFile(url: str, destPath: str) -> bool {
+    if url == "" || destPath == "" { return false }
+    if url.startsWith("file://") { return tcCopyFile(url.slice(7, len(url)), destPath) }
+    if file.exists(url) && !file.isDir(url) { return tcCopyFile(url, destPath) }
+    if os.platform() == "windows" {
+        return process.exec("curl.exe -fsSL --connect-timeout 5 --max-time 60 -o \"" + destPath.replace("/", "\\") + "\" \"" + url + "\" >NUL 2>&1") == 0 && file.exists(destPath)
+    }
+    return process.exec("curl -fsSL --connect-timeout 5 --max-time 60 -o " + tcShellQuote(destPath) + " " + tcShellQuote(url) + " >/dev/null 2>&1 || wget -qO " + tcShellQuote(destPath) + " " + tcShellQuote(url) + " >/dev/null 2>&1") == 0 && file.exists(destPath)
+}
+
+func tcRemoveTree(dirPath: str) -> nil {
+    if dirPath == "" || !file.exists(dirPath) { return }
+    if os.platform() == "windows" {
+        _ = process.exec("rmdir /S /Q \"" + dirPath.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        _ = process.exec("rm -rf " + tcShellQuote(dirPath))
+    }
+}
+
+func tcExtractArchive(archivePath: str, destDir: str) -> bool {
+    _ = file.mkdirAll(destDir)
+    if archivePath.toLower().endsWith(".zip") {
+        if os.platform() == "windows" { return process.exec("powershell -NoProfile -Command \"Expand-Archive -Force -LiteralPath '" + archivePath.replace("/", "\\").replace("'", "''") + "' -DestinationPath '" + destDir.replace("/", "\\").replace("'", "''") + "'\" >NUL 2>&1") == 0 }
+        return process.exec("unzip -oq " + tcShellQuote(archivePath) + " -d " + tcShellQuote(destDir) + " >/dev/null 2>&1") == 0
+    }
+    if os.platform() == "windows" { return process.exec("cd /d \"" + path.dir(archivePath).replace("/", "\\") + "\" && C:\\Windows\\System32\\tar.exe -xzf \"" + path.base(archivePath) + "\" -C \"" + destDir.replace("/", "\\") + "\" >NUL 2>&1") == 0 }
+    return process.exec("tar -xzf " + tcShellQuote(archivePath) + " -C " + tcShellQuote(destDir) + " >/dev/null 2>&1") == 0
+}
+
+func tcLocatePackageRoot(extractDir: str, osName: str) -> str {
+    bn = tcBinName(osName)
+    if file.exists(path.join(path.join(extractDir, "bin"), bn)) { return extractDir }
+    if file.exists(path.join(extractDir, bn)) { return extractDir }
+    entries = file.listDir(extractDir)
+    for i in range(len(entries)) {
+        sub = path.join(extractDir, entries[i])
+        if file.isDir(sub) {
+            if file.exists(path.join(path.join(sub, "bin"), bn)) || file.exists(path.join(sub, bn)) {
+                return sub
+            }
+        }
+    }
+    return ""
+}
+
+func tcAtomicPlaceBin(srcBin: str, destPath: str, osName: str) -> bool {
+    parent = path.dir(destPath)
+    if parent != "" && parent != "." { _ = file.mkdirAll(parent) }
+    staged = destPath + ".new." + str(os.pid())
+    if !tcCopyFile(srcBin, staged) { return false }
+    if osName != "windows" {
+        _ = process.exec("chmod +x " + tcShellQuote(staged))
+        if !file.rename(staged, destPath) {
+            _ = file.remove(staged)
+            return false
+        }
+        return true
+    }
+    backup = destPath + ".old"
+    if file.exists(backup) { _ = file.remove(backup) }
+    if file.exists(destPath) { _ = file.rename(destPath, backup) }
+    if !file.rename(staged, destPath) {
+        if file.exists(backup) { _ = file.rename(backup, destPath) }
+        _ = file.remove(staged)
+        return false
+    }
+    return true
+}
+
+func tcActivateVersion(ver: str, osName: str, updateDefault: bool) -> str {
+    norm = tcNormalizeVersion(ver)
+    vBin = tcVersionBinPath(norm, osName)
+    if !file.exists(vBin) { return "" }
+    if updateDefault {
+        _ = file.mkdirAll(tcRootDir())
+        _ = file.writeAll(tcDefaultFile(), norm + "\n")
+    }
+    vRt = tcVersionRuntimeDir(norm)
+    if file.exists(vRt) && file.isDir(vRt) {
+        _ = tcCopyDir(vRt, path.join(tcRootDir(), "runtime"))
+    }
+    vLib = tcVersionLibDir(norm)
+    if file.exists(vLib) && file.isDir(vLib) {
+        _ = tcCopyDir(vLib, path.join(tcRootDir(), "lib"))
+    }
+    dest = path.join(tcInstallDir(), tcBinName(osName))
+    if !tcAtomicPlaceBin(vBin, dest, osName) { return "" }
+    return dest
+}
+
+func tcRenderShimScript() -> str {
+    return """#!/bin/sh
+# up version-aware shim (generated by `up env --shim`)
+set -eu
+UP_HOME="${UP_HOME:-${UP_SHARE_DIR:-$HOME/.local/share/up}}"
+VER="${UP_VERSION:-}"
+if [ -z "$VER" ]; then
+    d="$PWD"
+    while :; do
+        if [ -f "$d/.up-version" ]; then
+            VER=$(head -n 1 "$d/.up-version" | sed 's/#.*//' | tr -d ' \t\r\n' | sed 's/^[vV]//')
+            [ -n "$VER" ] && break
+        fi
+        if [ -f "$d/upkg.toml" ]; then
+            VER=$(awk '/^\[toolchain\]/{f=1;next} /^\[/{f=0} f && /^[[:space:]]*up[[:space:]]*=/{gsub(/.*=[[:space:]]*["'\'']?|["'\'']?[[:space:]]*(#.*)?$/, ""); print; exit}' "$d/upkg.toml" | sed 's/^[vV]//')
+            [ -n "$VER" ] && break
+        fi
+        p=$(dirname "$d")
+        [ "$p" = "$d" ] && break
+        d="$p"
+    done
+fi
+if [ -z "$VER" ] && [ -f "$UP_HOME/default" ]; then
+    VER=$(head -n 1 "$UP_HOME/default" | tr -d ' \t\r\n' | sed 's/^[vV]//')
+fi
+if [ -n "$VER" ] && [ -x "$UP_HOME/versions/$VER/bin/up" ]; then
+    export UP_DISPATCHED_VERSION="$VER"
+    if [ -d "$UP_HOME/versions/$VER/runtime" ] && [ -z "${UP_RUNTIME_DIR:-}" ]; then
+        export UP_RUNTIME_DIR="$UP_HOME/versions/$VER/runtime"
+    fi
+    exec "$UP_HOME/versions/$VER/bin/up" "$@"
+fi
+printf 'up shim: version %s is not installed (run `up upgrade --version %s`)\n' "${VER:-default}" "${VER:-latest}" >&2
+exit 1
+"""
+}
+
+func tcDetectShellName(explicitShell: str) -> str {
+    if explicitShell != "" { return explicitShell.toLower().trim() }
+    if os.platform() == "windows" { return "pwsh" }
+    sh = os.env("SHELL").toLower()
+    if sh.endsWith("fish") { return "fish" }
+    if sh.endsWith("zsh") { return "zsh" }
+    if sh.endsWith("bash") { return "bash" }
+    return "sh"
+}
+
+func tcRenderEnvExports(shellName: str, ver: str, binDir: str, rtDir: str, homeDir: str) -> str {
+    sh = shellName.toLower().trim()
+    if sh == "fish" {
+        return "set -gx UP_HOME \"" + homeDir + "\"\nset -gx UP_VERSION \"" + ver + "\"\nset -gx UP_RUNTIME_DIR \"" + rtDir + "\"\nfish_add_path -p \"" + binDir + "\""
+    }
+    if sh == "pwsh" || sh == "powershell" {
+        return "$env:UP_HOME = \"" + homeDir + "\"\n$env:UP_VERSION = \"" + ver + "\"\n$env:UP_RUNTIME_DIR = \"" + rtDir + "\"\n$env:PATH = \"" + binDir + ";$env:PATH\""
+    }
+    if sh == "dotenv" || sh == "env" {
+        return "UP_HOME=" + homeDir + "\nUP_VERSION=" + ver + "\nUP_RUNTIME_DIR=" + rtDir + "\nPATH=" + binDir + ":$PATH"
+    }
+    return "export UP_HOME=\"" + homeDir + "\"\nexport UP_VERSION=\"" + ver + "\"\nexport UP_RUNTIME_DIR=\"" + rtDir + "\"\nexport PATH=\"" + binDir + ":$PATH\""
+}
+
+func tcMaybeAutoDispatch(args: List<str>) -> int {
+    if tcIsTruthy(os.env("UP_NO_AUTO_DISPATCH")) { return -1 }
+    if os.env("UP_DISPATCHED_VERSION") != "" { return -1 }
+    if len(args) >= 2 {
+        cmd = args[1]
+        if cmd == "upgrade" || cmd == "pin" || cmd == "env" || cmd == "help" || cmd == "-h" || cmd == "--help" {
+            return -1
+        }
+    }
+    res = tcResolveVersion(tcWorkDir())
+    if res.version == UP_CURRENT_VERSION || !res.installed { return -1 }
+    _ = os.setEnv("UP_DISPATCHED_VERSION", res.version)
+    savedRt = os.env("UP_RUNTIME_DIR")
+    if savedRt == "" && file.exists(res.runtimeDir) && file.isDir(res.runtimeDir) {
+        _ = os.setEnv("UP_RUNTIME_DIR", res.runtimeDir)
+    }
+    sb = StrBuf()
+    sb.append(tcShellQuote(res.binPath))
+    for i in range(1, len(args)) {
+        sb.append(" ")
+        sb.append(tcShellQuote(args[i]))
+    }
+    rc = process.exec(sb.str())
+    _ = os.setEnv("UP_DISPATCHED_VERSION", "")
+    if savedRt == "" { _ = os.setEnv("UP_RUNTIME_DIR", "") }
+    return rc
+}
+
+func tcWorkDir() -> str {
+    ov = os.env("UP_PIN_DIR")
+    if ov != "" { return ov }
+    return os.cwd()
+}
+
+func tcCmdPin(args: List<str>) -> int {
+    isGlobal = false
+    useToml = false
+    doUnset = false
+    asJson = false
+    targetVer = ""
+
+    i = 2
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" {
+            print("""up pin - Pin up compiler version per project (.up-version / upkg.toml) or globally
+
+Usage:
+  up pin                     Show resolved version and pin source
+  up pin <version>           Write .up-version in current directory
+  up pin --toml <version>    Write [toolchain] up = "<version>" in upkg.toml
+  up pin --global <version>  Set global default version in $UP_HOME/default
+  up pin --unset             Remove .up-version (or --global --unset)
+  up pin --json              Emit JSON""")
+            return 0
+        } else if a == "--global" || a == "-g" { isGlobal = true }
+        else if a == "--toml" { useToml = true }
+        else if a == "--unset" || a == "--clear" { doUnset = true }
+        else if a == "--json" { asJson = true }
+        else if !a.startsWith("-") && targetVer == "" { targetVer = a }
+        else {
+            io.eprintln("up pin: unknown option: " + a)
+            return 1
+        }
+        i += 1
+    }
+
+    if doUnset {
+        fp = path.join(tcWorkDir(), ".up-version")
+        if isGlobal { fp = tcDefaultFile() }
+        if file.exists(fp) { _ = file.remove(fp) }
+        if asJson {
+            o = json.object(); o.setStr("action", "unset"); o.setStr("path", fp)
+            print(o.stringify())
+        } else {
+            print("up pin: cleared " + fp)
+        }
+        return 0
+    }
+
+    if targetVer == "" {
+        res = tcResolveVersion(tcWorkDir())
+        if asJson {
+            o = json.object()
+            o.setStr("tool", "up")
+            o.setStr("version", res.version)
+            o.setStr("source", res.source)
+            o.setStr("sourcePath", res.sourcePath)
+            o.setBool("installed", res.installed)
+            o.setStr("binPath", res.binPath)
+            o.setStr("runtimeDir", res.runtimeDir)
+            print(o.stringify())
+        } else {
+            print("up " + res.version + " (source: " + res.source + ")")
+            if res.sourcePath != "" { print("  file      : " + res.sourcePath) }
+            print("  installed : " + str(res.installed))
+            print("  binary    : " + res.binPath)
+            print("  runtime   : " + res.runtimeDir)
+        }
+        return 0
+    }
+
+    norm = tcNormalizeVersion(targetVer)
+    if !tcIsValidSemver(norm) {
+        io.eprintln("up pin: invalid version '" + targetVer + "' (expected e.g. 0.2.0)")
+        return 1
+    }
+
+    writtenPath = ""
+    if isGlobal {
+        _ = file.mkdirAll(tcRootDir())
+        writtenPath = tcDefaultFile()
+        _ = file.writeAll(writtenPath, norm + "\n")
+        _ = tcActivateVersion(norm, tcDetectOs(), false)
+    } else if useToml {
+        writtenPath = path.join(tcWorkDir(), "upkg.toml")
+        _ = tcWriteTomlToolchainPin(writtenPath, "up", norm)
+    } else {
+        writtenPath = path.join(tcWorkDir(), ".up-version")
+        _ = file.writeAll(writtenPath, norm + "\n")
+    }
+
+    isInst = file.exists(tcVersionBinPath(norm, tcDetectOs()))
+    if asJson {
+        o = json.object()
+        o.setStr("action", "pinned")
+        o.setStr("version", norm)
+        o.setStr("path", writtenPath)
+        o.setBool("installed", isInst)
+        print(o.stringify())
+    } else {
+        print("pinned up " + norm + " -> " + writtenPath)
+        if !isInst {
+            print("  note: up " + norm + " is not installed locally yet; run `up upgrade --version " + norm + "`")
+        }
+    }
+    return 0
+}
+
+func tcCmdEnv(args: List<str>) -> int {
+    shellName = ""
+    doExport = false
+    doList = false
+    doWhich = false
+    doShim = false
+    installShim = false
+    asJson = false
+    verOverride = ""
+
+    i = 2
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" {
+            print("""up env - Inspect or export per-environment up compiler configuration
+
+Usage:
+  up env                           Show active version, source, runtime dir, and installed versions
+  up env --export [--shell S]      Print shell exports (`eval "$(up env --export)"`)
+  up env --shell sh|bash|zsh|fish|pwsh|dotenv [--version V]
+  up env --list                    List locally installed up versions
+  up env --which                   Print resolved up executable path
+  up env --shim                    Print version-aware POSIX shim script
+  up env --install-shim            Install shim into $UP_INSTALL_DIR/up
+  up env --json                    Emit machine-readable JSON""")
+            return 0
+        } else if a == "--export" { doExport = true; i += 1 }
+        else if a == "--list" || a == "-l" { doList = true; i += 1 }
+        else if a == "--which" { doWhich = true; i += 1 }
+        else if a == "--shim" { doShim = true; i += 1 }
+        else if a == "--install-shim" { installShim = true; i += 1 }
+        else if a == "--json" { asJson = true; i += 1 }
+        else if (a == "--shell" || a == "-s") && i + 1 < len(args) { shellName = args[i + 1]; doExport = true; i += 2 }
+        else if (a == "--version" || a == "-v") && i + 1 < len(args) { verOverride = args[i + 1]; i += 2 }
+        else {
+            io.eprintln("up env: unknown option: " + a)
+            return 1
+        }
+    }
+
+    if doShim {
+        print(tcRenderShimScript().trimEnd())
+        return 0
+    }
+    if installShim {
+        _ = file.mkdirAll(tcInstallDir())
+        shimPath = path.join(tcInstallDir(), "up")
+        _ = file.writeAll(shimPath, tcRenderShimScript())
+        if os.platform() != "windows" { _ = process.exec("chmod +x " + tcShellQuote(shimPath)) }
+        print("installed up shim -> " + shimPath)
+        return 0
+    }
+
+    osName = tcDetectOs()
+    res = tcResolveVersion(tcWorkDir())
+    if verOverride != "" {
+        if !tcIsValidSemver(verOverride) {
+            io.eprintln("up env: invalid version: " + verOverride)
+            return 1
+        }
+        res.version = tcNormalizeVersion(verOverride)
+        res.source = "flag:--version"
+        res.sourcePath = ""
+        vBin = tcVersionBinPath(res.version, osName)
+        res.installed = file.exists(vBin)
+        if res.installed {
+            res.binPath = vBin
+            res.runtimeDir = tcVersionRuntimeDir(res.version)
+            res.libDir = tcVersionLibDir(res.version)
+        }
+    }
+
+    installed = tcListInstalled()
+    defVer = tcReadGlobalDefault()
+    binDir = path.join(tcVersionDir(res.version), "bin")
+    if !res.installed { binDir = tcInstallDir() }
+
+    if doWhich {
+        print(res.binPath)
+        return 0
+    }
+    if doList {
+        if len(installed) == 0 {
+            print("no versioned up installs in " + tcVersionsDir() + " (active binary: " + UP_CURRENT_VERSION + ")")
+            return 0
+        }
+        for li in range(len(installed)) {
+            v = installed[li]
+            mark = "  "
+            if v == res.version { mark = "* " }
+            suffix = ""
+            if v == defVer { suffix = " (default)" }
+            print(mark + v + suffix)
+        }
+        return 0
+    }
+    if doExport {
+        sh = tcDetectShellName(shellName)
+        print(tcRenderEnvExports(sh, res.version, binDir, res.runtimeDir, tcRootDir()))
+        return 0
+    }
+    if asJson {
+        o = json.object()
+        o.setStr("tool", "up")
+        o.setStr("currentBinary", UP_CURRENT_VERSION)
+        o.setStr("activeVersion", res.version)
+        o.setStr("source", res.source)
+        o.setStr("sourcePath", res.sourcePath)
+        o.setBool("installed", res.installed)
+        o.setStr("binPath", res.binPath)
+        o.setStr("binDir", binDir)
+        o.setStr("runtimeDir", res.runtimeDir)
+        o.setStr("home", tcRootDir())
+        o.setStr("defaultVersion", defVer)
+        o.setStr("installedVersions", installed.join(","))
+        print(o.stringify())
+        return 0
+    }
+
+    print("up environment")
+    print("  active    : " + res.version + " (" + res.source + ")")
+    if res.sourcePath != "" { print("  pin file  : " + res.sourcePath) }
+    print("  binary    : " + res.binPath)
+    print("  runtime   : " + res.runtimeDir)
+    print("  home      : " + tcRootDir())
+    if len(installed) > 0 { print("  installed : " + installed.join(", ")) }
+    else { print("  installed : (none in " + tcVersionsDir() + ")") }
+    print("  activate  : eval \"$(up env --export)\"")
+    return 0
+}
+
+func tcCmdUpgrade(args: List<str>) -> int {
+    checkOnly = false
+    forceReinstall = false
+    dryRun = false
+    asJson = false
+    doPin = false
+    doList = false
+    noDefault = false
+    includePre = false
+    targetVer = "latest"
+
+    i = 2
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" {
+            print("""up upgrade - Install, upgrade, or switch up compiler versions
+
+Usage:
+  up upgrade [version] [options]
+
+Options:
+  --check                 Check latest release without modifying files
+  -v, --version <ver>     Install or switch to a specific version (e.g. 0.1.0, latest)
+  --pin                   Also write .up-version in the current directory
+  --no-default            Install into $UP_HOME/versions/<ver> without changing default
+  --list                  List locally installed versions
+  --force                 Re-download even if already installed
+  --dry-run               Print planned download URL and install paths
+  --pre                   Allow prerelease tags when resolving latest
+  --json                  Machine-readable JSON output""")
+            return 0
+        } else if a == "--check" { checkOnly = true; i += 1 }
+        else if a == "--force" || a == "-f" { forceReinstall = true; i += 1 }
+        else if a == "--dry-run" { dryRun = true; i += 1 }
+        else if a == "--json" { asJson = true; i += 1 }
+        else if a == "--pin" { doPin = true; i += 1 }
+        else if a == "--list" { doList = true; i += 1 }
+        else if a == "--no-default" { noDefault = true; i += 1 }
+        else if a == "--pre" { includePre = true; i += 1 }
+        else if (a == "--version" || a == "-v" || a == "--tag") && i + 1 < len(args) { targetVer = args[i + 1]; i += 2 }
+        else if !a.startsWith("-") && targetVer == "latest" { targetVer = a; i += 1 }
+        else {
+            io.eprintln("up upgrade: unknown option: " + a)
+            return 1
+        }
+    }
+
+    if doList {
+        return tcCmdEnv(["up", "env", "--list"])
+    }
+    if targetVer != "latest" && !tcIsValidSemver(targetVer) {
+        io.eprintln("up upgrade: invalid version specifier: " + targetVer)
+        return 1
+    }
+
+    osName = tcDetectOs()
+    archName = tcDetectArch(osName)
+
+    if targetVer != "latest" && !checkOnly && !forceReinstall && !dryRun {
+        norm = tcNormalizeVersion(targetVer)
+        vBin = tcVersionBinPath(norm, osName)
+        if file.exists(vBin) {
+            dest = vBin
+            if !noDefault { dest = tcActivateVersion(norm, osName, true) }
+            if doPin { _ = file.writeAll(path.join(tcWorkDir(), ".up-version"), norm + "\n") }
+            if asJson {
+                o = json.object(); o.setStr("tool", "up"); o.setStr("action", "switched-local"); o.setStr("version", norm); o.setStr("installPath", dest)
+                print(o.stringify())
+            } else {
+                print("ok   switched up -> " + norm + " (" + dest + ")")
+            }
+            return 0
+        }
+    }
+
+    raw = tcFetchText(tcReleasesApiUrl())
+    rel = tcParseReleasesJson(raw, targetVer, osName, archName, includePre)
+    if !rel.ok {
+        io.eprintln("up upgrade: failed to check releases: " + rel.err)
+        return 1
+    }
+
+    cmp = tcCompareSemver(rel.version, UP_CURRENT_VERSION)
+    updateAvail = cmp > 0
+    vDest = tcVersionBinPath(rel.version, osName)
+    installDest = path.join(tcInstallDir(), tcBinName(osName))
+
+    if checkOnly {
+        act = "up-to-date"
+        if updateAvail { act = "update-available" }
+        if asJson {
+            o = json.object()
+            o.setStr("tool", "up"); o.setStr("current", UP_CURRENT_VERSION); o.setStr("latest", rel.version)
+            o.setStr("tag", rel.tag); o.setBool("updateAvailable", updateAvail); o.setStr("action", act)
+            o.setStr("url", rel.assetUrl); o.setStr("versionPath", vDest)
+            print(o.stringify())
+        } else if updateAvail {
+            print("info update available: up " + UP_CURRENT_VERSION + " -> " + rel.version + " (" + rel.releaseUrl + ")")
+            print("     run `up upgrade` to install")
+        } else {
+            print("ok   up " + UP_CURRENT_VERSION + " is up to date (latest: " + rel.version + ")")
+        }
+        return 0
+    }
+
+    if targetVer == "latest" && !updateAvail && !forceReinstall && file.exists(vDest) {
+        if asJson {
+            o = json.object(); o.setStr("tool", "up"); o.setStr("current", UP_CURRENT_VERSION); o.setStr("latest", rel.version); o.setStr("action", "up-to-date")
+            print(o.stringify())
+        } else {
+            print("ok   up " + UP_CURRENT_VERSION + " is already up to date")
+        }
+        return 0
+    }
+
+    if dryRun {
+        if asJson {
+            o = json.object()
+            o.setStr("tool", "up"); o.setStr("current", UP_CURRENT_VERSION); o.setStr("target", rel.version)
+            o.setStr("action", "dry-run"); o.setStr("url", rel.assetUrl); o.setStr("versionPath", vDest); o.setStr("installPath", installDest)
+            print(o.stringify())
+        } else {
+            print("plan up " + UP_CURRENT_VERSION + " -> " + rel.version)
+            print("     asset   : " + rel.assetUrl)
+            print("     store   : " + tcVersionDir(rel.version))
+            if !noDefault { print("     active  : " + installDest) }
+        }
+        return 0
+    }
+
+    tmpDir = path.join(file.tempDir(), "up-upgrade-" + str(os.pid()) + "-" + str(time.nowMs()))
+    _ = file.mkdirAll(tmpDir)
+    dlPath = path.join(tmpDir, rel.assetName)
+    if !tcDownloadFile(rel.assetUrl, dlPath) {
+        tcRemoveTree(tmpDir)
+        io.eprintln("up upgrade: failed to download " + rel.assetUrl)
+        return 1
+    }
+
+    if rel.checksumsUrl != "" {
+        sumsPath = path.join(tmpDir, "SHA256SUMS.txt")
+        if tcDownloadFile(rel.checksumsUrl, sumsPath) {
+            expected = tcParseSha256Sums(file.readAll(sumsPath), rel.assetName)
+            if expected != "" {
+                actual = tcComputeFileSha256(dlPath)
+                if actual != "" && actual != expected {
+                    tcRemoveTree(tmpDir)
+                    io.eprintln("up upgrade: SHA256 checksum mismatch for " + rel.assetName)
+                    return 1
+                }
+            }
+        }
+    }
+
+    extDir = path.join(tmpDir, "extract")
+    if !tcExtractArchive(dlPath, extDir) {
+        tcRemoveTree(tmpDir)
+        io.eprintln("up upgrade: failed to extract " + rel.assetName)
+        return 1
+    }
+
+    pkgRoot = tcLocatePackageRoot(extDir, osName)
+    if pkgRoot == "" {
+        tcRemoveTree(tmpDir)
+        io.eprintln("up upgrade: archive did not contain " + tcBinName(osName))
+        return 1
+    }
+
+    bn = tcBinName(osName)
+    srcBin = path.join(path.join(pkgRoot, "bin"), bn)
+    if !file.exists(srcBin) { srcBin = path.join(pkgRoot, bn) }
+    if !tcAtomicPlaceBin(srcBin, vDest, osName) {
+        tcRemoveTree(tmpDir)
+        io.eprintln("up upgrade: failed to install binary into " + vDest)
+        return 1
+    }
+
+    srcRt = path.join(pkgRoot, "runtime")
+    if file.exists(srcRt) && file.isDir(srcRt) {
+        _ = tcCopyDir(srcRt, tcVersionRuntimeDir(rel.version))
+    }
+    srcLib = path.join(pkgRoot, "lib")
+    if file.exists(srcLib) && file.isDir(srcLib) {
+        _ = tcCopyDir(srcLib, tcVersionLibDir(rel.version))
+    }
+    tcRemoveTree(tmpDir)
+
+    finalPath = vDest
+    if !noDefault {
+        actPath = tcActivateVersion(rel.version, osName, true)
+        if actPath != "" { finalPath = actPath }
+    }
+    if doPin {
+        _ = file.writeAll(path.join(tcWorkDir(), ".up-version"), rel.version + "\n")
+    }
+
+    if asJson {
+        o = json.object()
+        o.setStr("tool", "up"); o.setStr("current", UP_CURRENT_VERSION); o.setStr("installed", rel.version)
+        o.setStr("action", "upgraded"); o.setStr("versionDir", tcVersionDir(rel.version)); o.setStr("installPath", finalPath)
+        print(o.stringify())
+    } else {
+        print("ok   installed up " + rel.version + " -> " + finalPath)
+        print("     store: " + tcVersionDir(rel.version))
+    }
+    return 0
+}

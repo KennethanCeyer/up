@@ -1,11 +1,21 @@
 #!/bin/sh
-# Install a prebuilt up compiler release and its LLVM 18 IR runtime onto PATH.
+# Install a prebuilt up compiler release into a versioned store ($UP_HOME/versions/<ver>) and onto PATH.
 set -eu
 
 REPO="${UP_REPO:-KennethanCeyer/up}"
 INSTALL_DIR="${UP_INSTALL_DIR:-$HOME/.local/bin}"
-SHARE_DIR="${UP_SHARE_DIR:-$HOME/.local/share/up}"
+SHARE_DIR="${UP_HOME:-${UP_SHARE_DIR:-$HOME/.local/share/up}}"
 VERSION="${UP_VERSION:-latest}"
+USE_SHIM="${UP_SHIM:-0}"
+DO_PIN="${UP_PIN:-0}"
+
+for arg in "$@"; do
+    case "$arg" in
+        --shim) USE_SHIM=1 ;;
+        --pin) DO_PIN=1 ;;
+        --version=*) VERSION="${arg#--version=}" ;;
+    esac
+done
 
 fetch() {
     url="$1"
@@ -92,6 +102,7 @@ else
         *) TAG="v$VERSION" ;;
     esac
 fi
+VER="${TAG#v}"
 
 ARCHIVE="up-${TAG}-${OS}-${ARCH}.tar.gz"
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
@@ -123,7 +134,8 @@ if fetch "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
     fi
 fi
 
-mkdir -p "$TMP_DIR/extract" "$INSTALL_DIR" "$SHARE_DIR"
+VER_DIR="$SHARE_DIR/versions/$VER"
+mkdir -p "$TMP_DIR/extract" "$INSTALL_DIR" "$SHARE_DIR" "$VER_DIR/bin"
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract"
 
 if [ ! -f "$TMP_DIR/extract/bin/up" ] || [ ! -d "$TMP_DIR/extract/runtime" ]; then
@@ -131,8 +143,18 @@ if [ ! -f "$TMP_DIR/extract/bin/up" ] || [ ! -d "$TMP_DIR/extract/runtime" ]; th
     exit 1
 fi
 
-cp -f "$TMP_DIR/extract/bin/up" "$INSTALL_DIR/up"
-chmod +x "$INSTALL_DIR/up"
+# 1. Populate versioned toolchain store ($UP_HOME/versions/<ver>/)
+cp -f "$TMP_DIR/extract/bin/up" "$VER_DIR/bin/up"
+chmod +x "$VER_DIR/bin/up"
+rm -rf "$VER_DIR/runtime"
+cp -R "$TMP_DIR/extract/runtime" "$VER_DIR/runtime"
+if [ -d "$TMP_DIR/extract/lib" ]; then
+    rm -rf "$VER_DIR/lib"
+    cp -R "$TMP_DIR/extract/lib" "$VER_DIR/lib"
+fi
+printf '%s\n' "$VER" > "$SHARE_DIR/default"
+
+# 2. Sync active runtime/lib and install binary or version-switching shim
 rm -rf "$SHARE_DIR/runtime"
 cp -R "$TMP_DIR/extract/runtime" "$SHARE_DIR/runtime"
 if [ -d "$TMP_DIR/extract/lib" ]; then
@@ -140,8 +162,20 @@ if [ -d "$TMP_DIR/extract/lib" ]; then
     cp -R "$TMP_DIR/extract/lib" "$SHARE_DIR/lib"
 fi
 
+if [ "$USE_SHIM" = "1" ]; then
+    UP_HOME="$SHARE_DIR" UP_INSTALL_DIR="$INSTALL_DIR" "$VER_DIR/bin/up" env --install-shim >/dev/null
+else
+    cp -f "$VER_DIR/bin/up" "$INSTALL_DIR/up.new.$$"
+    chmod +x "$INSTALL_DIR/up.new.$$"
+    mv -f "$INSTALL_DIR/up.new.$$" "$INSTALL_DIR/up"
+fi
+
+if [ "$DO_PIN" = "1" ]; then
+    printf '%s\n' "$VER" > .up-version
+fi
+
 DISPLAY_BIN="$INSTALL_DIR/up"
-DISPLAY_RT="$SHARE_DIR/runtime"
+DISPLAY_RT="$VER_DIR/runtime"
 case "$DISPLAY_BIN" in
     "$HOME"/*) DISPLAY_BIN="~/${DISPLAY_BIN#"$HOME"/}" ;;
 esac
@@ -149,7 +183,7 @@ case "$DISPLAY_RT" in
     "$HOME"/*) DISPLAY_RT="~/${DISPLAY_RT#"$HOME"/}" ;;
 esac
 
-VER_STR=$("$INSTALL_DIR/up" version 2>/dev/null || printf 'up %s' "$TAG")
+VER_STR=$("$VER_DIR/bin/up" version 2>/dev/null || printf 'up %s' "$TAG")
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     printf '\033[1;32mok\033[0m   installed \033[1m%s\033[0m -> \033[36m%s\033[0m (runtime: %s)\n' "$VER_STR" "$DISPLAY_BIN" "$DISPLAY_RT"
 else
