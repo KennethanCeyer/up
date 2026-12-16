@@ -62,11 +62,21 @@ if [ "$OS" = "Darwin" ]; then
         OUT="$OUT_DIR/libup_llvm.dylib"
         LLVM_LIBS="$($LLVM_CFG --libs $LLVM_COMPS --link-static)"
         SYS_LIBS="$($LLVM_CFG --system-libs --link-static)"
+        # Prefer static libzstd.a on macOS so libup_llvm.dylib has zero Homebrew runtime dependency
+        for zcand in /opt/homebrew/opt/zstd/lib/libzstd.a /usr/local/opt/zstd/lib/libzstd.a; do
+            if [ -f "$zcand" ]; then
+                SYS_LIBS="$(printf '%s' "$SYS_LIBS" | sed "s|-lzstd|$zcand|g")"
+                break
+            fi
+        done
+        if [ -d /opt/homebrew/lib ]; then EXTRA_LIB="$EXTRA_LIB -L/opt/homebrew/lib"; fi
+        if [ -d /usr/local/lib ]; then EXTRA_LIB="$EXTRA_LIB -L/usr/local/lib"; fi
         $CXX -std=c++17 -O2 -fPIC -shared \
             $CXXFLAGS $EXTRA_INC "$SRC" \
             $LDFLAGS $EXTRA_LIB $LLD_LIBS $LLVM_LIBS $SYS_LIBS \
             -Wl,-install_name,@rpath/libup_llvm.dylib \
             -o "$OUT"
+        otool -L "$OUT" || true
     fi
     ls -lh "$OUT"
 else
