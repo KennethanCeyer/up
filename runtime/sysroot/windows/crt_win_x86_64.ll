@@ -41,6 +41,9 @@ declare void @ReleaseSRWLockShared(ptr)
 declare void @AcquireSRWLockExclusive(ptr)
 declare void @ReleaseSRWLockExclusive(ptr)
 
+; === Windows x64 floating-point ABI marker ===
+@_fltused   = global i32 1, align 4
+
 ; === Windows PE64 TLS Directory (enables thread_local across threads natively) ===
 @_tls_index = global i32 0, align 4
 @_tls_start = global i8 0, section ".tls", align 1
@@ -48,7 +51,7 @@ declare void @ReleaseSRWLockExclusive(ptr)
 @__xl_a     = constant ptr null, section ".CRT$XLA", align 8
 @__xl_z     = constant ptr null, section ".CRT$XLZ", align 8
 @_tls_used  = constant { ptr, ptr, ptr, ptr, i32, i32 } { ptr @_tls_start, ptr @_tls_end, ptr @_tls_index, ptr @__xl_a, i32 0, i32 0 }, section ".rdata$T", align 8
-@llvm.used  = appending global [3 x ptr] [ ptr @_tls_used, ptr @_tls_start, ptr @_tls_end ], section "llvm.metadata"
+@llvm.used  = appending global [4 x ptr] [ ptr @_tls_used, ptr @_tls_start, ptr @_tls_end, ptr @_fltused ], section "llvm.metadata"
 
 ; === MinGW main() hook ===
 define void @__main() {

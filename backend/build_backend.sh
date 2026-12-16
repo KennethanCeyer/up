@@ -79,6 +79,9 @@ else
     else
         OUT="$OUT_DIR/libup_llvm.so"
         LLVM_LIBS="$($LLVM_CFG --libs core irreader passes target x86 aarch64 webassembly bitreader bitwriter asmparser asmprinter lto --link-static)"
+        if [ ! -f "$LIBDIR/libPolly.a" ]; then
+            LLVM_LIBS="$(printf '%s' "$LLVM_LIBS" | sed 's/-lPollyISL//g; s/-lPolly//g')"
+        fi
         SYS_LIBS="$($LLVM_CFG --system-libs --link-static)"
         $CXX -std=c++17 -O2 -fPIC -shared \
             $CXXFLAGS $EXTRA_INC "$SRC" \
