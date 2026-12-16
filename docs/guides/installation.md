@@ -82,9 +82,3 @@ Verify cryptographic GitHub SLSA provenance on any downloaded artifact:
 ```bash
 gh attestation verify up-v0.2.0-windows-x86_64.msi --repo KennethanCeyer/up
 ```
-
-## Code signing policy
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-- **Committers and reviewers**: [@KennethanCeyer](https://github.com/KennethanCeyer)
