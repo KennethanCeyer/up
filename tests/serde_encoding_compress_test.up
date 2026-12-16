@@ -1,0 +1,358 @@
+# Comprehensive tests for built-in encoding, structured ser/de, and extended compression.
+
+import lexFile from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import irPruneRuntime, irLoadRuntimeRaw from src.ir_prune
+
+test "extended compression codecs: zstd, lz4Frame, lzw, ltz, snappy, xxhash64" {
+    sample = ""
+    for i in range(40) {
+        sample = sample + "{\"id\":" + str(i) + ",\"region\":\"ap-northeast\",\"revenue\":12450.75,\"tags\":[\"up\",\"zstd\",\"ltz\"]}\n"
+    }
+    sample = sample + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+    # XXHash64 deterministic & non-zero
+    h1 = compress.xxhash64(sample)
+    h2 = compress.xxhash64Bytes(bytes.fromStr(sample))
+    assert h1 == h2
+    assert h1 != 0
+
+    # Zstandard (RFC 8878)
+    zc = compress.zstdCompress(sample, 3)
+    assert len(zc) > 0 && len(zc) < len(sample)
+    assert compress.zstdDecompressStr(zc) == sample
+    zcB = compress.zstdCompressBytes(bytes.fromStr(sample), 3)
+    assert compress.zstdDecompress(zcB).toStr() == sample
+    zEmpty = compress.zstdCompress("")
+    assert compress.zstdDecompressStr(zEmpty) == ""
+    zRle = compress.zstdCompress("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ")
+    assert compress.zstdDecompressStr(zRle) == "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+
+    # LZ4 Frame (0x184D2204)
+    l4c = compress.lz4FrameCompress(sample)
+    assert len(l4c) < len(sample)
+    assert compress.lz4FrameDecompressStr(l4c) == sample
+    l4cB = compress.lz4FrameCompressBytes(bytes.fromStr(sample))
+    assert compress.lz4FrameDecompress(l4cB).toStr() == sample
+
+    # LZW
+    lzwC = compress.lzwCompress(sample)
+    assert len(lzwC) < len(sample)
+    assert compress.lzwDecompressStr(lzwC) == sample
+    lzwB = compress.lzwCompressBytes(bytes.fromStr(sample))
+    assert compress.lzwDecompress(lzwB).toStr() == sample
+
+    # LTZ (LTZ1 adaptive Raw/Deflate/MTF+Deflate + CRC32)
+    ltzC = compress.ltzCompress(sample, 6)
+    assert len(ltzC) < len(sample)
+    assert compress.ltzDecompressStr(ltzC) == sample
+    ltzB = compress.ltzCompressBytes(bytes.fromStr(sample), 6)
+    assert compress.ltzDecompress(ltzB).toStr() == sample
+    assert compress.ltzDecompressStr(compress.ltzCompress("")) == ""
+
+    # Snappy
+    snC = compress.snappyCompress(sample)
+    assert len(snC) < len(sample)
+    assert compress.snappyDecompressStr(snC) == sample
+    snB = compress.snappyCompressBytes(bytes.fromStr(sample))
+    assert compress.snappyDecompress(snB).toStr() == sample
+
+    # Error handling on corrupt frames
+    caught = 0
+    try { _ = compress.zstdDecompress(bytes.fromStr("not-zstd")) } catch e { caught += 1 }
+    try { _ = compress.lz4FrameDecompress(bytes.fromStr("not-lz4f")) } catch e { caught += 1 }
+    try { _ = compress.ltzDecompress(bytes.fromStr("not-ltz1")) } catch e { caught += 1 }
+    try { _ = compress.snappyDecompress(bytes.fromStr("\xff\xff\xff")) } catch e { caught += 1 }
+    assert caught == 4
+}
+
+test "built-in encodings: base64, base64url, base32, base58, hex, url, html, utf, varint, zigzag" {
+    b64 = encoding.base64Encode("Hello, up!")
+    assert b64 == "SGVsbG8sIHVwIQ=="
+    assert encoding.base64Decode(b64) == "Hello, up!"
+    assert encoding.base64DecodeBytes(b64).toStr() == "Hello, up!"
+    assert encoding.base64EncodeBytes(bytes.fromStr("Hello, up!")) == b64
+
+    b64u = encoding.base64UrlEncode("a+b/c=?")
+    assert !b64u.contains("+") && !b64u.contains("/") && !b64u.contains("=")
+    assert encoding.base64UrlDecode(b64u) == "a+b/c=?"
+    assert encoding.base64UrlDecodeBytes(encoding.base64UrlEncodeBytes(bytes.fromStr("bin"))).toStr() == "bin"
+
+    b32 = encoding.base32Encode("foobar")
+    assert b32 == "MZXW6YTBOI======"
+    assert encoding.base32Decode(b32) == "foobar"
+    assert encoding.base32DecodeBytes(encoding.base32EncodeBytes(bytes.fromStr("abc"))).toStr() == "abc"
+
+    b58 = encoding.base58Encode("Hello World")
+    assert encoding.base58Decode(b58) == "Hello World"
+    assert encoding.base58DecodeBytes(encoding.base58EncodeBytes(bytes.fromStr("key"))).toStr() == "key"
+
+    hx = encoding.hexEncode("up!")
+    assert hx == "757021"
+    assert encoding.hexDecode(hx) == "up!"
+    assert encoding.hexDecodeBytes(encoding.hexEncodeBytes(bytes.fromStr("AB"))).toStr() == "AB"
+
+    ue = encoding.urlEncode("hello world&a=1")
+    assert ue == "hello%20world%26a%3D1"
+    assert encoding.urlDecode(ue) == "hello world&a=1"
+    qp = encoding.queryParse("?name=Ada+Lovelace&lang=up&ver=2")
+    assert qp["name"].asStr() == "Ada Lovelace"
+    assert qp["lang"].asStr() == "up"
+    qs = encoding.queryStringify(qp)
+    assert qs.contains("lang=up") && qs.contains("ver=2")
+
+    he = encoding.htmlEscape("<div title=\"a&b\">'ok'</div>")
+    assert he.contains("&lt;div") && he.contains("&amp;") && he.contains("&quot;")
+    assert encoding.htmlUnescape(he) == "<div title=\"a&b\">'ok'</div>"
+
+    assert encoding.utf8Valid("hello world")
+    assert encoding.utf8Len("abc") == 3
+    u16 = encoding.utf16LeEncode("up-2026")
+    assert len(u16) == 14
+    assert encoding.utf16LeDecode(u16) == "up-2026"
+    l1 = encoding.latin1Encode("cafe")
+    assert encoding.latin1Decode(l1) == "cafe"
+
+    vi = encoding.varintEncode(300)
+    assert encoding.varintDecode(vi) == 300
+    zz = encoding.zigzagEncode(-42)
+    assert zz == 83 && encoding.zigzagDecode(zz) == -42
+}
+
+test "structured serde: jsonl, csv, tsv" {
+    jl = "{\"a\":1,\"name\":\"x\"}\n\n{\"a\":2,\"name\":\"y\"}\n"
+    assert jsonl.count(jl) == 2
+    parsed = jsonl.parse(jl)
+    assert parsed.len() == 2
+    assert parsed[0]["a"].asInt() == 1 && parsed[1]["name"].asStr() == "y"
+    outJl = jsonl.stringify(parsed)
+    assert jsonl.count(outJl) == 2
+
+    rawCsv = "name,age,score,active,note\n\"Ada, Countess\",36,99.5,true,\"Line 1\nLine \"\"2\"\"\"\nAlan,41,98.25,false,plain\n"
+    rows = csv.parse(rawCsv)
+    assert rows.len() == 3
+    assert rows[1][0].asStr() == "Ada, Countess"
+    assert rows[1][4].asStr() == "Line 1\nLine \"2\""
+
+    recs = csv.parseRecords(rawCsv)
+    assert recs.len() == 2 && recs[0]["name"].asStr() == "Ada, Countess"
+
+    typed = csv.parseTyped(rawCsv)
+    assert typed[0]["age"].asInt() == 36
+    assert typed[0]["score"].asFloat() > 99.4 && typed[0]["score"].asFloat() < 99.6
+    assert typed[0]["active"].asBool() == true
+    assert typed[1]["active"].asBool() == false
+
+    csvOut = csv.stringify(typed)
+    reParsed = csv.parseTyped(csvOut)
+    assert reParsed.len() == 2 && reParsed[1]["age"].asInt() == 41
+
+    tsv = csv.stringifyTsv(rows)
+    assert csv.parseTsv(tsv).len() == 3
+}
+
+test "structured serde: toml, yaml, ini, xml" {
+    tRaw = "# config\ntitle = \"up.data\"\nport = 8_080\npi = 3.14\nenabled = true\ntags = [\"fast\", \"native\"]\n\n[db]\nhost = \"127.0.0.1\"\nmeta = { pool = 16, tls = true }\n\n[[workers]]\nname = \"w1\"\nthreads = 4\n\n[[workers]]\nname = \"w2\"\nthreads = 8\n"
+    t = toml.parse(tRaw)
+    assert t["title"].asStr() == "up.data"
+    assert t["port"].asInt() == 8080
+    assert t["enabled"].asBool() == true
+    assert t["db"]["meta"]["pool"].asInt() == 16
+    assert t["workers"].len() == 2 && t["workers"][1]["threads"].asInt() == 8
+    tOut = toml.stringify(t)
+    t2 = toml.parse(tOut)
+    assert t2["db"]["host"].asStr() == "127.0.0.1" && t2["workers"].len() == 2
+
+    yRaw = "name: upnote\nversion: 1\npi: 3.5\nactive: true\nempty: null\nflow: [1, 2, 3]\ndefaults: &def\n  retries: 3\nserver:\n  host: localhost\n  ports:\n    - 8080\n    - 8443\n  items:\n    - id: 1\n      label: alpha\n    - id: 2\n      label: beta\ncopy: *def\n"
+    y = yaml.parse(yRaw)
+    assert y["name"].asStr() == "upnote"
+    assert y["version"].asInt() == 1
+    assert y["active"].asBool() == true && y["empty"].isNull()
+    assert y["flow"].len() == 3 && y["flow"][2].asInt() == 3
+    assert y["server"]["ports"][1].asInt() == 8443
+    assert y["server"]["items"][1]["label"].asStr() == "beta"
+    assert y["copy"]["retries"].asInt() == 3
+    yOut = yaml.stringify(y)
+    y2 = yaml.parse(yOut)
+    assert y2["name"].asStr() == "upnote" && y2["server"]["host"].asStr() == "localhost"
+
+    iniRaw = "app = up\n\n[network]\nhost = 127.0.0.1\nport = 9000\n"
+    iniV = ini.parse(iniRaw)
+    assert iniV["app"].asStr() == "up" && iniV["network"]["port"].asInt() == 9000
+    iniOut = ini.stringify(iniV)
+    assert ini.parse(iniOut)["network"]["host"].asStr() == "127.0.0.1"
+
+    xmlRaw = "<?xml version=\"1.0\"?><root id=\"42\"><item k=\"a&amp;b\">Hello &lt;up&gt;</item><empty/></root>"
+    x = xml.parse(xmlRaw)
+    assert x["tag"].asStr() == "root" && x["attrs"]["id"].asStr() == "42"
+    assert x["children"].len() == 2
+    assert x["children"][0]["text"].asStr() == "Hello <up>"
+    assert x["children"][0]["attrs"]["k"].asStr() == "a&b"
+    xOut = xml.stringify(x)
+    assert xml.parse(xOut)["children"][0]["text"].asStr() == "Hello <up>"
+}
+
+test "structured serde: xlsx, msgpack, cbor" {
+    wb = json.object()
+    sh1 = json.parse("[[\"Region\",\"Units\",\"Revenue\",\"Active\"],[\"APAC\",120,4500.5,true],[\"EMEA\",85,3100.25,false]]")
+    sh2 = json.parse("[[\"Metric\",\"Value\"],[\"Total\",7600.75]]")
+    wb.set("Sales", sh1)
+    wb.set("Summary", sh2)
+
+    xlsxBytes = xlsx.write(wb)
+    assert len(xlsxBytes) > 100
+    names = xlsx.sheetNames(xlsxBytes)
+    assert len(names) == 2 && names[0] == "Sales" && names[1] == "Summary"
+
+    sales = xlsx.readSheet(xlsxBytes, "Sales")
+    assert sales.len() == 3
+    assert sales[0][0].asStr() == "Region"
+    assert sales[1][1].asInt() == 120
+    assert sales[1][2].asFloat() > 4500.4 && sales[1][2].asFloat() < 4500.6
+    assert sales[1][3].asBool() == true && sales[2][3].asBool() == false
+
+    full = xlsx.read(xlsxBytes)
+    assert full["sheets"].len() == 2 && full["data"]["Summary"][1][1].asFloat() > 7600.7
+
+    single = xlsx.writeSheet("Only", sh2)
+    assert xlsx.readSheet(single, "Only")[1][0].asStr() == "Total"
+
+    payload = json.parse("{\"ok\":true,\"neg\":-123456,\"big\":9876543210,\"pi\":3.14159,\"none\":null,\"list\":[1,\"two\",{\"k\":\"v\"}]}")
+    mp = msgpack.encode(payload)
+    assert len(mp) > 0 && len(mp) < len(json.stringify(payload))
+    mpDec = msgpack.decode(mp)
+    assert mpDec["ok"].asBool() == true && mpDec["neg"].asInt() == -123456 && mpDec["big"].asInt() == 9876543210
+    assert mpDec["none"].isNull() && mpDec["list"][2]["k"].asStr() == "v"
+
+    cb = cbor.encode(payload)
+    assert len(cb) > 0 && len(cb) < len(json.stringify(payload))
+    cbDec = cbor.decode(cb)
+    assert cbDec["ok"].asBool() == true && cbDec["neg"].asInt() == -123456 && cbDec["big"].asInt() == 9876543210
+    assert cbDec["none"].isNull() && cbDec["list"][2]["k"].asStr() == "v"
+}
+
+test "in-process compiler coverage: encoding, serde, and extended compression codegen" {
+    src = """
+func demo() {
+    b = bytes.fromStr("hello")
+    _ = compress.xxhash64("hello")
+    _ = compress.xxhash64(b)
+    _ = compress.xxhash64Bytes(b)
+    _ = compress.zstdCompress("hello", 3)
+    _ = compress.zstdCompress(b, 3)
+    _ = compress.zstdCompressBytes(b, 3)
+    _ = compress.zstdDecompress(b)
+    _ = compress.zstdDecompressStr(b)
+    _ = compress.lz4FrameCompress("hello")
+    _ = compress.lz4FrameCompress(b)
+    _ = compress.lz4FrameCompressBytes(b)
+    _ = compress.lz4FrameDecompress(b)
+    _ = compress.lz4FrameDecompressStr(b)
+    _ = compress.lzwCompress("hello")
+    _ = compress.lzwCompress(b)
+    _ = compress.lzwCompressBytes(b)
+    _ = compress.lzwDecompress(b)
+    _ = compress.lzwDecompressStr(b)
+    _ = compress.ltzCompress("hello", 6)
+    _ = compress.ltzCompress(b, 6)
+    _ = compress.ltzCompressBytes(b, 6)
+    _ = compress.ltzDecompress(b)
+    _ = compress.ltzDecompressStr(b)
+    _ = compress.snappyCompress("hello")
+    _ = compress.snappyCompress(b)
+    _ = compress.snappyCompressBytes(b)
+    _ = compress.snappyDecompress(b)
+    _ = compress.snappyDecompressStr(b)
+
+    _ = encoding.base64Encode("a")
+    _ = encoding.base64Encode(b)
+    _ = encoding.base64EncodeBytes(b)
+    _ = encoding.base64Decode("YQ==")
+    _ = encoding.base64DecodeBytes("YQ==")
+    _ = encoding.base64UrlEncode("a")
+    _ = encoding.base64UrlEncode(b)
+    _ = encoding.base64UrlEncodeBytes(b)
+    _ = encoding.base64UrlDecode("YQ")
+    _ = encoding.base64UrlDecodeBytes("YQ")
+    _ = encoding.base32Encode("a")
+    _ = encoding.base32Encode(b)
+    _ = encoding.base32EncodeBytes(b)
+    _ = encoding.base32Decode("ME======")
+    _ = encoding.base32DecodeBytes("ME======")
+    _ = encoding.base58Encode("a")
+    _ = encoding.base58Encode(b)
+    _ = encoding.base58EncodeBytes(b)
+    _ = encoding.base58Decode("2g")
+    _ = encoding.base58DecodeBytes("2g")
+    _ = encoding.hexEncode("a")
+    _ = encoding.hexEncode(b)
+    _ = encoding.hexEncodeBytes(b)
+    _ = encoding.hexDecode("61")
+    _ = encoding.hexDecodeBytes("61")
+    _ = encoding.urlEncode("a b")
+    _ = encoding.urlDecode("a%20b")
+    q = encoding.queryParse("a=1")
+    _ = encoding.queryStringify(q)
+    _ = encoding.htmlEscape("<b>")
+    _ = encoding.htmlUnescape("&lt;b&gt;")
+    _ = encoding.utf8Valid("ok")
+    _ = encoding.utf8Len("ok")
+    u16 = encoding.utf16LeEncode("ok")
+    _ = encoding.utf16LeDecode(u16)
+    l1 = encoding.latin1Encode("ok")
+    _ = encoding.latin1Decode(l1)
+    vi = encoding.varintEncode(300)
+    _ = encoding.varintDecode(vi)
+    zz = encoding.zigzagEncode(-5)
+    _ = encoding.zigzagDecode(zz)
+
+    jl = jsonl.parse("{}\n")
+    _ = jsonl.stringify(jl)
+    _ = jsonl.count("{}\n")
+    c1 = csv.parse("a,b\n1,2\n", ",")
+    _ = csv.parseRecords("a,b\n1,2\n", ",")
+    _ = csv.parseTyped("a,b\n1,2\n", ",")
+    _ = csv.stringify(c1, ",")
+    t1 = csv.parseTsv("a\tb\n1\t2\n")
+    _ = csv.stringifyTsv(t1)
+    tm = toml.parse("a = 1\n")
+    _ = toml.stringify(tm)
+    ym = yaml.parse("a: 1\n")
+    _ = yaml.stringify(ym)
+    in1 = ini.parse("a = 1\n")
+    _ = ini.stringify(in1)
+    xm = xml.parse("<a/>")
+    _ = xml.stringify(xm)
+    xb = xlsx.write(tm)
+    _ = xlsx.writeSheet("S", c1)
+    _ = xlsx.read(xb)
+    _ = xlsx.readSheet(xb, "S")
+    _ = xlsx.sheetNames(xb)
+    mp = msgpack.encode(tm)
+    _ = msgpack.decode(mp)
+    cb = cbor.encode(tm)
+    _ = cbor.decode(cb)
+}
+"""
+    p = Parser(lexFile(src, "serde_cov.up"))
+    p.parseProgram()
+    assert len(p.errs) == 0
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assert len(tc.errs) == 0
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "serde_cov.up", 0)
+    ir = cg.generate()
+    assert ir.contains("@up_comp2_zstd_compress_str")
+    assert ir.contains("@up_serde_xlsx_write")
+    assert ir.contains("@up_enc_b58_enc_str")
+    rawRt = irLoadRuntimeRaw(false)
+    assert rawRt.contains("@up_serde_yaml_parse")
+    pruned = irPruneRuntime(ir, false)
+    assert pruned.contains("@up_serde_cbor_encode")
+}
+

@@ -1,6 +1,6 @@
 # Built-in Compression (`compress`)
 
-`up` ships with a self-contained, zero-dependency `compress` standard library module (`runtime/compress.ll`). All algorithms run natively via LLVM 18 with deterministic scope-based cleanup (0-byte leak verified) across Linux (glibc & musl), macOS, Windows, and WebAssembly (`wasm32-wasi`).
+`up` ships with a self-contained `compress` standard library module (`runtime/compress.ll` and `runtime/compress_ext.ll`). All codecs compile to native LLVM 18 machine code with scope-based memory cleanup across Linux (glibc and musl), macOS, Windows, and WebAssembly (`wasm32-wasi`), with no external C libraries required.
 
 ## Import
 
@@ -10,22 +10,26 @@ import bytes
 import file
 ```
 
-## Supported Formats & Checksums
+## Supported Formats and Checksums
 
 | Category | Standard / Format | Functions |
 | --- | --- | --- |
-| **Checksums** | IEEE 802.3 CRC-32, RFC 1950 Adler-32 | `crc32`, `crc32Bytes`, `adler32`, `adler32Bytes` |
-| **Raw Deflate** | RFC 1951 (Stored, Fixed & Dynamic Huffman inflate; LZ77 hash-chain deflate levels 0–9) | `deflate`, `deflateBytes`, `inflate`, `inflateStr` |
-| **Zlib** | RFC 1950 (header + Adler-32 verification) | `zlibCompress`, `zlibCompressBytes`, `zlibDecompress`, `zlibDecompressStr` |
-| **Gzip** | RFC 1952 (FEXTRA/FNAME/FCOMMENT/FHCRC + CRC-32/ISIZE verification) | `gzipCompress`, `gzipCompressBytes`, `gzipDecompress`, `gzipDecompressStr` |
-| **LZ4 Block** | High-throughput LZ4 block compression | `lz4Compress`, `lz4CompressBytes`, `lz4Decompress`, `lz4DecompressStr` |
-| **RLE** | PackBits-style run-length encoding | `rleEncode`, `rleDecode` |
-| **ZIP Archive** | PKZIP (Store & Deflate, CRC-32 verified) | `zipPack`, `zipList`, `zipExtract` |
-| **TAR Archive** | POSIX `ustar` archive (composable with `gzip` for `.tar.gz`) | `tarPack`, `tarList`, `tarExtract` |
+| Checksums | IEEE 802.3 CRC-32, RFC 1950 Adler-32, XXHash64 | `crc32`, `crc32Bytes`, `adler32`, `adler32Bytes`, `xxhash64`, `xxhash64Bytes` |
+| Raw Deflate | RFC 1951 (Stored, Fixed, and Dynamic Huffman inflate; LZ77 hash-chain deflate levels 0 to 9) | `deflate`, `deflateBytes`, `inflate`, `inflateStr` |
+| Zlib | RFC 1950 (header and Adler-32 verification) | `zlibCompress`, `zlibCompressBytes`, `zlibDecompress`, `zlibDecompressStr` |
+| Gzip | RFC 1952 (header flags plus CRC-32 and ISIZE verification) | `gzipCompress`, `gzipCompressBytes`, `gzipDecompress`, `gzipDecompressStr` |
+| Zstandard | RFC 8878 (Raw, RLE, and FSE/Huffman compressed blocks with XXHash64 checksum) | `zstdCompress`, `zstdCompressBytes`, `zstdDecompress`, `zstdDecompressStr` |
+| LZ4 Block and Frame | Raw LZ4 block and official `0x184D2204` LZ4 Frame with XXH32 checksum | `lz4Compress`, `lz4CompressBytes`, `lz4Decompress`, `lz4DecompressStr`, `lz4FrameCompress`, `lz4FrameCompressBytes`, `lz4FrameDecompress`, `lz4FrameDecompressStr` |
+| LTZ | `LTZ1` adaptive framed codec (raw, Deflate, or MTF plus Deflate with CRC-32 footer) | `ltzCompress`, `ltzCompressBytes`, `ltzDecompress`, `ltzDecompressStr` |
+| LZW | Variable-width 9 to 12 bit LZW with clear and end codes | `lzwCompress`, `lzwCompressBytes`, `lzwDecompress`, `lzwDecompressStr` |
+| Snappy | Standard Snappy raw block format | `snappyCompress`, `snappyCompressBytes`, `snappyDecompress`, `snappyDecompressStr` |
+| RLE | PackBits run-length encoding | `rleEncode`, `rleDecode` |
+| ZIP Archive | PKZIP (Store and Deflate, CRC-32 verified) | `zipPack`, `zipList`, `zipExtract` |
+| TAR Archive | POSIX `ustar` archive (composable with `gzip` or `zstd`) | `tarPack`, `tarList`, `tarExtract` |
 
 ## Examples
 
-### Gzip & Zlib Compression
+### Gzip, Zstandard, and LTZ Compression
 
 ```up
 import compress
@@ -37,93 +41,55 @@ func main() {
     # RFC 1952 Gzip
     gz = compress.gzipCompress(payload, 6)
     file.writeBytes("sample.txt.gz", gz)
-    restored = compress.gzipDecompressStr(file.readBytes("sample.txt.gz"))
-    assertEq(restored, payload)
+    assert(compress.gzipDecompressStr(file.readBytes("sample.txt.gz")) == payload)
 
-    # RFC 1950 Zlib
-    z = compress.zlibCompress(payload, 9)
-    assertEq(compress.zlibDecompressStr(z), payload)
+    # RFC 8878 Zstandard (interoperable with the standard zstd CLI)
+    zst = compress.zstdCompress(payload, 3)
+    assert(compress.zstdDecompressStr(zst) == payload)
+
+    # LTZ1 adaptive high-ratio frame
+    ltz = compress.ltzCompress(payload, 6)
+    assert(compress.ltzDecompressStr(ltz) == payload)
 }
 ```
 
-### Fast LZ4 Block Compression
+### LZ4 Frame, LZW, and Snappy
 
 ```up
 import compress
 
 func main() {
-    data = "tensor_block_header_0000" * 512
-    packed = compress.lz4Compress(data)
-    unpacked = compress.lz4DecompressStr(packed)
-    assertEq(unpacked, data)
+    data = "column_chunk_header_0000" * 256
+
+    l4 = compress.lz4FrameCompress(data)
+    assert(compress.lz4FrameDecompressStr(l4) == data)
+
+    lw = compress.lzwCompress(data)
+    assert(compress.lzwDecompressStr(lw) == data)
+
+    sn = compress.snappyCompress(data)
+    assert(compress.snappyDecompressStr(sn) == data)
 }
 ```
 
-### Creating and Extracting `.zip` and `.tar.gz` Archives
+### ZIP and TAR Archives
 
 ```up
 import compress
 import bytes
 
 func main() {
-    names = ["README.txt", "config/app.json"]
-    files = [
-        bytes.fromStr("up built-in archive support\n"),
-        bytes.fromStr("{\"version\":\"0.1.0\"}\n")
-    ]
+    names = ["hello.txt", "nested/config.toml"]
+    contents = [bytes.fromStr("hello\n"), bytes.fromStr("port = 8080\n")]
 
-    # PKZIP archive with Deflate compression
-    zipBytes = compress.zipPack(names, files, 6)
-    entries = compress.zipList(zipBytes)
-    print(entries[0], compress.zipExtract(zipBytes, "README.txt").toStr())
+    archive = compress.zipPack(names, contents, 6)
+    entries = compress.zipList(archive)
+    assert(len(entries) == 2)
+    assert(compress.zipExtract(archive, "hello.txt").toStr() == "hello\n")
 
-    # POSIX ustar TAR + Gzip (.tar.gz)
-    tarBytes = compress.tarPack(names, files)
-    tgzBytes = compress.gzipCompressBytes(tarBytes, 6)
-    unpackedTar = compress.gzipDecompress(tgzBytes)
-    print(compress.tarExtract(unpackedTar, "config/app.json").toStr())
+    tarBall = compress.tarPack(names, contents)
+    tarGz = compress.gzipCompressBytes(tarBall, 6)
+    restoredTar = compress.gzipDecompress(tarGz)
+    assert(compress.tarExtract(restoredTar, "nested/config.toml").toStr() == "port = 8080\n")
 }
 ```
-
-### Error Handling
-
-All decompressors and archive readers validate headers, bounds, and integrity checksums (Adler-32 / CRC-32). Malformed or truncated streams throw a catchable `Error` cleanly without leaking intermediate buffers:
-
-```up
-import compress
-import bytes
-
-func safeInflate(raw: Bytes) -> str {
-    try {
-        return compress.gzipDecompressStr(raw)
-    } catch e {
-        print("decompression error:", e.message())
-        return ""
-    }
-}
-```
-
-## Binary File I/O Companion APIs
-
-Binary payloads (compressed streams, images, audio, `.npy` arrays, and model weights) can be read and written directly as `Bytes` without NUL-byte truncation:
-
-```up
-import file
-
-raw = file.readBytes("archive.zip")
-header = file.readBytesRange("weights.safetensors", 0, 8)
-written = file.writeBytes("copy.zip", raw)
-```
-
-## Measured Benchmarks
-
-Measured on a 972 KB structured JSON corpus (Linux x86_64, LLVM 18 `-O3` for `up`, CPython 3.12 `zlib`/`gzip`, Node.js 22 `zlib`):
-
-| Operation | `up` (`compress.*`, `-O3`) | Python 3.12 (`zlib`/`gzip`) | Node.js 22 (`zlib`) |
-| --- | ---: | ---: | ---: |
-| **Zlib Compress (level 6)** | **3.95 ms** (246 MB/s) | 6.37 ms (153 MB/s) | 11.13 ms (87 MB/s) |
-| **Zlib Decompress** | 3.92 ms (248 MB/s) | 1.27 ms (768 MB/s) | 3.40 ms (286 MB/s) |
-| **Gzip Compress (level 6)** | 9.89 ms (98 MB/s) | 6.41 ms (152 MB/s) | 3.76 ms (259 MB/s) |
-| **LZ4 Block Compress** | **0.61 ms** (1,594 MB/s) | — | — |
-| **LZ4 Block Decompress** | **2.98 ms** (326 MB/s) | — | — |
-

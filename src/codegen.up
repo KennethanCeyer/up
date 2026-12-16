@@ -180,6 +180,11 @@ class Codegen {
     traceMode: bool
     curTraceFn: bool
     curIsMainFn: bool
+    rtMode: bool
+    rtModTag: str
+    strPrefix: str
+    rtExportSyms: Map<str, str>
+    rtExportInline: Map<str, str>
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -266,6 +271,31 @@ class Codegen {
         this.traceMode = false
         this.curTraceFn = false
         this.curIsMainFn = false
+        this.rtMode = false
+        this.rtModTag = ""
+        this.strPrefix = ".us."
+        this.rtExportSyms = Map<str, str>()
+        this.rtExportInline = Map<str, str>()
+        for ai in range(len(p.annotations)) {
+            an = p.nodes[p.annotations[ai]]
+            if an.s1 == "rt.export" {
+                aparts = an.s2.split("|")
+                if len(aparts) >= 3 && aparts[0] == "func" && aparts[2] != "" {
+                    fnm = aparts[2]
+                    for ak in range(len(an.slist)) {
+                        if ak < len(an.tlist) {
+                            rawVal = an.tlist[ak]
+                            if rawVal.startsWith("s:") { rawVal = rawVal.slice(2, len(rawVal)) }
+                            if an.slist[ak] == "sym" || (an.slist[ak] == "" && ak == 0) {
+                                this.rtExportSyms[fnm] = rawVal
+                            } else if an.slist[ak] == "inline" {
+                                this.rtExportInline[fnm] = rawVal
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for ni in range(len(p.nodes)) {
             if p.nodes[ni].kind == NodeKind.TryCatch {
                 this.wasmHasTryCatch = true
@@ -942,9 +972,39 @@ class Codegen {
         this.allocaBuf.append("\n")
     }
 
+    func fnLlvmSym(fname: str) -> str {
+        if this.rtExportSyms.has(fname) {
+            return "@" + this.rtExportSyms[fname]
+        }
+        if this.rtMode {
+            return "@up_rt_" + this.rtModTag + "_" + fname
+        }
+        return "@u_" + fname
+    }
+
+    func generateRuntimeModule(modTag: str) -> str {
+        this.rtMode = true
+        this.rtModTag = modTag
+        this.strPrefix = ".us_rt_" + modTag + "."
+        this.globs = StrBuf()
+        this.funcs = StrBuf()
+        for i in range(len(this.p.funcs)) {
+            this.emitFunc(this.p.funcs[i])
+        }
+        out = StrBuf()
+        out.append("; === Self-hosted runtime module: runtime/up/" + modTag + ".up ===\n")
+        g = this.globs.str()
+        if g != "" {
+            out.append(g)
+            out.append("\n")
+        }
+        out.append(this.funcs.str())
+        return out.str()
+    }
+
     func internStr(s: str) -> str {
         this.strCnt += 1
-        sym = "@.us." + str(this.strCnt)
+        sym = "@" + this.strPrefix + str(this.strCnt)
         esc = cgIrEscape(s)
         n = len(s) + 1
         this.globs.append(sym + " = private unnamed_addr constant [" + str(n) + " x i8] c\"" + esc + "\\00\", align 1\n")
@@ -2496,10 +2556,14 @@ entry:
         }
 
         hint = ""
-        if !needsSc && !this.curDirectEscape && !this.curTraceFn { hint = " nounwind inlinehint" }
+        if this.rtExportInline.has(fn.s1) && this.rtExportInline[fn.s1] == "always" {
+            hint = " alwaysinline nounwind"
+        } else if !needsSc && !this.curDirectEscape && !this.curTraceFn {
+            hint = " nounwind inlinehint"
+        }
         lnk = "internal"
-        if this.splitMode { lnk = "dso_local" }
-        this.funcs.append("define " + lnk + " " + this.llvmTy(fn.s2) + " @u_" + fn.s1 + "(")
+        if this.splitMode && !this.rtMode { lnk = "dso_local" }
+        this.funcs.append("define " + lnk + " " + this.llvmTy(fn.s2) + " " + this.fnLlvmSym(fn.s1) + "(")
         for i in range(len(fn.slist)) {
             if i > 0 { this.funcs.append(", ") }
             this.funcs.append(this.llvmTy(fn.tlist[i]) + " %p" + str(i))
@@ -2566,24 +2630,43 @@ entry:
         this.curFuncReadOnly = false
         this.roDerefCache = Map<str, str>()
 
-        this.fnScope = this.nextTmp()
-        this.emit(this.fnScope + " = call i32 @up_scope_enter()")
-        this.curScope = this.fnScope
+        lamNeedsSc = false
+        if nd.i1 == 1 {
+            lamNeedsSc = this.opt.exprAllocates(nd.a)
+        } else if nd.a >= 0 {
+            lamNeedsSc = this.opt.needsBlockScope(nd.a)
+        }
+        if lamNeedsSc {
+            this.fnScope = this.nextTmp()
+            this.emit(this.fnScope + " = call i32 @up_scope_enter()")
+            this.curScope = this.fnScope
+        } else {
+            this.fnScope = ""
+            this.curScope = ""
+        }
 
-        # Unpack captured environment variables from slots 1..k of closure handle %__env
-        for ci in range(len(caps)) {
-            cnm = caps[ci]
-            cty = capTypes[ci]
-            lt = this.llvmTy(cty)
-            ep = this.nextTmp()
-            this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 %__env, i64 " + str(ci + 1) + ", i32 " + str(nd.line) + ", i32 1)")
-            raw64 = this.nextTmp()
-            this.emit(raw64 + " = load i64, ptr " + ep + ", !tbaa !20")
-            val = this.fromI64(raw64, cty)
-            ap = this.nextTmp()
-            this.emitAlloca(ap + " = alloca " + lt)
-            this.emit("store " + lt + " " + val + ", ptr " + ap)
-            this.bindVar(cnm, ap, cty, this.curScope)
+        # Unpack captured environment variables from slots 1..k of closure handle %__env with a single deref
+        if len(caps) > 0 {
+            envPay = this.nextTmp()
+            this.emit(envPay + " = call ptr @up_deref_exact(i64 %__env, i32 2147483647, i32 " + str(nd.line) + ", i32 1)")
+            envDp = this.nextTmp()
+            this.emit(envDp + " = getelementptr %UpList, ptr " + envPay + ", i32 0, i32 0")
+            envData = this.nextTmp()
+            this.emit(envData + " = load ptr, ptr " + envDp + ", !tbaa !15")
+            for ci in range(len(caps)) {
+                cnm = caps[ci]
+                cty = capTypes[ci]
+                lt = this.llvmTy(cty)
+                ep = this.nextTmp()
+                this.emit(ep + " = getelementptr inbounds i64, ptr " + envData + ", i64 " + str(ci + 1))
+                raw64 = this.nextTmp()
+                this.emit(raw64 + " = load i64, ptr " + ep + ", !tbaa !20")
+                val = this.fromI64(raw64, cty)
+                ap = this.nextTmp()
+                this.emitAlloca(ap + " = alloca " + lt)
+                this.emit("store " + lt + " " + val + ", ptr " + ap)
+                this.bindVar(cnm, ap, cty, this.curScope)
+            }
         }
 
         # Bind lambda parameters %p0..%pN
@@ -2603,19 +2686,23 @@ entry:
             rLlvm = this.llvmTy(retTy)
             if rLlvm != "void" {
                 rv = this.coerceToLlvm(rv, rvTy, rLlvm)
-                if this.isHeapHandle(retTy) {
-                    psc = this.nextTmp()
-                    this.emit(psc + " = call i32 @up_scope_parent(i32 " + this.fnScope + ")")
-                    this.emit("call void @up_promote(i64 " + rv + ", i32 " + psc + ")")
-                } else if this.stripOpt(retTy) == "str" {
-                    psc = this.nextTmp()
-                    this.emit(psc + " = call i32 @up_scope_parent(i32 " + this.fnScope + ")")
-                    this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
+                if this.fnScope != "" {
+                    if this.isHeapHandle(retTy) {
+                        psc = this.nextTmp()
+                        this.emit(psc + " = call i32 @up_scope_parent(i32 " + this.fnScope + ")")
+                        this.emit("call void @up_promote(i64 " + rv + ", i32 " + psc + ")")
+                    } else if this.stripOpt(retTy) == "str" {
+                        psc = this.nextTmp()
+                        this.emit(psc + " = call i32 @up_scope_parent(i32 " + this.fnScope + ")")
+                        this.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
+                    }
                 }
             }
             this.emitCleanupsTo(0)
             this.truncateCleanups(0)
-            this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            if this.fnScope != "" {
+                this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            }
             if rLlvm == "void" {
                 this.emit("ret void")
             } else {
@@ -2629,7 +2716,9 @@ entry:
         if !this.terminated {
             this.emitCleanupsTo(0)
             this.truncateCleanups(0)
-            this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            if this.fnScope != "" {
+                this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            }
             rLlvm = this.llvmTy(retTy)
             if rLlvm == "void" { this.emit("ret void") }
             else { this.emit("ret " + rLlvm + " " + this.nullValForLlvm(rLlvm)) }
@@ -2639,7 +2728,7 @@ entry:
         for i in range(len(nd.slist)) {
             this.funcs.append(", " + this.llvmTy(nd.tlist[i]) + " %p" + str(i))
         }
-        this.funcs.append(") {\nentry:\n")
+        this.funcs.append(") inlinehint {\nentry:\n")
         this.funcs.append(this.allocaBuf.str())
         this.funcs.append("  br label %body\nbody:\n")
         this.funcs.append(this.body.str())
@@ -2694,10 +2783,14 @@ entry:
         pts = upFnParamTypes(fnTy)
         retTy = upFnRetType(fnTy)
         rLlvm = this.llvmTy(retTy)
-        ep = this.nextTmp()
-        this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + closH + ", i64 0, i32 " + str(line) + ", i32 1)")
+        cpay = this.nextTmp()
+        this.emit(cpay + " = call ptr @up_deref_exact(i64 " + closH + ", i32 2147483647, i32 " + str(line) + ", i32 1)")
+        cdp = this.nextTmp()
+        this.emit(cdp + " = getelementptr %UpList, ptr " + cpay + ", i32 0, i32 0")
+        cdat = this.nextTmp()
+        this.emit(cdat + " = load ptr, ptr " + cdp + ", !tbaa !15")
         fnInt = this.nextTmp()
-        this.emit(fnInt + " = load i64, ptr " + ep + ", !tbaa !20")
+        this.emit(fnInt + " = load i64, ptr " + cdat + ", !tbaa !20")
         fnPtr = this.nextTmp()
         this.emit(fnPtr + " = inttoptr i64 " + fnInt + " to ptr")
         argSb = StrBuf()
@@ -2726,10 +2819,14 @@ entry:
         pts = upFnParamTypes(fnTy)
         retTy = upFnRetType(fnTy)
         rLlvm = this.llvmTy(retTy)
-        ep = this.nextTmp()
-        this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + closH + ", i64 0, i32 " + str(line) + ", i32 1)")
+        cpay = this.nextTmp()
+        this.emit(cpay + " = call ptr @up_deref_exact(i64 " + closH + ", i32 2147483647, i32 " + str(line) + ", i32 1)")
+        cdp = this.nextTmp()
+        this.emit(cdp + " = getelementptr %UpList, ptr " + cpay + ", i32 0, i32 0")
+        cdat = this.nextTmp()
+        this.emit(cdat + " = load ptr, ptr " + cdp + ", !tbaa !15")
         fnInt = this.nextTmp()
-        this.emit(fnInt + " = load i64, ptr " + ep + ", !tbaa !20")
+        this.emit(fnInt + " = load i64, ptr " + cdat + ", !tbaa !20")
         fnPtr = this.nextTmp()
         this.emit(fnPtr + " = inttoptr i64 " + fnInt + " to ptr")
         argSb = StrBuf()
@@ -3882,11 +3979,29 @@ entry:
         }
     }
 
+    func collectAssignedVars(nid: int, out: Map<str, int>) -> nil {
+        if nid < 0 { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.VarAssign && n.s1 != "" {
+            out[n.s1] = 1
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.s1 != "" { out[n.s1] = 1 }
+            if n.s2 != "" { out[n.s2] = 1 }
+        }
+        if n.a >= 0 { this.collectAssignedVars(n.a, out) }
+        if n.b >= 0 { this.collectAssignedVars(n.b, out) }
+        if n.c >= 0 { this.collectAssignedVars(n.c, out) }
+        for i in range(len(n.kids)) {
+            this.collectAssignedVars(n.kids[i], out)
+        }
+    }
+
     func emitStmt(id: int) -> nil {
         if id < 0 || this.terminated { return }
         n = this.p.nodes[id]
         if this.curFuncReadOnly && len(this.roDerefCache) > 0 {
-            if n.kind != NodeKind.VarAssign && n.kind != NodeKind.FieldAssign && n.kind != NodeKind.ReturnStmt && n.kind != NodeKind.PassStmt && n.kind != NodeKind.NoErrStmt {
+            if n.kind != NodeKind.VarAssign && n.kind != NodeKind.FieldAssign && n.kind != NodeKind.ReturnStmt && n.kind != NodeKind.PassStmt && n.kind != NodeKind.NoErrStmt && !(n.kind == NodeKind.ForStmt && n.i1 == 0) {
                 this.roDerefCache = Map<str, str>()
             }
         }
@@ -3981,6 +4096,12 @@ entry:
                     }
                     rv = this.coerceToLlvm(rv, rt, lt)
                     this.emit("store " + lt + " " + rv + ", ptr " + ap)
+                    if this.curFuncReadOnly && !this.wasmMode && !vt.endsWith("?") && this.tc.clsIds.has(vt) && !this.tc.cStructs.has(vt) {
+                        eTid = this.tc.clsIds[vt]
+                        ePay = this.nextTmp()
+                        this.emit(ePay + " = call ptr " + this.derefFn(vt) + "(i64 " + rv + ", i32 " + str(eTid) + ", i32 " + str(n.line) + ", i32 1)")
+                        this.roDerefCache[vname + "|" + vt] = ePay
+                    }
                     rhsLn = this.p.nodes[n.a]
                     if rhsLn.kind == NodeKind.Call && upCanonBuiltin(rhsLn.s1) == "list_fill" && len(rhsLn.kids) >= 2 && this.isHoistableListType(vt) {
                         szArg = this.p.nodes[rhsLn.kids[0]]
@@ -4578,8 +4699,27 @@ entry:
             }
             fIvIdx = Map<str, int>()
             fHoisted = List<str>()
+            savedRoFor = Map<str, str>()
+            hasSavedRoFor = false
             if n.i1 == 0 {
                 fHoisted = this.hoistListsBeforeLoop(n.c, n.line, n.s1, fIvIdx)
+                if this.curFuncReadOnly && len(this.roDerefCache) > 0 {
+                    hasSavedRoFor = true
+                    mutVars = Map<str, int>()
+                    this.collectAssignedVars(n.c, mutVars)
+                    mutVars[n.s1] = 1
+                    roKs = this.roDerefCache.keys()
+                    for rki in range(len(roKs)) {
+                        rk = roKs[rki]
+                        savedRoFor[rk] = this.roDerefCache[rk]
+                        bp = rk.indexOf("|")
+                        vn = rk
+                        if bp > 0 { vn = rk.slice(0, bp) }
+                        if mutVars.has(vn) {
+                            this.roDerefCache.delete(rk)
+                        }
+                    }
+                }
             }
             # Check if we can version an innermost pure range loop to eliminate per-iter bounds checks (unlocks AVX2 vectorization!)
             verLists = List<str>()
@@ -4777,6 +4917,24 @@ entry:
                 }
 
                 # Slow fallback loop: exact original checked semantics
+                if this.curFuncReadOnly {
+                    this.roDerefCache = Map<str, str>()
+                    if hasSavedRoFor {
+                        mutVarsS = Map<str, int>()
+                        this.collectAssignedVars(n.c, mutVarsS)
+                        mutVarsS[n.s1] = 1
+                        sKs = savedRoFor.keys()
+                        for ski in range(len(sKs)) {
+                            sk = sKs[ski]
+                            bp = sk.indexOf("|")
+                            vn = sk
+                            if bp > 0 { vn = sk.slice(0, bp) }
+                            if !mutVarsS.has(vn) {
+                                this.roDerefCache[sk] = savedRoFor[sk]
+                            }
+                        }
+                    }
+                }
                 this.body.append(lSlow + ":\n")
                 this.terminated = false
                 idxPs = this.nextTmp()
@@ -4812,6 +4970,10 @@ entry:
                 this.popVarScope()
 
                 this.body.append(lJoin + ":\n")
+                if this.curFuncReadOnly {
+                    if hasSavedRoFor { this.roDerefCache = savedRoFor }
+                    else { this.roDerefCache = Map<str, str>() }
+                }
                 this.unhoistLists(fHoisted)
                 this.inVersionedLoop = false
                 this.terminated = false
@@ -4921,6 +5083,10 @@ entry:
             this.emit("store i64 " + iv3 + ", ptr " + idxP)
             this.emit("br label %" + lc)
             this.body.append(le + ":\n")
+            if this.curFuncReadOnly {
+                if hasSavedRoFor { this.roDerefCache = savedRoFor }
+                else { this.roDerefCache = Map<str, str>() }
+            }
             this.popVarScope()
             this.unhoistLists(fHoisted)
             this.terminated = false
@@ -4987,6 +5153,9 @@ entry:
             return
         }
         if n.kind == NodeKind.ExprStmt {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.StrLit {
+                return
+            }
             this.emitExpr(n.a)
             return
         }
@@ -5006,6 +5175,13 @@ entry:
         }
         # `try { ... } catch e { ... } [finally { ... }]`
         if n.kind == NodeKind.TryCatch {
+            if !this.curTraceFn && !this.curDebugFn && !this.opt.nodeMayThrow(n.a) {
+                this.emitScopedBlock(n.a)
+                if !this.terminated && n.c >= 0 {
+                    this.emitScopedBlock(n.c)
+                }
+                return
+            }
             savedDbgDepth = ""
             if this.curTraceFn {
                 savedDbgDepth = this.nextTmp()
@@ -9149,11 +9325,12 @@ entry:
         if this.tc.fnRets.has(name) { retT = this.tc.fnRets[name] }
         cs = StrBuf()
         res = "0"
+        callSym = this.fnLlvmSym(name)
         if retT == "nil" {
-            cs.append("call void @u_" + name + "(")
+            cs.append("call void " + callSym + "(")
         } else {
             res = this.nextTmp()
-            cs.append(res + " = call " + this.llvmTy(retT) + " @u_" + name + "(")
+            cs.append(res + " = call " + this.llvmTy(retT) + " " + callSym + "(")
         }
         for i in range(len(avals)) {
             if i > 0 { cs.append(", ") }
@@ -9838,6 +10015,674 @@ entry:
                     r = this.nextTmp()
                     this.emit(r + " = call i64 @up_comp_tar_extract(i64 " + ah + ", ptr " + nm + ")")
                     this.lastType = "Bytes"
+                    return r
+                }
+                if m == "xxhash64" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" {
+                        this.emit(r + " = call i64 @up_comp2_xxhash64_bytes(i64 " + s + ")")
+                    } else {
+                        this.emit(r + " = call i64 @up_comp2_xxhash64_str(ptr " + s + ")")
+                    }
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "xxhash64_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_xxhash64_bytes(i64 " + bh + ")")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "zstd_compress" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    lvl = "3"
+                    if len(n.kids) >= 2 { lvl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    if st == "Bytes" {
+                        this.emit(r + " = call i64 @up_comp2_zstd_compress_bytes(i64 " + s + ", i64 " + lvl + ")")
+                    } else {
+                        this.emit(r + " = call i64 @up_comp2_zstd_compress_str(ptr " + s + ", i64 " + lvl + ")")
+                    }
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "zstd_compress_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    lvl = "3"
+                    if len(n.kids) >= 2 { lvl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_zstd_compress_bytes(i64 " + bh + ", i64 " + lvl + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "zstd_decompress" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_zstd_decompress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "zstd_decompress_str" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_comp2_zstd_decompress_str(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "lz4_frame_compress" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" {
+                        this.emit(r + " = call i64 @up_comp2_lz4frame_compress_bytes(i64 " + s + ")")
+                    } else {
+                        this.emit(r + " = call i64 @up_comp2_lz4frame_compress_str(ptr " + s + ")")
+                    }
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "lz4_frame_compress_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_lz4frame_compress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "lz4_frame_decompress" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_lz4frame_decompress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "lz4_frame_decompress_str" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_comp2_lz4frame_decompress_str(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "lzw_compress" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" {
+                        this.emit(r + " = call i64 @up_comp2_lzw_compress_bytes(i64 " + s + ")")
+                    } else {
+                        this.emit(r + " = call i64 @up_comp2_lzw_compress_str(ptr " + s + ")")
+                    }
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "lzw_compress_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_lzw_compress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "lzw_decompress" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_lzw_decompress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "lzw_decompress_str" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_comp2_lzw_decompress_str(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "ltz_compress" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    lvl = "6"
+                    if len(n.kids) >= 2 { lvl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    if st == "Bytes" {
+                        this.emit(r + " = call i64 @up_comp2_ltz_compress_bytes(i64 " + s + ", i64 " + lvl + ")")
+                    } else {
+                        this.emit(r + " = call i64 @up_comp2_ltz_compress_str(ptr " + s + ", i64 " + lvl + ")")
+                    }
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "ltz_compress_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    lvl = "6"
+                    if len(n.kids) >= 2 { lvl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_ltz_compress_bytes(i64 " + bh + ", i64 " + lvl + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "ltz_decompress" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_ltz_decompress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "ltz_decompress_str" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_comp2_ltz_decompress_str(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "snappy_compress" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" {
+                        this.emit(r + " = call i64 @up_comp2_snappy_compress_bytes(i64 " + s + ")")
+                    } else {
+                        this.emit(r + " = call i64 @up_comp2_snappy_compress_str(ptr " + s + ")")
+                    }
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "snappy_compress_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_snappy_compress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "snappy_decompress" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_comp2_snappy_decompress_bytes(i64 " + bh + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "snappy_decompress_str" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_comp2_snappy_decompress_str(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
+            if mod == "encoding" {
+                if m == "b64_enc" || m == "base64_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" { this.emit(r + " = call ptr @up_enc_b64_enc_bytes(i64 " + s + ")") }
+                    else { this.emit(r + " = call ptr @up_enc_b64_enc_str(ptr " + s + ")") }
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base64_encode_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b64_enc_bytes(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "b64_dec" || m == "base64_decode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b64_dec_str(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base64_decode_bytes" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_b64_dec_bytes(ptr " + s + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "base64_url_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" { this.emit(r + " = call ptr @up_enc_b64url_enc_bytes(i64 " + s + ")") }
+                    else { this.emit(r + " = call ptr @up_enc_b64url_enc_str(ptr " + s + ")") }
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base64_url_encode_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b64url_enc_bytes(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base64_url_decode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b64url_dec_str(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base64_url_decode_bytes" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_b64url_dec_bytes(ptr " + s + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "base32_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" { this.emit(r + " = call ptr @up_enc_b32_enc_bytes(i64 " + s + ")") }
+                    else { this.emit(r + " = call ptr @up_enc_b32_enc_str(ptr " + s + ")") }
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base32_encode_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b32_enc_bytes(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base32_decode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b32_dec_str(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base32_decode_bytes" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_b32_dec_bytes(ptr " + s + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "base58_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" { this.emit(r + " = call ptr @up_enc_b58_enc_bytes(i64 " + s + ")") }
+                    else { this.emit(r + " = call ptr @up_enc_b58_enc_str(ptr " + s + ")") }
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base58_encode_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b58_enc_bytes(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base58_decode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_b58_dec_str(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "base58_decode_bytes" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_b58_dec_bytes(ptr " + s + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "hex_enc" || m == "hex_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    st = this.lastType
+                    r = this.nextTmp()
+                    if st == "Bytes" { this.emit(r + " = call ptr @up_enc_hex_enc_bytes(i64 " + s + ")") }
+                    else { this.emit(r + " = call ptr @up_enc_hex_enc_str(ptr " + s + ")") }
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "hex_encode_bytes" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_hex_enc_bytes(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "hex_dec" || m == "hex_decode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_hex_dec_str(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "hex_decode_bytes" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_hex_dec_bytes(ptr " + s + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "url_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_url_enc(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "url_decode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_url_dec(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "query_parse" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_query_parse(ptr " + s + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "query_stringify" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_query_stringify(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "html_escape" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_html_escape(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "html_unescape" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_html_unescape(ptr " + s + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "utf8_valid" {
+                    s = this.emitExpr(n.kids[0])
+                    t0 = this.nextTmp()
+                    this.emit(t0 + " = call i8 @up_enc_utf8_valid(ptr " + s + ")")
+                    r = this.nextTmp()
+                    this.emit(r + " = icmp ne i8 " + t0 + ", 0")
+                    this.lastType = "bool"
+                    return r
+                }
+                if m == "utf8_len" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_utf8_len(ptr " + s + ")")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "utf16_le_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_utf16le_enc(ptr " + s + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "utf16_le_decode" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_utf16le_dec(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "latin1_encode" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_latin1_enc(ptr " + s + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "latin1_decode" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_enc_latin1_dec(i64 " + bh + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "varint_encode" {
+                    v = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_varint_enc(i64 " + v + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "varint_decode" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_varint_dec(i64 " + bh + ")")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "zigzag_encode" {
+                    v = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_zigzag_enc(i64 " + v + ")")
+                    this.lastType = "int"
+                    return r
+                }
+                if m == "zigzag_decode" {
+                    v = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_enc_zigzag_dec(i64 " + v + ")")
+                    this.lastType = "int"
+                    return r
+                }
+            }
+            if mod == "jsonl" {
+                if m == "parse" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_jsonl_parse(ptr " + s + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_serde_jsonl_stringify(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "count" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_jsonl_count(ptr " + s + ")")
+                    this.lastType = "int"
+                    return r
+                }
+            }
+            if mod == "csv" {
+                if m == "parse" {
+                    s = this.emitExpr(n.kids[0])
+                    dl = this.internStr(",")
+                    if len(n.kids) >= 2 { dl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_csv_parse(ptr " + s + ", ptr " + dl + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "parse_records" {
+                    s = this.emitExpr(n.kids[0])
+                    dl = this.internStr(",")
+                    if len(n.kids) >= 2 { dl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_csv_parse_records(ptr " + s + ", ptr " + dl + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "parse_typed" {
+                    s = this.emitExpr(n.kids[0])
+                    dl = this.internStr(",")
+                    if len(n.kids) >= 2 { dl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_csv_parse_typed(ptr " + s + ", ptr " + dl + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify" {
+                    jv = this.emitExpr(n.kids[0])
+                    dl = this.internStr(",")
+                    if len(n.kids) >= 2 { dl = this.emitExpr(n.kids[1]) }
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_serde_csv_stringify(i64 " + jv + ", ptr " + dl + ")")
+                    this.lastType = "str"
+                    return r
+                }
+                if m == "parse_tsv" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_csv_parse_tsv(ptr " + s + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify_tsv" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_serde_csv_stringify_tsv(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
+            if mod == "toml" {
+                if m == "parse" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_toml_parse(ptr " + s + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_serde_toml_stringify(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
+            if mod == "yaml" {
+                if m == "parse" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_yaml_parse(ptr " + s + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_serde_yaml_stringify(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
+            if mod == "xlsx" {
+                if m == "read" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_xlsx_read(i64 " + bh + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "read_sheet" {
+                    bh = this.emitExpr(n.kids[0])
+                    nm = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_xlsx_read_sheet(i64 " + bh + ", ptr " + nm + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "sheet_names" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_xlsx_sheet_names(i64 " + bh + ")")
+                    this.lastType = "List<str>"
+                    return r
+                }
+                if m == "write" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_xlsx_write(i64 " + jv + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "write_sheet" {
+                    nm = this.emitExpr(n.kids[0])
+                    jv = this.emitExpr(n.kids[1])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_xlsx_write_sheet(ptr " + nm + ", i64 " + jv + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+            }
+            if mod == "ini" {
+                if m == "parse" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_ini_parse(ptr " + s + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_serde_ini_stringify(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
+            if mod == "xml" {
+                if m == "parse" {
+                    s = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_xml_parse(ptr " + s + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+                if m == "stringify" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call ptr @up_serde_xml_stringify(i64 " + jv + ")")
+                    this.lastType = "str"
+                    return r
+                }
+            }
+            if mod == "msgpack" {
+                if m == "encode" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_msgpack_encode(i64 " + jv + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "decode" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_msgpack_decode(i64 " + bh + ")")
+                    this.lastType = "Json"
+                    return r
+                }
+            }
+            if mod == "cbor" {
+                if m == "encode" {
+                    jv = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_cbor_encode(i64 " + jv + ")")
+                    this.lastType = "Bytes"
+                    return r
+                }
+                if m == "decode" {
+                    bh = this.emitExpr(n.kids[0])
+                    r = this.nextTmp()
+                    this.emit(r + " = call i64 @up_serde_cbor_decode(i64 " + bh + ")")
+                    this.lastType = "Json"
                     return r
                 }
             }
