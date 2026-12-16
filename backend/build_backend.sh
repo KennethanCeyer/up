@@ -39,10 +39,10 @@ LDFLAGS="$($LLVM_CFG --ldflags)"
 LIBDIR="$($LLVM_CFG --libdir)"
 OS="$(uname -s)"
 
-# Discover extra lld include/lib paths (Homebrew puts lld@18 in its own prefix)
+# Discover extra lld include/lib paths
 EXTRA_INC=""
 EXTRA_LIB=""
-for pfx in /opt/homebrew/opt/lld@18 /usr/local/opt/lld@18 /opt/homebrew/opt/lld /usr/local/opt/lld /usr/lib/llvm-18; do
+for pfx in "$($LLVM_CFG --prefix)" /opt/homebrew/opt/llvm@18 /usr/local/opt/llvm@18 /opt/homebrew/opt/lld /usr/local/opt/lld /usr/lib/llvm-18; do
     if [ -d "$pfx/include/lld" ]; then EXTRA_INC="$EXTRA_INC -I$pfx/include"; fi
     if [ -d "$pfx/lib" ]; then EXTRA_LIB="$EXTRA_LIB -L$pfx/lib"; fi
 done
