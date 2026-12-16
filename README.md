@@ -1,9 +1,7 @@
 <p align="center">
-  <img src="./docs/logo_dark.svg#gh-dark-mode-only" width="144" alt="up logo" />
-  <img src="./docs/logo_light.svg#gh-light-mode-only" width="144" alt="up logo" />
+  <img src="./docs/assets/logo_dark.svg#gh-dark-mode-only" width="348" alt="up logo" />
+  <img src="./docs/assets/logo_light.svg#gh-light-mode-only" width="348" alt="up logo" />
 </p>
-
-<h1 align="center">up</h1>
 
 <p align="center">
   A self-hosted LLVM 18 compiled systems language with scope-based memory, lightweight M:N concurrency, and expressive syntax.
