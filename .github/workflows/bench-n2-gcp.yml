@@ -1,0 +1,294 @@
+name: Ephemeral GCP n2-standard-8 Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or commit SHA) to benchmark"
+        required: false
+        default: "main"
+        type: string
+      suite:
+        description: "Benchmark suite to execute on isolated n2-standard-8"
+        required: false
+        default: "regression"
+        type: choice
+        options:
+          - regression
+          - quick
+          - native
+          - wasm
+          - full
+      bench_only:
+        description: "Optional comma-separated suite filter (e.g. nbody,binary_trees)"
+        required: false
+        default: ""
+        type: string
+      bench_langs:
+        description: "Optional comma-separated languages (e.g. up,c,rust,go)"
+        required: false
+        default: "up,c,rust,go"
+        type: string
+      baseline_ref:
+        description: "Optional baseline ref for regression comparison (used when suite=regression)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: bench-n2-gcp-ephemeral
+  cancel-in-progress: false
+
+jobs:
+  bench-n2:
+    name: Run Isolated n2-standard-8 Benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    env:
+      GCP_PROJECT: ${{ secrets.BENCH_GCP_PROJECT }}
+      GCP_ZONE: ${{ vars.BENCH_GCP_ZONE || 'us-central1-a' }}
+      VM_SA: ${{ secrets.BENCH_GCP_VM_SERVICE_ACCOUNT }}
+      VM_NAME: bench-up-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Validate inputs and required secrets
+        env:
+          WIF_PROVIDER: ${{ secrets.BENCH_GCP_WIF_PROVIDER }}
+          BENCH_SA: ${{ secrets.BENCH_GCP_SERVICE_ACCOUNT }}
+          IN_REF: ${{ inputs.ref }}
+          IN_BASELINE: ${{ inputs.baseline_ref }}
+          IN_ONLY: ${{ inputs.bench_only }}
+          IN_LANGS: ${{ inputs.bench_langs }}
+        run: |
+          set -euo pipefail
+          for v in WIF_PROVIDER BENCH_SA GCP_PROJECT VM_SA; do
+            if [ -z "${!v}" ]; then
+              echo "ERROR: Missing required GitHub secret for ${v}" >&2
+              exit 1
+            fi
+          done
+          if ! [[ "$IN_REF" =~ ^[a-zA-Z0-9._/-]{1,128}$ ]]; then
+            echo "ERROR: Invalid ref input" >&2; exit 1
+          fi
+          if [ -n "$IN_BASELINE" ] && ! [[ "$IN_BASELINE" =~ ^[a-zA-Z0-9._/-]{1,128}$ ]]; then
+            echo "ERROR: Invalid baseline_ref input" >&2; exit 1
+          fi
+          if [ -n "$IN_ONLY" ] && ! [[ "$IN_ONLY" =~ ^[a-z0-9_,]+$ ]]; then
+            echo "ERROR: Invalid bench_only input" >&2; exit 1
+          fi
+          if [ -n "$IN_LANGS" ] && ! [[ "$IN_LANGS" =~ ^[a-z0-9_,]+$ ]]; then
+            echo "ERROR: Invalid bench_langs input" >&2; exit 1
+          fi
+
+      - name: Authenticate to Google Cloud via keyless WIF (OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.BENCH_GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.BENCH_GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Provision ephemeral GCP n2-standard-8 (Intel Ice Lake, auto-delete <= 90m)
+        run: |
+          set -euo pipefail
+          gcloud compute instances create "$VM_NAME" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --machine-type="n2-standard-8" \
+            --min-cpu-platform="Intel Ice Lake" \
+            --image-family="ubuntu-2404-lts-amd64" \
+            --image-project="ubuntu-os-cloud" \
+            --boot-disk-size="60GB" \
+            --boot-disk-type="pd-ssd" \
+            --service-account="$VM_SA" \
+            --scopes="https://www.googleapis.com/auth/logging.write" \
+            --tags="ephemeral-bench" \
+            --labels="purpose=ephemeral-bench,managed-by=github-actions" \
+            --metadata="enable-oslogin=TRUE" \
+            --max-run-duration="5400s" \
+            --instance-termination-action="DELETE" \
+            --quiet
+
+          echo "Waiting for IAP SSH readiness on ${VM_NAME}..."
+          READY=0
+          for i in $(seq 1 30); do
+            if gcloud compute ssh --quiet --tunnel-through-iap \
+              --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$VM_NAME" \
+              --command="echo READY" 2>/dev/null | grep -q "READY"; then
+              READY=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: Timed out waiting for IAP SSH on ${VM_NAME}" >&2
+            exit 1
+          fi
+
+      - name: Execute isolated benchmarks on n2-standard-8
+        env:
+          BENCH_REPO: ${{ github.repository }}
+          BENCH_REF: ${{ inputs.ref }}
+          BENCH_BASELINE: ${{ inputs.baseline_ref }}
+          BENCH_SUITE: ${{ inputs.suite }}
+          BENCH_ONLY: ${{ inputs.bench_only }}
+          BENCH_LANGS: ${{ inputs.bench_langs }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/run-remote-bench.sh <<'REMOTE_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          REPO="$1"
+          REF="$2"
+          SUITE="$3"
+          ONLY="$4"
+          LANGS="$5"
+          BASELINE="$6"
+
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential curl git python3 time ca-certificates xz-utils
+
+          if [ "$SUITE" = "quick" ] || [ "$SUITE" = "native" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "wasm" ]; then
+            sudo apt-get install -y -qq golang-go
+            if ! command -v rustc >/dev/null 2>&1; then
+              curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+          fi
+          if [ "$SUITE" = "wasm" ] || [ "$SUITE" = "full" ]; then
+            if ! command -v node >/dev/null 2>&1; then
+              curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+              sudo apt-get install -y -qq nodejs
+            fi
+          fi
+
+          # Install Zig 0.13.0 for self-hosted up bootstrap
+          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
+          curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
+            | tar -xJ -C "$HOME/.local/opt"
+          ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+          WORK="$HOME/bench-work"
+          OUT="$HOME/bench-out"
+          rm -rf "$WORK" "$OUT"
+          mkdir -p "$WORK" "$OUT"
+
+          git clone "https://github.com/${REPO}.git" "$WORK/up"
+          cd "$WORK/up"
+          git checkout "$REF"
+          COMMIT_SHA="$(git rev-parse --short HEAD)"
+
+          # Build fresh self-hosted up compiler (-O3)
+          sh ./install.sh
+          export UP_RUNTIME_DIR="$PWD/runtime"
+          up build -O3 --no-cache -o "$HOME/.local/bin/up" src/main.up
+          chmod +x "$HOME/.local/bin/up"
+          mkdir -p "$HOME/.local/share/up"
+          rm -rf "$HOME/.local/share/up/runtime"
+          cp -R runtime "$HOME/.local/share/up/runtime"
+          up version
+
+          # Record hardware metadata
+          {
+            echo "commit=${COMMIT_SHA}"
+            echo "ref=${REF}"
+            echo "suite=${SUITE}"
+            echo "machine_type=$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/machine-type | awk -F/ '{print $NF}')"
+            echo "cpu_platform=$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/cpu-platform)"
+            lscpu | grep -E "Model name|CPU\(s\):" || true
+          } | tee "$OUT/hardware.txt"
+
+          # Drop OS page caches before timing
+          sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
+
+          case "$SUITE" in
+            regression)
+              python3 -u benchmarks/perf_regression.py \
+                --up "$HOME/.local/bin/up" \
+                --runtime "$PWD/runtime" \
+                --out "$OUT/regression.json" | tee "$OUT/bench.log"
+              if [ -n "$BASELINE" ]; then
+                git worktree add "$WORK/up-base" "$BASELINE"
+                cd "$WORK/up-base"
+                UP_RUNTIME_DIR="$PWD/runtime" up build -O3 --no-cache -o "$WORK/up-base-bin" src/main.up
+                sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
+                python3 -u "$WORK/up/benchmarks/perf_regression.py" \
+                  --up "$WORK/up-base-bin" \
+                  --runtime "$PWD/runtime" \
+                  --out "$OUT/baseline.json" | tee "$OUT/baseline.log"
+                python3 -u "$WORK/up/benchmarks/perf_regression.py" \
+                  --compare "$OUT/baseline.json" "$OUT/regression.json" \
+                  --threshold 15 | tee "$OUT/compare.log"
+              fi
+              ;;
+            quick)
+              TARGET_SUITES="${ONLY:-nbody,binary_trees,spectral_norm,fannkuch_redux,mandelbrot_mt}"
+              TARGET_LANGS="${LANGS:-up,c,rust,go}"
+              UP_BIN="$HOME/.local/bin/up" BENCH_ONLY="$TARGET_SUITES" BENCH_LANGS="$TARGET_LANGS" BENCH_RUNS=5 \
+                up run benchmarks/run.up | tee "$OUT/bench.log"
+              ;;
+            native)
+              TARGET_SUITES="${ONLY:-nbody,spectral_norm,fannkuch_redux,binary_trees,mandelbrot_mt,thread_scaling}"
+              TARGET_LANGS="${LANGS:-up,c,cpp,rust,go,python}"
+              UP_BIN="$HOME/.local/bin/up" BENCH_ONLY="$TARGET_SUITES" BENCH_LANGS="$TARGET_LANGS" BENCH_RUNS=5 \
+                up run benchmarks/run.up | tee "$OUT/bench.log"
+              ;;
+            wasm)
+              UP_BIN="$HOME/.local/bin/up" up run benchmarks/wasm_run.up | tee "$OUT/bench.log"
+              ;;
+            full)
+              BENCH_STAGES="up" python3 -u benchmarks/run_all_isolated.py | tee "$OUT/bench.log"
+              cp -f benchmarks/results.json "$OUT/results.json" || true
+              ;;
+          esac
+          tar -czf /tmp/bench-out.tar.gz -C "$OUT" .
+          REMOTE_EOF
+          chmod +x /tmp/run-remote-bench.sh
+
+          gcloud compute scp --quiet --tunnel-through-iap \
+            --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+            /tmp/run-remote-bench.sh "${VM_NAME}:/tmp/run-remote-bench.sh"
+
+          gcloud compute ssh --quiet --tunnel-through-iap \
+            --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$VM_NAME" \
+            --command="chmod +x /tmp/run-remote-bench.sh && /tmp/run-remote-bench.sh '${BENCH_REPO}' '${BENCH_REF}' '${BENCH_SUITE}' '${BENCH_ONLY}' '${BENCH_LANGS}' '${BENCH_BASELINE}'"
+
+          mkdir -p /tmp/n2-benchmark-results
+          gcloud compute scp --quiet --tunnel-through-iap \
+            --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+            "${VM_NAME}:/tmp/bench-out.tar.gz" /tmp/bench-out.tar.gz
+          tar -xzf /tmp/bench-out.tar.gz -C /tmp/n2-benchmark-results
+
+          {
+            echo "## Ephemeral GCP n2-standard-8 Benchmark Results"
+            echo ""
+            echo '```text'
+            cat /tmp/n2-benchmark-results/hardware.txt
+            echo '```'
+            echo ""
+            echo '```text'
+            tail -n 120 /tmp/n2-benchmark-results/bench.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        if: always() && hashFiles('/tmp/n2-benchmark-results/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: n2-benchmark-results-${{ inputs.suite }}-${{ github.run_id }}
+          path: /tmp/n2-benchmark-results
+          retention-days: 30
+
+      - name: Delete ephemeral n2-standard-8 VM (always)
+        if: always()
+        run: |
+          gcloud compute instances delete "$VM_NAME" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --quiet || true
