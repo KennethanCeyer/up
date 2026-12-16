@@ -1,9 +1,17 @@
 # Self-hosted up package manager (`up pkg` / `upkg`)
+# Features:
+# - Transitive dependency graph resolution (BFS level-batched with cycle safety & transitive [dev] isolation)
+# - Full SemVer 2.0 range parsing & constraint intersection unification (^, ~, >=, <=, >, <, =, *, .x, compound ranges)
+# - Same-package same-version, canonical URL/path, and commit-SHA deduplication
+# - Nested multi-version coexistence with explicit parent->child edges in Lockfile v2 (`up.lock`)
+# - Reproducible installs (--frozen, --offline, --update, --profile) and graph inspection (`tree`, `check`)
 
 import os
 import file
 import process
 import json
+import crypto
+import time
 
 func pkgShellQuote(s: str) -> str {
     if os.platform() == "windows" {
@@ -29,6 +37,40 @@ func pkgStripTrailingSlash(p: str) -> str {
         out = out.readN(0, len(out) - 1).toStr()
     }
     return out
+}
+
+func pkgCanonPath(p: str) -> str {
+    if p == "" { return "" }
+    full = p.trim().replace("\\", "/")
+    isWinAbs = len(full) >= 2 && full.byteAt(1) == 58
+    if !full.startsWith("/") && !isWinAbs {
+        cwd = os.cwd().replace("\\", "/")
+        if cwd != "" {
+            full = cwd + "/" + full
+        }
+    }
+    parts = full.split("/")
+    stack = List<str>()
+    for i in range(len(parts)) {
+        seg = parts[i]
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if len(stack) > 0 { stack.pop() }
+            continue
+        }
+        stack.push(seg)
+    }
+    if len(stack) == 0 {
+        if full.startsWith("/") { return "/" }
+        return "."
+    }
+    sb = StrBuf()
+    if full.startsWith("/") { sb.append("/") }
+    for i in range(len(stack)) {
+        if i > 0 { sb.append("/") }
+        sb.append(stack[i])
+    }
+    return sb.str()
 }
 
 func pkgCacheRoot() -> str {
@@ -59,6 +101,16 @@ func pkgIsRemoteSpec(spec: str) -> bool {
     return host.contains(".")
 }
 
+func pkgIsRegistryShortSpec(spec: str) -> bool {
+    s = spec.trim()
+    if s == "" { return false }
+    if pkgIsRemoteSpec(s) { return false }
+    if s.startsWith("./") || s.startsWith("../") || s.startsWith("/") || s.startsWith("~") || s.contains("/") || s.contains("\\") {
+        return false
+    }
+    return true
+}
+
 func pkgSplitSpec(spec: str) -> List<str> {
     s = spec.trim()
     base = s
@@ -80,6 +132,12 @@ func pkgSplitSpec(spec: str) -> List<str> {
             base = s.readN(0, atIdx).toStr().trim()
             ref = s.readN(atIdx + 1, len(s) - atIdx - 1).toStr().trim()
         }
+    } else {
+        atIdx = s.indexOf("@")
+        if atIdx > 0 {
+            base = s.readN(0, atIdx).toStr().trim()
+            ref = s.readN(atIdx + 1, len(s) - atIdx - 1).toStr().trim()
+        }
     }
     res = List<str>()
     res.push(base)
@@ -98,19 +156,41 @@ func pkgGitCloneUrl(base: str) -> str {
     return "https://" + b + ".git"
 }
 
-func pkgCacheRelPath(spec: str) -> str {
-    parts = pkgSplitSpec(spec)
-    base = parts[0]
-    ref = parts[1]
-    clean = base
+func pkgSanitizePathToken(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 47 || b == 92 || b == 58 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124 || b == 32 {
+            sb.append("_")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    return sb.str()
+}
+
+func pkgCanonicalRemoteBase(base: str) -> str {
+    clean = base.trim().replace("\\", "/")
+    if clean.startsWith("file://") {
+        fp = clean.readN(7, len(clean) - 7).toStr()
+        if fp.endsWith(".git") {
+            fp = fp.readN(0, len(fp) - 4).toStr()
+        }
+        canonFp = pkgCanonPath(fp)
+        while canonFp.startsWith("/") {
+            canonFp = canonFp.readN(1, len(canonFp) - 1).toStr()
+        }
+        return "local/" + pkgStripTrailingSlash(canonFp)
+    }
     if clean.startsWith("https://") {
         clean = clean.readN(8, len(clean) - 8).toStr()
     } else if clean.startsWith("http://") {
         clean = clean.readN(7, len(clean) - 7).toStr()
     } else if clean.startsWith("ssh://") {
         clean = clean.readN(6, len(clean) - 6).toStr()
-    } else if clean.startsWith("file://") {
-        clean = "local/" + clean.readN(7, len(clean) - 7).toStr()
+        if clean.startsWith("git@") {
+            clean = clean.readN(4, len(clean) - 4).toStr()
+        }
     } else if clean.startsWith("git@") {
         clean = clean.readN(4, len(clean) - 4).toStr()
     }
@@ -130,8 +210,23 @@ func pkgCacheRelPath(spec: str) -> str {
     while norm.startsWith("/") {
         norm = norm.readN(1, len(norm) - 1).toStr()
     }
+    # Normalize host segment to lowercase (e.g. GitHub.com/Org/Repo -> github.com/Org/Repo)
+    slashIdx = norm.indexOf("/")
+    if slashIdx > 0 {
+        host = norm.readN(0, slashIdx).toStr().toLower()
+        rest = norm.readN(slashIdx, len(norm) - slashIdx).toStr()
+        return host + rest
+    }
+    return norm.toLower()
+}
+
+func pkgCacheRelPath(spec: str) -> str {
+    parts = pkgSplitSpec(spec)
+    base = parts[0]
+    ref = parts[1]
+    norm = pkgCanonicalRemoteBase(base)
     if ref != "" {
-        return norm + "@" + ref
+        return norm + "@" + pkgSanitizePathToken(ref)
     }
     return norm
 }
@@ -181,39 +276,716 @@ func pkgLockPath(dir: str) -> str {
     return pkgStripTrailingSlash(dir) + "/up.lock"
 }
 
-func pkgParseManifestDeps(mp: str) -> List<List<str>> {
-    deps = List<List<str>>()
-    if !file.exists(mp) { return deps }
-    raw = file.readAll(mp)
-    lines = raw.split("\n")
-    inDeps = false
-    for i in range(len(lines)) {
-        t = lines[i].trim()
-        if t == "" || t.startsWith("#") { continue }
-        if t.startsWith("[") {
-            inDeps = t == "[dependencies]" || t == "[dev]"
+# ---------------------------------------------------------------------------
+# SemVer 2.0 parsing, comparison, and constraint satisfaction
+# ---------------------------------------------------------------------------
+
+class PkgSemVer {
+    major: int
+    minor: int
+    patch: int
+    pre: str
+    parts: int
+    valid: bool
+
+    func init(maj: int, min: int, pat: int, pre: str, parts: int, valid: bool) {
+        this.major = maj
+        this.minor = min
+        this.patch = pat
+        this.pre = pre
+        this.parts = parts
+        this.valid = valid
+    }
+}
+
+func pkgParseUint(s: str) -> int {
+    t = s.trim()
+    if t == "" { return -1 }
+    val = 0
+    for i in range(len(t)) {
+        b = t.byteAt(i)
+        if b < 48 || b > 57 { return -1 }
+        val = val * 10 + (b - 48)
+    }
+    return val
+}
+
+func pkgParseSemVer(raw: str) -> PkgSemVer {
+    s = raw.trim()
+    if s == "" { return PkgSemVer(0, 0, 0, "", 0, false) }
+    if s.startsWith("v") || s.startsWith("V") {
+        s = s.readN(1, len(s) - 1).toStr()
+    }
+    plusIdx = s.indexOf("+")
+    if plusIdx >= 0 {
+        s = s.readN(0, plusIdx).toStr()
+    }
+    pre = ""
+    dashIdx = s.indexOf("-")
+    if dashIdx >= 0 {
+        pre = s.readN(dashIdx + 1, len(s) - dashIdx - 1).toStr()
+        s = s.readN(0, dashIdx).toStr()
+    }
+    segs = s.split(".")
+    if len(segs) < 1 || len(segs) > 3 {
+        return PkgSemVer(0, 0, 0, "", 0, false)
+    }
+    maj = pkgParseUint(segs[0])
+    if maj < 0 { return PkgSemVer(0, 0, 0, "", 0, false) }
+    min = 0
+    pat = 0
+    if len(segs) >= 2 {
+        min = pkgParseUint(segs[1])
+        if min < 0 { return PkgSemVer(0, 0, 0, "", 0, false) }
+    }
+    if len(segs) >= 3 {
+        pat = pkgParseUint(segs[2])
+        if pat < 0 { return PkgSemVer(0, 0, 0, "", 0, false) }
+    }
+    return PkgSemVer(maj, min, pat, pre, len(segs), true)
+}
+
+func pkgStrCmp(a: str, b: str) -> int {
+    na = len(a)
+    nb = len(b)
+    n = na
+    if nb < n { n = nb }
+    for i in range(n) {
+        ba = a.byteAt(i)
+        bb = b.byteAt(i)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+func pkgSemVerCmp(a: PkgSemVer, b: PkgSemVer) -> int {
+    if a.major != b.major {
+        if a.major < b.major { return -1 }
+        return 1
+    }
+    if a.minor != b.minor {
+        if a.minor < b.minor { return -1 }
+        return 1
+    }
+    if a.patch != b.patch {
+        if a.patch < b.patch { return -1 }
+        return 1
+    }
+    if a.pre == b.pre { return 0 }
+    if a.pre == "" { return 1 }
+    if b.pre == "" { return -1 }
+    pa = a.pre.split(".")
+    pb = b.pre.split(".")
+    n = len(pa)
+    if len(pb) < n { n = len(pb) }
+    for i in range(n) {
+        ia = pkgParseUint(pa[i])
+        ib = pkgParseUint(pb[i])
+        if ia >= 0 && ib >= 0 {
+            if ia < ib { return -1 }
+            if ia > ib { return 1 }
+        } else if ia >= 0 {
+            return -1
+        } else if ib >= 0 {
+            return 1
+        } else {
+            c = pkgStrCmp(pa[i], pb[i])
+            if c != 0 { return c }
+        }
+    }
+    if len(pa) < len(pb) { return -1 }
+    if len(pa) > len(pb) { return 1 }
+    return 0
+}
+
+func pkgIsSemVerRange(ref: str) -> bool {
+    r = ref.trim()
+    if r == "" { return false }
+    if r == "*" || r == "x" || r == "X" { return true }
+    if r.startsWith("^") || r.startsWith("~") || r.startsWith(">") || r.startsWith("<") || r.startsWith("=") {
+        return true
+    }
+    if r.contains(",") || r.contains(" ") || r.contains(".x") || r.contains(".X") || r.contains(".*") {
+        return true
+    }
+    return false
+}
+
+func pkgIsSemVerLike(ref: str) -> bool {
+    if pkgIsSemVerRange(ref) { return true }
+    sv = pkgParseSemVer(ref)
+    return sv.valid
+}
+
+func pkgSemVerSatisfiesAtom(v: PkgSemVer, rawAtom: str) -> bool {
+    a = rawAtom.trim()
+    if a == "" { return true }
+    if a == "*" || a == "x" || a == "X" {
+        return v.pre == ""
+    }
+    if a.startsWith("^") {
+        sub = a.readN(1, len(a) - 1).toStr().trim()
+        lo = pkgParseSemVer(sub)
+        if !lo.valid { return false }
+        if pkgSemVerCmp(v, lo) < 0 { return false }
+        if lo.major > 0 {
+            hi = PkgSemVer(lo.major + 1, 0, 0, "", 3, true)
+            return pkgSemVerCmp(v, hi) < 0
+        }
+        if lo.parts == 1 {
+            hi = PkgSemVer(1, 0, 0, "", 3, true)
+            return pkgSemVerCmp(v, hi) < 0
+        }
+        if lo.minor > 0 {
+            hi = PkgSemVer(0, lo.minor + 1, 0, "", 3, true)
+            return pkgSemVerCmp(v, hi) < 0
+        }
+        if lo.parts == 2 {
+            hi = PkgSemVer(0, 1, 0, "", 3, true)
+            return pkgSemVerCmp(v, hi) < 0
+        }
+        hi = PkgSemVer(0, 0, lo.patch + 1, "", 3, true)
+        return pkgSemVerCmp(v, hi) < 0
+    }
+    if a.startsWith("~") {
+        sub = a.readN(1, len(a) - 1).toStr().trim()
+        lo = pkgParseSemVer(sub)
+        if !lo.valid { return false }
+        if pkgSemVerCmp(v, lo) < 0 { return false }
+        if lo.parts == 1 {
+            hi = PkgSemVer(lo.major + 1, 0, 0, "", 3, true)
+            return pkgSemVerCmp(v, hi) < 0
+        }
+        hi = PkgSemVer(lo.major, lo.minor + 1, 0, "", 3, true)
+        return pkgSemVerCmp(v, hi) < 0
+    }
+    if a.startsWith(">=") {
+        lo = pkgParseSemVer(a.readN(2, len(a) - 2).toStr())
+        if !lo.valid { return false }
+        return pkgSemVerCmp(v, lo) >= 0
+    }
+    if a.startsWith("<=") {
+        hi = pkgParseSemVer(a.readN(2, len(a) - 2).toStr())
+        if !hi.valid { return false }
+        return pkgSemVerCmp(v, hi) <= 0
+    }
+    if a.startsWith(">") {
+        lo = pkgParseSemVer(a.readN(1, len(a) - 1).toStr())
+        if !lo.valid { return false }
+        return pkgSemVerCmp(v, lo) > 0
+    }
+    if a.startsWith("<") {
+        hi = pkgParseSemVer(a.readN(1, len(a) - 1).toStr())
+        if !hi.valid { return false }
+        return pkgSemVerCmp(v, hi) < 0
+    }
+    if a.startsWith("=") {
+        ex = pkgParseSemVer(a.readN(1, len(a) - 1).toStr())
+        if !ex.valid { return false }
+        return pkgSemVerCmp(v, ex) == 0
+    }
+    # Wildcard forms: 1.x, 1.*, 1.2.x, 1.2.*
+    if a.endsWith(".x") || a.endsWith(".X") || a.endsWith(".*") {
+        base = a.readN(0, len(a) - 2).toStr()
+        if base.startsWith("v") || base.startsWith("V") {
+            base = base.readN(1, len(base) - 1).toStr()
+        }
+        segs = base.split(".")
+        if len(segs) == 1 {
+            maj = pkgParseUint(segs[0])
+            if maj < 0 { return false }
+            return v.major == maj
+        }
+        if len(segs) == 2 {
+            maj = pkgParseUint(segs[0])
+            min = pkgParseUint(segs[1])
+            if maj < 0 || min < 0 { return false }
+            return v.major == maj && v.minor == min
+        }
+        return false
+    }
+    # Bare exact SemVer tag (v1.2.3 or 1.2.3)
+    ex = pkgParseSemVer(a)
+    if !ex.valid { return false }
+    if ex.parts == 1 { return v.major == ex.major }
+    if ex.parts == 2 { return v.major == ex.major && v.minor == ex.minor }
+    return pkgSemVerCmp(v, ex) == 0
+}
+
+func pkgSplitConstraintAtoms(expr: str) -> List<str> {
+    atoms = List<str>()
+    rawParts = expr.replace(",", " ").split(" ")
+    i = 0
+    while i < len(rawParts) {
+        tok = rawParts[i].trim()
+        if tok == "" {
+            i += 1
             continue
         }
-        if !inDeps || !t.contains("=") { continue }
+        # Merge operator separated by space like ">= 1.0.0"
+        if (tok == ">=" || tok == "<=" || tok == ">" || tok == "<" || tok == "=" || tok == "^" || tok == "~") && i + 1 < len(rawParts) {
+            nxt = rawParts[i + 1].trim()
+            if nxt != "" {
+                atoms.push(tok + nxt)
+                i += 2
+                continue
+            }
+        }
+        atoms.push(tok)
+        i += 1
+    }
+    return atoms
+}
+
+func pkgSemVerSatisfies(v: PkgSemVer, expr: str) -> bool {
+    if !v.valid { return false }
+    e = expr.trim()
+    if e == "" { return true }
+    if v.pre != "" && !e.contains("-") {
+        return false
+    }
+    atoms = pkgSplitConstraintAtoms(e)
+    for i in range(len(atoms)) {
+        if !pkgSemVerSatisfiesAtom(v, atoms[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func pkgSortSemVerTagsDesc(tags: List<str>) -> List<str> {
+    out = List<str>()
+    for i in range(len(tags)) {
+        out.push(tags[i])
+    }
+    n = len(out)
+    for i in range(1, n) {
+        key = out[i]
+        keyV = pkgParseSemVer(key)
+        j = i - 1
+        while j >= 0 {
+            curV = pkgParseSemVer(out[j])
+            if pkgSemVerCmp(curV, keyV) < 0 {
+                out[j + 1] = out[j]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out[j + 1] = key
+    }
+    return out
+}
+
+func pkgBestTagForConstraints(sortedTagsDesc: List<str>, constraints: List<str>, preferTag: str) -> str {
+    if preferTag != "" {
+        pv = pkgParseSemVer(preferTag)
+        if pv.valid {
+            okAll = true
+            for ci in range(len(constraints)) {
+                if !pkgSemVerSatisfies(pv, constraints[ci]) {
+                    okAll = false
+                    break
+                }
+            }
+            if okAll {
+                for ti in range(len(sortedTagsDesc)) {
+                    tv = pkgParseSemVer(sortedTagsDesc[ti])
+                    if tv.valid && pkgSemVerCmp(tv, pv) == 0 {
+                        return sortedTagsDesc[ti]
+                    }
+                }
+            }
+        }
+    }
+    for ti in range(len(sortedTagsDesc)) {
+        tag = sortedTagsDesc[ti]
+        tv = pkgParseSemVer(tag)
+        if !tv.valid { continue }
+        okAll = true
+        for ci in range(len(constraints)) {
+            if !pkgSemVerSatisfies(tv, constraints[ci]) {
+                okAll = false
+                break
+            }
+        }
+        if okAll { return tag }
+    }
+    return ""
+}
+
+# ---------------------------------------------------------------------------
+# Manifest parsing (`upkg.toml`) with comment & section awareness
+# ---------------------------------------------------------------------------
+
+func pkgStripTomlComment(line: str) -> str {
+    inDbl = false
+    inSgl = false
+    for i in range(len(line)) {
+        b = line.byteAt(i)
+        if b == 34 && !inSgl { inDbl = !inDbl }
+        else if b == 39 && !inDbl { inSgl = !inSgl }
+        else if b == 35 && !inDbl && !inSgl {
+            return line.readN(0, i).toStr()
+        }
+    }
+    return line
+}
+
+func pkgUnquote(s: str) -> str {
+    t = s.trim()
+    if len(t) >= 2 && ((t.startsWith("\"") && t.endsWith("\"")) || (t.startsWith("'") && t.endsWith("'"))) {
+        return t.readN(1, len(t) - 2).toStr()
+    }
+    return t
+}
+
+class PkgManifest {
+    name: str
+    version: str
+    deps: List<List<str>>
+    devDeps: List<List<str>>
+
+    func init() {
+        this.name = ""
+        this.version = "0.1.0"
+        this.deps = List<List<str>>()
+        this.devDeps = List<List<str>>()
+    }
+}
+
+func pkgParseManifest(mp: str) -> PkgManifest {
+    m = PkgManifest()
+    if !file.exists(mp) { return m }
+    raw = file.readAll(mp)
+    lines = raw.split("\n")
+    sec = ""
+    for i in range(len(lines)) {
+        t = pkgStripTomlComment(lines[i]).trim()
+        if t == "" { continue }
+        if t.startsWith("[") && t.endsWith("]") {
+            sec = t
+            continue
+        }
         eqIdx = t.indexOf("=")
         if eqIdx <= 0 { continue }
-        k = t.readN(0, eqIdx).toStr().trim()
-        if len(k) >= 2 && ((k.startsWith("\"") && k.endsWith("\"")) || (k.startsWith("'") && k.endsWith("'"))) {
-            k = k.readN(1, len(k) - 2).toStr()
-        }
-        v = t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim()
-        if len(v) >= 2 && v.startsWith("\"") && v.endsWith("\"") {
-            v = v.readN(1, len(v) - 2).toStr()
-        }
-        if k != "" && v != "" {
+        k = pkgUnquote(t.readN(0, eqIdx).toStr().trim())
+        v = pkgUnquote(t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim())
+        if k == "" || v == "" { continue }
+        if sec == "[package]" {
+            if k == "name" { m.name = v }
+            else if k == "version" { m.version = v }
+        } else if sec == "[dependencies]" {
             pair = List<str>()
             pair.push(k)
             pair.push(v)
-            deps.push(pair)
+            m.deps.push(pair)
+        } else if sec == "[dev]" {
+            pair = List<str>()
+            pair.push(k)
+            pair.push(v)
+            m.devDeps.push(pair)
         }
     }
-    return deps
+    return m
 }
+
+func pkgParseManifestDepsScoped(mp: str, includeDev: bool) -> List<List<str>> {
+    m = pkgParseManifest(mp)
+    out = List<List<str>>()
+    for i in range(len(m.deps)) {
+        out.push(m.deps[i])
+    }
+    if includeDev {
+        for i in range(len(m.devDeps)) {
+            out.push(m.devDeps[i])
+        }
+    }
+    return out
+}
+
+func pkgParseManifestDeps(mp: str) -> List<List<str>> {
+    return pkgParseManifestDepsScoped(mp, true)
+}
+
+# ---------------------------------------------------------------------------
+# Lockfile v2 (`up.lock`) reader & deterministic writer
+# ---------------------------------------------------------------------------
+
+class PkgLockNode {
+    id: str
+    name: str
+    version: str
+    source: str
+    repo: str
+    ref: str
+    commit: str
+    path: str
+    depAliases: List<str>
+    depTargets: List<str>
+
+    func init(id: str) {
+        this.id = id
+        this.name = ""
+        this.version = ""
+        this.source = ""
+        this.repo = ""
+        this.ref = ""
+        this.commit = ""
+        this.path = ""
+        this.depAliases = List<str>()
+        this.depTargets = List<str>()
+    }
+
+    func setDep(alias: str, targetId: str) -> nil {
+        for i in range(len(this.depAliases)) {
+            if this.depAliases[i] == alias {
+                this.depTargets[i] = targetId
+                return
+            }
+        }
+        this.depAliases.push(alias)
+        this.depTargets.push(targetId)
+    }
+
+    func getDep(alias: str) -> str {
+        for i in range(len(this.depAliases)) {
+            if this.depAliases[i] == alias { return this.depTargets[i] }
+        }
+        return ""
+    }
+}
+
+class PkgLockData {
+    version: int
+    rootName: str
+    rootDeps: Map<str, str>
+    nodes: List<PkgLockNode>
+    idToIdx: Map<str, int>
+    pathToId: Map<str, str>
+    exists: bool
+
+    func init() {
+        this.version = 1
+        this.rootName = ""
+        this.rootDeps = Map<str, str>()
+        this.nodes = List<PkgLockNode>()
+        this.idToIdx = Map<str, int>()
+        this.pathToId = Map<str, str>()
+        this.exists = false
+    }
+
+    func addNode(n: PkgLockNode) -> int {
+        idx = len(this.nodes)
+        this.nodes.push(n)
+        this.idToIdx[n.id] = idx
+        if n.path != "" {
+            this.pathToId[pkgCanonPath(n.path)] = n.id
+        }
+        return idx
+    }
+
+    func getNodeIdx(id: str) -> int {
+        if !this.idToIdx.has(id) { return -1 }
+        return this.idToIdx[id]
+    }
+}
+
+func pkgParseTomlStringArray(rawVal: str) -> List<str> {
+    out = List<str>()
+    s = rawVal.trim()
+    if !s.startsWith("[") || !s.endsWith("]") { return out }
+    inner = s.readN(1, len(s) - 2).toStr().trim()
+    if inner == "" { return out }
+    inQ = false
+    cur = StrBuf()
+    for i in range(len(inner)) {
+        b = inner.byteAt(i)
+        if b == 34 {
+            inQ = !inQ
+            continue
+        }
+        if b == 44 && !inQ {
+            item = cur.str().trim()
+            if item != "" { out.push(item) }
+            cur = StrBuf()
+            continue
+        }
+        if inQ {
+            cur.appendByte(byte(b))
+        }
+    }
+    last = cur.str().trim()
+    if last != "" { out.push(last) }
+    return out
+}
+
+func pkgReadLockfile(lockPath: str) -> PkgLockData {
+    ld = PkgLockData()
+    if !file.exists(lockPath) { return ld }
+    ld.exists = true
+    raw = file.readAll(lockPath)
+    lines = raw.split("\n")
+    sec = ""
+    curIdx = -1
+    for i in range(len(lines)) {
+        t = pkgStripTomlComment(lines[i]).trim()
+        if t == "" { continue }
+        if t == "[root]" {
+            sec = "root"
+            curIdx = -1
+            continue
+        }
+        if t == "[[package]]" {
+            sec = "package"
+            curIdx = len(ld.nodes)
+            ld.nodes.push(PkgLockNode(""))
+            continue
+        }
+        eqIdx = t.indexOf("=")
+        if eqIdx <= 0 { continue }
+        k = t.readN(0, eqIdx).toStr().trim()
+        vRaw = t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim()
+        if sec == "" {
+            if k == "version" {
+                vv = pkgParseUint(vRaw)
+                if vv > 0 { ld.version = vv }
+            }
+            continue
+        }
+        if sec == "root" {
+            if k == "name" {
+                ld.rootName = pkgUnquote(vRaw)
+            } else if k == "dependencies" {
+                arr = pkgParseTomlStringArray(vRaw)
+                for ai in range(len(arr)) {
+                    entry = arr[ai]
+                    sp = entry.indexOf("=")
+                    if sp > 0 {
+                        ak = entry.readN(0, sp).toStr().trim()
+                        av = entry.readN(sp + 1, len(entry) - sp - 1).toStr().trim()
+                        if ak != "" && av != "" {
+                            ld.rootDeps[ak] = av
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if sec == "package" && curIdx >= 0 {
+            n = ld.nodes[curIdx]
+            if k == "id" { n.id = pkgUnquote(vRaw) }
+            else if k == "name" { n.name = pkgUnquote(vRaw) }
+            else if k == "version" { n.version = pkgUnquote(vRaw) }
+            else if k == "source" { n.source = pkgUnquote(vRaw) }
+            else if k == "repo" { n.repo = pkgUnquote(vRaw) }
+            else if k == "ref" { n.ref = pkgUnquote(vRaw) }
+            else if k == "commit" { n.commit = pkgUnquote(vRaw) }
+            else if k == "path" { n.path = pkgUnquote(vRaw) }
+            else if k == "dependencies" {
+                arr = pkgParseTomlStringArray(vRaw)
+                for ai in range(len(arr)) {
+                    entry = arr[ai]
+                    sp = entry.indexOf("=")
+                    if sp > 0 {
+                        ak = entry.readN(0, sp).toStr().trim()
+                        av = entry.readN(sp + 1, len(entry) - sp - 1).toStr().trim()
+                        if ak != "" && av != "" {
+                            n.setDep(ak, av)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    # Finalize indices (including v1 compatibility where `id` was absent)
+    for i in range(len(ld.nodes)) {
+        n = ld.nodes[i]
+        if n.id == "" {
+            n.id = n.name + "@" + n.commit
+            if n.name != "" && !ld.rootDeps.has(n.name) {
+                ld.rootDeps[n.name] = n.id
+            }
+        }
+        ld.idToIdx[n.id] = i
+        if n.path != "" {
+            ld.pathToId[pkgCanonPath(n.path)] = n.id
+        }
+    }
+    return ld
+}
+
+func pkgFormatDepsArray(aliases: List<str>, targets: List<str>) -> str {
+    pairs = List<str>()
+    for i in range(len(aliases)) {
+        pairs.push(aliases[i] + " = " + targets[i])
+    }
+    pairs.sort()
+    sb = StrBuf()
+    sb.append("[")
+    for i in range(len(pairs)) {
+        if i > 0 { sb.append(", ") }
+        sb.append("\"")
+        sb.append(pairs[i])
+        sb.append("\"")
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+func pkgFormatRootDepsArray(rootDeps: Map<str, str>) -> str {
+    ks = rootDeps.keys()
+    ks.sort()
+    sb = StrBuf()
+    sb.append("[")
+    for i in range(len(ks)) {
+        if i > 0 { sb.append(", ") }
+        sb.append("\"")
+        sb.append(ks[i])
+        sb.append(" = ")
+        sb.append(rootDeps[ks[i]])
+        sb.append("\"")
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+func pkgRenderLockfile(rootName: str, rootDeps: Map<str, str>, nodes: List<PkgLockNode>) -> str {
+    sb = StrBuf()
+    sb.append(
+        "# Auto-generated by up pkg install. Do not edit manually.\nversion = 2\n\n[root]\nname = \"" +
+        rootName + "\"\ndependencies = " + pkgFormatRootDepsArray(rootDeps) + "\n"
+    )
+
+    ids = List<str>()
+    idMap = Map<str, int>()
+    for i in range(len(nodes)) {
+        ids.push(nodes[i].id)
+        idMap[nodes[i].id] = i
+    }
+    ids.sort()
+    for i in range(len(ids)) {
+        n = nodes[idMap[ids[i]]]
+        sb.append("\n[[package]]\n")
+        sb.append("id = \"" + n.id + "\"\n")
+        sb.append("name = \"" + n.name + "\"\n")
+        if n.version != "" { sb.append("version = \"" + n.version + "\"\n") }
+        sb.append("source = \"" + n.source + "\"\n")
+        if n.repo != "" { sb.append("repo = \"" + n.repo + "\"\n") }
+        if n.ref != "" { sb.append("ref = \"" + n.ref + "\"\n") }
+        if n.commit != "" { sb.append("commit = \"" + n.commit + "\"\n") }
+        sb.append("path = \"" + n.path + "\"\n")
+        sb.append("dependencies = " + pkgFormatDepsArray(n.depAliases, n.depTargets) + "\n")
+    }
+    return sb.str()
+}
+
+# ---------------------------------------------------------------------------
+# Basic manifest CRUD commands (`init`, `add`, `remove`, `list`)
+# ---------------------------------------------------------------------------
 
 func pkgInit(dir: str, name: str) -> int {
     mp = pkgManifestPath(dir)
@@ -322,108 +1094,9 @@ func pkgList(dir: str) -> int {
     return 0
 }
 
-func pkgFetchRemote(spec: str, updateExisting: bool) -> str {
-    parts = pkgSplitSpec(spec)
-    base = parts[0]
-    ref = parts[1]
-    gitUrl = pkgGitCloneUrl(base)
-    destDir = pkgResolveCacheDir(spec)
-    qUrl = pkgShellQuote(gitUrl)
-    qDest = pkgShellQuote(destDir)
-    qParent = pkgShellQuote(pkgParentDir(destDir))
-
-    if !file.exists(destDir + "/.git") {
-        if !file.mkdirAll(pkgParentDir(destDir)) {
-            print("error: failed to create package cache directory:", pkgParentDir(destDir))
-            return ""
-        }
-        isWin = os.platform() == "windows"
-        nullRedir = " 2>/dev/null"
-        if isWin { nullRedir = " 2>NUL" }
-        if file.exists(destDir) {
-            if isWin {
-                process.exec("rmdir /S /Q \"" + destDir.replace("/", "\\") + "\" >NUL 2>&1")
-            } else {
-                process.exec("rm -rf " + qDest)
-            }
-        }
-        rc = 1
-        if ref != "" {
-            qRef = pkgShellQuote(ref)
-            rc = process.exec("git clone --quiet --depth 1 --branch " + qRef + " " + qUrl + " " + qDest + nullRedir)
-            if rc != 0 {
-                if isWin {
-                    process.exec("rmdir /S /Q \"" + destDir.replace("/", "\\") + "\" >NUL 2>&1")
-                } else {
-                    process.exec("rm -rf " + qDest)
-                }
-                rc = process.exec("git clone --quiet " + qUrl + " " + qDest + " && git -C " + qDest + " checkout --quiet " + qRef)
-            }
-        } else {
-            rc = process.exec("git clone --quiet --depth 1 " + qUrl + " " + qDest)
-        }
-        if rc != 0 {
-            print("error: git clone failed for", spec)
-            return ""
-        }
-    } else if updateExisting && ref == "" {
-        if os.platform() == "windows" {
-            process.exec("git -C " + qDest + " pull --quiet --ff-only 2>NUL")
-        } else {
-            process.exec("git -C " + qDest + " pull --quiet --ff-only 2>/dev/null")
-        }
-    }
-    return destDir
-}
-
-func pkgInstall(dir: str, updateExisting: bool) -> int {
-    mp = pkgManifestPath(dir)
-    if !file.exists(mp) {
-        print("upkg.toml not found")
-        return 1
-    }
-    deps = pkgParseManifestDeps(mp)
-    lockBuf = StrBuf()
-    lockBuf.append("# Auto-generated by up pkg install. Do not edit manually.\n")
-    installedCount = 0
-
-    for i in range(len(deps)) {
-        name = deps[i][0]
-        spec = deps[i][1]
-        if pkgIsRemoteSpec(spec) {
-            destDir = pkgFetchRemote(spec, updateExisting)
-            if destDir == "" { return 1 }
-            shaRedir = " 2>/dev/null"
-            if os.platform() == "windows" { shaRedir = " 2>NUL" }
-            sha = process.capture("git -C " + pkgShellQuote(destDir) + " rev-parse HEAD" + shaRedir).trim()
-            lockBuf.append(
-                "\n[[package]]\nname = \"" + name + "\"\nsource = \"" + spec + "\"\ncommit = \"" + sha + "\"\npath = \"" + destDir + "\"\n"
-            )
-            shortSha = sha
-            if len(shortSha) > 12 { shortSha = shortSha.readN(0, 12).toStr() }
-            print("installed", name, spec, "(" + shortSha + ")", "->", destDir)
-            installedCount += 1
-        } else {
-            localPath = spec
-            if !localPath.startsWith("/") && dir != "" && dir != "." {
-                localPath = pkgStripTrailingSlash(dir) + "/" + localPath
-            }
-            if !file.exists(localPath) {
-                print("error: local dependency path not found for", name, "->", localPath)
-                return 1
-            }
-            lockBuf.append(
-                "\n[[package]]\nname = \"" + name + "\"\nsource = \"" + spec + "\"\npath = \"" + pkgStripTrailingSlash(localPath) + "\"\n"
-            )
-            print("linked", name, "->", localPath)
-            installedCount += 1
-        }
-    }
-
-    file.writeAll(pkgLockPath(dir), lockBuf.str())
-    print("wrote", pkgLockPath(dir), "(" + str(installedCount) + " package(s))")
-    return 0
-}
+# ---------------------------------------------------------------------------
+# Sparse registry client (`upkg.uplang.dev`)
+# ---------------------------------------------------------------------------
 
 func pkgRegistryUrl() -> str {
     envUrl = os.env("UPKG_REGISTRY_URL").trim()
@@ -445,7 +1118,7 @@ func pkgFetchText(url: str) -> str {
     return process.capture("curl -fsSL --max-time 10 " + pkgShellQuote(url) + " 2>/dev/null")
 }
 
-func pkgResolveRegistrySpec(shortSpec: str) -> List<str> {
+func pkgResolveRegistryWithVersions(shortSpec: str, regVersionsOut: Map<str, List<str>>) -> List<str> {
     out = List<str>()
     s = shortSpec.trim()
     if s == "" || s.contains("/") { return out }
@@ -466,6 +1139,19 @@ func pkgResolveRegistrySpec(shortSpec: str) -> List<str> {
     spec = doc.get("spec").asStr().trim()
     resolvedName = doc.get("name").asStr().trim()
     if resolvedName == "" { resolvedName = pkgName }
+    if repo != "" {
+        versArr = doc.get("versions")
+        if versArr.isValid() && versArr.kind() == "array" && versArr.len() > 0 {
+            vList = List<str>()
+            for vi in range(versArr.len()) {
+                vt = versArr.at(vi).asStr().trim()
+                if vt != "" { vList.push(vt) }
+            }
+            if len(vList) > 0 {
+                regVersionsOut[pkgCanonicalRemoteBase(repo)] = pkgSortSemVerTagsDesc(vList)
+            }
+        }
+    }
     finalSpec = spec
     if reqRef != "" && repo != "" {
         finalSpec = repo + "@" + reqRef
@@ -476,6 +1162,11 @@ func pkgResolveRegistrySpec(shortSpec: str) -> List<str> {
     out.push(resolvedName)
     out.push(finalSpec)
     return out
+}
+
+func pkgResolveRegistrySpec(shortSpec: str) -> List<str> {
+    dummy = Map<str, List<str>>()
+    return pkgResolveRegistryWithVersions(shortSpec, dummy)
 }
 
 func pkgSearch(query: str) -> int {
@@ -519,9 +1210,1056 @@ func pkgSearch(query: str) -> int {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Profiling telemetry & Git fetch/tag helpers
+# ---------------------------------------------------------------------------
+
+class PkgProfile {
+    startNs: int
+    resolveNs: int
+    fetchNs: int
+    lockNs: int
+    totalEdges: int
+    uniquePkgs: int
+    dedupeHits: int
+    semverUnifications: int
+    commitCollapses: int
+    multiVersionGroups: int
+    gitClones: int
+    cacheHits: int
+    lsRemoteCalls: int
+    reconcilePasses: int
+
+    func init() {
+        this.startNs = time.nowNs()
+        this.resolveNs = 0
+        this.fetchNs = 0
+        this.lockNs = 0
+        this.totalEdges = 0
+        this.uniquePkgs = 0
+        this.dedupeHits = 0
+        this.semverUnifications = 0
+        this.commitCollapses = 0
+        this.multiVersionGroups = 0
+        this.gitClones = 0
+        this.cacheHits = 0
+        this.lsRemoteCalls = 0
+        this.reconcilePasses = 1
+    }
+}
+
+func pkgRemoveDir(d: str) -> nil {
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + d.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf " + pkgShellQuote(d))
+    }
+}
+
+func pkgNullRedir() -> str {
+    if os.platform() == "windows" { return " 2>NUL" }
+    return " 2>/dev/null"
+}
+
+func pkgIsHex40(s: str) -> bool {
+    if len(s) != 40 { return false }
+    for i in range(40) {
+        b = s.byteAt(i)
+        isDig = b >= 48 && b <= 57
+        isLo = b >= 97 && b <= 102
+        isHi = b >= 65 && b <= 70
+        if !isDig && !isLo && !isHi { return false }
+    }
+    return true
+}
+
+func pkgGitHeadCommit(dir: str) -> str {
+    # Fast native .git/HEAD resolution (avoids spawning `git rev-parse` subprocesses on cache hits)
+    headPath = dir + "/.git/HEAD"
+    if file.exists(headPath) {
+        headTxt = file.readAll(headPath).trim()
+        if pkgIsHex40(headTxt) {
+            return headTxt
+        }
+        if headTxt.startsWith("ref:") {
+            refName = headTxt.readN(4, len(headTxt) - 4).toStr().trim()
+            if refName != "" {
+                refPath = dir + "/.git/" + refName
+                if file.exists(refPath) {
+                    sha = file.readAll(refPath).trim()
+                    if pkgIsHex40(sha) { return sha }
+                }
+                packedPath = dir + "/.git/packed-refs"
+                if file.exists(packedPath) {
+                    plines = file.readAll(packedPath).split("\n")
+                    for pi in range(len(plines)) {
+                        pl = plines[pi].trim()
+                        if pl == "" || pl.startsWith("#") || pl.startsWith("^") { continue }
+                        sp = pl.indexOf(" ")
+                        if sp == 40 {
+                            rTarget = pl.readN(41, len(pl) - 41).toStr().trim()
+                            if rTarget == refName {
+                                cand = pl.readN(0, 40).toStr()
+                                if pkgIsHex40(cand) { return cand }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return process.capture("git -C " + pkgShellQuote(dir) + " rev-parse HEAD" + pkgNullRedir()).trim()
+}
+
+func pkgListCachedTagsForRepo(canonRepo: str) -> List<str> {
+    out = List<str>()
+    prefix = pkgCacheRoot() + "/" + canonRepo
+    par = pkgParentDir(prefix)
+    if !file.exists(par) { return out }
+    baseName = prefix
+    lastSlash = -1
+    for i in range(len(prefix)) {
+        if prefix.byteAt(i) == 47 { lastSlash = i }
+    }
+    if lastSlash >= 0 {
+        baseName = prefix.readN(lastSlash + 1, len(prefix) - lastSlash - 1).toStr()
+    }
+    entries = file.listDir(par)
+    needle = baseName + "@"
+    for i in range(len(entries)) {
+        e = entries[i]
+        if e.startsWith(needle) {
+            tag = e.readN(len(needle), len(e) - len(needle)).toStr()
+            sv = pkgParseSemVer(tag)
+            if sv.valid { out.push(tag) }
+        }
+    }
+    return pkgSortSemVerTagsDesc(out)
+}
+
+func pkgListRemoteTags(gitBase: str, canonRepo: str, offline: bool, tagCache: Map<str, List<str>>, regVersions: Map<str, List<str>>, prof: PkgProfile) -> List<str> {
+    if tagCache.has(canonRepo) {
+        return tagCache[canonRepo]
+    }
+    if regVersions.has(canonRepo) {
+        tagCache[canonRepo] = regVersions[canonRepo]
+        return regVersions[canonRepo]
+    }
+    if offline {
+        cached = pkgListCachedTagsForRepo(canonRepo)
+        tagCache[canonRepo] = cached
+        return cached
+    }
+    t0 = time.nowNs()
+    prof.lsRemoteCalls += 1
+    gitUrl = pkgGitCloneUrl(gitBase)
+    raw = process.capture("git ls-remote --tags --refs " + pkgShellQuote(gitUrl) + pkgNullRedir())
+    prof.resolveNs += time.nowNs() - t0
+    tags = List<str>()
+    seen = Map<str, int>()
+    lines = raw.split("\n")
+    for i in range(len(lines)) {
+        ln = lines[i].trim()
+        if ln == "" { continue }
+        refIdx = ln.indexOf("refs/tags/")
+        if refIdx < 0 { continue }
+        tag = ln.readN(refIdx + 10, len(ln) - refIdx - 10).toStr().trim()
+        if tag == "" || seen.has(tag) { continue }
+        sv = pkgParseSemVer(tag)
+        if sv.valid {
+            seen[tag] = 1
+            tags.push(tag)
+        }
+    }
+    sorted = pkgSortSemVerTagsDesc(tags)
+    tagCache[canonRepo] = sorted
+    return sorted
+}
+
+func pkgFetchRemote(spec: str, updateExisting: bool) -> str {
+    prof = PkgProfile()
+    return pkgFetchRemoteOpt(spec, "", updateExisting, false, "", prof)
+}
+
+func pkgFetchRemoteOpt(spec: str, lockedCommit: str, updateExisting: bool, offline: bool, refCloneDir: str, prof: PkgProfile) -> str {
+    t0 = time.nowNs()
+    parts = pkgSplitSpec(spec)
+    base = parts[0]
+    ref = parts[1]
+    gitUrl = pkgGitCloneUrl(base)
+    destDir = pkgResolveCacheDir(spec)
+    qUrl = pkgShellQuote(gitUrl)
+    qDest = pkgShellQuote(destDir)
+    nRedir = pkgNullRedir()
+
+    if !file.exists(destDir + "/.git") {
+        if offline {
+            print("error: offline mode enabled, package not in cache:", spec, "->", destDir)
+            prof.fetchNs += time.nowNs() - t0
+            return ""
+        }
+        if !file.mkdirAll(pkgParentDir(destDir)) {
+            print("error: failed to create package cache directory:", pkgParentDir(destDir))
+            prof.fetchNs += time.nowNs() - t0
+            return ""
+        }
+        if file.exists(destDir) {
+            pkgRemoveDir(destDir)
+        }
+        refOpt = ""
+        if refCloneDir != "" && file.exists(refCloneDir + "/.git") {
+            refOpt = " --reference-if-able " + pkgShellQuote(refCloneDir) + " --dissociate"
+        }
+        prof.gitClones += 1
+        rc = 1
+        if ref != "" {
+            qRef = pkgShellQuote(ref)
+            rc = process.exec("git clone --quiet --depth 1 --branch " + qRef + refOpt + " " + qUrl + " " + qDest + nRedir)
+            if rc != 0 {
+                pkgRemoveDir(destDir)
+                rc = process.exec("git clone --quiet" + refOpt + " " + qUrl + " " + qDest + nRedir + " && git -C " + qDest + " checkout --quiet " + qRef + nRedir)
+            }
+        } else {
+            rc = process.exec("git clone --quiet --depth 1" + refOpt + " " + qUrl + " " + qDest + nRedir)
+            if rc == 0 && lockedCommit != "" && !updateExisting {
+                curSha = pkgGitHeadCommit(destDir)
+                if curSha != lockedCommit {
+                    rcCk = process.exec("git -C " + qDest + " checkout --quiet " + pkgShellQuote(lockedCommit) + nRedir)
+                    if rcCk != 0 {
+                        pkgRemoveDir(destDir)
+                        rc = process.exec("git clone --quiet" + refOpt + " " + qUrl + " " + qDest + nRedir + " && git -C " + qDest + " checkout --quiet " + pkgShellQuote(lockedCommit) + nRedir)
+                    }
+                }
+            }
+        }
+        if rc != 0 {
+            print("error: git clone failed for", spec)
+            prof.fetchNs += time.nowNs() - t0
+            return ""
+        }
+    } else {
+        prof.cacheHits += 1
+        if updateExisting && ref == "" && !offline {
+            process.exec("git -C " + qDest + " pull --quiet --ff-only" + nRedir)
+        } else if lockedCommit != "" && !updateExisting && ref == "" {
+            curSha = pkgGitHeadCommit(destDir)
+            if curSha != lockedCommit {
+                process.exec("git -C " + qDest + " checkout --quiet " + pkgShellQuote(lockedCommit) + nRedir)
+            }
+        }
+    }
+    prof.fetchNs += time.nowNs() - t0
+    return destDir
+}
+
+# ---------------------------------------------------------------------------
+# Graph Resolver: BFS level-batched unification + nested multi-version isolation
+# ---------------------------------------------------------------------------
+
+class PkgPendingEdge {
+    parentId: str
+    parentDir: str
+    alias: str
+    rawSpec: str
+    kind: str
+    canonRepo: str
+    gitBase: str
+    constraint: str
+    isRange: bool
+
+    func init(parentId: str, parentDir: str, alias: str, rawSpec: str, kind: str, canonRepo: str, gitBase: str, constraint: str, isRange: bool) {
+        this.parentId = parentId
+        this.parentDir = parentDir
+        this.alias = alias
+        this.rawSpec = rawSpec
+        this.kind = kind
+        this.canonRepo = canonRepo
+        this.gitBase = gitBase
+        this.constraint = constraint
+        this.isRange = isRange
+    }
+}
+
+class PkgActiveInst {
+    pkgId: str
+    nodeIdx: int
+    canonRepo: str
+    kind: str
+    resolvedRef: str
+    resolvedVer: str
+    path: str
+    commit: str
+    fromRange: bool
+    constraints: List<str>
+
+    func init(pkgId: str, nodeIdx: int, canonRepo: str, kind: str, resolvedRef: str, resolvedVer: str, path: str, commit: str, fromRange: bool) {
+        this.pkgId = pkgId
+        this.nodeIdx = nodeIdx
+        this.canonRepo = canonRepo
+        this.kind = kind
+        this.resolvedRef = resolvedRef
+        this.resolvedVer = resolvedVer
+        this.path = path
+        this.commit = commit
+        this.fromRange = fromRange
+        this.constraints = List<str>()
+    }
+}
+
+class PkgCluster {
+    canonRepo: str
+    gitBase: str
+    kind: str
+    exactRef: str
+    fromRange: bool
+    constraints: List<str>
+    edges: List<PkgPendingEdge>
+    resolvedRef: str
+
+    func init(canonRepo: str, gitBase: str, kind: str, exactRef: str, fromRange: bool) {
+        this.canonRepo = canonRepo
+        this.gitBase = gitBase
+        this.kind = kind
+        this.exactRef = exactRef
+        this.fromRange = fromRange
+        this.constraints = List<str>()
+        this.edges = List<PkgPendingEdge>()
+        this.resolvedRef = exactRef
+    }
+}
+
+func pkgMakeId(name: str, verOrRef: str, repoKey: str, commit: str) -> str {
+    hashInput = repoKey + "@" + commit + "@" + verOrRef
+    h = crypto.sha256(hashInput)
+    shortH = h
+    if len(shortH) > 8 { shortH = shortH.readN(0, 8).toStr() }
+    tagPart = verOrRef
+    if tagPart == "" { tagPart = "0.0.0" }
+    if tagPart.startsWith("v") || tagPart.startsWith("V") {
+        sv = pkgParseSemVer(tagPart)
+        if sv.valid { tagPart = tagPart.readN(1, len(tagPart) - 1).toStr() }
+    }
+    return name + "@" + tagPart + "#" + shortH
+}
+
+func pkgFindLockedSource(oldLock: PkgLockData, parentId: str, alias: str) -> str {
+    if !oldLock.exists { return "" }
+    tgtId = ""
+    if parentId == "<root>" {
+        if oldLock.rootDeps.has(alias) { tgtId = oldLock.rootDeps[alias] }
+    } else {
+        pIdx = oldLock.getNodeIdx(parentId)
+        if pIdx >= 0 { tgtId = oldLock.nodes[pIdx].getDep(alias) }
+    }
+    if tgtId != "" {
+        nIdx = oldLock.getNodeIdx(tgtId)
+        if nIdx >= 0 { return oldLock.nodes[nIdx].source }
+    }
+    return ""
+}
+
+func pkgBuildEdge(parentId: str, parentDir: str, alias: str, rawSpec: str, offline: bool, oldLock: PkgLockData, regCache: Map<str, str>, regVersions: Map<str, List<str>>) -> PkgPendingEdge {
+    effSpec = rawSpec.trim()
+    if pkgIsRegistryShortSpec(effSpec) {
+        if regCache.has(effSpec) {
+            effSpec = regCache[effSpec]
+        } else if offline {
+            lockedSrc = pkgFindLockedSource(oldLock, parentId, alias)
+            if lockedSrc != "" {
+                origParts = pkgSplitSpec(effSpec)
+                lockParts = pkgSplitSpec(lockedSrc)
+                if origParts[1] != "" {
+                    effSpec = lockParts[0] + "@" + origParts[1]
+                } else {
+                    effSpec = lockedSrc
+                }
+            }
+        } else {
+            res = pkgResolveRegistryWithVersions(effSpec, regVersions)
+            if len(res) == 2 {
+                regCache[effSpec] = res[1]
+                effSpec = res[1]
+            }
+        }
+    }
+    if pkgIsRemoteSpec(effSpec) {
+        parts = pkgSplitSpec(effSpec)
+        gitBase = parts[0]
+        ref = parts[1]
+        canonRepo = pkgCanonicalRemoteBase(gitBase)
+        isRng = pkgIsSemVerRange(ref)
+        return PkgPendingEdge(parentId, parentDir, alias, effSpec, "remote", canonRepo, gitBase, ref, isRng)
+    }
+    localPath = effSpec
+    if !localPath.startsWith("/") && parentDir != "" && parentDir != "." {
+        localPath = pkgStripTrailingSlash(parentDir) + "/" + localPath
+    }
+    canonLocal = pkgCanonPath(localPath)
+    return PkgPendingEdge(parentId, parentDir, alias, effSpec, "local", "path:" + canonLocal, canonLocal, "", false)
+}
+
+func pkgFindLockedRef(oldLock: PkgLockData, parentId: str, alias: str, canonRepo: str) -> str {
+    if !oldLock.exists { return "" }
+    tgtId = ""
+    if parentId == "<root>" {
+        if oldLock.rootDeps.has(alias) { tgtId = oldLock.rootDeps[alias] }
+    } else {
+        pIdx = oldLock.getNodeIdx(parentId)
+        if pIdx >= 0 {
+            tgtId = oldLock.nodes[pIdx].getDep(alias)
+        }
+    }
+    if tgtId != "" {
+        nIdx = oldLock.getNodeIdx(tgtId)
+        if nIdx >= 0 {
+            nd = oldLock.nodes[nIdx]
+            if nd.repo == canonRepo || nd.repo == "" {
+                return nd.ref
+            }
+        }
+    }
+    return ""
+}
+
+func pkgFindLockedCommit(oldLock: PkgLockData, canonRepo: str, resolvedRef: str) -> str {
+    if !oldLock.exists { return "" }
+    for i in range(len(oldLock.nodes)) {
+        nd = oldLock.nodes[i]
+        if nd.repo == canonRepo && nd.ref == resolvedRef && nd.commit != "" {
+            return nd.commit
+        }
+    }
+    return ""
+}
+
+func pkgRecordEdge(parentId: str, alias: str, targetId: str, rootDeps: Map<str, str>, nodes: List<PkgLockNode>, idToIdx: Map<str, int>) -> nil {
+    if parentId == "<root>" {
+        rootDeps[alias] = targetId
+        return
+    }
+    if idToIdx.has(parentId) {
+        nodes[idToIdx[parentId]].setDep(alias, targetId)
+    }
+}
+
+func pkgInstSatisfiesAll(inst: PkgActiveInst, edge: PkgPendingEdge) -> bool {
+    if inst.canonRepo != edge.canonRepo { return false }
+    if edge.kind == "local" { return true }
+    if !edge.isRange {
+        if inst.resolvedRef == edge.constraint { return true }
+        svInst = pkgParseSemVer(inst.resolvedRef)
+        svEdge = pkgParseSemVer(edge.constraint)
+        if svInst.valid && svEdge.valid && pkgSemVerCmp(svInst, svEdge) == 0 { return true }
+        return false
+    }
+    sv = pkgParseSemVer(inst.resolvedRef)
+    if !sv.valid { sv = pkgParseSemVer(inst.resolvedVer) }
+    if !sv.valid { return false }
+    return pkgSemVerSatisfies(sv, edge.constraint)
+}
+
+func pkgResolvePass(
+    rootDir: str,
+    rootMan: PkgManifest,
+    oldLock: PkgLockData,
+    updateExisting: bool,
+    offline: bool,
+    tagCache: Map<str, List<str>>,
+    regCache: Map<str, str>,
+    regVersions: Map<str, List<str>>,
+    pinnedHints: Map<str, str>,
+    prof: PkgProfile,
+    outRootDeps: Map<str, str>,
+    outNodes: List<PkgLockNode>,
+    outNeedReconcile: List<str>
+) -> int {
+    canonRootDir = pkgCanonPath(rootDir)
+    idToIdx = Map<str, int>()
+    activeList = List<PkgActiveInst>()
+    repoToActive = Map<str, List<int>>()
+    repoCommitToId = Map<str, str>()
+    repoAnyCacheDir = Map<str, str>()
+    expanded = Map<str, int>()
+
+    # Frontier 0: root [dependencies] + [dev]
+    frontier = List<PkgPendingEdge>()
+    rootAllDeps = pkgParseManifestDepsScoped(pkgManifestPath(rootDir), true)
+    for i in range(len(rootAllDeps)) {
+        edge = pkgBuildEdge("<root>", canonRootDir, rootAllDeps[i][0], rootAllDeps[i][1], offline, oldLock, regCache, regVersions)
+        frontier.push(edge)
+    }
+
+    while len(frontier) > 0 {
+        # Group frontier edges by canonRepo (preserving deterministic repo order)
+        repoOrder = List<str>()
+        repoEdges = Map<str, List<int>>()
+        for ei in range(len(frontier)) {
+            e = frontier[ei]
+            prof.totalEdges += 1
+            if !repoEdges.has(e.canonRepo) {
+                repoOrder.push(e.canonRepo)
+                repoEdges[e.canonRepo] = List<int>()
+            }
+            repoEdges[e.canonRepo].push(ei)
+        }
+
+        nextExpandIds = List<str>()
+
+        for ri in range(len(repoOrder)) {
+            cRepo = repoOrder[ri]
+            eIdxs = repoEdges[cRepo]
+            unassigned = List<PkgPendingEdge>()
+
+            # Step A: Reuse / deduplicate against ALREADY-ACTIVE instances for cRepo
+            for j in range(len(eIdxs)) {
+                edge = frontier[eIdxs[j]]
+                matchedIdx = -1
+                if repoToActive.has(cRepo) {
+                    actIds = repoToActive[cRepo]
+                    bestIdx = -1
+                    for ai in range(len(actIds)) {
+                        cand = activeList[actIds[ai]]
+                        if pkgInstSatisfiesAll(cand, edge) {
+                            if bestIdx < 0 {
+                                bestIdx = actIds[ai]
+                            } else {
+                                vBest = pkgParseSemVer(activeList[bestIdx].resolvedRef)
+                                vCand = pkgParseSemVer(cand.resolvedRef)
+                                if vBest.valid && vCand.valid && pkgSemVerCmp(vCand, vBest) > 0 {
+                                    bestIdx = actIds[ai]
+                                }
+                            }
+                        }
+                    }
+                    matchedIdx = bestIdx
+                }
+                if matchedIdx >= 0 {
+                    inst = activeList[matchedIdx]
+                    pkgRecordEdge(edge.parentId, edge.alias, inst.pkgId, outRootDeps, outNodes, idToIdx)
+                    if edge.isRange {
+                        inst.constraints.push(edge.constraint)
+                        prof.semverUnifications += 1
+                    } else {
+                        prof.dedupeHits += 1
+                    }
+                } else {
+                    # Cross-level narrowing check: if this edge is exact/narrower SemVer and an earlier range instance ALSO accepts it
+                    if !edge.isRange && edge.kind == "remote" && repoToActive.has(cRepo) && !pinnedHints.has(cRepo) {
+                        svEdge = pkgParseSemVer(edge.constraint)
+                        if svEdge.valid {
+                            actIds = repoToActive[cRepo]
+                            for ai in range(len(actIds)) {
+                                cand = activeList[actIds[ai]]
+                                if cand.fromRange {
+                                    allOk = true
+                                    for ci in range(len(cand.constraints)) {
+                                        if !pkgSemVerSatisfies(svEdge, cand.constraints[ci]) {
+                                            allOk = false
+                                            break
+                                        }
+                                    }
+                                    if allOk {
+                                        pinnedHints[cRepo] = edge.constraint
+                                        outNeedReconcile.push(cRepo)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unassigned.push(edge)
+                }
+            }
+
+            if len(unassigned) == 0 { continue }
+
+            # Step B: Cluster remaining frontier edges for cRepo to maximize deduplication & SemVer unification
+            clusters = List<PkgCluster>()
+            hasAnyRange = false
+            gitBase0 = unassigned[0].gitBase
+            kind0 = unassigned[0].kind
+            for ui in range(len(unassigned)) {
+                if unassigned[ui].isRange { hasAnyRange = true }
+            }
+
+            availTags = List<str>()
+            if kind0 == "remote" && hasAnyRange {
+                # Lockfile-first fast path: if not updating and every range edge's locked ref in up.lock
+                # already satisfies all range constraints (or matches pinnedHint), skip `git ls-remote`!
+                canSkipLsRemote = false
+                if !updateExisting && oldLock.exists {
+                    lockedCand = ""
+                    if pinnedHints.has(cRepo) {
+                        lockedCand = pinnedHints[cRepo]
+                    } else {
+                        for ui in range(len(unassigned)) {
+                            ed0 = unassigned[ui]
+                            if !ed0.isRange { continue }
+                            lr = pkgFindLockedRef(oldLock, ed0.parentId, ed0.alias, cRepo)
+                            if lr != "" {
+                                lockedCand = lr
+                                break
+                            }
+                        }
+                    }
+                    if lockedCand != "" {
+                        lsv = pkgParseSemVer(lockedCand)
+                        if lsv.valid {
+                            allSat = true
+                            for ui in range(len(unassigned)) {
+                                ed0 = unassigned[ui]
+                                if ed0.isRange && !pkgSemVerSatisfies(lsv, ed0.constraint) {
+                                    allSat = false
+                                    break
+                                }
+                            }
+                            if allSat {
+                                availTags.push(lockedCand)
+                                canSkipLsRemote = true
+                            }
+                        }
+                    }
+                }
+                if !canSkipLsRemote {
+                    availTags = pkgListRemoteTags(gitBase0, cRepo, offline, tagCache, regVersions, prof)
+                }
+            }
+
+            # First place non-range (exact/branch/local) edges into exact clusters
+            for ui in range(len(unassigned)) {
+                edge = unassigned[ui]
+                if edge.isRange { continue }
+                placed = false
+                for ci in range(len(clusters)) {
+                    cl = clusters[ci]
+                    if !cl.fromRange {
+                        sameExact = (edge.kind == "local") || (cl.exactRef == edge.constraint)
+                        if !sameExact && edge.kind == "remote" {
+                            svA = pkgParseSemVer(cl.exactRef)
+                            svB = pkgParseSemVer(edge.constraint)
+                            if svA.valid && svB.valid && pkgSemVerCmp(svA, svB) == 0 { sameExact = true }
+                        }
+                        if sameExact {
+                            cl.edges.push(edge)
+                            prof.dedupeHits += 1
+                            placed = true
+                            break
+                        }
+                    }
+                }
+                if !placed {
+                    cl = PkgCluster(cRepo, edge.gitBase, edge.kind, edge.constraint, false)
+                    cl.edges.push(edge)
+                    if edge.constraint != "" { cl.constraints.push(edge.constraint) }
+                    clusters.push(cl)
+                }
+            }
+
+            # Next attach SemVer range edges:
+            # 1) Prefer existing exact-SemVer cluster if its exact version satisfies the range (unifies exact + range to 1 copy!)
+            # 2) Otherwise intersect with an existing range cluster if intersection over availTags is non-empty!
+            # 3) Otherwise start a new range cluster!
+            for ui in range(len(unassigned)) {
+                edge = unassigned[ui]
+                if !edge.isRange { continue }
+                placed = false
+
+                # 1) Try exact cluster first
+                for ci in range(len(clusters)) {
+                    cl = clusters[ci]
+                    if !cl.fromRange {
+                        svEx = pkgParseSemVer(cl.exactRef)
+                        if svEx.valid && pkgSemVerSatisfies(svEx, edge.constraint) {
+                            cl.edges.push(edge)
+                            cl.constraints.push(edge.constraint)
+                            prof.semverUnifications += 1
+                            placed = true
+                            break
+                        }
+                    }
+                }
+                if placed { continue }
+
+                # 2) Try intersecting with an existing range cluster
+                for ci in range(len(clusters)) {
+                    cl = clusters[ci]
+                    if !cl.fromRange { continue }
+                    trial = List<str>()
+                    for k in range(len(cl.constraints)) { trial.push(cl.constraints[k]) }
+                    trial.push(edge.constraint)
+                    pref = ""
+                    if pinnedHints.has(cRepo) { pref = pinnedHints[cRepo] }
+                    bestTag = pkgBestTagForConstraints(availTags, trial, pref)
+                    if bestTag != "" {
+                        cl.constraints.push(edge.constraint)
+                        cl.edges.push(edge)
+                        cl.resolvedRef = bestTag
+                        prof.semverUnifications += 1
+                        placed = true
+                        break
+                    }
+                }
+                if placed { continue }
+
+                # 3) New range cluster
+                oneList = List<str>()
+                oneList.push(edge.constraint)
+                pref = ""
+                if pinnedHints.has(cRepo) {
+                    pref = pinnedHints[cRepo]
+                } else if !updateExisting {
+                    pref = pkgFindLockedRef(oldLock, edge.parentId, edge.alias, cRepo)
+                }
+                bestTag = pkgBestTagForConstraints(availTags, oneList, pref)
+                if bestTag == "" {
+                    print("error: no version tag of", edge.gitBase, "satisfies SemVer constraint", edge.constraint)
+                    return 1
+                }
+                cl = PkgCluster(cRepo, edge.gitBase, edge.kind, "", true)
+                cl.constraints.push(edge.constraint)
+                cl.edges.push(edge)
+                cl.resolvedRef = bestTag
+                clusters.push(cl)
+            }
+
+            # Step C: Materialize each cluster, fetch/verify, collapse commit-SHA equivalents, record edges
+            for ci in range(len(clusters)) {
+                cl = clusters[ci]
+                firstEdge = cl.edges[0]
+                destDir = ""
+                commitSha = ""
+                resolvedRef = cl.resolvedRef
+                effSpec = firstEdge.rawSpec
+
+                if cl.kind == "remote" {
+                    if resolvedRef != "" {
+                        effSpec = cl.gitBase + "@" + resolvedRef
+                    } else {
+                        effSpec = cl.gitBase
+                    }
+                    lockedSha = ""
+                    if !updateExisting {
+                        lockedSha = pkgFindLockedCommit(oldLock, cRepo, resolvedRef)
+                    }
+                    refClone = ""
+                    if repoAnyCacheDir.has(cRepo) { refClone = repoAnyCacheDir[cRepo] }
+                    destDir = pkgFetchRemoteOpt(effSpec, lockedSha, updateExisting, offline, refClone, prof)
+                    if destDir == "" { return 1 }
+                    commitSha = pkgGitHeadCommit(destDir)
+                    if !repoAnyCacheDir.has(cRepo) { repoAnyCacheDir[cRepo] = destDir }
+                } else {
+                    destDir = cl.gitBase
+                    if !file.exists(destDir) {
+                        print("error: local dependency path not found for", firstEdge.alias, "->", destDir)
+                        return 1
+                    }
+                    commitSha = "local"
+                }
+
+                # Check commit-SHA equivalence (e.g., `repo@v1.0.0` and `repo@main` pointing to same commit!)
+                commitKey = cRepo + "#" + commitSha
+                if cl.kind == "remote" && commitSha != "" && repoCommitToId.has(commitKey) {
+                    existingId = repoCommitToId[commitKey]
+                    for ei in range(len(cl.edges)) {
+                        ed = cl.edges[ei]
+                        pkgRecordEdge(ed.parentId, ed.alias, existingId, outRootDeps, outNodes, idToIdx)
+                    }
+                    prof.commitCollapses += 1
+                    prof.dedupeHits += 1
+                    continue
+                }
+
+                # Read package metadata from its upkg.toml (if present)
+                subMan = pkgParseManifest(pkgManifestPath(destDir))
+                pkgName = subMan.name
+                if pkgName == "" { pkgName = firstEdge.alias }
+                pkgVer = subMan.version
+                if resolvedRef != "" {
+                    svRef = pkgParseSemVer(resolvedRef)
+                    if svRef.valid {
+                        pkgVer = str(svRef.major) + "." + str(svRef.minor) + "." + str(svRef.patch)
+                        if svRef.pre != "" { pkgVer = pkgVer + "-" + svRef.pre }
+                    }
+                }
+                if pkgVer == "" { pkgVer = "0.1.0" }
+
+                pkgId = pkgMakeId(pkgName, pkgVer, cRepo, commitSha)
+                # Ensure unique ID even on pathological collisions
+                if idToIdx.has(pkgId) {
+                    existingId = pkgId
+                    for ei in range(len(cl.edges)) {
+                        ed = cl.edges[ei]
+                        pkgRecordEdge(ed.parentId, ed.alias, existingId, outRootDeps, outNodes, idToIdx)
+                    }
+                    continue
+                }
+
+                node = PkgLockNode(pkgId)
+                node.name = pkgName
+                node.version = pkgVer
+                node.source = effSpec
+                node.repo = cRepo
+                node.ref = resolvedRef
+                if cl.kind == "remote" { node.commit = commitSha }
+                node.path = pkgStripTrailingSlash(destDir)
+                nIdx = len(outNodes)
+                outNodes.push(node)
+                idToIdx[pkgId] = nIdx
+                if cl.kind == "remote" && commitSha != "" {
+                    repoCommitToId[commitKey] = pkgId
+                }
+
+                inst = PkgActiveInst(pkgId, nIdx, cRepo, cl.kind, resolvedRef, pkgVer, node.path, commitSha, cl.fromRange)
+                for k in range(len(cl.constraints)) {
+                    inst.constraints.push(cl.constraints[k])
+                }
+                actIdx = len(activeList)
+                activeList.push(inst)
+                if !repoToActive.has(cRepo) { repoToActive[cRepo] = List<int>() }
+                repoToActive[cRepo].push(actIdx)
+
+                for ei in range(len(cl.edges)) {
+                    ed = cl.edges[ei]
+                    pkgRecordEdge(ed.parentId, ed.alias, pkgId, outRootDeps, outNodes, idToIdx)
+                }
+                nextExpandIds.push(pkgId)
+            }
+        }
+
+        # Step D: Build next BFS frontier from newly materialized packages ([dependencies] ONLY — transitive [dev] excluded!)
+        nextFrontier = List<PkgPendingEdge>()
+        for ni in range(len(nextExpandIds)) {
+            pid = nextExpandIds[ni]
+            if expanded.has(pid) { continue }
+            expanded[pid] = 1
+            nd = outNodes[idToIdx[pid]]
+            subMp = pkgManifestPath(nd.path)
+            if !file.exists(subMp) { continue }
+            subDeps = pkgParseManifestDepsScoped(subMp, false)
+            for si in range(len(subDeps)) {
+                childEdge = pkgBuildEdge(pid, nd.path, subDeps[si][0], subDeps[si][1], offline, oldLock, regCache, regVersions)
+                nextFrontier.push(childEdge)
+            }
+        }
+        frontier = nextFrontier
+    }
+
+    # Count multi-version groups (same canonRepo or same package name with >1 distinct resolved node)
+    byNameCount = Map<str, int>()
+    for i in range(len(outNodes)) {
+        nm = outNodes[i].name
+        if byNameCount.has(nm) { byNameCount[nm] = byNameCount[nm] + 1 }
+        else { byNameCount[nm] = 1 }
+    }
+    nks = byNameCount.keys()
+    mvGroups = 0
+    for i in range(len(nks)) {
+        if byNameCount[nks[i]] > 1 { mvGroups += 1 }
+    }
+    prof.uniquePkgs = len(outNodes)
+    prof.multiVersionGroups = mvGroups
+    return 0
+}
+
+func pkgInstallOpts(dir: str, updateExisting: bool, frozen: bool, offline: bool, showProfile: bool) -> int {
+    mp = pkgManifestPath(dir)
+    if !file.exists(mp) {
+        print("upkg.toml not found")
+        return 1
+    }
+    lp = pkgLockPath(dir)
+    oldLock = pkgReadLockfile(lp)
+    if frozen && !oldLock.exists {
+        print("error: --frozen requires an existing up.lock (run 'up pkg install' first)")
+        return 1
+    }
+
+    rootMan = pkgParseManifest(mp)
+    rootName = rootMan.name
+    if rootName == "" { rootName = "root" }
+
+    tagCache = Map<str, List<str>>()
+    regCache = Map<str, str>()
+    regVersions = Map<str, List<str>>()
+    pinnedHints = Map<str, str>()
+    prof = PkgProfile()
+
+    rootDeps = Map<str, str>()
+    nodes = List<PkgLockNode>()
+    maxPasses = 3
+    passIdx = 0
+    while passIdx < maxPasses {
+        passIdx += 1
+        rootDeps = Map<str, str>()
+        nodes = List<PkgLockNode>()
+        needReconcile = List<str>()
+        prof.totalEdges = 0
+        prof.dedupeHits = 0
+        prof.semverUnifications = 0
+        prof.commitCollapses = 0
+        prof.reconcilePasses = passIdx
+        rc = pkgResolvePass(dir, rootMan, oldLock, updateExisting, offline, tagCache, regCache, regVersions, pinnedHints, prof, rootDeps, nodes, needReconcile)
+        if rc != 0 { return rc }
+        if len(needReconcile) == 0 { break }
+    }
+
+    tLock0 = time.nowNs()
+    rendered = pkgRenderLockfile(rootName, rootDeps, nodes)
+    if frozen {
+        prevRaw = file.readAll(lp)
+        if prevRaw != rendered {
+            print("error: up.lock is out of sync with upkg.toml (--frozen mode refused to update up.lock)")
+            return 1
+        }
+        print("verified", lp, "(" + str(len(nodes)) + " package(s), frozen)")
+        return 0
+    }
+    file.writeAll(lp, rendered)
+    prof.lockNs = time.nowNs() - tLock0
+
+    # Print concise per-package install lines (preserving backwards-compatible messages)
+    sortedIds = List<str>()
+    idMap = Map<str, int>()
+    for i in range(len(nodes)) {
+        sortedIds.push(nodes[i].id)
+        idMap[nodes[i].id] = i
+    }
+    sortedIds.sort()
+    for i in range(len(sortedIds)) {
+        n = nodes[idMap[sortedIds[i]]]
+        if n.commit != "" {
+            shortSha = n.commit
+            if len(shortSha) > 12 { shortSha = shortSha.readN(0, 12).toStr() }
+            print("installed", n.name, n.source, "(" + shortSha + ")", "->", n.path)
+        } else {
+            print("linked", n.name, "->", n.path)
+        }
+    }
+
+    summaryExtra = ""
+    if prof.dedupeHits > 0 || prof.semverUnifications > 0 {
+        summaryExtra = ", deduped: " + str(prof.dedupeHits) + ", semver-unified: " + str(prof.semverUnifications)
+    }
+    if prof.multiVersionGroups > 0 {
+        summaryExtra = summaryExtra + ", multi-version groups: " + str(prof.multiVersionGroups)
+    }
+    print("wrote", lp, "(" + str(len(nodes)) + " package(s)" + summaryExtra + ")")
+
+    if showProfile {
+        totalMs = float(time.nowNs() - prof.startNs) / 1000000.0
+        resMs = float(prof.resolveNs) / 1000000.0
+        fetchMs = float(prof.fetchNs) / 1000000.0
+        lockMs = float(prof.lockNs) / 1000000.0
+        print("upkg profile:")
+        print("  total_ms:            " + str(totalMs))
+        print("  resolve_tags_ms:     " + str(resMs) + " (ls-remote calls: " + str(prof.lsRemoteCalls) + ")")
+        print("  fetch_cache_ms:      " + str(fetchMs) + " (clones: " + str(prof.gitClones) + ", cache hits: " + str(prof.cacheHits) + ")")
+        print("  lockfile_write_ms:   " + str(lockMs))
+        print("  graph_edges:         " + str(prof.totalEdges))
+        print("  unique_packages:     " + str(prof.uniquePkgs))
+        print("  dedupe_hits:         " + str(prof.dedupeHits))
+        print("  semver_unifications: " + str(prof.semverUnifications))
+        print("  commit_collapses:    " + str(prof.commitCollapses))
+        print("  multi_version_pkgs:  " + str(prof.multiVersionGroups))
+        print("  reconcile_passes:    " + str(prof.reconcilePasses))
+    }
+    return 0
+}
+
+func pkgInstall(dir: str, updateExisting: bool) -> int {
+    return pkgInstallOpts(dir, updateExisting, false, false, false)
+}
+
+# ---------------------------------------------------------------------------
+# Graph Inspection (`up pkg tree`, `up pkg check`)
+# ---------------------------------------------------------------------------
+
+func pkgPrintTreeRec(ld: PkgLockData, nodeId: str, alias: str, prefix: str, isLast: bool, seenPrinted: Map<str, int>, ancStack: Map<str, int>, multiNames: Map<str, int>) -> nil {
+    idx = ld.getNodeIdx(nodeId)
+    if idx < 0 { return }
+    nd = ld.nodes[idx]
+    branch = "├── "
+    childPre = prefix + "│   "
+    if isLast {
+        branch = "└── "
+        childPre = prefix + "    "
+    }
+    label = alias
+    if nd.name != "" && nd.name != alias {
+        label = alias + " -> " + nd.name
+    }
+    verPart = ""
+    if nd.version != "" { verPart = " v" + nd.version }
+    else if nd.ref != "" { verPart = " @" + nd.ref }
+    flags = ""
+    if multiNames.has(nd.name) { flags = flags + " [isolated]" }
+    if ancStack.has(nodeId) {
+        print(prefix + branch + label + verPart + flags + " (cycle)")
+        return
+    }
+    if seenPrinted.has(nodeId) {
+        print(prefix + branch + label + verPart + flags + " (*)")
+        return
+    }
+    seenPrinted[nodeId] = 1
+    print(prefix + branch + label + verPart + flags)
+    if len(nd.depAliases) == 0 { return }
+    ancStack[nodeId] = 1
+    ks = List<str>()
+    for i in range(len(nd.depAliases)) { ks.push(nd.depAliases[i]) }
+    ks.sort()
+    for i in range(len(ks)) {
+        k = ks[i]
+        tgt = nd.getDep(k)
+        pkgPrintTreeRec(ld, tgt, k, childPre, i + 1 == len(ks), seenPrinted, ancStack, multiNames)
+    }
+    ancStack.delete(nodeId)
+}
+
+func pkgTree(dir: str) -> int {
+    lp = pkgLockPath(dir)
+    ld = pkgReadLockfile(lp)
+    if !ld.exists {
+        print("up.lock not found (run 'up pkg install' first)")
+        return 1
+    }
+    nameCounts = Map<str, int>()
+    for i in range(len(ld.nodes)) {
+        nm = ld.nodes[i].name
+        if nameCounts.has(nm) { nameCounts[nm] = nameCounts[nm] + 1 }
+        else { nameCounts[nm] = 1 }
+    }
+    multiNames = Map<str, int>()
+    nks = nameCounts.keys()
+    for i in range(len(nks)) {
+        if nameCounts[nks[i]] > 1 { multiNames[nks[i]] = nameCounts[nks[i]] }
+    }
+    rName = ld.rootName
+    if rName == "" { rName = "root" }
+    print(rName)
+    seenPrinted = Map<str, int>()
+    ancStack = Map<str, int>()
+    rks = ld.rootDeps.keys()
+    rks.sort()
+    for i in range(len(rks)) {
+        k = rks[i]
+        pkgPrintTreeRec(ld, ld.rootDeps[k], k, "", i + 1 == len(rks), seenPrinted, ancStack, multiNames)
+    }
+    print("\n" + str(len(ld.nodes)) + " unique package(s), " + str(len(multiNames.keys())) + " multi-version group(s)")
+    return 0
+}
+
+func pkgCheck(dir: str) -> int {
+    return pkgInstallOpts(dir, false, true, true, false)
+}
+
+# ---------------------------------------------------------------------------
+# CLI dispatcher
+# ---------------------------------------------------------------------------
+
 func pkgRunCli(args: List<str>, startIdx: int) -> int {
     if startIdx >= len(args) {
-        print("upkg commands: init [name], search [query], add [--dev] <name|repo> [url], install [--update], remove <name>, list")
+        print("upkg commands: init [name], search [query], add [--dev] <name|repo> [url], install [--update|--frozen|--offline|--profile], tree, check, remove <name>, list")
         return 0
     }
     sub = args[startIdx]
@@ -567,14 +2305,30 @@ func pkgRunCli(args: List<str>, startIdx: int) -> int {
     }
     if sub == "install" {
         updateExisting = false
+        frozen = false
+        offline = false
+        showProfile = false
         idx = startIdx + 1
         while idx < len(args) {
-            if args[idx] == "--update" || args[idx] == "-u" {
+            a = args[idx]
+            if a == "--update" || a == "-u" {
                 updateExisting = true
+            } else if a == "--frozen" || a == "--locked" {
+                frozen = true
+            } else if a == "--offline" {
+                offline = true
+            } else if a == "--profile" {
+                showProfile = true
             }
             idx += 1
         }
-        return pkgInstall(".", updateExisting)
+        return pkgInstallOpts(".", updateExisting, frozen, offline, showProfile)
+    }
+    if sub == "tree" || sub == "ls" {
+        return pkgTree(".")
+    }
+    if sub == "check" {
+        return pkgCheck(".")
     }
     if sub == "remove" {
         if startIdx + 1 >= len(args) {

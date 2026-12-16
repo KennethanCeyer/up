@@ -1,4 +1,8 @@
-# Self-hosted up compiler: Multi-file recursive module loader with source preservation and import diagnostics
+# Self-hosted up compiler: Multi-file recursive module loader with:
+# - O(1) lockfile-driven (`up.lock`) & memoized manifest (`upkg.toml`) package context
+# - Owner-package-first dependency resolution (eliminates root shadowing of nested packages)
+# - Deep ancestor-directory package root discovery
+# - Zero-overhead fast path for single/deduplicated dependencies + transparent multi-version symbol isolation
 
 import os
 import file
@@ -8,7 +12,7 @@ import lexFile, lexFileWithDiags from lexer
 import Node from ast
 import Parser from parser
 import Diag, diagDedup from diag
-import pkgIsRemoteSpec, pkgResolveCacheDir, pkgStripTrailingSlash from pkgmgr
+import PkgLockData, pkgReadLockfile, pkgIsRemoteSpec, pkgResolveCacheDir, pkgStripTrailingSlash, pkgCanonPath, pkgParseManifestDepsScoped from pkgmgr
 
 func loaderIsStdlib(modPath: str) -> bool {
     match modPath {
@@ -22,37 +26,7 @@ func loaderIsStdlib(modPath: str) -> bool {
 }
 
 func loaderCanonPath(p: str) -> str {
-    if p == "" { return "" }
-    full = p.replace("\\", "/")
-    isWinAbs = len(full) >= 2 && full.byteAt(1) == 58
-    if !full.startsWith("/") && !isWinAbs {
-        cwd = os.cwd().replace("\\", "/")
-        if cwd != "" {
-            full = cwd + "/" + full
-        }
-    }
-    parts = full.split("/")
-    stack = List<str>()
-    for i in range(len(parts)) {
-        seg = parts[i]
-        if seg == "" || seg == "." { continue }
-        if seg == ".." {
-            if len(stack) > 0 { stack.pop() }
-            continue
-        }
-        stack.push(seg)
-    }
-    if len(stack) == 0 {
-        if full.startsWith("/") { return "/" }
-        return "."
-    }
-    sb = StrBuf()
-    if full.startsWith("/") { sb.append("/") }
-    for i in range(len(stack)) {
-        if i > 0 { sb.append("/") }
-        sb.append(stack[i])
-    }
-    return sb.str()
+    return pkgCanonPath(p)
 }
 
 func loaderDirOf(p: str) -> str {
@@ -79,97 +53,265 @@ func loaderDotToSlash(p: str) -> str {
     return sb.str()
 }
 
-func loaderResolveUpkgDep(pkgName: str, baseDir: str) -> str {
-    dirs = [baseDir, loaderDirOf(baseDir), "."]
-    for di in range(len(dirs)) {
-        d = dirs[di]
-        mp = d + "/upkg.toml"
-        if d == "." { mp = "upkg.toml" }
-        if !file.exists(mp) { continue }
-        raw = file.readAll(mp)
-        lines = raw.split("\n")
-        inDeps = false
-        for li in range(len(lines)) {
-            t = lines[li].trim()
-            if t.startsWith("[") {
-                inDeps = t == "[dependencies]" || t == "[dev]"
-                continue
+# ---------------------------------------------------------------------------
+# Memoized package resolution context (`up.lock` + `upkg.toml` cache)
+# ---------------------------------------------------------------------------
+
+class LoaderPkgCtx {
+    projectRoot: str
+    lockPath: str
+    lock: PkgLockData
+    manifestCache: Map<str, Map<str, str>>
+    manifestDevCache: Map<str, Map<str, str>>
+    ownerIdCache: Map<str, str>
+    ownerRootCache: Map<str, str>
+
+    func init(rootDir: str) {
+        this.projectRoot = loaderCanonPath(rootDir)
+        this.lockPath = ""
+        this.lock = PkgLockData()
+        this.manifestCache = Map<str, Map<str, str>>()
+        this.manifestDevCache = Map<str, Map<str, str>>()
+        this.ownerIdCache = Map<str, str>()
+        this.ownerRootCache = Map<str, str>()
+
+        # Walk up from rootDir to locate nearest up.lock / upkg.toml
+        cur = this.projectRoot
+        steps = 0
+        while cur != "" && steps < 10 {
+            lp = cur + "/up.lock"
+            mp = cur + "/upkg.toml"
+            if file.exists(lp) {
+                this.projectRoot = cur
+                this.lockPath = lp
+                this.lock = pkgReadLockfile(lp)
+                break
             }
-            if !inDeps || !t.contains("=") { continue }
-            eqIdx = t.indexOf("=")
-            if eqIdx <= 0 { continue }
-            k = t.readN(0, eqIdx).toStr().trim()
-            if len(k) >= 2 && ((k.startsWith("\"") && k.endsWith("\"")) || (k.startsWith("'") && k.endsWith("'"))) {
-                k = k.readN(1, len(k) - 2).toStr()
+            if file.exists(mp) && this.lockPath == "" {
+                this.projectRoot = cur
             }
-            if k != pkgName { continue }
-            v = t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim()
-            if len(v) >= 2 && v.startsWith("\"") && v.endsWith("\"") {
-                v = v.readN(1, len(v) - 2).toStr()
-            }
-            if pkgIsRemoteSpec(v) {
-                return pkgStripTrailingSlash(pkgResolveCacheDir(v))
-            }
-            if v.startsWith("/") { return pkgStripTrailingSlash(v) }
-            if d == "." { return pkgStripTrailingSlash(v) }
-            return pkgStripTrailingSlash(d + "/" + v)
+            par = loaderDirOf(cur)
+            if par == cur || par == "." { break }
+            cur = par
+            steps += 1
+        }
+        if this.lockPath == "" && file.exists("up.lock") {
+            this.lockPath = loaderCanonPath("up.lock")
+            this.lock = pkgReadLockfile(this.lockPath)
+            this.projectRoot = loaderDirOf(this.lockPath)
         }
     }
-    return ""
+
+    func getManifestDeps(dir: str, includeDev: bool) -> Map<str, str> {
+        cdir = loaderCanonPath(dir)
+        if includeDev {
+            if this.manifestDevCache.has(cdir) { return this.manifestDevCache[cdir] }
+        } else {
+            if this.manifestCache.has(cdir) { return this.manifestCache[cdir] }
+        }
+        m = Map<str, str>()
+        mp = cdir + "/upkg.toml"
+        if file.exists(mp) {
+            pairs = pkgParseManifestDepsScoped(mp, includeDev)
+            for i in range(len(pairs)) {
+                m[pairs[i][0]] = pairs[i][1]
+            }
+        }
+        if includeDev { this.manifestDevCache[cdir] = m }
+        else { this.manifestCache[cdir] = m }
+        return m
+    }
+
+    func resolveOwner(fileDir: str) -> nil {
+        cdir = loaderCanonPath(fileDir)
+        if this.ownerIdCache.has(cdir) { return }
+        cur = cdir
+        steps = 0
+        while cur != "" && steps < 16 {
+            if this.lock.exists && this.lock.pathToId.has(cur) {
+                pid = this.lock.pathToId[cur]
+                this.ownerIdCache[cdir] = pid
+                this.ownerRootCache[cdir] = cur
+                return
+            }
+            if cur == this.projectRoot {
+                this.ownerIdCache[cdir] = "<root>"
+                this.ownerRootCache[cdir] = cur
+                return
+            }
+            if file.exists(cur + "/upkg.toml") {
+                this.ownerIdCache[cdir] = "dir:" + cur
+                this.ownerRootCache[cdir] = cur
+                return
+            }
+            par = loaderDirOf(cur)
+            if par == cur || par == "." { break }
+            cur = par
+            steps += 1
+        }
+        this.ownerIdCache[cdir] = "<root>"
+        this.ownerRootCache[cdir] = this.projectRoot
+    }
+
+    func ownerIdOf(fileDir: str) -> str {
+        cdir = loaderCanonPath(fileDir)
+        this.resolveOwner(cdir)
+        return this.ownerIdCache[cdir]
+    }
+
+    func ownerRootOf(fileDir: str) -> str {
+        cdir = loaderCanonPath(fileDir)
+        this.resolveOwner(cdir)
+        return this.ownerRootCache[cdir]
+    }
+
+    func resolveSpecDir(spec: str, manifestDir: str) -> str {
+        if pkgIsRemoteSpec(spec) {
+            return pkgStripTrailingSlash(pkgResolveCacheDir(spec))
+        }
+        if spec.startsWith("/") { return pkgStripTrailingSlash(spec) }
+        if manifestDir == "" || manifestDir == "." { return pkgStripTrailingSlash(spec) }
+        return pkgStripTrailingSlash(manifestDir + "/" + spec)
+    }
+
+    func resolveDepDir(pkgName: str, curDir: str) -> str {
+        oid = this.ownerIdOf(curDir)
+        oroot = this.ownerRootOf(curDir)
+
+        # 1. Lockfile v2 exact graph edge lookup (O(1), handles SemVer-unified & nested multi-version deps!)
+        if this.lock.exists {
+            tgtId = ""
+            if oid == "<root>" {
+                if this.lock.rootDeps.has(pkgName) {
+                    tgtId = this.lock.rootDeps[pkgName]
+                }
+            } else {
+                pIdx = this.lock.getNodeIdx(oid)
+                if pIdx >= 0 {
+                    tgtId = this.lock.nodes[pIdx].getDep(pkgName)
+                }
+            }
+            if tgtId != "" {
+                tIdx = this.lock.getNodeIdx(tgtId)
+                if tIdx >= 0 && this.lock.nodes[tIdx].path != "" {
+                    return pkgStripTrailingSlash(this.lock.nodes[tIdx].path)
+                }
+            }
+        }
+
+        # 2. Fallback to owning package's own upkg.toml (root includes [dev]; nested pkgs ONLY [dependencies])
+        includeDev = oid == "<root>"
+        ownDeps = this.getManifestDeps(oroot, includeDev)
+        if ownDeps.has(pkgName) {
+            return this.resolveSpecDir(ownDeps[pkgName], oroot)
+        }
+
+        # 3. For root scripts without an explicit projectRoot upkg.toml, also check curDir / parent / "."
+        if oid == "<root>" {
+            dirs = [curDir, loaderDirOf(curDir), "."]
+            for di in range(len(dirs)) {
+                d = dirs[di]
+                if d == "" { continue }
+                m = this.getManifestDeps(d, true)
+                if m.has(pkgName) {
+                    return this.resolveSpecDir(m[pkgName], d)
+                }
+            }
+        }
+        return ""
+    }
 }
 
-func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
+func loaderResolveUpkgDep(pkgName: str, baseDir: str) -> str {
+    ctx = LoaderPkgCtx(baseDir)
+    return ctx.resolveDepDir(pkgName, baseDir)
+}
+
+func loaderPathIsUnder(p: str, root: str) -> bool {
+    cp = loaderCanonPath(p)
+    cr = loaderCanonPath(root)
+    if cp == cr { return true }
+    return cp.startsWith(cr + "/")
+}
+
+func loaderLocateInCtx(modPath: str, curDir: str, rootDir: str, ctx: LoaderPkgCtx) -> str {
     rel = loaderDotToSlash(modPath)
-    c0 = rel + ".up"
-    if file.exists(c0) { return c0 }
-    c1 = curDir + "/" + rel + ".up"
-    if file.exists(c1) { return c1 }
-    c2 = curDir + "/" + rel + "/mod.up"
-    if file.exists(c2) { return c2 }
-    c3 = rootDir + "/" + rel + ".up"
-    if file.exists(c3) { return c3 }
-    c4 = rootDir + "/" + rel + "/mod.up"
-    if file.exists(c4) { return c4 }
-    par = loaderDirOf(rootDir)
-    c5 = par + "/" + rel + ".up"
-    if file.exists(c5) { return c5 }
-    c6 = par + "/" + rel + "/mod.up"
-    if file.exists(c6) { return c6 }
-    curPar = loaderDirOf(curDir)
-    c7 = curPar + "/" + rel + ".up"
-    if file.exists(c7) { return c7 }
-    c7m = curPar + "/" + rel + "/mod.up"
-    if file.exists(c7m) { return c7m }
-    curGrandPar = loaderDirOf(curPar)
-    c7g = curGrandPar + "/" + rel + ".up"
-    if file.exists(c7g) { return c7g }
-    c8 = par + "/src/" + rel + ".up"
-    if file.exists(c8) { return c8 }
-    c9 = rootDir + "/src/" + rel + ".up"
-    if file.exists(c9) { return c9 }
-    # Check local and remote ($UP_PKG_DIR / ~/.up/pkg) dependencies declared in upkg.toml
-    # First check exact full module name (supports dotted package names like `up.image`, `up.audio`, `up.num`, `up.ml`)
-    exactPkgDir = loaderResolveUpkgDep(modPath, rootDir)
-    if exactPkgDir == "" { exactPkgDir = loaderResolveUpkgDep(modPath, curDir) }
-    if exactPkgDir != "" {
-        e1 = exactPkgDir + "/src/mod.up"
+    oid = ctx.ownerIdOf(curDir)
+    oroot = ctx.ownerRootOf(curDir)
+    isExternal = oid != "<root>"
+
+    if !isExternal {
+        c0 = rel + ".up"
+        if file.exists(c0) { return c0 }
+        c1 = curDir + "/" + rel + ".up"
+        if file.exists(c1) { return c1 }
+        c2 = curDir + "/" + rel + "/mod.up"
+        if file.exists(c2) { return c2 }
+        c3 = rootDir + "/" + rel + ".up"
+        if file.exists(c3) { return c3 }
+        c4 = rootDir + "/" + rel + "/mod.up"
+        if file.exists(c4) { return c4 }
+        par = loaderDirOf(rootDir)
+        c5 = par + "/" + rel + ".up"
+        if file.exists(c5) { return c5 }
+        c6 = par + "/" + rel + "/mod.up"
+        if file.exists(c6) { return c6 }
+        curPar = loaderDirOf(curDir)
+        c7 = curPar + "/" + rel + ".up"
+        if file.exists(c7) { return c7 }
+        c7m = curPar + "/" + rel + "/mod.up"
+        if file.exists(c7m) { return c7m }
+        curGrandPar = loaderDirOf(curPar)
+        c7g = curGrandPar + "/" + rel + ".up"
+        if file.exists(c7g) { return c7g }
+        c8 = par + "/src/" + rel + ".up"
+        if file.exists(c8) { return c8 }
+        c9 = rootDir + "/src/" + rel + ".up"
+        if file.exists(c9) { return c9 }
+    } else {
+        # Inside an external/nested package: search internal files within the owning package first
+        e1 = curDir + "/" + rel + ".up"
         if file.exists(e1) { return e1 }
-        e2 = exactPkgDir + "/mod.up"
+        e2 = curDir + "/" + rel + "/mod.up"
         if file.exists(e2) { return e2 }
-        e3 = exactPkgDir + "/src/" + rel + ".up"
-        if file.exists(e3) { return e3 }
-        e4 = exactPkgDir + "/" + rel + ".up"
-        if file.exists(e4) { return e4 }
+        curPar = loaderDirOf(curDir)
+        if loaderPathIsUnder(curPar, oroot) {
+            e3 = curPar + "/" + rel + ".up"
+            if file.exists(e3) { return e3 }
+            e4 = curPar + "/" + rel + "/mod.up"
+            if file.exists(e4) { return e4 }
+        }
+        e5 = oroot + "/src/" + rel + ".up"
+        if file.exists(e5) { return e5 }
+        e6 = oroot + "/src/" + rel + "/mod.up"
+        if file.exists(e6) { return e6 }
+        e7 = oroot + "/" + rel + ".up"
+        if file.exists(e7) { return e7 }
+        e8 = oroot + "/" + rel + "/mod.up"
+        if file.exists(e8) { return e8 }
     }
-    # Check longest-prefix dotted package name (e.g. `import up.image.png` -> package `up.image`, submodule `png`)
+
+    # Check owning package's declared dependencies (owner-package-first! Never shadowed by root!)
+    exactPkgDir = ctx.resolveDepDir(modPath, curDir)
+    if exactPkgDir != "" {
+        p1 = exactPkgDir + "/src/mod.up"
+        if file.exists(p1) { return p1 }
+        p2 = exactPkgDir + "/mod.up"
+        if file.exists(p2) { return p2 }
+        p3 = exactPkgDir + "/src/" + rel + ".up"
+        if file.exists(p3) { return p3 }
+        p4 = exactPkgDir + "/" + rel + ".up"
+        if file.exists(p4) { return p4 }
+    }
+
+    # Longest-prefix dotted package name (e.g. `import up.image.png` -> package `up.image`, submodule `png`)
     if modPath.contains(".") {
         dotPos = len(modPath) - 1
         while dotPos > 0 {
             if modPath.byteAt(dotPos) == 46 {
-                pName = modPath.slice(0, dotPos)
-                sRel = loaderDotToSlash(modPath.slice(dotPos + 1, len(modPath)))
-                pDir = loaderResolveUpkgDep(pName, rootDir)
-                if pDir == "" { pDir = loaderResolveUpkgDep(pName, curDir) }
+                pName = modPath.readN(0, dotPos).toStr()
+                sRel = loaderDotToSlash(modPath.readN(dotPos + 1, len(modPath) - dotPos - 1).toStr())
+                pDir = ctx.resolveDepDir(pName, curDir)
                 if pDir != "" {
                     dp1 = pDir + "/" + sRel + ".up"
                     if file.exists(dp1) { return dp1 }
@@ -184,7 +326,8 @@ func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
             dotPos -= 1
         }
     }
-    # Check UP_PATH module search roots (supports ';' on Windows and ':' on POSIX)
+
+    # Check UP_PATH module search roots
     upPath = os.env("UP_PATH")
     if upPath != "" {
         sep = ":"
@@ -204,13 +347,26 @@ func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
     return ""
 }
 
+func loaderLocate(modPath: str, curDir: str, rootDir: str) -> str {
+    ctx = LoaderPkgCtx(rootDir)
+    return loaderLocateInCtx(modPath, curDir, rootDir, ctx)
+}
+
+# ---------------------------------------------------------------------------
+# Import scanning (preserving selective symbol names for multi-version scoping)
+# ---------------------------------------------------------------------------
+
 class LoaderImportRef {
     modPath: str
     tok: Tok
+    isSelective: bool
+    names: List<str>
 
-    func init(mp: str, t: Tok) {
+    func init(mp: str, t: Tok, isSel: bool, nms: List<str>) {
         this.modPath = mp
         this.tok = t
+        this.isSelective = isSel
+        this.names = nms
     }
 }
 
@@ -233,10 +389,15 @@ func loaderScanImportRefs(toks: List<Tok>) -> List<LoaderImportRef> {
         }
         if depth == 0 && tk == TokKind.KwImport {
             i += 1
+            isSel = false
+            names = List<str>()
             if i < n && toks[i].kind == TokKind.LBrace {
-                # Selective braced import: `import { A, B } from mod.path`
+                isSel = true
                 i += 1
                 while i < n && toks[i].kind != TokKind.RBrace && toks[i].kind != TokKind.EOF {
+                    if toks[i].kind == TokKind.Ident {
+                        names.push(toks[i].val)
+                    }
                     i += 1
                 }
                 if i < n && toks[i].kind == TokKind.RBrace {
@@ -246,7 +407,11 @@ func loaderScanImportRefs(toks: List<Tok>) -> List<LoaderImportRef> {
                     i += 1
                 }
             } else if i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom) {
+                isSel = true
                 while i < n && toks[i].kind != TokKind.KwFrom && toks[i].kind != TokKind.EOF {
+                    if toks[i].kind == TokKind.Ident {
+                        names.push(toks[i].val)
+                    }
                     i += 1
                 }
                 if i < n && toks[i].kind == TokKind.KwFrom {
@@ -261,7 +426,7 @@ func loaderScanImportRefs(toks: List<Tok>) -> List<LoaderImportRef> {
                     mp = mp + "." + toks[i + 1].val
                     i += 2
                 }
-                refs.push(LoaderImportRef(mp, modTok))
+                refs.push(LoaderImportRef(mp, modTok, isSel, names))
                 continue
             }
         }
@@ -279,21 +444,349 @@ func loaderScanImports(toks: List<Tok>) -> List<str> {
     return mods
 }
 
-func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, int>, orderToks: List<List<Tok>>, curToks: List<Tok>, sources: Map<str, str>, diags: List<Diag>) -> nil {
+# ---------------------------------------------------------------------------
+# Multi-version & cross-package symbol isolation engine
+# ---------------------------------------------------------------------------
+
+class LoaderImportEdge {
+    modPath: str
+    targetOwnerPkg: str
+    isSelective: bool
+    names: List<str>
+
+    func init(mp: str, tgtOwner: str, isSel: bool, nms: List<str>) {
+        this.modPath = mp
+        this.targetOwnerPkg = tgtOwner
+        this.isSelective = isSel
+        this.names = nms
+    }
+}
+
+class LoaderUnit {
+    canonPath: str
+    ownerPkg: str
+    toks: List<Tok>
+    edges: List<LoaderImportEdge>
+
+    func init(cp: str, owner: str, toks: List<Tok>) {
+        this.canonPath = cp
+        this.ownerPkg = owner
+        this.toks = toks
+        this.edges = List<LoaderImportEdge>()
+    }
+}
+
+func loaderExtractTopDecls(toks: List<Tok>) -> List<str> {
+    out = List<str>()
+    seen = Map<str, int>()
+    n = len(toks)
+    depth = 0
+    i = 0
+    while i < n {
+        tk = toks[i].kind
+        if tk == TokKind.LBrace {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tk == TokKind.RBrace {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 && (tk == TokKind.KwFunc || tk == TokKind.KwClass || tk == TokKind.KwInterface || tk == TokKind.KwEnum || tk == TokKind.KwConst || tk == TokKind.KwType) {
+            if i + 1 < n && toks[i + 1].kind == TokKind.Ident {
+                nm = toks[i + 1].val
+                if nm != "main" && !seen.has(nm) {
+                    seen[nm] = 1
+                    out.push(nm)
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+func loaderSkipImportEnd(toks: List<Tok>, startIdx: int) -> int {
+    n = len(toks)
+    i = startIdx + 1
+    if i < n && toks[i].kind == TokKind.LBrace {
+        i += 1
+        while i < n && toks[i].kind != TokKind.RBrace && toks[i].kind != TokKind.EOF {
+            i += 1
+        }
+        if i < n && toks[i].kind == TokKind.RBrace { i += 1 }
+        if i < n && toks[i].kind == TokKind.KwFrom { i += 1 }
+    } else if i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom) {
+        while i < n && toks[i].kind != TokKind.KwFrom && toks[i].kind != TokKind.EOF {
+            i += 1
+        }
+        if i < n && toks[i].kind == TokKind.KwFrom { i += 1 }
+    }
+    if i < n && toks[i].kind == TokKind.Ident {
+        i += 1
+        while i + 1 < n && toks[i].kind == TokKind.Dot && toks[i + 1].kind == TokKind.Ident {
+            i += 2
+        }
+        if i + 1 < n && toks[i].kind == TokKind.KwAs && toks[i + 1].kind == TokKind.Ident {
+            i += 2
+        }
+    }
+    return i
+}
+
+func loaderRewriteUnitToks(toks: List<Tok>, symMap: Map<str, str>) -> nil {
+    if len(symMap.keys()) == 0 { return }
+    n = len(toks)
+    depth = 0
+    expectClassBody = false
+    classDepth = -1
+    expectEnumBody = false
+    enumDepth = -1
+    i = 0
+    while i < n {
+        tk = toks[i].kind
+        if depth == 0 && tk == TokKind.KwImport {
+            i = loaderSkipImportEnd(toks, i)
+            continue
+        }
+        if tk == TokKind.LBrace {
+            depth += 1
+            if expectClassBody {
+                classDepth = depth
+                expectClassBody = false
+            } else if expectEnumBody {
+                enumDepth = depth
+                expectEnumBody = false
+            }
+            i += 1
+            continue
+        }
+        if tk == TokKind.RBrace {
+            if classDepth == depth { classDepth = -1 }
+            if enumDepth == depth { enumDepth = -1 }
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 && (tk == TokKind.KwClass || tk == TokKind.KwInterface) {
+            expectClassBody = true
+            if i + 1 < n && toks[i + 1].kind == TokKind.Ident && symMap.has(toks[i + 1].val) {
+                toks[i + 1].val = symMap[toks[i + 1].val]
+            }
+            i += 2
+            continue
+        }
+        if depth == 0 && tk == TokKind.KwEnum {
+            expectEnumBody = true
+            if i + 1 < n && toks[i + 1].kind == TokKind.Ident && symMap.has(toks[i + 1].val) {
+                toks[i + 1].val = symMap[toks[i + 1].val]
+            }
+            i += 2
+            continue
+        }
+        if tk == TokKind.KwFunc {
+            if depth == 0 {
+                if i + 1 < n && toks[i + 1].kind == TokKind.Ident && symMap.has(toks[i + 1].val) {
+                    toks[i + 1].val = symMap[toks[i + 1].val]
+                }
+            }
+            # If depth > 0 (class/interface method), skip rewriting method name!
+            i += 2
+            continue
+        }
+        if tk == TokKind.Ident && symMap.has(toks[i].val) {
+            # Skip enum variants inside enum body
+            if enumDepth > 0 && depth == enumDepth {
+                i += 1
+                continue
+            }
+            prevKind = TokKind.EOF
+            if i > 0 { prevKind = toks[i - 1].kind }
+            nextKind = TokKind.EOF
+            if i + 1 < n { nextKind = toks[i + 1].kind }
+
+            # Never rewrite member access after `.` or `?.`
+            if prevKind == TokKind.Dot || prevKind == TokKind.QuestionDot {
+                i += 1
+                continue
+            }
+            # Never rewrite class field names (`field: Type`), function param names (`(p: Type)`), or record literal keys (`{ k: v }`)
+            if nextKind == TokKind.Colon {
+                isClassField = classDepth > 0 && depth == classDepth
+                isParamOrRecKey = prevKind == TokKind.LParen || prevKind == TokKind.Comma || prevKind == TokKind.LBrace
+                if isClassField || isParamOrRecKey {
+                    i += 1
+                    continue
+                }
+            }
+            toks[i].val = symMap[toks[i].val]
+        }
+        i += 1
+    }
+}
+
+func loaderApplyMultiVersionIsolation(units: List<LoaderUnit>) -> nil {
+    # Step 1: Collect top-level symbols per owner package & detect collisions
+    pkgDecls = Map<str, List<str>>()
+    symOwners = Map<str, List<str>>()
+    aliasTargets = Map<str, List<str>>()
+    rootDeclsSet = Map<str, int>()
+
+    for ui in range(len(units)) {
+        u = units[ui]
+        decls = loaderExtractTopDecls(u.toks)
+        if u.ownerPkg == "<root>" {
+            for di in range(len(decls)) {
+                dname = decls[di]
+                rootDeclsSet[dname] = 1
+                if !symOwners.has(dname) { symOwners[dname] = List<str>() }
+                owList = symOwners[dname]
+                hasOw = false
+                for k in range(len(owList)) {
+                    if owList[k] == "<root>" { hasOw = true; break }
+                }
+                if !hasOw { owList.push("<root>") }
+            }
+        } else {
+            if !pkgDecls.has(u.ownerPkg) {
+                pkgDecls[u.ownerPkg] = List<str>()
+            }
+            for di in range(len(decls)) {
+                dname = decls[di]
+                existsInPkg = false
+                curList = pkgDecls[u.ownerPkg]
+                for k in range(len(curList)) {
+                    if curList[k] == dname { existsInPkg = true; break }
+                }
+                if !existsInPkg { curList.push(dname) }
+
+                if !symOwners.has(dname) { symOwners[dname] = List<str>() }
+                owList = symOwners[dname]
+                hasOw = false
+                for k in range(len(owList)) {
+                    if owList[k] == u.ownerPkg { hasOw = true; break }
+                }
+                if !hasOw { owList.push(u.ownerPkg) }
+            }
+        }
+        for ei in range(len(u.edges)) {
+            ed = u.edges[ei]
+            if ed.targetOwnerPkg == "<root>" || ed.targetOwnerPkg == u.ownerPkg { continue }
+            topAlias = ed.modPath
+            dotIdx = topAlias.indexOf(".")
+            if dotIdx > 0 { topAlias = topAlias.readN(0, dotIdx).toStr() }
+            if !aliasTargets.has(topAlias) { aliasTargets[topAlias] = List<str>() }
+            tList = aliasTargets[topAlias]
+            hasT = false
+            for k in range(len(tList)) {
+                if tList[k] == ed.targetOwnerPkg { hasT = true; break }
+            }
+            if !hasT { tList.push(ed.targetOwnerPkg) }
+        }
+    }
+
+    # Step 2: Identify non-root packages requiring isolation
+    isolatedSet = Map<str, int>()
+    sks = symOwners.keys()
+    for i in range(len(sks)) {
+        owList = symOwners[sks[i]]
+        if len(owList) > 1 {
+            for k in range(len(owList)) {
+                if owList[k] != "<root>" { isolatedSet[owList[k]] = 1 }
+            }
+        }
+    }
+    aks = aliasTargets.keys()
+    for i in range(len(aks)) {
+        tList = aliasTargets[aks[i]]
+        if len(tList) > 1 {
+            for k in range(len(tList)) {
+                if tList[k] != "<root>" { isolatedSet[tList[k]] = 1 }
+            }
+        }
+    }
+
+    # Fast path: zero collisions / single-version graph => ZERO rewriting overhead!
+    isoKeys = isolatedSet.keys()
+    if len(isoKeys) == 0 { return }
+
+    isoKeys.sort()
+    pkgSymMaps = Map<str, Map<str, str>>()
+    for idx in range(len(isoKeys)) {
+        pid = isoKeys[idx]
+        prefix = "__upkg_v" + str(idx) + "_"
+        smap = Map<str, str>()
+        if pkgDecls.has(pid) {
+            decls = pkgDecls[pid]
+            for di in range(len(decls)) {
+                smap[decls[di]] = prefix + decls[di]
+            }
+        }
+        pkgSymMaps[pid] = smap
+    }
+
+    # Step 3: Rewrite each unit with its own package's scoped symbols + its imported isolated packages' symbols
+    for ui in range(len(units)) {
+        u = units[ui]
+        effMap = Map<str, str>()
+        if pkgSymMaps.has(u.ownerPkg) {
+            ownM = pkgSymMaps[u.ownerPkg]
+            oks = ownM.keys()
+            for k in range(len(oks)) {
+                effMap[oks[k]] = ownM[oks[k]]
+            }
+        }
+        for ei in range(len(u.edges)) {
+            ed = u.edges[ei]
+            if !pkgSymMaps.has(ed.targetOwnerPkg) { continue }
+            tMap = pkgSymMaps[ed.targetOwnerPkg]
+            if ed.isSelective {
+                for ni in range(len(ed.names)) {
+                    nm = ed.names[ni]
+                    if tMap.has(nm) { effMap[nm] = tMap[nm] }
+                }
+            } else {
+                tks = tMap.keys()
+                for k in range(len(tks)) {
+                    if u.ownerPkg == "<root>" && rootDeclsSet.has(tks[k]) { continue }
+                    effMap[tks[k]] = tMap[tks[k]]
+                }
+            }
+        }
+        loaderRewriteUnitToks(u.toks, effMap)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Recursive module collection & parsing
+# ---------------------------------------------------------------------------
+
+func loaderCollectDepsCtx(
+    curFile: str,
+    rootDir: str,
+    ctx: LoaderPkgCtx,
+    visited: Map<str, int>,
+    units: List<LoaderUnit>,
+    curUnit: LoaderUnit,
+    sources: Map<str, str>,
+    diags: List<Diag>
+) -> nil {
     curDir = loaderDirOf(curFile)
-    refs = loaderScanImportRefs(curToks)
+    refs = loaderScanImportRefs(curUnit.toks)
     for i in range(len(refs)) {
         rf = refs[i]
         mp = rf.modPath
         if loaderIsStdlib(mp) && !file.exists(curDir + "/" + mp + ".up") { continue }
-        target = loaderLocate(mp, curDir, rootDir)
+        target = loaderLocateInCtx(mp, curDir, rootDir, ctx)
         if target == "" {
             mt = rf.tok
             hint = "check the module path or create " + loaderDotToSlash(mp) + ".up"
             dotIdx = mp.indexOf(".")
             topPkg = mp
             if dotIdx > 0 { topPkg = mp.readN(0, dotIdx).toStr() }
-            depDir = loaderResolveUpkgDep(topPkg, rootDir)
+            depDir = ctx.resolveDepDir(topPkg, curDir)
             if depDir != "" && !file.exists(depDir) {
                 hint = "run 'up pkg install' to fetch dependency '" + topPkg + "'"
             }
@@ -301,6 +794,8 @@ func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, i
             continue
         }
         canonTarget = loaderCanonPath(target)
+        targetOwner = ctx.ownerIdOf(loaderDirOf(canonTarget))
+        curUnit.edges.push(LoaderImportEdge(mp, targetOwner, rf.isSelective, rf.names))
         if visited.has(canonTarget) { continue }
         visited[canonTarget] = 1
         subSrc = file.readAll(target)
@@ -309,8 +804,9 @@ func loaderCollectDeps(src: str, curFile: str, rootDir: str, visited: Map<str, i
         for di in range(len(subRes.diags)) {
             diags.push(subRes.diags[di])
         }
-        loaderCollectDeps(subSrc, target, rootDir, visited, orderToks, subRes.toks, sources, diags)
-        orderToks.push(subRes.toks)
+        subUnit = LoaderUnit(canonTarget, targetOwner, subRes.toks)
+        loaderCollectDepsCtx(target, rootDir, ctx, visited, units, subUnit, sources, diags)
+        units.push(subUnit)
     }
 }
 
@@ -320,18 +816,28 @@ func loaderParseWithImports(entryPath: str, entrySrc: str) -> Parser {
 
 func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSrc: str) -> Parser {
     rootDir = loaderDirOf(entryPath)
+    ctx = LoaderPkgCtx(rootDir)
+    canonEntry = loaderCanonPath(entryPath)
     visited = Map<str, int>()
-    visited[loaderCanonPath(entryPath)] = 1
+    visited[canonEntry] = 1
     sources = Map<str, str>()
     sources[entryPath] = entrySrc
     if entryPath != "" { sources[""] = entrySrc }
     lexDiags = List<Diag>()
-    orderToks = List<List<Tok>>()
+    units = List<LoaderUnit>()
     eres = lexFileWithDiags(entrySrc, entryPath, 1, 1, 0)
     for di in range(len(eres.diags)) {
         lexDiags.push(eres.diags[di])
     }
-    loaderCollectDeps(entrySrc, entryPath, rootDir, visited, orderToks, eres.toks, sources, lexDiags)
+    entryOwner = ctx.ownerIdOf(rootDir)
+    entryUnit = LoaderUnit(canonEntry, entryOwner, eres.toks)
+    loaderCollectDepsCtx(entryPath, rootDir, ctx, visited, units, entryUnit, sources, lexDiags)
+
+    # Apply multi-version isolation across all collected units + entry unit (zero-cost no-op when no collisions)
+    allUnits = List<LoaderUnit>()
+    for i in range(len(units)) { allUnits.push(units[i]) }
+    allUnits.push(entryUnit)
+    loaderApplyMultiVersionIsolation(allUnits)
 
     # Concatenate token streams in topological dependency order, preserving each token's .file, .line, .col, and byte spans
     allToks = List<Tok>()
@@ -342,15 +848,15 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
             allToks.push(exRes.toks[ej])
         }
     }
-    for i in range(len(orderToks)) {
-        mtoks = orderToks[i]
+    for i in range(len(units)) {
+        mtoks = units[i].toks
         mn = len(mtoks) - 1
         for j in range(mn) {
             allToks.push(mtoks[j])
         }
     }
-    for j in range(len(eres.toks)) {
-        allToks.push(eres.toks[j])
+    for j in range(len(entryUnit.toks)) {
+        allToks.push(entryUnit.toks[j])
     }
     p = Parser(allToks)
     p.sources = sources
@@ -370,13 +876,13 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
     return p
 }
 
-func loaderCollectDepHashes(curFile: str, rootDir: str, visited: Map<str, int>, curToks: List<Tok>, acc: StrBuf) -> nil {
+func loaderCollectDepHashesCtx(curFile: str, rootDir: str, ctx: LoaderPkgCtx, visited: Map<str, int>, curToks: List<Tok>, acc: StrBuf) -> nil {
     curDir = loaderDirOf(curFile)
     mods = loaderScanImports(curToks)
     for i in range(len(mods)) {
         mp = mods[i]
         if loaderIsStdlib(mp) && !file.exists(curDir + "/" + mp + ".up") { continue }
-        target = loaderLocate(mp, curDir, rootDir)
+        target = loaderLocateInCtx(mp, curDir, rootDir, ctx)
         if target == "" { continue }
         canonTarget = loaderCanonPath(target)
         if visited.has(canonTarget) { continue }
@@ -387,15 +893,21 @@ func loaderCollectDepHashes(curFile: str, rootDir: str, visited: Map<str, int>, 
         acc.append(crypto.sha256(subSrc))
         acc.append("\n")
         subToks = lexFile(subSrc, target)
-        loaderCollectDepHashes(target, rootDir, visited, subToks, acc)
+        loaderCollectDepHashesCtx(target, rootDir, ctx, visited, subToks, acc)
     }
 }
 
 func loaderHashTransitiveDeps(entryPath: str, entryToks: List<Tok>) -> str {
     rootDir = loaderDirOf(entryPath)
+    ctx = LoaderPkgCtx(rootDir)
     visited = Map<str, int>()
     visited[loaderCanonPath(entryPath)] = 1
     acc = StrBuf()
-    loaderCollectDepHashes(entryPath, rootDir, visited, entryToks, acc)
+    if ctx.lockPath != "" && file.exists(ctx.lockPath) {
+        acc.append("lock|")
+        acc.append(crypto.sha256(file.readAll(ctx.lockPath)))
+        acc.append("\n")
+    }
+    loaderCollectDepHashesCtx(entryPath, rootDir, ctx, visited, entryToks, acc)
     return crypto.sha256(acc.str())
 }

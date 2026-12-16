@@ -27,10 +27,16 @@ Like C# assemblies, `up` compiles all reachable modules into a single multi-pass
 
 ```bash
 upkg init myapp
-upkg add httpkit github.com/acme/httpkit@v1.0.0
+upkg search ml
+upkg add httpkit github.com/acme/httpkit@^1.2.0
 upkg add --dev testkit github.com/acme/testkit
 upkg list
 upkg install
+upkg install --frozen      # CI verification without modifying up.lock
+upkg install --offline     # resolve from up.lock and $UP_PKG_DIR cache only
+upkg install --profile     # print phase timing and deduplication telemetry
+upkg tree                  # inspect dependency graph, (*) deduped and [isolated] nodes
+upkg check                 # verify up.lock matches upkg.toml offline
 upkg remove testkit
 ```
 
@@ -42,13 +48,21 @@ name = "myapp"
 version = "0.1.0"
 
 [dependencies]
-httpkit = "github.com/acme/httpkit@v1.0.0"
+httpkit = "github.com/acme/httpkit@^1.2.0"
 
 [dev]
 testkit = "github.com/acme/testkit"
 ```
 
-Resolved commit hashes are recorded in `up.lock`, and cached packages live under `$UP_PKG_DIR` (default `~/.up/pkg`).
+### Dependency Resolution, Deduplication, and Nested Version Isolation
+
+`up pkg install` resolves the full transitive dependency graph into Lockfile v2 (`up.lock`) with cached repositories stored under `$UP_PKG_DIR` (default `~/.up/pkg`):
+
+- **Transitive `[dev]` isolation**: Root `[dependencies]` and `[dev]` are installed, while `[dev]` entries inside transitive packages are skipped.
+- **Same-version and canonical deduplication**: Diamond dependencies pointing to the same canonical repository and version, normalized URL or path aliases, or identical git commit SHAs collapse to a single cached checkout, lockfile entry, and compiled module.
+- **SemVer 2.0 range unification**: Supports `^`, `~`, `>=`, `<=`, `>`, `<`, `=`, `*`, `.x`, compound ranges (`>=1.0.0,<2.0.0`), and strict pre-1.0 caret rules (`^0.2.0` excludes `0.3.0`). Compatible constraints across diamond branches and tree depths intersect onto a single shared version.
+- **Nested multi-version coexistence**: When incompatible versions of the same package (such as `common@v1.0.0` and `common@v2.0.0`) or same-name packages from different repositories coexist, `up.lock` records explicit parent-to-child edges. `loader.up` resolves imports relative to the owning package so root dependencies never shadow nested requirements, and colliding top-level symbols are isolated per package instance so all versions compile and run together in one binary.
+- **Circular package dependencies**: Package-level cycles (`A -> B -> A`) terminate during resolution and compile under the multi-pass loader.
 
 ## Language Server (`up lsp`) and Diagnostics
 

@@ -62,6 +62,31 @@ if [ "$OS" = "Darwin" ]; then
         OUT="$OUT_DIR/libup_llvm.dylib"
         LLVM_LIBS="$($LLVM_CFG --libs $LLVM_COMPS --link-static)"
         SYS_LIBS="$($LLVM_CFG --system-libs --link-static)"
+        # Resolve static .a archives directly by path without -L$LIBDIR / -L/opt/homebrew/lib
+        # so Apple's ld never links Homebrew's libunwind.1.dylib or libc++.1.dylib at runtime.
+        STATIC_ARCHIVES=""
+        for tok in $LLD_LIBS $LLVM_LIBS; do
+            case "$tok" in
+                -l*)
+                    base="${tok#-l}"
+                    found=""
+                    for adir in "$LIBDIR" /opt/homebrew/opt/llvm@18/lib /usr/local/opt/llvm@18/lib /opt/homebrew/opt/lld/lib /usr/local/opt/lld/lib; do
+                        if [ -f "$adir/lib${base}.a" ]; then
+                            found="$adir/lib${base}.a"
+                            break
+                        fi
+                    done
+                    if [ -n "$found" ]; then
+                        STATIC_ARCHIVES="$STATIC_ARCHIVES $found"
+                    else
+                        STATIC_ARCHIVES="$STATIC_ARCHIVES $tok"
+                    fi
+                    ;;
+                *)
+                    STATIC_ARCHIVES="$STATIC_ARCHIVES $tok"
+                    ;;
+            esac
+        done
         # Prefer static libzstd.a on macOS so libup_llvm.dylib has zero Homebrew runtime dependency
         for zcand in /opt/homebrew/opt/zstd/lib/libzstd.a /usr/local/opt/zstd/lib/libzstd.a; do
             if [ -f "$zcand" ]; then
@@ -69,14 +94,16 @@ if [ "$OS" = "Darwin" ]; then
                 break
             fi
         done
-        if [ -d /opt/homebrew/lib ]; then EXTRA_LIB="$EXTRA_LIB -L/opt/homebrew/lib"; fi
-        if [ -d /usr/local/lib ]; then EXTRA_LIB="$EXTRA_LIB -L/usr/local/lib"; fi
         $CXX -std=c++17 -O2 -fPIC -shared \
             $CXXFLAGS $EXTRA_INC "$SRC" \
-            $LDFLAGS $EXTRA_LIB $LLD_LIBS $LLVM_LIBS $SYS_LIBS \
+            $STATIC_ARCHIVES $SYS_LIBS \
             -Wl,-install_name,@rpath/libup_llvm.dylib \
             -o "$OUT"
-        otool -L "$OUT" || true
+        otool -L "$OUT"
+        if otool -L "$OUT" | tail -n +2 | grep -E "(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)" >/dev/null 2>&1; then
+            echo "error: $OUT still dynamically depends on Homebrew runtime libraries" >&2
+            exit 1
+        fi
     fi
     ls -lh "$OUT"
 else
