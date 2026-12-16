@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git ref (branch, tag, or commit SHA) to benchmark"
+        description: "KennethanCeyer/up git ref (branch, tag, or commit SHA) for compiler build"
         required: false
         default: "main"
         type: string
@@ -20,6 +20,7 @@ on:
           - wasm
           - full
           - ecosystem
+          - repo
       bench_only:
         description: "Optional comma-separated suite filter (e.g. nbody,binary_trees)"
         required: false
@@ -32,6 +33,37 @@ on:
         type: string
       baseline_ref:
         description: "Optional baseline ref for regression comparison (used when suite=regression)"
+        required: false
+        default: ""
+        type: string
+      target_repo:
+        description: "Target KennethanCeyer/<repo> when suite=repo (e.g. uptrans, uplift, upcom, upkit, up.image, up.data)"
+        required: false
+        default: ""
+        type: string
+      target_ref:
+        description: "Target repository git ref when suite=repo (default: main)"
+        required: false
+        default: "main"
+        type: string
+      bench_profile:
+        description: "Peer dependency profile to install on n2-standard-8 when suite=repo"
+        required: false
+        default: "minimal"
+        type: choice
+        options:
+          - minimal
+          - lang-peers
+          - bundler
+          - web-servers
+          - gui-xvfb
+          - image-libs
+          - data-plot
+          - ml-audio
+          - pkg-managers
+          - game-graphics
+      bench_script:
+        description: "Relative benchmark script path inside target_repo (e.g. benchmarks/run.up; auto-detected if empty)"
         required: false
         default: ""
         type: string
@@ -63,6 +95,11 @@ jobs:
           IN_BASELINE: ${{ inputs.baseline_ref }}
           IN_ONLY: ${{ inputs.bench_only }}
           IN_LANGS: ${{ inputs.bench_langs }}
+          IN_SUITE: ${{ inputs.suite }}
+          IN_TARGET_REPO: ${{ inputs.target_repo }}
+          IN_TARGET_REF: ${{ inputs.target_ref }}
+          IN_PROFILE: ${{ inputs.bench_profile }}
+          IN_SCRIPT: ${{ inputs.bench_script }}
         run: |
           set -euo pipefail
           for v in WIF_PROVIDER BENCH_SA GCP_PROJECT VM_SA; do
@@ -82,6 +119,22 @@ jobs:
           fi
           if [ -n "$IN_LANGS" ] && ! [[ "$IN_LANGS" =~ ^[a-z0-9_,]+$ ]]; then
             echo "ERROR: Invalid bench_langs input" >&2; exit 1
+          fi
+          if [ "$IN_SUITE" = "repo" ]; then
+            if [ -z "$IN_TARGET_REPO" ] || ! [[ "$IN_TARGET_REPO" =~ ^[A-Za-z0-9._-]{1,100}$ ]]; then
+              echo "ERROR: suite=repo requires a valid target_repo (e.g. uptrans, uplift, up.image)" >&2
+              exit 1
+            fi
+            if ! [[ "$IN_TARGET_REF" =~ ^[a-zA-Z0-9._/-]{1,128}$ ]]; then
+              echo "ERROR: Invalid target_ref input" >&2; exit 1
+            fi
+            if [ -n "$IN_SCRIPT" ] && ! [[ "$IN_SCRIPT" =~ ^benchmarks/[a-zA-Z0-9._/-]+\.(up|mjs|js|py|sh)$ ]]; then
+              echo "ERROR: bench_script must match ^benchmarks/[a-zA-Z0-9._/-]+\\.(up|mjs|js|py|sh)$" >&2
+              exit 1
+            fi
+            if [[ "$IN_SCRIPT" == *".."* ]]; then
+              echo "ERROR: bench_script cannot contain '..'" >&2; exit 1
+            fi
           fi
 
       - name: Authenticate to Google Cloud via keyless WIF (OIDC)
@@ -106,7 +159,7 @@ jobs:
             --min-cpu-platform="Intel Ice Lake" \
             --image-family="ubuntu-2404-lts-amd64" \
             --image-project="ubuntu-os-cloud" \
-            --boot-disk-size="60GB" \
+            --boot-disk-size="80GB" \
             --boot-disk-type="pd-ssd" \
             --service-account="$VM_SA" \
             --scopes="https://www.googleapis.com/auth/logging.write" \
@@ -144,6 +197,13 @@ jobs:
           BENCH_SUITE: ${{ inputs.suite }}
           BENCH_ONLY: ${{ inputs.bench_only }}
           BENCH_LANGS: ${{ inputs.bench_langs }}
+          BENCH_TARGET_REPO: ${{ inputs.target_repo }}
+          BENCH_TARGET_REF: ${{ inputs.target_ref }}
+          BENCH_PROFILE: ${{ inputs.bench_profile }}
+          BENCH_SCRIPT: ${{ inputs.bench_script }}
+          BENCH_RUN_ID: ${{ github.run_id }}
+          BENCH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BENCH_PRIVATE_REPO_TOKEN: ${{ secrets.BENCH_PRIVATE_REPO_TOKEN }}
         run: |
           set -euo pipefail
           cat > /tmp/run-remote-bench.sh <<'REMOTE_EOF'
@@ -155,31 +215,153 @@ jobs:
           ONLY="$4"
           LANGS="$5"
           BASELINE="$6"
+          TARGET_REPO="${7:-}"
+          TARGET_REF="${8:-main}"
+          PROFILE="${9:-minimal}"
+          SCRIPT="${10:-}"
+          RUN_ID="${11:-}"
+          RUN_URL="${12:-}"
 
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential curl git python3 time ca-certificates xz-utils
+          sudo apt-get install -y -qq build-essential curl git python3 time ca-certificates xz-utils pkg-config unzip jq
 
-          if [ "$SUITE" = "quick" ] || [ "$SUITE" = "native" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "wasm" ] || [ "$SUITE" = "ecosystem" ]; then
-            sudo apt-get install -y -qq golang-go
+          install_rust() {
             if ! command -v rustc >/dev/null 2>&1; then
               curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
-              export PATH="$HOME/.cargo/bin:$PATH"
             fi
-          fi
-          if [ "$SUITE" = "wasm" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "ecosystem" ]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+          }
+
+          install_node() {
             if ! command -v node >/dev/null 2>&1; then
               curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
               sudo apt-get install -y -qq nodejs
             fi
+          }
+
+          install_bun() {
+            if ! command -v bun >/dev/null 2>&1; then
+              curl -fsSL https://bun.sh/install | bash
+            fi
+            export PATH="$HOME/.bun/bin:$PATH"
+          }
+
+          install_deno() {
+            if ! command -v deno >/dev/null 2>&1; then
+              curl -fsSL https://deno.land/install.sh | sh -s -- -y
+            fi
+            export PATH="$HOME/.deno/bin:$PATH"
+          }
+
+          ensure_venv() {
+            if [ ! -d "$HOME/bench-venv" ]; then
+              sudo apt-get install -y -qq python3-venv python3-pip
+              python3 -m venv "$HOME/bench-venv"
+              "$HOME/bench-venv/bin/pip" install -q --upgrade pip
+            fi
+            export BENCH_VENV="$HOME/bench-venv"
+            export PATH="$HOME/bench-venv/bin:$PATH"
+          }
+
+          if [ "$SUITE" = "quick" ] || [ "$SUITE" = "native" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "wasm" ] || [ "$SUITE" = "ecosystem" ]; then
+            sudo apt-get install -y -qq golang-go
+            install_rust
+          fi
+          if [ "$SUITE" = "wasm" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "ecosystem" ]; then
+            install_node
           fi
           if [ "$SUITE" = "ecosystem" ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq --fix-missing openjdk-21-jdk python3-venv python3-pip
-            python3 -m venv "$HOME/bench-venv"
-            "$HOME/bench-venv/bin/pip" install -q --upgrade pip
+            sudo apt-get install -y -qq --fix-missing openjdk-21-jdk libmagickwand-dev
+            ensure_venv
             "$HOME/bench-venv/bin/pip" install -q numpy scipy pillow
             "$HOME/bench-venv/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
+          fi
+
+          if [ "$SUITE" = "repo" ]; then
+            case "$PROFILE" in
+              minimal)
+                ;;
+              lang-peers)
+                sudo apt-get install -y -qq golang-go openjdk-21-jdk luajit lua5.4
+                install_rust
+                install_node
+                install_bun
+                install_deno
+                ;;
+              bundler)
+                install_node
+                install_bun
+                mkdir -p /tmp/n2_bundler_tools
+                (
+                  cd /tmp/n2_bundler_tools
+                  npm init -y >/dev/null 2>&1
+                  npm install --no-audit --no-fund --silent esbuild webpack webpack-cli vite rollup @rollup/plugin-node-resolve terser css-loader style-loader
+                )
+                export PATH="/tmp/n2_bundler_tools/node_modules/.bin:$PATH"
+                export N2_BUNDLER_TOOLS="/tmp/n2_bundler_tools"
+                ;;
+              web-servers)
+                sudo apt-get install -y -qq nginx golang-go dotnet-sdk-8.0 ruby-full libyaml-dev
+                install_rust
+                install_node
+                install_bun
+                ensure_venv
+                "$HOME/bench-venv/bin/pip" install -q fastapi "uvicorn[standard]" websockets
+                sudo gem install --no-document rack puma faye-websocket rackup >/dev/null 2>&1 || true
+                ;;
+              gui-xvfb)
+                sudo apt-get install -y -qq xvfb xauth dbus-x11 \
+                  libgtk-3-dev libgtk-3-0 libwebkit2gtk-4.1-dev libwebkit2gtk-4.1-0 \
+                  python3-tk python3-pyqt6 dotnet-sdk-8.0 \
+                  libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+                  libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
+                install_node
+                mkdir -p /tmp/n2_gui_tools/electron
+                (
+                  cd /tmp/n2_gui_tools/electron
+                  npm init -y >/dev/null 2>&1
+                  npm install --no-audit --no-fund --silent electron@32
+                )
+                export N2_ELECTRON_DIR="/tmp/n2_gui_tools/electron"
+                ;;
+              image-libs)
+                sudo apt-get install -y -qq golang-go libmagickwand-dev
+                install_rust
+                install_node
+                ensure_venv
+                "$HOME/bench-venv/bin/pip" install -q pillow numpy
+                ;;
+              data-plot)
+                install_rust
+                install_node
+                ensure_venv
+                "$HOME/bench-venv/bin/pip" install -q numpy pandas polars duckdb "dask[dataframe]" matplotlib plotly kaleido seaborn jupyter_client nbclient nbconvert ipykernel marimo
+                ;;
+              ml-audio)
+                sudo apt-get install -y -qq golang-go openjdk-21-jdk libopenblas-dev libfftw3-dev libsndfile1-dev libeigen3-dev
+                install_rust
+                install_node
+                ensure_venv
+                "$HOME/bench-venv/bin/pip" install -q numpy scipy pillow librosa soundfile onnxruntime
+                "$HOME/bench-venv/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
+                "$HOME/bench-venv/bin/pip" install -q "jax[cpu]" || true
+                ;;
+              pkg-managers)
+                sudo apt-get install -y -qq golang-go
+                install_rust
+                install_node
+                install_bun
+                sudo npm install -g --silent pnpm >/dev/null 2>&1 || true
+                curl -LsSf https://astral.sh/uv/install.sh | sh
+                export PATH="$HOME/.local/bin:$PATH"
+                ;;
+              game-graphics)
+                sudo apt-get install -y -qq golang-go luajit libcairo2-dev libsdl2-dev
+                install_rust
+                ;;
+            esac
           fi
 
           # Install Zig 0.13.0 for self-hosted up bootstrap
@@ -187,7 +369,7 @@ jobs:
           curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
             | tar -xJ -C "$HOME/.local/opt"
           ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
-          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.deno/bin:$PATH"
 
           WORK="$HOME/bench-work"
           OUT="$HOME/bench-out"
@@ -208,17 +390,72 @@ jobs:
           mkdir -p "$HOME/.local/share/up"
           rm -rf "$HOME/.local/share/up/runtime"
           cp -R runtime "$HOME/.local/share/up/runtime"
-          up version
+          UP_VER="$(up version | head -n 1)"
+          echo "Built up compiler: ${UP_VER} (${COMMIT_SHA})"
 
-          # Record hardware metadata
+          # Record standardized hardware metadata
+          MACHINE_TYPE="$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/machine-type | awk -F/ '{print $NF}')"
+          CPU_PLATFORM="$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/cpu-platform)"
+          GCP_ZONE_META="$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/zone | awk -F/ '{print $NF}')"
+          CPU_MODEL="$(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}')"
+          VCPUS="$(nproc)"
+          MEM_GB="$(awk '/MemTotal/{printf "%.1f", $2/1024/1024}' /proc/meminfo)"
+          KERNEL_VER="$(uname -r)"
+          OS_PRETTY="$(. /etc/os-release && echo "${PRETTY_NAME}")"
+          TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
           {
             echo "commit=${COMMIT_SHA}"
             echo "ref=${REF}"
             echo "suite=${SUITE}"
-            echo "machine_type=$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/machine-type | awk -F/ '{print $NF}')"
-            echo "cpu_platform=$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/cpu-platform)"
-            lscpu | grep -E "Model name|CPU\(s\):" || true
+            echo "target_repo=${TARGET_REPO}"
+            echo "target_ref=${TARGET_REF}"
+            echo "profile=${PROFILE}"
+            echo "machine_type=${MACHINE_TYPE}"
+            echo "cpu_platform=${CPU_PLATFORM}"
+            echo "zone=${GCP_ZONE_META}"
+            echo "cpu_model=${CPU_MODEL}"
+            echo "vcpus=${VCPUS}"
+            echo "memory_gb=${MEM_GB}"
+            echo "kernel=${KERNEL_VER}"
+            echo "os=${OS_PRETTY}"
+            echo "up_version=${UP_VER}"
+            echo "run_id=${RUN_ID}"
+            echo "run_url=${RUN_URL}"
+            echo "timestamp_utc=${TS_UTC}"
           } | tee "$OUT/hardware.txt"
+
+          python3 - "$OUT/n2_env.json" \
+            "$MACHINE_TYPE" "$CPU_PLATFORM" "$GCP_ZONE_META" "$CPU_MODEL" "$VCPUS" "$MEM_GB" \
+            "$KERNEL_VER" "$OS_PRETTY" "$UP_VER" "$COMMIT_SHA" "$RUN_ID" "$RUN_URL" "$TS_UTC" <<'ENV_PY'
+          import json, sys
+          out_path, mt, cp, zone, model, vcpus, mem, kern, os_p, upv, sha, rid, rurl, ts = sys.argv[1:]
+          doc = {
+              "machineType": mt,
+              "cpuPlatform": cp,
+              "zone": zone,
+              "cpu": model,
+              "vcpus": int(vcpus),
+              "memoryGb": float(mem),
+              "kernel": kern,
+              "os": f"{os_p} (x86_64)",
+              "upVersion": upv,
+              "upCommit": sha,
+              "runId": rid,
+              "runUrl": rurl,
+              "timestampUtc": ts,
+              "methodology": "Isolated ephemeral GCP n2-standard-8 (Intel Ice Lake) VM, OS page caches dropped before timing, auto-deleted upon completion."
+          }
+          with open(out_path, "w") as f:
+              json.dump(doc, f, indent=2)
+          ENV_PY
+
+          export BENCH_ENV_JSON="$OUT/n2_env.json"
+          export BENCH_OUT_DIR="$OUT"
+          export BENCH_MACHINE="GCP ${MACHINE_TYPE} (${CPU_PLATFORM}, ${VCPUS} vCPU)"
+          export BENCH_RUN_ID="$RUN_ID"
+          export BENCH_RUN_URL="$RUN_URL"
+          export UP_BIN="$HOME/.local/bin/up"
 
           # Drop OS page caches before timing
           sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
@@ -272,7 +509,10 @@ jobs:
                   sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
                   (
                     cd "$WORK/${pkg}"
-                    if [ "$pkg" = "up.ml" ]; then
+                    if [ "$pkg" = "up.image" ] && [ -f "benchmarks/libraries/run_library_benchmarks.mjs" ]; then
+                      node benchmarks/libraries/run_library_benchmarks.mjs
+                      cp -f benchmarks/results.json "$OUT/up_image_results.json"
+                    elif [ "$pkg" = "up.ml" ]; then
                       node benchmarks/compare/run_compare.mjs
                       cp -f benchmarks/compare/results.json "$OUT/up_ml_compare_results.json"
                       node benchmarks/run_benchmarks.mjs
@@ -320,7 +560,6 @@ jobs:
               "ml": {},
           }
 
-          # 1. NumPy peer benchmarks matching up.num kernels
           rng = np.random.default_rng(42)
           a256 = rng.standard_normal((256, 256), dtype=np.float64)
           b256 = rng.standard_normal((256, 256), dtype=np.float64)
@@ -342,7 +581,6 @@ jobs:
               "broadcast_1m_ms": median_ms(lambda: vec1m_a * vec1m_b + vec1m_a),
           }
 
-          # 2. Pillow peer benchmarks matching up.image kernels
           arr1080 = rng.integers(0, 256, size=(1080, 1920, 4), dtype=np.uint8)
           img1080 = Image.fromarray(arr1080, mode="RGBA")
           arr1024 = rng.integers(0, 256, size=(1024, 1024, 4), dtype=np.uint8)
@@ -370,7 +608,6 @@ jobs:
               "png_decode_512_ms": median_ms(pil_png_dec, warmup=2, iters=7),
           }
 
-          # 3. SciPy / NumPy peer benchmarks matching up.audio kernels
           sr = 44100
           t2 = np.arange(sr * 2, dtype=np.float64) / sr
           audio_sig = np.sin(2.0 * math.pi * 440.0 * t2)
@@ -384,7 +621,6 @@ jobs:
               "fft_4096_ms": median_ms(lambda: np.fft.rfft(audio_sig[:4096])),
           }
 
-          # 4. PyTorch CPU peer benchmarks matching up.ml kernels
           torch.manual_seed(42)
           mlp = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 64))
           opt = torch.optim.AdamW(mlp.parameters(), lr=1e-3)
@@ -428,7 +664,77 @@ jobs:
                 cat "$OUT/peer_libs.json"
               } | tee "$OUT/bench.log"
               ;;
+            repo)
+              {
+                echo "=== Universal n2-standard-8 Repository Benchmark: KennethanCeyer/${TARGET_REPO}@${TARGET_REF} (profile=${PROFILE}) ==="
+                CLONE_URL="https://github.com/KennethanCeyer/${TARGET_REPO}.git"
+                if [ -f /tmp/bench-gh-token ] && [ -s /tmp/bench-gh-token ]; then
+                  GH_TOK="$(tr -d '\r\n' < /tmp/bench-gh-token)"
+                  git -c "http.extraHeader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOK" | base64 -w0)" \
+                    clone "$CLONE_URL" "$WORK/target"
+                  rm -f /tmp/bench-gh-token
+                else
+                  git clone "$CLONE_URL" "$WORK/target"
+                fi
+                cd "$WORK/target"
+                git checkout "$TARGET_REF"
+                TARGET_SHA="$(git rev-parse --short HEAD)"
+                echo "target_commit=${TARGET_SHA}" | tee -a "$OUT/hardware.txt"
+
+                # Build target project binary if it provides src/main.up and needs CLI install
+                if [ -f "src/main.up" ] && [ "$TARGET_REPO" != "up" ]; then
+                  echo "Building ${TARGET_REPO} binary (-O3)..."
+                  up build -O3 --no-cache -o "$HOME/.local/bin/${TARGET_REPO}" src/main.up || true
+                fi
+
+                if [ -z "$SCRIPT" ]; then
+                  for cand in \
+                    benchmarks/run_n2.sh \
+                    benchmarks/libraries/run_library_benchmarks.mjs \
+                    benchmarks/run_benchmarks.up \
+                    benchmarks/run.up \
+                    benchmarks/run_benchmarks.mjs; do
+                    if [ -f "$cand" ]; then
+                      SCRIPT="$cand"
+                      break
+                    fi
+                  done
+                fi
+                if [ -z "$SCRIPT" ] || [ ! -f "$SCRIPT" ]; then
+                  echo "ERROR: Benchmark script not found: '${SCRIPT}'" >&2
+                  exit 1
+                fi
+                echo "Executing script: ${SCRIPT}"
+
+                # Drop OS page caches right before benchmark execution
+                sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
+
+                run_bench_script() {
+                  case "$SCRIPT" in
+                    *.up) up run "$SCRIPT" ;;
+                    *.mjs|*.js) node "$SCRIPT" ;;
+                    *.py) python3 "$SCRIPT" ;;
+                    *.sh) bash "$SCRIPT" ;;
+                  esac
+                }
+
+                if [ "$PROFILE" = "gui-xvfb" ]; then
+                  xvfb-run -a -s "-screen 0 1280x800x24" bash -c "$(declare -f run_bench_script); SCRIPT='$SCRIPT'; run_bench_script"
+                else
+                  run_bench_script
+                fi
+
+                # Collect results and generated charts into $OUT
+                if [ -f "benchmarks/results.json" ]; then
+                  cp -f "benchmarks/results.json" "$OUT/results.json"
+                fi
+                find benchmarks -maxdepth 3 -name "*results*.json" -exec cp -f {} "$OUT/" \; 2>/dev/null || true
+                mkdir -p "$OUT/assets"
+                find docs/assets -maxdepth 2 -name "bench*.svg" -exec cp -f {} "$OUT/assets/" \; 2>/dev/null || true
+              } | tee "$OUT/bench.log"
+              ;;
           esac
+          rm -f /tmp/bench-gh-token
           tar -czf /tmp/bench-out.tar.gz -C "$OUT" .
           REMOTE_EOF
           chmod +x /tmp/run-remote-bench.sh
@@ -438,10 +744,20 @@ jobs:
             --ssh-key-file=/tmp/bench-ssh-key \
             /tmp/run-remote-bench.sh "bench@${VM_NAME}:/tmp/run-remote-bench.sh"
 
+          if [ -n "${BENCH_PRIVATE_REPO_TOKEN:-}" ]; then
+            printf '%s' "$BENCH_PRIVATE_REPO_TOKEN" > /tmp/bench-gh-token
+            chmod 600 /tmp/bench-gh-token
+            gcloud compute scp --quiet --tunnel-through-iap \
+              --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+              --ssh-key-file=/tmp/bench-ssh-key \
+              /tmp/bench-gh-token "bench@${VM_NAME}:/tmp/bench-gh-token"
+            rm -f /tmp/bench-gh-token
+          fi
+
           gcloud compute ssh --quiet --tunnel-through-iap \
             --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
             --ssh-key-file=/tmp/bench-ssh-key "bench@${VM_NAME}" \
-            --command="chmod +x /tmp/run-remote-bench.sh && /tmp/run-remote-bench.sh '${BENCH_REPO}' '${BENCH_REF}' '${BENCH_SUITE}' '${BENCH_ONLY}' '${BENCH_LANGS}' '${BENCH_BASELINE}'"
+            --command="chmod +x /tmp/run-remote-bench.sh && /tmp/run-remote-bench.sh '${BENCH_REPO}' '${BENCH_REF}' '${BENCH_SUITE}' '${BENCH_ONLY}' '${BENCH_LANGS}' '${BENCH_BASELINE}' '${BENCH_TARGET_REPO}' '${BENCH_TARGET_REF}' '${BENCH_PROFILE}' '${BENCH_SCRIPT}' '${BENCH_RUN_ID}' '${BENCH_RUN_URL}'"
 
           mkdir -p "$GITHUB_WORKSPACE/.bench-results"
           gcloud compute scp --quiet --tunnel-through-iap \
@@ -466,7 +782,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: n2-benchmark-results-${{ inputs.suite }}-${{ github.run_id }}
+          name: n2-benchmark-results-${{ inputs.suite }}-${{ inputs.target_repo || 'up' }}-${{ github.run_id }}
           path: ${{ github.workspace }}/.bench-results
           include-hidden-files: true
           retention-days: 30
