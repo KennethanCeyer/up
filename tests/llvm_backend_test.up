@@ -5,7 +5,8 @@ import os
 import file
 import process
 import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
-import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug from src.compiler
+import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared from src.compiler
+import irFindRuntimeDir from src.ir_prune
 
 func tmpDirForBackendTest() -> str {
     base = os.env("TMPDIR")
@@ -138,6 +139,13 @@ test "llvm_backend: CRT IR, sysroot discovery, and dynamic library alias registr
     assertTrue(compPatchRegMatch64("@up_regmatch_eo(ptr %pm) alwaysinline nounwind {\nentry:\n  %ep = getelementptr i8, ptr %pm, i64 4\n  %v32 = load i32, ptr %ep\n  %v64 = sext i32 %v32 to i64\n  ret i64 %v64\n}").contains("i64 8"))
     assertEq(compPatchSideSwapWin("noop"), "noop")
     assertEq(compPatchSideSwapArm64("noop"), "noop")
+    sideMarker = "  call void asm side" + "effect \"\n    movq %rbx, 0(%rdi)\n    movq %rbp, 8(%rdi)\n    movq %r12, 16(%rdi)\n    movq %r13, 24(%rdi)\n    movq %r14, 32(%rdi)\n    movq %r15, 40(%rdi)\n    movq (%rsp), %rax\n    movq %rax, 56(%rdi)\n    leaq 8(%rsp), %rax\n    movq %rax, 48(%rdi)\n\n    movq 0(%rsi), %rbx\n    movq 8(%rsi), %rbp\n    movq 16(%rsi), %r12\n    movq 24(%rsi), %r13\n    movq 32(%rsi), %r14\n    movq 40(%rsi), %r15\n    movq 48(%rsi), %rsp\n    jmpq *56(%rsi)\n  \", \"\"()"
+    assertTrue(compPatchSideSwapWin(sideMarker).contains("0(%rcx)"))
+    assertTrue(compPatchSideSwapArm64(sideMarker).contains("stp x19, x20"))
+    prevRt = os.env("UP_RUNTIME_DIR")
+    os.setEnv("UP_RUNTIME_DIR", "")
+    assertTrue(len(irFindRuntimeDir()) > 0)
+    os.setEnv("UP_RUNTIME_DIR", prevRt)
     winIoIr = "  %a = call i64 @recv(i32 %fd, ptr %p, i64 1, i32 0)\n  %b = call i64 @send(i32 %fd, ptr %p, i64 1, i32 0)\n  %c = call i64 @recvfrom(i32 %fd, ptr %p, i64 1, i32 0, ptr %s, ptr %l)\n  %d = call i64 @sendto(i32 %fd, ptr %p, i64 1, i32 0, ptr %s, i32 16)\n  %e = call i64 @read(i32 %fd, ptr %p, i64 1)\n  %f = call i64 @write(i32 %fd, ptr %p, i64 1)\n"
     patchedWinIo = compPatchWinIoCalls(winIoIr)
     assertTrue(patchedWinIo.contains("@up_win_recv(") && patchedWinIo.contains("@up_win_write("))
@@ -298,6 +306,13 @@ test "llvm_backend: compiler embedded and driver fallback build modes end-to-end
     assertEq(compBuildWithDebugInfo(srcFile, srcCode, outDbg, "0", "", true), 0)
     assertEq(compBuildCached(srcFile, srcCode, outSplit, "2", "", "", 0, true), 0)
     assertEq(compBuildCached(srcFile, srcCode, outSplit, "2", "", "", 0, false), 0)
+    # Exercise in-process freestanding wasm32 compilation + Android JNI IR emission
+    outWasmBin = d + "/sample_free.wasm"
+    _ = compBuildWasm(srcFile, srcCode, outWasmBin, "2", "wasm32", true)
+    _ = compBuildWasm(srcFile, srcCode, outWasmBin, "2", "wasm32", false)
+    jniIr = compEmitIrForTarget(srcFile, srcCode, "aarch64-linux-android", "", 0)
+    assertTrue(len(jniIr) > 100)
+    _ = compBuildShared(srcFile, srcCode, d + "/libsample_android.so", "0", "aarch64-linux-android", true)
 
     if llvmHostOs() == "windows" {
         assertEq(process.capture("\"" + outMono.replace("/", "\\") + "\"").trim(), "42")
