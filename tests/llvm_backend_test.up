@@ -4,8 +4,8 @@ import c
 import os
 import file
 import process
-import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmLinkObjects from src.llvm_backend
-import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs from src.compiler
+import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
+import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compIsMuslTarget, compShellQuote from src.compiler
 
 func tmpDirForBackendTest() -> str {
     base = os.env("TMPDIR")
@@ -90,6 +90,40 @@ test "llvm_backend: CRT IR, sysroot discovery, and dynamic library alias registr
 
     assertEq(llvmFindFirstExisting(["/definitely/does/not/exist/up_xyz"]), "")
     assertTrue(llvmFindMacSysLib().endsWith("libSystem.tbd"))
+
+    # Verify Linux ELF linker argument construction across PIE, shared, and debug modes
+    pieArgs = llvmBuildLinuxLinkArgs("crt.o", ["a.o", "b.o"], "app", false, true, "/lib64/ld-linux-x86-64.so.2", ["/lib/libc.so.6"])
+    assertTrue(len(pieArgs) >= 12)
+    assertEq(pieArgs[1], "-pie")
+    soArgs = llvmBuildLinuxLinkArgs("", ["a.o"], "liba.so", true, false, "", ["/lib/libc.so.6"])
+    assertEq(soArgs[1], "-shared")
+
+    # Verify cross-target compiler driver & IR patching helpers on all host OSes
+    assertTrue(compLinkLibs("x86_64-windows-gnu", false).contains("-lws2_32"))
+    assertTrue(compLinkLibs("aarch64-macos", false).contains("-lSystem"))
+    assertTrue(compLinkLibs("aarch64-linux-android", true).contains("-landroid"))
+    assertTrue(compLinkLibs("aarch64-linux-android", false).contains("-llog"))
+    assertTrue(compLinkLibs("x86_64-linux-gnu", false).contains("-lpthread"))
+    assertEq(compNormalizeIosTarget("x86_64-ios-sim"), "x86_64-ios-simulator")
+    assertEq(compNormalizeIosTarget("ios-sim"), "aarch64-ios-simulator")
+    assertEq(compNormalizeIosTarget("aarch64-ios"), "aarch64-ios")
+    assertTrue(compZigTargetFlag("zig cc", "aarch64-macos").contains("-target aarch64-macos"))
+    assertEq(compZigTargetFlag("aarch64-linux-android24-clang", "aarch64-linux-android"), "")
+    _ = compCompatArg("x86_64-windows-gnu")
+    _ = compCompatArg("aarch64-macos")
+    _ = compCompatArg("aarch64-linux-android")
+    _ = compCompatArg("x86_64-linux-gnu")
+    _ = compResolveDriver("aarch64-linux-android")
+    assertTrue(compIsMuslTarget("x86_64-linux-musl"))
+    assertFalse(compIsMuslTarget("x86_64-linux-gnu"))
+    assertTrue(len(compShellQuote("a b")) >= 3)
+    samplePlat = "@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1\ncall ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)\n"
+    assertTrue(compPatchTargetPlatform(samplePlat, "x86_64-windows-gnu").contains("windows"))
+    assertTrue(compPatchTargetPlatform(samplePlat, "aarch64-macos").contains("macos"))
+    assertTrue(compPatchTargetPlatform(samplePlat, "aarch64-linux-android").contains("android"))
+    assertTrue(compPatchTargetPlatform(samplePlat, "aarch64-ios").contains("ios"))
+    assertEq(compPatchRegMatch64("noop"), "noop")
+    assertTrue(len(compEffectiveTarget("")) > 0)
 
     # Verify @reg:<alias>=<path> registration in c_interop.ll
     if llvmHostOs() == "windows" {
