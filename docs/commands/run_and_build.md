@@ -95,14 +95,23 @@ Prints the generated LLVM 18 IR to stdout for inspecting optimizations, SIMD vec
 up emit-llvm examples/benchmarks/spectral_norm.up
 ```
 
-## Selecting the LLVM Driver
+## Embedded LLVM 18 / LLD 18 Backend & Driver Selection
 
-`up` compiles `.up` source files into LLVM 18 IR (`.ll`) and invokes an external LLVM 18 driver for machine-code lowering, optimization, linking, and cross-target C library sysroots. By default `up` invokes [`zig cc`](https://github.com/ziglang/zig) because a single Zig 0.13+ archive bundles [Clang 18](https://clang.llvm.org/), [LLD](https://lld.llvm.org/), and Linux/Windows/macOS cross-compilation sysroots without requiring a full system LLVM or MinGW installation.
+Starting with `v0.2.0`, `up` compiles LLVM 18 IR directly to native object files in-process via `libLLVM` (`LLVMParseIRInContext`, `LLVMRunPasses`, `LLVMTargetMachineEmitToFile`) and links executables and libraries via in-process `lld` (`ELF`, `Mach-O`, `COFF`, and `WebAssembly`) with bundled minimal CRT/sysroot stubs. No separate `zig` or `clang-18` installation is required for native `-O0`/`-O2`/`-O3` builds or cross-linking to macOS, Windows, and freestanding `wasm32`.
 
-Set `UP_LLVM_DRIVER` to use another Clang 18 toolchain instead:
+Inspect the active backend at any time:
 
 ```bash
-UP_LLVM_DRIVER=clang-18 up build -O3 main.up
+up version --verbose
 ```
 
-Work toward removing this external driver requirement through an embedded LLVM/LLD backend and a built-in native `-O0` backend is tracked in the [Roadmap](../../README.md#roadmap).
+Control backend selection via environment variables when needed:
+
+```bash
+UP_BACKEND=embedded up build -O3 main.up          # require embedded in-process LLVM + LLD
+UP_BACKEND=driver up build -O3 main.up            # force external driver (zig cc / clang-18)
+UP_LLVM_DRIVER=clang-18 up build -O3 main.up      # use a specific external Clang 18 driver
+UP_LLVM_LIB=/path/to/libup_llvm.so up build main.up
+```
+
+Work toward a built-in native `-O0` backend and self-hosted `.up` runtime migration is tracked in the [Roadmap](../../README.md#roadmap).

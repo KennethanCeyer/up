@@ -14,6 +14,7 @@ import Codegen from codegen
 import Diag, diagRender, diagDedup from diag
 import irFindRuntimeDir from ir_prune
 import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmLowerIr from wasm_lower
+import llvmHasEmbeddedCodegen, llvmCompileIrToObj, llvmLinkObjects from llvm_backend
 
 func compPrintDiags(diags: List<Diag>, fallbackErrs: List<str>, sources: Map<str, str>) -> nil {
     if len(diags) > 0 {
@@ -149,6 +150,81 @@ func compRunCcUnit(cmd: str, tmpObj: str, objPath: str, llPath: str) -> int {
     return 0
 }
 
+func compRunEmbeddedUnit(uir: str, tmpObj: str, objPath: str, optLevel: str, target: str) -> int {
+    if uir == "" { return 0 }
+    rc = llvmCompileIrToObj(uir, tmpObj, optLevel, target)
+    if rc != 0 { return rc }
+    if file.exists(objPath) {
+        file.remove(objPath)
+    }
+    file.rename(tmpObj, objPath)
+    return 0
+}
+
+func compLinkDriverObjs(cdir: str, objPaths: List<str>, binKey: str, cachedBin: str, target: str, sharedLib: bool, debugSym: bool) -> int {
+    driver = compResolveDriver(target)
+    lcmd = StrBuf()
+    lcmd.append(driver + " -Wno-unused-command-line-argument")
+    if sharedLib { lcmd.append(" -fPIC -shared") }
+    if debugSym && !compIsWinTarget(target) && !compIsMacTarget(target) {
+        lcmd.append(" -rdynamic")
+    }
+    lcmd.append(compZigTargetFlag(driver, target))
+    rspPath = ""
+    if compIsWinTarget(target) && len(objPaths) > 16 {
+        rspPath = cdir + "/link_" + binKey.slice(0, 16) + "_" + str(os.pid()) + ".rsp"
+        rspBuf = StrBuf()
+        for oi in range(len(objPaths)) {
+            rspBuf.append("\"" + objPaths[oi].replace("\\", "/") + "\"\n")
+        }
+        file.writeAll(rspPath, rspBuf.str())
+        lcmd.append(" \"@" + rspPath + "\"")
+    } else {
+        for oi in range(len(objPaths)) {
+            lcmd.append(" \"" + objPaths[oi] + "\"")
+        }
+    }
+    lcmd.append(compCompatArg(target))
+    extraObjs = os.env("UP_EXTRA_OBJS")
+    if extraObjs != "" {
+        lcmd.append(" " + extraObjs)
+    }
+    lcmd.append(compLinkLibs(target, sharedLib) + " -o \"" + cachedBin + "\"")
+    lrc = process.exec(lcmd.str())
+    if rspPath != "" && file.exists(rspPath) {
+        file.remove(rspPath)
+    }
+    return lrc
+}
+
+func compTryEmbeddedCompileAndLink(cdir: str, ir: str, key: str, cachedBin: str, optLevel: str, target: str, sharedLib: bool, debugSym: bool, stackSz: str) -> int {
+    if !llvmHasEmbeddedCodegen() {
+        return -2
+    }
+    objPath = cdir + "/emb_" + key + "_" + str(os.pid()) + ".o"
+    rc = llvmCompileIrToObj(ir, objPath, optLevel, target)
+    if rc != 0 {
+        if file.exists(objPath) { file.remove(objPath) }
+        return rc
+    }
+    objs = [objPath]
+    lrc = llvmLinkObjects(cdir, objs, cachedBin, target, sharedLib, debugSym, stackSz)
+    if lrc == -2 {
+        if os.env("UP_BACKEND").toLower() == "embedded" {
+            if file.exists(objPath) { file.remove(objPath) }
+            io.eprintln("up: embedded LLD linker cannot link target '" + compEffectiveTarget(target) + "' (missing in-process LLD or target sysroot)")
+            return 1
+        }
+        if wasmIsTarget(target) {
+            if file.exists(objPath) { file.remove(objPath) }
+            return -2
+        }
+        lrc = compLinkDriverObjs(cdir, objs, key, cachedBin, target, sharedLib, debugSym)
+    }
+    if file.exists(objPath) { file.remove(objPath) }
+    return lrc
+}
+
 func compCollectWasmExports(p: Parser, entryPath: str, freestanding: bool) -> List<str> {
     out = List<str>()
     seen = Map<str, int>()
@@ -260,6 +336,13 @@ func compBuildDebug(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, 
         return 0
     }
 
+    embRc = compTryEmbeddedCompileAndLink(cdir, ir, key, cachedBin, "0", "", false, true, "32768")
+    if embRc == 0 {
+        if outPath != cachedBin { return compCopyFile(cachedBin, outPath) }
+        return 0
+    }
+    if embRc > 0 { return embRc }
+
     llPath = cdir + "/udb_" + key + ".ll"
     file.writeAll(llPath, ir)
     driver = compResolveDriver("")
@@ -315,6 +398,13 @@ func compBuildTrace(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, 
         return 0
     }
 
+    embRc = compTryEmbeddedCompileAndLink(cdir, ir, key, cachedBin, optLevel, "", false, false, "32768")
+    if embRc == 0 {
+        if outPath != cachedBin { return compCopyFile(cachedBin, outPath) }
+        return 0
+    }
+    if embRc > 0 { return embRc }
+
     llPath = cdir + "/tr_" + key + ".ll"
     file.writeAll(llPath, ir)
     driver = compResolveDriver("")
@@ -348,6 +438,13 @@ func compBuildWithDebugInfo(entryPath: str, entrySrc: str, outPath: str, optLeve
         }
         return 0
     }
+
+    embRc = compTryEmbeddedCompileAndLink(cdir, ir, key, cachedBin, optLevel, target, false, true, "32768")
+    if embRc == 0 {
+        if outPath != cachedBin { return compCopyFile(cachedBin, outPath) }
+        return 0
+    }
+    if embRc > 0 { return embRc }
 
     llPath = cdir + "/dbgi_" + key + ".ll"
     file.writeAll(llPath, ir)
@@ -390,6 +487,15 @@ func compBuildWasm(entryPath: str, entrySrc: str, outPath: str, optLevel: str, t
             return compCopyFile(cachedBin, outPath)
         }
         return 0
+    }
+
+    if freestanding {
+        embRc = compTryEmbeddedCompileAndLink(cdir, ir, key, cachedBin, optLevel, normT, false, false, stackSz)
+        if embRc == 0 {
+            if outPath != cachedBin { return compCopyFile(cachedBin, outPath) }
+            return 0
+        }
+        if embRc > 0 { return embRc }
     }
 
     llPath = cdir + "/wasm_" + key + ".ll"
@@ -936,7 +1042,7 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     cdir = compCacheDir()
     shTag = "0"
     if sharedLib { shTag = "1" }
-    key = crypto.sha256("up_sh_v5|" + optLevel + "|" + compEffectiveTarget(target) + "|" + shTag + "|" + ir)
+    key = crypto.sha256("up_sh_v6|" + optLevel + "|" + compEffectiveTarget(target) + "|" + shTag + "|" + ir)
     cachedBin = cdir + "/bin_" + key
     if isIos && outPath.endsWith(".o") { cachedBin = cdir + "/obj_" + key + ".o" }
     else if isIos { cachedBin = cdir + "/lib_" + key + ".a" }
@@ -947,6 +1053,17 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
             return compCopyFile(cachedBin, outPath)
         }
         return 0
+    }
+
+    if !isIos && !isAnd {
+        embRc = compTryEmbeddedCompileAndLink(cdir, ir, key, cachedBin, optLevel, target, sharedLib, false, "32768")
+        if embRc == 0 {
+            if outPath != cachedBin {
+                return compCopyFile(cachedBin, outPath)
+            }
+            return 0
+        }
+        if embRc > 0 { return embRc }
     }
 
     llPath = cdir + "/mod_" + key + ".ll"
@@ -1044,6 +1161,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     cdir = compCacheDir()
     driver = compResolveDriver(target)
     isAnd = compIsAndroidTarget(target)
+    useEmbedded = !isAnd && llvmHasEmbeddedCodegen()
 
     tkey = compEffectiveTarget(target)
     if tkey == "" { tkey = "host" }
@@ -1063,8 +1181,9 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
 
     objPaths = List<str>()
     linkKeyBuf = StrBuf()
-    linkKeyBuf.append("up_split_v4|" + optLevel + "|" + tkey)
+    linkKeyBuf.append("up_split_v5|" + optLevel + "|" + tkey)
     missCmds = List<str>()
+    missIrs = List<str>()
     missTmpObjs = List<str>()
     missObjs = List<str>()
     missLls = List<str>()
@@ -1080,7 +1199,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         ui += 2
         totalUnits += 1
 
-        uhash = crypto.sha256("u4|" + optLevel + "|" + tkey + "|" + uir)
+        uhash = crypto.sha256("u5|" + optLevel + "|" + tkey + "|" + uir)
         shortH = uhash.readN(0, 24).toStr()
         objPath = cdir + "/" + uname + "_" + shortH + "_O" + optLevel + ".o"
         objPaths.push(objPath)
@@ -1091,23 +1210,34 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         } else if !seenMiss.has(objPath) {
             seenMiss[objPath] = 1
             pidTag = str(os.pid()) + "_" + crypto.sha256(entryPath).slice(0, 8)
-            llPath = objPath + "." + pidTag + ".ll"
             tmpObj = objPath + "." + pidTag + ".tmp.o"
-            file.writeAll(llPath, uir)
-            cmd = driver + " " + flags + commonWarn + "\"" + llPath + "\" -o \"" + tmpObj + "\""
-            missCmds.push(cmd)
-            missTmpObjs.push(tmpObj)
-            missObjs.push(objPath)
-            missLls.push(llPath)
-            missSizes.push(len(uir))
+            if useEmbedded {
+                missCmds.push("")
+                missIrs.push(uir)
+                missTmpObjs.push(tmpObj)
+                missObjs.push(objPath)
+                missLls.push("")
+                missSizes.push(len(uir))
+            } else {
+                llPath = objPath + "." + pidTag + ".ll"
+                file.writeAll(llPath, uir)
+                cmd = driver + " " + flags + commonWarn + "\"" + llPath + "\" -o \"" + tmpObj + "\""
+                missCmds.push(cmd)
+                missIrs.push("")
+                missTmpObjs.push(tmpObj)
+                missObjs.push(objPath)
+                missLls.push(llPath)
+                missSizes.push(len(uir))
+            }
         }
     }
 
     # Longest Processing Time (LPT) first ordering so largest IR chunks start at t=0
-    if len(missCmds) > 1 {
+    if len(missObjs) > 1 {
         si = 1
-        while si < len(missCmds) {
+        while si < len(missObjs) {
             curCmd = missCmds[si]
+            curIr = missIrs[si]
             curTmp = missTmpObjs[si]
             curObj = missObjs[si]
             curLl = missLls[si]
@@ -1115,6 +1245,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
             sj = si - 1
             while sj >= 0 && missSizes[sj] < curSz {
                 missCmds[sj + 1] = missCmds[sj]
+                missIrs[sj + 1] = missIrs[sj]
                 missTmpObjs[sj + 1] = missTmpObjs[sj]
                 missObjs[sj + 1] = missObjs[sj]
                 missLls[sj + 1] = missLls[sj]
@@ -1122,6 +1253,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
                 sj -= 1
             }
             missCmds[sj + 1] = curCmd
+            missIrs[sj + 1] = curIr
             missTmpObjs[sj + 1] = curTmp
             missObjs[sj + 1] = curObj
             missLls[sj + 1] = curLl
@@ -1131,101 +1263,56 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     }
 
     if os.env("UP_CACHE_STATS") == "1" {
-        print("UP_CACHE_STATS:", str(cacheHits) + "/" + str(totalUnits), "units hit,", str(len(missCmds)), "compiled")
+        print("UP_CACHE_STATS:", str(cacheHits) + "/" + str(totalUnits), "units hit,", str(len(missObjs)), "compiled")
     }
 
     binKey = crypto.sha256(linkKeyBuf.str())
     cachedBin = cdir + "/bin_" + binKey
     if compIsWinTarget(target) { cachedBin = cachedBin + ".exe" }
-    if !noCache && len(missCmds) == 0 && file.exists(cachedBin) {
+    if !noCache && len(missObjs) == 0 && file.exists(cachedBin) {
         if outPath != cachedBin {
             return compCopyFile(cachedBin, outPath)
         }
         return 0
     }
 
-    # Compile cache-miss IR units in parallel across native upflow worker pool
-    if len(missCmds) == 1 {
-        rc1 = compRunCcUnit(missCmds[0], missTmpObjs[0], missObjs[0], missLls[0])
+    # Compile cache-miss IR units in parallel across native upflow work-stealing pool
+    if len(missObjs) == 1 {
+        rc1 = 0
+        if useEmbedded {
+            rc1 = compRunEmbeddedUnit(missIrs[0], missTmpObjs[0], missObjs[0], optLevel, target)
+        } else {
+            rc1 = compRunCcUnit(missCmds[0], missTmpObjs[0], missObjs[0], missLls[0])
+        }
         if rc1 != 0 { return rc1 }
-    } else if len(missCmds) > 1 {
+    } else if len(missObjs) > 1 {
+        flows = List<UpFlow<int>>()
+        for mi in range(len(missObjs)) {
+            if useEmbedded {
+                flows.push(up compRunEmbeddedUnit(missIrs[mi], missTmpObjs[mi], missObjs[mi], optLevel, target))
+            } else {
+                flows.push(up compRunCcUnit(missCmds[mi], missTmpObjs[mi], missObjs[mi], missLls[mi]))
+            }
+        }
         failRc = 0
-        mi = 0
-        while mi < len(missCmds) {
-            c0 = missCmds[mi]
-            t0 = missTmpObjs[mi]
-            o0 = missObjs[mi]
-            l0 = missLls[mi]
-            c1 = ""; t1 = ""; o1 = ""; l1 = ""
-            c2 = ""; t2 = ""; o2 = ""; l2 = ""
-            c3 = ""; t3 = ""; o3 = ""; l3 = ""
-            c4 = ""; t4 = ""; o4 = ""; l4 = ""
-            c5 = ""; t5 = ""; o5 = ""; l5 = ""
-            c6 = ""; t6 = ""; o6 = ""; l6 = ""
-            c7 = ""; t7 = ""; o7 = ""; l7 = ""
-            if mi + 1 < len(missCmds) { c1 = missCmds[mi + 1]; t1 = missTmpObjs[mi + 1]; o1 = missObjs[mi + 1]; l1 = missLls[mi + 1] }
-            if mi + 2 < len(missCmds) { c2 = missCmds[mi + 2]; t2 = missTmpObjs[mi + 2]; o2 = missObjs[mi + 2]; l2 = missLls[mi + 2] }
-            if mi + 3 < len(missCmds) { c3 = missCmds[mi + 3]; t3 = missTmpObjs[mi + 3]; o3 = missObjs[mi + 3]; l3 = missLls[mi + 3] }
-            if mi + 4 < len(missCmds) { c4 = missCmds[mi + 4]; t4 = missTmpObjs[mi + 4]; o4 = missObjs[mi + 4]; l4 = missLls[mi + 4] }
-            if mi + 5 < len(missCmds) { c5 = missCmds[mi + 5]; t5 = missTmpObjs[mi + 5]; o5 = missObjs[mi + 5]; l5 = missLls[mi + 5] }
-            if mi + 6 < len(missCmds) { c6 = missCmds[mi + 6]; t6 = missTmpObjs[mi + 6]; o6 = missObjs[mi + 6]; l6 = missLls[mi + 6] }
-            if mi + 7 < len(missCmds) { c7 = missCmds[mi + 7]; t7 = missTmpObjs[mi + 7]; o7 = missObjs[mi + 7]; l7 = missLls[mi + 7] }
-            f0 = up compRunCcUnit(c0, t0, o0, l0)
-            f1 = up compRunCcUnit(c1, t1, o1, l1)
-            f2 = up compRunCcUnit(c2, t2, o2, l2)
-            f3 = up compRunCcUnit(c3, t3, o3, l3)
-            f4 = up compRunCcUnit(c4, t4, o4, l4)
-            f5 = up compRunCcUnit(c5, t5, o5, l5)
-            f6 = up compRunCcUnit(c6, t6, o6, l6)
-            f7 = up compRunCcUnit(c7, t7, o7, l7)
-            r0 = down f0
-            r1 = down f1
-            r2 = down f2
-            r3 = down f3
-            r4 = down f4
-            r5 = down f5
-            r6 = down f6
-            r7 = down f7
-            if r0 != 0 && failRc == 0 { failRc = r0 }
-            if r1 != 0 && failRc == 0 { failRc = r1 }
-            if r2 != 0 && failRc == 0 { failRc = r2 }
-            if r3 != 0 && failRc == 0 { failRc = r3 }
-            if r4 != 0 && failRc == 0 { failRc = r4 }
-            if r5 != 0 && failRc == 0 { failRc = r5 }
-            if r6 != 0 && failRc == 0 { failRc = r6 }
-            if r7 != 0 && failRc == 0 { failRc = r7 }
-            mi += 8
+        for mi in range(len(flows)) {
+            r = down flows[mi]
+            if r != 0 && failRc == 0 { failRc = r }
         }
         if failRc != 0 { return failRc }
     }
 
     # Link all cached + newly compiled object files into final binary
-    lcmd = StrBuf()
-    lcmd.append(driver + " -Wno-unused-command-line-argument")
-    lcmd.append(compZigTargetFlag(driver, target))
-    rspPath = ""
-    if compIsWinTarget(target) && len(objPaths) > 16 {
-        rspPath = cdir + "/link_" + binKey.slice(0, 16) + "_" + str(os.pid()) + ".rsp"
-        rspBuf = StrBuf()
-        for oi in range(len(objPaths)) {
-            rspBuf.append("\"" + objPaths[oi].replace("\\", "/") + "\"\n")
-        }
-        file.writeAll(rspPath, rspBuf.str())
-        lcmd.append(" \"@" + rspPath + "\"")
-    } else {
-        for oi in range(len(objPaths)) {
-            lcmd.append(" \"" + objPaths[oi] + "\"")
+    lrc = -2
+    if useEmbedded {
+        lrc = llvmLinkObjects(cdir, objPaths, cachedBin, target, false, false, "32768")
+        if lrc == -2 && os.env("UP_BACKEND").toLower() == "embedded" {
+            io.eprintln("up: embedded LLD linker cannot link target '" + compEffectiveTarget(target) + "' (missing in-process LLD or target sysroot)")
+            return 1
         }
     }
-    lcmd.append(compCompatArg(target))
-    extraObjs = os.env("UP_EXTRA_OBJS")
-    if extraObjs != "" {
-        lcmd.append(" " + extraObjs)
-    }
-    lcmd.append(compLinkLibs(target, false) + " -o \"" + cachedBin + "\"")
-    lrc = process.exec(lcmd.str())
-    if rspPath != "" && file.exists(rspPath) {
-        file.remove(rspPath)
+    if lrc == -2 {
+        lrc = compLinkDriverObjs(cdir, objPaths, binKey, cachedBin, target, false, false)
     }
     if lrc != 0 { return lrc }
 

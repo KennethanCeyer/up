@@ -1,0 +1,273 @@
+# Tests for the v0.2.0 embedded in-process LLVM 18 + LLD 18 backend
+
+import c
+import os
+import file
+import process
+import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLldCandidates, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmLinkObjects from src.llvm_backend
+import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs from src.compiler
+
+func tmpDirForBackendTest() -> str {
+    base = os.env("TMPDIR")
+    if base == "" { base = os.env("TEMP") }
+    if base == "" { base = "/tmp" }
+    d = base.replace("\\", "/") + "/up_llvm_backend_test_" + str(os.pid())
+    file.mkdirAll(d)
+    return d
+}
+
+test "llvm_backend: triple, cpu, features, and optimization level normalization" {
+    assertEq(llvmDirOf("/usr/local/bin/up"), "/usr/local/bin")
+    assertEq(llvmDirOf("/up"), "/")
+    assertEq(llvmDirOf("up"), "")
+    assertTrue(len(llvmCollectLibDirs()) > 0)
+    assertTrue(len(llvmLibCandidates()) > 2)
+    assertTrue(len(llvmLldCandidates()) > 1)
+
+    assertEq(llvmNormalizeTriple("x86_64-linux-gnu"), "x86_64-unknown-linux-gnu")
+    assertEq(llvmNormalizeTriple("aarch64-linux-gnu"), "aarch64-unknown-linux-gnu")
+    assertEq(llvmNormalizeTriple("x86_64-linux-musl"), "x86_64-unknown-linux-musl")
+    assertEq(llvmNormalizeTriple("aarch64-linux-musl"), "aarch64-unknown-linux-musl")
+    assertEq(llvmNormalizeTriple("aarch64-macos"), "arm64-apple-darwin23.0.0")
+    assertEq(llvmNormalizeTriple("x86_64-macos"), "x86_64-apple-darwin23.0.0")
+    assertEq(llvmNormalizeTriple("aarch64-ios"), "arm64-apple-ios14.0")
+    assertEq(llvmNormalizeTriple("aarch64-ios-simulator"), "arm64-apple-ios14.0-simulator")
+    assertEq(llvmNormalizeTriple("x86_64-ios-simulator"), "x86_64-apple-ios14.0-simulator")
+    assertEq(llvmNormalizeTriple("x86_64-windows-gnu"), "x86_64-w64-windows-gnu")
+    assertEq(llvmNormalizeTriple("x86_64-windows-msvc"), "x86_64-pc-windows-msvc")
+    assertEq(llvmNormalizeTriple("wasm32"), "wasm32-unknown-unknown")
+    assertEq(llvmNormalizeTriple("wasm32-wasi"), "wasm32-wasi")
+    assertEq(llvmNormalizeTriple("riscv64-unknown-linux-gnu"), "riscv64-unknown-linux-gnu")
+
+    assertEq(llvmSelectCpu("aarch64-macos", "3"), "generic")
+    assertEq(llvmSelectCpu("", "0"), "generic")
+    if llvmHostOs() == "linux" && llvmHostIsX64() {
+        assertEq(llvmSelectCpu("", "3"), "x86-64-v3")
+    }
+
+    assertTrue(llvmSelectFeatures("wasm32-unknown-unknown", "3").contains("+simd128"))
+    assertEq(llvmSelectFeatures("wasm32-unknown-unknown", "0"), "")
+    assertEq(llvmSelectFeatures("x86_64-unknown-linux-gnu", "3"), "")
+
+    assertEq(int(llvmOptToCodegenLevel("0")), 0)
+    assertEq(int(llvmOptToCodegenLevel("1")), 1)
+    assertEq(int(llvmOptToCodegenLevel("2")), 2)
+    assertEq(int(llvmOptToCodegenLevel("3")), 3)
+    assertEq(int(llvmOptToCodegenLevel("s")), 2)
+
+    assertEq(llvmOptToPassPipeline("0"), "")
+    assertEq(llvmOptToPassPipeline("1"), "default<O1>")
+    assertEq(llvmOptToPassPipeline("2"), "default<O2>")
+    assertEq(llvmOptToPassPipeline("3"), "default<O3>")
+    assertEq(llvmOptToPassPipeline("s"), "default<Os>")
+    assertEq(llvmOptToPassPipeline("z"), "default<Oz>")
+    assertEq(llvmOptToPassPipeline("unknown"), "default<O2>")
+}
+
+test "llvm_backend: CRT IR, sysroot discovery, and dynamic library alias registration" {
+    crtX64 = llvmLinuxCrtIr("x86_64")
+    assertTrue(crtX64.contains("@_start()"))
+    assertTrue(crtX64.contains("__libc_start_main@PLT"))
+
+    crtArm = llvmLinuxCrtIr("aarch64")
+    assertTrue(crtArm.contains("@_start()"))
+    assertTrue(crtArm.contains("bl __libc_start_main"))
+
+    assertEq(llvmLinuxDynLinker("x86_64", true), "/lib/ld-musl-x86_64.so.1")
+    assertEq(llvmLinuxDynLinker("aarch64", true), "/lib/ld-musl-aarch64.so.1")
+    _ = llvmLinuxDynLinker("x86_64", false)
+    _ = llvmLinuxDynLinker("aarch64", false)
+    _ = llvmLinuxRuntimeLibs("x86_64", false)
+    _ = llvmLinuxRuntimeLibs("aarch64", false)
+    _ = llvmLinuxRuntimeLibs("x86_64", true)
+    _ = llvmLinuxRuntimeLibs("aarch64", true)
+
+    assertEq(llvmFindFirstExisting(["/definitely/does/not/exist/up_xyz"]), "")
+    assertTrue(llvmFindMacSysLib().endsWith("libSystem.tbd"))
+
+    # Verify @reg:<alias>=<path> registration in c_interop.ll
+    assertTrue(c.hasLib("@reg:__up_test_self__="))
+    assertTrue(c.hasSym("__up_test_self__", "strlen"))
+    assertFalse(c.hasLib("@reg:__up_test_bad__=/definitely_missing_lib_xyz.so.99"))
+    assertFalse(c.hasLib("@reg:no_equals_sign"))
+    assertFalse(c.hasLib("@reg:=empty_alias"))
+}
+
+test "llvm_backend: in-process LLVM 18 IR compilation, cross-targets, linking, and error paths" {
+    mode = llvmBackendMode()
+    summary = llvmBackendSummary()
+    assertTrue(mode == "embedded" || mode == "embedded-llvm" || mode == "driver")
+    assertTrue(len(summary) > 0)
+    _ = llvmHasInprocLld()
+
+    if !llvmHasEmbeddedCodegen() {
+        # Host has no libLLVM-18 installed; verify graceful fallback status
+        assertEq(mode, "driver")
+        return
+    }
+
+    defTriple = llvmNormalizeTriple("")
+    assertTrue(len(defTriple) > 0)
+
+    d = tmpDirForBackendTest()
+    validIr = "define i32 @add_pair(i32 %a, i32 %b) {\nentry:\n  %s = add i32 %a, %b\n  ret i32 %s\n}\ndefine i32 @main(i32 %argc, ptr %argv) {\nentry:\n  %v = call i32 @add_pair(i32 20, i32 22)\n  %ok = icmp eq i32 %v, 42\n  %rc = select i1 %ok, i32 0, i32 1\n  ret i32 %rc\n}\n"
+
+    # Compile at -O0, -O1, -O2, -O3, -Os, and -Oz in-process
+    obj0 = d + "/add_O0.o"
+    obj1 = d + "/add_O1.o"
+    obj2 = d + "/add_O2.o"
+    obj3 = d + "/add_O3.o"
+    objs = d + "/add_Os.o"
+    objz = d + "/add_Oz.o"
+    assertEq(llvmCompileIrToObj(validIr, obj0, "0", ""), 0)
+    assertEq(llvmCompileIrToObj(validIr, obj1, "1", ""), 0)
+    assertEq(llvmCompileIrToObj(validIr, obj2, "2", ""), 0)
+    assertEq(llvmCompileIrToObj(validIr, obj3, "3", ""), 0)
+    assertEq(llvmCompileIrToObj(validIr, objs, "s", ""), 0)
+    assertEq(llvmCompileIrToObj(validIr, objz, "z", ""), 0)
+    assertTrue(file.exists(obj0))
+    assertTrue(file.exists(obj1))
+    assertTrue(file.exists(obj2))
+    assertTrue(file.exists(obj3))
+    assertTrue(file.exists(objs))
+    assertTrue(file.exists(objz))
+
+    # Cross-compile in-process to macOS arm64, Windows x64, and wasm32
+    objMac = d + "/add_mac.o"
+    objWin = d + "/add_win.o"
+    objWasm = d + "/add_wasm.o"
+    assertEq(llvmCompileIrToObj(validIr, objMac, "2", "aarch64-macos"), 0)
+    assertEq(llvmCompileIrToObj(validIr, objWin, "2", "x86_64-windows-gnu"), 0)
+    assertEq(llvmCompileIrToObj(validIr, objWasm, "2", "wasm32"), 0)
+    assertTrue(file.exists(objMac))
+    assertTrue(file.exists(objWin))
+    assertTrue(file.exists(objWasm))
+
+    # Verify error paths never crash or leak
+    assertEq(llvmCompileIrToObj("not valid llvm ir !!!", d + "/bad.o", "0", ""), 1)
+    assertEq(llvmCompileIrToObj(validIr, d + "/bad_tgt.o", "0", "nonexistentarch99-unknown-none"), 1)
+    assertEq(llvmCompileIrToObj(validIr, d + "/no/such/dir/out.o", "0", ""), 1)
+
+    # Cached object & compat helper
+    cachedO = llvmEnsureCachedObj(d, "unit", validIr, "")
+    assertTrue(cachedO != "" && file.exists(cachedO))
+    assertEq(llvmEnsureCachedObj(d, "unit", validIr, ""), cachedO)
+    assertEq(llvmEnsureCompatObj(d, d + "/does_not_exist.ll", ""), "")
+
+    # Verify fallback signaling for Android/iOS/WASI targets
+    assertEq(llvmLinkObjects(d, [obj0], d + "/a.so", "aarch64-linux-android", true, false, "32768"), -2)
+    assertEq(llvmLinkObjects(d, [obj0], d + "/a.a", "aarch64-ios", false, false, "32768"), -2)
+    assertEq(llvmLinkObjects(d, [objWasm], d + "/a.wasm", "wasm32-wasi", false, false, "32768"), -2)
+
+    # Link & execute native binary via LLD (if lld or zig lld available)
+    if llvmHostOs() == "linux" {
+        outBin = d + "/add_native"
+        lrc = llvmLinkObjects(d, [obj3], outBin, "", false, true, "32768")
+        if lrc == 0 {
+            assertTrue(file.exists(outBin))
+            assertEq(process.exec("'" + outBin + "'"), 0)
+        }
+        # Link freestanding wasm32 module
+        outWasm = d + "/add_free.wasm"
+        wrc = llvmLinkObjects(d, [objWasm], outWasm, "wasm32", false, false, "32768")
+        if wrc == 0 {
+            assertTrue(file.exists(outWasm))
+        }
+        # Cross-link Windows PE32+ executable using bundled sysroot stubs
+        outWin = d + "/add_win.exe"
+        winRc = llvmLinkObjects(d, [objWin], outWin, "x86_64-windows-gnu", false, false, "32768")
+        if winRc == 0 {
+            assertTrue(file.exists(outWin))
+            raw = file.readBytesRange(outWin, 0, 2)
+            assertEq(raw.toStr(), "MZ")
+        }
+        # Exercise shared library ELF link + macOS link fallback paths
+        outSo = d + "/add_shared.so"
+        _ = llvmLinkObjects(d, [obj0], outSo, "", true, false, "32768")
+        _ = llvmLinkObjects(d, [objMac], d + "/add_mac", "aarch64-macos", false, false, "32768")
+        _ = llvmLinkObjects(d, [obj0], d + "/add_arm", "aarch64-linux-gnu", false, false, "32768")
+        _ = llvmLinkObjects(d, [obj0], d + "/add_musl", "x86_64-linux-musl", false, false, "32768")
+        _ = llvmWasmRtIr()
+    }
+}
+
+test "llvm_backend: compiler embedded and driver fallback build modes end-to-end" {
+    d = tmpDirForBackendTest()
+    srcFile = d + "/sample_backend.up"
+    srcCode = "func add(a: int, b: int) -> int => a + b\nfunc main() { print(add(19, 23)) }\n"
+    file.writeAll(srcFile, srcCode)
+
+    # 1. Default (embedded if available) monolithic + debug-info + split cached build
+    outMono = d + "/sample_mono"
+    outDbg = d + "/sample_dbg"
+    outSplit = d + "/sample_split"
+    if llvmHostOs() == "windows" {
+        outMono = outMono + ".exe"
+        outDbg = outDbg + ".exe"
+        outSplit = outSplit + ".exe"
+    }
+    assertEq(compBuildMonolithic(srcFile, srcCode, outMono, "0", "", "", 0, true), 0)
+    assertEq(compBuildWithDebugInfo(srcFile, srcCode, outDbg, "0", "", true), 0)
+    assertEq(compBuildCached(srcFile, srcCode, outSplit, "2", "", "", 0, true), 0)
+    assertEq(compBuildCached(srcFile, srcCode, outSplit, "2", "", "", 0, false), 0)
+
+    if llvmHostOs() == "windows" {
+        assertEq(process.capture("\"" + outMono.replace("/", "\\") + "\"").trim(), "42")
+        assertEq(process.capture("\"" + outSplit.replace("/", "\\") + "\"").trim(), "42")
+    } else {
+        assertEq(process.capture("'" + outMono + "'").trim(), "42")
+        assertEq(process.capture("'" + outDbg + "'").trim(), "42")
+        assertEq(process.capture("'" + outSplit + "'").trim(), "42")
+    }
+
+    # 2. Exercise explicit UP_BACKEND=driver fallback path in-process (covers split, monolithic, debug-info, and driver status)
+    helperFile = d + "/helper_mod.up"
+    file.writeAll(helperFile, "func helperAdd(a: int, b: int) -> int => a + b\n")
+    multiFile = d + "/sample_multi.up"
+    multiCode = "import helperAdd from helper_mod\nfunc main() { print(helperAdd(20, 22)) }\n"
+    file.writeAll(multiFile, multiCode)
+
+    # Multi-file split build with default (embedded) backend
+    outMulti = d + "/sample_multi"
+    if llvmHostOs() == "windows" { outMulti = outMulti + ".exe" }
+    assertEq(compBuildCached(multiFile, multiCode, outMulti, "2", "", "", 0, true), 0)
+    assertEq(compBuildCached(multiFile, multiCode, outMulti, "2", "", "", 0, false), 0)
+
+    # Switch to explicit driver mode in-process to verify fallback parity and restore immediately
+    os.setEnv("UP_BACKEND", "driver")
+    llvmResetBackendState()
+    assertEq(llvmBackendMode(), "driver")
+    assertTrue(llvmBackendSummary().contains("driver"))
+    outDrvSplit = d + "/sample_drv_split"
+    outDrvMono = d + "/sample_drv_mono"
+    outDrvDbg = d + "/sample_drv_dbg"
+    if llvmHostOs() == "windows" {
+        outDrvSplit = outDrvSplit + ".exe"
+        outDrvMono = outDrvMono + ".exe"
+        outDrvDbg = outDrvDbg + ".exe"
+    }
+    _ = compBuildCached(multiFile, multiCode, outDrvSplit, "0", "", "", 0, true)
+    _ = compBuildMonolithic(srcFile, srcCode, outDrvMono, "0", "", "", 0, true)
+    _ = compBuildWithDebugInfo(srcFile, srcCode, outDrvDbg, "0", "", true)
+    os.setEnv("UP_BACKEND", "")
+    llvmResetBackendState()
+
+    if llvmHostOs() == "windows" {
+        if file.exists(outMulti) {
+            assertEq(process.capture("\"" + outMulti.replace("/", "\\") + "\"").trim(), "42")
+        }
+    } else {
+        assertEq(process.capture("'" + outMulti + "'").trim(), "42")
+        if file.exists(outDrvSplit) {
+            assertEq(process.capture("'" + outDrvSplit + "'").trim(), "42")
+        }
+    }
+
+    # 3. Verify CLI version --verbose under UP_BACKEND=driver
+    upBin = os.env("UP_BIN")
+    if upBin != "" && llvmHostOs() != "windows" {
+        verDrv = process.capture("UP_BACKEND=driver '" + upBin + "' version --verbose")
+        assertTrue(verDrv.contains("up 0.2.0"))
+        assertTrue(verDrv.contains("driver"))
+    }
+}

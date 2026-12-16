@@ -1,0 +1,989 @@
+# Embedded in-process LLVM 18 + LLD 18 backend for the self-hosted `up` compiler (v0.2.0+).
+# Compiles LLVM 18 IR directly to native object files via the LLVM-C API and links
+# executables/libraries via in-process LLD (ELF, Mach-O, COFF, WebAssembly) without
+# requiring an external `zig` or `clang-18` installation.
+
+import c
+import os
+import io
+import file
+import crypto
+import process
+import irFindRuntimeDir from ir_prune
+
+# === LLVM-C API bindings (resolved dynamically against alias "__up_llvm__") ===
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMContextCreate")
+func llvmContextCreate() -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMContextDispose")
+func llvmContextDispose(ctx: Ptr) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMCreateMemoryBufferWithMemoryRangeCopy")
+func llvmCreateMemBufCopy(inputData: str, inputLen: int, bufName: str) -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMParseIRInContext")
+func llvmParseIrInContext(ctx: Ptr, memBuf: Ptr, outMod: Ptr, outMsg: Ptr) -> int32
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMDisposeModule")
+func llvmDisposeModule(mod: Ptr) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMDisposeMessage")
+func llvmDisposeMessage(msg: Ptr) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMGetDefaultTargetTriple")
+func llvmGetDefaultTargetTriple() -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMGetTargetFromTriple")
+func llvmGetTargetFromTriple(triple: str, outTarget: Ptr, outErr: Ptr) -> int32
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMCreateTargetMachine")
+func llvmCreateTargetMachine(target: Ptr, triple: str, cpu: str, features: str, level: int32, reloc: int32, codeModel: int32) -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMDisposeTargetMachine")
+func llvmDisposeTargetMachine(tm: Ptr) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMCreateTargetDataLayout")
+func llvmCreateTargetDataLayout(tm: Ptr) -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMCopyStringRepOfTargetData")
+func llvmCopyStringRepOfTargetData(td: Ptr) -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMDisposeTargetData")
+func llvmDisposeTargetData(td: Ptr) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMSetTarget")
+func llvmSetTarget(mod: Ptr, triple: str) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMSetDataLayout")
+func llvmSetDataLayout(mod: Ptr, layout: str) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMCreatePassBuilderOptions")
+func llvmCreatePassBuilderOptions() -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMDisposePassBuilderOptions")
+func llvmDisposePassBuilderOptions(opts: Ptr) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMPassBuilderOptionsSetLoopVectorization")
+func llvmPassOptsSetLoopVec(opts: Ptr, enable: int32) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMPassBuilderOptionsSetSLPVectorization")
+func llvmPassOptsSetSlpVec(opts: Ptr, enable: int32) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMPassBuilderOptionsSetLoopUnrolling")
+func llvmPassOptsSetLoopUnroll(opts: Ptr, enable: int32) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMPassBuilderOptionsSetLoopInterleaving")
+func llvmPassOptsSetLoopInterleave(opts: Ptr, enable: int32) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMRunPasses")
+func llvmRunPasses(mod: Ptr, passes: str, tm: Ptr, opts: Ptr) -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMGetErrorMessage")
+func llvmGetErrorMessage(err: Ptr) -> Ptr
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMDisposeErrorMessage")
+func llvmDisposeErrorMessage(msg: Ptr) -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMTargetMachineEmitToFile")
+func llvmEmitToFile(tm: Ptr, mod: Ptr, filename: str, codegenKind: int32, outErr: Ptr) -> int32
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeX86TargetInfo")
+func llvmInitX86TargetInfo() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeX86Target")
+func llvmInitX86Target() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeX86TargetMC")
+func llvmInitX86TargetMC() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeX86AsmPrinter")
+func llvmInitX86AsmPrinter() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeX86AsmParser")
+func llvmInitX86AsmParser() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeAArch64TargetInfo")
+func llvmInitAArch64TargetInfo() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeAArch64Target")
+func llvmInitAArch64Target() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeAArch64TargetMC")
+func llvmInitAArch64TargetMC() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeAArch64AsmPrinter")
+func llvmInitAArch64AsmPrinter() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeAArch64AsmParser")
+func llvmInitAArch64AsmParser() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeWebAssemblyTargetInfo")
+func llvmInitWasmTargetInfo() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeWebAssemblyTarget")
+func llvmInitWasmTarget() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeWebAssemblyTargetMC")
+func llvmInitWasmTargetMC() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeWebAssemblyAsmPrinter")
+func llvmInitWasmAsmPrinter() -> nil
+
+@c.extern(lib = "__up_llvm__", sym = "LLVMInitializeWebAssemblyAsmParser")
+func llvmInitWasmAsmParser() -> nil
+
+# === In-process LLD 18 C ABI bridge (resolved dynamically against alias "__up_lld__") ===
+
+@c.extern(lib = "__up_lld__", sym = "up_lld_link")
+func llvmInprocLldLink(flavor: int32, argc: int32, argv: Ptr) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "malloc_trim")
+func llvmGlibcMallocTrim(pad: int) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "mallopt")
+func llvmGlibcMallopt(param: int32, val: int32) -> int32
+
+# === Host & library discovery ===
+
+func llvmHostOs() -> str {
+    p = os.platform()
+    if p == "windows" || p == "macos" || p == "darwin" { return p }
+    if os.env("OS") == "Windows_NT" || os.env("WINDIR") != "" { return "windows" }
+    if file.exists("/System/Library/CoreServices/SystemVersion.plist") { return "macos" }
+    return p
+}
+
+func llvmHostIsX64() -> bool {
+    return file.exists("/lib64/ld-linux-x86-64.so.2") || file.exists("/lib/x86_64-linux-gnu/libc.so.6") || file.exists("/lib/ld-musl-x86_64.so.1")
+}
+
+func llvmDirOf(path: str) -> str {
+    norm = path.replace("\\", "/")
+    idx = norm.lastIndexOf("/")
+    if idx < 0 { return "" }
+    if idx == 0 { return "/" }
+    return norm.slice(0, idx)
+}
+
+func llvmCollectLibDirs() -> List<str> {
+    dirs = List<str>()
+    seen = Map<str, int>()
+    addDir = (d: str) => {
+        if d == "" { return }
+        norm = d.replace("\\", "/")
+        while len(norm) > 1 && norm.endsWith("/") {
+            norm = norm.slice(0, len(norm) - 1)
+        }
+        if !seen.has(norm) {
+            seen[norm] = 1
+            dirs.push(norm)
+        }
+    }
+
+    args = os.args()
+    if len(args) > 0 {
+        exeDir = llvmDirOf(args[0])
+        if exeDir != "" {
+            addDir(exeDir)
+            parent = llvmDirOf(exeDir)
+            if parent != "" {
+                addDir(parent + "/lib")
+                addDir(parent + "/share/up/lib")
+            }
+        }
+    }
+
+    rtDir = irFindRuntimeDir()
+    if rtDir != "" {
+        rtParent = llvmDirOf(rtDir)
+        if rtParent != "" {
+            addDir(rtParent + "/lib")
+            rtGrand = llvmDirOf(rtParent)
+            if rtGrand != "" {
+                addDir(rtGrand + "/lib")
+            }
+        }
+    }
+
+    home = os.env("HOME")
+    if home != "" {
+        addDir(home + "/.local/share/up/lib")
+        addDir(home + "/.local/lib")
+    }
+    if llvmHostOs() == "windows" {
+        lad = os.env("LOCALAPPDATA")
+        if lad != "" {
+            addDir(lad + "/up/lib")
+            addDir(lad + "/up/bin")
+        }
+        addDir("C:/Program Files/up/lib")
+        addDir("C:/Program Files/up/bin")
+    } else {
+        addDir("/usr/local/share/up/lib")
+        addDir("/usr/local/lib")
+    }
+    return dirs
+}
+
+func llvmLibCandidates() -> List<str> {
+    cands = List<str>()
+    envLib = os.env("UP_LLVM_LIB")
+    if envLib != "" {
+        cands.push(envLib)
+    }
+    # Check symbols already linked in-process first
+    cands.push("")
+
+    dirs = llvmCollectLibDirs()
+    host = llvmHostOs()
+    if host == "windows" {
+        for i in range(len(dirs)) {
+            cands.push(dirs[i] + "/up_llvm.dll")
+            cands.push(dirs[i] + "/LLVM-C.dll")
+            cands.push(dirs[i] + "/libLLVM-18.dll")
+        }
+        cands.push("up_llvm.dll")
+        cands.push("LLVM-C.dll")
+        cands.push("libLLVM-18.dll")
+        cands.push("C:/Program Files/LLVM/bin/LLVM-C.dll")
+    } else if host == "macos" || host == "darwin" {
+        for i in range(len(dirs)) {
+            cands.push(dirs[i] + "/libup_llvm.dylib")
+            cands.push(dirs[i] + "/libLLVM.dylib")
+        }
+        cands.push("/opt/homebrew/opt/llvm@18/lib/libLLVM.dylib")
+        cands.push("/usr/local/opt/llvm@18/lib/libLLVM.dylib")
+        cands.push("/opt/homebrew/opt/llvm/lib/libLLVM.dylib")
+        cands.push("libLLVM.dylib")
+    } else {
+        for i in range(len(dirs)) {
+            cands.push(dirs[i] + "/libup_llvm.so")
+            cands.push(dirs[i] + "/libLLVM-18.so")
+            cands.push(dirs[i] + "/libLLVM.so.18.1")
+        }
+        cands.push("libLLVM-18.so")
+        cands.push("libLLVM.so.18.1")
+        cands.push("libLLVM.so.18")
+        cands.push("/usr/lib/llvm-18/lib/libLLVM.so.1")
+        cands.push("/usr/lib/x86_64-linux-gnu/libLLVM-18.so")
+        cands.push("/usr/lib/aarch64-linux-gnu/libLLVM-18.so")
+        cands.push("/usr/lib64/libLLVM.so.18.1")
+        cands.push("/usr/lib/libLLVM-18.so")
+    }
+    return cands
+}
+
+func llvmLldCandidates() -> List<str> {
+    cands = List<str>()
+    envLld = os.env("UP_LLD_LIB")
+    if envLld != "" {
+        cands.push(envLld)
+    }
+    cands.push("")
+
+    dirs = llvmCollectLibDirs()
+    host = llvmHostOs()
+    if host == "windows" {
+        for i in range(len(dirs)) {
+            cands.push(dirs[i] + "/up_llvm.dll")
+            cands.push(dirs[i] + "/up_lld.dll")
+        }
+        cands.push("up_lld.dll")
+    } else if host == "macos" || host == "darwin" {
+        for i in range(len(dirs)) {
+            cands.push(dirs[i] + "/libup_llvm.dylib")
+            cands.push(dirs[i] + "/libup_lld.dylib")
+        }
+        cands.push("libup_lld.dylib")
+    } else {
+        for i in range(len(dirs)) {
+            cands.push(dirs[i] + "/libup_llvm.so")
+            cands.push(dirs[i] + "/libup_lld.so")
+        }
+        cands.push("libup_lld.so")
+    }
+    return cands
+}
+
+# Global atomic status slots:
+# 200: 1 once initialized
+# 201: 1 if in-process libLLVM is loaded and targets initialized
+# 202: 1 if in-process LLD (`up_lld_link`) is loaded
+
+func llvmResetBackendState() -> nil {
+    c.setGlobal(200, c.null())
+    c.setGlobal(201, c.null())
+    c.setGlobal(202, c.null())
+}
+
+func llvmBackendInit() -> bool {
+    if c.getGlobal(200).addr() == 1 {
+        return c.getGlobal(201).addr() == 1
+    }
+    c.setGlobal(200, c.null().offset(1))
+
+    # Respect explicit external driver mode
+    mode = os.env("UP_BACKEND").toLower()
+    if mode == "driver" {
+        return false
+    }
+    if mode != "embedded" && os.env("UP_LLVM_DRIVER") != "" {
+        return false
+    }
+
+    # Probe & register libLLVM
+    llvmFound = false
+    cands = llvmLibCandidates()
+    for i in range(len(cands)) {
+        cand = cands[i]
+        if cand != "" && cand.contains("/") && !file.exists(cand) {
+            continue
+        }
+        if c.hasLib("@reg:__up_llvm__=" + cand) {
+            if c.hasSym("__up_llvm__", "LLVMContextCreate") && c.hasSym("__up_llvm__", "LLVMRunPasses") && c.hasSym("__up_llvm__", "LLVMTargetMachineEmitToFile") {
+                llvmFound = true
+                break
+            }
+        }
+    }
+    if !llvmFound {
+        return false
+    }
+
+    # Cap glibc per-thread malloc arenas so concurrent in-process LLVM builds stay low-RSS
+    if llvmHostOs() == "linux" && c.hasSym("libc.so.6", "mallopt") {
+        _ = llvmGlibcMallopt(-8, 2)
+    }
+
+    # Initialize all available LLVM targets once on main thread
+    if c.hasSym("__up_llvm__", "LLVMInitializeX86TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeX86AsmPrinter") {
+        llvmInitX86TargetInfo()
+        llvmInitX86Target()
+        llvmInitX86TargetMC()
+        llvmInitX86AsmPrinter()
+        if c.hasSym("__up_llvm__", "LLVMInitializeX86AsmParser") {
+            llvmInitX86AsmParser()
+        }
+    }
+    if c.hasSym("__up_llvm__", "LLVMInitializeAArch64TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeAArch64AsmPrinter") {
+        llvmInitAArch64TargetInfo()
+        llvmInitAArch64Target()
+        llvmInitAArch64TargetMC()
+        llvmInitAArch64AsmPrinter()
+        if c.hasSym("__up_llvm__", "LLVMInitializeAArch64AsmParser") {
+            llvmInitAArch64AsmParser()
+        }
+    }
+    if c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyTargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyAsmPrinter") {
+        llvmInitWasmTargetInfo()
+        llvmInitWasmTarget()
+        llvmInitWasmTargetMC()
+        llvmInitWasmAsmPrinter()
+        if c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyAsmParser") {
+            llvmInitWasmAsmParser()
+        }
+    }
+    c.setGlobal(201, c.null().offset(1))
+
+    # Probe & register in-process LLD (`up_lld_link`)
+    if c.hasSym("__up_llvm__", "up_lld_link") {
+        # Re-open the already-found libLLVM under "__up_lld__"
+        for i in range(len(cands)) {
+            cand = cands[i]
+            if cand != "" && cand.contains("/") && !file.exists(cand) {
+                continue
+            }
+            if c.hasLib("@reg:__up_lld__=" + cand) && c.hasSym("__up_lld__", "up_lld_link") {
+                c.setGlobal(202, c.null().offset(1))
+                break
+            }
+        }
+    }
+    if c.getGlobal(202).addr() == 0 {
+        lcands = llvmLldCandidates()
+        for i in range(len(lcands)) {
+            lc = lcands[i]
+            if lc != "" && lc.contains("/") && !file.exists(lc) {
+                continue
+            }
+            if c.hasLib("@reg:__up_lld__=" + lc) && c.hasSym("__up_lld__", "up_lld_link") {
+                c.setGlobal(202, c.null().offset(1))
+                break
+            }
+        }
+    }
+
+    return true
+}
+
+func llvmHasEmbeddedCodegen() -> bool {
+    return llvmBackendInit()
+}
+
+func llvmHasInprocLld() -> bool {
+    _ = llvmBackendInit()
+    return c.getGlobal(202).addr() == 1
+}
+
+func llvmBackendMode() -> str {
+    hasLlvm = llvmBackendInit()
+    hasLld = c.getGlobal(202).addr() == 1
+    if hasLlvm && hasLld { return "embedded" }
+    if hasLlvm { return "embedded-llvm" }
+    return "driver"
+}
+
+func llvmBackendSummary() -> str {
+    mode = llvmBackendMode()
+    if mode == "embedded" {
+        return "embedded (libLLVM 18 in-process + lld 18 in-process)"
+    }
+    if mode == "embedded-llvm" {
+        return "embedded-llvm (libLLVM 18 in-process + lld linker)"
+    }
+    drv = os.env("UP_LLVM_DRIVER")
+    if drv == "" { drv = "zig cc" }
+    return "driver (" + drv + ")"
+}
+
+# === Triple, CPU, and Pass Pipeline normalization ===
+
+func llvmNormalizeTriple(target: str) -> str {
+    if target == "" {
+        tp = llvmGetDefaultTargetTriple()
+        if tp.isNull() { return "x86_64-unknown-linux-gnu" }
+        s = tp.readStr()
+        llvmDisposeMessage(tp)
+        return s
+    }
+    lo = target.toLower()
+    if lo == "x86_64-linux-gnu" { return "x86_64-unknown-linux-gnu" }
+    if lo == "aarch64-linux-gnu" { return "aarch64-unknown-linux-gnu" }
+    if lo == "x86_64-linux-musl" { return "x86_64-unknown-linux-musl" }
+    if lo == "aarch64-linux-musl" { return "aarch64-unknown-linux-musl" }
+    if lo == "aarch64-macos" || lo == "arm64-macos" { return "arm64-apple-darwin23.0.0" }
+    if lo == "x86_64-macos" { return "x86_64-apple-darwin23.0.0" }
+    if lo == "aarch64-ios" { return "arm64-apple-ios14.0" }
+    if lo == "aarch64-ios-simulator" { return "arm64-apple-ios14.0-simulator" }
+    if lo == "x86_64-ios-simulator" { return "x86_64-apple-ios14.0-simulator" }
+    if lo == "x86_64-windows-gnu" { return "x86_64-w64-windows-gnu" }
+    if lo == "x86_64-windows-msvc" { return "x86_64-pc-windows-msvc" }
+    if lo == "wasm32" || lo == "wasm32-freestanding" { return "wasm32-unknown-unknown" }
+    if lo == "wasm32-wasi" { return "wasm32-wasi" }
+    return target
+}
+
+func llvmSelectCpu(target: str, optLevel: str) -> str {
+    if target == "" && optLevel != "0" && llvmHostOs() == "linux" && llvmHostIsX64() {
+        return "x86-64-v3"
+    }
+    return "generic"
+}
+
+func llvmSelectFeatures(triple: str, optLevel: str) -> str {
+    lo = triple.toLower()
+    if lo.startsWith("wasm32") && optLevel != "0" {
+        return "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"
+    }
+    return ""
+}
+
+func llvmOptToCodegenLevel(optLevel: str) -> int32 {
+    if optLevel == "0" { return 0 }
+    if optLevel == "1" { return 1 }
+    if optLevel == "3" { return 3 }
+    return 2
+}
+
+func llvmOptToPassPipeline(optLevel: str) -> str {
+    if optLevel == "0" { return "" }
+    if optLevel == "1" { return "default<O1>" }
+    if optLevel == "2" { return "default<O2>" }
+    if optLevel == "3" { return "default<O3>" }
+    if optLevel == "s" { return "default<Os>" }
+    if optLevel == "z" { return "default<Oz>" }
+    return "default<O2>"
+}
+
+# === In-process LLVM 18 IR -> Object File compilation (thread-safe per call) ===
+
+func llvmCompileIrToObj(ir: str, outObjPath: str, optLevel: str, target: str) -> int {
+    if !llvmBackendInit() {
+        return -2
+    }
+    ctx = llvmContextCreate()
+    if ctx.isNull() {
+        io.eprintln("up: embedded LLVM failed to create context")
+        return 1
+    }
+
+    memBuf = llvmCreateMemBufCopy(ir, len(ir), "up_unit.ll")
+    if memBuf.isNull() {
+        llvmContextDispose(ctx)
+        io.eprintln("up: embedded LLVM failed to allocate IR buffer")
+        return 1
+    }
+
+    modSlot = c.alloc(8)
+    errSlot = c.alloc(8)
+    prc = llvmParseIrInContext(ctx, memBuf, modSlot.ptr(), errSlot.ptr())
+    if prc != 0 {
+        ep = errSlot.ptr().readPtr(0)
+        if !ep.isNull() {
+            io.eprintln("up: embedded LLVM IR parse error: " + ep.readStr())
+            llvmDisposeMessage(ep)
+        } else {
+            io.eprintln("up: embedded LLVM IR parse error")
+        }
+        llvmContextDispose(ctx)
+        return 1
+    }
+    mod = modSlot.ptr().readPtr(0)
+
+    triple = llvmNormalizeTriple(target)
+    tgtSlot = c.alloc(8)
+    errSlot.ptr().writeI64(0, 0)
+    trc = llvmGetTargetFromTriple(triple, tgtSlot.ptr(), errSlot.ptr())
+    if trc != 0 {
+        ep = errSlot.ptr().readPtr(0)
+        if !ep.isNull() {
+            io.eprintln("up: embedded LLVM target lookup error (" + triple + "): " + ep.readStr())
+            llvmDisposeMessage(ep)
+        }
+        llvmDisposeModule(mod)
+        llvmContextDispose(ctx)
+        return 1
+    }
+    tgt = tgtSlot.ptr().readPtr(0)
+
+    cpu = llvmSelectCpu(target, optLevel)
+    feats = llvmSelectFeatures(triple, optLevel)
+    cgLevel = llvmOptToCodegenLevel(optLevel)
+    reloc = 2
+    if triple.toLower().startsWith("wasm32") {
+        reloc = 1
+    }
+
+    tm = llvmCreateTargetMachine(tgt, triple, cpu, feats, cgLevel, reloc, 0)
+    if tm.isNull() {
+        io.eprintln("up: embedded LLVM failed to create target machine for " + triple)
+        llvmDisposeModule(mod)
+        llvmContextDispose(ctx)
+        return 1
+    }
+
+    td = llvmCreateTargetDataLayout(tm)
+    dlPtr = llvmCopyStringRepOfTargetData(td)
+    dlStr = dlPtr.readStr()
+    llvmDisposeMessage(dlPtr)
+    llvmDisposeTargetData(td)
+
+    llvmSetTarget(mod, triple)
+    llvmSetDataLayout(mod, dlStr)
+
+    # Run LLVM 18 New Pass Manager pipeline in-process (skip at -O0 for fast compile times)
+    pipeline = llvmOptToPassPipeline(optLevel)
+    if pipeline != "" {
+        popts = llvmCreatePassBuilderOptions()
+        if optLevel == "3" {
+            llvmPassOptsSetLoopVec(popts, 1)
+            llvmPassOptsSetSlpVec(popts, 1)
+            llvmPassOptsSetLoopUnroll(popts, 1)
+            llvmPassOptsSetLoopInterleave(popts, 1)
+        }
+        perr = llvmRunPasses(mod, pipeline, tm, popts)
+        llvmDisposePassBuilderOptions(popts)
+        if !perr.isNull() {
+            if c.hasSym("__up_llvm__", "LLVMGetErrorMessage") {
+                emsg = llvmGetErrorMessage(perr)
+                if !emsg.isNull() {
+                    io.eprintln("up: embedded LLVM pass error: " + emsg.readStr())
+                    llvmDisposeErrorMessage(emsg)
+                }
+            } else {
+                io.eprintln("up: embedded LLVM pass pipeline error")
+            }
+            llvmDisposeTargetMachine(tm)
+            llvmDisposeModule(mod)
+            llvmContextDispose(ctx)
+            return 1
+        }
+    }
+
+    errSlot.ptr().writeI64(0, 0)
+    erc = llvmEmitToFile(tm, mod, outObjPath, 1, errSlot.ptr())
+    if erc != 0 {
+        ep = errSlot.ptr().readPtr(0)
+        if !ep.isNull() {
+            io.eprintln("up: embedded LLVM object emit error: " + ep.readStr())
+            llvmDisposeMessage(ep)
+        }
+        llvmDisposeTargetMachine(tm)
+        llvmDisposeModule(mod)
+        llvmContextDispose(ctx)
+        return 1
+    }
+
+    llvmDisposeTargetMachine(tm)
+    llvmDisposeModule(mod)
+    llvmContextDispose(ctx)
+    if len(ir) > 262144 && llvmHostOs() == "linux" && c.hasSym("libc.so.6", "malloc_trim") {
+        _ = llvmGlibcMallocTrim(0)
+    }
+    return 0
+}
+
+# === Minimal pure-LLVM-IR Linux CRT stubs (zero crt1.o / libc-dev dependency!) ===
+
+func llvmLinuxCrtIr(arch: str) -> str {
+    if arch == "aarch64" {
+        return "declare i32 @__libc_start_main(ptr, i32, ptr, ptr, ptr, ptr, ptr)\ndefine void @_start() naked nounwind {\nentry:\n  call void asm sideeffect \"mov x29, #0\\0Amov x30, #0\\0Aldr x1, [sp]\\0Aadd x2, sp, #8\\0Amov x6, sp\\0Aadrp x0, :got:main\\0Aldr x0, [x0, :got_lo12:main]\\0Amov x3, #0\\0Amov x4, #0\\0Amov x5, #0\\0Abl __libc_start_main\\0Abrk #0\", \"\"()\n  unreachable\n}\n"
+    }
+    return "declare i32 @__libc_start_main(ptr, i32, ptr, ptr, ptr, ptr, ptr)\ndefine void @_start() naked nounwind {\nentry:\n  call void asm sideeffect \"xorq %rbp, %rbp\\0Amovq (%rsp), %rsi\\0Aleaq 8(%rsp), %rdx\\0Amovq %rsp, %rax\\0Aandq $$-16, %rsp\\0Apushq %rax\\0Apushq %rax\\0Amovq main@GOTPCREL(%rip), %rdi\\0Axorq %rcx, %rcx\\0Axorq %r8, %r8\\0Axorq %r9, %r9\\0Acall __libc_start_main@PLT\\0Ahlt\", \"\"()\n  unreachable\n}\n"
+}
+
+func llvmWasmRtIr() -> str {
+    return "define i128 @__multi3(i128 %a, i128 %b) nounwind {\nentry:\n  %alo = trunc i128 %a to i64\n  %ash = lshr i128 %a, 64\n  %ahi = trunc i128 %ash to i64\n  %blo = trunc i128 %b to i64\n  %bsh = lshr i128 %b, 64\n  %bhi = trunc i128 %bsh to i64\n  %a0 = and i64 %alo, 4294967295\n  %a1 = lshr i64 %alo, 32\n  %b0 = and i64 %blo, 4294967295\n  %b1 = lshr i64 %blo, 32\n  %p00 = mul i64 %a0, %b0\n  %p01 = mul i64 %a0, %b1\n  %p10 = mul i64 %a1, %b0\n  %p11 = mul i64 %a1, %b1\n  %p00hi = lshr i64 %p00, 32\n  %p01lo = and i64 %p01, 4294967295\n  %p10lo = and i64 %p10, 4294967295\n  %m0 = add i64 %p00hi, %p01lo\n  %mid = add i64 %m0, %p10lo\n  %p00lo = and i64 %p00, 4294967295\n  %midlo = shl i64 %mid, 32\n  %lo = or i64 %p00lo, %midlo\n  %p01hi = lshr i64 %p01, 32\n  %p10hi = lshr i64 %p10, 32\n  %midhi = lshr i64 %mid, 32\n  %h0 = add i64 %p11, %p01hi\n  %h1 = add i64 %h0, %p10hi\n  %h2 = add i64 %h1, %midhi\n  %c1 = mul i64 %alo, %bhi\n  %c2 = mul i64 %ahi, %blo\n  %h3 = add i64 %h2, %c1\n  %hi = add i64 %h3, %c2\n  %hi128 = zext i64 %hi to i128\n  %hiSh = shl i128 %hi128, 64\n  %lo128 = zext i64 %lo to i128\n  %res = or i128 %hiSh, %lo128\n  ret i128 %res\n}\n"
+}
+
+func llvmEnsureCachedObj(cdir: str, tag: str, ir: str, target: str) -> str {
+    h = crypto.sha256("up_crt_v1|" + tag + "|" + target + "|" + ir).slice(0, 16)
+    objPath = cdir + "/" + tag + "_" + h + ".o"
+    if file.exists(objPath) { return objPath }
+    tmpObj = objPath + "." + str(os.pid()) + ".tmp.o"
+    rc = llvmCompileIrToObj(ir, tmpObj, "0", target)
+    if rc != 0 { return "" }
+    if file.exists(objPath) { file.remove(objPath) }
+    file.rename(tmpObj, objPath)
+    return objPath
+}
+
+func llvmEnsureCompatObj(cdir: str, compatLlPath: str, target: str) -> str {
+    if !file.exists(compatLlPath) { return "" }
+    ir = file.readAll(compatLlPath)
+    return llvmEnsureCachedObj(cdir, "compat", ir, target)
+}
+
+# === Runtime library & sysroot discovery for zero-dependency LLD linking ===
+
+func llvmFindFirstExisting(cands: List<str>) -> str {
+    for i in range(len(cands)) {
+        if file.exists(cands[i]) { return cands[i] }
+    }
+    return ""
+}
+
+func llvmLinuxDynLinker(arch: str, musl: bool) -> str {
+    if musl {
+        if arch == "aarch64" { return "/lib/ld-musl-aarch64.so.1" }
+        return "/lib/ld-musl-x86_64.so.1"
+    }
+    if arch == "aarch64" {
+        return llvmFindFirstExisting(["/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-aarch64.so.1"])
+    }
+    return llvmFindFirstExisting(["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2"])
+}
+
+func llvmLinuxRuntimeLibs(arch: str, musl: bool) -> List<str> {
+    libs = List<str>()
+    if musl {
+        m = llvmLinuxDynLinker(arch, true)
+        if m != "" && file.exists(m) { libs.push(m) }
+        return libs
+    }
+    if arch == "aarch64" {
+        libc = llvmFindFirstExisting(["/lib/aarch64-linux-gnu/libc.so.6", "/usr/lib/aarch64-linux-gnu/libc.so.6", "/lib64/libc.so.6", "/usr/lib64/libc.so.6", "/lib/libc.so.6"])
+        libm = llvmFindFirstExisting(["/lib/aarch64-linux-gnu/libm.so.6", "/usr/lib/aarch64-linux-gnu/libm.so.6", "/lib64/libm.so.6", "/usr/lib64/libm.so.6", "/lib/libm.so.6"])
+        libpt = llvmFindFirstExisting(["/lib/aarch64-linux-gnu/libpthread.so.0", "/lib64/libpthread.so.0"])
+        libdl = llvmFindFirstExisting(["/lib/aarch64-linux-gnu/libdl.so.2", "/lib64/libdl.so.2"])
+        if libc != "" { libs.push(libc) }
+        if libm != "" { libs.push(libm) }
+        if libpt != "" { libs.push(libpt) }
+        if libdl != "" { libs.push(libdl) }
+        return libs
+    }
+    libc = llvmFindFirstExisting(["/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/x86_64-linux-gnu/libc.so.6", "/lib64/libc.so.6", "/usr/lib64/libc.so.6", "/lib/libc.so.6"])
+    libm = llvmFindFirstExisting(["/lib/x86_64-linux-gnu/libm.so.6", "/usr/lib/x86_64-linux-gnu/libm.so.6", "/lib64/libm.so.6", "/usr/lib64/libm.so.6", "/lib/libm.so.6"])
+    libpt = llvmFindFirstExisting(["/lib/x86_64-linux-gnu/libpthread.so.0", "/lib64/libpthread.so.0"])
+    libdl = llvmFindFirstExisting(["/lib/x86_64-linux-gnu/libdl.so.2", "/lib64/libdl.so.2"])
+    ldso = llvmFindFirstExisting(["/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2"])
+    if libc != "" { libs.push(libc) }
+    if libm != "" { libs.push(libm) }
+    if libpt != "" { libs.push(libpt) }
+    if libdl != "" { libs.push(libdl) }
+    if ldso != "" { libs.push(ldso) }
+    return libs
+}
+
+func llvmFindMacSysLib() -> str {
+    rt = irFindRuntimeDir()
+    cands = [
+        rt + "/sysroot/macos/libSystem.tbd",
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd"
+    ]
+    return llvmFindFirstExisting(cands)
+}
+
+func llvmInvokeLld(flavor: int, args: List<str>) -> int {
+    # 1. Prefer in-process LLD (`libup_llvm` / `libup_lld` -> `up_lld_link`)
+    if llvmHasInprocLld() {
+        argc = len(args)
+        # Pack argv pointer array + NUL-terminated C strings in scope-managed CMem buffers
+        totalStrBytes = 0
+        for i in range(argc) {
+            totalStrBytes += len(args[i]) + 1
+        }
+        argvBuf = c.alloc((argc + 1) * 8)
+        strBuf = c.alloc(totalStrBytes + 8)
+        off = 0
+        for i in range(argc) {
+            s = args[i]
+            _ = strBuf.ptr().writeStr(off, s)
+            argvBuf.ptr().writePtr(i * 8, strBuf.ptr().offset(off))
+            off += len(s) + 1
+        }
+        argvBuf.ptr().writePtr(argc * 8, c.null())
+        rc = int(llvmInprocLldLink(flavor, argc, argvBuf.ptr()))
+        return rc
+    }
+
+    # 2. Fall back to bundled or PATH standalone LLD executable (ld.lld / ld64.lld / lld-link / wasm-ld) or zig lld subcommand
+    exe = ""
+    isWin = llvmHostOs() == "windows"
+    binName = "ld.lld"
+    if flavor == 1 { binName = "ld64.lld" }
+    else if flavor == 2 { binName = "lld-link" }
+    else if flavor == 3 { binName = "wasm-ld" }
+    if isWin { binName = binName + ".exe" }
+
+    # Check bundled LLD binaries adjacent to `up` / `lib` first
+    ldirs = llvmCollectLibDirs()
+    for di in range(len(ldirs)) {
+        cand = ldirs[di] + "/" + binName
+        if file.exists(cand) {
+            exe = cand
+            break
+        }
+    }
+
+    if exe == "" {
+        if flavor == 0 {
+            if !isWin && process.capture("command -v ld.lld 2>/dev/null").trim() != "" {
+                exe = "ld.lld"
+            } else if !isWin && process.capture("command -v zig 2>/dev/null").trim() != "" {
+                exe = "zig ld.lld"
+            }
+        } else if flavor == 1 {
+            if !isWin && process.capture("command -v ld64.lld 2>/dev/null").trim() != "" {
+                exe = "ld64.lld"
+            }
+        } else if flavor == 2 {
+            if isWin {
+                if process.capture("where lld-link 2>NUL").trim() != "" {
+                    exe = "lld-link"
+                } else if process.capture("where zig 2>NUL").trim() != "" {
+                    exe = "zig lld-link"
+                }
+            } else if process.capture("command -v lld-link 2>/dev/null").trim() != "" {
+                exe = "lld-link"
+            } else if process.capture("command -v zig 2>/dev/null").trim() != "" {
+                exe = "zig lld-link"
+            }
+        } else if flavor == 3 {
+            if !isWin && process.capture("command -v wasm-ld 2>/dev/null").trim() != "" {
+                exe = "wasm-ld"
+            } else if !isWin && process.capture("command -v zig 2>/dev/null").trim() != "" {
+                exe = "zig wasm-ld"
+            }
+        }
+    }
+    if exe == "" {
+        return -2
+    }
+
+    sb = StrBuf()
+    if exe.contains("/") || exe.contains("\\") {
+        if isWin {
+            sb.append("\"" + exe.replace("/", "\\") + "\"")
+        } else {
+            sb.append("'" + exe.replace("'", "'\\''") + "'")
+        }
+    } else {
+        sb.append(exe)
+    }
+    i = 1
+    while i < len(args) {
+        a = args[i]
+        if isWin {
+            sb.append(" \"" + a.replace("\"", "\\\"") + "\"")
+        } else {
+            sb.append(" '" + a.replace("'", "'\\''") + "'")
+        }
+        i += 1
+    }
+    return process.exec(sb.str())
+}
+
+# === High-level embedded linker entry point ===
+# Returns 0 on success, >0 on linker error, -2 if target requires external driver fallback.
+
+func llvmLinkObjects(cdir: str, objPaths: List<str>, outPath: str, target: str, sharedLib: bool, debugSym: bool, stackSz: str) -> int {
+    # External extra objects with driver-only flags (e.g. -Wl,...) use external driver
+    extraObjs = os.env("UP_EXTRA_OBJS")
+    if extraObjs != "" {
+        return -2
+    }
+
+    eff = target
+    if eff == "" { eff = llvmHostOs() }
+    lo = eff.toLower()
+
+    # Android and iOS static archive targets keep their dedicated NDK/Mach-O flows
+    if lo.contains("android") || lo == "ios" || lo == "ios-sim" || lo.contains("-ios") || lo.contains("apple-ios") {
+        return -2
+    }
+
+    # 1. WebAssembly freestanding (`wasm32`)
+    if lo == "wasm32" || lo == "wasm32-freestanding" || lo == "wasm32-unknown-unknown" {
+        wasmRtObj = llvmEnsureCachedObj(cdir, "wasm_rt", llvmWasmRtIr(), "wasm32")
+        args = ["wasm-ld", "--no-entry", "--export-dynamic", "-z", "stack-size=" + stackSz, "--gc-sections", "--strip-all"]
+        for i in range(len(objPaths)) { args.push(objPaths[i]) }
+        if wasmRtObj != "" { args.push(wasmRtObj) }
+        args.push("-o")
+        args.push(outPath)
+        return llvmInvokeLld(3, args)
+    }
+    if lo.startsWith("wasm32") {
+        # wasm32-wasi requires WASI libc sysroot
+        return -2
+    }
+
+    rtDir = irFindRuntimeDir()
+
+    # 2. macOS Mach-O (`ld64.lld`)
+    if lo.contains("macos") || lo.contains("darwin") {
+        sysTbd = llvmFindMacSysLib()
+        if sysTbd == "" { return -2 }
+        arch = "arm64"
+        if lo.contains("x86_64") {
+            arch = "x86_64"
+        } else if target == "" && llvmHostIsX64() {
+            arch = "x86_64"
+        }
+        compatObj = llvmEnsureCompatObj(cdir, rtDir + "/macos_compat.ll", target)
+        args = ["ld64.lld", "-arch", arch, "-platform_version", "macos", "12.0.0", "14.0.0", "-dead_strip"]
+        if sharedLib {
+            args.push("-dylib")
+        } else {
+            args.push("-e")
+            args.push("_main")
+        }
+        for i in range(len(objPaths)) { args.push(objPaths[i]) }
+        if compatObj != "" { args.push(compatObj) }
+        args.push(sysTbd)
+        args.push("-o")
+        args.push(outPath)
+        return llvmInvokeLld(1, args)
+    }
+
+    # 3. Windows COFF (`lld-link`)
+    if lo.contains("windows") {
+        winDir = rtDir + "/sysroot/windows"
+        k32 = winDir + "/kernel32.lib"
+        ws2 = winDir + "/ws2_32.lib"
+        crt = winDir + "/msvcrt.lib"
+        crtLl = winDir + "/crt_win_x86_64.ll"
+        if !file.exists(k32) || !file.exists(ws2) || !file.exists(crt) || !file.exists(crtLl) {
+            return -2
+        }
+        winTarget = target
+        if winTarget == "" { winTarget = "x86_64-windows-gnu" }
+        compatObj = llvmEnsureCompatObj(cdir, rtDir + "/win_compat.ll", winTarget)
+        crtObj = llvmEnsureCompatObj(cdir, crtLl, winTarget)
+        if crtObj == "" { return 1 }
+
+        args = ["lld-link", "/machine:x64", "/subsystem:console", "/opt:ref", "/nologo", "/include:_tls_used"]
+        if sharedLib {
+            args.push("/dll")
+        } else {
+            args.push("/entry:mainCRTStartup")
+        }
+        args.push("/out:" + outPath)
+        args.push(crtObj)
+        if compatObj != "" { args.push(compatObj) }
+        for i in range(len(objPaths)) { args.push(objPaths[i]) }
+        args.push(k32)
+        args.push(ws2)
+        args.push(crt)
+        return llvmInvokeLld(2, args)
+    }
+
+    # 4. Linux ELF (`ld.lld`) — zero crt1.o, zero libc-dev, works on glibc & musl!
+    isLinuxHost = llvmHostOs() == "linux"
+    if target != "" && !lo.contains("linux") {
+        return -2
+    }
+    # Cross-arch Linux linking requires target sysroot libs; only link directly when matching host arch/libc
+    arch = "x86_64"
+    if lo.contains("aarch64") || lo.contains("arm64") {
+        arch = "aarch64"
+    } else if target == "" && !llvmHostIsX64() {
+        arch = "aarch64"
+    }
+    if !isLinuxHost {
+        return -2
+    }
+    hostArch = "x86_64"
+    if !llvmHostIsX64() { hostArch = "aarch64" }
+    if arch != hostArch {
+        return -2
+    }
+
+    musl = lo.contains("musl")
+    if target == "" {
+        if os.env("UP_LIBC") == "musl" {
+            musl = true
+        } else if (file.exists("/lib/ld-musl-x86_64.so.1") || file.exists("/lib/ld-musl-aarch64.so.1")) && !file.exists("/lib64/ld-linux-x86-64.so.2") && !file.exists("/lib/x86_64-linux-gnu/libc.so.6") && !file.exists("/lib/ld-linux-aarch64.so.1") {
+            musl = true
+        }
+    } else if musl != ((file.exists("/lib/ld-musl-x86_64.so.1") || file.exists("/lib/ld-musl-aarch64.so.1")) && !file.exists("/lib64/ld-linux-x86-64.so.2") && !file.exists("/lib/x86_64-linux-gnu/libc.so.6") && !file.exists("/lib/ld-linux-aarch64.so.1")) {
+        return -2
+    }
+
+    dynLinker = llvmLinuxDynLinker(arch, musl)
+    rlibs = llvmLinuxRuntimeLibs(arch, musl)
+    if dynLinker == "" || len(rlibs) == 0 {
+        return -2
+    }
+
+    args = ["ld.lld"]
+    if sharedLib {
+        args.push("-shared")
+    } else {
+        args.push("-pie")
+        args.push("--dynamic-linker")
+        args.push(dynLinker)
+    }
+    args.push("--eh-frame-hdr")
+    args.push("--gc-sections")
+    if debugSym {
+        args.push("--export-dynamic")
+    }
+    if !sharedLib {
+        crtObj = llvmEnsureCachedObj(cdir, "crt_linux_" + arch, llvmLinuxCrtIr(arch), target)
+        if crtObj == "" { return 1 }
+        args.push(crtObj)
+    }
+    for i in range(len(objPaths)) {
+        args.push(objPaths[i])
+    }
+    args.push("--as-needed")
+    for i in range(len(rlibs)) {
+        args.push(rlibs[i])
+    }
+    args.push("-o")
+    args.push(outPath)
+    return llvmInvokeLld(0, args)
+}

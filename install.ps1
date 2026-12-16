@@ -82,6 +82,15 @@ try {
     }
     Copy-Item -Path $SrcRuntime -Destination $RuntimeDir -Recurse -Force
 
+    $SrcLib = Join-Path $ExtractDir "lib"
+    $LibDir = Join-Path $InstallRoot "lib"
+    if (Test-Path $SrcLib) {
+        if (Test-Path $LibDir) {
+            Remove-Item -Path $LibDir -Recurse -Force
+        }
+        Copy-Item -Path $SrcLib -Destination $LibDir -Recurse -Force
+    }
+
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if (-not $UserPath) { $UserPath = "" }
     $PathParts = $UserPath -split ";" | Where-Object { $_ -ne "" }

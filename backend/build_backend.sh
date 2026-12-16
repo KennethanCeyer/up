@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Build the in-process LLVM 18 + LLD 18 shared backend library (`libup_llvm.so` / `libup_llvm.dylib`).
+# Usage:
+#   bash backend/build_backend.sh [output_dir] [--lld-only]
+set -euo pipefail
+
+OUT_DIR="${1:-dist/lib}"
+MODE="${2:-full}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SRC="$SCRIPT_DIR/up_llvm_backend.cpp"
+mkdir -p "$OUT_DIR"
+
+LLVM_CFG="${LLVM_CONFIG:-}"
+if [ -z "$LLVM_CFG" ]; then
+    for cand in llvm-config-18 /opt/homebrew/opt/llvm@18/bin/llvm-config /usr/local/opt/llvm@18/bin/llvm-config llvm-config; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            LLVM_CFG="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$LLVM_CFG" ]; then
+    echo "error: llvm-config-18 not found (install llvm-18-dev + liblld-18-dev, or brew install llvm@18 lld@18)" >&2
+    exit 1
+fi
+
+CXX="${CXX:-}"
+if [ -z "$CXX" ]; then
+    for cand in clang++-18 clang++ g++ c++; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            CXX="$cand"
+            break
+        fi
+    done
+fi
+
+CXXFLAGS="$($LLVM_CFG --cxxflags | sed 's/-fno-exceptions//g')"
+LDFLAGS="$($LLVM_CFG --ldflags)"
+LIBDIR="$($LLVM_CFG --libdir)"
+OS="$(uname -s)"
+
+# Discover extra lld include/lib paths (Homebrew puts lld@18 in its own prefix)
+EXTRA_INC=""
+EXTRA_LIB=""
+for pfx in /opt/homebrew/opt/lld@18 /usr/local/opt/lld@18 /opt/homebrew/opt/lld /usr/local/opt/lld /usr/lib/llvm-18; do
+    if [ -d "$pfx/include/lld" ]; then EXTRA_INC="$EXTRA_INC -I$pfx/include"; fi
+    if [ -d "$pfx/lib" ]; then EXTRA_LIB="$EXTRA_LIB -L$pfx/lib"; fi
+done
+
+LLD_LIBS="-llldELF -llldMachO -llldCOFF -llldWasm -llldCommon"
+
+if [ "$OS" = "Darwin" ]; then
+    if [ "$MODE" = "--lld-only" ]; then
+        OUT="$OUT_DIR/libup_lld.dylib"
+        $CXX -std=c++17 -O2 -fPIC -shared -DUP_LLD_ONLY \
+            $CXXFLAGS $EXTRA_INC "$SRC" \
+            $LDFLAGS $EXTRA_LIB $LLD_LIBS -lLLVM \
+            -Wl,-rpath,@loader_path -Wl,-install_name,@rpath/libup_lld.dylib \
+            -o "$OUT"
+    else
+        OUT="$OUT_DIR/libup_llvm.dylib"
+        LLVM_LIBS="$($LLVM_CFG --libs core irreader passes target x86 aarch64 webassembly bitreader bitwriter asmparser asmprinter lto --link-static)"
+        SYS_LIBS="$($LLVM_CFG --system-libs --link-static)"
+        $CXX -std=c++17 -O2 -fPIC -shared \
+            $CXXFLAGS $EXTRA_INC "$SRC" \
+            $LDFLAGS $EXTRA_LIB $LLD_LIBS $LLVM_LIBS $SYS_LIBS \
+            -Wl,-install_name,@rpath/libup_llvm.dylib \
+            -o "$OUT"
+    fi
+    ls -lh "$OUT"
+else
+    if [ "$MODE" = "--lld-only" ]; then
+        OUT="$OUT_DIR/libup_lld.so"
+        $CXX -std=c++17 -O2 -fPIC -shared -DUP_LLD_ONLY \
+            $CXXFLAGS $EXTRA_INC "$SRC" \
+            $LDFLAGS $EXTRA_LIB -Wl,--start-group $LLD_LIBS -Wl,--end-group -lLLVM-18 \
+            -Wl,-rpath,'$ORIGIN' -Wl,--as-needed \
+            -o "$OUT"
+    else
+        OUT="$OUT_DIR/libup_llvm.so"
+        LLVM_LIBS="$($LLVM_CFG --libs core irreader passes target x86 aarch64 webassembly bitreader bitwriter asmparser asmprinter lto --link-static)"
+        SYS_LIBS="$($LLVM_CFG --system-libs --link-static)"
+        $CXX -std=c++17 -O2 -fPIC -shared \
+            $CXXFLAGS $EXTRA_INC "$SRC" \
+            $LDFLAGS $EXTRA_LIB \
+            -Wl,--start-group $LLD_LIBS $LLVM_LIBS -Wl,--end-group \
+            $SYS_LIBS -Wl,--as-needed -Wl,--export-dynamic \
+            -o "$OUT"
+    fi
+    ls -lh "$OUT"
+fi

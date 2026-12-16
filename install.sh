@@ -135,6 +135,10 @@ cp -f "$TMP_DIR/extract/bin/up" "$INSTALL_DIR/up"
 chmod +x "$INSTALL_DIR/up"
 rm -rf "$SHARE_DIR/runtime"
 cp -R "$TMP_DIR/extract/runtime" "$SHARE_DIR/runtime"
+if [ -d "$TMP_DIR/extract/lib" ]; then
+    rm -rf "$SHARE_DIR/lib"
+    cp -R "$TMP_DIR/extract/lib" "$SHARE_DIR/lib"
+fi
 
 DISPLAY_BIN="$INSTALL_DIR/up"
 DISPLAY_RT="$SHARE_DIR/runtime"
@@ -163,6 +167,10 @@ case ":$PATH:" in
         ;;
 esac
 
-if ! command -v zig >/dev/null 2>&1 && ! command -v clang-18 >/dev/null 2>&1 && [ -z "${UP_LLVM_DRIVER:-}" ]; then
-    printf 'warn no LLVM 18 driver found on PATH (install zig 0.13+ or clang-18, or set UP_LLVM_DRIVER)\n'
+HAS_EMBEDDED_BACKEND=0
+if [ -f "$SHARE_DIR/lib/libup_llvm.so" ] || [ -f "$SHARE_DIR/lib/libup_llvm.dylib" ] || [ -f "$SHARE_DIR/lib/libLLVM.dylib" ] || [ -f "$SHARE_DIR/lib/libLLVM-18.so" ]; then
+    HAS_EMBEDDED_BACKEND=1
+fi
+if [ "$HAS_EMBEDDED_BACKEND" = "0" ] && ! command -v zig >/dev/null 2>&1 && ! command -v clang-18 >/dev/null 2>&1 && [ -z "${UP_LLVM_DRIVER:-}" ]; then
+    printf 'warn no embedded LLVM backend or external driver found (install zig 0.13+ or clang-18, or set UP_LLVM_DRIVER)\n'
 fi

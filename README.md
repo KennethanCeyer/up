@@ -179,13 +179,13 @@ Temporary heap values created inside the block are reclaimed on exit, while para
 
 ## Install
 
-Install the latest prebuilt release (`up` binary and LLVM 18 IR runtime) with one command:
+Install the latest prebuilt release (`up` binary, LLVM 18 IR runtime, and embedded in-process LLVM 18 + LLD 18 backend) with one command — no separate `zig` or `clang-18` installation required:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh
 ```
 
-Requires an [LLVM 18](https://llvm.org/) driver on `PATH` ([`zig`](https://github.com/ziglang/zig) 0.13+ by default, or [`clang-18`](https://clang.llvm.org/) via `UP_LLVM_DRIVER`). `up` emits LLVM 18 IR (`.ll`) and delegates lowering, `-O2`/`-O3` optimization, linking, and cross-target sysroots to `zig cc` (embedded Clang 18 and LLD). Removing this external driver requirement is tracked in the [Roadmap](#roadmap).
+Prebuilt releases for `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`, and `windows-x86_64` bundle the in-process LLVM 18 codegen and LLD 18 linker (`ELF`, `Mach-O`, `COFF`, `WebAssembly`) together with minimal cross-linking sysroot stubs. You can still opt into an external driver (`zig cc` or `clang-18`) at any time via `UP_BACKEND=driver` or `UP_LLVM_DRIVER`, and inspect the active backend with `up version --verbose`.
 
 <details>
 <summary>Other install options (wget, pinned version, release tarball, build from source)</summary>
@@ -199,15 +199,16 @@ wget -qO- https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | 
 Pin a specific release or choose a custom install directory:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | UP_VERSION=v0.1.0 UP_INSTALL_DIR=~/.local/bin sh
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | UP_VERSION=v0.2.0 UP_INSTALL_DIR=~/.local/bin sh
 ```
 
 Manual download from [GitHub Releases](https://github.com/KennethanCeyer/up/releases):
 
 ```bash
-curl -fsSLO https://github.com/KennethanCeyer/up/releases/download/v0.1.0/up-v0.1.0-linux-x86_64.tar.gz
-tar -xzf up-v0.1.0-linux-x86_64.tar.gz -C ~/.local
+curl -fsSLO https://github.com/KennethanCeyer/up/releases/download/v0.2.0/up-v0.2.0-linux-x86_64.tar.gz
+tar -xzf up-v0.2.0-linux-x86_64.tar.gz -C ~/.local
 mv ~/.local/runtime ~/.local/share/up/runtime
+mv ~/.local/lib ~/.local/share/up/lib
 ```
 
 Rebuild the self-hosted compiler from a local clone once `up` is installed:
@@ -382,14 +383,14 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 <details>
 <summary>Milestones and planned work (v0.1.0 - v0.3.0)</summary>
 
-The `0.1.0` milestone completed the self-hosted compiler, 3 stage fixed-point proof, and 0 byte memory leak verification. Upcoming stages focus on removing the external `zig cc` / `clang-18` driver dependency, expanding prebuilt platform coverage, and publishing isolated bare-metal benchmarks.
+The `0.1.0` milestone completed the self-hosted compiler, 3 stage fixed-point proof, and 0 byte memory leak verification. The `0.2.0` milestone added the embedded in-process LLVM 18 + LLD 18 backend and prebuilt cross-platform installers so `up` runs out of the box without a separate `zig` or `clang-18` installation. Upcoming `0.3.0` work focuses on migrating the LLVM IR runtime into `.up` modules and adding a built-in zero-dependency `-O0` native backend.
 
 | Area | Target | Status | Scope |
 | --- | --- | --- | --- |
 | **Self-hosted compiler and runtime** | `v0.1.0` | Done | 19 module self-hosted compiler (`src/`), 16 LLVM 18 IR runtime modules (`runtime/*.ll`), 3 stage fixed-point verification, 0 byte leak checks |
 | **Unified CLI toolchain** | `v0.1.0` | Done | `up run`, `up build`, `up debug` (`udb`), `up profile`, `up test --coverage`, `up lint`, `up doc`, `up pkg`, `up repl`, `up lsp`, built-in `mock` |
-| **Embedded LLVM / LLD backend** | `v0.2.0` | Planned | Link `libLLVM` and `lld` in-process so `up` requires no separate `zig` or `clang-18` install while keeping `-O3` codegen and cross-linking |
-| **Prebuilt macOS and Windows releases** | `v0.2.0` | Planned | Publish `darwin-arm64`, `darwin-x86_64`, and `windows-x86_64` binaries alongside `linux-x86_64` |
+| **Embedded LLVM / LLD backend** | `v0.2.0` | Done | In-process `libLLVM` 18 IR codegen (`-O0`..`-O3`, parallel split units) + in-process `lld` 18 (`ELF`, `Mach-O`, `COFF`, `WebAssembly`) and minimal CRT/sysroot stubs so `up` requires no separate `zig` or `clang-18` install |
+| **Prebuilt macOS and Windows releases** | `v0.2.0` | Done | Standalone `darwin-arm64`, `darwin-x86_64`, `windows-x86_64`, `linux-x86_64`, and `linux-aarch64` releases (`.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip`) with SHA-256 checksums and provenance attestation |
 | **Self-hosted runtime migration** | `v0.3.0` | Planned | Migrate core runtime logic from raw LLVM 18 IR (`runtime/*.ll`) into `.up` modules |
 | **Built-in `-O0` native backend and linker** | `v0.3.0` | Planned | Direct x86-64/ARM64 machine-code emission and native linking for fast zero-dependency `up run` and `up test` |
 | **Mobile targets (Android & iOS)** | `v0.1.0` | Done | Android NDK (`aarch64`/`x86_64` `--shared` JNI + `uptrans emit-java` & native JNI bridge), iOS Mach-O (`aarch64-apple-ios` & simulator `.a` + `uptrans emit-swift` & zero-leak C-ABI bridge), SwiftUI/UIKit & Android hosts |

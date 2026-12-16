@@ -205,11 +205,44 @@ jobs:
           if (Test-Path $RtDst) { Remove-Item -Path $RtDst -Recurse -Force }
           Copy-Item -Path "runtime" -Destination $RtDst -Recurse -Force
 
+      - name: Build in-process LLVM 18 + LLD 18 backend library and verify zero-Zig standalone mode (Linux)
+        if: matrix.leak_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends llvm-18-dev liblld-18-dev libzstd-dev zlib1g-dev g++
+          bash backend/build_backend.sh "$HOME/.local/share/up/lib"
+          ldd "$HOME/.local/share/up/lib/libup_llvm.so"
+
+          # Verify standalone operation with NO zig and NO clang on PATH!
+          STAGE_EMB="$(mktemp -d /tmp/up-emb-verify.XXXXXX)"
+          trap 'rm -rf "$STAGE_EMB"' EXIT
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" version --verbose | tee "$STAGE_EMB/ver.txt"
+          grep -q "libLLVM 18 in-process + lld 18 in-process" "$STAGE_EMB/ver.txt"
+
+          # Native -O3 compile & run with ZERO external compiler/linker on PATH
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O3 --no-cache -o "$STAGE_EMB/nbody" examples/benchmarks/nbody.up
+          "$STAGE_EMB/nbody" | grep -q -- "-0.169075164"
+
+          # Zero-Zig cross-linking to macOS arm64, macOS x86_64, Windows x64, and freestanding wasm32
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O2 --no-cache --target aarch64-macos -o "$STAGE_EMB/hello-mac-arm64" examples/primitives/hello_world.up
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O2 --no-cache --target x86_64-macos -o "$STAGE_EMB/hello-mac-x64" examples/primitives/hello_world.up
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O2 --no-cache --target x86_64-windows-gnu -o "$STAGE_EMB/hello-win.exe" examples/primitives/hello_world.up
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O2 --no-cache --target wasm32 -o "$STAGE_EMB/hello.wasm" examples/primitives/hello_world.up
+          file "$STAGE_EMB/hello-mac-arm64" "$STAGE_EMB/hello-mac-x64" "$STAGE_EMB/hello-win.exe" "$STAGE_EMB/hello.wasm"
+
       - name: Run full test suite with >=95% coverage gate (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          up version
+          up version --verbose
           up test --coverage --min-coverage 95 --no-cache tests/
 
       - name: Run full test suite with >=95% coverage gate (Windows)
@@ -357,13 +390,14 @@ jobs:
           cp -f "$STAGE_DIR/up2" "$HOME/.local/bin/up"
           chmod +x "$HOME/.local/bin/up"
 
-          # Run core, adversarial, memory, regex/json, and networking tests natively on distro
+          # Run core, adversarial, memory, regex/json, backend, and networking tests natively on distro
           "$HOME/.local/bin/up" test --no-cache \
             tests/core_features_test.up \
             tests/builtins_test.up \
             tests/adversarial_stability_test.up \
             tests/memory_unwinding_leak_test.up \
             tests/compress_test.up \
+            tests/llvm_backend_test.up \
             tests/memory_gate_test.up \
             tests/stdlib_ffi_test.up \
             tests/tcp_udp_crypto_test.up \

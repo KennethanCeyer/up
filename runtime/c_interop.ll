@@ -12,10 +12,10 @@
 @up_c_lib_mtx = internal global [64 x i8] zeroinitializer, align 8
 @up_c_lib_cnt = internal global i64 0, align 8
 @up_c_lib_ents = internal global [128 x %UpCLibEnt] zeroinitializer, align 8
-@up_c_lib_names = internal global [128 x [256 x i8]] zeroinitializer, align 1
+@up_c_lib_names = internal global [128 x [512 x i8]] zeroinitializer, align 1
 @up_c_globals = internal global [256 x i64] zeroinitializer, align 8
 
-; === Thread-safe dynamic library cache with `|`-separated fallback chain ===
+; === Thread-safe dynamic library cache with `|`-separated fallback chain and `@reg:<alias>=<path>` registration ===
 
 define internal ptr @up_c_open_lib(ptr %lib_spec) {
 entry:
@@ -24,7 +24,113 @@ entry:
 check_empty:
   %b0 = load i8, ptr %lib_spec
   %isempty = icmp eq i8 %b0, 0
-  br i1 %isempty, label %open_self, label %lock_cache
+  br i1 %isempty, label %open_self, label %check_reg
+check_reg:
+  %is_at = icmp eq i8 %b0, 64
+  br i1 %is_at, label %check_reg_prefix, label %lock_cache
+check_reg_prefix:
+  %p1 = getelementptr i8, ptr %lib_spec, i64 1
+  %b1 = load i8, ptr %p1
+  %ok1 = icmp eq i8 %b1, 114
+  br i1 %ok1, label %chk_r2, label %lock_cache
+chk_r2:
+  %p2 = getelementptr i8, ptr %lib_spec, i64 2
+  %b2 = load i8, ptr %p2
+  %ok2 = icmp eq i8 %b2, 101
+  br i1 %ok2, label %chk_r3, label %lock_cache
+chk_r3:
+  %p3 = getelementptr i8, ptr %lib_spec, i64 3
+  %b3 = load i8, ptr %p3
+  %ok3 = icmp eq i8 %b3, 103
+  br i1 %ok3, label %chk_r4, label %lock_cache
+chk_r4:
+  %p4 = getelementptr i8, ptr %lib_spec, i64 4
+  %b4 = load i8, ptr %p4
+  %ok4 = icmp eq i8 %b4, 58
+  br i1 %ok4, label %reg_parse, label %lock_cache
+reg_parse:
+  %rlen = call i64 @strlen(ptr %lib_spec)
+  br label %reg_eq_loop
+reg_eq_loop:
+  %ri = phi i64 [ 5, %reg_parse ], [ %ri_next, %reg_eq_step ]
+  %rdone = icmp sge i64 %ri, %rlen
+  br i1 %rdone, label %reg_fail, label %reg_eq_chk
+reg_eq_chk:
+  %rp = getelementptr i8, ptr %lib_spec, i64 %ri
+  %rc = load i8, ptr %rp
+  %is_eq = icmp eq i8 %rc, 61
+  br i1 %is_eq, label %reg_found_eq, label %reg_eq_step
+reg_eq_step:
+  %ri_next = add i64 %ri, 1
+  br label %reg_eq_loop
+reg_fail:
+  ret ptr null
+reg_found_eq:
+  %alen = sub i64 %ri, 5
+  %alen_ok = icmp sgt i64 %alen, 0
+  br i1 %alen_ok, label %reg_open, label %reg_fail
+reg_open:
+  %path_off = add i64 %ri, 1
+  %path_p = getelementptr i8, ptr %lib_spec, i64 %path_off
+  %pb0 = load i8, ptr %path_p
+  %path_empty = icmp eq i8 %pb0, 0
+  br i1 %path_empty, label %reg_open_self, label %reg_open_path
+reg_open_self:
+  %hreg_self = call ptr @dlopen(ptr null, i32 1)
+  br label %reg_check_h
+reg_open_path:
+  %hreg_path = call ptr @dlopen(ptr %path_p, i32 1)
+  br label %reg_check_h
+reg_check_h:
+  %hreg = phi ptr [ %hreg_self, %reg_open_self ], [ %hreg_path, %reg_open_path ]
+  %hreg_ok = icmp ne ptr %hreg, null
+  br i1 %hreg_ok, label %reg_store, label %reg_fail
+reg_store:
+  %abuf = alloca [512 x i8], align 1
+  %a_too_big = icmp sgt i64 %alen, 511
+  %acopy = select i1 %a_too_big, i64 511, i64 %alen
+  %asrc = getelementptr i8, ptr %lib_spec, i64 5
+  %amc = call ptr @memcpy(ptr %abuf, ptr %asrc, i64 %acopy)
+  %anul = getelementptr i8, ptr %abuf, i64 %acopy
+  store i8 0, ptr %anul
+  %rlk = call i32 @pthread_mutex_lock(ptr @up_c_lib_mtx)
+  %rcnt = load i64, ptr @up_c_lib_cnt
+  br label %reg_scan
+reg_scan:
+  %rsi = phi i64 [ 0, %reg_store ], [ %rsi_next, %reg_scan_next ]
+  %rs_done = icmp sge i64 %rsi, %rcnt
+  br i1 %rs_done, label %reg_insert, label %reg_scan_body
+reg_scan_body:
+  %rkp = getelementptr [128 x %UpCLibEnt], ptr @up_c_lib_ents, i64 0, i64 %rsi, i32 0
+  %rk = load ptr, ptr %rkp
+  %rcmp = call i32 @strcmp(ptr %rk, ptr %abuf)
+  %rhit = icmp eq i32 %rcmp, 0
+  br i1 %rhit, label %reg_update, label %reg_scan_next
+reg_scan_next:
+  %rsi_next = add i64 %rsi, 1
+  br label %reg_scan
+reg_update:
+  %rhp = getelementptr [128 x %UpCLibEnt], ptr @up_c_lib_ents, i64 0, i64 %rsi, i32 1
+  store ptr %hreg, ptr %rhp
+  %rul0 = call i32 @pthread_mutex_unlock(ptr @up_c_lib_mtx)
+  ret ptr %hreg
+reg_insert:
+  %rroom = icmp slt i64 %rcnt, 128
+  br i1 %rroom, label %reg_do_insert, label %reg_ret_done
+reg_do_insert:
+  %rkslot = getelementptr [128 x [512 x i8]], ptr @up_c_lib_names, i64 0, i64 %rcnt, i64 0
+  %acopy1 = add i64 %acopy, 1
+  %rkmc = call ptr @memcpy(ptr %rkslot, ptr %abuf, i64 %acopy1)
+  %rekp = getelementptr [128 x %UpCLibEnt], ptr @up_c_lib_ents, i64 0, i64 %rcnt, i32 0
+  %rehp = getelementptr [128 x %UpCLibEnt], ptr @up_c_lib_ents, i64 0, i64 %rcnt, i32 1
+  store ptr %rkslot, ptr %rekp
+  store ptr %hreg, ptr %rehp
+  %rncnt = add i64 %rcnt, 1
+  store i64 %rncnt, ptr @up_c_lib_cnt
+  br label %reg_ret_done
+reg_ret_done:
+  %rul1 = call i32 @pthread_mutex_unlock(ptr @up_c_lib_mtx)
+  ret ptr %hreg
 open_self:
   %hs = call ptr @dlopen(ptr null, i32 1)
   ret ptr %hs
@@ -93,9 +199,9 @@ store_found:
   %has_room = icmp slt i64 %cnt, 128
   br i1 %has_room, label %do_store, label %ret_found
 do_store:
-  %k_too_big = icmp sgt i64 %slen, 255
-  %klen = select i1 %k_too_big, i64 255, i64 %slen
-  %kslot = getelementptr [128 x [256 x i8]], ptr @up_c_lib_names, i64 0, i64 %cnt, i64 0
+  %k_too_big = icmp sgt i64 %slen, 511
+  %klen = select i1 %k_too_big, i64 511, i64 %slen
+  %kslot = getelementptr [128 x [512 x i8]], ptr @up_c_lib_names, i64 0, i64 %cnt, i64 0
   %kmc = call ptr @memcpy(ptr %kslot, ptr %lib_spec, i64 %klen)
   %knul = getelementptr i8, ptr %kslot, i64 %klen
   store i8 0, ptr %knul

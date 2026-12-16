@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to package and publish (e.g. v0.1.0)'
+        description: 'Release tag to package and publish (e.g. v0.2.0)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.2.0'
 
 permissions:
   contents: write
@@ -38,20 +38,27 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Install Zig 0.13.0 (LLVM 18 driver)
+      - name: Install Zig 0.13.0 and LLVM 18 / LLD 18 development libraries
         run: |
           mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
           curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
             | tar -xJ -C "$HOME/.local/opt"
           ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends llvm-18-dev liblld-18-dev libzstd-dev zlib1g-dev g++
 
       - name: Install latest released up bootstrap binary
         run: |
           sh ./install.sh
           up version
 
-      - name: Build verified self-hosted Linux x86_64 and cross-compiled platform binaries
+      - name: Build in-process LLVM 18 + LLD 18 backend library (Linux x86_64)
+        run: |
+          bash backend/build_backend.sh dist/lib-linux-x86_64
+          ldd dist/lib-linux-x86_64/libup_llvm.so
+
+      - name: Build verified 3-stage self-hosted Linux x86_64 and cross-compiled platform binaries
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${{ steps.meta.outputs.version }}"
@@ -61,7 +68,7 @@ jobs:
           UP_RUNTIME_DIR="$PWD/runtime" /tmp/up1 build -O2 --no-cache -o /tmp/up2 src/main.up
           UP_RUNTIME_DIR="$PWD/runtime" /tmp/up2 build -O2 --no-cache -o /tmp/up3 src/main.up
           cmp -s /tmp/up2 /tmp/up3
-          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 version
+          UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 version --verbose
 
           # Cross-compile all release targets with the verified compiler
           UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 build -O2 --no-cache --target aarch64-linux-gnu src/main.up -o /tmp/up-linux-aarch64
@@ -69,19 +76,35 @@ jobs:
           UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 build -O2 --no-cache --target x86_64-macos src/main.up -o /tmp/up-darwin-x86_64
           UP_RUNTIME_DIR="$PWD/runtime" /tmp/up3 build -O2 --no-cache --target x86_64-windows-gnu src/main.up -o /tmp/up-windows-x86_64.exe
 
-          mkdir -p dist/release dist/staging/darwin-arm64/bin dist/staging/darwin-x86_64/bin dist/staging/windows-x86_64/bin
+          mkdir -p dist/release \
+            dist/staging/linux-aarch64/bin \
+            dist/staging/darwin-arm64/bin \
+            dist/staging/darwin-x86_64/bin \
+            dist/staging/windows-x86_64/bin
 
-          # 1. Linux x86_64 (.tar.gz + .deb)
-          mkdir -p dist/pkg-linux-x86_64/bin
+          # 1. Linux x86_64 (.tar.gz + .deb) with embedded LLVM 18 + LLD 18 backend
+          mkdir -p dist/pkg-linux-x86_64/bin dist/pkg-linux-x86_64/lib
           cp /tmp/up3 dist/pkg-linux-x86_64/bin/up
           chmod +x dist/pkg-linux-x86_64/bin/up
           cp -R runtime dist/pkg-linux-x86_64/runtime
-          tar -czf "dist/release/up-${TAG}-linux-x86_64.tar.gz" -C dist/pkg-linux-x86_64 bin runtime
+          cp dist/lib-linux-x86_64/libup_llvm.so dist/pkg-linux-x86_64/lib/libup_llvm.so
 
-          mkdir -p dist/deb-amd64/DEBIAN dist/deb-amd64/usr/local/bin dist/deb-amd64/usr/local/share/up
+          # Verify standalone zero-Zig embedded operation before packaging
+          VERIFY_DIR="$(mktemp -d /tmp/up-rel-verify.XXXXXX)"
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded \
+            "$PWD/dist/pkg-linux-x86_64/bin/up" version --verbose | grep -q "libLLVM 18 in-process + lld 18 in-process"
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/dist/pkg-linux-x86_64/runtime" \
+            "$PWD/dist/pkg-linux-x86_64/bin/up" build -O3 --no-cache -o "$VERIFY_DIR/nbody" examples/benchmarks/nbody.up
+          "$VERIFY_DIR/nbody" | grep -q -- "-0.169075164"
+          rm -rf "$VERIFY_DIR"
+
+          tar -czf "dist/release/up-${TAG}-linux-x86_64.tar.gz" -C dist/pkg-linux-x86_64 bin runtime lib
+
+          mkdir -p dist/deb-amd64/DEBIAN dist/deb-amd64/usr/local/bin dist/deb-amd64/usr/local/share/up/lib
           cp /tmp/up3 dist/deb-amd64/usr/local/bin/up
           chmod 755 dist/deb-amd64/usr/local/bin/up
           cp -R runtime dist/deb-amd64/usr/local/share/up/runtime
+          cp dist/lib-linux-x86_64/libup_llvm.so dist/deb-amd64/usr/local/share/up/lib/libup_llvm.so
           cat > dist/deb-amd64/DEBIAN/control <<EOF
           Package: up-lang
           Version: ${VER}
@@ -91,55 +114,38 @@ jobs:
           Maintainer: KennethanCeyer <kenneth@pigno.se>
           Homepage: https://uplang.dev
           Description: Native LLVM 18 programming language compiler and toolchain
-           Self-hosted up compiler, test runner, linter, package manager, profiler, debugger, and LSP.
+           Self-hosted up compiler with embedded in-process LLVM 18 + LLD 18 backend,
+           test runner, linter, package manager, profiler, debugger, and LSP.
           EOF
           dpkg-deb --build --root-owner-group dist/deb-amd64 "dist/release/up-${TAG}-linux-x86_64.deb"
 
-          # 2. Linux aarch64 (.tar.gz + .deb)
-          mkdir -p dist/pkg-linux-aarch64/bin
-          cp /tmp/up-linux-aarch64 dist/pkg-linux-aarch64/bin/up
-          chmod +x dist/pkg-linux-aarch64/bin/up
-          cp -R runtime dist/pkg-linux-aarch64/runtime
-          tar -czf "dist/release/up-${TAG}-linux-aarch64.tar.gz" -C dist/pkg-linux-aarch64 bin runtime
+          # Stage Linux aarch64, macOS arm64/x86_64, and Windows x86_64 for native backend packaging
+          cp /tmp/up-linux-aarch64 dist/staging/linux-aarch64/bin/up
+          chmod +x dist/staging/linux-aarch64/bin/up
+          cp -R runtime dist/staging/linux-aarch64/runtime
 
-          mkdir -p dist/deb-arm64/DEBIAN dist/deb-arm64/usr/local/bin dist/deb-arm64/usr/local/share/up
-          cp /tmp/up-linux-aarch64 dist/deb-arm64/usr/local/bin/up
-          chmod 755 dist/deb-arm64/usr/local/bin/up
-          cp -R runtime dist/deb-arm64/usr/local/share/up/runtime
-          cat > dist/deb-arm64/DEBIAN/control <<EOF
-          Package: up-lang
-          Version: ${VER}
-          Section: devel
-          Priority: optional
-          Architecture: arm64
-          Maintainer: KennethanCeyer <kenneth@pigno.se>
-          Homepage: https://uplang.dev
-          Description: Native LLVM 18 programming language compiler and toolchain
-           Self-hosted up compiler, test runner, linter, package manager, profiler, debugger, and LSP.
-          EOF
-          dpkg-deb --build --root-owner-group dist/deb-arm64 "dist/release/up-${TAG}-linux-aarch64.deb"
-
-          # 3. macOS arm64 & x86_64 (.tar.gz + staging for .dmg)
           cp /tmp/up-darwin-arm64 dist/staging/darwin-arm64/bin/up
           chmod +x dist/staging/darwin-arm64/bin/up
           cp -R runtime dist/staging/darwin-arm64/runtime
-          tar -czf "dist/release/up-${TAG}-darwin-arm64.tar.gz" -C dist/staging/darwin-arm64 bin runtime
 
           cp /tmp/up-darwin-x86_64 dist/staging/darwin-x86_64/bin/up
           chmod +x dist/staging/darwin-x86_64/bin/up
           cp -R runtime dist/staging/darwin-x86_64/runtime
-          tar -czf "dist/release/up-${TAG}-darwin-x86_64.tar.gz" -C dist/staging/darwin-x86_64 bin runtime
 
-          # 4. Windows x86_64 (.zip + staging for .msi)
           cp /tmp/up-windows-x86_64.exe dist/staging/windows-x86_64/bin/up.exe
           cp -R runtime dist/staging/windows-x86_64/runtime
-          (cd dist/staging/windows-x86_64 && zip -rq "../../release/up-${TAG}-windows-x86_64.zip" bin runtime)
 
-      - name: Upload Linux/Archive release files
+      - name: Upload Linux x86_64 release files
         uses: actions/upload-artifact@v4
         with:
-          name: release-base
+          name: release-linux-x86_64
           path: dist/release/*
+
+      - name: Upload Linux aarch64 staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-linux-aarch64
+          path: dist/staging/linux-aarch64
 
       - name: Upload macOS staging
         uses: actions/upload-artifact@v4
@@ -155,17 +161,84 @@ jobs:
           name: staging-windows
           path: dist/staging/windows-x86_64
 
+  package-linux-aarch64:
+    needs: build-binaries
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux aarch64 staging
+        uses: actions/download-artifact@v4
+        with:
+          name: staging-linux-aarch64
+          path: staging
+
+      - name: Build native aarch64 LLVM 18 + LLD 18 backend and package .tar.gz + .deb
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.build-binaries.outputs.tag }}"
+          VER="${{ needs.build-binaries.outputs.version }}"
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends llvm-18-dev liblld-18-dev libzstd-dev zlib1g-dev g++ dpkg-dev
+
+          chmod +x staging/bin/up
+          mkdir -p staging/lib out
+          bash backend/build_backend.sh staging/lib
+          ldd staging/lib/libup_llvm.so
+
+          # Verify standalone zero-Zig embedded operation natively on ARM64 Linux
+          VERIFY_DIR="$(mktemp -d /tmp/up-arm64-verify.XXXXXX)"
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded \
+            "$PWD/staging/bin/up" version --verbose | grep -q "libLLVM 18 in-process + lld 18 in-process"
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/staging/runtime" \
+            "$PWD/staging/bin/up" build -O3 --no-cache -o "$VERIFY_DIR/nbody" examples/benchmarks/nbody.up
+          "$VERIFY_DIR/nbody" | grep -q -- "-0.169075164"
+          rm -rf "$VERIFY_DIR"
+
+          tar -czf "out/up-${TAG}-linux-aarch64.tar.gz" -C staging bin runtime lib
+
+          mkdir -p deb-arm64/DEBIAN deb-arm64/usr/local/bin deb-arm64/usr/local/share/up/lib
+          cp staging/bin/up deb-arm64/usr/local/bin/up
+          chmod 755 deb-arm64/usr/local/bin/up
+          cp -R staging/runtime deb-arm64/usr/local/share/up/runtime
+          cp staging/lib/libup_llvm.so deb-arm64/usr/local/share/up/lib/libup_llvm.so
+          cat > deb-arm64/DEBIAN/control <<EOF
+          Package: up-lang
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: arm64
+          Maintainer: KennethanCeyer <kenneth@pigno.se>
+          Homepage: https://uplang.dev
+          Description: Native LLVM 18 programming language compiler and toolchain
+           Self-hosted up compiler with embedded in-process LLVM 18 + LLD 18 backend,
+           test runner, linter, package manager, profiler, debugger, and LSP.
+          EOF
+          dpkg-deb --build --root-owner-group deb-arm64 "out/up-${TAG}-linux-aarch64.deb"
+          ls -lh out/
+
+      - name: Upload Linux aarch64 release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-aarch64
+          path: out/*
+
   package-macos-dmg:
     needs: build-binaries
     runs-on: macos-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download macOS staging
         uses: actions/download-artifact@v4
         with:
           name: staging-macos
           path: staging
 
-      - name: Verify arm64 binary, build .dmg disk images, and sign/notarize if configured
+      - name: Build native macOS arm64 LLVM 18 + LLD 18 backend, verify standalone mode, and package .tar.gz + .dmg
         env:
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
@@ -174,9 +247,23 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
           TAG="${{ needs.build-binaries.outputs.tag }}"
           chmod +x staging/darwin-arm64/bin/up staging/darwin-x86_64/bin/up
-          UP_RUNTIME_DIR="$PWD/staging/darwin-arm64/runtime" ./staging/darwin-arm64/bin/up version
+
+          # Build embedded LLVM 18 + LLD 18 backend for Apple Silicon arm64
+          brew install llvm@18 lld@18
+          mkdir -p staging/darwin-arm64/lib
+          LLVM_CONFIG="/opt/homebrew/opt/llvm@18/bin/llvm-config" bash backend/build_backend.sh staging/darwin-arm64/lib
+
+          # Verify standalone zero-Zig embedded operation natively on Apple Silicon macOS
+          VERIFY_DIR="$(mktemp -d /tmp/up-mac-verify.XXXXXX)"
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded \
+            "$PWD/staging/darwin-arm64/bin/up" version --verbose | grep -q "libLLVM 18 in-process + lld 18 in-process"
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/staging/darwin-arm64/runtime" \
+            "$PWD/staging/darwin-arm64/bin/up" build -O3 --no-cache -o "$VERIFY_DIR/nbody" examples/benchmarks/nbody.up
+          "$VERIFY_DIR/nbody" | grep -q -- "-0.169075164"
+          rm -rf "$VERIFY_DIR"
 
           # Optional Apple Developer ID codesign setup
           SIGN_READY=0
@@ -191,6 +278,9 @@ jobs:
           fi
 
           mkdir -p out
+          tar -czf "out/up-${TAG}-darwin-arm64.tar.gz" -C staging/darwin-arm64 bin runtime lib
+          tar -czf "out/up-${TAG}-darwin-x86_64.tar.gz" -C staging/darwin-x86_64 bin runtime
+
           for ARCH in arm64 x86_64; do
             STAGE="dmg-${ARCH}"
             mkdir -p "$STAGE/bin"
@@ -200,6 +290,12 @@ jobs:
               codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/bin/up"
             fi
             cp -R "staging/darwin-${ARCH}/runtime" "$STAGE/runtime"
+            if [ -d "staging/darwin-${ARCH}/lib" ]; then
+              cp -R "staging/darwin-${ARCH}/lib" "$STAGE/lib"
+              if [ "$SIGN_READY" = "1" ] && [ -f "$STAGE/lib/libup_llvm.dylib" ]; then
+                codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/lib/libup_llvm.dylib"
+              fi
+            fi
 
             cat > "$STAGE/Install up.command" <<'INSTALL_EOF'
           #!/bin/bash
@@ -212,13 +308,17 @@ jobs:
           chmod +x "$TARGET_BIN/up"
           rm -rf "$TARGET_SHARE/runtime"
           cp -R "$SRC_DIR/runtime" "$TARGET_SHARE/runtime"
+          if [ -d "$SRC_DIR/lib" ]; then
+            rm -rf "$TARGET_SHARE/lib"
+            cp -R "$SRC_DIR/lib" "$TARGET_SHARE/lib"
+          fi
           echo "Installed up to $TARGET_BIN/up"
           echo "Runtime copied to $TARGET_SHARE/runtime"
           if [[ ":$PATH:" != *":$TARGET_BIN:"* ]]; then
             echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc"
             echo "Added $TARGET_BIN to ~/.zshrc (open a new terminal to run up)."
           fi
-          "$TARGET_BIN/up" version || true
+          "$TARGET_BIN/up" version --verbose || true
           INSTALL_EOF
             chmod +x "$STAGE/Install up.command"
 
@@ -227,7 +327,7 @@ jobs:
           =========================
 
           Double-click "Install up.command" to install up into ~/.local/bin/up
-          and copy the LLVM 18 IR runtime to ~/.local/share/up/runtime.
+          and copy the LLVM 18 IR runtime and embedded backend to ~/.local/share/up/.
 
           Website: https://uplang.dev/downloads
           EOF
@@ -254,11 +354,11 @@ jobs:
           done
           ls -lh out/
 
-      - name: Upload macOS DMG packages
+      - name: Upload macOS release packages (.tar.gz + .dmg)
         uses: actions/upload-artifact@v4
         with:
-          name: release-macos-dmg
-          path: out/*.dmg
+          name: release-macos
+          path: out/*
 
   package-windows-msi:
     needs: build-binaries
@@ -273,11 +373,48 @@ jobs:
           name: staging-windows
           path: staging
 
-      - name: Verify up.exe natively on Windows
+      - name: Bundle LLVM 18 + LLD 18 Windows runtime backend and verify zero-Zig standalone compilation
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ needs.build-binaries.outputs.tag }}"
+          New-Item -ItemType Directory -Path "staging\lib" -Force | Out-Null
+          New-Item -ItemType Directory -Path "out" -Force | Out-Null
+
+          # Extract self-contained LLVM-C.dll + LLD 18 linkers from official LLVM 18.1.8 Win64 release
+          $LlvmExe = Join-Path $env:RUNNER_TEMP "LLVM-18.1.8-win64.exe"
+          $LlvmExt = Join-Path $env:RUNNER_TEMP "llvm18-extract"
+          Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/LLVM-18.1.8-win64.exe" -OutFile $LlvmExe -UseBasicParsing
+          & 7z e $LlvmExe "-o$LlvmExt" "bin/LLVM-C.dll" "bin/lld-link.exe" "bin/ld.lld.exe" "bin/wasm-ld.exe" -y | Out-Null
+          foreach ($f in @("LLVM-C.dll", "lld-link.exe", "ld.lld.exe", "wasm-ld.exe")) {
+            $src = Join-Path $LlvmExt $f
+            if (-not (Test-Path $src)) { throw "Missing extracted LLVM 18 file: $f" }
+            Copy-Item -Path $src -Destination (Join-Path "staging\lib" $f) -Force
+          }
+
+          # Verify standalone zero-Zig compilation & execution on Windows with minimal PATH
+          $OrigPath = $env:PATH
+          $env:PATH = "C:\Windows\System32;C:\Windows"
           $env:UP_RUNTIME_DIR = (Resolve-Path "staging\runtime").Path
-          .\staging\bin\up.exe version
+          $env:UP_BACKEND = "embedded"
+          $verOut = & ".\staging\bin\up.exe" version --verbose
+          Write-Host ($verOut -join "`n")
+          if (($verOut -join "`n") -notmatch "libLLVM 18 in-process") {
+            throw "Expected embedded libLLVM 18 backend on Windows"
+          }
+          $TestExe = Join-Path $env:RUNNER_TEMP "nbody_win_standalone.exe"
+          & ".\staging\bin\up.exe" build -O3 --no-cache -o $TestExe examples\benchmarks\nbody.up
+          if ($LASTEXITCODE -ne 0) { throw "Standalone Windows embedded build failed" }
+          $nbodyOut = & $TestExe
+          Write-Host ($nbodyOut -join "`n")
+          if (($nbodyOut -join "`n") -notmatch "-0.169075164") {
+            throw "Unexpected nbody output on standalone Windows build"
+          }
+          $env:PATH = $OrigPath
+          Remove-Item Env:\UP_BACKEND -ErrorAction SilentlyContinue
+
+          # Package Windows .zip with embedded LLVM 18 + LLD 18 backend
+          Compress-Archive -Path "staging\bin", "staging\runtime", "staging\lib" -DestinationPath "out\up-$Tag-windows-x86_64.zip" -Force
 
       - name: Build branded Windows Installer (.msi) with WiX v4 UI Wizard
         shell: pwsh
@@ -304,7 +441,19 @@ jobs:
             $id = "Rt_" + ($_.Name -replace '[^A-Za-z0-9_]', '_')
             "      <Component Id=`"Comp_$id`" Directory=`"RUNTIMEDIR`"><File Id=`"$id`" Source=`"staging\runtime\$($_.Name)`" KeyPath=`"yes`" /></Component>"
           }
-          $RuntimeXml = $RuntimeComps -join "`n"
+          $SysMacComps = Get-ChildItem -Path "staging\runtime\sysroot\macos" -File | ForEach-Object {
+            $id = "SysMac_" + ($_.Name -replace '[^A-Za-z0-9_]', '_')
+            "      <Component Id=`"Comp_$id`" Directory=`"SYSROOTMACDIR`"><File Id=`"$id`" Source=`"staging\runtime\sysroot\macos\$($_.Name)`" KeyPath=`"yes`" /></Component>"
+          }
+          $SysWinComps = Get-ChildItem -Path "staging\runtime\sysroot\windows" -File | ForEach-Object {
+            $id = "SysWin_" + ($_.Name -replace '[^A-Za-z0-9_]', '_')
+            "      <Component Id=`"Comp_$id`" Directory=`"SYSROOTWINDIR`"><File Id=`"$id`" Source=`"staging\runtime\sysroot\windows\$($_.Name)`" KeyPath=`"yes`" /></Component>"
+          }
+          $LibComps = Get-ChildItem -Path "staging\lib" -File | ForEach-Object {
+            $id = "Lib_" + ($_.Name -replace '[^A-Za-z0-9_]', '_')
+            "      <Component Id=`"Comp_$id`" Directory=`"LIBDIR`"><File Id=`"$id`" Source=`"staging\lib\$($_.Name)`" KeyPath=`"yes`" /></Component>"
+          }
+          $AllXml = (@($RuntimeComps) + @($SysMacComps) + @($SysWinComps) + @($LibComps)) -join "`n"
 
           $Wxs = @(
             '<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">',
@@ -321,7 +470,13 @@ jobs:
             '    <StandardDirectory Id="ProgramFiles64Folder">',
             '      <Directory Id="INSTALLFOLDER" Name="up">',
             '        <Directory Id="BINDIR" Name="bin" />',
-            '        <Directory Id="RUNTIMEDIR" Name="runtime" />',
+            '        <Directory Id="LIBDIR" Name="lib" />',
+            '        <Directory Id="RUNTIMEDIR" Name="runtime">',
+            '          <Directory Id="SYSROOTDIR" Name="sysroot">',
+            '            <Directory Id="SYSROOTMACDIR" Name="macos" />',
+            '            <Directory Id="SYSROOTWINDIR" Name="windows" />',
+            '          </Directory>',
+            '        </Directory>',
             '      </Directory>',
             '    </StandardDirectory>',
             '    <ComponentGroup Id="UpFiles">',
@@ -330,16 +485,15 @@ jobs:
             '        <Environment Id="UpPath" Name="PATH" Value="[BINDIR]" Permanent="no" Part="last" Action="set" System="yes" />',
             '        <Environment Id="UpRuntimeEnv" Name="UP_RUNTIME_DIR" Value="[RUNTIMEDIR]" Permanent="no" Part="all" Action="set" System="yes" />',
             '      </Component>',
-            $RuntimeXml,
+            $AllXml,
             '    </ComponentGroup>',
-            '    <Feature Id="MainFeature" Title="up Compiler &amp; Runtime" Level="1">',
+            '    <Feature Id="MainFeature" Title="up Compiler, Embedded LLVM 18/LLD 18 Backend &amp; Runtime" Level="1">',
             '      <ComponentGroupRef Id="UpFiles" />',
             '    </Feature>',
             '  </Package>',
             '</Wix>'
           ) -join "`n"
 
-          New-Item -ItemType Directory -Path out -Force | Out-Null
           Set-Content -Path "up.wxs" -Value $Wxs -Encoding UTF8
           wix build -arch x64 -ext WixToolset.UI.wixext -o "out\up-$Tag-windows-x86_64.msi" up.wxs
 
@@ -349,98 +503,26 @@ jobs:
           }
           Get-ChildItem out\
 
-      - name: Capture real MSI wizard window and verify MSI installation on Windows
+      - name: Verify silent MSI installation and installed standalone up.exe
         shell: pwsh
         run: |
           $Tag = "${{ needs.build-binaries.outputs.tag }}"
           $MsiPath = (Resolve-Path "out\up-$Tag-windows-x86_64.msi").Path
-          New-Item -ItemType Directory -Path shots -Force | Out-Null
-
-          Add-Type -AssemblyName System.Drawing
-          Add-Type -AssemblyName System.Windows.Forms
-          Add-Type @"
-          using System;
-          using System.Text;
-          using System.Runtime.InteropServices;
-          public class WinCap {
-            public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-            [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
-            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-            public static IntPtr FindByTitle(string sub) {
-              IntPtr found = IntPtr.Zero;
-              EnumWindows((h, l) => {
-                if (!IsWindowVisible(h)) return true;
-                var sb = new StringBuilder(256);
-                GetWindowText(h, sb, 256);
-                if (sb.ToString().IndexOf(sub, StringComparison.OrdinalIgnoreCase) >= 0) {
-                  found = h;
-                  return false;
-                }
-                return true;
-              }, IntPtr.Zero);
-              return found;
-            }
-          }
-          "@
-
-          # Launch interactive MSI wizard and capture the real Windows Setup dialog
-          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$MsiPath`"" -PassThru
-          $hwnd = [IntPtr]::Zero
-          for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 300
-            $hwnd = [WinCap]::FindByTitle("up Programming Language")
-            if ($hwnd -ne [IntPtr]::Zero) { break }
-          }
-          if ($hwnd -ne [IntPtr]::Zero) {
-            Start-Sleep -Milliseconds 600
-            [WinCap]::SetForegroundWindow($hwnd) | Out-Null
-            $rect = New-Object WinCap+RECT
-            [WinCap]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
-            $w = $rect.Right - $rect.Left
-            $h = $rect.Bottom - $rect.Top
-            if ($w -gt 100 -and $h -gt 100) {
-              $bmp = New-Object System.Drawing.Bitmap($w, $h)
-              $g = [System.Drawing.Graphics]::FromImage($bmp)
-              $hdc = $g.GetHdc()
-              [WinCap]::PrintWindow($hwnd, $hdc, 2) | Out-Null
-              $g.ReleaseHdc($hdc)
-              $g.Dispose()
-              $bmp.Save("shots\windows_msi_wizard_real.png", [System.Drawing.Imaging.ImageFormat]::Png)
-              $bmp.Dispose()
-              Write-Host "Captured real MSI window (${w}x${h}) -> shots\windows_msi_wizard_real.png"
-            }
-          }
-          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 2
-
-          # Verify actual silent MSI install + installed up.exe execution
           $p2 = Start-Process msiexec.exe -ArgumentList "/i `"$MsiPath`" /qn /l*v msi_test.log" -Wait -PassThru
           if ($p2.ExitCode -ne 0) {
             Get-Content msi_test.log | Select-Object -Last 60
             throw "msiexec silent install failed with exit code $($p2.ExitCode)"
           }
-          & "C:\Program Files\up\bin\up.exe" version
+          & "C:\Program Files\up\bin\up.exe" version --verbose
 
-      - name: Upload Windows MSI package
+      - name: Upload Windows release packages (.zip + .msi)
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows-msi
-          path: out/*.msi
-
-      - name: Upload real Windows MSI screenshot
-        uses: actions/upload-artifact@v4
-        with:
-          name: real-screenshots
-          path: shots/*
-          if-no-files-found: ignore
+          name: release-windows
+          path: out/*
 
   publish-release:
-    needs: [build-binaries, package-macos-dmg, package-windows-msi]
+    needs: [build-binaries, package-linux-aarch64, package-macos-dmg, package-windows-msi]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
