@@ -3,6 +3,7 @@
 // retains the LLVM-C codegen/pass-manager symbols when linked statically into libup_llvm.
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -127,6 +128,65 @@ UP_EXPORT const void* up_llvm_c_anchor(int idx) {
     if (idx < 0 || idx >= n) return nullptr;
     return kSyms[idx];
 }
+#endif
+
+
+#if defined(UP_PORTABLE_LINUX) && !defined(UP_LLD_ONLY)
+// Hidden fallback stubs for optional terminfo (color probe) and libxml2 (Windows .manifest
+// XML merging in lld-link, unused by `up`) so `libup_llvm.so` has zero distro-specific
+// `libxml2.so.{2,16}` or `libtinfo.so.6` runtime dependencies across Linux distributions.
+#define UP_HIDDEN __attribute__((visibility("hidden")))
+
+UP_HIDDEN void (*xmlFree)(void*) = std::free;
+UP_HIDDEN void* cur_term = nullptr;
+
+UP_HIDDEN int setupterm(const char*, int, int* errret) {
+    if (errret != nullptr) *errret = -1;
+    return -1;
+}
+UP_HIDDEN int tigetnum(const char*) { return -1; }
+UP_HIDDEN void* set_curterm(void*) { return nullptr; }
+UP_HIDDEN int del_curterm(void*) { return 0; }
+
+UP_HIDDEN void* xmlReadMemory(const char*, int, const char*, const char*, int) { return nullptr; }
+UP_HIDDEN void* xmlDocGetRootElement(void*) { return nullptr; }
+UP_HIDDEN void* xmlDocSetRootElement(void*, void*) { return nullptr; }
+UP_HIDDEN void* xmlNewDoc(const unsigned char*) { return nullptr; }
+UP_HIDDEN void xmlFreeDoc(void*) {}
+UP_HIDDEN void* xmlNewNs(void*, const unsigned char*, const unsigned char*) { return nullptr; }
+UP_HIDDEN void* xmlCopyNamespace(void*) { return nullptr; }
+UP_HIDDEN void xmlFreeNs(void*) {}
+UP_HIDDEN void* xmlNewProp(void*, const unsigned char*, const unsigned char*) { return nullptr; }
+UP_HIDDEN void* xmlAddChild(void*, void*) { return nullptr; }
+UP_HIDDEN void xmlUnlinkNode(void*) {}
+UP_HIDDEN void xmlFreeNode(void*) {}
+UP_HIDDEN unsigned char* xmlStrdup(const unsigned char* s) {
+    if (s == nullptr) return nullptr;
+    size_t n = std::strlen(reinterpret_cast<const char*>(s));
+    auto* p = static_cast<unsigned char*>(std::malloc(n + 1));
+    if (p != nullptr) std::memcpy(p, s, n + 1);
+    return p;
+}
+UP_HIDDEN int xmlKeepBlanksDefault(int) { return 0; }
+UP_HIDDEN void xmlSetGenericErrorFunc(void*, void*) {}
+UP_HIDDEN void xmlDocDumpFormatMemoryEnc(void*, unsigned char** mem, int* size, const char*, int) {
+    if (mem != nullptr) *mem = nullptr;
+    if (size != nullptr) *size = 0;
+}
+UP_HIDDEN void* xmlNewNode(void*, const unsigned char*) { return nullptr; }
+UP_HIDDEN void* xmlCopyNode(void*, int) { return nullptr; }
+UP_HIDDEN unsigned char* xmlNodeGetContent(void*) { return nullptr; }
+UP_HIDDEN void* xmlHasProp(void*, const unsigned char*) { return nullptr; }
+UP_HIDDEN unsigned char* xmlGetProp(void*, const unsigned char*) { return nullptr; }
+UP_HIDDEN void* xmlSetProp(void*, const unsigned char*, const unsigned char*) { return nullptr; }
+UP_HIDDEN int xmlStrEqual(const unsigned char*, const unsigned char*) { return 0; }
+UP_HIDDEN int xmlStrcmp(const unsigned char*, const unsigned char*) { return -1; }
+UP_HIDDEN void* xmlGetLastError(void) { return nullptr; }
+UP_HIDDEN void xmlResetLastError(void) {}
+UP_HIDDEN void* xmlSearchNs(void*, void*, const unsigned char*) { return nullptr; }
+UP_HIDDEN void xmlSetNs(void*, void*) {}
+UP_HIDDEN void* xmlNewText(const unsigned char*) { return nullptr; }
+UP_HIDDEN void xmlFreeProp(void*) {}
 #endif
 
 } // extern "C"

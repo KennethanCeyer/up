@@ -93,13 +93,37 @@ else
         if [ ! -f "$LIBDIR/libPolly.a" ]; then
             LLVM_LIBS="$(printf '%s' "$LLVM_LIBS" | sed 's/-lPollyISL//g; s/-lPolly//g')"
         fi
-        SYS_LIBS="$($LLVM_CFG --system-libs --link-static)"
-        $CXX -std=c++17 -O2 -fPIC -shared \
+        # Strip distro-fragile optional deps (-lxml2, -ltinfo) satisfied by hidden stubs in
+        # up_llvm_backend.cpp, and statically archive libz.a / libzstd.a / libstdc++ when available
+        # so libup_llvm.so runs cleanly across Ubuntu, Debian, Fedora, and Arch with only base glibc.
+        SYS_LIBS="$($LLVM_CFG --system-libs --link-static | sed 's/-lxml2//g; s/-ltinfo//g')"
+        ARCH_TRIPLET="$(uname -m)-linux-gnu"
+        for zcand in "/usr/lib/${ARCH_TRIPLET}/libz.a" /usr/lib/libz.a /usr/lib64/libz.a; do
+            if [ -f "$zcand" ]; then
+                SYS_LIBS="$(printf '%s' "$SYS_LIBS" | sed "s|-lz\b|$zcand|g")"
+                break
+            fi
+        done
+        for zscand in "/usr/lib/${ARCH_TRIPLET}/libzstd.a" /usr/lib/libzstd.a /usr/lib64/libzstd.a; do
+            if [ -f "$zscand" ]; then
+                SYS_LIBS="$(printf '%s' "$SYS_LIBS" | sed "s|-lzstd\b|$zscand|g")"
+                break
+            fi
+        done
+        $CXX -std=c++17 -O2 -fPIC -shared -DUP_PORTABLE_LINUX \
+            -static-libstdc++ -static-libgcc \
             $CXXFLAGS $EXTRA_INC "$SRC" \
             $LDFLAGS $EXTRA_LIB \
             -Wl,--start-group $LLD_LIBS $LLVM_LIBS -Wl,--end-group \
-            $SYS_LIBS -Wl,--as-needed -Wl,-z,defs -Wl,--export-dynamic \
+            -Wl,--as-needed $SYS_LIBS -Wl,--exclude-libs,libz.a:libzstd.a:libstdc++.a:libgcc.a:libgcc_eh.a -Wl,-z,defs -Wl,--export-dynamic \
             -o "$OUT"
+        if command -v ldd >/dev/null 2>&1; then
+            ldd "$OUT"
+            if ldd "$OUT" | grep -E "libxml2|libtinfo|libzstd|libz\.so|libstdc\+\+" >/dev/null 2>&1; then
+                echo "error: $OUT still dynamically depends on non-base Linux libraries" >&2
+                exit 1
+            fi
+        fi
     fi
     ls -lh "$OUT"
 fi
