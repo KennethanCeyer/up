@@ -186,7 +186,9 @@ entry:
   %big = icmp sgt i64 %cl0, 2147483647
   %cl = select i1 %big, i64 2147483647, i64 %cl0
   %l32 = trunc i64 %cl to i32
-  %r32 = call i32 @send(i64 %s64, ptr %buf, i32 %l32, i32 %flags)
+  ; Mask Linux-only MSG_NOSIGNAL (0x4000) and MSG_MORE (0x8000) which Winsock rejects with WSAEOPNOTSUPP
+  %wflags = and i32 %flags, -49153
+  %r32 = call i32 @send(i64 %s64, ptr %buf, i32 %l32, i32 %wflags)
   %r64 = sext i32 %r32 to i64
   ret i64 %r64
 }
@@ -199,7 +201,8 @@ entry:
   %big = icmp sgt i64 %cl0, 2147483647
   %cl = select i1 %big, i64 2147483647, i64 %cl0
   %l32 = trunc i64 %cl to i32
-  %r32 = call i32 @recvfrom(i64 %s64, ptr %buf, i32 %l32, i32 %flags, ptr %src, ptr %srclen)
+  %wflags = and i32 %flags, -49153
+  %r32 = call i32 @recvfrom(i64 %s64, ptr %buf, i32 %l32, i32 %wflags, ptr %src, ptr %srclen)
   %r64 = sext i32 %r32 to i64
   ret i64 %r64
 }
@@ -212,7 +215,8 @@ entry:
   %big = icmp sgt i64 %cl0, 2147483647
   %cl = select i1 %big, i64 2147483647, i64 %cl0
   %l32 = trunc i64 %cl to i32
-  %r32 = call i32 @sendto(i64 %s64, ptr %buf, i32 %l32, i32 %flags, ptr %dst, i32 %dstlen)
+  %wflags = and i32 %flags, -49153
+  %r32 = call i32 @sendto(i64 %s64, ptr %buf, i32 %l32, i32 %wflags, ptr %dst, i32 %dstlen)
   %r64 = sext i32 %r32 to i64
   ret i64 %r64
 }

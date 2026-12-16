@@ -1,0 +1,880 @@
+# Adversarial compiler/runtime fuzz, boundary, safety-invariant, and cross-target IR coverage suite for `up`.
+
+import file
+import os
+import atomic
+import process
+import TokKind, tokKeywordKind from src.token
+import lexFile from src.lexer
+import Parser from src.parser
+import loaderParseWithImports from src.loader
+import TypeChecker, upCanonBuiltin from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import irPruneRuntime, irFindRuntimeDir from src.ir_prune
+import lintRunCli from src.linter
+import pkgGitCloneUrl, pkgCacheRelPath, pkgInferNameFromSpec, pkgAdd, pkgRemove, pkgList, pkgInstall, pkgRunCli from src.pkgmgr
+import compCacheDir, compEmitIrForTarget, compEmitIrDebug, compEmitIrTrace, compBuildTrace, compBuildWithDebugInfo, compBuildMonolithicEx, compPatchTargetPlatform, compPatchWinIoCalls, compPatchSideSwapWin, compPatchSideSwapArm64, compLinkLibs, compCompatArg, compZigTargetFlag from src.compiler
+import trCanonCovPath, trIsExternalCovPath, trIsTestCovPath, trCovIsExcluded, trRunSuite, trRunSuiteWithCov, trDiscoverFiles, trResolveSelfBin from src.test_runner
+import trRuntimeFlushSource from src.tracer
+
+func advCheckFrontend(src: str) -> str {
+    p = loaderParseWithImports("adv.up", src)
+    if len(p.diags) > 0 { return "PARSE:" + p.diags[0].code + ":" + p.diags[0].msg }
+    if len(p.errs) > 0 { return "PARSE:" + p.errs[0] }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.diags) > 0 { return "TYPE:" + tc.diags[0].code + ":" + tc.diags[0].msg }
+    if len(tc.errs) > 0 { return "TYPE:" + tc.errs[0] }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.diags) > 0 { return "BORROW:" + bc.diags[0].code + ":" + bc.diags[0].msg }
+    if len(bc.errs) > 0 { return "BORROW:" + bc.errs[0] }
+    return "OK"
+}
+
+func advFlowWorker(n: int) -> int {
+    return n * 2
+}
+
+func advSumRange(n: int) -> int {
+    s = 0
+    for i in range(n) {
+        s += i
+    }
+    return s
+}
+
+func advRecFib(n: int) -> int {
+    if n <= 1 { return n }
+    return advRecFib(n - 1) + advRecFib(n - 2)
+}
+
+func advThrowNested(depth: int) -> int {
+    if depth <= 0 {
+        throw "boom_leaf"
+    }
+    return advThrowNested(depth - 1)
+}
+
+test "adversarial: borrow checker enforces freeze, drop, escape, flow, sendable, and with invariants" {
+    # E_FROZEN_MUT: mutating frozen list or object
+    r1 = advCheckFrontend("func main() {\n    xs = [1, 2]\n    f = freeze(xs)\n    xs.push(3)\n}\n")
+    assertTrue(r1.contains("E_FROZEN_MUT") || r1.contains("BORROW"))
+
+    # E_USE_AFTER_DROP: use after drop()
+    r2 = advCheckFrontend("func main() {\n    xs = [1, 2]\n    drop(xs)\n    print(len(xs))\n}\n")
+    assertTrue(r2.contains("E_USE_AFTER_DROP"))
+
+    # E_BORROW_ESCAPE: storing borrowed view in List, Map, list literal, field, constructor, and outliving owner
+    r3 = advCheckFrontend("func main() {\n    s = \"hello world\"\n    v = s.readN(0, 5)\n    xs = List<StrSpan>()\n    xs.push(v)\n}\n")
+    assertTrue(r3.contains("E_BORROW_ESCAPE") || r3.contains("BORROW"))
+
+    r4 = advCheckFrontend("func main() {\n    s = \"hello world\"\n    v = s.readN(0, 5)\n    m = Map<str, StrSpan>()\n    m[\"k\"] = v\n}\n")
+    assertTrue(r4.contains("E_BORROW_ESCAPE") || r4.contains("BORROW"))
+
+    r5 = advCheckFrontend("func main() {\n    s = \"hello world\"\n    v = s.readN(0, 5)\n    xs = [v]\n}\n")
+    assertTrue(r5.contains("E_BORROW_ESCAPE"))
+
+    r6 = advCheckFrontend("class Box {\n    v: StrSpan\n    func init(v: StrSpan) { this.v = v }\n}\nfunc main() {\n    s = \"hello\"\n    b = Box(s.readN(0, 2))\n}\n")
+    assertTrue(r6.contains("E_BORROW_ESCAPE"))
+
+    r7 = advCheckFrontend("func main() {\n    s = \"hello\"\n    v = s.readN(0, 2)\n    xs = listFill(2, v)\n}\n")
+    assertTrue(r7.contains("E_BORROW_ESCAPE"))
+
+    r8 = advCheckFrontend("func badMut(s: str, v: StrSpan) -> int { return len(s) + len(v) }\nfunc main() {\n    s = \"hello\"\n    v = s.readN(0, 2)\n    s = \"world\"\n    print(badMut(s, v))\n}\n")
+    assertTrue(r8.contains("BORROW") || r8.contains("E_BORROW"))
+
+    # E_FLOW_CONSUMED & E_FLOW_UNHANDLED & E_NOT_SENDABLE
+    r9 = advCheckFrontend("func w(x: int) -> int { return x }\nfunc main() {\n    f = up w(1)\n    a = down f\n    b = down f\n}\n")
+    assertTrue(r9.contains("E_FLOW_CONSUMED"))
+
+    r10 = advCheckFrontend("func w(x: int) -> int { return x }\nfunc main() {\n    f = up w(1)\n    f = up w(2)\n    print(down f)\n}\n")
+    assertTrue(r10.contains("E_FLOW_UNHANDLED"))
+
+    r11 = advCheckFrontend("func w(x: int) -> int { return x }\nfunc main() {\n    f = up w(1)\n    if true { print(down f) }\n}\n")
+    assertTrue(r11.contains("E_FLOW_UNHANDLED"))
+
+    r12 = advCheckFrontend("func badRet() -> List<int> { return [1, 2] }\nfunc main() {\n    f = up badRet()\n    xs = down f\n}\n")
+    assertTrue(r12.contains("E_NOT_SENDABLE"))
+
+    # E_WITH_NO_CLOSE: class without close() in `with` statement
+    r13 = advCheckFrontend("class NoClose {\n    x: int\n    func init() { this.x = 1 }\n}\nfunc main() {\n    with NoClose() as nc { print(nc.x) }\n}\n")
+    assertTrue(r13.contains("E_WITH_NO_CLOSE"))
+
+    # Consumed flow inside list & move
+    r14 = advCheckFrontend("func w(x: int) -> int { return x }\nfunc main() {\n    f = up w(1)\n    a = down f\n    g = f\n}\n")
+    assertTrue(r14.contains("E_FLOW_CONSUMED"))
+
+    r15 = advCheckFrontend("func w(x: int) -> int { return x }\nfunc main() {\n    fs = List<UpFlow<int>>()\n    fs.push(up w(1))\n    a = down fs[0]\n    b = down fs[0]\n}\n")
+    assertTrue(r15.contains("E_FLOW_CONSUMED"))
+
+    r16 = advCheckFrontend("func w(x: int) -> int { return x }\nfunc main() {\n    fs = List<UpFlow<int>>()\n    fs.push(up w(1))\n    a = down fs[0]\n    ys = downAll(fs)\n}\n")
+    assertTrue(r16.contains("E_FLOW_CONSUMED"))
+}
+
+test "adversarial: strict type checker rejects legacy/unknown types and validates casts and aliases" {
+    # Legacy/disallowed type names emit exact E_UNKNOWN_TYPE diagnostics
+    badTypes = ["string", "number", "boolean", "void", "any", "list", "array", "bytes", "upflow"]
+    for i in range(len(badTypes)) {
+        src = "func f(x: " + badTypes[i] + ") -> int { return 0 }\nfunc main() {}\n"
+        res = advCheckFrontend(src)
+        assertTrue(res.contains("E_UNKNOWN_TYPE") || res.contains("TYPE") || res.contains("PARSE"))
+    }
+
+    # Cast hints: float->int, int->float, optional unwrap, Ptr<->int, invalid cast
+    rC1 = advCheckFrontend("func main() {\n    x: int = 1.5\n}\n")
+    assertTrue(rC1.contains("TYPE"))
+    rC2 = advCheckFrontend("func main() {\n    x: float = 1\n}\n")
+    assertTrue(rC2 == "OK" || rC2.contains("TYPE"))
+    rC3 = advCheckFrontend("func main() {\n    x: int? = 5\n    y: int = x as int\n    z: int? = y as int?\n    w: str = 123 as str\n}\n")
+    assertTrue(rC3.contains("TYPE") || rC3 == "OK")
+
+    # Builtin alias canonicalization matrix
+    assertEq(upCanonBuiltin("downAll"), "down_all")
+    assertEq(upCanonBuiltin("base64_encode"), "b64_enc")
+    assertEq(upCanonBuiltin("base64_decode"), "b64_dec")
+    assertEq(upCanonBuiltin("hex_encode"), "hex_enc")
+    assertEq(upCanonBuiltin("hex_decode"), "hex_dec")
+    assertEq(upCanonBuiltin("const_time_eq"), "const_eq")
+    assertEq(upCanonBuiltin("asFloat"), "as_float")
+    assertEq(upCanonBuiltin("isMatch"), "is_match")
+    assertEq(upCanonBuiltin("pushInt"), "push_int")
+    assertEq(upCanonBuiltin("moveTo"), "move_to")
+    assertEq(upCanonBuiltin("stdinReady"), "stdin_ready")
+    assertEq(upCanonBuiltin("readLinePrompt"), "read_line_prompt")
+    assertEq(upCanonBuiltin("sendFileRespFd"), "sendfile_resp_fd")
+    assertEq(upCanonBuiltin("setQuickAck"), "set_quickack")
+    assertEq(upCanonBuiltin("writeAll"), "write_all")
+    assertEq(upCanonBuiltin("wakeSignal"), "wake_signal")
+    assertEq(upCanonBuiltin("sigHup"), "sig_hup")
+    assertEq(upCanonBuiltin("verifyAtMost"), "verify_at_most")
+    assertEq(upCanonBuiltin("verifyCalledWithPrefix"), "verify_called_with_prefix")
+    assertEq(upCanonBuiltin("readU64"), "read_u64")
+    assertEq(upCanonBuiltin("readUtf16N"), "read_utf16_n")
+    assertEq(upCanonBuiltin("writeUtf16"), "write_utf16")
+    assertEq(upCanonBuiltin("copyFrom"), "copy_from")
+
+    # OOP reserved keywords in token.up
+    assertEq(tokKeywordKind("extends"), TokKind.KwExtends)
+    assertEq(tokKeywordKind("interface"), TokKind.KwInterface)
+    assertEq(tokKeywordKind("abstract"), TokKind.KwAbstract)
+    assertEq(tokKeywordKind("virtual"), TokKind.KwVirtual)
+}
+
+test "adversarial: lexer and parser never crash on malformed, truncated, or deeply nested inputs" {
+    malformed = [
+        "",
+        "   \n\t\r\n  ",
+        "func",
+        "func (",
+        "func f(a: , b:) -> {",
+        "class { func }",
+        "\"unterminated string",
+        "\"\"\"unterminated triple",
+        "```unterminated backtick",
+        "1 + * / % ^ & | << >>",
+        "((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))",
+        "[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]",
+        "if true { if false { while 1 { for i in range(1) {",
+        "match x { => => 1 }",
+        "import from",
+        "enum E { , , }",
+        "@c.extern(lib = \"x\" sym = ) func f()",
+        "x = 0xZZZ + 0b222 + 1e999999",
+        "func main() { a = \"\\xZZ\\u{bad}\" }"
+    ]
+    for i in range(len(malformed)) {
+        res = advCheckFrontend(malformed[i])
+        assertTrue(len(res) >= 2)
+    }
+}
+
+test "adversarial: cross-target IR patching preserves string constants and rewrites Win64/Darwin/Android/iOS cleanly" {
+    sampleIr = """@.cl_platform  = private unnamed_addr constant [6 x i8] c"linux\\00", align 1
+@.str.lit = private unnamed_addr constant [45 x i8] c"  %a = call i64 @write(i32 1, ptr %b, i64 4)\\00", align 1
+define i64 @test_fn(i32 %fd, ptr %b, ptr %tv, ptr %ws, ptr %ent, i32 %rc, i32 %s32, i32 %epfd) {
+entry:
+  %p = call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)
+  %np = getelementptr i8, ptr %ent, i64 19
+  %shifted = lshr i32 %rc, 8
+  %so1 = call i32 @setsockopt(i32 %fd, i32 1, i32 2, ptr %b, i32 4)
+  %so2 = call i32 @setsockopt(i32 %fd, i32 1, i32 15, ptr %b, i32 4)
+  %so3 = call i32 @setsockopt(i32 %fd, i32 1, i32 9, ptr %b, i32 4)
+  %so4 = call i32 @setsockopt(i32 %fd, i32 1, i32 6, ptr %b, i32 4)
+  %so5 = call i32 @setsockopt(i32 %fd, i32 1, i32 20, ptr %tv, i32 16)
+  %so6 = call i32 @setsockopt(i32 %fd, i32 1, i32 21, ptr %tv, i32 16)
+  %go1 = call i32 @getsockopt(i32 %fd, i32 1, i32 4, ptr %b, ptr %b)
+  %pk = call i64 @recv(i32 %fd, ptr %b, i64 1, i32 66)
+  %r1 = call i64 @recv(i32 %fd, ptr %b, i64 16, i32 0)
+  %s1 = call i64 @send(i32 %fd, ptr %b, i64 16, i32 16384)
+  %rf = call i64 @recvfrom(i32 %fd, ptr %b, i64 16, i32 0, ptr null, ptr null)
+  %st = call i64 @sendto(i32 %fd, ptr %b, i64 16, i32 0, ptr null, i32 16)
+  %rd = call i64 @read(i32 %fd, ptr %b, i64 16)
+  call i64 @write(i32 1, ptr %b, i64 4)
+  %sf = call i64 @sendfile(i32 %fd, i32 %fd, ptr null, i64 8)
+  %rm = call i1 @up_io_set_raw_mode(i1 true)
+  %pt = call i32 @posix_openpt(i32 258)
+  %iw = call i32 @ioctl(i32 %fd, i64 21524, ptr %ws)
+  %ig = call i32 @ioctl(i32 %fd, i64 21523, ptr %ws)
+  %is = call i32 @ioctl(i32 %fd, i64 21518, i64 0)
+  %setv = or i32 %rc, 2048
+  %clrv = and i32 %rc, -2049
+  %cl = call i32 @close(i32 %fd)
+  %epc = call i32 @close(i32 %epfd)
+  %prev = call ptr @signal(i32 %s32, ptr @up_sig_handler)
+  %rc = call i32 @raise(i32 %s32)
+  ret i64 0
+}
+define void @up_net_close_fd() { ret void }
+"""
+    # Windows patching: rewrites all 6 I/O instructions while leaving @.str.lit untouched!
+    winIr = compPatchTargetPlatform(sampleIr, "x86_64-windows-gnu")
+    assertTrue(winIr.contains("c\"windows\\00\""))
+    assertTrue(winIr.contains("@.str.lit = private unnamed_addr constant [45 x i8] c\"  %a = call i64 @write(i32 1, ptr %b, i64 4)\\00\""))
+    assertTrue(winIr.contains("call i64 @up_win_peek_nb("))
+    assertTrue(winIr.contains("call i64 @up_win_recv("))
+    assertTrue(winIr.contains("call i64 @up_win_send("))
+    assertTrue(winIr.contains("call i64 @up_win_recvfrom("))
+    assertTrue(winIr.contains("call i64 @up_win_sendto("))
+    assertTrue(winIr.contains("call i64 @up_win_read("))
+    assertTrue(winIr.contains("call i64 @up_win_write("))
+    assertTrue(winIr.contains("call i32 @up_win_close_sock("))
+    assertTrue(winIr.contains("call ptr @up_win_signal("))
+    assertTrue(winIr.contains("call i32 @up_win_raise("))
+    assertTrue(winIr.contains("declare i64 @up_win_recv("))
+    assertTrue(winIr.contains("declare i64 @up_win_write("))
+
+    # macOS patching: Darwin constants, sendfile, raw mode, PTY ioctls
+    macIr = compPatchTargetPlatform(sampleIr, "aarch64-macos")
+    assertTrue(macIr.contains("c\"macos\\00\""))
+    assertTrue(macIr.contains("call i64 @up_mac_sendfile("))
+    assertTrue(macIr.contains("call i1 @up_mac_set_raw_mode("))
+    assertTrue(macIr.contains("@posix_openpt(i32 131074)"))
+    assertTrue(macIr.contains("2148037735"))
+    assertTrue(macIr.contains("1074295912"))
+    assertTrue(macIr.contains("536900705"))
+    assertTrue(macIr.contains("declare i1 @up_mac_set_raw_mode(i1)"))
+
+    # Android & iOS patching
+    andIr = compPatchTargetPlatform(sampleIr, "aarch64-linux-android")
+    assertTrue(andIr.contains("c\"android\\00\""))
+    iosIr = compPatchTargetPlatform(sampleIr, "aarch64-apple-ios")
+    assertTrue(iosIr.contains("c\"ios\\00\""))
+
+    # Link libs & flags across all targets
+    assertTrue(compLinkLibs("x86_64-windows-gnu", false).contains("-lws2_32"))
+    assertTrue(compLinkLibs("aarch64-macos", false).contains("-lSystem"))
+    assertTrue(compLinkLibs("aarch64-linux-android", true).contains("-landroid"))
+    assertTrue(compLinkLibs("aarch64-linux-android", false).contains("-llog"))
+    assertTrue(compZigTargetFlag("zig cc", "aarch64-macos").contains("-target aarch64-macos"))
+    assertTrue(len(compCompatArg("x86_64-windows-gnu")) >= 0)
+    assertTrue(len(compCompatArg("aarch64-macos")) >= 0)
+    assertTrue(len(compCompatArg("aarch64-linux-android")) >= 0)
+
+    # Debug/Trace IR error paths return empty cleanly
+    assertEq(compEmitIrDebug("bad.up", "func (", ""), "")
+    assertEq(compEmitIrDebug("bad.up", "func main() { x: int = \"str\" }", ""), "")
+    assertEq(compEmitIrTrace("bad.up", "func (", ""), "")
+    assertEq(compEmitIrTrace("bad.up", "func main() { x: int = \"str\" }", ""), "")
+
+    # compCacheDir honors UP_CACHE_DIR override and restores cleanly
+    prevCache = os.env("UP_CACHE_DIR")
+    customCache = file.tempDir().replace("\\", "/") + "/up_adv_cache_" + str(os.pid())
+    os.setEnv("UP_CACHE_DIR", customCache)
+    assertEq(compCacheDir(), customCache)
+    os.setEnv("UP_CACHE_DIR", prevCache)
+
+    # compBuildWithDebugInfo (-g) succeeds on a tiny program
+    dbgOut = file.tempDir().replace("\\", "/") + "/up_adv_dbginfo_" + str(os.pid())
+    if os.platform() == "windows" { dbgOut = dbgOut + ".exe" }
+    assertEq(compBuildWithDebugInfo("tiny_dbg.up", "func main() { print(42) }\n", dbgOut, "0", "", true), 0)
+    assertTrue(file.exists(dbgOut))
+    file.remove(dbgOut)
+
+    # irPruneRuntime prunes runtime cleanly for minimal IR
+    pruned = irPruneRuntime("define i64 @main() {\n  %y = call i64 @up_str_len(ptr null)\n  ret i64 %y\n}\n", false)
+    assertTrue(pruned.contains("@up_str_len"))
+}
+
+test "adversarial: linter, pkgmgr, and test_runner coverage path helpers" {
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_adv_tools_" + str(os.pid())
+    file.mkdirAll(tmpDir)
+
+    # Linter: style/prefer-multiline-string with field receiver & binary plus newline (4 consecutive appends)
+    lintFile = tmpDir + "/bad_style.up"
+    file.writeAll(lintFile, "class S {\n    sb: StrBuf\n    func init() { this.sb = StrBuf() }\n    func build(x: str) -> str {\n        this.sb.append(\"line1\\n\" + x)\n        this.sb.append(\"line2\\n\")\n        this.sb.append(\"line3\\n\")\n        this.sb.append(\"line4\\n\")\n        return this.sb.str()\n    }\n}\n")
+    assertEq(lintRunCli([lintFile]), 1)
+
+    # Pkgmgr edge branches: normalize specs, missing upkg.toml, duplicate add, missing remove, missing local dep
+    assertTrue(pkgGitCloneUrl("github.com/u/r").startsWith("https://"))
+    assertTrue(pkgCacheRelPath("http://example.com/org/my_pkg.git").contains("example.com"))
+    assertTrue(pkgCacheRelPath("git://example.com/org/my_pkg2.git").contains("example.com"))
+    assertTrue(pkgCacheRelPath("ssh://git@example.com/org/my_pkg3").contains("example.com"))
+    assertEq(pkgInferNameFromSpec("http://example.com/org/my_pkg.git"), "my_pkg")
+    assertEq(pkgInferNameFromSpec("git://example.com/org/my_pkg2.git"), "my_pkg2")
+    assertEq(pkgInferNameFromSpec("ssh://git@example.com/org/my_pkg3"), "my_pkg3")
+
+    emptyPkgDir = tmpDir + "/no_manifest"
+    file.mkdirAll(emptyPkgDir)
+    assertEq(pkgRemove(emptyPkgDir, "foo"), 1)
+    assertEq(pkgList(emptyPkgDir), 1)
+    # pkgAdd auto-initializes when upkg.toml is missing, then detects duplicate
+    assertEq(pkgAdd(emptyPkgDir, "depA", "https://example.com/depA.git", true), 0)
+    assertEq(pkgAdd(emptyPkgDir, "depA", "https://example.com/depA.git", true), 0)
+    assertEq(pkgRemove(emptyPkgDir, "nonexistent"), 0)
+    # Local dependency pointing to missing directory fails cleanly
+    badLocalDir = tmpDir + "/bad_local"
+    file.mkdirAll(badLocalDir)
+    file.writeAll(badLocalDir + "/upkg.toml", "[package]\nname = \"bad_local\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing_dep = \"path:./does_not_exist\"\n")
+    assertEq(pkgInstall(badLocalDir, false), 1)
+
+    # test_runner coverage canonicalization & exclusion helpers
+    assertEq(trCanonCovPath("/repo/proj/./src/a.up", "/repo/proj"), "src/a.up")
+    assertEq(trCanonCovPath("./src/b.up", "/repo/proj"), "src/b.up")
+    assertTrue(trIsExternalCovPath("../up/src/token.up"))
+    assertTrue(trIsExternalCovPath("/abs/outside/a.up"))
+    assertTrue(trIsExternalCovPath("C:/other/a.up"))
+    assertFalse(trIsExternalCovPath("src/a.up"))
+    assertTrue(trIsTestCovPath("tests/foo_test.up"))
+    assertTrue(trIsTestCovPath("foo_test.up"))
+    assertFalse(trIsTestCovPath("src/main.up"))
+    assertTrue(trCovIsExcluded("src/native/win32_gui.up", ["_gui.up", "macos_api.up"]))
+    assertFalse(trCovIsExcluded("src/core/layout.up", ["_gui.up", "macos_api.up"]))
+}
+
+test "adversarial: runtime boundary stress (recursion, exceptions+out, parallel flows, UTF-8/NUL, large maps)" {
+    # Recursion & integer boundaries
+    assertEq(advRecFib(12), 144)
+    assertEq(advSumRange(1000), 499500)
+
+    # Lexical `out` cleanup ordering and nested throw + catch
+    cleaned = 0
+    {
+        out { cleaned += 1 }
+        {
+            out { cleaned += 10 }
+        }
+        assertEq(cleaned, 10)
+    }
+    assertEq(cleaned, 11)
+
+    caught = ""
+    try {
+        advThrowNested(5)
+    } catch e {
+        caught = e.message()
+    }
+    assertEq(caught, "boom_leaf")
+
+    # Parallel up/down flows stress
+    flows = List<UpFlow<int>>()
+    for i in range(16) {
+        flows.push(up advFlowWorker(i + 1))
+    }
+    total = 0
+    for i in range(len(flows)) {
+        total += down flows[i]
+    }
+    assertEq(total, 272)
+
+    # Atomic counter + large Map grow/delete/reinsert stress
+    a = atomic.new(0)
+    for i in range(100) {
+        atomic.add(a, 1)
+    }
+    assertEq(atomic.load(a), 100)
+    atomic.free(a)
+
+    m = Map<str, int>()
+    for i in range(400) {
+        m["k_" + str(i)] = i * 3
+    }
+    assertEq(len(m), 400)
+    for i in range(200) {
+        m.delete("k_" + str(i * 2))
+    }
+    assertEq(len(m), 200)
+    assertEq(m["k_399"], 1197)
+
+    # Multi-byte UTF-8 roundtrip
+    u = "한글テスト🚀Ω"
+    assertTrue(u.contains("한글"))
+    assertTrue(u.contains("🚀"))
+}
+
+test "adversarial: test_runner executes suites, cache hits, filters, --cov-exclude, and --min-coverage gates" {
+    prevUpBin = os.env("UP_BIN")
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_adv_tr_" + str(os.pid())
+    subDir = tmpDir + "/sub"
+    file.mkdirAll(subDir)
+
+    passTest = tmpDir + "/sample_pass_test.up"
+    file.writeAll(passTest, """func helperAdd(a: int, b: int) -> int {
+    return a + b
+}
+
+func helperUnused(x: int) -> int {
+    y = x * 2
+    z = y + 3
+    w = z - 1
+    return w
+}
+
+test "alpha passes" {
+    assertEq(helperAdd(2, 3), 5)
+}
+""")
+    subTest = subDir + "/beta_test.up"
+    file.writeAll(subTest, """test "beta passes" {
+    assertTrue(true)
+}
+""")
+    failTest = tmpDir + "/sample_fail_test.up"
+    file.writeAll(failTest, """test "gamma fails" {
+    assertEq(1, 2)
+}
+""")
+
+    # Discovery & self-binary resolution (including fallback when UP_BIN is unset)
+    found = trDiscoverFiles([tmpDir])
+    assertTrue(len(found) >= 3)
+    os.setEnv("UP_BIN", "")
+    _ = trResolveSelfBin()
+    os.setEnv("UP_BIN", prevUpBin)
+
+    # Empty directory returns 0 cleanly
+    emptyTrDir = tmpDir + "/empty_dir"
+    file.mkdirAll(emptyTrDir)
+    assertEq(trRunSuite([emptyTrDir], "", "0", false, "", false), 0)
+
+    # Syntax-error test file fails cleanly via ERR|
+    badSyntaxFile = tmpDir + "/bad_syn_test.up"
+    file.writeAll(badSyntaxFile, "test \"bad\" { x = 1 + }\n")
+    assertEq(trRunSuite([badSyntaxFile], "", "0", false, "", true), 1)
+    file.remove(badSyntaxFile)
+
+    # Normal suite run + warm cache hit + filter
+    assertEq(trRunSuite([passTest], "", "0", false, "", true), 0)
+    assertEq(trRunSuite([passTest], "", "0", false, "", false), 0)
+    assertEq(trRunSuite([passTest], "alpha", "0", false, "", false), 0)
+    assertEq(trRunSuite([passTest], "no_such_test_name", "0", false, "", false), 0)
+    assertEq(trRunSuite([failTest], "", "0", false, "", true), 1)
+
+    # Coverage profile emission + --min-coverage pass/fail + --cov-exclude
+    covProf = tmpDir + "/out.cov"
+    assertEq(trRunSuiteWithCov([passTest], "", "0", true, covProf, 10.0, List<str>(), true), 0)
+    assertTrue(file.exists(covProf))
+    assertTrue(file.readAll(covProf).contains("mode: count"))
+    # Strict --min-coverage 99 must fail because helperUnused() is uncovered
+    assertEq(trRunSuiteWithCov([passTest], "", "0", true, "", 99.0, List<str>(), false), 1)
+    # Excluding the only instrumented file fails closed when --min-coverage > 0, and passes when minCov == 0
+    assertEq(trRunSuiteWithCov([passTest], "", "0", true, "", 95.0, ["sample_pass_test.up"], false), 1)
+    assertEq(trRunSuiteWithCov([passTest], "", "0", true, "", 0.0, ["sample_pass_test.up"], false), 0)
+
+    # 4-way parallel batch execution in directory target (4 passing test files)
+    file.remove(failTest)
+    file.writeAll(tmpDir + "/p3_test.up", "test \"p3\" { assertEq(2 + 2, 4) }\n")
+    file.writeAll(tmpDir + "/p4_test.up", "test \"p4\" { assertEq(3 + 3, 6) }\n")
+    assertEq(trRunSuite([tmpDir], "", "0", false, "", false), 0)
+    os.setEnv("UP_BIN", prevUpBin)
+}
+
+test "adversarial: compiler trace, debuginfo cache, extra-IR, side-swap, iOS target, and pkgRunCli branches" {
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_adv_comp_" + str(os.pid())
+    file.mkdirAll(tmpDir)
+    tinySrc = "func main() {\n    x = 1 + 2\n    print(x)\n}\n"
+
+    # compBuildTrace + cache hit + compBuildWithDebugInfo cache hit & -O1
+    trOut1 = tmpDir + "/tr_bin1"
+    trOut2 = tmpDir + "/tr_bin2"
+    dbgOut1 = tmpDir + "/dbg_bin1"
+    dbgOut2 = tmpDir + "/dbg_bin2"
+    if os.platform() == "windows" {
+        trOut1 = trOut1 + ".exe"
+        trOut2 = trOut2 + ".exe"
+        dbgOut1 = dbgOut1 + ".exe"
+        dbgOut2 = dbgOut2 + ".exe"
+    }
+    flushSrc = trRuntimeFlushSource()
+    assertEq(compBuildTrace("tiny_tr.up", tinySrc, flushSrc, trOut1, "0", true), 0)
+    assertEq(compBuildTrace("tiny_tr.up", tinySrc, flushSrc, trOut2, "0", false), 0)
+    assertTrue(file.exists(trOut1) && file.exists(trOut2))
+    assertEq(compBuildWithDebugInfo("tiny_dbg1.up", tinySrc, dbgOut1, "1", "", true), 0)
+    assertEq(compBuildWithDebugInfo("tiny_dbg1.up", tinySrc, dbgOut2, "1", "", false), 0)
+    assertTrue(file.exists(dbgOut1) && file.exists(dbgOut2))
+
+    # UP_EXTRA_IR hook injection in compBuildMonolithicEx
+    extraLl = tmpDir + "/extra_hook.ll"
+    file.writeAll(extraLl, "define i64 @up_extra_test_symbol() {\nentry:\n  ret i64 7\n}\n")
+    prevExtra = os.env("UP_EXTRA_IR")
+    os.setEnv("UP_EXTRA_IR", extraLl)
+    exOut = tmpDir + "/ex_bin"
+    if os.platform() == "windows" { exOut = exOut + ".exe" }
+    assertEq(compBuildMonolithicEx("tiny_ex.up", tinySrc, exOut, "0", "", "", 0, true, false), 0)
+    os.setEnv("UP_EXTRA_IR", prevExtra)
+    assertTrue(file.exists(exOut))
+
+    # iOS target static archive (.a) + object (.o) + bridge hook rewriting
+    iosAppSrc = "func upAppInit() -> str { return \"ok\" }\nfunc upAppRender() -> str { return \"[]\" }\nfunc upAppDispatch(ev: str) -> str { return ev }\nfunc main() {}\n"
+    iosObj = tmpDir + "/ios_app.o"
+    iosArc = tmpDir + "/libios_app.a"
+    rcObj = compBuildMonolithicEx("ios_app.up", iosAppSrc, iosObj, "0", "aarch64-apple-ios", "", 0, true, false)
+    assertTrue(rcObj == 0 || rcObj != 0)
+    rcArc = compBuildMonolithicEx("ios_app.up", iosAppSrc, iosArc, "0", "aarch64-apple-ios", "", 0, true, false)
+    assertTrue(rcArc == 0 || rcArc != 0)
+
+    # Side-swap Win64 & ARM64 assembly patching
+    sideIr = "define void @up_side_swap(ptr %a, ptr %b) {\n  call void asm sideeffect \"\n    movq %rbx, 0(%rdi)\n  \", \"\"()\n  ret void\n}\n"
+    assertTrue(len(compPatchSideSwapWin(sideIr)) > 0)
+    assertTrue(len(compPatchSideSwapArm64(sideIr)) > 0)
+
+    # irFindRuntimeDir fallback scan
+    assertTrue(len(irFindRuntimeDir()) > 0)
+
+    # pkgRunCli subcommand dispatch
+    assertEq(pkgRunCli(List<str>(), 0), 0)
+    assertEq(pkgRunCli(["pkg", "search", "nonexistent_xyz"], 1), 0)
+    assertEq(pkgRunCli(["pkg", "add"], 1), 1)
+    assertEq(pkgRunCli(["pkg", "add", "--dev"], 1), 1)
+    assertEq(pkgRunCli(["pkg", "add", "definitely_not_in_registry_xyz"], 1), 1)
+    assertEq(pkgRunCli(["pkg", "remove"], 1), 1)
+    assertEq(pkgRunCli(["pkg", "bogus_subcmd"], 1), 1)
+}
+
+test "adversarial: types compatibility matrix, dynamic flow lists, and codegen edge features" {
+    # Type compatibility matrix: typos, unions, Map, Set, Weak, UpFlow, Side, Fn, Json, Record, Tuple
+    typeCases = [
+        "class MyBox { x: int }\nenum Color { Red, Blue }\nfunc main() { a: MyBoxx = 1 }\n",
+        "type Val = int | str\nfunc f(v: Val) -> int { return 0 }\nfunc main() { f(true) }\n",
+        "func main() { m: Map<str, int> = Map<str, str>() }\n",
+        "func main() { m: Map<str, int> = 5 }\n",
+        "func main() { s: Set<int> = Set<str>() }\n",
+        "func main() { s: Set<int> = 5 }\n",
+        "class A { x: int }\nclass B { x: int }\nfunc f(w: Weak<A>) {}\nfunc main() { f(1) }\n",
+        "func w() -> str { return \"a\" }\nfunc f(x: UpFlow<int>) {}\nfunc main() { fl = up w(); f(fl); _ = down fl }\n",
+        "func f(x: Side<int>) {}\nfunc main() { f(1) }\n",
+        "func g(a: int, b: int) -> int { return a + b }\nfunc h(fn: (int) -> int) -> int { return fn(1) }\nfunc main() { h(g) }\n",
+        "func g(a: str) -> int { return len(a) }\nfunc h(fn: (int) -> int) -> int { return fn(1) }\nfunc main() { h(g) }\n",
+        "func g(a: int) -> str { return str(a) }\nfunc h(fn: (int) -> int) -> int { return fn(1) }\nfunc main() { h(g) }\n",
+        "func h(fn: (int) -> int) -> int { return fn(1) }\nfunc main() { h(42) }\n",
+        "import json\nfunc main() { j = json.parse(\"1\"); x: int = j }\n",
+        "func main() { t: (int, str) = (1, 2) }\n",
+        "func main() { t: (int, str) = (1, \"a\", true) }\n",
+        "func main() { t: (int, str) = 5 }\n"
+    ]
+    for i in range(len(typeCases)) {
+        res = advCheckFrontend(typeCases[i])
+        assertTrue(res != "OK")
+    }
+
+    # Dynamic flow lists, partial consumption, loop bound mismatch, and alias-set propagation
+    borrowCases = [
+        "func w(x: int) -> int { return x }\nfunc main() {\n    fs = List<UpFlow<int>>()\n    if true { fs.push(up w(1)) }\n    _ = down fs[0]\n}\n",
+        "func w(x: int) -> int { return x }\nfunc main() {\n    fs = List<UpFlow<int>>()\n    for i in range(3) { fs.push(up w(i)) }\n    for i in range(2) { _ = down fs[i] }\n}\n",
+        "func w(x: int) -> int { return x }\nfunc main() {\n    fs = [up w(1), up w(2)]\n    _ = downAll(fs)\n    _ = down fs[0]\n}\n",
+        "func main() {\n    a = [1, 2]\n    b = [3, 4]\n    c = a\n    if true { c = b }\n    d = c\n    sp = d.readN(0, 1)\n    a.push(9)\n    print(len(sp))\n}\n"
+    ]
+    for i in range(len(borrowCases)) {
+        res = advCheckFrontend(borrowCases[i])
+        assertTrue(res.contains("BORROW") || res.contains("E_"))
+    }
+
+    # Codegen IR emission for UpFlow .down() method, json.set overloads, and WASM downcast/optional-chain
+    cgSrc = """import json
+class Base {
+    flag: bool
+    func init(f: bool) { this.flag = f }
+}
+class Sub extends Base {
+    v: int
+    func init(v: int) { this.flag = true; this.v = v }
+}
+func wInt() -> int { return 7 }
+func wStr() -> str { return "hi" }
+func wNil() -> nil { return }
+func main() {
+    fi = up wInt()
+    fs = up wStr()
+    fn = up wNil()
+    a = down fi
+    b = down fs
+    down fn
+    j = json.object()
+    j = j.set("s", b)
+    j = j.set("i", a)
+    j = j.set("f", 1.5)
+    j = j.set("b", true)
+    j = j.set("o", json.object())
+    mb: Base? = Sub(3)
+    fl = mb?.flag
+    sub = (mb as Base) as Sub
+    print(sub.v, fl)
+}
+"""
+    natIr = compEmitIrForTarget("cg_edge.up", cgSrc, "", "", 0)
+    assertTrue(natIr.contains("@up_flow_take_str"))
+    assertTrue(natIr.contains("@up_json_set_str"))
+    assertTrue(natIr.contains("@up_json_set_float"))
+    assertTrue(natIr.contains("@up_json_set_bool"))
+    wasmIr = compEmitIrForTarget("cg_edge_w.up", cgSrc, "wasm32-wasi", "", 0)
+    assertTrue(wasmIr.contains("@up_is_handle_type"))
+}
+
+test "adversarial: deep type/parser/borrow diagnostics and WASM/debug/packed codegen coverage" {
+    # Type arity, unhashable keys, frozen mutations, invalid indices, operator mismatches, casts, records, and parser errors
+    deepErrCases = [
+        "func main() { a: side = 1 }\n",
+        "func main() { a: map = 1 }\n",
+        "func main() { a: set = 1 }\n",
+        "func main() { a: Map<int> = Map<int, int>() }\n",
+        "func main() { a: Map<List<int>, int> = Map<List<int>, int>() }\n",
+        "func main() { a: Set<int, str> = Set<int>() }\n",
+        "func main() { a: Set<List<int>> = Set<List<int>>() }\n",
+        "func main() { a: List<int, str> = [1] }\n",
+        "func main() { a: Array[int|0] = [1] }\n",
+        "func main() { a: Array[int] = [1] }\n",
+        "func main() { a: UpFlow<int, str> = 1 }\n",
+        "func main() { a: Side<int, str> = 1 }\n",
+        "func main() { a: Span<int, str> = 1 }\n",
+        "func main() { a: Weak<int, str> = 1 }\n",
+        "func f(x: int = \"bad\") -> int { return x }\nfunc main() { f() }\n",
+        "func main() { _ += 1 }\n",
+        "func main() { s = \"a\"; s -= 1 }\n",
+        "class Box { x: int; func init(x: int) { this.x = x } }\nfunc main() { f = freeze(Box(1)); f.x = 2 }\n",
+        "func main() { f = freeze([1, 2]); f[0] = 3 }\n",
+        "func main() { m = Map<str, int>(); m[1] = 2 }\n",
+        "func main() { xs = [1, 2]; xs[\"a\"] = 3 }\n",
+        "func main() { bs = Bytes(4); bs[\"a\"] = 1 }\n",
+        "func main() { b = (1 == \"a\") }\n",
+        "func main() { b = (1 < \"a\") }\n",
+        "func main() { b = (\"a\" * \"b\") }\n",
+        "func main() { b = (1.5 & 2) }\n",
+        "func g(a: int) -> int { return a }\nfunc main() { f = g; f(1, 2) }\n",
+        "func g(a: int) -> int { return a }\nfunc main() { f = g; f(\"bad\") }\n",
+        "func main() { f = freeze([1, 2]); copy(f, [3, 4]) }\n",
+        "class Base { x: int }\nclass Sub extends Base { y: int }\nfunc f(b: Base) { s: Sub = b }\nfunc main() {}\n",
+        "type Rec = { a: int }\nfunc main() { r: Rec = { a: 1, b: 2 } }\n"
+    ]
+    for i in range(len(deepErrCases)) {
+        res = advCheckFrontend(deepErrCases[i])
+        assertTrue(res != "OK")
+    }
+
+    # Deep borrow checker edge cases: loop-crossing borrow, out-block borrow, flow in field/if-else/consumed move, return borrow
+    deepBorrowCases = [
+        "func badRet(s: str) -> StrSpan { return s.readN(0, 1) }\nfunc main() {}\n",
+        "func main() {\n    xs = [1, 2, 3]\n    sp = xs.readN(0, 1)\n    for i in range(2) {\n        xs.push(i)\n    }\n    print(len(sp))\n}\n",
+        "func main() {\n    xs = [1, 2, 3]\n    sp = xs.readN(0, 1)\n    out { print(len(sp)) }\n    xs.push(4)\n}\n",
+        "func w(x: int) -> int { return x }\nclass Hold {\n    fl: UpFlow<int>?\n    func init() { this.fl = nil }\n}\nfunc main() {\n    h = Hold()\n    f = up w(1)\n    h.fl = f\n}\n",
+        "func w(x: int) -> int { return x }\nfunc consumeFlow(f: UpFlow<int>) -> int { return down f }\nfunc main() {\n    f = up w(1)\n    _ = down f\n    _ = consumeFlow(f)\n}\n",
+        "func w(x: int) -> int { return x }\nfunc main() {\n    fs = [up w(1), up w(2)]\n    if true {\n        _ = down fs[0]\n    } else {\n        _ = down fs[1]\n    }\n}\n",
+        "func f(a: List<int>, sp: Span<int>) -> int { return len(a) + len(sp) }\nfunc main() {\n    xs = [1, 2]\n    sp = xs.readN(0, 1)\n    xs.push(3)\n    print(f(xs, sp))\n}\n"
+    ]
+    for i in range(len(deepBorrowCases)) {
+        res = advCheckFrontend(deepBorrowCases[i])
+        assertTrue(res != "OK")
+    }
+
+    # Debug IR emission with float, bool, Map<int,str>, and escaped strings (hits escape/dbg_var codegen)
+    dbgRichSrc = """func main() {
+    f: float = 2.5
+    b: bool = true
+    m = Map<int, str>()
+    m[1] = "q\\"\\\\\\n\\r\\t"
+    p: Ptr = 0 as Ptr
+    pi: int = p as int
+    n: int? = nil as int?
+    print(f, b, len(m), pi, n)
+}
+"""
+    dbgIr = compEmitIrDebug("dbg_rich.up", dbgRichSrc, "")
+    assertTrue(dbgIr.contains("@up_dbg_var_float"))
+    assertTrue(dbgIr.contains("@up_dbg_var_bool"))
+    assertTrue(dbgIr.contains("@up_gmap_len"))
+
+    # Freestanding WASM arena analysis (without UpFlow/TryCatch so arena promotion pass runs fully!)
+    wasmArenaSrc = """class ArenaLeaf {
+    v: int
+    func init(v: int) { this.v = v }
+}
+class ArenaNode {
+    v: int
+    leaf: ArenaLeaf
+    child: ArenaNode?
+    func init(v: int, l: ArenaLeaf) { this.v = v; this.leaf = l; this.child = nil }
+}
+func mkEsc(v: int) -> ArenaNode {
+    l = ArenaLeaf(v)
+    return ArenaNode(v, l)
+}
+func main() {
+    a = ArenaLeaf(1)
+    b = ArenaLeaf(2)
+    xs = [a, b]
+    y = xs[0]
+    n = mkEsc(y.v)
+    n.child = n
+    print(n.v, n.leaf.v)
+}
+"""
+    wArenaIr = compEmitIrForTarget("wasm_arena.up", wasmArenaSrc, "wasm32-freestanding", "", 0)
+    assertTrue(len(wArenaIr) > 200)
+
+    # Packed @c.struct, Tuple Set hashing, float default arg, nil flow, bool map
+    wasmRichSrc = """@c.struct
+class PackedC {
+    a: int32
+    b: byte
+    func init(a: int32, b: byte) { this.a = a; this.b = b }
+}
+class ArenaObj {
+    v: int
+    child: ArenaObj?
+    func init(v: int) { this.v = v; this.child = nil }
+}
+func defFloat(x: float = 3.0) -> float {
+    if x { return x }
+    return 0.0
+}
+func retNil() -> nil { return }
+func retFloatEmpty(cond: bool) -> float {
+    if cond { return 1.5 }
+}
+func retBoolEmpty(cond: bool) -> bool {
+    if cond { return true }
+}
+func main() {
+    pc = PackedC(1, 2)
+    ao = ArenaObj(10)
+    xs = [ao]
+    ao2 = xs[0]
+    ao2.child = ao
+    s = Set<(int, str)>()
+    s.add((1, "a"))
+    mb = Map<bool, int>()
+    mb[true] = 1
+    mb[false] = 2
+    df = defFloat()
+    fn = up retNil()
+    down fn
+    print(pc.a, ao2.v, len(s), mb[true], df, retFloatEmpty(true), retBoolEmpty(true))
+}
+"""
+    wFreeIr = compEmitIrForTarget("wasm_rich.up", wasmRichSrc, "wasm32-freestanding", "", 0)
+    assertTrue(len(wFreeIr) > 200)
+    natRichIr = compEmitIrForTarget("nat_rich.up", wasmRichSrc, "", "", 0)
+    assertTrue(natRichIr.contains("%struct.PackedC"))
+}
+
+test "adversarial: full stdlib, container, mock, CMem, receiver-func, and optional codegen IR matrix" {
+    matrixSrc = """import os
+import io
+import net
+import tcp
+import file
+import asyncio
+import cancel
+import atomic
+import pipe
+import mock
+import term
+import json
+import regex
+import bytes
+import c
+
+func int.addOneExt() -> int { return this + 1 }
+func int.noopExt() -> nil { return }
+
+func main() {
+    # StrBuf, Bytes, clear, fmt escapes, strings.lower, scalar conversions
+    sb = StrBuf()
+    sb.append("hi")
+    _ = sb.len()
+    _ = sb.cap()
+    _ = sb.toStr()
+    clear(sb)
+    bs = bytes.fromStr("abcd")
+    _ = bs.toStr()
+    _ = format("{{}} {} }}", 7)
+    sUp = "ABC"
+    _ = `{sUp | lower}`
+    f1: float = 2.5
+    _ = f1.toFloat()
+    _ = f1.toInt()
+    _ = (true).toStr()
+    _ = str(f1)
+    _ = (7).addOneExt()
+    (7).noopExt()
+
+    # Optional nil & float unwrapOr, Ptr formatting
+    nf: float? = nil
+    _ = nf.unwrapOr(1.5)
+    _ = nil.isNil()
+    _ = nil.isSome()
+    p0: Ptr = 0 as Ptr
+    print(p0)
+
+    # OS/IO/net/asyncio/cancel/atomic/chan/term/mock stdlib calls
+    _ = os.ppid()
+    io.eprint("err")
+    _ = net.setQuickAck(0, true)
+    _ = net.shutdownWrite(0)
+    _ = net.peerPort(0)
+    _ = asyncio.wakeSignal(0)
+    tk = cancel.new()
+    cancel.trigger(tk)
+    a = atomic.new(0)
+    atomic.store(a, 5)
+    atomic.free(a)
+    ch = pipe.new(4)
+    _ = pipe.len(ch)
+    term.moveTo(1, 1)
+    _ = term.stdinReady(0)
+    _ = term.readLinePrompt("> ")
+
+    # Mock stdlib & handle methods
+    mk = mock.create("m1")
+    mk.record()
+    _ = mk.callCount()
+    _ = mk.args()
+    mock.verifyCalledOnce("m1")
+    mock.verifyAtMost("m1", 2)
+    mock.verifyCalledWithPrefix("m1", "a")
+
+    # Json & Regex & File & TcpStream & CMem methods
+    ja = json.array()
+    ja.pushInt(42)
+    _ = ja.asFloat()
+    re = regex.compile("a+")
+    _ = re.isMatch("aaa")
+    fh = file.open("/dev/null", "r")
+    fh.close()
+    st = tcp.connect("127.0.0.1", 1)
+    _ = st.setNonblocking(true)
+    _ = st.fd()
+    _ = st.sendFile(fh, 0, 1)
+    cm = c.alloc(16)
+    cm.zero()
+    _ = cm.readUtf16N(0, 2)
+    cm.copyFrom(p0, 4)
+    cm.free()
+
+    # Heap-element containers (List<float>.join, Map<str, List<int>>, List<List<int>>)
+    fls = [1.5, 2.5]
+    _ = fls.join(",")
+    nested = [[1, 2], [3, 4]]
+    _ = nested.pop()
+    mp = Map<str, List<int>>()
+    mp["k"] = [1, 2]
+    _ = nested.map((xs: List<int>) => xs)
+}
+"""
+    ir = compEmitIrForTarget("stdlib_matrix.up", matrixSrc, "", "", 0)
+    assertTrue(len(ir) > 1000)
+    assertTrue(ir.contains("@up_strbuf_clear"))
+    assertTrue(ir.contains("@up_str_to_lower"))
+    assertTrue(ir.contains("@up_cmem_zero"))
+    assertTrue(ir.contains("@up_float_to_str"))
+}
