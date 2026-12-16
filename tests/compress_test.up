@@ -1,0 +1,275 @@
+# Built-in compress stdlib, binary file I/O, and dotted upkg package resolution tests
+
+import compress
+import bytes
+import file
+import os
+import process
+import math
+
+test "compress: crc32 and adler32 RFC vectors" {
+    assertEq(compress.crc32("123456789"), 3421780262)
+    assertEq(compress.crc32(""), 0)
+    b = bytes.fromStr("123456789")
+    assertEq(compress.crc32(b), 3421780262)
+    assertEq(compress.crc32Bytes(b), 3421780262)
+
+    assertEq(compress.adler32("Wikipedia"), 300286872)
+    assertEq(compress.adler32(""), 1)
+    wb = bytes.fromStr("Wikipedia")
+    assertEq(compress.adler32(wb), 300286872)
+    assertEq(compress.adler32Bytes(wb), 300286872)
+}
+
+test "compress: deflate and inflate across levels and binary payloads" {
+    # Empty input
+    e0 = compress.deflate("", 6)
+    assertEq(compress.inflateStr(e0), "")
+    eb = compress.inflate(e0)
+    assertEq(eb.len(), 0)
+
+    # Stored (level 0) and compressed (levels 1, 6, 9)
+    sb = StrBuf()
+    for i in range(400) {
+        sb.append("The quick brown fox jumps over the lazy dog 0123456789!\n")
+    }
+    text = sb.str()
+    d0 = compress.deflate(text, 0)
+    d1 = compress.deflate(text, 1)
+    d6 = compress.deflate(text)
+    d9 = compress.deflate(text, 9)
+    assertTrue(d6.len() < len(text) / 10)
+    assertEq(compress.inflateStr(d0), text)
+    assertEq(compress.inflateStr(d1), text)
+    assertEq(compress.inflateStr(d6), text)
+    assertEq(compress.inflateStr(d9), text)
+
+    # Binary buffer with embedded NUL bytes and all 256 byte values
+    raw = bytes.alloc(1024)
+    for i in range(1024) {
+        raw.set(i, (i * 17 + (i / 16)) & 255)
+    }
+    comp = compress.deflateBytes(raw, 6)
+    dec = compress.inflate(comp)
+    assertEq(dec.len(), 1024)
+    for i in range(1024) {
+        assertEq(int(dec.get(i)), int(raw.get(i)))
+    }
+}
+
+test "compress: zlib and gzip RFC 1950/1952 roundtrip and corruption checks" {
+    msg = "up built-in zlib and gzip compression test payload! " * 64
+    z = compress.zlibCompress(msg, 6)
+    assertEq(int(z.get(0)), 120)
+    assertEq(compress.zlibDecompressStr(z), msg)
+
+    zb = compress.zlibCompressBytes(bytes.fromStr(msg), 6)
+    zout = compress.zlibDecompress(zb)
+    assertEq(zout.toStr(), msg)
+
+    g = compress.gzipCompress(msg, 6)
+    assertEq(int(g.get(0)), 31)
+    assertEq(int(g.get(1)), 139)
+    assertEq(int(g.get(2)), 8)
+    assertEq(compress.gzipDecompressStr(g), msg)
+
+    gb = compress.gzipCompressBytes(bytes.fromStr(msg), 0)
+    gout = compress.gzipDecompress(gb)
+    assertEq(gout.toStr(), msg)
+
+    # Corrupt Adler-32 trailer in zlib must throw cleanly
+    badZ = compress.zlibCompress(msg, 6)
+    badZ.set(badZ.len() - 1, (int(badZ.get(badZ.len() - 1)) ^ 1))
+    zErr = false
+    try {
+        _ = compress.zlibDecompress(badZ)
+    } catch e {
+        zErr = true
+    }
+    assertTrue(zErr)
+
+    # Corrupt CRC-32 trailer in gzip must throw cleanly
+    badG = compress.gzipCompress(msg, 6)
+    badG.set(badG.len() - 6, (int(badG.get(badG.len() - 6)) ^ 255))
+    gErr = false
+    try {
+        _ = compress.gzipDecompress(badG)
+    } catch e {
+        gErr = true
+    }
+    assertTrue(gErr)
+
+    # Truncated deflate stream must throw cleanly
+    trunc = bytes.alloc(2)
+    trunc.set(0, 255)
+    trunc.set(1, 255)
+    infErr = false
+    try {
+        _ = compress.inflate(trunc)
+    } catch e {
+        infErr = true
+    }
+    assertTrue(infErr)
+}
+
+test "compress: lz4 block and rle roundtrip and error handling" {
+    payload = "ABCD" * 500 + "unique_tail_987654321"
+    lz = compress.lz4Compress(payload)
+    assertTrue(lz.len() < len(payload) / 4)
+    assertEq(compress.lz4DecompressStr(lz), payload)
+
+    emptyLz = compress.lz4Compress("")
+    assertEq(compress.lz4DecompressStr(emptyLz), "")
+
+    binIn = bytes.alloc(512)
+    for i in range(512) {
+        if i < 200 { binIn.set(i, 42) } else { binIn.set(i, i & 255) }
+    }
+    lzb = compress.lz4CompressBytes(binIn)
+    lzOut = compress.lz4Decompress(lzb)
+    assertEq(lzOut.len(), 512)
+    assertEq(int(lzOut.get(0)), 42)
+    assertEq(int(lzOut.get(511)), 255)
+
+    rle = compress.rleEncode(binIn)
+    assertTrue(rle.len() < 400)
+    rleOut = compress.rleDecode(rle)
+    assertEq(rleOut.len(), 512)
+    for i in range(512) {
+        assertEq(int(rleOut.get(i)), int(binIn.get(i)))
+    }
+
+    badLz = bytes.alloc(3)
+    lzErr = false
+    try {
+        _ = compress.lz4Decompress(badLz)
+    } catch e {
+        lzErr = true
+    }
+    assertTrue(lzErr)
+}
+
+test "compress: zip and tar archives plus tar.gz pipeline" {
+    names = ["hello.txt", "dir/data.bin", "empty.txt"]
+    c0 = bytes.fromStr("Hello from built-in up ZIP & TAR!\n" * 16)
+    c1 = bytes.alloc(64)
+    for i in range(64) { c1.set(i, i * 3 & 255) }
+    c2 = bytes.alloc(0)
+    contents = [c0, c1, c2]
+
+    # ZIP with Deflate (level 6) and Store (level 0)
+    zarc = compress.zipPack(names, contents, 6)
+    zlist = compress.zipList(zarc)
+    assertEq(len(zlist), 3)
+    assertEq(zlist[0], "hello.txt")
+    assertEq(zlist[1], "dir/data.bin")
+    assertEq(zlist[2], "empty.txt")
+    assertEq(compress.zipExtract(zarc, "hello.txt").toStr(), c0.toStr())
+    ex1 = compress.zipExtract(zarc, "dir/data.bin")
+    assertEq(ex1.len(), 64)
+    assertEq(int(ex1.get(0)), 0)
+    assertEq(int(ex1.get(10)), 30)
+    assertEq(compress.zipExtract(zarc, "empty.txt").len(), 0)
+
+    zstore = compress.zipPack(names, contents, 0)
+    assertEq(compress.zipExtract(zstore, "hello.txt").toStr(), c0.toStr())
+
+    missZip = false
+    try {
+        _ = compress.zipExtract(zarc, "missing.txt")
+    } catch e {
+        missZip = true
+    }
+    assertTrue(missZip)
+
+    # TAR + tar.gz
+    tarc = compress.tarPack(names, contents)
+    tgz = compress.gzipCompressBytes(tarc, 6)
+    unTar = compress.gzipDecompress(tgz)
+    tlist = compress.tarList(unTar)
+    assertEq(len(tlist), 3)
+    assertEq(tlist[0], "hello.txt")
+    assertEq(tlist[1], "dir/data.bin")
+    assertEq(tlist[2], "empty.txt")
+    assertEq(compress.tarExtract(unTar, "hello.txt").toStr(), c0.toStr())
+    tex1 = compress.tarExtract(unTar, "dir/data.bin")
+    assertEq(tex1.len(), 64)
+    assertEq(int(tex1.get(10)), 30)
+
+    missTar = false
+    try {
+        _ = compress.tarExtract(unTar, "nope.txt")
+    } catch e {
+        missTar = true
+    }
+    assertTrue(missTar)
+}
+
+test "file: binary readBytes, readBytesRange, and writeBytes with embedded NULs" {
+    tmp = file.tempDir() + "/up_bin_io_test_" + str(os.pid()) + ".bin"
+    raw = bytes.alloc(256)
+    for i in range(256) {
+        raw.set(i, i)
+    }
+    w = file.writeBytes(tmp, raw)
+    assertEq(w, 256)
+    got = file.readBytes(tmp)
+    assertEq(got.len(), 256)
+    assertEq(int(got.get(0)), 0)
+    assertEq(int(got.get(127)), 127)
+    assertEq(int(got.get(255)), 255)
+
+    sub = file.readBytesRange(tmp, 100, 32)
+    assertEq(sub.len(), 32)
+    assertEq(int(sub.get(0)), 100)
+    assertEq(int(sub.get(31)), 131)
+    file.remove(tmp)
+}
+
+test "bytes: endianness helpers, slice, copyFrom, and toHex" {
+    b = bytes.alloc(16)
+    _ = b.writeU16Le(0, 4660)
+    assertEq(b.readU16Le(0), 4660)
+    _ = b.writeI16Le(2, -1234)
+    assertEq(b.readI16Le(2), -1234)
+    _ = b.writeU32Le(4, 305419896)
+    assertEq(b.readU32Le(4), 305419896)
+    _ = b.writeU32Be(8, 305419896)
+    assertEq(b.readU32Be(8), 305419896)
+
+    s = b.slice(8, 12)
+    assertEq(s.len(), 4)
+    assertEq(s.toHex(), "12345678")
+
+    dst = bytes.alloc(4)
+    _ = dst.copyFrom(0, b, 8, 4)
+    assertEq(dst.toHex(), "12345678")
+}
+
+test "math: stdlib math module functions" {
+    assertTrue(abs(math.pi() - 3.1415926535) < 1e-6)
+    assertTrue(abs(math.e() - 2.7182818284) < 1e-6)
+    assertTrue(abs(math.sin(0.0)) < 1e-9)
+    assertTrue(abs(math.cos(0.0) - 1.0) < 1e-9)
+    assertTrue(abs(math.tan(0.0)) < 1e-9)
+    assertTrue(abs(math.asin(0.0)) < 1e-9)
+    assertTrue(abs(math.acos(1.0)) < 1e-9)
+    assertTrue(abs(math.atan(0.0)) < 1e-9)
+    assertTrue(abs(math.atan2(1.0, 1.0) - 0.785398163) < 1e-6)
+    assertTrue(abs(math.exp(0.0) - 1.0) < 1e-9)
+    assertTrue(abs(math.log(math.e()) - 1.0) < 1e-9)
+    assertTrue(abs(math.log2(8.0) - 3.0) < 1e-9)
+    assertTrue(abs(math.log10(100.0) - 2.0) < 1e-9)
+    assertTrue(abs(math.pow(2.0, 10.0) - 1024.0) < 1e-9)
+    assertTrue(abs(math.sqrt(16.0) - 4.0) < 1e-9)
+    assertTrue(abs(math.floor(1.9) - 1.0) < 1e-9)
+    assertTrue(abs(math.ceil(1.1) - 2.0) < 1e-9)
+    assertTrue(abs(math.round(1.6) - 2.0) < 1e-9)
+    assertTrue(abs(math.trunc(-1.9) + 1.0) < 1e-9)
+    assertTrue(abs(math.clamp(5.0, 0.0, 3.0) - 3.0) < 1e-9)
+    assertTrue(math.isFinite(1.0))
+    assertFalse(math.isNaN(1.0))
+    assertFalse(math.isInf(1.0))
+}
+
+

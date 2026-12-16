@@ -1830,3 +1830,138 @@ wfail:
   ret i64 -1
 }
 
+; === Binary Bytes File I/O (file.readBytes / file.readBytesRange / file.writeBytes) ===
+define internal i64 @up_file_read_bytes(ptr %path) {
+entry:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 0, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %err, label %sized
+err:
+  %empty = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %empty
+sized:
+  %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %r0 = call i64 @lseek(i32 %fd, i64 0, i32 0)
+  %neg = icmp sle i64 %sz, 0
+  br i1 %neg, label %close_empty, label %alloc_it
+close_empty:
+  %c0 = call i32 @close(i32 %fd)
+  %e0 = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %e0
+alloc_it:
+  %h = call i64 @up_bytes_alloc(i64 %sz)
+  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %buf = load ptr, ptr %dp
+  br label %rloop
+rloop:
+  %off = phi i64 [ 0, %alloc_it ], [ %off2, %rcont ]
+  %done = icmp uge i64 %off, %sz
+  br i1 %done, label %rdone, label %rstep
+rstep:
+  %rem = sub i64 %sz, %off
+  %p = getelementptr i8, ptr %buf, i64 %off
+  %got = call i64 @read(i32 %fd, ptr %p, i64 %rem)
+  %eof = icmp sle i64 %got, 0
+  br i1 %eof, label %rdone, label %rcont
+rcont:
+  %off2 = add i64 %off, %got
+  br label %rloop
+rdone:
+  store i64 %off, ptr %lp
+  %zp = getelementptr i8, ptr %buf, i64 %off
+  store i8 0, ptr %zp
+  %c1 = call i32 @close(i32 %fd)
+  ret i64 %h
+}
+
+define internal i64 @up_file_read_bytes_range(ptr %path, i64 %start, i64 %length) {
+entry:
+  %bad_arg = icmp slt i64 %start, 0
+  %bad_len = icmp sle i64 %length, 0
+  %skip = or i1 %bad_arg, %bad_len
+  br i1 %skip, label %ret_empty, label %do_open
+ret_empty:
+  %e0 = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %e0
+do_open:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 0, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_empty, label %do_seek
+do_seek:
+  %sk = call i64 @lseek(i32 %fd, i64 %start, i32 0)
+  %sbad = icmp slt i64 %sk, 0
+  br i1 %sbad, label %close_empty, label %alloc_it
+close_empty:
+  %c0 = call i32 @close(i32 %fd)
+  %e1 = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %e1
+alloc_it:
+  %h = call i64 @up_bytes_alloc(i64 %length)
+  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %buf = load ptr, ptr %dp
+  br label %rloop
+rloop:
+  %off = phi i64 [ 0, %alloc_it ], [ %off2, %rcont ]
+  %done = icmp uge i64 %off, %length
+  br i1 %done, label %rdone, label %rstep
+rstep:
+  %rem = sub i64 %length, %off
+  %p = getelementptr i8, ptr %buf, i64 %off
+  %got = call i64 @read(i32 %fd, ptr %p, i64 %rem)
+  %eof = icmp sle i64 %got, 0
+  br i1 %eof, label %rdone, label %rcont
+rcont:
+  %off2 = add i64 %off, %got
+  br label %rloop
+rdone:
+  store i64 %off, ptr %lp
+  %zp = getelementptr i8, ptr %buf, i64 %off
+  store i8 0, ptr %zp
+  %c1 = call i32 @close(i32 %fd)
+  ret i64 %h
+}
+
+define internal i64 @up_file_write_bytes(ptr %path, i64 %bh) {
+entry:
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %buf = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 577, i32 420)
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_neg, label %chk_empty
+ret_neg:
+  ret i64 -1
+chk_empty:
+  %is0 = icmp sle i64 %n, 0
+  br i1 %is0, label %close_zero, label %wloop
+close_zero:
+  %c0 = call i32 @close(i32 %fd)
+  ret i64 0
+wloop:
+  %off = phi i64 [ 0, %chk_empty ], [ %off2, %wcont ]
+  %wdone = icmp uge i64 %off, %n
+  br i1 %wdone, label %wok, label %wstep
+wstep:
+  %rem = sub i64 %n, %off
+  %p = getelementptr i8, ptr %buf, i64 %off
+  %w = call i64 @write(i32 %fd, ptr %p, i64 %rem)
+  %wbad = icmp sle i64 %w, 0
+  br i1 %wbad, label %wfail, label %wcont
+wcont:
+  %off2 = add i64 %off, %w
+  br label %wloop
+wok:
+  %c1 = call i32 @close(i32 %fd)
+  ret i64 %n
+wfail:
+  %c2 = call i32 @close(i32 %fd)
+  ret i64 -1
+}
+
+

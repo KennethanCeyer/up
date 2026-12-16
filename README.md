@@ -160,6 +160,10 @@ Guide: [C Interoperability](./docs/concepts/c_interop.md).
 | [**up**](https://github.com/KennethanCeyer/up) | Native AOT compiler and toolchain | LLVM 18 `-O0`/`-O2`/`-O3` native binaries, 1.4 - 1.8 MB RSS |
 | [**upx**](https://github.com/KennethanCeyer/upx) | Scripting VM and sandbox engine (`up --script`) | Native x86-64 JIT + portable register Bytecode VM, 3.2 - 3.4 MB RSS |
 | [**uptrans**](https://github.com/KennethanCeyer/uptrans) | Multi-target transpiler and ecosystem bridge | ES2022/JSX web bundles, Java 8 Android SDK + JNI bridges, Swift 5.9 iOS + Mach-O C-ABI bridges |
+| [**up.image**](https://github.com/KennethanCeyer/up.image) | Official `upkg` 2D graphics & image processing | Vector/raster canvas, filters, PNG/JPEG/BMP/TGA/QOI/SVG codecs ([image.uplang.dev](https://image.uplang.dev)) |
+| [**up.audio**](https://github.com/KennethanCeyer/up.audio) | Official `upkg` audio DSP & synthesis | WAV/AIFF/AU codecs, PolyBLEP/FM/Karplus-Strong synths, Biquad/FIR, FFT/STFT/MFCC, studio FX ([audio.uplang.dev](https://audio.uplang.dev)) |
+| [**up.num**](https://github.com/KennethanCeyer/up.num) | Official `upkg` N-D numerical computing | `NdArray`, broadcasting, blocked/parallel linear algebra, FFT, statistics, ODEs, sparse, `.npy` ([num.uplang.dev](https://num.uplang.dev)) |
+| [**up.ml**](https://github.com/KennethanCeyer/up.ml) | Official `upkg` machine learning & LLMs | Reverse-mode autograd, CNN/RNN/Transformer, Llama/Qwen/Gemma (`safetensors`/GGUF), LoRA/DPO, RL, distributed & edge serving, multi-backend devices ([ml.uplang.dev](https://ml.uplang.dev)) |
 
 </details>
 
@@ -351,6 +355,8 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 | **Memory** | [Memory Model](./docs/concepts/memory_model.md) | Block lifetimes, scope promotion, detached micro-regions, `Weak<T>`, `readN`, generational handles |
 | **Concurrency** | [Concurrency](./docs/concepts/concurrency.md) | `up` / `down`, `UpFlow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `side`, `atomic`, `asyncio` |
 | **Networking** | [Networking and Crypto](./docs/concepts/networking.md) | First-class `tcp` (`TcpListener`, `TcpStream`), `udp` (`UdpSocket`), `net`, AEAD crypto, hex I/O |
+| **Compression** | [Built-in Compression](./docs/concepts/compression.md) | Built-in zero-dependency `compress` module: CRC-32, Adler-32, Deflate/Inflate, Zlib, Gzip, LZ4, RLE, ZIP, TAR |
+| **Official Packages** | [Official First-Party `upkg` Packages](./docs/concepts/official_packages.md) | Modular official packages (`up.image`, `up.audio`, `up.num`, `up.ml`) installed via `up pkg add` |
 | **Types** | [Type System](./docs/concepts/type_system.md) | Inference, fixed-width numerics, `str`, `List<T>`, `Array[T|N]`, `enum`, `Weak<T>`, unions, `interface`, `no` |
 | **Data Flow** | [Chaining and upquery](./docs/concepts/chaining_and_upquery.md) | Lambdas, `.toFloat()` / `.toBytes()` / `.to<T>()`, `upquery`, `.lazy()`, `watch` streams |
 | **Built-ins** | [Built-ins and Core Methods](./docs/concepts/builtins.md) | Math, bit ops, `str`, `List`, `Map`, optional, and diagnostic APIs |
