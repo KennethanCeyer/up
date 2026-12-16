@@ -19,6 +19,7 @@ on:
           - native
           - wasm
           - full
+          - ecosystem
       bench_only:
         description: "Optional comma-separated suite filter (e.g. nbody,binary_trees)"
         required: false
@@ -159,18 +160,25 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential curl git python3 time ca-certificates xz-utils
 
-          if [ "$SUITE" = "quick" ] || [ "$SUITE" = "native" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "wasm" ]; then
+          if [ "$SUITE" = "quick" ] || [ "$SUITE" = "native" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "wasm" ] || [ "$SUITE" = "ecosystem" ]; then
             sudo apt-get install -y -qq golang-go
             if ! command -v rustc >/dev/null 2>&1; then
               curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
               export PATH="$HOME/.cargo/bin:$PATH"
             fi
           fi
-          if [ "$SUITE" = "wasm" ] || [ "$SUITE" = "full" ]; then
+          if [ "$SUITE" = "wasm" ] || [ "$SUITE" = "full" ] || [ "$SUITE" = "ecosystem" ]; then
             if ! command -v node >/dev/null 2>&1; then
               curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
               sudo apt-get install -y -qq nodejs
             fi
+          fi
+          if [ "$SUITE" = "ecosystem" ]; then
+            sudo apt-get install -y -qq openjdk-21-jdk python3-venv python3-pip
+            python3 -m venv "$HOME/bench-venv"
+            "$HOME/bench-venv/bin/pip" install -q --upgrade pip
+            "$HOME/bench-venv/bin/pip" install -q numpy scipy pillow
+            "$HOME/bench-venv/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
           fi
 
           # Install Zig 0.13.0 for self-hosted up bootstrap
@@ -252,6 +260,172 @@ jobs:
             full)
               BENCH_STAGES="up" python3 -u benchmarks/run_all_isolated.py | tee "$OUT/bench.log"
               cp -f benchmarks/results.json "$OUT/results.json" || true
+              ;;
+            ecosystem)
+              {
+                echo "=== Ecosystem n2-standard-8 Benchmark Suite ==="
+                up version --verbose || up version
+                for pkg in up.num up.image up.audio up.ml; do
+                  echo "--- Benchmarking ${pkg} ---"
+                  git clone --depth 1 "https://github.com/KennethanCeyer/${pkg}.git" "$WORK/${pkg}"
+                  sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
+                  (
+                    cd "$WORK/${pkg}"
+                    if [ "$pkg" = "up.ml" ]; then
+                      node benchmarks/compare/run_compare.mjs
+                      cp -f benchmarks/compare/results.json "$OUT/up_ml_compare_results.json"
+                      node benchmarks/run_benchmarks.mjs
+                      cp -f benchmarks/results.json "$OUT/up_ml_results.json"
+                    else
+                      node benchmarks/compare/run_compare.mjs
+                      cp -f benchmarks/results.json "$OUT/${pkg//./_}_results.json"
+                    fi
+                  )
+                done
+
+                echo "--- Benchmarking Peer Python Libraries (NumPy, Pillow, SciPy, PyTorch CPU) ---"
+                sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
+                "$HOME/bench-venv/bin/python" - <<'PY_EOF' > "$OUT/peer_libs.json"
+import io, json, math, os, resource, statistics, time
+import numpy as np
+import scipy
+from scipy import signal as sp_signal
+from PIL import Image, ImageFilter
+import torch
+import torch.nn as nn
+
+torch.set_num_threads(1)
+
+def median_ms(fn, warmup=3, iters=9):
+    for _ in range(warmup):
+        fn()
+    ts = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        fn()
+        ts.append((time.perf_counter() - t0) * 1000.0)
+    return round(statistics.median(ts), 4)
+
+out = {
+    "versions": {
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+        "pillow": Image.__version__,
+        "torch": torch.__version__,
+    },
+    "num": {},
+    "image": {},
+    "audio": {},
+    "ml": {},
+}
+
+# 1. NumPy peer benchmarks matching up.num kernels
+rng = np.random.default_rng(42)
+a256 = rng.standard_normal((256, 256), dtype=np.float64)
+b256 = rng.standard_normal((256, 256), dtype=np.float64)
+a512 = rng.standard_normal((512, 512), dtype=np.float64)
+b512 = rng.standard_normal((512, 512), dtype=np.float64)
+lu_a = rng.standard_normal((256, 256), dtype=np.float64) + np.eye(256) * 20.0
+lu_b = rng.standard_normal((256,), dtype=np.float64)
+sig16k = np.sin(np.linspace(0.0, 200.0, 16384, dtype=np.float64))
+sig65k = np.sin(np.linspace(0.0, 200.0, 65536, dtype=np.float64))
+vec1m_a = rng.standard_normal(1048576, dtype=np.float64)
+vec1m_b = rng.standard_normal(1048576, dtype=np.float64)
+
+out["num"] = {
+    "gemm_256_ms": median_ms(lambda: a256 @ b256),
+    "gemm_512_ms": median_ms(lambda: a512 @ b512, warmup=2, iters=5),
+    "lu_solve_256_ms": median_ms(lambda: np.linalg.solve(lu_a, lu_b)),
+    "fft_1d_16384_ms": median_ms(lambda: np.fft.fft(sig16k)),
+    "fft_1d_65536_ms": median_ms(lambda: np.fft.fft(sig65k)),
+    "broadcast_1m_ms": median_ms(lambda: vec1m_a * vec1m_b + vec1m_a),
+}
+
+# 2. Pillow peer benchmarks matching up.image kernels
+arr1080 = rng.integers(0, 256, size=(1080, 1920, 4), dtype=np.uint8)
+img1080 = Image.fromarray(arr1080, mode="RGBA")
+arr1024 = rng.integers(0, 256, size=(1024, 1024, 4), dtype=np.uint8)
+img1024 = Image.fromarray(arr1024, mode="RGBA")
+arr512 = rng.integers(0, 256, size=(512, 512, 4), dtype=np.uint8)
+img512 = Image.fromarray(arr512, mode="RGBA")
+png_buf = io.BytesIO()
+img512.save(png_buf, format="PNG")
+png_bytes = png_buf.getvalue()
+
+def pil_png_enc():
+    b = io.BytesIO()
+    img512.save(b, format="PNG")
+    return len(b.getvalue())
+
+def pil_png_dec():
+    im = Image.open(io.BytesIO(png_bytes))
+    im.load()
+    return im.size
+
+out["image"] = {
+    "gaussian_1080p_ms": median_ms(lambda: img1080.filter(ImageFilter.GaussianBlur(radius=2.0)), warmup=2, iters=7),
+    "resize_1024_512_ms": median_ms(lambda: img1024.resize((512, 512), Image.Resampling.BILINEAR)),
+    "png_encode_512_ms": median_ms(pil_png_enc, warmup=2, iters=7),
+    "png_decode_512_ms": median_ms(pil_png_dec, warmup=2, iters=7),
+}
+
+# 3. SciPy / NumPy peer benchmarks matching up.audio kernels
+sr = 44100
+t2 = np.arange(sr * 2, dtype=np.float64) / sr
+audio_sig = np.sin(2.0 * math.pi * 440.0 * t2)
+sos_lp = sp_signal.butter(2, 1400.0 / (sr * 0.5), btype="low", output="sos")
+fir65 = sp_signal.firwin(65, 2400.0 / (sr * 0.5))
+
+out["audio"] = {
+    "biquad_lowpass_2s_ms": median_ms(lambda: sp_signal.sosfilt(sos_lp, audio_sig)),
+    "fir_65tap_2s_ms": median_ms(lambda: sp_signal.lfilter(fir65, [1.0], audio_sig)),
+    "stft_1024_2s_ms": median_ms(lambda: sp_signal.stft(audio_sig, fs=sr, nperseg=1024, noverlap=512)),
+    "fft_4096_ms": median_ms(lambda: np.fft.rfft(audio_sig[:4096])),
+}
+
+# 4. PyTorch CPU peer benchmarks matching up.ml kernels
+torch.manual_seed(42)
+mlp = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 64))
+opt = torch.optim.AdamW(mlp.parameters(), lr=1e-3)
+tx = torch.randn(16, 64)
+ty = torch.randn(16, 64)
+
+def torch_mlp_step():
+    opt.zero_grad(set_to_none=True)
+    loss = nn.functional.mse_loss(mlp(tx), ty)
+    loss.backward()
+    opt.step()
+    return float(loss.item())
+
+t_a64 = torch.randn(64, 64, requires_grad=True)
+t_b64 = torch.randn(64, 64, requires_grad=True)
+def torch_matmul_gelu():
+    if t_a64.grad is not None: t_a64.grad.zero_()
+    if t_b64.grad is not None: t_b64.grad.zero_()
+    out_t = nn.functional.gelu(t_a64 @ t_b64).mean()
+    out_t.backward()
+    return float(out_t.item())
+
+p_w = torch.randn(65536)
+p_g = torch.randn(65536)
+p_m = torch.zeros(65536)
+p_v = torch.zeros(65536)
+def torch_adamw_sweep():
+    p_m.mul_(0.9).add_(p_g, alpha=0.1)
+    p_v.mul_(0.999).addcmul_(p_g, p_g, value=0.001)
+    p_w.mul_(0.9999).addcdiv_(p_m, p_v.sqrt().add_(1e-8), value=-1e-3)
+
+out["ml"] = {
+    "mlp_step_ms": median_ms(torch_mlp_step, warmup=5, iters=15),
+    "matmul_gelu_64_ms": median_ms(torch_matmul_gelu, warmup=5, iters=15),
+    "adamw_65536_ms": median_ms(torch_adamw_sweep, warmup=5, iters=15),
+    "rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2),
+}
+
+print(json.dumps(out, indent=2))
+PY_EOF
+                cat "$OUT/peer_libs.json"
+              } | tee "$OUT/bench.log"
               ;;
           esac
           tar -czf /tmp/bench-out.tar.gz -C "$OUT" .
