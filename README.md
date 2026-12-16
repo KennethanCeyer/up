@@ -89,14 +89,45 @@ up test --coverage tests/             # parallel test runner
 up repl                               # interactive native REPL
 ```
 
-For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extension Guide](./docs/editors/vscode.md).
+For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extension Guide](./docs/editors/vscode.md), or try the native desktop IDE [UpStudio](https://studio.uplang.dev).
+
+<details>
+<summary>Interactive native REPL, udb debugger, profiler, and flamegraph previews</summary>
+
+`up repl` compiles functions, bindings, and expressions to native LLVM 18 code across a persistent session with `:type`, `:ir`, `:vars`, and `:load` commands ([Interactive REPL](./docs/commands/repl.md)):
+
+<p align="center">
+  <img src="./docs/assets/repl_dark.svg#gh-dark-mode-only" width="680" alt="up interactive native REPL demo" />
+  <img src="./docs/assets/repl_light.svg#gh-light-mode-only" width="680" alt="up interactive native REPL demo" />
+</p>
+
+`udb` (`up debug` / `upx debug`) supports breakpoints, conditional breakpoints, stepping, watchpoints, expression evaluation, and scope-aware memory and leak telemetry across both native LLVM binaries and the `upx` VM ([Interactive Debugger](./docs/commands/debug.md)):
+
+<p align="center">
+  <img src="./docs/assets/udb_dark.svg#gh-dark-mode-only" width="680" alt="udb interactive debugger demo" />
+  <img src="./docs/assets/udb_light.svg#gh-light-mode-only" width="680" alt="udb interactive debugger demo" />
+</p>
+
+`up profile` and `up trace` measure latency distributions (`min`, `mean`, `median`, `p95`, `p99`, `max`, `CV%`), render monochrome SVG distribution/diff charts and call-tree flamegraphs, and flag performance regressions ([Profiler Guide](./docs/commands/profile.md), [Exact Tracing](./docs/commands/trace.md)):
+
+<p align="center">
+  <img src="./docs/assets/profile_dark.svg#gh-dark-mode-only" width="680" alt="up profile and snapshot comparison demo" />
+  <img src="./docs/assets/profile_light.svg#gh-light-mode-only" width="680" alt="up profile and snapshot comparison demo" />
+</p>
+
+<p align="center">
+  <img src="./docs/assets/trace_flame_dark.svg#gh-dark-mode-only" width="680" alt="up trace call-tree flamegraph dark" />
+  <img src="./docs/assets/trace_flame_light.svg#gh-light-mode-only" width="680" alt="up trace call-tree flamegraph light" />
+</p>
+
+</details>
 
 ## What `up` Covers
 
-- **Deterministic scope memory:** Owned values free automatically on scope exit, with generational `Weak<T>` handles and zero-copy views (`readN`).
-- **Lightweight M:N concurrency:** Launch parallel work with `up` and join with `down`; the compiler catches unhandled flows at build time.
-- **Direct C ABI interop:** Call system libraries with `@c.extern`, `@c.struct`, `@c.callback`, and scope-managed `CMem` with no C glue files.
-- **Built-in tooling:** `up run`, `up build`, `up test`, `up lint`, `up doc`, `up debug` (`udb`), `up profile`, `up trace`, `up repl`, `up lsp`, and `up pkg`.
+- **Deterministic scope memory:** Owned values free automatically on scope exit without a GC or borrow-checker annotations, backed by detached micro-regions, generational `Weak<T>` handles, and zero-copy views (`readN`).
+- **Lightweight M:N concurrency:** Launch parallel work with `up` and join with `down`; the compiler catches unhandled flows at build time, paired with `UpFlow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `atomic`, and `asyncio`.
+- **Direct C ABI interop:** Call system libraries directly with `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, and scope-managed `CMem` with no C glue files.
+- **Built-in tooling:** `up run`, `up build`, `up test --coverage`, `up lint`, `up doc`, `up debug` (`udb`), `up profile`, `up trace`, `up repl`, `up lsp`, `up pkg`, and built-in `mock`.
 - **Multi-platform targets:** Native Linux/macOS/Windows, WebAssembly (`wasm32`/`wasm32-wasi`), Web ES2022/JSX ([`uptrans`](https://uptrans.uplang.dev)), desktop GUIs ([`upkit`](https://upkit.uplang.dev)), and Android/iOS bridges.
 
 <details>
@@ -104,18 +135,26 @@ For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extensi
 
 | Project | Purpose |
 | --- | --- |
-| [`upx`](https://github.com/KennethanCeyer/upx) | Native x86-64 JIT, portable Bytecode VM, and sandboxed script engine (`up --script`) |
-| [`uptrans`](https://github.com/KennethanCeyer/uptrans) | Web (ES2022/JSX), Android (Java/JNI), and iOS (Swift/Mach-O) transpiler and bundler |
+| [`upx`](https://upx.uplang.dev) | Native x86-64 JIT, portable Bytecode VM, and sandboxed script engine (`up --script`) |
+| [`uptrans`](https://uptrans.uplang.dev) | Web (ES2022/JSX), Android (Java/JNI), and iOS (Swift/Mach-O) transpiler and bundler |
 | [`upkg`](https://upkg.uplang.dev) | GitHub-backed sparse package registry (`up pkg`) |
+| [`UpStudio`](https://studio.uplang.dev) | Native Cocoa/GTK3 desktop IDE with live `up lsp`, `udb`, flamegraphs, and agent harness |
 | [`uplift`](https://uplift.uplang.dev) | Native HTTP, TLS, WebSocket, SSE, OpenAPI, and MCP web framework |
 | [`upkit`](https://upkit.uplang.dev) | Cross-platform native desktop GUI toolkit |
-| [`up.num`](https://num.uplang.dev) / [`up.ml`](https://ml.uplang.dev) / [`up.image`](https://image.uplang.dev) / [`up.audio`](https://audio.uplang.dev) | Official numerical, ML, 2D graphics, and audio DSP packages (`up pkg add`) |
+| [`up.num`](https://num.uplang.dev) / [`up.ml`](https://ml.uplang.dev) | Official numerical computing and native machine learning / LLM packages (`up pkg add`) |
+| [`up.image`](https://image.uplang.dev) / [`up.audio`](https://audio.uplang.dev) | Official 2D raster/vector image codecs and real-time audio DSP packages (`up pkg add`) |
+| [`up.graphics`](https://github.com/KennethanCeyer/up.graphics) / [`up.game`](https://github.com/KennethanCeyer/up.game) | Official 2D/2.5D graphics engine and deterministic game engine (`up pkg add`) |
 
 </details>
 
 ## Benchmarks
 
-Collected on an isolated GCP `n2-standard-8` VM (Intel Ice Lake Xeon @ 2.60 GHz, 8 vCPU, 31.3 GiB RAM, Ubuntu 24.04 LTS) with OS page caches dropped before each run. Full sources and raw baselines live in [benchmarks/](./benchmarks/README.md).
+> [!NOTE]
+> **Benchmarking environment:** Collected on an isolated, fixed-spec **GCP `n2-standard-8` (Intel Ice Lake Xeon @ 2.60 GHz, 8 vCPU, 31.3 GiB RAM, Ubuntu 24.04 LTS, KVM enabled)** provisioned solely for benchmarking and torn down afterward. Temporary build caches and Linux page caches (`sync && echo 3 > /proc/sys/vm/drop_caches`) are cleared before every suite and target so warmup or disk caching cannot skew results. Full sources, raw JSON baselines, and the isolated runner live in [benchmarks/](./benchmarks/README.md).
+>
+> **Empirical validation posture:** Even where benchmark numbers look strong, `up` is still in active empirical validation, and we take a conservative stance on performance claims. Real-world feedback, edge cases, and issue reports from running `up` on your own workloads directly help us battle-test and verify the compiler and runtime. If you spot a discrepancy or want to share production workload data, please open an [issue](https://github.com/KennethanCeyer/up/issues/new/choose).
+
+Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 13.3.0`), **C++** (`g++ 13.3.0`), **Rust** (`rustc 1.100.1`), **Go** (`go 1.23.6`), **C#** (`.NET 8.0.134 Release`), **Kotlin** (`kotlinc 2.1.10` on OpenJDK 21), **Python** (`CPython 3.12.3`), **Android NDK** (`27.2`), and **Flutter** (`3.50.3` Release AOT).
 
 ![Execution Time](./docs/assets/bench_time_dark.svg#gh-dark-mode-only)
 ![Execution Time](./docs/assets/bench_time_light.svg#gh-light-mode-only)
@@ -127,15 +166,22 @@ Collected on an isolated GCP `n2-standard-8` VM (Intel Ice Lake Xeon @ 2.60 GHz,
 ![Lightweight Thread Scaling](./docs/assets/bench_threads_light.svg#gh-light-mode-only)
 
 <details>
-<summary>Android 4 stack and multi-module compile-time benchmarks</summary>
+<summary>Android 4 stack comparison, multi-module compile time, and self-hosted bootstrap proof</summary>
 
 ![Android 4 Stack Benchmarks](./docs/assets/bench_android_dark.svg#gh-dark-mode-only)
 ![Android 4 Stack Benchmarks](./docs/assets/bench_android_light.svg#gh-light-mode-only)
 
+| Stack | APK (`x86_64` / dual) | Cold Start (median of 7) | Idle PSS | Post-Compute PSS | `nbody` (500k) | UI Build (100f med) | `gfxinfo` p50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`up` (LLVM 18 -O2 JNI)** | **148.5 KB** / **256.6 KB** | **634 ms** | **26.7 MB** | 31.9 MB | **33.4 ms** | 25.67 ms (`memLive=0`) | **65.0 ms** |
+| **Native C++ NDK (`-O2`)** | 564.5 KB / 1,160.6 KB | 669 ms | 27.0 MB | **29.6 MB** | 36.8 ms | 21.77 ms | **65.0 ms** |
+| **Kotlin Android (ART)** | 1,344.4 KB | 761 ms | 33.3 MB | 34.7 MB | 37.7 ms | 19.28 ms | **65.0 ms** |
+| **Flutter 3 Release (AOT Dart)** | 16,235.7 KB / 30,859.8 KB | 904 ms | 65.6 MB | 74.9 MB | 135.2 ms | **15.37 ms** | 150.0 ms |
+
 ![Multi-Module Compile Time](./docs/assets/bench_compile_dark.svg#gh-dark-mode-only)
 ![Multi-Module Compile Time](./docs/assets/bench_compile_light.svg#gh-light-mode-only)
 
-See [benchmarks/android/](./benchmarks/android/README.md) and [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for detailed tables and methodology.
+See [benchmarks/android/](./benchmarks/android/README.md) and [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for detailed tables, 3-stage fixed-point hashes, and 0-byte leak verification.
 
 </details>
 
@@ -145,15 +191,43 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 
 | Guide | What it covers |
 | --- | --- |
-| [Language Guide](./docs/LANGUAGE_GUIDE.md) | Syntax, types, classes, generics, memory, and concurrency |
-| [Reference](./docs/REFERENCE.md) | CLI commands, built-ins, standard library modules, and `mock` |
-| [Memory Model](./docs/concepts/memory_model.md) | Lexical scope cleanup, detached micro-regions, `Weak<T>`, and slices |
-| [Concurrency](./docs/concepts/concurrency.md) | `up`/`down`, `UpFlow<T>`, `FlowPool`, `Pipe`, `atomic`, and `asyncio` |
+| [Language Guide](./docs/LANGUAGE_GUIDE.md) | End-to-end walkthrough of syntax, types, classes, generics, memory, and concurrency |
+| [Reference](./docs/REFERENCE.md) | Complete index of CLI commands, built-ins, standard library modules, and `mock` |
+| [Memory Model](./docs/concepts/memory_model.md) | Lexical scope cleanup, detached micro-regions, `Weak<T>`, and zero-copy `readN` slices |
+| [Concurrency](./docs/concepts/concurrency.md) | `up`/`down`, `UpFlow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `side`, `atomic`, and `asyncio` |
 | [C Interoperability](./docs/concepts/c_interop.md) | `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, and `CMem` |
 | [Run, Build, Debug & Profile](./docs/commands/run_and_build.md) | Compilation targets, `udb` debugger, `up profile`, and `up trace` |
 | [Upgrade, Pin & Env](./docs/commands/upgrade_and_env.md) | Multi-version installs, `.up-version`, and shell setup |
-| [WebAssembly, Android & iOS](./docs/concepts/wasm.md) | Cross-compilation for `wasm32`, Android NDK, and iOS Mach-O |
-| [Official Packages](./docs/concepts/official_packages.md) | Installing `up.num`, `up.ml`, `up.image`, and `up.audio` via `up pkg` |
+| [WebAssembly, Android & iOS](./docs/concepts/wasm.md) | Cross-compilation for `wasm32`, [Android NDK](./docs/concepts/android.md), and [iOS Mach-O](./docs/concepts/ios.md) |
+| [Official Packages](./docs/concepts/official_packages.md) | Installing `up.num`, `up.ml`, `up.image`, `up.audio`, `up.graphics`, and `up.game` via `up pkg` |
+
+<details>
+<summary>Complete documentation index and type system diagram</summary>
+
+![up type system overview](./docs/assets/data_structure_dark.svg#gh-dark-mode-only)
+![up type system overview](./docs/assets/data_structure_light.svg#gh-light-mode-only)
+
+| Area | Guide | What it covers |
+| --- | --- | --- |
+| **Philosophy & Style** | [Design Philosophy](./docs/concepts/philosophy.md), [Conventions](./docs/concepts/conventions.md) | Engineering goals, naming conventions, docstrings, and `up lint` rules |
+| **Types & Data Flow** | [Type System](./docs/concepts/type_system.md), [Chaining & upquery](./docs/concepts/chaining_and_upquery.md), [Built-ins](./docs/concepts/builtins.md) | Inference, fixed-width numerics, unions, interfaces, lambdas, `.lazy()`, and `watch` streams |
+| **Annotations & Mock** | [Annotations & Reflect](./docs/concepts/annotations.md), [Mocking](./docs/concepts/mocking.md) | Declarative `@` annotations, compile-time `reflect`, and thread-safe `mock` spies/stubs |
+| **Networking & Compression** | [Networking & Crypto](./docs/concepts/networking.md), [Compression](./docs/concepts/compression.md) | `tcp`, `udp`, AEAD crypto, CRC-32, Deflate/Gzip, LZ4, ZIP, and TAR |
+| **Diagnostics & Tooling** | [Debug (`udb`)](./docs/commands/debug.md), [Trace](./docs/commands/trace.md), [Profiler](./docs/commands/profile.md), [Linter](./docs/commands/lint.md), [Doc](./docs/commands/doc.md), [REPL](./docs/commands/repl.md), [Test](./docs/commands/test.md), [Packages & LSP](./docs/commands/pkg_and_lsp.md) | Full developer diagnostic and tooling command manuals |
+| **Bootstrap & Examples** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md), [Examples Index](./docs/examples/README.md) | 3-stage fixed-point proof, 0-byte leak audit, and categorized runnable programs |
+
+</details>
+
+<details>
+<summary>Roadmap (v0.1.0 – v0.3.0)</summary>
+
+| Area | Target | Status | Scope |
+| --- | --- | --- | --- |
+| **Self-hosted compiler & unified CLI** | `v0.1.0` | Done | 19-module self-hosted compiler (`src/`), 3-stage fixed-point proof, 0-byte leak verification, full CLI + mobile/WASM targets |
+| **Embedded LLVM / LLD & prebuilt installers** | `v0.2.0` | Done | In-process `libLLVM 18` + `lld 18` and standalone `.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip` releases across macOS/Linux/Windows |
+| **Self-hosted runtime & `-O0` native backend** | `v0.3.0` | Planned | Migrate LLVM IR runtime modules into `.up` and emit direct x86-64/ARM64 machine code for instant `-O0` dev builds |
+
+</details>
 
 ## Contributing and License
 
