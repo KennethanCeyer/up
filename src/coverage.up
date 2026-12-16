@@ -1,0 +1,836 @@
+##! Self-hosted up coverage report engine: console tables, Markdown, JSON, LCOV, interactive HTML, and local web server (`up coverage`).
+
+import os
+import file
+import http
+
+## Single instrumented source line and its execution hit count.
+class CovLine {
+    line: int
+    hits: int
+
+    func init(ln: int, h: int) {
+        this.line = ln
+        this.hits = h
+    }
+}
+
+## Aggregated line coverage statistics for one source file.
+class CovFile {
+    path: str
+    covered: int
+    total: int
+    percent: float
+    lines: List<CovLine>
+    uncoveredRanges: str
+
+    func init(p: str) {
+        this.path = p
+        this.covered = 0
+        this.total = 0
+        this.percent = 0.0
+        this.lines = List<CovLine>()
+        this.uncoveredRanges = ""
+    }
+}
+
+## Complete project coverage report across all instrumented files.
+class CovReport {
+    files: List<CovFile>
+    covered: int
+    total: int
+    percent: float
+
+    func init() {
+        this.files = List<CovFile>()
+        this.covered = 0
+        this.total = 0
+        this.percent = 0.0
+    }
+}
+
+## Returns true when ANSI terminal color output should be enabled.
+func covColorEnabled(noColor: bool) -> bool {
+    if noColor { return false }
+    if os.env("NO_COLOR") != "" { return false }
+    if os.env("TERM") == "dumb" { return false }
+    return true
+}
+
+## Wraps text in an ANSI SGR color code when color is enabled.
+func covAnsi(code: str, text: str, useColor: bool) -> str {
+    if !useColor { return text }
+    return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+## Returns the semantic ANSI color code for a coverage percentage.
+func covPctColorCode(pct: float) -> str {
+    if pct >= 90.0 { return "32" }
+    if pct >= 70.0 { return "33" }
+    return "31"
+}
+
+## Renders a fixed-width monochrome block progress bar for a percentage.
+func covRenderBar(pct: float, width: int) -> str {
+    filled = int((pct * float(width) + 50.0) / 100.0)
+    if filled < 0 { filled = 0 }
+    if filled > width { filled = width }
+    sb = StrBuf()
+    for i in range(width) {
+        if i < filled { sb.append("█") }
+        else { sb.append("░") }
+    }
+    return sb.str()
+}
+
+## Pads a string with trailing spaces to reach the target display width.
+func covPadRight(s: str, width: int) -> str {
+    if len(s) >= width { return s }
+    sb = StrBuf()
+    sb.append(s)
+    for i in range(width - len(s)) {
+        sb.append(" ")
+    }
+    return sb.str()
+}
+
+## Pads a string with leading spaces to reach the target display width.
+func covPadLeft(s: str, width: int) -> str {
+    if len(s) >= width { return s }
+    sb = StrBuf()
+    for i in range(width - len(s)) {
+        sb.append(" ")
+    }
+    sb.append(s)
+    return sb.str()
+}
+
+## Repeats a single string unit count times.
+func covRepeat(unit: str, count: int) -> str {
+    sb = StrBuf()
+    for i in range(count) {
+        sb.append(unit)
+    }
+    return sb.str()
+}
+
+## Escapes a string for JSON output.
+func covJsonEsc(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 34 { sb.append("\\\"") }
+        else if b == 92 { sb.append("\\\\") }
+        else if b == 10 { sb.append("\\n") }
+        else if b == 13 { sb.append("\\r") }
+        else if b == 9 { sb.append("\\t") }
+        else if b < 32 { sb.append(" ") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+## Escapes a string for safe HTML content and attribute interpolation.
+func covHtmlEsc(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 38 { sb.append("&amp;") }
+        else if b == 60 { sb.append("&lt;") }
+        else if b == 62 { sb.append("&gt;") }
+        else if b == 34 { sb.append("&quot;") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+## Escapes a JSON string for safe embedding inside an HTML script block.
+func covScriptJsonEsc(s: str) -> str {
+    return s.replace("</", "<\\/")
+}
+
+## Compares two strings lexicographically by byte value.
+func covStrLess(a: str, b: str) -> bool {
+    na = len(a)
+    nb = len(b)
+    n = na
+    if nb < n { n = nb }
+    for i in range(n) {
+        ba = a.byteAt(i)
+        bb = b.byteAt(i)
+        if ba != bb { return ba < bb }
+    }
+    return na < nb
+}
+
+## Sorts a list of CovLine entries in ascending line number order.
+func covSortLines(lines: List<CovLine>) {
+    si = 1
+    while si < len(lines) {
+        curLine = lines[si].line
+        curHits = lines[si].hits
+        sj = si - 1
+        while sj >= 0 && curLine < lines[sj].line {
+            lines[sj + 1].line = lines[sj].line
+            lines[sj + 1].hits = lines[sj].hits
+            sj -= 1
+        }
+        lines[sj + 1].line = curLine
+        lines[sj + 1].hits = curHits
+        si += 1
+    }
+}
+
+## Sorts a list of strings in ascending lexicographical order.
+func covSortStrings(items: List<str>) {
+    si = 1
+    while si < len(items) {
+        cur = items[si]
+        sj = si - 1
+        while sj >= 0 && covStrLess(cur, items[sj]) {
+            items[sj + 1] = items[sj]
+            sj -= 1
+        }
+        items[sj + 1] = cur
+        si += 1
+    }
+}
+
+## Coalesces uncovered line numbers into compact range notation such as `12, 18-24, 55`.
+func covFormatUncoveredRanges(lines: List<CovLine>) -> str {
+    sb = StrBuf()
+    inRun = false
+    runStart = 0
+    runPrev = 0
+    first = true
+    for i in range(len(lines)) {
+        ln = lines[i]
+        if ln.hits == 0 {
+            if !inRun {
+                inRun = true
+                runStart = ln.line
+                runPrev = ln.line
+            } else if ln.line == runPrev + 1 {
+                runPrev = ln.line
+            } else {
+                if !first { sb.append(", ") }
+                if runStart == runPrev { sb.append(str(runStart)) }
+                else { sb.append(str(runStart) + "-" + str(runPrev)) }
+                first = false
+                runStart = ln.line
+                runPrev = ln.line
+            }
+        } else if inRun {
+            if !first { sb.append(", ") }
+            if runStart == runPrev { sb.append(str(runStart)) }
+            else { sb.append(str(runStart) + "-" + str(runPrev)) }
+            first = false
+            inRun = false
+        }
+    }
+    if inRun {
+        if !first { sb.append(", ") }
+        if runStart == runPrev { sb.append(str(runStart)) }
+        else { sb.append(str(runStart) + "-" + str(runPrev)) }
+    }
+    return sb.str()
+}
+
+## Returns true when a coverage path points to a test source file.
+func covIsTestPath(cf: str) -> bool {
+    if cf.startsWith("tests/") || cf.contains("/tests/") || cf.endsWith("_test.up") { return true }
+    return false
+}
+
+## Builds a sorted CovReport from raw collected file and line hit maps.
+func covBuildReport(
+    covFiles: List<str>,
+    covLineKeys: List<str>,
+    covLineFile: Map<str, str>,
+    covLineNum: Map<str, int>,
+    covLineHits: Map<str, int>,
+    skipTestsWhenProdPresent: bool
+) -> CovReport {
+    rep = CovReport()
+    hasProd = false
+    if skipTestsWhenProdPresent {
+        for i in range(len(covFiles)) {
+            if !covIsTestPath(covFiles[i]) {
+                hasProd = true
+                break
+            }
+        }
+    }
+
+    uniquePaths = List<str>()
+    seenPath = Map<str, int>()
+    for fi in range(len(covFiles)) {
+        cf = covFiles[fi]
+        if hasProd && covIsTestPath(cf) { continue }
+        if seenPath.has(cf) { continue }
+        seenPath[cf] = 1
+        uniquePaths.push(cf)
+    }
+    covSortStrings(uniquePaths)
+
+    fileIdx = Map<str, int>()
+    for fi in range(len(uniquePaths)) {
+        cf = uniquePaths[fi]
+        fileIdx[cf] = len(rep.files)
+        rep.files.push(CovFile(cf))
+    }
+
+    for ki in range(len(covLineKeys)) {
+        ck = covLineKeys[ki]
+        cf = covLineFile[ck]
+        if !fileIdx.has(cf) { continue }
+        idx = fileIdx[cf]
+        rep.files[idx].lines.push(CovLine(covLineNum[ck], covLineHits[ck]))
+    }
+
+    for fi in range(len(rep.files)) {
+        f = rep.files[fi]
+        covSortLines(f.lines)
+        fc = 0
+        ft = len(f.lines)
+        for li in range(ft) {
+            if f.lines[li].hits > 0 { fc += 1 }
+        }
+        f.covered = fc
+        f.total = ft
+        if ft > 0 { f.percent = float(fc) * 100.0 / float(ft) }
+        else { f.percent = 100.0 }
+        f.uncoveredRanges = covFormatUncoveredRanges(f.lines)
+        rep.covered += fc
+        rep.total += ft
+    }
+
+    if rep.total > 0 { rep.percent = float(rep.covered) * 100.0 / float(rep.total) }
+    else { rep.percent = 0.0 }
+    return rep
+}
+
+## Parses count-mode coverage profile text into a structured CovReport.
+func covParseProfileText(text: str) -> CovReport {
+    covFiles = List<str>()
+    fileSeen = Map<str, int>()
+    lineKeys = List<str>()
+    lineFile = Map<str, str>()
+    lineNum = Map<str, int>()
+    lineHits = Map<str, int>()
+
+    rows = text.split("\n")
+    for i in range(len(rows)) {
+        ln = rows[i].trim()
+        if ln == "" || ln.startsWith("mode:") { continue }
+        colon = ln.lastIndexOf(":")
+        if colon <= 0 { continue }
+        fp = ln.readN(0, colon).toStr()
+        rest = ln.readN(colon + 1, len(ln) - colon - 1).toStr()
+        parts = rest.split(" ")
+        if len(parts) < 3 { continue }
+        span = parts[0]
+        hits = parts[2].toInt()
+        dot = span.indexOf(".")
+        lnNumStr = span
+        if dot > 0 { lnNumStr = span.readN(0, dot).toStr() }
+        lnNum = lnNumStr.toInt()
+        if lnNum <= 0 { continue }
+        if !fileSeen.has(fp) {
+            fileSeen[fp] = 1
+            covFiles.push(fp)
+        }
+        ck = fp + ":" + str(lnNum)
+        if !lineHits.has(ck) {
+            lineKeys.push(ck)
+            lineFile[ck] = fp
+            lineNum[ck] = lnNum
+            lineHits[ck] = hits
+        } else {
+            lineHits[ck] = lineHits[ck] + hits
+        }
+    }
+    return covBuildReport(covFiles, lineKeys, lineFile, lineNum, lineHits, false)
+}
+
+## Reads and parses a count-mode coverage profile file from disk.
+func covParseProfileFile(profilePath: str) -> CovReport {
+    if !file.exists(profilePath) { return CovReport() }
+    return covParseProfileText(file.readAll(profilePath))
+}
+
+## Renders a count-mode coverage profile compatible with `--cov-profile`.
+func covRenderProfile(rep: CovReport) -> str {
+    sb = StrBuf()
+    sb.append("mode: count\n")
+    for fi in range(len(rep.files)) {
+        f = rep.files[fi]
+        for li in range(len(f.lines)) {
+            ln = f.lines[li]
+            ls = str(ln.line)
+            sb.append(f.path + ":" + ls + ".1," + ls + ".1 1 " + str(ln.hits) + "\n")
+        }
+    }
+    return sb.str()
+}
+
+## Renders a monochrome and semantic ANSI console coverage table.
+func covRenderConsole(rep: CovReport, showUncovered: bool, noColor: bool) -> str {
+    useColor = covColorEnabled(noColor)
+    sb = StrBuf()
+    maxPath = 12
+    for fi in range(len(rep.files)) {
+        if len(rep.files[fi].path) > maxPath { maxPath = len(rep.files[fi].path) }
+    }
+    if maxPath > 52 { maxPath = 52 }
+    ruleWidth = maxPath + 32
+    if showUncovered { ruleWidth = maxPath + 54 }
+    rule = covAnsi("90", covRepeat("─", ruleWidth), useColor)
+
+    sb.append("\n" + covAnsi("1;36", "coverage:", useColor) + "\n")
+    sb.append(rule + "\n")
+    hdr = "  " + covPadRight("File", maxPath) + "  " + covPadLeft("Lines", 11) + "  " + covPadRight("Bar", 12) + "  " + covPadLeft("Rate", 6)
+    if showUncovered { hdr = hdr + "  Uncovered" }
+    sb.append(covAnsi("1", hdr, useColor) + "\n")
+    sb.append(rule + "\n")
+
+    for fi in range(len(rep.files)) {
+        f = rep.files[fi]
+        dispPath = f.path
+        if len(dispPath) > maxPath {
+            dispPath = "..." + dispPath.readN(len(dispPath) - maxPath + 3, maxPath - 3).toStr()
+        }
+        ratio = str(f.covered) + "/" + str(f.total)
+        bar = covRenderBar(f.percent, 12)
+        pctStr = f.percent.toFloat(1) + "%"
+        cCode = covPctColorCode(f.percent)
+        row = "  " + covPadRight(dispPath, maxPath) + "  " + covPadLeft(ratio, 11) + "  " + covAnsi(cCode, bar, useColor) + "  " + covAnsi("1;" + cCode, covPadLeft(pctStr, 6), useColor)
+        if showUncovered {
+            miss = f.uncoveredRanges
+            if miss == "" { miss = "-" }
+            else if len(miss) > 36 { miss = miss.readN(0, 33).toStr() + "..." }
+            row = row + "  " + covAnsi("90", miss, useColor)
+        }
+        sb.append(row + "\n")
+    }
+
+    sb.append(rule + "\n")
+    totRatio = str(rep.covered) + "/" + str(rep.total)
+    totBar = covRenderBar(rep.percent, 12)
+    totPct = rep.percent.toFloat(1) + "%"
+    totCode = covPctColorCode(rep.percent)
+    sb.append("  " + covAnsi("1;36", covPadRight("TOTAL", maxPath), useColor) + "  " + covAnsi("1", covPadLeft(totRatio, 11), useColor) + "  " + covAnsi(totCode, totBar, useColor) + "  " + covAnsi("1;" + totCode, covPadLeft(totPct, 6), useColor) + "\n")
+    return sb.str()
+}
+
+## Renders a clean GitHub-ready Markdown coverage report.
+func covRenderMarkdown(rep: CovReport) -> str {
+    sb = StrBuf()
+    missedTotal = rep.total - rep.covered
+    sb.append("""# Coverage Report
+
+Generated by `up coverage`.
+
+| Metric | Value |
+| --- | ---: |
+| Line coverage | **""" + rep.percent.toFloat(1) + """%** |
+| Covered lines | """ + str(rep.covered) + """ |
+| Uncovered lines | """ + str(missedTotal) + """ |
+| Instrumented lines | """ + str(rep.total) + """ |
+| Files | """ + str(len(rep.files)) + """ |
+
+## Files
+
+| File | Covered | Total | Coverage | Uncovered lines |
+| --- | ---: | ---: | ---: | --- |
+""")
+    for fi in range(len(rep.files)) {
+        f = rep.files[fi]
+        miss = "-"
+        if f.uncoveredRanges != "" { miss = "`" + f.uncoveredRanges + "`" }
+        sb.append("| `" + f.path + "` | " + str(f.covered) + " | " + str(f.total) + " | " + f.percent.toFloat(1) + "% | " + miss + " |\n")
+    }
+    sb.append("| **TOTAL** | **" + str(rep.covered) + "** | **" + str(rep.total) + "** | **" + rep.percent.toFloat(1) + "%** | |\n")
+    return sb.str()
+}
+
+## Renders a machine-readable JSON coverage report.
+func covRenderJson(rep: CovReport) -> str {
+    sb = StrBuf()
+    sb.append("{\n  \"coveredLines\": " + str(rep.covered) + ",\n  \"totalLines\": " + str(rep.total) + ",\n  \"uncoveredLines\": " + str(rep.total - rep.covered) + ",\n  \"coveragePercent\": " + rep.percent.toFloat(1) + ",\n  \"files\": [\n")
+    for fi in range(len(rep.files)) {
+        f = rep.files[fi]
+        if fi > 0 { sb.append(",\n") }
+        sb.append("    {\"path\": \"" + covJsonEsc(f.path) + "\", \"covered\": " + str(f.covered) + ", \"total\": " + str(f.total) + ", \"percent\": " + f.percent.toFloat(1) + ", \"uncoveredRanges\": \"" + covJsonEsc(f.uncoveredRanges) + "\", \"lines\": [")
+        for li in range(len(f.lines)) {
+            if li > 0 { sb.append(",") }
+            sb.append("[" + str(f.lines[li].line) + "," + str(f.lines[li].hits) + "]")
+        }
+        sb.append("]}")
+    }
+    sb.append("\n  ]\n}\n")
+    return sb.str()
+}
+
+## Renders a standard LCOV coverage report for external tools and editors.
+func covRenderLcov(rep: CovReport) -> str {
+    sb = StrBuf()
+    for fi in range(len(rep.files)) {
+        f = rep.files[fi]
+        sb.append("TN:\nSF:" + f.path + "\n")
+        for li in range(len(f.lines)) {
+            sb.append("DA:" + str(f.lines[li].line) + "," + str(f.lines[li].hits) + "\n")
+        }
+        sb.append("LF:" + str(f.total) + "\nLH:" + str(f.covered) + "\nend_of_record\n")
+    }
+    return sb.str()
+}
+
+## Builds the embedded JSON payload including source lines for the HTML viewer.
+func covRenderHtmlPayloadJson(rep: CovReport) -> str {
+    sb = StrBuf()
+    sb.append("{\"covered\":" + str(rep.covered) + ",\"total\":" + str(rep.total) + ",\"percent\":" + rep.percent.toFloat(1) + ",\"files\":[")
+    for fi in range(len(rep.files)) {
+        f = rep.files[fi]
+        if fi > 0 { sb.append(",") }
+        srcStr = ""
+        if file.exists(f.path) && !file.isDir(f.path) {
+            srcStr = file.readAll(f.path)
+        }
+        sb.append("{\"path\":\"" + covJsonEsc(f.path) + "\",\"covered\":" + str(f.covered) + ",\"total\":" + str(f.total) + ",\"percent\":" + f.percent.toFloat(1) + ",\"uncovered\":\"" + covJsonEsc(f.uncoveredRanges) + "\",\"lines\":[")
+        for li in range(len(f.lines)) {
+            if li > 0 { sb.append(",") }
+            sb.append("[" + str(f.lines[li].line) + "," + str(f.lines[li].hits) + "]")
+        }
+        sb.append("],\"source\":\"" + covJsonEsc(srcStr) + "\"}")
+    }
+    sb.append("]}")
+    return covScriptJsonEsc(sb.str())
+}
+
+## Returns the flat monochrome CSS stylesheet for the coverage HTML viewer.
+func covRenderHtmlCss() -> str {
+    return """:root {
+  --font-sans: "Plus Jakarta Sans", "Pretendard", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --bg-canvas: #ffffff;
+  --bg-subtle: #fafafa;
+  --bg-surface: #f4f4f5;
+  --text-primary: #101216;
+  --text-secondary: #52525b;
+  --text-tertiary: #71717a;
+  --border-subtle: #eaeaea;
+  --border-strong: #d4d4d8;
+  --bar-fill: #101216;
+  --bar-track: #e4e4e7;
+  --hit-bg: rgba(16, 18, 22, 0.045);
+  --miss-bg: rgba(180, 35, 24, 0.09);
+  --miss-ink: #b42318;
+}
+html[data-theme="dark"] {
+  --bg-canvas: #000000;
+  --bg-subtle: #0d0d0e;
+  --bg-surface: #161618;
+  --text-primary: #ffffff;
+  --text-secondary: #a1a1aa;
+  --text-tertiary: #71717a;
+  --border-subtle: #262626;
+  --border-strong: #3f3f46;
+  --bar-fill: #ffffff;
+  --bar-track: #27272a;
+  --hit-bg: rgba(255, 255, 255, 0.05);
+  --miss-bg: rgba(248, 113, 113, 0.14);
+  --miss-ink: #f87171;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg-canvas); color: var(--text-primary); font-family: var(--font-sans); font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased; }
+code, pre, .mono { font-family: var(--font-mono); font-feature-settings: "tnum"; }
+.cov-header { position: sticky; top: 0; z-index: 30; height: 60px; background: var(--bg-canvas); border-bottom: 1px solid var(--border-subtle); }
+.cov-header-inner { max-width: 1320px; height: 100%; margin: 0 auto; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.cov-brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.02em; }
+.cov-pill { font-family: var(--font-mono); font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 9999px; background: var(--bg-surface); color: var(--text-primary); font-feature-settings: "tnum"; }
+.cov-actions { display: flex; align-items: center; gap: 8px; }
+.cov-btn { height: 34px; padding: 0 12px; display: inline-flex; align-items: center; gap: 6px; border-radius: 6px; border: 1px solid var(--border-subtle); background: transparent; color: var(--text-secondary); font: inherit; font-size: 12.5px; cursor: pointer; }
+.cov-btn:hover { color: var(--text-primary); background: var(--bg-subtle); }
+.cov-btn.is-active { color: var(--text-primary); border-color: var(--border-strong); background: var(--bg-surface); }
+.cov-wrap { max-width: 1320px; margin: 0 auto; padding: 24px 20px 64px; }
+.cov-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 24px; }
+.cov-stat { padding: 16px; border-radius: 8px; background: var(--bg-subtle); }
+.cov-stat-label { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-tertiary); margin: 0 0 6px 0; }
+.cov-stat-val { font-family: var(--font-mono); font-size: 24px; font-weight: 700; letter-spacing: -0.02em; margin: 0; font-feature-settings: "tnum"; }
+.cov-stat-sub { font-size: 12px; color: var(--text-secondary); margin: 4px 0 0 0; }
+.cov-grid { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 24px; align-items: start; }
+.cov-sidebar { position: sticky; top: 80px; max-height: calc(100vh - 104px); display: flex; flex-direction: column; gap: 10px; }
+.cov-controls { display: flex; gap: 8px; }
+.cov-search { flex: 1; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border-subtle); background: var(--bg-subtle); color: var(--text-secondary); }
+.cov-search input { border: 0; outline: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 13px; width: 100%; }
+.cov-select { height: 36px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border-subtle); background: var(--bg-subtle); color: var(--text-primary); font: inherit; font-size: 12.5px; }
+.cov-file-list { overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 4px; }
+.cov-file-btn { width: 100%; text-align: left; padding: 10px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); cursor: pointer; display: flex; flex-direction: column; gap: 6px; font: inherit; }
+.cov-file-btn:hover { background: var(--bg-subtle); color: var(--text-primary); }
+.cov-file-btn.is-active { background: var(--bg-surface); color: var(--text-primary); }
+.cov-file-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cov-file-name { font-family: var(--font-mono); font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cov-file-pct { font-family: var(--font-mono); font-size: 12px; font-weight: 600; flex-shrink: 0; font-feature-settings: "tnum"; }
+.cov-bar { width: 100%; height: 4px; border-radius: 2px; background: var(--bar-track); overflow: hidden; }
+.cov-bar-fill { height: 100%; background: var(--bar-fill); }
+.cov-viewer { min-width: 0; }
+.cov-viewer-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border-subtle); }
+.cov-viewer-title { font-family: var(--font-mono); font-size: 15px; font-weight: 600; margin: 0; word-break: break-all; }
+.cov-viewer-meta { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); margin: 4px 0 0 0; font-feature-settings: "tnum"; }
+.cov-code-wrap { border-radius: 8px; background: var(--bg-subtle); overflow-x: auto; }
+.cov-code-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; }
+.cov-code-table td { padding: 0 10px; vertical-align: top; }
+.cov-ln { width: 52px; text-align: right; color: var(--text-tertiary); user-select: none; font-feature-settings: "tnum"; }
+.cov-hits { width: 64px; text-align: right; color: var(--text-tertiary); user-select: none; font-feature-settings: "tnum"; }
+.cov-src { white-space: pre; color: var(--text-primary); }
+.row-hit { background: var(--hit-bg); }
+.row-miss { background: var(--miss-bg); }
+.row-miss .cov-hits { color: var(--miss-ink); font-weight: 600; }
+.cov-empty { padding: 32px; text-align: center; color: var(--text-secondary); background: var(--bg-subtle); border-radius: 8px; }
+@media (max-width: 960px) {
+  .cov-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cov-grid { grid-template-columns: minmax(0, 1fr); }
+  .cov-sidebar { position: static; max-height: 360px; }
+}"""
+}
+
+## Renders a standalone interactive monochrome HTML coverage report.
+func covRenderHtml(rep: CovReport, title: str) -> str {
+    missedTotal = rep.total - rep.covered
+    pageTitle = title
+    if pageTitle == "" { pageTitle = "up Coverage Report" }
+    payload = covRenderHtmlPayloadJson(rep)
+
+    sb = StrBuf()
+    sb.append("""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>""" + covHtmlEsc(pageTitle) + """</title>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+<link href="https://cdn.jsdelivr.net/npm/remixicon@4.6.0/fonts/remixicon.css" rel="stylesheet"/>
+<script>(function(){try{var s=localStorage.getItem('up-cov-theme');var d=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;document.documentElement.setAttribute('data-theme',(s==='light'||s==='dark')?s:(d?'dark':'light'));}catch(e){}})();</script>
+<style>
+""" + covRenderHtmlCss() + """
+</style>
+</head>
+<body>
+""")
+    sb.append("<header class=\"cov-header\"><div class=\"cov-header-inner\">")
+    sb.append("<div class=\"cov-brand\"><i class=\"ri-shield-check-line\"></i><span>" + covHtmlEsc(pageTitle) + "</span><span class=\"cov-pill\">" + rep.percent.toFloat(1) + "%</span></div>")
+    sb.append("<div class=\"cov-actions\">")
+    sb.append("<button type=\"button\" class=\"cov-btn\" id=\"copy-md-btn\"><i class=\"ri-file-copy-line\"></i><span>Copy summary</span></button>")
+    sb.append("<button type=\"button\" class=\"cov-btn\" id=\"theme-btn\" aria-label=\"Toggle theme\"><i class=\"ri-contrast-line\"></i><span>Theme</span></button>")
+    sb.append("</div></div></header>\n")
+    sb.append("<main class=\"cov-wrap\">")
+    sb.append("<section class=\"cov-stats\">")
+    sb.append("<div class=\"cov-stat\"><p class=\"cov-stat-label\">Line coverage</p><p class=\"cov-stat-val\">" + rep.percent.toFloat(1) + "%</p><p class=\"cov-stat-sub\">" + str(rep.covered) + " of " + str(rep.total) + " lines</p></div>")
+    sb.append("<div class=\"cov-stat\"><p class=\"cov-stat-label\">Covered lines</p><p class=\"cov-stat-val\">" + str(rep.covered) + "</p><p class=\"cov-stat-sub\">Executed at least once</p></div>")
+    sb.append("<div class=\"cov-stat\"><p class=\"cov-stat-label\">Uncovered lines</p><p class=\"cov-stat-val\">" + str(missedTotal) + "</p><p class=\"cov-stat-sub\">Zero hits recorded</p></div>")
+    sb.append("<div class=\"cov-stat\"><p class=\"cov-stat-label\">Files</p><p class=\"cov-stat-val\">" + str(len(rep.files)) + "</p><p class=\"cov-stat-sub\">Instrumented modules</p></div>")
+    sb.append("</section>")
+    sb.append("<section class=\"cov-grid\">")
+    sb.append("<aside class=\"cov-sidebar\">")
+    sb.append("<div class=\"cov-controls\"><label class=\"cov-search\"><i class=\"ri-search-line\"></i><input id=\"file-filter\" type=\"search\" placeholder=\"Filter files...\"/></label>")
+    sb.append("<select id=\"file-sort\" class=\"cov-select\" aria-label=\"Sort files\"><option value=\"path\">Name</option><option value=\"asc\">Lowest %</option><option value=\"missed\">Most missed</option></select></div>")
+    sb.append("<div id=\"file-list\" class=\"cov-file-list\"></div>")
+    sb.append("</aside>")
+    sb.append("<div class=\"cov-viewer\"><div class=\"cov-viewer-head\"><div><h2 id=\"viewer-path\" class=\"cov-viewer-title\">Select a file</h2><p id=\"viewer-meta\" class=\"cov-viewer-meta\"></p></div>")
+    sb.append("<button type=\"button\" class=\"cov-btn\" id=\"miss-only-btn\"><i class=\"ri-filter-3-line\"></i><span>Uncovered only</span></button></div>")
+    sb.append("<div id=\"code-host\" class=\"cov-code-wrap\"></div></div>")
+    sb.append("</section></main>\n")
+    sb.append("<script id=\"cov-data\" type=\"application/json\">" + payload + "</script>\n")
+    sb.append("""<script>
+(function(){
+  var data = JSON.parse(document.getElementById('cov-data').textContent || '{}');
+  var files = data.files || [];
+  var activeIdx = files.length > 0 ? 0 : -1;
+  var missOnly = false;
+  var listEl = document.getElementById('file-list');
+  var filterEl = document.getElementById('file-filter');
+  var sortEl = document.getElementById('file-sort');
+  var pathEl = document.getElementById('viewer-path');
+  var metaEl = document.getElementById('viewer-meta');
+  var codeEl = document.getElementById('code-host');
+  var missBtn = document.getElementById('miss-only-btn');
+
+  function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+
+  function renderFile(idx){
+    activeIdx = idx;
+    var f = files[idx];
+    if(!f){
+      pathEl.textContent = 'No instrumented files';
+      metaEl.textContent = '';
+      codeEl.innerHTML = '<div class="cov-empty">No line coverage records available.</div>';
+      return;
+    }
+    pathEl.textContent = f.path;
+    metaEl.textContent = f.covered + '/' + f.total + ' lines (' + Number(f.percent).toFixed(1) + '%)' + (f.uncovered ? '  Uncovered: ' + f.uncovered : '  All instrumented lines covered');
+    var hitMap = {};
+    for(var i=0;i<f.lines.length;i++){ hitMap[f.lines[i][0]] = f.lines[i][1]; }
+    var srcLines = f.source ? f.source.split('\n') : [];
+    var rows = [];
+    if(srcLines.length > 0){
+      for(var n=1;n<=srcLines.length;n++){
+        var has = Object.prototype.hasOwnProperty.call(hitMap, n);
+        var h = has ? hitMap[n] : -1;
+        if(missOnly && h !== 0) continue;
+        var cls = has ? (h > 0 ? 'row-hit' : 'row-miss') : '';
+        var hTxt = has ? (h + 'x') : '';
+        rows.push('<tr class="'+cls+'"><td class="cov-ln">'+n+'</td><td class="cov-hits">'+hTxt+'</td><td class="cov-src">'+esc(srcLines[n-1])+'</td></tr>');
+      }
+    } else {
+      for(var j=0;j<f.lines.length;j++){
+        var ln = f.lines[j][0], hits = f.lines[j][1];
+        if(missOnly && hits !== 0) continue;
+        var c2 = hits > 0 ? 'row-hit' : 'row-miss';
+        rows.push('<tr class="'+c2+'"><td class="cov-ln">'+ln+'</td><td class="cov-hits">'+hits+'x</td><td class="cov-src">(source file not loaded)</td></tr>');
+      }
+    }
+    codeEl.innerHTML = rows.length ? '<table class="cov-code-table"><tbody>'+rows.join('')+'</tbody></table>' : '<div class="cov-empty">No uncovered lines in this file.</div>';
+    renderList();
+  }
+
+  function renderList(){
+    var q = (filterEl.value || '').trim().toLowerCase();
+    var mode = sortEl.value;
+    var items = files.map(function(f, i){ return {f:f, i:i}; }).filter(function(x){
+      return !q || x.f.path.toLowerCase().indexOf(q) >= 0;
+    });
+    items.sort(function(a, b){
+      if(mode === 'asc') return a.f.percent - b.f.percent || a.f.path.localeCompare(b.f.path);
+      if(mode === 'missed') return (b.f.total - b.f.covered) - (a.f.total - a.f.covered) || a.f.path.localeCompare(b.f.path);
+      return a.f.path.localeCompare(b.f.path);
+    });
+    listEl.innerHTML = '';
+    items.forEach(function(it){
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cov-file-btn' + (it.i === activeIdx ? ' is-active' : '');
+      b.innerHTML = '<div class="cov-file-top"><span class="cov-file-name">'+esc(it.f.path)+'</span><span class="cov-file-pct">'+Number(it.f.percent).toFixed(1)+'%</span></div><div class="cov-bar"><div class="cov-bar-fill" style="width:'+Math.max(0,Math.min(100,it.f.percent))+'%"></div></div>';
+      b.addEventListener('click', function(){ renderFile(it.i); });
+      listEl.appendChild(b);
+    });
+  }
+
+  filterEl.addEventListener('input', renderList);
+  sortEl.addEventListener('change', renderList);
+  missBtn.addEventListener('click', function(){
+    missOnly = !missOnly;
+    missBtn.classList.toggle('is-active', missOnly);
+    renderFile(activeIdx);
+  });
+  document.getElementById('theme-btn').addEventListener('click', function(){
+    var r = document.documentElement;
+    var n = r.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    r.setAttribute('data-theme', n);
+    try { localStorage.setItem('up-cov-theme', n); } catch(e) {}
+  });
+  document.getElementById('copy-md-btn').addEventListener('click', function(){
+    var lines = ['| File | Covered | Total | Coverage |', '| --- | ---: | ---: | ---: |'];
+    files.forEach(function(f){ lines.push('| `'+f.path+'` | '+f.covered+' | '+f.total+' | '+Number(f.percent).toFixed(1)+'% |'); });
+    lines.push('| **TOTAL** | **'+data.covered+'** | **'+data.total+'** | **'+Number(data.percent).toFixed(1)+'%** |');
+    if(navigator.clipboard){
+      navigator.clipboard.writeText(lines.join('\n'));
+      var sp = this.querySelector('span');
+      if(sp){ sp.textContent = 'Copied'; setTimeout(function(){ sp.textContent = 'Copy summary'; }, 1400); }
+    }
+  });
+  renderFile(activeIdx);
+})();
+</script>
+</body>
+</html>
+""")
+    return sb.str()
+}
+
+## Writes requested coverage export files (profile, Markdown, JSON, LCOV, HTML) to disk.
+func covWriteExports(
+    rep: CovReport,
+    covProfile: str,
+    covMd: str,
+    covJson: str,
+    covLcov: str,
+    covHtml: str
+) {
+    if covProfile != "" {
+        file.writeAll(covProfile, covRenderProfile(rep))
+    }
+    if covMd != "" {
+        file.writeAll(covMd, covRenderMarkdown(rep))
+        print("up coverage: wrote Markdown report to " + covMd)
+    }
+    if covJson != "" {
+        file.writeAll(covJson, covRenderJson(rep))
+        print("up coverage: wrote JSON report to " + covJson)
+    }
+    if covLcov != "" {
+        file.writeAll(covLcov, covRenderLcov(rep))
+        print("up coverage: wrote LCOV report to " + covLcov)
+    }
+    if covHtml != "" {
+        file.writeAll(covHtml, covRenderHtml(rep, "up Coverage Report"))
+        print("up coverage: wrote HTML report to " + covHtml)
+    }
+}
+
+## Serves the interactive coverage report and machine endpoints over a local HTTP server.
+func covServeWeb(rep: CovReport, host: str, port: int, maxReqs: int) -> int {
+    bindHost = host
+    if bindHost == "" { bindHost = "127.0.0.1" }
+    htmlDoc = covRenderHtml(rep, "up Coverage Report")
+    jsonDoc = covRenderJson(rep)
+    mdDoc = covRenderMarkdown(rep)
+    lcovDoc = covRenderLcov(rep)
+
+    srv = http.bind(bindHost, port)
+    actualPort = srv.port()
+    baseUrl = "http://" + bindHost + ":" + str(actualPort)
+    print("up coverage server listening on " + baseUrl + "/")
+    print("  HTML UI  " + baseUrl + "/")
+    print("  JSON     " + baseUrl + "/api/coverage.json")
+    print("  Markdown " + baseUrl + "/coverage.md")
+    print("  LCOV     " + baseUrl + "/coverage.lcov")
+
+    served = 0
+    while maxReqs <= 0 || served < maxReqs {
+        req = srv.accept()
+        rawPath = req.path()
+        p = rawPath
+        qIdx = p.indexOf("?")
+        if qIdx >= 0 { p = p.readN(0, qIdx).toStr() }
+
+        if p == "/" || p == "/index.html" {
+            _ = req.status(200)
+            _ = req.header("Content-Type", "text/html; charset=utf-8")
+            _ = req.send(htmlDoc)
+        } else if p == "/api/coverage.json" || p == "/coverage.json" {
+            _ = req.status(200)
+            _ = req.header("Content-Type", "application/json; charset=utf-8")
+            _ = req.send(jsonDoc)
+        } else if p == "/coverage.md" {
+            _ = req.status(200)
+            _ = req.header("Content-Type", "text/markdown; charset=utf-8")
+            _ = req.send(mdDoc)
+        } else if p == "/coverage.lcov" {
+            _ = req.status(200)
+            _ = req.header("Content-Type", "text/plain; charset=utf-8")
+            _ = req.send(lcovDoc)
+        } else if p == "/health" {
+            _ = req.status(200)
+            _ = req.header("Content-Type", "application/json; charset=utf-8")
+            _ = req.send("{\"ok\":true}")
+        } else {
+            _ = req.status(404)
+            _ = req.header("Content-Type", "text/plain; charset=utf-8")
+            _ = req.send("not found")
+        }
+        served += 1
+    }
+    srv.close()
+    return 0
+}

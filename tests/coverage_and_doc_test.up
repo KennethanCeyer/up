@@ -1,0 +1,412 @@
+# Comprehensive unit, integration, and HTTP server tests for `up coverage` and `up doc --coverage/--serve`
+
+import os
+import file
+import http
+import process
+import CovLine, CovFile, CovReport, covColorEnabled, covAnsi, covPctColorCode, covRenderBar, covPadRight, covPadLeft, covRepeat, covJsonEsc, covHtmlEsc, covScriptJsonEsc, covStrLess, covFormatUncoveredRanges, covIsTestPath, covBuildReport, covParseProfileText, covParseProfileFile, covRenderProfile, covRenderConsole, covRenderMarkdown, covRenderJson, covRenderLcov, covRenderHtml, covWriteExports, covServeWeb from src.coverage
+import docRunCli, docAnalyzeFile, docRenderCovConsole, docRenderCovMarkdown, docRenderCovJson, docRenderCovHtmlBody, docServeWeb, ModuleDoc from src.docgen
+import trRunCoverageCli, trRunSuiteFull from src.test_runner
+
+func cleanupDir(dir: str) {
+    if !file.isDir(dir) { return }
+    entries = file.listDir(dir)
+    for i in range(len(entries)) {
+        if entries[i] != "" {
+            file.remove(dir + "/" + entries[i])
+        }
+    }
+    file.remove(dir)
+}
+
+func pickFreePort() -> int {
+    s = http.bind("127.0.0.1", 0)
+    p = s.port()
+    s.close()
+    return p
+}
+
+func httpGetRaw(port: int, path: str) -> str {
+    res = http.get("127.0.0.1", port, path)
+    return str(res.status()) + "|" + res.body()
+}
+
+test "coverage: helpers, range coalescing, sorting, and escaping" {
+    assert !covColorEnabled(true)
+    assertEq(covAnsi("32", "ok", false), "ok")
+    assert covAnsi("32", "ok", true).contains("\x1b[32mok\x1b[0m")
+    assertEq(covPctColorCode(95.0), "32")
+    assertEq(covPctColorCode(75.0), "33")
+    assertEq(covPctColorCode(40.0), "31")
+    assertEq(covRenderBar(-5.0, 4), "░░░░")
+    assertEq(covRenderBar(120.0, 4), "████")
+    assertEq(covRenderBar(50.0, 4), "██░░")
+    assertEq(covPadRight("ab", 5), "ab   ")
+    assertEq(covPadRight("abcdef", 3), "abcdef")
+    assertEq(covPadLeft("ab", 5), "   ab")
+    assertEq(covPadLeft("abcdef", 3), "abcdef")
+    assertEq(covRepeat("-", 3), "---")
+    assertEq(covJsonEsc("a\"b\\c\n\r\t\x01"), "a\\\"b\\\\c\\n\\r\\t ")
+    assertEq(covHtmlEsc("<a&\"b>"), "&lt;a&amp;&quot;b&gt;")
+    assertEq(covScriptJsonEsc("</script>"), "<\\/script>")
+    assert covStrLess("a.up", "b.up")
+    assert !covStrLess("b.up", "a.up")
+    assert covStrLess("a", "ab")
+    assert covIsTestPath("tests/foo.up")
+    assert covIsTestPath("pkg/tests/bar.up")
+    assert covIsTestPath("foo_test.up")
+    assert !covIsTestPath("src/math.up")
+
+    lines = [
+        CovLine(1, 3),
+        CovLine(2, 0),
+        CovLine(4, 0),
+        CovLine(5, 0),
+        CovLine(6, 0),
+        CovLine(8, 2),
+        CovLine(10, 0),
+        CovLine(12, 0),
+        CovLine(13, 0)
+    ]
+    assertEq(covFormatUncoveredRanges(lines), "2, 4-6, 10, 12-13")
+    assertEq(covFormatUncoveredRanges([CovLine(1, 1), CovLine(2, 4)]), "")
+}
+
+test "coverage: profile parsing, report exports, console, markdown, json, lcov, html" {
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_cov_unit_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(tmpDir)
+    srcPath = tmpDir + "/sample.up"
+    file.writeAll(srcPath, "func add(a: int, b: int) -> int {\n    if a < 0 {\n        return b\n    }\n    return a + b\n}\n")
+
+    profText = "mode: count\n"
+        + srcPath + ":1.1,1.1 1 2\n"
+        + srcPath + ":2.1,2.1 1 2\n"
+        + srcPath + ":3.1,3.1 1 0\n"
+        + srcPath + ":5.1,5.1 1 1\n"
+        + srcPath + ":5.1,5.1 1 3\n"
+        + "badline\n"
+        + "src/missing.up:10.1,10.1 1 0\n"
+        + "src/very/deeply/nested/directory/structure/for/truncation/check_module_name.up:1.1,1.1 1 1\n"
+
+    profPath = tmpDir + "/cov.out"
+    file.writeAll(profPath, profText)
+
+    rep = covParseProfileFile(profPath)
+    assertEq(len(rep.files), 3)
+    assertEq(rep.covered, 4)
+    assertEq(rep.total, 6)
+
+    emptyRep = covParseProfileFile(tmpDir + "/does_not_exist.out")
+    assertEq(len(emptyRep.files), 0)
+
+    conPlain = covRenderConsole(rep, true, true)
+    assert conPlain.contains("coverage:")
+    assert conPlain.contains("TOTAL")
+    assert conPlain.contains("4/6")
+    assert conPlain.contains("...")
+
+    conColor = covRenderConsole(rep, false, false)
+    assert conColor.contains("coverage:")
+
+    md = covRenderMarkdown(rep)
+    assert md.contains("# Coverage Report")
+    assert md.contains("| **TOTAL** | **4** | **6**")
+
+    js = covRenderJson(rep)
+    assert js.contains("\"coveredLines\": 4")
+    assert js.contains("\"totalLines\": 6")
+
+    lcov = covRenderLcov(rep)
+    assert lcov.contains("SF:" + srcPath)
+    assert lcov.contains("DA:5,4")
+    assert lcov.contains("end_of_record")
+
+    html = covRenderHtml(rep, "")
+    assert html.contains("<!doctype html>")
+    assert html.contains("cov-data")
+    assert html.contains("return a + b")
+    assert html.contains("Uncovered only")
+
+    mdOut = tmpDir + "/COVERAGE.md"
+    jsOut = tmpDir + "/cov.json"
+    lcovOut = tmpDir + "/cov.lcov"
+    htmlOut = tmpDir + "/cov.html"
+    profOut = tmpDir + "/cov2.out"
+    covWriteExports(rep, profOut, mdOut, jsOut, lcovOut, htmlOut)
+    assert file.exists(mdOut)
+    assert file.exists(jsOut)
+    assert file.exists(lcovOut)
+    assert file.exists(htmlOut)
+    assert file.exists(profOut)
+
+    # Verify round-trip parse of exported profile
+    rep2 = covParseProfileFile(profOut)
+    assertEq(rep2.covered, 4)
+    assertEq(rep2.total, 6)
+
+    cleanupDir(tmpDir)
+}
+
+func serveCovHelper(profText: str, port: int, maxReqs: int) -> int {
+    rep = covParseProfileText(profText)
+    return covServeWeb(rep, "127.0.0.1", port, maxReqs)
+}
+
+func serveCovCliHelper(profPath: str, port: int, maxReqs: int) -> int {
+    return trRunCoverageCli(["up", "coverage", "serve", profPath, "--host", "127.0.0.1", "--port", str(port), "--max-requests", str(maxReqs), "--no-color"], 2)
+}
+
+func serveDocCliHelper(srcFile: str, port: int, maxReqs: int) -> int {
+    return docRunCli(["up", "doc", srcFile, "--serve", "--host", "127.0.0.1", "--port", str(port), "--max-requests", str(maxReqs), "--no-color"], 2)
+}
+
+test "coverage: local HTTP web viewer serves HTML, JSON, Markdown, LCOV, health, and 404" {
+    port = pickFreePort()
+    srvTask = up serveCovHelper("mode: count\nsrc/demo.up:1.1,1.1 1 5\nsrc/demo.up:2.1,2.1 1 0\n", port, 6)
+    sleep(200)
+
+    rHtml = httpGetRaw(port, "/")
+    assert rHtml.startsWith("200|")
+    assert rHtml.contains("<!doctype html>")
+    assert rHtml.contains("src/demo.up")
+
+    rJson = httpGetRaw(port, "/api/coverage.json")
+    assert rJson.startsWith("200|")
+    assert rJson.contains("\"coveredLines\": 1")
+
+    rMd = httpGetRaw(port, "/coverage.md")
+    assert rMd.startsWith("200|")
+    assert rMd.contains("# Coverage Report")
+
+    rLcov = httpGetRaw(port, "/coverage.lcov")
+    assert rLcov.startsWith("200|")
+    assert rLcov.contains("SF:src/demo.up")
+
+    rHealth = httpGetRaw(port, "/health?ping=1")
+    assert rHealth.startsWith("200|")
+    assert rHealth.contains("\"ok\":true")
+
+    r404 = httpGetRaw(port, "/unknown")
+    assert r404.startsWith("404|")
+
+    rc = down srvTask
+    assertEq(rc, 0)
+}
+
+test "coverage: CLI subcommands report, md, json, lcov, html, serve, and run" {
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_cov_cli_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(tmpDir)
+    profPath = tmpDir + "/sample.out"
+    file.writeAll(profPath, "mode: count\nsrc/a.up:1.1,1.1 1 2\nsrc/a.up:2.1,2.1 1 1\n")
+
+    assertEq(trRunCoverageCli(["up", "coverage", "--help"], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "report", profPath, "--uncovered", "--no-color", "--min-coverage", "90"], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "report", profPath, "--no-color", "--min-coverage", "101"], 2), 1)
+    assertEq(trRunCoverageCli(["up", "coverage", "report", tmpDir + "/nope.out"], 2), 1)
+
+    emptyProf = tmpDir + "/empty.out"
+    file.writeAll(emptyProf, "mode: count\n")
+    assertEq(trRunCoverageCli(["up", "coverage", "report", emptyProf], 2), 1)
+
+    mdF = tmpDir + "/out.md"
+    jsF = tmpDir + "/out.json"
+    lcF = tmpDir + "/out.lcov"
+    htF = tmpDir + "/out.html"
+    assertEq(trRunCoverageCli(["up", "coverage", "md", profPath, "-o", mdF, "--no-color"], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "json", profPath, "-o", jsF, "--no-color"], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "lcov", profPath, "-o", lcF, "--no-color"], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "html", profPath, "-o", htF, "--no-color"], 2), 0)
+    assert file.exists(mdF)
+    assert file.exists(jsF)
+    assert file.exists(lcF)
+    assert file.exists(htF)
+
+    # Serve directly from profile file
+    port = pickFreePort()
+    srvTask = up serveCovCliHelper(profPath, port, 1)
+    sleep(200)
+    r = httpGetRaw(port, "/health")
+    assert r.startsWith("200|")
+    assertEq(down srvTask, 0)
+
+    # Run coverage on an actual tiny test file with exports
+    tFile = tmpDir + "/tiny_test.up"
+    file.writeAll(tFile, "func sq(x: int) -> int { return x * x }\ntest \"sq\" { assertEq(sq(3), 9) }\n")
+    runHtml = tmpDir + "/run.html"
+    runMd = tmpDir + "/run.md"
+    assertEq(trRunCoverageCli(["up", "coverage", "run", tFile, "--html", runHtml, "--md", runMd, "--uncovered", "--no-color", "--no-cache"], 2), 0)
+    assert file.exists(runHtml)
+    assert file.exists(runMd)
+
+    cleanupDir(tmpDir)
+}
+
+test "docgen: docstring coverage console, exports, gates, and live web server" {
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_doc_cov_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(tmpDir)
+    f1 = tmpDir + "/good.up"
+    file.writeAll(f1, "##! Good module.\n\n## Adds two integers.\n## @param a First value\n## @param b Second value\n## @returns Sum\nfunc add(a: int, b: int) -> int { return a + b }\n\nfunc undocumentedHelper(x: int) -> int { return x }\n")
+
+    mdOut = tmpDir + "/doc_cov.md"
+    jsOut = tmpDir + "/doc_cov.json"
+    htOut = tmpDir + "/doc_cov.html"
+
+    # 50% coverage: passes 40% gate, fails 100% gate
+    assertEq(docRunCli(["up", "doc", f1, "--coverage", "--cov-md", mdOut, "--cov-json", jsOut, "--cov-html", htOut, "--no-color", "--min-coverage", "40"], 2), 0)
+    assertEq(docRunCli(["up", "doc", f1, "--check", "--min-coverage", "100", "--no-color"], 2), 1)
+    assert file.exists(mdOut)
+    assert file.exists(jsOut)
+    assert file.exists(htOut)
+
+    mdTxt = file.readAll(mdOut)
+    assert mdTxt.contains("# Docstring Coverage Report")
+    assert mdTxt.contains("undocumentedHelper")
+
+    jsTxt = file.readAll(jsOut)
+    assert jsTxt.contains("\"documented\": 1")
+    assert jsTxt.contains("\"total\": 2")
+    assert jsTxt.contains("undocumentedHelper")
+
+    htTxt = file.readAll(htOut)
+    assert htTxt.contains("Docstring Coverage")
+    assert htTxt.contains("undocumentedHelper")
+
+    # Live up doc --serve
+    port = pickFreePort()
+    srvTask = up serveDocCliHelper(f1, port, 6)
+    sleep(250)
+
+    rRef = httpGetRaw(port, "/")
+    assert rRef.startsWith("200|")
+    assert rRef.contains("API Reference")
+    assert rRef.contains("add")
+
+    rCov = httpGetRaw(port, "/coverage")
+    assert rCov.startsWith("200|")
+    assert rCov.contains("Documentation Coverage")
+
+    rApiDoc = httpGetRaw(port, "/api/docs.json")
+    assert rApiDoc.startsWith("200|")
+    assert rApiDoc.contains("\"documented\": 1")
+
+    rApiCov = httpGetRaw(port, "/api/coverage.json")
+    assert rApiCov.startsWith("200|")
+    assert rApiCov.contains("undocumentedHelper")
+
+    rHealth = httpGetRaw(port, "/health")
+    assert rHealth.startsWith("200|")
+
+    r404 = httpGetRaw(port, "/nope")
+    assert r404.startsWith("404|")
+
+    assertEq(down srvTask, 0)
+    cleanupDir(tmpDir)
+}
+
+test "docgen: full markdown, html, json, directory, block-doc, enum, class, receiver, and side rendering" {
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_doc_full_" + str(os.pid()) + "_" + str(clockMs())
+    srcDir = tmpDir + "/src"
+    outMdDir = tmpDir + "/out_md"
+    outHtmlDir = tmpDir + "/out_html"
+    file.mkdirAll(srcDir)
+
+    richSrc = """/**!
+ * Rich module documentation block.
+ * Demonstrates all docstring forms and tags.
+ */
+
+## Color choices.
+enum Color {
+    Red = 0
+    Blue = 1
+}
+
+/**
+ * Counter class with fields and documented methods.
+ * @since 0.2.0
+ */
+class Counter {
+    val: int
+
+    func init(v: int) {
+        this.val = v
+    }
+
+    ## Increments the counter by delta.
+    ## @param delta Positive step value.
+    ## @returns Updated value.
+    ## @throws Error if delta is negative.
+    ## @deprecated Use addStep instead.
+    ## @example
+    ## c = Counter(1)
+    ## n = c.inc(2)
+    func inc(delta: int) -> int {
+        this.val += delta
+        return this.val
+    }
+}
+
+/**
+ * Receiver extension on int.
+ * @param x Base integer.
+ * @return Doubled value.
+ */
+func int.doubled(x: int) -> int {
+    return x * 2
+}
+
+## Background worker coroutine.
+## @example work(1)
+side func work(n: int) -> int {
+    return n
+}
+
+## Simple helper with `inline` code & <escapes>.
+func helper(a: int) -> int {
+    return a + 1
+}
+"""
+    fRich = srcDir + "/rich.up"
+    file.writeAll(fRich, richSrc)
+
+    # Single-file exports: Markdown, HTML, JSON
+    singleMd = tmpDir + "/ref.md"
+    singleHtml = tmpDir + "/ref.html"
+    singleJson = tmpDir + "/ref.json"
+    assertEq(docRunCli(["up", "doc", srcDir, "--single", singleMd, "--no-color", "--check", "--min-coverage", "100"], 2), 0)
+    assertEq(docRunCli(["up", "doc", srcDir, "--single", singleHtml, "--format", "html", "--no-color"], 2), 0)
+    assertEq(docRunCli(["up", "doc", srcDir, "--single", singleJson, "--format", "json", "--no-color"], 2), 0)
+
+    # Multi-file directory exports: Markdown & HTML
+    assertEq(docRunCli(["up", "doc", srcDir, "-o", outMdDir, "--no-color"], 2), 0)
+    assertEq(docRunCli(["up", "doc", srcDir, "-o", outHtmlDir, "--format", "html", "--no-color"], 2), 0)
+
+    # Empty directory handling
+    emptyDir = tmpDir + "/empty"
+    file.mkdirAll(emptyDir)
+    assertEq(docRunCli(["up", "doc", emptyDir, "--no-color"], 2), 0)
+
+    mdContent = file.readAll(singleMd)
+    assert mdContent.contains("Color")
+    assert mdContent.contains("Counter")
+    assert mdContent.contains("Deprecated:")
+    assert mdContent.contains("Throws:")
+    assert mdContent.contains("Example:")
+
+    htmlContent = file.readAll(singleHtml)
+    assert htmlContent.contains("ref-depr")
+    assert htmlContent.contains("ref-example-wrap")
+    assert htmlContent.contains("inline-code")
+    assert htmlContent.contains("&lt;escapes&gt;")
+
+    jsonContent = file.readAll(singleJson)
+    assert jsonContent.contains("\"coveragePercent\": 100.0")
+    assert file.exists(outMdDir + "/INDEX.md")
+    assert file.exists(outHtmlDir + "/index.html")
+
+    cleanupDir(outMdDir)
+    cleanupDir(outHtmlDir)
+    cleanupDir(srcDir)
+    cleanupDir(emptyDir)
+    cleanupDir(tmpDir)
+}

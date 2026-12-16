@@ -1206,6 +1206,30 @@ entry:
   ret i64 %h
 }
 
+define internal i64 @up_http_write_all(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  %off_p = alloca i64
+  store i64 0, ptr %off_p
+  br label %loop
+loop:
+  %off = load i64, ptr %off_p
+  %done = icmp sge i64 %off, %len
+  br i1 %done, label %ret_ok, label %step
+step:
+  %rem = sub i64 %len, %off
+  %ptr_cur = getelementptr i8, ptr %buf, i64 %off
+  %w = call i64 @write(i32 %fd, ptr %ptr_cur, i64 %rem)
+  %bad = icmp sle i64 %w, 0
+  br i1 %bad, label %ret_ok, label %adv
+adv:
+  %next = add i64 %off, %w
+  store i64 %next, ptr %off_p
+  br label %loop
+ret_ok:
+  %fin = load i64, ptr %off_p
+  ret i64 %fin
+}
+
 define internal i64 @up_http_req_send(i64 %h, ptr %body) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
@@ -1221,8 +1245,8 @@ entry:
   %hbuf = call ptr @malloc(i64 %hbuf_sz)
   %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %blen)
   %hn64 = sext i32 %hn to i64
-  %w1 = call i64 @write(i32 %fd, ptr %hbuf, i64 %hn64)
-  %w2 = call i64 @write(i32 %fd, ptr %body, i64 %blen)
+  %w1 = call i64 @up_http_write_all(i32 %fd, ptr %hbuf, i64 %hn64)
+  %w2 = call i64 @up_http_write_all(i32 %fd, ptr %body, i64 %blen)
   call void @free(ptr %hbuf)
   %cl = call i32 @close(i32 %fd)
   store i32 -1, ptr %fdp

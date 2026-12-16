@@ -37,10 +37,40 @@ up test tests/                           # run all tests in a directory
 up test math_test.up                     # run a single test file
 up test -f "conversion"                  # run only tests matching a substring
 up test -j 8                             # set parallel worker count
-up test --coverage tests/                # measure native LLVM statement-line coverage
+up test --coverage tests/                # measure native LLVM line coverage with console bars
+up test --coverage --cov-uncovered tests/ # include coalesced uncovered line ranges in console
 up test --cov-profile cov.out tests/     # write count-mode coverage profile
+up test --cov-md COVERAGE.md tests/      # export GitHub-ready Markdown coverage report
+up test --cov-json cov.json tests/       # export machine-readable JSON coverage report
+up test --cov-lcov cov.lcov tests/       # export LCOV report for IDE and CI tools
+up test --cov-html cov.html tests/       # export standalone interactive HTML viewer
+up test --cov-serve --cov-port 4173 tests/ # serve interactive coverage UI over local HTTP
 up test --no-cache tests/                # bypass the content-addressed binary cache
 ```
+
+## Coverage Command (`up coverage`)
+
+Use `up coverage` to extract line coverage, format existing `--cov-profile` files into console tables or documentation artifacts, or launch the local interactive Light and Dark HTML web viewer:
+
+```bash
+# Run tests with coverage, print console table with uncovered lines, and export Markdown + HTML
+up coverage tests/ --uncovered --md COVERAGE.md --html coverage.html
+
+# Inspect an existing profile without re-running tests
+up coverage report cov.out --uncovered --min-coverage 95
+
+# Convert an existing profile to Markdown, JSON, LCOV, or standalone HTML
+up coverage md cov.out -o COVERAGE.md
+up coverage json cov.out -o coverage.json
+up coverage lcov cov.out -o coverage.lcov
+up coverage html cov.out -o coverage.html
+
+# Serve interactive coverage UI locally (also exposes /api/coverage.json, /coverage.md, /coverage.lcov)
+up coverage serve tests/ --port 4173
+up coverage serve cov.out --port 4173
+```
+
+Pass `--no-color` (or set `NO_COLOR=1`) to disable ANSI terminal highlighting in CI logs.
 
 `up test` compiles test files in parallel across available CPU cores, reuses content-addressed build artifacts across runs (including imported module hashes), isolates each test in its own scope and exception guard, and checks that no heap allocations leak after each test completes.
 

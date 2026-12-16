@@ -66,16 +66,16 @@ up build -O3 hello.up -o hello && ./hello
 
 | Platform | Architecture | File | Size | SHA-256 |
 | --- | --- | --- | --- | --- |
-| macOS | Apple Silicon | `up-v0.2.0-darwin-arm64.dmg` | 36.0 MB | `ee969b335a2de7079c82b9f003514d4be03e74191fc0b6c496cc6dccfbb445c6` |
-| macOS | Apple Silicon | `up-v0.2.0-darwin-arm64.tar.gz` | 30.8 MB | `e3abfbee110fa0690fa407a9bff837ff4ae5d039166d023c8d3d177d9492be82` |
-| macOS | Intel x64 | `up-v0.2.0-darwin-x86_64.dmg` | 2.2 MB | `3ee9912e78f22170f3e638c1c49391df02402aeb7eecc411c720ed8e72e7aecd` |
-| macOS | Intel x64 | `up-v0.2.0-darwin-x86_64.tar.gz` | 1.6 MB | `2a1d5d26050c9e64d117f93046b05279af834c31c93b01f9c0030ad6464f3800` |
-| Windows | x64 | `up-v0.2.0-windows-x86_64.msi` | 71.9 MB | `8ee0c2035ae8cab79ef20a702e9703cdaf5cfbaf5da0d2acf77d778524491182` |
-| Windows | x64 | `up-v0.2.0-windows-x86_64.zip` | 116.5 MB | `e2392933e7442657c30f10369d3871cd5f1e0634b234b6a591c81672e5e8c1ab` |
-| Linux | x86_64 | `up-v0.2.0-linux-x86_64.deb` | 28.9 MB | `b17c8e0c738c12499bac2bd1ecc9ac55864c94b28316711a6421558efa9030a8` |
-| Linux | x86_64 | `up-v0.2.0-linux-x86_64.tar.gz` | 40.5 MB | `0ec4bdd638e3ecf3eda5a9304acd0e11cc7ccb6eb77b30c55d5ba46bb25aa887` |
-| Linux | ARM64 | `up-v0.2.0-linux-aarch64.deb` | 28.1 MB | `aa4244438333bb3cfb2916b8eedde706c8b2fd5108e1170175103a12cea23c0d` |
-| Linux | ARM64 | `up-v0.2.0-linux-aarch64.tar.gz` | 40.0 MB | `2db886e4083c450693114055ea98f9c75b3fec12d2847d48465b9a279c4d2d43` |
+| macOS | Apple Silicon | `up-v0.2.0-darwin-arm64.dmg` | 36.0 MB | `e5843af32ab32e917c22a95b3f27415801adb22e09a254306dcacd400f72b3b9` |
+| macOS | Apple Silicon | `up-v0.2.0-darwin-arm64.tar.gz` | 30.8 MB | `d409f314e80e4b6d6a87e43ae7f664a5ff70f9f0196e84c2b06b408cc8951ff0` |
+| macOS | Intel x64 | `up-v0.2.0-darwin-x86_64.dmg` | 2.2 MB | `985e8c88702a103689cddb43f9a59b9c00bc55ae14c6cde4585c9e913531ad3b` |
+| macOS | Intel x64 | `up-v0.2.0-darwin-x86_64.tar.gz` | 1.6 MB | `9a961ae062774730e84384af1a99255981301395e5a867d6530be16535925456` |
+| Windows | x64 | `up-v0.2.0-windows-x86_64.msi` | 71.9 MB | `47af541d471e38a330a1b841ee21438c0fe737faee86bd1ac17961a28ec80ee4` |
+| Windows | x64 | `up-v0.2.0-windows-x86_64.zip` | 116.5 MB | `6f282bb2b25a52d9470d7e347f29c37b8f5526035b50eb1453b2d2442fe6613b` |
+| Linux | x86_64 | `up-v0.2.0-linux-x86_64.deb` | 28.9 MB | `b413b999020e646877e6a2fb3c002b77b77b91076cf6f670204c7f272107de47` |
+| Linux | x86_64 | `up-v0.2.0-linux-x86_64.tar.gz` | 40.5 MB | `80a3bb61e36d62a7a9ab8eed5cd16a9c75b4935b20854d87a0890617da4a1c72` |
+| Linux | ARM64 | `up-v0.2.0-linux-aarch64.deb` | 28.1 MB | `ba2c5ef37dc22f4188b403c43f6c10a5798607a6940d09ad4ef0abea2b497b1e` |
+| Linux | ARM64 | `up-v0.2.0-linux-aarch64.tar.gz` | 40.0 MB | `95c643ebb0505a8727a5afb5f5e67ac8457f879080c867cc236a2932fe5aba2f` |
 
 Verify cryptographic GitHub SLSA provenance on any downloaded artifact:
 
