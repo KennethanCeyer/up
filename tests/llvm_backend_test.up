@@ -5,7 +5,7 @@ import os
 import file
 import process
 import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
-import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compIsMuslTarget, compShellQuote from src.compiler
+import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug from src.compiler
 
 func tmpDirForBackendTest() -> str {
     base = os.env("TMPDIR")
@@ -123,6 +123,13 @@ test "llvm_backend: CRT IR, sysroot discovery, and dynamic library alias registr
     assertTrue(compPatchTargetPlatform(samplePlat, "aarch64-linux-android").contains("android"))
     assertTrue(compPatchTargetPlatform(samplePlat, "aarch64-ios").contains("ios"))
     assertEq(compPatchRegMatch64("noop"), "noop")
+    assertTrue(compPatchRegMatch64("@up_regmatch_so(ptr %pm) alwaysinline nounwind {\nentry:\n  %v32 = load i32, ptr %pm\n  %v64 = sext i32 %v32 to i64\n  ret i64 %v64\n}").contains("load i64"))
+    assertTrue(compPatchRegMatch64("@up_regmatch_eo(ptr %pm) alwaysinline nounwind {\nentry:\n  %ep = getelementptr i8, ptr %pm, i64 4\n  %v32 = load i32, ptr %ep\n  %v64 = sext i32 %v32 to i64\n  ret i64 %v64\n}").contains("i64 8"))
+    assertEq(compPatchSideSwapWin("noop"), "noop")
+    assertEq(compPatchSideSwapArm64("noop"), "noop")
+    winIoIr = "  %a = call i64 @recv(i32 %fd, ptr %p, i64 1, i32 0)\n  %b = call i64 @send(i32 %fd, ptr %p, i64 1, i32 0)\n  %c = call i64 @recvfrom(i32 %fd, ptr %p, i64 1, i32 0, ptr %s, ptr %l)\n  %d = call i64 @sendto(i32 %fd, ptr %p, i64 1, i32 0, ptr %s, i32 16)\n  %e = call i64 @read(i32 %fd, ptr %p, i64 1)\n  %f = call i64 @write(i32 %fd, ptr %p, i64 1)\n"
+    patchedWinIo = compPatchWinIoCalls(winIoIr)
+    assertTrue(patchedWinIo.contains("@up_win_recv(") && patchedWinIo.contains("@up_win_write("))
     assertTrue(len(compEffectiveTarget("")) > 0)
 
     # Verify @reg:<alias>=<path> registration in c_interop.ll
@@ -306,8 +313,18 @@ test "llvm_backend: compiler embedded and driver fallback build modes end-to-end
     _ = compBuildCached(multiFile, multiCode, outDrvSplit, "0", "", "", 0, true)
     _ = compBuildMonolithic(srcFile, srcCode, outDrvMono, "0", "", "", 0, true)
     _ = compBuildWithDebugInfo(srcFile, srcCode, outDrvDbg, "0", "", true)
+    outTr = d + "/sample_tr"
+    outDb = d + "/sample_db"
+    if llvmHostOs() == "windows" {
+        outTr = outTr + ".exe"
+        outDb = outDb + ".exe"
+    }
+    _ = compBuildTrace(srcFile, srcCode, "", outTr, "0", true)
+    _ = compBuildDebug(srcFile, srcCode, "", outDb, true)
     os.setEnv("UP_BACKEND", "")
     llvmResetBackendState()
+    _ = compBuildTrace(srcFile, srcCode, "", outTr, "0", true)
+    _ = compBuildDebug(srcFile, srcCode, "", outDb, true)
 
     if llvmHostOs() == "windows" {
         if file.exists(outMulti) {
