@@ -48,6 +48,7 @@ for pfx in /opt/homebrew/opt/lld@18 /usr/local/opt/lld@18 /opt/homebrew/opt/lld 
 done
 
 LLD_LIBS="-llldELF -llldMachO -llldCOFF -llldWasm -llldCommon"
+LLVM_COMPS="core irreader passes target x86 aarch64 webassembly bitreader bitwriter asmparser asmprinter lto mc object option debuginfodwarf debuginfopdb demangle windowsdriver windowsmanifest libdriver binaryformat remarks targetparser textapi symbolize"
 
 if [ "$OS" = "Darwin" ]; then
     if [ "$MODE" = "--lld-only" ]; then
@@ -59,7 +60,7 @@ if [ "$OS" = "Darwin" ]; then
             -o "$OUT"
     else
         OUT="$OUT_DIR/libup_llvm.dylib"
-        LLVM_LIBS="$($LLVM_CFG --libs core irreader passes target x86 aarch64 webassembly bitreader bitwriter asmparser asmprinter lto --link-static)"
+        LLVM_LIBS="$($LLVM_CFG --libs $LLVM_COMPS --link-static)"
         SYS_LIBS="$($LLVM_CFG --system-libs --link-static)"
         $CXX -std=c++17 -O2 -fPIC -shared \
             $CXXFLAGS $EXTRA_INC "$SRC" \
@@ -74,11 +75,11 @@ else
         $CXX -std=c++17 -O2 -fPIC -shared -DUP_LLD_ONLY \
             $CXXFLAGS $EXTRA_INC "$SRC" \
             $LDFLAGS $EXTRA_LIB -Wl,--start-group $LLD_LIBS -Wl,--end-group -lLLVM-18 \
-            -Wl,-rpath,'$ORIGIN' -Wl,--as-needed \
+            -Wl,-rpath,'$ORIGIN' -Wl,--as-needed -Wl,-z,defs \
             -o "$OUT"
     else
         OUT="$OUT_DIR/libup_llvm.so"
-        LLVM_LIBS="$($LLVM_CFG --libs core irreader passes target x86 aarch64 webassembly bitreader bitwriter asmparser asmprinter lto --link-static)"
+        LLVM_LIBS="$($LLVM_CFG --libs $LLVM_COMPS --link-static)"
         if [ ! -f "$LIBDIR/libPolly.a" ]; then
             LLVM_LIBS="$(printf '%s' "$LLVM_LIBS" | sed 's/-lPollyISL//g; s/-lPolly//g')"
         fi
@@ -87,8 +88,21 @@ else
             $CXXFLAGS $EXTRA_INC "$SRC" \
             $LDFLAGS $EXTRA_LIB \
             -Wl,--start-group $LLD_LIBS $LLVM_LIBS -Wl,--end-group \
-            $SYS_LIBS -Wl,--as-needed -Wl,--export-dynamic \
+            $SYS_LIBS -Wl,--as-needed -Wl,-z,defs -Wl,--export-dynamic \
             -o "$OUT"
     fi
     ls -lh "$OUT"
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$OUT" "$MODE" <<'PY'
+import ctypes, sys
+path, mode = sys.argv[1], sys.argv[2]
+lib = ctypes.CDLL(path)
+assert hasattr(lib, "up_lld_link"), f"{path} missing up_lld_link"
+if mode != "--lld-only":
+    for sym in ("LLVMContextCreate", "LLVMParseIRInContext", "LLVMRunPasses", "LLVMTargetMachineEmitToFile"):
+        assert hasattr(lib, sym), f"{path} missing {sym}"
+print(f"Verified {path}: up_lld_link + LLVM-C symbols exported and loadable via dlopen!")
+PY
 fi

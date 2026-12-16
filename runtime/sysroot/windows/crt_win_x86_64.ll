@@ -1,9 +1,17 @@
-; Pure LLVM 18 IR Windows x86_64 CRT startup & standalone POSIX shim for embedded LLD COFF linking.
-; Zero MinGW or Visual Studio runtime dependencies: links directly against kernel32.dll, ws2_32.dll, and msvcrt.dll.
+; Pure LLVM 18 IR Windows x86_64 CRT startup & standalone POSIX/UCRT shim for embedded LLD COFF linking.
+; Zero MinGW or Visual Studio runtime dependencies: links directly against kernel32.dll, ws2_32.dll, and ucrtbase.dll.
 
 target triple = "x86_64-w64-windows-gnu"
 
-declare i32 @__getmainargs(ptr, ptr, ptr, i32, ptr)
+declare i32 @_configure_narrow_argv(i32)
+declare ptr @__p___argc()
+declare ptr @__p___argv()
+declare ptr @__acrt_iob_func(i32)
+declare i32 @__stdio_common_vfprintf(i64, ptr, ptr, ptr, ptr)
+declare i32 @__stdio_common_vsprintf(i64, ptr, i64, ptr, ptr, ptr)
+declare void @llvm.va_start(ptr)
+declare void @llvm.va_end(ptr)
+
 declare i32 @main(i32, ptr)
 declare void @ExitProcess(i32)
 declare i32 @fflush(ptr)
@@ -17,6 +25,7 @@ declare i32 @_access(ptr, i32)
 declare i32 @_chdir(ptr)
 declare ptr @_getcwd(ptr, i32)
 declare i32 @_mkdir(ptr)
+declare i32 @_rmdir(ptr)
 declare i32 @_unlink(ptr)
 declare i32 @_isatty(i32)
 declare i64 @_lseeki64(i32, i64, i32)
@@ -29,8 +38,10 @@ declare i32 @_getpid()
 declare i32 @_chsize_s(i32, i64)
 declare i32 @_pipe(ptr, i32, i32)
 declare i32 @_dup2(i32, i32)
-declare i32 @gmtime_s(ptr, ptr)
-declare i32 @localtime_s(ptr, ptr)
+declare ptr @_strdup(ptr)
+declare i64 @_time64(ptr)
+declare i32 @_gmtime64_s(ptr, ptr)
+declare i32 @_localtime64_s(ptr, ptr)
 declare i64 @_mkgmtime64(ptr)
 declare i32 @GetFileAttributesA(ptr)
 declare ptr @FindFirstFileA(ptr, ptr)
@@ -59,20 +70,14 @@ entry:
   ret void
 }
 
-; === Windows x64 entry point ===
+; === Windows x64 entry point (Universal CRT: ucrtbase.dll) ===
 define void @mainCRTStartup() {
 entry:
-  %argc = alloca i32, align 4
-  %argv = alloca ptr, align 8
-  %envp = alloca ptr, align 8
-  %si = alloca i64, align 8
-  store i32 0, ptr %argc
-  store ptr null, ptr %argv
-  store ptr null, ptr %envp
-  store i64 0, ptr %si
-  %r0 = call i32 @__getmainargs(ptr %argc, ptr %argv, ptr %envp, i32 0, ptr %si)
-  %ac = load i32, ptr %argc
-  %av = load ptr, ptr %argv
+  %r0 = call i32 @_configure_narrow_argv(i32 1)
+  %acp = call ptr @__p___argc()
+  %avp = call ptr @__p___argv()
+  %ac = load i32, ptr %acp
+  %av = load ptr, ptr %avp
   %rc = call i32 @main(i32 %ac, ptr %av)
   %fl = call i32 @fflush(ptr null)
   call void @ExitProcess(i32 %rc)
@@ -92,7 +97,50 @@ entry:
   unreachable
 }
 
-; === POSIX CRT forwarding shims to msvcrt.dll ===
+; === UCRT stdio wrappers (printf / fprintf / snprintf) ===
+define i32 @printf(ptr %fmt, ...) {
+entry:
+  %ap = alloca ptr, align 8
+  call void @llvm.va_start(ptr %ap)
+  %va = load ptr, ptr %ap
+  %out = call ptr @__acrt_iob_func(i32 1)
+  %r = call i32 @__stdio_common_vfprintf(i64 0, ptr %out, ptr %fmt, ptr null, ptr %va)
+  call void @llvm.va_end(ptr %ap)
+  ret i32 %r
+}
+
+define i32 @fprintf(ptr %stream, ptr %fmt, ...) {
+entry:
+  %ap = alloca ptr, align 8
+  call void @llvm.va_start(ptr %ap)
+  %va = load ptr, ptr %ap
+  %r = call i32 @__stdio_common_vfprintf(i64 0, ptr %stream, ptr %fmt, ptr null, ptr %va)
+  call void @llvm.va_end(ptr %ap)
+  ret i32 %r
+}
+
+define i32 @snprintf(ptr %buf, i64 %sz, ptr %fmt, ...) {
+entry:
+  %ap = alloca ptr, align 8
+  call void @llvm.va_start(ptr %ap)
+  %va = load ptr, ptr %ap
+  ; _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR (2)
+  %r = call i32 @__stdio_common_vsprintf(i64 2, ptr %buf, i64 %sz, ptr %fmt, ptr null, ptr %va)
+  call void @llvm.va_end(ptr %ap)
+  ret i32 %r
+}
+
+define i32 @sprintf(ptr %buf, ptr %fmt, ...) {
+entry:
+  %ap = alloca ptr, align 8
+  call void @llvm.va_start(ptr %ap)
+  %va = load ptr, ptr %ap
+  %r = call i32 @__stdio_common_vsprintf(i64 0, ptr %buf, i64 -1, ptr %fmt, ptr null, ptr %va)
+  call void @llvm.va_end(ptr %ap)
+  ret i32 %r
+}
+
+; === POSIX CRT forwarding shims to ucrtbase.dll ===
 define i32 @access(ptr %p, i32 %m) {
 entry:
   %r = call i32 @_access(ptr %p, i32 %m)
@@ -115,6 +163,12 @@ entry:
 define i32 @mkdir(ptr %p, i32 %mode) {
 entry:
   %r = call i32 @_mkdir(ptr %p)
+  ret i32 %r
+}
+
+define i32 @rmdir(ptr %p) {
+entry:
+  %r = call i32 @_rmdir(ptr %p)
   ret i32 %r
 }
 
@@ -194,6 +248,12 @@ entry:
   ret i32 %r
 }
 
+define ptr @strdup(ptr %s) {
+entry:
+  %r = call ptr @_strdup(ptr %s)
+  ret ptr %r
+}
+
 define i32 @execl(ptr %p, ...) {
 entry:
   ret i32 -1
@@ -204,9 +264,15 @@ entry:
   ret i32 0
 }
 
+define i64 @time(ptr %tp) {
+entry:
+  %r = call i64 @_time64(ptr %tp)
+  ret i64 %r
+}
+
 define ptr @gmtime_r(ptr %tp, ptr %out) {
 entry:
-  %r = call i32 @gmtime_s(ptr %out, ptr %tp)
+  %r = call i32 @_gmtime64_s(ptr %out, ptr %tp)
   %ok = icmp eq i32 %r, 0
   %res = select i1 %ok, ptr %out, ptr null
   ret ptr %res
@@ -214,7 +280,7 @@ entry:
 
 define ptr @localtime_r(ptr %tp, ptr %out) {
 entry:
-  %r = call i32 @localtime_s(ptr %out, ptr %tp)
+  %r = call i32 @_localtime64_s(ptr %out, ptr %tp)
   %ok = icmp eq i32 %r, 0
   %res = select i1 %ok, ptr %out, ptr null
   ret ptr %res
