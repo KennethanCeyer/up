@@ -221,6 +221,25 @@ up lint tests/memory_gate_test.up
 
 </details>
 
+### Upgrading, Version Pinning & Environment Configuration
+
+`up` never emits unsolicited auto-update notifications during compilation or CI runs. Instead, every version installs cleanly side-by-side in `$UP_HOME/versions/<ver>/` (with its matching `bin/up`, `runtime/`, and `lib/`), and can be pinned per project or per shell environment:
+
+<p align="center">
+  <img src="./docs/assets/upgrade-env-demo.svg" width="800" alt="up compiler upgrade, version pinning, and env configuration demo" />
+</p>
+
+```bash
+up upgrade --check                     # check latest compiler release
+up upgrade                             # upgrade to latest (SHA256 verified)
+up upgrade 0.1.0 --no-default          # install another version side-by-side
+up pin 0.2.0                           # write .up-version (or --toml for upkg.toml)
+eval "$(up env --export)"              # configure UP_HOME, UP_VERSION, UP_RUNTIME_DIR, PATH
+up env --install-shim                  # optional version-aware auto-switching shim
+```
+
+Resolution precedence: `UP_VERSION` env var → `.up-version` → `upkg.toml` `[toolchain]` → `$UP_HOME/default` → running binary. See [`docs/commands/upgrade_and_env.md`](./docs/commands/upgrade_and_env.md) for all shells (`bash`, `zsh`, `fish`, `pwsh`, `dotenv`) and CI examples.
+
 ## Quick Start
 
 Install or build `up`, then run, compile, test, profile, trace, or debug any `.up` source file through the single CLI binary:
@@ -341,6 +360,7 @@ Before retiring the original Go compiler ([`45bea8c`](https://github.com/Kenneth
 
 ## Documentation
 
+- [`docs/commands/upgrade_and_env.md`](./docs/commands/upgrade_and_env.md) — `up upgrade`, `up pin`, `up env`, versioned toolchain store, and shell/CI setup
 <details>
 <summary>Full documentation index and type system diagram</summary>
 

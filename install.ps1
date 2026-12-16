@@ -1,11 +1,12 @@
-# Install a prebuilt up compiler release and its LLVM 18 IR runtime onto PATH on Windows.
+# Install a prebuilt up compiler release into a versioned store and onto PATH on Windows.
 $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:UP_REPO) { $env:UP_REPO } else { "KennethanCeyer/up" }
-$InstallRoot = if ($env:UP_INSTALL_DIR) { $env:UP_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "up" }
+$InstallRoot = if ($env:UP_HOME) { $env:UP_HOME } elseif ($env:UP_INSTALL_DIR) { $env:UP_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "up" }
 $BinDir = Join-Path $InstallRoot "bin"
 $RuntimeDir = Join-Path $InstallRoot "runtime"
 $Version = if ($env:UP_VERSION) { $env:UP_VERSION } else { "latest" }
+$DoPin = if ($env:UP_PIN -eq "1") { $true } else { $false }
 
 function Resolve-LatestTag {
     param([string]$RepoName)
@@ -39,6 +40,7 @@ if ($Version -eq "latest") {
 } else {
     $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
 }
+$Ver = $Tag.TrimStart("v", "V")
 
 $Archive = "up-$Tag-windows-x86_64.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
@@ -75,20 +77,37 @@ try {
         throw "Unexpected archive layout in $Archive"
     }
 
-    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-    Copy-Item -Path $SrcBin -Destination (Join-Path $BinDir "up.exe") -Force
-    if (Test-Path $RuntimeDir) {
-        Remove-Item -Path $RuntimeDir -Recurse -Force
-    }
-    Copy-Item -Path $SrcRuntime -Destination $RuntimeDir -Recurse -Force
+    # Populate versioned toolchain store
+    $VerDir = Join-Path (Join-Path $InstallRoot "versions") $Ver
+    $VerBinDir = Join-Path $VerDir "bin"
+    $VerRuntimeDir = Join-Path $VerDir "runtime"
+    New-Item -ItemType Directory -Path $VerBinDir -Force | Out-Null
+    Copy-Item -Path $SrcBin -Destination (Join-Path $VerBinDir "up.exe") -Force
+    if (Test-Path $VerRuntimeDir) { Remove-Item -Path $VerRuntimeDir -Recurse -Force }
+    Copy-Item -Path $SrcRuntime -Destination $VerRuntimeDir -Recurse -Force
 
     $SrcLib = Join-Path $ExtractDir "lib"
+    if (Test-Path $SrcLib) {
+        $VerLibDir = Join-Path $VerDir "lib"
+        if (Test-Path $VerLibDir) { Remove-Item -Path $VerLibDir -Recurse -Force }
+        Copy-Item -Path $SrcLib -Destination $VerLibDir -Recurse -Force
+    }
+    Set-Content -Path (Join-Path $InstallRoot "default") -Value $Ver -NoNewline
+
+    # Sync active bin, runtime, and lib
+    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+    Copy-Item -Path $SrcBin -Destination (Join-Path $BinDir "up.exe") -Force
+    if (Test-Path $RuntimeDir) { Remove-Item -Path $RuntimeDir -Recurse -Force }
+    Copy-Item -Path $SrcRuntime -Destination $RuntimeDir -Recurse -Force
+
     $LibDir = Join-Path $InstallRoot "lib"
     if (Test-Path $SrcLib) {
-        if (Test-Path $LibDir) {
-            Remove-Item -Path $LibDir -Recurse -Force
-        }
+        if (Test-Path $LibDir) { Remove-Item -Path $LibDir -Recurse -Force }
         Copy-Item -Path $SrcLib -Destination $LibDir -Recurse -Force
+    }
+
+    if ($DoPin) {
+        Set-Content -Path ".up-version" -Value $Ver -NoNewline
     }
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -101,8 +120,8 @@ try {
         Write-Host "info added $BinDir to User PATH" -ForegroundColor Yellow
     }
 
-    Write-Host "ok   installed up $Tag -> $BinDir\up.exe (runtime: $RuntimeDir)" -ForegroundColor Green
-    Write-Host "info open a new terminal and run: up version"
+    Write-Host "ok   installed up $Tag -> $BinDir\up.exe (store: $VerDir)" -ForegroundColor Green
+    Write-Host "info run 'up env' to inspect or export environment configuration"
 } finally {
     if (Test-Path $TmpDir) {
         Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
