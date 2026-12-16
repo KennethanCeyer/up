@@ -1091,7 +1091,7 @@ err:
   unreachable
 parse:
   %raw = call ptr @calloc(i64 1, i64 16385)
-  %n = call i64 @read(i32 %cfd, ptr %raw, i64 16384)
+  %n = call i64 @recv(i32 %cfd, ptr %raw, i64 16384, i32 0)
   ; Parse METHOD SP PATH SP ...
   %sp1 = call ptr @strchr(ptr %raw, i32 32)
   %has_sp1 = icmp ne ptr %sp1, null
@@ -1218,7 +1218,7 @@ loop:
 step:
   %rem = sub i64 %len, %off
   %ptr_cur = getelementptr i8, ptr %buf, i64 %off
-  %w = call i64 @write(i32 %fd, ptr %ptr_cur, i64 %rem)
+  %w = call i64 @send(i32 %fd, ptr %ptr_cur, i64 %rem, i32 0)
   %bad = icmp sle i64 %w, 0
   br i1 %bad, label %ret_ok, label %adv
 adv:
@@ -1260,7 +1260,7 @@ entry:
   %fdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 0
   %stp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 4
   %hdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
-  %sfd = load i32, ptr %fdp
+  %fd = load i32, ptr %fdp
   %ffd = load i32, ptr %fp
   %st = load i64, ptr %stp
   %hd = load ptr, ptr %hdp
@@ -1271,10 +1271,10 @@ entry:
   %hbuf = call ptr @malloc(i64 %hbuf_sz)
   %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %fsz)
   %hn64 = sext i32 %hn to i64
-  %w1 = call i64 @write(i32 %sfd, ptr %hbuf, i64 %hn64)
+  %w1 = call i64 @up_http_write_all(i32 %fd, ptr %hbuf, i64 %hn64)
   call void @free(ptr %hbuf)
-  %sent = call i64 @sendfile(i32 %sfd, i32 %ffd, ptr null, i64 %fsz)
-  %cl = call i32 @close(i32 %sfd)
+  %sent = call i64 @sendfile(i32 %fd, i32 %ffd, ptr null, i64 %fsz)
+  %cl = call i32 @close(i32 %fd)
   store i32 -1, ptr %fdp
   ret i64 %sent
 }
@@ -1282,7 +1282,7 @@ entry:
 define internal i64 @up_http_exchange(ptr %host, i64 %port, ptr %req_buf, i64 %req_len) {
 entry:
   %fd = call i32 @up_raw_tcp_connect(ptr %host, i64 %port)
-  %w = call i64 @write(i32 %fd, ptr %req_buf, i64 %req_len)
+  %w = call i64 @up_http_write_all(i32 %fd, ptr %req_buf, i64 %req_len)
   %resp = call ptr @calloc(i64 1, i64 32769)
   br label %rloop
 rloop:
@@ -1292,14 +1292,14 @@ rloop:
   br i1 %full, label %rdone, label %rread
 rread:
   %dst = getelementptr i8, ptr %resp, i64 %tot
-  %n = call i64 @read(i32 %fd, ptr %dst, i64 %rem)
+  %n = call i64 @recv(i32 %fd, ptr %dst, i64 %rem, i32 0)
   %eof = icmp sle i64 %n, 0
   br i1 %eof, label %rdone, label %rcont
 rcont:
   %tot2 = add i64 %tot, %n
   br label %rloop
 rdone:
-  %c = call i32 @close(i32 %fd)
+  %cl = call i32 @close(i32 %fd)
   ; Parse HTTP/1.1 <status> ...
   %sp = call ptr @strchr(ptr %resp, i32 32)
   %has_sp = icmp ne ptr %sp, null
