@@ -95,6 +95,9 @@ jobs:
       - name: Provision ephemeral GCP n2-standard-8 (Intel Ice Lake, auto-delete <= 90m)
         run: |
           set -euo pipefail
+          ssh-keygen -t ed25519 -N "" -C "bench-ephemeral" -f /tmp/bench-ssh-key -q
+          printf "bench:%s\n" "$(cat /tmp/bench-ssh-key.pub)" > /tmp/bench-ssh-keys
+
           gcloud compute instances create "$VM_NAME" \
             --project="$GCP_PROJECT" \
             --zone="$GCP_ZONE" \
@@ -105,10 +108,11 @@ jobs:
             --boot-disk-size="60GB" \
             --boot-disk-type="pd-ssd" \
             --service-account="$VM_SA" \
-            --scopes="https://www.googleapis.com/auth/cloud-platform" \
+            --scopes="https://www.googleapis.com/auth/logging.write" \
             --tags="ephemeral-bench" \
             --labels="purpose=ephemeral-bench,managed-by=github-actions" \
-            --metadata="enable-oslogin=TRUE" \
+            --metadata="enable-oslogin=FALSE,block-project-ssh-keys=TRUE" \
+            --metadata-from-file="ssh-keys=/tmp/bench-ssh-keys" \
             --max-run-duration="5400s" \
             --instance-termination-action="DELETE" \
             --quiet
@@ -117,7 +121,8 @@ jobs:
           READY=0
           for i in $(seq 1 30); do
             if gcloud compute ssh --quiet --tunnel-through-iap \
-              --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$VM_NAME" \
+              --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+              --ssh-key-file=/tmp/bench-ssh-key "bench@${VM_NAME}" \
               --command="echo READY" >/tmp/ssh-probe.out 2>&1 && grep -q "READY" /tmp/ssh-probe.out; then
               READY=1
               break
@@ -254,16 +259,19 @@ jobs:
 
           gcloud compute scp --quiet --tunnel-through-iap \
             --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
-            /tmp/run-remote-bench.sh "${VM_NAME}:/tmp/run-remote-bench.sh"
+            --ssh-key-file=/tmp/bench-ssh-key \
+            /tmp/run-remote-bench.sh "bench@${VM_NAME}:/tmp/run-remote-bench.sh"
 
           gcloud compute ssh --quiet --tunnel-through-iap \
-            --project="$GCP_PROJECT" --zone="$GCP_ZONE" "$VM_NAME" \
+            --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+            --ssh-key-file=/tmp/bench-ssh-key "bench@${VM_NAME}" \
             --command="chmod +x /tmp/run-remote-bench.sh && /tmp/run-remote-bench.sh '${BENCH_REPO}' '${BENCH_REF}' '${BENCH_SUITE}' '${BENCH_ONLY}' '${BENCH_LANGS}' '${BENCH_BASELINE}'"
 
           mkdir -p /tmp/n2-benchmark-results
           gcloud compute scp --quiet --tunnel-through-iap \
             --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
-            "${VM_NAME}:/tmp/bench-out.tar.gz" /tmp/bench-out.tar.gz
+            --ssh-key-file=/tmp/bench-ssh-key \
+            "bench@${VM_NAME}:/tmp/bench-out.tar.gz" /tmp/bench-out.tar.gz
           tar -xzf /tmp/bench-out.tar.gz -C /tmp/n2-benchmark-results
 
           {
