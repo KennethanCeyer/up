@@ -352,6 +352,21 @@ entry:
   ret i32 0
 }
 
+define i32 @pthread_attr_init(ptr %attr) {
+entry:
+  ret i32 0
+}
+
+define i32 @pthread_attr_setstacksize(ptr %attr, i64 %sz) {
+entry:
+  ret i32 0
+}
+
+define i32 @pthread_attr_destroy(ptr %attr) {
+entry:
+  ret i32 0
+}
+
 define i32 @pthread_create(ptr %out_tid, ptr %attr, ptr %start_fn, ptr %arg) {
 entry:
   %box = call ptr @malloc(i64 16)
@@ -359,7 +374,7 @@ entry:
   %argp = getelementptr %WinThreadArg, ptr %box, i32 0, i32 1
   store ptr %start_fn, ptr %fnp
   store ptr %arg, ptr %argp
-  %h = call ptr @CreateThread(ptr null, i64 0, ptr @up_win_thread_entry, ptr %box, i32 0, ptr null)
+  %h = call ptr @CreateThread(ptr null, i64 8388608, ptr @up_win_thread_entry, ptr %box, i32 0, ptr null)
   %hi = ptrtoint ptr %h to i64
   store i64 %hi, ptr %out_tid
   %ok = icmp ne ptr %h, null

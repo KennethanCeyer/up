@@ -16,6 +16,9 @@ declare i32 @fflush(ptr)
 declare i64 @write(i32, ptr, i64)
 declare void @exit(i32) noreturn
 declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+declare i32 @pthread_attr_init(ptr)
+declare i32 @pthread_attr_setstacksize(ptr, i64)
+declare i32 @pthread_attr_destroy(ptr)
 declare i32 @pthread_join(i64, ptr)
 declare i32 @pthread_detach(i64)
 declare i32 @pthread_mutex_lock(ptr)
@@ -2287,7 +2290,7 @@ sp_go:
   %wtid = alloca i64, align 8
   %nw64 = zext i32 %nw to i64
   %warg = inttoptr i64 %nw64 to ptr
-  %wcr = call i32 @pthread_create(ptr %wtid, ptr null, ptr @up_flow_worker_loop, ptr %warg)
+  %wcr = call i32 @up_pthread_spawn_worker(ptr %wtid, ptr @up_flow_worker_loop, ptr %warg)
   %wtv = load i64, ptr %wtid
   %wslot = getelementptr [32 x i64], ptr @up_fp_tids, i64 0, i64 %nw64
   store i64 %wtv, ptr %wslot
@@ -2456,6 +2459,22 @@ unpark_exit:
 worker_exit:
   call void @up_thread_cleanup()
   ret ptr null
+}
+
+define internal i32 @up_pthread_spawn_worker(ptr %tid, ptr %fn, ptr %arg) {
+entry:
+  %attr = alloca [128 x i8], align 8
+  %rc0 = call i32 @pthread_attr_init(ptr %attr)
+  %ok0 = icmp eq i32 %rc0, 0
+  br i1 %ok0, label %with_attr, label %fallback
+with_attr:
+  %rc1 = call i32 @pthread_attr_setstacksize(ptr %attr, i64 8388608)
+  %rc2 = call i32 @pthread_create(ptr %tid, ptr %attr, ptr %fn, ptr %arg)
+  %rc3 = call i32 @pthread_attr_destroy(ptr %attr)
+  ret i32 %rc2
+fallback:
+  %rcf = call i32 @pthread_create(ptr %tid, ptr null, ptr %fn, ptr %arg)
+  ret i32 %rcf
 }
 
 define internal void @up_flow_pool_init() inlinehint {
@@ -2716,7 +2735,7 @@ sp_go:
   %wtid = alloca i64, align 8
   %nw64 = zext i32 %nw to i64
   %warg = inttoptr i64 %nw64 to ptr
-  %wcr = call i32 @pthread_create(ptr %wtid, ptr null, ptr @up_flow_worker_loop, ptr %warg)
+  %wcr = call i32 @up_pthread_spawn_worker(ptr %wtid, ptr @up_flow_worker_loop, ptr %warg)
   %wtv = load i64, ptr %wtid
   %wslot = getelementptr [32 x i64], ptr @up_fp_tids, i64 0, i64 %nw64
   store i64 %wtv, ptr %wslot
@@ -2793,7 +2812,7 @@ overflow_spawn:
   %otid = alloca i64, align 8
   %onw64 = zext i32 %onw to i64
   %oarg = inttoptr i64 %onw64 to ptr
-  %ocr = call i32 @pthread_create(ptr %otid, ptr null, ptr @up_flow_worker_loop, ptr %oarg)
+  %ocr = call i32 @up_pthread_spawn_worker(ptr %otid, ptr @up_flow_worker_loop, ptr %oarg)
   %otv = load i64, ptr %otid
   %oslot = getelementptr [32 x i64], ptr @up_fp_tids, i64 0, i64 %onw64
   store i64 %otv, ptr %oslot
