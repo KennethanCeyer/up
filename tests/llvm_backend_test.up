@@ -5,7 +5,7 @@ import os
 import file
 import process
 import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
-import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared from src.compiler
+import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared, compCacheDir from src.compiler
 import irFindRuntimeDir from src.ir_prune
 
 func tmpDirForBackendTest() -> str {
@@ -24,6 +24,16 @@ test "llvm_backend: triple, cpu, features, and optimization level normalization"
     assertTrue(len(llvmCollectLibDirs()) > 0)
     assertTrue(len(llvmLibCandidates()) > 2)
     assertTrue(len(llvmLldCandidates()) > 1)
+    os.setEnv("UP_LLVM_LIB", "/custom/libLLVM.so")
+    os.setEnv("UP_LLD_LIB", "/custom/libup_lld.so")
+    assertEq(llvmLibCandidates()[0], "/custom/libLLVM.so")
+    assertEq(llvmLldCandidates()[0], "/custom/libup_lld.so")
+    os.setEnv("UP_LLVM_LIB", "")
+    os.setEnv("UP_LLD_LIB", "")
+    prevCache = os.env("UP_CACHE_DIR")
+    os.setEnv("UP_CACHE_DIR", "")
+    assertTrue(len(compCacheDir()) > 0)
+    os.setEnv("UP_CACHE_DIR", prevCache)
     assertTrue(len(llvmLibCandidatesFor("linux")) > 5)
     assertTrue(len(llvmLibCandidatesFor("macos")) > 3)
     assertTrue(len(llvmLibCandidatesFor("windows")) > 3)
@@ -303,13 +313,27 @@ test "llvm_backend: compiler embedded and driver fallback build modes end-to-end
         outSplit = outSplit + ".exe"
     }
     assertEq(compBuildMonolithic(srcFile, srcCode, outMono, "0", "", "", 0, true), 0)
+    assertEq(compBuildMonolithic(srcFile, srcCode, outMono, "0", "", "", 0, false), 0)
+    assertEq(compBuildMonolithic(srcFile, srcCode, outMono, "0", "", "", 0, false), 0)
     assertEq(compBuildWithDebugInfo(srcFile, srcCode, outDbg, "0", "", true), 0)
+    assertEq(compBuildWithDebugInfo(srcFile, srcCode, outDbg, "0", "", false), 0)
     assertEq(compBuildCached(srcFile, srcCode, outSplit, "2", "", "", 0, true), 0)
     assertEq(compBuildCached(srcFile, srcCode, outSplit, "2", "", "", 0, false), 0)
+    # Borrow-error diagnostic paths in compEmitIrForTarget and compBuildCached
+    badBorrowSrc = "func main() { xs = [1, 2]; sp = xs.readN(0, 1); xs.push(3); print(len(sp)) }\n"
+    badBorrowFile = d + "/bad_borrow_cov.up"
+    file.writeAll(badBorrowFile, badBorrowSrc)
+    assertEq(compEmitIrForTarget(badBorrowFile, badBorrowSrc, "", "", 0), "")
+    assertEq(compBuildCached(badBorrowFile, badBorrowSrc, d + "/bad_borrow_out", "0", "", "", 0, true), 1)
+    # Exercise explicit UP_BACKEND=embedded unsupported-target error path and WASI fallback
+    os.setEnv("UP_BACKEND", "embedded")
+    _ = compBuildMonolithic(srcFile, srcCode, d + "/emb_android.so", "0", "aarch64-linux-android", "", 0, true)
+    os.setEnv("UP_BACKEND", "")
     # Exercise in-process freestanding wasm32 compilation + Android JNI IR emission
     outWasmBin = d + "/sample_free.wasm"
     _ = compBuildWasm(srcFile, srcCode, outWasmBin, "2", "wasm32", true)
     _ = compBuildWasm(srcFile, srcCode, outWasmBin, "2", "wasm32", false)
+    _ = compBuildWasm(srcFile, srcCode, d + "/sample_wasi_emb.wasm", "0", "wasm32-wasi", true)
     jniIr = compEmitIrForTarget(srcFile, srcCode, "aarch64-linux-android", "", 0)
     assertTrue(len(jniIr) > 100)
     _ = compBuildShared(srcFile, srcCode, d + "/libsample_android.so", "0", "aarch64-linux-android", true)
