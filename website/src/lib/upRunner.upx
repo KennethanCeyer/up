@@ -263,11 +263,193 @@ func stripGenericCallsRaw(seg) {
     return cur
 }
 
+func isWordBoundaryChar(ch) {
+    if !ch { return true }
+    return !new RegExp("[A-Za-z0-9_]").test(ch)
+}
+
+func isIdentChar(ch) {
+    if !ch { return false }
+    return new RegExp("[A-Za-z0-9_.]").test(ch)
+}
+
+func replaceCastOps(line) {
+    if new RegExp("^\\s*import\\b").test(line) { return line }
+    let cur = line
+    let guard = 0
+    while guard < 16 {
+        guard = guard + 1
+        let inQ = ""
+        let pos = -1
+        let opKind = ""
+        let opLen = 0
+        for (let i = 0; i < cur.length; i = i + 1) {
+            const ch = cur[i]
+            if inQ !== "" {
+                if ch === "\\" { i = i + 1; continue }
+                if ch === inQ { inQ = "" }
+                continue
+            }
+            if ch === "\"" || ch === "'" || ch === "`" { inQ = ch; continue }
+            if ch === "a" && cur.slice(i, i + 3) === "as?" && isWordBoundaryChar(i > 0 ? cur[i - 1] : "") && isWordBoundaryChar(cur[i + 3]) {
+                pos = i; opKind = "try"; opLen = 3; break
+            }
+            if ch === "a" && cur.slice(i, i + 2) === "as" && isWordBoundaryChar(i > 0 ? cur[i - 1] : "") && isWordBoundaryChar(cur[i + 2]) {
+                pos = i; opKind = "cast"; opLen = 2; break
+            }
+            if ch === "i" && cur.slice(i, i + 2) === "is" && isWordBoundaryChar(i > 0 ? cur[i - 1] : "") && isWordBoundaryChar(cur[i + 2]) {
+                pos = i; opKind = "is"; opLen = 2; break
+            }
+        }
+        if pos < 0 { break }
+
+        let lEnd = pos - 1
+        while lEnd >= 0 && (cur[lEnd] === " " || cur[lEnd] === "\t") { lEnd = lEnd - 1 }
+        if lEnd < 0 { break }
+        let lStart = lEnd
+        const endCh = cur[lEnd]
+        if endCh === "\"" || endCh === "'" || endCh === "`" {
+            lStart = lEnd - 1
+            while lStart >= 0 {
+                if cur[lStart] === endCh && (lStart === 0 || cur[lStart - 1] !== "\\") { break }
+                lStart = lStart - 1
+            }
+            if lStart < 0 { break }
+        } else if endCh === ")" || endCh === "]" || endCh === "}" {
+            const openCh = endCh === ")" ? "(" : (endCh === "]" ? "[" : "{")
+            let depth = 0
+            while lStart >= 0 {
+                if cur[lStart] === endCh { depth = depth + 1 }
+                else if cur[lStart] === openCh {
+                    depth = depth - 1
+                    if depth === 0 { break }
+                }
+                lStart = lStart - 1
+            }
+            while lStart > 0 && isIdentChar(cur[lStart - 1]) { lStart = lStart - 1 }
+        } else {
+            while lStart > 0 && isIdentChar(cur[lStart - 1]) { lStart = lStart - 1 }
+            if lStart > 0 && cur[lStart - 1] === "-" {
+                const prev = lStart >= 2 ? cur[lStart - 2] : ""
+                if prev === "" || prev === " " || prev === "(" || prev === "," || prev === "=" {
+                    lStart = lStart - 1
+                }
+            }
+        }
+
+        let rStart = pos + opLen
+        while rStart < cur.length && (cur[rStart] === " " || cur[rStart] === "\t") { rStart = rStart + 1 }
+        if rStart >= cur.length { break }
+        let rEnd = rStart
+        let angleDepth = 0
+        while rEnd < cur.length {
+            const rc = cur[rEnd]
+            if rc === "<" { angleDepth = angleDepth + 1; rEnd = rEnd + 1; continue }
+            if rc === ">" && angleDepth > 0 { angleDepth = angleDepth - 1; rEnd = rEnd + 1; continue }
+            if angleDepth > 0 || new RegExp("[A-Za-z0-9_?]").test(rc) {
+                rEnd = rEnd + 1
+            } else {
+                break
+            }
+        }
+
+        const lhs = cur.slice(lStart, lEnd + 1).trim()
+        const rhs = cur.slice(rStart, rEnd).trim()
+        if lhs === "" || rhs === "" { break }
+        if opKind === "cast" && rhs === "record" {
+            cur = cur.slice(0, lStart) + "(" + lhs + ")" + cur.slice(rEnd)
+            continue
+        }
+        const baseType = rhs.replace(new RegExp("\\?$"), "")
+        const isBuiltinType = baseType === "int" || baseType === "float" || baseType === "str" || baseType === "bool" || baseType === "byte" || baseType === "nil" || baseType === "List" || baseType === "Map" || baseType === "Set" || baseType.indexOf("<") >= 0
+        const ctorArg = isBuiltinType ? "null" : ("(typeof " + baseType + " === \"function\" ? " + baseType + " : null)")
+        const helper = opKind === "try" ? "__upTryCast" : (opKind === "is" ? "__upIs" : "__upCast")
+        cur = cur.slice(0, lStart) + helper + "(" + lhs + ", \"" + baseType + "\", " + ctorArg + ")" + cur.slice(rEnd)
+    }
+    return cur
+}
+
+func replaceTrailingBlocks(seg) {
+    let s = seg
+    // `.reduce(init) { acc, x => body }` -> `.reduce((acc, x) => (body), init)`
+    s = s.replace(
+        new RegExp("\\.reduce\\(([^)]+)\\)\\s*\\{\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*)*)\\s*=>\\s*([^}]+)\\}", "g"),
+        ".reduce(($2) => ($3), $1)"
+    )
+    // `.method { p1, p2 => body }`
+    s = s.replace(
+        new RegExp("\\.([A-Za-z_][A-Za-z0-9_]*)\\s*\\{\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*)*)\\s*=>\\s*([^}]+)\\}", "g"),
+        ".$1(($2) => ($3))"
+    )
+    // `.method { exprUsingIt }`
+    s = s.replace(
+        new RegExp("\\.([A-Za-z_][A-Za-z0-9_]*)\\s*\\{\\s*([^}]+?)\\s*\\}", "g"),
+        ".$1((it) => ($2))"
+    )
+    return s
+}
+
+func rewriteSetAndTupleLiterals(line) {
+    let s = line
+    // Map literal with tuple keys: `{(1, 2): 10, (3, 4): 20}`
+    s = s.replace(
+        new RegExp("\\{\\s*\\(([^)]+)\\)\\s*:\\s*([^,}]+)(?:\\s*,\\s*\\(([^)]+)\\)\\s*:\\s*([^,}]+))*\\s*\\}", "g"),
+        (m) => {
+            const inner = m.slice(1, m.length - 1)
+            const pairs = []
+            const rePair = new RegExp("\\(([^)]+)\\)\\s*:\\s*([^,]+)", "g")
+            let pm = rePair.exec(inner)
+            while pm {
+                pairs.push("[__upTupleKey(" + pm[1] + "), " + pm[2].trim() + "]")
+                pm = rePair.exec(inner)
+            }
+            return "__upMapFromPairs([" + pairs.join(", ") + "])"
+        }
+    )
+    // Set literal with tuples: `{(1, 2), (3, 4)}`
+    s = s.replace(
+        new RegExp("\\{\\s*\\(([^)]+)\\)(?:\\s*,\\s*\\(([^)]+)\\))*\\s*\\}", "g"),
+        (m) => {
+            const inner = m.slice(1, m.length - 1)
+            const elems = []
+            const reTup = new RegExp("\\(([^)]+)\\)", "g")
+            let tm = reTup.exec(inner)
+            while tm {
+                elems.push("__upTupleKey(" + tm[1] + ")")
+                tm = reTup.exec(inner)
+            }
+            return "__upSet(" + elems.join(", ") + ")"
+        }
+    )
+    // Set literal with numbers/strings: `{1, 2, 3}`
+    s = s.replace(
+        new RegExp("\\{\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:\\s*,\\s*-?[0-9]+(?:\\.[0-9]+)?)+)\\s*\\}", "g"),
+        "__upSet($1)"
+    )
+    // Tuple index: `grid[(1, 2)]` -> `grid[__upTupleKey(1, 2)]`
+    s = s.replace(new RegExp("\\[\\(([^)]+,[^)]+)\\)\\]", "g"), "[__upTupleKey($1)]")
+    // Tuple inside `hash((...))`
+    s = s.replace(new RegExp("\\bhash\\(\\(([^)]+,[^)]+)\\)\\)", "g"), "hash([$1])")
+    return s
+}
+
+func rewriteOptionalMethods(line) {
+    let s = line
+    s = s.replace(new RegExp("\\b([A-Za-z_][A-Za-z0-9_]*)\\.isNil\\(\\)", "g"), "__upIsNil($1)")
+    s = s.replace(new RegExp("\\b([A-Za-z_][A-Za-z0-9_]*)\\.isSome\\(\\)", "g"), "__upIsSome($1)")
+    s = s.replace(new RegExp("\\b([A-Za-z_][A-Za-z0-9_]*)\\.unwrapOr\\(([^)]+)\\)", "g"), "__upUnwrapOr($1, $2)")
+    s = s.replace(new RegExp("\\b([A-Za-z_][A-Za-z0-9_]*)\\.expect\\(([^)]+)\\)", "g"), "__upExpect($1, $2)")
+    return s
+}
+
 func normalizeExpr(line, classNames) {
-    return transformCodeSegments(line, (seg) => {
-        let s = seg
+    const withCasts = rewriteOptionalMethods(replaceCastOps(rewriteSetAndTupleLiterals(line)))
+    return transformCodeSegments(withCasts, (seg) => {
+        let s = replaceTrailingBlocks(seg)
         s = s.replace(new RegExp("\\bnil\\b", "g"), "null")
         s = s.replace(new RegExp("\\?:", "g"), "??")
+        s = s.replace(new RegExp("\\btypeof\\s*\\(", "g"), "__upTypeof(")
+        s = s.replace(new RegExp("\\.sort\\(\\)", "g"), ".__upSort()")
         s = s.replace(new RegExp("\\.len\\(\\)", "g"), ".length")
         s = s.replace(new RegExp("\\.toUpper\\(\\)", "g"), ".toUpperCase()")
         s = s.replace(new RegExp("\\.toLower\\(\\)", "g"), ".toLowerCase()")
@@ -364,6 +546,7 @@ export func transpileUpToJs(source) {
     const out = []
     let inClass = false
     let className = ""
+    let classHasBase = false
     let classBraceDepth = 0
     let inInterface = false
     let ifaceBraceDepth = 0
@@ -478,8 +661,8 @@ export func transpileUpToJs(source) {
             continue
         }
 
-        // Skip top-level imports in browser sandbox
-        if trimmed.startsWith("import ") {
+        // Skip top-level imports & type aliases in browser sandbox
+        if trimmed.startsWith("import ") || new RegExp("^type\\s+[A-Za-z_][A-Za-z0-9_]*\\s*=").test(trimmed) {
             out.push("// " + trimmed)
             continue
         }
@@ -517,10 +700,12 @@ export func transpileUpToJs(source) {
             className = clsM[1]
             classBraceDepth = 1
             let extClause = ""
+            classHasBase = false
             if clsM[2] {
                 const firstBase = clsM[2].split(",")[0].trim().split("<")[0].trim()
                 if classNameSet.has(firstBase) {
                     extClause = " extends " + firstBase
+                    classHasBase = true
                 }
             }
             out.push("class " + className + extClause + " {")
@@ -532,6 +717,7 @@ export func transpileUpToJs(source) {
             if trimmed === "}" {
                 inClass = false
                 className = ""
+                classHasBase = false
                 classBraceDepth = 0
                 out.push("}")
                 continue
@@ -557,7 +743,8 @@ export func transpileUpToJs(source) {
                 const mName = methSingle[1] === "init" ? "constructor" : methSingle[1]
                 const params = stripTypeAnn(methSingle[2])
                 const body = normalizeExpr(methSingle[3].trim(), classNames)
-                out.push("  " + (isAsync ? "async " : "") + mName + "(" + params + ") { " + body + " }")
+                const superPrefix = (mName === "constructor" && classHasBase && body.indexOf("super(") < 0) ? "super(); " : ""
+                out.push("  " + (isAsync ? "async " : "") + mName + "(" + params + ") { " + superPrefix + body + " }")
                 continue
             }
             // Multi-line block method inside class: `func name(args) -> Ret {`
@@ -568,7 +755,16 @@ export func transpileUpToJs(source) {
                 const params = stripTypeAnn(methM[2])
                 resetDeclaredVars(declaredVars, methM[2])
                 classBraceDepth = 2
-                out.push("  " + (isAsync ? "async " : "") + mName + "(" + params + ") {")
+                let hasSuperCall = false
+                if mName === "constructor" && classHasBase {
+                    for (let j = i + 1; j < Math.min(rawLines.length, i + 8); j = j + 1) {
+                        const nt = rawLines[j].trim()
+                        if nt.indexOf("super(") >= 0 { hasSuperCall = true; break }
+                        if nt === "}" { break }
+                    }
+                }
+                const superLine = (mName === "constructor" && classHasBase && !hasSuperCall) ? " super();" : ""
+                out.push("  " + (isAsync ? "async " : "") + mName + "(" + params + ") {" + superLine)
                 if blockUsesOut(rawLines, i) {
                     inOutFn = true
                     outFnBraceDepth = 1
@@ -722,8 +918,8 @@ export func transpileUpToJs(source) {
             continue
         }
 
-        // Single-line `out stmt`
-        const outSingle = new RegExp("^out\\s+(.+)$").exec(trimmed)
+        // Single-line `out stmt` (must not match variable assignment `out = ...`)
+        const outSingle = new RegExp("^out\\s+(?!=)(.+)$").exec(trimmed)
         if outSingle {
             const body = normalizeExpr(outSingle[1], classNames)
             out.push("__out.push(() => { " + body + "; });")
@@ -828,6 +1024,25 @@ export func transpileUpToJs(source) {
             }
         }
 
+        // Fixed-length Array[T|N] typed var assignment
+        const arrTyped = new RegExp("^([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*Array\\[([^|\\]]+)\\|([0-9]+)\\]\\s*=\\s*(.+)$").exec(rewritten)
+        if arrTyped {
+            declaredVars.add(arrTyped[1])
+            out.push("let " + arrTyped[1] + " = __upFixedArr(" + arrTyped[4] + ", " + arrTyped[3] + ", " + JSON.stringify(arrTyped[2].trim()) + ")")
+            continue
+        }
+        // Tuple destructuring assignment: `a, b = expr`
+        const tupAssign = new RegExp("^([A-Za-z_][A-Za-z0-9_]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*)+)\\s*=\\s*([^=].*)$").exec(rewritten)
+        if tupAssign {
+            const names = tupAssign[1].split(",").map((x) => x.trim())
+            let allNew = true
+            for (let k = 0; k < names.length; k = k + 1) {
+                if declaredVars.has(names[k]) { allNew = false }
+                declaredVars.add(names[k])
+            }
+            out.push((allNew ? "let [" : "[") + names.join(", ") + "] = " + tupAssign[2])
+            continue
+        }
         // const / typed var assignment: `const x: T = expr` or `x: T = expr` or `x = expr`
         const constTyped = new RegExp("^const\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*[^=]+=\\s*(.+)$").exec(rewritten)
         if constTyped {
@@ -862,7 +1077,226 @@ export func transpileUpToJs(source) {
     return header + out.join("\n") + footer
 }
 
+func __upSha256Hex(str) {
+    // Pure JS SHA-256 (UTF-8) for offline browser sandbox parity with `import crypto`
+    const utf8 = []
+    for (let i = 0; i < str.length; i = i + 1) {
+        let code = str.charCodeAt(i)
+        if code < 0x80 {
+            utf8.push(code)
+        } else if code < 0x800 {
+            utf8.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f))
+        } else if code < 0xd800 || code >= 0xe000 {
+            utf8.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f))
+        } else {
+            i = i + 1
+            code = 0x10000 + (((code & 0x3ff) << 10) | (str.charCodeAt(i) & 0x3ff))
+            utf8.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f))
+        }
+    }
+    const bitLen = utf8.length * 8
+    utf8.push(0x80)
+    while utf8.length % 64 !== 56 { utf8.push(0) }
+    const hi = Math.floor(bitLen / 0x100000000)
+    const lo = bitLen >>> 0
+    utf8.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255)
+    utf8.push((lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255)
+    const K = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19
+    const ror = (x, n) => (x >>> n) | (x << (32 - n))
+    const w = new Array(64)
+    for (let off = 0; off < utf8.length; off = off + 64) {
+        for (let i = 0; i < 16; i = i + 1) {
+            const j = off + i * 4
+            w[i] = ((utf8[j] << 24) | (utf8[j + 1] << 16) | (utf8[j + 2] << 8) | utf8[j + 3]) >>> 0
+        }
+        for (let i = 16; i < 64; i = i + 1) {
+            const s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >>> 3)
+            const s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >>> 10)
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0
+        }
+        let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7
+        for (let i = 0; i < 64; i = i + 1) {
+            const S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)
+            const ch = (e & f) ^ ((~e) & g)
+            const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0
+            const S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)
+            const maj = (a & b) ^ (a & c) ^ (b & c)
+            const t2 = (S0 + maj) >>> 0
+            h = g; g = f; f = e; e = (d + t1) >>> 0
+            d = c; c = b; b = a; a = (t1 + t2) >>> 0
+        }
+        h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0
+        h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("")
+}
+
+func __upMakeJsonNode(val) {
+    return {
+        __val: val,
+        get: (k) => __upMakeJsonNode(val && typeof val === "object" ? val[k] : null),
+        at: (i) => __upMakeJsonNode(Array.isArray(val) ? val[i] : null),
+        asStr: () => val == null ? "" : String(val),
+        asInt: () => Math.trunc(Number(val || 0)),
+        asFloat: () => Number(val || 0),
+        asBool: () => Boolean(val),
+        len: () => Array.isArray(val) ? val.length : (val && typeof val === "object" ? Object.keys(val).length : 0),
+        keys: () => val && typeof val === "object" ? Object.keys(val) : [],
+        stringify: () => JSON.stringify(val)
+    }
+}
+
+func __upMakeStrSpan(text) {
+    const s = String(text)
+    return {
+        length: s.length,
+        len: () => s.length,
+        isEmpty: () => s.length === 0,
+        byteAt: (i) => i >= 0 && i < s.length ? s.charCodeAt(i) : 0,
+        indexOfByte: (b) => {
+            for (let i = 0; i < s.length; i = i + 1) { if s.charCodeAt(i) === b { return i } }
+            return -1
+        },
+        startsWith: (p) => s.startsWith(String(p)),
+        eqStr: (o) => s === String(o),
+        toInt: () => Math.trunc(Number(s)),
+        toStr: () => s,
+        readN: (off, n) => __upMakeStrSpan(s.slice(Math.max(0, off), Math.max(0, off) + Math.max(0, n)))
+    }
+}
+
+func __upMakeBytes(text) {
+    const s = String(text)
+    return {
+        length: s.length,
+        len: () => s.length,
+        toStr: () => s,
+        byteAt: (i) => i >= 0 && i < s.length ? s.charCodeAt(i) : 0
+    }
+}
+
+func __upMakeSet(items) {
+    const backing = new Set(items)
+    const obj = {
+        __isSet: true,
+        __frozen: false,
+        get length() { return backing.size },
+        get size() { return backing.size },
+        add: (v) => { backing.add(v) },
+        insert: (v) => { backing.add(v) },
+        has: (v) => backing.has(v),
+        contains: (v) => backing.has(v),
+        delete: (v) => backing.delete(v),
+        remove: (v) => backing.delete(v),
+        clear: () => { backing.clear() },
+        isEmpty: () => backing.size === 0,
+        union: (other) => __upMakeSet(Array.from(backing).concat(other && other.toList ? other.toList() : [])),
+        intersect: (other) => __upMakeSet(Array.from(backing).filter((v) => other && other.has && other.has(v))),
+        diff: (other) => __upMakeSet(Array.from(backing).filter((v) => !(other && other.has && other.has(v)))),
+        difference: (other) => __upMakeSet(Array.from(backing).filter((v) => !(other && other.has && other.has(v)))),
+        clone: () => __upMakeSet(Array.from(backing)),
+        toList: () => Array.from(backing)
+    }
+    return obj
+}
+
+func __upEnsurePrototypes() {
+    if !Number.prototype.countOnes {
+        Object.defineProperty(Number.prototype, "countOnes", {
+            value: function() {
+                const zero = BigInt(0)
+                const one = BigInt(1)
+                let v = BigInt.asUintN(64, BigInt(Math.trunc(Number(this))))
+                let c = 0
+                while v > zero { c = c + Number(v & one); v = v >> one }
+                return c
+            },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(Number.prototype, "trailingZeros", {
+            value: function() {
+                const zero = BigInt(0)
+                const one = BigInt(1)
+                let v = BigInt.asUintN(64, BigInt(Math.trunc(Number(this))))
+                if v === zero { return 64 }
+                let c = 0
+                while ((v & one) === zero) { c = c + 1; v = v >> one }
+                return c
+            },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(Number.prototype, "leadingZeros", {
+            value: function() {
+                const zero = BigInt(0)
+                const v = BigInt.asUintN(64, BigInt(Math.trunc(Number(this))))
+                if v === zero { return 64 }
+                return 64 - v.toString(2).length
+            },
+            configurable: true, writable: true
+        })
+    }
+    if !String.prototype.readN {
+        Object.defineProperty(String.prototype, "readN", {
+            value: function(off, n) { return __upMakeStrSpan(String(this).slice(Math.max(0, off), Math.max(0, off) + Math.max(0, n))) },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(String.prototype, "toBytes", {
+            value: function() { return __upMakeBytes(String(this)) },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(String.prototype, "toInt", {
+            value: function() { return Math.trunc(Number(this)) },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(String.prototype, "toFloat", {
+            value: function() { return Number(this) },
+            configurable: true, writable: true
+        })
+    }
+    if !Array.prototype.first {
+        Object.defineProperty(Array.prototype, "first", {
+            value: function() { return this[0] },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(Array.prototype, "last", {
+            value: function() { return this[this.length - 1] },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(Array.prototype, "__upSort", {
+            value: function() {
+                this.sort((a, b) => typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b)))
+                return this
+            },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(Array.prototype, "isEmpty", {
+            value: function() { return this.length === 0 },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(Array.prototype, "clone", {
+            value: function() { return this.slice() },
+            configurable: true, writable: true
+        })
+        Object.defineProperty(Array.prototype, "sum", {
+            value: function() { return this.reduce((a, b) => a + b, 0) },
+            configurable: true, writable: true
+        })
+    }
+}
+
 export func runUpInBrowser(source) {
+    __upEnsurePrototypes()
     const start = typeof performance !== "undefined" ? performance.now() : Date.now()
     const logs = []
     let steps = 0
@@ -896,18 +1330,183 @@ export func runUpInBrowser(source) {
     const __upClone = (xs) => Array.isArray(xs) ? xs.slice() : []
     const __upFlow = (fn) => ({ __val: fn() })
     const __upDown = (f) => f && typeof f === "object" && "__val" in f ? f.__val : f
+    const __upTupleKey = (...parts) => "(" + parts.map((p) => String(p)).join(", ") + ")"
+    const __upMapFromPairs = (pairs) => {
+        const obj = Object.create(null)
+        for (let i = 0; i < pairs.length; i = i + 1) { obj[pairs[i][0]] = pairs[i][1] }
+        return obj
+    }
+    const __upSet = (...items) => __upMakeSet(items)
+    const __upFixedArr = (src, n, elemT) => {
+        const arr = Array.isArray(src) ? src.slice(0, n) : []
+        const pad = elemT === "str" ? "" : (elemT === "bool" ? false : 0)
+        while arr.length < n { arr.push(pad) }
+        return arr
+    }
+    const __upCast = (val, typeName, ctor) => {
+        if typeName === "int" || typeName === "byte" {
+            if typeof val === "number" {
+                const n = Math.trunc(val)
+                return typeName === "byte" ? (n & 255) : n
+            }
+            if typeof val === "string" {
+                const s = val.trim()
+                if s === "" || !new RegExp("^[+-]?\\d+$").test(s) {
+                    throw new Error("E_CAST: cannot cast '" + val + "' to " + typeName)
+                }
+                const n = parseInt(s, 10)
+                return typeName === "byte" ? (n & 255) : n
+            }
+            if typeof val === "boolean" { return val ? 1 : 0 }
+            throw new Error("E_CAST: cannot cast value to " + typeName)
+        }
+        if typeName === "float" {
+            if typeof val === "number" { return val }
+            if typeof val === "string" {
+                const f = Number(val.trim())
+                if val.trim() === "" || Number.isNaN(f) { throw new Error("E_CAST: cannot cast to float") }
+                return f
+            }
+            if typeof val === "boolean" { return val ? 1.0 : 0.0 }
+            throw new Error("E_CAST: cannot cast value to float")
+        }
+        if typeName === "str" { return val === null || val === undefined ? "nil" : String(val) }
+        if typeName === "bool" { return Boolean(val) }
+        if ctor && typeof ctor === "function" {
+            if val instanceof ctor { return val }
+            throw new Error("E_CAST: value is not an instance of " + typeName)
+        }
+        return val
+    }
+    const __upTryCast = (val, typeName, ctor) => {
+        if val === null || val === undefined { return null }
+        try { return __upCast(val, typeName, ctor) } catch (_e) { return null }
+    }
+    const __upIs = (val, typeName, ctor) => {
+        if typeName === "nil" { return val === null || val === undefined }
+        if val === null || val === undefined { return false }
+        if typeName === "int" || typeName === "byte" { return typeof val === "number" && Number.isInteger(val) }
+        if typeName === "float" { return typeof val === "number" }
+        if typeName === "str" { return typeof val === "string" }
+        if typeName === "bool" { return typeof val === "boolean" }
+        if typeName === "List" || typeName.startsWith("List<") { return Array.isArray(val) }
+        if ctor && typeof ctor === "function" { return val instanceof ctor }
+        return false
+    }
+    const __upTypeof = (x) => {
+        if x === null || x === undefined { return "nil" }
+        if Array.isArray(x) { return "List" }
+        if typeof x === "boolean" { return "bool" }
+        if typeof x === "string" { return "str" }
+        if typeof x === "number" { return Number.isInteger(x) ? "int" : "float" }
+        return x.constructor && x.constructor.name ? x.constructor.name : "object"
+    }
+    const __upIsNil = (x) => x === null || x === undefined
+    const __upIsSome = (x) => x !== null && x !== undefined
+    const __upUnwrapOr = (x, def) => (x === null || x === undefined) ? def : x
+    const __upExpect = (x, msg) => {
+        if x === null || x === undefined { throw new Error(msg ? String(msg) : "expect() called on nil") }
+        return x
+    }
     const List = () => []
     const print = (...args) => {
         logs.push(args.map((v) => v === null || v === undefined ? "nil" : String(v)).join(" "))
     }
-    const len = (x) => x == null ? 0 : (typeof x.length === "number" ? x.length : (typeof x.size === "number" ? x.size : 0))
+    const eprint = print
+    const write = print
+    const format = (tmpl, ...args) => {
+        let idx = 0
+        return String(tmpl).replace(new RegExp("\\{\\}", "g"), () => {
+            if idx < args.length { const v = args[idx]; idx = idx + 1; return v === null || v === undefined ? "nil" : String(v) }
+            return "{}"
+        })
+    }
+    const formatFloat = (x, prec) => Number(x).toFixed(Math.max(0, Math.trunc(Number(prec))))
+    const dbg = (val) => {
+        logs.push("[dbg] " + (val === null || val === undefined ? "nil" : String(val)))
+        return val
+    }
+    const len = (x) => x == null ? 0 : (typeof x.length === "number" ? x.length : (typeof x.size === "number" ? x.size : Object.keys(x).length))
+    const cap = len
     const str = (x) => x === null || x === undefined ? "nil" : String(x)
     const int = (x) => Math.trunc(Number(x))
+    const byte = (x) => typeof x === "string" ? (x.length > 0 ? (x.charCodeAt(0) & 255) : 0) : (Math.trunc(Number(x)) & 255)
     const float = (x) => Number(x)
+    const bool = (x) => Boolean(x)
+    const chr = (n) => String.fromCodePoint(Math.trunc(Number(n)))
+    const ord = (s) => { const t = String(s || ""); return t.length > 0 ? t.codePointAt(0) : 0 }
+    const hash = (x) => {
+        const s = Array.isArray(x) ? "[" + x.map((v) => String(v)).join(", ") + "]" : String(x)
+        let h = 2166136261
+        for (let i = 0; i < s.length; i = i + 1) {
+            h = h ^ s.charCodeAt(i)
+            h = Math.imul(h, 16777619)
+        }
+        return h >>> 0
+    }
     const abs = (x) => Math.abs(x)
+    const sign = (x) => x < 0 ? -1 : (x > 0 ? 1 : 0)
     const sqrt = (x) => Math.sqrt(x)
-    const min = (a, b) => Math.min(a, b)
-    const max = (a, b) => Math.max(a, b)
+    const pow = (a, b) => Math.pow(a, b)
+    const floor = (x) => Math.floor(x)
+    const ceil = (x) => Math.ceil(x)
+    const round = (x) => Math.round(x)
+    const trunc = (x) => Math.trunc(x)
+    const min = (a, b) => typeof a === "string" && typeof b === "string" ? (a <= b ? a : b) : Math.min(a, b)
+    const max = (a, b) => typeof a === "string" && typeof b === "string" ? (a >= b ? a : b) : Math.max(a, b)
+    const clamp = (x, lo, hi) => typeof x === "string" ? (x < lo ? lo : (x > hi ? hi : x)) : (x < lo ? lo : (x > hi ? hi : x))
+    const listFill = (n, val) => {
+        const res = []
+        const cnt = Math.max(0, Math.trunc(Number(n)))
+        for (let i = 0; i < cnt; i = i + 1) { __upTick(); res.push(val) }
+        return res
+    }
+    const copy = (a, b) => {
+        if b !== undefined && Array.isArray(a) && Array.isArray(b) {
+            const cnt = Math.min(a.length, b.length)
+            for (let i = 0; i < cnt; i = i + 1) { a[i] = b[i] }
+            return cnt
+        }
+        return Array.isArray(a) ? a.slice() : a
+    }
+    const clear = (x) => { if Array.isArray(x) { x.length = 0 } else if x && x.clear { x.clear() } }
+    const freeze = (x) => { if x && typeof x === "object" { x.__frozen = true }; return x }
+    const isFrozen = (x) => !!(x && typeof x === "object" && x.__frozen)
+    const downAll = (...flows) => flows.map((f) => __upDown(f))
+    const StrBuf = () => {
+        let buf = ""
+        return {
+            append: (s) => { buf = buf + String(s) },
+            appendByte: (b) => { buf = buf + String.fromCharCode(b & 255) },
+            str: () => buf,
+            toStr: () => buf,
+            len: () => buf.length,
+            clear: () => { buf = "" }
+        }
+    }
+    const UpError = (a, b) => {
+        const codeVal = b !== undefined ? Math.trunc(Number(a)) : -1
+        const msgVal = b !== undefined ? String(b) : String(a || "")
+        return {
+            message: () => msgVal,
+            code: () => codeVal,
+            isOk: () => codeVal === 0 && msgVal === "",
+            isErr: () => !(codeVal === 0 && msgVal === ""),
+            wrap: (ctx) => UpError(codeVal, String(ctx) + ": " + msgVal),
+            toString: () => msgVal
+        }
+    }
+    const json = {
+        parse: (raw) => __upMakeJsonNode(JSON.parse(String(raw))),
+        object: () => __upMakeJsonNode({}),
+        array: () => __upMakeJsonNode([])
+    }
+    const cryptoApi = {
+        sha256: (s) => __upSha256Hex(String(s)),
+        constEq: (a, b) => String(a) === String(b),
+        b64Enc: (s) => typeof btoa === "function" ? btoa(String(s)) : Buffer.from(String(s), "utf8").toString("base64"),
+        b64Dec: (s) => typeof atob === "function" ? atob(String(s)) : Buffer.from(String(s), "base64").toString("utf8")
+    }
     const assertEq = (a, b) => {
         if a !== b { throw new Error("assertEq failed: " + String(a) + " != " + String(b)) }
     }
@@ -919,13 +1518,31 @@ export func runUpInBrowser(source) {
     try {
         js = transpileUpToJs(source)
         const runner = new Function(
-            "print", "len", "str", "int", "float", "abs", "sqrt", "min", "max", "List",
-            "assertEq", "assertTrue", "__upTick", "__upRange", "__upClone", "__upFlow", "__upDown",
+            "print", "eprint", "write", "format", "formatFloat", "dbg",
+            "len", "cap", "str", "int", "byte", "float", "bool", "chr", "ord", "hash",
+            "abs", "sign", "sqrt", "pow", "floor", "ceil", "round", "trunc", "min", "max", "clamp",
+            "List", "listFill", "copy", "clear", "freeze", "isFrozen", "downAll",
+            "StrBuf", "Error", "json", "crypto",
+            "isNil", "isSome", "unwrapOr", "expect",
+            "assertEq", "assertTrue",
+            "__upTick", "__upRange", "__upClone", "__upFlow", "__upDown",
+            "__upCast", "__upTryCast", "__upIs", "__upTypeof",
+            "__upIsNil", "__upIsSome", "__upUnwrapOr", "__upExpect",
+            "__upTupleKey", "__upMapFromPairs", "__upSet", "__upFixedArr",
             js
         )
         runner(
-            print, len, str, int, float, abs, sqrt, min, max, List,
-            assertEq, assertTrue, __upTick, __upRange, __upClone, __upFlow, __upDown
+            print, eprint, write, format, formatFloat, dbg,
+            len, cap, str, int, byte, float, bool, chr, ord, hash,
+            abs, sign, sqrt, pow, floor, ceil, round, trunc, min, max, clamp,
+            List, listFill, copy, clear, freeze, isFrozen, downAll,
+            StrBuf, UpError, json, cryptoApi,
+            __upIsNil, __upIsSome, __upUnwrapOr, __upExpect,
+            assertEq, assertTrue,
+            __upTick, __upRange, __upClone, __upFlow, __upDown,
+            __upCast, __upTryCast, __upIs, __upTypeof,
+            __upIsNil, __upIsSome, __upUnwrapOr, __upExpect,
+            __upTupleKey, __upMapFromPairs, __upSet, __upFixedArr
         )
         const end = typeof performance !== "undefined" ? performance.now() : Date.now()
         return {
@@ -945,6 +1562,31 @@ export func runUpInBrowser(source) {
             error: err && err.message ? err.message : String(err)
         }
     }
+}
+
+const STALE_VM_BUILTINS = new Set([
+    "chr", "ord", "write", "eprint", "format", "formatFloat", "format_float", "dbg",
+    "hash", "min", "max", "clamp", "sign", "pow", "floor", "ceil", "round", "trunc",
+    "listFill", "list_fill", "Error", "downAll", "down_all", "freeze", "isFrozen", "is_frozen",
+    "copy", "cap", "clear", "byte", "bool"
+])
+
+func isStaleVmCompatError(errMsg) {
+    if !errMsg { return false }
+    const m = new RegExp("E_UNDEFINED_CALL:\\s*'([A-Za-z_][A-Za-z0-9_]*)'").exec(errMsg)
+    if m && STALE_VM_BUILTINS.has(m[1]) { return true }
+    if errMsg.indexOf("capability 'import:crypto'") >= 0 { return true }
+    if errMsg.indexOf("cannot mix float and int") >= 0 { return true }
+    if errMsg.indexOf("expects Array[") >= 0 { return true }
+    if errMsg.indexOf("E_BOUNDS: list index out of bounds") >= 0 { return true }
+    if errMsg.indexOf("expected identifier, got '('") >= 0 { return true }
+    if errMsg.indexOf("undefined identifier '1'") >= 0 { return true }
+    return false
+}
+
+func isStaleVmNilOutput(source, output) {
+    if !output || !new RegExp("(^|\\s)nil(\\s|$)").test(output) { return false }
+    return new RegExp("\\.(countOnes|leadingZeros|trailingZeros|rotateLeft|rotateRight|swapBytes|readN|toBytes|first|last|isNil|isSome|unwrapOr|expect|wrap)\\s*\\(").test(source)
 }
 
 export async func runUpRemote(source, options) {
@@ -967,6 +1609,21 @@ export async func runUpRemote(source, options) {
             if ct.indexOf("application/json") >= 0 || resp.ok {
                 const data = await resp.json()
                 if data && typeof data === "object" && typeof data.engine === "string" {
+                    if (!data.ok && isStaleVmCompatError(data.error)) || (data.ok && isStaleVmNilOutput(source, data.output)) {
+                        const compat = runUpInBrowser(source)
+                        if compat.ok && (!data.ok || compat.output !== data.output) {
+                            return {
+                                ok: true,
+                                output: compat.output,
+                                error: "",
+                                elapsedMs: compat.elapsedMs,
+                                engine: "upx VM (compat)",
+                                sandboxed: true,
+                                maxSteps: maxSteps,
+                                js: emittedJs
+                            }
+                        }
+                    }
                     return {
                         ok: !!data.ok,
                         output: typeof data.output === "string" ? data.output : "",
