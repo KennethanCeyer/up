@@ -3,8 +3,8 @@
 `up` cross-compiles `.up` programs directly into native iOS Mach-O static libraries (`libupapp.a`) and object files (`.o`) through LLVM 18 and Zig's Clang/LLD driver without C wrapper files or a garbage collector.
 
 <p align="center">
-  <img src="../assets/ios_workflow_dark.webp#gh-dark-mode-only" width="820" alt="Animated recording of uptrans emit-swift, SwiftPM bridge generation, and Mach-O arm64 cross-compilation" />
-  <img src="../assets/ios_workflow_light.webp#gh-light-mode-only" width="820" alt="Animated recording of uptrans emit-swift, SwiftPM bridge generation, and Mach-O arm64 cross-compilation" />
+  <img src="../assets/ios_workflow_dark.svg#gh-dark-mode-only" width="820" alt="Animated recording of uptrans emit-swift, SwiftPM bridge generation, and Mach-O arm64 cross-compilation" />
+  <img src="../assets/ios_workflow_light.svg#gh-light-mode-only" width="820" alt="Animated recording of uptrans emit-swift, SwiftPM bridge generation, and Mach-O arm64 cross-compilation" />
 </p>
 
 <p align="center">
