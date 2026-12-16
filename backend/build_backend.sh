@@ -48,7 +48,7 @@ for pfx in /opt/homebrew/opt/lld@18 /usr/local/opt/lld@18 /opt/homebrew/opt/lld 
 done
 
 LLD_LIBS="-llldELF -llldMachO -llldCOFF -llldWasm -llldCommon"
-LLVM_COMPS="core irreader passes target x86 aarch64 webassembly bitreader bitwriter asmparser asmprinter lto mc object option debuginfodwarf debuginfopdb demangle windowsdriver windowsmanifest libdriver binaryformat remarks targetparser textapi symbolize"
+LLVM_COMPS="all"
 
 if [ "$OS" = "Darwin" ]; then
     if [ "$MODE" = "--lld-only" ]; then

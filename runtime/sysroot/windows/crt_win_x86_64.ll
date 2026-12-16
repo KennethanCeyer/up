@@ -14,6 +14,7 @@ declare void @llvm.va_end(ptr)
 
 declare i32 @main(i32, ptr)
 declare void @ExitProcess(i32)
+declare void @up_win_wsa_init()
 declare i32 @fflush(ptr)
 declare ptr @malloc(i64)
 declare ptr @calloc(i64, i64)
@@ -73,6 +74,7 @@ entry:
 ; === Windows x64 entry point (Universal CRT: ucrtbase.dll) ===
 define void @mainCRTStartup() {
 entry:
+  call void @up_win_wsa_init()
   %r0 = call i32 @_configure_narrow_argv(i32 1)
   %acp = call ptr @__p___argc()
   %avp = call ptr @__p___argv()

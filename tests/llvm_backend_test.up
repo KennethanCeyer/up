@@ -4,7 +4,7 @@ import c
 import os
 import file
 import process
-import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLldCandidates, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmLinkObjects from src.llvm_backend
+import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmLinkObjects from src.llvm_backend
 import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs from src.compiler
 
 func tmpDirForBackendTest() -> str {
@@ -23,6 +23,12 @@ test "llvm_backend: triple, cpu, features, and optimization level normalization"
     assertTrue(len(llvmCollectLibDirs()) > 0)
     assertTrue(len(llvmLibCandidates()) > 2)
     assertTrue(len(llvmLldCandidates()) > 1)
+    assertTrue(len(llvmLibCandidatesFor("linux")) > 5)
+    assertTrue(len(llvmLibCandidatesFor("macos")) > 3)
+    assertTrue(len(llvmLibCandidatesFor("windows")) > 3)
+    assertTrue(len(llvmLldCandidatesFor("linux")) > 1)
+    assertTrue(len(llvmLldCandidatesFor("macos")) > 1)
+    assertTrue(len(llvmLldCandidatesFor("windows")) > 1)
 
     assertEq(llvmNormalizeTriple("x86_64-linux-gnu"), "x86_64-unknown-linux-gnu")
     assertEq(llvmNormalizeTriple("aarch64-linux-gnu"), "aarch64-unknown-linux-gnu")
@@ -86,7 +92,11 @@ test "llvm_backend: CRT IR, sysroot discovery, and dynamic library alias registr
     assertTrue(llvmFindMacSysLib().endsWith("libSystem.tbd"))
 
     # Verify @reg:<alias>=<path> registration in c_interop.ll
-    assertTrue(c.hasLib("@reg:__up_test_self__="))
+    if llvmHostOs() == "windows" {
+        assertTrue(c.hasLib("@reg:__up_test_self__=ucrtbase.dll"))
+    } else {
+        assertTrue(c.hasLib("@reg:__up_test_self__="))
+    }
     assertTrue(c.hasSym("__up_test_self__", "strlen"))
     assertFalse(c.hasLib("@reg:__up_test_bad__=/definitely_missing_lib_xyz.so.99"))
     assertFalse(c.hasLib("@reg:no_equals_sign"))
@@ -159,7 +169,8 @@ test "llvm_backend: in-process LLVM 18 IR compilation, cross-targets, linking, a
     assertEq(llvmLinkObjects(d, [obj0], d + "/a.a", "aarch64-ios", false, false, "32768"), -2)
     assertEq(llvmLinkObjects(d, [objWasm], d + "/a.wasm", "wasm32-wasi", false, false, "32768"), -2)
 
-    # Link & execute native binary via LLD (if lld or zig lld available)
+    # Link & execute native binary + cross-targets via LLD across all host OSes
+    _ = llvmWasmRtIr()
     if llvmHostOs() == "linux" {
         outBin = d + "/add_native"
         lrc = llvmLinkObjects(d, [obj3], outBin, "", false, true, "32768")
@@ -167,28 +178,40 @@ test "llvm_backend: in-process LLVM 18 IR compilation, cross-targets, linking, a
             assertTrue(file.exists(outBin))
             assertEq(process.exec("'" + outBin + "'"), 0)
         }
-        # Link freestanding wasm32 module
-        outWasm = d + "/add_free.wasm"
-        wrc = llvmLinkObjects(d, [objWasm], outWasm, "wasm32", false, false, "32768")
-        if wrc == 0 {
-            assertTrue(file.exists(outWasm))
-        }
-        # Cross-link Windows PE32+ executable using bundled sysroot stubs
-        outWin = d + "/add_win.exe"
-        winRc = llvmLinkObjects(d, [objWin], outWin, "x86_64-windows-gnu", false, false, "32768")
-        if winRc == 0 {
-            assertTrue(file.exists(outWin))
-            raw = file.readBytesRange(outWin, 0, 2)
-            assertEq(raw.toStr(), "MZ")
-        }
-        # Exercise shared library ELF link + macOS link fallback paths
         outSo = d + "/add_shared.so"
         _ = llvmLinkObjects(d, [obj0], outSo, "", true, false, "32768")
-        _ = llvmLinkObjects(d, [objMac], d + "/add_mac", "aarch64-macos", false, false, "32768")
         _ = llvmLinkObjects(d, [obj0], d + "/add_arm", "aarch64-linux-gnu", false, false, "32768")
         _ = llvmLinkObjects(d, [obj0], d + "/add_musl", "x86_64-linux-musl", false, false, "32768")
-        _ = llvmWasmRtIr()
+    } else if llvmHostOs() == "windows" {
+        outWinNative = d + "/add_native.exe"
+        lrc = llvmLinkObjects(d, [obj3], outWinNative, "", false, false, "32768")
+        if lrc == 0 {
+            assertTrue(file.exists(outWinNative))
+            assertEq(process.exec("\"" + outWinNative.replace("/", "\\") + "\""), 0)
+        }
+        _ = llvmLinkObjects(d, [obj0], d + "/add_linux_cross", "x86_64-linux-gnu", false, false, "32768")
+    } else {
+        _ = llvmLinkObjects(d, [obj0], d + "/add_linux_cross", "x86_64-linux-gnu", false, false, "32768")
     }
+
+    # Cross-link freestanding wasm32, macOS Mach-O, and Windows PE32+ on every OS
+    outWasm = d + "/add_free.wasm"
+    wrc = llvmLinkObjects(d, [objWasm], outWasm, "wasm32", false, false, "32768")
+    if wrc == 0 {
+        assertTrue(file.exists(outWasm))
+    }
+    _ = llvmLinkObjects(d, [objMac], d + "/add_mac", "aarch64-macos", false, false, "32768")
+    outWin = d + "/add_win.exe"
+    winRc = llvmLinkObjects(d, [objWin], outWin, "x86_64-windows-gnu", false, false, "32768")
+    if winRc == 0 {
+        assertTrue(file.exists(outWin))
+        raw = file.readBytesRange(outWin, 0, 2)
+        assertEq(raw.toStr(), "MZ")
+    }
+    # Verify UP_EXTRA_OBJS signals fallback cleanly
+    os.setEnv("UP_EXTRA_OBJS", "dummy.o")
+    assertEq(llvmLinkObjects(d, [obj0], d + "/extra_out", "", false, false, "32768"), -2)
+    os.setEnv("UP_EXTRA_OBJS", "")
 }
 
 test "llvm_backend: compiler embedded and driver fallback build modes end-to-end" {
