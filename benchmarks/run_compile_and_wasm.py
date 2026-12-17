@@ -118,7 +118,7 @@ def run_compile_time():
         # 5. Go (go build cold cache)
         go_dir = work / "go"
         go_dir.mkdir()
-        (go_dir / "go.mod").write_text("module benchmod\ngo 1.23\n")
+        (go_dir / "go.mod").write_text("module benchmod\ngo 1.21\n")
         gimports, gcalls = [], []
         for i in range(n):
             p = go_dir / f"m{i}"
@@ -127,7 +127,11 @@ def run_compile_time():
             gimports.append(f'\t"benchmod/m{i}"')
             gcalls.append(f"\tacc += m{i}.F{i}(acc % 17)")
         (go_dir / "main.go").write_text('package main\nimport (\n\t"fmt"\n' + "\n".join(gimports) + '\n)\nfunc main() {\n\tvar acc int64 = 1\n' + "\n".join(gcalls) + '\n\tfmt.Println(acc)\n}\n')
-        ms_go = measure_cmd("go build -o app .", cwd=go_dir, pre_clean=lambda: run(f"rm -f {go_dir}/app && go clean -cache"))
+        ms_go = measure_cmd(
+            "GOTOOLCHAIN=local go build -o app .",
+            cwd=go_dir,
+            pre_clean=lambda: run(f"rm -f {go_dir}/app && GOTOOLCHAIN=local go clean -cache"),
+        )
         results.setdefault("go", {})[str(n)] = ms_go
 
         print(f"    up={ms_up}ms c={ms_c}ms cpp={ms_cpp}ms rust={ms_rs}ms go={ms_go}ms", flush=True)
@@ -137,6 +141,9 @@ def run_compile_time():
 
 
 def run_wasm_benchmarks():
+    if not shutil.which("zig"):
+        print("\n=== [up WebAssembly wasm32-wasi] SKIPPED (zig not installed in lang-peers profile) ===", flush=True)
+        return {}
     print("\n=== [up WebAssembly wasm32-wasi] ===", flush=True)
     if shutil.which("rustup"):
         run("rustup target add wasm32-wasip1", check=False)
@@ -164,8 +171,14 @@ def main():
     ct = run_compile_time()
     wasm = run_wasm_benchmarks()
     out = {"compile_time_ms": ct, "wasm32_wasi": wasm}
-    (ROOT / "benchmarks" / "compile_wasm_results.json").write_text(json.dumps(out, indent=2) + "\n")
-    print("\nSaved benchmarks/compile_wasm_results.json", flush=True)
+    payload = json.dumps(out, indent=2) + "\n"
+    (ROOT / "benchmarks" / "compile_wasm_results.json").write_text(payload)
+    out_dir = os.environ.get("BENCH_OUT_DIR")
+    if out_dir:
+        (Path(out_dir) / "compile_wasm_results.json").write_text(payload)
+    print("\n=== COMPILE_WASM_RESULTS_JSON ===", flush=True)
+    print(payload, flush=True)
+    print("Saved compile_wasm_results.json", flush=True)
 
 
 if __name__ == "__main__":
