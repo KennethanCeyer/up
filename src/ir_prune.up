@@ -1,7 +1,11 @@
 # Self-hosted up compiler: Demand-driven pure LLVM 18 IR pruner & split-unit runtime builder
 
+import c
 import os
 import file
+
+@c.extern(lib = "kernel32.dll", sym = "GetModuleFileNameA")
+func irWinGetModuleFileNameA(hMod: Ptr, buf: Ptr, sz: uint32) -> uint32
 
 func irIsSymChar(c: int) -> bool {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46
@@ -74,14 +78,29 @@ func irExtractRefs(text: str) -> List<str> {
 }
 
 func irResolveExePath() -> str {
+    isWin = os.platform() == "windows" || os.env("OS") == "Windows_NT" || os.env("WINDIR") != ""
+    if isWin && c.hasSym("kernel32.dll", "GetModuleFileNameA") {
+        buf = c.alloc(4096)
+        n = int(irWinGetModuleFileNameA(c.null(), buf.ptr(), 4095))
+        if n > 0 && n < 4096 {
+            buf.writeU8(n, 0)
+            full = buf.ptr().readStr()
+            if full != "" { return full }
+        }
+    }
     args = os.args()
     if len(args) == 0 { return "" }
     exe = args[0]
     if exe == "" { return "" }
-    if exe.contains("/") || exe.contains("\\") { return exe }
+    if exe.contains("/") || exe.contains("\\") {
+        if !isWin && !exe.startsWith("/") {
+            cwd = os.cwd()
+            if cwd != "" { return cwd + "/" + exe }
+        }
+        return exe
+    }
     pathEnv = os.env("PATH")
     if pathEnv == "" { return exe }
-    isWin = os.platform() == "windows" || os.env("OS") == "Windows_NT" || os.env("WINDIR") != ""
     sep = ":"
     if isWin { sep = ";" }
     parts = pathEnv.split(sep)
