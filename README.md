@@ -200,7 +200,9 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 | [Upgrade, Pin & Env](./docs/commands/upgrade_and_env.md) | Multi-version installs, `.up-version`, and shell setup |
 | [WebAssembly, Android & iOS](./docs/concepts/wasm.md) | Cross-compilation for `wasm32`, [Android NDK](./docs/concepts/android.md), and [iOS Mach-O](./docs/concepts/ios.md) |
 | [Official Packages](./docs/concepts/official_packages.md) | Installing `up.data`, `up.plot`, `up.num`, `up.ml`, `up.image`, `up.audio`, `up.graphics`, and `up.game` via `up pkg` |
-| [Roadmap](./docs/ROADMAP.md) | Shipped milestones (`v0.1.0`, `v0.2.0`), active `v0.3.0` work, and post-`v0.3.0` plans through `v1.0.0` |
+| [Native `-O0` Backend](./docs/concepts/native_backend.md) | Direct x86-64/ARM64 machine-code emitter and ELF64/Mach-O/PE32+ linker |
+| [Self-Hosted Runtime](./docs/concepts/self_hosted_runtime.md) | Pure `.up` runtime modules (`runtime/up/*.up`) and `up build-runtime` |
+| [Roadmap](./docs/ROADMAP.md) | Shipped milestones (`v0.1.0` to `v0.3.0`) and post-`v0.3.0` plans through `v1.0.0` |
 
 <details>
 <summary>Complete documentation index and type system diagram</summary>
@@ -215,7 +217,7 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 | **Annotations & Mock** | [Annotations & Reflect](./docs/concepts/annotations.md), [Mocking](./docs/concepts/mocking.md) | Declarative `@` annotations, compile-time `reflect`, and thread-safe `mock` spies/stubs |
 | **Networking & Compression** | [Networking & Crypto](./docs/concepts/networking.md), [Compression](./docs/concepts/compression.md) | `tcp`, `udp`, AEAD crypto, CRC-32, Deflate/Gzip, LZ4, ZIP, and TAR |
 | **Diagnostics & Tooling** | [Debug (`udb`)](./docs/commands/debug.md), [Trace](./docs/commands/trace.md), [Profiler](./docs/commands/profile.md), [Linter](./docs/commands/lint.md), [Doc](./docs/commands/doc.md), [REPL](./docs/commands/repl.md), [Test](./docs/commands/test.md), [Packages & LSP](./docs/commands/pkg_and_lsp.md) | Full developer diagnostic and tooling command manuals |
-| **Bootstrap & Examples** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md), [Examples Index](./docs/examples/README.md) | 3-stage fixed-point proof, 0-byte leak audit, and categorized runnable programs |
+| **Bootstrap & Examples** | [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md), [Examples Index](./docs/examples/README.md) | 3 stage fixed-point proof, 0 byte leak audit, and categorized runnable programs |
 
 </details>
 
@@ -226,7 +228,7 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 | --- | --- | --- | --- |
 | **Self-hosted compiler and unified CLI** | `v0.1.0` | Done | 19 module self-hosted compiler (`src/`), 3 stage fixed-point proof, 0 byte leak verification, full CLI, mobile, and WASM targets |
 | **Embedded LLVM / LLD and built-in codecs** | `v0.2.0` | Done | In-process `libLLVM 18` and `lld 18`, standalone `.dmg`/`.msi`/`.deb`/`.tar.gz`/`.zip` releases, built-in ser/de and compression, and coverage UI |
-| **Self-hosted runtime and `-O0` native backend** | `v0.3.0` | In Progress | Migrate LLVM IR runtime modules into `runtime/up/*.up`, emit direct x86-64/ARM64 machine code for fast `-O0` dev builds, and cut peak RSS |
+| **Self-hosted runtime and `-O0` native backend** | `v0.3.0` | Done | Pure `.up` runtime modules (`runtime/up/*.up`, `up build-runtime`), direct x86-64/ARM64 machine-code emitter and ELF64/Mach-O/PE32+ linker (10.3x faster `-O0` compiles, 92.8% lower compiler RSS), and closure/try/scope optimizations |
 | **Incremental builds, SIMD, and IDE parity** | `v0.4.0` | Planned | Module-level incremental caching, `Simd` and zero-copy buffer views, exhaustive `match`, generic bounds, and complete LSP/DAP tooling |
 | **Scheduler tuning, lockfiles, and WASI P2** | `v0.5.0` | Planned | Work-stealing scheduler tuning, `upkg.lock` deterministic dependency solver, workspace builds, and WebAssembly Component Model / mobile zero-copy FFI |
 | **Fuzzing, regression gates, and 1.0 freeze** | `v0.6.0` to `v1.0.0` | Planned | Built-in `up fuzz`, automated GCP `n2-standard-8` RSS and latency gates, standard library audit, and stable `v1.0.0` language and ABI guarantee |

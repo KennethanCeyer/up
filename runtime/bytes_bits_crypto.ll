@@ -23,117 +23,7 @@ entry:
 }
 
 ; === Hardware bit operations (bits.*) ===
-define internal i64 @up_bits_popcount(i64 %x) alwaysinline nounwind {
-entry:
-  %r = call i64 @llvm.ctpop.i64(i64 %x)
-  ret i64 %r
-}
-
-define internal i64 @up_bits_clz(i64 %x) alwaysinline nounwind {
-entry:
-  %r = call i64 @llvm.ctlz.i64(i64 %x, i1 false)
-  ret i64 %r
-}
-
-define internal i64 @up_bits_ctz(i64 %x) alwaysinline nounwind {
-entry:
-  %r = call i64 @llvm.cttz.i64(i64 %x, i1 false)
-  ret i64 %r
-}
-
-define internal i64 @up_bits_rotl(i64 %x, i64 %k) alwaysinline nounwind {
-entry:
-  %m = and i64 %k, 63
-  %r = call i64 @llvm.fshl.i64(i64 %x, i64 %x, i64 %m)
-  ret i64 %r
-}
-
-define internal i64 @up_bits_rotr(i64 %x, i64 %k) alwaysinline nounwind {
-entry:
-  %m = and i64 %k, 63
-  %r = call i64 @llvm.fshr.i64(i64 %x, i64 %x, i64 %m)
-  ret i64 %r
-}
-
-define internal i64 @up_bits_bswap32(i64 %x) alwaysinline nounwind {
-entry:
-  %t = trunc i64 %x to i32
-  %s = call i32 @llvm.bswap.i32(i32 %t)
-  %r = zext i32 %s to i64
-  ret i64 %r
-}
-
-define internal i64 @up_bits_bswap64(i64 %x) alwaysinline nounwind {
-entry:
-  %r = call i64 @llvm.bswap.i64(i64 %x)
-  ret i64 %r
-}
-
-define internal i1 @up_bits_get(i64 %x, i64 %bit) alwaysinline nounwind {
-entry:
-  %m = and i64 %bit, 63
-  %sh = lshr i64 %x, %m
-  %b = and i64 %sh, 1
-  %r = icmp ne i64 %b, 0
-  ret i1 %r
-}
-
-define internal i64 @up_bits_set(i64 %x, i64 %bit) alwaysinline nounwind {
-entry:
-  %m = and i64 %bit, 63
-  %mask = shl i64 1, %m
-  %r = or i64 %x, %mask
-  ret i64 %r
-}
-
-define internal i64 @up_bits_clear(i64 %x, i64 %bit) alwaysinline nounwind {
-entry:
-  %m = and i64 %bit, 63
-  %mask = shl i64 1, %m
-  %nmask = xor i64 %mask, -1
-  %r = and i64 %x, %nmask
-  ret i64 %r
-}
-
-define internal i64 @up_bits_toggle(i64 %x, i64 %bit) alwaysinline nounwind {
-entry:
-  %m = and i64 %bit, 63
-  %mask = shl i64 1, %m
-  %r = xor i64 %x, %mask
-  ret i64 %r
-}
-
-define internal i64 @up_bits_extract(i64 %x, i64 %off, i64 %w) alwaysinline nounwind {
-entry:
-  %sh = lshr i64 %x, %off
-  %full = icmp sge i64 %w, 64
-  br i1 %full, label %ret_sh, label %do_mask
-ret_sh:
-  ret i64 %sh
-do_mask:
-  %one = shl i64 1, %w
-  %mask = sub i64 %one, 1
-  %r = and i64 %sh, %mask
-  ret i64 %r
-}
-
-define internal i64 @up_bits_insert(i64 %x, i64 %val, i64 %off, i64 %w) alwaysinline nounwind {
-entry:
-  %full = icmp sge i64 %w, 64
-  br i1 %full, label %ret_v, label %do_ins
-ret_v:
-  ret i64 %val
-do_ins:
-  %one = shl i64 1, %w
-  %mask = sub i64 %one, 1
-  %smask = shl i64 %mask, %off
-  %nmask = xor i64 %smask, -1
-  %cl = and i64 %x, %nmask
-  %mv = and i64 %val, %mask
-  %sv = shl i64 %mv, %off
-  %r = or i64 %cl, %sv
-  ret i64 %r
-}
+; Migrated to self-hosted `up` in `runtime/up/bits.up` -> `runtime/selfhost_up.ll` (v0.3.0).
 
 ; === Binary Bytes buffer (typeID 2147483620) ===
 %UpBytes = type { ptr, i64 }
@@ -1266,33 +1156,7 @@ done:
   ret ptr %out
 }
 
-define internal i1 @up_crypto_const_eq(ptr %a, ptr %b) {
-entry:
-  %la = call i64 @strlen(ptr %a)
-  %lb = call i64 @strlen(ptr %b)
-  %diff0 = xor i64 %la, %lb
-  %lt = icmp ult i64 %la, %lb
-  %n = select i1 %lt, i64 %la, i64 %lb
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %entry ], [ %i_n, %body ]
-  %acc = phi i64 [ %diff0, %entry ], [ %acc_n, %body ]
-  %end = icmp uge i64 %i, %n
-  br i1 %end, label %done, label %body
-body:
-  %pa = getelementptr i8, ptr %a, i64 %i
-  %pb = getelementptr i8, ptr %b, i64 %i
-  %ca = load i8, ptr %pa
-  %cb = load i8, ptr %pb
-  %x = xor i8 %ca, %cb
-  %x64 = zext i8 %x to i64
-  %acc_n = or i64 %acc, %x64
-  %i_n = add i64 %i, 1
-  br label %loop
-done:
-  %eq = icmp eq i64 %acc, 0
-  ret i1 %eq
-}
+; @up_crypto_const_eq migrated to `runtime/up/hash_core.up` -> `runtime/selfhost_up.ll` (v0.3.0).
 
 @up_g_rng_ctr = internal global i64 1, align 8
 @.ext_aead_enc_pre = private unnamed_addr constant [5 x i8] c"enc|\00", align 1

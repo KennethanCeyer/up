@@ -1,0 +1,174 @@
+# Self-hosted runtime compiler (`up build-runtime`): compiles `runtime/up/*.up` into deterministic `runtime/selfhost_up.ll`.
+
+import io
+import file
+import crypto
+import loaderParseWithImports from loader
+import TypeChecker from types
+import BorrowChecker from borrow
+import Optimizer from optimizer
+import Codegen from codegen
+import irFindRuntimeDir from ir_prune
+
+## Return true when string `a` sorts lexicographically after string `b`.
+func rtStrGt(a: str, b: str) -> bool {
+    na = len(a)
+    nb = len(b)
+    n = na
+    if nb < n { n = nb }
+    for i in range(n) {
+        ca = a.byteAt(i)
+        cb = b.byteAt(i)
+        if ca != cb { return ca > cb }
+    }
+    return na > nb
+}
+
+## Return a sorted copy of string list `xs` in ascending lexicographic order.
+func rtSortStrings(xs: List<str>) -> List<str> {
+    out = List<str>()
+    for i in range(len(xs)) {
+        out.push(xs[i])
+    }
+    i = 1
+    while i < len(out) {
+        cur = out[i]
+        j = i - 1
+        while j >= 0 && rtStrGt(out[j], cur) {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = cur
+        i += 1
+    }
+    return out
+}
+
+## Discover all `.up` runtime source modules inside `<rdir>/up` in deterministic sorted order.
+func rtDiscoverUpModules(rdir: str) -> List<str> {
+    upDir = rdir + "/up"
+    if !file.isDir(upDir) {
+        return List<str>()
+    }
+    entries = file.listDir(upDir)
+    mods = List<str>()
+    for i in range(len(entries)) {
+        nm = entries[i]
+        if nm.endsWith(".up") {
+            mods.push(nm)
+        }
+    }
+    return rtSortStrings(mods)
+}
+
+## Compile a single self-hosted runtime `.up` module into LLVM 18 IR definitions.
+func rtCompileSingleModule(modPath: str, modTag: str) -> str {
+    src = file.readAll(modPath)
+    p = loaderParseWithImports(modPath, src)
+    if len(p.errs) > 0 || len(p.diags) > 0 {
+        for i in range(len(p.errs)) { io.eprintln(p.errs[i]) }
+        return ""
+    }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.errs) > 0 || len(tc.diags) > 0 {
+        for i in range(len(tc.errs)) { io.eprintln(tc.errs[i]) }
+        return ""
+    }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 || len(bc.diags) > 0 {
+        for i in range(len(bc.errs)) { io.eprintln(bc.errs[i]) }
+        return ""
+    }
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    return cg.generateRuntimeModule(modTag)
+}
+
+## Compile all `.up` modules under `<rdir>/up/` into one deterministic LLVM 18 IR bundle.
+func rtCompileModulesToIr(rdir: str) -> str {
+    mods = rtDiscoverUpModules(rdir)
+    if len(mods) == 0 {
+        return ""
+    }
+    sb = StrBuf()
+    sb.append("; Auto-generated from runtime/up/*.up by `up build-runtime` (v0.3.0 self-hosted runtime)\n")
+    sb.append("; Source of truth: runtime/up/*.up — do not hand-edit.\n\n")
+    for i in range(len(mods)) {
+        nm = mods[i]
+        tag = nm.readN(0, len(nm) - 3).toStr()
+        full = rdir + "/up/" + nm
+        ir = rtCompileSingleModule(full, tag)
+        if ir == "" {
+            return ""
+        }
+        sb.append(ir)
+    }
+    return sb.str()
+}
+
+## Count the number of `define ` LLVM function definitions inside generated runtime IR.
+func rtCountExportedDefs(ir: str) -> int {
+    cnt = 0
+    lines = ir.split("\n")
+    for i in range(len(lines)) {
+        if lines[i].startsWith("define ") {
+            cnt += 1
+        }
+    }
+    return cnt
+}
+
+## CLI handler for `up build-runtime [--check] [--dir <runtime>] [-o <out.ll>]`.
+func rtBuildRuntimeCli(args: List<str>, startIdx: int) -> int {
+    rdir = irFindRuntimeDir()
+    outPath = ""
+    checkOnly = false
+    i = startIdx
+    while i < len(args) {
+        a = args[i]
+        if a == "--check" {
+            checkOnly = true
+        } else if (a == "--dir" || a == "-d") && i + 1 < len(args) {
+            i += 1
+            rdir = args[i]
+        } else if (a == "-o" || a == "--out") && i + 1 < len(args) {
+            i += 1
+            outPath = args[i]
+        }
+        i += 1
+    }
+    if outPath == "" {
+        outPath = rdir + "/selfhost_up.ll"
+    }
+    mods = rtDiscoverUpModules(rdir)
+    if len(mods) == 0 {
+        io.eprintln("up build-runtime: no .up modules found in " + rdir + "/up")
+        return 1
+    }
+    ir = rtCompileModulesToIr(rdir)
+    if ir == "" {
+        io.eprintln("up build-runtime: failed to compile runtime/up/*.up")
+        return 1
+    }
+    fnCount = rtCountExportedDefs(ir)
+    digest = crypto.sha256(ir)
+    if checkOnly {
+        if !file.exists(outPath) {
+            io.eprintln("up build-runtime --check: missing " + outPath)
+            return 1
+        }
+        existing = file.readAll(outPath).replace("\r", "")
+        if existing != ir {
+            io.eprintln("up build-runtime --check: " + outPath + " is out of sync with " + rdir + "/up/*.up (run `up build-runtime`)")
+            return 1
+        }
+        print("up build-runtime: OK (" + str(len(mods)) + " modules, " + str(fnCount) + " functions, sha256:" + digest.slice(0, 16) + ")")
+        return 0
+    }
+    file.writeAll(outPath, ir)
+    print("built " + outPath + " (" + str(len(mods)) + " .up modules, " + str(fnCount) + " functions, sha256:" + digest.slice(0, 16) + ")")
+    return 0
+}

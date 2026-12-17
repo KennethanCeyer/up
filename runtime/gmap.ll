@@ -45,6 +45,11 @@ chk_h:
   %is_h = icmp eq i8 %key_kind, 2
   br i1 %is_h, label %eq_custom, label %eq_int
 eq_str:
+  %same_p = icmp eq i64 %a, %b
+  br i1 %same_p, label %eq_str_t, label %eq_str_cmp
+eq_str_t:
+  ret i1 true
+eq_str_cmp:
   %pa = inttoptr i64 %a to ptr
   %pb = inttoptr i64 %b to ptr
   %c = call i32 @strcmp(ptr %pa, ptr %pb)

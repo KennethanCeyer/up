@@ -1,0 +1,766 @@
+# Built-in zero-dependency -O0 native backend (v0.3.0): In-process object linker & executable emitter.
+# Links `NbObject` directly into ELF64 (.o / Linux x86_64 & aarch64 exe), Mach-O 64-bit (macOS arm64
+# with in-process SHA-256 LC_CODE_SIGNATURE), and PE32+ (Windows x86_64 with kernel32.dll IAT).
+
+import os
+import io
+import file
+import bytes
+import process
+import Parser from parser
+import TypeChecker from types
+import NbLowerer, NbProgram from native_ir
+import NbRelocKind, NbReloc, NbObject, nbBufPushU8, nbBufPushU16Le, nbBufPushU32Le, nbBufPushU32Be, nbBufPushU64Le, nbBufPushStr, nbBufPadTo, nbAlignUp from native_obj
+import nbEmitX64Program from native_x64
+import nbEmitArm64Program from native_arm64
+
+## Read an unsigned 32-bit little-endian integer from byte vector `buf` at `off`.
+func nbReadU32Le(buf: List<int>, off: int) -> int {
+    return (buf[off] & 255) | ((buf[off + 1] & 255) << 8) | ((buf[off + 2] & 255) << 16) | ((buf[off + 3] & 255) << 24)
+}
+
+## Convert byte vector `buf` into a compact `Bytes` buffer for binary file output.
+func nbBytesFromList(buf: List<int>) -> Bytes {
+    n = len(buf)
+    b = bytes.alloc(n)
+    for i in range(n) {
+        _ = b.set(i, buf[i] & 255)
+    }
+    return b
+}
+
+## Patch all relocations in `obj.code` using final virtual addresses for `.text`, `.rodata`, and IAT.
+func nbResolveRelocs(obj: NbObject, codeVaddr: int, rodataVaddr: int, iatVaddrs: Map<str, int>) -> bool {
+    for i in range(len(obj.relocs)) {
+        r = obj.relocs[i]
+        if r.kind == NbRelocKind.X64Rel32 {
+            if !obj.syms.has(r.sym) { return false }
+            tgt = codeVaddr + obj.syms[r.sym] + r.addend
+            nextPc = codeVaddr + r.offset + 4
+            obj.patch32(r.offset, tgt - nextPc)
+        } else if r.kind == NbRelocKind.X64RodataAbs64 {
+            tgt = rodataVaddr + r.addend
+            nextPc = codeVaddr + r.offset + 4
+            obj.patch32(r.offset, tgt - nextPc)
+        } else if r.kind == NbRelocKind.X64IatRip32 {
+            if !iatVaddrs.has(r.sym) { return false }
+            tgt = iatVaddrs[r.sym]
+            nextPc = codeVaddr + r.offset + 4
+            obj.patch32(r.offset, tgt - nextPc)
+        } else if r.kind == NbRelocKind.Arm64Call26 {
+            if !obj.syms.has(r.sym) { return false }
+            tgt = codeVaddr + obj.syms[r.sym] + r.addend
+            pc = codeVaddr + r.offset
+            delta = (tgt - pc) / 4
+            orig = nbReadU32Le(obj.code, r.offset)
+            obj.patch32(r.offset, (orig & -67108864) | (delta & 67108863))
+        } else if r.kind == NbRelocKind.Arm64RodataAdrpAdd {
+            pc = codeVaddr + r.offset
+            tgt = rodataVaddr + r.addend
+            pcPage = (pc >> 12) << 12
+            tgtPage = (tgt >> 12) << 12
+            pageDelta = (tgtPage - pcPage) >> 12
+            immlo = pageDelta & 3
+            immhi = (pageDelta >> 2) & 524287
+            origAdrp = nbReadU32Le(obj.code, r.offset)
+            obj.patch32(r.offset, origAdrp | (immlo << 29) | (immhi << 5))
+            lo12 = tgt & 4095
+            origAdd = nbReadU32Le(obj.code, r.offset + 4)
+            obj.patch32(r.offset + 4, origAdd | (lo12 << 10))
+        }
+    }
+    return true
+}
+
+## Merge multiple `NbObject` units in-process, adjusting symbol and relocation offsets.
+func nbMergeObjects(objs: List<NbObject>) -> NbObject {
+    if len(objs) == 0 { return NbObject("x86_64", "linux") }
+    out = NbObject(objs[0].arch, objs[0].osName)
+    for oi in range(len(objs)) {
+        cur = objs[oi]
+        codeBase = len(out.code)
+        roBase = len(out.rodata)
+        for ci in range(len(cur.code)) { out.code.push(cur.code[ci]) }
+        while len(out.code) % 16 != 0 { out.code.push(0) }
+        for ri in range(len(cur.rodata)) { out.rodata.push(cur.rodata[ri]) }
+        for si in range(len(cur.symOrder)) {
+            sn = cur.symOrder[si]
+            out.defineSym(sn, codeBase + cur.syms[sn])
+        }
+        for li in range(len(cur.relocs)) {
+            rl = cur.relocs[li]
+            add = rl.addend
+            if rl.sym == ".rodata" { add = roBase + rl.addend }
+            out.addReloc(rl.kind, codeBase + rl.offset, rl.sym, add)
+        }
+    }
+    return out
+}
+
+## Emit a standard ELF64 relocatable object file (`ET_REL`) with `.text`, `.rodata`, `.symtab`, `.strtab`, and `.shstrtab`.
+func nbEmitElf64Obj(obj: NbObject) -> List<int> {
+    buf = List<int>()
+    machine = 62
+    if obj.arch == "aarch64" { machine = 183 }
+    shstr = "\u0000.text\u0000.rodata\u0000.symtab\u0000.strtab\u0000.shstrtab\u0000"
+    strtab = List<int>()
+    strtab.push(0)
+    symNameOffs = List<int>()
+    for si in range(len(obj.symOrder)) {
+        symNameOffs.push(len(strtab))
+        nbBufPushStr(strtab, obj.symOrder[si])
+        strtab.push(0)
+    }
+
+    textOff = 64
+    textSz = len(obj.code)
+    roOff = nbAlignUp(textOff + textSz, 8)
+    roSz = len(obj.rodata)
+    symOff = nbAlignUp(roOff + roSz, 8)
+    symCount = 1 + len(obj.symOrder)
+    symSz = symCount * 24
+    strOff = symOff + symSz
+    strSz = len(strtab)
+    shstrOff = strOff + strSz
+    shstrSz = len(shstr)
+    shOff = nbAlignUp(shstrOff + shstrSz, 8)
+
+    # ELF64 Header (64 bytes)
+    nbBufPushU8(buf, 0x7F); nbBufPushStr(buf, "ELF")
+    nbBufPushU8(buf, 2); nbBufPushU8(buf, 1); nbBufPushU8(buf, 1); nbBufPushU8(buf, 0)
+    nbBufPushU64Le(buf, 0)
+    nbBufPushU16Le(buf, 1)       # ET_REL
+    nbBufPushU16Le(buf, machine)
+    nbBufPushU32Le(buf, 1)       # EV_CURRENT
+    nbBufPushU64Le(buf, 0)       # e_entry
+    nbBufPushU64Le(buf, 0)       # e_phoff
+    nbBufPushU64Le(buf, shOff)   # e_shoff
+    nbBufPushU32Le(buf, 0)       # e_flags
+    nbBufPushU16Le(buf, 64)      # e_ehsize
+    nbBufPushU16Le(buf, 0)       # e_phentsize
+    nbBufPushU16Le(buf, 0)       # e_phnum
+    nbBufPushU16Le(buf, 64)      # e_shentsize
+    nbBufPushU16Le(buf, 6)       # e_shnum
+    nbBufPushU16Le(buf, 5)       # e_shstrndx = .shstrtab
+
+    for i in range(textSz) { buf.push(obj.code[i]) }
+    nbBufPadTo(buf, roOff)
+    for i in range(roSz) { buf.push(obj.rodata[i]) }
+    nbBufPadTo(buf, symOff)
+    # Null symbol 0
+    for z in range(24) { buf.push(0) }
+    for si in range(len(obj.symOrder)) {
+        sn = obj.symOrder[si]
+        nbBufPushU32Le(buf, symNameOffs[si])
+        nbBufPushU8(buf, (1 << 4) | 2) # STB_GLOBAL | STT_FUNC
+        nbBufPushU8(buf, 0)
+        nbBufPushU16Le(buf, 1)         # .text section index
+        nbBufPushU64Le(buf, obj.syms[sn])
+        nbBufPushU64Le(buf, 0)
+    }
+    for i in range(strSz) { buf.push(strtab[i]) }
+    nbBufPushStr(buf, shstr)
+    nbBufPadTo(buf, shOff)
+
+    # 6 Section headers: NULL, .text, .rodata, .symtab, .strtab, .shstrtab
+    for z in range(64) { buf.push(0) }
+    # [1] .text
+    nbBufPushU32Le(buf, 1); nbBufPushU32Le(buf, 1); nbBufPushU64Le(buf, 6); nbBufPushU64Le(buf, 0)
+    nbBufPushU64Le(buf, textOff); nbBufPushU64Le(buf, textSz); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    nbBufPushU64Le(buf, 16); nbBufPushU64Le(buf, 0)
+    # [2] .rodata
+    nbBufPushU32Le(buf, 7); nbBufPushU32Le(buf, 1); nbBufPushU64Le(buf, 2); nbBufPushU64Le(buf, 0)
+    nbBufPushU64Le(buf, roOff); nbBufPushU64Le(buf, roSz); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    nbBufPushU64Le(buf, 8); nbBufPushU64Le(buf, 0)
+    # [3] .symtab
+    nbBufPushU32Le(buf, 15); nbBufPushU32Le(buf, 2); nbBufPushU64Le(buf, 0); nbBufPushU64Le(buf, 0)
+    nbBufPushU64Le(buf, symOff); nbBufPushU64Le(buf, symSz); nbBufPushU32Le(buf, 4); nbBufPushU32Le(buf, 1)
+    nbBufPushU64Le(buf, 8); nbBufPushU64Le(buf, 24)
+    # [4] .strtab
+    nbBufPushU32Le(buf, 23); nbBufPushU32Le(buf, 3); nbBufPushU64Le(buf, 0); nbBufPushU64Le(buf, 0)
+    nbBufPushU64Le(buf, strOff); nbBufPushU64Le(buf, strSz); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    nbBufPushU64Le(buf, 1); nbBufPushU64Le(buf, 0)
+    # [5] .shstrtab
+    nbBufPushU32Le(buf, 31); nbBufPushU32Le(buf, 3); nbBufPushU64Le(buf, 0); nbBufPushU64Le(buf, 0)
+    nbBufPushU64Le(buf, shstrOff); nbBufPushU64Le(buf, shstrSz); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    nbBufPushU64Le(buf, 1); nbBufPushU64Le(buf, 0)
+    return buf
+}
+
+## Link `obj` directly into a standalone static Linux ELF64 executable (`x86_64` or `aarch64`).
+func nbLinkElf64Exe(obj: NbObject) -> List<int> {
+    baseVaddr = 0x400000
+    codeOff = 0x100
+    codeVaddr = baseVaddr + codeOff
+    roOff = nbAlignUp(codeOff + len(obj.code), 4096)
+    roVaddr = baseVaddr + roOff
+    emptyIat = Map<str, int>()
+    if !nbResolveRelocs(obj, codeVaddr, roVaddr, emptyIat) {
+        return List<int>()
+    }
+    entryVaddr = codeVaddr
+    if obj.syms.has("_start") { entryVaddr = codeVaddr + obj.syms["_start"] }
+
+    machine = 62
+    if obj.arch == "aarch64" { machine = 183 }
+    seg0Size = codeOff + len(obj.code)
+    seg1Size = len(obj.rodata)
+    if seg1Size == 0 { seg1Size = 1 }
+
+    buf = List<int>()
+    # ELF64 Header (64 bytes)
+    nbBufPushU8(buf, 0x7F); nbBufPushStr(buf, "ELF")
+    nbBufPushU8(buf, 2); nbBufPushU8(buf, 1); nbBufPushU8(buf, 1); nbBufPushU8(buf, 0)
+    nbBufPushU64Le(buf, 0)
+    nbBufPushU16Le(buf, 2)          # ET_EXEC
+    nbBufPushU16Le(buf, machine)
+    nbBufPushU32Le(buf, 1)
+    nbBufPushU64Le(buf, entryVaddr) # e_entry
+    nbBufPushU64Le(buf, 64)         # e_phoff
+    nbBufPushU64Le(buf, 0)          # e_shoff
+    nbBufPushU32Le(buf, 0)
+    nbBufPushU16Le(buf, 64)         # e_ehsize
+    nbBufPushU16Le(buf, 56)         # e_phentsize
+    nbBufPushU16Le(buf, 2)          # e_phnum
+    nbBufPushU16Le(buf, 0)
+    nbBufPushU16Le(buf, 0)
+    nbBufPushU16Le(buf, 0)
+
+    # Program Header 0: PT_LOAD (RX) headers + .text
+    nbBufPushU32Le(buf, 1)          # PT_LOAD
+    nbBufPushU32Le(buf, 5)          # PF_R | PF_X
+    nbBufPushU64Le(buf, 0)          # p_offset
+    nbBufPushU64Le(buf, baseVaddr)  # p_vaddr
+    nbBufPushU64Le(buf, baseVaddr)  # p_paddr
+    nbBufPushU64Le(buf, seg0Size)   # p_filesz
+    nbBufPushU64Le(buf, seg0Size)   # p_memsz
+    nbBufPushU64Le(buf, 4096)       # p_align
+
+    # Program Header 1: PT_LOAD (R) .rodata
+    nbBufPushU32Le(buf, 1)          # PT_LOAD
+    nbBufPushU32Le(buf, 4)          # PF_R
+    nbBufPushU64Le(buf, roOff)
+    nbBufPushU64Le(buf, roVaddr)
+    nbBufPushU64Le(buf, roVaddr)
+    nbBufPushU64Le(buf, seg1Size)
+    nbBufPushU64Le(buf, seg1Size)
+    nbBufPushU64Le(buf, 4096)
+
+    nbBufPadTo(buf, codeOff)
+    for i in range(len(obj.code)) { buf.push(obj.code[i]) }
+    nbBufPadTo(buf, roOff)
+    for i in range(len(obj.rodata)) { buf.push(obj.rodata[i]) }
+    if len(obj.rodata) == 0 { buf.push(0) }
+    return buf
+}
+
+## Rotate unsigned 32-bit integer `x` right by `n` bits.
+func nbRor32(x: int, n: int) -> int {
+    u = x & 4294967295
+    return ((u >> n) | ((u << (32 - n)) & 4294967295)) & 4294967295
+}
+
+## Compute binary-safe FIPS 180-4 SHA-256 digest (32 bytes) over `data[start..start+count]`.
+func nbSha256Bytes(data: List<int>, start: int, count: int) -> List<int> {
+    k = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+    h0 = 0x6a09e667; h1 = 0xbb67ae85; h2 = 0x3c6ef372; h3 = 0xa54ff53a
+    h4 = 0x510e527f; h5 = 0x9b05688c; h6 = 0x1f83d9ab; h7 = 0x5be0cd19
+
+    msg = List<int>()
+    for i in range(count) { msg.push(data[start + i] & 255) }
+    msg.push(0x80)
+    while (len(msg) % 64) != 56 { msg.push(0) }
+    bitLen = count * 8
+    nbBufPushU32Be(msg, (bitLen >> 32) & 4294967295)
+    nbBufPushU32Be(msg, bitLen & 4294967295)
+
+    w = List<int>()
+    for wi in range(64) { w.push(0) }
+    pos = 0
+    while pos < len(msg) {
+        for j in range(16) {
+            o = pos + j * 4
+            w[j] = ((msg[o] << 24) | (msg[o + 1] << 16) | (msg[o + 2] << 8) | msg[o + 3]) & 4294967295
+        }
+        for j in range(16, 64) {
+            s0 = nbRor32(w[j - 15], 7) ^ nbRor32(w[j - 15], 18) ^ ((w[j - 15] & 4294967295) >> 3)
+            s1 = nbRor32(w[j - 2], 17) ^ nbRor32(w[j - 2], 19) ^ ((w[j - 2] & 4294967295) >> 10)
+            w[j] = (w[j - 16] + s0 + w[j - 7] + s1) & 4294967295
+        }
+        a = h0; b = h1; c = h2; d = h3; e = h4; f = h5; g = h6; h = h7
+        for j in range(64) {
+            S1 = nbRor32(e, 6) ^ nbRor32(e, 11) ^ nbRor32(e, 25)
+            ch = (e & f) ^ (((e ^ 4294967295) & 4294967295) & g)
+            t1 = (h + S1 + ch + k[j] + w[j]) & 4294967295
+            S0 = nbRor32(a, 2) ^ nbRor32(a, 13) ^ nbRor32(a, 22)
+            maj = (a & b) ^ (a & c) ^ (b & c)
+            t2 = (S0 + maj) & 4294967295
+            h = g; g = f; f = e; e = (d + t1) & 4294967295
+            d = c; c = b; b = a; a = (t1 + t2) & 4294967295
+        }
+        h0 = (h0 + a) & 4294967295; h1 = (h1 + b) & 4294967295
+        h2 = (h2 + c) & 4294967295; h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295; h5 = (h5 + f) & 4294967295
+        h6 = (h6 + g) & 4294967295; h7 = (h7 + h) & 4294967295
+        pos += 64
+    }
+    out = List<int>()
+    hs = [h0, h1, h2, h3, h4, h5, h6, h7]
+    for hi in range(8) { nbBufPushU32Be(out, hs[hi]) }
+    return out
+}
+
+## Append a 16-byte NUL-padded Mach-O segment/section name to `buf`.
+func nbPushFixed16(buf: List<int>, s: str) -> nil {
+    for i in range(16) {
+        if i < len(s) { buf.push(s.byteAt(i)) }
+        else { buf.push(0) }
+    }
+}
+
+## Build an Apple Silicon ad-hoc SHA-256 LC_CODE_SIGNATURE SuperBlob + CodeDirectory.
+func nbBuildMachOAdHocSig(img: List<int>, codeLimit: int, textSegSz: int, ident: str) -> List<int> {
+    pageSize = 4096
+    nCodeSlots = (codeLimit + pageSize - 1) / pageSize
+    identLen = len(ident) + 1
+    cdHeaderSz = 88
+    identOff = cdHeaderSz
+    hashOff = identOff + identLen
+    cdLen = hashOff + nCodeSlots * 32
+    sbHeaderSz = 20 # SuperBlob(12) + 1 BlobIndex(8)
+    totalLen = sbHeaderSz + cdLen
+
+    sig = List<int>()
+    # SuperBlob (big-endian)
+    nbBufPushU32Be(sig, 0xFADE0CC0) # CSMAGIC_EMBEDDED_SIGNATURE
+    nbBufPushU32Be(sig, totalLen)
+    nbBufPushU32Be(sig, 1)          # count = 1
+    nbBufPushU32Be(sig, 0)          # CSSLOT_CODEDIRECTORY
+    nbBufPushU32Be(sig, sbHeaderSz)
+
+    # CodeDirectory (version 0x20400 with execSeg fields, 88 bytes)
+    nbBufPushU32Be(sig, 0xFADE0C02) # CSMAGIC_CODEDIRECTORY
+    nbBufPushU32Be(sig, cdLen)
+    nbBufPushU32Be(sig, 0x00020400) # version
+    nbBufPushU32Be(sig, 0x00020002) # CS_ADHOC | CS_LINKER_SIGNED
+    nbBufPushU32Be(sig, hashOff)
+    nbBufPushU32Be(sig, identOff)
+    nbBufPushU32Be(sig, 0)          # nSpecialSlots
+    nbBufPushU32Be(sig, nCodeSlots)
+    nbBufPushU32Be(sig, codeLimit)
+    nbBufPushU8(sig, 32)            # hashSize (SHA-256)
+    nbBufPushU8(sig, 2)             # hashType (CS_HASHTYPE_SHA256)
+    nbBufPushU8(sig, 0)             # platform
+    nbBufPushU8(sig, 12)            # pageSize = 2^12 = 4096
+    nbBufPushU32Be(sig, 0)          # spare2
+    nbBufPushU32Be(sig, 0)          # scatterOffset
+    nbBufPushU32Be(sig, 0)          # teamOffset
+    nbBufPushU32Be(sig, 0)          # spare3
+    nbBufPushU64Le(sig, 0)          # codeLimit64 (0 => use codeLimit)
+    # execSegBase (BE64), execSegLimit (BE64), execSegFlags (BE64 = 1 MAIN_BINARY)
+    nbBufPushU32Be(sig, 0); nbBufPushU32Be(sig, 0)
+    nbBufPushU32Be(sig, (textSegSz >> 32) & 4294967295); nbBufPushU32Be(sig, textSegSz & 4294967295)
+    nbBufPushU32Be(sig, 0); nbBufPushU32Be(sig, 1)
+
+    nbBufPushStr(sig, ident)
+    sig.push(0)
+    for pi in range(nCodeSlots) {
+        pOff = pi * pageSize
+        pLen = codeLimit - pOff
+        if pLen > pageSize { pLen = pageSize }
+        h = nbSha256Bytes(img, pOff, pLen)
+        for bi in range(32) { sig.push(h[bi]) }
+    }
+    return sig
+}
+
+## Link `obj` directly into a signed macOS Apple Silicon (`arm64`) Mach-O 64-bit executable.
+func nbLinkMachO64Arm64Exe(obj: NbObject) -> List<int> {
+    pageAlign = 16384
+    textBase = 0x100000000
+    codeOff = 4096
+    codeSz = len(obj.code)
+    roOff = nbAlignUp(codeOff + codeSz, 16)
+    roSz = len(obj.rodata)
+    if roSz == 0 { roSz = 1 }
+    textSegSz = nbAlignUp(roOff + roSz, pageAlign)
+    linkeditOff = textSegSz
+    linkeditVm = textBase + textSegSz
+
+    emptyIat = Map<str, int>()
+    if !nbResolveRelocs(obj, textBase + codeOff, textBase + roOff, emptyIat) {
+        return List<int>()
+    }
+    entryOff = codeOff
+    if obj.syms.has("_start") { entryOff = codeOff + obj.syms["_start"] }
+
+    # Compute exact CodeSignature size before emitting headers
+    nPages = (linkeditOff + 4095) / 4096
+    sigIdent = "up_native_o0"
+    sigSz = 20 + 88 + (len(sigIdent) + 1) + nPages * 32
+    linkeditFileSz = nbAlignUp(sigSz, 16)
+    linkeditVmSz = nbAlignUp(linkeditFileSz, pageAlign)
+
+    # Load commands: 9 commands
+    # 1: __PAGEZERO (72), 2: __TEXT + 2 sections (72+160=232), 3: __LINKEDIT (72)
+    # 4: LC_DYLD_INFO_ONLY (48), 5: LC_SYMTAB (24), 6: LC_DYSYMTAB (80)
+    # 7: LC_LOAD_DYLINKER (32), 8: LC_BUILD_VERSION (24), 9: LC_MAIN (24)
+    # 10: LC_LOAD_DYLIB libSystem (56), 11: LC_CODE_SIGNATURE (16)
+    ncmds = 11
+    sizeofcmds = 72 + 232 + 72 + 48 + 24 + 80 + 32 + 24 + 24 + 56 + 16
+
+    buf = List<int>()
+    # mach_header_64 (32 bytes)
+    nbBufPushU32Le(buf, 0xFEEDFACF) # MH_MAGIC_64
+    nbBufPushU32Le(buf, 0x0100000C) # CPU_TYPE_ARM64
+    nbBufPushU32Le(buf, 0)          # CPU_SUBTYPE_ARM64_ALL
+    nbBufPushU32Le(buf, 2)          # MH_EXECUTE
+    nbBufPushU32Le(buf, ncmds)
+    nbBufPushU32Le(buf, sizeofcmds)
+    nbBufPushU32Le(buf, 0x00200085) # MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    nbBufPushU32Le(buf, 0)
+
+    # 1. LC_SEGMENT_64 __PAGEZERO (72)
+    nbBufPushU32Le(buf, 0x19); nbBufPushU32Le(buf, 72)
+    nbPushFixed16(buf, "__PAGEZERO")
+    nbBufPushU64Le(buf, 0); nbBufPushU64Le(buf, textBase)
+    nbBufPushU64Le(buf, 0); nbBufPushU64Le(buf, 0)
+    nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+
+    # 2. LC_SEGMENT_64 __TEXT + __text + __const (232)
+    nbBufPushU32Le(buf, 0x19); nbBufPushU32Le(buf, 232)
+    nbPushFixed16(buf, "__TEXT")
+    nbBufPushU64Le(buf, textBase); nbBufPushU64Le(buf, textSegSz)
+    nbBufPushU64Le(buf, 0); nbBufPushU64Le(buf, textSegSz)
+    nbBufPushU32Le(buf, 5); nbBufPushU32Le(buf, 5); nbBufPushU32Le(buf, 2); nbBufPushU32Le(buf, 0)
+    # section __text (80)
+    nbPushFixed16(buf, "__text"); nbPushFixed16(buf, "__TEXT")
+    nbBufPushU64Le(buf, textBase + codeOff); nbBufPushU64Le(buf, codeSz)
+    nbBufPushU32Le(buf, codeOff); nbBufPushU32Le(buf, 2); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    nbBufPushU32Le(buf, 0x80000400); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    # section __const (80)
+    nbPushFixed16(buf, "__const"); nbPushFixed16(buf, "__TEXT")
+    nbBufPushU64Le(buf, textBase + roOff); nbBufPushU64Le(buf, roSz)
+    nbBufPushU32Le(buf, roOff); nbBufPushU32Le(buf, 4); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+
+    # 3. LC_SEGMENT_64 __LINKEDIT (72)
+    nbBufPushU32Le(buf, 0x19); nbBufPushU32Le(buf, 72)
+    nbPushFixed16(buf, "__LINKEDIT")
+    nbBufPushU64Le(buf, linkeditVm); nbBufPushU64Le(buf, linkeditVmSz)
+    nbBufPushU64Le(buf, linkeditOff); nbBufPushU64Le(buf, linkeditFileSz)
+    nbBufPushU32Le(buf, 1); nbBufPushU32Le(buf, 1); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+
+    # 4. LC_DYLD_INFO_ONLY (48)
+    nbBufPushU32Le(buf, 0x80000022); nbBufPushU32Le(buf, 48)
+    for z in range(10) { nbBufPushU32Le(buf, 0) }
+
+    # 5. LC_SYMTAB (24)
+    nbBufPushU32Le(buf, 0x02); nbBufPushU32Le(buf, 24)
+    nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+
+    # 6. LC_DYSYMTAB (80)
+    nbBufPushU32Le(buf, 0x0B); nbBufPushU32Le(buf, 80)
+    for z in range(18) { nbBufPushU32Le(buf, 0) }
+
+    # 7. LC_LOAD_DYLINKER /usr/lib/dyld (32)
+    nbBufPushU32Le(buf, 0x0E); nbBufPushU32Le(buf, 32); nbBufPushU32Le(buf, 12)
+    nbBufPushStr(buf, "/usr/lib/dyld")
+    for z in range(7) { buf.push(0) }
+
+    # 8. LC_BUILD_VERSION (24): macOS 14.0
+    nbBufPushU32Le(buf, 0x32); nbBufPushU32Le(buf, 24)
+    nbBufPushU32Le(buf, 1); nbBufPushU32Le(buf, 0x000E0000); nbBufPushU32Le(buf, 0x000E0000); nbBufPushU32Le(buf, 0)
+
+    # 9. LC_MAIN (24)
+    nbBufPushU32Le(buf, 0x80000028); nbBufPushU32Le(buf, 24)
+    nbBufPushU64Le(buf, entryOff); nbBufPushU64Le(buf, 0)
+
+    # 10. LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib (56)
+    nbBufPushU32Le(buf, 0x0C); nbBufPushU32Le(buf, 56); nbBufPushU32Le(buf, 24)
+    nbBufPushU32Le(buf, 2); nbBufPushU32Le(buf, 0x05470000); nbBufPushU32Le(buf, 0x00010000)
+    nbBufPushStr(buf, "/usr/lib/libSystem.B.dylib")
+    for z in range(6) { buf.push(0) }
+
+    # 11. LC_CODE_SIGNATURE (16)
+    nbBufPushU32Le(buf, 0x1D); nbBufPushU32Le(buf, 16)
+    nbBufPushU32Le(buf, linkeditOff); nbBufPushU32Le(buf, sigSz)
+
+    nbBufPadTo(buf, codeOff)
+    for i in range(codeSz) { buf.push(obj.code[i]) }
+    nbBufPadTo(buf, roOff)
+    for i in range(len(obj.rodata)) { buf.push(obj.rodata[i]) }
+    nbBufPadTo(buf, linkeditOff)
+
+    sig = nbBuildMachOAdHocSig(buf, linkeditOff, textSegSz, sigIdent)
+    for i in range(len(sig)) { buf.push(sig[i]) }
+    nbBufPadTo(buf, linkeditOff + linkeditFileSz)
+    return buf
+}
+
+## Link `obj` directly into a standalone Windows x86-64 PE32+ executable importing `kernel32.dll`.
+func nbLinkPe64Exe(obj: NbObject) -> List<int> {
+    imgBase = 0x140000000
+    secAlign = 0x1000
+    fileAlign = 0x200
+
+    textRva = 0x1000
+    textRawSz = nbAlignUp(len(obj.code), fileAlign)
+    if textRawSz == 0 { textRawSz = fileAlign }
+    textVirtSz = len(obj.code)
+    if textVirtSz == 0 { textVirtSz = 1 }
+
+    rdataRva = textRva + nbAlignUp(textVirtSz, secAlign)
+    rdataRawOff = fileAlign + textRawSz
+    roLen = len(obj.rodata)
+    if roLen == 0 { roLen = 1 }
+    rdataRawSz = nbAlignUp(roLen, fileAlign)
+
+    idataRva = rdataRva + nbAlignUp(roLen, secAlign)
+    idataRawOff = rdataRawOff + rdataRawSz
+    idataRawSz = fileAlign
+
+    # Layout inside .idata (all offsets relative to idataRva):
+    # 0x00: Import Directory Table (2 entries * 20 = 40 bytes)
+    # 0x30: ILT (4 * 8 = 32 bytes: ExitProcess, GetStdHandle, WriteFile, NULL)
+    # 0x50: IAT (4 * 8 = 32 bytes: patched by Windows loader!)
+    # 0x70: "KERNEL32.dll\0" (13 bytes)
+    # 0x80: Hint/Name "ExitProcess\0"
+    # 0x94: Hint/Name "GetStdHandle\0"
+    # 0xA8: Hint/Name "WriteFile\0"
+    iatVaddrs = Map<str, int>()
+    iatVaddrs["ExitProcess"] = imgBase + idataRva + 0x50
+    iatVaddrs["GetStdHandle"] = imgBase + idataRva + 0x58
+    iatVaddrs["WriteFile"] = imgBase + idataRva + 0x60
+
+    if !nbResolveRelocs(obj, imgBase + textRva, imgBase + rdataRva, iatVaddrs) {
+        return List<int>()
+    }
+    entryRva = textRva
+    if obj.syms.has("_start") { entryRva = textRva + obj.syms["_start"] }
+    sizeOfImage = idataRva + secAlign
+
+    buf = List<int>()
+    # DOS Header (64 bytes, e_lfanew = 0x40)
+    nbBufPushU8(buf, 0x4D); nbBufPushU8(buf, 0x5A)
+    nbBufPadTo(buf, 0x3C)
+    nbBufPushU32Le(buf, 0x40)
+
+    # PE Signature + COFF Header (24 bytes)
+    nbBufPushStr(buf, "PE"); nbBufPushU16Le(buf, 0)
+    nbBufPushU16Le(buf, 0x8664) # AMD64
+    nbBufPushU16Le(buf, 3)      # 3 sections: .text, .rdata, .idata
+    nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+    nbBufPushU16Le(buf, 240)    # SizeOfOptionalHeader (PE32+)
+    nbBufPushU16Le(buf, 0x0022) # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    # Optional Header PE32+ (240 bytes)
+    nbBufPushU16Le(buf, 0x020B) # PE32+ magic
+    nbBufPushU8(buf, 14); nbBufPushU8(buf, 0)
+    nbBufPushU32Le(buf, textRawSz)
+    nbBufPushU32Le(buf, rdataRawSz + idataRawSz)
+    nbBufPushU32Le(buf, 0)
+    nbBufPushU32Le(buf, entryRva)
+    nbBufPushU32Le(buf, textRva)
+    nbBufPushU64Le(buf, imgBase)
+    nbBufPushU32Le(buf, secAlign)
+    nbBufPushU32Le(buf, fileAlign)
+    nbBufPushU16Le(buf, 6); nbBufPushU16Le(buf, 0)
+    nbBufPushU16Le(buf, 0); nbBufPushU16Le(buf, 0)
+    nbBufPushU16Le(buf, 6); nbBufPushU16Le(buf, 0)
+    nbBufPushU32Le(buf, 0)
+    nbBufPushU32Le(buf, sizeOfImage)
+    nbBufPushU32Le(buf, fileAlign) # SizeOfHeaders
+    nbBufPushU32Le(buf, 0)
+    nbBufPushU16Le(buf, 3)         # IMAGE_SUBSYSTEM_WINDOWS_CUI
+    nbBufPushU16Le(buf, 0x8160)    # HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    nbBufPushU64Le(buf, 0x100000); nbBufPushU64Le(buf, 0x1000)
+    nbBufPushU64Le(buf, 0x100000); nbBufPushU64Le(buf, 0x1000)
+    nbBufPushU32Le(buf, 0)
+    nbBufPushU32Le(buf, 16)        # NumberOfRvaAndSizes
+    # 16 Data Directories (128 bytes): [1]=Import Table, [12]=IAT
+    for di in range(16) {
+        if di == 1 {
+            nbBufPushU32Le(buf, idataRva); nbBufPushU32Le(buf, 40)
+        } else if di == 12 {
+            nbBufPushU32Le(buf, idataRva + 0x50); nbBufPushU32Le(buf, 32)
+        } else {
+            nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0)
+        }
+    }
+
+    # Section Headers (3 * 40 = 120 bytes)
+    # .text
+    nbBufPushStr(buf, ".text"); buf.push(0); buf.push(0); buf.push(0)
+    nbBufPushU32Le(buf, textVirtSz); nbBufPushU32Le(buf, textRva)
+    nbBufPushU32Le(buf, textRawSz); nbBufPushU32Le(buf, fileAlign)
+    nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU16Le(buf, 0); nbBufPushU16Le(buf, 0)
+    nbBufPushU32Le(buf, 0x60000020) # CODE | EXECUTE | READ
+    # .rdata
+    nbBufPushStr(buf, ".rdata"); buf.push(0); buf.push(0)
+    nbBufPushU32Le(buf, roLen); nbBufPushU32Le(buf, rdataRva)
+    nbBufPushU32Le(buf, rdataRawSz); nbBufPushU32Le(buf, rdataRawOff)
+    nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU16Le(buf, 0); nbBufPushU16Le(buf, 0)
+    nbBufPushU32Le(buf, 0x40000040) # INITIALIZED_DATA | READ
+    # .idata
+    nbBufPushStr(buf, ".idata"); buf.push(0); buf.push(0)
+    nbBufPushU32Le(buf, 0xC0); nbBufPushU32Le(buf, idataRva)
+    nbBufPushU32Le(buf, idataRawSz); nbBufPushU32Le(buf, idataRawOff)
+    nbBufPushU32Le(buf, 0); nbBufPushU32Le(buf, 0); nbBufPushU16Le(buf, 0); nbBufPushU16Le(buf, 0)
+    nbBufPushU32Le(buf, 0xC0000040) # INITIALIZED_DATA | READ | WRITE
+
+    # Emit .text
+    nbBufPadTo(buf, fileAlign)
+    for i in range(len(obj.code)) { buf.push(obj.code[i]) }
+    # Emit .rdata
+    nbBufPadTo(buf, rdataRawOff)
+    for i in range(len(obj.rodata)) { buf.push(obj.rodata[i]) }
+    # Emit .idata
+    nbBufPadTo(buf, idataRawOff)
+    # Import Directory Entry 0 (KERNEL32.dll)
+    nbBufPushU32Le(buf, idataRva + 0x30) # OriginalFirstThunk (ILT)
+    nbBufPushU32Le(buf, 0)
+    nbBufPushU32Le(buf, 0)
+    nbBufPushU32Le(buf, idataRva + 0x70) # Name RVA
+    nbBufPushU32Le(buf, idataRva + 0x50) # FirstThunk (IAT)
+    # Null Import Directory Entry
+    for z in range(20) { buf.push(0) }
+    # ILT at +0x30
+    nbBufPadTo(buf, idataRawOff + 0x30)
+    nbBufPushU64Le(buf, idataRva + 0x80)
+    nbBufPushU64Le(buf, idataRva + 0x94)
+    nbBufPushU64Le(buf, idataRva + 0xA8)
+    nbBufPushU64Le(buf, 0)
+    # IAT at +0x50 (mirrors ILT until OS loader overwrites with real addresses)
+    nbBufPadTo(buf, idataRawOff + 0x50)
+    nbBufPushU64Le(buf, idataRva + 0x80)
+    nbBufPushU64Le(buf, idataRva + 0x94)
+    nbBufPushU64Le(buf, idataRva + 0xA8)
+    nbBufPushU64Le(buf, 0)
+    # DLL name at +0x70
+    nbBufPadTo(buf, idataRawOff + 0x70)
+    nbBufPushStr(buf, "KERNEL32.dll"); buf.push(0)
+    # Hint/Name entries at +0x80, +0x94, +0xA8
+    nbBufPadTo(buf, idataRawOff + 0x80)
+    nbBufPushU16Le(buf, 0); nbBufPushStr(buf, "ExitProcess"); buf.push(0)
+    nbBufPadTo(buf, idataRawOff + 0x94)
+    nbBufPushU16Le(buf, 0); nbBufPushStr(buf, "GetStdHandle"); buf.push(0)
+    nbBufPadTo(buf, idataRawOff + 0xA8)
+    nbBufPushU16Le(buf, 0); nbBufPushStr(buf, "WriteFile"); buf.push(0)
+    nbBufPadTo(buf, idataRawOff + idataRawSz)
+    return buf
+}
+
+## Return normalized host OS identifier (`linux`, `macos`, or `windows`).
+func nbHostPlatform() -> str {
+    p = os.platform()
+    if p == "windows" || os.env("OS") == "Windows_NT" || os.env("WINDIR") != "" { return "windows" }
+    if p == "macos" || p == "darwin" || file.exists("/System/Library/CoreServices/SystemVersion.plist") { return "macos" }
+    return "linux"
+}
+
+## Return normalized host CPU architecture (`x86_64` or `aarch64`).
+func nbHostArch() -> str {
+    hos = nbHostPlatform()
+    if hos == "windows" { return "x86_64" }
+    if hos == "macos" {
+        if file.exists("/opt/homebrew") || !file.exists("/usr/local/Homebrew") { return "aarch64" }
+        return "x86_64"
+    }
+    if file.exists("/lib64/ld-linux-x86-64.so.2") || file.exists("/lib/x86_64-linux-gnu/libc.so.6") || file.exists("/lib/ld-musl-x86_64.so.1") {
+        return "x86_64"
+    }
+    return "aarch64"
+}
+
+## Resolve `target` (or host default when empty) into `[arch, osName]` or empty if unsupported.
+func nbParseTargetPair(target: str) -> List<str> {
+    if target == "" {
+        return [nbHostArch(), nbHostPlatform()]
+    }
+    lo = target.toLower()
+    if lo.contains("wasm") || lo.contains("android") || lo.contains("ios") {
+        return List<str>()
+    }
+    arch = "x86_64"
+    if lo.contains("aarch64") || lo.contains("arm64") { arch = "aarch64" }
+    osn = "linux"
+    if lo.contains("windows") { osn = "windows" }
+    else if lo.contains("macos") || lo.contains("darwin") { osn = "macos" }
+    if osn == "windows" && arch != "x86_64" { return List<str>() }
+    if osn == "macos" && arch != "aarch64" { return List<str>() }
+    return [arch, osn]
+}
+
+## Compile and link AST `p` using the built-in zero-dependency -O0 native backend. Returns 0 on success, -2 when ineligible (caller should fall back to embedded LLVM), or 1 on error.
+func nbTryCompileAndLink(p: Parser, tc: TypeChecker, outPath: str, target: str, forceNative: bool) -> int {
+    pair = nbParseTargetPair(target)
+    if len(pair) < 2 {
+        if forceNative {
+            io.eprintln("up: built-in -O0 native backend does not support target '" + target + "'")
+            return 1
+        }
+        return -2
+    }
+    arch = pair[0]
+    osn = pair[1]
+
+    low = NbLowerer(p, tc)
+    prog = low.lowerProgram()
+    if !low.ok {
+        if forceNative {
+            io.eprintln("up: built-in -O0 native backend cannot compile input: " + low.reason)
+            return 1
+        }
+        return -2
+    }
+
+    obj = NbObject(arch, osn)
+    if arch == "aarch64" {
+        obj = nbEmitArm64Program(prog, osn)
+    } else {
+        obj = nbEmitX64Program(prog, osn)
+    }
+
+    raw = List<int>()
+    if outPath.endsWith(".o") {
+        raw = nbEmitElf64Obj(obj)
+    } else if osn == "windows" {
+        raw = nbLinkPe64Exe(obj)
+    } else if osn == "macos" {
+        raw = nbLinkMachO64Arm64Exe(obj)
+    } else {
+        raw = nbLinkElf64Exe(obj)
+    }
+    if len(raw) == 0 {
+        if forceNative {
+            io.eprintln("up: built-in -O0 native linker failed for target " + arch + "-" + osn)
+            return 1
+        }
+        return -2
+    }
+    b = nbBytesFromList(raw)
+    if file.writeBytes(outPath, b) < 0 {
+        io.eprintln("up: failed to write native output: " + outPath)
+        return 1
+    }
+    if nbHostPlatform() != "windows" && !outPath.endsWith(".o") {
+        _ = process.exec("chmod 755 '" + outPath.replace("'", "'\\''") + "'")
+    }
+    return 0
+}
+
+## Return a concise description of the built-in -O0 native backend and linker.
+func nbBackendSummary() -> str {
+    return "native-o0 (x86-64 + arm64 direct emitter & ELF/Mach-O/PE linker)"
+}
+

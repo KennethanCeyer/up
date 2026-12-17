@@ -15,6 +15,7 @@ import Diag, diagRender, diagDedup from diag
 import irFindRuntimeDir from ir_prune
 import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmLowerIr from wasm_lower
 import llvmHasEmbeddedCodegen, llvmCompileIrToObj, llvmLinkObjects from llvm_backend
+import nbTryCompileAndLink from native_link
 
 func compPrintDiags(diags: List<Diag>, fallbackErrs: List<str>, sources: Map<str, str>) -> nil {
     if len(diags) > 0 {
@@ -1122,6 +1123,46 @@ func compBuildShared(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     return compBuildMonolithicEx(entryPath, entrySrc, outPath, optLevel, target, "", 0, noCache, true)
 }
 
+func compTryNativeO0(p: Parser, tc: TypeChecker, outPath: str, optLevel: str, target: str, covFile: str, sharedLib: bool) -> int {
+    """Attempt fast zero-dependency -O0 native compilation & linking when eligible."""
+    if optLevel != "0" || covFile != "" || sharedLib {
+        return -2
+    }
+    if os.env("UP_EXTRA_OBJS") != "" || os.env("UP_EXTRA_IR") != "" {
+        return -2
+    }
+    be = os.env("UP_BACKEND").toLower()
+    forceNative = (be == "native" || be == "native-o0")
+    if !forceNative {
+        if be == "embedded" || be == "driver" || os.env("UP_LLVM_DRIVER") != "" {
+            return -2
+        }
+    }
+    return nbTryCompileAndLink(p, tc, outPath, target, forceNative)
+}
+
+func compBuildNativeFile(entryPath: str, entrySrc: str, outPath: str, target: str) -> int {
+    """Force-compile `entryPath` directly with the built-in zero-dependency -O0 native backend."""
+    p = loaderParseWithImports(entryPath, entrySrc)
+    if len(p.errs) > 0 || len(p.diags) > 0 {
+        compPrintDiags(p.diags, p.errs, p.sources)
+        return 1
+    }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.errs) > 0 || len(tc.diags) > 0 {
+        compPrintDiags(tc.diags, tc.errs, p.sources)
+        return 1
+    }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 || len(bc.diags) > 0 {
+        compPrintDiags(bc.diags, bc.errs, p.sources)
+        return 1
+    }
+    return nbTryCompileAndLink(p, tc, outPath, target, true)
+}
+
 func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool) -> int {
     if wasmIsTarget(target) {
         return compBuildWasm(entryPath, entrySrc, outPath, optLevel, target, noCache)
@@ -1137,6 +1178,24 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     if len(p.errs) > 0 || len(p.diags) > 0 {
         compPrintDiags(p.diags, p.errs, p.sources)
         return 1
+    }
+    if optLevel == "0" && covFile == "" {
+        tc0 = TypeChecker(p)
+        tc0.checkProgram()
+        if len(tc0.errs) > 0 || len(tc0.diags) > 0 {
+            compPrintDiags(tc0.diags, tc0.errs, p.sources)
+            return 1
+        }
+        bc0 = BorrowChecker(p, tc0)
+        bc0.checkProgram()
+        if len(bc0.errs) > 0 || len(bc0.diags) > 0 {
+            compPrintDiags(bc0.diags, bc0.errs, p.sources)
+            return 1
+        }
+        nrc = compTryNativeO0(p, tc0, outPath, optLevel, target, covFile, false)
+        if nrc >= 0 {
+            return nrc
+        }
     }
     if noCache && len(p.sources) <= 1 {
         return compBuildMonolithic(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache)

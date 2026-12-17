@@ -1042,7 +1042,7 @@ entry:
 ; =====================================================================
 ; 4. Map (fast FNV-1a open-addressed string->string hash table)
 ; =====================================================================
-define internal i64 @up_fnv1a(ptr %s) alwaysinline nounwind {
+define internal i64 @up_fnv1a(ptr %s) alwaysinline nounwind memory(read) {
 entry:
   br label %loop
 loop:

@@ -1,0 +1,180 @@
+# Built-in zero-dependency -O0 native backend (v0.3.0): Shared native object & relocation container.
+
+import NbProgram from native_ir
+
+## Enum `NbRelocKind` for the v0.3.0 native backend and self-hosted runtime.
+enum NbRelocKind {
+    X64Rel32 = 1
+    X64RodataAbs64
+    X64IatRip32
+    Arm64Call26
+    Arm64RodataAdrpAdd
+}
+
+## Class `NbReloc` for the v0.3.0 native backend and self-hosted runtime.
+class NbReloc {
+    kind: NbRelocKind
+    offset: int
+    sym: str
+    addend: int
+
+    ## Construct a relocation entry targeting `sym + addend` at code offset `offset`.
+    func init(kind: NbRelocKind, offset: int, sym: str, addend: int) {
+        this.kind = kind
+        this.offset = offset
+        this.sym = sym
+        this.addend = addend
+    }
+}
+
+## Class `NbObject` for the v0.3.0 native backend and self-hosted runtime.
+class NbObject {
+    arch: str
+    osName: str
+    code: List<int>
+    rodata: List<int>
+    syms: Map<str, int>
+    symOrder: List<str>
+    relocs: List<NbReloc>
+    strOffsets: List<int>
+    strLens: List<int>
+
+    ## Construct an empty in-memory native object container for `(arch, osName)`.
+    func init(arch: str, osName: str) {
+        this.arch = arch
+        this.osName = osName
+        this.code = List<int>()
+        this.rodata = List<int>()
+        this.syms = Map<str, int>()
+        this.symOrder = List<str>()
+        this.relocs = List<NbReloc>()
+        this.strOffsets = List<int>()
+        this.strLens = List<int>()
+    }
+
+    ## Record a defined code symbol at byte offset `offset` inside `.text`.
+    func defineSym(name: str, offset: int) -> nil {
+        if !this.syms.has(name) {
+            this.symOrder.push(name)
+        }
+        this.syms[name] = offset
+    }
+
+    ## Append a relocation entry to be resolved by the in-process native linker.
+    func addReloc(kind: NbRelocKind, offset: int, sym: str, addend: int) -> nil {
+        this.relocs.push(NbReloc(kind, offset, sym, addend))
+    }
+
+    ## Append one unsigned byte to `.text`.
+    func emit8(v: int) -> nil {
+        this.code.push(v & 255)
+    }
+
+    ## Append one little-endian 16-bit integer to `.text`.
+    func emit16(v: int) -> nil {
+        this.code.push(v & 255)
+        this.code.push((v >> 8) & 255)
+    }
+
+    ## Append one little-endian 32-bit integer to `.text`.
+    func emit32(v: int) -> nil {
+        this.code.push(v & 255)
+        this.code.push((v >> 8) & 255)
+        this.code.push((v >> 16) & 255)
+        this.code.push((v >> 24) & 255)
+    }
+
+    ## Append one little-endian 64-bit integer to `.text`.
+    func emit64(v: int) -> nil {
+        this.emit32(v)
+        this.emit32((v >> 32) & 4294967295)
+    }
+
+    ## Overwrite a little-endian 32-bit integer at `.text` byte offset `off`.
+    func patch32(off: int, v: int) -> nil {
+        this.code[off] = v & 255
+        this.code[off + 1] = (v >> 8) & 255
+        this.code[off + 2] = (v >> 16) & 255
+        this.code[off + 3] = (v >> 24) & 255
+    }
+
+    ## Overwrite a little-endian 64-bit integer at `.text` byte offset `off`.
+    func patch64(off: int, v: int) -> nil {
+        this.patch32(off, v)
+        this.patch32(off + 4, (v >> 32) & 4294967295)
+    }
+
+    ## Append NUL-terminated string `s` to `.rodata` and return its byte offset.
+    func addRodataStr(s: str) -> int {
+        off = len(this.rodata)
+        for i in range(len(s)) {
+            this.rodata.push(s.byteAt(i))
+        }
+        this.rodata.push(0)
+        return off
+    }
+}
+
+## Populate `.rodata` with all interned user string literals plus built-in formatting strings.
+func nbPopulateRodata(obj: NbObject, prog: NbProgram) -> nil {
+    for i in range(len(prog.strings)) {
+        s = prog.strings[i]
+        off = obj.addRodataStr(s)
+        obj.strOffsets.push(off)
+        obj.strLens.push(len(s))
+    }
+}
+
+## Append one unsigned byte to output byte vector `buf`.
+func nbBufPushU8(buf: List<int>, v: int) -> nil {
+    buf.push(v & 255)
+}
+
+## Append one little-endian 16-bit integer to output byte vector `buf`.
+func nbBufPushU16Le(buf: List<int>, v: int) -> nil {
+    buf.push(v & 255)
+    buf.push((v >> 8) & 255)
+}
+
+## Append one little-endian 32-bit integer to output byte vector `buf`.
+func nbBufPushU32Le(buf: List<int>, v: int) -> nil {
+    buf.push(v & 255)
+    buf.push((v >> 8) & 255)
+    buf.push((v >> 16) & 255)
+    buf.push((v >> 24) & 255)
+}
+
+## Append one big-endian 32-bit integer to output byte vector `buf`.
+func nbBufPushU32Be(buf: List<int>, v: int) -> nil {
+    buf.push((v >> 24) & 255)
+    buf.push((v >> 16) & 255)
+    buf.push((v >> 8) & 255)
+    buf.push(v & 255)
+}
+
+## Append one little-endian 64-bit integer to output byte vector `buf`.
+func nbBufPushU64Le(buf: List<int>, v: int) -> nil {
+    nbBufPushU32Le(buf, v)
+    nbBufPushU32Le(buf, (v >> 32) & 4294967295)
+}
+
+## Append raw ASCII/UTF-8 bytes of `s` to output byte vector `buf`.
+func nbBufPushStr(buf: List<int>, s: str) -> nil {
+    for i in range(len(s)) {
+        buf.push(s.byteAt(i))
+    }
+}
+
+## Zero-pad output byte vector `buf` up to `targetLen` bytes.
+func nbBufPadTo(buf: List<int>, targetLen: int) -> nil {
+    while len(buf) < targetLen {
+        buf.push(0)
+    }
+}
+
+## Round `v` up to the nearest multiple of power-of-two `align`.
+func nbAlignUp(v: int, align: int) -> int {
+    rem = v % align
+    if rem == 0 { return v }
+    return v + (align - rem)
+}

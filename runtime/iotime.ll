@@ -802,7 +802,7 @@ entry:
 @.rt_err_try_ovf = private unnamed_addr constant [39 x i8] c"try nesting depth exceeded limit (256)\00", align 1
 
 ; === Zero-leak structured exception stack (try / catch / finally / throw) ===
-define internal ptr @up_try_push() {
+define internal ptr @up_try_push() alwaysinline {
 entry:
   %d = load i32, ptr @up_g_try_depth
   %ovf = icmp uge i32 %d, 256
@@ -825,7 +825,7 @@ ok:
   ret ptr %jb
 }
 
-define internal void @up_try_pop() nounwind {
+define internal void @up_try_pop() alwaysinline nounwind {
 entry:
   %d = load i32, ptr @up_g_try_depth
   %gt0 = icmp ugt i32 %d, 0

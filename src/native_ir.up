@@ -1,0 +1,937 @@
+# Built-in zero-dependency -O0 native backend (v0.3.0): Native IR lowering & eligibility analyzer.
+# Lowers eligible `up` AST programs directly into stack-and-slot Native IR for x86-64 and ARM64 emitters.
+
+import c
+import NodeKind, Node from ast
+import TokKind from token
+import Parser from parser
+import TypeChecker, upCanonBuiltin from types
+
+## Enum `NbOp` for the v0.3.0 native backend and self-hosted runtime.
+enum NbOp {
+    Nop = 1
+    Label
+    ImmInt
+    ImmStr
+    LoadLocal
+    StoreLocal
+    LoadStrLocal
+    StoreStrLocal
+    Push
+    Pop
+    PushStr
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    Neg
+    Not
+    CmpEq
+    CmpNe
+    CmpLt
+    CmpLe
+    CmpGt
+    CmpGe
+    FAdd
+    FSub
+    FMul
+    FDiv
+    FNeg
+    FSqrt
+    FAbs
+    FCmpEq
+    FCmpNe
+    FCmpLt
+    FCmpLe
+    FCmpGt
+    FCmpGe
+    ItoF
+    FtoI
+    StrEq
+    StrNe
+    StrLen
+    StrByteAt
+    Jmp
+    Jz
+    Jnz
+    Call
+    Ret
+    RetVoid
+    PrintInt
+    PrintFloat
+    PrintBool
+    PrintStr
+    PrintSpace
+    PrintNl
+    AssertTrue
+    Exit
+}
+
+## Class `NbInst` for the v0.3.0 native backend and self-hosted runtime.
+class NbInst {
+    op: NbOp
+    a: int
+    b: int
+    s: str
+
+    ## Construct a Native IR instruction with integer operands `a`, `b` and optional symbol `s`.
+    func init(op: NbOp, a: int, b: int, s: str) {
+        this.op = op
+        this.a = a
+        this.b = b
+        this.s = s
+    }
+}
+
+## Class `NbFunc` for the v0.3.0 native backend and self-hosted runtime.
+class NbFunc {
+    name: str
+    paramCount: int
+    paramIsStr: List<int>
+    retType: str
+    slotCount: int
+    labelCount: int
+    insts: List<NbInst>
+
+    ## Construct an empty Native IR function record.
+    func init(name: str, retType: str) {
+        this.name = name
+        this.paramCount = 0
+        this.paramIsStr = List<int>()
+        this.retType = retType
+        this.slotCount = 0
+        this.labelCount = 0
+        this.insts = List<NbInst>()
+    }
+}
+
+## Class `NbProgram` for the v0.3.0 native backend and self-hosted runtime.
+class NbProgram {
+    funcs: List<NbFunc>
+    strings: List<str>
+    strIndex: Map<str, int>
+    entryFunc: str
+    isTestSuite: bool
+
+    ## Construct an empty Native IR program container.
+    func init() {
+        this.funcs = List<NbFunc>()
+        this.strings = List<str>()
+        this.strIndex = Map<str, int>()
+        this.entryFunc = "main"
+        this.isTestSuite = false
+    }
+
+    ## Intern string literal `s` into the program rodata table and return its stable index.
+    func internStr(s: str) -> int {
+        if this.strIndex.has(s) {
+            return this.strIndex[s]
+        }
+        idx = len(this.strings)
+        this.strings.push(s)
+        this.strIndex[s] = idx
+        return idx
+    }
+}
+
+## Reinterpret IEEE 754 double `x` as a 64-bit integer bit pattern.
+func nbFloatToBits(x: float) -> int {
+    buf = c.alloc(8)
+    buf.ptr().writeF64(0, x)
+    return buf.ptr().readI64(0)
+}
+
+## Parse decimal, hexadecimal (`0x`), binary (`0b`), or octal (`0o`) integer literal into 64-bit int.
+func nbParseIntLit(raw: str) -> int {
+    s = raw.replace("_", "")
+    if s.startsWith("0x") || s.startsWith("0X") {
+        acc = 0
+        for i in range(2, len(s)) {
+            b = s.byteAt(i)
+            d = 0
+            if b >= 48 && b <= 57 { d = b - 48 }
+            else if b >= 65 && b <= 70 { d = b - 55 }
+            else if b >= 97 && b <= 102 { d = b - 87 }
+            acc = (acc << 4) | d
+        }
+        return acc
+    }
+    if s.startsWith("0b") || s.startsWith("0B") {
+        acc = 0
+        for i in range(2, len(s)) {
+            acc = (acc << 1) | (s.byteAt(i) - 48)
+        }
+        return acc
+    }
+    if s.startsWith("0o") || s.startsWith("0O") {
+        acc = 0
+        for i in range(2, len(s)) {
+            acc = (acc << 3) | (s.byteAt(i) - 48)
+        }
+        return acc
+    }
+    return s.toInt()
+}
+
+## Return true when `t` is directly supported by the built-in -O0 native backend.
+func nbIsSimpleType(t: str) -> bool {
+    return t == "int" || t == "float" || t == "bool" || t == "str" || t == "nil" || t == ""
+}
+
+## Class `NbLowerer` for the v0.3.0 native backend and self-hosted runtime.
+class NbLowerer {
+    p: Parser
+    tc: TypeChecker
+    prog: NbProgram
+    curFn: NbFunc
+    varSlot: Map<str, int>
+    varType: Map<str, str>
+    fnTypes: Map<str, str>
+    fnParams: Map<str, List<str>>
+    brkStack: List<int>
+    contStack: List<int>
+    lastType: str
+    ok: bool
+    reason: str
+
+    ## Initialize a Native IR lowerer for parsed and type-checked AST `p`.
+    func init(p: Parser, tc: TypeChecker) {
+        this.p = p
+        this.tc = tc
+        this.prog = NbProgram()
+        this.curFn = NbFunc("", "nil")
+        this.varSlot = Map<str, int>()
+        this.varType = Map<str, str>()
+        this.fnTypes = Map<str, str>()
+        this.fnParams = Map<str, List<str>>()
+        this.brkStack = List<int>()
+        this.contStack = List<int>()
+        this.lastType = "int"
+        this.ok = true
+        this.reason = ""
+    }
+
+    ## Mark the program ineligible for the fast -O0 native backend with a diagnostic reason.
+    func fail(msg: str) -> nil {
+        if this.ok {
+            this.ok = false
+            this.reason = msg
+        }
+    }
+
+    ## Append one Native IR instruction to the active function.
+    func emit(op: NbOp, a: int, b: int, s: str) -> nil {
+        this.curFn.insts.push(NbInst(op, a, b, s))
+    }
+
+    ## Allocate a fresh local basic-block label ID within the active function.
+    func newLabel() -> int {
+        id = this.curFn.labelCount
+        this.curFn.labelCount += 1
+        return id
+    }
+
+    ## Allocate one (scalar) or two (string ptr+len) 64-bit stack slots for local `name`.
+    func allocSlot(name: str, ty: str) -> int {
+        slot = this.curFn.slotCount
+        if ty == "str" {
+            this.curFn.slotCount += 2
+        } else {
+            this.curFn.slotCount += 1
+        }
+        this.varSlot[name] = slot
+        this.varType[name] = ty
+        return slot
+    }
+
+    ## Verify statically whether `p` falls cleanly within the -O0 native backend subset.
+    func checkProgramEligible() -> bool {
+        if len(this.p.classes) > 0 || len(this.p.enums) > 0 || len(this.p.annotations) > 0 {
+            this.fail("classes, enums, or annotations require the embedded LLVM backend")
+            return false
+        }
+        for i in range(len(this.p.imports)) {
+            imp = this.p.nodes[this.p.imports[i]]
+            if imp.s1 != "os" && imp.s1 != "math" {
+                this.fail("import '" + imp.s1 + "' requires the embedded LLVM backend")
+                return false
+            }
+        }
+        if len(this.p.funcs) == 0 && len(this.p.tests) == 0 {
+            this.fail("no functions or tests to compile")
+            return false
+        }
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            if fn.i1 == 2 {
+                this.fail("side coroutines require the embedded LLVM backend")
+                return false
+            }
+            if len(fn.slist) > 6 {
+                this.fail("functions with more than 6 parameters require the embedded LLVM backend")
+                return false
+            }
+            if !nbIsSimpleType(fn.s2) {
+                this.fail("return type '" + fn.s2 + "' requires the embedded LLVM backend")
+                return false
+            }
+            for pi in range(len(fn.tlist)) {
+                if !nbIsSimpleType(fn.tlist[pi]) {
+                    this.fail("parameter type '" + fn.tlist[pi] + "' requires the embedded LLVM backend")
+                    return false
+                }
+            }
+            this.fnTypes[fn.s1] = fn.s2
+            this.fnParams[fn.s1] = fn.tlist
+        }
+        for i in range(len(this.p.tests)) {
+            tn = this.p.nodes[this.p.tests[i]]
+            this.fnTypes[tn.s1] = "nil"
+            this.fnParams[tn.s1] = List<str>()
+        }
+        return true
+    }
+
+    ## Lower AST expression `id` into Native IR instructions leaving value in accumulator.
+    func lowerExpr(id: int) -> str {
+        if !this.ok || id < 0 {
+            this.lastType = "int"
+            return "int"
+        }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.IntLit {
+            this.emit(NbOp.ImmInt, nbParseIntLit(n.s1), 0, "")
+            this.lastType = "int"
+            return "int"
+        }
+        if n.kind == NodeKind.FloatLit {
+            bits = nbFloatToBits(n.s1.toFloat())
+            this.emit(NbOp.ImmInt, bits, 0, "")
+            this.lastType = "float"
+            return "float"
+        }
+        if n.kind == NodeKind.BoolLit {
+            v = 0
+            if n.i1 != 0 { v = 1 }
+            this.emit(NbOp.ImmInt, v, 0, "")
+            this.lastType = "bool"
+            return "bool"
+        }
+        if n.kind == NodeKind.StrLit {
+            sid = this.prog.internStr(n.s1)
+            this.emit(NbOp.ImmStr, sid, len(n.s1), "")
+            this.lastType = "str"
+            return "str"
+        }
+        if n.kind == NodeKind.Ident {
+            if !this.varSlot.has(n.s1) {
+                this.fail("identifier '" + n.s1 + "' not in local scope")
+                return "int"
+            }
+            sl = this.varSlot[n.s1]
+            ty = this.varType[n.s1]
+            if ty == "str" {
+                this.emit(NbOp.LoadStrLocal, sl, 0, "")
+            } else {
+                this.emit(NbOp.LoadLocal, sl, 0, "")
+            }
+            this.lastType = ty
+            return ty
+        }
+        if n.kind == NodeKind.Unary {
+            st = this.lowerExpr(n.a)
+            if !this.ok { return "int" }
+            if n.i1 == TokKind.Minus {
+                if st == "float" {
+                    this.emit(NbOp.FNeg, 0, 0, "")
+                    this.lastType = "float"
+                    return "float"
+                }
+                this.emit(NbOp.Neg, 0, 0, "")
+                this.lastType = "int"
+                return "int"
+            }
+            if n.i1 == TokKind.Bang {
+                this.emit(NbOp.Not, 0, 0, "")
+                this.lastType = "bool"
+                return "bool"
+            }
+            if n.i1 == TokKind.Tilde {
+                this.emit(NbOp.Push, 0, 0, "")
+                this.emit(NbOp.ImmInt, -1, 0, "")
+                this.emit(NbOp.Xor, 0, 0, "")
+                this.lastType = "int"
+                return "int"
+            }
+            this.fail("unsupported unary operator")
+            return "int"
+        }
+        if n.kind == NodeKind.Binary {
+            # Short-circuit logical && and ||
+            if n.i1 == TokKind.And {
+                lFalse = this.newLabel()
+                lEnd = this.newLabel()
+                _ = this.lowerExpr(n.a)
+                this.emit(NbOp.Jz, lFalse, 0, "")
+                _ = this.lowerExpr(n.b)
+                this.emit(NbOp.Jz, lFalse, 0, "")
+                this.emit(NbOp.ImmInt, 1, 0, "")
+                this.emit(NbOp.Jmp, lEnd, 0, "")
+                this.emit(NbOp.Label, lFalse, 0, "")
+                this.emit(NbOp.ImmInt, 0, 0, "")
+                this.emit(NbOp.Label, lEnd, 0, "")
+                this.lastType = "bool"
+                return "bool"
+            }
+            if n.i1 == TokKind.Or {
+                lTrue = this.newLabel()
+                lEnd = this.newLabel()
+                _ = this.lowerExpr(n.a)
+                this.emit(NbOp.Jnz, lTrue, 0, "")
+                _ = this.lowerExpr(n.b)
+                this.emit(NbOp.Jnz, lTrue, 0, "")
+                this.emit(NbOp.ImmInt, 0, 0, "")
+                this.emit(NbOp.Jmp, lEnd, 0, "")
+                this.emit(NbOp.Label, lTrue, 0, "")
+                this.emit(NbOp.ImmInt, 1, 0, "")
+                this.emit(NbOp.Label, lEnd, 0, "")
+                this.lastType = "bool"
+                return "bool"
+            }
+            lt = this.lowerExpr(n.a)
+            if !this.ok { return "int" }
+            if lt == "str" {
+                if n.i1 != TokKind.Eq && n.i1 != TokKind.Ne {
+                    this.fail("dynamic string operations require the embedded LLVM backend")
+                    return "str"
+                }
+                this.emit(NbOp.PushStr, 0, 0, "")
+                rt = this.lowerExpr(n.b)
+                if !this.ok || rt != "str" {
+                    this.fail("non-string comparison with string")
+                    return "bool"
+                }
+                if n.i1 == TokKind.Eq { this.emit(NbOp.StrEq, 0, 0, "") }
+                else { this.emit(NbOp.StrNe, 0, 0, "") }
+                this.lastType = "bool"
+                return "bool"
+            }
+            this.emit(NbOp.Push, 0, 0, "")
+            rt = this.lowerExpr(n.b)
+            if !this.ok { return "int" }
+            if rt == "str" {
+                this.fail("mixed string binary operation")
+                return "int"
+            }
+            if lt == "float" || rt == "float" {
+                if lt == "int" {
+                    this.fail("implicit mixed int/float binary op in native-o0")
+                    return "float"
+                }
+                if rt == "int" {
+                    this.emit(NbOp.ItoF, 0, 0, "")
+                }
+                if n.i1 == TokKind.Plus { this.emit(NbOp.FAdd, 0, 0, ""); this.lastType = "float"; return "float" }
+                if n.i1 == TokKind.Minus { this.emit(NbOp.FSub, 0, 0, ""); this.lastType = "float"; return "float" }
+                if n.i1 == TokKind.Star { this.emit(NbOp.FMul, 0, 0, ""); this.lastType = "float"; return "float" }
+                if n.i1 == TokKind.Slash { this.emit(NbOp.FDiv, 0, 0, ""); this.lastType = "float"; return "float" }
+                if n.i1 == TokKind.Eq { this.emit(NbOp.FCmpEq, 0, 0, ""); this.lastType = "bool"; return "bool" }
+                if n.i1 == TokKind.Ne { this.emit(NbOp.FCmpNe, 0, 0, ""); this.lastType = "bool"; return "bool" }
+                if n.i1 == TokKind.Lt { this.emit(NbOp.FCmpLt, 0, 0, ""); this.lastType = "bool"; return "bool" }
+                if n.i1 == TokKind.Le { this.emit(NbOp.FCmpLe, 0, 0, ""); this.lastType = "bool"; return "bool" }
+                if n.i1 == TokKind.Gt { this.emit(NbOp.FCmpGt, 0, 0, ""); this.lastType = "bool"; return "bool" }
+                if n.i1 == TokKind.Ge { this.emit(NbOp.FCmpGe, 0, 0, ""); this.lastType = "bool"; return "bool" }
+                this.fail("unsupported float binary operator")
+                return "float"
+            }
+            if n.i1 == TokKind.Plus { this.emit(NbOp.Add, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Minus { this.emit(NbOp.Sub, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Star { this.emit(NbOp.Mul, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Slash { this.emit(NbOp.Div, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Percent { this.emit(NbOp.Mod, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Amp { this.emit(NbOp.And, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Pipe { this.emit(NbOp.Or, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Caret { this.emit(NbOp.Xor, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Shl { this.emit(NbOp.Shl, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Shr { this.emit(NbOp.Shr, 0, 0, ""); this.lastType = "int"; return "int" }
+            if n.i1 == TokKind.Eq { this.emit(NbOp.CmpEq, 0, 0, ""); this.lastType = "bool"; return "bool" }
+            if n.i1 == TokKind.Ne { this.emit(NbOp.CmpNe, 0, 0, ""); this.lastType = "bool"; return "bool" }
+            if n.i1 == TokKind.Lt { this.emit(NbOp.CmpLt, 0, 0, ""); this.lastType = "bool"; return "bool" }
+            if n.i1 == TokKind.Le { this.emit(NbOp.CmpLe, 0, 0, ""); this.lastType = "bool"; return "bool" }
+            if n.i1 == TokKind.Gt { this.emit(NbOp.CmpGt, 0, 0, ""); this.lastType = "bool"; return "bool" }
+            if n.i1 == TokKind.Ge { this.emit(NbOp.CmpGe, 0, 0, ""); this.lastType = "bool"; return "bool" }
+            this.fail("unsupported binary operator")
+            return "int"
+        }
+        if n.kind == NodeKind.Ternary {
+            lElse = this.newLabel()
+            lEnd = this.newLabel()
+            _ = this.lowerExpr(n.a)
+            this.emit(NbOp.Jz, lElse, 0, "")
+            tt = this.lowerExpr(n.b)
+            this.emit(NbOp.Jmp, lEnd, 0, "")
+            this.emit(NbOp.Label, lElse, 0, "")
+            et = this.lowerExpr(n.c)
+            this.emit(NbOp.Label, lEnd, 0, "")
+            if tt != et {
+                this.fail("mismatched ternary branch types")
+            }
+            this.lastType = tt
+            return tt
+        }
+        if n.kind == NodeKind.MethodCall {
+            an = this.p.nodes[n.a]
+            if an.kind == NodeKind.Ident && an.s1 == "os" && n.s1 == "exit" && len(n.kids) == 1 {
+                _ = this.lowerExpr(n.kids[0])
+                this.emit(NbOp.Exit, 0, 0, "")
+                this.lastType = "nil"
+                return "nil"
+            }
+            if an.kind == NodeKind.Ident && an.s1 == "math" && n.s1 == "sqrt" && len(n.kids) == 1 {
+                at = this.lowerExpr(n.kids[0])
+                if at == "int" { this.emit(NbOp.ItoF, 0, 0, "") }
+                this.emit(NbOp.FSqrt, 0, 0, "")
+                this.lastType = "float"
+                return "float"
+            }
+            if (n.s1 == "byteAt" || n.s1 == "byte_at") && len(n.kids) == 1 {
+                rt = this.lowerExpr(n.a)
+                if rt == "str" {
+                    this.emit(NbOp.PushStr, 0, 0, "")
+                    _ = this.lowerExpr(n.kids[0])
+                    this.emit(NbOp.StrByteAt, 0, 0, "")
+                    this.lastType = "int"
+                    return "int"
+                }
+            }
+            this.fail("method call '" + n.s1 + "' requires the embedded LLVM backend")
+            return "int"
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn == "print" {
+                for i in range(len(n.kids)) {
+                    if i > 0 { this.emit(NbOp.PrintSpace, 0, 0, "") }
+                    at = this.lowerExpr(n.kids[i])
+                    if !this.ok { return "nil" }
+                    if at == "str" { this.emit(NbOp.PrintStr, 0, 0, "") }
+                    else if at == "bool" { this.emit(NbOp.PrintBool, 0, 0, "") }
+                    else if at == "float" { this.emit(NbOp.PrintFloat, 0, 0, "") }
+                    else { this.emit(NbOp.PrintInt, 0, 0, "") }
+                }
+                this.emit(NbOp.PrintNl, 0, 0, "")
+                this.lastType = "nil"
+                return "nil"
+            }
+            if cn == "len" && len(n.kids) == 1 {
+                at = this.lowerExpr(n.kids[0])
+                if at == "str" {
+                    this.emit(NbOp.StrLen, 0, 0, "")
+                    this.lastType = "int"
+                    return "int"
+                }
+                this.fail("len() on non-str requires the embedded LLVM backend")
+                return "int"
+            }
+            if cn == "sqrt" && len(n.kids) == 1 {
+                at = this.lowerExpr(n.kids[0])
+                if at == "int" { this.emit(NbOp.ItoF, 0, 0, "") }
+                this.emit(NbOp.FSqrt, 0, 0, "")
+                this.lastType = "float"
+                return "float"
+            }
+            if cn == "abs" && len(n.kids) == 1 {
+                at = this.lowerExpr(n.kids[0])
+                if at == "float" {
+                    this.emit(NbOp.FAbs, 0, 0, "")
+                    this.lastType = "float"
+                    return "float"
+                }
+                lPos = this.newLabel()
+                tmpSlot = this.curFn.slotCount
+                this.curFn.slotCount += 1
+                this.emit(NbOp.StoreLocal, tmpSlot, 0, "")
+                this.emit(NbOp.LoadLocal, tmpSlot, 0, "")
+                this.emit(NbOp.Push, 0, 0, "")
+                this.emit(NbOp.ImmInt, 0, 0, "")
+                this.emit(NbOp.CmpGe, 0, 0, "")
+                this.emit(NbOp.Jnz, lPos, 0, "")
+                this.emit(NbOp.LoadLocal, tmpSlot, 0, "")
+                this.emit(NbOp.Neg, 0, 0, "")
+                this.emit(NbOp.StoreLocal, tmpSlot, 0, "")
+                this.emit(NbOp.Label, lPos, 0, "")
+                this.emit(NbOp.LoadLocal, tmpSlot, 0, "")
+                this.lastType = "int"
+                return "int"
+            }
+            if (cn == "min" || cn == "max") && len(n.kids) == 2 {
+                at = this.lowerExpr(n.kids[0])
+                if at != "int" {
+                    this.fail("float/str min/max requires the embedded LLVM backend")
+                    return at
+                }
+                sA = this.curFn.slotCount
+                sB = sA + 1
+                this.curFn.slotCount += 2
+                this.emit(NbOp.StoreLocal, sA, 0, "")
+                bt = this.lowerExpr(n.kids[1])
+                if bt != "int" {
+                    this.fail("mixed min/max requires the embedded LLVM backend")
+                    return at
+                }
+                this.emit(NbOp.StoreLocal, sB, 0, "")
+                lKeepA = this.newLabel()
+                lDone = this.newLabel()
+                this.emit(NbOp.LoadLocal, sA, 0, "")
+                this.emit(NbOp.Push, 0, 0, "")
+                this.emit(NbOp.LoadLocal, sB, 0, "")
+                if cn == "min" { this.emit(NbOp.CmpLe, 0, 0, "") }
+                else { this.emit(NbOp.CmpGe, 0, 0, "") }
+                this.emit(NbOp.Jnz, lKeepA, 0, "")
+                this.emit(NbOp.LoadLocal, sB, 0, "")
+                this.emit(NbOp.Jmp, lDone, 0, "")
+                this.emit(NbOp.Label, lKeepA, 0, "")
+                this.emit(NbOp.LoadLocal, sA, 0, "")
+                this.emit(NbOp.Label, lDone, 0, "")
+                this.lastType = "int"
+                return "int"
+            }
+            if cn == "float" && len(n.kids) == 1 {
+                at = this.lowerExpr(n.kids[0])
+                if at == "int" { this.emit(NbOp.ItoF, 0, 0, "") }
+                else if at != "float" { this.fail("float() on " + at + " requires LLVM") }
+                this.lastType = "float"
+                return "float"
+            }
+            if cn == "int" && len(n.kids) == 1 {
+                at = this.lowerExpr(n.kids[0])
+                if at == "float" { this.emit(NbOp.FtoI, 0, 0, "") }
+                else if at != "int" && at != "bool" { this.fail("int() on " + at + " requires LLVM") }
+                this.lastType = "int"
+                return "int"
+            }
+            if this.fnTypes.has(n.s1) {
+                pts = this.fnParams[n.s1]
+                if len(n.kids) != len(pts) {
+                    this.fail("default/variadic args require the embedded LLVM backend")
+                    return "int"
+                }
+                # Check none of the parameters or return value is str for direct register ABI simplicity
+                retT = this.fnTypes[n.s1]
+                if retT == "str" {
+                    this.fail("string-returning user functions require the embedded LLVM backend")
+                    return "str"
+                }
+                for ai in range(len(n.kids)) {
+                    if pts[ai] == "str" {
+                        this.fail("string-parameter user functions require the embedded LLVM backend")
+                        return "int"
+                    }
+                    at = this.lowerExpr(n.kids[ai])
+                    if pts[ai] == "float" && at == "int" {
+                        this.emit(NbOp.ItoF, 0, 0, "")
+                    }
+                    this.emit(NbOp.Push, 0, 0, "")
+                }
+                this.emit(NbOp.Call, len(n.kids), 0, n.s1)
+                this.lastType = retT
+                return retT
+            }
+            this.fail("call '" + n.s1 + "' requires the embedded LLVM backend")
+            return "int"
+        }
+        this.fail("expression kind requires the embedded LLVM backend")
+        return "int"
+    }
+
+    ## Lower AST statement `id` into Native IR instructions.
+    func lowerStmt(id: int) -> nil {
+        if !this.ok || id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.PassStmt || n.kind == NodeKind.NoErrStmt {
+            return
+        }
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                this.lowerStmt(n.kids[i])
+                if !this.ok { return }
+            }
+            return
+        }
+        if n.kind == NodeKind.ExprStmt {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.StrLit {
+                return
+            }
+            _ = this.lowerExpr(n.a)
+            return
+        }
+        if n.kind == NodeKind.AssertStmt {
+            _ = this.lowerExpr(n.a)
+            msg = "runtime error at line " + str(n.line) + ":" + str(n.col) + ": assertion failed\n"
+            if n.b >= 0 {
+                bn = this.p.nodes[n.b]
+                if bn.kind == NodeKind.StrLit {
+                    msg = "runtime error at line " + str(n.line) + ":" + str(n.col) + ": " + bn.s1 + "\n"
+                } else {
+                    this.fail("dynamic assert message requires the embedded LLVM backend")
+                    return
+                }
+            }
+            sid = this.prog.internStr(msg)
+            this.emit(NbOp.AssertTrue, sid, len(msg), "")
+            return
+        }
+        if n.kind == NodeKind.VarAssign {
+            if n.s1 == "_" {
+                _ = this.lowerExpr(n.a)
+                return
+            }
+            if n.i1 == TokKind.Assign {
+                rt = this.lowerExpr(n.a)
+                if !this.ok { return }
+                vt = rt
+                if n.s2 != "" { vt = n.s2 }
+                if !nbIsSimpleType(vt) {
+                    this.fail("variable type '" + vt + "' requires the embedded LLVM backend")
+                    return
+                }
+                if vt == "float" && rt == "int" {
+                    this.emit(NbOp.ItoF, 0, 0, "")
+                }
+                sl = 0
+                if this.varSlot.has(n.s1) {
+                    sl = this.varSlot[n.s1]
+                } else {
+                    sl = this.allocSlot(n.s1, vt)
+                }
+                if vt == "str" {
+                    this.emit(NbOp.StoreStrLocal, sl, 0, "")
+                } else {
+                    this.emit(NbOp.StoreLocal, sl, 0, "")
+                }
+                return
+            }
+            # Compound assignment: +=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=
+            if !this.varSlot.has(n.s1) {
+                this.fail("compound assign on unknown local '" + n.s1 + "'")
+                return
+            }
+            sl = this.varSlot[n.s1]
+            vt = this.varType[n.s1]
+            if vt == "str" {
+                this.fail("string compound assign requires the embedded LLVM backend")
+                return
+            }
+            this.emit(NbOp.LoadLocal, sl, 0, "")
+            this.emit(NbOp.Push, 0, 0, "")
+            rt = this.lowerExpr(n.a)
+            if !this.ok { return }
+            if vt == "float" {
+                if rt == "int" { this.emit(NbOp.ItoF, 0, 0, "") }
+                if n.i1 == TokKind.AddAssign { this.emit(NbOp.FAdd, 0, 0, "") }
+                else if n.i1 == TokKind.SubAssign { this.emit(NbOp.FSub, 0, 0, "") }
+                else if n.i1 == TokKind.MulAssign { this.emit(NbOp.FMul, 0, 0, "") }
+                else if n.i1 == TokKind.DivAssign { this.emit(NbOp.FDiv, 0, 0, "") }
+                else { this.fail("unsupported float compound assign"); return }
+            } else {
+                if n.i1 == TokKind.AddAssign { this.emit(NbOp.Add, 0, 0, "") }
+                else if n.i1 == TokKind.SubAssign { this.emit(NbOp.Sub, 0, 0, "") }
+                else if n.i1 == TokKind.MulAssign { this.emit(NbOp.Mul, 0, 0, "") }
+                else if n.i1 == TokKind.DivAssign { this.emit(NbOp.Div, 0, 0, "") }
+                else if n.i1 == TokKind.ModAssign { this.emit(NbOp.Mod, 0, 0, "") }
+                else if n.i1 == TokKind.AndAssign { this.emit(NbOp.And, 0, 0, "") }
+                else if n.i1 == TokKind.OrAssign { this.emit(NbOp.Or, 0, 0, "") }
+                else if n.i1 == TokKind.XorAssign { this.emit(NbOp.Xor, 0, 0, "") }
+                else if n.i1 == TokKind.ShlAssign { this.emit(NbOp.Shl, 0, 0, "") }
+                else if n.i1 == TokKind.ShrAssign { this.emit(NbOp.Shr, 0, 0, "") }
+                else { this.fail("unsupported int compound assign"); return }
+            }
+            this.emit(NbOp.StoreLocal, sl, 0, "")
+            return
+        }
+        if n.kind == NodeKind.IfStmt {
+            lElse = this.newLabel()
+            lEnd = this.newLabel()
+            _ = this.lowerExpr(n.a)
+            if !this.ok { return }
+            if n.c >= 0 {
+                this.emit(NbOp.Jz, lElse, 0, "")
+            } else {
+                this.emit(NbOp.Jz, lEnd, 0, "")
+            }
+            this.lowerStmt(n.b)
+            if n.c >= 0 {
+                this.emit(NbOp.Jmp, lEnd, 0, "")
+                this.emit(NbOp.Label, lElse, 0, "")
+                this.lowerStmt(n.c)
+            }
+            this.emit(NbOp.Label, lEnd, 0, "")
+            return
+        }
+        if n.kind == NodeKind.WhileStmt {
+            lCond = this.newLabel()
+            lEnd = this.newLabel()
+            this.brkStack.push(lEnd)
+            this.contStack.push(lCond)
+            this.emit(NbOp.Label, lCond, 0, "")
+            _ = this.lowerExpr(n.a)
+            if !this.ok { return }
+            this.emit(NbOp.Jz, lEnd, 0, "")
+            this.lowerStmt(n.b)
+            this.emit(NbOp.Jmp, lCond, 0, "")
+            this.emit(NbOp.Label, lEnd, 0, "")
+            _ = this.brkStack.pop()
+            _ = this.contStack.pop()
+            return
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.i1 != 0 {
+                this.fail("collection for-in loop requires the embedded LLVM backend")
+                return
+            }
+            ivSlot = 0
+            if this.varSlot.has(n.s1) {
+                ivSlot = this.varSlot[n.s1]
+            } else {
+                ivSlot = this.allocSlot(n.s1, "int")
+            }
+            endSlot = this.curFn.slotCount
+            this.curFn.slotCount += 1
+            if n.a >= 0 {
+                _ = this.lowerExpr(n.a)
+            } else {
+                this.emit(NbOp.ImmInt, 0, 0, "")
+            }
+            this.emit(NbOp.StoreLocal, ivSlot, 0, "")
+            _ = this.lowerExpr(n.b)
+            this.emit(NbOp.StoreLocal, endSlot, 0, "")
+            lCond = this.newLabel()
+            lStep = this.newLabel()
+            lEnd = this.newLabel()
+            this.brkStack.push(lEnd)
+            this.contStack.push(lStep)
+            this.emit(NbOp.Label, lCond, 0, "")
+            this.emit(NbOp.LoadLocal, ivSlot, 0, "")
+            this.emit(NbOp.Push, 0, 0, "")
+            this.emit(NbOp.LoadLocal, endSlot, 0, "")
+            this.emit(NbOp.CmpLt, 0, 0, "")
+            this.emit(NbOp.Jz, lEnd, 0, "")
+            this.lowerStmt(n.c)
+            this.emit(NbOp.Label, lStep, 0, "")
+            this.emit(NbOp.LoadLocal, ivSlot, 0, "")
+            this.emit(NbOp.Push, 0, 0, "")
+            this.emit(NbOp.ImmInt, 1, 0, "")
+            this.emit(NbOp.Add, 0, 0, "")
+            this.emit(NbOp.StoreLocal, ivSlot, 0, "")
+            this.emit(NbOp.Jmp, lCond, 0, "")
+            this.emit(NbOp.Label, lEnd, 0, "")
+            _ = this.brkStack.pop()
+            _ = this.contStack.pop()
+            return
+        }
+        if n.kind == NodeKind.BreakStmt {
+            if len(this.brkStack) == 0 {
+                this.fail("break outside loop")
+                return
+            }
+            this.emit(NbOp.Jmp, this.brkStack[len(this.brkStack) - 1], 0, "")
+            return
+        }
+        if n.kind == NodeKind.ContinueStmt {
+            if len(this.contStack) == 0 {
+                this.fail("continue outside loop")
+                return
+            }
+            this.emit(NbOp.Jmp, this.contStack[len(this.contStack) - 1], 0, "")
+            return
+        }
+        if n.kind == NodeKind.ReturnStmt {
+            if n.a < 0 || this.curFn.retType == "nil" || this.curFn.retType == "" {
+                this.emit(NbOp.RetVoid, 0, 0, "")
+                return
+            }
+            rt = this.lowerExpr(n.a)
+            if this.curFn.retType == "float" && rt == "int" {
+                this.emit(NbOp.ItoF, 0, 0, "")
+            }
+            this.emit(NbOp.Ret, 0, 0, "")
+            return
+        }
+        this.fail("statement kind requires the embedded LLVM backend")
+    }
+
+    ## Lower a single `FuncDecl` or test block node `fid` into an `NbFunc`.
+    func lowerFuncNode(fid: int) -> nil {
+        fn = this.p.nodes[fid]
+        nf = NbFunc(fn.s1, fn.s2)
+        this.curFn = nf
+        this.varSlot = Map<str, int>()
+        this.varType = Map<str, str>()
+        this.brkStack = List<int>()
+        this.contStack = List<int>()
+
+        nf.paramCount = len(fn.slist)
+        for i in range(len(fn.slist)) {
+            pt = "int"
+            if i < len(fn.tlist) { pt = fn.tlist[i] }
+            if pt == "str" {
+                this.fail("string function parameter requires the embedded LLVM backend")
+                return
+            }
+            nf.paramIsStr.push(0)
+            _ = this.allocSlot(fn.slist[i], pt)
+        }
+        if fn.a >= 0 {
+            this.lowerStmt(fn.a)
+        }
+        if fn.s2 == "nil" || fn.s2 == "" {
+            this.emit(NbOp.RetVoid, 0, 0, "")
+        } else {
+            this.emit(NbOp.ImmInt, 0, 0, "")
+            this.emit(NbOp.Ret, 0, 0, "")
+        }
+        this.prog.funcs.push(nf)
+    }
+
+    ## Lower the entire AST program (functions and optional `test` harness) into `NbProgram`.
+    func lowerProgram() -> NbProgram {
+        if !this.checkProgramEligible() {
+            return this.prog
+        }
+        for i in range(len(this.p.funcs)) {
+            this.lowerFuncNode(this.p.funcs[i])
+            if !this.ok { return this.prog }
+        }
+        if len(this.p.tests) > 0 {
+            this.prog.isTestSuite = true
+            for i in range(len(this.p.tests)) {
+                this.lowerFuncNode(this.p.tests[i])
+                if !this.ok { return this.prog }
+            }
+            # Synthesize a `main` harness invoking every `test` block in sequence
+            hasMain = this.fnTypes.has("main")
+            if !hasMain {
+                mf = NbFunc("main", "nil")
+                this.curFn = mf
+                for i in range(len(this.p.tests)) {
+                    tn = this.p.nodes[this.p.tests[i]]
+                    this.emit(NbOp.Call, 0, 0, tn.s1)
+                    lbl = "PASS  " + tn.s1
+                    sid = this.prog.internStr(lbl)
+                    this.emit(NbOp.ImmStr, sid, len(lbl), "")
+                    this.emit(NbOp.PrintStr, 0, 0, "")
+                    this.emit(NbOp.PrintNl, 0, 0, "")
+                }
+                this.emit(NbOp.RetVoid, 0, 0, "")
+                this.prog.funcs.push(mf)
+            }
+        }
+        return this.prog
+    }
+}

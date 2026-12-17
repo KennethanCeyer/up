@@ -1,8 +1,7 @@
 ; === High-Performance Cross-Platform Async Networking, Zero-Copy I/O, Cancellation, Atomics, Pipe & WebSocket SHA-1 ===
 ; Pure LLVM 18 IR (zero C runtime files)
 
-declare i64 @recv(i32, ptr, i64, i32)
-declare i64 @send(i32, ptr, i64, i32)
+; @recv and @send declared in systems_io_net.ll
 declare i32 @fcntl(i32, i32, ...)
 declare i32 @shutdown(i32, i32)
 declare i64 @writev(i32, ptr, i32)

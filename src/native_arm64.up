@@ -1,0 +1,580 @@
+# Built-in zero-dependency -O0 native backend (v0.3.0): Direct ARM64 (AArch64) machine-code emitter.
+# Emits Linux AArch64 and macOS Apple Silicon (`arm64-darwin`) native code into `NbObject`.
+
+import NbOp, NbInst, NbFunc, NbProgram from native_ir
+import NbRelocKind, NbObject, nbPopulateRodata from native_obj
+
+## Class `NbArm64Emitter` for the v0.3.0 native backend and self-hosted runtime.
+class NbArm64Emitter {
+    obj: NbObject
+    isMac: bool
+    strTrueOff: int
+    strFalseOff: int
+    strSpaceOff: int
+    strNlOff: int
+    strDiv0Off: int
+    strMod0Off: int
+    strMinusOff: int
+    strDotOff: int
+
+    ## Initialize an ARM64 native code emitter for `osName` (`linux` or `macos`).
+    func init(osName: str) {
+        this.obj = NbObject("aarch64", osName)
+        this.isMac = (osName == "macos" || osName == "darwin")
+        this.strTrueOff = 0
+        this.strFalseOff = 0
+        this.strSpaceOff = 0
+        this.strNlOff = 0
+        this.strDiv0Off = 0
+        this.strMod0Off = 0
+        this.strMinusOff = 0
+        this.strDotOff = 0
+    }
+
+    ## Emit one 32-bit little-endian AArch64 instruction word.
+    func emitInsn(w: int) -> nil {
+        this.obj.emit32(w)
+    }
+
+    ## Load arbitrary 64-bit integer `v` into register `x<rd>` via `movz` + `movk`.
+    func emitMovImm64(rd: int, v: int) -> nil {
+        p0 = v & 65535
+        p1 = (v >> 16) & 65535
+        p2 = (v >> 32) & 65535
+        p3 = (v >> 48) & 65535
+        this.emitInsn(0xD2800000 | (p0 << 5) | (rd & 31))
+        if p1 != 0 { this.emitInsn(0xF2A00000 | (p1 << 5) | (rd & 31)) }
+        if p2 != 0 { this.emitInsn(0xF2C00000 | (p2 << 5) | (rd & 31)) }
+        if p3 != 0 { this.emitInsn(0xF2E00000 | (p3 << 5) | (rd & 31)) }
+    }
+
+    ## Emit PC-relative `adrp x<rd>, page; add x<rd>, x<rd>, lo12` for `.rodata + roOff`.
+    func emitLoadRodata(rd: int, roOff: int) -> nil {
+        pos = len(this.obj.code)
+        r = rd & 31
+        this.emitInsn(0x90000000 | r)
+        this.emitInsn(0x91000000 | (r << 5) | r)
+        this.obj.addReloc(NbRelocKind.Arm64RodataAdrpAdd, pos, ".rodata", roOff)
+    }
+
+    ## Emit `bl sym` with an ARM64 26-bit branch relocation.
+    func emitCallSym(sym: str) -> nil {
+        pos = len(this.obj.code)
+        this.emitInsn(0x94000000)
+        this.obj.addReloc(NbRelocKind.Arm64Call26, pos, sym, 0)
+    }
+
+    ## Compute address of local slot (`x29 - 8*(slot+1)`) into scratch register `x9`.
+    func emitLocalAddrX9(slot: int) -> nil {
+        off = 8 * (slot + 1)
+        if off < 4096 {
+            this.emitInsn(0xD10003A9 | ((off & 4095) << 10))
+        } else {
+            this.emitMovImm64(9, off)
+            this.emitInsn(0xCB0903A9) # sub x9, x29, x9
+        }
+    }
+
+    ## Emit `mov x<rd>, x<rm>` (`orr x<rd>, xzr, x<rm>`).
+    func emitMovReg(rd: int, rm: int) -> nil {
+        this.emitInsn(0xAA0003E0 | ((rm & 31) << 16) | (rd & 31))
+    }
+
+    ## Emit `_start` and pure AArch64 runtime helpers (write, exit, print_int/float/bool, streq, assert_fail).
+    func emitRuntimeHelpers(entrySym: str) -> nil {
+        this.strTrueOff = this.obj.addRodataStr("true")
+        this.strFalseOff = this.obj.addRodataStr("false")
+        this.strSpaceOff = this.obj.addRodataStr(" ")
+        this.strNlOff = this.obj.addRodataStr("\n")
+        this.strDiv0Off = this.obj.addRodataStr("runtime error: division by zero\n")
+        this.strMod0Off = this.obj.addRodataStr("runtime error: modulo by zero\n")
+        this.strMinusOff = this.obj.addRodataStr("-")
+        this.strDotOff = this.obj.addRodataStr(".")
+
+        # _start: call entry, then exit(0)
+        this.obj.defineSym("_start", len(this.obj.code))
+        this.emitCallSym(entrySym)
+        this.emitMovImm64(0, 0)
+        this.emitCallSym("__up_nb_exit")
+
+        # __up_nb_exit(x0 = code)
+        this.obj.defineSym("__up_nb_exit", len(this.obj.code))
+        if this.isMac {
+            this.emitMovImm64(16, 1) # Darwin SYS_exit = 1
+            this.emitInsn(0xD4001001) # svc #0x80
+        } else {
+            this.emitMovImm64(8, 94) # Linux AArch64 SYS_exit_group = 94
+            this.emitInsn(0xD4000001) # svc #0
+        }
+        this.emitInsn(0xD4200000) # brk #0
+
+        # __up_nb_write(x0 = buf, x1 = len, x2 = fd) -> syscall write(fd, buf, len)
+        this.obj.defineSym("__up_nb_write", len(this.obj.code))
+        this.emitMovReg(9, 0)  # x9 = buf
+        this.emitMovReg(10, 1) # x10 = len
+        this.emitMovReg(0, 2)  # x0 = fd
+        this.emitMovReg(1, 9)  # x1 = buf
+        this.emitMovReg(2, 10) # x2 = len
+        if this.isMac {
+            this.emitMovImm64(16, 4) # Darwin SYS_write = 4
+            this.emitInsn(0xD4001001) # svc #0x80
+        } else {
+            this.emitMovImm64(8, 64) # Linux AArch64 SYS_write = 64
+            this.emitInsn(0xD4000001) # svc #0
+        }
+        this.emitInsn(0xD65F03C0) # ret
+
+        # __up_nb_print_int(x0 = signed int64)
+        this.obj.defineSym("__up_nb_print_int", len(this.obj.code))
+        this.emitInsn(0xA9BF7BFD) # stp x29, x30, [sp, #-16]!
+        this.emitInsn(0x910003FD) # mov x29, sp
+        this.emitInsn(0xD10103FF) # sub sp, sp, #64
+        this.emitMovImm64(12, 0)  # x12 = negFlag = 0
+        this.emitInsn(0xF100001F) # cmp x0, #0
+        # b.ge +3 insns (skip movz x12,#1 + neg x0,x0)
+        this.emitInsn(0x5400006A) # b.ge +12 bytes (+3 insns)
+        this.emitMovImm64(12, 1)  # x12 = 1
+        this.emitInsn(0xCB0003E0) # neg x0, x0
+        # x9 = x29 - 1 (buffer end), x10 = 10, x11 = 0 (count)
+        this.emitInsn(0xD10007A9) # sub x9, x29, #1
+        this.emitMovImm64(10, 10)
+        this.emitMovImm64(11, 0)
+        loopOff = len(this.obj.code)
+        # x13 = udiv(x0, x10); x14 = x0 - x13*x10; add x14, x14, #48; strb w14, [x9]
+        this.emitInsn(0x9ACA080D) # udiv x13, x0, x10
+        this.emitInsn(0x9B0A81AE) # msub x14, x13, x10, x0
+        this.emitInsn(0x9100C1CE) # add x14, x14, #48
+        this.emitInsn(0x3900012E) # strb w14, [x9]
+        this.emitInsn(0xD1000529) # sub x9, x9, #1
+        this.emitInsn(0x9100056B) # add x11, x11, #1
+        this.emitMovReg(0, 13)    # x0 = x13
+        backDelta = (loopOff - len(this.obj.code)) / 4
+        this.emitInsn(0xB5000000 | ((backDelta & 524287) << 5) | 0) # cbnz x0, loopOff
+        # if x12 != 0: store '-' at [x9], sub x9, 1, add x11, 1
+        cbzNeg = len(this.obj.code)
+        this.emitInsn(0xB400000C) # cbz x12, skip_neg
+        this.emitMovImm64(14, 45)
+        this.emitInsn(0x3900012E) # strb w14, [x9]
+        this.emitInsn(0xD1000529) # sub x9, x9, #1
+        this.emitInsn(0x9100056B) # add x11, x11, #1
+        skipNeg = len(this.obj.code)
+        this.obj.patch32(cbzNeg, 0xB400000C | ((((skipNeg - cbzNeg) / 4) & 524287) << 5))
+        # x0 = x9 + 1, x1 = x11, x2 = 1 -> call __up_nb_write
+        this.emitInsn(0x91000520) # add x0, x9, #1
+        this.emitMovReg(1, 11)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        this.emitInsn(0x910003BF) # mov sp, x29
+        this.emitInsn(0xA8C17BFD) # ldp x29, x30, [sp], #16
+        this.emitInsn(0xD65F03C0) # ret
+
+        # __up_nb_print_bool(x0 = 0|1)
+        this.obj.defineSym("__up_nb_print_bool", len(this.obj.code))
+        this.emitInsn(0xA9BF7BFD)
+        this.emitInsn(0x910003FD)
+        cbzB = len(this.obj.code)
+        this.emitInsn(0xB4000000)
+        this.emitLoadRodata(0, this.strTrueOff)
+        this.emitMovImm64(1, 4)
+        bEnd = len(this.obj.code)
+        this.emitInsn(0x14000000)
+        falsePos = len(this.obj.code)
+        this.obj.patch32(cbzB, 0xB4000000 | ((((falsePos - cbzB) / 4) & 524287) << 5))
+        this.emitLoadRodata(0, this.strFalseOff)
+        this.emitMovImm64(1, 5)
+        endPos = len(this.obj.code)
+        this.obj.patch32(bEnd, 0x14000000 | (((endPos - bEnd) / 4) & 67108863))
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        this.emitInsn(0xA8C17BFD)
+        this.emitInsn(0xD65F03C0)
+
+        # __up_nb_print_float(x0 = f64 bit pattern)
+        this.obj.defineSym("__up_nb_print_float", len(this.obj.code))
+        this.emitInsn(0xA9BF7BFD)
+        this.emitInsn(0x910003FD)
+        this.emitInsn(0xD10103FF) # sub sp, sp, #64
+        # Save x0 at [x29 - 8]
+        this.emitInsn(0xF81F83A0) # stur x0, [x29, #-8]
+        this.emitInsn(0xF100001F) # cmp x0, #0
+        bgeF = len(this.obj.code)
+        this.emitInsn(0x5400000A) # b.ge fpos
+        this.emitMovImm64(9, 9223372036854775807)
+        this.emitInsn(0x8A090000) # and x0, x0, x9
+        this.emitInsn(0xF81F83A0) # stur x0, [x29, #-8]
+        this.emitLoadRodata(0, this.strMinusOff)
+        this.emitMovImm64(1, 1)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        fpos = len(this.obj.code)
+        this.obj.patch32(bgeF, 0x5400000A | ((((fpos - bgeF) / 4) & 524287) << 5))
+        this.emitInsn(0xF85F83A0) # ldur x0, [x29, #-8]
+        this.emitInsn(0x9E670000) # fmov d0, x0
+        this.emitMovImm64(9, 4696837146684686336) # 1000000.0
+        this.emitInsn(0x9E670121) # fmov d1, x9
+        this.emitInsn(0x1E610800) # fmul d0, d0, d1
+        this.emitMovImm64(9, 4602678819172646912) # 0.5
+        this.emitInsn(0x9E670121) # fmov d1, x9
+        this.emitInsn(0x1E612800) # fadd d0, d0, d1
+        this.emitInsn(0x9E780000) # fcvtzs x0, d0
+        this.emitMovImm64(10, 1000000)
+        this.emitInsn(0x9ACA080B) # udiv x11, x0, x10 (intPart)
+        this.emitInsn(0x9B0A816C) # msub x12, x11, x10, x0 (fracPart)
+        this.emitInsn(0xF81F03AC) # stur x12, [x29, #-16]
+        this.emitMovReg(0, 11)
+        this.emitCallSym("__up_nb_print_int")
+        this.emitLoadRodata(0, this.strDotOff)
+        this.emitMovImm64(1, 1)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        this.emitInsn(0xF85F03A0) # ldur x0, [x29, #-16]
+        this.emitInsn(0xD1006FA9) # sub x9, x29, #27
+        this.emitMovImm64(10, 10)
+        this.emitMovImm64(11, 6)
+        floop = len(this.obj.code)
+        this.emitInsn(0x9ACA080D) # udiv x13, x0, x10
+        this.emitInsn(0x9B0A81AE) # msub x14, x13, x10, x0
+        this.emitInsn(0x9100C1CE) # add x14, x14, #48
+        this.emitInsn(0x3900012E) # strb w14, [x9]
+        this.emitInsn(0xD1000529) # sub x9, x9, #1
+        this.emitInsn(0xD100056B) # sub x11, x11, #1
+        this.emitMovReg(0, 13)
+        fBack = (floop - len(this.obj.code)) / 4
+        this.emitInsn(0xB500000B | ((fBack & 524287) << 5)) # cbnz x11, floop
+        # Trim trailing '0' while x11 > 1; x9 = x29 - 32
+        this.emitInsn(0xD10083A9) # sub x9, x29, #32
+        this.emitMovImm64(11, 6)
+        tloop = len(this.obj.code)
+        this.emitInsn(0xF100057F) # cmp x11, #1
+        tBr1 = len(this.obj.code)
+        this.emitInsn(0x54000009) # b.ls tdone
+        this.emitInsn(0xD100056C) # sub x12, x11, #1
+        this.emitInsn(0x386C692D) # ldrb w13, [x9, x12]
+        this.emitInsn(0x7100C1BF) # cmp w13, #48
+        tBr2 = len(this.obj.code)
+        this.emitInsn(0x54000001) # b.ne tdone
+        this.emitInsn(0xD100056B) # sub x11, x11, #1
+        tBack = (tloop - len(this.obj.code)) / 4
+        this.emitInsn(0x14000000 | (tBack & 67108863))
+        tdone = len(this.obj.code)
+        this.obj.patch32(tBr1, 0x54000009 | ((((tdone - tBr1) / 4) & 524287) << 5))
+        this.obj.patch32(tBr2, 0x54000001 | ((((tdone - tBr2) / 4) & 524287) << 5))
+        this.emitMovReg(0, 9)
+        this.emitMovReg(1, 11)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        this.emitInsn(0x910003BF)
+        this.emitInsn(0xA8C17BFD)
+        this.emitInsn(0xD65F03C0)
+
+        # __up_nb_streq(x0=p1, x1=l1, x2=p2, x3=l2) -> x0=0|1
+        this.obj.defineSym("__up_nb_streq", len(this.obj.code))
+        this.emitInsn(0xEB03003F) # cmp x1, x3
+        sF1 = len(this.obj.code)
+        this.emitInsn(0x54000001) # b.ne sFalse
+        this.emitMovImm64(9, 0)
+        sloop = len(this.obj.code)
+        this.emitInsn(0xEB01013F) # cmp x9, x1
+        sT1 = len(this.obj.code)
+        this.emitInsn(0x54000000) # b.eq sTrue
+        this.emitInsn(0x3869680A) # ldrb w10, [x0, x9]
+        this.emitInsn(0x3869684B) # ldrb w11, [x2, x9]
+        this.emitInsn(0x6B0B015F) # cmp w10, w11
+        sF2 = len(this.obj.code)
+        this.emitInsn(0x54000001) # b.ne sFalse
+        this.emitInsn(0x91000529) # add x9, x9, #1
+        sBack = (sloop - len(this.obj.code)) / 4
+        this.emitInsn(0x14000000 | (sBack & 67108863))
+        sFalse = len(this.obj.code)
+        this.emitMovImm64(0, 0)
+        this.emitInsn(0xD65F03C0)
+        sTrue = len(this.obj.code)
+        this.emitMovImm64(0, 1)
+        this.emitInsn(0xD65F03C0)
+        this.obj.patch32(sF1, 0x54000001 | ((((sFalse - sF1) / 4) & 524287) << 5))
+        this.obj.patch32(sF2, 0x54000001 | ((((sFalse - sF2) / 4) & 524287) << 5))
+        this.obj.patch32(sT1, 0x54000000 | ((((sTrue - sT1) / 4) & 524287) << 5))
+
+        # __up_nb_fail_msg(x0=buf, x1=len): write stderr + exit(1)
+        this.obj.defineSym("__up_nb_fail_msg", len(this.obj.code))
+        this.emitMovImm64(2, 2)
+        this.emitCallSym("__up_nb_write")
+        this.emitMovImm64(0, 1)
+        this.emitCallSym("__up_nb_exit")
+
+        # __up_nb_div0_fail()
+        this.obj.defineSym("__up_nb_div0_fail", len(this.obj.code))
+        this.emitLoadRodata(0, this.strDiv0Off)
+        this.emitMovImm64(1, 32)
+        this.emitCallSym("__up_nb_fail_msg")
+
+        # __up_nb_mod0_fail()
+        this.obj.defineSym("__up_nb_mod0_fail", len(this.obj.code))
+        this.emitLoadRodata(0, this.strMod0Off)
+        this.emitMovImm64(1, 30)
+        this.emitCallSym("__up_nb_fail_msg")
+    }
+
+    ## Pop LHS into x1, compare with RHS in x0, and set x0 = 0|1 using ARM64 condition `cond`.
+    func emitIntCmp(cond: int) -> nil {
+        this.emitInsn(0xF84107E1) # ldr x1, [sp], #16
+        this.emitInsn(0xEB00003F) # cmp x1, x0
+        inv = (cond ^ 1) & 15
+        this.emitInsn(0x9A9F07E0 | (inv << 12)) # cset x0, cond
+    }
+
+    ## Pop LHS f64 bits into d0, move RHS into d1, execute `insn`, and return bits in x0.
+    func emitFloatBin(insn: int) -> nil {
+        this.emitInsn(0xF84107E1) # ldr x1, [sp], #16
+        this.emitInsn(0x9E670020) # fmov d0, x1
+        this.emitInsn(0x9E670001) # fmov d1, x0
+        this.emitInsn(insn)
+        this.emitInsn(0x9E660000) # fmov x0, d0
+    }
+
+    ## Pop LHS f64 bits into d0, compare against RHS in d1, and set x0 = 0|1 using ARM64 `cond`.
+    func emitFloatCmp(cond: int) -> nil {
+        this.emitInsn(0xF84107E1) # ldr x1, [sp], #16
+        this.emitInsn(0x9E670020) # fmov d0, x1
+        this.emitInsn(0x9E670001) # fmov d1, x0
+        this.emitInsn(0x1E612000) # fcmp d0, d1
+        inv = (cond ^ 1) & 15
+        this.emitInsn(0x9A9F07E0 | (inv << 12))
+    }
+
+    ## Emit AArch64 machine code for a single Native IR function `fn`.
+    func emitFunc(fn: NbFunc) -> nil {
+        this.obj.defineSym(fn.name, len(this.obj.code))
+        frameBytes = fn.slotCount * 8
+        if frameBytes % 16 != 0 { frameBytes += 8 }
+        if frameBytes < 16 { frameBytes = 16 }
+        # Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, frameBytes
+        this.emitInsn(0xA9BF7BFD)
+        this.emitInsn(0x910003FD)
+        if frameBytes < 4096 {
+            this.emitInsn(0xD10003FF | ((frameBytes & 4095) << 10))
+        } else {
+            this.emitMovImm64(9, frameBytes)
+            this.emitInsn(0xCB2963FF) # sub sp, sp, x9
+        }
+        # Save incoming register parameters x0..x5 to local slots 0..paramCount-1
+        for pi in range(fn.paramCount) {
+            this.emitLocalAddrX9(pi)
+            this.emitInsn(0xF9000120 | (pi & 31)) # str x<pi>, [x9]
+        }
+
+        lblOffs = List<int>()
+        for li in range(fn.labelCount) { lblOffs.push(-1) }
+        fixPos = List<int>()
+        fixLbl = List<int>()
+        fixKind = List<int>() # 0 = b imm26, 1 = cbz x0, 2 = cbnz x0
+
+        for ii in range(len(fn.insts)) {
+            ins = fn.insts[ii]
+            op = ins.op
+            if op == NbOp.Label {
+                lblOffs[ins.a] = len(this.obj.code)
+            } else if op == NbOp.ImmInt {
+                this.emitMovImm64(0, ins.a)
+            } else if op == NbOp.ImmStr {
+                roOff = this.obj.strOffsets[ins.a]
+                this.emitLoadRodata(0, roOff)
+                this.emitMovImm64(1, ins.b)
+            } else if op == NbOp.LoadLocal {
+                this.emitLocalAddrX9(ins.a)
+                this.emitInsn(0xF9400120) # ldr x0, [x9]
+            } else if op == NbOp.StoreLocal {
+                this.emitLocalAddrX9(ins.a)
+                this.emitInsn(0xF9000120) # str x0, [x9]
+            } else if op == NbOp.LoadStrLocal {
+                this.emitLocalAddrX9(ins.a)
+                this.emitInsn(0xF9400120) # ldr x0, [x9]
+                this.emitLocalAddrX9(ins.a + 1)
+                this.emitInsn(0xF9400121) # ldr x1, [x9]
+            } else if op == NbOp.StoreStrLocal {
+                this.emitLocalAddrX9(ins.a)
+                this.emitInsn(0xF9000120) # str x0, [x9]
+                this.emitLocalAddrX9(ins.a + 1)
+                this.emitInsn(0xF9000121) # str x1, [x9]
+            } else if op == NbOp.Push {
+                this.emitInsn(0xF81F0FE0) # str x0, [sp, #-16]!
+            } else if op == NbOp.Pop {
+                this.emitInsn(0xF84107E1) # ldr x1, [sp], #16
+            } else if op == NbOp.PushStr {
+                this.emitInsn(0xA9BF07E0) # stp x0, x1, [sp, #-16]!
+            } else if op == NbOp.Add {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0x8B000020) # add x0, x1, x0
+            } else if op == NbOp.Sub {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0xCB000020) # sub x0, x1, x0
+            } else if op == NbOp.Mul {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0x9B007C20) # mul x0, x1, x0
+            } else if op == NbOp.Div {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0xB5000040) # cbnz x0, +2 insns
+                this.emitCallSym("__up_nb_div0_fail")
+                this.emitInsn(0x9AC00C20) # sdiv x0, x1, x0
+            } else if op == NbOp.Mod {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0xB5000040) # cbnz x0, +2 insns
+                this.emitCallSym("__up_nb_mod0_fail")
+                this.emitInsn(0x9AC00C22) # sdiv x2, x1, x0
+                this.emitInsn(0x9B008440) # msub x0, x2, x0, x1
+            } else if op == NbOp.And {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0x8A000020) # and x0, x1, x0
+            } else if op == NbOp.Or {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0xAA000020) # orr x0, x1, x0
+            } else if op == NbOp.Xor {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0xCA000020) # eor x0, x1, x0
+            } else if op == NbOp.Shl {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0x9AC02020) # lslv x0, x1, x0
+            } else if op == NbOp.Shr {
+                this.emitInsn(0xF84107E1)
+                this.emitInsn(0x9AC02820) # asrv x0, x1, x0
+            } else if op == NbOp.Neg {
+                this.emitInsn(0xCB0003E0) # neg x0, x0
+            } else if op == NbOp.Not {
+                this.emitInsn(0xF100001F) # cmp x0, #0
+                this.emitInsn(0x9A9F17E0) # cset x0, eq (invert=ne=1)
+            } else if op == NbOp.CmpEq { this.emitIntCmp(0) }
+            else if op == NbOp.CmpNe { this.emitIntCmp(1) }
+            else if op == NbOp.CmpLt { this.emitIntCmp(11) }
+            else if op == NbOp.CmpLe { this.emitIntCmp(13) }
+            else if op == NbOp.CmpGt { this.emitIntCmp(12) }
+            else if op == NbOp.CmpGe { this.emitIntCmp(10) }
+            else if op == NbOp.FAdd { this.emitFloatBin(0x1E612800) }
+            else if op == NbOp.FSub { this.emitFloatBin(0x1E613800) }
+            else if op == NbOp.FMul { this.emitFloatBin(0x1E610800) }
+            else if op == NbOp.FDiv { this.emitFloatBin(0x1E611800) }
+            else if op == NbOp.FNeg {
+                this.emitInsn(0x9E670000) # fmov d0, x0
+                this.emitInsn(0x1E614000) # fneg d0, d0
+                this.emitInsn(0x9E660000) # fmov x0, d0
+            } else if op == NbOp.FAbs {
+                this.emitInsn(0x9E670000)
+                this.emitInsn(0x1E60C000) # fabs d0, d0
+                this.emitInsn(0x9E660000)
+            } else if op == NbOp.FSqrt {
+                this.emitInsn(0x9E670000)
+                this.emitInsn(0x1E61C000) # fsqrt d0, d0
+                this.emitInsn(0x9E660000)
+            } else if op == NbOp.ItoF {
+                this.emitInsn(0x9E620000) # scvtf d0, x0
+                this.emitInsn(0x9E660000)
+            } else if op == NbOp.FtoI {
+                this.emitInsn(0x9E670000)
+                this.emitInsn(0x9E780000) # fcvtzs x0, d0
+            } else if op == NbOp.FCmpEq { this.emitFloatCmp(0) }
+            else if op == NbOp.FCmpNe { this.emitFloatCmp(1) }
+            else if op == NbOp.FCmpLt { this.emitFloatCmp(4) }
+            else if op == NbOp.FCmpLe { this.emitFloatCmp(9) }
+            else if op == NbOp.FCmpGt { this.emitFloatCmp(12) }
+            else if op == NbOp.FCmpGe { this.emitFloatCmp(10) }
+            else if op == NbOp.StrEq || op == NbOp.StrNe {
+                # RHS in (x0=p2, x1=l2); stack has (p1, l1) -> x2=p2, x3=l2, pop x0=p1, x1=l1
+                this.emitMovReg(2, 0)
+                this.emitMovReg(3, 1)
+                this.emitInsn(0xA8C107E0) # ldp x0, x1, [sp], #16
+                this.emitCallSym("__up_nb_streq")
+                if op == NbOp.StrNe {
+                    this.emitInsn(0xD2400000) # eor x0, x0, #1
+                }
+            } else if op == NbOp.StrLen {
+                this.emitMovReg(0, 1)
+            } else if op == NbOp.StrByteAt {
+                # index in x0; stack has (ptr, len) -> ldp x2, x3, [sp], #16; ldrb w0, [x2, x0]
+                this.emitInsn(0xA8C10FE2)
+                this.emitInsn(0x38606840) # ldrb w0, [x2, x0]
+            } else if op == NbOp.Jmp {
+                fixPos.push(len(this.obj.code))
+                fixLbl.push(ins.a)
+                fixKind.push(0)
+                this.emitInsn(0x14000000)
+            } else if op == NbOp.Jz {
+                fixPos.push(len(this.obj.code))
+                fixLbl.push(ins.a)
+                fixKind.push(1)
+                this.emitInsn(0xB4000000)
+            } else if op == NbOp.Jnz {
+                fixPos.push(len(this.obj.code))
+                fixLbl.push(ins.a)
+                fixKind.push(2)
+                this.emitInsn(0xB5000000)
+            } else if op == NbOp.Call {
+                k = ins.a - 1
+                while k >= 0 {
+                    this.emitInsn(0xF84107E0 | (k & 31)) # ldr x<k>, [sp], #16
+                    k -= 1
+                }
+                this.emitCallSym(ins.s)
+            } else if op == NbOp.Ret || op == NbOp.RetVoid {
+                this.emitInsn(0x910003BF) # mov sp, x29
+                this.emitInsn(0xA8C17BFD) # ldp x29, x30, [sp], #16
+                this.emitInsn(0xD65F03C0) # ret
+            } else if op == NbOp.PrintInt {
+                this.emitCallSym("__up_nb_print_int")
+            } else if op == NbOp.PrintFloat {
+                this.emitCallSym("__up_nb_print_float")
+            } else if op == NbOp.PrintBool {
+                this.emitCallSym("__up_nb_print_bool")
+            } else if op == NbOp.PrintStr {
+                this.emitMovImm64(2, 1)
+                this.emitCallSym("__up_nb_write")
+            } else if op == NbOp.PrintSpace {
+                this.emitLoadRodata(0, this.strSpaceOff)
+                this.emitMovImm64(1, 1)
+                this.emitMovImm64(2, 1)
+                this.emitCallSym("__up_nb_write")
+            } else if op == NbOp.PrintNl {
+                this.emitLoadRodata(0, this.strNlOff)
+                this.emitMovImm64(1, 1)
+                this.emitMovImm64(2, 1)
+                this.emitCallSym("__up_nb_write")
+            } else if op == NbOp.AssertTrue {
+                cbzSkip = len(this.obj.code)
+                this.emitInsn(0xB5000000) # cbnz x0, skip
+                this.emitLoadRodata(0, this.obj.strOffsets[ins.a])
+                this.emitMovImm64(1, ins.b)
+                this.emitCallSym("__up_nb_fail_msg")
+                afterA = len(this.obj.code)
+                this.obj.patch32(cbzSkip, 0xB5000000 | ((((afterA - cbzSkip) / 4) & 524287) << 5))
+            } else if op == NbOp.Exit {
+                this.emitCallSym("__up_nb_exit")
+            }
+        }
+
+        for fi in range(len(fixPos)) {
+            pos = fixPos[fi]
+            tgt = lblOffs[fixLbl[fi]]
+            if tgt >= 0 {
+                delta = (tgt - pos) / 4
+                fk = fixKind[fi]
+                if fk == 0 {
+                    this.obj.patch32(pos, 0x14000000 | (delta & 67108863))
+                } else if fk == 1 {
+                    this.obj.patch32(pos, 0xB4000000 | ((delta & 524287) << 5))
+                } else {
+                    this.obj.patch32(pos, 0xB5000000 | ((delta & 524287) << 5))
+                }
+            }
+        }
+    }
+}
+
+## Compile Native IR `prog` directly into an ARM64 `NbObject` for `osName` (`linux` or `macos`).
+func nbEmitArm64Program(prog: NbProgram, osName: str) -> NbObject {
+    em = NbArm64Emitter(osName)
+    nbPopulateRodata(em.obj, prog)
+    em.emitRuntimeHelpers(prog.entryFunc)
+    for i in range(len(prog.funcs)) {
+        em.emitFunc(prog.funcs[i])
+    }
+    return em.obj
+}
+

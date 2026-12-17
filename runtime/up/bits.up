@@ -1,0 +1,135 @@
+# Self-hosted `up` runtime module: 64-bit bit manipulation intrinsics (`bits.*`).
+# Compiled by `up build-runtime` into `runtime/selfhost_up.ll`, replacing hand-written LLVM IR.
+
+## Perform an unsigned logical right shift of 64-bit integer `x` by `k` bits.
+func rtLshr64(x: int, k: int) -> int {
+    if k <= 0 { return x }
+    if k >= 64 { return 0 }
+    mask = (1 << (64 - k)) - 1
+    return (x >> k) & mask
+}
+
+## Return the number of set (1) bits in 64-bit integer `x` using SWAR bit counting.
+@rt.export(sym = "up_bits_popcount", inline = "always")
+func rtBitsPopcount(x: int) -> int {
+    m1 = 6148914691236517205
+    m2 = 3689348814741910323
+    m4 = 1085102592571150095
+    h01 = 72340172838076673
+    v = x - (rtLshr64(x, 1) & m1)
+    v = (v & m2) + (rtLshr64(v, 2) & m2)
+    v = (v + rtLshr64(v, 4)) & m4
+    return rtLshr64(v * h01, 56)
+}
+
+## Return the number of leading zero bits in 64-bit integer `x` (64 when `x == 0`).
+@rt.export(sym = "up_bits_clz", inline = "always")
+func rtBitsClz(x: int) -> int {
+    if x == 0 { return 64 }
+    n = 0
+    v = x
+    if rtLshr64(v, 32) == 0 { n += 32; v = v << 32 }
+    if rtLshr64(v, 48) == 0 { n += 16; v = v << 16 }
+    if rtLshr64(v, 56) == 0 { n += 8; v = v << 8 }
+    if rtLshr64(v, 60) == 0 { n += 4; v = v << 4 }
+    if rtLshr64(v, 62) == 0 { n += 2; v = v << 2 }
+    if rtLshr64(v, 63) == 0 { n += 1 }
+    return n
+}
+
+## Return the number of trailing zero bits in 64-bit integer `x` (64 when `x == 0`).
+@rt.export(sym = "up_bits_ctz", inline = "always")
+func rtBitsCtz(x: int) -> int {
+    if x == 0 { return 64 }
+    n = 0
+    v = x
+    if (v & 4294967295) == 0 { n += 32; v = rtLshr64(v, 32) }
+    if (v & 65535) == 0 { n += 16; v = rtLshr64(v, 16) }
+    if (v & 255) == 0 { n += 8; v = rtLshr64(v, 8) }
+    if (v & 15) == 0 { n += 4; v = rtLshr64(v, 4) }
+    if (v & 3) == 0 { n += 2; v = rtLshr64(v, 2) }
+    if (v & 1) == 0 { n += 1 }
+    return n
+}
+
+## Rotate 64-bit integer `x` left by `k & 63` bits.
+@rt.export(sym = "up_bits_rotl", inline = "always")
+func rtBitsRotl(x: int, k: int) -> int {
+    m = k & 63
+    if m == 0 { return x }
+    return (x << m) | rtLshr64(x, 64 - m)
+}
+
+## Rotate 64-bit integer `x` right by `k & 63` bits.
+@rt.export(sym = "up_bits_rotr", inline = "always")
+func rtBitsRotr(x: int, k: int) -> int {
+    m = k & 63
+    if m == 0 { return x }
+    return rtLshr64(x, m) | (x << (64 - m))
+}
+
+## Reverse the byte order of the low 32 bits of `x` and zero-extend to 64 bits.
+@rt.export(sym = "up_bits_bswap32", inline = "always")
+func rtBitsBswap32(x: int) -> int {
+    b0 = (x & 255) << 24
+    b1 = (rtLshr64(x, 8) & 255) << 16
+    b2 = (rtLshr64(x, 16) & 255) << 8
+    b3 = rtLshr64(x, 24) & 255
+    return b0 | b1 | b2 | b3
+}
+
+## Reverse the byte order of all 8 bytes of 64-bit integer `x`.
+@rt.export(sym = "up_bits_bswap64", inline = "always")
+func rtBitsBswap64(x: int) -> int {
+    lo = rtBitsBswap32(x)
+    hi = rtBitsBswap32(rtLshr64(x, 32))
+    return (lo << 32) | hi
+}
+
+## Return true if bit `bit & 63` of `x` is set.
+@rt.export(sym = "up_bits_get", inline = "always")
+func rtBitsGet(x: int, bit: int) -> bool {
+    m = bit & 63
+    return (rtLshr64(x, m) & 1) != 0
+}
+
+## Return `x` with bit `bit & 63` set to 1.
+@rt.export(sym = "up_bits_set", inline = "always")
+func rtBitsSet(x: int, bit: int) -> int {
+    m = bit & 63
+    return x | (1 << m)
+}
+
+## Return `x` with bit `bit & 63` cleared to 0.
+@rt.export(sym = "up_bits_clear", inline = "always")
+func rtBitsClear(x: int, bit: int) -> int {
+    m = bit & 63
+    return x & ((1 << m) ^ -1)
+}
+
+## Return `x` with bit `bit & 63` flipped.
+@rt.export(sym = "up_bits_toggle", inline = "always")
+func rtBitsToggle(x: int, bit: int) -> int {
+    m = bit & 63
+    return x ^ (1 << m)
+}
+
+## Extract an unsigned bitfield of width `w` starting at bit offset `off` from `x`.
+@rt.export(sym = "up_bits_extract", inline = "always")
+func rtBitsExtract(x: int, off: int, w: int) -> int {
+    sh = rtLshr64(x, off)
+    if w >= 64 { return sh }
+    if w <= 0 { return 0 }
+    mask = (1 << w) - 1
+    return sh & mask
+}
+
+## Insert the low `w` bits of `val` into `x` starting at bit offset `off`.
+@rt.export(sym = "up_bits_insert", inline = "always")
+func rtBitsInsert(x: int, val: int, off: int, w: int) -> int {
+    if w >= 64 { return val }
+    if w <= 0 { return x }
+    mask = (1 << w) - 1
+    smask = mask << off
+    return (x & (smask ^ -1)) | ((val & mask) << off)
+}

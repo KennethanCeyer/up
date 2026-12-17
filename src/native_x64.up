@@ -1,0 +1,549 @@
+# Built-in zero-dependency -O0 native backend (v0.3.0): Direct x86-64 machine-code emitter.
+# Emits Linux x86-64 (direct syscalls) and Windows x86-64 (kernel32.dll IAT) native code into `NbObject`.
+
+import NbOp, NbInst, NbFunc, NbProgram from native_ir
+import NbRelocKind, NbObject, nbPopulateRodata from native_obj
+
+## Class `NbX64Emitter` for the v0.3.0 native backend and self-hosted runtime.
+class NbX64Emitter {
+    obj: NbObject
+    isWin: bool
+    strTrueOff: int
+    strFalseOff: int
+    strSpaceOff: int
+    strNlOff: int
+    strDiv0Off: int
+    strMod0Off: int
+    strMinusOff: int
+    strDotOff: int
+
+    ## Initialize an x86-64 native code emitter for `osName` (`linux` or `windows`).
+    func init(osName: str) {
+        this.obj = NbObject("x86_64", osName)
+        this.isWin = (osName == "windows")
+        this.strTrueOff = 0
+        this.strFalseOff = 0
+        this.strSpaceOff = 0
+        this.strNlOff = 0
+        this.strDiv0Off = 0
+        this.strMod0Off = 0
+        this.strMinusOff = 0
+        this.strDotOff = 0
+    }
+
+    ## Append a sequence of raw machine-code bytes to `.text`.
+    func emitBytes(bs: List<int>) -> nil {
+        for i in range(len(bs)) {
+            this.obj.emit8(bs[i])
+        }
+    }
+
+    ## Emit `movabs rax, v`.
+    func emitMovRaxImm64(v: int) -> nil {
+        this.obj.emit8(0x48)
+        this.obj.emit8(0xB8)
+        this.obj.emit64(v)
+    }
+
+    ## Emit `movabs rcx, v`.
+    func emitMovRcxImm64(v: int) -> nil {
+        this.obj.emit8(0x48)
+        this.obj.emit8(0xB9)
+        this.obj.emit64(v)
+    }
+
+    ## Emit `movabs rdx, v`.
+    func emitMovRdxImm64(v: int) -> nil {
+        this.obj.emit8(0x48)
+        this.obj.emit8(0xBA)
+        this.obj.emit64(v)
+    }
+
+    ## Emit RIP-relative `lea rax, [rip + disp32]` targeting `.rodata + roOff` (ASLR-safe).
+    func emitLoadRodataRax(roOff: int) -> nil {
+        this.obj.emit8(0x48)
+        this.obj.emit8(0x8D)
+        this.obj.emit8(0x05)
+        patchPos = len(this.obj.code)
+        this.obj.emit32(0)
+        this.obj.addReloc(NbRelocKind.X64RodataAbs64, patchPos, ".rodata", roOff)
+    }
+
+    ## Emit RIP-relative `lea rdi, [rip + disp32]` targeting `.rodata + roOff` (ASLR-safe).
+    func emitLoadRodataRdi(roOff: int) -> nil {
+        this.obj.emit8(0x48)
+        this.obj.emit8(0x8D)
+        this.obj.emit8(0x3D)
+        patchPos = len(this.obj.code)
+        this.obj.emit32(0)
+        this.obj.addReloc(NbRelocKind.X64RodataAbs64, patchPos, ".rodata", roOff)
+    }
+
+    ## Emit `call rel32` targeting `sym` with a linker relocation.
+    func emitCallSym(sym: str) -> nil {
+        this.obj.emit8(0xE8)
+        patchPos = len(this.obj.code)
+        this.obj.emit32(0)
+        this.obj.addReloc(NbRelocKind.X64Rel32, patchPos, sym, 0)
+    }
+
+    ## Emit `call qword ptr [rip + disp32]` targeting Windows IAT symbol `sym`.
+    func emitCallIat(sym: str) -> nil {
+        this.obj.emit8(0xFF)
+        this.obj.emit8(0x15)
+        patchPos = len(this.obj.code)
+        this.obj.emit32(0)
+        this.obj.addReloc(NbRelocKind.X64IatRip32, patchPos, sym, 0)
+    }
+
+    ## Emit `mov [rbp - 8*(slot+1)], rax`.
+    func emitStoreLocalRax(slot: int) -> nil {
+        disp = -8 * (slot + 1)
+        this.obj.emit8(0x48)
+        this.obj.emit8(0x89)
+        this.obj.emit8(0x85)
+        this.obj.emit32(disp)
+    }
+
+    ## Emit `mov [rbp - 8*(slot+1)], rdx`.
+    func emitStoreLocalRdx(slot: int) -> nil {
+        disp = -8 * (slot + 1)
+        this.obj.emit8(0x48)
+        this.obj.emit8(0x89)
+        this.obj.emit8(0x95)
+        this.obj.emit32(disp)
+    }
+
+    ## Emit `mov rax, [rbp - 8*(slot+1)]`.
+    func emitLoadLocalRax(slot: int) -> nil {
+        disp = -8 * (slot + 1)
+        this.obj.emit8(0x48)
+        this.obj.emit8(0x8B)
+        this.obj.emit8(0x85)
+        this.obj.emit32(disp)
+    }
+
+    ## Emit `mov rdx, [rbp - 8*(slot+1)]`.
+    func emitLoadLocalRdx(slot: int) -> nil {
+        disp = -8 * (slot + 1)
+        this.obj.emit8(0x48)
+        this.obj.emit8(0x8B)
+        this.obj.emit8(0x95)
+        this.obj.emit32(disp)
+    }
+
+    ## Emit `_start` and pure x86-64 runtime helpers (write, exit, print_int/float/bool, streq, assert_fail).
+    func emitRuntimeHelpers(entrySym: str) -> nil {
+        this.strTrueOff = this.obj.addRodataStr("true")
+        this.strFalseOff = this.obj.addRodataStr("false")
+        this.strSpaceOff = this.obj.addRodataStr(" ")
+        this.strNlOff = this.obj.addRodataStr("\n")
+        this.strDiv0Off = this.obj.addRodataStr("runtime error: division by zero\n")
+        this.strMod0Off = this.obj.addRodataStr("runtime error: modulo by zero\n")
+        this.strMinusOff = this.obj.addRodataStr("-")
+        this.strDotOff = this.obj.addRodataStr(".")
+
+        # _start: align stack, invoke user entry, then exit(0)
+        this.obj.defineSym("_start", len(this.obj.code))
+        this.emitBytes([0x48, 0x83, 0xE4, 0xF0]) # and rsp, -16
+        this.emitCallSym(entrySym)
+        this.emitBytes([0x48, 0x31, 0xFF]) # xor rdi, rdi
+        this.emitCallSym("__up_nb_exit")
+
+        # __up_nb_exit(rdi = code)
+        this.obj.defineSym("__up_nb_exit", len(this.obj.code))
+        if this.isWin {
+            # Win64: sub rsp, 40; mov ecx, edi; call [rip + ExitProcess]
+            this.emitBytes([0x48, 0x83, 0xEC, 0x28, 0x89, 0xF9])
+            this.emitCallIat("ExitProcess")
+            this.obj.emit8(0xCC)
+        } else {
+            # Linux x86-64: mov eax, 231 (exit_group); syscall
+            this.emitBytes([0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xCC])
+        }
+
+        # __up_nb_write(rdi = buf, rsi = len, rdx = fd)
+        this.obj.defineSym("__up_nb_write", len(this.obj.code))
+        if this.isWin {
+            # Save rdi/rsi/rdx; GetStdHandle(-11 for fd=1, -12 for fd=2) -> WriteFile(h, buf, len, &written, NULL)
+            # push rbp; mov rbp, rsp; sub rsp, 64; and rsp, -16; mov [rbp-8], rdi; mov [rbp-16], rsi
+            this.emitBytes([0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x83, 0xE4, 0xF0])
+            this.emitBytes([0x48, 0x89, 0x7D, 0xF8, 0x48, 0x89, 0x75, 0xF0])
+            # mov ecx, -11; cmp edx, 2; jne +5; mov ecx, -12
+            this.emitBytes([0xB9, 0xF5, 0xFF, 0xFF, 0xFF, 0x83, 0xFA, 0x02, 0x75, 0x05, 0xB9, 0xF4, 0xFF, 0xFF, 0xFF])
+            this.emitCallIat("GetStdHandle")
+            # rcx = rax (handle), rdx = [rbp-8] (buf), r8d = [rbp-16] (len), r9 = &rbp-24, [rsp+32] = 0
+            this.emitBytes([0x48, 0x89, 0xC1, 0x48, 0x8B, 0x55, 0xF8, 0x44, 0x8B, 0x45, 0xF0])
+            this.emitBytes([0x4C, 0x8D, 0x4D, 0xE8, 0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00])
+            this.emitCallIat("WriteFile")
+            this.emitBytes([0xC9, 0xC3])
+        } else {
+            # Linux x86-64: xchg rdi, rdx (rdi=fd, rdx=buf) -> mov rax, 1; mov r8, rdx; mov rdx, rsi; mov rsi, r8; syscall; ret
+            this.emitBytes([0x49, 0x89, 0xF8, 0x48, 0x89, 0xD7, 0x48, 0x89, 0xF2, 0x4C, 0x89, 0xC6])
+            this.emitBytes([0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3])
+        }
+
+        # __up_nb_print_int(rdi = signed int64)
+        this.obj.defineSym("__up_nb_print_int", len(this.obj.code))
+        # push rbp; mov rbp, rsp; sub rsp, 48
+        this.emitBytes([0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x30])
+        # r8 = 0 (neg flag); mov rax, rdi; test rax, rax; jge pos
+        this.emitBytes([0x45, 0x31, 0xC0, 0x48, 0x89, 0xF8, 0x48, 0x85, 0xC0, 0x7D, 0x06])
+        # mov r8d, 1; neg rax (works even for INT64_MIN since we use unsigned div below!)
+        this.emitBytes([0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0xF7, 0xD8])
+        # pos: lea r9, [rbp - 1]; mov r10, 10; mov r11, 0 (count)
+        # Note: jump offset above: 6+3=9 bytes! Patch cleanly:
+        # Let's recompute exact jump offset: 0x41 0xB8 0x01 0x00 0x00 0x00 (6 bytes) + 0x48 0xF7 0xD8 (3 bytes) = 9 bytes!
+        this.obj.code[len(this.obj.code) - 10] = 9
+        this.emitBytes([0x4C, 0x8D, 0x4D, 0xFF]) # lea r9, [rbp - 1]
+        this.emitBytes([0x41, 0xBA, 0x0A, 0x00, 0x00, 0x00]) # mov r10d, 10
+        this.emitBytes([0x45, 0x31, 0xDB]) # xor r11d, r11d
+        # digit_loop: xor edx, edx; div r10; add dl, '0'; mov [r9], dl; dec r9; inc r11; test rax, rax; jne digit_loop
+        loopStart = len(this.obj.code)
+        this.emitBytes([0x31, 0xD2, 0x49, 0xF7, 0xF2, 0x80, 0xC2, 0x30, 0x41, 0x88, 0x11, 0x49, 0xFF, 0xC9, 0x49, 0xFF, 0xC3, 0x48, 0x85, 0xC0, 0x75])
+        relBack = loopStart - (len(this.obj.code) + 1)
+        this.obj.emit8(relBack & 255)
+        # test r8, r8; jz write_digits; mov byte [r9], '-'; dec r9; inc r11
+        this.emitBytes([0x4D, 0x85, 0xC0, 0x74, 0x0A, 0x41, 0xC6, 0x01, 0x2D, 0x49, 0xFF, 0xC9, 0x49, 0xFF, 0xC3])
+        # lea rdi, [r9 + 1]; mov rsi, r11; mov edx, 1; call __up_nb_write; leave; ret
+        this.emitBytes([0x49, 0x8D, 0x79, 0x01, 0x4C, 0x89, 0xDE, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.emitBytes([0xC9, 0xC3])
+
+        # __up_nb_print_bool(rdi = 0|1)
+        this.obj.defineSym("__up_nb_print_bool", len(this.obj.code))
+        this.emitBytes([0x55, 0x48, 0x89, 0xE5, 0x48, 0x85, 0xFF, 0x74, 0x00])
+        jzPatch = len(this.obj.code) - 1
+        this.emitLoadRodataRdi(this.strTrueOff)
+        this.emitBytes([0xBE, 0x04, 0x00, 0x00, 0x00, 0xEB, 0x00])
+        jmpPatch = len(this.obj.code) - 1
+        this.obj.code[jzPatch] = (len(this.obj.code) - (jzPatch + 1)) & 255
+        this.emitLoadRodataRdi(this.strFalseOff)
+        this.emitBytes([0xBE, 0x05, 0x00, 0x00, 0x00])
+        this.obj.code[jmpPatch] = (len(this.obj.code) - (jmpPatch + 1)) & 255
+        this.emitBytes([0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.emitBytes([0xC9, 0xC3])
+
+        # __up_nb_print_float(rdi = f64 bit pattern): prints fixed 6-decimal format (trimming trailing zeros)
+        this.obj.defineSym("__up_nb_print_float", len(this.obj.code))
+        this.emitBytes([0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x30])
+        # mov [rbp-8], rdi; test rdi, rdi; jge fpos
+        this.emitBytes([0x48, 0x89, 0x7D, 0xF8, 0x48, 0x85, 0xFF, 0x7D, 0x00])
+        fjz = len(this.obj.code) - 1
+        # Negative: clear sign bit in [rbp-8] and print '-'
+        this.emitMovRaxImm64(9223372036854775807)
+        this.emitBytes([0x48, 0x21, 0x45, 0xF8]) # and [rbp-8], rax
+        this.emitLoadRodataRdi(this.strMinusOff)
+        this.emitBytes([0xBE, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.obj.code[fjz] = (len(this.obj.code) - (fjz + 1)) & 255
+        # Scale by 1000000.0 + 0.5 -> integer hundred-thousandths
+        this.emitBytes([0xF2, 0x0F, 0x10, 0x45, 0xF8]) # movsd xmm0, [rbp-8]
+        this.emitMovRaxImm64(4696837146684686336) # 1000000.0 in IEEE 754 f64
+        this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC8, 0xF2, 0x0F, 0x59, 0xC1]) # mulsd xmm0, xmm1
+        this.emitMovRaxImm64(4602678819172646912) # 0.5 in IEEE 754 f64
+        this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC8, 0xF2, 0x0F, 0x58, 0xC1]) # addsd xmm0, xmm1
+        this.emitBytes([0xF2, 0x48, 0x0F, 0x2C, 0xC0]) # cvttsd2si rax, xmm0
+        # Divide rax by 1000000 -> rax = intPart, rdx = fracPart
+        this.emitBytes([0x48, 0x31, 0xD2, 0xB9, 0x40, 0x42, 0x0F, 0x00, 0x48, 0xF7, 0xF1])
+        # Save fracPart in [rbp-16]; print intPart
+        this.emitBytes([0x48, 0x89, 0x55, 0xF0, 0x48, 0x89, 0xC7])
+        this.emitCallSym("__up_nb_print_int")
+        # Print '.'
+        this.emitLoadRodataRdi(this.strDotOff)
+        this.emitBytes([0xBE, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        # Format 6 digits of [rbp-16] into [rbp-32..rbp-27], trim trailing zeros (keep at least 1)
+        this.emitBytes([0x48, 0x8B, 0x45, 0xF0]) # mov rax, [rbp-16]
+        this.emitBytes([0x4C, 0x8D, 0x4D, 0xE5]) # lea r9, [rbp-27]
+        this.emitBytes([0x41, 0xBA, 0x0A, 0x00, 0x00, 0x00]) # mov r10d, 10
+        this.emitBytes([0xB9, 0x06, 0x00, 0x00, 0x00]) # mov ecx, 6
+        floop = len(this.obj.code)
+        this.emitBytes([0x31, 0xD2, 0x49, 0xF7, 0xF2, 0x80, 0xC2, 0x30, 0x41, 0x88, 0x11, 0x49, 0xFF, 0xC9, 0xFF, 0xC9, 0x75])
+        this.obj.emit8((floop - (len(this.obj.code) + 1)) & 255)
+        # Trim trailing '0' while len > 1: rcx = 6, r9 = rbp-32
+        this.emitBytes([0xB9, 0x06, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x4D, 0xE0])
+        tloop = len(this.obj.code)
+        this.emitBytes([0x48, 0x83, 0xF9, 0x01, 0x76, 0x00]) # cmp rcx, 1; jbe done_trim
+        tDone1 = len(this.obj.code) - 1
+        this.emitBytes([0x41, 0x80, 0x7C, 0x09, 0xFF, 0x30, 0x75, 0x00]) # cmp byte [r9+rcx-1], '0'; jne done_trim
+        tDone2 = len(this.obj.code) - 1
+        this.emitBytes([0x48, 0xFF, 0xC9, 0xEB]) # dec rcx; jmp tloop
+        this.obj.emit8((tloop - (len(this.obj.code) + 1)) & 255)
+        tEnd = len(this.obj.code)
+        this.obj.code[tDone1] = (tEnd - (tDone1 + 1)) & 255
+        this.obj.code[tDone2] = (tEnd - (tDone2 + 1)) & 255
+        # write(rbp-32, rcx, 1)
+        this.emitBytes([0x4C, 0x89, 0xCF, 0x48, 0x89, 0xCE, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.emitBytes([0xC9, 0xC3])
+
+        # __up_nb_streq(rdi=p1, rsi=l1, rdx=p2, rcx=l2) -> rax=0|1
+        this.obj.defineSym("__up_nb_streq", len(this.obj.code))
+        this.emitBytes([0x48, 0x39, 0xCE, 0x75, 0x00]) # cmp rsi, rcx; jne ret_false
+        sF1 = len(this.obj.code) - 1
+        this.emitBytes([0x48, 0x31, 0xC0]) # xor rax, rax (idx)
+        sloop = len(this.obj.code)
+        this.emitBytes([0x48, 0x39, 0xF0, 0x74, 0x00]) # cmp rax, rsi; je ret_true
+        sT1 = len(this.obj.code) - 1
+        this.emitBytes([0x44, 0x0F, 0xB6, 0x04, 0x07]) # movzx r8d, byte [rdi+rax]
+        this.emitBytes([0x44, 0x0F, 0xB6, 0x0C, 0x02]) # movzx r9d, byte [rdx+rax]
+        this.emitBytes([0x45, 0x39, 0xC8, 0x75, 0x00]) # cmp r8d, r9d; jne ret_false
+        sF2 = len(this.obj.code) - 1
+        this.emitBytes([0x48, 0xFF, 0xC0, 0xEB]) # inc rax; jmp sloop
+        this.obj.emit8((sloop - (len(this.obj.code) + 1)) & 255)
+        sFalseOff = len(this.obj.code)
+        this.emitBytes([0x31, 0xC0, 0xC3])
+        sTrueOff = len(this.obj.code)
+        this.emitBytes([0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3])
+        this.obj.code[sF1] = (sFalseOff - (sF1 + 1)) & 255
+        this.obj.code[sF2] = (sFalseOff - (sF2 + 1)) & 255
+        this.obj.code[sT1] = (sTrueOff - (sT1 + 1)) & 255
+
+        # __up_nb_fail_msg(rdi=buf, rsi=len): write to stderr + exit(1)
+        this.obj.defineSym("__up_nb_fail_msg", len(this.obj.code))
+        this.emitBytes([0xBA, 0x02, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.emitBytes([0xBF, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_exit")
+
+        # __up_nb_div0_fail()
+        this.obj.defineSym("__up_nb_div0_fail", len(this.obj.code))
+        this.emitLoadRodataRdi(this.strDiv0Off)
+        this.emitBytes([0xBE, 0x20, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_fail_msg")
+
+        # __up_nb_mod0_fail()
+        this.obj.defineSym("__up_nb_mod0_fail", len(this.obj.code))
+        this.emitLoadRodataRdi(this.strMod0Off)
+        this.emitBytes([0xBE, 0x1E, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_fail_msg")
+    }
+
+    ## Pop LHS into rcx, compare with RHS in rax, and set rax = 0|1 using x86-64 `setcc`.
+    func emitIntCmp(setcc: int) -> nil {
+        this.emitBytes([0x59, 0x48, 0x39, 0xC1, 0x0F, setcc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0])
+    }
+
+    ## Pop LHS f64 bits into xmm0, move RHS into xmm1, apply scalar SSE2 op, return bits in rax.
+    func emitFloatBin(opByte: int) -> nil {
+        this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8])
+        this.emitBytes([0xF2, 0x0F, opByte, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0])
+    }
+
+    ## Emit x86-64 machine code for a single Native IR function `fn`.
+    func emitFunc(fn: NbFunc) -> nil {
+        this.obj.defineSym(fn.name, len(this.obj.code))
+        frameBytes = fn.slotCount * 8
+        if frameBytes % 16 != 0 { frameBytes += 8 }
+        if frameBytes < 16 { frameBytes = 16 }
+        # Prologue: push rbp; mov rbp, rsp; sub rsp, frameBytes
+        this.emitBytes([0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC])
+        this.obj.emit32(frameBytes)
+        # Save incoming register parameters (rdi, rsi, rdx, rcx, r8, r9) to local slots 0..paramCount-1
+        for pi in range(fn.paramCount) {
+            disp = -8 * (pi + 1)
+            if pi == 0 { this.emitBytes([0x48, 0x89, 0xBD]); this.obj.emit32(disp) }
+            else if pi == 1 { this.emitBytes([0x48, 0x89, 0xB5]); this.obj.emit32(disp) }
+            else if pi == 2 { this.emitBytes([0x48, 0x89, 0x95]); this.obj.emit32(disp) }
+            else if pi == 3 { this.emitBytes([0x48, 0x89, 0x8D]); this.obj.emit32(disp) }
+            else if pi == 4 { this.emitBytes([0x4C, 0x89, 0x85]); this.obj.emit32(disp) }
+            else if pi == 5 { this.emitBytes([0x4C, 0x89, 0x8D]); this.obj.emit32(disp) }
+        }
+
+        lblOffs = List<int>()
+        for li in range(fn.labelCount) { lblOffs.push(-1) }
+        fixPos = List<int>()
+        fixLbl = List<int>()
+
+        for ii in range(len(fn.insts)) {
+            ins = fn.insts[ii]
+            op = ins.op
+            if op == NbOp.Label {
+                lblOffs[ins.a] = len(this.obj.code)
+            } else if op == NbOp.ImmInt {
+                this.emitMovRaxImm64(ins.a)
+            } else if op == NbOp.ImmStr {
+                roOff = this.obj.strOffsets[ins.a]
+                this.emitLoadRodataRax(roOff)
+                this.emitMovRdxImm64(ins.b)
+            } else if op == NbOp.LoadLocal {
+                this.emitLoadLocalRax(ins.a)
+            } else if op == NbOp.StoreLocal {
+                this.emitStoreLocalRax(ins.a)
+            } else if op == NbOp.LoadStrLocal {
+                this.emitLoadLocalRax(ins.a)
+                this.emitLoadLocalRdx(ins.a + 1)
+            } else if op == NbOp.StoreStrLocal {
+                this.emitStoreLocalRax(ins.a)
+                this.emitStoreLocalRdx(ins.a + 1)
+            } else if op == NbOp.Push {
+                this.obj.emit8(0x50) # push rax
+            } else if op == NbOp.Pop {
+                this.obj.emit8(0x59) # pop rcx
+            } else if op == NbOp.PushStr {
+                this.emitBytes([0x50, 0x52]) # push rax; push rdx
+            } else if op == NbOp.Add {
+                this.emitBytes([0x59, 0x48, 0x01, 0xC8])
+            } else if op == NbOp.Sub {
+                this.emitBytes([0x59, 0x48, 0x29, 0xC1, 0x48, 0x89, 0xC8])
+            } else if op == NbOp.Mul {
+                this.emitBytes([0x59, 0x48, 0x0F, 0xAF, 0xC1])
+            } else if op == NbOp.Div {
+                # Check divisor != 0 before idiv
+                this.emitBytes([0x59, 0x48, 0x85, 0xC0, 0x75, 0x05])
+                this.emitCallSym("__up_nb_div0_fail")
+                this.emitBytes([0x49, 0x89, 0xC0, 0x48, 0x89, 0xC8, 0x48, 0x99, 0x49, 0xF7, 0xF8])
+            } else if op == NbOp.Mod {
+                this.emitBytes([0x59, 0x48, 0x85, 0xC0, 0x75, 0x05])
+                this.emitCallSym("__up_nb_mod0_fail")
+                this.emitBytes([0x49, 0x89, 0xC0, 0x48, 0x89, 0xC8, 0x48, 0x99, 0x49, 0xF7, 0xF8, 0x48, 0x89, 0xD0])
+            } else if op == NbOp.And {
+                this.emitBytes([0x59, 0x48, 0x21, 0xC8])
+            } else if op == NbOp.Or {
+                this.emitBytes([0x59, 0x48, 0x09, 0xC8])
+            } else if op == NbOp.Xor {
+                this.emitBytes([0x59, 0x48, 0x31, 0xC8])
+            } else if op == NbOp.Shl {
+                this.emitBytes([0x59, 0x48, 0x91, 0x48, 0xD3, 0xE0])
+            } else if op == NbOp.Shr {
+                this.emitBytes([0x59, 0x48, 0x91, 0x48, 0xD3, 0xF8])
+            } else if op == NbOp.Neg {
+                this.emitBytes([0x48, 0xF7, 0xD8])
+            } else if op == NbOp.Not {
+                this.emitBytes([0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0])
+            } else if op == NbOp.CmpEq { this.emitIntCmp(0x94) }
+            else if op == NbOp.CmpNe { this.emitIntCmp(0x95) }
+            else if op == NbOp.CmpLt { this.emitIntCmp(0x9C) }
+            else if op == NbOp.CmpLe { this.emitIntCmp(0x9E) }
+            else if op == NbOp.CmpGt { this.emitIntCmp(0x9F) }
+            else if op == NbOp.CmpGe { this.emitIntCmp(0x9D) }
+            else if op == NbOp.FAdd { this.emitFloatBin(0x58) }
+            else if op == NbOp.FSub { this.emitFloatBin(0x5C) }
+            else if op == NbOp.FMul { this.emitFloatBin(0x59) }
+            else if op == NbOp.FDiv { this.emitFloatBin(0x5E) }
+            else if op == NbOp.FNeg {
+                this.emitMovRcxImm64(-9223372036854775807 - 1)
+                this.emitBytes([0x48, 0x31, 0xC8])
+            } else if op == NbOp.FAbs {
+                this.emitMovRcxImm64(9223372036854775807)
+                this.emitBytes([0x48, 0x21, 0xC8])
+            } else if op == NbOp.FSqrt {
+                this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xF2, 0x0F, 0x51, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0])
+            } else if op == NbOp.ItoF {
+                this.emitBytes([0xF2, 0x48, 0x0F, 0x2A, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0])
+            } else if op == NbOp.FtoI {
+                this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xF2, 0x48, 0x0F, 0x2C, 0xC0])
+            } else if op == NbOp.FCmpEq {
+                this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x94, 0xC0, 0x0F, 0x9B, 0xC2, 0x20, 0xD0, 0x48, 0x0F, 0xB6, 0xC0])
+            } else if op == NbOp.FCmpNe {
+                this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x95, 0xC0, 0x0F, 0x9A, 0xC2, 0x08, 0xD0, 0x48, 0x0F, 0xB6, 0xC0])
+            } else if op == NbOp.FCmpLt {
+                this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x2E, 0xC8, 0x0F, 0x97, 0xC0, 0x48, 0x0F, 0xB6, 0xC0])
+            } else if op == NbOp.FCmpLe {
+                this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x2E, 0xC8, 0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0])
+            } else if op == NbOp.FCmpGt {
+                this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x97, 0xC0, 0x48, 0x0F, 0xB6, 0xC0])
+            } else if op == NbOp.FCmpGe {
+                this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0])
+            } else if op == NbOp.StrEq || op == NbOp.StrNe {
+                # RHS in (rax=p2, rdx=l2); stack top has l1 then p1
+                # mov rcx, rdx; mov rdx, rax; pop rsi; pop rdi; call __up_nb_streq
+                this.emitBytes([0x48, 0x89, 0xD1, 0x48, 0x89, 0xC2, 0x5E, 0x5F])
+                this.emitCallSym("__up_nb_streq")
+                if op == NbOp.StrNe {
+                    this.emitBytes([0x48, 0x83, 0xF0, 0x01]) # xor rax, 1
+                }
+            } else if op == NbOp.StrLen {
+                this.emitBytes([0x48, 0x89, 0xD0]) # mov rax, rdx
+            } else if op == NbOp.StrByteAt {
+                # index in rax; stack has len then ptr -> pop rdx; pop rcx; movzx rax, byte [rcx+rax]
+                this.emitBytes([0x5A, 0x59, 0x48, 0x0F, 0xB6, 0x04, 0x01])
+            } else if op == NbOp.Jmp {
+                this.obj.emit8(0xE9)
+                fixPos.push(len(this.obj.code))
+                fixLbl.push(ins.a)
+                this.obj.emit32(0)
+            } else if op == NbOp.Jz {
+                this.emitBytes([0x48, 0x85, 0xC0, 0x0F, 0x84])
+                fixPos.push(len(this.obj.code))
+                fixLbl.push(ins.a)
+                this.obj.emit32(0)
+            } else if op == NbOp.Jnz {
+                this.emitBytes([0x48, 0x85, 0xC0, 0x0F, 0x85])
+                fixPos.push(len(this.obj.code))
+                fixLbl.push(ins.a)
+                this.obj.emit32(0)
+            } else if op == NbOp.Call {
+                # Pop args in reverse order into r9, r8, rcx, rdx, rsi, rdi
+                k = ins.a - 1
+                while k >= 0 {
+                    if k == 5 { this.emitBytes([0x41, 0x59]) }
+                    else if k == 4 { this.emitBytes([0x41, 0x58]) }
+                    else if k == 3 { this.obj.emit8(0x59) }
+                    else if k == 2 { this.obj.emit8(0x5A) }
+                    else if k == 1 { this.obj.emit8(0x5E) }
+                    else if k == 0 { this.obj.emit8(0x5F) }
+                    k -= 1
+                }
+                this.emitCallSym(ins.s)
+            } else if op == NbOp.Ret || op == NbOp.RetVoid {
+                this.emitBytes([0xC9, 0xC3])
+            } else if op == NbOp.PrintInt {
+                this.emitBytes([0x48, 0x89, 0xC7])
+                this.emitCallSym("__up_nb_print_int")
+            } else if op == NbOp.PrintFloat {
+                this.emitBytes([0x48, 0x89, 0xC7])
+                this.emitCallSym("__up_nb_print_float")
+            } else if op == NbOp.PrintBool {
+                this.emitBytes([0x48, 0x89, 0xC7])
+                this.emitCallSym("__up_nb_print_bool")
+            } else if op == NbOp.PrintStr {
+                # rax=ptr, rdx=len -> rdi=ptr, rsi=len, rdx=1
+                this.emitBytes([0x48, 0x89, 0xC7, 0x48, 0x89, 0xD6, 0xBA, 0x01, 0x00, 0x00, 0x00])
+                this.emitCallSym("__up_nb_write")
+            } else if op == NbOp.PrintSpace {
+                this.emitLoadRodataRdi(this.strSpaceOff)
+                this.emitBytes([0xBE, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+                this.emitCallSym("__up_nb_write")
+            } else if op == NbOp.PrintNl {
+                this.emitLoadRodataRdi(this.strNlOff)
+                this.emitBytes([0xBE, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+                this.emitCallSym("__up_nb_write")
+            } else if op == NbOp.AssertTrue {
+                # test rax, rax; jnz skip; rdi = rodata[ins.a], rsi = ins.b, call __up_nb_fail_msg
+                this.emitBytes([0x48, 0x85, 0xC0, 0x75, 0x00])
+                jnzPatch = len(this.obj.code) - 1
+                this.emitLoadRodataRdi(this.obj.strOffsets[ins.a])
+                this.obj.emit8(0xBE)
+                this.obj.emit32(ins.b)
+                this.emitCallSym("__up_nb_fail_msg")
+                this.obj.code[jnzPatch] = (len(this.obj.code) - (jnzPatch + 1)) & 255
+            } else if op == NbOp.Exit {
+                this.emitBytes([0x48, 0x89, 0xC7])
+                this.emitCallSym("__up_nb_exit")
+            }
+        }
+
+        for fi in range(len(fixPos)) {
+            pos = fixPos[fi]
+            tgt = lblOffs[fixLbl[fi]]
+            if tgt >= 0 {
+                this.obj.patch32(pos, tgt - (pos + 4))
+            }
+        }
+    }
+}
+
+## Compile Native IR `prog` directly into an x86-64 `NbObject` for `osName` (`linux` or `windows`).
+func nbEmitX64Program(prog: NbProgram, osName: str) -> NbObject {
+    em = NbX64Emitter(osName)
+    nbPopulateRodata(em.obj, prog)
+    em.emitRuntimeHelpers(prog.entryFunc)
+    for i in range(len(prog.funcs)) {
+        em.emitFunc(prog.funcs[i])
+    }
+    return em.obj
+}
+

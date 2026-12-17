@@ -43,15 +43,7 @@ declare i64 @recvfrom(i32, ptr, i64, i32, ptr, ptr)
 @up_g_log_level = internal global i64 1, align 8
 
 ; === Math module ===
-define internal double @up_math_pi() alwaysinline nounwind {
-entry:
-  ret double 3.14159265358979323846
-}
-
-define internal double @up_math_e() alwaysinline nounwind {
-entry:
-  ret double 2.71828182845904523536
-}
+; @up_math_pi and @up_math_e migrated to `runtime/up/math_core.up` -> `runtime/selfhost_up.ll` (v0.3.0).
 
 define internal double @up_math_sin(double %x) alwaysinline nounwind {
 entry:
@@ -155,34 +147,7 @@ entry:
   ret double %r
 }
 
-define internal i1 @up_math_isnan(double %x) alwaysinline nounwind {
-entry:
-  %r = fcmp uno double %x, %x
-  ret i1 %r
-}
-
-define internal i1 @up_math_isinf(double %x) alwaysinline nounwind {
-entry:
-  %ax = call double @llvm.fabs.f64(double %x)
-  %r = fcmp oeq double %ax, 0x7FF0000000000000
-  ret i1 %r
-}
-
-define internal i1 @up_math_isfinite(double %x) alwaysinline nounwind {
-entry:
-  %ax = call double @llvm.fabs.f64(double %x)
-  %r = fcmp olt double %ax, 0x7FF0000000000000
-  ret i1 %r
-}
-
-define internal double @up_math_clamp(double %x, double %lo, double %hi) alwaysinline nounwind {
-entry:
-  %c1 = fcmp olt double %x, %lo
-  %t1 = select i1 %c1, double %lo, double %x
-  %c2 = fcmp ogt double %t1, %hi
-  %r = select i1 %c2, double %hi, double %t1
-  ret double %r
-}
+; @up_math_isnan, @up_math_isinf, @up_math_isfinite, @up_math_clamp migrated to `runtime/up/math_core.up` -> `runtime/selfhost_up.ll` (v0.3.0).
 
 ; === Strings module ===
 define internal ptr @up_strings_join(i64 %list_h, ptr %sep) {

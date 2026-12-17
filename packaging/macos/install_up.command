@@ -50,7 +50,8 @@ fi
 
 # Populate the versioned toolchain store ($UP_HOME/versions/<ver>) to match install.sh
 VER_DIR=""
-if [ -n "$VER" ] && [ "$VER" != "@UP_VERSION@" ]; then
+UNREPLACED_VER="@""UP_VERSION@"
+if [ -n "$VER" ] && [ "$VER" != "$UNREPLACED_VER" ]; then
     VER_DIR="$TARGET_SHARE/versions/$VER"
     mkdir -p "$VER_DIR/bin"
     install_fresh_file "$SRC_DIR/bin/up" "$VER_DIR/bin/up" 755

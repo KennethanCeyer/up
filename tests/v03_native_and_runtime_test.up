@@ -1,0 +1,429 @@
+# Comprehensive v0.3.0 tests: built-in -O0 native backend (x86-64 + ARM64 + ELF/Mach-O/PE linker),
+# self-hosted runtime migration (`runtime/up/*.up` + `up build-runtime`), http-only `@recv/@send`
+# regression test, and cross-platform coverage hardening.
+
+import os
+import io
+import file
+import process
+import math
+import path
+import strings
+import crypto
+import http
+import loaderParseWithImports from loader
+import TypeChecker from types
+import irFindRuntimeDir, irResolveExePath, irExtractRefs, irExtractUpRefs, irMakeDeclareFromDef, irPruneRuntime, irBuildSplitRuntime from ir_prune
+import rtStrGt, rtSortStrings, rtDiscoverUpModules, rtCompileModulesToIr, rtCountExportedDefs, rtBuildRuntimeCli from rt_compile
+import NbLowerer, NbOp, nbFloatToBits, nbParseIntLit, nbIsSimpleType from native_ir
+import NbObject, NbRelocKind, nbBufPushU16Le, nbBufPushU32Be, nbAlignUp from native_obj
+import nbEmitX64Program from native_x64
+import nbEmitArm64Program from native_arm64
+import nbReadU32Le, nbMergeObjects, nbEmitElf64Obj, nbLinkElf64Exe, nbLinkMachO64Arm64Exe, nbLinkPe64Exe, nbSha256Bytes, nbHostPlatform, nbHostArch, nbParseTargetPair, nbTryCompileAndLink, nbBackendSummary from native_link
+import compBuildCached, compBuildNativeFile, compEmitIrForTarget, compHostPlatform, compShellQuote from compiler
+import llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline from llvm_backend
+import trCountLines, trStrLess, trDiscoverFiles, trCanonCovPath, trIsExternalCovPath, trIsTestCovPath, trCovIsExcluded, trPrintCoverageHelp, trRunCoverageCli from test_runner
+
+func v03ResolveUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" { return envBin }
+    if compHostPlatform() == "windows" {
+        wOut = process.capture("where up 2>NUL")
+        wLines = wOut.split("\n")
+        if len(wLines) > 0 && wLines[0].trim() != "" { return wLines[0].trim() }
+        return "up.exe"
+    }
+    p = process.capture("command -v up 2>/dev/null").trim()
+    if p != "" { return p }
+    return "up"
+}
+
+func v03TmpDir(tag: str) -> str {
+    base = os.env("TEMP")
+    if base == "" { base = os.env("TMPDIR") }
+    if base == "" { base = "/tmp" }
+    norm = base.replace("\\", "/")
+    while len(norm) > 1 && norm.endsWith("/") {
+        norm = norm.slice(0, len(norm) - 1)
+    }
+    d = norm + "/up_v03_" + tag + "_" + str(os.pid())
+    file.mkdirAll(d)
+    return d
+}
+
+test "v0.3 self-hosted runtime migration: runtime/up/*.up compiler and migrated intrinsics" {
+    assert(rtStrGt("b", "a"))
+    assert(!rtStrGt("a", "b"))
+    assert(rtStrGt("ab", "a"))
+    assert(!rtStrGt("a", "a"))
+    sorted = rtSortStrings(["str_core.up", "bits.up", "path_core.up", "math_core.up", "hash_core.up"])
+    assert(sorted[0] == "bits.up")
+    assert(sorted[4] == "str_core.up")
+
+    rdir = irFindRuntimeDir()
+    mods = rtDiscoverUpModules(rdir)
+    assert(len(mods) >= 5)
+    assert(len(rtDiscoverUpModules(rdir + "/nonexistent_dir_xyz")) == 0)
+
+    ir = rtCompileModulesToIr(rdir)
+    assert(ir.contains("define internal i64 @up_bits_popcount("))
+    assert(ir.contains("define internal double @up_math_pi("))
+    assert(ir.contains("define internal ptr @up_path_join("))
+    assert(ir.contains("define internal ptr @up_strings_repeat("))
+    assert(ir.contains("define internal i1 @up_crypto_const_eq("))
+    assert(rtCountExportedDefs(ir) >= 30)
+
+    # Verify CLI --check against committed runtime/selfhost_up.ll and custom -o output
+    assert(rtBuildRuntimeCli(["--check", "--dir", rdir], 0) == 0)
+    td = v03TmpDir("rt")
+    outLl = td + "/test_selfhost.ll"
+    assert(rtBuildRuntimeCli(["--dir", rdir, "-o", outLl], 0) == 0)
+    assert(rtBuildRuntimeCli(["--check", "--dir", rdir, "-o", outLl], 0) == 0)
+    file.writeAll(outLl, "; stale\n")
+    assert(rtBuildRuntimeCli(["--check", "--dir", rdir, "-o", outLl], 0) == 1)
+    assert(rtBuildRuntimeCli(["--check", "--dir", rdir, "-o", td + "/missing.ll"], 0) == 1)
+    assert(rtBuildRuntimeCli(["--dir", td + "/no_up_dir"], 0) == 1)
+
+    # Exercise all migrated runtime/up/*.up functions directly
+    z0 = 0
+    neg1 = -1
+    alt = 0x5555555555555555
+    one = 1
+    bit40 = 1 << 40
+    v32 = 32
+    assert(z0.countOnes() == 0)
+    assert(neg1.countOnes() == 64)
+    assert(alt.countOnes() == 32)
+    assert(z0.leadingZeros() == 64)
+    assert(one.leadingZeros() == 63)
+    assert(neg1.leadingZeros() == 0)
+    assert(z0.trailingZeros() == 64)
+    assert(one.trailingZeros() == 0)
+    assert(bit40.trailingZeros() == 40)
+    assert(one.rotateLeft(0) == 1)
+    assert(one.rotateLeft(5) == 32)
+    assert(v32.rotateRight(0) == 32)
+    assert(v32.rotateRight(5) == 1)
+    sw = 0x0102030405060708
+    assert(sw.swapBytes() == 0x0807060504030201)
+
+    assert(math.pi() > 3.14 && math.pi() < 3.15)
+    assert(math.e() > 2.71 && math.e() < 2.72)
+    assert(math.clamp(-5.0, 0.0, 10.0) == 0.0)
+    assert(math.clamp(25.0, 0.0, 10.0) == 10.0)
+    assert(math.clamp(4.5, 0.0, 10.0) == 4.5)
+    assert(isFinite(1.5))
+    assert(!isNaN(1.5))
+    assert(!isInf(1.5))
+
+    assert(path.join("a", "b") == "a/b")
+    assert(path.join("", "b") == "b")
+    assert(path.join("a", "") == "a")
+    assert(path.join("a/", "b") == "a/b")
+    assert(path.base("/x/y/z.up") == "z.up")
+    assert(path.base("") == ".")
+    assert(path.base("plain") == "plain")
+    assert(path.dir("/x/y/z.up") == "/x/y")
+    assert(path.dir("/top") == "/")
+    assert(path.dir("plain") == ".")
+    assert(path.dir("") == ".")
+    assert(path.ext("foo.bar.up") == ".up")
+    assert(path.ext("dir.x/noext") == "")
+    assert(path.ext("") == "")
+    assert(path.isAbs("/etc/hosts"))
+    assert(!path.isAbs("rel/path"))
+    assert(!path.isAbs(""))
+
+    assert(strings.join(["a", "b", "c"], "-") == "a-b-c")
+    assert(strings.join(List<str>(), ",") == "")
+    assert(strings.repeat("ab", 3) == "ababab")
+    assert(strings.repeat("ab", 0) == "")
+    assert(strings.padLeft("7", 4, "0") == "0007")
+    assert(strings.padLeft("12345", 3, "0") == "12345")
+    assert(strings.padLeft("x", 3, "") == "  x")
+    assert(strings.padRight("7", 4, ".") == "7...")
+    assert(strings.padRight("12345", 3, ".") == "12345")
+    assert(strings.padRight("x", 3, "") == "x  ")
+
+    assert(crypto.constEq("secret123", "secret123"))
+    assert(!crypto.constEq("secret123", "secret124"))
+    assert(!crypto.constEq("short", "longer"))
+}
+
+test "v0.3 native -O0 backend: x86-64, ARM64, ELF64, Mach-O CodeSig, PE32+, and multi-object linker" {
+    assert(nbBackendSummary().contains("native-o0"))
+    assert(nbParseIntLit("0x2A") == 42)
+    assert(nbParseIntLit("0b101010") == 42)
+    assert(nbParseIntLit("0o52") == 42)
+    assert(nbParseIntLit("1_000") == 1000)
+    assert(nbFloatToBits(1.0) == 4607182418800017408)
+    assert(nbIsSimpleType("int") && nbIsSimpleType("float") && nbIsSimpleType("bool") && nbIsSimpleType("str"))
+    assert(!nbIsSimpleType("List<int>"))
+    assert(nbAlignUp(17, 16) == 32)
+    assert(nbAlignUp(32, 16) == 32)
+
+    # Verify binary-safe SHA-256 on empty and "abc"
+    hEmpty = nbSha256Bytes(List<int>(), 0, 0)
+    assert(len(hEmpty) == 32 && hEmpty[0] == 0xE3 && hEmpty[1] == 0xB0)
+    hAbc = nbSha256Bytes([97, 98, 99], 0, 3)
+    assert(hAbc[0] == 0xBA && hAbc[1] == 0x78 && hAbc[2] == 0x16)
+
+    # Verify target parsing
+    assert(len(nbParseTargetPair("x86_64-linux")) == 2)
+    assert(len(nbParseTargetPair("aarch64-linux")) == 2)
+    assert(len(nbParseTargetPair("aarch64-macos")) == 2)
+    assert(len(nbParseTargetPair("x86_64-windows")) == 2)
+    assert(len(nbParseTargetPair("wasm32-wasi")) == 0)
+    assert(len(nbParseTargetPair("aarch64-windows")) == 0)
+    assert(len(nbParseTargetPair("x86_64-macos")) == 0)
+
+    progSrc = """
+import os
+import math
+
+func fib(n: int) -> int {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+func mix(a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+    r = ((a + b) * c - d) / 2 + (e % 3)
+    r = (r & 255) | (f ^ 3)
+    r = (r << 1) >> 1
+    return r
+}
+
+func fltOps(x: float, y: float) -> float {
+    z = (x + y) * 2.0 - (x / y)
+    z += 1.0
+    z -= 0.5
+    z *= 2.0
+    z /= 2.0
+    return math.sqrt(abs(-z))
+}
+
+func main() {
+    print("v03", fib(12), mix(10, 4, 3, 2, 11, 5))
+    s = 0
+    k = 0
+    while k < 10 {
+        k += 1
+        if k == 3 { continue }
+        if k == 8 { break }
+        s += k
+    }
+    acc = 0
+    for i in range(1, 6) {
+        acc += i
+    }
+    acc -= 1; acc *= 2; acc /= 2; acc %= 100; acc &= 63; acc |= 1; acc ^= 2; acc <<= 1; acc >>= 1
+    f1 = fltOps(4.0, 2.0)
+    f2 = float(5) + 0.25
+    i2 = int(f2)
+    cmpOk = (f2 > 5.0) && (f2 >= 5.25) && (f2 < 6.0) && (f2 <= 5.25) && (f2 == 5.25) && (f2 != 4.0)
+    logicOk = (!false) && ((1 == 1) || (1 == 2)) && (1 != 2) && (1 < 2) && (2 <= 2) && (3 > 2) && (3 >= 3)
+    ter = cmpOk ? 77 : 0
+    s1 = "alpha"
+    s2 = "alpha"
+    strOk = (s1 == s2) && (s1 != "beta") && (len(s1) == 5) && (s1.byteAt(0) == 97)
+    negF = -1.5
+    print(s, acc, i2, ter, cmpOk, logicOk, strOk, abs(-9), min(4, 9), max(4, 9), negF, f1 > 3.0)
+    assert(cmpOk && logicOk && strOk)
+    _ = ~0
+    if false { os.exit(2) }
+}
+"""
+    p = loaderParseWithImports("<nb_test.up>", progSrc)
+    assert(len(p.errs) == 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assert(len(tc.errs) == 0)
+
+    low = NbLowerer(p, tc)
+    prog = low.lowerProgram()
+    assert(low.ok)
+
+    # 1. Emit & verify ELF64 x86-64 executable + ELF64 .o + multi-object merge
+    x64Linux = nbEmitX64Program(prog, "linux")
+    objElf = nbEmitElf64Obj(x64Linux)
+    assert(objElf[0] == 0x7F && objElf[1] == 69 && objElf[2] == 76 && objElf[3] == 70)
+    assert(objElf[16] == 1 && objElf[18] == 62) # ET_REL, EM_X86_64
+
+    oA = NbObject("x86_64", "linux"); oA.defineSym("a", 0); oA.emit8(0xC3)
+    oB = NbObject("x86_64", "linux"); oB.defineSym("b", 0); oB.emit8(0xC3); _ = oB.addRodataStr("hi")
+    merged = nbMergeObjects([oA, oB])
+    assert(merged.syms.has("a") && merged.syms.has("b") && merged.syms["b"] >= 16)
+
+    exeX64 = nbLinkElf64Exe(x64Linux)
+    assert(exeX64[0] == 0x7F && exeX64[16] == 2 && exeX64[18] == 62) # ET_EXEC, EM_X86_64
+
+    # 2. Emit & verify ELF64 AArch64 executable
+    a64Linux = nbEmitArm64Program(prog, "linux")
+    exeA64 = nbLinkElf64Exe(a64Linux)
+    assert(exeA64[0] == 0x7F && exeA64[16] == 2 && exeA64[18] == 183) # ET_EXEC, EM_AARCH64
+
+    # 3. Emit & verify Mach-O 64-bit arm64 executable with ad-hoc SHA-256 LC_CODE_SIGNATURE
+    a64Mac = nbEmitArm64Program(prog, "macos")
+    exeMac = nbLinkMachO64Arm64Exe(a64Mac)
+    assert(nbReadU32Le(exeMac, 0) == 0xFEEDFACF) # MH_MAGIC_64
+    assert(nbReadU32Le(exeMac, 4) == 0x0100000C) # CPU_TYPE_ARM64
+    assert(nbReadU32Le(exeMac, 12) == 2)         # MH_EXECUTE
+
+    # 4. Emit & verify PE32+ x86-64 executable with kernel32.dll IAT
+    x64Win = nbEmitX64Program(prog, "windows")
+    exeWin = nbLinkPe64Exe(x64Win)
+    assert(exeWin[0] == 0x4D && exeWin[1] == 0x5A) # MZ
+    assert(exeWin[0x40] == 80 && exeWin[0x41] == 69) # PE\0\0
+    assert(exeWin[0x58] == 0x0B && exeWin[0x59] == 0x02) # PE32+ magic
+
+    # 5. Execute native -O0 binary on host OS and confirm byte-for-byte stdout parity with LLVM -O2!
+    td = v03TmpDir("exec")
+    srcPath = td + "/parity.up"
+    file.writeAll(srcPath, progSrc)
+    natBin = td + "/parity_nat"
+    llvmBin = td + "/parity_llvm"
+    if nbHostPlatform() == "windows" {
+        natBin = natBin + ".exe"
+        llvmBin = llvmBin + ".exe"
+    }
+    assert(compBuildNativeFile(srcPath, progSrc, natBin, "") == 0)
+    assert(compBuildCached(srcPath, progSrc, llvmBin, "2", "", "", 0, true) == 0)
+
+    natOut = ""
+    llvmOut = ""
+    if compHostPlatform() == "windows" {
+        natOut = process.capture("\"" + natBin.replace("/", "\\") + "\"").replace("\r", "")
+        llvmOut = process.capture("\"" + llvmBin.replace("/", "\\") + "\"").replace("\r", "")
+    } else {
+        natOut = process.capture(compShellQuote(natBin))
+        llvmOut = process.capture(compShellQuote(llvmBin))
+    }
+    assert(natOut == llvmOut)
+    assert(natOut.contains("v03 144"))
+    assert(natOut.contains("-1.5 true"))
+
+    # 6. Verify test-block synthesis and ineligible-program fallback
+    testSrc = "test \"nb math\" {\n    assert(2 + 3 == 5)\n}\n"
+    pT = loaderParseWithImports("<nb_t.up>", testSrc)
+    tcT = TypeChecker(pT); tcT.checkProgram()
+    tBin = td + "/t_nat"
+    if nbHostPlatform() == "windows" { tBin = tBin + ".exe" }
+    assert(nbTryCompileAndLink(pT, tcT, tBin, "", true) == 0)
+
+    ineligSrc = "class Box { v: int }\nfunc main() { b = Box(1); print(b.v) }\n"
+    pI = loaderParseWithImports("<nb_in.up>", ineligSrc)
+    tcI = TypeChecker(pI); tcI.checkProgram()
+    assert(nbTryCompileAndLink(pI, tcI, td + "/no", "", false) == -2)
+    assert(nbTryCompileAndLink(pI, tcI, td + "/no", "", true) == 1)
+    assert(nbTryCompileAndLink(p, tc, td + "/no", "wasm32", false) == -2)
+    assert(nbTryCompileAndLink(p, tc, td + "/no", "wasm32", true) == 1)
+    assert(len(nbMergeObjects(List<NbObject>()).code) == 0)
+
+    # Verify custom assert message, div-by-zero, and mod-by-zero traps in native -O0
+    trapSrcs = [
+        "func main() { x = 10; y = 0; print(x / y) }\n",
+        "func main() { x = 10; y = 0; print(x % y) }\n",
+        "func main() { assert false, \"custom native trap\" }\n"
+    ]
+    trapWants = ["division by zero", "modulo by zero", "custom native trap"]
+    for ti in range(len(trapSrcs)) {
+        tp = td + "/trap_" + str(ti) + ".up"
+        tb = td + "/trap_" + str(ti)
+        if nbHostPlatform() == "windows" { tb = tb + ".exe" }
+        file.writeAll(tp, trapSrcs[ti])
+        assert(compBuildNativeFile(tp, trapSrcs[ti], tb, "") == 0)
+        ef = td + "/trap_" + str(ti) + ".err"
+        rcT = 0
+        if compHostPlatform() == "windows" {
+            rcT = process.exec("call \"" + tb.replace("/", "\\") + "\" >NUL 2>\"" + ef.replace("/", "\\") + "\"")
+        } else {
+            rcT = process.exec(compShellQuote(tb) + " >/dev/null 2>" + compShellQuote(ef))
+        }
+        assert(rcT != 0)
+        assert(file.readAll(ef).contains(trapWants[ti]))
+    }
+
+    # Exercise native_ir eligibility fallback branches cleanly
+    fallbacks = [
+        "import json\nfunc main() { _ = json.parse(\"{}\") }\n",
+        "func f(a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> int { return a }\nfunc main() { print(f(1,2,3,4,5,6,7)) }\n",
+        "func f(s: str) -> str { return s }\nfunc main() { print(f(\"x\")) }\n",
+        "func main() { xs = [1, 2]; for x in xs { print(x) } }\n",
+        "func main() { m = \"dyn\"; assert false, m }\n",
+        "func main() { s = \"a\" + \"b\"; print(s) }\n",
+        "func main() { print(min(1.0, 2.0)) }\n"
+    ]
+    for fi in range(len(fallbacks)) {
+        pf = loaderParseWithImports("<nb_fb_" + str(fi) + ".up>", fallbacks[fi])
+        tcf = TypeChecker(pf); tcf.checkProgram()
+        lf = NbLowerer(pf, tcf)
+        _ = lf.lowerProgram()
+        assert(!lf.ok)
+    }
+}
+
+test "v0.3 regression: http-only import declares @recv/@send cleanly + cross-platform ir_prune/llvm coverage" {
+    # Regression for upterm Linux/macOS CI: program importing ONLY `http` (no `net.*`) must emit valid LLVM IR with @recv and @send declared
+    httpOnlySrc = "import http\nfunc main() {\n    s = http.bind(\"127.0.0.1\", 0)\n    s.close()\n}\n"
+    ir = compEmitIrForTarget("<http_only.up>", httpOnlySrc, "", "", 0)
+    assert(ir.contains("declare i64 @recv(i32, ptr, i64, i32)"))
+    assert(ir.contains("declare i64 @send(i32, ptr, i64, i32)"))
+    assert(ir.contains("@up_http_bind"))
+
+    # Cross-platform coverage hardening for ir_prune.up and llvm_backend.up (keeps Windows >=95.5%)
+    assert(irResolveExePath() != "")
+    refs = irExtractRefs("call void @up_foo() call void @u_bar()")
+    assert(len(refs) >= 2)
+    upRefs = irExtractUpRefs("call void @up_foo() call void @u_bar()")
+    assert(len(upRefs) == 1 && upRefs[0] == "@up_foo")
+    d1 = irMakeDeclareFromDef("define internal i64 @up_demo(i64 %x, ptr %p) cold noreturn nounwind returns_twice memory(read) {")
+    assert(d1.startsWith("declare i64 @up_demo(i64, ptr)"))
+    assert(d1.contains("cold") && d1.contains("noreturn") && d1.contains("nounwind"))
+    d2 = irMakeDeclareFromDef("define dso_local void @up_demo2() {")
+    assert(d2 == "declare void @up_demo2()")
+    assert(irMakeDeclareFromDef("invalid") == "")
+
+    pruned = irPruneRuntime("call i64 @up_bits_popcount(i64 7)", false)
+    assert(pruned.contains("@up_bits_popcount"))
+    splitRt = irBuildSplitRuntime("call i64 @up_bits_popcount(i64 7)", false)
+    assert(splitRt.rtUnitIr.contains("@up_bits_popcount"))
+
+    # llvm_backend target normalization, CPU, features, and pipeline coverage
+    assert(llvmNormalizeTriple("x86_64-linux-gnu") == "x86_64-unknown-linux-gnu")
+    assert(llvmNormalizeTriple("aarch64-linux-gnu") == "aarch64-unknown-linux-gnu")
+    assert(llvmNormalizeTriple("x86_64-linux-musl") == "x86_64-unknown-linux-musl")
+    assert(llvmNormalizeTriple("aarch64-linux-musl") == "aarch64-unknown-linux-musl")
+    assert(llvmNormalizeTriple("aarch64-macos") == "arm64-apple-darwin23.0.0")
+    assert(llvmNormalizeTriple("x86_64-macos") == "x86_64-apple-darwin23.0.0")
+    assert(llvmNormalizeTriple("aarch64-ios") == "arm64-apple-ios14.0")
+    assert(llvmNormalizeTriple("aarch64-ios-simulator") == "arm64-apple-ios14.0-simulator")
+    assert(llvmNormalizeTriple("x86_64-ios-simulator") == "x86_64-apple-ios14.0-simulator")
+    assert(llvmNormalizeTriple("x86_64-windows-gnu") == "x86_64-w64-windows-gnu")
+    assert(llvmNormalizeTriple("x86_64-windows-msvc") == "x86_64-pc-windows-msvc")
+    assert(llvmNormalizeTriple("wasm32") == "wasm32-unknown-unknown")
+    assert(llvmNormalizeTriple("wasm32-wasi") == "wasm32-wasi")
+    assert(llvmSelectCpu("aarch64-macos", "3") == "apple-m1")
+    assert(llvmSelectCpu("wasm32", "0") == "generic")
+    assert(llvmSelectFeatures("wasm32-wasi", "3").contains("+simd128"))
+    assert(llvmSelectFeatures("x86_64-unknown-linux-gnu", "3") == "")
+    assert(llvmOptToCodegenLevel("0") == 0 && llvmOptToCodegenLevel("1") == 1 && llvmOptToCodegenLevel("3") == 3 && llvmOptToCodegenLevel("2") == 2)
+    assert(llvmOptToPassPipeline("0") == "" && llvmOptToPassPipeline("1") == "default<O1>" && llvmOptToPassPipeline("2") == "default<O2>" && llvmOptToPassPipeline("3") == "default<O3>" && llvmOptToPassPipeline("s") == "default<Os>" && llvmOptToPassPipeline("z") == "default<Oz>")
+
+    # Cross-platform test_runner coverage helpers (keeps macOS & Windows >=95.5%)
+    assert(trCountLines("a\nb\nc") == 3)
+    assert(trStrLess("a", "b") && !trStrLess("b", "a") && trStrLess("a", "ab"))
+    assert(trCanonCovPath("./src/main.up", "/work") == "src/main.up")
+    assert(trCanonCovPath("/work/src/main.up", "/work") == "src/main.up")
+    assert(trIsExternalCovPath("/usr/include/x.up"))
+    assert(trIsExternalCovPath(".upkg/foo/bar.up"))
+    assert(!trIsExternalCovPath("src/main.up"))
+    assert(trIsTestCovPath("tests/foo_test.up"))
+    assert(!trIsTestCovPath("src/main.up"))
+    assert(trCovIsExcluded("src/gen/foo.up", ["src/gen/"]))
+    assert(!trCovIsExcluded("src/main.up", ["src/gen/"]))
+    assert(len(trDiscoverFiles(["tests/v03_native_and_runtime_test.up"])) == 1)
+    trPrintCoverageHelp()
+    assert(trRunCoverageCli(["--help"], 0) == 0)
+    assert(trRunCoverageCli(["bad_subcmd_xyz"], 0) == 1)
+    assert(trRunCoverageCli(["report", "/tmp/nonexistent_cov_prof_xyz.out"], 0) == 1)
+}
