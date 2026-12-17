@@ -1,0 +1,345 @@
+# Regression test for LLVM IR SSA dominance of cached list lengths (`localConstListLen`)
+# when multiple scopes bind or reassign `listFill(...)` with the same local variable name,
+# plus invalidation across aliasing, constructors, method calls, and multi-assignment.
+
+import os
+import file
+import process
+
+func ssaIsWindows() -> bool {
+    return os.env("OS") == "Windows_NT" || os.env("WINDIR") != ""
+}
+
+func ssaShellQuote(v: str) -> str {
+    if ssaIsWindows() {
+        return """ + v + """
+    }
+    return "'" + v.replace("'", "'\''") + "'"
+}
+
+func ssaUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" { return envBin }
+    if ssaIsWindows() { return "up.exe" }
+    return "up"
+}
+
+class RollBox {
+    size: int
+    shape: List<int>
+    strides: List<int>
+    data: List<float>
+}
+
+class ListMutator {
+    extra: float
+
+    func appendOne(xs: List<float>) -> int {
+        xs.push(this.extra)
+        return len(xs)
+    }
+}
+
+class ListHolder {
+    items: List<float>
+
+    func grow(v: float) -> int {
+        this.items.push(v)
+        return len(this.items)
+    }
+}
+
+func ssaPairLists(n: int) -> (List<float>, List<float>) {
+    a = listFill(n, 1.0)
+    b = listFill(n + 1, 2.0)
+    return (a, b)
+}
+
+func ssaMakeWorker(n: int) -> int {
+    xs = listFill(n, 3.0)
+    total = 0.0
+    for i in range(len(xs)) {
+        total += xs[i]
+    }
+    return int(total)
+}
+
+func ssaRollLike(a: RollBox, shift: int, axis: int) -> RollBox {
+    if a.size == 0 { return a }
+    if axis == -999 {
+        n = a.size
+        sh = ((shift % n) + n) % n
+        out = listFill(n, 0.0)
+        for i in range(n) {
+            out[(i + sh) % n] = a.data[i]
+        }
+        return RollBox(a.size, a.shape, a.strides, out)
+    }
+    nd = len(a.shape)
+    ax = axis
+    if ax < 0 { ax += nd }
+    dim = a.shape[ax]
+    sh = ((shift % dim) + dim) % dim
+    out = listFill(a.size, 0.0)
+    strides = a.strides
+    for flatIdx in range(a.size) {
+        rem = flatIdx
+        dstOff = 0
+        for d in range(nd) {
+            c = rem / strides[d]
+            rem = rem % strides[d]
+            if d == ax { c = (c + sh) % dim }
+            dstOff += c * strides[d]
+        }
+        out[dstOff] = a.data[flatIdx]
+    }
+    return RollBox(a.size, a.shape, a.strides, out)
+}
+
+func ssaTmpDir(tag: str) -> str {
+    base = os.env("TEMP")
+    if base == "" { base = os.env("TMPDIR") }
+    if base == "" { base = "/tmp" }
+    norm = base.replace("\\", "/")
+    endIdx = len(norm)
+    while endIdx > 1 && norm[endIdx - 1] == "/" {
+        endIdx -= 1
+    }
+    norm = norm.slice(0, endIdx)
+    d = norm + "/up_ssa_dom_" + tag + "_" + str(os.pid())
+    file.mkdirAll(d)
+    return d
+}
+
+func ssaExtractDefReg(line: str) -> str {
+    t = line.trim()
+    if !t.startsWith("%t") { return "" }
+    eqPos = t.indexOf(" = ")
+    if eqPos < 0 { return "" }
+    return t.slice(0, eqPos)
+}
+
+test "ssa dominance: same-name listFill across scopes emits valid IR and runs at -O3" {
+    # 1. Direct execution of the NdArray.roll-style pattern (inner if binds `out`, outer binds `out`)
+    box = RollBox(6, [2, 3], [3, 1], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    rFlat = ssaRollLike(box, 1, -999)
+    assertEq(int(rFlat.data[0]), 6)
+    assertEq(int(rFlat.data[1]), 1)
+    assertEq(int(rFlat.data[5]), 5)
+    rAx = ssaRollLike(box, 1, 1)
+    assertEq(int(rAx.data[0]), 3)
+    assertEq(int(rAx.data[1]), 1)
+    assertEq(int(rAx.data[3]), 6)
+    assertEq(int(rAx.data[4]), 4)
+
+    # 2. Alias, constructor, method call, tuple destructuring, and down_all invalidation
+    out = listFill(3, 1.0)
+    alias = out
+    alias.push(9.0)
+    totalAlias = 0.0
+    for i in range(len(out)) {
+        totalAlias += out[i]
+    }
+    assertEq(int(totalAlias), 12)
+
+    out2 = listFill(2, 2.0)
+    mut = ListMutator(5.0)
+    assertEq(mut.appendOne(out2), 3)
+    totalMut = 0.0
+    for i in range(len(out2)) {
+        totalMut += out2[i]
+    }
+    assertEq(int(totalMut), 9)
+
+    out3 = listFill(2, 4.0)
+    holder = ListHolder(out3)
+    assertEq(holder.grow(6.0), 3)
+    totalHold = 0.0
+    for i in range(len(out3)) {
+        totalHold += out3[i]
+    }
+    assertEq(int(totalHold), 14)
+
+    p1 = listFill(2, 0.0)
+    p2 = listFill(2, 0.0)
+    p1, p2 = ssaPairLists(4)
+    assertEq(len(p1), 4)
+    assertEq(len(p2), 5)
+    sumP2 = 0.0
+    for i in range(len(p2)) {
+        sumP2 += p2[i]
+    }
+    assertEq(int(sumP2), 10)
+
+    f1 = up ssaMakeWorker(3)
+    f2 = up ssaMakeWorker(5)
+    w1 = 0
+    w2 = 0
+    w1, w2 = down_all(f1, f2)
+    assertEq(w1, 9)
+    assertEq(w2, 15)
+
+    # 3. Emit LLVM IR and build + run a dedicated -O3 binary verifying zero SSA dominance leaks
+    tmp = ssaTmpDir("o3")
+    srcPath = tmp + "/ssa_roll_o3.up"
+    irPath = tmp + "/ssa_roll_o3.ll"
+    binPath = tmp + "/ssa_roll_o3"
+    if ssaIsWindows() { binPath = binPath + ".exe" }
+    prog = """import os
+
+class Box {
+    size: int
+    shape: List<int>
+    strides: List<int>
+    data: List<float>
+}
+
+class Mut {
+    v: float
+    func add(xs: List<float>) -> int {
+        xs.push(this.v)
+        return len(xs)
+    }
+}
+
+class Hold {
+    xs: List<float>
+}
+
+func makePair(n: int) -> (List<float>, List<float>) {
+    return (listFill(n, 1.0), listFill(n + 2, 2.0))
+}
+
+func workList(n: int) -> int {
+    xs = listFill(n, 4.0)
+    return len(xs)
+}
+
+func rollCheck(a: Box, shift: int, axis: int) -> List<float> {
+    if axis == -999 {
+        n = a.size
+        sh = ((shift % n) + n) % n
+        out = listFill(n, 0.0)
+        for i in range(n) {
+            out[(i + sh) % n] = a.data[i]
+        }
+        return out
+    }
+    nd = len(a.shape)
+    ax = axis
+    dim = a.shape[ax]
+    sh = ((shift % dim) + dim) % dim
+    out = listFill(a.size, 0.0)
+    strides = a.strides
+    for flatIdx in range(a.size) {
+        rem = flatIdx
+        dstOff = 0
+        for d in range(nd) {
+            c = rem / strides[d]
+            rem = rem % strides[d]
+            if d == ax { c = (c + sh) % dim }
+            dstOff += c * strides[d]
+        }
+        out[dstOff] = a.data[flatIdx]
+    }
+    return out
+}
+
+func multiScopeCheck(flag: int, n: int, m: int) -> int {
+    if flag == 1 {
+        buf = listFill(n, 1.0)
+        for i in range(n) { buf[i] = float(i + 1) }
+        return int(buf[n - 1])
+    } else if flag == 2 {
+        buf = listFill(m, 2.0)
+        for i in range(m) { buf[i] = float(i * 2) }
+        return int(buf[m - 1])
+    }
+    buf = listFill(n + m, 0.0)
+    for i in range(n + m) {
+        buf[i] = float(i)
+    }
+    res = int(buf[n + m - 1])
+    # Outer list reassigned inside branch
+    dyn = listFill(n, 1.0)
+    if flag == 0 {
+        dyn = listFill(n + m, 3.0)
+    }
+    s = 0.0
+    for i in range(len(dyn)) {
+        s += dyn[i]
+    }
+    # Alias, method, ctor, tuple, down_all invalidation
+    al = dyn
+    al.push(1.0)
+    mm = Mut(2.0)
+    _ = mm.add(dyn)
+    hd = Hold(dyn)
+    hd.xs.push(3.0)
+    a1, a2 = makePair(n)
+    t1 = up workList(n)
+    t2 = up workList(m)
+    w1 = 0
+    w2 = 0
+    w1, w2 = down_all(t1, t2)
+    return res + int(s) + len(dyn) + len(a1) + len(a2) + w1 + w2
+}
+
+func main() {
+    b = Box(6, [2, 3], [3, 1], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    ax = 1
+    if len(os.args()) > 1 { ax = -999 }
+    r1 = rollCheck(b, 1, ax)
+    r2 = rollCheck(b, 1, -999)
+    ms = multiScopeCheck(0, 3, 4)
+    print(int(r1[0]), int(r1[3]), int(r2[0]), ms)
+}
+"""
+    file.writeAll(srcPath, prog)
+    upBin = ssaUpBin()
+    emitRc = process.exec(ssaShellQuote(upBin) + " emit-llvm -o " + ssaShellQuote(irPath) + " " + ssaShellQuote(srcPath))
+    assertEq(emitRc, 0)
+    ir = file.readAll(irPath)
+    assert(ir.contains("define internal i64 @u_rollCheck"))
+
+    # Verify SSA dominance: no register defined inside the `if axis == -999` block (`then_`..`endif_`)
+    # is referenced after the matching `endif_` block in `@u_rollCheck`.
+    fnStart = ir.indexOf("define internal i64 @u_rollCheck")
+    fnRest = ir.slice(fnStart, len(ir))
+    fnEnd = fnRest.indexOf("\n}\n")
+    fnIr = fnRest.slice(0, fnEnd)
+    lines = fnIr.split("\n")
+    inThen = false
+    afterEndif = false
+    thenRegs = Map<str, int>()
+    dominanceViolations = 0
+    for li in range(len(lines)) {
+        ln = lines[li]
+        if !inThen && !afterEndif && ln.startsWith("then_") && ln.endsWith(":") {
+            inThen = true
+        } else if inThen && ln.startsWith("endif_") && ln.endsWith(":") {
+            inThen = false
+            afterEndif = true
+        } else if inThen {
+            defR = ssaExtractDefReg(ln)
+            if defR != "" { thenRegs[defR] = 1 }
+        } else if afterEndif && ln.contains("up_raw_elem_ptr_8") {
+            rk = thenRegs.keys()
+            for ri in range(len(rk)) {
+                tok = "i64 " + rk[ri] + ","
+                if ln.contains(tok) { dominanceViolations += 1 }
+            }
+        }
+    }
+    assertEq(dominanceViolations, 0)
+
+    # Compile at -O3 and execute
+    rc = process.exec(ssaShellQuote(upBin) + " build -O3 --no-cache -o " + ssaShellQuote(binPath) + " " + ssaShellQuote(srcPath))
+    assertEq(rc, 0)
+    outStr = process.capture(ssaShellQuote(binPath)).trim()
+    assertEq(outStr, "3 6 6 52")
+
+    file.remove(srcPath)
+    file.remove(irPath)
+    file.remove(binPath)
+}
