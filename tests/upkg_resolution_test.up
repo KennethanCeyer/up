@@ -11,7 +11,8 @@ import pkgSha256Bytes, pkgExtractTarGzToCas, pkgFastParseUint, pkgFastParseHexUi
 import bytes
 import compress
 import crypto
-import tcp
+import net
+import pipe
 
 func upkgTestBin() -> str {
     envBin = os.env("UP_BIN")
@@ -517,89 +518,108 @@ test "upkg unit: pkgRunCli dispatch, branch checkout, offline cached tags, multi
     upkgRmDir(w)
 }
 
-func upkgServeFastHttp(port: int) -> int {
-    listener = tcp.listen("127.0.0.1", port, 32)
-    if !listener.isValid() { return -1 }
+func upkgAcceptFdTimed(lfd: int, maxMs: int) -> int {
+    elapsed = 0
+    while elapsed < maxMs {
+        cfd = net.accept(lfd)
+        if cfd >= 0 {
+            _ = net.setNonBlocking(cfd, false)
+            _ = net.setTimeout(cfd, 5000, 5000)
+            return cfd
+        }
+        sleep(5)
+        elapsed += 5
+    }
+    return -1
+}
+
+func upkgServeFastHttp(portCh: int) -> int {
+    lfd = net.listenReuse("127.0.0.1", 0, 32)
+    if lfd < 0 {
+        pipe.send(portCh, -1)
+        return -1
+    }
+    _ = net.setNonBlocking(lfd, true)
+    pipe.send(portCh, net.port(lfd))
     served = 0
     # Connection 1: 2 keep-alive requests (Content-Length + Chunked), then Connection: close on 3rd
-    c1 = listener.accept()
-    if c1.isValid() {
-        r1 = c1.read(2048)
+    c1 = upkgAcceptFdTimed(lfd, 5000)
+    if c1 >= 0 {
+        r1 = net.readFd(c1, 2048)
         if r1 != "" {
-            c1.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+            _ = net.writeAllFd(c1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
             served += 1
         }
-        r2 = c1.read(2048)
+        r2 = net.readFd(c1, 2048)
         if r2 != "" {
-            c1.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nchunk\r\n0\r\n\r\n")
+            _ = net.writeAllFd(c1, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nchunk\r\n0\r\n\r\n")
             served += 1
         }
-        r3 = c1.read(2048)
+        r3 = net.readFd(c1, 2048)
         if r3 != "" {
-            c1.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope")
+            _ = net.writeAllFd(c1, "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope")
             served += 1
         }
-        c1.close()
+        _ = net.closeFd(c1)
     }
     # Connection 1b: keep-alive server closes idle socket immediately after 1st response; client transparently reconnects on Connection 1c!
-    c1b = listener.accept()
-    if c1b.isValid() {
-        r1b = c1b.read(2048)
+    c1b = upkgAcceptFdTimed(lfd, 5000)
+    if c1b >= 0 {
+        r1b = net.readFd(c1b, 2048)
         if r1b != "" {
-            c1b.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+            _ = net.writeAllFd(c1b, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
             served += 1
         }
-        c1b.close()
+        _ = net.closeFd(c1b)
     }
-    c1c = listener.accept()
-    if c1c.isValid() {
-        r1c = c1c.read(2048)
+    c1c = upkgAcceptFdTimed(lfd, 5000)
+    if c1c >= 0 {
+        r1c = net.readFd(c1c, 2048)
         if r1c != "" {
             # Large >65536B Content-Length body to exercise rxBuf cap*2 growth loop
             bigSb = StrBuf()
             for bi in range(1100) { bigSb.append("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
             bigBody = bigSb.str()
-            c1c.writeAll("HTTP/1.1 200 OK\r\nContent-Length: " + str(len(bigBody)) + "\r\nConnection: keep-alive\r\n\r\n" + bigBody)
+            _ = net.writeAllFd(c1c, "HTTP/1.1 200 OK\r\nContent-Length: " + str(len(bigBody)) + "\r\nConnection: keep-alive\r\n\r\n" + bigBody)
             served += 1
         }
-        r1d = c1c.read(2048)
+        r1d = net.readFd(c1c, 2048)
         if r1d != "" {
             # Large >65536B chunked body to exercise chunked rxBuf cap*2 growth loop
             bigC = StrBuf()
             for bi in range(1100) { bigC.append("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210") }
             bcStr = bigC.str()
-            c1c.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n11300\r\n" + bcStr + "\r\n0\r\n\r\n")
+            _ = net.writeAllFd(c1c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n11300\r\n" + bcStr + "\r\n0\r\n\r\n")
             served += 1
         }
-        c1c.close()
+        _ = net.closeFd(c1c)
     }
     # Connection 2: EOF-terminated response >65536B (exercises EOF cap*2 growth loop)
-    c2 = listener.accept()
-    if c2.isValid() {
-        ign = c2.read(2048)
+    c2 = upkgAcceptFdTimed(lfd, 5000)
+    if c2 >= 0 {
+        ign = net.readFd(c2, 2048)
         if len(ign) >= 0 {
             eofSb = StrBuf()
             for bi in range(1100) { eofSb.append("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") }
-            c2.writeAll("HTTP/1.1 200 OK\r\n\r\n" + eofSb.str())
+            _ = net.writeAllFd(c2, "HTTP/1.1 200 OK\r\n\r\n" + eofSb.str())
         }
-        c2.close()
+        _ = net.closeFd(c2)
         served += 1
     }
     # Connections 3..14: 4-worker batch + 8-worker batch (12 worker connections total)
     for wi in range(12) {
-        cw = listener.accept()
-        if cw.isValid() {
-            while true {
-                req = cw.read(2048)
-                if req == "" { break }
-                body = "{\"ok\":true,\"w\":" + str(wi) + "}"
-                cw.writeAll("HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)) + "\r\nConnection: keep-alive\r\n\r\n" + body)
-                served += 1
-            }
-            cw.close()
+        cw = upkgAcceptFdTimed(lfd, 5000)
+        if cw < 0 { break }
+        while true {
+            req = net.readFd(cw, 2048)
+            if req == "" { break }
+            body = "{\"ok\":true,\"w\":" + str(wi) + "}"
+            _ = net.writeAllFd(cw, "HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)) + "\r\nConnection: keep-alive\r\n\r\n" + body)
+            served += 1
         }
+        _ = net.closeFd(cw)
     }
-    listener.close()
+    _ = net.closeFd(lfd)
     return served
 }
 
@@ -643,39 +663,47 @@ test "upkg v3 fast path unit: keep-alive HTTP/1.1, chunked decoding, parallel me
     assert pkgFastIsIgnoredEntry(".git") && pkgFastIsIgnoredEntry(".DS_Store") && !pkgFastIsIgnoredEntry("src")
 
     # 2. Localhost HTTP/1.1 keep-alive + chunked + Connection: close + 404 + multi-worker meta batch
-    probeL = tcp.listen("127.0.0.1", 0, 8)
-    port = probeL.port()
-    probeL.close()
+    portCh = pipe.new(1)
+    srvFlow = up upkgServeFastHttp(portCh)
+    port = pipe.recv(portCh)
+    pipe.close(portCh)
+    assert port > 0
     baseUrl = "http://127.0.0.1:" + str(port)
 
-    srvFlow = up upkgServeFastHttp(port)
-    sleep(150)
-
     conn = PkgHttpConn()
-    assert conn.getText(baseUrl + "/one") == "hello"
-    assert conn.lastStatus == 200 && conn.requests == 1 && conn.keepAliveReuses == 0
-    assert conn.getText(baseUrl + "/two") == "chunk"
-    assert conn.lastStatus == 200 && conn.requests == 2 && conn.keepAliveReuses == 1
-    assert conn.getText(baseUrl + "/missing") == ""
-    assert conn.lastStatus == 404
+    rOne = conn.getText(baseUrl + "/one")
+    st1 = conn.lastStatus; req1 = conn.requests; ka1 = conn.keepAliveReuses
+    rTwo = conn.getText(baseUrl + "/two")
+    st2 = conn.lastStatus; req2 = conn.requests; ka2 = conn.keepAliveReuses
+    rMiss = conn.getText(baseUrl + "/missing")
+    st3 = conn.lastStatus
     # Reconnect after idle server close + large >64KB Content-Length + large >64KB chunked
-    assert conn.getText(baseUrl + "/idle1") == "ok"
+    rIdle = conn.getText(baseUrl + "/idle1")
     sleep(30)
     bigRes = conn.getText(baseUrl + "/bigcl")
-    assert len(bigRes) == 70400
     bigChRes = conn.getText(baseUrl + "/bigch")
-    assert len(bigChRes) == 70400
     conn.close()
 
     # Large >64KB EOF-terminated fallback via pkgHttpGetTextSimple
-    assert len(pkgHttpGetTextSimple(baseUrl + "/eof")) == 70400
+    eofRes = pkgHttpGetTextSimple(baseUrl + "/eof")
 
     # 4-worker parallel metadata fetch (exercises wCount <= 4 branch) + 8-worker fetch (exercises b0..b7)
     mb4 = pkgHttpFetchMetaBatch(baseUrl, ["q0", "q1", "q2", "q3", "q4"], 4)
-    assert mb4.workersUsed == 4 && len(mb4.names) == 5 && mb4.requests == 5
     metaNames = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"]
     mb = pkgHttpFetchMetaBatch(baseUrl, metaNames, 8)
+    servedCnt = down srvFlow
+
+    assert rOne == "hello" && st1 == 200 && req1 == 1 && ka1 == 0
+    assert rTwo == "chunk" && st2 == 200 && req2 == 2 && ka2 == 1
+    assert rMiss == "" && st3 == 404
+    assert rIdle == "ok"
+    assert len(bigRes) == 70400
+    assert len(bigChRes) == 70400
+    assert len(eofRes) == 70400
+    assert mb4.workersUsed == 4 && len(mb4.names) == 5 && mb4.requests == 5
     assert mb.workersUsed == 8 && len(mb.names) == 10 && mb.requests == 10
+    assert servedCnt == 22
+
     # Empty & missing file:// / invalid URL edge paths
     assert len(pkgHttpFetchMetaBatch(baseUrl, List<str>(), 4).names) == 0
     connErr = PkgHttpConn()
@@ -683,9 +711,6 @@ test "upkg v3 fast path unit: keep-alive HTTP/1.1, chunked decoding, parallel me
     assert connErr.getBytes("file:///nonexistent_upkg_fast_xyz_999").len() == 0 && connErr.lastStatus == 404
     assert connErr.getBytes("not-a-valid-url").len() == 0 && connErr.lastStatus == 0
     connErr.close()
-
-    servedCnt = down srvFlow
-    assert servedCnt == 22
 
     # 3. 8-worker parallel tarball materialization & 8-worker parallel integrity verify (file:// fast path)
     w = upkgTmpBase("fast_batch8")
