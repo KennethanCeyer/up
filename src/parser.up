@@ -1192,6 +1192,44 @@ class Parser {
     func parseStmt() -> int {
         this.skipSemi()
         t = this.cur()
+        # Loop optimization hints: `@vectorize`, `@vectorize(width = 8)`, `@unroll(4)`
+        if t.kind == TokKind.At {
+            stmtAnns = this.parseAnnotations()
+            innerId = this.parseStmt()
+            innerN = this.nodes[innerId]
+            if innerN.kind == NodeKind.ForStmt || innerN.kind == NodeKind.WhileStmt {
+                for ai in range(len(stmtAnns)) {
+                    an = this.nodes[stmtAnns[ai]]
+                    aname = an.s1
+                    if aname == "vectorize" || aname == "simd" {
+                        this.pushS(innerId, "vectorize")
+                        this.pushT(innerId, "1")
+                        for k in range(len(an.slist)) {
+                            ak = an.slist[k]
+                            av = an.tlist[k]
+                            if len(av) >= 2 && av.byteAt(1) == 58 { av = av.slice(2, len(av)) }
+                            if ak == "" || ak == "width" {
+                                this.pushS(innerId, "width")
+                                this.pushT(innerId, av)
+                            } else if ak == "interleave" {
+                                this.pushS(innerId, "interleave")
+                                this.pushT(innerId, av)
+                            }
+                        }
+                    } else if aname == "unroll" {
+                        uVal = "4"
+                        if len(an.tlist) > 0 {
+                            av = an.tlist[0]
+                            if len(av) >= 2 && av.byteAt(1) == 58 { av = av.slice(2, len(av)) }
+                            uVal = av
+                        }
+                        this.pushS(innerId, "unroll")
+                        this.pushT(innerId, uVal)
+                    }
+                }
+            }
+            return innerId
+        }
         # Standalone lexical scope block `{ ... }` or `scope { ... }`
         if t.kind == TokKind.LBrace {
             return this.parseBlock(1)
@@ -1684,6 +1722,7 @@ class Parser {
     func parseMul() -> int {
         left = this.parseUnary()
         while this.cur().kind == TokKind.Star || this.cur().kind == TokKind.Slash || this.cur().kind == TokKind.Percent || this.cur().kind == TokKind.Pow || this.cur().kind == TokKind.FloorDiv || this.cur().kind == TokKind.At {
+            if this.cur().kind == TokKind.At && this.cur().line != this.nodes[left].line { break }
             t = this.adv()
             right = this.parseUnary()
             left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)

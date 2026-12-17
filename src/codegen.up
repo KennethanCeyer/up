@@ -8,7 +8,7 @@
 import TokKind from token
 import NodeKind, Node from ast
 import Parser from parser
-import TypeChecker, upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from types
+import TypeChecker, upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes from types
 import Optimizer from optimizer
 import irPruneRuntime, irTbaaMetadata, irExtractRefs, irBuildSplitRuntime, SplitRuntimeData from ir_prune
 
@@ -155,6 +155,9 @@ class Codegen {
     hoistAddBoundsVar: Map<str, str>
     hoistNextBoundsVar: Map<str, str>
     fmaContract: bool
+    loopMetaBuf: StrBuf
+    loopMetaNext: int
+    curFuncLoopMd: str
     inVersionedLoop: bool
     expectedListElemTy: str
     readOnlyFns: Map<str, int>
@@ -251,6 +254,9 @@ class Codegen {
         this.hoistAddBoundsVar = Map<str, str>()
         this.hoistNextBoundsVar = Map<str, str>()
         this.fmaContract = false
+        this.loopMetaBuf = StrBuf()
+        this.loopMetaNext = 100
+        this.curFuncLoopMd = ""
         this.wasmSmallIntVars = Map<str, int>()
         this.localConstListLen = Map<str, str>()
         this.inVersionedLoop = false
@@ -1403,7 +1409,7 @@ class Codegen {
 
     func isHeapHandle(t: str) -> bool {
         b = this.stripOpt(t)
-        if b == "bool" || b == "str" || b == "Mock" || b == "nil" || b == "Ptr" || b == "Simd" || upIsIntType(b) || upIsFloatType(b) { return false }
+        if b == "bool" || b == "str" || b == "Mock" || b == "nil" || b == "Ptr" || upIsSimdType(b) || upIsIntType(b) || upIsFloatType(b) { return false }
         if this.tc.enumIsStr.has(b) { return false }
         if this.tc.isTaggedUnion(b) { return false }
         if b.startsWith("UpFlow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
@@ -1419,7 +1425,12 @@ class Codegen {
         if b == "bool" { return "i1" }
         if b == "str" || b == "Mock" { return "ptr" }
         if b == "StrSpan" || b.startsWith("Span<") { return "%UpSpan" }
-        if b == "Simd" { return "<4 x double>" }
+        scL = upCanonSimdType(b)
+        if scL == "Simd" { return "<4 x double>" }
+        if scL == "Simd<f32,8>" { return "<8 x float>" }
+        if scL == "Simd<f32,4>" { return "<4 x float>" }
+        if scL == "Simd<i32,4>" { return "<4 x i32>" }
+        if scL == "Simd<i64,4>" { return "<4 x i64>" }
         if this.tc.enumIsStr.has(b) {
             if this.tc.enumIsStr[b] == 1 { return "ptr" }
             return "i64"
@@ -1433,7 +1444,7 @@ class Codegen {
         if lty == "ptr" { return "null" }
         if lty == "double" { return "0.0" }
         if lty == "i1" { return "false" }
-        if lty == "%UpSpan" || lty == "<4 x double>" || lty == "{ i8, i64 }" { return "zeroinitializer" }
+        if lty == "%UpSpan" || lty == "<4 x double>" || lty == "<8 x float>" || lty == "<4 x float>" || lty == "<4 x i32>" || lty == "<4 x i64>" || lty == "{ i8, i64 }" { return "zeroinitializer" }
         return "0"
     }
 
@@ -2330,6 +2341,65 @@ fin:
         }
     }
 
+    func simdLlvmPrefix(st: str) -> str {
+        c = upCanonSimdType(st)
+        if c == "Simd<f32,8>" { return "up_simd_f32x8_" }
+        if c == "Simd<f32,4>" { return "up_simd_f32x4_" }
+        if c == "Simd<i32,4>" { return "up_simd_i32x4_" }
+        if c == "Simd<i64,4>" { return "up_simd_i64x4_" }
+        return "up_simd_"
+    }
+
+    func allocLoopHintMd(n: Node) -> str {
+        vecEn = false
+        vecW = 0
+        interl = 0
+        unrollC = 0
+        for i in range(len(n.slist)) {
+            k = n.slist[i]
+            v = ""
+            if i < len(n.tlist) { v = n.tlist[i] }
+            if k == "vectorize" { vecEn = true }
+            else if k == "width" { vecEn = true; vecW = v.toInt() }
+            else if k == "interleave" { vecEn = true; interl = v.toInt() }
+            else if k == "unroll" { unrollC = v.toInt() }
+        }
+        if !vecEn && vecW <= 0 && interl <= 0 && unrollC <= 0 {
+            return this.curFuncLoopMd
+        }
+        rootId = this.loopMetaNext
+        this.loopMetaNext += 1
+        childIds = List<int>()
+        if vecEn {
+            cid = this.loopMetaNext; this.loopMetaNext += 1
+            childIds.push(cid)
+            this.loopMetaBuf.append("!" + str(cid) + " = !{!\"llvm.loop.vectorize.enable\", i1 true}\n")
+        }
+        if vecW > 0 {
+            cid = this.loopMetaNext; this.loopMetaNext += 1
+            childIds.push(cid)
+            this.loopMetaBuf.append("!" + str(cid) + " = !{!\"llvm.loop.vectorize.width\", i32 " + str(vecW) + "}\n")
+        }
+        if interl > 0 {
+            cid = this.loopMetaNext; this.loopMetaNext += 1
+            childIds.push(cid)
+            this.loopMetaBuf.append("!" + str(cid) + " = !{!\"llvm.loop.interleave.count\", i32 " + str(interl) + "}\n")
+        }
+        if unrollC > 0 {
+            cid = this.loopMetaNext; this.loopMetaNext += 1
+            childIds.push(cid)
+            this.loopMetaBuf.append("!" + str(cid) + " = !{!\"llvm.loop.unroll.count\", i32 " + str(unrollC) + "}\n")
+        }
+        sb = StrBuf()
+        sb.append("!" + str(rootId) + " = distinct !{!" + str(rootId))
+        for i in range(len(childIds)) {
+            sb.append(", !" + str(childIds[i]))
+        }
+        sb.append("}\n")
+        this.loopMetaBuf.append(sb.str())
+        return ", !llvm.loop !" + str(rootId)
+    }
+
     func generate() -> str {
         this.computeReachableDecls()
         if this.wasmMode {
@@ -2425,6 +2495,7 @@ fin:
         out.append(irPruneRuntime(userIr, this.hasSide))
         out.append(userIr)
         out.append(irTbaaMetadata())
+        out.append(this.loopMetaBuf.str())
         return out.str()
     }
 
@@ -2610,6 +2681,8 @@ fin:
                 this.globs = StrBuf()
                 this.thunks = StrBuf()
                 this.funcs = StrBuf()
+                this.loopMetaBuf = StrBuf()
+                this.loopMetaNext = 100
                 this.strCnt = 0
                 this.thunkCnt = 0
                 this.cDeclaredSyms = Map<str, int>()
@@ -2654,6 +2727,7 @@ fin:
                 ub.append("\n")
                 ub.append(this.thunks.str())
                 ub.append(this.funcs.str())
+                ub.append(this.loopMetaBuf.str())
                 ubStr = ub.str()
                 allUserCombined.append(ubStr)
 
@@ -5367,6 +5441,7 @@ entry:
                 this.terminated = false
                 return
             }
+            wHintMd = this.allocLoopHintMd(n)
             lc = this.nextLbl("wcond")
             lb = this.nextLbl("wbody")
             le = this.nextLbl("wend")
@@ -5398,7 +5473,7 @@ entry:
             if !this.terminated {
                 this.emitCleanupsTo(wCleanBase)
                 if iterSc != "" { this.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
-                this.emit("br label %" + lc)
+                this.emit("br label %" + lc + wHintMd)
             }
             this.truncateCleanups(wCleanBase)
             this.popVarScope()
@@ -5410,6 +5485,7 @@ entry:
         }
         # `for` (range, list/array, or str!)
         if n.kind == NodeKind.ForStmt {
+            fHintMd = this.allocLoopHintMd(n)
             startV = "0"
             endV = "0"
             iterList = ""
@@ -5767,7 +5843,7 @@ entry:
                 ivs3 = this.nextTmp()
                 this.emit(ivs3 + " = add i64 " + ivs2 + ", 1")
                 this.emit("store i64 " + ivs3 + ", ptr " + idxPs)
-                this.emit("br label %" + lcs)
+                this.emit("br label %" + lcs + fHintMd)
                 this.popVarScope()
 
                 this.body.append(lJoin + ":\n")
@@ -5882,7 +5958,7 @@ entry:
             iv3 = this.nextTmp()
             this.emit(iv3 + " = add i64 " + iv2 + ", 1")
             this.emit("store i64 " + iv3 + ", ptr " + idxP)
-            this.emit("br label %" + lc)
+            this.emit("br label %" + lc + fHintMd)
             this.body.append(le + ":\n")
             if this.curFuncReadOnly {
                 if hasSavedRoFor { this.roDerefCache = savedRoFor }
@@ -6581,9 +6657,17 @@ entry:
                 return r
             }
             if n.i1 == TokKind.At {
-                if lt == "Simd" && rt == "Simd" {
-                    this.emit(r + " = call double @up_simd_dot(<4 x double> " + lv + ", <4 x double> " + rv + ")")
-                    this.lastType = "float"
+                if upIsSimdType(lt) && upIsSimdType(rt) && upCanonSimdType(lt) == upCanonSimdType(rt) {
+                    csA = upCanonSimdType(lt)
+                    vtyA = this.llvmTy(csA)
+                    pfxA = this.simdLlvmPrefix(csA)
+                    if upSimdIsInt(csA) {
+                        this.emit(r + " = call i64 @" + pfxA + "dot(" + vtyA + " " + lv + ", " + vtyA + " " + rv + ")")
+                        this.lastType = "int"
+                    } else {
+                        this.emit(r + " = call double @" + pfxA + "dot(" + vtyA + " " + lv + ", " + vtyA + " " + rv + ")")
+                        this.lastType = "float"
+                    }
                     return r
                 }
                 if (lt.startsWith("List<") || lt.startsWith("Array[")) && (rt.startsWith("List<") || rt.startsWith("Array[")) {
@@ -6605,23 +6689,32 @@ entry:
                     }
                 }
             }
-            if lt == "Simd" || rt == "Simd" {
-                if lt == "Simd" && rt == "Simd" {
-                    if n.i1 == TokKind.Plus { this.emit(r + " = call <4 x double> @up_simd_add(<4 x double> " + lv + ", <4 x double> " + rv + ")"); this.lastType = "Simd"; return r }
-                    if n.i1 == TokKind.Minus { this.emit(r + " = call <4 x double> @up_simd_sub(<4 x double> " + lv + ", <4 x double> " + rv + ")"); this.lastType = "Simd"; return r }
-                    if n.i1 == TokKind.Star { this.emit(r + " = call <4 x double> @up_simd_mul(<4 x double> " + lv + ", <4 x double> " + rv + ")"); this.lastType = "Simd"; return r }
-                    if n.i1 == TokKind.Slash { this.emit(r + " = call <4 x double> @up_simd_div(<4 x double> " + lv + ", <4 x double> " + rv + ")"); this.lastType = "Simd"; return r }
+            if upIsSimdType(lt) || upIsSimdType(rt) {
+                lcS = upCanonSimdType(lt)
+                rcS = upCanonSimdType(rt)
+                if lcS != "" && rcS != "" && lcS == rcS {
+                    vtyS = this.llvmTy(lcS)
+                    pfxS = this.simdLlvmPrefix(lcS)
+                    if n.i1 == TokKind.Plus { this.emit(r + " = call " + vtyS + " @" + pfxS + "add(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); this.lastType = lcS; return r }
+                    if n.i1 == TokKind.Minus { this.emit(r + " = call " + vtyS + " @" + pfxS + "sub(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); this.lastType = lcS; return r }
+                    if n.i1 == TokKind.Star { this.emit(r + " = call " + vtyS + " @" + pfxS + "mul(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); this.lastType = lcS; return r }
+                    if n.i1 == TokKind.Slash { this.emit(r + " = call " + vtyS + " @" + pfxS + "div(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); this.lastType = lcS; return r }
                 }
                 if n.i1 == TokKind.Star {
-                    if lt == "Simd" {
-                        fs = this.coerceFloat(rv, rt)
-                        this.emit(r + " = call <4 x double> @up_simd_scale(<4 x double> " + lv + ", double " + fs + ")")
-                        this.lastType = "Simd"
-                        return r
+                    sTy = lcS
+                    sVec = lv
+                    sSc = rv
+                    sScTy = rt
+                    if sTy == "" { sTy = rcS; sVec = rv; sSc = lv; sScTy = lt }
+                    vtyS = this.llvmTy(sTy)
+                    pfxS = this.simdLlvmPrefix(sTy)
+                    if upSimdIsInt(sTy) {
+                        this.emit(r + " = call " + vtyS + " @" + pfxS + "scale(" + vtyS + " " + sVec + ", i64 " + sSc + ")")
+                    } else {
+                        fs = this.coerceFloat(sSc, sScTy)
+                        this.emit(r + " = call " + vtyS + " @" + pfxS + "scale(" + vtyS + " " + sVec + ", double " + fs + ")")
                     }
-                    fs2 = this.coerceFloat(lv, lt)
-                    this.emit(r + " = call <4 x double> @up_simd_scale(<4 x double> " + rv + ", double " + fs2 + ")")
-                    this.lastType = "Simd"
+                    this.lastType = sTy
                     return r
                 }
             }
@@ -9447,15 +9540,51 @@ entry:
             this.lastType = "StrBuf"
             return r
         }
-        if name == "Simd" && len(n.kids) == 4 {
-            sa = this.emitExpr(n.kids[0]); sa = this.coerceFloat(sa, this.lastType)
-            sb = this.emitExpr(n.kids[1]); sb = this.coerceFloat(sb, this.lastType)
-            sc0 = this.emitExpr(n.kids[2]); sc0 = this.coerceFloat(sc0, this.lastType)
-            sd = this.emitExpr(n.kids[3]); sd = this.coerceFloat(sd, this.lastType)
-            r = this.nextTmp()
-            this.emit(r + " = call <4 x double> @up_simd_make(double " + sa + ", double " + sb + ", double " + sc0 + ", double " + sd + ")")
-            this.lastType = "Simd"
-            return r
+        if name == "Simd" {
+            sCanon = "Simd"
+            if n.s2 != "" {
+                cTmp = upCanonSimdType("Simd<" + n.s2 + ">")
+                if cTmp != "" { sCanon = cTmp }
+            }
+            if sCanon == "Simd" && len(n.kids) == 4 {
+                sa = this.emitExpr(n.kids[0]); sa = this.coerceFloat(sa, this.lastType)
+                sb = this.emitExpr(n.kids[1]); sb = this.coerceFloat(sb, this.lastType)
+                sc0 = this.emitExpr(n.kids[2]); sc0 = this.coerceFloat(sc0, this.lastType)
+                sd = this.emitExpr(n.kids[3]); sd = this.coerceFloat(sd, this.lastType)
+                r = this.nextTmp()
+                this.emit(r + " = call <4 x double> @up_simd_make(double " + sa + ", double " + sb + ", double " + sc0 + ", double " + sd + ")")
+                this.lastType = "Simd"
+                return r
+            }
+            vtyC = this.llvmTy(sCanon)
+            lanesC = upSimdLanes(sCanon)
+            if len(n.kids) == lanesC {
+                curV = "undef"
+                for li in range(lanesC) {
+                    ev = this.emitExpr(n.kids[li])
+                    et = this.lastType
+                    if sCanon == "Simd<f32,8>" || sCanon == "Simd<f32,4>" {
+                        ev = this.coerceFloat(ev, et)
+                        f32 = this.nextTmp()
+                        this.emit(f32 + " = fptrunc double " + ev + " to float")
+                        nv = this.nextTmp()
+                        this.emit(nv + " = insertelement " + vtyC + " " + curV + ", float " + f32 + ", i32 " + str(li))
+                        curV = nv
+                    } else if sCanon == "Simd<i32,4>" {
+                        i32v = this.nextTmp()
+                        this.emit(i32v + " = trunc i64 " + ev + " to i32")
+                        nv = this.nextTmp()
+                        this.emit(nv + " = insertelement <4 x i32> " + curV + ", i32 " + i32v + ", i32 " + str(li))
+                        curV = nv
+                    } else {
+                        nv = this.nextTmp()
+                        this.emit(nv + " = insertelement <4 x i64> " + curV + ", i64 " + ev + ", i32 " + str(li))
+                        curV = nv
+                    }
+                }
+                this.lastType = sCanon
+                return curV
+            }
         }
         if name == "Error" && len(n.kids) == 2 {
             c = this.emitExpr(n.kids[0])
@@ -12127,26 +12256,44 @@ entry:
                 }
             }
             if mod == "Simd" {
+                sCanonM = "Simd"
+                if rn.s2 != "" {
+                    cM = upCanonSimdType("Simd<" + rn.s2 + ">")
+                    if cM != "" { sCanonM = cM }
+                }
+                vtyM = this.llvmTy(sCanonM)
+                pfxM = this.simdLlvmPrefix(sCanonM)
+                if m == "lanes" {
+                    this.lastType = "int"
+                    return str(upSimdLanes(sCanonM))
+                }
                 if m == "splat" && len(n.kids) == 1 {
-                    sv = this.emitExpr(n.kids[0]); sv = this.coerceFloat(sv, this.lastType)
+                    sv = this.emitExpr(n.kids[0])
                     r = this.nextTmp()
-                    this.emit(r + " = call <4 x double> @up_simd_splat(double " + sv + ")")
-                    this.lastType = "Simd"
+                    if sCanonM == "Simd<i64,4>" {
+                        this.emit(r + " = call <4 x i64> @up_simd_splat_i64(i64 " + sv + ")")
+                    } else if upSimdIsInt(sCanonM) {
+                        this.emit(r + " = call " + vtyM + " @" + pfxM + "splat(i64 " + sv + ")")
+                    } else {
+                        sv = this.coerceFloat(sv, this.lastType)
+                        this.emit(r + " = call " + vtyM + " @" + pfxM + "splat(double " + sv + ")")
+                    }
+                    this.lastType = sCanonM
                     return r
                 }
                 if m == "load_ptr" && len(n.kids) == 2 {
                     p0 = this.emitExpr(n.kids[0])
                     i0 = this.emitExpr(n.kids[1])
                     r = this.nextTmp()
-                    this.emit(r + " = call <4 x double> @up_simd_load_ptr(i64 " + p0 + ", i64 " + i0 + ")")
-                    this.lastType = "Simd"
+                    this.emit(r + " = call " + vtyM + " @" + pfxM + "load_ptr(i64 " + p0 + ", i64 " + i0 + ")")
+                    this.lastType = sCanonM
                     return r
                 }
                 if m == "store_ptr" && len(n.kids) == 3 {
                     p0 = this.emitExpr(n.kids[0])
                     i0 = this.emitExpr(n.kids[1])
                     v0 = this.emitExpr(n.kids[2])
-                    this.emit("call void @up_simd_store_ptr(i64 " + p0 + ", i64 " + i0 + ", <4 x double> " + v0 + ")")
+                    this.emit("call void @" + pfxM + "store_ptr(i64 " + p0 + ", i64 " + i0 + ", " + vtyM + " " + v0 + ")")
                     this.lastType = "nil"
                     return "0"
                 }
@@ -12154,15 +12301,15 @@ entry:
                     l0 = this.emitExpr(n.kids[0])
                     i0 = this.emitExpr(n.kids[1])
                     r = this.nextTmp()
-                    this.emit(r + " = call <4 x double> @up_simd_load_list(i64 " + l0 + ", i64 " + i0 + ", i32 " + str(n.line) + ", i32 1)")
-                    this.lastType = "Simd"
+                    this.emit(r + " = call " + vtyM + " @" + pfxM + "load_list(i64 " + l0 + ", i64 " + i0 + ", i32 " + str(n.line) + ", i32 1)")
+                    this.lastType = sCanonM
                     return r
                 }
                 if m == "store" && len(n.kids) == 3 {
                     l0 = this.emitExpr(n.kids[0])
                     i0 = this.emitExpr(n.kids[1])
                     v0 = this.emitExpr(n.kids[2])
-                    this.emit("call void @up_simd_store_list(i64 " + l0 + ", i64 " + i0 + ", <4 x double> " + v0 + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit("call void @" + pfxM + "store_list(i64 " + l0 + ", i64 " + i0 + ", " + vtyM + " " + v0 + ", i32 " + str(n.line) + ", i32 1)")
                     this.lastType = "nil"
                     return "0"
                 }
@@ -15284,62 +15431,98 @@ entry:
                 return "0"
             }
         }
-        # Simd (<4 x double>) hardware vector methods
-        if rt == "Simd" {
-            if m == "add" || m == "sub" || m == "mul" || m == "div" || m == "max" || m == "min" {
+        # Portable hardware SIMD vector methods (`Simd`, `Simd<f32,8>`, `Simd<f32,4>`, `Simd<i32,4>`, `Simd<i64,4>`)
+        sCanonI = upCanonSimdType(rt)
+        if sCanonI != "" {
+            vtyI = this.llvmTy(sCanonI)
+            pfxI = this.simdLlvmPrefix(sCanonI)
+            isIntS = upSimdIsInt(sCanonI)
+            if m == "lanes" {
+                this.lastType = "int"
+                return str(upSimdLanes(sCanonI))
+            }
+            if m == "add" || m == "sub" || m == "mul" || m == "div" || m == "max" || m == "min" || m == "band" || m == "bor" || m == "bxor" {
                 b0 = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
-                this.emit(r + " = call <4 x double> @up_simd_" + m + "(<4 x double> " + recv + ", <4 x double> " + b0 + ")")
-                this.lastType = "Simd"
+                this.emit(r + " = call " + vtyI + " @" + pfxI + m + "(" + vtyI + " " + recv + ", " + vtyI + " " + b0 + ")")
+                this.lastType = sCanonI
                 return r
             }
             if m == "scale" {
-                sc0 = this.emitExpr(n.kids[0]); sc0 = this.coerceFloat(sc0, this.lastType)
+                sc0 = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
-                this.emit(r + " = call <4 x double> @up_simd_scale(<4 x double> " + recv + ", double " + sc0 + ")")
-                this.lastType = "Simd"
+                if isIntS {
+                    this.emit(r + " = call " + vtyI + " @" + pfxI + "scale(" + vtyI + " " + recv + ", i64 " + sc0 + ")")
+                } else {
+                    sc0 = this.coerceFloat(sc0, this.lastType)
+                    this.emit(r + " = call " + vtyI + " @" + pfxI + "scale(" + vtyI + " " + recv + ", double " + sc0 + ")")
+                }
+                this.lastType = sCanonI
                 return r
             }
             if m == "fma" {
                 b0 = this.emitExpr(n.kids[0])
                 c0 = this.emitExpr(n.kids[1])
                 r = this.nextTmp()
-                this.emit(r + " = call <4 x double> @up_simd_fma(<4 x double> " + recv + ", <4 x double> " + b0 + ", <4 x double> " + c0 + ")")
-                this.lastType = "Simd"
+                this.emit(r + " = call " + vtyI + " @" + pfxI + "fma(" + vtyI + " " + recv + ", " + vtyI + " " + b0 + ", " + vtyI + " " + c0 + ")")
+                this.lastType = sCanonI
                 return r
             }
             if m == "relu" || m == "sqrt" || m == "abs" {
                 r = this.nextTmp()
-                this.emit(r + " = call <4 x double> @up_simd_" + m + "(<4 x double> " + recv + ")")
-                this.lastType = "Simd"
+                this.emit(r + " = call " + vtyI + " @" + pfxI + m + "(" + vtyI + " " + recv + ")")
+                this.lastType = sCanonI
                 return r
             }
             if m == "clamp" {
-                lo = this.emitExpr(n.kids[0]); lo = this.coerceFloat(lo, this.lastType)
-                hi = this.emitExpr(n.kids[1]); hi = this.coerceFloat(hi, this.lastType)
+                lo = this.emitExpr(n.kids[0])
+                if !isIntS { lo = this.coerceFloat(lo, this.lastType) }
+                hi = this.emitExpr(n.kids[1])
+                if !isIntS { hi = this.coerceFloat(hi, this.lastType) }
                 r = this.nextTmp()
-                this.emit(r + " = call <4 x double> @up_simd_clamp(<4 x double> " + recv + ", double " + lo + ", double " + hi + ")")
-                this.lastType = "Simd"
+                if isIntS {
+                    this.emit(r + " = call " + vtyI + " @" + pfxI + "clamp(" + vtyI + " " + recv + ", i64 " + lo + ", i64 " + hi + ")")
+                } else {
+                    this.emit(r + " = call " + vtyI + " @" + pfxI + "clamp(" + vtyI + " " + recv + ", double " + lo + ", double " + hi + ")")
+                }
+                this.lastType = sCanonI
                 return r
             }
             if m == "sum" || m == "norm" {
                 r = this.nextTmp()
-                this.emit(r + " = call double @up_simd_" + m + "(<4 x double> " + recv + ")")
-                this.lastType = "float"
+                if isIntS {
+                    sumFn = pfxI + "sum"
+                    if sCanonI == "Simd<i64,4>" { sumFn = "up_simd_sum_i64" }
+                    this.emit(r + " = call i64 @" + sumFn + "(" + vtyI + " " + recv + ")")
+                    this.lastType = "int"
+                } else {
+                    this.emit(r + " = call double @" + pfxI + m + "(" + vtyI + " " + recv + ")")
+                    this.lastType = "float"
+                }
                 return r
             }
             if m == "dot" {
                 b0 = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
-                this.emit(r + " = call double @up_simd_dot(<4 x double> " + recv + ", <4 x double> " + b0 + ")")
-                this.lastType = "float"
+                if isIntS {
+                    this.emit(r + " = call i64 @" + pfxI + "dot(" + vtyI + " " + recv + ", " + vtyI + " " + b0 + ")")
+                    this.lastType = "int"
+                } else {
+                    this.emit(r + " = call double @" + pfxI + "dot(" + vtyI + " " + recv + ", " + vtyI + " " + b0 + ")")
+                    this.lastType = "float"
+                }
                 return r
             }
             if m == "lane" {
                 i0 = this.emitExpr(n.kids[0])
                 r = this.nextTmp()
-                this.emit(r + " = call double @up_simd_lane(<4 x double> " + recv + ", i64 " + i0 + ")")
-                this.lastType = "float"
+                if isIntS {
+                    this.emit(r + " = call i64 @" + pfxI + "lane(" + vtyI + " " + recv + ", i64 " + i0 + ")")
+                    this.lastType = "int"
+                } else {
+                    this.emit(r + " = call double @" + pfxI + "lane(" + vtyI + " " + recv + ", i64 " + i0 + ")")
+                    this.lastType = "float"
+                }
                 return r
             }
         }

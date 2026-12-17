@@ -1696,3 +1696,718 @@ ret:
   ret i64 %out_h
 }
 
+
+; === v0.4.0 Extended Portable SIMD Vector Lanes: Simd<f32, 8>, Simd<f32, 4>, Simd<i32, 4>, Simd<i64, 4> ===
+declare <8 x float> @llvm.fma.v8f32(<8 x float>, <8 x float>, <8 x float>)
+declare <8 x float> @llvm.sqrt.v8f32(<8 x float>)
+declare <8 x float> @llvm.fabs.v8f32(<8 x float>)
+declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
+declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
+declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
+
+; --- Simd<f32, 8> (<8 x float>) ---
+define internal <8 x float> @up_simd_f32x8_splat(double %x) alwaysinline nounwind {
+entry:
+  %f = fptrunc double %x to float
+  %v0 = insertelement <8 x float> undef, float %f, i32 0
+  %r = shufflevector <8 x float> %v0, <8 x float> undef, <8 x i32> zeroinitializer
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_add(<8 x float> %a, <8 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fadd fast <8 x float> %a, %b
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_sub(<8 x float> %a, <8 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fsub fast <8 x float> %a, %b
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_mul(<8 x float> %a, <8 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fmul fast <8 x float> %a, %b
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_div(<8 x float> %a, <8 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fdiv fast <8 x float> %a, %b
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_scale(<8 x float> %a, double %s) alwaysinline nounwind {
+entry:
+  %vs = call <8 x float> @up_simd_f32x8_splat(double %s)
+  %r = fmul fast <8 x float> %a, %vs
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_fma(<8 x float> %a, <8 x float> %b, <8 x float> %c) alwaysinline nounwind {
+entry:
+  %r = call fast <8 x float> @llvm.fma.v8f32(<8 x float> %a, <8 x float> %b, <8 x float> %c)
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_relu(<8 x float> %v) alwaysinline nounwind {
+entry:
+  %cmp = fcmp ogt <8 x float> %v, zeroinitializer
+  %r = select <8 x i1> %cmp, <8 x float> %v, <8 x float> zeroinitializer
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_clamp(<8 x float> %v, double %lo, double %hi) alwaysinline nounwind {
+entry:
+  %vlo = call <8 x float> @up_simd_f32x8_splat(double %lo)
+  %vhi = call <8 x float> @up_simd_f32x8_splat(double %hi)
+  %c1 = fcmp olt <8 x float> %v, %vlo
+  %t1 = select <8 x i1> %c1, <8 x float> %vlo, <8 x float> %v
+  %c2 = fcmp ogt <8 x float> %t1, %vhi
+  %r = select <8 x i1> %c2, <8 x float> %vhi, <8 x float> %t1
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_sqrt(<8 x float> %v) alwaysinline nounwind {
+entry:
+  %r = call <8 x float> @llvm.sqrt.v8f32(<8 x float> %v)
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_abs(<8 x float> %v) alwaysinline nounwind {
+entry:
+  %r = call <8 x float> @llvm.fabs.v8f32(<8 x float> %v)
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_max(<8 x float> %a, <8 x float> %b) alwaysinline nounwind {
+entry:
+  %cmp = fcmp ogt <8 x float> %a, %b
+  %r = select <8 x i1> %cmp, <8 x float> %a, <8 x float> %b
+  ret <8 x float> %r
+}
+
+define internal <8 x float> @up_simd_f32x8_min(<8 x float> %a, <8 x float> %b) alwaysinline nounwind {
+entry:
+  %cmp = fcmp olt <8 x float> %a, %b
+  %r = select <8 x i1> %cmp, <8 x float> %a, <8 x float> %b
+  ret <8 x float> %r
+}
+
+define internal double @up_simd_f32x8_sum(<8 x float> %v) alwaysinline nounwind {
+entry:
+  %e0 = extractelement <8 x float> %v, i32 0
+  %e1 = extractelement <8 x float> %v, i32 1
+  %e2 = extractelement <8 x float> %v, i32 2
+  %e3 = extractelement <8 x float> %v, i32 3
+  %e4 = extractelement <8 x float> %v, i32 4
+  %e5 = extractelement <8 x float> %v, i32 5
+  %e6 = extractelement <8 x float> %v, i32 6
+  %e7 = extractelement <8 x float> %v, i32 7
+  %s01 = fadd fast float %e0, %e1
+  %s23 = fadd fast float %e2, %e3
+  %s45 = fadd fast float %e4, %e5
+  %s67 = fadd fast float %e6, %e7
+  %s03 = fadd fast float %s01, %s23
+  %s47 = fadd fast float %s45, %s67
+  %tot = fadd fast float %s03, %s47
+  %d = fpext float %tot to double
+  ret double %d
+}
+
+define internal double @up_simd_f32x8_dot(<8 x float> %a, <8 x float> %b) alwaysinline nounwind {
+entry:
+  %p = fmul fast <8 x float> %a, %b
+  %r = call double @up_simd_f32x8_sum(<8 x float> %p)
+  ret double %r
+}
+
+define internal double @up_simd_f32x8_norm(<8 x float> %v) alwaysinline nounwind {
+entry:
+  %d = call double @up_simd_f32x8_dot(<8 x float> %v, <8 x float> %v)
+  %r = call double @llvm.sqrt.f64(double %d)
+  ret double %r
+}
+
+define internal double @up_simd_f32x8_lane(<8 x float> %v, i64 %idx) alwaysinline nounwind {
+entry:
+  %i32 = trunc i64 %idx to i32
+  %m = and i32 %i32, 7
+  %f = extractelement <8 x float> %v, i32 %m
+  %d = fpext float %f to double
+  ret double %d
+}
+
+define internal <8 x float> @up_simd_f32x8_load_ptr(i64 %p, i64 %elem_idx) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr float, ptr %base, i64 %elem_idx
+  %v = load <8 x float>, ptr %ep, align 4
+  ret <8 x float> %v
+}
+
+define internal void @up_simd_f32x8_store_ptr(i64 %p, i64 %elem_idx, <8 x float> %v) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr float, ptr %base, i64 %elem_idx
+  store <8 x float> %v, ptr %ep, align 4
+  ret void
+}
+
+define internal <8 x float> @up_simd_f32x8_load_list(i64 %h, i64 %idx, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 8
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr double, ptr %d, i64 %idx
+  %vd = load <8 x double>, ptr %ep0, align 8
+  %vf = fptrunc <8 x double> %vd to <8 x float>
+  ret <8 x float> %vf
+}
+
+define internal void @up_simd_f32x8_store_list(i64 %h, i64 %idx, <8 x float> %v, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 8
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr double, ptr %d, i64 %idx
+  %vd = fpext <8 x float> %v to <8 x double>
+  store <8 x double> %vd, ptr %ep0, align 8
+  ret void
+}
+
+; --- Simd<f32, 4> (<4 x float>) ---
+define internal <4 x float> @up_simd_f32x4_splat(double %x) alwaysinline nounwind {
+entry:
+  %f = fptrunc double %x to float
+  %v0 = insertelement <4 x float> undef, float %f, i32 0
+  %r = shufflevector <4 x float> %v0, <4 x float> undef, <4 x i32> zeroinitializer
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_add(<4 x float> %a, <4 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fadd fast <4 x float> %a, %b
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_sub(<4 x float> %a, <4 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fsub fast <4 x float> %a, %b
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_mul(<4 x float> %a, <4 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fmul fast <4 x float> %a, %b
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_div(<4 x float> %a, <4 x float> %b) alwaysinline nounwind {
+entry:
+  %r = fdiv fast <4 x float> %a, %b
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_scale(<4 x float> %a, double %s) alwaysinline nounwind {
+entry:
+  %vs = call <4 x float> @up_simd_f32x4_splat(double %s)
+  %r = fmul fast <4 x float> %a, %vs
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_fma(<4 x float> %a, <4 x float> %b, <4 x float> %c) alwaysinline nounwind {
+entry:
+  %r = call fast <4 x float> @llvm.fma.v4f32(<4 x float> %a, <4 x float> %b, <4 x float> %c)
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_relu(<4 x float> %v) alwaysinline nounwind {
+entry:
+  %cmp = fcmp ogt <4 x float> %v, zeroinitializer
+  %r = select <4 x i1> %cmp, <4 x float> %v, <4 x float> zeroinitializer
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_clamp(<4 x float> %v, double %lo, double %hi) alwaysinline nounwind {
+entry:
+  %vlo = call <4 x float> @up_simd_f32x4_splat(double %lo)
+  %vhi = call <4 x float> @up_simd_f32x4_splat(double %hi)
+  %c1 = fcmp olt <4 x float> %v, %vlo
+  %t1 = select <4 x i1> %c1, <4 x float> %vlo, <4 x float> %v
+  %c2 = fcmp ogt <4 x float> %t1, %vhi
+  %r = select <4 x i1> %c2, <4 x float> %vhi, <4 x float> %t1
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_sqrt(<4 x float> %v) alwaysinline nounwind {
+entry:
+  %r = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %v)
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_abs(<4 x float> %v) alwaysinline nounwind {
+entry:
+  %r = call <4 x float> @llvm.fabs.v4f32(<4 x float> %v)
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_max(<4 x float> %a, <4 x float> %b) alwaysinline nounwind {
+entry:
+  %cmp = fcmp ogt <4 x float> %a, %b
+  %r = select <4 x i1> %cmp, <4 x float> %a, <4 x float> %b
+  ret <4 x float> %r
+}
+
+define internal <4 x float> @up_simd_f32x4_min(<4 x float> %a, <4 x float> %b) alwaysinline nounwind {
+entry:
+  %cmp = fcmp olt <4 x float> %a, %b
+  %r = select <4 x i1> %cmp, <4 x float> %a, <4 x float> %b
+  ret <4 x float> %r
+}
+
+define internal double @up_simd_f32x4_sum(<4 x float> %v) alwaysinline nounwind {
+entry:
+  %e0 = extractelement <4 x float> %v, i32 0
+  %e1 = extractelement <4 x float> %v, i32 1
+  %e2 = extractelement <4 x float> %v, i32 2
+  %e3 = extractelement <4 x float> %v, i32 3
+  %s01 = fadd fast float %e0, %e1
+  %s23 = fadd fast float %e2, %e3
+  %tot = fadd fast float %s01, %s23
+  %d = fpext float %tot to double
+  ret double %d
+}
+
+define internal double @up_simd_f32x4_dot(<4 x float> %a, <4 x float> %b) alwaysinline nounwind {
+entry:
+  %p = fmul fast <4 x float> %a, %b
+  %r = call double @up_simd_f32x4_sum(<4 x float> %p)
+  ret double %r
+}
+
+define internal double @up_simd_f32x4_norm(<4 x float> %v) alwaysinline nounwind {
+entry:
+  %d = call double @up_simd_f32x4_dot(<4 x float> %v, <4 x float> %v)
+  %r = call double @llvm.sqrt.f64(double %d)
+  ret double %r
+}
+
+define internal double @up_simd_f32x4_lane(<4 x float> %v, i64 %idx) alwaysinline nounwind {
+entry:
+  %i32 = trunc i64 %idx to i32
+  %m = and i32 %i32, 3
+  %f = extractelement <4 x float> %v, i32 %m
+  %d = fpext float %f to double
+  ret double %d
+}
+
+define internal <4 x float> @up_simd_f32x4_load_ptr(i64 %p, i64 %elem_idx) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr float, ptr %base, i64 %elem_idx
+  %v = load <4 x float>, ptr %ep, align 4
+  ret <4 x float> %v
+}
+
+define internal void @up_simd_f32x4_store_ptr(i64 %p, i64 %elem_idx, <4 x float> %v) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr float, ptr %base, i64 %elem_idx
+  store <4 x float> %v, ptr %ep, align 4
+  ret void
+}
+
+define internal <4 x float> @up_simd_f32x4_load_list(i64 %h, i64 %idx, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr double, ptr %d, i64 %idx
+  %vd = load <4 x double>, ptr %ep0, align 8
+  %vf = fptrunc <4 x double> %vd to <4 x float>
+  ret <4 x float> %vf
+}
+
+define internal void @up_simd_f32x4_store_list(i64 %h, i64 %idx, <4 x float> %v, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr double, ptr %d, i64 %idx
+  %vd = fpext <4 x float> %v to <4 x double>
+  store <4 x double> %vd, ptr %ep0, align 8
+  ret void
+}
+
+; --- Simd<i32, 4> (<4 x i32>) ---
+define internal <4 x i32> @up_simd_i32x4_splat(i64 %x) alwaysinline nounwind {
+entry:
+  %x32 = trunc i64 %x to i32
+  %v0 = insertelement <4 x i32> undef, i32 %x32, i32 0
+  %r = shufflevector <4 x i32> %v0, <4 x i32> undef, <4 x i32> zeroinitializer
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_add(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %r = add <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_sub(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %r = sub <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_mul(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %r = mul <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_scale(<4 x i32> %a, i64 %s) alwaysinline nounwind {
+entry:
+  %vs = call <4 x i32> @up_simd_i32x4_splat(i64 %s)
+  %r = mul <4 x i32> %a, %vs
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_abs(<4 x i32> %v) alwaysinline nounwind {
+entry:
+  %neg = sub <4 x i32> zeroinitializer, %v
+  %lt = icmp slt <4 x i32> %v, zeroinitializer
+  %r = select <4 x i1> %lt, <4 x i32> %neg, <4 x i32> %v
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_max(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %cmp = icmp sgt <4 x i32> %a, %b
+  %r = select <4 x i1> %cmp, <4 x i32> %a, <4 x i32> %b
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_min(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %cmp = icmp slt <4 x i32> %a, %b
+  %r = select <4 x i1> %cmp, <4 x i32> %a, <4 x i32> %b
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_clamp(<4 x i32> %v, i64 %lo, i64 %hi) alwaysinline nounwind {
+entry:
+  %vlo = call <4 x i32> @up_simd_i32x4_splat(i64 %lo)
+  %vhi = call <4 x i32> @up_simd_i32x4_splat(i64 %hi)
+  %c1 = icmp slt <4 x i32> %v, %vlo
+  %t1 = select <4 x i1> %c1, <4 x i32> %vlo, <4 x i32> %v
+  %c2 = icmp sgt <4 x i32> %t1, %vhi
+  %r = select <4 x i1> %c2, <4 x i32> %vhi, <4 x i32> %t1
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_band(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %r = and <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_bor(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %r = or <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_bxor(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %r = xor <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+
+define internal i64 @up_simd_i32x4_sum(<4 x i32> %v) alwaysinline nounwind {
+entry:
+  %e0 = extractelement <4 x i32> %v, i32 0
+  %e1 = extractelement <4 x i32> %v, i32 1
+  %e2 = extractelement <4 x i32> %v, i32 2
+  %e3 = extractelement <4 x i32> %v, i32 3
+  %x0 = sext i32 %e0 to i64
+  %x1 = sext i32 %e1 to i64
+  %x2 = sext i32 %e2 to i64
+  %x3 = sext i32 %e3 to i64
+  %s01 = add i64 %x0, %x1
+  %s23 = add i64 %x2, %x3
+  %r = add i64 %s01, %s23
+  ret i64 %r
+}
+
+define internal i64 @up_simd_i32x4_dot(<4 x i32> %a, <4 x i32> %b) alwaysinline nounwind {
+entry:
+  %p = mul <4 x i32> %a, %b
+  %r = call i64 @up_simd_i32x4_sum(<4 x i32> %p)
+  ret i64 %r
+}
+
+define internal i64 @up_simd_i32x4_lane(<4 x i32> %v, i64 %idx) alwaysinline nounwind {
+entry:
+  %i32 = trunc i64 %idx to i32
+  %m = and i32 %i32, 3
+  %e = extractelement <4 x i32> %v, i32 %m
+  %r = sext i32 %e to i64
+  ret i64 %r
+}
+
+define internal <4 x i32> @up_simd_i32x4_load_ptr(i64 %p, i64 %elem_idx) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr i32, ptr %base, i64 %elem_idx
+  %v = load <4 x i32>, ptr %ep, align 4
+  ret <4 x i32> %v
+}
+
+define internal void @up_simd_i32x4_store_ptr(i64 %p, i64 %elem_idx, <4 x i32> %v) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr i32, ptr %base, i64 %elem_idx
+  store <4 x i32> %v, ptr %ep, align 4
+  ret void
+}
+
+define internal <4 x i32> @up_simd_i32x4_load_list(i64 %h, i64 %idx, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr i64, ptr %d, i64 %idx
+  %v64 = load <4 x i64>, ptr %ep0, align 8
+  %v32 = trunc <4 x i64> %v64 to <4 x i32>
+  ret <4 x i32> %v32
+}
+
+define internal void @up_simd_i32x4_store_list(i64 %h, i64 %idx, <4 x i32> %v, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr i64, ptr %d, i64 %idx
+  %v64 = sext <4 x i32> %v to <4 x i64>
+  store <4 x i64> %v64, ptr %ep0, align 8
+  ret void
+}
+
+; --- Simd<i64, 4> (<4 x i64>) ---
+define internal <4 x i64> @up_simd_i64x4_add(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %r = add <4 x i64> %a, %b
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_sub(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %r = sub <4 x i64> %a, %b
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_mul(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %r = mul <4 x i64> %a, %b
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_scale(<4 x i64> %a, i64 %s) alwaysinline nounwind {
+entry:
+  %vs = call <4 x i64> @up_simd_splat_i64(i64 %s)
+  %r = mul <4 x i64> %a, %vs
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_abs(<4 x i64> %v) alwaysinline nounwind {
+entry:
+  %neg = sub <4 x i64> zeroinitializer, %v
+  %lt = icmp slt <4 x i64> %v, zeroinitializer
+  %r = select <4 x i1> %lt, <4 x i64> %neg, <4 x i64> %v
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_max(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %cmp = icmp sgt <4 x i64> %a, %b
+  %r = select <4 x i1> %cmp, <4 x i64> %a, <4 x i64> %b
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_min(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %cmp = icmp slt <4 x i64> %a, %b
+  %r = select <4 x i1> %cmp, <4 x i64> %a, <4 x i64> %b
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_clamp(<4 x i64> %v, i64 %lo, i64 %hi) alwaysinline nounwind {
+entry:
+  %vlo = call <4 x i64> @up_simd_splat_i64(i64 %lo)
+  %vhi = call <4 x i64> @up_simd_splat_i64(i64 %hi)
+  %c1 = icmp slt <4 x i64> %v, %vlo
+  %t1 = select <4 x i1> %c1, <4 x i64> %vlo, <4 x i64> %v
+  %c2 = icmp sgt <4 x i64> %t1, %vhi
+  %r = select <4 x i1> %c2, <4 x i64> %vhi, <4 x i64> %t1
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_band(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %r = and <4 x i64> %a, %b
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_bor(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %r = or <4 x i64> %a, %b
+  ret <4 x i64> %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_bxor(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %r = xor <4 x i64> %a, %b
+  ret <4 x i64> %r
+}
+
+define internal i64 @up_simd_i64x4_dot(<4 x i64> %a, <4 x i64> %b) alwaysinline nounwind {
+entry:
+  %p = mul <4 x i64> %a, %b
+  %r = call i64 @up_simd_sum_i64(<4 x i64> %p)
+  ret i64 %r
+}
+
+define internal i64 @up_simd_i64x4_lane(<4 x i64> %v, i64 %idx) alwaysinline nounwind {
+entry:
+  %i32 = trunc i64 %idx to i32
+  %m = and i32 %i32, 3
+  %r = extractelement <4 x i64> %v, i32 %m
+  ret i64 %r
+}
+
+define internal <4 x i64> @up_simd_i64x4_load_ptr(i64 %p, i64 %elem_idx) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr i64, ptr %base, i64 %elem_idx
+  %v = load <4 x i64>, ptr %ep, align 8
+  ret <4 x i64> %v
+}
+
+define internal void @up_simd_i64x4_store_ptr(i64 %p, i64 %elem_idx, <4 x i64> %v) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr i64, ptr %base, i64 %elem_idx
+  store <4 x i64> %v, ptr %ep, align 8
+  ret void
+}
+
+define internal <4 x i64> @up_simd_i64x4_load_list(i64 %h, i64 %idx, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr i64, ptr %d, i64 %idx
+  %v = load <4 x i64>, ptr %ep0, align 8
+  ret <4 x i64> %v
+}
+
+define internal void @up_simd_i64x4_store_list(i64 %h, i64 %idx, <4 x i64> %v, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep0 = getelementptr i64, ptr %d, i64 %idx
+  store <4 x i64> %v, ptr %ep0, align 8
+  ret void
+}

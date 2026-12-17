@@ -483,6 +483,29 @@ func upIsFloatType(t: str) -> bool {
     return t == "float" || t == "float32" || t == "float64"
 }
 
+func upCanonSimdType(t: str) -> str {
+    if t == "Simd" || t == "Simd<f64,4>" || t == "Simd<float,4>" || t == "Simd<float64,4>" { return "Simd" }
+    if t == "Simd<f32,8>" || t == "Simd<float32,8>" { return "Simd<f32,8>" }
+    if t == "Simd<f32,4>" || t == "Simd<float32,4>" { return "Simd<f32,4>" }
+    if t == "Simd<i32,4>" || t == "Simd<int32,4>" { return "Simd<i32,4>" }
+    if t == "Simd<i64,4>" || t == "Simd<int,4>" || t == "Simd<int64,4>" { return "Simd<i64,4>" }
+    return ""
+}
+
+func upIsSimdType(t: str) -> bool {
+    return upCanonSimdType(t) != ""
+}
+
+func upSimdIsInt(t: str) -> bool {
+    c = upCanonSimdType(t)
+    return c == "Simd<i32,4>" || c == "Simd<i64,4>"
+}
+
+func upSimdLanes(t: str) -> int {
+    if upCanonSimdType(t) == "Simd<f32,8>" { return 8 }
+    return 4
+}
+
 func upIsFnType(t: str) -> bool {
     return t.startsWith("fn(") && t.contains(")->")
 }
@@ -1525,6 +1548,7 @@ class TypeChecker {
         eBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(expected)))
         gBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(got)))
         if eBase == gBase { return true }
+        if upIsSimdType(eBase) && upIsSimdType(gBase) { return upCanonSimdType(eBase) == upCanonSimdType(gBase) }
         if this.p.unionTypes.has(eBase) {
             uParts = this.p.unionTypes[eBase].split("|")
             for ui in range(len(uParts)) {
@@ -1738,6 +1762,12 @@ class TypeChecker {
                 _ = this.instantiateGenericClass(gHead, gArgParts, nd)
                 return
             }
+        }
+        if b.startsWith("Simd<") && b.endsWith(">") {
+            if !upIsSimdType(b) {
+                this.addErrNode("E_UNKNOWN_TYPE", "unsupported SIMD vector type '" + b + "'", "use Simd<f64, 4> (or Simd), Simd<f32, 8>, Simd<f32, 4>, Simd<i32, 4>, or Simd<i64, 4>", nd)
+            }
+            return
         }
         if b.startsWith("Map<") && b.endsWith(">") {
             mParts = this.splitTopLevel(b.slice(4, len(b) - 1), ",")
@@ -3657,7 +3687,10 @@ class TypeChecker {
                 return "str"
             }
             if n.i1 == TokKind.At {
-                if lBase == "Simd" && rBase == "Simd" { return "float" }
+                if upIsSimdType(lBase) && upIsSimdType(rBase) && upCanonSimdType(lBase) == upCanonSimdType(rBase) {
+                    if upSimdIsInt(lBase) { return "int" }
+                    return "float"
+                }
                 if (lBase.startsWith("List<") || lBase.startsWith("Array[")) && (rBase.startsWith("List<") || rBase.startsWith("Array[")) {
                     leAt = this.stripOpt(this.stripFrozen(this.arrayElemType(lBase)))
                     reAt = this.stripOpt(this.stripFrozen(this.arrayElemType(rBase)))
@@ -3672,17 +3705,25 @@ class TypeChecker {
                 }
                 return "float"
             }
-            if lBase == "Simd" || rBase == "Simd" {
-                if lBase == "Simd" && rBase == "Simd" && (n.i1 == TokKind.Plus || n.i1 == TokKind.Minus || n.i1 == TokKind.Star || n.i1 == TokKind.Slash) {
-                    return "Simd"
+            if upIsSimdType(lBase) || upIsSimdType(rBase) {
+                lcS = upCanonSimdType(lBase)
+                rcS = upCanonSimdType(rBase)
+                if lcS != "" && rcS != "" && lcS == rcS && (n.i1 == TokKind.Plus || n.i1 == TokKind.Minus || n.i1 == TokKind.Star || (!upSimdIsInt(lcS) && n.i1 == TokKind.Slash)) {
+                    return lcS
                 }
-                if n.i1 == TokKind.Star && ((lBase == "Simd" && (upIsFloatType(rBase) || rBase == "unknown")) || ((upIsFloatType(lBase) || lBase == "unknown") && rBase == "Simd")) {
-                    return "Simd"
+                if n.i1 == TokKind.Star {
+                    if lcS != "" && ((!upSimdIsInt(lcS) && (upIsFloatType(rBase) || rBase == "unknown")) || (upSimdIsInt(lcS) && (upIsIntType(rBase) || rBase == "unknown"))) {
+                        return lcS
+                    }
+                    if rcS != "" && ((!upSimdIsInt(rcS) && (upIsFloatType(lBase) || lBase == "unknown")) || (upSimdIsInt(rcS) && (upIsIntType(lBase) || lBase == "unknown"))) {
+                        return rcS
+                    }
                 }
                 if lBase != "unknown" && rBase != "unknown" {
-                    this.addErrNode("E_TYPE_MISMATCH", "invalid Simd binary operation between " + lt + " and " + rt, "use Simd +/-/*/ / Simd, Simd * float, or Simd @ Simd", n)
+                    this.addErrNode("E_TYPE_MISMATCH", "invalid Simd binary operation between " + lt + " and " + rt, "use matching Simd lanes with +/-/*/ / Simd, Simd * scalar, or Simd @ Simd", n)
                 }
-                return "Simd"
+                if lcS != "" { return lcS }
+                return rcS
             }
             if n.i1 == TokKind.Star {
                 if (lBase.startsWith("List<") || lBase.startsWith("Array[")) && (rBase.startsWith("List<") || rBase.startsWith("Array[")) {
@@ -3845,7 +3886,13 @@ class TypeChecker {
                 return argTypes[0]
             }
             if n.s1 == "StrBuf" { return "StrBuf" }
-            if n.s1 == "Simd" { return "Simd" }
+            if n.s1 == "Simd" {
+                if n.s2 != "" {
+                    scT = upCanonSimdType("Simd<" + n.s2 + ">")
+                    if scT != "" { return scT }
+                }
+                return "Simd"
+            }
             if n.s1 == "Error" { return "Error" }
             if (n.s1 == "list_fill" || n.s1 == "listFill") && len(n.kids) >= 2 {
                 return "List<" + argTypes[1] + ">"
@@ -4239,8 +4286,14 @@ class TypeChecker {
                     return "int"
                 }
                 if mod0 == "Simd" {
-                    if m == "splat" || m == "load" || m == "load_ptr" { return "Simd" }
+                    sRet = "Simd"
+                    if rn0.s2 != "" {
+                        scM = upCanonSimdType("Simd<" + rn0.s2 + ">")
+                        if scM != "" { sRet = scM }
+                    }
+                    if m == "splat" || m == "load" || m == "load_ptr" { return sRet }
                     if m == "store" || m == "store_ptr" { return "nil" }
+                    if m == "lanes" { return "int" }
                 }
                 if mod0 == "accel" || mod0 == "Accel" {
                     if m == "simd_lanes" || m == "ilp_width" { return "int" }
@@ -4299,9 +4352,16 @@ class TypeChecker {
                 if m == "write_i8" || m == "write_u8" || m == "write_i16" || m == "write_u16" || m == "write_i32" || m == "write_u32" || m == "write_i64" || m == "write_u64" || m == "write_f32" || m == "write_f64" || m == "write_ptr" || m == "copy_from" || m == "fill" || m == "zero" { return "nil" }
                 return "int"
             }
-            if this.stripOpt(rt) == "Simd" {
-                if m == "sum" || m == "dot" || m == "norm" || m == "lane" { return "float" }
-                if m == "add" || m == "sub" || m == "mul" || m == "div" || m == "scale" || m == "fma" || m == "relu" || m == "clamp" || m == "sqrt" || m == "abs" || m == "max" || m == "min" { return "Simd" }
+            simdRt = upCanonSimdType(this.stripOpt(rt))
+            if simdRt != "" {
+                if m == "lanes" { return "int" }
+                if upSimdIsInt(simdRt) {
+                    if m == "sum" || m == "dot" || m == "lane" { return "int" }
+                    if m == "add" || m == "sub" || m == "mul" || m == "scale" || m == "clamp" || m == "abs" || m == "max" || m == "min" || m == "band" || m == "bor" || m == "bxor" { return simdRt }
+                } else {
+                    if m == "sum" || m == "dot" || m == "norm" || m == "lane" { return "float" }
+                    if m == "add" || m == "sub" || m == "mul" || m == "div" || m == "scale" || m == "fma" || m == "relu" || m == "clamp" || m == "sqrt" || m == "abs" || m == "max" || m == "min" { return simdRt }
+                }
             }
             if this.stripOpt(rt) == "Bytes" {
                 if m == "ptr" || m == "c_ptr" { return "Ptr" }
