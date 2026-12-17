@@ -199,7 +199,8 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 | [Run, Build, Debug & Profile](./docs/commands/run_and_build.md) | Compilation targets, `udb` debugger, `up profile`, and `up trace` |
 | [Upgrade, Pin & Env](./docs/commands/upgrade_and_env.md) | Multi-version installs, `.up-version`, and shell setup |
 | [WebAssembly, Android & iOS](./docs/concepts/wasm.md) | Cross-compilation for `wasm32`, [Android NDK](./docs/concepts/android.md), and [iOS Mach-O](./docs/concepts/ios.md) |
-| [Official Packages](./docs/concepts/official_packages.md) | Installing `up.num`, `up.ml`, `up.image`, `up.audio`, `up.graphics`, and `up.game` via `up pkg` |
+| [Official Packages](./docs/concepts/official_packages.md) | Installing `up.data`, `up.plot`, `up.num`, `up.ml`, `up.image`, `up.audio`, `up.graphics`, and `up.game` via `up pkg` |
+| [Roadmap](./docs/ROADMAP.md) | Shipped milestones (`v0.1.0`, `v0.2.0`), active `v0.3.0` work, and post-`v0.3.0` plans through `v1.0.0` |
 
 <details>
 <summary>Complete documentation index and type system diagram</summary>
@@ -219,13 +220,18 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 </details>
 
 <details>
-<summary>Roadmap (v0.1.0 – v0.3.0)</summary>
+<summary>Roadmap (v0.1.0 to v1.0.0)</summary>
 
 | Area | Target | Status | Scope |
 | --- | --- | --- | --- |
-| **Self-hosted compiler & unified CLI** | `v0.1.0` | Done | 19-module self-hosted compiler (`src/`), 3-stage fixed-point proof, 0-byte leak verification, full CLI + mobile/WASM targets |
-| **Embedded LLVM / LLD & prebuilt installers** | `v0.2.0` | Done | In-process `libLLVM 18` + `lld 18` and standalone `.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip` releases across macOS/Linux/Windows |
-| **Self-hosted runtime & `-O0` native backend** | `v0.3.0` | Planned | Migrate LLVM IR runtime modules into `.up` and emit direct x86-64/ARM64 machine code for instant `-O0` dev builds |
+| **Self-hosted compiler and unified CLI** | `v0.1.0` | Done | 19 module self-hosted compiler (`src/`), 3 stage fixed-point proof, 0 byte leak verification, full CLI, mobile, and WASM targets |
+| **Embedded LLVM / LLD and built-in codecs** | `v0.2.0` | Done | In-process `libLLVM 18` and `lld 18`, standalone `.dmg`/`.msi`/`.deb`/`.tar.gz`/`.zip` releases, built-in ser/de and compression, and coverage UI |
+| **Self-hosted runtime and `-O0` native backend** | `v0.3.0` | In Progress | Migrate LLVM IR runtime modules into `runtime/up/*.up`, emit direct x86-64/ARM64 machine code for fast `-O0` dev builds, and cut peak RSS |
+| **Incremental builds, SIMD, and IDE parity** | `v0.4.0` | Planned | Module-level incremental caching, `Simd` and zero-copy buffer views, exhaustive `match`, generic bounds, and complete LSP/DAP tooling |
+| **Scheduler tuning, lockfiles, and WASI P2** | `v0.5.0` | Planned | Work-stealing scheduler tuning, `upkg.lock` deterministic dependency solver, workspace builds, and WebAssembly Component Model / mobile zero-copy FFI |
+| **Fuzzing, regression gates, and 1.0 freeze** | `v0.6.0` to `v1.0.0` | Planned | Built-in `up fuzz`, automated GCP `n2-standard-8` RSS and latency gates, standard library audit, and stable `v1.0.0` language and ABI guarantee |
+
+See [docs/ROADMAP.md](./docs/ROADMAP.md) for detailed milestone deliverables.
 
 </details>
 
