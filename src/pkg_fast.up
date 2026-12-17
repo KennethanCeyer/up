@@ -1,5 +1,6 @@
-# High-performance native transport, archive extraction, CAS hardlink materialization,
-# SHA-256 byte hashing, and UpFlow concurrent worker pools for `up pkg` (`upkg`).
+# High-performance native transport (persistent keep-alive pool + HTTP/1.1 pipelining),
+# archive extraction, CAS hardlink materialization, native Ptr SHA-256 byte hashing,
+# low-syscall directory hashing, and UpFlow concurrent worker pools for `up pkg` (`upkg`).
 
 import os
 import file
@@ -25,25 +26,56 @@ func pkgFastRecv(fd: int, buf: Ptr, n: int) -> int {
 @c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "link")
 func pkgFastCHardLink(oldp: str, newp: str) -> int32
 
-# ---------------------------------------------------------------------------
-# Pure-up FIPS 180-4 SHA-256 over binary Bytes (no NUL-string truncation)
-# ---------------------------------------------------------------------------
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "opendir")
+func pkgFastCOpendir(path: str) -> Ptr
 
-func pkgRotr32(x: int, n: int) -> int {
-    xu = x & 4294967295
-    return ((xu >> n) | ((xu << (32 - n)) & 4294967295)) & 4294967295
-}
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "readdir")
+func pkgFastCReaddir(d: Ptr) -> Ptr
+
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "closedir")
+func pkgFastCClosedir(d: Ptr) -> int32
+
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "read")
+func pkgFastCRead(fd: int32, buf: Ptr, n: int) -> int
+
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "write")
+func pkgFastCWrite(fd: int32, buf: Ptr, n: int) -> int
+
+# ---------------------------------------------------------------------------
+# Fast Native-Ptr FIPS 180-4 SHA-256 over Binary Buffers (Zero List<int> Alloc)
+# ---------------------------------------------------------------------------
 
 func pkgHexDigit(v: int) -> byte {
     if v < 10 { return byte(48 + v) }
     return byte(87 + v)
 }
 
-func pkgSha256Bytes(data: Bytes) -> str {
-    n = data.len()
-    p = data.cPtr()
+func pkgInitSha256K(kp: Ptr) -> nil {
+    kp.writeU32(0, 1116352408); kp.writeU32(4, 1899447441); kp.writeU32(8, 3049323471); kp.writeU32(12, 3921009573)
+    kp.writeU32(16, 961987163); kp.writeU32(20, 1508970993); kp.writeU32(24, 2453635748); kp.writeU32(28, 2870763221)
+    kp.writeU32(32, 3624381080); kp.writeU32(36, 310598401); kp.writeU32(40, 607225278); kp.writeU32(44, 1426881987)
+    kp.writeU32(48, 1925078388); kp.writeU32(52, 2162078206); kp.writeU32(56, 2614888103); kp.writeU32(60, 3248222580)
+    kp.writeU32(64, 3835390401); kp.writeU32(68, 4022224774); kp.writeU32(72, 264347078); kp.writeU32(76, 604807628)
+    kp.writeU32(80, 770255983); kp.writeU32(84, 1249150122); kp.writeU32(88, 1555081692); kp.writeU32(92, 1996064986)
+    kp.writeU32(96, 2554220882); kp.writeU32(100, 2821834349); kp.writeU32(104, 2952996808); kp.writeU32(108, 3210313671)
+    kp.writeU32(112, 3336571891); kp.writeU32(116, 3584528711); kp.writeU32(120, 113926993); kp.writeU32(124, 338241895)
+    kp.writeU32(128, 666307205); kp.writeU32(132, 773529912); kp.writeU32(136, 1294757372); kp.writeU32(140, 1396182291)
+    kp.writeU32(144, 1695183700); kp.writeU32(148, 1986661051); kp.writeU32(152, 2177026350); kp.writeU32(156, 2456956037)
+    kp.writeU32(160, 2730485921); kp.writeU32(164, 2820302411); kp.writeU32(168, 3259730800); kp.writeU32(172, 3345764771)
+    kp.writeU32(176, 3516065817); kp.writeU32(180, 3600352804); kp.writeU32(184, 4094571909); kp.writeU32(188, 275423344)
+    kp.writeU32(192, 430227734); kp.writeU32(196, 506948616); kp.writeU32(200, 659060556); kp.writeU32(204, 883997877)
+    kp.writeU32(208, 958139571); kp.writeU32(212, 1322822218); kp.writeU32(216, 1537002063); kp.writeU32(220, 1747873779)
+    kp.writeU32(224, 1955562222); kp.writeU32(228, 2024104815); kp.writeU32(232, 2227730452); kp.writeU32(236, 2361852424)
+    kp.writeU32(240, 2428436474); kp.writeU32(244, 2756734187); kp.writeU32(248, 3204031479); kp.writeU32(252, 3329325298)
+}
 
-    # Initial hash values (first 32 bits of fractional parts of sqrt of first 8 primes)
+func pkgSha256PtrScratch(p: Ptr, n: int, scratch: Bytes) -> str {
+    # scratch layout: [0..255] = k[64], [256..511] = w[64], [512..639] = tail padding (128B)
+    sp = scratch.cPtr()
+    kp = sp
+    wp = sp.offset(256)
+    tp = sp.offset(512)
+
     h0 = 1779033703
     h1 = 3144134277
     h2 = 1013904242
@@ -53,65 +85,50 @@ func pkgSha256Bytes(data: Bytes) -> str {
     h6 = 528734635
     h7 = 1541459225
 
-    # Round constants
-    k = [
-        1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
-        3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
-        3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
-        2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
-        666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
-        2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
-        430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
-        1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
-    ]
+    mask32 = 4294967295
+    fullEnd = (n / 64) * 64
+    rem = n - fullEnd
+    tailBlocks = 1
+    if rem >= 56 { tailBlocks = 2 }
+    tailLen = tailBlocks * 64
 
-    # Padded message length: multiple of 64 bytes with 0x80 + 64-bit big-endian bit length
-    totalLen = ((n + 9 + 63) / 64) * 64
-    w = List<int>()
-    for wi in range(64) { w.push(0) }
-
-    bitLen = n * 8
-    blkOff = 0
-    while blkOff < totalLen {
-        for wi in range(16) {
-            base = blkOff + wi * 4
-            b0 = 0
-            b1 = 0
-            b2 = 0
-            b3 = 0
-            if base < n { b0 = p.readU8(base) }
-            else if base == n { b0 = 128 }
-            else if base >= totalLen - 8 {
-                sh = (totalLen - 1 - base) * 8
-                b0 = (bitLen >> sh) & 255
-            }
-            if base + 1 < n { b1 = p.readU8(base + 1) }
-            else if base + 1 == n { b1 = 128 }
-            else if base + 1 >= totalLen - 8 {
-                sh = (totalLen - 2 - base) * 8
-                b1 = (bitLen >> sh) & 255
-            }
-            if base + 2 < n { b2 = p.readU8(base + 2) }
-            else if base + 2 == n { b2 = 128 }
-            else if base + 2 >= totalLen - 8 {
-                sh = (totalLen - 3 - base) * 8
-                b2 = (bitLen >> sh) & 255
-            }
-            if base + 3 < n { b3 = p.readU8(base + 3) }
-            else if base + 3 == n { b3 = 128 }
-            else if base + 3 >= totalLen - 8 {
-                sh = (totalLen - 4 - base) * 8
-                b3 = (bitLen >> sh) & 255
-            }
-            w[wi] = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 4294967295
+    # Prepare final 1 or 2 padded tail blocks once in scratch[512..]
+    for ti in range(tailLen) {
+        if ti < rem {
+            tp.writeU8(ti, p.readU8(fullEnd + ti))
+        } else if ti == rem {
+            tp.writeU8(ti, 128)
+        } else {
+            tp.writeU8(ti, 0)
         }
+    }
+    bitLen = n * 8
+    for bi in range(8) {
+        sh = (7 - bi) * 8
+        tp.writeU8(tailLen - 8 + bi, (bitLen >> sh) & 255)
+    }
 
-        for wi in range(16, 64) {
-            v15 = w[wi - 15]
-            s0 = pkgRotr32(v15, 7) ^ pkgRotr32(v15, 18) ^ (v15 >> 3)
-            v2 = w[wi - 2]
-            s1 = pkgRotr32(v2, 17) ^ pkgRotr32(v2, 19) ^ (v2 >> 10)
-            w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & 4294967295
+    totalBlocks = (fullEnd / 64) + tailBlocks
+    fullBlocks = fullEnd / 64
+    for bIdx in range(totalBlocks) {
+        blkPtr = p.offset(bIdx * 64)
+        if bIdx >= fullBlocks {
+            blkPtr = tp.offset((bIdx - fullBlocks) * 64)
+        }
+        for wi in range(16) {
+            off = wi * 4
+            wVal = ((blkPtr.readU8(off) << 24) | (blkPtr.readU8(off + 1) << 16) | (blkPtr.readU8(off + 2) << 8) | blkPtr.readU8(off + 3)) & mask32
+            wp.writeU32(off, wVal)
+        }
+        wi = 16
+        while wi < 64 {
+            v15 = wp.readU32((wi - 15) * 4)
+            s0 = (((v15 >> 7) | (v15 << 25)) ^ ((v15 >> 18) | (v15 << 14)) ^ (v15 >> 3)) & mask32
+            v2 = wp.readU32((wi - 2) * 4)
+            s1 = (((v2 >> 17) | (v2 << 15)) ^ ((v2 >> 19) | (v2 << 13)) ^ (v2 >> 10)) & mask32
+            wv = (wp.readU32((wi - 16) * 4) + s0 + wp.readU32((wi - 7) * 4) + s1) & mask32
+            wp.writeU32(wi * 4, wv)
+            wi += 1
         }
 
         a = h0
@@ -123,49 +140,61 @@ func pkgSha256Bytes(data: Bytes) -> str {
         g = h6
         hh = h7
 
-        for wi in range(64) {
-            s1 = pkgRotr32(e, 6) ^ pkgRotr32(e, 11) ^ pkgRotr32(e, 25)
-            ch = (e & f) ^ (((~e) & 4294967295) & g)
-            t1 = (hh + s1 + ch + k[wi] + w[wi]) & 4294967295
-            s0 = pkgRotr32(a, 2) ^ pkgRotr32(a, 13) ^ pkgRotr32(a, 22)
+        wi = 0
+        while wi < 64 {
+            s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & mask32
+            ch = (e & f) ^ (((~e) & mask32) & g)
+            t1 = (hh + s1 + ch + kp.readU32(wi * 4) + wp.readU32(wi * 4)) & mask32
+            s0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & mask32
             maj = (a & b) ^ (a & cc) ^ (b & cc)
-            t2 = (s0 + maj) & 4294967295
+            t2 = (s0 + maj) & mask32
 
             hh = g
             g = f
             f = e
-            e = (d + t1) & 4294967295
+            e = (d + t1) & mask32
             d = cc
             cc = b
             b = a
-            a = (t1 + t2) & 4294967295
+            a = (t1 + t2) & mask32
+            wi += 1
         }
 
-        h0 = (h0 + a) & 4294967295
-        h1 = (h1 + b) & 4294967295
-        h2 = (h2 + cc) & 4294967295
-        h3 = (h3 + d) & 4294967295
-        h4 = (h4 + e) & 4294967295
-        h5 = (h5 + f) & 4294967295
-        h6 = (h6 + g) & 4294967295
-        h7 = (h7 + hh) & 4294967295
-        blkOff += 64
+        h0 = (h0 + a) & mask32
+        h1 = (h1 + b) & mask32
+        h2 = (h2 + cc) & mask32
+        h3 = (h3 + d) & mask32
+        h4 = (h4 + e) & mask32
+        h5 = (h5 + f) & mask32
+        h6 = (h6 + g) & mask32
+        h7 = (h7 + hh) & mask32
     }
 
-    hs = [h0, h1, h2, h3, h4, h5, h6, h7]
     sb = StrBuf()
-    for hi in range(8) {
-        val = hs[hi]
-        for ni in range(8) {
-            sh = (7 - ni) * 4
-            sb.appendByte(pkgHexDigit((val >> sh) & 15))
-        }
-    }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h0 >> ((7 - ni) * 4)) & 15)) }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h1 >> ((7 - ni) * 4)) & 15)) }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h2 >> ((7 - ni) * 4)) & 15)) }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h3 >> ((7 - ni) * 4)) & 15)) }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h4 >> ((7 - ni) * 4)) & 15)) }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h5 >> ((7 - ni) * 4)) & 15)) }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h6 >> ((7 - ni) * 4)) & 15)) }
+    for ni in range(8) { sb.appendByte(pkgHexDigit((h7 >> ((7 - ni) * 4)) & 15)) }
     return sb.str()
 }
 
+func pkgNewSha256Scratch() -> Bytes {
+    sc = bytes.alloc(640)
+    pkgInitSha256K(sc.cPtr())
+    return sc
+}
+
+func pkgSha256Bytes(data: Bytes) -> str {
+    sc = pkgNewSha256Scratch()
+    return pkgSha256PtrScratch(data.cPtr(), data.len(), sc)
+}
+
 # ---------------------------------------------------------------------------
-# Fast OS hardlink + tree materialization helpers
+# Fast OS Hardlink, Single-Syscall Directory Creation & Low-Syscall Tree Hash
 # ---------------------------------------------------------------------------
 
 func pkgFastParentDir(p: str) -> str {
@@ -175,11 +204,23 @@ func pkgFastParentDir(p: str) -> str {
     return p.readN(0, idx).toStr()
 }
 
+func pkgFastEnsureDir(p: str) -> nil {
+    if file.mkdir(p) { return }
+    if !file.isDir(p) {
+        file.mkdirAll(p)
+    }
+}
+
 func pkgHardLinkOrCopy(srcPath: str, dstPath: str) -> int {
     if os.platform() != "windows" {
-        if file.exists(dstPath) { file.remove(dstPath) }
+        # Try link() directly first (1 syscall, zero access/stat on fresh cold install)
         rc = pkgFastCHardLink(srcPath, dstPath)
         if rc == 0 { return 1 }
+        if file.exists(dstPath) {
+            file.remove(dstPath)
+            rc2 = pkgFastCHardLink(srcPath, dstPath)
+            if rc2 == 0 { return 1 }
+        }
     }
     bs = file.readBytes(srcPath)
     file.writeBytes(dstPath, bs)
@@ -190,10 +231,54 @@ func pkgFastIsIgnoredEntry(name: str) -> bool {
     return name == "." || name == ".." || name == ".git" || name == "node_modules" || name == ".DS_Store" || name == ".upkg-tmp"
 }
 
-func pkgFastCollectFiles(rootDir: str, relPrefix: str, out: List<str>) -> nil {
+func pkgFastWritePtrToFile(outPath: str, p: Ptr, sz: int) -> bool {
+    if os.platform() == "windows" {
+        tmpB = bytes.alloc(sz)
+        if sz > 0 {
+            tp = tmpB.cPtr()
+            for i in range(sz) { tp.writeU8(i, p.readU8(i)) }
+        }
+        return file.writeBytes(outPath, tmpB) >= 0
+    }
+    f = file.open(outPath, "w")
+    fd = f.fd()
+    off = 0
+    ok = true
+    while off < sz {
+        w = pkgFastCWrite(fd, p.offset(off), sz - off)
+        if w <= 0 {
+            ok = false
+            break
+        }
+        off += w
+    }
+    f.close()
+    return ok
+}
+
+func pkgPtrHasNul(p: Ptr, n: int) -> bool {
+    i = 0
+    while i < n {
+        if p.readU8(i) == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+func pkgPtrAppendHex(sb: StrBuf, p: Ptr, n: int) -> nil {
+    i = 0
+    while i < n {
+        b = p.readU8(i)
+        sb.appendByte(pkgHexDigit((b >> 4) & 15))
+        sb.appendByte(pkgHexDigit(b & 15))
+        i += 1
+    }
+}
+
+func pkgFastCollectFilesPortable(rootDir: str, relPrefix: str, out: List<str>) -> bool {
     dirPath = rootDir
     if relPrefix != "" { dirPath = rootDir + "/" + relPrefix }
-    if !file.exists(dirPath) || !file.isDir(dirPath) { return }
+    if !file.isDir(dirPath) { return false }
     entries = file.listDir(dirPath)
     entries.sort()
     for i in range(len(entries)) {
@@ -203,11 +288,101 @@ func pkgFastCollectFiles(rootDir: str, relPrefix: str, out: List<str>) -> nil {
         if relPrefix != "" { rel = relPrefix + "/" + ent }
         full = rootDir + "/" + rel
         if file.isDir(full) {
-            pkgFastCollectFiles(rootDir, rel, out)
+            pkgFastCollectFilesPortable(rootDir, rel, out)
         } else {
             out.push(rel)
         }
     }
+    return true
+}
+
+func pkgStrGt(a: str, b: str) -> bool {
+    na = len(a)
+    nb = len(b)
+    m = na
+    if nb < m { m = nb }
+    for i in range(m) {
+        ba = a.byteAt(i)
+        bb = b.byteAt(i)
+        if ba != bb { return ba > bb }
+    }
+    return na > nb
+}
+
+func pkgDispatchDirentLinux(rootDir: str, relPrefix: str, nm: str, dt: int, out: List<str>) -> nil {
+    rel = nm
+    if relPrefix != "" { rel = relPrefix + "/" + nm }
+    if dt == 8 { out.push(rel) }
+    else if dt == 4 { pkgFastCollectFilesLinux(rootDir, rel, out) }
+    else {
+        if file.isDir(rootDir + "/" + rel) { pkgFastCollectFilesLinux(rootDir, rel, out) }
+        else { out.push(rel) }
+    }
+}
+
+func pkgFastCollectFilesLinux(rootDir: str, relPrefix: str, out: List<str>) -> bool {
+    dirPath = rootDir
+    if relPrefix != "" { dirPath = rootDir + "/" + relPrefix }
+    d = pkgFastCOpendir(dirPath)
+    if d.isNull() { return false }
+
+    # Collect entry names and Linux d_type (DT_DIR=4, DT_REG=8, DT_UNKNOWN=0) in one readdir pass
+    names = List<str>()
+    dTypes = List<int>()
+    while true {
+        ent = pkgFastCReaddir(d)
+        if ent.isNull() { break }
+        # Linux x86_64/aarch64 struct dirent: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + d_name[...]
+        c0 = ent.readU8(19)
+        if c0 == 46 {
+            c1 = ent.readU8(20)
+            if c1 == 0 { continue }
+            if c1 == 46 && ent.readU8(21) == 0 { continue }
+        }
+        dType = ent.readU8(18)
+        np = ent.offset(19)
+        nLen = 0
+        while np.readU8(nLen) != 0 { nLen += 1 }
+        nm = np.readStrN(nLen)
+        if pkgFastIsIgnoredEntry(nm) { continue }
+        names.push(nm)
+        dTypes.push(dType)
+    }
+    pkgFastCClosedir(d)
+
+    cnt = len(names)
+    if cnt == 0 { return true }
+    if cnt == 1 {
+        pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], out)
+        return true
+    }
+    if cnt == 2 {
+        if pkgStrGt(names[0], names[1]) {
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], out)
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], out)
+        } else {
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], out)
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], out)
+        }
+        return true
+    }
+
+    types = Map<str, int>()
+    for i in range(cnt) { types[names[i]] = dTypes[i] }
+    names.sort()
+    for i in range(cnt) {
+        nm = names[i]
+        pkgDispatchDirentLinux(rootDir, relPrefix, nm, types[nm], out)
+    }
+    return true
+}
+
+func pkgFastCollectFiles(rootDir: str, relPrefix: str, out: List<str>) -> nil {
+    if os.platform() == "linux" {
+        pkgFastCollectFilesLinux(rootDir, relPrefix, out)
+        return
+    }
+    pkgFastCollectFilesPortable(rootDir, relPrefix, out)
 }
 
 func pkgBytesSlice(b: Bytes, start: int, end: int) -> Bytes {
@@ -215,43 +390,106 @@ func pkgBytesSlice(b: Bytes, start: int, end: int) -> Bytes {
 }
 
 func pkgBytesHasNul(b: Bytes) -> bool {
-    n = b.len()
-    p = b.cPtr()
-    for i in range(n) {
-        if p.readU8(i) == 0 { return true }
-    }
-    return false
+    return pkgPtrHasNul(b.cPtr(), b.len())
 }
 
-func pkgFastHashDirectory(dirPath: str) -> str {
-    if dirPath == "" || !file.exists(dirPath) || !file.isDir(dirPath) { return "" }
+func pkgAppendFileBytesToTree(sb: StrBuf, rel: str, bs: Bytes) -> nil {
+    sz = bs.len()
+    if pkgPtrHasNul(bs.cPtr(), sz) {
+        sb.append("B ")
+        sb.append(rel)
+        sb.append(" ")
+        sb.append(str(sz))
+        sb.append("\n")
+        sb.append(bs.toHex())
+        sb.append("\n")
+    } else {
+        sb.append("F ")
+        sb.append(rel)
+        sb.append(" ")
+        sb.append(str(sz))
+        sb.append("\n")
+        sb.append(bs.toStr())
+        sb.append("\n")
+    }
+}
+
+func pkgFastHashDirectoryWithBuf(dirPath: str, readBuf: Bytes) -> str {
+    if dirPath == "" { return "" }
     files = List<str>()
-    pkgFastCollectFiles(dirPath, "", files)
+    okDir = false
+    if os.platform() == "linux" {
+        okDir = pkgFastCollectFilesLinux(dirPath, "", files)
+    } else {
+        okDir = pkgFastCollectFilesPortable(dirPath, "", files)
+    }
+    if !okDir { return "" }
+
     sb = StrBuf()
     sb.append("upkg-tree-v1\n")
+    isWin = (os.platform() == "windows")
+    buf = readBuf
+    cap = buf.len()
     for i in range(len(files)) {
         rel = files[i]
         abs = dirPath + "/" + rel
-        bs = file.readBytes(abs)
-        sz = bs.len()
-        if pkgBytesHasNul(bs) {
-            sb.append("B " + rel + " " + str(sz) + "\n")
-            sb.append(bs.toHex())
+        if isWin {
+            pkgAppendFileBytesToTree(sb, rel, file.readBytes(abs))
+            continue
+        }
+        # Zero-lseek, single-read POSIX read into worker's reusable buffer
+        f = file.open(abs, "r")
+        fd = f.fd()
+        total = 0
+        while true {
+            got = pkgFastCRead(fd, buf.cPtr().offset(total), cap - total)
+            if got <= 0 { break }
+            total += got
+            if total < cap { break }
+            newCap = cap * 2
+            if newCap < 65536 { newCap = 65536 }
+            newBuf = bytes.alloc(newCap)
+            newBuf.copyFrom(0, buf, 0, total)
+            buf = newBuf
+            cap = newCap
+        }
+        f.close()
+        bp = buf.cPtr()
+        if pkgPtrHasNul(bp, total) {
+            sb.append("B ")
+            sb.append(rel)
+            sb.append(" ")
+            sb.append(str(total))
+            sb.append("\n")
+            pkgPtrAppendHex(sb, bp, total)
             sb.append("\n")
         } else {
-            sb.append("F " + rel + " " + str(sz) + "\n")
-            sb.append(bs.toStr())
+            sb.append("F ")
+            sb.append(rel)
+            sb.append(" ")
+            sb.append(str(total))
+            sb.append("\n")
+            if total > 0 { sb.append(bp.readStrN(total)) }
             sb.append("\n")
         }
     }
     return "sha256:" + crypto.sha256(sb.str())
 }
 
+func pkgFastHashDirectory(dirPath: str) -> str {
+    return pkgFastHashDirectoryWithBuf(dirPath, bytes.alloc(16384))
+}
+
 func pkgMaterializeFromStoreDir(storeDir: str, destDir: str) -> int {
-    if !file.exists(storeDir) || !file.isDir(storeDir) { return -1 }
     files = List<str>()
-    pkgFastCollectFiles(storeDir, "", files)
-    file.mkdirAll(destDir)
+    okDir = false
+    if os.platform() == "linux" {
+        okDir = pkgFastCollectFilesLinux(storeDir, "", files)
+    } else {
+        okDir = pkgFastCollectFilesPortable(storeDir, "", files)
+    }
+    if !okDir { return -1 }
+    pkgFastEnsureDir(destDir)
     madeDirs = Map<str, int>()
     madeDirs[destDir] = 1
     hlCount = 0
@@ -261,7 +499,7 @@ func pkgMaterializeFromStoreDir(storeDir: str, destDir: str) -> int {
         dstF = destDir + "/" + rel
         pd = pkgFastParentDir(dstF)
         if !madeDirs.has(pd) {
-            file.mkdirAll(pd)
+            pkgFastEnsureDir(pd)
             madeDirs[pd] = 1
         }
         res = pkgHardLinkOrCopy(srcF, dstF)
@@ -271,7 +509,7 @@ func pkgMaterializeFromStoreDir(storeDir: str, destDir: str) -> int {
 }
 
 # ---------------------------------------------------------------------------
-# Persistent HTTP/1.1 Keep-Alive Client (zero curl/shell spawns)
+# Persistent HTTP/1.1 Keep-Alive Pool & Pipelined Batch Client (RFC 9112)
 # ---------------------------------------------------------------------------
 
 func pkgFastParseUint(s: str) -> int {
@@ -328,11 +566,11 @@ func pkgParseHttpUrl(url: str) -> List<str> {
     return out
 }
 
-func pkgFindHeaderEnd(buf: Bytes, length: int) -> int {
-    if length < 4 { return -1 }
+func pkgFindHeaderEndFrom(buf: Bytes, startOff: int, length: int) -> int {
+    if length - startOff < 4 { return -1 }
     p = buf.cPtr()
     limit = length - 3
-    i = 0
+    i = startOff
     while i < limit {
         if p.readU8(i) == 13 && p.readU8(i + 1) == 10 && p.readU8(i + 2) == 13 && p.readU8(i + 3) == 10 {
             return i
@@ -342,14 +580,16 @@ func pkgFindHeaderEnd(buf: Bytes, length: int) -> int {
     return -1
 }
 
+func pkgFindHeaderEnd(buf: Bytes, length: int) -> int {
+    return pkgFindHeaderEndFrom(buf, 0, length)
+}
+
 func pkgDecodeChunked(raw: Bytes, startOff: int, totalLen: int) -> Bytes {
     p = raw.cPtr()
-    # First pass: decode into a single output buffer
     out = bytes.alloc(totalLen - startOff)
     outPos = 0
     pos = startOff
     while pos < totalLen {
-        # Find CRLF after chunk size
         lineEnd = -1
         j = pos
         while j + 1 < totalLen {
@@ -374,6 +614,84 @@ func pkgDecodeChunked(raw: Bytes, startOff: int, totalLen: int) -> Bytes {
     return out.slice(0, outPos)
 }
 
+func pkgFindChunkedEnd(raw: Bytes, startOff: int, totalLen: int) -> int {
+    p = raw.cPtr()
+    pos = startOff
+    while pos < totalLen {
+        lineEnd = -1
+        j = pos
+        while j + 1 < totalLen {
+            if p.readU8(j) == 13 && p.readU8(j + 1) == 10 {
+                lineEnd = j
+                break
+            }
+            j += 1
+        }
+        if lineEnd < 0 { return -1 }
+        szStr = p.offset(pos).readStrN(lineEnd - pos)
+        cLen = pkgFastParseHexUint(szStr)
+        if cLen < 0 { return -1 }
+        if cLen == 0 {
+            # Terminal 0\r\n\r\n
+            if lineEnd + 4 <= totalLen && p.readU8(lineEnd + 2) == 13 && p.readU8(lineEnd + 3) == 10 {
+                return lineEnd + 4
+            }
+            return -1
+        }
+        nxt = lineEnd + 2 + cLen + 2
+        if nxt > totalLen { return -1 }
+        pos = nxt
+    }
+    return -1
+}
+
+class PkgHttpPool {
+    host: str
+    port: int
+    fds: List<int>
+
+    func init() {
+        this.host = ""
+        this.port = 0
+        this.fds = List<int>()
+        for i in range(8) { this.fds.push(-1) }
+    }
+
+    func takeFd(slot: int, host: str, port: int) -> int {
+        if this.host != host || this.port != port {
+            this.closeAll()
+            this.host = host
+            this.port = port
+            return -1
+        }
+        if slot < 0 || slot >= len(this.fds) { return -1 }
+        fd = this.fds[slot]
+        this.fds[slot] = -1
+        return fd
+    }
+
+    func putFd(slot: int, host: str, port: int, fd: int) -> nil {
+        if fd < 0 { return }
+        if this.host != host || this.port != port || slot < 0 || slot >= len(this.fds) {
+            net.closeFd(fd)
+            return
+        }
+        if this.fds[slot] >= 0 && this.fds[slot] != fd {
+            net.closeFd(this.fds[slot])
+        }
+        this.fds[slot] = fd
+    }
+
+    func closeAll() -> nil {
+        for i in range(len(this.fds)) {
+            if this.fds[i] >= 0 {
+                net.closeFd(this.fds[i])
+                this.fds[i] = -1
+            }
+        }
+    }
+}
+
 class PkgHttpConn {
     host: str
     port: int
@@ -393,6 +711,23 @@ class PkgHttpConn {
         this.keepAliveReuses = 0
         this.bytesDownloaded = 0
         this.rxBuf = bytes.alloc(65536)
+    }
+
+    func adoptFd(host: str, port: int, fd: int) -> nil {
+        if fd >= 0 && host != "" && port > 0 {
+            this.close()
+            this.host = host
+            this.port = port
+            this.fd = fd
+        }
+    }
+
+    func detachFd() -> int {
+        out = this.fd
+        this.fd = -1
+        this.host = ""
+        this.port = 0
+        return out
     }
 
     func close() -> nil {
@@ -433,7 +768,6 @@ class PkgHttpConn {
         }
         this.requests += 1
 
-        # Read headers + initial body into rxBuf (growing if needed)
         buf = this.rxBuf
         cap = buf.len()
         used = 0
@@ -444,6 +778,7 @@ class PkgHttpConn {
                 newBuf = bytes.alloc(cap * 2)
                 newBuf.copyFrom(0, buf, 0, used)
                 buf = newBuf
+                this.rxBuf = buf
                 cap = buf.len()
             }
             n = pkgFastRecv(this.fd, buf.cPtr().offset(used), cap - used)
@@ -459,7 +794,6 @@ class PkgHttpConn {
         hdrStr = buf.slice(0, hdrEnd).toStr()
         bodyStart = hdrEnd + 4
 
-        # Parse status line: HTTP/1.1 200 OK
         statusCode = 0
         firstNl = hdrStr.indexOf("\r\n")
         statusLine = hdrStr
@@ -475,7 +809,6 @@ class PkgHttpConn {
         }
         this.lastStatus = statusCode
 
-        # Parse Content-Length, Transfer-Encoding, Connection
         contentLen = -1
         isChunked = false
         connClose = false
@@ -503,6 +836,7 @@ class PkgHttpConn {
                 newBuf = bytes.alloc(newCap)
                 newBuf.copyFrom(0, buf, 0, used)
                 buf = newBuf
+                this.rxBuf = buf
                 cap = buf.len()
             }
             while used < needTotal {
@@ -521,7 +855,6 @@ class PkgHttpConn {
         }
 
         if isChunked {
-            # Read until trailing 0\r\n\r\n marker
             doneChunk = false
             while !doneChunk {
                 if used >= bodyStart + 5 {
@@ -535,6 +868,7 @@ class PkgHttpConn {
                     newBuf = bytes.alloc(cap * 2)
                     newBuf.copyFrom(0, buf, 0, used)
                     buf = newBuf
+                    this.rxBuf = buf
                     cap = buf.len()
                 }
                 n = pkgFastRecv(this.fd, buf.cPtr().offset(used), cap - used)
@@ -551,12 +885,12 @@ class PkgHttpConn {
             return decoded
         }
 
-        # Fallback: read until EOF
         while true {
             if used >= cap {
                 newBuf = bytes.alloc(cap * 2)
                 newBuf.copyFrom(0, buf, 0, used)
                 buf = newBuf
+                this.rxBuf = buf
                 cap = buf.len()
             }
             n = pkgFastRecv(this.fd, buf.cPtr().offset(used), cap - used)
@@ -569,6 +903,270 @@ class PkgHttpConn {
         this.bytesDownloaded += bodyLen
         if statusCode < 200 || statusCode >= 300 { return bytes.alloc(0) }
         return buf.slice(bodyStart, used)
+    }
+
+    # RFC 9112 §9.3.2 pipelined idempotent GET batch over a single persistent keep-alive socket.
+    # Transparently falls back to sequential getBytesOnce() if the server closes mid-pipeline.
+    func getBatchBytes(host: str, port: int, reqPaths: List<str>, outStatuses: List<int>) -> List<Bytes> {
+        total = len(reqPaths)
+        results = List<Bytes>()
+        if total == 0 { return results }
+        if total == 1 {
+            wasOpen = (this.fd >= 0 && this.host == host && this.port == port)
+            b = this.getBytesOnce(host, port, reqPaths[0])
+            if this.lastStatus == -1 && wasOpen {
+                b = this.getBytesOnce(host, port, reqPaths[0])
+            }
+            outStatuses.push(this.lastStatus)
+            results.push(b)
+            return results
+        }
+
+        hostHdr = host + ":" + str(port)
+        winSize = 16
+        idx = 0
+        while idx < total {
+            endIdx = idx + winSize
+            if endIdx > total { endIdx = total }
+            chunkN = endIdx - idx
+
+            wasOpen = (this.fd >= 0 && this.host == host && this.port == port)
+            if !this.ensureOpen(host, port) {
+                for fi in range(idx, endIdx) {
+                    outStatuses.push(0)
+                    results.push(bytes.alloc(0))
+                }
+                idx = endIdx
+                continue
+            }
+
+            reqSb = StrBuf()
+            for ri in range(idx, endIdx) {
+                reqSb.append("GET ")
+                reqSb.append(reqPaths[ri])
+                reqSb.append(" HTTP/1.1\r\nHost: ")
+                reqSb.append(hostHdr)
+                reqSb.append("\r\nConnection: keep-alive\r\nUser-Agent: upkg/0.3.0\r\n\r\n")
+            }
+            wr = net.writeAllFd(this.fd, reqSb.str())
+            if wr <= 0 {
+                this.close()
+                if wasOpen {
+                    # Idle socket expired; reconnect once and retry this window
+                    if this.ensureOpen(host, port) {
+                        wr = net.writeAllFd(this.fd, reqSb.str())
+                    }
+                }
+            }
+            if wr <= 0 {
+                this.close()
+                for fi in range(idx, endIdx) {
+                    outStatuses.push(0)
+                    results.push(bytes.alloc(0))
+                }
+                idx = endIdx
+                continue
+            }
+
+            buf = this.rxBuf
+            cap = buf.len()
+            rxStart = 0
+            rxUsed = 0
+            completed = 0
+            pipeFailed = false
+
+            while completed < chunkN {
+                hdrEnd = pkgFindHeaderEndFrom(buf, rxStart, rxUsed)
+                while hdrEnd < 0 {
+                    if rxStart > 0 && rxUsed > rxStart {
+                        remN = rxUsed - rxStart
+                        buf.copyFrom(0, buf, rxStart, remN)
+                        rxUsed = remN
+                        rxStart = 0
+                    } else if rxStart == rxUsed {
+                        rxStart = 0
+                        rxUsed = 0
+                    }
+                    if rxUsed >= cap {
+                        newBuf = bytes.alloc(cap * 2)
+                        newBuf.copyFrom(0, buf, 0, rxUsed)
+                        buf = newBuf
+                        this.rxBuf = buf
+                        cap = buf.len()
+                    }
+                    n = pkgFastRecv(this.fd, buf.cPtr().offset(rxUsed), cap - rxUsed)
+                    if n <= 0 {
+                        this.close()
+                        pipeFailed = true
+                        break
+                    }
+                    rxUsed += n
+                    hdrEnd = pkgFindHeaderEndFrom(buf, rxStart, rxUsed)
+                }
+                if pipeFailed { break }
+
+                hdrStr = buf.cPtr().offset(rxStart).readStrN(hdrEnd - rxStart)
+                bodyStart = hdrEnd + 4
+
+                statusCode = 0
+                firstNl = hdrStr.indexOf("\r\n")
+                statusLine = hdrStr
+                if firstNl >= 0 { statusLine = hdrStr.readN(0, firstNl).toStr() }
+                sp1 = statusLine.indexOf(" ")
+                if sp1 > 0 {
+                    remS = statusLine.readN(sp1 + 1, len(statusLine) - sp1 - 1).toStr().trim()
+                    sp2 = remS.indexOf(" ")
+                    codeStr = remS
+                    if sp2 > 0 { codeStr = remS.readN(0, sp2).toStr() }
+                    statusCode = pkgFastParseUint(codeStr)
+                    if statusCode < 0 { statusCode = 0 }
+                }
+
+                contentLen = -1
+                isChunked = false
+                connClose = false
+                hLines = hdrStr.split("\r\n")
+                for hi in range(1, len(hLines)) {
+                    hl = hLines[hi]
+                    ci = hl.indexOf(":")
+                    if ci <= 0 { continue }
+                    hk = hl.readN(0, ci).toStr().trim().toLower()
+                    hv = hl.readN(ci + 1, len(hl) - ci - 1).toStr().trim().toLower()
+                    if hk == "content-length" {
+                        contentLen = pkgFastParseUint(hv)
+                    } else if hk == "transfer-encoding" && hv.contains("chunked") {
+                        isChunked = true
+                    } else if hk == "connection" && hv.contains("close") {
+                        connClose = true
+                    }
+                }
+
+                if contentLen >= 0 {
+                    needEnd = bodyStart + contentLen
+                    if needEnd > cap {
+                        remN = rxUsed - rxStart
+                        needCap = (bodyStart - rxStart) + contentLen
+                        if needCap < cap * 2 { needCap = cap * 2 }
+                        newBuf = bytes.alloc(needCap)
+                        newBuf.copyFrom(0, buf, rxStart, remN)
+                        buf = newBuf
+                        this.rxBuf = buf
+                        cap = buf.len()
+                        bodyStart = bodyStart - rxStart
+                        rxStart = 0
+                        rxUsed = remN
+                        needEnd = bodyStart + contentLen
+                    }
+                    while rxUsed < needEnd {
+                        n = pkgFastRecv(this.fd, buf.cPtr().offset(rxUsed), cap - rxUsed)
+                        if n <= 0 {
+                            this.close()
+                            pipeFailed = true
+                            break
+                        }
+                        rxUsed += n
+                    }
+                    if pipeFailed { break }
+                    this.requests += 1
+                    if completed > 0 { this.keepAliveReuses += 1 }
+                    this.bytesDownloaded += contentLen
+                    this.lastStatus = statusCode
+                    outStatuses.push(statusCode)
+                    if statusCode >= 200 && statusCode < 300 {
+                        results.push(pkgBytesSlice(buf, bodyStart, needEnd))
+                    } else {
+                        results.push(bytes.alloc(0))
+                    }
+                    rxStart = needEnd
+                    completed += 1
+                    if connClose {
+                        this.close()
+                        if completed < chunkN { pipeFailed = true; break }
+                    }
+                } else if isChunked {
+                    chunkEnd = pkgFindChunkedEnd(buf, bodyStart, rxUsed)
+                    while chunkEnd < 0 {
+                        if rxUsed >= cap {
+                            remN = rxUsed - rxStart
+                            newBuf = bytes.alloc(cap * 2)
+                            newBuf.copyFrom(0, buf, rxStart, remN)
+                            buf = newBuf
+                            this.rxBuf = buf
+                            cap = buf.len()
+                            bodyStart = bodyStart - rxStart
+                            rxStart = 0
+                            rxUsed = remN
+                        }
+                        n = pkgFastRecv(this.fd, buf.cPtr().offset(rxUsed), cap - rxUsed)
+                        if n <= 0 {
+                            this.close()
+                            pipeFailed = true
+                            break
+                        }
+                        rxUsed += n
+                        chunkEnd = pkgFindChunkedEnd(buf, bodyStart, rxUsed)
+                    }
+                    if pipeFailed { break }
+                    decoded = pkgDecodeChunked(buf, bodyStart, chunkEnd)
+                    this.requests += 1
+                    if completed > 0 { this.keepAliveReuses += 1 }
+                    this.bytesDownloaded += decoded.len()
+                    this.lastStatus = statusCode
+                    outStatuses.push(statusCode)
+                    if statusCode >= 200 && statusCode < 300 {
+                        results.push(decoded)
+                    } else {
+                        results.push(bytes.alloc(0))
+                    }
+                    rxStart = chunkEnd
+                    completed += 1
+                    if connClose {
+                        this.close()
+                        if completed < chunkN { pipeFailed = true; break }
+                    }
+                } else {
+                    # HTTP/1.0 EOF-delimited response cannot continue pipelining
+                    while true {
+                        if rxUsed >= cap {
+                            newBuf = bytes.alloc(cap * 2)
+                            newBuf.copyFrom(0, buf, 0, rxUsed)
+                            buf = newBuf
+                            this.rxBuf = buf
+                            cap = buf.len()
+                        }
+                        n = pkgFastRecv(this.fd, buf.cPtr().offset(rxUsed), cap - rxUsed)
+                        if n <= 0 { break }
+                        rxUsed += n
+                    }
+                    this.close()
+                    bLen = rxUsed - bodyStart
+                    if bLen < 0 { bLen = 0 }
+                    this.requests += 1
+                    if completed > 0 { this.keepAliveReuses += 1 }
+                    this.bytesDownloaded += bLen
+                    this.lastStatus = statusCode
+                    outStatuses.push(statusCode)
+                    if statusCode >= 200 && statusCode < 300 {
+                        results.push(pkgBytesSlice(buf, bodyStart, rxUsed))
+                    } else {
+                        results.push(bytes.alloc(0))
+                    }
+                    completed += 1
+                    if completed < chunkN { pipeFailed = true; break }
+                }
+            }
+
+            # Transparent sequential fallback for any remaining items if server closed mid-pipeline
+            if pipeFailed && completed < chunkN {
+                for fi in range(idx + completed, endIdx) {
+                    b = this.getBytesOnce(host, port, reqPaths[fi])
+                    outStatuses.push(this.lastStatus)
+                    results.push(b)
+                }
+            }
+            idx = endIdx
+        }
+        return results
     }
 
     func getBytes(url: str) -> Bytes {
@@ -599,7 +1197,6 @@ class PkgHttpConn {
         wasOpen = (this.fd >= 0 && this.host == host && this.port == port)
         res = this.getBytesOnce(host, port, reqPath)
         if this.lastStatus == -1 && wasOpen {
-            # Transparently reconnect once if server closed idle keep-alive socket
             res = this.getBytesOnce(host, port, reqPath)
         }
         return res
@@ -626,7 +1223,6 @@ class PkgHttpConn {
             if this.lastStatus < 200 || this.lastStatus >= 300 { return "" }
             return b.toStr()
         }
-        # HTTPS fallback via curl
         this.requests += 1
         q = "'" + url.replace("'", "'\\''") + "'"
         if os.platform() == "windows" {
@@ -723,7 +1319,7 @@ func pkgIsSafeRelPath(rel: str) -> bool {
     return true
 }
 
-func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, destDir: str) -> PkgExtractRes {
+func pkgExtractTarGzToCasWithScratch(tarGz: Bytes, expectedSha256: str, storeRoot: str, destDir: str, shaScratch: Bytes, storeRootReady: bool) -> PkgExtractRes {
     res = PkgExtractRes()
     if tarGz.len() == 0 {
         res.errCode = "EFETCH"
@@ -737,7 +1333,7 @@ func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, des
         if expHex.startsWith("sha256:") {
             expHex = expHex.readN(7, len(expHex) - 7).toStr()
         }
-        actualHex = pkgSha256Bytes(tarGz)
+        actualHex = pkgSha256PtrScratch(tarGz.cPtr(), tarGz.len(), shaScratch)
         if actualHex != expHex {
             res.errCode = "EINTEGRITY"
             res.errMsg = "tarball sha256 mismatch (expected " + expHex + ", got " + actualHex + ")"
@@ -807,7 +1403,6 @@ func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, des
         }
     }
 
-    # Normalize & validate relative paths, sort lexicographically for deterministic upkg-tree-v1 digest
     normNames = List<str>()
     byName = Map<str, int>()
     for i in range(len(rawEntries)) {
@@ -828,24 +1423,30 @@ func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, des
     }
     normNames.sort()
 
-    # 4. Compute canonical upkg-tree-v1 SHA-256 directly from in-memory slices (zero extra disk reads)
+    # 4. Compute canonical upkg-tree-v1 SHA-256 directly from in-memory Ptr (zero Bytes.slice copies)
     sb = StrBuf()
     sb.append("upkg-tree-v1\n")
     totalBytes = 0
-    slices = List<Bytes>()
     for i in range(len(normNames)) {
         nm = normNames[i]
         ent = rawEntries[byName[nm]]
-        bs = pkgBytesSlice(tarBytes, ent.dataOff, ent.dataOff + ent.size)
-        slices.push(bs)
+        ep = p.offset(ent.dataOff)
         totalBytes += ent.size
-        if pkgBytesHasNul(bs) {
-            sb.append("B " + nm + " " + str(ent.size) + "\n")
-            sb.append(bs.toHex())
+        if pkgPtrHasNul(ep, ent.size) {
+            sb.append("B ")
+            sb.append(nm)
+            sb.append(" ")
+            sb.append(str(ent.size))
+            sb.append("\n")
+            pkgPtrAppendHex(sb, ep, ent.size)
             sb.append("\n")
         } else {
-            sb.append("F " + nm + " " + str(ent.size) + "\n")
-            sb.append(bs.toStr())
+            sb.append("F ")
+            sb.append(nm)
+            sb.append(" ")
+            sb.append(str(ent.size))
+            sb.append("\n")
+            if ent.size > 0 { sb.append(ep.readStrN(ent.size)) }
             sb.append("\n")
         }
     }
@@ -855,22 +1456,22 @@ func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, des
     # 5. Atomic CAS store ingestion ($UP_PKG_DIR/store/sha256/<treeHex>)
     storeDir = storeRoot + "/" + treeHex
     if !file.exists(storeDir) {
-        file.mkdirAll(storeRoot)
+        if !storeRootReady { pkgFastEnsureDir(storeRoot) }
         tmpDir = storeDir + ".tmp-" + str(os.pid()) + "-" + str(time.nowNs())
-        file.mkdirAll(tmpDir)
-        madeTmp = Map<str, int>()
-        madeTmp[tmpDir] = 1
+        pkgFastEnsureDir(tmpDir)
+        lastTmpDir = tmpDir
         for i in range(len(normNames)) {
-            outF = tmpDir + "/" + normNames[i]
+            nm = normNames[i]
+            ent = rawEntries[byName[nm]]
+            outF = tmpDir + "/" + nm
             pd = pkgFastParentDir(outF)
-            if !madeTmp.has(pd) {
-                file.mkdirAll(pd)
-                madeTmp[pd] = 1
+            if pd != tmpDir && pd != lastTmpDir {
+                pkgFastEnsureDir(pd)
+                lastTmpDir = pd
             }
-            file.writeBytes(outF, slices[i])
+            pkgFastWritePtrToFile(outF, p.offset(ent.dataOff), ent.size)
         }
         if !file.rename(tmpDir, storeDir) {
-            # Another concurrent worker already populated this identical CAS object
             if os.platform() == "windows" {
                 process.exec("rmdir /S /Q \"" + tmpDir.replace("/", "\\") + "\" >NUL 2>&1")
             } else {
@@ -882,17 +1483,16 @@ func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, des
     # 6. Materialize checkout directory via zero-copy OS hardlinks from CAS store
     hlCount = 0
     if destDir != "" {
-        file.mkdirAll(destDir)
-        madeDst = Map<str, int>()
-        madeDst[destDir] = 1
+        pkgFastEnsureDir(destDir)
+        lastDstDir = destDir
         for i in range(len(normNames)) {
             rel = normNames[i]
             srcF = storeDir + "/" + rel
             dstF = destDir + "/" + rel
             pd = pkgFastParentDir(dstF)
-            if !madeDst.has(pd) {
-                file.mkdirAll(pd)
-                madeDst[pd] = 1
+            if pd != destDir && pd != lastDstDir {
+                pkgFastEnsureDir(pd)
+                lastDstDir = pd
             }
             rhl = pkgHardLinkOrCopy(srcF, dstF)
             if rhl == 1 { hlCount += 1 }
@@ -908,8 +1508,12 @@ func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, des
     return res
 }
 
+func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, destDir: str) -> PkgExtractRes {
+    return pkgExtractTarGzToCasWithScratch(tarGz, expectedSha256, storeRoot, destDir, pkgNewSha256Scratch(), false)
+}
+
 # ---------------------------------------------------------------------------
-# Concurrent UpFlow Worker Pools (Zero Shared Mutable State)
+# Concurrent UpFlow Worker Pools (Persistent Socket Reuse + Pipelining)
 # ---------------------------------------------------------------------------
 
 class PkgMetaBatchResult {
@@ -930,14 +1534,53 @@ class PkgMetaBatchResult {
     }
 }
 
-func pkgMetaWorkerStr(baseUrl: str, namesPacked: str) -> str {
-    if namesPacked == "" { return "" }
+func pkgMetaWorkerStr(baseUrl: str, namesPacked: str, inFd: int) -> str {
+    if namesPacked == "" {
+        return "0\t0\t0\t" + str(inFd) + "\n"
+    }
     names = namesPacked.split("\n")
     conn = PkgHttpConn()
-    sb = StrBuf()
-    sb.append(str(0))
-    sb.append("\n")
     bodySb = StrBuf()
+
+    if baseUrl.startsWith("http://") {
+        parts = pkgParseHttpUrl(baseUrl + "/")
+        if len(parts) == 3 {
+            host = parts[0]
+            port = pkgFastParseUint(parts[1])
+            if port <= 0 { port = 80 }
+            basePath = parts[2]
+            if basePath.endsWith("/") { basePath = basePath.readN(0, len(basePath) - 1).toStr() }
+            if inFd >= 0 { conn.adoptFd(host, port, inFd) }
+
+            reqNames = List<str>()
+            reqPaths = List<str>()
+            for i in range(len(names)) {
+                nm = names[i]
+                if nm == "" { continue }
+                reqNames.push(nm)
+                reqPaths.push(basePath + "/p/" + nm + ".json")
+            }
+            statuses = List<int>()
+            resBytes = conn.getBatchBytes(host, port, reqPaths, statuses)
+            for i in range(len(reqNames)) {
+                nm = reqNames[i]
+                raw = ""
+                if i < len(resBytes) && i < len(statuses) && statuses[i] >= 200 && statuses[i] < 300 {
+                    raw = resBytes[i].toStr()
+                }
+                bodySb.append(nm)
+                bodySb.append("\t")
+                bodySb.append(str(len(raw)))
+                bodySb.append("\n")
+                bodySb.append(raw)
+                bodySb.append("\n")
+            }
+            outFd = conn.detachFd()
+            hdr = str(conn.requests) + "\t" + str(conn.keepAliveReuses) + "\t" + str(conn.bytesDownloaded) + "\t" + str(outFd) + "\n"
+            return hdr + bodySb.str()
+        }
+    }
+
     for i in range(len(names)) {
         nm = names[i]
         if nm == "" { continue }
@@ -949,19 +1592,30 @@ func pkgMetaWorkerStr(baseUrl: str, namesPacked: str) -> str {
         bodySb.append(raw)
         bodySb.append("\n")
     }
-    hdr = str(conn.requests) + "\t" + str(conn.keepAliveReuses) + "\t" + str(conn.bytesDownloaded) + "\n"
     conn.close()
+    hdr = str(conn.requests) + "\t" + str(conn.keepAliveReuses) + "\t" + str(conn.bytesDownloaded) + "\t-1\n"
     return hdr + bodySb.str()
 }
 
-func pkgMergeMetaWorkerOut(raw: str, merged: PkgMetaBatchResult) -> nil {
-    if raw == "" { return }
+func pkgParseSignedInt(s: str) -> int {
+    t = s.trim()
+    if t.startsWith("-") {
+        v = pkgFastParseUint(t.readN(1, len(t) - 1).toStr())
+        if v < 0 { return -1 }
+        return 0 - v
+    }
+    return pkgFastParseUint(t)
+}
+
+func pkgMergeMetaWorkerOut(raw: str, merged: PkgMetaBatchResult) -> int {
+    if raw == "" { return -1 }
     total = len(raw)
     p = c.cstr(raw)
     nl0 = 0
     while nl0 < total && p.readU8(nl0) != 10 { nl0 += 1 }
-    if nl0 >= total { return }
+    if nl0 >= total { return -1 }
     hdrParts = p.readStrN(nl0).split("\t")
+    outFd = -1
     if len(hdrParts) >= 3 {
         r0 = pkgFastParseUint(hdrParts[0])
         r1 = pkgFastParseUint(hdrParts[1])
@@ -970,9 +1624,11 @@ func pkgMergeMetaWorkerOut(raw: str, merged: PkgMetaBatchResult) -> nil {
         if r1 > 0 { merged.keepAliveReuses += r1 }
         if r2 > 0 { merged.bytesDownloaded += r2 }
     }
+    if len(hdrParts) >= 4 {
+        outFd = pkgParseSignedInt(hdrParts[3])
+    }
     pos = nl0 + 1
     while pos < total {
-        # Find '\n' ending "name\tlen" in O(1) per byte via raw Ptr (zero strlen!)
         lineEnd = pos
         while lineEnd < total && p.readU8(lineEnd) != 10 { lineEnd += 1 }
         if lineEnd >= total { break }
@@ -990,87 +1646,98 @@ func pkgMergeMetaWorkerOut(raw: str, merged: PkgMetaBatchResult) -> nil {
         merged.bodies.push(body)
         pos = bodyStart + bLen + 1
     }
+    return outFd
 }
 
-func pkgHttpFetchMetaBatch(baseUrl: str, names: List<str>, maxWorkers: int) -> PkgMetaBatchResult {
+func pkgHttpFetchMetaBatchPooled(baseUrl: str, names: List<str>, maxWorkers: int, pool: PkgHttpPool) -> PkgMetaBatchResult {
     merged = PkgMetaBatchResult()
     n = len(names)
     if n == 0 { return merged }
+
+    host = ""
+    port = 0
+    isHttp = baseUrl.startsWith("http://")
+    if isHttp {
+        parts = pkgParseHttpUrl(baseUrl + "/")
+        if len(parts) == 3 {
+            host = parts[0]
+            port = pkgFastParseUint(parts[1])
+            if port <= 0 { port = 80 }
+        }
+    }
 
     wCount = maxWorkers
     if wCount < 1 { wCount = 1 }
     if wCount > 8 { wCount = 8 }
     if wCount > n { wCount = n }
+    # With HTTP/1.1 pipelining, 1-2 persistent sockets saturate metadata fetches with minimal thread overhead
+    if isHttp {
+        if n <= 24 && wCount > 1 { wCount = 1 }
+        else if n <= 64 && wCount > 2 { wCount = 2 }
+        else if wCount > 4 { wCount = 4 }
+    }
 
-    if wCount <= 1 || !baseUrl.startsWith("http://") {
+    if wCount <= 1 || !isHttp {
         sAll = StrBuf()
         for i in range(n) {
             if i > 0 { sAll.append("\n") }
             sAll.append(names[i])
         }
-        pkgMergeMetaWorkerOut(pkgMetaWorkerStr(baseUrl, sAll.str()), merged)
+        inFd0 = -1
+        if isHttp { inFd0 = pool.takeFd(0, host, port) }
+        outFd0 = pkgMergeMetaWorkerOut(pkgMetaWorkerStr(baseUrl, sAll.str(), inFd0), merged)
+        if isHttp && outFd0 >= 0 { pool.putFd(0, host, port, outFd0) }
         merged.workersUsed = 1
         return merged
     }
 
-    if wCount <= 4 {
-        b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
+    if wCount <= 2 {
+        b0 = StrBuf(); b1 = StrBuf()
         for i in range(n) {
-            w = i % wCount
-            if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(names[i]) }
-            else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(names[i]) }
-            else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(names[i]) }
-            else { if b3.len() > 0 { b3.append("\n") }; b3.append(names[i]) }
+            if (i % 2) == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(names[i]) }
+            else { if b1.len() > 0 { b1.append("\n") }; b1.append(names[i]) }
         }
-        f0 = up pkgMetaWorkerStr(baseUrl, b0.str())
-        f1 = up pkgMetaWorkerStr(baseUrl, b1.str())
-        f2 = up pkgMetaWorkerStr(baseUrl, b2.str())
-        f3 = up pkgMetaWorkerStr(baseUrl, b3.str())
-        r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
-        merged.workersUsed = wCount
-        pkgMergeMetaWorkerOut(r0, merged)
-        pkgMergeMetaWorkerOut(r1, merged)
-        pkgMergeMetaWorkerOut(r2, merged)
-        pkgMergeMetaWorkerOut(r3, merged)
+        fd0 = pool.takeFd(0, host, port)
+        fd1 = pool.takeFd(1, host, port)
+        f0 = up pkgMetaWorkerStr(baseUrl, b0.str(), fd0)
+        f1 = up pkgMetaWorkerStr(baseUrl, b1.str(), fd1)
+        r0 = down f0; r1 = down f1
+        merged.workersUsed = 2
+        pool.putFd(0, host, port, pkgMergeMetaWorkerOut(r0, merged))
+        pool.putFd(1, host, port, pkgMergeMetaWorkerOut(r1, merged))
         return merged
     }
 
     b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
-    b4 = StrBuf(); b5 = StrBuf(); b6 = StrBuf(); b7 = StrBuf()
     for i in range(n) {
         w = i % wCount
         if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(names[i]) }
         else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(names[i]) }
         else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(names[i]) }
-        else if w == 3 { if b3.len() > 0 { b3.append("\n") }; b3.append(names[i]) }
-        else if w == 4 { if b4.len() > 0 { b4.append("\n") }; b4.append(names[i]) }
-        else if w == 5 { if b5.len() > 0 { b5.append("\n") }; b5.append(names[i]) }
-        else if w == 6 { if b6.len() > 0 { b6.append("\n") }; b6.append(names[i]) }
-        else { if b7.len() > 0 { b7.append("\n") }; b7.append(names[i]) }
+        else { if b3.len() > 0 { b3.append("\n") }; b3.append(names[i]) }
     }
-
-    f0 = up pkgMetaWorkerStr(baseUrl, b0.str())
-    f1 = up pkgMetaWorkerStr(baseUrl, b1.str())
-    f2 = up pkgMetaWorkerStr(baseUrl, b2.str())
-    f3 = up pkgMetaWorkerStr(baseUrl, b3.str())
-    f4 = up pkgMetaWorkerStr(baseUrl, b4.str())
-    f5 = up pkgMetaWorkerStr(baseUrl, b5.str())
-    f6 = up pkgMetaWorkerStr(baseUrl, b6.str())
-    f7 = up pkgMetaWorkerStr(baseUrl, b7.str())
-
+    fd0 = pool.takeFd(0, host, port)
+    fd1 = pool.takeFd(1, host, port)
+    fd2 = pool.takeFd(2, host, port)
+    fd3 = pool.takeFd(3, host, port)
+    f0 = up pkgMetaWorkerStr(baseUrl, b0.str(), fd0)
+    f1 = up pkgMetaWorkerStr(baseUrl, b1.str(), fd1)
+    f2 = up pkgMetaWorkerStr(baseUrl, b2.str(), fd2)
+    f3 = up pkgMetaWorkerStr(baseUrl, b3.str(), fd3)
     r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
-    r4 = down f4; r5 = down f5; r6 = down f6; r7 = down f7
-
     merged.workersUsed = wCount
-    pkgMergeMetaWorkerOut(r0, merged)
-    pkgMergeMetaWorkerOut(r1, merged)
-    pkgMergeMetaWorkerOut(r2, merged)
-    pkgMergeMetaWorkerOut(r3, merged)
-    pkgMergeMetaWorkerOut(r4, merged)
-    pkgMergeMetaWorkerOut(r5, merged)
-    pkgMergeMetaWorkerOut(r6, merged)
-    pkgMergeMetaWorkerOut(r7, merged)
+    pool.putFd(0, host, port, pkgMergeMetaWorkerOut(r0, merged))
+    pool.putFd(1, host, port, pkgMergeMetaWorkerOut(r1, merged))
+    pool.putFd(2, host, port, pkgMergeMetaWorkerOut(r2, merged))
+    pool.putFd(3, host, port, pkgMergeMetaWorkerOut(r3, merged))
     return merged
+}
+
+func pkgHttpFetchMetaBatch(baseUrl: str, names: List<str>, maxWorkers: int) -> PkgMetaBatchResult {
+    pool = PkgHttpPool()
+    res = pkgHttpFetchMetaBatchPooled(baseUrl, names, maxWorkers, pool)
+    pool.closeAll()
+    return res
 }
 
 class PkgTarballTask {
@@ -1117,53 +1784,136 @@ class PkgTarballBatchResult {
     }
 }
 
-func pkgTarballWorkerStr(packed: str) -> str {
-    if packed == "" { return "" }
+func pkgTarballWorkerStr(packed: str, inFd: int, preHost: str, prePort: int) -> str {
+    if packed == "" {
+        return "0\t0\t0\t0\t0\t" + str(inFd) + "\n"
+    }
     lines = packed.split("\n")
-    conn = PkgHttpConn()
-    bodySb = StrBuf()
-    extracted = 0
-    hardlinks = 0
+    tKeys = List<str>()
+    tUrls = List<str>()
+    tShas = List<str>()
+    tStores = List<str>()
+    tDests = List<str>()
+    tPaths = List<str>()
+    allSameHttp = true
+    pHost = preHost
+    pPort = prePort
+
     for i in range(len(lines)) {
         ln = lines[i]
         if ln == "" { continue }
         cols = ln.split("\t")
         if len(cols) < 5 { continue }
-        tKey = cols[0]
-        tUrl = cols[1]
-        tSha = cols[2]
-        tStore = cols[3]
-        tDest = cols[4]
-        rawGz = conn.getBytes(tUrl)
-        if rawGz.len() == 0 {
-            bodySb.append(tKey + "\t0\tEFETCH\tfailed to download tarball " + tUrl + " (HTTP " + str(conn.lastStatus) + ")\t\n")
-            continue
-        }
-        ex = pkgExtractTarGzToCas(rawGz, tSha, tStore, tDest)
-        if ex.ok {
-            extracted += 1
-            hardlinks += ex.hardlinkCount
-            bodySb.append(tKey + "\t1\t\t\t" + ex.treeIntegrity + "\n")
-        } else {
-            bodySb.append(tKey + "\t0\t" + ex.errCode + "\t" + ex.errMsg + "\t\n")
+        tKeys.push(cols[0])
+        tUrls.push(cols[1])
+        tShas.push(cols[2])
+        tStores.push(cols[3])
+        tDests.push(cols[4])
+        if allSameHttp {
+            if cols[1].startsWith("http://") {
+                hp = pkgParseHttpUrl(cols[1])
+                if len(hp) == 3 {
+                    hh = hp[0]
+                    pp = pkgFastParseUint(hp[1])
+                    if pp <= 0 { pp = 80 }
+                    if pHost == "" {
+                        pHost = hh
+                        pPort = pp
+                    } else if pHost != hh || pPort != pp {
+                        allSameHttp = false
+                    }
+                    tPaths.push(hp[2])
+                } else {
+                    allSameHttp = false
+                }
+            } else {
+                allSameHttp = false
+            }
         }
     }
-    hdr = str(conn.requests) + "\t" + str(conn.keepAliveReuses) + "\t" + str(conn.bytesDownloaded) + "\t" + str(extracted) + "\t" + str(hardlinks) + "\n"
-    conn.close()
+
+    conn = PkgHttpConn()
+    if inFd >= 0 && preHost != "" && prePort > 0 {
+        conn.adoptFd(preHost, prePort, inFd)
+    }
+    shaScratch = pkgNewSha256Scratch()
+    bodySb = StrBuf()
+    extracted = 0
+    hardlinks = 0
+    nTasks = len(tKeys)
+
+    if allSameHttp && nTasks > 1 && pHost != "" && pPort > 0 {
+        # Pipeline downloads in windows of 16 and immediately verify+extract+hardlink each window
+        winSize = 16
+        idx = 0
+        while idx < nTasks {
+            endIdx = idx + winSize
+            if endIdx > nTasks { endIdx = nTasks }
+            subPaths = List<str>()
+            for ri in range(idx, endIdx) { subPaths.push(tPaths[ri]) }
+            statuses = List<int>()
+            rawBatch = conn.getBatchBytes(pHost, pPort, subPaths, statuses)
+            for bi in range(len(subPaths)) {
+                ti = idx + bi
+                rawGz = rawBatch[bi]
+                st = statuses[bi]
+                if rawGz.len() == 0 {
+                    bodySb.append(tKeys[ti] + "\t0\tEFETCH\tfailed to download tarball " + tUrls[ti] + " (HTTP " + str(st) + ")\t\n")
+                    continue
+                }
+                ex = pkgExtractTarGzToCasWithScratch(rawGz, tShas[ti], tStores[ti], tDests[ti], shaScratch, true)
+                if ex.ok {
+                    extracted += 1
+                    hardlinks += ex.hardlinkCount
+                    bodySb.append(tKeys[ti] + "\t1\t\t\t" + ex.treeIntegrity + "\n")
+                } else {
+                    bodySb.append(tKeys[ti] + "\t0\t" + ex.errCode + "\t" + ex.errMsg + "\t\n")
+                }
+            }
+            idx = endIdx
+        }
+    } else {
+        for ti in range(nTasks) {
+            rawGz = conn.getBytes(tUrls[ti])
+            if rawGz.len() == 0 {
+                bodySb.append(tKeys[ti] + "\t0\tEFETCH\tfailed to download tarball " + tUrls[ti] + " (HTTP " + str(conn.lastStatus) + ")\t\n")
+                continue
+            }
+            ex = pkgExtractTarGzToCasWithScratch(rawGz, tShas[ti], tStores[ti], tDests[ti], shaScratch, true)
+            if ex.ok {
+                extracted += 1
+                hardlinks += ex.hardlinkCount
+                bodySb.append(tKeys[ti] + "\t1\t\t\t" + ex.treeIntegrity + "\n")
+            } else {
+                bodySb.append(tKeys[ti] + "\t0\t" + ex.errCode + "\t" + ex.errMsg + "\t\n")
+            }
+        }
+    }
+
+    outFd = conn.detachFd()
+    if !allSameHttp && outFd >= 0 {
+        net.closeFd(outFd)
+        outFd = -1
+    }
+    hdr = str(conn.requests) + "\t" + str(conn.keepAliveReuses) + "\t" + str(conn.bytesDownloaded) + "\t" + str(extracted) + "\t" + str(hardlinks) + "\t" + str(outFd) + "\n"
     return hdr + bodySb.str()
 }
 
-func pkgMergeTarballWorkerOut(raw: str, merged: PkgTarballBatchResult) -> nil {
-    if raw == "" { return }
+func pkgMergeTarballWorkerOut(raw: str, merged: PkgTarballBatchResult) -> int {
+    if raw == "" { return -1 }
     lines = raw.split("\n")
-    if len(lines) == 0 { return }
+    if len(lines) == 0 { return -1 }
     hp = lines[0].split("\t")
+    outFd = -1
     if len(hp) >= 5 {
         v0 = pkgFastParseUint(hp[0]); if v0 > 0 { merged.requests += v0 }
         v1 = pkgFastParseUint(hp[1]); if v1 > 0 { merged.keepAliveReuses += v1 }
         v2 = pkgFastParseUint(hp[2]); if v2 > 0 { merged.bytesDownloaded += v2 }
         v3 = pkgFastParseUint(hp[3]); if v3 > 0 { merged.tarballsExtracted += v3 }
         v4 = pkgFastParseUint(hp[4]); if v4 > 0 { merged.hardlinksCreated += v4 }
+    }
+    if len(hp) >= 6 {
+        outFd = pkgParseSignedInt(hp[5])
     }
     for i in range(1, len(lines)) {
         ln = lines[i]
@@ -1176,12 +1926,42 @@ func pkgMergeTarballWorkerOut(raw: str, merged: PkgTarballBatchResult) -> nil {
         merged.errMsgs.push(cols[3])
         merged.integrities.push(cols[4])
     }
+    return outFd
 }
 
-func pkgTarballMaterializeBatch(tasks: List<PkgTarballTask>, maxWorkers: int) -> PkgTarballBatchResult {
+func pkgTarballMaterializeBatchPooled(tasks: List<PkgTarballTask>, maxWorkers: int, pool: PkgHttpPool) -> PkgTarballBatchResult {
     merged = PkgTarballBatchResult()
     n = len(tasks)
     if n == 0 { return merged }
+
+    # Pre-create storeRoot and parent packages directories once (eliminates N * mkdirAll syscalls)
+    madeParents = Map<str, int>()
+    for i in range(n) {
+        sr = tasks[i].storeRoot
+        if sr != "" && !madeParents.has(sr) {
+            pkgFastEnsureDir(sr)
+            madeParents[sr] = 1
+        }
+        dd = tasks[i].destDir
+        if dd != "" {
+            pd = pkgFastParentDir(dd)
+            if pd != "" && pd != "." && !madeParents.has(pd) {
+                pkgFastEnsureDir(pd)
+                madeParents[pd] = 1
+            }
+        }
+    }
+
+    host = ""
+    port = 0
+    if tasks[0].url.startsWith("http://") {
+        hp = pkgParseHttpUrl(tasks[0].url)
+        if len(hp) == 3 {
+            host = hp[0]
+            port = pkgFastParseUint(hp[1])
+            if port <= 0 { port = 80 }
+        }
+    }
 
     wCount = maxWorkers
     if wCount < 1 { wCount = 1 }
@@ -1195,8 +1975,46 @@ func pkgTarballMaterializeBatch(tasks: List<PkgTarballTask>, maxWorkers: int) ->
             if i > 0 { sAll.append("\n") }
             sAll.append(t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir)
         }
-        pkgMergeTarballWorkerOut(pkgTarballWorkerStr(sAll.str()), merged)
+        inFd0 = -1
+        if host != "" { inFd0 = pool.takeFd(0, host, port) }
+        outFd0 = pkgMergeTarballWorkerOut(pkgTarballWorkerStr(sAll.str(), inFd0, host, port), merged)
+        if host != "" && outFd0 >= 0 { pool.putFd(0, host, port, outFd0) }
         merged.workersUsed = 1
+        return merged
+    }
+
+    if wCount <= 4 {
+        b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
+        for i in range(n) {
+            t = tasks[i]
+            row = t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir
+            w = i % wCount
+            if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
+            else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
+            else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
+            else { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
+        }
+        fd0 = -1; fd1 = -1; fd2 = -1; fd3 = -1
+        if host != "" {
+            fd0 = pool.takeFd(0, host, port)
+            fd1 = pool.takeFd(1, host, port)
+            fd2 = pool.takeFd(2, host, port)
+            fd3 = pool.takeFd(3, host, port)
+        }
+        f0 = up pkgTarballWorkerStr(b0.str(), fd0, host, port)
+        f1 = up pkgTarballWorkerStr(b1.str(), fd1, host, port)
+        f2 = up pkgTarballWorkerStr(b2.str(), fd2, host, port)
+        f3 = up pkgTarballWorkerStr(b3.str(), fd3, host, port)
+        r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
+        merged.workersUsed = wCount
+        o0 = pkgMergeTarballWorkerOut(r0, merged)
+        o1 = pkgMergeTarballWorkerOut(r1, merged)
+        o2 = pkgMergeTarballWorkerOut(r2, merged)
+        o3 = pkgMergeTarballWorkerOut(r3, merged)
+        if host != "" {
+            pool.putFd(0, host, port, o0); pool.putFd(1, host, port, o1)
+            pool.putFd(2, host, port, o2); pool.putFd(3, host, port, o3)
+        }
         return merged
     }
 
@@ -1216,32 +2034,131 @@ func pkgTarballMaterializeBatch(tasks: List<PkgTarballTask>, maxWorkers: int) ->
         else { if b7.len() > 0 { b7.append("\n") }; b7.append(row) }
     }
 
-    f0 = up pkgTarballWorkerStr(b0.str())
-    f1 = up pkgTarballWorkerStr(b1.str())
-    f2 = up pkgTarballWorkerStr(b2.str())
-    f3 = up pkgTarballWorkerStr(b3.str())
-    f4 = up pkgTarballWorkerStr(b4.str())
-    f5 = up pkgTarballWorkerStr(b5.str())
-    f6 = up pkgTarballWorkerStr(b6.str())
-    f7 = up pkgTarballWorkerStr(b7.str())
+    fd0 = -1; fd1 = -1; fd2 = -1; fd3 = -1; fd4 = -1; fd5 = -1; fd6 = -1; fd7 = -1
+    if host != "" {
+        fd0 = pool.takeFd(0, host, port); fd1 = pool.takeFd(1, host, port)
+        fd2 = pool.takeFd(2, host, port); fd3 = pool.takeFd(3, host, port)
+        fd4 = pool.takeFd(4, host, port); fd5 = pool.takeFd(5, host, port)
+        fd6 = pool.takeFd(6, host, port); fd7 = pool.takeFd(7, host, port)
+    }
+
+    f0 = up pkgTarballWorkerStr(b0.str(), fd0, host, port)
+    f1 = up pkgTarballWorkerStr(b1.str(), fd1, host, port)
+    f2 = up pkgTarballWorkerStr(b2.str(), fd2, host, port)
+    f3 = up pkgTarballWorkerStr(b3.str(), fd3, host, port)
+    f4 = up pkgTarballWorkerStr(b4.str(), fd4, host, port)
+    f5 = up pkgTarballWorkerStr(b5.str(), fd5, host, port)
+    f6 = up pkgTarballWorkerStr(b6.str(), fd6, host, port)
+    f7 = up pkgTarballWorkerStr(b7.str(), fd7, host, port)
 
     r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
     r4 = down f4; r5 = down f5; r6 = down f6; r7 = down f7
 
     merged.workersUsed = wCount
-    pkgMergeTarballWorkerOut(r0, merged)
-    pkgMergeTarballWorkerOut(r1, merged)
-    pkgMergeTarballWorkerOut(r2, merged)
-    pkgMergeTarballWorkerOut(r3, merged)
-    pkgMergeTarballWorkerOut(r4, merged)
-    pkgMergeTarballWorkerOut(r5, merged)
-    pkgMergeTarballWorkerOut(r6, merged)
-    pkgMergeTarballWorkerOut(r7, merged)
+    o0 = pkgMergeTarballWorkerOut(r0, merged); o1 = pkgMergeTarballWorkerOut(r1, merged)
+    o2 = pkgMergeTarballWorkerOut(r2, merged); o3 = pkgMergeTarballWorkerOut(r3, merged)
+    o4 = pkgMergeTarballWorkerOut(r4, merged); o5 = pkgMergeTarballWorkerOut(r5, merged)
+    o6 = pkgMergeTarballWorkerOut(r6, merged); o7 = pkgMergeTarballWorkerOut(r7, merged)
+    if host != "" {
+        pool.putFd(0, host, port, o0); pool.putFd(1, host, port, o1)
+        pool.putFd(2, host, port, o2); pool.putFd(3, host, port, o3)
+        pool.putFd(4, host, port, o4); pool.putFd(5, host, port, o5)
+        pool.putFd(6, host, port, o6); pool.putFd(7, host, port, o7)
+    }
     return merged
+}
+
+func pkgTarballMaterializeBatch(tasks: List<PkgTarballTask>, maxWorkers: int) -> PkgTarballBatchResult {
+    pool = PkgHttpPool()
+    res = pkgTarballMaterializeBatchPooled(tasks, maxWorkers, pool)
+    pool.closeAll()
+    return res
+}
+
+func pkgPrepareTarballChunks(tasks: List<PkgTarballTask>, maxWorkers: int, madeParents: Map<str, int>) -> List<str> {
+    out = List<str>()
+    n = len(tasks)
+    if n == 0 { return out }
+    for i in range(n) {
+        sr = tasks[i].storeRoot
+        if sr != "" && !madeParents.has(sr) {
+            pkgFastEnsureDir(sr)
+            madeParents[sr] = 1
+        }
+        dd = tasks[i].destDir
+        if dd != "" {
+            pd = pkgFastParentDir(dd)
+            if pd != "" && pd != "." && !madeParents.has(pd) {
+                pkgFastEnsureDir(pd)
+                madeParents[pd] = 1
+            }
+        }
+    }
+    host = ""
+    portStr = "0"
+    if tasks[0].url.startsWith("http://") {
+        hp = pkgParseHttpUrl(tasks[0].url)
+        if len(hp) == 3 {
+            host = hp[0]
+            portStr = hp[1]
+        }
+    }
+    out.push(host)
+    out.push(portStr)
+
+    wCount = (n + 9) / 10
+    if wCount < 1 { wCount = 1 }
+    if wCount > maxWorkers { wCount = maxWorkers }
+    if wCount > 4 { wCount = 4 }
+    if wCount > n { wCount = n }
+
+    if wCount <= 1 {
+        sAll = StrBuf()
+        for i in range(n) {
+            t = tasks[i]
+            if i > 0 { sAll.append("\n") }
+            sAll.append(t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir)
+        }
+        out.push(sAll.str())
+        return out
+    }
+    if wCount == 2 {
+        b0 = StrBuf(); b1 = StrBuf()
+        for i in range(n) {
+            t = tasks[i]
+            row = t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir
+            if (i % 2) == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
+            else { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
+        }
+        out.push(b0.str())
+        out.push(b1.str())
+        return out
+    }
+    b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
+    for i in range(n) {
+        t = tasks[i]
+        row = t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir
+        w = i % wCount
+        if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
+        else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
+        else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
+        else { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
+    }
+    out.push(b0.str())
+    out.push(b1.str())
+    out.push(b2.str())
+    if wCount >= 4 && b3.len() > 0 { out.push(b3.str()) }
+    return out
+}
+
+func pkgMergeStreamTarballOut(raw: str, merged: PkgTarballBatchResult) -> nil {
+    outFd = pkgMergeTarballWorkerOut(raw, merged)
+    if outFd >= 0 { net.closeFd(outFd) }
 }
 
 func pkgVerifyWorkerStr(packed: str) -> str {
     if packed == "" { return "" }
+    readBuf = bytes.alloc(16384)
     lines = packed.split("\n")
     for i in range(len(lines)) {
         ln = lines[i]
@@ -1252,10 +2169,13 @@ func pkgVerifyWorkerStr(packed: str) -> str {
         p = cols[1]
         exp = cols[2].trim()
         if exp == "" { continue }
-        if p == "" || !file.exists(p) {
+        if p == "" {
             return nid + ": package directory missing on disk"
         }
-        actual = pkgFastHashDirectory(p)
+        actual = pkgFastHashDirectoryWithBuf(p, readBuf)
+        if actual == "" {
+            return nid + ": package directory missing on disk"
+        }
         if actual != exp {
             return nid + ": content checksum mismatch"
         }
@@ -1270,13 +2190,43 @@ func pkgParallelVerifyBatch(ids: List<str>, paths: List<str>, digests: List<str>
     if wCount < 1 { wCount = 1 }
     if wCount > 8 { wCount = 8 }
     if wCount > n { wCount = n }
-    if wCount <= 1 || n < 4 {
-        sAll = StrBuf()
+    # Avoid cold OS pthread creation cost on small/medium graphs; cap at 4 for best speed & RSS
+    if n <= 64 && wCount > 1 { wCount = 1 }
+    else if n <= 200 && wCount > 4 { wCount = 4 }
+
+    if wCount <= 1 {
+        readBuf = bytes.alloc(16384)
         for i in range(n) {
-            if i > 0 { sAll.append("\n") }
-            sAll.append(ids[i] + "\t" + paths[i] + "\t" + digests[i])
+            exp = digests[i].trim()
+            if exp == "" { continue }
+            p = paths[i]
+            if p == "" { return ids[i] + ": package directory missing on disk" }
+            actual = pkgFastHashDirectoryWithBuf(p, readBuf)
+            if actual == "" { return ids[i] + ": package directory missing on disk" }
+            if actual != exp { return ids[i] + ": content checksum mismatch" }
         }
-        return pkgVerifyWorkerStr(sAll.str())
+        return ""
+    }
+
+    if wCount <= 4 {
+        b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
+        for i in range(n) {
+            row = ids[i] + "\t" + paths[i] + "\t" + digests[i]
+            w = i % wCount
+            if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
+            else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
+            else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
+            else { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
+        }
+        f0 = up pkgVerifyWorkerStr(b0.str())
+        f1 = up pkgVerifyWorkerStr(b1.str())
+        f2 = up pkgVerifyWorkerStr(b2.str())
+        f3 = up pkgVerifyWorkerStr(b3.str())
+        r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
+        if r0 != "" { return r0 }
+        if r1 != "" { return r1 }
+        if r2 != "" { return r2 }
+        return r3
     }
 
     b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()

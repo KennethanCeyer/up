@@ -15,7 +15,7 @@ import time
 import compress
 import bytes
 import c
-import PkgHttpConn, PkgMetaBatchResult, PkgTarballTask, PkgTarballBatchResult, PkgExtractRes, pkgSha256Bytes, pkgHardLinkOrCopy, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgHttpGetTextSimple, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgTarballMaterializeBatch, pkgParallelVerifyBatch from pkg_fast
+import PkgHttpPool, PkgHttpConn, PkgMetaBatchResult, PkgTarballTask, PkgTarballBatchResult, PkgExtractRes, pkgSha256Bytes, pkgHardLinkOrCopy, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgHttpGetTextSimple, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgHttpFetchMetaBatchPooled, pkgTarballMaterializeBatch, pkgTarballMaterializeBatchPooled, pkgTarballWorkerStr, pkgPrepareTarballChunks, pkgMergeStreamTarballOut, pkgFastParseUint, pkgParallelVerifyBatch from pkg_fast
 
 func pkgShellQuote(s: str) -> str {
     if os.platform() == "windows" {
@@ -1666,10 +1666,9 @@ func pkgReadLockfile(lockPath: str) -> PkgLockData {
         if lineStart >= lineEnd { continue }
         firstB = p.readU8(lineStart)
         if firstB == 35 { continue }
-        t = p.offset(lineStart).readStrN(lineEnd - lineStart)
-        if t.contains("#") { t = pkgStripTomlComment(t).trim() }
-        if t == "" { continue }
         if firstB == 91 {
+            t = p.offset(lineStart).readStrN(lineEnd - lineStart)
+            if t.contains("#") && !t.endsWith("]") { t = pkgStripTomlComment(t).trim() }
             if t == "[root]" {
                 sec = "root"
                 curIdx = -1
@@ -1692,62 +1691,120 @@ func pkgReadLockfile(lockPath: str) -> PkgLockData {
                 continue
             }
         }
-        eqIdx = t.indexOf("=")
-        if eqIdx <= 0 { continue }
-        k = pkgUnquote(t.readN(0, eqIdx).toStr().trim())
-        vRaw = t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim()
-        if vRaw.startsWith("[") && !vRaw.endsWith("]") {
-            while pos < rawLen && !vRaw.endsWith("]") {
-                nStart = pos
-                while pos < rawLen && p.readU8(pos) != 10 { pos += 1 }
-                nEnd = pos
-                if pos < rawLen && p.readU8(pos) == 10 { pos += 1 }
-                nxt = pkgStripTomlComment(p.offset(nStart).readStrN(nEnd - nStart)).trim()
-                if nxt != "" { vRaw = vRaw + " " + nxt }
+        # Find '=' directly on raw Ptr (zero intermediate line/Bytes/trim allocations)
+        eqPos = lineStart
+        while eqPos < lineEnd && p.readU8(eqPos) != 61 { eqPos += 1 }
+        if eqPos <= lineStart || eqPos >= lineEnd { continue }
+        kStart = lineStart
+        kEnd = eqPos
+        while kEnd > kStart && (p.readU8(kEnd - 1) == 32 || p.readU8(kEnd - 1) == 9) { kEnd -= 1 }
+        if kEnd <= kStart { continue }
+        k = ""
+        if p.readU8(kStart) == 34 && kEnd - kStart >= 2 && p.readU8(kEnd - 1) == 34 {
+            k = pkgUnquote(p.offset(kStart).readStrN(kEnd - kStart))
+        } else {
+            k = p.offset(kStart).readStrN(kEnd - kStart)
+        }
+        vStart = eqPos + 1
+        while vStart < lineEnd && (p.readU8(vStart) == 32 || p.readU8(vStart) == 9) { vStart += 1 }
+        vEnd = lineEnd
+        # Fast path for package boolean & single-line ["k=v", ...] dependency arrays (zero allocs)
+        if sec == "package" && curIdx >= 0 && vStart < vEnd {
+            vb0 = p.readU8(vStart)
+            if k == "direct" || k == "overridden" || k == "optional" {
+                bv = (vb0 == 116)
+                n = ld.nodes[curIdx]
+                if k == "direct" { n.direct = bv }
+                else if k == "overridden" { n.overridden = bv }
+                else { n.optional = bv }
+                continue
+            }
+            if vb0 == 91 && p.readU8(vEnd - 1) == 93 && (k == "dependencies" || k == "optional_dependencies" || k == "peer_dependencies") {
+                n = ld.nodes[curIdx]
+                ai = vStart + 1
+                aEnd = vEnd - 1
+                while ai < aEnd {
+                    while ai < aEnd && p.readU8(ai) != 34 { ai += 1 }
+                    if ai >= aEnd { break }
+                    s0 = ai + 1
+                    ai = s0
+                    eqP = -1
+                    while ai < aEnd && p.readU8(ai) != 34 {
+                        if eqP < 0 && p.readU8(ai) == 61 { eqP = ai }
+                        ai += 1
+                    }
+                    if eqP > s0 && eqP < ai - 1 {
+                        akS = s0
+                        akE = eqP
+                        while akS < akE && (p.readU8(akS) == 32 || p.readU8(akS) == 9) { akS += 1 }
+                        while akE > akS && (p.readU8(akE - 1) == 32 || p.readU8(akE - 1) == 9) { akE -= 1 }
+                        avS = eqP + 1
+                        avE = ai
+                        while avS < avE && (p.readU8(avS) == 32 || p.readU8(avS) == 9) { avS += 1 }
+                        while avE > avS && (p.readU8(avE - 1) == 32 || p.readU8(avE - 1) == 9) { avE -= 1 }
+                        if akE > akS && avE > avS {
+                            ak = p.offset(akS).readStrN(akE - akS)
+                            av = p.offset(avS).readStrN(avE - avS)
+                            if k == "dependencies" { n.setDep(ak, av) }
+                            else if k == "optional_dependencies" { n.setOptDep(ak, av) }
+                            else { n.setPeerDep(ak, av) }
+                        }
+                    }
+                    ai += 1
+                }
+                continue
             }
         }
-        if sec == "" {
-            if k == "lockfile_version" || k == "version" {
-                vv = pkgParseUint(vRaw)
-                if vv > 0 { ld.version = vv }
-            } else if k == "manifest_hash" {
-                ld.manifestHash = pkgUnquote(vRaw)
-            } else if k == "resolution_strategy" {
-                st = pkgUnquote(vRaw)
-                if st == "mvs" { ld.strategy = "mvs" } else { ld.strategy = "highest" }
+        # Fast path for clean quoted string: "value" with no trailing comment or escapes
+        isCleanQ = false
+        vStr = ""
+        vRaw = ""
+        if vStart < vEnd && p.readU8(vStart) == 34 && vEnd - vStart >= 2 && p.readU8(vEnd - 1) == 34 {
+            hasEsc = false
+            qi = vStart + 1
+            while qi < vEnd - 1 {
+                qb = p.readU8(qi)
+                if qb == 92 || qb == 34 {
+                    hasEsc = true
+                    break
+                }
+                qi += 1
             }
-            continue
+            if !hasEsc {
+                isCleanQ = true
+                vStr = p.offset(vStart + 1).readStrN(vEnd - vStart - 2)
+            }
         }
-        if sec == "root" {
-            if k == "name" { ld.rootName = pkgUnquote(vRaw) }
-            else if k == "version" { ld.rootVersion = pkgUnquote(vRaw) }
-            else if k == "dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootProdDeps, ld.rootDeps) }
-            else if k == "dev_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootDevDeps, ld.rootDeps) }
-            else if k == "optional_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootOptDeps, ld.rootDeps) }
-            else if k == "peer_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootPeerDeps, ld.rootDeps) }
-            else if k == "workspace_members" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootWorkspaceMembers, ld.rootDeps) }
-            continue
-        }
-        if sec == "overrides" {
-            ld.overrides[k] = pkgUnquote(vRaw)
-            continue
+        if !isCleanQ {
+            vRaw = p.offset(vStart).readStrN(vEnd - vStart)
+            if vRaw.contains("#") && !vRaw.endsWith("\"") && !vRaw.endsWith("]") {
+                vRaw = pkgStripTomlComment(vRaw).trim()
+            }
+            if vRaw.startsWith("[") && !vRaw.endsWith("]") {
+                while pos < rawLen && !vRaw.endsWith("]") {
+                    nStart = pos
+                    while pos < rawLen && p.readU8(pos) != 10 { pos += 1 }
+                    nEnd = pos
+                    if pos < rawLen && p.readU8(pos) == 10 { pos += 1 }
+                    nxt = pkgStripTomlComment(p.offset(nStart).readStrN(nEnd - nStart)).trim()
+                    if nxt != "" { vRaw = vRaw + " " + nxt }
+                }
+            }
+            vStr = pkgUnquote(vRaw)
         }
         if sec == "package" && curIdx >= 0 {
             n = ld.nodes[curIdx]
-            if k == "id" { n.id = pkgUnquote(vRaw) }
-            else if k == "name" { n.name = pkgUnquote(vRaw) }
-            else if k == "version" { n.version = pkgUnquote(vRaw) }
-            else if k == "source" { n.source = pkgUnquote(vRaw) }
-            else if k == "repo" { n.repo = pkgUnquote(vRaw) }
-            else if k == "ref" { n.ref = pkgUnquote(vRaw) }
-            else if k == "commit" { n.commit = pkgUnquote(vRaw) }
-            else if k == "integrity" { n.integrity = pkgUnquote(vRaw) }
-            else if k == "path" { n.path = pkgUnquote(vRaw) }
-            else if k == "scope" { n.scope = pkgUnquote(vRaw) }
-            else if k == "direct" { n.direct = (vRaw == "true") }
-            else if k == "overridden" { n.overridden = (vRaw == "true") }
-            else if k == "optional" { n.optional = (vRaw == "true") }
-            else if k == "dependencies" || k == "optional_dependencies" || k == "peer_dependencies" {
+            if k == "id" { n.id = vStr }
+            else if k == "name" { n.name = vStr }
+            else if k == "version" { n.version = vStr }
+            else if k == "source" { n.source = vStr }
+            else if k == "repo" { n.repo = vStr }
+            else if k == "ref" { n.ref = vStr }
+            else if k == "commit" { n.commit = vStr }
+            else if k == "integrity" { n.integrity = vStr }
+            else if k == "path" { n.path = vStr }
+            else if k == "scope" { n.scope = vStr }
+            else if !isCleanQ && (k == "dependencies" || k == "optional_dependencies" || k == "peer_dependencies") {
                 arr = pkgParseTomlStringArray(vRaw)
                 for ai in range(len(arr)) {
                     entry = arr[ai]
@@ -1763,6 +1820,32 @@ func pkgReadLockfile(lockPath: str) -> PkgLockData {
                     }
                 }
             }
+            continue
+        }
+        if sec == "" {
+            if k == "lockfile_version" || k == "version" {
+                vv = pkgParseUint(vRaw)
+                if vv > 0 { ld.version = vv }
+            } else if k == "manifest_hash" {
+                ld.manifestHash = vStr
+            } else if k == "resolution_strategy" {
+                if vStr == "mvs" { ld.strategy = "mvs" } else { ld.strategy = "highest" }
+            }
+            continue
+        }
+        if sec == "root" {
+            if k == "name" { ld.rootName = vStr }
+            else if k == "version" { ld.rootVersion = vStr }
+            else if k == "dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootProdDeps, ld.rootDeps) }
+            else if k == "dev_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootDevDeps, ld.rootDeps) }
+            else if k == "optional_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootOptDeps, ld.rootDeps) }
+            else if k == "peer_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootPeerDeps, ld.rootDeps) }
+            else if k == "workspace_members" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootWorkspaceMembers, ld.rootDeps) }
+            continue
+        }
+        if sec == "overrides" {
+            ld.overrides[k] = vStr
+            continue
         }
     }
     # Finalize indices (including v1/v2 compatibility)
@@ -2926,11 +3009,12 @@ func pkgPrefetchRegistryNames(
     regMetaCache: Map<str, PkgRegMeta>,
     regCache: Map<str, str>,
     regVersions: Map<str, List<str>>,
-    prof: PkgProfile
+    prof: PkgProfile,
+    httpPool: PkgHttpPool
 ) -> nil {
     if len(names) == 0 { return }
     t0 = time.nowNs()
-    batch = pkgHttpFetchMetaBatch(pkgRegistryUrl(), names, 8)
+    batch = pkgHttpFetchMetaBatchPooled(pkgRegistryUrl(), names, 8, httpPool)
     prof.resolveNs += time.nowNs() - t0
     prof.httpRequests += batch.requests
     prof.httpKeepAliveReuses += batch.keepAliveReuses
@@ -2980,6 +3064,7 @@ func pkgBuildEdgeV3(
     regVersions: Map<str, List<str>>,
     regMetaCache: Map<str, PkgRegMeta>,
     prof: PkgProfile,
+    httpPool: PkgHttpPool,
     outLock: PkgLockData,
     outWarnings: List<str>,
     outErr: List<str>
@@ -3088,7 +3173,7 @@ func pkgBuildEdgeV3(
         } else {
             singleList = List<str>()
             singleList.push(regName)
-            pkgPrefetchRegistryNames(singleList, regMetaCache, regCache, regVersions, prof)
+            pkgPrefetchRegistryNames(singleList, regMetaCache, regCache, regVersions, prof, httpPool)
             if regMetaCache.has(regName) && regMetaCache[regName].valid {
                 meta = regMetaCache[regName]
                 if reqRef != "" && meta.repo != "" {
@@ -3151,8 +3236,8 @@ func pkgResolvePassV3(
     globalConstraints: Map<str, List<str>>,
     reconcileRepos: Map<str, int>,
     prof: PkgProfile,
+    httpPool: PkgHttpPool,
     outLock: PkgLockData,
-    outPendingTarballs: List<PkgTarballTask>,
     outWarnings: List<str>,
     outErr: List<str>
 ) -> bool {
@@ -3256,7 +3341,7 @@ func pkgResolvePassV3(
             if opts.showProgress {
                 print("[upkg] prefetching metadata for " + str(len(rootPrefetch)) + " root package(s)...")
             }
-            pkgPrefetchRegistryNames(rootPrefetch, regMetaCache, regCache, regVersions, prof)
+            pkgPrefetchRegistryNames(rootPrefetch, regMetaCache, regCache, regVersions, prof, httpPool)
         }
     }
 
@@ -3268,7 +3353,7 @@ func pkgResolvePassV3(
         else if sc == "optional" { pairs = rootMan.optDeps }
         else if sc == "peer" { pairs = rootMan.peerDeps }
         for pi in range(len(pairs)) {
-            built = pkgBuildEdgeV3("<root>", canonRootDir, canonRootDir, pairs[pi][0], pairs[pi][1], sc, rootAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, outLock, outWarnings, outErr)
+            built = pkgBuildEdgeV3("<root>", canonRootDir, canonRootDir, pairs[pi][0], pairs[pi][1], sc, rootAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
             if len(outErr) > 0 { return false }
             for bi in range(len(built)) { frontier.push(built[bi]) }
         }
@@ -3292,14 +3377,19 @@ func pkgResolvePassV3(
             else if sc == "build" { pairs = wm.manifest.buildDeps }
             else if sc == "optional" { pairs = wm.manifest.optDeps }
             for pi in range(len(pairs)) {
-                built = pkgBuildEdgeV3(wsId, wm.absPath, canonRootDir, pairs[pi][0], pairs[pi][1], sc, mAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, outLock, outWarnings, outErr)
+                built = pkgBuildEdgeV3(wsId, wm.absPath, canonRootDir, pairs[pi][0], pairs[pi][1], sc, mAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
                 if len(outErr) > 0 { return false }
                 for bi in range(len(built)) { frontier.push(built[bi]) }
             }
         }
     }
 
+    streamFlows = List<UpFlow<str>>()
+    streamParents = Map<str, int>()
+    streamSubmitted = 0
+
     while len(frontier) > 0 {
+        tierTarballs = List<PkgTarballTask>()
         repoOrder = List<str>()
         repoEdges = Map<str, List<int>>()
         for ei in range(len(frontier)) {
@@ -3562,6 +3652,8 @@ func pkgResolvePassV3(
                     }
                     outErr.push("ECONFLICT")
                     outErr.push("no version tag of " + edge.gitBase + " satisfies SemVer constraint '" + edge.constraint + "'")
+                    drain0 = PkgTarballBatchResult()
+                    for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain0) }
                     return false
                 }
                 cl = PkgCluster(cRepo, edge.gitBase, edge.kind, "", true)
@@ -3592,6 +3684,7 @@ func pkgResolvePassV3(
                 effSpec = firstEdge.rawSpec
                 integrity = ""
                 usedSparseTarball = false
+                sparseCached = false
                 sparseRel = PkgRegRelease("", "", "")
 
                 if cl.kind == "remote" {
@@ -3615,6 +3708,7 @@ func pkgResolvePassV3(
                             }
                             if commitSha == "" { commitSha = crypto.sha256(effSpec) }
                             if file.exists(destDir + "/upkg.toml") {
+                                sparseCached = true
                                 prof.cacheHits += 1
                                 for oi in range(len(oldLock.nodes)) {
                                     if oldLock.nodes[oi].repo == cRepo && oldLock.nodes[oi].commit == commitSha && oldLock.nodes[oi].integrity != "" {
@@ -3632,6 +3726,8 @@ func pkgResolvePassV3(
                                 }
                                 outErr.push("EFETCH")
                                 outErr.push("offline mode enabled, package tarball not in cache: " + effSpec)
+                                drain1 = PkgTarballBatchResult()
+                                for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain1) }
                                 return false
                             }
                         }
@@ -3652,6 +3748,8 @@ func pkgResolvePassV3(
                             }
                             outErr.push("EFETCH")
                             outErr.push("failed to fetch remote dependency '" + effSpec + "'")
+                            drain2 = PkgTarballBatchResult()
+                            for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain2) }
                             return false
                         }
                         commitSha = pkgGitHeadCommit(destDir)
@@ -3676,6 +3774,8 @@ func pkgResolvePassV3(
                         }
                         outErr.push("ENOTFOUND")
                         outErr.push("local dependency path not found for '" + firstEdge.alias + "' -> " + destDir)
+                        drain3 = PkgTarballBatchResult()
+                        for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain3) }
                         return false
                     }
                     commitSha = "local"
@@ -3753,9 +3853,12 @@ func pkgResolvePassV3(
                 }
                 if usedSparseTarball {
                     nodeRelMap[pkgId] = sparseRel
-                    if !file.exists(destDir + "/upkg.toml") && !pendingTbSeen.has(pkgId) {
+                    if !sparseCached && !pendingTbSeen.has(pkgId) {
                         pendingTbSeen[pkgId] = 1
-                        outPendingTarballs.push(PkgTarballTask(pkgId, sparseRel.tarball, sparseRel.sha256, pkgStoreRoot(), node.path))
+                        tbTask = PkgTarballTask(pkgId, sparseRel.tarball, sparseRel.sha256, pkgStoreRoot(), node.path)
+                        if !opts.dryRun {
+                            tierTarballs.push(tbTask)
+                        }
                     }
                 }
 
@@ -3776,6 +3879,23 @@ func pkgResolvePassV3(
                     pkgRecordEdgeScoped(ed.parentId, ed.scope, ed.alias, pkgId, outLock)
                 }
                 nextExpandIds.push(pkgId)
+            }
+        }
+
+        # Stream-launch this tier's tarball downloads+extraction in parallel BEFORE fetching next tier's metadata
+        if len(tierTarballs) > 0 {
+            if opts.showProgress {
+                print("[upkg] streaming " + str(len(tierTarballs)) + " tarball(s) in parallel...")
+            }
+            chunks = pkgPrepareTarballChunks(tierTarballs, 4, streamParents)
+            if len(chunks) >= 3 {
+                tHost = chunks[0]
+                tPort = pkgFastParseUint(chunks[1])
+                if tPort <= 0 { tPort = 80 }
+                for ci in range(2, len(chunks)) {
+                    streamFlows.push(up pkgTarballWorkerStr(chunks[ci], -1, tHost, tPort))
+                }
+                streamSubmitted += len(tierTarballs)
             }
         }
 
@@ -3804,7 +3924,7 @@ func pkgResolvePassV3(
                 }
             }
             if len(tierPrefetch) > 0 {
-                pkgPrefetchRegistryNames(tierPrefetch, regMetaCache, regCache, regVersions, prof)
+                pkgPrefetchRegistryNames(tierPrefetch, regMetaCache, regCache, regVersions, prof, httpPool)
             }
         }
 
@@ -3820,13 +3940,13 @@ func pkgResolvePassV3(
             if nodeRelMap.has(pid) {
                 relD = nodeRelMap[pid]
                 for si in range(len(relD.deps)) {
-                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, relD.deps[si][0], relD.deps[si][1], "prod", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, relD.deps[si][0], relD.deps[si][1], "prod", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
+                    if len(outErr) > 0 { drain4 = PkgTarballBatchResult(); for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain4) }; return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(relD.optDeps)) {
-                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, relD.optDeps[si][0], relD.optDeps[si][1], "optional", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, relD.optDeps[si][0], relD.optDeps[si][1], "optional", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
+                    if len(outErr) > 0 { drain5 = PkgTarballBatchResult(); for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain5) }; return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(relD.peerDeps)) {
@@ -3837,13 +3957,13 @@ func pkgResolvePassV3(
                 if !file.exists(subMp) { continue }
                 subMan = pkgParseManifestCached(subMp, manifestCache)
                 for si in range(len(subMan.deps)) {
-                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, subMan.deps[si][0], subMan.deps[si][1], "prod", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, subMan.deps[si][0], subMan.deps[si][1], "prod", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
+                    if len(outErr) > 0 { drain6 = PkgTarballBatchResult(); for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain6) }; return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(subMan.optDeps)) {
-                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, subMan.optDeps[si][0], subMan.optDeps[si][1], "optional", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, subMan.optDeps[si][0], subMan.optDeps[si][1], "optional", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
+                    if len(outErr) > 0 { drain7 = PkgTarballBatchResult(); for dfi in range(len(streamFlows)) { pkgMergeStreamTarballOut(down streamFlows[dfi], drain7) }; return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(subMan.peerDeps)) {
@@ -3852,6 +3972,34 @@ func pkgResolvePassV3(
             }
         }
         frontier = nextFrontier
+    }
+
+    # Join all streamed tier tarball downloads+extractions cleanly inside this scope
+    tJoin0 = time.nowNs()
+    wTotal = len(streamFlows)
+    streamRes = PkgTarballBatchResult()
+    for fi in range(len(streamFlows)) {
+        pkgMergeStreamTarballOut(down streamFlows[fi], streamRes)
+    }
+    if wTotal > 0 {
+        prof.fetchNs += time.nowNs() - tJoin0
+        prof.httpRequests += streamRes.requests
+        prof.httpKeepAliveReuses += streamRes.keepAliveReuses
+        prof.bytesDownloaded += streamRes.bytesDownloaded
+        prof.tarballsExtracted += streamRes.tarballsExtracted
+        prof.casHardlinks += streamRes.hardlinksCreated
+        if wTotal > prof.parallelWorkers { prof.parallelWorkers = wTotal }
+        for si in range(len(streamRes.keys)) {
+            if !streamRes.okFlags[si] {
+                outErr.push(streamRes.errCodes[si])
+                outErr.push(streamRes.errMsgs[si])
+                return false
+            }
+            nIdx = outLock.getNodeIdx(streamRes.keys[si])
+            if nIdx >= 0 {
+                outLock.nodes[nIdx].integrity = streamRes.integrities[si]
+            }
+        }
     }
 
     # Check if cross-depth reconciliation can ACTUALLY unify two active instances of a repo
@@ -3981,9 +4129,9 @@ func pkgResolveGraph(dir: str, rootMan: PkgManifest, oldLock: PkgLockData, opts:
     globalConstraints = Map<str, List<str>>()
     reconcileRepos = Map<str, int>()
     prof = PkgProfile()
+    httpPool = PkgHttpPool()
 
     outLock = PkgLockData()
-    pendingTarballs = List<PkgTarballTask>()
     warnings = List<str>()
     errOut = List<str>()
 
@@ -3991,7 +4139,6 @@ func pkgResolveGraph(dir: str, rootMan: PkgManifest, oldLock: PkgLockData, opts:
     while passIdx < 4 {
         passIdx += 1
         outLock = PkgLockData()
-        pendingTarballs = List<PkgTarballTask>()
         warnings = List<str>()
         errOut = List<str>()
         prof.totalEdges = 0
@@ -4004,9 +4151,10 @@ func pkgResolveGraph(dir: str, rootMan: PkgManifest, oldLock: PkgLockData, opts:
         wantMore = pkgResolvePassV3(
             dir, rootMan, wsMembers, oldLock, opts, strategy, strictPeers, allowPre,
             passIdx, tagCache, regCache, regVersions, regMetaCache, manifestCache,
-            globalConstraints, reconcileRepos, prof, outLock, pendingTarballs, warnings, errOut
+            globalConstraints, reconcileRepos, prof, httpPool, outLock, warnings, errOut
         )
         if len(errOut) >= 2 {
+            httpPool.closeAll()
             res.ok = false
             res.errCode = errOut[0]
             res.errMsg = errOut[1]
@@ -4016,36 +4164,7 @@ func pkgResolveGraph(dir: str, rootMan: PkgManifest, oldLock: PkgLockData, opts:
         if !wantMore { break }
     }
 
-    # Phase 2: Parallel tarball download + SHA-256 verification + native gzip/tar extraction + CAS hardlink
-    if len(pendingTarballs) > 0 {
-        if opts.showProgress {
-            print("[upkg] downloading & extracting " + str(len(pendingTarballs)) + " tarball(s) in parallel...")
-        }
-        tFetch0 = time.nowNs()
-        tbRes = pkgTarballMaterializeBatch(pendingTarballs, 8)
-        prof.fetchNs += time.nowNs() - tFetch0
-        prof.httpRequests += tbRes.requests
-        prof.httpKeepAliveReuses += tbRes.keepAliveReuses
-        prof.bytesDownloaded += tbRes.bytesDownloaded
-        prof.tarballsExtracted += tbRes.tarballsExtracted
-        prof.casHardlinks += tbRes.hardlinksCreated
-        if tbRes.workersUsed > prof.parallelWorkers { prof.parallelWorkers = tbRes.workersUsed }
-
-        for ti in range(len(tbRes.keys)) {
-            if !tbRes.okFlags[ti] {
-                res.ok = false
-                res.errCode = tbRes.errCodes[ti]
-                res.errMsg = tbRes.errMsgs[ti]
-                res.prof = prof
-                return res
-            }
-            nIdx = outLock.getNodeIdx(tbRes.keys[ti])
-            if nIdx >= 0 {
-                outLock.nodes[nIdx].integrity = tbRes.integrities[ti]
-            }
-        }
-    }
-
+    httpPool.closeAll()
     outLock.manifestHash = manifestHash
     res.ok = true
     res.lock = outLock
@@ -5718,11 +5837,15 @@ func pkgRunCli(args: List<str>, startIdx: int) -> int {
     }
 
     if sub == "check" {
-        verifyInt = true
+        opts = PkgResolveOpts()
+        opts.frozen = true
+        opts.offline = true
+        opts.verifyIntegrity = true
         for i in range(len(cleanArgs)) {
-            if cleanArgs[i] == "--no-integrity" { verifyInt = false }
+            if cleanArgs[i] == "--no-integrity" { opts.verifyIntegrity = false }
+            else if cleanArgs[i] == "--profile" { opts.showProfile = true }
         }
-        return pkgCheckOpts(dir, verifyInt)
+        return pkgInstallWithOpts(dir, opts)
     }
 
     if sub == "remove" || sub == "rm" {
