@@ -26,14 +26,14 @@ func pkgFastRecv(fd: int, buf: Ptr, n: int) -> int {
 @c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "link")
 func pkgFastCHardLink(oldp: str, newp: str) -> int32
 
-@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "opendir")
-func pkgFastCOpendir(path: str) -> Ptr
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "open")
+func pkgFastCOpenUnix(path: str, flags: int32, mode: int32) -> int32
 
-@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "readdir")
-func pkgFastCReaddir(d: Ptr) -> Ptr
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "close")
+func pkgFastCCloseUnix(fd: int32) -> int32
 
-@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "closedir")
-func pkgFastCClosedir(d: Ptr) -> int32
+@c.extern(lib = "libc.so.6", sym = "getdents64")
+func pkgFastCGetdents64(fd: int32, buf: Ptr, count: int) -> int
 
 @c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "read")
 func pkgFastCRead(fd: int32, buf: Ptr, n: int) -> int
@@ -232,7 +232,8 @@ func pkgFastIsIgnoredEntry(name: str) -> bool {
 }
 
 func pkgFastWritePtrToFile(outPath: str, p: Ptr, sz: int) -> bool {
-    if os.platform() == "windows" {
+    plat = os.platform()
+    if plat == "windows" {
         tmpB = bytes.alloc(sz)
         if sz > 0 {
             tp = tmpB.cPtr()
@@ -240,8 +241,10 @@ func pkgFastWritePtrToFile(outPath: str, p: Ptr, sz: int) -> bool {
         }
         return file.writeBytes(outPath, tmpB) >= 0
     }
-    f = file.open(outPath, "w")
-    fd = f.fd()
+    oFlags = 577
+    if plat == "macos" || plat == "darwin" { oFlags = 1537 }
+    fd = pkgFastCOpenUnix(outPath, oFlags, 420)
+    if fd < 0 { return false }
     off = 0
     ok = true
     while off < sz {
@@ -252,7 +255,7 @@ func pkgFastWritePtrToFile(outPath: str, p: Ptr, sz: int) -> bool {
         }
         off += w
     }
-    f.close()
+    pkgFastCCloseUnix(fd)
     return ok
 }
 
@@ -309,60 +312,76 @@ func pkgStrGt(a: str, b: str) -> bool {
     return na > nb
 }
 
-func pkgDispatchDirentLinux(rootDir: str, relPrefix: str, nm: str, dt: int, out: List<str>) -> nil {
+func pkgDispatchDirentLinux(rootDir: str, relPrefix: str, nm: str, dt: int, dirBuf: Bytes, out: List<str>) -> nil {
     rel = nm
     if relPrefix != "" { rel = relPrefix + "/" + nm }
     if dt == 8 { out.push(rel) }
-    else if dt == 4 { pkgFastCollectFilesLinux(rootDir, rel, out) }
+    else if dt == 4 { pkgFastCollectFilesLinuxWithBuf(rootDir, rel, dirBuf, out) }
     else {
-        if file.isDir(rootDir + "/" + rel) { pkgFastCollectFilesLinux(rootDir, rel, out) }
+        if file.isDir(rootDir + "/" + rel) { pkgFastCollectFilesLinuxWithBuf(rootDir, rel, dirBuf, out) }
         else { out.push(rel) }
     }
 }
 
-func pkgFastCollectFilesLinux(rootDir: str, relPrefix: str, out: List<str>) -> bool {
+func pkgFastCollectFilesLinuxWithBuf(rootDir: str, relPrefix: str, dirBuf: Bytes, out: List<str>) -> bool {
     dirPath = rootDir
     if relPrefix != "" { dirPath = rootDir + "/" + relPrefix }
-    d = pkgFastCOpendir(dirPath)
-    if d.isNull() { return false }
+    fd = pkgFastCOpenUnix(dirPath, 0, 0)
+    if fd < 0 { return false }
 
-    # Collect entry names and Linux d_type (DT_DIR=4, DT_REG=8, DT_UNKNOWN=0) in one readdir pass
+    # Raw Linux getdents64 into reusable buffer (zero fstat, zero 32KB opendir malloc)
     names = List<str>()
     dTypes = List<int>()
+    dp = dirBuf.cPtr()
+    cap = dirBuf.len()
     while true {
-        ent = pkgFastCReaddir(d)
-        if ent.isNull() { break }
-        # Linux x86_64/aarch64 struct dirent: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + d_name[...]
-        c0 = ent.readU8(19)
-        if c0 == 46 {
-            c1 = ent.readU8(20)
-            if c1 == 0 { continue }
-            if c1 == 46 && ent.readU8(21) == 0 { continue }
+        nread = pkgFastCGetdents64(fd, dp, cap)
+        if nread < 0 {
+            pkgFastCCloseUnix(fd)
+            return false
         }
-        dType = ent.readU8(18)
-        np = ent.offset(19)
-        nLen = 0
-        while np.readU8(nLen) != 0 { nLen += 1 }
-        nm = np.readStrN(nLen)
-        if pkgFastIsIgnoredEntry(nm) { continue }
-        names.push(nm)
-        dTypes.push(dType)
+        if nread == 0 { break }
+        off = 0
+        while off < nread {
+            ent = dp.offset(off)
+            reclen = ent.readU8(16) + (ent.readU8(17) << 8)
+            if reclen <= 0 { break }
+            c0 = ent.readU8(19)
+            skipDot = false
+            if c0 == 46 {
+                c1 = ent.readU8(20)
+                if c1 == 0 { skipDot = true }
+                else if c1 == 46 && ent.readU8(21) == 0 { skipDot = true }
+            }
+            if !skipDot {
+                dType = ent.readU8(18)
+                np = ent.offset(19)
+                nLen = 0
+                while np.readU8(nLen) != 0 { nLen += 1 }
+                nm = np.readStrN(nLen)
+                if !pkgFastIsIgnoredEntry(nm) {
+                    names.push(nm)
+                    dTypes.push(dType)
+                }
+            }
+            off += reclen
+        }
     }
-    pkgFastCClosedir(d)
+    pkgFastCCloseUnix(fd)
 
     cnt = len(names)
     if cnt == 0 { return true }
     if cnt == 1 {
-        pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], out)
+        pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], dirBuf, out)
         return true
     }
     if cnt == 2 {
         if pkgStrGt(names[0], names[1]) {
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], out)
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], out)
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], dirBuf, out)
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], dirBuf, out)
         } else {
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], out)
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], out)
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], dirBuf, out)
+            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], dirBuf, out)
         }
         return true
     }
@@ -372,9 +391,13 @@ func pkgFastCollectFilesLinux(rootDir: str, relPrefix: str, out: List<str>) -> b
     names.sort()
     for i in range(cnt) {
         nm = names[i]
-        pkgDispatchDirentLinux(rootDir, relPrefix, nm, types[nm], out)
+        pkgDispatchDirentLinux(rootDir, relPrefix, nm, types[nm], dirBuf, out)
     }
     return true
+}
+
+func pkgFastCollectFilesLinux(rootDir: str, relPrefix: str, out: List<str>) -> bool {
+    return pkgFastCollectFilesLinuxWithBuf(rootDir, relPrefix, bytes.alloc(4096), out)
 }
 
 func pkgFastCollectFiles(rootDir: str, relPrefix: str, out: List<str>) -> nil {
@@ -414,12 +437,13 @@ func pkgAppendFileBytesToTree(sb: StrBuf, rel: str, bs: Bytes) -> nil {
     }
 }
 
-func pkgFastHashDirectoryWithBuf(dirPath: str, readBuf: Bytes) -> str {
+func pkgFastHashDirectoryWithBufs(dirPath: str, readBuf: Bytes, dirBuf: Bytes) -> str {
     if dirPath == "" { return "" }
     files = List<str>()
     okDir = false
-    if os.platform() == "linux" {
-        okDir = pkgFastCollectFilesLinux(dirPath, "", files)
+    plat = os.platform()
+    if plat == "linux" {
+        okDir = pkgFastCollectFilesLinuxWithBuf(dirPath, "", dirBuf, files)
     } else {
         okDir = pkgFastCollectFilesPortable(dirPath, "", files)
     }
@@ -427,7 +451,7 @@ func pkgFastHashDirectoryWithBuf(dirPath: str, readBuf: Bytes) -> str {
 
     sb = StrBuf()
     sb.append("upkg-tree-v1\n")
-    isWin = (os.platform() == "windows")
+    isWin = (plat == "windows")
     buf = readBuf
     cap = buf.len()
     for i in range(len(files)) {
@@ -437,23 +461,24 @@ func pkgFastHashDirectoryWithBuf(dirPath: str, readBuf: Bytes) -> str {
             pkgAppendFileBytesToTree(sb, rel, file.readBytes(abs))
             continue
         }
-        # Zero-lseek, single-read POSIX read into worker's reusable buffer
-        f = file.open(abs, "r")
-        fd = f.fd()
+        # Zero-lseek, zero-fopen raw POSIX open/read/close into worker's reusable buffer
+        fd = pkgFastCOpenUnix(abs, 0, 0)
         total = 0
-        while true {
-            got = pkgFastCRead(fd, buf.cPtr().offset(total), cap - total)
-            if got <= 0 { break }
-            total += got
-            if total < cap { break }
-            newCap = cap * 2
-            if newCap < 65536 { newCap = 65536 }
-            newBuf = bytes.alloc(newCap)
-            newBuf.copyFrom(0, buf, 0, total)
-            buf = newBuf
-            cap = newCap
+        if fd >= 0 {
+            while true {
+                got = pkgFastCRead(fd, buf.cPtr().offset(total), cap - total)
+                if got <= 0 { break }
+                total += got
+                if total < cap { break }
+                newCap = cap * 2
+                if newCap < 65536 { newCap = 65536 }
+                newBuf = bytes.alloc(newCap)
+                newBuf.copyFrom(0, buf, 0, total)
+                buf = newBuf
+                cap = newCap
+            }
+            pkgFastCCloseUnix(fd)
         }
-        f.close()
         bp = buf.cPtr()
         if pkgPtrHasNul(bp, total) {
             sb.append("B ")
@@ -477,7 +502,7 @@ func pkgFastHashDirectoryWithBuf(dirPath: str, readBuf: Bytes) -> str {
 }
 
 func pkgFastHashDirectory(dirPath: str) -> str {
-    return pkgFastHashDirectoryWithBuf(dirPath, bytes.alloc(16384))
+    return pkgFastHashDirectoryWithBufs(dirPath, bytes.alloc(16384), bytes.alloc(4096))
 }
 
 func pkgMaterializeFromStoreDir(storeDir: str, destDir: str) -> int {
@@ -923,7 +948,7 @@ class PkgHttpConn {
         }
 
         hostHdr = host + ":" + str(port)
-        winSize = 16
+        winSize = 48
         idx = 0
         while idx < total {
             endIdx = idx + winSize
@@ -1319,7 +1344,7 @@ func pkgIsSafeRelPath(rel: str) -> bool {
     return true
 }
 
-func pkgExtractTarGzToCasWithScratch(tarGz: Bytes, expectedSha256: str, storeRoot: str, destDir: str, shaScratch: Bytes, storeRootReady: bool) -> PkgExtractRes {
+func pkgExtractTarGzToCasWithScratch(tarGz: Bytes, expectedSha256: str, storeRoot: str, destDir: str, shaScratch: Bytes, storeRootReady: bool, tmpTag: str) -> PkgExtractRes {
     res = PkgExtractRes()
     if tarGz.len() == 0 {
         res.errCode = "EFETCH"
@@ -1457,7 +1482,9 @@ func pkgExtractTarGzToCasWithScratch(tarGz: Bytes, expectedSha256: str, storeRoo
     storeDir = storeRoot + "/" + treeHex
     if !file.exists(storeDir) {
         if !storeRootReady { pkgFastEnsureDir(storeRoot) }
-        tmpDir = storeDir + ".tmp-" + str(os.pid()) + "-" + str(time.nowNs())
+        tag = tmpTag
+        if tag == "" { tag = str(os.pid()) + "-" + str(time.nowNs()) }
+        tmpDir = storeDir + ".tmp-" + tag
         pkgFastEnsureDir(tmpDir)
         lastTmpDir = tmpDir
         for i in range(len(normNames)) {
@@ -1509,7 +1536,7 @@ func pkgExtractTarGzToCasWithScratch(tarGz: Bytes, expectedSha256: str, storeRoo
 }
 
 func pkgExtractTarGzToCas(tarGz: Bytes, expectedSha256: str, storeRoot: str, destDir: str) -> PkgExtractRes {
-    return pkgExtractTarGzToCasWithScratch(tarGz, expectedSha256, storeRoot, destDir, pkgNewSha256Scratch(), false)
+    return pkgExtractTarGzToCasWithScratch(tarGz, expectedSha256, storeRoot, destDir, pkgNewSha256Scratch(), false, "")
 }
 
 # ---------------------------------------------------------------------------
@@ -1670,10 +1697,10 @@ func pkgHttpFetchMetaBatchPooled(baseUrl: str, names: List<str>, maxWorkers: int
     if wCount < 1 { wCount = 1 }
     if wCount > 8 { wCount = 8 }
     if wCount > n { wCount = n }
-    # With HTTP/1.1 pipelining, 1-2 persistent sockets saturate metadata fetches with minimal thread overhead
+    # With HTTP/1.1 pipelining, 1 persistent socket saturates metadata tiers <=48 with zero thread overhead
     if isHttp {
-        if n <= 24 && wCount > 1 { wCount = 1 }
-        else if n <= 64 && wCount > 2 { wCount = 2 }
+        if n <= 48 && wCount > 1 { wCount = 1 }
+        else if n <= 128 && wCount > 2 { wCount = 2 }
         else if wCount > 4 { wCount = 4 }
     }
 
@@ -1837,14 +1864,15 @@ func pkgTarballWorkerStr(packed: str, inFd: int, preHost: str, prePort: int) -> 
         conn.adoptFd(preHost, prePort, inFd)
     }
     shaScratch = pkgNewSha256Scratch()
+    pidPrefix = str(os.pid()) + "-" + str(time.nowNs() & 1048575) + "-"
     bodySb = StrBuf()
     extracted = 0
     hardlinks = 0
     nTasks = len(tKeys)
 
     if allSameHttp && nTasks > 1 && pHost != "" && pPort > 0 {
-        # Pipeline downloads in windows of 16 and immediately verify+extract+hardlink each window
-        winSize = 16
+        # Pipeline downloads in windows of 48 and immediately verify+extract+hardlink each window
+        winSize = 48
         idx = 0
         while idx < nTasks {
             endIdx = idx + winSize
@@ -1861,7 +1889,7 @@ func pkgTarballWorkerStr(packed: str, inFd: int, preHost: str, prePort: int) -> 
                     bodySb.append(tKeys[ti] + "\t0\tEFETCH\tfailed to download tarball " + tUrls[ti] + " (HTTP " + str(st) + ")\t\n")
                     continue
                 }
-                ex = pkgExtractTarGzToCasWithScratch(rawGz, tShas[ti], tStores[ti], tDests[ti], shaScratch, true)
+                ex = pkgExtractTarGzToCasWithScratch(rawGz, tShas[ti], tStores[ti], tDests[ti], shaScratch, true, pidPrefix + str(ti))
                 if ex.ok {
                     extracted += 1
                     hardlinks += ex.hardlinkCount
@@ -1879,7 +1907,7 @@ func pkgTarballWorkerStr(packed: str, inFd: int, preHost: str, prePort: int) -> 
                 bodySb.append(tKeys[ti] + "\t0\tEFETCH\tfailed to download tarball " + tUrls[ti] + " (HTTP " + str(conn.lastStatus) + ")\t\n")
                 continue
             }
-            ex = pkgExtractTarGzToCasWithScratch(rawGz, tShas[ti], tStores[ti], tDests[ti], shaScratch, true)
+            ex = pkgExtractTarGzToCasWithScratch(rawGz, tShas[ti], tStores[ti], tDests[ti], shaScratch, true, pidPrefix + str(ti))
             if ex.ok {
                 extracted += 1
                 hardlinks += ex.hardlinkCount
@@ -2106,7 +2134,7 @@ func pkgPrepareTarballChunks(tasks: List<PkgTarballTask>, maxWorkers: int, madeP
     out.push(host)
     out.push(portStr)
 
-    wCount = (n + 9) / 10
+    wCount = (n + 19) / 20
     if wCount < 1 { wCount = 1 }
     if wCount > maxWorkers { wCount = maxWorkers }
     if wCount > 4 { wCount = 4 }
@@ -2159,6 +2187,7 @@ func pkgMergeStreamTarballOut(raw: str, merged: PkgTarballBatchResult) -> nil {
 func pkgVerifyWorkerStr(packed: str) -> str {
     if packed == "" { return "" }
     readBuf = bytes.alloc(16384)
+    dirBuf = bytes.alloc(4096)
     lines = packed.split("\n")
     for i in range(len(lines)) {
         ln = lines[i]
@@ -2172,7 +2201,7 @@ func pkgVerifyWorkerStr(packed: str) -> str {
         if p == "" {
             return nid + ": package directory missing on disk"
         }
-        actual = pkgFastHashDirectoryWithBuf(p, readBuf)
+        actual = pkgFastHashDirectoryWithBufs(p, readBuf, dirBuf)
         if actual == "" {
             return nid + ": package directory missing on disk"
         }
@@ -2188,80 +2217,42 @@ func pkgParallelVerifyBatch(ids: List<str>, paths: List<str>, digests: List<str>
     if n == 0 { return "" }
     wCount = maxWorkers
     if wCount < 1 { wCount = 1 }
-    if wCount > 8 { wCount = 8 }
+    if wCount > 4 { wCount = 4 }
     if wCount > n { wCount = n }
-    # Avoid cold OS pthread creation cost on small/medium graphs; cap at 4 for best speed & RSS
-    if n <= 64 && wCount > 1 { wCount = 1 }
-    else if n <= 200 && wCount > 4 { wCount = 4 }
+    # Single-threaded raw getdents64+open+read avoids UpFlow thread-pool bootstrap on <=200 packages
+    if n <= 200 && wCount > 1 { wCount = 1 }
 
     if wCount <= 1 {
         readBuf = bytes.alloc(16384)
+        dirBuf = bytes.alloc(4096)
         for i in range(n) {
             exp = digests[i].trim()
             if exp == "" { continue }
             p = paths[i]
             if p == "" { return ids[i] + ": package directory missing on disk" }
-            actual = pkgFastHashDirectoryWithBuf(p, readBuf)
+            actual = pkgFastHashDirectoryWithBufs(p, readBuf, dirBuf)
             if actual == "" { return ids[i] + ": package directory missing on disk" }
             if actual != exp { return ids[i] + ": content checksum mismatch" }
         }
         return ""
     }
 
-    if wCount <= 4 {
-        b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
-        for i in range(n) {
-            row = ids[i] + "\t" + paths[i] + "\t" + digests[i]
-            w = i % wCount
-            if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
-            else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
-            else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
-            else { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
-        }
-        f0 = up pkgVerifyWorkerStr(b0.str())
-        f1 = up pkgVerifyWorkerStr(b1.str())
-        f2 = up pkgVerifyWorkerStr(b2.str())
-        f3 = up pkgVerifyWorkerStr(b3.str())
-        r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
-        if r0 != "" { return r0 }
-        if r1 != "" { return r1 }
-        if r2 != "" { return r2 }
-        return r3
-    }
-
     b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
-    b4 = StrBuf(); b5 = StrBuf(); b6 = StrBuf(); b7 = StrBuf()
     for i in range(n) {
         row = ids[i] + "\t" + paths[i] + "\t" + digests[i]
         w = i % wCount
         if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
         else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
         else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
-        else if w == 3 { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
-        else if w == 4 { if b4.len() > 0 { b4.append("\n") }; b4.append(row) }
-        else if w == 5 { if b5.len() > 0 { b5.append("\n") }; b5.append(row) }
-        else if w == 6 { if b6.len() > 0 { b6.append("\n") }; b6.append(row) }
-        else { if b7.len() > 0 { b7.append("\n") }; b7.append(row) }
+        else { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
     }
-
-    f0 = up pkgVerifyWorkerStr(b0.str())
     f1 = up pkgVerifyWorkerStr(b1.str())
     f2 = up pkgVerifyWorkerStr(b2.str())
     f3 = up pkgVerifyWorkerStr(b3.str())
-    f4 = up pkgVerifyWorkerStr(b4.str())
-    f5 = up pkgVerifyWorkerStr(b5.str())
-    f6 = up pkgVerifyWorkerStr(b6.str())
-    f7 = up pkgVerifyWorkerStr(b7.str())
-
-    r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
-    r4 = down f4; r5 = down f5; r6 = down f6; r7 = down f7
-
+    r0 = pkgVerifyWorkerStr(b0.str())
+    r1 = down f1; r2 = down f2; r3 = down f3
     if r0 != "" { return r0 }
     if r1 != "" { return r1 }
     if r2 != "" { return r2 }
-    if r3 != "" { return r3 }
-    if r4 != "" { return r4 }
-    if r5 != "" { return r5 }
-    if r6 != "" { return r6 }
-    return r7
+    return r3
 }
