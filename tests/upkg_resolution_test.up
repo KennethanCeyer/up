@@ -6,7 +6,11 @@ import file
 import process
 import lexFile from lexer
 import loaderParseWithImports, loaderHashTransitiveDeps, loaderLocate, loaderResolveUpkgDep, loaderScanImportRefs from loader
-import PkgResolveOpts, pkgParseSemVer, pkgSemVerCmp, pkgSemVerSatisfies, pkgSemVerSatisfiesOpt, pkgSortSemVerTagsDesc, pkgBestTagForConstraints, pkgBestTagForConstraintsOpt, pkgFormatSemVer, pkgConstraintForLevel, pkgClassifyUpgrade, pkgCanonicalRemoteBase, pkgInstallWithOpts, pkgInstallOpts, pkgInstall, pkgLock, pkgSync, pkgUpdate, pkgOutdated, pkgTree, pkgTreeOpts, pkgWhy, pkgAudit, pkgTidy, pkgCacheManage, pkgCheck, pkgCheckOpts, pkgSearch, pkgInit, pkgInitOpts, pkgAdd, pkgAddSec, pkgRemove, pkgList, pkgReadLockfile, pkgRenderLockfile, pkgRenderLockfileV3, pkgDiffLockfiles, pkgPrintDiff, pkgParseManifest, pkgParseManifestText, pkgSerializeManifest, pkgMatchOverride, pkgHashDirectory, pkgVerifyIntegrity, pkgRelativePath, pkgStoreIngestDir, pkgStoreList, pkgStoreObjectPath, pkgStorePrune, pkgSplitSpec, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgResolveRegistrySpec, pkgInferNameFromSpec, pkgIsHex40, pkgSanitizePathToken, pkgGitCloneUrl, pkgRunCli, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgCacheRoot from pkgmgr
+import PkgResolveOpts, pkgParseSemVer, pkgSemVerCmp, pkgSemVerSatisfies, pkgSemVerSatisfiesOpt, pkgSortSemVerTagsDesc, pkgBestTagForConstraints, pkgBestTagForConstraintsOpt, pkgFormatSemVer, pkgConstraintForLevel, pkgClassifyUpgrade, pkgCanonicalRemoteBase, pkgInstallWithOpts, pkgInstallOpts, pkgInstall, pkgLock, pkgSync, pkgUpdate, pkgOutdated, pkgTree, pkgTreeOpts, pkgWhy, pkgAudit, pkgAuditOpts, pkgMirrorExport, pkgMirrorVerify, pkgTidy, pkgCacheManage, pkgCheck, pkgCheckOpts, pkgSearch, pkgInit, pkgInitOpts, pkgAdd, pkgAddSec, pkgRemove, pkgList, pkgReadLockfile, pkgRenderLockfile, pkgRenderLockfileV3, pkgDiffLockfiles, pkgPrintDiff, pkgParseManifest, pkgParseManifestText, pkgSerializeManifest, pkgMatchOverride, pkgHashDirectory, pkgVerifyIntegrity, pkgRelativePath, pkgStoreIngestDir, pkgStoreList, pkgStoreObjectPath, pkgStorePrune, pkgSplitSpec, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgResolveRegistrySpec, pkgInferNameFromSpec, pkgIsHex40, pkgSanitizePathToken, pkgGitCloneUrl, pkgRunCli, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgCacheRoot from pkgmgr
+import pkgSha256Bytes, pkgExtractTarGzToCas from pkg_fast
+import bytes
+import compress
+import crypto
 
 func upkgTestBin() -> str {
     envBin = os.env("UP_BIN")
@@ -1160,6 +1164,97 @@ test "upkg v3 scenario: error boundaries, audit warnings, corrupted CAS verify, 
     file.writeAll(noIntDir + "/up.lock", "version = 2\n\n[root]\nname = \"noint\"\ndependencies = [\"x = x@1\"]\n\n[[package]]\nid = \"x@1\"\nname = \"x\"\nsource = \"local\"\npath = \"" + w + "/gone_dir\"\ndependencies = []\n")
     assert pkgAudit(noIntDir, false) != 0
     assert pkgTreeOpts(noIntDir, -1, true) == 0
+
+    os.setEnv("UP_PKG_DIR", prevPkg)
+    os.setEnv("UPKG_REGISTRY_URL", prevReg)
+    upkgRmDir(w)
+}
+
+test "upkg v3 fast path: sparse tar.gz registry, SHA-256 verification, CAS hardlinks, incremental update, and offline mirror" {
+    w = upkgTmpBase("fast_tar_mirror")
+    cacheDir = w + "/cache"
+    regDir = w + "/reg"
+    file.mkdirAll(regDir + "/p")
+    file.mkdirAll(regDir + "/dl/core")
+    file.mkdirAll(regDir + "/dl/leaf")
+
+    prevPkg = os.env("UP_PKG_DIR")
+    prevReg = os.env("UPKG_REGISTRY_URL")
+    os.setEnv("UP_PKG_DIR", cacheDir)
+    os.setEnv("UPKG_REGISTRY_URL", "file://" + regDir)
+
+    # 1. Verify pure-up pkgSha256Bytes matches crypto.sha256
+    assert pkgSha256Bytes(bytes.fromStr("")) == crypto.sha256("")
+    assert pkgSha256Bytes(bytes.fromStr("upkg-fast-sha256-check")) == crypto.sha256("upkg-fast-sha256-check")
+
+    # 2. Build real .tar.gz archives for core@1.2.0, core@1.2.5, core@2.0.0 and leaf@1.0.0
+    tNames = ["package/upkg.toml", "package/src/mod.up"]
+    gzCore120 = compress.gzipCompress(compress.tarPack(tNames, [bytes.fromStr("[package]\nname = \"core\"\nversion = \"1.2.0\"\n"), bytes.fromStr("func v() -> str { return \"1.2.0\" }\n")]))
+    gzCore125 = compress.gzipCompress(compress.tarPack(tNames, [bytes.fromStr("[package]\nname = \"core\"\nversion = \"1.2.5\"\n"), bytes.fromStr("func v() -> str { return \"1.2.5\" }\n")]))
+    gzCore200 = compress.gzipCompress(compress.tarPack(tNames, [bytes.fromStr("[package]\nname = \"core\"\nversion = \"2.0.0\"\n"), bytes.fromStr("func v() -> str { return \"2.0.0\" }\n")]))
+    gzLeaf100 = compress.gzipCompress(compress.tarPack(tNames, [bytes.fromStr("[package]\nname = \"leaf\"\nversion = \"1.0.0\"\n\n[dependencies]\ncore = \"core@^1.0.0\"\n"), bytes.fromStr("func l() -> int { return 1 }\n")]))
+
+    pCore120 = regDir + "/dl/core/1.2.0.tar.gz"
+    pCore125 = regDir + "/dl/core/1.2.5.tar.gz"
+    pCore200 = regDir + "/dl/core/2.0.0.tar.gz"
+    pLeaf100 = regDir + "/dl/leaf/1.0.0.tar.gz"
+    file.writeBytes(pCore120, gzCore120)
+    file.writeBytes(pCore125, gzCore125)
+    file.writeBytes(pCore200, gzCore200)
+    file.writeBytes(pLeaf100, gzLeaf100)
+
+    sCore120 = pkgSha256Bytes(gzCore120)
+    sCore125 = pkgSha256Bytes(gzCore125)
+    sCore200 = pkgSha256Bytes(gzCore200)
+    sLeaf100 = pkgSha256Bytes(gzLeaf100)
+
+    # Verify EINTEGRITY on corrupt SHA-256 before writing metadata
+    badEx = pkgExtractTarGzToCas(gzCore120, "0000000000000000000000000000000000000000000000000000000000000000", cacheDir + "/store/sha256", w + "/bad_ex")
+    assert !badEx.ok && badEx.errCode == "EINTEGRITY"
+
+    # Initial registry exposes core 1.2.0 + 2.0.0 (1.2.5 published later for incremental update test)
+    file.writeAll(regDir + "/p/core.json", "{\"name\":\"core\",\"repo\":\"registry.local/core\",\"spec\":\"registry.local/core@v2.0.0\",\"versions\":[\"v2.0.0\",\"v1.2.0\"],\"releases\":{\"v1.2.0\":{\"version\":\"1.2.0\",\"tarball\":\"file://" + pCore120 + "\",\"sha256\":\"" + sCore120 + "\",\"dependencies\":{}},\"v2.0.0\":{\"version\":\"2.0.0\",\"tarball\":\"file://" + pCore200 + "\",\"sha256\":\"" + sCore200 + "\",\"dependencies\":{}}}}")
+    file.writeAll(regDir + "/p/leaf.json", "{\"name\":\"leaf\",\"repo\":\"registry.local/leaf\",\"spec\":\"registry.local/leaf@v1.0.0\",\"versions\":[\"v1.0.0\"],\"releases\":{\"v1.0.0\":{\"version\":\"1.0.0\",\"tarball\":\"file://" + pLeaf100 + "\",\"sha256\":\"" + sLeaf100 + "\",\"dependencies\":{\"core\":\"core@^1.0.0\"}}}}")
+
+    app = w + "/app"
+    file.mkdirAll(app)
+    file.writeAll(app + "/upkg.toml", "[package]\nname = \"fast-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nleaf = \"leaf@^1.0.0\"\ncore_v2 = \"core@^2.0.0\"\n")
+
+    # Cold install from sparse tarballs with --progress and --profile
+    assert pkgRunCli(["up", "pkg", "install", "--progress", "--profile", "--cwd", app], 2) == 0
+    ld1 = pkgReadLockfile(app + "/up.lock")
+    assert ld1.exists && len(ld1.nodes) == 3
+
+    # Warm fast path + frozen parallel check
+    assert pkgRunCli(["up", "pkg", "install", "--cwd", app], 2) == 0
+    assert pkgRunCli(["up", "pkg", "check", "--cwd", app], 2) == 0
+
+    # Publish core@1.2.5 and run incremental selective update (`up pkg update core --patch`)
+    file.writeAll(regDir + "/p/core.json", "{\"name\":\"core\",\"repo\":\"registry.local/core\",\"spec\":\"registry.local/core@v2.0.0\",\"versions\":[\"v2.0.0\",\"v1.2.5\",\"v1.2.0\"],\"releases\":{\"v1.2.0\":{\"version\":\"1.2.0\",\"tarball\":\"file://" + pCore120 + "\",\"sha256\":\"" + sCore120 + "\",\"dependencies\":{}},\"v1.2.5\":{\"version\":\"1.2.5\",\"tarball\":\"file://" + pCore125 + "\",\"sha256\":\"" + sCore125 + "\",\"dependencies\":{}},\"v2.0.0\":{\"version\":\"2.0.0\",\"tarball\":\"file://" + pCore200 + "\",\"sha256\":\"" + sCore200 + "\",\"dependencies\":{}}}}")
+    assert pkgRunCli(["up", "pkg", "update", "core", "--patch", "--cwd", app], 2) == 0
+    ld2 = pkgReadLockfile(app + "/up.lock")
+    has125 = false
+    has200 = false
+    for i in range(len(ld2.nodes)) {
+        if ld2.nodes[i].name == "core" && ld2.nodes[i].version == "1.2.5" { has125 = true }
+        if ld2.nodes[i].name == "core" && ld2.nodes[i].version == "2.0.0" { has200 = true }
+    }
+    assert has125 && has200
+
+    # Audit --json and offline mirror export + verify
+    assert pkgAuditOpts(app, false, true) == 0
+    mirrorDir = w + "/mirror"
+    assert pkgMirrorExport(app, mirrorDir) == 0
+    assert pkgMirrorVerify(mirrorDir) == 0
+    assert pkgRunCli(["up", "pkg", "mirror", "verify", mirrorDir], 2) == 0
+
+    # Re-install completely offline into a fresh cache from the exported mirror!
+    freshCache = w + "/fresh_cache"
+    os.setEnv("UP_PKG_DIR", freshCache)
+    os.setEnv("UPKG_REGISTRY_URL", "file://" + mirrorDir)
+    file.remove(app + "/up.lock")
+    assert pkgRunCli(["up", "pkg", "install", "--offline", "--cwd", app], 2) == 0
+    assert pkgCheck(app) == 0
 
     os.setEnv("UP_PKG_DIR", prevPkg)
     os.setEnv("UPKG_REGISTRY_URL", prevReg)
