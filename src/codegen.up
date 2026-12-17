@@ -1202,6 +1202,7 @@ class Codegen {
         b = this.stripOpt(t)
         if b == "bool" || b == "str" || b == "Mock" || b == "nil" || b == "Ptr" || b == "Simd" || upIsIntType(b) || upIsFloatType(b) { return false }
         if this.tc.enumIsStr.has(b) { return false }
+        if this.tc.isTaggedUnion(b) { return false }
         if b.startsWith("UpFlow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
         if this.isWasmArenaCls(b) { return false }
         return true
@@ -1220,6 +1221,7 @@ class Codegen {
             if this.tc.enumIsStr[b] == 1 { return "ptr" }
             return "i64"
         }
+        if this.tc.isTaggedUnion(b) { return "{ i8, i64 }" }
         if b.startsWith("UpFlow<") { return "ptr" }
         return "i64"
     }
@@ -1228,7 +1230,7 @@ class Codegen {
         if lty == "ptr" { return "null" }
         if lty == "double" { return "0.0" }
         if lty == "i1" { return "false" }
-        if lty == "%UpSpan" || lty == "<4 x double>" { return "zeroinitializer" }
+        if lty == "%UpSpan" || lty == "<4 x double>" || lty == "{ i8, i64 }" { return "zeroinitializer" }
         return "0"
     }
 
@@ -1254,6 +1256,61 @@ class Codegen {
         }
         this.emit(r + " = icmp ne i64 " + val + ", 0")
         return r
+    }
+
+    func emitPackUnion(val: str, srcTy: str, dstUnionTy: str) -> str {
+        ub = this.stripOpt(this.tc.stripFrozen(dstUnionTy))
+        sb = this.stripOpt(this.tc.stripFrozen(srcTy))
+        if sb == ub { return val }
+        if srcTy == "nil" { return "zeroinitializer" }
+        tagIdx = this.tc.unionMemberIdx(ub, sb)
+        if tagIdx < 0 { tagIdx = 0 }
+        pay = val
+        sLlvm = this.llvmTy(srcTy)
+        if sLlvm == "double" {
+            pay = this.nextTmp()
+            this.emit(pay + " = bitcast double " + val + " to i64")
+        } else if sLlvm == "ptr" {
+            pay = this.nextTmp()
+            this.emit(pay + " = ptrtoint ptr " + val + " to i64")
+        } else if sLlvm == "i1" {
+            pay = this.nextTmp()
+            this.emit(pay + " = zext i1 " + val + " to i64")
+        }
+        u0 = this.nextTmp()
+        u1 = this.nextTmp()
+        this.emit(u0 + " = insertvalue { i8, i64 } undef, i8 " + str(tagIdx) + ", 0")
+        this.emit(u1 + " = insertvalue { i8, i64 } " + u0 + ", i64 " + pay + ", 1")
+        return u1
+    }
+
+    func emitUnpackUnion(uval: str, memberTy: str) -> str {
+        pay = this.nextTmp()
+        this.emit(pay + " = extractvalue { i8, i64 } " + uval + ", 1")
+        mLlvm = this.llvmTy(memberTy)
+        if mLlvm == "double" {
+            r = this.nextTmp()
+            this.emit(r + " = bitcast i64 " + pay + " to double")
+            return r
+        }
+        if mLlvm == "ptr" {
+            r = this.nextTmp()
+            this.emit(r + " = inttoptr i64 " + pay + " to ptr")
+            return r
+        }
+        if mLlvm == "i1" {
+            r = this.nextTmp()
+            this.emit(r + " = trunc i64 " + pay + " to i1")
+            return r
+        }
+        return pay
+    }
+
+    func coerceToType(val: str, srcTy: str, dstTy: str) -> str {
+        if this.tc.isTaggedUnion(dstTy) {
+            return this.emitPackUnion(val, srcTy, dstTy)
+        }
+        return this.coerceToLlvm(val, srcTy, this.llvmTy(dstTy))
     }
 
     func coerceToLlvm(val: str, srcTy: str, dstLlvm: str) -> str {
@@ -4535,7 +4592,7 @@ entry:
                             }
                         }
                     }
-                    rv = this.coerceToLlvm(rv, rt, lt)
+                    rv = this.coerceToType(rv, rt, vt)
                     this.emit("store " + lt + " " + rv + ", ptr " + ap)
                     if this.curFuncReadOnly && !this.wasmMode && !vt.endsWith("?") && this.tc.clsIds.has(vt) && !this.tc.cStructs.has(vt) {
                         eTid = this.tc.clsIds[vt]
@@ -4576,7 +4633,7 @@ entry:
                     ap2 = this.varPtrs[vname]
                     vt2 = this.varTypes[vname]
                     vsc = this.varScopes[vname]
-                    rv = this.coerceToLlvm(rv, rt, this.llvmTy(vt2))
+                    rv = this.coerceToType(rv, rt, vt2)
                     if this.isHeapHandle(vt2) {
                         isSelfAdv = false
                         rhsN = this.p.nodes[n.a]
@@ -4702,6 +4759,7 @@ entry:
                     this.emit(ap + " = inttoptr i32 " + a32 + " to ptr")
                     this.emit("store ptr " + ap + ", ptr " + gep + ", " + ftb)
                 } else {
+                    rv = this.coerceToType(rv, rt, ft)
                     this.emit("store " + this.llvmTy(ft) + " " + rv + ", ptr " + gep + ", " + ftb)
                 }
             } else {
@@ -4809,6 +4867,7 @@ entry:
         if n.kind == NodeKind.MatchStmt {
             sv = this.emitExpr(n.a)
             st = this.lastType
+            stNorm = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(st)))
             lEnd = this.nextLbl("mend")
             allTerm = true
             hasWild = false
@@ -4819,17 +4878,36 @@ entry:
                 if arm.i1 == 1 {
                     hasWild = true
                     this.emit("br label %" + lBody)
+                } else if arm.i1 == 2 {
+                    patB = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(arm.s2)))
+                    matchedT = "false"
+                    if this.tc.isTaggedUnion(stNorm) {
+                        tIdxM = this.tc.unionMemberIdx(stNorm, patB)
+                        if tIdxM >= 0 {
+                            tvM = this.nextTmp()
+                            matchedT = this.nextTmp()
+                            this.emit(tvM + " = extractvalue { i8, i64 } " + sv + ", 0")
+                            this.emit(matchedT + " = icmp eq i8 " + tvM + ", " + str(tIdxM))
+                        }
+                    } else if (this.tc.isClassOnlyUnion(stNorm) || this.tc.clsIds.has(stNorm)) && this.tc.clsIds.has(patB) {
+                        dstTidM = this.tc.clsIds[patB]
+                        matchedT = this.nextTmp()
+                        this.emit(matchedT + " = call i1 @up_is_handle_type(i64 " + sv + ", i32 " + str(dstTidM) + ")")
+                    } else if stNorm == patB {
+                        matchedT = "true"
+                    }
+                    this.emit("br i1 " + matchedT + ", label %" + lBody + ", label %" + lNext)
                 } else {
                     # Match any comma-separated pattern in arm.kids
                     matched = "false"
                     for k in range(len(arm.kids)) {
                         pv = this.emitExpr(arm.kids[k])
                         cm = this.nextTmp()
-                        if st == "str" {
+                        if stNorm == "str" {
                             sc = this.nextTmp()
                             this.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
                             this.emit(cm + " = icmp eq i32 " + sc + ", 0")
-                        } else if st == "float" {
+                        } else if upIsFloatType(stNorm) {
                             this.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
                         } else {
                             this.emit(cm + " = icmp eq " + this.llvmTy(st) + " " + sv + ", " + pv)
@@ -4846,7 +4924,22 @@ entry:
                 }
                 this.body.append(lBody + ":\n")
                 this.terminated = false
-                this.emitScopedBlock(arm.a)
+                if arm.i1 == 2 && arm.s1 != "" {
+                    this.pushVarScope()
+                    bValM = sv
+                    if this.tc.isTaggedUnion(stNorm) {
+                        bValM = this.emitUnpackUnion(sv, arm.s2)
+                    }
+                    bLlvmM = this.llvmTy(arm.s2)
+                    bSlotM = this.nextTmp()
+                    this.emitAlloca(bSlotM + " = alloca " + bLlvmM)
+                    this.emit("store " + bLlvmM + " " + bValM + ", ptr " + bSlotM)
+                    this.bindVar(arm.s1, bSlotM, arm.s2, this.curScope)
+                    this.emitScopedBlock(arm.a)
+                    this.popVarScope()
+                } else {
+                    this.emitScopedBlock(arm.a)
+                }
                 if !this.terminated {
                     allTerm = false
                     this.emit("br label %" + lEnd)
@@ -4883,6 +4976,7 @@ entry:
             this.terminated = false
             narrowVar = ""
             prevNarrowTy = ""
+            prevNarrowPtr = ""
             if n.a >= 0 {
                 cnIf = this.p.nodes[n.a]
                 if cnIf.kind == NodeKind.IsExpr && cnIf.a >= 0 {
@@ -4891,10 +4985,23 @@ entry:
                         curTIf = this.varTypes[vnIf.s1]
                         curBIf = this.stripOpt(this.tc.stripFrozen(curTIf))
                         tgtBIf = this.stripOpt(this.tc.stripFrozen(cnIf.s1))
-                        canNIf = (this.tc.clsIds.has(curBIf) && this.tc.clsIds.has(tgtBIf) && this.tc.isSubclass(tgtBIf, curBIf)) || (curTIf.endsWith("?") && curBIf == tgtBIf)
+                        canNIf = (this.tc.clsIds.has(curBIf) && this.tc.clsIds.has(tgtBIf) && this.tc.isSubclass(tgtBIf, curBIf)) || (curTIf.endsWith("?") && curBIf == tgtBIf) || (this.tc.isClassOnlyUnion(curBIf) && this.tc.unionMemberIdx(curBIf, tgtBIf) >= 0)
                         if canNIf {
                             narrowVar = vnIf.s1
                             prevNarrowTy = curTIf
+                            this.varTypes[narrowVar] = cnIf.s1
+                        } else if this.tc.isTaggedUnion(curBIf) && this.tc.unionMemberIdx(curBIf, tgtBIf) >= 0 {
+                            narrowVar = vnIf.s1
+                            prevNarrowTy = curTIf
+                            prevNarrowPtr = this.varPtrs[narrowVar]
+                            rawUIf = this.nextTmp()
+                            this.emit(rawUIf + " = load { i8, i64 }, ptr " + prevNarrowPtr)
+                            unpIf = this.emitUnpackUnion(rawUIf, cnIf.s1)
+                            nSlotIf = this.nextTmp()
+                            nLlvmIf = this.llvmTy(cnIf.s1)
+                            this.emitAlloca(nSlotIf + " = alloca " + nLlvmIf)
+                            this.emit("store " + nLlvmIf + " " + unpIf + ", ptr " + nSlotIf)
+                            this.varPtrs[narrowVar] = nSlotIf
                             this.varTypes[narrowVar] = cnIf.s1
                         }
                     }
@@ -4903,6 +5010,9 @@ entry:
             this.emitScopedBlock(n.b)
             if narrowVar != "" {
                 this.varTypes[narrowVar] = prevNarrowTy
+                if prevNarrowPtr != "" {
+                    this.varPtrs[narrowVar] = prevNarrowPtr
+                }
             }
             thenTerm = this.terminated
             if !thenTerm { this.emit("br label %" + lEnd) }
@@ -5600,7 +5710,7 @@ entry:
             } else {
                 rv = this.emitExpr(n.a)
                 rt = this.lastType
-                rv = this.coerceToLlvm(rv, rt, this.llvmTy(this.curRet))
+                rv = this.coerceToType(rv, rt, this.curRet)
                 this.emitCleanupsTo(0)
                 if this.fnScope != "" {
                     if this.isHeapHandle(this.curRet) {
@@ -6571,6 +6681,7 @@ entry:
         if n.kind == NodeKind.MatchExpr {
             sv = this.emitExpr(n.a)
             st = this.lastType
+            stNorm = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(st)))
             lEnd = this.nextLbl("mex_end")
             armFinLbls = List<str>()
             armVals = List<str>()
@@ -6584,16 +6695,35 @@ entry:
                 if arm.i1 == 1 {
                     hasWild = true
                     this.emit("br label %" + lBody)
+                } else if arm.i1 == 2 {
+                    patBM = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(arm.s2)))
+                    matchedTM = "false"
+                    if this.tc.isTaggedUnion(stNorm) {
+                        tIdxME = this.tc.unionMemberIdx(stNorm, patBM)
+                        if tIdxME >= 0 {
+                            tvME = this.nextTmp()
+                            matchedTM = this.nextTmp()
+                            this.emit(tvME + " = extractvalue { i8, i64 } " + sv + ", 0")
+                            this.emit(matchedTM + " = icmp eq i8 " + tvME + ", " + str(tIdxME))
+                        }
+                    } else if (this.tc.isClassOnlyUnion(stNorm) || this.tc.clsIds.has(stNorm)) && this.tc.clsIds.has(patBM) {
+                        dstTidME = this.tc.clsIds[patBM]
+                        matchedTM = this.nextTmp()
+                        this.emit(matchedTM + " = call i1 @up_is_handle_type(i64 " + sv + ", i32 " + str(dstTidME) + ")")
+                    } else if stNorm == patBM {
+                        matchedTM = "true"
+                    }
+                    this.emit("br i1 " + matchedTM + ", label %" + lBody + ", label %" + lNext)
                 } else {
                     matched = "false"
                     for k in range(len(arm.kids)) {
                         pv = this.emitExpr(arm.kids[k])
                         cm = this.nextTmp()
-                        if st == "str" {
+                        if stNorm == "str" {
                             sc = this.nextTmp()
                             this.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
                             this.emit(cm + " = icmp eq i32 " + sc + ", 0")
-                        } else if st == "float" {
+                        } else if upIsFloatType(stNorm) {
                             this.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
                         } else {
                             this.emit(cm + " = icmp eq " + this.llvmTy(st) + " " + sv + ", " + pv)
@@ -6610,8 +6740,26 @@ entry:
                 }
                 this.body.append(lBody + ":\n")
                 if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
-                av = this.emitExpr(arm.a)
-                at = this.lastType
+                av = "0"
+                at = "nil"
+                if arm.i1 == 2 && arm.s1 != "" {
+                    this.pushVarScope()
+                    bValME = sv
+                    if this.tc.isTaggedUnion(stNorm) {
+                        bValME = this.emitUnpackUnion(sv, arm.s2)
+                    }
+                    bLlvmME = this.llvmTy(arm.s2)
+                    bSlotME = this.nextTmp()
+                    this.emitAlloca(bSlotME + " = alloca " + bLlvmME)
+                    this.emit("store " + bLlvmME + " " + bValME + ", ptr " + bSlotME)
+                    this.bindVar(arm.s1, bSlotME, arm.s2, this.curScope)
+                    av = this.emitExpr(arm.a)
+                    at = this.lastType
+                    this.popVarScope()
+                } else {
+                    av = this.emitExpr(arm.a)
+                    at = this.lastType
+                }
                 this.emit("br label %" + lFin)
                 armFinLbls.push(lFin)
                 armVals.push(av)
@@ -6652,7 +6800,7 @@ entry:
             this.emitAlloca(resP + " = alloca " + resLlvm)
             for i in range(len(armFinLbls)) {
                 this.body.append(armFinLbls[i] + ":\n")
-                av2 = this.coerceToLlvm(armVals[i], armTys[i], resLlvm)
+                av2 = this.coerceToType(armVals[i], armTys[i], resTy)
                 this.emit("store " + resLlvm + " " + av2 + ", ptr " + resP)
                 this.emit("br label %" + lEnd)
             }
@@ -6674,11 +6822,10 @@ entry:
             if an.kind == NodeKind.Ident && !this.isVarActive(an.s1) && this.tc.enumIsStr.has(an.s1) {
                 ekey = an.s1 + "." + n.s1
                 ev = this.tc.enumVals[ekey]
+                this.lastType = an.s1
                 if this.tc.enumIsStr[an.s1] == 1 {
-                    this.lastType = "str"
                     return this.internStr(ev)
                 }
-                this.lastType = "int"
                 return ev
             }
             obj = this.emitExpr(n.a)
@@ -7029,6 +7176,71 @@ entry:
             dstBase = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(n.s1)))
             resTy = n.s1
             if isSafe { resTy = this.tc.makeOpt(dstBase) }
+
+            # 0. Tagged union / class union extraction & wrapping
+            if this.tc.isTaggedUnion(srcBase) && dstBase != srcBase {
+                tIdxU = this.tc.unionMemberIdx(srcBase, dstBase)
+                tvU = this.nextTmp()
+                okU = this.nextTmp()
+                this.emit(tvU + " = extractvalue { i8, i64 } " + v + ", 0")
+                this.emit(okU + " = icmp eq i8 " + tvU + ", " + str(tIdxU))
+                dstLlvmU = this.llvmTy(dstBase)
+                if isSafe {
+                    resPU = this.nextTmp()
+                    this.emitAlloca(resPU + " = alloca " + dstLlvmU)
+                    this.emit("store " + dstLlvmU + " " + this.nullValForLlvm(dstLlvmU) + ", ptr " + resPU)
+                    lOkU = this.nextLbl("uc_ok")
+                    lEndU = this.nextLbl("uc_end")
+                    this.emit("br i1 " + okU + ", label %" + lOkU + ", label %" + lEndU)
+                    this.body.append(lOkU + ":\n")
+                    unpU = this.emitUnpackUnion(v, dstBase)
+                    this.emit("store " + dstLlvmU + " " + unpU + ", ptr " + resPU)
+                    this.emit("br label %" + lEndU)
+                    this.body.append(lEndU + ":\n")
+                    outU = this.nextTmp()
+                    this.emit(outU + " = load " + dstLlvmU + ", ptr " + resPU)
+                    this.lastOptHasVal = okU
+                    this.lastType = resTy
+                    return outU
+                }
+                lOkU = this.nextLbl("uc_ok")
+                lFailU = this.nextLbl("uc_fail")
+                this.emit("br i1 " + okU + ", label %" + lOkU + ", label %" + lFailU)
+                this.body.append(lFailU + ":\n")
+                msU = this.internStr("bad cast: union " + srcBase + " does not hold " + dstBase)
+                this.emit("call void @up_throw_code_msg(i64 -1, ptr " + msU + ", i32 " + str(n.line) + ", i32 1)")
+                if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
+                this.body.append(lOkU + ":\n")
+                outU = this.emitUnpackUnion(v, dstBase)
+                this.lastType = resTy
+                return outU
+            }
+            if this.tc.isClassOnlyUnion(srcBase) && this.tc.clsIds.has(dstBase) {
+                dstTidU = this.tc.clsIds[dstBase]
+                okCU = this.nextTmp()
+                this.emit(okCU + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTidU) + ")")
+                if isSafe {
+                    outCU = this.nextTmp()
+                    this.emit(outCU + " = select i1 " + okCU + ", i64 " + v + ", i64 0")
+                    this.lastType = resTy
+                    return outCU
+                }
+                lOkCU = this.nextLbl("ucu_ok")
+                lFailCU = this.nextLbl("ucu_fail")
+                this.emit("br i1 " + okCU + ", label %" + lOkCU + ", label %" + lFailCU)
+                this.body.append(lFailCU + ":\n")
+                msCU = this.internStr("bad cast: union " + srcBase + " is not an instance of " + dstBase)
+                this.emit("call void @up_throw_code_msg(i64 -1, ptr " + msCU + ", i32 " + str(n.line) + ", i32 1)")
+                if this.wasmMode { this.emitWasmUnwindReturn() } else { this.emit("unreachable") }
+                this.body.append(lOkCU + ":\n")
+                this.lastType = resTy
+                return v
+            }
+            if this.tc.isTaggedUnion(dstBase) && srcBase != dstBase {
+                packedU = this.emitPackUnion(v, st, dstBase)
+                this.lastType = resTy
+                return packedU
+            }
 
             # 1. Json -> native scalar (`as int/float/str/bool` and `as? int/float/str/bool`)
             if srcBase == "Json" && dstBase != "Json" {
@@ -7484,6 +7696,26 @@ entry:
                     this.lastType = "bool"
                     return "false"
                 }
+                this.lastType = "bool"
+                return r
+            }
+            if this.tc.isTaggedUnion(srcBase) {
+                tIdx = this.tc.unionMemberIdx(srcBase, dstBase)
+                if tIdx < 0 {
+                    this.lastType = "bool"
+                    return "false"
+                }
+                tv = this.nextTmp()
+                r = this.nextTmp()
+                this.emit(tv + " = extractvalue { i8, i64 } " + v + ", 0")
+                this.emit(r + " = icmp eq i8 " + tv + ", " + str(tIdx))
+                this.lastType = "bool"
+                return r
+            }
+            if this.tc.isClassOnlyUnion(srcBase) && this.tc.clsIds.has(dstBase) {
+                dstTid = this.tc.clsIds[dstBase]
+                r = this.nextTmp()
+                this.emit(r + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
                 this.lastType = "bool"
                 return r
             }
@@ -8544,7 +8776,7 @@ entry:
                 return this.internStr("")
             }
             av = this.emitExpr(n.kids[0])
-            at = this.lastType
+            at = this.tc.normalizeEnumType(this.stripOpt(this.lastType))
             if at == "str" { this.lastType = "str"; return av }
             r = this.nextTmp()
             if at == "bool" {
@@ -8566,8 +8798,8 @@ entry:
         }
         if name == "int" {
             av = this.emitExpr(n.kids[0])
-            at = this.lastType
-            if upIsIntType(this.stripOpt(at)) { this.lastType = "int"; return av }
+            at = this.tc.normalizeEnumType(this.stripOpt(this.lastType))
+            if upIsIntType(at) { this.lastType = "int"; return av }
             r = this.nextTmp()
             if at == "str" { this.emit(r + " = call i64 @up_str_to_int(ptr " + av + ")") }
             else if upIsFloatType(this.stripOpt(at)) { this.emit(r + " = fptosi double " + av + " to i64") }
@@ -9982,10 +10214,14 @@ entry:
             lt = this.llvmTy(atCur)
             if atCur == "nil" { lt = "i64" }
             if this.tc.fnParamTypes.has(name) && i < len(this.tc.fnParamTypes[name]) {
-                expT = this.llvmTy(this.tc.fnParamTypes[name][i])
+                expUpT = this.tc.fnParamTypes[name][i]
+                expT = this.llvmTy(expUpT)
                 if atCur == "nil" {
                     lt = expT
                     avCur = this.nullValForLlvm(expT)
+                } else if this.tc.isTaggedUnion(expUpT) && expT != lt {
+                    avCur = this.emitPackUnion(avCur, atCur, expUpT)
+                    lt = expT
                 } else if expT == "double" && lt == "i64" {
                     avCur = this.coerceFloat(avCur, "int")
                     lt = "double"
