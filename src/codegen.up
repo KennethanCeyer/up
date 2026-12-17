@@ -1110,6 +1110,209 @@ class Codegen {
         return out
     }
 
+    func reflectTypeKindOf(t: str) -> str {
+        if t.endsWith("?") { return "optional" }
+        b = this.stripOpt(this.tc.stripFrozen(t))
+        if this.tc.interfaceIds.has(b) { return "interface" }
+        if this.tc.abstractClasses.has(b) { return "abstract_class" }
+        if this.tc.enumIsStr.has(b) { return "enum" }
+        if this.tc.p.unionTypes.has(b) { return "union" }
+        if this.tc.isRecordType(b) { return "record" }
+        if b.startsWith("(") && b.endsWith(")") { return "tuple" }
+        if b == "Simd" || b.startsWith("Simd<") { return "simd" }
+        if b.startsWith("List<") { return "list" }
+        if b.startsWith("Array[") { return "array" }
+        if b.startsWith("Map<") { return "map" }
+        if b.startsWith("Set<") { return "set" }
+        rc = this.tc.resolveCls(b)
+        if this.tc.clsIds.has(rc) { return "class" }
+        if upIsIntType(b) || upIsFloatType(b) || b == "bool" || b == "str" || b == "nil" || b == "Ptr" { return "primitive" }
+        return "unknown"
+    }
+
+    func reflectSizeOfType(t: str) -> int {
+        b = this.stripOpt(this.tc.stripFrozen(t))
+        if b == "nil" { return 0 }
+        if b == "bool" || b == "byte" || b == "int8" || b == "uint8" || b == "int4" || b == "uint4" { return 1 }
+        if b == "int16" || b == "uint16" { return 2 }
+        if b == "int32" || b == "uint32" || b == "float32" { return 4 }
+        if b == "int" || b == "uint" || b == "int64" || b == "uint64" || b == "float" || b == "float64" || b == "str" || b == "Ptr" { return 8 }
+        if b == "Simd" || b == "Simd<f64,4>" || b == "Simd<float,4>" || b == "Simd<f32,8>" || b == "Simd<float32,8>" || b == "Simd<i64,4>" || b == "Simd<int,4>" { return 32 }
+        if b == "Simd<i32,4>" || b == "Simd<int32,4>" || b == "Simd<f32,4>" || b == "Simd<float32,4>" { return 16 }
+        if this.tc.isTaggedUnion(b) { return 16 }
+        if this.tc.isFixedArray(b) {
+            return this.tc.arrayFixedLen(b) * this.reflectSizeOfType(this.tc.arrayElemType(b))
+        }
+        rc = this.tc.resolveCls(b)
+        if this.tc.clsFtypes.has(rc) {
+            ft = this.tc.clsFtypes[rc]
+            if len(ft) == 0 { return 1 }
+            tot = 0
+            for i in range(len(ft)) {
+                sz = this.reflectSizeOfType(ft[i])
+                if sz < 8 && !this.tc.cStructs.has(rc) { sz = 8 }
+                tot += sz
+            }
+            return tot
+        }
+        return 8
+    }
+
+    func emitStrListConst(items: List<str>, ln: int) -> str {
+        sc = this.curScope
+        if sc == "" {
+            sc = this.nextTmp()
+            this.emit(sc + " = call i32 @up_scope_current()")
+        }
+        lh = this.nextTmp()
+        this.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(len(items)) + ", i64 8, i8 2, i32 " + str(ln) + ", i32 1)")
+        if len(items) > 0 {
+            lp = this.nextTmp()
+            this.emit(lp + " = call ptr @up_deref(i64 " + lh + ", i32 2147483647, i32 " + str(ln) + ", i32 1)")
+            dp = this.nextTmp()
+            this.emit(dp + " = load ptr, ptr " + lp)
+            for i in range(len(items)) {
+                sym = this.internStr(items[i])
+                ep = this.nextTmp()
+                this.emit(ep + " = getelementptr ptr, ptr " + dp + ", i64 " + str(i))
+                this.emit("store ptr " + sym + ", ptr " + ep)
+            }
+        }
+        return lh
+    }
+
+    func emitStrSetContains(kv: str, items: List<str>) -> str {
+        if len(items) == 0 { return "false" }
+        resP = this.nextTmp()
+        this.emitAlloca(resP + " = alloca i1, align 1")
+        this.emit("store i1 false, ptr " + resP)
+        doneL = this.nextLbl("rset_done")
+        for i in range(len(items)) {
+            sym = this.internStr(items[i])
+            cR = this.nextTmp()
+            eqR = this.nextTmp()
+            hitL = this.nextLbl("rset_hit")
+            nxL = this.nextLbl("rset_nx")
+            this.emit(cR + " = call i32 @strcmp(ptr " + kv + ", ptr " + sym + ")")
+            this.emit(eqR + " = icmp eq i32 " + cR + ", 0")
+            this.emit("br i1 " + eqR + ", label %" + hitL + ", label %" + nxL)
+            this.emitLbl(hitL)
+            this.emit("store i1 true, ptr " + resP)
+            this.emit("br label %" + doneL)
+            this.emitLbl(nxL)
+        }
+        this.emit("br label %" + doneL)
+        this.emitLbl(doneL)
+        outR = this.nextTmp()
+        this.emit(outR + " = load i1, ptr " + resP)
+        return outR
+    }
+
+    func emitStrMapLookup(kv: str, keys: List<str>, vals: List<str>) -> str {
+        emptySym = this.internStr("")
+        if len(keys) == 0 { return emptySym }
+        resP = this.nextTmp()
+        this.emitAlloca(resP + " = alloca ptr, align 8")
+        this.emit("store ptr " + emptySym + ", ptr " + resP)
+        doneL = this.nextLbl("rmap_done")
+        for i in range(len(keys)) {
+            ksym = this.internStr(keys[i])
+            vsym = emptySym
+            if i < len(vals) { vsym = this.internStr(vals[i]) }
+            cR = this.nextTmp()
+            eqR = this.nextTmp()
+            hitL = this.nextLbl("rmap_hit")
+            nxL = this.nextLbl("rmap_nx")
+            this.emit(cR + " = call i32 @strcmp(ptr " + kv + ", ptr " + ksym + ")")
+            this.emit(eqR + " = icmp eq i32 " + cR + ", 0")
+            this.emit("br i1 " + eqR + ", label %" + hitL + ", label %" + nxL)
+            this.emitLbl(hitL)
+            this.emit("store ptr " + vsym + ", ptr " + resP)
+            this.emit("br label %" + doneL)
+            this.emitLbl(nxL)
+        }
+        this.emit("br label %" + doneL)
+        this.emitLbl(doneL)
+        outR = this.nextTmp()
+        this.emit(outR + " = load ptr, ptr " + resP)
+        return outR
+    }
+
+    func reflectJsonEsc(s: str) -> str {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    }
+
+    func buildReflectTypeInfoJson(t: str) -> str {
+        b = this.stripOpt(this.tc.stripFrozen(t))
+        rc = this.tc.resolveCls(b)
+        kind = this.reflectTypeKindOf(t)
+        sz = this.reflectSizeOfType(t)
+        sb = StrBuf()
+        sb.append("{\"name\":\"" + this.reflectJsonEsc(t) + "\",\"kind\":\"" + kind + "\",\"size\":" + str(sz) + ",\"fields\":[")
+        if this.tc.clsFields.has(rc) {
+            fl = this.tc.clsFields[rc]
+            ft = this.tc.clsFtypes[rc]
+            for i in range(len(fl)) {
+                if i > 0 { sb.append(",") }
+                ftS = ""
+                if i < len(ft) { ftS = ft[i] }
+                sb.append("{\"name\":\"" + this.reflectJsonEsc(fl[i]) + "\",\"type\":\"" + this.reflectJsonEsc(ftS) + "\"}")
+            }
+        }
+        sb.append("],\"methods\":[")
+        if this.tc.clsMethods.has(rc) {
+            ml = this.tc.collectClassMethods(rc)
+            for i in range(len(ml)) {
+                if i > 0 { sb.append(",") }
+                sb.append("\"" + this.reflectJsonEsc(ml[i]) + "\"")
+            }
+        }
+        sb.append("],\"interfaces\":[")
+        if this.tc.clsInterfaces.has(rc) {
+            ifs = this.tc.clsInterfaces[rc]
+            for i in range(len(ifs)) {
+                if i > 0 { sb.append(",") }
+                sb.append("\"" + this.reflectJsonEsc(ifs[i]) + "\"")
+            }
+        }
+        sb.append("],\"variants\":[")
+        if this.tc.enumMembers.has(b) {
+            vs = this.tc.enumMembers[b]
+            for i in range(len(vs)) {
+                if i > 0 { sb.append(",") }
+                sb.append("\"" + this.reflectJsonEsc(vs[i]) + "\"")
+            }
+        }
+        sb.append("]}")
+        return sb.str()
+    }
+
+    func buildReflectAllTypesJson() -> str {
+        sb = StrBuf()
+        sb.append("[")
+        first = true
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            if cn.s1.startsWith("__tup_") || cn.s1.startsWith("__rec_") { continue }
+            if !first { sb.append(",") }
+            first = false
+            k = "class"
+            if cn.i1 == 1 { k = "interface" }
+            else if cn.i1 == 2 { k = "abstract_class" }
+            mc = 0
+            if this.tc.clsMethods.has(cn.s1) { mc = len(this.tc.clsMethods[cn.s1]) }
+            sb.append("{\"name\":\"" + this.reflectJsonEsc(cn.s1) + "\",\"kind\":\"" + k + "\",\"fieldCount\":" + str(len(cn.slist)) + ",\"methodCount\":" + str(mc) + "}")
+        }
+        for i in range(len(this.p.enums)) {
+            en = this.p.nodes[this.p.enums[i]]
+            if !first { sb.append(",") }
+            first = false
+            sb.append("{\"name\":\"" + this.reflectJsonEsc(en.s1) + "\",\"kind\":\"enum\",\"fieldCount\":" + str(len(en.slist)) + ",\"methodCount\":0}")
+        }
+        sb.append("]")
+        return sb.str()
+    }
+
     func buildReflectAnnotationsJson() -> str {
         callables = this.collectReflectCallables()
         cidByKey = Map<str, int>()
@@ -13059,6 +13262,137 @@ entry:
                 if m == "annotation_count" {
                     this.lastType = "int"
                     return str(len(this.p.annotations))
+                }
+                if m == "type_name" {
+                    tName = n.s2
+                    if tName == "" && len(n.kids) >= 1 {
+                        _ = this.emitExpr(n.kids[0])
+                        tName = this.lastType
+                    }
+                    sym = this.internStr(tName)
+                    this.lastType = "str"
+                    return sym
+                }
+                if m == "type_kind" {
+                    tName = n.s2
+                    if tName == "" && len(n.kids) >= 1 {
+                        _ = this.emitExpr(n.kids[0])
+                        tName = this.lastType
+                    }
+                    sym = this.internStr(this.reflectTypeKindOf(tName))
+                    this.lastType = "str"
+                    return sym
+                }
+                if m == "size_of" {
+                    tName = n.s2
+                    if tName == "" && len(n.kids) >= 1 {
+                        _ = this.emitExpr(n.kids[0])
+                        tName = this.lastType
+                    }
+                    this.lastType = "int"
+                    return str(this.reflectSizeOfType(tName))
+                }
+                if m == "field_count" {
+                    tCls = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(n.s2)))
+                    cnt = 0
+                    if this.tc.clsFields.has(tCls) { cnt = len(this.tc.clsFields[tCls]) }
+                    this.lastType = "int"
+                    return str(cnt)
+                }
+                if m == "fields" {
+                    tCls = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(n.s2)))
+                    fl = List<str>()
+                    if this.tc.clsFields.has(tCls) { fl = this.tc.clsFields[tCls] }
+                    this.lastType = "List<str>"
+                    return this.emitStrListConst(fl, n.line)
+                }
+                if m == "methods" {
+                    tCls = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(n.s2)))
+                    ml = List<str>()
+                    if this.tc.clsMethods.has(tCls) { ml = this.tc.collectClassMethods(tCls) }
+                    this.lastType = "List<str>"
+                    return this.emitStrListConst(ml, n.line)
+                }
+                if m == "enum_variants" {
+                    eb = this.stripOpt(this.tc.stripFrozen(n.s2))
+                    vl = List<str>()
+                    if this.tc.enumMembers.has(eb) { vl = this.tc.enumMembers[eb] }
+                    this.lastType = "List<str>"
+                    return this.emitStrListConst(vl, n.line)
+                }
+                if m == "implements" {
+                    rParts = this.tc.splitTopLevel(n.s2, ",")
+                    okImp = false
+                    if len(rParts) >= 2 {
+                        okImp = this.tc.satisfiesBound(rParts[0], rParts[1])
+                    }
+                    this.lastType = "bool"
+                    if okImp { return "true" }
+                    return "false"
+                }
+                if m == "has_field" && len(n.kids) >= 1 {
+                    tCls = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(n.s2)))
+                    fl = List<str>()
+                    if this.tc.clsFields.has(tCls) { fl = this.tc.clsFields[tCls] }
+                    kn = this.p.nodes[n.kids[0]]
+                    if kn.kind == NodeKind.StrLit {
+                        found = false
+                        for fi in range(len(fl)) { if fl[fi] == kn.s1 { found = true; break } }
+                        this.lastType = "bool"
+                        if found { return "true" }
+                        return "false"
+                    }
+                    kv = this.emitExpr(n.kids[0])
+                    this.lastType = "bool"
+                    return this.emitStrSetContains(kv, fl)
+                }
+                if m == "has_method" && len(n.kids) >= 1 {
+                    tCls = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(n.s2)))
+                    ml = List<str>()
+                    if this.tc.clsMethods.has(tCls) { ml = this.tc.collectClassMethods(tCls) }
+                    kn = this.p.nodes[n.kids[0]]
+                    if kn.kind == NodeKind.StrLit {
+                        found = false
+                        for mi in range(len(ml)) { if ml[mi] == kn.s1 { found = true; break } }
+                        this.lastType = "bool"
+                        if found { return "true" }
+                        return "false"
+                    }
+                    kv = this.emitExpr(n.kids[0])
+                    this.lastType = "bool"
+                    return this.emitStrSetContains(kv, ml)
+                }
+                if m == "field_type" && len(n.kids) >= 1 {
+                    tCls = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(n.s2)))
+                    fl = List<str>()
+                    ft = List<str>()
+                    if this.tc.clsFields.has(tCls) { fl = this.tc.clsFields[tCls] }
+                    if this.tc.clsFtypes.has(tCls) { ft = this.tc.clsFtypes[tCls] }
+                    kn = this.p.nodes[n.kids[0]]
+                    if kn.kind == NodeKind.StrLit {
+                        resFt = ""
+                        for fi in range(len(fl)) { if fl[fi] == kn.s1 && fi < len(ft) { resFt = ft[fi]; break } }
+                        this.lastType = "str"
+                        return this.internStr(resFt)
+                    }
+                    kv = this.emitExpr(n.kids[0])
+                    this.lastType = "str"
+                    return this.emitStrMapLookup(kv, fl, ft)
+                }
+                if m == "type_info_json" {
+                    tName = n.s2
+                    if tName == "" && len(n.kids) >= 1 {
+                        _ = this.emitExpr(n.kids[0])
+                        tName = this.lastType
+                    }
+                    sym = this.internStr(this.buildReflectTypeInfoJson(tName))
+                    this.lastType = "str"
+                    return sym
+                }
+                if m == "all_types_json" {
+                    sym = this.internStr(this.buildReflectAllTypesJson())
+                    this.lastType = "str"
+                    return sym
                 }
                 if m == "callable_id" {
                     kVal = this.emitExpr(n.kids[0])
