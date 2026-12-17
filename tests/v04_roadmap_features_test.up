@@ -15,7 +15,9 @@ import lexFile from lexer
 import loaderParseWithImportsOpt from loader
 import TypeChecker from types
 import incCacheRoot, incEscapeVal, incUnescapeVal, incComputeSigHash, incSerializeMod, incDeserializeMod, incLoadOrLexModule, incUpdateAndAnalyzeGraph from inc_cache
-import compEmitIrForTargetOpt, compBuildCached, compUseThinLto from compiler
+import compEmitIrForTargetOpt, compBuildCached, compUseThinLto, compBuildShared, compBuildWithDebugInfo, compBuildNativeFile, compCheckFile, compNormalizeIosTarget, compFindAndroidNdkClang, compResolveDriver, compIsMuslTarget, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compPatchTargetPlatform, compLinkLibs, compZigTargetFlag, compCompatArg, compShellQuote, compSanitizeUser, compTryEmbeddedCompileAndLink from compiler
+import llvmLibCandidatesFor, llvmLldCandidatesFor, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObjEx, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinuxCrtIr, llvmWasmRtIr, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmBuildLldRspContent, llvmWriteLldRspFile, llvmBuildLinuxLinkArgs, llvmLinkObjectsEx from llvm_backend
+import irLoadRuntimeRaw, irBuildSplitRuntime, irExtractRefs, irExtractUpRefs from ir_prune
 
 # === Shared types for v0.4.0 tests ===
 
@@ -660,9 +662,15 @@ func main() {
     assert irMega.contains("llvm.loop.vectorize.enable")
     assert irMega.contains("llvm.loop.unroll.count")
 
-    # 2. Exercise negative diagnostic branches in-process
+    # 2. Exercise negative diagnostic branches in-process (OS-independent types.up coverage)
     assert v04CheckHasDiag("func f<T>(a: T) -> T => a\nfunc main() { _ = f<int, str>(1) }\n", "E_TYPE_ARITY")
     assert v04CheckHasDiag("class B<T> where T: Numeric { x: T\n func init(x: T) { this.x = x } }\nfunc main() { _ = B<str>(\"a\") }\n", "E_BOUND_NOT_SATISFIED")
+    assert v04CheckHasDiag("func fi<T: Integer>(x: T) -> T => x\nfunc main() { _ = fi(1.5) }\n", "E_BOUND_NOT_SATISFIED")
+    assert v04CheckHasDiag("class Plain2 { x: int\n func init(x: int) { this.x = x } }\nfunc fh<T: Hashable>(x: T) -> int => 1\nfunc main() { _ = fh(Plain2(1)) }\n", "E_BOUND_NOT_SATISFIED")
+    assert v04CheckHasDiag("interface Ix { func ping(n: int) -> str }\nclass Bad2 : Ix { func other() -> int => 1 }\nfunc main() { _ = Bad2() }\n", "E_INTERFACE_NOT_IMPLEMENTED")
+    assert v04CheckHasDiag("abstract class Abs0 { abstract func go() -> int }\nclass BadAbs : Abs0 { x: int\n func init(x: int) { this.x = x } }\nfunc main() { _ = BadAbs(1) }\n", "E_INTERFACE_NOT_IMPLEMENTED")
+    assert v04CheckHasDiag("class A1 { x: int\n func init(x: int) { this.x = x } }\nclass B1 { y: int\n func init(y: int) { this.y = y } }\ntype AB = A1 | B1\nfunc f(v: AB) -> int { return match v { a: A1 => a.x } }\nfunc main() { u: AB = A1(1)\n _ = f(u) }\n", "E_NON_EXHAUSTIVE_MATCH")
+    assert v04CheckHasDiag("enum S2 { A = \"a\", B = \"b\" }\nfunc f(x: S2) -> int { return match x { S2.A => 1 } }\nfunc main() { _ = f(S2.A) }\n", "E_NON_EXHAUSTIVE_MATCH")
     assert v04CheckHasDiag("func main() { x: Simd<f16, 4> = 0 }\n", "E_UNKNOWN_TYPE")
     assert v04CheckHasDiag("class X : MissingIface { a: int }\nfunc main() {}\n", "E_UNDEFINED_TYPE")
 
@@ -710,4 +718,178 @@ func main() {
     sigToks = lexFile("sig_cov.up", "enum E { A, B }\nclass C { x: int\n func m() -> int { return 1 } }\ntest \"t1\" => assert true\ntest \"t2\" { assert true }\n")
     sigToks2 = lexFile("sig_cov.up", "enum E { A, B }\nclass C { x: int\n func m() -> int { return 2 } }\ntest \"t1\" => assert 1 == 1\ntest \"t2\" { assert 2 == 2 }\n")
     assert incComputeSigHash(sigToks) == incComputeSigHash(sigToks2)
+}
+
+# === Test 7: Cross-target LLVM/LLD, compiler pipeline, and runtime pruner coverage ===
+
+test "v0.4.0 cross-target LLVM/LLD, compiler pipeline, and runtime pruner coverage" {
+    # 1. llvm_backend target/candidate/pipeline/linker helpers across all OSes
+    assert len(llvmLibCandidatesFor("windows")) > 0
+    assert len(llvmLibCandidatesFor("macos")) > 0
+    assert len(llvmLibCandidatesFor("linux")) > 0
+    assert len(llvmLldCandidatesFor("windows")) > 0
+    assert len(llvmLldCandidatesFor("macos")) > 0
+    assert len(llvmLldCandidatesFor("linux")) > 0
+    assert llvmBackendSummary() != ""
+    assert llvmCanonicalizeDarwinTriple("x86_64-apple-darwin21") == "x86_64-apple-darwin23.0.0"
+    assert llvmCanonicalizeDarwinTriple("arm64-apple-darwin22") == "arm64-apple-darwin23.0.0"
+    assert llvmCanonicalizeDarwinTriple("x86_64-unknown-linux-gnu") == "x86_64-unknown-linux-gnu"
+
+    triples = [
+        "", "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-linux-musl",
+        "aarch64-linux-musl", "aarch64-macos", "x86_64-macos", "aarch64-ios",
+        "aarch64-ios-simulator", "x86_64-ios-simulator", "x86_64-windows-gnu",
+        "x86_64-windows-msvc", "wasm32", "wasm32-wasi", "riscv64-unknown-linux-gnu"
+    ]
+    for ti in range(len(triples)) {
+        nt = llvmNormalizeTriple(triples[ti])
+        assert nt != ""
+        _ = llvmSelectCpu(triples[ti], "2")
+        _ = llvmSelectCpu(triples[ti], "0")
+        _ = llvmSelectFeatures(nt, "2")
+        _ = llvmSelectFeatures(nt, "0")
+    }
+
+    opts = ["0", "1", "2", "3", "s", "z", "x"]
+    for oi in range(len(opts)) {
+        _ = llvmOptToCodegenLevel(opts[oi])
+        _ = llvmOptToPassPipeline(opts[oi])
+    }
+
+    assert llvmLinuxCrtIr("aarch64").contains("_start")
+    assert llvmLinuxCrtIr("x86_64").contains("_start")
+    assert llvmWasmRtIr().contains("__multi3")
+    _ = llvmLinuxDynLinker("aarch64", true)
+    _ = llvmLinuxDynLinker("aarch64", false)
+    _ = llvmLinuxDynLinker("x86_64", true)
+    _ = llvmLinuxDynLinker("x86_64", false)
+    _ = llvmLinuxRuntimeLibs("aarch64", true)
+    _ = llvmLinuxRuntimeLibs("aarch64", false)
+    _ = llvmLinuxRuntimeLibs("x86_64", true)
+    _ = llvmLinuxRuntimeLibs("x86_64", false)
+
+    rspArgs = ["lld-link", "/out:a.exe", "foo\\bar.o", "baz\"q.o"]
+    rspTxt = llvmBuildLldRspContent(rspArgs)
+    assert rspTxt.contains("foo/bar.o")
+    rspFile = llvmWriteLldRspFile(rspArgs)
+    assert file.exists(rspFile)
+    file.remove(rspFile)
+
+    lArgs1 = llvmBuildLinuxLinkArgs("crt.o", ["a.o"], "a.out", false, true, "/lib64/ld.so", ["/lib/libc.so.6"])
+    lArgs2 = llvmBuildLinuxLinkArgs("", ["a.o"], "liba.so", true, false, "", ["/lib/libc.so.6"])
+    assert len(lArgs1) > 5 && len(lArgs2) > 4
+
+    # 2. In-process LLVM compile & cross-target LLD link (macOS Mach-O, Windows COFF, wasm32, Linux ThinLTO + error paths)
+    tmpD = path.join(file.tempDir(), "up_v04_xtarget_" + str(os.pid()))
+    file.mkdirAll(tmpD)
+    minIr = "define i32 @main() nounwind {\nentry:\n  ret i32 0\n}\n"
+
+    # Opt-level + ThinLTO bitcode pipelines ("0", "1", "s", "z")
+    _ = llvmCompileIrToObjEx(minIr, path.join(tmpD, "o1.o"), "1", "", false)
+    _ = llvmCompileIrToObjEx(minIr, path.join(tmpD, "os.o"), "s", "", false)
+    _ = llvmCompileIrToObjEx(minIr, path.join(tmpD, "oz.o"), "z", "", false)
+    _ = llvmCompileIrToObjEx(minIr, path.join(tmpD, "o0.o"), "0", "", false)
+    _ = llvmCompileIrToThinLtoBitcode(minIr, path.join(tmpD, "o1.bc"), "1", "")
+    _ = llvmCompileIrToThinLtoBitcode(minIr, path.join(tmpD, "os.bc"), "s", "")
+    _ = llvmCompileIrToThinLtoBitcode(minIr, path.join(tmpD, "oz.bc"), "z", "")
+    # Error branches: parse error, invalid triple, invalid output path (obj & bitcode)
+    _ = llvmCompileIrToObj("not valid llvm ir !!!", path.join(tmpD, "bad1.o"), "0", "")
+    _ = llvmCompileIrToObj(minIr, path.join(tmpD, "bad2.o"), "0", "nosucharch-unknown-unknown")
+    _ = llvmCompileIrToObjEx(minIr, path.join(tmpD, "no_such_dir/bad3.o"), "0", "", false)
+    _ = llvmCompileIrToThinLtoBitcode(minIr, path.join(tmpD, "no_such_dir/bad4.bc"), "2", "")
+
+    # Cross-link macOS Mach-O (arm64 + x86_64, exe + dylib + ThinLTO) using bundled runtime/sysroot/macos/libSystem.tbd
+    macObj = path.join(tmpD, "mac_arm64.o")
+    if llvmCompileIrToObj(minIr, macObj, "0", "aarch64-macos") == 0 {
+        _ = llvmLinkObjectsEx(tmpD, [macObj], path.join(tmpD, "mac_exe"), "aarch64-macos", false, false, "1048576", true)
+        _ = llvmLinkObjectsEx(tmpD, [macObj], path.join(tmpD, "mac_lib.dylib"), "aarch64-macos", true, false, "1048576", false)
+    }
+    macX64 = path.join(tmpD, "mac_x64.o")
+    if llvmCompileIrToObj(minIr, macX64, "0", "x86_64-macos") == 0 {
+        _ = llvmLinkObjectsEx(tmpD, [macX64], path.join(tmpD, "mac_x64_exe"), "x86_64-macos", false, false, "1048576", false)
+    }
+
+    # Cross-link Windows COFF (exe + dll + ThinLTO) using bundled runtime/sysroot/windows/*.lib
+    winObj = path.join(tmpD, "win_x64.o")
+    if llvmCompileIrToObj(minIr, winObj, "0", "x86_64-windows-gnu") == 0 {
+        _ = llvmLinkObjectsEx(tmpD, [winObj], path.join(tmpD, "win_app.exe"), "x86_64-windows-gnu", false, false, "1048576", true)
+        _ = llvmLinkObjectsEx(tmpD, [winObj], path.join(tmpD, "win_lib.dll"), "x86_64-windows-gnu", true, false, "1048576", false)
+    }
+
+    # Cross-link wasm32 freestanding + fallback targets (-2)
+    wasmObj = path.join(tmpD, "w.o")
+    if llvmCompileIrToObj("define i32 @add(i32 %a, i32 %b) nounwind { ret i32 %a }\n", wasmObj, "0", "wasm32") == 0 {
+        _ = llvmLinkObjectsEx(tmpD, [wasmObj], path.join(tmpD, "w.wasm"), "wasm32", false, false, "1048576", false)
+    }
+    assert llvmLinkObjectsEx(tmpD, [wasmObj], path.join(tmpD, "x.out"), "wasm32-wasi", false, false, "1048576", false) == -2
+    assert llvmLinkObjectsEx(tmpD, [wasmObj], path.join(tmpD, "x.out"), "aarch64-linux-android", false, false, "1048576", false) == -2
+    assert llvmLinkObjectsEx(tmpD, [wasmObj], path.join(tmpD, "x.out"), "aarch64-ios", false, false, "1048576", false) == -2
+    assert llvmLinkObjectsEx(tmpD, [wasmObj], path.join(tmpD, "x.out"), "aarch64-linux-gnu", false, false, "1048576", false) == -2
+    assert llvmLinkObjectsEx(tmpD, [wasmObj], path.join(tmpD, "x.out"), "x86_64-linux-musl", false, false, "1048576", false) == -2
+
+    # 3. compiler.up helpers, platform IR patchers, shared/debug/native builds, and compCheckFile
+    assert compSanitizeUser("a b/c-1_2") == "abc-1_2"
+    assert compShellQuote("hi'there").contains("hi")
+    assert compIsMuslTarget("x86_64-linux-musl")
+    assert !compIsMuslTarget("x86_64-linux-gnu")
+    assert compNormalizeIosTarget("x86_64-ios-sim") == "x86_64-ios-simulator"
+    assert compNormalizeIosTarget("ios-sim") == "aarch64-ios-simulator"
+    assert compNormalizeIosTarget("ios") == "aarch64-ios"
+    _ = compFindAndroidNdkClang("x86_64-linux-android26")
+    _ = compFindAndroidNdkClang("i686-linux-android24")
+    _ = compFindAndroidNdkClang("armv7-linux-android21")
+    _ = compFindAndroidNdkClang("aarch64-linux-android")
+    _ = compResolveDriver("aarch64-linux-android")
+    _ = compResolveDriver("")
+    _ = compCompatArg("x86_64-windows-gnu")
+    _ = compCompatArg("aarch64-macos")
+    _ = compCompatArg("")
+    _ = compZigTargetFlag("zig cc", "x86_64-linux-musl")
+    _ = compZigTargetFlag("clang", "x86_64-linux-gnu")
+    _ = compLinkLibs("x86_64-windows-gnu", true)
+    _ = compLinkLibs("aarch64-macos", true)
+    _ = compLinkLibs("aarch64-linux-android", false)
+    _ = compLinkLibs("x86_64-linux-gnu", false)
+    _ = compPatchRegMatch64("call i32 @regexec(ptr %a, ptr %b, i64 1, ptr %c, i32 0)\n")
+    _ = compPatchSideSwapWin("define void @up_side_swap(ptr %a, ptr %b) {\n  ret void\n}\n")
+    _ = compPatchSideSwapArm64("define void @up_side_swap(ptr %a, ptr %b) {\n  ret void\n}\n")
+    _ = compPatchWinIoCalls("call i32 @open(ptr %p, i32 0)\ncall i64 @read(i32 0, ptr %b, i64 8)\n")
+    sampleIr = "declare ptr @fdopen(i32, ptr)\ncall i32 @open(ptr %p, i32 0)\ndefine void @up_side_swap(ptr %a, ptr %b) {\n  ret void\n}\n"
+    _ = compPatchTargetPlatform(sampleIr, "x86_64-windows-gnu")
+    _ = compPatchTargetPlatform(sampleIr, "aarch64-macos")
+    _ = compPatchTargetPlatform(sampleIr, "aarch64-linux-gnu")
+    _ = compPatchTargetPlatform(sampleIr, "x86_64-linux-musl")
+
+    okFile = path.join(tmpD, "ok.up")
+    badParse = path.join(tmpD, "bad_p.up")
+    badType = path.join(tmpD, "bad_t.up")
+    badBorrow = path.join(tmpD, "bad_b.up")
+    file.writeAll(okFile, "func main() { print(42) }\n")
+    file.writeAll(badParse, "func (\n")
+    file.writeAll(badType, "func main() { x: int = \"bad\" }\n")
+    file.writeAll(badBorrow, "func main() { a = [1]\n drop(a)\n print(len(a)) }\n")
+
+    assert compCheckFile(okFile) == 0
+    assert compCheckFile(badParse) == 1
+    assert compCheckFile(badType) == 1
+    assert compCheckFile(badBorrow) == 1
+    assert compBuildNativeFile(okFile, file.readAll(okFile), path.join(tmpD, "nat_ok"), "") == 0
+    assert compBuildNativeFile(badParse, file.readAll(badParse), path.join(tmpD, "nat_bp"), "") == 1
+    assert compBuildNativeFile(badType, file.readAll(badType), path.join(tmpD, "nat_bt"), "") == 1
+    assert compBuildNativeFile(badBorrow, file.readAll(badBorrow), path.join(tmpD, "nat_bb"), "") == 1
+    assert compBuildShared(okFile, file.readAll(okFile), path.join(tmpD, "libok.so"), "0", "", true) == 0
+    assert compBuildWithDebugInfo(okFile, file.readAll(okFile), path.join(tmpD, "dbg_ok"), "0", "", true) == 0
+    assert compBuildCached(badParse, file.readAll(badParse), path.join(tmpD, "c_bp"), "2", "", "", 0, true) == 1
+    assert compBuildCached(badType, file.readAll(badType), path.join(tmpD, "c_bt"), "2", "", "", 0, true) == 1
+    assert compBuildCached(badBorrow, file.readAll(badBorrow), path.join(tmpD, "c_bb"), "2", "", "", 0, true) == 1
+    _ = compTryEmbeddedCompileAndLink(tmpD, "bad ir !!!", "kbad", path.join(tmpD, "emb_bad"), "0", "", false, false, "1048576")
+
+    # 4. ir_prune raw & split runtime with side coroutines
+    rawSide = irLoadRuntimeRaw(true)
+    rawNoSide = irLoadRuntimeRaw(false)
+    assert len(rawSide) > len(rawNoSide)
+    sp = irBuildSplitRuntime("call void @up_side_swap(ptr null, ptr null)\ncall void @up_print_int(i64 1)\n", true)
+    assert len(sp.rtUnitIr) > 0
+    assert len(irExtractRefs("call void @u_foo()")) > 0
+    assert len(irExtractUpRefs("call void @up_bar()")) > 0
 }
