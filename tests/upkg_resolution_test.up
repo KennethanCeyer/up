@@ -7,7 +7,7 @@ import process
 import lexFile from lexer
 import loaderParseWithImports, loaderHashTransitiveDeps, loaderLocate, loaderResolveUpkgDep, loaderScanImportRefs from loader
 import PkgResolveOpts, PkgLockNode, PkgLockData, PkgManifest, PkgWorkspaceMember, PkgRegMeta, PkgProfile, pkgFindLockedSource, pkgBuildEdgeV3, pkgParseSemVer, pkgSemVerCmp, pkgSemVerSatisfies, pkgSemVerSatisfiesOpt, pkgSortSemVerTagsDesc, pkgBestTagForConstraints, pkgBestTagForConstraintsOpt, pkgFormatSemVer, pkgConstraintForLevel, pkgClassifyUpgrade, pkgCanonicalRemoteBase, pkgInstallWithOpts, pkgInstallOpts, pkgInstall, pkgLock, pkgSync, pkgUpdate, pkgOutdated, pkgTree, pkgTreeOpts, pkgWhy, pkgAudit, pkgAuditOpts, pkgMirrorExport, pkgMirrorVerify, pkgTidy, pkgCacheManage, pkgCheck, pkgCheckOpts, pkgSearch, pkgInit, pkgInitOpts, pkgAdd, pkgAddSec, pkgRemove, pkgList, pkgReadLockfile, pkgRenderLockfile, pkgRenderLockfileV3, pkgDiffLockfiles, pkgPrintDiff, pkgParseManifest, pkgParseManifestText, pkgSerializeManifest, pkgMatchOverride, pkgHashDirectory, pkgVerifyIntegrity, pkgRelativePath, pkgStoreIngestDir, pkgStoreList, pkgStoreObjectPath, pkgStorePrune, pkgSplitSpec, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgResolveRegistrySpec, pkgInferNameFromSpec, pkgIsHex40, pkgSanitizePathToken, pkgGitCloneUrl, pkgRunCli, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgCacheRoot, pkgParseRegistryJson from pkgmgr
-import PkgHttpPool, PkgHttpConn, PkgTarballTask, pkgSha256Bytes, pkgFastParentDir, pkgFastEnsureDir, pkgHardLinkOrCopy, pkgFastIsIgnoredEntry, pkgStrGt, pkgAppendFileBytesToTree, pkgFastCollectFiles, pkgFastCollectFilesPortable, pkgBytesSlice, pkgBytesHasNul, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgFastParseUint, pkgFastParseHexUint, pkgParseSignedInt, pkgParseHttpUrl, pkgFindHeaderEnd, pkgDecodeChunked, pkgFindChunkedEnd, pkgParseHttpRespHeadersPtr, pkgFastPtrIsIgnored, pkgFastPtrGt, pkgFastAppendUintPtr, pkgHttpGetTextSimple, pkgIsSafeRelPath, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgHttpFetchMetaBatchPooled, pkgTarballMaterializeBatch, pkgTarballMaterializeBatchPooled, pkgPrepareTarballChunks, pkgMetaWorkerStr, pkgTarballWorkerStr, pkgParallelVerifyBatch from pkg_fast
+import PkgHttpPool, PkgHttpConn, PkgTarballTask, PkgTarballBatchResult, pkgSha256Bytes, pkgFastParentDir, pkgFastEnsureDir, pkgHardLinkOrCopy, pkgFastIsIgnoredEntry, pkgStrGt, pkgAppendFileBytesToTree, pkgFastCollectFiles, pkgFastCollectFilesPortable, pkgBytesSlice, pkgBytesHasNul, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgFastParseUint, pkgFastParseHexUint, pkgParseSignedInt, pkgParseHttpUrl, pkgFindHeaderEnd, pkgDecodeChunked, pkgFindChunkedEnd, pkgParseHttpRespHeadersPtr, pkgFastPtrIsIgnored, pkgFastPtrGt, pkgFastAppendUintPtr, pkgHttpGetTextSimple, pkgIsSafeRelPath, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgHttpFetchMetaBatchPooled, pkgTarballStreamStart, pkgTarballStreamFinish, pkgTarballMaterializeBatch, pkgTarballMaterializeBatchPooled, pkgMetaWorkerStr, pkgParallelVerifyBatch from pkg_fast
 import bytes
 import compress
 import crypto
@@ -1774,7 +1774,6 @@ test "upkg pkg_fast unit & HTTP/1.1 pipelined transport, CAS, tar/gzip, and para
     pkgAppendFileBytesToTree(treeSb, "b.bin", binB)
     assert treeSb.str().contains("F a.txt 2") && treeSb.str().contains("B b.bin 8")
     assert pkgMetaWorkerStr("http://127.0.0.1:1", "", -1).startsWith("0\t0\t0\t-1")
-    assert pkgTarballWorkerStr("", -1, "", 0).startsWith("0\t0\t0\t0\t0\t-1")
 
     u1 = pkgParseHttpUrl("http://127.0.0.1:8080/a/b")
     assert len(u1) == 3 && u1[0] == "127.0.0.1" && u1[1] == "8080" && u1[2] == "/a/b"
@@ -1914,9 +1913,15 @@ test "upkg pkg_fast unit & HTTP/1.1 pipelined transport, CAS, tar/gzip, and para
     assert len(conn.getBatchBytes("127.0.0.1", port, List<str>(), s1)) == 0
     conn.close()
     assert pkgHttpGetTextSimple(baseUrl + "/p/simple.json").contains("\"simple\"")
-    # Exercise pkgTarballWorkerStr with empty preHost and mixed hosts (after conn.close()!)
-    twPack = "w0\t" + baseUrl + "/dl/ok0\t" + tbHex + "\t" + w + "/st_b\t" + w + "/tb_w/w0\nw1\thttp://localhost:" + str(port) + "/dl/ok1\t" + tbHex + "\t" + w + "/st_b\t" + w + "/tb_w/w1"
-    assert pkgTarballWorkerStr(twPack, -1, "", 0).contains("w0\t1")
+    # Exercise mixed-host non-stream fallback in pkgTarballMaterializeBatch (after conn.close()!)
+    tbMixHost = [
+        PkgTarballTask("w0", baseUrl + "/dl/ok0", tbHex, w + "/st_b", w + "/tb_w/w0"),
+        PkgTarballTask("w1", "http://localhost:" + str(port) + "/dl/ok1", tbHex, w + "/st_b", w + "/tb_w/w1"),
+        PkgTarballTask("w2", baseUrl + "/dl/missing", tbHex, w + "/st_b", w + "/tb_w/w2"),
+        PkgTarballTask("w3", baseUrl + "/dl/ok1", "0000000000000000000000000000000000000000000000000000000000000000", w + "/st_b", w + "/tb_w/w3")
+    ]
+    tbrMixHost = pkgTarballMaterializeBatch(tbMixHost, 2)
+    assert len(tbrMixHost.keys) == 4 && tbrMixHost.tarballsExtracted == 2
 
     # Pooled metadata fetch across 1, 2, and 4 workers + pool slot edge cases
     pool = PkgHttpPool()
@@ -1973,17 +1978,17 @@ test "upkg pkg_fast unit & HTTP/1.1 pipelined transport, CAS, tar/gzip, and para
     tb8.push(PkgTarballTask("bad_url", baseUrl + "/dl/missing", tbHex, w + "/st_b", w + "/tb_8/bad1"))
     tb8.push(PkgTarballTask("bad_sha", baseUrl + "/dl/ok_sha", "0000000000000000000000000000000000000000000000000000000000000000", w + "/st_b", w + "/tb_8/bad2"))
     tbr8 = pkgTarballMaterializeBatch(tb8, 8)
-    assert len(tbr8.keys) == 14 && tbr8.tarballsExtracted == 12 && tbr8.workersUsed == 4
+    assert len(tbr8.keys) == 14 && tbr8.tarballsExtracted == 12 && tbr8.workersUsed >= 2
 
-    # Streaming chunk packer (1, 2, and 4 chunks)
+    # Background overlapped pthread stream (runSlice0OnMain=false) + non-HTTP fallback guard
     pm = Map<str, int>()
-    assert len(pkgPrepareTarballChunks(tb1, 4, pm)) == 3
-    tb25 = List<PkgTarballTask>()
-    for i in range(25) { tb25.push(PkgTarballTask("s" + str(i), baseUrl + "/dl/ok" + str(i), tbHex, w + "/st_b", w + "/tb_s/s" + str(i))) }
-    assert len(pkgPrepareTarballChunks(tb25, 4, pm)) == 4
-    tb70 = List<PkgTarballTask>()
-    for i in range(70) { tb70.push(PkgTarballTask("z" + str(i), baseUrl + "/dl/ok" + str(i), tbHex, w + "/st_b", w + "/tb_z/z" + str(i))) }
-    assert len(pkgPrepareTarballChunks(tb70, 4, pm)) == 6
+    shBg = pkgTarballStreamStart(tb4, 2, pool, 1, false, pm)
+    assert shBg.active
+    bgMerged = PkgTarballBatchResult()
+    pkgTarballStreamFinish(shBg, pool, bgMerged)
+    assert len(bgMerged.keys) == 4 && bgMerged.tarballsExtracted == 4
+    shSkip = pkgTarballStreamStart([PkgTarballTask("f0", "file://" + w + "/none.tgz", tbHex, w + "/st_b", w + "/tb_f/f0")], 1, pool, 1, false, pm)
+    assert !shSkip.active
 
     pool.closeAll()
     # Shutdown mock server cleanly

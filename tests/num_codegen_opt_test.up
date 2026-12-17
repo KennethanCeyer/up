@@ -5,9 +5,9 @@ import file
 import os
 import process
 import math
-import compEmitIrForTargetOpt, compApplyLocalExecTls, compFallbackMemLiveIr, compBuildCached, compBuildShared, compCheckFile, compPatchTargetPlatform from compiler
-import irLoadRuntimeFor, irPruneRuntime, irBuildSplitRuntime, irLoadRuntimeRaw, irUserHasFlows, irUserIsCoreMinimal from ir_prune
-import llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr, llvmCompileIrToObj, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmSelectCpu, llvmSelectFeatures, llvmNormalizeTriple, llvmCanonicalizeDarwinTriple, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmBuildLldRspContent, llvmBuildLinuxLinkArgs, llvmBackendMode, llvmBackendSummary, llvmLibCandidatesFor, llvmLldCandidatesFor from llvm_backend
+import compEmitIrForTargetOpt, compApplyLocalExecTls, compFallbackMemLiveIr, compBuildCached, compBuildShared, compCheckFile, compPatchTargetPlatform, compPatchWinIoCalls, compPatchRegMatch64, compCompatArg, compZigTargetFlag, compLinkLibs, compSanitizeUser, compShellQuote, compIsMuslTarget from compiler
+import irLoadRuntimeFor, irPruneRuntime, irBuildSplitRuntime, irLoadRuntimeRaw, irUserHasFlows, irUserIsCoreMinimal, irResolveExePath, irExtractRefs, irFindRuntimeDir from ir_prune
+import llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr, llvmLinuxCrtIr, llvmWasmRtIr, llvmFindMacSysLib, llvmWriteLldRspFile, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmLinkObjects, llvmLinkObjectsEx, llvmCollectLibDirs, llvmCompileIrToObj, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmSelectCpu, llvmSelectFeatures, llvmNormalizeTriple, llvmCanonicalizeDarwinTriple, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmBuildLldRspContent, llvmBuildLinuxLinkArgs, llvmBackendMode, llvmBackendSummary, llvmLibCandidatesFor, llvmLldCandidatesFor from llvm_backend
 
 func approxEq(a: float, b: float, eps: float) -> bool {
     d = a - b
@@ -697,7 +697,59 @@ test "cold compile fast-path: localexec TLS, inline CRT, ir_prune, and cross-tar
     rcWa = llvmCompileIrToObj(tinyIr, tmpD + "/tiny_wasm.o", "0", "wasm32-unknown-wasi")
     assertTrue(rcWa == 0 || rcWa == -2)
 
-    # Platform IR patchers
+    # Platform IR patchers & additional cross-platform ir_prune/llvm_backend helpers
+    assertTrue(len(irResolveExePath()) >= 0)
+    assertEq(len(irExtractRefs("@u_a @up_b @other")), 2)
+    rtFullIr = irLoadRuntimeRaw(true)
+    assertTrue(len(rtFullIr) > 100)
+    assertTrue(len(compPatchTargetPlatform(rtFullIr, "x86_64-pc-windows-msvc")) > 100)
+    assertTrue(len(compPatchTargetPlatform(rtFullIr, "aarch64-apple-darwin")) > 100)
+    assertTrue(len(compPatchTargetPlatform(rtFullIr, "aarch64-linux-android")) > 100)
+    assertTrue(len(compPatchTargetPlatform(rtFullIr, "aarch64-apple-ios")) > 100)
+    assertTrue(len(compPatchTargetPlatform(rtFullIr, "x86_64-unknown-linux-musl")) > 100)
+    # Exercise irFindRuntimeDir fallback chain safely by temporarily clearing UP_RUNTIME_DIR
+    savedRtDir = os.env("UP_RUNTIME_DIR")
+    os.setEnv("UP_RUNTIME_DIR", "")
+    _ = irFindRuntimeDir()
+    os.setEnv("UP_RUNTIME_DIR", savedRtDir)
+    # Exercise cross-platform compiler IR patchers & target helpers (Windows/macOS/Linux)
+    winIoSample = "define void @f() {\n  %a = call i64 @recv(i32 0, ptr null, i64 1, i32 0)\n  %b = call i64 @send(i32 0, ptr null, i64 1, i32 0)\n  %c = call i64 @recvfrom(i32 0, ptr null, i64 1, i32 0, ptr null, ptr null)\n  %d = call i64 @sendto(i32 0, ptr null, i64 1, i32 0, ptr null, i32 0)\n  %e = call i64 @read(i32 0, ptr null, i64 1)\n  %g = call i64 @write(i32 0, ptr null, i64 1)\n  ret void\n}\n"
+    winPatched = compPatchWinIoCalls(winIoSample)
+    assertTrue(winPatched.contains("@up_win_recv") && winPatched.contains("@up_win_write"))
+    assertTrue(compPatchRegMatch64("  %r = call i32 @regexec(ptr %p, ptr %s, i64 1, ptr %m, i32 0)\n").contains("regexec"))
+    assertTrue(len(compCompatArg("windows-x64")) >= 0 && len(compCompatArg("macos-arm64")) >= 0 && len(compCompatArg("linux-x64")) >= 0)
+    assertTrue(len(compZigTargetFlag("zig cc", "linux-x64")) > 0 && len(compZigTargetFlag("zig cc", "windows-x64")) > 0 && len(compZigTargetFlag("zig cc", "macos-arm64")) > 0)
+    assertTrue(len(compLinkLibs("windows-x64", false)) > 0 && len(compLinkLibs("macos-arm64", true)) > 0 && len(compLinkLibs("linux-x64", true)) > 0)
+    assertTrue(len(compSanitizeUser("a b/c")) > 0 && len(compShellQuote("a'b")) > 0 && compIsMuslTarget("linux-x64-musl"))
+    # Exercise llvm_backend cross-platform helpers (rsp file, cached obj, link dispatch guards)
+    assertTrue(len(llvmCollectLibDirs()) >= 0)
+    rspPath = llvmWriteLldRspFile(["-o", tmpD + "/out", "a.o"])
+    assertTrue(rspPath != "" && file.exists(rspPath))
+    file.remove(rspPath)
+    _ = llvmEnsureCachedObj(tmpD, "crt_test", "define i32 @f() { ret i32 0 }\n", "wasm32")
+    _ = llvmEnsureCompatObj(tmpD, tmpD + "/missing_compat.ll", "wasm32")
+    assertEq(llvmLinkObjects(tmpD, ["a.o"], tmpD + "/o", "android-arm64", false, false, "1048576"), -2)
+    assertEq(llvmLinkObjectsEx(tmpD, ["a.o"], tmpD + "/o", "wasm32-wasi", false, false, "1048576", false), -2)
+    savedExtra = os.env("UP_EXTRA_OBJS")
+    os.setEnv("UP_EXTRA_OBJS", "foo.o")
+    assertEq(llvmLinkObjects(tmpD, ["a.o"], tmpD + "/o", "", false, false, "1048576"), -2)
+    os.setEnv("UP_EXTRA_OBJS", savedExtra)
+    assertTrue(len(llvmLinuxCrtIr("x86_64")) > 50)
+    assertTrue(len(llvmLinuxCrtIr("aarch64")) > 50)
+    assertTrue(len(llvmWasmRtIr()) > 50)
+    assertTrue(len(llvmFindMacSysLib()) >= 0)
+    assertTrue(len(llvmBuildLinuxLinkArgs("crt.o", ["a.o"], "out", true, false, "/lib64/ld.so", ["-lc"])) > 0)
+    assertTrue(len(llvmLinuxDynLinker("aarch64", false)) >= 0)
+    assertTrue(len(llvmLinuxDynLinker("x86_64", true)) > 0)
+    assertTrue(len(llvmLinuxRuntimeLibs("x86_64", true)) >= 0)
+    assertTrue(len(llvmSelectCpu("aarch64-apple-darwin", "2")) > 0)
+    assertTrue(len(llvmSelectFeatures("aarch64-apple-darwin", "3")) >= 0)
+    assertTrue(len(llvmNormalizeTriple("linux-arm64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("macos-x64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("windows-arm64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("android-arm64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("ios-arm64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("wasm32-freestanding")) > 0)
     assertTrue(len(compPatchTargetPlatform("define i32 @main() { ret i32 0 }\n", "x86_64-pc-windows-msvc")) > 0)
     assertTrue(len(compPatchTargetPlatform("define i32 @main() { ret i32 0 }\n", "aarch64-apple-darwin")) > 0)
 }

@@ -15,7 +15,7 @@ import time
 import compress
 import bytes
 import c
-import PkgHttpPool, PkgHttpConn, PkgMetaBatchResult, PkgTarballTask, PkgTarballBatchResult, PkgExtractRes, pkgSha256Bytes, pkgHardLinkOrCopy, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgHttpGetTextSimple, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgHttpFetchMetaBatchPooled, pkgTarballMaterializeBatch, pkgTarballMaterializeBatchPooled, pkgFastParseUint, pkgParallelVerifyBatch from pkg_fast
+import PkgHttpPool, PkgHttpConn, PkgMetaBatchResult, PkgTarballTask, PkgTarballBatchResult, PkgTarballStreamHandle, PkgExtractRes, pkgSha256Bytes, pkgHardLinkOrCopy, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgHttpGetTextSimple, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgHttpFetchMetaBatchPooled, pkgTarballStreamStart, pkgTarballStreamFinish, pkgTarballMaterializeBatch, pkgTarballMaterializeBatchPooled, pkgFastParseUint, pkgParallelVerifyBatch from pkg_fast
 
 func pkgShellQuote(s: str) -> str {
     if os.platform() == "windows" {
@@ -1693,16 +1693,6 @@ func pkgReadLockfileOpts(lockPath: str, buildPathIndex: bool) -> PkgLockData {
             }
             t = p.offset(lineStart).readStrN(sLen)
             if t.contains("#") && !t.endsWith("]") { t = pkgStripTomlComment(t).trim() }
-            if t == "[root]" {
-                sec = "root"
-                curIdx = -1
-                continue
-            }
-            if t == "[overrides]" {
-                sec = "overrides"
-                curIdx = -1
-                continue
-            }
             if t == "[[package]]" {
                 sec = "package"
                 curIdx = len(ld.nodes)
@@ -3470,6 +3460,12 @@ func pkgBuildEdgeV3(
     return out
 }
 
+func pkgDrainTarballStreams(streams: List<PkgTarballStreamHandle>, httpPool: PkgHttpPool, merged: PkgTarballBatchResult) -> nil {
+    for si in range(len(streams)) {
+        pkgTarballStreamFinish(streams[si], httpPool, merged)
+    }
+}
+
 func pkgResolvePassV3(
     rootDir: str,
     rootMan: PkgManifest,
@@ -3637,9 +3633,13 @@ func pkgResolvePassV3(
     }
 
     pendingTarballs = List<PkgTarballTask>()
+    activeStreams = List<PkgTarballStreamHandle>()
+    madeTarballParents = Map<str, int>()
+    nextStreamSlot = 1
     cacheRootExists = file.exists(pkgCacheRoot())
 
     while len(frontier) > 0 {
+        tierTarballs = List<PkgTarballTask>()
         repoOrder = List<str>()
         repoEdges = Map<str, List<int>>()
         for ei in range(len(frontier)) {
@@ -3902,6 +3902,7 @@ func pkgResolvePassV3(
                     }
                     outErr.push("ECONFLICT")
                     outErr.push("no version tag of " + edge.gitBase + " satisfies SemVer constraint '" + edge.constraint + "'")
+                    pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult())
                     return false
                 }
                 cl = PkgCluster(cRepo, edge.gitBase, edge.kind, "", true)
@@ -3974,6 +3975,7 @@ func pkgResolvePassV3(
                                 }
                                 outErr.push("EFETCH")
                                 outErr.push("offline mode enabled, package tarball not in cache: " + effSpec)
+                                pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult())
                                 return false
                             }
                         }
@@ -3994,6 +3996,7 @@ func pkgResolvePassV3(
                             }
                             outErr.push("EFETCH")
                             outErr.push("failed to fetch remote dependency '" + effSpec + "'")
+                            pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult())
                             return false
                         }
                         commitSha = pkgGitHeadCommit(destDir)
@@ -4018,6 +4021,7 @@ func pkgResolvePassV3(
                         }
                         outErr.push("ENOTFOUND")
                         outErr.push("local dependency path not found for '" + firstEdge.alias + "' -> " + destDir)
+                        pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult())
                         return false
                     }
                     commitSha = "local"
@@ -4099,7 +4103,7 @@ func pkgResolvePassV3(
                         pendingTbSeen[pkgId] = 1
                         tbTask = PkgTarballTask(pkgId, sparseRel.tarball, sparseRel.sha256, pkgStoreRoot(), node.path)
                         if !opts.dryRun {
-                            pendingTarballs.push(tbTask)
+                            tierTarballs.push(tbTask)
                         }
                     }
                 }
@@ -4125,7 +4129,9 @@ func pkgResolvePassV3(
         }
 
         # Step D: Build next BFS frontier from newly materialized packages ([dependencies] + [optional], NO transitive [dev]!)
-        # Parallel prefetch all uncached registry names in this tier BEFORE expanding edges
+        # Parallel prefetch all uncached registry names in this tier BEFORE expanding edges,
+        # while overlapping current-tier tarball download+extraction on lightweight background pthread(s).
+        launchedTierStream = false
         if (!opts.offline || pkgRegistryUrl().startsWith("file://")) && len(nextExpandIds) > 0 {
             tierPrefetch = List<str>()
             tierPfSeen = Map<str, int>()
@@ -4148,8 +4154,23 @@ func pkgResolvePassV3(
                     }
                 }
             }
+            if len(tierTarballs) > 0 && len(tierPrefetch) > 0 {
+                tw = 1
+                if len(tierTarballs) >= 24 { tw = 2 }
+                sh = pkgTarballStreamStart(tierTarballs, tw, httpPool, nextStreamSlot, false, madeTarballParents)
+                if sh.active {
+                    activeStreams.push(sh)
+                    nextStreamSlot = 1 + ((nextStreamSlot + tw - 1) % 7)
+                    launchedTierStream = true
+                }
+            }
             if len(tierPrefetch) > 0 {
                 pkgPrefetchRegistryNames(tierPrefetch, regMetaCache, regCache, regVersions, prof, httpPool)
+            }
+        }
+        if !launchedTierStream {
+            for ti in range(len(tierTarballs)) {
+                pendingTarballs.push(tierTarballs[ti])
             }
         }
 
@@ -4166,12 +4187,12 @@ func pkgResolvePassV3(
                 relD = nodeRelMap[pid]
                 for si in range(len(relD.deps)) {
                     built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, relD.deps[si][0], relD.deps[si][1], "prod", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    if len(outErr) > 0 { pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult()); return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(relD.optDeps)) {
                     built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, relD.optDeps[si][0], relD.optDeps[si][1], "optional", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    if len(outErr) > 0 { pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult()); return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(relD.peerDeps)) {
@@ -4183,12 +4204,12 @@ func pkgResolvePassV3(
                 subMan = pkgParseManifestCached(subMp, manifestCache)
                 for si in range(len(subMan.deps)) {
                     built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, subMan.deps[si][0], subMan.deps[si][1], "prod", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    if len(outErr) > 0 { pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult()); return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(subMan.optDeps)) {
                     built = pkgBuildEdgeV3(pid, nd.path, canonRootDir, subMan.optDeps[si][0], subMan.optDeps[si][1], "optional", pAnc, rootMan, wsByName, oldLock, opts.offline, allowPre, regCache, regVersions, regMetaCache, prof, httpPool, outLock, outWarnings, outErr)
-                    if len(outErr) > 0 { return false }
+                    if len(outErr) > 0 { pkgDrainTarballStreams(activeStreams, httpPool, PkgTarballBatchResult()); return false }
                     for bi in range(len(built)) { nextFrontier.push(built[bi]) }
                 }
                 for si in range(len(subMan.peerDeps)) {
@@ -4199,13 +4220,19 @@ func pkgResolvePassV3(
         frontier = nextFrontier
     }
 
-    # Download all pending tarballs over the persistent HTTP/1.1 keep-alive socket and extract/CAS/hardlink in parallel
-    if len(pendingTarballs) > 0 {
+    # Finalize final-tier tarballs (main thread + lightweight pthreads) and join overlapped per-tier streams
+    if len(pendingTarballs) > 0 || len(activeStreams) > 0 {
         if opts.showProgress {
             print("[upkg] fetching & extracting " + str(len(pendingTarballs)) + " tarball(s)...")
         }
         tFetch0 = time.nowNs()
-        tbRes = pkgTarballMaterializeBatchPooled(pendingTarballs, 6, httpPool)
+        tbRes = PkgTarballBatchResult()
+        if len(pendingTarballs) > 0 {
+            tbRes = pkgTarballMaterializeBatchPooled(pendingTarballs, 4, httpPool)
+        }
+        if len(activeStreams) > 0 {
+            pkgDrainTarballStreams(activeStreams, httpPool, tbRes)
+        }
         prof.fetchNs += time.nowNs() - tFetch0
         prof.httpRequests += tbRes.requests
         prof.httpKeepAliveReuses += tbRes.keepAliveReuses
