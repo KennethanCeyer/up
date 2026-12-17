@@ -324,99 +324,7 @@ func pkgStrGt(a: str, b: str) -> bool {
     return na > nb
 }
 
-func pkgDispatchDirentLinux(rootDir: str, relPrefix: str, nm: str, dt: int, dirBuf: Bytes, out: List<str>) -> nil {
-    rel = nm
-    if relPrefix != "" { rel = relPrefix + "/" + nm }
-    if dt == 8 { out.push(rel) }
-    else if dt == 4 { pkgFastCollectFilesLinuxWithBuf(rootDir, rel, dirBuf, out) }
-    else {
-        if file.isDir(rootDir + "/" + rel) { pkgFastCollectFilesLinuxWithBuf(rootDir, rel, dirBuf, out) }
-        else { out.push(rel) }
-    }
-}
-
-func pkgFastCollectFilesLinuxWithBuf(rootDir: str, relPrefix: str, dirBuf: Bytes, out: List<str>) -> bool {
-    dirPath = rootDir
-    if relPrefix != "" { dirPath = rootDir + "/" + relPrefix }
-    fd = pkgFastCOpenUnix(dirPath, 0)
-    if fd < 0 { return false }
-
-    # Raw Linux getdents64 into reusable buffer (zero fstat, zero 32KB opendir malloc)
-    names = List<str>()
-    dTypes = List<int>()
-    dp = dirBuf.cPtr()
-    cap = dirBuf.len()
-    while true {
-        nread = pkgFastCGetdents64(fd, dp, cap)
-        if nread < 0 {
-            pkgFastCCloseUnix(fd)
-            return false
-        }
-        if nread == 0 { break }
-        off = 0
-        while off < nread {
-            ent = dp.offset(off)
-            reclen = ent.readU8(16) + (ent.readU8(17) << 8)
-            if reclen <= 0 { break }
-            c0 = ent.readU8(19)
-            skipDot = false
-            if c0 == 46 {
-                c1 = ent.readU8(20)
-                if c1 == 0 { skipDot = true }
-                else if c1 == 46 && ent.readU8(21) == 0 { skipDot = true }
-            }
-            if !skipDot {
-                dType = ent.readU8(18)
-                np = ent.offset(19)
-                nLen = 0
-                while np.readU8(nLen) != 0 { nLen += 1 }
-                nm = np.readStrN(nLen)
-                if !pkgFastIsIgnoredEntry(nm) {
-                    names.push(nm)
-                    dTypes.push(dType)
-                }
-            }
-            off += reclen
-        }
-    }
-    pkgFastCCloseUnix(fd)
-
-    cnt = len(names)
-    if cnt == 0 { return true }
-    if cnt == 1 {
-        pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], dirBuf, out)
-        return true
-    }
-    if cnt == 2 {
-        if pkgStrGt(names[0], names[1]) {
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], dirBuf, out)
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], dirBuf, out)
-        } else {
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[0], dTypes[0], dirBuf, out)
-            pkgDispatchDirentLinux(rootDir, relPrefix, names[1], dTypes[1], dirBuf, out)
-        }
-        return true
-    }
-
-    types = Map<str, int>()
-    for i in range(cnt) { types[names[i]] = dTypes[i] }
-    names.sort()
-    for i in range(cnt) {
-        nm = names[i]
-        pkgDispatchDirentLinux(rootDir, relPrefix, nm, types[nm], dirBuf, out)
-    }
-    return true
-}
-
-func pkgFastCollectFilesLinux(rootDir: str, relPrefix: str, out: List<str>) -> bool {
-    return pkgFastCollectFilesLinuxWithBuf(rootDir, relPrefix, bytes.alloc(4096), out)
-}
-
 func pkgFastCollectFiles(rootDir: str, relPrefix: str, out: List<str>) -> nil {
-    if os.platform() == "linux" {
-        pkgFastCollectFilesLinux(rootDir, relPrefix, out)
-        return
-    }
     pkgFastCollectFilesPortable(rootDir, relPrefix, out)
 }
 
@@ -688,15 +596,10 @@ func pkgFastVerifyThreadCb(arg: Ptr) -> Ptr {
 
 func pkgFastHashDirectoryWithBufs(dirPath: str, readBuf: Bytes, dirBuf: Bytes) -> str {
     if dirPath == "" { return "" }
+    _ = dirBuf
     files = List<str>()
-    okDir = false
     plat = os.platform()
-    if plat == "linux" {
-        okDir = pkgFastCollectFilesLinuxWithBuf(dirPath, "", dirBuf, files)
-    } else {
-        okDir = pkgFastCollectFilesPortable(dirPath, "", files)
-    }
-    if !okDir { return "" }
+    if !pkgFastCollectFilesPortable(dirPath, "", files) { return "" }
 
     sb = StrBuf()
     sb.append("upkg-tree-v1\n")
@@ -756,13 +659,7 @@ func pkgFastHashDirectory(dirPath: str) -> str {
 
 func pkgMaterializeFromStoreDir(storeDir: str, destDir: str) -> int {
     files = List<str>()
-    okDir = false
-    if os.platform() == "linux" {
-        okDir = pkgFastCollectFilesLinux(storeDir, "", files)
-    } else {
-        okDir = pkgFastCollectFilesPortable(storeDir, "", files)
-    }
-    if !okDir { return -1 }
+    if !pkgFastCollectFilesPortable(storeDir, "", files) { return -1 }
     pkgFastEnsureDir(destDir)
     madeDirs = Map<str, int>()
     madeDirs[destDir] = 1
@@ -917,6 +814,109 @@ func pkgFindChunkedEnd(raw: Bytes, startOff: int, totalLen: int) -> int {
         pos = nxt
     }
     return -1
+}
+
+# Zero-allocation Ptr scanner for HTTP/1.1 response status + Content-Length / Transfer-Encoding / Connection.
+# Writes [statusCode, contentLen, flags] (bit0=chunked, bit1=close) into 24-byte outVals Ptr.
+func pkgAsciiLower(b: int) -> int {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+func pkgPtrEqCi(p: Ptr, off: int, n: int, lit: str) -> bool {
+    if n != len(lit) { return false }
+    lp = c.cstr(lit)
+    for i in range(n) {
+        if pkgAsciiLower(p.readU8(off + i)) != lp.readU8(i) { return false }
+    }
+    return true
+}
+
+func pkgPtrContainsCi(p: Ptr, off: int, endOff: int, needle: str) -> bool {
+    nl = len(needle)
+    if nl == 0 || endOff - off < nl { return false }
+    np = c.cstr(needle)
+    lim = endOff - nl + 1
+    i = off
+    while i < lim {
+        if pkgAsciiLower(p.readU8(i)) == np.readU8(0) {
+            ok = true
+            for j in range(1, nl) {
+                if pkgAsciiLower(p.readU8(i + j)) != np.readU8(j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+func pkgParseHttpRespHeadersPtr(p: Ptr, startOff: int, hdrEnd: int, outVals: Ptr) -> nil {
+    statusCode = 0
+    contentLen = -1
+    flags = 0
+
+    lineEnd = startOff
+    while lineEnd + 1 < hdrEnd {
+        if p.readU8(lineEnd) == 13 && p.readU8(lineEnd + 1) == 10 { break }
+        lineEnd += 1
+    }
+    if lineEnd + 1 >= hdrEnd { lineEnd = hdrEnd }
+
+    # Parse status code after first space on status line
+    sp = startOff
+    while sp < lineEnd && p.readU8(sp) != 32 { sp += 1 }
+    while sp < lineEnd && p.readU8(sp) == 32 { sp += 1 }
+    while sp < lineEnd {
+        d = p.readU8(sp)
+        if d < 48 || d > 57 { break }
+        statusCode = statusCode * 10 + (d - 48)
+        sp += 1
+    }
+
+    pos = lineEnd + 2
+    while pos < hdrEnd {
+        le = pos
+        while le + 1 < hdrEnd {
+            if p.readU8(le) == 13 && p.readU8(le + 1) == 10 { break }
+            le += 1
+        }
+        if le + 1 >= hdrEnd { le = hdrEnd }
+
+        col = pos
+        while col < le && p.readU8(col) != 58 { col += 1 }
+        if col > pos && col < le {
+            kLen = col - pos
+            vStart = col + 1
+            while vStart < le && (p.readU8(vStart) == 32 || p.readU8(vStart) == 9) { vStart += 1 }
+            vEnd = le
+            while vEnd > vStart && (p.readU8(vEnd - 1) == 32 || p.readU8(vEnd - 1) == 9) { vEnd -= 1 }
+            if kLen == 14 && pkgPtrEqCi(p, pos, 14, "content-length") {
+                val = 0
+                valid = (vEnd > vStart)
+                vi = vStart
+                while vi < vEnd {
+                    db = p.readU8(vi)
+                    if db < 48 || db > 57 { valid = false; break }
+                    val = val * 10 + (db - 48)
+                    vi += 1
+                }
+                if valid { contentLen = val }
+            } else if kLen == 17 && pkgPtrEqCi(p, pos, 17, "transfer-encoding") {
+                if pkgPtrContainsCi(p, vStart, vEnd, "chunked") { flags = flags | 1 }
+            } else if kLen == 10 && pkgPtrEqCi(p, pos, 10, "connection") {
+                if pkgPtrContainsCi(p, vStart, vEnd, "close") { flags = flags | 2 }
+            }
+        }
+        pos = le + 2
+    }
+
+    outVals.writeI64(0, statusCode)
+    outVals.writeI64(8, contentLen)
+    outVals.writeI64(16, flags)
 }
 
 class PkgHttpPool {
@@ -1197,7 +1197,9 @@ class PkgHttpConn {
         }
 
         hostHdr = host + ":" + str(port)
-        winSize = 48
+        winSize = 64
+        hdrScratch = bytes.alloc(24)
+        hdrOut = hdrScratch.cPtr()
         idx = 0
         while idx < total {
             endIdx = idx + winSize
@@ -1279,41 +1281,13 @@ class PkgHttpConn {
                 }
                 if pipeFailed { break }
 
-                hdrStr = buf.cPtr().offset(rxStart).readStrN(hdrEnd - rxStart)
                 bodyStart = hdrEnd + 4
-
-                statusCode = 0
-                firstNl = hdrStr.indexOf("\r\n")
-                statusLine = hdrStr
-                if firstNl >= 0 { statusLine = hdrStr.readN(0, firstNl).toStr() }
-                sp1 = statusLine.indexOf(" ")
-                if sp1 > 0 {
-                    remS = statusLine.readN(sp1 + 1, len(statusLine) - sp1 - 1).toStr().trim()
-                    sp2 = remS.indexOf(" ")
-                    codeStr = remS
-                    if sp2 > 0 { codeStr = remS.readN(0, sp2).toStr() }
-                    statusCode = pkgFastParseUint(codeStr)
-                    if statusCode < 0 { statusCode = 0 }
-                }
-
-                contentLen = -1
-                isChunked = false
-                connClose = false
-                hLines = hdrStr.split("\r\n")
-                for hi in range(1, len(hLines)) {
-                    hl = hLines[hi]
-                    ci = hl.indexOf(":")
-                    if ci <= 0 { continue }
-                    hk = hl.readN(0, ci).toStr().trim().toLower()
-                    hv = hl.readN(ci + 1, len(hl) - ci - 1).toStr().trim().toLower()
-                    if hk == "content-length" {
-                        contentLen = pkgFastParseUint(hv)
-                    } else if hk == "transfer-encoding" && hv.contains("chunked") {
-                        isChunked = true
-                    } else if hk == "connection" && hv.contains("close") {
-                        connClose = true
-                    }
-                }
+                pkgParseHttpRespHeadersPtr(buf.cPtr(), rxStart, hdrEnd, hdrOut)
+                statusCode = hdrOut.readI64(0)
+                contentLen = hdrOut.readI64(8)
+                hFlags = hdrOut.readI64(16)
+                isChunked = ((hFlags & 1) != 0)
+                connClose = ((hFlags & 2) != 0)
 
                 if contentLen >= 0 {
                     needEnd = bodyStart + contentLen
@@ -1433,7 +1407,11 @@ class PkgHttpConn {
             # Transparent sequential fallback for any remaining items if server closed mid-pipeline
             if pipeFailed && completed < chunkN {
                 for fi in range(idx + completed, endIdx) {
+                    wasOpenFb = (this.fd >= 0 && this.host == host && this.port == port)
                     b = this.getBytesOnce(host, port, reqPaths[fi])
+                    if this.lastStatus == -1 && wasOpenFb {
+                        b = this.getBytesOnce(host, port, reqPaths[fi])
+                    }
                     outStatuses.push(this.lastStatus)
                     results.push(b)
                 }
@@ -1953,6 +1931,43 @@ func pkgHttpFetchMetaBatchPooled(baseUrl: str, names: List<str>, maxWorkers: int
         else if wCount > 4 { wCount = 4 }
     }
 
+    if wCount <= 1 && isHttp && host != "" {
+        basePath = ""
+        parts0 = pkgParseHttpUrl(baseUrl + "/")
+        if len(parts0) == 3 {
+            basePath = parts0[2]
+            if basePath.endsWith("/") { basePath = basePath.readN(0, len(basePath) - 1).toStr() }
+        }
+        conn0 = PkgHttpConn()
+        inFd0 = pool.takeFd(0, host, port)
+        if inFd0 >= 0 { conn0.adoptFd(host, port, inFd0) }
+        reqNames = List<str>()
+        reqPaths = List<str>()
+        for i in range(n) {
+            nm = names[i]
+            if nm == "" { continue }
+            reqNames.push(nm)
+            reqPaths.push(basePath + "/p/" + nm + ".json")
+        }
+        statuses = List<int>()
+        resBytes = conn0.getBatchBytes(host, port, reqPaths, statuses)
+        for i in range(len(reqNames)) {
+            raw = ""
+            if i < len(resBytes) && i < len(statuses) && statuses[i] >= 200 && statuses[i] < 300 {
+                raw = resBytes[i].toStr()
+            }
+            merged.names.push(reqNames[i])
+            merged.bodies.push(raw)
+        }
+        merged.requests += conn0.requests
+        merged.keepAliveReuses += conn0.keepAliveReuses
+        merged.bytesDownloaded += conn0.bytesDownloaded
+        outFd0 = conn0.detachFd()
+        if outFd0 >= 0 { pool.putFd(0, host, port, outFd0) }
+        merged.workersUsed = 1
+        return merged
+    }
+
     if wCount <= 1 || !isHttp {
         sAll = StrBuf()
         for i in range(n) {
@@ -2206,6 +2221,89 @@ func pkgMergeTarballWorkerOut(raw: str, merged: PkgTarballBatchResult) -> int {
     return outFd
 }
 
+func pkgWriteStrToCbuf(dst: Ptr, s: str, maxLen: int) -> nil {
+    n = len(s)
+    if n >= maxLen { n = maxLen - 1 }
+    sp = c.cstr(s)
+    for i in range(n) {
+        dst.writeU8(i, sp.readU8(i))
+    }
+    dst.writeU8(n, 0)
+}
+
+func pkgCopyPtrToBytes(dst: Bytes, src: Ptr, n: int) -> nil {
+    dp = dst.cPtr()
+    i = 0
+    while i + 8 <= n {
+        dp.writeI64(i, src.readI64(i))
+        i += 8
+    }
+    while i < n {
+        dp.writeU8(i, src.readU8(i))
+        i += 1
+    }
+}
+
+# Worker slice for lightweight POSIX pthread tarball extraction+CAS+hardlink.
+# Reads exclusively from contiguous outer C buffers (allGzPtr + metaPtr) so zero Up heap pointers cross threads.
+func pkgTarballExtractSlice(arg: Ptr) -> nil {
+    inTbl = arg.readPtr(0)
+    outTbl = arg.readPtr(8)
+    treeBuf = arg.readPtr(16)
+    errBuf = arg.readPtr(24)
+    allGzPtr = arg.readPtr(32)
+    metaPtr = arg.readPtr(40)
+    startIdx = arg.readI64(48)
+    endIdx = arg.readI64(56)
+    pidSeed = arg.readI64(64)
+
+    shaScratch = pkgNewSha256Scratch()
+    pidPrefix = str(pidSeed) + "-"
+    for i in range(startIdx, endIdx) {
+        inRow = inTbl.offset(i * 64)
+        outRow = outTbl.offset(i * 16)
+        gzOff = inRow.readI64(0)
+        gzLen = inRow.readI64(8)
+        shaOff = inRow.readI64(16)
+        shaLen = inRow.readI64(24)
+        storeOff = inRow.readI64(32)
+        storeLen = inRow.readI64(40)
+        destOff = inRow.readI64(48)
+        destLen = inRow.readI64(56)
+        httpSt = outRow.readI64(8)
+        if gzLen <= 0 {
+            outRow.writeI64(0, 0)
+            outRow.writeI64(8, 0)
+            pkgWriteStrToCbuf(errBuf.offset(i * 256), "EFETCH\tfailed to download tarball (HTTP " + str(httpSt) + ")", 256)
+            continue
+        }
+        expSha = ""
+        if shaLen > 0 { expSha = metaPtr.offset(shaOff).readStrN(shaLen) }
+        storeRoot = ""
+        if storeLen > 0 { storeRoot = metaPtr.offset(storeOff).readStrN(storeLen) }
+        destDir = ""
+        if destLen > 0 { destDir = metaPtr.offset(destOff).readStrN(destLen) }
+        gzBuf = bytes.alloc(gzLen)
+        pkgCopyPtrToBytes(gzBuf, allGzPtr.offset(gzOff), gzLen)
+        ex = pkgExtractTarGzToCasWithScratch(gzBuf, expSha, storeRoot, destDir, shaScratch, true, pidPrefix + str(i))
+        if ex.ok {
+            outRow.writeI64(0, 1)
+            outRow.writeI64(8, ex.hardlinkCount)
+            pkgWriteStrToCbuf(treeBuf.offset(i * 80), ex.treeIntegrity, 80)
+        } else {
+            outRow.writeI64(0, 0)
+            outRow.writeI64(8, 0)
+            pkgWriteStrToCbuf(errBuf.offset(i * 256), ex.errCode + "\t" + ex.errMsg, 256)
+        }
+    }
+}
+
+@c.callback
+func pkgTarballExtractThreadCb(arg: Ptr) -> Ptr {
+    pkgTarballExtractSlice(arg)
+    return c.null()
+}
+
 func pkgTarballMaterializeBatchPooled(tasks: List<PkgTarballTask>, maxWorkers: int, pool: PkgHttpPool) -> PkgTarballBatchResult {
     merged = PkgTarballBatchResult()
     n = len(tasks)
@@ -2213,135 +2311,222 @@ func pkgTarballMaterializeBatchPooled(tasks: List<PkgTarballTask>, maxWorkers: i
 
     # Pre-create storeRoot and parent packages directories once (eliminates N * mkdirAll syscalls)
     madeParents = Map<str, int>()
+    host = ""
+    port = 0
+    allSameHttp = true
+    tPaths = List<str>()
     for i in range(n) {
-        sr = tasks[i].storeRoot
-        if sr != "" && !madeParents.has(sr) {
-            pkgFastEnsureDir(sr)
-            madeParents[sr] = 1
+        t = tasks[i]
+        if t.storeRoot != "" && !madeParents.has(t.storeRoot) {
+            pkgFastEnsureDir(t.storeRoot)
+            madeParents[t.storeRoot] = 1
         }
-        dd = tasks[i].destDir
-        if dd != "" {
-            pd = pkgFastParentDir(dd)
+        if t.destDir != "" {
+            pd = pkgFastParentDir(t.destDir)
             if pd != "" && pd != "." && !madeParents.has(pd) {
                 pkgFastEnsureDir(pd)
                 madeParents[pd] = 1
             }
         }
-    }
-
-    host = ""
-    port = 0
-    if tasks[0].url.startsWith("http://") {
-        hp = pkgParseHttpUrl(tasks[0].url)
-        if len(hp) == 3 {
-            host = hp[0]
-            port = pkgFastParseUint(hp[1])
-            if port <= 0 { port = 80 }
+        if allSameHttp {
+            if t.url.startsWith("http://") {
+                hp = pkgParseHttpUrl(t.url)
+                if len(hp) == 3 {
+                    hh = hp[0]
+                    pp = pkgFastParseUint(hp[1])
+                    if pp <= 0 { pp = 80 }
+                    if host == "" {
+                        host = hh
+                        port = pp
+                    } else if host != hh || port != pp {
+                        allSameHttp = false
+                    }
+                    tPaths.push(hp[2])
+                } else {
+                    allSameHttp = false
+                }
+            } else {
+                allSameHttp = false
+            }
         }
     }
 
-    wCount = maxWorkers
-    if wCount < 1 { wCount = 1 }
-    if wCount > 8 { wCount = 8 }
-    if wCount > n { wCount = n }
-
-    if wCount <= 1 {
+    if !allSameHttp || host == "" || port <= 0 {
         sAll = StrBuf()
         for i in range(n) {
             t = tasks[i]
             if i > 0 { sAll.append("\n") }
             sAll.append(t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir)
         }
-        inFd0 = -1
-        if host != "" { inFd0 = pool.takeFd(0, host, port) }
-        outFd0 = pkgMergeTarballWorkerOut(pkgTarballWorkerStr(sAll.str(), inFd0, host, port), merged)
-        if host != "" && outFd0 >= 0 { pool.putFd(0, host, port, outFd0) }
+        outFdFallback = pkgMergeTarballWorkerOut(pkgTarballWorkerStr(sAll.str(), -1, "", 0), merged)
+        if outFdFallback >= 0 { net.closeFd(outFdFallback) }
         merged.workersUsed = 1
         return merged
     }
 
-    if wCount <= 4 {
-        b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
+    # 1. Pipeline all tarball downloads over the already-open persistent keep-alive socket (0 extra TCP connects)
+    conn = PkgHttpConn()
+    inFd = pool.takeFd(0, host, port)
+    if inFd >= 0 { conn.adoptFd(host, port, inFd) }
+    statuses = List<int>()
+    rawBatch = conn.getBatchBytes(host, port, tPaths, statuses)
+    merged.requests += conn.requests
+    merged.keepAliveReuses += conn.keepAliveReuses
+    merged.bytesDownloaded += conn.bytesDownloaded
+    outFd = conn.detachFd()
+    if outFd >= 0 { pool.putFd(0, host, port, outFd) }
+
+    # 2. Choose exact lightweight pthread count (zero 7-thread UpFlow pool or atexit teardown)
+    wCount = 1
+    if n > 96 { wCount = 6 }
+    else if n > 12 { wCount = 4 }
+    else if n > 4 { wCount = 2 }
+    if maxWorkers < wCount { wCount = maxWorkers }
+    if wCount < 1 { wCount = 1 }
+    if wCount > n { wCount = n }
+    merged.workersUsed = wCount
+
+    pidSeed = os.pid() * 1000000 + (time.nowNs() & 524287)
+    if wCount <= 1 {
+        shaScratch = pkgNewSha256Scratch()
+        pidPrefix = str(pidSeed) + "-"
         for i in range(n) {
             t = tasks[i]
-            row = t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir
-            w = i % wCount
-            if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
-            else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
-            else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
-            else { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
-        }
-        fd0 = -1; fd1 = -1; fd2 = -1; fd3 = -1
-        if host != "" {
-            fd0 = pool.takeFd(0, host, port)
-            fd1 = pool.takeFd(1, host, port)
-            fd2 = pool.takeFd(2, host, port)
-            fd3 = pool.takeFd(3, host, port)
-        }
-        f0 = up pkgTarballWorkerStr(b0.str(), fd0, host, port)
-        f1 = up pkgTarballWorkerStr(b1.str(), fd1, host, port)
-        f2 = up pkgTarballWorkerStr(b2.str(), fd2, host, port)
-        f3 = up pkgTarballWorkerStr(b3.str(), fd3, host, port)
-        r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
-        merged.workersUsed = wCount
-        o0 = pkgMergeTarballWorkerOut(r0, merged)
-        o1 = pkgMergeTarballWorkerOut(r1, merged)
-        o2 = pkgMergeTarballWorkerOut(r2, merged)
-        o3 = pkgMergeTarballWorkerOut(r3, merged)
-        if host != "" {
-            pool.putFd(0, host, port, o0); pool.putFd(1, host, port, o1)
-            pool.putFd(2, host, port, o2); pool.putFd(3, host, port, o3)
+            rawGz = rawBatch[i]
+            st = statuses[i]
+            merged.keys.push(t.key)
+            if rawGz.len() == 0 {
+                merged.okFlags.push(false)
+                merged.errCodes.push("EFETCH")
+                merged.errMsgs.push("failed to download tarball " + t.url + " (HTTP " + str(st) + ")")
+                merged.integrities.push("")
+                continue
+            }
+            ex = pkgExtractTarGzToCasWithScratch(rawGz, t.expectedSha256, t.storeRoot, t.destDir, shaScratch, true, pidPrefix + str(i))
+            if ex.ok {
+                merged.tarballsExtracted += 1
+                merged.hardlinksCreated += ex.hardlinkCount
+                merged.okFlags.push(true)
+                merged.errCodes.push("")
+                merged.errMsgs.push("")
+                merged.integrities.push(ex.treeIntegrity)
+            } else {
+                merged.okFlags.push(false)
+                merged.errCodes.push(ex.errCode)
+                merged.errMsgs.push(ex.errMsg)
+                merged.integrities.push("")
+            }
         }
         return merged
     }
 
-    b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
-    b4 = StrBuf(); b5 = StrBuf(); b6 = StrBuf(); b7 = StrBuf()
+    totalGz = 0
+    for i in range(n) { totalGz += rawBatch[i].len() }
+    if totalGz < 1 { totalGz = 1 }
+    allGzBuf = bytes.alloc(totalGz)
+    metaSb = StrBuf()
+
+    inTbl = c.alloc(n * 64)
+    outTbl = c.alloc(n * 16)
+    treeOutBuf = c.alloc(n * 80)
+    errOutBuf = c.alloc(n * 256)
+    argsBuf = c.alloc(wCount * 72)
+
+    inPtr = inTbl.ptr()
+    outPtr = outTbl.ptr()
+    treePtr = treeOutBuf.ptr()
+    errPtr = errOutBuf.ptr()
+    argsPtr = argsBuf.ptr()
+
+    gzCursor = 0
     for i in range(n) {
         t = tasks[i]
-        row = t.key + "\t" + t.url + "\t" + t.expectedSha256 + "\t" + t.storeRoot + "\t" + t.destDir
-        w = i % wCount
-        if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
-        else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
-        else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
-        else if w == 3 { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
-        else if w == 4 { if b4.len() > 0 { b4.append("\n") }; b4.append(row) }
-        else if w == 5 { if b5.len() > 0 { b5.append("\n") }; b5.append(row) }
-        else if w == 6 { if b6.len() > 0 { b6.append("\n") }; b6.append(row) }
-        else { if b7.len() > 0 { b7.append("\n") }; b7.append(row) }
+        gLen = rawBatch[i].len()
+        if gLen > 0 {
+            allGzBuf.copyFrom(gzCursor, rawBatch[i], 0, gLen)
+        }
+        shaOff = metaSb.len()
+        shaLen = len(t.expectedSha256)
+        metaSb.append(t.expectedSha256)
+        storeOff = metaSb.len()
+        storeLen = len(t.storeRoot)
+        metaSb.append(t.storeRoot)
+        destOff = metaSb.len()
+        destLen = len(t.destDir)
+        metaSb.append(t.destDir)
+
+        row = inPtr.offset(i * 64)
+        row.writeI64(0, gzCursor)
+        row.writeI64(8, gLen)
+        row.writeI64(16, shaOff)
+        row.writeI64(24, shaLen)
+        row.writeI64(32, storeOff)
+        row.writeI64(40, storeLen)
+        row.writeI64(48, destOff)
+        row.writeI64(56, destLen)
+        outPtr.offset(i * 16).writeI64(0, 0)
+        outPtr.offset(i * 16).writeI64(8, statuses[i])
+        gzCursor += gLen
     }
 
-    fd0 = -1; fd1 = -1; fd2 = -1; fd3 = -1; fd4 = -1; fd5 = -1; fd6 = -1; fd7 = -1
-    if host != "" {
-        fd0 = pool.takeFd(0, host, port); fd1 = pool.takeFd(1, host, port)
-        fd2 = pool.takeFd(2, host, port); fd3 = pool.takeFd(3, host, port)
-        fd4 = pool.takeFd(4, host, port); fd5 = pool.takeFd(5, host, port)
-        fd6 = pool.takeFd(6, host, port); fd7 = pool.takeFd(7, host, port)
+    metaJoined = metaSb.str()
+    metaPtr = c.cstr(metaJoined)
+    allGzPtr = allGzBuf.cPtr()
+
+    perW = (n + wCount - 1) / wCount
+    tids = List<int>()
+    fnAddr = c.fnPtr(pkgTarballExtractThreadCb)
+    for w in range(wCount) {
+        sIdx = w * perW
+        eIdx = sIdx + perW
+        if sIdx > n { sIdx = n }
+        if eIdx > n { eIdx = n }
+        ap = argsPtr.offset(w * 72)
+        ap.writePtr(0, inPtr)
+        ap.writePtr(8, outPtr)
+        ap.writePtr(16, treePtr)
+        ap.writePtr(24, errPtr)
+        ap.writePtr(32, allGzPtr)
+        ap.writePtr(40, metaPtr)
+        ap.writeI64(48, sIdx)
+        ap.writeI64(56, eIdx)
+        ap.writeI64(64, pidSeed + w)
+        if w > 0 && sIdx < eIdx {
+            tids.push(c.spawnThread(fnAddr, ap))
+        }
     }
 
-    f0 = up pkgTarballWorkerStr(b0.str(), fd0, host, port)
-    f1 = up pkgTarballWorkerStr(b1.str(), fd1, host, port)
-    f2 = up pkgTarballWorkerStr(b2.str(), fd2, host, port)
-    f3 = up pkgTarballWorkerStr(b3.str(), fd3, host, port)
-    f4 = up pkgTarballWorkerStr(b4.str(), fd4, host, port)
-    f5 = up pkgTarballWorkerStr(b5.str(), fd5, host, port)
-    f6 = up pkgTarballWorkerStr(b6.str(), fd6, host, port)
-    f7 = up pkgTarballWorkerStr(b7.str(), fd7, host, port)
-
-    r0 = down f0; r1 = down f1; r2 = down f2; r3 = down f3
-    r4 = down f4; r5 = down f5; r6 = down f6; r7 = down f7
-
-    merged.workersUsed = wCount
-    o0 = pkgMergeTarballWorkerOut(r0, merged); o1 = pkgMergeTarballWorkerOut(r1, merged)
-    o2 = pkgMergeTarballWorkerOut(r2, merged); o3 = pkgMergeTarballWorkerOut(r3, merged)
-    o4 = pkgMergeTarballWorkerOut(r4, merged); o5 = pkgMergeTarballWorkerOut(r5, merged)
-    o6 = pkgMergeTarballWorkerOut(r6, merged); o7 = pkgMergeTarballWorkerOut(r7, merged)
-    if host != "" {
-        pool.putFd(0, host, port, o0); pool.putFd(1, host, port, o1)
-        pool.putFd(2, host, port, o2); pool.putFd(3, host, port, o3)
-        pool.putFd(4, host, port, o4); pool.putFd(5, host, port, o5)
-        pool.putFd(6, host, port, o6); pool.putFd(7, host, port, o7)
+    # Main thread executes slice 0 directly (zero idle wait, exact wCount-1 threads spawned)
+    pkgTarballExtractSlice(argsPtr)
+    for ti in range(len(tids)) {
+        c.joinThread(tids[ti])
     }
+
+    for i in range(n) {
+        merged.keys.push(tasks[i].key)
+        orow = outPtr.offset(i * 16)
+        if orow.readI64(0) == 1 {
+            merged.okFlags.push(true)
+            merged.errCodes.push("")
+            merged.errMsgs.push("")
+            merged.integrities.push(treePtr.offset(i * 80).readStr())
+            merged.tarballsExtracted += 1
+            merged.hardlinksCreated += orow.readI64(8)
+        } else {
+            merged.okFlags.push(false)
+            merged.integrities.push("")
+            es = errPtr.offset(i * 256).readStr()
+            tbIdx = es.indexOf("\t")
+            if tbIdx >= 0 {
+                merged.errCodes.push(es.readN(0, tbIdx).toStr())
+                merged.errMsgs.push(es.readN(tbIdx + 1, len(es) - tbIdx - 1).toStr())
+            } else {
+                merged.errCodes.push("EEXTRACT")
+                merged.errMsgs.push(es)
+            }
+        }
+    }
+
     return merged
 }
 
@@ -2426,11 +2611,6 @@ func pkgPrepareTarballChunks(tasks: List<PkgTarballTask>, maxWorkers: int, madeP
     out.push(b2.str())
     if wCount >= 4 && b3.len() > 0 { out.push(b3.str()) }
     return out
-}
-
-func pkgMergeStreamTarballOut(raw: str, merged: PkgTarballBatchResult) -> nil {
-    outFd = pkgMergeTarballWorkerOut(raw, merged)
-    if outFd >= 0 { net.closeFd(outFd) }
 }
 
 func pkgParallelVerifyBatch(ids: List<str>, paths: List<str>, digests: List<str>, maxWorkers: int) -> str {
