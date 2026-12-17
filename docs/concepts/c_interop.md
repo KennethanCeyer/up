@@ -1,6 +1,6 @@
 # C Interoperability (`import c`)
 
-`up` provides direct C ABI interoperability through the `c` standard library module and three built-in annotations: `@c.extern`, `@c.struct`, and `@c.callback`. Together they let `up` programs call C libraries, bind platform APIs such as Win32, GTK3, Cairo, POSIX PTYs, and JavaScriptCore, and pass native C-ABI function pointers back to C without writing C wrapper files or separate shared libraries.
+`up` provides direct C ABI interoperability through the `c` standard library module and 3 built-in annotations: `@c.extern`, `@c.struct`, and `@c.callback`. Together they let `up` programs call C libraries, bind platform APIs such as Win32, GTK3, Cairo, POSIX PTYs, and JavaScriptCore, and pass native C-ABI function pointers back to C without writing C wrapper files or separate shared libraries.
 
 Because `up` compiles directly to LLVM 18 IR, every `@c.extern` declaration, `@c.struct` layout, and `@c.callback` wrapper lowers straight to native machine instructions and platform calling conventions.
 
@@ -91,7 +91,7 @@ Parameters and return types in `@c.extern` and `@c.callback` follow standard C A
 
 ## 2. Raw Pointers (`Ptr`) and Scope-Managed Buffers (`CMem`)
 
-Two types separate non-owning addresses from owned allocations:
+2 types separate non-owning addresses from owned allocations:
 
 - **`Ptr`**: A raw 64 bit pointer value. `Ptr` is copyable, sendable across threads, and never freed automatically. Construct pointers with `c.null()`, `c.ptr(addr)`, `c.fnPtr(callback)`, `mem.ptr()`, `bytes.ptr()`, or `structVal.cPtr()`.
 - **`CMem`**: A scope-owned heap buffer returned by `c.alloc(size)` (zero-initialized) or `c.utf16(s)` (NUL-terminated UTF-16LE). Exiting the enclosing lexical scope frees the buffer automatically with zero leaked bytes.

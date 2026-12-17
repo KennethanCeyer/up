@@ -1,6 +1,6 @@
-# Diagnostics Quicklab: Profiling, Subtree Tracing, and `udb` Optimization
+# Diagnostics Quicklab
 
-This hands-on lab walks through a complete performance and memory investigation using `up profile`, `up trace` (`jcmd`), and `udb`. Starting from a real multi-stage pipeline with two hidden bottlenecks, you will capture baseline charts, pinpoint the exact slow subtree, inspect live scope allocations inside `udb`, apply targeted fixes, and verify the improvement with before/after diff charts.
+This hands-on lab walks through a complete performance and memory investigation using `up profile`, `up trace` (`jcmd`), and `udb`. Starting from a real multi-stage pipeline with 2 hidden bottlenecks, you will capture baseline charts, pinpoint the exact slow subtree, inspect live scope allocations inside `udb`, apply targeted fixes, and verify the improvement with before/after diff charts.
 
 ## End-to-End Diagnostic Workflow
 
@@ -16,10 +16,10 @@ flowchart LR
 
 ## Lab Setup
 
-The lab uses two runnable programs in `examples/quicklab_diagnostics/` that compute the exact same verified output:
+The lab uses 2 runnable programs in `examples/quicklab_diagnostics/` that compute the exact same verified output:
 
-- **Baseline**: [pipeline_slow.up](../../examples/quicklab_diagnostics/pipeline_slow.up) — computes a pairwise XOR score with a nested loop in `scoreHotspot()` and builds a CSV summary with repeated string concatenation in `formatReport()`.
-- **Optimized**: [pipeline_fast.up](../../examples/quicklab_diagnostics/pipeline_fast.up) — replaces the quadratic scan with a 64 bucket frequency histogram and switches `formatReport()` to `StrBuf`.
+- **Baseline**: [pipeline_slow.up](../../examples/quicklab_diagnostics/pipeline_slow.up), which computes a pairwise XOR score with a nested loop in `scoreHotspot()` and builds a CSV summary with repeated string concatenation in `formatReport()`.
+- **Optimized**: [pipeline_fast.up](../../examples/quicklab_diagnostics/pipeline_fast.up), which replaces the quadratic scan with a 64 bucket frequency histogram and switches `formatReport()` to `StrBuf`.
 
 Verify both produce identical output first:
 
@@ -31,7 +31,7 @@ up run examples/quicklab_diagnostics/pipeline_fast.up
 
 ---
 
-## Step 1: Capture a Baseline Snapshot and Distribution Chart
+## Step 1 Capture a Baseline Snapshot and Distribution Chart
 
 Start by measuring the baseline across multiple runs and generating a monochrome distribution chart to establish ground truth before changing any code:
 
@@ -52,7 +52,7 @@ Each horizontal bar shows `mean` latency, the interior tick marks `median` (`p50
 
 ---
 
-## Step 2: Pinpoint the Bottleneck Subtree with `up trace`
+## Step 2 Pinpoint the Bottleneck Subtree with `up trace`
 
 Next, trace the exact call tree of `pipeline_slow.up` to discover which subtree dominates both execution time and allocations:
 
@@ -77,7 +77,7 @@ Call-Tree Subtree Profile (total=7.77ms, events=12, peak_obj=2, peak_str=1, rss=
       └── normalizeBatch()  0.6%  incl=0.044ms  self=0.044ms  calls=1  +1 obj  +0 str
 ```
 
-Inspect the two generated SVG views to confirm both the width proportion (flamegraph) and call-path hierarchy (subtree diagram):
+Inspect the 2 generated SVG views to confirm both the width proportion (flamegraph) and call-path hierarchy (subtree diagram):
 
 <p align="center">
   <img src="../assets/trace_flame_dark.svg#gh-dark-mode-only" width="680" alt="Quicklab flamegraph dark" />
@@ -91,7 +91,7 @@ Inspect the two generated SVG views to confirm both the width proportion (flameg
 
 ---
 
-## Step 3: Step Into the Hotspot with `udb --trace` and `jcmd`
+## Step 3 Step Into the Hotspot with `udb --trace` and `jcmd`
 
 Now attach `udb` with live tracing enabled, break on `scoreHotspot` and `formatReport`, and inspect lexical scope allocations and runtime diagnostics:
 
@@ -127,7 +127,7 @@ Watch the complete live session recorded with `termrec`:
 
 ---
 
-## Step 4: Inspect a Running Process (`up trace ps` and `up trace inspect`)
+## Step 4 Inspect a Running Process (`up trace ps` and `up trace inspect`)
 
 For long-running services or background workers, `up trace` offers `jcmd`-style zero-restart process discovery and inspection:
 
@@ -141,7 +141,7 @@ up trace inspect <pid>
 
 ---
 
-## Step 5: Optimize and Verify with Before/After Diff Charts
+## Step 5 Optimize and Verify with Before/After Diff Charts
 
 Switch to `pipeline_fast.up` (O(N) 64 bucket histogram in `scoreHotspot()` and `StrBuf` in `formatReport()`), capture the new snapshot, and render a diverging diff chart:
 

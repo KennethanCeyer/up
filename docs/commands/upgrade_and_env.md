@@ -1,6 +1,6 @@
 # Upgrading, Version Pinning & Environment Configuration (`up`)
 
-Because `up` is a compiler and build toolchain used in terminals, IDEs, and CI/CD pipelines, **`up` never emits unsolicited auto-update banners** or phones home during normal runs (`up build`, `up run`, `up test`, etc.). Instead, `up` provides clean, first-class commands for upgrading, side-by-side multi-version installs, per-project version pinning, and per-environment shell configuration.
+Because `up` is a compiler and build toolchain used in terminals, IDEs, and CI/CD pipelines, **`up` never emits unsolicited auto-update banners** or phones home during normal runs (`up build`, `up run`, `up test`, etc.). Instead, `up` provides built-in commands for upgrading, side-by-side multi-version installs, per-project version pinning, and per-environment shell configuration.
 
 <p align="center">
   <img src="../assets/upgrade-env-demo.svg" width="820" alt="up compiler upgrade, version pinning, and env configuration demo" />
@@ -37,7 +37,7 @@ up upgrade --list
 
 `up` resolves which toolchain version to use in strict, transparent precedence order:
 
-1. **`UP_VERSION`** environment variable (highest priority — ideal for CI jobs, Docker, or temporary overrides)
+1. **`UP_VERSION`** environment variable (highest priority, suited for CI jobs, Docker, or temporary overrides)
 2. **`.up-version`** file (searched upward from the current working directory)
 3. **`upkg.toml`** `[toolchain]` table (`up = "0.2.0"`)
 4. **Global default** (`$UP_HOME/default`)

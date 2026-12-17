@@ -4,7 +4,7 @@
 
 Download the package for your operating system from the [Downloads page](https://uplang.dev/downloads) or [GitHub Releases](https://github.com/KennethanCeyer/up/releases).
 
-## Windows (64-bit x86_64)
+## Windows (64 bit x86_64)
 
 ![Actual Windows Setup Wizard screenshot for up Programming Language MSI installer](../assets/windows_msi_wizard_real.png)
 

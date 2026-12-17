@@ -2,7 +2,7 @@
 
 `up` provides both scope-owned high-level socket handles (`import tcp`, `import udp`) and low-level non-blocking descriptor APIs (`import net`, `import asyncio`) compiled directly to pure LLVM 18 IR with deterministic cleanup on scope exit.
 
-## First-Class TCP (`import tcp`)
+## TCP Sockets (`import tcp`)
 
 `TcpListener` and `TcpStream` are scope-owned [TCP](https://en.wikipedia.org/wiki/Transmission_Control_Protocol) runtime handles backed by `@up_fd_deinit`. Sockets close automatically when their owning scope exits, and explicit `.close()` calls are [idempotent](https://en.wikipedia.org/wiki/Idempotence).
 
@@ -35,7 +35,7 @@ if listener.isValid() {
 - **`TcpListener`**: `isValid() -> bool`, `fd() -> int`, `port() -> int`, `accept() -> TcpStream`, `acceptNb() -> TcpStream`, `setNonBlocking(en: bool) -> bool`, `close() -> int`
 - **`TcpStream`**: `isValid() -> bool`, `fd() -> int`, `read(maxBytes: int) -> str`, `write(data: str) -> int`, `writeAll(data: str) -> int`, `sendFile(f: File) -> int`, `peerHost() -> str`, `peerPort() -> int`, `localPort() -> int`, `setNoDelay(en: bool) -> bool`, `setKeepAlive(en: bool) -> bool`, `setTimeout(readMs: int, writeMs: int) -> bool`, `setNonBlocking(en: bool) -> bool`, `shutdownWrite() -> int`, `peerClosed() -> bool`, `close() -> int`
 
-## First-Class UDP (`import udp`)
+## UDP Sockets (`import udp`)
 
 `UdpSocket` manages a connectionless IPv4 [UDP](https://en.wikipedia.org/wiki/User_Datagram_Protocol) datagram socket and tracks the last sender address and port populated on every `recv`.
 

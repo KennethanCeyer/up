@@ -9,17 +9,17 @@ This document tracks the release milestones for `up` from initial self-hosting t
 | `v0.1.0` | Done | Self-hosted compiler (`src/`), 3 stage fixed-point verification, 0 byte leak checks, CLI, mobile, and WebAssembly targets |
 | `v0.2.0` | Done | Embedded `libLLVM 18` and `lld 18` backend, prebuilt installers (`.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip`), built-in encodings, ser/de, extended compression, and coverage tooling |
 | `v0.3.0` | Done | Self-hosted runtime migration (`runtime/up/*.up` + `up build-runtime`), direct `-O0` native x86-64/ARM64 backend and ELF64/Mach-O/PE32+ linker, and runtime/compiler latency and RSS optimization |
-| `v0.4.0` | Planned | Incremental module compilation, first-class SIMD and zero-copy buffer primitives, match exhaustiveness, generic interface bounds, and full IDE LSP/DAP integration |
+| `v0.4.0` | Planned | Incremental module compilation, built-in SIMD and zero-copy buffer primitives, match exhaustiveness, generic interface bounds, and full IDE LSP/DAP integration |
 | `v0.5.0` | Planned | Work-stealing M:N scheduler tuning, `upkg.lock` deterministic dependency resolution, workspace builds, and WASI Preview 2 / mobile zero-copy FFI |
 | `v0.6.0` | Planned | Built-in `up fuzz` compiler and runtime fuzzing, continuous 0 byte leak and RSS regression gates on GCP `n2-standard-8`, and pre-1.0 standard library stabilization |
 | `v1.0.0` | Planned | Stable language specification, C ABI compatibility guarantee, LTS release channels across Linux/macOS/Windows, and 100% verified documentation and reference coverage |
 
-## Shipped Milestone: `v0.3.0`
+## Shipped `v0.3.0` Milestone
 
 `v0.3.0` completed the self-hosted runtime migration, the built-in zero-dependency `-O0` native backend and linker, and cross-platform latency and peak RSS optimizations.
 
 - **Self-hosted runtime (`up build-runtime`):** Migrated 33 core runtime functions across 5 pure `.up` modules under `runtime/up/` (`bits.up`, `math_core.up`, `path_core.up`, `str_core.up`, `hash_core.up`), compiled deterministically into `runtime/selfhost_up.ll` with `--check` CI enforcement ([Self-Hosted Runtime](./concepts/self_hosted_runtime.md)).
-- **Direct `-O0` native backend and linker:** Emits x86-64 and ARM64 machine code directly into static ELF64 (`x86_64`, `aarch64`), ad-hoc SHA-256 signed Mach-O 64-bit (`arm64`), PE32+ (`x86_64` with `KERNEL32.dll` IAT), and relocatable `.o` objects — cutting cold `-O0` compile time by 10.3x and compiler peak RSS by 92.8% ([Native Backend](./concepts/native_backend.md)).
+- **Direct `-O0` native backend and linker:** Emits x86-64 and ARM64 machine code directly into static ELF64 (`x86_64`, `aarch64`), ad-hoc SHA-256 signed 64 bit Mach-O (`arm64`), PE32+ (`x86_64` with `KERNEL32.dll` IAT), and relocatable `.o` objects, cutting cold `-O0` compile time by 10.3x and compiler peak RSS by 92.8% ([Native Backend](./concepts/native_backend.md)).
 - **Runtime and codegen speedups:** Added lambda scope elision and single-deref environment unpacking (cutting closure call latency by 51%), static non-throwing `try` elision, outer-loop `roDerefCache` preservation, Apple Silicon `apple-m1` codegen tuning, dirty-guarded scope compaction, and oversized scope buffer reclamation across strings, tasks, and regions.
 - **Built-in encoding, ser/de, and compression:** Portable zero-dependency `encoding`, `jsonl`, `csv`, `toml`, `yaml`, `xlsx`, `ini`, `xml`, `msgpack`, `cbor`, `zstd`, `lz4Frame`, `lzw`, `ltz`, `snappy`, and `xxhash64` modules with automatic IR pruning.
 - **Zero-error cross-platform verification:** Verified 3 stage fixed-point IR reproducibility, 0 leaked bytes at `-O0` and `-O2`, 100% docstring coverage across new modules, and `>=95%` test coverage across Linux, macOS, and Windows.

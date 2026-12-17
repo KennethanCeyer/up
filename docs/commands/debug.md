@@ -37,7 +37,7 @@ up build -g app.up -o app
 
 Choose `--native` when investigating exact LLVM codegen behavior, OS RSS, or lexical scope lifetimes; choose `--vm` when you want zero compile latency and arbitrary live expression evaluation inside `p <expr>`.
 
-## Architecture: Native LLVM vs `upx` VM
+## Native LLVM and `upx` VM Modes
 
 Both execution modes share the same `udb` command grammar while exposing telemetry tailored to each runtime:
 
@@ -104,7 +104,7 @@ Pressing Enter on an empty prompt repeats the last command (for example, tapping
 
 ### Memory and Scope Debugging
 
-Every stop banner includes live allocation deltas since the previous pause (`[mem: 2 obj (+2), 0 str (+0)]`). Four dedicated commands provide deeper inspection of `up`'s deterministic scope-based memory model:
+Every stop banner includes live allocation deltas since the previous pause (`[mem: 2 obj (+2), 0 str (+0)]`). 4 dedicated commands provide deeper inspection of `up`'s deterministic scope-based memory model:
 
 | Command | Aliases | Description |
 | --- | --- | --- |

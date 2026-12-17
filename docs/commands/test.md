@@ -1,6 +1,6 @@
 # Testing (`up test`)
 
-`up` supports first-class `test` blocks alongside runtime and leak assertions, executed concurrently by the `up test` runner.
+`up` supports built-in `test` blocks alongside runtime and leak assertions, executed concurrently by the `up test` runner.
 
 ## Writing Tests
 

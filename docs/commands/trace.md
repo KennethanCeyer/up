@@ -15,7 +15,7 @@
 
 Aggregate benchmark tables tell you that a program is slow, while a call-tree trace isolates which exact subtree and leaf function own the latency and allocations. `up trace` compiles with lightweight function entry/exit hooks (`runtime/debug.ll`) at `-O2` (default) without per-statement pauses, so loop bodies execute at native LLVM speed while every call edge records nanosecond timestamps and live object/string counts.
 
-## Visual Output: Flamegraph and Subtree Diagram
+## Flamegraph and Subtree Diagrams
 
 <p align="center">
   <img src="../assets/trace_flame_dark.svg#gh-dark-mode-only" width="680" alt="up trace flamegraph dark" />

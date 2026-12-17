@@ -93,11 +93,11 @@ Executed on Node.js v24 V8 WASI (cold compile: `4881.0 ms`, stripped `.wasm` con
 
 ## 4. Engineering Reflection and Improvement Backlog
 
-Analyzing the per-feature baseline numbers highlights four concrete compiler and runtime opportunities to target in upcoming iterations, tracked directly against `.up-profiles/v0.1.0-native-features.json` and `.up-profiles/v0.1.0-wasm-features.json`:
+Analyzing the per-feature baseline numbers highlights 4 concrete compiler and runtime opportunities to target in upcoming iterations, tracked directly against `.up-profiles/v0.1.0-native-features.json` and `.up-profiles/v0.1.0-wasm-features.json`:
 
 | Hotspot Case | Baseline Median | Per-Op Cost | Root Cause | Planned Optimization |
 | --- | ---: | ---: | --- | --- |
-| `prof_exceptions_try_no_throw` | 15.01 ms (native) / 8.50 ms (WASM) | ~75 ns / ~42 ns | Native `try` pushes a `_setjmp` buffer on every loop iteration even when the inner call rarely throws; WASM checks `@up_g_wasm_exc_active` after statements | Hoist `try` frame setup when safe or switch native non-throwing paths to zero-cost Itanium/SEH unwind tables |
+| `prof_exceptions_try_no_throw` | 15.01 ms (native) / 8.50 ms (WASM) | ~75 ns / ~42 ns | Native `try` pushes a `_setjmp` buffer on every loop iteration even when the inner call rarely throws; WASM checks `@up_g_wasm_exc_active` after statements | Hoist `try` frame setup when safe or switch native non-throwing paths to table-driven Itanium/SEH unwind tables |
 | `prof_abstraction_closure_call` | 5.23 ms (native) / 6.63 ms (WASM) | ~21 ns / ~26 ns | Indirect calls through closure handles perform a generational slot dereference on every call inside hot loops | Cache closure `(fn_ptr, env_ptr)` pair in loop-invariant registers when the closure handle is unmutated |
 | `prof_collections_map_str_int` | 5.84 ms (native) / 4.74 ms (WASM) | ~182 ns / ~148 ns | String keys re-hash on every `mp.has(k)` followed by `mp[k]` lookup | Add single-probe `mp.getOr(k, default)` fast path and cache FNV-1a hashes on immutable runtime strings |
 | `prof_stdlib_regex_ops` (WASM) | 1.85 ms (native) / 10.24 ms (WASM) | ~0.6 us / ~3.4 us | `wasi-libc` POSIX `regexec` is ~5.5x slower than glibc regex | Add a lightweight DFA/NFA fast-path matcher for common ASCII character-class patterns |

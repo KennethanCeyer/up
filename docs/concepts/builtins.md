@@ -123,4 +123,4 @@ Available both as standalone functions and as methods on optional values (`Class
 - **Stubs & Calls:** `mock.stub(name, retVal)`, `mock.stubOnce(name, retVal)` (FIFO sequence), `mock.stubWhen(name, arg, retVal)` (exact argument matcher), `mock.hasStub(name) -> bool`, `mock.call(name, arg) -> str` (records the call and resolves `stubWhen` > `stubOnce` > `stub` > `""`)
 - **Verification & Reset:** `mock.verifyCalled(name)`, `mock.verifyNotCalled(name)`, `mock.verifyTimes(name, expected)`, `mock.verifyCalledWith(name, arg)`, `mock.reset(name)`, `mock.resetAll()`
 
-See [docs/concepts/mocking.md](./mocking.md) for full usage patterns, and [tests/builtins_test.up](../../tests/builtins_test.up), [tests/term_test.up](../../tests/term_test.up), and [tests/mock_test.up](../../tests/mock_test.up) for executable examples covering all twelve categories.
+See [docs/concepts/mocking.md](./mocking.md) for full usage patterns, and [tests/builtins_test.up](../../tests/builtins_test.up), [tests/term_test.up](../../tests/term_test.up), and [tests/mock_test.up](../../tests/mock_test.up) for executable examples covering all 12 categories.

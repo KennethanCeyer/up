@@ -1,6 +1,6 @@
 # Naming and Style Conventions
 
-`up` follows one consistent naming rule across the language, standard library, and ecosystem packages: **types use `PascalCase`; everything else — including functions, methods, fields, variables, parameters, and `@` decorators — uses `camelCase`**.
+`up` follows one consistent naming rule across the language, standard library, and ecosystem packages: **types use `PascalCase`; everything else (functions, methods, fields, variables, parameters, and `@` decorators) uses `camelCase`**.
 
 `up lint` enforces these naming conventions statically alongside memory-safety and systems-performance rules.
 
@@ -10,13 +10,13 @@
 | --- | --- | --- | --- |
 | Classes, interfaces, abstract classes | `PascalCase` | `naming/pascal-case` | `HttpServer`, `UserRoutes`, `MiloHealthDto` |
 | Enums and enum variants | `PascalCase` | `naming/pascal-case` | `HttpStatus`, `HttpStatus.NotFound` |
-| Generic type parameters | `PascalCase` (single uppercase letter or short name) | — | `T`, `K`, `V`, `Item` |
+| Generic type parameters | `PascalCase` (single uppercase letter or short name) | None | `T`, `K`, `V`, `Item` |
 | Functions, methods, and receivers | `camelCase` | `naming/camel-case` | `parseRequest`, `sendFile`, `readN` |
 | Variables, loop variables, parameters | `camelCase` | `naming/camel-case` | `clientFd`, `maxRetries`, `idx` |
 | Class fields | `camelCase` | `naming/camel-case` | `workerCount`, `openApiPath` |
 | Decorators / annotations (`@name`, `@ns.name`) | `camelCase` (every dotted segment) | `naming/camel-case` | `@routeGroup("/api")`, `@get("/:id")`, `@middleware("auth")`, `@http.post("/items")` |
 | Constants | `UPPER_SNAKE_CASE` or `camelCase` | `naming/camel-case` | `MAX_HEADER_BYTES`, `defaultPort` |
-| Source files and module directories | `snake_case` | — | `http_parser.up`, `static_files.up` |
+| Source files and module directories | `snake_case` | None | `http_parser.up`, `static_files.up` |
 
 ### Why Decorators Use `camelCase`
 
@@ -69,7 +69,7 @@ See [Doc Generator](../commands/doc.md) for the full docstring specification.
 - **Zero-copy slicing in loops (`perf/prefer-read-n`):** Prefer `buf.readN(offset, n)` over allocating `slice()` inside `for`/`while` loops.
 - **Scoped lifetimes over manual drops (`memory/avoid-manual-drop`):** Let lexical `{ ... }` scopes, container eviction, or `Weak<T>` manage cleanup rather than calling `drop()` on non-optional handles.
 - **Cycle breaking (`memory/strong-cycle`):** Use `Weak<T>` for non-owning back-edges between mutually referencing classes.
-- **String construction (`style/prefer-multiline-string`):** Use triple-quoted (`"""..."""`) or triple-backtick (```` ```...``` ````) multi-line strings instead of four or more consecutive multi-line `.append(...)` calls.
+- **String construction (`style/prefer-multiline-string`):** Use triple-quoted (`"""..."""`) or triple-backtick (```` ```...``` ````) multi-line strings instead of 4 or more consecutive multi-line `.append(...)` calls.
 - **Interpolation:** Use backtick template literals (`` `id=${id}` ``) instead of deprecated `f"..."` strings.
 
 See [Linter](../commands/lint.md) and [Annotations & Reflect](./annotations.md) for complete reference details.

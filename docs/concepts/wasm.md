@@ -1,6 +1,6 @@
 # WebAssembly (`wasm32`) Target
 
-`up` compiles `.up` source files directly to 32 bit [WebAssembly](https://webassembly.org/) (`.wasm`) through LLVM 18 with SIMD128, bulk-memory, and demand-pruned runtime lowering. Both **WASI** (`wasm32-wasi`) for server/edge/CLI runtimes and **zero-import freestanding** (`wasm32-freestanding`) for browser and embedded hosts are supported out of the box.
+`up` compiles `.up` source files directly to 32 bit [WebAssembly](https://webassembly.org/) (`.wasm`) through LLVM 18 with SIMD128, bulk-memory, and demand-pruned runtime lowering. Both **WASI** (`wasm32-wasi`) for server/edge/CLI runtimes and **zero-import freestanding** (`wasm32-freestanding`) for browser and embedded hosts work with no extra runtime setup.
 
 ## Quick Start
 
@@ -100,12 +100,12 @@ Optimization and tuning options:
 
 ## Architecture & Performance Optimizations
 
-1. **Demand-driven IR pruning (`src/wasm_lower.up`)**: Only referenced runtime compatibility helpers and WASI imports are linked into the final `.wasm`, keeping release binaries around 35–43 KiB (smaller than equivalent Rust WASI binaries and ~55x smaller than Go WASI binaries).
+1. **Demand-driven IR pruning (`src/wasm_lower.up`)**: Only referenced runtime compatibility helpers and WASI imports are linked into the final `.wasm`, keeping release binaries around 35 to 43 KiB (smaller than equivalent Rust WASI binaries and ~55x smaller than Go WASI binaries).
 2. **Compact linear memory layout**: Runtime slot pages shrink to 4 KiB (128 slots), stdout buffer shrinks to 2 KiB, and default stack is 32 KiB, allowing compute workloads to fit in just **2 WASM pages (128 KiB)**.
 3. **Scoped bump arena for value-graph classes**: Statically verified classes without `deinit`, inheritance, `Weak<T>`, or cross-scope escape allocate in adaptive 4 KiB -> 64 KiB slabs with 2 instruction bump allocation, compact 4 byte `ptr` fields on `wasm32`, direct pointer dereference, and O(1) bulk scope reset with slab reuse.
 4. **32 bit loop & leaf specialization + per-field TBAA**: Fast versioned loops use native 32 bit WASM induction variables, per-field TBAA metadata enables register promotion across struct updates, and quadratic `int -> float` pure leaf kernels specialize to native `i32` + `f64.convert_i32_s`.
 
-## Benchmark Comparison (wasm32-wasi: `up` vs C, Rust, Go)
+## WebAssembly Benchmark Comparison (`up` vs C, Rust, Go)
 
 Measured on Node.js v24 (V8 TurboFan WASI) with identical algorithms, byte-for-byte verified stdout, 1 warmup run, and median of 5 runs via `up run benchmarks/wasm_run.up`:
 

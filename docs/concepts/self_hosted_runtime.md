@@ -1,6 +1,6 @@
 # Self-Hosted Runtime Migration
 
-Starting with `v0.3.0`, core runtime functions previously maintained as hand-written LLVM 18 IR in `runtime/*.ll` are written directly in `up` under [`runtime/up/`](../../runtime/up/) and compiled deterministically by `up build-runtime`.
+Core runtime helpers in `up` are written in `up` itself under [`runtime/up/`](../../runtime/up/) instead of hand-written LLVM IR, making them easier to read, test, and maintain. Starting with `v0.3.0`, `up build-runtime` compiles these `.up` runtime modules deterministically to replace the older hand-written IR in `runtime/*.ll`.
 
 ## Workflow
 
@@ -20,7 +20,7 @@ Functions annotated with `@rt.export(sym = "up_...", inline = "always")` are emi
 
 | Module | Exported Functions | Scope |
 | --- | ---: | --- |
-| [`runtime/up/bits.up`](../../runtime/up/bits.up) | 13 | All `bits.*` 64-bit intrinsics (`popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap32`, `bswap64`, `get`, `set`, `clear`, `toggle`, `extract`, `insert`) |
+| [`runtime/up/bits.up`](../../runtime/up/bits.up) | 13 | All `bits.*` 64 bit intrinsics (`popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap32`, `bswap64`, `get`, `set`, `clear`, `toggle`, `extract`, `insert`) |
 | [`runtime/up/math_core.up`](../../runtime/up/math_core.up) | 6 | `math.pi`, `math.e`, `isNaN`, `isInf`, `isFinite`, and `math.clamp` |
 | [`runtime/up/path_core.up`](../../runtime/up/path_core.up) | 5 | `path.join`, `path.base`, `path.dir`, `path.ext`, and `path.isAbs` |
 | [`runtime/up/str_core.up`](../../runtime/up/str_core.up) | 4 | `strings.join`, `strings.repeat`, `strings.padLeft`, and `strings.padRight` |

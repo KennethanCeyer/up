@@ -1,6 +1,6 @@
 # Annotations and Compile-Time Reflection (`@` and `reflect`)
 
-`up` provides first-class declarative `@` annotations and a zero-overhead compile-time `reflect` ([reflection](https://en.wikipedia.org/wiki/Reflective_programming)) module so frameworks, serialization layers, validators, and HTTP/MVC routers can attach structured metadata to declarations without runtime parsing overhead or macro preprocessing.
+`up` provides built-in declarative `@` annotations and a compile-time `reflect` ([reflection](https://en.wikipedia.org/wiki/Reflective_programming)) module so frameworks, serialization layers, validators, and HTTP/MVC routers can attach structured metadata to declarations without runtime parsing overhead or macro preprocessing.
 
 ## Syntax
 
@@ -73,7 +73,7 @@ Each entry in `reflect.annotationsJson()` has the following shape:
 }
 ```
 
-## Example: Declarative MVC Controller and Schema DTO
+## Declarative MVC Controller and Schema DTO Example
 
 Combine `@schemaField` and `@routeGroup` annotations with `reflect` to inspect DTO schemas and route handlers at runtime without manual registration tables:
 

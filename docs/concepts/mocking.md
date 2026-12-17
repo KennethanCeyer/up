@@ -14,7 +14,7 @@ import mock
 
 ## Fluent `Mock` Handle and Automatic `with` Cleanup
 
-The recommended way to define spies and stubs is through a first-class `Mock` handle created with `mock.fn(name)` (aliases: `mock.on(name)`, `mock.create(name)`). Every setup and verification method returns the same `Mock` handle for left-to-right chaining, and binding it in a `with` block resets the mock automatically on block exit (even if an assertion or exception aborts the block):
+The recommended way to define spies and stubs is through a `Mock` handle created with `mock.fn(name)` (aliases: `mock.on(name)`, `mock.create(name)`). Every setup and verification method returns the same `Mock` handle for left-to-right chaining, and binding it in a `with` block resets the mock automatically on block exit (even if an assertion or exception aborts the block):
 
 ```up
 import mock

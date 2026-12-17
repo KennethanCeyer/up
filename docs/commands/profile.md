@@ -59,7 +59,7 @@ Other snapshot management commands:
 
 ## Writing Feature Profile Suites (`*_prof.up`)
 
-Files ending in `_prof.up` (without `main()`) are compiled into an isolated in-process timing harness with nanosecond monotonic clocks (`time.nowNs()`) and per-iteration leak checks (`mem_live()`). Tag zero-argument functions with `@profile("<category>")` or prefix their names with `prof_<category>_`:
+Files ending in `_prof.up` (without `main()`) are compiled into an isolated in-process timing runner with nanosecond monotonic clocks (`time.nowNs()`) and per-iteration leak checks (`mem_live()`). Tag zero-argument functions with `@profile("<category>")` or prefix their names with `prof_<category>_`:
 
 ```up
 @profile("collections")

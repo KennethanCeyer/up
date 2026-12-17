@@ -29,7 +29,7 @@ Reference guide for built-in HTML and SVG intrinsic elements used in `.upx` comp
 ## Typography & Lists
 
 - `<p>`: Paragraph of text (`className`, `children`).
-- `<h1>`–`<h6>`: Section headings levels 1 through 6 (`className`, `children`).
+- `<h1>` to `<h6>`: Section headings levels 1 through 6 (`className`, `children`).
 - `<ul>`: Unordered bulleted list (`className`, `children`).
 - `<ol>`: Ordered numbered list (`className`, `children`).
 - `<li>`: List item inside `<ul>` or `<ol>` (`className`, `children`).

@@ -16,7 +16,7 @@ The official Visual Studio Code extension for `up` (`kennethceyer.up-lang`, sour
 
 Install the `up` toolchain first so `up` (and `uptrans` when working with `.upx` projects) is available for LSP features. See [uplang.dev/install](https://uplang.dev/install) for Windows MSI, macOS DMG, Linux DEB, and tarball installers.
 
-### Option 1: Visual Studio Code Marketplace (Recommended)
+### Visual Studio Code Marketplace (Recommended)
 
 Install from the terminal with the `code` CLI:
 
@@ -26,7 +26,7 @@ code --install-extension kennethceyer.up-lang
 
 Alternatively, open the Extensions view in VS Code (`Ctrl+Shift+X` or `Cmd+Shift+X`), search for `kennethceyer.up-lang`, and select **Install**.
 
-### Option 2: Prebuilt `.vsix` Package
+### Prebuilt `.vsix` Package
 
 Each extension release attaches a signed-hash `.vsix` archive to [GitHub Releases](https://github.com/KennethanCeyer/up/releases) under tags named `vscode-v*`. Download the `.vsix` file and install it from the command line:
 
@@ -36,7 +36,7 @@ code --install-extension up-lang-0.2.0.vsix
 
 You can also install the file through the VS Code UI by opening the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P`), running `Extensions: Install from VSIX...`, and selecting the downloaded archive.
 
-### Option 3: Local Repository Checkout (Extension Development)
+### Local Repository Checkout (Extension Development)
 
 When contributing to the grammar or LSP client in `editors/vscode-up`, link the directory directly into your local VS Code extensions folder:
 

@@ -1,6 +1,6 @@
 # Memory Model
 
-`up` reclaims heap memory without a [tracing garbage collector](https://en.wikipedia.org/wiki/Tracing_garbage_collection) and without [reference counting](https://en.wikipedia.org/wiki/Reference_counting). The memory engine combines 4 mechanisms: [lexical scope](https://en.wikipedia.org/wiki/Scope_%28computer_science%29#Lexical_scope) lifetimes, automatic scope promotion, immediate reclamation via 1 bit uniqueness and detached micro-regions ([region-based memory management](https://en.wikipedia.org/wiki/Region-based_memory_management)), and non-owning generational `Weak<T>` ([weak reference](https://en.wikipedia.org/wiki/Weak_reference)) handles.
+In `up`, values free automatically when the `{ ... }` block that created them finishes, without a [tracing garbage collector](https://en.wikipedia.org/wiki/Tracing_garbage_collection), [reference counting](https://en.wikipedia.org/wiki/Reference_counting), or manual lifetime annotations. Underneath, the memory engine combines 4 mechanisms: [lexical scope](https://en.wikipedia.org/wiki/Scope_%28computer_science%29#Lexical_scope) lifetimes, automatic scope promotion, immediate reclamation via 1 bit uniqueness and detached micro-regions ([region-based memory management](https://en.wikipedia.org/wiki/Region-based_memory_management)), and non-owning generational `Weak<T>` ([weak reference](https://en.wikipedia.org/wiki/Weak_reference)) handles.
 
 Because no tracing collector scans the global heap and no atomic reference counts run on every copy, release timing stays deterministic (note that promoting or freeing a large object graph still incurs synchronous traversal cost on the calling thread). Ordinary heap handle dereferences validate a generation counter so dangling handles trap cleanly rather than corrupting memory, while zero-copy `Span<T>` and `StrSpan` views (`{ ptr, len }`) rely on compile-time borrow checking.
 
@@ -62,15 +62,15 @@ Lexical block exit handles short-lived allocations cleanly, but long-lived scope
 
 To reclaim displaced objects immediately without adding reference counters, `up` tracks ownership metadata directly inside a thread-local 32 byte slot table ([`runtime/core_runtime.ll`](../../runtime/core_runtime.ll)).
 
-### Internal Layout: Handle, Slot, Scope, and Micro-Region
+### Handle, Slot, Scope, and Micro-Region Layout
 
 Every managed heap value in `up` is a 64 bit handle pointing into a 32 byte `UpSlot` entry:
 
 ```text
-64-bit Handle (passed by value in a register)
+64 bit Handle (passed by value in a register)
  63     62                           32 31                            0
 +------+------------------------------+------------------------------+
-| live |       31-bit generation      |       32-bit slot index      |
+| live |       31 bit generation      |       32 bit slot index      |
 +------+------------------------------+------------------------------+
                                                     |
                                                     v
@@ -80,15 +80,15 @@ UpSlot (exact 32 bytes in thread-local segmented table)
 | gen (4 B)           | bit 31 = alive, bits 0..30 = generation      |
 | owner_scope (4 B)   | > 0 : lexical scope depth (1, 2, 3, ...)     |
 |                     | < 0 : detached micro-region ID (-1, -2, ...) |
-| promote_mark (4 B)  | 32-bit epoch used for cycle-safe graph walk  |
+| promote_mark (4 B)  | 32 bit epoch used for cycle-safe graph walk  |
 | type_id (2 B)       | runtime type ID (user class or builtin)      |
 | state (1 B)         | bit 0 = alive, bit 1 = destroying,           |
-|                     | bit 2 = unique (1-bit sole ownership)        |
+|                     | bit 2 = unique (1 bit sole ownership)        |
 | kind (1 B)          | alloc kind (heap/slab32/inline16) + hooks    |
 +---------------------+----------------------------------------------+
 ```
 
-Two fields drive immediate reclamation:
+2 fields drive immediate reclamation:
 
 - **`state` bit 2 (`unique`)**: Every freshly allocated slot starts with `unique = 1`, meaning only 1 strong reference owns it. If a second strong alias is kept live in the same scope, the compiler emits a mark that clears `unique` to `0`.
 - **`owner_scope` sign**: A positive number (`1`, `2`, `3`, ...) attaches the slot to a lexical `{ ... }` frame (`UpScope`). A negative number (`-1`, `-2`, ...) attaches the slot to a **detached micro-region** (`UpRegion`), which is owned by a single container entry or outer variable instead of an enclosing `{ ... }` block.
@@ -293,7 +293,7 @@ func main() {
 }
 ```
 
-### 4. Shared Roots Across Two Strong Containers
+### 4. Shared Roots Across 2 Strong Containers
 
 Detached micro-regions reclaim cycles that belong to a single owning container entry. If you intentionally store the **same** object strongly in 2 independent long-lived containers at the same scope depth, neither container owns it exclusively:
 
@@ -395,7 +395,7 @@ func main() {
 
 ## Explicit Ownership Transfer (`take`)
 
-When a child object needs to outlive its parent or move between two long-lived containers without entering shared-ownership mode, use `take(obj.field)` or `map.take(key)`.
+When a child object needs to outlive its parent or move between 2 long-lived containers without entering shared-ownership mode, use `take(obj.field)` or `map.take(key)`.
 
 - `take(obj.field)` loads the field value, clears `obj.field` to `nil` without destroying the moved value, and detaches the moved handle (along with its uniquely-owned children and dynamic strings) into the caller's current scope.
 - `map.take(key)` removes `key` from the map and returns its stored value without destroying it, keeping `unique = 1` intact so subsequent moves and deletions reclaim memory immediately.
@@ -464,7 +464,7 @@ func sliceOwned(xs: List<int>) -> List<int> {
 }
 ```
 
-Two compile-time rules keep every view valid without runtime overhead:
+2 compile-time rules keep every view valid without runtime overhead:
 
 1. **No escaping the owner (`E_BORROW_ESCAPE`)**: a view derived from a local variable cannot be returned from a function, stored in a class field, pushed into a `List`/`Map`, or assigned to an outer variable whose scope outlives the owner. Use `.toStr()` on `StrSpan` or `.toList()` on `Span<T>` whenever an owned copy is needed.
 2. **No mutating the owner while a view is still read (`E_BORROW_MUT`)**: while a view (or chained sub-view) has remaining reads ahead in the block or loop, mutating its owner (`push`, `pop`, element assignment, reassignment, or `drop`) is rejected at compile time. Once the view's last read has passed, mutating the owner is immediately allowed again:
@@ -511,7 +511,7 @@ Because `up` intentionally omits both GC and reference counting, there are 5 cle
 | Appending to a slice while holding a sub-slice view | Rejected with `E_BORROW_MUT` if the view is read after `push`/`pop` | Finish reading the view before mutating, or copy with `.toList()` |
 | Passing a mutable object to a goroutine (`go fn(obj)`) | Rejected with `E_NOT_SENDABLE` because heap slots are thread-local | Pass scalar/`str` values to `up`, or transfer data over a `Pipe` |
 | Launching a fire-and-forget goroutine | Rejected with `E_FLOW_UNHANDLED` | Settle every `upflow` with `down` or `down_all()` |
-| Keeping a long-lived server loop with shared secondary indices | Storing one object in two long-lived maps pins it until the enclosing scope exits | Use `Weak<T>` for secondary indices/observers, `take(obj.field)` / `map.take(key)` for container-to-container handoffs, and `{ ... }` blocks for per-request work |
+| Keeping a long-lived server loop with shared secondary indices | Storing one object in 2 long-lived maps pins it until the enclosing scope exits | Use `Weak<T>` for secondary indices/observers, `take(obj.field)` / `map.take(key)` for container-to-container handoffs, and `{ ... }` blocks for per-request work |
 
 ## Compile-Time Ownership, Borrow, and Lifetime Rules
 
@@ -531,7 +531,7 @@ Because `up` intentionally omits both GC and reference counting, there are 5 cle
 
 Every memory strategy without tracing GC and without reference counting has clear boundaries that developers should understand upfront:
 
-- **Same-scope multi-root sharing**: If a single object is stored simultaneously into two independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits. Using `Weak<T>` on secondary indices, explicit `take()` handoffs, or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
+- **Same-scope multi-root sharing**: If a single object is stored simultaneously into 2 independent strong containers at the same long-lived scope depth without using `Weak<T>` for the secondary index, its `unique` bit is cleared and its ownership lifts to that shared scope. Deleting from both containers leaves the object alive until that enclosing scope exits. Using `Weak<T>` on secondary indices, explicit `take()` handoffs, or enclosing request work in `{ ... }` blocks avoids this retention cleanly.
 - **`.detach()` scope contract**: Calling `f.detach()` settles a linear `upflow` and discards its result, reclaiming any unclaimed payload and task box atomically with zero leaked bytes. `upflow` tasks are registered on the enclosing **function scope** (`fnScope`), so inner `{ ... }` blocks exit without waiting on detached tasks, already-finished detached tasks are recycled immediately inside long-running loops, and any still-running detached task finishes before the enclosing function returns so thread-local task slabs stay safe.
 - **Synchronous graph traversal cost**: While there are no global stop-the-world GC pauses, promoting or reclaiming a large cyclic or tree subgraph executes synchronously on the thread that triggers the overwrite or scope exit.
 - **31 bit per-slot generation counter**: Ordinary heap handles check a 31 bit generation counter (plus 1 alive bit, skipping 0) on dereference. After 2,147,483,647 reuses of the exact same slot index, generation numbers wrap; `Span<T>` / `StrSpan` views carry `{ ptr, len }` without runtime generation tags and rely on compile-time borrow checking.

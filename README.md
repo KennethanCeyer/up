@@ -138,7 +138,7 @@ For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extensi
 | [`upx`](https://upx.uplang.dev) | Native x86-64 JIT, portable Bytecode VM, and sandboxed script engine (`up --script`) |
 | [`uptrans`](https://uptrans.uplang.dev) | Web (ES2022/JSX), Android (Java/JNI), and iOS (Swift/Mach-O) transpiler and bundler |
 | [`upkg`](https://upkg.uplang.dev) | GitHub-backed sparse package registry (`up pkg`) |
-| [`UpStudio`](https://studio.uplang.dev) | Native Cocoa/GTK3 desktop IDE with live `up lsp`, `udb`, flamegraphs, and agent harness |
+| [`UpStudio`](https://studio.uplang.dev) | Native Cocoa/GTK3 desktop IDE with live `up lsp`, `udb`, flamegraphs, and agent workflows |
 | [`uplift`](https://uplift.uplang.dev) | Native HTTP, TLS, WebSocket, SSE, OpenAPI, and MCP web framework |
 | [`upkit`](https://upkit.uplang.dev) | Cross-platform native desktop GUI toolkit |
 | [`up.num`](https://num.uplang.dev) / [`up.ml`](https://ml.uplang.dev) | Official numerical computing and native machine learning / LLM packages (`up pkg add`) |
@@ -152,7 +152,7 @@ For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extensi
 > [!NOTE]
 > **Benchmarking environment:** Collected on an isolated, fixed-spec **GCP `n2-standard-8` (Intel Ice Lake Xeon @ 2.60 GHz, 8 vCPU, 31.3 GiB RAM, Ubuntu 24.04 LTS, KVM enabled)** provisioned solely for benchmarking and torn down afterward. Temporary build caches and Linux page caches (`sync && echo 3 > /proc/sys/vm/drop_caches`) are cleared before every suite and target so warmup or disk caching cannot skew results. Full sources, raw JSON baselines, and the isolated runner live in [benchmarks/](./benchmarks/README.md).
 >
-> **Empirical validation posture:** Even where benchmark numbers look strong, `up` is still in active empirical validation, and we take a conservative stance on performance claims. Real-world feedback, edge cases, and issue reports from running `up` on your own workloads directly help us battle-test and verify the compiler and runtime. If you spot a discrepancy or want to share production workload data, please open an [issue](https://github.com/KennethanCeyer/up/issues/new/choose).
+> **Empirical validation posture:** Even where benchmark numbers look strong, `up` is still in active empirical validation, and we take a conservative stance on performance claims. Real-world feedback, edge cases, and issue reports from running `up` on your own workloads directly help us verify and improve the compiler and runtime. If you spot a discrepancy or want to share production workload data, please open an [issue](https://github.com/KennethanCeyer/up/issues/new/choose).
 
 Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 13.3.0`), **C++** (`g++ 13.3.0`), **Rust** (`rustc 1.100.1`), **Go** (`go 1.23.6`), **C#** (`.NET 8.0.134 Release`), **Kotlin** (`kotlinc 2.1.10` on OpenJDK 21), **Python** (`CPython 3.12.3`), **Android NDK** (`27.2`), and **Flutter** (`3.50.3` Release AOT).
 
@@ -181,7 +181,7 @@ Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`
 ![Multi-Module Compile Time](./docs/assets/bench_compile_dark.svg#gh-dark-mode-only)
 ![Multi-Module Compile Time](./docs/assets/bench_compile_light.svg#gh-light-mode-only)
 
-See [benchmarks/android/](./benchmarks/android/README.md) and [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for detailed tables, 3-stage fixed-point hashes, and 0-byte leak verification.
+See [benchmarks/android/](./benchmarks/android/README.md) and [Self-Hosting Bootstrap](./docs/concepts/bootstrap.md) for detailed tables, 3 stage fixed-point hashes, and 0 byte leak verification.
 
 </details>
 

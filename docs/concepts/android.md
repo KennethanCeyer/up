@@ -70,7 +70,7 @@ Key language features supporting Flutter and Android declarative layouts include
 
 ## Verified Android 14 Showcase Applications
 
-All four example apps under [examples/android/](../../examples/android/) compile with dual-ABI (`x86_64` + `arm64-v8a`) native libraries and have been verified end-to-end on Android 14 (`emulator-5554`) with UI automation, theme switching, and `memLive == 0` checks on every JNI frame:
+All 4 example apps under [examples/android/](../../examples/android/) compile with dual-ABI (`x86_64` + `arm64-v8a`) native libraries and have been verified end-to-end on Android 14 (`emulator-5554`) with UI automation, theme switching, and `memLive == 0` checks on every JNI frame:
 
 | App | Source | APK Size | Demonstrated Patterns |
 | --- | --- | ---: | --- |
@@ -92,7 +92,7 @@ See [uptrans Android Ecosystem Interop Guide](../../uptrans/docs/android_interop
 
 ## Android 4 Stack Performance Benchmarks
 
-Measured on an isolated GCP `n2-standard-8` (Intel Ice Lake, 8 vCPU, 31.3 GiB RAM) running KVM-accelerated Android 14 (API 34 `x86_64`, 4 vCPU, 4 GiB RAM) with `am force-stop`, `pm clear`, `dumpsys gfxinfo reset`, `am kill-all`, and host page-cache drops before every trial. All four stacks render the identical TODO widget tree and verify byte-for-byte parity checksums (`ui_chk=491475398`, `energy=-0.169096567`, `trees_chk=3222190`, `json_chk=510850816`):
+Measured on an isolated GCP `n2-standard-8` (Intel Ice Lake, 8 vCPU, 31.3 GiB RAM) running KVM-accelerated Android 14 (API 34 `x86_64`, 4 vCPU, 4 GiB RAM) with `am force-stop`, `pm clear`, `dumpsys gfxinfo reset`, `am kill-all`, and host page-cache drops before every trial. All 4 stacks render the identical TODO widget tree and verify byte-for-byte parity checksums (`ui_chk=491475398`, `energy=-0.169096567`, `trees_chk=3222190`, `json_chk=510850816`):
 
 | Stack | APK Size (`x86_64` / dual) | Cold Start (median of 7) | Idle PSS | Post-Compute PSS | `nbody` (500k) | `gfxinfo` p50 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

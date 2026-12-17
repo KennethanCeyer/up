@@ -1,6 +1,6 @@
 # Type System
 
-`up` and `upx` use a **domain-strong, family-fluid** static type system with local and inter-procedural [type inference](https://en.wikipedia.org/wiki/Type_inference). Every value belongs to an unboxed native domain (integer, floating-point, text, boolean, nominal class, or typed collection) so compiled code avoids heap boxing and unboxing overhead, while related numeric widths stay fluid and JSON data bridges cleanly into everyday `int`, `float`, `str`, and `bool` types.
+In `up` and `upx`, you write ordinary types like `int`, `float`, `str`, and `bool`, and the compiler infers local types and checks them ahead of time. Underneath, the **domain-strong, family-fluid** static type system with local and inter-procedural [type inference](https://en.wikipedia.org/wiki/Type_inference) keeps every value in an unboxed native domain (integer, floating-point, text, boolean, nominal class, or typed collection), so compiled code avoids heap boxing while related numeric widths mix without ceremony and JSON data converts directly into `int`, `float`, `str`, and `bool`.
 
 ## Primitives and Fluid Numeric Families
 
@@ -10,17 +10,17 @@ The canonical text type is `str`. Standard numeric types are 64 bit `int` and `f
 - **Floating-point family:** `float` (`float64`), `float32`, `float64`
 - **Other primitives:** `bool`, `nil`
 
-Within the same numeric family, widths and signedness interoperate without mandatory cast ceremony: everyday application code simply writes `int`, `float`, and `str`, and fixed-width fields (`uint8`, `int4`, `int32`, `float32`) mix seamlessly with `int` or `float` inside their own family. Across distinct numeric domains (`int <-> float`), conversions must be explicit so fractional truncation or domain changes are always visible in source code.
+Within the same numeric family, widths and signedness interoperate without mandatory cast ceremony: everyday application code simply writes `int`, `float`, and `str`, and fixed-width fields (`uint8`, `int4`, `int32`, `float32`) mix directly with `int` or `float` inside their own family. Across distinct numeric domains (`int <-> float`), conversions must be explicit so fractional truncation or domain changes are always visible in source code.
 
 Numeric literals support `_` separators (`1_000_000`) and `0b`, `0o`, `0x` bases.
 
 ## Type Casting and Runtime Type Checking (`as`, `as?`, `is`)
 
-`up` and `upx` provide three explicit type operators with identical static and runtime rules:
+`up` and `upx` provide 3 explicit type operators with identical static and runtime rules:
 
-- `expr as T` — **checked cast / explicit conversion**. Succeeds with zero boxing when valid; throws a catchable `Error` at runtime if a checked downcast, string parse, optional unwrap, or `Json` extraction fails.
-- `expr as? T` — **safe cast**. Always returns `T?`, producing `nil` instead of throwing when a downcast, string parse, non-finite float-to-int conversion, or `Json` extraction does not match.
-- `expr is T` — **runtime type check**. Returns `bool` and narrows local variables inside `if x is Derived { ... }`.
+- `expr as T`: **checked cast / explicit conversion**. Succeeds with zero boxing when valid; throws a catchable `Error` at runtime if a checked downcast, string parse, optional unwrap, or `Json` extraction fails.
+- `expr as? T`: **safe cast**. Always returns `T?`, producing `nil` instead of throwing when a downcast, string parse, non-finite float-to-int conversion, or `Json` extraction does not match.
+- `expr is T`: **runtime type check**. Returns `bool` and narrows local variables inside `if x is Derived { ... }`.
 
 ### Conversion and Casting Matrix
 
@@ -30,7 +30,7 @@ Numeric literals support `_` separators (`1_000_000`) and `0b`, `0o`, `0x` bases
 | Float family <-> Float family (`float`, `float32`, `float64`) | Yes | `as float32`, `as float` | Fluid by default; `as float32` rounds to IEEE-754 binary32 |
 | `int` <-> `float` (cross numeric domain) | **No** (`E_TYPE_MISMATCH`) | `x as float`, `y as int`, `y as? int` | Explicit conversion; `float as int` truncates toward zero; `as? int` returns `nil` for `NaN`/`Inf` |
 | Primitives <-> `str` / `bool` | **No** (`E_TYPE_MISMATCH`) | `x as str`, `s as int`, `s as? int`, `x as bool` | Strict full-string parsing for `str -> int/float`; `as?` returns `nil` on invalid input |
-| `Derived` -> `Base` (class upcast) | **Yes** (zero-cost) | `d as Base` | Prefix-compatible struct layout; zero runtime cost |
+| `Derived` -> `Base` (class upcast) | **Yes** (no runtime cost) | `d as Base` | Prefix-compatible struct layout; 0 runtime cost |
 | `Base` -> `Derived` (class downcast) | **No** (`E_TYPE_MISMATCH`) | `b as Derived`, `b as? Derived` | Verifies runtime `type_id` via static parent table; zero boxing |
 | `ClassA` -> unrelated `ClassB` | **No** (`E_TYPE_MISMATCH`) | **Compile error** (`E_INVALID_CAST`) | Disjoint single-inheritance classes are rejected statically |
 | `Json` -> `int` / `float` / `str` / `bool` | **No** (`E_TYPE_MISMATCH`) | `doc["k"] as T`, `doc["k"] as? T` | Checks runtime JSON kind once at the boundary; extracted values are native unboxed scalars |
@@ -187,7 +187,7 @@ typed: Map<{a: int, b: int}> = {a: 10, b: 20}
 p: Point = {x: 3, y: 4}
 ```
 
-## First-Class `enum` and `Weak<T>`
+## Built-in `enum` and `Weak<T>`
 
 `enum` is a statement usable both at module level and inside local blocks. Values default to auto-incrementing integers (`0, 1, 2, ...`) and can assign explicit integer or `str` values:
 
@@ -232,7 +232,7 @@ func maxOf<T>(a: T, b: T) -> T where T: Comparable {
 
 Generics are [monomorphized](https://en.wikipedia.org/wiki/Monomorphization) at compile time so there is no boxing overhead.
 
-## Type Expressions: Unions, `Pick`, `Omit`, and `&`
+## Unions, `Pick`, `Omit`, and `&` Type Expressions
 
 You can name and compose types with `type`:
 

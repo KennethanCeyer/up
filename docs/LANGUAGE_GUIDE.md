@@ -39,7 +39,7 @@ class Dog : Animal {
 ```
 
 - **Prefix-Compatible Layout:** `Derived` inherits all fields of `Base` at identical struct offsets, followed by its own fields.
-- **Subtype Verification & Explicit Downcasting (`as`, `as?`, `is`):** Upcasting (`Derived -> Base` and `Base?`) is implicit and zero-cost. Downcasting (`Base -> Derived`) requires an explicit checked cast (`pet as Dog`, throwing a catchable `Error` on mismatch), a safe optional cast (`pet as? Dog` -> `Dog?`), or a runtime type check (`if pet is Dog { ... }`) with automatic flow-sensitive narrowing. Unrelated class casts (`Cat as Dog`) are rejected at compile time with `E_INVALID_CAST`.
+- **Subtype Verification & Explicit Downcasting (`as`, `as?`, `is`):** Upcasting (`Derived -> Base` and `Base?`) is implicit with no runtime overhead. Downcasting (`Base -> Derived`) requires an explicit checked cast (`pet as Dog`, throwing a catchable `Error` on mismatch), a safe optional cast (`pet as? Dog` -> `Dog?`), or a runtime type check (`if pet is Dog { ... }`) with automatic flow-sensitive narrowing. Unrelated class casts (`Cat as Dog`) are rejected at compile time with `E_INVALID_CAST`.
 - **Dynamic Dispatch:** Calling an overridden method on a `Base`-typed reference dispatches via an inline LLVM `switch` on the object's runtime `type_id`. Methods without overrides compile to direct static calls.
 - **Constructor & Destructor Chaining:** `super(...)` delegates initialization to the parent class inside `func init(...)`. `super.method(...)` invokes the parent implementation statically. On teardown, `deinit()` chains automatically from subclass to base class.
 
@@ -121,7 +121,7 @@ acc = Accum(10)            # inferred as Accum<int>
 
 Functions that omit parameter types (`func double(x) { return x + x }`) automatically specialize per call-site argument types.
 
-## 5. Concurrency: `UpFlow<T>`, `FlowGroup`, `Pipe`, `CancelToken`, `Side<T>`, and Pipeline Error Handling
+## 5. Concurrency (`UpFlow<T>`, `FlowGroup`, `Pipe`, `CancelToken`, `Side<T>`)
 
 - **`up fn(args...)` -> `UpFlow<R>`:** Launches a parallel execution flow with Kotlin-style fluent chaining and structured error handling:
   - `up compute(4).then { it + 2 }.pipe_to(p).then { it * 2 }.down()`
@@ -141,7 +141,7 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
   - Null-coalescing (Elvis): both `opt ?: fallback` and `opt ?? fallback` unwrap `T?` to `T` and evaluate `fallback` only when the left side is `nil`.
   - Conditional ternary: `cond ? thenExpr : elseExpr` (short-circuiting, right-associative, supports numeric promotion and optional `nil` branches).
   - Immutable bindings (`const`): both block-local `const limit = 100` and module-level `const MAX_CONN: int = 1024`; reassignment is rejected at compile time with `E_CONST_MUT`.
-- **First-Class `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, str>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
+- **Built-in `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, str>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
 - **Native Ergonomic `Atomic`:** Direct operators (`a += 1`, `a -= 1`, `a |= mask`, `a &= mask`, `a ^= mask`, `a = 0`, `print(a)`) compiled directly to LLVM `atomicrmw`/`store atomic`, plus `.load()`, `.get()`, `.inc()`, `.dec()`, `.min()`, `.max()`, `.swap()`, `.cas()`.
 - **Hardware SIMD & Superscalar ILP Acceleration (`runtime/accel_simd.ll`, `@`, `accel`, `Simd`):**
   - Direct list-native SIMD & 16 wide superscalar FMA on `[float]` (4 independent `<4 x double>` accumulators to saturate CPU execution ports): `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.div(b)`, `.scale(s)`, `.fma(b, c)`, `.abs()`, `.sqrt()`, `.clamp(lo, hi)`, `.norm()`, `.relu()`, `.softmax()`, `.sigmoid()`.

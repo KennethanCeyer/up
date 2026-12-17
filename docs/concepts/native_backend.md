@@ -1,6 +1,6 @@
 # Built-In `-O0` Native Backend and Linker
 
-Starting with `v0.3.0`, `up` includes a zero-dependency `-O0` native backend and in-process linker written in `up`. For eligible development runs and debug builds (`up run`, `up build -O0`), the compiler lowers the type-checked and borrow-checked AST directly into x86-64 or ARM64 machine code and links a standalone executable in memory without invoking `libLLVM`, `lld`, `zig`, or `clang`.
+When you run `up run` or `up build -O0`, `up` can compile programs directly into standalone executables in milliseconds without invoking LLVM or an external linker. Starting with `v0.3.0`, this built-in `-O0` native backend and in-process linker are written in `up` itself, lowering the type-checked and borrow-checked AST straight into x86-64 or ARM64 machine code and linking in memory without `libLLVM`, `lld`, `zig`, or `clang`.
 
 ## Quick Usage
 
@@ -33,7 +33,7 @@ backend: native-o0 (x86-64 + arm64 direct emitter & ELF/Mach-O/PE linker) + embe
 | --- | --- | --- | --- |
 | `x86_64-linux` | x86-64 | Static ELF64 (`ET_EXEC`) | Direct Linux syscalls (`write`, `exit_group`) |
 | `aarch64-linux` | ARM64 | Static ELF64 (`ET_EXEC`) | Direct Linux syscalls (`write`, `exit_group`) |
-| `aarch64-macos` | ARM64 (Apple Silicon) | Signed Mach-O 64-bit (`MH_EXECUTE`) | Darwin syscalls, `libSystem.B.dylib`, in-process SHA-256 `LC_CODE_SIGNATURE` |
+| `aarch64-macos` | ARM64 (Apple Silicon) | Signed 64 bit Mach-O (`MH_EXECUTE`) | Darwin syscalls, `libSystem.B.dylib`, in-process SHA-256 `LC_CODE_SIGNATURE` |
 | `x86_64-windows` | x86-64 | PE32+ console executable | `KERNEL32.dll` IAT (`GetStdHandle`, `WriteFile`, `ExitProcess`), ASLR-safe RIP-relative addressing |
 | `*.o` | x86-64 / ARM64 | Relocatable ELF64 (`ET_REL`) | Standard `.text`, `.rodata`, `.symtab`, `.strtab`, and `.shstrtab` sections |
 
@@ -46,8 +46,8 @@ The native `-O0` pipeline lives in 5 compiler modules under `src/`:
 | [`src/native_ir.up`](../../src/native_ir.up) | Eligibility analyzer and AST lowering to compact stack-and-slot Native IR (`NbOp`, `NbFunc`, `NbProgram`) |
 | [`src/native_obj.up`](../../src/native_obj.up) | Shared in-memory `NbObject`, relocation records (`NbRelocKind`), `.rodata` interning, and little/big-endian buffer helpers |
 | [`src/native_x64.up`](../../src/native_x64.up) | Direct x86-64 machine-code emitter (integer ALU, SSE2 `f64`, RIP-relative strings, traps, and formatting helpers) |
-| [`src/native_arm64.up`](../../src/native_arm64.up) | Direct AArch64 machine-code emitter (64-bit ALU, scalar FP, `ADRP` + `ADD` PC-relative addressing, and formatting helpers) |
-| [`src/native_link.up`](../../src/native_link.up) | Multi-object merger, relocation resolver, ELF64 / Mach-O 64-bit / PE32+ linkers, and binary-safe SHA-256 ad-hoc signing |
+| [`src/native_arm64.up`](../../src/native_arm64.up) | Direct AArch64 machine-code emitter (64 bit ALU, scalar FP, `ADRP` + `ADD` PC-relative addressing, and formatting helpers) |
+| [`src/native_link.up`](../../src/native_link.up) | Multi-object merger, relocation resolver, ELF64 / 64 bit Mach-O / PE32+ linkers, and binary-safe SHA-256 ad-hoc signing |
 
 ## Measured `-O0` Speedup and Memory Reduction
 
