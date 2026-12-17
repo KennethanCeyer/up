@@ -12,6 +12,7 @@ import lexFile, lexFileWithDiags from lexer
 import Node from ast
 import Parser from parser
 import Diag, diagDedup from diag
+import IncModEntry, IncGraphStats, incLoadOrLexModule, incUpdateAndAnalyzeGraph from inc_cache
 import PkgLockData, pkgReadLockfile, pkgIsRemoteSpec, pkgResolveCacheDir, pkgStripTrailingSlash, pkgCanonPath, pkgParseManifestDepsScoped from pkgmgr
 
 func loaderIsStdlib(modPath: str) -> bool {
@@ -867,7 +868,13 @@ func loaderCollectDepsCtx(
     diags: List<Diag>,
     importTargets: Map<str, str>,
     fileOwnerPkg: Map<str, str>,
-    fileCanonPath: Map<str, str>
+    fileCanonPath: Map<str, str>,
+    modPaths: List<str>,
+    modSrcHashes: Map<str, str>,
+    modSigHashes: Map<str, str>,
+    modFromCache: Map<str, int>,
+    modDeps: Map<str, List<str>>,
+    noCache: bool
 ) -> nil {
     curDir = loaderDirOf(curFile)
     refs = loaderScanImportRefs(curUnit.toks)
@@ -903,25 +910,39 @@ func loaderCollectDepsCtx(
         fileOwnerPkg[canonTarget] = targetOwner
         fileOwnerPkg[target] = targetOwner
         curUnit.edges.push(LoaderImportEdge(mp, targetOwner, rf.isSelective, rf.names))
+        if !modDeps.has(curUnit.canonPath) { modDeps[curUnit.canonPath] = List<str>() }
+        modDeps[curUnit.canonPath].push(canonTarget)
         if visited.has(canonTarget) { continue }
         visited[canonTarget] = 1
         subSrc = file.readAll(target)
         sources[target] = subSrc
-        subRes = lexFileWithDiags(subSrc, target, 1, 1, 0)
-        for di in range(len(subRes.diags)) {
-            diags.push(subRes.diags[di])
+        subEnt = incLoadOrLexModule(canonTarget, target, subSrc, noCache)
+        modPaths.push(canonTarget)
+        modSrcHashes[canonTarget] = subEnt.srcHash
+        modSigHashes[canonTarget] = subEnt.sigHash
+        if subEnt.fromCache { modFromCache[canonTarget] = 1 } else { modFromCache[canonTarget] = 0 }
+        for di in range(len(subEnt.diags)) {
+            diags.push(subEnt.diags[di])
         }
-        subUnit = LoaderUnit(canonTarget, targetOwner, subRes.toks)
-        loaderCollectDepsCtx(target, rootDir, ctx, visited, units, subUnit, sources, diags, importTargets, fileOwnerPkg, fileCanonPath)
+        subUnit = LoaderUnit(canonTarget, targetOwner, subEnt.toks)
+        loaderCollectDepsCtx(target, rootDir, ctx, visited, units, subUnit, sources, diags, importTargets, fileOwnerPkg, fileCanonPath, modPaths, modSrcHashes, modSigHashes, modFromCache, modDeps, noCache)
         units.push(subUnit)
     }
 }
 
 func loaderParseWithImports(entryPath: str, entrySrc: str) -> Parser {
-    return loaderParseWithExtra(entryPath, entrySrc, "", "")
+    return loaderParseWithExtraOpt(entryPath, entrySrc, "", "", false)
+}
+
+func loaderParseWithImportsOpt(entryPath: str, entrySrc: str, noCache: bool) -> Parser {
+    return loaderParseWithExtraOpt(entryPath, entrySrc, "", "", noCache)
 }
 
 func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSrc: str) -> Parser {
+    return loaderParseWithExtraOpt(entryPath, entrySrc, extraPath, extraSrc, false)
+}
+
+func loaderParseWithExtraOpt(entryPath: str, entrySrc: str, extraPath: str, extraSrc: str, noCache: bool) -> Parser {
     rootDir = loaderDirOf(entryPath)
     ctx = LoaderPkgCtx(rootDir)
     canonEntry = loaderCanonPath(entryPath)
@@ -935,9 +956,18 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
     fileCanonPath = Map<str, str>()
     lexDiags = List<Diag>()
     units = List<LoaderUnit>()
-    eres = lexFileWithDiags(entrySrc, entryPath, 1, 1, 0)
-    for di in range(len(eres.diags)) {
-        lexDiags.push(eres.diags[di])
+    modPaths = List<str>()
+    modSrcHashes = Map<str, str>()
+    modSigHashes = Map<str, str>()
+    modFromCache = Map<str, int>()
+    modDeps = Map<str, List<str>>()
+    eEnt = incLoadOrLexModule(canonEntry, entryPath, entrySrc, noCache)
+    modPaths.push(canonEntry)
+    modSrcHashes[canonEntry] = eEnt.srcHash
+    modSigHashes[canonEntry] = eEnt.sigHash
+    if eEnt.fromCache { modFromCache[canonEntry] = 1 } else { modFromCache[canonEntry] = 0 }
+    for di in range(len(eEnt.diags)) {
+        lexDiags.push(eEnt.diags[di])
     }
     entryOwner = ctx.ownerIdOf(rootDir)
     fileCanonPath[entryPath] = canonEntry
@@ -949,8 +979,9 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
         fileCanonPath[extraPath] = extraPath
         fileOwnerPkg[extraPath] = "<internal>"
     }
-    entryUnit = LoaderUnit(canonEntry, entryOwner, eres.toks)
-    loaderCollectDepsCtx(entryPath, rootDir, ctx, visited, units, entryUnit, sources, lexDiags, importTargets, fileOwnerPkg, fileCanonPath)
+    entryUnit = LoaderUnit(canonEntry, entryOwner, eEnt.toks)
+    loaderCollectDepsCtx(entryPath, rootDir, ctx, visited, units, entryUnit, sources, lexDiags, importTargets, fileOwnerPkg, fileCanonPath, modPaths, modSrcHashes, modSigHashes, modFromCache, modDeps, noCache)
+    incStats = incUpdateAndAnalyzeGraph(canonEntry, modPaths, modSrcHashes, modSigHashes, modFromCache, modDeps, noCache)
 
     # Apply multi-version isolation across all collected units + entry unit (zero-cost no-op when no collisions)
     allUnits = List<LoaderUnit>()
@@ -982,6 +1013,11 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
     p.importTargets = importTargets
     p.fileOwnerPkg = fileOwnerPkg
     p.fileCanonPath = fileCanonPath
+    p.incModsTotal = incStats.totalMods
+    p.incModsCached = incStats.cachedMods
+    p.incBodyOnlyEdits = incStats.bodyOnlyEdits
+    p.incSigChanged = incStats.sigChangedMods
+    p.incAffectedMods = incStats.affectedMods
     p.parseProgram()
     if len(lexDiags) > 0 {
         merged = List<Diag>()

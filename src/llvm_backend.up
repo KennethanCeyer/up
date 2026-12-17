@@ -88,6 +88,9 @@ func llvmDisposeErrorMessage(msg: Ptr) -> nil
 @c.extern(lib = "__up_llvm__", sym = "LLVMTargetMachineEmitToFile")
 func llvmEmitToFile(tm: Ptr, mod: Ptr, filename: str, codegenKind: int32, outErr: Ptr) -> int32
 
+@c.extern(lib = "__up_llvm__", sym = "LLVMWriteBitcodeToFile")
+func llvmWriteBitcodeToFile(mod: Ptr, path: str) -> int32
+
 @c.extern(lib = "__up_llvm__", sym = "LLVMInitializeX86TargetInfo")
 func llvmInitX86TargetInfo() -> nil
 
@@ -448,6 +451,11 @@ func llvmHasInprocLld() -> bool {
     return c.getGlobal(202).addr() == 1
 }
 
+func llvmHasThinLto() -> bool {
+    if !llvmHasInprocLld() { return false }
+    return c.hasSym("__up_llvm__", "LLVMWriteBitcodeToFile")
+}
+
 func llvmBackendMode() -> str {
     hasLlvm = llvmBackendInit()
     hasLld = c.getGlobal(202).addr() == 1
@@ -544,7 +552,7 @@ func llvmOptToPassPipeline(optLevel: str) -> str {
 
 # === In-process LLVM 18 IR -> Object File compilation (thread-safe per call) ===
 
-func llvmCompileIrToObj(ir: str, outObjPath: str, optLevel: str, target: str) -> int {
+func llvmCompileIrToObjEx(ir: str, outObjPath: str, optLevel: str, target: str, thinLto: bool) -> int {
     if !llvmBackendInit() {
         return -2
     }
@@ -620,6 +628,13 @@ func llvmCompileIrToObj(ir: str, outObjPath: str, optLevel: str, target: str) ->
 
     # Run LLVM 18 New Pass Manager pipeline in-process (skip at -O0 for fast compile times)
     pipeline = llvmOptToPassPipeline(optLevel)
+    if thinLto && optLevel != "0" {
+        if optLevel == "3" { pipeline = "thinlto-pre-link<O3>" }
+        else if optLevel == "1" { pipeline = "thinlto-pre-link<O1>" }
+        else if optLevel == "s" { pipeline = "thinlto-pre-link<Os>" }
+        else if optLevel == "z" { pipeline = "thinlto-pre-link<Oz>" }
+        else { pipeline = "thinlto-pre-link<O2>" }
+    }
     if pipeline != "" {
         popts = llvmCreatePassBuilderOptions()
         if optLevel == "3" {
@@ -647,18 +662,29 @@ func llvmCompileIrToObj(ir: str, outObjPath: str, optLevel: str, target: str) ->
         }
     }
 
-    errSlot.ptr().writeI64(0, 0)
-    erc = llvmEmitToFile(tm, mod, outObjPath, 1, errSlot.ptr())
-    if erc != 0 {
-        ep = errSlot.ptr().readPtr(0)
-        if !ep.isNull() {
-            io.eprintln("up: embedded LLVM object emit error: " + ep.readStr())
-            llvmDisposeMessage(ep)
+    if thinLto {
+        brc = llvmWriteBitcodeToFile(mod, outObjPath)
+        if brc != 0 {
+            io.eprintln("up: embedded LLVM ThinLTO bitcode write error: " + outObjPath)
+            llvmDisposeTargetMachine(tm)
+            llvmDisposeModule(mod)
+            llvmContextDispose(ctx)
+            return 1
         }
-        llvmDisposeTargetMachine(tm)
-        llvmDisposeModule(mod)
-        llvmContextDispose(ctx)
-        return 1
+    } else {
+        errSlot.ptr().writeI64(0, 0)
+        erc = llvmEmitToFile(tm, mod, outObjPath, 1, errSlot.ptr())
+        if erc != 0 {
+            ep = errSlot.ptr().readPtr(0)
+            if !ep.isNull() {
+                io.eprintln("up: embedded LLVM object emit error: " + ep.readStr())
+                llvmDisposeMessage(ep)
+            }
+            llvmDisposeTargetMachine(tm)
+            llvmDisposeModule(mod)
+            llvmContextDispose(ctx)
+            return 1
+        }
     }
 
     llvmDisposeTargetMachine(tm)
@@ -668,6 +694,15 @@ func llvmCompileIrToObj(ir: str, outObjPath: str, optLevel: str, target: str) ->
         _ = llvmGlibcMallocTrim(0)
     }
     return 0
+}
+
+func llvmCompileIrToObj(ir: str, outObjPath: str, optLevel: str, target: str) -> int {
+    return llvmCompileIrToObjEx(ir, outObjPath, optLevel, target, false)
+}
+
+func llvmCompileIrToThinLtoBitcode(ir: str, outBcPath: str, optLevel: str, target: str) -> int {
+    if !llvmHasThinLto() { return -2 }
+    return llvmCompileIrToObjEx(ir, outBcPath, optLevel, target, true)
 }
 
 # === Minimal pure-LLVM-IR Linux CRT stubs (zero crt1.o / libc-dev dependency!) ===
@@ -926,6 +961,10 @@ func llvmBuildLinuxLinkArgs(crtObj: str, objPaths: List<str>, outPath: str, shar
 # Returns 0 on success, >0 on linker error, -2 if target requires external driver fallback.
 
 func llvmLinkObjects(cdir: str, objPaths: List<str>, outPath: str, target: str, sharedLib: bool, debugSym: bool, stackSz: str) -> int {
+    return llvmLinkObjectsEx(cdir, objPaths, outPath, target, sharedLib, debugSym, stackSz, false)
+}
+
+func llvmLinkObjectsEx(cdir: str, objPaths: List<str>, outPath: str, target: str, sharedLib: bool, debugSym: bool, stackSz: str, useThinLto: bool) -> int {
     # External extra objects with driver-only flags (e.g. -Wl,...) use external driver
     extraObjs = os.env("UP_EXTRA_OBJS")
     if extraObjs != "" {
@@ -970,6 +1009,12 @@ func llvmLinkObjects(cdir: str, objPaths: List<str>, outPath: str, target: str, 
         }
         compatObj = llvmEnsureCompatObj(cdir, rtDir + "/macos_compat.ll", target)
         args = ["ld64.lld", "-arch", arch, "-platform_version", "macos", "14.0.0", "14.0.0", "-dead_strip"]
+        if useThinLto {
+            ltoCache = cdir + "/thinlto-cache"
+            file.mkdirAll(ltoCache)
+            args.push("-cache_path_lto")
+            args.push(ltoCache)
+        }
         if sharedLib {
             args.push("-dylib")
         } else {
@@ -1001,6 +1046,11 @@ func llvmLinkObjects(cdir: str, objPaths: List<str>, outPath: str, target: str, 
         if crtObj == "" { return 1 }
 
         args = ["lld-link", "/machine:x64", "/subsystem:console", "/stack:16777216", "/opt:ref", "/nologo", "/include:_tls_used"]
+        if useThinLto {
+            ltoCache = cdir + "/thinlto-cache"
+            file.mkdirAll(ltoCache)
+            args.push("/lldltocache:" + ltoCache)
+        }
         if sharedLib {
             args.push("/dll")
         } else {
@@ -1062,5 +1112,10 @@ func llvmLinkObjects(cdir: str, objPaths: List<str>, outPath: str, target: str, 
         if crtObj == "" { return 1 }
     }
     args = llvmBuildLinuxLinkArgs(crtObj, objPaths, outPath, sharedLib, debugSym, dynLinker, rlibs)
+    if useThinLto {
+        ltoCache = cdir + "/thinlto-cache"
+        file.mkdirAll(ltoCache)
+        args.push("--thinlto-cache-dir=" + ltoCache)
+    }
     return llvmInvokeLld(0, args)
 }

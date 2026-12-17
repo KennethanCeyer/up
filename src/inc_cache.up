@@ -1,0 +1,443 @@
+# Self-hosted up compiler (v0.4.0): Incremental per-module AST/token & exported type-signature cache.
+# Caches lexed tokens and exported interface signatures per source file under `<cacheDir>/v04_mods/`
+# and tracks module dependency graphs under `<cacheDir>/v04_graphs/` so body-only edits avoid
+# re-lexing unchanged modules and only recompile affected compilation units.
+
+import os
+import file
+import crypto
+import Tok, TokKind from token
+import Diag from diag
+import lexFileWithDiags from lexer
+
+class IncModEntry {
+    canonPath: str
+    srcHash: str
+    sigHash: str
+    toks: List<Tok>
+    fromCache: bool
+    diags: List<Diag>
+
+    func init(cp: str, sh: str, sigh: str, toks: List<Tok>, fc: bool, ds: List<Diag>) {
+        this.canonPath = cp
+        this.srcHash = sh
+        this.sigHash = sigh
+        this.toks = toks
+        this.fromCache = fc
+        this.diags = ds
+    }
+}
+
+class IncGraphStats {
+    totalMods: int
+    cachedMods: int
+    bodyOnlyEdits: int
+    sigChangedMods: int
+    affectedMods: int
+
+    func init() {
+        this.totalMods = 0
+        this.cachedMods = 0
+        this.bodyOnlyEdits = 0
+        this.sigChangedMods = 0
+        this.affectedMods = 0
+    }
+}
+
+func incEscapeVal(s: str) -> str {
+    sb = StrBuf()
+    n = len(s)
+    i = 0
+    while i < n {
+        b = s.byteAt(i)
+        if b == 92 {
+            sb.append("\\\\")
+        } else if b == 10 {
+            sb.append("\\n")
+        } else if b == 13 {
+            sb.append("\\r")
+        } else if b == 9 {
+            sb.append("\\t")
+        } else {
+            sb.appendByte(byte(b))
+        }
+        i += 1
+    }
+    return sb.str()
+}
+
+func incUnescapeVal(s: str) -> str {
+    sb = StrBuf()
+    n = len(s)
+    i = 0
+    while i < n {
+        b = s.byteAt(i)
+        if b == 92 && i + 1 < n {
+            nb = s.byteAt(i + 1)
+            if nb == 110 { sb.appendByte(byte(10)); i += 2; continue }
+            if nb == 114 { sb.appendByte(byte(13)); i += 2; continue }
+            if nb == 116 { sb.appendByte(byte(9)); i += 2; continue }
+            if nb == 92 { sb.appendByte(byte(92)); i += 2; continue }
+        }
+        sb.appendByte(byte(b))
+        i += 1
+    }
+    return sb.str()
+}
+
+func incCacheRoot() -> str {
+    envD = os.env("UP_CACHE_DIR")
+    if envD != "" {
+        d = envD.replace("\\", "/")
+        file.mkdirAll(d)
+        return d
+    }
+    base = os.env("TEMP")
+    if base == "" { base = os.env("TMP") }
+    if base == "" { base = os.env("TMPDIR") }
+    if base == "" { base = "/tmp" }
+    norm = base.replace("\\", "/")
+    while len(norm) > 1 && norm.endsWith("/") {
+        norm = norm.slice(0, len(norm) - 1)
+    }
+    userTag = os.env("USER")
+    if userTag == "" { userTag = os.env("LOGNAME") }
+    if userTag == "" { userTag = os.env("USERNAME") }
+    suffix = "up-selfhost-cache"
+    if userTag != "" {
+        clean = StrBuf()
+        for i in range(len(userTag)) {
+            b = userTag.byteAt(i)
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 {
+                clean.appendByte(byte(b))
+            }
+        }
+        if len(clean.str()) > 0 { suffix = "up-selfhost-cache-" + clean.str() }
+    }
+    d = norm + "/" + suffix
+    file.mkdirAll(d)
+    return d
+}
+
+func incModCacheDir() -> str {
+    d = incCacheRoot() + "/v04_mods"
+    file.mkdirAll(d)
+    return d
+}
+
+func incGraphCacheDir() -> str {
+    d = incCacheRoot() + "/v04_graphs"
+    file.mkdirAll(d)
+    return d
+}
+
+func incComputeSigHash(toks: List<Tok>) -> str {
+    """Compute a deterministic SHA-256 digest of a module's exported interface signatures, ignoring function/method bodies."""
+    sb = StrBuf()
+    n = len(toks)
+    depth = 0
+    inClassDepth = -1
+    inEnumDepth = -1
+    skipBodyDepth = -1
+    expectClassBrace = false
+    expectEnumBrace = false
+    expectFuncBody = false
+    i = 0
+    while i < n {
+        tk = toks[i].kind
+        tv = toks[i].val
+        if tk == TokKind.EOF { break }
+
+        if tk == TokKind.LBrace {
+            depth += 1
+            if expectClassBrace {
+                inClassDepth = depth
+                expectClassBrace = false
+                sb.append("{")
+            } else if expectEnumBrace {
+                inEnumDepth = depth
+                expectEnumBrace = false
+                sb.append("{")
+            } else if expectFuncBody {
+                skipBodyDepth = depth
+                expectFuncBody = false
+            } else if skipBodyDepth < 0 {
+                sb.append("{")
+            }
+            i += 1
+            continue
+        }
+        if tk == TokKind.RBrace {
+            if skipBodyDepth == depth {
+                skipBodyDepth = -1
+                sb.append(";")
+            } else if inClassDepth == depth {
+                inClassDepth = -1
+                sb.append("}")
+            } else if inEnumDepth == depth {
+                inEnumDepth = -1
+                sb.append("}")
+            } else if skipBodyDepth < 0 {
+                sb.append("}")
+            }
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+
+        if skipBodyDepth >= 0 {
+            i += 1
+            continue
+        }
+
+        if depth == 0 && tk == TokKind.KwTest {
+            expectFuncBody = true
+            i += 1
+            while i < n && toks[i].kind != TokKind.LBrace && toks[i].kind != TokKind.FatArrow && toks[i].kind != TokKind.EOF {
+                i += 1
+            }
+            if i < n && toks[i].kind == TokKind.FatArrow {
+                expectFuncBody = false
+                testLn = toks[i].line
+                i += 1
+                while i < n && toks[i].line == testLn && toks[i].kind != TokKind.EOF {
+                    i += 1
+                }
+            }
+            continue
+        }
+
+        if depth == 0 && (tk == TokKind.KwClass || tk == TokKind.KwInterface) {
+            expectClassBrace = true
+            sb.append(str(tk) + ":" + tv + " ")
+            i += 1
+            continue
+        }
+        if depth == 0 && tk == TokKind.KwEnum {
+            expectEnumBrace = true
+            sb.append(str(tk) + ":" + tv + " ")
+            i += 1
+            continue
+        }
+        if (depth == 0 || (inClassDepth > 0 && depth == inClassDepth)) && tk == TokKind.KwFunc {
+            expectFuncBody = true
+            sb.append("fn:")
+            i += 1
+            continue
+        }
+        if expectFuncBody && tk == TokKind.FatArrow {
+            expectFuncBody = false
+            sb.append(";")
+            arrLn = toks[i].line
+            i += 1
+            while i < n && toks[i].line == arrLn && toks[i].kind != TokKind.EOF {
+                i += 1
+            }
+            continue
+        }
+
+        sb.append(str(tk) + ":" + tv + " ")
+        i += 1
+    }
+    return crypto.sha256("upsig_v1|" + sb.str())
+}
+
+func incSerializeMod(srcHash: str, sigHash: str, toks: List<Tok>) -> str {
+    sb = StrBuf()
+    sb.append("UPMOD1\t" + srcHash + "\t" + sigHash + "\t" + str(len(toks)) + "\n")
+    for i in range(len(toks)) {
+        t = toks[i]
+        sb.append(str(t.kind))
+        sb.append("\t")
+        sb.append(str(t.line))
+        sb.append("\t")
+        sb.append(str(t.col))
+        sb.append("\t")
+        sb.append(str(t.startByte))
+        sb.append("\t")
+        sb.append(str(t.endByte))
+        sb.append("\t")
+        sb.append(incEscapeVal(t.val))
+        sb.append("\n")
+    }
+    return sb.str()
+}
+
+func incDeserializeMod(raw: str, displayPath: str, expectedSrcHash: str) -> IncModEntry? {
+    lines = raw.split("\n")
+    if len(lines) < 2 { return nil }
+    hdr = lines[0].split("\t")
+    if len(hdr) < 4 || hdr[0] != "UPMOD1" { return nil }
+    if hdr[1] != expectedSrcHash { return nil }
+    sigHash = hdr[2]
+    expectedCount = hdr[3].toInt()
+    if expectedCount <= 0 { return nil }
+    toks = List<Tok>()
+    i = 1
+    while i < len(lines) && len(toks) < expectedCount {
+        ln = lines[i]
+        i += 1
+        if ln == "" { continue }
+        parts = ln.split("\t")
+        if len(parts) < 6 { return nil }
+        k = parts[0].toInt()
+        lnum = parts[1].toInt()
+        cnum = parts[2].toInt()
+        sbyte = parts[3].toInt()
+        ebyte = parts[4].toInt()
+        val = incUnescapeVal(parts[5])
+        toks.push(Tok(k, val, lnum, cnum, sbyte, ebyte, displayPath))
+    }
+    if len(toks) != expectedCount { return nil }
+    return IncModEntry(displayPath, expectedSrcHash, sigHash, toks, true, List<Diag>())
+}
+
+func incLoadOrLexModule(canonPath: str, displayPath: str, src: str, noCache: bool) -> IncModEntry {
+    """Load a cached token stream + interface signature hash for `canonPath`, or lex & persist on cache miss."""
+    srcHash = crypto.sha256(src)
+    useCache = !noCache && os.env("UP_NO_INC_CACHE") != "1" && canonPath != ""
+    cachePath = ""
+    if useCache {
+        cdir = incModCacheDir()
+        key = crypto.sha256("upmod_v1|" + canonPath + "|" + srcHash).slice(0, 24)
+        cachePath = cdir + "/m_" + key + ".upmod"
+        if file.exists(cachePath) {
+            raw = file.readAll(cachePath)
+            cached = incDeserializeMod(raw, displayPath, srcHash)
+            if cached.isSome() {
+                ent = cached.expect("inc mod")
+                ent.canonPath = canonPath
+                return ent
+            }
+        }
+    }
+    res = lexFileWithDiags(src, displayPath, 1, 1, 0)
+    sigHash = incComputeSigHash(res.toks)
+    if useCache && cachePath != "" && len(res.diags) == 0 {
+        tmpPath = cachePath + "." + str(os.pid()) + ".tmp"
+        file.writeAll(tmpPath, incSerializeMod(srcHash, sigHash, res.toks))
+        if file.exists(cachePath) { file.remove(cachePath) }
+        file.rename(tmpPath, cachePath)
+    }
+    return IncModEntry(canonPath, srcHash, sigHash, res.toks, false, res.diags)
+}
+
+func incUpdateAndAnalyzeGraph(
+    canonEntry: str,
+    modPaths: List<str>,
+    modSrcHashes: Map<str, str>,
+    modSigHashes: Map<str, str>,
+    modFromCache: Map<str, int>,
+    modDeps: Map<str, List<str>>,
+    noCache: bool
+) -> IncGraphStats {
+    """Compare current module graph against the previous `.upgraph` snapshot, compute minimal invalidated units, and persist the updated graph."""
+    st = IncGraphStats()
+    st.totalMods = len(modPaths)
+    for i in range(len(modPaths)) {
+        mp = modPaths[i]
+        if modFromCache.has(mp) && modFromCache[mp] == 1 {
+            st.cachedMods += 1
+        }
+    }
+    if noCache || os.env("UP_NO_INC_CACHE") == "1" || canonEntry == "" {
+        st.affectedMods = st.totalMods
+        return st
+    }
+
+    gdir = incGraphCacheDir()
+    gkey = crypto.sha256("upgraph_v1|" + canonEntry).slice(0, 24)
+    gpath = gdir + "/g_" + gkey + ".upgraph"
+
+    prevSrc = Map<str, str>()
+    prevSig = Map<str, str>()
+    if file.exists(gpath) {
+        lines = file.readAll(gpath).split("\n")
+        for li in range(len(lines)) {
+            ln = lines[li]
+            if ln == "" || ln.startsWith("UPGRAPH1") { continue }
+            parts = ln.split("\t")
+            if len(parts) >= 3 {
+                prevSrc[parts[0]] = parts[1]
+                prevSig[parts[0]] = parts[2]
+            }
+        }
+    }
+
+    revDeps = Map<str, List<str>>()
+    for i in range(len(modPaths)) {
+        mp = modPaths[i]
+        if modDeps.has(mp) {
+            ds = modDeps[mp]
+            for di in range(len(ds)) {
+                dp = ds[di]
+                if !revDeps.has(dp) { revDeps[dp] = List<str>() }
+                revDeps[dp].push(mp)
+            }
+        }
+    }
+
+    affected = Map<str, int>()
+    sigQueue = List<str>()
+    for i in range(len(modPaths)) {
+        mp = modPaths[i]
+        curSrc = ""
+        if modSrcHashes.has(mp) { curSrc = modSrcHashes[mp] }
+        curSig = ""
+        if modSigHashes.has(mp) { curSig = modSigHashes[mp] }
+        if !prevSrc.has(mp) {
+            affected[mp] = 1
+            st.sigChangedMods += 1
+            sigQueue.push(mp)
+        } else if prevSrc[mp] != curSrc {
+            affected[mp] = 1
+            if !prevSig.has(mp) || prevSig[mp] != curSig {
+                st.sigChangedMods += 1
+                sigQueue.push(mp)
+            } else {
+                st.bodyOnlyEdits += 1
+            }
+        }
+    }
+
+    qi = 0
+    while qi < len(sigQueue) {
+        cur = sigQueue[qi]
+        qi += 1
+        if revDeps.has(cur) {
+            imps = revDeps[cur]
+            for ii in range(len(imps)) {
+                imp = imps[ii]
+                if !affected.has(imp) {
+                    affected[imp] = 1
+                    sigQueue.push(imp)
+                }
+            }
+        }
+    }
+    st.affectedMods = len(affected.keys())
+
+    sb = StrBuf()
+    sb.append("UPGRAPH1\t" + canonEntry + "\n")
+    for i in range(len(modPaths)) {
+        mp = modPaths[i]
+        sh = ""
+        if modSrcHashes.has(mp) { sh = modSrcHashes[mp] }
+        sgh = ""
+        if modSigHashes.has(mp) { sgh = modSigHashes[mp] }
+        depStr = ""
+        if modDeps.has(mp) {
+            ds = modDeps[mp]
+            for di in range(len(ds)) {
+                if di > 0 { depStr = depStr + "," }
+                depStr = depStr + ds[di]
+            }
+        }
+        sb.append(mp + "\t" + sh + "\t" + sgh + "\t" + depStr + "\n")
+    }
+    tmpG = gpath + "." + str(os.pid()) + ".tmp"
+    file.writeAll(tmpG, sb.str())
+    if file.exists(gpath) { file.remove(gpath) }
+    file.rename(tmpG, gpath)
+    return st
+}

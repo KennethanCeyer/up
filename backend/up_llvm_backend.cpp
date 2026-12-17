@@ -17,6 +17,7 @@
 #include "llvm-c/IRReader.h"
 #include "llvm-c/Target.h"
 #include "llvm-c/TargetMachine.h"
+#include "llvm-c/BitWriter.h"
 #include "llvm-c/Transforms/PassBuilder.h"
 #endif
 
@@ -106,6 +107,7 @@ UP_EXPORT const void* up_llvm_c_anchor(int idx) {
         reinterpret_cast<const void*>(&LLVMPassBuilderOptionsSetLoopInterleaving),
         reinterpret_cast<const void*>(&LLVMRunPasses),
         reinterpret_cast<const void*>(&LLVMTargetMachineEmitToFile),
+        reinterpret_cast<const void*>(&LLVMWriteBitcodeToFile),
         reinterpret_cast<const void*>(&LLVMGetErrorMessage),
         reinterpret_cast<const void*>(&LLVMDisposeErrorMessage),
         reinterpret_cast<const void*>(&LLVMInitializeX86TargetInfo),

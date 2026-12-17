@@ -6,7 +6,7 @@ import file
 import process
 import crypto
 import Parser from parser
-import loaderParseWithImports, loaderParseWithExtra, loaderDirOf from loader
+import loaderParseWithImports, loaderParseWithImportsOpt, loaderParseWithExtra, loaderDirOf from loader
 import TypeChecker from types
 import BorrowChecker from borrow
 import Optimizer from optimizer
@@ -14,7 +14,7 @@ import Codegen from codegen
 import Diag, diagRender, diagDedup from diag
 import irFindRuntimeDir from ir_prune
 import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmLowerIr from wasm_lower
-import llvmHasEmbeddedCodegen, llvmCompileIrToObj, llvmLinkObjects from llvm_backend
+import llvmHasEmbeddedCodegen, llvmHasThinLto, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinkObjects, llvmLinkObjectsEx from llvm_backend
 import nbTryCompileAndLink from native_link
 
 func compPrintDiags(diags: List<Diag>, fallbackErrs: List<str>, sources: Map<str, str>) -> nil {
@@ -162,10 +162,40 @@ func compRunEmbeddedUnit(uir: str, tmpObj: str, objPath: str, optLevel: str, tar
     return 0
 }
 
+func compRunEmbeddedThinLtoUnit(uir: str, tmpObj: str, objPath: str, optLevel: str, target: str) -> int {
+    if uir == "" { return 0 }
+    rc = llvmCompileIrToThinLtoBitcode(uir, tmpObj, optLevel, target)
+    if rc != 0 { return rc }
+    if file.exists(objPath) {
+        file.remove(objPath)
+    }
+    file.rename(tmpObj, objPath)
+    return 0
+}
+
+func compUseThinLto(optLevel: str, target: str) -> bool {
+    if optLevel == "0" || optLevel == "1" { return false }
+    if wasmIsTarget(target) || compIsIosTarget(target) || compIsAndroidTarget(target) { return false }
+    if os.hasEnv("UP_LTO") {
+        v = os.env("UP_LTO").trim().toLower()
+        if v == "off" || v == "0" || v == "false" || v == "none" { return false }
+        if v == "thin" || v == "1" || v == "true" { return true }
+    }
+    if optLevel == "3" && llvmHasThinLto() {
+        return true
+    }
+    return false
+}
+
 func compLinkDriverObjs(cdir: str, objPaths: List<str>, binKey: str, cachedBin: str, target: str, sharedLib: bool, debugSym: bool) -> int {
+    return compLinkDriverObjsEx(cdir, objPaths, binKey, cachedBin, target, sharedLib, debugSym, false)
+}
+
+func compLinkDriverObjsEx(cdir: str, objPaths: List<str>, binKey: str, cachedBin: str, target: str, sharedLib: bool, debugSym: bool, useThinLto: bool) -> int {
     driver = compResolveDriver(target)
     lcmd = StrBuf()
     lcmd.append(driver + " -Wno-unused-command-line-argument")
+    if useThinLto { lcmd.append(" -flto=thin") }
     if sharedLib { lcmd.append(" -fPIC -shared") }
     if debugSym && !compIsWinTarget(target) && !compIsMacTarget(target) {
         lcmd.append(" -rdynamic")
@@ -1203,7 +1233,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         return compBuildMonolithic(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache)
     }
 
-    p = loaderParseWithImports(entryPath, entrySrc)
+    p = loaderParseWithImportsOpt(entryPath, entrySrc, noCache)
     if len(p.errs) > 0 || len(p.diags) > 0 {
         compPrintDiags(p.diags, p.errs, p.sources)
         return 1
@@ -1238,14 +1268,28 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     cdir = compCacheDir()
     driver = compResolveDriver(target)
     isAnd = compIsAndroidTarget(target)
+    useThinLto = compUseThinLto(optLevel, target)
     useEmbedded = !isAnd && llvmHasEmbeddedCodegen()
+    useEmbeddedThinLto = useThinLto && useEmbedded && llvmHasThinLto()
+    if useThinLto && !useEmbeddedThinLto {
+        if os.env("UP_BACKEND").toLower() == "embedded" {
+            useThinLto = false
+        } else {
+            useEmbedded = false
+        }
+    }
 
     tkey = compEffectiveTarget(target)
     if tkey == "" { tkey = "host" }
+    ltoTag = "off"
+    if useThinLto { ltoTag = "thin" }
 
     flags = "-c -O" + optLevel
     if optLevel != "0" {
         flags = flags + " -Xclang -O" + optLevel
+    }
+    if useThinLto {
+        flags = flags + " -flto=thin"
     }
     if optLevel == "3" {
         flags = flags + " -fvectorize -fslp-vectorize"
@@ -1258,7 +1302,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
 
     objPaths = List<str>()
     linkKeyBuf = StrBuf()
-    linkKeyBuf.append("up_split_v5|" + optLevel + "|" + tkey)
+    linkKeyBuf.append("up_split_v6|" + optLevel + "|" + ltoTag + "|" + tkey)
     missCmds = List<str>()
     missIrs = List<str>()
     missTmpObjs = List<str>()
@@ -1276,9 +1320,11 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         ui += 2
         totalUnits += 1
 
-        uhash = crypto.sha256("u5|" + optLevel + "|" + tkey + "|" + uir)
+        uhash = crypto.sha256("u6|" + optLevel + "|" + ltoTag + "|" + tkey + "|" + uir)
         shortH = uhash.readN(0, 24).toStr()
-        objPath = cdir + "/" + uname + "_" + shortH + "_O" + optLevel + ".o"
+        objExt = ".o"
+        if useThinLto { objExt = ".thin.o" }
+        objPath = cdir + "/" + uname + "_" + shortH + "_O" + optLevel + objExt
         objPaths.push(objPath)
         linkKeyBuf.append("|" + uhash)
 
@@ -1340,7 +1386,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     }
 
     if os.env("UP_CACHE_STATS") == "1" {
-        print("UP_CACHE_STATS:", str(cacheHits) + "/" + str(totalUnits), "units hit,", str(len(missObjs)), "compiled")
+        print("UP_CACHE_STATS:", str(cacheHits) + "/" + str(totalUnits), "units hit,", str(len(missObjs)), "compiled, mods", str(p.incModsCached) + "/" + str(p.incModsTotal), "cached, body_only", str(p.incBodyOnlyEdits) + ", sig_changed", str(p.incSigChanged) + ", lto=" + ltoTag)
     }
 
     binKey = crypto.sha256(linkKeyBuf.str())
@@ -1356,7 +1402,9 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     # Compile cache-miss IR units in parallel across native upflow work-stealing pool
     if len(missObjs) == 1 {
         rc1 = 0
-        if useEmbedded {
+        if useEmbeddedThinLto {
+            rc1 = compRunEmbeddedThinLtoUnit(missIrs[0], missTmpObjs[0], missObjs[0], optLevel, target)
+        } else if useEmbedded {
             rc1 = compRunEmbeddedUnit(missIrs[0], missTmpObjs[0], missObjs[0], optLevel, target)
         } else {
             rc1 = compRunCcUnit(missCmds[0], missTmpObjs[0], missObjs[0], missLls[0])
@@ -1365,7 +1413,9 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     } else if len(missObjs) > 1 {
         flows = List<UpFlow<int>>()
         for mi in range(len(missObjs)) {
-            if useEmbedded {
+            if useEmbeddedThinLto {
+                flows.push(up compRunEmbeddedThinLtoUnit(missIrs[mi], missTmpObjs[mi], missObjs[mi], optLevel, target))
+            } else if useEmbedded {
                 flows.push(up compRunEmbeddedUnit(missIrs[mi], missTmpObjs[mi], missObjs[mi], optLevel, target))
             } else {
                 flows.push(up compRunCcUnit(missCmds[mi], missTmpObjs[mi], missObjs[mi], missLls[mi]))
@@ -1382,14 +1432,14 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     # Link all cached + newly compiled object files into final binary
     lrc = -2
     if useEmbedded {
-        lrc = llvmLinkObjects(cdir, objPaths, cachedBin, target, false, false, "32768")
+        lrc = llvmLinkObjectsEx(cdir, objPaths, cachedBin, target, false, false, "32768", useEmbeddedThinLto)
         if lrc == -2 && os.env("UP_BACKEND").toLower() == "embedded" {
             io.eprintln("up: embedded LLD linker cannot link target '" + compEffectiveTarget(target) + "' (missing in-process LLD or target sysroot)")
             return 1
         }
     }
     if lrc == -2 {
-        lrc = compLinkDriverObjs(cdir, objPaths, binKey, cachedBin, target, false, false)
+        lrc = compLinkDriverObjsEx(cdir, objPaths, binKey, cachedBin, target, false, false, useThinLto)
     }
     if lrc != 0 { return lrc }
 
