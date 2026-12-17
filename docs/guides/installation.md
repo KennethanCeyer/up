@@ -8,7 +8,7 @@ Download the package for your operating system from the [Downloads page](https:/
 
 ![Actual Windows Setup Wizard screenshot for up Programming Language MSI installer](../assets/windows_msi_wizard_real.png)
 
-1. Download and run `up-v0.2.0-windows-x86_64.msi` (`71.9 MB`). The branded Setup Wizard installs `C:\Program Files\up\bin\up.exe`, `C:\Program Files\up\lib\` (`LLVM-C.dll` + `lld-link.exe`), and `C:\Program Files\up\runtime\`, registers `bin` in System `PATH`, and sets `UP_RUNTIME_DIR` automatically.
+1. Download and run `up-v0.3.0-windows-x86_64.msi` (`72.4 MB`). The branded Setup Wizard installs `C:\Program Files\up\bin\up.exe`, `C:\Program Files\up\lib\` (`LLVM-C.dll` + `lld-link.exe`), and `C:\Program Files\up\runtime\`, registers `bin` in System `PATH`, and sets `UP_RUNTIME_DIR` automatically.
 2. For a per-user installation without administrator privileges, run the PowerShell installer:
 
 ```powershell
@@ -18,7 +18,7 @@ irm https://raw.githubusercontent.com/KennethanCeyer/up/main/install.ps1 | iex
 3. Open a new PowerShell window and verify your installation (zero Zig or MinGW required):
 
 ```powershell
-Get-FileHash .\up-v0.2.0-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\up-v0.3.0-windows-x86_64.msi -Algorithm SHA256
 where.exe up
 up version --verbose
 up build -O3 main.up -o app.exe
@@ -27,12 +27,12 @@ up build -O3 main.up -o app.exe
 
 ## macOS (Apple Silicon & Intel)
 
-1. Download `up-v0.2.0-darwin-arm64.dmg` (Apple Silicon, macOS 14+, bundles embedded `libup_llvm.dylib` with zero external Zig/Clang dependency) or `up-v0.2.0-darwin-x86_64.dmg` (Intel x64, requires `brew install zig` or `brew install llvm@18`).
+1. Download `up-v0.3.0-darwin-arm64.dmg` (Apple Silicon, macOS 14+, bundles embedded `libup_llvm.dylib` with zero external Zig/Clang dependency) or `up-v0.3.0-darwin-x86_64.dmg` (Intel x64, requires `brew install zig` or `brew install llvm@18`).
 2. Mount the `.dmg` in Finder and double-click `Install up.command`. It installs `up` into `~/.local/bin/up`, copies the LLVM 18 IR runtime and embedded backend into `~/.local/share/up/`, clears download quarantine attributes on the installed files, and idempotently adds `~/.local/bin` to `~/.zshrc`.
 3. If macOS Gatekeeper prompts when opening the downloaded `.dmg` or `Install up.command`, right-click `Install up.command` and choose Open, or clear the quarantine attribute before opening:
 
 ```bash
-/usr/bin/xattr -dr com.apple.quarantine ~/Downloads/up-v0.2.0-darwin-arm64.dmg
+/usr/bin/xattr -dr com.apple.quarantine ~/Downloads/up-v0.3.0-darwin-arm64.dmg
 ```
 
 4. Or install directly from Terminal:
@@ -43,10 +43,10 @@ curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh |
 
 ## Linux (x86_64 & ARM64)
 
-1. On Debian or Ubuntu, download `up-v0.2.0-linux-x86_64.deb` (or `aarch64.deb`) and install with `apt`:
+1. On Debian or Ubuntu, download `up-v0.3.0-linux-x86_64.deb` (or `aarch64.deb`) and install with `apt`:
 
 ```bash
-sudo apt install ./up-v0.2.0-linux-x86_64.deb
+sudo apt install ./up-v0.3.0-linux-x86_64.deb
 ```
 
 2. On other Linux distributions (Fedora, Arch, Debian, Ubuntu) or CI containers, use the one-line installer or portable `.tar.gz`:
@@ -62,23 +62,23 @@ which up && up version --verbose
 up build -O3 hello.up -o hello && ./hello
 ```
 
-## Release `v0.2.0` SHA-256 Checksums & Provenance
+## Release `v0.3.0` SHA-256 Checksums & Provenance
 
 | Platform | Architecture | File | Size | SHA-256 |
 | --- | --- | --- | --- | --- |
-| macOS | Apple Silicon | `up-v0.2.0-darwin-arm64.dmg` | 35.7 MB | `4bab254d94922b75700ae258816f55fd3ae540a7bad7f69b3edc2f50cf985756` |
-| macOS | Apple Silicon | `up-v0.2.0-darwin-arm64.tar.gz` | 31.0 MB | `3a7f36e1a8f4d318bba931d67a868d088ca99f9756992545d6b7876058a9b028` |
-| macOS | Intel x64 | `up-v0.2.0-darwin-x86_64.dmg` | 2.4 MB | `e415b287c1c9c29c3938f35c1f6ed62f5939e3f5208cc0996ff5c1e85dc9592e` |
-| macOS | Intel x64 | `up-v0.2.0-darwin-x86_64.tar.gz` | 1.8 MB | `47b3d7c007c91709ec81c0bb9b9bafe8972cced12b7aeacc6abbaa61dc1201a8` |
-| Windows | x64 | `up-v0.2.0-windows-x86_64.msi` | 72.2 MB | `15e773d30d7323068b5f6b56dfee6d84822e1aa006ba7cb303a7e743379bf001` |
-| Windows | x64 | `up-v0.2.0-windows-x86_64.zip` | 116.8 MB | `cc1e99793638e6cd289adec6140b176019b6a1731bb20b9a81a9c7b07191a7f2` |
-| Linux | x86_64 | `up-v0.2.0-linux-x86_64.deb` | 29.1 MB | `c63ec7613dab617908a318a067d2dcd33d645e44265667d191f3cf794b1c1666` |
-| Linux | x86_64 | `up-v0.2.0-linux-x86_64.tar.gz` | 40.8 MB | `8036afe9feb45f057f704236c5303d6fa47e32ed37fc44076618328ec3a99eb5` |
-| Linux | ARM64 | `up-v0.2.0-linux-aarch64.deb` | 28.3 MB | `1d76a9962e5faa40a8a6cfda8ba277ad28dcbfb97bdddb0e59296184e1995b88` |
-| Linux | ARM64 | `up-v0.2.0-linux-aarch64.tar.gz` | 40.3 MB | `b918a64d91e4f2d2d016ed0d8057d432e3770fdd342dec21c3cbd90fdb8ad323` |
+| macOS | Apple Silicon | `up-v0.3.0-darwin-arm64.dmg` | 36.0 MB | `97defd6b5bde2551422bd46518be12810aadce1e12b820e34de200a5e3ff4dcd` |
+| macOS | Apple Silicon | `up-v0.3.0-darwin-arm64.tar.gz` | 31.2 MB | `154efd1ad56e56c494e011fa12b6b14d2649cc0d89df8f7504b1e67c51baf34f` |
+| macOS | Intel x64 | `up-v0.3.0-darwin-x86_64.dmg` | 2.8 MB | `35e20923aa5d76de9f6b1b04b86b75723474cff08302b4d7541bd9b588db206b` |
+| macOS | Intel x64 | `up-v0.3.0-darwin-x86_64.tar.gz` | 2.1 MB | `30b23a6e6d3121ddb6f91ff67d16a5bbb518ba6f0ec0121f7866d9f78e33cdb5` |
+| Windows | x64 | `up-v0.3.0-windows-x86_64.msi` | 72.4 MB | `2017bd466333752ae8297b0ba4e62840ad1e8eabc4f8747ed499b6fc90156bc5` |
+| Windows | x64 | `up-v0.3.0-windows-x86_64.zip` | 117.1 MB | `4817709d3bc665d4dccf280339d9e351f02815c238ec3f0a30f2b76fb4098649` |
+| Linux | x86_64 | `up-v0.3.0-linux-x86_64.deb` | 29.4 MB | `263213a4041345d971e67699c3ff5106fa198e715849e5ba05f6f15f721ab95d` |
+| Linux | x86_64 | `up-v0.3.0-linux-x86_64.tar.gz` | 41.1 MB | `8e87e5d0265a94d3fe6484a5f822138a05407a4defc3e1415bf4827c86e78e3b` |
+| Linux | ARM64 | `up-v0.3.0-linux-aarch64.deb` | 28.5 MB | `2e7cd59c9346a8059da0a5699c91666424e5fc9cdfea7139e70ad2d216da3c32` |
+| Linux | ARM64 | `up-v0.3.0-linux-aarch64.tar.gz` | 40.6 MB | `aa7467b334761fd12d28395946a7e23eb55af4e45f71e26e587cc15a05b663be` |
 
 Verify cryptographic GitHub SLSA provenance on any downloaded artifact:
 
 ```bash
-gh attestation verify up-v0.2.0-windows-x86_64.msi --repo KennethanCeyer/up
+gh attestation verify up-v0.3.0-windows-x86_64.msi --repo KennethanCeyer/up
 ```
