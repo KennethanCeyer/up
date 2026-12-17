@@ -6540,6 +6540,16 @@ entry:
                 if n.i1 == TokKind.Eq { this.emit(r + " = fcmp oeq double " + lvC + ", " + rvC); this.lastType = "bool"; return r }
                 if n.i1 == TokKind.Ne { this.emit(r + " = fcmp une double " + lvC + ", " + rvC); this.lastType = "bool"; return r }
             }
+            if cty == "ptr" && (n.i1 == TokKind.Lt || n.i1 == TokKind.Le || n.i1 == TokKind.Gt || n.i1 == TokKind.Ge) {
+                scOrd = this.nextTmp()
+                this.emit(scOrd + " = call i32 @strcmp(ptr " + lvC + ", ptr " + rvC + ")")
+                if n.i1 == TokKind.Lt { this.emit(r + " = icmp slt i32 " + scOrd + ", 0") }
+                else if n.i1 == TokKind.Le { this.emit(r + " = icmp sle i32 " + scOrd + ", 0") }
+                else if n.i1 == TokKind.Gt { this.emit(r + " = icmp sgt i32 " + scOrd + ", 0") }
+                else { this.emit(r + " = icmp sge i32 " + scOrd + ", 0") }
+                this.lastType = "bool"
+                return r
+            }
             if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne {
                 lb = this.stripOpt(this.tc.stripFrozen(lt))
                 rb = this.stripOpt(this.tc.stripFrozen(rt))
@@ -16470,7 +16480,8 @@ entry:
             this.lastType = retTR
             return resR
         }
-        # User class method call
+        # User class / interface / abstract polymorphic method call
+        base = this.tc.resolveCls(base)
         mkey = this.tc.findClassMethodKey(base, n.s1)
         if mkey == "" { mkey = base + "__" + n.s1 }
         avals = List<str>()
@@ -16490,6 +16501,87 @@ entry:
         }
         retT = "nil"
         if this.tc.fnRets.has(mkey) { retT = this.tc.fnRets[mkey] }
+
+        # Zero-vtable LLVM switch dispatch for interfaces, abstract classes, and overridden methods
+        dispTids = List<int>()
+        dispKeys = List<str>()
+        hasOverride = false
+        needPoly = this.tc.interfaceIds.has(base) || this.tc.abstractClasses.has(base)
+        for ciP in range(len(this.p.classes)) {
+            cnP = this.p.nodes[this.p.classes[ciP]]
+            if cnP.i1 != 0 { continue }
+            isImplP = (this.tc.interfaceIds.has(base) && (this.tc.classHasInterface(cnP.s1, base) || this.tc.classStructurallySatisfiesInterface(cnP.s1, base))) || (!this.tc.interfaceIds.has(base) && this.tc.isSubclass(cnP.s1, base))
+            if isImplP && this.isClassReachable(cnP.s1) {
+                ckP = this.tc.findClassMethodKey(cnP.s1, n.s1)
+                if ckP != "" && this.tc.fnRets.has(ckP) {
+                    if ckP != mkey { hasOverride = true }
+                    dispTids.push(this.tc.clsIds[cnP.s1])
+                    dispKeys.push(ckP)
+                    if retT == "nil" && this.tc.fnRets[ckP] != "nil" {
+                        retT = this.tc.fnRets[ckP]
+                    }
+                }
+            }
+        }
+        if (needPoly || hasOverride) && len(dispKeys) > 0 {
+            if len(dispKeys) == 1 && !needPoly {
+                mkey = dispKeys[0]
+            } else {
+                rtid = this.nextTmp()
+                this.emit(rtid + " = call i32 @up_handle_type_id(i64 " + recv + ")")
+                lEndP = this.nextLbl("pdisp_end")
+                lDefP = this.nextLbl("pdisp_def")
+                retLlvmP = this.llvmTy(retT)
+                resSlotP = ""
+                if retT != "nil" && retLlvmP != "void" {
+                    resSlotP = this.nextTmp()
+                    this.emitAlloca(resSlotP + " = alloca " + retLlvmP)
+                    this.emit("store " + retLlvmP + " " + this.nullValForLlvm(retLlvmP) + ", ptr " + resSlotP)
+                }
+                caseLblsP = List<str>()
+                swP = StrBuf()
+                swP.append("switch i32 " + rtid + ", label %" + lDefP + " [")
+                for diP in range(len(dispKeys)) {
+                    clP = this.nextLbl("pdisp_c")
+                    caseLblsP.push(clP)
+                    swP.append(" i32 " + str(dispTids[diP]) + ", label %" + clP)
+                }
+                swP.append(" ]")
+                this.emit(swP.str())
+                for diP in range(len(dispKeys)) {
+                    this.body.append(caseLblsP[diP] + ":\n")
+                    csP = StrBuf()
+                    resP = "0"
+                    if retT == "nil" || retLlvmP == "void" {
+                        csP.append("call void @u_" + dispKeys[diP] + "(i64 " + recv)
+                    } else {
+                        resP = this.nextTmp()
+                        csP.append(resP + " = call " + retLlvmP + " @u_" + dispKeys[diP] + "(i64 " + recv)
+                    }
+                    for aiP in range(len(avals)) {
+                        ltP = this.llvmTy(atypes[aiP])
+                        if atypes[aiP] == "nil" { ltP = "i64" }
+                        csP.append(", " + ltP + " " + avals[aiP])
+                    }
+                    csP.append(")")
+                    this.emit(csP.str())
+                    if resSlotP != "" {
+                        this.emit("store " + retLlvmP + " " + resP + ", ptr " + resSlotP)
+                    }
+                    this.emit("br label %" + lEndP)
+                }
+                this.body.append(lDefP + ":\n")
+                this.emit("br label %" + lEndP)
+                this.body.append(lEndP + ":\n")
+                this.lastType = retT
+                if resSlotP != "" {
+                    outP = this.nextTmp()
+                    this.emit(outP + " = load " + retLlvmP + ", ptr " + resSlotP)
+                    return outP
+                }
+                return "0"
+            }
+        }
         cs = StrBuf()
         res = "0"
         if retT == "nil" {

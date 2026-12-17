@@ -617,6 +617,16 @@ class TypeChecker {
     resolvedStdlibNodes: Map<int, int>
     resolvedTypeSyms: Map<str, int>
     modVisReady: bool
+    interfaceIds: Map<str, int>
+    abstractClasses: Map<str, int>
+    clsInterfaces: Map<str, List<str>>
+    abstractMethods: Map<str, List<str>>
+    genFuncNodeIds: Map<str, int>
+    genClsNodeIds: Map<str, int>
+    monoFuncs: Map<str, int>
+    monoClsMap: Map<str, str>
+    pendingMonoFuncs: List<int>
+    pendingMonoClasses: List<int>
 
     func init(p: Parser) {
         this.p = p
@@ -663,6 +673,16 @@ class TypeChecker {
         this.lambdaCaps = Map<int, List<str>>()
         this.lambdaCapTypes = Map<int, List<str>>()
         this.lambdaNames = Map<int, str>()
+        this.interfaceIds = Map<str, int>()
+        this.abstractClasses = Map<str, int>()
+        this.clsInterfaces = Map<str, List<str>>()
+        this.abstractMethods = Map<str, List<str>>()
+        this.genFuncNodeIds = Map<str, int>()
+        this.genClsNodeIds = Map<str, int>()
+        this.monoFuncs = Map<str, int>()
+        this.monoClsMap = Map<str, str>()
+        this.pendingMonoFuncs = List<int>()
+        this.pendingMonoClasses = List<int>()
         this.lambdaCounter = 0
         this.expectedFnHint = ""
         this.expectedTypeHint = ""
@@ -884,7 +904,318 @@ class TypeChecker {
         b = this.stripOpt(this.stripFrozen(t))
         if this.recordTypeToCls.has(b) { return this.recordTypeToCls[b] }
         if this.tupleTypeToCls.has(b) { return this.tupleTypeToCls[b] }
+        if this.monoClsMap.has(b) { return this.monoClsMap[b] }
         return b
+    }
+
+    func sanitizeMonoTag(t: str) -> str {
+        sb = StrBuf()
+        for i in range(len(t)) {
+            b = t.byteAt(i)
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                sb.appendByte(byte(b))
+            } else {
+                sb.append("_")
+            }
+        }
+        return sb.str()
+    }
+
+    func subTypeStr(t: str, sub: Map<str, str>) -> str {
+        if t == "" { return "" }
+        if sub.has(t) { return sub[t] }
+        if t.endsWith("?") {
+            inner = this.subTypeStr(t.slice(0, len(t) - 1), sub)
+            if inner.endsWith("?") { return inner }
+            return inner + "?"
+        }
+        if t.startsWith("Frozen<") && t.endsWith(">") {
+            return "Frozen<" + this.subTypeStr(t.slice(7, len(t) - 1), sub) + ">"
+        }
+        lt = t.indexOf("<")
+        if lt > 0 && t.endsWith(">") {
+            base = t.slice(0, lt)
+            parts = this.splitTopLevel(t.slice(lt + 1, len(t) - 1), ",")
+            sb = StrBuf()
+            sb.append(base + "<")
+            for i in range(len(parts)) {
+                if i > 0 { sb.append(",") }
+                sb.append(this.subTypeStr(parts[i], sub))
+            }
+            sb.append(">")
+            return sb.str()
+        }
+        if t.startsWith("Array[") && t.endsWith("]") {
+            bar = t.lastIndexOf("|")
+            if bar > 6 {
+                et = this.subTypeStr(t.slice(6, bar), sub)
+                return "Array[" + et + t.slice(bar, len(t))
+            }
+        }
+        return t
+    }
+
+    func cloneNodeWithSub(nid: int, sub: Map<str, str>) -> int {
+        if nid < 0 { return -1 }
+        orig = this.p.nodes[nid]
+        newS1 = orig.s1
+        newS2 = orig.s2
+        if orig.kind == NodeKind.FuncDecl {
+            newS2 = this.subTypeStr(orig.s2, sub)
+        } else if orig.kind == NodeKind.VarAssign {
+            newS2 = this.subTypeStr(orig.s2, sub)
+        } else if orig.kind == NodeKind.CastExpr || orig.kind == NodeKind.IsExpr {
+            newS1 = this.subTypeStr(orig.s1, sub)
+        } else if orig.kind == NodeKind.NewGen {
+            partsNG = this.splitTopLevel(orig.s2, ",")
+            sbNG = StrBuf()
+            for pi in range(len(partsNG)) {
+                if pi > 0 { sbNG.append(",") }
+                sbNG.append(this.subTypeStr(partsNG[pi], sub))
+            }
+            newS2 = sbNG.str()
+        } else if orig.kind == NodeKind.Call || orig.kind == NodeKind.MethodCall || orig.kind == NodeKind.Ident {
+            if orig.s2 != "" {
+                partsC = this.splitTopLevel(orig.s2, ",")
+                sbC = StrBuf()
+                for pi in range(len(partsC)) {
+                    if pi > 0 { sbC.append(",") }
+                    sbC.append(this.subTypeStr(partsC[pi], sub))
+                }
+                newS2 = sbC.str()
+            }
+        } else if orig.kind == NodeKind.MatchArm && orig.i1 == 2 {
+            newS2 = this.subTypeStr(orig.s2, sub)
+        } else if orig.kind == NodeKind.Lambda {
+            newS2 = this.subTypeStr(orig.s2, sub)
+        }
+        newA = this.cloneNodeWithSub(orig.a, sub)
+        newB = this.cloneNodeWithSub(orig.b, sub)
+        newC = this.cloneNodeWithSub(orig.c, sub)
+        newId = this.p.addNode(orig.kind, newS1, newS2, orig.i1, newA, newB, newC, orig.line, orig.file)
+        nn = this.p.nodes[newId]
+        nn.col = orig.col
+        nn.startByte = orig.startByte
+        nn.endByte = orig.endByte
+        for ki in range(len(orig.kids)) {
+            this.p.pushKid(newId, this.cloneNodeWithSub(orig.kids[ki], sub))
+        }
+        for si in range(len(orig.slist)) {
+            this.p.pushS(newId, orig.slist[si])
+        }
+        for ti in range(len(orig.tlist)) {
+            if orig.kind == NodeKind.FuncDecl || orig.kind == NodeKind.ClassDecl || orig.kind == NodeKind.Lambda {
+                this.p.pushT(newId, this.subTypeStr(orig.tlist[ti], sub))
+            } else {
+                this.p.pushT(newId, orig.tlist[ti])
+            }
+        }
+        return newId
+    }
+
+    func classHasInterface(clsName: str, ifaceName: str) -> bool {
+        if clsName == ifaceName { return true }
+        if this.clsInterfaces.has(clsName) {
+            ifls = this.clsInterfaces[clsName]
+            for i in range(len(ifls)) {
+                if ifls[i] == ifaceName { return true }
+            }
+        }
+        return false
+    }
+
+    func classStructurallySatisfiesInterface(clsName: str, ifaceName: str) -> bool {
+        if !this.interfaceIds.has(ifaceName) || !this.clsMethods.has(ifaceName) { return false }
+        reqMs = this.clsMethods[ifaceName]
+        for i in range(len(reqMs)) {
+            rm = reqMs[i]
+            if rm == "init" { continue }
+            if this.findClassMethodKey(clsName, rm) == "" { return false }
+        }
+        return true
+    }
+
+    func satisfiesBound(ty: str, bound: str) -> bool {
+        b = this.resolveCls(this.stripOpt(this.stripFrozen(ty)))
+        bn = this.normalizeEnumType(b)
+        if bound == "" || b == "unknown" { return true }
+        if bound == "Comparable" {
+            if upIsIntType(bn) || upIsFloatType(bn) || bn == "str" || bn == "bool" { return true }
+            if this.clsIds.has(b) {
+                if this.classHasInterface(b, "Comparable") { return true }
+                if this.findClassMethodKey(b, "compare") != "" { return true }
+            }
+            return false
+        }
+        if bound == "Equatable" {
+            if upIsIntType(bn) || upIsFloatType(bn) || bn == "str" || bn == "bool" { return true }
+            if this.clsIds.has(b) {
+                if this.classHasInterface(b, "Equatable") { return true }
+                if this.findClassMethodKey(b, "equals") != "" { return true }
+            }
+            return false
+        }
+        if bound == "Numeric" {
+            return upIsIntType(bn) || upIsFloatType(bn)
+        }
+        if bound == "Integer" {
+            return upIsIntType(bn)
+        }
+        if bound == "Printable" || bound == "Stringable" {
+            if upIsIntType(bn) || upIsFloatType(bn) || bn == "str" || bn == "bool" { return true }
+            if this.clsIds.has(b) {
+                if this.classHasInterface(b, "Printable") || this.classHasInterface(b, "Stringable") { return true }
+                if this.findClassMethodKey(b, "toStr") != "" || this.findClassMethodKey(b, "to_str") != "" || this.findClassMethodKey(b, "format") != "" { return true }
+            }
+            return false
+        }
+        if bound == "Hashable" {
+            return this.isHashableType(ty)
+        }
+        if this.interfaceIds.has(bound) {
+            if this.clsIds.has(b) {
+                if this.classHasInterface(b, bound) { return true }
+                if this.classStructurallySatisfiesInterface(b, bound) { return true }
+            }
+            return false
+        }
+        if this.clsIds.has(bound) && this.clsIds.has(b) {
+            return this.isSubclass(b, bound)
+        }
+        return b == bound
+    }
+
+    func inferTypeParamFromPattern(patTy: str, argTy: str, tparamSet: Map<str, int>, inferred: Map<str, str>) -> nil {
+        if patTy == "" || argTy == "" || argTy == "unknown" { return }
+        if tparamSet.has(patTy) {
+            if !inferred.has(patTy) {
+                inferred[patTy] = argTy
+            }
+            return
+        }
+        if patTy.endsWith("?") && argTy.endsWith("?") {
+            this.inferTypeParamFromPattern(patTy.slice(0, len(patTy) - 1), argTy.slice(0, len(argTy) - 1), tparamSet, inferred)
+            return
+        }
+        ltP = patTy.indexOf("<")
+        ltA = argTy.indexOf("<")
+        if ltP > 0 && ltA > 0 && patTy.endsWith(">") && argTy.endsWith(">") {
+            if patTy.slice(0, ltP) == argTy.slice(0, ltA) {
+                pp = this.splitTopLevel(patTy.slice(ltP + 1, len(patTy) - 1), ",")
+                ap = this.splitTopLevel(argTy.slice(ltA + 1, len(argTy) - 1), ",")
+                if len(pp) == len(ap) {
+                    for i in range(len(pp)) {
+                        this.inferTypeParamFromPattern(pp[i], ap[i], tparamSet, inferred)
+                    }
+                }
+            }
+        }
+    }
+
+    func instantiateGenericFunc(baseName: str, targs: List<str>, nd: Node) -> str {
+        tparams = this.p.genericFuncParams[baseName]
+        if len(targs) != len(tparams) {
+            this.addErrNode("E_TYPE_ARITY", "generic function '" + baseName + "' expects " + str(len(tparams)) + " type argument(s), got " + str(len(targs)), "pass " + str(len(tparams)) + " type argument(s) or let them be inferred", nd)
+            return baseName
+        }
+        sub = Map<str, str>()
+        mangled = baseName + "__m"
+        for i in range(len(tparams)) {
+            tp = tparams[i]
+            ta = targs[i]
+            sub[tp] = ta
+            mangled = mangled + "_" + this.sanitizeMonoTag(ta)
+            if this.p.genericFuncBounds.has(baseName) && this.p.genericFuncBounds[baseName].has(tp) {
+                bls = this.p.genericFuncBounds[baseName][tp]
+                for bi in range(len(bls)) {
+                    bnd = bls[bi]
+                    if !this.satisfiesBound(ta, bnd) {
+                        this.addErrNode("E_BOUND_NOT_SATISFIED", "type '" + ta + "' does not satisfy constraint '" + bnd + "' for type parameter '" + tp + "' of '" + baseName + "'", "implement interface '" + bnd + "' on '" + ta + "' or pass a type satisfying '" + bnd + "'", nd)
+                    }
+                }
+            }
+        }
+        if this.monoFuncs.has(mangled) { return mangled }
+        this.monoFuncs[mangled] = 1
+        tmplId = this.genFuncNodeIds[baseName]
+        newFid = this.cloneNodeWithSub(tmplId, sub)
+        this.p.nodes[newFid].s1 = mangled
+        fn = this.p.nodes[newFid]
+        this.p.funcs.push(newFid)
+        this.fnRets[mangled] = fn.s2
+        this.fnParamTypes[mangled] = fn.tlist
+        this.fnParamNames[mangled] = fn.slist
+        this.fnParamDefaults[mangled] = fn.kids
+        this.fnLines[mangled] = fn.line
+        this.fnFiles[mangled] = fn.file
+        this.pendingMonoFuncs.push(newFid)
+        return mangled
+    }
+
+    func instantiateGenericClass(baseName: str, targs: List<str>, nd: Node) -> str {
+        tparams = this.p.genericClassParams[baseName]
+        if len(targs) != len(tparams) {
+            this.addErrNode("E_TYPE_ARITY", "generic class '" + baseName + "' expects " + str(len(tparams)) + " type argument(s), got " + str(len(targs)), "pass " + str(len(tparams)) + " type argument(s)", nd)
+            return baseName
+        }
+        joined = ""
+        mangled = baseName + "__m"
+        sub = Map<str, str>()
+        for i in range(len(tparams)) {
+            tp = tparams[i]
+            ta = targs[i]
+            if i > 0 { joined = joined + "," }
+            joined = joined + ta
+            sub[tp] = ta
+            mangled = mangled + "_" + this.sanitizeMonoTag(ta)
+            if this.p.genericClassBounds.has(baseName) && this.p.genericClassBounds[baseName].has(tp) {
+                bls = this.p.genericClassBounds[baseName][tp]
+                for bi in range(len(bls)) {
+                    bnd = bls[bi]
+                    if !this.satisfiesBound(ta, bnd) {
+                        this.addErrNode("E_BOUND_NOT_SATISFIED", "type '" + ta + "' does not satisfy constraint '" + bnd + "' for type parameter '" + tp + "' of class '" + baseName + "'", "implement interface '" + bnd + "' on '" + ta + "' or use a type satisfying '" + bnd + "'", nd)
+                    }
+                }
+            }
+        }
+        fullKey = baseName + "<" + joined + ">"
+        if this.monoClsMap.has(fullKey) { return this.monoClsMap[fullKey] }
+        this.monoClsMap[fullKey] = mangled
+        sub[baseName] = mangled
+        sub[fullKey] = mangled
+        tmplCid = this.genClsNodeIds[baseName]
+        newCid = this.cloneNodeWithSub(tmplCid, sub)
+        cn = this.p.nodes[newCid]
+        cn.s1 = mangled
+        this.p.classes.push(newCid)
+        newTid = len(this.p.classes)
+        this.clsIds[mangled] = newTid
+        this.clsParents[mangled] = cn.s2
+        this.clsFields[mangled] = cn.slist
+        this.clsFtypes[mangled] = cn.tlist
+        mlist = List<str>()
+        oldPfx = baseName + "__"
+        for m in range(len(cn.kids)) {
+            mid = cn.kids[m]
+            mn = this.p.nodes[mid]
+            if mn.s1.startsWith(oldPfx) {
+                mShort = mn.s1.slice(len(oldPfx), len(mn.s1))
+                mn.s1 = mangled + "__" + mShort
+                mlist.push(mShort)
+            }
+            if len(mn.tlist) > 0 && mn.slist[0] == "this" {
+                mn.tlist[0] = mangled
+            }
+            this.fnRets[mn.s1] = mn.s2
+            this.fnParamTypes[mn.s1] = mn.tlist
+            this.fnParamNames[mn.s1] = mn.slist
+            this.fnParamDefaults[mn.s1] = mn.kids
+            this.fnLines[mn.s1] = mn.line
+            this.fnFiles[mn.s1] = mn.file
+        }
+        this.clsMethods[mangled] = mlist
+        this.pendingMonoClasses.push(newCid)
+        return mangled
     }
 
     func ensureSynthType(t: str) -> nil {
@@ -1245,8 +1576,14 @@ class TypeChecker {
             return this.typesCompat(upFnRetType(eBase), upFnRetType(gBase))
         }
         # Class inheritance: implicit upcast (Derived -> Base) is valid; downcast & unrelated classes are rejected
-        if this.clsIds.has(eBase) || this.clsIds.has(gBase) {
-            return this.clsIds.has(eBase) && this.clsIds.has(gBase) && this.isSubclass(gBase, eBase)
+        eRes = this.resolveCls(eBase)
+        gRes = this.resolveCls(gBase)
+        if eRes == gRes { return true }
+        if this.interfaceIds.has(eRes) {
+            return this.satisfiesBound(gRes, eRes)
+        }
+        if this.clsIds.has(eRes) || this.clsIds.has(gRes) {
+            return this.clsIds.has(eRes) && this.clsIds.has(gRes) && this.isSubclass(gRes, eRes)
         }
         # Json boundary: must be extracted explicitly via `as T`, `as? T`, or `.asInt()`/`.asFloat()`/`.asStr()`/`.asBool()`
         if eBase == "Json" || gBase == "Json" {
@@ -1383,6 +1720,16 @@ class TypeChecker {
             return
         }
         this.ensureSynthType(b)
+        ltGen = b.indexOf("<")
+        if ltGen > 0 && b.endsWith(">") {
+            gHead = b.slice(0, ltGen)
+            if this.genClsNodeIds.has(gHead) {
+                gArgParts = this.splitTopLevel(b.slice(ltGen + 1, len(b) - 1), ",")
+                for gi in range(len(gArgParts)) { this.checkTypeName(gArgParts[gi], nd) }
+                _ = this.instantiateGenericClass(gHead, gArgParts, nd)
+                return
+            }
+        }
         if b.startsWith("Map<") && b.endsWith(">") {
             mParts = this.splitTopLevel(b.slice(4, len(b) - 1), ",")
             if len(mParts) != 2 {
@@ -2126,7 +2473,18 @@ class TypeChecker {
         origFields = Map<str, List<str>>()
         origFtypes = Map<str, List<str>>()
         for i in range(len(this.p.classes)) {
-            cn = this.p.nodes[this.p.classes[i]]
+            cid0 = this.p.classes[i]
+            cn = this.p.nodes[cid0]
+            if this.p.genericClassParams.has(cn.s1) {
+                this.genClsNodeIds[cn.s1] = cid0
+                this.symbols.push(Symbol("class", cn.s1, cn.s1, cn.line, cn.file))
+                continue
+            }
+            if cn.i1 == 1 {
+                this.interfaceIds[cn.s1] = i + 1
+            } else if cn.i1 == 2 {
+                this.abstractClasses[cn.s1] = 1
+            }
             this.clsIds[cn.s1] = i + 1
             this.clsParents[cn.s1] = cn.s2
             this.clsFields[cn.s1] = cn.slist
@@ -2134,7 +2492,10 @@ class TypeChecker {
             origFields[cn.s1] = cn.slist
             origFtypes[cn.s1] = cn.tlist
             mlist = List<str>()
-            this.symbols.push(Symbol("class", cn.s1, cn.s1, cn.line, cn.file))
+            absList = List<str>()
+            kindTag = "class"
+            if cn.i1 == 1 { kindTag = "interface" }
+            this.symbols.push(Symbol(kindTag, cn.s1, cn.s1, cn.line, cn.file))
             for f in range(len(cn.slist)) {
                 this.symbols.push(Symbol("field", cn.s1 + "." + cn.slist[f], cn.tlist[f], cn.line, cn.file))
             }
@@ -2148,16 +2509,79 @@ class TypeChecker {
                 this.fnFiles[mn.s1] = mn.file
                 prefix = cn.s1 + "__"
                 if mn.s1.startsWith(prefix) {
-                    mlist.push(mn.s1.slice(len(prefix), len(mn.s1)))
+                    mShort0 = mn.s1.slice(len(prefix), len(mn.s1))
+                    mlist.push(mShort0)
+                    if mn.i1 == 4 || mn.a < 0 {
+                        absList.push(mShort0)
+                    }
                 }
                 this.symbols.push(Symbol("method", mn.s1, mn.s2, mn.line, mn.file))
             }
             this.clsMethods[cn.s1] = mlist
+            if len(absList) > 0 { this.abstractMethods[cn.s1] = absList }
+        }
+        # 1a2. Separate superclass vs implemented interfaces and compute transitive interface sets
+        for i in range(len(this.p.classes)) {
+            cidI = this.p.classes[i]
+            cnI = this.p.nodes[cidI]
+            if this.genClsNodeIds.has(cnI.s1) { continue }
+            if cnI.s2 != "" && this.interfaceIds.has(cnI.s2) {
+                cnI.s2 = ""
+                this.clsParents[cnI.s1] = ""
+            }
+            if this.p.classInterfaces.has(cnI.s1) {
+                rawSups = this.p.classInterfaces[cnI.s1]
+                ifList = List<str>()
+                for si in range(len(rawSups)) {
+                    supN = rawSups[si]
+                    if this.interfaceIds.has(supN) {
+                        ifList.push(supN)
+                    } else if supN != cnI.s2 && !this.clsIds.has(supN) && supN != "Comparable" && supN != "Equatable" && supN != "Printable" && supN != "Stringable" && supN != "Hashable" {
+                        this.addErrNode("E_UNDEFINED_TYPE", "unknown interface or base class '" + supN + "' for '" + cnI.s1 + "'", "define interface/class '" + supN + "' or import it", cnI)
+                    } else if supN == "Comparable" || supN == "Equatable" || supN == "Printable" || supN == "Stringable" || supN == "Hashable" {
+                        ifList.push(supN)
+                    }
+                }
+                this.clsInterfaces[cnI.s1] = ifList
+            }
+        }
+        for passI in range(4) {
+            for i in range(len(this.p.classes)) {
+                cnI = this.p.nodes[this.p.classes[i]]
+                if this.genClsNodeIds.has(cnI.s1) { continue }
+                curIfs = List<str>()
+                seenIf = Map<str, int>()
+                if this.clsInterfaces.has(cnI.s1) {
+                    exIf = this.clsInterfaces[cnI.s1]
+                    for k in range(len(exIf)) {
+                        if !seenIf.has(exIf[k]) { seenIf[exIf[k]] = 1; curIfs.push(exIf[k]) }
+                    }
+                }
+                if cnI.s2 != "" && this.clsInterfaces.has(cnI.s2) {
+                    pIf = this.clsInterfaces[cnI.s2]
+                    for k in range(len(pIf)) {
+                        if !seenIf.has(pIf[k]) { seenIf[pIf[k]] = 1; curIfs.push(pIf[k]) }
+                    }
+                }
+                ciK = 0
+                while ciK < len(curIfs) {
+                    ifN = curIfs[ciK]
+                    ciK += 1
+                    if this.clsInterfaces.has(ifN) {
+                        sIf = this.clsInterfaces[ifN]
+                        for k in range(len(sIf)) {
+                            if !seenIf.has(sIf[k]) { seenIf[sIf[k]] = 1; curIfs.push(sIf[k]) }
+                        }
+                    }
+                }
+                if len(curIfs) > 0 { this.clsInterfaces[cnI.s1] = curIfs }
+            }
         }
         # 1b. Validate field types, detect duplicate fields / unknown parents / inheritance cycles, and flatten inherited layouts
         for i in range(len(this.p.classes)) {
             cid = this.p.classes[i]
             cn = this.p.nodes[cid]
+            if this.genClsNodeIds.has(cn.s1) { continue }
             dupFields = Map<str, int>()
             for f in range(len(cn.slist)) {
                 fnm0 = cn.slist[f]
@@ -2230,9 +2654,52 @@ class TypeChecker {
                 }
             }
         }
+        # 1c. Verify concrete classes implement all required interface and abstract ancestor methods
+        for i in range(len(this.p.classes)) {
+            cnV = this.p.nodes[this.p.classes[i]]
+            if this.genClsNodeIds.has(cnV.s1) || cnV.i1 != 0 { continue }
+            if this.clsInterfaces.has(cnV.s1) {
+                ifsV = this.clsInterfaces[cnV.s1]
+                for ii in range(len(ifsV)) {
+                    ifN = ifsV[ii]
+                    if !this.interfaceIds.has(ifN) || !this.clsMethods.has(ifN) { continue }
+                    reqM = this.clsMethods[ifN]
+                    for ri in range(len(reqM)) {
+                        rm = reqM[ri]
+                        if rm == "init" { continue }
+                        if this.findClassMethodKey(cnV.s1, rm) == "" {
+                            this.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "class '" + cnV.s1 + "' does not implement method '" + rm + "' required by interface '" + ifN + "'", "add `func " + rm + "(...)` to class '" + cnV.s1 + "'", cnV)
+                        }
+                    }
+                }
+            }
+            curAncV = cnV.s2
+            stepsV = 0
+            while curAncV != "" && stepsV < 16 {
+                if this.abstractMethods.has(curAncV) {
+                    reqA = this.abstractMethods[curAncV]
+                    for ri in range(len(reqA)) {
+                        rm = reqA[ri]
+                        mk = this.findClassMethodKey(cnV.s1, rm)
+                        if mk == "" || mk == curAncV + "__" + rm {
+                            this.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "class '" + cnV.s1 + "' does not implement abstract method '" + rm + "' from '" + curAncV + "'", "implement `func " + rm + "(...)` in class '" + cnV.s1 + "'", cnV)
+                        }
+                    }
+                }
+                if !this.clsParents.has(curAncV) { break }
+                curAncV = this.clsParents[curAncV]
+                stepsV += 1
+            }
+        }
         # 2. Register all top-level functions and test blocks
         for i in range(len(this.p.funcs)) {
-            fn = this.p.nodes[this.p.funcs[i]]
+            fid0 = this.p.funcs[i]
+            fn = this.p.nodes[fid0]
+            if this.p.genericFuncParams.has(fn.s1) {
+                this.genFuncNodeIds[fn.s1] = fid0
+                this.symbols.push(Symbol("func", fn.s1, fn.s2, fn.line, fn.file))
+                continue
+            }
             this.fnRets[fn.s1] = fn.s2
             this.fnParamTypes[fn.s1] = fn.tlist
             this.fnParamNames[fn.s1] = fn.slist
@@ -2321,17 +2788,72 @@ class TypeChecker {
             this.symbols.push(Symbol("const", cn.s1, finalT, cn.line, cn.file))
         }
         # 3. Check function and method bodies
-        for i in range(len(this.p.classes)) {
+        baseClsCount = len(this.p.classes)
+        for i in range(baseClsCount) {
             cn = this.p.nodes[this.p.classes[i]]
+            if this.genClsNodeIds.has(cn.s1) { continue }
             for m in range(len(cn.kids)) {
+                mnC = this.p.nodes[cn.kids[m]]
+                if mnC.a < 0 || mnC.i1 == 4 { continue }
                 this.checkFunc(cn.kids[m])
             }
         }
-        for i in range(len(this.p.funcs)) {
+        baseFnCount = len(this.p.funcs)
+        for i in range(baseFnCount) {
+            fnC = this.p.nodes[this.p.funcs[i]]
+            if this.genFuncNodeIds.has(fnC.s1) { continue }
             this.checkFunc(this.p.funcs[i])
         }
         for i in range(len(this.p.tests)) {
             this.checkFunc(this.p.tests[i])
+        }
+        # 3b. Drain monomorphized generic functions and generic classes
+        mfi = 0
+        mci = 0
+        while mfi < len(this.pendingMonoFuncs) || mci < len(this.pendingMonoClasses) {
+            while mci < len(this.pendingMonoClasses) {
+                mcid = this.pendingMonoClasses[mci]
+                mci += 1
+                mcn = this.p.nodes[mcid]
+                for mm in range(len(mcn.kids)) {
+                    mmn = this.p.nodes[mcn.kids[mm]]
+                    if mmn.a < 0 || mmn.i1 == 4 { continue }
+                    this.checkFunc(mcn.kids[mm])
+                }
+            }
+            while mfi < len(this.pendingMonoFuncs) {
+                mfid = this.pendingMonoFuncs[mfi]
+                mfi += 1
+                this.checkFunc(mfid)
+            }
+        }
+        # 3c. Prune generic templates & bodyless abstract/interface methods so BorrowChecker/Optimizer/Codegen see only concrete IR
+        concreteFuncs = List<int>()
+        for i in range(len(this.p.funcs)) {
+            fidP = this.p.funcs[i]
+            if !this.genFuncNodeIds.has(this.p.nodes[fidP].s1) {
+                concreteFuncs.push(fidP)
+            }
+        }
+        this.p.funcs = concreteFuncs
+        concreteClasses = List<int>()
+        for i in range(len(this.p.classes)) {
+            cidP = this.p.classes[i]
+            cnP = this.p.nodes[cidP]
+            if this.genClsNodeIds.has(cnP.s1) { continue }
+            concreteKids = List<int>()
+            for m in range(len(cnP.kids)) {
+                mnP = this.p.nodes[cnP.kids[m]]
+                if mnP.a >= 0 && mnP.i1 != 4 {
+                    concreteKids.push(cnP.kids[m])
+                }
+            }
+            cnP.kids = concreteKids
+            concreteClasses.push(cidP)
+        }
+        this.p.classes = concreteClasses
+        for i in range(len(this.p.classes)) {
+            this.clsIds[this.p.nodes[this.p.classes[i]].s1] = i + 1
         }
         this.diags = diagDedup(this.diags)
     }
@@ -2505,6 +3027,13 @@ class TypeChecker {
             if !this.clsParents.has(cur) { break }
             cur = this.clsParents[cur]
             steps += 1
+        }
+        if (this.interfaceIds.has(clsName) || this.abstractClasses.has(clsName)) && this.clsInterfaces.has(clsName) {
+            ifls = this.clsInterfaces[clsName]
+            for i in range(len(ifls)) {
+                mk2 = ifls[i] + "__" + mname
+                if this.fnRets.has(mk2) { return mk2 }
+            }
         }
         return ""
     }
@@ -3312,6 +3841,90 @@ class TypeChecker {
             if (n.s1 == "list_fill" || n.s1 == "listFill") && len(n.kids) >= 2 {
                 return "List<" + argTypes[1] + ">"
             }
+            if this.genFuncNodeIds.has(n.s1) {
+                baseG = n.s1
+                tparamsG = this.p.genericFuncParams[baseG]
+                targsG = List<str>()
+                if n.s2 != "" {
+                    targsG = this.splitTopLevel(n.s2, ",")
+                    for gi in range(len(targsG)) { this.checkTypeName(targsG[gi], n) }
+                } else {
+                    tpSet = Map<str, int>()
+                    for ti in range(len(tparamsG)) { tpSet[tparamsG[ti]] = 1 }
+                    infMap = Map<str, str>()
+                    tmplFn = this.p.nodes[this.genFuncNodeIds[baseG]]
+                    for ai in range(len(argTypes)) {
+                        if ai < len(tmplFn.tlist) {
+                            this.inferTypeParamFromPattern(tmplFn.tlist[ai], argTypes[ai], tpSet, infMap)
+                        }
+                    }
+                    for ti in range(len(tparamsG)) {
+                        tp = tparamsG[ti]
+                        if infMap.has(tp) { targsG.push(infMap[tp]) } else { targsG.push("int") }
+                    }
+                }
+                specFn = this.instantiateGenericFunc(baseG, targsG, n)
+                n.s1 = specFn
+                n.s2 = ""
+                if this.fnParamTypes.has(specFn) {
+                    this.checkCallArgs(n, specFn, this.fnParamNames[specFn], this.fnParamTypes[specFn], n.kids, argTypes, 0)
+                }
+                if this.fnRets.has(specFn) { return this.fnRets[specFn] }
+                return "unknown"
+            }
+            if this.genClsNodeIds.has(n.s1) {
+                baseCG = n.s1
+                tparamsCG = this.p.genericClassParams[baseCG]
+                targsCG = List<str>()
+                if n.s2 != "" {
+                    targsCG = this.splitTopLevel(n.s2, ",")
+                    for gi in range(len(targsCG)) { this.checkTypeName(targsCG[gi], n) }
+                } else {
+                    tpSetC = Map<str, int>()
+                    for ti in range(len(tparamsCG)) { tpSetC[tparamsCG[ti]] = 1 }
+                    infMapC = Map<str, str>()
+                    tmplCn = this.p.nodes[this.genClsNodeIds[baseCG]]
+                    initFound = false
+                    for mi in range(len(tmplCn.kids)) {
+                        mnI = this.p.nodes[tmplCn.kids[mi]]
+                        if mnI.s1 == baseCG + "__init" {
+                            initFound = true
+                            for ai in range(len(argTypes)) {
+                                if ai + 1 < len(mnI.tlist) {
+                                    this.inferTypeParamFromPattern(mnI.tlist[ai + 1], argTypes[ai], tpSetC, infMapC)
+                                }
+                            }
+                        }
+                    }
+                    if !initFound {
+                        for ai in range(len(argTypes)) {
+                            if ai < len(tmplCn.tlist) {
+                                this.inferTypeParamFromPattern(tmplCn.tlist[ai], argTypes[ai], tpSetC, infMapC)
+                            }
+                        }
+                    }
+                    for ti in range(len(tparamsCG)) {
+                        tp = tparamsCG[ti]
+                        if infMapC.has(tp) { targsCG.push(infMapC[tp]) } else { targsCG.push("int") }
+                    }
+                }
+                specCls = this.instantiateGenericClass(baseCG, targsCG, n)
+                n.s1 = specCls
+                n.s2 = ""
+                initKeyG = specCls + "__init"
+                if this.fnParamTypes.has(initKeyG) {
+                    this.checkCallArgs(n, initKeyG, this.fnParamNames[initKeyG], this.fnParamTypes[initKeyG], n.kids, argTypes, 1)
+                } else if len(n.kids) > 0 && this.clsFields.has(specCls) {
+                    this.checkCallArgs(n, specCls, this.clsFields[specCls], this.clsFtypes[specCls], n.kids, argTypes, 0)
+                }
+                return specCls
+            }
+            if this.interfaceIds.has(n.s1) || this.abstractClasses.has(n.s1) {
+                kindBad = "abstract class"
+                if this.interfaceIds.has(n.s1) { kindBad = "interface" }
+                this.addErrNode("E_ABSTRACT_INSTANTIATION", "cannot instantiate " + kindBad + " '" + n.s1 + "'", "instantiate a concrete subclass implementing '" + n.s1 + "'", n)
+                return n.s1
+            }
             if this.clsFields.has(n.s1) {
                 this.checkSymVisible(n.s1, n, id)
                 initKey = n.s1 + "__init"
@@ -3352,7 +3965,7 @@ class TypeChecker {
             rt = this.stripFrozen(rtRaw)
             m = upCanonBuiltin(n.s1)
             # Pre-resolve class or receiver method signature for named args, defaults, and trailing lambda type hints
-            mBasePre = this.stripOpt(rt)
+            mBasePre = this.resolveCls(rt)
             preKey = ""
             if this.clsIds.has(mBasePre) {
                 preKey = this.findClassMethodKey(mBasePre, n.s1)

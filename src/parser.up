@@ -37,6 +37,11 @@ class Parser {
     incBodyOnlyEdits: int
     incSigChanged: int
     incAffectedMods: int
+    classInterfaces: Map<str, List<str>>
+    genericFuncParams: Map<str, List<str>>
+    genericFuncBounds: Map<str, Map<str, List<str>>>
+    genericClassParams: Map<str, List<str>>
+    genericClassBounds: Map<str, Map<str, List<str>>>
 
     func init(toks: List<Tok>) {
         this.toks = toks
@@ -71,6 +76,11 @@ class Parser {
         this.incBodyOnlyEdits = 0
         this.incSigChanged = 0
         this.incAffectedMods = 0
+        this.classInterfaces = Map<str, List<str>>()
+        this.genericFuncParams = Map<str, List<str>>()
+        this.genericFuncBounds = Map<str, Map<str, List<str>>>()
+        this.genericClassParams = Map<str, List<str>>()
+        this.genericClassBounds = Map<str, Map<str, List<str>>>()
     }
 
     func reportNestingLimit() -> nil {
@@ -360,26 +370,24 @@ class Parser {
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
-        # Generic type `Name<A>` or `Name<A, B>`
+        # Generic type `Name<A>`, `Name<A, B>`, `Name<A, B, ...>`
         if this.cur().kind == TokKind.Lt {
             this.adv()
             a1 = this.parseTypeStr()
-            if this.cur().kind == TokKind.Comma {
+            targs = a1
+            argCnt = 1
+            while this.cur().kind == TokKind.Comma {
                 this.adv()
-                a2 = this.parseTypeStr()
-                this.expectGt()
-                res = name + "<" + a1 + "," + a2 + ">"
-                if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
-                return res
+                targs = targs + "," + this.parseTypeStr()
+                argCnt += 1
             }
             this.expectGt()
-            # Structural record sugar: `Record<{a: int, b: str}>` or `Map<{a: int, b: str}>`
-            if (name == "Record" || name == "Map") && a1.startsWith("{") {
+            if argCnt == 1 && (name == "Record" || name == "Map") && a1.startsWith("{") {
                 res = a1
                 if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
                 return res
             }
-            res = name + "<" + a1 + ">"
+            res = name + "<" + targs + ">"
             if this.cur().kind == TokKind.Question { this.adv(); res += "?" }
             return res
         }
@@ -848,18 +856,114 @@ class Parser {
         return eid
     }
 
+    func parseTypeParamsAndBounds(tparams: List<str>, bounds: Map<str, List<str>>) -> nil {
+        if this.cur().kind != TokKind.Lt { return }
+        this.adv()
+        while this.cur().kind != TokKind.Gt && this.cur().kind != TokKind.EOF {
+            tp = this.expect(TokKind.Ident).val
+            tparams.push(tp)
+            if this.cur().kind == TokKind.Colon {
+                this.adv()
+                bl = List<str>()
+                if bounds.has(tp) { bl = bounds[tp] }
+                bl.push(this.parseTypeStr())
+                while this.cur().kind == TokKind.Plus {
+                    this.adv()
+                    bl.push(this.parseTypeStr())
+                }
+                bounds[tp] = bl
+            }
+            if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+        }
+        this.expectGt()
+    }
+
+    func parseWhereClause(bounds: Map<str, List<str>>) -> nil {
+        if this.cur().kind != TokKind.KwWhere { return }
+        this.adv()
+        while this.cur().kind == TokKind.Ident {
+            tp = this.adv().val
+            this.expect(TokKind.Colon)
+            bl = List<str>()
+            if bounds.has(tp) { bl = bounds[tp] }
+            bl.push(this.parseTypeStr())
+            while this.cur().kind == TokKind.Plus {
+                this.adv()
+                bl.push(this.parseTypeStr())
+            }
+            bounds[tp] = bl
+            if this.cur().kind == TokKind.Comma { this.adv() } else { break }
+        }
+    }
+
+    func isGenericFuncHeader() -> bool {
+        if this.cur().kind != TokKind.Ident || this.peek(1).kind != TokKind.Lt { return false }
+        i = this.pos + 2
+        depth = 1
+        n = len(this.toks)
+        while i < n && depth > 0 {
+            tk = this.toks[i].kind
+            if tk == TokKind.Lt { depth += 1 }
+            else if tk == TokKind.Gt { depth -= 1 }
+            else if tk == TokKind.Shr { depth -= 2 }
+            else if tk == TokKind.LBrace || tk == TokKind.RBrace || tk == TokKind.EOF { return false }
+            i += 1
+        }
+        if depth != 0 { return false }
+        return i < n && this.toks[i].kind == TokKind.LParen
+    }
+
     func parseClass() -> int {
         t0 = this.cur()
-        if t0.kind == TokKind.KwAbstract { this.adv() }
+        clsKind = 0
+        if t0.kind == TokKind.KwAbstract {
+            clsKind = 2
+            this.adv()
+        } else if t0.kind == TokKind.KwInterface {
+            clsKind = 1
+        }
         this.adv()
         cname = this.expect(TokKind.Ident).val
+        clsTParams = List<str>()
+        clsBounds = Map<str, List<str>>()
+        if this.cur().kind == TokKind.Lt {
+            this.parseTypeParamsAndBounds(clsTParams, clsBounds)
+        }
         parent = ""
-        if this.cur().kind == TokKind.KwExtends || this.cur().kind == TokKind.Colon {
+        supers = List<str>()
+        if this.cur().kind == TokKind.KwExtends || this.cur().kind == TokKind.Colon || (this.cur().kind == TokKind.Ident && this.cur().val == "implements") {
+            isImpl = (this.cur().kind == TokKind.Ident && this.cur().val == "implements")
             this.adv()
-            parent = this.adv().val
+            firstSup = this.parseTypeStr()
+            if !isImpl && clsKind != 1 {
+                parent = firstSup
+            }
+            supers.push(firstSup)
+            while this.cur().kind == TokKind.Comma {
+                this.adv()
+                supers.push(this.parseTypeStr())
+            }
+        }
+        if this.cur().kind == TokKind.Ident && this.cur().val == "implements" {
+            this.adv()
+            supers.push(this.parseTypeStr())
+            while this.cur().kind == TokKind.Comma {
+                this.adv()
+                supers.push(this.parseTypeStr())
+            }
+        }
+        if this.cur().kind == TokKind.KwWhere {
+            this.parseWhereClause(clsBounds)
+        }
+        if len(clsTParams) > 0 {
+            this.genericClassParams[cname] = clsTParams
+            this.genericClassBounds[cname] = clsBounds
+        }
+        if len(supers) > 0 {
+            this.classInterfaces[cname] = supers
         }
         this.expect(TokKind.LBrace)
-        cid = this.addNode(NodeKind.ClassDecl, cname, parent, 0, -1, -1, -1, t0.line, t0.file)
+        cid = this.addNode(NodeKind.ClassDecl, cname, parent, clsKind, -1, -1, -1, t0.line, t0.file)
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
             if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
@@ -871,14 +975,18 @@ class Parser {
                 }
                 break
             }
-            if this.cur().kind == TokKind.KwVirtual { this.adv() }
+            isAbsM = (clsKind == 1)
+            while this.cur().kind == TokKind.KwVirtual || this.cur().kind == TokKind.KwAbstract || (this.cur().kind == TokKind.Ident && (this.cur().val == "override" || this.cur().val == "pub" || this.cur().val == "priv" || this.cur().val == "prot") && (this.peek(1).kind == TokKind.KwFunc || this.peek(1).kind == TokKind.KwSide || this.peek(1).kind == TokKind.KwVirtual || this.peek(1).kind == TokKind.KwAbstract || this.peek(1).kind == TokKind.Ident)) {
+                if this.cur().kind == TokKind.KwAbstract { isAbsM = true }
+                this.adv()
+            }
             if this.cur().kind == TokKind.KwFunc || this.cur().kind == TokKind.KwSide {
                 isSideM = false
                 if this.cur().kind == TokKind.KwSide {
                     isSideM = true
                     this.adv()
                 }
-                mid = this.parseFunc(cname)
+                mid = this.parseFuncEx(cname, isAbsM)
                 if isSideM {
                     this.nodes[mid].i1 = 2
                 }
@@ -928,11 +1036,20 @@ class Parser {
     }
 
     func parseFunc(clsName: str) -> int {
+        return this.parseFuncEx(clsName, false)
+    }
+
+    func parseFuncEx(clsName: str, allowBodyless: bool) -> int {
         t0 = this.expect(TokKind.KwFunc)
         recvType = ""
         fname = ""
+        fnTParams = List<str>()
+        fnBounds = Map<str, List<str>>()
         if clsName == "" {
-            if this.cur().kind == TokKind.LBracket || (this.cur().kind == TokKind.Ident && (this.peek(1).kind == TokKind.Dot || this.peek(1).kind == TokKind.Lt)) {
+            if this.isGenericFuncHeader() {
+                fname = this.expect(TokKind.Ident).val
+                this.parseTypeParamsAndBounds(fnTParams, fnBounds)
+            } else if this.cur().kind == TokKind.LBracket || (this.cur().kind == TokKind.Ident && (this.peek(1).kind == TokKind.Dot || this.peek(1).kind == TokKind.Lt)) {
                 recvType = this.parseTypeStr()
                 this.expect(TokKind.Dot)
                 fname = this.expect(TokKind.Ident).val
@@ -941,6 +1058,9 @@ class Parser {
             }
         } else {
             fname = this.expect(TokKind.Ident).val
+            if this.cur().kind == TokKind.Lt {
+                this.parseTypeParamsAndBounds(fnTParams, fnBounds)
+            }
         }
         fullName = fname
         fnFlag = 0
@@ -989,6 +1109,18 @@ class Parser {
         if this.cur().kind == TokKind.Arrow {
             this.adv()
             this.nodes[fid].s2 = this.parseTypeStr()
+        }
+        if this.cur().kind == TokKind.KwWhere {
+            this.parseWhereClause(fnBounds)
+        }
+        if len(fnTParams) > 0 {
+            this.genericFuncParams[fullName] = fnTParams
+            this.genericFuncBounds[fullName] = fnBounds
+        }
+        if allowBodyless && this.cur().kind != TokKind.FatArrow && this.cur().kind != TokKind.LBrace {
+            this.nodes[fid].i1 = 4
+            this.nodes[fid].a = -1
+            return fid
         }
         if this.cur().kind == TokKind.FatArrow {
             et = this.adv()
@@ -1658,7 +1790,7 @@ class Parser {
                 en = this.nodes[expr]
                 if en.kind == NodeKind.Ident {
                     this.adv()
-                    cid = this.addNode(NodeKind.Call, en.s1, "", 0, -1, -1, -1, en.line, en.file)
+                    cid = this.addNode(NodeKind.Call, en.s1, en.s2, 0, -1, -1, -1, en.line, en.file)
                     cnd = this.nodes[cid]
                     cnd.col = en.col
                     cnd.startByte = en.startByte
@@ -1719,11 +1851,32 @@ class Parser {
                 mtok = this.expect(TokKind.Ident)
                 mname = mtok.val
                 targ = ""
-                # Generic method call like `.to<Bytes>()`, `.to<Array[int|3]>()`, or `c.sizeOf<WinRect>()`
-                if (mname == "to" || mname == "sizeOf" || mname == "alignOf" || mname == "offsetOf" || mname == "load" || mname == "fromHandle") && this.cur().kind == TokKind.Lt {
+                # Generic method call like `.to<Bytes>()`, `c.sizeOf<WinRect>()`, `reflect.implements<Dog, Named>()`
+                if this.cur().kind == TokKind.Lt {
+                    savePosM = this.pos
+                    saveErrM = len(this.errs)
+                    saveDiagM = len(this.diags)
                     this.adv()
-                    targ = this.parseTypeStr()
-                    this.expectGt()
+                    t1M = this.parseTypeStr()
+                    targsM = t1M
+                    while this.cur().kind == TokKind.Comma {
+                        this.adv()
+                        targsM = targsM + "," + this.parseTypeStr()
+                    }
+                    if (this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Shr) && len(this.errs) == saveErrM {
+                        this.expectGt()
+                        if this.cur().kind == TokKind.LParen {
+                            targ = targsM
+                        } else {
+                            this.pos = savePosM
+                            while len(this.errs) > saveErrM { this.errs.pop() }
+                            while len(this.diags) > saveDiagM { this.diags.pop() }
+                        }
+                    } else {
+                        this.pos = savePosM
+                        while len(this.errs) > saveErrM { this.errs.pop() }
+                        while len(this.diags) > saveDiagM { this.diags.pop() }
+                    }
                 }
                 if this.cur().kind == TokKind.LParen {
                     this.adv()
@@ -2144,8 +2297,8 @@ class Parser {
             return mid
         }
         if t.kind == TokKind.Ident {
-            # Single-parameter arrow lambda: `x => x * 2` or `x => { ... }`
-            if this.peek(1).kind == TokKind.FatArrow {
+            # Single-parameter arrow lambda: `x => x * 2` or `x => { ... }` (never steal `if cond => stmt` arrow!)
+            if !this.inCondHeader && this.peek(1).kind == TokKind.FatArrow {
                 pn = this.adv().val
                 this.adv()
                 lid = this.addNode(NodeKind.Lambda, "", "", 0, -1, -1, -1, t.line, t.file)
@@ -2178,6 +2331,27 @@ class Parser {
                 this.expect(TokKind.LParen)
                 this.expect(TokKind.RParen)
                 return this.addNode(NodeKind.NewGen, name, targ, t.line, -1, -1, -1, t.line, t.file)
+            }
+            if this.cur().kind == TokKind.Lt {
+                savePosG = this.pos
+                saveErrG = len(this.errs)
+                saveDiagG = len(this.diags)
+                this.adv()
+                g1 = this.parseTypeStr()
+                gArgs = g1
+                while this.cur().kind == TokKind.Comma {
+                    this.adv()
+                    gArgs = gArgs + "," + this.parseTypeStr()
+                }
+                if (this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Shr) && len(this.errs) == saveErrG {
+                    this.expectGt()
+                    if this.cur().kind == TokKind.LParen || this.cur().kind == TokKind.Dot {
+                        return this.addNode(NodeKind.Ident, name, gArgs, 0, -1, -1, -1, t.line, t.file)
+                    }
+                }
+                this.pos = savePosG
+                while len(this.errs) > saveErrG { this.errs.pop() }
+                while len(this.diags) > saveDiagG { this.diags.pop() }
             }
             return this.addNode(NodeKind.Ident, name, "", 0, -1, -1, -1, t.line, t.file)
         }
