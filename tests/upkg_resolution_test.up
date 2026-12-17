@@ -6,7 +6,7 @@ import file
 import process
 import lexFile from lexer
 import loaderParseWithImports, loaderHashTransitiveDeps, loaderLocate, loaderResolveUpkgDep from loader
-import pkgParseSemVer, pkgSemVerCmp, pkgSemVerSatisfies, pkgSortSemVerTagsDesc, pkgBestTagForConstraints, pkgCanonicalRemoteBase, pkgInstallOpts, pkgInstall, pkgTree, pkgCheck, pkgSearch, pkgInit, pkgAdd, pkgRemove, pkgList, pkgReadLockfile, pkgSplitSpec, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgResolveRegistrySpec, pkgInferNameFromSpec, pkgIsHex40, pkgSanitizePathToken, pkgGitCloneUrl, pkgRunCli, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgCacheRoot from pkgmgr
+import PkgResolveOpts, pkgParseSemVer, pkgSemVerCmp, pkgSemVerSatisfies, pkgSemVerSatisfiesOpt, pkgSortSemVerTagsDesc, pkgBestTagForConstraints, pkgBestTagForConstraintsOpt, pkgFormatSemVer, pkgConstraintForLevel, pkgClassifyUpgrade, pkgCanonicalRemoteBase, pkgInstallWithOpts, pkgInstallOpts, pkgInstall, pkgLock, pkgSync, pkgUpdate, pkgOutdated, pkgTree, pkgTreeOpts, pkgWhy, pkgAudit, pkgTidy, pkgCacheManage, pkgCheck, pkgCheckOpts, pkgSearch, pkgInit, pkgInitOpts, pkgAdd, pkgAddSec, pkgRemove, pkgList, pkgReadLockfile, pkgRenderLockfile, pkgRenderLockfileV3, pkgDiffLockfiles, pkgPrintDiff, pkgParseManifest, pkgParseManifestText, pkgSerializeManifest, pkgMatchOverride, pkgHashDirectory, pkgVerifyIntegrity, pkgRelativePath, pkgStoreIngestDir, pkgStoreList, pkgStoreObjectPath, pkgStorePrune, pkgSplitSpec, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgResolveRegistrySpec, pkgInferNameFromSpec, pkgIsHex40, pkgSanitizePathToken, pkgGitCloneUrl, pkgRunCli, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgCacheRoot from pkgmgr
 
 func upkgTestBin() -> str {
     envBin = os.env("UP_BIN")
@@ -52,7 +52,7 @@ func upkgCd(dir: str) -> str {
 
 func upkgGitInit(repo: str) {
     file.mkdirAll(repo)
-    cmd = upkgCd(repo) + "git init -q && git config user.email test@up.dev && git config user.name tester"
+    cmd = upkgCd(repo) + "git init -q && git config user.email test@up.dev && git config user.name tester && git config commit.gpgsign false && git config tag.gpgsign false"
     assert process.exec(cmd) == 0
 }
 
@@ -71,7 +71,7 @@ func upkgGitRelease(repo: str, tag: str, toml: str, relPath: str, code: str) {
     msg = "rel"
     if tag != "" { msg = "rel " + tag }
     cmd = upkgCd(repo) + "git add -A && git -c commit.gpgsign=false commit -q -m \"" + msg + "\""
-    if tag != "" { cmd = cmd + " && git tag " + tag }
+    if tag != "" { cmd = cmd + " && git -c tag.gpgsign=false tag " + tag }
     assert process.exec(cmd) == 0
 }
 
@@ -435,7 +435,7 @@ test "upkg unit: pkgRunCli dispatch, branch checkout, offline cached tags, multi
     rDual = w + "/r_dual"
     upkgGitInit(rDual)
     upkgGitRelease(rDual, "v1.0.0", "[package]\nname = \"dual\"\nversion = \"1.0.0\"\n", "src/mod.up", "func dVal() -> int { return 10 }\n")
-    assert process.exec(upkgCd(rDual) + "git tag v1.0.0-dup") == 0
+    assert process.exec(upkgCd(rDual) + "git -c tag.gpgsign=false tag v1.0.0-dup") == 0
     upkgGitRelease(rDual, "v1.2.0", "[package]\nname = \"dual\"\nversion = \"1.2.0\"\n", "src/mod.up", "func dVal() -> int { return 12 }\n")
     upkgGitRelease(rDual, "v2.0.0", "[package]\nname = \"dual\"\nversion = \"2.0.0\"\n", "src/mod.up", "func dVal() -> int { return 20 }\n")
 
@@ -506,6 +506,660 @@ test "upkg unit: pkgRunCli dispatch, branch checkout, offline cached tags, multi
     assert len(kwRefs) == 2
     assert kwRefs[0].modPath == "up.num"
     assert kwRefs[1].modPath == "up.ml"
+
+    os.setEnv("UP_PKG_DIR", prevPkg)
+    os.setEnv("UPKG_REGISTRY_URL", prevReg)
+    upkgRmDir(w)
+}
+
+
+test "upkg v3 unit: SemVer OR/hyphen/MVS, manifest v3, scoped overrides, integrity/CAS, and Lockfile v2 compat" {
+    # SemVer OR unions, hyphen ranges, MVS, pre-release opt-in, level ceilings, upgrade classification
+    v100 = pkgParseSemVer("1.0.0")
+    v150 = pkgParseSemVer("1.5.0")
+    v200 = pkgParseSemVer("2.0.0")
+    vPre = pkgParseSemVer("1.5.0-rc.1")
+    assert pkgFormatSemVer(vPre) == "1.5.0-rc.1"
+    assert pkgFormatSemVer(pkgParseSemVer("bad")) == ""
+    assert pkgSemVerSatisfiesOpt(v150, "^1.0.0 || ^2.0.0", false)
+    assert pkgSemVerSatisfiesOpt(v200, "^1.0.0 || ^2.0.0", false)
+    assert pkgSemVerSatisfiesOpt(v150, "1.0.0 - 2.0.0", false)
+    assert !pkgSemVerSatisfiesOpt(pkgParseSemVer("2.1.0"), "1.0.0 - 2.0.0", false)
+    assert pkgSemVerSatisfiesOpt(vPre, "*", true)
+    assert !pkgSemVerSatisfiesOpt(vPre, "*", false)
+
+    tags = pkgSortSemVerTagsDesc(["v1.0.0", "v1.1.0", "v1.5.0", "v2.0.0"])
+    assert pkgBestTagForConstraintsOpt(tags, ["^1.0.0"], "", "highest", false) == "v1.5.0"
+    assert pkgBestTagForConstraintsOpt(tags, ["^1.0.0"], "", "mvs", false) == "v1.0.0"
+    assert pkgBestTagForConstraintsOpt(tags, [">=1.1.0,<2.0.0"], "", "mvs", false) == "v1.1.0"
+    assert pkgConstraintForLevel("1.2.3", "patch") == "~1.2.3"
+    assert pkgConstraintForLevel("1.2.3", "minor") == "^1.2.3"
+    assert pkgConstraintForLevel("1.2.3", "major") == "*"
+    assert pkgClassifyUpgrade("1.0.0", "1.0.0") == "up-to-date"
+    assert pkgClassifyUpgrade("1.0.0", "1.0.1") == "patch"
+    assert pkgClassifyUpgrade("1.0.0", "1.2.0") == "minor"
+    assert pkgClassifyUpgrade("1.0.0", "2.0.0") == "major"
+    assert pkgClassifyUpgrade("1.0.0", "1.1.0-rc.1") == "prerelease"
+    assert pkgClassifyUpgrade("2.0.0", "1.0.0") == "downgrade"
+    assert pkgClassifyUpgrade("bad", "1.0.0") == "unknown"
+
+    # Manifest v3 parsing (inline tables, multiline arrays, workspace, resolution, overrides) & round-trip serialization
+    manTxt = "[package]\nname = \"demo\"\nversion = \"1.2.0\"\ndescription = \"Demo\"\nlicense = \"MIT\"\nhomepage = \"https://uplang.dev\"\nentry = \"src/main.up\"\nup_version = \"0.3.0\"\n\n[workspace]\nmembers = [\n  \"packages/*\",\n]\nexclude = [\"packages/skip\"]\n\n[workspace.dependencies]\nlogger = \"logger@^1.0.0\"\n\n[resolution]\nstrategy = \"mvs\"\nstrict_peers = true\nallow_prerelease = true\n\n[dependencies]\na = { version = \"^1.0.0\", optional = true }\nb = { workspace = true, version = \"^1.0.0\" }\nc = { path = \"../local\" }\nd = { repo = \"github.com/acme/d\", version = \"^1.0.0\" }\ne = { spec = \"github.com/acme/e@v1.0.0\" }\n\n[peer]\ncore = \"^2.0.0\"\n\n[build]\ncodegen = \"../cg\"\n\n[overrides]\ncommon = \"1.0.0\"\n\"pkgB>common\" = \"2.0.1\"\n"
+    m = pkgParseManifestText(manTxt)
+    assert m.name == "demo" && m.strategy == "mvs" && m.strictPeers && m.allowPrerelease
+    assert len(m.wsMembers) == 1 && len(m.wsExclude) == 1 && m.wsDeps.has("logger")
+    assert len(m.optDeps) == 1 && m.optDeps[0][0] == "a"
+    assert len(m.peerDeps) == 1 && len(m.buildDeps) == 1
+    ser = pkgSerializeManifest(m)
+    assert ser.contains("[workspace]") && ser.contains("[resolution]") && ser.contains("[overrides]")
+    m2 = pkgParseManifestText(ser)
+    assert m2.name == "demo" && m2.strategy == "mvs" && m2.strictPeers
+
+    # Scoped overrides matcher
+    ov = Map<str, str>()
+    ov["common"] = "1.0.0"
+    ov["pkgB>common"] = "2.0.1"
+    ov["app>pkgA>pkgB>common"] = "3.0.0"
+    ov["*>special"] = "1.1.0"
+    assert len(pkgMatchOverride(ov, ["app"], "missing")) == 0
+    assert pkgMatchOverride(ov, ["app", "pkgA"], "common")[1] == "1.0.0"
+    assert pkgMatchOverride(ov, ["app", "pkgB"], "common")[1] == "2.0.1"
+    assert pkgMatchOverride(ov, ["app", "pkgA", "pkgB"], "common")[1] == "3.0.0"
+    assert pkgMatchOverride(ov, ["app", "any"], "special")[1] == "1.1.0"
+
+    # Relative path, integrity hashing (including binary NUL bytes), CAS store, and Lockfile v2 backwards compatibility
+    w = upkgTmpBase("v3unit")
+    cdir = w + "/cache"
+    d1 = w + "/pkg_dir"
+    file.mkdirAll(d1 + "/src")
+    file.writeAll(d1 + "/src/mod.up", "func ok() -> int { return 1 }\n")
+    assert pkgRelativePath(w, d1) == "pkg_dir"
+    assert pkgRelativePath(d1, w) == ".."
+    assert pkgRelativePath(w, w) == "."
+    h1 = pkgHashDirectory(d1)
+    assert h1.startsWith("sha256:") && len(h1) == 71
+    assert pkgVerifyIntegrity(d1, h1) == ""
+    assert pkgVerifyIntegrity(d1, "") != ""
+    assert pkgVerifyIntegrity(w + "/nope", h1) != ""
+    assert pkgVerifyIntegrity(d1, "sha256:0000000000000000000000000000000000000000000000000000000000000000") != ""
+
+    # Binary file with NUL byte hashes deterministically
+    file.writeHex(d1 + "/data.bin", "00010200ff")
+    hBin = pkgHashDirectory(d1)
+    assert hBin != h1 && pkgVerifyIntegrity(d1, hBin) == ""
+
+    prevPkg = os.env("UP_PKG_DIR")
+    os.setEnv("UP_PKG_DIR", cdir)
+    dig = pkgStoreIngestDir(d1)
+    assert dig == hBin
+    assert len(pkgStoreList()) == 1
+    assert pkgStoreObjectPath("bad") == ""
+    emptyKeep = Map<str, int>()
+    pr = pkgStorePrune(emptyKeep)
+    assert pr[0] == 1 && pr[2] > 0
+    os.setEnv("UP_PKG_DIR", prevPkg)
+
+    # Backwards-compatible Lockfile v2 reader (multiline arrays) + v1 compat + diff engine
+    v2Path = w + "/v2.lock"
+    file.writeAll(v2Path, "version = 2\n\n[root]\nname = \"legacy\"\ndependencies = [\n  \"alpha = alpha@1.0.0#11111111\",\n]\n\n[[package]]\nid = \"alpha@1.0.0#11111111\"\nname = \"alpha\"\nversion = \"1.0.0\"\nsource = \"github.com/acme/alpha@v1.0.0\"\nrepo = \"github.com/acme/alpha\"\nref = \"v1.0.0\"\ncommit = \"0123456789abcdef0123456789abcdef01234567\"\npath = \"" + d1 + "\"\ndependencies = []\n")
+    ld2 = pkgReadLockfile(v2Path)
+    assert ld2.exists && ld2.version == 2 && ld2.rootName == "legacy" && len(ld2.nodes) == 1
+    assert ld2.rootDeps["alpha"] == "alpha@1.0.0#11111111"
+    v3Str = pkgRenderLockfile("legacy", ld2.rootDeps, ld2.nodes)
+    assert v3Str.contains("lockfile_version = 3")
+
+    # Lockfile v1 compat (missing id)
+    v1Path = w + "/v1.lock"
+    file.writeAll(v1Path, "[[package]]\nname = \"oldpkg\"\ncommit = \"abcdef\"\npath = \"" + d1 + "\"\n")
+    ld1 = pkgReadLockfile(v1Path)
+    assert ld1.exists && len(ld1.nodes) == 1 && ld1.rootDeps["oldpkg"] == "oldpkg@abcdef"
+
+    # Diff lockfiles (upgrade, downgrade, added, removed, integrity change)
+    ldNext = pkgReadLockfile(v2Path)
+    ldNext.nodes[0].id = "alpha@1.2.0#22222222"
+    ldNext.nodes[0].version = "1.2.0"
+    dUpg = pkgDiffLockfiles(ld2, ldNext)
+    assert dUpg.hasChanges && len(dUpg.upgraded) == 1
+    dDown = pkgDiffLockfiles(ldNext, ld2)
+    assert dDown.hasChanges && len(dDown.downgraded) == 1
+    pkgPrintDiff(dUpg)
+    pkgPrintDiff(dDown)
+    upkgRmDir(w)
+}
+
+test "upkg v3 scenario: depth-8 chain, 4-way cross-depth narrowing, and v1+v2+v3+pre-1.0 coexistence" {
+    w = upkgTmpBase("v3deep")
+    cdir = w + "/cache"
+    file.mkdirAll(cdir)
+    prevPkg = os.env("UP_PKG_DIR")
+    os.setEnv("UP_PKG_DIR", cdir)
+
+    # 1. Depth-8 linear chain (layer1 -> ... -> layer8)
+    d = 8
+    while d >= 1 {
+        rp = w + "/r_layer" + str(d)
+        upkgGitInit(rp)
+        toml = "[package]\nname = \"layer" + str(d) + "\"\nversion = \"1.0.0\"\n"
+        if d < 8 {
+            nxt = w + "/r_layer" + str(d + 1)
+            toml = toml + "\n[dependencies]\nlayer" + str(d + 1) + " = \"file://" + nxt + "@^1.0.0\"\n"
+        }
+        upkgGitRelease(rp, "v1.0.0", toml, "src/mod.up", "func lv" + str(d) + "() -> int { return " + str(d) + " }\n")
+        d -= 1
+    }
+    appDeep = w + "/app_deep"
+    file.mkdirAll(appDeep)
+    file.writeAll(appDeep + "/upkg.toml", "[package]\nname = \"deep-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlayer1 = \"file://" + w + "/r_layer1@^1.0.0\"\n")
+    assert pkgInstallOpts(appDeep, false, false, false, false) == 0
+    ldDeep = pkgReadLockfile(appDeep + "/up.lock")
+    assert ldDeep.version == 3 && len(ldDeep.nodes) == 8 && ldDeep.manifestHash.startsWith("sha256:")
+    assert pkgWhy(appDeep, "layer8") == 0
+    assert pkgWhy(appDeep, "nonexistent_pkg") == 1
+    assert pkgTreeOpts(appDeep, 2, false) == 0
+
+    # 2. 4-way cross-depth SemVer narrowing (^1.0.0, >=1.1.0,<1.3.0, ~1.2.0, =1.2.3) -> 1 unified common@1.2.3!
+    common = w + "/r_common"
+    upkgGitInit(common)
+    cvers = ["v0.1.5", "v0.2.3", "v1.0.0", "v1.1.0", "v1.2.0", "v1.2.3", "v1.2.5", "v1.3.0", "v2.0.1", "v3.1.0"]
+    for vi in range(len(cvers)) {
+        vt = cvers[vi]
+        vn = vt.readN(1, len(vt) - 1).toStr()
+        upkgGitRelease(common, vt, "[package]\nname = \"common\"\nversion = \"" + vn + "\"\n", "src/mod.up", "func cver() -> str { return \"" + vn + "\" }\n")
+    }
+    bA = w + "/r_bA"
+    bB = w + "/r_bB"
+    bC = w + "/r_bC"
+    bD = w + "/r_bD"
+    upkgGitInit(bA)
+    upkgGitRelease(bA, "v1.0.0", "[package]\nname = \"branchA\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@>=1.1.0,<1.3.0\"\n", "src/mod.up", "func ba() -> int { return 1 }\n")
+    upkgGitInit(bC)
+    upkgGitRelease(bC, "v1.0.0", "[package]\nname = \"branchC\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@~1.2.0\"\n", "src/mod.up", "func bc() -> int { return 3 }\n")
+    upkgGitInit(bB)
+    upkgGitRelease(bB, "v1.0.0", "[package]\nname = \"branchB\"\nversion = \"1.0.0\"\n\n[dependencies]\nbranchC = \"file://" + bC + "@^1.0.0\"\n", "src/mod.up", "func bb() -> int { return 2 }\n")
+    upkgGitInit(bD)
+    upkgGitRelease(bD, "v1.0.0", "[package]\nname = \"branchD\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@=1.2.3\"\n", "src/mod.up", "func bd() -> int { return 4 }\n")
+
+    appNarrow = w + "/app_narrow"
+    file.mkdirAll(appNarrow)
+    file.writeAll(appNarrow + "/upkg.toml", "[package]\nname = \"narrow-app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@^1.0.0\"\nbranchA = \"file://" + bA + "@^1.0.0\"\nbranchB = \"file://" + bB + "@^1.0.0\"\nbranchD = \"file://" + bD + "@^1.0.0\"\n")
+    assert pkgInstallOpts(appNarrow, false, false, false, true) == 0
+    ldNar = pkgReadLockfile(appNarrow + "/up.lock")
+    commonCount = 0
+    commonVer = ""
+    for i in range(len(ldNar.nodes)) {
+        if ldNar.nodes[i].name == "common" {
+            commonCount += 1
+            commonVer = ldNar.nodes[i].version
+        }
+    }
+    assert commonCount == 1 && commonVer == "1.2.3"
+
+    # 3. Multi-version coexistence (v0.1.5 + v0.2.3 + v1.3.0 + v2.0.1 + v3.1.0) + multi-version lockfile fast path
+    wApi = w + "/r_api"
+    wWork = w + "/r_worker"
+    wNext = w + "/r_nextgen"
+    wLegA = w + "/r_legA"
+    wLegB = w + "/r_legB"
+    upkgGitInit(wApi)
+    upkgGitRelease(wApi, "v1.0.0", "[package]\nname = \"api\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@^1.0.0\"\n", "src/mod.up", "func a() -> int { return 1 }\n")
+    upkgGitInit(wWork)
+    upkgGitRelease(wWork, "v1.0.0", "[package]\nname = \"worker\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@^2.0.0\"\n", "src/mod.up", "func b() -> int { return 2 }\n")
+    upkgGitInit(wNext)
+    upkgGitRelease(wNext, "v1.0.0", "[package]\nname = \"nextgen\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@^3.0.0\"\n", "src/mod.up", "func c() -> int { return 3 }\n")
+    upkgGitInit(wLegA)
+    upkgGitRelease(wLegA, "v1.0.0", "[package]\nname = \"legA\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@^0.1.0\"\n", "src/mod.up", "func d() -> int { return 4 }\n")
+    upkgGitInit(wLegB)
+    upkgGitRelease(wLegB, "v1.0.0", "[package]\nname = \"legB\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@^0.2.0\"\n", "src/mod.up", "func e() -> int { return 5 }\n")
+
+    appMulti = w + "/app_multi"
+    file.mkdirAll(appMulti)
+    file.writeAll(appMulti + "/upkg.toml", "[package]\nname = \"multi-app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncommon = \"file://" + common + "@^1.0.0\"\napi = \"file://" + wApi + "@^1.0.0\"\nworker = \"file://" + wWork + "@^1.0.0\"\nnextgen = \"file://" + wNext + "@^1.0.0\"\nlegA = \"file://" + wLegA + "@^1.0.0\"\nlegB = \"file://" + wLegB + "@^1.0.0\"\n")
+    assert pkgInstallOpts(appMulti, false, false, false, false) == 0
+    ldMul = pkgReadLockfile(appMulti + "/up.lock")
+    cVers = List<str>()
+    for i in range(len(ldMul.nodes)) {
+        if ldMul.nodes[i].name == "common" { cVers.push(ldMul.nodes[i].version) }
+    }
+    cVers.sort()
+    assert len(cVers) == 5 && cVers[0] == "0.1.5" && cVers[1] == "0.2.3" && cVers[2] == "1.3.0" && cVers[3] == "2.0.1" && cVers[4] == "3.1.0"
+    # Warm install on 5-version isolated graph hits lockfile-first fast path cleanly
+    assert pkgInstallOpts(appMulti, false, false, false, true) == 0
+    assert pkgTreeOpts(appMulti, -1, true) == 0
+    assert pkgWhy(appMulti, "common") == 0
+    assert pkgCheck(appMulti) == 0
+
+    os.setEnv("UP_PKG_DIR", prevPkg)
+    upkgRmDir(w)
+}
+
+
+test "upkg v3 scenario: 3-cycle + diamond, [optional] fallback, [peer] strict/warning, and --prod" {
+    w = upkgTmpBase("v3cyc")
+    cdir = w + "/cache"
+    regDir = w + "/reg"
+    file.mkdirAll(cdir)
+    file.mkdirAll(regDir + "/p")
+    file.writeAll(regDir + "/index.json", "{\"packages\":[]}")
+    prevPkg = os.env("UP_PKG_DIR")
+    prevReg = os.env("UPKG_REGISTRY_URL")
+    os.setEnv("UP_PKG_DIR", cdir)
+    os.setEnv("UPKG_REGISTRY_URL", "file://" + regDir)
+
+    # 3-cycle (cycA -> cycB -> cycC -> cycA) + diamond -> cycC
+    cA = w + "/r_cycA"
+    cB = w + "/r_cycB"
+    cC = w + "/r_cycC"
+    dia = w + "/r_dia"
+    upkgGitInit(cA)
+    upkgGitInit(cB)
+    upkgGitInit(cC)
+    upkgGitInit(dia)
+    upkgGitRelease(cA, "v1.0.0", "[package]\nname = \"cycA\"\nversion = \"1.0.0\"\n\n[dependencies]\ncycB = \"file://" + cB + "@^1.0.0\"\n", "src/mod.up", "func ca() -> int { return 1 }\n")
+    upkgGitRelease(cB, "v1.0.0", "[package]\nname = \"cycB\"\nversion = \"1.0.0\"\n\n[dependencies]\ncycC = \"file://" + cC + "@^1.0.0\"\n", "src/mod.up", "func cb() -> int { return 2 }\n")
+    upkgGitRelease(cC, "v1.0.0", "[package]\nname = \"cycC\"\nversion = \"1.0.0\"\n\n[dependencies]\ncycA = \"file://" + cA + "@^1.0.0\"\n", "src/mod.up", "func cc() -> int { return 3 }\n")
+    upkgGitRelease(dia, "v1.0.0", "[package]\nname = \"diamond\"\nversion = \"1.0.0\"\n\n[dependencies]\ncycC = \"file://" + cC + "@^1.0.0\"\n", "src/mod.up", "func di() -> int { return 4 }\n")
+
+    appCyc = w + "/app_cyc"
+    file.mkdirAll(appCyc)
+    file.writeAll(appCyc + "/upkg.toml", "[package]\nname = \"cyc-app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncycA = \"file://" + cA + "@^1.0.0\"\ndiamond = \"file://" + dia + "@^1.0.0\"\n")
+    assert pkgInstallOpts(appCyc, false, false, false, false) == 0
+    assert len(pkgReadLockfile(appCyc + "/up.lock").nodes) == 4
+    assert pkgTree(appCyc) == 0
+    assert pkgWhy(appCyc, "cycC") == 0
+
+    # [optional] graceful fallback, [peer] warning vs --strict-peers, and --prod exclusion
+    rDev = w + "/r_rootdev"
+    rOptGood = w + "/r_optgood"
+    rCore = w + "/r_core"
+    rLib = w + "/r_lib"
+    upkgGitInit(rDev)
+    upkgGitRelease(rDev, "v1.0.0", "[package]\nname = \"rootdev\"\nversion = \"1.0.0\"\n", "src/mod.up", "func rd() -> int { return 1 }\n")
+    upkgGitInit(rOptGood)
+    upkgGitRelease(rOptGood, "v1.0.0", "[package]\nname = \"optgood\"\nversion = \"1.0.0\"\n", "src/mod.up", "func og() -> int { return 1 }\n")
+    upkgGitInit(rCore)
+    upkgGitRelease(rCore, "v1.0.0", "[package]\nname = \"core\"\nversion = \"1.0.0\"\n", "src/mod.up", "func co() -> int { return 1 }\n")
+    upkgGitRelease(rCore, "v2.0.0", "[package]\nname = \"core\"\nversion = \"2.0.0\"\n", "src/mod.up", "func co() -> int { return 2 }\n")
+    upkgGitInit(rLib)
+    upkgGitRelease(rLib, "v1.0.0", "[package]\nname = \"lib\"\nversion = \"1.0.0\"\n\n[optional]\noptgood = \"file://" + rOptGood + "@^1.0.0\"\noptmissing = \"optmissing@^1.0.0\"\noptbadver = \"file://" + rOptGood + "@^9.0.0\"\n\n[peer]\ncore = \"^2.0.0\"\n", "src/mod.up", "func lb() -> int { return 1 }\n")
+
+    appSc = w + "/app_scope"
+    file.mkdirAll(appSc)
+    file.writeAll(appSc + "/upkg.toml", "[package]\nname = \"scope-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = \"file://" + rLib + "@^1.0.0\"\ncore = \"file://" + rCore + "@v1.0.0\"\n\n[dev]\nrootdev = \"file://" + rDev + "@^1.0.0\"\n\n[optional]\nbadlocal = \"./does-not-exist\"\n")
+
+    # Default mode warns on peer conflict & skips unavailable optional deps
+    assert pkgInstallOpts(appSc, false, false, false, false) == 0
+    ldSc = pkgReadLockfile(appSc + "/up.lock")
+    hasDev = false
+    hasOptGood = false
+    for i in range(len(ldSc.nodes)) {
+        if ldSc.nodes[i].name == "rootdev" { hasDev = true }
+        if ldSc.nodes[i].name == "optgood" { hasOptGood = true }
+    }
+    assert hasDev && hasOptGood
+
+    # --strict-peers fails on peer conflict
+    optsStrict = PkgResolveOpts()
+    optsStrict.strictPeers = true
+    optsStrict.strictPeersSet = true
+    assert pkgInstallWithOpts(appSc, optsStrict) != 0
+
+    # --prod excludes [dev]
+    optsProd = PkgResolveOpts()
+    optsProd.prod = true
+    assert pkgInstallWithOpts(appSc, optsProd) == 0
+    ldProd = pkgReadLockfile(appSc + "/up.lock")
+    hasDevProd = false
+    for i in range(len(ldProd.nodes)) {
+        if ldProd.nodes[i].name == "rootdev" { hasDevProd = true }
+    }
+    assert !hasDevProd
+
+    # Missing peer fails under --strict-peers, warns in default mode
+    file.writeAll(appSc + "/upkg.toml", "[package]\nname = \"scope-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = \"file://" + rLib + "@^1.0.0\"\n")
+    assert pkgInstallOpts(appSc, false, false, false, false) == 0
+    assert pkgInstallWithOpts(appSc, optsStrict) != 0
+
+    os.setEnv("UP_PKG_DIR", prevPkg)
+    os.setEnv("UPKG_REGISTRY_URL", prevReg)
+    upkgRmDir(w)
+}
+
+test "upkg v3 scenario: [workspace] monorepo and [overrides] global/scoped/local patch" {
+    w = upkgTmpBase("v3ws")
+    cdir = w + "/cache"
+    file.mkdirAll(cdir)
+    prevPkg = os.env("UP_PKG_DIR")
+    os.setEnv("UP_PKG_DIR", cdir)
+
+    rLog = w + "/r_logger"
+    rHttp = w + "/r_http"
+    upkgGitInit(rLog)
+    upkgGitRelease(rLog, "v1.0.0", "[package]\nname = \"logger\"\nversion = \"1.0.0\"\n", "src/mod.up", "func lg() -> int { return 10 }\n")
+    upkgGitRelease(rLog, "v1.4.0", "[package]\nname = \"logger\"\nversion = \"1.4.0\"\n", "src/mod.up", "func lg() -> int { return 14 }\n")
+    upkgGitInit(rHttp)
+    upkgGitRelease(rHttp, "v1.0.0", "[package]\nname = \"http\"\nversion = \"1.0.0\"\n\n[dependencies]\nlogger = \"file://" + rLog + "@^1.0.0\"\n", "src/mod.up", "func ht() -> int { return 1 }\n")
+
+    # 1. Workspace monorepo with workspace:*, workspace:^1.0.0, { workspace = true }, and exclude
+    mono = w + "/mono"
+    file.mkdirAll(mono + "/packages/core/src")
+    file.mkdirAll(mono + "/packages/web/src")
+    file.mkdirAll(mono + "/packages/cli/src")
+    file.mkdirAll(mono + "/packages/ignored/src")
+    file.writeAll(mono + "/upkg.toml", "[package]\nname = \"mono-root\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/ignored\"]\n\n[workspace.dependencies]\nlogger = \"file://" + rLog + "@^1.0.0\"\n")
+    file.writeAll(mono + "/packages/core/upkg.toml", "[package]\nname = \"core\"\nversion = \"1.2.0\"\n\n[dependencies]\nlogger = { workspace = true }\n")
+    file.writeAll(mono + "/packages/core/src/mod.up", "func coreFn() -> int { return 1 }\n")
+    file.writeAll(mono + "/packages/web/upkg.toml", "[package]\nname = \"web\"\nversion = \"1.0.0\"\n\n[dependencies]\ncore = \"workspace:^1.0.0\"\nhttp = \"file://" + rHttp + "@^1.0.0\"\n")
+    file.writeAll(mono + "/packages/web/src/mod.up", "func webFn() -> int { return 2 }\n")
+    file.writeAll(mono + "/packages/cli/upkg.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\n\n[dependencies]\ncore = \"workspace:*\"\nweb = \"workspace:*\"\n")
+    file.writeAll(mono + "/packages/cli/src/mod.up", "func cliFn() -> int { return 3 }\n")
+    file.writeAll(mono + "/packages/ignored/upkg.toml", "[package]\nname = \"ignored\"\nversion = \"1.0.0\"\n")
+
+    assert pkgInstallOpts(mono, false, false, false, false) == 0
+    ldMono = pkgReadLockfile(mono + "/up.lock")
+    assert len(ldMono.rootWorkspaceMembers.keys()) == 3
+    assert ldMono.rootWorkspaceMembers.has("core") && ldMono.rootWorkspaceMembers.has("web") && ldMono.rootWorkspaceMembers.has("cli")
+    assert !ldMono.rootWorkspaceMembers.has("ignored")
+    logCnt = 0
+    logVer = ""
+    for i in range(len(ldMono.nodes)) {
+        if ldMono.nodes[i].name == "logger" { logCnt += 1; logVer = ldMono.nodes[i].version }
+    }
+    assert logCnt == 1 && logVer == "1.4.0"
+    assert pkgCheck(mono) == 0
+    assert pkgTree(mono) == 0
+
+    # Incompatible workspace range & missing workspace dep fail cleanly
+    file.writeAll(mono + "/packages/web/upkg.toml", "[package]\nname = \"web\"\nversion = \"1.0.0\"\n\n[dependencies]\ncore = \"workspace:^2.0.0\"\n")
+    assert pkgInstallOpts(mono, false, false, false, false) != 0
+    file.writeAll(mono + "/packages/web/upkg.toml", "[package]\nname = \"web\"\nversion = \"1.0.0\"\n\n[dependencies]\nmissingws = \"workspace:*\"\n")
+    assert pkgInstallOpts(mono, false, false, false, false) != 0
+
+    # 2. Scoped [overrides]: global, parent>child, and local path patch
+    rCom = w + "/r_com"
+    rA = w + "/r_pkgA"
+    rB = w + "/r_pkgB"
+    rC = w + "/r_pkgC"
+    upkgGitInit(rCom)
+    upkgGitRelease(rCom, "v1.0.0", "[package]\nname = \"common\"\nversion = \"1.0.0\"\n", "src/mod.up", "func cv() -> int { return 1 }\n")
+    upkgGitRelease(rCom, "v1.2.5", "[package]\nname = \"common\"\nversion = \"1.2.5\"\n", "src/mod.up", "func cv() -> int { return 125 }\n")
+    upkgGitRelease(rCom, "v2.0.1", "[package]\nname = \"common\"\nversion = \"2.0.1\"\n", "src/mod.up", "func cv() -> int { return 201 }\n")
+    upkgGitInit(rA)
+    upkgGitRelease(rA, "v1.0.0", "[package]\nname = \"pkgA\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + rCom + "@^1.0.0\"\n", "src/mod.up", "func pa() -> int { return 1 }\n")
+    upkgGitInit(rB)
+    upkgGitRelease(rB, "v1.0.0", "[package]\nname = \"pkgB\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + rCom + "@^2.0.0\"\n", "src/mod.up", "func pb() -> int { return 2 }\n")
+    upkgGitInit(rC)
+    upkgGitRelease(rC, "v1.0.0", "[package]\nname = \"pkgC\"\nversion = \"1.0.0\"\n\n[dependencies]\ncommon = \"file://" + rCom + "@^1.0.0\"\n", "src/mod.up", "func pc() -> int { return 3 }\n")
+
+    patched = w + "/patched-common"
+    file.mkdirAll(patched + "/src")
+    file.writeAll(patched + "/upkg.toml", "[package]\nname = \"common\"\nversion = \"9.9.9\"\n")
+    file.writeAll(patched + "/src/mod.up", "func cv() -> int { return 999 }\n")
+
+    appOv = w + "/app_ov"
+    file.mkdirAll(appOv)
+    file.writeAll(appOv + "/upkg.toml", "[package]\nname = \"ov-app\"\nversion = \"0.1.0\"\n\n[dependencies]\npkgA = \"file://" + rA + "@^1.0.0\"\npkgB = \"file://" + rB + "@^1.0.0\"\npkgC = \"file://" + rC + "@^1.0.0\"\n\n[overrides]\ncommon = \"v1.0.0\"\n\"pkgB>common\" = \"v2.0.1\"\n\"pkgC>common\" = \"../patched-common\"\n")
+    assert pkgInstallOpts(appOv, false, false, false, true) == 0
+    ldOv = pkgReadLockfile(appOv + "/up.lock")
+    assert ldOv.overrides.has("common") && ldOv.overrides.has("pkgB>common") && ldOv.overrides.has("pkgC>common")
+    idA = ldOv.nodes[ldOv.getNodeIdx(ldOv.rootProdDeps["pkgA"])].getDep("common")
+    idB = ldOv.nodes[ldOv.getNodeIdx(ldOv.rootProdDeps["pkgB"])].getDep("common")
+    idC = ldOv.nodes[ldOv.getNodeIdx(ldOv.rootProdDeps["pkgC"])].getDep("common")
+    assert ldOv.nodes[ldOv.getNodeIdx(idA)].version == "1.0.0"
+    assert ldOv.nodes[ldOv.getNodeIdx(idB)].version == "2.0.1"
+    assert idC == "path:../patched-common"
+    assert pkgTree(appOv) == 0
+
+    os.setEnv("UP_PKG_DIR", prevPkg)
+    upkgRmDir(w)
+}
+
+test "upkg v3 scenario: selective updates, outdated, MVS vs highest, lock/sync/audit/tampering/tidy/cache & CLI" {
+    w = upkgTmpBase("v3ops")
+    cdir = w + "/cache"
+    file.mkdirAll(cdir)
+    prevPkg = os.env("UP_PKG_DIR")
+    os.setEnv("UP_PKG_DIR", cdir)
+
+    # 1. Selective updates (--patch, --minor, --major, --precise, --dry-run, --save) & outdated
+    rAlpha = w + "/r_alpha"
+    rBeta = w + "/r_beta"
+    upkgGitInit(rAlpha)
+    upkgGitRelease(rAlpha, "v1.0.0", "[package]\nname = \"alpha\"\nversion = \"1.0.0\"\n", "src/mod.up", "func al() -> int { return 100 }\n")
+    upkgGitRelease(rAlpha, "v1.1.0", "[package]\nname = \"alpha\"\nversion = \"1.1.0\"\n", "src/mod.up", "func al() -> int { return 110 }\n")
+    upkgGitInit(rBeta)
+    upkgGitRelease(rBeta, "v1.0.0", "[package]\nname = \"beta\"\nversion = \"1.0.0\"\n", "src/mod.up", "func be() -> int { return 100 }\n")
+    upkgGitRelease(rBeta, "v1.0.1", "[package]\nname = \"beta\"\nversion = \"1.0.1\"\n", "src/mod.up", "func be() -> int { return 101 }\n")
+
+    appUpd = w + "/app_upd"
+    file.mkdirAll(appUpd)
+    file.writeAll(appUpd + "/upkg.toml", "[package]\nname = \"upd-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nalpha = \"file://" + rAlpha + "@^1.0.0\"\nbeta = \"file://" + rBeta + "@^1.0.0\"\n")
+    assert pkgInstallOpts(appUpd, false, false, false, false) == 0
+    ld0 = pkgReadLockfile(appUpd + "/up.lock")
+    assert ld0.nodes[ld0.getNodeIdx(ld0.rootProdDeps["alpha"])].version == "1.1.0"
+    assert ld0.nodes[ld0.getNodeIdx(ld0.rootProdDeps["beta"])].version == "1.0.1"
+
+    # Publish newer upstream tags
+    upkgGitRelease(rAlpha, "v1.1.2", "[package]\nname = \"alpha\"\nversion = \"1.1.2\"\n", "src/mod.up", "func al() -> int { return 112 }\n")
+    upkgGitRelease(rAlpha, "v1.3.0", "[package]\nname = \"alpha\"\nversion = \"1.3.0\"\n", "src/mod.up", "func al() -> int { return 130 }\n")
+    upkgGitRelease(rAlpha, "v2.0.0", "[package]\nname = \"alpha\"\nversion = \"2.0.0\"\n", "src/mod.up", "func al() -> int { return 200 }\n")
+    upkgGitRelease(rBeta, "v1.2.0", "[package]\nname = \"beta\"\nversion = \"1.2.0\"\n", "src/mod.up", "func be() -> int { return 120 }\n")
+
+    # outdated reports all remote packages
+    assert pkgOutdated(appUpd, true) == 0
+
+    # dry-run patch does not mutate up.lock
+    assert pkgUpdate(appUpd, ["alpha"], "patch", "", true, false, "") == 0
+    ldDry = pkgReadLockfile(appUpd + "/up.lock")
+    assert ldDry.nodes[ldDry.getNodeIdx(ldDry.rootProdDeps["alpha"])].version == "1.1.0"
+
+    # patch update of alpha ONLY -> 1.1.2, beta stays pinned at 1.0.1!
+    assert pkgUpdate(appUpd, ["alpha"], "patch", "", false, false, "") == 0
+    ldP = pkgReadLockfile(appUpd + "/up.lock")
+    assert ldP.nodes[ldP.getNodeIdx(ldP.rootProdDeps["alpha"])].version == "1.1.2"
+    assert ldP.nodes[ldP.getNodeIdx(ldP.rootProdDeps["beta"])].version == "1.0.1"
+
+    # minor update of alpha ONLY -> 1.3.0, beta stays 1.0.1
+    assert pkgUpdate(appUpd, ["alpha"], "minor", "", false, false, "") == 0
+    ldMin = pkgReadLockfile(appUpd + "/up.lock")
+    assert ldMin.nodes[ldMin.getNodeIdx(ldMin.rootProdDeps["alpha"])].version == "1.3.0"
+    assert ldMin.nodes[ldMin.getNodeIdx(ldMin.rootProdDeps["beta"])].version == "1.0.1"
+
+    # precise downgrade beta@1.0.0
+    assert pkgUpdate(appUpd, ["beta@1.0.0"], "", "", false, false, "") == 0
+    ldPre = pkgReadLockfile(appUpd + "/up.lock")
+    assert ldPre.nodes[ldPre.getNodeIdx(ldPre.rootProdDeps["beta"])].version == "1.0.0"
+
+    # major update alpha with --save updates both upkg.toml and up.lock, then check passes!
+    assert pkgUpdate(appUpd, ["alpha"], "major", "", false, true, "") == 0
+    assert pkgParseManifest(appUpd + "/upkg.toml").deps[0][1].endsWith("@^2.0.0")
+    assert pkgCheck(appUpd) == 0
+
+    # 2. Highest vs MVS on identical diamond graph
+    rLeaf = w + "/r_mvs_leaf"
+    rMidA = w + "/r_mvs_midA"
+    rMidB = w + "/r_mvs_midB"
+    upkgGitInit(rLeaf)
+    upkgGitRelease(rLeaf, "v1.0.0", "[package]\nname = \"leaf\"\nversion = \"1.0.0\"\n", "src/mod.up", "func lf() -> int { return 10 }\n")
+    upkgGitRelease(rLeaf, "v1.1.0", "[package]\nname = \"leaf\"\nversion = \"1.1.0\"\n", "src/mod.up", "func lf() -> int { return 11 }\n")
+    upkgGitRelease(rLeaf, "v1.5.0", "[package]\nname = \"leaf\"\nversion = \"1.5.0\"\n", "src/mod.up", "func lf() -> int { return 15 }\n")
+    upkgGitInit(rMidA)
+    upkgGitRelease(rMidA, "v1.0.0", "[package]\nname = \"midA\"\nversion = \"1.0.0\"\n\n[dependencies]\nleaf = \"file://" + rLeaf + "@^1.0.0\"\n", "src/mod.up", "func ma() -> int { return 1 }\n")
+    upkgGitInit(rMidB)
+    upkgGitRelease(rMidB, "v1.0.0", "[package]\nname = \"midB\"\nversion = \"1.0.0\"\n\n[dependencies]\nleaf = \"file://" + rLeaf + "@>=1.1.0,<2.0.0\"\n", "src/mod.up", "func mb() -> int { return 2 }\n")
+
+    appMvs = w + "/app_mvs"
+    file.mkdirAll(appMvs)
+    file.writeAll(appMvs + "/upkg.toml", "[package]\nname = \"mvs-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmidA = \"file://" + rMidA + "@^1.0.0\"\nmidB = \"file://" + rMidB + "@^1.0.0\"\n")
+    assert pkgInstallOpts(appMvs, false, false, false, false) == 0
+    ldHi = pkgReadLockfile(appMvs + "/up.lock")
+    hiLeafVer = ""
+    for i in range(len(ldHi.nodes)) {
+        if ldHi.nodes[i].name == "leaf" { hiLeafVer = ldHi.nodes[i].version }
+    }
+    assert hiLeafVer == "1.5.0"
+
+    file.remove(appMvs + "/up.lock")
+    optsMvs = PkgResolveOpts()
+    optsMvs.strategy = "mvs"
+    assert pkgInstallWithOpts(appMvs, optsMvs) == 0
+    ldMvs = pkgReadLockfile(appMvs + "/up.lock")
+    mvsLeafVer = ""
+    for i in range(len(ldMvs.nodes)) {
+        if ldMvs.nodes[i].name == "leaf" { mvsLeafVer = ldMvs.nodes[i].version }
+    }
+    assert ldMvs.strategy == "mvs" && mvsLeafVer == "1.1.0"
+
+    # 3. Integrity tampering detection, lock, sync, audit (--strict), tidy, and cache <dir|ls|verify|prune|clean>
+    assert pkgLock(appUpd, true, false, List<str>(), false, true, "") == 0
+    assert pkgLock(appUpd, false, false, ["beta"], true, false, "") == 0
+    assert pkgSync(appUpd, true, true, false) == 0
+    assert pkgAudit(appUpd, true) == 0
+
+    # Tamper with cached alpha/src/mod.up -> check & audit catch SHA-256 mismatch!
+    ldT = pkgReadLockfile(appUpd + "/up.lock")
+    alphaNd = ldT.nodes[ldT.getNodeIdx(ldT.rootProdDeps["alpha"])]
+    modF = alphaNd.path + "/src/mod.up"
+    origMod = file.readAll(modF)
+    file.writeAll(modF, "// tampered\n")
+    assert pkgCheck(appUpd) != 0
+    assert pkgAudit(appUpd, false) != 0
+    assert pkgCheckOpts(appUpd, false) == 0
+    file.writeAll(modF, origMod)
+    assert pkgCheck(appUpd) == 0
+
+    # Remove beta without re-installing -> check fails -> tidy cleans orphaned node & prunes CAS!
+    assert pkgRemove(appUpd, "beta") == 0
+    assert pkgCheck(appUpd) != 0
+    assert pkgTidy(appUpd) == 0
+    assert len(pkgReadLockfile(appUpd + "/up.lock").nodes) == 1
+
+    # Cache subcommands: dir, ls, verify, prune, clean, unknown
+    assert pkgCacheManage("dir", appUpd) == 0
+    assert pkgCacheManage("ls", appUpd) == 0
+    assert pkgCacheManage("verify", appUpd) == 0
+    assert pkgCacheManage("prune", appUpd) == 0
+    assert pkgCacheManage("clean", appUpd) == 0
+    assert pkgCacheManage("invalid_action", appUpd) == 1
+
+    # 4. End-to-end CLI dispatch via pkgRunCli with --cwd
+    cliDir = w + "/cli_app"
+    file.mkdirAll(cliDir)
+    assert pkgRunCli(["up", "pkg", "--help"], 2) == 0
+    assert pkgRunCli(["up", "pkg", "init", "cliapp", "--workspace", "--force", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "add", "alpha", "file://" + rAlpha + "@^1.0.0", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "add", "--dev", "beta", "file://" + rBeta + "@^1.0.0", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "add", "--optional", "optloc", "./nope", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "add", "--peer", "p1", "file://" + rAlpha + "@^1.0.0", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "add", "--build", "b1", "file://" + rBeta + "@^1.0.0", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "list", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "install", "--mvs", "--profile", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "lock", "--check", "--cwd", cliDir], 2) != 0
+    assert pkgRunCli(["up", "pkg", "lock", "--check", "--mvs", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "install", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "lock", "--upgrade-package", "alpha", "--dry-run", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "sync", "--frozen", "--offline", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "outdated", "--all", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "update", "alpha", "--minor", "--dry-run", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "update", "alpha", "--precise", "1.1.0", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "tree", "--depth", "1", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "tree", "--duplicates", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "why", "alpha", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "why", "--cwd", cliDir], 2) == 1
+    assert pkgRunCli(["up", "pkg", "audit", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "check", "--no-integrity", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "tidy", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "cache", "ls", "--cwd", cliDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "remove", "optloc", "--cwd", cliDir], 2) == 0
+
+    os.setEnv("UP_PKG_DIR", prevPkg)
+    upkgRmDir(w)
+}
+
+
+test "upkg v3 scenario: error boundaries, audit warnings, corrupted CAS verify, and optional/v3 edge paths" {
+    w = upkgTmpBase("v3edge")
+    cdir = w + "/cache"
+    regDir = w + "/reg"
+    file.mkdirAll(cdir)
+    file.mkdirAll(regDir + "/p")
+    file.writeAll(regDir + "/index.json", "{\"packages\":[]}")
+    prevPkg = os.env("UP_PKG_DIR")
+    prevReg = os.env("UPKG_REGISTRY_URL")
+    os.setEnv("UP_PKG_DIR", cdir)
+    os.setEnv("UPKG_REGISTRY_URL", "file://" + regDir)
+
+    # 1. Audit warnings: unpinned branch, pre-release version, duplicate isolated packages, and --strict failure
+    rBr = w + "/r_br"
+    upkgGitInit(rBr)
+    upkgGitRelease(rBr, "", "[package]\nname = \"brpkg\"\nversion = \"0.1.0\"\n", "src/mod.up", "func b() -> int { return 1 }\n")
+    rPre = w + "/r_pre"
+    upkgGitInit(rPre)
+    upkgGitRelease(rPre, "v1.0.0-rc.1", "[package]\nname = \"prepkg\"\nversion = \"1.0.0-rc.1\"\n", "src/mod.up", "func p() -> int { return 1 }\n")
+    rDup = w + "/r_dup"
+    upkgGitInit(rDup)
+    upkgGitRelease(rDup, "v1.0.0", "[package]\nname = \"duppkg\"\nversion = \"1.0.0\"\n", "src/mod.up", "func d() -> int { return 1 }\n")
+    upkgGitRelease(rDup, "v2.0.0", "[package]\nname = \"duppkg\"\nversion = \"2.0.0\"\n", "src/mod.up", "func d() -> int { return 2 }\n")
+
+    appAud = w + "/app_aud"
+    file.mkdirAll(appAud)
+    file.writeAll(appAud + "/upkg.toml", "[package]\nname = \"aud-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nbrpkg = \"file://" + rBr + "\"\nprepkg = \"file://" + rPre + "@v1.0.0-rc.1\"\ndup1 = \"file://" + rDup + "@v1.0.0\"\ndup2 = \"file://" + rDup + "@v2.0.0\"\n\n[optional]\noptok = \"file://" + rPre + "@v1.0.0-rc.1\"\n")
+    assert pkgInstallOpts(appAud, false, false, false, false) == 0
+    # Warnings present -> non-strict passes, --strict fails!
+    assert pkgAudit(appAud, false) == 0
+    assert pkgAudit(appAud, true) != 0
+    assert pkgTree(appAud) == 0
+    assert pkgOutdated(appAud, false) == 0
+
+    # Corrupt a CAS store object and confirm `cache verify` detects it (returns 1)!
+    storeEntries = pkgStoreList()
+    assert len(storeEntries) >= 1
+    corruptObj = pkgStoreObjectPath(storeEntries[0])
+    file.writeAll(corruptObj + "/tamper.txt", "corrupted")
+    assert pkgCacheManage("verify", appAud) == 1
+    assert pkgCacheManage("clean", appAud) == 0
+
+    # 2. Error boundaries: ECONFLICT, ENOTFOUND (registry & local), offline missing cache, EFETCH optional fallback
+    appErr = w + "/app_err"
+    file.mkdirAll(appErr)
+    file.writeAll(appErr + "/upkg.toml", "[package]\nname = \"err-app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndup = \"file://" + rDup + "@^9.0.0\"\n")
+    assert pkgInstallOpts(appErr, false, false, false, false) != 0
+
+    file.writeAll(appErr + "/upkg.toml", "[package]\nname = \"err-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing_reg = \"missing_reg@^1.0.0\"\n")
+    assert pkgInstallOpts(appErr, false, false, false, false) != 0
+    assert pkgInstallOpts(appErr, false, false, true, false) != 0
+
+    file.writeAll(appErr + "/upkg.toml", "[package]\nname = \"err-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing_loc = \"./does_not_exist\"\n")
+    assert pkgInstallOpts(appErr, false, false, false, false) != 0
+
+    file.writeAll(appErr + "/upkg.toml", "[package]\nname = \"err-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nbadgit = \"file://" + w + "/no_such_repo@v1.0.0\"\n")
+    assert pkgInstallOpts(appErr, false, false, false, false) != 0
+    assert pkgInstallOpts(appErr, false, false, true, false) != 0
+
+    file.writeAll(appErr + "/upkg.toml", "[package]\nname = \"err-app\"\nversion = \"0.1.0\"\n\n[optional]\nbadgit_opt = \"file://" + w + "/no_such_repo@v1.0.0\"\n")
+    assert pkgInstallOpts(appErr, false, false, false, false) == 0
+    assert pkgOutdated(appErr, true) == 0
+
+    # 3. Missing manifest / lockfile error paths for new operations & CLI inferred-name add
+    emptyDir = w + "/empty_ops"
+    file.mkdirAll(emptyDir)
+    assert pkgUpdate(emptyDir, List<str>(), "minor", "", false, false, "") != 0
+    assert pkgOutdated(emptyDir, false) != 0
+    assert pkgWhy(emptyDir, "x") != 0
+    assert pkgAudit(emptyDir, false) != 0
+    assert pkgTidy(emptyDir) != 0
+    assert pkgInitOpts(emptyDir, "eapp", false, false) == 0
+    assert pkgOutdated(emptyDir, false) != 0
+    assert pkgRunCli(["up", "pkg", "add", "file://" + rDup + "@v1.0.0", "--cwd", emptyDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "install", "--frozen", "--cwd", emptyDir], 2) != 0
+    assert pkgRunCli(["up", "pkg", "update", "--cwd", emptyDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "update", "--cwd", emptyDir], 2) == 0
+
+    # 4. Missing checkout path audit error (no integrity field, path missing)
+    noIntDir = w + "/noint"
+    file.mkdirAll(noIntDir)
+    file.writeAll(noIntDir + "/up.lock", "version = 2\n\n[root]\nname = \"noint\"\ndependencies = [\"x = x@1\"]\n\n[[package]]\nid = \"x@1\"\nname = \"x\"\nsource = \"local\"\npath = \"" + w + "/gone_dir\"\ndependencies = []\n")
+    assert pkgAudit(noIntDir, false) != 0
+    assert pkgTreeOpts(noIntDir, -1, true) == 0
 
     os.setEnv("UP_PKG_DIR", prevPkg)
     os.setEnv("UPKG_REGISTRY_URL", prevReg)
