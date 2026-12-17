@@ -171,6 +171,22 @@ class Codegen {
     cDeclaredSyms: Map<str, int>
     pendingLambdas: List<int>
     emittedLambdas: Map<int, int>
+    curFuncName: str
+    stackPrimPtrs: Map<str, str>
+    stackPrimLens: Map<str, str>
+    stackPodPtrs: Map<str, str>
+    stackPodLens: Map<str, str>
+    stackPodCls: Map<str, str>
+    flatObjAliasAlloca: Map<str, str>
+    flatObjAliasCls: Map<str, str>
+    flatThisPtr: str
+    flatThisCls: str
+    flatCloneQueue: List<str>
+    flatCloneSeen: Map<str, int>
+    flatInitQueue: List<str>
+    flatInitSeen: Map<str, int>
+    fnNodeByName: Map<str, int>
+    localConstIntVals: Map<str, int>
     pendingWraps: List<str>
     emittedWraps: Map<str, int>
     wasmMode: bool
@@ -269,6 +285,22 @@ class Codegen {
         this.cDeclaredSyms = Map<str, int>()
         this.pendingLambdas = List<int>()
         this.emittedLambdas = Map<int, int>()
+        this.curFuncName = ""
+        this.stackPrimPtrs = Map<str, str>()
+        this.stackPrimLens = Map<str, str>()
+        this.stackPodPtrs = Map<str, str>()
+        this.stackPodLens = Map<str, str>()
+        this.stackPodCls = Map<str, str>()
+        this.flatObjAliasAlloca = Map<str, str>()
+        this.flatObjAliasCls = Map<str, str>()
+        this.flatThisPtr = ""
+        this.flatThisCls = ""
+        this.flatCloneQueue = List<str>()
+        this.flatCloneSeen = Map<str, int>()
+        this.flatInitQueue = List<str>()
+        this.flatInitSeen = Map<str, int>()
+        this.fnNodeByName = Map<str, int>()
+        this.localConstIntVals = Map<str, int>()
         this.pendingWraps = List<str>()
         this.emittedWraps = Map<str, int>()
         this.wasmMode = false
@@ -2458,6 +2490,10 @@ fin:
         }
         # Emit top-level functions & tests
         for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            this.fnNodeByName[fn.s1] = this.p.funcs[i]
+        }
+        for i in range(len(this.p.funcs)) {
             if !this.isFuncReachable(this.p.funcs[i]) { continue }
             this.emitFunc(this.p.funcs[i])
         }
@@ -2466,6 +2502,7 @@ fin:
             this.emitFunc(this.p.tests[i])
         }
         this.drainPendingLambdas()
+        this.drainFlatClones()
 
         if this.covEnabled && len(this.covLines) > 0 {
             this.emitCovTables()
@@ -3203,6 +3240,17 @@ entry:
         this.localConstListLen = Map<str, str>()
         this.inVersionedLoop = false
         this.curFuncReadOnly = (this.readOnlyFns.has(fn.s1) && this.readOnlyFns[fn.s1] == 1)
+        this.curFuncName = fn.s1
+        this.stackPrimPtrs = Map<str, str>()
+        this.stackPrimLens = Map<str, str>()
+        this.stackPodPtrs = Map<str, str>()
+        this.stackPodLens = Map<str, str>()
+        this.stackPodCls = Map<str, str>()
+        this.flatObjAliasAlloca = Map<str, str>()
+        this.flatObjAliasCls = Map<str, str>()
+        this.flatThisPtr = ""
+        this.flatThisCls = ""
+        this.localConstIntVals = Map<str, int>()
         this.curDebugFn = this.debugMode && fn.file != "<udb>" && !fn.s1.startsWith("__udb_")
         this.curTraceFn = (this.debugMode || this.traceMode) && fn.file != "<udb>" && !fn.s1.startsWith("__udb_")
         this.curIsMainFn = (fn.s1 == "main")
@@ -3295,6 +3343,311 @@ entry:
         this.funcs.append("}\n\n")
         if this.tc.cCallbacks.has(fn.s1) {
             this.emitCCallbackWrapper(fid)
+        }
+    }
+
+    func emitStackPodElemPtr(v: str, idxNodeId: int, line: int) -> str {
+        idxV = this.emitExpr(idxNodeId)
+        buf = this.stackPodPtrs[v]
+        ln = this.stackPodLens[v]
+        cname = this.stackPodCls[v]
+        proven = false
+        if idxNodeId >= 0 {
+            idxN = this.p.nodes[idxNodeId]
+            if this.hoistBoundsVar.has(v) && idxN.kind == NodeKind.Ident && idxN.s1 == this.hoistBoundsVar[v] {
+                proven = true
+            }
+        }
+        if !proven {
+            c0 = this.nextTmp()
+            ok = this.nextTmp()
+            lBad = this.nextLbl("pob_err")
+            lOk = this.nextLbl("pob_ok")
+            this.emit(c0 + " = icmp ult i64 " + idxV + ", " + ln)
+            this.emit(ok + " = call i1 @llvm.expect.i1(i1 " + c0 + ", i1 true)")
+            this.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lBad)
+            this.body.append(lBad + ":\n")
+            this.emit("call void @up_fail(ptr @.rt_err_bounds, i32 " + str(line) + ", i32 1)")
+            this.emit("unreachable")
+            this.body.append(lOk + ":\n")
+        }
+        ep = this.nextTmp()
+        this.emit(ep + " = getelementptr inbounds %struct." + cname + ", ptr " + buf + ", i64 " + idxV)
+        return ep
+    }
+
+    func emitFlatClassInit(cname: str) -> nil {
+        if !this.clsNodeByName.has(cname) { return }
+        cn = this.p.nodes[this.clsNodeByName[cname]]
+        initId = -1
+        for m in range(len(cn.kids)) {
+            mn = this.p.nodes[cn.kids[m]]
+            if mn.s1 == cname + "__init" { initId = cn.kids[m] }
+        }
+        if initId < 0 {
+            # Default positional field initializer
+            this.funcs.append("define internal void @u_" + cname + "__init__flat(ptr noalias %p0")
+            for f in range(len(cn.tlist)) {
+                this.funcs.append(", " + this.llvmTy(cn.tlist[f]) + " %a" + str(f))
+            }
+            this.funcs.append(") alwaysinline nounwind {\nentry:\n")
+            for f in range(len(cn.tlist)) {
+                ft = cn.tlist[f]
+                this.funcs.append("  %fp_" + str(f) + " = getelementptr inbounds %struct." + cname + ", ptr %p0, i32 0, i32 " + str(f) + "\n")
+                if this.stripOpt(ft) == "bool" {
+                    this.funcs.append("  %fb_" + str(f) + " = zext i1 %a" + str(f) + " to i8\n")
+                    this.funcs.append("  store i8 %fb_" + str(f) + ", ptr %fp_" + str(f) + "\n")
+                } else {
+                    this.funcs.append("  store " + this.llvmTy(ft) + " %a" + str(f) + ", ptr %fp_" + str(f) + "\n")
+                }
+            }
+            this.funcs.append("  ret void\n}\n\n")
+            return
+        }
+        fn = this.p.nodes[initId]
+        this.body = StrBuf()
+        this.allocaBuf = StrBuf()
+        this.varPtrs = Map<str, str>()
+        this.varOptHasPtrs = Map<str, str>()
+        this.varTypes = Map<str, str>()
+        this.varScopes = Map<str, str>()
+        this.varDepth = Map<str, int>()
+        this.varWeakLock = Map<str, int>()
+        this.scopeVarStack = List<str>()
+        this.curDepth = 0
+        this.loopBrk = List<str>()
+        this.loopCont = List<str>()
+        this.loopScopes = List<str>()
+        this.loopCleanBase = List<int>()
+        this.cleanKind = List<int>()
+        this.cleanNode = List<int>()
+        this.cleanFlag = List<int>()
+        this.cleanVar = List<str>()
+        this.cleanTy = List<str>()
+        this.tmpCnt = 0
+        this.lblCnt = 0
+        this.terminated = false
+        this.curRet = "nil"
+        this.curIsSide = false
+        this.curScope = ""
+        this.fnScope = ""
+        this.curDirectEscape = false
+        this.hoistListData = Map<str, str>()
+        this.hoistListLen = Map<str, str>()
+        this.hoistListOrder = List<str>()
+        this.hoistBoundsVar = Map<str, str>()
+        this.hoistRevBoundsVar = Map<str, str>()
+        this.hoistAddBoundsVar = Map<str, str>()
+        this.hoistNextBoundsVar = Map<str, str>()
+        this.wasmSmallIntVars = Map<str, int>()
+        this.localConstListLen = Map<str, str>()
+        this.inVersionedLoop = false
+        this.curFuncReadOnly = false
+        this.curFuncName = fn.s1
+        this.stackPrimPtrs = Map<str, str>()
+        this.stackPrimLens = Map<str, str>()
+        this.stackPodPtrs = Map<str, str>()
+        this.stackPodLens = Map<str, str>()
+        this.stackPodCls = Map<str, str>()
+        this.flatObjAliasAlloca = Map<str, str>()
+        this.flatObjAliasCls = Map<str, str>()
+        this.flatThisPtr = "%p0"
+        this.flatThisCls = cname
+        this.curDebugFn = false
+        this.curTraceFn = false
+        this.curIsMainFn = false
+        this.roDerefCache = Map<str, str>()
+
+        for i in range(1, len(fn.slist)) {
+            pn = fn.slist[i]
+            pt = fn.tlist[i]
+            lt = this.llvmTy(pt)
+            ap = this.nextTmp()
+            this.emitAlloca(ap + " = alloca " + lt)
+            this.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
+            this.bindVar(pn, ap, pt, "")
+        }
+        if fn.a >= 0 {
+            this.emitBlockStmts(fn.a)
+        }
+        if !this.terminated {
+            this.emit("ret void")
+        }
+        this.flatThisPtr = ""
+        this.flatThisCls = ""
+
+        this.funcs.append("define internal void @u_" + cname + "__init__flat(ptr noalias %p0")
+        for i in range(1, len(fn.slist)) {
+            this.funcs.append(", " + this.llvmTy(fn.tlist[i]) + " %p" + str(i))
+        }
+        this.funcs.append(") alwaysinline nounwind {\nentry:\n")
+        this.funcs.append(this.allocaBuf.str())
+        this.funcs.append("  br label %body\nbody:\n")
+        this.funcs.append(this.body.str())
+        this.funcs.append("}\n\n")
+    }
+
+    func emitFlatFuncClone(fname: str, primMask: int, podMask: int) -> nil {
+        if !this.fnNodeByName.has(fname) { return }
+        fid = this.fnNodeByName[fname]
+        fn = this.p.nodes[fid]
+        this.body = StrBuf()
+        this.allocaBuf = StrBuf()
+        this.varPtrs = Map<str, str>()
+        this.varOptHasPtrs = Map<str, str>()
+        this.varTypes = Map<str, str>()
+        this.varScopes = Map<str, str>()
+        this.varDepth = Map<str, int>()
+        this.varWeakLock = Map<str, int>()
+        this.scopeVarStack = List<str>()
+        this.curDepth = 0
+        this.loopBrk = List<str>()
+        this.loopCont = List<str>()
+        this.loopScopes = List<str>()
+        this.loopCleanBase = List<int>()
+        this.cleanKind = List<int>()
+        this.cleanNode = List<int>()
+        this.cleanFlag = List<int>()
+        this.cleanVar = List<str>()
+        this.cleanTy = List<str>()
+        this.tmpCnt = 0
+        this.lblCnt = 0
+        this.terminated = false
+        this.curRet = fn.s2
+        this.curIsSide = false
+        this.curScope = ""
+        this.fnScope = ""
+        this.curDirectEscape = false
+        this.hoistListData = Map<str, str>()
+        this.hoistListLen = Map<str, str>()
+        this.hoistListOrder = List<str>()
+        this.hoistBoundsVar = Map<str, str>()
+        this.hoistRevBoundsVar = Map<str, str>()
+        this.hoistAddBoundsVar = Map<str, str>()
+        this.hoistNextBoundsVar = Map<str, str>()
+        this.wasmSmallIntVars = Map<str, int>()
+        this.localConstListLen = Map<str, str>()
+        this.inVersionedLoop = false
+        this.curFuncReadOnly = (this.readOnlyFns.has(fn.s1) && this.readOnlyFns[fn.s1] == 1)
+        this.curFuncName = fn.s1
+        this.stackPrimPtrs = Map<str, str>()
+        this.stackPrimLens = Map<str, str>()
+        this.stackPodPtrs = Map<str, str>()
+        this.stackPodLens = Map<str, str>()
+        this.stackPodCls = Map<str, str>()
+        this.flatObjAliasAlloca = Map<str, str>()
+        this.flatObjAliasCls = Map<str, str>()
+        this.flatThisPtr = ""
+        this.flatThisCls = ""
+        this.curDebugFn = false
+        this.curTraceFn = false
+        this.curIsMainFn = false
+        this.roDerefCache = Map<str, str>()
+
+        needsSc = this.opt.needsFuncScope(fn.s1)
+        if needsSc {
+            this.fnScope = this.nextTmp()
+            this.emit(this.fnScope + " = call i32 @up_scope_enter()")
+            this.curScope = this.fnScope
+        }
+
+        for i in range(len(fn.slist)) {
+            pn = fn.slist[i]
+            pt = fn.tlist[i]
+            isPrimF = i < 16 && ((primMask >> i) & 1) != 0
+            isPodF = i < 16 && ((podMask >> i) & 1) != 0
+            if isPrimF || isPodF {
+                ap = this.nextTmp()
+                this.emitAlloca(ap + " = alloca i64")
+                this.emit("store i64 0, ptr " + ap)
+                this.bindVar(pn, ap, pt, this.curScope)
+                dreg = "%p" + str(i) + "_d"
+                lreg = "%p" + str(i) + "_l"
+                if isPrimF {
+                    this.stackPrimPtrs[pn] = dreg
+                    this.stackPrimLens[pn] = lreg
+                } else {
+                    this.stackPodPtrs[pn] = dreg
+                    this.stackPodLens[pn] = lreg
+                    this.stackPodCls[pn] = this.listElemTy(pt)
+                }
+                this.hoistListData[pn] = dreg
+                this.hoistListLen[pn] = lreg
+                this.hoistListOrder.push(pn)
+            } else {
+                lt = this.llvmTy(pt)
+                ap = this.nextTmp()
+                this.emitAlloca(ap + " = alloca " + lt)
+                this.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
+                this.bindVar(pn, ap, pt, this.curScope)
+            }
+        }
+
+        if fn.a >= 0 {
+            this.emitBlockStmts(fn.a)
+        }
+        if !this.terminated {
+            this.emitCleanupsTo(0)
+            this.truncateCleanups(0)
+            if this.fnScope != "" {
+                this.emit("call void @up_scope_exit(i32 " + this.fnScope + ")")
+            }
+            if fn.s2 == "nil" {
+                this.emit("ret void")
+            } else if fn.s2 == "float" {
+                this.emit("ret double 0.0")
+            } else if fn.s2 == "bool" {
+                this.emit("ret i1 false")
+            } else if fn.s2 == "str" {
+                esym = this.internStr("")
+                this.emit("ret ptr " + esym)
+            } else {
+                this.emit("ret i64 0")
+            }
+        }
+
+        hint = ""
+        if !needsSc { hint = " nounwind inlinehint" }
+        useNoAlias = this.opt.flatParamsNoAlias(fname)
+        cloneSym = "@u_" + fname + "__fp" + str(primMask) + "_" + str(podMask)
+        this.funcs.append("define internal " + this.llvmTy(fn.s2) + " " + cloneSym + "(")
+        firstArg = true
+        for i in range(len(fn.slist)) {
+            if !firstArg { this.funcs.append(", ") }
+            firstArg = false
+            isPrimF = i < 16 && ((primMask >> i) & 1) != 0
+            isPodF = i < 16 && ((podMask >> i) & 1) != 0
+            if isPrimF || isPodF {
+                if useNoAlias {
+                    this.funcs.append("ptr noalias %p" + str(i) + "_d, i64 %p" + str(i) + "_l")
+                } else {
+                    this.funcs.append("ptr %p" + str(i) + "_d, i64 %p" + str(i) + "_l")
+                }
+            } else {
+                this.funcs.append(this.llvmTy(fn.tlist[i]) + " %p" + str(i))
+            }
+        }
+        this.funcs.append(")" + hint + " {\nentry:\n")
+        this.funcs.append(this.allocaBuf.str())
+        this.funcs.append("  br label %body\nbody:\n")
+        this.funcs.append(this.body.str())
+        this.funcs.append("}\n\n")
+    }
+
+    func drainFlatClones() -> nil {
+        ii = 0
+        while ii < len(this.flatInitQueue) {
+            this.emitFlatClassInit(this.flatInitQueue[ii])
+            ii += 1
+        }
+        qi = 0
+        while qi < len(this.flatCloneQueue) {
+            key = this.flatCloneQueue[qi]
+            qi += 1
+            parts = key.split("|")
+            if len(parts) == 3 {
+                this.emitFlatFuncClone(parts[0], parts[1].toInt(), parts[2].toInt())
+            }
         }
     }
 
@@ -4792,6 +5145,168 @@ entry:
         }
         # Variable declaration / assignment
         if n.kind == NodeKind.VarAssign {
+            # Fast-path 1: Escape-analyzed non-escaping local primitive list_fill(n, init) -> stack alloca
+            if !this.splitMode && !this.curDebugFn && !this.curTraceFn && !this.covEnabled && n.i1 == TokKind.Assign && !this.isVarActive(n.s1) && this.opt.isStackPrimList(this.curFuncName, n.s1) {
+                vnameS = n.s1
+                elemTyS = this.opt.stackPrimListElem(this.curFuncName, vnameS)
+                vtS = "List<" + elemTyS + ">"
+                rnS = this.p.nodes[n.a]
+                cntNode = this.p.nodes[rnS.kids[0]]
+                initNode = this.p.nodes[rnS.kids[1]]
+                constN = -1
+                if cntNode.kind == NodeKind.IntLit {
+                    constN = cntNode.s1.toInt()
+                } else if cntNode.kind == NodeKind.Ident {
+                    if this.localConstIntVals.has(cntNode.s1) {
+                        constN = this.localConstIntVals[cntNode.s1]
+                    } else if this.tc.constNodes.has(cntNode.s1) {
+                        cnVal = this.p.nodes[this.tc.constNodes[cntNode.s1]]
+                        if cnVal.kind == NodeKind.IntLit { constN = cnVal.s1.toInt() }
+                    }
+                }
+                initIsZero = (initNode.kind == NodeKind.IntLit && initNode.s1 == "0") || (initNode.kind == NodeKind.FloatLit && (initNode.s1 == "0.0" || initNode.s1 == "0.00"))
+                bufPtr = ""
+                lenReg = ""
+                if constN >= 0 && constN <= 4096 {
+                    arrAlloc = this.nextTmp()
+                    allocCnt = constN
+                    if allocCnt == 0 { allocCnt = 1 }
+                    this.emitAlloca(arrAlloc + " = alloca [" + str(allocCnt) + " x i64], align 16")
+                    bufPtr = arrAlloc
+                    lenReg = str(constN)
+                    if constN > 0 {
+                        if initIsZero {
+                            zm = this.nextTmp()
+                            this.emit(zm + " = call ptr @memset(ptr " + bufPtr + ", i32 0, i64 " + str(constN * 8) + ")")
+                        } else {
+                            iv = this.emitExpr(rnS.kids[1])
+                            it = this.lastType
+                            if elemTyS == "float" && it == "int" { iv = this.coerceFloat(iv, it) }
+                            iv64 = this.toI64(iv, elemTyS)
+                            liA = this.nextTmp()
+                            this.emitAlloca(liA + " = alloca i64")
+                            this.emit("store i64 0, ptr " + liA)
+                            lC = this.nextLbl("sfill_c")
+                            lB = this.nextLbl("sfill_b")
+                            lE = this.nextLbl("sfill_e")
+                            this.emit("br label %" + lC)
+                            this.body.append(lC + ":\n")
+                            lv = this.nextTmp()
+                            lc = this.nextTmp()
+                            this.emit(lv + " = load i64, ptr " + liA)
+                            this.emit(lc + " = icmp slt i64 " + lv + ", " + lenReg)
+                            this.emit("br i1 " + lc + ", label %" + lB + ", label %" + lE)
+                            this.body.append(lB + ":\n")
+                            epF = this.nextTmp()
+                            this.emit(epF + " = getelementptr inbounds i64, ptr " + bufPtr + ", i64 " + lv)
+                            this.emit("store i64 " + iv64 + ", ptr " + epF + ", !tbaa !20")
+                            lnxt = this.nextTmp()
+                            this.emit(lnxt + " = add nuw nsw i64 " + lv + ", 1")
+                            this.emit("store i64 " + lnxt + ", ptr " + liA)
+                            this.emit("br label %" + lC)
+                            this.body.append(lE + ":\n")
+                        }
+                    }
+                }
+                dumAp = this.nextTmp()
+                this.emitAlloca(dumAp + " = alloca i64")
+                this.emit("store i64 0, ptr " + dumAp)
+                this.bindVar(vnameS, dumAp, vtS, this.curScope)
+                this.stackPrimPtrs[vnameS] = bufPtr
+                this.stackPrimLens[vnameS] = lenReg
+                this.hoistListData[vnameS] = bufPtr
+                this.hoistListLen[vnameS] = lenReg
+                this.hoistListOrder.push(vnameS)
+                return
+            }
+            # Fast-path 2: Escape-analyzed non-escaping local POD class ListLit -> flat [N x %struct.C] stack array
+            if !this.splitMode && !this.curDebugFn && !this.curTraceFn && !this.covEnabled && n.i1 == TokKind.Assign && !this.isVarActive(n.s1) && this.opt.isStackPodList(this.curFuncName, n.s1) {
+                vnameP = n.s1
+                cnameP = this.opt.stackPodListCls(this.curFuncName, vnameP)
+                vtP = "List<" + cnameP + ">"
+                lnP = this.p.nodes[n.a]
+                cntP = len(lnP.kids)
+                if !this.flatInitSeen.has(cnameP) {
+                    this.flatInitSeen[cnameP] = 1
+                    this.flatInitQueue.push(cnameP)
+                }
+                podBuf = this.nextTmp()
+                this.emitAlloca(podBuf + " = alloca [" + str(cntP) + " x %struct." + cnameP + "], align 16")
+                for pk in range(cntP) {
+                    elP = this.nextTmp()
+                    this.emit(elP + " = getelementptr inbounds [" + str(cntP) + " x %struct." + cnameP + "], ptr " + podBuf + ", i64 0, i64 " + str(pk))
+                    callN = this.p.nodes[lnP.kids[pk]]
+                    pArgs = StrBuf()
+                    pArgs.append("ptr " + elP)
+                    initParamTys = List<str>()
+                    if this.clsNodeByName.has(cnameP) {
+                        cnP = this.p.nodes[this.clsNodeByName[cnameP]]
+                        foundInitP = false
+                        for m in range(len(cnP.kids)) {
+                            mnP = this.p.nodes[cnP.kids[m]]
+                            if mnP.s1 == cnameP + "__init" {
+                                foundInitP = true
+                                for j in range(1, len(mnP.tlist)) { initParamTys.push(mnP.tlist[j]) }
+                                break
+                            }
+                        }
+                        if !foundInitP {
+                            for j in range(len(cnP.tlist)) { initParamTys.push(cnP.tlist[j]) }
+                        }
+                    }
+                    for ai in range(len(callN.kids)) {
+                        av = this.emitExpr(callN.kids[ai])
+                        at = this.lastType
+                        ltA = this.llvmTy(at)
+                        if ai < len(initParamTys) {
+                            expT = this.llvmTy(initParamTys[ai])
+                            if expT == "double" && ltA == "i64" {
+                                av = this.coerceFloat(av, "int")
+                                ltA = "double"
+                            }
+                        }
+                        pArgs.append(", " + ltA + " " + av)
+                    }
+                    this.emit("call void @u_" + cnameP + "__init__flat(" + pArgs.str() + ")")
+                }
+                dumApP = this.nextTmp()
+                this.emitAlloca(dumApP + " = alloca i64")
+                this.emit("store i64 0, ptr " + dumApP)
+                this.bindVar(vnameP, dumApP, vtP, this.curScope)
+                this.stackPodPtrs[vnameP] = podBuf
+                this.stackPodLens[vnameP] = str(cntP)
+                this.stackPodCls[vnameP] = cnameP
+                this.hoistListData[vnameP] = podBuf
+                this.hoistListLen[vnameP] = str(cntP)
+                this.hoistListOrder.push(vnameP)
+                return
+            }
+            # Fast-path 3: Alias variable `b = xs[idx]` into a flat stack-inline POD array
+            if n.i1 == TokKind.Assign && n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Index {
+                ixN = this.p.nodes[n.a]
+                if ixN.a >= 0 && this.p.nodes[ixN.a].kind == NodeKind.Ident && this.stackPodPtrs.has(this.p.nodes[ixN.a].s1) {
+                    xsName = this.p.nodes[ixN.a].s1
+                    cnameA = this.stackPodCls[xsName]
+                    epA = this.emitStackPodElemPtr(xsName, ixN.b, n.line)
+                    alAp = ""
+                    if this.flatObjAliasAlloca.has(n.s1) {
+                        alAp = this.flatObjAliasAlloca[n.s1]
+                    } else {
+                        alAp = this.nextTmp()
+                        this.emitAlloca(alAp + " = alloca ptr")
+                        this.flatObjAliasAlloca[n.s1] = alAp
+                    }
+                    this.flatObjAliasCls[n.s1] = cnameA
+                    this.emit("store ptr " + epA + ", ptr " + alAp)
+                    if !this.isVarActive(n.s1) {
+                        dumAl = this.nextTmp()
+                        this.emitAlloca(dumAl + " = alloca i64")
+                        this.emit("store i64 0, ptr " + dumAl)
+                        this.bindVar(n.s1, dumAl, cnameA, this.curScope)
+                    }
+                    return
+                }
+            }
             prevHint = this.expectedListElemTy
             if n.s2 != "" && n.s2.startsWith("List<") {
                 this.expectedListElemTy = this.listElemTy(n.s2)
@@ -4808,6 +5323,11 @@ entry:
             }
             this.clearRoCacheForVar(vname)
             if this.localConstListLen.has(vname) { this.localConstListLen.delete(vname) }
+            if n.i1 == TokKind.Assign && n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.IntLit && !this.isVarActive(vname) {
+                this.localConstIntVals[vname] = this.p.nodes[n.a].s1.toInt()
+            } else if this.localConstIntVals.has(vname) {
+                this.localConstIntVals.delete(vname)
+            }
             if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident {
                 rhsAlias = this.p.nodes[n.a].s1
                 if this.localConstListLen.has(rhsAlias) && !this.isReadOnlyLocalBorrow(vname, n.a) {
@@ -4974,30 +5494,50 @@ entry:
         }
         # Field assignment `obj.field = rhs`
         if n.kind == NodeKind.FieldAssign {
-            obj = this.emitExpr(n.a)
-            otRawA = this.lastType
-            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRawA)))
-            tid = this.tc.clsIds[ot]
-            pay = ""
             anF = this.p.nodes[n.a]
-            if this.curFuncReadOnly && anF.kind == NodeKind.Ident && this.isVarActive(anF.s1) {
-                dkF = anF.s1 + "|" + ot
-                if this.roDerefCache.has(dkF) {
-                    pay = this.roDerefCache[dkF]
+            ot = ""
+            pay = ""
+            obj = "0"
+            isFlatFieldAssign = false
+            if this.flatThisPtr != "" && anF.kind == NodeKind.Ident && anF.s1 == "this" {
+                pay = this.flatThisPtr
+                ot = this.flatThisCls
+                isFlatFieldAssign = true
+            } else if anF.kind == NodeKind.Ident && this.flatObjAliasAlloca.has(anF.s1) {
+                pay = this.nextTmp()
+                this.emit(pay + " = load ptr, ptr " + this.flatObjAliasAlloca[anF.s1])
+                ot = this.flatObjAliasCls[anF.s1]
+                isFlatFieldAssign = true
+            } else if anF.kind == NodeKind.Index && anF.a >= 0 && this.p.nodes[anF.a].kind == NodeKind.Ident && this.stackPodPtrs.has(this.p.nodes[anF.a].s1) {
+                xsF = this.p.nodes[anF.a].s1
+                pay = this.emitStackPodElemPtr(xsF, anF.b, n.line)
+                ot = this.stackPodCls[xsF]
+                isFlatFieldAssign = true
+            }
+            if !isFlatFieldAssign {
+                obj = this.emitExpr(n.a)
+                otRawA = this.lastType
+                ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRawA)))
+                tid = this.tc.clsIds[ot]
+                if this.curFuncReadOnly && anF.kind == NodeKind.Ident && this.isVarActive(anF.s1) {
+                    dkF = anF.s1 + "|" + ot
+                    if this.roDerefCache.has(dkF) {
+                        pay = this.roDerefCache[dkF]
+                    } else {
+                        pay = this.nextTmp()
+                        this.emit(pay + " = call ptr " + this.derefFn(otRawA) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                        this.roDerefCache[dkF] = pay
+                    }
                 } else {
                     pay = this.nextTmp()
                     this.emit(pay + " = call ptr " + this.derefFn(otRawA) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
-                    this.roDerefCache[dkF] = pay
                 }
-            } else {
-                pay = this.nextTmp()
-                this.emit(pay + " = call ptr " + this.derefFn(otRawA) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
             }
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
             ftb = this.fieldTbaa(fidx)
             gep = this.nextTmp()
-            this.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+            this.emit(gep + " = getelementptr inbounds %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
             prevFHint = this.expectedListElemTy
             if ft.startsWith("List<") { this.expectedListElemTy = this.listElemTy(ft) }
             rv = this.emitExpr(n.b)
@@ -5581,6 +6121,16 @@ entry:
                             addCands.push(hk2)
                         }
                     }
+                }
+            }
+            # In-place reverse-indexing loops (`arr[base - iv]`) cannot be SIMD-vectorized and
+            # benefit strongly from keeping inline range checks so LLVM can prove small bounds & unroll.
+            if len(verLists) > 0 && len(addCands) == 0 {
+                preRevRaw = Map<str, str>()
+                preRevMut = Map<str, int>()
+                this.collectRevListIdx(n.c, n.s1, preRevRaw, preRevMut)
+                if len(preRevRaw) > 0 {
+                    verLists = List<str>()
                 }
             }
             if len(verLists) > 0 || len(addCands) > 0 {
@@ -7134,29 +7684,48 @@ entry:
                 }
                 return ev
             }
-            obj = this.emitExpr(n.a)
-            otRawE = this.lastType
-            ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRawE)))
-            tid = this.tc.clsIds[ot]
+            ot = ""
             pay = ""
-            if this.curFuncReadOnly && an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
-                dk = an.s1 + "|" + ot
-                if this.roDerefCache.has(dk) {
-                    pay = this.roDerefCache[dk]
+            isFlatFieldRead = false
+            if this.flatThisPtr != "" && an.kind == NodeKind.Ident && an.s1 == "this" {
+                pay = this.flatThisPtr
+                ot = this.flatThisCls
+                isFlatFieldRead = true
+            } else if an.kind == NodeKind.Ident && this.flatObjAliasAlloca.has(an.s1) {
+                pay = this.nextTmp()
+                this.emit(pay + " = load ptr, ptr " + this.flatObjAliasAlloca[an.s1])
+                ot = this.flatObjAliasCls[an.s1]
+                isFlatFieldRead = true
+            } else if an.kind == NodeKind.Index && an.a >= 0 && this.p.nodes[an.a].kind == NodeKind.Ident && this.stackPodPtrs.has(this.p.nodes[an.a].s1) {
+                xsR = this.p.nodes[an.a].s1
+                pay = this.emitStackPodElemPtr(xsR, an.b, n.line)
+                ot = this.stackPodCls[xsR]
+                isFlatFieldRead = true
+            }
+            if !isFlatFieldRead {
+                obj = this.emitExpr(n.a)
+                otRawE = this.lastType
+                ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRawE)))
+                tid = this.tc.clsIds[ot]
+                if this.curFuncReadOnly && an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
+                    dk = an.s1 + "|" + ot
+                    if this.roDerefCache.has(dk) {
+                        pay = this.roDerefCache[dk]
+                    } else {
+                        pay = this.nextTmp()
+                        this.emit(pay + " = call ptr " + this.derefFn(otRawE) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                        this.roDerefCache[dk] = pay
+                    }
                 } else {
                     pay = this.nextTmp()
                     this.emit(pay + " = call ptr " + this.derefFn(otRawE) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
-                    this.roDerefCache[dk] = pay
                 }
-            } else {
-                pay = this.nextTmp()
-                this.emit(pay + " = call ptr " + this.derefFn(otRawE) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
             }
             fidx = this.fieldIdx(ot, n.s1)
             ft = this.fieldTy(ot, n.s1)
             ftb = this.fieldTbaa(fidx)
             gep = this.nextTmp()
-            this.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+            this.emit(gep + " = getelementptr inbounds %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
             r = ""
             if this.tc.cStructs.has(ot) {
                 rawF = this.nextTmp()
@@ -9065,6 +9634,17 @@ entry:
         }
         if name == "len" {
             if len(n.kids) == 0 { this.lastType = "int"; return "0" }
+            lenArgN = this.p.nodes[n.kids[0]]
+            if lenArgN.kind == NodeKind.Ident {
+                if this.stackPrimLens.has(lenArgN.s1) {
+                    this.lastType = "int"
+                    return this.stackPrimLens[lenArgN.s1]
+                }
+                if this.stackPodLens.has(lenArgN.s1) {
+                    this.lastType = "int"
+                    return this.stackPodLens[lenArgN.s1]
+                }
+            }
             av = this.emitExpr(n.kids[0])
             at = this.stripOpt(this.tc.stripFrozen(this.lastType))
             r = this.nextTmp()
@@ -10501,6 +11081,80 @@ entry:
         # User function call
         avals = List<str>()
         atypes = List<str>()
+        # Flat stack-inline array call specialization (passes ptr + len directly with zero handle deref)
+        if !this.splitMode && !this.curDebugFn && !this.curTraceFn && !this.covEnabled && this.fnNodeByName.has(name) {
+            fPrimM = this.opt.flatPrimMask(name)
+            fPodM = this.opt.flatPodMask(name)
+            if fPrimM != 0 || fPodM != 0 {
+                callPrimM = 0
+                callPodM = 0
+                for ai in range(len(n.kids)) {
+                    if ai >= 16 { break }
+                    akF = this.p.nodes[n.kids[ai]]
+                    if akF.kind == NodeKind.Ident {
+                        if ((fPrimM >> ai) & 1) != 0 && this.stackPrimPtrs.has(akF.s1) {
+                            callPrimM = callPrimM | (1 << ai)
+                        } else if ((fPodM >> ai) & 1) != 0 && this.stackPodPtrs.has(akF.s1) {
+                            callPodM = callPodM | (1 << ai)
+                        }
+                    }
+                }
+                if callPrimM != 0 || callPodM != 0 {
+                    cKey = name + "|" + str(callPrimM) + "|" + str(callPodM)
+                    if !this.flatCloneSeen.has(cKey) {
+                        this.flatCloneSeen[cKey] = 1
+                        this.flatCloneQueue.push(cKey)
+                    }
+                    retTF = "nil"
+                    if this.tc.fnRets.has(name) { retTF = this.tc.fnRets[name] }
+                    csF = StrBuf()
+                    resF = "0"
+                    cloneSym = "@u_" + name + "__fp" + str(callPrimM) + "_" + str(callPodM)
+                    argParts = List<str>()
+                    for ai in range(len(n.kids)) {
+                        isPrF = ai < 16 && ((callPrimM >> ai) & 1) != 0
+                        isPdF = ai < 16 && ((callPodM >> ai) & 1) != 0
+                        if isPrF {
+                            vn = this.p.nodes[n.kids[ai]].s1
+                            argParts.push("ptr " + this.stackPrimPtrs[vn] + ", i64 " + this.stackPrimLens[vn])
+                        } else if isPdF {
+                            vn = this.p.nodes[n.kids[ai]].s1
+                            argParts.push("ptr " + this.stackPodPtrs[vn] + ", i64 " + this.stackPodLens[vn])
+                        } else {
+                            av = this.emitExpr(n.kids[ai])
+                            at = this.lastType
+                            lt = this.llvmTy(at)
+                            if at == "nil" { lt = "i64" }
+                            if this.tc.fnParamTypes.has(name) && ai < len(this.tc.fnParamTypes[name]) {
+                                expT = this.llvmTy(this.tc.fnParamTypes[name][ai])
+                                if at == "nil" {
+                                    lt = expT
+                                    av = this.nullValForLlvm(expT)
+                                } else if expT == "double" && lt == "i64" {
+                                    av = this.coerceFloat(av, "int")
+                                    lt = "double"
+                                }
+                            }
+                            argParts.push(lt + " " + av)
+                        }
+                    }
+                    if retTF == "nil" {
+                        csF.append("call void " + cloneSym + "(")
+                    } else {
+                        resF = this.nextTmp()
+                        csF.append(resF + " = call " + this.llvmTy(retTF) + " " + cloneSym + "(")
+                    }
+                    for ai in range(len(argParts)) {
+                        if ai > 0 { csF.append(", ") }
+                        csF.append(argParts[ai])
+                    }
+                    csF.append(")")
+                    this.emit(csF.str())
+                    this.lastType = retTF
+                    return resF
+                }
+            }
+        }
         for i in range(len(n.kids)) {
             akN = this.p.nodes[n.kids[i]]
             if akN.kind == NodeKind.Ident && this.localConstListLen.has(akN.s1) {

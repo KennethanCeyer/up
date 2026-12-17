@@ -240,8 +240,62 @@ func irParseDefNameSpan(line: StrSpan) -> str {
     return line.readN(st, i - st).toStr()
 }
 
-func irLoadRuntimeFor(userIr: str, includeSide: bool) -> str {
+func irUserHasFlows(userIr: str) -> bool {
+    return userIr.contains("@up_flow_") || userIr.contains("@up_task_") || userIr.contains("@up_spawn") || userIr.contains("@up_fgroup_") || userIr.contains("@up_asyncio_") || userIr.contains("@up_cancel_") || userIr.contains("@up_ctok_")
+}
+
+func irIsCoreMinimalSym(sym: str) -> bool {
+    match sym {
+        "@up_env_init", "@up_scope_enter", "@up_scope_exit", "@up_thread_cleanup",
+        "@up_verify_no_leaks", "@up_task_join_base",
+        "@up_print_int", "@up_print_float", "@up_print_bool", "@up_print_str",
+        "@up_print_nil", "@up_print_newline", "@up_print_space", "@up_stdout_flush",
+        "@up_div_i64", "@up_mod_i64", "@up_checked_sdiv", "@up_checked_srem",
+        "@up_fail", "@up_oom" => return true
+        _ => return false
+    }
+}
+
+func irUserIsCoreMinimal(userIr: str, includeSide: bool) -> bool {
+    if includeSide || irUserHasFlows(userIr) { return false }
+    urefs = irExtractUpRefs(userIr)
+    for i in range(len(urefs)) {
+        if !irIsCoreMinimalSym(urefs[i]) { return false }
+    }
+    return true
+}
+
+func irLoadRuntimeFor(userIr: str, includeSide: bool, allowMinimal: bool) -> str {
     rdir = irFindRuntimeDir()
+    if allowMinimal && irUserIsCoreMinimal(userIr, includeSide) {
+        filesMin = ["core_runtime.ll", "stdlib.ll"]
+        sbMin = StrBuf()
+        seenDeclMin = Map<str, int>()
+        for i in range(len(filesMin)) {
+            p = rdir + "/" + filesMin[i]
+            if file.exists(p) {
+                raw = file.readAll(p).replace("\r", "")
+                rn = len(raw)
+                rsp = raw.readN(0, rn)
+                pos = 0
+                while pos < rn {
+                    st = pos
+                    while pos < rn && rsp.byteAt(pos) != 10 { pos += 1 }
+                    le = pos
+                    if pos < rn { pos += 1 }
+                    ln = rsp.readN(st, le - st)
+                    if ln.startsWith("declare ") {
+                        dk = ln.toStr()
+                        if seenDeclMin.has(dk) { continue }
+                        seenDeclMin[dk] = 1
+                    }
+                    sbMin.append(rsp.readN(st, pos - st))
+                }
+                sbMin.append("\n")
+            }
+        }
+        return sbMin.str()
+    }
     needSimd = userIr.contains("@up_accel_") || userIr.contains("@up_simd_") || userIr.contains("@up_matmul_") || userIr.contains("@up_vec_")
     needNetAsync = userIr.contains("@up_net_") || userIr.contains("@up_tcp_") || userIr.contains("@up_udp_") || userIr.contains("@up_aio_") || userIr.contains("@up_ctok_") || userIr.contains("@up_atom_") || userIr.contains("@up_mtx_") || userIr.contains("@up_pipe_") || userIr.contains("@up_crypto_sha1_") || userIr.contains("@up_sha1_") || userIr.contains("@up_proc_spawn_bg") || userIr.contains("@up_proc_kill_group") || userIr.contains("@up_os_rss_") || userIr.contains("@up_span_index_of_byte") || userIr.contains("@up_span_to_int")
     needTerm = needNetAsync || userIr.contains("@up_term_")
@@ -309,8 +363,11 @@ func irLoadRuntimeFor(userIr: str, includeSide: bool) -> str {
 }
 
 func irPruneRuntime(userIr: str, includeSide: bool) -> str {
-    raw = irLoadRuntimeFor(userIr, includeSide)
-    pre = StrBuf()
+    raw = irLoadRuntimeFor(userIr, includeSide, true)
+    hasFlows = irUserHasFlows(userIr)
+    isMinimal = irUserIsCoreMinimal(userIr, includeSide)
+    preLines = List<str>()
+    preGlobalNames = List<str>()
     fnNames = List<str>()
     fnStart = List<int>()
     fnEnd = List<int>()
@@ -349,7 +406,15 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
                 if seenDecl.has(dkey) { continue }
                 seenDecl[dkey] = 1
             }
-            pre.append(rawSp.readN(st, lineEnd - st))
+            lstr = rawSp.readN(st, lineEnd - st).toStr()
+            gname = ""
+            if lstr.startsWith("@up_") && (lstr.contains(" = internal global ") || lstr.contains(" = internal thread_local global ")) {
+                ge = 1
+                while ge < lineLen && irIsSymChar(rawSp.byteAt(st + ge)) { ge += 1 }
+                if ge > 1 { gname = rawSp.readN(st, ge).toStr() }
+            }
+            preLines.push(lstr)
+            preGlobalNames.push(gname)
         } else {
             if lineLen == 1 && rawSp.byteAt(st) == 125 {
                 if !byName.has(curName) {
@@ -365,7 +430,19 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
         }
     }
 
-    # BFS from user_ir + preamble references (zero-copy scan over raw)
+    # Stub out dead concurrency / GC-scope cleanup hooks when statically unused
+    stubBodies = Map<str, str>()
+    if !hasFlows {
+        stubBodies["@up_task_join_base"] = "define internal void @up_task_join_base(ptr %t, i32 %l, i32 %c) alwaysinline nounwind {\nentry:\n  ret void\n}\n"
+    }
+    if isMinimal {
+        stubBodies["@up_scope_enter"] = "define internal i32 @up_scope_enter() alwaysinline nounwind {\nentry:\n  ret i32 0\n}\n"
+        stubBodies["@up_scope_exit"] = "define internal void @up_scope_exit(i32 %s) alwaysinline nounwind {\nentry:\n  ret void\n}\n"
+        stubBodies["@up_thread_cleanup"] = "define internal void @up_thread_cleanup() alwaysinline nounwind {\nentry:\n  call void @up_stdout_flush()\n  ret void\n}\n"
+        stubBodies["@up_verify_no_leaks"] = "define internal void @up_verify_no_leaks() alwaysinline nounwind {\nentry:\n  ret void\n}\n"
+    }
+
+    # BFS from user_ir references (zero-copy scan over raw)
     need = Map<str, int>()
     queue = List<str>()
 
@@ -377,20 +454,16 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
             queue.push(sym)
         }
     }
-    preStr = pre.str()
-    prefs = irExtractUpRefs(preStr)
-    for k in range(len(prefs)) {
-        sym = prefs[k]
-        if byName.has(sym) && !need.has(sym) {
-            need[sym] = 1
-            queue.push(sym)
-        }
+    if isMinimal && need.has("@up_thread_cleanup") && byName.has("@up_stdout_flush") && !need.has("@up_stdout_flush") {
+        need["@up_stdout_flush"] = 1
+        queue.push("@up_stdout_flush")
     }
 
     qpos = 0
     while qpos < len(queue) {
         sym = queue[qpos]
         qpos += 1
+        if stubBodies.has(sym) { continue }
         idx = byName[sym]
         refs = List<str>()
         irExtractUpRefsRange(raw, fnStart[idx], fnEnd[idx], refs)
@@ -403,12 +476,65 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
         }
     }
 
-    out = StrBuf()
-    out.append(preStr)
+    # Collect referenced @up_* runtime globals so dead TLS/BSS arrays are omitted
+    usedGlobals = Map<str, int>()
+    for k in range(len(urefs)) { usedGlobals[urefs[k]] = 1 }
     for k in range(len(fnNames)) {
-        if need.has(fnNames[k]) {
-            out.append(raw.readN(fnStart[k], fnEnd[k] - fnStart[k]))
-            out.append("\n")
+        sym = fnNames[k]
+        if !need.has(sym) || stubBodies.has(sym) { continue }
+        grefs = List<str>()
+        irExtractUpRefsRange(raw, fnStart[k], fnEnd[k], grefs)
+        for gk in range(len(grefs)) { usedGlobals[grefs[gk]] = 1 }
+    }
+    # Preserve transitive references from kept globals (e.g. function pointers in global tables)
+    for passG in range(2) {
+        for pi in range(len(preLines)) {
+            gn = preGlobalNames[pi]
+            if gn != "" && !usedGlobals.has(gn) { continue }
+            if gn == "" && !preLines[pi].startsWith("@") { continue }
+            grefs = irExtractUpRefs(preLines[pi])
+            for gk in range(len(grefs)) {
+                r = grefs[gk]
+                usedGlobals[r] = 1
+                if byName.has(r) && !need.has(r) {
+                    need[r] = 1
+                    queue.push(r)
+                }
+            }
+        }
+        while qpos < len(queue) {
+            sym = queue[qpos]
+            qpos += 1
+            if stubBodies.has(sym) { continue }
+            idx = byName[sym]
+            refs = List<str>()
+            irExtractUpRefsRange(raw, fnStart[idx], fnEnd[idx], refs)
+            for k in range(len(refs)) {
+                r = refs[k]
+                usedGlobals[r] = 1
+                if byName.has(r) && !need.has(r) {
+                    need[r] = 1
+                    queue.push(r)
+                }
+            }
+        }
+    }
+
+    out = StrBuf()
+    for pi in range(len(preLines)) {
+        gn = preGlobalNames[pi]
+        if gn != "" && !usedGlobals.has(gn) { continue }
+        out.append(preLines[pi])
+    }
+    for k in range(len(fnNames)) {
+        sym = fnNames[k]
+        if need.has(sym) {
+            if stubBodies.has(sym) {
+                out.append(stubBodies[sym])
+            } else {
+                out.append(raw.readN(fnStart[k], fnEnd[k] - fnStart[k]))
+                out.append("\n")
+            }
         }
     }
     return out.str()
@@ -512,7 +638,7 @@ class SplitRuntimeData {
 
 func irBuildSplitRuntime(allUserIr: str, includeSide: bool) -> SplitRuntimeData {
     res = SplitRuntimeData()
-    raw = irLoadRuntimeFor(allUserIr, includeSide)
+    raw = irLoadRuntimeFor(allUserIr, includeSide, false)
     rtPre = StrBuf()
     usrPre = StrBuf()
     fnNames = List<str>()
@@ -566,7 +692,7 @@ func irBuildSplitRuntime(allUserIr: str, includeSide: bool) -> SplitRuntimeData 
             } else if line.startsWith("@up_g_slab_free    = internal ") {
                 rtPre.append("@up_g_slab_free    = dso_local thread_local(localexec) global ptr null, align 8\n")
             } else if line.startsWith("@up_g_descs        = internal ") {
-                rtPre.append("@up_g_descs        = dso_local thread_local(localexec) global [2048 x %UpTypeDesc] zeroinitializer, align 8\n")
+                rtPre.append("@up_g_descs        = dso_local global [2048 x %UpTypeDesc] zeroinitializer, align 8\n")
             } else {
                 rtPre.append(rawSp.readN(st, lineEnd - st))
             }
@@ -599,7 +725,7 @@ func irBuildSplitRuntime(allUserIr: str, includeSide: bool) -> SplitRuntimeData 
 @up_g_scopes = external dso_local thread_local(localexec) global ptr, align 8
 @up_g_live = external dso_local thread_local(localexec) global i64, align 8
 @up_g_slab_free = external dso_local thread_local(localexec) global ptr, align 8
-@up_g_descs = external dso_local thread_local(localexec) global [2048 x %UpTypeDesc], align 8
+@up_g_descs = external dso_local global [2048 x %UpTypeDesc], align 8
 
 """)
     res.baseHeader = usrPre.str()

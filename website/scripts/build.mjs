@@ -374,6 +374,11 @@ async function main() {
   fs.writeFileSync(path.join(distDir, "sitemap.xml"), sitemap, "utf8");
 
   console.log(`[build] pre-rendered ${routes.length} SSR/SEO route(s) + sitemap.xml into dist/`);
+
+  execFileSync(process.execPath, [path.join(rootDir, "scripts", "verify-entities.mjs")], {
+    cwd: rootDir,
+    stdio: "inherit",
+  });
 }
 
 main().catch((err) => {

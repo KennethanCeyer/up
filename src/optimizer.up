@@ -16,6 +16,12 @@ class Optimizer {
     fnCanThrow: Map<str, int>
     curStrVars: Map<str, int>
     blockScopeCache: Map<int, int>
+    podClasses: Map<str, int>
+    flatPrimFnMask: Map<str, int>
+    flatPodFnMask: Map<str, int>
+    stackPrimLists: Map<str, str>
+    stackPodLists: Map<str, str>
+    flatFnHasAlias: Map<str, int>
 
     func init(p: Parser, tc: TypeChecker) {
         this.p = p
@@ -28,6 +34,12 @@ class Optimizer {
         this.fnCanThrow = Map<str, int>()
         this.curStrVars = Map<str, int>()
         this.blockScopeCache = Map<int, int>()
+        this.podClasses = Map<str, int>()
+        this.flatPrimFnMask = Map<str, int>()
+        this.flatPodFnMask = Map<str, int>()
+        this.stackPrimLists = Map<str, str>()
+        this.stackPodLists = Map<str, str>()
+        this.flatFnHasAlias = Map<str, int>()
     }
 
     func exprMayBeStr(id: int) -> bool {
@@ -522,6 +534,499 @@ class Optimizer {
                 }
             }
         }
+        # Escape-analyzed stack-inline array promotion (primitive list_fill + POD class list literals)
+        this.analyzeStackArrays()
+    }
+
+    func isPodScalarTy(t: str) -> bool {
+        return t == "int" || t == "float" || t == "bool" || t == "byte" || t == "int8" || t == "uint8" || t == "int16" || t == "uint16" || t == "int32" || t == "uint32" || t == "int64" || t == "uint64" || t == "float32"
+    }
+
+    func listElemTy(t: str) -> str {
+        if t.startsWith("List<") && t.endsWith(">") {
+            return t.slice(5, len(t) - 1)
+        }
+        return ""
+    }
+
+    func astHasUnwind(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.TryCatch || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.OutStmt || n.kind == NodeKind.WithStmt || n.kind == NodeKind.UpFlow || n.kind == NodeKind.SideCall || n.kind == NodeKind.Lambda {
+            return true
+        }
+        if n.a >= 0 && this.astHasUnwind(n.a) { return true }
+        if n.b >= 0 && this.astHasUnwind(n.b) { return true }
+        if n.c >= 0 && this.astHasUnwind(n.c) { return true }
+        for i in range(len(n.kids)) {
+            if this.astHasUnwind(n.kids[i]) { return true }
+        }
+        return false
+    }
+
+    func exprMentionsIdent(id: int, name: str) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident && n.s1 == name { return true }
+        if n.a >= 0 && this.exprMentionsIdent(n.a, name) { return true }
+        if n.b >= 0 && this.exprMentionsIdent(n.b, name) { return true }
+        if n.c >= 0 && this.exprMentionsIdent(n.c, name) { return true }
+        for i in range(len(n.kids)) {
+            if this.exprMentionsIdent(n.kids[i], name) { return true }
+        }
+        return false
+    }
+
+    func initOnlyWritesThisFields(id: int) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if !this.initOnlyWritesThisFields(n.kids[i]) { return false }
+            }
+            return true
+        }
+        if n.kind == NodeKind.FieldAssign {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && this.p.nodes[n.a].s1 == "this" {
+                return !this.exprMentionsIdent(n.b, "this")
+            }
+            return false
+        }
+        if n.kind == NodeKind.ReturnStmt && n.a < 0 { return true }
+        return false
+    }
+
+    func primListBorrowOk(id: int, vname: str, declId: int) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if id == declId {
+            return !this.exprMentionsIdent(n.a, vname)
+        }
+        if n.kind == NodeKind.Ident {
+            return n.s1 != vname
+        }
+        if n.kind == NodeKind.VarAssign {
+            if n.s1 == vname { return false }
+            return this.primListBorrowOk(n.a, vname, declId)
+        }
+        if n.kind == NodeKind.Index {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && this.p.nodes[n.a].s1 == vname {
+                return this.primListBorrowOk(n.b, vname, declId)
+            }
+            return this.primListBorrowOk(n.a, vname, declId) && this.primListBorrowOk(n.b, vname, declId)
+        }
+        if n.kind == NodeKind.IndexAssign {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && this.p.nodes[n.a].s1 == vname {
+                return this.primListBorrowOk(n.b, vname, declId) && this.primListBorrowOk(n.c, vname, declId)
+            }
+            return this.primListBorrowOk(n.a, vname, declId) && this.primListBorrowOk(n.b, vname, declId) && this.primListBorrowOk(n.c, vname, declId)
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn == "len" && len(n.kids) == 1 && this.p.nodes[n.kids[0]].kind == NodeKind.Ident && this.p.nodes[n.kids[0]].s1 == vname {
+                return true
+            }
+            fmask = 0
+            if this.flatPrimFnMask.has(n.s1) { fmask = this.flatPrimFnMask[n.s1] }
+            for i in range(len(n.kids)) {
+                ak = this.p.nodes[n.kids[i]]
+                if ak.kind == NodeKind.Ident && ak.s1 == vname {
+                    if i >= 16 || ((fmask >> i) & 1) == 0 { return false }
+                } else {
+                    if !this.primListBorrowOk(n.kids[i], vname, declId) { return false }
+                }
+            }
+            return true
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.s1 == vname { return false }
+            if n.i1 == 1 && n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && this.p.nodes[n.a].s1 == vname {
+                return false
+            }
+        }
+        if n.a >= 0 && !this.primListBorrowOk(n.a, vname, declId) { return false }
+        if n.b >= 0 && !this.primListBorrowOk(n.b, vname, declId) { return false }
+        if n.c >= 0 && !this.primListBorrowOk(n.c, vname, declId) { return false }
+        for i in range(len(n.kids)) {
+            if !this.primListBorrowOk(n.kids[i], vname, declId) { return false }
+        }
+        return true
+    }
+
+    func collectPodAliases(id: int, vname: str, aliases: Map<str, int>, badAliases: Map<str, int>) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.VarAssign {
+            if n.s1 != vname && n.i1 == TokKind.Assign && n.a >= 0 {
+                rn = this.p.nodes[n.a]
+                if rn.kind == NodeKind.Index && rn.a >= 0 && this.p.nodes[rn.a].kind == NodeKind.Ident && this.p.nodes[rn.a].s1 == vname {
+                    aliases[n.s1] = 1
+                } else {
+                    badAliases[n.s1] = 1
+                }
+            } else if n.s1 != vname {
+                badAliases[n.s1] = 1
+            }
+        }
+        if n.a >= 0 { this.collectPodAliases(n.a, vname, aliases, badAliases) }
+        if n.b >= 0 { this.collectPodAliases(n.b, vname, aliases, badAliases) }
+        if n.c >= 0 { this.collectPodAliases(n.c, vname, aliases, badAliases) }
+        for i in range(len(n.kids)) {
+            this.collectPodAliases(n.kids[i], vname, aliases, badAliases)
+        }
+    }
+
+    func podListBorrowOk(id: int, vname: str, declId: int, aliases: Map<str, int>) -> bool {
+        if id < 0 { return true }
+        n = this.p.nodes[id]
+        if id == declId {
+            return !this.exprMentionsIdent(n.a, vname)
+        }
+        if n.kind == NodeKind.Ident {
+            if n.s1 == vname { return false }
+            if aliases.has(n.s1) { return false }
+            return true
+        }
+        if n.kind == NodeKind.VarAssign {
+            if n.s1 == vname { return false }
+            if aliases.has(n.s1) {
+                if n.i1 != TokKind.Assign || n.a < 0 { return false }
+                rn = this.p.nodes[n.a]
+                if rn.kind == NodeKind.Index && rn.a >= 0 && this.p.nodes[rn.a].kind == NodeKind.Ident && this.p.nodes[rn.a].s1 == vname {
+                    return this.podListBorrowOk(rn.b, vname, declId, aliases)
+                }
+                return false
+            }
+            return this.podListBorrowOk(n.a, vname, declId, aliases)
+        }
+        if n.kind == NodeKind.Field {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && aliases.has(this.p.nodes[n.a].s1) {
+                return true
+            }
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Index {
+                ix = this.p.nodes[n.a]
+                if ix.a >= 0 && this.p.nodes[ix.a].kind == NodeKind.Ident && this.p.nodes[ix.a].s1 == vname {
+                    return this.podListBorrowOk(ix.b, vname, declId, aliases)
+                }
+            }
+            return this.podListBorrowOk(n.a, vname, declId, aliases)
+        }
+        if n.kind == NodeKind.FieldAssign {
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && aliases.has(this.p.nodes[n.a].s1) {
+                return this.podListBorrowOk(n.b, vname, declId, aliases)
+            }
+            if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Index {
+                ix = this.p.nodes[n.a]
+                if ix.a >= 0 && this.p.nodes[ix.a].kind == NodeKind.Ident && this.p.nodes[ix.a].s1 == vname {
+                    return this.podListBorrowOk(ix.b, vname, declId, aliases) && this.podListBorrowOk(n.b, vname, declId, aliases)
+                }
+            }
+            return this.podListBorrowOk(n.a, vname, declId, aliases) && this.podListBorrowOk(n.b, vname, declId, aliases)
+        }
+        if n.kind == NodeKind.Call {
+            cn = upCanonBuiltin(n.s1)
+            if cn == "len" && len(n.kids) == 1 && this.p.nodes[n.kids[0]].kind == NodeKind.Ident && this.p.nodes[n.kids[0]].s1 == vname {
+                return true
+            }
+            pmask = 0
+            if this.flatPodFnMask.has(n.s1) { pmask = this.flatPodFnMask[n.s1] }
+            for i in range(len(n.kids)) {
+                ak = this.p.nodes[n.kids[i]]
+                if ak.kind == NodeKind.Ident && ak.s1 == vname {
+                    if i >= 16 || ((pmask >> i) & 1) == 0 { return false }
+                } else {
+                    if !this.podListBorrowOk(n.kids[i], vname, declId, aliases) { return false }
+                }
+            }
+            return true
+        }
+        if n.kind == NodeKind.ForStmt {
+            if n.s1 == vname || aliases.has(n.s1) { return false }
+            if n.i1 == 1 && n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && this.p.nodes[n.a].s1 == vname {
+                return false
+            }
+        }
+        if n.a >= 0 && !this.podListBorrowOk(n.a, vname, declId, aliases) { return false }
+        if n.b >= 0 && !this.podListBorrowOk(n.b, vname, declId, aliases) { return false }
+        if n.c >= 0 && !this.podListBorrowOk(n.c, vname, declId, aliases) { return false }
+        for i in range(len(n.kids)) {
+            if !this.podListBorrowOk(n.kids[i], vname, declId, aliases) { return false }
+        }
+        return true
+    }
+
+    func inferListFillConstLen(rhsId: int, localConsts: Map<str, int>) -> int {
+        if rhsId < 0 { return -1 }
+        rn = this.p.nodes[rhsId]
+        if rn.kind != NodeKind.Call || upCanonBuiltin(rn.s1) != "list_fill" || len(rn.kids) != 2 { return -1 }
+        cntN = this.p.nodes[rn.kids[0]]
+        if cntN.kind == NodeKind.IntLit { return cntN.s1.toInt() }
+        if cntN.kind == NodeKind.Ident {
+            if localConsts.has(cntN.s1) { return localConsts[cntN.s1] }
+            if this.tc.constNodes.has(cntN.s1) {
+                cnVal = this.p.nodes[this.tc.constNodes[cntN.s1]]
+                if cnVal.kind == NodeKind.IntLit { return cnVal.s1.toInt() }
+            }
+        }
+        return -1
+    }
+
+    func inferListFillElemTy(rhsId: int, declTy: str, localConsts: Map<str, int>) -> str {
+        cLen = this.inferListFillConstLen(rhsId, localConsts)
+        if cLen < 0 || cLen > 4096 { return "" }
+        et = this.listElemTy(declTy)
+        if et == "int" || et == "float" { return et }
+        if rhsId < 0 { return "" }
+        rn = this.p.nodes[rhsId]
+        if rn.kind != NodeKind.Call || upCanonBuiltin(rn.s1) != "list_fill" || len(rn.kids) != 2 { return "" }
+        iv = this.p.nodes[rn.kids[1]]
+        if iv.kind == NodeKind.IntLit { return "int" }
+        if iv.kind == NodeKind.FloatLit { return "float" }
+        if iv.kind == NodeKind.Unary && iv.a >= 0 {
+            u = this.p.nodes[iv.a]
+            if u.kind == NodeKind.IntLit { return "int" }
+            if u.kind == NodeKind.FloatLit { return "float" }
+        }
+        return ""
+    }
+
+    func inferPodListLitCls(rhsId: int) -> str {
+        if rhsId < 0 { return "" }
+        rn = this.p.nodes[rhsId]
+        if rn.kind != NodeKind.ListLit || len(rn.kids) == 0 || len(rn.kids) > 64 { return "" }
+        cname = ""
+        for i in range(len(rn.kids)) {
+            kn = this.p.nodes[rn.kids[i]]
+            if kn.kind != NodeKind.Call || !this.podClasses.has(kn.s1) { return "" }
+            if cname == "" { cname = kn.s1 }
+            else if cname != kn.s1 { return "" }
+        }
+        return cname
+    }
+
+    func scanCallAliases(id: int) -> nil {
+        if id < 0 { return }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Call && (this.flatPrimFnMask.has(n.s1) || this.flatPodFnMask.has(n.s1)) {
+            seenArg = Map<str, int>()
+            for i in range(len(n.kids)) {
+                kn = this.p.nodes[n.kids[i]]
+                if kn.kind == NodeKind.Ident {
+                    if seenArg.has(kn.s1) {
+                        this.flatFnHasAlias[n.s1] = 1
+                    }
+                    seenArg[kn.s1] = 1
+                }
+            }
+        }
+        if n.a >= 0 { this.scanCallAliases(n.a) }
+        if n.b >= 0 { this.scanCallAliases(n.b) }
+        if n.c >= 0 { this.scanCallAliases(n.c) }
+        for i in range(len(n.kids)) {
+            this.scanCallAliases(n.kids[i])
+        }
+    }
+
+    func analyzeStackArrays() -> nil {
+        # 1. Identify final POD classes eligible for flat contiguous value storage
+        hasSub = Map<str, int>()
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            if cn.s2 != "" { hasSub[cn.s2] = 1 }
+        }
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            cname = cn.s1
+            if cn.s2 != "" || hasSub.has(cname) || this.tc.cStructs.has(cname) { continue }
+            if len(cn.tlist) == 0 { continue }
+            allPod = true
+            for fi in range(len(cn.tlist)) {
+                if !this.isPodScalarTy(cn.tlist[fi]) {
+                    allPod = false
+                    break
+                }
+            }
+            if !allPod { continue }
+            hasBadMethod = false
+            for m in range(len(cn.kids)) {
+                mn = this.p.nodes[cn.kids[m]]
+                if mn.s1 == cname + "__deinit" {
+                    hasBadMethod = true
+                    break
+                }
+                if mn.s1 == cname + "__init" {
+                    if this.needsFuncScope(mn.s1) || this.astHasUnwind(mn.a) || !this.initOnlyWritesThisFields(mn.a) {
+                        hasBadMethod = true
+                        break
+                    }
+                }
+            }
+            if !hasBadMethod {
+                this.podClasses[cname] = 1
+            }
+        }
+
+        # 2. Fixed-point discovery of internal functions whose List<int>/List<float> or List<POD> params are borrow-safe
+        fnSet = Map<str, int>()
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            if fn.s1 != "main" && fn.a >= 0 && !this.tc.cExternSym.has(fn.s1) && !this.tc.cCallbacks.has(fn.s1) {
+                fnSet[fn.s1] = this.p.funcs[i]
+            }
+        }
+        # Optimistically seed candidate bitmasks, then shrink to exact fixed point
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            if !fnSet.has(fn.s1) || this.astHasUnwind(fn.a) { continue }
+            pm = 0
+            dm = 0
+            for pi in range(len(fn.slist)) {
+                if pi >= 16 { break }
+                et = this.listElemTy(fn.tlist[pi])
+                if et == "int" || et == "float" {
+                    pm = pm | (1 << pi)
+                } else if et != "" && this.podClasses.has(et) {
+                    dm = dm | (1 << pi)
+                }
+            }
+            if pm != 0 { this.flatPrimFnMask[fn.s1] = pm }
+            if dm != 0 { this.flatPodFnMask[fn.s1] = dm }
+        }
+
+        changed = true
+        iters = 0
+        while changed && iters < 8 {
+            changed = false
+            iters += 1
+            for i in range(len(this.p.funcs)) {
+                fn = this.p.nodes[this.p.funcs[i]]
+                if !fnSet.has(fn.s1) { continue }
+                if this.flatPrimFnMask.has(fn.s1) {
+                    oldM = this.flatPrimFnMask[fn.s1]
+                    newM = 0
+                    for pi in range(len(fn.slist)) {
+                        if pi >= 16 { break }
+                        if ((oldM >> pi) & 1) != 0 {
+                            if this.primListBorrowOk(fn.a, fn.slist[pi], -1) {
+                                newM = newM | (1 << pi)
+                            }
+                        }
+                    }
+                    if newM != oldM {
+                        if newM == 0 { this.flatPrimFnMask.delete(fn.s1) }
+                        else { this.flatPrimFnMask[fn.s1] = newM }
+                        changed = true
+                    }
+                }
+                if this.flatPodFnMask.has(fn.s1) {
+                    oldD = this.flatPodFnMask[fn.s1]
+                    newD = 0
+                    for pi in range(len(fn.slist)) {
+                        if pi >= 16 { break }
+                        if ((oldD >> pi) & 1) != 0 {
+                            pname = fn.slist[pi]
+                            al = Map<str, int>()
+                            bad = Map<str, int>()
+                            this.collectPodAliases(fn.a, pname, al, bad)
+                            alOk = true
+                            aks = al.keys()
+                            for ai in range(len(aks)) {
+                                if bad.has(aks[ai]) {
+                                    alOk = false
+                                    break
+                                }
+                            }
+                            if alOk && this.podListBorrowOk(fn.a, pname, -1, al) {
+                                newD = newD | (1 << pi)
+                            }
+                        }
+                    }
+                    if newD != oldD {
+                        if newD == 0 { this.flatPodFnMask.delete(fn.s1) }
+                        else { this.flatPodFnMask[fn.s1] = newD }
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        # 3. Discover non-escaping local list_fill(n, init) & POD ListLit declarations in top-level function blocks
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            if fn.a < 0 || this.astHasUnwind(fn.a) { continue }
+            this.scanCallAliases(fn.a)
+            blk = this.p.nodes[fn.a]
+            if blk.kind != NodeKind.Block { continue }
+            localConsts = Map<str, int>()
+            for si in range(len(blk.kids)) {
+                sid = blk.kids[si]
+                st = this.p.nodes[sid]
+                if st.kind != NodeKind.VarAssign || st.i1 != TokKind.Assign || st.a < 0 { continue }
+                vname = st.s1
+                if this.p.nodes[st.a].kind == NodeKind.IntLit && !localConsts.has(vname) {
+                    localConsts[vname] = this.p.nodes[st.a].s1.toInt()
+                } else if localConsts.has(vname) {
+                    localConsts.delete(vname)
+                }
+                # Skip if vname is also a parameter
+                isParam = false
+                for pi in range(len(fn.slist)) {
+                    if fn.slist[pi] == vname { isParam = true; break }
+                }
+                if isParam { continue }
+                pe = this.inferListFillElemTy(st.a, st.s2, localConsts)
+                if pe != "" {
+                    if this.primListBorrowOk(fn.a, vname, sid) {
+                        this.stackPrimLists[fn.s1 + "|" + vname] = pe
+                    }
+                    continue
+                }
+                pc = this.inferPodListLitCls(st.a)
+                if pc != "" {
+                    al = Map<str, int>()
+                    bad = Map<str, int>()
+                    this.collectPodAliases(fn.a, vname, al, bad)
+                    alOk = true
+                    aks = al.keys()
+                    for ai in range(len(aks)) {
+                        if bad.has(aks[ai]) { alOk = false; break }
+                    }
+                    if alOk && this.podListBorrowOk(fn.a, vname, sid, al) {
+                        this.stackPodLists[fn.s1 + "|" + vname] = pc
+                    }
+                }
+            }
+        }
+    }
+
+    func isStackPrimList(fname: str, vname: str) -> bool {
+        return this.stackPrimLists.has(fname + "|" + vname)
+    }
+
+    func stackPrimListElem(fname: str, vname: str) -> str {
+        return this.stackPrimLists[fname + "|" + vname]
+    }
+
+    func isStackPodList(fname: str, vname: str) -> bool {
+        return this.stackPodLists.has(fname + "|" + vname)
+    }
+
+    func stackPodListCls(fname: str, vname: str) -> str {
+        return this.stackPodLists[fname + "|" + vname]
+    }
+
+    func flatPrimMask(fname: str) -> int {
+        if this.flatPrimFnMask.has(fname) { return this.flatPrimFnMask[fname] }
+        return 0
+    }
+
+    func flatPodMask(fname: str) -> int {
+        if this.flatPodFnMask.has(fname) { return this.flatPodFnMask[fname] }
+        return 0
+    }
+
+    func flatParamsNoAlias(fname: str) -> bool {
+        return !this.flatFnHasAlias.has(fname)
     }
 
     func nodeMayThrow(id: int) -> bool {

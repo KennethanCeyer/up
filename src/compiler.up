@@ -14,7 +14,7 @@ import Codegen from codegen
 import Diag, diagRender, diagDedup from diag
 import irFindRuntimeDir from ir_prune
 import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmLowerIr from wasm_lower
-import llvmHasEmbeddedCodegen, llvmHasThinLto, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinkObjects, llvmLinkObjectsEx from llvm_backend
+import llvmHasEmbeddedCodegen, llvmHasThinLto, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinkObjects, llvmLinkObjectsEx, llvmLinkObjectsFull, llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr from llvm_backend
 import nbTryCompileAndLink from native_link
 
 func compPrintDiags(diags: List<Diag>, fallbackErrs: List<str>, sources: Map<str, str>) -> nil {
@@ -228,18 +228,60 @@ func compLinkDriverObjsEx(cdir: str, objPaths: List<str>, binKey: str, cachedBin
     return lrc
 }
 
+func compApplyLocalExecTls(ir: str) -> str {
+    needle = " = internal thread_local global "
+    if !ir.contains(needle) { return ir }
+    n = len(ir)
+    sp = ir.readN(0, n)
+    sb = StrBuf()
+    flushPos = 0
+    i = 0
+    changed = false
+    while i < n {
+        st = i
+        while i < n && sp.byteAt(i) != 10 { i += 1 }
+        lineEnd = i
+        if i < n {
+            i += 1
+            lineEnd = i
+        }
+        lineLen = lineEnd - st
+        # Only rewrite top-level runtime globals (@up_...), never string constants (@.us...)
+        if lineLen > 36 && sp.byteAt(st) == 64 && sp.byteAt(st + 1) == 117 && sp.byteAt(st + 2) == 112 && sp.byteAt(st + 3) == 95 {
+            lineStr = sp.readN(st, lineLen).toStr()
+            if lineStr.contains(needle) && !lineStr.contains("constant ") {
+                if st > flushPos { sb.append(sp.readN(flushPos, st - flushPos)) }
+                sb.append(lineStr.replace(needle, " = internal thread_local(localexec) global "))
+                flushPos = lineEnd
+                changed = true
+            }
+        }
+    }
+    if !changed { return ir }
+    if flushPos < n { sb.append(sp.readN(flushPos, n - flushPos)) }
+    return sb.str()
+}
+
 func compTryEmbeddedCompileAndLink(cdir: str, ir: str, key: str, cachedBin: str, optLevel: str, target: str, sharedLib: bool, debugSym: bool, stackSz: str) -> int {
     if !llvmHasEmbeddedCodegen() {
         return -2
     }
+    effIr = ir
+    if !sharedLib && !wasmIsTarget(target) && !compIsAndroidTarget(target) && !compIsIosTarget(target) {
+        effIr = compApplyLocalExecTls(effIr)
+    }
+    useInlineCrt = llvmCanInlineLinuxCrt(target, sharedLib) && !effIr.contains("\ndefine void @_start()")
+    if useInlineCrt {
+        effIr = effIr + "\n" + llvmInlineLinuxCrtIr()
+    }
     objPath = cdir + "/emb_" + key + "_" + str(os.pid()) + ".o"
-    rc = llvmCompileIrToObj(ir, objPath, optLevel, target)
+    rc = llvmCompileIrToObj(effIr, objPath, optLevel, target)
     if rc != 0 {
         if file.exists(objPath) { file.remove(objPath) }
         return rc
     }
     objs = [objPath]
-    lrc = llvmLinkObjects(cdir, objs, cachedBin, target, sharedLib, debugSym, stackSz)
+    lrc = llvmLinkObjectsFull(cdir, objs, cachedBin, target, sharedLib, debugSym, stackSz, false, useInlineCrt)
     if lrc == -2 {
         if os.env("UP_BACKEND").toLower() == "embedded" {
             if file.exists(objPath) { file.remove(objPath) }
@@ -249,6 +291,14 @@ func compTryEmbeddedCompileAndLink(cdir: str, ir: str, key: str, cachedBin: str,
         if wasmIsTarget(target) {
             if file.exists(objPath) { file.remove(objPath) }
             return -2
+        }
+        if useInlineCrt {
+            # Driver links its own crt1.o, so recompile without inline _start
+            rc2 = llvmCompileIrToObj(ir, objPath, optLevel, target)
+            if rc2 != 0 {
+                if file.exists(objPath) { file.remove(objPath) }
+                return rc2
+            }
         }
         lrc = compLinkDriverObjs(cdir, objs, key, cachedBin, target, sharedLib, debugSym)
     }
@@ -1035,8 +1085,34 @@ func compBuildMonolithic(entryPath: str, entrySrc: str, outPath: str, optLevel: 
     return compBuildMonolithicEx(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache, false)
 }
 
-func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool, sharedLib: bool) -> int {
-    ir = compEmitIrForTargetOpt(entryPath, entrySrc, target, covFile, covMaxLine, optLevel)
+func compEmitIrFromChecked(p: Parser, tc: TypeChecker, entryPath: str, target: str, covFile: str, covMaxLine: int, optLevel: str) -> str {
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, covFile, covMaxLine)
+    if compUseFpContract(optLevel) {
+        cg.fmaContract = true
+    }
+    isWasm = wasmIsTarget(target)
+    if isWasm {
+        cg.wasmMode = true
+    }
+    ir = cg.generate()
+    if isWasm {
+        exports = compCollectWasmExports(p, entryPath, wasmIsFreestanding(target))
+        return wasmLowerIr(ir, target, exports)
+    }
+    return compPatchTargetPlatform(ir, target)
+}
+
+func compFallbackMemLiveIr(ir: str) -> str {
+    if ir.contains("define internal i64 @up_mem_live()") { return "" }
+    if ir.contains("@up_g_live") {
+        return "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
+    }
+    return "\ndefine internal i64 @up_mem_live() {\nentry:\n  ret i64 0\n}\n"
+}
+
+func compBuildMonolithicIr(ir: str, outPath: str, optLevel: str, target: str, noCache: bool, sharedLib: bool) -> int {
     if ir == "" { return 1 }
 
     isAnd = compIsAndroidTarget(target)
@@ -1044,9 +1120,7 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     if sharedLib && isAnd && ir.contains("@u_upAndroidInit()") {
         jniPath = irFindRuntimeDir() + "/android_jni.ll"
         if file.exists(jniPath) {
-            if !ir.contains("define internal i64 @up_mem_live()") {
-                ir = ir + "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
-            }
+            ir = ir + compFallbackMemLiveIr(ir)
             if !ir.contains("define internal i32 @up_scope_enter()") {
                 ir = ir + "\ndefine internal i32 @up_scope_enter() {\nentry:\n  ret i32 0\n}\ndefine internal void @up_scope_exit(i32 %s) {\nentry:\n  ret void\n}\n"
             }
@@ -1071,9 +1145,7 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
         if hasIosHooks || hasAppHooks || hasAndHooks {
             iosBridgePath = irFindRuntimeDir() + "/ios_bridge.ll"
             if file.exists(iosBridgePath) {
-                if !ir.contains("define internal i64 @up_mem_live()") {
-                    ir = ir + "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
-                }
+                ir = ir + compFallbackMemLiveIr(ir)
                 if !ir.contains("define internal i32 @up_scope_enter()") {
                     ir = ir + "\ndefine internal i32 @up_scope_enter() {\nentry:\n  ret i32 0\n}\ndefine internal void @up_scope_exit(i32 %s) {\nentry:\n  ret void\n}\n"
                 }
@@ -1090,9 +1162,7 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
 
     extraIrPath = os.env("UP_EXTRA_IR")
     if extraIrPath != "" && file.exists(extraIrPath) {
-        if !ir.contains("define internal i64 @up_mem_live()") {
-            ir = ir + "\ndefine internal i64 @up_mem_live() {\nentry:\n  %v = load i64, ptr @up_g_live\n  ret i64 %v\n}\n"
-        }
+        ir = ir + compFallbackMemLiveIr(ir)
         if !ir.contains("define internal i32 @up_scope_enter()") {
             ir = ir + "\ndefine internal i32 @up_scope_enter() {\nentry:\n  ret i32 0\n}\ndefine internal void @up_scope_exit(i32 %s) {\nentry:\n  ret void\n}\n"
         }
@@ -1100,6 +1170,13 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
     }
 
     cdir = compCacheDir()
+    if noCache && !isIos && !isAnd {
+        directKey = "nc_" + crypto.sha256(outPath).slice(0, 12)
+        embRc0 = compTryEmbeddedCompileAndLink(cdir, ir, directKey, outPath, optLevel, target, sharedLib, false, "32768")
+        if embRc0 == 0 { return 0 }
+        if embRc0 > 0 { return embRc0 }
+    }
+
     shTag = "0"
     if sharedLib { shTag = "1" }
     key = crypto.sha256("up_sh_v6|" + optLevel + "|" + compEffectiveTarget(target) + "|" + shTag + "|" + ir)
@@ -1176,6 +1253,11 @@ func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel
         return compCopyFile(cachedBin, outPath)
     }
     return 0
+}
+
+func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool, sharedLib: bool) -> int {
+    ir = compEmitIrForTargetOpt(entryPath, entrySrc, target, covFile, covMaxLine, optLevel)
+    return compBuildMonolithicIr(ir, outPath, optLevel, target, noCache, sharedLib)
 }
 
 func compBuildShared(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {
@@ -1256,8 +1338,16 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
             return nrc
         }
     }
-    if noCache && len(p.sources) <= 1 {
-        return compBuildMonolithic(entryPath, entrySrc, outPath, optLevel, target, covFile, covMaxLine, noCache)
+    if noCache {
+        totalSrcBytes = 0
+        srcKeys = p.sources.keys()
+        for ski in range(len(srcKeys)) {
+            totalSrcBytes += len(p.sources[srcKeys[ski]])
+        }
+        if len(p.sources) <= 1 || totalSrcBytes <= 131072 {
+            monoIr = compEmitIrFromChecked(p, tc, entryPath, target, covFile, covMaxLine, optLevel)
+            return compBuildMonolithicIr(monoIr, outPath, optLevel, target, noCache, false)
+        }
     }
     opt = Optimizer(p, tc)
     opt.analyze()

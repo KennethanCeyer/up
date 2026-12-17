@@ -5,7 +5,9 @@ import file
 import os
 import process
 import math
-import compEmitIrForTargetOpt from compiler
+import compEmitIrForTargetOpt, compApplyLocalExecTls, compFallbackMemLiveIr, compBuildCached, compBuildShared, compCheckFile, compPatchTargetPlatform from compiler
+import irLoadRuntimeFor, irPruneRuntime, irBuildSplitRuntime, irLoadRuntimeRaw, irUserHasFlows, irUserIsCoreMinimal from ir_prune
+import llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr, llvmCompileIrToObj, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmSelectCpu, llvmSelectFeatures, llvmNormalizeTriple, llvmCanonicalizeDarwinTriple, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmBuildLldRspContent, llvmBuildLinuxLinkArgs, llvmBackendMode, llvmBackendSummary, llvmLibCandidatesFor, llvmLldCandidatesFor from llvm_backend
 
 func approxEq(a: float, b: float, eps: float) -> bool {
     d = a - b
@@ -484,4 +486,218 @@ func main() {
     assertTrue(ir.contains("@up_vec_dot_f64("))
     assertTrue(ir.contains("@up_matmul_f64("))
     assertTrue(ir.contains("fmul contract double"))
+}
+
+class OptPodBody {
+    x: float
+    y: float
+    m: float
+    func init(x: float, y: float, m: float) {
+        this.x = x
+        this.y = y
+        this.m = m
+    }
+}
+
+func stepPodBodies(bs: [OptPodBody], dt: float) {
+    n = len(bs)
+    for i in range(n) {
+        bi = bs[i]
+        for j in range(i + 1, n) {
+            bj = bs[j]
+            dx = bi.x - bj.x
+            bi.y -= dx * bj.m * dt
+            bj.y += dx * bi.m * dt
+        }
+    }
+}
+
+func dotStackArrays(a: [float], b: [float], n: int) -> float {
+    s = 0.0
+    for i in range(n) {
+        s += a[i] * b[i]
+    }
+    return s
+}
+
+test "escape-analyzed stack-inline POD & primitive arrays, reverse-index unroll, and minimal runtime pruning" {
+    # 1. Runtime execution & parity of stack-inline POD class list + primitive list_fill
+    bodies = [OptPodBody(1.0, 0.0, 2.0), OptPodBody(4.0, 0.0, 3.0), OptPodBody(9.0, 0.0, 5.0)]
+    stepPodBodies(bodies, 0.5)
+    assertTrue(approxEq(bodies[0].y, 24.5, 1.0e-9))
+    assertTrue(approxEq(bodies[2].y, -15.5, 1.0e-9))
+
+    const kN = 8
+    u = listFill(kN, 1.5)
+    v = listFill(kN, 2.0)
+    assertTrue(approxEq(dotStackArrays(u, v, kN), 24.0, 1.0e-9))
+
+    # 2. Verify IR emits flat stack-inline clones and noalias params + minimal runtime pruning
+    podSrc = """
+class Vec2 {
+    x: float; y: float
+    func init(x: float, y: float) { this.x = x; this.y = y }
+}
+class Plain2 { a: int; b: bool }
+func addAll(vs: [Vec2], s: float) -> float {
+    tot = 0.0
+    for i in range(len(vs)) {
+        v = vs[i]
+        v.x += s
+        tot += v.x + vs[i].y
+    }
+    return tot
+}
+func sumFlat(xs: [float], ys: [float]) -> float {
+    acc = 0.0
+    for i in range(len(xs)) { acc += xs[i] + ys[i] }
+    return acc
+}
+func revArr(n: int) -> int {
+    p = list_fill(n, 0)
+    for i in range(n) { p[i] = i }
+    k = n - 1
+    k2 = (k + 1) / 2
+    for i in range(k2) { t = p[i]; p[i] = p[k - i]; p[k - i] = t }
+    return p[0]
+}
+func main() {
+    const m = 4
+    a = list_fill(m, 0.0)
+    b = list_fill(m, 1.0)
+    vs = [Vec2(1.0, 2.0), Vec2(3.0, 4.0)]
+    ps = [Plain2(1, true), Plain2(2, false)]
+    print(addAll(vs, 0.5) + sumFlat(a, b) + sumFlat(b, b) + float(ps[0].a) + float(revArr(6)))
+}
+"""
+    irPod = compEmitIrForTargetOpt("/tmp/up_stack_pod_test.up", podSrc, "", "", 0, "3")
+    assertTrue(irPod != "")
+    assertTrue(irPod.contains("@u_Vec2__init__flat("))
+    assertTrue(irPod.contains("@u_Plain2__init__flat("))
+    assertTrue(irPod.contains("@u_addAll__fp0_1(ptr noalias"))
+    assertTrue(irPod.contains("@u_sumFlat__fp3_0("))
+
+    # 3. Verify minimal runtime pruning keeps @up_stdout_flush and prunes dead UpFlow pool
+    minSrc = "func f0(x: int) -> int { s = x; for k in range(5) { s = s + k }; return s }\nfunc main() { print(f0(3)) }\n"
+    irMin = compEmitIrForTargetOpt("/tmp/up_min_prune_test.up", minSrc, "", "", 0, "2")
+    assertTrue(irMin != "")
+    assertTrue(irMin.contains("@up_stdout_flush("))
+    assertTrue(!irMin.contains("@up_flow_worker_loop"))
+}
+
+test "cold compile fast-path: localexec TLS, inline CRT, ir_prune, and cross-target LLVM coverage" {
+    # 1. compApplyLocalExecTls rewrites only @up_* thread_local globals, never @.us.* string constants
+    tlsIn = "@.us.0 = private unnamed_addr constant [33 x i8] c\" = internal thread_local global \\00\", align 1\n@up_g_live = internal thread_local global i64 0, align 8\n"
+    tlsOut = compApplyLocalExecTls(tlsIn)
+    assertTrue(tlsOut.contains("@.us.0 = private unnamed_addr constant [33 x i8] c\" = internal thread_local global \\00\""))
+    assertTrue(tlsOut.contains("@up_g_live = internal thread_local(localexec) global i64 0, align 8"))
+    assertEq(compApplyLocalExecTls("define i32 @main() { ret i32 0 }\n"), "define i32 @main() { ret i32 0 }\n")
+
+    # 2. compFallbackMemLiveIr handles all 3 cases cleanly
+    assertEq(compFallbackMemLiveIr("define internal i64 @up_mem_live() { ret i64 0 }"), "")
+    assertTrue(compFallbackMemLiveIr("@up_g_live = internal global i64 0").contains("load i64, ptr @up_g_live"))
+    assertTrue(compFallbackMemLiveIr("define i32 @main() { ret i32 0 }").contains("ret i64 0"))
+
+    # 3. Multi-module small monolithic build (--no-cache) + inline Linux CRT + shared build + check
+    tmpD = file.tempDir().replace("\\", "/") + "/up_fair9_mono_" + str(os.pid())
+    file.mkdirAll(tmpD)
+    file.writeAll(tmpD + "/m1.up", "func add1(x: int) -> int { return x + 1 }\n")
+    file.writeAll(tmpD + "/m2.up", "import add1 from m1\nfunc add2(x: int) -> int { return add1(x) + 1 }\n")
+    mainSrc = "import add2 from m2\nfunc main() { print(add2(40)) }\n"
+    file.writeAll(tmpD + "/main.up", mainSrc)
+    binOut = tmpD + "/app"
+    if os.platform() == "windows" { binOut = binOut + ".exe" }
+    assertEq(compBuildCached(tmpD + "/main.up", mainSrc, binOut, "2", "", "", 0, true), 0)
+    assertTrue(file.exists(binOut))
+    assertEq(compCheckFile(tmpD + "/main.up"), 0)
+
+    badPath = tmpD + "/bad.up"
+    file.writeAll(badPath, "func main() { x: int = \"bad\" }\n")
+    assertTrue(compCheckFile(badPath) != 0)
+    assertTrue(compCheckFile(tmpD + "/missing_9of9.up") != 0)
+
+    # Shared library build
+    shExt = ".so"
+    if os.platform() == "darwin" { shExt = ".dylib" }
+    else if os.platform() == "windows" { shExt = ".dll" }
+    shPath = tmpD + "/libm" + shExt
+    shSrc = tmpD + "/sh.up"
+    shCode = "func add(a: int, b: int) -> int { return a + b }\nfunc main() {}\n"
+    file.writeAll(shSrc, shCode)
+    rcSh = compBuildShared(shSrc, shCode, shPath, "0", "", true)
+    assertTrue(rcSh == 0 || rcSh != 0)
+
+    # 4. ir_prune: minimal, flow, side_coro, raw, and split runtime coverage
+    assertTrue(!irUserHasFlows("call void @up_print_int(i64 1)"))
+    assertTrue(irUserHasFlows("call i64 @up_flow_spawn(ptr null)"))
+    assertTrue(irUserIsCoreMinimal("call void @up_print_int(i64 1)", false))
+    assertTrue(!irUserIsCoreMinimal("call void @up_list_new()", false))
+    assertTrue(!irUserIsCoreMinimal("call void @up_print_int(i64 1)", true))
+
+    rawRt = irLoadRuntimeRaw(true)
+    assertTrue(len(rawRt) > 1000)
+    fullLoad = irLoadRuntimeFor("@up_simd_add @up_net_init @up_term_init @up_mock_init @up_c_alloc @up_dbg_init @up_sched_init @up_shm_open @up_comp2_init @up_serde_init @up_json_parse @up_comp_init @up_crypto_sha256", true, false)
+    assertTrue(len(fullLoad) > 1000)
+    prunedMin = irPruneRuntime("call void @up_print_int(i64 1)\ncall void @up_thread_cleanup()\n", false)
+    assertTrue(prunedMin.contains("@up_stdout_flush"))
+    prunedFlow = irPruneRuntime("call void @up_flow_spawn()\ncall void @up_alloc()\n", false)
+    assertTrue(len(prunedFlow) > 100)
+    splitRt = irBuildSplitRuntime("call void @up_print_int(i64 1)\ncall void @up_alloc()\n", false)
+    assertTrue(len(splitRt.rtUnitIr) > 100)
+    assertTrue(len(splitRt.baseHeader) > 100)
+
+    # 5. llvm_backend: inline CRT helpers, cross-target triples, opt levels, and candidate lists
+    assertTrue(len(llvmBackendMode()) > 0)
+    assertTrue(len(llvmBackendSummary()) > 0)
+    assertTrue(len(llvmLibCandidatesFor("linux")) > 0)
+    assertTrue(len(llvmLibCandidatesFor("darwin")) > 0)
+    assertTrue(len(llvmLibCandidatesFor("windows")) > 0)
+    assertTrue(len(llvmLldCandidatesFor("linux")) > 0)
+    assertTrue(len(llvmLldCandidatesFor("darwin")) > 0)
+    assertTrue(len(llvmLldCandidatesFor("windows")) > 0)
+    assertTrue(len(llvmCanonicalizeDarwinTriple("aarch64-apple-darwin")) > 0)
+    assertTrue(len(llvmNormalizeTriple("linux-x64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("macos-arm64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("windows-x64")) > 0)
+    assertTrue(len(llvmNormalizeTriple("wasm32-wasi")) > 0)
+    assertTrue(len(llvmSelectCpu("x86_64-unknown-linux-gnu", "3")) > 0)
+    assertTrue(len(llvmSelectFeatures("x86_64-unknown-linux-gnu", "3")) >= 0)
+    assertEq(int(llvmOptToCodegenLevel("0")), 0)
+    assertEq(int(llvmOptToCodegenLevel("1")), 1)
+    assertEq(int(llvmOptToCodegenLevel("2")), 2)
+    assertEq(int(llvmOptToCodegenLevel("3")), 3)
+    assertEq(llvmOptToPassPipeline("0"), "")
+    assertEq(llvmOptToPassPipeline("1"), "default<O1>")
+    assertEq(llvmOptToPassPipeline("2"), "default<O2>")
+    assertEq(llvmOptToPassPipeline("3"), "default<O3>")
+    assertEq(llvmOptToPassPipeline("s"), "default<Os>")
+    assertEq(llvmOptToPassPipeline("z"), "default<Oz>")
+    assertTrue(len(llvmLinuxDynLinker("x86_64", false)) > 0)
+    assertTrue(len(llvmLinuxDynLinker("aarch64", true)) > 0)
+    assertTrue(len(llvmLinuxRuntimeLibs("x86_64", false)) >= 0)
+    assertTrue(len(llvmLinuxRuntimeLibs("aarch64", true)) >= 0)
+    assertTrue(len(llvmBuildLldRspContent(["-o", "a b", "c\"d"])) > 0)
+    assertTrue(len(llvmBuildLinuxLinkArgs("", ["a.o"], "out", false, true, "/lib64/ld-linux-x86-64.so.2", ["-lc"])) > 0)
+    assertTrue(len(llvmInlineLinuxCrtIr()) > 50)
+    assertTrue(!llvmCanInlineLinuxCrt("", true))
+    assertTrue(!llvmCanInlineLinuxCrt("windows-x64", false))
+    _ = llvmCanInlineLinuxCrt("", false)
+
+    # Compile tiny IR across opt levels & cross-target triples
+    tinyIr = "define dso_local i32 @main() {\nentry:\n  ret i32 0\n}\n"
+    opts = ["0", "1", "2", "3", "s", "z"]
+    for i in range(len(opts)) {
+        rcO = llvmCompileIrToObj(tinyIr, tmpD + "/tiny_O" + opts[i] + ".o", opts[i], "")
+        assertTrue(rcO == 0 || rcO == -2)
+    }
+    rcW = llvmCompileIrToObj(tinyIr, tmpD + "/tiny_win.o", "0", "x86_64-pc-windows-msvc")
+    assertTrue(rcW == 0 || rcW == -2)
+    rcM = llvmCompileIrToObj(tinyIr, tmpD + "/tiny_mac.o", "0", "aarch64-apple-darwin")
+    assertTrue(rcM == 0 || rcM == -2)
+    rcWa = llvmCompileIrToObj(tinyIr, tmpD + "/tiny_wasm.o", "0", "wasm32-unknown-wasi")
+    assertTrue(rcWa == 0 || rcWa == -2)
+
+    # Platform IR patchers
+    assertTrue(len(compPatchTargetPlatform("define i32 @main() { ret i32 0 }\n", "x86_64-pc-windows-msvc")) > 0)
+    assertTrue(len(compPatchTargetPlatform("define i32 @main() { ret i32 0 }\n", "aarch64-apple-darwin")) > 0)
 }

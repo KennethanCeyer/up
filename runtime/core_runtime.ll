@@ -139,7 +139,7 @@ declare i1 @llvm.expect.i1(i1, i1)
 @up_g_fbox_end     = internal thread_local global ptr null, align 8
 @up_g_fbox_sz      = internal thread_local global i64 4096, align 8
 @up_g_slab_chunks  = internal thread_local global ptr null, align 8
-@up_g_descs        = internal thread_local global [2048 x %UpTypeDesc] zeroinitializer, align 8
+@up_g_descs        = internal global [2048 x %UpTypeDesc] zeroinitializer, align 8
 @up_g_frames       = internal thread_local global [256 x %UpFrame] zeroinitializer, align 8
 @up_g_frame_depth  = internal thread_local global i32 0, align 4
 @up_g_type_parents = internal global ptr null, align 8
@@ -3408,9 +3408,10 @@ fill:
 init_desc:
   %desc_d_p = getelementptr %UpTypeDesc, ptr %desc_p, i32 0, i32 1
   %desc_v_p = getelementptr %UpTypeDesc, ptr %desc_p, i32 0, i32 2
-  store ptr %type_name, ptr %desc_n_p
   store ptr %deinit, ptr %desc_d_p
   store ptr %visit, ptr %desc_v_p
+  fence release
+  store ptr %type_name, ptr %desc_n_p
   br label %write_slot
 write_slot:
   %p2 = getelementptr %UpSlot, ptr %s, i32 0, i32 2
