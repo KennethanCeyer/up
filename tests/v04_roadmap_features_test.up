@@ -14,7 +14,7 @@ import c
 import lexFile from lexer
 import loaderParseWithImportsOpt from loader
 import TypeChecker from types
-import incEscapeVal, incUnescapeVal, incComputeSigHash, incSerializeMod, incDeserializeMod, incLoadOrLexModule, incUpdateAndAnalyzeGraph from inc_cache
+import incCacheRoot, incEscapeVal, incUnescapeVal, incComputeSigHash, incSerializeMod, incDeserializeMod, incLoadOrLexModule, incUpdateAndAnalyzeGraph from inc_cache
 import compEmitIrForTargetOpt, compBuildCached, compUseThinLto from compiler
 
 # === Shared types for v0.4.0 tests ===
@@ -513,6 +513,16 @@ func gInt<T: Integer>(x: T) -> T => x
 func gPrint<T: Printable + Hashable>(x: T) -> str => reflect.typeName<T>()
 func gBase<T: Base0>(x: T) -> int => x.val()
 func gIface<T: I0>(x: T) -> str => x.tag()
+func gFirst<T>(xs: List<T>) -> T => xs[0]
+func gOpt<T>(x: T?) -> T? => x
+func gEq<T: Equatable>(x: T) -> str => reflect.typeName<T>()
+func gPrt<T: Printable>(x: T) -> str => reflect.typeName<T>()
+
+class StructTag {
+    func tag() -> str => "struct"
+    func equals(o: StructTag) -> bool => true
+    func toStr() -> str => "StructTag"
+}
 
 class GBox<T> where T: Comparable {
     v: T
@@ -577,6 +587,9 @@ func main() {
 
     # Generics & bounds
     print(gMax(1, 2), gMax(1.5, 2.5), gMax("a", "b"), gNum(3, 4), gNum(1.0, 2.0), gInt(5), gPrint(1))
+    optN: int? = 7
+    stObj = StructTag()
+    print(gFirst([10, 20]), gOpt(optN) ?? 0, gEq(stObj), gPrt(stObj), gIface(stObj))
     gb: GBox<int> = GBox<int>(9)
     gb2 = GBox("z")
     print(gb.get(), gb2.get())
@@ -653,21 +666,48 @@ func main() {
     assert v04CheckHasDiag("func main() { x: Simd<f16, 4> = 0 }\n", "E_UNKNOWN_TYPE")
     assert v04CheckHasDiag("class X : MissingIface { a: int }\nfunc main() {}\n", "E_UNDEFINED_TYPE")
 
-    # 3. Exercise in-process incremental multi-file build + ThinLTO build path
+    # 3. Exercise in-process incremental multi-file build + ThinLTO build path (1-unit & multi-unit)
     tmpD = path.join(file.tempDir(), "up_v04_inproc_lto_" + str(os.pid()))
     file.mkdirAll(tmpD)
-    fMod = path.join(tmpD, "m1.up")
+    fMod1 = path.join(tmpD, "m1.up")
+    fMod2 = path.join(tmpD, "m2.up")
     fMain = path.join(tmpD, "main.up")
     outB = path.join(tmpD, "app_lto")
-    file.writeAll(fMod, "func inc1(x: int) -> int { return x + 1 }\n")
-    file.writeAll(fMain, "import inc1 from m1\nfunc main() { print(inc1(41)) }\n")
+    outB3 = path.join(tmpD, "app_lto3")
+    file.writeAll(fMod1, "func inc1(x: int) -> int { return x + 1 }\n")
+    file.writeAll(fMod2, "func inc2(x: int) -> int { return x + 2 }\n")
+    file.writeAll(fMain, "import inc1 from m1\nimport inc2 from m2\nfunc main() { print(inc1(inc2(39))) }\n")
     prevLto = os.env("UP_LTO")
     prevStats = os.env("UP_CACHE_STATS")
     os.setEnv("UP_LTO", "thin")
     os.setEnv("UP_CACHE_STATS", "1")
-    rcLto = compBuildCached(fMain, file.readAll(fMain), outB, "2", "", "", 0, false)
+    rcLto = compBuildCached(fMain, file.readAll(fMain), outB, "2", "", "", 0, true)
     assert rcLto == 0
     assert file.exists(outB)
+    # Single-unit cache miss (modify only m1.up body -> hits len(missIrs) == 1 ThinLTO path)
+    file.writeAll(fMod1, "func inc1(x: int) -> int { return x + 3 }\n")
+    rcLto2 = compBuildCached(fMain, file.readAll(fMain), outB, "2", "", "", 0, false)
+    assert rcLto2 == 0
+    # Default -O3 auto-ThinLTO detection (UP_LTO empty)
+    os.setEnv("UP_LTO", "")
+    _ = compUseThinLto("3", "")
+    _ = compUseThinLto("2", "")
+    rcLto3 = compBuildCached(fMain, file.readAll(fMain), outB3, "3", "", "", 0, true)
+    assert rcLto3 == 0
     os.setEnv("UP_LTO", prevLto)
     os.setEnv("UP_CACHE_STATS", prevStats)
+
+    # 4. Cover remaining inc_cache.up branches (default cache root + class/enum/test sig hashing)
+    prevCache = os.env("UP_CACHE_DIR")
+    prevTmp = os.env("TMPDIR")
+    os.setEnv("UP_CACHE_DIR", "")
+    os.setEnv("TMPDIR", "/tmp///")
+    defRoot = incCacheRoot()
+    assert defRoot.contains("up-selfhost-cache")
+    os.setEnv("UP_CACHE_DIR", prevCache)
+    os.setEnv("TMPDIR", prevTmp)
+
+    sigToks = lexFile("sig_cov.up", "enum E { A, B }\nclass C { x: int\n func m() -> int { return 1 } }\ntest \"t1\" => assert true\ntest \"t2\" { assert true }\n")
+    sigToks2 = lexFile("sig_cov.up", "enum E { A, B }\nclass C { x: int\n func m() -> int { return 2 } }\ntest \"t1\" => assert 1 == 1\ntest \"t2\" { assert 2 == 2 }\n")
+    assert incComputeSigHash(sigToks) == incComputeSigHash(sigToks2)
 }
