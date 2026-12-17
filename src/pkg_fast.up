@@ -29,6 +29,12 @@ func pkgFastCHardLink(oldp: str, newp: str) -> int32
 @c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "open")
 func pkgFastCOpenUnix(path: str, flags: int32, mode: int32) -> int32
 
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "open")
+func pkgFastCOpenPtrUnix(path: Ptr, flags: int32, mode: int32) -> int32
+
+@c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "openat")
+func pkgFastCOpenAtUnix(dirfd: int32, path: Ptr, flags: int32, mode: int32) -> int32
+
 @c.extern(lib = "libc.so.6|libSystem.B.dylib", sym = "close")
 func pkgFastCCloseUnix(fd: int32) -> int32
 
@@ -69,8 +75,8 @@ func pkgInitSha256K(kp: Ptr) -> nil {
     kp.writeU32(240, 2428436474); kp.writeU32(244, 2756734187); kp.writeU32(248, 3204031479); kp.writeU32(252, 3329325298)
 }
 
-func pkgSha256PtrScratch(p: Ptr, n: int, scratch: Bytes) -> str {
-    # scratch layout: [0..255] = k[64], [256..511] = w[64], [512..639] = tail padding (128B)
+func pkgSha256WriteHex(p: Ptr, n: int, scratch: Bytes) -> nil {
+    # scratch layout: [0..255]=k[64], [256..511]=w[64], [512..639]=tail(128B), [640..710]="sha256:"+64hex
     sp = scratch.cPtr()
     kp = sp
     wp = sp.offset(256)
@@ -170,20 +176,24 @@ func pkgSha256PtrScratch(p: Ptr, n: int, scratch: Bytes) -> str {
         h7 = (h7 + hh) & mask32
     }
 
-    sb = StrBuf()
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h0 >> ((7 - ni) * 4)) & 15)) }
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h1 >> ((7 - ni) * 4)) & 15)) }
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h2 >> ((7 - ni) * 4)) & 15)) }
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h3 >> ((7 - ni) * 4)) & 15)) }
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h4 >> ((7 - ni) * 4)) & 15)) }
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h5 >> ((7 - ni) * 4)) & 15)) }
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h6 >> ((7 - ni) * 4)) & 15)) }
-    for ni in range(8) { sb.appendByte(pkgHexDigit((h7 >> ((7 - ni) * 4)) & 15)) }
-    return sb.str()
+    hp = sp.offset(647)
+    for ni in range(8) { hp.writeU8(ni, int(pkgHexDigit((h0 >> ((7 - ni) * 4)) & 15))) }
+    for ni in range(8) { hp.writeU8(8 + ni, int(pkgHexDigit((h1 >> ((7 - ni) * 4)) & 15))) }
+    for ni in range(8) { hp.writeU8(16 + ni, int(pkgHexDigit((h2 >> ((7 - ni) * 4)) & 15))) }
+    for ni in range(8) { hp.writeU8(24 + ni, int(pkgHexDigit((h3 >> ((7 - ni) * 4)) & 15))) }
+    for ni in range(8) { hp.writeU8(32 + ni, int(pkgHexDigit((h4 >> ((7 - ni) * 4)) & 15))) }
+    for ni in range(8) { hp.writeU8(40 + ni, int(pkgHexDigit((h5 >> ((7 - ni) * 4)) & 15))) }
+    for ni in range(8) { hp.writeU8(48 + ni, int(pkgHexDigit((h6 >> ((7 - ni) * 4)) & 15))) }
+    for ni in range(8) { hp.writeU8(56 + ni, int(pkgHexDigit((h7 >> ((7 - ni) * 4)) & 15))) }
+}
+
+func pkgSha256PtrScratch(p: Ptr, n: int, scratch: Bytes) -> str {
+    pkgSha256WriteHex(p, n, scratch)
+    return scratch.cPtr().offset(647).readStrN(64)
 }
 
 func pkgNewSha256Scratch() -> Bytes {
-    sc = bytes.alloc(640)
+    sc = bytes.alloc(720)
     pkgInitSha256K(sc.cPtr())
     return sc
 }
@@ -435,6 +445,243 @@ func pkgAppendFileBytesToTree(sb: StrBuf, rel: str, bs: Bytes) -> nil {
         sb.append(bs.toStr())
         sb.append("\n")
     }
+}
+
+func pkgFastPtrIsIgnored(np: Ptr, nLen: int) -> bool {
+    if nLen == 0 { return true }
+    b0 = np.readU8(0)
+    if b0 == 46 {
+        if nLen == 1 { return true }
+        if nLen == 2 && np.readU8(1) == 46 { return true }
+        if nLen == 4 && np.readU8(1) == 103 && np.readU8(2) == 105 && np.readU8(3) == 116 { return true }
+        if nLen == 9 && np.readU8(1) == 68 && np.readU8(2) == 83 && np.readU8(3) == 95 { return true }
+        if nLen == 9 && np.readU8(1) == 117 && np.readU8(2) == 112 && np.readU8(3) == 107 { return true }
+    } else if b0 == 110 && nLen == 12 && np.readU8(1) == 111 && np.readU8(4) == 95 && np.readU8(5) == 109 {
+        return true
+    }
+    return false
+}
+
+func pkgFastPtrGt(a: Ptr, aLen: int, b: Ptr, bLen: int) -> bool {
+    m = aLen
+    if bLen < m { m = bLen }
+    for i in range(m) {
+        ba = a.readU8(i)
+        bb = b.readU8(i)
+        if ba != bb { return ba > bb }
+    }
+    return aLen > bLen
+}
+
+func pkgFastAppendUintPtr(tp: Ptr, pos: int, v: int) -> int {
+    if v == 0 {
+        tp.writeU8(pos, 48)
+        return pos + 1
+    }
+    start = pos
+    x = v
+    while x > 0 {
+        tp.writeU8(pos, 48 + (x % 10))
+        x = x / 10
+        pos += 1
+    }
+    lo = start
+    hi = pos - 1
+    while lo < hi {
+        tmp = tp.readU8(lo)
+        tp.writeU8(lo, tp.readU8(hi))
+        tp.writeU8(hi, tmp)
+        lo += 1
+        hi -= 1
+    }
+    return pos
+}
+
+func pkgFastWalkOpenAtLinux(dfd: int32, depth: int, readBuf: Bytes, dirBuf: Bytes, treeBuf: Bytes, tPosIn: int, pfxBuf: Bytes, pfxLen: int, metaBuf: Bytes) -> int {
+    # Zero-alloc recursive openat(dfd, d_name) + getdents64 tree builder (up to depth 4, <=8 entries/dir).
+    # Returns >=0 new tPos on success, -1 if not-a-dir at depth 0, -2 to fall back to general path.
+    dirOff = depth * 2048
+    dp = dirBuf.cPtr()
+    nread = pkgFastCGetdents64(dfd, dp.offset(dirOff), 2048)
+    if nread < 0 {
+        if depth == 0 { return -1 }
+        return -2
+    }
+    if nread > 0 {
+        if nread >= 2016 || pkgFastCGetdents64(dfd, dp.offset(dirOff + nread), 2048 - nread) != 0 {
+            return -2
+        }
+    }
+
+    meta = metaBuf.cPtr().offset(depth * 96)
+    cnt = 0
+    off = 0
+    while off < nread {
+        ent = dp.offset(dirOff + off)
+        reclen = ent.readU8(16) + (ent.readU8(17) << 8)
+        if reclen <= 0 { break }
+        np = ent.offset(19)
+        nLen = 0
+        while np.readU8(nLen) != 0 { nLen += 1 }
+        if !pkgFastPtrIsIgnored(np, nLen) {
+            dType = ent.readU8(18)
+            if (dType != 8 && dType != 4) || cnt >= 8 { return -2 }
+            meta.writeU32(cnt * 12, dirOff + off + 19)
+            meta.writeU32(cnt * 12 + 4, nLen)
+            meta.writeU32(cnt * 12 + 8, dType)
+            cnt += 1
+        }
+        off += reclen
+    }
+
+    # Insertion-sort <=8 entries in-place directly on dirBuf pointers
+    for i in range(1, cnt) {
+        ko = meta.readU32(i * 12)
+        kl = meta.readU32(i * 12 + 4)
+        kt = meta.readU32(i * 12 + 8)
+        j = i - 1
+        while j >= 0 && pkgFastPtrGt(dp.offset(meta.readU32(j * 12)), meta.readU32(j * 12 + 4), dp.offset(ko), kl) {
+            meta.writeU32((j + 1) * 12, meta.readU32(j * 12))
+            meta.writeU32((j + 1) * 12 + 4, meta.readU32(j * 12 + 4))
+            meta.writeU32((j + 1) * 12 + 8, meta.readU32(j * 12 + 8))
+            j -= 1
+        }
+        meta.writeU32((j + 1) * 12, ko)
+        meta.writeU32((j + 1) * 12 + 4, kl)
+        meta.writeU32((j + 1) * 12 + 8, kt)
+    }
+
+    tPos = tPosIn
+    tp = treeBuf.cPtr()
+    tCap = treeBuf.len()
+    rp = readBuf.cPtr()
+    rCap = readBuf.len()
+    for k in range(cnt) {
+        nOff = meta.readU32(k * 12)
+        nLen = meta.readU32(k * 12 + 4)
+        dType = meta.readU32(k * 12 + 8)
+        if dType == 4 {
+            if depth >= 3 || pfxLen + nLen + 1 > 512 { return -2 }
+            subFd = pkgFastCOpenAtUnix(dfd, dp.offset(nOff), 0, 0)
+            if subFd < 0 { return -2 }
+            pfxBuf.copyFrom(pfxLen, dirBuf, nOff, nLen)
+            pfxBuf.cPtr().writeU8(pfxLen + nLen, 47)
+            nextPos = pkgFastWalkOpenAtLinux(subFd, depth + 1, readBuf, dirBuf, treeBuf, tPos, pfxBuf, pfxLen + nLen + 1, metaBuf)
+            pkgFastCCloseUnix(subFd)
+            if nextPos < 0 { return -2 }
+            tPos = nextPos
+            continue
+        }
+        fd = pkgFastCOpenAtUnix(dfd, dp.offset(nOff), 0, 0)
+        if fd < 0 { return -2 }
+        total = 0
+        while true {
+            got = pkgFastCRead(fd, rp.offset(total), rCap - total)
+            if got <= 0 { break }
+            total += got
+            if total < rCap { break }
+            pkgFastCCloseUnix(fd)
+            return -2
+        }
+        pkgFastCCloseUnix(fd)
+
+        hasNul = pkgPtrHasNul(rp, total)
+        payloadLen = total
+        if hasNul { payloadLen = total * 2 }
+        if tPos + 2 + pfxLen + nLen + 1 + 12 + 1 + payloadLen + 1 > tCap { return -2 }
+        if hasNul { tp.writeU8(tPos, 66) } else { tp.writeU8(tPos, 70) }
+        tp.writeU8(tPos + 1, 32)
+        tPos += 2
+        if pfxLen > 0 {
+            treeBuf.copyFrom(tPos, pfxBuf, 0, pfxLen)
+            tPos += pfxLen
+        }
+        treeBuf.copyFrom(tPos, dirBuf, nOff, nLen)
+        tPos += nLen
+        tp.writeU8(tPos, 32)
+        tPos = pkgFastAppendUintPtr(tp, tPos + 1, total)
+        tp.writeU8(tPos, 10)
+        tPos += 1
+        if hasNul {
+            for bi in range(total) {
+                bv = rp.readU8(bi)
+                tp.writeU8(tPos, int(pkgHexDigit((bv >> 4) & 15)))
+                tp.writeU8(tPos + 1, int(pkgHexDigit(bv & 15)))
+                tPos += 2
+            }
+        } else if total > 0 {
+            treeBuf.copyFrom(tPos, readBuf, 0, total)
+            tPos += total
+        }
+        tp.writeU8(tPos, 10)
+        tPos += 1
+    }
+    return tPos
+}
+
+func pkgFastHashTreeLinuxPtrToBuf(pathPtr: Ptr, readBuf: Bytes, dirBuf: Bytes, treeBuf: Bytes, pfxBuf: Bytes, metaBuf: Bytes) -> int {
+    dfd = pkgFastCOpenPtrUnix(pathPtr, 0, 0)
+    if dfd < 0 { return -1 }
+    tp = treeBuf.cPtr()
+    # "upkg-tree-v1\n" (13 bytes)
+    tp.writeU8(0, 117); tp.writeU8(1, 112); tp.writeU8(2, 107); tp.writeU8(3, 103); tp.writeU8(4, 45)
+    tp.writeU8(5, 116); tp.writeU8(6, 114); tp.writeU8(7, 101); tp.writeU8(8, 101); tp.writeU8(9, 45)
+    tp.writeU8(10, 118); tp.writeU8(11, 49); tp.writeU8(12, 10)
+    res = pkgFastWalkOpenAtLinux(dfd, 0, readBuf, dirBuf, treeBuf, 13, pfxBuf, 0, metaBuf)
+    pkgFastCCloseUnix(dfd)
+    return res
+}
+
+func pkgFastVerifyPtr(pathPtr: Ptr, expPtr: Ptr, expLen: int, readBuf: Bytes, dirBuf: Bytes, treeBuf: Bytes, pfxBuf: Bytes, metaBuf: Bytes) -> int {
+    if pathPtr.isNull() || pathPtr.readU8(0) == 0 { return 1 }
+    if os.platform() == "linux" {
+        tLen = pkgFastHashTreeLinuxPtrToBuf(pathPtr, readBuf, dirBuf, treeBuf, pfxBuf, metaBuf)
+        if tLen == -1 { return 1 }
+        if tLen >= 0 {
+            if expLen != 71 || expPtr.readU8(0) != 115 || expPtr.readU8(6) != 58 { return 2 }
+            # Tree canonical text is NUL-free ASCII; runtime crypto.sha256 is 4x faster than pure-Up SHA-256
+            hex = crypto.sha256(treeBuf.cPtr().readStrN(tLen))
+            hp = c.cstr(hex)
+            for i in range(64) {
+                if expPtr.readU8(7 + i) != hp.readU8(i) { return 2 }
+            }
+            return 0
+        }
+    }
+    actual = pkgFastHashDirectoryWithBufs(pathPtr.readStr(), readBuf, dirBuf)
+    if actual == "" { return 1 }
+    if actual != expPtr.readStrN(expLen) { return 2 }
+    return 0
+}
+
+func pkgFastVerifySlice(arg: Ptr) -> nil {
+    lo = arg.readI64(0)
+    hi = arg.readI64(8)
+    tbl = arg.readPtr(16)
+    arg.writeI64(24, -1)
+    arg.writeI64(32, 0)
+    readBuf = bytes.alloc(16384)
+    dirBuf = bytes.alloc(8192)
+    treeBuf = bytes.alloc(65536)
+    pfxBuf = bytes.alloc(512)
+    metaBuf = bytes.alloc(512)
+    for i in range(lo, hi) {
+        row = tbl.offset(i * 24)
+        expLen = row.readI64(16)
+        if expLen <= 0 { continue }
+        rc = pkgFastVerifyPtr(row.readPtr(0), row.readPtr(8), expLen, readBuf, dirBuf, treeBuf, pfxBuf, metaBuf)
+        if rc != 0 {
+            arg.writeI64(24, i)
+            arg.writeI64(32, rc)
+            return
+        }
+    }
+}
+
+@c.callback
+func pkgFastVerifyThreadCb(arg: Ptr) -> Ptr {
+    pkgFastVerifySlice(arg)
+    return c.null()
 }
 
 func pkgFastHashDirectoryWithBufs(dirPath: str, readBuf: Bytes, dirBuf: Bytes) -> str {
@@ -2184,34 +2431,6 @@ func pkgMergeStreamTarballOut(raw: str, merged: PkgTarballBatchResult) -> nil {
     if outFd >= 0 { net.closeFd(outFd) }
 }
 
-func pkgVerifyWorkerStr(packed: str) -> str {
-    if packed == "" { return "" }
-    readBuf = bytes.alloc(16384)
-    dirBuf = bytes.alloc(4096)
-    lines = packed.split("\n")
-    for i in range(len(lines)) {
-        ln = lines[i]
-        if ln == "" { continue }
-        cols = ln.split("\t")
-        if len(cols) < 3 { continue }
-        nid = cols[0]
-        p = cols[1]
-        exp = cols[2].trim()
-        if exp == "" { continue }
-        if p == "" {
-            return nid + ": package directory missing on disk"
-        }
-        actual = pkgFastHashDirectoryWithBufs(p, readBuf, dirBuf)
-        if actual == "" {
-            return nid + ": package directory missing on disk"
-        }
-        if actual != exp {
-            return nid + ": content checksum mismatch"
-        }
-    }
-    return ""
-}
-
 func pkgParallelVerifyBatch(ids: List<str>, paths: List<str>, digests: List<str>, maxWorkers: int) -> str {
     n = len(ids)
     if n == 0 { return "" }
@@ -2219,40 +2438,66 @@ func pkgParallelVerifyBatch(ids: List<str>, paths: List<str>, digests: List<str>
     if wCount < 1 { wCount = 1 }
     if wCount > 4 { wCount = 4 }
     if wCount > n { wCount = n }
-    # Single-threaded raw getdents64+open+read avoids UpFlow thread-pool bootstrap on <=200 packages
-    if n <= 200 && wCount > 1 { wCount = 1 }
+    if n < 80 && wCount > 1 { wCount = 1 }
 
     if wCount <= 1 {
         readBuf = bytes.alloc(16384)
-        dirBuf = bytes.alloc(4096)
+        dirBuf = bytes.alloc(8192)
+        treeBuf = bytes.alloc(65536)
+        pfxBuf = bytes.alloc(512)
+        metaBuf = bytes.alloc(512)
         for i in range(n) {
             exp = digests[i].trim()
             if exp == "" { continue }
-            p = paths[i]
-            if p == "" { return ids[i] + ": package directory missing on disk" }
-            actual = pkgFastHashDirectoryWithBufs(p, readBuf, dirBuf)
-            if actual == "" { return ids[i] + ": package directory missing on disk" }
-            if actual != exp { return ids[i] + ": content checksum mismatch" }
+            rc = pkgFastVerifyPtr(c.cstr(paths[i]), c.cstr(exp), len(exp), readBuf, dirBuf, treeBuf, pfxBuf, metaBuf)
+            if rc == 1 { return ids[i] + ": package directory missing on disk" }
+            if rc == 2 { return ids[i] + ": content checksum mismatch" }
         }
         return ""
     }
 
-    b0 = StrBuf(); b1 = StrBuf(); b2 = StrBuf(); b3 = StrBuf()
+    # Zero-copy lightweight POSIX pthread fan-out (exact thread count, zero 7-thread UpFlow pool or atexit overhead)
+    tbl = c.alloc(n * 24)
+    tp = tbl.ptr()
+    trimmed = List<str>()
     for i in range(n) {
-        row = ids[i] + "\t" + paths[i] + "\t" + digests[i]
-        w = i % wCount
-        if w == 0 { if b0.len() > 0 { b0.append("\n") }; b0.append(row) }
-        else if w == 1 { if b1.len() > 0 { b1.append("\n") }; b1.append(row) }
-        else if w == 2 { if b2.len() > 0 { b2.append("\n") }; b2.append(row) }
-        else { if b3.len() > 0 { b3.append("\n") }; b3.append(row) }
+        exp = digests[i].trim()
+        trimmed.push(exp)
+        row = tp.offset(i * 24)
+        row.writePtr(0, c.cstr(paths[i]))
+        row.writePtr(8, c.cstr(exp))
+        row.writeI64(16, len(exp))
     }
-    f1 = up pkgVerifyWorkerStr(b1.str())
-    f2 = up pkgVerifyWorkerStr(b2.str())
-    f3 = up pkgVerifyWorkerStr(b3.str())
-    r0 = pkgVerifyWorkerStr(b0.str())
-    r1 = down f1; r2 = down f2; r3 = down f3
-    if r0 != "" { return r0 }
-    if r1 != "" { return r1 }
-    if r2 != "" { return r2 }
-    return r3
+    wArgs = c.alloc(wCount * 40)
+    ap = wArgs.ptr()
+    tids = List<int>()
+    fnPtr = c.fnPtr(pkgFastVerifyThreadCb)
+    for w in range(wCount) {
+        lo = (w * n) / wCount
+        hi = ((w + 1) * n) / wCount
+        slot = ap.offset(w * 40)
+        slot.writeI64(0, lo)
+        slot.writeI64(8, hi)
+        slot.writePtr(16, tp)
+        slot.writeI64(24, -1)
+        slot.writeI64(32, 0)
+        if w > 0 {
+            tid = c.spawnThread(fnPtr, slot)
+            tids.push(tid)
+        }
+    }
+    pkgFastVerifySlice(ap)
+    for ti in range(len(tids)) {
+        if tids[ti] != 0 { c.joinThread(tids[ti]) }
+    }
+    for w in range(wCount) {
+        slot = ap.offset(w * 40)
+        fi = slot.readI64(24)
+        fc = slot.readI64(32)
+        if fi >= 0 {
+            if fc == 1 { return ids[fi] + ": package directory missing on disk" }
+            return ids[fi] + ": content checksum mismatch"
+        }
+    }
+    return ""
 }
