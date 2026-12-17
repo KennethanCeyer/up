@@ -51,9 +51,10 @@ LLD_LIBS="-llldELF -llldMachO -llldCOFF -llldWasm -llldCommon"
 LLVM_COMPS="all"
 
 if [ "$OS" = "Darwin" ]; then
+    MACOS_MIN_VER="${UP_MACOS_MIN_VERSION:-14.0}"
     if [ "$MODE" = "--lld-only" ]; then
         OUT="$OUT_DIR/libup_lld.dylib"
-        $CXX -std=c++17 -O2 -fPIC -shared -DUP_LLD_ONLY \
+        $CXX -std=c++17 -O2 -fPIC -shared -mmacosx-version-min="$MACOS_MIN_VER" -DUP_LLD_ONLY \
             $CXXFLAGS $EXTRA_INC "$SRC" \
             $LDFLAGS $EXTRA_LIB $LLD_LIBS -lLLVM \
             -Wl,-rpath,@loader_path -Wl,-install_name,@rpath/libup_lld.dylib \
@@ -94,11 +95,18 @@ if [ "$OS" = "Darwin" ]; then
                 break
             fi
         done
-        $CXX -std=c++17 -O2 -fPIC -shared \
+        $CXX -std=c++17 -O2 -fPIC -shared -mmacosx-version-min="$MACOS_MIN_VER" \
             $CXXFLAGS $EXTRA_INC "$SRC" \
             $STATIC_ARCHIVES $SYS_LIBS \
             -Wl,-install_name,@rpath/libup_llvm.dylib \
             -o "$OUT"
+        if command -v vtool >/dev/null 2>&1; then
+            vtool -show-build "$OUT"
+            if ! vtool -show-build "$OUT" | grep -E "minos[[:space:]]+${MACOS_MIN_VER}(\.0)?$" >/dev/null 2>&1; then
+                echo "error: $OUT deployment target minos does not match $MACOS_MIN_VER" >&2
+                exit 1
+            fi
+        fi
         otool -L "$OUT"
         if otool -L "$OUT" | tail -n +2 | grep -E "(/opt/homebrew|/usr/local/opt|/usr/local/Cellar)" >/dev/null 2>&1; then
             echo "error: $OUT still dynamically depends on Homebrew runtime libraries" >&2

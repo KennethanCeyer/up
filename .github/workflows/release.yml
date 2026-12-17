@@ -281,56 +281,72 @@ jobs:
           tar -czf "out/up-${TAG}-darwin-arm64.tar.gz" -C staging/darwin-arm64 bin runtime lib
           tar -czf "out/up-${TAG}-darwin-x86_64.tar.gz" -C staging/darwin-x86_64 bin runtime
 
+          VER="${{ needs.build-binaries.outputs.version }}"
           for ARCH in arm64 x86_64; do
             STAGE="dmg-${ARCH}"
+            rm -rf "$STAGE"
             mkdir -p "$STAGE/bin"
             cp "staging/darwin-${ARCH}/bin/up" "$STAGE/bin/up"
             chmod +x "$STAGE/bin/up"
             if [ "$SIGN_READY" = "1" ]; then
               codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/bin/up"
+            else
+              codesign --force --sign - "$STAGE/bin/up"
             fi
             cp -R "staging/darwin-${ARCH}/runtime" "$STAGE/runtime"
             if [ -d "staging/darwin-${ARCH}/lib" ]; then
               cp -R "staging/darwin-${ARCH}/lib" "$STAGE/lib"
-              if [ "$SIGN_READY" = "1" ] && [ -f "$STAGE/lib/libup_llvm.dylib" ]; then
-                codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/lib/libup_llvm.dylib"
+              if [ -f "$STAGE/lib/libup_llvm.dylib" ]; then
+                if [ "$SIGN_READY" = "1" ]; then
+                  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/lib/libup_llvm.dylib"
+                else
+                  codesign --force --sign - "$STAGE/lib/libup_llvm.dylib"
+                fi
               fi
             fi
 
-            cat > "$STAGE/Install up.command" <<'INSTALL_EOF'
-          #!/bin/bash
-          set -euo pipefail
-          SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-          TARGET_BIN="$HOME/.local/bin"
-          TARGET_SHARE="$HOME/.local/share/up"
-          mkdir -p "$TARGET_BIN" "$TARGET_SHARE"
-          cp -f "$SRC_DIR/bin/up" "$TARGET_BIN/up"
-          chmod +x "$TARGET_BIN/up"
-          rm -rf "$TARGET_SHARE/runtime"
-          cp -R "$SRC_DIR/runtime" "$TARGET_SHARE/runtime"
-          if [ -d "$SRC_DIR/lib" ]; then
-            rm -rf "$TARGET_SHARE/lib"
-            cp -R "$SRC_DIR/lib" "$TARGET_SHARE/lib"
-          fi
-          echo "Installed up to $TARGET_BIN/up"
-          echo "Runtime copied to $TARGET_SHARE/runtime"
-          if [[ ":$PATH:" != *":$TARGET_BIN:"* ]]; then
-            echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc"
-            echo "Added $TARGET_BIN to ~/.zshrc (open a new terminal to run up)."
-          fi
-          "$TARGET_BIN/up" version --verbose || true
-          INSTALL_EOF
+            sed "s/@UP_VERSION@/${VER}/g" packaging/macos/install_up.command > "$STAGE/Install up.command"
             chmod +x "$STAGE/Install up.command"
 
-            cat > "$STAGE/README.txt" <<EOF
+            if [ -f "$STAGE/lib/libup_llvm.dylib" ]; then
+              cat > "$STAGE/README.txt" <<EOF
           up ${TAG} (macOS ${ARCH})
           =========================
 
           Double-click "Install up.command" to install up into ~/.local/bin/up
-          and copy the LLVM 18 IR runtime and embedded backend to ~/.local/share/up/.
+          and copy the LLVM 18 IR runtime and embedded LLVM 18 + LLD 18 backend
+          (zero external Zig/Clang dependencies, macOS 14+) to ~/.local/share/up/.
+
+          If macOS Gatekeeper prompts when opening from a browser download:
+            /usr/bin/xattr -dr com.apple.quarantine ~/Downloads/up-${TAG}-darwin-${ARCH}.dmg
+          or right-click "Install up.command" and choose Open.
+
+          Uninstall:
+            rm -rf ~/.local/bin/up ~/.local/share/up
 
           Website: https://uplang.dev/downloads
           EOF
+            else
+              cat > "$STAGE/README.txt" <<EOF
+          up ${TAG} (macOS ${ARCH})
+          =========================
+
+          Double-click "Install up.command" to install up into ~/.local/bin/up
+          and copy the LLVM 18 IR runtime to ~/.local/share/up/.
+
+          Note: This Intel x64 package uses an external LLVM driver.
+          Install Zig 0.13+ (brew install zig) or LLVM 18 (brew install llvm@18).
+
+          If macOS Gatekeeper prompts when opening from a browser download:
+            /usr/bin/xattr -dr com.apple.quarantine ~/Downloads/up-${TAG}-darwin-${ARCH}.dmg
+          or right-click "Install up.command" and choose Open.
+
+          Uninstall:
+            rm -rf ~/.local/bin/up ~/.local/share/up
+
+          Website: https://uplang.dev/downloads
+          EOF
+            fi
 
             DMG_PATH="out/up-${TAG}-darwin-${ARCH}.dmg"
             hdiutil create \
@@ -353,6 +369,74 @@ jobs:
             fi
           done
           ls -lh out/
+
+      - name: Verify macOS DMGs (mount, clean install, idempotency, quarantine, and bare-PATH build)
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.build-binaries.outputs.tag }}"
+          VER="${{ needs.build-binaries.outputs.version }}"
+          TEST_ROOT="$(mktemp -d /tmp/up-dmg-verify.XXXXXX)"
+          MNT_ARM="$TEST_ROOT/mnt-arm64"
+          MNT_X64="$TEST_ROOT/mnt-x86_64"
+          MNT_Q="$TEST_ROOT/mnt-quar"
+          cleanup() {
+            hdiutil detach "$MNT_Q" -force >/dev/null 2>&1 || true
+            hdiutil detach "$MNT_X64" -force >/dev/null 2>&1 || true
+            hdiutil detach "$MNT_ARM" -force >/dev/null 2>&1 || true
+            rm -rf "$TEST_ROOT"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$MNT_ARM" "$MNT_X64" "$MNT_Q"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT_ARM" "out/up-${TAG}-darwin-arm64.dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT_X64" "out/up-${TAG}-darwin-x86_64.dmg"
+
+          # 1. Verify signatures and deployment target (minos 14.0)
+          codesign --verify --verbose=2 "$MNT_ARM/bin/up"
+          codesign --verify --verbose=2 "$MNT_ARM/lib/libup_llvm.dylib"
+          codesign --verify --verbose=2 "$MNT_X64/bin/up"
+          vtool -show-build "$MNT_ARM/lib/libup_llvm.dylib" | grep -E "minos[[:space:]]+14\.0(\.0)?$"
+
+          # 2. Fresh isolated install + re-run idempotency check (arm64)
+          HOME1="$TEST_ROOT/home-arm64"
+          mkdir -p "$HOME1"
+          env -i HOME="$HOME1" PATH="/usr/bin:/bin" /bin/bash "$MNT_ARM/Install up.command"
+          env -i HOME="$HOME1" PATH="/usr/bin:/bin" /bin/bash "$MNT_ARM/Install up.command"
+          PATH_COUNT="$(grep -c '\.local/bin' "$HOME1/.zshrc")"
+          if [ "$PATH_COUNT" != "1" ]; then
+            echo "error: expected exactly 1 PATH entry in .zshrc after double install, got $PATH_COUNT" >&2
+            cat "$HOME1/.zshrc" >&2
+            exit 1
+          fi
+          test -x "$HOME1/.local/share/up/versions/${VER}/bin/up"
+          test "$(cat "$HOME1/.local/share/up/default")" = "$VER"
+
+          # 3. Bare-PATH standalone build & test (zero Zig, zero Homebrew, zero UP_RUNTIME_DIR)
+          env -i HOME="$HOME1" PATH="$HOME1/.local/bin:/usr/bin:/bin" up version --verbose | grep -q "libLLVM 18 in-process + lld 18 in-process"
+          env -i HOME="$HOME1" PATH="$HOME1/.local/bin:/usr/bin:/bin" up env
+          env -i HOME="$HOME1" PATH="$HOME1/.local/bin:/usr/bin:/bin" up build -O3 --no-cache -o "$TEST_ROOT/nbody" examples/benchmarks/nbody.up
+          "$TEST_ROOT/nbody" | grep -q -- "-0.169075164"
+          cat > "$TEST_ROOT/smoke_test.up" <<'UP_EOF'
+          test "dmg smoke" {
+              assertEq(2 + 40, 42)
+          }
+          UP_EOF
+          env -i HOME="$HOME1" PATH="$HOME1/.local/bin:/usr/bin:/bin" up test "$TEST_ROOT/smoke_test.up"
+
+          # 4. Simulated browser-download quarantine DMG (must NOT hang on Gatekeeper)
+          cp "out/up-${TAG}-darwin-arm64.dmg" "$TEST_ROOT/quarantined.dmg"
+          /usr/bin/xattr -w com.apple.quarantine "0081;65000000;Safari;11111111-2222-3333-4444-555555555555" "$TEST_ROOT/quarantined.dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT_Q" "$TEST_ROOT/quarantined.dmg"
+          HOMEQ="$TEST_ROOT/home-quar"
+          mkdir -p "$HOMEQ"
+          perl -e 'alarm 20; exec @ARGV' env -i HOME="$HOMEQ" PATH="/usr/bin:/bin" /bin/bash "$MNT_Q/Install up.command"
+          perl -e 'alarm 15; exec @ARGV' env -i HOME="$HOMEQ" PATH="$HOMEQ/.local/bin:/usr/bin:/bin" up version --verbose | grep -q "libLLVM 18 in-process + lld 18 in-process"
+          perl -e 'alarm 20; exec @ARGV' env -i HOME="$HOMEQ" PATH="$HOMEQ/.local/bin:/usr/bin:/bin" up build -O0 --no-cache -o "$TEST_ROOT/qsmoke" examples/benchmarks/nbody.up
+          "$TEST_ROOT/qsmoke" | grep -q -- "-0.169075164"
+
+          # 5. Verify Intel x86_64 DMG README accuracy & clean layout
+          grep -q "brew install zig" "$MNT_X64/README.txt"
+          echo "All macOS DMG installation checks passed!"
 
       - name: Upload macOS release packages (.tar.gz + .dmg)
         uses: actions/upload-artifact@v4
