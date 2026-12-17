@@ -1,7 +1,15 @@
 # Self-hosted Language Server Protocol (JSON-RPC 2.0) server (`up lsp`)
+# Supports diagnostics, hover, completion, inlay hints, go-to-definition,
+# documentSymbol, formatting, rename, semanticTokens/full, and workspace/symbol
+# with strict CRLF (`\r\n\r\n`) Content-Length framing.
 
+import os
 import io
-import lexFile, lexFileWithDiags from lexer
+import file
+import json
+import TokKind, Tok from token
+import lexFileWithDiags from lexer
+import NodeKind, Node from ast
 import Parser from parser
 import TypeChecker from types
 import BorrowChecker from borrow
@@ -9,6 +17,7 @@ import loaderParseWithImports from loader
 import Diag, diagFormatLspItem, diagDedup from diag
 import builtinResolveHoverAndDef, builtinQualifierAt from builtin_docs
 
+## Escape a string for safe embedding inside a JSON string literal.
 func lspJsonEscape(s: str) -> str {
     sb = StrBuf()
     for ch in s {
@@ -22,178 +31,23 @@ func lspJsonEscape(s: str) -> str {
     return sb.str()
 }
 
+## Wrap a JSON-RPC payload with strict LSP `Content-Length` + CRLF (`\r\n\r\n`) framing.
+func lspFrameMessage(payload: str) -> str {
+    return "Content-Length: " + str(len(payload)) + "\r\n\r\n" + payload
+}
+
+## Write a strictly CRLF-framed JSON-RPC payload to stdout and flush immediately.
 func lspSend(payload: str) {
-    hdr = "Content-Length: " + str(len(payload)) + "\r\n\r\n"
-    io.print(hdr + payload)
+    io.print(lspFrameMessage(payload))
     io.flush()
 }
 
-func lspUriToPath(uri: str) -> str {
-    if uri.startsWith("file://") {
-        raw = uri.slice(7, len(uri))
-        sb = StrBuf()
-        i = 0
-        n = len(raw)
-        while i < n {
-            if raw[i] == "%" && i + 2 < n {
-                hex = raw.readN(i + 1, 2)
-                if hex == "20" { sb.append(" "); i += 3; continue }
-                if hex == "2F" || hex == "2f" { sb.append("/"); i += 3; continue }
-                if hex == "3A" || hex == "3a" { sb.append(":"); i += 3; continue }
-            }
-            sb.append(raw[i])
-            i += 1
-        }
-        return sb.str()
-    }
-    return uri
-}
-
-func lspHexDigit(b: int) -> int {
-    if b >= 48 && b <= 57 { return b - 48 }
-    if b >= 65 && b <= 70 { return b - 55 }
-    if b >= 97 && b <= 102 { return b - 87 }
-    return -1
-}
-
-func lspParseHex4(s: str, off: int) -> int {
-    if off + 4 > len(s) { return -1 }
-    v = 0
-    for k in range(4) {
-        d = lspHexDigit(s.byteAt(off + k))
-        if d < 0 { return -1 }
-        v = (v << 4) | d
-    }
-    return v
-}
-
-func lspAppendUtf8(sb: StrBuf, cp: int) -> nil {
-    if cp < 128 {
-        sb.appendByte(byte(cp))
-    } else if cp < 2048 {
-        sb.appendByte(byte(192 | (cp >> 6)))
-        sb.appendByte(byte(128 | (cp & 63)))
-    } else if cp < 65536 {
-        sb.appendByte(byte(224 | (cp >> 12)))
-        sb.appendByte(byte(128 | ((cp >> 6) & 63)))
-        sb.appendByte(byte(128 | (cp & 63)))
-    } else {
-        sb.appendByte(byte(240 | (cp >> 18)))
-        sb.appendByte(byte(128 | ((cp >> 12) & 63)))
-        sb.appendByte(byte(128 | ((cp >> 6) & 63)))
-        sb.appendByte(byte(128 | (cp & 63)))
-    }
-}
-
-func lspFindStr(body: str, key: str) -> str {
-    pat = "\"" + key + "\""
-    n = len(body)
-    pn = len(pat)
-    i = 0
-    while i + pn <= n {
-        if body.readN(i, pn) == pat {
-            st = i + pn
-            while st < n && (body[st] == " " || body[st] == "\t") { st += 1 }
-            if st < n && body[st] == ":" {
-                st += 1
-                while st < n && (body[st] == " " || body[st] == "\t") { st += 1 }
-                if st < n && body[st] == "\"" {
-                    st += 1
-                    j = st
-                    sb = StrBuf()
-                    while j < n && body.byteAt(j) != 34 {
-                        if body.byteAt(j) == 92 && j + 1 < n {
-                            j += 1
-                            eb = body.byteAt(j)
-                            if eb == 110 { sb.appendByte(byte(10)); j += 1 }
-                            else if eb == 116 { sb.appendByte(byte(9)); j += 1 }
-                            else if eb == 114 { sb.appendByte(byte(13)); j += 1 }
-                            else if eb == 117 && j + 4 < n {
-                                u1 = lspParseHex4(body, j + 1)
-                                if u1 >= 0 {
-                                    j += 5
-                                    if u1 >= 55296 && u1 <= 56319 && j + 5 < n && body.byteAt(j) == 92 && body.byteAt(j + 1) == 117 {
-                                        u2 = lspParseHex4(body, j + 2)
-                                        if u2 >= 56320 && u2 <= 57343 {
-                                            cp = 65536 + ((u1 - 55296) << 10) + (u2 - 56320)
-                                            lspAppendUtf8(sb, cp)
-                                            j += 6
-                                            continue
-                                        }
-                                    }
-                                    lspAppendUtf8(sb, u1)
-                                    continue
-                                }
-                                sb.appendByte(byte(eb))
-                                j += 1
-                            } else {
-                                sb.appendByte(byte(eb))
-                                j += 1
-                            }
-                        } else {
-                            sb.appendByte(byte(body.byteAt(j)))
-                            j += 1
-                        }
-                    }
-                    return sb.str()
-                }
-            }
-        }
-        i += 1
-    }
-    return ""
-}
-
-func lspFindInt(body: str, key: str) -> int {
-    pat = "\"" + key + "\""
-    n = len(body)
-    pn = len(pat)
-    i = 0
-    while i + pn <= n {
-        if body.readN(i, pn) == pat {
-            st = i + pn
-            while st < n && (body[st] == " " || body[st] == "\t") { st += 1 }
-            if st < n && body[st] == ":" {
-                st += 1
-                while st < n && (body[st] == " " || body[st] == "\t") { st += 1 }
-                j = st
-                while j < n && body.byteAt(j) >= 48 && body.byteAt(j) <= 57 { j += 1 }
-                if j > st { return body.readN(st, j - st).toStr().toInt() }
-                return -1
-            }
-        }
-        i += 1
-    }
-    return -1
-}
-
-func lspFindId(body: str) -> str {
-    pat = "\"id\""
-    n = len(body)
-    pn = len(pat)
-    i = 0
-    while i + pn <= n {
-        if body.readN(i, pn) == pat {
-            st = i + pn
-            while st < n && (body[st] == " " || body[st] == "\t") { st += 1 }
-            if st < n && body[st] == ":" {
-                st += 1
-                while st < n && (body[st] == " " || body[st] == "\t") { st += 1 }
-                j = st
-                while j < n && body[j] != "," && body[j] != "}" { j += 1 }
-                return body.readN(st, j - st).toStr().trim()
-            }
-        }
-        i += 1
-    }
-    return "null"
-}
-
+## Read exact `n` raw bytes from stdin.
 func lspReadExact(n: int) -> str {
     sb = StrBuf()
     i = 0
     while i < n {
-        b = io.read_byte()
+        b = io.readByte()
         if b < 0 { break }
         sb.appendByte(byte(b))
         i += 1
@@ -201,87 +55,255 @@ func lspReadExact(n: int) -> str {
     return sb.str()
 }
 
-func lspErrLine(msg: str) -> int {
-    # Extract 1-based line number from messages like "... at line 4: ...", "line 12: ...", or "foo.up:12: ..."
-    n = len(msg)
-    pat = "at line "
-    pn = len(pat)
-    i0 = 0
-    while i0 + pn <= n {
-        if msg.readN(i0, pn) == pat {
-            st = i0 + pn
-            j = st
-            while j < n && msg.byteAt(j) >= 48 && msg.byteAt(j) <= 57 { j += 1 }
-            if j > st {
-                ln = msg.readN(st, j - st).toStr().toInt()
-                if ln > 0 { return ln - 1 }
+## Read a single Content-Length framed JSON-RPC message body from stdin (strict CRLF `\r\n\r\n` and LF tolerant).
+func lspReadFrame() -> str {
+    clen = -1
+    while true {
+        lineBuf = StrBuf()
+        gotAny = false
+        while true {
+            b = io.readByte()
+            if b < 0 {
+                if !gotAny {
+                    if clen >= 0 { break }
+                    return ""
+                }
+                break
             }
+            gotAny = true
+            if b == 10 { break }
+            if b != 13 { lineBuf.appendByte(byte(b)) }
         }
-        i0 += 1
-    }
-    if msg.startsWith("line ") {
-        j = 5
-        while j < n && msg.byteAt(j) >= 48 && msg.byteAt(j) <= 57 { j += 1 }
-        if j > 5 {
-            ln = msg.readN(5, j - 5).toStr().toInt()
-            if ln > 0 { return ln - 1 }
+        if !gotAny {
+            if clen >= 0 { break }
+            return ""
         }
-    }
-    for i in range(n) {
-        if msg[i] == ":" && i + 1 < n {
-            b1 = msg.byteAt(i + 1)
-            if b1 >= 48 && b1 <= 57 {
-                j = i + 1
-                while j < n && msg.byteAt(j) >= 48 && msg.byteAt(j) <= 57 { j += 1 }
-                ln = msg.readN(i + 1, j - (i + 1)).toStr().toInt()
-                if ln > 0 { return ln - 1 }
-            }
+        line = lineBuf.str().trim()
+        if line == "" {
+            if clen >= 0 { break }
+            continue
+        }
+        low = line.toLower()
+        if low.startsWith("content-length:") {
+            clen = line.readN(15, len(line) - 15).toStr().trim().toInt()
         }
     }
-    return 0
+    if clen <= 0 { return "" }
+    return lspReadExact(clen)
 }
 
+## Unframe one or more `Content-Length` + `\r\n\r\n` JSON-RPC messages from a raw stream.
+func lspUnframeStream(raw: str) -> List<str> {
+    out = List<str>()
+    n = len(raw)
+    pos = 0
+    while pos < n {
+        rem = raw.readN(pos, n - pos).toStr()
+        hdrRel = rem.toLower().indexOf("content-length:")
+        if hdrRel < 0 { break }
+        hdrPos = pos + hdrRel
+        afterHdr = raw.readN(hdrPos, n - hdrPos).toStr()
+        sepRel = afterHdr.indexOf("\r\n\r\n")
+        sepLen = 4
+        sepLf = afterHdr.indexOf("\n\n")
+        if sepLf >= 0 && (sepRel < 0 || sepLf < sepRel) {
+            sepRel = sepLf
+            sepLen = 2
+        }
+        if sepRel < 0 { break }
+        hdrBlock = afterHdr.readN(0, sepRel).toStr()
+        hdrLines = hdrBlock.split("\n")
+        clen = -1
+        for hi in range(len(hdrLines)) {
+            hl = hdrLines[hi].trim()
+            if hl.toLower().startsWith("content-length:") {
+                clen = hl.readN(15, len(hl) - 15).toStr().trim().toInt()
+            }
+        }
+        bodyStart = hdrPos + sepRel + sepLen
+        if clen <= 0 || bodyStart + clen > n { break }
+        out.push(raw.readN(bodyStart, clen).toStr())
+        pos = bodyStart + clen
+    }
+    return out
+}
+
+## Convert a `file://` URI into a local filesystem path.
+func lspUriToPath(uri: str) -> str {
+    if uri.startsWith("file://") {
+        raw = uri.readN(7, len(uri) - 7).toStr()
+        sb = StrBuf()
+        i = 0
+        n = len(raw)
+        while i < n {
+            if raw[i] == "%" && i + 2 < n {
+                hex = raw.readN(i + 1, 2).toStr()
+                if hex == "20" { sb.append(" "); i += 3; continue }
+                if hex == "2F" || hex == "2f" { sb.append("/"); i += 3; continue }
+                if hex == "3A" || hex == "3a" { sb.append(":"); i += 3; continue }
+            }
+            sb.append(raw[i])
+            i += 1
+        }
+        out = sb.str()
+        if len(out) >= 3 && out.byteAt(0) == 47 && out.byteAt(2) == 58 {
+            return out.readN(1, len(out) - 1).toStr()
+        }
+        return out
+    }
+    return uri
+}
+
+## Convert a filesystem path into a canonical `file://` URI.
+func lspPathToUri(p: str, fallbackUri: str) -> str {
+    if p == "" { return fallbackUri }
+    if p.startsWith("file://") { return p }
+    norm = p.replace("\\", "/")
+    if norm.startsWith("/") {
+        return "file://" + norm
+    }
+    if len(norm) >= 2 && norm.byteAt(1) == 58 {
+        return "file:///" + norm
+    }
+    return fallbackUri
+}
+
+## Extract JSON-RPC request `id` as a raw JSON token (`1`, `"abc"`, or `null`).
+func lspExtractId(req: Json, rawBody: str) -> str {
+    if req.kind() == "object" && req.has("id") {
+        iv = req.get("id")
+        ik = iv.kind()
+        if ik == "int" || ik == "float" || ik == "number" { return str(iv.asInt()) }
+        if ik == "string" { return "\"" + lspJsonEscape(iv.asStr()) + "\"" }
+        if ik == "null" { return "null" }
+    }
+    pat = "\"id\""
+    n = len(rawBody)
+    pn = len(pat)
+    i = 0
+    while i + pn <= n {
+        if rawBody.readN(i, pn).toStr() == pat {
+            st = i + pn
+            while st < n && (rawBody[st] == " " || rawBody[st] == "\t") { st += 1 }
+            if st < n && rawBody[st] == ":" {
+                st += 1
+                while st < n && (rawBody[st] == " " || rawBody[st] == "\t") { st += 1 }
+                j = st
+                while j < n && rawBody[j] != "," && rawBody[j] != "}" { j += 1 }
+                return rawBody.readN(st, j - st).toStr().trim()
+            }
+        }
+        i += 1
+    }
+    return "null"
+}
+
+## Check whether a byte is an ASCII identifier start character.
+func lspIsIdentStart(b: int) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+## Check whether a byte is an ASCII identifier continuation character.
+func lspIsIdentCont(b: int) -> bool {
+    return lspIsIdentStart(b) || (b >= 48 && b <= 57)
+}
+
+## Check whether `s` is a valid non-keyword `up` identifier.
+func lspIsValidIdent(s: str) -> bool {
+    n = len(s)
+    if n == 0 { return false }
+    if !lspIsIdentStart(s.byteAt(0)) { return false }
+    for i in range(1, n) {
+        if !lspIsIdentCont(s.byteAt(i)) { return false }
+    }
+    lres = lexFileWithDiags(s, "", 1, 1, 0)
+    if len(lres.toks) < 2 { return false }
+    return lres.toks[0].kind == TokKind.Ident
+}
+
+## Compute the UTF-16 code unit offset for a 0-based byte offset within a single line.
+func lspUtf16Col(line: str, byteCol: int) -> int {
+    n = len(line)
+    lim = byteCol
+    if lim > n { lim = n }
+    u16 = 0
+    i = 0
+    while i < lim {
+        b = line.byteAt(i)
+        if b < 128 {
+            u16 += 1
+            i += 1
+        } else if (b & 224) == 192 {
+            u16 += 1
+            i += 2
+        } else if (b & 240) == 224 {
+            u16 += 1
+            i += 3
+        } else if (b & 248) == 240 {
+            u16 += 2
+            i += 4
+        } else {
+            u16 += 1
+            i += 1
+        }
+    }
+    return u16
+}
+
+## Compute the UTF-16 code unit length of a UTF-8 string segment.
+func lspUtf16Len(s: str) -> int {
+    return lspUtf16Col(s, len(s))
+}
+
+## Convert a 0-based UTF-16 character offset on `line` into a 0-based byte offset.
+func lspByteColFromUtf16(line: str, utf16Col: int) -> int {
+    n = len(line)
+    u16 = 0
+    i = 0
+    while i < n && u16 < utf16Col {
+        b = line.byteAt(i)
+        if b < 128 {
+            u16 += 1
+            i += 1
+        } else if (b & 224) == 192 {
+            u16 += 1
+            i += 2
+        } else if (b & 240) == 224 {
+            u16 += 1
+            i += 3
+        } else if (b & 248) == 240 {
+            u16 += 2
+            i += 4
+        } else {
+            u16 += 1
+            i += 1
+        }
+    }
+    return i
+}
+
+## Extract the identifier word at 0-based `(targetLine, targetCh)` in `text`.
 func lspWordAt(text: str, targetLine: int, targetCh: int) -> str {
     lines = text.split("\n")
     if targetLine < 0 || targetLine >= len(lines) { return "" }
     ln = lines[targetLine]
     n = len(ln)
     if n == 0 { return "" }
-    pos = targetCh
+    pos = lspByteColFromUtf16(ln, targetCh)
     if pos >= n { pos = n - 1 }
     if pos < 0 { pos = 0 }
+    if !lspIsIdentCont(ln.byteAt(pos)) && pos > 0 && lspIsIdentCont(ln.byteAt(pos - 1)) {
+        pos -= 1
+    }
     l = pos
-    while l > 0 {
-        b = ln.byteAt(l - 1)
-        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 {
-            l -= 1
-        } else {
-            break
-        }
-    }
+    while l > 0 && lspIsIdentCont(ln.byteAt(l - 1)) { l -= 1 }
     r = pos
-    while r < n {
-        b = ln.byteAt(r)
-        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 {
-            r += 1
-        } else {
-            break
-        }
-    }
+    while r < n && lspIsIdentCont(ln.byteAt(r)) { r += 1 }
     if r <= l { return "" }
-    return ln.slice(l, r)
+    return ln.readN(l, r - l).toStr()
 }
 
-func lspPathToUri(p: str, fallbackUri: str) -> str {
-    if p == "" { return fallbackUri }
-    if p.startsWith("file://") { return p }
-    norm = p.replace("\\", "/")
-    if norm.startsWith("/") || (len(norm) >= 2 && norm.byteAt(1) == 58) {
-        return "file://" + norm
-    }
-    return fallbackUri
-}
-
+## Parse an `up` document with import resolution when backed by a `.up` file path.
 func lspParseDoc(uri: str, text: str) -> Parser {
     fpath = lspUriToPath(uri)
     if fpath != "" && (fpath.endsWith(".up") || uri.startsWith("file://")) {
@@ -301,160 +323,1212 @@ func lspParseDoc(uri: str, text: str) -> Parser {
     return p
 }
 
-func lspPublishDiags(uri: str, text: str) {
-    p = lspParseDoc(uri, text)
-    tc = TypeChecker(p)
-    tc.checkProgram()
-    bc = BorrowChecker(p, tc)
-    if len(p.errs) == 0 && len(p.diags) == 0 && len(tc.errs) == 0 && len(tc.diags) == 0 {
-        bc.checkProgram()
-    }
+## Parse a single `up` source text without following filesystem imports (fast outline/workspace indexing).
+func lspParseSingle(fpath: str, text: str) -> Parser {
+    lres = lexFileWithDiags(text, fpath, 1, 1, 0)
+    p = Parser(lres.toks)
+    p.sources[fpath] = text
+    p.sources[""] = text
+    p.parseProgram()
+    return p
+}
 
-    allDiags = List<Diag>()
-    for i in range(len(p.diags)) { allDiags.push(p.diags[i]) }
-    for i in range(len(tc.diags)) { allDiags.push(tc.diags[i]) }
-    for i in range(len(bc.diags)) { allDiags.push(bc.diags[i]) }
-    allDiags = diagDedup(allDiags)
-
-    # Group diagnostics by target file URI so imported module errors publish against that module's URI
-    fpath = lspUriToPath(uri)
-    uriOrder = List<str>()
-    uriSeen = Map<str, int>()
-    uriOrder.push(uri)
-    uriSeen[uri] = 1
-    diagUris = List<str>()
-    for i in range(len(allDiags)) {
-        d = allDiags[i]
-        du = uri
-        if d.file != "" && d.file != fpath {
-            du = lspPathToUri(d.file, uri)
-        }
-        diagUris.push(du)
-        if !uriSeen.has(du) {
-            uriSeen[du] = 1
-            uriOrder.push(du)
-        }
-    }
-
-    for ui in range(len(uriOrder)) {
-        turi = uriOrder[ui]
-        diags = StrBuf()
-        diags.append("[")
-        cnt = 0
-        for i in range(len(allDiags)) {
-            if diagUris[i] != turi { continue }
-            d = allDiags[i]
-            src = text
-            if d.file != "" && p.sources.has(d.file) {
-                src = p.sources[d.file]
+## Find the closing brace line (0-based) for a block declaration starting at `startLine0`.
+func lspFindBlockEndLine(lines: List<str>, startLine0: int) -> int {
+    nLines = len(lines)
+    if startLine0 < 0 || startLine0 >= nLines { return startLine0 }
+    depth = 0
+    seenOpen = false
+    inTriple = false
+    ln = startLine0
+    while ln < nLines {
+        s = lines[ln]
+        ns = len(s)
+        i = 0
+        inStr = false
+        while i < ns {
+            if inTriple {
+                if i + 2 < ns && s.readN(i, 3).toStr() == "\"\"\"" {
+                    inTriple = false
+                    i += 3
+                    continue
+                }
+                i += 1
+                continue
             }
-            if cnt > 0 { diags.append(",") }
-            diags.append(diagFormatLspItem(d, src))
-            cnt += 1
+            b = s.byteAt(i)
+            if inStr {
+                if b == 92 && i + 1 < ns {
+                    i += 2
+                    continue
+                }
+                if b == 34 { inStr = false }
+                i += 1
+                continue
+            }
+            if b == 35 { break }
+            if i + 2 < ns && s.readN(i, 3).toStr() == "\"\"\"" {
+                inTriple = true
+                i += 3
+                continue
+            }
+            if b == 34 {
+                inStr = true
+                i += 1
+                continue
+            }
+            if b == 123 {
+                depth += 1
+                seenOpen = true
+            } else if b == 125 {
+                depth -= 1
+                if seenOpen && depth <= 0 { return ln }
+            }
+            i += 1
         }
-        diags.append("]")
-        msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + lspJsonEscape(turi) + "\",\"diagnostics\":" + diags.str() + "}}"
-        lspSend(msg)
+        if !seenOpen && ln > startLine0 { return startLine0 }
+        ln += 1
+    }
+    return nLines - 1
+}
+
+## Build an LSP `Range` JSON fragment for a symbol name located on 0-based `line0`.
+func lspSelectionRangeJson(lines: List<str>, line0: int, name: str) -> str {
+    if line0 < 0 || line0 >= len(lines) {
+        return "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}"
+    }
+    s = lines[line0]
+    colByte = s.indexOf(name)
+    if colByte < 0 { colByte = 0 }
+    st = lspUtf16Col(s, colByte)
+    en = st + lspUtf16Len(name)
+    return "{\"start\":{\"line\":" + str(line0) + ",\"character\":" + str(st) + "},\"end\":{\"line\":" + str(line0) + ",\"character\":" + str(en) + "}}"
+}
+
+## Build an LSP `Range` JSON fragment covering lines `startLine0..endLine0` (0-based, inclusive).
+func lspBlockRangeJson(lines: List<str>, startLine0: int, endLine0: int) -> str {
+    stL = startLine0
+    enL = endLine0
+    if stL < 0 { stL = 0 }
+    if enL < stL { enL = stL }
+    if enL >= len(lines) && len(lines) > 0 { enL = len(lines) - 1 }
+    endCh = 0
+    if enL >= 0 && enL < len(lines) { endCh = lspUtf16Len(lines[enL]) }
+    return "{\"start\":{\"line\":" + str(stL) + ",\"character\":0},\"end\":{\"line\":" + str(enL) + ",\"character\":" + str(endCh) + "}}"
+}
+
+## Check whether a parsed AST node belongs to the target document path `fpath`.
+func lspNodeInFile(nodeFile: str, fpath: str) -> bool {
+    if nodeFile == "" || nodeFile == fpath { return true }
+    normN = nodeFile.replace("\\", "/")
+    normF = fpath.replace("\\", "/")
+    return normN == normF
+}
+
+## Compute hierarchical LSP 3.17 `DocumentSymbol[]` JSON for a document.
+func lspDocumentSymbolsJson(uri: str, text: str) -> str {
+    fpath = lspUriToPath(uri)
+    p = lspParseSingle(fpath, text)
+    lines = text.split("\n")
+    sb = StrBuf()
+    sb.append("[")
+    cnt = 0
+
+    # Constants
+    for i in range(len(p.consts)) {
+        cn = p.nodes[p.consts[i]]
+        if !lspNodeInFile(cn.file, fpath) { continue }
+        ln0 = max(0, cn.line - 1)
+        if cnt > 0 { sb.append(",") }
+        detail = cn.s2
+        if detail == "" { detail = "const" }
+        rng = lspBlockRangeJson(lines, ln0, ln0)
+        sel = lspSelectionRangeJson(lines, ln0, cn.s1)
+        sb.append("{\"name\":\"" + lspJsonEscape(cn.s1) + "\",\"detail\":\"" + lspJsonEscape(detail) + "\",\"kind\":14,\"range\":" + rng + ",\"selectionRange\":" + sel + ",\"children\":[]}")
+        cnt += 1
+    }
+
+    # Enums + EnumMembers
+    for i in range(len(p.enums)) {
+        en = p.nodes[p.enums[i]]
+        if !lspNodeInFile(en.file, fpath) { continue }
+        ln0 = max(0, en.line - 1)
+        end0 = lspFindBlockEndLine(lines, ln0)
+        chBuf = StrBuf()
+        chBuf.append("[")
+        mCnt = 0
+        for mi in range(len(en.slist)) {
+            mname = en.slist[mi]
+            mval = ""
+            if mi < len(en.tlist) { mval = en.tlist[mi] }
+            mLine = ln0
+            scan = ln0 + 1
+            while scan <= end0 && scan < len(lines) {
+                if lines[scan].contains(mname) {
+                    mLine = scan
+                    break
+                }
+                scan += 1
+            }
+            if mCnt > 0 { chBuf.append(",") }
+            mrng = lspSelectionRangeJson(lines, mLine, mname)
+            chBuf.append("{\"name\":\"" + lspJsonEscape(mname) + "\",\"detail\":\"" + lspJsonEscape(mval) + "\",\"kind\":22,\"range\":" + mrng + ",\"selectionRange\":" + mrng + ",\"children\":[]}")
+            mCnt += 1
+        }
+        chBuf.append("]")
+        if cnt > 0 { sb.append(",") }
+        rng = lspBlockRangeJson(lines, ln0, end0)
+        sel = lspSelectionRangeJson(lines, ln0, en.s1)
+        sb.append("{\"name\":\"" + lspJsonEscape(en.s1) + "\",\"detail\":\"enum\",\"kind\":10,\"range\":" + rng + ",\"selectionRange\":" + sel + ",\"children\":" + chBuf.str() + "}")
+        cnt += 1
+    }
+
+    # Classes & Interfaces + Fields + Methods
+    for i in range(len(p.classes)) {
+        cl = p.nodes[p.classes[i]]
+        if !lspNodeInFile(cl.file, fpath) { continue }
+        ln0 = max(0, cl.line - 1)
+        end0 = lspFindBlockEndLine(lines, ln0)
+        isIface = false
+        if ln0 < len(lines) && lines[ln0].trim().startsWith("interface ") {
+            isIface = true
+        }
+        clsKind = 5
+        clsDetail = "class"
+        if isIface {
+            clsKind = 11
+            clsDetail = "interface"
+        }
+        if cl.s2 != "" { clsDetail = clsDetail + " : " + cl.s2 }
+        chBuf = StrBuf()
+        chBuf.append("[")
+        cCnt = 0
+        for fi in range(len(cl.slist)) {
+            fname = cl.slist[fi]
+            ftype = ""
+            if fi < len(cl.tlist) { ftype = cl.tlist[fi] }
+            fLine = ln0
+            scan = ln0 + 1
+            while scan <= end0 && scan < len(lines) {
+                tr = lines[scan].trim()
+                if tr.startsWith(fname + ":") || tr.startsWith(fname + " ") {
+                    fLine = scan
+                    break
+                }
+                scan += 1
+            }
+            if cCnt > 0 { chBuf.append(",") }
+            frng = lspSelectionRangeJson(lines, fLine, fname)
+            chBuf.append("{\"name\":\"" + lspJsonEscape(fname) + "\",\"detail\":\"" + lspJsonEscape(ftype) + "\",\"kind\":7,\"range\":" + frng + ",\"selectionRange\":" + frng + ",\"children\":[]}")
+            cCnt += 1
+        }
+        for mi in range(len(cl.kids)) {
+            mn = p.nodes[cl.kids[mi]]
+            mShort = mn.s1
+            sep = mShort.lastIndexOf("__")
+            if sep >= 0 { mShort = mShort.readN(sep + 2, len(mShort) - (sep + 2)).toStr() }
+            mLn0 = max(0, mn.line - 1)
+            mEnd0 = lspFindBlockEndLine(lines, mLn0)
+            mKind = 6
+            if mShort == "init" { mKind = 9 }
+            if cCnt > 0 { chBuf.append(",") }
+            mrng = lspBlockRangeJson(lines, mLn0, mEnd0)
+            msel = lspSelectionRangeJson(lines, mLn0, mShort)
+            chBuf.append("{\"name\":\"" + lspJsonEscape(mShort) + "\",\"detail\":\"-> " + lspJsonEscape(mn.s2) + "\",\"kind\":" + str(mKind) + ",\"range\":" + mrng + ",\"selectionRange\":" + msel + ",\"children\":[]}")
+            cCnt += 1
+        }
+        chBuf.append("]")
+        if cnt > 0 { sb.append(",") }
+        rng = lspBlockRangeJson(lines, ln0, end0)
+        sel = lspSelectionRangeJson(lines, ln0, cl.s1)
+        sb.append("{\"name\":\"" + lspJsonEscape(cl.s1) + "\",\"detail\":\"" + lspJsonEscape(clsDetail) + "\",\"kind\":" + str(clsKind) + ",\"range\":" + rng + ",\"selectionRange\":" + sel + ",\"children\":" + chBuf.str() + "}")
+        cnt += 1
+    }
+
+    # Top-level Functions
+    for i in range(len(p.funcs)) {
+        fn = p.nodes[p.funcs[i]]
+        if !lspNodeInFile(fn.file, fpath) { continue }
+        if fn.s1.startsWith("__test_") { continue }
+        ln0 = max(0, fn.line - 1)
+        end0 = lspFindBlockEndLine(lines, ln0)
+        if cnt > 0 { sb.append(",") }
+        sig = StrBuf()
+        sig.append("(")
+        for pi in range(len(fn.slist)) {
+            if pi > 0 { sig.append(", ") }
+            sig.append(fn.slist[pi] + ": " + fn.tlist[pi])
+        }
+        sig.append(") -> " + fn.s2)
+        rng = lspBlockRangeJson(lines, ln0, end0)
+        sel = lspSelectionRangeJson(lines, ln0, fn.s1)
+        sb.append("{\"name\":\"" + lspJsonEscape(fn.s1) + "\",\"detail\":\"" + lspJsonEscape(sig.str()) + "\",\"kind\":12,\"range\":" + rng + ",\"selectionRange\":" + sel + ",\"children\":[]}")
+        cnt += 1
+    }
+
+    sb.append("]")
+    return sb.str()
+}
+
+## Count net brace/bracket delta (`{`/`}` and `[`/`]`) on a code line while ignoring strings and comments.
+func lspLineBraceDelta(line: str, inTripleIn: bool) -> List<int> {
+    n = len(line)
+    i = 0
+    inTriple = inTripleIn
+    inStr = false
+    leadClose = 0
+    seenCode = false
+    netDelta = 0
+    while i < n {
+        if inTriple {
+            if i + 2 < n && line.readN(i, 3).toStr() == "\"\"\"" {
+                inTriple = false
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        b = line.byteAt(i)
+        if inStr {
+            if b == 92 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34 { inStr = false }
+            i += 1
+            continue
+        }
+        if b == 35 { break }
+        if i + 2 < n && line.readN(i, 3).toStr() == "\"\"\"" {
+            inTriple = true
+            seenCode = true
+            i += 3
+            continue
+        }
+        if b == 34 {
+            inStr = true
+            seenCode = true
+            i += 1
+            continue
+        }
+        if b == 125 || b == 93 || b == 41 {
+            if !seenCode {
+                leadClose += 1
+            }
+            netDelta -= 1
+            seenCode = true
+        } else if b == 123 || b == 91 || b == 40 {
+            netDelta += 1
+            seenCode = true
+        } else if b != 32 && b != 9 {
+            seenCode = true
+        }
+        i += 1
+    }
+    tFlag = 0
+    if inTriple { tFlag = 1 }
+    return [leadClose, netDelta, tFlag]
+}
+
+## Format `up` source code canonically and idempotently while preserving multiline strings and comments.
+func lspFormatSource(text: str, tabSize: int, insertSpaces: bool) -> str {
+    if text == "" { return "" }
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.split("\n")
+    # Remove trailing empty entries caused by trailing newline(s)
+    endIdx = len(lines)
+    while endIdx > 0 && lines[endIdx - 1].trim() == "" {
+        endIdx -= 1
+    }
+    if endIdx == 0 { return "" }
+
+    indentUnit = "\t"
+    if insertSpaces {
+        ts = tabSize
+        if ts <= 0 { ts = 4 }
+        iu = StrBuf()
+        for k in range(ts) { iu.append(" ") }
+        indentUnit = iu.str()
+    }
+
+    out = StrBuf()
+    depth = 0
+    inTriple = false
+    prevBlank = true
+    i = 0
+    while i < endIdx {
+        rawLn = lines[i]
+        if inTriple {
+            # Preserve verbatim content inside triple-quoted strings (trim only trailing CR)
+            out.append(rawLn + "\n")
+            stats = lspLineBraceDelta(rawLn, true)
+            inTriple = stats[2] != 0
+            prevBlank = false
+            i += 1
+            continue
+        }
+        tr = rawLn.trim()
+        if tr == "" {
+            if !prevBlank {
+                out.append("\n")
+                prevBlank = true
+            }
+            i += 1
+            continue
+        }
+        prevBlank = false
+        stats = lspLineBraceDelta(tr, false)
+        leadClose = stats[0]
+        netDelta = stats[1]
+        inTriple = stats[2] != 0
+
+        curDepth = depth - leadClose
+        if curDepth < 0 { curDepth = 0 }
+        for k in range(curDepth) { out.append(indentUnit) }
+        out.append(tr + "\n")
+
+        depth = depth + netDelta
+        if depth < 0 { depth = 0 }
+        i += 1
+    }
+    return out.str()
+}
+
+## Build LSP `TextEdit[]` JSON for `textDocument/formatting`.
+func lspFormatDocumentJson(text: str, tabSize: int, insertSpaces: bool) -> str {
+    formatted = lspFormatSource(text, tabSize, insertSpaces)
+    if formatted == text { return "[]" }
+    lines = text.split("\n")
+    lastLine = max(0, len(lines) - 1)
+    lastCh = 0
+    if lastLine < len(lines) { lastCh = lspUtf16Len(lines[lastLine]) }
+    return "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":" + str(lastLine) + ",\"character\":" + str(lastCh) + "}},\"newText\":\"" + lspJsonEscape(formatted) + "\"}]"
+}
+
+## Collect lexer-verified identifier rename edits within a single document (optionally bounded to `minLine..maxLine` 1-based).
+func lspCollectRenameEdits(text: str, oldName: str, newName: str, minLine: int, maxLine: int) -> str {
+    lres = lexFileWithDiags(text, "", 1, 1, 0)
+    lines = text.split("\n")
+    sb = StrBuf()
+    sb.append("[")
+    cnt = 0
+    for i in range(len(lres.toks)) {
+        tk = lres.toks[i]
+        if tk.kind != TokKind.Ident || tk.val != oldName { continue }
+        if minLine > 0 && (tk.line < minLine || tk.line > maxLine) { continue }
+        ln0 = tk.line - 1
+        if ln0 < 0 || ln0 >= len(lines) { continue }
+        colByte = max(0, tk.col - 1)
+        st = lspUtf16Col(lines[ln0], colByte)
+        en = st + lspUtf16Len(oldName)
+        if cnt > 0 { sb.append(",") }
+        sb.append("{\"range\":{\"start\":{\"line\":" + str(ln0) + ",\"character\":" + str(st) + "},\"end\":{\"line\":" + str(ln0) + ",\"character\":" + str(en) + "}},\"newText\":\"" + lspJsonEscape(newName) + "\"}")
+        cnt += 1
+    }
+    sb.append("]")
+    if cnt == 0 { return "" }
+    return sb.str()
+}
+
+## Build an LSP `WorkspaceEdit` JSON for `textDocument/rename`, scoping locals to their owning function and top-level symbols across open docs.
+func lspRenameJson(docs: Map<str, str>, uri: str, line0: int, ch0: int, newName: str) -> str {
+    if !docs.has(uri) || !lspIsValidIdent(newName) { return "null" }
+    docText = docs[uri]
+    oldName = lspWordAt(docText, line0, ch0)
+    if oldName == "" || !lspIsValidIdent(oldName) { return "null" }
+
+    fpath = lspUriToPath(uri)
+    p = lspParseSingle(fpath, docText)
+    lines = docText.split("\n")
+    isTopLevel = false
+    for i in range(len(p.funcs)) {
+        if p.nodes[p.funcs[i]].s1 == oldName { isTopLevel = true }
+    }
+    for i in range(len(p.classes)) {
+        cl = p.nodes[p.classes[i]]
+        if cl.s1 == oldName { isTopLevel = true }
+        for fi in range(len(cl.slist)) {
+            if cl.slist[fi] == oldName { isTopLevel = true }
+        }
+        for mi in range(len(cl.kids)) {
+            mn = p.nodes[cl.kids[mi]]
+            mShort = mn.s1
+            sep = mShort.lastIndexOf("__")
+            if sep >= 0 { mShort = mShort.readN(sep + 2, len(mShort) - (sep + 2)).toStr() }
+            if mShort == oldName { isTopLevel = true }
+        }
+    }
+    for i in range(len(p.enums)) {
+        en = p.nodes[p.enums[i]]
+        if en.s1 == oldName { isTopLevel = true }
+        for mi in range(len(en.slist)) {
+            if en.slist[mi] == oldName { isTopLevel = true }
+        }
+    }
+    for i in range(len(p.consts)) {
+        if p.nodes[p.consts[i]].s1 == oldName { isTopLevel = true }
+    }
+
+    # If renaming a function-local variable/parameter, confine edits to the enclosing function span
+    minL = 0
+    maxL = 0
+    if !isTopLevel {
+        for i in range(len(p.funcs)) {
+            fn = p.nodes[p.funcs[i]]
+            if !lspNodeInFile(fn.file, fpath) { continue }
+            st0 = max(0, fn.line - 1)
+            en0 = lspFindBlockEndLine(lines, st0)
+            if line0 >= st0 && line0 <= en0 {
+                minL = st0 + 1
+                maxL = en0 + 1
+                break
+            }
+        }
+        if minL == 0 {
+            for ci in range(len(p.classes)) {
+                cl = p.nodes[p.classes[ci]]
+                for mi in range(len(cl.kids)) {
+                    mn = p.nodes[cl.kids[mi]]
+                    st0 = max(0, mn.line - 1)
+                    en0 = lspFindBlockEndLine(lines, st0)
+                    if line0 >= st0 && line0 <= en0 {
+                        minL = st0 + 1
+                        maxL = en0 + 1
+                        break
+                    }
+                }
+                if minL > 0 { break }
+            }
+        }
+    }
+
+    sb = StrBuf()
+    sb.append("{\"changes\":{")
+    uCnt = 0
+    if !isTopLevel {
+        edits = lspCollectRenameEdits(docText, oldName, newName, minL, maxL)
+        if edits == "" { return "null" }
+        sb.append("\"" + lspJsonEscape(uri) + "\":" + edits)
+        uCnt = 1
+    } else {
+        dkeys = docs.keys()
+        for di in range(len(dkeys)) {
+            duri = dkeys[di]
+            edits = lspCollectRenameEdits(docs[duri], oldName, newName, 0, 0)
+            if edits != "" {
+                if uCnt > 0 { sb.append(",") }
+                sb.append("\"" + lspJsonEscape(duri) + "\":" + edits)
+                uCnt += 1
+            }
+        }
+    }
+    sb.append("}}")
+    if uCnt == 0 { return "null" }
+    return sb.str()
+}
+
+## Check whether `name` is a built-in `up` primitive or container type name.
+func lspIsBuiltinType(name: str) -> bool {
+    match name {
+        "int", "float", "str", "bool", "byte", "nil", "void",
+        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64",
+        "List", "Array", "Map", "Set", "Bytes", "StrBuf", "Span", "StrSpan",
+        "Weak", "Frozen", "UpFlow", "Side", "Error", "Json", "Regex", "File", "Ptr", "CMem" => return true
+        _ => return false
     }
 }
 
-func lspRun() -> int {
-    docs = Map<str, str>()
-    # Cache last analyzed document symbols so hover/definition/inlayHint/completion are instant (<1ms)!
-    cacheUri = ""
-    cacheText = ""
-    cacheNames = List<str>()
-    cacheKinds = List<str>()
-    cacheTypes = List<str>()
-    cacheFiles = List<str>()
-    cacheLines = List<int>()
-    while true {
-        clen = -1
-        while true {
-            hdr = io.read_line()
-            if hdr == "" {
-                if clen >= 0 { break }
-                return 0
-            }
-            t = hdr.trim()
-            if t == "" { break }
-            if t.startsWith("Content-Length:") {
-                clen = t.readN(15, len(t) - 15).toStr().trim().toInt()
+## Check whether `name` is a standard library module namespace.
+func lspIsStdModule(name: str) -> bool {
+    match name {
+        "io", "os", "file", "process", "math", "time", "date", "json", "jsonl", "csv",
+        "toml", "yaml", "xlsx", "ini", "xml", "msgpack", "cbor", "encoding",
+        "http", "net", "tcp", "udp", "crypto", "compress", "bytes", "regex", "random",
+        "path", "strings", "errors", "log", "sync", "chan", "atomic", "term",
+        "asyncio", "cancel", "pipe", "signal", "reflect", "mock", "dynlib", "c" => return true
+        _ => return false
+    }
+}
+
+## Check whether `name` is a built-in global function.
+func lspIsBuiltinFunc(name: str) -> bool {
+    match name {
+        "print", "len", "range", "str", "int", "float", "bool", "byte",
+        "max", "min", "abs", "clamp", "weak", "freeze", "isAlive", "memLive", "memFreed",
+        "format", "assertEq", "assertTrue", "assertFalse", "assertNoLeak", "readN", "clockMs" => return true
+        _ => return false
+    }
+}
+
+## Check whether a token kind represents an operator for semantic token highlighting.
+func lspIsOperatorTok(k: TokKind) -> bool {
+    return (k >= TokKind.Plus && k <= TokKind.At) || (k >= TokKind.Eq && k <= TokKind.QuestionColon)
+}
+
+## Encode LSP 3.17 `textDocument/semanticTokens/full` delta array (`{"data":[...]}`).
+func lspSemanticTokensFullJson(uri: str, text: str) -> str {
+    fpath = lspUriToPath(uri)
+    lres = lexFileWithDiags(text, fpath, 1, 1, 0)
+    p = Parser(lres.toks)
+    p.sources[fpath] = text
+    p.sources[""] = text
+    p.parseProgram()
+    lines = text.split("\n")
+
+    classSet = Map<str, int>()
+    ifaceSet = Map<str, int>()
+    enumSet = Map<str, int>()
+    funcSet = Map<str, int>()
+    constSet = Map<str, int>()
+    paramSet = Map<str, int>()
+
+    for i in range(len(p.classes)) {
+        cl = p.nodes[p.classes[i]]
+        ln0 = max(0, cl.line - 1)
+        if ln0 < len(lines) && lines[ln0].trim().startsWith("interface ") {
+            ifaceSet[cl.s1] = 1
+        } else {
+            classSet[cl.s1] = 1
+        }
+        for mi in range(len(cl.kids)) {
+            mn = p.nodes[cl.kids[mi]]
+            for pi in range(len(mn.slist)) {
+                if mn.slist[pi] != "this" { paramSet[mn.slist[pi]] = 1 }
             }
         }
-        if clen <= 0 { break }
-        body = lspReadExact(clen)
-        method = lspFindStr(body, "method")
-        idS = lspFindId(body)
+    }
+    for i in range(len(p.enums)) {
+        enumSet[p.nodes[p.enums[i]].s1] = 1
+    }
+    for i in range(len(p.funcs)) {
+        fn = p.nodes[p.funcs[i]]
+        funcSet[fn.s1] = 1
+        for pi in range(len(fn.slist)) { paramSet[fn.slist[pi]] = 1 }
+    }
+    for i in range(len(p.consts)) {
+        constSet[p.nodes[p.consts[i]].s1] = 1
+    }
+
+    # Collect raw semantic entries: parallel arrays (line0, startU16, lenU16, tokType, tokMod)
+    eLine = List<int>()
+    eCol = List<int>()
+    eLen = List<int>()
+    eType = List<int>()
+    eMod = List<int>()
+
+    # 1. Scan `#` comments outside string literals
+    inTriple = false
+    for li in range(len(lines)) {
+        s = lines[li]
+        ns = len(s)
+        ci = 0
+        inStr = false
+        while ci < ns {
+            if inTriple {
+                if ci + 2 < ns && s.readN(ci, 3).toStr() == "\"\"\"" {
+                    inTriple = false
+                    ci += 3
+                    continue
+                }
+                ci += 1
+                continue
+            }
+            b = s.byteAt(ci)
+            if inStr {
+                if b == 92 && ci + 1 < ns { ci += 2; continue }
+                if b == 34 { inStr = false }
+                ci += 1
+                continue
+            }
+            if ci + 2 < ns && s.readN(ci, 3).toStr() == "\"\"\"" {
+                inTriple = true
+                ci += 3
+                continue
+            }
+            if b == 34 { inStr = true; ci += 1; continue }
+            if b == 35 {
+                eLine.push(li)
+                eCol.push(lspUtf16Col(s, ci))
+                eLen.push(lspUtf16Len(s.readN(ci, ns - ci).toStr()))
+                eType.push(12)
+                eMod.push(0)
+                break
+            }
+            ci += 1
+        }
+    }
+
+    # 2. Classify lexer tokens
+    toks = lres.toks
+    nt = len(toks)
+    for ti in range(nt) {
+        tk = toks[ti]
+        if tk.kind == TokKind.EOF { break }
+        ln0 = tk.line - 1
+        if ln0 < 0 || ln0 >= len(lines) { continue }
+        srcLn = lines[ln0]
+        colByte = max(0, tk.col - 1)
+        stU16 = lspUtf16Col(srcLn, colByte)
+
+        tType = -1
+        tMod = 0
+        tLen = 0
+
+        if tk.kind >= TokKind.KwFunc {
+            tType = 11
+            tLen = lspUtf16Len(tk.val)
+        } else if tk.kind == TokKind.Int || tk.kind == TokKind.Float {
+            tType = 14
+            tLen = lspUtf16Len(tk.val)
+        } else if tk.kind == TokKind.Str {
+            # Single-line or first-line segment of string literal
+            rawLen = tk.endByte - tk.startByte
+            remOnLine = len(srcLn) - colByte
+            if rawLen <= 0 || rawLen > remOnLine { rawLen = remOnLine }
+            if rawLen <= 0 { rawLen = len(tk.val) + 2 }
+            if colByte + rawLen > len(srcLn) { rawLen = len(srcLn) - colByte }
+            tType = 13
+            tLen = lspUtf16Len(srcLn.readN(colByte, max(0, rawLen)).toStr())
+        } else if lspIsOperatorTok(tk.kind) {
+            tType = 15
+            tLen = lspUtf16Len(tk.val)
+        } else if tk.kind == TokKind.Ident {
+            tLen = lspUtf16Len(tk.val)
+            prevK = TokKind.EOF
+            prevV = ""
+            if ti > 0 {
+                prevK = toks[ti - 1].kind
+                prevV = toks[ti - 1].val
+            }
+            nextK = TokKind.EOF
+            if ti + 1 < nt { nextK = toks[ti + 1].kind }
+
+            if prevK == TokKind.KwFunc {
+                tType = 6
+                tMod = 3
+            } else if prevK == TokKind.KwClass {
+                tType = 2
+                tMod = 3
+            } else if prevK == TokKind.KwInterface {
+                tType = 4
+                tMod = 3
+            } else if prevK == TokKind.KwEnum {
+                tType = 3
+                tMod = 3
+            } else if prevK == TokKind.KwConst {
+                tType = 9
+                tMod = 5
+            } else if prevK == TokKind.Dot {
+                prev2V = ""
+                if ti >= 2 { prev2V = toks[ti - 2].val }
+                if enumSet.has(prev2V) {
+                    tType = 5
+                    tMod = 4
+                } else if nextK == TokKind.LParen {
+                    tType = 7
+                } else {
+                    tType = 8
+                }
+            } else if lspIsBuiltinType(tk.val) {
+                tType = 1
+                tMod = 8
+            } else if lspIsStdModule(tk.val) {
+                tType = 0
+                tMod = 8
+            } else if ifaceSet.has(tk.val) {
+                tType = 4
+            } else if classSet.has(tk.val) {
+                tType = 2
+            } else if enumSet.has(tk.val) {
+                tType = 3
+            } else if nextK == TokKind.LParen {
+                tType = 6
+                if lspIsBuiltinFunc(tk.val) { tMod = 8 }
+            } else if funcSet.has(tk.val) {
+                tType = 6
+            } else if constSet.has(tk.val) {
+                tType = 9
+                tMod = 4
+            } else if paramSet.has(tk.val) {
+                tType = 10
+            } else {
+                tType = 9
+                if prevV == "this" { tType = 8 }
+            }
+        }
+
+        if tType >= 0 && tLen > 0 {
+            eLine.push(ln0)
+            eCol.push(stU16)
+            eLen.push(tLen)
+            eType.push(tType)
+            eMod.push(tMod)
+        }
+    }
+
+    # Sort entries by (line, col) using insertion sort (nearly sorted already -> O(n))
+    m = len(eLine)
+    si = 1
+    while si < m {
+        kL = eLine[si]
+        kC = eCol[si]
+        kN = eLen[si]
+        kT = eType[si]
+        kM = eMod[si]
+        sj = si - 1
+        while sj >= 0 && (eLine[sj] > kL || (eLine[sj] == kL && eCol[sj] > kC)) {
+            eLine[sj + 1] = eLine[sj]
+            eCol[sj + 1] = eCol[sj]
+            eLen[sj + 1] = eLen[sj]
+            eType[sj + 1] = eType[sj]
+            eMod[sj + 1] = eMod[sj]
+            sj -= 1
+        }
+        eLine[sj + 1] = kL
+        eCol[sj + 1] = kC
+        eLen[sj + 1] = kN
+        eType[sj + 1] = kT
+        eMod[sj + 1] = kM
+        si += 1
+    }
+
+    # Delta-encode into LSP `data` array
+    sb = StrBuf()
+    sb.append("{\"data\":[")
+    prevL = 0
+    prevC = 0
+    emitted = 0
+    for ei in range(m) {
+        l = eLine[ei]
+        c = eCol[ei]
+        if emitted > 0 && l == prevL && c < prevC { continue }
+        dL = l - prevL
+        dC = c
+        if dL == 0 { dC = c - prevC }
+        if emitted > 0 { sb.append(",") }
+        sb.append(str(dL) + "," + str(dC) + "," + str(eLen[ei]) + "," + str(eType[ei]) + "," + str(eMod[ei]))
+        prevL = l
+        prevC = c
+        emitted += 1
+    }
+    sb.append("]}")
+    return sb.str()
+}
+
+## Recursively collect `.up` files under `dir` while skipping VCS and build output directories.
+func lspWalkUpFiles(dir: str, out: List<str>, maxFiles: int) {
+    if dir == "" || !file.exists(dir) || !file.isDir(dir) { return }
+    if len(out) >= maxFiles { return }
+    entries = file.listDir(dir)
+    for i in range(len(entries)) {
+        if len(out) >= maxFiles { return }
+        nm = entries[i]
+        if nm == "" || nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" || nm == "dist" || nm == "target" || nm == ".up-cache" || nm == "build" {
+            continue
+        }
+        full = dir + "/" + nm
+        if file.isDir(full) {
+            lspWalkUpFiles(full, out, maxFiles)
+        } else if nm.endsWith(".up") {
+            out.push(full)
+        }
+    }
+}
+
+## Check whether a symbol name matches a workspace/symbol query (case-insensitive substring).
+func lspMatchesQuery(name: str, queryLow: str) -> bool {
+    if queryLow == "" { return true }
+    return name.toLower().contains(queryLow)
+}
+
+## Append `SymbolInformation` entries extracted from `text` at `uri` matching `queryLow`.
+func lspAppendFileWorkspaceSymbols(sb: StrBuf, uri: str, text: str, queryLow: str, cnt: int, limit: int) -> int {
+    if cnt >= limit { return cnt }
+    fpath = lspUriToPath(uri)
+    p = lspParseSingle(fpath, text)
+    lines = text.split("\n")
+    cur = cnt
+
+    for i in range(len(p.consts)) {
+        if cur >= limit { return cur }
+        cn = p.nodes[p.consts[i]]
+        if lspMatchesQuery(cn.s1, queryLow) {
+            if cur > 0 { sb.append(",") }
+            rng = lspSelectionRangeJson(lines, max(0, cn.line - 1), cn.s1)
+            sb.append("{\"name\":\"" + lspJsonEscape(cn.s1) + "\",\"kind\":14,\"location\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"range\":" + rng + "}}")
+            cur += 1
+        }
+    }
+    for i in range(len(p.enums)) {
+        if cur >= limit { return cur }
+        en = p.nodes[p.enums[i]]
+        if lspMatchesQuery(en.s1, queryLow) {
+            if cur > 0 { sb.append(",") }
+            rng = lspSelectionRangeJson(lines, max(0, en.line - 1), en.s1)
+            sb.append("{\"name\":\"" + lspJsonEscape(en.s1) + "\",\"kind\":10,\"location\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"range\":" + rng + "}}")
+            cur += 1
+        }
+    }
+    for i in range(len(p.classes)) {
+        if cur >= limit { return cur }
+        cl = p.nodes[p.classes[i]]
+        ln0 = max(0, cl.line - 1)
+        clsKind = 5
+        if ln0 < len(lines) && lines[ln0].trim().startsWith("interface ") { clsKind = 11 }
+        if lspMatchesQuery(cl.s1, queryLow) {
+            if cur > 0 { sb.append(",") }
+            rng = lspSelectionRangeJson(lines, ln0, cl.s1)
+            sb.append("{\"name\":\"" + lspJsonEscape(cl.s1) + "\",\"kind\":" + str(clsKind) + ",\"location\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"range\":" + rng + "}}")
+            cur += 1
+        }
+        for mi in range(len(cl.kids)) {
+            if cur >= limit { return cur }
+            mn = p.nodes[cl.kids[mi]]
+            mShort = mn.s1
+            sep = mShort.lastIndexOf("__")
+            if sep >= 0 { mShort = mShort.readN(sep + 2, len(mShort) - (sep + 2)).toStr() }
+            if lspMatchesQuery(mShort, queryLow) {
+                if cur > 0 { sb.append(",") }
+                rng = lspSelectionRangeJson(lines, max(0, mn.line - 1), mShort)
+                sb.append("{\"name\":\"" + lspJsonEscape(mShort) + "\",\"kind\":6,\"containerName\":\"" + lspJsonEscape(cl.s1) + "\",\"location\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"range\":" + rng + "}}")
+                cur += 1
+            }
+        }
+    }
+    for i in range(len(p.funcs)) {
+        if cur >= limit { return cur }
+        fn = p.nodes[p.funcs[i]]
+        if fn.s1.startsWith("__test_") { continue }
+        if lspMatchesQuery(fn.s1, queryLow) {
+            if cur > 0 { sb.append(",") }
+            rng = lspSelectionRangeJson(lines, max(0, fn.line - 1), fn.s1)
+            sb.append("{\"name\":\"" + lspJsonEscape(fn.s1) + "\",\"kind\":12,\"location\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"range\":" + rng + "}}")
+            cur += 1
+        }
+    }
+    return cur
+}
+
+## Build `SymbolInformation[]` JSON across open documents and workspace `.up` files for `workspace/symbol`.
+func lspWorkspaceSymbolsJson(docs: Map<str, str>, rootDir: str, query: str) -> str {
+    queryLow = query.toLower().trim()
+    sb = StrBuf()
+    sb.append("[")
+    cnt = 0
+    seenPaths = Map<str, int>()
+    limit = 500
+
+    # Open documents first (including unsaved editor edits)
+    dkeys = docs.keys()
+    for i in range(len(dkeys)) {
+        duri = dkeys[i]
+        dp = lspUriToPath(duri).replace("\\", "/")
+        seenPaths[dp] = 1
+        cnt = lspAppendFileWorkspaceSymbols(sb, duri, docs[duri], queryLow, cnt, limit)
+    }
+
+    # On-disk workspace `.up` files under `rootDir`
+    if rootDir != "" && cnt < limit {
+        diskFiles = List<str>()
+        lspWalkUpFiles(rootDir, diskFiles, 200)
+        for fi in range(len(diskFiles)) {
+            if cnt >= limit { break }
+            fp = diskFiles[fi].replace("\\", "/")
+            if seenPaths.has(fp) { continue }
+            seenPaths[fp] = 1
+            furi = lspPathToUri(fp, "file://" + fp)
+            ftxt = file.readAll(fp)
+            cnt = lspAppendFileWorkspaceSymbols(sb, furi, ftxt, queryLow, cnt, limit)
+        }
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+## Stateful LSP 3.17 JSON-RPC server supporting stdio transport and in-process test capture.
+class LspServer {
+    docs: Map<str, str>
+    rootDir: str
+    cacheUri: str
+    cacheText: str
+    cacheNames: List<str>
+    cacheKinds: List<str>
+    cacheTypes: List<str>
+    cacheFiles: List<str>
+    cacheLines: List<int>
+    captureMode: bool
+    outFrames: List<str>
+    exited: bool
+
+    func init(captureMode: bool) {
+        this.docs = Map<str, str>()
+        this.rootDir = ""
+        this.cacheUri = ""
+        this.cacheText = ""
+        this.cacheNames = List<str>()
+        this.cacheKinds = List<str>()
+        this.cacheTypes = List<str>()
+        this.cacheFiles = List<str>()
+        this.cacheLines = List<int>()
+        this.captureMode = captureMode
+        this.outFrames = List<str>()
+        this.exited = false
+    }
+
+    func emit(payload: str) {
+        if this.captureMode {
+            this.outFrames.push(lspFrameMessage(payload))
+        } else {
+            lspSend(payload)
+        }
+    }
+
+    func refreshCache(uri: str, docText: str) {
+        if this.cacheUri == uri && this.cacheText == docText { return }
+        p = lspParseDoc(uri, docText)
+        tc = TypeChecker(p)
+        tc.checkProgram()
+        this.cacheUri = uri
+        this.cacheText = docText
+        this.cacheNames = List<str>()
+        this.cacheKinds = List<str>()
+        this.cacheTypes = List<str>()
+        this.cacheFiles = List<str>()
+        this.cacheLines = List<int>()
+        for ci in range(len(tc.symbols)) {
+            cs = tc.symbols[ci]
+            this.cacheNames.push(cs.name)
+            this.cacheKinds.push(cs.kind)
+            this.cacheTypes.push(cs.ty)
+            this.cacheFiles.push(cs.file)
+            this.cacheLines.push(cs.line)
+        }
+    }
+
+    func publishDiags(uri: str, text: str) {
+        p = lspParseDoc(uri, text)
+        tc = TypeChecker(p)
+        tc.checkProgram()
+        bc = BorrowChecker(p, tc)
+        if len(p.errs) == 0 && len(p.diags) == 0 && len(tc.errs) == 0 && len(tc.diags) == 0 {
+            bc.checkProgram()
+        }
+
+        allDiags = List<Diag>()
+        for i in range(len(p.diags)) { allDiags.push(p.diags[i]) }
+        for i in range(len(tc.diags)) { allDiags.push(tc.diags[i]) }
+        for i in range(len(bc.diags)) { allDiags.push(bc.diags[i]) }
+        allDiags = diagDedup(allDiags)
+
+        fpath = lspUriToPath(uri)
+        uriOrder = List<str>()
+        uriSeen = Map<str, int>()
+        uriOrder.push(uri)
+        uriSeen[uri] = 1
+        diagUris = List<str>()
+        for i in range(len(allDiags)) {
+            d = allDiags[i]
+            du = uri
+            if d.file != "" && d.file != fpath {
+                du = lspPathToUri(d.file, uri)
+            }
+            diagUris.push(du)
+            if !uriSeen.has(du) {
+                uriSeen[du] = 1
+                uriOrder.push(du)
+            }
+        }
+
+        for ui in range(len(uriOrder)) {
+            turi = uriOrder[ui]
+            diags = StrBuf()
+            diags.append("[")
+            cnt = 0
+            for i in range(len(allDiags)) {
+                if diagUris[i] != turi { continue }
+                d = allDiags[i]
+                src = text
+                if d.file != "" && p.sources.has(d.file) {
+                    src = p.sources[d.file]
+                }
+                if cnt > 0 { diags.append(",") }
+                diags.append(diagFormatLspItem(d, src))
+                cnt += 1
+            }
+            diags.append("]")
+            this.emit("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + lspJsonEscape(turi) + "\",\"diagnostics\":" + diags.str() + "}}")
+        }
+    }
+
+    func handleMessage(body: str) -> bool {
+        req = json.parse(body)
+        if req.kind() != "object" { return true }
+        method = ""
+        if req.has("method") { method = req.get("method").asStr() }
+        idS = lspExtractId(req, body)
+        hasParams = req.has("params") && req.get("params").kind() == "object"
 
         if method == "initialize" {
-            resp = "{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"definitionProvider\":true},\"serverInfo\":{\"name\":\"up-lsp\",\"version\":\"0.1.0\"}}}"
-            lspSend(resp)
-            continue
+            if hasParams {
+                pr = req.get("params")
+                if pr.has("rootUri") && pr.get("rootUri").kind() == "string" {
+                    this.rootDir = lspUriToPath(pr.get("rootUri").asStr())
+                } else if pr.has("rootPath") && pr.get("rootPath").kind() == "string" {
+                    this.rootDir = pr.get("rootPath").asStr()
+                }
+            }
+            legend = "\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"enumMember\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"defaultLibrary\"]"
+            caps = "\"textDocumentSync\":1,\"hoverProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"renameProvider\":true,\"workspaceSymbolProvider\":true,\"semanticTokensProvider\":{\"legend\":{" + legend + "},\"full\":true}"
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"capabilities\":{" + caps + "},\"serverInfo\":{\"name\":\"up-lsp\",\"version\":\"0.3.0\"}}}")
+            return true
+        }
+        if method == "initialized" || method == "textDocument/didSave" {
+            return true
         }
         if method == "shutdown" {
-            lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
-            continue
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
+            return true
         }
         if method == "exit" {
-            return 0
+            this.exited = true
+            return false
         }
-        if method == "textDocument/didOpen" || method == "textDocument/didChange" {
-            uri = lspFindStr(body, "uri")
-            text = lspFindStr(body, "text")
-            if uri != "" {
-                docs[uri] = text
-                if uri == cacheUri { cacheUri = ""; cacheText = "" }
-                lspPublishDiags(uri, text)
+        if method == "textDocument/didOpen" && hasParams {
+            pr = req.get("params")
+            if pr.has("textDocument") {
+                td = pr.get("textDocument")
+                uri = td.get("uri").asStr()
+                text = td.get("text").asStr()
+                if uri != "" {
+                    this.docs[uri] = text
+                    if uri == this.cacheUri { this.cacheUri = ""; this.cacheText = "" }
+                    this.publishDiags(uri, text)
+                }
             }
-            continue
+            return true
         }
-        if method == "textDocument/didClose" {
-            uri = lspFindStr(body, "uri")
-            if uri != "" {
-                docs.delete(uri)
-                lspSend("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"diagnostics\":[]}}")
+        if method == "textDocument/didChange" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            text = ""
+            if pr.has("contentChanges") {
+                cc = pr.get("contentChanges")
+                if cc.len() > 0 { text = cc.at(cc.len() - 1).get("text").asStr() }
             }
-            continue
+            if uri != "" {
+                this.docs[uri] = text
+                if uri == this.cacheUri { this.cacheUri = ""; this.cacheText = "" }
+                this.publishDiags(uri, text)
+            }
+            return true
         }
-        if method == "textDocument/hover" {
-            uri = lspFindStr(body, "uri")
-            ln = lspFindInt(body, "line")
-            ch = lspFindInt(body, "character")
+        if method == "textDocument/didClose" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            if uri != "" {
+                this.docs.delete(uri)
+                if uri == this.cacheUri { this.cacheUri = ""; this.cacheText = "" }
+                this.emit("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + lspJsonEscape(uri) + "\",\"diagnostics\":[]}}")
+            }
+            return true
+        }
+        if method == "textDocument/documentSymbol" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            if this.docs.has(uri) {
+                syms = lspDocumentSymbolsJson(uri, this.docs[uri])
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + syms + "}")
+            } else {
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":[]}")
+            }
+            return true
+        }
+        if method == "textDocument/formatting" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            tabSize = 4
+            insertSpaces = true
+            if pr.has("options") && pr.get("options").kind() == "object" {
+                opts = pr.get("options")
+                if opts.has("tabSize") { tabSize = opts.get("tabSize").asInt() }
+                if opts.has("insertSpaces") { insertSpaces = opts.get("insertSpaces").asBool() }
+            }
+            if this.docs.has(uri) {
+                edits = lspFormatDocumentJson(this.docs[uri], tabSize, insertSpaces)
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + edits + "}")
+            } else {
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":[]}")
+            }
+            return true
+        }
+        if method == "textDocument/rename" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            ln = 0
+            ch = 0
+            if pr.has("position") {
+                pos = pr.get("position")
+                ln = pos.get("line").asInt()
+                ch = pos.get("character").asInt()
+            }
+            newName = ""
+            if pr.has("newName") { newName = pr.get("newName").asStr() }
+            editJson = lspRenameJson(this.docs, uri, ln, ch, newName)
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + editJson + "}")
+            return true
+        }
+        if method == "textDocument/semanticTokens/full" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            if this.docs.has(uri) {
+                tokJson = lspSemanticTokensFullJson(uri, this.docs[uri])
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + tokJson + "}")
+            } else {
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"data\":[]}}")
+            }
+            return true
+        }
+        if method == "workspace/symbol" {
+            query = ""
+            if hasParams && req.get("params").has("query") {
+                query = req.get("params").get("query").asStr()
+            }
+            wsJson = lspWorkspaceSymbolsJson(this.docs, this.rootDir, query)
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + wsJson + "}")
+            return true
+        }
+        if method == "textDocument/hover" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            ln = 0
+            ch = 0
+            if pr.has("position") {
+                pos = pr.get("position")
+                ln = pos.get("line").asInt()
+                ch = pos.get("character").asInt()
+            }
             fpath = lspUriToPath(uri)
             hoverMd = ""
-            if docs.has(uri) {
-                docText = docs[uri]
+            if this.docs.has(uri) {
+                docText = this.docs[uri]
                 word = lspWordAt(docText, ln, ch)
                 qual = builtinQualifierAt(docText, ln, ch)
-                # Fast path: resolve built-ins & primitives immediately in <0.5ms without re-parsing import graph!
                 bdocFast = builtinResolveHoverAndDef(word, qual, fpath, "up")
-                if bdocFast.found && (word == "int" || word == "float" || word == "str" || word == "bool" || word == "byte" || word == "nil" || word == "void" || word == "string" || word == "number" || word == "boolean" || word == "List" || word == "Array" || word == "Bytes" || word == "UpFlow" || word == "Side" || word == "Map" || word == "Set" || word == "StrBuf" || word == "print" || word == "len" || word == "range" || word == "up" || word == "down" || word == "side" || word == "freeze" || word == "weak" || word == "readN" || qual != "") {
+                if bdocFast.found && (lspIsBuiltinType(word) || lspIsBuiltinFunc(word) || word == "up" || word == "down" || word == "side" || qual != "") {
                     hoverMd = bdocFast.hoverMarkdown
                 } else {
-                    if cacheUri != uri || cacheText != docText {
-                        p = lspParseDoc(uri, docText)
-                        tc = TypeChecker(p)
-                        tc.checkProgram()
-                        cacheUri = uri
-                        cacheText = docText
-                        cacheNames = List<str>()
-                        cacheKinds = List<str>()
-                        cacheTypes = List<str>()
-                        cacheFiles = List<str>()
-                        cacheLines = List<int>()
-                        for ci in range(len(tc.symbols)) {
-                            cs = tc.symbols[ci]
-                            cacheNames.push(cs.name)
-                            cacheKinds.push(cs.kind)
-                            cacheTypes.push(cs.ty)
-                            cacheFiles.push(cs.file)
-                            cacheLines.push(cs.line)
-                        }
-                    }
-                    for i in range(len(cacheNames)) {
-                        if word != "" && cacheNames[i] == word {
-                            hoverMd = "```up\n" + cacheKinds[i] + " " + cacheNames[i] + ": " + cacheTypes[i] + "\n```"
+                    this.refreshCache(uri, docText)
+                    for i in range(len(this.cacheNames)) {
+                        if word != "" && this.cacheNames[i] == word {
+                            hoverMd = "```up\n" + this.cacheKinds[i] + " " + this.cacheNames[i] + ": " + this.cacheTypes[i] + "\n```"
                             break
                         }
                     }
@@ -464,33 +1538,34 @@ func lspRun() -> int {
                 }
             }
             if hoverMd == "" {
-                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
             } else {
-                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + lspJsonEscape(hoverMd) + "\"}}}")
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + lspJsonEscape(hoverMd) + "\"}}}")
             }
-            continue
+            return true
         }
-        if method == "textDocument/inlayHint" {
-            uri = lspFindStr(body, "uri")
+        if method == "textDocument/inlayHint" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
             fpath = lspUriToPath(uri)
             sb = StrBuf()
             sb.append("[")
             cnt = 0
-            if docs.has(uri) {
-                lines = docs[uri].split("\n")
-                p = lspParseDoc(uri, docs[uri])
+            if this.docs.has(uri) {
+                lines = this.docs[uri].split("\n")
+                p = lspParseDoc(uri, this.docs[uri])
                 tc = TypeChecker(p)
                 tc.checkProgram()
                 for i in range(len(tc.symbols)) {
                     s = tc.symbols[i]
                     if s.kind == "var" && (s.file == fpath || s.file == "") && s.line > 0 && s.line <= len(lines) && s.ty != "" && s.ty != "unknown" {
                         srcLn = lines[s.line - 1]
-                        # Place hint right after variable name before '='
                         col = 0
                         nln = len(srcLn)
                         while col < nln && (srcLn[col] == " " || srcLn[col] == "\t") { col += 1 }
                         if srcLn.readN(col, nln - col).startsWith(s.name) {
-                            endCol = col + len(s.name)
+                            endCol = lspUtf16Col(srcLn, col + len(s.name))
                             if cnt > 0 { sb.append(",") }
                             sb.append("{\"position\":{\"line\":" + str(s.line - 1) + ",\"character\":" + str(endCol) + "},\"label\":\": " + lspJsonEscape(s.ty) + "\",\"paddingLeft\":false,\"paddingRight\":true}")
                             cnt += 1
@@ -499,11 +1574,13 @@ func lspRun() -> int {
                 }
             }
             sb.append("]")
-            lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + sb.str() + "}")
-            continue
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + sb.str() + "}")
+            return true
         }
-        if method == "textDocument/completion" {
-            uri = lspFindStr(body, "uri")
+        if method == "textDocument/completion" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
             sb = StrBuf()
             sb.append("[")
             kws = ["import", "from", "as", "export", "func", "class", "interface", "abstract", "virtual", "override", "implements", "extends", "enum", "type", "const", "let", "if", "else", "for", "in", "while", "break", "continue", "match", "where", "orderby", "select", "desc", "asc", "test", "try", "catch", "finally", "throw", "with", "out", "up", "down", "side", "async", "await", "assert", "return", "true", "false", "nil", "this", "super", "Weak", "Span", "StrSpan", "StrBuf", "List", "Array", "Bytes", "Map", "Set", "UpFlow", "Side"]
@@ -528,8 +1605,8 @@ func lspRun() -> int {
             for i in range(len(builtins)) {
                 sb.append(",{\"label\":\"" + builtins[i] + "\",\"kind\":3}")
             }
-            if docs.has(uri) {
-                p = lspParseDoc(uri, docs[uri])
+            if this.docs.has(uri) {
+                p = lspParseDoc(uri, this.docs[uri])
                 tc = TypeChecker(p)
                 tc.checkProgram()
                 seen = Map<str, int>()
@@ -542,71 +1619,70 @@ func lspRun() -> int {
                 }
             }
             sb.append("]")
-            lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"isIncomplete\":false,\"items\":" + sb.str() + "}}")
-            continue
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"isIncomplete\":false,\"items\":" + sb.str() + "}}")
+            return true
         }
-        if method == "textDocument/definition" {
-            uri = lspFindStr(body, "uri")
-            ln = lspFindInt(body, "line")
-            ch = lspFindInt(body, "character")
+        if method == "textDocument/definition" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            ln = 0
+            ch = 0
+            if pr.has("position") {
+                pos = pr.get("position")
+                ln = pos.get("line").asInt()
+                ch = pos.get("character").asInt()
+            }
             fpath = lspUriToPath(uri)
             foundDef = false
             defUri = uri
             defLine = 0
-            if docs.has(uri) {
-                docText = docs[uri]
+            if this.docs.has(uri) {
+                docText = this.docs[uri]
                 word = lspWordAt(docText, ln, ch)
                 qual = builtinQualifierAt(docText, ln, ch)
                 bdocFast = builtinResolveHoverAndDef(word, qual, fpath, "up")
-                if bdocFast.found && bdocFast.filePath != "" && (word == "int" || word == "float" || word == "str" || word == "bool" || word == "byte" || word == "nil" || word == "void" || word == "string" || word == "number" || word == "boolean" || word == "List" || word == "Array" || word == "Bytes" || word == "UpFlow" || word == "Side" || word == "Map" || word == "Set" || word == "StrBuf" || word == "print" || word == "len" || word == "range" || word == "up" || word == "down" || word == "side" || word == "freeze" || word == "weak" || word == "readN" || qual != "") {
-                    defUri = "file://" + bdocFast.filePath
+                if bdocFast.found && bdocFast.filePath != "" && (lspIsBuiltinType(word) || lspIsBuiltinFunc(word) || word == "up" || word == "down" || word == "side" || qual != "") {
+                    defUri = lspPathToUri(bdocFast.filePath, uri)
                     defLine = bdocFast.lineZero
                     foundDef = true
                 } else {
-                    if cacheUri != uri || cacheText != docText {
-                        p = lspParseDoc(uri, docText)
-                        tc = TypeChecker(p)
-                        tc.checkProgram()
-                        cacheUri = uri
-                        cacheText = docText
-                        cacheNames = List<str>()
-                        cacheKinds = List<str>()
-                        cacheTypes = List<str>()
-                        cacheFiles = List<str>()
-                        cacheLines = List<int>()
-                        for ci in range(len(tc.symbols)) {
-                            cs = tc.symbols[ci]
-                            cacheNames.push(cs.name)
-                            cacheKinds.push(cs.kind)
-                            cacheTypes.push(cs.ty)
-                            cacheFiles.push(cs.file)
-                            cacheLines.push(cs.line)
-                        }
-                    }
-                    for i in range(len(cacheNames)) {
-                        if word != "" && cacheNames[i] == word && cacheLines[i] > 0 {
-                            if cacheFiles[i] != "" && !cacheFiles[i].startsWith("file://") {
-                                defUri = "file://" + cacheFiles[i]
+                    this.refreshCache(uri, docText)
+                    for i in range(len(this.cacheNames)) {
+                        if word != "" && this.cacheNames[i] == word && this.cacheLines[i] > 0 {
+                            if this.cacheFiles[i] != "" {
+                                defUri = lspPathToUri(this.cacheFiles[i], uri)
                             }
-                            defLine = cacheLines[i] - 1
+                            defLine = this.cacheLines[i] - 1
                             foundDef = true
                             break
                         }
                     }
                     if !foundDef && bdocFast.found && bdocFast.filePath != "" {
-                        defUri = "file://" + bdocFast.filePath
+                        defUri = lspPathToUri(bdocFast.filePath, uri)
                         defLine = bdocFast.lineZero
                         foundDef = true
                     }
                 }
             }
             if !foundDef {
-                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":null}")
             } else {
-                lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"uri\":\"" + lspJsonEscape(defUri) + "\",\"range\":{\"start\":{\"line\":" + str(defLine) + ",\"character\":0},\"end\":{\"line\":" + str(defLine) + ",\"character\":1}}}}")
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"uri\":\"" + lspJsonEscape(defUri) + "\",\"range\":{\"start\":{\"line\":" + str(defLine) + ",\"character\":0},\"end\":{\"line\":" + str(defLine) + ",\"character\":1}}}}")
             }
-            continue
+            return true
         }
+        return true
+    }
+}
+
+## Run the stdio LSP 3.17 JSON-RPC server loop (`up lsp`).
+func lspRun() -> int {
+    srv = LspServer(false)
+    while !srv.exited {
+        body = lspReadFrame()
+        if body == "" { break }
+        if !srv.handleMessage(body) { break }
     }
     return 0
 }

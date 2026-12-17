@@ -79,13 +79,17 @@ error[E_UNDEFINED_NAME]: undefined variable totla
   help: did you mean `total`?
 ```
 
-`up lsp` starts a stdio [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server providing:
+`up lsp` starts a stdio [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) (LSP 3.17) server with strict `Content-Length` + CRLF (`\r\n\r\n`) framing, providing:
 
 - Real-time diagnostics with exact [UTF-16](https://en.wikipedia.org/wiki/UTF-16) token ranges (handling multibyte Unicode and surrogate pairs) and per-file URI attribution for errors in imported modules
 - Clean document lifecycle management (`textDocument/didClose` removes closed documents from the server cache immediately)
-- Hover signatures for variables, functions, classes, methods, and standard library modules
-- Dot-completion and keyword/builtin completion
-- Inlay type hints for inferred variables
-- Go-to-definition
+- Hover signatures for variables, functions, classes, methods, and standard library modules (`textDocument/hover`)
+- Dot-completion and keyword/builtin completion (`textDocument/completion`)
+- Inlay type hints (`textDocument/inlayHint`) and go-to-definition (`textDocument/definition`)
+- Hierarchical document outline symbols (`textDocument/documentSymbol`) covering constants, enums and members, interfaces, classes with fields/constructors/methods, and top-level functions
+- Idempotent document formatting (`textDocument/formatting`) honoring `tabSize` and `insertSpaces` while preserving comments and multi-line triple-quoted strings
+- Lexer-backed symbol renaming (`textDocument/rename`) with scope isolation for function/method locals and multi-document updates for top-level declarations
+- Full semantic token highlighting (`textDocument/semanticTokens/full`) with delta-encoded LSP 3.17 token types and modifiers
+- Workspace-wide symbol search (`workspace/symbol`) across both open editor buffers and `.up` source files under the initialized workspace root
 
 The official VS Code extension (`kennethceyer.up-lang`, source in [editors/vscode-up](../../editors/vscode-up)) provides [TextMate grammar](https://macromates.com/manual/en/language_grammars) syntax highlighting for `.up`, `.up.d.type`, and `.upx` files wired directly to `up lsp` and `uptrans lsp`. See the [Visual Studio Code Extension Guide](../editors/vscode.md) for Marketplace installation, `.vsix` packaging, configuration, and maintainer publishing steps.

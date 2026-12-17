@@ -55,12 +55,33 @@ Both execution modes share the same `udb` command grammar while exposing telemet
 | --- | --- |
 | `--native` | Instrument and launch a compiled native LLVM binary (default) |
 | `--vm` | Delegate to the `upx` Bytecode VM debugger (`upx debug`) |
+| `--dap` | Start Debug Adapter Protocol (DAP) JSON-RPC mode on stdio for IDE integration (such as UpStudio and VS Code) |
 | `-b`, `--break <spec>` | Add an initial breakpoint before startup (repeatable) |
 | `--batch <cmds>` | Execute semicolon-separated `udb` commands non-interactively |
 | `--no-stop-entry` | Run immediately instead of pausing on the first executable line |
 | `--no-cache` | Force recompilation of the instrumented debug binary (native mode) |
 | `--sandbox` | Enforce `upx` strict capability sandbox during debugging (`upx debug`) |
 | `-h`, `--help` | Show CLI usage and interactive command summary |
+
+## Debug Adapter Protocol (`up debug --dap`)
+
+Launch `up debug --dap` (or `up udb --dap`) to drive `udb` from an IDE over standard DAP JSON-RPC with strict `Content-Length` + CRLF (`\r\n\r\n`) framing:
+
+```bash
+# Start the stdio DAP server (program is supplied in the DAP launch request)
+up debug --dap
+
+# Optionally provide a default target file or preconfigured breakpoints
+up debug --dap -b main.up:12 app.up
+```
+
+Key DAP capabilities supported in real time:
+
+- **Session lifecycle**: `initialize`, `initialized`, `launch` / `attach` (`program`, `stopOnEntry`, `cwd`, `trace`, `watches`), `configurationDone`, `process`, `exited`, `terminated`, `terminate`, and `disconnect`
+- **Breakpoints**: Source line breakpoints (`setBreakpoints`), conditional breakpoints, and function breakpoints (`setFunctionBreakpoints`) before launch and while paused
+- **Execution control**: `continue`, `next` (step over), `stepIn`, `stepOut`, and `pause` with real-time `continued` and `stopped` events
+- **Live inspection & watch streaming**: `threads`, `stackTrace`, `scopes` (`Locals`, `Watches`, and `Memory & Runtime` with live objects, live strings, scope depth, and RSS KiB), `variables`, and `evaluate` (`watch`, `hover`, and `repl` contexts)
+- **Real-time event streams**: User `print(...)` calls stream as DAP `output` (`category: "stdout"`) events without corrupting protocol framing, and watched expression mutations emit `output` (`category: "console"`) events plus `stopped` (`reason: "data breakpoint"`) notifications
 
 ## Interactive Command Reference
 

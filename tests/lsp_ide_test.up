@@ -1,0 +1,406 @@
+# Comprehensive unit and end-to-end tests for `up lsp` (`src/lsp.up`)
+# Covers strict CRLF (\r\n\r\n) framing, textDocument/documentSymbol, textDocument/formatting,
+# textDocument/rename, textDocument/semanticTokens/full, workspace/symbol, hover, definition,
+# inlayHint, completion, and live stdio JSON-RPC round-trip.
+
+import os
+import file
+import json
+import process
+import LspServer, lspJsonEscape, lspFrameMessage, lspUnframeStream, lspUriToPath, lspPathToUri, lspExtractId, lspIsValidIdent, lspUtf16Col, lspUtf16Len, lspByteColFromUtf16, lspWordAt, lspDocumentSymbolsJson, lspFormatSource, lspFormatDocumentJson, lspRenameJson, lspSemanticTokensFullJson, lspWorkspaceSymbolsJson, lspParseDoc, lspFindBlockEndLine from src.lsp
+import builtinResolveDocRoot, builtinFindDocLine, builtinLookupEntry, builtinQualifierAt, builtinResolveHoverAndDef from src.builtin_docs
+
+func lspTestFindUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" && file.exists(envBin) { return envBin }
+    if file.exists("/tmp/up-lsp-dap-stage/up2") { return "/tmp/up-lsp-dap-stage/up2" }
+    home = os.env("HOME")
+    if os.platform() == "windows" {
+        la = os.env("LOCALAPPDATA")
+        if la != "" && file.exists(la + "\\up\\bin\\up.exe") { return la + "\\up\\bin\\up.exe" }
+        return "up.exe"
+    }
+    if home != "" && file.exists(home + "/.local/bin/up") { return home + "/.local/bin/up" }
+    return "up"
+}
+
+test "lsp: CRLF framing, unframing, URI conversion, and UTF-16 helpers" {
+    esc = lspJsonEscape("a\"b\\c\nd\re\tf")
+    assert(esc == "a\\\"b\\\\c\\nd\\re\\tf")
+
+    p1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"
+    p2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[]}"
+    f1 = lspFrameMessage(p1)
+    f2 = lspFrameMessage(p2)
+    assert(f1 == "Content-Length: " + str(len(p1)) + "\r\n\r\n" + p1)
+    assert(f1.contains("\r\n\r\n"))
+
+    msgs = lspUnframeStream(f1 + f2)
+    assert(len(msgs) == 2 && msgs[0] == p1 && msgs[1] == p2)
+
+    # Also verify LF fallback and case-insensitive header parsing
+    lfStream = "content-length: " + str(len(p1)) + "\n\n" + p1
+    lfMsgs = lspUnframeStream(lfStream)
+    assert(len(lfMsgs) == 1 && lfMsgs[0] == p1)
+
+    assert(lspUriToPath("file:///tmp/my%20dir/app.up") == "/tmp/my dir/app.up")
+    assert(lspUriToPath("file:///tmp/a%2Fb%3Ac.up") == "/tmp/a/b:c.up")
+    assert(lspUriToPath("file:///C:/work/app.up") == "C:/work/app.up")
+    assert(lspUriToPath("/plain/path.up") == "/plain/path.up")
+
+    assert(lspPathToUri("/tmp/a.up", "file:///fb") == "file:///tmp/a.up")
+    assert(lspPathToUri("C:\\work\\a.up", "file:///fb") == "file:///C:/work/a.up")
+    assert(lspPathToUri("file:///already", "file:///fb") == "file:///already")
+    assert(lspPathToUri("", "file:///fb") == "file:///fb")
+    assert(lspPathToUri("rel.up", "file:///fb") == "file:///fb")
+
+    rInt = json.parse("{\"id\":7}")
+    rStr = json.parse("{\"id\":\"req-1\"}")
+    rNil = json.parse("{\"id\":null}")
+    assert(lspExtractId(rInt, "") == "7")
+    assert(lspExtractId(rStr, "") == "\"req-1\"")
+    assert(lspExtractId(rNil, "") == "null")
+    assert(lspExtractId(json.parse("[]"), "{\"id\": 99}") == "99")
+
+    assert(lspIsValidIdent("fooBar_1"))
+    assert(!lspIsValidIdent(""))
+    assert(!lspIsValidIdent("1abc"))
+    assert(!lspIsValidIdent("a-b"))
+    assert(!lspIsValidIdent("func"))
+
+    # UTF-16 offsets: ASCII + 2-byte (é) + 3-byte (한) + 4-byte emoji (🚀 -> 2 UTF-16 units)
+    uLine = "aé한🚀z"
+    assert(lspUtf16Len(uLine) == 6)
+    assert(lspUtf16Col(uLine, 1) == 1)
+    assert(lspUtf16Col(uLine, 3) == 2)
+    assert(lspUtf16Col(uLine, 6) == 3)
+    assert(lspUtf16Col(uLine, 10) == 5)
+    assert(lspByteColFromUtf16(uLine, 5) == 10)
+    assert(lspWordAt("alpha + beta", 0, 1) == "alpha")
+    assert(lspWordAt("alpha + beta", 0, 12) == "beta")
+    assert(lspWordAt("alpha", 5, 0) == "")
+}
+
+test "lsp: documentSymbol, formatting, rename, semanticTokens/full, and workspace/symbol in-process" {
+    tmpDir = file.tempDir().replace("\\", "/") + "/up-lsp-ide-" + str(os.pid())
+    file.mkdirAll(tmpDir + "/sub")
+    fMain = tmpDir + "/main.up"
+    fLib = tmpDir + "/sub/lib.up"
+    uMain = lspPathToUri(fMain, "file://" + fMain)
+    uLib = lspPathToUri(fLib, "file://" + fLib)
+
+    srcMain = """# Header comment
+const LIMIT: int = 10
+
+enum Status {
+    Ok = 0
+    Fail = 1
+}
+
+interface Renderable {
+    func draw() -> str
+}
+
+class Panel : Renderable {
+    label: str
+    func init(l: str) {
+        this.label = l
+    }
+    func draw() -> str {
+        note = "panel \"label\""
+        st = Status.Ok
+        if st == Status.Ok { print(len(note), io.isTty()) }
+        return this.label
+    }
+}
+
+func computeTotal(base: int) -> int {
+    acc = base + LIMIT
+    if acc > 0 {
+        return acc * 2
+    }
+    return acc
+}
+
+func otherFn() -> int {
+    acc = 99
+    return acc
+}
+"""
+    srcLib = """func diskHelperSymbol(x: int) -> int {
+    return computeTotal(x)
+}
+"""
+    file.writeAll(fMain, srcMain)
+    file.writeAll(fLib, srcLib)
+
+    srv = LspServer(true)
+
+    # 1. initialize
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + lspJsonEscape(lspPathToUri(tmpDir, "")) + "\"}}"))
+    assert(len(srv.outFrames) == 1)
+    assert(srv.outFrames[0].contains("\r\n\r\n"))
+    initObj = json.parse(lspUnframeStream(srv.outFrames[0])[0])
+    caps = initObj.get("result").get("capabilities")
+    assert(caps.get("documentSymbolProvider").asBool())
+    assert(caps.get("documentFormattingProvider").asBool())
+    assert(caps.get("renameProvider").asBool())
+    assert(caps.get("workspaceSymbolProvider").asBool())
+    assert(caps.get("semanticTokensProvider").get("full").asBool())
+
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"))
+
+    # 2. didOpen
+    openBody = json.object().setStr("jsonrpc", "2.0").setStr("method", "textDocument/didOpen").set("params", json.object().set("textDocument", json.object().setStr("uri", uMain).setStr("languageId", "up").setInt("version", 1).setStr("text", srcMain))).stringify()
+    assert(srv.handleMessage(openBody))
+
+    # 3. documentSymbol
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"}}}"))
+    dsResp = json.parse(lspUnframeStream(srv.outFrames[beforeN])[0]).get("result")
+    assert(dsResp.len() == 6)
+    names = Map<str, int>()
+    for i in range(dsResp.len()) {
+        item = dsResp.at(i)
+        names[item.get("name").asStr()] = item.get("kind").asInt()
+        if item.get("name").asStr() == "Status" {
+            assert(item.get("children").len() == 2)
+        }
+        if item.get("name").asStr() == "Panel" {
+            assert(item.get("children").len() == 3)
+        }
+    }
+    assert(names["LIMIT"] == 14 && names["Status"] == 10 && names["Renderable"] == 11 && names["Panel"] == 5 && names["computeTotal"] == 12 && names["otherFn"] == 12)
+
+    # 4. formatting (unformatted source -> formatted, and idempotent on second pass)
+    messy = "func demo(n: int) -> int {\r\nx = n + 1   \r\nif x > 0 {\r\nmsg = \"\"\"\n  keep raw\n\"\"\"\r\nreturn x\r\n}\r\n\r\n\r\nreturn 0\r\n}\r\n"
+    fmt1 = lspFormatSource(messy, 4, true)
+    assert(fmt1.contains("    x = n + 1\n"))
+    assert(fmt1.contains("        return x\n"))
+    assert(fmt1.contains("  keep raw\n"))
+    assert(!fmt1.contains("\r"))
+    assert(lspFormatSource(fmt1, 4, true) == fmt1)
+    assert(lspFormatDocumentJson(fmt1, 4, true) == "[]")
+
+    fmtTabs = lspFormatSource("func t() {\nx = 1\n}\n", 4, false)
+    assert(fmtTabs.contains("\tx = 1\n"))
+
+    chgBody = json.object().setStr("jsonrpc", "2.0").setStr("method", "textDocument/didChange").set("params", json.object().set("textDocument", json.object().setStr("uri", uMain).setInt("version", 2)).set("contentChanges", json.array().push(json.object().setStr("text", messy)))).stringify()
+    assert(srv.handleMessage(chgBody))
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}"))
+    fmtResp = json.parse(lspUnframeStream(srv.outFrames[beforeN])[0]).get("result")
+    assert(fmtResp.len() == 1 && fmtResp.at(0).get("newText").asStr().contains("    x = n + 1\n"))
+
+    # Restore clean main doc for rename/semanticTokens/hover/def
+    chgBack = json.object().setStr("jsonrpc", "2.0").setStr("method", "textDocument/didChange").set("params", json.object().set("textDocument", json.object().setStr("uri", uMain).setInt("version", 3)).set("contentChanges", json.array().push(json.object().setStr("text", srcMain)))).stringify()
+    assert(srv.handleMessage(chgBack))
+
+    # 5. rename: local variable `acc` inside computeTotal must NOT rename `acc` in otherFn!
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":26,\"character\":5},\"newName\":\"total\"}}"))
+    renLocal = json.parse(lspUnframeStream(srv.outFrames[beforeN])[0]).get("result")
+    localEdits = renLocal.get("changes").get(uMain)
+    assert(localEdits.len() == 4)
+    for ei in range(localEdits.len()) {
+        el = localEdits.at(ei).get("range").get("start").get("line").asInt()
+        assert(el >= 25 && el <= 31)
+    }
+
+    # Rename method-local variable `note` inside Panel.draw
+    renMethodLocal = lspRenameJson(srv.docs, uMain, 18, 9, "caption")
+    assert(renMethodLocal.contains("\"newText\":\"caption\""))
+
+    # Rename top-level function `computeTotal` across multiple open docs
+    openLib = json.object().setStr("jsonrpc", "2.0").setStr("method", "textDocument/didOpen").set("params", json.object().set("textDocument", json.object().setStr("uri", uLib).setStr("languageId", "up").setInt("version", 1).setStr("text", srcLib))).stringify()
+    assert(srv.handleMessage(openLib))
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":25,\"character\":7},\"newName\":\"calcTotal\"}}"))
+    renTop = json.parse(lspUnframeStream(srv.outFrames[beforeN])[0]).get("result").get("changes")
+    assert(renTop.has(uMain) && renTop.has(uLib))
+
+    # Reject invalid rename target name
+    assert(lspRenameJson(srv.docs, uMain, 25, 7, "123bad") == "null")
+    assert(lspRenameJson(srv.docs, uMain, 25, 7, "class") == "null")
+
+    # 6. semanticTokens/full (also exercise triple-quoted multiline string scanning)
+    semTriple = lspSemanticTokensFullJson("file:///triple.up", "func t() {\n    s = \"\"\"\n    # inside str\n    \"\"\"\n    # real comment\n}\n")
+    assert(semTriple.contains("\"data\":["))
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"}}}"))
+    semData = json.parse(lspUnframeStream(srv.outFrames[beforeN])[0]).get("result").get("data")
+    assert(semData.len() > 50 && (semData.len() % 5) == 0)
+    # Verify comment token (type 12) on line 0 is present
+    assert(semData.at(0).asInt() == 0 && semData.at(3).asInt() == 12)
+
+    # 7. workspace/symbol (close uLib first so disk walker indexes it!)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uLib) + "\"}}}"))
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"diskHelper\"}}"))
+    wsRes = json.parse(lspUnframeStream(srv.outFrames[beforeN])[0]).get("result")
+    assert(wsRes.len() == 1 && wsRes.at(0).get("name").asStr() == "diskHelperSymbol")
+
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"\"}}"))
+    wsAll = json.parse(lspUnframeStream(srv.outFrames[beforeN])[0]).get("result")
+    assert(wsAll.len() >= 6)
+
+    # 8. hover (user, builtin, missing), inlayHint, completion, definition (user, builtin, missing), shutdown, exit
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":25,\"character\":7}}}"))
+    assert(srv.outFrames[beforeN].contains("computeTotal"))
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":20,\"character\":32}}}"))
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":0,\"character\":0}}}"))
+
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"}}}"))
+    assert(srv.outFrames[beforeN].contains("\"result\":["))
+
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":26,\"character\":4}}}"))
+    assert(srv.outFrames[beforeN].contains("computeTotal"))
+
+    beforeN = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":25,\"character\":7}}}"))
+    assert(srv.outFrames[beforeN].contains("\"line\":25"))
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":120,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":20,\"character\":32}}}"))
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":121,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uMain) + "\"},\"position\":{\"line\":0,\"character\":0}}}"))
+
+    # Missing document fallback branches
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///missing.up\"}}}"))
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///missing.up\"}}}"))
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///missing.up\"}}}"))
+
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"shutdown\"}"))
+    assert(!srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
+    assert(srv.exited)
+
+    # Every single captured frame MUST use strict CRLF (\r\n\r\n)
+    for fi in range(len(srv.outFrames)) {
+        fr = srv.outFrames[fi]
+        assert(fr.startsWith("Content-Length: ") && fr.contains("\r\n\r\n"))
+    }
+
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + tmpDir.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + tmpDir + "'")
+    }
+}
+
+test "lsp: builtin_docs catalog, qualifier extraction, inlayHint, and block/string edge branches" {
+    # 1. Qualified builtins
+    qPairs = [
+        ["file", "readAll"], ["file", "writeAll"], ["file", "exists"], ["file", "mkdirAll"], ["file", "size"],
+        ["os", "args"], ["os", "env"], ["os", "cwd"], ["os", "exit"],
+        ["math", "floor"], ["math", "ceil"], ["math", "sqrt"],
+        ["json", "parse"], ["json", "stringify"], ["console", "log"]
+    ]
+    for i in range(len(qPairs)) {
+        ent = builtinLookupEntry(qPairs[i][1], qPairs[i][0])
+        assert(ent.name != "" && ent.sig != "")
+    }
+    assert(builtinLookupEntry("unknownMethod", "file").name == "")
+
+    # 2. Top-level builtins, types, concurrency, JSX, and stdlib modules
+    topNames = [
+        "print", "eprint", "write", "format", "input", "readLine", "dbg", "len", "range",
+        "int", "float", "str", "bool", "byte", "nil", "unknown", "Promise", "Record",
+        "Error", "Math", "setTimeout", "div", "button", "p", "img", "table",
+        "typeof", "hash", "abs", "sqrt", "min", "max", "clamp", "floor", "pow",
+        "clockMs", "freeze", "isFrozen", "readN", "Weak", "Frozen", "Span", "StrBuf",
+        "Bytes", "Map", "Set", "List", "Array", "Pipe", "FlowGroup", "UpFlow",
+        "up", "down", "Side", "side", "assertEq", "trim", "push", "has", "memLive", "http"
+    ]
+    for i in range(len(topNames)) {
+        ent = builtinLookupEntry(topNames[i], "")
+        assert(ent.name != "" && ent.summary != "")
+    }
+    assert(builtinLookupEntry("print_line_nonexistent_xyz", "").name == "")
+
+    # 3. Qualifier extraction & doc root / hover resolution
+    assert(builtinQualifierAt("x = file.readAll(\"a\")", 0, 10) == "file")
+    assert(builtinQualifierAt("x = print(1)", 0, 5) == "")
+    assert(builtinQualifierAt("", 0, 0) == "")
+    assert(builtinQualifierAt("abc", 5, 0) == "")
+    assert(builtinFindDocLine("", "x") == 0)
+    docRoot = builtinResolveDocRoot(os.cwd() + "/src/lsp.up")
+    assert(docRoot != "" || builtinResolveDocRoot("/nonexistent/path/a.up") == "")
+    loc = builtinResolveHoverAndDef("print", "", os.cwd() + "/src/lsp.up", "up")
+    assert(loc.found && loc.hoverMarkdown.contains("func print"))
+    assert(!builtinResolveHoverAndDef("", "", "", "up").found)
+
+    # 4. lspParseDoc non-existent path + lexer error diag + lspFindBlockEndLine strings/triples + formatting escaped strings
+    pMem = lspParseDoc("file:///nonexistent_lsp_virtual_999.up", "func f() {\n    s = \"unterminated\n}\n")
+    assert(len(pMem.diags) > 0)
+    blkLines = [
+        "func blk() {",
+        "    a = \"hello \\\"world\\\"}\"",
+        "    b = \"\"\"",
+        "    }",
+        "    \"\"\"",
+        "    # comment }",
+        "}"
+    ]
+    assert(lspFindBlockEndLine(blkLines, 0) == 6)
+    fmtEsc = lspFormatSource("func e() {\ns = \"a\\\"b}\"\n}\n", 4, true)
+    assert(fmtEsc.contains("    s = \"a\\\"b}\""))
+    assert(lspWordAt("alpha+beta", 0, 5) == "alpha")
+
+    # 5. In-process inlayHint with inferred top-level & local var + builtin definition lookup
+    srv = LspServer(true)
+    hintSrc = "topVal = 42\nfunc demo() {\n    val = topVal + 1\n    print(val)\n}\n"
+    uHint = lspPathToUri(os.cwd() + "/src/_virtual_hint.up", "file:///virtual_hint.up")
+    openHint = json.object().setStr("jsonrpc", "2.0").setStr("method", "textDocument/didOpen").set("params", json.object().set("textDocument", json.object().setStr("uri", uHint).setStr("languageId", "up").setInt("version", 1).setStr("text", hintSrc))).stringify()
+    assert(srv.handleMessage(openHint))
+    nBefore = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uHint) + "\"}}}"))
+    assert(srv.outFrames[nBefore].contains("\"result\":["))
+    nBefore = len(srv.outFrames)
+    assert(srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uHint) + "\"},\"position\":{\"line\":3,\"character\":6}}}"))
+    assert(srv.outFrames[nBefore].contains("builtins.md"))
+}
+
+test "lsp: end-to-end stdio subprocess verifies CRLF framing and all IDE methods" {
+    upBin = lspTestFindUpBin()
+    tmpDir = file.tempDir().replace("\\", "/") + "/up-lsp-e2e-" + str(os.pid())
+    file.mkdirAll(tmpDir)
+    fPath = tmpDir + "/sample.up"
+    src = "func greet(n: int) -> int {\nx = n + 2\nreturn x\n}\n"
+    file.writeAll(fPath, src)
+    uri = lspPathToUri(fPath, "file://" + fPath)
+
+    m1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + lspJsonEscape(lspPathToUri(tmpDir, "")) + "\"}}"
+    m2 = json.object().setStr("jsonrpc", "2.0").setStr("method", "textDocument/didOpen").set("params", json.object().set("textDocument", json.object().setStr("uri", uri).setStr("languageId", "up").setInt("version", 1).setStr("text", src))).stringify()
+    m3 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uri) + "\"}}}"
+    m4 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uri) + "\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}"
+    m5 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uri) + "\"},\"position\":{\"line\":1,\"character\":0},\"newName\":\"val\"}}"
+    m6 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"" + lspJsonEscape(uri) + "\"}}}"
+    m7 = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"greet\"}}"
+    m8 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}"
+    m9 = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+
+    reqPath = tmpDir + "/lsp_e2e.rpc"
+    file.writeAll(reqPath, lspFrameMessage(m1) + lspFrameMessage(m2) + lspFrameMessage(m3) + lspFrameMessage(m4) + lspFrameMessage(m5) + lspFrameMessage(m6) + lspFrameMessage(m7) + lspFrameMessage(m8) + lspFrameMessage(m9))
+
+    cmd = "\"" + upBin + "\" lsp < \"" + reqPath + "\""
+    if os.platform() == "windows" {
+        cmd = "call \"" + upBin + "\" lsp < \"" + reqPath.replace("/", "\\") + "\""
+    }
+    rawOut = process.capture(cmd)
+    assert(rawOut.startsWith("Content-Length: ") && rawOut.contains("\r\n\r\n"))
+    resps = lspUnframeStream(rawOut)
+    assert(len(resps) >= 8)
+    joined = rawOut
+    assert(joined.contains("documentSymbolProvider"))
+    assert(joined.contains("\"name\":\"greet\""))
+    assert(joined.contains("    x = n + 2"))
+    assert(joined.contains("\"newText\":\"val\""))
+    assert(joined.contains("\"data\":["))
+
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + tmpDir.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + tmpDir + "'")
+    }
+}

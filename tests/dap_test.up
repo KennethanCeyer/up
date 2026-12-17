@@ -1,0 +1,261 @@
+# Comprehensive unit and end-to-end tests for DAP JSON-RPC mode (`up debug --dap`, `src/dap.up`)
+# Verifies strict CRLF (\r\n\r\n) framing, initialize/launch/configurationDone lifecycle,
+# breakpoints (line, conditional, function, live updates), stepping (next, stepIn, stepOut, continue),
+# watchpoints & real-time watch evaluation, locals/memory scopes, and live stdout output event streaming.
+
+import os
+import file
+import json
+import process
+import DapBreakpoint, DapAdapter, dapJsonEscape, dapFrameMessage, dapUnframeStream, dapShellQuote, dapBaseName, dapRuntimeSource from src.dap
+
+func dapTestFindUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" && file.exists(envBin) { return envBin }
+    if file.exists("/tmp/up-lsp-dap-stage/up2") { return "/tmp/up-lsp-dap-stage/up2" }
+    home = os.env("HOME")
+    if os.platform() == "windows" {
+        la = os.env("LOCALAPPDATA")
+        if la != "" && file.exists(la + "\\up\\bin\\up.exe") { return la + "\\up\\bin\\up.exe" }
+        return "up.exe"
+    }
+    if home != "" && file.exists(home + "/.local/bin/up") { return home + "/.local/bin/up" }
+    return "up"
+}
+
+test "dap: CRLF framing, helpers, and in-process adapter handshake" {
+    assert(dapJsonEscape("a\"b\\c\nd\re\tf") == "a\\\"b\\\\c\\nd\\re\\tf")
+    assert(dapShellQuote("abc") == "'abc'")
+    assert(dapShellQuote("a'b") == "'a'\"'\"'b'")
+    assert(dapBaseName("/a/b/demo.up") == "demo.up")
+    assert(dapBaseName("C:\\src\\demo.up") == "demo.up")
+    assert(dapBaseName("demo.up") == "demo.up")
+
+    bp1 = DapBreakpoint(1, "app.up", 12, "", "x > 0")
+    bp2 = DapBreakpoint(2, "", 0, "compute", "")
+    assert(bp1.toSpec() == "app.up:12 if x > 0")
+    assert(bp2.toSpec() == "compute")
+
+    m1 = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}"
+    m2 = "{\"seq\":2,\"type\":\"request\",\"command\":\"disconnect\"}"
+    f1 = dapFrameMessage(m1)
+    assert(f1 == "Content-Length: " + str(len(m1)) + "\r\n\r\n" + m1)
+    unframed = dapUnframeStream(f1 + dapFrameMessage(m2))
+    assert(len(unframed) == 2 && unframed[0] == m1 && unframed[1] == m2)
+    unframedLf = dapUnframeStream("content-length: " + str(len(m1)) + "\n\n" + m1)
+    assert(len(unframedLf) == 1 && unframedLf[0] == m1)
+
+    rt = dapRuntimeSource()
+    assert(rt.contains("func __udb_pause(") && rt.contains("func __udb_dap_stdout("))
+
+    ad = DapAdapter("", false, false, false, true)
+    ad.addInitBreakSpec("42")
+    ad.addInitBreakSpec("mod.up:10 if i == 2")
+    ad.addInitBreakSpec("worker")
+    assert(ad.buildInitBreakSpecs().contains("mod.up:10 if i == 2"))
+    assert(ad.buildInitBreakSpecs().contains("worker"))
+
+    assert(ad.handleMessage("{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}"))
+    assert(len(ad.outFrames) == 2)
+    assert(ad.outFrames[0].contains("\r\n\r\n") && ad.outFrames[0].contains("supportsConditionalBreakpoints"))
+    assert(ad.outFrames[1].contains("\"event\":\"initialized\""))
+
+    # Missing program error response
+    assert(ad.handleMessage("{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{}}"))
+    assert(ad.outFrames[2].contains("\"success\":false"))
+
+    # Valid launch with watches & trace
+    assert(ad.handleMessage("{\"seq\":3,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"demo.up\",\"cwd\":\".\",\"stopOnEntry\":true,\"trace\":true,\"watches\":[\"x\",\"acc\"]}}"))
+    assert(ad.launched && ad.buildInitWatches() == "x||acc")
+
+    # setBreakpoints replaces breakpoints per source while preserving other files
+    assert(ad.handleMessage("{\"seq\":4,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"demo.up\"},\"breakpoints\":[{\"line\":5,\"condition\":\"x > 1\"},{\"line\":9}]}}"))
+    assert(ad.outFrames[len(ad.outFrames) - 1].contains("\"verified\":true"))
+    assert(ad.handleMessage("{\"seq\":41,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"other.up\"},\"breakpoints\":[{\"line\":3}]}}"))
+    assert(ad.handleMessage("{\"seq\":42,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"other.up\"},\"breakpoints\":[{\"line\":4}]}}"))
+    assert(ad.handleMessage("{\"seq\":5,\"type\":\"request\",\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[{\"name\":\"calc\",\"condition\":\"n > 0\"},{\"name\":\"helper\"}]}}"))
+    assert(ad.handleMessage("{\"seq\":6,\"type\":\"request\",\"command\":\"setExceptionBreakpoints\",\"arguments\":{}}"))
+    assert(ad.handleMessage("{\"seq\":7,\"type\":\"request\",\"command\":\"configurationDone\"}"))
+    assert(ad.configured)
+    assert(ad.handleMessage("{\"seq\":8,\"type\":\"request\",\"command\":\"threads\"}"))
+    assert(ad.handleMessage("{\"seq\":9,\"type\":\"request\",\"command\":\"customPing\"}"))
+    assert(ad.handleMessage("42"))
+    assert(ad.handleMessage("{\"seq\":91,\"type\":\"request\",\"command\":\"attach\",\"arguments\":{\"program\":\"demo.up\"}}"))
+    assert(!ad.handleMessage("{\"seq\":10,\"type\":\"request\",\"command\":\"disconnect\"}"))
+    assert(ad.terminated)
+
+    # Unframe edge cases & empty init break spec
+    assert(len(dapUnframeStream("no headers here")) == 0)
+    assert(len(dapUnframeStream("Content-Length: 99\r\n\r\nhi")) == 0)
+    assert(len(dapUnframeStream("Content-Length: 5")) == 0)
+    ad.addInitBreakSpec("   ")
+
+    # Every emitted frame uses strict CRLF framing
+    for i in range(len(ad.outFrames)) {
+        assert(ad.outFrames[i].startsWith("Content-Length: ") && ad.outFrames[i].contains("\r\n\r\n"))
+    }
+
+    # In-process launchTarget coverage: missing file + non-stopping native execution with bps/watches/trace
+    adMiss = DapAdapter("/tmp/does_not_exist_dap_999.up", true, false, false, true)
+    assert(adMiss.launchTarget() == 1 && adMiss.terminated)
+
+    tmpInproc = file.tempDir().replace("\\", "/") + "/up-dap-inproc-" + str(os.pid())
+    file.mkdirAll(tmpInproc)
+    quickSrc = tmpInproc + "/quick.up"
+    file.writeAll(quickSrc, "func main() {\n    v = 1 + 2\n    f = 2.5\n    ok = true\n    print(\"ok\", v, f, ok)\n}\n")
+    adRun = DapAdapter(quickSrc, true, false, true, true)
+    adRun.addInitBreakSpec("other.up:99")
+    adRun.watches.push("v")
+    assert(adRun.launchTarget() == 0 && adRun.terminated)
+
+    badSrc = tmpInproc + "/bad_syntax.up"
+    file.writeAll(badSrc, "func main( {\n")
+    adBad = DapAdapter(badSrc, true, true, false, true)
+    assert(adBad.launchTarget() != 0 && adBad.terminated)
+    print("")
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + tmpInproc.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + tmpInproc + "'")
+    }
+}
+
+test "dap: end-to-end live native debugging session (breakpoints, stepping, watches, locals, stdout streaming)" {
+    upBin = dapTestFindUpBin()
+    tmpDir = file.tempDir().replace("\\", "/") + "/up-dap-e2e-" + str(os.pid())
+    file.mkdirAll(tmpDir)
+    sample = tmpDir + "/target.up"
+    code = """func stepCalc(n: int) -> int {
+    acc = 0
+    for i in range(n) {
+        acc += i * 2
+    }
+    return acc
+}
+
+func main() {
+    x = 10
+    x = 25
+    total = stepCalc(4)
+    print("dap_out", total, x)
+}
+"""
+    file.writeAll(sample, code)
+
+    sPath = dapJsonEscape(sample)
+    reqs = [
+        "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"upstudio\"}}",
+        "{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"" + sPath + "\",\"stopOnEntry\":true,\"watches\":[\"x\"]}}",
+        "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"" + sPath + "\"},\"breakpoints\":[{\"line\":4,\"condition\":\"i == 2\"}]}}",
+        "{\"seq\":4,\"type\":\"request\",\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[{\"name\":\"stepCalc\"}]}}",
+        "{\"seq\":5,\"type\":\"request\",\"command\":\"configurationDone\"}",
+        # 1. Stopped on entry (main line 10): check threads & stackTrace & next
+        "{\"seq\":6,\"type\":\"request\",\"command\":\"threads\"}",
+        "{\"seq\":7,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":8,\"type\":\"request\",\"command\":\"next\",\"arguments\":{\"threadId\":1}}",
+        # 2. Stopped at line 11 (x = 10): inspect scopes, locals(1001), watches(1002), memory(1003), evaluate
+        "{\"seq\":9,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":0}}",
+        "{\"seq\":10,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1001}}",
+        "{\"seq\":11,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1002}}",
+        "{\"seq\":12,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1003}}",
+        "{\"seq\":13,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"x + 5\",\"context\":\"watch\"}}",
+        "{\"seq\":14,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"mem\",\"context\":\"repl\"}}",
+        "{\"seq\":15,\"type\":\"request\",\"command\":\"pause\",\"arguments\":{\"threadId\":1}}",
+        # 3. Step over line 11 -> x mutates 10 -> 25 (triggers watchpoint console output + stops at line 12!)
+        "{\"seq\":16,\"type\":\"request\",\"command\":\"next\",\"arguments\":{\"threadId\":1}}",
+        # 4. Step into stepCalc() via stepIn
+        "{\"seq\":17,\"type\":\"request\",\"command\":\"stepIn\",\"arguments\":{\"threadId\":1}}",
+        # 5. Continue to conditional breakpoint line 4 (i == 2) inside stepCalc
+        "{\"seq\":18,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":19,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1001}}",
+        # 6. Step out of stepCalc() back to main via stepOut
+        "{\"seq\":20,\"type\":\"request\",\"command\":\"stepOut\",\"arguments\":{\"threadId\":1}}",
+        # 7. Continue to completion -> streams stdout output event, exited, terminated
+        "{\"seq\":21,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":22,\"type\":\"request\",\"command\":\"disconnect\"}"
+    ]
+
+    inBuf = StrBuf()
+    for i in range(len(reqs)) {
+        inBuf.append(dapFrameMessage(reqs[i]))
+    }
+    reqPath = tmpDir + "/dap_session.rpc"
+    file.writeAll(reqPath, inBuf.str())
+
+    cmd = "\"" + upBin + "\" debug --dap < \"" + reqPath + "\""
+    if os.platform() == "windows" {
+        cmd = "call \"" + upBin + "\" debug --dap < \"" + reqPath.replace("/", "\\") + "\""
+    }
+    rawOut = process.capture(cmd)
+    assert(rawOut.startsWith("Content-Length: ") && rawOut.contains("\r\n\r\n"))
+
+    msgs = dapUnframeStream(rawOut)
+    assert(len(msgs) >= 20)
+
+    sawInit = false
+    sawEntry = false
+    sawWatchDelta = false
+    sawBpHit = false
+    sawLocalsX = false
+    sawMemScope = false
+    sawEval15 = false
+    sawStdout = false
+    sawExited = false
+    sawTerminated = false
+    prevSeq = 0
+
+    for i in range(len(msgs)) {
+        obj = json.parse(msgs[i])
+        assert(obj.kind() == "object")
+        sq = obj.get("seq").asInt()
+        assert(sq > prevSeq)
+        prevSeq = sq
+        tp = obj.get("type").asStr()
+        if tp == "event" {
+            ev = obj.get("event").asStr()
+            if ev == "initialized" { sawInit = true }
+            if ev == "stopped" {
+                rs = obj.get("body").get("reason").asStr()
+                if rs == "entry" { sawEntry = true }
+                if rs == "breakpoint" { sawBpHit = true }
+            }
+            if ev == "output" {
+                cat = obj.get("body").get("category").asStr()
+                txt = obj.get("body").get("output").asStr()
+                if cat == "console" && txt.contains("watch x: 10 -> 25") { sawWatchDelta = true }
+                if cat == "stdout" && txt.contains("dap_out 12 25") { sawStdout = true }
+            }
+            if ev == "exited" && obj.get("body").get("exitCode").asInt() == 0 { sawExited = true }
+            if ev == "terminated" { sawTerminated = true }
+        } else if tp == "response" {
+            assert(obj.get("success").asBool())
+            rcmd = obj.get("command").asStr()
+            if rcmd == "variables" && msgs[i].contains("\"name\":\"x\"") && msgs[i].contains("\"value\":\"10\"") {
+                sawLocalsX = true
+            }
+            if rcmd == "variables" && msgs[i].contains("\"name\":\"rssKiB\"") {
+                sawMemScope = true
+            }
+            if rcmd == "evaluate" && obj.get("body").get("result").asStr() == "15" {
+                sawEval15 = true
+            }
+        }
+    }
+
+    assert(sawInit)
+    assert(sawEntry)
+    assert(sawWatchDelta)
+    assert(sawBpHit)
+    assert(sawLocalsX)
+    assert(sawMemScope)
+    assert(sawEval15)
+    assert(sawStdout)
+    assert(sawExited)
+    assert(sawTerminated)
+
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + tmpDir.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + tmpDir + "'")
+    }
+}

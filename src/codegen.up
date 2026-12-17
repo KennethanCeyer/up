@@ -178,6 +178,7 @@ class Codegen {
     wasmSmallIntVars: Map<str, int>
     localConstListLen: Map<str, str>
     debugMode: bool
+    dapMode: bool
     curDebugFn: bool
     traceMode: bool
     curTraceFn: bool
@@ -269,6 +270,7 @@ class Codegen {
         this.wasmSmallIntVars = Map<str, int>()
         this.localConstListLen = Map<str, str>()
         this.debugMode = false
+        this.dapMode = false
         this.curDebugFn = false
         this.traceMode = false
         this.curTraceFn = false
@@ -2509,7 +2511,7 @@ entry:
         this.roDerefCache = Map<str, str>()
 
         needsSc = this.opt.needsFuncScope(fn.s1)
-        if (this.debugMode && fn.s1 == "__udb_pause") || (this.traceMode && fn.s1 == "__udb_trace_flush") {
+        if (this.debugMode && fn.s1 == "__udb_pause") || (this.dapMode && (fn.s1 == "__udb_dap_stdout" || fn.s1 == "__udb_dap_finish")) || (this.traceMode && fn.s1 == "__udb_trace_flush") {
             needsSc = true
         }
         if needsSc {
@@ -2554,6 +2556,9 @@ entry:
             }
             if this.traceMode && this.curIsMainFn {
                 this.emit("call void @u___udb_trace_flush()")
+            }
+            if this.dapMode && this.curIsMainFn {
+                this.emit("call void @u___udb_dap_finish()")
             }
             if fn.s2 == "nil" {
                 this.emit("ret void")
@@ -5220,6 +5225,9 @@ entry:
                 }
                 if this.traceMode && this.curIsMainFn {
                     this.emit("call void @u___udb_trace_flush()")
+                }
+                if this.dapMode && this.curIsMainFn {
+                    this.emit("call void @u___udb_dap_finish()")
                 }
                 this.emit("ret void")
             } else {
@@ -7952,6 +7960,45 @@ entry:
             name = this.canonName(name)
         }
         if name == "print" {
+            if this.dapMode && this.curDebugFn {
+                acc = this.internStr("")
+                spSym = this.internStr(" ")
+                for i in range(len(n.kids)) {
+                    if i > 0 {
+                        tSp = this.nextTmp()
+                        this.emit(tSp + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + spSym + ")")
+                        acc = tSp
+                    }
+                    av = this.emitExpr(n.kids[i])
+                    at = this.stripOpt(this.lastType)
+                    sv = av
+                    if at != "str" {
+                        sv = this.nextTmp()
+                        if at == "bool" {
+                            b8 = this.nextTmp()
+                            this.emit(b8 + " = zext i1 " + av + " to i8")
+                            this.emit(sv + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+                        } else if upIsFloatType(at) {
+                            this.emit(sv + " = call ptr @up_float_to_str(double " + av + ")")
+                        } else if at == "Ptr" {
+                            pi = this.nextTmp()
+                            this.emit(pi + " = ptrtoint ptr " + av + " to i64")
+                            this.emit(sv + " = call ptr @up_int_to_str(i64 " + pi + ")")
+                        } else {
+                            this.emit(sv + " = call ptr @up_int_to_str(i64 " + av + ")")
+                        }
+                    }
+                    tCat = this.nextTmp()
+                    this.emit(tCat + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + sv + ")")
+                    acc = tCat
+                }
+                nlSym = this.internStr("\n")
+                outS = this.nextTmp()
+                this.emit(outS + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + nlSym + ")")
+                this.emit("call void @u___udb_dap_stdout(ptr " + outS + ")")
+                this.lastType = "nil"
+                return "0"
+            }
             for i in range(len(n.kids)) {
                 if i > 0 { this.emit("call void @up_print_space()") }
                 av = this.emitExpr(n.kids[i])

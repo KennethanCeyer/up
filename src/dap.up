@@ -1,0 +1,1235 @@
+# Self-hosted Debug Adapter Protocol (DAP) JSON-RPC 1.x server (`up debug --dap`)
+# Provides real-time streaming of breakpoints, stepping, watches, locals, memory scopes,
+# and program stdout over strict `Content-Length` + CRLF (`\r\n\r\n`) framing.
+
+import c
+import os
+import io
+import file
+import json
+import crypto
+import process
+import compCacheDir, compBuildDebugDap, compHostPlatform from compiler
+
+@c.extern(sym = "read")
+func dapPosixRead(fd: int32, buf: Ptr, count: int) -> int
+
+## Escape a string for safe JSON literal embedding.
+func dapJsonEscape(s: str) -> str {
+    sb = StrBuf()
+    for ch in s {
+        if ch == "\"" { sb.append("\\\"") }
+        else if ch == "\\" { sb.append("\\\\") }
+        else if ch == "\n" { sb.append("\\n") }
+        else if ch == "\r" { sb.append("\\r") }
+        else if ch == "\t" { sb.append("\\t") }
+        else { sb.append(ch) }
+    }
+    return sb.str()
+}
+
+## Wrap a DAP JSON payload with strict `Content-Length` + CRLF (`\r\n\r\n`) framing.
+func dapFrameMessage(payload: str) -> str {
+    return "Content-Length: " + str(len(payload)) + "\r\n\r\n" + payload
+}
+
+## Emit a strictly CRLF-framed DAP message to stdout and flush immediately.
+func dapSendRaw(payload: str) {
+    io.print(dapFrameMessage(payload))
+    io.flush()
+}
+
+## Unframe one or more `Content-Length` + `\r\n\r\n` DAP messages from a raw stream.
+func dapUnframeStream(raw: str) -> List<str> {
+    out = List<str>()
+    n = len(raw)
+    pos = 0
+    while pos < n {
+        rem = raw.readN(pos, n - pos).toStr()
+        hdrRel = rem.toLower().indexOf("content-length:")
+        if hdrRel < 0 { break }
+        hdrPos = pos + hdrRel
+        afterHdr = raw.readN(hdrPos, n - hdrPos).toStr()
+        sepRel = afterHdr.indexOf("\r\n\r\n")
+        sepLen = 4
+        sepLf = afterHdr.indexOf("\n\n")
+        if sepLf >= 0 && (sepRel < 0 || sepLf < sepRel) {
+            sepRel = sepLf
+            sepLen = 2
+        }
+        if sepRel < 0 { break }
+        hdrBlock = afterHdr.readN(0, sepRel).toStr()
+        hdrLines = hdrBlock.split("\n")
+        clen = -1
+        for hi in range(len(hdrLines)) {
+            hl = hdrLines[hi].trim()
+            if hl.toLower().startsWith("content-length:") {
+                clen = hl.readN(15, len(hl) - 15).toStr().trim().toInt()
+            }
+        }
+        bodyStart = hdrPos + sepRel + sepLen
+        if clen <= 0 || bodyStart + clen > n { break }
+        out.push(raw.readN(bodyStart, clen).toStr())
+        pos = bodyStart + clen
+    }
+    return out
+}
+
+## Read a single DAP JSON payload from fd 0 without over-reading past the frame boundary.
+func dapReadFrameUnbuffered() -> str {
+    io.flush()
+    bMem = c.alloc(1)
+    clen = -1
+    while true {
+        lineBuf = StrBuf()
+        gotAny = false
+        while true {
+            nr = dapPosixRead(0 as int32, bMem.ptr(), 1)
+            if nr <= 0 {
+                if !gotAny {
+                    if clen >= 0 { break }
+                    return ""
+                }
+                break
+            }
+            gotAny = true
+            b = int(bMem.ptr().readU8(0))
+            if b == 10 { break }
+            if b != 13 { lineBuf.appendByte(byte(b)) }
+        }
+        if !gotAny {
+            if clen >= 0 { break }
+            return ""
+        }
+        line = lineBuf.str().trim()
+        if line == "" {
+            if clen >= 0 { break }
+            continue
+        }
+        if line.toLower().startsWith("content-length:") {
+            clen = line.readN(15, len(line) - 15).toStr().trim().toInt()
+        }
+    }
+    if clen <= 0 { return "" }
+    bodyBuf = StrBuf()
+    i = 0
+    while i < clen {
+        nr = dapPosixRead(0 as int32, bMem.ptr(), 1)
+        if nr <= 0 { break }
+        bodyBuf.appendByte(byte(int(bMem.ptr().readU8(0))))
+        i += 1
+    }
+    return bodyBuf.str()
+}
+
+## Quote a shell argument safely for POSIX `/bin/sh -c`.
+func dapShellQuote(s: str) -> str {
+    sb = StrBuf()
+    sb.append("'")
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 39 {
+            sb.append("'\"'\"'")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    sb.append("'")
+    return sb.str()
+}
+
+## Extract basename from a POSIX or Windows file path.
+func dapBaseName(p: str) -> str {
+    norm = p.replace("\\", "/")
+    n = len(norm)
+    i = n - 1
+    while i >= 0 {
+        if norm.byteAt(i) == 47 {
+            return norm.readN(i + 1, n - (i + 1)).toStr()
+        }
+        i -= 1
+    }
+    return norm
+}
+
+## Registered DAP source or function breakpoint.
+class DapBreakpoint {
+    id: int
+    file: str
+    line: int
+    fn: str
+    cond: str
+
+    func init(id: int, file: str, line: int, fn: str, cond: str) {
+        this.id = id
+        this.file = file
+        this.line = line
+        this.fn = fn
+        this.cond = cond
+    }
+
+    func toSpec() -> str {
+        base = this.fn
+        if this.line > 0 {
+            base = this.file + ":" + str(this.line)
+        }
+        if this.cond != "" {
+            return base + " if " + this.cond
+        }
+        return base
+    }
+}
+
+## Return the self-hosted in-process DAP runtime source injected into debugged native binaries.
+func dapRuntimeSource() -> str {
+    return """
+@c.extern(sym = "read")
+func __udb_dap_raw_read(fd: int32, buf: Ptr, count: int) -> int
+
+func __udb_is_digits(s: str) -> bool {
+    if len(s) == 0 { return false }
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b < 48 || b > 57 { return false }
+    }
+    return true
+}
+
+func __udb_is_int(s: str) -> bool {
+    if len(s) == 0 { return false }
+    st = 0
+    if s.byteAt(0) == 45 {
+        if len(s) == 1 { return false }
+        st = 1
+    }
+    for i in range(st, len(s)) {
+        b = s.byteAt(i)
+        if b < 48 || b > 57 { return false }
+    }
+    return true
+}
+
+func __udb_is_float(s: str) -> bool {
+    if !s.contains(".") { return false }
+    st = 0
+    if len(s) > 0 && s.byteAt(0) == 45 { st = 1 }
+    dots = 0
+    digs = 0
+    for i in range(st, len(s)) {
+        b = s.byteAt(i)
+        if b == 46 { dots += 1 }
+        else if b >= 48 && b <= 57 { digs += 1 }
+        else { return false }
+    }
+    return dots == 1 && digs > 0
+}
+
+func __udb_basename(p: str) -> str {
+    norm = p.replace("\\\\", "/")
+    n = len(norm)
+    i = n - 1
+    while i >= 0 {
+        if norm.byteAt(i) == 47 { return norm.readN(i + 1, n - (i + 1)).toStr() }
+        i -= 1
+    }
+    return norm
+}
+
+func __udb_file_match(bpFile: str, curFile: str) -> bool {
+    if bpFile == "" || bpFile == curFile { return true }
+    bn = bpFile.replace("\\\\", "/")
+    cn = curFile.replace("\\\\", "/")
+    if bn == cn || cn.endsWith("/" + bn) { return true }
+    return __udb_basename(bn) == __udb_basename(cn)
+}
+
+func __udb_dap_esc(s: str) -> str {
+    sb = StrBuf()
+    for ch in s {
+        if ch == "\\"" { sb.append("\\\\\\"") }
+        else if ch == "\\\\" { sb.append("\\\\\\\\") }
+        else if ch == "\\n" { sb.append("\\\\n") }
+        else if ch == "\\r" { sb.append("\\\\r") }
+        else if ch == "\\t" { sb.append("\\\\t") }
+        else { sb.append(ch) }
+    }
+    return sb.str()
+}
+
+func __udb_dap_next_seq() -> int {
+    cur = __udb_get_state(10)
+    if cur <= 0 { cur = 1 }
+    __udb_set_state(10, cur + 1)
+    return cur
+}
+
+func __udb_dap_send(payload: str) -> nil {
+    hdr = "Content-Length: " + str(len(payload)) + "\\r\\n\\r\\n"
+    io.print(hdr + payload)
+    io.flush()
+}
+
+func __udb_dap_event(evName: str, bodyJson: str) -> nil {
+    s = __udb_dap_next_seq()
+    if bodyJson == "" {
+        __udb_dap_send("{\\"seq\\":" + str(s) + ",\\"type\\":\\"event\\",\\"event\\":\\"" + __udb_dap_esc(evName) + "\\"}")
+    } else {
+        __udb_dap_send("{\\"seq\\":" + str(s) + ",\\"type\\":\\"event\\",\\"event\\":\\"" + __udb_dap_esc(evName) + "\\",\\"body\\":" + bodyJson + "}")
+    }
+}
+
+func __udb_dap_resp(reqSeq: int, cmd: str, ok: bool, bodyJson: str, errMsg: str) -> nil {
+    s = __udb_dap_next_seq()
+    okS = "true"
+    if !ok { okS = "false" }
+    sb = StrBuf()
+    sb.append("{\\"seq\\":" + str(s) + ",\\"type\\":\\"response\\",\\"request_seq\\":" + str(reqSeq) + ",\\"success\\":" + okS + ",\\"command\\":\\"" + __udb_dap_esc(cmd) + "\\"")
+    if !ok && errMsg != "" {
+        sb.append(",\\"message\\":\\"" + __udb_dap_esc(errMsg) + "\\"")
+    }
+    if bodyJson != "" {
+        sb.append(",\\"body\\":" + bodyJson)
+    }
+    sb.append("}")
+    __udb_dap_send(sb.str())
+}
+
+func __udb_dap_save_seq() -> nil {
+    sf = os.env("UP_UDB_DAP_SEQ_FILE")
+    if sf != "" {
+        cur = __udb_get_state(10)
+        if cur <= 0 { cur = 1 }
+        file.writeAll(sf, str(cur))
+    }
+}
+
+func __udb_dap_stdout(msg: str) -> nil {
+    if __udb_get_state(0) == 0 {
+        initSeq = os.env("UP_UDB_DAP_SEQ")
+        if __udb_is_digits(initSeq) && initSeq.toInt() > 0 {
+            __udb_set_state(10, initSeq.toInt())
+        }
+    }
+    __udb_dap_event("output", "{\\"category\\":\\"stdout\\",\\"output\\":\\"" + __udb_dap_esc(msg) + "\\"}")
+}
+
+func __udb_dap_finish() -> nil {
+    __udb_dap_save_seq()
+}
+
+func __udb_dap_read_frame() -> str {
+    io.flush()
+    bMem = c.alloc(1)
+    clen = -1
+    while true {
+        lineBuf = StrBuf()
+        gotAny = false
+        while true {
+            nr = __udb_dap_raw_read(0 as int32, bMem.ptr(), 1)
+            if nr <= 0 {
+                if !gotAny {
+                    if clen >= 0 { break }
+                    return ""
+                }
+                break
+            }
+            gotAny = true
+            b = int(bMem.ptr().readU8(0))
+            if b == 10 { break }
+            if b != 13 { lineBuf.appendByte(byte(b)) }
+        }
+        if !gotAny {
+            if clen >= 0 { break }
+            return ""
+        }
+        line = lineBuf.str().trim()
+        if line == "" {
+            if clen >= 0 { break }
+            continue
+        }
+        if line.toLower().startsWith("content-length:") {
+            clen = line.readN(15, len(line) - 15).toStr().trim().toInt()
+        }
+    }
+    if clen <= 0 { return "" }
+    bodyBuf = StrBuf()
+    i = 0
+    while i < clen {
+        nr = __udb_dap_raw_read(0 as int32, bMem.ptr(), 1)
+        if nr <= 0 { break }
+        bodyBuf.appendByte(byte(int(bMem.ptr().readU8(0))))
+        i += 1
+    }
+    return bodyBuf.str()
+}
+
+func __udb_fmt_handle(ty: str, h: int, ex: int) -> str {
+    if h == 0 { return "nil" }
+    hx = "0x" + format("{:x}", h)
+    if ty.startsWith("List<") || ty.startsWith("Array[") {
+        if ex < 0 { return "[freed handle=" + hx + "]" }
+        return "[len=" + str(ex) + ", handle=" + hx + ", alive]"
+    }
+    if ty.startsWith("Map<") || ty.startsWith("Set<") {
+        if ex < 0 { return "{freed handle=" + hx + "}" }
+        return "{len=" + str(ex) + ", handle=" + hx + ", alive}"
+    }
+    st = "freed"
+    if ex != 0 { st = "alive" }
+    return "<" + ty + " handle=" + hx + " " + st + ">"
+}
+
+func __udb_find_var(name: str) -> int {
+    vc = __udb_var_count()
+    for i in range(vc) {
+        if __udb_var_name(i) == name { return i }
+    }
+    return -1
+}
+
+func __udb_var_val_str(idx: int) -> str {
+    k = __udb_var_kind(idx)
+    if k == 0 { return str(__udb_var_i64(idx)) }
+    if k == 1 { return str(__udb_var_f64(idx)) }
+    if k == 2 {
+        if __udb_var_i64(idx) != 0 { return "true" }
+        return "false"
+    }
+    if k == 3 { return "\\"" + __udb_var_ptr(idx) + "\\"" }
+    return __udb_fmt_handle(__udb_var_type(idx), __udb_var_i64(idx), __udb_var_extra(idx))
+}
+
+func __udb_eval_atom(raw: str) -> str {
+    e = raw.trim()
+    if e == "" { return "<empty>" }
+    if e == "true" || e == "false" || e == "nil" { return e }
+    if len(e) >= 2 && e.startsWith("\\"") && e.endsWith("\\"") { return e }
+    if __udb_is_int(e) || __udb_is_float(e) { return e }
+    if e.startsWith("len(") && e.endsWith(")") {
+        inner = e.readN(4, len(e) - 5).toStr().trim()
+        idx = __udb_find_var(inner)
+        if idx < 0 { return "<undefined: " + inner + ">" }
+        if __udb_var_kind(idx) == 3 { return str(len(__udb_var_ptr(idx))) }
+        if __udb_var_kind(idx) == 4 { return str(__udb_var_extra(idx)) }
+        return "<len unsupported>"
+    }
+    if e.startsWith("is_alive(") && e.endsWith(")") {
+        inner = e.readN(9, len(e) - 10).toStr().trim()
+        idx = __udb_find_var(inner)
+        if idx < 0 { return "<undefined: " + inner + ">" }
+        if __udb_var_kind(idx) == 4 {
+            ty = __udb_var_type(idx)
+            ex = __udb_var_extra(idx)
+            if ty.startsWith("List<") || ty.startsWith("Array[") || ty.startsWith("Map<") || ty.startsWith("Set<") {
+                if ex >= 0 { return "true" }
+                return "false"
+            }
+            if ex != 0 { return "true" }
+            return "false"
+        }
+        return "true"
+    }
+    idx = __udb_find_var(e)
+    if idx < 0 { return "<undefined: " + e + ">" }
+    return __udb_var_val_str(idx)
+}
+
+func __udb_find_op(s: str, op: str) -> int {
+    inQ = false
+    n = len(s)
+    on = len(op)
+    i = 0
+    while i + on <= n {
+        if s.byteAt(i) == 34 { inQ = !inQ }
+        if !inQ && i > 0 && s.readN(i, on).toStr() == op { return i }
+        i += 1
+    }
+    return -1
+}
+
+func __udb_eval(raw: str) -> str {
+    e = raw.trim()
+    cmps = ["==", "!=", "<=", ">=", "<", ">"]
+    for ci in range(len(cmps)) {
+        op = cmps[ci]
+        pos = __udb_find_op(e, op)
+        if pos > 0 {
+            lv = __udb_eval(e.readN(0, pos).toStr())
+            rv = __udb_eval(e.readN(pos + len(op), len(e) - (pos + len(op))).toStr())
+            if lv.startsWith("<") || rv.startsWith("<") { return "false" }
+            if (__udb_is_int(lv) || __udb_is_float(lv)) && (__udb_is_int(rv) || __udb_is_float(rv)) {
+                lf = lv.toFloat()
+                rf = rv.toFloat()
+                res = false
+                if op == "==" { res = lf == rf }
+                else if op == "!=" { res = lf != rf }
+                else if op == "<=" { res = lf <= rf }
+                else if op == ">=" { res = lf >= rf }
+                else if op == "<" { res = lf < rf }
+                else if op == ">" { res = lf > rf }
+                if res { return "true" }
+                return "false"
+            }
+            if op == "==" {
+                if lv == rv { return "true" }
+                return "false"
+            }
+            if op == "!=" {
+                if lv != rv { return "true" }
+                return "false"
+            }
+            return "false"
+        }
+    }
+    aops = ["+", "-", "*", "/", "%"]
+    for ai in range(len(aops)) {
+        op = aops[ai]
+        pos = __udb_find_op(e, " " + op + " ")
+        if pos > 0 {
+            lv = __udb_eval(e.readN(0, pos).toStr())
+            rv = __udb_eval(e.readN(pos + 3, len(e) - (pos + 3)).toStr())
+            if __udb_is_int(lv) && __udb_is_int(rv) {
+                li = lv.toInt()
+                ri = rv.toInt()
+                if op == "+" { return str(li + ri) }
+                if op == "-" { return str(li - ri) }
+                if op == "*" { return str(li * ri) }
+                if op == "/" {
+                    if ri == 0 { return "<division by zero>" }
+                    return str(li / ri)
+                }
+                if op == "%" {
+                    if ri == 0 { return "<modulo by zero>" }
+                    return str(li % ri)
+                }
+            }
+            if (__udb_is_int(lv) || __udb_is_float(lv)) && (__udb_is_int(rv) || __udb_is_float(rv)) {
+                lf = lv.toFloat()
+                rf = rv.toFloat()
+                if op == "+" { return str(lf + rf) }
+                if op == "-" { return str(lf - rf) }
+                if op == "*" { return str(lf * rf) }
+                if op == "/" {
+                    if rf == 0.0 { return "<division by zero>" }
+                    return str(lf / rf)
+                }
+            }
+        }
+    }
+    return __udb_eval_atom(e)
+}
+
+func __udb_eval_cond(cond: str) -> bool {
+    if cond.trim() == "" { return true }
+    v = __udb_eval(cond)
+    if v == "false" || v == "0" || v == "0.0" || v == "nil" || v == "\\"\\"" || v.startsWith("<") { return false }
+    return true
+}
+
+func __udb_add_bp_spec(specRaw: str, curFile: str) -> nil {
+    s = specRaw.trim()
+    if s == "" { return }
+    cond = ""
+    ifPos = s.indexOf(" if ")
+    if ifPos >= 0 {
+        cond = s.readN(ifPos + 4, len(s) - (ifPos + 4)).toStr().trim()
+        s = s.readN(0, ifPos).toStr().trim()
+    }
+    bfile = ""
+    bline = 0
+    bfn = ""
+    if __udb_is_digits(s) {
+        bfile = curFile
+        bline = s.toInt()
+    } else if s.contains(":") {
+        cp = s.lastIndexOf(":")
+        bfile = s.readN(0, cp).toStr().trim()
+        lp = s.readN(cp + 1, len(s) - (cp + 1)).toStr().trim()
+        if !__udb_is_digits(lp) { return }
+        bline = lp.toInt()
+    } else {
+        bfn = s
+    }
+    _ = __udb_bp_add(bfile, bline, bfn, cond)
+}
+
+func __udb_ensure_watch(expr: str) -> nil {
+    ex = expr.trim()
+    if ex == "" { return }
+    wc = __udb_wp_count()
+    for wi in range(wc) {
+        if __udb_wp_active(wi) != 0 && __udb_wp_var(wi) == ex { return }
+    }
+    wid = __udb_wp_add(ex)
+    curVal = __udb_eval(ex)
+    if !curVal.startsWith("<undefined") {
+        __udb_wp_set_last(wid - 1, curVal)
+    }
+}
+
+func __udb_pause(curFile: str, curLine: int, live: int, strLive: int, scopeTop: int) -> nil {
+    if __udb_get_state(1) != 0 { return }
+    __udb_set_state(1, 1)
+    depth = __udb_depth()
+    curFn = "<main>"
+    if depth > 0 { curFn = __udb_frame_fn(depth - 1) }
+    justEnt = __udb_get_state(5)
+    __udb_set_state(5, 0)
+    reason = ""
+    desc = ""
+    hitBpId = 0
+    shouldStop = false
+
+    if __udb_get_state(0) == 0 {
+        __udb_set_state(0, 1)
+        initSeq = os.env("UP_UDB_DAP_SEQ")
+        if __udb_is_digits(initSeq) && initSeq.toInt() > 0 && __udb_get_state(10) <= 0 {
+            __udb_set_state(10, initSeq.toInt())
+        }
+        __udb_set_state(6, live)
+        __udb_set_state(7, strLive)
+        __udb_set_state(8, live)
+        __udb_set_state(9, strLive)
+        initBps = os.env("UP_UDB_INIT_BREAK")
+        if initBps != "" {
+            bparts = initBps.split("||")
+            for bi in range(len(bparts)) {
+                if bparts[bi].trim() != "" {
+                    __udb_add_bp_spec(bparts[bi], curFile)
+                }
+            }
+        }
+        initWs = os.env("UP_UDB_INIT_WATCH")
+        if initWs != "" {
+            wparts = initWs.split("||")
+            for wi in range(len(wparts)) {
+                if wparts[wi].trim() != "" {
+                    __udb_ensure_watch(wparts[wi])
+                }
+            }
+        }
+        if os.env("UP_UDB_TRACE") == "1" {
+            __udb_tr_set(1)
+        }
+        if os.env("UP_UDB_NO_STOP_ENTRY") == "1" {
+            __udb_set_state(2, 0)
+        } else {
+            reason = "entry"
+            desc = "Paused on entry"
+            shouldStop = true
+        }
+    }
+
+    # Check stepping modes
+    mode = __udb_get_state(2)
+    td = __udb_get_state(3)
+    if !shouldStop {
+        if mode == 1 { shouldStop = true; reason = "step"; desc = "Paused on stepIn" }
+        else if mode == 2 && depth <= td { shouldStop = true; reason = "step"; desc = "Paused on next" }
+        else if mode == 3 && depth < td { shouldStop = true; reason = "step"; desc = "Paused on stepOut" }
+    }
+
+    # Check breakpoints
+    bc = __udb_bp_count()
+    for bi in range(bc) {
+        if __udb_bp_active(bi) == 0 { continue }
+        bl = __udb_bp_line(bi)
+        matched = false
+        if bl > 0 {
+            if bl == curLine && __udb_file_match(__udb_bp_file(bi), curFile) { matched = true }
+        } else if justEnt != 0 {
+            if __udb_bp_fn(bi) == curFn { matched = true }
+        }
+        if matched {
+            cond = __udb_bp_cond(bi)
+            if __udb_eval_cond(cond) {
+                __udb_bp_inc_hit(bi)
+                shouldStop = true
+                reason = "breakpoint"
+                desc = "Breakpoint " + str(bi + 1) + " hit"
+                hitBpId = bi + 1
+            }
+        }
+    }
+
+    # Check watches / watchpoints
+    wc = __udb_wp_count()
+    for wi in range(wc) {
+        if __udb_wp_active(wi) == 0 { continue }
+        wexpr = __udb_wp_var(wi)
+        curVal = __udb_eval(wexpr)
+        if !curVal.startsWith("<undefined") {
+            oldVal = __udb_wp_last(wi)
+            if oldVal == "" {
+                __udb_wp_set_last(wi, curVal)
+            } else if oldVal != curVal {
+                __udb_dap_event("output", "{\\"category\\":\\"console\\",\\"output\\":\\"watch " + __udb_dap_esc(wexpr) + ": " + __udb_dap_esc(oldVal) + " -> " + __udb_dap_esc(curVal) + "\\\\n\\"}")
+                shouldStop = true
+                if reason == "" {
+                    reason = "data breakpoint"
+                    desc = "Watch changed: " + wexpr + " (" + oldVal + " -> " + curVal + ")"
+                }
+                __udb_wp_set_last(wi, curVal)
+            }
+        }
+    }
+
+    if !shouldStop {
+        __udb_set_state(1, 0)
+        return
+    }
+
+    # Stream stopped event immediately
+    stopBody = StrBuf()
+    stopBody.append("{\\"reason\\":\\"" + __udb_dap_esc(reason) + "\\",\\"description\\":\\"" + __udb_dap_esc(desc) + "\\",\\"threadId\\":1,\\"allThreadsStopped\\":true,\\"text\\":\\"" + __udb_dap_esc(curFn + "() at " + __udb_basename(curFile) + ":" + str(curLine)) + "\\"")
+    if hitBpId > 0 {
+        stopBody.append(",\\"hitBreakpointIds\\":[" + str(hitBpId) + "]")
+    }
+    stopBody.append("}")
+    __udb_dap_event("stopped", stopBody.str())
+
+    # Live DAP request loop while paused
+    while true {
+        frame = __udb_dap_read_frame()
+        if frame == "" {
+            __udb_dap_save_seq()
+            os.exit(0)
+        }
+        req = json.parse(frame)
+        if req.kind() != "object" { continue }
+        reqSeq = 0
+        if req.has("seq") { reqSeq = req.get("seq").asInt() }
+        cmd = ""
+        if req.has("command") { cmd = req.get("command").asStr() }
+        hasArgs = req.has("arguments") && req.get("arguments").kind() == "object"
+
+        if cmd == "threads" {
+            __udb_dap_resp(reqSeq, cmd, true, "{\\"threads\\":[{\\"id\\":1,\\"name\\":\\"main\\"}]}", "")
+        } else if cmd == "stackTrace" {
+            fBuf = StrBuf()
+            fBuf.append("{\\"stackFrames\\":[")
+            fi = depth - 1
+            num = 0
+            while fi >= 0 {
+                if num > 0 { fBuf.append(",") }
+                ff = __udb_frame_file(fi)
+                fln = __udb_frame_line(fi)
+                ffn = __udb_frame_fn(fi)
+                fBuf.append("{\\"id\\":" + str(num) + ",\\"name\\":\\"" + __udb_dap_esc(ffn) + "\\",\\"source\\":{\\"name\\":\\"" + __udb_dap_esc(__udb_basename(ff)) + "\\",\\"path\\":\\"" + __udb_dap_esc(ff) + "\\"},\\"line\\":" + str(fln) + ",\\"column\\":1}")
+                fi -= 1
+                num += 1
+            }
+            fBuf.append("],\\"totalFrames\\":" + str(num) + "}")
+            __udb_dap_resp(reqSeq, cmd, true, fBuf.str(), "")
+        } else if cmd == "scopes" {
+            scJson = "{\\"scopes\\":[{\\"name\\":\\"Locals\\",\\"presentationHint\\":\\"locals\\",\\"variablesReference\\":1001,\\"expensive\\":false},{\\"name\\":\\"Watches\\",\\"variablesReference\\":1002,\\"expensive\\":false},{\\"name\\":\\"Memory & Runtime\\",\\"variablesReference\\":1003,\\"expensive\\":false}]}"
+            __udb_dap_resp(reqSeq, cmd, true, scJson, "")
+        } else if cmd == "variables" {
+            vref = 1001
+            if hasArgs && req.get("arguments").has("variablesReference") {
+                vref = req.get("arguments").get("variablesReference").asInt()
+            }
+            vBuf = StrBuf()
+            vBuf.append("{\\"variables\\":[")
+            vcnt = 0
+            if vref == 1001 {
+                vc = __udb_var_count()
+                for vi in range(vc) {
+                    if vcnt > 0 { vBuf.append(",") }
+                    vn = __udb_var_name(vi)
+                    vt = __udb_var_type(vi)
+                    vv = __udb_var_val_str(vi)
+                    vBuf.append("{\\"name\\":\\"" + __udb_dap_esc(vn) + "\\",\\"value\\":\\"" + __udb_dap_esc(vv) + "\\",\\"type\\":\\"" + __udb_dap_esc(vt) + "\\",\\"variablesReference\\":0}")
+                    vcnt += 1
+                }
+            } else if vref == 1002 {
+                wc2 = __udb_wp_count()
+                for wi in range(wc2) {
+                    if __udb_wp_active(wi) == 0 { continue }
+                    wexpr = __udb_wp_var(wi)
+                    wval = __udb_eval(wexpr)
+                    if vcnt > 0 { vBuf.append(",") }
+                    vBuf.append("{\\"name\\":\\"" + __udb_dap_esc(wexpr) + "\\",\\"value\\":\\"" + __udb_dap_esc(wval) + "\\",\\"type\\":\\"watch\\",\\"variablesReference\\":0}")
+                    vcnt += 1
+                }
+            } else if vref == 1003 {
+                rssKb = os.rssBytes() / 1024
+                vBuf.append("{\\"name\\":\\"liveObjects\\",\\"value\\":\\"" + str(live) + "\\",\\"type\\":\\"int\\",\\"variablesReference\\":0},")
+                vBuf.append("{\\"name\\":\\"liveStrings\\",\\"value\\":\\"" + str(strLive) + "\\",\\"type\\":\\"int\\",\\"variablesReference\\":0},")
+                vBuf.append("{\\"name\\":\\"scopeDepth\\",\\"value\\":\\"" + str(scopeTop + 1) + "\\",\\"type\\":\\"int\\",\\"variablesReference\\":0},")
+                vBuf.append("{\\"name\\":\\"rssKiB\\",\\"value\\":\\"" + str(rssKb) + "\\",\\"type\\":\\"int\\",\\"variablesReference\\":0},")
+                vBuf.append("{\\"name\\":\\"traceEvents\\",\\"value\\":\\"" + str(__udb_tr_count()) + "\\",\\"type\\":\\"int\\",\\"variablesReference\\":0}")
+            }
+            vBuf.append("]}")
+            __udb_dap_resp(reqSeq, cmd, true, vBuf.str(), "")
+        } else if cmd == "evaluate" {
+            expr = ""
+            ectx = "repl"
+            if hasArgs {
+                ag = req.get("arguments")
+                if ag.has("expression") { expr = ag.get("expression").asStr().trim() }
+                if ag.has("context") { ectx = ag.get("context").asStr() }
+            }
+            resVal = ""
+            resTy = "str"
+            if ectx == "repl" && expr.startsWith("watch ") {
+                wex = expr.readN(6, len(expr) - 6).toStr().trim()
+                __udb_ensure_watch(wex)
+                resVal = "watching " + wex + " = " + __udb_eval(wex)
+            } else if ectx == "repl" && expr == "mem" {
+                resVal = "objects=" + str(live) + ", strings=" + str(strLive) + ", scopes=" + str(scopeTop + 1) + ", rssKiB=" + str(os.rssBytes() / 1024)
+            } else {
+                if ectx == "watch" { __udb_ensure_watch(expr) }
+                resVal = __udb_eval(expr)
+                vidx = __udb_find_var(expr)
+                if vidx >= 0 { resTy = __udb_var_type(vidx) }
+            }
+            __udb_dap_resp(reqSeq, cmd, true, "{\\"result\\":\\"" + __udb_dap_esc(resVal) + "\\",\\"type\\":\\"" + __udb_dap_esc(resTy) + "\\",\\"variablesReference\\":0}", "")
+        } else if cmd == "setBreakpoints" {
+            srcPath = curFile
+            if hasArgs && req.get("arguments").has("source") {
+                so = req.get("arguments").get("source")
+                if so.has("path") && so.get("path").asStr() != "" { srcPath = so.get("path").asStr() }
+            }
+            bcOld = __udb_bp_count()
+            for bi in range(bcOld) {
+                if __udb_bp_active(bi) != 0 && __udb_bp_line(bi) > 0 && __udb_file_match(__udb_bp_file(bi), srcPath) {
+                    _ = __udb_bp_del(bi + 1)
+                }
+            }
+            bpBuf = StrBuf()
+            bpBuf.append("{\\"breakpoints\\":[")
+            bCnt = 0
+            if hasArgs && req.get("arguments").has("breakpoints") {
+                arr = req.get("arguments").get("breakpoints")
+                for bi in range(arr.len()) {
+                    item = arr.at(bi)
+                    ln = item.get("line").asInt()
+                    cond = ""
+                    if item.has("condition") { cond = item.get("condition").asStr() }
+                    bid = __udb_bp_add(srcPath, ln, "", cond)
+                    if bCnt > 0 { bpBuf.append(",") }
+                    bpBuf.append("{\\"id\\":" + str(bid) + ",\\"verified\\":true,\\"line\\":" + str(ln) + ",\\"source\\":{\\"path\\":\\"" + __udb_dap_esc(srcPath) + "\\"}}")
+                    bCnt += 1
+                }
+            }
+            bpBuf.append("]}")
+            __udb_dap_resp(reqSeq, cmd, true, bpBuf.str(), "")
+        } else if cmd == "setFunctionBreakpoints" {
+            bcOld = __udb_bp_count()
+            for bi in range(bcOld) {
+                if __udb_bp_active(bi) != 0 && __udb_bp_line(bi) == 0 {
+                    _ = __udb_bp_del(bi + 1)
+                }
+            }
+            bpBuf = StrBuf()
+            bpBuf.append("{\\"breakpoints\\":[")
+            bCnt = 0
+            if hasArgs && req.get("arguments").has("breakpoints") {
+                arr = req.get("arguments").get("breakpoints")
+                for bi in range(arr.len()) {
+                    item = arr.at(bi)
+                    fnm = item.get("name").asStr()
+                    cond = ""
+                    if item.has("condition") { cond = item.get("condition").asStr() }
+                    bid = __udb_bp_add("", 0, fnm, cond)
+                    if bCnt > 0 { bpBuf.append(",") }
+                    bpBuf.append("{\\"id\\":" + str(bid) + ",\\"verified\\":true}")
+                    bCnt += 1
+                }
+            }
+            bpBuf.append("]}")
+            __udb_dap_resp(reqSeq, cmd, true, bpBuf.str(), "")
+        } else if cmd == "continue" {
+            __udb_set_state(2, 0)
+            __udb_dap_resp(reqSeq, cmd, true, "{\\"allThreadsContinued\\":true}", "")
+            __udb_dap_event("continued", "{\\"threadId\\":1,\\"allThreadsContinued\\":true}")
+            break
+        } else if cmd == "next" {
+            __udb_set_state(2, 2)
+            __udb_set_state(3, depth)
+            __udb_dap_resp(reqSeq, cmd, true, "", "")
+            __udb_dap_event("continued", "{\\"threadId\\":1,\\"allThreadsContinued\\":true}")
+            break
+        } else if cmd == "stepIn" {
+            __udb_set_state(2, 1)
+            __udb_dap_resp(reqSeq, cmd, true, "", "")
+            __udb_dap_event("continued", "{\\"threadId\\":1,\\"allThreadsContinued\\":true}")
+            break
+        } else if cmd == "stepOut" {
+            __udb_set_state(2, 3)
+            __udb_set_state(3, depth)
+            __udb_dap_resp(reqSeq, cmd, true, "", "")
+            __udb_dap_event("continued", "{\\"threadId\\":1,\\"allThreadsContinued\\":true}")
+            break
+        } else if cmd == "pause" {
+            __udb_set_state(2, 1)
+            __udb_dap_resp(reqSeq, cmd, true, "", "")
+        } else if cmd == "terminate" || cmd == "disconnect" {
+            __udb_dap_resp(reqSeq, cmd, true, "", "")
+            __udb_dap_save_seq()
+            os.exit(0)
+        } else {
+            __udb_dap_resp(reqSeq, cmd, true, "{}", "")
+        }
+    }
+    __udb_set_state(8, live)
+    __udb_set_state(9, strLive)
+    __udb_set_state(1, 0)
+}
+"""
+}
+
+## Stateful DAP JSON-RPC adapter handling pre-launch handshake, target build/execution, and lifecycle events.
+class DapAdapter {
+    seq: int
+    program: str
+    cwd: str
+    stopOnEntry: bool
+    noCache: bool
+    traceOn: bool
+    breakpoints: List<DapBreakpoint>
+    funcBreaks: List<DapBreakpoint>
+    watches: List<str>
+    nextBpId: int
+    launched: bool
+    configured: bool
+    terminated: bool
+    captureMode: bool
+    outFrames: List<str>
+
+    func init(defaultProgram: str, noStopEntry: bool, noCache: bool, traceOn: bool, captureMode: bool) {
+        this.seq = 1
+        this.program = defaultProgram
+        this.cwd = ""
+        this.stopOnEntry = !noStopEntry
+        this.noCache = noCache
+        this.traceOn = traceOn
+        this.breakpoints = List<DapBreakpoint>()
+        this.funcBreaks = List<DapBreakpoint>()
+        this.watches = List<str>()
+        this.nextBpId = 1
+        this.launched = false
+        this.configured = false
+        this.terminated = false
+        this.captureMode = captureMode
+        this.outFrames = List<str>()
+    }
+
+    func nextSeq() -> int {
+        s = this.seq
+        this.seq += 1
+        return s
+    }
+
+    func emit(payload: str) {
+        if this.captureMode {
+            this.outFrames.push(dapFrameMessage(payload))
+        } else {
+            dapSendRaw(payload)
+        }
+    }
+
+    func sendEvent(evName: str, bodyJson: str) {
+        s = this.nextSeq()
+        if bodyJson == "" {
+            this.emit("{\"seq\":" + str(s) + ",\"type\":\"event\",\"event\":\"" + dapJsonEscape(evName) + "\"}")
+        } else {
+            this.emit("{\"seq\":" + str(s) + ",\"type\":\"event\",\"event\":\"" + dapJsonEscape(evName) + "\",\"body\":" + bodyJson + "}")
+        }
+    }
+
+    func sendResponse(reqSeq: int, cmd: str, ok: bool, bodyJson: str, errMsg: str) {
+        s = this.nextSeq()
+        okS = "true"
+        if !ok { okS = "false" }
+        sb = StrBuf()
+        sb.append("{\"seq\":" + str(s) + ",\"type\":\"response\",\"request_seq\":" + str(reqSeq) + ",\"success\":" + okS + ",\"command\":\"" + dapJsonEscape(cmd) + "\"")
+        if !ok && errMsg != "" {
+            sb.append(",\"message\":\"" + dapJsonEscape(errMsg) + "\"")
+        }
+        if bodyJson != "" {
+            sb.append(",\"body\":" + bodyJson)
+        }
+        sb.append("}")
+        this.emit(sb.str())
+    }
+
+    func addInitBreakSpec(specRaw: str) {
+        s = specRaw.trim()
+        if s == "" { return }
+        cond = ""
+        ifPos = s.indexOf(" if ")
+        if ifPos >= 0 {
+            cond = s.readN(ifPos + 4, len(s) - (ifPos + 4)).toStr().trim()
+            s = s.readN(0, ifPos).toStr().trim()
+        }
+        if s.contains(":") {
+            cp = s.lastIndexOf(":")
+            f = s.readN(0, cp).toStr().trim()
+            lp = s.readN(cp + 1, len(s) - (cp + 1)).toStr().trim()
+            this.breakpoints.push(DapBreakpoint(this.nextBpId, f, lp.toInt(), "", cond))
+            this.nextBpId += 1
+        } else {
+            isNum = len(s) > 0
+            for i in range(len(s)) {
+                b = s.byteAt(i)
+                if b < 48 || b > 57 { isNum = false }
+            }
+            if isNum {
+                this.breakpoints.push(DapBreakpoint(this.nextBpId, this.program, s.toInt(), "", cond))
+                this.nextBpId += 1
+            } else {
+                this.funcBreaks.push(DapBreakpoint(this.nextBpId, "", 0, s, cond))
+                this.nextBpId += 1
+            }
+        }
+    }
+
+    func buildInitBreakSpecs() -> str {
+        sb = StrBuf()
+        cnt = 0
+        for i in range(len(this.breakpoints)) {
+            if cnt > 0 { sb.append("||") }
+            sb.append(this.breakpoints[i].toSpec())
+            cnt += 1
+        }
+        for i in range(len(this.funcBreaks)) {
+            if cnt > 0 { sb.append("||") }
+            sb.append(this.funcBreaks[i].toSpec())
+            cnt += 1
+        }
+        return sb.str()
+    }
+
+    func buildInitWatches() -> str {
+        sb = StrBuf()
+        for i in range(len(this.watches)) {
+            if i > 0 { sb.append("||") }
+            sb.append(this.watches[i])
+        }
+        return sb.str()
+    }
+
+    func launchTarget() -> int {
+        if this.program == "" || !file.exists(this.program) {
+            this.sendEvent("output", "{\"category\":\"stderr\",\"output\":\"udb-dap: target program not found: " + dapJsonEscape(this.program) + "\\n\"}")
+            this.sendEvent("terminated", "{}")
+            this.terminated = true
+            return 1
+        }
+        this.sendEvent("process", "{\"name\":\"" + dapJsonEscape(dapBaseName(this.program)) + "\",\"startMethod\":\"launch\",\"isLocalProcess\":true}")
+        src = file.readAll(this.program)
+        rtSrc = dapRuntimeSource()
+        isWin = compHostPlatform() == "windows"
+        outBin = compCacheDir() + "/udb_dap_" + crypto.sha256(this.program + "|" + src)
+        if isWin { outBin = outBin + ".exe" }
+        rc = compBuildDebugDap(this.program, src, rtSrc, outBin, this.noCache)
+        if rc != 0 {
+            this.sendEvent("output", "{\"category\":\"stderr\",\"output\":\"udb-dap: failed to build debug target\\n\"}")
+            this.sendEvent("exited", "{\"exitCode\":" + str(rc) + "}")
+            this.sendEvent("terminated", "{}")
+            this.terminated = true
+            return rc
+        }
+
+        bpJoined = this.buildInitBreakSpecs()
+        wJoined = this.buildInitWatches()
+        seqFile = compCacheDir() + "/dap_seq_" + str(os.pid()) + "_" + str(this.seq) + ".txt"
+        if file.exists(seqFile) { file.remove(seqFile) }
+        noStop = ""
+        if !this.stopOnEntry { noStop = "1" }
+        trFlag = ""
+        if this.traceOn { trFlag = "1" }
+
+        rrc = 0
+        if isWin {
+            prevBrk = os.env("UP_UDB_INIT_BREAK")
+            prevW = os.env("UP_UDB_INIT_WATCH")
+            prevNse = os.env("UP_UDB_NO_STOP_ENTRY")
+            prevTr = os.env("UP_UDB_TRACE")
+            prevSeq = os.env("UP_UDB_DAP_SEQ")
+            prevSf = os.env("UP_UDB_DAP_SEQ_FILE")
+            os.setEnv("UP_UDB_INIT_BREAK", bpJoined)
+            os.setEnv("UP_UDB_INIT_WATCH", wJoined)
+            os.setEnv("UP_UDB_NO_STOP_ENTRY", noStop)
+            os.setEnv("UP_UDB_TRACE", trFlag)
+            os.setEnv("UP_UDB_DAP_SEQ", str(this.seq))
+            os.setEnv("UP_UDB_DAP_SEQ_FILE", seqFile)
+            rrc = process.exec("call \"" + outBin.replace("/", "\\") + "\"")
+            os.setEnv("UP_UDB_INIT_BREAK", prevBrk)
+            os.setEnv("UP_UDB_INIT_WATCH", prevW)
+            os.setEnv("UP_UDB_NO_STOP_ENTRY", prevNse)
+            os.setEnv("UP_UDB_TRACE", prevTr)
+            os.setEnv("UP_UDB_DAP_SEQ", prevSeq)
+            os.setEnv("UP_UDB_DAP_SEQ_FILE", prevSf)
+        } else {
+            runCmd = StrBuf()
+            runCmd.append("UP_UDB_DAP_SEQ=" + str(this.seq) + " ")
+            runCmd.append("UP_UDB_DAP_SEQ_FILE=" + dapShellQuote(seqFile) + " ")
+            if bpJoined != "" { runCmd.append("UP_UDB_INIT_BREAK=" + dapShellQuote(bpJoined) + " ") }
+            if wJoined != "" { runCmd.append("UP_UDB_INIT_WATCH=" + dapShellQuote(wJoined) + " ") }
+            if noStop != "" { runCmd.append("UP_UDB_NO_STOP_ENTRY=1 ") }
+            if trFlag != "" { runCmd.append("UP_UDB_TRACE=1 ") }
+            runCmd.append(dapShellQuote(outBin))
+            rrc = process.exec(runCmd.str())
+        }
+
+        if file.exists(seqFile) {
+            nxt = file.readAll(seqFile).trim().toInt()
+            if nxt > this.seq { this.seq = nxt }
+            file.remove(seqFile)
+        } else {
+            this.seq += 100
+        }
+        this.sendEvent("exited", "{\"exitCode\":" + str(rrc) + "}")
+        this.sendEvent("terminated", "{}")
+        this.terminated = true
+        return rrc
+    }
+
+    func handleMessage(body: str) -> bool {
+        req = json.parse(body)
+        if req.kind() != "object" { return true }
+        reqSeq = 0
+        if req.has("seq") { reqSeq = req.get("seq").asInt() }
+        cmd = ""
+        if req.has("command") { cmd = req.get("command").asStr() }
+        hasArgs = req.has("arguments") && req.get("arguments").kind() == "object"
+
+        if cmd == "initialize" {
+            caps = "{\"supportsConfigurationDoneRequest\":true,\"supportsFunctionBreakpoints\":true,\"supportsConditionalBreakpoints\":true,\"supportsEvaluateForHovers\":true,\"supportsTerminateRequest\":true,\"supportsStepBack\":false,\"supportsSetVariable\":false}"
+            this.sendResponse(reqSeq, cmd, true, caps, "")
+            this.sendEvent("initialized", "")
+            return true
+        }
+        if cmd == "launch" || cmd == "attach" {
+            if hasArgs {
+                ag = req.get("arguments")
+                if ag.has("program") && ag.get("program").asStr() != "" {
+                    this.program = ag.get("program").asStr()
+                }
+                if ag.has("cwd") && ag.get("cwd").asStr() != "" {
+                    this.cwd = ag.get("cwd").asStr()
+                }
+                if ag.has("stopOnEntry") {
+                    this.stopOnEntry = ag.get("stopOnEntry").asBool()
+                }
+                if ag.has("trace") {
+                    this.traceOn = ag.get("trace").asBool()
+                }
+                if ag.has("watches") && ag.get("watches").kind() == "array" {
+                    warr = ag.get("watches")
+                    for wi in range(warr.len()) {
+                        we = warr.at(wi).asStr().trim()
+                        if we != "" { this.watches.push(we) }
+                    }
+                }
+            }
+            if this.program == "" || (!this.captureMode && !file.exists(this.program)) {
+                this.sendResponse(reqSeq, cmd, false, "", "program not found: " + this.program)
+                return true
+            }
+            this.launched = true
+            this.sendResponse(reqSeq, cmd, true, "", "")
+            return true
+        }
+        if cmd == "setBreakpoints" {
+            srcPath = this.program
+            if hasArgs && req.get("arguments").has("source") {
+                so = req.get("arguments").get("source")
+                if so.has("path") && so.get("path").asStr() != "" { srcPath = so.get("path").asStr() }
+            }
+            kept = List<DapBreakpoint>()
+            for i in range(len(this.breakpoints)) {
+                if this.breakpoints[i].file != srcPath { kept.push(this.breakpoints[i]) }
+            }
+            this.breakpoints = kept
+            bpBuf = StrBuf()
+            bpBuf.append("{\"breakpoints\":[")
+            cnt = 0
+            if hasArgs && req.get("arguments").has("breakpoints") {
+                arr = req.get("arguments").get("breakpoints")
+                for i in range(arr.len()) {
+                    item = arr.at(i)
+                    ln = item.get("line").asInt()
+                    cond = ""
+                    if item.has("condition") { cond = item.get("condition").asStr() }
+                    bp = DapBreakpoint(this.nextBpId, srcPath, ln, "", cond)
+                    this.nextBpId += 1
+                    this.breakpoints.push(bp)
+                    if cnt > 0 { bpBuf.append(",") }
+                    bpBuf.append("{\"id\":" + str(bp.id) + ",\"verified\":true,\"line\":" + str(ln) + ",\"source\":{\"path\":\"" + dapJsonEscape(srcPath) + "\"}}")
+                    cnt += 1
+                }
+            }
+            bpBuf.append("]}")
+            this.sendResponse(reqSeq, cmd, true, bpBuf.str(), "")
+            return true
+        }
+        if cmd == "setFunctionBreakpoints" {
+            this.funcBreaks = List<DapBreakpoint>()
+            bpBuf = StrBuf()
+            bpBuf.append("{\"breakpoints\":[")
+            cnt = 0
+            if hasArgs && req.get("arguments").has("breakpoints") {
+                arr = req.get("arguments").get("breakpoints")
+                for i in range(arr.len()) {
+                    item = arr.at(i)
+                    fnm = item.get("name").asStr()
+                    cond = ""
+                    if item.has("condition") { cond = item.get("condition").asStr() }
+                    bp = DapBreakpoint(this.nextBpId, "", 0, fnm, cond)
+                    this.nextBpId += 1
+                    this.funcBreaks.push(bp)
+                    if cnt > 0 { bpBuf.append(",") }
+                    bpBuf.append("{\"id\":" + str(bp.id) + ",\"verified\":true}")
+                    cnt += 1
+                }
+            }
+            bpBuf.append("]}")
+            this.sendResponse(reqSeq, cmd, true, bpBuf.str(), "")
+            return true
+        }
+        if cmd == "setExceptionBreakpoints" {
+            this.sendResponse(reqSeq, cmd, true, "{\"breakpoints\":[]}", "")
+            return true
+        }
+        if cmd == "configurationDone" {
+            this.configured = true
+            this.sendResponse(reqSeq, cmd, true, "", "")
+            if !this.captureMode {
+                _ = this.launchTarget()
+            }
+            return true
+        }
+        if cmd == "threads" {
+            this.sendResponse(reqSeq, cmd, true, "{\"threads\":[{\"id\":1,\"name\":\"main\"}]}", "")
+            return true
+        }
+        if cmd == "terminate" || cmd == "disconnect" {
+            this.sendResponse(reqSeq, cmd, true, "", "")
+            if !this.terminated {
+                this.sendEvent("terminated", "{}")
+                this.terminated = true
+            }
+            return false
+        }
+        this.sendResponse(reqSeq, cmd, true, "{}", "")
+        return true
+    }
+}
+
+## Run the `up debug --dap` stdio Debug Adapter Protocol session loop.
+func dapRunCli(defaultProgram: str, initBreaks: List<str>, noStopEntry: bool, noCache: bool, traceOn: bool) -> int {
+    adapter = DapAdapter(defaultProgram, noStopEntry, noCache, traceOn, false)
+    for i in range(len(initBreaks)) {
+        adapter.addInitBreakSpec(initBreaks[i])
+    }
+    while true {
+        body = dapReadFrameUnbuffered()
+        if body == "" { break }
+        if !adapter.handleMessage(body) { break }
+    }
+    return 0
+}
