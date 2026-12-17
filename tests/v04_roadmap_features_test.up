@@ -893,3 +893,150 @@ test "v0.4.0 cross-target LLVM/LLD, compiler pipeline, and runtime pruner covera
     assert len(irExtractRefs("call void @u_foo()")) > 0
     assert len(irExtractUpRefs("call void @up_bar()")) > 0
 }
+
+test "v0.4.0 remaining parser, types, codegen, and inc_cache branch coverage" {
+    # 1. inc_cache.up: USER sanitization + single-line & block test export hashing
+    prevUser = os.env("USER")
+    prevCacheDir = os.env("UP_CACHE_DIR")
+    os.setEnv("UP_CACHE_DIR", "")
+    os.setEnv("USER", "v04-tag_1/!@")
+    cTagDir = incCacheRoot()
+    assert cTagDir.contains("up-selfhost-cache-v04-tag_1")
+    os.setEnv("USER", prevUser)
+    os.setEnv("UP_CACHE_DIR", prevCacheDir)
+    hTestSig = incComputeSigHash(lexFile("func keep(x: int) -> int { return x }\ntest \"one\" => assert true\ntest \"blk\" {\n    assert true\n}\n", "t.up"))
+    assert len(hTestSig) > 10
+
+    # 2. Run in-process parse + typecheck + codegen over comprehensive v0.4.0 edge features
+    v04EdgeSrc = """
+import reflect
+
+enum Tone { Warm, Cool }
+
+interface BaseA {
+    func ping() -> int
+}
+interface BaseB {
+    func pong() -> int
+}
+interface Combo: BaseA, BaseB {
+    func defVal() -> int
+}
+
+class ImplCombo: Combo {
+    v: int
+    func ping() -> int { return this.v }
+    func pong() -> int { return this.v + 1 }
+    func defVal() -> int { return 99 }
+}
+
+interface Sink {
+    func push(n: int)
+}
+class MemSink: Sink {
+    acc: int
+    func push(n: int) { this.acc = this.acc + n }
+}
+class AltSink: Sink {
+    acc: int
+    func push(n: int) { this.acc = this.acc - n }
+}
+
+class Holder<T> {
+    item: T
+    func mapId(u: T) -> T { return u }
+}
+
+type IntOrStr = int | str
+
+func acceptUnion(u: IntOrStr) -> int {
+    r = match u {
+        is int => 10
+        is str => 20
+    }
+    match u {
+        is int => { return r + 1 }
+        is str => { return r + 2 }
+    }
+    return 0
+}
+
+func checkMatchExact(x: int, f: float) -> int {
+    a = match x {
+        is int => 1
+        _ => 0
+    }
+    b = match f {
+        is float => 2
+        _ => 0
+    }
+    match x {
+        is int => { a = a + 1 }
+        _ => {}
+    }
+    match f {
+        is float => { b = b + 1 }
+        _ => {}
+    }
+    return a + b
+}
+
+@vectorize(4)
+func sumForLoop(n: int) -> int {
+    s = 0
+    for i in range(n) { s = s + i }
+    return s
+}
+
+func runEdge(s: Sink) -> int {
+    s.push(7)
+    ic = ImplCombo(5)
+    c: Combo = ic
+    _ = c.defVal()
+    h = Holder(42)
+    _ = h.mapId(7)
+    _ = acceptUnion(123)
+    _ = checkMatchExact(3, 1.5)
+    t = Tone.Warm
+    _ = reflect.typeInfoJson(Tone)
+    _ = reflect.typeName(t)
+    _ = reflect.typeKind(t)
+    _ = reflect.sizeOf(t)
+    _ = reflect.fields(ic)
+    _ = reflect.hasField(ic, "nope")
+    _ = reflect.hasMethod(ic, "nope")
+    _ = reflect.implements(ic, "NoSuchIf")
+    _ = t as int
+    _ = 7 as int
+    u0: IntOrStr = 7
+    _ = (u0 is str)
+    _ = (u0 is int)
+    v4 = Simd(1.0, 2.0, 3.0, 4.0)
+    _ = v4.lanes()
+    _ = v4.scale(2.0)
+    _ = 2.0 * v4
+    iv4 = Simd<i32, 4>.splat(3)
+    _ = iv4.scale(2)
+    _ = iv4.lanes()
+    return sumForLoop(8)
+}
+
+func main() {
+    ms = MemSink(0)
+    als = AltSink(0)
+    _ = runEdge(ms)
+    _ = runEdge(als)
+}
+"""
+    irEdge = compEmitIrForTargetOpt("<v04_edge_cov>", v04EdgeSrc, "", "", 0, "3")
+    assert len(irEdge) > 200
+
+    # 3. Negative typecheck & parser edge branches
+    assert v04CheckHasDiag("class Box2<T, U> { a: T\n b: U }\nfunc main() { x: Box2<int> = Box2<int, int>(1, 2) }\n", "E_TYPE_ARITY")
+    assert v04CheckHasDiag("class BadSub: NoSuchIface { x: int }\nfunc main() {}\n", "E_UNDEFINED_TYPE")
+    assert v04CheckHasDiag("func g(b: bool) -> int { return match b { } }\nfunc main() {}\n", "E_NON_EXHAUSTIVE_MATCH")
+    assert v04CheckHasDiag("func main() { v = Simd<f32, 4>.splat(1.0)\n _ = v + \"bad\" }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("class Plain { x: int }\nfunc needNum<T: Numeric>(a: T) -> T { return a }\nfunc needInt<T: Integer>(a: T) -> T { return a }\nfunc needHash<T: Hashable>(a: T) -> T { return a }\nfunc main() { p = Plain(1)\n _ = needNum(p)\n _ = needInt(1.5)\n _ = needHash(p) }\n", "E_BOUND_NOT_SATISFIED")
+    _ = v04CheckHasDiag("class ArrWrap<T> { f: Frozen<T>\n a: Array[T|4] }\nfunc main() { x = 1\n _ = match x { 1 => 2\n _ => 3 } }\n", "E_NONE")
+    _ = v04CheckHasDiag("func main() { x = 1\n _ = match x { foo: 123 => 1\n _ => 2 } }\n", "E_NONE")
+}
