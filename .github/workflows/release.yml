@@ -600,13 +600,96 @@ jobs:
           }
           & "C:\Program Files\up\bin\up.exe" version --verbose
 
-      - name: Upload Windows release packages (.zip + .msi)
+      - name: Build Microsoft Store MSIX package (.msix)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ needs.build-binaries.outputs.tag }}"
+          $Ver = "${{ needs.build-binaries.outputs.version }}"
+          $BaseVer = ($Ver -replace '-.*$', '')
+          $Parts = $BaseVer.Split('.')
+          while ($Parts.Count -lt 3) { $Parts += '0' }
+          $MsixVer = "$($Parts[0]).$($Parts[1]).$($Parts[2]).0"
+
+          $MsixStage = "msix-stage"
+          if (Test-Path $MsixStage) { Remove-Item $MsixStage -Recurse -Force }
+          New-Item -ItemType Directory -Path "$MsixStage\bin", "$MsixStage\lib", "$MsixStage\runtime", "$MsixStage\Assets" -Force | Out-Null
+
+          Copy-Item "staging\bin\*" "$MsixStage\bin\" -Recurse -Force
+          Copy-Item "staging\lib\*" "$MsixStage\lib\" -Recurse -Force
+          Copy-Item "staging\lib\LLVM-C.dll" "$MsixStage\bin\LLVM-C.dll" -Force
+          Copy-Item "staging\runtime\*" "$MsixStage\runtime\" -Recurse -Force
+          Copy-Item "packaging\windows\msix\Assets\*" "$MsixStage\Assets\" -Force
+
+          $Manifest = (Get-Content "packaging\windows\msix\AppxManifest.xml.template" -Raw).Replace("__MSIX_VERSION__", $MsixVer)
+          Set-Content -Path "$MsixStage\AppxManifest.xml" -Value $Manifest -Encoding UTF8
+
+          $MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $MakeAppx) { throw "makeappx.exe not found in Windows Kits" }
+
+          $MsixPath = "out\up-$Tag-windows-x86_64.msix"
+          & $MakeAppx.FullName pack /v /o /d $MsixStage /p $MsixPath
+          if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with exit code $LASTEXITCODE" }
+
+          $SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD -and $SignTool) {
+            $PfxPath = "$env:TEMP\up-msix-codesign.pfx"
+            [IO.File]::WriteAllBytes($PfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            & $SignTool.FullName sign /f $PfxPath /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $MsixPath
+            Remove-Item $PfxPath -Force -ErrorAction SilentlyContinue
+          }
+          Get-Item $MsixPath | Select-Object Name, Length
+
+      - name: Upload Windows release packages (.zip + .msi + .msix)
         uses: actions/upload-artifact@v4
         with:
           name: release-windows
           path: |
             out/*.zip
             out/*.msi
+            out/*.msix
+
+  publish-microsoft-store:
+    needs: [build-binaries, package-windows-msi]
+    runs-on: windows-latest
+    steps:
+      - name: Download Windows MSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: store-artifacts
+
+      - name: Setup Microsoft Store Developer CLI
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+
+      - name: Publish MSIX to Microsoft Store (when Entra ID secrets are configured)
+        shell: pwsh
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_PRODUCT_ID: "9P5PRHHQS76M"
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:AZURE_AD_TENANT_ID -or -not $env:AZURE_AD_APPLICATION_CLIENT_ID -or -not $env:AZURE_AD_APPLICATION_SECRET -or -not $env:MSSTORE_SELLER_ID) {
+            Write-Host "Microsoft Store Entra ID secrets are not configured yet; skipping automated Store submission."
+            Write-Host "Upload store-artifacts/*.msix via Partner Center for initial submission or configure AZURE_AD_* and MSSTORE_SELLER_ID secrets."
+            exit 0
+          }
+          $SellerId = $env:MSSTORE_SELLER_ID
+          $Msix = Get-ChildItem "store-artifacts\*.msix" | Select-Object -First 1
+          if (-not $Msix) { throw "No .msix package found in store-artifacts" }
+
+          msstore reconfigure `
+            --tenantId $env:AZURE_AD_TENANT_ID `
+            --sellerId $SellerId `
+            --clientId $env:AZURE_AD_APPLICATION_CLIENT_ID `
+            --clientSecret $env:AZURE_AD_APPLICATION_SECRET
+          msstore publish $Msix.FullName -id $env:MSSTORE_PRODUCT_ID
 
   publish-release:
     needs: [build-binaries, package-linux-aarch64, package-macos-dmg, package-windows-msi]
