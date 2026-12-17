@@ -13,7 +13,7 @@ import crypto
 import http
 import loaderParseWithImports from loader
 import TypeChecker from types
-import irFindRuntimeDir, irResolveExePath, irExtractRefs, irExtractUpRefs, irMakeDeclareFromDef, irPruneRuntime, irBuildSplitRuntime from ir_prune
+import irFindRuntimeDir, irResolveExePath, irLoadRuntimeRaw, irExtractRefs, irExtractUpRefs, irMakeDeclareFromDef, irPruneRuntime, irBuildSplitRuntime from ir_prune
 import rtStrGt, rtSortStrings, rtDiscoverUpModules, rtCompileModulesToIr, rtCountExportedDefs, rtBuildRuntimeCli from rt_compile
 import NbLowerer, NbOp, nbFloatToBits, nbParseIntLit, nbIsSimpleType from native_ir
 import NbObject, NbRelocKind, nbBufPushU16Le, nbBufPushU32Be, nbAlignUp from native_obj
@@ -21,8 +21,9 @@ import nbEmitX64Program from native_x64
 import nbEmitArm64Program from native_arm64
 import nbReadU32Le, nbMergeObjects, nbEmitElf64Obj, nbLinkElf64Exe, nbLinkMachO64Arm64Exe, nbLinkPe64Exe, nbSha256Bytes, nbHostPlatform, nbHostArch, nbParseTargetPair, nbTryCompileAndLink, nbBackendSummary from native_link
 import compBuildCached, compBuildNativeFile, compEmitIrForTarget, compHostPlatform, compShellQuote from compiler
-import llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmBuildLldRspContent, llvmWriteLldRspFile, llvmLinuxCrtIr, llvmWasmRtIr, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmBuildLinuxLinkArgs from llvm_backend
+import llvmDirOf, llvmLibCandidatesFor, llvmLldCandidatesFor, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmBuildLldRspContent, llvmWriteLldRspFile, llvmLinuxCrtIr, llvmWasmRtIr, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from llvm_backend
 import trCountLines, trStrLess, trDiscoverFiles, trCanonCovPath, trIsExternalCovPath, trIsTestCovPath, trCovIsExcluded, trPrintCoverageHelp, trRunCoverageCli from test_runner
+import DapAdapter, dapJsonEscape, dapFrameMessage, dapUnframeStream, dapShellQuote, dapBaseName, dapRuntimeSource from dap
 
 func v03ResolveUpBin() -> str {
     envBin = os.env("UP_BIN")
@@ -44,7 +45,7 @@ func v03TmpDir(tag: str) -> str {
     if base == "" { base = "/tmp" }
     norm = base.replace("\\", "/")
     while len(norm) > 1 && norm.endsWith("/") {
-        norm = norm.slice(0, len(norm) - 1)
+        norm = norm.readN(0, len(norm) - 1).toStr()
     }
     d = norm + "/up_v03_" + tag + "_" + str(os.pid())
     file.mkdirAll(d)
@@ -153,6 +154,7 @@ test "v0.3 self-hosted runtime migration: runtime/up/*.up compiler and migrated 
 test "v0.3 native -O0 backend: x86-64, ARM64, ELF64, Mach-O CodeSig, PE32+, and multi-object linker" {
     assert(nbBackendSummary().contains("native-o0"))
     assert(nbParseIntLit("0x2A") == 42)
+    assert(nbParseIntLit("0x2a") == 42)
     assert(nbParseIntLit("0b101010") == 42)
     assert(nbParseIntLit("0o52") == 42)
     assert(nbParseIntLit("1_000") == 1000)
@@ -202,7 +204,14 @@ func fltOps(x: float, y: float) -> float {
     return math.sqrt(abs(-z))
 }
 
+func voidHelper() {
+    "docstring expr stmt"
+    pass
+    return
+}
+
 func main() {
+    voidHelper()
     print("v03", fib(12), mix(10, 4, 3, 2, 11, 5))
     s = 0
     k = 0
@@ -215,6 +224,14 @@ func main() {
     acc = 0
     for i in range(1, 6) {
         acc += i
+    }
+    for i in range(3) {
+        acc += i
+    }
+    if acc > 0 {
+        acc += 1
+    } else {
+        acc -= 1
     }
     acc -= 1; acc *= 2; acc /= 2; acc %= 100; acc &= 63; acc |= 1; acc ^= 2; acc <<= 1; acc >>= 1
     f1 = fltOps(4.0, 2.0)
@@ -343,23 +360,65 @@ func main() {
         assert(file.readAll(ef).contains(trapWants[ti]))
     }
 
-    # Exercise native_ir eligibility fallback branches cleanly
+    # Exercise native_ir eligibility fallback branches cleanly (100% cross-platform coverage)
     fallbacks = [
+        "",
+        "side func w() { }\nfunc main() { }\n",
+        "func f() -> List<int> { return [1] }\nfunc main() { }\n",
+        "func f(xs: List<int>) { }\nfunc main() { }\n",
         "import json\nfunc main() { _ = json.parse(\"{}\") }\n",
         "func f(a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> int { return a }\nfunc main() { print(f(1,2,3,4,5,6,7)) }\n",
         "func f(s: str) -> str { return s }\nfunc main() { print(f(\"x\")) }\n",
+        "func f() -> str { return \"hi\" }\nfunc main() { print(f()) }\n",
+        "func f(a: int) -> int { return a }\nfunc main() { print(f()) }\n",
         "func main() { xs = [1, 2]; for x in xs { print(x) } }\n",
         "func main() { m = \"dyn\"; assert false, m }\n",
         "func main() { s = \"a\" + \"b\"; print(s) }\n",
-        "func main() { print(min(1.0, 2.0)) }\n"
+        "func main() { _ = \"a\" == 1 }\n",
+        "func main() { _ = 1 + \"a\" }\n",
+        "func main() { _ = 1 + 2.0 }\n",
+        "func main() { _ = 2.0 % 1.0 }\n",
+        "func main() { _ = true ? 1 : 2.0 }\n",
+        "func main() { _ = \"a\".toUpper() }\n",
+        "func main() { _ = len(123) }\n",
+        "func main() { _ = float(\"1.5\") }\n",
+        "func main() { _ = int(\"42\") }\n",
+        "func main() { _ = str(42) }\n",
+        "func main() { _ = y }\n",
+        "func main() { print(min(1.0, 2.0)) }\n",
+        "func main() { print(min(1, 2.0)) }\n",
+        "func main() { s = \"a\"; s += \"b\" }\n",
+        "func main() { u += 1 }\n",
+        "func main() { x = 1.0; x %= 2.0 }\n",
+        "func main() { break }\n",
+        "func main() { continue }\n",
+        "func main() { match 1 { 1 => print(1) _ => print(0) } }\n",
+        "func main() { for x in [1, 2] { print(x) } }\n"
     ]
     for fi in range(len(fallbacks)) {
         pf = loaderParseWithImports("<nb_fb_" + str(fi) + ".up>", fallbacks[fi])
         tcf = TypeChecker(pf); tcf.checkProgram()
         lf = NbLowerer(pf, tcf)
         _ = lf.lowerProgram()
-        assert(!lf.ok)
+        assert !lf.ok, "fallback should fail: " + str(fi)
     }
+    # Also exercise NbLowerer int->float promotion paths cleanly (returns ok=true)
+    promoSrc = """
+func asF(x: float) -> float {
+    y: float = 3
+    z = 2.0 + 1
+    _ = sqrt(16)
+    return 5
+}
+func main() {
+    _ = asF(4)
+}
+"""
+    pPr = loaderParseWithImports("<nb_promo.up>", promoSrc)
+    tcPr = TypeChecker(pPr); tcPr.checkProgram()
+    lPr = NbLowerer(pPr, tcPr)
+    _ = lPr.lowerProgram()
+    assert lPr.ok, "promo failed: " + lPr.reason
 }
 
 test "v0.3 regression: http-only import declares @recv/@send cleanly + cross-platform ir_prune/llvm coverage" {
@@ -376,19 +435,39 @@ test "v0.3 regression: http-only import declares @recv/@send cleanly + cross-pla
     assert(len(refs) >= 2)
     upRefs = irExtractUpRefs("call void @up_foo() call void @u_bar()")
     assert(len(upRefs) == 1 && upRefs[0] == "@up_foo")
-    d1 = irMakeDeclareFromDef("define internal i64 @up_demo(i64 %x, ptr %p) cold noreturn nounwind returns_twice memory(read) {")
-    assert(d1.startsWith("declare i64 @up_demo(i64, ptr)"))
+    d1 = irMakeDeclareFromDef("define internal i64 @up_demo(i64 %x, { i64, ptr } %p) cold noreturn nounwind returns_twice memory(read) {")
+    assert(d1.startsWith("declare i64 @up_demo(i64, { i64, ptr })"))
     assert(d1.contains("cold") && d1.contains("noreturn") && d1.contains("nounwind"))
     d2 = irMakeDeclareFromDef("define dso_local void @up_demo2() {")
     assert(d2 == "declare void @up_demo2()")
     assert(irMakeDeclareFromDef("invalid") == "")
 
-    pruned = irPruneRuntime("call i64 @up_bits_popcount(i64 7)", false)
+    rawRt = irLoadRuntimeRaw(true)
+    assert(rawRt.contains("@up_bits_popcount"))
+    allModRefs = "@up_bits_popcount @up_accel_dot @up_net_bind @up_term_width @up_mock_init @up_c_alloc @up_dbg_step @up_sched_init @up_shm_open @up_comp2_init @up_serde_csv @up_json_parse @up_comp_gzip @up_crypto_sha256_hex"
+    pruned = irPruneRuntime(allModRefs, true)
     assert(pruned.contains("@up_bits_popcount"))
-    splitRt = irBuildSplitRuntime("call i64 @up_bits_popcount(i64 7)", false)
+    splitRt = irBuildSplitRuntime("call i64 @up_bits_popcount(i64 7)", true)
     assert(splitRt.rtUnitIr.contains("@up_bits_popcount"))
 
-    # llvm_backend target normalization, CPU, features, and pipeline coverage
+    # llvm_backend target normalization, candidate lists, CPU, features, and pipeline coverage
+    assert(llvmDirOf("a/b/c") == "a/b" && llvmDirOf("/root") == "/" && llvmDirOf("plain") == "")
+    assert(len(llvmLibCandidatesFor("windows")) > 4)
+    assert(len(llvmLibCandidatesFor("macos")) > 4)
+    assert(len(llvmLibCandidatesFor("linux")) > 4)
+    assert(len(llvmLldCandidatesFor("windows")) > 2)
+    assert(len(llvmLldCandidatesFor("macos")) > 2)
+    assert(len(llvmLldCandidatesFor("linux")) > 2)
+    _ = llvmHasEmbeddedCodegen()
+    _ = llvmHasInprocLld()
+    assert(llvmBackendMode() != "" && llvmBackendSummary() != "")
+    assert(llvmCanonicalizeDarwinTriple("x86_64-apple-darwin22.0") == "x86_64-apple-darwin23.0.0")
+    assert(llvmCanonicalizeDarwinTriple("arm64-apple-darwin23.1") == "arm64-apple-darwin23.0.0")
+    assert(llvmCanonicalizeDarwinTriple("x86_64-unknown-linux-gnu") == "x86_64-unknown-linux-gnu")
+    _ = llvmFindMacSysLib()
+    assert(llvmLinkObjects("", List<str>(), "out", "aarch64-android", false, false, "1048576") == -2)
+    assert(llvmLinkObjects("", List<str>(), "out", "ios", false, false, "1048576") == -2)
+    assert(llvmLinkObjects("", List<str>(), "out", "wasm32-wasi", false, false, "1048576") == -2)
     assert(llvmNormalizeTriple("x86_64-linux-gnu") == "x86_64-unknown-linux-gnu")
     assert(llvmNormalizeTriple("aarch64-linux-gnu") == "aarch64-unknown-linux-gnu")
     assert(llvmNormalizeTriple("x86_64-linux-musl") == "x86_64-unknown-linux-musl")
@@ -447,4 +526,29 @@ test "v0.3 regression: http-only import declares @recv/@send cleanly + cross-pla
     assert(trRunCoverageCli(["--help"], 0) == 0)
     assert(trRunCoverageCli(["report"], 0) == 1)
     assert(trRunCoverageCli(["report", "/tmp/nonexistent_cov_prof_xyz.out"], 0) == 1)
+
+    # Cross-platform DAP adapter unit coverage (captureMode=true, zero stdout / subprocess overhead)
+    assert(dapJsonEscape("a\"b\\c\nd\re\tf").contains("\\\"") && dapJsonEscape("x\ny").contains("\\n"))
+    assert(dapShellQuote("a'b") == "'a'\"'\"'b'")
+    assert(dapBaseName("C:\\dir\\app.up") == "app.up" && dapBaseName("plain.up") == "plain.up")
+    assert(dapRuntimeSource().contains("__udb_pause"))
+    streamRaw = dapFrameMessage("{\"seq\":1,\"command\":\"initialize\"}") + dapFrameMessage("{\"seq\":2,\"command\":\"threads\"}")
+    unframed = dapUnframeStream(streamRaw)
+    assert(len(unframed) == 2 && unframed[0].contains("initialize") && unframed[1].contains("threads"))
+    dap = DapAdapter("demo.up", false, false, false, true)
+    dap.addInitBreakSpec("demo.up:12 if x > 1")
+    dap.addInitBreakSpec("25")
+    dap.addInitBreakSpec("helperFn if ok == true")
+    assert(dap.buildInitBreakSpecs().contains("demo.up:12 if x > 1"))
+    assert(dap.handleMessage("{\"seq\":1,\"command\":\"initialize\"}"))
+    assert(dap.handleMessage("{\"seq\":2,\"command\":\"launch\",\"arguments\":{\"program\":\"demo.up\",\"cwd\":\".\",\"stopOnEntry\":true,\"trace\":true,\"watches\":[\"x\",\"y\"]}}"))
+    assert(dap.buildInitWatches() == "x||y")
+    assert(dap.handleMessage("{\"seq\":3,\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"demo.up\"},\"breakpoints\":[{\"line\":5,\"condition\":\"x > 0\"},{\"line\":9}]}}"))
+    assert(dap.handleMessage("{\"seq\":4,\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[{\"name\":\"main\",\"condition\":\"true\"}]}}"))
+    assert(dap.handleMessage("{\"seq\":5,\"command\":\"setExceptionBreakpoints\"}"))
+    assert(dap.handleMessage("{\"seq\":6,\"command\":\"configurationDone\"}"))
+    assert(dap.handleMessage("{\"seq\":7,\"command\":\"threads\"}"))
+    assert(dap.handleMessage("{\"seq\":8,\"command\":\"unknownCmd\"}"))
+    assert(!dap.handleMessage("{\"seq\":9,\"command\":\"terminate\"}"))
+    assert(len(dap.outFrames) >= 9)
 }
