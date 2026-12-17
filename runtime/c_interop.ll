@@ -1037,6 +1037,15 @@ entry:
   ret i64 %a
 }
 
+define internal i64 @up_c_list_ptr(i64 %h) alwaysinline {
+entry:
+  %l = call ptr @up_deref(i64 %h, i32 2147483647, i32 0, i32 0)
+  %dp = getelementptr %UpList, ptr %l, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %a = ptrtoint ptr %d to i64
+  ret i64 %a
+}
+
 define internal i64 @up_c_struct_ptr(i64 %h, i32 %tid) alwaysinline {
 entry:
   %pay = call ptr @up_deref(i64 %h, i32 %tid, i32 0, i32 0)

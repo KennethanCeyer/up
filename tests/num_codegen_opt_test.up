@@ -1,0 +1,474 @@
+import c
+import bytes
+import accel
+import file
+import os
+import process
+import math
+import compEmitIrForTargetOpt from compiler
+
+func approxEq(a: float, b: float, eps: float) -> bool {
+    d = a - b
+    if d < 0.0 { d = -d }
+    return d <= eps
+}
+
+func testKernelFma(a: List<float>, b: List<float>, n: int) -> float {
+    acc = 0.0
+    for i in range(n) {
+        acc += a[i] * b[i]
+    }
+    return acc
+}
+
+func testKernelRange2AndCompound(a: List<float>, b: List<float>, lo: int, hi: int) -> float {
+    out = listFill(len(a), 0.0)
+    for j in range(lo, hi) {
+        out[j] = a[j]
+        out[j] += b[j] * 2.0
+        out[j] -= 0.5
+        out[j] *= 1.5
+    }
+    return out.sum()
+}
+
+func testKernelNestedGemmStyle(a: List<float>, bRows: List<List<float>>, m: int, n: int) -> List<float> {
+    rowC0 = listFill(n, 0.0)
+    rowC1 = listFill(n, 0.0)
+    k = len(bRows)
+    for p in range(k) {
+        a0 = a[p]
+        a1 = a[p] + 1.0
+        r0 = bRows[p]
+        for j in range(n) {
+            rowC0[j] += a0 * r0[j]
+            rowC1[j] += a1 * r0[j]
+        }
+    }
+    res = listFill(n, 0.0)
+    for j in range(n) {
+        res[j] = rowC0[j] + rowC1[j]
+    }
+    return res
+}
+
+func testKernelAffineAdd(md: List<float>, rd: List<float>, m: int, n: int) -> List<float> {
+    out = listFill(m * n, 0.0)
+    for i in range(m) {
+        base = i * n
+        for j in range(n) {
+            out[base + j] = md[base + j] + rd[j]
+        }
+    }
+    return out
+}
+
+func testSimdGemmKernel(a: List<float>, b: List<float>, n: int) -> float {
+    pa = a.cPtr()
+    pb = b.cPtr()
+    v0 = Simd.splat(0.0)
+    v1 = Simd.splat(0.0)
+    i = 0
+    while i + 7 < n {
+        va0 = Simd.loadPtr(pa, i)
+        vb0 = Simd.loadPtr(pb, i)
+        va1 = Simd.loadPtr(pa, i + 4)
+        vb1 = Simd.loadPtr(pb, i + 4)
+        v0 = va0.fma(vb0, v0)
+        v1 = va1.fma(vb1, v1)
+        i += 8
+    }
+    tot = (v0 + v1).sum()
+    while i < n {
+        tot += a[i] * b[i]
+        i += 1
+    }
+    return tot
+}
+
+test "zero-copy List<float>.cPtr(), List<int>.cPtr(), c.listPtr(), and Bytes.cPtr()" {
+    fs = [1.5, -2.25, 4.0, 8.75]
+    pf = fs.cPtr()
+    assertTrue(pf.addr() != 0)
+    assertEq(pf.addr(), c.listPtr(fs).addr())
+    assertTrue(approxEq(pf.readF64(0), 1.5, 1e-12))
+    assertTrue(approxEq(pf.readF64(8), -2.25, 1e-12))
+    assertTrue(approxEq(pf.readF64(16), 4.0, 1e-12))
+    assertTrue(approxEq(pf.readF64(24), 8.75, 1e-12))
+    # Mutating through cPtr reflects immediately in List<float> (zero-copy backing store)
+    pf.writeF64(16, 99.5)
+    assertTrue(approxEq(fs[2], 99.5, 1e-12))
+
+    xs = [10, -20, 300, 4000]
+    pi = xs.cPtr()
+    assertTrue(pi.addr() != 0)
+    assertEq(pi.readI64(0), 10)
+    assertEq(pi.readI64(8), -20)
+    assertEq(pi.readI64(16), 300)
+    assertEq(pi.readI64(24), 4000)
+    pi.writeI64(8, 777)
+    assertEq(xs[1], 777)
+
+    emptyF = listFill(0, 0.0)
+    assertEq(emptyF.cPtr().addr(), 0)
+
+    bs = bytes.fromStr("ABCD")
+    assertEq(bs.cPtr().addr(), bs.ptr().addr())
+    assertEq(bs.cPtr().readU8(0), 65)
+    assertEq(bs.cPtr().readU8(3), 68)
+}
+
+test "zero-init listFill fast path and non-zero listFill correctness" {
+    zf = listFill(1024, 0.0)
+    assertEq(len(zf), 1024)
+    assertTrue(approxEq(zf[0], 0.0, 1e-12))
+    assertTrue(approxEq(zf[1023], 0.0, 1e-12))
+    assertTrue(approxEq(zf.sum(), 0.0, 1e-12))
+
+    zi = listFill(1024, 0)
+    assertEq(len(zi), 1024)
+    assertEq(zi[0], 0)
+    assertEq(zi[1023], 0)
+    assertEq(zi.sum(), 0)
+
+    zb = listFill(32, false)
+    assertEq(len(zb), 32)
+    assertEq(zb[0], false)
+    assertEq(zb[31], false)
+
+    nf = listFill(16, 3.25)
+    assertEq(len(nf), 16)
+    assertTrue(approxEq(nf[0], 3.25, 1e-12))
+    assertTrue(approxEq(nf[15], 3.25, 1e-12))
+    assertTrue(approxEq(nf.sum(), 52.0, 1e-12))
+
+    ni = listFill(8, 7)
+    assertEq(ni.sum(), 56)
+
+    ns = listFill(4, "ok")
+    assertEq(ns[0], "ok")
+    assertEq(ns[3], "ok")
+}
+
+test "bounds-check elision on 2-arg range, compound index ops, outer hoisted lists, and affine base+j" {
+    a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    b = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+    s = testKernelRange2AndCompound(a, b, 2, 6)
+    # For j in 2..5: ((a[j] + 2*b[j]) - 0.5) * 1.5
+    # j=2: (3+3-0.5)*1.5=8.25, j=3: (4+4-0.5)*1.5=11.25, j=4: (5+5-0.5)*1.5=14.25, j=5: (6+6-0.5)*1.5=17.25 -> 51.0
+    assertTrue(approxEq(s, 51.0, 1e-12))
+    # Empty 2-arg range (lo >= hi) executes 0 iterations safely
+    assertTrue(approxEq(testKernelRange2AndCompound(a, b, 5, 2), 0.0, 1e-12))
+
+    bRows = [[1.0, 2.0, 3.0, 4.0], [2.0, 3.0, 4.0, 5.0]]
+    g = testKernelNestedGemmStyle([2.0, 3.0], bRows, 2, 4)
+    # rowC0 = 2*[1,2,3,4] + 3*[2,3,4,5] = [8, 13, 18, 23]
+    # rowC1 = 3*[1,2,3,4] + 4*[2,3,4,5] = [11, 18, 25, 32]
+    # sum = [19, 31, 43, 55]
+    assertTrue(approxEq(g[0], 19.0, 1e-12))
+    assertTrue(approxEq(g[1], 31.0, 1e-12))
+    assertTrue(approxEq(g[2], 43.0, 1e-12))
+    assertTrue(approxEq(g[3], 55.0, 1e-12))
+
+    md = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    rd = [10.0, 20.0, 30.0]
+    af = testKernelAffineAdd(md, rd, 2, 3)
+    assertTrue(approxEq(af[0], 11.0, 1e-12))
+    assertTrue(approxEq(af[2], 33.0, 1e-12))
+    assertTrue(approxEq(af[3], 14.0, 1e-12))
+    assertTrue(approxEq(af[5], 36.0, 1e-12))
+}
+
+test "Simd <4 x double>, accel_simd.ll vector primitives, and @ operator" {
+    # Simd register ops
+    v1 = Simd(1.0, -2.0, 3.0, -4.0)
+    v2 = Simd.splat(2.0)
+    assertTrue(approxEq(v1.lane(0), 1.0, 1e-12))
+    assertTrue(approxEq(v1.lane(3), -4.0, 1e-12))
+    assertTrue(approxEq((v1 + v2).sum(), 6.0, 1e-12))
+    assertTrue(approxEq((v1 - v2).sum(), -10.0, 1e-12))
+    assertTrue(approxEq((v1 * v2).sum(), -4.0, 1e-12))
+    assertTrue(approxEq((v1 / v2).sum(), -1.0, 1e-12))
+    assertTrue(approxEq((v1 * 3.0).sum(), -6.0, 1e-12))
+    assertTrue(approxEq((3.0 * v1).sum(), -6.0, 1e-12))
+    assertTrue(approxEq(v1.add(v2).sub(v2).mul(v2).div(v2).sum(), -2.0, 1e-12))
+    assertTrue(approxEq(v1.scale(2.0).sum(), -4.0, 1e-12))
+    assertTrue(approxEq(v1.abs().fma(v2, Simd.splat(1.0)).sum(), 24.0, 1e-12))
+    assertTrue(approxEq(v1.relu().sum(), 4.0, 1e-12))
+    assertTrue(approxEq(v1.clamp(-1.0, 2.0).sum(), 1.0, 1e-12))
+    assertTrue(approxEq(Simd(4.0, 9.0, 16.0, 25.0).sqrt().sum(), 14.0, 1e-12))
+    assertTrue(approxEq(v1.max(v2).sum(), 9.0, 1e-12))
+    assertTrue(approxEq(v1.min(v2).sum(), -3.0, 1e-12))
+    assertTrue(approxEq(v1 @ v2, -4.0, 1e-12))
+    assertTrue(approxEq(v1.dot(v2), -4.0, 1e-12))
+    assertTrue(approxEq(Simd(3.0, 4.0, 0.0, 0.0).norm(), 5.0, 1e-12))
+
+    # Simd.load / store / loadPtr / storePtr
+    buf = listFill(16, 0.0)
+    Simd.store(buf, 4, Simd(10.0, 20.0, 30.0, 40.0))
+    lv = Simd.load(buf, 4)
+    assertTrue(approxEq(lv.sum(), 100.0, 1e-12))
+    pbuf = buf.cPtr()
+    Simd.storePtr(pbuf, 8, lv * 2.0)
+    assertTrue(approxEq(Simd.loadPtr(pbuf, 8).sum(), 200.0, 1e-12))
+
+    # Pure-up Simd FMA kernel using cPtr + loadPtr + fma
+    va = listFill(20, 0.0)
+    vb = listFill(20, 0.0)
+    for i in range(20) {
+        va[i] = float(i + 1)
+        vb[i] = 2.0
+    }
+    assertTrue(approxEq(testSimdGemmKernel(va, vb, 20), 420.0, 1e-10))
+
+    # List<float> / List<int> vector ops and @ dot/matmul
+    fa = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    fb = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+    fc = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    assertTrue(approxEq(fa.sum(), 36.0, 1e-12))
+    assertTrue(approxEq(fa @ fb, 72.0, 1e-12))
+    assertTrue(approxEq(fa.dot(fb), 72.0, 1e-12))
+    assertTrue(approxEq(((fa + fb) * 2.0)[0], 6.0, 1e-12))
+    assertTrue(approxEq((2.0 * (fa - fc))[0], 0.0, 1e-12))
+    assertTrue(approxEq((fa * fb)[7], 16.0, 1e-12))
+    assertTrue(approxEq((fa / fb)[7], 4.0, 1e-12))
+    assertTrue(approxEq(fa.fma(fb, fc)[7], 17.0, 1e-12))
+    assertTrue(approxEq(fa.scale(0.5)[7], 4.0, 1e-12))
+    assertTrue(approxEq([-2.0, 0.0, 3.0].relu().sum(), 3.0, 1e-12))
+    assertTrue(approxEq(fa.clamp(3.0, 6.0)[0], 3.0, 1e-12))
+    assertTrue(approxEq([4.0, 9.0, 16.0, 25.0].sqrt().sum(), 14.0, 1e-12))
+    assertTrue(approxEq([-1.0, 2.0, -3.0].abs().sum(), 6.0, 1e-12))
+    assertTrue(approxEq([0.0].sigmoid()[0], 0.5, 1e-9))
+    assertTrue(approxEq([1.0, 2.0, 3.0].softmax().sum(), 1.0, 1e-9))
+    assertTrue(approxEq([3.0, 4.0].norm(), 5.0, 1e-12))
+
+    ia = [1, 2, 3, 4, 5]
+    ib = [10, 20, 30, 40, 50]
+    assertEq(ia.sum(), 15)
+    assertEq(ia @ ib, 550)
+    assertEq(ia.dot(ib), 550)
+    assertEq((ia + ib)[0], 11)
+    assertEq((ib - ia)[4], 45)
+    assertEq((ia * ib)[3], 160)
+    assertEq(ia.scale(3)[4], 15)
+
+    m1 = [[1.0, 2.0], [3.0, 4.0]]
+    m2 = [[2.0, 0.0], [1.0, 2.0]]
+    mp = m1 @ m2
+    assertTrue(approxEq(mp[0][0], 4.0, 1e-12))
+    assertTrue(approxEq(mp[0][1], 4.0, 1e-12))
+    assertTrue(approxEq(mp[1][0], 10.0, 1e-12))
+    assertTrue(approxEq(mp[1][1], 8.0, 1e-12))
+
+    # accel module functions
+    assertEq(accel.simdLanes(), 4)
+    assertEq(accel.ilpWidth(), 16)
+    assertTrue(approxEq(accel.dotIlp(fa, fb, 1), 72.0, 1e-12))
+    assertTrue(approxEq(accel.dotIlp(fa, fb, 2), 72.0, 1e-12))
+    assertTrue(approxEq(accel.dotIlp(fa, fb, 4), 72.0, 1e-12))
+    assertTrue(approxEq(accel.axpy(3.0, fa, fc)[0], 4.0, 1e-12))
+    assertTrue(approxEq(accel.dot(fa, fb), 72.0, 1e-12))
+    assertEq(accel.dot(ia, ib), 550)
+    assertTrue(approxEq(accel.sum(fa), 36.0, 1e-12))
+    assertEq(accel.sum(ia), 15)
+    assertTrue(approxEq(accel.fma(fa, fb, fc)[0], 3.0, 1e-12))
+    assertTrue(approxEq(accel.add(fa, fb)[0], 3.0, 1e-12))
+    assertTrue(approxEq(accel.sub(fa, fc)[0], 0.0, 1e-12))
+    assertTrue(approxEq(accel.mul(fa, fb)[0], 2.0, 1e-12))
+    assertTrue(approxEq(accel.div(fa, fb)[1], 1.0, 1e-12))
+    assertEq(accel.add(ia, ib)[0], 11)
+    assertEq(accel.sub(ib, ia)[0], 9)
+    assertEq(accel.mul(ia, ib)[0], 10)
+    assertEq(accel.scale(ia, 2)[2], 6)
+    assertTrue(approxEq(accel.scale(fa, 2.0)[0], 2.0, 1e-12))
+    assertTrue(approxEq(accel.relu([-1.0, 2.0]).sum(), 2.0, 1e-12))
+    assertTrue(approxEq(accel.clamp(fa, 2.0, 4.0)[0], 2.0, 1e-12))
+    assertTrue(approxEq(accel.sqrt([9.0, 16.0]).sum(), 7.0, 1e-12))
+    assertTrue(approxEq(accel.abs([-5.0, 3.0]).sum(), 8.0, 1e-12))
+    assertTrue(approxEq(accel.sigmoid([0.0])[0], 0.5, 1e-9))
+    assertTrue(approxEq(accel.softmax([1.0, 1.0]).sum(), 1.0, 1e-9))
+    assertTrue(approxEq(accel.norm([3.0, 4.0]), 5.0, 1e-12))
+    assertTrue(approxEq(accel.matmul(m1, m2)[1][0], 10.0, 1e-12))
+}
+
+test "LLVM IR verification: -O3 FMA contract, zero-init listFill, zero bounds checks, and cPtr/SIMD calls" {
+    probeSrc = """
+import c
+import accel
+
+func fmaLoop(a: List<float>, b: List<float>, n: int) -> float {
+    acc = 0.0
+    for i in range(n) {
+        acc += a[i] * b[i]
+    }
+    return acc
+}
+
+func zeroFillOnly(n: int) -> List<float> {
+    return listFill(n, 0.0)
+}
+
+func nestedGemm(rowC0: List<float>, r0: List<float>, a0: float, lo: int, hi: int) {
+    for j in range(lo, hi) {
+        rowC0[j] += a0 * r0[j]
+    }
+}
+
+func affineAdd(out: List<float>, md: List<float>, rd: List<float>, m: int, n: int) {
+    for i in range(m) {
+        base = i * n
+        for j in range(n) {
+            out[base + j] = md[base + j] + rd[j]
+        }
+    }
+}
+
+func main() {
+    a = zeroFillOnly(8)
+    p = a.cPtr()
+    print(p.addr(), fmaLoop(a, a, 8), a.sum())
+}
+"""
+    irO2 = compEmitIrForTargetOpt("/tmp/up_num_opt_probe.up", probeSrc, "", "", 0, "2")
+    irO3 = compEmitIrForTargetOpt("/tmp/up_num_opt_probe.up", probeSrc, "", "", 0, "3")
+    assertTrue(irO2 != "")
+    assertTrue(irO3 != "")
+    # -O3 emits FMA contract flags; -O2 preserves strict non-contracted FP
+    assertTrue(irO3.contains("fmul contract double"))
+    assertTrue(irO3.contains("fadd contract double"))
+    assertTrue(!irO2.contains("fmul contract double"))
+    # zero-init listFill skips scalar fill loop completely (no lf_c label in zeroFillOnly)
+    zfIdx = irO3.indexOf("define internal i64 @u_zeroFillOnly(")
+    assertTrue(zfIdx >= 0)
+    zfTail = irO3.slice(zfIdx, len(irO3))
+    zfEnd = zfTail.indexOf("\n}\n")
+    zfBody = zfTail.slice(0, zfEnd)
+    assertTrue(zfBody.contains("@up_list_new("))
+    assertTrue(!zfBody.contains("lf_c_"))
+    assertTrue(!zfBody.contains("@up_list_elem_ptr_8"))
+    # nestedGemm 2-arg range + compound += fast loop has zero bounds-check calls
+    ngIdx = irO3.indexOf("define internal void @u_nestedGemm(")
+    assertTrue(ngIdx >= 0)
+    ngTail = irO3.slice(ngIdx, len(irO3))
+    ngBody = ngTail.slice(0, ngTail.indexOf("\n}\n"))
+    fastPos = ngBody.indexOf("\nfver_fast_")
+    slowPos = ngBody.indexOf("\nfver_slow_")
+    assertTrue(fastPos >= 0 && slowPos > fastPos)
+    ngFast = ngBody.slice(fastPos, slowPos)
+    assertTrue(ngFast.contains("getelementptr inbounds i64"))
+    assertTrue(!ngFast.contains("@up_raw_elem_ptr_8"))
+    assertTrue(!ngFast.contains("@up_list_elem_ptr_8"))
+    # affineAdd out[base + j] = md[base + j] + rd[j] fast loop has zero bounds-check calls
+    afIdx = irO3.indexOf("define internal void @u_affineAdd(")
+    assertTrue(afIdx >= 0)
+    afTail = irO3.slice(afIdx, len(irO3))
+    afBody = afTail.slice(0, afTail.indexOf("\n}\n"))
+    afFastPos = afBody.indexOf("\nfver_fast_")
+    afSlowPos = afBody.indexOf("\nfver_slow_")
+    assertTrue(afFastPos >= 0 && afSlowPos > afFastPos)
+    afFast = afBody.slice(afFastPos, afSlowPos)
+    assertTrue(afFast.contains("getelementptr inbounds i64"))
+    assertTrue(!afFast.contains("@up_raw_elem_ptr_8"))
+    # cPtr and SIMD sum wired directly
+    assertTrue(irO3.contains("@up_c_list_ptr("))
+    assertTrue(irO3.contains("@up_vec_sum_f64("))
+
+    # Negative type-check: List<str>.cPtr() must be rejected cleanly
+    badIr = compEmitIrForTargetOpt("/tmp/up_num_opt_bad.up", "func main() { xs = [\"a\"]; _ = xs.cPtr() }\n", "", "", 0, "2")
+    assertEq(badIr, "")
+    # Negative type-check: invalid Simd binary op and invalid @ operands rejected
+    badSimd = compEmitIrForTargetOpt("/tmp/up_num_opt_bad2.up", "func main() { v = Simd.splat(1.0); _ = v + \"x\" }\n", "", "", 0, "2")
+    assertEq(badSimd, "")
+    badAt = compEmitIrForTargetOpt("/tmp/up_num_opt_bad3.up", "func main() { _ = \"a\" @ \"b\" }\n", "", "", 0, "2")
+    assertEq(badAt, "")
+}
+
+
+test "in-process compiler coverage: Simd, accel.*, List vector ops, @, cPtr, and compound ops" {
+    covSrc = """
+import c
+import bytes
+import accel
+
+func allOps(fa: List<float>, fb: List<float>, fc: List<float>, ia: List<int>, ib: List<int>, m1: List<List<float>>, m2: List<List<float>>) -> float {
+    v1 = Simd(1.0, -2.0, 3.0, -4.0)
+    v2 = Simd.splat(2.0)
+    _ = v1.lane(0)
+    _ = (v1 + v2) - v2
+    _ = (v1 * v2) / v2
+    _ = (v1 * 3.0) + (3.0 * v1)
+    _ = v1.add(v2).sub(v2).mul(v2).div(v2).scale(2.0).abs().fma(v2, v1).relu().clamp(-1.0, 2.0).sqrt().max(v2).min(v2)
+    _ = v1 @ v2
+    _ = v1.dot(v2)
+    _ = v1.norm()
+    buf = listFill(16, 0.0)
+    Simd.store(buf, 0, v1)
+    lv = Simd.load(buf, 0)
+    pb = buf.cPtr()
+    Simd.storePtr(pb, 4, lv)
+    _ = Simd.loadPtr(pb, 4)
+    _ = c.listPtr(fa)
+    _ = ia.cPtr()
+    _ = bytes.fromStr("ab").cPtr()
+    _ = listFill(4, 0)
+    _ = listFill(4, false)
+    _ = listFill(4, 1.5)
+    _ = listFill(4, "x")
+    _ = fa.sum() + (fa @ fb) + fa.dot(fb) + fa.norm()
+    _ = ((fa + fb) - fc) * fb / fb
+    _ = (fa * 2.0) + (2.0 * fa)
+    _ = fa.fma(fb, fc).scale(0.5).relu().clamp(0.0, 1.0).sqrt().abs().sigmoid().softmax()
+    _ = ia.sum() + (ia @ ib) + ia.dot(ib)
+    _ = ((ia + ib) - ia) * ib
+    _ = (ia * 2) + (2 * ia)
+    _ = ia.scale(3)
+    _ = m1 @ m2
+    _ = accel.simdLanes() + accel.ilpWidth()
+    _ = accel.dotIlp(fa, fb, 1) + accel.dotIlp(fa, fb, 2) + accel.dotIlp(fa, fb, 4)
+    _ = accel.axpy(2.0, fa, fc)
+    _ = accel.dot(fa, fb)
+    _ = accel.dot(ia, ib)
+    _ = accel.sum(fa)
+    _ = accel.sum(ia)
+    _ = accel.fma(fa, fb, fc)
+    _ = accel.add(fa, fb)
+    _ = accel.sub(fa, fc)
+    _ = accel.mul(fa, fb)
+    _ = accel.div(fa, fb)
+    _ = accel.add(ia, ib)
+    _ = accel.sub(ib, ia)
+    _ = accel.mul(ia, ib)
+    _ = accel.scale(fa, 2.0)
+    _ = accel.scale(ia, 2)
+    _ = accel.relu(fa)
+    _ = accel.clamp(fa, 0.0, 1.0)
+    _ = accel.sqrt(fa)
+    _ = accel.abs(fa)
+    _ = accel.sigmoid(fa)
+    _ = accel.softmax(fa)
+    _ = accel.norm(fa)
+    _ = accel.matmul(m1, m2)
+    out = listFill(len(fa), 0.0)
+    for j in range(0, len(fa)) {
+        out[j] = fa[j]
+        out[j] += fb[j]
+        out[j] -= 0.5
+        out[j] *= 2.0
+    }
+    return out.sum() + lv.sum()
+}
+
+func main() {
+    fa = [1.0, 2.0, 3.0, 4.0]
+    ia = [1, 2, 3, 4]
+    m = [[1.0, 2.0], [3.0, 4.0]]
+    print(allOps(fa, fa, fa, ia, ia, m, m))
+}
+"""
+    ir = compEmitIrForTargetOpt("/tmp/up_num_opt_cov.up", covSrc, "", "", 0, "3")
+    assertTrue(ir != "")
+    assertTrue(ir.contains("@up_c_list_ptr("))
+    assertTrue(ir.contains("@up_vec_dot_f64("))
+    assertTrue(ir.contains("@up_matmul_f64("))
+    assertTrue(ir.contains("fmul contract double"))
+}

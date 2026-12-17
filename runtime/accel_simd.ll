@@ -15,6 +15,64 @@ entry:
   ret <4 x double> %r
 }
 
+define internal <4 x double> @up_simd_load_ptr(i64 %p, i64 %elem_idx) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr double, ptr %base, i64 %elem_idx
+  %v = load <4 x double>, ptr %ep, align 8
+  ret <4 x double> %v
+}
+
+define internal void @up_simd_store_ptr(i64 %p, i64 %elem_idx, <4 x double> %v) alwaysinline nounwind {
+entry:
+  %base = inttoptr i64 %p to ptr
+  %ep = getelementptr double, ptr %base, i64 %elem_idx
+  store <4 x double> %v, ptr %ep, align 8
+  ret void
+}
+
+define internal <4 x double> @up_simd_load_list(i64 %h, i64 %idx, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep = getelementptr double, ptr %d, i64 %idx
+  %v = load <4 x double>, ptr %ep, align 8
+  ret <4 x double> %v
+}
+
+define internal void @up_simd_store_list(i64 %h, i64 %idx, <4 x double> %v, i32 %line, i32 %col) inlinehint {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %idx, 0
+  %end = add i64 %idx, 4
+  %oob = icmp sgt i64 %end, %n
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %ep = getelementptr double, ptr %d, i64 %idx
+  store <4 x double> %v, ptr %ep, align 8
+  ret void
+}
+
 define internal <4 x double> @up_simd_relu(<4 x double> %v) alwaysinline nounwind {
 entry:
   %cmp = fcmp ogt <4 x double> %v, zeroinitializer
