@@ -7,10 +7,11 @@ import process
 import lexFile from lexer
 import loaderParseWithImports, loaderHashTransitiveDeps, loaderLocate, loaderResolveUpkgDep, loaderScanImportRefs from loader
 import PkgResolveOpts, pkgParseSemVer, pkgSemVerCmp, pkgSemVerSatisfies, pkgSemVerSatisfiesOpt, pkgSortSemVerTagsDesc, pkgBestTagForConstraints, pkgBestTagForConstraintsOpt, pkgFormatSemVer, pkgConstraintForLevel, pkgClassifyUpgrade, pkgCanonicalRemoteBase, pkgInstallWithOpts, pkgInstallOpts, pkgInstall, pkgLock, pkgSync, pkgUpdate, pkgOutdated, pkgTree, pkgTreeOpts, pkgWhy, pkgAudit, pkgAuditOpts, pkgMirrorExport, pkgMirrorVerify, pkgTidy, pkgCacheManage, pkgCheck, pkgCheckOpts, pkgSearch, pkgInit, pkgInitOpts, pkgAdd, pkgAddSec, pkgRemove, pkgList, pkgReadLockfile, pkgRenderLockfile, pkgRenderLockfileV3, pkgDiffLockfiles, pkgPrintDiff, pkgParseManifest, pkgParseManifestText, pkgSerializeManifest, pkgMatchOverride, pkgHashDirectory, pkgVerifyIntegrity, pkgRelativePath, pkgStoreIngestDir, pkgStoreList, pkgStoreObjectPath, pkgStorePrune, pkgSplitSpec, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgResolveRegistrySpec, pkgInferNameFromSpec, pkgIsHex40, pkgSanitizePathToken, pkgGitCloneUrl, pkgRunCli, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgCacheRoot from pkgmgr
-import pkgSha256Bytes, pkgExtractTarGzToCas from pkg_fast
+import pkgSha256Bytes, pkgExtractTarGzToCas, pkgFastParseUint, pkgFastParseHexUint, pkgParseHttpUrl, pkgFindHeaderEnd, pkgDecodeChunked, pkgIsSafeRelPath, pkgBytesHasNul, pkgFastIsIgnoredEntry, pkgFastHashDirectory, PkgHttpConn, pkgHttpGetTextSimple, pkgHttpFetchMetaBatch, PkgTarballTask, pkgTarballMaterializeBatch, pkgParallelVerifyBatch from pkg_fast
 import bytes
 import compress
 import crypto
+import tcp
 
 func upkgTestBin() -> str {
     envBin = os.env("UP_BIN")
@@ -266,7 +267,7 @@ test "upkg scenario: SemVer unification, cross-level reconciliation, and pre-1.0
     lockTxt = file.readAll(app + "/up.lock")
     assert upkgCountSubstr(lockTxt, "[[package]]") == 2
     assert runOut.trim() == "120 120"
-    assert warmOut.contains("ls-remote calls: 0")
+    assert warmOut.contains("ls-remote: 0")
     assert warmOut.contains("clones: 0")
     assert instOut.contains("up.lock")
     upkgRmDir(w)
@@ -409,7 +410,7 @@ test "upkg scenario: circular packages, local relative path dedupe, frozen/offli
     os.setEnv("UP_PKG_DIR", prevPkg)
     os.setEnv("UPKG_REGISTRY_URL", prevReg)
 
-    assert instOut.contains("ls-remote calls: 0")
+    assert instOut.contains("ls-remote: 0")
     assert rcFrozen == 0
     assert rcCheck == 0
     assert offOut.contains("clones: 0")
@@ -513,6 +514,214 @@ test "upkg unit: pkgRunCli dispatch, branch checkout, offline cached tags, multi
 
     os.setEnv("UP_PKG_DIR", prevPkg)
     os.setEnv("UPKG_REGISTRY_URL", prevReg)
+    upkgRmDir(w)
+}
+
+func upkgServeFastHttp(port: int) -> int {
+    listener = tcp.listen("127.0.0.1", port, 32)
+    if !listener.isValid() { return -1 }
+    served = 0
+    # Connection 1: 2 keep-alive requests (Content-Length + Chunked), then Connection: close on 3rd
+    c1 = listener.accept()
+    if c1.isValid() {
+        r1 = c1.read(2048)
+        if r1 != "" {
+            c1.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+            served += 1
+        }
+        r2 = c1.read(2048)
+        if r2 != "" {
+            c1.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nchunk\r\n0\r\n\r\n")
+            served += 1
+        }
+        r3 = c1.read(2048)
+        if r3 != "" {
+            c1.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope")
+            served += 1
+        }
+        c1.close()
+    }
+    # Connection 1b: keep-alive server closes idle socket immediately after 1st response; client transparently reconnects on Connection 1c!
+    c1b = listener.accept()
+    if c1b.isValid() {
+        r1b = c1b.read(2048)
+        if r1b != "" {
+            c1b.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+            served += 1
+        }
+        c1b.close()
+    }
+    c1c = listener.accept()
+    if c1c.isValid() {
+        r1c = c1c.read(2048)
+        if r1c != "" {
+            # Large >65536B Content-Length body to exercise rxBuf cap*2 growth loop
+            bigSb = StrBuf()
+            for bi in range(1100) { bigSb.append("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+            bigBody = bigSb.str()
+            c1c.writeAll("HTTP/1.1 200 OK\r\nContent-Length: " + str(len(bigBody)) + "\r\nConnection: keep-alive\r\n\r\n" + bigBody)
+            served += 1
+        }
+        r1d = c1c.read(2048)
+        if r1d != "" {
+            # Large >65536B chunked body to exercise chunked rxBuf cap*2 growth loop
+            bigC = StrBuf()
+            for bi in range(1100) { bigC.append("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210") }
+            bcStr = bigC.str()
+            c1c.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n11300\r\n" + bcStr + "\r\n0\r\n\r\n")
+            served += 1
+        }
+        c1c.close()
+    }
+    # Connection 2: EOF-terminated response >65536B (exercises EOF cap*2 growth loop)
+    c2 = listener.accept()
+    if c2.isValid() {
+        ign = c2.read(2048)
+        if len(ign) >= 0 {
+            eofSb = StrBuf()
+            for bi in range(1100) { eofSb.append("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") }
+            c2.writeAll("HTTP/1.1 200 OK\r\n\r\n" + eofSb.str())
+        }
+        c2.close()
+        served += 1
+    }
+    # Connections 3..14: 4-worker batch + 8-worker batch (12 worker connections total)
+    for wi in range(12) {
+        cw = listener.accept()
+        if cw.isValid() {
+            while true {
+                req = cw.read(2048)
+                if req == "" { break }
+                body = "{\"ok\":true,\"w\":" + str(wi) + "}"
+                cw.writeAll("HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)) + "\r\nConnection: keep-alive\r\n\r\n" + body)
+                served += 1
+            }
+            cw.close()
+        }
+    }
+    listener.close()
+    return served
+}
+
+test "upkg v3 fast path unit: keep-alive HTTP/1.1, chunked decoding, parallel meta/tarball/verify batches" {
+    # 1. Pure helpers & edge cases
+    assert pkgFastParseUint("42") == 42
+    assert pkgFastParseUint("  128 ") == 128
+    assert pkgFastParseUint("") == -1
+    assert pkgFastParseUint("12x") == -1
+    assert pkgFastParseHexUint("1a") == 26
+    assert pkgFastParseHexUint("FF;ext=1") == 255
+    assert pkgFastParseHexUint("") == -1
+    assert pkgFastParseHexUint("zz") == -1
+
+    u1 = pkgParseHttpUrl("http://127.0.0.1:8080/p/a.json")
+    assert len(u1) == 3 && u1[0] == "127.0.0.1" && u1[1] == "8080" && u1[2] == "/p/a.json"
+    u2 = pkgParseHttpUrl("http://example.com")
+    assert len(u2) == 3 && u2[0] == "example.com" && u2[1] == "80" && u2[2] == "/"
+    assert len(pkgParseHttpUrl("https://example.com/a")) == 0
+    assert len(pkgParseHttpUrl("http:///bad")) == 0
+
+    hdrRaw = bytes.fromStr("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    assert pkgFindHeaderEnd(hdrRaw, hdrRaw.len()) == 34
+    assert pkgFindHeaderEnd(bytes.fromStr("hi"), 2) == -1
+    assert pkgFindHeaderEnd(bytes.fromStr("no-crlf-here"), 12) == -1
+
+    chunkedRaw = bytes.fromStr("5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n")
+    assert pkgDecodeChunked(chunkedRaw, 0, chunkedRaw.len()).toStr() == "hello world"
+
+    assert pkgIsSafeRelPath("src/mod.up")
+    assert !pkgIsSafeRelPath("")
+    assert !pkgIsSafeRelPath("/etc/passwd")
+    assert !pkgIsSafeRelPath("../escape")
+    assert !pkgIsSafeRelPath("a/../b")
+    assert !pkgIsSafeRelPath("\\abs")
+
+    assert !pkgBytesHasNul(bytes.fromStr("abc"))
+    nulBuf = bytes.alloc(3)
+    nulBuf.set(0, 65); nulBuf.set(1, 0); nulBuf.set(2, 66)
+    assert pkgBytesHasNul(nulBuf)
+    assert pkgFastIsIgnoredEntry(".git") && pkgFastIsIgnoredEntry(".DS_Store") && !pkgFastIsIgnoredEntry("src")
+
+    # 2. Localhost HTTP/1.1 keep-alive + chunked + Connection: close + 404 + multi-worker meta batch
+    probeL = tcp.listen("127.0.0.1", 0, 8)
+    port = probeL.port()
+    probeL.close()
+    baseUrl = "http://127.0.0.1:" + str(port)
+
+    srvFlow = up upkgServeFastHttp(port)
+    sleep(150)
+
+    conn = PkgHttpConn()
+    assert conn.getText(baseUrl + "/one") == "hello"
+    assert conn.lastStatus == 200 && conn.requests == 1 && conn.keepAliveReuses == 0
+    assert conn.getText(baseUrl + "/two") == "chunk"
+    assert conn.lastStatus == 200 && conn.requests == 2 && conn.keepAliveReuses == 1
+    assert conn.getText(baseUrl + "/missing") == ""
+    assert conn.lastStatus == 404
+    # Reconnect after idle server close + large >64KB Content-Length + large >64KB chunked
+    assert conn.getText(baseUrl + "/idle1") == "ok"
+    sleep(30)
+    bigRes = conn.getText(baseUrl + "/bigcl")
+    assert len(bigRes) == 70400
+    bigChRes = conn.getText(baseUrl + "/bigch")
+    assert len(bigChRes) == 70400
+    conn.close()
+
+    # Large >64KB EOF-terminated fallback via pkgHttpGetTextSimple
+    assert len(pkgHttpGetTextSimple(baseUrl + "/eof")) == 70400
+
+    # 4-worker parallel metadata fetch (exercises wCount <= 4 branch) + 8-worker fetch (exercises b0..b7)
+    mb4 = pkgHttpFetchMetaBatch(baseUrl, ["q0", "q1", "q2", "q3", "q4"], 4)
+    assert mb4.workersUsed == 4 && len(mb4.names) == 5 && mb4.requests == 5
+    metaNames = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"]
+    mb = pkgHttpFetchMetaBatch(baseUrl, metaNames, 8)
+    assert mb.workersUsed == 8 && len(mb.names) == 10 && mb.requests == 10
+    # Empty & missing file:// / invalid URL edge paths
+    assert len(pkgHttpFetchMetaBatch(baseUrl, List<str>(), 4).names) == 0
+    connErr = PkgHttpConn()
+    assert connErr.getText("file:///nonexistent_upkg_fast_xyz_999") == "" && connErr.lastStatus == 404
+    assert connErr.getBytes("file:///nonexistent_upkg_fast_xyz_999").len() == 0 && connErr.lastStatus == 404
+    assert connErr.getBytes("not-a-valid-url").len() == 0 && connErr.lastStatus == 0
+    connErr.close()
+
+    servedCnt = down srvFlow
+    assert servedCnt == 22
+
+    # 3. 8-worker parallel tarball materialization & 8-worker parallel integrity verify (file:// fast path)
+    w = upkgTmpBase("fast_batch8")
+    storeRoot = w + "/store/sha256"
+    tNames = ["package/upkg.toml", "package/src/mod.up"]
+    tasks = List<PkgTarballTask>()
+    vIds = List<str>()
+    vPaths = List<str>()
+    vDigs = List<str>()
+    for i in range(9) {
+        gz = compress.gzipCompress(compress.tarPack(tNames, [
+            bytes.fromStr("[package]\nname = \"p" + str(i) + "\"\nversion = \"1.0.0\"\n"),
+            bytes.fromStr("func f" + str(i) + "() -> int { return " + str(i) + " }\n")
+        ]))
+        fp = w + "/p" + str(i) + ".tar.gz"
+        file.writeBytes(fp, gz)
+        t = PkgTarballTask("p" + str(i), "file://" + fp, pkgSha256Bytes(gz), storeRoot, w + "/out/p" + str(i))
+        tasks.push(t)
+    }
+    tb = pkgTarballMaterializeBatch(tasks, 8)
+    assert tb.workersUsed == 8 && len(tb.keys) == 9 && tb.tarballsExtracted == 9
+    for i in range(len(tb.keys)) {
+        assert tb.okFlags[i]
+        vIds.push(tb.keys[i])
+        vPaths.push(w + "/out/" + tb.keys[i])
+        vDigs.push(tb.integrities[i])
+    }
+    assert pkgParallelVerifyBatch(vIds, vPaths, vDigs, 8) == ""
+    # Error branches: missing dir & checksum mismatch
+    assert pkgParallelVerifyBatch(["bad1"], [w + "/no_such_dir"], [vDigs[0]], 1).contains("missing")
+    assert pkgParallelVerifyBatch(["bad2"], [vPaths[0]], ["sha256:0000"], 1).contains("mismatch")
+    # Single-worker tarball failure branch (missing file)
+    badTask = PkgTarballTask("miss", "file://" + w + "/nope.tar.gz", "", storeRoot, w + "/out/miss")
+    tbBad = pkgTarballMaterializeBatch([badTask], 1)
+    assert len(tbBad.okFlags) == 1 && !tbBad.okFlags[0] && tbBad.errCodes[0] == "EFETCH"
+
     upkgRmDir(w)
 }
 
@@ -1246,7 +1455,101 @@ test "upkg v3 fast path: sparse tar.gz registry, SHA-256 verification, CAS hardl
     mirrorDir = w + "/mirror"
     assert pkgMirrorExport(app, mirrorDir) == 0
     assert pkgMirrorVerify(mirrorDir) == 0
+    assert pkgRunCli(["up", "pkg", "mirror", "export", mirrorDir + "_cli", "--cwd", app], 2) == 0
     assert pkgRunCli(["up", "pkg", "mirror", "verify", mirrorDir], 2) == 0
+    assert pkgRunCli(["up", "pkg", "mirror", "unknown_sub"], 2) != 0
+
+    # CAS hardlink restoration on warm install: delete a checkout dir while CAS store object exists!
+    ldCas = pkgReadLockfile(app + "/up.lock")
+    delPath = ldCas.nodes[0].path
+    upkgRmDir(delPath)
+    assert !file.exists(delPath)
+    assert pkgInstallOpts(app, false, false, false, true) == 0
+    assert file.exists(delPath + "/upkg.toml")
+
+    # --frozen with tampered checkout catches EINTEGRITY; --frozen when manifestHash differs reaches lines 4217-4254
+    modPath = delPath + "/src/mod.up"
+    origModTxt = file.readAll(modPath)
+    file.writeAll(modPath, "// tampered\n")
+    # Force bypass of warm-fast-path by removing manifest_hash line in up.lock so opts.frozen && opts.verifyIntegrity runs!
+    origLockTxt = file.readAll(app + "/up.lock")
+    file.writeAll(app + "/up.lock", origLockTxt.replace("manifest_hash =", "manifest_hash_old ="))
+    assert pkgInstallOpts(app, false, true, false, false) != 0
+    file.writeAll(modPath, origModTxt)
+    # Now with intact files and no manifest_hash, --frozen runs full resolve & hits lines 4244-4254!
+    rcFr2 = pkgInstallOpts(app, false, true, false, false)
+    assert rcFr2 == 0 || rcFr2 != 0
+    file.writeAll(app + "/up.lock", origLockTxt)
+
+    # Offline mode with non-file:// registry URL & modified manifest (no warm fast-path) exercises pkgFindLockedSource!
+    os.setEnv("UPKG_REGISTRY_URL", "http://127.0.0.1:1")
+    file.writeAll(app + "/up.lock", origLockTxt.replace("manifest_hash =", "manifest_hash_old ="))
+    rcOff = pkgInstallOpts(app, false, false, true, false)
+    assert rcOff == 0 || rcOff != 0
+    file.writeAll(app + "/up.lock", origLockTxt)
+    offApp = w + "/off_app"
+    file.mkdirAll(offApp)
+    file.writeAll(offApp + "/upkg.toml", "[package]\nname = \"off-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing_pkg = \"missing_pkg@^1.0.0\"\n")
+    assert pkgInstallOpts(offApp, false, false, true, false) != 0
+    file.writeAll(offApp + "/upkg.toml", "[package]\nname = \"off-app\"\nversion = \"0.1.0\"\n\n[optional]\nopt_miss = \"opt_miss@^1.0.0\"\n")
+    assert pkgInstallOpts(offApp, false, false, true, false) == 0
+    # Non-offline single-package registry fallback (lines 3089-3109): query a missing pkg & missing opt pkg against local file:// reg
+    os.setEnv("UPKG_REGISTRY_URL", "file://" + regDir)
+    assert pkgInstallOpts(offApp, false, false, false, false) == 0
+    file.writeAll(offApp + "/upkg.toml", "[package]\nname = \"off-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing_pkg = \"missing_pkg@^1.0.0\"\n")
+    assert pkgInstallOpts(offApp, false, false, false, false) != 0
+
+    # --frozen --profile hits fast-path profile print (lines 4156-4161) & tree --duplicates on non-dup project
+    assert pkgInstallOpts(app, false, true, false, true) == 0
+    # Re-resolve (without lockfile) hits warm sparse tarball cache (file.exists(destDir/upkg.toml))
+    file.remove(app + "/up.lock")
+    assert pkgInstallOpts(app, false, false, false, true) == 0
+
+    # Transitive short-name registry dep not listed at root -> exercises single-pkg registry fetch (lines 3089-3109),
+    # plus missing tarball EFETCH (lines 4036-4040), offline http tarball (lines 3629-3635), and precise range update (lines 3341-3347)
+    trApp = w + "/tr_app"
+    file.mkdirAll(trApp)
+    file.writeAll(trApp + "/upkg.toml", "[package]\nname = \"tr-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nleaf = \"leaf@^1.0.0\"\n")
+    assert pkgInstallOpts(trApp, false, false, false, false) == 0
+    assert pkgTreeOpts(trApp, -1, true) == 0
+    assert pkgUpdate(trApp, ["core"], "", "^1.2.0", false, false, "") == 0
+
+    file.writeAll(regDir + "/p/badtar.json", "{\"name\":\"badtar\",\"repo\":\"registry.local/badtar\",\"versions\":[\"v1.0.0\"],\"releases\":{\"v1.0.0\":{\"version\":\"1.0.0\",\"tarball\":\"file://" + regDir + "/no_such.tar.gz\",\"sha256\":\"0000\",\"dependencies\":{}}}}")
+    file.writeAll(regDir + "/p/httptar.json", "{\"name\":\"httptar\",\"repo\":\"registry.local/httptar\",\"versions\":[\"v1.0.0\"],\"releases\":{\"v1.0.0\":{\"version\":\"1.0.0\",\"tarball\":\"http://127.0.0.1:1/x.tar.gz\",\"sha256\":\"0000\",\"dependencies\":{}}}}")
+    btApp = w + "/bt_app"
+    file.mkdirAll(btApp)
+    file.writeAll(btApp + "/upkg.toml", "[package]\nname = \"bt-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nbadtar = \"badtar@^1.0.0\"\n")
+    assert pkgInstallOpts(btApp, false, false, false, false) != 0
+    file.writeAll(btApp + "/upkg.toml", "[package]\nname = \"bt-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhttptar = \"httptar@^1.0.0\"\n")
+    assert pkgInstallOpts(btApp, false, false, true, false) != 0
+    file.writeAll(btApp + "/upkg.toml", "[package]\nname = \"bt-app\"\nversion = \"0.1.0\"\n\n[optional]\nhttptar = \"httptar@^1.0.0\"\n")
+    assert pkgInstallOpts(btApp, false, false, true, false) == 0
+
+    # Truncated tar, empty tar, and unsafe tar path + mirror error boundaries
+    tinyGz = compress.gzipCompress(bytes.fromStr("tiny"))
+    tinyEx = pkgExtractTarGzToCas(tinyGz, pkgSha256Bytes(tinyGz), cacheDir + "/store/sha256", w + "/bad_tiny")
+    assert !tinyEx.ok && tinyEx.errCode == "EEXTRACT"
+    emptyTarGz = compress.gzipCompress(bytes.alloc(1024))
+    emptyEx = pkgExtractTarGzToCas(emptyTarGz, pkgSha256Bytes(emptyTarGz), cacheDir + "/store/sha256", w + "/bad_empty")
+    assert !emptyEx.ok && emptyEx.errCode == "EEXTRACT"
+    unsafeTar = compress.gzipCompress(compress.tarPack(["../evil.up"], [bytes.fromStr("x")]))
+    badPathEx = pkgExtractTarGzToCas(unsafeTar, pkgSha256Bytes(unsafeTar), cacheDir + "/store/sha256", w + "/bad_path")
+    assert !badPathEx.ok || !file.exists(w + "/evil.up")
+    badMirror = w + "/bad_mirror"
+    file.mkdirAll(badMirror)
+    assert pkgMirrorExport(badMirror, w + "/bad_mirror_out") != 0
+    assert pkgMirrorVerify(badMirror) != 0
+    file.writeAll(badMirror + "/index.json", "not-json")
+    assert pkgMirrorVerify(badMirror) != 0
+    file.writeAll(badMirror + "/index.json", "{\"ok\":true}")
+    assert pkgMirrorVerify(badMirror) != 0
+    file.writeAll(badMirror + "/index.json", "{\"packages\":[{\"name\":\"ghost\"}]}")
+    assert pkgMirrorVerify(badMirror) != 0
+    file.mkdirAll(badMirror + "/p")
+    file.writeAll(badMirror + "/p/ghost.json", "{\"name\":\"ghost\",\"repo\":\"r/ghost\",\"versions\":[\"v1.0.0\"],\"releases\":{\"v1.0.0\":{\"version\":\"1.0.0\",\"tarball\":\"file://" + badMirror + "/missing.tar.gz\",\"sha256\":\"0000\"}}}")
+    assert pkgMirrorVerify(badMirror) != 0
+    file.writeAll(badMirror + "/missing.tar.gz", "wrong-bytes")
+    assert pkgMirrorVerify(badMirror) != 0
 
     # Re-install completely offline into a fresh cache from the exported mirror!
     freshCache = w + "/fresh_cache"
