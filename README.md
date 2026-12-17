@@ -228,8 +228,8 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 | --- | --- | --- | --- |
 | **Self-hosted compiler and unified CLI** | `v0.1.0` | Done | 19 module self-hosted compiler (`src/`), 3 stage fixed-point proof, 0 byte leak verification, full CLI, mobile, and WASM targets |
 | **Embedded LLVM / LLD and built-in codecs** | `v0.2.0` | Done | In-process `libLLVM 18` and `lld 18`, standalone `.dmg`/`.msi`/`.deb`/`.tar.gz`/`.zip` releases, built-in ser/de and compression, and coverage UI |
-| **Self-hosted runtime and `-O0` native backend** | `v0.3.0` | Done | Pure `.up` runtime modules (`runtime/up/*.up`, `up build-runtime`), direct x86-64/ARM64 machine-code emitter and ELF64/Mach-O/PE32+ linker (10.3x faster `-O0` compiles, 92.8% lower compiler RSS), and closure/try/scope optimizations |
-| **Incremental builds, SIMD, and IDE parity** | `v0.4.0` | Planned | Module-level incremental caching, `Simd` and zero-copy buffer views, exhaustive `match`, generic bounds, and complete LSP/DAP tooling |
+| **Self-hosted runtime, `-O0` native backend, LSP/DAP & numeric codegen** | `v0.3.0` | Done | Pure `.up` runtime (`runtime/up/*.up`), direct x86-64/ARM64 `-O0` backend & ELF64/Mach-O/PE32+ linker (10.3x faster `-O0`, 92.8% lower RSS), `up lsp` IDE extensions + `up debug --dap`, `List.cPtr()` / `Simd` / bounds-elision / `--fp-contract`, and SSA `-O3` dominance fix |
+| **Incremental builds, ThinLTO, and static safety** | `v0.4.0` | Planned | Module-level incremental caching, parallel LLVM codegen & ThinLTO, exhaustive `match`, generic interface bounds, and expanded compile-time `reflect` |
 | **Scheduler tuning, lockfiles, and WASI P2** | `v0.5.0` | Planned | Work-stealing scheduler tuning, `upkg.lock` deterministic dependency solver, workspace builds, and WebAssembly Component Model / mobile zero-copy FFI |
 | **Fuzzing, regression gates, and 1.0 freeze** | `v0.6.0` to `v1.0.0` | Planned | Built-in `up fuzz`, automated GCP `n2-standard-8` RSS and latency gates, standard library audit, and stable `v1.0.0` language and ABI guarantee |
 
