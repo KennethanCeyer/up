@@ -45,15 +45,18 @@ version = "0.1.0"
 "up.ml" = "github.com/KennethanCeyer/up.ml"
 ```
 
-Once installed, import the module root or any submodule directly in `.up` source files:
+Once installed, explicitly import the symbols you need (or bind a qualified namespace alias) so dependencies stay obvious and demand-driven tree-shaking compiles only reachable code:
 
 ```up
-import up.data
-import up.plot
-import up.num
-import up.image
-import up.audio
-import up.ml
+import { DataFrame, Series } from up.data
+import { Chart } from up.plot
+import { NdArray, linspace, toNdArray } from up.num
+import { Image, Color, toColor } from up.image
+import { AudioBuffer, sineWave } from up.audio
+import { Linear, AdamW, HuberLoss, sequential, toTensor } from up.ml
+
+# Or bind a qualified module namespace (never pollutes unqualified scope):
+import up.ml as ml
 ```
 
 You can also browse and search all official and community packages via the CLI or web registry:

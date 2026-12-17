@@ -1,17 +1,24 @@
 # Packages (`upkg`) and Editor Support (`up lsp`)
 
-## Modules Without Namespaces
+## Modules Without Namespaces & Strict Explicit Imports
 
-File paths define modules directly. You do not write `namespace` or `package` declarations at the top of `.up` files:
+File paths define modules directly. You do not write `namespace` or `package` declarations at the top of `.up` files. Every file has an isolated import scope so every symbol's origin is explicit and demand-driven LLVM IR tree-shaking compiles only reachable declarations:
 
 ```up
-import math
-import file as f
-import open from file
-import { area, Circle } from sub.geometry
+import math                                      # qualified namespace only: math.sin(x)
+import file as f                                 # aliased namespace only: f.readAll(p)
+import open from file                            # explicit selective stdlib symbol
+import { area as rectArea, Circle } from sub.geometry
+from sub.geometry import { perimeter }           # `from ... import ...` form
+import up.ml as ml                               # qualified package namespace: ml.Linear(...)
 ```
 
-Standard library packages are lowercase (`file`, `path`, `math`, `strings`, `os`, `io`, `time`, `date`, `net`, `http`, `json`, `regex`, `crypto`, `random`, `shm`, `asyncio`, `dynlib`, `log`, `errors`).
+- **No implicit leaks:** `import mod` and `import mod as alias` bind only the namespace (`mod.sym` / `alias.sym`) and never dump symbols into unqualified scope. Using an unimported symbol or standard library module is rejected at compile time (`E_UNIMPORTED_SYMBOL`, `E_UNIMPORTED_MODULE`).
+- **Private symbols:** Top-level declarations prefixed with `_` are private to their defining file (`E_PRIVATE_SYMBOL`).
+- **Barrel `mod.up` manifests:** A package entry file named `mod.up` re-exports public symbols from submodules in its own directory subtree; regular `.up` files never transitively re-export their private imports.
+- **Demand-driven tree-shaking:** `up` prunes unreachable user functions, classes, and runtime intrinsics before LLVM IR emission.
+
+Standard library packages are lowercase (`file`, `path`, `math`, `strings`, `os`, `io`, `time`, `date`, `net`, `tcp`, `udp`, `http`, `json`, `jsonl`, `csv`, `toml`, `yaml`, `xlsx`, `ini`, `xml`, `msgpack`, `cbor`, `encoding`, `compress`, `regex`, `crypto`, `random`, `bytes`, `asyncio`, `cancel`, `atomic`, `lock`, `pipe`, `signal`, `dynlib`, `term`, `log`, `errors`, `reflect`, `mock`, `c`, `accel`).
 
 ### Circular Imports
 

@@ -1,0 +1,332 @@
+# Regression test suite for strict explicit imports, qualified module namespaces,
+# selective item aliases, `from mod import ...`, barrel `mod.up` re-exports,
+# private `_` visibility, foreign receiver extension imports, and LLVM IR tree-shaking.
+
+import os
+import file
+import process
+import compEmitIrForTargetOpt from compiler
+
+func mvUpBin() -> str {
+    envBin = os.env("UP_BIN")
+    if envBin != "" { return envBin }
+    if file.exists("/tmp/up3") { return "/tmp/up3" }
+    if file.exists("./up") { return "./up" }
+    return "up"
+}
+
+func mvRmDir(d: str) {
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + d.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf '" + d + "'")
+    }
+}
+
+func mvMakeDir(tag: str) -> str {
+    d = file.tempDir().replace("\\", "/") + "/up_mv_" + tag + "_" + str(os.pid())
+    mvRmDir(d)
+    file.mkdirAll(d)
+    return d
+}
+
+func mvRun(upBin: str, dir: str, cdir: str, entry: str) -> str {
+    if os.platform() == "windows" {
+        prevC = os.env("UP_CACHE_DIR")
+        os.setEnv("UP_CACHE_DIR", cdir)
+        out = process.capture("cd /d \"" + dir.replace("/", "\\") + "\" && call \"" + upBin + "\" run \"" + entry + "\" 2>&1")
+        os.setEnv("UP_CACHE_DIR", prevC)
+        return out
+    }
+    return process.capture("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' run '" + entry + "' 2>&1")
+}
+
+func mvCheck(upBin: str, dir: str, cdir: str, entry: str, outFile: str) -> int {
+    if os.platform() == "windows" {
+        prevC = os.env("UP_CACHE_DIR")
+        os.setEnv("UP_CACHE_DIR", cdir)
+        rc = process.exec("cd /d \"" + dir.replace("/", "\\") + "\" && call \"" + upBin + "\" check \"" + entry + "\" >\"" + outFile.replace("/", "\\") + "\" 2>&1")
+        os.setEnv("UP_CACHE_DIR", prevC)
+        return rc
+    }
+    return process.exec("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' check '" + entry + "' >'" + outFile + "' 2>&1")
+}
+
+func mvEmitLlvm(upBin: str, dir: str, cdir: str, entry: str, llFile: str) -> int {
+    if os.platform() == "windows" {
+        prevC = os.env("UP_CACHE_DIR")
+        os.setEnv("UP_CACHE_DIR", cdir)
+        rc = process.exec("cd /d \"" + dir.replace("/", "\\") + "\" && call \"" + upBin + "\" emit-llvm -o \"" + llFile.replace("/", "\\") + "\" \"" + entry + "\"")
+        os.setEnv("UP_CACHE_DIR", prevC)
+        return rc
+    }
+    return process.exec("cd '" + dir + "' && UP_CACHE_DIR='" + cdir + "' '" + upBin + "' emit-llvm -o '" + llFile + "' '" + entry + "'")
+}
+
+test "module imports: qualified namespace, alias, selective, braced alias, from-import, and stdlib selective" {
+    upBin = mvUpBin()
+    dir = mvMakeDir("forms")
+    cdir = dir + "/cache"
+    file.mkdirAll(dir + "/sub")
+
+    file.writeAll(dir + "/helper.up", """func _hidden() -> int => 7
+func triple(x: int) -> int => x * 3
+func scaled(x: int, k: int) -> int => x * k + _hidden()
+const OFFSET = 100
+enum Mode { Fast = 1, Safe = 2 }
+class Vec2 {
+    x: int
+    y: int
+    func init(x: int, y: int) { this.x = x; this.y = y }
+    func normSq() -> int => this.x * this.x + this.y * this.y
+}
+""")
+    file.writeAll(dir + "/sub/geo.up", """func rectArea(w: int, h: int) -> int => w * h
+""")
+    file.writeAll(dir + "/main.up", """import helper
+import helper as h
+import triple from helper
+import { scaled as bscale, Vec2, OFFSET, Mode } from helper
+from sub.geo import { rectArea as rArea }
+import sub.geo as geo
+import path as p
+import join as pjoin from path
+
+func takeVec(v: h.Vec2) -> int => v.normSq()
+
+func main() {
+    a = helper.triple(4)
+    b = h.scaled(5, 2)
+    c = triple(6)
+    d = bscale(3, 4)
+    v = Vec2(3, 4)
+    v2 = h.Vec2(1, 2)
+    e = rArea(5, 6)
+    f = geo.rectArea(3, 7)
+    j1 = p.join("pkg", "mod.up")
+    j2 = pjoin("a", "b")
+    print(a, b, c, d, v.normSq(), takeVec(v2), OFFSET, h.OFFSET, Mode.Fast, h.Mode.Safe, e, f, j1, j2)
+}
+""")
+
+    out = mvRun(upBin, dir, cdir, "main.up")
+    assertEq(out.trim(), "12 17 18 19 25 5 100 100 1 2 30 21 pkg/mod.up a/b")
+    mvRmDir(dir)
+}
+
+test "strict visibility: namespace import does not leak bare symbols and selective import does not leak siblings" {
+    upBin = mvUpBin()
+    dir = mvMakeDir("strict")
+    cdir = dir + "/cache"
+
+    file.writeAll(dir + "/lib.up", """func _secret() -> int => 9
+func alpha() -> int => 1
+func beta() -> int => 2
+""")
+
+    # 1. Bare namespace import calling unqualified symbol -> E_UNIMPORTED_SYMBOL
+    file.writeAll(dir + "/bad_bare.up", """import lib
+func main() { print(alpha()) }
+""")
+    rc1 = mvCheck(upBin, dir, cdir, "bad_bare.up", dir + "/o1.txt")
+    assertTrue(rc1 != 0)
+    assertTrue(file.readAll(dir + "/o1.txt").contains("E_UNIMPORTED_SYMBOL"))
+
+    # 2. Selective import calling unimported sibling -> E_UNIMPORTED_SYMBOL
+    file.writeAll(dir + "/bad_sib.up", """import alpha from lib
+func main() { print(beta()) }
+""")
+    rc2 = mvCheck(upBin, dir, cdir, "bad_sib.up", dir + "/o2.txt")
+    assertTrue(rc2 != 0)
+    assertTrue(file.readAll(dir + "/o2.txt").contains("E_UNIMPORTED_SYMBOL"))
+
+    # 3. Missing stdlib import -> E_UNIMPORTED_MODULE
+    file.writeAll(dir + "/bad_std.up", """func main() { print(file.exists(".")) }
+""")
+    rc3 = mvCheck(upBin, dir, cdir, "bad_std.up", dir + "/o3.txt")
+    assertTrue(rc3 != 0)
+    assertTrue(file.readAll(dir + "/o3.txt").contains("E_UNIMPORTED_MODULE"))
+
+    # 4. Importing private `_` symbol -> E_PRIVATE_SYMBOL
+    file.writeAll(dir + "/bad_priv.up", """import _secret from lib
+func main() { print(_secret()) }
+""")
+    rc4 = mvCheck(upBin, dir, cdir, "bad_priv.up", dir + "/o4.txt")
+    assertTrue(rc4 != 0)
+    assertTrue(file.readAll(dir + "/o4.txt").contains("E_PRIVATE_SYMBOL"))
+
+    # 5. Importing unknown symbol -> E_UNKNOWN_IMPORT
+    file.writeAll(dir + "/bad_unk.up", """import gamma from lib
+func main() { print(1) }
+""")
+    rc5 = mvCheck(upBin, dir, cdir, "bad_unk.up", dir + "/o5.txt")
+    assertTrue(rc5 != 0)
+    assertTrue(file.readAll(dir + "/o5.txt").contains("E_UNKNOWN_IMPORT"))
+
+    mvRmDir(dir)
+}
+
+test "barrel mod.up re-exports package submodules while regular files do not leak transitive imports" {
+    upBin = mvUpBin()
+    dir = mvMakeDir("barrel")
+    cdir = dir + "/cache"
+    file.mkdirAll(dir + "/mypkg")
+
+    file.writeAll(dir + "/mypkg/core.up", """class Widget {
+    v: int
+    func init(v: int) { this.v = v }
+}
+func [int].sumBoost() -> int {
+    s = 0
+    for x in this { s += x + 1 }
+    return s
+}
+""")
+    file.writeAll(dir + "/mypkg/extra.up", """import Widget from core
+func Widget.doubled() -> int => this.v * 2
+func makeWidget(n: int) -> Widget => Widget(n)
+""")
+    file.writeAll(dir + "/mypkg/mod.up", """import core
+import extra
+func pkgVer() -> str => "1.0"
+""")
+
+    # Valid explicit import from barrel mod.up (same-package Widget.doubled works without extra import; built-in [int].sumBoost requires explicit import!)
+    file.writeAll(dir + "/ok.up", """import { makeWidget, pkgVer, sumBoost } from mypkg
+func main() {
+    w = makeWidget(21)
+    xs = [1, 2, 3]
+    print(pkgVer(), w.doubled(), xs.sumBoost())
+}
+""")
+    outOk = mvRun(upBin, dir, cdir, "ok.up")
+    assertEq(outOk.trim(), "1.0 42 9")
+
+    # Missing explicit import of foreign extension `sumBoost` -> E_UNIMPORTED_SYMBOL
+    file.writeAll(dir + "/bad_ext.up", """import { makeWidget } from mypkg
+func main() {
+    xs = [1, 2, 3]
+    print(xs.sumBoost())
+}
+""")
+    rcExt = mvCheck(upBin, dir, cdir, "bad_ext.up", dir + "/oext.txt")
+    assertTrue(rcExt != 0)
+    assertTrue(file.readAll(dir + "/oext.txt").contains("E_UNIMPORTED_SYMBOL"))
+
+    # Non-barrel file `extra.up` must NOT re-export `Widget` from `core.up`
+    file.writeAll(dir + "/bad_trans.up", """import Widget from mypkg.extra
+func main() { print(Widget(1).v) }
+""")
+    rcTr = mvCheck(upBin, dir, cdir, "bad_trans.up", dir + "/otr.txt")
+    assertTrue(rcTr != 0)
+    assertTrue(file.readAll(dir + "/otr.txt").contains("E_UNKNOWN_IMPORT"))
+
+    mvRmDir(dir)
+}
+
+test "tree shaking: emit-llvm prunes unreachable functions and classes from imported modules" {
+    upBin = mvUpBin()
+    dir = mvMakeDir("shake")
+    cdir = dir + "/cache"
+
+    file.writeAll(dir + "/biglib.up", """func usedLeaf(x: int) -> int => x + 42
+func unusedHeavyAlpha(x: int) -> int => x * 100 + 7
+func unusedHeavyBeta(x: int) -> int => unusedHeavyAlpha(x) + 9
+class UnusedMegaModel {
+    weights: List<float>
+    func init() { this.weights = [1.0, 2.0, 3.0] }
+    func trainSlow() -> float => this.weights[0]
+}
+""")
+    file.writeAll(dir + "/main.up", """import usedLeaf from biglib
+func main() { print(usedLeaf(8)) }
+""")
+
+    llFile = dir + "/out.ll"
+    rc = mvEmitLlvm(upBin, dir, cdir, "main.up", llFile)
+    assertEq(rc, 0)
+    ir = file.readAll(llFile)
+    assertTrue(ir.contains("@u_usedLeaf"))
+    assertFalse(ir.contains("@u_unusedHeavyAlpha"))
+    assertFalse(ir.contains("@u_unusedHeavyBeta"))
+    assertFalse(ir.contains("@u_UnusedMegaModel__trainSlow"))
+    assertFalse(ir.contains("%struct.UnusedMegaModel"))
+
+    out = mvRun(upBin, dir, cdir, "main.up")
+    assertEq(out.trim(), "50")
+    mvRmDir(dir)
+}
+
+test "in-process compiler coverage: strict imports, barrel re-exports, visibility errors, and tree-shaking" {
+    dir = mvMakeDir("inproc")
+    file.mkdirAll(dir + "/pkg")
+    file.writeAll(dir + "/pkg/core.up", """func _priv() -> int => 7
+func usedFn(x: int) -> int => x + _priv()
+func unusedFn(x: int) -> int => x * 99
+const BASE = 10
+enum Kind { A = 1, B = 2 }
+class Pair {
+    a: int
+    b: int
+    func init(a: int, b: int) { this.a = a; this.b = b }
+}
+class Box {
+    v: int
+    func init(v: int) { this.v = v }
+    func get() -> int => this.v
+    func close() {}
+}
+class UnusedBox {
+    x: int
+    func init(x: int) { this.x = x }
+    func slow() -> int => this.x
+}
+func [int].boosted() -> int => len(this) + 1
+""")
+    file.writeAll(dir + "/pkg/mod.up", """import core
+func pkgInfo() -> str => "ok"
+""")
+
+    okSrc = """import pkg
+import pkg as p
+import usedFn from pkg
+import { Box as MyBox, Pair, BASE, Kind, boosted } from pkg
+from pkg import { pkgInfo as info }
+import path as pt
+import join as pjoin from path
+
+func takeBox(b: p.Box) -> int => b.get()
+
+func main() {
+    with MyBox(BASE) as b {
+        pr = Pair(1, 2)
+        xs = [1, 2]
+        print(usedFn(1), pkg.usedFn(2), p.usedFn(3), takeBox(b), pr.a, Kind.A, p.Kind.B, p.BASE, xs.boosted(), info(), pt.join("a", "b"), pjoin("c", "d"))
+    }
+}
+"""
+    ir = compEmitIrForTargetOpt(dir + "/main.up", okSrc, "", "", 0, "0")
+    assertTrue(ir != "")
+    assertTrue(ir.contains("@u_usedFn"))
+    assertFalse(ir.contains("@u_unusedFn"))
+    assertFalse(ir.contains("@u_UnusedBox__slow"))
+
+    # Library mode (no main) preserves all functions
+    libSrc = "import usedFn from pkg\nfunc exportedApi(x: int) -> int => usedFn(x)\n"
+    libIr = compEmitIrForTargetOpt(dir + "/lib_entry.up", libSrc, "", "", 0, "0")
+    assertTrue(libIr != "")
+    assertTrue(libIr.contains("@u_exportedApi"))
+
+    # Negative visibility cases exercised in-process
+    assertEq(compEmitIrForTargetOpt(dir + "/e1.up", "import pkg\nfunc main() { print(usedFn(1)) }\n", "", "", 0, "0"), "")
+    assertEq(compEmitIrForTargetOpt(dir + "/e2.up", "import usedFn from pkg\nfunc main() { print(unusedFn(1)) }\n", "", "", 0, "0"), "")
+    assertEq(compEmitIrForTargetOpt(dir + "/e3.up", "func main() { print(file.exists(\".\")) }\n", "", "", 0, "0"), "")
+    assertEq(compEmitIrForTargetOpt(dir + "/e4.up", "import _priv from pkg\nfunc main() { print(_priv()) }\n", "", "", 0, "0"), "")
+    assertEq(compEmitIrForTargetOpt(dir + "/e5.up", "import doesNotExist from pkg\nfunc main() { print(1) }\n", "", "", 0, "0"), "")
+    assertEq(compEmitIrForTargetOpt(dir + "/e6.up", "import usedFn from pkg\nfunc main() { print([1].boosted()) }\n", "", "", 0, "0"), "")
+    assertEq(compEmitIrForTargetOpt(dir + "/e7.up", "import pkg\nfunc main() { print(pkg._priv()) }\n", "", "", 0, "0"), "")
+    assertEq(compEmitIrForTargetOpt(dir + "/e8.up", "import pkg\nfunc main() { print(pkg.noSuch()) }\n", "", "", 0, "0"), "")
+    file.writeAll(dir + "/pkg/sub.up", "import usedFn from core\nfunc subFn() -> int => usedFn(2)\n")
+    assertEq(compEmitIrForTargetOpt(dir + "/e9.up", "import usedFn from pkg.sub\nfunc main() { print(usedFn(1)) }\n", "", "", 0, "0"), "")
+    mvRmDir(dir)
+}

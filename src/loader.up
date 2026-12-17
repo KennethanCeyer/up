@@ -17,9 +17,9 @@ import PkgLockData, pkgReadLockfile, pkgIsRemoteSpec, pkgResolveCacheDir, pkgStr
 func loaderIsStdlib(modPath: str) -> bool {
     match modPath {
         "os", "file", "path", "process", "crypto", "compress", "math",
-        "strings", "json", "regex", "time", "date", "random", "net",
-        "tcp", "udp",
-        "http", "errors", "log", "lock", "bytes", "io",
+        "strings", "json", "jsonl", "csv", "toml", "yaml", "xlsx", "ini", "xml",
+        "msgpack", "cbor", "encoding", "regex", "time", "date", "random", "net",
+        "tcp", "udp", "http", "errors", "log", "lock", "bytes", "io", "env", "thread",
         "dynlib", "term", "asyncio", "cancel", "atomic", "pipe", "signal", "reflect", "mock", "c", "accel" => return true
         _ => return false
     }
@@ -398,6 +398,52 @@ func loaderScanImportRefs(toks: List<Tok>) -> List<LoaderImportRef> {
             i += 1
             continue
         }
+        if depth == 0 && tk == TokKind.KwFrom {
+            i += 1
+            if i < n && loaderIsModSeg(toks[i].kind) {
+                modTok = toks[i]
+                mp = modTok.val
+                i += 1
+                while i + 1 < n && toks[i].kind == TokKind.Dot && loaderIsModSeg(toks[i + 1].kind) {
+                    mp = mp + "." + toks[i + 1].val
+                    i += 2
+                }
+                names = List<str>()
+                if i < n && toks[i].kind == TokKind.KwImport {
+                    i += 1
+                    if i < n && toks[i].kind == TokKind.LBrace {
+                        i += 1
+                        while i < n && toks[i].kind != TokKind.RBrace && toks[i].kind != TokKind.EOF {
+                            if toks[i].kind == TokKind.Ident {
+                                names.push(toks[i].val)
+                                i += 1
+                                if i + 1 < n && toks[i].kind == TokKind.KwAs {
+                                    i += 2
+                                }
+                            } else {
+                                i += 1
+                            }
+                        }
+                        if i < n && toks[i].kind == TokKind.RBrace { i += 1 }
+                    } else {
+                        while i < n && toks[i].kind == TokKind.Ident {
+                            names.push(toks[i].val)
+                            i += 1
+                            if i + 1 < n && toks[i].kind == TokKind.KwAs {
+                                i += 2
+                            }
+                            if i < n && toks[i].kind == TokKind.Comma {
+                                i += 1
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    refs.push(LoaderImportRef(mp, modTok, true, names))
+                    continue
+                }
+            }
+        }
         if depth == 0 && tk == TokKind.KwImport {
             i += 1
             isSel = false
@@ -408,8 +454,13 @@ func loaderScanImportRefs(toks: List<Tok>) -> List<LoaderImportRef> {
                 while i < n && toks[i].kind != TokKind.RBrace && toks[i].kind != TokKind.EOF {
                     if toks[i].kind == TokKind.Ident {
                         names.push(toks[i].val)
+                        i += 1
+                        if i + 1 < n && toks[i].kind == TokKind.KwAs {
+                            i += 2
+                        }
+                    } else {
+                        i += 1
                     }
-                    i += 1
                 }
                 if i < n && toks[i].kind == TokKind.RBrace {
                     i += 1
@@ -417,13 +468,18 @@ func loaderScanImportRefs(toks: List<Tok>) -> List<LoaderImportRef> {
                 if i < n && toks[i].kind == TokKind.KwFrom {
                     i += 1
                 }
-            } else if i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom) {
+            } else if (i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom)) || (i + 3 < n && toks[i + 1].kind == TokKind.KwAs && (toks[i + 3].kind == TokKind.Comma || toks[i + 3].kind == TokKind.KwFrom)) {
                 isSel = true
                 while i < n && toks[i].kind != TokKind.KwFrom && toks[i].kind != TokKind.EOF {
                     if toks[i].kind == TokKind.Ident {
                         names.push(toks[i].val)
+                        i += 1
+                        if i + 1 < n && toks[i].kind == TokKind.KwAs {
+                            i += 2
+                        }
+                    } else {
+                        i += 1
                     }
-                    i += 1
                 }
                 if i < n && toks[i].kind == TokKind.KwFrom {
                     i += 1
@@ -521,6 +577,32 @@ func loaderExtractTopDecls(toks: List<Tok>) -> List<str> {
 
 func loaderSkipImportEnd(toks: List<Tok>, startIdx: int) -> int {
     n = len(toks)
+    if toks[startIdx].kind == TokKind.KwFrom {
+        i = startIdx + 1
+        if i < n && loaderIsModSeg(toks[i].kind) {
+            i += 1
+            while i + 1 < n && toks[i].kind == TokKind.Dot && loaderIsModSeg(toks[i + 1].kind) {
+                i += 2
+            }
+        }
+        if i < n && toks[i].kind == TokKind.KwImport {
+            i += 1
+            if i < n && toks[i].kind == TokKind.LBrace {
+                i += 1
+                while i < n && toks[i].kind != TokKind.RBrace && toks[i].kind != TokKind.EOF {
+                    i += 1
+                }
+                if i < n && toks[i].kind == TokKind.RBrace { i += 1 }
+            } else {
+                while i < n && toks[i].kind == TokKind.Ident {
+                    i += 1
+                    if i + 1 < n && toks[i].kind == TokKind.KwAs { i += 2 }
+                    if i < n && toks[i].kind == TokKind.Comma { i += 1 } else { break }
+                }
+            }
+        }
+        return i
+    }
     i = startIdx + 1
     if i < n && toks[i].kind == TokKind.LBrace {
         i += 1
@@ -529,15 +611,15 @@ func loaderSkipImportEnd(toks: List<Tok>, startIdx: int) -> int {
         }
         if i < n && toks[i].kind == TokKind.RBrace { i += 1 }
         if i < n && toks[i].kind == TokKind.KwFrom { i += 1 }
-    } else if i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom) {
+    } else if (i + 1 < n && (toks[i + 1].kind == TokKind.Comma || toks[i + 1].kind == TokKind.KwFrom)) || (i + 3 < n && toks[i + 1].kind == TokKind.KwAs && (toks[i + 3].kind == TokKind.Comma || toks[i + 3].kind == TokKind.KwFrom)) {
         while i < n && toks[i].kind != TokKind.KwFrom && toks[i].kind != TokKind.EOF {
             i += 1
         }
         if i < n && toks[i].kind == TokKind.KwFrom { i += 1 }
     }
-    if i < n && toks[i].kind == TokKind.Ident {
+    if i < n && loaderIsModSeg(toks[i].kind) {
         i += 1
-        while i + 1 < n && toks[i].kind == TokKind.Dot && toks[i + 1].kind == TokKind.Ident {
+        while i + 1 < n && toks[i].kind == TokKind.Dot && loaderIsModSeg(toks[i + 1].kind) {
             i += 2
         }
         if i + 1 < n && toks[i].kind == TokKind.KwAs && toks[i + 1].kind == TokKind.Ident {
@@ -558,7 +640,7 @@ func loaderRewriteUnitToks(toks: List<Tok>, symMap: Map<str, str>) -> nil {
     i = 0
     while i < n {
         tk = toks[i].kind
-        if depth == 0 && tk == TokKind.KwImport {
+        if depth == 0 && (tk == TokKind.KwImport || tk == TokKind.KwFrom) {
             i = loaderSkipImportEnd(toks, i)
             continue
         }
@@ -782,14 +864,22 @@ func loaderCollectDepsCtx(
     units: List<LoaderUnit>,
     curUnit: LoaderUnit,
     sources: Map<str, str>,
-    diags: List<Diag>
+    diags: List<Diag>,
+    importTargets: Map<str, str>,
+    fileOwnerPkg: Map<str, str>,
+    fileCanonPath: Map<str, str>
 ) -> nil {
     curDir = loaderDirOf(curFile)
     refs = loaderScanImportRefs(curUnit.toks)
     for i in range(len(refs)) {
         rf = refs[i]
         mp = rf.modPath
-        if loaderIsStdlib(mp) && !file.exists(curDir + "/" + mp + ".up") { continue }
+        if loaderIsStdlib(mp) {
+            localStd = curDir + "/" + mp + ".up"
+            if !file.exists(localStd) || loaderCanonPath(localStd) == curUnit.canonPath {
+                continue
+            }
+        }
         target = loaderLocateInCtx(mp, curDir, rootDir, ctx)
         if target == "" {
             mt = rf.tok
@@ -806,6 +896,12 @@ func loaderCollectDepsCtx(
         }
         canonTarget = loaderCanonPath(target)
         targetOwner = ctx.ownerIdOf(loaderDirOf(canonTarget))
+        normMp = mp.replace(".", "/")
+        importTargets[curUnit.canonPath + "|" + normMp] = canonTarget
+        fileCanonPath[target] = canonTarget
+        fileCanonPath[canonTarget] = canonTarget
+        fileOwnerPkg[canonTarget] = targetOwner
+        fileOwnerPkg[target] = targetOwner
         curUnit.edges.push(LoaderImportEdge(mp, targetOwner, rf.isSelective, rf.names))
         if visited.has(canonTarget) { continue }
         visited[canonTarget] = 1
@@ -816,7 +912,7 @@ func loaderCollectDepsCtx(
             diags.push(subRes.diags[di])
         }
         subUnit = LoaderUnit(canonTarget, targetOwner, subRes.toks)
-        loaderCollectDepsCtx(target, rootDir, ctx, visited, units, subUnit, sources, diags)
+        loaderCollectDepsCtx(target, rootDir, ctx, visited, units, subUnit, sources, diags, importTargets, fileOwnerPkg, fileCanonPath)
         units.push(subUnit)
     }
 }
@@ -834,6 +930,9 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
     sources = Map<str, str>()
     sources[entryPath] = entrySrc
     if entryPath != "" { sources[""] = entrySrc }
+    importTargets = Map<str, str>()
+    fileOwnerPkg = Map<str, str>()
+    fileCanonPath = Map<str, str>()
     lexDiags = List<Diag>()
     units = List<LoaderUnit>()
     eres = lexFileWithDiags(entrySrc, entryPath, 1, 1, 0)
@@ -841,8 +940,17 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
         lexDiags.push(eres.diags[di])
     }
     entryOwner = ctx.ownerIdOf(rootDir)
+    fileCanonPath[entryPath] = canonEntry
+    fileCanonPath[canonEntry] = canonEntry
+    fileCanonPath[""] = canonEntry
+    fileOwnerPkg[canonEntry] = entryOwner
+    fileOwnerPkg[entryPath] = entryOwner
+    if extraPath != "" {
+        fileCanonPath[extraPath] = extraPath
+        fileOwnerPkg[extraPath] = "<internal>"
+    }
     entryUnit = LoaderUnit(canonEntry, entryOwner, eres.toks)
-    loaderCollectDepsCtx(entryPath, rootDir, ctx, visited, units, entryUnit, sources, lexDiags)
+    loaderCollectDepsCtx(entryPath, rootDir, ctx, visited, units, entryUnit, sources, lexDiags, importTargets, fileOwnerPkg, fileCanonPath)
 
     # Apply multi-version isolation across all collected units + entry unit (zero-cost no-op when no collisions)
     allUnits = List<LoaderUnit>()
@@ -871,6 +979,9 @@ func loaderParseWithExtra(entryPath: str, entrySrc: str, extraPath: str, extraSr
     }
     p = Parser(allToks)
     p.sources = sources
+    p.importTargets = importTargets
+    p.fileOwnerPkg = fileOwnerPkg
+    p.fileCanonPath = fileCanonPath
     p.parseProgram()
     if len(lexDiags) > 0 {
         merged = List<Diag>()

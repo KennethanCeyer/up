@@ -605,6 +605,18 @@ class TypeChecker {
     mapLitTypes: Map<int, str>
     synthCounter: int
     defaultFile: str
+    declFile: Map<str, str>
+    fileExports: Map<str, Map<str, str>>
+    fileAllowedBare: Map<str, Map<str, int>>
+    fileBareAliases: Map<str, Map<str, str>>
+    fileNsStdlib: Map<str, Map<str, str>>
+    fileStdlibBare: Map<str, Map<str, str>>
+    fileNsUser: Map<str, Map<str, str>>
+    fileImportsModPath: Map<str, Map<str, str>>
+    resolvedImportNodes: Map<int, int>
+    resolvedStdlibNodes: Map<int, int>
+    resolvedTypeSyms: Map<str, int>
+    modVisReady: bool
 
     func init(p: Parser) {
         this.p = p
@@ -661,6 +673,18 @@ class TypeChecker {
         this.mapLitTypes = Map<int, str>()
         this.synthCounter = 0
         this.defaultFile = ""
+        this.declFile = Map<str, str>()
+        this.fileExports = Map<str, Map<str, str>>()
+        this.fileAllowedBare = Map<str, Map<str, int>>()
+        this.fileBareAliases = Map<str, Map<str, str>>()
+        this.fileNsStdlib = Map<str, Map<str, str>>()
+        this.fileStdlibBare = Map<str, Map<str, str>>()
+        this.fileNsUser = Map<str, Map<str, str>>()
+        this.fileImportsModPath = Map<str, Map<str, str>>()
+        this.resolvedImportNodes = Map<int, int>()
+        this.resolvedStdlibNodes = Map<int, int>()
+        this.resolvedTypeSyms = Map<str, int>()
+        this.modVisReady = false
     }
 
     func addErrNode(code: str, msg: str, help: str, nd: Node) -> nil {
@@ -1329,13 +1353,612 @@ class TypeChecker {
             this.checkTypeName(upFnRetType(b), nd)
             return
         }
-        if this.isBuiltinNominalType(b) || this.clsIds.has(b) || this.enumIsStr.has(b) || this.p.unionTypes.has(b) || this.p.typeAliases.has(b) {
+        if this.isBuiltinNominalType(b) {
+            return
+        }
+        if this.clsIds.has(b) || this.enumIsStr.has(b) || this.p.unionTypes.has(b) || this.p.typeAliases.has(b) {
+            this.checkSymVisible(b, nd, -1)
             return
         }
         sugT = diagSuggest(b, this.collectKnownTypeNames())
         hpT = ""
         if sugT != "" { hpT = "did you mean `" + sugT + "`?" }
         this.addErrNode("E_UNKNOWN_TYPE", "unknown type '" + b + "'", hpT, nd)
+    }
+
+    func canonFile(f: str) -> str {
+        if this.p.fileCanonPath.has(f) { return this.p.fileCanonPath[f] }
+        return f
+    }
+
+    func dirOfFile(p: str) -> str {
+        n = len(p)
+        i = n - 1
+        while i >= 0 {
+            b = p.byteAt(i)
+            if b == 47 || b == 92 {
+                if i == 0 { return "/" }
+                return p.readN(0, i).toStr()
+            }
+            i -= 1
+        }
+        return "."
+    }
+
+    func isBarrelModFile(cf: str) -> bool {
+        return cf == "mod.up" || cf.endsWith("/mod.up") || cf.endsWith("\\mod.up")
+    }
+
+    func isSubtreeOfDir(parentFile: str, childFile: str) -> bool {
+        pd = this.dirOfFile(parentFile)
+        cd = this.dirOfFile(childFile)
+        if pd == cd { return true }
+        if pd == "." { return !cd.startsWith("/") && !cd.startsWith("..") }
+        return cd.startsWith(pd + "/")
+    }
+
+    func stripIsoPrefix(sym: str) -> str {
+        if !sym.startsWith("__upkg_v") { return sym }
+        n = len(sym)
+        i = 8
+        while i < n && sym.byteAt(i) >= 48 && sym.byteAt(i) <= 57 {
+            i += 1
+        }
+        if i < n && sym.byteAt(i) == 95 {
+            return sym.slice(i + 1, n)
+        }
+        return sym
+    }
+
+    func lastPathSeg(p: str) -> str {
+        n = len(p)
+        i = n - 1
+        while i >= 0 {
+            b = p.byteAt(i)
+            if b == 47 || b == 46 || b == 92 {
+                return p.slice(i + 1, n)
+            }
+            i -= 1
+        }
+        return p
+    }
+
+    func isStdlibModule(name: str) -> bool {
+        match name {
+            "os", "file", "path", "process", "crypto", "compress", "math",
+            "strings", "json", "jsonl", "csv", "toml", "yaml", "xlsx", "ini", "xml",
+            "msgpack", "cbor", "encoding", "regex", "time", "date", "random", "net",
+            "tcp", "udp", "http", "errors", "log", "lock", "bytes", "io", "env", "thread",
+            "dynlib", "term", "asyncio", "cancel", "atomic", "pipe", "signal", "reflect", "mock", "c", "accel" => return true
+            _ => return false
+        }
+    }
+
+    func ensureFileExportMap(cf: str) -> Map<str, str> {
+        if !this.fileExports.has(cf) {
+            this.fileExports[cf] = Map<str, str>()
+        }
+        return this.fileExports[cf]
+    }
+
+    func addFileExport(cf: str, sym: str) -> nil {
+        if sym == "" || sym == "main" { return }
+        if sym.startsWith("__") && !sym.startsWith("__upkg_v") { return }
+        orig = this.stripIsoPrefix(sym)
+        if !this.declFile.has(sym) { this.declFile[sym] = cf }
+        if orig != sym && !this.declFile.has(orig) { this.declFile[orig] = cf }
+        if orig.startsWith("_") { return }
+        ex = this.ensureFileExportMap(cf)
+        ex[orig] = sym
+        if sym != orig { ex[sym] = sym }
+    }
+
+    func collectLocalsInStmt(nid: int, locals: Map<str, int>) -> nil {
+        if nid < 0 || nid >= len(this.p.nodes) { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.VarAssign && n.s1 != "" && n.s1 != "_" {
+            locals[n.s1] = 1
+        } else if n.kind == NodeKind.MultiAssign {
+            for i in range(len(n.slist)) {
+                if n.slist[i] != "" && n.slist[i] != "_" { locals[n.slist[i]] = 1 }
+            }
+        } else if n.kind == NodeKind.ForStmt {
+            if n.s1 != "" && n.s1 != "_" { locals[n.s1] = 1 }
+            if n.s2 != "" && n.s2 != "_" { locals[n.s2] = 1 }
+        } else if n.kind == NodeKind.WithStmt {
+            if n.s1 != "" && n.s1 != "_" { locals[n.s1] = 1 }
+        } else if n.kind == NodeKind.TryCatch {
+            if n.s1 != "" && n.s1 != "_" { locals[n.s1] = 1 }
+        } else if n.kind == NodeKind.MatchArm {
+            if n.s1 != "" && n.s1 != "_" { locals[n.s1] = 1 }
+        } else if n.kind == NodeKind.Lambda {
+            for i in range(len(n.slist)) {
+                if n.slist[i] != "" && n.slist[i] != "_" { locals[n.slist[i]] = 1 }
+            }
+        }
+        if n.a >= 0 { this.collectLocalsInStmt(n.a, locals) }
+        if n.b >= 0 { this.collectLocalsInStmt(n.b, locals) }
+        if n.c >= 0 { this.collectLocalsInStmt(n.c, locals) }
+        for i in range(len(n.kids)) {
+            if n.kids[i] >= 0 { this.collectLocalsInStmt(n.kids[i], locals) }
+        }
+    }
+
+    func markResolvedTypeSym(nd: Node, sym: str) -> nil {
+        this.resolvedTypeSyms[nd.file + ":" + str(nd.line) + ":" + str(nd.col) + "|" + sym] = 1
+    }
+
+    func resolveTypeStrInFile(cf: str, tname: str, nd: Node) -> str {
+        if tname == "" || tname == "?" { return tname }
+        isOpt = tname.endsWith("?")
+        core = tname
+        if isOpt { core = core.slice(0, len(core) - 1) }
+        isFrz = false
+        if core.startsWith("Frozen<") && core.endsWith(">") {
+            isFrz = true
+            core = core.slice(7, len(core) - 1)
+        }
+        res = core
+        if core.startsWith("List<") && core.endsWith(">") {
+            res = "List<" + this.resolveTypeStrInFile(cf, core.slice(5, len(core) - 1), nd) + ">"
+        } else if core.startsWith("Set<") && core.endsWith(">") {
+            res = "Set<" + this.resolveTypeStrInFile(cf, core.slice(4, len(core) - 1), nd) + ">"
+        } else if core.startsWith("UpFlow<") && core.endsWith(">") {
+            res = "UpFlow<" + this.resolveTypeStrInFile(cf, core.slice(7, len(core) - 1), nd) + ">"
+        } else if core.startsWith("Side<") && core.endsWith(">") {
+            res = "Side<" + this.resolveTypeStrInFile(cf, core.slice(5, len(core) - 1), nd) + ">"
+        } else if core.startsWith("Span<") && core.endsWith(">") {
+            res = "Span<" + this.resolveTypeStrInFile(cf, core.slice(5, len(core) - 1), nd) + ">"
+        } else if core.startsWith("Weak<") && core.endsWith(">") {
+            res = "Weak<" + this.resolveTypeStrInFile(cf, core.slice(5, len(core) - 1), nd) + ">"
+        } else if core.startsWith("Map<") && core.endsWith(">") {
+            mp = this.splitTopLevel(core.slice(4, len(core) - 1), ",")
+            if len(mp) == 2 {
+                res = "Map<" + this.resolveTypeStrInFile(cf, mp[0], nd) + "," + this.resolveTypeStrInFile(cf, mp[1], nd) + ">"
+            }
+        } else if core.startsWith("Array[") && core.endsWith("]") {
+            pidx = core.lastIndexOf("|")
+            if pidx > 6 {
+                el = core.slice(6, pidx)
+                sz = core.slice(pidx + 1, len(core) - 1)
+                res = "Array[" + this.resolveTypeStrInFile(cf, el, nd) + "|" + sz + "]"
+            }
+        } else if this.isTupleType(core) {
+            ts = this.tupleElemTypes(core)
+            sb = StrBuf()
+            sb.append("(")
+            for i in range(len(ts)) {
+                if i > 0 { sb.append(",") }
+                sb.append(this.resolveTypeStrInFile(cf, ts[i], nd))
+            }
+            sb.append(")")
+            res = sb.str()
+        } else if upIsFnType(core) {
+            fps = upFnParamTypes(core)
+            rfs = List<str>()
+            for i in range(len(fps)) {
+                rfs.push(this.resolveTypeStrInFile(cf, fps[i], nd))
+            }
+            rret = this.resolveTypeStrInFile(cf, upFnRetType(core), nd)
+            res = upMakeFnType(rfs, rret)
+        } else {
+            dotPos = core.indexOf(".")
+            if dotPos > 0 {
+                ns = core.slice(0, dotPos)
+                sym = core.slice(dotPos + 1, len(core))
+                if this.fileNsUser.has(cf) && this.fileNsUser[cf].has(ns) {
+                    tgt = this.fileNsUser[cf][ns]
+                    if sym.startsWith("_") {
+                        this.addErrNode("E_PRIVATE_SYMBOL", "cannot access private type '" + sym + "' of module '" + ns + "'", "symbols starting with '_' are private to their defining module", nd)
+                    } else if this.fileExports.has(tgt) && this.fileExports[tgt].has(sym) {
+                        resolved = this.fileExports[tgt][sym]
+                        this.markResolvedTypeSym(nd, resolved)
+                        res = resolved
+                    } else {
+                        sug = ""
+                        if this.fileExports.has(tgt) { sug = diagSuggest(sym, this.fileExports[tgt].keys()) }
+                        hp = ""
+                        if sug != "" { hp = "did you mean `" + ns + "." + sug + "`?" }
+                        this.addErrNode("E_UNKNOWN_IMPORT", "module '" + ns + "' does not export type '" + sym + "'", hp, nd)
+                    }
+                }
+            } else if this.fileBareAliases.has(cf) && this.fileBareAliases[cf].has(core) {
+                resolved = this.fileBareAliases[cf][core]
+                this.markResolvedTypeSym(nd, resolved)
+                res = resolved
+            }
+        }
+        if isFrz { res = "Frozen<" + res + ">" }
+        if isOpt { res = res + "?" }
+        return res
+    }
+
+    func resolveNodeInFile(nid: int, cf: str, locals: Map<str, int>) -> nil {
+        if nid < 0 || nid >= len(this.p.nodes) { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.MethodCall {
+            for i in range(len(n.kids)) {
+                this.resolveNodeInFile(n.kids[i], cf, locals)
+            }
+            if n.a >= 0 && n.a < len(this.p.nodes) {
+                rn = this.p.nodes[n.a]
+                if rn.kind == NodeKind.Ident && !locals.has(rn.s1) {
+                    if this.fileNsStdlib.has(cf) && this.fileNsStdlib[cf].has(rn.s1) {
+                        stdName = this.fileNsStdlib[cf][rn.s1]
+                        if stdName != rn.s1 {
+                            rn.s1 = stdName
+                            this.resolvedStdlibNodes[n.a] = 1
+                        }
+                        return
+                    }
+                    if this.fileNsUser.has(cf) && this.fileNsUser[cf].has(rn.s1) {
+                        tgt = this.fileNsUser[cf][rn.s1]
+                        if n.s1.startsWith("_") {
+                            this.addErrNode("E_PRIVATE_SYMBOL", "cannot access private symbol '" + n.s1 + "' of module '" + rn.s1 + "'", "symbols starting with '_' are private to their defining module", n)
+                        } else if this.fileExports.has(tgt) && this.fileExports[tgt].has(n.s1) {
+                            tsym = this.fileExports[tgt][n.s1]
+                            n.kind = NodeKind.Call
+                            n.s1 = tsym
+                            n.a = -1
+                            this.resolvedImportNodes[nid] = 1
+                        } else {
+                            sug = ""
+                            if this.fileExports.has(tgt) { sug = diagSuggest(n.s1, this.fileExports[tgt].keys()) }
+                            hp = ""
+                            if sug != "" { hp = "did you mean `" + rn.s1 + "." + sug + "`?" }
+                            this.addErrNode("E_UNKNOWN_IMPORT", "module '" + rn.s1 + "' does not export '" + n.s1 + "'", hp, n)
+                        }
+                        return
+                    }
+                }
+            }
+            if n.s2 != "" { n.s2 = this.resolveTypeStrInFile(cf, n.s2, n) }
+            this.resolveNodeInFile(n.a, cf, locals)
+            return
+        }
+        if n.kind == NodeKind.Field {
+            if n.a >= 0 && n.a < len(this.p.nodes) {
+                rn = this.p.nodes[n.a]
+                if rn.kind == NodeKind.Ident && !locals.has(rn.s1) && this.fileNsUser.has(cf) && this.fileNsUser[cf].has(rn.s1) {
+                    tgt = this.fileNsUser[cf][rn.s1]
+                    if n.s1.startsWith("_") {
+                        this.addErrNode("E_PRIVATE_SYMBOL", "cannot access private symbol '" + n.s1 + "' of module '" + rn.s1 + "'", "symbols starting with '_' are private to their defining module", n)
+                    } else if this.fileExports.has(tgt) && this.fileExports[tgt].has(n.s1) {
+                        tsym = this.fileExports[tgt][n.s1]
+                        n.kind = NodeKind.Ident
+                        n.s1 = tsym
+                        n.a = -1
+                        this.resolvedImportNodes[nid] = 1
+                    } else {
+                        sug = ""
+                        if this.fileExports.has(tgt) { sug = diagSuggest(n.s1, this.fileExports[tgt].keys()) }
+                        hp = ""
+                        if sug != "" { hp = "did you mean `" + rn.s1 + "." + sug + "`?" }
+                        this.addErrNode("E_UNKNOWN_IMPORT", "module '" + rn.s1 + "' does not export '" + n.s1 + "'", hp, n)
+                    }
+                    return
+                }
+            }
+            this.resolveNodeInFile(n.a, cf, locals)
+            return
+        }
+        if n.kind == NodeKind.Call {
+            for i in range(len(n.kids)) {
+                this.resolveNodeInFile(n.kids[i], cf, locals)
+            }
+            if !locals.has(n.s1) && this.fileStdlibBare.has(cf) && this.fileStdlibBare[cf].has(n.s1) {
+                spec = this.fileStdlibBare[cf][n.s1]
+                dp = spec.indexOf(".")
+                if dp > 0 {
+                    stdMod = spec.slice(0, dp)
+                    stdFn = spec.slice(dp + 1, len(spec))
+                    rnId = this.p.addNode(NodeKind.Ident, stdMod, "", 0, -1, -1, -1, n.line, n.file)
+                    this.p.nodes[rnId].col = n.col
+                    this.p.nodes[rnId].startByte = n.startByte
+                    this.p.nodes[rnId].endByte = n.endByte
+                    n.kind = NodeKind.MethodCall
+                    n.a = rnId
+                    n.s1 = stdFn
+                    this.resolvedStdlibNodes[rnId] = 1
+                }
+                return
+            }
+            if !locals.has(n.s1) && this.fileBareAliases.has(cf) && this.fileBareAliases[cf].has(n.s1) {
+                n.s1 = this.fileBareAliases[cf][n.s1]
+                this.resolvedImportNodes[nid] = 1
+            }
+            return
+        }
+        if n.kind == NodeKind.Ident {
+            if !locals.has(n.s1) && this.fileBareAliases.has(cf) && this.fileBareAliases[cf].has(n.s1) {
+                n.s1 = this.fileBareAliases[cf][n.s1]
+                this.resolvedImportNodes[nid] = 1
+            }
+            return
+        }
+        if n.kind == NodeKind.VarAssign && n.s2 != "" {
+            n.s2 = this.resolveTypeStrInFile(cf, n.s2, n)
+        } else if n.kind == NodeKind.CastExpr || n.kind == NodeKind.IsExpr {
+            n.s1 = this.resolveTypeStrInFile(cf, n.s1, n)
+        } else if n.kind == NodeKind.NewGen && n.s2 != "" {
+            parts = this.splitTopLevel(n.s2, ",")
+            if len(parts) == 2 {
+                n.s2 = this.resolveTypeStrInFile(cf, parts[0], n) + "," + this.resolveTypeStrInFile(cf, parts[1], n)
+            } else {
+                n.s2 = this.resolveTypeStrInFile(cf, n.s2, n)
+            }
+        } else if n.kind == NodeKind.Lambda {
+            if n.s2 != "" { n.s2 = this.resolveTypeStrInFile(cf, n.s2, n) }
+            for i in range(len(n.tlist)) {
+                if n.tlist[i] != "" { n.tlist[i] = this.resolveTypeStrInFile(cf, n.tlist[i], n) }
+            }
+        }
+        if n.a >= 0 { this.resolveNodeInFile(n.a, cf, locals) }
+        if n.b >= 0 { this.resolveNodeInFile(n.b, cf, locals) }
+        if n.c >= 0 { this.resolveNodeInFile(n.c, cf, locals) }
+        for i in range(len(n.kids)) {
+            if n.kids[i] >= 0 { this.resolveNodeInFile(n.kids[i], cf, locals) }
+        }
+    }
+
+    func initModuleVisibility() -> nil {
+        # 1. Index all top-level declarations and their defining files + exports
+        for i in range(len(this.p.enums)) {
+            en = this.p.nodes[this.p.enums[i]]
+            this.addFileExport(this.canonFile(en.file), en.s1)
+        }
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            this.addFileExport(this.canonFile(cn.file), cn.s1)
+        }
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            cf = this.canonFile(fn.file)
+            if fn.i1 == 3 {
+                mpos = fn.s1.lastIndexOf("__")
+                if mpos >= 0 {
+                    rmname = fn.s1.slice(mpos + 2, len(fn.s1))
+                    if !rmname.startsWith("_") {
+                        ex = this.ensureFileExportMap(cf)
+                        if !ex.has(rmname) { ex[rmname] = rmname }
+                    }
+                }
+            } else {
+                this.addFileExport(cf, fn.s1)
+            }
+        }
+        for i in range(len(this.p.consts)) {
+            cn = this.p.nodes[this.p.consts[i]]
+            this.addFileExport(this.canonFile(cn.file), cn.s1)
+        }
+        taks = this.p.typeAliasFiles.keys()
+        for i in range(len(taks)) {
+            tnm = taks[i]
+            tf = this.canonFile(this.p.typeAliasFiles[tnm])
+            this.addFileExport(tf, tnm)
+        }
+
+        # 2. Propagate barrel re-exports for `mod.up` files (same-package subtree submodules only)
+        for passIdx in range(8) {
+            changed = false
+            for i in range(len(this.p.imports)) {
+                im = this.p.nodes[this.p.imports[i]]
+                cf = this.canonFile(im.file)
+                if !this.isBarrelModFile(cf) { continue }
+                key = cf + "|" + im.s1
+                if !this.p.importTargets.has(key) { continue }
+                tgt = this.p.importTargets[key]
+                if !this.isSubtreeOfDir(cf, tgt) { continue }
+                if !this.fileExports.has(tgt) { continue }
+                srcEx = this.fileExports[tgt]
+                dstEx = this.ensureFileExportMap(cf)
+                if im.i1 == 1 {
+                    for k in range(len(im.slist)) {
+                        orig = im.slist[k]
+                        loc = orig
+                        if k < len(im.tlist) && im.tlist[k] != "" { loc = im.tlist[k] }
+                        if srcEx.has(orig) && !dstEx.has(loc) {
+                            dstEx[loc] = srcEx[orig]
+                            changed = true
+                        }
+                    }
+                } else {
+                    sks = srcEx.keys()
+                    for k in range(len(sks)) {
+                        sn = sks[k]
+                        if !dstEx.has(sn) {
+                            dstEx[sn] = srcEx[sn]
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if !changed { break }
+        }
+
+        # 3. Build per-file allowed bare imports, aliases, and namespace bindings
+        for i in range(len(this.p.imports)) {
+            im = this.p.nodes[this.p.imports[i]]
+            cf = this.canonFile(im.file)
+            if !this.fileAllowedBare.has(cf) { this.fileAllowedBare[cf] = Map<str, int>() }
+            if !this.fileBareAliases.has(cf) { this.fileBareAliases[cf] = Map<str, str>() }
+            if !this.fileNsStdlib.has(cf) { this.fileNsStdlib[cf] = Map<str, str>() }
+            if !this.fileStdlibBare.has(cf) { this.fileStdlibBare[cf] = Map<str, str>() }
+            if !this.fileNsUser.has(cf) { this.fileNsUser[cf] = Map<str, str>() }
+            if !this.fileImportsModPath.has(cf) { this.fileImportsModPath[cf] = Map<str, str>() }
+
+            key = cf + "|" + im.s1
+            if this.p.importTargets.has(key) {
+                tgt = this.p.importTargets[key]
+                this.fileImportsModPath[cf][tgt] = im.s1.replace("/", ".")
+                if im.i1 == 1 {
+                    for k in range(len(im.slist)) {
+                        orig = im.slist[k]
+                        loc = orig
+                        if k < len(im.tlist) && im.tlist[k] != "" { loc = im.tlist[k] }
+                        if orig.startsWith("_") {
+                            this.addErrNode("E_PRIVATE_SYMBOL", "cannot import private symbol '" + orig + "' from '" + im.s1.replace("/", ".") + "'", "symbols starting with '_' are private to their defining module", im)
+                        } else if this.fileExports.has(tgt) && this.fileExports[tgt].has(orig) {
+                            rsym = this.fileExports[tgt][orig]
+                            this.fileAllowedBare[cf][rsym] = 1
+                            this.fileAllowedBare[cf][orig] = 1
+                            if loc != rsym {
+                                this.fileBareAliases[cf][loc] = rsym
+                                this.fileAllowedBare[cf][loc] = 1
+                            }
+                        } else {
+                            sug = ""
+                            if this.fileExports.has(tgt) { sug = diagSuggest(orig, this.fileExports[tgt].keys()) }
+                            hp = "check the symbol name exported by '" + im.s1.replace("/", ".") + "'"
+                            if sug != "" { hp = "did you mean `" + sug + "`?" }
+                            this.addErrNode("E_UNKNOWN_IMPORT", "module '" + im.s1.replace("/", ".") + "' does not export '" + orig + "'", hp, im)
+                        }
+                    }
+                } else {
+                    ns = im.s2
+                    if ns == "" { ns = this.lastPathSeg(im.s1) }
+                    this.fileNsUser[cf][ns] = tgt
+                }
+            } else if this.isStdlibModule(im.s1) {
+                if im.i1 == 1 {
+                    for k in range(len(im.slist)) {
+                        orig = im.slist[k]
+                        loc = orig
+                        if k < len(im.tlist) && im.tlist[k] != "" { loc = im.tlist[k] }
+                        this.fileStdlibBare[cf][loc] = im.s1 + "." + orig
+                    }
+                } else {
+                    ns = im.s2
+                    if ns == "" { ns = im.s1 }
+                    this.fileNsStdlib[cf][ns] = im.s1
+                }
+            }
+        }
+
+        # 4. Resolve module-qualified accesses (`ns.fn(...)`, `ns.Type`, `p.join(...)`) & selective item aliases (`bscale` -> `biased_scale`)
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            cf = this.canonFile(cn.file)
+            if cn.s2 != "" { cn.s2 = this.resolveTypeStrInFile(cf, cn.s2, cn) }
+            for f in range(len(cn.tlist)) {
+                cn.tlist[f] = this.resolveTypeStrInFile(cf, cn.tlist[f], cn)
+            }
+            for m in range(len(cn.kids)) {
+                mn = this.p.nodes[cn.kids[m]]
+                mcf = this.canonFile(mn.file)
+                mn.s2 = this.resolveTypeStrInFile(mcf, mn.s2, mn)
+                locs = Map<str, int>()
+                locs["this"] = 1
+                for pi in range(len(mn.slist)) {
+                    if mn.slist[pi] != "" { locs[mn.slist[pi]] = 1 }
+                    if pi < len(mn.tlist) { mn.tlist[pi] = this.resolveTypeStrInFile(mcf, mn.tlist[pi], mn) }
+                }
+                this.collectLocalsInStmt(mn.a, locs)
+                for pi in range(len(mn.kids)) {
+                    if mn.kids[pi] >= 0 { this.resolveNodeInFile(mn.kids[pi], mcf, locs) }
+                }
+                if mn.a >= 0 { this.resolveNodeInFile(mn.a, mcf, locs) }
+            }
+        }
+        for i in range(len(this.p.funcs)) {
+            fn = this.p.nodes[this.p.funcs[i]]
+            cf = this.canonFile(fn.file)
+            fn.s2 = this.resolveTypeStrInFile(cf, fn.s2, fn)
+            locs = Map<str, int>()
+            for pi in range(len(fn.slist)) {
+                if fn.slist[pi] != "" { locs[fn.slist[pi]] = 1 }
+                if pi < len(fn.tlist) { fn.tlist[pi] = this.resolveTypeStrInFile(cf, fn.tlist[pi], fn) }
+            }
+            this.collectLocalsInStmt(fn.a, locs)
+            for pi in range(len(fn.kids)) {
+                if fn.kids[pi] >= 0 { this.resolveNodeInFile(fn.kids[pi], cf, locs) }
+            }
+            if fn.a >= 0 { this.resolveNodeInFile(fn.a, cf, locs) }
+        }
+        for i in range(len(this.p.tests)) {
+            tn = this.p.nodes[this.p.tests[i]]
+            cf = this.canonFile(tn.file)
+            locs = Map<str, int>()
+            this.collectLocalsInStmt(tn.a, locs)
+            if tn.a >= 0 { this.resolveNodeInFile(tn.a, cf, locs) }
+        }
+        for i in range(len(this.p.consts)) {
+            cn = this.p.nodes[this.p.consts[i]]
+            cf = this.canonFile(cn.file)
+            if cn.s2 != "" { cn.s2 = this.resolveTypeStrInFile(cf, cn.s2, cn) }
+            emptyLocs = Map<str, int>()
+            if cn.a >= 0 { this.resolveNodeInFile(cn.a, cf, emptyLocs) }
+        }
+        this.modVisReady = true
+    }
+
+    func suggestImportHint(cf: str, sym: str) -> str {
+        orig = this.stripIsoPrefix(sym)
+        if this.fileImportsModPath.has(cf) {
+            mpaths = this.fileImportsModPath[cf]
+            tgts = mpaths.keys()
+            for i in range(len(tgts)) {
+                t = tgts[i]
+                if this.fileExports.has(t) && this.fileExports[t].has(orig) {
+                    mp = mpaths[t]
+                    return "explicitly import it: `import { " + orig + " } from " + mp + "`"
+                }
+            }
+        }
+        if this.declFile.has(sym) {
+            df = this.declFile[sym]
+            base = this.lastPathSeg(df)
+            if base.endsWith(".up") { base = base.slice(0, len(base) - 3) }
+            return "explicitly import `" + orig + "` (e.g. `import { " + orig + " } from " + base + "`)"
+        }
+        return "explicitly import `" + orig + "` from its defining module"
+    }
+
+    func checkSymVisible(sym: str, nd: Node, nid: int) -> nil {
+        if !this.modVisReady { return }
+        if sym == "" || (sym.startsWith("__") && !sym.startsWith("__upkg_v")) { return }
+        if nd.file == "<udb>" || nd.file == "<repl>" { return }
+        if nid >= 0 && this.resolvedImportNodes.has(nid) { return }
+        if nid < 0 && this.resolvedTypeSyms.has(nd.file + ":" + str(nd.line) + ":" + str(nd.col) + "|" + sym) { return }
+        if !this.declFile.has(sym) { return }
+        cf = this.canonFile(nd.file)
+        df = this.declFile[sym]
+        if df == cf || df == "<udb>" || df == "<repl>" || df == "" { return }
+        if this.fileAllowedBare.has(cf) && this.fileAllowedBare[cf].has(sym) { return }
+        orig = this.stripIsoPrefix(sym)
+        if orig.startsWith("_") {
+            this.addErrNode("E_PRIVATE_SYMBOL", "cannot use private symbol '" + orig + "' outside its defining module", "symbols starting with '_' are private to their defining module", nd)
+            return
+        }
+        this.addErrNode("E_UNIMPORTED_SYMBOL", "symbol '" + orig + "' is not imported in this file", this.suggestImportHint(cf, sym), nd)
+    }
+
+    func checkStdlibImported(mod: str, rn: Node, rnId: int) -> nil {
+        if !this.modVisReady { return }
+        if rn.file == "<udb>" || rn.file == "<repl>" { return }
+        if rnId >= 0 && this.resolvedStdlibNodes.has(rnId) { return }
+        cf = this.canonFile(rn.file)
+        if this.fileNsStdlib.has(cf) && this.fileNsStdlib[cf].has(mod) { return }
+        if this.fileNsUser.has(cf) && this.fileNsUser[cf].has(mod) { return }
+        this.addErrNode("E_UNIMPORTED_MODULE", "standard library module '" + mod + "' is not imported in this file", "add `import " + mod + "` at the top of this file", rn)
+    }
+
+    func checkReceiverExtVisible(baseTy: str, mname: str, rkey: str, nd: Node) -> nil {
+        if !this.modVisReady { return }
+        if nd.file == "<udb>" || nd.file == "<repl>" { return }
+        if !this.fnFiles.has(rkey) { return }
+        cf = this.canonFile(nd.file)
+        extFile = this.canonFile(this.fnFiles[rkey])
+        if extFile == cf || extFile == "<udb>" || extFile == "<repl>" || extFile == "" { return }
+        # Same-package methods on a user-defined class/enum (e.g. Tensor.backward in up.ml) are part of that type's API
+        if this.declFile.has(baseTy) {
+            tyFile = this.declFile[baseTy]
+            if tyFile == extFile || this.dirOfFile(tyFile) == this.dirOfFile(extFile) { return }
+            if this.p.fileOwnerPkg.has(tyFile) && this.p.fileOwnerPkg.has(extFile) && this.p.fileOwnerPkg[tyFile] == this.p.fileOwnerPkg[extFile] { return }
+        }
+        # Foreign/built-in type extension method (e.g. [[float]].toTensor, str.toColor) requires explicit import!
+        if this.fileAllowedBare.has(cf) && this.fileAllowedBare[cf].has(mname) { return }
+        this.addErrNode("E_UNIMPORTED_SYMBOL", "extension method '" + mname + "' is not imported in this file", this.suggestImportHint(cf, mname), nd)
     }
 
     func registerEnum(eid: int) {
@@ -1356,6 +1979,8 @@ class TypeChecker {
         if len(this.p.funcs) > 0 { this.defaultFile = this.p.nodes[this.p.funcs[0]].file }
         else if len(this.p.tests) > 0 { this.defaultFile = this.p.nodes[this.p.tests[0]].file }
         else if len(this.p.classes) > 0 { this.defaultFile = this.p.nodes[this.p.classes[0]].file }
+        # -1. Build per-file export/import visibility tables and resolve module-qualified / aliased symbols
+        this.initModuleVisibility()
         # 0. Register all top-level enums
         for i in range(len(this.p.enums)) {
             this.registerEnum(this.p.enums[i])
@@ -1414,6 +2039,7 @@ class TypeChecker {
                     this.addErrNode("E_UNDEFINED_TYPE", "unknown base class '" + cn.s2 + "' for class '" + cn.s1 + "'", "define class '" + cn.s2 + "' or import it before extending it", cn)
                     continue
                 }
+                this.checkSymVisible(cn.s2, cn, -1)
                 # Walk ancestor chain to detect inheritance cycles (e.g. A : B and B : A)
                 chain = List<str>()
                 seenAnc = Map<str, int>()
@@ -1666,9 +2292,12 @@ class TypeChecker {
         for i in range(len(this.p.imports)) {
             im = this.p.nodes[this.p.imports[i]]
             if im.s2 != "" && im.s2 == name { return true }
-            if im.s1 == name { return true }
+            if im.s1 == name || this.lastPathSeg(im.s1) == name { return true }
             for k in range(len(im.slist)) {
                 if im.slist[k] == name { return true }
+            }
+            for k in range(len(im.tlist)) {
+                if im.tlist[k] == name { return true }
             }
         }
         return false
@@ -2270,11 +2899,19 @@ class TypeChecker {
                 return "unknown"
             }
             if this.isVarActive(n.s1) { return this.vars[n.s1] }
-            if this.constTypes.has(n.s1) { return this.constTypes[n.s1] }
+            if this.constTypes.has(n.s1) {
+                this.checkSymVisible(n.s1, n, id)
+                return this.constTypes[n.s1]
+            }
             if this.fnRets.has(n.s1) {
+                this.checkSymVisible(n.s1, n, id)
                 pts = List<str>()
                 if this.fnParamTypes.has(n.s1) { pts = this.fnParamTypes[n.s1] }
                 return upMakeFnType(pts, this.fnRets[n.s1])
+            }
+            if this.enumIsStr.has(n.s1) || this.clsIds.has(n.s1) {
+                this.checkSymVisible(n.s1, n, id)
+                return n.s1
             }
             if !this.isKnownSymbol(n.s1) {
                 sug = diagSuggest(n.s1, this.collectActiveVarNames())
@@ -2531,6 +3168,7 @@ class TypeChecker {
                 return "List<" + argTypes[1] + ">"
             }
             if this.clsFields.has(n.s1) {
+                this.checkSymVisible(n.s1, n, id)
                 initKey = n.s1 + "__init"
                 if this.fnParamTypes.has(initKey) {
                     if normOk {
@@ -2548,6 +3186,7 @@ class TypeChecker {
                 return n.s1
             }
             if this.fnRets.has(n.s1) {
+                this.checkSymVisible(n.s1, n, id)
                 if normOk && this.fnParamTypes.has(n.s1) {
                     this.checkCallArgs(n, n.s1, this.fnParamNames[n.s1], this.fnParamTypes[n.s1], n.kids, argTypes, 0)
                 }
@@ -2646,6 +3285,9 @@ class TypeChecker {
             rn0 = this.p.nodes[n.a]
             if rn0.kind == NodeKind.Ident && !this.isVarActive(rn0.s1) {
                 mod0 = rn0.s1
+                if this.isStdlibModule(mod0) {
+                    this.checkStdlibImported(mod0, rn0, n.a)
+                }
                 if mod0 == "os" {
                     if m == "platform" || m == "hostname" || m == "cwd" || m == "env" { return "str" }
                     if m == "pid" || m == "ppid" || m == "cpu_count" || m == "rss_bytes" { return "int" }
@@ -3137,6 +3779,7 @@ class TypeChecker {
                 rkey = this.receiverFuncs[rt + "." + n.s1]
             }
             if rkey != "" {
+                this.checkReceiverExtVisible(base, n.s1, rkey, n)
                 if mNormOk && this.fnParamTypes.has(rkey) {
                     this.checkCallArgs(n, base + "." + n.s1, this.fnParamNames[rkey], this.fnParamTypes[rkey], n.kids, argTypes, 1)
                 }
@@ -3312,6 +3955,7 @@ class TypeChecker {
             rkey = ""
             if this.receiverFuncs.has(base + "." + n.s1) { rkey = this.receiverFuncs[base + "." + n.s1] }
             if rkey != "" {
+                this.checkReceiverExtVisible(base, n.s1, rkey, n)
                 if qNormOk && this.fnParamTypes.has(rkey) {
                     this.checkCallArgs(n, base + "." + n.s1, this.fnParamNames[rkey], this.fnParamTypes[rkey], n.kids, argTypes, 1)
                 }

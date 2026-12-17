@@ -188,6 +188,9 @@ class Codegen {
     strPrefix: str
     rtExportSyms: Map<str, str>
     rtExportInline: Map<str, str>
+    treeShakeActive: bool
+    reachFnIds: Map<int, int>
+    reachCls: Map<str, int>
 
     func init(p: Parser, tc: TypeChecker, opt: Optimizer, covFile: str, covMaxLine: int) {
         this.p = p
@@ -280,6 +283,9 @@ class Codegen {
         this.strPrefix = ".us."
         this.rtExportSyms = Map<str, str>()
         this.rtExportInline = Map<str, str>()
+        this.treeShakeActive = false
+        this.reachFnIds = Map<int, int>()
+        this.reachCls = Map<str, int>()
         for ai in range(len(p.annotations)) {
             an = p.nodes[p.annotations[ai]]
             if an.s1 == "rt.export" {
@@ -1719,10 +1725,357 @@ fin:
 ```)
     }
 
+    func isFuncReachable(fid: int) -> bool {
+        if !this.treeShakeActive { return true }
+        return this.reachFnIds.has(fid)
+    }
+
+    func isClassReachable(cname: str) -> bool {
+        if !this.treeShakeActive { return true }
+        return this.reachCls.has(cname)
+    }
+
+    func tsMarkTypes(tname: str, clsNameToId: Map<str, int>, clsWork: List<str>) -> nil {
+        if tname == "" || tname == "?" { return }
+        b = this.tc.stripOpt(this.tc.stripFrozen(tname))
+        if clsNameToId.has(b) {
+            if !this.reachCls.has(b) {
+                this.reachCls[b] = 1
+                clsWork.push(b)
+            }
+            return
+        }
+        if b.startsWith("List<") && b.endsWith(">") {
+            this.tsMarkTypes(b.slice(5, len(b) - 1), clsNameToId, clsWork)
+        } else if b.startsWith("Set<") && b.endsWith(">") {
+            this.tsMarkTypes(b.slice(4, len(b) - 1), clsNameToId, clsWork)
+        } else if b.startsWith("UpFlow<") && b.endsWith(">") {
+            this.tsMarkTypes(b.slice(7, len(b) - 1), clsNameToId, clsWork)
+        } else if b.startsWith("Side<") && b.endsWith(">") {
+            this.tsMarkTypes(b.slice(5, len(b) - 1), clsNameToId, clsWork)
+        } else if b.startsWith("Span<") && b.endsWith(">") {
+            this.tsMarkTypes(b.slice(5, len(b) - 1), clsNameToId, clsWork)
+        } else if b.startsWith("Weak<") && b.endsWith(">") {
+            this.tsMarkTypes(b.slice(5, len(b) - 1), clsNameToId, clsWork)
+        } else if b.startsWith("Map<") && b.endsWith(">") {
+            mp = this.tc.splitTopLevel(b.slice(4, len(b) - 1), ",")
+            for i in range(len(mp)) { this.tsMarkTypes(mp[i], clsNameToId, clsWork) }
+        } else if b.startsWith("Array[") && b.endsWith("]") {
+            this.tsMarkTypes(this.tc.arrayElemType(b), clsNameToId, clsWork)
+        } else if this.tc.isTupleType(b) {
+            ts = this.tc.tupleElemTypes(b)
+            for i in range(len(ts)) { this.tsMarkTypes(ts[i], clsNameToId, clsWork) }
+        } else if upIsFnType(b) {
+            fps = upFnParamTypes(b)
+            for i in range(len(fps)) { this.tsMarkTypes(fps[i], clsNameToId, clsWork) }
+            this.tsMarkTypes(upFnRetType(b), clsNameToId, clsWork)
+        }
+    }
+
+    func tsScanNode(
+        nid: int,
+        fnNameToId: Map<str, int>,
+        clsNameToId: Map<str, int>,
+        fnWork: List<int>,
+        clsWork: List<str>,
+        calledMethods: Map<str, int>,
+        newMethods: List<str>,
+        visitedConsts: Map<str, int>
+    ) -> nil {
+        if nid < 0 || nid >= len(this.p.nodes) { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.Call {
+            if fnNameToId.has(n.s1) {
+                fid = fnNameToId[n.s1]
+                if !this.reachFnIds.has(fid) {
+                    this.reachFnIds[fid] = 1
+                    fnWork.push(fid)
+                }
+            }
+            if clsNameToId.has(n.s1) && !this.reachCls.has(n.s1) {
+                this.reachCls[n.s1] = 1
+                clsWork.push(n.s1)
+            }
+            if n.s1 == "str" {
+                if !calledMethods.has("toStr") { calledMethods["toStr"] = 1; newMethods.push("toStr") }
+                if !calledMethods.has("to_str") { calledMethods["to_str"] = 1; newMethods.push("to_str") }
+            }
+        } else if n.kind == NodeKind.Ident {
+            if fnNameToId.has(n.s1) {
+                fid = fnNameToId[n.s1]
+                if !this.reachFnIds.has(fid) {
+                    this.reachFnIds[fid] = 1
+                    fnWork.push(fid)
+                }
+            }
+            if clsNameToId.has(n.s1) && !this.reachCls.has(n.s1) {
+                this.reachCls[n.s1] = 1
+                clsWork.push(n.s1)
+            }
+            if this.tc.constNodes.has(n.s1) && !visitedConsts.has(n.s1) {
+                visitedConsts[n.s1] = 1
+                this.tsScanNode(this.tc.constNodes[n.s1], fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts)
+            }
+        } else if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
+            if n.s1 != "" && !calledMethods.has(n.s1) {
+                calledMethods[n.s1] = 1
+                newMethods.push(n.s1)
+            }
+            cm = this.canonName(n.s1)
+            if cm != "" && !calledMethods.has(cm) {
+                calledMethods[cm] = 1
+                newMethods.push(cm)
+            }
+            if n.s2 != "" {
+                this.tsMarkTypes(n.s2, clsNameToId, clsWork)
+            }
+        } else if n.kind == NodeKind.VarAssign && n.s2 != "" {
+            this.tsMarkTypes(n.s2, clsNameToId, clsWork)
+        } else if n.kind == NodeKind.CastExpr || n.kind == NodeKind.IsExpr {
+            this.tsMarkTypes(n.s1, clsNameToId, clsWork)
+        } else if n.kind == NodeKind.NewGen && n.s2 != "" {
+            parts = this.tc.splitTopLevel(n.s2, ",")
+            for i in range(len(parts)) { this.tsMarkTypes(parts[i], clsNameToId, clsWork) }
+        } else if n.kind == NodeKind.Lambda {
+            if n.s2 != "" { this.tsMarkTypes(n.s2, clsNameToId, clsWork) }
+            for i in range(len(n.tlist)) { this.tsMarkTypes(n.tlist[i], clsNameToId, clsWork) }
+        }
+        if n.a >= 0 { this.tsScanNode(n.a, fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts) }
+        if n.b >= 0 { this.tsScanNode(n.b, fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts) }
+        if n.c >= 0 { this.tsScanNode(n.c, fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts) }
+        for i in range(len(n.kids)) {
+            if n.kids[i] >= 0 { this.tsScanNode(n.kids[i], fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts) }
+        }
+    }
+
+    func computeReachableDecls() -> nil {
+        if this.covEnabled || this.rtMode {
+            this.treeShakeActive = false
+            return
+        }
+        this.treeShakeActive = true
+        this.reachFnIds = Map<int, int>()
+        this.reachCls = Map<str, int>()
+
+        fnNameToId = Map<str, int>()
+        recvMethodMap = Map<str, List<int>>()
+        clsNameToId = Map<str, int>()
+        clsMethodsByName = Map<str, Map<str, int>>()
+
+        for i in range(len(this.p.funcs)) {
+            fid = this.p.funcs[i]
+            fn = this.p.nodes[fid]
+            fnNameToId[fn.s1] = fid
+            if fn.i1 == 3 {
+                mpos = fn.s1.lastIndexOf("__")
+                if mpos >= 0 {
+                    rm = fn.s1.slice(mpos + 2, len(fn.s1))
+                    if !recvMethodMap.has(rm) { recvMethodMap[rm] = List<int>() }
+                    recvMethodMap[rm].push(fid)
+                    rcm = this.canonName(rm)
+                    if rcm != rm {
+                        if !recvMethodMap.has(rcm) { recvMethodMap[rcm] = List<int>() }
+                        recvMethodMap[rcm].push(fid)
+                    }
+                }
+            }
+        }
+        for i in range(len(this.p.classes)) {
+            cid = this.p.classes[i]
+            cn = this.p.nodes[cid]
+            clsNameToId[cn.s1] = cid
+            mmap = Map<str, int>()
+            pfx = cn.s1 + "__"
+            for m in range(len(cn.kids)) {
+                mid = cn.kids[m]
+                mn = this.p.nodes[mid]
+                if mn.s1.startsWith(pfx) {
+                    sm = mn.s1.slice(len(pfx), len(mn.s1))
+                    mmap[sm] = mid
+                    scm = this.canonName(sm)
+                    if scm != sm && !mmap.has(scm) { mmap[scm] = mid }
+                }
+            }
+            clsMethodsByName[cn.s1] = mmap
+        }
+
+        fnWork = List<int>()
+        clsWork = List<str>()
+        calledMethods = Map<str, int>()
+        newMethods = List<str>()
+        visitedConsts = Map<str, int>()
+
+        # If there is no `main` and no `test` entry point (shared library, iOS/Android/WASM module), keep all public symbols
+        if !fnNameToId.has("main") && len(this.p.tests) == 0 {
+            this.treeShakeActive = false
+            return
+        }
+
+        # Seed roots: main, tests, @c.callback, annotated reflect targets, synthetic tuples/records, and udb/ios/android hooks
+        if fnNameToId.has("main") {
+            mid0 = fnNameToId["main"]
+            this.reachFnIds[mid0] = 1
+            fnWork.push(mid0)
+        }
+        for i in range(len(this.p.tests)) {
+            tid = this.p.tests[i]
+            this.reachFnIds[tid] = 1
+            fnWork.push(tid)
+        }
+        for i in range(len(this.p.funcs)) {
+            fid = this.p.funcs[i]
+            fn = this.p.nodes[fid]
+            isRoot = this.tc.cCallbacks.has(fn.s1) || fn.file == "<udb>" || fn.s1.startsWith("__udb_") || fn.s1.startsWith("upIos") || fn.s1.startsWith("upAndroid")
+            if isRoot && !this.reachFnIds.has(fid) {
+                this.reachFnIds[fid] = 1
+                fnWork.push(fid)
+            }
+        }
+        for i in range(len(this.p.classes)) {
+            cn = this.p.nodes[this.p.classes[i]]
+            if cn.s1.startsWith("__") {
+                if !this.reachCls.has(cn.s1) {
+                    this.reachCls[cn.s1] = 1
+                    clsWork.push(cn.s1)
+                }
+            }
+        }
+        # Keep any @-annotated functions/classes/methods reachable for runtime reflect dispatch
+        for i in range(len(this.p.annotations)) {
+            an = this.p.nodes[this.p.annotations[i]]
+            parts = an.s2.split("|")
+            if len(parts) >= 3 {
+                tk = parts[0]
+                tcls = parts[1]
+                tname = parts[2]
+                if tk == "func" && fnNameToId.has(tname) {
+                    afid = fnNameToId[tname]
+                    if !this.reachFnIds.has(afid) {
+                        this.reachFnIds[afid] = 1
+                        fnWork.push(afid)
+                    }
+                } else if tk == "class" && clsNameToId.has(tname) {
+                    if !this.reachCls.has(tname) {
+                        this.reachCls[tname] = 1
+                        clsWork.push(tname)
+                    }
+                } else if tk == "method" && tcls != "" && clsNameToId.has(tcls) {
+                    if !this.reachCls.has(tcls) {
+                        this.reachCls[tcls] = 1
+                        clsWork.push(tcls)
+                    }
+                    if clsMethodsByName.has(tcls) && clsMethodsByName[tcls].has(tname) {
+                        amid = clsMethodsByName[tcls][tname]
+                        if !this.reachFnIds.has(amid) {
+                            this.reachFnIds[amid] = 1
+                            fnWork.push(amid)
+                        }
+                    }
+                }
+            }
+        }
+
+        fnIdx = 0
+        clsIdx = 0
+        methIdx = 0
+        while fnIdx < len(fnWork) || clsIdx < len(clsWork) || methIdx < len(newMethods) {
+            while clsIdx < len(clsWork) {
+                cname = clsWork[clsIdx]
+                clsIdx += 1
+                cid = clsNameToId[cname]
+                cn = this.p.nodes[cid]
+                if cn.s2 != "" && clsNameToId.has(cn.s2) && !this.reachCls.has(cn.s2) {
+                    this.reachCls[cn.s2] = 1
+                    clsWork.push(cn.s2)
+                }
+                for f in range(len(cn.tlist)) {
+                    this.tsMarkTypes(cn.tlist[f], clsNameToId, clsWork)
+                }
+                mmap = clsMethodsByName[cname]
+                if mmap.has("init") {
+                    iid = mmap["init"]
+                    if !this.reachFnIds.has(iid) {
+                        this.reachFnIds[iid] = 1
+                        fnWork.push(iid)
+                    }
+                }
+                if mmap.has("deinit") {
+                    did = mmap["deinit"]
+                    if !this.reachFnIds.has(did) {
+                        this.reachFnIds[did] = 1
+                        fnWork.push(did)
+                    }
+                }
+                if mmap.has("close") {
+                    clid = mmap["close"]
+                    if !this.reachFnIds.has(clid) {
+                        this.reachFnIds[clid] = 1
+                        fnWork.push(clid)
+                    }
+                }
+                cmKeys = calledMethods.keys()
+                for mk in range(len(cmKeys)) {
+                    mnm = cmKeys[mk]
+                    if mmap.has(mnm) {
+                        mid = mmap[mnm]
+                        if !this.reachFnIds.has(mid) {
+                            this.reachFnIds[mid] = 1
+                            fnWork.push(mid)
+                        }
+                    }
+                }
+            }
+            while methIdx < len(newMethods) {
+                mnm = newMethods[methIdx]
+                methIdx += 1
+                if recvMethodMap.has(mnm) {
+                    rlist = recvMethodMap[mnm]
+                    for ri in range(len(rlist)) {
+                        rfid = rlist[ri]
+                        if !this.reachFnIds.has(rfid) {
+                            this.reachFnIds[rfid] = 1
+                            fnWork.push(rfid)
+                        }
+                    }
+                }
+                rclsKeys = this.reachCls.keys()
+                for ci in range(len(rclsKeys)) {
+                    rc = rclsKeys[ci]
+                    if clsMethodsByName.has(rc) && clsMethodsByName[rc].has(mnm) {
+                        mid = clsMethodsByName[rc][mnm]
+                        if !this.reachFnIds.has(mid) {
+                            this.reachFnIds[mid] = 1
+                            fnWork.push(mid)
+                        }
+                    }
+                }
+            }
+            while fnIdx < len(fnWork) {
+                fid = fnWork[fnIdx]
+                fnIdx += 1
+                fn = this.p.nodes[fid]
+                this.tsMarkTypes(fn.s2, clsNameToId, clsWork)
+                for pi in range(len(fn.tlist)) {
+                    this.tsMarkTypes(fn.tlist[pi], clsNameToId, clsWork)
+                }
+                for pi in range(len(fn.kids)) {
+                    if fn.kids[pi] >= 0 {
+                        this.tsScanNode(fn.kids[pi], fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts)
+                    }
+                }
+                if fn.a >= 0 {
+                    this.tsScanNode(fn.a, fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts)
+                }
+            }
+        }
+    }
+
     func generate() -> str {
+        this.computeReachableDecls()
         if this.wasmMode {
             this.computeWasmArenaClasses()
             for fi in range(len(this.p.funcs)) {
+                if !this.isFuncReachable(this.p.funcs[fi]) { continue }
                 this.wasmTryEmitLeaf32(this.p.funcs[fi])
             }
         }
@@ -1731,6 +2084,7 @@ fin:
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
             cname = cn.s1
+            if !this.isClassReachable(cname) { continue }
             isCS = this.tc.cStructs.has(cname)
             isPacked = isCS && this.tc.cStructs[cname] == 2
             if isPacked {
@@ -1762,7 +2116,9 @@ fin:
         # Emit class methods & constructors
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
+            if !this.isClassReachable(cn.s1) { continue }
             for m in range(len(cn.kids)) {
+                if !this.isFuncReachable(cn.kids[m]) { continue }
                 this.emitFunc(cn.kids[m])
             }
             this.emitClassCtor(cn)
@@ -1772,9 +2128,11 @@ fin:
         }
         # Emit top-level functions & tests
         for i in range(len(this.p.funcs)) {
+            if !this.isFuncReachable(this.p.funcs[i]) { continue }
             this.emitFunc(this.p.funcs[i])
         }
         for i in range(len(this.p.tests)) {
+            if !this.isFuncReachable(this.p.tests[i]) { continue }
             this.emitFunc(this.p.tests[i])
         }
         this.drainPendingLambdas()
@@ -1849,12 +2207,14 @@ fin:
 
     func generateSplitUnits() -> List<str> {
         this.splitMode = true
+        this.computeReachableDecls()
         layouts = StrBuf()
         layouts.append("\n; === User class layouts ===\n")
         userDecls = Map<str, str>()
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
             cname = cn.s1
+            if !this.isClassReachable(cname) { continue }
             isCS = this.tc.cStructs.has(cname)
             isPacked = isCS && this.tc.cStructs[cname] == 2
             if isPacked {
@@ -1891,6 +2251,7 @@ fin:
                 userDecls["@up_eq_" + cname] = "declare dso_local i1 @up_eq_" + cname + "(i64, i64)"
             }
             for m in range(len(cn.kids)) {
+                if !this.isFuncReachable(cn.kids[m]) { continue }
                 mf = this.p.nodes[cn.kids[m]]
                 userDecls["@u_" + mf.s1] = this.funcDeclProto(cn.kids[m])
             }
@@ -1899,6 +2260,7 @@ fin:
         layoutsStr = layouts.str()
 
         for i in range(len(this.p.funcs)) {
+            if !this.isFuncReachable(this.p.funcs[i]) { continue }
             fn = this.p.nodes[this.p.funcs[i]]
             userDecls["@u_" + fn.s1] = this.funcDeclProto(this.p.funcs[i])
             if this.tc.cCallbacks.has(fn.s1) {
@@ -1906,6 +2268,7 @@ fin:
             }
         }
         for i in range(len(this.p.tests)) {
+            if !this.isFuncReachable(this.p.tests[i]) { continue }
             tn = this.p.nodes[this.p.tests[i]]
             userDecls["@u_" + tn.s1] = this.funcDeclProto(this.p.tests[i])
         }
@@ -1918,6 +2281,7 @@ fin:
         for i in range(len(this.p.classes)) {
             cid = this.p.classes[i]
             cn = this.p.nodes[cid]
+            if !this.isClassReachable(cn.s1) { continue }
             fk = cn.file
             if !fileKinds.has(fk) {
                 fileOrder.push(fk)
@@ -1927,12 +2291,14 @@ fin:
             fileKinds[fk].push(0)
             fileIds[fk].push(cid)
             for m in range(len(cn.kids)) {
+                if !this.isFuncReachable(cn.kids[m]) { continue }
                 fileKinds[fk].push(1)
                 fileIds[fk].push(cn.kids[m])
             }
         }
         for i in range(len(this.p.funcs)) {
             fid = this.p.funcs[i]
+            if !this.isFuncReachable(fid) { continue }
             fk = this.p.nodes[fid].file
             if !fileKinds.has(fk) {
                 fileOrder.push(fk)
@@ -1944,6 +2310,7 @@ fin:
         }
         for i in range(len(this.p.tests)) {
             tid = this.p.tests[i]
+            if !this.isFuncReachable(tid) { continue }
             fk = this.p.nodes[tid].file
             if !fileKinds.has(fk) {
                 fileOrder.push(fk)

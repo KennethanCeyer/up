@@ -26,6 +26,10 @@ class Parser {
     inCondHeader: bool
     typeAliases: Map<str, str>
     unionTypes: Map<str, str>
+    typeAliasFiles: Map<str, str>
+    importTargets: Map<str, str>
+    fileOwnerPkg: Map<str, str>
+    fileCanonPath: Map<str, str>
     depth: int
     depthExceeded: bool
 
@@ -51,6 +55,10 @@ class Parser {
         this.inCondHeader = false
         this.typeAliases = Map<str, str>()
         this.unionTypes = Map<str, str>()
+        this.typeAliasFiles = Map<str, str>()
+        this.importTargets = Map<str, str>()
+        this.fileOwnerPkg = Map<str, str>()
+        this.fileCanonPath = Map<str, str>()
         this.depth = 0
         this.depthExceeded = false
     }
@@ -317,6 +325,11 @@ class Parser {
             return res
         }
         name = this.adv().val
+        # Module-qualified type name: `ns.TypeName` (never consume `.method(` in receiver declarations `func T.m(...)`)
+        if this.cur().kind == TokKind.Dot && this.peek(1).kind == TokKind.Ident && this.peek(2).kind != TokKind.LParen {
+            this.adv()
+            name = name + "." + this.adv().val
+        }
         # Fixed-length constrained array: `Array[T|N]`
         if name == "Array" && this.cur().kind == TokKind.LBracket {
             arrTok = this.adv()
@@ -381,12 +394,20 @@ class Parser {
 
     func parseImport() -> int {
         t0 = this.adv()
-        # Check `import { a, b } from mod.path`
+        # Check `import { a, b as c } from mod.path`
         if this.cur().kind == TokKind.LBrace {
             this.adv()
             names = List<str>()
+            locals = List<str>()
             while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
-                names.push(this.adv().val)
+                orig = this.adv().val
+                loc = orig
+                if this.cur().kind == TokKind.KwAs {
+                    this.adv()
+                    loc = this.adv().val
+                }
+                names.push(orig)
+                locals.push(loc)
                 if this.cur().kind == TokKind.Comma {
                     this.adv()
                 } else {
@@ -396,17 +417,33 @@ class Parser {
             this.expect(TokKind.RBrace)
             this.expect(TokKind.KwFrom)
             modP = this.parseDottedPath()
-            nid = this.addNode(NodeKind.ImportDecl, modP, "", 0, -1, -1, -1, t0.line, t0.file)
+            nid = this.addNode(NodeKind.ImportDecl, modP, "", 1, -1, -1, -1, t0.line, t0.file)
+            this.setSpan(nid, t0)
             for i in range(len(names)) {
                 this.pushS(nid, names[i])
+                this.pushT(nid, locals[i])
             }
             return nid
         }
-        # Check `import a, b from mod.path` vs `import mod.path [as alias]`
+        # Check `import a, b as c from mod.path` vs `import mod.path [as alias]`
+        isSelBare = false
         if this.peek(1).kind == TokKind.Comma || this.peek(1).kind == TokKind.KwFrom {
+            isSelBare = true
+        } else if this.peek(1).kind == TokKind.KwAs && (this.peek(3).kind == TokKind.Comma || this.peek(3).kind == TokKind.KwFrom) {
+            isSelBare = true
+        }
+        if isSelBare {
             names = List<str>()
+            locals = List<str>()
             while true {
-                names.push(this.adv().val)
+                orig = this.adv().val
+                loc = orig
+                if this.cur().kind == TokKind.KwAs {
+                    this.adv()
+                    loc = this.adv().val
+                }
+                names.push(orig)
+                locals.push(loc)
                 if this.cur().kind == TokKind.Comma {
                     this.adv()
                 } else {
@@ -415,9 +452,11 @@ class Parser {
             }
             this.expect(TokKind.KwFrom)
             modP = this.parseDottedPath()
-            nid = this.addNode(NodeKind.ImportDecl, modP, "", 0, -1, -1, -1, t0.line, t0.file)
+            nid = this.addNode(NodeKind.ImportDecl, modP, "", 1, -1, -1, -1, t0.line, t0.file)
+            this.setSpan(nid, t0)
             for i in range(len(names)) {
                 this.pushS(nid, names[i])
+                this.pushT(nid, locals[i])
             }
             return nid
         }
@@ -427,7 +466,59 @@ class Parser {
             this.adv()
             alias = this.adv().val
         }
-        return this.addNode(NodeKind.ImportDecl, modP, alias, 0, -1, -1, -1, t0.line, t0.file)
+        nid = this.addNode(NodeKind.ImportDecl, modP, alias, 0, -1, -1, -1, t0.line, t0.file)
+        this.setSpan(nid, t0)
+        return nid
+    }
+
+    func parseFromImport() -> int {
+        t0 = this.adv()
+        modP = this.parseDottedPath()
+        this.expect(TokKind.KwImport)
+        names = List<str>()
+        locals = List<str>()
+        if this.cur().kind == TokKind.LBrace {
+            this.adv()
+            while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+                orig = this.adv().val
+                loc = orig
+                if this.cur().kind == TokKind.KwAs {
+                    this.adv()
+                    loc = this.adv().val
+                }
+                names.push(orig)
+                locals.push(loc)
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                } else {
+                    break
+                }
+            }
+            this.expect(TokKind.RBrace)
+        } else {
+            while this.cur().kind != TokKind.EOF {
+                orig = this.adv().val
+                loc = orig
+                if this.cur().kind == TokKind.KwAs {
+                    this.adv()
+                    loc = this.adv().val
+                }
+                names.push(orig)
+                locals.push(loc)
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                } else {
+                    break
+                }
+            }
+        }
+        nid = this.addNode(NodeKind.ImportDecl, modP, "", 1, -1, -1, -1, t0.line, t0.file)
+        this.setSpan(nid, t0)
+        for i in range(len(names)) {
+            this.pushS(nid, names[i])
+            this.pushT(nid, locals[i])
+        }
+        return nid
     }
 
     func parseAnnotationVal() -> str {
@@ -583,6 +674,11 @@ class Parser {
                 this.imports.push(iid)
                 continue
             }
+            if t.kind == TokKind.KwFrom {
+                iid = this.parseFromImport()
+                this.imports.push(iid)
+                continue
+            }
             if t.kind == TokKind.KwType {
                 # `type Alias = TargetType` (register alias for non-union definitions)
                 this.adv()
@@ -613,9 +709,11 @@ class Parser {
                                 this.addErr("E_TYPE_CYCLE", "cyclic type alias involving '" + aliasName + "'", "break the cycle so the type alias resolves to a concrete type", aliasTok)
                             } else {
                                 this.typeAliases[aliasName] = firstTy
+                                this.typeAliasFiles[aliasName] = aliasTok.file
                             }
                         } else {
                             this.unionTypes[aliasName] = unionParts
+                            this.typeAliasFiles[aliasName] = aliasTok.file
                         }
                     }
                 }
