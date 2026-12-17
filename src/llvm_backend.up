@@ -759,6 +759,27 @@ func llvmFindMacSysLib() -> str {
     return llvmFindFirstExisting(cands)
 }
 
+func llvmBuildLldRspContent(args: List<str>) -> str {
+    rspBuf = StrBuf()
+    i = 1
+    while i < len(args) {
+        a = args[i].replace("\\", "/")
+        rspBuf.append("\"" + a.replace("\"", "\\\"") + "\"\n")
+        i += 1
+    }
+    return rspBuf.str()
+}
+
+func llvmWriteLldRspFile(args: List<str>) -> str {
+    rspContent = llvmBuildLldRspContent(args)
+    rspHash = crypto.sha256(rspContent).slice(0, 16)
+    rspDir = file.tempDir().replace("\\", "/")
+    if rspDir.endsWith("/") { rspDir = rspDir.slice(0, len(rspDir) - 1) }
+    rspPath = rspDir + "/up_lld_" + rspHash + "_" + str(os.pid()) + ".rsp"
+    file.writeAll(rspPath, rspContent)
+    return rspPath
+}
+
 func llvmInvokeLld(flavor: int, args: List<str>) -> int {
     # 1. Prefer in-process LLD (`libup_llvm` / `libup_lld` -> `up_lld_link`)
     if llvmHasInprocLld() {
@@ -846,17 +867,27 @@ func llvmInvokeLld(flavor: int, args: List<str>) -> int {
     } else {
         sb.append(exe)
     }
-    i = 1
-    while i < len(args) {
-        a = args[i]
-        if isWin {
-            sb.append(" \"" + a.replace("\"", "\\\"") + "\"")
-        } else {
-            sb.append(" '" + a.replace("'", "'\\''") + "'")
+    rspPath = ""
+    if isWin && len(args) > 16 {
+        rspPath = llvmWriteLldRspFile(args)
+        sb.append(" \"@" + rspPath + "\"")
+    } else {
+        i = 1
+        while i < len(args) {
+            a = args[i]
+            if isWin {
+                sb.append(" \"" + a.replace("\"", "\\\"") + "\"")
+            } else {
+                sb.append(" '" + a.replace("'", "'\\''") + "'")
+            }
+            i += 1
         }
-        i += 1
     }
-    return process.exec(sb.str())
+    rc = process.exec(sb.str())
+    if rspPath != "" && file.exists(rspPath) {
+        file.remove(rspPath)
+    }
+    return rc
 }
 
 func llvmBuildLinuxLinkArgs(crtObj: str, objPaths: List<str>, outPath: str, sharedLib: bool, debugSym: bool, dynLinker: str, rlibs: List<str>) -> List<str> {
