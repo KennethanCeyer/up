@@ -134,6 +134,114 @@ function checkRes(label, res) {
   return null;
 }
 
+
+function lintUpSnippetFormatting(id, code) {
+  const errs = [];
+  // Scan character-by-character for literal newlines inside single-line "..." or `...` strings
+  let i = 0;
+  const n = code.length;
+  let line = 1;
+  while (i < n) {
+    const ch = code[i];
+    if (ch === "#") {
+      while (i < n && code[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "\n") {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "`") {
+      if (code.slice(i, i + 3) === ch + ch + ch) {
+        i += 3;
+        while (i < n && code.slice(i, i + 3) !== ch + ch + ch) {
+          if (code[i] === "\n") line++;
+          i++;
+        }
+        i += 3;
+        continue;
+      }
+      const startLine = line;
+      const startIdx = i;
+      i++;
+      while (i < n && code[i] !== ch) {
+        if (code[i] === "\\" && i + 1 < n) {
+          if (code[i + 1] === "\n") line++;
+          i += 2;
+          continue;
+        }
+        if (code[i] === "\n") line++;
+        i++;
+      }
+      if (i >= n) {
+        errs.push(`unterminated ${ch} string at line ${startLine}: ${JSON.stringify(code.slice(startIdx, startIdx + 40))}`);
+      } else {
+        if (line > startLine) {
+          errs.push(`literal newline inside ${ch}...${ch} at line ${startLine}-${line} (missing double-escape \\n in .upx template?): ${JSON.stringify(code.slice(startIdx, i + 1))}`);
+        }
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  const lines = code.split("\n");
+  for (let idx = 0; idx < lines.length; idx++) {
+    const stripped = lines[idx]
+      .replace(/"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\])*'/g, '""')
+      .replace(/#.*$/, "");
+    if (stripped.includes(";")) {
+      errs.push(`crammed semicolon statement at line ${idx + 1}: ${lines[idx].trim()}`);
+    }
+    if (/\/\//.test(stripped) && !/[\w)\]]\s*\/\/\s*[\w(\[]/.test(stripped)) {
+      errs.push(`C/JS '//' comment in up snippet at line ${idx + 1} (use '#'): ${lines[idx].trim()}`);
+    }
+  }
+  return errs;
+}
+
+function collectAllUpSnippets() {
+  const all = [];
+  for (const ch of DOC_CHAPTERS) {
+    for (const sec of ch.sections) {
+      const lang = (sec.codeLang || "up").toLowerCase();
+      if (sec.code && lang === "up") {
+        all.push({ id: `docs/${ch.slug}#${sec.id}`, code: sec.code });
+      }
+    }
+  }
+  for (const mod of UP_REF_MODULES) {
+    for (const sym of mod.symbols) {
+      const exLang = (sym.exampleLang || "up").toLowerCase();
+      if (sym.example && exLang === "up") {
+        all.push({ id: `reference/${mod.slug}#${sym.name}.example`, code: sym.example });
+      }
+      if (sym.sig && mod.slug !== "cli" && mod.slug !== "mobile-wasm" && mod.slug !== "diagnostics") {
+        all.push({ id: `reference/${mod.slug}#${sym.name}.sig`, code: sym.sig });
+      }
+    }
+  }
+  return all;
+}
+
+const allUpSnippets = collectAllUpSnippets();
+console.log(`[verify-snippets] static formatting & escaping gate across ${allUpSnippets.length} up snippet(s)...`);
+let lintFailures = 0;
+for (const s of allUpSnippets) {
+  const lerrs = lintUpSnippetFormatting(s.id, s.code);
+  if (lerrs.length > 0) {
+    lintFailures++;
+    console.error(`LINT FAIL ${s.id}`);
+    for (const e of lerrs) console.error(`  - ${e}`);
+  }
+}
+if (lintFailures > 0) {
+  console.error(`\n[verify-snippets] ${lintFailures} up snippet(s) failed static formatting/escaping checks.`);
+  process.exit(1);
+}
+console.log(`[verify-snippets] ALL ${allUpSnippets.length} up snippet(s) passed static formatting & escaping checks.\n`);
+
 const snippets = collectSnippets();
 console.log(`[verify-snippets] checking ${snippets.length} runnable snippet(s) on uplang.dev...`);
 

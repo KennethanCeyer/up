@@ -98,7 +98,10 @@ class Box<T> {
 class Accum<T> where T: Numeric {
     total: T
     func init(start: T) { this.total = start }
-    func add(x: T) -> T { this.total += x; return this.total }
+    func add(x: T) -> T {
+        this.total += x
+        return this.total
+    }
 }
 
 b1 = Box<int>(42)

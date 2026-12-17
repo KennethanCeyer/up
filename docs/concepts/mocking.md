@@ -54,7 +54,7 @@ test "fluent Mock handle with automatic RAII cleanup" {
             .expectNthArg(1, "/admin/users")
             .expectLastArg("/jobs")
     }
-    // `upstream` is reset automatically when the `with` block exits
+    # `upstream` is reset automatically when the `with` block exits
 }
 ```
 
