@@ -1,0 +1,673 @@
+# Comprehensive v0.4.0 roadmap verification suite:
+# 1. Incremental per-module AST/token & signature cache + ThinLTO (-O2/-O3)
+# 2. Exhaustive match checks on enums, tagged unions, class unions, and bool + type-pattern match
+# 3. Interfaces, abstract classes, override switch dispatch, generic functions/classes with `where` bounds
+# 4. Compile-time reflect metadata expansion (`typeName`, `typeKind`, `sizeOf`, `fields`, `methods`, `enumVariants`, `implements`, `typeInfoJson`, `allTypesJson`)
+# 5. Extended SIMD lanes (`Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, `Simd<i64, 4>`, `Simd<f64, 4>`) & `@vectorize` / `@unroll` loop hints
+
+import os
+import file
+import path
+import json
+import reflect
+import c
+import lexFile from lexer
+import loaderParseWithImportsOpt from loader
+import TypeChecker from types
+import incEscapeVal, incUnescapeVal, incComputeSigHash, incSerializeMod, incDeserializeMod, incLoadOrLexModule, incUpdateAndAnalyzeGraph from inc_cache
+import compEmitIrForTargetOpt, compBuildCached, compUseThinLto from compiler
+
+# === Shared types for v0.4.0 tests ===
+
+enum V04Color { Red, Green, Blue }
+enum V04Role { Admin = "admin", Editor = "editor", Guest = "guest" }
+
+interface V04Named {
+    func name() -> str
+}
+
+interface V04Detailed : V04Named {
+    func detail() -> str
+}
+
+abstract class V04Shape : V04Named {
+    abstract func area() -> float
+    virtual func kindLabel() -> str => "shape"
+}
+
+class V04Circle : V04Shape, V04Detailed {
+    r: float
+
+    func init(r: float) {
+        this.r = r
+    }
+
+    override func name() -> str => "circle"
+    override func area() -> float => 3.0 * this.r * this.r
+    override func detail() -> str => `circle(r={this.r})`
+}
+
+class V04Rect : V04Shape {
+    w: float
+    h: float
+
+    func init(w: float, h: float) {
+        this.w = w
+        this.h = h
+    }
+
+    override func name() -> str => "rect"
+    override func area() -> float => this.w * this.h
+}
+
+type V04Val = int | float | str
+type V04ShapeUnion = V04Circle | V04Rect
+
+func v04MaxOf<T>(a: T, b: T) -> T where T: Comparable {
+    if a > b => return a
+    return b
+}
+
+func v04ClampVal<T: Comparable>(v: T, lo: T, hi: T) -> T {
+    if v < lo => return lo
+    if v > hi => return hi
+    return v
+}
+
+func v04Greet<T>(x: T) -> str where T: V04Named {
+    return "hello:" + x.name()
+}
+
+func v04TypeTag<T>(v: T) -> str {
+    return reflect.typeName<T>() + ":" + reflect.typeKind<T>() + ":" + str(reflect.sizeOf<T>())
+}
+
+class V04Box<T> where T: Comparable {
+    val: T
+
+    func init(val: T) {
+        this.val = val
+    }
+
+    func get() -> T => this.val
+    func isGreater(other: T) -> bool => this.val > other
+}
+
+func v04CheckHasDiag(src: str, code: str) -> bool {
+    p = loaderParseWithImportsOpt("<v04_neg>", src, true)
+    for i in range(len(p.diags)) {
+        if p.diags[i].code == code { return true }
+    }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) {
+        if tc.diags[i].code == code { return true }
+    }
+    return false
+}
+
+func v04VecLoopSum(xs: List<float>) -> float {
+    acc = 0.0
+    @vectorize(width = 8, interleave = 2)
+    for i in range(len(xs)) {
+        acc += xs[i]
+    }
+    return acc
+}
+
+func v04UnrollLoopSum(n: int) -> int {
+    acc = 0
+    i = 0
+    @unroll(4)
+    while i < n {
+        acc += i
+        i += 1
+    }
+    return acc
+}
+
+# === Test 1: Incremental Module Cache & Signature Hashing + ThinLTO ===
+
+test "v0.4.0 incremental module AST/signature cache and ThinLTO flags" {
+    # Escape/unescape roundtrip
+    raw = "a\\b\nc\rd\te"
+    esc = incEscapeVal(raw)
+    assert incUnescapeVal(esc) == raw
+
+    # Body-only edit preserves sigHash; signature edit changes sigHash
+    srcA1 = "func add(x: int) -> int { return x + 1 }\nclass Item { v: int\n func get() -> int => this.v }\n"
+    srcA2 = "func add(x: int) -> int { y = x * 2\n return y + 99 }\nclass Item { v: int\n func get() -> int => this.v + 0 }\n"
+    srcA3 = "func add(x: int, k: int) -> int { return x + k }\nclass Item { v: int\n func get() -> int => this.v }\n"
+
+    h1 = incComputeSigHash(lexFile(srcA1, "a.up"))
+    h2 = incComputeSigHash(lexFile(srcA2, "a.up"))
+    h3 = incComputeSigHash(lexFile(srcA3, "a.up"))
+    assert h1 == h2
+    assert h1 != h3
+
+    # Serialize / deserialize roundtrip
+    toks1 = lexFile(srcA1, "a.up")
+    ser = incSerializeMod("hash1", h1, toks1)
+    dec = incDeserializeMod(ser, "a.up", "hash1")
+    assert dec.isSome()
+    ent = dec.expect("dec")
+    assert len(ent.toks) == len(toks1)
+    assert ent.sigHash == h1
+    assert incDeserializeMod("BAD", "a.up", "hash1") == nil
+
+    # Disk module cache + graph invalidation (cold -> warm -> body-only -> sig-change)
+    tmpRoot = path.join(file.tempDir(), "up_v04_inc_" + str(os.pid()))
+    cdir = path.join(tmpRoot, "cache")
+    proj = path.join(tmpRoot, "proj")
+    file.mkdirAll(cdir)
+    file.mkdirAll(proj)
+    prevCache = os.env("UP_CACHE_DIR")
+    os.setEnv("UP_CACHE_DIR", cdir)
+
+    pA = path.join(proj, "mod_a.up")
+    pB = path.join(proj, "mod_b.up")
+    pM = path.join(proj, "main.up")
+    file.writeAll(pA, "func fA(x: int) -> int { return x + 10 }\n")
+    file.writeAll(pB, "func fB(x: int) -> int { return x * 3 }\n")
+    file.writeAll(pM, "import fA from mod_a\nimport fB from mod_b\nfunc main() { print(fA(5) + fB(4)) }\n")
+
+    # Cold load
+    e1 = incLoadOrLexModule(pA, pA, file.readAll(pA), false)
+    assert !e1.fromCache
+    # Warm load
+    e2 = incLoadOrLexModule(pA, pA, file.readAll(pA), false)
+    assert e2.fromCache
+    assert e2.sigHash == e1.sigHash
+
+    # Graph invalidation via loaderParseWithImportsOpt
+    prCold = loaderParseWithImportsOpt(pM, file.readAll(pM), false)
+    assert prCold.incModsTotal == 3
+    prWarm = loaderParseWithImportsOpt(pM, file.readAll(pM), false)
+    assert prWarm.incModsCached == 3
+    assert prWarm.incAffectedMods == 0
+
+    # Body-only edit in mod_a.up
+    file.writeAll(pA, "func fA(x: int) -> int { return x + 25 }\n")
+    prBody = loaderParseWithImportsOpt(pM, file.readAll(pM), false)
+    assert prBody.incModsCached == 2
+    assert prBody.incBodyOnlyEdits == 1
+    assert prBody.incSigChanged == 0
+    assert prBody.incAffectedMods == 1
+
+    # Signature edit in mod_b.up -> invalidates mod_b + importer main.up
+    file.writeAll(pB, "func fB(x: int, k: int = 3) -> int { return x * k }\n")
+    prSig = loaderParseWithImportsOpt(pM, file.readAll(pM), false)
+    assert prSig.incSigChanged == 1
+    assert prSig.incAffectedMods == 2
+
+    # ThinLTO flag parsing & toggle
+    prevLto = os.env("UP_LTO")
+    os.setEnv("UP_LTO", "off")
+    assert !compUseThinLto("2", "")
+    assert !compUseThinLto("3", "")
+    os.setEnv("UP_LTO", "thin")
+    assert !compUseThinLto("0", "")
+    assert compUseThinLto("2", "")
+    assert compUseThinLto("3", "")
+    os.setEnv("UP_LTO", prevLto)
+    os.setEnv("UP_CACHE_DIR", prevCache)
+}
+
+# === Test 2: Exhaustive Match Checks, Tagged Unions & Type-Pattern Matching ===
+
+test "v0.4.0 exhaustive match on enums, tagged unions, class unions, and bool" {
+    # Exhaustive int & string enum match
+    codeR = match V04Color.Red {
+        V04Color.Red => 10
+        V04Color.Green => 20
+        V04Color.Blue => 30
+    }
+    assert codeR == 10
+
+    r = V04Role.Editor
+    roleOut = ""
+    match r {
+        V04Role.Admin => roleOut = "A"
+        V04Role.Editor => roleOut = "E"
+        V04Role.Guest => roleOut = "G"
+    }
+    assert roleOut == "E"
+
+    # Tagged scalar union (`int | float | str`)
+    v1: V04Val = 42
+    v2: V04Val = 3.5
+    v3: V04Val = "ok"
+
+    d1 = match v1 {
+        n: int => `i:{n}`
+        f: float => `f:{f}`
+        s: str => `s:{s}`
+    }
+    d2 = match v2 {
+        n: int => `i:{n}`
+        f: float => `f:{f}`
+        s: str => `s:{s}`
+    }
+    d3 = match v3 {
+        n: int => `i:{n}`
+        f: float => `f:{f}`
+        s: str => `s:{s}`
+    }
+    assert d1 == "i:42"
+    assert d2 == "f:3.5"
+    assert d3 == "s:ok"
+
+    # Flow-sensitive `if v is T` narrowing + `as` / `as?`
+    narrowSum = 0
+    if v1 is int {
+        narrowSum = v1 + 8
+    }
+    assert narrowSum == 50
+    assert (v1 as int) == 42
+    assert (v1 as? float) == nil
+    assert (v2 as? float).isSome()
+
+    # Class union (`Circle | Rect`) exhaustive type-pattern match
+    sh1: V04ShapeUnion = V04Circle(2.0)
+    sh2: V04ShapeUnion = V04Rect(3.0, 5.0)
+    a1 = match sh1 {
+        c: V04Circle => c.area()
+        rc: V04Rect => rc.area()
+    }
+    a2 = match sh2 {
+        c: V04Circle => c.area()
+        rc: V04Rect => rc.area()
+    }
+    assert a1 == 12.0
+    assert a2 == 15.0
+
+    # Exhaustive bool match
+    flag = true
+    bv = match flag {
+        true => 1
+        false => 0
+    }
+    assert bv == 1
+
+    # Negative exhaustiveness compile checks
+    assert v04CheckHasDiag("enum C { A, B, C2 }\nfunc f(x: C) -> int { return match x { C.A => 1\n C.B => 2 } }\nfunc main() { _ = f(C.A) }\n", "E_NON_EXHAUSTIVE_MATCH")
+    assert v04CheckHasDiag("type U = int | float | str\nfunc f(u: U) -> int { return match u { x: int => x\n y: float => 1 } }\nfunc main() { u: U = 1\n _ = f(u) }\n", "E_NON_EXHAUSTIVE_MATCH")
+    assert v04CheckHasDiag("func f(b: bool) -> int { return match b { true => 1 } }\nfunc main() { _ = f(true) }\n", "E_NON_EXHAUSTIVE_MATCH")
+}
+
+# === Test 3: Interfaces, Abstract Classes, Generics & `where` Bounds ===
+
+test "v0.4.0 interfaces, abstract classes, generic bounds, and monomorphization" {
+    assert v04MaxOf(10, 25) == 25
+    assert v04MaxOf(3.5, 1.2) == 3.5
+    assert v04MaxOf("apple", "zebra") == "zebra"
+    assert v04MaxOf<int>(99, 42) == 99
+    assert v04ClampVal(15, 0, 10) == 10
+    assert v04ClampVal(-2.5, 0.0, 5.0) == 0.0
+
+    ci = V04Circle(2.0)
+    rc = V04Rect(4.0, 5.0)
+    assert v04Greet(ci) == "hello:circle"
+    assert v04Greet(rc) == "hello:rect"
+    assert ci.detail() == "circle(r=2)"
+    assert ci.kindLabel() == "shape"
+
+    # Polymorphic interface & abstract class switch dispatch
+    n1: V04Named = ci
+    n2: V04Named = rc
+    assert n1.name() == "circle"
+    assert n2.name() == "rect"
+
+    s1: V04Shape = ci
+    s2: V04Shape = rc
+    assert s1.area() == 12.0
+    assert s2.area() == 20.0
+
+    # Generic class with `where T: Comparable`
+    bi = V04Box<int>(42)
+    bs = V04Box("zeta")
+    assert bi.get() == 42
+    assert bi.isGreater(10)
+    assert bs.get() == "zeta"
+    assert bs.isGreater("alpha")
+
+    # Negative bound / interface / abstract instantiation compile checks
+    assert v04CheckHasDiag("class Plain { x: int\n func init(x: int) { this.x = x } }\nfunc m<T>(a: T, b: T) -> T where T: Comparable { if a > b => return a\n return b }\nfunc main() { _ = m(Plain(1), Plain(2)) }\n", "E_BOUND_NOT_SATISFIED")
+    assert v04CheckHasDiag("interface I { func go() -> int }\nclass Bad : I { x: int\n func init(x: int) { this.x = x } }\nfunc main() { _ = Bad(1) }\n", "E_INTERFACE_NOT_IMPLEMENTED")
+    assert v04CheckHasDiag("abstract class A { abstract func go() -> int }\nfunc main() { _ = A() }\n", "E_ABSTRACT_INSTANTIATION")
+}
+
+# === Test 4: Compile-Time Reflection Metadata Expansion ===
+
+test "v0.4.0 compile-time reflect metadata expansion" {
+    assert reflect.typeName<V04Rect>() == "V04Rect"
+    assert reflect.typeKind<V04Rect>() == "class"
+    assert reflect.typeKind<V04Named>() == "interface"
+    assert reflect.typeKind<V04Shape>() == "abstract_class"
+    assert reflect.typeKind<V04Color>() == "enum"
+    assert reflect.typeKind<V04Val>() == "union"
+    assert reflect.typeKind<int>() == "primitive"
+    assert reflect.sizeOf<int>() == 8
+    assert reflect.sizeOf<V04Rect>() == 16
+    assert reflect.sizeOf<Simd<f32, 8>>() == 32
+    assert reflect.sizeOf<Simd<i32, 4>>() == 16
+
+    assert reflect.fieldCount<V04Rect>() == 2
+    fs = reflect.fields<V04Rect>()
+    assert len(fs) == 2
+    assert fs[0] == "w"
+    assert fs[1] == "h"
+    dynF = "h"
+    assert reflect.fieldType<V04Rect>("w") == "float"
+    assert reflect.fieldType<V04Rect>(dynF) == "float"
+    assert reflect.fieldType<V04Rect>("missing") == ""
+    assert reflect.hasField<V04Rect>("w")
+    assert reflect.hasField<V04Rect>(dynF)
+    assert !reflect.hasField<V04Rect>("nope")
+
+    ms = reflect.methods<V04Circle>()
+    assert len(ms) >= 4
+    dynM = "detail"
+    assert reflect.hasMethod<V04Circle>("area")
+    assert reflect.hasMethod<V04Circle>(dynM)
+    assert !reflect.hasMethod<V04Circle>("nope")
+
+    vs = reflect.enumVariants<V04Color>()
+    assert len(vs) == 3
+    assert vs[0] == "Red"
+    assert vs[2] == "Blue"
+
+    assert reflect.implements<V04Circle, V04Named>()
+    assert reflect.implements<V04Circle, V04Detailed>()
+    assert reflect.implements<int, Comparable>()
+    assert !reflect.implements<V04Circle, Comparable>()
+
+    assert v04TypeTag(42) == "int:primitive:8"
+    assert v04TypeTag(V04Rect(1.0, 2.0)) == "V04Rect:class:16"
+
+    info = json.parse(reflect.typeInfoJson<V04Circle>())
+    assert (info["name"] as str) == "V04Circle"
+    assert (info["kind"] as str) == "class"
+
+    allJ = reflect.allTypesJson()
+    assert allJ.contains("V04Circle")
+    assert allJ.contains("V04Color")
+}
+
+# === Test 5: Extended SIMD Lanes & Auto-Vectorization Loop Hints ===
+
+test "v0.4.0 extended Simd<f32,8>/<i32,4>/<f32,4>/<i64,4> and @vectorize/@unroll hints" {
+    # Simd<f32, 8>
+    a8: Simd<f32, 8> = Simd<f32, 8>(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+    b8 = Simd<f32, 8>.splat(2.0)
+    c8 = a8.fma(b8, Simd<f32, 8>.splat(1.0))
+    assert a8.lanes() == 8
+    assert Simd<f32, 8>.lanes() == 8
+    assert c8.sum() == 80.0
+    assert (a8 @ b8) == 72.0
+    assert c8.lane(7) == 17.0
+    assert a8.relu().sum() == 36.0
+    assert a8.clamp(2.0, 5.0).sum() == 31.0
+
+    buf = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    v8 = Simd<f32, 8>.load(buf, 0)
+    out8 = listFill(8, 0.0)
+    Simd<f32, 8>.store(out8, 0, v8 * 3.0)
+    assert out8[0] == 3.0
+    assert out8[7] == 24.0
+
+    # Raw pointer loadPtr / storePtr for packed f32x8
+    rawF = c.alloc(32)
+    Simd<f32, 8>.storePtr(rawF.ptr().addr(), 0, a8)
+    loadedF = Simd<f32, 8>.loadPtr(rawF.ptr().addr(), 0)
+    assert loadedF.sum() == 36.0
+
+    # Simd<i32, 4>
+    vi1: Simd<i32, 4> = Simd<i32, 4>(10, -20, 30, 40)
+    vi2 = Simd<i32, 4>.splat(3)
+    vi3 = (vi1 + vi2).abs()
+    assert vi1.lanes() == 4
+    assert vi3.sum() == 106
+    assert (vi1 @ vi2) == 180
+    assert vi1.band(Simd<i32, 4>.splat(7)).lane(0) == 2
+    assert vi1.clamp(0, 25).sum() == 60
+
+    ibuf = [10, 20, 30, 40]
+    vl = Simd<i32, 4>.load(ibuf, 0)
+    iout = listFill(4, 0)
+    Simd<i32, 4>.store(iout, 0, vl * 2)
+    assert iout[0] == 20
+    assert iout[3] == 80
+
+    # Simd<f32, 4>, Simd<i64, 4>, Simd<f64, 4>
+    vf4 = Simd<f32, 4>(3.0, 4.0, 0.0, 0.0)
+    assert vf4.norm() == 5.0
+    vi64 = Simd<i64, 4>(100, 200, 300, 400)
+    assert vi64.sum() == 1000
+    assert (vi64 * 2).sum() == 2000
+    vd4: Simd<f64, 4> = Simd(1.0, 2.0, 3.0, 4.0)
+    assert vd4.lanes() == 4
+    assert vd4.sum() == 10.0
+
+    # Auto-vectorize & unroll loop execution + LLVM IR metadata verification
+    assert v04VecLoopSum(buf) == 36.0
+    assert v04UnrollLoopSum(10) == 45
+    loopSrc = "func s(xs: List<float>) -> float {\n acc = 0.0\n @vectorize(width = 8, interleave = 2)\n for i in range(len(xs)) { acc += xs[i] }\n i = 0\n @unroll(4)\n while i < 4 { i += 1 }\n return acc\n}\nfunc main() { print(s([1.0, 2.0])) }\n"
+    ir = compEmitIrForTargetOpt("<v04_loop>", loopSrc, "", "", 0, "3")
+    assert ir.contains("llvm.loop.vectorize.enable")
+    assert ir.contains("llvm.loop.vectorize.width")
+    assert ir.contains("llvm.loop.interleave.count")
+    assert ir.contains("llvm.loop.unroll.count")
+}
+
+# === Test 6: In-process compiler pipeline coverage across ALL v0.4.0 features ===
+
+test "v0.4.0 in-process compiler pipeline coverage (all 5 pillars + error branches + ThinLTO)" {
+    # 1. Exercise full in-process parser + typechecker + borrowchecker + codegen for all v0.4.0 features
+    megaSrc = """
+import reflect
+import c
+
+enum C0 { A, B, C }
+enum S0 { X = "x", Y = "y" }
+
+interface I0 {
+    func tag() -> str
+}
+
+interface I1 : I0 {
+    func extra() -> str
+}
+
+abstract class Base0 : I0 {
+    abstract func val() -> int
+    virtual func label() -> str => "base"
+}
+
+class ImplA : Base0, I1 {
+    n: int
+    s: str
+    func init(n: int, s: str) { this.n = n; this.s = s }
+    override func tag() -> str => this.s
+    override func extra() -> str => "ex:" + this.s
+    override func val() -> int => this.n
+}
+
+class ImplB : Base0 {
+    k: int
+    func init(k: int) { this.k = k }
+    override func tag() -> str => "b"
+    override func val() -> int => this.k * 2
+}
+
+type MixU = int | float | str | bool
+type ClsU = ImplA | ImplB
+
+func gMax<T>(a: T, b: T) -> T where T: Comparable + Equatable {
+    if a > b => return a
+    return b
+}
+
+func gNum<T: Numeric>(x: T, y: T) -> T => x + y
+func gInt<T: Integer>(x: T) -> T => x
+func gPrint<T: Printable + Hashable>(x: T) -> str => reflect.typeName<T>()
+func gBase<T: Base0>(x: T) -> int => x.val()
+func gIface<T: I0>(x: T) -> str => x.tag()
+
+class GBox<T> where T: Comparable {
+    v: T
+    func init(v: T) { this.v = v }
+    func get() -> T => this.v
+}
+
+func main() {
+    # Exhaustive enum + str enum + bool match (stmt & expr)
+    c0 = C0.A
+    _ = match c0 { C0.A => 1\n C0.B => 2\n C0.C => 3 }
+    s0 = S0.X
+    match s0 {
+        S0.X => print("x")
+        S0.Y => print("y")
+    }
+    bf = true
+    _ = match bf { true => 1\n false => 0 }
+
+    # Tagged scalar union: pack, match stmt/expr, `is` narrowing, `as`, `as?`, field/return
+    u1: MixU = 7
+    u2: MixU = 2.5
+    u3: MixU = "hi"
+    u4: MixU = true
+    _ = match u1 {
+        n: int => str(n)
+        f: float => str(f)
+        s: str => s
+        b: bool => str(b)
+    }
+    match u2 {
+        n: int => print(n)
+        f: float => print(f)
+        is str => print("s")
+        is bool => print("b")
+    }
+    if u1 is int { print(u1 + 1) }
+    if u2 is float { print(u2 + 1.0) }
+    if u3 is str { print(u3) }
+    if u4 is bool { print(u4) }
+    _ = u1 as int
+    _ = u2 as? float
+    _ = u3 as str
+    _ = u4 as bool
+    _ = 9 as MixU
+
+    # Class union: match stmt/expr, `is`, `as`, `as?`
+    cu1: ClsU = ImplA(3, "a")
+    cu2: ClsU = ImplB(4)
+    _ = match cu1 { a: ImplA => a.val()\n b: ImplB => b.val() }
+    match cu2 { a: ImplA => print(a.val())\n b: ImplB => print(b.val()) }
+    if cu1 is ImplA { print(cu1.extra()) }
+    _ = cu1 as ImplA
+    _ = cu2 as? ImplB
+
+    # Polymorphic interface & abstract dispatch
+    ia = ImplA(5, "ok")
+    ib = ImplB(6)
+    i0: I0 = ia
+    b0: Base0 = ib
+    print(i0.tag(), b0.val(), gIface(ia), gBase(ib))
+
+    # Generics & bounds
+    print(gMax(1, 2), gMax(1.5, 2.5), gMax("a", "b"), gNum(3, 4), gNum(1.0, 2.0), gInt(5), gPrint(1))
+    gb: GBox<int> = GBox<int>(9)
+    gb2 = GBox("z")
+    print(gb.get(), gb2.get())
+
+    # Compile-time reflect across all kinds & dynamic lookups
+    dk = "n"
+    dm = "tag"
+    print(reflect.typeName<ImplA>(), reflect.typeKind<ImplA>(), reflect.typeKind<I0>(), reflect.typeKind<Base0>(), reflect.typeKind<C0>(), reflect.typeKind<MixU>())
+    print(reflect.typeKind<int>(), reflect.typeKind<int?>(), reflect.typeKind<List<int>>(), reflect.typeKind<Array[int|2]>(), reflect.typeKind<Map<str,int>>(), reflect.typeKind<Set<int>>(), reflect.typeKind<(int,str)>(), reflect.typeKind<Simd<f32,8>>())
+    print(reflect.sizeOf<nil>(), reflect.sizeOf<bool>(), reflect.sizeOf<int16>(), reflect.sizeOf<int32>(), reflect.sizeOf<int>(), reflect.sizeOf<Simd<f32,8>>(), reflect.sizeOf<Simd<i32,4>>(), reflect.sizeOf<MixU>(), reflect.sizeOf<Array[int32|4]>(), reflect.sizeOf<ImplA>())
+    _ = reflect.fields<ImplA>()
+    _ = reflect.methods<ImplA>()
+    _ = reflect.enumVariants<C0>()
+    print(reflect.fieldCount<ImplA>(), reflect.fieldType<ImplA>("n"), reflect.fieldType<ImplA>(dk), reflect.hasField<ImplA>("s"), reflect.hasField<ImplA>(dk), reflect.hasMethod<ImplA>("tag"), reflect.hasMethod<ImplA>(dm))
+    print(reflect.implements<ImplA, I0>(), reflect.implements<ImplA, I1>(), reflect.implements<int, Comparable>(), reflect.typeInfoJson<ImplA>(), reflect.allTypesJson())
+
+    # Extended SIMD lanes (f32x8, f32x4, i32x4, i64x4, f64x4) + @vectorize / @unroll
+    a8: Simd<f32, 8> = Simd<f32, 8>(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+    b8 = Simd<f32, 8>.splat(2.0)
+    _ = (a8 + b8 - b8) * b8 / b8
+    _ = (a8 * 2.0).fma(b8, b8).relu().clamp(0.0, 10.0).sqrt().abs().max(b8).min(b8).norm()
+    _ = a8.dot(b8) + (a8 @ b8) + a8.sum() + a8.lane(0)
+    fb8 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    Simd<f32, 8>.store(fb8, 0, Simd<f32, 8>.load(fb8, 0))
+    mem8 = c.alloc(32)
+    Simd<f32, 8>.storePtr(mem8.ptr().addr(), 0, a8)
+    _ = Simd<f32, 8>.loadPtr(mem8.ptr().addr(), 0)
+
+    a4 = Simd<f32, 4>(1.0, 2.0, 3.0, 4.0)
+    b4 = Simd<f32, 4>.splat(1.0)
+    _ = (a4 + b4).fma(b4, b4).relu().clamp(0.0, 5.0).sqrt().abs().max(b4).min(b4).norm()
+    _ = a4.dot(b4) + (a4 @ b4) + a4.sum() + a4.lane(1)
+    Simd<f32, 4>.store(fb8, 0, Simd<f32, 4>.load(fb8, 0))
+    Simd<f32, 4>.storePtr(mem8.ptr().addr(), 0, a4)
+    _ = Simd<f32, 4>.loadPtr(mem8.ptr().addr(), 0)
+
+    i4: Simd<i32, 4> = Simd<i32, 4>(1, -2, 3, 4)
+    j4 = Simd<i32, 4>.splat(2)
+    _ = ((i4 + j4 - j4) * j4 * 3).abs().max(j4).min(j4).clamp(-5, 5).band(j4).bor(j4).bxor(j4)
+    _ = i4.dot(j4) + (i4 @ j4) + i4.sum() + i4.lane(2) + i4.lanes()
+    ib4 = [1, 2, 3, 4]
+    Simd<i32, 4>.store(ib4, 0, Simd<i32, 4>.load(ib4, 0))
+    Simd<i32, 4>.storePtr(mem8.ptr().addr(), 0, i4)
+    _ = Simd<i32, 4>.loadPtr(mem8.ptr().addr(), 0)
+
+    q4: Simd<i64, 4> = Simd<i64, 4>(10, 20, 30, 40)
+    r4 = Simd<i64, 4>.splat(2)
+    _ = (q4 + r4 - r4) * r4 * 2
+    _ = q4.abs().max(r4).min(r4).clamp(0, 50).band(r4).bor(r4).bxor(r4).sum() + (q4 @ r4) + q4.lane(0)
+    Simd<i64, 4>.store(ib4, 0, Simd<i64, 4>.load(ib4, 0))
+    Simd<i64, 4>.storePtr(mem8.ptr().addr(), 0, q4)
+    _ = Simd<i64, 4>.loadPtr(mem8.ptr().addr(), 0)
+
+    acc = 0.0
+    @vectorize(width = 8, interleave = 2)
+    for idx in range(len(fb8)) { acc += fb8[idx] }
+    wi = 0
+    @unroll(4)
+    while wi < 4 { wi += 1 }
+    print(acc, wi)
+}
+"""
+    irMega = compEmitIrForTargetOpt("<v04_mega>", megaSrc, "", "", 0, "3")
+    assert irMega != ""
+    assert irMega.contains("up_simd_f32x8_fma")
+    assert irMega.contains("up_simd_i32x4_band")
+    assert irMega.contains("up_simd_i64x4_bxor")
+    assert irMega.contains("llvm.loop.vectorize.enable")
+    assert irMega.contains("llvm.loop.unroll.count")
+
+    # 2. Exercise negative diagnostic branches in-process
+    assert v04CheckHasDiag("func f<T>(a: T) -> T => a\nfunc main() { _ = f<int, str>(1) }\n", "E_TYPE_ARITY")
+    assert v04CheckHasDiag("class B<T> where T: Numeric { x: T\n func init(x: T) { this.x = x } }\nfunc main() { _ = B<str>(\"a\") }\n", "E_BOUND_NOT_SATISFIED")
+    assert v04CheckHasDiag("func main() { x: Simd<f16, 4> = 0 }\n", "E_UNKNOWN_TYPE")
+    assert v04CheckHasDiag("class X : MissingIface { a: int }\nfunc main() {}\n", "E_UNDEFINED_TYPE")
+
+    # 3. Exercise in-process incremental multi-file build + ThinLTO build path
+    tmpD = path.join(file.tempDir(), "up_v04_inproc_lto_" + str(os.pid()))
+    file.mkdirAll(tmpD)
+    fMod = path.join(tmpD, "m1.up")
+    fMain = path.join(tmpD, "main.up")
+    outB = path.join(tmpD, "app_lto")
+    file.writeAll(fMod, "func inc1(x: int) -> int { return x + 1 }\n")
+    file.writeAll(fMain, "import inc1 from m1\nfunc main() { print(inc1(41)) }\n")
+    prevLto = os.env("UP_LTO")
+    prevStats = os.env("UP_CACHE_STATS")
+    os.setEnv("UP_LTO", "thin")
+    os.setEnv("UP_CACHE_STATS", "1")
+    rcLto = compBuildCached(fMain, file.readAll(fMain), outB, "2", "", "", 0, false)
+    assert rcLto == 0
+    assert file.exists(outB)
+    os.setEnv("UP_LTO", prevLto)
+    os.setEnv("UP_CACHE_STATS", prevStats)
+}

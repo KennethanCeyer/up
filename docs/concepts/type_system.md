@@ -182,9 +182,12 @@ type Point = {x: int, y: int}
 
 func sumPoint(p: Point) -> int => p.x + p.y
 
-v = {a: 1, b: "hi"} as record
-typed: Map<{a: int, b: int}> = {a: 10, b: 20}
-p: Point = {x: 3, y: 4}
+func main() {
+    v = {a: 1, b: "hi"} as record
+    typed: Map<{a: int, b: int}> = {a: 10, b: 20}
+    p: Point = {x: 3, y: 4}
+    print(v.a, typed.a, sumPoint(p))
+}
 ```
 
 ## Built-in `enum` and `Weak<T>`
@@ -232,18 +235,37 @@ func maxOf<T>(a: T, b: T) -> T where T: Comparable {
 
 Generics are [monomorphized](https://en.wikipedia.org/wiki/Monomorphization) at compile time so there is no boxing overhead.
 
-## Unions, `Pick`, `Omit`, and `&` Type Expressions
+## Exhaustive `match` and Tagged Unions (`v0.4.0`)
 
-You can name and compose types with `type`:
+[Tagged unions](https://en.wikipedia.org/wiki/Tagged_union) (`type Val = int | float | str`) live on the stack (`{ i8, i64 }`), while class unions (`type Shape = Circle | Rect`) reuse zero-overhead runtime `type_id` handles. The compiler enforces compile-time **exhaustiveness** (`E_NON_EXHAUSTIVE_MATCH`) on `match` over enums, unions, and `bool`:
 
 ```up
-type Num = int | float
-type PublicUser = Omit<User, "password">
-type UserBadge = Pick<User, "id" | "name">
-type Combined = Profile & Timestamps
-```
+enum Color { Red, Green, Blue }
+type Val = int | float | str
 
-[Tagged unions](https://en.wikipedia.org/wiki/Tagged_union) (`int | float`) live on the stack and narrow inside `if v is int` or `match v { x: int => ... }`.
+func describe(v: Val) -> str {
+    return match v {
+        n: int => `int:{n}`
+        f: float => `float:{f}`
+        s: str => `str:{s}`
+    }
+}
+
+func colorId(c: Color) -> int {
+    return match c {
+        Color.Red => 1
+        Color.Green => 2
+        Color.Blue => 3
+    }
+}
+
+func main() {
+    x: Val = 42
+    if x is int {
+        print(describe(x), x + 8, colorId(Color.Blue))
+    }
+}
+```
 
 ## Compile-Time Error Guarantees with `no`
 
@@ -251,7 +273,7 @@ Alongside runtime `assert cond, "msg"`, `no` declares that a specific preventabl
 
 ```up
 func safeDiv(a: int, b: int) -> int {
-    no DivideByZeroError, b != 0, "divisor must be non-zero"
+    no DivideByZeroError, b != 0
     return a / b
 }
 ```

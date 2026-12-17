@@ -11,6 +11,9 @@ Annotations (decorators) start with `@` followed by a `camelCase` identifier (or
 @routeGroup("/api/v1/users")
 @apiParam(name = "id", in = "path", type = "string", required = true)
 @rateLimit(100, windowSec = 60)
+func listUsers() -> nil {
+    print("users")
+}
 ```
 
 ### Supported Targets
@@ -49,6 +52,43 @@ At compile time, the `up` compiler collects every `@` annotation across the entr
 - `reflect.callableId(key: str) -> int`: Resolves the 1 based dispatch ID for an annotated 1 argument function (`"health"`) or 0 argument constructible class method (`"UserController.getUser"`), or `0` if absent.
 - `reflect.invokeId(id: int, arg: T) -> bool`: Dispatches directly to the annotated function or class method identified by `id` using an O(1) LLVM `switch` [jump table](https://en.wikipedia.org/wiki/Branch_table), instantiating the enclosing class automatically when invoking a method.
 - `reflect.invoke(key: str, arg: T) -> bool`: Invokes the annotated function or class method named `key` with `arg` and returns `true` when matched.
+
+### Compile-Time Type Metadata (`v0.4.0`)
+
+`v0.4.0` expands `reflect` with zero-cost compile-time type introspection (also supported inside generic functions):
+
+- `reflect.typeName<T>() -> str` and `reflect.typeKind<T>() -> str` (`"class"`, `"interface"`, `"abstract_class"`, `"enum"`, `"union"`, `"primitive"`, `"simd"`, `"list"`, `"map"`, `"set"`, `"tuple"`, `"record"`)
+- `reflect.sizeOf<T>() -> int` and `reflect.fieldCount<T>() -> int`
+- `reflect.fields<T>() -> List<str>`, `reflect.fieldType<T>(name) -> str`, `reflect.hasField<T>(name) -> bool`
+- `reflect.methods<T>() -> List<str>`, `reflect.hasMethod<T>(name) -> bool`
+- `reflect.enumVariants<E>() -> List<str>`
+- `reflect.implements<T, I>() -> bool` (checks interface and built-in constraint conformance at compile time)
+- `reflect.typeInfoJson<T>() -> str` and `reflect.allTypesJson() -> str`
+
+```up
+import reflect
+
+interface Named {
+    func name() -> str
+}
+
+class Account : Named {
+    id: int
+    email: str
+
+    func init(id: int, email: str) {
+        this.id = id
+        this.email = email
+    }
+
+    func name() -> str => this.email
+}
+
+func main() {
+    print(reflect.typeName<Account>(), reflect.fieldCount<Account>(), reflect.implements<Account, Named>())
+    print(reflect.fieldType<Account>("email"), reflect.hasMethod<Account>("name"))
+}
+```
 
 ### JSON Schema
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.3.0` and the concrete post-`v0.3.0` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
+This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.4.0` and the concrete post-`v0.4.0` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
 
 ## Release Overview
 
@@ -9,7 +9,7 @@ This document tracks the release milestones for `up` from initial self-hosting t
 | `v0.1.0` | Done | Self-hosted compiler (`src/`), 3 stage fixed-point verification, 0 byte leak checks, CLI, mobile, and WebAssembly targets |
 | `v0.2.0` | Done | Embedded `libLLVM 18` and `lld 18` backend, prebuilt installers (`.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip`), built-in encodings, ser/de, extended compression, and coverage tooling |
 | `v0.3.0` | Done | Self-hosted runtime (`runtime/up/*.up`), direct `-O0` native x86-64/ARM64 backend & linker, `up lsp` IDE extensions + `up debug --dap`, LLVM 18 numeric codegen (`List.cPtr()`, `Simd`, bounds elision, `--fp-contract`), and SSA dominance `-O3` fix |
-| `v0.4.0` | Planned | Incremental module compilation, ThinLTO, match exhaustiveness, generic interface bounds, and compile-time reflection expansion |
+| `v0.4.0` | Done | Incremental module AST/signature caching, ThinLTO (`--lto=thin`), exhaustive `match` on enums/unions/`bool`, generic interface bounds (`where T: Comparable`), compile-time `reflect` metadata, extended `Simd<f32, 8>`/`Simd<i32, 4>`, and `@vectorize`/`@unroll` loop hints |
 | `v0.5.0` | Planned | Work-stealing M:N scheduler tuning, `upkg.lock` deterministic dependency resolution, workspace builds, and WASI Preview 2 / mobile zero-copy FFI |
 | `v0.6.0` | Planned | Built-in `up fuzz` compiler and runtime fuzzing, continuous 0 byte leak and RSS regression gates on GCP `n2-standard-8`, and pre-1.0 standard library stabilization |
 | `v1.0.0` | Planned | Stable language specification, C ABI compatibility guarantee, LTS release channels across Linux/macOS/Windows, and 100% verified documentation and reference coverage |
@@ -26,15 +26,17 @@ This document tracks the release milestones for `up` from initial self-hosting t
 - **LLVM 18 numeric codegen & SSA `-O3` dominance fix:** Added zero-copy `List<T>.cPtr()` / `Bytes.cPtr()`, zero-initialized `listFill` fast path, 2-arg `range` + compound/affine bounds-check elision, `Simd` / `accel_simd.ll` wiring, opt-in `--fp-contract` (preserving strict IEEE-754 parity by default across `-O0`..`-O3`), and fixed `list.len` SSA dominance under LLVM `-O3`.
 - **Zero-error cross-platform verification:** Verified 3 stage fixed-point IR reproducibility, 0 leaked bytes at `-O0` and `-O2`, 100% docstring coverage across new modules, and `>=95%` test coverage across Linux, macOS, and Windows.
 
-## Post-`v0.3.0` Roadmap
+## Shipped `v0.4.0` Milestone
 
-### `v0.4.0` Incremental Builds, ThinLTO, and Static Safety
+`v0.4.0` delivers incremental multi-file build throughput, ThinLTO release linking, stronger static safety, compile-time type reflection, and extended portable SIMD ergonomics.
 
-Following `v0.3.0`, `v0.4.0` focuses on multi-file build throughput, link-time optimization, and stronger static guarantees.
+- **Incremental module compilation & ThinLTO (`src/inc_cache.up`, `--lto=thin`):** Persists per-module lexed token streams and exported interface signature hashes (`v04_mods/*.upmod`, `v04_graphs/*.upgraph`) so body-only edits skip re-lexing unchanged modules and recompile only the single modified compilation unit, paired with parallel LLVM codegen and ThinLTO (`--lto=thin` / `--thinlto`, in-process `LLVMWriteBitcodeToFile` + LLD `--thinlto-cache-dir` and `zig cc -flto=thin` fallback) for `-O2`/`-O3` releases.
+- **Exhaustive `match` & stack tagged unions (`E_NON_EXHAUSTIVE_MATCH`):** Enforces compile-time exhaustiveness across enums, tagged scalar unions (`type Val = int | float | str` lowered to zero-allocation `{ i8, i64 }`), class unions (`type Shape = Circle | Rect`), and `bool`, with type-pattern arms (`x: int => ...`, `c: Circle => ...`), flow-sensitive `if v is T` narrowing, and `as` / `as?` union casts.
+- **First-class `interface`, `abstract class`, and generic `where` bounds (`E_BOUND_NOT_SATISFIED`, `E_INTERFACE_NOT_IMPLEMENTED`, `E_ABSTRACT_INSTANTIATION`):** Adds bodyless `interface` methods, multi-interface conformance (`class Circle : Shape, Detailed`), `abstract` / `override` verification with zero-vtable LLVM `switch` dispatch, and zero-boxing AST monomorphization for generic functions and classes with `where` / inline bounds (`Comparable`, `Equatable`, `Numeric`, `Integer`, `Printable`, `Hashable`, user interfaces, and base classes).
+- **Compile-time `reflect` metadata expansion:** Adds zero-cost compile-time intrinsics `reflect.typeName<T>()`, `typeKind<T>()`, `sizeOf<T>()`, `fieldCount<T>()`, `fields<T>()`, `fieldType<T>(name)`, `hasField<T>(name)`, `methods<T>()`, `hasMethod<T>(name)`, `enumVariants<E>()`, `implements<T, I>()`, `typeInfoJson<T>()`, and `allTypesJson()` (usable inside generic functions too).
+- **Extended SIMD lanes & loop auto-vectorization hints:** Expands portable hardware SIMD vectors to `Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, `Simd<i64, 4>`, and `Simd<f64, 4>` (`Simd`), plus `@vectorize(width = N, interleave = K)` and `@unroll(N)` annotations emitting LLVM 18 `!llvm.loop` metadata.
 
-- **Incremental module builds:** Cache parsed ASTs, type signatures, and object files per module so editing 1 source file only recompiles affected units, paired with parallel LLVM codegen and ThinLTO for `-O2`/`-O3` releases.
-- **Static safety improvements:** Enforce exhaustive `match` checks on enums and tagged unions, add generic interface constraints (`where T: Comparable`), and expand compile-time `reflect` metadata.
-- **Extended SIMD ergonomics:** Expand portable vector lanes (`Simd<f32, 8>`, `Simd<i32, 4>`) and auto-vectorization hints on top of the `v0.3.0` `Simd` / `List<T>.cPtr()` foundation.
+## Post-`v0.4.0` Roadmap
 
 ### `v0.5.0` Concurrency Runtime, Package Lockfiles, and Component Model
 

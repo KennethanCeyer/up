@@ -26,7 +26,7 @@ Complete quick-reference index for the `up` language, built-in functions, standa
 | Command | Summary | Guide |
 | --- | --- | --- |
 | `up run [-O0\|-O2\|-O3] <file.up>` | Compile and execute a source file | [run_and_build.md](./commands/run_and_build.md) |
-| `up build [-O0\|-O2\|-O3\|-Os] [-g] [-o out] [--target t] <file.up>` | Build native or cross-target binary (supports `wasm32-wasi`, `wasm32`, `x86_64-windows-gnu`, Android, `-g` symbols) | [run_and_build.md](./commands/run_and_build.md), [wasm.md](./concepts/wasm.md), [debug.md](./commands/debug.md) |
+| `up build [-O0\|-O2\|-O3\|-Os] [--lto=thin\|off] [-g] [-o out] [--target t] <file.up>` | Build native or cross-target binary with incremental module caching, ThinLTO (`--lto=thin`), `wasm32`, Windows, Android, and `-g` symbols | [run_and_build.md](./commands/run_and_build.md), [wasm.md](./concepts/wasm.md), [debug.md](./commands/debug.md) |
 | `up debug [--native\|--vm] [--trace] [-b spec] [--batch cmds] <file.up>` | Launch interactive `udb` debugger (breakpoints, stepping, watchpoints, live tracing, `jcmd`, memory/scope/leak inspection) | [debug.md](./commands/debug.md) |
 | `up trace [run\|calltree\|flame\|events\|mem.histogram\|vm.stats\|ps\|inspect]` | Exact call-tree tracing, monochrome flamegraph/subtree SVGs, Perfetto JSON, and `jcmd`-style PID diagnostics | [trace.md](./commands/trace.md), [diagnostics_quicklab.md](./guides/diagnostics_quicklab.md) |
 | `up check <file.up>` | Run lexer, parser, type checker, and borrow checker without codegen | [run_and_build.md](./commands/run_and_build.md) |
@@ -67,7 +67,7 @@ Import any standard library module by its lowercase name (`import json`, `import
 | `atomic` | Lock-free atomic integer counters and CAS operations | [concurrency.md](./concepts/concurrency.md) |
 | `file` / `path` / `os` / `process` / `io` | `file.open`, `file.readAll`, `file.writeAll`, `file.exists`, `os.args`, `os.env`, `os.exit`, `process.exec`, `process.capture`, `io.print`, `io.flush` | [builtins.md](./concepts/builtins.md) |
 | `term` | Terminal dimensions, TTY detection, raw mode, ANSI colors, line reading (`readLinePrompt`, `eof`), and PTY (`ptySpawn`, `ptyWrite`, `ptyResize`, `ptyClose`) | [builtins.md](./concepts/builtins.md) |
-| `reflect` | Compile-time `@` annotation metadata (`annotationsJson`) and O(1) handler dispatch (`invokeId`, `invoke`) | [annotations.md](./concepts/annotations.md) |
+| `reflect` | Compile-time `@` annotations (`annotationsJson`, `invokeId`, `invoke`) and type metadata (`typeName<T>`, `typeKind<T>`, `sizeOf<T>`, `fields<T>`, `fieldType<T>`, `hasField<T>`, `methods<T>`, `hasMethod<T>`, `enumVariants<E>`, `implements<T, I>`, `typeInfoJson<T>`, `allTypesJson`) | [annotations.md](./concepts/annotations.md) |
 | `c` | Direct C ABI interop: `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, scope-owned `CMem`, UTF-16 helpers, `c.sizeOf<T>()`, `c.load<T>()`, `c.store()`, `c.fnPtr()`, `c.handleOf()`, `c.spawnThread()` | [c_interop.md](./concepts/c_interop.md) |
 | `time` / `date` / `math` / `random` / `regex` / `strings` / `bytes` / `log` / `errors` / `signal` / `pipe` / `lock` / `dynlib` | Timers (`nowMs`, `nowUs`, `sleepMs`), math, PRNG, regex matching, string/byte buffers, structured logging, POSIX signals, typed pipes, mutexes, dynamic C library FFI | [builtins.md](./concepts/builtins.md) |
 
@@ -82,4 +82,5 @@ Import any standard library module by its lowercase name (`import json`, `import
 | `Set<T>` | `.add(v)`, `.has(v)`, `.delete(v)`, `.union(o)`, `.intersect(o)`, `.diff(o)`, `.clone()`, `.toList()`, `.len()`, `.cap()`, `.isEmpty()`, `.clear()` |
 | `Bytes` | `.len()`, `.get(i)`, `.set(i, v)`, `.readU16Le(off)`, `.writeU16Le(off, v)`, `.readI16Le(off)`, `.readU32Le(off)`, `.writeU32Le(off, v)`, `.readU32Be(off)`, `.writeU32Be(off, v)`, `.slice(s, e)`, `.copyFrom(...)`, `.toStr()`, `.toHex()`, `.ptr()` |
 | `StrBuf` | `.append(s)`, `.appendByte(b)`, `.str()`, `.len()`, `.clear()` |
+| `Simd<T, N>` | `Simd` (`Simd<f64, 4>`), `Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, `Simd<i64, 4>`: `.splat`, `.load`, `.store`, `.loadPtr`, `.storePtr`, `.fma`, `.relu`, `.clamp`, `.sqrt`, `.abs`, `.max`, `.min`, `.band`/`.bor`/`.bxor`, `.sum`, `.dot`, `.norm`, `.lane`, `.lanes()` |
 | `Mock` | `.returns(v)`, `.returnsOnce(v)`, `.when(a, v)`, `.whenPrefix(p, v)`, `.whenContains(s, v)`, `.call(a)`, `.record(a)`, `.expectCalled()`, `.expectTimes(n)`, `.expectAtLeast(n)`, `.expectAtMost(n)`, `.expectCalledWith(a)`, `.clearCalls()`, `.clearStubs()`, `.reset()`, `.close()` |

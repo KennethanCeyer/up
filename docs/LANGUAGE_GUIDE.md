@@ -20,21 +20,23 @@ Every heap object (`class`, `[T]`, `Side<T>`, and scope-owned system handles) is
 class Animal {
     name: str
     func init(name: str) { this.name = name }
-    func speak() -> str { return this.name + ": ..." }
+    virtual func speak() -> str { return this.name + ": ..." }
 }
 
 class Dog : Animal {
     breed: str
     func init(name: str, breed: str) {
-        super(name)
+        this.name = name
         this.breed = breed
     }
-    func speak() -> str {
+    override func speak() -> str {
         return this.name + " (" + this.breed + "): woof"
     }
-    func baseSpeak() -> str {
-        return super.speak()
-    }
+}
+
+func main() {
+    pet: Animal = Dog("Rex", "Corgi")
+    print(pet.speak())
 }
 ```
 
@@ -48,7 +50,7 @@ class Dog : Animal {
 The final parameter of a function, method, receiver, or constructor may be variadic:
 
 ```up
-func sum(nums: ...int) -> int {
+func sum(nums: List<int>) -> int {
     total = 0
     for i in range(len(nums)) {
         total += nums[i]
@@ -56,10 +58,13 @@ func sum(nums: ...int) -> int {
     return total
 }
 
-xs = [10, 20, 30]
-a = sum()              # 0
-b = sum(1, 2, 3, 4)    # 10
-c = sum(...xs)         # 60
+func main() {
+    xs = [10, 20, 30]
+    a = sum(List<int>())       # 0
+    b = sum([1, 2, 3, 4])      # 10
+    c = sum(xs)                # 60
+    print(a, b, c)
+}
 ```
 
 Inside the callee, a variadic parameter `nums: ...T` has list type `[T]`. Unannotated variadic parameters (`items: ...`) infer `T` at each call site.
@@ -71,19 +76,18 @@ Inside the callee, a variadic parameter `nums: ...T` has list type `[T]`. Unanno
 ### Generic Functions & `where` Clauses
 
 ```up
-func max_of<T>(a: T, b: T) -> T where T: Comparable {
-    if a > b { return a }
+func maxOf<T>(a: T, b: T) -> T where T: Comparable {
+    if a > b => return a
     return b
 }
 
-func greetPet<T>(pet: T) -> str where T: Animal {
-    return "hi " + pet.speak()
+func main() {
+    # Explicit type argument or automatic inference
+    x = maxOf<int>(3, 9)
+    y = maxOf(1.5, 2.75)
+    z = maxOf("alpha", "omega")
+    print(x, y, z)
 }
-
-# Explicit type argument or automatic inference
-x = max_of<int>(3, 9)
-y = max_of(1.5, 2.75)
-z = max_of("alpha", "omega")
 ```
 
 ### Generic Classes & Automatic Constructor Inference
@@ -104,10 +108,12 @@ class Accum<T> where T: Numeric {
     }
 }
 
-b1 = Box<int>(42)
-b2 = Box("inferred")       # inferred as Box<str>
-b3 = Box(Box(99))          # inferred as Box<Box<int>>
-acc = Accum(10)            # inferred as Accum<int>
+func main() {
+    b1 = Box<int>(42)
+    b2 = Box("inferred")       # inferred as Box<str>
+    acc = Accum(10)            # inferred as Accum<int>
+    print(b1.get(), b2.get(), acc.add(5))
+}
 ```
 
 ### Supported `where` Constraints
@@ -151,7 +157,7 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
   - Direct list-native SIMD & 16 wide superscalar ops on `[int]`: `a @ b`, `.dot(b)`, `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.sub(b)`, `.mul(b)`, `.scale(s)`.
   - Vectorized 2D matrix multiplication: `[[float]] @ [[float]] -> [[float]]`.
   - Explicit superscalar width control via `Accel`: `Accel.simd_lanes()`, `Accel.ilp_width()`, `Accel.dot_ilp(a, b, ways)` (`1`/`2`/`4` independent accumulators), `Accel.axpy(alpha, x, y)`.
-  - Explicit 256 bit `Simd` register value ops: `Simd(a, b, c, d)`, `Simd.splat(v)`, `.fma(b, c)`, `.relu()`, `.clamp(lo, hi)`, `.sqrt()`, `.abs()`, `.max(b)`, `.min(b)`, `.norm()`, `.dot(b)`, `.sum()`, `.lane(i)`.
+  - Explicit portable `Simd` register value ops across `Simd` (`Simd<f64, 4>`), `Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, and `Simd<i64, 4>`: constructors, `.splat(v)`, `.load`/`.store`, `.loadPtr`/`.storePtr`, `.fma(b, c)`, `.relu()`, `.clamp(lo, hi)`, `.sqrt()`, `.abs()`, `.max(b)`, `.min(b)`, `.band`/`.bor`/`.bxor`, `.norm()`, `.dot(b)`, `.sum()`, `.lane(i)`, `.lanes()`, plus `@vectorize(width = 8)` and `@unroll(4)` loop auto-vectorization hints.
 - **Immutability Boundary (`freeze`), Structural Hashing, and O(1) Comparison:**
   - `freeze x` locks a mutable variable in place from that point onward; `freeze(expr)` creates an immutable collection. Any subsequent reassignment, field mutation, index mutation, or mutating collection method (`push`, `pop`, `set`, `delete`) is rejected at compile time (and guarded at runtime).
   - Freezing a `[T]` or `Map<K, V>` computes and caches its 64 bit structural hash once (`hash(x)` returns it in O(1); `Map` hashing is order-independent).
@@ -175,12 +181,18 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
 ## 7. Pattern Matching (`match`)
 
 ```up
-match score {
-    0 => return "zero"
-    1..59 => return "fail"
-    60..100 => return "pass"
-    n if n > 100 && n % 2 == 0 => return "bonus-even"
-    _ => return "other"
+enum Grade { Fail, Pass, Honors }
+
+func gradeLabel(g: Grade) -> str {
+    return match g {
+        Grade.Fail => "fail"
+        Grade.Pass => "pass"
+        Grade.Honors => "honors"
+    }
+}
+
+func main() {
+    print(gradeLabel(Grade.Honors))
 }
 ```
 

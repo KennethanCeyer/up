@@ -103,7 +103,7 @@ Both `Ptr` and `CMem` support typed reads, typed writes, pointer arithmetic, and
 ```up
 import c
 
-func inspectBuffer() -> (int32, str) {
+func inspectBuffer() -> (int, str) {
     buf = c.alloc(64)
     buf.writeI32(0, 42)
     buf.writeF64(8, 3.5)
@@ -115,7 +115,7 @@ func inspectBuffer() -> (int32, str) {
 
     n = buf.readI32(0)
     s = p.readStr()
-    return n, s
+    return (n, s)
 }
 ```
 
@@ -215,7 +215,7 @@ func getWindowRect(hwnd: Ptr, rectOut: Ptr) -> int32
 func windowSize(hwnd: Ptr) -> (int, int) {
     rc = WinRect()
     getWindowRect(hwnd, rc.cPtr())
-    return int(rc.right - rc.left), int(rc.bottom - rc.top)
+    return (int(rc.right - rc.left), int(rc.bottom - rc.top))
 }
 ```
 

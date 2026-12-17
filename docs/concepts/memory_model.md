@@ -262,10 +262,10 @@ Even though detached micro-regions reclaim self-contained cycles on eviction, `u
 
 ```up
 # Flagged by `up lint` [memory/strong-cycle]: both directions hold strong handles
-class TreeNode {
+class StrongTreeNode {
     id: int
-    child: TreeNode?
-    parent: TreeNode?               # strong back-edge clears `unique` to 0
+    child: StrongTreeNode?
+    parent: StrongTreeNode?         # strong back-edge clears `unique` to 0
 }
 
 # Recommended in `up`: parent owns child (`unique = 1`), child holds non-owning Weak<TreeNode>

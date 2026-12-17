@@ -202,7 +202,7 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 | [Official Packages](./docs/concepts/official_packages.md) | Installing `up.data`, `up.plot`, `up.num`, `up.ml`, `up.image`, `up.audio`, `up.graphics`, and `up.game` via `up pkg` |
 | [Native `-O0` Backend](./docs/concepts/native_backend.md) | Direct x86-64/ARM64 machine-code emitter and ELF64/Mach-O/PE32+ linker |
 | [Self-Hosted Runtime](./docs/concepts/self_hosted_runtime.md) | Pure `.up` runtime modules (`runtime/up/*.up`) and `up build-runtime` |
-| [Roadmap](./docs/ROADMAP.md) | Shipped milestones (`v0.1.0` to `v0.3.0`) and post-`v0.3.0` plans through `v1.0.0` |
+| [Roadmap](./docs/ROADMAP.md) | Shipped milestones (`v0.1.0` to `v0.4.0`) and post-`v0.4.0` plans through `v1.0.0` |
 
 <details>
 <summary>Complete documentation index and type system diagram</summary>
@@ -229,7 +229,7 @@ Browse interactive docs at [uplang.dev](https://uplang.dev), or jump straight to
 | **Self-hosted compiler and unified CLI** | `v0.1.0` | Done | 19 module self-hosted compiler (`src/`), 3 stage fixed-point proof, 0 byte leak verification, full CLI, mobile, and WASM targets |
 | **Embedded LLVM / LLD and built-in codecs** | `v0.2.0` | Done | In-process `libLLVM 18` and `lld 18`, standalone `.dmg`/`.msi`/`.deb`/`.tar.gz`/`.zip` releases, built-in ser/de and compression, and coverage UI |
 | **Self-hosted runtime, `-O0` native backend, LSP/DAP & numeric codegen** | `v0.3.0` | Done | Pure `.up` runtime (`runtime/up/*.up`), direct x86-64/ARM64 `-O0` backend & ELF64/Mach-O/PE32+ linker (10.3x faster `-O0`, 92.8% lower RSS), `up lsp` IDE extensions + `up debug --dap`, `List.cPtr()` / `Simd` / bounds-elision / `--fp-contract`, and SSA `-O3` dominance fix |
-| **Incremental builds, ThinLTO, and static safety** | `v0.4.0` | Planned | Module-level incremental caching, parallel LLVM codegen & ThinLTO, exhaustive `match`, generic interface bounds, and expanded compile-time `reflect` |
+| **Incremental builds, ThinLTO, and static safety** | `v0.4.0` | Done | Module-level AST/signature caching (`v04_mods`/`v04_graphs`), parallel LLVM codegen & ThinLTO (`--lto=thin`), exhaustive `match` on enums/unions/`bool`, generic interface bounds (`where T: Comparable`), compile-time `reflect` metadata, extended `Simd<f32, 8>`/`Simd<i32, 4>`, and `@vectorize`/`@unroll` loop hints |
 | **Scheduler tuning, lockfiles, and WASI P2** | `v0.5.0` | Planned | Work-stealing scheduler tuning, `upkg.lock` deterministic dependency solver, workspace builds, and WebAssembly Component Model / mobile zero-copy FFI |
 | **Fuzzing, regression gates, and 1.0 freeze** | `v0.6.0` to `v1.0.0` | Planned | Built-in `up fuzz`, automated GCP `n2-standard-8` RSS and latency gates, standard library audit, and stable `v1.0.0` language and ABI guarantee |
 

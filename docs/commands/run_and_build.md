@@ -53,12 +53,17 @@ up build -g -O2 -o app-opt main.up
 
 For source-level interactive breakpoints, stepping, lexical scope memory inspection, and exact call-tree tracing, use [Interactive Debugger (`udb`)](./debug.md) and [Exact Tracing (`up trace`)](./trace.md).
 
-### Incremental Caching (`--incremental` / `-i`)
+### Incremental Module Builds & ThinLTO (`--lto=thin` / `--no-cache`)
 
-Splits compilation into per-function and per-class LLVM units backed by a content-addressed `.o` cache. Only modified units are recompiled in parallel before linking:
+`up` caches per-module token streams, exported interface signature hashes (`v04_mods/*.upmod` & `v04_graphs/*.upgraph`), and content-addressed `.o` compilation units automatically on every build. Editing a function body inside 1 source file skips re-lexing unchanged modules and recompiles only the single affected unit in parallel before linking.
+
+For `-O2`/`-O3` release builds, enable cross-module **ThinLTO** with `--lto=thin` (or `--thinlto`, `UP_LTO=thin`):
 
 ```bash
-up build --incremental -O2 -o app main.up
+UP_CACHE_STATS=1 up build -O2 -o app main.up         # inspect module & object unit cache hits
+up build -O2 --lto=thin -o app-lto main.up            # cross-module ThinLTO release build
+up build -O3 --lto=off -o app-fast main.up            # disable ThinLTO explicitly
+up build --no-cache -O2 -o app-clean main.up          # bypass all module and object caches
 ```
 
 ### Cross-Compilation (`--target`) and Shared Libraries (`--shared`)

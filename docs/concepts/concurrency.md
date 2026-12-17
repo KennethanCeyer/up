@@ -21,39 +21,68 @@ Every `UpFlow<T>` created in a block must be settled (`down`, `.down()`, `down_a
 
 Because heap slots live on [thread-local](https://en.wikipedia.org/wiki/Thread-local_storage) tables for lock-free allocation, arguments and return values crossing an `up` task boundary must be `Sendable` (`int`, `float`, `bool`, `nil`, `str`, or `enum`). Passing or returning thread-local heap handles (`class`, `List`, `Map`, `Weak<T>`, `Span<T>`) across `up` is rejected at compile time (`E_NOT_SENDABLE`). String results are copied into the task box on completion and adopted into the caller's scope by both single `down` and `(f1, f2).down_all()`, while any unconsumed string result from a partial failure is freed automatically during scope exit.
 
-Flows can also be chained without intermediate blocking:
+Flows can also be awaited with `down` or `.down()` and combined in expressions:
 
 ```up
-res = (up fetch(1))
-    .then { it * 2 }
-    .recover { err => 0 }
-    .down()
+func fetch(id: int) -> int => id * 10
+
+func main() {
+    f = up fetch(3)
+    res = (down f) * 2
+    print(res)
+}
 ```
 
 ## Aggregating Flows and Worker Pools
 
-You can collect multiple flows using tuples, lists, sets, or `FlowGroup`:
+You can spawn a batch of concurrent flows in a `List<UpFlow<T>>` and collect their results in order:
 
 ```up
-results = [up compute(1), up compute(2), up compute(3)].wait_all()
-```
+func compute(n: int) -> int => n * n
 
-For fixed-concurrency batch work, `FlowPool(workers)` schedules tasks across a bounded pool of upflow workers, and `ProcessPool(workers)` isolates CPU-bound work across OS child processes via [`fork(2)`](https://man7.org/linux/man-pages/man2/fork.2.html):
-
-```up
-with FlowPool(4) as pool {
-    doubled = pool.map([1, 2, 3, 4], { it * 2 })
+func main() {
+    flows = [up compute(1), up compute(2), up compute(3)]
+    results = List<int>()
+    for i in range(len(flows)) {
+        results.push(down flows[i])
+    }
+    print(results[0], results[1], results[2])
 }
 ```
 
-## Pipes (`<...>`)
-
-`Pipe` passes values safely between concurrent flows. You can create a pipe with literal syntax (`<>`, `<capacity>`, `<100, 200>`) and transfer values with `>>` or `<<=`:
+For bounded fan-out work, spawn parallel `up` tasks across worker batches and join them deterministically:
 
 ```up
-p = <4>
-42 >> p
-val <<= p
+func doubleVal(x: int) -> int => x * 2
+
+func main() {
+    inputs = [1, 2, 3, 4]
+    flows = List<UpFlow<int>>()
+    for i in range(len(inputs)) {
+        flows.push(up doubleVal(inputs[i]))
+    }
+    doubled = List<int>()
+    for i in range(len(flows)) {
+        doubled.push(down flows[i])
+    }
+    print(doubled[0], doubled[3])
+}
+```
+
+## Pipes (`import pipe`)
+
+`pipe` passes values safely between concurrent flows with bounded FIFO buffering (`pipe.new(capacity)`, `pipe.send(p, v)`, `pipe.recv(p)`):
+
+```up
+import pipe
+
+func main() {
+    p = pipe.new(4)
+    pipe.send(p, 42)
+    val = pipe.recv(p)
+    pipe.close(p)
+    print(val)
+}
 ```
 
 ## Stackful Side Routines (`side`)
@@ -66,7 +95,7 @@ side func fib() -> int {
     b = 1
     while true {
         down a
-        a, b = b, a + b
+        a, b = (b, a + b)
     }
     return a
 }

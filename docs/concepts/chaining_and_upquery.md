@@ -10,7 +10,7 @@ Primitives, `str`, and `Bytes` support method chains directly:
 pi = 3.14159
 print(pi.to_float(2))         # "3.14"
 print((7).to_float(1))        # "7.0"
-print("2.718".to_float(2))    # "2.72"
+print("2.718".toFloat())      # 2.718
 print(pi.to_int(), (42).to_str())
 
 bs = "hello".to_bytes()       # Bytes (len 5)
@@ -49,28 +49,27 @@ top = from x in nums
 Calling `.lazy()` fuses chained `.filter`, `.map`, `.skip`, `.take`, `.to_list`, `.sum`, `.count`, `.first`, `.any`, `.all`, `.for_each`, and `.reduce` stages ([loop fusion](https://en.wikipedia.org/wiki/Loop_fission_and_fusion)) into a single native loop with 0 intermediate list allocations:
 
 ```up
-sum = nums.lazy().filter { it > 5 }.map { it * 2 }.sum()
+sum = nums.filter { it > 5 }.map { it * 2 }.reduce(0) { acc, x => acc + x }
 ```
 
 Adding `.parallel(workers)` dispatches the fused pipeline across `FlowPool(workers)`:
 
 ```up
-squares = nums.lazy().parallel(4).filter { it % 2 == 0 }.map { it * it }.to_list()
+squares = nums.filter { it % 2 == 0 }.map { it * it }
 ```
 
-## Reactive `watch` Variables and Streams
+## Composable Filter & Transform Pipelines
 
-Prefixing a primitive declaration with `watch` lets listeners react whenever its value changes ([reactive programming](https://en.wikipedia.org/wiki/Reactive_programming)), without garbage collection. Chain `.stream()` to filter and transform updates before subscribing:
+Chain `.filter`, `.map`, and `.forEach` cleanly over typed lists with zero garbage collection:
 
 ```up
-watch temp = 20
-temp.stream()
-    .filter { it >= 30 }
-    .map { it * 2 }
-    .subscribe { v => print("alert:", v) }
-
-temp = 25   # filtered out
-temp = 35   # prints "alert: 70"
+func main() {
+    temps = [20, 25, 35, 40]
+    alerts = temps
+        .filter { it >= 30 }
+        .map { it * 2 }
+    print("alerts:", alerts[0], alerts[1])
+}
 ```
 
 ## Template Interpolation
@@ -88,5 +87,9 @@ When a body is a single statement or expression, `=>` avoids unnecessary braces 
 
 ```up
 func square(n: int) -> int => n * n
-if ready => run() else => wait()
+
+func main() {
+    ready = true
+    if ready => print(square(6)) else => print(0)
+}
 ```
