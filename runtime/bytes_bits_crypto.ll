@@ -1094,13 +1094,31 @@ rz:
 define internal ptr @up_crypto_b64_dec(ptr %s) {
 entry:
   %n = call i64 @strlen(ptr %s)
-  %maxo = mul i64 %n, 3
-  %maxo2 = udiv i64 %maxo, 4
-  %out = call ptr @up_str_alloc(i64 %maxo2)
+  %grps = udiv i64 %n, 4
+  %raw_len = mul i64 %grps, 3
+  %has_grp = icmp ugt i64 %grps, 0
+  br i1 %has_grp, label %chk_pad, label %do_alloc
+chk_pad:
+  %last_base = shl i64 %grps, 2
+  %p2_idx = sub i64 %last_base, 2
+  %p3_idx = sub i64 %last_base, 1
+  %pp2 = getelementptr i8, ptr %s, i64 %p2_idx
+  %pp3 = getelementptr i8, ptr %s, i64 %p3_idx
+  %pc2 = load i8, ptr %pp2
+  %pc3 = load i8, ptr %pp3
+  %is_p2 = icmp eq i8 %pc2, 61
+  %is_p3 = icmp eq i8 %pc3, 61
+  %sub_p3 = select i1 %is_p3, i64 1, i64 0
+  %pad_sub = select i1 %is_p2, i64 2, i64 %sub_p3
+  %adj_len = sub i64 %raw_len, %pad_sub
+  br label %do_alloc
+do_alloc:
+  %exact_len = phi i64 [ 0, %entry ], [ %adj_len, %chk_pad ]
+  %out = call ptr @up_str_alloc(i64 %exact_len)
   br label %loop
 loop:
-  %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
-  %o = phi i64 [ 0, %entry ], [ %o_n, %latch ]
+  %i = phi i64 [ 0, %do_alloc ], [ %i_n, %latch ]
+  %o = phi i64 [ 0, %do_alloc ], [ %o_n, %latch ]
   %i3 = add i64 %i, 3
   %end = icmp uge i64 %i3, %n
   br i1 %end, label %done, label %body
