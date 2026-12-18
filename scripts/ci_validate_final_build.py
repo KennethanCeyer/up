@@ -40,13 +40,23 @@ def check_binary_header(bin_path: Path) -> tuple[bool, str]:
     if not bin_path.exists():
         return False, "binary missing"
     size = bin_path.stat().st_size
-    if size < 4096:
+    # Direct native x86-64 PE emitter produces ultra-compact valid PE32+ binaries (~2.5 KiB)
+    min_size = 1024 if IS_WIN else 4096
+    if size < min_size:
         return False, f"binary suspiciously small ({size} bytes)"
     with open(bin_path, "rb") as f:
-        magic = f.read(4)
+        header = f.read(512)
+    magic = header[:4]
     if IS_WIN:
         if magic[:2] != b"MZ":
             return False, f"invalid PE magic: {magic!r}"
+        if len(header) >= 0x40:
+            pe_off = int.from_bytes(header[0x3C:0x40], "little")
+            with open(bin_path, "rb") as f:
+                f.seek(pe_off)
+                pe_sig = f.read(4)
+            if pe_sig != b"PE\x00\x00":
+                return False, f"invalid PE signature at 0x{pe_off:x}: {pe_sig!r}"
         return True, f"PE ({size:,} B)"
     if IS_MAC:
         valid_macho = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
