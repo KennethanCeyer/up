@@ -1,0 +1,750 @@
+##! Comprehensive integration & edge-case test suite for extended upquery:
+##! JOIN / LEFT JOIN / CROSS JOIN / multi-FROM / hash join / GROUP BY / HAVING /
+##! aggregations (count, sum, avg, min, max, items) / multi-key stable ORDER BY /
+##! DISTINCT / nested & generic upquery / @upqueryProvider SQL pushdown.
+
+import json
+import file
+import process
+import os
+
+class UqUser {
+    id: int
+    tenantId: int
+    name: str
+    dept: str
+    age: int
+    mgrId: int
+
+    func init(id: int, tenantId: int, name: str, dept: str, age: int, mgrId: int = 0) {
+        this.id = id
+        this.tenantId = tenantId
+        this.name = name
+        this.dept = dept
+        this.age = age
+        this.mgrId = mgrId
+    }
+}
+
+class UqOrder {
+    id: int
+    tenantId: int
+    userId: int
+    amount: int
+    price: float
+    year: int
+    note: str?
+
+    func init(id: int, tenantId: int, userId: int, amount: int, price: float, year: int, note: str? = nil) {
+        this.id = id
+        this.tenantId = tenantId
+        this.userId = userId
+        this.amount = amount
+        this.price = price
+        this.year = year
+        this.note = note
+    }
+}
+
+class UqPayment {
+    id: int
+    orderId: int
+    paid: int
+    method: str
+
+    func init(id: int, orderId: int, paid: int, method: str) {
+        this.id = id
+        this.orderId = orderId
+        this.paid = paid
+        this.method = method
+    }
+}
+
+class UqShipment {
+    id: int
+    orderId: int
+    carrier: str
+
+    func init(id: int, orderId: int, carrier: str) {
+        this.id = id
+        this.orderId = orderId
+        this.carrier = carrier
+    }
+}
+
+class UqMetric {
+    grp: str
+    v: int
+    f: float
+    optV: int?
+    tag: str
+
+    func init(grp: str, v: int, f: float, optV: int?, tag: str) {
+        this.grp = grp
+        this.v = v
+        this.f = f
+        this.optV = optV
+        this.tag = tag
+    }
+}
+
+class UqRow {
+    a: str
+    b: int
+    c: int
+    seq: int
+
+    func init(a: str, b: int, c: int, seq: int) {
+        this.a = a
+        this.b = b
+        this.c = c
+        this.seq = seq
+    }
+}
+
+class UqPair {
+    k: int
+    tag: str
+
+    func init(k: int, tag: str) {
+        this.k = k
+        this.tag = tag
+    }
+}
+
+func uqGenericFilterSort<T>(xs: List<T>, keep: func(T) -> bool, keyFn: func(T) -> int) -> List<T> {
+    return from x in xs where keep(x) orderby keyFn(x) desc select x
+}
+
+# ============================================================
+# Mock ORM @upqueryProvider (Builder Chain + SQL Pushdown)
+# ============================================================
+
+class MockSqlQuery {
+    sql: str
+    params: List<str>
+    paramTypes: List<str>
+    selectType: str
+    selectJson: str
+    whereJson: str
+    groupJson: str
+    havingJson: str
+    orderJsons: List<str>
+    distinctFlag: bool
+    skipVal: int
+    takeVal: int
+    joinCount: int
+
+    func init(sql: str, params: List<str>, paramTypes: List<str>, selTy: str, selJ: str, wJ: str, gJ: str, hJ: str, oJs: List<str>, dist: bool, sk: int, tk: int, jc: int) {
+        this.sql = sql
+        this.params = params
+        this.paramTypes = paramTypes
+        this.selectType = selTy
+        this.selectJson = selJ
+        this.whereJson = wJ
+        this.groupJson = gJ
+        this.havingJson = hJ
+        this.orderJsons = oJs
+        this.distinctFlag = dist
+        this.skipVal = sk
+        this.takeVal = tk
+        this.joinCount = jc
+    }
+}
+
+func mockExprToSql(j: Json) -> str {
+    op = j["op"] as str
+    if op == "col" || op == "opt_col" {
+        return (j["alias"] as str) + "." + (j["field"] as str)
+    }
+    if op == "alias" {
+        return (j["alias"] as str) + ".*"
+    }
+    if op == "group_key" {
+        return "GROUP_KEY(" + (j["alias"] as str) + ")"
+    }
+    if op == "lit" {
+        ty = j["type"] as str
+        if ty == "nil" { return "NULL" }
+        if ty == "str" { return "'" + (j["val"] as str) + "'" }
+        if ty == "bool" {
+            if (j["val"] as bool) { return "TRUE" }
+            return "FALSE"
+        }
+        if ty == "float" { return str(j["val"] as float) }
+        return str(j["val"] as int)
+    }
+    if op == "param" {
+        idx = j["idx"] as int
+        return "$" + str(idx + 1)
+    }
+    if op == "un" {
+        fnName = j["fn"] as str
+        sub = mockExprToSql(j["expr"])
+        if fnName == "!" { return "NOT (" + sub + ")" }
+        return fnName + "(" + sub + ")"
+    }
+    if op == "bin" {
+        fnName = j["fn"] as str
+        ls = mockExprToSql(j["left"])
+        rs = mockExprToSql(j["right"])
+        sqlOp = fnName
+        if fnName == "==" { sqlOp = "=" }
+        else if fnName == "&&" { sqlOp = "AND" }
+        else if fnName == "||" { sqlOp = "OR" }
+        return "(" + ls + " " + sqlOp + " " + rs + ")"
+    }
+    if op == "coalesce" {
+        return "COALESCE(" + mockExprToSql(j["left"]) + ", " + mockExprToSql(j["right"]) + ")"
+    }
+    if op == "agg" {
+        fnName = (j["fn"] as str).toUpper()
+        if j.has("expr") {
+            return fnName + "(" + mockExprToSql(j["expr"]) + ")"
+        }
+        return fnName + "(*)"
+    }
+    if op == "tuple" {
+        items = j["items"]
+        sb = StrBuf()
+        for i in range(items.len()) {
+            if i > 0 { sb.append(", ") }
+            sb.append(mockExprToSql(items[i]))
+        }
+        return sb.str()
+    }
+    return "*"
+}
+
+class MockSqlBuilder {
+    baseTable: str
+    baseAlias: str
+    joinsSql: List<str>
+    params: List<str>
+    paramTypes: List<str>
+    whereJson: str
+    groupAlias: str
+    groupKeyJson: str
+    groupItemJson: str
+    havingJson: str
+    orderJsons: List<str>
+    orderDirs: List<str>
+    distinctFlag: bool
+    skipVal: int
+    takeVal: int
+
+    func init(tbl: str, alias: str) {
+        this.baseTable = tbl
+        this.baseAlias = alias
+        this.joinsSql = List<str>()
+        this.params = List<str>()
+        this.paramTypes = List<str>()
+        this.whereJson = ""
+        this.groupAlias = ""
+        this.groupKeyJson = ""
+        this.groupItemJson = ""
+        this.havingJson = ""
+        this.orderJsons = List<str>()
+        this.orderDirs = List<str>()
+        this.distinctFlag = false
+        this.skipVal = -1
+        this.takeVal = -1
+    }
+
+    func upqueryJoin(kind: str, alias: str, targetTable: str, onJson: str) -> MockSqlBuilder {
+        kw = "INNER JOIN"
+        if kind == "left" { kw = "LEFT JOIN" }
+        else if kind == "cross" { kw = "CROSS JOIN" }
+        if kind == "cross" {
+            this.joinsSql.push(kw + " " + targetTable + " " + alias)
+        } else {
+            onSql = mockExprToSql(json.parse(onJson))
+            this.joinsSql.push(kw + " " + targetTable + " " + alias + " ON " + onSql)
+        }
+        return this
+    }
+
+    func upqueryParam(idx: int, ty: str, val: str) -> MockSqlBuilder {
+        this.paramTypes.push(ty)
+        this.params.push(val)
+        return this
+    }
+
+    func upqueryWhere(exprJson: str) -> MockSqlBuilder {
+        this.whereJson = exprJson
+        return this
+    }
+
+    func upqueryGroupBy(gAlias: str, keyJson: str, itemJson: str) -> MockSqlBuilder {
+        this.groupAlias = gAlias
+        this.groupKeyJson = keyJson
+        this.groupItemJson = itemJson
+        return this
+    }
+
+    func upqueryHaving(exprJson: str) -> MockSqlBuilder {
+        this.havingJson = exprJson
+        return this
+    }
+
+    func upqueryOrderBy(exprJson: str, dir: str) -> MockSqlBuilder {
+        this.orderJsons.push(exprJson)
+        this.orderDirs.push(dir)
+        return this
+    }
+
+    func upqueryDistinct() -> MockSqlBuilder {
+        this.distinctFlag = true
+        return this
+    }
+
+    func upquerySkip(n: int) -> MockSqlBuilder {
+        this.skipVal = n
+        return this
+    }
+
+    func upqueryTake(n: int) -> MockSqlBuilder {
+        this.takeVal = n
+        return this
+    }
+
+    func upquerySelect(selJson: str, selType: str) -> MockSqlQuery {
+        sb = StrBuf()
+        sb.append("SELECT ")
+        if this.distinctFlag { sb.append("DISTINCT ") }
+        sb.append(mockExprToSql(json.parse(selJson)))
+        sb.append(" FROM " + this.baseTable + " " + this.baseAlias)
+        for i in range(len(this.joinsSql)) {
+            sb.append(" " + this.joinsSql[i])
+        }
+        if this.whereJson != "" {
+            sb.append(" WHERE " + mockExprToSql(json.parse(this.whereJson)))
+        }
+        if this.groupKeyJson != "" {
+            sb.append(" GROUP BY " + mockExprToSql(json.parse(this.groupKeyJson)))
+        }
+        if this.havingJson != "" {
+            sb.append(" HAVING " + mockExprToSql(json.parse(this.havingJson)))
+        }
+        if len(this.orderJsons) > 0 {
+            sb.append(" ORDER BY ")
+            for i in range(len(this.orderJsons)) {
+                if i > 0 { sb.append(", ") }
+                sb.append(mockExprToSql(json.parse(this.orderJsons[i])) + " " + this.orderDirs[i].toUpper())
+            }
+        }
+        if this.takeVal >= 0 { sb.append(" LIMIT " + str(this.takeVal)) }
+        if this.skipVal >= 0 { sb.append(" OFFSET " + str(this.skipVal)) }
+        return MockSqlQuery(sb.str(), this.params, this.paramTypes, selType, selJson, this.whereJson, this.groupKeyJson, this.havingJson, this.orderJsons, this.distinctFlag, this.skipVal, this.takeVal, len(this.joinsSql))
+    }
+}
+
+@upqueryProvider
+class MockTable<T> {
+    tableName: str
+
+    func init(name: str) {
+        this.tableName = name
+    }
+
+    func upquerySource() -> str {
+        return this.tableName
+    }
+
+    func upqueryBegin(alias: str) -> MockSqlBuilder {
+        return MockSqlBuilder(this.tableName, alias)
+    }
+}
+
+@upqueryProvider("UqUser")
+class SingleShotProvider {
+    name: str
+
+    func init(name: str) {
+        this.name = name
+    }
+
+    func upqueryPlan(planJson: str, params: List<str>) -> str {
+        return this.name + "|" + str(len(params)) + "|" + planJson
+    }
+}
+
+# ============================================================
+# Tests
+# ============================================================
+
+test "upquery empty joins, M:N duplicate-key hash join, and self-join" {
+    emptyU = List<UqUser>()
+    emptyO = List<UqOrder>()
+    users = [
+        UqUser(1, 1, "Alice", "eng", 30, 0),
+        UqUser(2, 1, "Bob", "eng", 25, 1),
+        UqUser(3, 1, "Carol", "sales", 35, 1)
+    ]
+    orders = [
+        UqOrder(10, 1, 1, 100, 10.0, 2025, "ok"),
+        UqOrder(11, 1, 1, 200, 20.0, 2025, nil),
+        UqOrder(12, 1, 2, 50, 5.0, 2026, "fast")
+    ]
+
+    # Left empty, right empty, both empty
+    r1 = from u in emptyU join o in orders on u.id == o.userId select u.name
+    r2 = from u in users join o in emptyO on u.id == o.userId select u.name
+    r3 = from u in emptyU left join o in emptyO on u.id == o.userId select u.name
+    r4 = from u in users left join o in emptyO on u.id == o.userId select u.name + ":" + str(o?.amount ?? -1)
+    assertEq(len(r1), 0)
+    assertEq(len(r2), 0)
+    assertEq(len(r3), 0)
+    assertEq(len(r4), 3)
+    assertEq(r4[0], "Alice:-1")
+    assertEq(r4[2], "Carol:-1")
+
+    # M:N duplicate-key join (2 left x 3 right for key 1, 2 x 1 for key 2)
+    lhs = [UqPair(1, "L1"), UqPair(1, "L2"), UqPair(2, "L3"), UqPair(2, "L4"), UqPair(9, "L9")]
+    rhs = [UqPair(1, "R1"), UqPair(1, "R2"), UqPair(1, "R3"), UqPair(2, "R4")]
+    mn = from a in lhs join b in rhs on a.k == b.k select a.tag + "-" + b.tag
+    assertEq(len(mn), 8)
+    assertEq(mn[0], "L1-R1")
+    assertEq(mn[5], "L2-R3")
+    assertEq(mn[7], "L4-R4")
+
+    # Self-join (employee -> manager, using left join so CEO has nil manager)
+    org = from e in users
+          left join m in users on e.mgrId == m.id
+          orderby e.id asc
+          select e.name + "->" + (m?.name ?? "NONE")
+    assertEq(len(org), 3)
+    assertEq(org[0], "Alice->NONE")
+    assertEq(org[1], "Bob->Alice")
+    assertEq(org[2], "Carol->Alice")
+}
+
+test "upquery 3-way & 4-way joins, left join nil safety, cross join, and non-equi join" {
+    users = [
+        UqUser(1, 10, "Alice", "eng", 30),
+        UqUser(2, 10, "Bob", "eng", 25),
+        UqUser(3, 10, "Carol", "sales", 35)
+    ]
+    orders = [
+        UqOrder(100, 10, 1, 500, 50.0, 2025),
+        UqOrder(101, 10, 1, 300, 30.0, 2025),
+        UqOrder(102, 10, 2, 150, 15.0, 2026)
+    ]
+    payments = [
+        UqPayment(1, 100, 500, "card"),
+        UqPayment(2, 102, 150, "wire")
+    ]
+    shipments = [
+        UqShipment(1, 100, "dhl")
+    ]
+
+    # 4-way join: inner + left + left, plus reversed ON (o.userId == u.id) and composite ON
+    fourWay = from u in users
+              join o in orders on o.userId == u.id && o.tenantId == u.tenantId
+              left join p in payments on o.id == p.orderId
+              left join s in shipments on o.id == s.orderId
+              orderby o.id asc
+              select u.name + "|" + str(o.id) + "|" + (p?.method ?? "unpaid") + "|" + (s?.carrier ?? "pending")
+    assertEq(len(fourWay), 3)
+    assertEq(fourWay[0], "Alice|100|card|dhl")
+    assertEq(fourWay[1], "Alice|101|unpaid|pending")
+    assertEq(fourWay[2], "Bob|102|wire|pending")
+
+    # Left join on primitive list: distinguish matched 0 from unmatched nil!
+    keys = [0, 1, 2]
+    vals = [0, 2]
+    primLJ = from k in keys
+             left join v in vals on k == v
+             select v != nil ? v : -99
+    assertEq(len(primLJ), 3)
+    assertEq(primLJ[0], 0)
+    assertEq(primLJ[1], -99)
+    assertEq(primLJ[2], 2)
+
+    # Cross join & multi-from
+    xs = [1, 2]
+    ys = [10, 20, 30]
+    cj1 = from x in xs cross join y in ys select x * 100 + y
+    cj2 = from x in xs from y in ys where x + y > 21 select x * 100 + y
+    assertEq(len(cj1), 6)
+    assertEq(cj1[0], 110)
+    assertEq(cj1[5], 230)
+    assertEq(len(cj2), 3)
+    assertEq(cj2[0], 130)
+    assertEq(cj2[1], 220)
+    assertEq(cj2[2], 230)
+
+    # Non-equi join
+    as1 = [1, 3, 5]
+    bs1 = [2, 4]
+    neq = from a in as1 join b in bs1 on a < b select a * 10 + b
+    assertEq(len(neq), 3)
+    assertEq(neq[0], 12)
+    assertEq(neq[1], 14)
+    assertEq(neq[2], 34)
+}
+
+test "upquery group by, groupby, composite tuple key, having, and aggregation edge cases" {
+    metrics = [
+        UqMetric("neg", -100, -10.5, nil, "z"),
+        UqMetric("neg", -10, -2.5, -5, "a"),
+        UqMetric("neg", -50, -5.0, nil, "m"),
+        UqMetric("zero", 0, 0.0, 7, "k"),
+        UqMetric("zero", 0, -0.0, nil, "b"),
+        UqMetric("allnil", 5, 1.5, nil, "x"),
+        UqMetric("allnil", 15, 2.5, nil, "y")
+    ]
+
+    # Group by single string key + all aggregate methods + negative/zero/optional edge cases
+    agg = from m in metrics
+          groupby m.grp into g
+          orderby g.key asc
+          select (g.key, g.count(), g.sum(it => it.v), g.min(it => it.v), g.max(it => it.v), g.min(it => it.optV) ?? -777, g.max(it => it.optV) ?? -777, g.min(it => it.tag), g.max(it => it.tag))
+
+    assertEq(len(agg), 3)
+    # "allnil": count=2, sum=20, min=5, max=15, optMin=nil->-777, optMax=nil->-777
+    assertEq(agg[0].0, "allnil")
+    assertEq(agg[0].1, 2)
+    assertEq(agg[0].2, 20)
+    assertEq(agg[0].3, 5)
+    assertEq(agg[0].4, 15)
+    assertEq(agg[0].5, -777)
+    assertEq(agg[0].6, -777)
+    assertEq(agg[0].7, "x")
+    assertEq(agg[0].8, "y")
+
+    # "neg": count=3, sum=-160, min=-100, max=-10, optMin=-5, optMax=-5, minTag="a", maxTag="z"
+    assertEq(agg[1].0, "neg")
+    assertEq(agg[1].1, 3)
+    assertEq(agg[1].2, -160)
+    assertEq(agg[1].3, -100)
+    assertEq(agg[1].4, -10)
+    assertEq(agg[1].5, -5)
+    assertEq(agg[1].6, -5)
+    assertEq(agg[1].7, "a")
+    assertEq(agg[1].8, "z")
+
+    # "zero": v=0 stays 0; optV=7 skips nil and returns 7
+    assertEq(agg[2].0, "zero")
+    assertEq(agg[2].1, 2)
+    assertEq(agg[2].2, 0)
+    assertEq(agg[2].3, 0)
+    assertEq(agg[2].4, 0)
+    assertEq(agg[2].5, 7)
+    assertEq(agg[2].6, 7)
+
+    # Float sum/avg/min/max + optional avg (skipping nil!) + count(pred) + items()
+    fltStats = from m in metrics
+               groupby m.grp into g
+               having g.count() >= 2 && g.count(it => it.v <= 0) >= 2
+               orderby g.sum(it => it.f) asc
+               select (g.key, g.sum(it => it.f), g.avg(it => it.f), g.min(it => it.f), g.max(it => it.f), len(g.items()))
+    assertEq(len(fltStats), 2)
+    assertEq(fltStats[0].0, "neg")
+    assertTrue(fltStats[0].1 < -17.99 && fltStats[0].1 > -18.01)
+    assertTrue(fltStats[0].2 < -5.99 && fltStats[0].2 > -6.01)
+    assertTrue(fltStats[0].3 < -10.49 && fltStats[0].3 > -10.51)
+    assertTrue(fltStats[0].4 < -2.49 && fltStats[0].4 > -2.51)
+    assertEq(fltStats[0].5, 3)
+    assertEq(fltStats[1].0, "zero")
+    assertEq(fltStats[1].5, 2)
+
+    # Having drops ALL groups
+    emptyH = from m in metrics groupby m.grp into g having g.count() > 100 select g.key
+    assertEq(len(emptyH), 0)
+
+    # int64 overflow-safe avg() using i128 accumulation!
+    big = [4611686018427387900, 4611686018427387900, 4611686018427387900]
+    bigAvg = from x in big groupby 1 into g select g.avg(it => it)
+    assertEq(len(bigAvg), 1)
+    assertTrue(bigAvg[0] > 4.61e18 && bigAvg[0] < 4.62e18)
+
+    # Composite tuple key group by with join: `group o by (u.dept, o.year) into g`
+    users = [UqUser(1, 1, "A", "eng", 30), UqUser(2, 1, "B", "eng", 25), UqUser(3, 1, "C", "sales", 40)]
+    orders = [
+        UqOrder(1, 1, 1, 100, 10.0, 2025),
+        UqOrder(2, 1, 2, 250, 25.0, 2025),
+        UqOrder(3, 1, 1, 400, 40.0, 2026),
+        UqOrder(4, 1, 3, 50, 5.0, 2025)
+    ]
+    compG = from u in users
+            join o in orders on u.id == o.userId
+            group o by (u.dept, o.year) into g
+            having g.sum(it => it.amount) >= 100
+            orderby g.sum(it => it.amount) desc
+            select g.key.0 + ":" + str(g.key.1) + "=" + str(g.sum(it => it.amount))
+    assertEq(len(compG), 2)
+    assertEq(compG[0], "eng:2026=400")
+    assertEq(compG[1], "eng:2025=350")
+}
+
+test "upquery multi-key stable orderby, distinct, skip/take, nested & generic upquery" {
+    rows = [
+        UqRow("b", 2, 10, 1),
+        UqRow("a", 2, 20, 2),
+        UqRow("a", 2, 20, 3),
+        UqRow("a", 1, 30, 4),
+        UqRow("b", 1, 5, 5),
+        UqRow("a", 2, 10, 6)
+    ]
+
+    # Multi-key stable sort: a asc, b desc, c asc -> rows with seq 2 & 3 stay in order [2, 3]
+    sorted = from r in rows
+             orderby r.a asc, r.b desc, r.c asc
+             select r.seq
+    assertEq(len(sorted), 6)
+    assertEq(sorted[0], 6)
+    assertEq(sorted[1], 2)
+    assertEq(sorted[2], 3)
+    assertEq(sorted[3], 4)
+    assertEq(sorted[4], 1)
+    assertEq(sorted[5], 5)
+
+    # distinct + orderby + skip + take composite pipeline
+    depts = from r in rows
+            orderby r.b desc, r.a asc
+            skip 0
+            take 2
+            select distinct r.a
+    assertEq(len(depts), 2)
+    assertEq(depts[0], "a")
+    assertEq(depts[1], "b")
+
+    nums = [5, 1, 3, 5, 2, 3, 4, 1]
+    dPipe = from n in nums distinct orderby n desc skip 1 take 3 select n
+    assertEq(len(dPipe), 3)
+    assertEq(dPipe[0], 4)
+    assertEq(dPipe[1], 3)
+    assertEq(dPipe[2], 2)
+
+    # Distinct over composite tuples
+    pairs = from r in rows orderby r.a asc, r.b asc select distinct (r.a, r.b)
+    assertEq(len(pairs), 4)
+    assertEq(pairs[0].0, "a"); assertEq(pairs[0].1, 1)
+    assertEq(pairs[1].0, "a"); assertEq(pairs[1].1, 2)
+    assertEq(pairs[2].0, "b"); assertEq(pairs[2].1, 1)
+    assertEq(pairs[3].0, "b"); assertEq(pairs[3].1, 2)
+
+    # Outer local capture + nested upquery
+    threshold = 10
+    outerMult = 3
+    groups = [[5, 15, 25], [1, 2, 3], [12, 20]]
+    nested = from grp in groups
+             where len(grp) >= 2
+             select len(from v in grp where v >= threshold select v * outerMult)
+    assertEq(len(nested), 3)
+    assertEq(nested[0], 2)
+    assertEq(nested[1], 0)
+    assertEq(nested[2], 2)
+
+    # Generic function containing upquery
+    users = [UqUser(1, 1, "A", "eng", 22), UqUser(2, 1, "B", "eng", 45), UqUser(3, 1, "C", "sales", 31)]
+    genRes = uqGenericFilterSort(users, (u: UqUser) => u.age >= 25, (u: UqUser) => u.age)
+    assertEq(len(genRes), 2)
+    assertEq(genRes[0].name, "B")
+    assertEq(genRes[1].name, "C")
+}
+
+test "upquery @upqueryProvider SQL pushdown (builder chain & single-shot plan)" {
+    usersT = MockTable<UqUser>("users")
+    ordersT = MockTable<UqOrder>("orders")
+    paymentsT = MockTable<UqPayment>("payments")
+
+    minAge = 21
+    targetDept = "eng"
+    minTotal = 100
+    offsetN = 10
+    limitN = 25
+
+    q = from u in usersT
+        join o in ordersT on u.id == o.userId
+        left join p in paymentsT on o.id == p.orderId
+        where u.age >= minAge && u.dept == targetDept
+        group o by u.dept into g
+        having g.count() >= 2 && g.sum(it => it.amount) >= minTotal
+        orderby g.sum(it => it.amount) desc, g.key asc
+        distinct
+        skip offsetN
+        take limitN
+        select (g.key, g.count(), g.sum(it => it.amount))
+
+    assertTrue(q.distinctFlag)
+    assertEq(q.joinCount, 2)
+    assertEq(q.skipVal, 10)
+    assertEq(q.takeVal, 25)
+    assertEq(len(q.params), 3)
+    assertEq(q.params[0], "21")
+    assertEq(q.paramTypes[0], "int")
+    assertEq(q.params[1], "eng")
+    assertEq(q.paramTypes[1], "str")
+    assertEq(q.params[2], "100")
+    assertEq(q.paramTypes[2], "int")
+    assertTrue(q.sql.startsWith("SELECT DISTINCT GROUP_KEY(g), COUNT(*), SUM(it.amount) FROM users u"))
+    assertTrue(q.sql.contains("INNER JOIN orders o ON (u.id = o.userId)"))
+    assertTrue(q.sql.contains("LEFT JOIN payments p ON (o.id = p.orderId)"))
+    assertTrue(q.sql.contains("WHERE ((u.age >= $1) AND (u.dept = $2))"))
+    assertTrue(q.sql.contains("GROUP BY u.dept"))
+    assertTrue(q.sql.contains("HAVING ((COUNT(*) >= 2) AND (SUM(it.amount) >= $3))"))
+    assertTrue(q.sql.contains("ORDER BY SUM(it.amount) DESC, GROUP_KEY(g) ASC"))
+    assertTrue(q.sql.contains("LIMIT 25 OFFSET 10"))
+
+    # Single-shot upqueryPlan provider
+    sp = SingleShotProvider("sqlite")
+    minId = 5
+    planRes = from u in sp where u.id > minId orderby u.name asc select u.name
+    assertTrue(planRes.startsWith("sqlite|1|{"))
+    assertTrue(planRes.contains("\"from\":\"u\""))
+    assertTrue(planRes.contains("\"op\":\"param\",\"idx\":0"))
+}
+
+test "upquery O(N+M) hash join scale check (2000 x 2000)" {
+    leftL = List<UqPair>()
+    rightL = List<UqPair>()
+    for i in range(2000) {
+        leftL.push(UqPair(i, "L"))
+        rightL.push(UqPair(i, "R"))
+    }
+    joined = from a in leftL
+             join b in rightL on a.k == b.k
+             where a.k % 2 == 0
+             groupby a.k % 10 into g
+             orderby g.key asc
+             select g.count()
+    assertEq(len(joined), 5)
+    assertEq(joined[0], 200)
+    assertEq(joined[4], 200)
+}
+
+test "upquery compile-time error rejection (having without group, bad types, provider typo)" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+    isWin = os.env("OS") == "Windows_NT"
+    tmpDir = os.env("TMPDIR")
+    if tmpDir == "" { tmpDir = os.env("TEMP") }
+    if tmpDir == "" { tmpDir = "/tmp" }
+    tmp = tmpDir + "/up_uq_neg_" + str(os.pid()) + ".up"
+
+    # 1. having without group
+    file.writeAll(tmp, "func main() {\n    xs = [1, 2, 3]\n    _ = from x in xs having x > 1 select x\n}\n")
+    c1 = "\"" + upBin + "\" check \"" + tmp + "\" 2>&1 || true"
+    if isWin { c1 = "call \"" + upBin + "\" check \"" + tmp + "\" 2>&1" }
+    r1 = process.capture(c1)
+    assertTrue(r1.contains("E_TYPE_MISMATCH"))
+
+    # 2. non-bool where (no truthy/falsy!)
+    file.writeAll(tmp, "func main() {\n    xs = [1, 2, 3]\n    _ = from x in xs where x select x\n}\n")
+    r2 = process.capture(c1)
+    assertTrue(r2.contains("E_TYPE_MISMATCH"))
+
+    # 3. non-int skip
+    file.writeAll(tmp, "func main() {\n    xs = [1, 2, 3]\n    _ = from x in xs skip \"2\" select x\n}\n")
+    r3 = process.capture(c1)
+    assertTrue(r3.contains("E_TYPE_MISMATCH"))
+
+    # 4. typo in @upqueryProvider field access caught at compile time!
+    file.writeAll(tmp, "class U { id: int }\n@upqueryProvider\nclass Tbl<T> {\n    func upquerySelect(s: str, t: str) -> str { return s }\n}\nfunc main() {\n    t = Tbl<U>()\n    _ = from u in t where u.nonExistent == 1 select u\n}\n")
+    r4 = process.capture(c1)
+    assertTrue(r4.contains("E_UNDEFINED_FIELD"))
+
+    _ = file.remove(tmp)
+}

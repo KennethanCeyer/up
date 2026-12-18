@@ -2391,6 +2391,17 @@ fin:
                         fnWork.push(clid)
                     }
                 }
+                uqProt = ["upqueryBegin", "upquerySource", "upqueryJoin", "upqueryParam", "upqueryWhere", "upqueryGroupBy", "upqueryHaving", "upqueryOrderBy", "upqueryDistinct", "upquerySkip", "upqueryTake", "upquerySelect", "upqueryPlan"]
+                for uqi in range(len(uqProt)) {
+                    uqm = uqProt[uqi]
+                    if mmap.has(uqm) {
+                        uqmid = mmap[uqm]
+                        if !this.reachFnIds.has(uqmid) {
+                            this.reachFnIds[uqmid] = 1
+                            fnWork.push(uqmid)
+                        }
+                    }
+                }
                 cmKeys = calledMethods.keys()
                 for mk in range(len(cmKeys)) {
                     mnm = cmKeys[mk]
@@ -7901,6 +7912,16 @@ entry:
             if !isFlatFieldRead {
                 obj = this.emitExpr(n.a)
                 otRawE = this.lastType
+                if this.tc.isUpQueryGroup(otRawE) && n.s1 == "key" {
+                    keyT = this.tc.upqueryGroupKeyType(otRawE)
+                    kp = this.nextTmp()
+                    this.emit(kp + " = call ptr @up_list_elem_ptr_8(i64 " + obj + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+                    kraw = this.nextTmp()
+                    this.emit(kraw + " = load i64, ptr " + kp)
+                    kv = this.fromI64(kraw, keyT)
+                    this.lastType = keyT
+                    return kv
+                }
                 ot = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(otRawE)))
                 tid = this.tc.clsIds[ot]
                 if this.curFuncReadOnly && an.kind == NodeKind.Ident && this.isVarActive(an.s1) {
@@ -9280,29 +9301,2176 @@ entry:
         return "0"
     }
 
-    func inferUpQueryNodeTy(id: int, bindName: str, bindTy: str) -> str {
-        # Temporarily populate tc var scope to infer select/orderby type cleanly
+    func inferUpQueryNodeTyMulti(id: int, bindNames: List<str>, bindTys: List<str>) -> str {
+        if id < 0 { return "nil" }
         this.tc.pushScope()
-        this.tc.bindVarAt(bindName, bindTy, "", 0, 0)
-        # Copy current local vars into tc so outer captures resolve
         ks = this.varTypes.keys()
         for ki in range(len(ks)) {
             kv = ks[ki]
-            if kv != bindName && this.varDepth.has(kv) && this.varDepth[kv] >= 0 {
+            if this.varDepth.has(kv) && this.varDepth[kv] >= 0 {
                 this.tc.bindVarAt(kv, this.varTypes[kv], "", 0, 0)
             }
+        }
+        for bi in range(len(bindNames)) {
+            this.tc.bindVarAt(bindNames[bi], bindTys[bi], "", 0, 0)
         }
         resT = this.tc.inferExpr(id)
         this.tc.popScope()
         return resT
     }
 
+    func inferUpQueryNodeTy(id: int, bindName: str, bindTy: str) -> str {
+        bns = List<str>()
+        bts = List<str>()
+        bns.push(bindName)
+        bts.push(bindTy)
+        return this.inferUpQueryNodeTyMulti(id, bns, bts)
+    }
+
+    func uqExprMentionsAny(id: int, names: Map<str, int>) -> bool {
+        if id < 0 || id >= len(this.p.nodes) { return false }
+        nd = this.p.nodes[id]
+        if nd.kind == NodeKind.Ident { return names.has(nd.s1) }
+        if nd.kind == NodeKind.Lambda {
+            sub = Map<str, int>()
+            ks = names.keys()
+            for ki in range(len(ks)) {
+                k = ks[ki]
+                shadow = false
+                for pi in range(len(nd.slist)) {
+                    if nd.slist[pi] == k { shadow = true; break }
+                }
+                if !shadow { sub[k] = 1 }
+            }
+            return this.uqExprMentionsAny(nd.a, sub)
+        }
+        if nd.a >= 0 && this.uqExprMentionsAny(nd.a, names) { return true }
+        if nd.b >= 0 && this.uqExprMentionsAny(nd.b, names) { return true }
+        if nd.c >= 0 && this.uqExprMentionsAny(nd.c, names) { return true }
+        for ki in range(len(nd.kids)) {
+            if this.uqExprMentionsAny(nd.kids[ki], names) { return true }
+        }
+        return false
+    }
+
+    func uqSplitAnd(id: int, out: List<int>) {
+        if id < 0 { return }
+        nd = this.p.nodes[id]
+        if nd.kind == NodeKind.Binary && nd.i1 == TokKind.And {
+            this.uqSplitAnd(nd.a, out)
+            this.uqSplitAnd(nd.b, out)
+            return
+        }
+        out.push(id)
+    }
+
+    func uqNormalizeKey64(val: str, ty: str) -> str {
+        b = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(ty)))
+        if upIsFloatType(b) {
+            nz = this.nextTmp()
+            this.emit(nz + " = fadd double " + val + ", 0.0")
+            bc = this.nextTmp()
+            this.emit(bc + " = bitcast double " + nz + " to i64")
+            return bc
+        }
+        return this.toI64(val, ty)
+    }
+
+    func uqPromoteToScope(val: str, raw64: str, ty: str, targetSc: str) {
+        if this.isHeapHandle(ty) {
+            this.emit("call void @up_overwrite(i64 0, i64 " + raw64 + ", i32 " + targetSc + ")")
+        } else if this.stripOpt(ty) == "str" {
+            this.emit("call void @up_str_promote(ptr " + val + ", i32 " + targetSc + ")")
+        }
+    }
+
+    func uqEvalGroupSelector(argId: int, itemPtr: str, itemVal: str, itemT: str, closH: str, fnTy: str, ln: int) -> str {
+        if argId < 0 {
+            this.lastType = itemT
+            return itemVal
+        }
+        an = this.p.nodes[argId]
+        if an.kind == NodeKind.Lambda && an.i1 == 1 && len(an.slist) == 1 {
+            this.pushVarScope()
+            this.bindVar(an.slist[0], itemPtr, itemT, this.curScope)
+            rv = this.emitExpr(an.a)
+            rt = this.lastType
+            rh = this.lastOptHasVal
+            this.popVarScope()
+            this.lastType = rt
+            this.lastOptHasVal = rh
+            return rv
+        }
+        return this.emitIndirectCallVals(closH, fnTy, [itemVal], [itemT], ln)
+    }
+
+    func emitUpQueryGroupMethod(n: Node, recv: str, rt: str) -> str {
+        m = this.canonName(n.s1)
+        itemT = this.tc.upqueryGroupItemType(rt)
+        itemLT = this.llvmTy(itemT)
+        sc = this.curScope
+        if sc == "" {
+            sc = this.nextTmp()
+            this.emit(sc + " = call i32 @up_scope_current()")
+        }
+
+        ipSlot = this.nextTmp()
+        this.emit(ipSlot + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 1, i32 " + str(n.line) + ", i32 1)")
+        itemsH = this.nextTmp()
+        this.emit(itemsH + " = load i64, ptr " + ipSlot)
+        cnt = this.nextTmp()
+        this.emit(cnt + " = call i64 @up_list_len(i64 " + itemsH + ", i32 " + str(n.line) + ", i32 1)")
+
+        if m == "count" && len(n.kids) == 0 {
+            this.lastType = "int"
+            return cnt
+        }
+
+        if m == "items" {
+            outL = this.nextTmp()
+            this.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(this.elemKind(itemT)) + ", i32 " + str(n.line) + ", i32 1)")
+            ip = this.nextTmp()
+            this.emitAlloca(ip + " = alloca i64")
+            this.emit("store i64 0, ptr " + ip)
+            lc = this.nextLbl("uqgi_c")
+            lb = this.nextLbl("uqgi_b")
+            le = this.nextLbl("uqgi_e")
+            this.emit("br label %" + lc)
+            this.body.append(lc + ":\n")
+            iv = this.nextTmp()
+            this.emit(iv + " = load i64, ptr " + ip)
+            cm = this.nextTmp()
+            this.emit(cm + " = icmp slt i64 " + iv + ", " + cnt)
+            this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+            this.body.append(lb + ":\n")
+            ep = this.nextTmp()
+            this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+            raw = this.nextTmp()
+            this.emit(raw + " = load i64, ptr " + ep)
+            ev = this.fromI64(raw, itemT)
+            this.uqPromoteToScope(ev, raw, itemT, sc)
+            ps = this.nextTmp()
+            this.emit(ps + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+            this.emit("store i64 " + raw + ", ptr " + ps)
+            iv2 = this.nextTmp()
+            this.emit(iv2 + " = add i64 " + iv + ", 1")
+            this.emit("store i64 " + iv2 + ", ptr " + ip)
+            this.emit("br label %" + lc)
+            this.body.append(le + ":\n")
+            this.lastType = "List<" + itemT + ">"
+            return outL
+        }
+
+        # Determine selector lambda / value type for count(pred), sum, avg, min, max
+        argId = -1
+        isInlineLam = false
+        closH = ""
+        fnTy = ""
+        valT = itemT
+        if len(n.kids) >= 1 {
+            argId = n.kids[0]
+            an = this.p.nodes[argId]
+            if an.kind == NodeKind.Lambda && an.i1 == 1 && len(an.slist) == 1 {
+                isInlineLam = true
+                valT = this.inferUpQueryNodeTy(an.a, an.slist[0], itemT)
+            } else {
+                closH = this.emitExpr(argId)
+                fnTy = this.stripOpt(this.lastType)
+                if upIsFnType(fnTy) { valT = upFnRetType(fnTy) }
+            }
+        }
+        isOptVal = valT.endsWith("?")
+        baseT = this.stripOpt(this.tc.stripFrozen(valT))
+        isFlt = upIsFloatType(baseT)
+        valLT = this.llvmTy(baseT)
+
+        ip = this.nextTmp()
+        itemPtr = this.nextTmp()
+        this.emitAlloca(ip + " = alloca i64")
+        this.emitAlloca(itemPtr + " = alloca " + itemLT)
+        this.emit("store i64 0, ptr " + ip)
+
+        accPtr = this.nextTmp()
+        cntPtr = this.nextTmp()
+        hasBestPtr = this.nextTmp()
+        if m == "count" {
+            this.emitAlloca(accPtr + " = alloca i64")
+            this.emit("store i64 0, ptr " + accPtr)
+        } else if m == "sum" {
+            if isFlt {
+                this.emitAlloca(accPtr + " = alloca double")
+                this.emit("store double 0.0, ptr " + accPtr)
+            } else {
+                this.emitAlloca(accPtr + " = alloca i64")
+                this.emit("store i64 0, ptr " + accPtr)
+            }
+        } else if m == "avg" {
+            this.emitAlloca(accPtr + " = alloca double")
+            this.emit("store double 0.0, ptr " + accPtr)
+            this.emitAlloca(cntPtr + " = alloca i64")
+            this.emit("store i64 0, ptr " + cntPtr)
+        } else {
+            this.emitAlloca(accPtr + " = alloca " + valLT)
+            this.emit("store " + valLT + " " + this.nullValForLlvm(valLT) + ", ptr " + accPtr)
+            this.emitAlloca(hasBestPtr + " = alloca i1")
+            this.emit("store i1 false, ptr " + hasBestPtr)
+        }
+
+        lc = this.nextLbl("uqga_c")
+        lb = this.nextLbl("uqga_b")
+        lnxt = this.nextLbl("uqga_n")
+        le = this.nextLbl("uqga_e")
+        this.emit("br label %" + lc)
+        this.body.append(lc + ":\n")
+        iv = this.nextTmp()
+        this.emit(iv + " = load i64, ptr " + ip)
+        cm = this.nextTmp()
+        this.emit(cm + " = icmp slt i64 " + iv + ", " + cnt)
+        this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        this.body.append(lb + ":\n")
+        ep = this.nextTmp()
+        this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = this.nextTmp()
+        this.emit(raw + " = load i64, ptr " + ep)
+        ev = this.fromI64(raw, itemT)
+        this.emit("store " + itemLT + " " + ev + ", ptr " + itemPtr)
+
+        sv = this.uqEvalGroupSelector(argId, itemPtr, ev, itemT, closH, fnTy, n.line)
+        sHas = this.lastOptHasVal
+        sTy = this.lastType
+
+        if m == "count" {
+            cond1 = sv
+            if sTy.endsWith("?") {
+                if sHas != "" && this.isPrimTy(this.stripOpt(sTy)) { cond1 = sHas }
+                else { cond1 = this.emitIsNonNil(sv, this.llvmTy(sTy)) }
+            }
+            lhit = this.nextLbl("uqgc_h")
+            this.emit("br i1 " + cond1 + ", label %" + lhit + ", label %" + lnxt)
+            this.body.append(lhit + ":\n")
+            c0 = this.nextTmp()
+            c1 = this.nextTmp()
+            this.emit(c0 + " = load i64, ptr " + accPtr)
+            this.emit(c1 + " = add i64 " + c0 + ", 1")
+            this.emit("store i64 " + c1 + ", ptr " + accPtr)
+            this.emit("br label %" + lnxt)
+        } else {
+            if isOptVal {
+                has1 = sHas
+                if has1 == "" || !this.isPrimTy(baseT) {
+                    has1 = this.emitIsNonNil(sv, this.llvmTy(baseT))
+                }
+                lval = this.nextLbl("uqgo_v")
+                this.emit("br i1 " + has1 + ", label %" + lval + ", label %" + lnxt)
+                this.body.append(lval + ":\n")
+            }
+            if m == "sum" {
+                if isFlt {
+                    fv = this.coerceFloat(sv, sTy)
+                    a0 = this.nextTmp()
+                    a1 = this.nextTmp()
+                    this.emit(a0 + " = load double, ptr " + accPtr)
+                    this.emit(a1 + " = fadd double " + a0 + ", " + fv)
+                    this.emit("store double " + a1 + ", ptr " + accPtr)
+                } else {
+                    a0 = this.nextTmp()
+                    a1 = this.nextTmp()
+                    this.emit(a0 + " = load i64, ptr " + accPtr)
+                    this.emit(a1 + " = add i64 " + a0 + ", " + sv)
+                    this.emit("store i64 " + a1 + ", ptr " + accPtr)
+                }
+                this.emit("br label %" + lnxt)
+            } else if m == "avg" {
+                fv = this.coerceFloat(sv, sTy)
+                a0 = this.nextTmp()
+                a1 = this.nextTmp()
+                this.emit(a0 + " = load double, ptr " + accPtr)
+                this.emit(a1 + " = fadd double " + a0 + ", " + fv)
+                this.emit("store double " + a1 + ", ptr " + accPtr)
+                vc0 = this.nextTmp()
+                vc1 = this.nextTmp()
+                this.emit(vc0 + " = load i64, ptr " + cntPtr)
+                this.emit(vc1 + " = add i64 " + vc0 + ", 1")
+                this.emit("store i64 " + vc1 + ", ptr " + cntPtr)
+                this.emit("br label %" + lnxt)
+            } else {
+                # min or max
+                if isFlt {
+                    notNan = this.nextTmp()
+                    lNotNan = this.nextLbl("uqgn_ok")
+                    this.emit(notNan + " = fcmp oeq double " + sv + ", " + sv)
+                    this.emit("br i1 " + notNan + ", label %" + lNotNan + ", label %" + lnxt)
+                    this.body.append(lNotNan + ":\n")
+                }
+                hb = this.nextTmp()
+                this.emit(hb + " = load i1, ptr " + hasBestPtr)
+                lSet = this.nextLbl("uqgm_set")
+                lCmp = this.nextLbl("uqgm_cmp")
+                this.emit("br i1 " + hb + ", label %" + lCmp + ", label %" + lSet)
+                this.body.append(lCmp + ":\n")
+                curB = this.nextTmp()
+                this.emit(curB + " = load " + valLT + ", ptr " + accPtr)
+                isBetter = this.nextTmp()
+                if baseT == "str" {
+                    scmp = this.nextTmp()
+                    this.emit(scmp + " = call i32 @strcmp(ptr " + sv + ", ptr " + curB + ")")
+                    if m == "min" { this.emit(isBetter + " = icmp slt i32 " + scmp + ", 0") }
+                    else { this.emit(isBetter + " = icmp sgt i32 " + scmp + ", 0") }
+                } else if isFlt {
+                    if m == "min" { this.emit(isBetter + " = fcmp olt double " + sv + ", " + curB) }
+                    else { this.emit(isBetter + " = fcmp ogt double " + sv + ", " + curB) }
+                } else if valLT == "i1" {
+                    if m == "min" { this.emit(isBetter + " = icmp ult i1 " + sv + ", " + curB) }
+                    else { this.emit(isBetter + " = icmp ugt i1 " + sv + ", " + curB) }
+                } else {
+                    if m == "min" { this.emit(isBetter + " = icmp slt i64 " + sv + ", " + curB) }
+                    else { this.emit(isBetter + " = icmp sgt i64 " + sv + ", " + curB) }
+                }
+                this.emit("br i1 " + isBetter + ", label %" + lSet + ", label %" + lnxt)
+                this.body.append(lSet + ":\n")
+                this.emit("store " + valLT + " " + sv + ", ptr " + accPtr)
+                this.emit("store i1 true, ptr " + hasBestPtr)
+                this.emit("br label %" + lnxt)
+            }
+        }
+
+        this.body.append(lnxt + ":\n")
+        iv2 = this.nextTmp()
+        this.emit(iv2 + " = add i64 " + iv + ", 1")
+        this.emit("store i64 " + iv2 + ", ptr " + ip)
+        this.emit("br label %" + lc)
+        this.body.append(le + ":\n")
+
+        if m == "count" {
+            res = this.nextTmp()
+            this.emit(res + " = load i64, ptr " + accPtr)
+            this.lastType = "int"
+            return res
+        }
+        if m == "sum" {
+            res = this.nextTmp()
+            if isFlt {
+                this.emit(res + " = load double, ptr " + accPtr)
+                this.lastType = "float"
+            } else {
+                this.emit(res + " = load i64, ptr " + accPtr)
+                this.lastType = "int"
+            }
+            return res
+        }
+        if m == "avg" {
+            vc = this.nextTmp()
+            this.emit(vc + " = load i64, ptr " + cntPtr)
+            nz = this.nextTmp()
+            this.emit(nz + " = icmp sgt i64 " + vc + ", 0")
+            avgPtr = this.nextTmp()
+            this.emitAlloca(avgPtr + " = alloca double")
+            this.emit("store double 0.0, ptr " + avgPtr)
+            lDiv = this.nextLbl("uqga_div")
+            lDone = this.nextLbl("uqga_dn")
+            this.emit("br i1 " + nz + ", label %" + lDiv + ", label %" + lDone)
+            this.body.append(lDiv + ":\n")
+            sumF = this.nextTmp()
+            this.emit(sumF + " = load double, ptr " + accPtr)
+            cntF = this.nextTmp()
+            q = this.nextTmp()
+            this.emit(cntF + " = sitofp i64 " + vc + " to double")
+            this.emit(q + " = fdiv double " + sumF + ", " + cntF)
+            this.emit("store double " + q + ", ptr " + avgPtr)
+            this.emit("br label %" + lDone)
+            this.body.append(lDone + ":\n")
+            res = this.nextTmp()
+            this.emit(res + " = load double, ptr " + avgPtr)
+            this.lastType = "float"
+            return res
+        }
+        # min / max result
+        hbOut = this.nextTmp()
+        this.emit(hbOut + " = load i1, ptr " + hasBestPtr)
+        rawRes = this.nextTmp()
+        this.emit(rawRes + " = load " + valLT + ", ptr " + accPtr)
+        res = rawRes
+        if !isOptVal && baseT == "str" {
+            emp = this.internStr("")
+            sel = this.nextTmp()
+            this.emit(sel + " = select i1 " + hbOut + ", ptr " + rawRes + ", ptr " + emp)
+            res = sel
+        } else if isOptVal && this.isPrimTy(baseT) {
+            this.lastOptHasVal = hbOut
+        }
+        this.lastType = valT
+        return res
+    }
+
+    func uqJsonEsc(s: str) -> str {
+        sb = StrBuf()
+        for i in range(len(s)) {
+            b = s.byteAt(i)
+            if b == 34 { sb.append("\\\"") }
+            else if b == 92 { sb.append("\\\\") }
+            else if b == 10 { sb.append("\\n") }
+            else if b == 13 { sb.append("\\r") }
+            else if b == 9 { sb.append("\\t") }
+            else { sb.appendByte(byte(b)) }
+        }
+        return sb.str()
+    }
+
+    func uqTokOpStr(op: int) -> str {
+        if op == TokKind.Eq { return "==" }
+        if op == TokKind.Ne { return "!=" }
+        if op == TokKind.Lt { return "<" }
+        if op == TokKind.Le { return "<=" }
+        if op == TokKind.Gt { return ">" }
+        if op == TokKind.Ge { return ">=" }
+        if op == TokKind.And { return "&&" }
+        if op == TokKind.Or { return "||" }
+        if op == TokKind.Plus { return "+" }
+        if op == TokKind.Minus { return "-" }
+        if op == TokKind.Star { return "*" }
+        if op == TokKind.Slash { return "/" }
+        if op == TokKind.Percent { return "%" }
+        if op == TokKind.Bang { return "!" }
+        return "?"
+    }
+
+    func uqSerializeExprJson(id: int, aliases: Map<str, int>, groupAlias: str, paramsOut: List<int>, paramTysOut: List<str>, bns: List<str>, bts: List<str>) -> str {
+        if id < 0 || id >= len(this.p.nodes) { return "null" }
+        nd = this.p.nodes[id]
+        if nd.kind == NodeKind.IntLit {
+            return "{\"op\":\"lit\",\"type\":\"int\",\"val\":" + nd.s1 + "}"
+        }
+        if nd.kind == NodeKind.FloatLit {
+            return "{\"op\":\"lit\",\"type\":\"float\",\"val\":" + nd.s1 + "}"
+        }
+        if nd.kind == NodeKind.BoolLit {
+            bv = "false"
+            if nd.i1 != 0 { bv = "true" }
+            return "{\"op\":\"lit\",\"type\":\"bool\",\"val\":" + bv + "}"
+        }
+        if nd.kind == NodeKind.StrLit {
+            return "{\"op\":\"lit\",\"type\":\"str\",\"val\":\"" + this.uqJsonEsc(nd.s1) + "\"}"
+        }
+        if nd.kind == NodeKind.NilLit {
+            return "{\"op\":\"lit\",\"type\":\"nil\"}"
+        }
+        # If the expression does not reference any query alias, capture it as a bound SQL parameter!
+        if !this.uqExprMentionsAny(id, aliases) {
+            pidx = len(paramsOut)
+            pty = this.inferUpQueryNodeTyMulti(id, bns, bts)
+            paramsOut.push(id)
+            paramTysOut.push(pty)
+            return "{\"op\":\"param\",\"idx\":" + str(pidx) + ",\"type\":\"" + this.uqJsonEsc(pty) + "\"}"
+        }
+        if nd.kind == NodeKind.Ident {
+            return "{\"op\":\"alias\",\"alias\":\"" + this.uqJsonEsc(nd.s1) + "\"}"
+        }
+        if nd.kind == NodeKind.Field || nd.kind == NodeKind.OptField {
+            objN = this.p.nodes[nd.a]
+            if objN.kind == NodeKind.Ident && aliases.has(objN.s1) {
+                if objN.s1 == groupAlias && nd.s1 == "key" {
+                    return "{\"op\":\"group_key\",\"alias\":\"" + this.uqJsonEsc(objN.s1) + "\"}"
+                }
+                opTag = "col"
+                if nd.kind == NodeKind.OptField { opTag = "opt_col" }
+                return "{\"op\":\"" + opTag + "\",\"alias\":\"" + this.uqJsonEsc(objN.s1) + "\",\"field\":\"" + this.uqJsonEsc(nd.s1) + "\"}"
+            }
+            objJ = this.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            opTag2 = "field"
+            if nd.kind == NodeKind.OptField { opTag2 = "opt_field" }
+            return "{\"op\":\"" + opTag2 + "\",\"obj\":" + objJ + ",\"field\":\"" + this.uqJsonEsc(nd.s1) + "\"}"
+        }
+        if nd.kind == NodeKind.Unary {
+            subJ = this.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            return "{\"op\":\"un\",\"fn\":\"" + this.uqTokOpStr(nd.i1) + "\",\"expr\":" + subJ + "}"
+        }
+        if nd.kind == NodeKind.Binary {
+            lJ = this.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            rJ = this.uqSerializeExprJson(nd.b, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            return "{\"op\":\"bin\",\"fn\":\"" + this.uqTokOpStr(nd.i1) + "\",\"left\":" + lJ + ",\"right\":" + rJ + "}"
+        }
+        if nd.kind == NodeKind.Elvis {
+            lJ = this.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            rJ = this.uqSerializeExprJson(nd.b, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            return "{\"op\":\"coalesce\",\"left\":" + lJ + ",\"right\":" + rJ + "}"
+        }
+        if nd.kind == NodeKind.Ternary {
+            cJ = this.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            tJ = this.uqSerializeExprJson(nd.b, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            eJ = this.uqSerializeExprJson(nd.c, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            return "{\"op\":\"case\",\"cond\":" + cJ + ",\"then\":" + tJ + ",\"else\":" + eJ + "}"
+        }
+        if nd.kind == NodeKind.TupleLit {
+            sb = StrBuf()
+            sb.append("{\"op\":\"tuple\",\"items\":[")
+            for ki in range(len(nd.kids)) {
+                if ki > 0 { sb.append(",") }
+                sb.append(this.uqSerializeExprJson(nd.kids[ki], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+            }
+            sb.append("]}")
+            return sb.str()
+        }
+        if nd.kind == NodeKind.Call {
+            sb = StrBuf()
+            sb.append("{\"op\":\"construct\",\"name\":\"" + this.uqJsonEsc(nd.s1) + "\",\"args\":[")
+            for ki in range(len(nd.kids)) {
+                if ki > 0 { sb.append(",") }
+                sb.append(this.uqSerializeExprJson(nd.kids[ki], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+            }
+            sb.append("]}")
+            return sb.str()
+        }
+        if nd.kind == NodeKind.MethodCall || nd.kind == NodeKind.OptMethodCall {
+            objN = this.p.nodes[nd.a]
+            mName = this.canonName(nd.s1)
+            if objN.kind == NodeKind.Ident && objN.s1 == groupAlias && (mName == "count" || mName == "sum" || mName == "avg" || mName == "min" || mName == "max" || mName == "items") {
+                if len(nd.kids) == 1 {
+                    lamN = this.p.nodes[nd.kids[0]]
+                    if lamN.kind == NodeKind.Lambda && len(lamN.slist) == 1 {
+                        subAl = Map<str, int>()
+                        aks = aliases.keys()
+                        for ai in range(len(aks)) { subAl[aks[ai]] = 1 }
+                        subAl[lamN.slist[0]] = 1
+                        subBns = List<str>()
+                        subBts = List<str>()
+                        for bi in range(len(bns)) {
+                            subBns.push(bns[bi])
+                            subBts.push(bts[bi])
+                        }
+                        # Find group item type
+                        gItemT = "int"
+                        for bi in range(len(bns)) {
+                            if bns[bi] == groupAlias && this.tc.isUpQueryGroup(bts[bi]) {
+                                gItemT = this.tc.upqueryGroupItemType(bts[bi])
+                            }
+                        }
+                        subBns.push(lamN.slist[0])
+                        subBts.push(gItemT)
+                        exJ = this.uqSerializeExprJson(lamN.a, subAl, groupAlias, paramsOut, paramTysOut, subBns, subBts)
+                        return "{\"op\":\"agg\",\"fn\":\"" + mName + "\",\"alias\":\"" + this.uqJsonEsc(groupAlias) + "\",\"arg\":\"" + this.uqJsonEsc(lamN.slist[0]) + "\",\"expr\":" + exJ + "}"
+                    }
+                }
+                return "{\"op\":\"agg\",\"fn\":\"" + mName + "\",\"alias\":\"" + this.uqJsonEsc(groupAlias) + "\"}"
+            }
+            objJ = this.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            sb = StrBuf()
+            sb.append("{\"op\":\"call\",\"obj\":" + objJ + ",\"method\":\"" + this.uqJsonEsc(nd.s1) + "\",\"args\":[")
+            for ki in range(len(nd.kids)) {
+                if ki > 0 { sb.append(",") }
+                sb.append(this.uqSerializeExprJson(nd.kids[ki], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+            }
+            sb.append("]}")
+            return sb.str()
+        }
+        return "{\"op\":\"expr\"}"
+    }
+
+    func uqCallProviderMethod(recvVal: str, recvTy: str, methodName: str, argVals: List<str>, argTys: List<str>) -> str {
+        base = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(recvTy)))
+        mkey = this.tc.findClassMethodKey(base, methodName)
+        if mkey == "" {
+            this.lastType = recvTy
+            return recvVal
+        }
+        retT = "nil"
+        if this.tc.fnRets.has(mkey) { retT = this.tc.fnRets[mkey] }
+        retLT = this.llvmTy(retT)
+        cs = StrBuf()
+        res = "0"
+        if retT == "nil" || retLT == "void" {
+            cs.append("call void @u_" + mkey + "(i64 " + recvVal)
+        } else {
+            res = this.nextTmp()
+            cs.append(res + " = call " + retLT + " @u_" + mkey + "(i64 " + recvVal)
+        }
+        expPts = List<str>()
+        if this.tc.fnParamTypes.has(mkey) { expPts = this.tc.fnParamTypes[mkey] }
+        for ai in range(len(argVals)) {
+            at = argTys[ai]
+            if ai + 1 < len(expPts) { at = expPts[ai + 1] }
+            lt = this.llvmTy(at)
+            if at == "nil" { lt = "i64" }
+            cs.append(", " + lt + " " + argVals[ai])
+        }
+        cs.append(")")
+        this.emit(cs.str())
+        this.lastType = retT
+        return res
+    }
+
+    func uqEmitParamToStr(exprId: int) -> List<str> {
+        pv = this.emitExpr(exprId)
+        pt = this.lastType
+        pHas = this.lastOptHasVal
+        base = this.stripOpt(this.tc.stripFrozen(pt))
+        out = List<str>()
+        if pt == "nil" {
+            out.push("nil")
+            out.push(this.internStr(""))
+            return out
+        }
+        if base == "str" {
+            if pt.endsWith("?") {
+                isNull = this.nextTmp()
+                this.emit(isNull + " = icmp eq ptr " + pv + ", null")
+                emp = this.internStr("")
+                sv = this.nextTmp()
+                this.emit(sv + " = select i1 " + isNull + ", ptr " + emp + ", ptr " + pv)
+                out.push(pt)
+                out.push(sv)
+                return out
+            }
+            out.push("str")
+            out.push(pv)
+            return out
+        }
+        if upIsFloatType(base) {
+            sv = this.nextTmp()
+            this.emit(sv + " = call ptr @up_float_to_str(double " + pv + ")")
+            out.push("float")
+            out.push(sv)
+            return out
+        }
+        if base == "bool" {
+            ts = this.internStr("true")
+            fs = this.internStr("false")
+            sv = this.nextTmp()
+            this.emit(sv + " = select i1 " + pv + ", ptr " + ts + ", ptr " + fs)
+            out.push("bool")
+            out.push(sv)
+            return out
+        }
+        sv = this.nextTmp()
+        this.emit(sv + " = call ptr @up_int_to_str(i64 " + pv + ")")
+        out.push("int")
+        out.push(sv)
+        return out
+    }
+
+    func emitUpQueryProvider(n: Node, srcV: str, srcT: str) -> str {
+        elemT = this.tc.upqueryProviderElemType(srcT)
+        srcCls = this.tc.resolveCls(this.stripOpt(this.tc.stripFrozen(srcT)))
+        bTy = this.tc.upqueryProviderBuilderType(srcT)
+        bCls = this.tc.resolveCls(bTy)
+
+        aliases = Map<str, int>()
+        aliases[n.s1] = 1
+        bns = List<str>()
+        bts = List<str>()
+        bns.push(n.s1)
+        bts.push(elemT)
+
+        # Collect join, group, having, orderby clauses
+        joinNodes = List<int>()
+        groupNodeId = -1
+        havingNodeId = -1
+        orderNodes = List<int>()
+        for ci in range(3, len(n.kids)) {
+            clId = n.kids[ci]
+            if clId < 0 { continue }
+            cl = this.p.nodes[clId]
+            if cl.kind != NodeKind.UpQueryClause { continue }
+            if cl.s1 == "join" || cl.s1 == "left_join" || cl.s1 == "cross_join" {
+                joinNodes.push(clId)
+            } else if cl.s1 == "group" {
+                groupNodeId = clId
+            } else if cl.s1 == "having" {
+                havingNodeId = clId
+            } else if cl.s1 == "orderby" {
+                orderNodes.push(clId)
+            }
+        }
+        hasBuilder = this.tc.findClassMethodKey(srcCls, "upqueryBegin") != "" || this.tc.findClassMethodKey(bCls, "upquerySelect") != ""
+        paramsOut = List<int>()
+        paramTysOut = List<str>()
+
+        # Begin builder if builder chain mode
+        curB = srcV
+        curBTy = srcT
+        if hasBuilder && this.tc.findClassMethodKey(srcCls, "upqueryBegin") != "" {
+            av = List<str>()
+            at = List<str>()
+            av.push(this.internStr(n.s1))
+            at.push("str")
+            curB = this.uqCallProviderMethod(srcV, srcT, "upqueryBegin", av, at)
+            curBTy = this.lastType
+            bCls = this.tc.resolveCls(curBTy)
+        }
+
+        # Serialize & emit joins
+        joinsJsonSb = StrBuf()
+        joinsJsonSb.append("[")
+        for ji in range(len(joinNodes)) {
+            jcl = this.p.nodes[joinNodes[ji]]
+            jSrcV = this.emitExpr(jcl.a)
+            jSrcT = this.stripOpt(this.tc.stripFrozen(this.lastType))
+            jElemT = this.tc.upquerySourceElemType(jSrcT)
+            jKind = "inner"
+            if jcl.s1 == "left_join" { jKind = "left" }
+            else if jcl.s1 == "cross_join" { jKind = "cross" }
+
+            # Bind join alias for ON serialization (non-optional inside ON)
+            aliases[jcl.s2] = 1
+            bns.push(jcl.s2)
+            bts.push(jElemT)
+            onJson = "null"
+            if jcl.b >= 0 {
+                onJson = this.uqSerializeExprJson(jcl.b, aliases, "", paramsOut, paramTysOut, bns, bts)
+            }
+            if jcl.s1 == "left_join" {
+                bts[len(bts) - 1] = this.tc.makeOpt(jElemT)
+            }
+
+            if ji > 0 { joinsJsonSb.append(",") }
+            joinsJsonSb.append("{\"kind\":\"" + jKind + "\",\"alias\":\"" + this.uqJsonEsc(jcl.s2) + "\",\"on\":" + onJson + "}")
+
+            if hasBuilder && this.tc.findClassMethodKey(bCls, "upqueryJoin") != "" {
+                jmKey = this.tc.findClassMethodKey(bCls, "upqueryJoin")
+                targetArg = jSrcV
+                targetTy = jSrcT
+                if this.tc.fnParamTypes.has(jmKey) && len(this.tc.fnParamTypes[jmKey]) >= 4 {
+                    p3Ty = this.stripOpt(this.tc.fnParamTypes[jmKey][3])
+                    if p3Ty == "str" {
+                        jCls = this.tc.resolveCls(jSrcT)
+                        if this.tc.findClassMethodKey(jCls, "upquerySource") != "" {
+                            targetArg = this.uqCallProviderMethod(jSrcV, jSrcT, "upquerySource", List<str>(), List<str>())
+                            targetTy = "str"
+                        } else {
+                            targetArg = this.internStr(jcl.s2)
+                            targetTy = "str"
+                        }
+                    }
+                }
+                av = List<str>()
+                at = List<str>()
+                av.push(this.internStr(jKind)); at.push("str")
+                av.push(this.internStr(jcl.s2)); at.push("str")
+                av.push(targetArg); at.push(targetTy)
+                av.push(this.internStr(onJson)); at.push("str")
+                resJ = this.uqCallProviderMethod(curB, curBTy, "upqueryJoin", av, at)
+                if this.lastType != "nil" { curB = resJ; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+            }
+        }
+        joinsJsonSb.append("]")
+
+        # Serialize where
+        whereJson = "null"
+        if n.b >= 0 {
+            whereJson = this.uqSerializeExprJson(n.b, aliases, "", paramsOut, paramTysOut, bns, bts)
+        }
+
+        # Serialize group / having
+        groupAlias = ""
+        groupKeyJson = "null"
+        groupItemJson = "null"
+        havingJson = "null"
+        if groupNodeId >= 0 {
+            gcl = this.p.nodes[groupNodeId]
+            groupAlias = gcl.s2
+            groupKeyJson = this.uqSerializeExprJson(gcl.b, aliases, "", paramsOut, paramTysOut, bns, bts)
+            gKeyT = this.inferUpQueryNodeTyMulti(gcl.b, bns, bts)
+            gItemT = elemT
+            if gcl.a >= 0 {
+                groupItemJson = this.uqSerializeExprJson(gcl.a, aliases, "", paramsOut, paramTysOut, bns, bts)
+                gItemT = this.inferUpQueryNodeTyMulti(gcl.a, bns, bts)
+            } else {
+                groupItemJson = "{\"op\":\"alias\",\"alias\":\"" + this.uqJsonEsc(n.s1) + "\"}"
+            }
+            aliases[groupAlias] = 1
+            bns.push(groupAlias)
+            bts.push("UpQueryGroup<" + gKeyT + "," + gItemT + ">")
+        }
+        if havingNodeId >= 0 {
+            hcl = this.p.nodes[havingNodeId]
+            if hcl.a >= 0 {
+                havingJson = this.uqSerializeExprJson(hcl.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+            }
+        }
+
+        # Serialize orderby keys
+        ordJsons = List<str>()
+        ordDirs = List<str>()
+        if len(orderNodes) > 0 {
+            for oi in range(len(orderNodes)) {
+                ocl = this.p.nodes[orderNodes[oi]]
+                ordJsons.push(this.uqSerializeExprJson(ocl.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+                ordDirs.push(ocl.s2)
+            }
+        } else if len(n.kids) >= 1 && n.kids[0] >= 0 {
+            ordJsons.push(this.uqSerializeExprJson(n.kids[0], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+            ordDirs.push(n.s2)
+        }
+
+        # Serialize select
+        selT = this.inferUpQueryNodeTyMulti(n.c, bns, bts)
+        selJson = this.uqSerializeExprJson(n.c, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        isDist = (n.i1 & 1) != 0
+
+        skipE = -1
+        takeE = -1
+        if len(n.kids) >= 2 { skipE = n.kids[1] }
+        if len(n.kids) >= 3 { takeE = n.kids[2] }
+
+        if hasBuilder {
+            # Bind all captured runtime parameters
+            if this.tc.findClassMethodKey(bCls, "upqueryParam") != "" {
+                for pi in range(len(paramsOut)) {
+                    pr = this.uqEmitParamToStr(paramsOut[pi])
+                    av = List<str>()
+                    at = List<str>()
+                    av.push(str(pi)); at.push("int")
+                    av.push(this.internStr(pr[0])); at.push("str")
+                    av.push(pr[1]); at.push("str")
+                    resP = this.uqCallProviderMethod(curB, curBTy, "upqueryParam", av, at)
+                    if this.lastType != "nil" { curB = resP; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+                }
+            }
+            if n.b >= 0 && this.tc.findClassMethodKey(bCls, "upqueryWhere") != "" {
+                resW = this.uqCallProviderMethod(curB, curBTy, "upqueryWhere", [this.internStr(whereJson)], ["str"])
+                if this.lastType != "nil" { curB = resW; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+            }
+            if groupNodeId >= 0 && this.tc.findClassMethodKey(bCls, "upqueryGroupBy") != "" {
+                resG = this.uqCallProviderMethod(curB, curBTy, "upqueryGroupBy", [this.internStr(groupAlias), this.internStr(groupKeyJson), this.internStr(groupItemJson)], ["str", "str", "str"])
+                if this.lastType != "nil" { curB = resG; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+            }
+            if havingNodeId >= 0 && this.tc.findClassMethodKey(bCls, "upqueryHaving") != "" {
+                resH = this.uqCallProviderMethod(curB, curBTy, "upqueryHaving", [this.internStr(havingJson)], ["str"])
+                if this.lastType != "nil" { curB = resH; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+            }
+            if this.tc.findClassMethodKey(bCls, "upqueryOrderBy") != "" {
+                for oi in range(len(ordJsons)) {
+                    resO = this.uqCallProviderMethod(curB, curBTy, "upqueryOrderBy", [this.internStr(ordJsons[oi]), this.internStr(ordDirs[oi])], ["str", "str"])
+                    if this.lastType != "nil" { curB = resO; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+                }
+            }
+            if isDist && this.tc.findClassMethodKey(bCls, "upqueryDistinct") != "" {
+                resD = this.uqCallProviderMethod(curB, curBTy, "upqueryDistinct", List<str>(), List<str>())
+                if this.lastType != "nil" { curB = resD; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+            }
+            if skipE >= 0 && this.tc.findClassMethodKey(bCls, "upquerySkip") != "" {
+                skV = this.emitExpr(skipE)
+                resSk = this.uqCallProviderMethod(curB, curBTy, "upquerySkip", [skV], ["int"])
+                if this.lastType != "nil" { curB = resSk; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+            }
+            if takeE >= 0 && this.tc.findClassMethodKey(bCls, "upqueryTake") != "" {
+                tkV = this.emitExpr(takeE)
+                resTk = this.uqCallProviderMethod(curB, curBTy, "upqueryTake", [tkV], ["int"])
+                if this.lastType != "nil" { curB = resTk; curBTy = this.lastType; bCls = this.tc.resolveCls(curBTy) }
+            }
+            return this.uqCallProviderMethod(curB, curBTy, "upquerySelect", [this.internStr(selJson), this.internStr(selT)], ["str", "str"])
+        }
+
+        # Single-shot plan mode: src.upqueryPlan(planJson, paramsList)
+        sc = this.curScope
+        if sc == "" {
+            sc = this.nextTmp()
+            this.emit(sc + " = call i32 @up_scope_current()")
+        }
+        pList = this.nextTmp()
+        this.emit(pList + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 2, i32 " + str(n.line) + ", i32 1)")
+        for pi in range(len(paramsOut)) {
+            pr = this.uqEmitParamToStr(paramsOut[pi])
+            p64 = this.toI64(pr[1], "str")
+            this.uqPromoteToScope(pr[1], p64, "str", sc)
+            psl = this.nextTmp()
+            this.emit(psl + " = call ptr @up_list_push_slot(i64 " + pList + ", i32 " + str(n.line) + ", i32 1)")
+            this.emit("store i64 " + p64 + ", ptr " + psl)
+        }
+        planSb = StrBuf()
+        planSb.append("{\"from\":\"" + this.uqJsonEsc(n.s1) + "\",\"joins\":" + joinsJsonSb.str())
+        planSb.append(",\"where\":" + whereJson)
+        if groupNodeId >= 0 {
+            planSb.append(",\"group\":{\"alias\":\"" + this.uqJsonEsc(groupAlias) + "\",\"key\":" + groupKeyJson + ",\"item\":" + groupItemJson + "}")
+        } else {
+            planSb.append(",\"group\":null")
+        }
+        planSb.append(",\"having\":" + havingJson + ",\"orderby\":[")
+        for oi in range(len(ordJsons)) {
+            if oi > 0 { planSb.append(",") }
+            planSb.append("{\"expr\":" + ordJsons[oi] + ",\"dir\":\"" + ordDirs[oi] + "\"}")
+        }
+        distS = "false"
+        if isDist { distS = "true" }
+        planSb.append("],\"distinct\":" + distS + ",\"select\":" + selJson + ",\"selectType\":\"" + this.uqJsonEsc(selT) + "\"}")
+        return this.uqCallProviderMethod(srcV, srcT, "upqueryPlan", [this.internStr(planSb.str()), pList], ["str", "List<str>"])
+    }
+
+    func uqBindRowCols(rowIdx: str, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, valPtrs: List<str>, hasPtrs: List<str>, qSc: str, ln: int) {
+        for bi in range(len(bindNames)) {
+            ep = this.nextTmp()
+            this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + colVals[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+            raw = this.nextTmp()
+            this.emit(raw + " = load i64, ptr " + ep)
+            ev = this.fromI64(raw, bindTys[bi])
+            this.emit("store " + this.llvmTy(bindTys[bi]) + " " + ev + ", ptr " + valPtrs[bi])
+            this.bindVar(bindNames[bi], valPtrs[bi], bindTys[bi], qSc)
+            if colHas[bi] != "" {
+                hp = this.nextTmp()
+                this.emit(hp + " = call ptr @up_list_elem_ptr_8(i64 " + colHas[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+                hraw = this.nextTmp()
+                this.emit(hraw + " = load i64, ptr " + hp)
+                hb = this.nextTmp()
+                this.emit(hb + " = icmp ne i64 " + hraw + ", 0")
+                this.emit("store i1 " + hb + ", ptr " + hasPtrs[bi])
+                this.varOptHasPtrs[bindNames[bi]] = hasPtrs[bi]
+            }
+        }
+    }
+
+    func uqClearRowOptHas(bindNames: List<str>, colHas: List<str>) {
+        for bi in range(len(bindNames)) {
+            if colHas[bi] != "" && this.varOptHasPtrs.has(bindNames[bi]) {
+                this.varOptHasPtrs.delete(bindNames[bi])
+            }
+        }
+    }
+
+    func uqCopyRowAppend(rowIdx: str, srcCols: List<str>, srcHas: List<str>, dstCols: List<str>, dstHas: List<str>, extraVal64: str, extraHas64: str, ln: int) {
+        for bi in range(len(srcCols)) {
+            sp = this.nextTmp()
+            this.emit(sp + " = call ptr @up_list_elem_ptr_8(i64 " + srcCols[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+            sv = this.nextTmp()
+            this.emit(sv + " = load i64, ptr " + sp)
+            dp = this.nextTmp()
+            this.emit(dp + " = call ptr @up_list_push_slot(i64 " + dstCols[bi] + ", i32 " + str(ln) + ", i32 1)")
+            this.emit("store i64 " + sv + ", ptr " + dp)
+            if srcHas[bi] != "" {
+                shp = this.nextTmp()
+                this.emit(shp + " = call ptr @up_list_elem_ptr_8(i64 " + srcHas[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+                shv = this.nextTmp()
+                this.emit(shv + " = load i64, ptr " + shp)
+                dhp = this.nextTmp()
+                this.emit(dhp + " = call ptr @up_list_push_slot(i64 " + dstHas[bi] + ", i32 " + str(ln) + ", i32 1)")
+                this.emit("store i64 " + shv + ", ptr " + dhp)
+            }
+        }
+        if extraVal64 != "" {
+            ec = len(srcCols)
+            dpE = this.nextTmp()
+            this.emit(dpE + " = call ptr @up_list_push_slot(i64 " + dstCols[ec] + ", i32 " + str(ln) + ", i32 1)")
+            this.emit("store i64 " + extraVal64 + ", ptr " + dpE)
+            if dstHas[ec] != "" {
+                dhpE = this.nextTmp()
+                this.emit(dhpE + " = call ptr @up_list_push_slot(i64 " + dstHas[ec] + ", i32 " + str(ln) + ", i32 1)")
+                this.emit("store i64 " + extraHas64 + ", ptr " + dhpE)
+            }
+        }
+    }
+
+    func uqEmitOneJoin(jcl: Node, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, qSc: str) -> List<List<str>> {
+        jSrcV = this.emitExpr(jcl.a)
+        jSrcT = this.stripOpt(this.tc.stripFrozen(this.lastType))
+        jElemT = this.listElemTy(jSrcT)
+        jElemLT = this.llvmTy(jElemT)
+        isLeft = jcl.s1 == "left_join"
+        isCross = jcl.s1 == "cross_join"
+        jBindT = jElemT
+        if isLeft { jBindT = this.tc.makeOpt(jElemT) }
+        needRightHas = isLeft && this.isPrimTy(this.stripOpt(jElemT))
+
+        # Allocate nextCols and nextHas in qSc
+        nextCols = List<str>()
+        nextHas = List<str>()
+        for bi in range(len(colVals)) {
+            nc = this.nextTmp()
+            this.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+            nextCols.push(nc)
+            if colHas[bi] != "" {
+                nh = this.nextTmp()
+                this.emit(nh + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+                nextHas.push(nh)
+            } else {
+                nextHas.push("")
+            }
+        }
+        ncR = this.nextTmp()
+        this.emit(ncR + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+        nextCols.push(ncR)
+        if needRightHas {
+            nhR = this.nextTmp()
+            this.emit(nhR + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+            nextHas.push(nhR)
+        } else {
+            nextHas.push("")
+        }
+
+        # Prepare allocas for binding left rows and right element
+        valPtrs = List<str>()
+        hasPtrs = List<str>()
+        for bi in range(len(bindNames)) {
+            vp = this.nextTmp()
+            this.emitAlloca(vp + " = alloca " + this.llvmTy(bindTys[bi]))
+            valPtrs.push(vp)
+            if colHas[bi] != "" {
+                hp = this.nextTmp()
+                this.emitAlloca(hp + " = alloca i1")
+                hasPtrs.push(hp)
+            } else {
+                hasPtrs.push("")
+            }
+        }
+        rValPtr = this.nextTmp()
+        this.emitAlloca(rValPtr + " = alloca " + jElemLT)
+
+        # Check if ON condition contains a hashable equi-join conjunct `leftKey == rightKey`
+        conjs = List<int>()
+        if !isCross && jcl.b >= 0 { this.uqSplitAnd(jcl.b, conjs) }
+        prevSet = Map<str, int>()
+        for bi in range(len(bindNames)) { prevSet[bindNames[bi]] = 1 }
+        rightSet = Map<str, int>()
+        rightSet[jcl.s2] = 1
+        eqIdx = -1
+        leftKeyE = -1
+        rightKeyE = -1
+        for ci in range(len(conjs)) {
+            cn = this.p.nodes[conjs[ci]]
+            if cn.kind == NodeKind.Binary && cn.i1 == TokKind.Eq {
+                aHasR = this.uqExprMentionsAny(cn.a, rightSet)
+                bHasR = this.uqExprMentionsAny(cn.b, rightSet)
+                aHasL = this.uqExprMentionsAny(cn.a, prevSet)
+                bHasL = this.uqExprMentionsAny(cn.b, prevSet)
+                if bHasR && !bHasL && !aHasR {
+                    eqIdx = ci; leftKeyE = cn.a; rightKeyE = cn.b; break
+                }
+                if aHasR && !aHasL && !bHasR {
+                    eqIdx = ci; leftKeyE = cn.b; rightKeyE = cn.a; break
+                }
+            }
+        }
+
+        leftLen = this.nextTmp()
+        rightLen = this.nextTmp()
+        this.emit(leftLen + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(jcl.line) + ", i32 1)")
+        this.emit(rightLen + " = call i64 @up_list_len(i64 " + jSrcV + ", i32 " + str(jcl.line) + ", i32 1)")
+
+        if eqIdx >= 0 {
+            # O(N + M) Hash Join!
+            rKeyT = this.inferUpQueryNodeTy(rightKeyE, jcl.s2, jElemT)
+            lKeyT = this.inferUpQueryNodeTyMulti(leftKeyE, bindNames, bindTys)
+            hashKeyT = this.stripOpt(this.tc.stripFrozen(rKeyT))
+            if upIsFloatType(this.stripOpt(this.tc.stripFrozen(lKeyT))) { hashKeyT = "float" }
+            hmap = this.emitGmapNew(hashKeyT, 0)
+
+            # Build phase on right source jSrcV
+            rip = this.nextTmp()
+            this.emitAlloca(rip + " = alloca i64")
+            this.emit("store i64 0, ptr " + rip)
+            lbc = this.nextLbl("uqhj_bc")
+            lbb = this.nextLbl("uqhj_bb")
+            lbn = this.nextLbl("uqhj_bn")
+            lbe = this.nextLbl("uqhj_be")
+            this.emit("br label %" + lbc)
+            this.body.append(lbc + ":\n")
+            riv = this.nextTmp()
+            this.emit(riv + " = load i64, ptr " + rip)
+            rcm = this.nextTmp()
+            this.emit(rcm + " = icmp slt i64 " + riv + ", " + rightLen)
+            this.emit("br i1 " + rcm + ", label %" + lbb + ", label %" + lbe)
+            this.body.append(lbb + ":\n")
+            rep = this.nextTmp()
+            this.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+            rraw = this.nextTmp()
+            this.emit(rraw + " = load i64, ptr " + rep)
+            rev = this.fromI64(rraw, jElemT)
+            this.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+            this.pushVarScope()
+            this.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+            rkv = this.emitExpr(rightKeyE)
+            rkTActual = this.lastType
+            rkHas = this.lastOptHasVal
+            this.popVarScope()
+            if rkTActual.endsWith("?") {
+                rOk = rkHas
+                if rOk == "" || !this.isPrimTy(this.stripOpt(rkTActual)) {
+                    rOk = this.emitIsNonNil(rkv, this.llvmTy(rkTActual))
+                }
+                lrOk = this.nextLbl("uqhj_rok")
+                this.emit("br i1 " + rOk + ", label %" + lrOk + ", label %" + lbn)
+                this.body.append(lrOk + ":\n")
+            }
+            if hashKeyT == "float" && !upIsFloatType(this.stripOpt(rkTActual)) {
+                rkv = this.coerceFloat(rkv, rkTActual)
+            }
+            rk64 = this.uqNormalizeKey64(rkv, hashKeyT)
+            bPtr = this.nextTmp()
+            this.emitAlloca(bPtr + " = alloca i64")
+            hasB = this.nextTmp()
+            this.emit(hasB + " = call i1 @up_gmap_has(i64 " + hmap + ", i64 " + rk64 + ")")
+            lOldB = this.nextLbl("uqhj_ob")
+            lNewB = this.nextLbl("uqhj_nb")
+            lPushB = this.nextLbl("uqhj_pb")
+            this.emit("br i1 " + hasB + ", label %" + lOldB + ", label %" + lNewB)
+            this.body.append(lOldB + ":\n")
+            oldB = this.nextTmp()
+            this.emit(oldB + " = call i64 @up_gmap_get(i64 " + hmap + ", i64 " + rk64 + ")")
+            this.emit("store i64 " + oldB + ", ptr " + bPtr)
+            this.emit("br label %" + lPushB)
+            this.body.append(lNewB + ":\n")
+            newB = this.nextTmp()
+            this.emit(newB + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+            ignB = this.nextTmp()
+            this.emit(ignB + " = call i64 @up_gmap_set(i64 " + hmap + ", i64 " + rk64 + ", i64 " + newB + ")")
+            this.emit("store i64 " + newB + ", ptr " + bPtr)
+            this.emit("br label %" + lPushB)
+            this.body.append(lPushB + ":\n")
+            curB = this.nextTmp()
+            this.emit(curB + " = load i64, ptr " + bPtr)
+            bsl = this.nextTmp()
+            this.emit(bsl + " = call ptr @up_list_push_slot(i64 " + curB + ", i32 " + str(jcl.line) + ", i32 1)")
+            this.emit("store i64 " + riv + ", ptr " + bsl)
+            this.emit("br label %" + lbn)
+            this.body.append(lbn + ":\n")
+            riv2 = this.nextTmp()
+            this.emit(riv2 + " = add i64 " + riv + ", 1")
+            this.emit("store i64 " + riv2 + ", ptr " + rip)
+            this.emit("br label %" + lbc)
+            this.body.append(lbe + ":\n")
+
+            # Probe phase on left rows
+            lip = this.nextTmp()
+            mpPtr = this.nextTmp()
+            this.emitAlloca(lip + " = alloca i64")
+            this.emitAlloca(mpPtr + " = alloca i1")
+            this.emit("store i64 0, ptr " + lip)
+            lpc = this.nextLbl("uqhj_pc")
+            lpb = this.nextLbl("uqhj_pb2")
+            lpa = this.nextLbl("uqhj_pa")
+            lpn = this.nextLbl("uqhj_pn")
+            lpe = this.nextLbl("uqhj_pe")
+            this.emit("br label %" + lpc)
+            this.body.append(lpc + ":\n")
+            liv = this.nextTmp()
+            this.emit(liv + " = load i64, ptr " + lip)
+            lcm = this.nextTmp()
+            this.emit(lcm + " = icmp slt i64 " + liv + ", " + leftLen)
+            this.emit("br i1 " + lcm + ", label %" + lpb + ", label %" + lpe)
+            this.body.append(lpb + ":\n")
+            this.emit("store i1 false, ptr " + mpPtr)
+            this.pushVarScope()
+            this.uqBindRowCols(liv, bindNames, bindTys, colVals, colHas, valPtrs, hasPtrs, qSc, jcl.line)
+            lkv = this.emitExpr(leftKeyE)
+            lkTActual = this.lastType
+            lkHas = this.lastOptHasVal
+            if lkTActual.endsWith("?") {
+                lOk = lkHas
+                if lOk == "" || !this.isPrimTy(this.stripOpt(lkTActual)) {
+                    lOk = this.emitIsNonNil(lkv, this.llvmTy(lkTActual))
+                }
+                llOk = this.nextLbl("uqhj_lok")
+                this.emit("br i1 " + lOk + ", label %" + llOk + ", label %" + lpa)
+                this.body.append(llOk + ":\n")
+            }
+            if hashKeyT == "float" && !upIsFloatType(this.stripOpt(lkTActual)) {
+                lkv = this.coerceFloat(lkv, lkTActual)
+            }
+            lk64 = this.uqNormalizeKey64(lkv, hashKeyT)
+            hit = this.nextTmp()
+            this.emit(hit + " = call i1 @up_gmap_has(i64 " + hmap + ", i64 " + lk64 + ")")
+            lHit = this.nextLbl("uqhj_hit")
+            this.emit("br i1 " + hit + ", label %" + lHit + ", label %" + lpa)
+            this.body.append(lHit + ":\n")
+            bkt = this.nextTmp()
+            this.emit(bkt + " = call i64 @up_gmap_get(i64 " + hmap + ", i64 " + lk64 + ")")
+            blen = this.nextTmp()
+            this.emit(blen + " = call i64 @up_list_len(i64 " + bkt + ", i32 " + str(jcl.line) + ", i32 1)")
+            bip = this.nextTmp()
+            this.emitAlloca(bip + " = alloca i64")
+            this.emit("store i64 0, ptr " + bip)
+            lbic = this.nextLbl("uqhj_bic")
+            lbib = this.nextLbl("uqhj_bib")
+            lbin = this.nextLbl("uqhj_bin")
+            this.emit("br label %" + lbic)
+            this.body.append(lbic + ":\n")
+            biv = this.nextTmp()
+            this.emit(biv + " = load i64, ptr " + bip)
+            bicm = this.nextTmp()
+            this.emit(bicm + " = icmp slt i64 " + biv + ", " + blen)
+            this.emit("br i1 " + bicm + ", label %" + lbib + ", label %" + lpa)
+            this.body.append(lbib + ":\n")
+            bep = this.nextTmp()
+            this.emit(bep + " = call ptr @up_list_elem_ptr_8(i64 " + bkt + ", i64 " + biv + ", i32 " + str(jcl.line) + ", i32 1)")
+            ridx = this.nextTmp()
+            this.emit(ridx + " = load i64, ptr " + bep)
+            rep2 = this.nextTmp()
+            this.emit(rep2 + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + ridx + ", i32 " + str(jcl.line) + ", i32 1)")
+            rraw2 = this.nextTmp()
+            this.emit(rraw2 + " = load i64, ptr " + rep2)
+            if len(conjs) > 1 {
+                rev2 = this.fromI64(rraw2, jElemT)
+                this.emit("store " + jElemLT + " " + rev2 + ", ptr " + rValPtr)
+                this.pushVarScope()
+                this.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+                for ci in range(len(conjs)) {
+                    if ci == eqIdx { continue }
+                    cv = this.emitCondBool(conjs[ci])
+                    lCok = this.nextLbl("uqhj_cok")
+                    this.emit("br i1 " + cv + ", label %" + lCok + ", label %" + lbin)
+                    this.body.append(lCok + ":\n")
+                }
+                this.popVarScope()
+            }
+            this.emit("store i1 true, ptr " + mpPtr)
+            this.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, rraw2, "1", jcl.line)
+            this.emit("br label %" + lbin)
+            this.body.append(lbin + ":\n")
+            biv2 = this.nextTmp()
+            this.emit(biv2 + " = add i64 " + biv + ", 1")
+            this.emit("store i64 " + biv2 + ", ptr " + bip)
+            this.emit("br label %" + lbic)
+
+            this.body.append(lpa + ":\n")
+            this.uqClearRowOptHas(bindNames, colHas)
+            this.popVarScope()
+            if isLeft {
+                wasM = this.nextTmp()
+                this.emit(wasM + " = load i1, ptr " + mpPtr)
+                lUnm = this.nextLbl("uqhj_unm")
+                this.emit("br i1 " + wasM + ", label %" + lpn + ", label %" + lUnm)
+                this.body.append(lUnm + ":\n")
+                this.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, "0", "0", jcl.line)
+                this.emit("br label %" + lpn)
+            } else {
+                this.emit("br label %" + lpn)
+            }
+            this.body.append(lpn + ":\n")
+            liv2 = this.nextTmp()
+            this.emit(liv2 + " = add i64 " + liv + ", 1")
+            this.emit("store i64 " + liv2 + ", ptr " + lip)
+            this.emit("br label %" + lpc)
+            this.body.append(lpe + ":\n")
+        } else {
+            # Cross join or non-equi nested-loop join
+            lip = this.nextTmp()
+            rip = this.nextTmp()
+            mpPtr = this.nextTmp()
+            this.emitAlloca(lip + " = alloca i64")
+            this.emitAlloca(rip + " = alloca i64")
+            this.emitAlloca(mpPtr + " = alloca i1")
+            this.emit("store i64 0, ptr " + lip)
+            lpc = this.nextLbl("uqnl_lc")
+            lpb = this.nextLbl("uqnl_lb")
+            lrc = this.nextLbl("uqnl_rc")
+            lrb = this.nextLbl("uqnl_rb")
+            lrn = this.nextLbl("uqnl_rn")
+            lpa = this.nextLbl("uqnl_la")
+            lpn = this.nextLbl("uqnl_ln")
+            lpe = this.nextLbl("uqnl_le")
+            this.emit("br label %" + lpc)
+            this.body.append(lpc + ":\n")
+            liv = this.nextTmp()
+            this.emit(liv + " = load i64, ptr " + lip)
+            lcm = this.nextTmp()
+            this.emit(lcm + " = icmp slt i64 " + liv + ", " + leftLen)
+            this.emit("br i1 " + lcm + ", label %" + lpb + ", label %" + lpe)
+            this.body.append(lpb + ":\n")
+            this.emit("store i1 false, ptr " + mpPtr)
+            this.emit("store i64 0, ptr " + rip)
+            this.pushVarScope()
+            this.uqBindRowCols(liv, bindNames, bindTys, colVals, colHas, valPtrs, hasPtrs, qSc, jcl.line)
+            this.emit("br label %" + lrc)
+            this.body.append(lrc + ":\n")
+            riv = this.nextTmp()
+            this.emit(riv + " = load i64, ptr " + rip)
+            rcm = this.nextTmp()
+            this.emit(rcm + " = icmp slt i64 " + riv + ", " + rightLen)
+            this.emit("br i1 " + rcm + ", label %" + lrb + ", label %" + lpa)
+            this.body.append(lrb + ":\n")
+            rep = this.nextTmp()
+            this.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+            rraw = this.nextTmp()
+            this.emit(rraw + " = load i64, ptr " + rep)
+            if !isCross && jcl.b >= 0 {
+                rev = this.fromI64(rraw, jElemT)
+                this.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+                this.pushVarScope()
+                this.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+                cv = this.emitCondBool(jcl.b)
+                this.popVarScope()
+                lOk = this.nextLbl("uqnl_ok")
+                this.emit("br i1 " + cv + ", label %" + lOk + ", label %" + lrn)
+                this.body.append(lOk + ":\n")
+            }
+            this.emit("store i1 true, ptr " + mpPtr)
+            this.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, rraw, "1", jcl.line)
+            this.emit("br label %" + lrn)
+            this.body.append(lrn + ":\n")
+            riv2 = this.nextTmp()
+            this.emit(riv2 + " = add i64 " + riv + ", 1")
+            this.emit("store i64 " + riv2 + ", ptr " + rip)
+            this.emit("br label %" + lrc)
+            this.body.append(lpa + ":\n")
+            this.uqClearRowOptHas(bindNames, colHas)
+            this.popVarScope()
+            if isLeft {
+                wasM = this.nextTmp()
+                this.emit(wasM + " = load i1, ptr " + mpPtr)
+                lUnm = this.nextLbl("uqnl_unm")
+                this.emit("br i1 " + wasM + ", label %" + lpn + ", label %" + lUnm)
+                this.body.append(lUnm + ":\n")
+                this.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, "0", "0", jcl.line)
+                this.emit("br label %" + lpn)
+            } else {
+                this.emit("br label %" + lpn)
+            }
+            this.body.append(lpn + ":\n")
+            liv2 = this.nextTmp()
+            this.emit(liv2 + " = add i64 " + liv + ", 1")
+            this.emit("store i64 " + liv2 + ", ptr " + lip)
+            this.emit("br label %" + lpc)
+            this.body.append(lpe + ":\n")
+        }
+
+        bindNames.push(jcl.s2)
+        bindTys.push(jBindT)
+        res = List<List<str>>()
+        res.push(nextCols)
+        res.push(nextHas)
+        return res
+    }
+
+    func uqEmitMergeSort(rowCount: str, keyCols: List<str>, keyHasCols: List<str>, keyTys: List<str>, keyDirs: List<str>, qSc: str, ln: int) -> str {
+        # Stable O(N log N) bottom-up merge sort returning index permutation List<i64> in qSc
+        idxA = this.nextTmp()
+        idxB = this.nextTmp()
+        this.emit(idxA + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(ln) + ", i32 1)")
+        this.emit(idxB + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(ln) + ", i32 1)")
+        ip = this.nextTmp()
+        this.emitAlloca(ip + " = alloca i64")
+        this.emit("store i64 0, ptr " + ip)
+        lic = this.nextLbl("uqms_ic")
+        lib = this.nextLbl("uqms_ib")
+        lie = this.nextLbl("uqms_ie")
+        this.emit("br label %" + lic)
+        this.body.append(lic + ":\n")
+        iv = this.nextTmp()
+        this.emit(iv + " = load i64, ptr " + ip)
+        icm = this.nextTmp()
+        this.emit(icm + " = icmp slt i64 " + iv + ", " + rowCount)
+        this.emit("br i1 " + icm + ", label %" + lib + ", label %" + lie)
+        this.body.append(lib + ":\n")
+        pa = this.nextTmp()
+        pb = this.nextTmp()
+        this.emit(pa + " = call ptr @up_list_push_slot(i64 " + idxA + ", i32 " + str(ln) + ", i32 1)")
+        this.emit("store i64 " + iv + ", ptr " + pa)
+        this.emit(pb + " = call ptr @up_list_push_slot(i64 " + idxB + ", i32 " + str(ln) + ", i32 1)")
+        this.emit("store i64 " + iv + ", ptr " + pb)
+        ivn = this.nextTmp()
+        this.emit(ivn + " = add i64 " + iv + ", 1")
+        this.emit("store i64 " + ivn + ", ptr " + ip)
+        this.emit("br label %" + lic)
+        this.body.append(lie + ":\n")
+
+        srcPtr = this.nextTmp()
+        dstPtr = this.nextTmp()
+        wPtr = this.nextTmp()
+        loPtr = this.nextTmp()
+        lPtr = this.nextTmp()
+        rPtr = this.nextTmp()
+        kPtr = this.nextTmp()
+        this.emitAlloca(srcPtr + " = alloca i64")
+        this.emitAlloca(dstPtr + " = alloca i64")
+        this.emitAlloca(wPtr + " = alloca i64")
+        this.emitAlloca(loPtr + " = alloca i64")
+        this.emitAlloca(lPtr + " = alloca i64")
+        this.emitAlloca(rPtr + " = alloca i64")
+        this.emitAlloca(kPtr + " = alloca i64")
+        this.emit("store i64 " + idxA + ", ptr " + srcPtr)
+        this.emit("store i64 " + idxB + ", ptr " + dstPtr)
+        this.emit("store i64 1, ptr " + wPtr)
+
+        lwc = this.nextLbl("uqms_wc")
+        lwb = this.nextLbl("uqms_wb")
+        lrc = this.nextLbl("uqms_rc")
+        lrb = this.nextLbl("uqms_rb")
+        lmc = this.nextLbl("uqms_mc")
+        lmb = this.nextLbl("uqms_mb")
+        lTakeL = this.nextLbl("uqms_tl")
+        lTakeR = this.nextLbl("uqms_tr")
+        lNextK = this.nextLbl("uqms_nk")
+        lRunN = this.nextLbl("uqms_rn")
+        lSwap = this.nextLbl("uqms_sw")
+        lDone = this.nextLbl("uqms_dn")
+
+        this.emit("br label %" + lwc)
+        this.body.append(lwc + ":\n")
+        wv = this.nextTmp()
+        this.emit(wv + " = load i64, ptr " + wPtr)
+        wcm = this.nextTmp()
+        this.emit(wcm + " = icmp slt i64 " + wv + ", " + rowCount)
+        this.emit("br i1 " + wcm + ", label %" + lwb + ", label %" + lDone)
+        this.body.append(lwb + ":\n")
+        curSrc = this.nextTmp()
+        curDst = this.nextTmp()
+        this.emit(curSrc + " = load i64, ptr " + srcPtr)
+        this.emit(curDst + " = load i64, ptr " + dstPtr)
+        this.emit("store i64 0, ptr " + loPtr)
+        this.emit("br label %" + lrc)
+
+        this.body.append(lrc + ":\n")
+        lo = this.nextTmp()
+        this.emit(lo + " = load i64, ptr " + loPtr)
+        locm = this.nextTmp()
+        this.emit(locm + " = icmp slt i64 " + lo + ", " + rowCount)
+        this.emit("br i1 " + locm + ", label %" + lrb + ", label %" + lSwap)
+        this.body.append(lrb + ":\n")
+        mid0 = this.nextTmp()
+        midLt = this.nextTmp()
+        mid = this.nextTmp()
+        this.emit(mid0 + " = add i64 " + lo + ", " + wv)
+        this.emit(midLt + " = icmp slt i64 " + mid0 + ", " + rowCount)
+        this.emit(mid + " = select i1 " + midLt + ", i64 " + mid0 + ", i64 " + rowCount)
+        w2 = this.nextTmp()
+        hi0 = this.nextTmp()
+        hiLt = this.nextTmp()
+        hi = this.nextTmp()
+        this.emit(w2 + " = shl i64 " + wv + ", 1")
+        this.emit(hi0 + " = add i64 " + lo + ", " + w2)
+        this.emit(hiLt + " = icmp slt i64 " + hi0 + ", " + rowCount)
+        this.emit(hi + " = select i1 " + hiLt + ", i64 " + hi0 + ", i64 " + rowCount)
+        this.emit("store i64 " + lo + ", ptr " + lPtr)
+        this.emit("store i64 " + mid + ", ptr " + rPtr)
+        this.emit("store i64 " + lo + ", ptr " + kPtr)
+        this.emit("br label %" + lmc)
+
+        this.body.append(lmc + ":\n")
+        kv = this.nextTmp()
+        this.emit(kv + " = load i64, ptr " + kPtr)
+        kcm = this.nextTmp()
+        this.emit(kcm + " = icmp slt i64 " + kv + ", " + hi)
+        this.emit("br i1 " + kcm + ", label %" + lmb + ", label %" + lRunN)
+        this.body.append(lmb + ":\n")
+        lv = this.nextTmp()
+        rv = this.nextTmp()
+        this.emit(lv + " = load i64, ptr " + lPtr)
+        this.emit(rv + " = load i64, ptr " + rPtr)
+        lHas = this.nextTmp()
+        rHas = this.nextTmp()
+        this.emit(lHas + " = icmp slt i64 " + lv + ", " + mid)
+        this.emit(rHas + " = icmp slt i64 " + rv + ", " + hi)
+        bothHas = this.nextTmp()
+        lBoth = this.nextLbl("uqms_bth")
+        lOne = this.nextLbl("uqms_one")
+        this.emit(bothHas + " = and i1 " + lHas + ", " + rHas)
+        this.emit("br i1 " + bothHas + ", label %" + lBoth + ", label %" + lOne)
+        this.body.append(lOne + ":\n")
+        this.emit("br i1 " + lHas + ", label %" + lTakeL + ", label %" + lTakeR)
+
+        this.body.append(lBoth + ":\n")
+        # Load row indices ia = curSrc[lv], ib = curSrc[rv]
+        iap = this.nextTmp()
+        ibp = this.nextTmp()
+        ia = this.nextTmp()
+        ib = this.nextTmp()
+        this.emit(iap + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + lv + ", i32 " + str(ln) + ", i32 1)")
+        this.emit(ibp + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + rv + ", i32 " + str(ln) + ", i32 1)")
+        this.emit(ia + " = load i64, ptr " + iap)
+        this.emit(ib + " = load i64, ptr " + ibp)
+
+        # Lexicographic multi-key comparison (stable: ties take left!)
+        for ki in range(len(keyCols)) {
+            kt = keyTys[ki]
+            kBase = this.tc.normalizeEnumType(this.stripOpt(this.tc.stripFrozen(kt)))
+            isDesc = keyDirs[ki] == "desc"
+            lNextKey = lTakeL
+            if ki + 1 < len(keyCols) { lNextKey = this.nextLbl("uqms_k") }
+
+            # Handle optional nil ordering first if key is optional
+            if kt.endsWith("?") {
+                ha = ""
+                hb = ""
+                if keyHasCols[ki] != "" {
+                    hap = this.nextTmp()
+                    hbp = this.nextTmp()
+                    ha64 = this.nextTmp()
+                    hb64 = this.nextTmp()
+                    ha = this.nextTmp()
+                    hb = this.nextTmp()
+                    this.emit(hap + " = call ptr @up_list_elem_ptr_8(i64 " + keyHasCols[ki] + ", i64 " + ia + ", i32 " + str(ln) + ", i32 1)")
+                    this.emit(hbp + " = call ptr @up_list_elem_ptr_8(i64 " + keyHasCols[ki] + ", i64 " + ib + ", i32 " + str(ln) + ", i32 1)")
+                    this.emit(ha64 + " = load i64, ptr " + hap)
+                    this.emit(hb64 + " = load i64, ptr " + hbp)
+                    this.emit(ha + " = icmp ne i64 " + ha64 + ", 0")
+                    this.emit(hb + " = icmp ne i64 " + hb64 + ", 0")
+                } else {
+                    kap0 = this.nextTmp()
+                    kbp0 = this.nextTmp()
+                    ka0 = this.nextTmp()
+                    kb0 = this.nextTmp()
+                    ha = this.nextTmp()
+                    hb = this.nextTmp()
+                    this.emit(kap0 + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ia + ", i32 " + str(ln) + ", i32 1)")
+                    this.emit(kbp0 + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ib + ", i32 " + str(ln) + ", i32 1)")
+                    this.emit(ka0 + " = load i64, ptr " + kap0)
+                    this.emit(kb0 + " = load i64, ptr " + kbp0)
+                    this.emit(ha + " = icmp ne i64 " + ka0 + ", 0")
+                    this.emit(hb + " = icmp ne i64 " + kb0 + ", 0")
+                }
+                bothNil = this.nextTmp()
+                na = this.nextTmp()
+                nb = this.nextTmp()
+                this.emit(na + " = xor i1 " + ha + ", true")
+                this.emit(nb + " = xor i1 " + hb + ", true")
+                this.emit(bothNil + " = and i1 " + na + ", " + nb)
+                lNotBothNil = this.nextLbl("uqms_nbn")
+                this.emit("br i1 " + bothNil + ", label %" + lNextKey + ", label %" + lNotBothNil)
+                this.body.append(lNotBothNil + ":\n")
+                aNilOnly = this.nextTmp()
+                lChkBNil = this.nextLbl("uqms_cbn")
+                this.emit(aNilOnly + " = and i1 " + na + ", " + hb)
+                if isDesc { this.emit("br i1 " + aNilOnly + ", label %" + lTakeR + ", label %" + lChkBNil) }
+                else { this.emit("br i1 " + aNilOnly + ", label %" + lTakeL + ", label %" + lChkBNil) }
+                this.body.append(lChkBNil + ":\n")
+                bNilOnly = this.nextTmp()
+                lBothPres = this.nextLbl("uqms_bpr")
+                this.emit(bNilOnly + " = and i1 " + ha + ", " + nb)
+                if isDesc { this.emit("br i1 " + bNilOnly + ", label %" + lTakeL + ", label %" + lBothPres) }
+                else { this.emit("br i1 " + bNilOnly + ", label %" + lTakeR + ", label %" + lBothPres) }
+                this.body.append(lBothPres + ":\n")
+            }
+
+            kap = this.nextTmp()
+            kbp = this.nextTmp()
+            ka = this.nextTmp()
+            kb = this.nextTmp()
+            this.emit(kap + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ia + ", i32 " + str(ln) + ", i32 1)")
+            this.emit(kbp + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ib + ", i32 " + str(ln) + ", i32 1)")
+            this.emit(ka + " = load i64, ptr " + kap)
+            this.emit(kb + " = load i64, ptr " + kbp)
+            aWins = this.nextTmp()
+            bWins = this.nextTmp()
+            lChkB = this.nextLbl("uqms_cb")
+            if kBase == "str" {
+                sa = this.nextTmp()
+                sb2 = this.nextTmp()
+                scmp = this.nextTmp()
+                this.emit(sa + " = inttoptr i64 " + ka + " to ptr")
+                this.emit(sb2 + " = inttoptr i64 " + kb + " to ptr")
+                this.emit(scmp + " = call i32 @strcmp(ptr " + sa + ", ptr " + sb2 + ")")
+                if isDesc {
+                    this.emit(aWins + " = icmp sgt i32 " + scmp + ", 0")
+                    this.emit(bWins + " = icmp slt i32 " + scmp + ", 0")
+                } else {
+                    this.emit(aWins + " = icmp slt i32 " + scmp + ", 0")
+                    this.emit(bWins + " = icmp sgt i32 " + scmp + ", 0")
+                }
+            } else if upIsFloatType(kBase) {
+                fa = this.nextTmp()
+                fb = this.nextTmp()
+                this.emit(fa + " = bitcast i64 " + ka + " to double")
+                this.emit(fb + " = bitcast i64 " + kb + " to double")
+                if isDesc {
+                    this.emit(aWins + " = fcmp ogt double " + fa + ", " + fb)
+                    this.emit(bWins + " = fcmp olt double " + fa + ", " + fb)
+                } else {
+                    this.emit(aWins + " = fcmp olt double " + fa + ", " + fb)
+                    this.emit(bWins + " = fcmp ogt double " + fa + ", " + fb)
+                }
+            } else {
+                if isDesc {
+                    this.emit(aWins + " = icmp sgt i64 " + ka + ", " + kb)
+                    this.emit(bWins + " = icmp slt i64 " + ka + ", " + kb)
+                } else {
+                    this.emit(aWins + " = icmp slt i64 " + ka + ", " + kb)
+                    this.emit(bWins + " = icmp sgt i64 " + ka + ", " + kb)
+                }
+            }
+            this.emit("br i1 " + aWins + ", label %" + lTakeL + ", label %" + lChkB)
+            this.body.append(lChkB + ":\n")
+            this.emit("br i1 " + bWins + ", label %" + lTakeR + ", label %" + lNextKey)
+            if ki + 1 < len(keyCols) {
+                this.body.append(lNextKey + ":\n")
+            }
+        }
+
+        this.body.append(lTakeL + ":\n")
+        lvp = this.nextTmp()
+        lvVal = this.nextTmp()
+        dkpL = this.nextTmp()
+        this.emit(lvp + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + lv + ", i32 " + str(ln) + ", i32 1)")
+        this.emit(lvVal + " = load i64, ptr " + lvp)
+        this.emit(dkpL + " = call ptr @up_list_elem_ptr_8(i64 " + curDst + ", i64 " + kv + ", i32 " + str(ln) + ", i32 1)")
+        this.emit("store i64 " + lvVal + ", ptr " + dkpL)
+        lvN = this.nextTmp()
+        this.emit(lvN + " = add i64 " + lv + ", 1")
+        this.emit("store i64 " + lvN + ", ptr " + lPtr)
+        this.emit("br label %" + lNextK)
+
+        this.body.append(lTakeR + ":\n")
+        rvp = this.nextTmp()
+        rvVal = this.nextTmp()
+        dkpR = this.nextTmp()
+        this.emit(rvp + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + rv + ", i32 " + str(ln) + ", i32 1)")
+        this.emit(rvVal + " = load i64, ptr " + rvp)
+        this.emit(dkpR + " = call ptr @up_list_elem_ptr_8(i64 " + curDst + ", i64 " + kv + ", i32 " + str(ln) + ", i32 1)")
+        this.emit("store i64 " + rvVal + ", ptr " + dkpR)
+        rvN = this.nextTmp()
+        this.emit(rvN + " = add i64 " + rv + ", 1")
+        this.emit("store i64 " + rvN + ", ptr " + rPtr)
+        this.emit("br label %" + lNextK)
+
+        this.body.append(lNextK + ":\n")
+        kvN = this.nextTmp()
+        this.emit(kvN + " = add i64 " + kv + ", 1")
+        this.emit("store i64 " + kvN + ", ptr " + kPtr)
+        this.emit("br label %" + lmc)
+
+        this.body.append(lRunN + ":\n")
+        loN = this.nextTmp()
+        this.emit(loN + " = add i64 " + lo + ", " + w2)
+        this.emit("store i64 " + loN + ", ptr " + loPtr)
+        this.emit("br label %" + lrc)
+
+        this.body.append(lSwap + ":\n")
+        this.emit("store i64 " + curDst + ", ptr " + srcPtr)
+        this.emit("store i64 " + curSrc + ", ptr " + dstPtr)
+        wN = this.nextTmp()
+        this.emit(wN + " = shl i64 " + wv + ", 1")
+        this.emit("store i64 " + wN + ", ptr " + wPtr)
+        this.emit("br label %" + lwc)
+
+        this.body.append(lDone + ":\n")
+        finalIdx = this.nextTmp()
+        this.emit(finalIdx + " = load i64, ptr " + srcPtr)
+        return finalIdx
+    }
+
+    func emitUpQueryExtended(n: Node, srcV: str, srcT: str) -> str {
+        outerSc = this.curScope
+        if outerSc == "" {
+            outerSc = this.nextTmp()
+            this.emit(outerSc + " = call i32 @up_scope_current()")
+        }
+        elemT = this.listElemTy(srcT)
+        isDist = (n.i1 & 1) != 0
+
+        orderNodes = List<int>()
+        joinNodes = List<int>()
+        groupNodeId = -1
+        havingNodeId = -1
+        for ci in range(3, len(n.kids)) {
+            clId = n.kids[ci]
+            if clId < 0 { continue }
+            cl = this.p.nodes[clId]
+            if cl.kind != NodeKind.UpQueryClause { continue }
+            if cl.s1 == "join" || cl.s1 == "left_join" || cl.s1 == "cross_join" {
+                joinNodes.push(clId)
+            } else if cl.s1 == "group" {
+                groupNodeId = clId
+            } else if cl.s1 == "having" {
+                havingNodeId = clId
+            } else if cl.s1 == "orderby" {
+                orderNodes.push(clId)
+            }
+        }
+        skipE = -1
+        takeE = -1
+        if len(n.kids) >= 2 { skipE = n.kids[1] }
+        if len(n.kids) >= 3 { takeE = n.kids[2] }
+        skipV = "0"
+        if skipE >= 0 { skipV = this.emitExpr(skipE) }
+        takeV = "-1"
+        if takeE >= 0 { takeV = this.emitExpr(takeE) }
+
+        # Enter dedicated query scratch scope so ALL hash tables, buckets, row buffers,
+        # groups, and sort indices are deterministically freed with 0-byte leaks!
+        qSc = this.nextTmp()
+        this.emit(qSc + " = call i32 @up_scope_enter()")
+        savedCurScope = this.curScope
+        this.curScope = qSc
+
+        # Stage 0: Initial binding + Joins
+        bindNames = List<str>()
+        bindTys = List<str>()
+        colVals = List<str>()
+        colHas = List<str>()
+        bindNames.push(n.s1)
+        bindTys.push(elemT)
+        colVals.push(srcV)
+        colHas.push("")
+
+        for ji in range(len(joinNodes)) {
+            jcl = this.p.nodes[joinNodes[ji]]
+            jRes = this.uqEmitOneJoin(jcl, bindNames, bindTys, colVals, colHas, qSc)
+            colVals = jRes[0]
+            colHas = jRes[1]
+        }
+
+        # Stage 1: WHERE filter
+        if n.b >= 0 {
+            wCols = List<str>()
+            wHas = List<str>()
+            wValPtrs = List<str>()
+            wHasPtrs = List<str>()
+            for bi in range(len(bindNames)) {
+                nc = this.nextTmp()
+                this.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+                wCols.push(nc)
+                vp = this.nextTmp()
+                this.emitAlloca(vp + " = alloca " + this.llvmTy(bindTys[bi]))
+                wValPtrs.push(vp)
+                if colHas[bi] != "" {
+                    nh = this.nextTmp()
+                    this.emit(nh + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+                    wHas.push(nh)
+                    hp = this.nextTmp()
+                    this.emitAlloca(hp + " = alloca i1")
+                    wHasPtrs.push(hp)
+                } else {
+                    wHas.push("")
+                    wHasPtrs.push("")
+                }
+            }
+            wLen = this.nextTmp()
+            this.emit(wLen + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(n.line) + ", i32 1)")
+            wip = this.nextTmp()
+            this.emitAlloca(wip + " = alloca i64")
+            this.emit("store i64 0, ptr " + wip)
+            lwc = this.nextLbl("uqw_c")
+            lwb = this.nextLbl("uqw_b")
+            lwp = this.nextLbl("uqw_p")
+            lwn = this.nextLbl("uqw_n")
+            lwe = this.nextLbl("uqw_e")
+            this.emit("br label %" + lwc)
+            this.body.append(lwc + ":\n")
+            wiv = this.nextTmp()
+            this.emit(wiv + " = load i64, ptr " + wip)
+            wcm = this.nextTmp()
+            this.emit(wcm + " = icmp slt i64 " + wiv + ", " + wLen)
+            this.emit("br i1 " + wcm + ", label %" + lwb + ", label %" + lwe)
+            this.body.append(lwb + ":\n")
+            this.pushVarScope()
+            this.uqBindRowCols(wiv, bindNames, bindTys, colVals, colHas, wValPtrs, wHasPtrs, qSc, n.line)
+            wCond = this.emitCondBool(n.b)
+            this.uqClearRowOptHas(bindNames, colHas)
+            this.popVarScope()
+            this.emit("br i1 " + wCond + ", label %" + lwp + ", label %" + lwn)
+            this.body.append(lwp + ":\n")
+            this.uqCopyRowAppend(wiv, colVals, colHas, wCols, wHas, "", "", n.line)
+            this.emit("br label %" + lwn)
+            this.body.append(lwn + ":\n")
+            wiv2 = this.nextTmp()
+            this.emit(wiv2 + " = add i64 " + wiv + ", 1")
+            this.emit("store i64 " + wiv2 + ", ptr " + wip)
+            this.emit("br label %" + lwc)
+            this.body.append(lwe + ":\n")
+            colVals = wCols
+            colHas = wHas
+        }
+
+        # Stage 2: GROUP BY + HAVING
+        if groupNodeId >= 0 {
+            gcl = this.p.nodes[groupNodeId]
+            gKeyT = this.inferUpQueryNodeTyMulti(gcl.b, bindNames, bindTys)
+            gItemT = elemT
+            if gcl.a >= 0 { gItemT = this.inferUpQueryNodeTyMulti(gcl.a, bindNames, bindTys) }
+            gMap = this.emitGmapNew(gKeyT, 0)
+            grpHandles = this.nextTmp()
+            this.emit(grpHandles + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+
+            gValPtrs = List<str>()
+            gHasPtrs = List<str>()
+            for bi in range(len(bindNames)) {
+                vp = this.nextTmp()
+                this.emitAlloca(vp + " = alloca " + this.llvmTy(bindTys[bi]))
+                gValPtrs.push(vp)
+                if colHas[bi] != "" {
+                    hp = this.nextTmp()
+                    this.emitAlloca(hp + " = alloca i1")
+                    gHasPtrs.push(hp)
+                } else {
+                    gHasPtrs.push("")
+                }
+            }
+            gLen = this.nextTmp()
+            this.emit(gLen + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(gcl.line) + ", i32 1)")
+            gip = this.nextTmp()
+            gItPtr = this.nextTmp()
+            this.emitAlloca(gip + " = alloca i64")
+            this.emitAlloca(gItPtr + " = alloca i64")
+            this.emit("store i64 0, ptr " + gip)
+            lgc = this.nextLbl("uqg_c")
+            lgb = this.nextLbl("uqg_b")
+            lge = this.nextLbl("uqg_e")
+            this.emit("br label %" + lgc)
+            this.body.append(lgc + ":\n")
+            giv = this.nextTmp()
+            this.emit(giv + " = load i64, ptr " + gip)
+            gcm = this.nextTmp()
+            this.emit(gcm + " = icmp slt i64 " + giv + ", " + gLen)
+            this.emit("br i1 " + gcm + ", label %" + lgb + ", label %" + lge)
+            this.body.append(lgb + ":\n")
+            this.pushVarScope()
+            this.uqBindRowCols(giv, bindNames, bindTys, colVals, colHas, gValPtrs, gHasPtrs, qSc, gcl.line)
+            kv = this.emitExpr(gcl.b)
+            k64 = this.uqNormalizeKey64(kv, gKeyT)
+            i64v = ""
+            if gcl.a >= 0 {
+                ivE = this.emitExpr(gcl.a)
+                i64v = this.toI64(ivE, this.lastType)
+            } else {
+                p0 = this.nextTmp()
+                this.emit(p0 + " = call ptr @up_list_elem_ptr_8(i64 " + colVals[0] + ", i64 " + giv + ", i32 " + str(gcl.line) + ", i32 1)")
+                i64v = this.nextTmp()
+                this.emit(i64v + " = load i64, ptr " + p0)
+            }
+            this.uqClearRowOptHas(bindNames, colHas)
+            this.popVarScope()
+
+            hasG = this.nextTmp()
+            this.emit(hasG + " = call i1 @up_gmap_has(i64 " + gMap + ", i64 " + k64 + ")")
+            lOldG = this.nextLbl("uqg_og")
+            lNewG = this.nextLbl("uqg_ng")
+            lAddG = this.nextLbl("uqg_ag")
+            this.emit("br i1 " + hasG + ", label %" + lOldG + ", label %" + lNewG)
+            this.body.append(lOldG + ":\n")
+            oldItL = this.nextTmp()
+            this.emit(oldItL + " = call i64 @up_gmap_get(i64 " + gMap + ", i64 " + k64 + ")")
+            this.emit("store i64 " + oldItL + ", ptr " + gItPtr)
+            this.emit("br label %" + lAddG)
+            this.body.append(lNewG + ":\n")
+            newItL = this.nextTmp()
+            this.emit(newItL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+            grpObj = this.nextTmp()
+            this.emit(grpObj + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+            gs0 = this.nextTmp()
+            gs1 = this.nextTmp()
+            this.emit(gs0 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+            this.emit("store i64 " + k64 + ", ptr " + gs0)
+            this.emit(gs1 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+            this.emit("store i64 " + newItL + ", ptr " + gs1)
+            ghs = this.nextTmp()
+            this.emit(ghs + " = call ptr @up_list_push_slot(i64 " + grpHandles + ", i32 " + str(gcl.line) + ", i32 1)")
+            this.emit("store i64 " + grpObj + ", ptr " + ghs)
+            ignG = this.nextTmp()
+            this.emit(ignG + " = call i64 @up_gmap_set(i64 " + gMap + ", i64 " + k64 + ", i64 " + newItL + ")")
+            this.emit("store i64 " + newItL + ", ptr " + gItPtr)
+            this.emit("br label %" + lAddG)
+            this.body.append(lAddG + ":\n")
+            curItL = this.nextTmp()
+            this.emit(curItL + " = load i64, ptr " + gItPtr)
+            isl = this.nextTmp()
+            this.emit(isl + " = call ptr @up_list_push_slot(i64 " + curItL + ", i32 " + str(gcl.line) + ", i32 1)")
+            this.emit("store i64 " + i64v + ", ptr " + isl)
+            giv2 = this.nextTmp()
+            this.emit(giv2 + " = add i64 " + giv + ", 1")
+            this.emit("store i64 " + giv2 + ", ptr " + gip)
+            this.emit("br label %" + lgc)
+            this.body.append(lge + ":\n")
+
+            grpTy = "UpQueryGroup<" + gKeyT + "," + gItemT + ">"
+            bindNames = List<str>()
+            bindTys = List<str>()
+            colVals = List<str>()
+            colHas = List<str>()
+            bindNames.push(gcl.s2)
+            bindTys.push(grpTy)
+            colVals.push(grpHandles)
+            colHas.push("")
+
+            # Optional HAVING filter on groups
+            if havingNodeId >= 0 {
+                hcl = this.p.nodes[havingNodeId]
+                if hcl.a >= 0 {
+                    havL = this.nextTmp()
+                    this.emit(havL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(hcl.line) + ", i32 1)")
+                    hLen = this.nextTmp()
+                    this.emit(hLen + " = call i64 @up_list_len(i64 " + grpHandles + ", i32 " + str(hcl.line) + ", i32 1)")
+                    hip = this.nextTmp()
+                    gvp = this.nextTmp()
+                    this.emitAlloca(hip + " = alloca i64")
+                    this.emitAlloca(gvp + " = alloca i64")
+                    this.emit("store i64 0, ptr " + hip)
+                    lhc = this.nextLbl("uqh_c")
+                    lhb = this.nextLbl("uqh_b")
+                    lhp = this.nextLbl("uqh_p")
+                    lhn = this.nextLbl("uqh_n")
+                    lhe = this.nextLbl("uqh_e")
+                    this.emit("br label %" + lhc)
+                    this.body.append(lhc + ":\n")
+                    hiv = this.nextTmp()
+                    this.emit(hiv + " = load i64, ptr " + hip)
+                    hcm = this.nextTmp()
+                    this.emit(hcm + " = icmp slt i64 " + hiv + ", " + hLen)
+                    this.emit("br i1 " + hcm + ", label %" + lhb + ", label %" + lhe)
+                    this.body.append(lhb + ":\n")
+                    hep = this.nextTmp()
+                    this.emit(hep + " = call ptr @up_list_elem_ptr_8(i64 " + grpHandles + ", i64 " + hiv + ", i32 " + str(hcl.line) + ", i32 1)")
+                    ghv = this.nextTmp()
+                    this.emit(ghv + " = load i64, ptr " + hep)
+                    this.emit("store i64 " + ghv + ", ptr " + gvp)
+                    this.pushVarScope()
+                    this.bindVar(gcl.s2, gvp, grpTy, qSc)
+                    hCond = this.emitCondBool(hcl.a)
+                    this.popVarScope()
+                    this.emit("br i1 " + hCond + ", label %" + lhp + ", label %" + lhn)
+                    this.body.append(lhp + ":\n")
+                    hps = this.nextTmp()
+                    this.emit(hps + " = call ptr @up_list_push_slot(i64 " + havL + ", i32 " + str(hcl.line) + ", i32 1)")
+                    this.emit("store i64 " + ghv + ", ptr " + hps)
+                    this.emit("br label %" + lhn)
+                    this.body.append(lhn + ":\n")
+                    hiv2 = this.nextTmp()
+                    this.emit(hiv2 + " = add i64 " + hiv + ", 1")
+                    this.emit("store i64 " + hiv2 + ", ptr " + hip)
+                    this.emit("br label %" + lhc)
+                    this.body.append(lhe + ":\n")
+                    colVals[0] = havL
+                }
+            }
+        }
+
+        # Stage 3: Multi-key ORDER BY (O(N log N) stable merge sort)
+        rowCount = this.nextTmp()
+        this.emit(rowCount + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(n.line) + ", i32 1)")
+
+        ordExprs = List<int>()
+        ordDirs = List<str>()
+        if len(orderNodes) > 0 {
+            for oi in range(len(orderNodes)) {
+                ocl = this.p.nodes[orderNodes[oi]]
+                ordExprs.push(ocl.a)
+                ordDirs.push(ocl.s2)
+            }
+        } else if len(n.kids) >= 1 && n.kids[0] >= 0 {
+            ordExprs.push(n.kids[0])
+            ordDirs.push(n.s2)
+        }
+
+        sortedIdx = ""
+        if len(ordExprs) > 0 {
+            keyCols = List<str>()
+            keyHasCols = List<str>()
+            keyTys = List<str>()
+            for oi in range(len(ordExprs)) {
+                kt = this.inferUpQueryNodeTyMulti(ordExprs[oi], bindNames, bindTys)
+                keyTys.push(kt)
+                kc = this.nextTmp()
+                this.emit(kc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+                keyCols.push(kc)
+                if kt.endsWith("?") && this.isPrimTy(this.stripOpt(kt)) {
+                    khc = this.nextTmp()
+                    this.emit(khc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+                    keyHasCols.push(khc)
+                } else {
+                    keyHasCols.push("")
+                }
+            }
+            oValPtrs = List<str>()
+            oHasPtrs = List<str>()
+            for bi in range(len(bindNames)) {
+                vp = this.nextTmp()
+                this.emitAlloca(vp + " = alloca " + this.llvmTy(bindTys[bi]))
+                oValPtrs.push(vp)
+                if colHas[bi] != "" {
+                    hp = this.nextTmp()
+                    this.emitAlloca(hp + " = alloca i1")
+                    oHasPtrs.push(hp)
+                } else {
+                    oHasPtrs.push("")
+                }
+            }
+            oip = this.nextTmp()
+            this.emitAlloca(oip + " = alloca i64")
+            this.emit("store i64 0, ptr " + oip)
+            loc = this.nextLbl("uqok_c")
+            lob = this.nextLbl("uqok_b")
+            loe = this.nextLbl("uqok_e")
+            this.emit("br label %" + loc)
+            this.body.append(loc + ":\n")
+            oiv = this.nextTmp()
+            this.emit(oiv + " = load i64, ptr " + oip)
+            ocm = this.nextTmp()
+            this.emit(ocm + " = icmp slt i64 " + oiv + ", " + rowCount)
+            this.emit("br i1 " + ocm + ", label %" + lob + ", label %" + loe)
+            this.body.append(lob + ":\n")
+            this.pushVarScope()
+            this.uqBindRowCols(oiv, bindNames, bindTys, colVals, colHas, oValPtrs, oHasPtrs, qSc, n.line)
+            for oi in range(len(ordExprs)) {
+                kv = this.emitExpr(ordExprs[oi])
+                ktA = this.lastType
+                kHas = this.lastOptHasVal
+                k64 = this.toI64(kv, ktA)
+                ksl = this.nextTmp()
+                this.emit(ksl + " = call ptr @up_list_push_slot(i64 " + keyCols[oi] + ", i32 " + str(n.line) + ", i32 1)")
+                this.emit("store i64 " + k64 + ", ptr " + ksl)
+                if keyHasCols[oi] != "" {
+                    h64 = "1"
+                    if kHas != "" {
+                        hz = this.nextTmp()
+                        this.emit(hz + " = zext i1 " + kHas + " to i64")
+                        h64 = hz
+                    }
+                    khsl = this.nextTmp()
+                    this.emit(khsl + " = call ptr @up_list_push_slot(i64 " + keyHasCols[oi] + ", i32 " + str(n.line) + ", i32 1)")
+                    this.emit("store i64 " + h64 + ", ptr " + khsl)
+                }
+            }
+            this.uqClearRowOptHas(bindNames, colHas)
+            this.popVarScope()
+            oiv2 = this.nextTmp()
+            this.emit(oiv2 + " = add i64 " + oiv + ", 1")
+            this.emit("store i64 " + oiv2 + ", ptr " + oip)
+            this.emit("br label %" + loc)
+            this.body.append(loe + ":\n")
+
+            sortedIdx = this.uqEmitMergeSort(rowCount, keyCols, keyHasCols, keyTys, ordDirs, qSc, n.line)
+        }
+
+        # Stage 4: SELECT + DISTINCT + SKIP + TAKE -> outList (allocated in outerSc!)
+        selT = this.inferUpQueryNodeTyMulti(n.c, bindNames, bindTys)
+        selK = this.elemKind(selT)
+        outList = this.nextTmp()
+        this.emit(outList + " = call i64 @up_list_new(i32 " + outerSc + ", i64 0, i64 8, i8 " + str(selK) + ", i32 " + str(n.line) + ", i32 1)")
+
+        seenSet = ""
+        if isDist { seenSet = this.emitGmapNew(selT, 0) }
+
+        sValPtrs = List<str>()
+        sHasPtrs = List<str>()
+        for bi in range(len(bindNames)) {
+            vp = this.nextTmp()
+            this.emitAlloca(vp + " = alloca " + this.llvmTy(bindTys[bi]))
+            sValPtrs.push(vp)
+            if colHas[bi] != "" {
+                hp = this.nextTmp()
+                this.emitAlloca(hp + " = alloca i1")
+                sHasPtrs.push(hp)
+            } else {
+                sHasPtrs.push("")
+            }
+        }
+        pip = this.nextTmp()
+        skp = this.nextTmp()
+        tkp = this.nextTmp()
+        this.emitAlloca(pip + " = alloca i64")
+        this.emitAlloca(skp + " = alloca i64")
+        this.emitAlloca(tkp + " = alloca i64")
+        this.emit("store i64 0, ptr " + pip)
+        this.emit("store i64 0, ptr " + skp)
+        this.emit("store i64 0, ptr " + tkp)
+
+        lsc = this.nextLbl("uqs_c")
+        lsb = this.nextLbl("uqs_b")
+        lsn = this.nextLbl("uqs_n")
+        lse = this.nextLbl("uqs_e")
+        this.emit("br label %" + lsc)
+        this.body.append(lsc + ":\n")
+        pos = this.nextTmp()
+        this.emit(pos + " = load i64, ptr " + pip)
+        scm = this.nextTmp()
+        this.emit(scm + " = icmp slt i64 " + pos + ", " + rowCount)
+        this.emit("br i1 " + scm + ", label %" + lsb + ", label %" + lse)
+        this.body.append(lsb + ":\n")
+
+        if !isDist {
+            if skipE >= 0 {
+                sv = this.nextTmp()
+                this.emit(sv + " = load i64, ptr " + skp)
+                scmp = this.nextTmp()
+                this.emit(scmp + " = icmp slt i64 " + sv + ", " + skipV)
+                lsk = this.nextLbl("uqs_sk")
+                lgo = this.nextLbl("uqs_go")
+                this.emit("br i1 " + scmp + ", label %" + lsk + ", label %" + lgo)
+                this.body.append(lsk + ":\n")
+                sv2 = this.nextTmp()
+                this.emit(sv2 + " = add i64 " + sv + ", 1")
+                this.emit("store i64 " + sv2 + ", ptr " + skp)
+                this.emit("br label %" + lsn)
+                this.body.append(lgo + ":\n")
+            }
+            if takeE >= 0 {
+                tv = this.nextTmp()
+                this.emit(tv + " = load i64, ptr " + tkp)
+                tcmp = this.nextTmp()
+                this.emit(tcmp + " = icmp sge i64 " + tv + ", " + takeV)
+                ltk = this.nextLbl("uqs_tk")
+                this.emit("br i1 " + tcmp + ", label %" + lse + ", label %" + ltk)
+                this.body.append(ltk + ":\n")
+            }
+        }
+
+        rowIdx = pos
+        if sortedIdx != "" {
+            rxp = this.nextTmp()
+            this.emit(rxp + " = call ptr @up_list_elem_ptr_8(i64 " + sortedIdx + ", i64 " + pos + ", i32 " + str(n.line) + ", i32 1)")
+            rowIdx = this.nextTmp()
+            this.emit(rowIdx + " = load i64, ptr " + rxp)
+        }
+        this.pushVarScope()
+        this.uqBindRowCols(rowIdx, bindNames, bindTys, colVals, colHas, sValPtrs, sHasPtrs, qSc, n.line)
+        pv = this.emitExpr(n.c)
+        pt = this.lastType
+        this.uqClearRowOptHas(bindNames, colHas)
+        this.popVarScope()
+
+        p64 = this.toI64(pv, pt)
+        if isDist {
+            dk64 = this.uqNormalizeKey64(pv, pt)
+            already = this.nextTmp()
+            this.emit(already + " = call i1 @up_gmap_has(i64 " + seenSet + ", i64 " + dk64 + ")")
+            lUniq = this.nextLbl("uqs_uq")
+            this.emit("br i1 " + already + ", label %" + lsn + ", label %" + lUniq)
+            this.body.append(lUniq + ":\n")
+            ignD = this.nextTmp()
+            this.emit(ignD + " = call i64 @up_gmap_set(i64 " + seenSet + ", i64 " + dk64 + ", i64 1)")
+            if skipE >= 0 {
+                sv = this.nextTmp()
+                this.emit(sv + " = load i64, ptr " + skp)
+                scmp = this.nextTmp()
+                this.emit(scmp + " = icmp slt i64 " + sv + ", " + skipV)
+                lsk = this.nextLbl("uqs_dsk")
+                lgo = this.nextLbl("uqs_dgo")
+                this.emit("br i1 " + scmp + ", label %" + lsk + ", label %" + lgo)
+                this.body.append(lsk + ":\n")
+                sv2 = this.nextTmp()
+                this.emit(sv2 + " = add i64 " + sv + ", 1")
+                this.emit("store i64 " + sv2 + ", ptr " + skp)
+                this.emit("br label %" + lsn)
+                this.body.append(lgo + ":\n")
+            }
+            if takeE >= 0 {
+                tv = this.nextTmp()
+                this.emit(tv + " = load i64, ptr " + tkp)
+                tcmp = this.nextTmp()
+                this.emit(tcmp + " = icmp sge i64 " + tv + ", " + takeV)
+                ltk = this.nextLbl("uqs_dtk")
+                this.emit("br i1 " + tcmp + ", label %" + lse + ", label %" + ltk)
+                this.body.append(ltk + ":\n")
+            }
+        }
+
+        this.uqPromoteToScope(pv, p64, pt, outerSc)
+        pslot = this.nextTmp()
+        this.emit(pslot + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
+        this.emit("store i64 " + p64 + ", ptr " + pslot)
+        if takeE >= 0 {
+            tv2 = this.nextTmp()
+            tv3 = this.nextTmp()
+            this.emit(tv2 + " = load i64, ptr " + tkp)
+            this.emit(tv3 + " = add i64 " + tv2 + ", 1")
+            this.emit("store i64 " + tv3 + ", ptr " + tkp)
+        }
+        this.emit("br label %" + lsn)
+
+        this.body.append(lsn + ":\n")
+        pos2 = this.nextTmp()
+        this.emit(pos2 + " = add i64 " + pos + ", 1")
+        this.emit("store i64 " + pos2 + ", ptr " + pip)
+        this.emit("br label %" + lsc)
+
+        this.body.append(lse + ":\n")
+        this.curScope = savedCurScope
+        this.emit("call void @up_scope_exit(i32 " + qSc + ")")
+        this.lastType = "List<" + selT + ">"
+        return outList
+    }
+
     func emitUpQuery(n: Node) -> str {
         srcV = this.emitExpr(n.a)
-        srcT = this.stripOpt(this.lastType)
-        elemT = this.listElemTy(srcT)
-        elemLT = this.llvmTy(elemT)
-        elemK = this.elemKind(elemT)
+        srcT = this.stripOpt(this.tc.stripFrozen(this.lastType))
+        if this.tc.isUpQueryProvider(srcT) {
+            return this.emitUpQueryProvider(n, srcV, srcT)
+        }
 
         orderE = -1
         skipE = -1
@@ -9311,6 +11479,13 @@ entry:
         if len(n.kids) >= 2 { skipE = n.kids[1] }
         if len(n.kids) >= 3 { takeE = n.kids[2] }
 
+        if n.i1 != 0 || orderE >= 0 {
+            return this.emitUpQueryExtended(n, srcV, srcT)
+        }
+
+        # Fast single-pass fused loop (zero intermediate list) for simple queries
+        elemT = this.listElemTy(srcT)
+        elemLT = this.llvmTy(elemT)
         skipV = "0"
         if skipE >= 0 { skipV = this.emitExpr(skipE) }
         takeV = "-1"
@@ -9327,289 +11502,95 @@ entry:
         srcLen = this.nextTmp()
         this.emit(srcLen + " = call i64 @up_list_len(i64 " + srcV + ", i32 " + str(n.line) + ", i32 1)")
 
-        if orderE < 0 {
-            # Fast single-pass fused loop (zero intermediate list)
-            ip = this.nextTmp()
-            skp = this.nextTmp()
-            tkp = this.nextTmp()
-            vp = this.nextTmp()
-            this.emitAlloca(ip + " = alloca i64")
-            this.emitAlloca(skp + " = alloca i64")
-            this.emitAlloca(tkp + " = alloca i64")
-            this.emitAlloca(vp + " = alloca " + elemLT)
-            this.emit("store i64 0, ptr " + ip)
-            this.emit("store i64 0, ptr " + skp)
-            this.emit("store i64 0, ptr " + tkp)
-
-            lc = this.nextLbl("uq_c")
-            lb = this.nextLbl("uq_b")
-            lnext = this.nextLbl("uq_n")
-            le = this.nextLbl("uq_e")
-            this.emit("br label %" + lc)
-            this.body.append(lc + ":\n")
-            iv = this.nextTmp()
-            this.emit(iv + " = load i64, ptr " + ip)
-            cm = this.nextTmp()
-            this.emit(cm + " = icmp slt i64 " + iv + ", " + srcLen)
-            this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
-
-            this.body.append(lb + ":\n")
-            ep = this.nextTmp()
-            this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + srcV + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
-            raw = this.nextTmp()
-            this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
-            ev = this.fromI64(raw, elemT)
-            this.emit("store " + elemLT + " " + ev + ", ptr " + vp)
-
-            this.pushVarScope()
-            this.bindVar(n.s1, vp, elemT, sc)
-
-            if n.b >= 0 {
-                wv = this.emitExpr(n.b)
-                lw = this.nextLbl("uq_w")
-                this.emit("br i1 " + wv + ", label %" + lw + ", label %" + lnext)
-                this.body.append(lw + ":\n")
-            }
-            if skipE >= 0 {
-                sv = this.nextTmp()
-                this.emit(sv + " = load i64, ptr " + skp)
-                scmp = this.nextTmp()
-                this.emit(scmp + " = icmp slt i64 " + sv + ", " + skipV)
-                lsk = this.nextLbl("uq_sk")
-                lgo = this.nextLbl("uq_go")
-                this.emit("br i1 " + scmp + ", label %" + lsk + ", label %" + lgo)
-                this.body.append(lsk + ":\n")
-                sv2 = this.nextTmp()
-                this.emit(sv2 + " = add i64 " + sv + ", 1")
-                this.emit("store i64 " + sv2 + ", ptr " + skp)
-                this.emit("br label %" + lnext)
-                this.body.append(lgo + ":\n")
-            }
-            if takeE >= 0 {
-                tv = this.nextTmp()
-                this.emit(tv + " = load i64, ptr " + tkp)
-                tcmp = this.nextTmp()
-                this.emit(tcmp + " = icmp sge i64 " + tv + ", " + takeV)
-                ltk = this.nextLbl("uq_tk")
-                this.emit("br i1 " + tcmp + ", label %" + le + ", label %" + ltk)
-                this.body.append(ltk + ":\n")
-            }
-
-            pv = this.emitExpr(n.c)
-            pt = this.lastType
-            p64 = this.toI64(pv, pt)
-            pslot = this.nextTmp()
-            this.emit(pslot + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
-            this.emit("store i64 " + p64 + ", ptr " + pslot)
-            if takeE >= 0 {
-                tv2 = this.nextTmp()
-                tv3 = this.nextTmp()
-                this.emit(tv2 + " = load i64, ptr " + tkp)
-                this.emit(tv3 + " = add i64 " + tv2 + ", 1")
-                this.emit("store i64 " + tv3 + ", ptr " + tkp)
-            }
-            this.popVarScope()
-            this.emit("br label %" + lnext)
-
-            this.body.append(lnext + ":\n")
-            iv2 = this.nextTmp()
-            this.emit(iv2 + " = add i64 " + iv + ", 1")
-            this.emit("store i64 " + iv2 + ", ptr " + ip)
-            this.emit("br label %" + lc)
-
-            this.body.append(le + ":\n")
-            this.lastType = "List<" + selT + ">"
-            return outList
-        }
-
-        # With orderby: collect filtered elements & sort keys, insertion-sort, then skip/take/select
-        keyT = this.inferUpQueryNodeTy(orderE, n.s1, elemT)
-        keyK = this.elemKind(keyT)
-        fltList = this.nextTmp()
-        keyList = this.nextTmp()
-        this.emit(fltList + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(elemK) + ", i32 " + str(n.line) + ", i32 1)")
-        this.emit(keyList + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(keyK) + ", i32 " + str(n.line) + ", i32 1)")
-
         ip = this.nextTmp()
+        skp = this.nextTmp()
+        tkp = this.nextTmp()
         vp = this.nextTmp()
         this.emitAlloca(ip + " = alloca i64")
+        this.emitAlloca(skp + " = alloca i64")
+        this.emitAlloca(tkp + " = alloca i64")
         this.emitAlloca(vp + " = alloca " + elemLT)
         this.emit("store i64 0, ptr " + ip)
+        this.emit("store i64 0, ptr " + skp)
+        this.emit("store i64 0, ptr " + tkp)
 
-        lc1 = this.nextLbl("uq1_c")
-        lb1 = this.nextLbl("uq1_b")
-        ln1 = this.nextLbl("uq1_n")
-        le1 = this.nextLbl("uq1_e")
-        this.emit("br label %" + lc1)
-        this.body.append(lc1 + ":\n")
-        iv1 = this.nextTmp()
-        this.emit(iv1 + " = load i64, ptr " + ip)
-        cm1 = this.nextTmp()
-        this.emit(cm1 + " = icmp slt i64 " + iv1 + ", " + srcLen)
-        this.emit("br i1 " + cm1 + ", label %" + lb1 + ", label %" + le1)
-        this.body.append(lb1 + ":\n")
-        ep1 = this.nextTmp()
-        this.emit(ep1 + " = call ptr @up_list_elem_ptr_8(i64 " + srcV + ", i64 " + iv1 + ", i32 " + str(n.line) + ", i32 1)")
-        raw1 = this.nextTmp()
-        this.emit(raw1 + " = load i64, ptr " + ep1 + ", !tbaa !20")
-        ev1 = this.fromI64(raw1, elemT)
-        this.emit("store " + elemLT + " " + ev1 + ", ptr " + vp)
+        lc = this.nextLbl("uq_c")
+        lb = this.nextLbl("uq_b")
+        lnext = this.nextLbl("uq_n")
+        le = this.nextLbl("uq_e")
+        this.emit("br label %" + lc)
+        this.body.append(lc + ":\n")
+        iv = this.nextTmp()
+        this.emit(iv + " = load i64, ptr " + ip)
+        cm = this.nextTmp()
+        this.emit(cm + " = icmp slt i64 " + iv + ", " + srcLen)
+        this.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+
+        this.body.append(lb + ":\n")
+        ep = this.nextTmp()
+        this.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + srcV + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = this.nextTmp()
+        this.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = this.fromI64(raw, elemT)
+        this.emit("store " + elemLT + " " + ev + ", ptr " + vp)
+
         this.pushVarScope()
         this.bindVar(n.s1, vp, elemT, sc)
+
         if n.b >= 0 {
-            wv1 = this.emitExpr(n.b)
-            lw1 = this.nextLbl("uq1_w")
-            this.emit("br i1 " + wv1 + ", label %" + lw1 + ", label %" + ln1)
-            this.body.append(lw1 + ":\n")
+            wv = this.emitCondBool(n.b)
+            lw = this.nextLbl("uq_w")
+            this.emit("br i1 " + wv + ", label %" + lw + ", label %" + lnext)
+            this.body.append(lw + ":\n")
         }
-        kv1 = this.emitExpr(orderE)
-        kt1 = this.lastType
-        k64 = this.toI64(kv1, kt1)
-        fsl = this.nextTmp()
-        ksl = this.nextTmp()
-        this.emit(fsl + " = call ptr @up_list_push_slot(i64 " + fltList + ", i32 " + str(n.line) + ", i32 1)")
-        this.emit("store i64 " + raw1 + ", ptr " + fsl)
-        this.emit(ksl + " = call ptr @up_list_push_slot(i64 " + keyList + ", i32 " + str(n.line) + ", i32 1)")
-        this.emit("store i64 " + k64 + ", ptr " + ksl)
-        this.popVarScope()
-        this.emit("br label %" + ln1)
-        this.body.append(ln1 + ":\n")
-        iv1n = this.nextTmp()
-        this.emit(iv1n + " = add i64 " + iv1 + ", 1")
-        this.emit("store i64 " + iv1n + ", ptr " + ip)
-        this.emit("br label %" + lc1)
-        this.body.append(le1 + ":\n")
-
-        # Insertion sort (fltList, keyList)
-        flen = this.nextTmp()
-        this.emit(flen + " = call i64 @up_list_len(i64 " + fltList + ", i32 " + str(n.line) + ", i32 1)")
-        sip = this.nextTmp()
-        sjp = this.nextTmp()
-        this.emitAlloca(sip + " = alloca i64")
-        this.emitAlloca(sjp + " = alloca i64")
-        this.emit("store i64 1, ptr " + sip)
-        lsc = this.nextLbl("uqs_c")
-        lsb = this.nextLbl("uqs_b")
-        lsin = this.nextLbl("uqs_in")
-        lssw = this.nextLbl("uqs_sw")
-        lsnx = this.nextLbl("uqs_nx")
-        lse = this.nextLbl("uqs_e")
-        this.emit("br label %" + lsc)
-        this.body.append(lsc + ":\n")
-        si = this.nextTmp()
-        this.emit(si + " = load i64, ptr " + sip)
-        scm = this.nextTmp()
-        this.emit(scm + " = icmp slt i64 " + si + ", " + flen)
-        this.emit("br i1 " + scm + ", label %" + lsb + ", label %" + lse)
-        this.body.append(lsb + ":\n")
-        this.emit("store i64 " + si + ", ptr " + sjp)
-        this.emit("br label %" + lsin)
-        this.body.append(lsin + ":\n")
-        sj = this.nextTmp()
-        this.emit(sj + " = load i64, ptr " + sjp)
-        jgt = this.nextTmp()
-        this.emit(jgt + " = icmp sgt i64 " + sj + ", 0")
-        lscmp = this.nextLbl("uqs_cmp")
-        this.emit("br i1 " + jgt + ", label %" + lscmp + ", label %" + lsnx)
-        this.body.append(lscmp + ":\n")
-        sjm1 = this.nextTmp()
-        this.emit(sjm1 + " = sub i64 " + sj + ", 1")
-        kp0 = this.nextTmp()
-        kp1 = this.nextTmp()
-        this.emit(kp0 + " = call ptr @up_list_elem_ptr_8(i64 " + keyList + ", i64 " + sjm1 + ", i32 " + str(n.line) + ", i32 1)")
-        this.emit(kp1 + " = call ptr @up_list_elem_ptr_8(i64 " + keyList + ", i64 " + sj + ", i32 " + str(n.line) + ", i32 1)")
-        kv0 = this.nextTmp()
-        kv1s = this.nextTmp()
-        this.emit(kv0 + " = load i64, ptr " + kp0)
-        this.emit(kv1s + " = load i64, ptr " + kp1)
-        needSwap = this.nextTmp()
-        if keyT == "str" {
-            sp0 = this.nextTmp()
-            sp1 = this.nextTmp()
-            sc0 = this.nextTmp()
-            this.emit(sp0 + " = inttoptr i64 " + kv0 + " to ptr")
-            this.emit(sp1 + " = inttoptr i64 " + kv1s + " to ptr")
-            this.emit(sc0 + " = call i32 @strcmp(ptr " + sp0 + ", ptr " + sp1 + ")")
-            if n.s2 == "desc" { this.emit(needSwap + " = icmp slt i32 " + sc0 + ", 0") }
-            else { this.emit(needSwap + " = icmp sgt i32 " + sc0 + ", 0") }
-        } else if keyT == "float" {
-            fp0 = this.nextTmp()
-            fp1 = this.nextTmp()
-            this.emit(fp0 + " = bitcast i64 " + kv0 + " to double")
-            this.emit(fp1 + " = bitcast i64 " + kv1s + " to double")
-            if n.s2 == "desc" { this.emit(needSwap + " = fcmp olt double " + fp0 + ", " + fp1) }
-            else { this.emit(needSwap + " = fcmp ogt double " + fp0 + ", " + fp1) }
-        } else {
-            if n.s2 == "desc" { this.emit(needSwap + " = icmp slt i64 " + kv0 + ", " + kv1s) }
-            else { this.emit(needSwap + " = icmp sgt i64 " + kv0 + ", " + kv1s) }
+        if skipE >= 0 {
+            sv = this.nextTmp()
+            this.emit(sv + " = load i64, ptr " + skp)
+            scmp = this.nextTmp()
+            this.emit(scmp + " = icmp slt i64 " + sv + ", " + skipV)
+            lsk = this.nextLbl("uq_sk")
+            lgo = this.nextLbl("uq_go")
+            this.emit("br i1 " + scmp + ", label %" + lsk + ", label %" + lgo)
+            this.body.append(lsk + ":\n")
+            sv2 = this.nextTmp()
+            this.emit(sv2 + " = add i64 " + sv + ", 1")
+            this.emit("store i64 " + sv2 + ", ptr " + skp)
+            this.emit("br label %" + lnext)
+            this.body.append(lgo + ":\n")
         }
-        this.emit("br i1 " + needSwap + ", label %" + lssw + ", label %" + lsnx)
-        this.body.append(lssw + ":\n")
-        this.emit("store i64 " + kv1s + ", ptr " + kp0)
-        this.emit("store i64 " + kv0 + ", ptr " + kp1)
-        fp_e0 = this.nextTmp()
-        fp_e1 = this.nextTmp()
-        this.emit(fp_e0 + " = call ptr @up_list_elem_ptr_8(i64 " + fltList + ", i64 " + sjm1 + ", i32 " + str(n.line) + ", i32 1)")
-        this.emit(fp_e1 + " = call ptr @up_list_elem_ptr_8(i64 " + fltList + ", i64 " + sj + ", i32 " + str(n.line) + ", i32 1)")
-        ev_0 = this.nextTmp()
-        ev_1 = this.nextTmp()
-        this.emit(ev_0 + " = load i64, ptr " + fp_e0)
-        this.emit(ev_1 + " = load i64, ptr " + fp_e1)
-        this.emit("store i64 " + ev_1 + ", ptr " + fp_e0)
-        this.emit("store i64 " + ev_0 + ", ptr " + fp_e1)
-        this.emit("store i64 " + sjm1 + ", ptr " + sjp)
-        this.emit("br label %" + lsin)
-        this.body.append(lsnx + ":\n")
-        si2 = this.nextTmp()
-        this.emit(si2 + " = add i64 " + si + ", 1")
-        this.emit("store i64 " + si2 + ", ptr " + sip)
-        this.emit("br label %" + lsc)
-        this.body.append(lse + ":\n")
-
-        # Pass 2: skip/take/select from sorted fltList into outList
-        startI = skipV
-        endI = flen
         if takeE >= 0 {
-            stPlus = this.nextTmp()
-            this.emit(stPlus + " = add i64 " + startI + ", " + takeV)
-            ltEnd = this.nextTmp()
-            this.emit(ltEnd + " = icmp slt i64 " + stPlus + ", " + flen)
-            endSel = this.nextTmp()
-            this.emit(endSel + " = select i1 " + ltEnd + ", i64 " + stPlus + ", i64 " + flen)
-            endI = endSel
+            tv = this.nextTmp()
+            this.emit(tv + " = load i64, ptr " + tkp)
+            tcmp = this.nextTmp()
+            this.emit(tcmp + " = icmp sge i64 " + tv + ", " + takeV)
+            ltk = this.nextLbl("uq_tk")
+            this.emit("br i1 " + tcmp + ", label %" + le + ", label %" + ltk)
+            this.body.append(ltk + ":\n")
         }
-        this.emit("store i64 " + startI + ", ptr " + ip)
-        lc2 = this.nextLbl("uq2_c")
-        lb2 = this.nextLbl("uq2_b")
-        le2 = this.nextLbl("uq2_e")
-        this.emit("br label %" + lc2)
-        this.body.append(lc2 + ":\n")
-        iv2 = this.nextTmp()
-        this.emit(iv2 + " = load i64, ptr " + ip)
-        cm2 = this.nextTmp()
-        this.emit(cm2 + " = icmp slt i64 " + iv2 + ", " + endI)
-        this.emit("br i1 " + cm2 + ", label %" + lb2 + ", label %" + le2)
-        this.body.append(lb2 + ":\n")
-        ep2 = this.nextTmp()
-        this.emit(ep2 + " = call ptr @up_list_elem_ptr_8(i64 " + fltList + ", i64 " + iv2 + ", i32 " + str(n.line) + ", i32 1)")
-        raw2 = this.nextTmp()
-        this.emit(raw2 + " = load i64, ptr " + ep2)
-        ev2 = this.fromI64(raw2, elemT)
-        this.emit("store " + elemLT + " " + ev2 + ", ptr " + vp)
-        this.pushVarScope()
-        this.bindVar(n.s1, vp, elemT, sc)
-        pv2 = this.emitExpr(n.c)
-        pt2 = this.lastType
-        p64_2 = this.toI64(pv2, pt2)
-        psl2 = this.nextTmp()
-        this.emit(psl2 + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
-        this.emit("store i64 " + p64_2 + ", ptr " + psl2)
+
+        pv = this.emitExpr(n.c)
+        pt = this.lastType
+        p64 = this.toI64(pv, pt)
+        pslot = this.nextTmp()
+        this.emit(pslot + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
+        this.emit("store i64 " + p64 + ", ptr " + pslot)
+        if takeE >= 0 {
+            tv2 = this.nextTmp()
+            tv3 = this.nextTmp()
+            this.emit(tv2 + " = load i64, ptr " + tkp)
+            this.emit(tv3 + " = add i64 " + tv2 + ", 1")
+            this.emit("store i64 " + tv3 + ", ptr " + tkp)
+        }
         this.popVarScope()
-        iv2n = this.nextTmp()
-        this.emit(iv2n + " = add i64 " + iv2 + ", 1")
-        this.emit("store i64 " + iv2n + ", ptr " + ip)
-        this.emit("br label %" + lc2)
-        this.body.append(le2 + ":\n")
+        this.emit("br label %" + lnext)
+
+        this.body.append(lnext + ":\n")
+        iv2 = this.nextTmp()
+        this.emit(iv2 + " = add i64 " + iv + ", 1")
+        this.emit("store i64 " + iv2 + ", ptr " + ip)
+        this.emit("br label %" + lc)
+
+        this.body.append(le + ":\n")
         this.lastType = "List<" + selT + ">"
         return outList
     }
@@ -15071,6 +17052,10 @@ entry:
         recvOptHas = this.lastOptHasVal
         m = this.canonName(n.s1)
         rn = this.p.nodes[n.a]
+
+        if this.tc.isUpQueryGroup(rt) {
+            return this.emitUpQueryGroupMethod(n, recv, rt)
+        }
 
         # Primitive & conversion chaining (only on non-class types so user methods like Codegen.to_float work cleanly)
         if !this.tc.clsIds.has(this.stripOpt(rt)) {

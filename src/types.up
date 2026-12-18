@@ -659,6 +659,7 @@ class TypeChecker {
     monoClsMap: Map<str, str>
     pendingMonoFuncs: List<int>
     pendingMonoClasses: List<int>
+    upqueryProviders: Map<str, str>
 
     func init(p: Parser) {
         this.p = p
@@ -715,6 +716,7 @@ class TypeChecker {
         this.monoClsMap = Map<str, str>()
         this.pendingMonoFuncs = List<int>()
         this.pendingMonoClasses = List<int>()
+        this.upqueryProviders = Map<str, str>()
         this.lambdaCounter = 0
         this.expectedFnHint = ""
         this.expectedTypeHint = ""
@@ -875,6 +877,102 @@ class TypeChecker {
         return b.slice(4, len(b) - 1).trim()
     }
 
+    func isUpQueryGroup(t: str) -> bool {
+        b = this.stripOpt(this.stripFrozen(t))
+        return b.startsWith("UpQueryGroup<") && b.endsWith(">")
+    }
+
+    func upqueryGroupKeyType(t: str) -> str {
+        b = this.stripOpt(this.stripFrozen(t))
+        if !b.startsWith("UpQueryGroup<") || !b.endsWith(">") { return "int" }
+        inner = b.slice(13, len(b) - 1)
+        parts = this.splitTopLevel(inner, ",")
+        if len(parts) >= 1 { return parts[0].trim() }
+        return "int"
+    }
+
+    func upqueryGroupItemType(t: str) -> str {
+        b = this.stripOpt(this.stripFrozen(t))
+        if !b.startsWith("UpQueryGroup<") || !b.endsWith(">") { return "int" }
+        inner = b.slice(13, len(b) - 1)
+        parts = this.splitTopLevel(inner, ",")
+        if len(parts) >= 2 { return parts[1].trim() }
+        return "int"
+    }
+
+    func isUpQueryProvider(srcT: str) -> bool {
+        b = this.stripOpt(this.stripFrozen(srcT))
+        if b == "" || b == "unknown" || b.startsWith("List<") || b.startsWith("Array[") || b.startsWith("Span<") || b.startsWith("Map<") || b.startsWith("Set<") {
+            return false
+        }
+        base = b
+        lt = b.indexOf("<")
+        if lt > 0 && b.endsWith(">") { base = b.slice(0, lt) }
+        cls = this.resolveCls(b)
+        if this.upqueryProviders.has(base) || this.upqueryProviders.has(cls) { return true }
+        if this.clsIds.has(cls) {
+            if this.findClassMethodKey(cls, "upqueryBegin") != "" { return true }
+            if this.findClassMethodKey(cls, "upqueryPlan") != "" { return true }
+            if this.findClassMethodKey(cls, "upquerySelect") != "" { return true }
+        }
+        return false
+    }
+
+    func upqueryProviderElemType(srcT: str) -> str {
+        b = this.stripOpt(this.stripFrozen(srcT))
+        lt = b.indexOf("<")
+        if lt > 0 && b.endsWith(">") {
+            inner = b.slice(lt + 1, len(b) - 1)
+            parts = this.splitTopLevel(inner, ",")
+            if len(parts) >= 1 && parts[0].trim() != "" {
+                return parts[0].trim()
+            }
+        }
+        cls = this.resolveCls(b)
+        if this.upqueryProviders.has(b) && this.upqueryProviders[b] != "" {
+            return this.upqueryProviders[b]
+        }
+        if this.upqueryProviders.has(cls) && this.upqueryProviders[cls] != "" {
+            return this.upqueryProviders[cls]
+        }
+        if this.clsIds.has(cls) {
+            ekey = this.findClassMethodKey(cls, "upqueryElem")
+            if ekey != "" && this.fnRets.has(ekey) { return this.fnRets[ekey] }
+        }
+        return "int"
+    }
+
+    func upquerySourceElemType(srcT: str) -> str {
+        if this.isUpQueryProvider(srcT) {
+            return this.upqueryProviderElemType(srcT)
+        }
+        return this.arrayElemType(srcT)
+    }
+
+    func upqueryProviderBuilderType(srcT: str) -> str {
+        cls = this.resolveCls(srcT)
+        if this.clsIds.has(cls) {
+            bkey = this.findClassMethodKey(cls, "upqueryBegin")
+            if bkey != "" && this.fnRets.has(bkey) { return this.fnRets[bkey] }
+        }
+        return this.stripOpt(this.stripFrozen(srcT))
+    }
+
+    func upqueryProviderRetType(srcT: str, selT: str) -> str {
+        bTy = this.upqueryProviderBuilderType(srcT)
+        bCls = this.resolveCls(bTy)
+        if this.clsIds.has(bCls) {
+            skey = this.findClassMethodKey(bCls, "upquerySelect")
+            if skey != "" && this.fnRets.has(skey) { return this.fnRets[skey] }
+        }
+        cls = this.resolveCls(srcT)
+        if this.clsIds.has(cls) {
+            pkey = this.findClassMethodKey(cls, "upqueryPlan")
+            if pkey != "" && this.fnRets.has(pkey) { return this.fnRets[pkey] }
+        }
+        return "List<" + selT + ">"
+    }
+
     func isTupleType(t: str) -> bool {
         b = this.stripOpt(this.stripFrozen(t))
         return len(b) >= 3 && b.startsWith("(") && b.endsWith(")") && !b.startsWith("fn(")
@@ -983,6 +1081,35 @@ class TypeChecker {
                 et = this.subTypeStr(t.slice(6, bar), sub)
                 return "Array[" + et + t.slice(bar, len(t))
             }
+        }
+        if t.startsWith("fn(") {
+            arrow = t.indexOf(")->")
+            if arrow >= 3 {
+                pInner = t.slice(3, arrow)
+                retPart = this.subTypeStr(t.slice(arrow + 3, len(t)), sub)
+                sbF = StrBuf()
+                sbF.append("fn(")
+                if pInner != "" {
+                    fparts = this.splitTopLevel(pInner, ",")
+                    for fi in range(len(fparts)) {
+                        if fi > 0 { sbF.append(",") }
+                        sbF.append(this.subTypeStr(fparts[fi], sub))
+                    }
+                }
+                sbF.append(")->" + retPart)
+                return sbF.str()
+            }
+        }
+        if t.startsWith("(") && t.endsWith(")") && len(t) >= 3 {
+            tparts = this.splitTopLevel(t.slice(1, len(t) - 1), ",")
+            sbT = StrBuf()
+            sbT.append("(")
+            for ti in range(len(tparts)) {
+                if ti > 0 { sbT.append(",") }
+                sbT.append(this.subTypeStr(tparts[ti], sub))
+            }
+            sbT.append(")")
+            return sbT.str()
         }
         return t
     }
@@ -1213,6 +1340,9 @@ class TypeChecker {
         fullKey = baseName + "<" + joined + ">"
         if this.monoClsMap.has(fullKey) { return this.monoClsMap[fullKey] }
         this.monoClsMap[fullKey] = mangled
+        if this.upqueryProviders.has(baseName) && len(targs) >= 1 {
+            this.upqueryProviders[mangled] = targs[0]
+        }
         sub[baseName] = mangled
         sub[fullKey] = mangled
         tmplCid = this.genClsNodeIds[baseName]
@@ -2884,15 +3014,31 @@ class TypeChecker {
             this.fnLines[tn.s1] = tn.line
             this.fnFiles[tn.s1] = tn.file
         }
-        # 2b. Register @c.extern, @c.callback, and @c.struct annotations
+        # 2b. Register @c.extern, @c.callback, @c.struct, and @upqueryProvider annotations
         for i in range(len(this.p.annotations)) {
             an = this.p.nodes[this.p.annotations[i]]
             aname = an.s1
-            if aname != "c.extern" && aname != "c.callback" && aname != "c.struct" { continue }
+            if aname != "c.extern" && aname != "c.callback" && aname != "c.struct" && aname != "upqueryProvider" { continue }
             parts = an.s2.split("|")
             if len(parts) < 3 { continue }
             tkind = parts[0]
             target = parts[2]
+            if aname == "upqueryProvider" && tkind == "class" {
+                elemSpec = ""
+                for k in range(len(an.slist)) {
+                    ak = an.slist[k]
+                    av = an.tlist[k]
+                    rawVal = av
+                    if len(av) >= 2 && av.byteAt(1) == 58 {
+                        rawVal = av.readN(2, len(av) - 2).toStr()
+                    }
+                    if ak == "" || ak == "elem" || ak == "model" {
+                        elemSpec = rawVal
+                    }
+                }
+                this.upqueryProviders[target] = elemSpec
+                continue
+            }
             if aname == "c.extern" && tkind == "func" {
                 libSpec = ""
                 symName = target
@@ -4197,6 +4343,9 @@ class TypeChecker {
             isListLike = rt.startsWith("List<") || rt.startsWith("Array[")
             listEt = ""
             if isListLike { listEt = this.arrayElemType(rt) }
+            isUqGrp = this.isUpQueryGroup(rt)
+            uqGrpItemT = ""
+            if isUqGrp { uqGrpItemT = this.upqueryGroupItemType(rt) }
             for i in range(len(n.kids)) {
                 prevH = this.expectedFnHint
                 prevTH = this.expectedTypeHint
@@ -4215,10 +4364,34 @@ class TypeChecker {
                     this.expectedFnHint = "fn(" + listEt + ")->nil"
                 } else if isListLike && i == 1 && (m == "reduce" || m == "fold") && len(argTypes) >= 1 {
                     this.expectedFnHint = "fn(" + argTypes[0] + "," + listEt + ")->" + argTypes[0]
+                } else if isUqGrp && i == 0 && (m == "sum" || m == "avg" || m == "min" || m == "max" || m == "count") {
+                    this.expectedFnHint = "fn(" + uqGrpItemT + ")->?"
                 }
                 argTypes.push(this.inferExpr(n.kids[i]))
                 this.expectedFnHint = prevH
                 this.expectedTypeHint = prevTH
+            }
+            if isUqGrp {
+                if m == "count" { return "int" }
+                if m == "items" { return "List<" + uqGrpItemT + ">" }
+                if m == "avg" { return "float" }
+                if m == "sum" {
+                    if len(argTypes) == 1 && upIsFnType(argTypes[0]) {
+                        sr = this.stripOpt(upFnRetType(argTypes[0]))
+                        if upIsFloatType(sr) { return "float" }
+                        return "int"
+                    }
+                    if upIsFloatType(this.stripOpt(uqGrpItemT)) { return "float" }
+                    return "int"
+                }
+                if m == "min" || m == "max" {
+                    if len(argTypes) == 1 && upIsFnType(argTypes[0]) {
+                        return upFnRetType(argTypes[0])
+                    }
+                    return uqGrpItemT
+                }
+                this.addErrNode("E_UNDEFINED_METHOD", "UpQueryGroup has no method '" + n.s1 + "'", "available methods: count(), items(), sum(...), avg(...), min(...), max(...)", n)
+                return "unknown"
             }
             if isListLike {
                 if m == "filter" && len(argTypes) == 1 { return "List<" + listEt + ">" }
@@ -4787,6 +4960,11 @@ class TypeChecker {
         }
         if n.kind == NodeKind.Field {
             ot = this.stripOpt(this.stripFrozen(this.inferExpr(n.a)))
+            if this.isUpQueryGroup(ot) {
+                if n.s1 == "key" { return this.upqueryGroupKeyType(ot) }
+                this.addErrNode("E_UNDEFINED_FIELD", "UpQueryGroup has no field '" + n.s1 + "'", "use `.key`, `.count()`, `.items()`, `.sum(...)`, `.avg(...)`, `.min(...)`, or `.max(...)`", n)
+                return "unknown"
+            }
             if ot == "Error" && n.s1 == "message" { return "str" }
             if this.enumIsStr.has(ot) {
                 ek = ot + "." + n.s1
@@ -4870,15 +5048,104 @@ class TypeChecker {
         }
         if n.kind == NodeKind.UpQuery {
             srcT = this.stripFrozen(this.inferExpr(n.a))
-            elemT = this.arrayElemType(srcT)
+            isProv = this.isUpQueryProvider(srcT)
+            elemT = this.upquerySourceElemType(srcT)
             this.pushScope()
             this.bindVarAt(n.s1, elemT, n.file, n.line, n.col)
-            if n.b >= 0 { this.inferExpr(n.b) }
-            if len(n.kids) >= 1 && n.kids[0] >= 0 { this.inferExpr(n.kids[0]) }
-            if len(n.kids) >= 2 && n.kids[1] >= 0 { this.inferExpr(n.kids[1]) }
-            if len(n.kids) >= 3 && n.kids[2] >= 0 { this.inferExpr(n.kids[2]) }
+
+            # 1. Process join / left join / cross join clauses
+            hasGroup = false
+            groupNodeId = -1
+            havingNodeId = -1
+            orderNodes = List<int>()
+            for ci in range(3, len(n.kids)) {
+                clId = n.kids[ci]
+                if clId < 0 { continue }
+                cl = this.p.nodes[clId]
+                if cl.kind != NodeKind.UpQueryClause { continue }
+                if cl.s1 == "join" || cl.s1 == "left_join" || cl.s1 == "cross_join" {
+                    jSrcT = this.stripFrozen(this.inferExpr(cl.a))
+                    jElemT = this.upquerySourceElemType(jSrcT)
+                    if cl.s1 == "left_join" {
+                        # Inside `on`, the candidate right row is non-optional; afterwards it becomes T?
+                        this.pushScope()
+                        this.bindVarAt(cl.s2, jElemT, cl.file, cl.line, cl.col)
+                        if cl.b >= 0 {
+                            onT = this.inferExpr(cl.b)
+                            this.checkCondType(onT, this.p.nodes[cl.b], true, "join on")
+                        }
+                        this.popScope()
+                        this.bindVarAt(cl.s2, this.makeOpt(jElemT), cl.file, cl.line, cl.col)
+                    } else {
+                        this.bindVarAt(cl.s2, jElemT, cl.file, cl.line, cl.col)
+                        if cl.b >= 0 {
+                            onT = this.inferExpr(cl.b)
+                            this.checkCondType(onT, this.p.nodes[cl.b], true, "join on")
+                        }
+                    }
+                } else if cl.s1 == "group" {
+                    hasGroup = true
+                    groupNodeId = clId
+                } else if cl.s1 == "having" {
+                    havingNodeId = clId
+                } else if cl.s1 == "orderby" {
+                    orderNodes.push(clId)
+                }
+            }
+
+            # 2. where clause
+            if n.b >= 0 {
+                wT = this.inferExpr(n.b)
+                this.checkCondType(wT, this.p.nodes[n.b], true, "where")
+            }
+
+            # 3. group / groupby + having clauses
+            if hasGroup && groupNodeId >= 0 {
+                gcl = this.p.nodes[groupNodeId]
+                gKeyT = this.inferExpr(gcl.b)
+                gItemT = elemT
+                if gcl.a >= 0 { gItemT = this.inferExpr(gcl.a) }
+                this.pushScope()
+                this.bindVarAt(gcl.s2, "UpQueryGroup<" + gKeyT + "," + gItemT + ">", gcl.file, gcl.line, gcl.col)
+            }
+            if havingNodeId >= 0 {
+                hcl = this.p.nodes[havingNodeId]
+                if !hasGroup {
+                    this.addErrNode("E_TYPE_MISMATCH", "'having' clause requires a 'group ... by ... into <g>' or 'groupby ... into <g>' clause", "add a group clause before `having`, or use `where` for row filtering", hcl)
+                }
+                if hcl.a >= 0 {
+                    hT = this.inferExpr(hcl.a)
+                    this.checkCondType(hT, this.p.nodes[hcl.a], true, "having")
+                }
+            }
+
+            # 4. orderby, skip, take, select
+            if len(orderNodes) > 0 {
+                for oi in range(len(orderNodes)) {
+                    ocl = this.p.nodes[orderNodes[oi]]
+                    if ocl.a >= 0 { this.inferExpr(ocl.a) }
+                }
+            } else if len(n.kids) >= 1 && n.kids[0] >= 0 {
+                this.inferExpr(n.kids[0])
+            }
+            if len(n.kids) >= 2 && n.kids[1] >= 0 {
+                skT = this.inferExpr(n.kids[1])
+                if !upIsIntType(this.stripOpt(this.stripFrozen(skT))) && skT != "unknown" {
+                    this.addErrNode("E_TYPE_MISMATCH", "'skip' expects int, got " + skT, "pass an integer count to `skip`", this.p.nodes[n.kids[1]])
+                }
+            }
+            if len(n.kids) >= 3 && n.kids[2] >= 0 {
+                tkT = this.inferExpr(n.kids[2])
+                if !upIsIntType(this.stripOpt(this.stripFrozen(tkT))) && tkT != "unknown" {
+                    this.addErrNode("E_TYPE_MISMATCH", "'take' expects int, got " + tkT, "pass an integer count to `take`", this.p.nodes[n.kids[2]])
+                }
+            }
             selT = this.inferExpr(n.c)
+            if hasGroup && groupNodeId >= 0 { this.popScope() }
             this.popScope()
+            if isProv {
+                return this.upqueryProviderRetType(srcT, selT)
+            }
             return "List<" + selT + ">"
         }
         if n.kind == NodeKind.OptField {

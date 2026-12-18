@@ -2114,7 +2114,10 @@ class Parser {
             this.inCondHeader = prevCondM
             return midM
         }
-        # SQL-like upquery expression: from x in xs [where cond] [orderby key [asc|desc]] [skip n] [take n] select proj
+        # SQL-like upquery expression:
+        # from x in xs [from/join/left join/cross join ...] [where cond]
+        #   [group item by key into g | groupby key into g] [having cond]
+        #   [orderby k1 [asc|desc], ...] [distinct] [skip n] [take n] select [distinct] proj
         if t.kind == TokKind.KwFrom {
             this.adv()
             vname = this.expect(TokKind.Ident).val
@@ -2125,17 +2128,157 @@ class Parser {
             orderDir = "asc"
             skipE = -1
             takeE = -1
+            isDistinct = false
+            hasExt = false
+            clauses = List<int>()
+
+            # Optional joins / secondary from clauses
+            while true {
+                ct = this.cur()
+                if ct.kind == TokKind.KwFrom {
+                    this.adv()
+                    jv = this.expect(TokKind.Ident).val
+                    this.expect(TokKind.KwIn)
+                    jsrc = this.parseExpr()
+                    cid = this.addNode(NodeKind.UpQueryClause, "cross_join", jv, 0, jsrc, -1, -1, ct.line, ct.file)
+                    clauses.push(cid)
+                    hasExt = true
+                    continue
+                }
+                if ct.kind == TokKind.Ident && ct.val == "cross" && this.peek(1).kind == TokKind.Ident && this.peek(1).val == "join" {
+                    this.adv()
+                    this.adv()
+                    jv = this.expect(TokKind.Ident).val
+                    this.expect(TokKind.KwIn)
+                    jsrc = this.parseExpr()
+                    cid = this.addNode(NodeKind.UpQueryClause, "cross_join", jv, 0, jsrc, -1, -1, ct.line, ct.file)
+                    clauses.push(cid)
+                    hasExt = true
+                    continue
+                }
+                if ct.kind == TokKind.Ident && ct.val == "left" && this.peek(1).kind == TokKind.Ident && this.peek(1).val == "join" {
+                    this.adv()
+                    this.adv()
+                    jv = this.expect(TokKind.Ident).val
+                    this.expect(TokKind.KwIn)
+                    jsrc = this.parseExpr()
+                    onE = -1
+                    if this.cur().kind == TokKind.Ident && this.cur().val == "on" {
+                        this.adv()
+                        onE = this.parseExpr()
+                    } else {
+                        this.addErr("E_PARSE", "expected 'on' in left join clause", "write `left join " + jv + " in <src> on <cond>`", this.cur())
+                    }
+                    cid = this.addNode(NodeKind.UpQueryClause, "left_join", jv, 0, jsrc, onE, -1, ct.line, ct.file)
+                    clauses.push(cid)
+                    hasExt = true
+                    continue
+                }
+                if ct.kind == TokKind.Ident && ct.val == "join" {
+                    this.adv()
+                    jv = this.expect(TokKind.Ident).val
+                    this.expect(TokKind.KwIn)
+                    jsrc = this.parseExpr()
+                    onE = -1
+                    if this.cur().kind == TokKind.Ident && this.cur().val == "on" {
+                        this.adv()
+                        onE = this.parseExpr()
+                    } else {
+                        this.addErr("E_PARSE", "expected 'on' in join clause", "write `join " + jv + " in <src> on <cond>` or use `cross join`", this.cur())
+                    }
+                    cid = this.addNode(NodeKind.UpQueryClause, "join", jv, 0, jsrc, onE, -1, ct.line, ct.file)
+                    clauses.push(cid)
+                    hasExt = true
+                    continue
+                }
+                break
+            }
+
             if this.cur().kind == TokKind.KwWhere {
                 this.adv()
                 whereE = this.parseExpr()
             }
-            if this.cur().kind == TokKind.Ident && this.cur().val == "orderby" {
-                this.adv()
-                orderE = this.parseExpr()
-                if this.cur().kind == TokKind.Ident && (this.cur().val == "asc" || this.cur().val == "desc") {
-                    orderDir = this.adv().val
+
+            # Optional group / groupby clause
+            if this.cur().kind == TokKind.Ident && this.cur().val == "group" {
+                gt = this.adv()
+                gItem = this.parseExpr()
+                if this.cur().kind == TokKind.Ident && this.cur().val == "by" {
+                    this.adv()
+                } else {
+                    this.addErr("E_PARSE", "expected 'by' after 'group <expr>'", "write `group <item> by <key> into <g>`", this.cur())
                 }
+                gKey = this.parseExpr()
+                gVar = "g"
+                if this.cur().kind == TokKind.Ident && this.cur().val == "into" {
+                    this.adv()
+                    gVar = this.expect(TokKind.Ident).val
+                } else {
+                    this.addErr("E_PARSE", "expected 'into <name>' after 'group ... by <key>'", "write `group <item> by <key> into g`", this.cur())
+                }
+                cid = this.addNode(NodeKind.UpQueryClause, "group", gVar, 0, gItem, gKey, -1, gt.line, gt.file)
+                clauses.push(cid)
+                hasExt = true
+            } else if this.cur().kind == TokKind.Ident && this.cur().val == "groupby" {
+                gt = this.adv()
+                gKey = this.parseExpr()
+                gVar = "g"
+                if this.cur().kind == TokKind.Ident && this.cur().val == "into" {
+                    this.adv()
+                    gVar = this.expect(TokKind.Ident).val
+                } else {
+                    this.addErr("E_PARSE", "expected 'into <name>' after 'groupby <key>'", "write `groupby <key> into g`", this.cur())
+                }
+                cid = this.addNode(NodeKind.UpQueryClause, "group", gVar, 0, -1, gKey, -1, gt.line, gt.file)
+                clauses.push(cid)
+                hasExt = true
             }
+
+            if this.cur().kind == TokKind.Ident && this.cur().val == "having" {
+                ht = this.adv()
+                havE = this.parseExpr()
+                cid = this.addNode(NodeKind.UpQueryClause, "having", "", 0, havE, -1, -1, ht.line, ht.file)
+                clauses.push(cid)
+                hasExt = true
+            }
+
+            if this.cur().kind == TokKind.Ident && this.cur().val == "distinct" {
+                this.adv()
+                isDistinct = true
+                hasExt = true
+            }
+
+            if this.cur().kind == TokKind.Ident && this.cur().val == "orderby" {
+                ot = this.adv()
+                ordCnt = 0
+                while true {
+                    kExpr = this.parseExpr()
+                    kDir = "asc"
+                    if this.cur().kind == TokKind.Ident && (this.cur().val == "asc" || this.cur().val == "desc") {
+                        kDir = this.adv().val
+                    }
+                    if ordCnt == 0 {
+                        orderE = kExpr
+                        orderDir = kDir
+                    }
+                    cid = this.addNode(NodeKind.UpQueryClause, "orderby", kDir, ordCnt, kExpr, -1, -1, ot.line, ot.file)
+                    clauses.push(cid)
+                    ordCnt += 1
+                    if this.cur().kind == TokKind.Comma {
+                        this.adv()
+                        continue
+                    }
+                    break
+                }
+                if ordCnt > 1 { hasExt = true }
+            }
+
+            if this.cur().kind == TokKind.Ident && this.cur().val == "distinct" {
+                this.adv()
+                isDistinct = true
+                hasExt = true
+            }
+
             if this.cur().kind == TokKind.Ident && this.cur().val == "skip" {
                 this.adv()
                 skipE = this.parseExpr()
@@ -2144,16 +2287,34 @@ class Parser {
                 this.adv()
                 takeE = this.parseExpr()
             }
+
+            if this.cur().kind == TokKind.Ident && this.cur().val == "distinct" {
+                this.adv()
+                isDistinct = true
+                hasExt = true
+            }
+
             if this.cur().kind == TokKind.Ident && this.cur().val == "select" {
                 this.adv()
             } else {
                 this.addErr("E_PARSE", "expected 'select' in upquery expression", "add `select <expr>` to finish the upquery", this.cur())
             }
+            if this.cur().kind == TokKind.Ident && this.cur().val == "distinct" {
+                this.adv()
+                isDistinct = true
+                hasExt = true
+            }
             selE = this.parseExpr()
-            qid = this.addNode(NodeKind.UpQuery, vname, orderDir, 0, srcE, whereE, selE, t.line, t.file)
+            qFlags = 0
+            if isDistinct { qFlags = qFlags | 1 }
+            if hasExt { qFlags = qFlags | 2 }
+            qid = this.addNode(NodeKind.UpQuery, vname, orderDir, qFlags, srcE, whereE, selE, t.line, t.file)
             this.pushKid(qid, orderE)
             this.pushKid(qid, skipE)
             this.pushKid(qid, takeE)
+            for ci in range(len(clauses)) {
+                this.pushKid(qid, clauses[ci])
+            }
             return qid
         }
         # Function / closure literal `func(x: int) -> int { ... }` or `func(x: int) => x * 2`

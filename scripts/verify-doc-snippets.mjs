@@ -266,7 +266,7 @@ let failures = 0;
 try {
   for (const fpath of mdFiles) {
     const rel = path.relative(ROOT, fpath).replace(/\\/g, "/");
-    const txt = fs.readFileSync(fpath, "utf8");
+    const txt = fs.readFileSync(fpath, "utf8").replace(/\r\n/g, "\n");
     let idx = 0;
     for (const m of txt.matchAll(/```up\n([\s\S]*?)```/g)) {
       idx++;

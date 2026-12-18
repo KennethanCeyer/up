@@ -11,7 +11,7 @@ Complete quick-reference index for the `up` language, built-in functions, standa
 | Scope-Based Memory Model & `Weak<T>` / `readN` | [docs/concepts/memory_model.md](./concepts/memory_model.md) |
 | Concurrency (`up`/`down`, `FlowPool`, `Pipe`, `side`, `asyncio`) | [docs/concepts/concurrency.md](./concepts/concurrency.md) |
 | Type System (casting `as`/`as?`/`is`, fluid numerics, `enum`, `interface`, `Json`) | [docs/concepts/type_system.md](./concepts/type_system.md) |
-| Chaining, `upquery`, `.lazy()`, and `watch` Streams | [docs/concepts/chaining_and_upquery.md](./concepts/chaining_and_upquery.md) |
+| Chaining, `upquery` (`join`, `left join`, `cross join`, `group by`, `having`, `distinct`, `@upqueryProvider`), `.lazy()`, and `watch` Streams | [docs/concepts/chaining_and_upquery.md](./concepts/chaining_and_upquery.md) |
 | Built-ins & Core Methods | [docs/concepts/builtins.md](./concepts/builtins.md) |
 | Annotations (`@...`) & Compile-Time `reflect` | [docs/concepts/annotations.md](./concepts/annotations.md) |
 | C Interoperability (`import c`, `@c.extern`, `@c.struct`, `@c.callback`) | [docs/concepts/c_interop.md](./concepts/c_interop.md) |
