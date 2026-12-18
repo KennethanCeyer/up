@@ -1,0 +1,694 @@
+# Self-hosted up package manager: Lockfile v3 (up.lock) data model, parser, renderer, and diff engine
+
+import os
+import file
+import c
+import pkgParseUint, pkgParseSemVer, pkgSemVerCmp from pkg_semver
+import pkgStripTrailingSlash, pkgCanonPath from pkg_store
+import pkgStripTomlComment, pkgUnquote, pkgFormatTomlKey, pkgParseTomlArrayHelper from pkg_manifest
+
+class PkgLockNode {
+    id: str
+    name: str
+    version: str
+    source: str
+    repo: str
+    ref: str
+    commit: str
+    integrity: str
+    path: str
+    scope: str
+    direct: bool
+    overridden: bool
+    optional: bool
+    depAliases: List<str>
+    depTargets: List<str>
+    optDepAliases: List<str>
+    optDepTargets: List<str>
+    peerDepAliases: List<str>
+    peerDepTargets: List<str>
+
+    func init(id: str) {
+        this.id = id
+        this.name = ""
+        this.version = ""
+        this.source = ""
+        this.repo = ""
+        this.ref = ""
+        this.commit = ""
+        this.integrity = ""
+        this.path = ""
+        this.scope = "prod"
+        this.direct = false
+        this.overridden = false
+        this.optional = false
+        this.depAliases = List<str>()
+        this.depTargets = List<str>()
+        this.optDepAliases = List<str>()
+        this.optDepTargets = List<str>()
+        this.peerDepAliases = List<str>()
+        this.peerDepTargets = List<str>()
+    }
+
+    func setDep(alias: str, targetId: str) -> nil {
+        for i in range(len(this.depAliases)) {
+            if this.depAliases[i] == alias {
+                this.depTargets[i] = targetId
+                return
+            }
+        }
+        this.depAliases.push(alias)
+        this.depTargets.push(targetId)
+    }
+
+    func setOptDep(alias: str, targetId: str) -> nil {
+        for i in range(len(this.optDepAliases)) {
+            if this.optDepAliases[i] == alias {
+                this.optDepTargets[i] = targetId
+                return
+            }
+        }
+        this.optDepAliases.push(alias)
+        this.optDepTargets.push(targetId)
+    }
+
+    func setPeerDep(alias: str, targetId: str) -> nil {
+        for i in range(len(this.peerDepAliases)) {
+            if this.peerDepAliases[i] == alias {
+                this.peerDepTargets[i] = targetId
+                return
+            }
+        }
+        this.peerDepAliases.push(alias)
+        this.peerDepTargets.push(targetId)
+    }
+
+    func getDep(alias: str) -> str {
+        for i in range(len(this.depAliases)) {
+            if this.depAliases[i] == alias { return this.depTargets[i] }
+        }
+        for i in range(len(this.optDepAliases)) {
+            if this.optDepAliases[i] == alias { return this.optDepTargets[i] }
+        }
+        for i in range(len(this.peerDepAliases)) {
+            if this.peerDepAliases[i] == alias { return this.peerDepTargets[i] }
+        }
+        return ""
+    }
+}
+
+class PkgLockData {
+    version: int
+    manifestHash: str
+    strategy: str
+    rootName: str
+    rootVersion: str
+    rootDeps: Map<str, str>
+    rootProdDeps: Map<str, str>
+    rootDevDeps: Map<str, str>
+    rootOptDeps: Map<str, str>
+    rootPeerDeps: Map<str, str>
+    rootWorkspaceMembers: Map<str, str>
+    overrides: Map<str, str>
+    nodes: List<PkgLockNode>
+    idToIdx: Map<str, int>
+    pathToId: Map<str, str>
+    exists: bool
+
+    func init() {
+        this.version = 3
+        this.manifestHash = ""
+        this.strategy = "highest"
+        this.rootName = ""
+        this.rootVersion = "0.1.0"
+        this.rootDeps = Map<str, str>()
+        this.rootProdDeps = Map<str, str>()
+        this.rootDevDeps = Map<str, str>()
+        this.rootOptDeps = Map<str, str>()
+        this.rootPeerDeps = Map<str, str>()
+        this.rootWorkspaceMembers = Map<str, str>()
+        this.overrides = Map<str, str>()
+        this.nodes = List<PkgLockNode>()
+        this.idToIdx = Map<str, int>()
+        this.pathToId = Map<str, str>()
+        this.exists = false
+    }
+
+    func addNode(n: PkgLockNode) -> int {
+        idx = len(this.nodes)
+        this.nodes.push(n)
+        this.idToIdx[n.id] = idx
+        if n.path != "" {
+            if pkgIsCleanAbsPath(n.path) {
+                this.pathToId[pkgStripTrailingSlash(n.path)] = n.id
+            } else {
+                this.pathToId[pkgCanonPath(n.path)] = n.id
+            }
+        }
+        return idx
+    }
+
+    func getNodeIdx(id: str) -> int {
+        if !this.idToIdx.has(id) { return -1 }
+        return this.idToIdx[id]
+    }
+}
+
+func pkgParseTomlStringArray(rawVal: str) -> List<str> {
+    return pkgParseTomlArrayHelper(rawVal)
+}
+
+func pkgParseEdgeArrayIntoMap(vRaw: str, outMap: Map<str, str>, alsoAll: Map<str, str>) -> nil {
+    arr = pkgParseTomlStringArray(vRaw)
+    for ai in range(len(arr)) {
+        entry = arr[ai]
+        sp = entry.indexOf("=")
+        if sp > 0 {
+            ak = entry.readN(0, sp).toStr().trim()
+            av = entry.readN(sp + 1, len(entry) - sp - 1).toStr().trim()
+            if ak != "" && av != "" {
+                outMap[ak] = av
+                alsoAll[ak] = av
+            }
+        }
+    }
+}
+
+func pkgIsCleanAbsPath(p: str) -> bool {
+    if !p.startsWith("/") { return false }
+    if p.contains("/./") || p.contains("/../") || p.contains("//") { return false }
+    if p.endsWith("/.") || p.endsWith("/..") { return false }
+    return true
+}
+
+func pkgReadLockfile(lockPath: str) -> PkgLockData {
+    return pkgReadLockfileOpts(lockPath, true)
+}
+
+func pkgReadLockfileOpts(lockPath: str, buildPathIndex: bool) -> PkgLockData {
+    ld = PkgLockData()
+    if !file.exists(lockPath) { return ld }
+    raw = file.readAll(lockPath)
+    ld.exists = true
+    ld.version = 2
+    rawLen = len(raw)
+    p = c.cstr(raw)
+    sec = ""
+    curIdx = -1
+    pos = 0
+    while pos < rawLen {
+        lineStart = pos
+        while pos < rawLen && p.readU8(pos) != 10 { pos += 1 }
+        lineEnd = pos
+        if pos < rawLen && p.readU8(pos) == 10 { pos += 1 }
+        if lineEnd > lineStart && p.readU8(lineEnd - 1) == 13 { lineEnd -= 1 }
+        # Skip leading & trailing whitespace in O(1) via raw Ptr (zero strlen!)
+        while lineStart < lineEnd && (p.readU8(lineStart) == 32 || p.readU8(lineStart) == 9) { lineStart += 1 }
+        while lineEnd > lineStart && (p.readU8(lineEnd - 1) == 32 || p.readU8(lineEnd - 1) == 9) { lineEnd -= 1 }
+        if lineStart >= lineEnd { continue }
+        firstB = p.readU8(lineStart)
+        if firstB == 35 { continue }
+        if firstB == 91 {
+            sLen = lineEnd - lineStart
+            if sLen == 11 && p.readU8(lineStart + 1) == 91 && p.readU8(lineStart + 2) == 112 && p.readU8(lineEnd - 1) == 93 {
+                sec = "package"
+                curIdx = len(ld.nodes)
+                ld.nodes.push(PkgLockNode(""))
+                continue
+            }
+            if sLen == 6 && p.readU8(lineStart + 1) == 114 && p.readU8(lineEnd - 1) == 93 {
+                sec = "root"
+                curIdx = -1
+                continue
+            }
+            if sLen == 11 && p.readU8(lineStart + 1) == 111 && p.readU8(lineEnd - 1) == 93 {
+                sec = "overrides"
+                curIdx = -1
+                continue
+            }
+            t = p.offset(lineStart).readStrN(sLen)
+            if t.contains("#") && !t.endsWith("]") { t = pkgStripTomlComment(t).trim() }
+            if t == "[[package]]" {
+                sec = "package"
+                curIdx = len(ld.nodes)
+                ld.nodes.push(PkgLockNode(""))
+                continue
+            }
+            if t.endsWith("]") {
+                sec = t.readN(1, len(t) - 2).toStr().trim()
+                curIdx = -1
+                continue
+            }
+        }
+        # Find '=' directly on raw Ptr (zero intermediate line/Bytes/trim allocations)
+        eqPos = lineStart
+        while eqPos < lineEnd && p.readU8(eqPos) != 61 { eqPos += 1 }
+        if eqPos <= lineStart || eqPos >= lineEnd { continue }
+        kStart = lineStart
+        kEnd = eqPos
+        while kEnd > kStart && (p.readU8(kEnd - 1) == 32 || p.readU8(kEnd - 1) == 9) { kEnd -= 1 }
+        if kEnd <= kStart { continue }
+        vStart = eqPos + 1
+        while vStart < lineEnd && (p.readU8(vStart) == 32 || p.readU8(vStart) == 9) { vStart += 1 }
+        vEnd = lineEnd
+        kLen = kEnd - kStart
+        kb0 = p.readU8(kStart)
+
+        # Zero-alloc fast path for [[package]] entries (all 16 keys have unique (kLen, kb0))
+        if sec == "package" && curIdx >= 0 && vStart < vEnd {
+            if kb0 == 34 && kLen >= 2 && p.readU8(kEnd - 1) == 34 {
+                kStart += 1
+                kEnd -= 1
+                kLen = kEnd - kStart
+                kb0 = p.readU8(kStart)
+            }
+            n = ld.nodes[curIdx]
+            vb0 = p.readU8(vStart)
+            if (kLen == 6 && kb0 == 100) || (kLen == 10 && kb0 == 111) || (kLen == 8 && kb0 == 111) {
+                bv = (vb0 == 116)
+                if kLen == 6 { n.direct = bv }
+                else if kLen == 10 { n.overridden = bv }
+                else { n.optional = bv }
+                continue
+            }
+            if vb0 == 91 && p.readU8(vEnd - 1) == 93 && ((kLen == 12 && kb0 == 100) || (kLen == 21 && kb0 == 111) || (kLen == 17 && kb0 == 112)) {
+                ai = vStart + 1
+                aEnd = vEnd - 1
+                while ai < aEnd {
+                    while ai < aEnd && p.readU8(ai) != 34 { ai += 1 }
+                    if ai >= aEnd { break }
+                    s0 = ai + 1
+                    ai = s0
+                    eqP = -1
+                    while ai < aEnd && p.readU8(ai) != 34 {
+                        if eqP < 0 && p.readU8(ai) == 61 { eqP = ai }
+                        ai += 1
+                    }
+                    if eqP > s0 && eqP < ai - 1 {
+                        akS = s0
+                        akE = eqP
+                        while akS < akE && (p.readU8(akS) == 32 || p.readU8(akS) == 9) { akS += 1 }
+                        while akE > akS && (p.readU8(akE - 1) == 32 || p.readU8(akE - 1) == 9) { akE -= 1 }
+                        avS = eqP + 1
+                        avE = ai
+                        while avS < avE && (p.readU8(avS) == 32 || p.readU8(avS) == 9) { avS += 1 }
+                        while avE > avS && (p.readU8(avE - 1) == 32 || p.readU8(avE - 1) == 9) { avE -= 1 }
+                        if akE > akS && avE > avS {
+                            ak = p.offset(akS).readStrN(akE - akS)
+                            av = p.offset(avS).readStrN(avE - avS)
+                            if kLen == 12 { n.setDep(ak, av) }
+                            else if kLen == 21 { n.setOptDep(ak, av) }
+                            else { n.setPeerDep(ak, av) }
+                        }
+                    }
+                    ai += 1
+                }
+                continue
+            }
+            isCleanQ = false
+            vStr = ""
+            vRaw = ""
+            if vb0 == 34 && vEnd - vStart >= 2 && p.readU8(vEnd - 1) == 34 {
+                hasEsc = false
+                qi = vStart + 1
+                while qi < vEnd - 1 {
+                    qb = p.readU8(qi)
+                    if qb == 92 || qb == 34 { hasEsc = true; break }
+                    qi += 1
+                }
+                if !hasEsc {
+                    isCleanQ = true
+                    vStr = p.offset(vStart + 1).readStrN(vEnd - vStart - 2)
+                }
+            }
+            if !isCleanQ {
+                vRaw = p.offset(vStart).readStrN(vEnd - vStart)
+                if vRaw.contains("#") && !vRaw.endsWith("\"") && !vRaw.endsWith("]") {
+                    vRaw = pkgStripTomlComment(vRaw).trim()
+                }
+                if vRaw.startsWith("[") && !vRaw.endsWith("]") {
+                    while pos < rawLen && !vRaw.endsWith("]") {
+                        nStart = pos
+                        while pos < rawLen && p.readU8(pos) != 10 { pos += 1 }
+                        nEnd = pos
+                        if pos < rawLen && p.readU8(pos) == 10 { pos += 1 }
+                        nxt = pkgStripTomlComment(p.offset(nStart).readStrN(nEnd - nStart)).trim()
+                        if nxt != "" { vRaw = vRaw + " " + nxt }
+                    }
+                }
+                vStr = pkgUnquote(vRaw)
+            }
+            if kLen == 2 && kb0 == 105 { n.id = vStr }
+            else if kLen == 4 && kb0 == 110 { n.name = vStr }
+            else if kLen == 7 && kb0 == 118 { n.version = vStr }
+            else if kLen == 6 && kb0 == 115 { n.source = vStr }
+            else if kLen == 4 && kb0 == 114 { n.repo = vStr }
+            else if kLen == 3 && kb0 == 114 { n.ref = vStr }
+            else if kLen == 6 && kb0 == 99 { n.commit = vStr }
+            else if kLen == 9 && kb0 == 105 { n.integrity = vStr }
+            else if kLen == 4 && kb0 == 112 { n.path = vStr }
+            else if kLen == 5 && kb0 == 115 { n.scope = vStr }
+            else if !isCleanQ && ((kLen == 12 && kb0 == 100) || (kLen == 21 && kb0 == 111) || (kLen == 17 && kb0 == 112)) {
+                arr = pkgParseTomlStringArray(vRaw)
+                for ai in range(len(arr)) {
+                    entry = arr[ai]
+                    sp = entry.indexOf("=")
+                    if sp > 0 {
+                        ak = entry.readN(0, sp).toStr().trim()
+                        av = entry.readN(sp + 1, len(entry) - sp - 1).toStr().trim()
+                        if ak != "" && av != "" {
+                            if kLen == 12 { n.setDep(ak, av) }
+                            else if kLen == 21 { n.setOptDep(ak, av) }
+                            else { n.setPeerDep(ak, av) }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        k = ""
+        if kb0 == 34 && kLen >= 2 && p.readU8(kEnd - 1) == 34 {
+            k = pkgUnquote(p.offset(kStart).readStrN(kLen))
+        } else {
+            k = p.offset(kStart).readStrN(kLen)
+        }
+        vRaw = p.offset(vStart).readStrN(vEnd - vStart)
+        if vRaw.contains("#") && !vRaw.endsWith("\"") && !vRaw.endsWith("]") {
+            vRaw = pkgStripTomlComment(vRaw).trim()
+        }
+        if vRaw.startsWith("[") && !vRaw.endsWith("]") {
+            while pos < rawLen && !vRaw.endsWith("]") {
+                nStart = pos
+                while pos < rawLen && p.readU8(pos) != 10 { pos += 1 }
+                nEnd = pos
+                if pos < rawLen && p.readU8(pos) == 10 { pos += 1 }
+                nxt = pkgStripTomlComment(p.offset(nStart).readStrN(nEnd - nStart)).trim()
+                if nxt != "" { vRaw = vRaw + " " + nxt }
+            }
+        }
+        vStr = pkgUnquote(vRaw)
+        if sec == "" {
+            if k == "lockfile_version" || k == "version" {
+                vv = pkgParseUint(vRaw)
+                if vv > 0 { ld.version = vv }
+            } else if k == "manifest_hash" {
+                ld.manifestHash = vStr
+            } else if k == "resolution_strategy" {
+                if vStr == "mvs" { ld.strategy = "mvs" } else { ld.strategy = "highest" }
+            }
+            continue
+        }
+        if sec == "root" {
+            if k == "name" { ld.rootName = vStr }
+            else if k == "version" { ld.rootVersion = vStr }
+            else if k == "dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootProdDeps, ld.rootDeps) }
+            else if k == "dev_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootDevDeps, ld.rootDeps) }
+            else if k == "optional_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootOptDeps, ld.rootDeps) }
+            else if k == "peer_dependencies" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootPeerDeps, ld.rootDeps) }
+            else if k == "workspace_members" { pkgParseEdgeArrayIntoMap(vRaw, ld.rootWorkspaceMembers, ld.rootDeps) }
+            continue
+        }
+        if sec == "overrides" {
+            ld.overrides[k] = vStr
+            continue
+        }
+    }
+    # Finalize indices (including v1/v2 compatibility)
+    for idx in range(len(ld.nodes)) {
+        n = ld.nodes[idx]
+        if n.id == "" {
+            n.id = n.name + "@" + n.commit
+            if n.name != "" && !ld.rootDeps.has(n.name) {
+                ld.rootDeps[n.name] = n.id
+                ld.rootProdDeps[n.name] = n.id
+            }
+        }
+        ld.idToIdx[n.id] = idx
+        if buildPathIndex && n.path != "" {
+            if pkgIsCleanAbsPath(n.path) {
+                ld.pathToId[pkgStripTrailingSlash(n.path)] = n.id
+            } else {
+                ld.pathToId[pkgCanonPath(n.path)] = n.id
+            }
+        }
+    }
+    return ld
+}
+
+func pkgFormatDepsArray(aliases: List<str>, targets: List<str>) -> str {
+    pairs = List<str>()
+    for i in range(len(aliases)) {
+        pairs.push(aliases[i] + " = " + targets[i])
+    }
+    pairs.sort()
+    sb = StrBuf()
+    sb.append("[")
+    for i in range(len(pairs)) {
+        if i > 0 { sb.append(", ") }
+        sb.append("\"")
+        sb.append(pairs[i])
+        sb.append("\"")
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+func pkgFormatRootDepsArray(rootDeps: Map<str, str>) -> str {
+    ks = rootDeps.keys()
+    ks.sort()
+    sb = StrBuf()
+    sb.append("[")
+    for i in range(len(ks)) {
+        if i > 0 { sb.append(", ") }
+        sb.append("\"")
+        sb.append(ks[i])
+        sb.append(" = ")
+        sb.append(rootDeps[ks[i]])
+        sb.append("\"")
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+func pkgRenderLockfileV3(ld: PkgLockData) -> str {
+    sb = StrBuf()
+    sb.append("# Managed by up pkg. Do not edit manually.\n")
+    sb.append("lockfile_version = 3\n")
+    if ld.manifestHash != "" {
+        sb.append("manifest_hash = \"" + ld.manifestHash + "\"\n")
+    }
+    strat = ld.strategy
+    if strat == "" { strat = "highest" }
+    sb.append("resolution_strategy = \"" + strat + "\"\n\n")
+
+    rName = ld.rootName
+    if rName == "" { rName = "root" }
+    rVer = ld.rootVersion
+    if rVer == "" { rVer = "0.1.0" }
+    sb.append("[root]\nname = \"" + rName + "\"\nversion = \"" + rVer + "\"\ndependencies = " + pkgFormatRootDepsArray(ld.rootProdDeps) + "\n")
+    if len(ld.rootDevDeps.keys()) > 0 {
+        sb.append("dev_dependencies = " + pkgFormatRootDepsArray(ld.rootDevDeps) + "\n")
+    }
+    if len(ld.rootOptDeps.keys()) > 0 {
+        sb.append("optional_dependencies = " + pkgFormatRootDepsArray(ld.rootOptDeps) + "\n")
+    }
+    if len(ld.rootPeerDeps.keys()) > 0 {
+        sb.append("peer_dependencies = " + pkgFormatRootDepsArray(ld.rootPeerDeps) + "\n")
+    }
+    if len(ld.rootWorkspaceMembers.keys()) > 0 {
+        sb.append("workspace_members = " + pkgFormatRootDepsArray(ld.rootWorkspaceMembers) + "\n")
+    }
+
+    ovks = ld.overrides.keys()
+    if len(ovks) > 0 {
+        ovks.sort()
+        sb.append("\n[overrides]\n")
+        for i in range(len(ovks)) {
+            sb.append(pkgFormatTomlKey(ovks[i]) + " = \"" + ld.overrides[ovks[i]] + "\"\n")
+        }
+    }
+
+    ids = List<str>()
+    idMap = Map<str, int>()
+    for i in range(len(ld.nodes)) {
+        ids.push(ld.nodes[i].id)
+        idMap[ld.nodes[i].id] = i
+    }
+    ids.sort()
+    for i in range(len(ids)) {
+        n = ld.nodes[idMap[ids[i]]]
+        sb.append("\n[[package]]\n")
+        sb.append("id = \"" + n.id + "\"\n")
+        sb.append("name = \"" + n.name + "\"\n")
+        if n.version != "" { sb.append("version = \"" + n.version + "\"\n") }
+        sb.append("source = \"" + n.source + "\"\n")
+        if n.repo != "" { sb.append("repo = \"" + n.repo + "\"\n") }
+        if n.ref != "" { sb.append("ref = \"" + n.ref + "\"\n") }
+        if n.commit != "" { sb.append("commit = \"" + n.commit + "\"\n") }
+        if n.integrity != "" { sb.append("integrity = \"" + n.integrity + "\"\n") }
+        sb.append("path = \"" + n.path + "\"\n")
+        sc = n.scope
+        if sc == "" { sc = "prod" }
+        sb.append("scope = \"" + sc + "\"\n")
+        if n.direct { sb.append("direct = true\n") }
+        if n.overridden { sb.append("overridden = true\n") }
+        if n.optional { sb.append("optional = true\n") }
+        sb.append("dependencies = " + pkgFormatDepsArray(n.depAliases, n.depTargets) + "\n")
+        if len(n.optDepAliases) > 0 {
+            sb.append("optional_dependencies = " + pkgFormatDepsArray(n.optDepAliases, n.optDepTargets) + "\n")
+        }
+        if len(n.peerDepAliases) > 0 {
+            sb.append("peer_dependencies = " + pkgFormatDepsArray(n.peerDepAliases, n.peerDepTargets) + "\n")
+        }
+    }
+    return sb.str()
+}
+
+func pkgRenderLockfile(rootName: str, rootDeps: Map<str, str>, nodes: List<PkgLockNode>) -> str {
+    ld = PkgLockData()
+    ld.rootName = rootName
+    ks = rootDeps.keys()
+    for i in range(len(ks)) {
+        ld.rootProdDeps[ks[i]] = rootDeps[ks[i]]
+        ld.rootDeps[ks[i]] = rootDeps[ks[i]]
+    }
+    for i in range(len(nodes)) {
+        ld.addNode(nodes[i])
+    }
+    return pkgRenderLockfileV3(ld)
+}
+
+class PkgLockDiff {
+    added: List<str>
+    removed: List<str>
+    upgraded: List<str>
+    downgraded: List<str>
+    changed: List<str>
+    unchanged: int
+    hasChanges: bool
+
+    func init() {
+        this.added = List<str>()
+        this.removed = List<str>()
+        this.upgraded = List<str>()
+        this.downgraded = List<str>()
+        this.changed = List<str>()
+        this.unchanged = 0
+        this.hasChanges = false
+    }
+}
+
+func pkgDiffLockfiles(prevLock: PkgLockData, nextLock: PkgLockData) -> PkgLockDiff {
+    diff = PkgLockDiff()
+    prevByKey = Map<str, List<int>>()
+    nextByKey = Map<str, List<int>>()
+    allKeySet = Map<str, int>()
+
+    for i in range(len(prevLock.nodes)) {
+        n = prevLock.nodes[i]
+        rk = n.repo
+        if rk == "" { rk = n.source }
+        k = rk + "::" + n.name
+        if !prevByKey.has(k) { prevByKey[k] = List<int>() }
+        prevByKey[k].push(i)
+        allKeySet[k] = 1
+    }
+    for i in range(len(nextLock.nodes)) {
+        n = nextLock.nodes[i]
+        rk = n.repo
+        if rk == "" { rk = n.source }
+        k = rk + "::" + n.name
+        if !nextByKey.has(k) { nextByKey[k] = List<int>() }
+        nextByKey[k].push(i)
+        allKeySet[k] = 1
+    }
+
+    keys = allKeySet.keys()
+    keys.sort()
+    for ki in range(len(keys)) {
+        k = keys[ki]
+        pIdxs = List<int>()
+        if prevByKey.has(k) { pIdxs = prevByKey[k] }
+        nIdxs = List<int>()
+        if nextByKey.has(k) { nIdxs = nextByKey[k] }
+
+        if len(pIdxs) == 1 && len(nIdxs) == 1 {
+            a = prevLock.nodes[pIdxs[0]]
+            b = nextLock.nodes[nIdxs[0]]
+            if a.id != b.id {
+                va = a.version
+                if va == "" { va = a.ref }
+                vb = b.version
+                if vb == "" { vb = b.ref }
+                svA = pkgParseSemVer(va)
+                svB = pkgParseSemVer(vb)
+                if svA.valid && svB.valid {
+                    c = pkgSemVerCmp(svA, svB)
+                    if c < 0 {
+                        diff.upgraded.push(b.name + " " + va + " -> " + vb)
+                        continue
+                    }
+                    if c > 0 {
+                        diff.downgraded.push(b.name + " " + va + " -> " + vb)
+                        continue
+                    }
+                }
+                diff.changed.push(b.name + " (" + va + " -> " + vb + ")")
+                continue
+            }
+            if a.integrity != "" && b.integrity != "" && a.integrity != b.integrity {
+                diff.changed.push(b.name + " (integrity updated)")
+            } else {
+                diff.unchanged += 1
+            }
+            continue
+        }
+
+        prevMap = Map<str, int>()
+        nextMap = Map<str, int>()
+        for pi in range(len(pIdxs)) { prevMap[prevLock.nodes[pIdxs[pi]].id] = pIdxs[pi] }
+        for ni in range(len(nIdxs)) { nextMap[nextLock.nodes[nIdxs[ni]].id] = nIdxs[ni] }
+
+        for pi in range(len(pIdxs)) {
+            p = prevLock.nodes[pIdxs[pi]]
+            if !nextMap.has(p.id) {
+                ver = p.version
+                if ver == "" { ver = p.ref }
+                diff.removed.push(p.name + "@" + ver)
+            }
+        }
+        for ni in range(len(nIdxs)) {
+            q = nextLock.nodes[nIdxs[ni]]
+            if !prevMap.has(q.id) {
+                ver = q.version
+                if ver == "" { ver = q.ref }
+                diff.added.push(q.name + "@" + ver)
+            } else {
+                old = prevLock.nodes[prevMap[q.id]]
+                if old.integrity != "" && q.integrity != "" && old.integrity != q.integrity {
+                    diff.changed.push(q.name + " (integrity updated)")
+                } else {
+                    diff.unchanged += 1
+                }
+            }
+        }
+    }
+
+    rootChanged = !prevLock.exists || prevLock.manifestHash != nextLock.manifestHash || prevLock.strategy != nextLock.strategy
+    diff.hasChanges = rootChanged || len(diff.added) > 0 || len(diff.removed) > 0 || len(diff.upgraded) > 0 || len(diff.downgraded) > 0 || len(diff.changed) > 0
+    return diff
+}
+
+func pkgPrintDiff(diff: PkgLockDiff) -> nil {
+    for i in range(len(diff.added)) { print("  + " + diff.added[i]) }
+    for i in range(len(diff.upgraded)) { print("  ^ " + diff.upgraded[i]) }
+    for i in range(len(diff.downgraded)) { print("  v " + diff.downgraded[i]) }
+    for i in range(len(diff.changed)) { print("  ~ " + diff.changed[i]) }
+    for i in range(len(diff.removed)) { print("  - " + diff.removed[i]) }
+}
+
+# ---------------------------------------------------------------------------
+# Basic manifest CRUD commands (`init`, `add`, `remove`, `list`)
+# ---------------------------------------------------------------------------
+

@@ -10,6 +10,8 @@
 
 import os
 import file
+import path
+import json
 import process
 import regex
 
@@ -77,24 +79,26 @@ func docHasCommentSlashSlash(code: str) -> bool {
     return false
 }
 
-func docMakeStubWorkspace(tmpDir: str) -> nil {
-    file.mkdirAll(tmpDir + "/sub")
-    file.writeAll(
-        tmpDir + "/sub/geometry.up",
-        "class Circle {\n    r: float\n    func init(r: float) { this.r = r }\n}\nfunc area(w: float, h: float) -> float => w * h\nfunc perimeter(w: float, h: float) -> float => 2.0 * (w + h)\n"
-    )
-    file.writeAll(
-        tmpDir + "/up_ui.up",
-        "class UiNode {\n    tag: str\n    func init(tag: str = \"\") { this.tag = tag }\n    func column(gap: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func row(gap: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func card(padding: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func text(s: str, size: int = 14, bold: bool = false) -> UiNode => this\n    func button(label: str, onClick: str = \"\", variant: str = \"\") -> UiNode => this\n}\nfunc scaffold(title: str, dark: bool = false, fab: str = \"\", fabAction: str = \"\", body: (UiNode) -> UiNode) -> UiNode => body(UiNode(title))\nfunc column() -> UiNode => UiNode(\"col\")\nfunc row() -> UiNode => UiNode(\"row\")\nfunc card() -> UiNode => UiNode(\"card\")\n"
-    )
-    file.mkdirAll(tmpDir + "/up")
-    file.writeAll(tmpDir + "/up/data.up", "class DataFrame { n: int\n func init(n: int = 0) { this.n = n } }\nclass Series { n: int\n func init(n: int = 0) { this.n = n } }\n")
-    file.writeAll(tmpDir + "/up/orm.up", "class DbTable { n: int\n func init(n: int = 0) { this.n = n } }\nclass Migrator { n: int\n func init(n: int = 0) { this.n = n } }\nfunc dbSqlite(path: str) -> DbTable => DbTable(len(path))\n")
-    file.writeAll(tmpDir + "/up/plot.up", "class Chart { n: int\n func init(n: int = 0) { this.n = n } }\n")
-    file.writeAll(tmpDir + "/up/num.up", "class NdArray { n: int\n func init(n: int = 0) { this.n = n } }\nfunc linspace(a: float, b: float, n: int) -> NdArray => NdArray(n)\nfunc toNdArray(xs: List<float>) -> NdArray => NdArray(len(xs))\n")
-    file.writeAll(tmpDir + "/up/image.up", "class Image { n: int\n func init(n: int = 0) { this.n = n } }\nclass Color { r: int\n func init(r: int = 0) { this.r = r } }\nfunc toColor(r: int) -> Color => Color(r)\n")
-    file.writeAll(tmpDir + "/up/audio.up", "class AudioBuffer { n: int\n func init(n: int = 0) { this.n = n } }\nfunc sineWave(hz: float) -> AudioBuffer => AudioBuffer(1)\n")
-    file.writeAll(tmpDir + "/up/ml.up", "class Linear { n: int\n func init(n: int = 0) { this.n = n } }\nclass AdamW { n: int\n func init(n: int = 0) { this.n = n } }\nclass HuberLoss { n: int\n func init(n: int = 0) { this.n = n } }\nfunc sequential() -> Linear => Linear(0)\nfunc toTensor(xs: List<float>) -> Linear => Linear(len(xs))\n")
+func docLoadStubManifest() -> Json {
+    raw = file.readAll("tests/doc_snippet_stubs.json")
+    doc = json.parse(raw)
+    assertTrue(doc.isValid())
+    return doc
+}
+
+func docMakeStubWorkspace(tmpDir: str, manifest: Json) -> nil {
+    stubs = manifest.get("stubs")
+    for i in range(stubs.len()) {
+        item = stubs.at(i)
+        relPath = item.get("path").asStr()
+        content = item.get("content").asStr()
+        fullPath = tmpDir + "/" + relPath
+        parentDir = path.dir(fullPath)
+        if parentDir != "" && parentDir != "." {
+            file.mkdirAll(parentDir)
+        }
+        file.writeAll(fullPath, content)
+    }
 }
 
 func docBuildPreamble(rel: str, code: str) -> str {
@@ -163,9 +167,9 @@ func docExtractProfileFunc(code: str) -> str {
             continue
         }
         if sawProf && t.startsWith("func ") {
-            rest = t.slice(5, len(t))
+            rest = t.readN(5, len(t) - 5).toStr()
             pIdx = rest.indexOf("(")
-            if pIdx > 0 { return rest.slice(0, pIdx).trim() }
+            if pIdx > 0 { return rest.readN(0, pIdx).toStr().trim() }
             sawProf = false
         } else if t != "" && !t.startsWith("#") {
             sawProf = false
@@ -256,16 +260,11 @@ func docWrapIfFragment(rel: str, code: str, preamble: str) -> str {
     return sb.str()
 }
 
-func docShouldExecuteMain(rel: str, fullSrc: str) -> bool {
+func docShouldExecuteMain(rel: str, fullSrc: str, skipFiles: List<str>, skipTokens: List<str>) -> bool {
     if !docHasMainFunc(fullSrc) { return false }
-    if rel.endsWith("networking.md") || rel.endsWith("c_interop.md") || rel.endsWith("android.md") || rel.endsWith("ios.md") || rel.endsWith("wasm.md") {
-        return false
+    for i in range(len(skipFiles)) {
+        if rel.endsWith(skipFiles[i]) { return false }
     }
-    skipTokens = [
-        "@c.extern", "http.bind", "tcp.listen", "tcp.connect", "udp.bind",
-        "user32.dll", "libc.so", "file.readAll(", "file.open(", "os.args(",
-        "process.exec", "panic(", "throw Error(", "up_ui", "up.data", "up.orm", "up.ml", "sub.geometry"
-    ]
     for i in range(len(skipTokens)) {
         if fullSrc.contains(skipTokens[i]) { return false }
     }
@@ -313,7 +312,14 @@ test "spec: exhaustive verification of EVERY ```up snippet across docs/**/*.md a
     tmpRoot = file.tempDir().replace("\\", "/") + "/up_doc_spec_" + str(os.pid()) + "_" + str(clockMs())
     cacheDir = tmpRoot + "/.cache"
     file.mkdirAll(cacheDir)
-    docMakeStubWorkspace(tmpRoot)
+    manifest = docLoadStubManifest()
+    docMakeStubWorkspace(tmpRoot, manifest)
+    skipFiles = List<str>()
+    sfArr = manifest.get("skipExecuteFiles")
+    for i in range(sfArr.len()) { skipFiles.push(sfArr.at(i).asStr()) }
+    skipTokens = List<str>()
+    stArr = manifest.get("skipExecuteTokens")
+    for i in range(stArr.len()) { skipTokens.push(stArr.at(i).asStr()) }
 
     prevCache = os.env("UP_CACHE_DIR")
     _ = os.setEnv("UP_CACHE_DIR", cacheDir)
@@ -391,7 +397,7 @@ test "spec: exhaustive verification of EVERY ```up snippet across docs/**/*.md a
                     failures += 1
                     failLog.append("FAIL " + id + " [profile-run] " + file.readAll(outFile).trim() + "\n")
                 }
-            } else if docShouldExecuteMain(rel, fullSrc) {
+            } else if docShouldExecuteMain(rel, fullSrc, skipFiles, skipTokens) {
                 rcRun = docExecCmdIn(tmpRoot, upBin, "run -O0 \"" + tf + "\"", outFile)
                 if rcRun == 0 {
                     runOk += 1

@@ -1,0 +1,526 @@
+# Self-hosted up package manager: Path/spec normalization, integrity hashing, and content-addressed object store
+
+import os
+import file
+import process
+import crypto
+import pkgHardLinkOrCopy, pkgFastHashDirectory from pkg_fast
+
+func pkgShellQuote(s: str) -> str {
+    if os.platform() == "windows" {
+        return "\"" + s + "\""
+    }
+    sb = StrBuf()
+    sb.append("'")
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 39 {
+            sb.append("'\\''")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    sb.append("'")
+    return sb.str()
+}
+
+func pkgStripTrailingSlash(p: str) -> str {
+    out = p.trim()
+    while len(out) > 1 && out.endsWith("/") {
+        out = out.readN(0, len(out) - 1).toStr()
+    }
+    return out
+}
+
+func pkgCanonPath(p: str) -> str {
+    if p == "" { return "" }
+    full = p.trim().replace("\\", "/")
+    isWinAbs = len(full) >= 2 && full.byteAt(1) == 58
+    if !full.startsWith("/") && !isWinAbs {
+        cwd = os.cwd().replace("\\", "/")
+        if cwd != "" {
+            full = cwd + "/" + full
+        }
+    }
+    parts = full.split("/")
+    stack = List<str>()
+    for i in range(len(parts)) {
+        seg = parts[i]
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if len(stack) > 0 { stack.pop() }
+            continue
+        }
+        stack.push(seg)
+    }
+    if len(stack) == 0 {
+        if full.startsWith("/") { return "/" }
+        return "."
+    }
+    sb = StrBuf()
+    if full.startsWith("/") { sb.append("/") }
+    for i in range(len(stack)) {
+        if i > 0 { sb.append("/") }
+        sb.append(stack[i])
+    }
+    return sb.str()
+}
+
+func pkgCacheRoot() -> str {
+    envDir = os.env("UP_PKG_DIR").trim()
+    if envDir != "" {
+        return pkgStripTrailingSlash(envDir)
+    }
+    home = os.env("HOME").trim()
+    if home == "" { home = os.env("USERPROFILE").trim().replace("\\", "/") }
+    if home != "" {
+        return pkgStripTrailingSlash(home) + "/.up/pkg"
+    }
+    return pkgStripTrailingSlash(file.tempDir().replace("\\", "/")) + "/.up/pkg"
+}
+
+func pkgIsRemoteSpec(spec: str) -> bool {
+    s = spec.trim()
+    if s == "" { return false }
+    if s.startsWith("https://") || s.startsWith("http://") || s.startsWith("ssh://") || s.startsWith("git@") || s.startsWith("file://") {
+        return true
+    }
+    if s.startsWith("./") || s.startsWith("../") || s.startsWith("/") || s.startsWith("~") {
+        return false
+    }
+    slashIdx = s.indexOf("/")
+    if slashIdx <= 0 { return false }
+    host = s.readN(0, slashIdx).toStr()
+    return host.contains(".")
+}
+
+func pkgIsRegistryShortSpec(spec: str) -> bool {
+    s = spec.trim()
+    if s == "" { return false }
+    if pkgIsRemoteSpec(s) || pkgIsWorkspaceSpec(s) || pkgIsLocalPathSpec(s) { return false }
+    if s.startsWith("~") || s.contains("/") || s.contains("\\") {
+        return false
+    }
+    return true
+}
+
+func pkgSplitSpec(spec: str) -> List<str> {
+    s = spec.trim()
+    base = s
+    ref = ""
+    lastSlash = -1
+    for i in range(len(s)) {
+        if s.byteAt(i) == 47 {
+            lastSlash = i
+        }
+    }
+    if lastSlash >= 0 {
+        atIdx = -1
+        for i in range(lastSlash + 1, len(s)) {
+            if s.byteAt(i) == 64 {
+                atIdx = i
+            }
+        }
+        if atIdx > lastSlash {
+            base = s.readN(0, atIdx).toStr().trim()
+            ref = s.readN(atIdx + 1, len(s) - atIdx - 1).toStr().trim()
+        }
+    } else {
+        atIdx = s.indexOf("@")
+        if atIdx > 0 {
+            base = s.readN(0, atIdx).toStr().trim()
+            ref = s.readN(atIdx + 1, len(s) - atIdx - 1).toStr().trim()
+        }
+    }
+    res = List<str>()
+    res.push(base)
+    res.push(ref)
+    return res
+}
+
+func pkgGitCloneUrl(base: str) -> str {
+    b = base.trim()
+    if b.startsWith("file://") {
+        rest = b.readN(7, len(b) - 7).toStr().replace("\\", "/")
+        # Normalize Windows drive-letter URLs (file://C:/... -> file:///C:/...) for Git RFC 8089 parsing
+        if len(rest) >= 2 && rest.byteAt(1) == 58 {
+            return "file:///" + rest
+        }
+        return "file://" + rest
+    }
+    if b.startsWith("https://") || b.startsWith("http://") || b.startsWith("ssh://") || b.startsWith("git@") {
+        return b
+    }
+    if b.endsWith(".git") {
+        return "https://" + b
+    }
+    return "https://" + b + ".git"
+}
+
+func pkgSanitizePathToken(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 47 || b == 92 || b == 58 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124 || b == 32 {
+            sb.append("_")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    return sb.str()
+}
+
+func pkgCanonicalRemoteBase(base: str) -> str {
+    clean = base.trim().replace("\\", "/")
+    if clean.startsWith("file://") {
+        fp = clean.readN(7, len(clean) - 7).toStr()
+        if fp.startsWith("/") && len(fp) >= 3 && fp.byteAt(2) == 58 {
+            fp = fp.readN(1, len(fp) - 1).toStr()
+        }
+        if fp.endsWith(".git") {
+            fp = fp.readN(0, len(fp) - 4).toStr()
+        }
+        canonFp = pkgCanonPath(fp)
+        while canonFp.startsWith("/") {
+            canonFp = canonFp.readN(1, len(canonFp) - 1).toStr()
+        }
+        # Strip colons (e.g. Windows drive letters C:/...) so cache paths remain valid on NTFS
+        fpSb = StrBuf()
+        for fi in range(len(canonFp)) {
+            fb = canonFp.byteAt(fi)
+            if fb != 58 {
+                fpSb.appendByte(byte(fb))
+            }
+        }
+        return "local/" + pkgStripTrailingSlash(fpSb.str())
+    }
+    if clean.startsWith("https://") {
+        clean = clean.readN(8, len(clean) - 8).toStr()
+    } else if clean.startsWith("http://") {
+        clean = clean.readN(7, len(clean) - 7).toStr()
+    } else if clean.startsWith("ssh://") {
+        clean = clean.readN(6, len(clean) - 6).toStr()
+        if clean.startsWith("git@") {
+            clean = clean.readN(4, len(clean) - 4).toStr()
+        }
+    } else if clean.startsWith("git@") {
+        clean = clean.readN(4, len(clean) - 4).toStr()
+    }
+    if clean.endsWith(".git") {
+        clean = clean.readN(0, len(clean) - 4).toStr()
+    }
+    sb = StrBuf()
+    for i in range(len(clean)) {
+        b = clean.byteAt(i)
+        if b == 58 {
+            sb.append("/")
+        } else {
+            sb.appendByte(byte(b))
+        }
+    }
+    norm = pkgStripTrailingSlash(sb.str())
+    while norm.startsWith("/") {
+        norm = norm.readN(1, len(norm) - 1).toStr()
+    }
+    # Normalize host segment to lowercase (e.g. GitHub.com/Org/Repo -> github.com/Org/Repo)
+    slashIdx = norm.indexOf("/")
+    if slashIdx > 0 {
+        host = norm.readN(0, slashIdx).toStr().toLower()
+        rest = norm.readN(slashIdx, len(norm) - slashIdx).toStr()
+        return host + rest
+    }
+    return norm.toLower()
+}
+
+func pkgCacheRelPath(spec: str) -> str {
+    parts = pkgSplitSpec(spec)
+    base = parts[0]
+    ref = parts[1]
+    norm = pkgCanonicalRemoteBase(base)
+    if ref != "" {
+        return norm + "@" + pkgSanitizePathToken(ref)
+    }
+    return norm
+}
+
+func pkgResolveCacheDir(spec: str) -> str {
+    return pkgCacheRoot() + "/" + pkgCacheRelPath(spec)
+}
+
+func pkgInferNameFromSpec(spec: str) -> str {
+    parts = pkgSplitSpec(spec)
+    base = pkgStripTrailingSlash(parts[0])
+    if base.endsWith(".git") {
+        base = base.readN(0, len(base) - 4).toStr()
+    }
+    lastSlash = -1
+    for i in range(len(base)) {
+        if base.byteAt(i) == 47 || base.byteAt(i) == 58 {
+            lastSlash = i
+        }
+    }
+    if lastSlash >= 0 && lastSlash + 1 < len(base) {
+        return base.readN(lastSlash + 1, len(base) - lastSlash - 1).toStr()
+    }
+    return base
+}
+
+func pkgParentDir(p: str) -> str {
+    n = len(p)
+    i = n - 1
+    while i >= 0 {
+        if p.byteAt(i) == 47 {
+            if i == 0 { return "/" }
+            return p.readN(0, i).toStr()
+        }
+        i -= 1
+    }
+    return "."
+}
+
+func pkgManifestPath(dir: str) -> str {
+    if dir == "" || dir == "." { return "upkg.toml" }
+    return pkgStripTrailingSlash(dir) + "/upkg.toml"
+}
+
+func pkgLockPath(dir: str) -> str {
+    if dir == "" || dir == "." { return "up.lock" }
+    return pkgStripTrailingSlash(dir) + "/up.lock"
+}
+
+func pkgIsWorkspaceSpec(spec: str) -> bool {
+    return spec.trim().startsWith("workspace:")
+}
+
+func pkgIsLocalPathSpec(spec: str) -> bool {
+    s = spec.trim()
+    if s.startsWith("./") || s.startsWith("../") || s.startsWith("/") { return true }
+    if len(s) >= 3 && s.byteAt(1) == 58 && (s.byteAt(2) == 47 || s.byteAt(2) == 92) { return true }
+    return false
+}
+
+func pkgRelativePath(baseAbs: str, targetAbs: str) -> str {
+    b = pkgStripTrailingSlash(pkgCanonPath(baseAbs))
+    t = pkgStripTrailingSlash(pkgCanonPath(targetAbs))
+    if b == t { return "." }
+    bParts = b.split("/")
+    tParts = t.split("/")
+    common = 0
+    limit = len(bParts)
+    if len(tParts) < limit { limit = len(tParts) }
+    while common < limit && bParts[common] == tParts[common] {
+        common += 1
+    }
+    sb = StrBuf()
+    first = true
+    i = common
+    while i < len(bParts) {
+        if bParts[i] != "" {
+            if !first { sb.append("/") }
+            sb.append("..")
+            first = false
+        }
+        i += 1
+    }
+    j = common
+    while j < len(tParts) {
+        if tParts[j] != "" {
+            if !first { sb.append("/") }
+            sb.append(tParts[j])
+            first = false
+        }
+        j += 1
+    }
+    res = sb.str()
+    if res == "" { return "." }
+    return res
+}
+
+# ---------------------------------------------------------------------------
+# SHA-256 content tree integrity & content-addressable store (CAS)
+# ---------------------------------------------------------------------------
+
+func pkgHashBytes(data: str) -> str {
+    return "sha256:" + crypto.sha256(data)
+}
+
+func pkgIsIgnoredIntegrityEntry(name: str) -> bool {
+    return name == "." || name == ".." || name == ".git" || name == "node_modules" || name == ".DS_Store" || name == ".upkg-tmp"
+}
+
+func pkgCollectSortedFiles(rootDir: str, relPrefix: str, out: List<str>) -> nil {
+    dirPath = rootDir
+    if relPrefix != "" { dirPath = rootDir + "/" + relPrefix }
+    if !file.exists(dirPath) || !file.isDir(dirPath) { return }
+    entries = file.listDir(dirPath)
+    entries.sort()
+    for i in range(len(entries)) {
+        ent = entries[i]
+        if pkgIsIgnoredIntegrityEntry(ent) { continue }
+        rel = ent
+        if relPrefix != "" { rel = relPrefix + "/" + ent }
+        full = rootDir + "/" + rel
+        if file.isDir(full) {
+            pkgCollectSortedFiles(rootDir, rel, out)
+        } else if file.exists(full) {
+            out.push(rel)
+        }
+    }
+}
+
+func pkgHashDirectory(dirPath: str) -> str {
+    return pkgFastHashDirectory(dirPath)
+}
+
+func pkgVerifyIntegrity(dirPath: str, expected: str) -> str {
+    exp = expected.trim()
+    if exp == "" { return "missing expected integrity digest" }
+    if dirPath == "" || !file.exists(dirPath) { return "package directory missing on disk" }
+    actual = pkgHashDirectory(dirPath)
+    if actual != exp { return "content checksum mismatch" }
+    return ""
+}
+
+func pkgDirByteSize(dirPath: str) -> int {
+    if dirPath == "" || !file.exists(dirPath) || !file.isDir(dirPath) { return 0 }
+    files = List<str>()
+    pkgCollectSortedFiles(dirPath, "", files)
+    total = 0
+    for i in range(len(files)) {
+        sz = file.size(dirPath + "/" + files[i])
+        if sz > 0 { total += sz }
+    }
+    return total
+}
+
+func pkgStoreRoot() -> str {
+    return pkgCacheRoot() + "/store/sha256"
+}
+
+func pkgIsHex64(s: str) -> bool {
+    if len(s) != 64 { return false }
+    for i in range(64) {
+        b = s.byteAt(i)
+        isDig = b >= 48 && b <= 57
+        isLo = b >= 97 && b <= 102
+        if !isDig && !isLo { return false }
+    }
+    return true
+}
+
+func pkgStoreObjectPath(digest: str) -> str {
+    hex = digest.trim()
+    if hex.startsWith("sha256:") {
+        hex = hex.readN(7, len(hex) - 7).toStr()
+    }
+    if !pkgIsHex64(hex) { return "" }
+    return pkgStoreRoot() + "/" + hex
+}
+
+func pkgCopyTree(srcDir: str, dstDir: str) -> int {
+    file.mkdirAll(dstDir)
+    files = List<str>()
+    pkgCollectSortedFiles(srcDir, "", files)
+    made = Map<str, int>()
+    made[dstDir] = 1
+    for i in range(len(files)) {
+        rel = files[i]
+        srcF = srcDir + "/" + rel
+        dstF = dstDir + "/" + rel
+        pd = pkgParentDir(dstF)
+        if !made.has(pd) {
+            file.mkdirAll(pd)
+            made[pd] = 1
+        }
+        pkgHardLinkOrCopy(srcF, dstF)
+    }
+    return len(files)
+}
+
+func pkgStoreIngestDir(srcDir: str) -> str {
+    integrity = pkgHashDirectory(srcDir)
+    if integrity == "" { return "" }
+    target = pkgStoreObjectPath(integrity)
+    if target == "" { return integrity }
+    if file.exists(target) { return integrity }
+    file.mkdirAll(pkgStoreRoot())
+    tmpDir = target + ".tmp-" + str(os.pid())
+    if file.exists(tmpDir) { pkgRemoveDir(tmpDir) }
+    pkgCopyTree(srcDir, tmpDir)
+    if !file.rename(tmpDir, target) {
+        pkgRemoveDir(tmpDir)
+    }
+    return integrity
+}
+
+func pkgStoreList() -> List<str> {
+    out = List<str>()
+    sr = pkgStoreRoot()
+    if !file.exists(sr) || !file.isDir(sr) { return out }
+    entries = file.listDir(sr)
+    entries.sort()
+    for i in range(len(entries)) {
+        e = entries[i]
+        if pkgIsHex64(e) {
+            out.push("sha256:" + e)
+        }
+    }
+    return out
+}
+
+func pkgStorePrune(keepDigests: Map<str, int>) -> List<int> {
+    entries = pkgStoreList()
+    removed = 0
+    kept = 0
+    freed = 0
+    for i in range(len(entries)) {
+        dig = entries[i]
+        if keepDigests.has(dig) {
+            kept += 1
+        } else {
+            objPath = pkgStoreObjectPath(dig)
+            if objPath != "" && file.exists(objPath) {
+                freed += pkgDirByteSize(objPath)
+                pkgRemoveDir(objPath)
+                removed += 1
+            }
+        }
+    }
+    res = List<int>()
+    res.push(removed)
+    res.push(kept)
+    res.push(freed)
+    return res
+}
+
+
+# ---------------------------------------------------------------------------
+# SemVer 2.0 parsing, comparison, and constraint satisfaction
+# ---------------------------------------------------------------------------
+
+
+func pkgRemoveDir(d: str) -> nil {
+    if os.platform() == "windows" {
+        process.exec("rmdir /S /Q \"" + d.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        process.exec("rm -rf " + pkgShellQuote(d))
+    }
+}
+
+func pkgNullRedir() -> str {
+    if os.platform() == "windows" { return " 2>NUL" }
+    return " 2>/dev/null"
+}
+
+func pkgIsHex40(s: str) -> bool {
+    if len(s) != 40 { return false }
+    for i in range(40) {
+        b = s.byteAt(i)
+        isDig = b >= 48 && b <= 57
+        isLo = b >= 97 && b <= 102
+        isHi = b >= 65 && b <= 70
+        if !isDig && !isLo && !isHi { return false }
+    }
+    return true
+}
+

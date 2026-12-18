@@ -1,0 +1,924 @@
+# Comprehensive Quality, CLI/Diagnostics UX, Modularity, and Low-Coverage Module Tests
+# Covers:
+#   - src/diag.up: NO_COLOR / --no-color / FORCE_COLOR, ANSI rendering, Damerau-Levenshtein, default fix-it hints
+#   - src/cli_completion.up: bash/zsh/fish/pwsh completion generation, typo command suggestions, color flag filtering
+#   - src/dap.up: in-process dapRunCli / dapReadFrameUnbuffered / dapSendRaw / configurationDone launchTarget
+#   - src/ir_prune.up: irFindRuntimeDir fallback chain + transitive global refs
+#   - src/llvm_backend.up: driver/error/fallback/ThinLTO/cross-arch/inline-CRT branches
+#   - src/test_runner.up: 2-way batch, no-test file, compile-error file, aborted binary, cov default exports
+#   - src/type_helpers.up, src/codegen_ir.up, src/codegen_stdlib.up: extracted modular helper coverage
+
+import c
+import os
+import file
+import process
+import TokKind from token
+import lexFile from lexer
+import Diag, diagWithNote, diagUtf8CharLen, diagLineCol, diagInferEndByte, diagColorEnabled, diagAnsi, diagDefaultHelp, diagRender, diagRenderWithColor, diagEditDist, diagSuggest, diagSuggestHelp from src.diag
+import cliKnownCommands, cliSuggestCommand, cliFormatUnknownCommand, cliFilterColorFlags, cliGenerateCompletion, cliCompletionCmd from src.cli_completion
+import dapFrameMessage, dapRunCli from src.dap
+import irFindRuntimeDir, irPruneRuntime, irBuildSplitRuntime from src.ir_prune
+import llvmCollectLibDirs, llvmResetBackendState, llvmBackendInit, llvmBackendSummary, llvmCompileIrToObjEx, llvmInvokeLld, llvmLinkObjectsFull, llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr from src.llvm_backend
+import trResolveSelfBin, trDiscoverFiles, trBuildAndRunFile, trRunSuiteFull, trRunCoverageCli from src.test_runner
+import pkgParseSemVer, pkgSemVerCmp, pkgSemVerSatisfiesAtom, pkgSplitConstraintAtoms, pkgBestTagForConstraintsOpt from src.pkg_semver
+import pkgCanonPath, pkgGitCloneUrl, pkgCanonicalRemoteBase from src.pkg_store
+import PkgLockNode, PkgLockData, pkgReadLockfile, pkgDiffLockfiles from src.pkg_lock
+import pkgParseTomlArrayHelper, pkgManifestSetPair, pkgParseManifestText, pkgDiscoverWorkspaceMembers from src.pkg_manifest
+import CovLine, covColorEnabled, covSortLines, covSortStrings, covFormatUncoveredRanges, covBuildReport from src.coverage
+import compCacheDir, compRunCc, compRunCcUnit, compLinkDriverObjs, compLinkDriverObjsEx from src.compiler
+import builtinResolveDocRoot, builtinFindDocLine, builtinLookupEntry from src.builtin_docs
+import LoaderPkgCtx, loaderSkipImportEnd, loaderScanImports from src.loader
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnFindCloseParen, upFnParamTypes, upFnRetType, upMakeFnType, thStripOpt, thStripFrozen, thIsFixedArray, thArrayElemType, thSplitTopLevel, thMapKeyType, thMapValType, thSetElemType, thIsUpQueryGroup, thUpqueryGroupKeyType, thUpqueryGroupItemType, thIsTupleType, thTupleElemTypes, thIsRecordType, thParseRecordFields, thSanitizeMonoTag, thSubTypeStr from src.type_helpers
+import cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgNullValForLlvm, cgCAbiTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from src.codegen_ir
+import cgLookupStdlibCall from src.codegen_stdlib
+
+@c.extern(sym = "chdir")
+func qaChdir(path: str) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "open")
+func qaLinuxOpen(path: str, flags: int32, mode: int32) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "dup")
+func qaLinuxDup(fd: int32) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "dup2")
+func qaLinuxDup2(oldfd: int32, newfd: int32) -> int32
+
+@c.extern(lib = "libc.so.6", sym = "close")
+func qaLinuxClose(fd: int32) -> int32
+
+func qaRmDir(dir: str) -> nil {
+    if os.platform() == "windows" {
+        _ = process.exec("rmdir /S /Q \"" + dir.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        _ = process.exec("rm -rf '" + dir + "'")
+    }
+}
+
+test "cli & diag UX: NO_COLOR, ANSI styling, Damerau-Levenshtein suggestions, default hints, and shell completions" {
+    prevNoColor = os.env("NO_COLOR")
+    prevUpNoColor = os.env("UP_NO_COLOR")
+    prevForce = os.env("FORCE_COLOR")
+    prevCliColor = os.env("CLICOLOR")
+    prevTerm = os.env("TERM")
+
+    # NO_COLOR / UP_NO_COLOR / CLICOLOR=0 / TERM=dumb / FORCE_COLOR precedence
+    _ = os.setEnv("NO_COLOR", "1")
+    _ = os.setEnv("FORCE_COLOR", "1")
+    assertFalse(diagColorEnabled())
+    _ = os.setEnv("NO_COLOR", "")
+    _ = os.setEnv("UP_NO_COLOR", "1")
+    assertFalse(diagColorEnabled())
+    _ = os.setEnv("UP_NO_COLOR", "")
+    _ = os.setEnv("CLICOLOR", "0")
+    assertFalse(diagColorEnabled())
+    _ = os.setEnv("CLICOLOR", "")
+    _ = os.setEnv("TERM", "dumb")
+    assertFalse(diagColorEnabled())
+    _ = os.setEnv("TERM", "xterm-256color")
+    _ = os.setEnv("FORCE_COLOR", "1")
+    assertTrue(diagColorEnabled())
+
+    assertEq(diagAnsi("1;31", "err", false), "err")
+    assertTrue(diagAnsi("1;31", "err", true).contains("\x1b[1;31m"))
+
+    # Default actionable fix-it hints for common error codes
+    codes = [
+        "E_DOUBLE_DROP", "E_USE_AFTER_MOVE", "E_FLOW_UNHANDLED", "E_FLOW_CONSUMED",
+        "E_UNDEFINED_VAR", "E_UNDEFINED_FUNC", "E_UNDEFINED_TYPE", "E_UNDEFINED_FIELD",
+        "E_UNDEFINED_METHOD", "E_TYPE_MISMATCH", "E_RETURN_TYPE", "E_INVALID_ARG_TYPE",
+        "E_IMMUTABLE_ASSIGN", "E_CONST_ASSIGN", "E_PARSE"
+    ]
+    for i in range(len(codes)) {
+        assertGt(len(diagDefaultHelp(codes[i])), 10)
+    }
+    assertEq(diagDefaultHelp("E_UNKNOWN_CUSTOM"), "")
+
+    # Colored vs plain diagnostic rendering with note + default help fallback
+    srcs = Map<str, str>()
+    srcs["demo.up"] = "func main() {\n    x = unknownVar\n}\n"
+    d = diagWithNote(Diag("E_UNDEFINED_VAR", "undefined variable 'unknownVar'", "", "demo.up", 2, 9, 22, 32), "demo.up", 1, 1, "in function main")
+    plain = diagRenderWithColor(d, srcs, false)
+    colored = diagRenderWithColor(d, srcs, true)
+    assertTrue(plain.contains("error[E_UNDEFINED_VAR]"))
+    assertTrue(plain.contains("help: declare the variable"))
+    assertFalse(plain.contains("\x1b["))
+    assertTrue(colored.contains("\x1b[1;31m"))
+    assertTrue(colored.contains("\x1b[1;32m"))
+
+    # Damerau-Levenshtein transposition & case-insensitive suggestions
+    assertEq(diagEditDist("biuld", "build"), 1)
+    assertEq(diagEditDist("tset", "test"), 1)
+    assertEq(diagEditDist("chekc", "check"), 1)
+    assertEq(diagSuggest("Build", ["run", "build", "test"]), "build")
+    assertEq(diagSuggestHelp("biuld", ["run", "build", "test"], "up "), "did you mean `up build`?")
+    assertEq(diagSuggestHelp("zzzzzzzzz", ["run", "build"], ""), "")
+
+    # CLI subcommand suggestions & unknown command formatter
+    assertGt(len(cliKnownCommands()), 20)
+    assertEq(cliSuggestCommand("biuld"), "build")
+    assertEq(cliSuggestCommand("tset"), "test")
+    assertEq(cliSuggestCommand("chekc"), "check")
+    assertEq(cliSuggestCommand("completino"), "completion")
+    unk = cliFormatUnknownCommand("biuld", false)
+    assertTrue(unk.contains("unknown command 'biuld'"))
+    assertTrue(unk.contains("did you mean 'up build'?"))
+    unkCol = cliFormatUnknownCommand("tset", true)
+    assertTrue(unkCol.contains("\x1b[1;31m"))
+    unkNoSug = cliFormatUnknownCommand("zzzzzzzz", false)
+    assertFalse(unkNoSug.contains("did you mean"))
+
+    # Global --no-color / --color flag normalization (preserving --script child args)
+    f1 = cliFilterColorFlags(["up", "--no-color", "check", "a.up"])
+    assertEq(len(f1), 3)
+    assertEq(f1[1], "check")
+    assertEq(os.env("NO_COLOR"), "1")
+    f2 = cliFilterColorFlags(["up", "--color=always", "version"])
+    assertEq(len(f2), 2)
+    assertEq(os.env("FORCE_COLOR"), "1")
+    f3 = cliFilterColorFlags(["up", "--color=auto", "--script", "demo.up", "--no-color"])
+    assertEq(len(f3), 4)
+    assertEq(f3[3], "--no-color")
+    fEmpty = cliFilterColorFlags(List<str>())
+    assertEq(len(fEmpty), 0)
+
+    # Shell completion generation for bash, zsh, fish, pwsh, and error handling
+    assertTrue(cliGenerateCompletion("bash").contains("_up_completions"))
+    assertTrue(cliGenerateCompletion("zsh").contains("#compdef up"))
+    assertTrue(cliGenerateCompletion("fish").contains("complete -c up"))
+    assertTrue(cliGenerateCompletion("pwsh").contains("Register-ArgumentCompleter"))
+    assertTrue(cliGenerateCompletion("powershell").contains("Register-ArgumentCompleter"))
+    assertEq(cliGenerateCompletion("ksh"), "")
+
+    assertEq(cliCompletionCmd(["up", "completion"], 2), 0)
+    assertEq(cliCompletionCmd(["up", "completion", "--help"], 2), 0)
+    assertEq(cliCompletionCmd(["up", "completion", "bash"], 2), 0)
+    assertEq(cliCompletionCmd(["up", "completion", "bsh"], 2), 1)
+    assertEq(cliCompletionCmd(["up", "completion", "zzzzz"], 2), 1)
+
+    _ = os.setEnv("NO_COLOR", prevNoColor)
+    _ = os.setEnv("UP_NO_COLOR", prevUpNoColor)
+    _ = os.setEnv("FORCE_COLOR", prevForce)
+    _ = os.setEnv("CLICOLOR", prevCliColor)
+    _ = os.setEnv("TERM", prevTerm)
+}
+
+test "dap coverage: in-process dapRunCli, dapReadFrameUnbuffered, dapSendRaw, and launchTarget" {
+    if os.platform() == "linux" && c.hasSym("libc.so.6", "dup2") {
+        tmpDir = file.tempDir() + "/up_qa_dap_" + str(os.pid()) + "_" + str(clockMs())
+        file.mkdirAll(tmpDir)
+        prog = tmpDir + "/sample.up"
+        file.writeAll(prog, "func main() {\n    x = 7\n    print(x)\n}\n")
+
+        # Build framed DAP stream with leading blank line, initialize, configurationDone, disconnect
+        m1 = dapFrameMessage("{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}")
+        m2 = dapFrameMessage("{\"seq\":2,\"type\":\"request\",\"command\":\"configurationDone\",\"arguments\":{}}")
+        m3 = dapFrameMessage("{\"seq\":3,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}")
+        inPath = tmpDir + "/dap_in.txt"
+        outPath = tmpDir + "/dap_out.txt"
+        file.writeAll(inPath, "\r\n" + m1 + m2 + m3)
+
+        savedIn = qaLinuxDup(0)
+        savedOut = qaLinuxDup(1)
+        fdIn = qaLinuxOpen(inPath, 0, 0)
+        fdOut = qaLinuxOpen(outPath, 577, 420)
+        assertGe(fdIn, 0)
+        assertGe(fdOut, 0)
+        _ = qaLinuxDup2(fdIn, 0)
+        _ = qaLinuxDup2(fdOut, 1)
+        _ = qaLinuxClose(fdIn)
+        _ = qaLinuxClose(fdOut)
+
+        rc1 = dapRunCli(prog, ["sample.up:2"], true, false, false)
+
+        # Also test empty EOF & truncated body framing paths
+        inEmpty = tmpDir + "/dap_empty.txt"
+        file.writeAll(inEmpty, "")
+        fdE = qaLinuxOpen(inEmpty, 0, 0)
+        _ = qaLinuxDup2(fdE, 0)
+        _ = qaLinuxClose(fdE)
+        rc2 = dapRunCli(prog, List<str>(), true, false, false)
+
+        inTrunc = tmpDir + "/dap_trunc.txt"
+        file.writeAll(inTrunc, "Content-Length: 20\r\n\r\n{\"seq\":1")
+        fdT = qaLinuxOpen(inTrunc, 0, 0)
+        _ = qaLinuxDup2(fdT, 0)
+        _ = qaLinuxClose(fdT)
+        rc3 = dapRunCli(prog, List<str>(), true, false, false)
+
+        inHdrEof = tmpDir + "/dap_hdreof.txt"
+        file.writeAll(inHdrEof, "Content-Length: 0")
+        fdH = qaLinuxOpen(inHdrEof, 0, 0)
+        _ = qaLinuxDup2(fdH, 0)
+        _ = qaLinuxClose(fdH)
+        rc4 = dapRunCli(prog, List<str>(), true, false, false)
+
+        _ = qaLinuxDup2(savedIn, 0)
+        _ = qaLinuxDup2(savedOut, 1)
+        _ = qaLinuxClose(savedIn)
+        _ = qaLinuxClose(savedOut)
+
+        assertEq(rc1, 0)
+        assertEq(rc2, 0)
+        assertEq(rc3, 0)
+        assertEq(rc4, 0)
+        outTxt = file.readAll(outPath)
+        assertTrue(outTxt.contains("Content-Length:"))
+        assertTrue(outTxt.contains("\"command\":\"initialize\""))
+        assertTrue(outTxt.contains("\"command\":\"disconnect\""))
+        qaRmDir(tmpDir)
+    }
+}
+
+test "ir_prune coverage: irFindRuntimeDir fallback chain and transitive global pruning" {
+    origCwd = os.cwd()
+    prevRt = os.env("UP_RUNTIME_DIR")
+    prevUpHome = os.env("UP_HOME")
+    prevUpShare = os.env("UP_SHARE_DIR")
+    prevHome = os.env("HOME")
+    prevLocalApp = os.env("LOCALAPPDATA")
+    prevProgFiles = os.env("ProgramFiles")
+
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_qa_ir_" + str(os.pid()) + "_" + str(clockMs())
+    subWork = tmpDir + "/work/sub"
+    file.mkdirAll(subWork)
+
+    _ = os.setEnv("UP_RUNTIME_DIR", "")
+    _ = os.setEnv("UP_HOME", "")
+    _ = os.setEnv("UP_SHARE_DIR", "")
+    _ = os.setEnv("HOME", tmpDir + "/fakehome")
+    _ = os.setEnv("LOCALAPPDATA", tmpDir + "/fakelocal")
+    _ = os.setEnv("ProgramFiles", tmpDir + "/fakeprog")
+
+    assertEq(int(qaChdir(subWork)), 0)
+
+    # 1. Fallback when nothing exists -> "runtime" (or exe-relative / system if installed)
+    rDef = irFindRuntimeDir()
+    assertNe(rDef, "")
+
+    # 2. ../runtime/core_runtime.ll
+    file.mkdirAll(tmpDir + "/work/runtime")
+    file.writeAll(tmpDir + "/work/runtime/core_runtime.ll", "; dummy\n")
+    assertEq(irFindRuntimeDir(), "../runtime")
+    file.remove(tmpDir + "/work/runtime/core_runtime.ll")
+
+    # 3. ../up/runtime/core_runtime.ll
+    file.mkdirAll(tmpDir + "/work/up/runtime")
+    file.writeAll(tmpDir + "/work/up/runtime/core_runtime.ll", "; dummy\n")
+    assertEq(irFindRuntimeDir(), "../up/runtime")
+    file.remove(tmpDir + "/work/up/runtime/core_runtime.ll")
+
+    # 4. UP_HOME / UP_SHARE_DIR / HOME / LOCALAPPDATA / ProgramFiles
+    file.mkdirAll(tmpDir + "/h1/runtime")
+    file.writeAll(tmpDir + "/h1/runtime/core_runtime.ll", "; dummy\n")
+    _ = os.setEnv("UP_HOME", tmpDir + "/h1")
+    rHome = irFindRuntimeDir()
+    assertNe(rHome, "")
+    _ = os.setEnv("UP_HOME", "")
+
+    file.mkdirAll(tmpDir + "/s1/runtime")
+    file.writeAll(tmpDir + "/s1/runtime/core_runtime.ll", "; dummy\n")
+    _ = os.setEnv("UP_SHARE_DIR", tmpDir + "/s1")
+    rShare = irFindRuntimeDir()
+    assertNe(rShare, "")
+    _ = os.setEnv("UP_SHARE_DIR", "")
+
+    file.mkdirAll(tmpDir + "/fakehome/.local/share/up/runtime")
+    file.writeAll(tmpDir + "/fakehome/.local/share/up/runtime/core_runtime.ll", "; dummy\n")
+    assertNe(irFindRuntimeDir(), "")
+    file.remove(tmpDir + "/fakehome/.local/share/up/runtime/core_runtime.ll")
+
+    file.mkdirAll(tmpDir + "/fakelocal/up/runtime")
+    file.writeAll(tmpDir + "/fakelocal/up/runtime/core_runtime.ll", "; dummy\n")
+    assertNe(irFindRuntimeDir(), "")
+    file.remove(tmpDir + "/fakelocal/up/runtime/core_runtime.ll")
+
+    file.mkdirAll(tmpDir + "/fakeprog/up/runtime")
+    file.writeAll(tmpDir + "/fakeprog/up/runtime/core_runtime.ll", "; dummy\n")
+    assertNe(irFindRuntimeDir(), "")
+
+    # Restore cwd & env before running irPruneRuntime / irBuildSplitRuntime
+    assertEq(int(qaChdir(origCwd)), 0)
+    _ = os.setEnv("UP_RUNTIME_DIR", prevRt)
+    _ = os.setEnv("UP_HOME", prevUpHome)
+    _ = os.setEnv("UP_SHARE_DIR", prevUpShare)
+    _ = os.setEnv("HOME", prevHome)
+    _ = os.setEnv("LOCALAPPDATA", prevLocalApp)
+    _ = os.setEnv("ProgramFiles", prevProgFiles)
+
+    # Exercise transitive global reference pruning & non-internal runtime define in irBuildSplitRuntime
+    fakeRt = tmpDir + "/fake_rt"
+    file.mkdirAll(fakeRt)
+    file.writeAll(
+        fakeRt + "/core_runtime.ll",
+        "@up_g_tbl = internal global ptr @up_tbl_helper, align 8\n" +
+        "define dso_local void @up_tbl_helper() nounwind {\nentry:\n  call void @up_tbl_leaf()\n  ret void\n}\n" +
+        "define internal void @up_tbl_leaf() nounwind {\nentry:\n  ret void\n}\n"
+    )
+    _ = os.setEnv("UP_RUNTIME_DIR", fakeRt)
+    pruned = irPruneRuntime("define i32 @main() {\nentry:\n  %p = load ptr, ptr @up_g_tbl\n  ret i32 0\n}\n", false)
+    assertTrue(pruned.contains("@up_tbl_helper"))
+    assertTrue(pruned.contains("@up_tbl_leaf"))
+    sp = irBuildSplitRuntime("define i32 @main() {\nentry:\n  call void @up_tbl_helper()\n  ret i32 0\n}\n", false)
+    assertTrue(sp.rtUnitIr.contains("define dso_local void @up_tbl_helper"))
+    _ = os.setEnv("UP_RUNTIME_DIR", prevRt)
+
+    qaRmDir(tmpDir)
+}
+
+test "llvm_backend coverage: driver/error/fallback/ThinLTO/cross-arch/inline-CRT branches" {
+    prevBackend = os.env("UP_BACKEND")
+    prevDriver = os.env("UP_LLVM_DRIVER")
+    prevLib = os.env("UP_LLVM_LIB")
+    prevUpHome = os.env("UP_HOME")
+    prevLibc = os.env("UP_LIBC")
+    prevExtra = os.env("UP_EXTRA_OBJS")
+
+    # Trailing slash normalization in llvmCollectLibDirs
+    _ = os.setEnv("UP_HOME", "/tmp/up_slash_test///")
+    dirs = llvmCollectLibDirs()
+    assertGt(len(dirs), 0)
+    _ = os.setEnv("UP_HOME", prevUpHome)
+
+    # Driver mode & missing lib branches
+    _ = os.setEnv("UP_BACKEND", "driver")
+    llvmResetBackendState()
+    assertFalse(llvmBackendInit())
+    assertEq(llvmCompileIrToObjEx("define i32 @main() { ret i32 0 }\n", "/tmp/nope.o", "0", "", false), -2)
+    assertTrue(llvmBackendSummary().startsWith("driver ("))
+
+    # Embedded-llvm (slot 201=1, slot 202=0) summary, thinLto -2, and standalone LLD fallback path
+    _ = os.setEnv("UP_BACKEND", "")
+    _ = os.setEnv("UP_LLVM_DRIVER", "")
+    llvmResetBackendState()
+    _ = llvmBackendInit()
+    saved202 = c.getGlobal(202)
+    c.setGlobal(202, c.null())
+    if c.getGlobal(201).addr() == 1 {
+        assertTrue(llvmBackendSummary().contains("embedded-llvm"))
+        assertEq(llvmCompileIrToObjEx("define i32 @main() { ret i32 0 }\n", "/tmp/nope2.bc", "2", "", true), -2)
+        # Standalone LLD fallback invocation (no inproc LLD)
+        _ = llvmInvokeLld(0, ["ld.lld", "--version"])
+        _ = llvmInvokeLld(1, ["ld64.lld", "--version"])
+        _ = llvmInvokeLld(2, ["lld-link", "/help"])
+        _ = llvmInvokeLld(3, ["wasm-ld", "--version"])
+    }
+    c.setGlobal(202, saved202)
+
+    # Cross-target & ThinLTO link arg branches
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_qa_llvm_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(tmpDir)
+    assertEq(llvmLinkObjectsFull(tmpDir, List<str>(), tmpDir + "/out", "freebsd-x86_64", false, false, "1048576", false, false), -2)
+    assertEq(llvmLinkObjectsFull(tmpDir, List<str>(), tmpDir + "/out", "aarch64-linux-gnu", false, false, "1048576", false, false), -2)
+    assertEq(llvmLinkObjectsFull(tmpDir, List<str>(), tmpDir + "/out", "wasm32-wasi", false, false, "1048576", false, false), -2)
+    _ = os.setEnv("UP_LIBC", "musl")
+    _ = llvmLinkObjectsFull(tmpDir, [tmpDir + "/missing.o"], tmpDir + "/out_musl", "", false, false, "1048576", false, false)
+    _ = os.setEnv("UP_LIBC", prevLibc)
+
+    # ThinLTO cache dir branch on Linux
+    if os.platform() == "linux" {
+        _ = llvmLinkObjectsFull(tmpDir, [tmpDir + "/missing.o"], tmpDir + "/out_lto", "", false, false, "1048576", true, true)
+        assertTrue(file.isDir(tmpDir + "/thinlto-cache"))
+    }
+
+    # llvmCanInlineLinuxCrt branches
+    assertFalse(llvmCanInlineLinuxCrt("", true))
+    assertFalse(llvmCanInlineLinuxCrt("wasm32", false))
+    assertFalse(llvmCanInlineLinuxCrt("aarch64-linux-gnu", false))
+    _ = llvmCanInlineLinuxCrt("x86_64-linux-gnu", false)
+    assertTrue(llvmInlineLinuxCrtIr().contains("@_start"))
+
+    # Restore state
+    _ = os.setEnv("UP_BACKEND", prevBackend)
+    _ = os.setEnv("UP_LLVM_DRIVER", prevDriver)
+    _ = os.setEnv("UP_LLVM_LIB", prevLib)
+    _ = os.setEnv("UP_EXTRA_OBJS", prevExtra)
+    llvmResetBackendState()
+    _ = llvmBackendInit()
+    qaRmDir(tmpDir)
+}
+
+test "test_runner coverage: 2-way batch, compile error, aborted binary, no-test file, and default coverage exports" {
+    origCwd = os.cwd()
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_qa_tr_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(tmpDir)
+
+    # Discover with trailing slashes and empty targets
+    d1 = trDiscoverFiles([tmpDir + "///"])
+    assertEq(len(d1), 0)
+
+    # File with zero test blocks -> returns ""
+    noTests = tmpDir + "/helper.up"
+    file.writeAll(noTests, "func qaAdd(a: int, b: int) -> int => a + b\n")
+    assertEq(trBuildAndRunFile(noTests, "", "0", false, true, "sig0"), "")
+
+    # File with compile error -> returns ERR|...|compile failed
+    badCompile = tmpDir + "/bad_compile_test.up"
+    file.writeAll(badCompile, "test \"bad type\" {\n    x: int = \"oops\"\n    assertEq(x, 1)\n}\n")
+    errRes = trBuildAndRunFile(badCompile, "", "0", false, true, "sig0")
+    assertTrue(errRes.contains("compile failed"))
+
+    # Two test files importing helper.up -> exercises 2-way parallel batch + merged coverage hits!
+    t1 = tmpDir + "/a_test.up"
+    t2 = tmpDir + "/b_test.up"
+    file.writeAll(t1, "import qaAdd from helper\ntest \"t1\" {\n    assertEq(qaAdd(1, 2), 3)\n}\n")
+    file.writeAll(t2, "import qaAdd from helper\ntest \"t2\" {\n    assertEq(qaAdd(3, 4), 7)\n}\n")
+    profOut = tmpDir + "/merged.out"
+    rcTwo = trRunSuiteFull([t1, t2], "", "0", true, profOut, "", "", "", "", 0.0, List<str>(), true, false, true, false, "127.0.0.1", 4173, 0)
+    assertEq(rcTwo, 0)
+    assertTrue(file.exists(profOut))
+
+    # Aborted test binary (os.exit(1) without UP_TEST_DONE) -> exercises abort branch
+    tAbort = tmpDir + "/abort_test.up"
+    file.writeAll(tAbort, "import os\ntest \"aborts\" {\n    os.exit(1)\n}\n")
+    rcAbort = trRunSuiteFull([tAbort], "", "0", false, "", "", "", "", "", 0.0, List<str>(), true, false, true, false, "127.0.0.1", 4173, 0)
+    assertEq(rcAbort, 1)
+
+    # Coverage CLI help after subcommand & default output filenames (md/json/lcov/html)
+    assertEq(trRunCoverageCli(["up", "coverage", "report", "--help"], 2), 0)
+    expDir = tmpDir + "/exp"
+    file.mkdirAll(expDir)
+    assertEq(int(qaChdir(expDir)), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "md", "--no-color", profOut], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "json", "--no-color", profOut], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "lcov", "--no-color", profOut], 2), 0)
+    assertEq(trRunCoverageCli(["up", "coverage", "html", "--no-color", profOut], 2), 0)
+    assertTrue(file.exists(expDir + "/COVERAGE.md"))
+    assertTrue(file.exists(expDir + "/coverage.json"))
+    assertTrue(file.exists(expDir + "/coverage.lcov"))
+    assertTrue(file.exists(expDir + "/coverage.html"))
+    assertEq(int(qaChdir(origCwd)), 0)
+
+    qaRmDir(tmpDir)
+}
+
+test "modular compiler helpers: type_helpers, codegen_ir, and codegen_stdlib unit coverage" {
+    # type_helpers
+    assertEq(upCanonBuiltin("readN"), "read_n")
+    assertEq(upCanonBuiltin("startsWith"), "starts_with")
+    assertEq(upCanonBuiltin("customName"), "customName")
+    assertTrue(upIsIntType("int32"))
+    assertFalse(upIsIntType("str"))
+    assertTrue(upIsFloatType("float32"))
+    assertFalse(upIsFloatType("int"))
+    assertEq(upCanonSimdType("Simd<f32,8>"), "Simd<f32,8>")
+    assertTrue(upIsSimdType("Simd<i32,4>"))
+    assertTrue(upSimdIsInt("Simd<i64,4>"))
+    assertEq(upSimdLanes("Simd<f32,8>"), 8)
+    assertEq(upSimdLanes("Simd"), 4)
+    fnT = upMakeFnType(["int", "List<str>"], "bool")
+    assertTrue(upIsFnType(fnT))
+    assertGt(upFnFindCloseParen(fnT), 0)
+    assertEq(len(upFnParamTypes(fnT)), 2)
+    assertEq(upFnRetType(fnT), "bool")
+
+    assertEq(thStripOpt("int?"), "int")
+    assertEq(thStripFrozen("Frozen<List<int>>"), "List<int>")
+    assertTrue(thIsFixedArray("Array[int|4]"))
+    assertEq(thArrayElemType("Array[float|8]"), "float")
+    assertEq(thArrayElemType("List<str>"), "str")
+    assertEq(len(thSplitTopLevel("Map<str,int>,(int,str)", ",")), 2)
+    assertEq(thMapKeyType("Map<str,int>"), "str")
+    assertEq(thMapValType("Map<str,int>"), "int")
+    assertEq(thSetElemType("Set<int>"), "int")
+    assertTrue(thIsUpQueryGroup("UpQueryGroup<str,Row>"))
+    assertEq(thUpqueryGroupKeyType("UpQueryGroup<str,Row>"), "str")
+    assertEq(thUpqueryGroupItemType("UpQueryGroup<str,Row>"), "Row")
+    assertTrue(thIsTupleType("(int,str)"))
+    assertEq(len(thTupleElemTypes("(int,str)")), 2)
+    assertTrue(thIsRecordType("{a:int,b:str}"))
+    rns = List<str>()
+    rts = List<str>()
+    thParseRecordFields("{a:int,b:List<str>}", rns, rts)
+    assertEq(len(rns), 2)
+    assertEq(thSanitizeMonoTag("List<int?>"), "List_int__")
+    sub = Map<str, str>()
+    sub["T"] = "int"
+    assertEq(thSubTypeStr("List<T?>", sub), "List<int?>")
+    assertEq(thSubTypeStr("Frozen<T>", sub), "Frozen<int>")
+    assertEq(thSubTypeStr("Array[T|4]", sub), "Array[int|4]")
+    assertEq(thSubTypeStr("fn(T)->T", sub), "fn(int)->int")
+    assertEq(thSubTypeStr("(T,str)", sub), "(int,str)")
+
+    # codegen_ir
+    assertTrue(cgIrEscape("a\nb\"\\").contains("\\0A"))
+    assertTrue(cgJsonEscape("a\"b\\c\n\r\t").contains("\\\""))
+    assertEq(cgUnitTag("src/foo-bar.up"), "foo_bar_up")
+    assertEq(cgStripOpt("Frozen<int?>"), "int")
+    sb = StrBuf()
+    cgEmitJsonTypedVal(sb, "s:hi")
+    cgEmitJsonTypedVal(sb, "i:42")
+    cgEmitJsonTypedVal(sb, "x")
+    assertTrue(sb.str().contains("\"hi\"42null"))
+    assertEq(cgReflectJsonEsc("a\"b\nc"), "a\\\"b\\nc")
+    assertEq(cgNullValForLlvm("ptr"), "null")
+    assertEq(cgNullValForLlvm("double"), "0.0")
+    assertEq(cgNullValForLlvm("i1"), "false")
+    assertEq(cgNullValForLlvm("%UpSpan"), "zeroinitializer")
+    assertEq(cgNullValForLlvm("i64"), "0")
+    assertEq(cgCAbiTy("nil"), "void")
+    assertEq(cgCAbiTy("bool"), "i1")
+    assertEq(cgCAbiTy("int8"), "i8")
+    assertEq(cgCAbiTy("int16"), "i16")
+    assertEq(cgCAbiTy("int32"), "i32")
+    assertEq(cgCAbiTy("int64"), "i64")
+    assertEq(cgCAbiTy("float32"), "float")
+    assertEq(cgCAbiTy("float"), "double")
+    assertEq(cgCAbiTy("Ptr"), "ptr")
+    assertTrue(cgIsRuntimeDeclaredCSym("malloc"))
+    assertFalse(cgIsRuntimeDeclaredCSym("my_custom_sym"))
+    assertEq(cgFieldTbaa(2), "!tbaa !32")
+    assertEq(cgFieldTbaa(99), "!tbaa !16")
+    assertEq(cgSimdLlvmPrefix("Simd<f32,8>"), "up_simd_f32x8_")
+    assertEq(cgSimdLlvmPrefix("Simd<f32,4>"), "up_simd_f32x4_")
+    assertEq(cgSimdLlvmPrefix("Simd<i32,4>"), "up_simd_i32x4_")
+    assertEq(cgSimdLlvmPrefix("Simd<i64,4>"), "up_simd_i64x4_")
+    assertEq(cgSimdLlvmPrefix("Simd"), "up_simd_")
+    assertTrue(cgUqJsonEsc("a\"\\b\n\r\t").contains("\\n"))
+    assertEq(cgUqTokOpStr(TokKind.Eq), "==")
+    assertEq(cgUqTokOpStr(TokKind.Ne), "!=")
+    assertEq(cgUqTokOpStr(TokKind.Lt), "<")
+    assertEq(cgUqTokOpStr(TokKind.Le), "<=")
+    assertEq(cgUqTokOpStr(TokKind.Gt), ">")
+    assertEq(cgUqTokOpStr(TokKind.Ge), ">=")
+    assertEq(cgUqTokOpStr(TokKind.And), "&&")
+    assertEq(cgUqTokOpStr(TokKind.Or), "||")
+    assertEq(cgUqTokOpStr(TokKind.Plus), "+")
+    assertEq(cgUqTokOpStr(TokKind.Minus), "-")
+    assertEq(cgUqTokOpStr(TokKind.Star), "*")
+    assertEq(cgUqTokOpStr(TokKind.Slash), "/")
+    assertEq(cgUqTokOpStr(TokKind.Percent), "%")
+    assertEq(cgUqTokOpStr(TokKind.Bang), "!")
+    assertEq(cgUqTokOpStr(-1), "?")
+
+    # codegen_stdlib
+    s1 = cgLookupStdlibCall("file", "read_all")
+    assertEq(len(s1), 4)
+    assertEq(s1[0], "@up_file_read_all")
+    s2 = cgLookupStdlibCall("os", "platform")
+    assertEq(len(s2), 4)
+    assertEq(len(cgLookupStdlibCall("nope", "missing")), 0)
+}
+
+test "modular sweep: full upCanonBuiltin and cgLookupStdlibCall table integrity" {
+    canonKeys = [
+        "readN", "isAlive", "toStr", "toInt", "toFloat", "toBytes", "toArray", "toList",
+        "startsWith", "endsWith", "byteAt", "memLive", "memFreed", "memStrLive", "memScopeSlots", "memScopeRegions",
+        "mapCap", "clockMs", "listFill", "readAll", "writeAll", "appendByte", "downAll", "assertEq",
+        "assertNoLeak", "toUpper", "toLower", "indexOf", "lastIndexOf", "isEmpty", "trimStart", "trimEnd",
+        "stripPrefix", "stripSuffix", "padLeft", "padRight", "swapRemove", "getOr", "minVal", "maxVal",
+        "countOnes", "leadingZeros", "trailingZeros", "rotateLeft", "rotateRight", "swapBytes", "isNaN", "isInf",
+        "isFinite", "isNil", "isSome", "unwrapOr", "assertNe", "assertTrue", "assertFalse", "assertLt",
+        "assertLe", "assertGt", "assertGe", "isFrozen", "isOk", "isErr", "isDone", "formatFloat",
+        "readLine", "readByte", "setEnv", "hasEnv", "tempDir", "nowMs", "nowUs", "nowNs",
+        "nowSec", "sinceMs", "sinceNs", "sleepMs", "sleepUs", "sleepSec", "b64Enc", "b64Dec",
+        "base64Encode", "base64_encode", "base64Decode", "base64_decode", "hexEnc", "hexDec", "hexEncode", "hex_encode",
+        "hexDecode", "hex_decode", "hmacSha256", "chacha20Xor", "randomBytes", "constTimeEq", "const_time_eq", "setLevel",
+        "seekCur", "seekEnd", "copyTo", "sendFile", "recvFrom", "isAbs", "isValid", "callStr1",
+        "callStr2", "callI64Str1", "callI642Str1", "call0Str", "call1Str", "callStr1Str", "callStr2Str", "callI64Str1Str",
+        "callF64", "asStr", "asInt", "asFloat", "asBool", "isNull", "isMatch", "findIndex",
+        "replaceAll", "setStr", "setInt", "setFloat", "setBool", "pushStr", "pushInt", "isDir",
+        "mkdirAll", "listDir", "writeByteList", "isTty", "isStdinTty", "setColor", "resetColor", "colorEnabled",
+        "supportsTrueColor", "bgRgb", "stripAnsi", "visibleLen", "clearLine", "moveTo", "hideCursor", "showCursor",
+        "rawMode", "stdinReady", "readKey", "historyAdd", "historyLen", "historyGet", "historyClear", "historyLoad",
+        "historySave", "readLinePrompt", "ptySpawn", "ptyRead", "ptyWrite", "ptyResize", "ptyAlive", "ptyClose",
+        "queryOsc", "listenReuse", "listenBlocking", "acceptNb", "setNonBlocking", "setNoDelay", "setKeepAlive", "setTimeout",
+        "readFd", "lastStatus", "writeFd", "writeAllFd", "writeSliceFd", "writev2Fd", "sendFileFd", "sendFileRespFd",
+        "wsUnmask", "writeWsFrameFd", "echoOnceFd", "wsEchoFd", "lastReadBuf", "setQuickAck", "openReadFd", "fileSizeFd",
+        "closeFd", "shutdownWrite", "peerClosed", "udpNew", "udpBind", "udpSendTo", "udpRecvFrom", "udpLastPeerHost",
+        "udpLastPeerPort", "udpSetBroadcast", "connectTimeout", "peerHost", "peerPort", "localPort", "localIpv4", "listenNb",
+        "writeAll", "sendTo", "lastPeerHost", "lastPeerPort", "setBroadcast", "randomHex", "constEq", "chacha20Hex",
+        "aeadSeal", "aeadVerify", "aeadOpen", "readHex", "writeHex", "readBytes", "readBytesRange", "writeBytes",
+        "crc32Bytes", "adler32Bytes", "deflateBytes", "inflateStr", "zlibCompress", "zlibCompressBytes", "zlibDecompress", "zlibDecompressStr",
+        "gzipCompress", "gzipCompressBytes", "gzipDecompress", "gzipDecompressStr", "lz4Compress", "lz4CompressBytes", "lz4Decompress", "lz4DecompressStr",
+        "rleEncode", "rleDecode", "zipPack", "zipList", "zipExtract", "tarPack", "tarList", "tarExtract",
+        "xxhash64Bytes", "zstdCompress", "zstdCompressBytes", "zstdDecompress", "zstdDecompressStr", "lz4FrameCompress", "lz4FrameCompressBytes", "lz4FrameDecompress",
+        "lz4FrameDecompressStr", "lzwCompress", "lzwCompressBytes", "lzwDecompress", "lzwDecompressStr", "ltzCompress", "ltzCompressBytes", "ltzDecompress",
+        "ltzDecompressStr", "snappyCompress", "snappyCompressBytes", "snappyDecompress", "snappyDecompressStr", "base64EncodeBytes", "base64DecodeBytes", "base64UrlEncode",
+        "base64UrlDecode", "base64UrlEncodeBytes", "base64UrlDecodeBytes", "base32Encode", "base32Decode", "base32EncodeBytes", "base32DecodeBytes", "base58Encode",
+        "base58Decode", "base58EncodeBytes", "base58DecodeBytes", "hexEncodeBytes", "hexDecodeBytes", "urlEncode", "urlDecode", "queryParse",
+        "queryStringify", "htmlEscape", "htmlUnescape", "utf8Valid", "utf8Len", "utf16LeEncode", "utf16LeDecode", "latin1Encode",
+        "latin1Decode", "varintEncode", "varintDecode", "zigzagEncode", "zigzagDecode", "parseRecords", "parseTyped", "parseTsv",
+        "stringifyTsv", "readSheet", "sheetNames", "writeSheet", "fileSize", "loopNew", "loopAdd", "loopMod",
+        "loopDel", "loopWait", "loopEventTag", "loopEventFlags", "loopClose", "wakeNew", "wakeSignal", "wakeDrain",
+        "fdqNew", "fdqPush", "fdqPop", "fdqFree", "readFile", "writeFile", "copyZeroCopy", "withTimeout",
+        "childWithTimeout", "triggerReason", "isCancelled", "remainingMs", "tryRecv", "isClosed", "cpuCount", "rssBytes",
+        "sigInt", "SIGINT", "sigTerm", "SIGTERM", "sigUsr1", "SIGUSR1", "sigUsr2", "SIGUSR2",
+        "sigHup", "SIGHUP", "sha1B64", "indexOfByte", "eqStr", "spawnBg", "killGroup", "tryReadAll",
+        "annotationsJson", "annotationCount", "callableId", "invokeId", "typeName", "typeKind", "fieldCount", "fieldType",
+        "hasField", "hasMethod", "enumVariants", "typeInfoJson", "allTypesJson", "stubOnce", "stubWhen", "stubWhenPrefix",
+        "stubWhenContains", "returnsOnce", "whenPrefix", "whenContains", "hasStub", "callCount", "calledWith", "calledWithPrefix",
+        "calledWithContains", "firstArg", "lastArg", "argAt", "clearCalls", "clearStubs", "verifyCalled", "verifyNotCalled",
+        "verifyCalledOnce", "verifyTimes", "verifyAtLeast", "verifyAtMost", "verifyCalledWith", "verifyNotCalledWith", "verifyCalledWithPrefix", "verifyCalledWithContains",
+        "verifyLastArg", "verifyNthArg", "expectCalled", "expectNotCalled", "expectCalledOnce", "expectTimes", "expectAtLeast", "expectAtMost",
+        "expectCalledWith", "expectNotCalledWith", "expectCalledWithPrefix", "expectCalledWithContains", "expectFirstArg", "expectLastArg", "expectNthArg", "resetAll",
+        "hasLib", "hasSym", "forEach", "fnPtr", "handleOf", "fromHandle", "setGlobal", "getGlobal",
+        "sizeOf", "alignOf", "offsetOf", "fieldPtr", "bytesPtr", "listPtr", "simdLanes", "ilpWidth",
+        "dotIlp", "loadPtr", "storePtr", "spawnThread", "joinThread", "cPtr", "readI8", "readU8",
+        "readI16", "readU16", "readI32", "readU32", "readI64", "readU64", "readF32", "readF64",
+        "readPtr", "readStr", "readStrN", "readUtf16", "readUtf16N", "writeI8", "writeU8", "writeI16",
+        "writeU16", "writeI32", "writeU32", "writeI64", "writeU64", "writeF32", "writeF64", "writePtr",
+        "writeStr", "writeUtf16", "copyFrom", "fromStr", "toHex", "readU16Le", "writeU16Le", "readI16Le",
+        "writeI16Le", "readU32Le", "writeU32Le", "readU32Be", "writeU32Be"
+    ]
+    for i in range(len(canonKeys)) {
+        assertNe(upCanonBuiltin(canonKeys[i]), "")
+    }
+
+    stdMods = [
+        "asyncio", "asyncio", "asyncio", "asyncio", "asyncio", "asyncio", "asyncio", "asyncio", "asyncio", "asyncio",
+        "asyncio", "asyncio", "asyncio", "asyncio", "asyncio", "asyncio", "atomic", "atomic", "atomic", "atomic",
+        "atomic", "atomic", "bytes", "bytes", "c", "c", "c", "c", "c", "c",
+        "c", "c", "c", "c", "c", "c", "c", "c", "c", "cancel",
+        "cancel", "cancel", "cancel", "cancel", "cancel", "cancel", "cancel", "cancel", "cancel", "cbor",
+        "cbor", "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress",
+        "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress",
+        "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress", "compress",
+        "compress", "compress", "compress", "crypto", "crypto", "crypto", "crypto", "crypto", "crypto", "crypto",
+        "crypto", "crypto", "crypto", "crypto", "crypto", "crypto", "crypto", "crypto", "csv", "csv",
+        "dynlib", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding",
+        "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding",
+        "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "encoding", "file",
+        "file", "file", "file", "file", "file", "file", "file", "file", "file", "file",
+        "file", "file", "file", "file", "file", "file", "file", "http", "http", "http",
+        "ini", "ini", "io", "io", "io", "io", "io", "io", "json", "json",
+        "json", "jsonl", "jsonl", "jsonl", "lock", "lock", "log", "log", "log", "log",
+        "log", "log", "mock", "mock", "mock", "mock", "mock", "mock", "mock", "mock",
+        "mock", "mock", "mock", "mock", "mock", "mock", "mock", "mock", "mock", "mock",
+        "mock", "mock", "msgpack", "msgpack", "net", "net", "net", "net", "net", "net",
+        "net", "net", "net", "net", "net", "net", "net", "net", "net", "net",
+        "net", "net", "net", "net", "net", "net", "net", "net", "net", "net",
+        "net", "net", "net", "net", "net", "net", "net", "net", "net", "net",
+        "os", "os", "os", "os", "os", "os", "os", "os", "os", "os",
+        "os", "os", "path", "path", "path", "path", "path", "pipe", "pipe", "pipe",
+        "pipe", "pipe", "pipe", "pipe", "process", "process", "process", "signal", "signal", "signal",
+        "signal", "signal", "signal", "signal", "signal", "signal", "strings", "strings", "term", "term",
+        "term", "term", "term", "term", "term", "term", "term", "term", "term", "term",
+        "term", "term", "term", "term", "term", "term", "term", "term", "term", "term",
+        "term", "term", "term", "term", "term", "term", "term", "term", "term", "term",
+        "term", "term", "term", "term", "term", "term", "term", "time", "time", "time",
+        "time", "time", "time", "time", "time", "toml", "toml", "udp", "udp", "xlsx",
+        "xlsx", "xlsx", "xlsx", "xlsx", "xml", "xml", "yaml", "yaml"
+    ]
+    stdMethods = [
+        "loop_add", "loop_mod", "loop_del", "loop_wait", "loop_event_tag", "loop_event_flags", "loop_close", "wake_new", "wake_signal", "wake_drain",
+        "fdq_push", "fdq_pop", "fdq_free", "read_file", "write_file", "copy_zero_copy", "load", "store", "add", "sub",
+        "cas", "free", "alloc", "from_str", "alloc", "utf16", "malloc", "calloc", "realloc", "free",
+        "has_lib", "has_sym", "resolve", "set_global", "get_global", "bytes_ptr", "list_ptr", "spawn_thread", "join_thread", "new",
+        "with_timeout", "child", "child_with_timeout", "trigger", "trigger_reason", "is_cancelled", "reason", "remaining_ms", "free", "encode",
+        "decode", "crc32_bytes", "adler32_bytes", "inflate", "inflate_str", "zlib_decompress", "zlib_decompress_str", "gzip_decompress", "gzip_decompress_str", "lz4_compress_bytes",
+        "lz4_decompress", "lz4_decompress_str", "rle_encode", "rle_decode", "zip_list", "zip_extract", "tar_pack", "tar_list", "tar_extract", "xxhash64_bytes",
+        "zstd_decompress", "zstd_decompress_str", "lz4_frame_compress_bytes", "lz4_frame_decompress", "lz4_frame_decompress_str", "lzw_compress_bytes", "lzw_decompress", "lzw_decompress_str", "ltz_decompress", "ltz_decompress_str",
+        "snappy_compress_bytes", "snappy_decompress", "snappy_decompress_str", "sha256", "sha1_b64", "hmac_sha256", "b64_enc", "b64_dec", "hex_enc", "hex_dec",
+        "random_hex", "random_bytes", "const_eq", "chacha20_xor", "chacha20_hex", "aead_seal", "aead_verify", "aead_open", "parse_tsv", "stringify_tsv",
+        "open", "base64_encode_bytes", "base64_decode_bytes", "base64_url_encode_bytes", "base64_url_decode", "base64_url_decode_bytes", "base32_encode_bytes", "base32_decode", "base32_decode_bytes", "base58_encode_bytes",
+        "base58_decode", "base58_decode_bytes", "hex_encode_bytes", "hex_decode_bytes", "url_encode", "url_decode", "query_parse", "query_stringify", "html_escape", "html_unescape",
+        "utf8_len", "utf16_le_encode", "utf16_le_decode", "latin1_encode", "latin1_decode", "varint_encode", "varint_decode", "zigzag_encode", "zigzag_decode", "open",
+        "read_all", "try_read_all", "write_all", "write_byte_list", "exists", "mkdir", "mkdir_all", "is_dir", "list_dir", "remove",
+        "temp_dir", "rename", "read_hex", "write_hex", "read_bytes", "read_bytes_range", "write_bytes", "bind", "get", "post",
+        "parse", "stringify", "read_line", "read_byte", "print", "eprint", "eprintln", "flush", "parse", "object",
+        "array", "parse", "stringify", "count", "new", "free", "set_level", "level", "debug", "info",
+        "warn", "error", "spy", "stub", "stub_once", "stub_when", "stub_when_prefix", "stub_when_contains", "has_stub", "call_count",
+        "called", "called_with", "called_with_prefix", "called_with_contains", "first_arg", "last_arg", "arg_at", "args", "clear_calls", "clear_stubs",
+        "reset", "reset_all", "encode", "decode", "accept_nb", "accept", "connect", "port", "set_nonblocking", "set_nodelay",
+        "set_keepalive", "set_timeout", "read_fd", "last_status", "write_fd", "write_all_fd", "write_slice_fd", "writev2_fd", "sendfile_fd", "sendfile_resp_fd",
+        "ws_unmask", "write_ws_frame_fd", "last_read_buf", "set_quickack", "open_read_fd", "file_size_fd", "close_fd", "shutdown_write", "peer_closed", "udp_new",
+        "udp_bind", "udp_send_to", "udp_recv_from", "udp_last_peer_host", "udp_last_peer_port", "udp_set_broadcast", "connect_timeout", "peer_host", "peer_port", "local_ipv4",
+        "args", "env", "set_env", "has_env", "cwd", "platform", "hostname", "pid", "ppid", "cpu_count",
+        "rss_bytes", "exit", "join", "base", "dir", "ext", "is_abs", "send", "recv", "try_recv",
+        "len", "close", "is_closed", "free", "exec", "capture", "kill_group", "sig_int", "sig_term", "sig_usr1",
+        "sig_usr2", "sig_hup", "received", "clear", "raise", "wait", "join", "repeat", "is_tty", "is_stdin_tty",
+        "width", "height", "set_color", "reset_color", "color_enabled", "supports_truecolor", "style", "fg", "bg", "rgb",
+        "bg_rgb", "visible_len", "hr", "clear", "clear_line", "move_to", "hide_cursor", "show_cursor", "raw_mode", "stdin_ready",
+        "read_key", "history_add", "history_len", "history_get", "history_clear", "history_load", "history_save", "eof", "read_line_prompt", "confirm",
+        "pty_spawn", "pty_read", "pty_write", "pty_resize", "pty_alive", "pty_close", "query_osc", "now_ms", "now_us", "now_ns",
+        "now_sec", "since_ms", "since_ns", "sleep_ms", "sleep_us", "parse", "stringify", "bind", "new", "read",
+        "read_sheet", "sheet_names", "write", "write_sheet", "parse", "stringify", "parse", "stringify"
+    ]
+    assertEq(len(stdMods), len(stdMethods))
+    for i in range(len(stdMods)) {
+        spec = cgLookupStdlibCall(stdMods[i], stdMethods[i])
+        assertEq(len(spec), 4)
+        assertTrue(spec[0].startsWith("@up_"))
+    }
+    uniqMods = ["asyncio", "atomic", "bytes", "c", "cancel", "cbor", "compress", "crypto", "csv", "dynlib", "encoding", "file", "http", "ini", "io", "json", "jsonl", "lock", "log", "mock", "msgpack", "net", "os", "path", "pipe", "process", "signal", "strings", "term", "time", "toml", "udp", "xlsx", "xml", "yaml"]
+    for i in range(len(uniqMods)) {
+        assertEq(len(cgLookupStdlibCall(uniqMods[i], "__no_such_method__")), 0)
+    }
+}
+
+func qaMakeLockNode(id: str, name: str, ver: str, ref: str, integrity: str) -> PkgLockNode {
+    n = PkgLockNode(id)
+    n.name = name
+    n.version = ver
+    n.ref = ref
+    n.integrity = integrity
+    return n
+}
+
+test "deep branch coverage: semver, store, lock, manifest, coverage, diag UTF-8, loader, compiler, builtin_docs, test_runner" {
+    origCwd = os.cwd()
+    tmpDir = file.tempDir().replace("\\", "/") + "/up_qa_deep_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(tmpDir)
+
+    # 1. src/test_runner.up: trResolveSelfBin + trDiscoverFiles empty
+    assertNe(trResolveSelfBin(), "")
+    emptyDir = tmpDir + "/empty_discover"
+    file.mkdirAll(emptyDir)
+    assertEq(int(qaChdir(emptyDir)), 0)
+    assertEq(len(trDiscoverFiles(List<str>())), 0)
+    assertEq(int(qaChdir(origCwd)), 0)
+
+    # 2. src/pkg_semver.up edge cases
+    vBuild = pkgParseSemVer("1.2.3+build.42")
+    assertTrue(vBuild.valid)
+    assertEq(vBuild.patch, 3)
+    assertFalse(pkgParseSemVer("1.2.3.4").valid)
+    vPre1 = pkgParseSemVer("1.0.0-alpha.1")
+    vPre2 = pkgParseSemVer("1.0.0-alpha.1")
+    assertEq(pkgSemVerCmp(vPre1, vPre2), 0)
+    assertFalse(pkgSemVerSatisfiesAtom(vPre1, "*"))
+    assertTrue(pkgSemVerSatisfiesAtom(pkgParseSemVer("0.5.0"), "^0"))
+    assertTrue(pkgSemVerSatisfiesAtom(pkgParseSemVer("0.0.5"), "^0.0"))
+    assertTrue(pkgSemVerSatisfiesAtom(pkgParseSemVer("1.2.3"), "v1.2.x"))
+    assertFalse(pkgSemVerSatisfiesAtom(pkgParseSemVer("1.2.3"), "1.2.3.x"))
+    atoms = pkgSplitConstraintAtoms("  >=1.0.0 ,  <2.0.0  ")
+    assertEq(len(atoms), 2)
+    best1 = pkgBestTagForConstraintsOpt(["v2.0.0", "v1.5.0", "v1.0.0"], [">=1.0.0", "<2.0.0"], "v2.0.0", "highest", false)
+    assertEq(best1, "v1.5.0")
+    best2 = pkgBestTagForConstraintsOpt(["v2.0.0", "v1.5.0", "v1.0.0"], [">=1.0.0", "<2.0.0"], "", "mvs", false)
+    assertEq(best2, "v1.0.0")
+
+    # 3. src/pkg_store.up edge cases
+    assertEq(pkgCanonPath("/"), "/")
+    assertEq(pkgGitCloneUrl("github.com/acme/demo.git"), "https://github.com/acme/demo.git")
+    assertEq(pkgCanonicalRemoteBase("https://GitHub.com/Acme/Demo.git"), "github.com/Acme/Demo")
+    assertEq(pkgCanonicalRemoteBase("///HostOnly"), "hostonly")
+
+    # 4. src/pkg_lock.up edge cases (setDep overwrite, quoted keys, pathToId, diff changed/integrity)
+    ln1 = qaMakeLockNode("a@1.0.0", "a", "1.0.0", "v1.0.0", "sha256:111")
+    ln1.setDep("b", "b@1.0.0")
+    ln1.setDep("b", "b@2.0.0")
+    assertEq(ln1.depTargets[0], "b@2.0.0")
+
+    lockDir = tmpDir + "/lock_case"
+    pkgADir = lockDir + "/local_a"
+    file.mkdirAll(pkgADir)
+    lockTxt = "version = 3\nmanifest_hash = \"h1\"\nstrategy = \"highest\"\n\n[root]\ndeps = []\n\n[[package]]\nid = \"local:a\"\nname = \"a\"\nversion = \"1.0.0\"\npath = \"" + pkgADir + "\" # inline comment\nintegrity = \"sha256:aaa\"\n\"extra_quoted\" = \"ok\"\n"
+    lockP = lockDir + "/up.lock"
+    file.writeAll(lockP, lockTxt)
+    ld1 = pkgReadLockfile(lockP)
+    assertTrue(ld1.exists)
+    assertEq(len(ld1.nodes), 1)
+
+    prevL = PkgLockData()
+    prevL.exists = true
+    nextL = PkgLockData()
+    nextL.exists = true
+    prevL.addNode(qaMakeLockNode("x@main", "x", "main", "main", "sha256:1"))
+    nextL.addNode(qaMakeLockNode("x@dev", "x", "dev", "dev", "sha256:1"))
+    prevL.addNode(qaMakeLockNode("y@1.0.0", "y", "1.0.0", "v1.0.0", "sha256:old"))
+    nextL.addNode(qaMakeLockNode("y@1.0.0", "y", "1.0.0", "v1.0.0", "sha256:new"))
+    prevL.addNode(qaMakeLockNode("z@1.0.0", "z", "1.0.0", "v1.0.0", "sha256:z1"))
+    prevL.addNode(qaMakeLockNode("z@2.0.0", "z", "2.0.0", "v2.0.0", "sha256:z2"))
+    nextL.addNode(qaMakeLockNode("z@1.0.0", "z", "1.0.0", "v1.0.0", "sha256:z1_upd"))
+    nextL.addNode(qaMakeLockNode("z@2.0.0", "z", "2.0.0", "v2.0.0", "sha256:z2"))
+    diff = pkgDiffLockfiles(prevL, nextL)
+    assertGe(len(diff.changed), 3)
+
+    # 5. src/pkg_manifest.up edge cases
+    arrS = pkgParseTomlArrayHelper("['a,b', 'c']")
+    assertEq(len(arrS), 2)
+    pairs = List<List<str>>()
+    pkgManifestSetPair(pairs, "foo", "1.0.0")
+    pkgManifestSetPair(pairs, "foo", "2.0.0")
+    assertEq(pairs[0][1], "2.0.0")
+    mTxt = "[package]\nname = \"ws\"\nversion = \"0.1.0\"\n[resolution]\nstrategy = \"highest\"\n[workspace]\nmembers = [\"pkg_exact\"]\n"
+    mParsed = pkgParseManifestText(mTxt)
+    assertEq(mParsed.strategy, "highest")
+    wsRoot = tmpDir + "/ws_root"
+    file.mkdirAll(wsRoot + "/pkg_exact")
+    file.writeAll(wsRoot + "/upkg.toml", mTxt)
+    file.writeAll(wsRoot + "/pkg_exact/upkg.toml", "[package]\nname = \"pkg_exact\"\nversion = \"0.1.0\"\n")
+    mems = pkgDiscoverWorkspaceMembers(wsRoot, mParsed.wsMembers, mParsed.wsExclude)
+    assertEq(len(mems), 1)
+
+    # 6. src/diag.up UTF-8, tab, CRLF, and fallback source key edge cases
+    assertEq(diagUtf8CharLen(128), 1)
+    assertEq(diagUtf8CharLen(240), 4)
+    emojiSrc = "\t🚀x\r\n"
+    lc = diagLineCol(emojiSrc, 5)
+    assertEq(lc[0], 1)
+    assertGe(diagInferEndByte(emojiSrc, 1), 5)
+    assertGe(diagInferEndByte("abc", 99), 3)
+    fbSrcs = Map<str, str>()
+    fbSrcs[""] = "\t🚀x\r\n"
+    dTab = Diag("E_PARSE", "bad token", "", "missing_key.up", 1, 2, 1, 5)
+    rTab = diagRenderWithColor(dTab, fbSrcs, false)
+    assertTrue(rTab.contains("bad token"))
+
+    # 7. src/coverage.up sorting, range coalescing, empty file, and color enabled
+    prevFc = os.env("FORCE_COLOR")
+    prevNc = os.env("NO_COLOR")
+    prevUnc = os.env("UP_NO_COLOR")
+    prevCc = os.env("CLICOLOR")
+    prevTm = os.env("TERM")
+    _ = os.setEnv("NO_COLOR", "")
+    _ = os.setEnv("UP_NO_COLOR", "")
+    _ = os.setEnv("CLICOLOR", "")
+    _ = os.setEnv("TERM", "xterm-256color")
+    _ = os.setEnv("FORCE_COLOR", "1")
+    assertTrue(covColorEnabled(false))
+    _ = os.setEnv("FORCE_COLOR", prevFc)
+    _ = os.setEnv("NO_COLOR", prevNc)
+    _ = os.setEnv("UP_NO_COLOR", prevUnc)
+    _ = os.setEnv("CLICOLOR", prevCc)
+    _ = os.setEnv("TERM", prevTm)
+
+    cLines = [CovLine(10, 0), CovLine(3, 0), CovLine(4, 0), CovLine(1, 2), CovLine(8, 0), CovLine(9, 0)]
+    covSortLines(cLines)
+    assertEq(cLines[0].line, 1)
+    assertEq(covFormatUncoveredRanges(cLines), "3-4, 8-10")
+    sArr = ["z.up", "a.up", "m.up"]
+    covSortStrings(sArr)
+    assertEq(sArr[0], "a.up")
+    repEmpty = covBuildReport(["src/empty_cov.up"], List<str>(), Map<str, str>(), Map<str, int>(), Map<str, int>(), true)
+    assertEq(len(repEmpty.files), 1)
+
+    # 8. src/loader.up: from-import brace syntax + upkg.toml/up.lock LoaderPkgCtx paths
+    toksFrom = lexFile("from foo.bar import { alpha, beta }\nfunc main() { }\n", "t.up")
+    assertGt(loaderSkipImportEnd(toksFrom, 0), 4)
+    impsFrom = loaderScanImports(toksFrom)
+    assertEq(len(impsFrom), 1)
+    assertEq(impsFrom[0], "foo.bar")
+
+    ldProj = tmpDir + "/ld_proj"
+    file.mkdirAll(ldProj + "/sub")
+    file.writeAll(ldProj + "/upkg.toml", "[package]\nname = \"ld_proj\"\nversion = \"0.1.0\"\n[dependencies]\ndep_a = \"path:./dep_a\"\n")
+    file.mkdirAll(ldProj + "/dep_a")
+    file.writeAll(ldProj + "/dep_a/upkg.toml", "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\n")
+    lctx = LoaderPkgCtx(ldProj + "/sub")
+    deps1 = lctx.getManifestDeps(ldProj, false)
+    deps2 = lctx.getManifestDeps(ldProj, false)
+    assertTrue(deps1.has("dep_a"))
+    assertTrue(deps2.has("dep_a"))
+    assertEq(lctx.ownerIdOf(ldProj + "/dep_a"), "dir:" + pkgCanonPath(ldProj + "/dep_a"))
+    assertEq(lctx.ownerIdOf(tmpDir), "<root>")
+
+    # 9. src/compiler.up: TEMP trailing slash normalization, compRunCc, compRunCcUnit, compLinkDriverObjs
+    prevCacheDir = os.env("UP_CACHE_DIR")
+    prevTmp = os.env("TEMP")
+    _ = os.setEnv("UP_CACHE_DIR", "")
+    _ = os.setEnv("TEMP", tmpDir + "/cdir_tmp///")
+    cd = compCacheDir()
+    assertTrue(cd.contains("cdir_tmp"))
+    _ = os.setEnv("TEMP", prevTmp)
+    _ = os.setEnv("UP_CACHE_DIR", prevCacheDir)
+    if os.platform() != "windows" {
+        assertEq(compRunCc("true"), 0)
+        fLl = tmpDir + "/u.ll"
+        fTmp = tmpDir + "/u.tmp.o"
+        fObj = tmpDir + "/u.o"
+        file.writeAll(fLl, "; empty\n")
+        file.writeAll(fObj, "old")
+        assertEq(compRunCcUnit("cp '" + fLl + "' '" + fTmp + "'", fTmp, fObj, fLl), 0)
+        assertTrue(file.exists(fObj))
+        assertFalse(file.exists(fLl))
+        assertNe(compLinkDriverObjs(tmpDir, [tmpDir + "/nonexistent_qa.o"], "0123456789abcdef", tmpDir + "/out_qa", "", false, true), 0)
+    }
+
+    # 10. src/builtin_docs.up: UP_DOC_ROOT + missing anchor + camelCase canonical recursion
+    prevDocRoot = os.env("UP_DOC_ROOT")
+    _ = os.setEnv("UP_DOC_ROOT", origCwd + "/docs")
+    assertEq(builtinResolveDocRoot("/nonexistent/file.up"), origCwd + "/docs")
+    _ = os.setEnv("UP_DOC_ROOT", prevDocRoot)
+    assertEq(builtinFindDocLine(origCwd + "/docs/concepts/builtins.md", "__NO_SUCH_ANCHOR_QA__"), 0)
+    assertEq(builtinLookupEntry("readN", "").name, "readN")
+    _ = builtinLookupEntry("base64Encode", "")
+
+    qaRmDir(tmpDir)
+}
+
+test "live CLI subprocess UX: up completion, typo suggestion, --no-color, and NO_COLOR=1" {
+    if os.platform() != "windows" {
+        upBin = process.capture("command -v up 2>/dev/null").trim()
+        if upBin != "" && file.exists(upBin) {
+            bOut = process.capture("'" + upBin + "' completion bash 2>&1")
+            assertTrue(bOut.contains("_up_completions"))
+            zOut = process.capture("'" + upBin + "' completion zsh 2>&1")
+            assertTrue(zOut.contains("#compdef up"))
+            fOut = process.capture("'" + upBin + "' completion fish 2>&1")
+            assertTrue(fOut.contains("complete -c up"))
+            pOut = process.capture("'" + upBin + "' completion pwsh 2>&1")
+            assertTrue(pOut.contains("Register-ArgumentCompleter"))
+
+            typoOut = process.capture("'" + upBin + "' --no-color biuld 2>&1")
+            assertTrue(typoOut.contains("did you mean 'up build'?"))
+            assertFalse(typoOut.contains("\x1b["))
+
+            ncOut = process.capture("NO_COLOR=1 FORCE_COLOR=1 '" + upBin + "' tset 2>&1")
+            assertTrue(ncOut.contains("did you mean 'up test'?"))
+            assertFalse(ncOut.contains("\x1b["))
+        }
+    }
+}

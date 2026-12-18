@@ -1,5 +1,8 @@
 # Self-hosted up compiler: Unified structured diagnostics with exact spans, UTF-8/UTF-16 coordinates,
-# Rust-style CLI rendering (`^~~~`), edit-distance suggestions, and LSP JSON formatting.
+# Rust-style CLI rendering (`^~~~`), NO_COLOR-aware ANSI styling, edit-distance suggestions, and LSP JSON formatting.
+
+import os
+import term
 
 class Diag {
     code: str
@@ -217,14 +220,47 @@ func diagRepeatCh(ch: str, cnt: int) -> str {
     return sb.str()
 }
 
-func diagRender(d: Diag, sources: Map<str, str>) -> str {
+func diagColorEnabled() -> bool {
+    if os.env("NO_COLOR") != "" { return false }
+    if os.env("UP_NO_COLOR") != "" { return false }
+    if os.env("CLICOLOR") == "0" { return false }
+    if os.env("TERM") == "dumb" { return false }
+    if os.env("FORCE_COLOR") != "" || os.env("CLICOLOR_FORCE") != "" { return true }
+    return term.colorEnabled()
+}
+
+func diagAnsi(code: str, text: str, useColor: bool) -> str {
+    if !useColor { return text }
+    return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+func diagDefaultHelp(code: str) -> str {
+    match code {
+        "E_DOUBLE_DROP" => return "remove the duplicate 'drop' call; lexical scope frees handles automatically"
+        "E_USE_AFTER_MOVE" => return "clone or borrow the value before moving it, or reorder the use before the move"
+        "E_FLOW_UNHANDLED" => return "settle every UpFlow handle with 'down handle' or 'downAll(handles)' before leaving scope"
+        "E_FLOW_CONSUMED" => return "store the result of 'down handle' in a local variable instead of calling 'down' twice"
+        "E_UNDEFINED_VAR" => return "declare the variable before use or check for typos in its name"
+        "E_UNDEFINED_FUNC" => return "define the function, import its module, or check the function spelling"
+        "E_UNDEFINED_TYPE" => return "define the class/enum/interface or import it from its defining module"
+        "E_UNDEFINED_FIELD" => return "check the field name on the target class or add the field declaration"
+        "E_UNDEFINED_METHOD" => return "verify the method name and receiver type, or import the extension method"
+        "E_TYPE_MISMATCH" => return "convert the expression to the expected type or update the type annotation"
+        "E_RETURN_TYPE" => return "return a value matching the declared function return type"
+        "E_INVALID_ARG_TYPE" => return "pass an argument matching the parameter type or cast explicitly"
+        "E_IMMUTABLE_ASSIGN", "E_CONST_ASSIGN" => return "bind a mutable variable instead of reassigning a 'const' or frozen binding"
+        "E_PARSE" => return "check syntax near the caret for missing braces, parentheses, or separators"
+        _ => return ""
+    }
+}
+
+func diagRenderWithColor(d: Diag, sources: Map<str, str>, useColor: bool) -> str {
     sb = StrBuf()
     code = d.code
     if code == "" { code = "E_COMPILER" }
-    sb.append("error[")
-    sb.append(code)
-    sb.append("]: ")
-    sb.append(d.msg)
+    sb.append(diagAnsi("1;31", "error[" + code + "]", useColor))
+    sb.append(": ")
+    sb.append(diagAnsi("1", d.msg, useColor))
     sb.append("\n")
 
     src = ""
@@ -248,7 +284,9 @@ func diagRender(d: Diag, sources: Map<str, str>) -> str {
 
     flabel = d.file
     if flabel == "" { flabel = "<source>" }
-    sb.append("  --> ")
+    sb.append("  ")
+    sb.append(diagAnsi("1;36", "-->", useColor))
+    sb.append(" ")
     sb.append(flabel)
     sb.append(":")
     sb.append(str(ln))
@@ -261,12 +299,16 @@ func diagRender(d: Diag, sources: Map<str, str>) -> str {
         lineEnd = lineStart + len(srcLine)
         gutter = str(ln)
         pad = diagRepeatCh(" ", len(gutter))
+        bar = diagAnsi("36", "|", useColor)
         sb.append("\n ")
         sb.append(pad)
-        sb.append(" |")
+        sb.append(" ")
+        sb.append(bar)
         sb.append("\n ")
-        sb.append(gutter)
-        sb.append(" | ")
+        sb.append(diagAnsi("36", gutter, useColor))
+        sb.append(" ")
+        sb.append(bar)
+        sb.append(" ")
         sb.append(srcLine)
 
         lead = diagCaretLead(srcLine, cl - 1)
@@ -285,14 +327,17 @@ func diagRender(d: Diag, sources: Map<str, str>) -> str {
             }
         }
         if spanLen < 1 { spanLen = 1 }
+        caret = "^"
+        if spanLen > 1 {
+            caret = caret + diagRepeatCh("~", spanLen - 1)
+        }
         sb.append("\n ")
         sb.append(pad)
-        sb.append(" | ")
+        sb.append(" ")
+        sb.append(bar)
+        sb.append(" ")
         sb.append(lead)
-        sb.append("^")
-        if spanLen > 1 {
-            sb.append(diagRepeatCh("~", spanLen - 1))
-        }
+        sb.append(diagAnsi("1;31", caret, useColor))
     }
 
     if d.relLine > 0 && d.relMsg != "" {
@@ -300,7 +345,9 @@ func diagRender(d: Diag, sources: Map<str, str>) -> str {
         if rf == "" { rf = flabel }
         rc = d.relCol
         if rc < 1 { rc = 1 }
-        sb.append("\nnote: ")
+        sb.append("\n")
+        sb.append(diagAnsi("1;36", "note", useColor))
+        sb.append(": ")
         sb.append(d.relMsg)
         sb.append(" (")
         sb.append(rf)
@@ -310,11 +357,21 @@ func diagRender(d: Diag, sources: Map<str, str>) -> str {
         sb.append(str(rc))
         sb.append(")")
     }
-    if d.help != "" {
-        sb.append("\nhelp: ")
-        sb.append(d.help)
+    helpText = d.help
+    if helpText == "" {
+        helpText = diagDefaultHelp(code)
+    }
+    if helpText != "" {
+        sb.append("\n")
+        sb.append(diagAnsi("1;32", "help", useColor))
+        sb.append(": ")
+        sb.append(helpText)
     }
     return sb.str()
+}
+
+func diagRender(d: Diag, sources: Map<str, str>) -> str {
+    return diagRenderWithColor(d, sources, diagColorEnabled())
 }
 
 func diagLspJsonEscape(s: str) -> str {
@@ -372,6 +429,7 @@ func diagEditDist(a: str, b: str) -> int {
     if la == 0 { return lb }
     if lb == 0 { return la }
     if la > 48 || lb > 48 { return 99 }
+    prev2 = listFill(lb + 1, 0)
     prev = listFill(lb + 1, 0)
     cur = listFill(lb + 1, 0)
     for j in range(lb + 1) {
@@ -381,17 +439,23 @@ func diagEditDist(a: str, b: str) -> int {
         cur[0] = i
         ca = a.byteAt(i - 1)
         for j in range(1, lb + 1) {
+            cb = b.byteAt(j - 1)
             cost = 1
-            if ca == b.byteAt(j - 1) { cost = 0 }
+            if ca == cb { cost = 0 }
             d1 = prev[j] + 1
             d2 = cur[j - 1] + 1
             d3 = prev[j - 1] + cost
             m = d1
             if d2 < m { m = d2 }
             if d3 < m { m = d3 }
+            if i > 1 && j > 1 && ca == b.byteAt(j - 2) && a.byteAt(i - 2) == cb {
+                tr = prev2[j - 2] + 1
+                if tr < m { m = tr }
+            }
             cur[j] = m
         }
         for j in range(lb + 1) {
+            prev2[j] = prev[j]
             prev[j] = cur[j]
         }
     }
@@ -401,13 +465,17 @@ func diagEditDist(a: str, b: str) -> int {
 func diagSuggest(target: str, cands: List<str>) -> str {
     if len(target) == 0 { return "" }
     maxD = 2
-    if len(target) <= 3 { maxD = 1 }
+    if len(target) <= 2 { maxD = 1 }
+    else if len(target) >= 8 { maxD = 3 }
+    tLow = target.toLower()
     best = ""
     bestD = maxD + 1
     for i in range(len(cands)) {
         c = cands[i]
         if c == target || c.startsWith("__") { continue }
         d = diagEditDist(target, c)
+        dLow = diagEditDist(tLow, c.toLower())
+        if dLow < d { d = dLow }
         if d < bestD {
             bestD = d
             best = c
@@ -415,6 +483,12 @@ func diagSuggest(target: str, cands: List<str>) -> str {
     }
     if bestD <= maxD { return best }
     return ""
+}
+
+func diagSuggestHelp(target: str, cands: List<str>, prefix: str) -> str {
+    sug = diagSuggest(target, cands)
+    if sug == "" { return "" }
+    return "did you mean `" + prefix + sug + "`?"
 }
 
 func diagDedup(items: List<Diag>) -> List<Diag> {

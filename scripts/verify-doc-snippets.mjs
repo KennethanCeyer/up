@@ -106,31 +106,15 @@ function lintUpSnippet(id, code) {
   return errs;
 }
 
+const STUB_MANIFEST = JSON.parse(
+  fs.readFileSync(path.join(ROOT, "tests", "doc_snippet_stubs.json"), "utf8")
+);
+
 function makeStubWorkspace(tmpDir) {
-  fs.mkdirSync(path.join(tmpDir, "sub"), { recursive: true });
-  fs.writeFileSync(
-    path.join(tmpDir, "sub", "geometry.up"),
-    `class Circle {\n    r: float\n    func init(r: float) { this.r = r }\n}\nfunc area(w: float, h: float) -> float => w * h\nfunc perimeter(w: float, h: float) -> float => 2.0 * (w + h)\n`,
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(tmpDir, "up_ui.up"),
-    `class UiNode {\n    tag: str\n    func init(tag: str = "") { this.tag = tag }\n    func column(gap: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func row(gap: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func card(padding: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func text(s: str, size: int = 14, bold: bool = false) -> UiNode => this\n    func button(label: str, onClick: str = "", variant: str = "") -> UiNode => this\n}\nfunc scaffold(title: str, dark: bool = false, fab: str = "", fabAction: str = "", body: (UiNode) -> UiNode) -> UiNode => body(UiNode(title))\nfunc column() -> UiNode => UiNode("col")\nfunc row() -> UiNode => UiNode("row")\nfunc card() -> UiNode => UiNode("card")\n`,
-    "utf8"
-  );
-  // Minimal official package namespace stubs for docs/concepts/official_packages.md & pkg_and_lsp.md
-  for (const [pkg, body] of [
-    ["up/data.up", `class DataFrame { n: int\n func init(n: int = 0) { this.n = n } }\nclass Series { n: int\n func init(n: int = 0) { this.n = n } }\n`],
-    ["up/orm.up", `class DbTable { n: int\n func init(n: int = 0) { this.n = n } }\nclass Migrator { n: int\n func init(n: int = 0) { this.n = n } }\nfunc dbSqlite(path: str) -> DbTable => DbTable(len(path))\n`],
-    ["up/plot.up", `class Chart { n: int\n func init(n: int = 0) { this.n = n } }\n`],
-    ["up/num.up", `class NdArray { n: int\n func init(n: int = 0) { this.n = n } }\nfunc linspace(a: float, b: float, n: int) -> NdArray => NdArray(n)\nfunc toNdArray(xs: List<float>) -> NdArray => NdArray(len(xs))\n`],
-    ["up/image.up", `class Image { n: int\n func init(n: int = 0) { this.n = n } }\nclass Color { r: int\n func init(r: int = 0) { this.r = r } }\nfunc toColor(r: int) -> Color => Color(r)\n`],
-    ["up/audio.up", `class AudioBuffer { n: int\n func init(n: int = 0) { this.n = n } }\nfunc sineWave(hz: float) -> AudioBuffer => AudioBuffer(1)\n`],
-    ["up/ml.up", `class Linear { n: int\n func init(n: int = 0) { this.n = n } }\nclass AdamW { n: int\n func init(n: int = 0) { this.n = n } }\nclass HuberLoss { n: int\n func init(n: int = 0) { this.n = n } }\nfunc sequential() -> Linear => Linear(0)\nfunc toTensor(xs: List<float>) -> Linear => Linear(len(xs))\n`],
-  ]) {
-    const fp = path.join(tmpDir, pkg);
+  for (const stub of STUB_MANIFEST.stubs) {
+    const fp = path.join(tmpDir, stub.path);
     fs.mkdirSync(path.dirname(fp), { recursive: true });
-    fs.writeFileSync(fp, body, "utf8");
+    fs.writeFileSync(fp, stub.content, "utf8");
   }
 }
 
@@ -232,11 +216,11 @@ function wrapIfFragment(rel, code, preamble) {
 
 function shouldExecuteMain(rel, code) {
   if (!/^\s*func\s+main\s*\(/m.test(code)) return false;
-  if (/@c\.extern|http\.bind|tcp\.listen|tcp\.connect|udp\.bind|user32\.dll|libc\.so|file\.readAll\(|file\.open\(|os\.args\(|process\.exec|panic\(|throw\s+Error\(|up_ui|up\.data|up\.orm|up\.ml|sub\.geometry/.test(code)) {
-    return false;
+  for (const tok of STUB_MANIFEST.skipExecuteTokens) {
+    if (code.includes(tok)) return false;
   }
-  if (rel.endsWith("networking.md") || rel.endsWith("c_interop.md") || rel.endsWith("android.md") || rel.endsWith("ios.md") || rel.endsWith("wasm.md")) {
-    return false;
+  for (const suffix of STUB_MANIFEST.skipExecuteFiles) {
+    if (rel.endsWith(suffix)) return false;
   }
   return true;
 }

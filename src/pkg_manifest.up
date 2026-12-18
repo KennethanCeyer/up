@@ -1,0 +1,561 @@
+# Self-hosted up package manager: upkg.toml manifest parser, serializer, workspace discovery, and overrides
+
+import os
+import file
+import c
+import pkgStripTrailingSlash, pkgCanonPath, pkgInferNameFromSpec, pkgManifestPath, pkgRelativePath, pkgHashBytes from pkg_store
+
+func pkgStripTomlComment(line: str) -> str {
+    inDbl = false
+    inSgl = false
+    for i in range(len(line)) {
+        b = line.byteAt(i)
+        if b == 34 && !inSgl { inDbl = !inDbl }
+        else if b == 39 && !inDbl { inSgl = !inSgl }
+        else if b == 35 && !inDbl && !inSgl {
+            return line.readN(0, i).toStr()
+        }
+    }
+    return line
+}
+
+func pkgUnquote(s: str) -> str {
+    t = s.trim()
+    if len(t) >= 2 && ((t.startsWith("\"") && t.endsWith("\"")) || (t.startsWith("'") && t.endsWith("'"))) {
+        return t.readN(1, len(t) - 2).toStr()
+    }
+    return t
+}
+
+func pkgFormatTomlKey(k: str) -> str {
+    if k == "" { return "\"\"" }
+    for i in range(len(k)) {
+        b = k.byteAt(i)
+        isAlnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !isAlnum { return "\"" + k + "\"" }
+    }
+    return k
+}
+
+func pkgParseTomlArrayHelper(rawVal: str) -> List<str> {
+    out = List<str>()
+    s = rawVal.trim()
+    if !s.startsWith("[") || !s.endsWith("]") { return out }
+    inner = s.readN(1, len(s) - 2).toStr().trim()
+    if inner == "" { return out }
+    inD = false
+    inS = false
+    cur = StrBuf()
+    inLen = len(inner)
+    pIn = c.cstr(inner)
+    for i in range(inLen) {
+        b = pIn.readU8(i)
+        if b == 34 && !inS {
+            inD = !inD
+            continue
+        }
+        if b == 39 && !inD {
+            inS = !inS
+            continue
+        }
+        if b == 44 && !inD && !inS {
+            item = cur.str().trim()
+            if item != "" { out.push(item) }
+            cur = StrBuf()
+            continue
+        }
+        cur.appendByte(byte(b))
+    }
+    tail = cur.str().trim()
+    if tail != "" { out.push(tail) }
+    return out
+}
+
+func pkgParseInlineDep(alias: str, rawVal: str) -> List<str> {
+    # Returns [normalizedSpec, isOptionalFlag("1" or "0")]
+    res = List<str>()
+    s = rawVal.trim()
+    if !s.startsWith("{") || !s.endsWith("}") {
+        res.push(pkgUnquote(s))
+        res.push("0")
+        return res
+    }
+    inner = s.readN(1, len(s) - 2).toStr().trim()
+    parts = List<str>()
+    cur = StrBuf()
+    inD = false
+    inS = false
+    depth = 0
+    for i in range(len(inner)) {
+        b = inner.byteAt(i)
+        if b == 34 && !inS { inD = !inD }
+        else if b == 39 && !inD { inS = !inS }
+        else if !inD && !inS && b == 91 { depth += 1 }
+        else if !inD && !inS && b == 93 && depth > 0 { depth -= 1 }
+        if b == 44 && !inD && !inS && depth == 0 {
+            pt = cur.str().trim()
+            if pt != "" { parts.push(pt) }
+            cur = StrBuf()
+            continue
+        }
+        cur.appendByte(byte(b))
+    }
+    tail = cur.str().trim()
+    if tail != "" { parts.push(tail) }
+
+    isOpt = false
+    isWs = false
+    verStr = ""
+    pathStr = ""
+    specStr = ""
+    repoStr = ""
+    for i in range(len(parts)) {
+        pt = parts[i]
+        eq = pt.indexOf("=")
+        if eq <= 0 { continue }
+        fk = pkgUnquote(pt.readN(0, eq).toStr().trim())
+        fv = pt.readN(eq + 1, len(pt) - eq - 1).toStr().trim()
+        if fk == "optional" && fv == "true" { isOpt = true }
+        else if fk == "workspace" && fv == "true" { isWs = true }
+        else if fk == "version" { verStr = pkgUnquote(fv) }
+        else if fk == "path" { pathStr = pkgUnquote(fv) }
+        else if fk == "spec" { specStr = pkgUnquote(fv) }
+        else if fk == "repo" { repoStr = pkgUnquote(fv) }
+    }
+    outSpec = ""
+    if isWs {
+        if verStr != "" { outSpec = "workspace:" + verStr }
+        else { outSpec = "workspace:*" }
+    } else if pathStr != "" {
+        outSpec = pathStr
+    } else if specStr != "" {
+        outSpec = specStr
+    } else {
+        base = repoStr
+        if base == "" { base = alias }
+        if verStr != "" { outSpec = base + "@" + verStr }
+        else { outSpec = base }
+    }
+    res.push(outSpec)
+    if isOpt { res.push("1") } else { res.push("0") }
+    return res
+}
+
+class PkgManifest {
+    name: str
+    version: str
+    description: str
+    license: str
+    homepage: str
+    entry: str
+    upVersion: str
+    deps: List<List<str>>
+    devDeps: List<List<str>>
+    optDeps: List<List<str>>
+    peerDeps: List<List<str>>
+    buildDeps: List<List<str>>
+    overrides: Map<str, str>
+    wsMembers: List<str>
+    wsExclude: List<str>
+    wsDeps: Map<str, str>
+    strategy: str
+    strictPeers: bool
+    allowPrerelease: bool
+
+    func init() {
+        this.name = ""
+        this.version = "0.1.0"
+        this.description = ""
+        this.license = ""
+        this.homepage = ""
+        this.entry = ""
+        this.upVersion = ""
+        this.deps = List<List<str>>()
+        this.devDeps = List<List<str>>()
+        this.optDeps = List<List<str>>()
+        this.peerDeps = List<List<str>>()
+        this.buildDeps = List<List<str>>()
+        this.overrides = Map<str, str>()
+        this.wsMembers = List<str>()
+        this.wsExclude = List<str>()
+        this.wsDeps = Map<str, str>()
+        this.strategy = "highest"
+        this.strictPeers = false
+        this.allowPrerelease = false
+    }
+}
+
+func pkgManifestSetPair(list: List<List<str>>, key: str, val: str) -> nil {
+    for i in range(len(list)) {
+        if list[i][0] == key {
+            list[i][1] = val
+            return
+        }
+    }
+    pair = List<str>()
+    pair.push(key)
+    pair.push(val)
+    list.push(pair)
+}
+
+func pkgManifestGetPair(list: List<List<str>>, key: str) -> str {
+    for i in range(len(list)) {
+        if list[i][0] == key { return list[i][1] }
+    }
+    return ""
+}
+
+func pkgParseManifestText(raw: str) -> PkgManifest {
+    m = PkgManifest()
+    lines = raw.split("\n")
+    sec = ""
+    i = 0
+    while i < len(lines) {
+        t = pkgStripTomlComment(lines[i]).trim()
+        i += 1
+        if t == "" { continue }
+        if t.startsWith("[") && t.endsWith("]") && !t.startsWith("[[") {
+            sec = t
+            continue
+        }
+        eqIdx = t.indexOf("=")
+        if eqIdx <= 0 { continue }
+        k = pkgUnquote(t.readN(0, eqIdx).toStr().trim())
+        vRaw = t.readN(eqIdx + 1, len(t) - eqIdx - 1).toStr().trim()
+        if vRaw.startsWith("[") && !vRaw.endsWith("]") {
+            while i < len(lines) && !vRaw.endsWith("]") {
+                nxt = pkgStripTomlComment(lines[i]).trim()
+                i += 1
+                if nxt != "" { vRaw = vRaw + " " + nxt }
+            }
+        }
+        if k == "" || vRaw == "" { continue }
+        if sec == "[package]" {
+            v = pkgUnquote(vRaw)
+            if k == "name" { m.name = v }
+            else if k == "version" { m.version = v }
+            else if k == "description" { m.description = v }
+            else if k == "license" { m.license = v }
+            else if k == "homepage" { m.homepage = v }
+            else if k == "entry" { m.entry = v }
+            else if k == "up_version" { m.upVersion = v }
+        } else if sec == "[resolution]" {
+            v = pkgUnquote(vRaw)
+            if k == "strategy" {
+                if v.toLower() == "mvs" { m.strategy = "mvs" }
+                else { m.strategy = "highest" }
+            } else if k == "strict_peers" {
+                m.strictPeers = (vRaw == "true")
+            } else if k == "allow_prerelease" {
+                m.allowPrerelease = (vRaw == "true")
+            }
+        } else if sec == "[workspace]" {
+            if k == "members" { m.wsMembers = pkgParseTomlArrayHelper(vRaw) }
+            else if k == "exclude" { m.wsExclude = pkgParseTomlArrayHelper(vRaw) }
+        } else if sec == "[workspace.dependencies]" {
+            norm = pkgParseInlineDep(k, vRaw)
+            if norm[0] != "" { m.wsDeps[k] = norm[0] }
+        } else if sec == "[overrides]" || sec == "[resolutions]" || sec == "[patch]" {
+            m.overrides[k] = pkgUnquote(vRaw)
+        } else if sec == "[dependencies]" {
+            norm = pkgParseInlineDep(k, vRaw)
+            if norm[0] != "" {
+                if norm[1] == "1" { pkgManifestSetPair(m.optDeps, k, norm[0]) }
+                else { pkgManifestSetPair(m.deps, k, norm[0]) }
+            }
+        } else if sec == "[dev]" || sec == "[dev-dependencies]" {
+            norm = pkgParseInlineDep(k, vRaw)
+            if norm[0] != "" { pkgManifestSetPair(m.devDeps, k, norm[0]) }
+        } else if sec == "[optional]" || sec == "[optional-dependencies]" {
+            norm = pkgParseInlineDep(k, vRaw)
+            if norm[0] != "" { pkgManifestSetPair(m.optDeps, k, norm[0]) }
+        } else if sec == "[peer]" || sec == "[peer-dependencies]" {
+            norm = pkgParseInlineDep(k, vRaw)
+            if norm[0] != "" { pkgManifestSetPair(m.peerDeps, k, norm[0]) }
+        } else if sec == "[build]" || sec == "[build-dependencies]" {
+            norm = pkgParseInlineDep(k, vRaw)
+            if norm[0] != "" { pkgManifestSetPair(m.buildDeps, k, norm[0]) }
+        }
+    }
+    return m
+}
+
+func pkgParseManifest(mp: str) -> PkgManifest {
+    if !file.exists(mp) { return PkgManifest() }
+    return pkgParseManifestText(file.readAll(mp))
+}
+
+func pkgParseManifestDepsScoped(mp: str, includeDev: bool) -> List<List<str>> {
+    m = pkgParseManifest(mp)
+    out = List<List<str>>()
+    for i in range(len(m.deps)) {
+        out.push(m.deps[i])
+    }
+    if includeDev {
+        for i in range(len(m.devDeps)) {
+            out.push(m.devDeps[i])
+        }
+    }
+    return out
+}
+
+func pkgParseManifestDeps(mp: str) -> List<List<str>> {
+    return pkgParseManifestDepsScoped(mp, true)
+}
+
+class PkgWorkspaceMember {
+    name: str
+    relPath: str
+    absPath: str
+    manifest: PkgManifest
+
+    func init(name: str, relPath: str, absPath: str, manifest: PkgManifest) {
+        this.name = name
+        this.relPath = relPath
+        this.absPath = absPath
+        this.manifest = manifest
+    }
+}
+
+func pkgDiscoverWorkspaceMembers(rootDir: str, patterns: List<str>, excludes: List<str>) -> List<PkgWorkspaceMember> {
+    out = List<PkgWorkspaceMember>()
+    if len(patterns) == 0 { return out }
+    absRoot = pkgStripTrailingSlash(pkgCanonPath(rootDir))
+    exclMap = Map<str, int>()
+    for i in range(len(excludes)) {
+        exclMap[pkgStripTrailingSlash(excludes[i])] = 1
+    }
+    seen = Map<str, int>()
+    relOrder = List<str>()
+    relToMem = Map<str, PkgWorkspaceMember>()
+
+    for pi in range(len(patterns)) {
+        pat = pkgStripTrailingSlash(patterns[pi].trim())
+        if pat == "" { continue }
+        cands = List<str>()
+        if pat.endsWith("/*") {
+            parRel = pat.readN(0, len(pat) - 2).toStr()
+            parAbs = absRoot + "/" + parRel
+            if file.exists(parAbs) && file.isDir(parAbs) {
+                ents = file.listDir(parAbs)
+                ents.sort()
+                for ei in range(len(ents)) {
+                    ent = ents[ei]
+                    if ent == "." || ent == ".." || ent.startsWith(".") { continue }
+                    full = parAbs + "/" + ent
+                    if file.isDir(full) {
+                        cands.push(parRel + "/" + ent)
+                    }
+                }
+            }
+        } else {
+            cands.push(pat)
+        }
+        for ci in range(len(cands)) {
+            rel = pkgStripTrailingSlash(cands[ci].replace("\\", "/"))
+            if exclMap.has(rel) || seen.has(rel) { continue }
+            abs = pkgStripTrailingSlash(pkgCanonPath(absRoot + "/" + rel))
+            relChk = pkgRelativePath(absRoot, abs)
+            if relChk.startsWith("..") { continue }
+            mp = pkgManifestPath(abs)
+            if !file.exists(mp) { continue }
+            man = pkgParseManifest(mp)
+            nm = man.name
+            if nm == "" { nm = pkgInferNameFromSpec(abs) }
+            seen[rel] = 1
+            relOrder.push(rel)
+            relToMem[rel] = PkgWorkspaceMember(nm, rel, abs, man)
+        }
+    }
+    relOrder.sort()
+    for i in range(len(relOrder)) {
+        out.push(relToMem[relOrder[i]])
+    }
+    return out
+}
+
+func pkgAppendSortedPairs(sb: StrBuf, tag: str, pairs: List<List<str>>) -> nil {
+    lines = List<str>()
+    for i in range(len(pairs)) {
+        lines.push(pairs[i][0] + "=" + pairs[i][1])
+    }
+    lines.sort()
+    sb.append(tag + ":")
+    for i in range(len(lines)) {
+        sb.append(lines[i] + ";")
+    }
+    sb.append("\n")
+}
+
+func pkgAppendSortedMap(sb: StrBuf, tag: str, m: Map<str, str>) -> nil {
+    ks = m.keys()
+    ks.sort()
+    sb.append(tag + ":")
+    for i in range(len(ks)) {
+        sb.append(ks[i] + "=" + m[ks[i]] + ";")
+    }
+    sb.append("\n")
+}
+
+func pkgComputeManifestHash(m: PkgManifest, wsMembers: List<PkgWorkspaceMember>) -> str {
+    sb = StrBuf()
+    pkgAppendSortedPairs(sb, "deps", m.deps)
+    pkgAppendSortedPairs(sb, "dev", m.devDeps)
+    pkgAppendSortedPairs(sb, "opt", m.optDeps)
+    pkgAppendSortedPairs(sb, "peer", m.peerDeps)
+    pkgAppendSortedPairs(sb, "build", m.buildDeps)
+    pkgAppendSortedMap(sb, "overrides", m.overrides)
+    sp = "0"
+    if m.strictPeers { sp = "1" }
+    ap = "0"
+    if m.allowPrerelease { ap = "1" }
+    sb.append("res:" + m.strategy + ":" + sp + ":" + ap + "\n")
+    wsm = List<str>()
+    for i in range(len(m.wsMembers)) { wsm.push(m.wsMembers[i]) }
+    wsm.sort()
+    sb.append("wsm:")
+    for i in range(len(wsm)) { sb.append(wsm[i] + ";") }
+    sb.append("\n")
+    wse = List<str>()
+    for i in range(len(m.wsExclude)) { wse.push(m.wsExclude[i]) }
+    wse.sort()
+    sb.append("wse:")
+    for i in range(len(wse)) { sb.append(wse[i] + ";") }
+    sb.append("\n")
+    pkgAppendSortedMap(sb, "wsdeps", m.wsDeps)
+    for i in range(len(wsMembers)) {
+        wm = wsMembers[i]
+        sb.append("member:" + wm.relPath + ":" + wm.name + ":" + wm.manifest.version + "\n")
+        pkgAppendSortedPairs(sb, "mdeps", wm.manifest.deps)
+        pkgAppendSortedPairs(sb, "mdev", wm.manifest.devDeps)
+        pkgAppendSortedPairs(sb, "mopt", wm.manifest.optDeps)
+        pkgAppendSortedPairs(sb, "mpeer", wm.manifest.peerDeps)
+    }
+    return pkgHashBytes(sb.str())
+}
+
+func pkgAppendTomlPairsSection(sb: StrBuf, title: str, pairs: List<List<str>>, alwaysEmit: bool) -> nil {
+    if len(pairs) == 0 && !alwaysEmit { return }
+    m = Map<str, str>()
+    for i in range(len(pairs)) { m[pairs[i][0]] = pairs[i][1] }
+    ks = m.keys()
+    ks.sort()
+    sb.append("\n[" + title + "]\n")
+    for i in range(len(ks)) {
+        sb.append(pkgFormatTomlKey(ks[i]) + " = \"" + m[ks[i]] + "\"\n")
+    }
+}
+
+func pkgSerializeManifest(m: PkgManifest) -> str {
+    sb = StrBuf()
+    sb.append("[package]\n")
+    if m.name != "" { sb.append("name = \"" + m.name + "\"\n") }
+    ver = m.version
+    if ver == "" { ver = "0.1.0" }
+    sb.append("version = \"" + ver + "\"\n")
+    if m.description != "" { sb.append("description = \"" + m.description + "\"\n") }
+    if m.license != "" { sb.append("license = \"" + m.license + "\"\n") }
+    if m.homepage != "" { sb.append("homepage = \"" + m.homepage + "\"\n") }
+    if m.entry != "" { sb.append("entry = \"" + m.entry + "\"\n") }
+    if m.upVersion != "" { sb.append("up_version = \"" + m.upVersion + "\"\n") }
+
+    if len(m.wsMembers) > 0 || len(m.wsDeps.keys()) > 0 {
+        sb.append("\n[workspace]\nmembers = [")
+        wsm = List<str>()
+        for i in range(len(m.wsMembers)) { wsm.push(m.wsMembers[i]) }
+        wsm.sort()
+        for i in range(len(wsm)) {
+            if i > 0 { sb.append(", ") }
+            sb.append("\"" + wsm[i] + "\"")
+        }
+        sb.append("]\n")
+        if len(m.wsExclude) > 0 {
+            sb.append("exclude = [")
+            wse = List<str>()
+            for i in range(len(m.wsExclude)) { wse.push(m.wsExclude[i]) }
+            wse.sort()
+            for i in range(len(wse)) {
+                if i > 0 { sb.append(", ") }
+                sb.append("\"" + wse[i] + "\"")
+            }
+            sb.append("]\n")
+        }
+        wdks = m.wsDeps.keys()
+        if len(wdks) > 0 {
+            wdks.sort()
+            sb.append("\n[workspace.dependencies]\n")
+            for i in range(len(wdks)) {
+                sb.append(pkgFormatTomlKey(wdks[i]) + " = \"" + m.wsDeps[wdks[i]] + "\"\n")
+            }
+        }
+    }
+
+    if m.strategy != "highest" || m.strictPeers || m.allowPrerelease {
+        sb.append("\n[resolution]\nstrategy = \"" + m.strategy + "\"\n")
+        if m.strictPeers { sb.append("strict_peers = true\n") }
+        if m.allowPrerelease { sb.append("allow_prerelease = true\n") }
+    }
+
+    pkgAppendTomlPairsSection(sb, "dependencies", m.deps, true)
+    pkgAppendTomlPairsSection(sb, "dev", m.devDeps, false)
+    pkgAppendTomlPairsSection(sb, "optional", m.optDeps, false)
+    pkgAppendTomlPairsSection(sb, "peer", m.peerDeps, false)
+    pkgAppendTomlPairsSection(sb, "build", m.buildDeps, false)
+
+    ovks = m.overrides.keys()
+    if len(ovks) > 0 {
+        ovks.sort()
+        sb.append("\n[overrides]\n")
+        for i in range(len(ovks)) {
+            sb.append(pkgFormatTomlKey(ovks[i]) + " = \"" + m.overrides[ovks[i]] + "\"\n")
+        }
+    }
+    return sb.str()
+}
+
+func pkgMatchOverride(overrides: Map<str, str>, ancestorNames: List<str>, alias: str) -> List<str> {
+    out = List<str>()
+    ks = overrides.keys()
+    if len(ks) == 0 { return out }
+    chain = List<str>()
+    for i in range(len(ancestorNames)) { chain.push(ancestorNames[i]) }
+    chain.push(alias)
+    bestKey = ""
+    bestVal = ""
+    bestDepth = -1
+
+    for ki in range(len(ks)) {
+        sel = ks[ki]
+        rawParts = sel.split(">")
+        parts = List<str>()
+        for pi in range(len(rawParts)) {
+            pt = rawParts[pi].trim()
+            if pt != "" { parts.push(pt) }
+        }
+        plen = len(parts)
+        if plen == 0 || parts[plen - 1] != alias || plen > len(chain) { continue }
+        ok = true
+        for pi in range(plen) {
+            ci = len(chain) - plen + pi
+            if parts[pi] != "*" && parts[pi] != chain[ci] {
+                ok = false
+                break
+            }
+        }
+        if ok && plen > bestDepth {
+            bestDepth = plen
+            bestKey = sel
+            bestVal = overrides[sel]
+        }
+    }
+    if bestDepth >= 0 {
+        out.push(bestKey)
+        out.push(bestVal)
+    }
+    return out
+}
+
+# ---------------------------------------------------------------------------
+# Lockfile v3 (`up.lock`) reader (v1/v2/v3 compatible), renderer & diff engine
+# ---------------------------------------------------------------------------
+

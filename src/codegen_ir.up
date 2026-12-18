@@ -1,0 +1,373 @@
+# Self-hosted up compiler: Pure LLVM IR helpers, type-lowering, C-ABI mapping, and reflection JSON builders
+
+import TokKind from token
+import Parser from parser
+import TypeChecker from types
+import upIsIntType, upIsFloatType, upCanonSimdType from type_helpers
+
+func cgIrEscape(s: str) -> str {
+    sb = StrBuf()
+    hex = "0123456789ABCDEF"
+    n = len(s)
+    sp = s.readN(0, n)
+    hexSp = hex.readN(0, 16)
+    i = 0
+    while i < n {
+        c = sp.byteAt(i)
+        if c >= 32 && c < 127 && c != 34 && c != 92 {
+            sb.appendByte(byte(c))
+        } else {
+            hi = (c >> 4) & 15
+            lo = c & 15
+            sb.appendByte(byte(92))
+            sb.appendByte(byte(hexSp.byteAt(hi)))
+            sb.appendByte(byte(hexSp.byteAt(lo)))
+        }
+        i += 1
+    }
+    return sb.str()
+}
+
+func cgJsonEscape(s: str) -> str {
+    sb = StrBuf()
+    n = len(s)
+    sp = s.readN(0, n)
+    i = 0
+    while i < n {
+        c = sp.byteAt(i)
+        if c == 34 {
+            sb.append("\\\"")
+        } else if c == 92 {
+            sb.append("\\\\")
+        } else if c == 10 {
+            sb.append("\\n")
+        } else if c == 13 {
+            sb.append("\\r")
+        } else if c == 9 {
+            sb.append("\\t")
+        } else if c >= 32 && c < 127 {
+            sb.appendByte(byte(c))
+        } else {
+            sb.append(" ")
+        }
+        i += 1
+    }
+    return sb.str()
+}
+
+func cgUnitTag(filePath: str) -> str {
+    n = len(filePath)
+    st = n - 1
+    while st >= 0 && filePath.byteAt(st) != 47 { st -= 1 }
+    st += 1
+    sb = StrBuf()
+    i = st
+    while i < n {
+        c = filePath.byteAt(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            sb.appendByte(byte(c))
+        } else {
+            sb.appendByte(byte(95))
+        }
+        i += 1
+    }
+    t = sb.str()
+    if t == "" { return "mod" }
+    return t
+}
+
+class ReflectCallable {
+    id: int
+    key: str
+    clsName: str
+    llvmSym: str
+    paramTy: str
+
+    func init(id: int, key: str, clsName: str, llvmSym: str, paramTy: str) {
+        this.id = id
+        this.key = key
+        this.clsName = clsName
+        this.llvmSym = llvmSym
+        this.paramTy = paramTy
+    }
+}
+
+
+func cgStripOpt(t: str) -> str {
+    r = t
+    if r.startsWith("Frozen<") && len(r) > 8 {
+        r = r.slice(7, len(r) - 1)
+    }
+    if len(r) > 1 && r.endsWith("?") {
+        r = r.slice(0, len(r) - 1)
+    }
+    if r.startsWith("Frozen<") && len(r) > 8 {
+        r = r.slice(7, len(r) - 1)
+    }
+    return r
+}
+
+func cgEmitJsonTypedVal(sb: StrBuf, enc: str) -> nil {
+    if len(enc) < 2 {
+        sb.append("null")
+        return
+    }
+    tag = enc.byteAt(0)
+    raw = enc.readN(2, len(enc) - 2).toStr()
+    if tag == 115 {
+        sb.append("\"")
+        sb.append(cgJsonEscape(raw))
+        sb.append("\"")
+    } else if tag == 105 || tag == 102 || tag == 98 {
+        sb.append(raw)
+    } else {
+        sb.append("null")
+    }
+}
+
+func cgReflectJsonEsc(s: str) -> str {
+    return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+func cgReflectTypeKindOf(tc: TypeChecker, t: str) -> str {
+    if t.endsWith("?") { return "optional" }
+    b = cgStripOpt(tc.stripFrozen(t))
+    if tc.interfaceIds.has(b) { return "interface" }
+    if tc.abstractClasses.has(b) { return "abstract_class" }
+    if tc.enumIsStr.has(b) { return "enum" }
+    if tc.p.unionTypes.has(b) { return "union" }
+    if tc.isRecordType(b) { return "record" }
+    if b.startsWith("(") && b.endsWith(")") { return "tuple" }
+    if b == "Simd" || b.startsWith("Simd<") { return "simd" }
+    if b.startsWith("List<") { return "list" }
+    if b.startsWith("Array[") { return "array" }
+    if b.startsWith("Map<") { return "map" }
+    if b.startsWith("Set<") { return "set" }
+    rc = tc.resolveCls(b)
+    if tc.clsIds.has(rc) { return "class" }
+    if upIsIntType(b) || upIsFloatType(b) || b == "bool" || b == "str" || b == "nil" || b == "Ptr" { return "primitive" }
+    return "unknown"
+}
+
+func cgReflectSizeOfType(tc: TypeChecker, t: str) -> int {
+    b = cgStripOpt(tc.stripFrozen(t))
+    if b == "nil" { return 0 }
+    if b == "bool" || b == "byte" || b == "int8" || b == "uint8" || b == "int4" || b == "uint4" { return 1 }
+    if b == "int16" || b == "uint16" { return 2 }
+    if b == "int32" || b == "uint32" || b == "float32" { return 4 }
+    if b == "int" || b == "uint" || b == "int64" || b == "uint64" || b == "float" || b == "float64" || b == "str" || b == "Ptr" { return 8 }
+    if b == "Simd" || b == "Simd<f64,4>" || b == "Simd<float,4>" || b == "Simd<f32,8>" || b == "Simd<float32,8>" || b == "Simd<i64,4>" || b == "Simd<int,4>" { return 32 }
+    if b == "Simd<i32,4>" || b == "Simd<int32,4>" || b == "Simd<f32,4>" || b == "Simd<float32,4>" { return 16 }
+    if tc.isTaggedUnion(b) { return 16 }
+    if tc.isFixedArray(b) {
+        return tc.arrayFixedLen(b) * cgReflectSizeOfType(tc, tc.arrayElemType(b))
+    }
+    rc = tc.resolveCls(b)
+    if tc.clsFtypes.has(rc) {
+        ft = tc.clsFtypes[rc]
+        if len(ft) == 0 { return 1 }
+        tot = 0
+        for i in range(len(ft)) {
+            sz = cgReflectSizeOfType(tc, ft[i])
+            if sz < 8 && !tc.cStructs.has(rc) { sz = 8 }
+            tot += sz
+        }
+        return tot
+    }
+    return 8
+}
+
+func cgBuildReflectTypeInfoJson(tc: TypeChecker, t: str) -> str {
+    b = cgStripOpt(tc.stripFrozen(t))
+    rc = tc.resolveCls(b)
+    kind = cgReflectTypeKindOf(tc, t)
+    sz = cgReflectSizeOfType(tc, t)
+    sb = StrBuf()
+    sb.append("{\"name\":\"" + cgReflectJsonEsc(t) + "\",\"kind\":\"" + kind + "\",\"size\":" + str(sz) + ",\"fields\":[")
+    if tc.clsFields.has(rc) {
+        fl = tc.clsFields[rc]
+        ft = tc.clsFtypes[rc]
+        for i in range(len(fl)) {
+            if i > 0 { sb.append(",") }
+            ftS = ""
+            if i < len(ft) { ftS = ft[i] }
+            sb.append("{\"name\":\"" + cgReflectJsonEsc(fl[i]) + "\",\"type\":\"" + cgReflectJsonEsc(ftS) + "\"}")
+        }
+    }
+    sb.append("],\"methods\":[")
+    if tc.clsMethods.has(rc) {
+        ml = tc.collectClassMethods(rc)
+        for i in range(len(ml)) {
+            if i > 0 { sb.append(",") }
+            sb.append("\"" + cgReflectJsonEsc(ml[i]) + "\"")
+        }
+    }
+    sb.append("],\"interfaces\":[")
+    if tc.clsInterfaces.has(rc) {
+        ifs = tc.clsInterfaces[rc]
+        for i in range(len(ifs)) {
+            if i > 0 { sb.append(",") }
+            sb.append("\"" + cgReflectJsonEsc(ifs[i]) + "\"")
+        }
+    }
+    sb.append("],\"variants\":[")
+    if tc.enumMembers.has(b) {
+        vs = tc.enumMembers[b]
+        for i in range(len(vs)) {
+            if i > 0 { sb.append(",") }
+            sb.append("\"" + cgReflectJsonEsc(vs[i]) + "\"")
+        }
+    }
+    sb.append("]}")
+    return sb.str()
+}
+
+func cgBuildReflectAllTypesJson(p: Parser, tc: TypeChecker) -> str {
+    sb = StrBuf()
+    sb.append("[")
+    first = true
+    for i in range(len(p.classes)) {
+        cn = p.nodes[p.classes[i]]
+        if cn.s1.startsWith("__tup_") || cn.s1.startsWith("__rec_") { continue }
+        if !first { sb.append(",") }
+        first = false
+        k = "class"
+        if cn.i1 == 1 { k = "interface" }
+        else if cn.i1 == 2 { k = "abstract_class" }
+        mc = 0
+        if tc.clsMethods.has(cn.s1) { mc = len(tc.clsMethods[cn.s1]) }
+        sb.append("{\"name\":\"" + cgReflectJsonEsc(cn.s1) + "\",\"kind\":\"" + k + "\",\"fieldCount\":" + str(len(cn.slist)) + ",\"methodCount\":" + str(mc) + "}")
+    }
+    for i in range(len(p.enums)) {
+        en = p.nodes[p.enums[i]]
+        if !first { sb.append(",") }
+        first = false
+        sb.append("{\"name\":\"" + cgReflectJsonEsc(en.s1) + "\",\"kind\":\"enum\",\"fieldCount\":" + str(len(en.slist)) + ",\"methodCount\":0}")
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+func cgLlvmTy(tc: TypeChecker, t: str) -> str {
+    b = cgStripOpt(t)
+    if b == "nil" { return "void" }
+    if upIsIntType(b) || b == "Ptr" { return "i64" }
+    if upIsFloatType(b) { return "double" }
+    if b == "bool" { return "i1" }
+    if b == "str" || b == "Mock" { return "ptr" }
+    if b == "StrSpan" || b.startsWith("Span<") { return "%UpSpan" }
+    scL = upCanonSimdType(b)
+    if scL == "Simd" { return "<4 x double>" }
+    if scL == "Simd<f32,8>" { return "<8 x float>" }
+    if scL == "Simd<f32,4>" { return "<4 x float>" }
+    if scL == "Simd<i32,4>" { return "<4 x i32>" }
+    if scL == "Simd<i64,4>" { return "<4 x i64>" }
+    if tc.enumIsStr.has(b) {
+        if tc.enumIsStr[b] == 1 { return "ptr" }
+        return "i64"
+    }
+    if tc.isTaggedUnion(b) { return "{ i8, i64 }" }
+    if b.startsWith("UpFlow<") { return "ptr" }
+    return "i64"
+}
+
+func cgNullValForLlvm(lty: str) -> str {
+    if lty == "ptr" { return "null" }
+    if lty == "double" { return "0.0" }
+    if lty == "i1" { return "false" }
+    if lty == "%UpSpan" || lty == "<4 x double>" || lty == "<8 x float>" || lty == "<4 x float>" || lty == "<4 x i32>" || lty == "<4 x i64>" || lty == "{ i8, i64 }" { return "zeroinitializer" }
+    return "0"
+}
+
+func cgCAbiTy(t: str) -> str {
+    b = cgStripOpt(t)
+    if b == "nil" { return "void" }
+    if b == "bool" { return "i1" }
+    if b == "int8" || b == "uint8" || b == "byte" { return "i8" }
+    if b == "int16" || b == "uint16" { return "i16" }
+    if b == "int32" || b == "uint32" { return "i32" }
+    if b == "int64" || b == "uint64" || b == "int" || b == "uint" { return "i64" }
+    if b == "float32" { return "float" }
+    if b == "float64" || b == "float" { return "double" }
+    if b == "Ptr" || b == "str" { return "ptr" }
+    return "i64"
+}
+
+func cgCStorageTy(tc: TypeChecker, t: str) -> str {
+    b = cgStripOpt(t)
+    if b == "bool" { return "i8" }
+    if tc.isFixedArray(b) {
+        et = tc.arrayElemType(b)
+        n = tc.arrayFixedLen(b)
+        if n <= 0 { n = 1 }
+        return "[" + str(n) + " x " + cgCStorageTy(tc, et) + "]"
+    }
+    if tc.cStructs.has(b) {
+        return "%struct." + b
+    }
+    return cgCAbiTy(b)
+}
+
+func cgIsRuntimeDeclaredCSym(sym: str) -> bool {
+    match sym {
+        "malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "memcmp",
+        "strlen", "strcmp", "printf", "snprintf", "putchar", "fflush", "write", "exit",
+        "pthread_create", "pthread_join", "pthread_detach", "pthread_mutex_lock", "pthread_mutex_unlock",
+        "pthread_cond_wait", "pthread_cond_signal", "pthread_cond_broadcast", "sched_yield",
+        "poll", "epoll_create1", "epoll_ctl", "epoll_wait", "clock_gettime", "_setjmp", "_longjmp",
+        "open", "read", "close", "lseek", "fork", "execvp", "waitpid", "kill", "ioctl", "fcntl",
+        "dlopen", "dlsym", "dlclose", "strtoll", "strtod", "getenv", "setenv", "getcwd",
+        "system", "popen", "pclose", "fread", "access", "mkdir", "opendir", "readdir", "closedir",
+        "usleep", "getpid", "getppid", "gethostname", "unlink", "rename", "stat", "fstat",
+        "chmod", "chdir", "dup", "dup2", "pipe", "setsid", "tcgetattr", "tcsetattr",
+        "socket", "bind", "listen", "accept", "connect", "setsockopt", "shutdown", "send", "recv",
+        "regcomp", "regexec", "regfree" => return true
+        _ => return false
+    }
+}
+
+func cgFieldTbaa(fidx: int) -> str {
+    if fidx >= 0 && fidx < 16 { return "!tbaa !" + str(30 + fidx) }
+    return "!tbaa !16"
+}
+
+func cgSimdLlvmPrefix(st: str) -> str {
+    c = upCanonSimdType(st)
+    if c == "Simd<f32,8>" { return "up_simd_f32x8_" }
+    if c == "Simd<f32,4>" { return "up_simd_f32x4_" }
+    if c == "Simd<i32,4>" { return "up_simd_i32x4_" }
+    if c == "Simd<i64,4>" { return "up_simd_i64x4_" }
+    return "up_simd_"
+}
+
+func cgUqJsonEsc(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 34 { sb.append("\\\"") }
+        else if b == 92 { sb.append("\\\\") }
+        else if b == 10 { sb.append("\\n") }
+        else if b == 13 { sb.append("\\r") }
+        else if b == 9 { sb.append("\\t") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+func cgUqTokOpStr(op: int) -> str {
+    if op == TokKind.Eq { return "==" }
+    if op == TokKind.Ne { return "!=" }
+    if op == TokKind.Lt { return "<" }
+    if op == TokKind.Le { return "<=" }
+    if op == TokKind.Gt { return ">" }
+    if op == TokKind.Ge { return ">=" }
+    if op == TokKind.And { return "&&" }
+    if op == TokKind.Or { return "||" }
+    if op == TokKind.Plus { return "+" }
+    if op == TokKind.Minus { return "-" }
+    if op == TokKind.Star { return "*" }
+    if op == TokKind.Slash { return "/" }
+    if op == TokKind.Percent { return "%" }
+    if op == TokKind.Bang { return "!" }
+    return "?"
+}
