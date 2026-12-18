@@ -121,6 +121,7 @@ function makeStubWorkspace(tmpDir) {
   // Minimal official package namespace stubs for docs/concepts/official_packages.md & pkg_and_lsp.md
   for (const [pkg, body] of [
     ["up/data.up", `class DataFrame { n: int\n func init(n: int = 0) { this.n = n } }\nclass Series { n: int\n func init(n: int = 0) { this.n = n } }\n`],
+    ["up/orm.up", `class DbTable { n: int\n func init(n: int = 0) { this.n = n } }\nclass Migrator { n: int\n func init(n: int = 0) { this.n = n } }\nfunc dbSqlite(path: str) -> DbTable => DbTable(len(path))\n`],
     ["up/plot.up", `class Chart { n: int\n func init(n: int = 0) { this.n = n } }\n`],
     ["up/num.up", `class NdArray { n: int\n func init(n: int = 0) { this.n = n } }\nfunc linspace(a: float, b: float, n: int) -> NdArray => NdArray(n)\nfunc toNdArray(xs: List<float>) -> NdArray => NdArray(len(xs))\n`],
     ["up/image.up", `class Image { n: int\n func init(n: int = 0) { this.n = n } }\nclass Color { r: int\n func init(r: int = 0) { this.r = r } }\nfunc toColor(r: int) -> Color => Color(r)\n`],
@@ -231,7 +232,7 @@ function wrapIfFragment(rel, code, preamble) {
 
 function shouldExecuteMain(rel, code) {
   if (!/^\s*func\s+main\s*\(/m.test(code)) return false;
-  if (/@c\.extern|http\.bind|tcp\.listen|tcp\.connect|udp\.bind|user32\.dll|libc\.so|file\.readAll\(|file\.open\(|os\.args\(|process\.exec|panic\(|throw\s+Error\(|up_ui|up\.data|up\.ml|sub\.geometry/.test(code)) {
+  if (/@c\.extern|http\.bind|tcp\.listen|tcp\.connect|udp\.bind|user32\.dll|libc\.so|file\.readAll\(|file\.open\(|os\.args\(|process\.exec|panic\(|throw\s+Error\(|up_ui|up\.data|up\.orm|up\.ml|sub\.geometry/.test(code)) {
     return false;
   }
   if (rel.endsWith("networking.md") || rel.endsWith("c_interop.md") || rel.endsWith("android.md") || rel.endsWith("ios.md") || rel.endsWith("wasm.md")) {
