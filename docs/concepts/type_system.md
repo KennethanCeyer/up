@@ -67,6 +67,12 @@ explicit = flag != nil ? "set" : "unset"   # "set" (explicit presence check for 
 print(label, tag, explicit)
 ```
 
+```up
+# compile error [E_TYPE_MISMATCH]: non-nullable Truthy/Falsy and ambiguous bool? are rejected
+x = 1
+_ = x ? "yes" : "no"
+```
+
 ### Class Inheritance Upcasting, Downcasting, and Narrowing
 
 Single class inheritance uses prefix-compatible struct layouts and a static `type_id` parent table, so upcasts are implicit and downcasts verify the exact runtime hierarchy without heap wrappers:

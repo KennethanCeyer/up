@@ -8,6 +8,7 @@
 import os
 import file
 import path
+import process
 import json
 import reflect
 import c
@@ -1087,4 +1088,135 @@ test "v0.4.1 string-backed enum comparisons/methods and @-annotated class reflec
     reflect.invoke("V041ReflectHook.beforeHook", hctx)
     reflect.invokeId(cidAfter, hctx)
     assertEq(hctx.trace, "before>after")
+}
+
+test "v0.4.1 in-process coverage: nullable conditions, no-truthy/falsy diagnostics, and split flat-clones" {
+    # 1. All positive nullable-condition, narrowing, stmtAssignsVar, and parser is/as? ternary paths
+    posSrc = """
+class Pet {
+    name: str
+    func init(name: str) { this.name = name }
+}
+class Dog : Pet {
+    func init(name: str) { this.name = name }
+    func bark() -> str => this.name + ":woof"
+}
+class Pair {
+    a: float
+    b: float
+    func init(a: float, b: float) {
+        this.a = a
+        this.b = b
+    }
+}
+func takeStr(s: str) -> str => s
+func pairOpt() -> (str?, int) {
+    a: str? = nil
+    return (a, 1)
+}
+func sumPairs(ps: List<Pair>) -> float {
+    acc = 0.0
+    for i in range(len(ps)) {
+        acc += ps[i].a + ps[i].b
+    }
+    return acc
+}
+func sumFloats(xs: List<float>) -> float {
+    acc = 0.0
+    for i in range(len(xs)) { acc += xs[i] }
+    return acc
+}
+func main() {
+    s: str? = ""
+    s2: str? = nil
+    n: int? = 0
+    f: float? = 0.0
+    xs: List<int>? = List<int>()
+    _ = s ? takeStr(s) : "none"
+    _ = s != nil ? takeStr(s) : "none"
+    _ = nil != s ? takeStr(s) : "none"
+    _ = s == nil ? "none" : takeStr(s)
+    _ = nil == s ? "none" : takeStr(s)
+    _ = n? "z":"n"
+    _ = f ? 1 : 0
+    _ = xs ? 1 : 0
+    _ = nil ? 1 : 0
+    _ = true ? 0 : nil
+    _ = false ? 0 : nil
+    if s { _ = takeStr(s) }
+    if s == nil { _ = "nil" } else { _ = takeStr(s) }
+    mutS: str? = "x"
+    if mutS {
+        mutS = nil
+    }
+    mutMulti: str? = "y"
+    if mutMulti {
+        mutMulti, _ = pairOpt()
+    }
+    mutTry: str? = "z"
+    if mutTry {
+        try { mutTry = nil } catch e { _ = e }
+    }
+    mutWhile: str? = "w"
+    while mutWhile {
+        mutWhile = nil
+    }
+    mutFor: str? = "f"
+    if mutFor {
+        for i in range(1) { mutFor = nil }
+    }
+    mutMatch: str? = "m"
+    if mutMatch {
+        k = 1
+        match k {
+            1 => { mutMatch = nil }
+            _ => { _ = 0 }
+        }
+    }
+    p: Pet = Dog("rex")
+    _ = p is Dog ? p.bark() : "quiet"
+    _ = p as? Dog ? "dog" : "other"
+    ps = [Pair(1.0, 2.0), Pair(3.0, 4.0)]
+    u = list_fill(4, 1.5)
+    print(sumPairs(ps), sumFloats(u))
+}
+"""
+    irPos = compEmitIrForTargetOpt("<v041_nullable_cov>", posSrc, "", "", 0, "2")
+    assert len(irPos) > 200
+
+    # Exercise split-unit codegen + drainFlatClones + fnNodeByName in-process!
+    td = file.tempDir().replace("\\", "/") + "/up_v041_split_cov_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(td)
+    sf = td + "/split_flat.up"
+    outBin = td + "/split_flat_bin"
+    if os.platform() == "windows" { outBin = outBin + ".exe" }
+    file.writeAll(sf, posSrc)
+    prevCache = os.env("UP_CACHE_DIR")
+    _ = os.setEnv("UP_CACHE_DIR", td + "/cache")
+    rcBuild = compBuildCached(sf, posSrc, outBin, "0", "", "", 0, false)
+    _ = os.setEnv("UP_CACHE_DIR", prevCache)
+    assertEq(rcBuild, 0)
+    if os.platform() == "windows" {
+        _ = process.exec("rmdir /S /Q \"" + td.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        _ = process.exec("rm -rf '" + td + "'")
+    }
+
+    # 2. All negative checkCondType branches in-process (allowNullable=true & false across int/float/str/list/map/class/bool?/T?)
+    assert v04CheckHasDiag("func main() { f: bool? = false\n _ = f ? 1 : 0 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { _ = 1 ? 1 : 0 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { _ = \"\" ? 1 : 0 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { xs = [1]\n _ = xs ? 1 : 0 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("class C { x: int }\nfunc main() { c = C(1)\n _ = c ? 1 : 0 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { if 1 { print(1) } }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { while 1 { break } }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { assert 1 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { f: bool? = false\n _ = !f }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { s: str? = \"a\"\n _ = !s }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { _ = !0 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { _ = !\"\" }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { xs = [1]\n _ = !xs }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("class C { x: int }\nfunc main() { c = C(1)\n _ = !c }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { _ = 1 && 2 }\n", "E_TYPE_MISMATCH")
+    assert v04CheckHasDiag("func main() { _ = \"\" || \"a\" }\n", "E_TYPE_MISMATCH")
 }

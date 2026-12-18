@@ -8,10 +8,12 @@ Declare tests directly inside `*_test.up` files (or alongside code) with `test "
 
 ```up
 test "conversion chains" {
-    assertEq((3.14159).toFloat(2), "3.14")
-    bs = "hello".toBytes()
-    assertEq(bs.len(), 5)
-    assertEq(bs.to<str>(), "hello")
+    {
+        assertEq((3.14159).toFloat(2), "3.14")
+        bs = "hello".toBytes()
+        assertEq(bs.len(), 5)
+        assertEq(bs.to<str>(), "hello")
+    }
     assertNoLeak()
 }
 

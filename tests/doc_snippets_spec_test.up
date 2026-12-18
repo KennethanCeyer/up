@@ -1,0 +1,493 @@
+# Exhaustive Documentation Code-Snippet Integrity Spec
+# Guarantees that EVERY ```up code snippet across docs/**/*.md and README.md:
+#   1. Passes static formatting hygiene (no '//' C/JS comments, balanced strings/fences)
+#   2. Negative `# compile error [E_...]` snippets fail with the exact diagnostic code
+#   3. `test "..."` snippets pass `up test`
+#   4. `@profile(...)` snippets compile and execute their assertions
+#   5. Runnable snippets compile and execute cleanly (exit code 0)
+#   6. Remaining FFI/server/platform snippets type-check cleanly via `up check`
+#   7. Core documentation snippets produce exact expected outputs
+
+import os
+import file
+import process
+import regex
+
+func docWalkMd(dir: str, out: List<str>) -> nil {
+    if !file.isDir(dir) { return }
+    entries = file.listDir(dir)
+    # Insertion sort for deterministic traversal
+    for i in range(1, len(entries)) {
+        key = entries[i]
+        j = i - 1
+        while j >= 0 && entries[j] > key {
+            entries[j + 1] = entries[j]
+            j -= 1
+        }
+        entries[j + 1] = key
+    }
+    for i in range(len(entries)) {
+        name = entries[i]
+        if name == "" || name == "." || name == ".." { continue }
+        full = dir + "/" + name
+        if file.isDir(full) {
+            docWalkMd(full, out)
+        } else if name.endsWith(".md") {
+            out.push(full)
+        }
+    }
+}
+
+func docExtractUpBlocks(mdText: str) -> List<str> {
+    norm = mdText.replace("\r\n", "\n")
+    lines = norm.split("\n")
+    blocks = List<str>()
+    inUp = false
+    sb = StrBuf()
+    for i in range(len(lines)) {
+        ln = lines[i]
+        tr = ln.trim()
+        if !inUp {
+            if tr == "```up" {
+                inUp = true
+                sb = StrBuf()
+            }
+        } else {
+            if tr == "```" {
+                blocks.push(sb.str())
+                inUp = false
+            } else {
+                sb.append(ln)
+                sb.append("\n")
+            }
+        }
+    }
+    # Fail closed if a ```up fence was left unclosed
+    assertEq(inUp, false)
+    return blocks
+}
+
+func docHasCommentSlashSlash(code: str) -> bool {
+    lines = code.split("\n")
+    for i in range(len(lines)) {
+        ln = lines[i]
+        tr = ln.trim()
+        if tr.startsWith("//") { return true }
+    }
+    return false
+}
+
+func docMakeStubWorkspace(tmpDir: str) -> nil {
+    file.mkdirAll(tmpDir + "/sub")
+    file.writeAll(
+        tmpDir + "/sub/geometry.up",
+        "class Circle {\n    r: float\n    func init(r: float) { this.r = r }\n}\nfunc area(w: float, h: float) -> float => w * h\nfunc perimeter(w: float, h: float) -> float => 2.0 * (w + h)\n"
+    )
+    file.writeAll(
+        tmpDir + "/up_ui.up",
+        "class UiNode {\n    tag: str\n    func init(tag: str = \"\") { this.tag = tag }\n    func column(gap: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func row(gap: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func card(padding: int = 0, body: (UiNode) -> nil) -> UiNode { body(this); return this }\n    func text(s: str, size: int = 14, bold: bool = false) -> UiNode => this\n    func button(label: str, onClick: str = \"\", variant: str = \"\") -> UiNode => this\n}\nfunc scaffold(title: str, dark: bool = false, fab: str = \"\", fabAction: str = \"\", body: (UiNode) -> UiNode) -> UiNode => body(UiNode(title))\nfunc column() -> UiNode => UiNode(\"col\")\nfunc row() -> UiNode => UiNode(\"row\")\nfunc card() -> UiNode => UiNode(\"card\")\n"
+    )
+    file.mkdirAll(tmpDir + "/up")
+    file.writeAll(tmpDir + "/up/data.up", "class DataFrame { n: int\n func init(n: int = 0) { this.n = n } }\nclass Series { n: int\n func init(n: int = 0) { this.n = n } }\n")
+    file.writeAll(tmpDir + "/up/plot.up", "class Chart { n: int\n func init(n: int = 0) { this.n = n } }\n")
+    file.writeAll(tmpDir + "/up/num.up", "class NdArray { n: int\n func init(n: int = 0) { this.n = n } }\nfunc linspace(a: float, b: float, n: int) -> NdArray => NdArray(n)\nfunc toNdArray(xs: List<float>) -> NdArray => NdArray(len(xs))\n")
+    file.writeAll(tmpDir + "/up/image.up", "class Image { n: int\n func init(n: int = 0) { this.n = n } }\nclass Color { r: int\n func init(r: int = 0) { this.r = r } }\nfunc toColor(r: int) -> Color => Color(r)\n")
+    file.writeAll(tmpDir + "/up/audio.up", "class AudioBuffer { n: int\n func init(n: int = 0) { this.n = n } }\nfunc sineWave(hz: float) -> AudioBuffer => AudioBuffer(1)\n")
+    file.writeAll(tmpDir + "/up/ml.up", "class Linear { n: int\n func init(n: int = 0) { this.n = n } }\nclass AdamW { n: int\n func init(n: int = 0) { this.n = n } }\nclass HuberLoss { n: int\n func init(n: int = 0) { this.n = n } }\nfunc sequential() -> Linear => Linear(0)\nfunc toTensor(xs: List<float>) -> Linear => Linear(len(xs))\n")
+}
+
+func docBuildPreamble(rel: str, code: str) -> str {
+    parts = List<str>()
+    if rel.endsWith("memory_model.md") {
+        if code.contains("Entry") && !code.contains("class Entry") {
+            parts.push("class Entry {\n    id: int\n    func init(id: int) { this.id = id }\n}")
+        }
+        if code.contains("Node") && !code.contains("class Node") {
+            parts.push("class Node {\n    id: int\n    left: Node?\n    right: Node?\n    func init(id: int) {\n        this.id = id\n        this.left = nil\n        this.right = nil\n    }\n}")
+        }
+    }
+    if rel.endsWith("conventions.md") && code.contains("Context") {
+        parts.push("class Context {\n    func param(k: str) -> str => \"1\"\n    func json(s: str) -> nil { _ = s }\n    func setLocal(k: str, v: str) -> nil { _ = k; _ = v }\n}")
+    }
+    if rel.endsWith("c_interop.md") && code.contains("AppState") && !code.contains("class AppState") {
+        parts.push("import c\nclass AppState {\n    id: int\n    func init(id: int = 1) { this.id = id }\n}")
+    }
+    if rel.endsWith("chaining_and_upquery.md") && code.contains("ready") && code.contains("run()") {
+        parts.push("func run() -> nil {}\nfunc wait() -> nil {}")
+    }
+    if rel.endsWith("concurrency.md") {
+        if code.contains("fetch(") && !code.contains("func fetch") {
+            parts.push("func fetch(id: int) -> int => id + 1")
+        }
+        if code.contains("compute(") && !code.contains("func compute") {
+            parts.push("func compute(id: int) -> int => id * 2")
+        }
+    }
+    return parts.join("\n\n")
+}
+
+func docIsTopDeclStart(t: str) -> bool {
+    if t == "" || t.startsWith("#") || t.startsWith("@") { return true }
+    if t.startsWith("func ") || t.startsWith("side func ") || t.startsWith("class ") { return true }
+    if t.startsWith("abstract class ") || t.startsWith("interface ") || t.startsWith("enum ") { return true }
+    if t.startsWith("type ") || t.startsWith("const ") || t.startsWith("test ") { return true }
+    return false
+}
+
+func docHasMainFunc(code: str) -> bool {
+    lines = code.split("\n")
+    for i in range(len(lines)) {
+        t = lines[i].trim()
+        if t.startsWith("func main(") || t.startsWith("func main (") { return true }
+    }
+    return false
+}
+
+func docHasTestBlock(code: str) -> bool {
+    lines = code.split("\n")
+    for i in range(len(lines)) {
+        t = lines[i].trim()
+        if t.startsWith("test \"") { return true }
+    }
+    return false
+}
+
+func docExtractProfileFunc(code: str) -> str {
+    lines = code.split("\n")
+    sawProf = false
+    for i in range(len(lines)) {
+        t = lines[i].trim()
+        if t.startsWith("@profile(") {
+            sawProf = true
+            continue
+        }
+        if sawProf && t.startsWith("func ") {
+            rest = t.slice(5, len(t))
+            pIdx = rest.indexOf("(")
+            if pIdx > 0 { return rest.slice(0, pIdx).trim() }
+            sawProf = false
+        } else if t != "" && !t.startsWith("#") {
+            sawProf = false
+        }
+    }
+    return ""
+}
+
+func docExtractExpectedError(code: str) -> str {
+    key = "compile error ["
+    idx = code.indexOf(key)
+    if idx < 0 { return "" }
+    start = idx + len(key)
+    tail = code.slice(start, len(code))
+    endIdx = tail.indexOf("]")
+    if endIdx <= 0 { return "" }
+    errCode = tail.slice(0, endIdx).trim()
+    if errCode.startsWith("E_") { return errCode }
+    return ""
+}
+
+func docWrapIfFragment(rel: str, code: str, preamble: str) -> str {
+    lines = code.split("\n")
+    imports = List<str>()
+    topDecls = List<str>()
+    stmts = List<str>()
+    depth = 0
+    inTopDecl = false
+    hasMain = docHasMainFunc(code)
+
+    for i in range(len(lines)) {
+        ln = lines[i]
+        t = ln.trim()
+        if depth == 0 {
+            if t.startsWith("import ") || t.startsWith("from ") {
+                imports.push(ln)
+                continue
+            }
+            if docIsTopDeclStart(t) {
+                inTopDecl = true
+            } else {
+                inTopDecl = false
+            }
+        }
+        if inTopDecl { topDecls.push(ln) }
+        else { stmts.push(ln) }
+
+        for c in range(len(ln)) {
+            ch = ln[c]
+            if ch == "{" { depth += 1 }
+            else if ch == "}" && depth > 0 { depth -= 1 }
+        }
+    }
+
+    localSeeds = List<str>()
+    if rel.endsWith("chaining_and_upquery.md") && code.contains("nums") && !code.contains("nums =") {
+        localSeeds.push("    nums = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]")
+    }
+    if rel.endsWith("chaining_and_upquery.md") && code.contains("ready") && !code.contains("ready =") {
+        localSeeds.push("    ready = true")
+    }
+    if rel.endsWith("c_interop.md") && code.contains("appState") && !code.contains("appState =") {
+        localSeeds.push("    appState = AppState(1)")
+    }
+
+    preImports = List<str>()
+    preDecls = List<str>()
+    if preamble != "" {
+        plines = preamble.split("\n")
+        for i in range(len(plines)) {
+            pl = plines[i]
+            if pl.trim().startsWith("import ") { preImports.push(pl) }
+            else { preDecls.push(pl) }
+        }
+    }
+
+    sb = StrBuf()
+    for i in range(len(preImports)) { sb.append(preImports[i]); sb.append("\n") }
+    for i in range(len(imports)) { sb.append(imports[i]); sb.append("\n") }
+    for i in range(len(preDecls)) { sb.append(preDecls[i]); sb.append("\n") }
+    for i in range(len(topDecls)) { sb.append(topDecls[i]); sb.append("\n") }
+    if len(stmts) > 0 && !hasMain {
+        sb.append("\nfunc main() {\n")
+        for i in range(len(localSeeds)) { sb.append(localSeeds[i]); sb.append("\n") }
+        for i in range(len(stmts)) { sb.append("    "); sb.append(stmts[i]); sb.append("\n") }
+        sb.append("}\n")
+    }
+    return sb.str()
+}
+
+func docShouldExecuteMain(rel: str, fullSrc: str) -> bool {
+    if !docHasMainFunc(fullSrc) { return false }
+    if rel.endsWith("networking.md") || rel.endsWith("c_interop.md") || rel.endsWith("android.md") || rel.endsWith("ios.md") || rel.endsWith("wasm.md") {
+        return false
+    }
+    skipTokens = [
+        "@c.extern", "http.bind", "tcp.listen", "tcp.connect", "udp.bind",
+        "user32.dll", "libc.so", "file.readAll(", "file.open(", "os.args(",
+        "process.exec", "panic(", "throw Error(", "up_ui", "up.data", "up.ml", "sub.geometry"
+    ]
+    for i in range(len(skipTokens)) {
+        if fullSrc.contains(skipTokens[i]) { return false }
+    }
+    return true
+}
+
+func docExecCmdIn(cwdDir: str, upBin: str, argsStr: str, outPath: str) -> int {
+    if os.platform() == "windows" {
+        cmd = "cd /d \"" + cwdDir.replace("/", "\\") + "\" && call \"" + upBin + "\" " + argsStr + " >\"" + outPath.replace("/", "\\") + "\" 2>&1"
+        return process.exec(cmd)
+    }
+    cmd = "cd '" + cwdDir + "' && \"" + upBin + "\" " + argsStr + " >\"" + outPath + "\" 2>&1"
+    return process.exec(cmd)
+}
+
+func docExecCmd(upBin: str, argsStr: str, outPath: str) -> int {
+    if os.platform() == "windows" {
+        cmd = "call \"" + upBin + "\" " + argsStr + " >\"" + outPath.replace("/", "\\") + "\" 2>&1"
+        return process.exec(cmd)
+    }
+    cmd = "\"" + upBin + "\" " + argsStr + " >\"" + outPath + "\" 2>&1"
+    return process.exec(cmd)
+}
+
+func docCleanupDir(dir: str) -> nil {
+    if os.platform() == "windows" {
+        _ = process.exec("rmdir /S /Q \"" + dir.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        _ = process.exec("rm -rf '" + dir + "'")
+    }
+}
+
+test "spec: exhaustive verification of EVERY ```up snippet across docs/**/*.md and README.md" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+    if (upBin.contains("/") || upBin.contains("\\")) && !upBin.startsWith("/") && !upBin.contains(":") {
+        upBin = os.cwd().replace("\\", "/") + "/" + upBin.replace("\\", "/")
+    }
+
+    mdFiles = List<str>()
+    docWalkMd("docs", mdFiles)
+    if file.exists("README.md") { mdFiles.push("README.md") }
+    assertGt(len(mdFiles), 10)
+
+    tmpRoot = file.tempDir().replace("\\", "/") + "/up_doc_spec_" + str(os.pid()) + "_" + str(clockMs())
+    cacheDir = tmpRoot + "/.cache"
+    file.mkdirAll(cacheDir)
+    docMakeStubWorkspace(tmpRoot)
+
+    prevCache = os.env("UP_CACHE_DIR")
+    _ = os.setEnv("UP_CACHE_DIR", cacheDir)
+
+    total = 0
+    checkedOk = 0
+    runOk = 0
+    testOk = 0
+    profOk = 0
+    negOk = 0
+    failures = 0
+    failLog = StrBuf()
+
+    for fi in range(len(mdFiles)) {
+        rel = mdFiles[fi].replace("\\", "/")
+        txt = file.readAll(rel)
+        blocks = docExtractUpBlocks(txt)
+        for bi in range(len(blocks)) {
+            total += 1
+            id = rel + "#" + str(bi + 1)
+            code = blocks[bi]
+            outFile = tmpRoot + "/out_" + str(total) + ".txt"
+
+            if docHasCommentSlashSlash(code) {
+                failures += 1
+                failLog.append("FAIL " + id + " [lint: C/JS // comment]\n")
+                continue
+            }
+
+            preamble = docBuildPreamble(rel, code)
+            fullSrc = docWrapIfFragment(rel, code, preamble)
+            expectedErr = docExtractExpectedError(code)
+            hasTest = docHasTestBlock(code)
+            profFn = docExtractProfileFunc(code)
+
+            tf = tmpRoot + "/snip_" + str(total) + ".up"
+            if hasTest { tf = tmpRoot + "/snip_" + str(total) + "_test.up" }
+            file.writeAll(tf, fullSrc)
+
+            if expectedErr != "" {
+                rc = docExecCmd(upBin, "check \"" + tf + "\"", outFile)
+                diag = file.readAll(outFile)
+                if rc != 0 && diag.contains(expectedErr) {
+                    negOk += 1
+                } else {
+                    failures += 1
+                    failLog.append("FAIL " + id + " [negative:" + expectedErr + "] rc=" + str(rc) + " out=" + diag.trim() + "\n")
+                }
+                continue
+            }
+
+            rcCheck = docExecCmd(upBin, "check \"" + tf + "\"", outFile)
+            if rcCheck != 0 {
+                failures += 1
+                failLog.append("FAIL " + id + " [check] " + file.readAll(outFile).trim() + "\n")
+                continue
+            }
+            checkedOk += 1
+
+            if hasTest {
+                rcTest = docExecCmd(upBin, "test --no-cache \"" + tf + "\"", outFile)
+                if rcTest == 0 {
+                    testOk += 1
+                } else {
+                    failures += 1
+                    failLog.append("FAIL " + id + " [test] " + file.readAll(outFile).trim() + "\n")
+                }
+            } else if profFn != "" {
+                pf = tmpRoot + "/snip_" + str(total) + "_prof.up"
+                file.writeAll(pf, fullSrc + "\nfunc main() {\n    " + profFn + "()\n}\n")
+                rcProf = docExecCmd(upBin, "run -O0 \"" + pf + "\"", outFile)
+                if rcProf == 0 {
+                    profOk += 1
+                } else {
+                    failures += 1
+                    failLog.append("FAIL " + id + " [profile-run] " + file.readAll(outFile).trim() + "\n")
+                }
+            } else if docShouldExecuteMain(rel, fullSrc) {
+                rcRun = docExecCmdIn(tmpRoot, upBin, "run -O0 \"" + tf + "\"", outFile)
+                if rcRun == 0 {
+                    runOk += 1
+                } else {
+                    failures += 1
+                    failLog.append("FAIL " + id + " [run] " + file.readAll(outFile).trim() + "\n")
+                }
+            }
+        }
+    }
+
+    _ = os.setEnv("UP_CACHE_DIR", prevCache)
+    docCleanupDir(tmpRoot)
+
+    assert failures == 0, "Doc snippet failures:\n" + failLog.str()
+    assertGe(total, 83)
+    assertGe(checkedOk, 79)
+    assertGe(runOk, 45)
+    assertGe(testOk, 2)
+    assertGe(profOk, 1)
+    assertGe(negOk, 3)
+}
+
+test "spec: exact runtime stdout integrity for key LANGUAGE_GUIDE and type_system doc snippets" {
+    baseLive = memLive()
+    {
+        upBin = os.env("UP_BIN")
+        if upBin == "" { upBin = "up" }
+
+        tmpRoot = file.tempDir().replace("\\", "/") + "/up_doc_golden_" + str(os.pid()) + "_" + str(clockMs())
+        cacheDir = tmpRoot + "/.cache"
+        file.mkdirAll(cacheDir)
+        prevCache = os.env("UP_CACHE_DIR")
+        _ = os.setEnv("UP_CACHE_DIR", cacheDir)
+
+        # Verify LANGUAGE_GUIDE.md snippets #1..#5 exact output
+        lgBlocks = docExtractUpBlocks(file.readAll("docs/LANGUAGE_GUIDE.md"))
+        assertEq(len(lgBlocks), 5)
+        lgExpected = [
+            "Rex (Corgi): woof",
+            "0 10 60",
+            "9 2.75 omega",
+            "42 inferred 15",
+            "honors"
+        ]
+        for i in range(len(lgBlocks)) {
+            tf = tmpRoot + "/lg_" + str(i) + ".up"
+            outF = tmpRoot + "/lg_" + str(i) + ".out"
+            file.writeAll(tf, lgBlocks[i])
+            rc = docExecCmd(upBin, "run -O0 \"" + tf + "\"", outF)
+            assertEq(rc, 0)
+            got = file.readAll(outF).replace("\r\n", "\n").trim()
+            assertEq(got, lgExpected[i])
+        }
+
+        # Verify type_system.md key snippets exact output:
+        # #2 nullable conditions (a ? X : Y without truthy/falsy), #5 json boundary, #9 structural records, #13 exhaustive match
+        tsBlocks = docExtractUpBlocks(file.readAll("docs/concepts/type_system.md"))
+        assertGe(len(tsBlocks), 14)
+
+        # Snippet #2 (index 1): nullable conditions -> " present set"
+        ts2 = tmpRoot + "/ts_2.up"
+        ts2Out = tmpRoot + "/ts_2.out"
+        file.writeAll(ts2, docWrapIfFragment("docs/concepts/type_system.md", tsBlocks[1], ""))
+        assertEq(docExecCmd(upBin, "run -O0 \"" + ts2 + "\"", ts2Out), 0)
+        assertEq(file.readAll(ts2Out).replace("\r\n", "\n").trim(), "present set")
+
+        # Snippet #3 (index 2): negative E_TYPE_MISMATCH
+        ts3 = tmpRoot + "/ts_3.up"
+        ts3Out = tmpRoot + "/ts_3.out"
+        file.writeAll(ts3, docWrapIfFragment("docs/concepts/type_system.md", tsBlocks[2], ""))
+        assertNe(docExecCmd(upBin, "check \"" + ts3 + "\"", ts3Out), 0)
+        assertTrue(file.readAll(ts3Out).contains("E_TYPE_MISMATCH"))
+
+        # Snippet #5 (index 4): JSON boundary -> "api 8080 1.5 true"
+        ts5 = tmpRoot + "/ts_5.up"
+        ts5Out = tmpRoot + "/ts_5.out"
+        file.writeAll(ts5, docWrapIfFragment("docs/concepts/type_system.md", tsBlocks[4], ""))
+        assertEq(docExecCmd(upBin, "run -O0 \"" + ts5 + "\"", ts5Out), 0)
+        assertEq(file.readAll(ts5Out).replace("\r\n", "\n").trim(), "api 8080 1.5 true")
+
+        # Snippet #9 (index 8): Structural records -> "1 10 7"
+        ts9 = tmpRoot + "/ts_9.up"
+        ts9Out = tmpRoot + "/ts_9.out"
+        file.writeAll(ts9, docWrapIfFragment("docs/concepts/type_system.md", tsBlocks[8], ""))
+        assertEq(docExecCmd(upBin, "run -O0 \"" + ts9 + "\"", ts9Out), 0)
+        assertEq(file.readAll(ts9Out).replace("\r\n", "\n").trim(), "1 10 7")
+
+        # Snippet #13 (index 12): Exhaustive match & tagged union -> "int:42 50 3"
+        ts13 = tmpRoot + "/ts_13.up"
+        ts13Out = tmpRoot + "/ts_13.out"
+        file.writeAll(ts13, docWrapIfFragment("docs/concepts/type_system.md", tsBlocks[12], ""))
+        assertEq(docExecCmd(upBin, "run -O0 \"" + ts13 + "\"", ts13Out), 0)
+        assertEq(file.readAll(ts13Out).replace("\r\n", "\n").trim(), "int:42 50 3")
+
+        _ = os.setEnv("UP_CACHE_DIR", prevCache)
+        docCleanupDir(tmpRoot)
+    }
+    assertEq(memLive(), baseLive)
+}

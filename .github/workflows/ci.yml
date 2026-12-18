@@ -256,10 +256,11 @@ jobs:
             "$HOME/.local/bin/up" build -O3 --no-cache -o "$STAGE_EMB/nbody" examples/benchmarks/nbody.up
           "$STAGE_EMB/nbody" | grep -q -- "-0.169075164"
 
-      - name: Run full test suite with >=95% coverage gate (Unix)
+      - name: Run full test suite with >=95% coverage gate and doc-snippet spec (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
           up version --verbose
           up build-runtime --check --dir runtime
           NATIVE_TMP="$(mktemp -d /tmp/up-native-ci.XXXXXX)"
@@ -267,26 +268,104 @@ jobs:
           up build --backend native -o "$NATIVE_TMP/hello_native" examples/primitives/hello_world.up
           "$NATIVE_TMP/hello_native" | grep -q "Hello"
           up test --coverage --min-coverage 95 --no-cache tests/
-          if command -v node >/dev/null 2>&1; then
-            UP_BIN="$HOME/.local/bin/up" UP_RUNTIME_DIR="$PWD/runtime" node scripts/verify-doc-snippets.mjs
-          fi
+          UP_BIN="$HOME/.local/bin/up" UP_RUNTIME_DIR="$PWD/runtime" node scripts/verify-doc-snippets.mjs
 
-      - name: Run full test suite with >=95% coverage gate (Windows)
+      - name: Final-build compilation output validity gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP:-/tmp}/up-ci-reports"
+          python3 scripts/ci_validate_final_build.py \
+            --up "$HOME/.local/bin/up" \
+            --runtime "$PWD/runtime" \
+            --json "${RUNNER_TEMP:-/tmp}/up-ci-reports/final_build_validation.json" \
+            --md "${RUNNER_TEMP:-/tmp}/up-ci-reports/final_build_validation.md" \
+            --github-summary
+
+      - name: Strict profiling gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP:-/tmp}/up-ci-reports"
+          EXTRA_ARGS=""
+          if [ "${{ matrix.leak_check }}" = "true" ]; then
+            EXTRA_ARGS="--with-perf-suite"
+          fi
+          python3 scripts/ci_profiling_gate.py \
+            --up "$HOME/.local/bin/up" \
+            --runtime "$PWD/runtime" \
+            --runs 5 --warmup 1 \
+            $EXTRA_ARGS \
+            --json "${RUNNER_TEMP:-/tmp}/up-ci-reports/profiling_gate.json" \
+            --md "${RUNNER_TEMP:-/tmp}/up-ci-reports/profiling_gate.md" \
+            --github-summary
+
+      - name: Run full test suite with >=95% coverage gate and doc-snippet spec (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $env:UP_RUNTIME_DIR = (Resolve-Path "runtime").Path
-          up.exe version --verbose
-          up.exe build-runtime --check --dir runtime
+          $UpExe = Join-Path $env:LOCALAPPDATA "up\bin\up.exe"
+          & $UpExe version --verbose
+          & $UpExe build-runtime --check --dir runtime
           if ($LASTEXITCODE -ne 0) { throw "up build-runtime --check failed on Windows" }
           $NatExe = Join-Path $env:RUNNER_TEMP "hello_native.exe"
-          up.exe build --backend native -o $NatExe examples/primitives/hello_world.up
+          & $UpExe build --backend native -o $NatExe examples/primitives/hello_world.up
           if ($LASTEXITCODE -ne 0) { throw "native -O0 build failed on Windows" }
           $NatOut = & $NatExe
           if ($LASTEXITCODE -ne 0 -or ($NatOut -join "`n") -notmatch "Hello") { throw "native -O0 execution failed on Windows: $NatOut" }
-          up.exe test --coverage --min-coverage 95 --no-cache tests/
+          & $UpExe test --coverage --min-coverage 95 --no-cache tests/
           if ($LASTEXITCODE -ne 0) { throw "up test suite failed on Windows (exit $LASTEXITCODE)" }
+          $env:UP_BIN = $UpExe
+          node scripts/verify-doc-snippets.mjs
+          if ($LASTEXITCODE -ne 0) { throw "verify-doc-snippets.mjs failed on Windows (exit $LASTEXITCODE)" }
+
+      - name: Final-build compilation output validity gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:UP_RUNTIME_DIR = (Resolve-Path "runtime").Path
+          $UpExe = Join-Path $env:LOCALAPPDATA "up\bin\up.exe"
+          $RepDir = Join-Path $env:RUNNER_TEMP "up-ci-reports"
+          New-Item -ItemType Directory -Path $RepDir -Force | Out-Null
+          python scripts/ci_validate_final_build.py `
+            --up $UpExe `
+            --runtime $env:UP_RUNTIME_DIR `
+            --json (Join-Path $RepDir "final_build_validation.json") `
+            --md (Join-Path $RepDir "final_build_validation.md") `
+            --github-summary
+          if ($LASTEXITCODE -ne 0) { throw "Final-build validation gate failed on Windows (exit $LASTEXITCODE)" }
+
+      - name: Strict profiling gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:UP_RUNTIME_DIR = (Resolve-Path "runtime").Path
+          $UpExe = Join-Path $env:LOCALAPPDATA "up\bin\up.exe"
+          $RepDir = Join-Path $env:RUNNER_TEMP "up-ci-reports"
+          New-Item -ItemType Directory -Path $RepDir -Force | Out-Null
+          python scripts/ci_profiling_gate.py `
+            --up $UpExe `
+            --runtime $env:UP_RUNTIME_DIR `
+            --runs 5 --warmup 1 `
+            --json (Join-Path $RepDir "profiling_gate.json") `
+            --md (Join-Path $RepDir "profiling_gate.md") `
+            --github-summary
+          if ($LASTEXITCODE -ne 0) { throw "Strict profiling gate failed on Windows (exit $LASTEXITCODE)" }
+
+      - name: Upload CI validation & profiling reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-reports-${{ matrix.zig_arch }}
+          path: ${{ runner.temp }}/up-ci-reports
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Run 0-byte memory leak checks at -O0 and -O2 (Linux)
         if: matrix.leak_check
