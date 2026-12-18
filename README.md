@@ -24,11 +24,11 @@
 > [!WARNING]
 > `up` is experimental and under active development. Syntax, standard library modules, and compiler flags can change before 1.0.
 
-`up` compiles directly to native machine code through LLVM 18 without a garbage collector or reference counting. Memory is reclaimed deterministically when lexical scopes exit, concurrent tasks launch with `up` and join with `down`, and one toolchain covers CLI tools, servers, scripts, Web, WebAssembly, desktop GUIs, Android, and iOS.
+`up` compiles directly to machine code through LLVM 18 without a garbage collector or reference counting. Memory is reclaimed deterministically when lexical scopes exit, concurrent tasks launch with `up` and join with `down`, and one toolchain covers CLI tools, servers, scripts, Web, WebAssembly, desktop GUIs, Android, and iOS.
 
 ## Install
 
-Download a native installer (`.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip`) from [uplang.dev/install](https://uplang.dev/install) or [GitHub Releases](https://github.com/KennethanCeyer/up/releases), or install the latest prebuilt release directly. The release bundles the embedded LLVM 18 and LLD 18 backend, so no separate C compiler or Zig install is needed.
+Download an installer (`.dmg`, `.msi`, `.deb`) or archive (`.tar.gz`, `.zip`) from [uplang.dev/install](https://uplang.dev/install) or [GitHub Releases](https://github.com/KennethanCeyer/up/releases), or install the latest release directly. The release bundles LLVM 18 and LLD 18, so no separate C compiler or Zig install is needed.
 
 macOS / Linux:
 
@@ -73,7 +73,7 @@ up build -O2 -o ~/.local/bin/up src/main.up
 
 ## Quick Start
 
-Write a small `.up` program, run it directly, or compile an optimized native binary:
+Write a small `.up` program, run it directly, or compile an optimized binary:
 
 ![up code example](./docs/assets/code_preview_dark.svg#gh-dark-mode-only)
 ![up code example](./docs/assets/code_preview_light.svg#gh-light-mode-only)
@@ -83,25 +83,25 @@ Write a small `.up` program, run it directly, or compile an optimized native bin
 
 ```bash
 up run hello.up                       # compile and run
-up build -O3 -o hello hello.up        # standalone native executable
-up --script hello.up                  # instant script execution via upx VM/JIT
+up build -O3 -o hello hello.up        # standalone executable
+up --script hello.up                  # script execution via upx VM/JIT
 up test --coverage tests/             # parallel test runner
-up repl                               # interactive native REPL
+up repl                               # interactive REPL
 ```
 
-For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extension Guide](./docs/editors/vscode.md), or try the native desktop IDE [UpStudio](https://studio.uplang.dev).
+For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extension Guide](./docs/editors/vscode.md), or try the desktop IDE [UpStudio](https://studio.uplang.dev).
 
 <details>
-<summary>Interactive native REPL, udb debugger, profiler, and flamegraph previews</summary>
+<summary>Interactive REPL, udb debugger, profiler, and flamegraph previews</summary>
 
-`up repl` compiles functions, bindings, and expressions to native LLVM 18 code across a persistent session with `:type`, `:ir`, `:vars`, and `:load` commands ([Interactive REPL](./docs/commands/repl.md)):
+`up repl` compiles functions, bindings, and expressions with LLVM 18 across a persistent session with `:type`, `:ir`, `:vars`, and `:load` commands ([Interactive REPL](./docs/commands/repl.md)):
 
 <p align="center">
-  <img src="./docs/assets/repl_dark.svg#gh-dark-mode-only" width="680" alt="up interactive native REPL demo" />
-  <img src="./docs/assets/repl_light.svg#gh-light-mode-only" width="680" alt="up interactive native REPL demo" />
+  <img src="./docs/assets/repl_dark.svg#gh-dark-mode-only" width="680" alt="up interactive REPL demo" />
+  <img src="./docs/assets/repl_light.svg#gh-light-mode-only" width="680" alt="up interactive REPL demo" />
 </p>
 
-`udb` (`up debug` / `upx debug`) supports breakpoints, conditional breakpoints, stepping, watchpoints, expression evaluation, and scope-aware memory and leak telemetry across both native LLVM binaries and the `upx` VM ([Interactive Debugger](./docs/commands/debug.md)):
+`udb` (`up debug` / `upx debug`) supports breakpoints, conditional breakpoints, stepping, watchpoints, expression evaluation, and scope-aware memory and leak telemetry across both compiled LLVM binaries and the `upx` VM ([Interactive Debugger](./docs/commands/debug.md)):
 
 <p align="center">
   <img src="./docs/assets/udb_dark.svg#gh-dark-mode-only" width="680" alt="udb interactive debugger demo" />
@@ -128,20 +128,20 @@ For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extensi
 - **Lightweight M:N concurrency:** Launch parallel work with `up` and join with `down`; the compiler catches unhandled flows at build time, paired with `UpFlow<T>`, `FlowGroup`, `FlowPool`, `Pipe`, `atomic`, and `asyncio`.
 - **Direct C ABI interop:** Call system libraries directly with `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, and scope-managed `CMem` with no C glue files.
 - **Built-in tooling:** `up run`, `up build`, `up test --coverage`, `up lint`, `up doc`, `up debug` (`udb`), `up profile`, `up trace`, `up repl`, `up lsp`, `up pkg`, and built-in `mock`.
-- **Multi-platform targets:** Native Linux/macOS/Windows, WebAssembly (`wasm32`/`wasm32-wasi`), Web ES2022/JSX ([`uptrans`](https://uptrans.uplang.dev)), desktop GUIs ([`upkit`](https://upkit.uplang.dev)), and Android/iOS bridges.
+- **Multi-platform targets:** Linux, macOS, and Windows binaries, WebAssembly (`wasm32`/`wasm32-wasi`), Web ES2022/JSX ([`uptrans`](https://uptrans.uplang.dev)), desktop GUIs ([`upkit`](https://upkit.uplang.dev)), and Android/iOS bridges.
 
 <details>
 <summary>Companion tools and official packages</summary>
 
 | Project | Purpose |
 | --- | --- |
-| [`upx`](https://upx.uplang.dev) | Native x86-64 JIT, portable Bytecode VM, and sandboxed script engine (`up --script`) |
+| [`upx`](https://upx.uplang.dev) | x86-64 JIT, portable Bytecode VM, and sandboxed script runner (`up --script`) |
 | [`uptrans`](https://uptrans.uplang.dev) | Web (ES2022/JSX), Android (Java/JNI), and iOS (Swift/Mach-O) transpiler and bundler |
 | [`upkg`](https://upkg.uplang.dev) | GitHub-backed sparse package registry (`up pkg`) |
-| [`UpStudio`](https://studio.uplang.dev) | Native Cocoa/GTK3 desktop IDE with live `up lsp`, `udb`, flamegraphs, and agent workflows |
-| [`uplift`](https://uplift.uplang.dev) | Native HTTP, TLS, WebSocket, SSE, OpenAPI, and MCP web framework |
-| [`upkit`](https://upkit.uplang.dev) | Cross-platform native desktop GUI toolkit |
-| [`up.num`](https://num.uplang.dev) / [`up.ml`](https://ml.uplang.dev) | Official numerical computing and native machine learning / LLM packages (`up pkg add`) |
+| [`UpStudio`](https://studio.uplang.dev) | Cocoa/Win32/GTK3 desktop IDE with live `up lsp`, `udb`, flamegraphs, and AI assistant |
+| [`uplift`](https://uplift.uplang.dev) | HTTP, TLS, WebSocket, SSE, OpenAPI, and MCP web framework |
+| [`upkit`](https://upkit.uplang.dev) | Cross-platform desktop GUI toolkit |
+| [`up.num`](https://num.uplang.dev) / [`up.ml`](https://ml.uplang.dev) | Official numerical computing and machine learning / LLM packages (`up pkg add`) |
 | [`up.image`](https://image.uplang.dev) / [`up.audio`](https://audio.uplang.dev) | Official 2D raster/vector image codecs and real-time audio DSP packages (`up pkg add`) |
 | [`up.graphics`](https://github.com/KennethanCeyer/up.graphics) / [`up.game`](https://github.com/KennethanCeyer/up.game) | Official 2D/2.5D graphics engine and deterministic game engine (`up pkg add`) |
 
@@ -150,9 +150,9 @@ For editor support in VS Code (`kennethceyer.up-lang`), see the [VS Code Extensi
 ## Benchmarks
 
 > [!NOTE]
-> **Benchmarking environment:** Collected on an isolated, fixed-spec **GCP `n2-standard-8` (Intel Ice Lake Xeon @ 2.60 GHz, 8 vCPU, 31.3 GiB RAM, Ubuntu 24.04 LTS, KVM enabled)** provisioned solely for benchmarking and torn down afterward. Temporary build caches and Linux page caches (`sync && echo 3 > /proc/sys/vm/drop_caches`) are cleared before every suite and target so warmup or disk caching cannot skew results. Full sources, raw JSON baselines, and the isolated runner live in [benchmarks/](./benchmarks/README.md).
+> **Environment:** Collected on an isolated **GCP `n2-standard-8` (Intel Ice Lake Xeon @ 2.60 GHz, 8 vCPU, 31.3 GiB RAM, Ubuntu 24.04 LTS, KVM enabled)** provisioned per run and torn down afterward. Build caches and Linux page caches (`sync && echo 3 > /proc/sys/vm/drop_caches`) are cleared before each suite. Full sources and raw JSON baselines live in [benchmarks/](./benchmarks/README.md).
 >
-> **Empirical validation posture:** Even where benchmark numbers look strong, `up` is still in active empirical validation, and we take a conservative stance on performance claims. Real-world feedback, edge cases, and issue reports from running `up` on your own workloads directly help us verify and improve the compiler and runtime. If you spot a discrepancy or want to share production workload data, please open an [issue](https://github.com/KennethanCeyer/up/issues/new/choose).
+> `up` is still early, and synthetic benchmarks do not cover every workload. If you hit unexpected performance behavior or regressions in your own code, please open an [issue](https://github.com/KennethanCeyer/up/issues/new/choose).
 
 Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`gcc 13.3.0`), **C++** (`g++ 13.3.0`), **Rust** (`rustc 1.100.1`), **Go** (`go 1.23.6`), **C#** (`.NET 8.0.134 Release`), **Kotlin** (`kotlinc 2.1.10` on OpenJDK 21), **Python** (`CPython 3.12.3`), **Android NDK** (`27.2`), and **Flutter** (`3.50.3` Release AOT).
 
@@ -174,7 +174,7 @@ Toolchains compared: **up** (self-hosted `src/` LLVM 18 `-O3` / `-O2`), **C** (`
 | Stack | APK (`x86_64` / dual) | Cold Start (median of 7) | Idle PSS | Post-Compute PSS | `nbody` (500k) | UI Build (100f med) | `gfxinfo` p50 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`up` (LLVM 18 -O2 JNI)** | **148.5 KB** / **256.6 KB** | **634 ms** | **26.7 MB** | 31.9 MB | **33.4 ms** | 25.67 ms (`memLive=0`) | **65.0 ms** |
-| **Native C++ NDK (`-O2`)** | 564.5 KB / 1,160.6 KB | 669 ms | 27.0 MB | **29.6 MB** | 36.8 ms | 21.77 ms | **65.0 ms** |
+| **C++ NDK (`-O2`)** | 564.5 KB / 1,160.6 KB | 669 ms | 27.0 MB | **29.6 MB** | 36.8 ms | 21.77 ms | **65.0 ms** |
 | **Kotlin Android (ART)** | 1,344.4 KB | 761 ms | 33.3 MB | 34.7 MB | 37.7 ms | 19.28 ms | **65.0 ms** |
 | **Flutter 3 Release (AOT Dart)** | 16,235.7 KB / 30,859.8 KB | 904 ms | 65.6 MB | 74.9 MB | 135.2 ms | **15.37 ms** | 150.0 ms |
 
