@@ -49,7 +49,7 @@ Install with `wget` or pin a version and target directory:
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh
-curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | UP_VERSION=v0.4.0 UP_INSTALL_DIR=~/.local/bin sh
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | UP_VERSION=v0.4.1 UP_INSTALL_DIR=~/.local/bin sh
 ```
 
 Manage side-by-side versions and shell environments after install (see [Upgrade & Env Guide](./docs/commands/upgrade_and_env.md)):
@@ -57,7 +57,7 @@ Manage side-by-side versions and shell environments after install (see [Upgrade 
 ```bash
 up upgrade --check
 up upgrade
-up pin 0.4.0
+up pin 0.4.1
 eval "$(up env --export)"
 ```
 
