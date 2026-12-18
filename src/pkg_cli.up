@@ -1,0 +1,1726 @@
+# Self-hosted up compiler: Package manager CLI commands (install, update, outdated,
+# tree, why, audit, mirror, tidy, cache, check, and subcommand dispatch).
+
+import os
+import file
+import process
+import json
+import crypto
+import time
+import compress
+import bytes
+import c
+import PkgHttpPool, PkgHttpConn, PkgMetaBatchResult, PkgTarballTask, PkgTarballBatchResult, PkgTarballStreamHandle, PkgExtractRes, pkgSha256Bytes, pkgHardLinkOrCopy, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgHttpGetTextSimple, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgHttpFetchMetaBatchPooled, pkgTarballStreamStart, pkgTarballStreamFinish, pkgTarballMaterializeBatch, pkgTarballMaterializeBatchPooled, pkgFastParseUint, pkgParallelVerifyBatch from pkg_fast
+
+import PkgSemVer, pkgParseUint, pkgParseSemVer, pkgStrCmp, pkgSemVerCmp, pkgFormatSemVer, pkgIsSemVerRange, pkgIsSemVerLike, pkgSemVerSatisfiesAtom, pkgSplitConstraintAtoms, pkgSemVerSatisfiesBranch, pkgSemVerSatisfiesOpt, pkgSemVerSatisfies, pkgSortSemVerTagsDesc, pkgBestTagForConstraintsOpt, pkgBestTagForConstraints, pkgConstraintForLevel, pkgClassifyUpgrade from pkg_semver
+import pkgShellQuote, pkgStripTrailingSlash, pkgCanonPath, pkgCacheRoot, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgSplitSpec, pkgGitCloneUrl, pkgSanitizePathToken, pkgCanonicalRemoteBase, pkgCacheRelPath, pkgResolveCacheDir, pkgInferNameFromSpec, pkgParentDir, pkgManifestPath, pkgLockPath, pkgIsWorkspaceSpec, pkgIsLocalPathSpec, pkgRelativePath, pkgHashBytes, pkgIsIgnoredIntegrityEntry, pkgCollectSortedFiles, pkgHashDirectory, pkgVerifyIntegrity, pkgDirByteSize, pkgStoreRoot, pkgIsHex64, pkgStoreObjectPath, pkgCopyTree, pkgStoreIngestDir, pkgStoreList, pkgStorePrune, pkgRemoveDir, pkgNullRedir, pkgIsHex40 from pkg_store
+import pkgStripTomlComment, pkgUnquote, pkgFormatTomlKey, pkgParseTomlArrayHelper, pkgParseInlineDep, PkgManifest, pkgManifestSetPair, pkgManifestGetPair, pkgParseManifestText, pkgParseManifest, pkgParseManifestDepsScoped, pkgParseManifestDeps, PkgWorkspaceMember, pkgDiscoverWorkspaceMembers, pkgAppendSortedPairs, pkgAppendSortedMap, pkgComputeManifestHash, pkgAppendTomlPairsSection, pkgSerializeManifest, pkgMatchOverride from pkg_manifest
+import PkgLockNode, PkgLockData, pkgParseTomlStringArray, pkgParseEdgeArrayIntoMap, pkgIsCleanAbsPath, pkgReadLockfile, pkgReadLockfileOpts, pkgFormatDepsArray, pkgFormatRootDepsArray, pkgRenderLockfileV3, pkgRenderLockfile, PkgLockDiff, pkgDiffLockfiles, pkgPrintDiff from pkg_lock
+import { pkgInitOpts, pkgInit, pkgAddSec, pkgAdd, pkgRemove, pkgList, pkgRegistryUrl, PkgRegRelease, PkgRegMeta, pkgJSkipWs, pkgJReadStr, pkgJSkipVal, pkgJReadDeps, pkgParseRegistryJson, pkgFetchText, pkgResolveRegistryWithVersions, pkgResolveRegistrySpec, pkgSearch, PkgProfile, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgListRemoteTags, pkgFetchRemote, pkgFetchRemoteOpt, PkgResolveOpts } from pkgmgr
+import { PkgResolveResult, PkgPendingEdge, PkgPeerCheck, PkgActiveInst, PkgCluster, pkgMakeId, pkgResFindLockedSource, pkgFindLockedRef, pkgFindLockedCommit, pkgRecordEdgeScoped, pkgInstSatisfiesAllOpt, pkgAddGlobalConstraint, pkgCollectUncachedRegNames, pkgPrefetchRegistryNames, pkgParseManifestCached, pkgResBuildEdgeV3, pkgDrainTarballStreams, pkgResolvePassV3, pkgResolveGraph } from pkg_resolve
+
+func pkgLockGraphIsClosed(ld: PkgLockData) -> bool {
+    rks = ld.rootDeps.keys()
+    for i in range(len(rks)) {
+        if ld.getNodeIdx(ld.rootDeps[rks[i]]) < 0 { return false }
+    }
+    for i in range(len(ld.nodes)) {
+        nd = ld.nodes[i]
+        for j in range(len(nd.depTargets)) {
+            if ld.getNodeIdx(nd.depTargets[j]) < 0 { return false }
+        }
+        for j in range(len(nd.optDepTargets)) {
+            if ld.getNodeIdx(nd.optDepTargets[j]) < 0 { return false }
+        }
+    }
+    return true
+}
+
+func pkgPrintProfileStats(prof: PkgProfile) -> nil {
+    totalMs = float(time.nowNs() - prof.startNs) / 1000000.0
+    resMs = float(prof.resolveNs) / 1000000.0
+    fetchMs = float(prof.fetchNs) / 1000000.0
+    verifyMs = float(prof.verifyNs) / 1000000.0
+    lockMs = float(prof.lockNs) / 1000000.0
+    print("upkg profile:")
+    print("  total_ms:            " + str(totalMs))
+    print("  resolve_tags_ms:     " + str(resMs) + " (ls-remote: " + str(prof.lsRemoteCalls) + ", http_reqs: " + str(prof.httpRequests) + ", keepalive_reuses: " + str(prof.httpKeepAliveReuses) + ")")
+    print("  fetch_cache_ms:      " + str(fetchMs) + " (clones: " + str(prof.gitClones) + ", tarballs: " + str(prof.tarballsExtracted) + ", cache_hits: " + str(prof.cacheHits) + ", hardlinks: " + str(prof.casHardlinks) + ")")
+    print("  verify_ms:           " + str(verifyMs))
+    print("  lockfile_write_ms:   " + str(lockMs))
+    print("  bytes_downloaded:    " + str(prof.bytesDownloaded))
+    print("  parallel_workers:    " + str(prof.parallelWorkers))
+    print("  graph_edges:         " + str(prof.totalEdges))
+    print("  unique_packages:     " + str(prof.uniquePkgs))
+    print("  dedupe_hits:         " + str(prof.dedupeHits))
+    print("  semver_unifications: " + str(prof.semverUnifications))
+    print("  commit_collapses:    " + str(prof.commitCollapses))
+    print("  multi_version_pkgs:  " + str(prof.multiVersionGroups))
+    print("  overrides_applied:   " + str(prof.overridesApplied))
+    print("  reconcile_passes:    " + str(prof.reconcilePasses))
+}
+
+func pkgCliInstallWithOpts(dir: str, opts: PkgResolveOpts) -> int {
+    tStart = time.nowNs()
+    mp = pkgManifestPath(dir)
+    if !file.exists(mp) {
+        print("upkg.toml not found")
+        return 1
+    }
+    lp = pkgLockPath(dir)
+    oldLock = pkgReadLockfileOpts(lp, false)
+    if opts.frozen && !oldLock.exists {
+        print("error [EFROZEN]: --frozen requires an existing up.lock (run 'up pkg install' first)")
+        return 1
+    }
+
+    rootMan = pkgParseManifest(mp)
+    wsMembers = pkgDiscoverWorkspaceMembers(dir, rootMan.wsMembers, rootMan.wsExclude)
+    manifestHash = pkgComputeManifestHash(rootMan, wsMembers)
+    strategy = rootMan.strategy
+    if opts.strategy != "" { strategy = opts.strategy }
+    if strategy != "mvs" { strategy = "highest" }
+
+    # Fast single-pass parallel frozen/offline check (eliminates double SHA-256 & redundant BFS)
+    if opts.frozen && oldLock.exists && oldLock.version == 3 && oldLock.manifestHash != "" && !opts.strictPeersSet && !opts.allowPrereleaseSet && (!opts.prod || len(oldLock.rootDevDeps.keys()) == 0) {
+        if oldLock.manifestHash != manifestHash {
+            print("error [EFROZEN]: upkg.toml changed since up.lock was generated (--frozen)")
+            return 1
+        }
+        if oldLock.strategy != strategy {
+            print("error [EFROZEN]: resolution strategy changed since up.lock was generated (--frozen)")
+            return 1
+        }
+        if !pkgLockGraphIsClosed(oldLock) {
+            print("error [EFROZEN]: up.lock graph has dangling edge references (--frozen)")
+            return 1
+        }
+        if opts.verifyIntegrity {
+            tV0 = time.nowNs()
+            vIds = List<str>()
+            vPaths = List<str>()
+            vDigs = List<str>()
+            for i in range(len(oldLock.nodes)) {
+                nd = oldLock.nodes[i]
+                if nd.integrity != "" {
+                    vIds.push(nd.id)
+                    vPaths.push(nd.path)
+                    vDigs.push(nd.integrity)
+                } else if nd.path != "" && !file.exists(nd.path) {
+                    print("error [EFROZEN]: missing package directory on disk for " + nd.id + " (" + nd.path + ")")
+                    return 1
+                }
+            }
+            bad = pkgParallelVerifyBatch(vIds, vPaths, vDigs, 8)
+            if bad != "" {
+                print("error [EINTEGRITY]: integrity check failed for " + bad)
+                return 1
+            }
+            if opts.showProfile {
+                profF = PkgProfile()
+                profF.startNs = tStart
+                profF.verifyNs = time.nowNs() - tV0
+                profF.uniquePkgs = len(oldLock.nodes)
+                profF.cacheHits = len(oldLock.nodes)
+                pkgPrintProfileStats(profF)
+            }
+        } else {
+            for i in range(len(oldLock.nodes)) {
+                nd = oldLock.nodes[i]
+                if nd.path != "" && !file.exists(nd.path) {
+                    print("error [EFROZEN]: missing package directory on disk for " + nd.id + " (" + nd.path + ")")
+                    return 1
+                }
+            }
+        }
+        print("verified", lp, "(" + str(len(oldLock.nodes)) + " package(s), frozen)")
+        return 0
+    }
+
+    # Fast warm cache install path when up.lock v3 matches manifestHash & all packages exist (or restore via CAS hardlinks)
+    canWarmFast = (!opts.frozen && !opts.updateAll && !opts.dryRun && !opts.strictPeersSet && !opts.allowPrereleaseSet &&
+        len(opts.upgradePackages.keys()) == 0 && len(opts.preciseTargets.keys()) == 0 &&
+        oldLock.exists && oldLock.version == 3 && oldLock.manifestHash == manifestHash && oldLock.strategy == strategy &&
+        (!opts.prod || len(oldLock.rootDevDeps.keys()) == 0))
+    if canWarmFast && pkgLockGraphIsClosed(oldLock) {
+        allReady = true
+        restoredHardlinks = 0
+        for i in range(len(oldLock.nodes)) {
+            nd = oldLock.nodes[i]
+            if nd.path == "" { continue }
+            if !file.exists(nd.path) {
+                # Attempt O(1) zero-copy CAS hardlink restoration if store object exists
+                stPath = ""
+                if nd.integrity != "" { stPath = pkgStoreObjectPath(nd.integrity) }
+                if stPath != "" && file.exists(stPath) {
+                    hl = pkgMaterializeFromStoreDir(stPath, nd.path)
+                    if hl >= 0 {
+                        restoredHardlinks += hl
+                        continue
+                    }
+                }
+                allReady = false
+                break
+            }
+        }
+        if allReady {
+            print("up to date", lp, "(" + str(len(oldLock.nodes)) + " package(s), cached)")
+            if opts.showProfile {
+                profW = PkgProfile()
+                profW.startNs = tStart
+                profW.uniquePkgs = len(oldLock.nodes)
+                profW.cacheHits = len(oldLock.nodes)
+                profW.casHardlinks = restoredHardlinks
+                pkgPrintProfileStats(profW)
+            }
+            return 0
+        }
+    }
+
+    return pkgInstallResolveAndWrite(dir, mp, lp, oldLock, rootMan, wsMembers, manifestHash, strategy, opts, tStart)
+}
+
+func pkgInstallResolveAndWrite(dir: str, mp: str, lp: str, oldLock: PkgLockData, rootMan: PkgManifest, wsMembers: List<PkgWorkspaceMember>, manifestHash: str, strategy: str, opts: PkgResolveOpts, tStart: int) -> int {
+    if opts.frozen && opts.verifyIntegrity {
+        vIds2 = List<str>()
+        vPaths2 = List<str>()
+        vDigs2 = List<str>()
+        for i in range(len(oldLock.nodes)) {
+            nd = oldLock.nodes[i]
+            if nd.integrity != "" {
+                vIds2.push(nd.id)
+                vPaths2.push(nd.path)
+                vDigs2.push(nd.integrity)
+            }
+        }
+        bad2 = pkgParallelVerifyBatch(vIds2, vPaths2, vDigs2, 8)
+        if bad2 != "" {
+            print("error [EINTEGRITY]: integrity check failed for " + bad2)
+            return 1
+        }
+    }
+
+    res = pkgResolveGraph(dir, rootMan, oldLock, opts)
+    if !res.ok {
+        print("error [" + res.errCode + "]: " + res.errMsg)
+        return 1
+    }
+
+    tLock0 = time.nowNs()
+    rendered = pkgRenderLockfileV3(res.lock)
+    if opts.frozen {
+        if oldLock.manifestHash != "" && oldLock.manifestHash != res.lock.manifestHash {
+            print("error [EFROZEN]: upkg.toml changed since up.lock was generated (--frozen)")
+            return 1
+        }
+        prevRaw = file.readAll(lp)
+        if res.diff.hasChanges || prevRaw != rendered {
+            print("error [EFROZEN]: up.lock is out of sync with upkg.toml (--frozen mode refused to update up.lock)")
+            return 1
+        }
+        print("verified", lp, "(" + str(len(res.lock.nodes)) + " package(s), frozen)")
+        return 0
+    }
+
+    if !opts.dryRun {
+        file.writeAll(lp, rendered)
+    }
+    res.prof.lockNs = time.nowNs() - tLock0
+
+    # Print concise per-package install lines (skip per-node spam when large graph & non-verbose)
+    if len(res.lock.nodes) <= 25 {
+        sortedIds = List<str>()
+        idMap = Map<str, int>()
+        for i in range(len(res.lock.nodes)) {
+            sortedIds.push(res.lock.nodes[i].id)
+            idMap[res.lock.nodes[i].id] = i
+        }
+        sortedIds.sort()
+        for i in range(len(sortedIds)) {
+            n = res.lock.nodes[idMap[sortedIds[i]]]
+            if n.commit != "" {
+                shortSha = n.commit
+                if len(shortSha) > 12 { shortSha = shortSha.readN(0, 12).toStr() }
+                print("installed", n.name, n.source, "(" + shortSha + ")", "->", n.path)
+            } else {
+                print("linked", n.name, "->", n.path)
+            }
+        }
+    }
+
+    for wi in range(len(res.warnings)) {
+        print("warning:", res.warnings[wi])
+    }
+
+    summaryExtra = ""
+    if res.prof.dedupeHits > 0 || res.prof.semverUnifications > 0 {
+        summaryExtra = ", deduped: " + str(res.prof.dedupeHits) + ", semver-unified: " + str(res.prof.semverUnifications)
+    }
+    if res.prof.multiVersionGroups > 0 {
+        summaryExtra = summaryExtra + ", multi-version groups: " + str(res.prof.multiVersionGroups)
+    }
+    if opts.dryRun {
+        print("planned", lp, "(" + str(len(res.lock.nodes)) + " package(s)" + summaryExtra + ", dry-run)")
+        pkgPrintDiff(res.diff)
+    } else {
+        print("wrote", lp, "(" + str(len(res.lock.nodes)) + " package(s)" + summaryExtra + ")")
+    }
+
+    if opts.showProfile {
+        pkgPrintProfileStats(res.prof)
+    }
+    return 0
+}
+
+func pkgCliInstallOpts(dir: str, updateExisting: bool, frozen: bool, offline: bool, showProfile: bool) -> int {
+    opts = PkgResolveOpts()
+    opts.updateAll = updateExisting
+    opts.frozen = frozen
+    opts.offline = offline
+    opts.showProfile = showProfile
+    opts.verifyIntegrity = frozen
+    return pkgCliInstallWithOpts(dir, opts)
+}
+
+func pkgCliInstall(dir: str, updateExisting: bool) -> int {
+    return pkgCliInstallOpts(dir, updateExisting, false, false, false)
+}
+
+# ---------------------------------------------------------------------------
+# Modern Package Manager Operations (lock, sync, update, outdated, tree, why, audit, tidy, cache)
+# ---------------------------------------------------------------------------
+
+func pkgCliLock(dir: str, checkOnly: bool, upgradeAll: bool, upgradePkgs: List<str>, dryRun: bool, offline: bool, strategy: str) -> int {
+    opts = PkgResolveOpts()
+    opts.frozen = checkOnly
+    opts.verifyIntegrity = checkOnly
+    opts.updateAll = upgradeAll
+    opts.dryRun = dryRun
+    opts.offline = offline
+    opts.strategy = strategy
+    for i in range(len(upgradePkgs)) {
+        u = upgradePkgs[i].trim()
+        if u != "" { opts.upgradePackages[u] = 1 }
+    }
+    return pkgCliInstallWithOpts(dir, opts)
+}
+
+func pkgCliSync(dir: str, frozen: bool, offline: bool, prod: bool) -> int {
+    opts = PkgResolveOpts()
+    opts.frozen = frozen
+    opts.offline = offline
+    opts.prod = prod
+    opts.verifyIntegrity = true
+    return pkgCliInstallWithOpts(dir, opts)
+}
+
+func pkgCliCheckOpts(dir: str, verifyIntegrity: bool) -> int {
+    opts = PkgResolveOpts()
+    opts.frozen = true
+    opts.offline = true
+    opts.verifyIntegrity = verifyIntegrity
+    return pkgCliInstallWithOpts(dir, opts)
+}
+
+func pkgCliCheck(dir: str) -> int {
+    return pkgCliCheckOpts(dir, true)
+}
+
+func pkgRelaxManifestPairs(pairs: List<List<str>>, updateAll: bool, upgSet: Map<str, int>, precMap: Map<str, str>) -> nil {
+    for i in range(len(pairs)) {
+        alias = pairs[i][0]
+        spec = pairs[i][1]
+        if !updateAll && !upgSet.has(alias) { continue }
+        if pkgIsLocalPathSpec(spec) || pkgIsWorkspaceSpec(spec) { continue }
+        sp = pkgSplitSpec(spec)
+        newRef = "*"
+        if precMap.has(alias) { newRef = precMap[alias] }
+        pairs[i][1] = sp[0] + "@" + newRef
+    }
+}
+
+func pkgSaveManifestPairs(pairs: List<List<str>>, rootBucket: Map<str, str>, lock: PkgLockData, updateAll: bool, upgSet: Map<str, int>, precMap: Map<str, str>) -> bool {
+    changed = false
+    for i in range(len(pairs)) {
+        alias = pairs[i][0]
+        spec = pairs[i][1]
+        if !updateAll && !upgSet.has(alias) { continue }
+        if pkgIsLocalPathSpec(spec) || pkgIsWorkspaceSpec(spec) { continue }
+        if !rootBucket.has(alias) { continue }
+        tid = rootBucket[alias]
+        tIdx = lock.getNodeIdx(tid)
+        if tIdx < 0 { continue }
+        ver = lock.nodes[tIdx].version
+        if ver == "" { continue }
+        sp = pkgSplitSpec(spec)
+        prefix = "^"
+        if precMap.has(alias) { prefix = "" }
+        newSpec = sp[0] + "@" + prefix + ver
+        if newSpec != spec {
+            pairs[i][1] = newSpec
+            changed = true
+        }
+    }
+    return changed
+}
+
+func pkgFindConstraintInPairs(pairs: List<List<str>>, alias: str) -> str {
+    for i in range(len(pairs)) {
+        if pairs[i][0] == alias {
+            sp = pkgSplitSpec(pairs[i][1])
+            return sp[1]
+        }
+    }
+    return ""
+}
+
+func pkgRewriteLockEdgeTarget(ld: PkgLockData, oldId: str, newId: str) -> nil {
+    rks = ld.rootDeps.keys()
+    for i in range(len(rks)) {
+        k = rks[i]
+        if ld.rootDeps[k] == oldId { ld.rootDeps[k] = newId }
+    }
+    pks = ld.rootProdDeps.keys()
+    for i in range(len(pks)) {
+        k = pks[i]
+        if ld.rootProdDeps[k] == oldId { ld.rootProdDeps[k] = newId }
+    }
+    dks = ld.rootDevDeps.keys()
+    for i in range(len(dks)) {
+        k = dks[i]
+        if ld.rootDevDeps[k] == oldId { ld.rootDevDeps[k] = newId }
+    }
+    oks = ld.rootOptDeps.keys()
+    for i in range(len(oks)) {
+        k = oks[i]
+        if ld.rootOptDeps[k] == oldId { ld.rootOptDeps[k] = newId }
+    }
+    prks = ld.rootPeerDeps.keys()
+    for i in range(len(prks)) {
+        k = prks[i]
+        if ld.rootPeerDeps[k] == oldId { ld.rootPeerDeps[k] = newId }
+    }
+    for i in range(len(ld.nodes)) {
+        nd = ld.nodes[i]
+        for j in range(len(nd.depTargets)) {
+            if nd.depTargets[j] == oldId { nd.depTargets[j] = newId }
+        }
+        for j in range(len(nd.optDepTargets)) {
+            if nd.optDepTargets[j] == oldId { nd.optDepTargets[j] = newId }
+        }
+        for j in range(len(nd.peerDepTargets)) {
+            if nd.peerDepTargets[j] == oldId { nd.peerDepTargets[j] = newId }
+        }
+    }
+}
+
+
+func pkgIncrMaterializeTarget(dir: str, nd: PkgLockNode, nIdx: int, oldId: str, cRepo: str, gitBase: str, bestTag: str, svNew: PkgSemVer, usedSparse: bool, meta: PkgRegMeta, oldLock: PkgLockData, opts: PkgResolveOpts, conn: PkgHttpConn, prof: PkgProfile, incChanges: List<str>) -> int {
+    # Materialize ONLY the updated version and verify transitive deps unchanged
+    newEffSpec = gitBase + "@" + bestTag
+    newDestDir = pkgResolveCacheDir(newEffSpec)
+    newCommit = ""
+    newIntegrity = ""
+
+    if usedSparse && meta.releases.has(bestTag) {
+        rel = meta.releases[bestTag]
+        # If the new version has different transitive dependencies, fall back to full graph resolve!
+        if len(rel.deps) != len(nd.depAliases) || len(rel.optDeps) != len(nd.optDepAliases) {
+            conn.close()
+            return -1
+        }
+        newCommit = rel.sha256
+        if newCommit.startsWith("sha256:") { newCommit = newCommit.readN(7, len(newCommit) - 7).toStr() }
+        if newCommit == "" { newCommit = crypto.sha256(newEffSpec) }
+        if file.exists(newDestDir + "/upkg.toml") {
+            newIntegrity = pkgFastHashDirectory(newDestDir)
+        } else {
+            rawGz = conn.getBytes(rel.tarball)
+            if rawGz.len() == 0 {
+                conn.close()
+                return -1
+            }
+            ex = pkgExtractTarGzToCas(rawGz, rel.sha256, pkgStoreRoot(), newDestDir)
+            if !ex.ok {
+                conn.close()
+                print("error [" + ex.errCode + "]: " + ex.errMsg)
+                return 1
+            }
+            newIntegrity = ex.treeIntegrity
+        }
+    } else {
+        fetched = pkgFetchRemoteOpt(newEffSpec, "", false, false, nd.path, prof)
+        if fetched == "" {
+            conn.close()
+            return -1
+        }
+        newDestDir = fetched
+        newSubMan = pkgParseManifest(pkgManifestPath(newDestDir))
+        if len(newSubMan.deps) != len(nd.depAliases) || len(newSubMan.optDeps) != len(nd.optDepAliases) {
+            conn.close()
+            return -1
+        }
+        newCommit = pkgGitHeadCommit(newDestDir)
+        newIntegrity = pkgStoreIngestDir(newDestDir)
+    }
+
+    newVer = bestTag
+    if svNew.valid { newVer = pkgFormatSemVer(svNew) }
+    newId = pkgMakeId(nd.name, newVer, cRepo, newCommit)
+
+    oldVerLabel = nd.version
+    nd.id = newId
+    nd.version = newVer
+    nd.source = newEffSpec
+    nd.ref = bestTag
+    nd.commit = newCommit
+    nd.integrity = newIntegrity
+    nd.path = pkgStripTrailingSlash(newDestDir)
+    oldLock.idToIdx[newId] = nIdx
+    pkgRewriteLockEdgeTarget(oldLock, oldId, newId)
+    incChanges.push("  ^ " + nd.name + " " + oldVerLabel + " -> " + newVer)
+    return 1
+    return 0
+}
+
+func pkgTryIncrementalUpdate(
+    dir: str,
+    origMan: PkgManifest,
+    oldLock: PkgLockData,
+    opts: PkgResolveOpts,
+    save: bool
+) -> int {
+    # Fast incremental selective SemVer solver: only queries & re-resolves targeted package(s)
+    # when up.lock v3 matches current manifest_hash and no transitive dep graph changes occur.
+    if !oldLock.exists || oldLock.version != 3 || oldLock.manifestHash == "" { return -1 }
+    if opts.updateAll || save { return -1 }
+    upgKeys = opts.upgradePackages.keys()
+    if len(upgKeys) == 0 { return -1 }
+    if len(origMan.overrides.keys()) > 0 { return -1 }
+
+    wsMembers = pkgDiscoverWorkspaceMembers(dir, origMan.wsMembers, origMan.wsExclude)
+    curHash = pkgComputeManifestHash(origMan, wsMembers)
+    if oldLock.manifestHash != curHash { return -1 }
+
+    strategy = origMan.strategy
+    if opts.strategy != "" { strategy = opts.strategy }
+    if strategy != "mvs" { strategy = "highest" }
+    if oldLock.strategy != strategy { return -1 }
+    allowPre = origMan.allowPrerelease
+
+    # Identify all locked remote nodes matching the targeted package names
+    targetNodeIdxs = List<int>()
+    for i in range(len(oldLock.nodes)) {
+        nd = oldLock.nodes[i]
+        if nd.commit == "" || nd.source.startsWith("path:") || nd.source.startsWith("workspace:") { continue }
+        if opts.upgradePackages.has(nd.name) {
+            targetNodeIdxs.push(i)
+        }
+    }
+    if len(targetNodeIdxs) == 0 { return -1 }
+
+    # Track incremental diff directly without re-reading up.lock from disk
+    incChanges = List<str>()
+    conn = PkgHttpConn()
+    regUrl = pkgRegistryUrl()
+    metaByName = Map<str, PkgRegMeta>()
+    prof = PkgProfile()
+    prof.incrementalUpdate = true
+    tagCache = Map<str, List<str>>()
+    regVers = Map<str, List<str>>()
+    changedAny = false
+
+    for ti in range(len(targetNodeIdxs)) {
+        nIdx = targetNodeIdxs[ti]
+        nd = oldLock.nodes[nIdx]
+        oldId = nd.id
+        spSrc = pkgSplitSpec(nd.source)
+        gitBase = spSrc[0]
+        cRepo = nd.repo
+        if cRepo == "" { cRepo = pkgCanonicalRemoteBase(gitBase) }
+
+        # Collect all parent constraints targeting this specific node ID
+        cList = List<str>()
+        if opts.preciseTargets.has(nd.name) {
+            pt = opts.preciseTargets[nd.name]
+            svP = pkgParseSemVer(pt)
+            if svP.valid && !pkgIsSemVerRange(pt) { cList.push("=" + pt) }
+            else { cList.push(pt) }
+        } else {
+            # Check root deps pointing to oldId
+            rks = oldLock.rootDeps.keys()
+            for ri in range(len(rks)) {
+                rk = rks[ri]
+                if oldLock.rootDeps[rk] != oldId { continue }
+                rc = pkgFindConstraintInPairs(origMan.deps, rk)
+                if rc == "" { rc = pkgFindConstraintInPairs(origMan.devDeps, rk) }
+                if rc == "" { rc = pkgFindConstraintInPairs(origMan.optDeps, rk) }
+                if rc == "" { rc = pkgFindConstraintInPairs(origMan.peerDeps, rk) }
+                if rc != "" && pkgIsSemVerLike(rc) { cList.push(rc) }
+            }
+            # Check parent lockfile nodes pointing to oldId (read only those parents' upkg.toml!)
+            for pi in range(len(oldLock.nodes)) {
+                pnd = oldLock.nodes[pi]
+                if pnd.id == oldId { continue }
+                matchedAlias = ""
+                for ei in range(len(pnd.depTargets)) {
+                    if pnd.depTargets[ei] == oldId {
+                        matchedAlias = pnd.depAliases[ei]
+                        break
+                    }
+                }
+                if matchedAlias == "" {
+                    for ei in range(len(pnd.optDepTargets)) {
+                        if pnd.optDepTargets[ei] == oldId {
+                            matchedAlias = pnd.optDepAliases[ei]
+                            break
+                        }
+                    }
+                }
+                if matchedAlias != "" && pnd.path != "" {
+                    pmp = pkgManifestPath(pnd.path)
+                    if file.exists(pmp) {
+                        pMan = pkgParseManifest(pmp)
+                        pc = pkgFindConstraintInPairs(pMan.deps, matchedAlias)
+                        if pc == "" { pc = pkgFindConstraintInPairs(pMan.optDeps, matchedAlias) }
+                        if pc != "" && pkgIsSemVerLike(pc) { cList.push(pc) }
+                    }
+                }
+            }
+            if opts.upgradeLevel != "" && opts.upgradeLevel != "major" && opts.upgradeLevel != "latest" {
+                baseVer = nd.ref
+                if baseVer == "" { baseVer = nd.version }
+                if baseVer != "" {
+                    cList.push(pkgConstraintForLevel(baseVer, opts.upgradeLevel))
+                }
+            }
+        }
+        if len(cList) == 0 {
+            conn.close()
+            return -1
+        }
+
+        # Fetch fresh tag/release metadata ONLY for this targeted package
+        availTags = List<str>()
+        usedSparse = false
+        meta = PkgRegMeta()
+        if metaByName.has(nd.name) {
+            meta = metaByName[nd.name]
+        } else if !gitBase.startsWith("file://") && !gitBase.startsWith("http://") && !gitBase.startsWith("https://") && !gitBase.startsWith("git@") {
+            raw = conn.getText(regUrl + "/p/" + nd.name + ".json")
+            meta = pkgParseRegistryJson(nd.name, raw)
+            metaByName[nd.name] = meta
+        }
+
+        if meta.valid && meta.hasReleases && len(meta.versions) > 0 {
+            availTags = meta.versions
+            usedSparse = true
+        } else {
+            availTags = pkgListRemoteTags(gitBase, cRepo, false, tagCache, regVers, prof)
+        }
+
+        if len(availTags) == 0 {
+            conn.close()
+            return -1
+        }
+
+        bestTag = pkgBestTagForConstraintsOpt(availTags, cList, "", strategy, allowPre)
+        if bestTag == "" {
+            conn.close()
+            return -1
+        }
+        svOld = pkgParseSemVer(nd.version)
+        svNew = pkgParseSemVer(bestTag)
+        if svOld.valid && svNew.valid && pkgSemVerCmp(svOld, svNew) == 0 {
+            continue
+        }
+
+        rcM = pkgIncrMaterializeTarget(dir, nd, nIdx, oldId, cRepo, gitBase, bestTag, svNew, usedSparse, meta, oldLock, opts, conn, prof, incChanges)
+        if rcM < 0 { return -1 }
+        if rcM > 0 { changedAny = true }
+    }
+
+    conn.close()
+
+    if changedAny && !opts.dryRun {
+        file.writeAll(pkgLockPath(dir), pkgRenderLockfileV3(oldLock))
+    }
+    if !changedAny {
+        print("all targeted dependencies are already up to date")
+    } else if opts.dryRun {
+        print("planned updates (dry-run):")
+        for ci in range(len(incChanges)) { print(incChanges[ci]) }
+    } else {
+        print("updated dependencies:")
+        for ci in range(len(incChanges)) { print(incChanges[ci]) }
+    }
+    return 0
+}
+
+func pkgCliUpdate(dir: str, targets: List<str>, levelIn: str, precise: str, dryRun: bool, save: bool, strategy: str) -> int {
+    mp = pkgManifestPath(dir)
+    if !file.exists(mp) {
+        print("upkg.toml not found")
+        return 1
+    }
+    origMan = pkgParseManifest(mp)
+    lp = pkgLockPath(dir)
+    oldLock = pkgReadLockfile(lp)
+
+    opts = PkgResolveOpts()
+    opts.dryRun = dryRun
+    opts.strategy = strategy
+    for i in range(len(targets)) {
+        raw = targets[i].trim()
+        if raw == "" { continue }
+        atIdx = raw.indexOf("@")
+        if atIdx > 0 {
+            nm = raw.readN(0, atIdx).toStr().trim()
+            vv = raw.readN(atIdx + 1, len(raw) - atIdx - 1).toStr().trim()
+            opts.upgradePackages[nm] = 1
+            opts.preciseTargets[nm] = vv
+        } else {
+            opts.upgradePackages[raw] = 1
+            if precise != "" && len(targets) == 1 {
+                opts.preciseTargets[raw] = precise
+            }
+        }
+    }
+    opts.updateAll = (len(opts.upgradePackages.keys()) == 0)
+    level = levelIn
+    if level == "" && precise == "" { level = "minor" }
+    opts.upgradeLevel = level
+
+    # Attempt O(target) incremental SemVer update before falling back to full graph resolution
+    incRc = pkgTryIncrementalUpdate(dir, origMan, oldLock, opts, save)
+    if incRc >= 0 { return incRc }
+
+    workMan = pkgParseManifest(mp)
+    shouldRelax = (level == "major" || level == "latest" || len(opts.preciseTargets.keys()) > 0)
+    if shouldRelax {
+        pkgRelaxManifestPairs(workMan.deps, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+        pkgRelaxManifestPairs(workMan.devDeps, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+        pkgRelaxManifestPairs(workMan.optDeps, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+        pkgRelaxManifestPairs(workMan.peerDeps, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+    }
+
+    res = pkgResolveGraph(dir, workMan, oldLock, opts)
+    if !res.ok {
+        print("error [" + res.errCode + "]: " + res.errMsg)
+        return 1
+    }
+
+    finalMan = origMan
+    if save && !dryRun {
+        c1 = pkgSaveManifestPairs(origMan.deps, res.lock.rootProdDeps, res.lock, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+        c2 = pkgSaveManifestPairs(origMan.devDeps, res.lock.rootDevDeps, res.lock, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+        c3 = pkgSaveManifestPairs(origMan.optDeps, res.lock.rootOptDeps, res.lock, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+        c4 = pkgSaveManifestPairs(origMan.peerDeps, res.lock.rootPeerDeps, res.lock, opts.updateAll, opts.upgradePackages, opts.preciseTargets)
+        if c1 || c2 || c3 || c4 {
+            file.writeAll(mp, pkgSerializeManifest(origMan))
+            finalMan = origMan
+        }
+    }
+
+    wsMembers = pkgDiscoverWorkspaceMembers(dir, finalMan.wsMembers, finalMan.wsExclude)
+    res.lock.manifestHash = pkgComputeManifestHash(finalMan, wsMembers)
+    diff = pkgDiffLockfiles(oldLock, res.lock)
+
+    if !dryRun {
+        file.writeAll(lp, pkgRenderLockfileV3(res.lock))
+    }
+
+    if !diff.hasChanges {
+        print("all targeted dependencies are already up to date")
+    } else if dryRun {
+        print("planned updates (dry-run):")
+        pkgPrintDiff(diff)
+    } else {
+        print("updated dependencies:")
+        pkgPrintDiff(diff)
+    }
+    return 0
+}
+
+func pkgInspectOutdatedRow(alias: str, sec: str, rawSpec: str, nodeId: str, ld: PkgLockData, tagCache: Map<str, List<str>>, regVersions: Map<str, List<str>>, prof: PkgProfile, seen: Map<str, int>, rows: List<str>) -> nil {
+    idx = ld.getNodeIdx(nodeId)
+    if idx < 0 { return }
+    nd = ld.nodes[idx]
+    sk = sec + ":" + nd.id
+    if seen.has(sk) { return }
+    if nd.source.startsWith("path:") || nd.source.startsWith("workspace:") || nd.commit == "" { return }
+    seen[sk] = 1
+
+    effSpec = rawSpec
+    if effSpec == "" { effSpec = nd.source }
+    sp = pkgSplitSpec(effSpec)
+    reqConstraint = sp[1]
+    if reqConstraint == "" { reqConstraint = "*" }
+    if pkgIsRegistryShortSpec(effSpec) {
+        pkgResolveRegistryWithVersions(effSpec, regVersions)
+    }
+    gitBase = pkgSplitSpec(nd.source)[0]
+    tags = pkgListRemoteTags(gitBase, nd.repo, false, tagCache, regVersions, prof)
+    if len(tags) == 0 { return }
+
+    curVer = nd.version
+    if curVer == "" { curVer = nd.ref }
+    cList = List<str>()
+    cList.push(reqConstraint)
+    wantedTag = pkgBestTagForConstraintsOpt(tags, cList, "", "highest", false)
+    if wantedTag == "" { wantedTag = curVer }
+    anyList = List<str>()
+    anyList.push("*")
+    latestTag = pkgBestTagForConstraintsOpt(tags, anyList, "", "highest", false)
+    if latestTag == "" { latestTag = curVer }
+
+    svW = pkgParseSemVer(wantedTag)
+    wanted = wantedTag
+    if svW.valid { wanted = pkgFormatSemVer(svW) }
+    svL = pkgParseSemVer(latestTag)
+    latest = latestTag
+    if svL.valid { latest = pkgFormatSemVer(svL) }
+    kind = pkgClassifyUpgrade(curVer, latest)
+    rows.push(alias + " | " + sec + " | " + curVer + " | " + wanted + " | " + latest + " | " + kind)
+}
+
+func pkgCliOutdated(dir: str, includeAll: bool) -> int {
+    mp = pkgManifestPath(dir)
+    if !file.exists(mp) {
+        print("upkg.toml not found")
+        return 1
+    }
+    lp = pkgLockPath(dir)
+    ld = pkgReadLockfile(lp)
+    if !ld.exists {
+        print("up.lock not found (run 'up pkg install' first)")
+        return 1
+    }
+    man = pkgParseManifest(mp)
+    tagCache = Map<str, List<str>>()
+    regVersions = Map<str, List<str>>()
+    prof = PkgProfile()
+    seen = Map<str, int>()
+    rows = List<str>()
+
+    pks = ld.rootProdDeps.keys()
+    pks.sort()
+    for i in range(len(pks)) {
+        al = pks[i]
+        pkgInspectOutdatedRow(al, "dependencies", pkgManifestGetPair(man.deps, al), ld.rootProdDeps[al], ld, tagCache, regVersions, prof, seen, rows)
+    }
+    dks = ld.rootDevDeps.keys()
+    dks.sort()
+    for i in range(len(dks)) {
+        al = dks[i]
+        pkgInspectOutdatedRow(al, "dev", pkgManifestGetPair(man.devDeps, al), ld.rootDevDeps[al], ld, tagCache, regVersions, prof, seen, rows)
+    }
+    oks = ld.rootOptDeps.keys()
+    oks.sort()
+    for i in range(len(oks)) {
+        al = oks[i]
+        pkgInspectOutdatedRow(al, "optional", pkgManifestGetPair(man.optDeps, al), ld.rootOptDeps[al], ld, tagCache, regVersions, prof, seen, rows)
+    }
+    rks = ld.rootPeerDeps.keys()
+    rks.sort()
+    for i in range(len(rks)) {
+        al = rks[i]
+        pkgInspectOutdatedRow(al, "peer", pkgManifestGetPair(man.peerDeps, al), ld.rootPeerDeps[al], ld, tagCache, regVersions, prof, seen, rows)
+    }
+
+    if includeAll {
+        for i in range(len(ld.nodes)) {
+            nd = ld.nodes[i]
+            if nd.direct { continue }
+            pkgInspectOutdatedRow(nd.name, "transitive", "", nd.id, ld, tagCache, regVersions, prof, seen, rows)
+        }
+    }
+
+    if len(rows) == 0 {
+        print("no remote packages to inspect")
+        return 0
+    }
+    rows.sort()
+    print("Package | Section | Current | Wanted | Latest | Status")
+    for i in range(len(rows)) {
+        print(rows[i])
+    }
+    return 0
+}
+
+func pkgPrintTreeRecV3(ld: PkgLockData, nodeId: str, alias: str, prefix: str, isLast: bool, depth: int, maxDepth: int, tag: str, seenPrinted: Map<str, int>, ancStack: Map<str, int>, multiNames: Map<str, int>) -> nil {
+    idx = ld.getNodeIdx(nodeId)
+    if idx < 0 { return }
+    nd = ld.nodes[idx]
+    branch = "├── "
+    childPre = prefix + "│   "
+    if isLast {
+        branch = "└── "
+        childPre = prefix + "    "
+    }
+    label = alias
+    if nd.name != "" && nd.name != alias {
+        label = alias + " -> " + nd.name
+    }
+    verPart = ""
+    if nd.version != "" { verPart = " v" + nd.version }
+    else if nd.ref != "" { verPart = " @" + nd.ref }
+
+    flags = ""
+    if tag != "" { flags = flags + " [" + tag + "]" }
+    if nd.scope == "workspace" && tag != "workspace" { flags = flags + " [workspace]" }
+    if nd.overridden { flags = flags + " [override]" }
+    if multiNames.has(nd.name) { flags = flags + " [isolated]" }
+
+    if ancStack.has(nodeId) {
+        print(prefix + branch + label + verPart + flags + " (cycle)")
+        return
+    }
+    if seenPrinted.has(nodeId) {
+        print(prefix + branch + label + verPart + flags + " (*)")
+        return
+    }
+    seenPrinted[nodeId] = 1
+    print(prefix + branch + label + verPart + flags)
+    if maxDepth >= 0 && depth >= maxDepth { return }
+
+    childAliases = List<str>()
+    childIds = List<str>()
+    childTags = List<str>()
+
+    dks = List<str>()
+    for i in range(len(nd.depAliases)) { dks.push(nd.depAliases[i]) }
+    dks.sort()
+    for i in range(len(dks)) {
+        childAliases.push(dks[i])
+        childIds.push(nd.getDep(dks[i]))
+        childTags.push("")
+    }
+    oks = List<str>()
+    for i in range(len(nd.optDepAliases)) { oks.push(nd.optDepAliases[i]) }
+    oks.sort()
+    for i in range(len(oks)) {
+        childAliases.push(oks[i])
+        childIds.push(nd.getDep(oks[i]))
+        childTags.push("optional")
+    }
+    if len(childAliases) == 0 { return }
+
+    ancStack[nodeId] = 1
+    for i in range(len(childAliases)) {
+        pkgPrintTreeRecV3(ld, childIds[i], childAliases[i], childPre, i + 1 == len(childAliases), depth + 1, maxDepth, childTags[i], seenPrinted, ancStack, multiNames)
+    }
+    ancStack.delete(nodeId)
+}
+
+func pkgCliTreeOpts(dir: str, maxDepth: int, duplicatesOnly: bool) -> int {
+    lp = pkgLockPath(dir)
+    ld = pkgReadLockfile(lp)
+    if !ld.exists {
+        print("up.lock not found (run 'up pkg install' first)")
+        return 1
+    }
+    nameCounts = Map<str, int>()
+    for i in range(len(ld.nodes)) {
+        nm = ld.nodes[i].name
+        if nameCounts.has(nm) { nameCounts[nm] = nameCounts[nm] + 1 }
+        else { nameCounts[nm] = 1 }
+    }
+    multiNames = Map<str, int>()
+    nks = nameCounts.keys()
+    for i in range(len(nks)) {
+        if nameCounts[nks[i]] > 1 { multiNames[nks[i]] = nameCounts[nks[i]] }
+    }
+    rName = ld.rootName
+    if rName == "" { rName = "root" }
+    print(rName)
+    seenPrinted = Map<str, int>()
+    ancStack = Map<str, int>()
+
+    rAliases = List<str>()
+    rIds = List<str>()
+    rTags = List<str>()
+
+    wks = ld.rootWorkspaceMembers.keys()
+    wks.sort()
+    for i in range(len(wks)) {
+        rAliases.push(wks[i])
+        rIds.push(ld.rootWorkspaceMembers[wks[i]])
+        rTags.push("workspace")
+    }
+    pks = ld.rootProdDeps.keys()
+    pks.sort()
+    for i in range(len(pks)) {
+        rAliases.push(pks[i])
+        rIds.push(ld.rootProdDeps[pks[i]])
+        rTags.push("")
+    }
+    dks = ld.rootDevDeps.keys()
+    dks.sort()
+    for i in range(len(dks)) {
+        rAliases.push(dks[i])
+        rIds.push(ld.rootDevDeps[dks[i]])
+        rTags.push("dev")
+    }
+    oks = ld.rootOptDeps.keys()
+    oks.sort()
+    for i in range(len(oks)) {
+        rAliases.push(oks[i])
+        rIds.push(ld.rootOptDeps[oks[i]])
+        rTags.push("optional")
+    }
+
+    if len(rAliases) == 0 {
+        aks = ld.rootDeps.keys()
+        aks.sort()
+        for i in range(len(aks)) {
+            rAliases.push(aks[i])
+            rIds.push(ld.rootDeps[aks[i]])
+            rTags.push("")
+        }
+    }
+
+    if duplicatesOnly && len(multiNames.keys()) == 0 {
+        print("(no duplicate multi-version packages)")
+        return 0
+    }
+
+    for i in range(len(rAliases)) {
+        pkgPrintTreeRecV3(ld, rIds[i], rAliases[i], "", i + 1 == len(rAliases), 1, maxDepth, rTags[i], seenPrinted, ancStack, multiNames)
+    }
+    print("\n" + str(len(ld.nodes)) + " unique package(s), " + str(len(multiNames.keys())) + " multi-version group(s)")
+    return 0
+}
+
+func pkgCliTree(dir: str) -> int {
+    return pkgCliTreeOpts(dir, -1, false)
+}
+
+func pkgWhyDfs(ld: PkgLockData, curId: str, trail: str, visited: Map<str, int>, targetIds: Map<str, int>, pathsById: Map<str, List<str>>) -> nil {
+    idx = ld.getNodeIdx(curId)
+    if idx < 0 { return }
+    nd = ld.nodes[idx]
+    ver = nd.version
+    if ver == "" { ver = nd.ref }
+    nextTrail = trail + " -> " + nd.name + "@" + ver
+    if targetIds.has(curId) {
+        pathsById[curId].push(nextTrail)
+    }
+    if visited.has(curId) { return }
+    visited[curId] = 1
+    childMap = Map<str, str>()
+    for i in range(len(nd.depAliases)) { childMap[nd.depAliases[i]] = nd.depTargets[i] }
+    for i in range(len(nd.optDepAliases)) { childMap[nd.optDepAliases[i]] = nd.optDepTargets[i] }
+    cks = childMap.keys()
+    cks.sort()
+    for i in range(len(cks)) {
+        pkgWhyDfs(ld, childMap[cks[i]], nextTrail, visited, targetIds, pathsById)
+    }
+    visited.delete(curId)
+}
+
+func pkgCliWhy(dir: str, targetName: str) -> int {
+    lp = pkgLockPath(dir)
+    ld = pkgReadLockfile(lp)
+    if !ld.exists {
+        print("up.lock not found (run 'up pkg install' first)")
+        return 1
+    }
+    q = targetName.trim()
+    targetIds = Map<str, int>()
+    pathsById = Map<str, List<str>>()
+    matchIds = List<str>()
+    for i in range(len(ld.nodes)) {
+        nd = ld.nodes[i]
+        if nd.name == q || nd.id == q {
+            targetIds[nd.id] = 1
+            pathsById[nd.id] = List<str>()
+            matchIds.push(nd.id)
+        }
+    }
+    if len(matchIds) == 0 {
+        print("package '" + q + "' is not present in up.lock")
+        return 1
+    }
+    rName = ld.rootName
+    if rName == "" { rName = "root" }
+    rVer = ld.rootVersion
+    if rVer == "" { rVer = "0.1.0" }
+    rootLabel = rName + "@" + rVer
+
+    rks = ld.rootDeps.keys()
+    rks.sort()
+    for i in range(len(rks)) {
+        vis = Map<str, int>()
+        pkgWhyDfs(ld, ld.rootDeps[rks[i]], rootLabel, vis, targetIds, pathsById)
+    }
+
+    matchIds.sort()
+    for i in range(len(matchIds)) {
+        mid = matchIds[i]
+        nd = ld.nodes[ld.getNodeIdx(mid)]
+        ver = nd.version
+        if ver == "" { ver = nd.ref }
+        print(nd.name + "@" + ver + " (" + nd.source + ")")
+        ps = pathsById[mid]
+        for pi in range(len(ps)) {
+            print("  " + ps[pi])
+        }
+    }
+    return 0
+}
+
+func pkgJsonEscape(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 34 { sb.append("\\\"") }
+        else if b == 92 { sb.append("\\\\") }
+        else if b == 10 { sb.append("\\n") }
+        else if b == 13 { sb.append("\\r") }
+        else if b == 9 { sb.append("\\t") }
+        else { sb.appendByte(byte(b)) }
+    }
+    return sb.str()
+}
+
+func pkgCliAuditOpts(dir: str, strict: bool, asJson: bool) -> int {
+    lp = pkgLockPath(dir)
+    ld = pkgReadLockfile(lp)
+    if !ld.exists {
+        print("up.lock not found (run 'up pkg install' first)")
+        return 1
+    }
+    findings = List<str>()
+    jsonFindings = List<str>()
+    errors = 0
+    warnings = 0
+    nameCounts = Map<str, int>()
+
+    # Parallel SHA-256 fast check first; fall back per-node only if a mismatch is found
+    vIds = List<str>()
+    vPaths = List<str>()
+    vDigs = List<str>()
+    for i in range(len(ld.nodes)) {
+        nd = ld.nodes[i]
+        if nd.integrity != "" {
+            vIds.push(nd.id)
+            vPaths.push(nd.path)
+            vDigs.push(nd.integrity)
+        }
+    }
+    batchBad = pkgParallelVerifyBatch(vIds, vPaths, vDigs, 8)
+
+    for i in range(len(ld.nodes)) {
+        nd = ld.nodes[i]
+        if nameCounts.has(nd.name) { nameCounts[nd.name] = nameCounts[nd.name] + 1 }
+        else { nameCounts[nd.name] = 1 }
+
+        if nd.integrity != "" && batchBad != "" {
+            bad = pkgVerifyIntegrity(nd.path, nd.integrity)
+            if bad != "" {
+                errors += 1
+                findings.push("  [ERROR] INTEGRITY_MISMATCH: " + nd.id + ": " + bad)
+                jsonFindings.push("{\"severity\":\"error\",\"code\":\"INTEGRITY_MISMATCH\",\"packageId\":\"" + pkgJsonEscape(nd.id) + "\",\"message\":\"" + pkgJsonEscape(bad) + "\"}")
+            }
+        } else if nd.integrity == "" && nd.path != "" && !file.exists(nd.path) {
+            errors += 1
+            findings.push("  [ERROR] MISSING_CHECKOUT: " + nd.id + ": path missing on disk (" + nd.path + ")")
+            jsonFindings.push("{\"severity\":\"error\",\"code\":\"MISSING_CHECKOUT\",\"packageId\":\"" + pkgJsonEscape(nd.id) + "\",\"message\":\"path missing on disk\"}")
+        }
+
+        if nd.commit != "" && (nd.ref == "" || nd.ref == "HEAD" || nd.ref == "main" || nd.ref == "master") {
+            warnings += 1
+            refLbl = nd.ref
+            if refLbl == "" { refLbl = "HEAD" }
+            findings.push("  [WARNING] UNPINNED_BRANCH: " + nd.id + ": tracks mutable branch '" + refLbl + "'")
+            jsonFindings.push("{\"severity\":\"warning\",\"code\":\"UNPINNED_BRANCH\",\"packageId\":\"" + pkgJsonEscape(nd.id) + "\",\"message\":\"tracks mutable branch " + pkgJsonEscape(refLbl) + "\"}")
+        }
+
+        sv = pkgParseSemVer(nd.version)
+        if sv.valid && sv.pre != "" {
+            warnings += 1
+            findings.push("  [WARNING] PRERELEASE_VERSION: " + nd.id + ": uses pre-release version '" + nd.version + "'")
+            jsonFindings.push("{\"severity\":\"warning\",\"code\":\"PRERELEASE_VERSION\",\"packageId\":\"" + pkgJsonEscape(nd.id) + "\",\"message\":\"uses pre-release version " + pkgJsonEscape(nd.version) + "\"}")
+        }
+    }
+
+    nks = nameCounts.keys()
+    nks.sort()
+    for i in range(len(nks)) {
+        nm = nks[i]
+        if nameCounts[nm] > 1 {
+            warnings += 1
+            findings.push("  [WARNING] DUPLICATE_PACKAGE: '" + nm + "' has " + str(nameCounts[nm]) + " coexisting isolated instances in up.lock")
+            jsonFindings.push("{\"severity\":\"warning\",\"code\":\"DUPLICATE_PACKAGE\",\"packageId\":\"" + pkgJsonEscape(nm) + "\",\"message\":\"" + str(nameCounts[nm]) + " coexisting isolated instances\"}")
+        }
+    }
+
+    ok = (errors == 0)
+    if strict { ok = (errors == 0 && warnings == 0) }
+
+    if asJson {
+        okStr = "false"
+        if ok { okStr = "true" }
+        sb = StrBuf()
+        sb.append("{\"ok\":" + okStr + ",\"checked\":" + str(len(ld.nodes)) + ",\"errors\":" + str(errors) + ",\"warnings\":" + str(warnings) + ",\"findings\":[")
+        for i in range(len(jsonFindings)) {
+            if i > 0 { sb.append(",") }
+            sb.append(jsonFindings[i])
+        }
+        sb.append("]}")
+        print(sb.str())
+    } else {
+        print("audited " + str(len(ld.nodes)) + " package(s): " + str(errors) + " error(s), " + str(warnings) + " warning(s)")
+        for i in range(len(findings)) {
+            print(findings[i])
+        }
+    }
+    if ok { return 0 }
+    return 1
+}
+
+func pkgCliAudit(dir: str, strict: bool) -> int {
+    return pkgCliAuditOpts(dir, strict, false)
+}
+
+func pkgCliMirrorExport(projectDir: str, outDir: str) -> int {
+    lp = pkgLockPath(projectDir)
+    ld = pkgReadLockfile(lp)
+    if !ld.exists {
+        print("up.lock not found (run 'up pkg install' first)")
+        return 1
+    }
+    absOut = pkgStripTrailingSlash(pkgCanonPath(outDir))
+    file.mkdirAll(absOut + "/p")
+    file.mkdirAll(absOut + "/dl")
+
+    byName = Map<str, List<int>>()
+    nameOrder = List<str>()
+    for i in range(len(ld.nodes)) {
+        nd = ld.nodes[i]
+        if nd.source.startsWith("path:") || nd.source.startsWith("workspace:") { continue }
+        if !file.exists(nd.path) || !file.isDir(nd.path) { continue }
+        if !byName.has(nd.name) {
+            byName[nd.name] = List<int>()
+            nameOrder.push(nd.name)
+        }
+        byName[nd.name].push(i)
+    }
+    nameOrder.sort()
+
+    idxSb = StrBuf()
+    idxSb.append("{\"packages\":[")
+    exportedCount = 0
+
+    for ni in range(len(nameOrder)) {
+        nm = nameOrder[ni]
+        idxs = byName[nm]
+        pkgDlDir = absOut + "/dl/" + nm
+        file.mkdirAll(pkgDlDir)
+        repoStr = ""
+        versList = List<str>()
+        relSb = StrBuf()
+        relCount = 0
+
+        for j in range(len(idxs)) {
+            nd = ld.nodes[idxs[j]]
+            if repoStr == "" {
+                if nd.repo != "" { repoStr = nd.repo }
+                else { repoStr = "mirror.local/" + nm }
+            }
+            ver = nd.version
+            if ver == "" { ver = "0.1.0" }
+            tag = "v" + ver
+            if nd.ref != "" && nd.ref.startsWith("v") { tag = nd.ref }
+            versList.push(tag)
+
+            # Pack all files in nd.path into a real gzipped tar archive
+            relFiles = List<str>()
+            pkgCollectSortedFiles(nd.path, "", relFiles)
+            tarNames = List<str>()
+            tarContents = List<Bytes>()
+            for fi in range(len(relFiles)) {
+                tarNames.push("package/" + relFiles[fi])
+                tarContents.push(file.readBytes(nd.path + "/" + relFiles[fi]))
+            }
+            tarBuf = compress.tarPack(tarNames, tarContents)
+            gzBuf = compress.gzipCompress(tarBuf)
+            gzPath = pkgDlDir + "/" + ver + ".tar.gz"
+            file.writeBytes(gzPath, gzBuf)
+            gzSha = pkgSha256Bytes(gzBuf)
+            exportedCount += 1
+
+            # Read dependencies from package manifest if present
+            depSb = StrBuf()
+            depSb.append("{")
+            subMp = pkgManifestPath(nd.path)
+            if file.exists(subMp) {
+                sm = pkgParseManifest(subMp)
+                for di in range(len(sm.deps)) {
+                    if di > 0 { depSb.append(",") }
+                    depSb.append("\"" + pkgJsonEscape(sm.deps[di][0]) + "\":\"" + pkgJsonEscape(sm.deps[di][1]) + "\"")
+                }
+            }
+            depSb.append("}")
+
+            if relCount > 0 { relSb.append(",") }
+            relSb.append("\"" + pkgJsonEscape(tag) + "\":{\"version\":\"" + pkgJsonEscape(ver) + "\",\"tarball\":\"file://" + pkgJsonEscape(gzPath) + "\",\"sha256\":\"" + gzSha + "\",\"dependencies\":" + depSb.str() + "}")
+            relCount += 1
+        }
+
+        sortedVers = pkgSortSemVerTagsDesc(versList)
+        vSb = StrBuf()
+        vSb.append("[")
+        for vi in range(len(sortedVers)) {
+            if vi > 0 { vSb.append(",") }
+            vSb.append("\"" + pkgJsonEscape(sortedVers[vi]) + "\"")
+        }
+        vSb.append("]")
+        latestTag = ""
+        if len(sortedVers) > 0 { latestTag = sortedVers[0] }
+        pJson = "{\"name\":\"" + pkgJsonEscape(nm) + "\",\"repo\":\"" + pkgJsonEscape(repoStr) + "\",\"spec\":\"" + pkgJsonEscape(repoStr + "@" + latestTag) + "\",\"versions\":" + vSb.str() + ",\"releases\":{" + relSb.str() + "}}\n"
+        file.writeAll(absOut + "/p/" + nm + ".json", pJson)
+
+        if ni > 0 { idxSb.append(",") }
+        idxSb.append("{\"name\":\"" + pkgJsonEscape(nm) + "\",\"repo\":\"" + pkgJsonEscape(repoStr) + "\",\"version\":\"" + pkgJsonEscape(latestTag) + "\"}")
+    }
+
+    idxSb.append("]}\n")
+    file.writeAll(absOut + "/index.json", idxSb.str())
+    print("exported offline mirror to " + absOut + " (" + str(len(nameOrder)) + " package(s), " + str(exportedCount) + " archive(s))")
+    return 0
+}
+
+func pkgCliMirrorVerify(mirrorDir: str) -> int {
+    absDir = pkgStripTrailingSlash(pkgCanonPath(mirrorDir))
+    idxPath = absDir + "/index.json"
+    if !file.exists(idxPath) {
+        print("error: mirror index.json not found in " + absDir)
+        return 1
+    }
+    idxDoc = json.parse(file.readAll(idxPath))
+    if !idxDoc.isValid() || idxDoc.kind() != "object" {
+        print("error: invalid mirror index.json")
+        return 1
+    }
+    pkgs = idxDoc.get("packages")
+    if !pkgs.isValid() || pkgs.kind() != "array" {
+        print("error: mirror index.json missing packages array")
+        return 1
+    }
+    checked = 0
+    failed = 0
+    for i in range(pkgs.len()) {
+        nm = pkgs.at(i).get("name").asStr().trim()
+        if nm == "" { continue }
+        pFile = absDir + "/p/" + nm + ".json"
+        if !file.exists(pFile) {
+            print("error: missing metadata " + pFile)
+            failed += 1
+            continue
+        }
+        meta = pkgParseRegistryJson(nm, file.readAll(pFile))
+        seenUrl = Map<str, int>()
+        rks = meta.releases.keys()
+        for ri in range(len(rks)) {
+            rel = meta.releases[rks[ri]]
+            if seenUrl.has(rel.tarball) { continue }
+            seenUrl[rel.tarball] = 1
+            checked += 1
+            fp = rel.tarball
+            if fp.startsWith("file://") { fp = fp.readN(7, len(fp) - 7).toStr() }
+            if !file.exists(fp) {
+                print("error: missing archive " + fp)
+                failed += 1
+                continue
+            }
+            actual = pkgSha256Bytes(file.readBytes(fp))
+            exp = rel.sha256.trim().toLower()
+            if exp.startsWith("sha256:") { exp = exp.readN(7, len(exp) - 7).toStr() }
+            if exp != "" && actual != exp {
+                print("error: sha256 mismatch for " + fp + " (expected " + exp + ", got " + actual + ")")
+                failed += 1
+            }
+        }
+    }
+    print("verified offline mirror " + absDir + ": " + str(checked) + " archive(s), " + str(failed) + " error(s)")
+    if failed == 0 { return 0 }
+    return 1
+}
+
+func pkgCliTidy(dir: str) -> int {
+    mp = pkgManifestPath(dir)
+    if !file.exists(mp) {
+        print("upkg.toml not found")
+        return 1
+    }
+    lp = pkgLockPath(dir)
+    oldLock = pkgReadLockfile(lp)
+    opts = PkgResolveOpts()
+    rc = pkgCliInstallWithOpts(dir, opts)
+    if rc != 0 { return rc }
+
+    newLock = pkgReadLockfile(lp)
+    removedNodes = 0
+    if oldLock.exists {
+        for i in range(len(oldLock.nodes)) {
+            if newLock.getNodeIdx(oldLock.nodes[i].id) < 0 {
+                removedNodes += 1
+            }
+        }
+    }
+    keepDigests = Map<str, int>()
+    for i in range(len(newLock.nodes)) {
+        if newLock.nodes[i].integrity != "" {
+            keepDigests[newLock.nodes[i].integrity] = 1
+        }
+    }
+    pr = pkgStorePrune(keepDigests)
+    print("tidied up.lock: removed " + str(removedNodes) + " orphaned node(s), pruned " + str(pr[0]) + " cache object(s) (" + str(pr[2]) + " bytes)")
+    return 0
+}
+
+func pkgCliCacheManage(action: str, projectDir: str) -> int {
+    if action == "" || action == "dir" {
+        print("cache_root: " + pkgCacheRoot())
+        print("store_root: " + pkgStoreRoot())
+        return 0
+    }
+    if action == "ls" {
+        entries = pkgStoreList()
+        totalBytes = 0
+        for i in range(len(entries)) {
+            objP = pkgStoreObjectPath(entries[i])
+            sz = pkgDirByteSize(objP)
+            totalBytes += sz
+            print(entries[i] + " (" + str(sz) + " bytes)")
+        }
+        print("store: " + str(len(entries)) + " object(s), " + str(totalBytes) + " bytes")
+        return 0
+    }
+    if action == "verify" {
+        entries = pkgStoreList()
+        corrupted = 0
+        for i in range(len(entries)) {
+            dig = entries[i]
+            objP = pkgStoreObjectPath(dig)
+            bad = pkgVerifyIntegrity(objP, dig)
+            if bad != "" {
+                corrupted += 1
+                print("corrupted: " + dig + " (" + bad + ")")
+            }
+        }
+        print("verified " + str(len(entries)) + " store object(s): " + str(corrupted) + " corrupted")
+        if corrupted > 0 { return 1 }
+        return 0
+    }
+    if action == "prune" {
+        keep = Map<str, int>()
+        if projectDir != "" {
+            ld = pkgReadLockfile(pkgLockPath(projectDir))
+            for i in range(len(ld.nodes)) {
+                if ld.nodes[i].integrity != "" { keep[ld.nodes[i].integrity] = 1 }
+            }
+        }
+        pr = pkgStorePrune(keep)
+        print("pruned " + str(pr[0]) + " store object(s), kept " + str(pr[1]) + " (" + str(pr[2]) + " bytes freed)")
+        return 0
+    }
+    if action == "clean" {
+        emptyKeep = Map<str, int>()
+        pr = pkgStorePrune(emptyKeep)
+        print("cleaned " + str(pr[0]) + " store object(s) (" + str(pr[2]) + " bytes freed)")
+        return 0
+    }
+    print("error: unknown cache action '" + action + "' (expected: dir, ls, verify, prune, clean)")
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# CLI dispatcher
+# ---------------------------------------------------------------------------
+
+func pkgPrintHelp() -> nil {
+    print("up pkg - native Lockfile v3 package manager for up\n" +
+        "\nUsage:\n  up pkg <command> [options]\n" +
+        "\nCommands:\n" +
+        "  init [name] [--workspace] [--force]              Create a starter upkg.toml manifest\n" +
+        "  search [query]                                   Search the upkg sparse registry\n" +
+        "  add [--dev|--optional|--peer|--build] <name|spec> [spec]\n" +
+        "                                                   Add a dependency to upkg.toml\n" +
+        "  remove <name>                                    Remove a dependency from upkg.toml\n" +
+        "  list                                             List direct dependencies\n" +
+        "  install [--update|--frozen|--offline|--prod|--mvs|--strict-peers|--prerelease|--dry-run|--profile]\n" +
+        "                                                   Resolve graph and write up.lock (v3)\n" +
+        "  lock [--check|--upgrade|--upgrade-package <pkg>|--dry-run|--offline|--mvs]\n" +
+        "                                                   Generate, check, or upgrade up.lock\n" +
+        "  sync [--frozen|--offline|--prod]                 Strictly sync and verify SHA-256 integrity\n" +
+        "  update [pkg[@ver]...] [--patch|--minor|--major|--latest|--precise <ver>|--dry-run|--save|--mvs]\n" +
+        "                                                   Selectively or globally update versions\n" +
+        "  outdated [--all]                                 Report Current / Wanted / Latest versions\n" +
+        "  check [--no-integrity]                           Offline frozen lockfile & checksum check\n" +
+        "  tree [--depth <n>] [--duplicates]                Display the resolved dependency tree\n" +
+        "  why <pkg>                                        Explain why a package is installed\n" +
+        "  audit [--strict]                                 Verify checksums and inspect graph risks\n" +
+        "  tidy                                             Drop orphaned lockfile nodes and prune CAS\n" +
+        "  cache <dir|ls|verify|prune|clean>                Manage the local content-addressable store")
+}
+
+func pkgCliRunCli(args: List<str>, startIdx: int) -> int {
+    if startIdx >= len(args) {
+        pkgPrintHelp()
+        return 0
+    }
+    sub = args[startIdx]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        pkgPrintHelp()
+        return 0
+    }
+
+    dir = "."
+    cleanArgs = List<str>()
+    ci = startIdx + 1
+    while ci < len(args) {
+        if args[ci] == "--cwd" && ci + 1 < len(args) {
+            dir = args[ci + 1]
+            ci += 2
+            continue
+        }
+        cleanArgs.push(args[ci])
+        ci += 1
+    }
+
+    if sub == "init" {
+        nm = ""
+        ws = false
+        force = false
+        for i in range(len(cleanArgs)) {
+            a = cleanArgs[i]
+            if a == "--workspace" { ws = true }
+            else if a == "--force" { force = true }
+            else if nm == "" && !a.startsWith("-") { nm = a }
+        }
+        return pkgInitOpts(dir, nm, ws, force)
+    }
+
+    if sub == "search" {
+        q = ""
+        if len(cleanArgs) > 0 { q = cleanArgs[0] }
+        return pkgSearch(q)
+    }
+
+    if sub == "add" {
+        sec = "dependencies"
+        pos = List<str>()
+        for i in range(len(cleanArgs)) {
+            a = cleanArgs[i]
+            if a == "--dev" { sec = "dev" }
+            else if a == "--optional" { sec = "optional" }
+            else if a == "--peer" { sec = "peer" }
+            else if a == "--build" { sec = "build" }
+            else { pos.push(a) }
+        }
+        if len(pos) == 0 {
+            print("usage: up pkg add [--dev|--optional|--peer|--build] <name|repo> [url]")
+            return 1
+        }
+        if len(pos) == 1 {
+            spec = pos[0]
+            if !spec.contains("/") && !pkgIsWorkspaceSpec(spec) && !pkgIsLocalPathSpec(spec) {
+                resolved = pkgResolveRegistrySpec(spec)
+                if len(resolved) == 2 {
+                    return pkgAddSec(dir, resolved[0], resolved[1], sec)
+                }
+                print("error: package not found in upkg registry:", spec)
+                return 1
+            }
+            inferred = pkgInferNameFromSpec(spec)
+            if inferred == "" {
+                print("usage: up pkg add [--dev|--optional|--peer|--build] <name> <url>")
+                return 1
+            }
+            return pkgAddSec(dir, inferred, spec, sec)
+        }
+        return pkgAddSec(dir, pos[0], pos[1], sec)
+    }
+
+    if sub == "install" {
+        opts = PkgResolveOpts()
+        for i in range(len(cleanArgs)) {
+            a = cleanArgs[i]
+            if a == "--update" || a == "-u" { opts.updateAll = true }
+            else if a == "--frozen" || a == "--locked" { opts.frozen = true; opts.verifyIntegrity = true }
+            else if a == "--offline" { opts.offline = true }
+            else if a == "--prod" || a == "--no-dev" { opts.prod = true }
+            else if a == "--mvs" { opts.strategy = "mvs" }
+            else if a == "--strict-peers" { opts.strictPeers = true; opts.strictPeersSet = true }
+            else if a == "--prerelease" { opts.allowPrerelease = true; opts.allowPrereleaseSet = true }
+            else if a == "--dry-run" { opts.dryRun = true }
+            else if a == "--profile" { opts.showProfile = true }
+            else if a == "--progress" { opts.showProgress = true }
+        }
+        return pkgCliInstallWithOpts(dir, opts)
+    }
+
+    if sub == "lock" {
+        checkOnly = false
+        upgradeAll = false
+        dryRun = false
+        offline = false
+        strategy = ""
+        upgPkgs = List<str>()
+        i = 0
+        while i < len(cleanArgs) {
+            a = cleanArgs[i]
+            if a == "--check" { checkOnly = true }
+            else if a == "--upgrade" { upgradeAll = true }
+            else if a == "--upgrade-package" && i + 1 < len(cleanArgs) {
+                upgPkgs.push(cleanArgs[i + 1])
+                i += 2
+                continue
+            } else if a == "--dry-run" { dryRun = true }
+            else if a == "--offline" { offline = true }
+            else if a == "--mvs" { strategy = "mvs" }
+            i += 1
+        }
+        return pkgCliLock(dir, checkOnly, upgradeAll, upgPkgs, dryRun, offline, strategy)
+    }
+
+    if sub == "sync" {
+        frozen = false
+        offline = false
+        prod = false
+        for i in range(len(cleanArgs)) {
+            a = cleanArgs[i]
+            if a == "--frozen" || a == "--locked" { frozen = true }
+            else if a == "--offline" { offline = true }
+            else if a == "--prod" || a == "--no-dev" { prod = true }
+        }
+        return pkgCliSync(dir, frozen, offline, prod)
+    }
+
+    if sub == "update" || sub == "upgrade" {
+        level = ""
+        precise = ""
+        dryRun = false
+        save = false
+        strategy = ""
+        targets = List<str>()
+        i = 0
+        while i < len(cleanArgs) {
+            a = cleanArgs[i]
+            if a == "--patch" { level = "patch" }
+            else if a == "--minor" { level = "minor" }
+            else if a == "--major" { level = "major" }
+            else if a == "--latest" { level = "latest" }
+            else if a == "--precise" && i + 1 < len(cleanArgs) {
+                precise = cleanArgs[i + 1]
+                i += 2
+                continue
+            } else if a == "--dry-run" { dryRun = true }
+            else if a == "--save" { save = true }
+            else if a == "--mvs" { strategy = "mvs" }
+            else if !a.startsWith("-") { targets.push(a) }
+            i += 1
+        }
+        return pkgCliUpdate(dir, targets, level, precise, dryRun, save, strategy)
+    }
+
+    return pkgRunCliExtra(sub, cleanArgs, dir)
+}
+
+func pkgRunCliExtra(sub: str, cleanArgs: List<str>, dir: str) -> int {
+    if sub == "outdated" {
+        includeAll = false
+        for i in range(len(cleanArgs)) {
+            if cleanArgs[i] == "--all" { includeAll = true }
+        }
+        return pkgCliOutdated(dir, includeAll)
+    }
+
+    if sub == "tree" || sub == "ls" {
+        maxDepth = -1
+        dupOnly = false
+        i = 0
+        while i < len(cleanArgs) {
+            a = cleanArgs[i]
+            if a == "--depth" && i + 1 < len(cleanArgs) {
+                d = pkgParseUint(cleanArgs[i + 1])
+                if d >= 0 { maxDepth = d }
+                i += 2
+                continue
+            } else if a == "--duplicates" { dupOnly = true }
+            i += 1
+        }
+        return pkgCliTreeOpts(dir, maxDepth, dupOnly)
+    }
+
+    if sub == "why" || sub == "explain" {
+        if len(cleanArgs) == 0 {
+            print("usage: up pkg why <pkg>")
+            return 1
+        }
+        return pkgCliWhy(dir, cleanArgs[0])
+    }
+
+    if sub == "audit" {
+        strict = false
+        asJson = false
+        for i in range(len(cleanArgs)) {
+            if cleanArgs[i] == "--strict" { strict = true }
+            else if cleanArgs[i] == "--json" { asJson = true }
+        }
+        return pkgCliAuditOpts(dir, strict, asJson)
+    }
+
+    if sub == "mirror" {
+        if len(cleanArgs) < 2 {
+            print("usage: up pkg mirror <export|verify> <dir>")
+            return 1
+        }
+        act = cleanArgs[0]
+        mDir = cleanArgs[1]
+        if act == "export" { return pkgCliMirrorExport(dir, mDir) }
+        if act == "verify" { return pkgCliMirrorVerify(mDir) }
+        print("unknown mirror action:", act)
+        return 1
+    }
+
+    if sub == "tidy" {
+        return pkgCliTidy(dir)
+    }
+
+    if sub == "cache" {
+        action = "dir"
+        if len(cleanArgs) > 0 { action = cleanArgs[0] }
+        return pkgCliCacheManage(action, dir)
+    }
+
+    if sub == "check" {
+        opts = PkgResolveOpts()
+        opts.frozen = true
+        opts.offline = true
+        opts.verifyIntegrity = true
+        for i in range(len(cleanArgs)) {
+            if cleanArgs[i] == "--no-integrity" { opts.verifyIntegrity = false }
+            else if cleanArgs[i] == "--profile" { opts.showProfile = true }
+        }
+        return pkgCliInstallWithOpts(dir, opts)
+    }
+
+    if sub == "remove" || sub == "rm" {
+        if len(cleanArgs) == 0 {
+            print("usage: up pkg remove <name>")
+            return 1
+        }
+        return pkgRemove(dir, cleanArgs[0])
+    }
+
+    if sub == "list" {
+        return pkgList(dir)
+    }
+
+    print("unknown pkg subcommand:", sub)
+    return 1
+}

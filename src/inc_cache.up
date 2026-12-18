@@ -34,6 +34,9 @@ class IncGraphStats {
     bodyOnlyEdits: int
     sigChangedMods: int
     affectedMods: int
+    skippedDependents: int
+    affectedPaths: Map<str, int>
+    abiHashes: Map<str, str>
 
     func init() {
         this.totalMods = 0
@@ -41,7 +44,30 @@ class IncGraphStats {
         this.bodyOnlyEdits = 0
         this.sigChangedMods = 0
         this.affectedMods = 0
+        this.skippedDependents = 0
+        this.affectedPaths = Map<str, int>()
+        this.abiHashes = Map<str, str>()
     }
+}
+
+func incComputeModuleAbiHash(srcHash: str, depPaths: List<str>, modSigHashes: Map<str, str>) -> str {
+    """Compute a module's composite ABI build key from its own source hash + sorted dependency interface signature hashes."""
+    sortedDeps = List<str>()
+    for i in range(len(depPaths)) {
+        sortedDeps.push(depPaths[i])
+    }
+    sortedDeps.sort()
+    sb = StrBuf()
+    sb.append("upabi_v2|")
+    sb.append(srcHash)
+    for i in range(len(sortedDeps)) {
+        dp = sortedDeps[i]
+        sb.append("|")
+        sb.append(dp)
+        sb.append("=")
+        if modSigHashes.has(dp) { sb.append(modSigHashes[dp]) }
+    }
+    return crypto.sha256(sb.str())
 }
 
 func incEscapeVal(s: str) -> str {
@@ -98,7 +124,7 @@ func incCacheRoot() -> str {
     if base == "" { base = "/tmp" }
     norm = base.replace("\\", "/")
     while len(norm) > 1 && norm.endsWith("/") {
-        norm = norm.slice(0, len(norm) - 1)
+        norm = norm.readN(0, len(norm) - 1).toStr()
     }
     userTag = os.env("USER")
     if userTag == "" { userTag = os.env("LOGNAME") }
@@ -416,6 +442,29 @@ func incUpdateAndAnalyzeGraph(
         }
     }
     st.affectedMods = len(affected.keys())
+    st.affectedPaths = affected
+
+    # Compute per-module composite ABI keys and count dependent modules whose recompilation is skipped
+    # because an imported dependency only had a body-only edit (stable exported interface hash).
+    skippedMap = Map<str, int>()
+    for i in range(len(modPaths)) {
+        mp = modPaths[i]
+        sh0 = ""
+        if modSrcHashes.has(mp) { sh0 = modSrcHashes[mp] }
+        deps0 = List<str>()
+        if modDeps.has(mp) { deps0 = modDeps[mp] }
+        st.abiHashes[mp] = incComputeModuleAbiHash(sh0, deps0, modSigHashes)
+        if !affected.has(mp) {
+            for di in range(len(deps0)) {
+                dp = deps0[di]
+                if affected.has(dp) && !skippedMap.has(mp) {
+                    skippedMap[mp] = 1
+                    st.skippedDependents += 1
+                    break
+                }
+            }
+        }
+    }
 
     sb = StrBuf()
     sb.append("UPGRAPH1\t" + canonEntry + "\n")

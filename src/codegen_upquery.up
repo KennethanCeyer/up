@@ -1,0 +1,890 @@
+# Self-hosted up compiler: UpQuery group aggregates, JSON plan serialization, and @upqueryProvider pushdown.
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+
+
+func cguInferUpQueryNodeTyMulti(cg: Codegen, id: int, bindNames: List<str>, bindTys: List<str>)  -> str {
+    if id < 0 { return "nil" }
+    cg.tc.pushScope()
+    ks = cg.varTypes.keys()
+    for ki in range(len(ks)) {
+        kv = ks[ki]
+        if cg.varDepth.has(kv) && cg.varDepth[kv] >= 0 {
+            cg.tc.bindVarAt(kv, cg.varTypes[kv], "", 0, 0)
+        }
+    }
+    for bi in range(len(bindNames)) {
+        cg.tc.bindVarAt(bindNames[bi], bindTys[bi], "", 0, 0)
+    }
+    resT = cg.tc.inferExpr(id)
+    cg.tc.popScope()
+    return resT
+}
+
+
+func cguInferUpQueryNodeTy(cg: Codegen, id: int, bindName: str, bindTy: str)  -> str {
+    bns = List<str>()
+    bts = List<str>()
+    bns.push(bindName)
+    bts.push(bindTy)
+    return cg.inferUpQueryNodeTyMulti(id, bns, bts)
+}
+
+
+func cguUqExprMentionsAny(cg: Codegen, id: int, names: Map<str, int>)  -> bool {
+    if id < 0 || id >= len(cg.p.nodes) { return false }
+    nd = cg.p.nodes[id]
+    if nd.kind == NodeKind.Ident { return names.has(nd.s1) }
+    if nd.kind == NodeKind.Lambda {
+        sub = Map<str, int>()
+        ks = names.keys()
+        for ki in range(len(ks)) {
+            k = ks[ki]
+            shadow = false
+            for pi in range(len(nd.slist)) {
+                if nd.slist[pi] == k { shadow = true; break }
+            }
+            if !shadow { sub[k] = 1 }
+        }
+        return cg.uqExprMentionsAny(nd.a, sub)
+    }
+    if nd.a >= 0 && cg.uqExprMentionsAny(nd.a, names) { return true }
+    if nd.b >= 0 && cg.uqExprMentionsAny(nd.b, names) { return true }
+    if nd.c >= 0 && cg.uqExprMentionsAny(nd.c, names) { return true }
+    for ki in range(len(nd.kids)) {
+        if cg.uqExprMentionsAny(nd.kids[ki], names) { return true }
+    }
+    return false
+}
+
+
+func cguUqSplitAnd(cg: Codegen, id: int, out: List<int>) {
+    if id < 0 { return }
+    nd = cg.p.nodes[id]
+    if nd.kind == NodeKind.Binary && nd.i1 == TokKind.And {
+        cg.uqSplitAnd(nd.a, out)
+        cg.uqSplitAnd(nd.b, out)
+        return
+    }
+    out.push(id)
+}
+
+
+func cguUqNormalizeKey64(cg: Codegen, val: str, ty: str)  -> str {
+    b = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(ty)))
+    if upIsFloatType(b) {
+        nz = cg.nextTmp()
+        cg.emit(nz + " = fadd double " + val + ", 0.0")
+        bc = cg.nextTmp()
+        cg.emit(bc + " = bitcast double " + nz + " to i64")
+        return bc
+    }
+    return cg.toI64(val, ty)
+}
+
+
+func cguUqPromoteToScope(cg: Codegen, val: str, raw64: str, ty: str, targetSc: str) {
+    if cg.isHeapHandle(ty) {
+        cg.emit("call void @up_overwrite(i64 0, i64 " + raw64 + ", i32 " + targetSc + ")")
+    } else if cg.stripOpt(ty) == "str" {
+        cg.emit("call void @up_str_promote(ptr " + val + ", i32 " + targetSc + ")")
+    }
+}
+
+
+func cguUqEvalGroupSelector(cg: Codegen, argId: int, itemPtr: str, itemVal: str, itemT: str, closH: str, fnTy: str, ln: int)  -> str {
+    if argId < 0 {
+        cg.lastType = itemT
+        return itemVal
+    }
+    an = cg.p.nodes[argId]
+    if an.kind == NodeKind.Lambda && an.i1 == 1 && len(an.slist) == 1 {
+        cg.pushVarScope()
+        cg.bindVar(an.slist[0], itemPtr, itemT, cg.curScope)
+        rv = cg.emitExpr(an.a)
+        rt = cg.lastType
+        rh = cg.lastOptHasVal
+        cg.popVarScope()
+        cg.lastType = rt
+        cg.lastOptHasVal = rh
+        return rv
+    }
+    return cg.emitIndirectCallVals(closH, fnTy, [itemVal], [itemT], ln)
+}
+
+
+func cguEmitUpQueryGroupMethod(cg: Codegen, n: Node, recv: str, rt: str)  -> str {
+    m = cg.canonName(n.s1)
+    itemT = cg.tc.upqueryGroupItemType(rt)
+    itemLT = cg.llvmTy(itemT)
+    sc = cg.curScope
+    if sc == "" {
+        sc = cg.nextTmp()
+        cg.emit(sc + " = call i32 @up_scope_current()")
+    }
+
+    ipSlot = cg.nextTmp()
+    cg.emit(ipSlot + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 1, i32 " + str(n.line) + ", i32 1)")
+    itemsH = cg.nextTmp()
+    cg.emit(itemsH + " = load i64, ptr " + ipSlot)
+    cnt = cg.nextTmp()
+    cg.emit(cnt + " = call i64 @up_list_len(i64 " + itemsH + ", i32 " + str(n.line) + ", i32 1)")
+
+    if m == "count" && len(n.kids) == 0 {
+        cg.lastType = "int"
+        return cnt
+    }
+
+    if m == "items" {
+        outL = cg.nextTmp()
+        cg.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(cg.elemKind(itemT)) + ", i32 " + str(n.line) + ", i32 1)")
+        ip = cg.nextTmp()
+        cg.emitAlloca(ip + " = alloca i64")
+        cg.emit("store i64 0, ptr " + ip)
+        lc = cg.nextLbl("uqgi_c")
+        lb = cg.nextLbl("uqgi_b")
+        le = cg.nextLbl("uqgi_e")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = load i64, ptr " + ip)
+        cm = cg.nextTmp()
+        cg.emit(cm + " = icmp slt i64 " + iv + ", " + cnt)
+        cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep)
+        ev = cg.fromI64(raw, itemT)
+        cg.uqPromoteToScope(ev, raw, itemT, sc)
+        ps = cg.nextTmp()
+        cg.emit(ps + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("store i64 " + raw + ", ptr " + ps)
+        iv2 = cg.nextTmp()
+        cg.emit(iv2 + " = add i64 " + iv + ", 1")
+        cg.emit("store i64 " + iv2 + ", ptr " + ip)
+        cg.emit("br label %" + lc)
+        cg.body.append(le + ":\n")
+        cg.lastType = "List<" + itemT + ">"
+        return outL
+    }
+
+    # Determine selector lambda / value type for count(pred), sum, avg, min, max
+    argId = -1
+    isInlineLam = false
+    closH = ""
+    fnTy = ""
+    valT = itemT
+    if len(n.kids) >= 1 {
+        argId = n.kids[0]
+        an = cg.p.nodes[argId]
+        if an.kind == NodeKind.Lambda && an.i1 == 1 && len(an.slist) == 1 {
+            isInlineLam = true
+            valT = cg.inferUpQueryNodeTy(an.a, an.slist[0], itemT)
+        } else {
+            closH = cg.emitExpr(argId)
+            fnTy = cg.stripOpt(cg.lastType)
+            if upIsFnType(fnTy) { valT = upFnRetType(fnTy) }
+        }
+    }
+    isOptVal = valT.endsWith("?")
+    baseT = cg.stripOpt(cg.tc.stripFrozen(valT))
+    isFlt = upIsFloatType(baseT)
+    valLT = cg.llvmTy(baseT)
+
+    ip = cg.nextTmp()
+    itemPtr = cg.nextTmp()
+    cg.emitAlloca(ip + " = alloca i64")
+    cg.emitAlloca(itemPtr + " = alloca " + itemLT)
+    cg.emit("store i64 0, ptr " + ip)
+
+    accPtr = cg.nextTmp()
+    cntPtr = cg.nextTmp()
+    hasBestPtr = cg.nextTmp()
+    if m == "count" {
+        cg.emitAlloca(accPtr + " = alloca i64")
+        cg.emit("store i64 0, ptr " + accPtr)
+    } else if m == "sum" {
+        if isFlt {
+            cg.emitAlloca(accPtr + " = alloca double")
+            cg.emit("store double 0.0, ptr " + accPtr)
+        } else {
+            cg.emitAlloca(accPtr + " = alloca i64")
+            cg.emit("store i64 0, ptr " + accPtr)
+        }
+    } else if m == "avg" {
+        cg.emitAlloca(accPtr + " = alloca double")
+        cg.emit("store double 0.0, ptr " + accPtr)
+        cg.emitAlloca(cntPtr + " = alloca i64")
+        cg.emit("store i64 0, ptr " + cntPtr)
+    } else {
+        cg.emitAlloca(accPtr + " = alloca " + valLT)
+        cg.emit("store " + valLT + " " + cg.nullValForLlvm(valLT) + ", ptr " + accPtr)
+        cg.emitAlloca(hasBestPtr + " = alloca i1")
+        cg.emit("store i1 false, ptr " + hasBestPtr)
+    }
+
+    lc = cg.nextLbl("uqga_c")
+    lb = cg.nextLbl("uqga_b")
+    lnxt = cg.nextLbl("uqga_n")
+    le = cg.nextLbl("uqga_e")
+    cg.emit("br label %" + lc)
+    cg.body.append(lc + ":\n")
+    iv = cg.nextTmp()
+    cg.emit(iv + " = load i64, ptr " + ip)
+    cm = cg.nextTmp()
+    cg.emit(cm + " = icmp slt i64 " + iv + ", " + cnt)
+    cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+    cg.body.append(lb + ":\n")
+    ep = cg.nextTmp()
+    cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+    raw = cg.nextTmp()
+    cg.emit(raw + " = load i64, ptr " + ep)
+    ev = cg.fromI64(raw, itemT)
+    cg.emit("store " + itemLT + " " + ev + ", ptr " + itemPtr)
+
+    sv = cg.uqEvalGroupSelector(argId, itemPtr, ev, itemT, closH, fnTy, n.line)
+    sHas = cg.lastOptHasVal
+    sTy = cg.lastType
+
+    return cguEmitGroupAggLoopAndRet(cg, n, m, baseT, valT, valLT, isFlt, isOptVal, sv, sTy, sHas, ip, iv, accPtr, cntPtr, hasBestPtr, lc, lnxt, le)
+}
+
+func cguEmitGroupAggLoopAndRet(cg: Codegen, n: Node, m: str, baseT: str, valT: str, valLT: str, isFlt: bool, isOptVal: bool, sv: str, sTy: str, sHas: str, ip: str, iv: str, accPtr: str, cntPtr: str, hasBestPtr: str, lc: str, lnxt: str, le: str) -> str {
+    if m == "count" {
+        cond1 = sv
+        if sTy.endsWith("?") {
+            if sHas != "" && cg.isPrimTy(cg.stripOpt(sTy)) { cond1 = sHas }
+            else { cond1 = cg.emitIsNonNil(sv, cg.llvmTy(sTy)) }
+        }
+        lhit = cg.nextLbl("uqgc_h")
+        cg.emit("br i1 " + cond1 + ", label %" + lhit + ", label %" + lnxt)
+        cg.body.append(lhit + ":\n")
+        c0 = cg.nextTmp()
+        c1 = cg.nextTmp()
+        cg.emit(c0 + " = load i64, ptr " + accPtr)
+        cg.emit(c1 + " = add i64 " + c0 + ", 1")
+        cg.emit("store i64 " + c1 + ", ptr " + accPtr)
+        cg.emit("br label %" + lnxt)
+    } else {
+        if isOptVal {
+            has1 = sHas
+            if has1 == "" || !cg.isPrimTy(baseT) {
+                has1 = cg.emitIsNonNil(sv, cg.llvmTy(baseT))
+            }
+            lval = cg.nextLbl("uqgo_v")
+            cg.emit("br i1 " + has1 + ", label %" + lval + ", label %" + lnxt)
+            cg.body.append(lval + ":\n")
+        }
+        if m == "sum" {
+            if isFlt {
+                fv = cg.coerceFloat(sv, sTy)
+                a0 = cg.nextTmp()
+                a1 = cg.nextTmp()
+                cg.emit(a0 + " = load double, ptr " + accPtr)
+                cg.emit(a1 + " = fadd double " + a0 + ", " + fv)
+                cg.emit("store double " + a1 + ", ptr " + accPtr)
+            } else {
+                a0 = cg.nextTmp()
+                a1 = cg.nextTmp()
+                cg.emit(a0 + " = load i64, ptr " + accPtr)
+                cg.emit(a1 + " = add i64 " + a0 + ", " + sv)
+                cg.emit("store i64 " + a1 + ", ptr " + accPtr)
+            }
+            cg.emit("br label %" + lnxt)
+        } else if m == "avg" {
+            fv = cg.coerceFloat(sv, sTy)
+            a0 = cg.nextTmp()
+            a1 = cg.nextTmp()
+            cg.emit(a0 + " = load double, ptr " + accPtr)
+            cg.emit(a1 + " = fadd double " + a0 + ", " + fv)
+            cg.emit("store double " + a1 + ", ptr " + accPtr)
+            vc0 = cg.nextTmp()
+            vc1 = cg.nextTmp()
+            cg.emit(vc0 + " = load i64, ptr " + cntPtr)
+            cg.emit(vc1 + " = add i64 " + vc0 + ", 1")
+            cg.emit("store i64 " + vc1 + ", ptr " + cntPtr)
+            cg.emit("br label %" + lnxt)
+        } else {
+            # min or max
+            if isFlt {
+                notNan = cg.nextTmp()
+                lNotNan = cg.nextLbl("uqgn_ok")
+                cg.emit(notNan + " = fcmp oeq double " + sv + ", " + sv)
+                cg.emit("br i1 " + notNan + ", label %" + lNotNan + ", label %" + lnxt)
+                cg.body.append(lNotNan + ":\n")
+            }
+            hb = cg.nextTmp()
+            cg.emit(hb + " = load i1, ptr " + hasBestPtr)
+            lSet = cg.nextLbl("uqgm_set")
+            lCmp = cg.nextLbl("uqgm_cmp")
+            cg.emit("br i1 " + hb + ", label %" + lCmp + ", label %" + lSet)
+            cg.body.append(lCmp + ":\n")
+            curB = cg.nextTmp()
+            cg.emit(curB + " = load " + valLT + ", ptr " + accPtr)
+            isBetter = cg.nextTmp()
+            if baseT == "str" {
+                scmp = cg.nextTmp()
+                cg.emit(scmp + " = call i32 @strcmp(ptr " + sv + ", ptr " + curB + ")")
+                if m == "min" { cg.emit(isBetter + " = icmp slt i32 " + scmp + ", 0") }
+                else { cg.emit(isBetter + " = icmp sgt i32 " + scmp + ", 0") }
+            } else if isFlt {
+                if m == "min" { cg.emit(isBetter + " = fcmp olt double " + sv + ", " + curB) }
+                else { cg.emit(isBetter + " = fcmp ogt double " + sv + ", " + curB) }
+            } else if valLT == "i1" {
+                if m == "min" { cg.emit(isBetter + " = icmp ult i1 " + sv + ", " + curB) }
+                else { cg.emit(isBetter + " = icmp ugt i1 " + sv + ", " + curB) }
+            } else {
+                if m == "min" { cg.emit(isBetter + " = icmp slt i64 " + sv + ", " + curB) }
+                else { cg.emit(isBetter + " = icmp sgt i64 " + sv + ", " + curB) }
+            }
+            cg.emit("br i1 " + isBetter + ", label %" + lSet + ", label %" + lnxt)
+            cg.body.append(lSet + ":\n")
+            cg.emit("store " + valLT + " " + sv + ", ptr " + accPtr)
+            cg.emit("store i1 true, ptr " + hasBestPtr)
+            cg.emit("br label %" + lnxt)
+        }
+    }
+
+    cg.body.append(lnxt + ":\n")
+    iv2 = cg.nextTmp()
+    cg.emit(iv2 + " = add i64 " + iv + ", 1")
+    cg.emit("store i64 " + iv2 + ", ptr " + ip)
+    cg.emit("br label %" + lc)
+    cg.body.append(le + ":\n")
+
+    if m == "count" {
+        res = cg.nextTmp()
+        cg.emit(res + " = load i64, ptr " + accPtr)
+        cg.lastType = "int"
+        return res
+    }
+    if m == "sum" {
+        res = cg.nextTmp()
+        if isFlt {
+            cg.emit(res + " = load double, ptr " + accPtr)
+            cg.lastType = "float"
+        } else {
+            cg.emit(res + " = load i64, ptr " + accPtr)
+            cg.lastType = "int"
+        }
+        return res
+    }
+    if m == "avg" {
+        vc = cg.nextTmp()
+        cg.emit(vc + " = load i64, ptr " + cntPtr)
+        nz = cg.nextTmp()
+        cg.emit(nz + " = icmp sgt i64 " + vc + ", 0")
+        avgPtr = cg.nextTmp()
+        cg.emitAlloca(avgPtr + " = alloca double")
+        cg.emit("store double 0.0, ptr " + avgPtr)
+        lDiv = cg.nextLbl("uqga_div")
+        lDone = cg.nextLbl("uqga_dn")
+        cg.emit("br i1 " + nz + ", label %" + lDiv + ", label %" + lDone)
+        cg.body.append(lDiv + ":\n")
+        sumF = cg.nextTmp()
+        cg.emit(sumF + " = load double, ptr " + accPtr)
+        cntF = cg.nextTmp()
+        q = cg.nextTmp()
+        cg.emit(cntF + " = sitofp i64 " + vc + " to double")
+        cg.emit(q + " = fdiv double " + sumF + ", " + cntF)
+        cg.emit("store double " + q + ", ptr " + avgPtr)
+        cg.emit("br label %" + lDone)
+        cg.body.append(lDone + ":\n")
+        res = cg.nextTmp()
+        cg.emit(res + " = load double, ptr " + avgPtr)
+        cg.lastType = "float"
+        return res
+    }
+    # min / max result
+    hbOut = cg.nextTmp()
+    cg.emit(hbOut + " = load i1, ptr " + hasBestPtr)
+    rawRes = cg.nextTmp()
+    cg.emit(rawRes + " = load " + valLT + ", ptr " + accPtr)
+    res = rawRes
+    if !isOptVal && baseT == "str" {
+        emp = cg.internStr("")
+        sel = cg.nextTmp()
+        cg.emit(sel + " = select i1 " + hbOut + ", ptr " + rawRes + ", ptr " + emp)
+        res = sel
+    } else if isOptVal && cg.isPrimTy(baseT) {
+        cg.lastOptHasVal = hbOut
+    }
+    cg.lastType = valT
+    return res
+}
+
+
+func cguUqSerializeExprJson(cg: Codegen, id: int, aliases: Map<str, int>, groupAlias: str, paramsOut: List<int>, paramTysOut: List<str>, bns: List<str>, bts: List<str>)  -> str {
+    if id < 0 || id >= len(cg.p.nodes) { return "null" }
+    nd = cg.p.nodes[id]
+    if nd.kind == NodeKind.IntLit {
+        return "{\"op\":\"lit\",\"type\":\"int\",\"val\":" + nd.s1 + "}"
+    }
+    if nd.kind == NodeKind.FloatLit {
+        return "{\"op\":\"lit\",\"type\":\"float\",\"val\":" + nd.s1 + "}"
+    }
+    if nd.kind == NodeKind.BoolLit {
+        bv = "false"
+        if nd.i1 != 0 { bv = "true" }
+        return "{\"op\":\"lit\",\"type\":\"bool\",\"val\":" + bv + "}"
+    }
+    if nd.kind == NodeKind.StrLit {
+        return "{\"op\":\"lit\",\"type\":\"str\",\"val\":\"" + cg.uqJsonEsc(nd.s1) + "\"}"
+    }
+    if nd.kind == NodeKind.NilLit {
+        return "{\"op\":\"lit\",\"type\":\"nil\"}"
+    }
+    # If the expression does not reference any query alias, capture it as a bound SQL parameter!
+    if !cg.uqExprMentionsAny(id, aliases) {
+        pidx = len(paramsOut)
+        pty = cg.inferUpQueryNodeTyMulti(id, bns, bts)
+        paramsOut.push(id)
+        paramTysOut.push(pty)
+        return "{\"op\":\"param\",\"idx\":" + str(pidx) + ",\"type\":\"" + cg.uqJsonEsc(pty) + "\"}"
+    }
+    if nd.kind == NodeKind.Ident {
+        return "{\"op\":\"alias\",\"alias\":\"" + cg.uqJsonEsc(nd.s1) + "\"}"
+    }
+    if nd.kind == NodeKind.Field || nd.kind == NodeKind.OptField {
+        objN = cg.p.nodes[nd.a]
+        if objN.kind == NodeKind.Ident && aliases.has(objN.s1) {
+            if objN.s1 == groupAlias && nd.s1 == "key" {
+                return "{\"op\":\"group_key\",\"alias\":\"" + cg.uqJsonEsc(objN.s1) + "\"}"
+            }
+            opTag = "col"
+            if nd.kind == NodeKind.OptField { opTag = "opt_col" }
+            return "{\"op\":\"" + opTag + "\",\"alias\":\"" + cg.uqJsonEsc(objN.s1) + "\",\"field\":\"" + cg.uqJsonEsc(nd.s1) + "\"}"
+        }
+        objJ = cg.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        opTag2 = "field"
+        if nd.kind == NodeKind.OptField { opTag2 = "opt_field" }
+        return "{\"op\":\"" + opTag2 + "\",\"obj\":" + objJ + ",\"field\":\"" + cg.uqJsonEsc(nd.s1) + "\"}"
+    }
+    if nd.kind == NodeKind.Unary {
+        subJ = cg.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        return "{\"op\":\"un\",\"fn\":\"" + cg.uqTokOpStr(nd.i1) + "\",\"expr\":" + subJ + "}"
+    }
+    if nd.kind == NodeKind.Binary {
+        lJ = cg.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        rJ = cg.uqSerializeExprJson(nd.b, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        return "{\"op\":\"bin\",\"fn\":\"" + cg.uqTokOpStr(nd.i1) + "\",\"left\":" + lJ + ",\"right\":" + rJ + "}"
+    }
+    if nd.kind == NodeKind.Elvis {
+        lJ = cg.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        rJ = cg.uqSerializeExprJson(nd.b, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        return "{\"op\":\"coalesce\",\"left\":" + lJ + ",\"right\":" + rJ + "}"
+    }
+    if nd.kind == NodeKind.Ternary {
+        cJ = cg.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        tJ = cg.uqSerializeExprJson(nd.b, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        eJ = cg.uqSerializeExprJson(nd.c, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        return "{\"op\":\"case\",\"cond\":" + cJ + ",\"then\":" + tJ + ",\"else\":" + eJ + "}"
+    }
+    if nd.kind == NodeKind.TupleLit {
+        sb = StrBuf()
+        sb.append("{\"op\":\"tuple\",\"items\":[")
+        for ki in range(len(nd.kids)) {
+            if ki > 0 { sb.append(",") }
+            sb.append(cg.uqSerializeExprJson(nd.kids[ki], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+        }
+        sb.append("]}")
+        return sb.str()
+    }
+    if nd.kind == NodeKind.Call {
+        sb = StrBuf()
+        sb.append("{\"op\":\"construct\",\"name\":\"" + cg.uqJsonEsc(nd.s1) + "\",\"args\":[")
+        for ki in range(len(nd.kids)) {
+            if ki > 0 { sb.append(",") }
+            sb.append(cg.uqSerializeExprJson(nd.kids[ki], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+        }
+        sb.append("]}")
+        return sb.str()
+    }
+    if nd.kind == NodeKind.MethodCall || nd.kind == NodeKind.OptMethodCall {
+        objN = cg.p.nodes[nd.a]
+        mName = cg.canonName(nd.s1)
+        if objN.kind == NodeKind.Ident && objN.s1 == groupAlias && (mName == "count" || mName == "sum" || mName == "avg" || mName == "min" || mName == "max" || mName == "items") {
+            if len(nd.kids) == 1 {
+                lamN = cg.p.nodes[nd.kids[0]]
+                if lamN.kind == NodeKind.Lambda && len(lamN.slist) == 1 {
+                    subAl = Map<str, int>()
+                    aks = aliases.keys()
+                    for ai in range(len(aks)) { subAl[aks[ai]] = 1 }
+                    subAl[lamN.slist[0]] = 1
+                    subBns = List<str>()
+                    subBts = List<str>()
+                    for bi in range(len(bns)) {
+                        subBns.push(bns[bi])
+                        subBts.push(bts[bi])
+                    }
+                    # Find group item type
+                    gItemT = "int"
+                    for bi in range(len(bns)) {
+                        if bns[bi] == groupAlias && cg.tc.isUpQueryGroup(bts[bi]) {
+                            gItemT = cg.tc.upqueryGroupItemType(bts[bi])
+                        }
+                    }
+                    subBns.push(lamN.slist[0])
+                    subBts.push(gItemT)
+                    exJ = cg.uqSerializeExprJson(lamN.a, subAl, groupAlias, paramsOut, paramTysOut, subBns, subBts)
+                    return "{\"op\":\"agg\",\"fn\":\"" + mName + "\",\"alias\":\"" + cg.uqJsonEsc(groupAlias) + "\",\"arg\":\"" + cg.uqJsonEsc(lamN.slist[0]) + "\",\"expr\":" + exJ + "}"
+                }
+            }
+            return "{\"op\":\"agg\",\"fn\":\"" + mName + "\",\"alias\":\"" + cg.uqJsonEsc(groupAlias) + "\"}"
+        }
+        objJ = cg.uqSerializeExprJson(nd.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        sb = StrBuf()
+        sb.append("{\"op\":\"call\",\"obj\":" + objJ + ",\"method\":\"" + cg.uqJsonEsc(nd.s1) + "\",\"args\":[")
+        for ki in range(len(nd.kids)) {
+            if ki > 0 { sb.append(",") }
+            sb.append(cg.uqSerializeExprJson(nd.kids[ki], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+        }
+        sb.append("]}")
+        return sb.str()
+    }
+    return "{\"op\":\"expr\"}"
+}
+
+
+func cguUqCallProviderMethod(cg: Codegen, recvVal: str, recvTy: str, methodName: str, argVals: List<str>, argTys: List<str>)  -> str {
+    base = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(recvTy)))
+    mkey = cg.tc.findClassMethodKey(base, methodName)
+    if mkey == "" {
+        cg.lastType = recvTy
+        return recvVal
+    }
+    retT = "nil"
+    if cg.tc.fnRets.has(mkey) { retT = cg.tc.fnRets[mkey] }
+    retLT = cg.llvmTy(retT)
+    cs = StrBuf()
+    res = "0"
+    if retT == "nil" || retLT == "void" {
+        cs.append("call void @u_" + mkey + "(i64 " + recvVal)
+    } else {
+        res = cg.nextTmp()
+        cs.append(res + " = call " + retLT + " @u_" + mkey + "(i64 " + recvVal)
+    }
+    expPts = List<str>()
+    if cg.tc.fnParamTypes.has(mkey) { expPts = cg.tc.fnParamTypes[mkey] }
+    for ai in range(len(argVals)) {
+        at = argTys[ai]
+        if ai + 1 < len(expPts) { at = expPts[ai + 1] }
+        lt = cg.llvmTy(at)
+        if at == "nil" { lt = "i64" }
+        cs.append(", " + lt + " " + argVals[ai])
+    }
+    cs.append(")")
+    cg.emit(cs.str())
+    cg.lastType = retT
+    return res
+}
+
+
+func cguUqEmitParamToStr(cg: Codegen, exprId: int)  -> List<str> {
+    pv = cg.emitExpr(exprId)
+    pt = cg.lastType
+    pHas = cg.lastOptHasVal
+    base = cg.stripOpt(cg.tc.stripFrozen(pt))
+    out = List<str>()
+    if pt == "nil" {
+        out.push("nil")
+        out.push(cg.internStr(""))
+        return out
+    }
+    if base == "str" {
+        if pt.endsWith("?") {
+            isNull = cg.nextTmp()
+            cg.emit(isNull + " = icmp eq ptr " + pv + ", null")
+            emp = cg.internStr("")
+            sv = cg.nextTmp()
+            cg.emit(sv + " = select i1 " + isNull + ", ptr " + emp + ", ptr " + pv)
+            out.push(pt)
+            out.push(sv)
+            return out
+        }
+        out.push("str")
+        out.push(pv)
+        return out
+    }
+    if upIsFloatType(base) {
+        sv = cg.nextTmp()
+        cg.emit(sv + " = call ptr @up_float_to_str(double " + pv + ")")
+        out.push("float")
+        out.push(sv)
+        return out
+    }
+    if base == "bool" {
+        ts = cg.internStr("true")
+        fs = cg.internStr("false")
+        sv = cg.nextTmp()
+        cg.emit(sv + " = select i1 " + pv + ", ptr " + ts + ", ptr " + fs)
+        out.push("bool")
+        out.push(sv)
+        return out
+    }
+    sv = cg.nextTmp()
+    cg.emit(sv + " = call ptr @up_int_to_str(i64 " + pv + ")")
+    out.push("int")
+    out.push(sv)
+    return out
+}
+
+
+func cguEmitUpQueryProvider(cg: Codegen, n: Node, srcV: str, srcT: str)  -> str {
+    elemT = cg.tc.upqueryProviderElemType(srcT)
+    srcCls = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(srcT)))
+    bTy = cg.tc.upqueryProviderBuilderType(srcT)
+    bCls = cg.tc.resolveCls(bTy)
+
+    aliases = Map<str, int>()
+    aliases[n.s1] = 1
+    bns = List<str>()
+    bts = List<str>()
+    bns.push(n.s1)
+    bts.push(elemT)
+
+    # Collect join, group, having, orderby clauses
+    joinNodes = List<int>()
+    groupNodeId = -1
+    havingNodeId = -1
+    orderNodes = List<int>()
+    for ci in range(3, len(n.kids)) {
+        clId = n.kids[ci]
+        if clId < 0 { continue }
+        cl = cg.p.nodes[clId]
+        if cl.kind != NodeKind.UpQueryClause { continue }
+        if cl.s1 == "join" || cl.s1 == "left_join" || cl.s1 == "cross_join" {
+            joinNodes.push(clId)
+        } else if cl.s1 == "group" {
+            groupNodeId = clId
+        } else if cl.s1 == "having" {
+            havingNodeId = clId
+        } else if cl.s1 == "orderby" {
+            orderNodes.push(clId)
+        }
+    }
+    hasBuilder = cg.tc.findClassMethodKey(srcCls, "upqueryBegin") != "" || cg.tc.findClassMethodKey(bCls, "upquerySelect") != ""
+    paramsOut = List<int>()
+    paramTysOut = List<str>()
+
+    # Begin builder if builder chain mode
+    curB = srcV
+    curBTy = srcT
+    if hasBuilder && cg.tc.findClassMethodKey(srcCls, "upqueryBegin") != "" {
+        av = List<str>()
+        at = List<str>()
+        av.push(cg.internStr(n.s1))
+        at.push("str")
+        curB = cg.uqCallProviderMethod(srcV, srcT, "upqueryBegin", av, at)
+        curBTy = cg.lastType
+        bCls = cg.tc.resolveCls(curBTy)
+    }
+
+    # Serialize & emit joins
+    joinsJsonSb = StrBuf()
+    joinsJsonSb.append("[")
+    for ji in range(len(joinNodes)) {
+        jcl = cg.p.nodes[joinNodes[ji]]
+        jSrcV = cg.emitExpr(jcl.a)
+        jSrcT = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+        jElemT = cg.tc.upquerySourceElemType(jSrcT)
+        jKind = "inner"
+        if jcl.s1 == "left_join" { jKind = "left" }
+        else if jcl.s1 == "cross_join" { jKind = "cross" }
+
+        # Bind join alias for ON serialization (non-optional inside ON)
+        aliases[jcl.s2] = 1
+        bns.push(jcl.s2)
+        bts.push(jElemT)
+        onJson = "null"
+        if jcl.b >= 0 {
+            onJson = cg.uqSerializeExprJson(jcl.b, aliases, "", paramsOut, paramTysOut, bns, bts)
+        }
+        if jcl.s1 == "left_join" {
+            bts[len(bts) - 1] = cg.tc.makeOpt(jElemT)
+        }
+
+        if ji > 0 { joinsJsonSb.append(",") }
+        joinsJsonSb.append("{\"kind\":\"" + jKind + "\",\"alias\":\"" + cg.uqJsonEsc(jcl.s2) + "\",\"on\":" + onJson + "}")
+
+        if hasBuilder && cg.tc.findClassMethodKey(bCls, "upqueryJoin") != "" {
+            jmKey = cg.tc.findClassMethodKey(bCls, "upqueryJoin")
+            targetArg = jSrcV
+            targetTy = jSrcT
+            if cg.tc.fnParamTypes.has(jmKey) && len(cg.tc.fnParamTypes[jmKey]) >= 4 {
+                p3Ty = cg.stripOpt(cg.tc.fnParamTypes[jmKey][3])
+                if p3Ty == "str" {
+                    jCls = cg.tc.resolveCls(jSrcT)
+                    if cg.tc.findClassMethodKey(jCls, "upquerySource") != "" {
+                        targetArg = cg.uqCallProviderMethod(jSrcV, jSrcT, "upquerySource", List<str>(), List<str>())
+                        targetTy = "str"
+                    } else {
+                        targetArg = cg.internStr(jcl.s2)
+                        targetTy = "str"
+                    }
+                }
+            }
+            av = List<str>()
+            at = List<str>()
+            av.push(cg.internStr(jKind)); at.push("str")
+            av.push(cg.internStr(jcl.s2)); at.push("str")
+            av.push(targetArg); at.push(targetTy)
+            av.push(cg.internStr(onJson)); at.push("str")
+            resJ = cg.uqCallProviderMethod(curB, curBTy, "upqueryJoin", av, at)
+            if cg.lastType != "nil" { curB = resJ; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+        }
+    }
+    joinsJsonSb.append("]")
+
+    # Serialize where
+    whereJson = "null"
+    if n.b >= 0 {
+        whereJson = cg.uqSerializeExprJson(n.b, aliases, "", paramsOut, paramTysOut, bns, bts)
+    }
+
+    # Serialize group / having
+    groupAlias = ""
+    groupKeyJson = "null"
+    groupItemJson = "null"
+    havingJson = "null"
+    if groupNodeId >= 0 {
+        gcl = cg.p.nodes[groupNodeId]
+        groupAlias = gcl.s2
+        groupKeyJson = cg.uqSerializeExprJson(gcl.b, aliases, "", paramsOut, paramTysOut, bns, bts)
+        gKeyT = cg.inferUpQueryNodeTyMulti(gcl.b, bns, bts)
+        gItemT = elemT
+        if gcl.a >= 0 {
+            groupItemJson = cg.uqSerializeExprJson(gcl.a, aliases, "", paramsOut, paramTysOut, bns, bts)
+            gItemT = cg.inferUpQueryNodeTyMulti(gcl.a, bns, bts)
+        } else {
+            groupItemJson = "{\"op\":\"alias\",\"alias\":\"" + cg.uqJsonEsc(n.s1) + "\"}"
+        }
+        aliases[groupAlias] = 1
+        bns.push(groupAlias)
+        bts.push("UpQueryGroup<" + gKeyT + "," + gItemT + ">")
+    }
+    if havingNodeId >= 0 {
+        hcl = cg.p.nodes[havingNodeId]
+        if hcl.a >= 0 {
+            havingJson = cg.uqSerializeExprJson(hcl.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+        }
+    }
+
+    # Serialize orderby keys
+    ordJsons = List<str>()
+    ordDirs = List<str>()
+    if len(orderNodes) > 0 {
+        for oi in range(len(orderNodes)) {
+            ocl = cg.p.nodes[orderNodes[oi]]
+            ordJsons.push(cg.uqSerializeExprJson(ocl.a, aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+            ordDirs.push(ocl.s2)
+        }
+    } else if len(n.kids) >= 1 && n.kids[0] >= 0 {
+        ordJsons.push(cg.uqSerializeExprJson(n.kids[0], aliases, groupAlias, paramsOut, paramTysOut, bns, bts))
+        ordDirs.push(n.s2)
+    }
+
+    # Serialize select
+    selT = cg.inferUpQueryNodeTyMulti(n.c, bns, bts)
+    selJson = cg.uqSerializeExprJson(n.c, aliases, groupAlias, paramsOut, paramTysOut, bns, bts)
+    isDist = (n.i1 & 1) != 0
+
+    skipE = -1
+    takeE = -1
+    if len(n.kids) >= 2 { skipE = n.kids[1] }
+    if len(n.kids) >= 3 { takeE = n.kids[2] }
+
+    return cguEmitProviderDispatch(cg, n, srcV, srcT, hasBuilder, bCls, curB, curBTy, groupNodeId, havingNodeId, groupAlias, groupKeyJson, groupItemJson, whereJson, havingJson, selJson, selT, isDist, skipE, takeE, joinsJsonSb, ordJsons, ordDirs, paramsOut)
+}
+
+func cguEmitProviderDispatch(cg: Codegen, n: Node, srcV: str, srcT: str, hasBuilder: bool, bCls: str, curB: str, curBTy: str, groupNodeId: int, havingNodeId: int, groupAlias: str, groupKeyJson: str, groupItemJson: str, whereJson: str, havingJson: str, selJson: str, selT: str, isDist: bool, skipE: int, takeE: int, joinsJsonSb: StrBuf, ordJsons: List<str>, ordDirs: List<str>, paramsOut: List<int>) -> str {
+    if hasBuilder {
+        # Bind all captured runtime parameters
+        if cg.tc.findClassMethodKey(bCls, "upqueryParam") != "" {
+            for pi in range(len(paramsOut)) {
+                pr = cg.uqEmitParamToStr(paramsOut[pi])
+                av = List<str>()
+                at = List<str>()
+                av.push(str(pi)); at.push("int")
+                av.push(cg.internStr(pr[0])); at.push("str")
+                av.push(pr[1]); at.push("str")
+                resP = cg.uqCallProviderMethod(curB, curBTy, "upqueryParam", av, at)
+                if cg.lastType != "nil" { curB = resP; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+            }
+        }
+        if n.b >= 0 && cg.tc.findClassMethodKey(bCls, "upqueryWhere") != "" {
+            resW = cg.uqCallProviderMethod(curB, curBTy, "upqueryWhere", [cg.internStr(whereJson)], ["str"])
+            if cg.lastType != "nil" { curB = resW; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+        }
+        if groupNodeId >= 0 && cg.tc.findClassMethodKey(bCls, "upqueryGroupBy") != "" {
+            resG = cg.uqCallProviderMethod(curB, curBTy, "upqueryGroupBy", [cg.internStr(groupAlias), cg.internStr(groupKeyJson), cg.internStr(groupItemJson)], ["str", "str", "str"])
+            if cg.lastType != "nil" { curB = resG; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+        }
+        if havingNodeId >= 0 && cg.tc.findClassMethodKey(bCls, "upqueryHaving") != "" {
+            resH = cg.uqCallProviderMethod(curB, curBTy, "upqueryHaving", [cg.internStr(havingJson)], ["str"])
+            if cg.lastType != "nil" { curB = resH; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+        }
+        if cg.tc.findClassMethodKey(bCls, "upqueryOrderBy") != "" {
+            for oi in range(len(ordJsons)) {
+                resO = cg.uqCallProviderMethod(curB, curBTy, "upqueryOrderBy", [cg.internStr(ordJsons[oi]), cg.internStr(ordDirs[oi])], ["str", "str"])
+                if cg.lastType != "nil" { curB = resO; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+            }
+        }
+        if isDist && cg.tc.findClassMethodKey(bCls, "upqueryDistinct") != "" {
+            resD = cg.uqCallProviderMethod(curB, curBTy, "upqueryDistinct", List<str>(), List<str>())
+            if cg.lastType != "nil" { curB = resD; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+        }
+        if skipE >= 0 && cg.tc.findClassMethodKey(bCls, "upquerySkip") != "" {
+            skV = cg.emitExpr(skipE)
+            resSk = cg.uqCallProviderMethod(curB, curBTy, "upquerySkip", [skV], ["int"])
+            if cg.lastType != "nil" { curB = resSk; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+        }
+        if takeE >= 0 && cg.tc.findClassMethodKey(bCls, "upqueryTake") != "" {
+            tkV = cg.emitExpr(takeE)
+            resTk = cg.uqCallProviderMethod(curB, curBTy, "upqueryTake", [tkV], ["int"])
+            if cg.lastType != "nil" { curB = resTk; curBTy = cg.lastType; bCls = cg.tc.resolveCls(curBTy) }
+        }
+        return cg.uqCallProviderMethod(curB, curBTy, "upquerySelect", [cg.internStr(selJson), cg.internStr(selT)], ["str", "str"])
+    }
+
+    # Single-shot plan mode: src.upqueryPlan(planJson, paramsList)
+    sc = cg.curScope
+    if sc == "" {
+        sc = cg.nextTmp()
+        cg.emit(sc + " = call i32 @up_scope_current()")
+    }
+    pList = cg.nextTmp()
+    cg.emit(pList + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 2, i32 " + str(n.line) + ", i32 1)")
+    for pi in range(len(paramsOut)) {
+        pr = cg.uqEmitParamToStr(paramsOut[pi])
+        p64 = cg.toI64(pr[1], "str")
+        cg.uqPromoteToScope(pr[1], p64, "str", sc)
+        psl = cg.nextTmp()
+        cg.emit(psl + " = call ptr @up_list_push_slot(i64 " + pList + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("store i64 " + p64 + ", ptr " + psl)
+    }
+    planSb = StrBuf()
+    planSb.append("{\"from\":\"" + cg.uqJsonEsc(n.s1) + "\",\"joins\":" + joinsJsonSb.str())
+    planSb.append(",\"where\":" + whereJson)
+    if groupNodeId >= 0 {
+        planSb.append(",\"group\":{\"alias\":\"" + cg.uqJsonEsc(groupAlias) + "\",\"key\":" + groupKeyJson + ",\"item\":" + groupItemJson + "}")
+    } else {
+        planSb.append(",\"group\":null")
+    }
+    planSb.append(",\"having\":" + havingJson + ",\"orderby\":[")
+    for oi in range(len(ordJsons)) {
+        if oi > 0 { planSb.append(",") }
+        planSb.append("{\"expr\":" + ordJsons[oi] + ",\"dir\":\"" + ordDirs[oi] + "\"}")
+    }
+    distS = "false"
+    if isDist { distS = "true" }
+    planSb.append("],\"distinct\":" + distS + ",\"select\":" + selJson + ",\"selectType\":\"" + cg.uqJsonEsc(selT) + "\"}")
+    return cg.uqCallProviderMethod(srcV, srcT, "upqueryPlan", [cg.internStr(planSb.str()), pList], ["str", "List<str>"])
+}
+

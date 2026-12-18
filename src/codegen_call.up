@@ -1,0 +1,1894 @@
+# Self-hosted up compiler: Builtin, constructor, closure, and user function call codegen.
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import cgLookupStdlibCall from codegen_stdlib
+
+
+func cgcEmitCallPart1(cg: Codegen, n: Node, name: str) -> str {
+    if name == "print" {
+        if cg.dapMode && cg.curDebugFn {
+            acc = cg.internStr("")
+            spSym = cg.internStr(" ")
+            for i in range(len(n.kids)) {
+                if i > 0 {
+                    tSp = cg.nextTmp()
+                    cg.emit(tSp + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + spSym + ")")
+                    acc = tSp
+                }
+                av = cg.emitExpr(n.kids[i])
+                at = cg.stripOpt(cg.lastType)
+                sv = av
+                if at != "str" {
+                    sv = cg.nextTmp()
+                    if at == "bool" {
+                        b8 = cg.nextTmp()
+                        cg.emit(b8 + " = zext i1 " + av + " to i8")
+                        cg.emit(sv + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+                    } else if upIsFloatType(at) {
+                        cg.emit(sv + " = call ptr @up_float_to_str(double " + av + ")")
+                    } else if at == "Ptr" {
+                        pi = cg.nextTmp()
+                        cg.emit(pi + " = ptrtoint ptr " + av + " to i64")
+                        cg.emit(sv + " = call ptr @up_int_to_str(i64 " + pi + ")")
+                    } else {
+                        cg.emit(sv + " = call ptr @up_int_to_str(i64 " + av + ")")
+                    }
+                }
+                tCat = cg.nextTmp()
+                cg.emit(tCat + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + sv + ")")
+                acc = tCat
+            }
+            nlSym = cg.internStr("\n")
+            outS = cg.nextTmp()
+            cg.emit(outS + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + nlSym + ")")
+            cg.emit("call void @u___udb_dap_stdout(ptr " + outS + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        for i in range(len(n.kids)) {
+            if i > 0 { cg.emit("call void @up_print_space()") }
+            av = cg.emitExpr(n.kids[i])
+            at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+            if at == "str" { cg.emit("call void @up_print_str(ptr " + av + ")") }
+            else if upIsFloatType(at) { cg.emit("call void @up_print_float(double " + av + ")") }
+            else if at == "Ptr" {
+                pi = cg.nextTmp()
+                cg.emit(pi + " = ptrtoint ptr " + av + " to i64")
+                cg.emit("call void @up_print_int(i64 " + pi + ")")
+            }
+            else if at == "bool" {
+                b8 = cg.nextTmp()
+                cg.emit(b8 + " = zext i1 " + av + " to i8")
+                cg.emit("call void @up_print_bool(i8 " + b8 + ")")
+            } else {
+                cg.emit("call void @up_print_int(i64 " + av + ")")
+            }
+        }
+        cg.emit("call void @up_print_newline()")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "assert_eq" && len(n.kids) >= 2 {
+        a = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        b = cg.emitExpr(n.kids[1])
+        bt = cg.lastType
+        cmp = cg.nextTmp()
+        if cg.isStrLike(at) && cg.isStrLike(bt) {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @strcmp(ptr " + a + ", ptr " + b + ")")
+            cg.emit(cmp + " = icmp eq i32 " + sc + ", 0")
+        } else if upIsFloatType(at) || upIsFloatType(bt) {
+            cg.emit(cmp + " = fcmp oeq double " + cg.coerceFloat(a, at) + ", " + cg.coerceFloat(b, bt))
+        } else {
+            cg.emit(cmp + " = icmp eq " + cg.llvmTy(at) + " " + a + ", " + b)
+        }
+        lok = cg.nextLbl("aeq_ok")
+        lfail = cg.nextLbl("aeq_fail")
+        cg.emit("br i1 " + cmp + ", label %" + lok + ", label %" + lfail)
+        cg.body.append(lfail + ":\n")
+        msg = cg.internStr("assert_eq failed")
+        if len(n.kids) >= 3 { msg = cg.emitExpr(n.kids[2]) }
+        cg.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("unreachable")
+        cg.body.append(lok + ":\n")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "assert_ne" && len(n.kids) >= 2 {
+        a = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        b = cg.emitExpr(n.kids[1])
+        bt = cg.lastType
+        cmp = cg.nextTmp()
+        if cg.isStrLike(at) && cg.isStrLike(bt) {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @strcmp(ptr " + a + ", ptr " + b + ")")
+            cg.emit(cmp + " = icmp ne i32 " + sc + ", 0")
+        } else if upIsFloatType(at) || upIsFloatType(bt) {
+            cg.emit(cmp + " = fcmp une double " + cg.coerceFloat(a, at) + ", " + cg.coerceFloat(b, bt))
+        } else {
+            cg.emit(cmp + " = icmp ne " + cg.llvmTy(at) + " " + a + ", " + b)
+        }
+        lok = cg.nextLbl("ane_ok")
+        lfail = cg.nextLbl("ane_fail")
+        cg.emit("br i1 " + cmp + ", label %" + lok + ", label %" + lfail)
+        cg.body.append(lfail + ":\n")
+        msg = cg.internStr("assert_ne failed")
+        if len(n.kids) >= 3 { msg = cg.emitExpr(n.kids[2]) }
+        cg.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("unreachable")
+        cg.body.append(lok + ":\n")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "assert_no_leak" {
+        lv = cg.nextTmp()
+        cg.emit(lv + " = call i64 @up_mem_live()")
+        cmp = cg.nextTmp()
+        cg.emit(cmp + " = icmp eq i64 " + lv + ", 0")
+        lok = cg.nextLbl("anl_ok")
+        lfail = cg.nextLbl("anl_fail")
+        cg.emit("br i1 " + cmp + ", label %" + lok + ", label %" + lfail)
+        cg.body.append(lfail + ":\n")
+        msg = cg.internStr("assert_no_leak failed")
+        cg.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("unreachable")
+        cg.body.append(lok + ":\n")
+        cg.lastType = "nil"
+        return "0"
+    }
+    return ""
+}
+
+func cgcEmitCallPart2(cg: Codegen, n: Node, name: str) -> str {
+    if (name == "assert_true" || name == "assert_false") && len(n.kids) >= 1 {
+        cv = cg.emitExpr(n.kids[0])
+        ct = cg.lastType
+        b1 = cv
+        if ct != "bool" {
+            b1 = cg.nextTmp()
+            if ct == "str" { cg.emit(b1 + " = icmp ne ptr " + cv + ", null") }
+            else if ct == "float" { cg.emit(b1 + " = fcmp one double " + cv + ", 0.0") }
+            else { cg.emit(b1 + " = icmp ne i64 " + cv + ", 0") }
+        }
+        cond = b1
+        if name == "assert_false" {
+            cond = cg.nextTmp()
+            cg.emit(cond + " = xor i1 " + b1 + ", true")
+        }
+        lok = cg.nextLbl("ab_ok")
+        lfail = cg.nextLbl("ab_fail")
+        cg.emit("br i1 " + cond + ", label %" + lok + ", label %" + lfail)
+        cg.body.append(lfail + ":\n")
+        msg = cg.internStr(name + " failed")
+        if len(n.kids) >= 2 { msg = cg.emitExpr(n.kids[1]) }
+        cg.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("unreachable")
+        cg.body.append(lok + ":\n")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if (name == "assert_lt" || name == "assert_le" || name == "assert_gt" || name == "assert_ge") && len(n.kids) >= 2 {
+        a = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        b = cg.emitExpr(n.kids[1])
+        bt = cg.lastType
+        cmp = cg.nextTmp()
+        if at == "float" || bt == "float" {
+            op = "olt"
+            if name == "assert_le" { op = "ole" }
+            else if name == "assert_gt" { op = "ogt" }
+            else if name == "assert_ge" { op = "oge" }
+            cg.emit(cmp + " = fcmp " + op + " double " + cg.coerceFloat(a, at) + ", " + cg.coerceFloat(b, bt))
+        } else if cg.isStrLike(at) && cg.isStrLike(bt) {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @up_str_cmp(ptr " + a + ", ptr " + b + ")")
+            op = "slt"
+            if name == "assert_le" { op = "sle" }
+            else if name == "assert_gt" { op = "sgt" }
+            else if name == "assert_ge" { op = "sge" }
+            cg.emit(cmp + " = icmp " + op + " i32 " + sc + ", 0")
+        } else {
+            op = "slt"
+            if name == "assert_le" { op = "sle" }
+            else if name == "assert_gt" { op = "sgt" }
+            else if name == "assert_ge" { op = "sge" }
+            cg.emit(cmp + " = icmp " + op + " i64 " + a + ", " + b)
+        }
+        lok = cg.nextLbl("acmp_ok")
+        lfail = cg.nextLbl("acmp_fail")
+        cg.emit("br i1 " + cmp + ", label %" + lok + ", label %" + lfail)
+        cg.body.append(lfail + ":\n")
+        msg = cg.internStr(name + " failed")
+        if len(n.kids) >= 3 { msg = cg.emitExpr(n.kids[2]) }
+        cg.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("unreachable")
+        cg.body.append(lok + ":\n")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "len" {
+        if len(n.kids) == 0 { cg.lastType = "int"; return "0" }
+        lenArgN = cg.p.nodes[n.kids[0]]
+        if lenArgN.kind == NodeKind.Ident {
+            if cg.stackPrimLens.has(lenArgN.s1) {
+                cg.lastType = "int"
+                return cg.stackPrimLens[lenArgN.s1]
+            }
+            if cg.stackPodLens.has(lenArgN.s1) {
+                cg.lastType = "int"
+                return cg.stackPodLens[lenArgN.s1]
+            }
+        }
+        av = cg.emitExpr(n.kids[0])
+        at = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(cg.lastType)))
+        r = cg.nextTmp()
+        if at == "str" { cg.emit(r + " = call i64 @up_str_len(ptr " + av + ")") }
+        else if at == "StrSpan" || at.startsWith("Span<") { cg.emit(r + " = extractvalue %UpSpan " + av + ", 1") }
+        else if at.startsWith("Map<") || at.startsWith("Set<") { cg.emit(r + " = call i64 @up_gmap_len(i64 " + av + ")") }
+        else if at == "Bytes" { cg.emit(r + " = call i64 @up_bytes_len(i64 " + av + ")") }
+        else { cg.emit(r + " = call i64 @up_list_len(i64 " + av + ", i32 " + str(n.line) + ", i32 1)") }
+        cg.lastType = "int"
+        return r
+    }
+    if name == "str" {
+        if len(n.kids) == 0 {
+            cg.lastType = "str"
+            return cg.internStr("")
+        }
+        av = cg.emitExpr(n.kids[0])
+        at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+        if at == "str" { cg.lastType = "str"; return av }
+        r = cg.nextTmp()
+        if at == "bool" {
+            b8 = cg.nextTmp()
+            cg.emit(b8 + " = zext i1 " + av + " to i8")
+            cg.emit(r + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+        } else if upIsFloatType(cg.stripOpt(at)) {
+            cg.emit(r + " = call ptr @up_float_to_str(double " + av + ")")
+        } else {
+            cg.emit(r + " = call ptr @up_int_to_str(i64 " + av + ")")
+        }
+        cg.lastType = "str"
+        return r
+    }
+    if name == "byte" {
+        av = cg.emitExpr(n.kids[0])
+        cg.lastType = "int"
+        return av
+    }
+    if name == "int" {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+        if upIsIntType(at) { cg.lastType = "int"; return av }
+        r = cg.nextTmp()
+        if at == "str" { cg.emit(r + " = call i64 @up_str_to_int(ptr " + av + ")") }
+        else if upIsFloatType(cg.stripOpt(at)) { cg.emit(r + " = fptosi double " + av + " to i64") }
+        else { cg.emit(r + " = zext i1 " + av + " to i64") }
+        cg.lastType = "int"
+        return r
+    }
+    return ""
+}
+
+func cgcEmitCallPart3(cg: Codegen, n: Node, name: str) -> str {
+    if name == "float" {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+        if upIsFloatType(at) { cg.lastType = "float"; return av }
+        r = cg.nextTmp()
+        if at == "str" { cg.emit(r + " = call double @up_str_to_float(ptr " + av + ")") }
+        else { cg.emit(r + " = sitofp i64 " + av + " to double") }
+        cg.lastType = "float"
+        return r
+    }
+    if name == "sqrt" {
+        av = cg.emitExpr(n.kids[0])
+        fv = cg.coerceFloat(av, cg.lastType)
+        r = cg.nextTmp()
+        cg.emit(r + " = call double @llvm.sqrt.f64(double " + fv + ")")
+        cg.lastType = "float"
+        return r
+    }
+    if name == "abs" {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        r = cg.nextTmp()
+        if at == "float" {
+            cg.emit(r + " = call double @llvm.fabs.f64(double " + av + ")")
+            cg.lastType = "float"
+        } else {
+            neg = cg.nextTmp()
+            sub = cg.nextTmp()
+            cg.emit(neg + " = icmp slt i64 " + av + ", 0")
+            cg.emit(sub + " = sub i64 0, " + av)
+            cg.emit(r + " = select i1 " + neg + ", i64 " + sub + ", i64 " + av)
+            cg.lastType = "int"
+        }
+        return r
+    }
+    if name == "sign" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        if at == "float" {
+            pos = cg.nextTmp()
+            neg = cg.nextTmp()
+            s1 = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(pos + " = fcmp ogt double " + av + ", 0.0")
+            cg.emit(neg + " = fcmp olt double " + av + ", 0.0")
+            cg.emit(s1 + " = select i1 " + neg + ", double -1.0, double 0.0")
+            cg.emit(r + " = select i1 " + pos + ", double 1.0, double " + s1)
+            cg.lastType = "float"
+            return r
+        }
+        pos = cg.nextTmp()
+        neg = cg.nextTmp()
+        s1 = cg.nextTmp()
+        r = cg.nextTmp()
+        cg.emit(pos + " = icmp sgt i64 " + av + ", 0")
+        cg.emit(neg + " = icmp slt i64 " + av + ", 0")
+        cg.emit(s1 + " = select i1 " + neg + ", i64 -1, i64 0")
+        cg.emit(r + " = select i1 " + pos + ", i64 1, i64 " + s1)
+        cg.lastType = "int"
+        return r
+    }
+    if (name == "min" || name == "max") && len(n.kids) >= 2 {
+        a = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        b = cg.emitExpr(n.kids[1])
+        bt = cg.lastType
+        r = cg.nextTmp()
+        if at == "float" || bt == "float" {
+            fa = cg.coerceFloat(a, at)
+            fb = cg.coerceFloat(b, bt)
+            c = cg.nextTmp()
+            op = "olt"
+            if name == "max" { op = "ogt" }
+            cg.emit(c + " = fcmp " + op + " double " + fa + ", " + fb)
+            cg.emit(r + " = select i1 " + c + ", double " + fa + ", double " + fb)
+            cg.lastType = "float"
+            return r
+        }
+        if at == "str" {
+            sc = cg.nextTmp()
+            c = cg.nextTmp()
+            op = "slt"
+            if name == "max" { op = "sgt" }
+            cg.emit(sc + " = call i32 @up_str_cmp(ptr " + a + ", ptr " + b + ")")
+            cg.emit(c + " = icmp " + op + " i32 " + sc + ", 0")
+            cg.emit(r + " = select i1 " + c + ", ptr " + a + ", ptr " + b)
+            cg.lastType = "str"
+            return r
+        }
+        c = cg.nextTmp()
+        op = "slt"
+        if name == "max" { op = "sgt" }
+        cg.emit(c + " = icmp " + op + " i64 " + a + ", " + b)
+        cg.emit(r + " = select i1 " + c + ", i64 " + a + ", i64 " + b)
+        cg.lastType = "int"
+        return r
+    }
+    if name == "clamp" && len(n.kids) == 3 {
+        xv = cg.emitExpr(n.kids[0])
+        xt = cg.lastType
+        lov = cg.emitExpr(n.kids[1])
+        lot = cg.lastType
+        hiv = cg.emitExpr(n.kids[2])
+        hit = cg.lastType
+        if xt == "float" || lot == "float" || hit == "float" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_math_clamp(double " + cg.coerceFloat(xv, xt) + ", double " + cg.coerceFloat(lov, lot) + ", double " + cg.coerceFloat(hiv, hit) + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if xt == "str" {
+            sc1 = cg.nextTmp()
+            b1 = cg.nextTmp()
+            t1 = cg.nextTmp()
+            sc2 = cg.nextTmp()
+            b2 = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(sc1 + " = call i32 @up_str_cmp(ptr " + xv + ", ptr " + lov + ")")
+            cg.emit(b1 + " = icmp slt i32 " + sc1 + ", 0")
+            cg.emit(t1 + " = select i1 " + b1 + ", ptr " + lov + ", ptr " + xv)
+            cg.emit(sc2 + " = call i32 @up_str_cmp(ptr " + t1 + ", ptr " + hiv + ")")
+            cg.emit(b2 + " = icmp sgt i32 " + sc2 + ", 0")
+            cg.emit(r + " = select i1 " + b2 + ", ptr " + hiv + ", ptr " + t1)
+            cg.lastType = "str"
+            return r
+        }
+        c1 = cg.nextTmp()
+        t1 = cg.nextTmp()
+        c2 = cg.nextTmp()
+        r = cg.nextTmp()
+        cg.emit(c1 + " = icmp slt i64 " + xv + ", " + lov)
+        cg.emit(t1 + " = select i1 " + c1 + ", i64 " + lov + ", i64 " + xv)
+        cg.emit(c2 + " = icmp sgt i64 " + t1 + ", " + hiv)
+        cg.emit(r + " = select i1 " + c2 + ", i64 " + hiv + ", i64 " + t1)
+        cg.lastType = "int"
+        return r
+    }
+    return ""
+}
+
+func cgcEmitCallPart4(cg: Codegen, n: Node, name: str) -> str {
+    if (name == "floor" || name == "ceil" || name == "round" || name == "trunc") && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        fv = cg.coerceFloat(av, cg.lastType)
+        r = cg.nextTmp()
+        cg.emit(r + " = call double @up_math_" + name + "(double " + fv + ")")
+        cg.lastType = "float"
+        return r
+    }
+    if name == "pow" && len(n.kids) == 2 {
+        a = cg.emitExpr(n.kids[0])
+        fa = cg.coerceFloat(a, cg.lastType)
+        b = cg.emitExpr(n.kids[1])
+        fb = cg.coerceFloat(b, cg.lastType)
+        r = cg.nextTmp()
+        cg.emit(r + " = call double @up_math_pow(double " + fa + ", double " + fb + ")")
+        cg.lastType = "float"
+        return r
+    }
+    if (name == "is_nan" || name == "is_inf" || name == "is_finite") && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        fv = cg.coerceFloat(av, cg.lastType)
+        r = cg.nextTmp()
+        fnN = "up_math_isnan"
+        if name == "is_inf" { fnN = "up_math_isinf" }
+        else if name == "is_finite" { fnN = "up_math_isfinite" }
+        cg.emit(r + " = call i1 @" + fnN + "(double " + fv + ")")
+        cg.lastType = "bool"
+        return r
+    }
+    if name == "bool" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        if at == "bool" { cg.lastType = "bool"; return av }
+        r = cg.nextTmp()
+        if at == "float" {
+            cg.emit(r + " = fcmp one double " + av + ", 0.0")
+        } else if at == "str" {
+            ln = cg.nextTmp()
+            cg.emit(ln + " = call i64 @up_str_len(ptr " + av + ")")
+            cg.emit(r + " = icmp ne i64 " + ln + ", 0")
+        } else {
+            cg.emit(r + " = icmp ne i64 " + av + ", 0")
+        }
+        cg.lastType = "bool"
+        return r
+    }
+    if name == "chr" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_chr(i64 " + av + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "ord" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_ord(ptr " + av + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "typeof" && len(n.kids) == 1 {
+        cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        cg.lastType = "str"
+        return cg.internStr(at)
+    }
+    if name == "format_float" && len(n.kids) == 2 {
+        a = cg.emitExpr(n.kids[0])
+        fv = cg.coerceFloat(a, cg.lastType)
+        p = cg.emitExpr(n.kids[1])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_format_float(double " + fv + ", i64 " + p + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "hash" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+        r = cg.nextTmp()
+        if at == "str" {
+            cg.emit(r + " = call i64 @up_hash_str(ptr " + av + ")")
+        } else if at == "float" {
+            cg.emit(r + " = call i64 @up_hash_f64(double " + av + ")")
+        } else if at == "bool" {
+            z = cg.nextTmp()
+            cg.emit(z + " = zext i1 " + av + " to i64")
+            cg.emit(r + " = call i64 @up_hash_i64(i64 " + z + ")")
+        } else if at.startsWith("List<") || at.startsWith("Array[") {
+            cg.emit(r + " = call i64 @up_list_hash(i64 " + av + ")")
+        } else if at.startsWith("Map<") || at.startsWith("Set<") {
+            cg.emit(r + " = call i64 @up_gmap_hash(i64 " + av + ")")
+        } else if cg.tc.isTupleType(at) && cg.tc.isHashableType(at) {
+            tclsH = cg.tc.resolveCls(at)
+            cg.emit(r + " = call i64 @up_hash_" + tclsH + "(i64 " + av + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_hash_i64(i64 " + av + ")")
+        }
+        cg.lastType = "int"
+        return r
+    }
+    if name == "cap" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+        r = cg.nextTmp()
+        if at.startsWith("Map<") || at.startsWith("Set<") {
+            cg.emit(r + " = call i64 @up_gmap_cap(i64 " + av + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_list_cap(i64 " + av + ", i32 " + str(n.line) + ", i32 1)")
+        }
+        cg.lastType = "int"
+        return r
+    }
+    if name == "clear" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        if at.startsWith("Map<") || at.startsWith("Set<") {
+            cg.emit("call void @up_gmap_clear(i64 " + av + ")")
+        } else if at == "StrBuf" {
+            cg.emit("call i64 @up_strbuf_clear(i64 " + av + ")")
+        } else {
+            cg.emit("call void @up_list_clear(i64 " + av + ", i32 " + str(n.line) + ", i32 1)")
+        }
+        cg.lastType = "nil"
+        return "0"
+    }
+    return ""
+}
+
+func cgcEmitCallPart5(cg: Codegen, n: Node, name: str) -> str {
+    if name == "copy" && len(n.kids) == 2 {
+        dst = cg.emitExpr(n.kids[0])
+        src = cg.emitExpr(n.kids[1])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_list_copy(i64 " + dst + ", i64 " + src + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "int"
+        return r
+    }
+    if (name == "is_nil" || name == "is_some") && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        r = cg.nextTmp()
+        op = "eq"
+        if name == "is_some" { op = "ne" }
+        if cg.stripOpt(at) == "str" {
+            cg.emit(r + " = icmp " + op + " ptr " + av + ", null")
+        } else {
+            cg.emit(r + " = icmp " + op + " i64 " + av + ", 0")
+        }
+        cg.lastType = "bool"
+        return r
+    }
+    if name == "unwrap_or" && len(n.kids) == 2 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.stripOpt(cg.lastType)
+        dv = cg.emitExpr(n.kids[1])
+        r = cg.nextTmp()
+        c = cg.nextTmp()
+        if at == "str" {
+            cg.emit(c + " = icmp eq ptr " + av + ", null")
+            cg.emit(r + " = select i1 " + c + ", ptr " + dv + ", ptr " + av)
+        } else {
+            cg.emit(c + " = icmp eq i64 " + av + ", 0")
+            if cg.isHeapHandle(at) && !cg.exprIsFresh(n.kids[1]) {
+                lDef = cg.nextLbl("uor_def")
+                lEnd = cg.nextLbl("uor_end")
+                cg.emit("br i1 " + c + ", label %" + lDef + ", label %" + lEnd)
+                cg.body.append(lDef + ":\n")
+                cg.emit("call void @up_mark_shared(i64 " + dv + ")")
+                cg.emit("br label %" + lEnd)
+                cg.body.append(lEnd + ":\n")
+            }
+            cg.emit(r + " = select i1 " + c + ", i64 " + dv + ", i64 " + av)
+        }
+        cg.lastType = at
+        return r
+    }
+    if name == "expect" && len(n.kids) == 2 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.stripOpt(cg.lastType)
+        mv = cg.emitExpr(n.kids[1])
+        r = cg.nextTmp()
+        if at == "str" {
+            cg.emit(r + " = call ptr @up_expect_str(ptr " + av + ", ptr " + mv + ", i32 " + str(n.line) + ", i32 1)")
+        } else {
+            cg.emit(r + " = call i64 @up_expect_handle(i64 " + av + ", ptr " + mv + ", i32 " + str(n.line) + ", i32 1)")
+        }
+        cg.lastType = at
+        return r
+    }
+    if name == "is_frozen" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        if at.startsWith("Frozen<") {
+            cg.lastType = "bool"
+            return "true"
+        }
+        if at.startsWith("List<") || at.startsWith("Array[") {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_list_is_frozen(i64 " + av + ")")
+            cg.lastType = "bool"
+            return r
+        }
+        if at.startsWith("Map<") || at.startsWith("Set<") {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_gmap_is_frozen(i64 " + av + ")")
+            cg.lastType = "bool"
+            return r
+        }
+        cg.lastType = "bool"
+        return "false"
+    }
+    if name == "panic" || name == "fail" || name == "todo" || name == "unreachable" {
+        mp = "@.rt_err_todo"
+        if name == "unreachable" { mp = "@.rt_err_unreach" }
+        if len(n.kids) >= 1 {
+            mp = cg.emitExpr(n.kids[0])
+        }
+        if name == "fail" {
+            cg.emit("call void @up_fail(ptr " + mp + ", i32 " + str(n.line) + ", i32 1)")
+        } else {
+            cg.emit("call void @up_panic(ptr " + mp + ", i32 " + str(n.line) + ", i32 1)")
+        }
+        cg.emit("unreachable")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "sleep" && len(n.kids) == 1 {
+        ms = cg.emitExpr(n.kids[0])
+        cg.emit("call void @up_thread_sleep_ms(i64 " + ms + ")")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "stacktrace" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_stacktrace()")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "write" {
+        for wi in range(len(n.kids)) {
+            if wi > 0 { cg.emit("call void @up_print_space()") }
+            av = cg.emitExpr(n.kids[wi])
+            at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+            if at == "str" { cg.emit("call void @up_print_str(ptr " + av + ")") }
+            else if upIsFloatType(at) { cg.emit("call void @up_print_float(double " + av + ")") }
+            else if at == "Ptr" {
+                pi = cg.nextTmp()
+                cg.emit(pi + " = ptrtoint ptr " + av + " to i64")
+                cg.emit("call void @up_print_int(i64 " + pi + ")")
+            }
+            else if at == "bool" {
+                b8 = cg.nextTmp()
+                cg.emit(b8 + " = zext i1 " + av + " to i8")
+                cg.emit("call void @up_print_bool(i8 " + b8 + ")")
+            } else { cg.emit("call void @up_print_int(i64 " + av + ")") }
+        }
+        cg.lastType = "nil"
+        return "0"
+    }
+    return ""
+}
+
+func cgcEmitCallPart6(cg: Codegen, n: Node, name: str) -> str {
+    if name == "dbg" && len(n.kids) == 1 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+        pfx = cg.internStr("[" + n.file + ":" + str(n.line) + "] ")
+        cg.emit("call void @up_io_eprint(ptr " + pfx + ")")
+        sv = av
+        if at == "str" {
+            sv = av
+        } else if upIsFloatType(at) {
+            sv = cg.nextTmp()
+            cg.emit(sv + " = call ptr @up_float_to_str(double " + av + ")")
+        } else if at == "Ptr" {
+            pi = cg.nextTmp()
+            sv = cg.nextTmp()
+            cg.emit(pi + " = ptrtoint ptr " + av + " to i64")
+            cg.emit(sv + " = call ptr @up_int_to_str(i64 " + pi + ")")
+        } else if at == "bool" {
+            b8 = cg.nextTmp()
+            sv = cg.nextTmp()
+            cg.emit(b8 + " = zext i1 " + av + " to i8")
+            cg.emit(sv + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+        } else {
+            sv = cg.nextTmp()
+            cg.emit(sv + " = call ptr @up_int_to_str(i64 " + av + ")")
+        }
+        cg.emit("call void @up_io_eprintln(ptr " + sv + ")")
+        cg.lastType = at
+        return av
+    }
+    if name == "StrBuf" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_strbuf_new()")
+        cg.lastType = "StrBuf"
+        return r
+    }
+    if name == "Simd" {
+        sCanon = "Simd"
+        if n.s2 != "" {
+            cTmp = upCanonSimdType("Simd<" + n.s2 + ">")
+            if cTmp != "" { sCanon = cTmp }
+        }
+        if sCanon == "Simd" && len(n.kids) == 4 {
+            sa = cg.emitExpr(n.kids[0]); sa = cg.coerceFloat(sa, cg.lastType)
+            sb = cg.emitExpr(n.kids[1]); sb = cg.coerceFloat(sb, cg.lastType)
+            sc0 = cg.emitExpr(n.kids[2]); sc0 = cg.coerceFloat(sc0, cg.lastType)
+            sd = cg.emitExpr(n.kids[3]); sd = cg.coerceFloat(sd, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call <4 x double> @up_simd_make(double " + sa + ", double " + sb + ", double " + sc0 + ", double " + sd + ")")
+            cg.lastType = "Simd"
+            return r
+        }
+        vtyC = cg.llvmTy(sCanon)
+        lanesC = upSimdLanes(sCanon)
+        if len(n.kids) == lanesC {
+            curV = "undef"
+            for li in range(lanesC) {
+                ev = cg.emitExpr(n.kids[li])
+                et = cg.lastType
+                if sCanon == "Simd<f32,8>" || sCanon == "Simd<f32,4>" {
+                    ev = cg.coerceFloat(ev, et)
+                    f32 = cg.nextTmp()
+                    cg.emit(f32 + " = fptrunc double " + ev + " to float")
+                    nv = cg.nextTmp()
+                    cg.emit(nv + " = insertelement " + vtyC + " " + curV + ", float " + f32 + ", i32 " + str(li))
+                    curV = nv
+                } else if sCanon == "Simd<i32,4>" {
+                    i32v = cg.nextTmp()
+                    cg.emit(i32v + " = trunc i64 " + ev + " to i32")
+                    nv = cg.nextTmp()
+                    cg.emit(nv + " = insertelement <4 x i32> " + curV + ", i32 " + i32v + ", i32 " + str(li))
+                    curV = nv
+                } else {
+                    nv = cg.nextTmp()
+                    cg.emit(nv + " = insertelement <4 x i64> " + curV + ", i64 " + ev + ", i32 " + str(li))
+                    curV = nv
+                }
+            }
+            cg.lastType = sCanon
+            return curV
+        }
+    }
+    if name == "Error" && len(n.kids) == 2 {
+        c = cg.emitExpr(n.kids[0])
+        m = cg.emitExpr(n.kids[1])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_err_new(i64 " + c + ", ptr " + m + ")")
+        cg.lastType = "Error"
+        return r
+    }
+    if name == "list_fill" && len(n.kids) == 2 {
+        cnt = cg.emitExpr(n.kids[0])
+        fv = cg.emitExpr(n.kids[1])
+        ft = cg.lastType
+        fv64 = cg.toI64(fv, ft)
+        sc = cg.curScope
+        if sc == "" {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @up_scope_current()")
+        }
+        if cg.isHeapHandle(ft) {
+            cg.emitMarkSharedOrMove(n.kids[1], fv64)
+            gt1 = cg.nextTmp()
+            lsh = cg.nextLbl("lf_sh")
+            lsk = cg.nextLbl("lf_sk")
+            cg.emit(gt1 + " = icmp sgt i64 " + cnt + ", 1")
+            cg.emit("br i1 " + gt1 + ", label %" + lsh + ", label %" + lsk)
+            cg.body.append(lsh + ":\n")
+            cg.emit("call void @up_mark_shared(i64 " + fv64 + ")")
+            cg.emit("br label %" + lsk)
+            cg.body.append(lsk + ":\n")
+            cg.emit("call void @up_promote(i64 " + fv64 + ", i32 " + sc + ")")
+        } else if cg.stripOpt(ft) == "str" {
+            cg.emitStrMarkShared(n.kids[1], fv)
+            cg.emit("call void @up_str_promote(ptr " + fv + ", i32 " + sc + ")")
+        }
+        lh = cg.nextTmp()
+        cg.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + cnt + ", i64 8, i8 " + str(cg.elemKind(ft)) + ", i32 " + str(n.line) + ", i32 1)")
+        fillNode = cg.p.nodes[n.kids[1]]
+        isZeroFill = false
+        if cg.elemKind(ft) == 0 {
+            if fillNode.kind == NodeKind.IntLit && fillNode.s1 == "0" {
+                isZeroFill = true
+            } else if fillNode.kind == NodeKind.BoolLit && fillNode.i1 == 0 {
+                isZeroFill = true
+            } else if fillNode.kind == NodeKind.FloatLit {
+                fs = fillNode.s1
+                if fs == "0.0" || fs == "0.00" || fs == "0.0e0" || fs == "0e0" {
+                    isZeroFill = true
+                }
+            }
+        }
+        if !isZeroFill {
+            lpay = cg.nextTmp()
+            ldp = cg.nextTmp()
+            ldat = cg.nextTmp()
+            cg.emit(lpay + " = call ptr @up_deref_exact(i64 " + lh + ", i32 2147483647, i32 " + str(n.line) + ", i32 1)")
+            cg.emit(ldp + " = getelementptr %UpList, ptr " + lpay + ", i32 0, i32 0")
+            cg.emit(ldat + " = load ptr, ptr " + ldp + ", !tbaa !15")
+            ip = cg.nextTmp()
+            cg.emitAlloca(ip + " = alloca i64")
+            cg.emit("store i64 0, ptr " + ip)
+            lc = cg.nextLbl("lf_c")
+            lb = cg.nextLbl("lf_b")
+            le = cg.nextLbl("lf_e")
+            cg.emit("br label %" + lc)
+            cg.body.append(lc + ":\n")
+            iv = cg.nextTmp()
+            cg.emit(iv + " = load i64, ptr " + ip)
+            cm = cg.nextTmp()
+            cg.emit(cm + " = icmp slt i64 " + iv + ", " + cnt)
+            cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+            cg.body.append(lb + ":\n")
+            ep = cg.nextTmp()
+            cg.emit(ep + " = getelementptr inbounds i64, ptr " + ldat + ", i64 " + iv)
+            cg.emit("store i64 " + fv64 + ", ptr " + ep + ", !tbaa !20")
+            iv2 = cg.nextTmp()
+            cg.emit(iv2 + " = add nuw nsw i64 " + iv + ", 1")
+            cg.emit("store i64 " + iv2 + ", ptr " + ip)
+            cg.emit("br label %" + lc)
+            cg.body.append(le + ":\n")
+        }
+        cg.lastType = "List<" + ft + ">"
+        return lh
+    }
+    return ""
+}
+
+func cgcEmitCallPart7(cg: Codegen, n: Node, name: str) -> str {
+    if name == "clock_ms" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_clock_ms()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "mem_live" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_mem_live()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "mem_freed" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_mem_freed()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "mem_str_live" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_mem_str_live()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "mem_scope_slots" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_mem_scope_slots()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "mem_scope_regions" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_mem_scope_regions()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_scope_top" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_scope_top()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_scope_slots" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_scope_slots(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_scope_strs" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_scope_strs(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_depth" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_depth()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_frame_fn" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_frame_fn(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_frame_file" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_frame_file(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_frame_line" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_frame_line(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_var_count" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_var_count()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_var_name" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_var_name(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_var_type" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_var_type(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_var_kind" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_var_kind(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_var_i64" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_var_i64(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_var_f64" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call double @up_dbg_var_f64(i64 " + a0 + ")")
+        cg.lastType = "float"
+        return r
+    }
+    return ""
+}
+
+func cgcEmitCallPart8(cg: Codegen, n: Node, name: str) -> str {
+    if name == "__udb_var_ptr" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_var_ptr(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_var_extra" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_var_extra(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_get_state" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_get_state(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_set_state" && len(n.kids) == 2 {
+        a0 = cg.emitExpr(n.kids[0])
+        a1 = cg.emitExpr(n.kids[1])
+        cg.emit("call void @up_dbg_set_state(i64 " + a0 + ", i64 " + a1 + ")")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "__udb_get_last_cmd" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_get_last_cmd()")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_set_last_cmd" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        cg.emit("call void @up_dbg_set_last_cmd(ptr " + a0 + ")")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "__udb_bp_add" && len(n.kids) == 4 {
+        a0 = cg.emitExpr(n.kids[0])
+        a1 = cg.emitExpr(n.kids[1])
+        a2 = cg.emitExpr(n.kids[2])
+        a3 = cg.emitExpr(n.kids[3])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_bp_add(ptr " + a0 + ", i64 " + a1 + ", ptr " + a2 + ", ptr " + a3 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_bp_del" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_bp_del(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_bp_clear" {
+        cg.emit("call void @up_dbg_bp_clear()")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "__udb_bp_count" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_bp_count()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_bp_active" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_bp_active(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_bp_line" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_bp_line(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_bp_file" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_bp_file(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_bp_fn" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_bp_fn(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_bp_cond" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_bp_cond(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_bp_hits" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_bp_hits(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_bp_inc_hit" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        cg.emit("call void @up_dbg_bp_inc_hit(i64 " + a0 + ")")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "__udb_wp_add" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_wp_add(ptr " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    return ""
+}
+
+func cgcEmitCallPart9(cg: Codegen, n: Node, name: str) -> str {
+    if name == "__udb_wp_del" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_wp_del(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_wp_count" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_wp_count()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_wp_active" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_wp_active(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_wp_var" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_wp_var(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_wp_last" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_wp_last(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_wp_set_last" && len(n.kids) == 2 {
+        a0 = cg.emitExpr(n.kids[0])
+        a1 = cg.emitExpr(n.kids[1])
+        cg.emit("call void @up_dbg_wp_set_last(i64 " + a0 + ", ptr " + a1 + ")")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "__udb_tr_set" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        cg.emit("call void @up_dbg_tr_set(i64 " + a0 + ")")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "__udb_tr_reset" {
+        cg.emit("call void @up_dbg_tr_reset()")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if name == "__udb_tr_enabled" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_enabled()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_count" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_count()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_dropped" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_dropped()")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_kind" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_kind(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_ts" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_ts(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_fn" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_tr_fn(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_tr_file" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call ptr @up_dbg_tr_file(i64 " + a0 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if name == "__udb_tr_line" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_line(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_depth" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_depth(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_live" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_live(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "__udb_tr_str" && len(n.kids) == 1 {
+        a0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_dbg_tr_str(i64 " + a0 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    return ""
+}
+
+func cgcEmitCallPart10(cg: Codegen, n: Node, name: str) -> str {
+    if name == "map_cap" && len(n.kids) == 1 {
+        mv = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_gmap_cap(i64 " + mv + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if name == "is_alive" {
+        hv = cg.emitExpr(n.kids[0])
+        b8 = cg.nextTmp()
+        cg.emit(b8 + " = call i8 @up_is_alive(i64 " + hv + ")")
+        r = cg.nextTmp()
+        cg.emit(r + " = icmp ne i8 " + b8 + ", 0")
+        cg.lastType = "bool"
+        return r
+    }
+    if name == "weak" {
+        hv = cg.emitExpr(n.kids[0])
+        wt = cg.stripOpt(cg.lastType)
+        cg.lastType = "Weak<" + wt + ">"
+        return hv
+    }
+    if name == "freeze" && len(n.kids) >= 1 {
+        hv = cg.emitExpr(n.kids[0])
+        ft = cg.lastType
+        bt = cg.stripOpt(cg.tc.stripFrozen(ft))
+        if bt.startsWith("Map<") || bt.startsWith("Set<") {
+            cg.emit("call i64 @up_gmap_freeze(i64 " + hv + ")")
+        } else if bt.startsWith("List<") || bt.startsWith("Array[") {
+            cg.emit("call i64 @up_list_freeze(i64 " + hv + ")")
+        }
+        if !ft.startsWith("Frozen<") { ft = "Frozen<" + ft + ">" }
+        cg.lastType = ft
+        return hv
+    }
+    if name == "Error" {
+        r = cg.nextTmp()
+        if len(n.kids) == 1 {
+            m = cg.emitExpr(n.kids[0])
+            cg.emit(r + " = call i64 @up_err_new(i64 -1, ptr " + m + ")")
+        } else {
+            c = cg.emitExpr(n.kids[0])
+            m = cg.emitExpr(n.kids[1])
+            cg.emit(r + " = call i64 @up_err_new(i64 " + c + ", ptr " + m + ")")
+        }
+        cg.lastType = "Error"
+        return r
+    }
+    if name == "take" && len(n.kids) == 1 {
+        argN = cg.p.nodes[n.kids[0]]
+        if argN.kind == NodeKind.Field {
+            obj = cg.emitExpr(argN.a)
+            ot = cg.stripOpt(cg.lastType)
+            tid = cg.tc.clsIds[ot]
+            fl = cg.tc.clsFields[ot]
+            ft = cg.tc.clsFtypes[ot]
+            fidx = 0
+            fty = "int"
+            for fi in range(len(fl)) {
+                if fl[fi] == argN.s1 { fidx = fi; fty = ft[fi]; break }
+            }
+            pay = cg.nextTmp()
+            cg.emit(pay + " = call ptr @up_deref(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            gep = cg.nextTmp()
+            cg.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+            r = cg.nextTmp()
+            lt = cg.llvmTy(fty)
+            cg.emit(r + " = load " + lt + ", ptr " + gep + ", !tbaa !16")
+            # Clear source field to nil/0 without destroying moved handle, and detach into current scope!
+            zeroV = "0"
+            if lt == "ptr" { zeroV = "null" }
+            cg.emit("store " + lt + " " + zeroV + ", ptr " + gep + ", !tbaa !16")
+            if cg.isHeapHandle(fty) {
+                cg.emit("call void @up_take_handle(i64 " + r + ")")
+            } else if cg.stripOpt(fty) == "str" {
+                cg.emit("call void @up_str_demote_if_unique(ptr " + r + ")")
+            }
+            cg.lastType = fty
+            return r
+        }
+        v = cg.emitExpr(n.kids[0])
+        return v
+    }
+    if name == "input" || name == "read_line" {
+        pr = "null"
+        if len(n.kids) > 0 { pr = cg.emitExpr(n.kids[0]) }
+        r = cg.nextTmp()
+        if pr == "null" { cg.emit(r + " = call ptr @up_io_read_line()") }
+        else { cg.emit(r + " = call ptr @up_io_input(ptr " + pr + ")") }
+        cg.lastType = "str"
+        return r
+    }
+    if name == "eprint" {
+        for ei in range(len(n.kids)) {
+            ev = cg.emitExpr(n.kids[ei])
+            et = cg.lastType
+            es = ev
+            if et != "str" {
+                es = cg.nextTmp()
+                if et == "bool" {
+                    b8 = cg.nextTmp()
+                    cg.emit(b8 + " = zext i1 " + ev + " to i8")
+                    cg.emit(es + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+                } else if et == "float" {
+                    cg.emit(es + " = call ptr @up_float_to_str(double " + ev + ")")
+                } else {
+                    cg.emit(es + " = call ptr @up_int_to_str(i64 " + ev + ")")
+                }
+            }
+            if ei + 1 < len(n.kids) {
+                cg.emit("call void @up_io_eprint(ptr " + es + ")")
+                spS = cg.internStr(" ")
+                cg.emit("call void @up_io_eprint(ptr " + spS + ")")
+            } else {
+                cg.emit("call void @up_io_eprintln(ptr " + es + ")")
+            }
+        }
+        cg.lastType = "nil"
+        return "0"
+    }
+    return ""
+}
+
+func cgcEmitCallPart11(cg: Codegen, n: Node, name: str) -> str {
+    if name == "__upFmtSpec" && len(n.kids) >= 2 {
+        av = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        spec = cg.p.nodes[n.kids[1]].s1
+        return cg.emitFmtWithSpec(av, at, spec)
+    }
+    if name == "__upTplFilter" && len(n.kids) >= 4 {
+        sv = cg.emitExpr(n.kids[0])
+        fname = cg.p.nodes[n.kids[1]].s1
+        farg1 = cg.p.nodes[n.kids[2]].s1
+        farg2 = cg.p.nodes[n.kids[3]].s1
+        r = cg.nextTmp()
+        if fname == "upper" {
+            cg.emit(r + " = call ptr @up_str_to_upper(ptr " + sv + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "lower" {
+            cg.emit(r + " = call ptr @up_str_to_lower(ptr " + sv + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "trim" {
+            cg.emit(r + " = call ptr @up_str_trim(ptr " + sv + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "len" {
+            lnT = cg.nextTmp()
+            cg.emit(lnT + " = call i64 @up_str_len(ptr " + sv + ")")
+            cg.emit(r + " = call ptr @up_int_to_str(i64 " + lnT + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "default" {
+            lnT = cg.nextTmp()
+            cg.emit(lnT + " = call i64 @up_str_len(ptr " + sv + ")")
+            isE = cg.nextTmp()
+            cg.emit(isE + " = icmp eq i64 " + lnT + ", 0")
+            defP = cg.internStr(farg1)
+            cg.emit(r + " = select i1 " + isE + ", ptr " + defP + ", ptr " + sv)
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "pad_left" {
+            w = farg1.toInt()
+            chS = farg2
+            if chS == "" { chS = " " }
+            chP = cg.internStr(chS)
+            cg.emit(r + " = call ptr @up_strings_pad_left(ptr " + sv + ", i64 " + str(w) + ", ptr " + chP + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "pad_right" {
+            w = farg1.toInt()
+            chS = farg2
+            if chS == "" { chS = " " }
+            chP = cg.internStr(chS)
+            cg.emit(r + " = call ptr @up_strings_pad_right(ptr " + sv + ", i64 " + str(w) + ", ptr " + chP + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "replace" {
+            oP = cg.internStr(farg1)
+            nP = cg.internStr(farg2)
+            cg.emit(r + " = call ptr @up_str_replace(ptr " + sv + ", ptr " + oP + ", ptr " + nP + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "truncate" {
+            lim = farg1.toInt()
+            cg.emit(r + " = call ptr @up_str_slice(ptr " + sv + ", i64 0, i64 " + str(lim) + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "quote" {
+            qP = cg.internStr("\"")
+            t1 = cg.nextTmp()
+            cg.emit(t1 + " = call ptr @up_str_concat(ptr " + qP + ", ptr " + sv + ")")
+            cg.emit(r + " = call ptr @up_str_concat(ptr " + t1 + ", ptr " + qP + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if fname == "repeat" {
+            cnt = farg1.toInt()
+            cg.emit(r + " = call ptr @up_strings_repeat(ptr " + sv + ", i64 " + str(cnt) + ")")
+            cg.lastType = "str"
+            return r
+        }
+        cg.lastType = "str"
+        return sv
+    }
+    if name == "format" && len(n.kids) >= 1 {
+        fmtNd = cg.p.nodes[n.kids[0]]
+        if fmtNd.kind == NodeKind.StrLit {
+            fmtS = fmtNd.s1
+            acc = ""
+            ai = 1
+            fi = 0
+            fn = len(fmtS)
+            litBuf = StrBuf()
+            while fi < fn {
+                if fmtS[fi] == "{" {
+                    if fi + 1 < fn && fmtS[fi + 1] == "{" {
+                        litBuf.append("{")
+                        fi += 2
+                        continue
+                    }
+                    ej = fi + 1
+                    while ej < fn && fmtS[ej] != "}" { ej += 1 }
+                    if ej < fn {
+                        ls = litBuf.str()
+                        if len(ls) > 0 {
+                            lp = cg.internStr(ls)
+                            if acc == "" { acc = lp }
+                            else {
+                                t1 = cg.nextTmp()
+                                cg.emit(t1 + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + lp + ")")
+                                acc = t1
+                            }
+                            litBuf = StrBuf()
+                        }
+                        ph = fmtS.readN(fi + 1, ej - (fi + 1)).toStr().trim()
+                        spec = ""
+                        if ph.startsWith(":") { spec = ph.readN(1, len(ph) - 1).toStr() }
+                        if ai < len(n.kids) {
+                            av = cg.emitExpr(n.kids[ai])
+                            at = cg.lastType
+                            ai += 1
+                            fs = cg.emitFmtWithSpec(av, at, spec)
+                            if acc == "" { acc = fs }
+                            else {
+                                t2 = cg.nextTmp()
+                                cg.emit(t2 + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + fs + ")")
+                                acc = t2
+                            }
+                        }
+                        fi = ej + 1
+                        continue
+                    }
+                }
+                if fmtS[fi] == "}" && fi + 1 < fn && fmtS[fi + 1] == "}" {
+                    litBuf.append("}")
+                    fi += 2
+                    continue
+                }
+                litBuf.append(fmtS[fi])
+                fi += 1
+            }
+            rem = litBuf.str()
+            if len(rem) > 0 || acc == "" {
+                rp = cg.internStr(rem)
+                if acc == "" { acc = rp }
+                else {
+                    t3 = cg.nextTmp()
+                    cg.emit(t3 + " = call ptr @up_str_concat(ptr " + acc + ", ptr " + rp + ")")
+                    acc = t3
+                }
+            }
+            cg.lastType = "str"
+            return acc
+        }
+    }
+    return ""
+}
+
+func cgcEmitCallPart12(cg: Codegen, n: Node, name: str) -> str {
+    # Class constructor call
+    if cg.tc.clsIds.has(name) {
+        avals = List<str>()
+        atypes = List<str>()
+        allSameScope = cg.curDirectEscape && cg.clsNodeByName.has(name)
+        for i in range(len(n.kids)) {
+            akC = cg.p.nodes[n.kids[i]]
+            if akC.kind == NodeKind.Ident && cg.localConstListLen.has(akC.s1) {
+                cg.localConstListLen.delete(akC.s1)
+            }
+            av = cg.emitExpr(n.kids[i])
+            at = cg.lastType
+            if cg.isHeapHandle(at) {
+                cg.emitMarkSharedOrMove(n.kids[i], av)
+                if allSameScope && cg.p.nodes[n.kids[i]].kind != NodeKind.NilLit && !cg.opt.exprIsDirectFresh(n.kids[i]) {
+                    allSameScope = false
+                }
+            } else if cg.stripOpt(at) == "str" {
+                cg.emitStrMarkShared(n.kids[i], av)
+                allSameScope = false
+            }
+            avals.push(av)
+            atypes.push(at)
+        }
+        # Direct-escape fast inline construction: all handle args already belong to curScope,
+        # so skip up_ctor call, up_deref, up_overwrite, and up_promote completely!
+        if !cg.covEnabled && allSameScope && cg.simpleInitCls.has(name) {
+            cnF = cg.p.nodes[cg.clsNodeByName[name]]
+            hasDeinitF = false
+            for mfi in range(len(cnF.kids)) {
+                if cg.p.nodes[cnF.kids[mfi]].s1 == name + "__deinit" { hasDeinitF = true }
+            }
+            if !hasDeinitF {
+                isArenaF = cg.isWasmArenaCls(name)
+                hF = cg.nextTmp()
+                payF = cg.nextTmp()
+                if isArenaF {
+                    szpF = cg.nextTmp()
+                    sz32F = cg.nextTmp()
+                    h32F = cg.nextTmp()
+                    cg.emit(szpF + " = getelementptr %struct." + name + ", ptr null, i32 1")
+                    cg.emit(sz32F + " = ptrtoint ptr " + szpF + " to i32")
+                    cg.emit(payF + " = call ptr @up_wasm_arena_alloc(i32 " + sz32F + ")")
+                    cg.emit(h32F + " = ptrtoint ptr " + payF + " to i32")
+                    cg.emit(hF + " = zext i32 " + h32F + " to i64")
+                } else {
+                    tidF = cg.tc.clsIds[name]
+                    tnameF = cg.internStr(name)
+                    visF = "null"
+                    if cg.classHasManaged(cnF) { visF = "@up_visit_" + name }
+                    scF = cg.nextTmp()
+                    cg.emit(scF + " = call i32 @up_scope_current()")
+                    szpF = cg.nextTmp()
+                    szF = cg.nextTmp()
+                    cg.emit(szpF + " = getelementptr %struct." + name + ", ptr null, i32 1")
+                    cg.emit(szF + " = ptrtoint ptr " + szpF + " to i64")
+                    arF = cg.nextTmp()
+                    cg.emit(arF + " = call %UpAllocRes @up_alloc_pay(i32 " + scF + ", i32 " + str(tidF) + ", ptr " + tnameF + ", i64 " + szF + ", ptr null, ptr " + visF + ", i32 " + str(n.line) + ", i32 1)")
+                    cg.emit(hF + " = extractvalue %UpAllocRes " + arF + ", 0")
+                    cg.emit(payF + " = extractvalue %UpAllocRes " + arF + ", 1")
+                }
+                inNF = cg.p.nodes[cg.simpleInitCls[name]]
+                blkF = cg.p.nodes[inNF.a]
+                if isArenaF && len(blkF.kids) < len(cnF.tlist) {
+                    szpZ = cg.nextTmp()
+                    sz32Z = cg.nextTmp()
+                    cg.emit(szpZ + " = getelementptr %struct." + name + ", ptr null, i32 1")
+                    cg.emit(sz32Z + " = ptrtoint ptr " + szpZ + " to i32")
+                    cg.emit("call void @llvm.memset.p0.i32(ptr " + payF + ", i8 0, i32 " + sz32Z + ", i1 false)")
+                }
+                for sfi in range(len(blkF.kids)) {
+                    stF = cg.p.nodes[blkF.kids[sfi]]
+                    fidxF = cg.fieldIdx(name, stF.s1)
+                    ftF = cg.fieldTy(name, stF.s1)
+                    rnF = cg.p.nodes[stF.b]
+                    if rnF.kind == NodeKind.NilLit {
+                        if isArenaF {
+                            fpF = cg.nextTmp()
+                            stTyF = cg.storageTy(ftF)
+                            cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                            cg.emit("store " + stTyF + " " + cg.nullValForLlvm(stTyF) + ", ptr " + fpF + ", !tbaa !16")
+                        }
+                        continue
+                    }
+                    if rnF.kind == NodeKind.Ident {
+                        pidxF = -1
+                        for pjf in range(1, len(inNF.slist)) {
+                            if inNF.slist[pjf] == rnF.s1 { pidxF = pjf; break }
+                        }
+                        if pidxF > 0 && pidxF - 1 < len(avals) {
+                            avF = avals[pidxF - 1]
+                            if cg.p.nodes[n.kids[pidxF - 1]].kind == NodeKind.NilLit {
+                                if isArenaF {
+                                    fpF = cg.nextTmp()
+                                    stTyF = cg.storageTy(ftF)
+                                    cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                                    cg.emit("store " + stTyF + " " + cg.nullValForLlvm(stTyF) + ", ptr " + fpF + ", !tbaa !16")
+                                }
+                                continue
+                            }
+                            fpF = cg.nextTmp()
+                            cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                            if cg.stripOpt(ftF) == "bool" {
+                                b8F = cg.nextTmp()
+                                cg.emit(b8F + " = zext i1 " + avF + " to i8")
+                                cg.emit("store i8 " + b8F + ", ptr " + fpF + ", !tbaa !16")
+                            } else if cg.isWasmArenaCls(ftF) {
+                                a32F = cg.nextTmp()
+                                apF = cg.nextTmp()
+                                cg.emit(a32F + " = trunc i64 " + avF + " to i32")
+                                cg.emit(apF + " = inttoptr i32 " + a32F + " to ptr")
+                                cg.emit("store ptr " + apF + ", ptr " + fpF + ", !tbaa !16")
+                            } else if ftF == "float" && atypes[pidxF - 1] == "int" {
+                                ffF = cg.nextTmp()
+                                cg.emit(ffF + " = sitofp i64 " + avF + " to double")
+                                cg.emit("store double " + ffF + ", ptr " + fpF + ", !tbaa !16")
+                            } else {
+                                cg.emit("store " + cg.llvmTy(ftF) + " " + avF + ", ptr " + fpF + ", !tbaa !16")
+                            }
+                        }
+                    } else if rnF.kind == NodeKind.IntLit {
+                        fpF = cg.nextTmp()
+                        cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                        if ftF == "float" { cg.emit("store double " + rnF.s1 + ".0, ptr " + fpF + ", !tbaa !16") }
+                        else { cg.emit("store i64 " + rnF.s1 + ", ptr " + fpF + ", !tbaa !16") }
+                    } else if rnF.kind == NodeKind.FloatLit {
+                        fpF = cg.nextTmp()
+                        cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                        cg.emit("store double " + rnF.s1 + ", ptr " + fpF + ", !tbaa !16")
+                    } else if rnF.kind == NodeKind.BoolLit {
+                        fpF = cg.nextTmp()
+                        cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                        bvF = "0"
+                        if rnF.i1 == 1 || rnF.s1 == "true" { bvF = "1" }
+                        cg.emit("store i8 " + bvF + ", ptr " + fpF + ", !tbaa !16")
+                    } else if rnF.kind == NodeKind.StrLit {
+                        fpF = cg.nextTmp()
+                        cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                        cg.emit("store ptr " + cg.internStr(rnF.s1) + ", ptr " + fpF + ", !tbaa !16")
+                    }
+                }
+                cg.lastType = name
+                return hF
+            }
+        }
+        # Coerce args to constructor/init parameter types if needed
+        r = cg.nextTmp()
+        if cg.tc.cStructs.has(name) && len(avals) == 0 && !cg.tc.fnParamTypes.has(name + "__init") {
+            cg.emit(r + " = call i64 @up_ctor0_" + name + "()")
+            cg.lastType = name
+            return r
+        }
+        cs = StrBuf()
+        cs.append(r + " = call i64 @up_ctor_" + name + "(")
+        for i in range(len(avals)) {
+            if i > 0 { cs.append(", ") }
+            avC = avals[i]
+            at = atypes[i]
+            lt = cg.llvmTy(at)
+            if at == "nil" {
+                lt = "i64"
+                if cg.tc.clsFtypes.has(name) && i < len(cg.tc.clsFtypes[name]) {
+                    lt = cg.llvmTy(cg.tc.clsFtypes[name][i])
+                }
+                avC = cg.nullValForLlvm(lt)
+            }
+            cs.append(lt + " " + avC)
+        }
+        cs.append(")")
+        cg.emit(cs.str())
+        cg.lastType = name
+        return r
+    }
+    return ""
+}
+
+func cgcEmitCallPart13(cg: Codegen, n: Node, name: str) -> str {
+    # User function call
+    avals = List<str>()
+    atypes = List<str>()
+    # Flat stack-inline array call specialization (passes ptr + len directly with zero handle deref)
+    if !cg.splitMode && !cg.curDebugFn && !cg.curTraceFn && !cg.covEnabled && cg.fnNodeByName.has(name) {
+        fPrimM = cg.opt.flatPrimMask(name)
+        fPodM = cg.opt.flatPodMask(name)
+        if fPrimM != 0 || fPodM != 0 {
+            callPrimM = 0
+            callPodM = 0
+            for ai in range(len(n.kids)) {
+                if ai >= 16 { break }
+                akF = cg.p.nodes[n.kids[ai]]
+                if akF.kind == NodeKind.Ident {
+                    if ((fPrimM >> ai) & 1) != 0 && cg.stackPrimPtrs.has(akF.s1) {
+                        callPrimM = callPrimM | (1 << ai)
+                    } else if ((fPodM >> ai) & 1) != 0 && cg.stackPodPtrs.has(akF.s1) {
+                        callPodM = callPodM | (1 << ai)
+                    }
+                }
+            }
+            if callPrimM != 0 || callPodM != 0 {
+                cKey = name + "|" + str(callPrimM) + "|" + str(callPodM)
+                if !cg.flatCloneSeen.has(cKey) {
+                    cg.flatCloneSeen[cKey] = 1
+                    cg.flatCloneQueue.push(cKey)
+                }
+                retTF = "nil"
+                if cg.tc.fnRets.has(name) { retTF = cg.tc.fnRets[name] }
+                csF = StrBuf()
+                resF = "0"
+                cloneSym = "@u_" + name + "__fp" + str(callPrimM) + "_" + str(callPodM)
+                argParts = List<str>()
+                for ai in range(len(n.kids)) {
+                    isPrF = ai < 16 && ((callPrimM >> ai) & 1) != 0
+                    isPdF = ai < 16 && ((callPodM >> ai) & 1) != 0
+                    if isPrF {
+                        vn = cg.p.nodes[n.kids[ai]].s1
+                        argParts.push("ptr " + cg.stackPrimPtrs[vn] + ", i64 " + cg.stackPrimLens[vn])
+                    } else if isPdF {
+                        vn = cg.p.nodes[n.kids[ai]].s1
+                        argParts.push("ptr " + cg.stackPodPtrs[vn] + ", i64 " + cg.stackPodLens[vn])
+                    } else {
+                        av = cg.emitExpr(n.kids[ai])
+                        at = cg.lastType
+                        lt = cg.llvmTy(at)
+                        if at == "nil" { lt = "i64" }
+                        if cg.tc.fnParamTypes.has(name) && ai < len(cg.tc.fnParamTypes[name]) {
+                            expT = cg.llvmTy(cg.tc.fnParamTypes[name][ai])
+                            if at == "nil" {
+                                lt = expT
+                                av = cg.nullValForLlvm(expT)
+                            } else if expT == "double" && lt == "i64" {
+                                av = cg.coerceFloat(av, "int")
+                                lt = "double"
+                            }
+                        }
+                        argParts.push(lt + " " + av)
+                    }
+                }
+                if retTF == "nil" {
+                    csF.append("call void " + cloneSym + "(")
+                } else {
+                    resF = cg.nextTmp()
+                    csF.append(resF + " = call " + cg.llvmTy(retTF) + " " + cloneSym + "(")
+                }
+                for ai in range(len(argParts)) {
+                    if ai > 0 { csF.append(", ") }
+                    csF.append(argParts[ai])
+                }
+                csF.append(")")
+                cg.emit(csF.str())
+                cg.lastType = retTF
+                return resF
+            }
+        }
+    }
+    for i in range(len(n.kids)) {
+        akN = cg.p.nodes[n.kids[i]]
+        if akN.kind == NodeKind.Ident && cg.localConstListLen.has(akN.s1) {
+            cg.localConstListLen.delete(akN.s1)
+        }
+        av = cg.emitExpr(n.kids[i])
+        at = cg.lastType
+        if cg.stripOpt(at) == "str" {
+            cg.emitStrMarkShared(n.kids[i], av)
+        }
+        avals.push(av)
+        atypes.push(at)
+    }
+    # wasm32 quadratic 32-bit leaf fast-path when all args are proven in [0, 20000)
+    if cg.wasmMode && cg.wasmLeaf32.has(name) && len(cg.wasmSmallIntVars) > 0 && len(n.kids) > 0 {
+        allSmall = true
+        for ai in range(len(n.kids)) {
+            ak = cg.p.nodes[n.kids[ai]]
+            if ak.kind != NodeKind.Ident || !cg.wasmSmallIntVars.has(ak.s1) {
+                allSmall = false
+                break
+            }
+        }
+        if allSmall {
+            w32Args = StrBuf()
+            for ai in range(len(avals)) {
+                tr = cg.nextTmp()
+                cg.emit(tr + " = trunc i64 " + avals[ai] + " to i32")
+                if ai > 0 { w32Args.append(", ") }
+                w32Args.append("i32 " + tr)
+            }
+            res32 = cg.nextTmp()
+            cg.emit(res32 + " = call double @u_" + name + "__w32(" + w32Args.str() + ")")
+            cg.lastType = "float"
+            return res32
+        }
+    }
+    retT = "nil"
+    if cg.tc.fnRets.has(name) { retT = cg.tc.fnRets[name] }
+    cs = StrBuf()
+    res = "0"
+    callSym = cg.fnLlvmSym(name)
+    if retT == "nil" {
+        cs.append("call void " + callSym + "(")
+    } else {
+        res = cg.nextTmp()
+        cs.append(res + " = call " + cg.llvmTy(retT) + " " + callSym + "(")
+    }
+    for i in range(len(avals)) {
+        if i > 0 { cs.append(", ") }
+        avCur = avals[i]
+        atCur = atypes[i]
+        lt = cg.llvmTy(atCur)
+        if atCur == "nil" { lt = "i64" }
+        if cg.tc.fnParamTypes.has(name) && i < len(cg.tc.fnParamTypes[name]) {
+            expUpT = cg.tc.fnParamTypes[name][i]
+            expT = cg.llvmTy(expUpT)
+            if atCur == "nil" {
+                lt = expT
+                avCur = cg.nullValForLlvm(expT)
+            } else if cg.tc.isTaggedUnion(expUpT) && expT != lt {
+                avCur = cg.emitPackUnion(avCur, atCur, expUpT)
+                lt = expT
+            } else if expT == "double" && lt == "i64" {
+                avCur = cg.coerceFloat(avCur, "int")
+                lt = "double"
+            }
+        }
+        cs.append(lt + " " + avCur)
+    }
+    cs.append(")")
+    cg.emit(cs.str())
+    cg.lastType = retT
+    return res
+}
+
+func cgcEmitCall(cg: Codegen, n: Node) -> str {
+    if cg.isVarActive(n.s1) && upIsFnType(cg.stripOpt(cg.varTypes[n.s1])) {
+        ft = cg.stripOpt(cg.varTypes[n.s1])
+        closH = cg.nextTmp()
+        cg.emit(closH + " = load i64, ptr " + cg.varPtrs[n.s1])
+        return cg.emitIndirectCall(closH, ft, n.kids, n.line)
+    }
+    name = n.s1
+    if !cg.tc.fnRets.has(name) && !cg.tc.clsFields.has(name) {
+        name = cg.canonName(name)
+    }
+    r1 = cgcEmitCallPart1(cg, n, name)
+    if r1 != "" { return r1 }
+    r2 = cgcEmitCallPart2(cg, n, name)
+    if r2 != "" { return r2 }
+    r3 = cgcEmitCallPart3(cg, n, name)
+    if r3 != "" { return r3 }
+    r4 = cgcEmitCallPart4(cg, n, name)
+    if r4 != "" { return r4 }
+    r5 = cgcEmitCallPart5(cg, n, name)
+    if r5 != "" { return r5 }
+    r6 = cgcEmitCallPart6(cg, n, name)
+    if r6 != "" { return r6 }
+    r7 = cgcEmitCallPart7(cg, n, name)
+    if r7 != "" { return r7 }
+    r8 = cgcEmitCallPart8(cg, n, name)
+    if r8 != "" { return r8 }
+    r9 = cgcEmitCallPart9(cg, n, name)
+    if r9 != "" { return r9 }
+    r10 = cgcEmitCallPart10(cg, n, name)
+    if r10 != "" { return r10 }
+    r11 = cgcEmitCallPart11(cg, n, name)
+    if r11 != "" { return r11 }
+    r12 = cgcEmitCallPart12(cg, n, name)
+    if r12 != "" { return r12 }
+    return cgcEmitCallPart13(cg, n, name)
+}

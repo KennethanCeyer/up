@@ -1,0 +1,1994 @@
+# Self-hosted up compiler: Statement LLVM IR codegen (assignments, branches, loops,
+# pattern matching with ranges/guards/optionals, try/catch, and resource cleanup).
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+
+func cgsEmitVarAssignFast(cg: Codegen, n: Node) -> bool {
+    # Fast-path 1: Escape-analyzed non-escaping local primitive list_fill(n, init) -> stack alloca
+    if !cg.splitMode && !cg.curDebugFn && !cg.curTraceFn && !cg.covEnabled && n.i1 == TokKind.Assign && !cg.isVarActive(n.s1) && cg.opt.isStackPrimList(cg.curFuncName, n.s1) {
+        vnameS = n.s1
+        elemTyS = cg.opt.stackPrimListElem(cg.curFuncName, vnameS)
+        vtS = "List<" + elemTyS + ">"
+        rnS = cg.p.nodes[n.a]
+        cntNode = cg.p.nodes[rnS.kids[0]]
+        initNode = cg.p.nodes[rnS.kids[1]]
+        constN = -1
+        if cntNode.kind == NodeKind.IntLit {
+            constN = cntNode.s1.toInt()
+        } else if cntNode.kind == NodeKind.Ident {
+            if cg.localConstIntVals.has(cntNode.s1) {
+                constN = cg.localConstIntVals[cntNode.s1]
+            } else if cg.tc.constNodes.has(cntNode.s1) {
+                cnVal = cg.p.nodes[cg.tc.constNodes[cntNode.s1]]
+                if cnVal.kind == NodeKind.IntLit { constN = cnVal.s1.toInt() }
+            }
+        }
+        initIsZero = (initNode.kind == NodeKind.IntLit && initNode.s1 == "0") || (initNode.kind == NodeKind.FloatLit && (initNode.s1 == "0.0" || initNode.s1 == "0.00"))
+        bufPtr = ""
+        lenReg = ""
+        maxStackN = 4096
+        if cg.wasmMode { maxStackN = 256 }
+        if constN >= 0 && constN <= maxStackN {
+            arrAlloc = cg.nextTmp()
+            allocCnt = constN
+            if allocCnt == 0 { allocCnt = 1 }
+            cg.emitAlloca(arrAlloc + " = alloca [" + str(allocCnt) + " x i64], align 16")
+            bufPtr = arrAlloc
+            lenReg = str(constN)
+            if constN > 0 {
+                if initIsZero {
+                    zm = cg.nextTmp()
+                    cg.emit(zm + " = call ptr @memset(ptr " + bufPtr + ", i32 0, i64 " + str(constN * 8) + ")")
+                } else {
+                    iv = cg.emitExpr(rnS.kids[1])
+                    it = cg.lastType
+                    if elemTyS == "float" && it == "int" { iv = cg.coerceFloat(iv, it) }
+                    iv64 = cg.toI64(iv, elemTyS)
+                    liA = cg.nextTmp()
+                    cg.emitAlloca(liA + " = alloca i64")
+                    cg.emit("store i64 0, ptr " + liA)
+                    lC = cg.nextLbl("sfill_c")
+                    lB = cg.nextLbl("sfill_b")
+                    lE = cg.nextLbl("sfill_e")
+                    cg.emit("br label %" + lC)
+                    cg.body.append(lC + ":\n")
+                    lv = cg.nextTmp()
+                    lc = cg.nextTmp()
+                    cg.emit(lv + " = load i64, ptr " + liA)
+                    cg.emit(lc + " = icmp slt i64 " + lv + ", " + lenReg)
+                    cg.emit("br i1 " + lc + ", label %" + lB + ", label %" + lE)
+                    cg.body.append(lB + ":\n")
+                    epF = cg.nextTmp()
+                    cg.emit(epF + " = getelementptr inbounds i64, ptr " + bufPtr + ", i64 " + lv)
+                    cg.emit("store i64 " + iv64 + ", ptr " + epF + ", !tbaa !20")
+                    lnxt = cg.nextTmp()
+                    cg.emit(lnxt + " = add nuw nsw i64 " + lv + ", 1")
+                    cg.emit("store i64 " + lnxt + ", ptr " + liA)
+                    cg.emit("br label %" + lC)
+                    cg.body.append(lE + ":\n")
+                }
+            }
+            dumAp = cg.nextTmp()
+            cg.emitAlloca(dumAp + " = alloca i64")
+            cg.emit("store i64 0, ptr " + dumAp)
+            cg.bindVar(vnameS, dumAp, vtS, cg.curScope)
+            cg.stackPrimPtrs[vnameS] = bufPtr
+            cg.stackPrimLens[vnameS] = lenReg
+            cg.hoistListData[vnameS] = bufPtr
+            cg.hoistListLen[vnameS] = lenReg
+            cg.hoistListOrder.push(vnameS)
+            return true
+        }
+    }
+    # Fast-path 2: Escape-analyzed non-escaping local POD class ListLit -> flat [N x %struct.C] stack array
+    if !cg.splitMode && !cg.curDebugFn && !cg.curTraceFn && !cg.covEnabled && n.i1 == TokKind.Assign && !cg.isVarActive(n.s1) && cg.opt.isStackPodList(cg.curFuncName, n.s1) {
+        vnameP = n.s1
+        cnameP = cg.opt.stackPodListCls(cg.curFuncName, vnameP)
+        vtP = "List<" + cnameP + ">"
+        lnP = cg.p.nodes[n.a]
+        cntP = len(lnP.kids)
+        if !cg.flatInitSeen.has(cnameP) {
+            cg.flatInitSeen[cnameP] = 1
+            cg.flatInitQueue.push(cnameP)
+        }
+        podBuf = cg.nextTmp()
+        cg.emitAlloca(podBuf + " = alloca [" + str(cntP) + " x %struct." + cnameP + "], align 16")
+        for pk in range(cntP) {
+            elP = cg.nextTmp()
+            cg.emit(elP + " = getelementptr inbounds [" + str(cntP) + " x %struct." + cnameP + "], ptr " + podBuf + ", i64 0, i64 " + str(pk))
+            callN = cg.p.nodes[lnP.kids[pk]]
+            pArgs = StrBuf()
+            pArgs.append("ptr " + elP)
+            initParamTys = List<str>()
+            if cg.clsNodeByName.has(cnameP) {
+                cnP = cg.p.nodes[cg.clsNodeByName[cnameP]]
+                foundInitP = false
+                for m in range(len(cnP.kids)) {
+                    mnP = cg.p.nodes[cnP.kids[m]]
+                    if mnP.s1 == cnameP + "__init" {
+                        foundInitP = true
+                        for j in range(1, len(mnP.tlist)) { initParamTys.push(mnP.tlist[j]) }
+                        break
+                    }
+                }
+                if !foundInitP {
+                    for j in range(len(cnP.tlist)) { initParamTys.push(cnP.tlist[j]) }
+                }
+            }
+            for ai in range(len(callN.kids)) {
+                av = cg.emitExpr(callN.kids[ai])
+                at = cg.lastType
+                ltA = cg.llvmTy(at)
+                if ai < len(initParamTys) {
+                    expT = cg.llvmTy(initParamTys[ai])
+                    if expT == "double" && ltA == "i64" {
+                        av = cg.coerceFloat(av, "int")
+                        ltA = "double"
+                    }
+                }
+                pArgs.append(", " + ltA + " " + av)
+            }
+            cg.emit("call void @u_" + cnameP + "__init__flat(" + pArgs.str() + ")")
+        }
+        dumApP = cg.nextTmp()
+        cg.emitAlloca(dumApP + " = alloca i64")
+        cg.emit("store i64 0, ptr " + dumApP)
+        cg.bindVar(vnameP, dumApP, vtP, cg.curScope)
+        cg.stackPodPtrs[vnameP] = podBuf
+        cg.stackPodLens[vnameP] = str(cntP)
+        cg.stackPodCls[vnameP] = cnameP
+        cg.hoistListData[vnameP] = podBuf
+        cg.hoistListLen[vnameP] = str(cntP)
+        cg.hoistListOrder.push(vnameP)
+        return true
+    }
+    # Fast-path 3: Alias variable `b = xs[idx]` into a flat stack-inline POD array
+    if n.i1 == TokKind.Assign && n.a >= 0 && cg.p.nodes[n.a].kind == NodeKind.Index {
+        ixN = cg.p.nodes[n.a]
+        if ixN.a >= 0 && cg.p.nodes[ixN.a].kind == NodeKind.Ident && cg.stackPodPtrs.has(cg.p.nodes[ixN.a].s1) {
+            xsName = cg.p.nodes[ixN.a].s1
+            cnameA = cg.stackPodCls[xsName]
+            epA = cg.emitStackPodElemPtr(xsName, ixN.b, n.line)
+            alAp = ""
+            if cg.flatObjAliasAlloca.has(n.s1) {
+                alAp = cg.flatObjAliasAlloca[n.s1]
+            } else {
+                alAp = cg.nextTmp()
+                cg.emitAlloca(alAp + " = alloca ptr")
+                cg.flatObjAliasAlloca[n.s1] = alAp
+            }
+            cg.flatObjAliasCls[n.s1] = cnameA
+            cg.emit("store ptr " + epA + ", ptr " + alAp)
+            if !cg.isVarActive(n.s1) {
+                dumAl = cg.nextTmp()
+                cg.emitAlloca(dumAl + " = alloca i64")
+                cg.emit("store i64 0, ptr " + dumAl)
+                cg.bindVar(n.s1, dumAl, cnameA, cg.curScope)
+            }
+            return true
+        }
+    }
+    return false
+}
+
+func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
+    prevHint = cg.expectedListElemTy
+    if n.s2 != "" && n.s2.startsWith("List<") {
+        cg.expectedListElemTy = cg.listElemTy(n.s2)
+    } else if n.s2 == "" && cg.isVarActive(n.s1) && cg.varTypes.has(n.s1) && cg.varTypes[n.s1].startsWith("List<") {
+        cg.expectedListElemTy = cg.listElemTy(cg.varTypes[n.s1])
+    }
+    rv = cg.emitExpr(n.a)
+    rvOptHas = cg.lastOptHasVal
+    cg.expectedListElemTy = prevHint
+    rt = cg.lastType
+    vname = n.s1
+    if vname == "_" {
+        return
+    }
+    cg.clearRoCacheForVar(vname)
+    if cg.localConstListLen.has(vname) { cg.localConstListLen.delete(vname) }
+    if n.i1 == TokKind.Assign && n.a >= 0 && cg.p.nodes[n.a].kind == NodeKind.IntLit && !cg.isVarActive(vname) {
+        cg.localConstIntVals[vname] = cg.p.nodes[n.a].s1.toInt()
+    } else if cg.localConstIntVals.has(vname) {
+        cg.localConstIntVals.delete(vname)
+    }
+    if n.a >= 0 && cg.p.nodes[n.a].kind == NodeKind.Ident {
+        rhsAlias = cg.p.nodes[n.a].s1
+        if cg.localConstListLen.has(rhsAlias) && !cg.isReadOnlyLocalBorrow(vname, n.a) {
+            cg.localConstListLen.delete(rhsAlias)
+        }
+    }
+    if n.i1 == TokKind.Assign {
+        vt = rt
+        if n.s2 != "" { vt = n.s2 }
+        # Fixed-length Array[T|N] cutting & padding on assignment!
+        if cg.tc.isFixedArray(vt) {
+            fl = cg.tc.arrayFixedLen(vt)
+            et = cg.tc.arrayElemType(vt)
+            ek = cg.elemKind(et)
+            fit = cg.nextTmp()
+            cg.emit(fit + " = call i64 @up_list_fit_array(i64 " + rv + ", i64 " + str(fl) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.p.nodes[n.a].kind == NodeKind.ListLit {
+                cg.emit("call void @up_overwrite(i64 " + rv + ", i64 " + fit + ", i32 0)")
+            }
+            rv = fit
+        }
+        if !cg.isVarActive(vname) {
+            lt = cg.llvmTy(vt)
+            ap = cg.nextTmp()
+            cg.emitAlloca(ap + " = alloca " + lt)
+            cg.bindVar(vname, ap, vt, cg.curScope)
+            if cg.p.nodes[n.a].kind == NodeKind.MethodCall && cg.p.nodes[n.a].s1 == "lock" {
+                cg.varWeakLock[vname] = 1
+            } else {
+                cg.varWeakLock[vname] = 0
+            }
+            if cg.isHeapHandle(vt) && cg.curScope != "" {
+                if cg.varWeakLock[vname] == 1 {
+                    if cg.weakLockNeedsShare(vname) {
+                        cg.emit("call void @up_mark_shared(i64 " + rv + ")")
+                    }
+                    if !cg.exprIsFresh(n.a) {
+                        cg.emit("call void @up_promote(i64 " + rv + ", i32 " + cg.curScope + ")")
+                    }
+                } else if !cg.isReadOnlyLocalBorrow(vname, n.a) {
+                    cg.emitMarkSharedOrMove(n.a, rv)
+                    if !cg.exprIsFresh(n.a) {
+                        cg.emit("call void @up_promote(i64 " + rv + ", i32 " + cg.curScope + ")")
+                    }
+                }
+            } else if cg.stripOpt(vt) == "str" {
+                if rv == "0" || rt == "nil" {
+                    rv = "null"
+                } else if cg.curScope != "" {
+                    rhsKind = cg.p.nodes[n.a].kind
+                    isReadOnlyBorrow = ((rhsKind == NodeKind.Field || rhsKind == NodeKind.Index) && !cg.weakLockNeedsShare(vname)) || cg.isReadOnlyLocalBorrow(vname, n.a)
+                    if !isReadOnlyBorrow {
+                        cg.emitStrMarkShared(n.a, rv)
+                        if !cg.strExprIsLocalOrStatic(n.a) {
+                            cg.emit("call void @up_str_promote(ptr " + rv + ", i32 " + cg.curScope + ")")
+                        }
+                    }
+                }
+            }
+            rv = cg.coerceToType(rv, rt, vt)
+            cg.emit("store " + lt + " " + rv + ", ptr " + ap)
+            if cg.curFuncReadOnly && !cg.wasmMode && !vt.endsWith("?") && cg.tc.clsIds.has(vt) && !cg.tc.cStructs.has(vt) {
+                eTid = cg.tc.clsIds[vt]
+                ePay = cg.nextTmp()
+                cg.emit(ePay + " = call ptr " + cg.derefFn(vt) + "(i64 " + rv + ", i32 " + str(eTid) + ", i32 " + str(n.line) + ", i32 1)")
+                cg.roDerefCache[vname + "|" + vt] = ePay
+            }
+            rhsLn = cg.p.nodes[n.a]
+            if rhsLn.kind == NodeKind.Call && upCanonBuiltin(rhsLn.s1) == "list_fill" && len(rhsLn.kids) >= 2 && cg.isHoistableListType(vt) {
+                szArg = cg.p.nodes[rhsLn.kids[0]]
+                if szArg.kind == NodeKind.IntLit {
+                    cg.localConstListLen[vname] = szArg.s1
+                } else if szArg.kind == NodeKind.Ident && cg.isVarActive(szArg.s1) && cg.varTypes[szArg.s1] == "int" {
+                    kl = cg.nextTmp()
+                    cg.emit(kl + " = load i64, ptr " + cg.varPtrs[szArg.s1])
+                    cg.localConstListLen[vname] = kl
+                }
+            } else if rhsLn.kind == NodeKind.ListLit && cg.isHoistableListType(vt) {
+                cg.localConstListLen[vname] = str(len(rhsLn.kids))
+            }
+            if vt.endsWith("?") && cg.isPrimTy(cg.stripOpt(vt)) {
+                hp = cg.nextTmp()
+                cg.emitAlloca(hp + " = alloca i1")
+                cg.varOptHasPtrs[vname] = hp
+                if rt == "nil" {
+                    cg.emit("store i1 false, ptr " + hp)
+                } else if rvOptHas != "" {
+                    cg.emit("store i1 " + rvOptHas + ", ptr " + hp)
+                } else if !rt.endsWith("?") {
+                    cg.emit("store i1 true, ptr " + hp)
+                } else {
+                    nnOpt = cg.emitIsNonNil(rv, lt)
+                    cg.emit("store i1 " + nnOpt + ", ptr " + hp)
+                }
+            }
+        } else {
+            if cg.localConstListLen.has(vname) { cg.localConstListLen.delete(vname) }
+            ap2 = cg.varPtrs[vname]
+            vt2 = cg.varTypes[vname]
+            vsc = cg.varScopes[vname]
+            rv = cg.coerceToType(rv, rt, vt2)
+            if cg.isHeapHandle(vt2) {
+                isSelfAdv = false
+                rhsN = cg.p.nodes[n.a]
+                if rhsN.kind == NodeKind.Field && rhsN.a >= 0 {
+                    objN = cg.p.nodes[rhsN.a]
+                    if objN.kind == NodeKind.Ident && objN.s1 == vname {
+                        isSelfAdv = true
+                    }
+                }
+                if cg.curScope != "" && !isSelfAdv {
+                    cg.emitMarkSharedOrMove(n.a, rv)
+                }
+                if vsc != "" {
+                    oldv = cg.nextTmp()
+                    cg.emit(oldv + " = load i64, ptr " + ap2)
+                    cg.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + rv + ", i32 " + vsc + ")")
+                }
+            } else if cg.stripOpt(vt2) == "str" {
+                if rv == "0" || rt == "nil" { rv = "null" }
+                if vsc != "" {
+                    rsh = cg.strRhsNeedsClone(n.a)
+                    if rv == "null" { rsh = "0" }
+                    oldStr = cg.nextTmp()
+                    cg.emit(oldStr + " = load ptr, ptr " + ap2)
+                    rv2 = cg.nextTmp()
+                    cg.emit(rv2 + " = call ptr @up_str_overwrite(ptr " + oldStr + ", ptr " + rv + ", i32 " + vsc + ", i1 " + rsh + ")")
+                    rv = rv2
+                }
+            }
+            cg.emit("store " + cg.llvmTy(vt2) + " " + rv + ", ptr " + ap2)
+            if cg.varOptHasPtrs.has(vname) {
+                hp2 = cg.varOptHasPtrs[vname]
+                if rt == "nil" {
+                    cg.emit("store i1 false, ptr " + hp2)
+                } else if rvOptHas != "" {
+                    cg.emit("store i1 " + rvOptHas + ", ptr " + hp2)
+                } else if !rt.endsWith("?") {
+                    cg.emit("store i1 true, ptr " + hp2)
+                } else {
+                    nnOpt2 = cg.emitIsNonNil(rv, cg.llvmTy(vt2))
+                    cg.emit("store i1 " + nnOpt2 + ", ptr " + hp2)
+                }
+            }
+        }
+    } else {
+        ap3 = cg.varPtrs[vname]
+        vt3 = cg.varTypes[vname]
+        vsc3 = cg.varScopes[vname]
+        cur = cg.nextTmp()
+        cg.emit(cur + " = load " + cg.llvmTy(vt3) + ", ptr " + ap3)
+        if vt3 == "float" && rt == "int" { rv = cg.coerceFloat(rv, rt) }
+        nv = cg.emitCompound(n.i1, vt3, cur, rv)
+        if vt3 == "str" && vsc3 != "" {
+            nv2 = cg.nextTmp()
+            cg.emit(nv2 + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + vsc3 + ", i1 0)")
+            nv = nv2
+        }
+        cg.emit("store " + cg.llvmTy(vt3) + " " + nv + ", ptr " + ap3)
+    }
+    return
+}
+
+func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
+    if n.kind == NodeKind.FieldAssign {
+        anF = cg.p.nodes[n.a]
+        ot = ""
+        pay = ""
+        obj = "0"
+        isFlatFieldAssign = false
+        if cg.flatThisPtr != "" && anF.kind == NodeKind.Ident && anF.s1 == "this" {
+            pay = cg.flatThisPtr
+            ot = cg.flatThisCls
+            isFlatFieldAssign = true
+        } else if anF.kind == NodeKind.Ident && cg.flatObjAliasAlloca.has(anF.s1) {
+            pay = cg.nextTmp()
+            cg.emit(pay + " = load ptr, ptr " + cg.flatObjAliasAlloca[anF.s1])
+            ot = cg.flatObjAliasCls[anF.s1]
+            isFlatFieldAssign = true
+        } else if anF.kind == NodeKind.Index && anF.a >= 0 && cg.p.nodes[anF.a].kind == NodeKind.Ident && cg.stackPodPtrs.has(cg.p.nodes[anF.a].s1) {
+            xsF = cg.p.nodes[anF.a].s1
+            pay = cg.emitStackPodElemPtr(xsF, anF.b, n.line)
+            ot = cg.stackPodCls[xsF]
+            isFlatFieldAssign = true
+        }
+        if !isFlatFieldAssign {
+            obj = cg.emitExpr(n.a)
+            otRawA = cg.lastType
+            ot = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(otRawA)))
+            tid = cg.tc.clsIds[ot]
+            if cg.curFuncReadOnly && anF.kind == NodeKind.Ident && cg.isVarActive(anF.s1) {
+                dkF = anF.s1 + "|" + ot
+                if cg.roDerefCache.has(dkF) {
+                    pay = cg.roDerefCache[dkF]
+                } else {
+                    pay = cg.nextTmp()
+                    cg.emit(pay + " = call ptr " + cg.derefFn(otRawA) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                    cg.roDerefCache[dkF] = pay
+                }
+            } else {
+                pay = cg.nextTmp()
+                cg.emit(pay + " = call ptr " + cg.derefFn(otRawA) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            }
+        }
+        fidx = cg.fieldIdx(ot, n.s1)
+        ft = cg.fieldTy(ot, n.s1)
+        ftb = cg.fieldTbaa(fidx)
+        gep = cg.nextTmp()
+        cg.emit(gep + " = getelementptr inbounds %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+        prevFHint = cg.expectedListElemTy
+        if ft.startsWith("List<") { cg.expectedListElemTy = cg.listElemTy(ft) }
+        rv = cg.emitExpr(n.b)
+        cg.expectedListElemTy = prevFHint
+        rt = cg.lastType
+        if ft == "float" && rt == "int" { rv = cg.coerceFloat(rv, rt) }
+        if n.i1 == TokKind.Assign {
+            if cg.tc.cStructs.has(ot) {
+                cv = cg.emitToCStorage(rv, rt, ft)
+                cg.emit("store " + cg.cStorageTy(ft) + " " + cv + ", ptr " + gep + ", " + ftb)
+            } else if cg.isHeapHandle(ft) {
+                osc = cg.nextTmp()
+                cg.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
+                cg.emitMarkSharedOrMove(n.b, rv)
+                oldv = cg.nextTmp()
+                cg.emit(oldv + " = load i64, ptr " + gep + ", " + ftb)
+                cg.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + rv + ", i32 " + osc + ")")
+                cg.emit("store i64 " + rv + ", ptr " + gep + ", " + ftb)
+            } else if cg.stripOpt(ft) == "str" {
+                rshF = cg.strRhsNeedsClone(n.b)
+                osc = cg.nextTmp()
+                cg.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
+                oldStrF = cg.nextTmp()
+                cg.emit(oldStrF + " = load ptr, ptr " + gep + ", " + ftb)
+                rvF = cg.nextTmp()
+                cg.emit(rvF + " = call ptr @up_str_overwrite(ptr " + oldStrF + ", ptr " + rv + ", i32 " + osc + ", i1 " + rshF + ")")
+                cg.emit("store ptr " + rvF + ", ptr " + gep + ", " + ftb)
+            } else if cg.stripOpt(ft) == "bool" {
+                b8 = cg.nextTmp()
+                cg.emit(b8 + " = zext i1 " + rv + " to i8")
+                cg.emit("store i8 " + b8 + ", ptr " + gep + ", " + ftb)
+            } else if cg.isWasmArenaCls(ft) {
+                a32 = cg.nextTmp()
+                ap = cg.nextTmp()
+                cg.emit(a32 + " = trunc i64 " + rv + " to i32")
+                cg.emit(ap + " = inttoptr i32 " + a32 + " to ptr")
+                cg.emit("store ptr " + ap + ", ptr " + gep + ", " + ftb)
+            } else {
+                rv = cg.coerceToType(rv, rt, ft)
+                cg.emit("store " + cg.llvmTy(ft) + " " + rv + ", ptr " + gep + ", " + ftb)
+            }
+        } else {
+            if cg.tc.cStructs.has(ot) {
+                rawC = cg.nextTmp()
+                cg.emit(rawC + " = load " + cg.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
+                cur = cg.emitFromCStorage(rawC, ft)
+                nv = cg.emitCompound(n.i1, ft, cur, rv)
+                cv = cg.emitToCStorage(nv, ft, ft)
+                cg.emit("store " + cg.cStorageTy(ft) + " " + cv + ", ptr " + gep + ", " + ftb)
+            } else {
+                cur = cg.nextTmp()
+                cg.emit(cur + " = load " + cg.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
+                nv = cg.emitCompound(n.i1, ft, cur, rv)
+                if cg.stripOpt(ft) == "str" {
+                    oscC = cg.nextTmp()
+                    cg.emit(oscC + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
+                    nvF = cg.nextTmp()
+                    cg.emit(nvF + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + oscC + ", i1 0)")
+                    nv = nvF
+                }
+                cg.emit("store " + cg.llvmTy(ft) + " " + nv + ", ptr " + gep + ", " + ftb)
+            }
+        }
+        return true
+    }
+    # Index assignment `cont[idx] = val`
+    if n.kind == NodeKind.IndexAssign {
+        cont = cg.emitExpr(n.a)
+        ct = cg.lastType
+        idx = cg.emitExpr(n.b)
+        kt = cg.lastType
+        val = cg.emitExpr(n.c)
+        vt = cg.lastType
+        if ct == "Json" {
+            vb = cg.stripOpt(cg.tc.stripFrozen(vt))
+            if vb == "str" {
+                cg.emit("call i64 @up_json_set_str(i64 " + cont + ", ptr " + idx + ", ptr " + val + ")")
+            } else if upIsIntType(vb) {
+                cg.emit("call i64 @up_json_set_int(i64 " + cont + ", ptr " + idx + ", i64 " + val + ")")
+            } else if upIsFloatType(vb) {
+                cg.emit("call i64 @up_json_set_float(i64 " + cont + ", ptr " + idx + ", double " + val + ")")
+            } else if vb == "bool" {
+                cg.emit("call i64 @up_json_set_bool(i64 " + cont + ", ptr " + idx + ", i1 " + val + ")")
+            } else {
+                cg.emit("call i64 @up_json_set(i64 " + cont + ", ptr " + idx + ", i64 " + val + ")")
+            }
+        } else if ct.startsWith("Map<") {
+            k64 = cg.toI64(idx, kt)
+            v64 = cg.toI64(val, vt)
+            mkt = cg.tc.mapKeyType(ct)
+            mvt = cg.mapValTy(ct)
+            if cg.isHeapHandle(mkt) {
+                cg.emitMarkSharedOrMove(n.b, k64)
+            }
+            if cg.isHeapHandle(mvt) {
+                cg.emitMarkSharedOrMove(n.c, v64)
+            }
+            cg.emit("call i64 @up_gmap_set(i64 " + cont + ", i64 " + k64 + ", i64 " + v64 + ")")
+        } else {
+            et = cg.listElemTy(ct)
+            ep = cg.emitListElemPtr(n.a, cont, n.b, idx, n.line)
+            if n.i1 == TokKind.Assign {
+                if et == "float" && vt == "int" { val = cg.coerceFloat(val, vt) }
+                v64 = cg.toI64(val, et)
+                if cg.isHeapHandle(et) {
+                    lsc = cg.nextTmp()
+                    cg.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
+                    cg.emitMarkSharedOrMove(n.c, v64)
+                    oldv = cg.nextTmp()
+                    cg.emit(oldv + " = load i64, ptr " + ep + ", !tbaa !20")
+                    cg.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + v64 + ", i32 " + lsc + ")")
+                } else if cg.stripOpt(et) == "str" {
+                    rshI = cg.strRhsNeedsClone(n.c)
+                    lsc = cg.nextTmp()
+                    cg.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
+                    oldS64 = cg.nextTmp()
+                    cg.emit(oldS64 + " = load i64, ptr " + ep + ", !tbaa !20")
+                    oldSP = cg.nextTmp()
+                    cg.emit(oldSP + " = inttoptr i64 " + oldS64 + " to ptr")
+                    valI = cg.nextTmp()
+                    cg.emit(valI + " = call ptr @up_str_overwrite(ptr " + oldSP + ", ptr " + val + ", i32 " + lsc + ", i1 " + rshI + ")")
+                    v64 = cg.toI64(valI, et)
+                }
+                cg.emit("store i64 " + v64 + ", ptr " + ep + ", !tbaa !20")
+            } else {
+                cur64 = cg.nextTmp()
+                cg.emit(cur64 + " = load i64, ptr " + ep + ", !tbaa !20")
+                cur = cg.fromI64(cur64, et)
+                nv = cg.emitCompound(n.i1, et, cur, val)
+                if cg.stripOpt(et) == "str" {
+                    lscC = cg.nextTmp()
+                    cg.emit(lscC + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
+                    nvI = cg.nextTmp()
+                    cg.emit(nvI + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + lscC + ", i1 0)")
+                    nv = nvI
+                }
+                nv64 = cg.toI64(nv, et)
+                cg.emit("store i64 " + nv64 + ", ptr " + ep + ", !tbaa !20")
+            }
+        }
+        return true
+    }
+    # `match subject { pat1, pat2 => body ... _ => body }`
+    return false
+}
+
+func cgsEmitMatchStmt(cg: Codegen, n: Node) -> nil {
+    sv = cg.emitExpr(n.a)
+    st = cg.lastType
+    stIsOpt = st.endsWith("?")
+    stNorm = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(st)))
+    lEnd = cg.nextLbl("mend")
+    allTerm = true
+    hasWild = false
+    for i in range(len(n.kids)) {
+        arm = cg.p.nodes[n.kids[i]]
+        hasGuard = arm.b >= 0
+        lBody = cg.nextLbl("marm")
+        lNext = cg.nextLbl("mnxt")
+        if arm.i1 == 1 {
+            if !hasGuard { hasWild = true }
+            cg.emit("br label %" + lBody)
+        } else if arm.i1 == 2 {
+            patB = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(arm.s2)))
+            matchedT = "false"
+            if stIsOpt && patB == "nil" {
+                isNn = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                matchedT = cg.nextTmp()
+                cg.emit(matchedT + " = xor i1 " + isNn + ", true")
+            } else if stIsOpt && stNorm == patB {
+                matchedT = cg.emitIsNonNil(sv, cg.llvmTy(st))
+            } else if cg.tc.isTaggedUnion(stNorm) {
+                tIdxM = cg.tc.unionMemberIdx(stNorm, patB)
+                if tIdxM >= 0 {
+                    tvM = cg.nextTmp()
+                    matchedT = cg.nextTmp()
+                    cg.emit(tvM + " = extractvalue { i8, i64 } " + sv + ", 0")
+                    cg.emit(matchedT + " = icmp eq i8 " + tvM + ", " + str(tIdxM))
+                }
+            } else if (cg.tc.isClassOnlyUnion(stNorm) || cg.tc.clsIds.has(stNorm)) && cg.tc.clsIds.has(patB) {
+                dstTidM = cg.tc.clsIds[patB]
+                matchedT = cg.nextTmp()
+                cg.emit(matchedT + " = call i1 @up_is_handle_type(i64 " + sv + ", i32 " + str(dstTidM) + ")")
+            } else if stNorm == patB {
+                matchedT = "true"
+            }
+            cg.emit("br i1 " + matchedT + ", label %" + lBody + ", label %" + lNext)
+        } else {
+            matched = "false"
+            for k in range(len(arm.kids)) {
+                pNode = cg.p.nodes[arm.kids[k]]
+                cm = cg.nextTmp()
+                if pNode.kind == NodeKind.RangePat {
+                    loV = cg.emitExpr(pNode.a)
+                    hiV = cg.emitExpr(pNode.b)
+                    svI = cg.coerceToLlvm(sv, st, "i64")
+                    cLo = cg.nextTmp()
+                    cHi = cg.nextTmp()
+                    cg.emit(cLo + " = icmp sge i64 " + svI + ", " + loV)
+                    if pNode.i1 == 1 {
+                        cg.emit(cHi + " = icmp sle i64 " + svI + ", " + hiV)
+                    } else {
+                        cg.emit(cHi + " = icmp slt i64 " + svI + ", " + hiV)
+                    }
+                    cg.emit(cm + " = and i1 " + cLo + ", " + cHi)
+                } else if stIsOpt && pNode.kind == NodeKind.NilLit {
+                    isNn2 = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                    cg.emit(cm + " = xor i1 " + isNn2 + ", true")
+                } else {
+                    pv = cg.emitExpr(arm.kids[k])
+                    if stNorm == "str" {
+                        sc = cg.nextTmp()
+                        cg.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                        cg.emit(cm + " = icmp eq i32 " + sc + ", 0")
+                    } else if upIsFloatType(stNorm) {
+                        cg.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
+                    } else {
+                        svC = sv
+                        if stIsOpt { svC = cg.coerceToLlvm(sv, st, cg.llvmTy(stNorm)) }
+                        pvC = cg.coerceToLlvm(pv, cg.lastType, cg.llvmTy(stNorm))
+                        cg.emit(cm + " = icmp eq " + cg.llvmTy(stNorm) + " " + svC + ", " + pvC)
+                    }
+                }
+                if k == 0 {
+                    matched = cm
+                } else {
+                    orv = cg.nextTmp()
+                    cg.emit(orv + " = or i1 " + matched + ", " + cm)
+                    matched = orv
+                }
+            }
+            cg.emit("br i1 " + matched + ", label %" + lBody + ", label %" + lNext)
+        }
+        cg.body.append(lBody + ":\n")
+        cg.terminated = false
+        if arm.i1 == 2 && arm.s1 != "" {
+            cg.pushVarScope()
+            bValM = sv
+            if cg.tc.isTaggedUnion(stNorm) {
+                bValM = cg.emitUnpackUnion(sv, arm.s2)
+            } else if stIsOpt {
+                bValM = cg.coerceToLlvm(sv, st, cg.llvmTy(arm.s2))
+            }
+            bLlvmM = cg.llvmTy(arm.s2)
+            bSlotM = cg.nextTmp()
+            cg.emitAlloca(bSlotM + " = alloca " + bLlvmM)
+            cg.emit("store " + bLlvmM + " " + bValM + ", ptr " + bSlotM)
+            cg.bindVar(arm.s1, bSlotM, arm.s2, cg.curScope)
+            if hasGuard {
+                lGuardOk = cg.nextLbl("mguard")
+                gCond = cg.emitCondBool(arm.b)
+                cg.emit("br i1 " + gCond + ", label %" + lGuardOk + ", label %" + lNext)
+                cg.body.append(lGuardOk + ":\n")
+                cg.terminated = false
+            }
+            cg.emitScopedBlock(arm.a)
+            cg.popVarScope()
+        } else {
+            if hasGuard {
+                lGuardOk2 = cg.nextLbl("mguard")
+                gCond2 = cg.emitCondBool(arm.b)
+                cg.emit("br i1 " + gCond2 + ", label %" + lGuardOk2 + ", label %" + lNext)
+                cg.body.append(lGuardOk2 + ":\n")
+                cg.terminated = false
+            }
+            cg.emitScopedBlock(arm.a)
+        }
+        if !cg.terminated {
+            allTerm = false
+            cg.emit("br label %" + lEnd)
+        }
+        if arm.i1 != 1 || hasGuard {
+            cg.body.append(lNext + ":\n")
+            cg.terminated = false
+        }
+    }
+    if !hasWild {
+        allTerm = false
+        cg.emit("br label %" + lEnd)
+    }
+    if allTerm && hasWild {
+        cg.terminated = true
+    } else {
+        cg.body.append(lEnd + ":\n")
+        cg.terminated = false
+    }
+}
+
+func cgsEmitIfStmt(cg: Codegen, n: Node) -> nil {
+    if n.kind == NodeKind.IfStmt {
+        cond = cg.emitCondBool(n.a)
+        lThen = cg.nextLbl("then")
+        lElse = cg.nextLbl("else")
+        lEnd = cg.nextLbl("endif")
+        if n.c >= 0 {
+            cg.emit("br i1 " + cond + ", label %" + lThen + ", label %" + lElse)
+        } else {
+            cg.emit("br i1 " + cond + ", label %" + lThen + ", label %" + lEnd)
+        }
+        cg.body.append(lThen + ":\n")
+        cg.terminated = false
+        narrowVar = ""
+        prevNarrowTy = ""
+        prevNarrowPtr = ""
+        if n.a >= 0 {
+            cnIf = cg.p.nodes[n.a]
+            if cnIf.kind == NodeKind.IsExpr && cnIf.a >= 0 {
+                vnIf = cg.p.nodes[cnIf.a]
+                if vnIf.kind == NodeKind.Ident && cg.isVarActive(vnIf.s1) {
+                    curTIf = cg.varTypes[vnIf.s1]
+                    curBIf = cg.stripOpt(cg.tc.stripFrozen(curTIf))
+                    tgtBIf = cg.stripOpt(cg.tc.stripFrozen(cnIf.s1))
+                    canNIf = (cg.tc.clsIds.has(curBIf) && cg.tc.clsIds.has(tgtBIf) && cg.tc.isSubclass(tgtBIf, curBIf)) || (curTIf.endsWith("?") && curBIf == tgtBIf) || (cg.tc.isClassOnlyUnion(curBIf) && cg.tc.unionMemberIdx(curBIf, tgtBIf) >= 0)
+                    if canNIf {
+                        narrowVar = vnIf.s1
+                        prevNarrowTy = curTIf
+                        cg.varTypes[narrowVar] = cnIf.s1
+                    } else if cg.tc.isTaggedUnion(curBIf) && cg.tc.unionMemberIdx(curBIf, tgtBIf) >= 0 {
+                        narrowVar = vnIf.s1
+                        prevNarrowTy = curTIf
+                        prevNarrowPtr = cg.varPtrs[narrowVar]
+                        rawUIf = cg.nextTmp()
+                        cg.emit(rawUIf + " = load { i8, i64 }, ptr " + prevNarrowPtr)
+                        unpIf = cg.emitUnpackUnion(rawUIf, cnIf.s1)
+                        nSlotIf = cg.nextTmp()
+                        nLlvmIf = cg.llvmTy(cnIf.s1)
+                        cg.emitAlloca(nSlotIf + " = alloca " + nLlvmIf)
+                        cg.emit("store " + nLlvmIf + " " + unpIf + ", ptr " + nSlotIf)
+                        cg.varPtrs[narrowVar] = nSlotIf
+                        cg.varTypes[narrowVar] = cnIf.s1
+                    }
+                }
+            } else {
+                nnIf = cg.cgCondNonNilNarrowVar(n.a, true)
+                if nnIf != "" && !cg.tc.stmtAssignsVar(n.b, nnIf) {
+                    narrowVar = nnIf
+                    prevNarrowTy = cg.varTypes[nnIf]
+                    cg.varTypes[narrowVar] = cg.tc.stripOpt(prevNarrowTy)
+                }
+            }
+        }
+        cg.emitScopedBlock(n.b)
+        if narrowVar != "" {
+            cg.varTypes[narrowVar] = prevNarrowTy
+            if prevNarrowPtr != "" {
+                cg.varPtrs[narrowVar] = prevNarrowPtr
+            }
+        }
+        thenTerm = cg.terminated
+        if !thenTerm { cg.emit("br label %" + lEnd) }
+        elseTerm = false
+        if n.c >= 0 {
+            cg.body.append(lElse + ":\n")
+            cg.terminated = false
+            eNarrowVar = ""
+            ePrevNarrowTy = ""
+            if n.a >= 0 {
+                nnElse = cg.cgCondNonNilNarrowVar(n.a, false)
+                if nnElse != "" && !cg.tc.stmtAssignsVar(n.c, nnElse) {
+                    eNarrowVar = nnElse
+                    ePrevNarrowTy = cg.varTypes[nnElse]
+                    cg.varTypes[eNarrowVar] = cg.tc.stripOpt(ePrevNarrowTy)
+                }
+            }
+            if cg.p.nodes[n.c].kind == NodeKind.Block {
+                cg.emitScopedBlock(n.c)
+            } else {
+                cg.emitStmt(n.c)
+            }
+            if eNarrowVar != "" {
+                cg.varTypes[eNarrowVar] = ePrevNarrowTy
+            }
+            elseTerm = cg.terminated
+            if !elseTerm { cg.emit("br label %" + lEnd) }
+        }
+        if thenTerm && elseTerm && n.c >= 0 {
+            cg.terminated = true
+        } else {
+            cg.body.append(lEnd + ":\n")
+            cg.terminated = false
+        }
+        return
+    }
+    # `while`
+}
+
+func cgsEmitWhileStmt(cg: Codegen, n: Node) -> nil {
+    if n.kind == NodeKind.WhileStmt {
+        wIvDummy = Map<str, int>()
+        wHoisted = cg.hoistListsBeforeLoop(n.b, n.line, "", wIvDummy)
+        # Fast-path versioning for simple ascending `while iv < bound` shift loops (e.g. `j = i + 1; a[i] = a[j]; i = j`)
+        wCanVer = false
+        wIvName = ""
+        wBoundName = ""
+        wNextVar = ""
+        wVerLists = List<str>()
+        if !cg.inVersionedLoop && !cg.opt.needsBlockScope(n.b) && !cg.loopHasInnerControl(n.b) && cg.loopIsLayoutPure(n.b) && n.a >= 0 {
+            cnW = cg.p.nodes[n.a]
+            if cnW.kind == NodeKind.Binary && cnW.i1 == TokKind.Lt && cnW.a >= 0 && cnW.b >= 0 {
+                lnW = cg.p.nodes[cnW.a]
+                rnW = cg.p.nodes[cnW.b]
+                if lnW.kind == NodeKind.Ident && rnW.kind == NodeKind.Ident && cg.isVarActive(lnW.s1) && cg.isVarActive(rnW.s1) && cg.varTypes[lnW.s1] == "int" && cg.varTypes[rnW.s1] == "int" && lnW.s1 != rnW.s1 {
+                    wIvName = lnW.s1
+                    wBoundName = rnW.s1
+                    blkW = cg.p.nodes[n.b]
+                    # Verify monotonic step: `nextVar = iv + 1; ...; iv = nextVar` (with no other writes to iv/bound/nextVar)
+                    if blkW.kind == NodeKind.Block && len(blkW.kids) >= 2 {
+                        stFirst = cg.p.nodes[blkW.kids[0]]
+                        stLast = cg.p.nodes[blkW.kids[len(blkW.kids) - 1]]
+                        if stFirst.kind == NodeKind.VarAssign && stFirst.i1 == TokKind.Assign && stFirst.s1 != wIvName && stFirst.s1 != wBoundName && stFirst.a >= 0 {
+                            rhs0 = cg.p.nodes[stFirst.a]
+                            if rhs0.kind == NodeKind.Binary && rhs0.i1 == TokKind.Plus && rhs0.a >= 0 && rhs0.b >= 0 {
+                                ra0 = cg.p.nodes[rhs0.a]
+                                rb0 = cg.p.nodes[rhs0.b]
+                                if ra0.kind == NodeKind.Ident && ra0.s1 == wIvName && rb0.kind == NodeKind.IntLit && rb0.s1 == "1" {
+                                    if stLast.kind == NodeKind.VarAssign && stLast.i1 == TokKind.Assign && stLast.s1 == wIvName && stLast.a >= 0 && cg.p.nodes[stLast.a].kind == NodeKind.Ident && cg.p.nodes[stLast.a].s1 == stFirst.s1 {
+                                        wNextVar = stFirst.s1
+                                        okMid = true
+                                        for mwi in range(1, len(blkW.kids) - 1) {
+                                            ms = cg.p.nodes[blkW.kids[mwi]]
+                                            if ms.kind == NodeKind.VarAssign && (ms.s1 == wIvName || ms.s1 == wBoundName || ms.s1 == wNextVar) {
+                                                okMid = false
+                                                break
+                                            }
+                                            if ms.kind != NodeKind.IndexAssign && ms.kind != NodeKind.VarAssign {
+                                                okMid = false
+                                                break
+                                            }
+                                        }
+                                        if okMid {
+                                            for hki in range(len(cg.hoistListOrder)) {
+                                                hk = cg.hoistListOrder[hki]
+                                                if !cg.hoistBoundsVar.has(hk) && cg.countIdentUses(n.b, hk) > 0 {
+                                                    wVerLists.push(hk)
+                                                }
+                                            }
+                                            if len(wVerLists) > 0 { wCanVer = true }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if wCanVer {
+            cg.inVersionedLoop = true
+            lWf = cg.nextLbl("wver_fast")
+            lWs = cg.nextLbl("wver_slow")
+            lWj = cg.nextLbl("wver_join")
+            iv0 = cg.nextTmp()
+            bd0 = cg.nextTmp()
+            cg.emit(iv0 + " = load i64, ptr " + cg.varPtrs[wIvName])
+            cg.emit(bd0 + " = load i64, ptr " + cg.varPtrs[wBoundName])
+            wok = cg.nextTmp()
+            cg.emit(wok + " = icmp sge i64 " + iv0 + ", 0")
+            for wvi in range(len(wVerLists)) {
+                wln = cg.hoistListLen[wVerLists[wvi]]
+                wc1 = cg.nextTmp()
+                wc2 = cg.nextTmp()
+                # Need bound < len so both iv (<= bound - 1) and nextVar = iv + 1 (<= bound) are in [0, len)
+                cg.emit(wc1 + " = icmp slt i64 " + bd0 + ", " + wln)
+                cg.emit(wc2 + " = and i1 " + wok + ", " + wc1)
+                wok = wc2
+            }
+            cg.emit("br i1 " + wok + ", label %" + lWf + ", label %" + lWs)
+
+            # Fast versioned while loop (zero bounds checks!)
+            cg.body.append(lWf + ":\n")
+            cg.terminated = false
+            for wvi in range(len(wVerLists)) {
+                cg.hoistBoundsVar[wVerLists[wvi]] = wIvName
+                cg.hoistNextBoundsVar[wVerLists[wvi]] = wNextVar
+            }
+            lcfW = cg.nextLbl("wcond")
+            lbfW = cg.nextLbl("wbody")
+            cg.emit("br label %" + lcfW)
+            cg.body.append(lcfW + ":\n")
+            condfW = cg.emitExpr(n.a)
+            cg.emit("br i1 " + condfW + ", label %" + lbfW + ", label %" + lWj)
+            cg.body.append(lbfW + ":\n")
+            cg.terminated = false
+            cg.pushVarScope()
+            cg.emitBlockStmts(n.b)
+            if !cg.terminated { cg.emit("br label %" + lcfW) }
+            cg.popVarScope()
+            for wvi in range(len(wVerLists)) {
+                cg.hoistBoundsVar.delete(wVerLists[wvi])
+                cg.hoistNextBoundsVar.delete(wVerLists[wvi])
+            }
+
+            # Slow fallback while loop
+            cg.body.append(lWs + ":\n")
+            cg.terminated = false
+            lcsW = cg.nextLbl("wcond")
+            lbsW = cg.nextLbl("wbody")
+            cg.emit("br label %" + lcsW)
+            cg.body.append(lcsW + ":\n")
+            condsW = cg.emitExpr(n.a)
+            cg.emit("br i1 " + condsW + ", label %" + lbsW + ", label %" + lWj)
+            cg.body.append(lbsW + ":\n")
+            cg.terminated = false
+            cg.pushVarScope()
+            cg.emitBlockStmts(n.b)
+            if !cg.terminated { cg.emit("br label %" + lcsW) }
+            cg.popVarScope()
+
+            cg.body.append(lWj + ":\n")
+            cg.unhoistLists(wHoisted)
+            cg.inVersionedLoop = false
+            cg.terminated = false
+            return
+        }
+        wHintMd = cg.allocLoopHintMd(n)
+        lc = cg.nextLbl("wcond")
+        lb = cg.nextLbl("wbody")
+        le = cg.nextLbl("wend")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        cg.terminated = false
+        cond = cg.emitCondBool(n.a)
+        cg.emit("br i1 " + cond + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        cg.terminated = false
+        prevSc = cg.curScope
+        cg.pushVarScope()
+        iterSc = ""
+        if cg.opt.needsBlockScope(n.b) {
+            iterSc = cg.nextTmp()
+            cg.emit(iterSc + " = call i32 @up_scope_enter()")
+            cg.curScope = iterSc
+        }
+        wCleanBase = len(cg.cleanKind)
+        cg.loopBrk.push(le)
+        cg.loopCont.push(lc)
+        cg.loopScopes.push(iterSc)
+        cg.loopCleanBase.push(wCleanBase)
+        cg.emitBlockStmts(n.b)
+        cg.loopBrk.pop()
+        cg.loopCont.pop()
+        cg.loopScopes.pop()
+        cg.loopCleanBase.pop()
+        if !cg.terminated {
+            cg.emitCleanupsTo(wCleanBase)
+            if iterSc != "" { cg.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
+            cg.emit("br label %" + lc + wHintMd)
+        }
+        cg.truncateCleanups(wCleanBase)
+        cg.popVarScope()
+        cg.curScope = prevSc
+        cg.unhoistLists(wHoisted)
+        cg.body.append(le + ":\n")
+        cg.terminated = false
+        return
+    }
+    # `for` (range, list/array, or str!)
+}
+
+func cgsEmitForVersionedFast(
+    cg: Codegen,
+    n: Node,
+    startV: str,
+    endV: str,
+    lFast: str,
+    lJoin: str,
+    verLists: List<str>,
+    revActive: List<str>,
+    revRaw: Map<str, str>,
+    addActive: List<str>,
+    addRaw: Map<str, str>,
+    useWasmI32Iv: bool,
+    w32Hit: List<int>,
+    w32Outer: List<str>
+) -> nil {
+    # Fast versioned loop: 0 <= start <= iv < end <= L.len (ZERO bounds checks! + i32 induction var on wasm32)
+    cg.body.append(lFast + ":\n")
+    cg.terminated = false
+    for vi in range(len(verLists)) {
+        cg.hoistBoundsVar[verLists[vi]] = n.s1
+    }
+    for ri in range(len(revActive)) {
+        rl = revActive[ri]
+        cg.hoistRevBoundsVar[rl] = revRaw[rl] + "|" + n.s1
+    }
+    for ai in range(len(addActive)) {
+        al = addActive[ai]
+        cg.hoistAddBoundsVar[al] = addRaw[al] + "|" + n.s1
+    }
+    if len(w32Hit) > 0 {
+        cg.wasmSmallIntVars[n.s1] = 1
+        for wi in range(len(w32Outer)) {
+            cg.wasmSmallIntVars[w32Outer[wi]] = 1
+        }
+    }
+    if useWasmI32Iv {
+        st32 = cg.nextTmp()
+        en32 = cg.nextTmp()
+        cg.emit(st32 + " = trunc i64 " + startV + " to i32")
+        cg.emit(en32 + " = trunc i64 " + endV + " to i32")
+        idxPf = cg.nextTmp()
+        cg.emitAlloca(idxPf + " = alloca i32")
+        cg.emit("store i32 " + st32 + ", ptr " + idxPf)
+        cg.pushVarScope()
+        apf = cg.nextTmp()
+        cg.emitAlloca(apf + " = alloca i64")
+        cg.bindVar(n.s1, apf, "int", cg.curScope)
+        vpf = cg.varPtrs[n.s1]
+        lcf = cg.nextLbl("fcond")
+        lbf = cg.nextLbl("fbody")
+        lsf = cg.nextLbl("fstep")
+        cg.emit("br label %" + lcf)
+        cg.body.append(lcf + ":\n")
+        ivf32 = cg.nextTmp()
+        cg.emit(ivf32 + " = load i32, ptr " + idxPf)
+        cmpf = cg.nextTmp()
+        cg.emit(cmpf + " = icmp slt i32 " + ivf32 + ", " + en32)
+        cg.emit("br i1 " + cmpf + ", label %" + lbf + ", label %" + lJoin)
+        cg.body.append(lbf + ":\n")
+        cg.terminated = false
+        ivf64 = cg.nextTmp()
+        cg.emit(ivf64 + " = zext i32 " + ivf32 + " to i64")
+        cg.emit("store i64 " + ivf64 + ", ptr " + vpf)
+        cg.emitBlockStmts(n.c)
+        if !cg.terminated { cg.emit("br label %" + lsf) }
+        cg.body.append(lsf + ":\n")
+        ivf2 = cg.nextTmp()
+        cg.emit(ivf2 + " = load i32, ptr " + idxPf)
+        ivf3 = cg.nextTmp()
+        cg.emit(ivf3 + " = add nuw nsw i32 " + ivf2 + ", 1")
+        cg.emit("store i32 " + ivf3 + ", ptr " + idxPf)
+        cg.emit("br label %" + lcf)
+        cg.popVarScope()
+    } else {
+        idxPf = cg.nextTmp()
+        cg.emitAlloca(idxPf + " = alloca i64")
+        cg.emit("store i64 " + startV + ", ptr " + idxPf)
+        cg.pushVarScope()
+        apf = cg.nextTmp()
+        cg.emitAlloca(apf + " = alloca i64")
+        cg.bindVar(n.s1, apf, "int", cg.curScope)
+        vpf = cg.varPtrs[n.s1]
+        lcf = cg.nextLbl("fcond")
+        lbf = cg.nextLbl("fbody")
+        lsf = cg.nextLbl("fstep")
+        cg.emit("br label %" + lcf)
+        cg.body.append(lcf + ":\n")
+        ivf = cg.nextTmp()
+        cg.emit(ivf + " = load i64, ptr " + idxPf)
+        cmpf = cg.nextTmp()
+        cg.emit(cmpf + " = icmp slt i64 " + ivf + ", " + endV)
+        cg.emit("br i1 " + cmpf + ", label %" + lbf + ", label %" + lJoin)
+        cg.body.append(lbf + ":\n")
+        cg.terminated = false
+        cg.emit("store i64 " + ivf + ", ptr " + vpf)
+        cg.emitBlockStmts(n.c)
+        if !cg.terminated { cg.emit("br label %" + lsf) }
+        cg.body.append(lsf + ":\n")
+        ivf2 = cg.nextTmp()
+        cg.emit(ivf2 + " = load i64, ptr " + idxPf)
+        ivf3 = cg.nextTmp()
+        cg.emit(ivf3 + " = add nuw nsw i64 " + ivf2 + ", 1")
+        cg.emit("store i64 " + ivf3 + ", ptr " + idxPf)
+        cg.emit("br label %" + lcf)
+        cg.popVarScope()
+    }
+    for vi in range(len(verLists)) {
+        cg.hoistBoundsVar.delete(verLists[vi])
+    }
+    for ri in range(len(revActive)) {
+        cg.hoistRevBoundsVar.delete(revActive[ri])
+    }
+    for ai in range(len(addActive)) {
+        cg.hoistAddBoundsVar.delete(addActive[ai])
+    }
+    if len(w32Hit) > 0 {
+        cg.wasmSmallIntVars.delete(n.s1)
+        for wi in range(len(w32Outer)) {
+            cg.wasmSmallIntVars.delete(w32Outer[wi])
+        }
+    }
+
+}
+
+func cgsEmitForVersionedSlow(
+    cg: Codegen,
+    n: Node,
+    startV: str,
+    endV: str,
+    lSlow: str,
+    lJoin: str,
+    fHintMd: str,
+    fHoisted: List<str>,
+    hasSavedRoFor: bool,
+    savedRoFor: Map<str, str>
+) -> nil {
+    # Slow fallback loop: exact original checked semantics
+    if cg.curFuncReadOnly {
+        cg.roDerefCache = Map<str, str>()
+        if hasSavedRoFor {
+            mutVarsS = Map<str, int>()
+            cg.collectAssignedVars(n.c, mutVarsS)
+            mutVarsS[n.s1] = 1
+            sKs = savedRoFor.keys()
+            for ski in range(len(sKs)) {
+                sk = sKs[ski]
+                bp = sk.indexOf("|")
+                vn = sk
+                if bp > 0 { vn = sk.readN(0, bp).toStr() }
+                if !mutVarsS.has(vn) {
+                    cg.roDerefCache[sk] = savedRoFor[sk]
+                }
+            }
+        }
+    }
+    cg.body.append(lSlow + ":\n")
+    cg.terminated = false
+    idxPs = cg.nextTmp()
+    cg.emitAlloca(idxPs + " = alloca i64")
+    cg.emit("store i64 " + startV + ", ptr " + idxPs)
+    cg.pushVarScope()
+    aps = cg.nextTmp()
+    cg.emitAlloca(aps + " = alloca i64")
+    cg.bindVar(n.s1, aps, "int", cg.curScope)
+    vps = cg.varPtrs[n.s1]
+    lcs = cg.nextLbl("fcond")
+    lbs = cg.nextLbl("fbody")
+    lss = cg.nextLbl("fstep")
+    cg.emit("br label %" + lcs)
+    cg.body.append(lcs + ":\n")
+    ivs = cg.nextTmp()
+    cg.emit(ivs + " = load i64, ptr " + idxPs)
+    cmps = cg.nextTmp()
+    cg.emit(cmps + " = icmp slt i64 " + ivs + ", " + endV)
+    cg.emit("br i1 " + cmps + ", label %" + lbs + ", label %" + lJoin)
+    cg.body.append(lbs + ":\n")
+    cg.terminated = false
+    cg.emit("store i64 " + ivs + ", ptr " + vps)
+    cg.emitBlockStmts(n.c)
+    if !cg.terminated { cg.emit("br label %" + lss) }
+    cg.body.append(lss + ":\n")
+    ivs2 = cg.nextTmp()
+    cg.emit(ivs2 + " = load i64, ptr " + idxPs)
+    ivs3 = cg.nextTmp()
+    cg.emit(ivs3 + " = add i64 " + ivs2 + ", 1")
+    cg.emit("store i64 " + ivs3 + ", ptr " + idxPs)
+    cg.emit("br label %" + lcs + fHintMd)
+    cg.popVarScope()
+
+    cg.body.append(lJoin + ":\n")
+    if cg.curFuncReadOnly {
+        if hasSavedRoFor { cg.roDerefCache = savedRoFor }
+        else { cg.roDerefCache = Map<str, str>() }
+    }
+    cg.unhoistLists(fHoisted)
+    cg.inVersionedLoop = false
+    cg.terminated = false
+    return
+}
+
+func cgsEmitForVersioned(
+    cg: Codegen,
+    n: Node,
+    startV: str,
+    endV: str,
+    fHintMd: str,
+    fHoisted: List<str>,
+    hasSavedRoFor: bool,
+    savedRoFor: Map<str, str>,
+    verLists: List<str>,
+    addCands: List<str>,
+    addRaw: Map<str, str>
+) -> nil {
+    cg.inVersionedLoop = true
+    lFast = cg.nextLbl("fver_fast")
+    lSlow = cg.nextLbl("fver_slow")
+    lJoin = cg.nextLbl("fver_join")
+    okCond = cg.nextTmp()
+    cg.emit(okCond + " = icmp sge i64 " + startV + ", 0")
+    for vi in range(len(verLists)) {
+        vln = cg.hoistListLen[verLists[vi]]
+        c1 = cg.nextTmp()
+        c2 = cg.nextTmp()
+        cg.emit(c1 + " = icmp sle i64 " + endV + ", " + vln)
+        cg.emit(c2 + " = and i1 " + okCond + ", " + c1)
+        okCond = c2
+    }
+    addActive = List<str>()
+    for ai in range(len(addCands)) {
+        al = addCands[ai]
+        abvar = addRaw[al]
+        abReg = cg.nextTmp()
+        cg.emit(abReg + " = load i64, ptr " + cg.varPtrs[abvar])
+        aln = cg.hoistListLen[al]
+        ab1 = cg.nextTmp()
+        ab2 = cg.nextTmp()
+        ab3 = cg.nextTmp()
+        ab4 = cg.nextTmp()
+        ab5 = cg.nextTmp()
+        ab6 = cg.nextTmp()
+        ab7 = cg.nextTmp()
+        # 0 <= base <= len AND end <= len - base  =>  0 <= base + start <= base + iv < base + end <= len (overflow-free)
+        cg.emit(ab1 + " = icmp sge i64 " + abReg + ", 0")
+        cg.emit(ab2 + " = icmp sle i64 " + abReg + ", " + aln)
+        cg.emit(ab3 + " = sub i64 " + aln + ", " + abReg)
+        cg.emit(ab4 + " = icmp sle i64 " + endV + ", " + ab3)
+        cg.emit(ab5 + " = and i1 " + ab1 + ", " + ab2)
+        cg.emit(ab6 + " = and i1 " + ab5 + ", " + ab4)
+        cg.emit(ab7 + " = and i1 " + okCond + ", " + ab6)
+        okCond = ab7
+        addActive.push(al)
+    }
+    # Check for reverse indexing `list[base - iv]` inside loop body
+    revRaw = Map<str, str>()
+    revMut = Map<str, int>()
+    cg.collectRevListIdx(n.c, n.s1, revRaw, revMut)
+    revActive = List<str>()
+    for vi in range(len(verLists)) {
+        vl = verLists[vi]
+        if revRaw.has(vl) {
+            bvar = revRaw[vl]
+            if !revMut.has(bvar) {
+                bvReg = cg.nextTmp()
+                cg.emit(bvReg + " = load i64, ptr " + cg.varPtrs[bvar])
+                vln = cg.hoistListLen[vl]
+                rb1 = cg.nextTmp()
+                rb2 = cg.nextTmp()
+                rb3 = cg.nextTmp()
+                rb4 = cg.nextTmp()
+                rb5 = cg.nextTmp()
+                rb6 = cg.nextTmp()
+                # 0 <= base < len AND end <= base + 1  =>  0 <= base - iv <= base < len for 0 <= iv < end
+                cg.emit(rb1 + " = icmp ult i64 " + bvReg + ", " + vln)
+                cg.emit(rb2 + " = add i64 " + bvReg + ", 1")
+                cg.emit(rb3 + " = icmp sle i64 " + endV + ", " + rb2)
+                cg.emit(rb4 + " = and i1 " + rb1 + ", " + rb3)
+                cg.emit(rb5 + " = and i1 " + okCond + ", " + rb4)
+                okCond = rb5
+                revActive.push(vl)
+            }
+        }
+    }
+    # Check for wasm32 quadratic 32-bit leaf calls (`evalA(i, j)`) with small-range guard [0, 20000)
+    w32Outer = List<str>()
+    w32Seen = Map<str, int>()
+    w32Hit = List<int>()
+    if cg.wasmMode && len(cg.wasmLeaf32) > 0 {
+        cg.collectWasmLeaf32Args(n.c, n.s1, w32Outer, w32Seen, w32Hit)
+        if len(w32Hit) > 0 {
+            ec1 = cg.nextTmp()
+            ec2 = cg.nextTmp()
+            cg.emit(ec1 + " = icmp sle i64 " + endV + ", 20000")
+            cg.emit(ec2 + " = and i1 " + okCond + ", " + ec1)
+            okCond = ec2
+            for wi in range(len(w32Outer)) {
+                ovReg = cg.nextTmp()
+                cg.emit(ovReg + " = load i64, ptr " + cg.varPtrs[w32Outer[wi]])
+                oc1 = cg.nextTmp()
+                oc2 = cg.nextTmp()
+                cg.emit(oc1 + " = icmp ult i64 " + ovReg + ", 20000")
+                cg.emit(oc2 + " = and i1 " + okCond + ", " + oc1)
+                okCond = oc2
+            }
+        }
+    }
+    useWasmI32Iv = cg.wasmMode && startV == "0"
+    if useWasmI32Iv {
+        i32c1 = cg.nextTmp()
+        i32c2 = cg.nextTmp()
+        cg.emit(i32c1 + " = icmp sle i64 " + endV + ", 2147483647")
+        cg.emit(i32c2 + " = and i1 " + okCond + ", " + i32c1)
+        okCond = i32c2
+    }
+    cg.emit("br i1 " + okCond + ", label %" + lFast + ", label %" + lSlow)
+
+    cgsEmitForVersionedFast(cg, n, startV, endV, lFast, lJoin, verLists, revActive, revRaw, addActive, addRaw, useWasmI32Iv, w32Hit, w32Outer)
+    cgsEmitForVersionedSlow(cg, n, startV, endV, lSlow, lJoin, fHintMd, fHoisted, hasSavedRoFor, savedRoFor)
+}
+
+func cgsEmitForGenericLoop(
+    cg: Codegen,
+    n: Node,
+    startV: str,
+    endV: str,
+    iterList: str,
+    iterElemT: str,
+    iterIsStr: bool,
+    iterIsMap: bool,
+    iterMapH: str,
+    iterMapKeyT: str,
+    fHintMd: str,
+    fHoisted: List<str>,
+    hasSavedRoFor: bool,
+    savedRoFor: Map<str, str>
+) -> nil {
+    idxP = cg.nextTmp()
+    cg.emitAlloca(idxP + " = alloca i64")
+    cg.emit("store i64 " + startV + ", ptr " + idxP)
+    cg.pushVarScope()
+    if n.s2 != "" {
+        iap = cg.nextTmp()
+        if iterIsMap {
+            cg.emitAlloca(iap + " = alloca " + cg.llvmTy(iterMapKeyT))
+            cg.bindVar(n.s2, iap, iterMapKeyT, cg.curScope)
+        } else {
+            cg.emitAlloca(iap + " = alloca i64")
+            cg.bindVar(n.s2, iap, "int", cg.curScope)
+        }
+    }
+    vt = "int"
+    if n.i1 == 1 {
+        if iterIsMap && n.s2 == "" { vt = iterMapKeyT }
+        else { vt = iterElemT }
+    }
+    ap = cg.nextTmp()
+    cg.emitAlloca(ap + " = alloca " + cg.llvmTy(vt))
+    cg.bindVar(n.s1, ap, vt, cg.curScope)
+    vp = cg.varPtrs[n.s1]
+    lc = cg.nextLbl("fcond")
+    lb = cg.nextLbl("fbody")
+    ls = cg.nextLbl("fstep")
+    le = cg.nextLbl("fend")
+    cg.emit("br label %" + lc)
+    cg.body.append(lc + ":\n")
+    cg.terminated = false
+    iv = cg.nextTmp()
+    cg.emit(iv + " = load i64, ptr " + idxP)
+    cmp = cg.nextTmp()
+    cg.emit(cmp + " = icmp slt i64 " + iv + ", " + endV)
+    cg.emit("br i1 " + cmp + ", label %" + lb + ", label %" + le)
+    cg.body.append(lb + ":\n")
+    cg.terminated = false
+    if iterIsMap {
+        epM = cg.nextTmp()
+        cg.emit(epM + " = call ptr @up_list_elem_ptr_8(i64 " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+        kraw = cg.nextTmp()
+        cg.emit(kraw + " = load i64, ptr " + epM + ", !tbaa !20")
+        kval = cg.fromI64(kraw, iterMapKeyT)
+        if n.s2 != "" {
+            cg.emit("store " + cg.llvmTy(iterMapKeyT) + " " + kval + ", ptr " + cg.varPtrs[n.s2])
+            vraw = cg.nextTmp()
+            cg.emit(vraw + " = call i64 @up_gmap_get(i64 " + iterMapH + ", i64 " + kraw + ")")
+            vval = cg.fromI64(vraw, iterElemT)
+            cg.emit("store " + cg.llvmTy(iterElemT) + " " + vval + ", ptr " + vp)
+        } else {
+            cg.emit("store " + cg.llvmTy(iterMapKeyT) + " " + kval + ", ptr " + vp)
+        }
+    } else {
+        if n.s2 != "" {
+            cg.emit("store i64 " + iv + ", ptr " + cg.varPtrs[n.s2])
+        }
+        if n.i1 == 0 {
+            cg.emit("store i64 " + iv + ", ptr " + vp)
+        } else if iterIsStr {
+            chp = cg.nextTmp()
+            cg.emit(chp + " = call ptr @up_str_char_at(ptr " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.emit("store ptr " + chp + ", ptr " + vp)
+        } else {
+            ep = cg.nextTmp()
+            cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            raw = cg.nextTmp()
+            cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+            ev = cg.fromI64(raw, iterElemT)
+            cg.emit("store " + cg.llvmTy(iterElemT) + " " + ev + ", ptr " + vp)
+        }
+    }
+    prevSc = cg.curScope
+    iterSc = ""
+    if cg.opt.needsBlockScope(n.c) {
+        iterSc = cg.nextTmp()
+        cg.emit(iterSc + " = call i32 @up_scope_enter()")
+        cg.curScope = iterSc
+    }
+    fCleanBase = len(cg.cleanKind)
+    cg.loopBrk.push(le)
+    cg.loopCont.push(ls)
+    cg.loopScopes.push(iterSc)
+    cg.loopCleanBase.push(fCleanBase)
+    cg.emitBlockStmts(n.c)
+    cg.loopBrk.pop()
+    cg.loopCont.pop()
+    cg.loopScopes.pop()
+    cg.loopCleanBase.pop()
+    if !cg.terminated {
+        cg.emitCleanupsTo(fCleanBase)
+        if iterSc != "" { cg.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
+        cg.emit("br label %" + ls)
+    }
+    cg.truncateCleanups(fCleanBase)
+    cg.curScope = prevSc
+    cg.body.append(ls + ":\n")
+    cg.terminated = false
+    iv2 = cg.nextTmp()
+    cg.emit(iv2 + " = load i64, ptr " + idxP)
+    iv3 = cg.nextTmp()
+    cg.emit(iv3 + " = add i64 " + iv2 + ", 1")
+    cg.emit("store i64 " + iv3 + ", ptr " + idxP)
+    cg.emit("br label %" + lc + fHintMd)
+    cg.body.append(le + ":\n")
+    if cg.curFuncReadOnly {
+        if hasSavedRoFor { cg.roDerefCache = savedRoFor }
+        else { cg.roDerefCache = Map<str, str>() }
+    }
+    cg.popVarScope()
+    cg.unhoistLists(fHoisted)
+    cg.terminated = false
+    return
+}
+
+func cgsEmitForStmt(cg: Codegen, n: Node) -> nil {
+    fHintMd = cg.allocLoopHintMd(n)
+    startV = "0"
+    endV = "0"
+    iterList = ""
+    iterIsStr = false
+    iterIsMap = false
+    iterMapH = ""
+    iterMapKeyT = "str"
+    iterElemT = "int"
+    if n.i1 == 0 {
+        if n.a >= 0 { startV = cg.emitExpr(n.a) }
+        endV = cg.emitExpr(n.b)
+    } else {
+        iterList = cg.emitExpr(n.a)
+        itTy = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+        if itTy == "str" {
+            iterIsStr = true
+            iterElemT = "str"
+            endV = cg.nextTmp()
+            cg.emit(endV + " = call i64 @up_str_len(ptr " + iterList + ")")
+        } else if itTy.startsWith("Map<") {
+            iterIsMap = true
+            iterMapH = iterList
+            iterMapKeyT = cg.tc.mapKeyType(itTy)
+            iterElemT = cg.tc.mapValType(itTy)
+            iterList = cg.nextTmp()
+            cg.emit(iterList + " = call i64 @up_gmap_keys(i64 " + iterMapH + ", i64 8)")
+            endV = cg.nextTmp()
+            cg.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+        } else if itTy.startsWith("Set<") {
+            iterElemT = cg.tc.setElemType(itTy)
+            setH = iterList
+            iterList = cg.nextTmp()
+            cg.emit(iterList + " = call i64 @up_gmap_keys(i64 " + setH + ", i64 8)")
+            endV = cg.nextTmp()
+            cg.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+        } else {
+            iterElemT = cg.listElemTy(itTy)
+            endV = cg.nextTmp()
+            cg.emit(endV + " = call i64 @up_list_len(i64 " + iterList + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+        }
+    }
+    fIvIdx = Map<str, int>()
+    fHoisted = List<str>()
+    savedRoFor = Map<str, str>()
+    hasSavedRoFor = false
+    if n.i1 == 0 {
+        fHoisted = cg.hoistListsBeforeLoop(n.c, n.line, n.s1, fIvIdx)
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 {
+            hasSavedRoFor = true
+            mutVars = Map<str, int>()
+            cg.collectAssignedVars(n.c, mutVars)
+            mutVars[n.s1] = 1
+            roKs = cg.roDerefCache.keys()
+            for rki in range(len(roKs)) {
+                rk = roKs[rki]
+                savedRoFor[rk] = cg.roDerefCache[rk]
+                bp = rk.indexOf("|")
+                vn = rk
+                if bp > 0 { vn = rk.readN(0, bp).toStr() }
+                if mutVars.has(vn) {
+                    cg.roDerefCache.delete(rk)
+                }
+            }
+        }
+    }
+    # Check if we can version an innermost pure range loop to eliminate per-iter bounds checks (unlocks AVX2 vectorization!)
+    verLists = List<str>()
+    verSeen = Map<str, int>()
+    addRaw = Map<str, str>()
+    addMut = Map<str, int>()
+    addCands = List<str>()
+    if n.i1 == 0 && !cg.inVersionedLoop && !cg.opt.needsBlockScope(n.c) && !cg.loopHasInnerControl(n.c) {
+        for hi in range(len(fHoisted)) {
+            hvName = fHoisted[hi]
+            if fIvIdx.has(hvName) && !verSeen.has(hvName) {
+                verSeen[hvName] = 1
+                verLists.push(hvName)
+            }
+        }
+        # Always include already-hoisted outer lists directly indexed by n.s1 (including compound arr[j] += expr)
+        if cg.loopIsLayoutPure(n.c) {
+            for hki in range(len(cg.hoistListOrder)) {
+                hk = cg.hoistListOrder[hki]
+                if !cg.hoistBoundsVar.has(hk) && fIvIdx.has(hk) && !verSeen.has(hk) {
+                    verSeen[hk] = 1
+                    verLists.push(hk)
+                }
+            }
+            cg.collectAddListIdx(n.c, n.s1, addRaw, addMut)
+            for hki2 in range(len(cg.hoistListOrder)) {
+                hk2 = cg.hoistListOrder[hki2]
+                if !cg.hoistAddBoundsVar.has(hk2) && addRaw.has(hk2) && !addMut.has(addRaw[hk2]) {
+                    addCands.push(hk2)
+                }
+            }
+        }
+    }
+    # In-place reverse-indexing loops (`arr[base - iv]`) cannot be SIMD-vectorized and
+    # benefit strongly from keeping inline range checks so LLVM can prove small bounds & unroll.
+    if len(verLists) > 0 && len(addCands) == 0 {
+        preRevRaw = Map<str, str>()
+        preRevMut = Map<str, int>()
+        cg.collectRevListIdx(n.c, n.s1, preRevRaw, preRevMut)
+        if len(preRevRaw) > 0 {
+            verLists = List<str>()
+        }
+    }
+    if len(verLists) > 0 || len(addCands) > 0 {
+        cgsEmitForVersioned(cg, n, startV, endV, fHintMd, fHoisted, hasSavedRoFor, savedRoFor, verLists, addCands, addRaw)
+        return
+    }
+    cgsEmitForGenericLoop(cg, n, startV, endV, iterList, iterElemT, iterIsStr, iterIsMap, iterMapH, iterMapKeyT, fHintMd, fHoisted, hasSavedRoFor, savedRoFor)
+}
+
+func cgsEmitControlTailStmt(cg: Codegen, n: Node) -> bool {
+    if n.kind == NodeKind.ReturnStmt {
+        if n.a < 0 || cg.curRet == "nil" {
+            cg.emitCleanupsTo(0)
+            if cg.fnScope != "" {
+                cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
+            }
+            if cg.curTraceFn {
+                cg.emit("call void @up_dbg_leave()")
+            }
+            if cg.traceMode && cg.curIsMainFn {
+                cg.emit("call void @u___udb_trace_flush()")
+            }
+            if cg.dapMode && cg.curIsMainFn {
+                cg.emit("call void @u___udb_dap_finish()")
+            }
+            cg.emit("ret void")
+        } else {
+            rv = cg.emitExpr(n.a)
+            rt = cg.lastType
+            rv = cg.coerceToType(rv, rt, cg.curRet)
+            cg.emitCleanupsTo(0)
+            if cg.fnScope != "" {
+                if cg.isHeapHandle(cg.curRet) {
+                    psc = cg.nextTmp()
+                    cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                    cg.emit("call void @up_promote(i64 " + rv + ", i32 " + psc + ")")
+                } else if cg.stripOpt(cg.curRet) == "str" {
+                    psc = cg.nextTmp()
+                    cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                    cg.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
+                }
+                cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
+            }
+            if cg.curTraceFn {
+                cg.emit("call void @up_dbg_leave()")
+            }
+            if cg.traceMode && cg.curIsMainFn {
+                cg.emit("call void @u___udb_trace_flush()")
+            }
+            cg.emit("ret " + cg.llvmTy(cg.curRet) + " " + rv)
+        }
+        cg.terminated = true
+        return true
+    }
+    if n.kind == NodeKind.BreakStmt {
+        lbBase = cg.loopCleanBase[len(cg.loopCleanBase) - 1]
+        cg.emitCleanupsTo(lbBase)
+        lsc = cg.loopScopes[len(cg.loopScopes) - 1]
+        if lsc != "" { cg.emit("call void @up_scope_exit(i32 " + lsc + ")") }
+        cg.emit("br label %" + cg.loopBrk[len(cg.loopBrk) - 1])
+        cg.terminated = true
+        return true
+    }
+    if n.kind == NodeKind.ContinueStmt {
+        lcBase = cg.loopCleanBase[len(cg.loopCleanBase) - 1]
+        cg.emitCleanupsTo(lcBase)
+        lsc = cg.loopScopes[len(cg.loopScopes) - 1]
+        if lsc != "" { cg.emit("call void @up_scope_exit(i32 " + lsc + ")") }
+        cg.emit("br label %" + cg.loopCont[len(cg.loopCont) - 1])
+        cg.terminated = true
+        return true
+    }
+    if n.kind == NodeKind.ExprStmt {
+        if n.a >= 0 && cg.p.nodes[n.a].kind == NodeKind.StrLit {
+            return true
+        }
+        cg.emitExpr(n.a)
+        return true
+    }
+    # `assert cond [, msg]`
+    if n.kind == NodeKind.AssertStmt {
+        cond = cg.emitExpr(n.a)
+        msg = "null"
+        if n.b >= 0 { msg = cg.emitExpr(n.b) }
+        lok = cg.nextLbl("aok")
+        lfail = cg.nextLbl("afail")
+        cg.emit("br i1 " + cond + ", label %" + lok + ", label %" + lfail)
+        cg.body.append(lfail + ":\n")
+        cg.emit("call void @up_assert_fail(ptr " + msg + ", i32 " + str(n.i1) + ", i32 " + str(n.col) + ")")
+        cg.emit("unreachable")
+        cg.body.append(lok + ":\n")
+        return true
+    }
+    # `try { ... } catch e { ... } [finally { ... }]`
+    return false
+}
+
+func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
+    if n.kind == NodeKind.TryCatch {
+        if !cg.curTraceFn && !cg.curDebugFn && !cg.opt.nodeMayThrow(n.a) {
+            cg.emitScopedBlock(n.a)
+            if !cg.terminated && n.c >= 0 {
+                cg.emitScopedBlock(n.c)
+            }
+            return true
+        }
+        savedDbgDepth = ""
+        if cg.curTraceFn {
+            savedDbgDepth = cg.nextTmp()
+            cg.emit(savedDbgDepth + " = call i64 @up_dbg_depth()")
+        }
+        jb = cg.nextTmp()
+        cg.emit(jb + " = call ptr @up_try_push()")
+        lTry = cg.nextLbl("try_body")
+        lCat = cg.nextLbl("try_catch")
+        lFin = cg.nextLbl("try_end")
+        if cg.wasmMode {
+            cg.emit("br label %" + lTry)
+        } else {
+            sj = cg.nextTmp()
+            cg.emit(sj + " = call i32 @_setjmp(ptr " + jb + ") returns_twice")
+            isTry = cg.nextTmp()
+            cg.emit(isTry + " = icmp eq i32 " + sj + ", 0")
+            cg.emit("br i1 " + isTry + ", label %" + lTry + ", label %" + lCat)
+        }
+        cg.body.append(lTry + ":\n")
+        cg.terminated = false
+        tryCleanBase = len(cg.cleanKind)
+        cg.pushCleanup(3, n.c, 0, "", "")
+        if cg.wasmMode { cg.wasmCatchStack.push(lCat) }
+        cg.emitScopedBlock(n.a)
+        if cg.wasmMode { _ = cg.wasmCatchStack.pop() }
+        cg.truncateCleanups(tryCleanBase)
+        if !cg.terminated {
+            if cg.wasmMode {
+                wex = cg.nextTmp()
+                cg.emit(wex + " = call i1 @up_wasm_exc_check()")
+                lNoEx = cg.nextLbl("try_noex")
+                cg.emit("br i1 " + wex + ", label %" + lCat + ", label %" + lNoEx)
+                cg.body.append(lNoEx + ":\n")
+            }
+            cg.emit("call void @up_try_pop()")
+            cg.emit("br label %" + lFin)
+        }
+        cg.body.append(lCat + ":\n")
+        cg.terminated = false
+        if savedDbgDepth != "" {
+            cg.emit("call void @up_dbg_unwind_to(i64 " + savedDbgDepth + ")")
+        }
+        if cg.wasmMode {
+            cg.emit("call void @up_wasm_exc_clear()")
+        }
+        prevCatSc = cg.curScope
+        catCleanBase = len(cg.cleanKind)
+        if n.c >= 0 { cg.pushCleanup(4, n.c, 0, "", "") }
+        cg.pushVarScope()
+        catSc = cg.nextTmp()
+        cg.emit(catSc + " = call i32 @up_scope_enter()")
+        cg.curScope = catSc
+        eh = cg.nextTmp()
+        cg.emit(eh + " = call i64 @up_exc_take_error()")
+        if n.s1 != "" {
+            ap = cg.nextTmp()
+            cg.emitAlloca(ap + " = alloca i64")
+            cg.bindVar(n.s1, ap, "Error", catSc)
+            cg.emit("store i64 " + eh + ", ptr " + ap)
+        }
+        if n.b >= 0 { cg.emitBlockStmts(n.b) }
+        if !cg.terminated {
+            catOutBase = catCleanBase
+            if n.c >= 0 { catOutBase = catCleanBase + 1 }
+            cg.emitCleanupsTo(catOutBase)
+            cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
+            cg.emit("br label %" + lFin)
+        }
+        cg.truncateCleanups(catCleanBase)
+        cg.popVarScope()
+        cg.curScope = prevCatSc
+        cg.body.append(lFin + ":\n")
+        cg.terminated = false
+        if n.c >= 0 { cg.emitScopedBlock(n.c) }
+        return true
+    }
+    # `throw expr`
+    if n.kind == NodeKind.ThrowStmt {
+        ev = cg.emitExpr(n.a)
+        et = cg.lastType
+        if et == "str" {
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ev + ", i32 " + str(n.line) + ", i32 1)")
+        } else {
+            cg.emit("call void @up_throw_error(i64 " + ev + ", i32 " + str(n.line) + ", i32 1)")
+        }
+        if cg.wasmMode {
+            cg.emitWasmUnwindReturn()
+        } else {
+            cg.emit("unreachable")
+        }
+        cg.terminated = true
+        return true
+    }
+    # `drop expr`
+    if n.kind == NodeKind.DropStmt {
+        hv = cg.emitExpr(n.a)
+        cg.emit("call void @up_down_handle(i64 " + hv + ", i32 " + str(n.line) + ", i32 1)")
+        return true
+    }
+    # Multi-assign `c1, c2 = (t1, t2).down_all()` or `c1, c2 = down_all(t1, t2)`
+    return false
+}
+
+func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
+    if n.kind == NodeKind.MultiAssign {
+        rhs = cg.p.nodes[n.a]
+        isDownAllMethod = (rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all")
+        isDownAllCall = (rhs.kind == NodeKind.Call && upCanonBuiltin(rhs.s1) == "down_all")
+        if isDownAllMethod || isDownAllCall {
+            flowKids = rhs.kids
+            if isDownAllMethod { flowKids = cg.p.nodes[rhs.a].kids }
+            fvs = List<str>()
+            rets = List<str>()
+            # 1. Evaluate and join EVERY sibling flow first so partial failures never leak or accumulate unjoined tasks
+            for i in range(len(flowKids)) {
+                fv = cg.emitExpr(flowKids[i])
+                ft = cg.lastType
+                retT = "int"
+                if ft.startsWith("UpFlow<") { retT = ft.readN(7, len(ft) - 8).toStr() }
+                fvs.push(fv)
+                rets.push(retT)
+            }
+            for i in range(len(fvs)) {
+                cg.emit("call void @up_task_join_base(ptr " + fvs[i] + ", i32 " + str(n.line) + ", i32 1)")
+            }
+            # 2. Detect first error across all joined flows
+            errBox = "null"
+            for i in range(len(fvs)) {
+                ef = cg.nextTmp()
+                ec = cg.nextTmp()
+                isNull = cg.nextTmp()
+                takeErr = cg.nextTmp()
+                nxtErr = cg.nextTmp()
+                cg.emit(ef + " = getelementptr %UpTaskBase, ptr " + fvs[i] + ", i32 0, i32 3")
+                ev = cg.nextTmp()
+                cg.emit(ev + " = load i8, ptr " + ef)
+                cg.emit(ec + " = icmp ne i8 " + ev + ", 0")
+                cg.emit(isNull + " = icmp eq ptr " + errBox + ", null")
+                cg.emit(takeErr + " = and i1 " + isNull + ", " + ec)
+                cg.emit(nxtErr + " = select i1 " + takeErr + ", ptr " + fvs[i] + ", ptr " + errBox)
+                errBox = nxtErr
+            }
+            hasAnyErr = cg.nextTmp()
+            lFailAll = cg.nextLbl("da_err")
+            lOkAll = cg.nextLbl("da_ok")
+            cg.emit(hasAnyErr + " = icmp ne ptr " + errBox + ", null")
+            cg.emit("br i1 " + hasAnyErr + ", label %" + lFailAll + ", label %" + lOkAll)
+            cg.body.append(lFailAll + ":\n")
+            # Discard every flow in the batch (frees unclaimed string results + marks consumed=1 for O(1) reaping)
+            for i in range(len(fvs)) {
+                cg.emit("call void @up_flow_discard(ptr " + fvs[i] + ")")
+            }
+            cg.emit("call void @up_flow_assert_ok(ptr " + errBox + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("unreachable")
+            cg.body.append(lOkAll + ":\n")
+            # 3. All flows succeeded: extract results and bind variables
+            for i in range(len(fvs)) {
+                fv = fvs[i]
+                retT = rets[i]
+                val = "0"
+                if retT == "str" {
+                    val = cg.nextTmp()
+                    cg.emit(val + " = call ptr @up_flow_take_str(ptr " + fv + ")")
+                } else {
+                    r64 = cg.nextTmp()
+                    cg.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
+                    val = cg.fromI64(r64, retT)
+                }
+                vname = n.slist[i]
+                cg.clearRoCacheForVar(vname)
+                if cg.localConstListLen.has(vname) { cg.localConstListLen.delete(vname) }
+                if !cg.isVarActive(vname) {
+                    ap = cg.nextTmp()
+                    cg.emitAlloca(ap + " = alloca " + cg.llvmTy(retT))
+                    cg.bindVar(vname, ap, retT, cg.curScope)
+                } else if cg.stripOpt(retT) == "str" && cg.varScopes[vname] != "" {
+                    cg.emit("call void @up_str_promote(ptr " + val + ", i32 " + cg.varScopes[vname] + ")")
+                }
+                cg.emit("store " + cg.llvmTy(retT) + " " + val + ", ptr " + cg.varPtrs[vname])
+            }
+        } else {
+            # Tuple destructuring: `a, b = tupExpr`
+            tv = cg.emitExpr(n.a)
+            tt = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+            if cg.tc.isTupleType(tt) {
+                tcls = cg.tc.resolveCls(tt)
+                tid = cg.tc.clsIds[tcls]
+                pay = cg.nextTmp()
+                cg.emit(pay + " = call ptr " + cg.derefFn(tcls) + "(i64 " + tv + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                ets = cg.tc.tupleElemTypes(tt)
+                for i in range(len(n.slist)) {
+                    et = "int"
+                    if i < len(ets) { et = ets[i] }
+                    gep = cg.nextTmp()
+                    cg.emit(gep + " = getelementptr %struct." + tcls + ", ptr " + pay + ", i32 0, i32 " + str(i))
+                    val = ""
+                    if cg.stripOpt(et) == "bool" {
+                        b8 = cg.nextTmp()
+                        val = cg.nextTmp()
+                        cg.emit(b8 + " = load i8, ptr " + gep + ", !tbaa !16")
+                        cg.emit(val + " = icmp ne i8 " + b8 + ", 0")
+                    } else {
+                        val = cg.nextTmp()
+                        cg.emit(val + " = load " + cg.llvmTy(et) + ", ptr " + gep + ", !tbaa !16")
+                    }
+                    vname = n.slist[i]
+                    cg.clearRoCacheForVar(vname)
+                    if cg.localConstListLen.has(vname) { cg.localConstListLen.delete(vname) }
+                    if !cg.isVarActive(vname) {
+                        ap = cg.nextTmp()
+                        cg.emitAlloca(ap + " = alloca " + cg.llvmTy(et))
+                        cg.bindVar(vname, ap, et, cg.curScope)
+                    }
+                    if cg.isHeapHandle(et) && cg.curScope != "" {
+                        cg.emit("call void @up_mark_shared(i64 " + val + ")")
+                        cg.emit("call void @up_promote(i64 " + val + ", i32 " + cg.curScope + ")")
+                    } else if cg.stripOpt(et) == "str" && cg.curScope != "" {
+                        cg.emit("call void @up_str_mark_shared(ptr " + val + ")")
+                        cg.emit("call void @up_str_promote(ptr " + val + ", i32 " + cg.curScope + ")")
+                    }
+                    cg.emit("store " + cg.llvmTy(et) + " " + val + ", ptr " + cg.varPtrs[vname])
+                }
+            }
+        }
+        return
+    }
+    # `out` (LIFO deferred cleanup on block exit) & `with` (scoped binding + guaranteed close())
+    cgsEmitOutWithStmt(cg, n)
+}
+
+func cgsEmitOutWithStmt(cg: Codegen, n: Node) -> nil {
+    if n.kind == NodeKind.OutStmt {
+        cg.pushCleanup(1, n.a, n.i1, "", "")
+        return
+    }
+    if n.kind == NodeKind.WithStmt {
+        prevWSc = cg.curScope
+        wBase = len(cg.cleanKind)
+        cg.pushVarScope()
+        wSc = cg.nextTmp()
+        cg.emit(wSc + " = call i32 @up_scope_enter()")
+        cg.curScope = wSc
+        rv = cg.emitExpr(n.a)
+        rt = cg.lastType
+        baseRt = cg.stripOpt(rt)
+        ap = cg.nextTmp()
+        cg.emitAlloca(ap + " = alloca " + cg.llvmTy(rt))
+        cg.emit("store " + cg.llvmTy(rt) + " " + rv + ", ptr " + ap)
+        if n.s1 != "" {
+            cg.bindVar(n.s1, ap, rt, wSc)
+        }
+        isMockClose = baseRt == "Mock"
+        hasClose = isMockClose || (cg.tc.clsIds.has(baseRt) && cg.tc.fnRets.has(baseRt + "__close"))
+        if hasClose {
+            cg.pushCleanup(2, -1, 0, ap, baseRt)
+            wjb = cg.nextTmp()
+            cg.emit(wjb + " = call ptr @up_try_push()")
+            wsj = cg.nextTmp()
+            cg.emit(wsj + " = call i32 @_setjmp(ptr " + wjb + ") returns_twice")
+            wOk = cg.nextTmp()
+            cg.emit(wOk + " = icmp eq i32 " + wsj + ", 0")
+            lWBody = cg.nextLbl("with_body")
+            lWExc = cg.nextLbl("with_exc")
+            lWEnd = cg.nextLbl("with_end")
+            cg.emit("br i1 " + wOk + ", label %" + lWBody + ", label %" + lWExc)
+            cg.body.append(lWBody + ":\n")
+            cg.terminated = false
+            cg.pushCleanup(3, -1, 0, "", "")
+            cg.emitBlockStmts(n.b)
+            if !cg.terminated {
+                cg.emitCleanupsTo(wBase)
+                cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
+                cg.emit("br label %" + lWEnd)
+            }
+            cg.truncateCleanups(wBase)
+            cg.body.append(lWExc + ":\n")
+            cg.terminated = false
+            weh = cg.nextTmp()
+            cg.emit(weh + " = call i64 @up_exc_take_error()")
+            wpsc = cg.nextTmp()
+            cg.emit(wpsc + " = call i32 @up_scope_parent(i32 " + wSc + ")")
+            cg.emit("call void @up_promote(i64 " + weh + ", i32 " + wpsc + ")")
+            wcv = cg.nextTmp()
+            if isMockClose {
+                cg.emit(wcv + " = load ptr, ptr " + ap)
+                cg.emit("call void @up_mock_reset(ptr " + wcv + ")")
+            } else {
+                cg.emit(wcv + " = load i64, ptr " + ap)
+                cg.emit("call void @u_" + baseRt + "__close(i64 " + wcv + ")")
+            }
+            cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
+            cg.emit("call void @up_throw_error(i64 " + weh + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("unreachable")
+            cg.body.append(lWEnd + ":\n")
+            cg.terminated = false
+        } else {
+            cg.emitBlockStmts(n.b)
+            if !cg.terminated {
+                cg.emitCleanupsTo(wBase)
+                cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
+            }
+            cg.truncateCleanups(wBase)
+        }
+        cg.popVarScope()
+        cg.curScope = prevWSc
+        return
+    }
+}
+
+func cgsEmitCompound(cg: Codegen, op: int, vt: str, cur: str, rhs: str) -> str {
+    r = cg.nextTmp()
+    if vt == "str" && op == TokKind.AddAssign {
+        cg.emit(r + " = call ptr @up_str_concat(ptr " + cur + ", ptr " + rhs + ")")
+        return r
+    }
+    if upIsFloatType(vt) {
+        fpF = cg.fpOpFlags()
+        if op == TokKind.AddAssign { cg.emit(r + " = fadd " + fpF + "double " + cur + ", " + rhs) }
+        else if op == TokKind.SubAssign { cg.emit(r + " = fsub " + fpF + "double " + cur + ", " + rhs) }
+        else if op == TokKind.MulAssign { cg.emit(r + " = fmul " + fpF + "double " + cur + ", " + rhs) }
+        else if op == TokKind.DivAssign { cg.emit(r + " = fdiv double " + cur + ", " + rhs) }
+        return r
+    }
+    if op == TokKind.AddAssign { cg.emit(r + " = add i64 " + cur + ", " + rhs) }
+    else if op == TokKind.SubAssign { cg.emit(r + " = sub i64 " + cur + ", " + rhs) }
+    else if op == TokKind.MulAssign { cg.emit(r + " = mul i64 " + cur + ", " + rhs) }
+    else if op == TokKind.DivAssign { cg.emit(r + " = call i64 @up_checked_sdiv(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)") }
+    else if op == TokKind.ModAssign { cg.emit(r + " = call i64 @up_checked_srem(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)") }
+    else if op == TokKind.AndAssign { cg.emit(r + " = and i64 " + cur + ", " + rhs) }
+    else if op == TokKind.OrAssign { cg.emit(r + " = or i64 " + cur + ", " + rhs) }
+    else if op == TokKind.XorAssign { cg.emit(r + " = xor i64 " + cur + ", " + rhs) }
+    else if op == TokKind.ShlAssign { cg.emit(r + " = shl i64 " + cur + ", " + rhs) }
+    else if op == TokKind.ShrAssign { cg.emit(r + " = ashr i64 " + cur + ", " + rhs) }
+    return r
+}
+
+func cgsEmitStmt(cg: Codegen, id: int) -> nil {
+    if id < 0 || cg.terminated { return }
+    n = cg.p.nodes[id]
+    if cg.covEnabled { cg.emitCovHit(n.line, n.file) }
+    if cg.curDebugFn || cg.curTraceFn {
+        if n.kind != NodeKind.Block && n.kind != NodeKind.PassStmt && n.kind != NodeKind.NoErrStmt && n.kind != NodeKind.EnumDecl {
+            cg.emitDbgStep(n.line, n.file)
+        }
+    }
+    if n.kind == NodeKind.Block {
+        cg.emitScopedBlock(id)
+        return
+    }
+    if n.kind == NodeKind.PassStmt || n.kind == NodeKind.EnumDecl || n.kind == NodeKind.NoErrStmt { return }
+    if n.kind == NodeKind.VarAssign {
+        if !cgsEmitVarAssignFast(cg, n) { cgsEmitVarAssignNormal(cg, n) }
+        return
+    }
+    if cgsEmitFieldIndexAssign(cg, n) { return }
+    if n.kind == NodeKind.MatchStmt { cgsEmitMatchStmt(cg, n); return }
+    if n.kind == NodeKind.IfStmt { cgsEmitIfStmt(cg, n); return }
+    if n.kind == NodeKind.WhileStmt { cgsEmitWhileStmt(cg, n); return }
+    if n.kind == NodeKind.ForStmt { cgsEmitForStmt(cg, n); return }
+    if cgsEmitControlTailStmt(cg, n) { return }
+    if cgsEmitTryThrowDropStmt(cg, n) { return }
+    cgsEmitMultiOutWithStmt(cg, n)
+}

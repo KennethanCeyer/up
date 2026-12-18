@@ -1,0 +1,916 @@
+# Self-hosted up compiler: BorrowChecker statement checking (assignments, branches, loops,
+# pattern matches, try/catch, and resource/UpFlow lifetime verification).
+
+import TokKind from token
+import Node, NodeKind from ast
+import BorrowChecker from borrow
+import upCanonBuiltin from type_helpers
+
+func bcCheckVarAssignStmt(bc: BorrowChecker, n: Node) -> bool {
+    if n.kind == NodeKind.VarAssign {
+        rt = bc.checkExpr(n.a, false)
+        vname = n.s1
+        vty = rt
+        if n.s2 != "" { vty = n.s2 }
+        wasActive = bc.isVarActive(vname)
+        if wasActive {
+            # Reassigning an existing variable
+            oldTy = bc.vars[vname]
+            if oldTy.startsWith("UpFlow<") && bc.flowState.has(vname) && bc.flowState[vname] == 0 {
+                bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": overwriting unsettled upflow '" + vname + "'")
+            }
+            bc.checkMutateOwner(vname, n.line)
+        } else {
+            bc.bindVar(vname, vty)
+        }
+        if vty.startsWith("UpFlow<") {
+            # Linear ownership transfer when rebinding an upflow variable (`f2 = f1`)
+            rhsFlow = bc.p.nodes[n.a]
+            if rhsFlow.kind == NodeKind.Ident && bc.isVarActive(rhsFlow.s1) && bc.vars.has(rhsFlow.s1) && bc.vars[rhsFlow.s1].startsWith("UpFlow<") {
+                if bc.flowState.has(rhsFlow.s1) && bc.flowState[rhsFlow.s1] == 1 {
+                    bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + rhsFlow.s1 + "' was already consumed or moved")
+                }
+                bc.flowState[rhsFlow.s1] = 1
+            }
+            bc.flowState[vname] = 0
+        } else if vty.startsWith("List<UpFlow<") {
+            rhsList = bc.p.nodes[n.a]
+            if rhsList.kind == NodeKind.ListLit && len(rhsList.kids) > 0 {
+                bc.initFlowList(vname, len(rhsList.kids))
+            } else {
+                bc.initFlowList(vname, 0)
+            }
+        }
+        # Span borrow escape & multi-root provenance tracking
+        if bc.isSpanType(vty) || bc.isSpanType(rt) {
+            roots = bc.resolveSpanRoots(n.a)
+            root = "__TEMP__"
+            if len(roots) > 0 { root = roots[0] }
+            rdep = -1
+            vdep = bc.varDepth[vname]
+            for ri in range(len(roots)) {
+                rd = bc.resolveSpanDepth(roots[ri])
+                if rd > rdep { rdep = rd }
+                if rd > vdep {
+                    bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": borrowed view '" + vname + "' cannot outlive its owner '" + roots[ri] + "'")
+                }
+            }
+            bc.spanRoot[vname] = root
+            bc.spanRoots[vname] = roots
+            bc.spanRootDepth[vname] = rdep
+        } else if wasActive {
+            bc.spanRoot[vname] = ""
+            if bc.spanRoots.has(vname) { bc.spanRoots.delete(vname) }
+            bc.spanRootDepth[vname] = -1
+        }
+        # Alias group linking for heap handles (unified variable, field-path, call, and method provenance)
+        if bc.isHeapHandle(vty) {
+            rhsN = bc.p.nodes[n.a]
+            if rhsN.kind == NodeKind.Ident && bc.isVarActive(rhsN.s1) && bc.aliasGroup.has(rhsN.s1) {
+                bc.copyAliasSet(vname, rhsN.s1)
+            } else if rhsN.kind == NodeKind.Field || rhsN.kind == NodeKind.OptField || rhsN.kind == NodeKind.Index || rhsN.kind == NodeKind.OptIndex {
+                fpath = bc.resolveOwnerPath(n.a)
+                if fpath != "" {
+                    fgs = bc.getPathGroups(fpath)
+                    bc.setAliasFromGroups(vname, fgs)
+                } else {
+                    bc.setSingleAlias(vname, bc.newGroup())
+                }
+            } else if rhsN.kind == NodeKind.Call && !bc.exprIsFresh(n.a) {
+                if bc.fnRetParams.has(rhsN.s1) {
+                    rps = bc.fnRetParams[rhsN.s1]
+                    outS = List<int>()
+                    for ri in range(len(rps)) {
+                        ai = rps[ri]
+                        if ai >= 0 && ai < len(rhsN.kids) {
+                            ap = bc.resolveOwnerPath(rhsN.kids[ai])
+                            if ap != "" { bc.intListMerge(outS, bc.getPathGroups(ap)) }
+                        }
+                    }
+                    bc.setAliasFromGroups(vname, outS)
+                } else {
+                    outS2 = List<int>()
+                    for ai in range(len(rhsN.kids)) {
+                        ap = bc.resolveOwnerPath(rhsN.kids[ai])
+                        if ap != "" {
+                            aty = bc.inferExprTy(rhsN.kids[ai])
+                            if bc.isHeapHandle(aty) { bc.intListMerge(outS2, bc.getPathGroups(ap)) }
+                        }
+                    }
+                    bc.setAliasFromGroups(vname, outS2)
+                }
+            } else if (rhsN.kind == NodeKind.MethodCall || rhsN.kind == NodeKind.OptMethodCall) && !bc.exprIsFresh(n.a) {
+                rbaseT = bc.tc.stripOpt(bc.tc.stripFrozen(bc.inferExprTy(rhsN.a)))
+                mkey = rbaseT + "__" + rhsN.s1
+                rpath = bc.resolveOwnerPath(rhsN.a)
+                if rpath != "" && bc.fnRetThisField.has(mkey) {
+                    bc.setAliasFromGroups(vname, bc.getPathGroups(rpath + "." + bc.fnRetThisField[mkey]))
+                } else if bc.fnRetParams.has(mkey) {
+                    rps = bc.fnRetParams[mkey]
+                    outSm = List<int>()
+                    for ri in range(len(rps)) {
+                        pi = rps[ri]
+                        if pi == 0 && rpath != "" {
+                            bc.intListMerge(outSm, bc.getPathGroups(rpath))
+                        } else if pi - 1 >= 0 && pi - 1 < len(rhsN.kids) {
+                            ap = bc.resolveOwnerPath(rhsN.kids[pi - 1])
+                            if ap != "" { bc.intListMerge(outSm, bc.getPathGroups(ap)) }
+                        }
+                    }
+                    bc.setAliasFromGroups(vname, outSm)
+                } else {
+                    bc.setSingleAlias(vname, bc.newGroup())
+                }
+            } else {
+                bc.setSingleAlias(vname, bc.newGroup())
+            }
+        }
+        return true
+    }
+    return false
+}
+
+func bcCheckAssignAndSimpleStmts(bc: BorrowChecker, n: Node) -> bool {
+    if n.kind == NodeKind.FieldAssign {
+        bc.checkExpr(n.a, false)
+        vt = bc.checkExpr(n.b, false)
+        if bc.isSpanType(vt) {
+            bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into class field '." + n.s1 + "'")
+        }
+        if vt.startsWith("UpFlow<") {
+            bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": cannot store unsettled upflow in field '." + n.s1 + "'; settle with down/down_all")
+        }
+        fpath = bc.resolveOwnerPath(n.a)
+        if fpath != "" {
+            bc.checkNotFrozenPath(fpath, n.line)
+            bc.checkMutateOwner(fpath + "." + n.s1, n.line)
+        }
+        return true
+    }
+    if n.kind == NodeKind.IndexAssign {
+        bc.checkExpr(n.a, false)
+        bc.checkExpr(n.b, false)
+        vt = bc.checkExpr(n.c, false)
+        if bc.isSpanType(vt) {
+            bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into container element")
+        }
+        if vt.startsWith("UpFlow<") {
+            bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": cannot store unsettled upflow in container element; settle with down/down_all")
+        }
+        cpath = bc.resolveOwnerPath(n.a)
+        if cpath != "" { bc.checkMutateOwner(cpath, n.line) }
+        return true
+    }
+    if n.kind == NodeKind.ReturnStmt {
+        if n.a >= 0 {
+            rt = bc.checkExpr(n.a, false)
+            if bc.isSpanType(bc.curRetTy) || bc.isSpanType(rt) {
+                root = bc.resolveSpanRoot(n.a)
+                if root != "__STATIC__" {
+                    vn = bc.p.nodes[n.a]
+                    bc.curFile = vn.file
+                    bc.curCol = vn.col
+                    bc.curStart = vn.startByte
+                    bc.curEnd = vn.endByte
+                    bc.bcRecordErr("E_BORROW_ESCAPE", "cannot return borrowed view from function", "return an owned copy with .toStr() or .toList()", vn.line)
+                }
+            }
+            rn = bc.p.nodes[n.a]
+            if rn.kind == NodeKind.Ident && bc.isVarActive(rn.s1) && bc.vars.has(rn.s1) && bc.vars[rn.s1].startsWith("UpFlow<") {
+                bc.flowState[rn.s1] = 1
+            }
+        }
+        bc.checkUnhandledInScope(true, n.line)
+        return true
+    }
+    if n.kind == NodeKind.DropStmt {
+        bc.checkExpr(n.a, true)
+        dn = bc.p.nodes[n.a]
+        if dn.kind == NodeKind.Ident && bc.isVarActive(dn.s1) {
+            bc.checkMutateOwner(dn.s1, n.line)
+            if bc.aliasGroup.has(dn.s1) {
+                g = bc.aliasGroup[dn.s1]
+                if g >= 0 && g < len(bc.droppedGrp) {
+                    if bc.droppedGrp[g] == 1 {
+                        bc.errs.push("compile error [E_DOUBLE_DROP] at line " + str(n.line) + ": '" + dn.s1 + "' was already dropped")
+                    } else {
+                        bc.droppedGrp[g] = 1
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if n.kind == NodeKind.ExprStmt {
+        if n.a >= 0 && bc.p.nodes[n.a].kind == NodeKind.UpFlow {
+            bc.checkExpr(n.a, false)
+            bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": discarded upflow must be bound and settled with down")
+            return true
+        }
+        bc.checkExpr(n.a, false)
+        return true
+    }
+    if n.kind == NodeKind.AssertStmt {
+        bc.checkExpr(n.a, false)
+        if n.b >= 0 { bc.checkExpr(n.b, false) }
+        return true
+    }
+    if n.kind == NodeKind.ThrowStmt {
+        if n.a >= 0 { bc.checkExpr(n.a, false) }
+        return true
+    }
+    return false
+}
+
+func bcMergeIfBranchState(
+    bc: BorrowChecker,
+    n: Node,
+    preVars: List<str>,
+    preFlow: List<int>,
+    preFlowList: Map<str, List<int>>,
+    preGrp: List<int>,
+    snapDrop: List<int>,
+    snapFrz: List<int>,
+    thenExits: bool,
+    elseExits: bool,
+    thenFlow: List<int>,
+    thenFlowList: Map<str, List<int>>,
+    thenFlowDyn: Map<str, int>,
+    thenGrp: List<int>,
+    thenMulti: Map<str, List<int>>,
+    elseFlow: List<int>,
+    elseFlowList: Map<str, List<int>>,
+    elseFlowDyn: Map<str, int>,
+    elseGrp: List<int>,
+    elseMulti: Map<str, List<int>>
+) -> nil {
+
+    bc.restoreIntList(bc.droppedGrp, snapDrop)
+    bc.restoreIntList(bc.frozenGrp, snapFrz)
+
+    for pi in range(len(preVars)) {
+        pv = preVars[pi]
+        tHasM = thenMulti.has(pv)
+        eHasM = elseMulti.has(pv)
+        if !tHasM && !eHasM {
+            tg = thenGrp[pi]
+            eg = elseGrp[pi]
+            if thenExits && !elseExits {
+                bc.setSingleAlias(pv, eg)
+            } else if elseExits && !thenExits {
+                bc.setSingleAlias(pv, tg)
+            } else if tg == eg {
+                bc.setSingleAlias(pv, tg)
+            } else if tg < 0 {
+                bc.setSingleAlias(pv, eg)
+            } else if eg < 0 {
+                bc.setSingleAlias(pv, tg)
+            } else {
+                merged2 = List<int>()
+                merged2.push(tg)
+                merged2.push(eg)
+                bc.aliasGroup[pv] = tg
+                bc.aliasSets[pv] = merged2
+            }
+        } else {
+            merged = List<int>()
+            if !thenExits {
+                if tHasM {
+                    ta2 = thenMulti[pv]
+                    for gi in range(len(ta2)) { merged.push(ta2[gi]) }
+                } else if thenGrp[pi] >= 0 {
+                    merged.push(thenGrp[pi])
+                }
+            }
+            if !elseExits {
+                if eHasM {
+                    ea2 = elseMulti[pv]
+                    for gi in range(len(ea2)) {
+                        g = ea2[gi]
+                        found = false
+                        for mi in range(len(merged)) {
+                            if merged[mi] == g { found = true; break }
+                        }
+                        if !found { merged.push(g) }
+                    }
+                } else if elseGrp[pi] >= 0 {
+                    g = elseGrp[pi]
+                    found = false
+                    for mi in range(len(merged)) {
+                        if merged[mi] == g { found = true; break }
+                    }
+                    if !found { merged.push(g) }
+                }
+            }
+            if len(merged) == 1 {
+                bc.setSingleAlias(pv, merged[0])
+            } else if len(merged) > 1 {
+                bc.aliasGroup[pv] = merged[0]
+                bc.aliasSets[pv] = merged
+            } else {
+                bc.setSingleAlias(pv, preGrp[pi])
+            }
+        }
+
+        if preFlowList.has(pv) {
+            pEls = preFlowList[pv]
+            if thenExits && !elseExits {
+                if elseFlowList.has(pv) { bc.flowListElems[pv] = bc.cloneIntList(elseFlowList[pv]) }
+                if elseFlowDyn.has(pv) { bc.flowListDynamic[pv] = elseFlowDyn[pv] }
+                bc.recomputeFlowListState(pv)
+            } else if elseExits && !thenExits {
+                if thenFlowList.has(pv) { bc.flowListElems[pv] = bc.cloneIntList(thenFlowList[pv]) }
+                if thenFlowDyn.has(pv) { bc.flowListDynamic[pv] = thenFlowDyn[pv] }
+                bc.recomputeFlowListState(pv)
+            } else {
+                mEls = bc.cloneIntList(pEls)
+                tEls = pEls
+                if thenFlowList.has(pv) { tEls = thenFlowList[pv] }
+                eEls = pEls
+                if elseFlowList.has(pv) { eEls = elseFlowList[pv] }
+                for ei in range(len(pEls)) {
+                    if pEls[ei] == 0 {
+                        tv = 0
+                        if ei < len(tEls) { tv = tEls[ei] }
+                        ev = 0
+                        if ei < len(eEls) { ev = eEls[ei] }
+                        if tv == 1 && ev == 1 {
+                            mEls[ei] = 1
+                        } else if tv == 0 && ev == 0 {
+                            mEls[ei] = 0
+                        } else {
+                            bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "[" + str(ei) + "]' must be settled on all branches of if/else")
+                            mEls[ei] = 1
+                        }
+                    }
+                }
+                bc.flowListElems[pv] = mEls
+                tdyn = 0
+                if thenFlowDyn.has(pv) { tdyn = thenFlowDyn[pv] }
+                edyn = 0
+                if elseFlowDyn.has(pv) { edyn = elseFlowDyn[pv] }
+                if tdyn == 1 || edyn == 1 { bc.flowListDynamic[pv] = 1 } else { bc.flowListDynamic[pv] = 0 }
+                bc.recomputeFlowListState(pv)
+            }
+        } else if preFlow[pi] == 0 {
+            if thenExits && !elseExits {
+                bc.flowState[pv] = elseFlow[pi]
+            } else if elseExits && !thenExits {
+                bc.flowState[pv] = thenFlow[pi]
+            } else if thenFlow[pi] == 1 && elseFlow[pi] == 1 {
+                bc.flowState[pv] = 1
+            } else if thenFlow[pi] == 0 && elseFlow[pi] == 0 {
+                bc.flowState[pv] = 0
+            } else {
+                bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' must be settled on all branches of if/else")
+                bc.flowState[pv] = 1
+            }
+        }
+    }
+    return
+}
+
+func bcCheckIfStmt(bc: BorrowChecker, n: Node) -> nil {
+    bc.checkExpr(n.a, false)
+    snapDrop = bc.cloneIntList(bc.droppedGrp)
+    snapFrz = bc.cloneIntList(bc.frozenGrp)
+    nTrk = len(bc.activeTracked)
+    if nTrk == 0 {
+        bc.checkBlockStmts(n.b)
+        bc.restoreIntList(bc.droppedGrp, snapDrop)
+        bc.restoreIntList(bc.frozenGrp, snapFrz)
+        if n.c >= 0 {
+            bc.checkBlockStmts(n.c)
+            bc.restoreIntList(bc.droppedGrp, snapDrop)
+            bc.restoreIntList(bc.frozenGrp, snapFrz)
+        }
+        return
+    }
+    preVars = List<str>()
+    preFlow = List<int>()
+    preFlowList = Map<str, List<int>>()
+    preFlowDyn = Map<str, int>()
+    preGrp = List<int>()
+    preMulti = Map<str, List<int>>()
+    for ai in range(nTrk) {
+        av = bc.activeTracked[ai]
+        if !bc.isVarActive(av) { continue }
+        preVars.push(av)
+        fs0 = -1
+        if bc.flowState.has(av) { fs0 = bc.flowState[av] }
+        preFlow.push(fs0)
+        if bc.flowListElems.has(av) {
+            preFlowList[av] = bc.cloneIntList(bc.flowListElems[av])
+        }
+        if bc.flowListDynamic.has(av) {
+            preFlowDyn[av] = bc.flowListDynamic[av]
+        }
+        pg0 = -1
+        if bc.aliasGroup.has(av) { pg0 = bc.aliasGroup[av] }
+        preGrp.push(pg0)
+        if bc.aliasSets.has(av) {
+            preMulti[av] = bc.cloneIntList(bc.aliasSets[av])
+        }
+    }
+
+    bc.branchDepth += 1
+    bc.checkBlockStmts(n.b)
+    thenExits = bc.blockAlwaysExits(n.b)
+    thenFlow = List<int>()
+    thenFlowList = Map<str, List<int>>()
+    thenFlowDyn = Map<str, int>()
+    thenGrp = List<int>()
+    thenMulti = Map<str, List<int>>()
+    for pi in range(len(preVars)) {
+        pv = preVars[pi]
+        tf = -1
+        if bc.flowState.has(pv) { tf = bc.flowState[pv] }
+        thenFlow.push(tf)
+        if bc.flowListElems.has(pv) {
+            thenFlowList[pv] = bc.cloneIntList(bc.flowListElems[pv])
+        }
+        if bc.flowListDynamic.has(pv) {
+            thenFlowDyn[pv] = bc.flowListDynamic[pv]
+        }
+        tg = -1
+        if bc.aliasGroup.has(pv) { tg = bc.aliasGroup[pv] }
+        thenGrp.push(tg)
+        if bc.aliasSets.has(pv) {
+            thenMulti[pv] = bc.cloneIntList(bc.aliasSets[pv])
+        }
+    }
+
+    bc.restoreIntList(bc.droppedGrp, snapDrop)
+    bc.restoreIntList(bc.frozenGrp, snapFrz)
+    for pi in range(len(preVars)) {
+        pv = preVars[pi]
+        if preFlow[pi] >= 0 { bc.flowState[pv] = preFlow[pi] }
+        if preFlowList.has(pv) {
+            bc.flowListElems[pv] = bc.cloneIntList(preFlowList[pv])
+        } else if bc.flowListElems.has(pv) {
+            bc.flowListElems.delete(pv)
+        }
+        if preFlowDyn.has(pv) {
+            bc.flowListDynamic[pv] = preFlowDyn[pv]
+        } else if bc.flowListDynamic.has(pv) {
+            bc.flowListDynamic.delete(pv)
+        }
+        bc.aliasGroup[pv] = preGrp[pi]
+        if preMulti.has(pv) {
+            bc.aliasSets[pv] = bc.cloneIntList(preMulti[pv])
+        } else if bc.aliasSets.has(pv) {
+            bc.aliasSets.delete(pv)
+        }
+    }
+
+    elseExits = false
+    if n.c >= 0 {
+        bc.checkBlockStmts(n.c)
+        elseExits = bc.blockAlwaysExits(n.c)
+    }
+    bc.branchDepth -= 1
+    elseFlow = List<int>()
+    elseFlowList = Map<str, List<int>>()
+    elseFlowDyn = Map<str, int>()
+    elseGrp = List<int>()
+    elseMulti = Map<str, List<int>>()
+    for pi in range(len(preVars)) {
+        pv = preVars[pi]
+        ef = -1
+        if bc.flowState.has(pv) { ef = bc.flowState[pv] }
+        elseFlow.push(ef)
+        if bc.flowListElems.has(pv) {
+            elseFlowList[pv] = bc.cloneIntList(bc.flowListElems[pv])
+        }
+        if bc.flowListDynamic.has(pv) {
+            elseFlowDyn[pv] = bc.flowListDynamic[pv]
+        }
+        eg = -1
+        if bc.aliasGroup.has(pv) { eg = bc.aliasGroup[pv] }
+        elseGrp.push(eg)
+        if bc.aliasSets.has(pv) {
+            elseMulti[pv] = bc.cloneIntList(bc.aliasSets[pv])
+        }
+    }
+    bcMergeIfBranchState(bc, n, preVars, preFlow, preFlowList, preGrp, snapDrop, snapFrz, thenExits, elseExits, thenFlow, thenFlowList, thenFlowDyn, thenGrp, thenMulti, elseFlow, elseFlowList, elseFlowDyn, elseGrp, elseMulti)
+}
+
+func bcCheckLoopStmt(bc: BorrowChecker, n: Node) -> bool {
+    if n.kind == NodeKind.WhileStmt {
+        bc.checkExpr(n.a, false)
+        bc.loopConds.push(n.a)
+        bc.loopBodies.push(n.b)
+        bc.loopDepths.push(bc.curDepth + 1)
+        snapDrop = bc.cloneIntList(bc.droppedGrp)
+        snapFrz = bc.cloneIntList(bc.frozenGrp)
+        preFlowVars = List<str>()
+        for ai in range(len(bc.activeTracked)) {
+            av = bc.activeTracked[ai]
+            if bc.isVarActive(av) && bc.flowState.has(av) && bc.flowState[av] == 0 && (!bc.vars.has(av) || !bc.vars[av].startsWith("List<UpFlow<")) {
+                preFlowVars.push(av)
+            }
+        }
+        bc.checkBlockStmts(n.b)
+        # Merge with 0-iteration path: an outer upflow consumed only inside a loop may remain unsettled
+        for pi in range(len(preFlowVars)) {
+            pv = preFlowVars[pi]
+            if bc.flowState.has(pv) && bc.flowState[pv] == 1 {
+                bc.flowState[pv] = 0
+            }
+        }
+        bc.restoreIntList(bc.droppedGrp, snapDrop)
+        bc.restoreIntList(bc.frozenGrp, snapFrz)
+        bc.loopConds.pop()
+        bc.loopBodies.pop()
+        bc.loopDepths.pop()
+        return true
+    }
+    if n.kind == NodeKind.ForStmt {
+        bc.pushScope()
+        if n.a >= 0 { bc.checkExpr(n.a, false) }
+        if n.b >= 0 { bc.checkExpr(n.b, false) }
+        if n.s2 != "" { bc.bindVar(n.s2, "int") }
+        forInFlowList = ""
+        pushedRange = false
+        if n.i1 == 0 {
+            bc.bindVar(n.s1, "int")
+            startZero = n.a < 0 || (bc.p.nodes[n.a].kind == NodeKind.IntLit && bc.p.nodes[n.a].s1 == "0")
+            rb = -1
+            rlen = ""
+            if startZero && n.b >= 0 {
+                bn = bc.p.nodes[n.b]
+                if bn.kind == NodeKind.IntLit {
+                    rb = bn.s1.toInt()
+                } else if bn.kind == NodeKind.Call && upCanonBuiltin(bn.s1) == "len" && len(bn.kids) == 1 {
+                    lnArg = bc.p.nodes[bn.kids[0]]
+                    if lnArg.kind == NodeKind.Ident { rlen = lnArg.s1 }
+                }
+            }
+            bc.rangeLoopVars.push(n.s1)
+            bc.rangeLoopBounds.push(rb)
+            bc.rangeLoopLenOf.push(rlen)
+            pushedRange = true
+        } else {
+            itT = bc.tc.stripFrozen(bc.inferExprTy(n.a))
+            if itT == "str" { bc.bindVar(n.s1, "str") }
+            else {
+                etF = bc.tc.arrayElemType(itT)
+                bc.bindVar(n.s1, etF)
+                if itT.startsWith("List<UpFlow<") && n.a >= 0 && bc.p.nodes[n.a].kind == NodeKind.Ident {
+                    forInFlowList = bc.p.nodes[n.a].s1
+                    bc.flowState[n.s1] = 0
+                }
+            }
+        }
+        bc.loopConds.push(n.a)
+        bc.loopBodies.push(n.c)
+        bc.loopDepths.push(bc.curDepth + 1)
+        snapDrop = bc.cloneIntList(bc.droppedGrp)
+        snapFrz = bc.cloneIntList(bc.frozenGrp)
+        preFlowVars = List<str>()
+        for ai in range(len(bc.activeTracked)) {
+            av = bc.activeTracked[ai]
+            if bc.isVarActive(av) && bc.flowState.has(av) && bc.flowState[av] == 0 && (!bc.vars.has(av) || !bc.vars[av].startsWith("List<UpFlow<")) {
+                preFlowVars.push(av)
+            }
+        }
+        bc.checkBlockStmts(n.c)
+        if forInFlowList != "" && bc.flowState.has(n.s1) && bc.flowState[n.s1] == 1 {
+            bc.consumeFlowListAll(forInFlowList, n.line)
+        }
+        # Merge with 0-iteration path: an outer upflow consumed only inside a loop may remain unsettled
+        for pi in range(len(preFlowVars)) {
+            pv = preFlowVars[pi]
+            if bc.flowState.has(pv) && bc.flowState[pv] == 1 {
+                bc.flowState[pv] = 0
+            }
+        }
+        bc.restoreIntList(bc.droppedGrp, snapDrop)
+        bc.restoreIntList(bc.frozenGrp, snapFrz)
+        bc.loopConds.pop()
+        bc.loopBodies.pop()
+        bc.loopDepths.pop()
+        if pushedRange {
+            bc.rangeLoopVars.pop()
+            bc.rangeLoopBounds.pop()
+            bc.rangeLoopLenOf.pop()
+        }
+        bc.popScope(n.line)
+        return true
+    }
+    return false
+}
+
+func bcCheckMatchStmt(bc: BorrowChecker, n: Node) -> bool {
+    if n.kind == NodeKind.MatchStmt {
+        bc.checkExpr(n.a, false)
+        snapDrop = bc.cloneIntList(bc.droppedGrp)
+        snapFrz = bc.cloneIntList(bc.frozenGrp)
+        nTrk = len(bc.activeTracked)
+        if nTrk == 0 {
+            for i in range(len(n.kids)) {
+                arm = bc.p.nodes[n.kids[i]]
+                for k in range(len(arm.kids)) { bc.checkExpr(arm.kids[k], false) }
+                bc.checkBlockStmts(arm.a)
+                bc.restoreIntList(bc.droppedGrp, snapDrop)
+                bc.restoreIntList(bc.frozenGrp, snapFrz)
+            }
+            return true
+        }
+        preVars = List<str>()
+        preFlow = List<int>()
+        preGrp = List<int>()
+        preMulti = Map<str, List<int>>()
+        mergedAliases = Map<str, List<int>>()
+        anySettled = List<int>()
+        anyUnsettled = List<int>()
+        for ai in range(nTrk) {
+            av = bc.activeTracked[ai]
+            if !bc.isVarActive(av) { continue }
+            preVars.push(av)
+            fs0 = -1
+            if bc.flowState.has(av) { fs0 = bc.flowState[av] }
+            preFlow.push(fs0)
+            pg0 = -1
+            if bc.aliasGroup.has(av) { pg0 = bc.aliasGroup[av] }
+            preGrp.push(pg0)
+            if bc.aliasSets.has(av) {
+                preMulti[av] = bc.cloneIntList(bc.aliasSets[av])
+            }
+            mergedAliases[av] = List<int>()
+            anySettled.push(0)
+            anyUnsettled.push(0)
+        }
+        hasWild = false
+        anyNonExit = false
+        for i in range(len(n.kids)) {
+            if i > 0 {
+                bc.restoreIntList(bc.droppedGrp, snapDrop)
+                bc.restoreIntList(bc.frozenGrp, snapFrz)
+                for pi in range(len(preVars)) {
+                    pv = preVars[pi]
+                    if preFlow[pi] >= 0 { bc.flowState[pv] = preFlow[pi] }
+                    bc.aliasGroup[pv] = preGrp[pi]
+                    if preMulti.has(pv) {
+                        bc.aliasSets[pv] = bc.cloneIntList(preMulti[pv])
+                    } else if bc.aliasSets.has(pv) {
+                        bc.aliasSets.delete(pv)
+                    }
+                }
+            }
+            arm = bc.p.nodes[n.kids[i]]
+            if arm.i1 == 1 { hasWild = true }
+            for k in range(len(arm.kids)) { bc.checkExpr(arm.kids[k], false) }
+            bc.checkBlockStmts(arm.a)
+            if !bc.blockAlwaysExits(arm.a) {
+                anyNonExit = true
+                for pi in range(len(preVars)) {
+                    pv = preVars[pi]
+                    if bc.aliasSets.has(pv) {
+                        bc.intListMerge(mergedAliases[pv], bc.aliasSets[pv])
+                    } else if bc.aliasGroup.has(pv) && bc.aliasGroup[pv] >= 0 {
+                        bc.intListAddUnique(mergedAliases[pv], bc.aliasGroup[pv])
+                    }
+                    if preFlow[pi] == 0 {
+                        af = 0
+                        if bc.flowState.has(pv) { af = bc.flowState[pv] }
+                        if af == 1 { anySettled[pi] = 1 } else { anyUnsettled[pi] = 1 }
+                    }
+                }
+            }
+        }
+        if !hasWild {
+            anyNonExit = true
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                if preMulti.has(pv) {
+                    bc.intListMerge(mergedAliases[pv], preMulti[pv])
+                } else if preGrp[pi] >= 0 {
+                    bc.intListAddUnique(mergedAliases[pv], preGrp[pi])
+                }
+                if preFlow[pi] == 0 { anyUnsettled[pi] = 1 }
+            }
+        }
+        bc.restoreIntList(bc.droppedGrp, snapDrop)
+        bc.restoreIntList(bc.frozenGrp, snapFrz)
+        for pi in range(len(preVars)) {
+            pv = preVars[pi]
+            if anyNonExit && len(mergedAliases[pv]) > 0 {
+                bc.setAliasFromGroups(pv, mergedAliases[pv])
+            } else if preMulti.has(pv) {
+                bc.aliasGroup[pv] = preGrp[pi]
+                bc.aliasSets[pv] = bc.cloneIntList(preMulti[pv])
+            } else {
+                bc.setSingleAlias(pv, preGrp[pi])
+            }
+            if preFlow[pi] == 0 {
+                if anySettled[pi] == 1 && anyUnsettled[pi] == 1 {
+                    bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' must be settled on all arms of match")
+                    bc.flowState[pv] = 1
+                } else if anySettled[pi] == 1 && anyUnsettled[pi] == 0 {
+                    bc.flowState[pv] = 1
+                } else {
+                    bc.flowState[pv] = 0
+                }
+            }
+        }
+        return true
+    }
+    return false
+}
+
+func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
+    if n.kind == NodeKind.TryCatch {
+        snapDrop = bc.cloneIntList(bc.droppedGrp)
+        snapFrz = bc.cloneIntList(bc.frozenGrp)
+        if n.c >= 0 {
+            bc.outNodes.push(n.c)
+            bc.outDepths.push(bc.curDepth)
+        }
+        nTrk = len(bc.activeTracked)
+        if nTrk == 0 {
+            bc.checkBlockStmts(n.a)
+            bc.restoreIntList(bc.droppedGrp, snapDrop)
+            bc.restoreIntList(bc.frozenGrp, snapFrz)
+            if n.b >= 0 {
+                bc.pushScope()
+                if n.s1 != "" { bc.bindVar(n.s1, "Error") }
+                bc.checkBlockStmts(n.b)
+                bc.popScope(n.line)
+                bc.restoreIntList(bc.droppedGrp, snapDrop)
+                bc.restoreIntList(bc.frozenGrp, snapFrz)
+            }
+            if n.c >= 0 {
+                bc.outNodes.pop()
+                bc.outDepths.pop()
+                bc.checkBlockStmts(n.c)
+            }
+            return
+        }
+        preVars = List<str>()
+        preFlow = List<int>()
+        preGrp = List<int>()
+        preMulti = Map<str, List<int>>()
+        for ai in range(nTrk) {
+            av = bc.activeTracked[ai]
+            if !bc.isVarActive(av) { continue }
+            preVars.push(av)
+            fs0 = -1
+            if bc.flowState.has(av) { fs0 = bc.flowState[av] }
+            preFlow.push(fs0)
+            pg0 = -1
+            if bc.aliasGroup.has(av) { pg0 = bc.aliasGroup[av] }
+            preGrp.push(pg0)
+            if bc.aliasSets.has(av) {
+                preMulti[av] = bc.cloneIntList(bc.aliasSets[av])
+            }
+        }
+        bc.checkBlockStmts(n.a)
+        tryExits = bc.blockAlwaysExits(n.a)
+        tryFlow = List<int>()
+        tryAliases = Map<str, List<int>>()
+        for pi in range(len(preVars)) {
+            pv = preVars[pi]
+            tf = -1
+            if bc.flowState.has(pv) { tf = bc.flowState[pv] }
+            tryFlow.push(tf)
+            ta = List<int>()
+            if bc.aliasSets.has(pv) {
+                bc.intListMerge(ta, bc.aliasSets[pv])
+            } else if bc.aliasGroup.has(pv) && bc.aliasGroup[pv] >= 0 {
+                bc.intListAddUnique(ta, bc.aliasGroup[pv])
+            }
+            tryAliases[pv] = ta
+        }
+        bc.restoreIntList(bc.droppedGrp, snapDrop)
+        bc.restoreIntList(bc.frozenGrp, snapFrz)
+        catchExits = false
+        catchFlow = List<int>()
+        catchAliases = Map<str, List<int>>()
+        if n.b >= 0 {
+            # A throw inside try may happen before any down or alias overwrite; restore preFlow and join pre+try aliases
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                if preFlow[pi] >= 0 { bc.flowState[pv] = preFlow[pi] }
+                ca0 = List<int>()
+                if preMulti.has(pv) { bc.intListMerge(ca0, preMulti[pv]) }
+                else if preGrp[pi] >= 0 { bc.intListAddUnique(ca0, preGrp[pi]) }
+                bc.intListMerge(ca0, tryAliases[pv])
+                if len(ca0) > 0 { bc.setAliasFromGroups(pv, ca0) }
+            }
+            bc.pushScope()
+            if n.s1 != "" { bc.bindVar(n.s1, "Error") }
+            bc.checkBlockStmts(n.b)
+            bc.popScope(n.line)
+            catchExits = bc.blockAlwaysExits(n.b)
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                cf = -1
+                if bc.flowState.has(pv) { cf = bc.flowState[pv] }
+                catchFlow.push(cf)
+                ca = List<int>()
+                if bc.aliasSets.has(pv) {
+                    bc.intListMerge(ca, bc.aliasSets[pv])
+                } else if bc.aliasGroup.has(pv) && bc.aliasGroup[pv] >= 0 {
+                    bc.intListAddUnique(ca, bc.aliasGroup[pv])
+                }
+                catchAliases[pv] = ca
+            }
+            bc.restoreIntList(bc.droppedGrp, snapDrop)
+            bc.restoreIntList(bc.frozenGrp, snapFrz)
+            for pi in range(len(preVars)) {
+                pv = preVars[pi]
+                mrg = List<int>()
+                if !tryExits { bc.intListMerge(mrg, tryAliases[pv]) }
+                if !catchExits { bc.intListMerge(mrg, catchAliases[pv]) }
+                if len(mrg) > 0 { bc.setAliasFromGroups(pv, mrg) }
+                if preFlow[pi] == 0 {
+                    if tryExits && !catchExits {
+                        bc.flowState[pv] = catchFlow[pi]
+                    } else if catchExits && !tryExits {
+                        bc.flowState[pv] = tryFlow[pi]
+                    } else if tryFlow[pi] == 1 && catchFlow[pi] == 1 {
+                        bc.flowState[pv] = 1
+                    } else if tryFlow[pi] == 0 && catchFlow[pi] == 0 {
+                        bc.flowState[pv] = 0
+                    } else if n.c >= 0 {
+                        # finally block may settle remaining unsettled path
+                        bc.flowState[pv] = 0
+                    } else {
+                        bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' must be settled on both try and catch paths")
+                        bc.flowState[pv] = 1
+                    }
+                }
+            }
+        }
+        if n.c >= 0 {
+            bc.outNodes.pop()
+            bc.outDepths.pop()
+            bc.checkBlockStmts(n.c)
+        }
+        return
+    }
+    if n.kind == NodeKind.OutStmt {
+        if n.i1 == 1 { bc.checkBlockStmts(n.a) } else { bc.checkExpr(n.a, false) }
+        bc.outNodes.push(n.a)
+        bc.outDepths.push(bc.curDepth)
+        return
+    }
+    if n.kind == NodeKind.MultiAssign {
+        bc.checkExpr(n.a, false)
+        rhs = bc.p.nodes[n.a]
+        if rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all" {
+            tup = bc.p.nodes[rhs.a]
+            for i in range(len(n.slist)) {
+                vt = "int"
+                if i < len(tup.kids) {
+                    ft = bc.inferExprTy(tup.kids[i])
+                    if ft.startsWith("UpFlow<") { vt = ft.readN(7, len(ft) - 8).toStr() }
+                }
+                bc.bindVar(n.slist[i], vt)
+            }
+        } else if rhs.kind == NodeKind.Call && upCanonBuiltin(rhs.s1) == "down_all" {
+            for i in range(len(n.slist)) {
+                vt = "int"
+                if i < len(rhs.kids) {
+                    ft = bc.inferExprTy(rhs.kids[i])
+                    if ft.startsWith("UpFlow<") { vt = ft.readN(7, len(ft) - 8).toStr() }
+                }
+                bc.bindVar(n.slist[i], vt)
+            }
+        } else {
+            for i in range(len(n.slist)) { bc.bindVar(n.slist[i], "int") }
+        }
+        return
+    }
+    if n.kind == NodeKind.WithStmt {
+        rt = bc.checkExpr(n.a, false)
+        baseT = bc.tc.stripOpt(bc.tc.stripFrozen(rt))
+        if bc.tc.clsIds.has(baseT) && !bc.tc.fnRets.has(baseT + "__close") {
+            bc.errs.push("compile error [E_WITH_NO_CLOSE] at line " + str(n.line) + ": class '" + baseT + "' used in with statement must define a close() method (hint: add 'func close()' to class " + baseT + ")")
+        }
+        bc.pushScope()
+        if n.s1 != "" { bc.bindVar(n.s1, rt) }
+        bc.checkBlockStmts(n.b)
+        bc.popScope(n.line)
+        return
+    }
+}
+
+func bcCheckStmt(bc: BorrowChecker, id: int) -> nil {
+    if id < 0 { return }
+    n = bc.p.nodes[id]
+    if n.kind == NodeKind.Block {
+        bc.checkBlockStmts(id)
+        return
+    }
+    if bcCheckVarAssignStmt(bc, n) { return }
+    if bcCheckAssignAndSimpleStmts(bc, n) { return }
+    if n.kind == NodeKind.IfStmt {
+        bcCheckIfStmt(bc, n)
+        return
+    }
+    if bcCheckLoopStmt(bc, n) { return }
+    if bcCheckMatchStmt(bc, n) { return }
+    bcCheckTryAndTailStmt(bc, n)
+}

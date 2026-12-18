@@ -1,0 +1,1361 @@
+# Self-hosted up compiler: Expression operators codegen (Binary, CastExpr, IsExpr,
+# TryProp `?`, Elvis `??`, Ternary, and MatchExpr).
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+
+func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHas: str, rv: str, rt: str, rOptHas: str) -> str {
+    if (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) && rt == "nil" && lOptHas != "" {
+        if n.i1 == TokKind.Eq {
+            cg.emit(r + " = xor i1 " + lOptHas + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        cg.lastType = "bool"
+        return lOptHas
+    }
+    if (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) && lt == "nil" && rOptHas != "" {
+        if n.i1 == TokKind.Eq {
+            cg.emit(r + " = xor i1 " + rOptHas + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        cg.lastType = "bool"
+        return rOptHas
+    }
+    if (cg.isStrLike(lt) && cg.isStrLike(rt)) && n.i1 == TokKind.Plus {
+        cg.emit(r + " = call ptr @up_str_concat(ptr " + lv + ", ptr " + rv + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if lt == "StrSpan" && (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) {
+        eq = cg.nextTmp()
+        cg.emit(eq + " = call i1 @up_span_eq_str(%UpSpan " + lv + ", ptr " + rv + ")")
+        if n.i1 == TokKind.Eq {
+            cg.lastType = "bool"
+            return eq
+        }
+        cg.emit(r + " = xor i1 " + eq + ", true")
+        cg.lastType = "bool"
+        return r
+    }
+    if cg.isStrLike(lt) && cg.isStrLike(rt) && (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) {
+        if !lt.endsWith("?") && !rt.endsWith("?") {
+            cm = cg.nextTmp()
+            cg.emit(cm + " = call i32 @strcmp(ptr " + lv + ", ptr " + rv + ")")
+            if n.i1 == TokKind.Eq { cg.emit(r + " = icmp eq i32 " + cm + ", 0") }
+            else { cg.emit(r + " = icmp ne i32 " + cm + ", 0") }
+            cg.lastType = "bool"
+            return r
+        }
+        # Null-safe string equality when either operand is str?
+        resP = cg.nextTmp()
+        cg.emitAlloca(resP + " = alloca i1")
+        lNull = cg.nextTmp()
+        rNull = cg.nextTmp()
+        bothNull = cg.nextTmp()
+        anyNull = cg.nextTmp()
+        cg.emit(lNull + " = icmp eq ptr " + lv + ", null")
+        cg.emit(rNull + " = icmp eq ptr " + rv + ", null")
+        cg.emit(bothNull + " = and i1 " + lNull + ", " + rNull)
+        cg.emit(anyNull + " = or i1 " + lNull + ", " + rNull)
+        if n.i1 == TokKind.Eq {
+            cg.emit("store i1 " + bothNull + ", ptr " + resP)
+        } else {
+            neqN = cg.nextTmp()
+            cg.emit(neqN + " = xor i1 " + bothNull + ", true")
+            cg.emit("store i1 " + neqN + ", ptr " + resP)
+        }
+        lCmp = cg.nextLbl("scmp_go")
+        lDone = cg.nextLbl("scmp_end")
+        cg.emit("br i1 " + anyNull + ", label %" + lDone + ", label %" + lCmp)
+        cg.body.append(lCmp + ":\n")
+        cm = cg.nextTmp()
+        cg.emit(cm + " = call i32 @strcmp(ptr " + lv + ", ptr " + rv + ")")
+        cv = cg.nextTmp()
+        if n.i1 == TokKind.Eq { cg.emit(cv + " = icmp eq i32 " + cm + ", 0") }
+        else { cg.emit(cv + " = icmp ne i32 " + cm + ", 0") }
+        cg.emit("store i1 " + cv + ", ptr " + resP)
+        cg.emit("br label %" + lDone)
+        cg.body.append(lDone + ":\n")
+        cg.emit(r + " = load i1, ptr " + resP)
+        cg.lastType = "bool"
+        return r
+    }
+    if n.i1 == TokKind.At {
+        if upIsSimdType(lt) && upIsSimdType(rt) && upCanonSimdType(lt) == upCanonSimdType(rt) {
+            csA = upCanonSimdType(lt)
+            vtyA = cg.llvmTy(csA)
+            pfxA = cg.simdLlvmPrefix(csA)
+            if upSimdIsInt(csA) {
+                cg.emit(r + " = call i64 @" + pfxA + "dot(" + vtyA + " " + lv + ", " + vtyA + " " + rv + ")")
+                cg.lastType = "int"
+            } else {
+                cg.emit(r + " = call double @" + pfxA + "dot(" + vtyA + " " + lv + ", " + vtyA + " " + rv + ")")
+                cg.lastType = "float"
+            }
+            return r
+        }
+        if (lt.startsWith("List<") || lt.startsWith("Array[")) && (rt.startsWith("List<") || rt.startsWith("Array[")) {
+            leAt = cg.stripOpt(cg.tc.stripFrozen(cg.listElemTy(lt)))
+            if upIsFloatType(leAt) {
+                cg.emit(r + " = call double @up_vec_dot_f64(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
+                cg.lastType = "float"
+                return r
+            }
+            if upIsIntType(leAt) {
+                cg.emit(r + " = call i64 @up_vec_dot_i64(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
+                cg.lastType = "int"
+                return r
+            }
+            if leAt.startsWith("List<") || leAt.startsWith("Array[") {
+                cg.emit(r + " = call i64 @up_matmul_f64(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
+                cg.lastType = "List<List<float>>"
+                return r
+            }
+        }
+    }
+    if upIsSimdType(lt) || upIsSimdType(rt) {
+        lcS = upCanonSimdType(lt)
+        rcS = upCanonSimdType(rt)
+        if lcS != "" && rcS != "" && lcS == rcS {
+            vtyS = cg.llvmTy(lcS)
+            pfxS = cg.simdLlvmPrefix(lcS)
+            if n.i1 == TokKind.Plus { cg.emit(r + " = call " + vtyS + " @" + pfxS + "add(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); cg.lastType = lcS; return r }
+            if n.i1 == TokKind.Minus { cg.emit(r + " = call " + vtyS + " @" + pfxS + "sub(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); cg.lastType = lcS; return r }
+            if n.i1 == TokKind.Star { cg.emit(r + " = call " + vtyS + " @" + pfxS + "mul(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); cg.lastType = lcS; return r }
+            if n.i1 == TokKind.Slash { cg.emit(r + " = call " + vtyS + " @" + pfxS + "div(" + vtyS + " " + lv + ", " + vtyS + " " + rv + ")"); cg.lastType = lcS; return r }
+        }
+        if n.i1 == TokKind.Star {
+            sTy = lcS
+            sVec = lv
+            sSc = rv
+            sScTy = rt
+            if sTy == "" { sTy = rcS; sVec = rv; sSc = lv; sScTy = lt }
+            vtyS = cg.llvmTy(sTy)
+            pfxS = cg.simdLlvmPrefix(sTy)
+            if upSimdIsInt(sTy) {
+                cg.emit(r + " = call " + vtyS + " @" + pfxS + "scale(" + vtyS + " " + sVec + ", i64 " + sSc + ")")
+            } else {
+                fs = cg.coerceFloat(sSc, sScTy)
+                cg.emit(r + " = call " + vtyS + " @" + pfxS + "scale(" + vtyS + " " + sVec + ", double " + fs + ")")
+            }
+            cg.lastType = sTy
+            return r
+        }
+    }
+    if (lt.startsWith("List<") || lt.startsWith("Array[")) && (rt.startsWith("List<") || rt.startsWith("Array[")) {
+        leV = cg.stripOpt(cg.tc.stripFrozen(cg.listElemTy(lt)))
+        if upIsFloatType(leV) {
+            if n.i1 == TokKind.Plus { cg.emit(r + " = call i64 @up_vec_add_f64(i64 " + lv + ", i64 " + rv + ")"); cg.lastType = "List<float>"; return r }
+            if n.i1 == TokKind.Minus { cg.emit(r + " = call i64 @up_vec_sub_f64(i64 " + lv + ", i64 " + rv + ")"); cg.lastType = "List<float>"; return r }
+            if n.i1 == TokKind.Star { cg.emit(r + " = call i64 @up_vec_mul_f64(i64 " + lv + ", i64 " + rv + ")"); cg.lastType = "List<float>"; return r }
+            if n.i1 == TokKind.Slash { cg.emit(r + " = call i64 @up_vec_div_f64(i64 " + lv + ", i64 " + rv + ")"); cg.lastType = "List<float>"; return r }
+        } else if upIsIntType(leV) {
+            if n.i1 == TokKind.Plus { cg.emit(r + " = call i64 @up_vec_add_i64(i64 " + lv + ", i64 " + rv + ")"); cg.lastType = "List<int>"; return r }
+            if n.i1 == TokKind.Minus { cg.emit(r + " = call i64 @up_vec_sub_i64(i64 " + lv + ", i64 " + rv + ")"); cg.lastType = "List<int>"; return r }
+            if n.i1 == TokKind.Star { cg.emit(r + " = call i64 @up_vec_mul_i64(i64 " + lv + ", i64 " + rv + ")"); cg.lastType = "List<int>"; return r }
+        }
+    }
+    if n.i1 == TokKind.Star {
+        if (lt.startsWith("List<") || lt.startsWith("Array[")) && upIsFloatType(rt) && upIsFloatType(cg.stripOpt(cg.tc.stripFrozen(cg.listElemTy(lt)))) {
+            cg.emit(r + " = call i64 @up_vec_scale_f64(i64 " + lv + ", double " + rv + ")")
+            cg.lastType = "List<float>"
+            return r
+        }
+        if upIsFloatType(lt) && (rt.startsWith("List<") || rt.startsWith("Array[")) && upIsFloatType(cg.stripOpt(cg.tc.stripFrozen(cg.listElemTy(rt)))) {
+            cg.emit(r + " = call i64 @up_vec_scale_f64(i64 " + rv + ", double " + lv + ")")
+            cg.lastType = "List<float>"
+            return r
+        }
+        if (lt.startsWith("List<") || lt.startsWith("Array[")) && rt == "int" {
+            cg.emit(r + " = call i64 @up_list_repeat(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "List<" + cg.tc.arrayElemType(lt) + ">"
+            return r
+        }
+        if lt == "int" && (rt.startsWith("List<") || rt.startsWith("Array[")) {
+            cg.emit(r + " = call i64 @up_list_repeat(i64 " + rv + ", i64 " + lv + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "List<" + cg.tc.arrayElemType(rt) + ">"
+            return r
+        }
+        if cg.isStrLike(lt) && rt == "int" {
+            cg.emit(r + " = call ptr @up_strings_repeat(ptr " + lv + ", i64 " + rv + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if lt == "int" && cg.isStrLike(rt) {
+            cg.emit(r + " = call ptr @up_strings_repeat(ptr " + rv + ", i64 " + lv + ")")
+            cg.lastType = "str"
+            return r
+        }
+    }
+    return ""
+}
+
+func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str, rt: str) -> str {
+    if upIsFloatType(lt) || upIsFloatType(rt) {
+        fl = cg.coerceFloat(lv, lt)
+        fr = cg.coerceFloat(rv, rt)
+        fpF = cg.fpOpFlags()
+        if n.i1 == TokKind.Plus { cg.emit(r + " = fadd " + fpF + "double " + fl + ", " + fr); cg.lastType = "float"; return r }
+        if n.i1 == TokKind.Minus { cg.emit(r + " = fsub " + fpF + "double " + fl + ", " + fr); cg.lastType = "float"; return r }
+        if n.i1 == TokKind.Star { cg.emit(r + " = fmul " + fpF + "double " + fl + ", " + fr); cg.lastType = "float"; return r }
+        if n.i1 == TokKind.Slash { cg.emit(r + " = fdiv double " + fl + ", " + fr); cg.lastType = "float"; return r }
+        if n.i1 == TokKind.FloorDiv {
+            fd = cg.nextTmp()
+            cg.emit(fd + " = fdiv double " + fl + ", " + fr)
+            cg.emit(r + " = call double @up_math_floor(double " + fd + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if n.i1 == TokKind.Pow {
+            cg.emit(r + " = call double @up_math_pow(double " + fl + ", double " + fr + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if n.i1 == TokKind.Eq { cg.emit(r + " = fcmp oeq double " + fl + ", " + fr); cg.lastType = "bool"; return r }
+        if n.i1 == TokKind.Ne { cg.emit(r + " = fcmp une double " + fl + ", " + fr); cg.lastType = "bool"; return r }
+        if n.i1 == TokKind.Lt { cg.emit(r + " = fcmp olt double " + fl + ", " + fr); cg.lastType = "bool"; return r }
+        if n.i1 == TokKind.Gt { cg.emit(r + " = fcmp ogt double " + fl + ", " + fr); cg.lastType = "bool"; return r }
+        if n.i1 == TokKind.Le { cg.emit(r + " = fcmp ole double " + fl + ", " + fr); cg.lastType = "bool"; return r }
+        if n.i1 == TokKind.Ge { cg.emit(r + " = fcmp oge double " + fl + ", " + fr); cg.lastType = "bool"; return r }
+    }
+    if n.i1 == TokKind.Plus { cg.emit(r + " = add i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Minus { cg.emit(r + " = sub i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Star { cg.emit(r + " = mul i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Slash {
+        rhsDiv = cg.p.nodes[n.b]
+        if rhsDiv.kind == NodeKind.IntLit && rhsDiv.s1.toInt() != 0 && rhsDiv.s1.toInt() != -1 {
+            cg.emit(r + " = sdiv i64 " + lv + ", " + rv)
+        } else {
+            cg.emit(r + " = call i64 @up_checked_sdiv(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+        }
+        cg.lastType = "int"
+        return r
+    }
+    if n.i1 == TokKind.FloorDiv {
+        cg.emit(r + " = call i64 @up_floordiv_i64(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if n.i1 == TokKind.Pow {
+        cg.emit(r + " = call i64 @up_pow_i64(i64 " + lv + ", i64 " + rv + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if n.i1 == TokKind.Percent {
+        rhsMod = cg.p.nodes[n.b]
+        if rhsMod.kind == NodeKind.IntLit && rhsMod.s1.toInt() != 0 && rhsMod.s1.toInt() != -1 {
+            cg.emit(r + " = srem i64 " + lv + ", " + rv)
+        } else {
+            cg.emit(r + " = call i64 @up_checked_srem(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 1)")
+        }
+        cg.lastType = "int"
+        return r
+    }
+    if n.i1 == TokKind.Amp { cg.emit(r + " = and i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Pipe { cg.emit(r + " = or i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Caret { cg.emit(r + " = xor i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Shl { cg.emit(r + " = shl i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Shr { cg.emit(r + " = ashr i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    cty = cg.llvmTy(lt)
+    if lt == "nil" { cty = cg.llvmTy(rt) }
+    lvC = cg.coerceToLlvm(lv, lt, cty)
+    rvC = cg.coerceToLlvm(rv, rt, cty)
+    if cty == "double" {
+        if n.i1 == TokKind.Eq { cg.emit(r + " = fcmp oeq double " + lvC + ", " + rvC); cg.lastType = "bool"; return r }
+        if n.i1 == TokKind.Ne { cg.emit(r + " = fcmp une double " + lvC + ", " + rvC); cg.lastType = "bool"; return r }
+    }
+    if cty == "ptr" && (n.i1 == TokKind.Lt || n.i1 == TokKind.Le || n.i1 == TokKind.Gt || n.i1 == TokKind.Ge) {
+        scOrd = cg.nextTmp()
+        cg.emit(scOrd + " = call i32 @strcmp(ptr " + lvC + ", ptr " + rvC + ")")
+        if n.i1 == TokKind.Lt { cg.emit(r + " = icmp slt i32 " + scOrd + ", 0") }
+        else if n.i1 == TokKind.Le { cg.emit(r + " = icmp sle i32 " + scOrd + ", 0") }
+        else if n.i1 == TokKind.Gt { cg.emit(r + " = icmp sgt i32 " + scOrd + ", 0") }
+        else { cg.emit(r + " = icmp sge i32 " + scOrd + ", 0") }
+        cg.lastType = "bool"
+        return r
+    }
+    if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne {
+        lb = cg.stripOpt(cg.tc.stripFrozen(lt))
+        rb = cg.stripOpt(cg.tc.stripFrozen(rt))
+        if lb == rb && cg.tc.isTupleType(lb) && cg.tc.isHashableType(lb) {
+            tcls = cg.tc.resolveCls(lb)
+            eqR = cg.nextTmp()
+            cg.emit(eqR + " = call i1 @up_eq_" + tcls + "(i64 " + lv + ", i64 " + rv + ")")
+            if n.i1 == TokKind.Eq {
+                cg.lastType = "bool"
+                return eqR
+            }
+            cg.emit(r + " = xor i1 " + eqR + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        if lb == rb && (lb.startsWith("Map<") || lb.startsWith("Set<")) {
+            eqR = cg.nextTmp()
+            cg.emit(eqR + " = call i1 @up_gmap_eq(i64 " + lv + ", i64 " + rv + ")")
+            if n.i1 == TokKind.Eq {
+                cg.lastType = "bool"
+                return eqR
+            }
+            cg.emit(r + " = xor i1 " + eqR + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+    }
+    if n.i1 == TokKind.Eq { cg.emit(r + " = icmp eq " + cty + " " + lvC + ", " + rvC); cg.lastType = "bool"; return r }
+    if n.i1 == TokKind.Ne { cg.emit(r + " = icmp ne " + cty + " " + lvC + ", " + rvC); cg.lastType = "bool"; return r }
+    if n.i1 == TokKind.Lt { cg.emit(r + " = icmp slt i64 " + lv + ", " + rv); cg.lastType = "bool"; return r }
+    if n.i1 == TokKind.Gt { cg.emit(r + " = icmp sgt i64 " + lv + ", " + rv); cg.lastType = "bool"; return r }
+    if n.i1 == TokKind.Le { cg.emit(r + " = icmp sle i64 " + lv + ", " + rv); cg.lastType = "bool"; return r }
+    if n.i1 == TokKind.Ge { cg.emit(r + " = icmp sge i64 " + lv + ", " + rv); cg.lastType = "bool"; return r }
+    cg.lastType = "int"
+    return "0"
+}
+
+func cgeEmitBinary(cg: Codegen, n: Node) -> str {
+    # Short-circuit && / ||
+    if n.i1 == TokKind.And || n.i1 == TokKind.Or {
+        resP = cg.nextTmp()
+        cg.emitAlloca(resP + " = alloca i1")
+        lv = cg.emitExpr(n.a)
+        cg.emit("store i1 " + lv + ", ptr " + resP)
+        lr = cg.nextLbl("srhs")
+        le = cg.nextLbl("send")
+        if n.i1 == TokKind.And {
+            cg.emit("br i1 " + lv + ", label %" + lr + ", label %" + le)
+        } else {
+            cg.emit("br i1 " + lv + ", label %" + le + ", label %" + lr)
+        }
+        cg.body.append(lr + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        rv = cg.emitExpr(n.b)
+        cg.emit("store i1 " + rv + ", ptr " + resP)
+        cg.emit("br label %" + le)
+        cg.body.append(le + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        out = cg.nextTmp()
+        cg.emit(out + " = load i1, ptr " + resP)
+        cg.lastType = "bool"
+        return out
+    }
+    lv = cg.emitExpr(n.a)
+    lt = cg.lastType
+    lOptHas = cg.lastOptHasVal
+    rv = cg.emitExpr(n.b)
+    rt = cg.lastType
+    rOptHas = cg.lastOptHasVal
+    r = cg.nextTmp()
+    spRes = cgeEmitBinarySpecial(cg, n, r, lv, lt, lOptHas, rv, rt, rOptHas)
+    if spRes != "" { return spRes }
+    return cgeEmitBinaryNumCmp(cg, n, r, lv, lt, rv, rt)
+}
+
+func cgeEmitElvis(cg: Codegen, n: Node) -> str {
+    lv = cg.emitExpr(n.a)
+    lt = cg.lastType
+    hasFlag = cg.lastOptHasVal
+    if lt == "nil" {
+        return cg.emitExpr(n.b)
+    }
+    lLlvm = cg.llvmTy(lt)
+    nn = ""
+    if hasFlag != "" && cg.isPrimTy(cg.stripOpt(lt)) {
+        nn = hasFlag
+    } else {
+        nn = cg.emitIsNonNil(lv, lLlvm)
+    }
+    lLhs = cg.nextLbl("elv_lhs")
+    lRhs = cg.nextLbl("elv_rhs")
+    lEnd = cg.nextLbl("elv_end")
+    cg.emit("br i1 " + nn + ", label %" + lLhs + ", label %" + lRhs)
+    cg.body.append(lRhs + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    rv = cg.emitExpr(n.b)
+    rt = cg.lastType
+    baseL = cg.stripOpt(lt)
+    resTy = baseL
+    if rt == "nil" || rt.endsWith("?") {
+        resTy = cg.tc.makeOpt(baseL)
+    } else if (baseL == "int" && rt == "float") || (baseL == "float" && rt == "int") {
+        resTy = "float"
+    }
+    resLlvm = cg.llvmTy(resTy)
+    resP = cg.nextTmp()
+    cg.emitAlloca(resP + " = alloca " + resLlvm)
+    rv2 = cg.coerceToLlvm(rv, rt, resLlvm)
+    cg.emit("store " + resLlvm + " " + rv2 + ", ptr " + resP)
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lLhs + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    lv2 = cg.coerceToLlvm(lv, lt, resLlvm)
+    cg.emit("store " + resLlvm + " " + lv2 + ", ptr " + resP)
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lEnd + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    out = cg.nextTmp()
+    cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
+    cg.lastType = resTy
+    return out
+}
+
+func cgeEmitTernary(cg: Codegen, n: Node) -> str {
+    cv = cg.emitCondBool(n.a)
+    lThen = cg.nextLbl("ter_then")
+    lElse = cg.nextLbl("ter_else")
+    lThenFin = cg.nextLbl("ter_tfin")
+    lElseFin = cg.nextLbl("ter_efin")
+    lEnd = cg.nextLbl("ter_end")
+    cg.emit("br i1 " + cv + ", label %" + lThen + ", label %" + lElse)
+    cg.body.append(lThen + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    tNarrowVar = ""
+    tPrevNarrowTy = ""
+    tPrevNarrowPtr = ""
+    if n.a >= 0 {
+        cnT = cg.p.nodes[n.a]
+        if cnT.kind == NodeKind.IsExpr && cnT.a >= 0 {
+            vnT = cg.p.nodes[cnT.a]
+            if vnT.kind == NodeKind.Ident && cg.isVarActive(vnT.s1) {
+                curTT = cg.varTypes[vnT.s1]
+                curBT = cg.stripOpt(cg.tc.stripFrozen(curTT))
+                tgtBT = cg.stripOpt(cg.tc.stripFrozen(cnT.s1))
+                canNT = (cg.tc.clsIds.has(curBT) && cg.tc.clsIds.has(tgtBT) && cg.tc.isSubclass(tgtBT, curBT)) || (curTT.endsWith("?") && curBT == tgtBT) || (cg.tc.isClassOnlyUnion(curBT) && cg.tc.unionMemberIdx(curBT, tgtBT) >= 0)
+                if canNT {
+                    tNarrowVar = vnT.s1
+                    tPrevNarrowTy = curTT
+                    cg.varTypes[tNarrowVar] = cnT.s1
+                } else if cg.tc.isTaggedUnion(curBT) && cg.tc.unionMemberIdx(curBT, tgtBT) >= 0 {
+                    tNarrowVar = vnT.s1
+                    tPrevNarrowTy = curTT
+                    tPrevNarrowPtr = cg.varPtrs[tNarrowVar]
+                    rawUT = cg.nextTmp()
+                    cg.emit(rawUT + " = load { i8, i64 }, ptr " + tPrevNarrowPtr)
+                    unpT = cg.emitUnpackUnion(rawUT, cnT.s1)
+                    nSlotT = cg.nextTmp()
+                    nLlvmT = cg.llvmTy(cnT.s1)
+                    cg.emitAlloca(nSlotT + " = alloca " + nLlvmT)
+                    cg.emit("store " + nLlvmT + " " + unpT + ", ptr " + nSlotT)
+                    cg.varPtrs[tNarrowVar] = nSlotT
+                    cg.varTypes[tNarrowVar] = cnT.s1
+                }
+            }
+        } else {
+            nnT = cg.cgCondNonNilNarrowVar(n.a, true)
+            if nnT != "" {
+                tNarrowVar = nnT
+                tPrevNarrowTy = cg.varTypes[nnT]
+                cg.varTypes[tNarrowVar] = cg.tc.stripOpt(tPrevNarrowTy)
+            }
+        }
+    }
+    tv = cg.emitExpr(n.b)
+    tt = cg.lastType
+    tOptHas = cg.lastOptHasVal
+    if tNarrowVar != "" {
+        cg.varTypes[tNarrowVar] = tPrevNarrowTy
+        if tPrevNarrowPtr != "" {
+            cg.varPtrs[tNarrowVar] = tPrevNarrowPtr
+        }
+    }
+    cg.emit("br label %" + lThenFin)
+    cg.body.append(lElse + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    eNarrowVar = ""
+    ePrevNarrowTy = ""
+    if n.a >= 0 {
+        nnET = cg.cgCondNonNilNarrowVar(n.a, false)
+        if nnET != "" {
+            eNarrowVar = nnET
+            ePrevNarrowTy = cg.varTypes[nnET]
+            cg.varTypes[eNarrowVar] = cg.tc.stripOpt(ePrevNarrowTy)
+        }
+    }
+    ev = cg.emitExpr(n.c)
+    et = cg.lastType
+    eOptHas = cg.lastOptHasVal
+    if eNarrowVar != "" {
+        cg.varTypes[eNarrowVar] = ePrevNarrowTy
+    }
+    cg.emit("br label %" + lElseFin)
+    resTy = tt
+    if tt == "nil" && et == "nil" { resTy = "nil" }
+    else if tt == "nil" { resTy = cg.tc.makeOpt(et) }
+    else if et == "nil" { resTy = cg.tc.makeOpt(tt) }
+    else if (tt == "int" && et == "float") || (tt == "float" && et == "int") { resTy = "float" }
+    else if tt.endsWith("?") || et.endsWith("?") { resTy = cg.tc.makeOpt(cg.stripOpt(tt)) }
+    resLlvm = cg.llvmTy(resTy)
+    if resTy == "nil" || resLlvm == "void" {
+        cg.body.append(lThenFin + ":\n")
+        cg.emit("br label %" + lEnd)
+        cg.body.append(lElseFin + ":\n")
+        cg.emit("br label %" + lEnd)
+        cg.body.append(lEnd + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        cg.lastType = "nil"
+        return "0"
+    }
+    trackPrimOpt = resTy.endsWith("?") && cg.isPrimTy(cg.stripOpt(resTy))
+    resP = cg.nextTmp()
+    cg.emitAlloca(resP + " = alloca " + resLlvm)
+    hasP = ""
+    if trackPrimOpt {
+        hasP = cg.nextTmp()
+        cg.emitAlloca(hasP + " = alloca i1")
+    }
+    cg.body.append(lThenFin + ":\n")
+    tv2 = cg.coerceToLlvm(tv, tt, resLlvm)
+    cg.emit("store " + resLlvm + " " + tv2 + ", ptr " + resP)
+    if trackPrimOpt {
+        thv = "true"
+        if tt == "nil" { thv = "false" }
+        else if tOptHas != "" { thv = tOptHas }
+        else if tt.endsWith("?") { thv = cg.emitIsNonNil(tv, cg.llvmTy(tt)) }
+        cg.emit("store i1 " + thv + ", ptr " + hasP)
+    }
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lElseFin + ":\n")
+    ev2 = cg.coerceToLlvm(ev, et, resLlvm)
+    cg.emit("store " + resLlvm + " " + ev2 + ", ptr " + resP)
+    if trackPrimOpt {
+        ehv = "true"
+        if et == "nil" { ehv = "false" }
+        else if eOptHas != "" { ehv = eOptHas }
+        else if et.endsWith("?") { ehv = cg.emitIsNonNil(ev, cg.llvmTy(et)) }
+        cg.emit("store i1 " + ehv + ", ptr " + hasP)
+    }
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lEnd + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    out = cg.nextTmp()
+    cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
+    if trackPrimOpt {
+        hvT = cg.nextTmp()
+        cg.emit(hvT + " = load i1, ptr " + hasP)
+        cg.lastOptHasVal = hvT
+    }
+    cg.lastType = resTy
+    return out
+}
+
+func cgeEmitTryProp(cg: Codegen, n: Node) -> str {
+    lv = cg.emitExpr(n.a)
+    lt = cg.lastType
+    hasFlag = cg.lastOptHasVal
+    lLlvm = cg.llvmTy(lt)
+    nn = ""
+    if hasFlag != "" && cg.isPrimTy(cg.stripOpt(lt)) {
+        nn = hasFlag
+    } else {
+        nn = cg.emitIsNonNil(lv, lLlvm)
+    }
+    lOk = cg.nextLbl("try_ok")
+    lNil = cg.nextLbl("try_nil")
+    cg.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lNil)
+    cg.body.append(lNil + ":\n")
+    cg.emitCleanupsTo(0)
+    if cg.fnScope != "" {
+        cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
+    }
+    if cg.curTraceFn {
+        cg.emit("call void @up_dbg_leave()")
+    }
+    retLlvm = cg.llvmTy(cg.curRet)
+    if cg.curRet == "nil" {
+        cg.emit("ret void")
+    } else {
+        nilV = cg.coerceToType("0", "nil", cg.curRet)
+        cg.emit("ret " + retLlvm + " " + nilV)
+    }
+    cg.body.append(lOk + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    baseT = cg.stripOpt(lt)
+    baseLlvm = cg.llvmTy(baseT)
+    outVal = cg.coerceToLlvm(lv, lt, baseLlvm)
+    cg.lastType = baseT
+    cg.lastOptHasVal = ""
+    return outVal
+}
+
+func cgeEmitMatchExpr(cg: Codegen, n: Node) -> str {
+    sv = cg.emitExpr(n.a)
+    st = cg.lastType
+    stIsOpt = st.endsWith("?")
+    stNorm = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(st)))
+    lEnd = cg.nextLbl("mex_end")
+    armFinLbls = List<str>()
+    armVals = List<str>()
+    armTys = List<str>()
+    hasWild = false
+    for i in range(len(n.kids)) {
+        arm = cg.p.nodes[n.kids[i]]
+        hasGuard = arm.b >= 0
+        lBody = cg.nextLbl("mex_arm")
+        lFin = cg.nextLbl("mex_fin")
+        lNext = cg.nextLbl("mex_nxt")
+        if arm.i1 == 1 {
+            if !hasGuard { hasWild = true }
+            cg.emit("br label %" + lBody)
+        } else if arm.i1 == 2 {
+            patBM = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(arm.s2)))
+            matchedTM = "false"
+            if stIsOpt && patBM == "nil" {
+                isNn = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                matchedTM = cg.nextTmp()
+                cg.emit(matchedTM + " = xor i1 " + isNn + ", true")
+            } else if stIsOpt && stNorm == patBM {
+                matchedTM = cg.emitIsNonNil(sv, cg.llvmTy(st))
+            } else if cg.tc.isTaggedUnion(stNorm) {
+                tIdxME = cg.tc.unionMemberIdx(stNorm, patBM)
+                if tIdxME >= 0 {
+                    tvME = cg.nextTmp()
+                    matchedTM = cg.nextTmp()
+                    cg.emit(tvME + " = extractvalue { i8, i64 } " + sv + ", 0")
+                    cg.emit(matchedTM + " = icmp eq i8 " + tvME + ", " + str(tIdxME))
+                }
+            } else if (cg.tc.isClassOnlyUnion(stNorm) || cg.tc.clsIds.has(stNorm)) && cg.tc.clsIds.has(patBM) {
+                dstTidME = cg.tc.clsIds[patBM]
+                matchedTM = cg.nextTmp()
+                cg.emit(matchedTM + " = call i1 @up_is_handle_type(i64 " + sv + ", i32 " + str(dstTidME) + ")")
+            } else if stNorm == patBM {
+                matchedTM = "true"
+            }
+            cg.emit("br i1 " + matchedTM + ", label %" + lBody + ", label %" + lNext)
+        } else {
+            matched = "false"
+            for k in range(len(arm.kids)) {
+                pNode = cg.p.nodes[arm.kids[k]]
+                cm = cg.nextTmp()
+                if pNode.kind == NodeKind.RangePat {
+                    loV = cg.emitExpr(pNode.a)
+                    hiV = cg.emitExpr(pNode.b)
+                    svI = cg.coerceToLlvm(sv, st, "i64")
+                    cLo = cg.nextTmp()
+                    cHi = cg.nextTmp()
+                    cg.emit(cLo + " = icmp sge i64 " + svI + ", " + loV)
+                    if pNode.i1 == 1 {
+                        cg.emit(cHi + " = icmp sle i64 " + svI + ", " + hiV)
+                    } else {
+                        cg.emit(cHi + " = icmp slt i64 " + svI + ", " + hiV)
+                    }
+                    cg.emit(cm + " = and i1 " + cLo + ", " + cHi)
+                } else if stIsOpt && pNode.kind == NodeKind.NilLit {
+                    isNn2 = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                    cg.emit(cm + " = xor i1 " + isNn2 + ", true")
+                } else {
+                    pv = cg.emitExpr(arm.kids[k])
+                    if stNorm == "str" {
+                        sc = cg.nextTmp()
+                        cg.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                        cg.emit(cm + " = icmp eq i32 " + sc + ", 0")
+                    } else if upIsFloatType(stNorm) {
+                        cg.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
+                    } else {
+                        svC = sv
+                        if stIsOpt { svC = cg.coerceToLlvm(sv, st, cg.llvmTy(stNorm)) }
+                        pvC = cg.coerceToLlvm(pv, cg.lastType, cg.llvmTy(stNorm))
+                        cg.emit(cm + " = icmp eq " + cg.llvmTy(stNorm) + " " + svC + ", " + pvC)
+                    }
+                }
+                if k == 0 {
+                    matched = cm
+                } else {
+                    orv = cg.nextTmp()
+                    cg.emit(orv + " = or i1 " + matched + ", " + cm)
+                    matched = orv
+                }
+            }
+            cg.emit("br i1 " + matched + ", label %" + lBody + ", label %" + lNext)
+        }
+        cg.body.append(lBody + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        av = "0"
+        at = "nil"
+        if arm.i1 == 2 && arm.s1 != "" {
+            cg.pushVarScope()
+            bValME = sv
+            if cg.tc.isTaggedUnion(stNorm) {
+                bValME = cg.emitUnpackUnion(sv, arm.s2)
+            } else if stIsOpt {
+                bValME = cg.coerceToLlvm(sv, st, cg.llvmTy(arm.s2))
+            }
+            bLlvmME = cg.llvmTy(arm.s2)
+            bSlotME = cg.nextTmp()
+            cg.emitAlloca(bSlotME + " = alloca " + bLlvmME)
+            cg.emit("store " + bLlvmME + " " + bValME + ", ptr " + bSlotME)
+            cg.bindVar(arm.s1, bSlotME, arm.s2, cg.curScope)
+            if hasGuard {
+                lGuardOk = cg.nextLbl("mex_grd")
+                gCond = cg.emitCondBool(arm.b)
+                cg.emit("br i1 " + gCond + ", label %" + lGuardOk + ", label %" + lNext)
+                cg.body.append(lGuardOk + ":\n")
+            }
+            av = cg.emitExpr(arm.a)
+            at = cg.lastType
+            cg.popVarScope()
+        } else {
+            if hasGuard {
+                lGuardOk2 = cg.nextLbl("mex_grd")
+                gCond2 = cg.emitCondBool(arm.b)
+                cg.emit("br i1 " + gCond2 + ", label %" + lGuardOk2 + ", label %" + lNext)
+                cg.body.append(lGuardOk2 + ":\n")
+            }
+            av = cg.emitExpr(arm.a)
+            at = cg.lastType
+        }
+        cg.emit("br label %" + lFin)
+        armFinLbls.push(lFin)
+        armVals.push(av)
+        armTys.push(at)
+        if arm.i1 != 1 || hasGuard {
+            cg.body.append(lNext + ":\n")
+        }
+    }
+    lDef = cg.nextLbl("mex_def")
+    if !hasWild {
+        cg.emit("br label %" + lDef)
+    }
+    resTy = "nil"
+    hasNilArm = false
+    for i in range(len(armTys)) {
+        at = armTys[i]
+        if at == "nil" { hasNilArm = true }
+        else if resTy == "nil" { resTy = at }
+        else if resTy != at && cg.tc.typesCompat(at, resTy) { resTy = at }
+    }
+    if hasNilArm && resTy != "nil" { resTy = cg.tc.makeOpt(resTy) }
+    resLlvm = cg.llvmTy(resTy)
+    if resTy == "nil" || resLlvm == "void" {
+        for i in range(len(armFinLbls)) {
+            cg.body.append(armFinLbls[i] + ":\n")
+            cg.emit("br label %" + lEnd)
+        }
+        if !hasWild {
+            cg.body.append(lDef + ":\n")
+            cg.emit("br label %" + lEnd)
+        }
+        cg.body.append(lEnd + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        cg.lastType = "nil"
+        return "0"
+    }
+    resP = cg.nextTmp()
+    cg.emitAlloca(resP + " = alloca " + resLlvm)
+    for i in range(len(armFinLbls)) {
+        cg.body.append(armFinLbls[i] + ":\n")
+        av2 = cg.coerceToType(armVals[i], armTys[i], resTy)
+        cg.emit("store " + resLlvm + " " + av2 + ", ptr " + resP)
+        cg.emit("br label %" + lEnd)
+    }
+    if !hasWild {
+        cg.body.append(lDef + ":\n")
+        cg.emit("store " + resLlvm + " " + cg.nullValForLlvm(resLlvm) + ", ptr " + resP)
+        cg.emit("br label %" + lEnd)
+    }
+    cg.body.append(lEnd + ":\n")
+    if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+    outM = cg.nextTmp()
+    cg.emit(outM + " = load " + resLlvm + ", ptr " + resP)
+    cg.lastType = resTy
+    return outM
+}
+
+func cgeEmitCastJson(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, srcBase: str, dstBase: str, resTy: str, isSafe: bool) -> str {
+    if srcBase == "Json" && dstBase != "Json" {
+        kid = cg.nextTmp()
+        cg.emit(kid + " = call i8 @up_json_kind_id(i64 " + v + ")")
+        if upIsIntType(dstBase) {
+            ok = cg.nextTmp()
+            cg.emit(ok + " = icmp eq i8 " + kid + ", 3")
+            if isSafe {
+                resP = cg.nextTmp()
+                cg.emitAlloca(resP + " = alloca i64")
+                cg.emit("store i64 0, ptr " + resP)
+                lOk = cg.nextLbl("jci_ok")
+                lEnd = cg.nextLbl("jci_end")
+                cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                cg.body.append(lOk + ":\n")
+                jv = cg.nextTmp()
+                cg.emit(jv + " = call i64 @up_json_as_int(i64 " + v + ")")
+                cg.emit("store i64 " + jv + ", ptr " + resP)
+                cg.emit("br label %" + lEnd)
+                cg.body.append(lEnd + ":\n")
+                out = cg.nextTmp()
+                cg.emit(out + " = load i64, ptr " + resP)
+                cg.lastOptHasVal = ok
+                cg.lastType = resTy
+                return out
+            }
+            lOk = cg.nextLbl("jci_ok")
+            lFail = cg.nextLbl("jci_fail")
+            cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+            cg.body.append(lFail + ":\n")
+            ms = cg.internStr("bad cast: expected Json integer for 'as " + dstBase + "'")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOk + ":\n")
+            out = cg.nextTmp()
+            cg.emit(out + " = call i64 @up_json_as_int(i64 " + v + ")")
+            cg.lastType = resTy
+            return out
+        }
+        if upIsFloatType(dstBase) {
+            isF = cg.nextTmp()
+            isI = cg.nextTmp()
+            ok = cg.nextTmp()
+            cg.emit(isF + " = icmp eq i8 " + kid + ", 4")
+            cg.emit(isI + " = icmp eq i8 " + kid + ", 3")
+            cg.emit(ok + " = or i1 " + isF + ", " + isI)
+            if isSafe {
+                resP = cg.nextTmp()
+                cg.emitAlloca(resP + " = alloca double")
+                cg.emit("store double 0.0, ptr " + resP)
+                lOk = cg.nextLbl("jcf_ok")
+                lEnd = cg.nextLbl("jcf_end")
+                cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                cg.body.append(lOk + ":\n")
+                jv = cg.nextTmp()
+                cg.emit(jv + " = call double @up_json_as_float(i64 " + v + ")")
+                cg.emit("store double " + jv + ", ptr " + resP)
+                cg.emit("br label %" + lEnd)
+                cg.body.append(lEnd + ":\n")
+                out = cg.nextTmp()
+                cg.emit(out + " = load double, ptr " + resP)
+                cg.lastOptHasVal = ok
+                cg.lastType = resTy
+                return out
+            }
+            lOk = cg.nextLbl("jcf_ok")
+            lFail = cg.nextLbl("jcf_fail")
+            cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+            cg.body.append(lFail + ":\n")
+            ms = cg.internStr("bad cast: expected Json number for 'as " + dstBase + "'")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOk + ":\n")
+            out = cg.nextTmp()
+            cg.emit(out + " = call double @up_json_as_float(i64 " + v + ")")
+            cg.lastType = resTy
+            return out
+        }
+        if dstBase == "str" {
+            ok = cg.nextTmp()
+            cg.emit(ok + " = icmp eq i8 " + kid + ", 5")
+            if isSafe {
+                resP = cg.nextTmp()
+                cg.emitAlloca(resP + " = alloca ptr")
+                cg.emit("store ptr null, ptr " + resP)
+                lOk = cg.nextLbl("jcs_ok")
+                lEnd = cg.nextLbl("jcs_end")
+                cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                cg.body.append(lOk + ":\n")
+                jv = cg.nextTmp()
+                cg.emit(jv + " = call ptr @up_json_as_str(i64 " + v + ")")
+                cg.emit("store ptr " + jv + ", ptr " + resP)
+                cg.emit("br label %" + lEnd)
+                cg.body.append(lEnd + ":\n")
+                out = cg.nextTmp()
+                cg.emit(out + " = load ptr, ptr " + resP)
+                cg.lastType = resTy
+                return out
+            }
+            lOk = cg.nextLbl("jcs_ok")
+            lFail = cg.nextLbl("jcs_fail")
+            cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+            cg.body.append(lFail + ":\n")
+            ms = cg.internStr("bad cast: expected Json string for 'as str'")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOk + ":\n")
+            out = cg.nextTmp()
+            cg.emit(out + " = call ptr @up_json_as_str(i64 " + v + ")")
+            cg.lastType = resTy
+            return out
+        }
+        if dstBase == "bool" {
+            ok = cg.nextTmp()
+            cg.emit(ok + " = icmp eq i8 " + kid + ", 2")
+            if isSafe {
+                resP = cg.nextTmp()
+                cg.emitAlloca(resP + " = alloca i1")
+                cg.emit("store i1 false, ptr " + resP)
+                lOk = cg.nextLbl("jcb_ok")
+                lEnd = cg.nextLbl("jcb_end")
+                cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lEnd)
+                cg.body.append(lOk + ":\n")
+                jv = cg.nextTmp()
+                cg.emit(jv + " = call i1 @up_json_as_bool(i64 " + v + ")")
+                cg.emit("store i1 " + jv + ", ptr " + resP)
+                cg.emit("br label %" + lEnd)
+                cg.body.append(lEnd + ":\n")
+                out = cg.nextTmp()
+                cg.emit(out + " = load i1, ptr " + resP)
+                cg.lastOptHasVal = ok
+                cg.lastType = resTy
+                return out
+            }
+            lOk = cg.nextLbl("jcb_ok")
+            lFail = cg.nextLbl("jcb_fail")
+            cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+            cg.body.append(lFail + ":\n")
+            ms = cg.internStr("bad cast: expected Json bool for 'as bool'")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOk + ":\n")
+            out = cg.nextTmp()
+            cg.emit(out + " = call i1 @up_json_as_bool(i64 " + v + ")")
+            cg.lastType = resTy
+            return out
+        }
+    }
+
+    return ""
+}
+
+func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, srcBase: str, dstBase: str, resTy: str, isSafe: bool) -> str {
+    if cg.tc.clsIds.has(srcBase) && cg.tc.clsIds.has(dstBase) {
+        dstTid = cg.tc.clsIds[dstBase]
+        if cg.tc.isSubclass(srcBase, dstBase) {
+            # Upcast is statically guaranteed (if non-nil)
+            cg.lastType = resTy
+            return v
+        }
+        if isSafe {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_safe_cast_handle(i64 " + v + ", i32 " + str(dstTid) + ")")
+            cg.lastType = resTy
+            return r
+        }
+        ms = cg.internStr("bad cast: cannot cast " + srcBase + " to " + dstBase)
+        if cg.wasmMode {
+            okH = cg.nextTmp()
+            cg.emit(okH + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
+            lOk = cg.nextLbl("chk_ok")
+            lFail = cg.nextLbl("chk_fail")
+            cg.emit("br i1 " + okH + ", label %" + lOk + ", label %" + lFail)
+            cg.body.append(lFail + ":\n")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emitWasmUnwindReturn()
+            cg.body.append(lOk + ":\n")
+            cg.lastType = resTy
+            return v
+        }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_check_cast_handle(i64 " + v + ", i32 " + str(dstTid) + ", ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = resTy
+        return r
+    }
+
+    # 3. Numeric conversions (`int <-> float`, integer family widths, `bool <-> int/float`)
+    if upIsFloatType(dstBase) && upIsIntType(srcBase) {
+        r = cg.coerceFloat(v, st)
+        if isSafe { cg.lastOptHasVal = "true" }
+        cg.lastType = resTy
+        return r
+    }
+    if upIsIntType(dstBase) && upIsFloatType(srcBase) {
+        if isSafe {
+            isFin = cg.nextTmp()
+            cg.emit(isFin + " = call i1 @up_math_isfinite(double " + v + ")")
+            resP = cg.nextTmp()
+            cg.emitAlloca(resP + " = alloca i64")
+            cg.emit("store i64 0, ptr " + resP)
+            lOk = cg.nextLbl("f2i_ok")
+            lEnd = cg.nextLbl("f2i_end")
+            cg.emit("br i1 " + isFin + ", label %" + lOk + ", label %" + lEnd)
+            cg.body.append(lOk + ":\n")
+            ti = cg.nextTmp()
+            cg.emit(ti + " = fptosi double " + v + " to i64")
+            cg.emit("store i64 " + ti + ", ptr " + resP)
+            cg.emit("br label %" + lEnd)
+            cg.body.append(lEnd + ":\n")
+            out = cg.nextTmp()
+            cg.emit(out + " = load i64, ptr " + resP)
+            cg.lastOptHasVal = isFin
+            cg.lastType = resTy
+            return out
+        }
+        r = cg.nextTmp()
+        cg.emit(r + " = fptosi double " + v + " to i64")
+        cg.lastType = resTy
+        return r
+    }
+    if upIsIntType(dstBase) && upIsIntType(srcBase) {
+        r = v
+        if dstBase == "int8" {
+            t8 = cg.nextTmp()
+            cg.emit(t8 + " = trunc i64 " + v + " to i8")
+            r = cg.nextTmp()
+            cg.emit(r + " = sext i8 " + t8 + " to i64")
+        } else if dstBase == "uint8" || dstBase == "byte" {
+            r = cg.nextTmp()
+            cg.emit(r + " = and i64 " + v + ", 255")
+        } else if dstBase == "int16" {
+            t16 = cg.nextTmp()
+            cg.emit(t16 + " = trunc i64 " + v + " to i16")
+            r = cg.nextTmp()
+            cg.emit(r + " = sext i16 " + t16 + " to i64")
+        } else if dstBase == "uint16" {
+            r = cg.nextTmp()
+            cg.emit(r + " = and i64 " + v + ", 65535")
+        } else if dstBase == "int32" {
+            t32 = cg.nextTmp()
+            cg.emit(t32 + " = trunc i64 " + v + " to i32")
+            r = cg.nextTmp()
+            cg.emit(r + " = sext i32 " + t32 + " to i64")
+        } else if dstBase == "uint32" {
+            r = cg.nextTmp()
+            cg.emit(r + " = and i64 " + v + ", 4294967295")
+        } else if dstBase == "uint4" {
+            r = cg.nextTmp()
+            cg.emit(r + " = and i64 " + v + ", 15")
+        } else if dstBase == "int4" {
+            t4 = cg.nextTmp()
+            cg.emit(t4 + " = trunc i64 " + v + " to i4")
+            r = cg.nextTmp()
+            cg.emit(r + " = sext i4 " + t4 + " to i64")
+        }
+        if isSafe {
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+        }
+        cg.lastType = resTy
+        return r
+    }
+    if upIsFloatType(dstBase) && upIsFloatType(srcBase) {
+        r = v
+        if dstBase == "float32" {
+            tf = cg.nextTmp()
+            cg.emit(tf + " = fptrunc double " + v + " to float")
+            r = cg.nextTmp()
+            cg.emit(r + " = fpext float " + tf + " to double")
+        }
+        if isSafe {
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+        }
+        cg.lastType = resTy
+        return r
+    }
+
+    return ""
+}
+
+func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, srcBase: str, dstBase: str, resTy: str, isSafe: bool) -> str {
+    if dstBase == "str" && srcBase != "str" {
+        r = cg.nextTmp()
+        if upIsIntType(srcBase) {
+            cg.emit(r + " = call ptr @up_int_to_str(i64 " + v + ")")
+        } else if upIsFloatType(srcBase) {
+            cg.emit(r + " = call ptr @up_float_to_str(double " + v + ")")
+        } else if srcBase == "bool" {
+            cg.emit(r + " = call ptr @up_bool_to_str(i1 " + v + ")")
+        } else if srcBase == "StrSpan" {
+            cg.emit(r + " = call ptr @up_span_to_str(%UpSpan " + v + ")")
+        } else {
+            r = v
+        }
+        cg.lastType = resTy
+        return r
+    }
+    if srcBase == "str" && upIsIntType(dstBase) {
+        okP = cg.nextTmp()
+        cg.emitAlloca(okP + " = alloca i1")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = call i64 @up_str_try_int(ptr " + v + ", ptr " + okP + ")")
+        ok = cg.nextTmp()
+        cg.emit(ok + " = load i1, ptr " + okP)
+        if isSafe {
+            cg.lastOptHasVal = ok
+            cg.lastType = resTy
+            return iv
+        }
+        lOk = cg.nextLbl("s2i_ok")
+        lFail = cg.nextLbl("s2i_fail")
+        cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+        cg.body.append(lFail + ":\n")
+        ms = cg.internStr("bad cast: cannot parse str as " + dstBase)
+        cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+        if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+        cg.body.append(lOk + ":\n")
+        cg.lastType = resTy
+        return iv
+    }
+    if srcBase == "str" && upIsFloatType(dstBase) {
+        okP = cg.nextTmp()
+        cg.emitAlloca(okP + " = alloca i1")
+        fv = cg.nextTmp()
+        cg.emit(fv + " = call double @up_str_try_float(ptr " + v + ", ptr " + okP + ")")
+        ok = cg.nextTmp()
+        cg.emit(ok + " = load i1, ptr " + okP)
+        if isSafe {
+            cg.lastOptHasVal = ok
+            cg.lastType = resTy
+            return fv
+        }
+        lOk = cg.nextLbl("s2f_ok")
+        lFail = cg.nextLbl("s2f_fail")
+        cg.emit("br i1 " + ok + ", label %" + lOk + ", label %" + lFail)
+        cg.body.append(lFail + ":\n")
+        ms = cg.internStr("bad cast: cannot parse str as " + dstBase)
+        cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+        if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+        cg.body.append(lOk + ":\n")
+        cg.lastType = resTy
+        return fv
+    }
+    if dstBase == "bool" && srcBase != "bool" {
+        r = cg.nextTmp()
+        if upIsIntType(srcBase) {
+            cg.emit(r + " = icmp ne i64 " + v + ", 0")
+        } else if upIsFloatType(srcBase) {
+            cg.emit(r + " = fcmp one double " + v + ", 0.0")
+        } else if srcBase == "str" {
+            sl = cg.nextTmp()
+            cg.emit(sl + " = call i64 @up_str_len(ptr " + v + ")")
+            cg.emit(r + " = icmp ne i64 " + sl + ", 0")
+        } else {
+            cg.emit(r + " = icmp ne i64 " + v + ", 0")
+        }
+        if isSafe { cg.lastOptHasVal = "true" }
+        cg.lastType = resTy
+        return r
+    }
+    if srcBase == "bool" && upIsIntType(dstBase) {
+        r = cg.nextTmp()
+        cg.emit(r + " = zext i1 " + v + " to i64")
+        if isSafe { cg.lastOptHasVal = "true" }
+        cg.lastType = resTy
+        return r
+    }
+    if srcBase == "bool" && upIsFloatType(dstBase) {
+        r = cg.nextTmp()
+        cg.emit(r + " = uitofp i1 " + v + " to double")
+        if isSafe { cg.lastOptHasVal = "true" }
+        cg.lastType = resTy
+        return r
+    }
+
+    # 5. Optional checked unwrap (`T? as T`)
+    if !isSafe && (st.endsWith("?") || st == "nil") && !resTy.endsWith("?") {
+        nn = ""
+        if st == "nil" {
+            nn = "false"
+        } else if vOptHas != "" {
+            nn = vOptHas
+        } else {
+            nn = cg.emitIsNonNil(v, cg.llvmTy(st))
+        }
+        lOk = cg.nextLbl("unw_ok")
+        lFail = cg.nextLbl("unw_fail")
+        cg.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lFail)
+        cg.body.append(lFail + ":\n")
+        ms = cg.internStr("bad cast: cannot cast nil to " + resTy)
+        cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+        if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+        cg.body.append(lOk + ":\n")
+        cg.lastType = resTy
+        return cg.coerceToLlvm(v, st, cg.llvmTy(resTy))
+    }
+
+    if isSafe && cg.isPrimTy(dstBase) {
+        if st == "nil" { cg.lastOptHasVal = "false" }
+        else if vOptHas != "" { cg.lastOptHasVal = vOptHas }
+        else { cg.lastOptHasVal = "true" }
+    }
+    cg.lastType = resTy
+    return v
+}
+
+func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
+    v = cg.emitExpr(n.a)
+    st = cg.lastType
+    vOptHas = cg.lastOptHasVal
+    if n.s1 == "record" || cg.tc.isRecordType(n.s1) {
+        return v
+    }
+    isSafe = (n.i1 == 1)
+    srcBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(st)))
+    dstBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(n.s1)))
+    resTy = n.s1
+    if isSafe { resTy = cg.tc.makeOpt(dstBase) }
+
+    # 0. Tagged union / class union extraction & wrapping
+    if cg.tc.isTaggedUnion(srcBase) && dstBase != srcBase {
+        tIdxU = cg.tc.unionMemberIdx(srcBase, dstBase)
+        tvU = cg.nextTmp()
+        okU = cg.nextTmp()
+        cg.emit(tvU + " = extractvalue { i8, i64 } " + v + ", 0")
+        cg.emit(okU + " = icmp eq i8 " + tvU + ", " + str(tIdxU))
+        dstLlvmU = cg.llvmTy(dstBase)
+        if isSafe {
+            resPU = cg.nextTmp()
+            cg.emitAlloca(resPU + " = alloca " + dstLlvmU)
+            cg.emit("store " + dstLlvmU + " " + cg.nullValForLlvm(dstLlvmU) + ", ptr " + resPU)
+            lOkU = cg.nextLbl("uc_ok")
+            lEndU = cg.nextLbl("uc_end")
+            cg.emit("br i1 " + okU + ", label %" + lOkU + ", label %" + lEndU)
+            cg.body.append(lOkU + ":\n")
+            unpU = cg.emitUnpackUnion(v, dstBase)
+            cg.emit("store " + dstLlvmU + " " + unpU + ", ptr " + resPU)
+            cg.emit("br label %" + lEndU)
+            cg.body.append(lEndU + ":\n")
+            outU = cg.nextTmp()
+            cg.emit(outU + " = load " + dstLlvmU + ", ptr " + resPU)
+            cg.lastOptHasVal = okU
+            cg.lastType = resTy
+            return outU
+        }
+        lOkU = cg.nextLbl("uc_ok")
+        lFailU = cg.nextLbl("uc_fail")
+        cg.emit("br i1 " + okU + ", label %" + lOkU + ", label %" + lFailU)
+        cg.body.append(lFailU + ":\n")
+        msU = cg.internStr("bad cast: union " + srcBase + " does not hold " + dstBase)
+        cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + msU + ", i32 " + str(n.line) + ", i32 1)")
+        if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+        cg.body.append(lOkU + ":\n")
+        outU = cg.emitUnpackUnion(v, dstBase)
+        cg.lastType = resTy
+        return outU
+    }
+    if cg.tc.isClassOnlyUnion(srcBase) && cg.tc.clsIds.has(dstBase) {
+        dstTidU = cg.tc.clsIds[dstBase]
+        okCU = cg.nextTmp()
+        cg.emit(okCU + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTidU) + ")")
+        if isSafe {
+            outCU = cg.nextTmp()
+            cg.emit(outCU + " = select i1 " + okCU + ", i64 " + v + ", i64 0")
+            cg.lastType = resTy
+            return outCU
+        }
+        lOkCU = cg.nextLbl("ucu_ok")
+        lFailCU = cg.nextLbl("ucu_fail")
+        cg.emit("br i1 " + okCU + ", label %" + lOkCU + ", label %" + lFailCU)
+        cg.body.append(lFailCU + ":\n")
+        msCU = cg.internStr("bad cast: union " + srcBase + " is not an instance of " + dstBase)
+        cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + msCU + ", i32 " + str(n.line) + ", i32 1)")
+        if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+        cg.body.append(lOkCU + ":\n")
+        cg.lastType = resTy
+        return v
+    }
+    if cg.tc.isTaggedUnion(dstBase) && srcBase != dstBase {
+        packedU = cg.emitPackUnion(v, st, dstBase)
+        cg.lastType = resTy
+        return packedU
+    }
+
+    r1 = cgeEmitCastJson(cg, n, v, st, vOptHas, srcBase, dstBase, resTy, isSafe)
+    if r1 != "" { return r1 }
+    r2 = cgeEmitCastClassNumeric(cg, n, v, st, vOptHas, srcBase, dstBase, resTy, isSafe)
+    if r2 != "" { return r2 }
+    return cgeEmitCastScalarOpt(cg, n, v, st, vOptHas, srcBase, dstBase, resTy, isSafe)
+}
+
+func cgeEmitIsExpr(cg: Codegen, n: Node) -> str {
+    v = cg.emitExpr(n.a)
+    st = cg.lastType
+    vOptHas = cg.lastOptHasVal
+    srcBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(st)))
+    dstBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(n.s1)))
+    if dstBase == "nil" {
+        if st == "nil" {
+            cg.lastType = "bool"
+            return "true"
+        }
+        if !st.endsWith("?") && srcBase != "Json" {
+            cg.lastType = "bool"
+            return "false"
+        }
+        if srcBase == "Json" {
+            kid = cg.nextTmp()
+            cg.emit(kid + " = call i8 @up_json_kind_id(i64 " + v + ")")
+            isN = cg.nextTmp()
+            isI = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(isN + " = icmp eq i8 " + kid + ", 1")
+            cg.emit(isI + " = icmp eq i8 " + kid + ", 0")
+            cg.emit(r + " = or i1 " + isN + ", " + isI)
+            cg.lastType = "bool"
+            return r
+        }
+        if vOptHas != "" {
+            r = cg.nextTmp()
+            cg.emit(r + " = xor i1 " + vOptHas + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        nn = cg.emitIsNonNil(v, cg.llvmTy(st))
+        r = cg.nextTmp()
+        cg.emit(r + " = xor i1 " + nn + ", true")
+        cg.lastType = "bool"
+        return r
+    }
+    if srcBase == "Json" && dstBase != "Json" {
+        kid = cg.nextTmp()
+        cg.emit(kid + " = call i8 @up_json_kind_id(i64 " + v + ")")
+        r = cg.nextTmp()
+        if upIsIntType(dstBase) {
+            cg.emit(r + " = icmp eq i8 " + kid + ", 3")
+        } else if upIsFloatType(dstBase) {
+            cg.emit(r + " = icmp eq i8 " + kid + ", 4")
+        } else if dstBase == "str" {
+            cg.emit(r + " = icmp eq i8 " + kid + ", 5")
+        } else if dstBase == "bool" {
+            cg.emit(r + " = icmp eq i8 " + kid + ", 2")
+        } else {
+            cg.lastType = "bool"
+            return "false"
+        }
+        cg.lastType = "bool"
+        return r
+    }
+    if cg.tc.isTaggedUnion(srcBase) {
+        tIdx = cg.tc.unionMemberIdx(srcBase, dstBase)
+        if tIdx < 0 {
+            cg.lastType = "bool"
+            return "false"
+        }
+        tv = cg.nextTmp()
+        r = cg.nextTmp()
+        cg.emit(tv + " = extractvalue { i8, i64 } " + v + ", 0")
+        cg.emit(r + " = icmp eq i8 " + tv + ", " + str(tIdx))
+        cg.lastType = "bool"
+        return r
+    }
+    if cg.tc.isClassOnlyUnion(srcBase) && cg.tc.clsIds.has(dstBase) {
+        dstTid = cg.tc.clsIds[dstBase]
+        r = cg.nextTmp()
+        cg.emit(r + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
+        cg.lastType = "bool"
+        return r
+    }
+    if cg.tc.clsIds.has(srcBase) && cg.tc.clsIds.has(dstBase) {
+        dstTid = cg.tc.clsIds[dstBase]
+        r = cg.nextTmp()
+        cg.emit(r + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
+        cg.lastType = "bool"
+        return r
+    }
+    if st == "nil" {
+        cg.lastType = "bool"
+        return "false"
+    }
+    matched = (srcBase == dstBase) || (upIsIntType(srcBase) && upIsIntType(dstBase)) || (upIsFloatType(srcBase) && upIsFloatType(dstBase))
+    if !matched {
+        cg.lastType = "bool"
+        return "false"
+    }
+    if st.endsWith("?") {
+        if vOptHas != "" {
+            cg.lastType = "bool"
+            return vOptHas
+        }
+        nn = cg.emitIsNonNil(v, cg.llvmTy(st))
+        cg.lastType = "bool"
+        return nn
+    }
+    cg.lastType = "bool"
+    return "true"
+}

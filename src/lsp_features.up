@@ -1,0 +1,426 @@
+# Self-hosted up compiler: Advanced LSP 3.17 features — cross-file workspace rename & prepareRename,
+# type + parameter-name inlay hints, diagnostic quick-fix code actions, and call hierarchy.
+
+import file
+import TokKind from token
+import lexFile from lexer
+import Node, NodeKind from ast
+import Parser from parser
+import Diag, DiagFixIt, diagLineCol, diagInferEndByte from diag
+import TypeChecker from types
+import BorrowChecker from borrow
+import lspJsonEscape, lspUriToPath, lspPathToUri, lspWordAt, lspIsValidIdent, lspUtf16Col, lspUtf16Len, lspParseDoc, lspParseSingle, lspFindBlockEndLine, lspSelectionRangeJson, lspBlockRangeJson, lspCollectRenameEdits, lspWalkUpFiles, lspNodeInFile from lsp
+
+func lspCollectAllDocs(docs: Map<str, str>, rootDir: str) -> Map<str, str> {
+    all = Map<str, str>()
+    openPaths = Map<str, int>()
+    dks = docs.keys()
+    for i in range(len(dks)) {
+        u = dks[i]
+        all[u] = docs[u]
+        openPaths[lspUriToPath(u)] = 1
+    }
+    if rootDir != "" && file.exists(rootDir) {
+        found = List<str>()
+        lspWalkUpFiles(rootDir, found, 128)
+        for i in range(len(found)) {
+            fp = found[i]
+            if openPaths.has(fp) { continue }
+            u = lspPathToUri(fp, "")
+            if u != "" && !all.has(u) {
+                all[u] = file.readAll(fp)
+            }
+        }
+    }
+    return all
+}
+
+func lspPrepareRenameJson(docs: Map<str, str>, uri: str, line0: int, ch0: int) -> str {
+    if !docs.has(uri) { return "null" }
+    text = docs[uri]
+    word = lspWordAt(text, line0, ch0)
+    if word == "" || !lspIsValidIdent(word) { return "null" }
+    lines = text.split("\n")
+    if line0 < 0 || line0 >= len(lines) { return "null" }
+    ln = lines[line0]
+    toks = lexFile(ln, "")
+    for i in range(len(toks)) {
+        t = toks[i]
+        if t.kind == TokKind.Ident && t.val == word {
+            sc = lspUtf16Col(ln, t.col - 1)
+            ec = sc + lspUtf16Len(word)
+            if ch0 >= sc && ch0 <= ec {
+                return "{\"range\":{\"start\":{\"line\":" + str(line0) + ",\"character\":" + str(sc) + "},\"end\":{\"line\":" + str(line0) + ",\"character\":" + str(ec) + "}},\"placeholder\":\"" + lspJsonEscape(word) + "\"}"
+            }
+        }
+    }
+    return "null"
+}
+
+func lspWorkspaceRenameJson(docs: Map<str, str>, rootDir: str, uri: str, line0: int, ch0: int, newName: str) -> str {
+    if !docs.has(uri) || !lspIsValidIdent(newName) { return "null" }
+    text = docs[uri]
+    oldName = lspWordAt(text, line0, ch0)
+    if oldName == "" || !lspIsValidIdent(oldName) { return "null" }
+    if oldName == newName { return "{\"changes\":{}}" }
+
+    # Check if cursor is on a local variable/param inside a function (scope to that function)
+    p = lspParseSingle(lspUriToPath(uri), text)
+    isTop = false
+    for i in range(len(p.funcs)) {
+        if p.nodes[p.funcs[i]].s1 == oldName { isTop = true }
+    }
+    for i in range(len(p.classes)) {
+        cn = p.nodes[p.classes[i]]
+        if cn.s1 == oldName { isTop = true }
+        for mi in range(len(cn.kids)) {
+            mn = p.nodes[cn.kids[mi]]
+            mShort = mn.s1
+            if mShort.startsWith(cn.s1 + "__") { mShort = mShort.readN(len(cn.s1) + 2, len(mShort) - len(cn.s1) - 2).toStr() }
+            if mShort == oldName { isTop = true }
+        }
+    }
+    for i in range(len(p.enums)) {
+        if p.nodes[p.enums[i]].s1 == oldName { isTop = true }
+    }
+    for i in range(len(p.consts)) {
+        if p.nodes[p.consts[i]].s1 == oldName { isTop = true }
+    }
+
+    lines = text.split("\n")
+    if !isTop {
+        # Check whether cursor sits inside a function body -> local-scoped rename
+        for i in range(len(p.funcs)) {
+            fn = p.nodes[p.funcs[i]]
+            endLn = lspFindBlockEndLine(lines, fn.line - 1) + 1
+            if line0 + 1 >= fn.line && line0 + 1 <= endLn {
+                # Verify oldName is bound as a param or local in this function
+                isLocal = false
+                for pi in range(len(fn.slist)) {
+                    if fn.slist[pi] == oldName { isLocal = true }
+                }
+                if !isLocal {
+                    for ni in range(len(p.nodes)) {
+                        nd = p.nodes[ni]
+                        if nd.kind == NodeKind.VarAssign && nd.s1 == oldName && nd.line >= fn.line && nd.line <= endLn {
+                            isLocal = true
+                            break
+                        }
+                    }
+                }
+                if isLocal {
+                    edits = lspCollectRenameEdits(text, oldName, newName, fn.line, endLn)
+                    if edits == "[]" { return "{\"changes\":{}}" }
+                    return "{\"changes\":{\"" + lspJsonEscape(uri) + "\":" + edits + "}}"
+                }
+            }
+        }
+    }
+
+    # Cross-file workspace rename across all open docs and workspace `.up` files
+    allDocs = lspCollectAllDocs(docs, rootDir)
+    sb = StrBuf()
+    sb.append("{\"changes\":{")
+    first = true
+    uks = allDocs.keys()
+    uks.sort()
+    for i in range(len(uks)) {
+        u = uks[i]
+        edits = lspCollectRenameEdits(allDocs[u], oldName, newName, 0, 0)
+        if edits == "[]" { continue }
+        if !first { sb.append(",") }
+        first = false
+        sb.append("\"")
+        sb.append(lspJsonEscape(u))
+        sb.append("\":")
+        sb.append(edits)
+    }
+    sb.append("}}")
+    return sb.str()
+}
+
+func lspInlayHintsEnhancedJson(uri: str, text: str) -> str {
+    fpath = lspUriToPath(uri)
+    lines = text.split("\n")
+    p = lspParseDoc(uri, text)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+
+    sb = StrBuf()
+    sb.append("[")
+    cnt = 0
+
+    # 1. Inferred variable / const type hints (kind = 1)
+    seenHint = Map<str, int>()
+    for i in range(len(tc.symbols)) {
+        s = tc.symbols[i]
+        if (s.kind == "var" || s.kind == "const") && lspNodeInFile(s.file, fpath) && s.line > 0 && s.line <= len(lines) && s.ty != "" && s.ty != "unknown" {
+            srcLn = lines[s.line - 1]
+            col = 0
+            nln = len(srcLn)
+            while col < nln && (srcLn.byteAt(col) == 32 || srcLn.byteAt(col) == 9) { col += 1 }
+            if srcLn.readN(col, nln - col).startsWith("const ") { col += 6 }
+            if srcLn.readN(col, nln - col).startsWith(s.name) {
+                after = col + len(s.name)
+                while after < nln && srcLn.byteAt(after) == 32 { after += 1 }
+                # Skip if user already wrote an explicit `: Type` annotation
+                if after < nln && srcLn.byteAt(after) == 58 { continue }
+                hk = str(s.line) + ":" + s.name
+                if seenHint.has(hk) { continue }
+                seenHint[hk] = 1
+                endCol = lspUtf16Col(srcLn, col + len(s.name))
+                if cnt > 0 { sb.append(",") }
+                sb.append("{\"position\":{\"line\":" + str(s.line - 1) + ",\"character\":" + str(endCol) + "},\"label\":\": " + lspJsonEscape(s.ty) + "\",\"kind\":1,\"paddingLeft\":false,\"paddingRight\":true}")
+                cnt += 1
+            }
+        }
+    }
+
+    # 2. Parameter name hints on function/method calls (kind = 2)
+    for ni in range(len(p.nodes)) {
+        nd = p.nodes[ni]
+        if nd.kind != NodeKind.Call || len(nd.kids) == 0 || !lspNodeInFile(nd.file, fpath) { continue }
+        if !tc.fnParamNames.has(nd.s1) { continue }
+        pnames = tc.fnParamNames[nd.s1]
+        for ai in range(len(nd.kids)) {
+            if ai >= len(pnames) { break }
+            pn = pnames[ai]
+            if pn == "" || pn == "this" || pn == "it" || pn.startsWith("_") { continue }
+            argNode = p.nodes[nd.kids[ai]]
+            if argNode.kind == NodeKind.Ident && argNode.s1 == pn { continue }
+            if argNode.line <= 0 || argNode.line > len(lines) { continue }
+            aLn = lines[argNode.line - 1]
+            aCh = lspUtf16Col(aLn, argNode.col - 1)
+            if cnt > 0 { sb.append(",") }
+            sb.append("{\"position\":{\"line\":" + str(argNode.line - 1) + ",\"character\":" + str(aCh) + "},\"label\":\"" + lspJsonEscape(pn) + ":\",\"kind\":2,\"paddingLeft\":false,\"paddingRight\":true}")
+            cnt += 1
+        }
+    }
+
+    sb.append("]")
+    return sb.str()
+}
+
+func lspCodeActionsJson(uri: str, text: str, startLine0: int, endLine0: int) -> str {
+    fpath = lspUriToPath(uri)
+    p = lspParseDoc(uri, text)
+    allDiags = List<Diag>()
+    for i in range(len(p.diags)) { allDiags.push(p.diags[i]) }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { allDiags.push(tc.diags[i]) }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    for i in range(len(bc.diags)) { allDiags.push(bc.diags[i]) }
+
+    sb = StrBuf()
+    sb.append("[")
+    cnt = 0
+    for i in range(len(allDiags)) {
+        d = allDiags[i]
+        if !lspNodeInFile(d.file, fpath) { continue }
+        dLine0 = d.line - 1
+        if dLine0 < startLine0 - 1 || dLine0 > endLine0 + 1 { continue }
+        for fi in range(len(d.fixes)) {
+            fx = d.fixes[fi]
+            sl = fx.line - 1
+            sc = fx.col - 1
+            el = sl
+            ec = sc + 1
+            if text != "" && (fx.startByte > 0 || fx.endByte > 0) {
+                eb = fx.endByte
+                if eb <= fx.startByte { eb = diagInferEndByte(text, fx.startByte) }
+                lc1 = diagLineCol(text, fx.startByte)
+                lc2 = diagLineCol(text, eb)
+                sl = lc1[0] - 1
+                sc = lc1[2]
+                el = lc2[0] - 1
+                ec = lc2[2]
+            }
+            if sl < 0 { sl = 0 }
+            if sc < 0 { sc = 0 }
+            if el < sl { el = sl }
+            if el == sl && ec < sc { ec = sc }
+            if cnt > 0 { sb.append(",") }
+            sb.append("{\"title\":\"" + lspJsonEscape(fx.title) + "\",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{\"" + lspJsonEscape(uri) + "\":[{\"range\":{\"start\":{\"line\":" + str(sl) + ",\"character\":" + str(sc) + "},\"end\":{\"line\":" + str(el) + ",\"character\":" + str(ec) + "}},\"newText\":\"" + lspJsonEscape(fx.replacement) + "\"}]}}}")
+            cnt += 1
+        }
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+func lspBuildCallHierarchyItem(name: str, uri: str, lines: List<str>, line1: int) -> str {
+    endLn = lspFindBlockEndLine(lines, line1 - 1)
+    rng = lspBlockRangeJson(lines, line1 - 1, endLn)
+    selRng = lspSelectionRangeJson(lines, line1 - 1, name)
+    return "{\"name\":\"" + lspJsonEscape(name) + "\",\"kind\":12,\"uri\":\"" + lspJsonEscape(uri) + "\",\"range\":" + rng + ",\"selectionRange\":" + selRng + ",\"data\":{\"name\":\"" + lspJsonEscape(name) + "\",\"uri\":\"" + lspJsonEscape(uri) + "\"}}"
+}
+
+func lspFindFuncDefInDocs(allDocs: Map<str, str>, fnName: str) -> List<str> {
+    out = List<str>()
+    uks = allDocs.keys()
+    uks.sort()
+    for i in range(len(uks)) {
+        u = uks[i]
+        txt = allDocs[u]
+        p = lspParseSingle(lspUriToPath(u), txt)
+        for fi in range(len(p.funcs)) {
+            fn = p.nodes[p.funcs[fi]]
+            if fn.s1 == fnName {
+                out.push(u)
+                out.push(str(fn.line))
+                return out
+            }
+        }
+        for ci in range(len(p.classes)) {
+            cn = p.nodes[p.classes[ci]]
+            for mi in range(len(cn.kids)) {
+                mn = p.nodes[cn.kids[mi]]
+                mShort = mn.s1
+                if mShort.startsWith(cn.s1 + "__") { mShort = mShort.readN(len(cn.s1) + 2, len(mShort) - len(cn.s1) - 2).toStr() }
+                if mn.s1 == fnName || mShort == fnName {
+                    out.push(u)
+                    out.push(str(mn.line))
+                    return out
+                }
+            }
+        }
+    }
+    return out
+}
+
+func lspPrepareCallHierarchyJson(docs: Map<str, str>, rootDir: str, uri: str, line0: int, ch0: int) -> str {
+    if !docs.has(uri) { return "[]" }
+    word = lspWordAt(docs[uri], line0, ch0)
+    if word == "" { return "[]" }
+    allDocs = lspCollectAllDocs(docs, rootDir)
+    defInfo = lspFindFuncDefInDocs(allDocs, word)
+    if len(defInfo) < 2 { return "[]" }
+    du = defInfo[0]
+    dln = defInfo[1].toInt()
+    dLines = allDocs[du].split("\n")
+    return "[" + lspBuildCallHierarchyItem(word, du, dLines, dln) + "]"
+}
+
+func lspCollectCallsInSubtree(p: Parser, nid: int, outNames: List<str>, outLines: List<int>, outCols: List<int>) -> nil {
+    if nid < 0 || nid >= len(p.nodes) { return }
+    nd = p.nodes[nid]
+    if nd.kind == NodeKind.Call || nd.kind == NodeKind.MethodCall {
+        outNames.push(nd.s1)
+        outLines.push(nd.line)
+        outCols.push(nd.col)
+    }
+    if nd.a >= 0 { lspCollectCallsInSubtree(p, nd.a, outNames, outLines, outCols) }
+    if nd.b >= 0 { lspCollectCallsInSubtree(p, nd.b, outNames, outLines, outCols) }
+    if nd.c >= 0 { lspCollectCallsInSubtree(p, nd.c, outNames, outLines, outCols) }
+    for i in range(len(nd.kids)) {
+        lspCollectCallsInSubtree(p, nd.kids[i], outNames, outLines, outCols)
+    }
+}
+
+func lspCallHierarchyIncomingJson(docs: Map<str, str>, rootDir: str, targetName: str) -> str {
+    if targetName == "" { return "[]" }
+    allDocs = lspCollectAllDocs(docs, rootDir)
+    sb = StrBuf()
+    sb.append("[")
+    cnt = 0
+    uks = allDocs.keys()
+    uks.sort()
+    for ui in range(len(uks)) {
+        u = uks[ui]
+        txt = allDocs[u]
+        lines = txt.split("\n")
+        p = lspParseSingle(lspUriToPath(u), txt)
+        for fi in range(len(p.funcs)) {
+            fn = p.nodes[p.funcs[fi]]
+            cNames = List<str>()
+            cLines = List<int>()
+            cCols = List<int>()
+            lspCollectCallsInSubtree(p, fn.a, cNames, cLines, cCols)
+            rngSb = StrBuf()
+            rngSb.append("[")
+            rcnt = 0
+            for ci in range(len(cNames)) {
+                if cNames[ci] != targetName { continue }
+                cln = cLines[ci] - 1
+                if cln < 0 || cln >= len(lines) { continue }
+                if rcnt > 0 { rngSb.append(",") }
+                rngSb.append(lspSelectionRangeJson(lines, cln, targetName))
+                rcnt += 1
+            }
+            rngSb.append("]")
+            if rcnt > 0 {
+                if cnt > 0 { sb.append(",") }
+                fromItem = lspBuildCallHierarchyItem(fn.s1, u, lines, fn.line)
+                sb.append("{\"from\":" + fromItem + ",\"fromRanges\":" + rngSb.str() + "}")
+                cnt += 1
+            }
+        }
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+func lspCallHierarchyOutgoingJson(docs: Map<str, str>, rootDir: str, itemName: str, itemUri: str) -> str {
+    if itemName == "" { return "[]" }
+    allDocs = lspCollectAllDocs(docs, rootDir)
+    srcUri = itemUri
+    if !allDocs.has(srcUri) {
+        defI = lspFindFuncDefInDocs(allDocs, itemName)
+        if len(defI) < 2 { return "[]" }
+        srcUri = defI[0]
+    }
+    txt = allDocs[srcUri]
+    lines = txt.split("\n")
+    p = lspParseSingle(lspUriToPath(srcUri), txt)
+    bodyId = -1
+    for fi in range(len(p.funcs)) {
+        if p.nodes[p.funcs[fi]].s1 == itemName {
+            bodyId = p.nodes[p.funcs[fi]].a
+            break
+        }
+    }
+    if bodyId < 0 { return "[]" }
+    cNames = List<str>()
+    cLines = List<int>()
+    cCols = List<int>()
+    lspCollectCallsInSubtree(p, bodyId, cNames, cLines, cCols)
+
+    # Group call-site ranges by unique callee name
+    order = List<str>()
+    byCallee = Map<str, List<int>>()
+    for ci in range(len(cNames)) {
+        cn = cNames[ci]
+        if !byCallee.has(cn) {
+            order.push(cn)
+            byCallee[cn] = List<int>()
+        }
+        byCallee[cn].push(cLines[ci])
+    }
+
+    sb = StrBuf()
+    sb.append("[")
+    cnt = 0
+    for oi in range(len(order)) {
+        cn = order[oi]
+        defC = lspFindFuncDefInDocs(allDocs, cn)
+        if len(defC) < 2 { continue }
+        du = defC[0]
+        dln = defC[1].toInt()
+        toItem = lspBuildCallHierarchyItem(cn, du, allDocs[du].split("\n"), dln)
+        rngSb = StrBuf()
+        rngSb.append("[")
+        cls = byCallee[cn]
+        for rj in range(len(cls)) {
+            if rj > 0 { rngSb.append(",") }
+            rngSb.append(lspSelectionRangeJson(lines, cls[rj] - 1, cn))
+        }
+        rngSb.append("]")
+        if cnt > 0 { sb.append(",") }
+        sb.append("{\"to\":" + toItem + ",\"fromRanges\":" + rngSb.str() + "}")
+        cnt += 1
+    }
+    sb.append("]")
+    return sb.str()
+}

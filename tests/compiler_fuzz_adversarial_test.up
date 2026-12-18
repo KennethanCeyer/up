@@ -1,0 +1,155 @@
+# Fuzzing & Adversarial Compiler Input Stress Tests:
+# Verifies zero panics, zero segfaults, and clean structured diagnostics across:
+# 1. Deeply nested AST (300+ parens, blocks, ifs, generic types) -> clean E_NESTING_LIMIT
+# 2. Malformed / adversarial UTF-8 byte sequences & embedded NUL bytes
+# 3. Large synthetic source files (500+ functions)
+# 4. Boundary integer & floating-point literals
+
+import bytes
+import Diag, diagRenderWithColor from src.diag
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+
+func fuzzRunPipeline(src: str, fname: str) -> List<Diag> {
+    lx = lexFileWithDiags(src, fname, 1, 1, 0)
+    p = Parser(lx.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    out = List<Diag>()
+    for i in range(len(lx.diags)) { out.push(lx.diags[i]) }
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 {
+        srcs = Map<str, str>()
+        srcs[fname] = src
+        _ = diagRenderWithColor(out[0], srcs, false)
+        return out
+    }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    if len(out) > 0 { return out }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    for i in range(len(bc.diags)) { out.push(bc.diags[i]) }
+    return out
+}
+
+test "fuzz: deeply nested AST (parens, blocks, ifs, generics) terminates with E_NESTING_LIMIT" {
+    # 1. 300 nested parentheses
+    sb1 = StrBuf()
+    sb1.append("func f() -> int { return ")
+    for i in range(300) { sb1.append("(") }
+    sb1.append("1")
+    for i in range(300) { sb1.append(")") }
+    sb1.append(" }\n")
+    ds1 = fuzzRunPipeline(sb1.str(), "nest_paren.up")
+    assertGe(len(ds1), 1)
+    assertEq(ds1[0].code, "E_NESTING_LIMIT")
+
+    # 2. 300 nested blocks
+    sb2 = StrBuf()
+    sb2.append("func f() {\n")
+    for i in range(300) { sb2.append("{ ") }
+    sb2.append("x = 1")
+    for i in range(300) { sb2.append(" }") }
+    sb2.append("\n}\n")
+    ds2 = fuzzRunPipeline(sb2.str(), "nest_block.up")
+    assertGe(len(ds2), 1)
+    assertEq(ds2[0].code, "E_NESTING_LIMIT")
+
+    # 3. 300 nested generic types `List<List<...<int>...>>`
+    sb3 = StrBuf()
+    sb3.append("func f(x: ")
+    for i in range(300) { sb3.append("List<") }
+    sb3.append("int")
+    for i in range(300) { sb3.append(">") }
+    sb3.append(") {}\n")
+    ds3 = fuzzRunPipeline(sb3.str(), "nest_gen.up")
+    assertGe(len(ds3), 1)
+    assertEq(ds3[0].code, "E_NESTING_LIMIT")
+
+    # 4. 300 nested unary bangs
+    sb4 = StrBuf()
+    sb4.append("func f() -> bool { return ")
+    for i in range(300) { sb4.append("!") }
+    sb4.append("true }\n")
+    ds4 = fuzzRunPipeline(sb4.str(), "nest_unary.up")
+    assertGe(len(ds4), 1)
+    assertEq(ds4[0].code, "E_NESTING_LIMIT")
+}
+
+test "fuzz: malformed UTF-8 sequences, invalid high bytes, and embedded NULs never crash" {
+    # Construct adversarial raw byte buffers (overlong UTF-8, truncated 3/4-byte, 0xFF, 0xFE, NUL)
+    cases = [
+        [102, 117, 110, 99, 32, 102, 40, 41, 32, 123, 32, 255, 254, 128, 32, 125, 10],
+        [102, 117, 110, 99, 32, 102, 40, 41, 32, 123, 32, 115, 32, 61, 32, 34, 224, 128, 34, 32, 125, 10],
+        [102, 117, 110, 99, 32, 102, 40, 41, 32, 123, 32, 115, 32, 61, 32, 34, 240, 159, 34, 32, 125, 10],
+        [102, 117, 110, 99, 32, 102, 40, 41, 32, 123, 0, 120, 32, 61, 32, 49, 125, 10],
+        [239, 187, 191, 102, 117, 110, 99, 32, 102, 40, 41, 32, 123, 13, 10, 32, 192, 175, 13, 10, 125, 10],
+        [244, 144, 128, 128, 10],
+    ]
+    for ci in range(len(cases)) {
+        raw = cases[ci]
+        sb = StrBuf()
+        for bi in range(len(raw)) {
+            sb.appendByte(byte(raw[bi]))
+        }
+        s = sb.str()
+        ds = fuzzRunPipeline(s, "bad_utf8_" + str(ci) + ".up")
+        # Must terminate cleanly (either clean diagnostics or parsed without crashing)
+        assertGe(len(ds), 0)
+    }
+
+    # Random-like punctuation storm
+    storm = "!@#$%^&*()[]{}<>?/\\|~`'\";:,.-+=0xZZ 1e+- 0b222 \"unterm\n"
+    dsStorm = fuzzRunPipeline(storm, "storm.up")
+    assertGe(len(dsStorm), 1)
+}
+
+test "fuzz: large synthetic file (500 functions) parses and type-checks cleanly" {
+    sb = StrBuf()
+    for i in range(500) {
+        si = str(i)
+        sb.append("func synthFn" + si + "(a: int, b: int) -> int {\n    v1 = a + b + " + si + "\n    v2 = v1 * 2 - a\n    return v2\n}\n")
+    }
+    sb.append("func main() {\n    print(synthFn0(1, 2) + synthFn499(3, 4))\n}\n")
+    ds = fuzzRunPipeline(sb.str(), "large_500.up")
+    assertEq(len(ds), 0)
+}
+
+test "fuzz: boundary integer and floating-point literals" {
+    # Valid boundary literals
+    validSrc = """func main() {
+    a = 0
+    b = -0
+    c = 9223372036854775807
+    d = 0x7FFFFFFFFFFFFFFF
+    e = 0b10101010
+    f = 1.0e308
+    g = 1.0e-308
+    h = 0.0
+    k = 1_000_000
+    print(a + b + c - c + d - d + e + k)
+    print(f + g + h)
+}
+"""
+    dsOk = fuzzRunPipeline(validSrc, "bounds_ok.up")
+    assertEq(len(dsOk), 0)
+
+    # Invalid / overflow boundary literals must emit E_INVALID_NUMBER cleanly without panic
+    badNums = [
+        "func main() { x = 18446744073709551616 }\n",
+        "func main() { x = 99999999999999999999999999999999999999 }\n",
+        "func main() { x = 1e }\n",
+        "func main() { x = 1.5e+ }\n",
+        "func main() { x = 1.5e- }\n",
+        "func main() { x = 0x }\n",
+        "func main() { x = 0b }\n",
+    ]
+    for bi in range(len(badNums)) {
+        dsB = fuzzRunPipeline(badNums[bi], "bad_num_" + str(bi) + ".up")
+        assertGe(len(dsB), 1)
+    }
+}

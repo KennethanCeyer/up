@@ -1,0 +1,175 @@
+# Comprehensive tests for advanced LSP 3.17 features:
+# - textDocument/prepareRename & cross-file workspace textDocument/rename
+# - Enhanced textDocument/inlayHint (inferred variable types + call parameter names)
+# - textDocument/codeAction (Quick-Fix actions from structured DiagFixIt)
+# - Call Hierarchy (prepareCallHierarchy, incomingCalls, outgoingCalls)
+
+import os
+import file
+import json
+import LspServer, lspPathToUri, lspJsonEscape from src.lsp
+
+func lspSendAndReadLast(srv: LspServer, body: str) -> Json {
+    before = len(srv.outFrames)
+    srv.handleMessage(body)
+    assertGt(len(srv.outFrames), before)
+    rawFrame = srv.outFrames[len(srv.outFrames) - 1]
+    sep = rawFrame.indexOf("\r\n\r\n")
+    assertGe(sep, 0)
+    payload = rawFrame.slice(sep + 4, len(rawFrame))
+    return json.parse(payload)
+}
+
+test "lsp: capabilities, prepareRename, cross-file workspace rename, and local-scoped rename" {
+    wsDir = "/tmp/up-lsp-adv-" + str(os.pid())
+    file.mkdirAll(wsDir)
+    libPath = wsDir + "/math_helper.up"
+    appPath = wsDir + "/app.up"
+    libSrc = "func computeScore(base: int, bonus: int) -> int {\n    total = base + bonus\n    return total\n}\n"
+    appSrc = "import computeScore from math_helper\nfunc main() {\n    ans = computeScore(10, 5)\n    print(ans)\n}\n"
+    file.writeAll(libPath, libSrc)
+    file.writeAll(appPath, appSrc)
+
+    libUri = lspPathToUri(libPath, "")
+    appUri = lspPathToUri(appPath, "")
+    rootUri = lspPathToUri(wsDir, "")
+
+    srv = LspServer(true)
+    initRes = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + rootUri + "\"}}")
+    caps = initRes.get("result").get("capabilities")
+    assertTrue(caps.get("codeActionProvider").asBool())
+    assertTrue(caps.get("callHierarchyProvider").asBool())
+    assertTrue(caps.get("renameProvider").get("prepareProvider").asBool())
+
+    # Open ONLY math_helper.up (app.up stays unopened on disk to verify cross-file workspace rename!)
+    srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\",\"languageId\":\"up\",\"version\":1,\"text\":\"" + lspJsonEscape(libSrc) + "\"}}}")
+
+    # 1. prepareRename on valid identifier `computeScore`
+    prepOk = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\"},\"position\":{\"line\":0,\"character\":8}}}")
+    assertEq(prepOk.get("result").get("placeholder").asStr(), "computeScore")
+
+    # 2. prepareRename on keyword `func` returns null
+    prepNull = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\"},\"position\":{\"line\":0,\"character\":1}}}")
+    assertEq(prepNull.get("result").kind(), "null")
+
+    # 3. Cross-file workspace rename `computeScore` -> `calcPoints` edits BOTH math_helper.up AND app.up!
+    renRes = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\"},\"position\":{\"line\":0,\"character\":8},\"newName\":\"calcPoints\"}}")
+    changes = renRes.get("result").get("changes")
+    assertTrue(changes.has(libUri))
+    assertTrue(changes.has(appUri))
+    assertGe(changes.get(appUri).len(), 2)
+
+    # 4. Local-scoped rename `total` -> `sumVal` edits ONLY math_helper.up!
+    locRen = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"" + libUri + "\"},\"position\":{\"line\":1,\"character\":5},\"newName\":\"sumVal\"}}")
+    locChanges = locRen.get("result").get("changes")
+    assertTrue(locChanges.has(libUri))
+    assertFalse(locChanges.has(appUri))
+}
+
+test "lsp: enhanced inlay hints (types + parameter names) and quick-fix code actions" {
+    wsDir = "/tmp/up-lsp-hints-" + str(os.pid())
+    file.mkdirAll(wsDir)
+    fp = wsDir + "/sample.up"
+    src = "func addNums(lhs: int, rhs: int) -> int {\n    return lhs + rhs\n}\nfunc demo() {\n    explicit: int = 1\n    inferred = addNums(10, 20)\n    print(explicit + inferred)\n}\n"
+    file.writeAll(fp, src)
+    uri = lspPathToUri(fp, "")
+
+    srv = LspServer(true)
+    srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + lspPathToUri(wsDir, "") + "\"}}")
+    srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\",\"languageId\":\"up\",\"version\":1,\"text\":\"" + lspJsonEscape(src) + "\"}}}")
+
+    # 1. Inlay hints: inferred `: int` on `inferred` (not on already-annotated `explicit`) + `lhs:` & `rhs:` param hints!
+    hintRes = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"}}}")
+    hints = hintRes.get("result")
+    sawTypeHint = false
+    sawLhsParam = false
+    sawRhsParam = false
+    sawExplicitDup = false
+    for i in range(hints.len()) {
+        h = hints.at(i)
+        lbl = h.get("label").asStr()
+        ln = h.get("position").get("line").asInt()
+        if lbl == ": int" && ln == 5 { sawTypeHint = true }
+        if lbl == ": int" && ln == 4 { sawExplicitDup = true }
+        if lbl == "lhs:" && ln == 5 { sawLhsParam = true }
+        if lbl == "rhs:" && ln == 5 { sawRhsParam = true }
+    }
+    assertTrue(sawTypeHint)
+    assertFalse(sawExplicitDup)
+    assertTrue(sawLhsParam)
+    assertTrue(sawRhsParam)
+
+    # 2. Quick-Fix Code Actions on non-exhaustive match & typo variable!
+    badFp = wsDir + "/bad_fix.up"
+    badSrc = "enum Light { Red; Green }\nfunc testFix(l: Light) -> int {\n    counter = 10\n    _ = countr\n    return match l { Light.Red => 1 }\n}\n"
+    file.writeAll(badFp, badSrc)
+    badUri = lspPathToUri(badFp, "")
+    srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + badUri + "\",\"languageId\":\"up\",\"version\":1,\"text\":\"" + lspJsonEscape(badSrc) + "\"}}}")
+
+    actRes = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"" + badUri + "\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":6,\"character\":0}}}}")
+    acts = actRes.get("result")
+    sawTypoFix = false
+    sawMatchFix = false
+    for i in range(acts.len()) {
+        a = acts.at(i)
+        t = a.get("title").asStr()
+        assertEq(a.get("kind").asStr(), "quickfix")
+        if t.contains("counter") { sawTypoFix = true }
+        if t.contains("Light.Green") { sawMatchFix = true }
+    }
+    assertTrue(sawTypoFix)
+    assertTrue(sawMatchFix)
+}
+
+test "lsp: call hierarchy prepare, incomingCalls, and outgoingCalls across files" {
+    wsDir = "/tmp/up-lsp-ch-" + str(os.pid())
+    file.mkdirAll(wsDir)
+    aPath = wsDir + "/alpha.up"
+    bPath = wsDir + "/beta.up"
+    aSrc = "func leafOp(x: int) -> int {\n    return x * 2\n}\nfunc midOp(x: int) -> int {\n    return leafOp(x) + 1\n}\n"
+    bSrc = "import midOp from alpha\nfunc topEntry() -> int {\n    return midOp(21)\n}\n"
+    file.writeAll(aPath, aSrc)
+    file.writeAll(bPath, bSrc)
+
+    aUri = lspPathToUri(aPath, "")
+    srv = LspServer(true)
+    srv.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + lspPathToUri(wsDir, "") + "\"}}")
+    srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + aUri + "\",\"languageId\":\"up\",\"version\":1,\"text\":\"" + lspJsonEscape(aSrc) + "\"}}}")
+
+    # 1. prepareCallHierarchy on `midOp`
+    prep = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/prepareCallHierarchy\",\"params\":{\"textDocument\":{\"uri\":\"" + aUri + "\"},\"position\":{\"line\":3,\"character\":6}}}")
+    items = prep.get("result")
+    assertEq(items.len(), 1)
+    item = items.at(0)
+    assertEq(item.get("name").asStr(), "midOp")
+
+    # 2. incomingCalls -> `topEntry` in beta.up calls `midOp`!
+    inc = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"callHierarchy/incomingCalls\",\"params\":{\"item\":{\"name\":\"midOp\",\"uri\":\"" + aUri + "\"}}}")
+    incArr = inc.get("result")
+    assertEq(incArr.len(), 1)
+    assertEq(incArr.at(0).get("from").get("name").asStr(), "topEntry")
+
+    # 3. outgoingCalls -> `midOp` calls `leafOp`!
+    out = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"callHierarchy/outgoingCalls\",\"params\":{\"item\":{\"name\":\"midOp\",\"uri\":\"" + aUri + "\"}}}")
+    outArr = out.get("result")
+    assertEq(outArr.len(), 1)
+    assertEq(outArr.at(0).get("to").get("name").asStr(), "leafOp")
+
+    # 4. Outgoing calls with unknown URI falls back to workspace lookup + unknown symbol returns []
+    outFb = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"callHierarchy/outgoingCalls\",\"params\":{\"item\":{\"name\":\"midOp\",\"uri\":\"file:///nonexistent.up\"}}}")
+    assertEq(outFb.get("result").len(), 1)
+    outMiss = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"callHierarchy/outgoingCalls\",\"params\":{\"item\":{\"name\":\"noSuchFuncXYZ\",\"uri\":\"file:///nonexistent.up\"}}}")
+    assertEq(outMiss.get("result").len(), 0)
+
+    # 5. Class method call hierarchy + prepareRename on comment word returns null
+    cPath = wsDir + "/cls_ch.up"
+    cSrc = "# commentWord\nclass Worker {\n    func runWork() -> int => 1\n}\n"
+    file.writeAll(cPath, cSrc)
+    cUri = lspPathToUri(cPath, "")
+    srv.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + cUri + "\",\"languageId\":\"up\",\"version\":1,\"text\":\"" + lspJsonEscape(cSrc) + "\"}}}")
+    prepComment = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":\"" + cUri + "\"},\"position\":{\"line\":0,\"character\":4}}}")
+    assertEq(prepComment.get("result").kind(), "null")
+    prepMethod = lspSendAndReadLast(srv, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/prepareCallHierarchy\",\"params\":{\"textDocument\":{\"uri\":\"" + cUri + "\"},\"position\":{\"line\":2,\"character\":10}}}")
+    assertEq(prepMethod.get("result").len(), 1)
+    assertEq(prepMethod.get("result").at(0).get("name").asStr(), "runWork")
+}

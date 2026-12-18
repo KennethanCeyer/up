@@ -1,0 +1,1369 @@
+# Self-hosted up compiler: Module-qualified stdlib method call codegen.
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import cgLookupStdlibCall from codegen_stdlib
+
+
+func cgmModcompressPart1(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if m == "crc32" {
+        s = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        if cg.lastType == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp_crc32_bytes(i64 " + s + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp_crc32_str(ptr " + s + ")")
+        }
+        cg.lastType = "int"
+        return r
+    }
+    if m == "adler32" {
+        s = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        if cg.lastType == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp_adler32_bytes(i64 " + s + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp_adler32_str(ptr " + s + ")")
+        }
+        cg.lastType = "int"
+        return r
+    }
+    if m == "deflate" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp_deflate_bytes(i64 " + s + ", i64 " + lvl + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp_deflate_str(ptr " + s + ", i64 " + lvl + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "deflate_bytes" {
+        bh = cg.emitExpr(n.kids[0])
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_comp_deflate_bytes(i64 " + bh + ", i64 " + lvl + ")")
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "zlib_compress" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp_zlib_compress_bytes(i64 " + s + ", i64 " + lvl + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp_zlib_compress_str(ptr " + s + ", i64 " + lvl + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "zlib_compress_bytes" {
+        bh = cg.emitExpr(n.kids[0])
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_comp_zlib_compress_bytes(i64 " + bh + ", i64 " + lvl + ")")
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "gzip_compress" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp_gzip_compress_bytes(i64 " + s + ", i64 " + lvl + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp_gzip_compress_str(ptr " + s + ", i64 " + lvl + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "gzip_compress_bytes" {
+        bh = cg.emitExpr(n.kids[0])
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_comp_gzip_compress_bytes(i64 " + bh + ", i64 " + lvl + ")")
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "lz4_compress" {
+        s = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        if cg.lastType == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp_lz4_compress_bytes(i64 " + s + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp_lz4_compress_str(ptr " + s + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "zip_pack" {
+        ns = cg.emitExpr(n.kids[0])
+        cs = cg.emitExpr(n.kids[1])
+        lvl = "6"
+        if len(n.kids) >= 3 { lvl = cg.emitExpr(n.kids[2]) }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_comp_zip_pack(i64 " + ns + ", i64 " + cs + ", i64 " + lvl + ")")
+        cg.lastType = "Bytes"
+        return r
+    }
+    return ""
+}
+
+func cgmModcompressPart2(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if m == "xxhash64" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp2_xxhash64_bytes(i64 " + s + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp2_xxhash64_str(ptr " + s + ")")
+        }
+        cg.lastType = "int"
+        return r
+    }
+    if m == "zstd_compress" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        lvl = "3"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp2_zstd_compress_bytes(i64 " + s + ", i64 " + lvl + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp2_zstd_compress_str(ptr " + s + ", i64 " + lvl + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "zstd_compress_bytes" {
+        bh = cg.emitExpr(n.kids[0])
+        lvl = "3"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_comp2_zstd_compress_bytes(i64 " + bh + ", i64 " + lvl + ")")
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "lz4_frame_compress" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp2_lz4frame_compress_bytes(i64 " + s + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp2_lz4frame_compress_str(ptr " + s + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "lzw_compress" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp2_lzw_compress_bytes(i64 " + s + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp2_lzw_compress_str(ptr " + s + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "ltz_compress" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp2_ltz_compress_bytes(i64 " + s + ", i64 " + lvl + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp2_ltz_compress_str(ptr " + s + ", i64 " + lvl + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "ltz_compress_bytes" {
+        bh = cg.emitExpr(n.kids[0])
+        lvl = "6"
+        if len(n.kids) >= 2 { lvl = cg.emitExpr(n.kids[1]) }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_comp2_ltz_compress_bytes(i64 " + bh + ", i64 " + lvl + ")")
+        cg.lastType = "Bytes"
+        return r
+    }
+    if m == "snappy_compress" {
+        s = cg.emitExpr(n.kids[0])
+        st = cg.lastType
+        r = cg.nextTmp()
+        if st == "Bytes" {
+            cg.emit(r + " = call i64 @up_comp2_snappy_compress_bytes(i64 " + s + ")")
+        } else {
+            cg.emit(r + " = call i64 @up_comp2_snappy_compress_str(ptr " + s + ")")
+        }
+        cg.lastType = "Bytes"
+        return r
+    }
+    return ""
+}
+
+func cgmModreflectPart1(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if m == "annotations_json" {
+        js = cg.buildReflectAnnotationsJson()
+        sym = cg.internStr(js)
+        cg.lastType = "str"
+        return sym
+    }
+    if m == "annotation_count" {
+        cg.lastType = "int"
+        return str(len(cg.p.annotations))
+    }
+    if m == "type_name" {
+        tName = n.s2
+        if tName == "" && len(n.kids) >= 1 {
+            _ = cg.emitExpr(n.kids[0])
+            tName = cg.lastType
+        }
+        sym = cg.internStr(tName)
+        cg.lastType = "str"
+        return sym
+    }
+    if m == "type_kind" {
+        tName = n.s2
+        if tName == "" && len(n.kids) >= 1 {
+            _ = cg.emitExpr(n.kids[0])
+            tName = cg.lastType
+        }
+        sym = cg.internStr(cg.reflectTypeKindOf(tName))
+        cg.lastType = "str"
+        return sym
+    }
+    if m == "size_of" {
+        tName = n.s2
+        if tName == "" && len(n.kids) >= 1 {
+            _ = cg.emitExpr(n.kids[0])
+            tName = cg.lastType
+        }
+        cg.lastType = "int"
+        return str(cg.reflectSizeOfType(tName))
+    }
+    if m == "field_count" {
+        tCls = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(n.s2)))
+        cnt = 0
+        if cg.tc.clsFields.has(tCls) { cnt = len(cg.tc.clsFields[tCls]) }
+        cg.lastType = "int"
+        return str(cnt)
+    }
+    if m == "fields" {
+        tCls = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(n.s2)))
+        fl = List<str>()
+        if cg.tc.clsFields.has(tCls) { fl = cg.tc.clsFields[tCls] }
+        cg.lastType = "List<str>"
+        return cg.emitStrListConst(fl, n.line)
+    }
+    if m == "methods" {
+        tCls = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(n.s2)))
+        ml = List<str>()
+        if cg.tc.clsMethods.has(tCls) { ml = cg.tc.collectClassMethods(tCls) }
+        cg.lastType = "List<str>"
+        return cg.emitStrListConst(ml, n.line)
+    }
+    if m == "enum_variants" {
+        eb = cg.stripOpt(cg.tc.stripFrozen(n.s2))
+        vl = List<str>()
+        if cg.tc.enumMembers.has(eb) { vl = cg.tc.enumMembers[eb] }
+        cg.lastType = "List<str>"
+        return cg.emitStrListConst(vl, n.line)
+    }
+    if m == "implements" {
+        rParts = cg.tc.splitTopLevel(n.s2, ",")
+        okImp = false
+        if len(rParts) >= 2 {
+            okImp = cg.tc.satisfiesBound(rParts[0], rParts[1])
+        }
+        cg.lastType = "bool"
+        if okImp { return "true" }
+        return "false"
+    }
+    if m == "has_field" && len(n.kids) >= 1 {
+        tCls = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(n.s2)))
+        fl = List<str>()
+        if cg.tc.clsFields.has(tCls) { fl = cg.tc.clsFields[tCls] }
+        kn = cg.p.nodes[n.kids[0]]
+        if kn.kind == NodeKind.StrLit {
+            found = false
+            for fi in range(len(fl)) { if fl[fi] == kn.s1 { found = true; break } }
+            cg.lastType = "bool"
+            if found { return "true" }
+            return "false"
+        }
+        kv = cg.emitExpr(n.kids[0])
+        cg.lastType = "bool"
+        return cg.emitStrSetContains(kv, fl)
+    }
+    if m == "has_method" && len(n.kids) >= 1 {
+        tCls = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(n.s2)))
+        ml = List<str>()
+        if cg.tc.clsMethods.has(tCls) { ml = cg.tc.collectClassMethods(tCls) }
+        kn = cg.p.nodes[n.kids[0]]
+        if kn.kind == NodeKind.StrLit {
+            found = false
+            for mi in range(len(ml)) { if ml[mi] == kn.s1 { found = true; break } }
+            cg.lastType = "bool"
+            if found { return "true" }
+            return "false"
+        }
+        kv = cg.emitExpr(n.kids[0])
+        cg.lastType = "bool"
+        return cg.emitStrSetContains(kv, ml)
+    }
+    return ""
+}
+
+func cgmModreflectPart2(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if m == "field_type" && len(n.kids) >= 1 {
+        tCls = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(n.s2)))
+        fl = List<str>()
+        ft = List<str>()
+        if cg.tc.clsFields.has(tCls) { fl = cg.tc.clsFields[tCls] }
+        if cg.tc.clsFtypes.has(tCls) { ft = cg.tc.clsFtypes[tCls] }
+        kn = cg.p.nodes[n.kids[0]]
+        if kn.kind == NodeKind.StrLit {
+            resFt = ""
+            for fi in range(len(fl)) { if fl[fi] == kn.s1 && fi < len(ft) { resFt = ft[fi]; break } }
+            cg.lastType = "str"
+            return cg.internStr(resFt)
+        }
+        kv = cg.emitExpr(n.kids[0])
+        cg.lastType = "str"
+        return cg.emitStrMapLookup(kv, fl, ft)
+    }
+    if m == "type_info_json" {
+        tName = n.s2
+        if tName == "" && len(n.kids) >= 1 {
+            _ = cg.emitExpr(n.kids[0])
+            tName = cg.lastType
+        }
+        sym = cg.internStr(cg.buildReflectTypeInfoJson(tName))
+        cg.lastType = "str"
+        return sym
+    }
+    if m == "all_types_json" {
+        sym = cg.internStr(cg.buildReflectAllTypesJson())
+        cg.lastType = "str"
+        return sym
+    }
+    if m == "callable_id" {
+        kVal = cg.emitExpr(n.kids[0])
+        allC = cg.collectReflectCallables()
+        if len(allC) == 0 {
+            cg.lastType = "int"
+            return "0"
+        }
+        resPtr = cg.nextTmp()
+        cg.emitAlloca(resPtr + " = alloca i64, align 8")
+        cg.emit("store i64 0, ptr " + resPtr)
+        doneLbl = cg.nextLbl("rcid_done")
+        for ci in range(len(allC)) {
+            c = allC[ci]
+            ksym = cg.internStr(c.key)
+            cmpR = cg.nextTmp()
+            eqR = cg.nextTmp()
+            hitLbl = cg.nextLbl("rcid_hit")
+            nxLbl = cg.nextLbl("rcid_nx")
+            cg.emit(cmpR + " = call i32 @strcmp(ptr " + kVal + ", ptr " + ksym + ")")
+            cg.emit(eqR + " = icmp eq i32 " + cmpR + ", 0")
+            cg.emit("br i1 " + eqR + ", label %" + hitLbl + ", label %" + nxLbl)
+            cg.emitLbl(hitLbl)
+            cg.emit("store i64 " + str(c.id) + ", ptr " + resPtr)
+            cg.emit("br label %" + doneLbl)
+            cg.emitLbl(nxLbl)
+        }
+        cg.emit("br label %" + doneLbl)
+        cg.emitLbl(doneLbl)
+        outR = cg.nextTmp()
+        cg.emit(outR + " = load i64, ptr " + resPtr)
+        cg.lastType = "int"
+        return outR
+    }
+    if m == "invoke_id" {
+        idVal = cg.emitExpr(n.kids[0])
+        argVal = cg.emitExpr(n.kids[1])
+        argTy = cg.stripOpt(cg.lastType)
+        argLlvm = cg.llvmTy(argTy)
+        allC = cg.collectReflectCallables()
+        matchedC = List<ReflectCallable>()
+        for ci in range(len(allC)) {
+            if allC[ci].paramTy == argTy {
+                matchedC.push(allC[ci])
+            }
+        }
+        if len(matchedC) == 0 {
+            cg.lastType = "bool"
+            return "0"
+        }
+        resPtr = cg.nextTmp()
+        cg.emitAlloca(resPtr + " = alloca i1, align 1")
+        cg.emit("store i1 0, ptr " + resPtr)
+        defLbl = cg.nextLbl("rinv_def")
+        doneLbl = cg.nextLbl("rinv_done")
+        caseLbls = List<str>()
+        swSb = StrBuf()
+        swSb.append("switch i64 " + idVal + ", label %" + defLbl + " [")
+        for ci in range(len(matchedC)) {
+            cl = cg.nextLbl("rinv_c")
+            caseLbls.push(cl)
+            swSb.append(" i64 " + str(matchedC[ci].id) + ", label %" + cl)
+        }
+        swSb.append(" ]")
+        cg.emit(swSb.str())
+        for ci in range(len(matchedC)) {
+            c = matchedC[ci]
+            cg.emitLbl(caseLbls[ci])
+            if c.clsName == "" {
+                cg.emit("call void " + c.llvmSym + "(" + argLlvm + " " + argVal + ")")
+            } else {
+                instR = cg.nextTmp()
+                cg.emit(instR + " = call i64 @up_ctor_" + c.clsName + "()")
+                cg.emit("call void " + c.llvmSym + "(i64 " + instR + ", " + argLlvm + " " + argVal + ")")
+            }
+            cg.emit("store i1 1, ptr " + resPtr)
+            cg.emit("br label %" + doneLbl)
+        }
+        cg.emitLbl(defLbl)
+        cg.emit("br label %" + doneLbl)
+        cg.emitLbl(doneLbl)
+        outR = cg.nextTmp()
+        cg.emit(outR + " = load i1, ptr " + resPtr)
+        cg.lastType = "bool"
+        return outR
+    }
+    return ""
+}
+
+func cgmModreflectPart3(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if m == "invoke" {
+        kVal = cg.emitExpr(n.kids[0])
+        argVal = cg.emitExpr(n.kids[1])
+        argTy = cg.stripOpt(cg.lastType)
+        argLlvm = cg.llvmTy(argTy)
+        allC = cg.collectReflectCallables()
+        matchedC = List<ReflectCallable>()
+        for ci in range(len(allC)) {
+            if allC[ci].paramTy == argTy {
+                matchedC.push(allC[ci])
+            }
+        }
+        if len(matchedC) == 0 {
+            cg.lastType = "bool"
+            return "0"
+        }
+        resPtr = cg.nextTmp()
+        cg.emitAlloca(resPtr + " = alloca i1, align 1")
+        cg.emit("store i1 0, ptr " + resPtr)
+        doneLbl = cg.nextLbl("rik_done")
+        for ci in range(len(matchedC)) {
+            c = matchedC[ci]
+            ksym = cg.internStr(c.key)
+            cmpR = cg.nextTmp()
+            eqR = cg.nextTmp()
+            hitLbl = cg.nextLbl("rik_hit")
+            nxLbl = cg.nextLbl("rik_nx")
+            cg.emit(cmpR + " = call i32 @strcmp(ptr " + kVal + ", ptr " + ksym + ")")
+            cg.emit(eqR + " = icmp eq i32 " + cmpR + ", 0")
+            cg.emit("br i1 " + eqR + ", label %" + hitLbl + ", label %" + nxLbl)
+            cg.emitLbl(hitLbl)
+            if c.clsName == "" {
+                cg.emit("call void " + c.llvmSym + "(" + argLlvm + " " + argVal + ")")
+            } else {
+                instR = cg.nextTmp()
+                cg.emit(instR + " = call i64 @up_ctor_" + c.clsName + "()")
+                cg.emit("call void " + c.llvmSym + "(i64 " + instR + ", " + argLlvm + " " + argVal + ")")
+            }
+            cg.emit("store i1 1, ptr " + resPtr)
+            cg.emit("br label %" + doneLbl)
+            cg.emitLbl(nxLbl)
+        }
+        cg.emit("br label %" + doneLbl)
+        cg.emitLbl(doneLbl)
+        outR = cg.nextTmp()
+        cg.emit(outR + " = load i1, ptr " + resPtr)
+        cg.lastType = "bool"
+        return outR
+    }
+    return ""
+}
+
+func cgmEmitModPart1(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if mod == "file" {
+        if m == "size" || m == "file_size" {
+            p = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_file_size_path(ptr " + p + ")")
+            cg.lastType = "int"
+            return r
+        }
+    }
+    if mod == "time" {
+        if m == "sleep_sec" {
+            sc = cg.emitExpr(n.kids[0])
+            scF = cg.coerceFloat(sc, cg.lastType)
+            cg.emit("call void @up_time_sleep_sec(double " + scF + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+    }
+    if mod == "process" {
+        if m == "spawn_bg" {
+            c = cg.emitExpr(n.kids[0])
+            wd = cg.internStr("")
+            if len(n.kids) >= 2 { wd = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_proc_spawn_bg(ptr " + c + ", ptr " + wd + ")")
+            cg.lastType = "int"
+            return r
+        }
+    }
+    if mod == "math" {
+        if m == "pi" || m == "e" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_math_" + m + "()")
+            cg.lastType = "float"
+            return r
+        }
+        if m == "sin" || m == "cos" || m == "tan" || m == "asin" || m == "acos" || m == "atan" || m == "exp" || m == "log" || m == "log2" || m == "log10" || m == "sqrt" || m == "floor" || m == "ceil" || m == "round" || m == "trunc" {
+            xv = cg.emitExpr(n.kids[0])
+            fx = cg.coerceFloat(xv, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_math_" + m + "(double " + fx + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if m == "atan2" || m == "pow" {
+            av = cg.emitExpr(n.kids[0])
+            fa = cg.coerceFloat(av, cg.lastType)
+            bv = cg.emitExpr(n.kids[1])
+            fb = cg.coerceFloat(bv, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_math_" + m + "(double " + fa + ", double " + fb + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if m == "clamp" {
+            xv = cg.emitExpr(n.kids[0]); fx = cg.coerceFloat(xv, cg.lastType)
+            lv = cg.emitExpr(n.kids[1]); fl = cg.coerceFloat(lv, cg.lastType)
+            hv = cg.emitExpr(n.kids[2]); fh = cg.coerceFloat(hv, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_math_clamp(double " + fx + ", double " + fl + ", double " + fh + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if m == "is_nan" || m == "is_inf" || m == "is_finite" {
+            xv = cg.emitExpr(n.kids[0]); fx = cg.coerceFloat(xv, cg.lastType)
+            fnM = "up_math_isnan"
+            if m == "is_inf" { fnM = "up_math_isinf" }
+            else if m == "is_finite" { fnM = "up_math_isfinite" }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @" + fnM + "(double " + fx + ")")
+            cg.lastType = "bool"
+            return r
+        }
+    }
+    if mod == "compress" {
+        r0 = cgmModcompressPart1(cg, n, rn, mod, m)
+        if r0 != "" { return r0 }
+        r1 = cgmModcompressPart2(cg, n, rn, mod, m)
+        if r1 != "" { return r1 }
+    }
+    if mod == "encoding" {
+        if m == "b64_enc" || m == "base64_encode" {
+            s = cg.emitExpr(n.kids[0])
+            st = cg.lastType
+            r = cg.nextTmp()
+            if st == "Bytes" { cg.emit(r + " = call ptr @up_enc_b64_enc_bytes(i64 " + s + ")") }
+            else { cg.emit(r + " = call ptr @up_enc_b64_enc_str(ptr " + s + ")") }
+            cg.lastType = "str"
+            return r
+        }
+        if m == "b64_dec" || m == "base64_decode" {
+            s = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_enc_b64_dec_str(ptr " + s + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if m == "base64_url_encode" {
+            s = cg.emitExpr(n.kids[0])
+            st = cg.lastType
+            r = cg.nextTmp()
+            if st == "Bytes" { cg.emit(r + " = call ptr @up_enc_b64url_enc_bytes(i64 " + s + ")") }
+            else { cg.emit(r + " = call ptr @up_enc_b64url_enc_str(ptr " + s + ")") }
+            cg.lastType = "str"
+            return r
+        }
+        if m == "base32_encode" {
+            s = cg.emitExpr(n.kids[0])
+            st = cg.lastType
+            r = cg.nextTmp()
+            if st == "Bytes" { cg.emit(r + " = call ptr @up_enc_b32_enc_bytes(i64 " + s + ")") }
+            else { cg.emit(r + " = call ptr @up_enc_b32_enc_str(ptr " + s + ")") }
+            cg.lastType = "str"
+            return r
+        }
+        if m == "base58_encode" {
+            s = cg.emitExpr(n.kids[0])
+            st = cg.lastType
+            r = cg.nextTmp()
+            if st == "Bytes" { cg.emit(r + " = call ptr @up_enc_b58_enc_bytes(i64 " + s + ")") }
+            else { cg.emit(r + " = call ptr @up_enc_b58_enc_str(ptr " + s + ")") }
+            cg.lastType = "str"
+            return r
+        }
+        if m == "hex_enc" || m == "hex_encode" {
+            s = cg.emitExpr(n.kids[0])
+            st = cg.lastType
+            r = cg.nextTmp()
+            if st == "Bytes" { cg.emit(r + " = call ptr @up_enc_hex_enc_bytes(i64 " + s + ")") }
+            else { cg.emit(r + " = call ptr @up_enc_hex_enc_str(ptr " + s + ")") }
+            cg.lastType = "str"
+            return r
+        }
+        if m == "hex_dec" || m == "hex_decode" {
+            s = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_enc_hex_dec_str(ptr " + s + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if m == "utf8_valid" {
+            s = cg.emitExpr(n.kids[0])
+            t0 = cg.nextTmp()
+            cg.emit(t0 + " = call i8 @up_enc_utf8_valid(ptr " + s + ")")
+            r = cg.nextTmp()
+            cg.emit(r + " = icmp ne i8 " + t0 + ", 0")
+            cg.lastType = "bool"
+            return r
+        }
+    }
+    return ""
+}
+
+func cgmEmitModPart2(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if mod == "csv" {
+        if m == "parse" {
+            s = cg.emitExpr(n.kids[0])
+            dl = cg.internStr(",")
+            if len(n.kids) >= 2 { dl = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_serde_csv_parse(ptr " + s + ", ptr " + dl + ")")
+            cg.lastType = "Json"
+            return r
+        }
+        if m == "parse_records" {
+            s = cg.emitExpr(n.kids[0])
+            dl = cg.internStr(",")
+            if len(n.kids) >= 2 { dl = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_serde_csv_parse_records(ptr " + s + ", ptr " + dl + ")")
+            cg.lastType = "Json"
+            return r
+        }
+        if m == "parse_typed" {
+            s = cg.emitExpr(n.kids[0])
+            dl = cg.internStr(",")
+            if len(n.kids) >= 2 { dl = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_serde_csv_parse_typed(ptr " + s + ", ptr " + dl + ")")
+            cg.lastType = "Json"
+            return r
+        }
+        if m == "stringify" {
+            jv = cg.emitExpr(n.kids[0])
+            dl = cg.internStr(",")
+            if len(n.kids) >= 2 { dl = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_serde_csv_stringify(i64 " + jv + ", ptr " + dl + ")")
+            cg.lastType = "str"
+            return r
+        }
+    }
+    if mod == "c" {
+        if m == "null" {
+            cg.lastType = "Ptr"
+            return "0"
+        }
+        if m == "ptr" {
+            a0 = cg.emitExpr(n.kids[0])
+            cg.lastType = "Ptr"
+            return a0
+        }
+        if m == "cstr" {
+            s0 = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = ptrtoint ptr " + s0 + " to i64")
+            cg.lastType = "Ptr"
+            return r
+        }
+        if m == "fn_ptr" {
+            fnArg = cg.p.nodes[n.kids[0]]
+            r = cg.nextTmp()
+            cg.emit(r + " = ptrtoint ptr @up_ccb_" + fnArg.s1 + " to i64")
+            cg.lastType = "Ptr"
+            return r
+        }
+        if m == "handle_of" {
+            v0 = cg.emitExpr(n.kids[0])
+            cg.lastType = "Ptr"
+            return v0
+        }
+        if m == "from_handle" {
+            v0 = cg.emitExpr(n.kids[0])
+            if n.s2 != "" { cg.lastType = n.s2 } else { cg.lastType = "int" }
+            return v0
+        }
+        if m == "size_of" {
+            cname = n.s2
+            szp = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(szp + " = getelementptr %struct." + cname + ", ptr null, i32 1")
+            cg.emit(r + " = ptrtoint ptr " + szp + " to i64")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "align_of" {
+            cname = n.s2
+            ap = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(ap + " = getelementptr { i8, %struct." + cname + " }, ptr null, i32 0, i32 1")
+            cg.emit(r + " = ptrtoint ptr " + ap + " to i64")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "offset_of" {
+            cname = n.s2
+            fname = cg.p.nodes[n.kids[0]].s1
+            fidx = cg.fieldIdx(cname, fname)
+            op = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(op + " = getelementptr %struct." + cname + ", ptr null, i32 0, i32 " + str(fidx))
+            cg.emit(r + " = ptrtoint ptr " + op + " to i64")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "field_ptr" {
+            obj = cg.emitExpr(n.kids[0])
+            ot = cg.stripOpt(cg.lastType)
+            fname = cg.p.nodes[n.kids[1]].s1
+            tid = cg.tc.clsIds[ot]
+            fidx = cg.fieldIdx(ot, fname)
+            pay = cg.nextTmp()
+            gep = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(pay + " = call ptr @up_deref(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+            cg.emit(r + " = ptrtoint ptr " + gep + " to i64")
+            cg.lastType = "Ptr"
+            return r
+        }
+        if m == "load" {
+            cname = n.s2
+            srcP = cg.emitExpr(n.kids[0])
+            tid = cg.tc.clsIds[cname]
+            h = cg.nextTmp()
+            szp = cg.nextTmp()
+            sz = cg.nextTmp()
+            cg.emit(h + " = call i64 @up_ctor0_" + cname + "()")
+            cg.emit(szp + " = getelementptr %struct." + cname + ", ptr null, i32 1")
+            cg.emit(sz + " = ptrtoint ptr " + szp + " to i64")
+            cg.emit("call void @up_c_load_struct(i64 " + h + ", i32 " + str(tid) + ", i64 " + srcP + ", i64 " + sz + ")")
+            cg.lastType = cname
+            return h
+        }
+        if m == "store" {
+            dstP = cg.emitExpr(n.kids[0])
+            obj = cg.emitExpr(n.kids[1])
+            ot = cg.stripOpt(cg.lastType)
+            tid = cg.tc.clsIds[ot]
+            szp = cg.nextTmp()
+            sz = cg.nextTmp()
+            cg.emit(szp + " = getelementptr %struct." + ot + ", ptr null, i32 1")
+            cg.emit(sz + " = ptrtoint ptr " + szp + " to i64")
+            cg.emit("call void @up_c_store_struct(i64 " + dstP + ", i64 " + obj + ", i32 " + str(tid) + ", i64 " + sz + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+    }
+    return ""
+}
+
+func cgmEmitModPart3(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if mod == "Simd" {
+        sCanonM = "Simd"
+        if rn.s2 != "" {
+            cM = upCanonSimdType("Simd<" + rn.s2 + ">")
+            if cM != "" { sCanonM = cM }
+        }
+        vtyM = cg.llvmTy(sCanonM)
+        pfxM = cg.simdLlvmPrefix(sCanonM)
+        if m == "lanes" {
+            cg.lastType = "int"
+            return str(upSimdLanes(sCanonM))
+        }
+        if m == "splat" && len(n.kids) == 1 {
+            sv = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            if sCanonM == "Simd<i64,4>" {
+                cg.emit(r + " = call <4 x i64> @up_simd_splat_i64(i64 " + sv + ")")
+            } else if upSimdIsInt(sCanonM) {
+                cg.emit(r + " = call " + vtyM + " @" + pfxM + "splat(i64 " + sv + ")")
+            } else {
+                sv = cg.coerceFloat(sv, cg.lastType)
+                cg.emit(r + " = call " + vtyM + " @" + pfxM + "splat(double " + sv + ")")
+            }
+            cg.lastType = sCanonM
+            return r
+        }
+        if m == "load_ptr" && len(n.kids) == 2 {
+            p0 = cg.emitExpr(n.kids[0])
+            i0 = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            cg.emit(r + " = call " + vtyM + " @" + pfxM + "load_ptr(i64 " + p0 + ", i64 " + i0 + ")")
+            cg.lastType = sCanonM
+            return r
+        }
+        if m == "store_ptr" && len(n.kids) == 3 {
+            p0 = cg.emitExpr(n.kids[0])
+            i0 = cg.emitExpr(n.kids[1])
+            v0 = cg.emitExpr(n.kids[2])
+            cg.emit("call void @" + pfxM + "store_ptr(i64 " + p0 + ", i64 " + i0 + ", " + vtyM + " " + v0 + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "load" && len(n.kids) == 2 {
+            l0 = cg.emitExpr(n.kids[0])
+            i0 = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            cg.emit(r + " = call " + vtyM + " @" + pfxM + "load_list(i64 " + l0 + ", i64 " + i0 + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = sCanonM
+            return r
+        }
+        if m == "store" && len(n.kids) == 3 {
+            l0 = cg.emitExpr(n.kids[0])
+            i0 = cg.emitExpr(n.kids[1])
+            v0 = cg.emitExpr(n.kids[2])
+            cg.emit("call void @" + pfxM + "store_list(i64 " + l0 + ", i64 " + i0 + ", " + vtyM + " " + v0 + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "nil"
+            return "0"
+        }
+    }
+    if mod == "accel" || mod == "Accel" {
+        if m == "simd_lanes" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_accel_simd_lanes()")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "ilp_width" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_accel_ilp_width()")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "dot_ilp" && len(n.kids) == 3 {
+            a0 = cg.emitExpr(n.kids[0])
+            a1 = cg.emitExpr(n.kids[1])
+            a2 = cg.emitExpr(n.kids[2])
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_accel_dot_ilp(i64 " + a0 + ", i64 " + a1 + ", i64 " + a2 + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if m == "axpy" && len(n.kids) == 3 {
+            al = cg.emitExpr(n.kids[0]); al = cg.coerceFloat(al, cg.lastType)
+            ax = cg.emitExpr(n.kids[1])
+            ay = cg.emitExpr(n.kids[2])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_accel_axpy(double " + al + ", i64 " + ax + ", i64 " + ay + ")")
+            cg.lastType = "List<float>"
+            return r
+        }
+        if m == "dot" && len(n.kids) == 2 {
+            a0 = cg.emitExpr(n.kids[0]); t0 = cg.listElemTy(cg.lastType)
+            a1 = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            if upIsIntType(t0) {
+                cg.emit(r + " = call i64 @up_vec_dot_i64(i64 " + a0 + ", i64 " + a1 + ", i32 " + str(n.line) + ", i32 1)")
+                cg.lastType = "int"
+            } else {
+                cg.emit(r + " = call double @up_vec_dot_f64(i64 " + a0 + ", i64 " + a1 + ", i32 " + str(n.line) + ", i32 1)")
+                cg.lastType = "float"
+            }
+            return r
+        }
+        if m == "sum" && len(n.kids) == 1 {
+            a0 = cg.emitExpr(n.kids[0]); t0 = cg.listElemTy(cg.lastType)
+            r = cg.nextTmp()
+            if upIsIntType(t0) {
+                cg.emit(r + " = call i64 @up_vec_sum_i64(i64 " + a0 + ")")
+                cg.lastType = "int"
+            } else {
+                cg.emit(r + " = call double @up_vec_sum_f64(i64 " + a0 + ")")
+                cg.lastType = "float"
+            }
+            return r
+        }
+        if m == "fma" && len(n.kids) == 3 {
+            a0 = cg.emitExpr(n.kids[0])
+            a1 = cg.emitExpr(n.kids[1])
+            a2 = cg.emitExpr(n.kids[2])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_vec_fma_f64(i64 " + a0 + ", i64 " + a1 + ", i64 " + a2 + ")")
+            cg.lastType = "List<float>"
+            return r
+        }
+        if m == "matmul" && len(n.kids) == 2 {
+            a0 = cg.emitExpr(n.kids[0])
+            a1 = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_matmul_f64(i64 " + a0 + ", i64 " + a1 + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "List<List<float>>"
+            return r
+        }
+        if (m == "add" || m == "sub" || m == "mul" || m == "div") && len(n.kids) == 2 {
+            a0 = cg.emitExpr(n.kids[0]); t0 = cg.listElemTy(cg.lastType)
+            a1 = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            if upIsIntType(t0) && m != "div" {
+                cg.emit(r + " = call i64 @up_vec_" + m + "_i64(i64 " + a0 + ", i64 " + a1 + ")")
+                cg.lastType = "List<int>"
+            } else {
+                cg.emit(r + " = call i64 @up_vec_" + m + "_f64(i64 " + a0 + ", i64 " + a1 + ")")
+                cg.lastType = "List<float>"
+            }
+            return r
+        }
+        if m == "scale" && len(n.kids) == 2 {
+            a0 = cg.emitExpr(n.kids[0]); t0 = cg.listElemTy(cg.lastType)
+            a1 = cg.emitExpr(n.kids[1]); sTy = cg.lastType
+            r = cg.nextTmp()
+            if upIsIntType(t0) {
+                cg.emit(r + " = call i64 @up_vec_scale_i64(i64 " + a0 + ", i64 " + a1 + ")")
+                cg.lastType = "List<int>"
+            } else {
+                a1f = cg.coerceFloat(a1, sTy)
+                cg.emit(r + " = call i64 @up_vec_scale_f64(i64 " + a0 + ", double " + a1f + ")")
+                cg.lastType = "List<float>"
+            }
+            return r
+        }
+        if (m == "relu" || m == "sqrt" || m == "abs" || m == "sigmoid" || m == "softmax") && len(n.kids) == 1 {
+            a0 = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_vec_" + m + "_f64(i64 " + a0 + ")")
+            cg.lastType = "List<float>"
+            return r
+        }
+        if m == "clamp" && len(n.kids) == 3 {
+            a0 = cg.emitExpr(n.kids[0])
+            lo = cg.emitExpr(n.kids[1]); lo = cg.coerceFloat(lo, cg.lastType)
+            hi = cg.emitExpr(n.kids[2]); hi = cg.coerceFloat(hi, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_vec_clamp_f64(i64 " + a0 + ", double " + lo + ", double " + hi + ")")
+            cg.lastType = "List<float>"
+            return r
+        }
+        if m == "norm" && len(n.kids) == 1 {
+            a0 = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_vec_norm_f64(i64 " + a0 + ")")
+            cg.lastType = "float"
+            return r
+        }
+    }
+    return ""
+}
+
+func cgmEmitModPart4(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if mod == "json" {
+        if m == "stringify" && len(n.kids) >= 1 {
+            jv = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_json_stringify(i64 " + jv + ")")
+            cg.lastType = "str"
+            return r
+        }
+    }
+    if mod == "regex" {
+        if m == "compile" && len(n.kids) == 1 {
+            pat = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_regex_compile(ptr " + pat + ")")
+            cg.lastType = "Regex"
+            return r
+        }
+    }
+    if mod == "strings" {
+        if m == "pad_left" || m == "padLeft" {
+            a0 = cg.emitExpr(n.kids[0])
+            a1 = cg.emitExpr(n.kids[1])
+            a2 = cg.emitExpr(n.kids[2])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_strings_pad_left(ptr " + a0 + ", i64 " + a1 + ", ptr " + a2 + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if m == "pad_right" || m == "padRight" {
+            a0 = cg.emitExpr(n.kids[0])
+            a1 = cg.emitExpr(n.kids[1])
+            a2 = cg.emitExpr(n.kids[2])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_strings_pad_right(ptr " + a0 + ", i64 " + a1 + ", ptr " + a2 + ")")
+            cg.lastType = "str"
+            return r
+        }
+    }
+    if mod == "net" {
+        if m == "listen_reuse" {
+            h = cg.emitExpr(n.kids[0])
+            p = cg.emitExpr(n.kids[1])
+            bl = "4096"
+            if len(n.kids) >= 3 { bl = cg.emitExpr(n.kids[2]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_net_listen_reuse(ptr " + h + ", i64 " + p + ", i64 " + bl + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "listen_blocking" || m == "listen" {
+            h = cg.emitExpr(n.kids[0])
+            p = cg.emitExpr(n.kids[1])
+            bl = "4096"
+            if len(n.kids) >= 3 { bl = cg.emitExpr(n.kids[2]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_net_listen_blocking(ptr " + h + ", i64 " + p + ", i64 " + bl + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "echo_once_fd" {
+            sfd = cg.emitExpr(n.kids[0])
+            mx = "16384"
+            if len(n.kids) >= 2 { mx = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_net_echo_once_fd(i64 " + sfd + ", i64 " + mx + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "ws_echo_fd" {
+            sfd = cg.emitExpr(n.kids[0])
+            mx = "16384"
+            if len(n.kids) >= 2 { mx = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_net_ws_echo_fd(i64 " + sfd + ", i64 " + mx + ")")
+            cg.lastType = "int"
+            return r
+        }
+    }
+    if mod == "tcp" {
+        if m == "bind" || m == "listen" {
+            h = cg.emitExpr(n.kids[0])
+            p = cg.emitExpr(n.kids[1])
+            bl = "128"
+            if len(n.kids) >= 3 { bl = cg.emitExpr(n.kids[2]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_tcp_listen_safe(ptr " + h + ", i64 " + p + ", i64 " + bl + ")")
+            cg.lastType = "TcpListener"
+            return r
+        }
+        if m == "listen_nb" {
+            h = cg.emitExpr(n.kids[0])
+            p = cg.emitExpr(n.kids[1])
+            bl = "128"
+            if len(n.kids) >= 3 { bl = cg.emitExpr(n.kids[2]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_tcp_listen_nb_safe(ptr " + h + ", i64 " + p + ", i64 " + bl + ")")
+            cg.lastType = "TcpListener"
+            return r
+        }
+        if m == "connect" || m == "dial" {
+            h = cg.emitExpr(n.kids[0])
+            p = cg.emitExpr(n.kids[1])
+            tm = "0"
+            if len(n.kids) >= 3 { tm = cg.emitExpr(n.kids[2]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_tcp_dial_safe(ptr " + h + ", i64 " + p + ", i64 " + tm + ")")
+            cg.lastType = "TcpStream"
+            return r
+        }
+    }
+    if mod == "asyncio" {
+        if m == "loop_new" {
+            mx = "256"
+            if len(n.kids) >= 1 { mx = cg.emitExpr(n.kids[0]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_aio_loop_new(i64 " + mx + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "fdq_new" {
+            cap = "1024"
+            if len(n.kids) >= 1 { cap = cg.emitExpr(n.kids[0]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_aio_fdq_new(i64 " + cap + ")")
+            cg.lastType = "int"
+            return r
+        }
+    }
+    return ""
+}
+
+func cgmEmitModPart5(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if mod == "atomic" {
+        if m == "new" {
+            v = "0"
+            if len(n.kids) >= 1 { v = cg.emitExpr(n.kids[0]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_atom_new(i64 " + v + ")")
+            cg.lastType = "int"
+            return r
+        }
+    }
+    if mod == "lock" {
+        if m == "acquire" || m == "lock" {
+            h = cg.emitExpr(n.kids[0])
+            cg.emit("call void @up_mtx_lock(i64 " + h + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "release" || m == "unlock" {
+            h = cg.emitExpr(n.kids[0])
+            cg.emit("call void @up_mtx_unlock(i64 " + h + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+    }
+    if mod == "pipe" {
+        if m == "new" {
+            cp = "64"
+            if len(n.kids) >= 1 { cp = cg.emitExpr(n.kids[0]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_pipe_new(i64 " + cp + ")")
+            cg.lastType = "int"
+            return r
+        }
+    }
+    if mod == "signal" {
+        if m == "watch" || m == "listen" {
+            sg = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_sig_watch(i64 " + sg + ")")
+            cg.lastType = "bool"
+            return r
+        }
+    }
+    if mod == "reflect" {
+        r0 = cgmModreflectPart1(cg, n, rn, mod, m)
+        if r0 != "" { return r0 }
+        r1 = cgmModreflectPart2(cg, n, rn, mod, m)
+        if r1 != "" { return r1 }
+        r2 = cgmModreflectPart3(cg, n, rn, mod, m)
+        if r2 != "" { return r2 }
+    }
+    if mod == "mock" {
+        if m == "fn" || m == "on" || m == "create" {
+            nm = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_mock_handle(ptr " + nm + ")")
+            cg.lastType = "Mock"
+            return r
+        }
+        if m == "record" {
+            nm = cg.emitExpr(n.kids[0])
+            ag = cg.internStr("")
+            if len(n.kids) >= 2 { ag = cg.emitExpr(n.kids[1]) }
+            cg.emit("call void @up_mock_record(ptr " + nm + ", ptr " + ag + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "call" {
+            nm = cg.emitExpr(n.kids[0])
+            ag = cg.internStr("")
+            if len(n.kids) >= 2 { ag = cg.emitExpr(n.kids[1]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_mock_call(ptr " + nm + ", ptr " + ag + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if m == "verify_called" {
+            nm = cg.emitExpr(n.kids[0])
+            cg.emit("call void @up_mock_verify_called(ptr " + nm + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_not_called" {
+            nm = cg.emitExpr(n.kids[0])
+            cg.emit("call void @up_mock_verify_not_called(ptr " + nm + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_called_once" {
+            nm = cg.emitExpr(n.kids[0])
+            cg.emit("call void @up_mock_verify_times(ptr " + nm + ", i64 1, i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_times" {
+            nm = cg.emitExpr(n.kids[0])
+            ex = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_times(ptr " + nm + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_at_least" {
+            nm = cg.emitExpr(n.kids[0])
+            ex = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_at_least(ptr " + nm + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_at_most" {
+            nm = cg.emitExpr(n.kids[0])
+            ex = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_at_most(ptr " + nm + ", i64 " + ex + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_called_with" {
+            nm = cg.emitExpr(n.kids[0])
+            ag = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_called_with(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_not_called_with" {
+            nm = cg.emitExpr(n.kids[0])
+            ag = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_not_called_with(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_called_with_prefix" {
+            nm = cg.emitExpr(n.kids[0])
+            ag = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_called_with_prefix(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_called_with_contains" {
+            nm = cg.emitExpr(n.kids[0])
+            ag = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_called_with_contains(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_last_arg" {
+            nm = cg.emitExpr(n.kids[0])
+            ag = cg.emitExpr(n.kids[1])
+            cg.emit("call void @up_mock_verify_last_arg(ptr " + nm + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "verify_nth_arg" {
+            nm = cg.emitExpr(n.kids[0])
+            ix = cg.emitExpr(n.kids[1])
+            ag = cg.emitExpr(n.kids[2])
+            cg.emit("call void @up_mock_verify_nth_arg(ptr " + nm + ", i64 " + ix + ", ptr " + ag + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+    }
+    return ""
+}
+
+func cgmEmitModPart6(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
+    if mod == "term" {
+        if m == "bold" || m == "dim" || m == "italic" || m == "underline" || m == "inverse" || m == "red" || m == "green" || m == "yellow" || m == "blue" || m == "magenta" || m == "cyan" || m == "gray" || m == "white" || m == "strip_ansi" {
+            s = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_term_" + m + "(ptr " + s + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if m == "bar" {
+            rt0 = cg.emitExpr(n.kids[0])
+            rf = cg.coerceFloat(rt0, cg.lastType)
+            w = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_term_bar(double " + rf + ", i64 " + w + ")")
+            cg.lastType = "str"
+            return r
+        }
+    }
+    return ""
+}
+
+func cgmEmitMethodCall(cg: Codegen, n: Node) -> str {
+    rn = cg.p.nodes[n.a]
+    m = cg.canonName(n.s1)
+    if rn.kind == NodeKind.Ident && cg.localConstListLen.has(rn.s1) && (m == "push" || m == "pop" || m == "insert" || m == "remove" || m == "clear" || m == "extend" || m == "resize") {
+        cg.localConstListLen.delete(rn.s1)
+    }
+    # Module-qualified built-in stdlib calls
+    if rn.kind == NodeKind.Ident && !cg.isVarActive(rn.s1) {
+        mod = rn.s1
+        stdSpec = cgLookupStdlibCall(mod, m)
+        if len(stdSpec) == 4 {
+            sym = stdSpec[0]
+            argSig = stdSpec[1]
+            retLl = stdSpec[2]
+            upRet = stdSpec[3]
+            argSb = StrBuf()
+            if argSig != "" {
+                aTys = argSig.split(",")
+                for ai in range(len(aTys)) {
+                    if ai > 0 { argSb.append(", ") }
+                    av = cg.emitExpr(n.kids[ai])
+                    argSb.append(aTys[ai] + " " + av)
+                }
+            }
+            if retLl == "void" {
+                cg.emit("call void " + sym + "(" + argSb.str() + ")")
+                cg.lastType = upRet
+                return "0"
+            }
+            r = cg.nextTmp()
+            cg.emit(r + " = call " + retLl + " " + sym + "(" + argSb.str() + ")")
+            cg.lastType = upRet
+            return r
+        }
+        rm1 = cgmEmitModPart1(cg, n, rn, mod, m)
+        if rm1 != "" { return rm1 }
+        rm2 = cgmEmitModPart2(cg, n, rn, mod, m)
+        if rm2 != "" { return rm2 }
+        rm3 = cgmEmitModPart3(cg, n, rn, mod, m)
+        if rm3 != "" { return rm3 }
+        rm4 = cgmEmitModPart4(cg, n, rn, mod, m)
+        if rm4 != "" { return rm4 }
+        rm5 = cgmEmitModPart5(cg, n, rn, mod, m)
+        if rm5 != "" { return rm5 }
+        rm6 = cgmEmitModPart6(cg, n, rn, mod, m)
+        if rm6 != "" { return rm6 }
+    }
+
+    recv = cg.emitExpr(n.a)
+    rt = cg.tc.stripFrozen(cg.lastType)
+    return cg.emitMethodCallWithRecv(n, recv, rt)
+}

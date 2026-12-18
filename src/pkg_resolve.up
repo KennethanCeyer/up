@@ -1,0 +1,1594 @@
+# Self-hosted up compiler: Package graph resolver v3 (BFS unification, workspaces,
+# SemVer constraint clustering, parallel tarball materialization, and peer validation).
+
+import os
+import file
+import process
+import json
+import crypto
+import time
+import compress
+import bytes
+import c
+import PkgHttpPool, PkgHttpConn, PkgMetaBatchResult, PkgTarballTask, PkgTarballBatchResult, PkgTarballStreamHandle, PkgExtractRes, pkgSha256Bytes, pkgHardLinkOrCopy, pkgFastHashDirectory, pkgMaterializeFromStoreDir, pkgHttpGetTextSimple, pkgExtractTarGzToCas, pkgHttpFetchMetaBatch, pkgHttpFetchMetaBatchPooled, pkgTarballStreamStart, pkgTarballStreamFinish, pkgTarballMaterializeBatch, pkgTarballMaterializeBatchPooled, pkgFastParseUint, pkgParallelVerifyBatch from pkg_fast
+
+import PkgSemVer, pkgParseUint, pkgParseSemVer, pkgStrCmp, pkgSemVerCmp, pkgFormatSemVer, pkgIsSemVerRange, pkgIsSemVerLike, pkgSemVerSatisfiesAtom, pkgSplitConstraintAtoms, pkgSemVerSatisfiesBranch, pkgSemVerSatisfiesOpt, pkgSemVerSatisfies, pkgSortSemVerTagsDesc, pkgBestTagForConstraintsOpt, pkgBestTagForConstraints, pkgConstraintForLevel, pkgClassifyUpgrade from pkg_semver
+import pkgShellQuote, pkgStripTrailingSlash, pkgCanonPath, pkgCacheRoot, pkgIsRemoteSpec, pkgIsRegistryShortSpec, pkgSplitSpec, pkgGitCloneUrl, pkgSanitizePathToken, pkgCanonicalRemoteBase, pkgCacheRelPath, pkgResolveCacheDir, pkgInferNameFromSpec, pkgParentDir, pkgManifestPath, pkgLockPath, pkgIsWorkspaceSpec, pkgIsLocalPathSpec, pkgRelativePath, pkgHashBytes, pkgIsIgnoredIntegrityEntry, pkgCollectSortedFiles, pkgHashDirectory, pkgVerifyIntegrity, pkgDirByteSize, pkgStoreRoot, pkgIsHex64, pkgStoreObjectPath, pkgCopyTree, pkgStoreIngestDir, pkgStoreList, pkgStorePrune, pkgRemoveDir, pkgNullRedir, pkgIsHex40 from pkg_store
+import pkgStripTomlComment, pkgUnquote, pkgFormatTomlKey, pkgParseTomlArrayHelper, pkgParseInlineDep, PkgManifest, pkgManifestSetPair, pkgManifestGetPair, pkgParseManifestText, pkgParseManifest, pkgParseManifestDepsScoped, pkgParseManifestDeps, PkgWorkspaceMember, pkgDiscoverWorkspaceMembers, pkgAppendSortedPairs, pkgAppendSortedMap, pkgComputeManifestHash, pkgAppendTomlPairsSection, pkgSerializeManifest, pkgMatchOverride from pkg_manifest
+import PkgLockNode, PkgLockData, pkgParseTomlStringArray, pkgParseEdgeArrayIntoMap, pkgIsCleanAbsPath, pkgReadLockfile, pkgReadLockfileOpts, pkgFormatDepsArray, pkgFormatRootDepsArray, pkgRenderLockfileV3, pkgRenderLockfile, PkgLockDiff, pkgDiffLockfiles, pkgPrintDiff from pkg_lock
+import { pkgInitOpts, pkgInit, pkgAddSec, pkgAdd, pkgRemove, pkgList, pkgRegistryUrl, PkgRegRelease, PkgRegMeta, pkgJSkipWs, pkgJReadStr, pkgJSkipVal, pkgJReadDeps, pkgParseRegistryJson, pkgFetchText, pkgResolveRegistryWithVersions, pkgResolveRegistrySpec, pkgSearch, PkgProfile, pkgGitHeadCommit, pkgListCachedTagsForRepo, pkgListRemoteTags, pkgFetchRemote, pkgFetchRemoteOpt, PkgResolveOpts } from pkgmgr
+
+class PkgResolveResult {
+    ok: bool
+    errCode: str
+    errMsg: str
+    lock: PkgLockData
+    diff: PkgLockDiff
+    warnings: List<str>
+    prof: PkgProfile
+
+    func init() {
+        this.ok = false
+        this.errCode = ""
+        this.errMsg = ""
+        this.lock = PkgLockData()
+        this.diff = PkgLockDiff()
+        this.warnings = List<str>()
+        this.prof = PkgProfile()
+    }
+}
+
+class PkgPendingEdge {
+    parentId: str
+    parentDir: str
+    alias: str
+    rawSpec: str
+    kind: str
+    canonRepo: str
+    gitBase: str
+    constraint: str
+    isRange: bool
+    scope: str
+    optional: bool
+    overridden: bool
+    direct: bool
+    regName: str
+    ancestors: List<str>
+
+    func init(parentId: str, parentDir: str, alias: str, rawSpec: str, kind: str, canonRepo: str, gitBase: str, constraint: str, isRange: bool, scope: str, optional: bool, overridden: bool, direct: bool, regName: str, ancestors: List<str>) {
+        this.parentId = parentId
+        this.parentDir = parentDir
+        this.alias = alias
+        this.rawSpec = rawSpec
+        this.kind = kind
+        this.canonRepo = canonRepo
+        this.gitBase = gitBase
+        this.constraint = constraint
+        this.isRange = isRange
+        this.scope = scope
+        this.optional = optional
+        this.overridden = overridden
+        this.direct = direct
+        this.regName = regName
+        this.ancestors = ancestors
+    }
+}
+
+class PkgPeerCheck {
+    parentId: str
+    parentName: str
+    peerName: str
+    peerSpec: str
+
+    func init(parentId: str, parentName: str, peerName: str, peerSpec: str) {
+        this.parentId = parentId
+        this.parentName = parentName
+        this.peerName = peerName
+        this.peerSpec = peerSpec
+    }
+}
+
+class PkgActiveInst {
+    pkgId: str
+    nodeIdx: int
+    canonRepo: str
+    kind: str
+    resolvedRef: str
+    resolvedVer: str
+    path: str
+    commit: str
+    fromRange: bool
+    constraints: List<str>
+
+    func init(pkgId: str, nodeIdx: int, canonRepo: str, kind: str, resolvedRef: str, resolvedVer: str, path: str, commit: str, fromRange: bool) {
+        this.pkgId = pkgId
+        this.nodeIdx = nodeIdx
+        this.canonRepo = canonRepo
+        this.kind = kind
+        this.resolvedRef = resolvedRef
+        this.resolvedVer = resolvedVer
+        this.path = path
+        this.commit = commit
+        this.fromRange = fromRange
+        this.constraints = List<str>()
+    }
+}
+
+class PkgCluster {
+    canonRepo: str
+    gitBase: str
+    kind: str
+    exactRef: str
+    fromRange: bool
+    constraints: List<str>
+    edges: List<PkgPendingEdge>
+    resolvedRef: str
+
+    func init(canonRepo: str, gitBase: str, kind: str, exactRef: str, fromRange: bool) {
+        this.canonRepo = canonRepo
+        this.gitBase = gitBase
+        this.kind = kind
+        this.exactRef = exactRef
+        this.fromRange = fromRange
+        this.constraints = List<str>()
+        this.edges = List<PkgPendingEdge>()
+        this.resolvedRef = exactRef
+    }
+}
+
+func pkgMakeId(name: str, verOrRef: str, repoKey: str, commit: str) -> str {
+    hashInput = repoKey + "@" + commit + "@" + verOrRef
+    h = crypto.sha256(hashInput)
+    shortH = h
+    if len(shortH) > 8 { shortH = shortH.readN(0, 8).toStr() }
+    tagPart = verOrRef
+    if tagPart == "" { tagPart = "0.0.0" }
+    if tagPart.startsWith("v") || tagPart.startsWith("V") {
+        sv = pkgParseSemVer(tagPart)
+        if sv.valid { tagPart = tagPart.readN(1, len(tagPart) - 1).toStr() }
+    }
+    return name + "@" + tagPart + "#" + shortH
+}
+
+func pkgResFindLockedSource(oldLock: PkgLockData, parentId: str, alias: str) -> str {
+    if !oldLock.exists { return "" }
+    tgtId = ""
+    if parentId == "<root>" {
+        if oldLock.rootDeps.has(alias) { tgtId = oldLock.rootDeps[alias] }
+    } else {
+        pIdx = oldLock.getNodeIdx(parentId)
+        if pIdx >= 0 { tgtId = oldLock.nodes[pIdx].getDep(alias) }
+    }
+    if tgtId != "" {
+        nIdx = oldLock.getNodeIdx(tgtId)
+        if nIdx >= 0 { return oldLock.nodes[nIdx].source }
+    }
+    for i in range(len(oldLock.nodes)) {
+        if oldLock.nodes[i].name == alias && oldLock.nodes[i].source != "" {
+            return oldLock.nodes[i].source
+        }
+    }
+    return ""
+}
+
+func pkgFindLockedRef(oldLock: PkgLockData, parentId: str, alias: str, canonRepo: str) -> str {
+    if !oldLock.exists { return "" }
+    tgtId = ""
+    if parentId == "<root>" {
+        if oldLock.rootDeps.has(alias) { tgtId = oldLock.rootDeps[alias] }
+    } else {
+        pIdx = oldLock.getNodeIdx(parentId)
+        if pIdx >= 0 {
+            tgtId = oldLock.nodes[pIdx].getDep(alias)
+        }
+    }
+    if tgtId != "" {
+        nIdx = oldLock.getNodeIdx(tgtId)
+        if nIdx >= 0 {
+            nd = oldLock.nodes[nIdx]
+            if nd.repo == canonRepo || nd.repo == "" {
+                return nd.ref
+            }
+        }
+    }
+    return ""
+}
+
+func pkgFindLockedCommit(oldLock: PkgLockData, canonRepo: str, resolvedRef: str) -> str {
+    if !oldLock.exists { return "" }
+    for i in range(len(oldLock.nodes)) {
+        nd = oldLock.nodes[i]
+        if nd.repo == canonRepo && nd.ref == resolvedRef && nd.commit != "" {
+            return nd.commit
+        }
+    }
+    return ""
+}
+
+func pkgRecordEdgeScoped(parentId: str, scope: str, alias: str, targetId: str, outLock: PkgLockData) -> nil {
+    if parentId == "<root>" {
+        outLock.rootDeps[alias] = targetId
+        if scope == "dev" || scope == "build" { outLock.rootDevDeps[alias] = targetId }
+        else if scope == "optional" { outLock.rootOptDeps[alias] = targetId }
+        else if scope == "peer" { outLock.rootPeerDeps[alias] = targetId }
+        else { outLock.rootProdDeps[alias] = targetId }
+        return
+    }
+    pIdx = outLock.getNodeIdx(parentId)
+    if pIdx >= 0 {
+        nd = outLock.nodes[pIdx]
+        if scope == "optional" { nd.setOptDep(alias, targetId) }
+        else if scope == "peer" { nd.setPeerDep(alias, targetId) }
+        else { nd.setDep(alias, targetId) }
+    }
+}
+
+func pkgInstSatisfiesAllOpt(inst: PkgActiveInst, edge: PkgPendingEdge, allowPre: bool) -> bool {
+    if inst.canonRepo != edge.canonRepo { return false }
+    if edge.kind == "local" { return true }
+    if !edge.isRange {
+        if inst.resolvedRef == edge.constraint { return true }
+        svInst = pkgParseSemVer(inst.resolvedRef)
+        svEdge = pkgParseSemVer(edge.constraint)
+        if svInst.valid && svEdge.valid && pkgSemVerCmp(svInst, svEdge) == 0 { return true }
+        return false
+    }
+    sv = pkgParseSemVer(inst.resolvedRef)
+    if !sv.valid { sv = pkgParseSemVer(inst.resolvedVer) }
+    if !sv.valid { return false }
+    return pkgSemVerSatisfiesOpt(sv, edge.constraint, allowPre)
+}
+
+func pkgAddGlobalConstraint(globalMap: Map<str, List<str>>, cRepo: str, c: str) -> bool {
+    if c == "" { return false }
+    if !globalMap.has(cRepo) {
+        globalMap[cRepo] = List<str>()
+    }
+    lst = globalMap[cRepo]
+    for i in range(len(lst)) {
+        if lst[i] == c { return false }
+    }
+    lst.push(c)
+    return true
+}
+
+func pkgCollectUncachedRegNames(pairs: List<List<str>>, regMetaCache: Map<str, PkgRegMeta>, seen: Map<str, int>, out: List<str>) -> nil {
+    for i in range(len(pairs)) {
+        raw = pairs[i][1].trim()
+        if !pkgIsRegistryShortSpec(raw) { continue }
+        sp = pkgSplitSpec(raw)
+        rn = sp[0].toLower()
+        if rn == "" || regMetaCache.has(rn) || seen.has(rn) { continue }
+        seen[rn] = 1
+        out.push(rn)
+    }
+}
+
+func pkgPrefetchRegistryNames(
+    names: List<str>,
+    regMetaCache: Map<str, PkgRegMeta>,
+    regCache: Map<str, str>,
+    regVersions: Map<str, List<str>>,
+    prof: PkgProfile,
+    httpPool: PkgHttpPool
+) -> nil {
+    if len(names) == 0 { return }
+    t0 = time.nowNs()
+    batch = pkgHttpFetchMetaBatchPooled(pkgRegistryUrl(), names, 8, httpPool)
+    prof.resolveNs += time.nowNs() - t0
+    prof.httpRequests += batch.requests
+    prof.httpKeepAliveReuses += batch.keepAliveReuses
+    prof.bytesDownloaded += batch.bytesDownloaded
+    if batch.workersUsed > prof.parallelWorkers { prof.parallelWorkers = batch.workersUsed }
+    for i in range(len(batch.names)) {
+        rn = batch.names[i]
+        meta = pkgParseRegistryJson(rn, batch.bodies[i])
+        regMetaCache[rn] = meta
+        if meta.valid {
+            if meta.canonRepo != "" {
+                regMetaCache[meta.canonRepo] = meta
+                if len(meta.versions) > 0 {
+                    regVersions[meta.canonRepo] = meta.versions
+                }
+            }
+            if meta.spec != "" {
+                regCache[rn] = meta.spec
+            } else if meta.repo != "" {
+                regCache[rn] = meta.repo
+            }
+        }
+    }
+}
+
+func pkgParseManifestCached(mp: str, manifestCache: Map<str, PkgManifest>) -> PkgManifest {
+    if manifestCache.has(mp) { return manifestCache[mp] }
+    m = pkgParseManifest(mp)
+    manifestCache[mp] = m
+    return m
+}
+
+func pkgResBuildEdgeV3(
+    parentId: str,
+    parentDir: str,
+    canonRootDir: str,
+    alias: str,
+    rawSpecIn: str,
+    scope: str,
+    ancestors: List<str>,
+    rootMan: PkgManifest,
+    wsByName: Map<str, PkgWorkspaceMember>,
+    oldLock: PkgLockData,
+    offline: bool,
+    allowPre: bool,
+    regCache: Map<str, str>,
+    regVersions: Map<str, List<str>>,
+    regMetaCache: Map<str, PkgRegMeta>,
+    prof: PkgProfile,
+    httpPool: PkgHttpPool,
+    outLock: PkgLockData,
+    outWarnings: List<str>,
+    outErr: List<str>
+) -> List<PkgPendingEdge> {
+    out = List<PkgPendingEdge>()
+    effSpec = rawSpecIn.trim()
+    isOpt = (scope == "optional")
+    isDirect = (parentId == "<root>")
+    overridden = false
+    baseDirForLocal = parentDir
+
+    # 1. Expand workspace: protocol
+    if pkgIsWorkspaceSpec(effSpec) {
+        wsC = effSpec.readN(10, len(effSpec) - 10).toStr().trim()
+        if wsC == "" { wsC = "*" }
+        if wsByName.has(alias) {
+            wm = wsByName[alias]
+            mVer = wm.manifest.version
+            if mVer == "" { mVer = "0.1.0" }
+            if wsC != "*" && wsC != "^" && wsC != "~" {
+                if !pkgSemVerSatisfiesOpt(pkgParseSemVer(mVer), wsC, allowPre) {
+                    outErr.push("EWORKSPACE")
+                    outErr.push("workspace member '" + alias + "@" + mVer + "' does not satisfy '" + effSpec + "'")
+                    return out
+                }
+            }
+            tgtId = "workspace:" + wm.relPath
+            pkgRecordEdgeScoped(parentId, scope, alias, tgtId, outLock)
+            prof.dedupeHits += 1
+            return out
+        }
+        if rootMan.wsDeps.has(alias) {
+            effSpec = rootMan.wsDeps[alias]
+        } else {
+            outErr.push("EWORKSPACE")
+            outErr.push("workspace dependency '" + alias + "' (" + effSpec + ") not found in [workspace] members or [workspace.dependencies]")
+            return out
+        }
+    }
+
+    # 2. Apply scoped [overrides] (longest chain selector wins)
+    ov = pkgMatchOverride(rootMan.overrides, ancestors, alias)
+    if len(ov) == 2 {
+        overridden = true
+        prof.overridesApplied += 1
+        ovVal = ov[1]
+        if pkgIsLocalPathSpec(ovVal) {
+            effSpec = ovVal
+            baseDirForLocal = canonRootDir
+        } else if pkgIsRemoteSpec(ovVal) {
+            effSpec = ovVal
+        } else {
+            sp0 = pkgSplitSpec(effSpec)
+            b0 = sp0[0]
+            if b0 == "" { b0 = alias }
+            effSpec = b0 + "@" + ovVal
+        }
+    }
+
+    # 3. Resolve sparse registry short names
+    regName = ""
+    if pkgIsRegistryShortSpec(effSpec) {
+        spReg = pkgSplitSpec(effSpec)
+        regName = spReg[0].toLower()
+        reqRef = spReg[1]
+        if regMetaCache.has(regName) {
+            meta = regMetaCache[regName]
+            if meta.valid {
+                if reqRef != "" && meta.repo != "" {
+                    effSpec = meta.repo + "@" + reqRef
+                } else if meta.spec != "" {
+                    effSpec = meta.spec
+                } else {
+                    effSpec = meta.repo
+                }
+            } else {
+                if isOpt {
+                    outWarnings.push("OPTIONAL_SKIPPED: skipped optional dependency '" + alias + "' (not found in registry)")
+                    return out
+                }
+                outErr.push("ENOTFOUND")
+                outErr.push("package '" + regName + "' not found in upkg registry")
+                return out
+            }
+        } else if regCache.has(effSpec) {
+            effSpec = regCache[effSpec]
+        } else if offline && !pkgRegistryUrl().startsWith("file://") {
+            lockedSrc = pkgResFindLockedSource(oldLock, parentId, alias)
+            if lockedSrc != "" {
+                origParts = pkgSplitSpec(effSpec)
+                lockParts = pkgSplitSpec(lockedSrc)
+                if origParts[1] != "" {
+                    effSpec = lockParts[0] + "@" + origParts[1]
+                } else {
+                    effSpec = lockedSrc
+                }
+            } else {
+                if isOpt {
+                    outWarnings.push("OPTIONAL_SKIPPED: skipped optional dependency '" + alias + "' (offline, not in lockfile)")
+                    return out
+                }
+                outErr.push("ENOTFOUND")
+                outErr.push("package '" + regName + "' not found in lockfile for --offline mode")
+                return out
+            }
+        } else {
+            singleList = List<str>()
+            singleList.push(regName)
+            pkgPrefetchRegistryNames(singleList, regMetaCache, regCache, regVersions, prof, httpPool)
+            if regMetaCache.has(regName) && regMetaCache[regName].valid {
+                meta = regMetaCache[regName]
+                if reqRef != "" && meta.repo != "" {
+                    effSpec = meta.repo + "@" + reqRef
+                } else if meta.spec != "" {
+                    effSpec = meta.spec
+                } else {
+                    effSpec = meta.repo
+                }
+                regCache[rawSpecIn.trim()] = effSpec
+            } else {
+                if isOpt {
+                    outWarnings.push("OPTIONAL_SKIPPED: skipped optional dependency '" + alias + "' (not found in registry)")
+                    return out
+                }
+                outErr.push("ENOTFOUND")
+                outErr.push("package '" + regName + "' not found in upkg registry")
+                return out
+            }
+        }
+    }
+
+    if pkgIsRemoteSpec(effSpec) {
+        parts = pkgSplitSpec(effSpec)
+        gitBase = parts[0]
+        ref = parts[1]
+        canonRepo = pkgCanonicalRemoteBase(gitBase)
+        isRng = pkgIsSemVerRange(ref)
+        out.push(PkgPendingEdge(parentId, parentDir, alias, effSpec, "remote", canonRepo, gitBase, ref, isRng, scope, isOpt, overridden, isDirect, regName, ancestors))
+        return out
+    }
+
+    localPath = effSpec
+    if !pkgIsLocalPathSpec(localPath) {
+        localPath = "./" + localPath
+    }
+    if !localPath.startsWith("/") && !(len(localPath) >= 2 && localPath.byteAt(1) == 58) && baseDirForLocal != "" && baseDirForLocal != "." {
+        localPath = pkgStripTrailingSlash(baseDirForLocal) + "/" + localPath
+    }
+    canonLocal = pkgCanonPath(localPath)
+    out.push(PkgPendingEdge(parentId, baseDirForLocal, alias, effSpec, "local", "path:" + canonLocal, canonLocal, "", false, scope, isOpt, overridden, isDirect, "", ancestors))
+    return out
+}
+
+func pkgDrainTarballStreams(streams: List<PkgTarballStreamHandle>, httpPool: PkgHttpPool, merged: PkgTarballBatchResult) -> nil {
+    for si in range(len(streams)) {
+        pkgTarballStreamFinish(streams[si], httpPool, merged)
+    }
+}
+
+
+class PkgResolveCtx {
+    rootDir: str
+    canonRootDir: str
+    rootMan: PkgManifest
+    wsMembers: List<PkgWorkspaceMember>
+    wsByName: Map<str, PkgWorkspaceMember>
+    oldLock: PkgLockData
+    opts: PkgResolveOpts
+    strategy: str
+    strictPeers: bool
+    allowPre: bool
+    passIdx: int
+    tagCache: Map<str, List<str>>
+    regCache: Map<str, str>
+    regVersions: Map<str, List<str>>
+    regMetaCache: Map<str, PkgRegMeta>
+    manifestCache: Map<str, PkgManifest>
+    globalConstraints: Map<str, List<str>>
+    reconcileRepos: Map<str, int>
+    prof: PkgProfile
+    httpPool: PkgHttpPool
+    outLock: PkgLockData
+    outWarnings: List<str>
+    outErr: List<str>
+    activeList: List<PkgActiveInst>
+    repoToActive: Map<str, List<int>>
+    repoCommitToId: Map<str, str>
+    repoAnyCacheDir: Map<str, str>
+    expanded: Map<str, int>
+    nodeAncestors: Map<str, List<str>>
+    nodeRelMap: Map<str, PkgRegRelease>
+    pendingTbSeen: Map<str, int>
+    peerChecks: List<PkgPeerCheck>
+    lockMissedRepos: Map<str, int>
+    discoveredNewConstraint: bool
+    frontier: List<PkgPendingEdge>
+    pendingTarballs: List<PkgTarballTask>
+    activeStreams: List<PkgTarballStreamHandle>
+    madeTarballParents: Map<str, int>
+    nextStreamSlot: int
+    cacheRootExists: bool
+    curShouldUpgrade: bool
+    curPreciseTarget: str
+    curSparseRel: PkgRegRelease
+    curSparseCached: bool
+    curEffSpec: str
+    curResolvedRef: str
+
+    func init(
+        rootDir: str, rootMan: PkgManifest, wsMembers: List<PkgWorkspaceMember>,
+        oldLock: PkgLockData, opts: PkgResolveOpts, strategy: str,
+        strictPeers: bool, allowPre: bool, passIdx: int,
+        tagCache: Map<str, List<str>>, regCache: Map<str, str>,
+        regVersions: Map<str, List<str>>, regMetaCache: Map<str, PkgRegMeta>,
+        manifestCache: Map<str, PkgManifest>, globalConstraints: Map<str, List<str>>,
+        reconcileRepos: Map<str, int>, prof: PkgProfile, httpPool: PkgHttpPool,
+        outLock: PkgLockData, outWarnings: List<str>, outErr: List<str>
+    ) {
+        this.rootDir = rootDir
+        this.canonRootDir = pkgStripTrailingSlash(pkgCanonPath(rootDir))
+        this.rootMan = rootMan
+        this.wsMembers = wsMembers
+        this.oldLock = oldLock
+        this.opts = opts
+        this.strategy = strategy
+        this.strictPeers = strictPeers
+        this.allowPre = allowPre
+        this.passIdx = passIdx
+        this.tagCache = tagCache
+        this.regCache = regCache
+        this.regVersions = regVersions
+        this.regMetaCache = regMetaCache
+        this.manifestCache = manifestCache
+        this.globalConstraints = globalConstraints
+        this.reconcileRepos = reconcileRepos
+        this.prof = prof
+        this.httpPool = httpPool
+        this.outLock = outLock
+        this.outWarnings = outWarnings
+        this.outErr = outErr
+
+        rName = rootMan.name
+        if rName == "" { rName = "root" }
+        this.outLock.rootName = rName
+        this.outLock.rootVersion = rootMan.version
+        if this.outLock.rootVersion == "" { this.outLock.rootVersion = "0.1.0" }
+        this.outLock.strategy = strategy
+        this.outLock.version = 3
+        this.outLock.exists = true
+        ovks = rootMan.overrides.keys()
+        for oi in range(len(ovks)) {
+            this.outLock.overrides[ovks[oi]] = rootMan.overrides[ovks[oi]]
+        }
+
+        this.wsByName = Map<str, PkgWorkspaceMember>()
+        for wi in range(len(wsMembers)) {
+            wm = wsMembers[wi]
+            this.wsByName[wm.name] = wm
+        }
+        this.activeList = List<PkgActiveInst>()
+        this.repoToActive = Map<str, List<int>>()
+        this.repoCommitToId = Map<str, str>()
+        this.repoAnyCacheDir = Map<str, str>()
+        this.expanded = Map<str, int>()
+        this.nodeAncestors = Map<str, List<str>>()
+        this.nodeRelMap = Map<str, PkgRegRelease>()
+        this.pendingTbSeen = Map<str, int>()
+        this.peerChecks = List<PkgPeerCheck>()
+        this.lockMissedRepos = Map<str, int>()
+        this.discoveredNewConstraint = false
+        this.frontier = List<PkgPendingEdge>()
+        this.pendingTarballs = List<PkgTarballTask>()
+        this.activeStreams = List<PkgTarballStreamHandle>()
+        this.madeTarballParents = Map<str, int>()
+        this.nextStreamSlot = 1
+        this.cacheRootExists = file.exists(pkgCacheRoot())
+        this.curShouldUpgrade = false
+        this.curPreciseTarget = ""
+        this.curSparseRel = PkgRegRelease("", "", "")
+        this.curSparseCached = false
+        this.curEffSpec = ""
+        this.curResolvedRef = ""
+    }
+
+    func seedRoots() -> bool {
+        rName = this.outLock.rootName
+        rootAnc = List<str>()
+        # Seed workspace member nodes as first-class lockfile entries
+        this.frontier = List<PkgPendingEdge>()
+        rootAnc = List<str>()
+        rootAnc.push(rName)
+
+        for wi in range(len(this.wsMembers)) {
+            wm = this.wsMembers[wi]
+            wsId = "workspace:" + wm.relPath
+            wn = PkgLockNode(wsId)
+            wn.name = wm.name
+            wn.version = wm.manifest.version
+            if wn.version == "" { wn.version = "0.1.0" }
+            wn.source = wsId
+            wn.repo = wsId
+            wn.ref = wn.version
+            wn.path = pkgStripTrailingSlash(wm.absPath)
+            if this.opts.frozen && !this.opts.verifyIntegrity && this.oldLock.getNodeIdx(wsId) >= 0 {
+                wn.integrity = this.oldLock.nodes[this.oldLock.getNodeIdx(wsId)].integrity
+            } else {
+                wn.integrity = pkgHashDirectory(wn.path)
+            }
+            wn.scope = "workspace"
+            wn.direct = true
+            this.outLock.addNode(wn)
+            this.outLock.rootWorkspaceMembers[wm.name] = wsId
+            this.outLock.rootDeps[wm.name] = wsId
+            mAnc = List<str>()
+            mAnc.push(rName)
+            mAnc.push(wm.name)
+            this.nodeAncestors[wsId] = mAnc
+            this.expanded[wsId] = 1
+        }
+
+        # Enqueue root dependencies (parallel HTTP prefetch of all uncached registry short names first!)
+        rootSecs = List<str>()
+        rootSecs.push("prod")
+        if !this.opts.prod {
+            rootSecs.push("dev")
+            rootSecs.push("build")
+        }
+        rootSecs.push("optional")
+        rootSecs.push("peer")
+
+        if !this.opts.offline || pkgRegistryUrl().startsWith("file://") {
+            rootPrefetch = List<str>()
+            rootPfSeen = Map<str, int>()
+            for si in range(len(rootSecs)) {
+                sc = rootSecs[si]
+                pairs = this.rootMan.deps
+                if sc == "dev" { pairs = this.rootMan.devDeps }
+                else if sc == "build" { pairs = this.rootMan.buildDeps }
+                else if sc == "optional" { pairs = this.rootMan.optDeps }
+                else if sc == "peer" { pairs = this.rootMan.peerDeps }
+                pkgCollectUncachedRegNames(pairs, this.regMetaCache, rootPfSeen, rootPrefetch)
+            }
+            for wi in range(len(this.wsMembers)) {
+                wm = this.wsMembers[wi]
+                pkgCollectUncachedRegNames(wm.manifest.deps, this.regMetaCache, rootPfSeen, rootPrefetch)
+                if !this.opts.prod {
+                    pkgCollectUncachedRegNames(wm.manifest.devDeps, this.regMetaCache, rootPfSeen, rootPrefetch)
+                    pkgCollectUncachedRegNames(wm.manifest.buildDeps, this.regMetaCache, rootPfSeen, rootPrefetch)
+                }
+                pkgCollectUncachedRegNames(wm.manifest.optDeps, this.regMetaCache, rootPfSeen, rootPrefetch)
+            }
+            if len(rootPrefetch) > 0 {
+                if this.opts.showProgress {
+                    print("[upkg] prefetching metadata for " + str(len(rootPrefetch)) + " root package(s)...")
+                }
+                pkgPrefetchRegistryNames(rootPrefetch, this.regMetaCache, this.regCache, this.regVersions, this.prof, this.httpPool)
+            }
+        }
+
+        for si in range(len(rootSecs)) {
+            sc = rootSecs[si]
+            pairs = this.rootMan.deps
+            if sc == "dev" { pairs = this.rootMan.devDeps }
+            else if sc == "build" { pairs = this.rootMan.buildDeps }
+            else if sc == "optional" { pairs = this.rootMan.optDeps }
+            else if sc == "peer" { pairs = this.rootMan.peerDeps }
+            for pi in range(len(pairs)) {
+                built = pkgResBuildEdgeV3("<root>", this.canonRootDir, this.canonRootDir, pairs[pi][0], pairs[pi][1], sc, rootAnc, this.rootMan, this.wsByName, this.oldLock, this.opts.offline, this.allowPre, this.regCache, this.regVersions, this.regMetaCache, this.prof, this.httpPool, this.outLock, this.outWarnings, this.outErr)
+                if len(this.outErr) > 0 { return false }
+                for bi in range(len(built)) { this.frontier.push(built[bi]) }
+            }
+        }
+
+        # Enqueue workspace member dependencies
+        for wi in range(len(this.wsMembers)) {
+            wm = this.wsMembers[wi]
+            wsId = "workspace:" + wm.relPath
+            mAnc = this.nodeAncestors[wsId]
+            for si in range(len(rootSecs)) {
+                sc = rootSecs[si]
+                if sc == "peer" {
+                    for pi in range(len(wm.manifest.peerDeps)) {
+                        this.peerChecks.push(PkgPeerCheck(wsId, wm.name, wm.manifest.peerDeps[pi][0], wm.manifest.peerDeps[pi][1]))
+                    }
+                    continue
+                }
+                pairs = wm.manifest.deps
+                if sc == "dev" { pairs = wm.manifest.devDeps }
+                else if sc == "build" { pairs = wm.manifest.buildDeps }
+                else if sc == "optional" { pairs = wm.manifest.optDeps }
+                for pi in range(len(pairs)) {
+                    built = pkgResBuildEdgeV3(wsId, wm.absPath, this.canonRootDir, pairs[pi][0], pairs[pi][1], sc, mAnc, this.rootMan, this.wsByName, this.oldLock, this.opts.offline, this.allowPre, this.regCache, this.regVersions, this.regMetaCache, this.prof, this.httpPool, this.outLock, this.outWarnings, this.outErr)
+                    if len(this.outErr) > 0 { return false }
+                    for bi in range(len(built)) { this.frontier.push(built[bi]) }
+                }
+            }
+        }
+        return true
+    }
+
+    func stepAReuse(cRepo: str, eIdxs: List<int>, unassigned: List<PkgPendingEdge>) -> bool {
+        # Check if selective upgrade or precise target applies to any edge in this repo group
+        shouldUpgrade = this.opts.updateAll
+        preciseTarget = ""
+        for j in range(len(eIdxs)) {
+            edChk = this.frontier[eIdxs[j]]
+            if this.opts.upgradePackages.has(edChk.alias) || (edChk.regName != "" && this.opts.upgradePackages.has(edChk.regName)) {
+                shouldUpgrade = true
+            }
+            if preciseTarget == "" {
+                if this.opts.preciseTargets.has(edChk.alias) { preciseTarget = this.opts.preciseTargets[edChk.alias] }
+                else if edChk.regName != "" && this.opts.preciseTargets.has(edChk.regName) { preciseTarget = this.opts.preciseTargets[edChk.regName] }
+            }
+        }
+
+        # Apply preciseTarget or upgradeLevel ceilings to edges in this group
+        for j in range(len(eIdxs)) {
+            ed = this.frontier[eIdxs[j]]
+            if ed.kind != "remote" { continue }
+            if preciseTarget != "" {
+                svPrec = pkgParseSemVer(preciseTarget)
+                if svPrec.valid && !pkgIsSemVerRange(preciseTarget) {
+                    ed.constraint = "=" + preciseTarget
+                    ed.isRange = true
+                } else {
+                    ed.constraint = preciseTarget
+                    ed.isRange = pkgIsSemVerRange(preciseTarget)
+                }
+            } else if shouldUpgrade && this.opts.upgradeLevel != "" && this.opts.upgradeLevel != "major" && this.opts.upgradeLevel != "latest" {
+                lr = pkgFindLockedRef(this.oldLock, ed.parentId, ed.alias, cRepo)
+                if lr != "" {
+                    lvlC = pkgConstraintForLevel(lr, this.opts.upgradeLevel)
+                    if ed.constraint != "" && pkgIsSemVerLike(ed.constraint) {
+                        ed.constraint = ed.constraint + "," + lvlC
+                    } else {
+                        ed.constraint = lvlC
+                    }
+                    ed.isRange = true
+                }
+            }
+            if ed.constraint != "" && pkgIsSemVerLike(ed.constraint) {
+                if pkgAddGlobalConstraint(this.globalConstraints, cRepo, ed.constraint) {
+                    this.discoveredNewConstraint = true
+                }
+            }
+        }
+
+        # Step A: Reuse / deduplicate against ALREADY-ACTIVE instances for cRepo
+        for j in range(len(eIdxs)) {
+            edge = this.frontier[eIdxs[j]]
+            matchedIdx = -1
+            if this.repoToActive.has(cRepo) {
+                actIds = this.repoToActive[cRepo]
+                bestIdx = -1
+                for ai in range(len(actIds)) {
+                    cand = this.activeList[actIds[ai]]
+                    if pkgInstSatisfiesAllOpt(cand, edge, this.allowPre) {
+                        if bestIdx < 0 {
+                            bestIdx = actIds[ai]
+                        } else {
+                            vBest = pkgParseSemVer(this.activeList[bestIdx].resolvedRef)
+                            vCand = pkgParseSemVer(cand.resolvedRef)
+                            if vBest.valid && vCand.valid {
+                                cmp = pkgSemVerCmp(vCand, vBest)
+                                if (this.strategy == "mvs" && cmp < 0) || (this.strategy != "mvs" && cmp > 0) {
+                                    bestIdx = actIds[ai]
+                                }
+                            }
+                        }
+                    }
+                }
+                matchedIdx = bestIdx
+            }
+            if matchedIdx >= 0 {
+                inst = this.activeList[matchedIdx]
+                pkgRecordEdgeScoped(edge.parentId, edge.scope, edge.alias, inst.pkgId, this.outLock)
+                ndExist = this.outLock.nodes[inst.nodeIdx]
+                if edge.direct { ndExist.direct = true }
+                if edge.overridden { ndExist.overridden = true }
+                if !edge.optional { ndExist.optional = false }
+                if edge.isRange {
+                    inst.constraints.push(edge.constraint)
+                    this.prof.semverUnifications += 1
+                } else {
+                    this.prof.dedupeHits += 1
+                }
+            } else {
+                unassigned.push(edge)
+            }
+        }
+
+        if len(unassigned) == 0 { return true }
+
+        this.curShouldUpgrade = shouldUpgrade
+        this.curPreciseTarget = preciseTarget
+        return shouldUpgrade
+    }
+
+    func stepBCluster(cRepo: str, unassigned: List<PkgPendingEdge>, shouldUpgrade: bool, clusters: List<PkgCluster>) -> bool {
+        # Step B: Cluster remaining frontier edges for cRepo
+        hasAnyRange = false
+        gitBase0 = unassigned[0].gitBase
+        kind0 = unassigned[0].kind
+        for ui in range(len(unassigned)) {
+            if unassigned[ui].isRange { hasAnyRange = true }
+        }
+
+        isReconcilingRepo = this.reconcileRepos.has(cRepo)
+        availTags = List<str>()
+        if kind0 == "remote" && hasAnyRange {
+            # Multi-version lockfile-first fast path: if not updating/reconciling and EVERY range edge
+            # has a locked ref in up.lock that satisfies its constraint, reuse those exact refs with 0 ls-remote calls!
+            canSkipLsRemote = false
+            if !shouldUpgrade && this.curPreciseTarget == "" && !isReconcilingRepo && this.oldLock.exists {
+                lockedTagList = List<str>()
+                lockedTagSeen = Map<str, int>()
+                allRangeLocked = true
+                for ui in range(len(unassigned)) {
+                    ed0 = unassigned[ui]
+                    if !ed0.isRange { continue }
+                    lr = pkgFindLockedRef(this.oldLock, ed0.parentId, ed0.alias, cRepo)
+                    if lr == "" {
+                        allRangeLocked = false
+                        break
+                    }
+                    lsv = pkgParseSemVer(lr)
+                    if !lsv.valid || !pkgSemVerSatisfiesOpt(lsv, ed0.constraint, this.allowPre) {
+                        allRangeLocked = false
+                        break
+                    }
+                    if !lockedTagSeen.has(lr) {
+                        lockedTagSeen[lr] = 1
+                        lockedTagList.push(lr)
+                    }
+                }
+                if allRangeLocked && len(lockedTagList) > 0 {
+                    availTags = pkgSortSemVerTagsDesc(lockedTagList)
+                    canSkipLsRemote = true
+                }
+            }
+            if !canSkipLsRemote {
+                this.lockMissedRepos[cRepo] = 1
+                availTags = pkgListRemoteTags(gitBase0, cRepo, this.opts.offline, this.tagCache, this.regVersions, this.prof)
+            }
+        }
+
+        # 1) Place non-range (exact/branch/local) edges into exact clusters
+        for ui in range(len(unassigned)) {
+            edge = unassigned[ui]
+            if edge.isRange { continue }
+            placed = false
+            for ci in range(len(clusters)) {
+                cl = clusters[ci]
+                if !cl.fromRange {
+                    sameExact = (edge.kind == "local") || (cl.exactRef == edge.constraint)
+                    if !sameExact && edge.kind == "remote" {
+                        svA = pkgParseSemVer(cl.exactRef)
+                        svB = pkgParseSemVer(edge.constraint)
+                        if svA.valid && svB.valid && pkgSemVerCmp(svA, svB) == 0 { sameExact = true }
+                    }
+                    if sameExact {
+                        cl.edges.push(edge)
+                        this.prof.dedupeHits += 1
+                        placed = true
+                        break
+                    }
+                }
+            }
+            if !placed {
+                cl = PkgCluster(cRepo, edge.gitBase, edge.kind, edge.constraint, false)
+                cl.edges.push(edge)
+                if edge.constraint != "" { cl.constraints.push(edge.constraint) }
+                clusters.push(cl)
+            }
+        }
+
+        # 2) Place SemVer range edges (with cross-depth global constraint enrichment on pass >= 2)
+        for ui in range(len(unassigned)) {
+            edge = unassigned[ui]
+            if !edge.isRange { continue }
+            placed = false
+
+            # 2a) Try existing exact-SemVer cluster
+            for ci in range(len(clusters)) {
+                cl = clusters[ci]
+                if !cl.fromRange {
+                    svEx = pkgParseSemVer(cl.exactRef)
+                    if svEx.valid && pkgSemVerSatisfiesOpt(svEx, edge.constraint, this.allowPre) {
+                        cl.edges.push(edge)
+                        cl.constraints.push(edge.constraint)
+                        this.prof.semverUnifications += 1
+                        placed = true
+                        break
+                    }
+                }
+            }
+            if placed { continue }
+
+            # 2b) Try intersecting with an existing range cluster
+            for ci in range(len(clusters)) {
+                cl = clusters[ci]
+                if !cl.fromRange { continue }
+                trial = List<str>()
+                for k in range(len(cl.constraints)) { trial.push(cl.constraints[k]) }
+                trial.push(edge.constraint)
+                pref = ""
+                if !shouldUpgrade && !isReconcilingRepo {
+                    pref = pkgFindLockedRef(this.oldLock, edge.parentId, edge.alias, cRepo)
+                }
+                bestTag = pkgBestTagForConstraintsOpt(availTags, trial, pref, this.strategy, this.allowPre)
+                if bestTag != "" {
+                    cl.constraints.push(edge.constraint)
+                    cl.edges.push(edge)
+                    cl.resolvedRef = bestTag
+                    this.prof.semverUnifications += 1
+                    placed = true
+                    break
+                }
+            }
+            if placed { continue }
+
+            # 2c) Start a new range cluster (enrich with compatible cross-depth constraints on pass >= 2)
+            cList = List<str>()
+            cList.push(edge.constraint)
+            pref = ""
+            if !shouldUpgrade && !isReconcilingRepo {
+                pref = pkgFindLockedRef(this.oldLock, edge.parentId, edge.alias, cRepo)
+            }
+            if this.passIdx >= 2 && this.globalConstraints.has(cRepo) {
+                gList = this.globalConstraints[cRepo]
+                for gi in range(len(gList)) {
+                    gc = gList[gi]
+                    if gc == edge.constraint { continue }
+                    trial = List<str>()
+                    for k in range(len(cList)) { trial.push(cList[k]) }
+                    trial.push(gc)
+                    if pkgBestTagForConstraintsOpt(availTags, trial, "", this.strategy, this.allowPre) != "" {
+                        cList.push(gc)
+                    }
+                }
+            }
+            bestTag = pkgBestTagForConstraintsOpt(availTags, cList, pref, this.strategy, this.allowPre)
+            if bestTag == "" {
+                if edge.optional {
+                    this.outWarnings.push("OPTIONAL_SKIPPED: no version tag of '" + edge.alias + "' satisfies '" + edge.constraint + "'")
+                    continue
+                }
+                this.outErr.push("ECONFLICT")
+                this.outErr.push("no version tag of " + edge.gitBase + " satisfies SemVer constraint '" + edge.constraint + "'")
+                pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult())
+                return false
+            }
+            cl = PkgCluster(cRepo, edge.gitBase, edge.kind, "", true)
+            for k in range(len(cList)) { cl.constraints.push(cList[k]) }
+            cl.edges.push(edge)
+            cl.resolvedRef = bestTag
+            clusters.push(cl)
+        }
+        return true
+    }
+
+    func stepCFetchCluster(cRepo: str, cl: PkgCluster, firstEdge: PkgPendingEdge, allOpt: bool, tierTarballs: List<PkgTarballTask>, outMeta: List<str>) -> int {
+        destDir = ""
+        commitSha = ""
+        integrity = ""
+        usedSparseTarball = false
+        sparseRel = PkgRegRelease("", "", "")
+        sparseCached = false
+        effSpec = ""
+        resolvedRef = ""
+        destDir = ""
+        commitSha = ""
+        resolvedRef = cl.resolvedRef
+        effSpec = firstEdge.rawSpec
+        integrity = ""
+        usedSparseTarball = false
+        sparseCached = false
+        sparseRel = PkgRegRelease("", "", "")
+
+        if cl.kind == "remote" {
+            if resolvedRef != "" { effSpec = cl.gitBase + "@" + resolvedRef }
+            else { effSpec = cl.gitBase }
+
+            # Fast two-phase sparse registry tarball path (zero git/curl/tar subprocesses)
+            if this.regMetaCache.has(cRepo) && this.regMetaCache[cRepo].hasReleases {
+                rMeta = this.regMetaCache[cRepo]
+                relKey = resolvedRef
+                if relKey == "" && len(rMeta.versions) > 0 { relKey = rMeta.versions[0] }
+                if relKey != "" && rMeta.releases.has(relKey) {
+                    sparseRel = rMeta.releases[relKey]
+                    usedSparseTarball = true
+                    resolvedRef = relKey
+                    effSpec = cl.gitBase + "@" + resolvedRef
+                    destDir = pkgResolveCacheDir(effSpec)
+                    commitSha = sparseRel.sha256
+                    if commitSha.startsWith("sha256:") {
+                        commitSha = commitSha.readN(7, len(commitSha) - 7).toStr()
+                    }
+                    if commitSha == "" { commitSha = crypto.sha256(effSpec) }
+                    if this.cacheRootExists && file.exists(destDir + "/upkg.toml") {
+                        sparseCached = true
+                        this.prof.cacheHits += 1
+                        for oi in range(len(this.oldLock.nodes)) {
+                            if this.oldLock.nodes[oi].repo == cRepo && this.oldLock.nodes[oi].commit == commitSha && this.oldLock.nodes[oi].integrity != "" {
+                                integrity = this.oldLock.nodes[oi].integrity
+                                break
+                            }
+                        }
+                        if integrity == "" {
+                            integrity = pkgHashDirectory(destDir)
+                        }
+                    } else if this.opts.offline && !sparseRel.tarball.startsWith("file://") {
+                        if allOpt {
+                            this.outWarnings.push("OPTIONAL_SKIPPED: failed to fetch optional dependency '" + firstEdge.alias + "' (offline)")
+                            return 1
+                        }
+                        this.outErr.push("EFETCH")
+                        this.outErr.push("offline mode enabled, package tarball not in cache: " + effSpec)
+                        pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult())
+                        return -1
+                    }
+                }
+            }
+
+            if !usedSparseTarball {
+                lockedSha = ""
+                if !this.curShouldUpgrade {
+                    lockedSha = pkgFindLockedCommit(this.oldLock, cRepo, resolvedRef)
+                }
+                refClone = ""
+                if this.repoAnyCacheDir.has(cRepo) { refClone = this.repoAnyCacheDir[cRepo] }
+                destDir = pkgFetchRemoteOpt(effSpec, lockedSha, this.curShouldUpgrade, this.opts.offline, refClone, this.prof)
+                if destDir == "" {
+                    if allOpt {
+                        this.outWarnings.push("OPTIONAL_SKIPPED: failed to fetch optional dependency '" + firstEdge.alias + "'")
+                        return 1
+                    }
+                    this.outErr.push("EFETCH")
+                    this.outErr.push("failed to fetch remote dependency '" + effSpec + "'")
+                    pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult())
+                    return -1
+                }
+                commitSha = pkgGitHeadCommit(destDir)
+                if !this.repoAnyCacheDir.has(cRepo) { this.repoAnyCacheDir[cRepo] = destDir }
+                if this.opts.frozen && !this.opts.verifyIntegrity {
+                    for oi in range(len(this.oldLock.nodes)) {
+                        if this.oldLock.nodes[oi].repo == cRepo && this.oldLock.nodes[oi].commit == commitSha {
+                            integrity = this.oldLock.nodes[oi].integrity
+                            break
+                        }
+                    }
+                } else {
+                    integrity = pkgStoreIngestDir(destDir)
+                }
+            }
+        } else {
+            destDir = cl.gitBase
+            if !file.exists(destDir) {
+                if allOpt {
+                    this.outWarnings.push("OPTIONAL_SKIPPED: local optional dependency not found for '" + firstEdge.alias + "' -> " + destDir)
+                    return 1
+                }
+                this.outErr.push("ENOTFOUND")
+                this.outErr.push("local dependency path not found for '" + firstEdge.alias + "' -> " + destDir)
+                pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult())
+                return -1
+            }
+            commitSha = "local"
+            if this.opts.frozen && !this.opts.verifyIntegrity {
+                locKey = "path:" + pkgRelativePath(this.canonRootDir, destDir)
+                if this.oldLock.getNodeIdx(locKey) >= 0 {
+                    integrity = this.oldLock.nodes[this.oldLock.getNodeIdx(locKey)].integrity
+                }
+            } else {
+                integrity = pkgHashDirectory(destDir)
+            }
+        }
+        this.curSparseRel = sparseRel
+        this.curSparseCached = sparseCached
+        this.curEffSpec = effSpec
+        this.curResolvedRef = resolvedRef
+        outMeta.push(destDir)
+        outMeta.push(commitSha)
+        outMeta.push(integrity)
+        if usedSparseTarball { outMeta.push("1") } else { outMeta.push("0") }
+        return 0
+    }
+
+    func stepCCommitCluster(cRepo: str, cl: PkgCluster, firstEdge: PkgPendingEdge, allOpt: bool, anyDirect: bool, anyOverridden: bool, anyProd: bool, destDir: str, commitSha: str, integrity: str, usedSparseTarball: bool, tierTarballs: List<PkgTarballTask>, nextExpandIds: List<str>) -> nil {
+        sparseRel = this.curSparseRel
+        sparseCached = this.curSparseCached
+        effSpec = this.curEffSpec
+        resolvedRef = this.curResolvedRef
+        commitKey = cRepo + "#" + commitSha
+        if cl.kind == "remote" && commitSha != "" && this.repoCommitToId.has(commitKey) {
+            existingId = this.repoCommitToId[commitKey]
+            for ei in range(len(cl.edges)) {
+                ed = cl.edges[ei]
+                pkgRecordEdgeScoped(ed.parentId, ed.scope, ed.alias, existingId, this.outLock)
+            }
+            this.prof.commitCollapses += 1
+            this.prof.dedupeHits += 1
+            return
+        }
+
+        pkgName = firstEdge.alias
+        pkgVer = ""
+        if usedSparseTarball {
+            if this.regMetaCache.has(cRepo) && this.regMetaCache[cRepo].name != "" {
+                pkgName = this.regMetaCache[cRepo].name
+            }
+            pkgVer = sparseRel.version
+        } else {
+            subMan = pkgParseManifestCached(pkgManifestPath(destDir), this.manifestCache)
+            if subMan.name != "" { pkgName = subMan.name }
+            pkgVer = subMan.version
+        }
+        if resolvedRef != "" {
+            svRef = pkgParseSemVer(resolvedRef)
+            if svRef.valid { pkgVer = pkgFormatSemVer(svRef) }
+        }
+        if pkgVer == "" { pkgVer = "0.1.0" }
+
+        pkgId = ""
+        if cl.kind == "local" {
+            pkgId = "path:" + pkgRelativePath(this.canonRootDir, destDir)
+        } else {
+            pkgId = pkgMakeId(pkgName, pkgVer, cRepo, commitSha)
+        }
+
+        if this.outLock.getNodeIdx(pkgId) >= 0 {
+            for ei in range(len(cl.edges)) {
+                ed = cl.edges[ei]
+                pkgRecordEdgeScoped(ed.parentId, ed.scope, ed.alias, pkgId, this.outLock)
+            }
+            return
+        }
+
+        node = PkgLockNode(pkgId)
+        node.name = pkgName
+        node.version = pkgVer
+        node.source = effSpec
+        node.repo = cRepo
+        node.ref = resolvedRef
+        if cl.kind == "remote" { node.commit = commitSha }
+        node.integrity = integrity
+        node.path = pkgStripTrailingSlash(destDir)
+        if anyProd { node.scope = "prod" } else { node.scope = firstEdge.scope }
+        node.direct = anyDirect
+        node.overridden = anyOverridden
+        node.optional = allOpt
+        nIdx = this.outLock.addNode(node)
+        if cl.kind == "remote" && commitSha != "" {
+            this.repoCommitToId[commitKey] = pkgId
+        }
+        if usedSparseTarball {
+            this.nodeRelMap[pkgId] = sparseRel
+            if !sparseCached && !this.pendingTbSeen.has(pkgId) {
+                this.pendingTbSeen[pkgId] = 1
+                tbTask = PkgTarballTask(pkgId, sparseRel.tarball, sparseRel.sha256, pkgStoreRoot(), node.path)
+                if !this.opts.dryRun {
+                    tierTarballs.push(tbTask)
+                }
+            }
+        }
+
+        nAnc = List<str>()
+        for ai in range(len(firstEdge.ancestors)) { nAnc.push(firstEdge.ancestors[ai]) }
+        nAnc.push(pkgName)
+        this.nodeAncestors[pkgId] = nAnc
+
+        inst = PkgActiveInst(pkgId, nIdx, cRepo, cl.kind, resolvedRef, pkgVer, node.path, commitSha, cl.fromRange)
+        for k in range(len(cl.constraints)) { inst.constraints.push(cl.constraints[k]) }
+        actIdx = len(this.activeList)
+        this.activeList.push(inst)
+        if !this.repoToActive.has(cRepo) { this.repoToActive[cRepo] = List<int>() }
+        this.repoToActive[cRepo].push(actIdx)
+
+        for ei in range(len(cl.edges)) {
+            ed = cl.edges[ei]
+            pkgRecordEdgeScoped(ed.parentId, ed.scope, ed.alias, pkgId, this.outLock)
+        }
+        nextExpandIds.push(pkgId)
+    }
+
+    func stepCMaterialize(cRepo: str, clusters: List<PkgCluster>, tierTarballs: List<PkgTarballTask>, nextExpandIds: List<str>) -> bool {
+        for ci in range(len(clusters)) {
+            cl = clusters[ci]
+            firstEdge = cl.edges[0]
+            allOpt = true
+            anyDirect = false
+            anyOverridden = false
+            anyProd = false
+            for ei in range(len(cl.edges)) {
+                if !cl.edges[ei].optional { allOpt = false }
+                if cl.edges[ei].direct { anyDirect = true }
+                if cl.edges[ei].overridden { anyOverridden = true }
+                if cl.edges[ei].scope == "prod" { anyProd = true }
+            }
+            outMeta = List<str>()
+            rcF = this.stepCFetchCluster(cRepo, cl, firstEdge, allOpt, tierTarballs, outMeta)
+            if rcF < 0 { return false }
+            if rcF > 0 { continue }
+            this.stepCCommitCluster(cRepo, cl, firstEdge, allOpt, anyDirect, anyOverridden, anyProd, outMeta[0], outMeta[1], outMeta[2], outMeta[3] == "1", tierTarballs, nextExpandIds)
+        }
+        return true
+    }
+
+    func stepDExpandTier(nextExpandIds: List<str>, tierTarballs: List<PkgTarballTask>) -> bool {
+        # Step D: Build next BFS frontier from newly materialized packages ([dependencies] + [optional], NO transitive [dev]!)
+        # Parallel prefetch all uncached registry names in this tier BEFORE expanding edges,
+        # while overlapping current-tier tarball download+extraction on lightweight background pthread(s).
+        launchedTierStream = false
+        if (!this.opts.offline || pkgRegistryUrl().startsWith("file://")) && len(nextExpandIds) > 0 {
+            tierPrefetch = List<str>()
+            tierPfSeen = Map<str, int>()
+            for ni in range(len(nextExpandIds)) {
+                pid = nextExpandIds[ni]
+                if this.expanded.has(pid) { continue }
+                if this.nodeRelMap.has(pid) {
+                    relD = this.nodeRelMap[pid]
+                    pkgCollectUncachedRegNames(relD.deps, this.regMetaCache, tierPfSeen, tierPrefetch)
+                    pkgCollectUncachedRegNames(relD.optDeps, this.regMetaCache, tierPfSeen, tierPrefetch)
+                } else {
+                    pIdx0 = this.outLock.getNodeIdx(pid)
+                    if pIdx0 >= 0 {
+                        subMp0 = pkgManifestPath(this.outLock.nodes[pIdx0].path)
+                        if file.exists(subMp0) {
+                            subM0 = pkgParseManifestCached(subMp0, this.manifestCache)
+                            pkgCollectUncachedRegNames(subM0.deps, this.regMetaCache, tierPfSeen, tierPrefetch)
+                            pkgCollectUncachedRegNames(subM0.optDeps, this.regMetaCache, tierPfSeen, tierPrefetch)
+                        }
+                    }
+                }
+            }
+            if len(tierTarballs) > 0 && len(tierPrefetch) > 0 {
+                tw = 1
+                if len(tierTarballs) >= 24 { tw = 2 }
+                sh = pkgTarballStreamStart(tierTarballs, tw, this.httpPool, this.nextStreamSlot, false, this.madeTarballParents)
+                if sh.active {
+                    this.activeStreams.push(sh)
+                    this.nextStreamSlot = 1 + ((this.nextStreamSlot + tw - 1) % 7)
+                    launchedTierStream = true
+                }
+            }
+            if len(tierPrefetch) > 0 {
+                pkgPrefetchRegistryNames(tierPrefetch, this.regMetaCache, this.regCache, this.regVersions, this.prof, this.httpPool)
+            }
+        }
+        if !launchedTierStream {
+            for ti in range(len(tierTarballs)) {
+                this.pendingTarballs.push(tierTarballs[ti])
+            }
+        }
+
+        nextFrontier = List<PkgPendingEdge>()
+        for ni in range(len(nextExpandIds)) {
+            pid = nextExpandIds[ni]
+            if this.expanded.has(pid) { continue }
+            this.expanded[pid] = 1
+            pIdx = this.outLock.getNodeIdx(pid)
+            if pIdx < 0 { continue }
+            nd = this.outLock.nodes[pIdx]
+            pAnc = this.nodeAncestors[pid]
+            if this.nodeRelMap.has(pid) {
+                relD = this.nodeRelMap[pid]
+                for si in range(len(relD.deps)) {
+                    built = pkgResBuildEdgeV3(pid, nd.path, this.canonRootDir, relD.deps[si][0], relD.deps[si][1], "prod", pAnc, this.rootMan, this.wsByName, this.oldLock, this.opts.offline, this.allowPre, this.regCache, this.regVersions, this.regMetaCache, this.prof, this.httpPool, this.outLock, this.outWarnings, this.outErr)
+                    if len(this.outErr) > 0 { pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult()); return false }
+                    for bi in range(len(built)) { nextFrontier.push(built[bi]) }
+                }
+                for si in range(len(relD.optDeps)) {
+                    built = pkgResBuildEdgeV3(pid, nd.path, this.canonRootDir, relD.optDeps[si][0], relD.optDeps[si][1], "optional", pAnc, this.rootMan, this.wsByName, this.oldLock, this.opts.offline, this.allowPre, this.regCache, this.regVersions, this.regMetaCache, this.prof, this.httpPool, this.outLock, this.outWarnings, this.outErr)
+                    if len(this.outErr) > 0 { pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult()); return false }
+                    for bi in range(len(built)) { nextFrontier.push(built[bi]) }
+                }
+                for si in range(len(relD.peerDeps)) {
+                    this.peerChecks.push(PkgPeerCheck(pid, nd.name, relD.peerDeps[si][0], relD.peerDeps[si][1]))
+                }
+            } else {
+                subMp = pkgManifestPath(nd.path)
+                if !file.exists(subMp) { continue }
+                subMan = pkgParseManifestCached(subMp, this.manifestCache)
+                for si in range(len(subMan.deps)) {
+                    built = pkgResBuildEdgeV3(pid, nd.path, this.canonRootDir, subMan.deps[si][0], subMan.deps[si][1], "prod", pAnc, this.rootMan, this.wsByName, this.oldLock, this.opts.offline, this.allowPre, this.regCache, this.regVersions, this.regMetaCache, this.prof, this.httpPool, this.outLock, this.outWarnings, this.outErr)
+                    if len(this.outErr) > 0 { pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult()); return false }
+                    for bi in range(len(built)) { nextFrontier.push(built[bi]) }
+                }
+                for si in range(len(subMan.optDeps)) {
+                    built = pkgResBuildEdgeV3(pid, nd.path, this.canonRootDir, subMan.optDeps[si][0], subMan.optDeps[si][1], "optional", pAnc, this.rootMan, this.wsByName, this.oldLock, this.opts.offline, this.allowPre, this.regCache, this.regVersions, this.regMetaCache, this.prof, this.httpPool, this.outLock, this.outWarnings, this.outErr)
+                    if len(this.outErr) > 0 { pkgDrainTarballStreams(this.activeStreams, this.httpPool, PkgTarballBatchResult()); return false }
+                    for bi in range(len(built)) { nextFrontier.push(built[bi]) }
+                }
+                for si in range(len(subMan.peerDeps)) {
+                    this.peerChecks.push(PkgPeerCheck(pid, nd.name, subMan.peerDeps[si][0], subMan.peerDeps[si][1]))
+                }
+            }
+        }
+        this.frontier = nextFrontier
+        return true
+    }
+
+    func finalizePass() -> bool {
+        # Finalize final-tier tarballs (main thread + lightweight pthreads) and join overlapped per-tier streams
+        if len(this.pendingTarballs) > 0 || len(this.activeStreams) > 0 {
+            if this.opts.showProgress {
+                print("[upkg] fetching & extracting " + str(len(this.pendingTarballs)) + " tarball(s)...")
+            }
+            tFetch0 = time.nowNs()
+            tbRes = PkgTarballBatchResult()
+            if len(this.pendingTarballs) > 0 {
+                tbRes = pkgTarballMaterializeBatchPooled(this.pendingTarballs, 4, this.httpPool)
+            }
+            if len(this.activeStreams) > 0 {
+                pkgDrainTarballStreams(this.activeStreams, this.httpPool, tbRes)
+            }
+            this.prof.fetchNs += time.nowNs() - tFetch0
+            this.prof.httpRequests += tbRes.requests
+            this.prof.httpKeepAliveReuses += tbRes.keepAliveReuses
+            this.prof.bytesDownloaded += tbRes.bytesDownloaded
+            this.prof.tarballsExtracted += tbRes.tarballsExtracted
+            this.prof.casHardlinks += tbRes.hardlinksCreated
+            if tbRes.workersUsed > this.prof.parallelWorkers { this.prof.parallelWorkers = tbRes.workersUsed }
+            for si in range(len(tbRes.keys)) {
+                if !tbRes.okFlags[si] {
+                    this.outErr.push(tbRes.errCodes[si])
+                    this.outErr.push(tbRes.errMsgs[si])
+                    return false
+                }
+                nIdx = this.outLock.getNodeIdx(tbRes.keys[si])
+                if nIdx >= 0 {
+                    this.outLock.nodes[nIdx].integrity = tbRes.integrities[si]
+                }
+            }
+        }
+
+        # Check if cross-depth reconciliation can ACTUALLY unify two active instances of a repo
+        if this.passIdx < 3 && (this.passIdx == 1 || this.discoveredNewConstraint) {
+            needAnother = false
+            rks = this.repoToActive.keys()
+            for rki in range(len(rks)) {
+                rk = rks[rki]
+                if len(this.repoToActive[rk]) > 1 && this.globalConstraints.has(rk) && len(this.globalConstraints[rk]) > 1 {
+                    if (!this.oldLock.exists || this.lockMissedRepos.has(rk)) && !this.reconcileRepos.has(rk) {
+                        # Only reconcile if two active instances of rk actually have a compatible version intersection!
+                        canUnifyPair = false
+                        tagsRk = List<str>()
+                        if this.tagCache.has(rk) { tagsRk = this.tagCache[rk] }
+                        else if this.regVersions.has(rk) { tagsRk = this.regVersions[rk] }
+                        actIdxs = this.repoToActive[rk]
+                        if len(tagsRk) == 0 {
+                            canUnifyPair = true
+                        } else {
+                            for ai in range(len(actIdxs)) {
+                                instA = this.activeList[actIdxs[ai]]
+                                for bi in range(ai + 1, len(actIdxs)) {
+                                    instB = this.activeList[actIdxs[bi]]
+                                    combined = List<str>()
+                                    if instA.fromRange {
+                                        for k in range(len(instA.constraints)) { combined.push(instA.constraints[k]) }
+                                    } else if instA.resolvedRef != "" {
+                                        combined.push("=" + instA.resolvedRef)
+                                    }
+                                    if instB.fromRange {
+                                        for k in range(len(instB.constraints)) { combined.push(instB.constraints[k]) }
+                                    } else if instB.resolvedRef != "" {
+                                        combined.push("=" + instB.resolvedRef)
+                                    }
+                                    if len(combined) >= 2 && pkgBestTagForConstraintsOpt(tagsRk, combined, "", this.strategy, this.allowPre) != "" {
+                                        canUnifyPair = true
+                                        break
+                                    }
+                                }
+                                if canUnifyPair { break }
+                            }
+                        }
+                        if canUnifyPair {
+                            this.reconcileRepos[rk] = 1
+                            needAnother = true
+                        }
+                    }
+                }
+            }
+            if needAnother { return true }
+        }
+
+        # Verify [peer] dependencies against root / workspace resolved edges
+        for pi in range(len(this.peerChecks)) {
+            pc = this.peerChecks[pi]
+            pIdx = this.outLock.getNodeIdx(pc.parentId)
+            spPeer = pkgSplitSpec(pc.peerSpec)
+            expC = spPeer[1]
+            if expC == "" { expC = pc.peerSpec }
+            rootTgtId = ""
+            if this.outLock.rootProdDeps.has(pc.peerName) { rootTgtId = this.outLock.rootProdDeps[pc.peerName] }
+            else if this.outLock.rootPeerDeps.has(pc.peerName) { rootTgtId = this.outLock.rootPeerDeps[pc.peerName] }
+            else if this.outLock.rootDevDeps.has(pc.peerName) { rootTgtId = this.outLock.rootDevDeps[pc.peerName] }
+            else if this.outLock.rootWorkspaceMembers.has(pc.peerName) { rootTgtId = this.outLock.rootWorkspaceMembers[pc.peerName] }
+
+            if rootTgtId == "" || this.outLock.getNodeIdx(rootTgtId) < 0 {
+                msg = "peer dependency '" + pc.peerName + "@" + expC + "' required by '" + pc.parentName + "' is not installed at root"
+                if this.strictPeers {
+                    this.outErr.push("EPEERMISSING")
+                    this.outErr.push(msg)
+                    return false
+                }
+                this.outWarnings.push("PEER_MISSING: " + msg)
+            } else {
+                peerNd = this.outLock.nodes[this.outLock.getNodeIdx(rootTgtId)]
+                if pIdx >= 0 { this.outLock.nodes[pIdx].setPeerDep(pc.peerName, peerNd.id) }
+                if expC != "" && expC != "*" && pkgIsSemVerLike(expC) {
+                    if !pkgSemVerSatisfiesOpt(pkgParseSemVer(peerNd.version), expC, this.allowPre) {
+                        msg = "peer dependency '" + pc.peerName + "@" + expC + "' required by '" + pc.parentName + "' conflicts with installed '" + peerNd.name + "@" + peerNd.version + "'"
+                        if this.strictPeers {
+                            this.outErr.push("EPEERCONFLICT")
+                            this.outErr.push(msg)
+                            return false
+                        }
+                        this.outWarnings.push("PEER_CONFLICT: " + msg)
+                    }
+                }
+            }
+        }
+
+        # Count multi-version groups
+        byNameCount = Map<str, int>()
+        for i in range(len(this.outLock.nodes)) {
+            nm = this.outLock.nodes[i].name
+            if byNameCount.has(nm) { byNameCount[nm] = byNameCount[nm] + 1 }
+            else { byNameCount[nm] = 1 }
+        }
+        nks = byNameCount.keys()
+        mvGroups = 0
+        for i in range(len(nks)) {
+            if byNameCount[nks[i]] > 1 { mvGroups += 1 }
+        }
+        this.prof.uniquePkgs = len(this.outLock.nodes)
+        this.prof.multiVersionGroups = mvGroups
+        return false
+    }
+
+    func run() -> bool {
+        if !this.seedRoots() { return false }
+        while len(this.frontier) > 0 {
+            tierTarballs = List<PkgTarballTask>()
+            repoOrder = List<str>()
+            repoEdges = Map<str, List<int>>()
+            for ei in range(len(this.frontier)) {
+                e = this.frontier[ei]
+                this.prof.totalEdges += 1
+                if !repoEdges.has(e.canonRepo) {
+                    repoOrder.push(e.canonRepo)
+                    repoEdges[e.canonRepo] = List<int>()
+                }
+                repoEdges[e.canonRepo].push(ei)
+            }
+            nextExpandIds = List<str>()
+            for ri in range(len(repoOrder)) {
+                cRepo = repoOrder[ri]
+                eIdxs = repoEdges[cRepo]
+                unassigned = List<PkgPendingEdge>()
+                shouldUpgrade = this.stepAReuse(cRepo, eIdxs, unassigned)
+                if len(unassigned) == 0 { continue }
+                clusters = List<PkgCluster>()
+                if !this.stepBCluster(cRepo, unassigned, shouldUpgrade, clusters) { return false }
+                if !this.stepCMaterialize(cRepo, clusters, tierTarballs, nextExpandIds) { return false }
+            }
+            if !this.stepDExpandTier(nextExpandIds, tierTarballs) { return false }
+        }
+        return this.finalizePass()
+    }
+}
+
+func pkgResolvePassV3(
+    rootDir: str,
+    rootMan: PkgManifest,
+    wsMembers: List<PkgWorkspaceMember>,
+    oldLock: PkgLockData,
+    opts: PkgResolveOpts,
+    strategy: str,
+    strictPeers: bool,
+    allowPre: bool,
+    passIdx: int,
+    tagCache: Map<str, List<str>>,
+    regCache: Map<str, str>,
+    regVersions: Map<str, List<str>>,
+    regMetaCache: Map<str, PkgRegMeta>,
+    manifestCache: Map<str, PkgManifest>,
+    globalConstraints: Map<str, List<str>>,
+    reconcileRepos: Map<str, int>,
+    prof: PkgProfile,
+    httpPool: PkgHttpPool,
+    outLock: PkgLockData,
+    outWarnings: List<str>,
+    outErr: List<str>
+) -> bool {
+    ctx = PkgResolveCtx(rootDir, rootMan, wsMembers, oldLock, opts, strategy, strictPeers, allowPre, passIdx, tagCache, regCache, regVersions, regMetaCache, manifestCache, globalConstraints, reconcileRepos, prof, httpPool, outLock, outWarnings, outErr)
+    return ctx.run()
+}
+
+func pkgResolveGraph(dir: str, rootMan: PkgManifest, oldLock: PkgLockData, opts: PkgResolveOpts) -> PkgResolveResult {
+    res = PkgResolveResult()
+    wsMembers = pkgDiscoverWorkspaceMembers(dir, rootMan.wsMembers, rootMan.wsExclude)
+    manifestHash = pkgComputeManifestHash(rootMan, wsMembers)
+
+    strategy = rootMan.strategy
+    if opts.strategy != "" { strategy = opts.strategy }
+    if strategy != "mvs" { strategy = "highest" }
+
+    strictPeers = rootMan.strictPeers
+    if opts.strictPeersSet { strictPeers = opts.strictPeers }
+    allowPre = rootMan.allowPrerelease
+    if opts.allowPrereleaseSet { allowPre = opts.allowPrerelease }
+
+    tagCache = Map<str, List<str>>()
+    regCache = Map<str, str>()
+    regVersions = Map<str, List<str>>()
+    regMetaCache = Map<str, PkgRegMeta>()
+    manifestCache = Map<str, PkgManifest>()
+    globalConstraints = Map<str, List<str>>()
+    reconcileRepos = Map<str, int>()
+    prof = PkgProfile()
+    httpPool = PkgHttpPool()
+
+    outLock = PkgLockData()
+    warnings = List<str>()
+    errOut = List<str>()
+
+    passIdx = 0
+    while passIdx < 4 {
+        passIdx += 1
+        outLock = PkgLockData()
+        warnings = List<str>()
+        errOut = List<str>()
+        prof.totalEdges = 0
+        prof.dedupeHits = 0
+        prof.semverUnifications = 0
+        prof.commitCollapses = 0
+        prof.overridesApplied = 0
+        prof.reconcilePasses = passIdx
+
+        wantMore = pkgResolvePassV3(
+            dir, rootMan, wsMembers, oldLock, opts, strategy, strictPeers, allowPre,
+            passIdx, tagCache, regCache, regVersions, regMetaCache, manifestCache,
+            globalConstraints, reconcileRepos, prof, httpPool, outLock, warnings, errOut
+        )
+        if len(errOut) >= 2 {
+            httpPool.closeAll()
+            res.ok = false
+            res.errCode = errOut[0]
+            res.errMsg = errOut[1]
+            res.prof = prof
+            return res
+        }
+        if !wantMore { break }
+    }
+
+    httpPool.closeAll()
+    outLock.manifestHash = manifestHash
+    res.ok = true
+    res.lock = outLock
+    res.diff = pkgDiffLockfiles(oldLock, outLock)
+    res.warnings = warnings
+    res.prof = prof
+    return res
+}
+

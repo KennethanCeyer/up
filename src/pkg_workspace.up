@@ -1,0 +1,136 @@
+# Self-hosted up compiler: Multi-package workspace discovery, topological build ordering,
+# cross-member dependency validation, cycle detection, and workspace check orchestration.
+
+import file
+import PkgManifest, PkgWorkspaceMember, pkgParseManifest, pkgDiscoverWorkspaceMembers from pkg_manifest
+import pkgManifestPath, pkgCanonPath, pkgStripTrailingSlash from pkg_store
+
+class PkgWorkspacePlan {
+    ok: bool
+    rootDir: str
+    order: List<str>
+    memberDirs: Map<str, str>
+    memberDeps: Map<str, List<str>>
+    errs: List<str>
+
+    func init(rootDir: str) {
+        this.ok = true
+        this.rootDir = pkgStripTrailingSlash(pkgCanonPath(rootDir))
+        this.order = List<str>()
+        this.memberDirs = Map<str, str>()
+        this.memberDeps = Map<str, List<str>>()
+        this.errs = List<str>()
+    }
+}
+
+func pkgWorkspaceBuildPlan(rootDir: str) -> PkgWorkspacePlan {
+    plan = PkgWorkspacePlan(rootDir)
+    mp = pkgManifestPath(rootDir)
+    if !file.exists(mp) {
+        plan.ok = false
+        plan.errs.push("workspace manifest not found: " + mp)
+        return plan
+    }
+    rootMan = pkgParseManifest(mp)
+    members = pkgDiscoverWorkspaceMembers(rootDir, rootMan.wsMembers, rootMan.wsExclude)
+    if len(members) == 0 {
+        return plan
+    }
+
+    names = List<str>()
+    byName = Map<str, PkgWorkspaceMember>()
+    for i in range(len(members)) {
+        m = members[i]
+        if byName.has(m.name) {
+            plan.ok = false
+            plan.errs.push("duplicate workspace member name '" + m.name + "' at " + m.absPath)
+            continue
+        }
+        names.push(m.name)
+        byName[m.name] = m
+        plan.memberDirs[m.name] = pkgStripTrailingSlash(pkgCanonPath(m.absPath))
+        plan.memberDeps[m.name] = List<str>()
+    }
+    names.sort()
+
+    # Build intra-workspace dependency edges (both `workspace = true` and matching member paths/names)
+    inDeg = Map<str, int>()
+    revEdges = Map<str, List<str>>()
+    for i in range(len(names)) {
+        nm = names[i]
+        inDeg[nm] = 0
+        revEdges[nm] = List<str>()
+    }
+    for i in range(len(names)) {
+        nm = names[i]
+        m = byName[nm]
+        mMan = m.manifest
+        seenDep = Map<str, int>()
+        for di in range(len(mMan.deps)) {
+            dName = mMan.deps[di][0]
+            dSpec = mMan.deps[di][1]
+            if byName.has(dName) && dName != nm && !seenDep.has(dName) {
+                isWs = dSpec == "workspace" || dSpec == "workspace:*" || dSpec.startsWith("workspace:")
+                if !isWs && !dSpec.startsWith("github:") && !dSpec.startsWith("https://") {
+                    # Also match relative path specs pointing to a workspace member directory
+                    candDir = pkgStripTrailingSlash(pkgCanonPath(m.absPath + "/" + dSpec))
+                    if candDir == plan.memberDirs[dName] { isWs = true }
+                }
+                if isWs {
+                    seenDep[dName] = 1
+                    plan.memberDeps[nm].push(dName)
+                    revEdges[dName].push(nm)
+                    inDeg[nm] = inDeg[nm] + 1
+                }
+            } else if (dSpec == "workspace" || dSpec == "workspace:*") && !byName.has(dName) {
+                plan.ok = false
+                plan.errs.push("workspace member '" + nm + "' references unknown workspace dependency '" + dName + "'")
+            }
+        }
+    }
+
+    # Deterministic Kahn topological sort (lexicographical tie-break)
+    ready = List<str>()
+    for i in range(len(names)) {
+        if inDeg[names[i]] == 0 { ready.push(names[i]) }
+    }
+    while len(ready) > 0 {
+        ready.sort()
+        cur = ready[0]
+        nextReady = List<str>()
+        for ri in range(1, len(ready)) { nextReady.push(ready[ri]) }
+        ready = nextReady
+        plan.order.push(cur)
+        if revEdges.has(cur) {
+            rlist = revEdges[cur]
+            for j in range(len(rlist)) {
+                depOf = rlist[j]
+                inDeg[depOf] = inDeg[depOf] - 1
+                if inDeg[depOf] == 0 { ready.push(depOf) }
+            }
+        }
+    }
+
+    if len(plan.order) < len(names) {
+        plan.ok = false
+        cyc = List<str>()
+        for i in range(len(names)) {
+            if inDeg[names[i]] > 0 { cyc.push(names[i]) }
+        }
+        plan.errs.push("circular dependency among workspace members: " + cyc.join(", "))
+    }
+    return plan
+}
+
+func pkgWorkspaceFindEntryFile(memberDir: str) -> str {
+    cands = [
+        memberDir + "/src/main.up",
+        memberDir + "/src/mod.up",
+        memberDir + "/main.up",
+        memberDir + "/mod.up",
+    ]
+    for i in range(len(cands)) {
+        if file.exists(cands[i]) { return cands[i] }
+    }
+    return ""
+}

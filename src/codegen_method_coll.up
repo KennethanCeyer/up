@@ -1,0 +1,1054 @@
+# Self-hosted up compiler: Collection (Set/Map/List/Array), user class/interface/extension method call, and format-spec codegen.
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import cgLookupStdlibCall from codegen_stdlib
+import cgmvEmitValueMethods from codegen_method_val
+
+
+func cgmcBig0Sub1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    if m == "read_n" {
+        a0 = cg.emitExpr(n.kids[0])
+        a1 = cg.emitExpr(n.kids[1])
+        et = cg.listElemTy(rt)
+        r = cg.nextTmp()
+        cg.emit(r + " = call %UpSpan @up_list_read_n(i64 " + recv + ", i64 " + a0 + ", i64 " + a1 + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "Span<" + et + ">"
+        return r
+    }
+    if m == "push" {
+        a0 = cg.emitExpr(n.kids[0])
+        at = cg.lastType
+        et = cg.listElemTy(rt)
+        v64 = cg.toI64(a0, et)
+        if cg.isHeapHandle(et) {
+            lsc = cg.nextTmp()
+            cg.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+            cg.emitMarkSharedOrMove(n.kids[0], v64)
+            cg.emit("call void @up_overwrite(i64 0, i64 " + v64 + ", i32 " + lsc + ")")
+        } else if cg.stripOpt(et) == "str" {
+            cg.emitStrMarkShared(n.kids[0], a0)
+            lsc = cg.nextTmp()
+            cg.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+            cg.emit("call void @up_str_promote(ptr " + a0 + ", i32 " + lsc + ")")
+        }
+        sp = cg.nextTmp()
+        cg.emit(sp + " = call ptr @up_list_push_slot(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("store i64 " + v64 + ", ptr " + sp + ", !tbaa !20")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if m == "pop" {
+        et = cg.listElemTy(rt)
+        sp = cg.nextTmp()
+        cg.emit(sp + " = call ptr @up_list_pop_slot(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + sp + ", !tbaa !20")
+        resPop = cg.fromI64(raw, et)
+        if cg.stripOpt(et) == "str" {
+            cg.emit("call void @up_str_demote_if_unique(ptr " + resPop + ")")
+        }
+        cg.lastType = et
+        return resPop
+    }
+    if m == "len" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "int"
+        return r
+    }
+    if m == "cap" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_list_cap(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "int"
+        return r
+    }
+    if m == "is_empty" {
+        ln = cg.nextTmp()
+        r = cg.nextTmp()
+        cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit(r + " = icmp eq i64 " + ln + ", 0")
+        cg.lastType = "bool"
+        return r
+    }
+    if m == "clear" {
+        cg.emit("call void @up_list_clear(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if m == "reserve" && len(n.kids) == 1 {
+        addN = cg.emitExpr(n.kids[0])
+        cg.emit("call void @up_list_reserve(i64 " + recv + ", i64 " + addN + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if m == "reverse" {
+        cg.emit("call void @up_list_reverse(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if m == "c_ptr" {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_c_list_ptr(i64 " + recv + ")")
+        cg.lastType = "Ptr"
+        return r
+    }
+    if m == "dot" && len(n.kids) == 1 {
+        et = cg.listElemTy(rt)
+        b0 = cg.emitExpr(n.kids[0])
+        r = cg.nextTmp()
+        if upIsIntType(et) {
+            cg.emit(r + " = call i64 @up_vec_dot_i64(i64 " + recv + ", i64 " + b0 + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "int"
+        } else {
+            cg.emit(r + " = call double @up_vec_dot_f64(i64 " + recv + ", i64 " + b0 + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "float"
+        }
+        return r
+    }
+    if m == "fma" && len(n.kids) == 2 {
+        b0 = cg.emitExpr(n.kids[0])
+        c0 = cg.emitExpr(n.kids[1])
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_vec_fma_f64(i64 " + recv + ", i64 " + b0 + ", i64 " + c0 + ")")
+        cg.lastType = "List<float>"
+        return r
+    }
+    if m == "scale" && len(n.kids) == 1 {
+        et = cg.listElemTy(rt)
+        s0 = cg.emitExpr(n.kids[0]); sTy = cg.lastType
+        r = cg.nextTmp()
+        if upIsIntType(et) {
+            cg.emit(r + " = call i64 @up_vec_scale_i64(i64 " + recv + ", i64 " + s0 + ")")
+            cg.lastType = "List<int>"
+        } else {
+            s0f = cg.coerceFloat(s0, sTy)
+            cg.emit(r + " = call i64 @up_vec_scale_f64(i64 " + recv + ", double " + s0f + ")")
+            cg.lastType = "List<float>"
+        }
+        return r
+    }
+    return ""
+}
+
+func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    if (m == "relu" || m == "sqrt" || m == "abs" || m == "sigmoid" || m == "softmax") && len(n.kids) == 0 {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_vec_" + m + "_f64(i64 " + recv + ")")
+        cg.lastType = "List<float>"
+        return r
+    }
+    if m == "clamp" && len(n.kids) == 2 {
+        lo = cg.emitExpr(n.kids[0]); lo = cg.coerceFloat(lo, cg.lastType)
+        hi = cg.emitExpr(n.kids[1]); hi = cg.coerceFloat(hi, cg.lastType)
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_vec_clamp_f64(i64 " + recv + ", double " + lo + ", double " + hi + ")")
+        cg.lastType = "List<float>"
+        return r
+    }
+    if m == "norm" && len(n.kids) == 0 {
+        r = cg.nextTmp()
+        cg.emit(r + " = call double @up_vec_norm_f64(i64 " + recv + ")")
+        cg.lastType = "float"
+        return r
+    }
+    if m == "sort" {
+        et = cg.listElemTy(rt)
+        if et == "float" {
+            cg.emit("call void @up_list_sort_f64(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        } else if cg.stripOpt(et) == "str" {
+            cg.emit("call void @up_list_sort_str(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        } else {
+            cg.emit("call void @up_list_sort_i64(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        }
+        cg.lastType = "nil"
+        return "0"
+    }
+    if m == "first" || m == "last" {
+        et = cg.listElemTy(rt)
+        sp = cg.nextTmp()
+        fnS = "up_list_first_slot"
+        if m == "last" { fnS = "up_list_last_slot" }
+        cg.emit(sp + " = call ptr @" + fnS + "(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + sp + ", !tbaa !20")
+        cg.lastType = et
+        return cg.fromI64(raw, et)
+    }
+    if m == "insert" && len(n.kids) == 2 {
+        idxV = cg.emitExpr(n.kids[0])
+        valV = cg.emitExpr(n.kids[1])
+        et = cg.listElemTy(rt)
+        v64 = cg.toI64(valV, et)
+        if cg.isHeapHandle(et) {
+            lsc = cg.nextTmp()
+            cg.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+            cg.emitMarkSharedOrMove(n.kids[1], v64)
+            cg.emit("call void @up_overwrite(i64 0, i64 " + v64 + ", i32 " + lsc + ")")
+        } else if cg.stripOpt(et) == "str" {
+            cg.emitStrMarkShared(n.kids[1], valV)
+            lsc = cg.nextTmp()
+            cg.emit(lsc + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+            cg.emit("call void @up_str_promote(ptr " + valV + ", i32 " + lsc + ")")
+        }
+        sp = cg.nextTmp()
+        cg.emit(sp + " = call ptr @up_list_insert_slot(i64 " + recv + ", i64 " + idxV + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("store i64 " + v64 + ", ptr " + sp + ", !tbaa !20")
+        cg.lastType = "nil"
+        return "0"
+    }
+    if (m == "remove" || m == "swap_remove") && len(n.kids) == 1 {
+        idxV = cg.emitExpr(n.kids[0])
+        et = cg.listElemTy(rt)
+        raw = cg.nextTmp()
+        fnR = "up_list_remove"
+        if m == "swap_remove" { fnR = "up_list_swap_remove" }
+        cg.emit(raw + " = call i64 @" + fnR + "(i64 " + recv + ", i64 " + idxV + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = et
+        return cg.fromI64(raw, et)
+    }
+    if m == "contains" && len(n.kids) == 1 {
+        valV = cg.emitExpr(n.kids[0])
+        et = cg.listElemTy(rt)
+        v64 = cg.toI64(valV, et)
+        r = cg.nextTmp()
+        cg.emit(r + " = call i1 @up_list_contains(i64 " + recv + ", i64 " + v64 + ")")
+        cg.lastType = "bool"
+        return r
+    }
+    if m == "index_of" && len(n.kids) == 1 {
+        valV = cg.emitExpr(n.kids[0])
+        et = cg.listElemTy(rt)
+        v64 = cg.toI64(valV, et)
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_list_index_of(i64 " + recv + ", i64 " + v64 + ")")
+        cg.lastType = "int"
+        return r
+    }
+    if m == "slice" && len(n.kids) == 2 {
+        sV = cg.emitExpr(n.kids[0])
+        eV = cg.emitExpr(n.kids[1])
+        et = cg.listElemTy(rt)
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_list_slice(i64 " + recv + ", i64 " + sV + ", i64 " + eV + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "List<" + et + ">"
+        return r
+    }
+    if m == "clone" {
+        et = cg.listElemTy(rt)
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_list_clone(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "List<" + et + ">"
+        return r
+    }
+    if m == "extend" && len(n.kids) == 1 {
+        oth = cg.emitExpr(n.kids[0])
+        cg.emit("call i64 @up_list_append_all(i64 " + recv + ", i64 " + oth + ")")
+        cg.lastType = "nil"
+        return "0"
+    }
+    return ""
+}
+
+func cgmcBig0Sub3(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    if m == "join" && len(n.kids) == 1 {
+        sep = cg.emitExpr(n.kids[0])
+        et = cg.listElemTy(rt)
+        if cg.stripOpt(et) == "str" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_strings_join(i64 " + recv + ", ptr " + sep + ")")
+            cg.lastType = "str"
+            return r
+        }
+        sbH = cg.nextTmp()
+        cg.emit(sbH + " = call i64 @up_strbuf_new()")
+        ln = cg.nextTmp()
+        cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        ip = cg.nextTmp()
+        cg.emitAlloca(ip + " = alloca i64")
+        cg.emit("store i64 0, ptr " + ip)
+        lc = cg.nextLbl("jn_c")
+        lb = cg.nextLbl("jn_b")
+        ls = cg.nextLbl("jn_s")
+        lnos = cg.nextLbl("jn_n")
+        le = cg.nextLbl("jn_e")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = load i64, ptr " + ip)
+        cm = cg.nextTmp()
+        cg.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+        cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        hasSep = cg.nextTmp()
+        cg.emit(hasSep + " = icmp sgt i64 " + iv + ", 0")
+        cg.emit("br i1 " + hasSep + ", label %" + ls + ", label %" + lnos)
+        cg.body.append(ls + ":\n")
+        cg.emit("call i64 @up_strbuf_append(i64 " + sbH + ", ptr " + sep + ")")
+        cg.emit("br label %" + lnos)
+        cg.body.append(lnos + ":\n")
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = cg.fromI64(raw, et)
+        sv = cg.nextTmp()
+        if et == "float" {
+            cg.emit(sv + " = call ptr @up_float_to_str(double " + ev + ")")
+        } else if et == "bool" {
+            b8 = cg.nextTmp()
+            cg.emit(b8 + " = zext i1 " + ev + " to i8")
+            cg.emit(sv + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+        } else {
+            cg.emit(sv + " = call ptr @up_int_to_str(i64 " + raw + ")")
+        }
+        cg.emit("call i64 @up_strbuf_append(i64 " + sbH + ", ptr " + sv + ")")
+        ni = cg.nextTmp()
+        cg.emit(ni + " = add i64 " + iv + ", 1")
+        cg.emit("store i64 " + ni + ", ptr " + ip)
+        cg.emit("br label %" + lc)
+        cg.body.append(le + ":\n")
+        resJ = cg.nextTmp()
+        cg.emit(resJ + " = call ptr @up_strbuf_str(i64 " + sbH + ")")
+        cg.lastType = "str"
+        return resJ
+    }
+    if m == "filter" && len(n.kids) == 1 {
+        closH = cg.emitExpr(n.kids[0])
+        fnTy = cg.stripOpt(cg.lastType)
+        et = cg.listElemTy(rt)
+        sc = cg.curScope
+        if sc == "" {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @up_scope_current()")
+        }
+        outL = cg.nextTmp()
+        cg.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(cg.elemKind(et)) + ", i32 " + str(n.line) + ", i32 1)")
+        ln = cg.nextTmp()
+        cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        ip = cg.nextTmp()
+        cg.emitAlloca(ip + " = alloca i64")
+        cg.emit("store i64 0, ptr " + ip)
+        lc = cg.nextLbl("flt_c")
+        lb = cg.nextLbl("flt_b")
+        lp = cg.nextLbl("flt_p")
+        lnxt = cg.nextLbl("flt_n")
+        le = cg.nextLbl("flt_e")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = load i64, ptr " + ip)
+        cm = cg.nextTmp()
+        cg.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+        cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = cg.fromI64(raw, et)
+        keep = cg.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+        keep1 = cg.coerceToLlvm(keep, cg.lastType, "i1")
+        cg.emit("br i1 " + keep1 + ", label %" + lp + ", label %" + lnxt)
+        cg.body.append(lp + ":\n")
+        if cg.isHeapHandle(et) {
+            cg.emit("call void @up_mark_shared(i64 " + raw + ")")
+            cg.emit("call void @up_promote(i64 " + raw + ", i32 " + sc + ")")
+        } else if cg.stripOpt(et) == "str" {
+            cg.emit("call void @up_str_promote(ptr " + ev + ", i32 " + sc + ")")
+        }
+        sp = cg.nextTmp()
+        cg.emit(sp + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("store i64 " + raw + ", ptr " + sp + ", !tbaa !20")
+        cg.emit("br label %" + lnxt)
+        cg.body.append(lnxt + ":\n")
+        ni = cg.nextTmp()
+        cg.emit(ni + " = add i64 " + iv + ", 1")
+        cg.emit("store i64 " + ni + ", ptr " + ip)
+        cg.emit("br label %" + lc)
+        cg.body.append(le + ":\n")
+        cg.lastType = "List<" + et + ">"
+        return outL
+    }
+    return ""
+}
+
+func cgmcBig0Sub4(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    if m == "map" && len(n.kids) == 1 {
+        closH = cg.emitExpr(n.kids[0])
+        fnTy = cg.stripOpt(cg.lastType)
+        et = cg.listElemTy(rt)
+        outEt = upFnRetType(fnTy)
+        if outEt == "" || outEt == "nil" { outEt = et }
+        sc = cg.curScope
+        if sc == "" {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @up_scope_current()")
+        }
+        outL = cg.nextTmp()
+        cg.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(cg.elemKind(outEt)) + ", i32 " + str(n.line) + ", i32 1)")
+        ln = cg.nextTmp()
+        cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        ip = cg.nextTmp()
+        cg.emitAlloca(ip + " = alloca i64")
+        cg.emit("store i64 0, ptr " + ip)
+        lc = cg.nextLbl("map_c")
+        lb = cg.nextLbl("map_b")
+        le = cg.nextLbl("map_e")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = load i64, ptr " + ip)
+        cm = cg.nextTmp()
+        cg.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+        cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = cg.fromI64(raw, et)
+        mv = cg.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+        m64 = cg.toI64(mv, outEt)
+        if cg.isHeapHandle(outEt) {
+            cg.emit("call void @up_promote(i64 " + m64 + ", i32 " + sc + ")")
+        } else if cg.stripOpt(outEt) == "str" {
+            cg.emit("call void @up_str_promote(ptr " + mv + ", i32 " + sc + ")")
+        }
+        sp = cg.nextTmp()
+        cg.emit(sp + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("store i64 " + m64 + ", ptr " + sp + ", !tbaa !20")
+        ni = cg.nextTmp()
+        cg.emit(ni + " = add i64 " + iv + ", 1")
+        cg.emit("store i64 " + ni + ", ptr " + ip)
+        cg.emit("br label %" + lc)
+        cg.body.append(le + ":\n")
+        cg.lastType = "List<" + outEt + ">"
+        return outL
+    }
+    if (m == "any" || m == "all") && len(n.kids) == 1 {
+        closH = cg.emitExpr(n.kids[0])
+        fnTy = cg.stripOpt(cg.lastType)
+        et = cg.listElemTy(rt)
+        ln = cg.nextTmp()
+        cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        ip = cg.nextTmp()
+        rp = cg.nextTmp()
+        cg.emitAlloca(ip + " = alloca i64")
+        cg.emitAlloca(rp + " = alloca i1")
+        cg.emit("store i64 0, ptr " + ip)
+        if m == "all" { cg.emit("store i1 true, ptr " + rp) } else { cg.emit("store i1 false, ptr " + rp) }
+        lc = cg.nextLbl("an_c")
+        lb = cg.nextLbl("an_b")
+        lhit = cg.nextLbl("an_h")
+        lnxt = cg.nextLbl("an_n")
+        le = cg.nextLbl("an_e")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = load i64, ptr " + ip)
+        cm = cg.nextTmp()
+        cg.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+        cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = cg.fromI64(raw, et)
+        pred = cg.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+        pred1 = cg.coerceToLlvm(pred, cg.lastType, "i1")
+        if m == "all" {
+            cg.emit("br i1 " + pred1 + ", label %" + lnxt + ", label %" + lhit)
+        } else {
+            cg.emit("br i1 " + pred1 + ", label %" + lhit + ", label %" + lnxt)
+        }
+        cg.body.append(lhit + ":\n")
+        if m == "all" { cg.emit("store i1 false, ptr " + rp) } else { cg.emit("store i1 true, ptr " + rp) }
+        cg.emit("br label %" + le)
+        cg.body.append(lnxt + ":\n")
+        ni = cg.nextTmp()
+        cg.emit(ni + " = add i64 " + iv + ", 1")
+        cg.emit("store i64 " + ni + ", ptr " + ip)
+        cg.emit("br label %" + lc)
+        cg.body.append(le + ":\n")
+        resB = cg.nextTmp()
+        cg.emit(resB + " = load i1, ptr " + rp)
+        cg.lastType = "bool"
+        return resB
+    }
+    if m == "for_each" && len(n.kids) == 1 {
+        closH = cg.emitExpr(n.kids[0])
+        fnTy = cg.stripOpt(cg.lastType)
+        et = cg.listElemTy(rt)
+        ln = cg.nextTmp()
+        cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        ip = cg.nextTmp()
+        cg.emitAlloca(ip + " = alloca i64")
+        cg.emit("store i64 0, ptr " + ip)
+        lc = cg.nextLbl("fe_c")
+        lb = cg.nextLbl("fe_b")
+        le = cg.nextLbl("fe_e")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = load i64, ptr " + ip)
+        cm = cg.nextTmp()
+        cg.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+        cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = cg.fromI64(raw, et)
+        cg.emitIndirectCallVals(closH, fnTy, [ev], [et], n.line)
+        ni = cg.nextTmp()
+        cg.emit(ni + " = add i64 " + iv + ", 1")
+        cg.emit("store i64 " + ni + ", ptr " + ip)
+        cg.emit("br label %" + lc)
+        cg.body.append(le + ":\n")
+        cg.lastType = "nil"
+        return "0"
+    }
+    return ""
+}
+
+func cgmcBig0Sub5(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    if (m == "reduce" || m == "fold") && len(n.kids) == 2 {
+        initV = cg.emitExpr(n.kids[0])
+        accTy = cg.lastType
+        closH = cg.emitExpr(n.kids[1])
+        fnTy = cg.stripOpt(cg.lastType)
+        et = cg.listElemTy(rt)
+        accLlvm = cg.llvmTy(accTy)
+        ln = cg.nextTmp()
+        cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        ip = cg.nextTmp()
+        ap = cg.nextTmp()
+        cg.emitAlloca(ip + " = alloca i64")
+        cg.emitAlloca(ap + " = alloca " + accLlvm)
+        cg.emit("store i64 0, ptr " + ip)
+        cg.emit("store " + accLlvm + " " + initV + ", ptr " + ap)
+        lc = cg.nextLbl("red_c")
+        lb = cg.nextLbl("red_b")
+        le = cg.nextLbl("red_e")
+        cg.emit("br label %" + lc)
+        cg.body.append(lc + ":\n")
+        iv = cg.nextTmp()
+        cg.emit(iv + " = load i64, ptr " + ip)
+        cm = cg.nextTmp()
+        cg.emit(cm + " = icmp slt i64 " + iv + ", " + ln)
+        cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+        cg.body.append(lb + ":\n")
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + recv + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = cg.fromI64(raw, et)
+        curA = cg.nextTmp()
+        cg.emit(curA + " = load " + accLlvm + ", ptr " + ap)
+        nxtA = cg.emitIndirectCallVals(closH, fnTy, [curA, ev], [accTy, et], n.line)
+        nxtAC = cg.coerceToLlvm(nxtA, cg.lastType, accLlvm)
+        cg.emit("store " + accLlvm + " " + nxtAC + ", ptr " + ap)
+        ni = cg.nextTmp()
+        cg.emit(ni + " = add i64 " + iv + ", 1")
+        cg.emit("store i64 " + ni + ", ptr " + ip)
+        cg.emit("br label %" + lc)
+        cg.body.append(le + ":\n")
+        resR = cg.nextTmp()
+        cg.emit(resR + " = load " + accLlvm + ", ptr " + ap)
+        cg.lastType = accTy
+        return resR
+    }
+    if m == "min_val" || m == "max_val" {
+        et = cg.listElemTy(rt)
+        r = cg.nextTmp()
+        if et == "float" {
+            fnM = "up_list_min_f64"
+            if m == "max_val" { fnM = "up_list_max_f64" }
+            cg.emit(r + " = call double @" + fnM + "(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "float"
+            return r
+        }
+        fnM = "up_list_min_i64"
+        if m == "max_val" { fnM = "up_list_max_i64" }
+        cg.emit(r + " = call i64 @" + fnM + "(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "int"
+        return r
+    }
+    if m == "sum" {
+        et = cg.listElemTy(rt)
+        res = cg.nextTmp()
+        if upIsFloatType(et) {
+            cg.emit(res + " = call double @up_vec_sum_f64(i64 " + recv + ")")
+            cg.lastType = "float"
+        } else {
+            cg.emit(res + " = call i64 @up_vec_sum_i64(i64 " + recv + ")")
+            cg.lastType = "int"
+        }
+        return res
+    }
+    return ""
+}
+
+func cgmcEmitCollPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    if rt.startsWith("Set<") {
+        seT = cg.tc.setElemType(rt)
+        if (m == "add" || m == "insert") && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, seT)
+            if cg.isHeapHandle(seT) {
+                cg.emitMarkSharedOrMove(n.kids[0], k64)
+            }
+            cg.emit("call i64 @up_gmap_set(i64 " + recv + ", i64 " + k64 + ", i64 1)")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if (m == "has" || m == "contains") && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, seT)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_gmap_has(i64 " + recv + ", i64 " + k64 + ")")
+            cg.lastType = "bool"
+            return r
+        }
+        if (m == "delete" || m == "remove") && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, seT)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_gmap_delete(i64 " + recv + ", i64 " + k64 + ")")
+            cg.lastType = "bool"
+            return r
+        }
+        if m == "len" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_len(i64 " + recv + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "cap" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_cap(i64 " + recv + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "is_empty" {
+            ln = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(ln + " = call i64 @up_gmap_len(i64 " + recv + ")")
+            cg.emit(r + " = icmp eq i64 " + ln + ", 0")
+            cg.lastType = "bool"
+            return r
+        }
+        if m == "clear" {
+            cg.emit("call void @up_gmap_clear(i64 " + recv + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "clone" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_clone(i64 " + recv + ")")
+            cg.lastType = rt
+            return r
+        }
+        if m == "to_list" || m == "values" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_keys(i64 " + recv + ", i64 8)")
+            cg.lastType = "List<" + seT + ">"
+            return r
+        }
+        if m == "union" && len(n.kids) == 1 {
+            ov = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_union(i64 " + recv + ", i64 " + ov + ")")
+            cg.lastType = rt
+            return r
+        }
+        if m == "intersect" && len(n.kids) == 1 {
+            ov = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_intersect(i64 " + recv + ", i64 " + ov + ")")
+            cg.lastType = rt
+            return r
+        }
+        if (m == "diff" || m == "difference") && len(n.kids) == 1 {
+            ov = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_diff(i64 " + recv + ", i64 " + ov + ")")
+            cg.lastType = rt
+            return r
+        }
+    }
+    # Map methods
+    return cgmcEmitCollMap(cg, n, rn, recv, rt, recvOptHas, m)
+}
+
+func cgmcEmitCollMap(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    if rt.startsWith("Map<") {
+        if m == "has" {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_gmap_has(i64 " + recv + ", i64 " + k64 + ")")
+            cg.lastType = "bool"
+            return r
+        }
+        if m == "delete" {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_gmap_delete(i64 " + recv + ", i64 " + k64 + ")")
+            cg.lastType = "bool"
+            return r
+        }
+        if m == "take" {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, cg.lastType)
+            vtM = cg.tc.mapValType(rt)
+            rawT = cg.nextTmp()
+            cg.emit(rawT + " = call i64 @up_gmap_take(i64 " + recv + ", i64 " + k64 + ")")
+            resT = cg.fromI64(rawT, vtM)
+            if cg.isHeapHandle(vtM) {
+                cg.emit("call void @up_take_handle(i64 " + resT + ")")
+            }
+            if !vtM.endsWith("?") && vtM != "int" && vtM != "float" && vtM != "bool" && vtM != "byte" {
+                cg.lastType = vtM + "?"
+            } else {
+                cg.lastType = vtM
+            }
+            return resT
+        }
+        if m == "len" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_len(i64 " + recv + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "cap" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_cap(i64 " + recv + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "is_empty" {
+            ln = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(ln + " = call i64 @up_gmap_len(i64 " + recv + ")")
+            cg.emit(r + " = icmp eq i64 " + ln + ", 0")
+            cg.lastType = "bool"
+            return r
+        }
+        if m == "clear" {
+            cg.emit("call void @up_gmap_clear(i64 " + recv + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "keys" {
+            ktM = cg.tc.mapKeyType(rt)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_keys(i64 " + recv + ", i64 8)")
+            cg.lastType = "List<" + ktM + ">"
+            return r
+        }
+        if m == "values" {
+            vtM = cg.tc.mapValType(rt)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_values(i64 " + recv + ", i64 8)")
+            cg.lastType = "List<" + vtM + ">"
+            return r
+        }
+        if m == "clone" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_gmap_clone(i64 " + recv + ")")
+            cg.lastType = rt
+            return r
+        }
+        if m == "get" && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, cg.lastType)
+            vtM = cg.tc.mapValType(rt)
+            raw = cg.nextTmp()
+            cg.emit(raw + " = call i64 @up_gmap_get(i64 " + recv + ", i64 " + k64 + ")")
+            cg.lastType = vtM
+            return cg.fromI64(raw, vtM)
+        }
+        if m == "set" && len(n.kids) == 2 {
+            k = cg.emitExpr(n.kids[0])
+            ktM = cg.tc.mapKeyType(rt)
+            k64 = cg.toI64(k, ktM)
+            vtM = cg.tc.mapValType(rt)
+            vv = cg.emitExpr(n.kids[1])
+            v64 = cg.toI64(vv, vtM)
+            if cg.isHeapHandle(ktM) {
+                cg.emitMarkSharedOrMove(n.kids[0], k64)
+            }
+            if cg.isHeapHandle(vtM) {
+                cg.emitMarkSharedOrMove(n.kids[1], v64)
+            }
+            cg.emit("call i64 @up_gmap_set(i64 " + recv + ", i64 " + k64 + ", i64 " + v64 + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        if m == "get_or" && len(n.kids) == 2 {
+            k = cg.emitExpr(n.kids[0])
+            k64 = cg.toI64(k, cg.lastType)
+            vtM = cg.tc.mapValType(rt)
+            dv = cg.emitExpr(n.kids[1])
+            d64 = cg.toI64(dv, vtM)
+            raw = cg.nextTmp()
+            cg.emit(raw + " = call i64 @up_gmap_get_or(i64 " + recv + ", i64 " + k64 + ", i64 " + d64 + ")")
+            cg.lastType = vtM
+            return cg.fromI64(raw, vtM)
+        }
+    }
+    return ""
+}
+
+func cgmcEmitCollPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+    # list / array methods
+    if rt.startsWith("List<") || rt.startsWith("Array[") {
+        rs0 = cgmcBig0Sub1(cg, n, rn, recv, rt, recvOptHas, m)
+        if rs0 != "" { return rs0 }
+        rs1 = cgmcBig0Sub2(cg, n, rn, recv, rt, recvOptHas, m)
+        if rs1 != "" { return rs1 }
+        rs2 = cgmcBig0Sub3(cg, n, rn, recv, rt, recvOptHas, m)
+        if rs2 != "" { return rs2 }
+        rs3 = cgmcBig0Sub4(cg, n, rn, recv, rt, recvOptHas, m)
+        if rs3 != "" { return rs3 }
+        rs4 = cgmcBig0Sub5(cg, n, rn, recv, rt, recvOptHas, m)
+        if rs4 != "" { return rs4 }
+    }
+    # Receiver extension function dispatch (`func Type.method(...)`)
+    base = cg.stripOpt(rt)
+    rkey = ""
+    if cg.tc.receiverFuncs.has(base + "." + n.s1) {
+        rkey = cg.tc.receiverFuncs[base + "." + n.s1]
+    } else if cg.tc.receiverFuncs.has(rt + "." + n.s1) {
+        rkey = cg.tc.receiverFuncs[rt + "." + n.s1]
+    }
+    if rkey != "" {
+        avalsR = List<str>()
+        atypesR = List<str>()
+        for i in range(len(n.kids)) {
+            av = cg.emitExpr(n.kids[i])
+            at = cg.lastType
+            if cg.stripOpt(at) == "str" {
+                cg.emitStrMarkShared(n.kids[i], av)
+            }
+            avalsR.push(av)
+            atypesR.push(at)
+        }
+        retTR = "nil"
+        if cg.tc.fnRets.has(rkey) { retTR = cg.tc.fnRets[rkey] }
+        recvLT = cg.llvmTy(base)
+        csR = StrBuf()
+        resR = "0"
+        if retTR == "nil" {
+            csR.append("call void @u_" + rkey + "(" + recvLT + " " + recv)
+        } else {
+            resR = cg.nextTmp()
+            csR.append(resR + " = call " + cg.llvmTy(retTR) + " @u_" + rkey + "(" + recvLT + " " + recv)
+        }
+        for i in range(len(avalsR)) {
+            lt = cg.llvmTy(atypesR[i])
+            if atypesR[i] == "nil" { lt = "i64" }
+            csR.append(", " + lt + " " + avalsR[i])
+        }
+        csR.append(")")
+        cg.emit(csR.str())
+        cg.lastType = retTR
+        return resR
+    }
+    # User class / interface / abstract polymorphic method call
+    base = cg.tc.resolveCls(base)
+    mkey = cg.tc.findClassMethodKey(base, n.s1)
+    if mkey == "" { mkey = base + "__" + n.s1 }
+    avals = List<str>()
+    atypes = List<str>()
+    for i in range(len(n.kids)) {
+        akM = cg.p.nodes[n.kids[i]]
+        if akM.kind == NodeKind.Ident && cg.localConstListLen.has(akM.s1) {
+            cg.localConstListLen.delete(akM.s1)
+        }
+        av = cg.emitExpr(n.kids[i])
+        at = cg.lastType
+        if cg.stripOpt(at) == "str" {
+            cg.emitStrMarkShared(n.kids[i], av)
+        }
+        avals.push(av)
+        atypes.push(at)
+    }
+    retT = "nil"
+    if cg.tc.fnRets.has(mkey) { retT = cg.tc.fnRets[mkey] }
+
+    # Zero-vtable LLVM switch dispatch for interfaces, abstract classes, and overridden methods
+    dispTids = List<int>()
+    dispKeys = List<str>()
+    hasOverride = false
+    needPoly = cg.tc.interfaceIds.has(base) || cg.tc.abstractClasses.has(base) || cg.p.virtualMethods.has(mkey)
+    for ciP in range(len(cg.p.classes)) {
+        cnP = cg.p.nodes[cg.p.classes[ciP]]
+        if cnP.i1 != 0 { continue }
+        isImplP = (cg.tc.interfaceIds.has(base) && (cg.tc.classHasInterface(cnP.s1, base) || cg.tc.classStructurallySatisfiesInterface(cnP.s1, base))) || (!cg.tc.interfaceIds.has(base) && cg.tc.isSubclass(cnP.s1, base))
+        if isImplP && cg.isClassReachable(cnP.s1) {
+            ckP = cg.tc.findClassMethodKey(cnP.s1, n.s1)
+            if ckP != "" && cg.tc.fnRets.has(ckP) {
+                if ckP != mkey && cg.p.virtualMethods.has(ckP) { hasOverride = true }
+                dispTids.push(cg.tc.clsIds[cnP.s1])
+                dispKeys.push(ckP)
+                if retT == "nil" && cg.tc.fnRets[ckP] != "nil" {
+                    retT = cg.tc.fnRets[ckP]
+                }
+            }
+        }
+    }
+    if (needPoly || hasOverride) && len(dispKeys) > 0 {
+        if len(dispKeys) == 1 && !needPoly {
+            mkey = dispKeys[0]
+        } else {
+            rtid = cg.nextTmp()
+            cg.emit(rtid + " = call i32 @up_handle_type_id(i64 " + recv + ")")
+            lEndP = cg.nextLbl("pdisp_end")
+            lDefP = cg.nextLbl("pdisp_def")
+            retLlvmP = cg.llvmTy(retT)
+            resSlotP = ""
+            if retT != "nil" && retLlvmP != "void" {
+                resSlotP = cg.nextTmp()
+                cg.emitAlloca(resSlotP + " = alloca " + retLlvmP)
+                cg.emit("store " + retLlvmP + " " + cg.nullValForLlvm(retLlvmP) + ", ptr " + resSlotP)
+            }
+            caseLblsP = List<str>()
+            swP = StrBuf()
+            swP.append("switch i32 " + rtid + ", label %" + lDefP + " [")
+            for diP in range(len(dispKeys)) {
+                clP = cg.nextLbl("pdisp_c")
+                caseLblsP.push(clP)
+                swP.append(" i32 " + str(dispTids[diP]) + ", label %" + clP)
+            }
+            swP.append(" ]")
+            cg.emit(swP.str())
+            for diP in range(len(dispKeys)) {
+                cg.body.append(caseLblsP[diP] + ":\n")
+                csP = StrBuf()
+                resP = "0"
+                if retT == "nil" || retLlvmP == "void" {
+                    csP.append("call void @u_" + dispKeys[diP] + "(i64 " + recv)
+                } else {
+                    resP = cg.nextTmp()
+                    csP.append(resP + " = call " + retLlvmP + " @u_" + dispKeys[diP] + "(i64 " + recv)
+                }
+                for aiP in range(len(avals)) {
+                    ltP = cg.llvmTy(atypes[aiP])
+                    if atypes[aiP] == "nil" { ltP = "i64" }
+                    csP.append(", " + ltP + " " + avals[aiP])
+                }
+                csP.append(")")
+                cg.emit(csP.str())
+                if resSlotP != "" {
+                    cg.emit("store " + retLlvmP + " " + resP + ", ptr " + resSlotP)
+                }
+                cg.emit("br label %" + lEndP)
+            }
+            cg.body.append(lDefP + ":\n")
+            cg.emit("br label %" + lEndP)
+            cg.body.append(lEndP + ":\n")
+            cg.lastType = retT
+            if resSlotP != "" {
+                outP = cg.nextTmp()
+                cg.emit(outP + " = load " + retLlvmP + ", ptr " + resSlotP)
+                return outP
+            }
+            return "0"
+        }
+    }
+    cs = StrBuf()
+    res = "0"
+    if retT == "nil" {
+        cs.append("call void @u_" + mkey + "(i64 " + recv)
+    } else {
+        res = cg.nextTmp()
+        cs.append(res + " = call " + cg.llvmTy(retT) + " @u_" + mkey + "(i64 " + recv)
+    }
+    for i in range(len(avals)) {
+        lt = cg.llvmTy(atypes[i])
+        if atypes[i] == "nil" { lt = "i64" }
+        cs.append(", " + lt + " " + avals[i])
+    }
+    cs.append(")")
+    cg.emit(cs.str())
+    cg.lastType = retT
+    return res
+}
+
+func cgmcEmitMethodCallWithRecv(cg: Codegen, n: Node, recv: str, rt: str) -> str {
+    recvOptHas = cg.lastOptHasVal
+    m = cg.canonName(n.s1)
+    rn = cg.p.nodes[n.a]
+
+    if cg.tc.isUpQueryGroup(rt) {
+        return cg.emitUpQueryGroupMethod(n, recv, rt)
+    }
+
+    vRes = cgmvEmitValueMethods(cg, n, rn, recv, rt, recvOptHas, m)
+    if vRes != "" { return vRes }
+    rc1 = cgmcEmitCollPart1(cg, n, rn, recv, rt, recvOptHas, m)
+    if rc1 != "" { return rc1 }
+    return cgmcEmitCollPart2(cg, n, rn, recv, rt, recvOptHas, m)
+}
+
+func cgmcEmitFmtWithSpec(cg: Codegen, av: str, at: str, spec: str) -> str {
+    r = cg.nextTmp()
+    if spec == "x" {
+        cg.emit(r + " = call ptr @up_format_int_hex(i64 " + av + ", i1 false)")
+        cg.lastType = "str"
+        return r
+    }
+    if spec == "X" {
+        cg.emit(r + " = call ptr @up_format_int_hex(i64 " + av + ", i1 true)")
+        cg.lastType = "str"
+        return r
+    }
+    if len(spec) >= 3 && spec[0] == "." && spec[len(spec) - 1] == "f" {
+        precS = spec.slice(1, len(spec) - 1)
+        prec = precS.toInt()
+        fv = cg.coerceFloat(av, at)
+        cg.emit(r + " = call ptr @up_format_float(double " + fv + ", i64 " + str(prec) + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if len(spec) >= 3 && spec[0] == "0" && spec[len(spec) - 1] == "d" {
+        wS = spec.slice(1, len(spec) - 1)
+        w = wS.toInt()
+        cg.emit(r + " = call ptr @up_format_int_pad(i64 " + av + ", i64 " + str(w) + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if at == "str" {
+        cg.lastType = "str"
+        return av
+    }
+    if at == "StrSpan" {
+        cg.emit(r + " = call ptr @up_span_to_str(%UpSpan " + av + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if at == "bool" {
+        b8 = cg.nextTmp()
+        cg.emit(b8 + " = zext i1 " + av + " to i8")
+        cg.emit(r + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+        cg.lastType = "str"
+        return r
+    }
+    if at == "float" {
+        cg.emit(r + " = call ptr @up_float_to_str(double " + av + ")")
+        cg.lastType = "str"
+        return r
+    }
+    cg.emit(r + " = call ptr @up_int_to_str(i64 " + av + ")")
+    cg.lastType = "str"
+    return r
+}

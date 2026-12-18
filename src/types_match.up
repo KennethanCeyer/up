@@ -1,0 +1,308 @@
+# Self-hosted up compiler: Match exhaustiveness checking across enums, unions, bools,
+# optionals (`T?`), integer/byte ranges (`lo..hi`, `lo..=hi`), and guarded arms (`if cond`).
+
+import TokKind from token
+import Node, NodeKind from ast
+import TypeChecker from types
+import upIsIntType from type_helpers
+
+func tcEvalConstIntPat(tc: TypeChecker, nid: int) -> List<int> {
+    res = List<int>()
+    if nid < 0 {
+        res.push(0)
+        res.push(0)
+        return res
+    }
+    pn = tc.p.nodes[nid]
+    if pn.kind == NodeKind.IntLit {
+        res.push(1)
+        res.push(pn.s1.toInt())
+        return res
+    }
+    if pn.kind == NodeKind.Unary && pn.i1 == TokKind.Minus && pn.a >= 0 {
+        inner = tc.p.nodes[pn.a]
+        if inner.kind == NodeKind.IntLit {
+            res.push(1)
+            res.push(0 - inner.s1.toInt())
+            return res
+        }
+    }
+    res.push(0)
+    res.push(0)
+    return res
+}
+
+func tcCheckEnumExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, nd: Node) -> nil {
+    covered = Map<str, int>()
+    for i in range(len(armIds)) {
+        arm = tc.p.nodes[armIds[i]]
+        if arm.b >= 0 { continue }
+        if arm.i1 == 0 {
+            for k in range(len(arm.kids)) {
+                pn = tc.p.nodes[arm.kids[k]]
+                if pn.kind == NodeKind.Field && pn.a >= 0 {
+                    an = tc.p.nodes[pn.a]
+                    if an.kind == NodeKind.Ident && an.s1 == sb {
+                        covered[pn.s1] = 1
+                    }
+                }
+            }
+        }
+    }
+    missing = List<str>()
+    mems = tc.enumMembers[sb]
+    for mi in range(len(mems)) {
+        if !covered.has(mems[mi]) {
+            missing.push(sb + "." + mems[mi])
+        }
+    }
+    if len(missing) > 0 {
+        ms = ""
+        fixBuf = StrBuf()
+        for mi in range(len(missing)) {
+            if mi > 0 { ms = ms + ", " }
+            ms = ms + missing[mi]
+            fixBuf.append("    " + missing[mi] + " => todo()\n")
+        }
+        tc.addErrFix("E_NON_EXHAUSTIVE_MATCH", "match on enum '" + sb + "' is non-exhaustive; missing variant(s): " + ms, "add the missing variant arm(s) or an unguarded wildcard '_ => ...' arm", nd, "Add missing enum arms (" + ms + ")", fixBuf.str())
+    }
+}
+
+func tcCheckUnionExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, nd: Node) -> nil {
+    parts = tc.p.unionTypes[sb].split("|")
+    coveredIdx = Map<int, int>()
+    for i in range(len(armIds)) {
+        arm = tc.p.nodes[armIds[i]]
+        if arm.b >= 0 { continue }
+        if arm.i1 == 2 && arm.s2 != "" {
+            idx = tc.unionMemberIdx(sb, arm.s2)
+            if idx >= 0 { coveredIdx[idx] = 1 }
+        }
+    }
+    missingU = List<str>()
+    for pi in range(len(parts)) {
+        if !coveredIdx.has(pi) {
+            missingU.push(parts[pi])
+        }
+    }
+    if len(missingU) > 0 {
+        ms = ""
+        fixBuf = StrBuf()
+        for mi in range(len(missingU)) {
+            if mi > 0 { ms = ms + ", " }
+            ms = ms + missingU[mi]
+            fixBuf.append("    v: " + missingU[mi] + " => todo()\n")
+        }
+        tc.addErrFix("E_NON_EXHAUSTIVE_MATCH", "match on union '" + sb + "' is non-exhaustive; missing type(s): " + ms, "add the missing type arm(s) (e.g. 'v: Type => ...') or an unguarded wildcard '_ => ...' arm", nd, "Add missing union arms (" + ms + ")", fixBuf.str())
+    }
+}
+
+func tcCheckBoolExhaustive(tc: TypeChecker, armIds: List<int>, nd: Node) -> nil {
+    hasTrue = false
+    hasFalse = false
+    for i in range(len(armIds)) {
+        arm = tc.p.nodes[armIds[i]]
+        if arm.b >= 0 { continue }
+        if arm.i1 == 0 {
+            for k in range(len(arm.kids)) {
+                pn = tc.p.nodes[arm.kids[k]]
+                if pn.kind == NodeKind.BoolLit {
+                    if pn.i1 == 1 { hasTrue = true }
+                    else { hasFalse = true }
+                }
+            }
+        }
+    }
+    if !hasTrue || !hasFalse {
+        missB = "true"
+        fixS = "    true => todo()\n"
+        if hasTrue {
+            missB = "false"
+            fixS = "    false => todo()\n"
+        } else if !hasTrue && !hasFalse {
+            missB = "true, false"
+            fixS = "    true => todo()\n    false => todo()\n"
+        }
+        tc.addErrFix("E_NON_EXHAUSTIVE_MATCH", "match on bool is non-exhaustive; missing: " + missB, "cover both 'true' and 'false' or add an unguarded wildcard '_ => ...' arm", nd, "Add missing bool arm(s): " + missB, fixS)
+    }
+}
+
+func tcCheckOptExhaustive(tc: TypeChecker, subjT: str, armIds: List<int>, nd: Node) -> nil {
+    baseT = tc.stripOpt(tc.stripFrozen(subjT))
+    hasNil = false
+    hasSome = false
+    for i in range(len(armIds)) {
+        arm = tc.p.nodes[armIds[i]]
+        if arm.b >= 0 { continue }
+        if arm.i1 == 2 && arm.s2 != "" {
+            if arm.s2 == "nil" { hasNil = true }
+            else if tc.typesCompat(baseT, arm.s2) { hasSome = true }
+        } else if arm.i1 == 0 {
+            for k in range(len(arm.kids)) {
+                pn = tc.p.nodes[arm.kids[k]]
+                if pn.kind == NodeKind.NilLit { hasNil = true }
+            }
+        }
+    }
+    if !hasNil || !hasSome {
+        miss = "nil"
+        fixS = "    nil => todo()\n"
+        if hasNil {
+            miss = "non-nil (" + baseT + ")"
+            fixS = "    v: " + baseT + " => todo()\n"
+        } else if !hasNil && !hasSome {
+            miss = "nil, " + baseT
+            fixS = "    nil => todo()\n    v: " + baseT + " => todo()\n"
+        }
+        tc.addErrFix("E_NON_EXHAUSTIVE_MATCH", "match on optional '" + subjT + "' is non-exhaustive; missing: " + miss, "handle both 'nil' and non-nil values or add an unguarded wildcard '_ => ...' arm", nd, "Add missing optional arm(s): " + miss, fixS)
+    }
+}
+
+func tcCheckIntRangeExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, isExpr: bool, nd: Node) -> nil {
+    hasRangePat = false
+    los = List<int>()
+    his = List<int>()
+    for i in range(len(armIds)) {
+        arm = tc.p.nodes[armIds[i]]
+        if arm.i1 != 0 { continue }
+        for k in range(len(arm.kids)) {
+            pn = tc.p.nodes[arm.kids[k]]
+            if pn.kind == NodeKind.RangePat {
+                hasRangePat = true
+                if arm.b >= 0 { continue }
+                loR = tcEvalConstIntPat(tc, pn.a)
+                hiR = tcEvalConstIntPat(tc, pn.b)
+                if loR[0] == 1 && hiR[0] == 1 {
+                    loV = loR[1]
+                    hiV = hiR[1]
+                    if pn.i1 == 0 { hiV -= 1 }
+                    if loV <= hiV {
+                        los.push(loV)
+                        his.push(hiV)
+                    }
+                }
+            } else if arm.b < 0 {
+                iv = tcEvalConstIntPat(tc, arm.kids[k])
+                if iv[0] == 1 {
+                    los.push(iv[1])
+                    his.push(iv[1])
+                }
+            }
+        }
+    }
+    isBounded = (sb == "byte" || sb == "u8" || sb == "i8")
+    if !isBounded && !hasRangePat && !isExpr {
+        return
+    }
+    # Insertion-sort intervals by lo
+    n = len(los)
+    si = 1
+    while si < n {
+        kl = los[si]
+        kh = his[si]
+        sj = si - 1
+        while sj >= 0 && los[sj] > kl {
+            los[sj + 1] = los[sj]
+            his[sj + 1] = his[sj]
+            sj -= 1
+        }
+        los[sj + 1] = kl
+        his[sj + 1] = kh
+        si += 1
+    }
+    # Merge overlapping/adjacent intervals
+    mLos = List<int>()
+    mHis = List<int>()
+    for i in range(n) {
+        if len(mLos) == 0 || los[i] > mHis[len(mHis) - 1] + 1 {
+            mLos.push(los[i])
+            mHis.push(his[i])
+        } else if his[i] > mHis[len(mHis) - 1] {
+            mHis[len(mHis) - 1] = his[i]
+        }
+    }
+    if isBounded {
+        domLo = 0
+        domHi = 255
+        if sb == "i8" { domLo = -128; domHi = 127 }
+        gaps = List<str>()
+        cur = domLo
+        for i in range(len(mLos)) {
+            if mHis[i] < domLo { continue }
+            if mLos[i] > domHi { break }
+            if mLos[i] > cur {
+                gEnd = mLos[i] - 1
+                if gEnd > domHi { gEnd = domHi }
+                if cur == gEnd { gaps.push(str(cur)) }
+                else { gaps.push(str(cur) + "..=" + str(gEnd)) }
+            }
+            if mHis[i] >= cur { cur = mHis[i] + 1 }
+        }
+        if cur <= domHi {
+            if cur == domHi { gaps.push(str(cur)) }
+            else { gaps.push(str(cur) + "..=" + str(domHi)) }
+        }
+        if len(gaps) > 0 {
+            gs = ""
+            for gi in range(len(gaps)) {
+                if gi > 0 { gs = gs + ", " }
+                gs = gs + gaps[gi]
+            }
+            tc.addErrFix("E_NON_EXHAUSTIVE_MATCH", "match on '" + sb + "' is non-exhaustive; missing range(s): " + gs, "cover the missing range(s) or add an unguarded wildcard '_ => ...' arm", nd, "Add wildcard arm", "    _ => todo()\n")
+        }
+        return
+    }
+    # Unbounded int with range arms or match expression: report uncovered gap summary + wildcard fix
+    gapsU = List<str>()
+    if len(mLos) == 0 {
+        gapsU.push("all values")
+    } else {
+        gapsU.push(".." + str(mLos[0]))
+        for i in range(len(mLos) - 1) {
+            gLo = mHis[i] + 1
+            gHi = mLos[i + 1] - 1
+            if gLo == gHi { gapsU.push(str(gLo)) }
+            else { gapsU.push(str(gLo) + "..=" + str(gHi)) }
+        }
+        gapsU.push(str(mHis[len(mHis) - 1] + 1) + "..")
+    }
+    gsU = ""
+    for gi in range(len(gapsU)) {
+        if gi > 0 { gsU = gsU + ", " }
+        gsU = gsU + gapsU[gi]
+    }
+    tc.addErrFix("E_NON_EXHAUSTIVE_MATCH", "match on '" + sb + "' is non-exhaustive; uncovered range(s): " + gsU, "add an unguarded wildcard '_ => ...' arm to cover remaining values", nd, "Add wildcard arm", "    _ => todo()\n")
+}
+
+func tcCheckMatchExhaustiveness(tc: TypeChecker, subjT: str, armIds: List<int>, isExpr: bool, nd: Node) -> nil {
+    # Only an UNGUARDED wildcard `_ => ...` satisfies exhaustiveness!
+    for i in range(len(armIds)) {
+        arm = tc.p.nodes[armIds[i]]
+        if arm.i1 == 1 && arm.b < 0 { return }
+    }
+    rawSubj = tc.stripFrozen(subjT)
+    if rawSubj.endsWith("?") {
+        tcCheckOptExhaustive(tc, rawSubj, armIds, nd)
+        return
+    }
+    sb = tc.stripOpt(rawSubj)
+    if tc.enumIsStr.has(sb) && tc.enumMembers.has(sb) {
+        tcCheckEnumExhaustive(tc, sb, armIds, nd)
+        return
+    }
+    if tc.p.unionTypes.has(sb) {
+        tcCheckUnionExhaustive(tc, sb, armIds, nd)
+        return
+    }
+    if sb == "bool" {
+        tcCheckBoolExhaustive(tc, armIds, nd)
+        return
+    }
+    if upIsIntType(sb) {
+        tcCheckIntRangeExhaustive(tc, sb, armIds, isExpr, nd)
+        return
+    }
+    if isExpr {
+        tc.addErrFix("E_NON_EXHAUSTIVE_MATCH", "match expression on '" + sb + "' is non-exhaustive; missing wildcard '_ => ...' arm", "add an unguarded wildcard '_ => ...' arm", nd, "Add wildcard arm", "    _ => todo()\n")
+    }
+}

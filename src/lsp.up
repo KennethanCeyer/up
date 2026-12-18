@@ -16,6 +16,7 @@ import BorrowChecker from borrow
 import loaderParseWithImports from loader
 import Diag, diagFormatLspItem, diagDedup from diag
 import builtinResolveHoverAndDef, builtinQualifierAt from builtin_docs
+import lspPrepareRenameJson, lspWorkspaceRenameJson, lspInlayHintsEnhancedJson, lspCodeActionsJson, lspPrepareCallHierarchyJson, lspCallHierarchyIncomingJson, lspCallHierarchyOutgoingJson from lsp_features
 
 ## Escape a string for safe embedding inside a JSON string literal.
 func lspJsonEscape(s: str) -> str {
@@ -863,7 +864,7 @@ func lspIsBuiltinFunc(name: str) -> bool {
 
 ## Check whether a token kind represents an operator for semantic token highlighting.
 func lspIsOperatorTok(k: TokKind) -> bool {
-    return (k >= TokKind.Plus && k <= TokKind.At) || (k >= TokKind.Eq && k <= TokKind.QuestionColon)
+    return (k >= TokKind.Plus && k <= TokKind.At) || (k >= TokKind.Eq && k <= TokKind.DotDotEq)
 }
 
 ## Encode LSP 3.17 `textDocument/semanticTokens/full` delta array (`{"data":[...]}`).
@@ -1379,7 +1380,7 @@ class LspServer {
                 }
             }
             legend = "\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"enumMember\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"defaultLibrary\"]"
-            caps = "\"textDocumentSync\":1,\"hoverProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"renameProvider\":true,\"workspaceSymbolProvider\":true,\"semanticTokensProvider\":{\"legend\":{" + legend + "},\"full\":true}"
+            caps = "\"textDocumentSync\":1,\"hoverProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":true,\"callHierarchyProvider\":true,\"workspaceSymbolProvider\":true,\"semanticTokensProvider\":{\"legend\":{" + legend + "},\"full\":true}"
             this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":{\"capabilities\":{" + caps + "},\"serverInfo\":{\"name\":\"up-lsp\",\"version\":\"0.4.2\"}}}")
             return true
         }
@@ -1466,6 +1467,21 @@ class LspServer {
             }
             return true
         }
+        if method == "textDocument/prepareRename" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            ln = 0
+            ch = 0
+            if pr.has("position") {
+                pos = pr.get("position")
+                ln = pos.get("line").asInt()
+                ch = pos.get("character").asInt()
+            }
+            prepJson = lspPrepareRenameJson(this.docs, uri, ln, ch)
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + prepJson + "}")
+            return true
+        }
         if method == "textDocument/rename" && hasParams {
             pr = req.get("params")
             uri = ""
@@ -1479,8 +1495,66 @@ class LspServer {
             }
             newName = ""
             if pr.has("newName") { newName = pr.get("newName").asStr() }
-            editJson = lspRenameJson(this.docs, uri, ln, ch, newName)
+            editJson = lspWorkspaceRenameJson(this.docs, this.rootDir, uri, ln, ch, newName)
             this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + editJson + "}")
+            return true
+        }
+        if method == "textDocument/codeAction" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            sLn = 0
+            eLn = 999999
+            if pr.has("range") && pr.get("range").kind() == "object" {
+                rg = pr.get("range")
+                if rg.has("start") { sLn = rg.get("start").get("line").asInt() }
+                if rg.has("end") { eLn = rg.get("end").get("line").asInt() }
+            }
+            if this.docs.has(uri) {
+                acts = lspCodeActionsJson(uri, this.docs[uri], sLn, eLn)
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + acts + "}")
+            } else {
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":[]}")
+            }
+            return true
+        }
+        if method == "textDocument/prepareCallHierarchy" && hasParams {
+            pr = req.get("params")
+            uri = ""
+            if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
+            ln = 0
+            ch = 0
+            if pr.has("position") {
+                pos = pr.get("position")
+                ln = pos.get("line").asInt()
+                ch = pos.get("character").asInt()
+            }
+            chItems = lspPrepareCallHierarchyJson(this.docs, this.rootDir, uri, ln, ch)
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + chItems + "}")
+            return true
+        }
+        if method == "callHierarchy/incomingCalls" && hasParams {
+            pr = req.get("params")
+            tgtName = ""
+            if pr.has("item") && pr.get("item").kind() == "object" {
+                it = pr.get("item")
+                if it.has("name") { tgtName = it.get("name").asStr() }
+            }
+            incJson = lspCallHierarchyIncomingJson(this.docs, this.rootDir, tgtName)
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + incJson + "}")
+            return true
+        }
+        if method == "callHierarchy/outgoingCalls" && hasParams {
+            pr = req.get("params")
+            itName = ""
+            itUri = ""
+            if pr.has("item") && pr.get("item").kind() == "object" {
+                it = pr.get("item")
+                if it.has("name") { itName = it.get("name").asStr() }
+                if it.has("uri") { itUri = it.get("uri").asStr() }
+            }
+            outJson = lspCallHierarchyOutgoingJson(this.docs, this.rootDir, itName, itUri)
+            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + outJson + "}")
             return true
         }
         if method == "textDocument/semanticTokens/full" && hasParams {
@@ -1548,34 +1622,12 @@ class LspServer {
             pr = req.get("params")
             uri = ""
             if pr.has("textDocument") { uri = pr.get("textDocument").get("uri").asStr() }
-            fpath = lspUriToPath(uri)
-            sb = StrBuf()
-            sb.append("[")
-            cnt = 0
             if this.docs.has(uri) {
-                lines = this.docs[uri].split("\n")
-                p = lspParseDoc(uri, this.docs[uri])
-                tc = TypeChecker(p)
-                tc.checkProgram()
-                for i in range(len(tc.symbols)) {
-                    s = tc.symbols[i]
-                    if (s.kind == "var" || s.kind == "const") && (s.file == fpath || s.file == "") && s.line > 0 && s.line <= len(lines) && s.ty != "" && s.ty != "unknown" {
-                        srcLn = lines[s.line - 1]
-                        col = 0
-                        nln = len(srcLn)
-                        while col < nln && (srcLn[col] == " " || srcLn[col] == "\t") { col += 1 }
-                        if srcLn.readN(col, nln - col).startsWith("const ") { col += 6 }
-                        if srcLn.readN(col, nln - col).startsWith(s.name) {
-                            endCol = lspUtf16Col(srcLn, col + len(s.name))
-                            if cnt > 0 { sb.append(",") }
-                            sb.append("{\"position\":{\"line\":" + str(s.line - 1) + ",\"character\":" + str(endCol) + "},\"label\":\": " + lspJsonEscape(s.ty) + "\",\"paddingLeft\":false,\"paddingRight\":true}")
-                            cnt += 1
-                        }
-                    }
-                }
+                hints = lspInlayHintsEnhancedJson(uri, this.docs[uri])
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + hints + "}")
+            } else {
+                this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":[]}")
             }
-            sb.append("]")
-            this.emit("{\"jsonrpc\":\"2.0\",\"id\":" + idS + ",\"result\":" + sb.str() + "}")
             return true
         }
         if method == "textDocument/completion" && hasParams {

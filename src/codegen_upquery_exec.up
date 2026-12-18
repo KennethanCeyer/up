@@ -1,0 +1,1455 @@
+# Self-hosted up compiler: UpQuery execution engine (hash/nested joins, merge sort, group/having, select/distinct).
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+
+
+func cgueUqBindRowCols(cg: Codegen, rowIdx: str, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, valPtrs: List<str>, hasPtrs: List<str>, qSc: str, ln: int) {
+    for bi in range(len(bindNames)) {
+        ep = cg.nextTmp()
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + colVals[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep)
+        ev = cg.fromI64(raw, bindTys[bi])
+        cg.emit("store " + cg.llvmTy(bindTys[bi]) + " " + ev + ", ptr " + valPtrs[bi])
+        cg.bindVar(bindNames[bi], valPtrs[bi], bindTys[bi], qSc)
+        if colHas[bi] != "" {
+            hp = cg.nextTmp()
+            cg.emit(hp + " = call ptr @up_list_elem_ptr_8(i64 " + colHas[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+            hraw = cg.nextTmp()
+            cg.emit(hraw + " = load i64, ptr " + hp)
+            hb = cg.nextTmp()
+            cg.emit(hb + " = icmp ne i64 " + hraw + ", 0")
+            cg.emit("store i1 " + hb + ", ptr " + hasPtrs[bi])
+            cg.varOptHasPtrs[bindNames[bi]] = hasPtrs[bi]
+        }
+    }
+}
+
+
+func cgueUqClearRowOptHas(cg: Codegen, bindNames: List<str>, colHas: List<str>) {
+    for bi in range(len(bindNames)) {
+        if colHas[bi] != "" && cg.varOptHasPtrs.has(bindNames[bi]) {
+            cg.varOptHasPtrs.delete(bindNames[bi])
+        }
+    }
+}
+
+
+func cgueUqCopyRowAppend(cg: Codegen, rowIdx: str, srcCols: List<str>, srcHas: List<str>, dstCols: List<str>, dstHas: List<str>, extraVal64: str, extraHas64: str, ln: int) {
+    for bi in range(len(srcCols)) {
+        sp = cg.nextTmp()
+        cg.emit(sp + " = call ptr @up_list_elem_ptr_8(i64 " + srcCols[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+        sv = cg.nextTmp()
+        cg.emit(sv + " = load i64, ptr " + sp)
+        dp = cg.nextTmp()
+        cg.emit(dp + " = call ptr @up_list_push_slot(i64 " + dstCols[bi] + ", i32 " + str(ln) + ", i32 1)")
+        cg.emit("store i64 " + sv + ", ptr " + dp)
+        if srcHas[bi] != "" {
+            shp = cg.nextTmp()
+            cg.emit(shp + " = call ptr @up_list_elem_ptr_8(i64 " + srcHas[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+            shv = cg.nextTmp()
+            cg.emit(shv + " = load i64, ptr " + shp)
+            dhp = cg.nextTmp()
+            cg.emit(dhp + " = call ptr @up_list_push_slot(i64 " + dstHas[bi] + ", i32 " + str(ln) + ", i32 1)")
+            cg.emit("store i64 " + shv + ", ptr " + dhp)
+        }
+    }
+    if extraVal64 != "" {
+        ec = len(srcCols)
+        dpE = cg.nextTmp()
+        cg.emit(dpE + " = call ptr @up_list_push_slot(i64 " + dstCols[ec] + ", i32 " + str(ln) + ", i32 1)")
+        cg.emit("store i64 " + extraVal64 + ", ptr " + dpE)
+        if dstHas[ec] != "" {
+            dhpE = cg.nextTmp()
+            cg.emit(dhpE + " = call ptr @up_list_push_slot(i64 " + dstHas[ec] + ", i32 " + str(ln) + ", i32 1)")
+            cg.emit("store i64 " + extraHas64 + ", ptr " + dhpE)
+        }
+    }
+}
+
+
+func cgueUqEmitOneJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, qSc: str)  -> List<List<str>> {
+    jSrcV = cg.emitExpr(jcl.a)
+    jSrcT = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+    jElemT = cg.listElemTy(jSrcT)
+    jElemLT = cg.llvmTy(jElemT)
+    isLeft = jcl.s1 == "left_join"
+    isCross = jcl.s1 == "cross_join"
+    jBindT = jElemT
+    if isLeft { jBindT = cg.tc.makeOpt(jElemT) }
+    needRightHas = isLeft && cg.isPrimTy(cg.stripOpt(jElemT))
+
+    # Allocate nextCols and nextHas in qSc
+    nextCols = List<str>()
+    nextHas = List<str>()
+    for bi in range(len(colVals)) {
+        nc = cg.nextTmp()
+        cg.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+        nextCols.push(nc)
+        if colHas[bi] != "" {
+            nh = cg.nextTmp()
+            cg.emit(nh + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+            nextHas.push(nh)
+        } else {
+            nextHas.push("")
+        }
+    }
+    ncR = cg.nextTmp()
+    cg.emit(ncR + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+    nextCols.push(ncR)
+    if needRightHas {
+        nhR = cg.nextTmp()
+        cg.emit(nhR + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+        nextHas.push(nhR)
+    } else {
+        nextHas.push("")
+    }
+
+    # Prepare allocas for binding left rows and right element
+    valPtrs = List<str>()
+    hasPtrs = List<str>()
+    for bi in range(len(bindNames)) {
+        vp = cg.nextTmp()
+        cg.emitAlloca(vp + " = alloca " + cg.llvmTy(bindTys[bi]))
+        valPtrs.push(vp)
+        if colHas[bi] != "" {
+            hp = cg.nextTmp()
+            cg.emitAlloca(hp + " = alloca i1")
+            hasPtrs.push(hp)
+        } else {
+            hasPtrs.push("")
+        }
+    }
+    rValPtr = cg.nextTmp()
+    cg.emitAlloca(rValPtr + " = alloca " + jElemLT)
+
+    # Check if ON condition contains a hashable equi-join conjunct `leftKey == rightKey`
+    conjs = List<int>()
+    if !isCross && jcl.b >= 0 { cg.uqSplitAnd(jcl.b, conjs) }
+    prevSet = Map<str, int>()
+    for bi in range(len(bindNames)) { prevSet[bindNames[bi]] = 1 }
+    rightSet = Map<str, int>()
+    rightSet[jcl.s2] = 1
+    eqIdx = -1
+    leftKeyE = -1
+    rightKeyE = -1
+    for ci in range(len(conjs)) {
+        cn = cg.p.nodes[conjs[ci]]
+        if cn.kind == NodeKind.Binary && cn.i1 == TokKind.Eq {
+            aHasR = cg.uqExprMentionsAny(cn.a, rightSet)
+            bHasR = cg.uqExprMentionsAny(cn.b, rightSet)
+            aHasL = cg.uqExprMentionsAny(cn.a, prevSet)
+            bHasL = cg.uqExprMentionsAny(cn.b, prevSet)
+            if bHasR && !bHasL && !aHasR {
+                eqIdx = ci; leftKeyE = cn.a; rightKeyE = cn.b; break
+            }
+            if aHasR && !aHasL && !bHasR {
+                eqIdx = ci; leftKeyE = cn.b; rightKeyE = cn.a; break
+            }
+        }
+    }
+
+    leftLen = cg.nextTmp()
+    rightLen = cg.nextTmp()
+    cg.emit(leftLen + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(jcl.line) + ", i32 1)")
+    cg.emit(rightLen + " = call i64 @up_list_len(i64 " + jSrcV + ", i32 " + str(jcl.line) + ", i32 1)")
+
+    if eqIdx >= 0 {
+        cgueUqEmitHashJoin(cg, jcl, bindNames, bindTys, colVals, colHas, nextCols, nextHas, valPtrs, hasPtrs, rValPtr, jSrcV, jElemT, jElemLT, isLeft, leftLen, rightLen, conjs, eqIdx, leftKeyE, rightKeyE, qSc)
+    } else {
+        cgueUqEmitNestedJoin(cg, jcl, bindNames, bindTys, colVals, colHas, nextCols, nextHas, valPtrs, hasPtrs, rValPtr, jSrcV, jElemT, jElemLT, isLeft, isCross, leftLen, rightLen, qSc)
+    }
+    bindNames.push(jcl.s2)
+    bindTys.push(jBindT)
+    res = List<List<str>>()
+    res.push(nextCols)
+    res.push(nextHas)
+    return res
+}
+
+
+func cgueUqEmitHashJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, nextCols: List<str>, nextHas: List<str>, valPtrs: List<str>, hasPtrs: List<str>, rValPtr: str, jSrcV: str, jElemT: str, jElemLT: str, isLeft: bool, leftLen: str, rightLen: str, conjs: List<int>, eqIdx: int, leftKeyE: int, rightKeyE: int, qSc: str) -> nil {
+    # O(N + M) Hash Join!
+    rKeyT = cg.inferUpQueryNodeTy(rightKeyE, jcl.s2, jElemT)
+    lKeyT = cg.inferUpQueryNodeTyMulti(leftKeyE, bindNames, bindTys)
+    hashKeyT = cg.stripOpt(cg.tc.stripFrozen(rKeyT))
+    if upIsFloatType(cg.stripOpt(cg.tc.stripFrozen(lKeyT))) { hashKeyT = "float" }
+    hmap = cg.emitGmapNew(hashKeyT, 0)
+
+    # Build phase on right source jSrcV
+    rip = cg.nextTmp()
+    cg.emitAlloca(rip + " = alloca i64")
+    cg.emit("store i64 0, ptr " + rip)
+    lbc = cg.nextLbl("uqhj_bc")
+    lbb = cg.nextLbl("uqhj_bb")
+    lbn = cg.nextLbl("uqhj_bn")
+    lbe = cg.nextLbl("uqhj_be")
+    cg.emit("br label %" + lbc)
+    cg.body.append(lbc + ":\n")
+    riv = cg.nextTmp()
+    cg.emit(riv + " = load i64, ptr " + rip)
+    rcm = cg.nextTmp()
+    cg.emit(rcm + " = icmp slt i64 " + riv + ", " + rightLen)
+    cg.emit("br i1 " + rcm + ", label %" + lbb + ", label %" + lbe)
+    cg.body.append(lbb + ":\n")
+    rep = cg.nextTmp()
+    cg.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+    rraw = cg.nextTmp()
+    cg.emit(rraw + " = load i64, ptr " + rep)
+    rev = cg.fromI64(rraw, jElemT)
+    cg.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+    cg.pushVarScope()
+    cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+    rkv = cg.emitExpr(rightKeyE)
+    rkTActual = cg.lastType
+    rkHas = cg.lastOptHasVal
+    cg.popVarScope()
+    if rkTActual.endsWith("?") {
+        rOk = rkHas
+        if rOk == "" || !cg.isPrimTy(cg.stripOpt(rkTActual)) {
+            rOk = cg.emitIsNonNil(rkv, cg.llvmTy(rkTActual))
+        }
+        lrOk = cg.nextLbl("uqhj_rok")
+        cg.emit("br i1 " + rOk + ", label %" + lrOk + ", label %" + lbn)
+        cg.body.append(lrOk + ":\n")
+    }
+    if hashKeyT == "float" && !upIsFloatType(cg.stripOpt(rkTActual)) {
+        rkv = cg.coerceFloat(rkv, rkTActual)
+    }
+    rk64 = cg.uqNormalizeKey64(rkv, hashKeyT)
+    bPtr = cg.nextTmp()
+    cg.emitAlloca(bPtr + " = alloca i64")
+    hasB = cg.nextTmp()
+    cg.emit(hasB + " = call i1 @up_gmap_has(i64 " + hmap + ", i64 " + rk64 + ")")
+    lOldB = cg.nextLbl("uqhj_ob")
+    lNewB = cg.nextLbl("uqhj_nb")
+    lPushB = cg.nextLbl("uqhj_pb")
+    cg.emit("br i1 " + hasB + ", label %" + lOldB + ", label %" + lNewB)
+    cg.body.append(lOldB + ":\n")
+    oldB = cg.nextTmp()
+    cg.emit(oldB + " = call i64 @up_gmap_get(i64 " + hmap + ", i64 " + rk64 + ")")
+    cg.emit("store i64 " + oldB + ", ptr " + bPtr)
+    cg.emit("br label %" + lPushB)
+    cg.body.append(lNewB + ":\n")
+    newB = cg.nextTmp()
+    cg.emit(newB + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+    ignB = cg.nextTmp()
+    cg.emit(ignB + " = call i64 @up_gmap_set(i64 " + hmap + ", i64 " + rk64 + ", i64 " + newB + ")")
+    cg.emit("store i64 " + newB + ", ptr " + bPtr)
+    cg.emit("br label %" + lPushB)
+    cg.body.append(lPushB + ":\n")
+    curB = cg.nextTmp()
+    cg.emit(curB + " = load i64, ptr " + bPtr)
+    bsl = cg.nextTmp()
+    cg.emit(bsl + " = call ptr @up_list_push_slot(i64 " + curB + ", i32 " + str(jcl.line) + ", i32 1)")
+    cg.emit("store i64 " + riv + ", ptr " + bsl)
+    cg.emit("br label %" + lbn)
+    cg.body.append(lbn + ":\n")
+    riv2 = cg.nextTmp()
+    cg.emit(riv2 + " = add i64 " + riv + ", 1")
+    cg.emit("store i64 " + riv2 + ", ptr " + rip)
+    cg.emit("br label %" + lbc)
+    cg.body.append(lbe + ":\n")
+
+    # Probe phase on left rows
+    lip = cg.nextTmp()
+    mpPtr = cg.nextTmp()
+    cg.emitAlloca(lip + " = alloca i64")
+    cg.emitAlloca(mpPtr + " = alloca i1")
+    cg.emit("store i64 0, ptr " + lip)
+    lpc = cg.nextLbl("uqhj_pc")
+    lpb = cg.nextLbl("uqhj_pb2")
+    lpa = cg.nextLbl("uqhj_pa")
+    lpn = cg.nextLbl("uqhj_pn")
+    lpe = cg.nextLbl("uqhj_pe")
+    cg.emit("br label %" + lpc)
+    cg.body.append(lpc + ":\n")
+    liv = cg.nextTmp()
+    cg.emit(liv + " = load i64, ptr " + lip)
+    lcm = cg.nextTmp()
+    cg.emit(lcm + " = icmp slt i64 " + liv + ", " + leftLen)
+    cg.emit("br i1 " + lcm + ", label %" + lpb + ", label %" + lpe)
+    cg.body.append(lpb + ":\n")
+    cg.emit("store i1 false, ptr " + mpPtr)
+    cg.pushVarScope()
+    cg.uqBindRowCols(liv, bindNames, bindTys, colVals, colHas, valPtrs, hasPtrs, qSc, jcl.line)
+    lkv = cg.emitExpr(leftKeyE)
+    lkTActual = cg.lastType
+    lkHas = cg.lastOptHasVal
+    if lkTActual.endsWith("?") {
+        lOk = lkHas
+        if lOk == "" || !cg.isPrimTy(cg.stripOpt(lkTActual)) {
+            lOk = cg.emitIsNonNil(lkv, cg.llvmTy(lkTActual))
+        }
+        llOk = cg.nextLbl("uqhj_lok")
+        cg.emit("br i1 " + lOk + ", label %" + llOk + ", label %" + lpa)
+        cg.body.append(llOk + ":\n")
+    }
+    if hashKeyT == "float" && !upIsFloatType(cg.stripOpt(lkTActual)) {
+        lkv = cg.coerceFloat(lkv, lkTActual)
+    }
+    lk64 = cg.uqNormalizeKey64(lkv, hashKeyT)
+    hit = cg.nextTmp()
+    cg.emit(hit + " = call i1 @up_gmap_has(i64 " + hmap + ", i64 " + lk64 + ")")
+    lHit = cg.nextLbl("uqhj_hit")
+    cg.emit("br i1 " + hit + ", label %" + lHit + ", label %" + lpa)
+    cg.body.append(lHit + ":\n")
+    bkt = cg.nextTmp()
+    cg.emit(bkt + " = call i64 @up_gmap_get(i64 " + hmap + ", i64 " + lk64 + ")")
+    blen = cg.nextTmp()
+    cg.emit(blen + " = call i64 @up_list_len(i64 " + bkt + ", i32 " + str(jcl.line) + ", i32 1)")
+    bip = cg.nextTmp()
+    cg.emitAlloca(bip + " = alloca i64")
+    cg.emit("store i64 0, ptr " + bip)
+    lbic = cg.nextLbl("uqhj_bic")
+    lbib = cg.nextLbl("uqhj_bib")
+    lbin = cg.nextLbl("uqhj_bin")
+    cg.emit("br label %" + lbic)
+    cg.body.append(lbic + ":\n")
+    biv = cg.nextTmp()
+    cg.emit(biv + " = load i64, ptr " + bip)
+    bicm = cg.nextTmp()
+    cg.emit(bicm + " = icmp slt i64 " + biv + ", " + blen)
+    cg.emit("br i1 " + bicm + ", label %" + lbib + ", label %" + lpa)
+    cg.body.append(lbib + ":\n")
+    bep = cg.nextTmp()
+    cg.emit(bep + " = call ptr @up_list_elem_ptr_8(i64 " + bkt + ", i64 " + biv + ", i32 " + str(jcl.line) + ", i32 1)")
+    ridx = cg.nextTmp()
+    cg.emit(ridx + " = load i64, ptr " + bep)
+    rep2 = cg.nextTmp()
+    cg.emit(rep2 + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + ridx + ", i32 " + str(jcl.line) + ", i32 1)")
+    rraw2 = cg.nextTmp()
+    cg.emit(rraw2 + " = load i64, ptr " + rep2)
+    if len(conjs) > 1 {
+        rev2 = cg.fromI64(rraw2, jElemT)
+        cg.emit("store " + jElemLT + " " + rev2 + ", ptr " + rValPtr)
+        cg.pushVarScope()
+        cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+        for ci in range(len(conjs)) {
+            if ci == eqIdx { continue }
+            cv = cg.emitCondBool(conjs[ci])
+            lCok = cg.nextLbl("uqhj_cok")
+            cg.emit("br i1 " + cv + ", label %" + lCok + ", label %" + lbin)
+            cg.body.append(lCok + ":\n")
+        }
+        cg.popVarScope()
+    }
+    cg.emit("store i1 true, ptr " + mpPtr)
+    cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, rraw2, "1", jcl.line)
+    cg.emit("br label %" + lbin)
+    cg.body.append(lbin + ":\n")
+    biv2 = cg.nextTmp()
+    cg.emit(biv2 + " = add i64 " + biv + ", 1")
+    cg.emit("store i64 " + biv2 + ", ptr " + bip)
+    cg.emit("br label %" + lbic)
+
+    cg.body.append(lpa + ":\n")
+    cg.uqClearRowOptHas(bindNames, colHas)
+    cg.popVarScope()
+    if isLeft {
+        wasM = cg.nextTmp()
+        cg.emit(wasM + " = load i1, ptr " + mpPtr)
+        lUnm = cg.nextLbl("uqhj_unm")
+        cg.emit("br i1 " + wasM + ", label %" + lpn + ", label %" + lUnm)
+        cg.body.append(lUnm + ":\n")
+        cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, "0", "0", jcl.line)
+        cg.emit("br label %" + lpn)
+    } else {
+        cg.emit("br label %" + lpn)
+    }
+    cg.body.append(lpn + ":\n")
+    liv2 = cg.nextTmp()
+    cg.emit(liv2 + " = add i64 " + liv + ", 1")
+    cg.emit("store i64 " + liv2 + ", ptr " + lip)
+    cg.emit("br label %" + lpc)
+    cg.body.append(lpe + ":\n")
+}
+
+func cgueUqEmitNestedJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, nextCols: List<str>, nextHas: List<str>, valPtrs: List<str>, hasPtrs: List<str>, rValPtr: str, jSrcV: str, jElemT: str, jElemLT: str, isLeft: bool, isCross: bool, leftLen: str, rightLen: str, qSc: str) -> nil {
+    # Cross join or non-equi nested-loop join
+    lip = cg.nextTmp()
+    rip = cg.nextTmp()
+    mpPtr = cg.nextTmp()
+    cg.emitAlloca(lip + " = alloca i64")
+    cg.emitAlloca(rip + " = alloca i64")
+    cg.emitAlloca(mpPtr + " = alloca i1")
+    cg.emit("store i64 0, ptr " + lip)
+    lpc = cg.nextLbl("uqnl_lc")
+    lpb = cg.nextLbl("uqnl_lb")
+    lrc = cg.nextLbl("uqnl_rc")
+    lrb = cg.nextLbl("uqnl_rb")
+    lrn = cg.nextLbl("uqnl_rn")
+    lpa = cg.nextLbl("uqnl_la")
+    lpn = cg.nextLbl("uqnl_ln")
+    lpe = cg.nextLbl("uqnl_le")
+    cg.emit("br label %" + lpc)
+    cg.body.append(lpc + ":\n")
+    liv = cg.nextTmp()
+    cg.emit(liv + " = load i64, ptr " + lip)
+    lcm = cg.nextTmp()
+    cg.emit(lcm + " = icmp slt i64 " + liv + ", " + leftLen)
+    cg.emit("br i1 " + lcm + ", label %" + lpb + ", label %" + lpe)
+    cg.body.append(lpb + ":\n")
+    cg.emit("store i1 false, ptr " + mpPtr)
+    cg.emit("store i64 0, ptr " + rip)
+    cg.pushVarScope()
+    cg.uqBindRowCols(liv, bindNames, bindTys, colVals, colHas, valPtrs, hasPtrs, qSc, jcl.line)
+    cg.emit("br label %" + lrc)
+    cg.body.append(lrc + ":\n")
+    riv = cg.nextTmp()
+    cg.emit(riv + " = load i64, ptr " + rip)
+    rcm = cg.nextTmp()
+    cg.emit(rcm + " = icmp slt i64 " + riv + ", " + rightLen)
+    cg.emit("br i1 " + rcm + ", label %" + lrb + ", label %" + lpa)
+    cg.body.append(lrb + ":\n")
+    rep = cg.nextTmp()
+    cg.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+    rraw = cg.nextTmp()
+    cg.emit(rraw + " = load i64, ptr " + rep)
+    if !isCross && jcl.b >= 0 {
+        rev = cg.fromI64(rraw, jElemT)
+        cg.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+        cg.pushVarScope()
+        cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+        cv = cg.emitCondBool(jcl.b)
+        cg.popVarScope()
+        lOk = cg.nextLbl("uqnl_ok")
+        cg.emit("br i1 " + cv + ", label %" + lOk + ", label %" + lrn)
+        cg.body.append(lOk + ":\n")
+    }
+    cg.emit("store i1 true, ptr " + mpPtr)
+    cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, rraw, "1", jcl.line)
+    cg.emit("br label %" + lrn)
+    cg.body.append(lrn + ":\n")
+    riv2 = cg.nextTmp()
+    cg.emit(riv2 + " = add i64 " + riv + ", 1")
+    cg.emit("store i64 " + riv2 + ", ptr " + rip)
+    cg.emit("br label %" + lrc)
+    cg.body.append(lpa + ":\n")
+    cg.uqClearRowOptHas(bindNames, colHas)
+    cg.popVarScope()
+    if isLeft {
+        wasM = cg.nextTmp()
+        cg.emit(wasM + " = load i1, ptr " + mpPtr)
+        lUnm = cg.nextLbl("uqnl_unm")
+        cg.emit("br i1 " + wasM + ", label %" + lpn + ", label %" + lUnm)
+        cg.body.append(lUnm + ":\n")
+        cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, "0", "0", jcl.line)
+        cg.emit("br label %" + lpn)
+    } else {
+        cg.emit("br label %" + lpn)
+    }
+    cg.body.append(lpn + ":\n")
+    liv2 = cg.nextTmp()
+    cg.emit(liv2 + " = add i64 " + liv + ", 1")
+    cg.emit("store i64 " + liv2 + ", ptr " + lip)
+    cg.emit("br label %" + lpc)
+    cg.body.append(lpe + ":\n")
+}
+
+
+func cgueUqEmitMergeSort(cg: Codegen, rowCount: str, keyCols: List<str>, keyHasCols: List<str>, keyTys: List<str>, keyDirs: List<str>, qSc: str, ln: int)  -> str {
+    # Stable O(N log N) bottom-up merge sort returning index permutation List<i64> in qSc
+    idxA = cg.nextTmp()
+    idxB = cg.nextTmp()
+    cg.emit(idxA + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(ln) + ", i32 1)")
+    cg.emit(idxB + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(ln) + ", i32 1)")
+    ip = cg.nextTmp()
+    cg.emitAlloca(ip + " = alloca i64")
+    cg.emit("store i64 0, ptr " + ip)
+    lic = cg.nextLbl("uqms_ic")
+    lib = cg.nextLbl("uqms_ib")
+    lie = cg.nextLbl("uqms_ie")
+    cg.emit("br label %" + lic)
+    cg.body.append(lic + ":\n")
+    iv = cg.nextTmp()
+    cg.emit(iv + " = load i64, ptr " + ip)
+    icm = cg.nextTmp()
+    cg.emit(icm + " = icmp slt i64 " + iv + ", " + rowCount)
+    cg.emit("br i1 " + icm + ", label %" + lib + ", label %" + lie)
+    cg.body.append(lib + ":\n")
+    pa = cg.nextTmp()
+    pb = cg.nextTmp()
+    cg.emit(pa + " = call ptr @up_list_push_slot(i64 " + idxA + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit("store i64 " + iv + ", ptr " + pa)
+    cg.emit(pb + " = call ptr @up_list_push_slot(i64 " + idxB + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit("store i64 " + iv + ", ptr " + pb)
+    ivn = cg.nextTmp()
+    cg.emit(ivn + " = add i64 " + iv + ", 1")
+    cg.emit("store i64 " + ivn + ", ptr " + ip)
+    cg.emit("br label %" + lic)
+    cg.body.append(lie + ":\n")
+
+    srcPtr = cg.nextTmp()
+    dstPtr = cg.nextTmp()
+    wPtr = cg.nextTmp()
+    loPtr = cg.nextTmp()
+    lPtr = cg.nextTmp()
+    rPtr = cg.nextTmp()
+    kPtr = cg.nextTmp()
+    cg.emitAlloca(srcPtr + " = alloca i64")
+    cg.emitAlloca(dstPtr + " = alloca i64")
+    cg.emitAlloca(wPtr + " = alloca i64")
+    cg.emitAlloca(loPtr + " = alloca i64")
+    cg.emitAlloca(lPtr + " = alloca i64")
+    cg.emitAlloca(rPtr + " = alloca i64")
+    cg.emitAlloca(kPtr + " = alloca i64")
+    cg.emit("store i64 " + idxA + ", ptr " + srcPtr)
+    cg.emit("store i64 " + idxB + ", ptr " + dstPtr)
+    cg.emit("store i64 1, ptr " + wPtr)
+
+    lwc = cg.nextLbl("uqms_wc")
+    lwb = cg.nextLbl("uqms_wb")
+    lrc = cg.nextLbl("uqms_rc")
+    lrb = cg.nextLbl("uqms_rb")
+    lmc = cg.nextLbl("uqms_mc")
+    lmb = cg.nextLbl("uqms_mb")
+    lTakeL = cg.nextLbl("uqms_tl")
+    lTakeR = cg.nextLbl("uqms_tr")
+    lNextK = cg.nextLbl("uqms_nk")
+    lRunN = cg.nextLbl("uqms_rn")
+    lSwap = cg.nextLbl("uqms_sw")
+    lDone = cg.nextLbl("uqms_dn")
+
+    cg.emit("br label %" + lwc)
+    cg.body.append(lwc + ":\n")
+    wv = cg.nextTmp()
+    cg.emit(wv + " = load i64, ptr " + wPtr)
+    wcm = cg.nextTmp()
+    cg.emit(wcm + " = icmp slt i64 " + wv + ", " + rowCount)
+    cg.emit("br i1 " + wcm + ", label %" + lwb + ", label %" + lDone)
+    cg.body.append(lwb + ":\n")
+    curSrc = cg.nextTmp()
+    curDst = cg.nextTmp()
+    cg.emit(curSrc + " = load i64, ptr " + srcPtr)
+    cg.emit(curDst + " = load i64, ptr " + dstPtr)
+    cg.emit("store i64 0, ptr " + loPtr)
+    cg.emit("br label %" + lrc)
+
+    cg.body.append(lrc + ":\n")
+    lo = cg.nextTmp()
+    cg.emit(lo + " = load i64, ptr " + loPtr)
+    locm = cg.nextTmp()
+    cg.emit(locm + " = icmp slt i64 " + lo + ", " + rowCount)
+    cg.emit("br i1 " + locm + ", label %" + lrb + ", label %" + lSwap)
+    cg.body.append(lrb + ":\n")
+    mid0 = cg.nextTmp()
+    midLt = cg.nextTmp()
+    mid = cg.nextTmp()
+    cg.emit(mid0 + " = add i64 " + lo + ", " + wv)
+    cg.emit(midLt + " = icmp slt i64 " + mid0 + ", " + rowCount)
+    cg.emit(mid + " = select i1 " + midLt + ", i64 " + mid0 + ", i64 " + rowCount)
+    w2 = cg.nextTmp()
+    hi0 = cg.nextTmp()
+    hiLt = cg.nextTmp()
+    hi = cg.nextTmp()
+    cg.emit(w2 + " = shl i64 " + wv + ", 1")
+    cg.emit(hi0 + " = add i64 " + lo + ", " + w2)
+    cg.emit(hiLt + " = icmp slt i64 " + hi0 + ", " + rowCount)
+    cg.emit(hi + " = select i1 " + hiLt + ", i64 " + hi0 + ", i64 " + rowCount)
+    cg.emit("store i64 " + lo + ", ptr " + lPtr)
+    cg.emit("store i64 " + mid + ", ptr " + rPtr)
+    cg.emit("store i64 " + lo + ", ptr " + kPtr)
+    cg.emit("br label %" + lmc)
+
+    cg.body.append(lmc + ":\n")
+    kv = cg.nextTmp()
+    cg.emit(kv + " = load i64, ptr " + kPtr)
+    kcm = cg.nextTmp()
+    cg.emit(kcm + " = icmp slt i64 " + kv + ", " + hi)
+    cg.emit("br i1 " + kcm + ", label %" + lmb + ", label %" + lRunN)
+    cg.body.append(lmb + ":\n")
+    lv = cg.nextTmp()
+    rv = cg.nextTmp()
+    cg.emit(lv + " = load i64, ptr " + lPtr)
+    cg.emit(rv + " = load i64, ptr " + rPtr)
+    lHas = cg.nextTmp()
+    rHas = cg.nextTmp()
+    cg.emit(lHas + " = icmp slt i64 " + lv + ", " + mid)
+    cg.emit(rHas + " = icmp slt i64 " + rv + ", " + hi)
+    bothHas = cg.nextTmp()
+    lBoth = cg.nextLbl("uqms_bth")
+    lOne = cg.nextLbl("uqms_one")
+    cg.emit(bothHas + " = and i1 " + lHas + ", " + rHas)
+    cg.emit("br i1 " + bothHas + ", label %" + lBoth + ", label %" + lOne)
+    cg.body.append(lOne + ":\n")
+    cg.emit("br i1 " + lHas + ", label %" + lTakeL + ", label %" + lTakeR)
+
+    return cgueUqEmitMergeCompareAndCopy(cg, keyCols, keyHasCols, keyTys, keyDirs, qSc, ln, srcPtr, dstPtr, wPtr, loPtr, lPtr, rPtr, kPtr, curSrc, curDst, wv, w2, lo, lv, rv, kv, lwc, lrc, lmc, lBoth, lTakeL, lTakeR, lNextK, lRunN, lSwap, lDone)
+}
+
+func cgueUqEmitMergeCompareAndCopy(cg: Codegen, keyCols: List<str>, keyHasCols: List<str>, keyTys: List<str>, keyDirs: List<str>, qSc: str, ln: int, srcPtr: str, dstPtr: str, wPtr: str, loPtr: str, lPtr: str, rPtr: str, kPtr: str, curSrc: str, curDst: str, wv: str, w2: str, lo: str, lv: str, rv: str, kv: str, lwc: str, lrc: str, lmc: str, lBoth: str, lTakeL: str, lTakeR: str, lNextK: str, lRunN: str, lSwap: str, lDone: str) -> str {
+    cg.body.append(lBoth + ":\n")
+    # Load row indices ia = curSrc[lv], ib = curSrc[rv]
+    iap = cg.nextTmp()
+    ibp = cg.nextTmp()
+    ia = cg.nextTmp()
+    ib = cg.nextTmp()
+    cg.emit(iap + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + lv + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit(ibp + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + rv + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit(ia + " = load i64, ptr " + iap)
+    cg.emit(ib + " = load i64, ptr " + ibp)
+
+    # Lexicographic multi-key comparison (stable: ties take left!)
+    for ki in range(len(keyCols)) {
+        kt = keyTys[ki]
+        kBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(kt)))
+        isDesc = keyDirs[ki] == "desc"
+        lNextKey = lTakeL
+        if ki + 1 < len(keyCols) { lNextKey = cg.nextLbl("uqms_k") }
+
+        # Handle optional nil ordering first if key is optional
+        if kt.endsWith("?") {
+            ha = ""
+            hb = ""
+            if keyHasCols[ki] != "" {
+                hap = cg.nextTmp()
+                hbp = cg.nextTmp()
+                ha64 = cg.nextTmp()
+                hb64 = cg.nextTmp()
+                ha = cg.nextTmp()
+                hb = cg.nextTmp()
+                cg.emit(hap + " = call ptr @up_list_elem_ptr_8(i64 " + keyHasCols[ki] + ", i64 " + ia + ", i32 " + str(ln) + ", i32 1)")
+                cg.emit(hbp + " = call ptr @up_list_elem_ptr_8(i64 " + keyHasCols[ki] + ", i64 " + ib + ", i32 " + str(ln) + ", i32 1)")
+                cg.emit(ha64 + " = load i64, ptr " + hap)
+                cg.emit(hb64 + " = load i64, ptr " + hbp)
+                cg.emit(ha + " = icmp ne i64 " + ha64 + ", 0")
+                cg.emit(hb + " = icmp ne i64 " + hb64 + ", 0")
+            } else {
+                kap0 = cg.nextTmp()
+                kbp0 = cg.nextTmp()
+                ka0 = cg.nextTmp()
+                kb0 = cg.nextTmp()
+                ha = cg.nextTmp()
+                hb = cg.nextTmp()
+                cg.emit(kap0 + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ia + ", i32 " + str(ln) + ", i32 1)")
+                cg.emit(kbp0 + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ib + ", i32 " + str(ln) + ", i32 1)")
+                cg.emit(ka0 + " = load i64, ptr " + kap0)
+                cg.emit(kb0 + " = load i64, ptr " + kbp0)
+                cg.emit(ha + " = icmp ne i64 " + ka0 + ", 0")
+                cg.emit(hb + " = icmp ne i64 " + kb0 + ", 0")
+            }
+            bothNil = cg.nextTmp()
+            na = cg.nextTmp()
+            nb = cg.nextTmp()
+            cg.emit(na + " = xor i1 " + ha + ", true")
+            cg.emit(nb + " = xor i1 " + hb + ", true")
+            cg.emit(bothNil + " = and i1 " + na + ", " + nb)
+            lNotBothNil = cg.nextLbl("uqms_nbn")
+            cg.emit("br i1 " + bothNil + ", label %" + lNextKey + ", label %" + lNotBothNil)
+            cg.body.append(lNotBothNil + ":\n")
+            aNilOnly = cg.nextTmp()
+            lChkBNil = cg.nextLbl("uqms_cbn")
+            cg.emit(aNilOnly + " = and i1 " + na + ", " + hb)
+            if isDesc { cg.emit("br i1 " + aNilOnly + ", label %" + lTakeR + ", label %" + lChkBNil) }
+            else { cg.emit("br i1 " + aNilOnly + ", label %" + lTakeL + ", label %" + lChkBNil) }
+            cg.body.append(lChkBNil + ":\n")
+            bNilOnly = cg.nextTmp()
+            lBothPres = cg.nextLbl("uqms_bpr")
+            cg.emit(bNilOnly + " = and i1 " + ha + ", " + nb)
+            if isDesc { cg.emit("br i1 " + bNilOnly + ", label %" + lTakeL + ", label %" + lBothPres) }
+            else { cg.emit("br i1 " + bNilOnly + ", label %" + lTakeR + ", label %" + lBothPres) }
+            cg.body.append(lBothPres + ":\n")
+        }
+
+        kap = cg.nextTmp()
+        kbp = cg.nextTmp()
+        ka = cg.nextTmp()
+        kb = cg.nextTmp()
+        cg.emit(kap + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ia + ", i32 " + str(ln) + ", i32 1)")
+        cg.emit(kbp + " = call ptr @up_list_elem_ptr_8(i64 " + keyCols[ki] + ", i64 " + ib + ", i32 " + str(ln) + ", i32 1)")
+        cg.emit(ka + " = load i64, ptr " + kap)
+        cg.emit(kb + " = load i64, ptr " + kbp)
+        aWins = cg.nextTmp()
+        bWins = cg.nextTmp()
+        lChkB = cg.nextLbl("uqms_cb")
+        if kBase == "str" {
+            sa = cg.nextTmp()
+            sb2 = cg.nextTmp()
+            scmp = cg.nextTmp()
+            cg.emit(sa + " = inttoptr i64 " + ka + " to ptr")
+            cg.emit(sb2 + " = inttoptr i64 " + kb + " to ptr")
+            cg.emit(scmp + " = call i32 @strcmp(ptr " + sa + ", ptr " + sb2 + ")")
+            if isDesc {
+                cg.emit(aWins + " = icmp sgt i32 " + scmp + ", 0")
+                cg.emit(bWins + " = icmp slt i32 " + scmp + ", 0")
+            } else {
+                cg.emit(aWins + " = icmp slt i32 " + scmp + ", 0")
+                cg.emit(bWins + " = icmp sgt i32 " + scmp + ", 0")
+            }
+        } else if upIsFloatType(kBase) {
+            fa = cg.nextTmp()
+            fb = cg.nextTmp()
+            cg.emit(fa + " = bitcast i64 " + ka + " to double")
+            cg.emit(fb + " = bitcast i64 " + kb + " to double")
+            if isDesc {
+                cg.emit(aWins + " = fcmp ogt double " + fa + ", " + fb)
+                cg.emit(bWins + " = fcmp olt double " + fa + ", " + fb)
+            } else {
+                cg.emit(aWins + " = fcmp olt double " + fa + ", " + fb)
+                cg.emit(bWins + " = fcmp ogt double " + fa + ", " + fb)
+            }
+        } else {
+            if isDesc {
+                cg.emit(aWins + " = icmp sgt i64 " + ka + ", " + kb)
+                cg.emit(bWins + " = icmp slt i64 " + ka + ", " + kb)
+            } else {
+                cg.emit(aWins + " = icmp slt i64 " + ka + ", " + kb)
+                cg.emit(bWins + " = icmp sgt i64 " + ka + ", " + kb)
+            }
+        }
+        cg.emit("br i1 " + aWins + ", label %" + lTakeL + ", label %" + lChkB)
+        cg.body.append(lChkB + ":\n")
+        cg.emit("br i1 " + bWins + ", label %" + lTakeR + ", label %" + lNextKey)
+        if ki + 1 < len(keyCols) {
+            cg.body.append(lNextKey + ":\n")
+        }
+    }
+
+    cg.body.append(lTakeL + ":\n")
+    lvp = cg.nextTmp()
+    lvVal = cg.nextTmp()
+    dkpL = cg.nextTmp()
+    cg.emit(lvp + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + lv + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit(lvVal + " = load i64, ptr " + lvp)
+    cg.emit(dkpL + " = call ptr @up_list_elem_ptr_8(i64 " + curDst + ", i64 " + kv + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit("store i64 " + lvVal + ", ptr " + dkpL)
+    lvN = cg.nextTmp()
+    cg.emit(lvN + " = add i64 " + lv + ", 1")
+    cg.emit("store i64 " + lvN + ", ptr " + lPtr)
+    cg.emit("br label %" + lNextK)
+
+    cg.body.append(lTakeR + ":\n")
+    rvp = cg.nextTmp()
+    rvVal = cg.nextTmp()
+    dkpR = cg.nextTmp()
+    cg.emit(rvp + " = call ptr @up_list_elem_ptr_8(i64 " + curSrc + ", i64 " + rv + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit(rvVal + " = load i64, ptr " + rvp)
+    cg.emit(dkpR + " = call ptr @up_list_elem_ptr_8(i64 " + curDst + ", i64 " + kv + ", i32 " + str(ln) + ", i32 1)")
+    cg.emit("store i64 " + rvVal + ", ptr " + dkpR)
+    rvN = cg.nextTmp()
+    cg.emit(rvN + " = add i64 " + rv + ", 1")
+    cg.emit("store i64 " + rvN + ", ptr " + rPtr)
+    cg.emit("br label %" + lNextK)
+
+    cg.body.append(lNextK + ":\n")
+    kvN = cg.nextTmp()
+    cg.emit(kvN + " = add i64 " + kv + ", 1")
+    cg.emit("store i64 " + kvN + ", ptr " + kPtr)
+    cg.emit("br label %" + lmc)
+
+    cg.body.append(lRunN + ":\n")
+    loN = cg.nextTmp()
+    cg.emit(loN + " = add i64 " + lo + ", " + w2)
+    cg.emit("store i64 " + loN + ", ptr " + loPtr)
+    cg.emit("br label %" + lrc)
+
+    cg.body.append(lSwap + ":\n")
+    cg.emit("store i64 " + curDst + ", ptr " + srcPtr)
+    cg.emit("store i64 " + curSrc + ", ptr " + dstPtr)
+    wN = cg.nextTmp()
+    cg.emit(wN + " = shl i64 " + wv + ", 1")
+    cg.emit("store i64 " + wN + ", ptr " + wPtr)
+    cg.emit("br label %" + lwc)
+
+    cg.body.append(lDone + ":\n")
+    finalIdx = cg.nextTmp()
+    cg.emit(finalIdx + " = load i64, ptr " + srcPtr)
+    return finalIdx
+}
+
+
+
+func cgueEmitStageGroupHaving(cg: Codegen, n: Node, elemT: str, groupNodeId: int, havingNodeId: int, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, qSc: str) -> List<List<str>> {
+    gcl = cg.p.nodes[groupNodeId]
+    gKeyT = cg.inferUpQueryNodeTyMulti(gcl.b, bindNames, bindTys)
+    gItemT = elemT
+    if gcl.a >= 0 { gItemT = cg.inferUpQueryNodeTyMulti(gcl.a, bindNames, bindTys) }
+    gMap = cg.emitGmapNew(gKeyT, 0)
+    grpHandles = cg.nextTmp()
+    cg.emit(grpHandles + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+
+    gValPtrs = List<str>()
+    gHasPtrs = List<str>()
+    for bi in range(len(bindNames)) {
+        vp = cg.nextTmp()
+        cg.emitAlloca(vp + " = alloca " + cg.llvmTy(bindTys[bi]))
+        gValPtrs.push(vp)
+        if colHas[bi] != "" {
+            hp = cg.nextTmp()
+            cg.emitAlloca(hp + " = alloca i1")
+            gHasPtrs.push(hp)
+        } else {
+            gHasPtrs.push("")
+        }
+    }
+    gLen = cg.nextTmp()
+    cg.emit(gLen + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(gcl.line) + ", i32 1)")
+    gip = cg.nextTmp()
+    gItPtr = cg.nextTmp()
+    cg.emitAlloca(gip + " = alloca i64")
+    cg.emitAlloca(gItPtr + " = alloca i64")
+    cg.emit("store i64 0, ptr " + gip)
+    lgc = cg.nextLbl("uqg_c")
+    lgb = cg.nextLbl("uqg_b")
+    lge = cg.nextLbl("uqg_e")
+    cg.emit("br label %" + lgc)
+    cg.body.append(lgc + ":\n")
+    giv = cg.nextTmp()
+    cg.emit(giv + " = load i64, ptr " + gip)
+    gcm = cg.nextTmp()
+    cg.emit(gcm + " = icmp slt i64 " + giv + ", " + gLen)
+    cg.emit("br i1 " + gcm + ", label %" + lgb + ", label %" + lge)
+    cg.body.append(lgb + ":\n")
+    cg.pushVarScope()
+    cg.uqBindRowCols(giv, bindNames, bindTys, colVals, colHas, gValPtrs, gHasPtrs, qSc, gcl.line)
+    kv = cg.emitExpr(gcl.b)
+    k64 = cg.uqNormalizeKey64(kv, gKeyT)
+    i64v = ""
+    if gcl.a >= 0 {
+        ivE = cg.emitExpr(gcl.a)
+        i64v = cg.toI64(ivE, cg.lastType)
+    } else {
+        p0 = cg.nextTmp()
+        cg.emit(p0 + " = call ptr @up_list_elem_ptr_8(i64 " + colVals[0] + ", i64 " + giv + ", i32 " + str(gcl.line) + ", i32 1)")
+        i64v = cg.nextTmp()
+        cg.emit(i64v + " = load i64, ptr " + p0)
+    }
+    cg.uqClearRowOptHas(bindNames, colHas)
+    cg.popVarScope()
+
+    hasG = cg.nextTmp()
+    cg.emit(hasG + " = call i1 @up_gmap_has(i64 " + gMap + ", i64 " + k64 + ")")
+    lOldG = cg.nextLbl("uqg_og")
+    lNewG = cg.nextLbl("uqg_ng")
+    lAddG = cg.nextLbl("uqg_ag")
+    cg.emit("br i1 " + hasG + ", label %" + lOldG + ", label %" + lNewG)
+    cg.body.append(lOldG + ":\n")
+    oldItL = cg.nextTmp()
+    cg.emit(oldItL + " = call i64 @up_gmap_get(i64 " + gMap + ", i64 " + k64 + ")")
+    cg.emit("store i64 " + oldItL + ", ptr " + gItPtr)
+    cg.emit("br label %" + lAddG)
+    cg.body.append(lNewG + ":\n")
+    newItL = cg.nextTmp()
+    cg.emit(newItL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+    grpObj = cg.nextTmp()
+    cg.emit(grpObj + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+    gs0 = cg.nextTmp()
+    gs1 = cg.nextTmp()
+    cg.emit(gs0 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+    cg.emit("store i64 " + k64 + ", ptr " + gs0)
+    cg.emit(gs1 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+    cg.emit("store i64 " + newItL + ", ptr " + gs1)
+    ghs = cg.nextTmp()
+    cg.emit(ghs + " = call ptr @up_list_push_slot(i64 " + grpHandles + ", i32 " + str(gcl.line) + ", i32 1)")
+    cg.emit("store i64 " + grpObj + ", ptr " + ghs)
+    ignG = cg.nextTmp()
+    cg.emit(ignG + " = call i64 @up_gmap_set(i64 " + gMap + ", i64 " + k64 + ", i64 " + newItL + ")")
+    cg.emit("store i64 " + newItL + ", ptr " + gItPtr)
+    cg.emit("br label %" + lAddG)
+    cg.body.append(lAddG + ":\n")
+    curItL = cg.nextTmp()
+    cg.emit(curItL + " = load i64, ptr " + gItPtr)
+    isl = cg.nextTmp()
+    cg.emit(isl + " = call ptr @up_list_push_slot(i64 " + curItL + ", i32 " + str(gcl.line) + ", i32 1)")
+    cg.emit("store i64 " + i64v + ", ptr " + isl)
+    giv2 = cg.nextTmp()
+    cg.emit(giv2 + " = add i64 " + giv + ", 1")
+    cg.emit("store i64 " + giv2 + ", ptr " + gip)
+    cg.emit("br label %" + lgc)
+    cg.body.append(lge + ":\n")
+
+    grpTy = "UpQueryGroup<" + gKeyT + "," + gItemT + ">"
+    bindNames = List<str>()
+    bindTys = List<str>()
+    colVals = List<str>()
+    colHas = List<str>()
+    bindNames.push(gcl.s2)
+    bindTys.push(grpTy)
+    colVals.push(grpHandles)
+    colHas.push("")
+
+    # Optional HAVING filter on groups
+    if havingNodeId >= 0 {
+        hcl = cg.p.nodes[havingNodeId]
+        if hcl.a >= 0 {
+            havL = cg.nextTmp()
+            cg.emit(havL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(hcl.line) + ", i32 1)")
+            hLen = cg.nextTmp()
+            cg.emit(hLen + " = call i64 @up_list_len(i64 " + grpHandles + ", i32 " + str(hcl.line) + ", i32 1)")
+            hip = cg.nextTmp()
+            gvp = cg.nextTmp()
+            cg.emitAlloca(hip + " = alloca i64")
+            cg.emitAlloca(gvp + " = alloca i64")
+            cg.emit("store i64 0, ptr " + hip)
+            lhc = cg.nextLbl("uqh_c")
+            lhb = cg.nextLbl("uqh_b")
+            lhp = cg.nextLbl("uqh_p")
+            lhn = cg.nextLbl("uqh_n")
+            lhe = cg.nextLbl("uqh_e")
+            cg.emit("br label %" + lhc)
+            cg.body.append(lhc + ":\n")
+            hiv = cg.nextTmp()
+            cg.emit(hiv + " = load i64, ptr " + hip)
+            hcm = cg.nextTmp()
+            cg.emit(hcm + " = icmp slt i64 " + hiv + ", " + hLen)
+            cg.emit("br i1 " + hcm + ", label %" + lhb + ", label %" + lhe)
+            cg.body.append(lhb + ":\n")
+            hep = cg.nextTmp()
+            cg.emit(hep + " = call ptr @up_list_elem_ptr_8(i64 " + grpHandles + ", i64 " + hiv + ", i32 " + str(hcl.line) + ", i32 1)")
+            ghv = cg.nextTmp()
+            cg.emit(ghv + " = load i64, ptr " + hep)
+            cg.emit("store i64 " + ghv + ", ptr " + gvp)
+            cg.pushVarScope()
+            cg.bindVar(gcl.s2, gvp, grpTy, qSc)
+            hCond = cg.emitCondBool(hcl.a)
+            cg.popVarScope()
+            cg.emit("br i1 " + hCond + ", label %" + lhp + ", label %" + lhn)
+            cg.body.append(lhp + ":\n")
+            hps = cg.nextTmp()
+            cg.emit(hps + " = call ptr @up_list_push_slot(i64 " + havL + ", i32 " + str(hcl.line) + ", i32 1)")
+            cg.emit("store i64 " + ghv + ", ptr " + hps)
+            cg.emit("br label %" + lhn)
+            cg.body.append(lhn + ":\n")
+            hiv2 = cg.nextTmp()
+            cg.emit(hiv2 + " = add i64 " + hiv + ", 1")
+            cg.emit("store i64 " + hiv2 + ", ptr " + hip)
+            cg.emit("br label %" + lhc)
+            cg.body.append(lhe + ":\n")
+            colVals[0] = havL
+        }
+    }
+    outG = List<List<str>>()
+    outG.push(bindNames)
+    outG.push(bindTys)
+    outG.push(colVals)
+    outG.push(colHas)
+    return outG
+}
+
+func cgueEmitStageOrderBy(cg: Codegen, n: Node, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, orderNodes: List<int>, qSc: str) -> List<str> {
+    # Stage 3: Multi-key ORDER BY (O(N log N) stable merge sort)
+    rowCount = cg.nextTmp()
+    cg.emit(rowCount + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(n.line) + ", i32 1)")
+
+    ordExprs = List<int>()
+    ordDirs = List<str>()
+    if len(orderNodes) > 0 {
+        for oi in range(len(orderNodes)) {
+            ocl = cg.p.nodes[orderNodes[oi]]
+            ordExprs.push(ocl.a)
+            ordDirs.push(ocl.s2)
+        }
+    } else if len(n.kids) >= 1 && n.kids[0] >= 0 {
+        ordExprs.push(n.kids[0])
+        ordDirs.push(n.s2)
+    }
+
+    sortedIdx = ""
+    if len(ordExprs) > 0 {
+        keyCols = List<str>()
+        keyHasCols = List<str>()
+        keyTys = List<str>()
+        for oi in range(len(ordExprs)) {
+            kt = cg.inferUpQueryNodeTyMulti(ordExprs[oi], bindNames, bindTys)
+            keyTys.push(kt)
+            kc = cg.nextTmp()
+            cg.emit(kc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+            keyCols.push(kc)
+            if kt.endsWith("?") && cg.isPrimTy(cg.stripOpt(kt)) {
+                khc = cg.nextTmp()
+                cg.emit(khc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+                keyHasCols.push(khc)
+            } else {
+                keyHasCols.push("")
+            }
+        }
+        oValPtrs = List<str>()
+        oHasPtrs = List<str>()
+        for bi in range(len(bindNames)) {
+            vp = cg.nextTmp()
+            cg.emitAlloca(vp + " = alloca " + cg.llvmTy(bindTys[bi]))
+            oValPtrs.push(vp)
+            if colHas[bi] != "" {
+                hp = cg.nextTmp()
+                cg.emitAlloca(hp + " = alloca i1")
+                oHasPtrs.push(hp)
+            } else {
+                oHasPtrs.push("")
+            }
+        }
+        oip = cg.nextTmp()
+        cg.emitAlloca(oip + " = alloca i64")
+        cg.emit("store i64 0, ptr " + oip)
+        loc = cg.nextLbl("uqok_c")
+        lob = cg.nextLbl("uqok_b")
+        loe = cg.nextLbl("uqok_e")
+        cg.emit("br label %" + loc)
+        cg.body.append(loc + ":\n")
+        oiv = cg.nextTmp()
+        cg.emit(oiv + " = load i64, ptr " + oip)
+        ocm = cg.nextTmp()
+        cg.emit(ocm + " = icmp slt i64 " + oiv + ", " + rowCount)
+        cg.emit("br i1 " + ocm + ", label %" + lob + ", label %" + loe)
+        cg.body.append(lob + ":\n")
+        cg.pushVarScope()
+        cg.uqBindRowCols(oiv, bindNames, bindTys, colVals, colHas, oValPtrs, oHasPtrs, qSc, n.line)
+        for oi in range(len(ordExprs)) {
+            kv = cg.emitExpr(ordExprs[oi])
+            ktA = cg.lastType
+            kHas = cg.lastOptHasVal
+            k64 = cg.toI64(kv, ktA)
+            ksl = cg.nextTmp()
+            cg.emit(ksl + " = call ptr @up_list_push_slot(i64 " + keyCols[oi] + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store i64 " + k64 + ", ptr " + ksl)
+            if keyHasCols[oi] != "" {
+                h64 = "1"
+                if kHas != "" {
+                    hz = cg.nextTmp()
+                    cg.emit(hz + " = zext i1 " + kHas + " to i64")
+                    h64 = hz
+                }
+                khsl = cg.nextTmp()
+                cg.emit(khsl + " = call ptr @up_list_push_slot(i64 " + keyHasCols[oi] + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit("store i64 " + h64 + ", ptr " + khsl)
+            }
+        }
+        cg.uqClearRowOptHas(bindNames, colHas)
+        cg.popVarScope()
+        oiv2 = cg.nextTmp()
+        cg.emit(oiv2 + " = add i64 " + oiv + ", 1")
+        cg.emit("store i64 " + oiv2 + ", ptr " + oip)
+        cg.emit("br label %" + loc)
+        cg.body.append(loe + ":\n")
+
+        sortedIdx = cg.uqEmitMergeSort(rowCount, keyCols, keyHasCols, keyTys, ordDirs, qSc, n.line)
+    }
+
+    outO = List<str>()
+    outO.push(rowCount)
+    outO.push(sortedIdx)
+    return outO
+}
+
+func cgueEmitStageSelect(cg: Codegen, n: Node, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, rowCount: str, sortedIdx: str, isDist: bool, skipE: int, skipV: str, takeE: int, takeV: str, outerSc: str, qSc: str, savedCurScope: str) -> str {
+    # Stage 4: SELECT + DISTINCT + SKIP + TAKE -> outList (allocated in outerSc!)
+    selT = cg.inferUpQueryNodeTyMulti(n.c, bindNames, bindTys)
+    selK = cg.elemKind(selT)
+    outList = cg.nextTmp()
+    cg.emit(outList + " = call i64 @up_list_new(i32 " + outerSc + ", i64 0, i64 8, i8 " + str(selK) + ", i32 " + str(n.line) + ", i32 1)")
+
+    seenSet = ""
+    if isDist { seenSet = cg.emitGmapNew(selT, 0) }
+
+    sValPtrs = List<str>()
+    sHasPtrs = List<str>()
+    for bi in range(len(bindNames)) {
+        vp = cg.nextTmp()
+        cg.emitAlloca(vp + " = alloca " + cg.llvmTy(bindTys[bi]))
+        sValPtrs.push(vp)
+        if colHas[bi] != "" {
+            hp = cg.nextTmp()
+            cg.emitAlloca(hp + " = alloca i1")
+            sHasPtrs.push(hp)
+        } else {
+            sHasPtrs.push("")
+        }
+    }
+    pip = cg.nextTmp()
+    skp = cg.nextTmp()
+    tkp = cg.nextTmp()
+    cg.emitAlloca(pip + " = alloca i64")
+    cg.emitAlloca(skp + " = alloca i64")
+    cg.emitAlloca(tkp + " = alloca i64")
+    cg.emit("store i64 0, ptr " + pip)
+    cg.emit("store i64 0, ptr " + skp)
+    cg.emit("store i64 0, ptr " + tkp)
+
+    lsc = cg.nextLbl("uqs_c")
+    lsb = cg.nextLbl("uqs_b")
+    lsn = cg.nextLbl("uqs_n")
+    lse = cg.nextLbl("uqs_e")
+    cg.emit("br label %" + lsc)
+    cg.body.append(lsc + ":\n")
+    pos = cg.nextTmp()
+    cg.emit(pos + " = load i64, ptr " + pip)
+    scm = cg.nextTmp()
+    cg.emit(scm + " = icmp slt i64 " + pos + ", " + rowCount)
+    cg.emit("br i1 " + scm + ", label %" + lsb + ", label %" + lse)
+    cg.body.append(lsb + ":\n")
+
+    if !isDist {
+        if skipE >= 0 {
+            sv = cg.nextTmp()
+            cg.emit(sv + " = load i64, ptr " + skp)
+            scmp = cg.nextTmp()
+            cg.emit(scmp + " = icmp slt i64 " + sv + ", " + skipV)
+            lsk = cg.nextLbl("uqs_sk")
+            lgo = cg.nextLbl("uqs_go")
+            cg.emit("br i1 " + scmp + ", label %" + lsk + ", label %" + lgo)
+            cg.body.append(lsk + ":\n")
+            sv2 = cg.nextTmp()
+            cg.emit(sv2 + " = add i64 " + sv + ", 1")
+            cg.emit("store i64 " + sv2 + ", ptr " + skp)
+            cg.emit("br label %" + lsn)
+            cg.body.append(lgo + ":\n")
+        }
+        if takeE >= 0 {
+            tv = cg.nextTmp()
+            cg.emit(tv + " = load i64, ptr " + tkp)
+            tcmp = cg.nextTmp()
+            cg.emit(tcmp + " = icmp sge i64 " + tv + ", " + takeV)
+            ltk = cg.nextLbl("uqs_tk")
+            cg.emit("br i1 " + tcmp + ", label %" + lse + ", label %" + ltk)
+            cg.body.append(ltk + ":\n")
+        }
+    }
+
+    rowIdx = pos
+    if sortedIdx != "" {
+        rxp = cg.nextTmp()
+        cg.emit(rxp + " = call ptr @up_list_elem_ptr_8(i64 " + sortedIdx + ", i64 " + pos + ", i32 " + str(n.line) + ", i32 1)")
+        rowIdx = cg.nextTmp()
+        cg.emit(rowIdx + " = load i64, ptr " + rxp)
+    }
+    cg.pushVarScope()
+    cg.uqBindRowCols(rowIdx, bindNames, bindTys, colVals, colHas, sValPtrs, sHasPtrs, qSc, n.line)
+    pv = cg.emitExpr(n.c)
+    pt = cg.lastType
+    cg.uqClearRowOptHas(bindNames, colHas)
+    cg.popVarScope()
+
+    p64 = cg.toI64(pv, pt)
+    if isDist {
+        dk64 = cg.uqNormalizeKey64(pv, pt)
+        already = cg.nextTmp()
+        cg.emit(already + " = call i1 @up_gmap_has(i64 " + seenSet + ", i64 " + dk64 + ")")
+        lUniq = cg.nextLbl("uqs_uq")
+        cg.emit("br i1 " + already + ", label %" + lsn + ", label %" + lUniq)
+        cg.body.append(lUniq + ":\n")
+        ignD = cg.nextTmp()
+        cg.emit(ignD + " = call i64 @up_gmap_set(i64 " + seenSet + ", i64 " + dk64 + ", i64 1)")
+        if skipE >= 0 {
+            sv = cg.nextTmp()
+            cg.emit(sv + " = load i64, ptr " + skp)
+            scmp = cg.nextTmp()
+            cg.emit(scmp + " = icmp slt i64 " + sv + ", " + skipV)
+            lsk = cg.nextLbl("uqs_dsk")
+            lgo = cg.nextLbl("uqs_dgo")
+            cg.emit("br i1 " + scmp + ", label %" + lsk + ", label %" + lgo)
+            cg.body.append(lsk + ":\n")
+            sv2 = cg.nextTmp()
+            cg.emit(sv2 + " = add i64 " + sv + ", 1")
+            cg.emit("store i64 " + sv2 + ", ptr " + skp)
+            cg.emit("br label %" + lsn)
+            cg.body.append(lgo + ":\n")
+        }
+        if takeE >= 0 {
+            tv = cg.nextTmp()
+            cg.emit(tv + " = load i64, ptr " + tkp)
+            tcmp = cg.nextTmp()
+            cg.emit(tcmp + " = icmp sge i64 " + tv + ", " + takeV)
+            ltk = cg.nextLbl("uqs_dtk")
+            cg.emit("br i1 " + tcmp + ", label %" + lse + ", label %" + ltk)
+            cg.body.append(ltk + ":\n")
+        }
+    }
+
+    cg.uqPromoteToScope(pv, p64, pt, outerSc)
+    pslot = cg.nextTmp()
+    cg.emit(pslot + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
+    cg.emit("store i64 " + p64 + ", ptr " + pslot)
+    if takeE >= 0 {
+        tv2 = cg.nextTmp()
+        tv3 = cg.nextTmp()
+        cg.emit(tv2 + " = load i64, ptr " + tkp)
+        cg.emit(tv3 + " = add i64 " + tv2 + ", 1")
+        cg.emit("store i64 " + tv3 + ", ptr " + tkp)
+    }
+    cg.emit("br label %" + lsn)
+
+    cg.body.append(lsn + ":\n")
+    pos2 = cg.nextTmp()
+    cg.emit(pos2 + " = add i64 " + pos + ", 1")
+    cg.emit("store i64 " + pos2 + ", ptr " + pip)
+    cg.emit("br label %" + lsc)
+
+    cg.body.append(lse + ":\n")
+    cg.curScope = savedCurScope
+    cg.emit("call void @up_scope_exit(i32 " + qSc + ")")
+    cg.lastType = "List<" + selT + ">"
+    return outList
+}
+
+
+
+func cgueEmitUpQueryExtended(cg: Codegen, n: Node, srcV: str, srcT: str)  -> str {
+    outerSc = cg.curScope
+    if outerSc == "" {
+        outerSc = cg.nextTmp()
+        cg.emit(outerSc + " = call i32 @up_scope_current()")
+    }
+    elemT = cg.listElemTy(srcT)
+    isDist = (n.i1 & 1) != 0
+
+    orderNodes = List<int>()
+    joinNodes = List<int>()
+    groupNodeId = -1
+    havingNodeId = -1
+    for ci in range(3, len(n.kids)) {
+        clId = n.kids[ci]
+        if clId < 0 { continue }
+        cl = cg.p.nodes[clId]
+        if cl.kind != NodeKind.UpQueryClause { continue }
+        if cl.s1 == "join" || cl.s1 == "left_join" || cl.s1 == "cross_join" {
+            joinNodes.push(clId)
+        } else if cl.s1 == "group" {
+            groupNodeId = clId
+        } else if cl.s1 == "having" {
+            havingNodeId = clId
+        } else if cl.s1 == "orderby" {
+            orderNodes.push(clId)
+        }
+    }
+    skipE = -1
+    takeE = -1
+    if len(n.kids) >= 2 { skipE = n.kids[1] }
+    if len(n.kids) >= 3 { takeE = n.kids[2] }
+    skipV = "0"
+    if skipE >= 0 { skipV = cg.emitExpr(skipE) }
+    takeV = "-1"
+    if takeE >= 0 { takeV = cg.emitExpr(takeE) }
+
+    # Enter dedicated query scratch scope so ALL hash tables, buckets, row buffers,
+    # groups, and sort indices are deterministically freed with 0-byte leaks!
+    qSc = cg.nextTmp()
+    cg.emit(qSc + " = call i32 @up_scope_enter()")
+    savedCurScope = cg.curScope
+    cg.curScope = qSc
+
+    # Stage 0: Initial binding + Joins
+    bindNames = List<str>()
+    bindTys = List<str>()
+    colVals = List<str>()
+    colHas = List<str>()
+    bindNames.push(n.s1)
+    bindTys.push(elemT)
+    colVals.push(srcV)
+    colHas.push("")
+
+    for ji in range(len(joinNodes)) {
+        jcl = cg.p.nodes[joinNodes[ji]]
+        jRes = cg.uqEmitOneJoin(jcl, bindNames, bindTys, colVals, colHas, qSc)
+        colVals = jRes[0]
+        colHas = jRes[1]
+    }
+
+    # Stage 1: WHERE filter
+    if n.b >= 0 {
+        wCols = List<str>()
+        wHas = List<str>()
+        wValPtrs = List<str>()
+        wHasPtrs = List<str>()
+        for bi in range(len(bindNames)) {
+            nc = cg.nextTmp()
+            cg.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+            wCols.push(nc)
+            vp = cg.nextTmp()
+            cg.emitAlloca(vp + " = alloca " + cg.llvmTy(bindTys[bi]))
+            wValPtrs.push(vp)
+            if colHas[bi] != "" {
+                nh = cg.nextTmp()
+                cg.emit(nh + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+                wHas.push(nh)
+                hp = cg.nextTmp()
+                cg.emitAlloca(hp + " = alloca i1")
+                wHasPtrs.push(hp)
+            } else {
+                wHas.push("")
+                wHasPtrs.push("")
+            }
+        }
+        wLen = cg.nextTmp()
+        cg.emit(wLen + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(n.line) + ", i32 1)")
+        wip = cg.nextTmp()
+        cg.emitAlloca(wip + " = alloca i64")
+        cg.emit("store i64 0, ptr " + wip)
+        lwc = cg.nextLbl("uqw_c")
+        lwb = cg.nextLbl("uqw_b")
+        lwp = cg.nextLbl("uqw_p")
+        lwn = cg.nextLbl("uqw_n")
+        lwe = cg.nextLbl("uqw_e")
+        cg.emit("br label %" + lwc)
+        cg.body.append(lwc + ":\n")
+        wiv = cg.nextTmp()
+        cg.emit(wiv + " = load i64, ptr " + wip)
+        wcm = cg.nextTmp()
+        cg.emit(wcm + " = icmp slt i64 " + wiv + ", " + wLen)
+        cg.emit("br i1 " + wcm + ", label %" + lwb + ", label %" + lwe)
+        cg.body.append(lwb + ":\n")
+        cg.pushVarScope()
+        cg.uqBindRowCols(wiv, bindNames, bindTys, colVals, colHas, wValPtrs, wHasPtrs, qSc, n.line)
+        wCond = cg.emitCondBool(n.b)
+        cg.uqClearRowOptHas(bindNames, colHas)
+        cg.popVarScope()
+        cg.emit("br i1 " + wCond + ", label %" + lwp + ", label %" + lwn)
+        cg.body.append(lwp + ":\n")
+        cg.uqCopyRowAppend(wiv, colVals, colHas, wCols, wHas, "", "", n.line)
+        cg.emit("br label %" + lwn)
+        cg.body.append(lwn + ":\n")
+        wiv2 = cg.nextTmp()
+        cg.emit(wiv2 + " = add i64 " + wiv + ", 1")
+        cg.emit("store i64 " + wiv2 + ", ptr " + wip)
+        cg.emit("br label %" + lwc)
+        cg.body.append(lwe + ":\n")
+        colVals = wCols
+        colHas = wHas
+    }
+
+    if groupNodeId >= 0 {
+        gRes = cgueEmitStageGroupHaving(cg, n, elemT, groupNodeId, havingNodeId, bindNames, bindTys, colVals, colHas, qSc)
+        bindNames = gRes[0]
+        bindTys = gRes[1]
+        colVals = gRes[2]
+        colHas = gRes[3]
+    }
+    ordRes = cgueEmitStageOrderBy(cg, n, bindNames, bindTys, colVals, colHas, orderNodes, qSc)
+    rowCount = ordRes[0]
+    sortedIdx = ordRes[1]
+    return cgueEmitStageSelect(cg, n, bindNames, bindTys, colVals, colHas, rowCount, sortedIdx, isDist, skipE, skipV, takeE, takeV, outerSc, qSc, savedCurScope)
+}
+
+func cgueEmitUpQuery(cg: Codegen, n: Node)  -> str {
+    srcV = cg.emitExpr(n.a)
+    srcT = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+    if cg.tc.isUpQueryProvider(srcT) {
+        return cg.emitUpQueryProvider(n, srcV, srcT)
+    }
+
+    orderE = -1
+    skipE = -1
+    takeE = -1
+    if len(n.kids) >= 1 { orderE = n.kids[0] }
+    if len(n.kids) >= 2 { skipE = n.kids[1] }
+    if len(n.kids) >= 3 { takeE = n.kids[2] }
+
+    if n.i1 != 0 || orderE >= 0 {
+        return cg.emitUpQueryExtended(n, srcV, srcT)
+    }
+
+    # Fast single-pass fused loop (zero intermediate list) for simple queries
+    elemT = cg.listElemTy(srcT)
+    elemLT = cg.llvmTy(elemT)
+    skipV = "0"
+    if skipE >= 0 { skipV = cg.emitExpr(skipE) }
+    takeV = "-1"
+    if takeE >= 0 { takeV = cg.emitExpr(takeE) }
+
+    selT = cg.inferUpQueryNodeTy(n.c, n.s1, elemT)
+    selK = cg.elemKind(selT)
+
+    sc = cg.curScope
+    if sc == "" { sc = "1" }
+    outList = cg.nextTmp()
+    cg.emit(outList + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(selK) + ", i32 " + str(n.line) + ", i32 1)")
+
+    srcLen = cg.nextTmp()
+    cg.emit(srcLen + " = call i64 @up_list_len(i64 " + srcV + ", i32 " + str(n.line) + ", i32 1)")
+
+    ip = cg.nextTmp()
+    skp = cg.nextTmp()
+    tkp = cg.nextTmp()
+    vp = cg.nextTmp()
+    cg.emitAlloca(ip + " = alloca i64")
+    cg.emitAlloca(skp + " = alloca i64")
+    cg.emitAlloca(tkp + " = alloca i64")
+    cg.emitAlloca(vp + " = alloca " + elemLT)
+    cg.emit("store i64 0, ptr " + ip)
+    cg.emit("store i64 0, ptr " + skp)
+    cg.emit("store i64 0, ptr " + tkp)
+
+    lc = cg.nextLbl("uq_c")
+    lb = cg.nextLbl("uq_b")
+    lnext = cg.nextLbl("uq_n")
+    le = cg.nextLbl("uq_e")
+    cg.emit("br label %" + lc)
+    cg.body.append(lc + ":\n")
+    iv = cg.nextTmp()
+    cg.emit(iv + " = load i64, ptr " + ip)
+    cm = cg.nextTmp()
+    cg.emit(cm + " = icmp slt i64 " + iv + ", " + srcLen)
+    cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
+
+    cg.body.append(lb + ":\n")
+    ep = cg.nextTmp()
+    cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + srcV + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+    raw = cg.nextTmp()
+    cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+    ev = cg.fromI64(raw, elemT)
+    cg.emit("store " + elemLT + " " + ev + ", ptr " + vp)
+
+    cg.pushVarScope()
+    cg.bindVar(n.s1, vp, elemT, sc)
+
+    if n.b >= 0 {
+        wv = cg.emitCondBool(n.b)
+        lw = cg.nextLbl("uq_w")
+        cg.emit("br i1 " + wv + ", label %" + lw + ", label %" + lnext)
+        cg.body.append(lw + ":\n")
+    }
+    if skipE >= 0 {
+        sv = cg.nextTmp()
+        cg.emit(sv + " = load i64, ptr " + skp)
+        scmp = cg.nextTmp()
+        cg.emit(scmp + " = icmp slt i64 " + sv + ", " + skipV)
+        lsk = cg.nextLbl("uq_sk")
+        lgo = cg.nextLbl("uq_go")
+        cg.emit("br i1 " + scmp + ", label %" + lsk + ", label %" + lgo)
+        cg.body.append(lsk + ":\n")
+        sv2 = cg.nextTmp()
+        cg.emit(sv2 + " = add i64 " + sv + ", 1")
+        cg.emit("store i64 " + sv2 + ", ptr " + skp)
+        cg.emit("br label %" + lnext)
+        cg.body.append(lgo + ":\n")
+    }
+    if takeE >= 0 {
+        tv = cg.nextTmp()
+        cg.emit(tv + " = load i64, ptr " + tkp)
+        tcmp = cg.nextTmp()
+        cg.emit(tcmp + " = icmp sge i64 " + tv + ", " + takeV)
+        ltk = cg.nextLbl("uq_tk")
+        cg.emit("br i1 " + tcmp + ", label %" + le + ", label %" + ltk)
+        cg.body.append(ltk + ":\n")
+    }
+
+    pv = cg.emitExpr(n.c)
+    pt = cg.lastType
+    p64 = cg.toI64(pv, pt)
+    pslot = cg.nextTmp()
+    cg.emit(pslot + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
+    cg.emit("store i64 " + p64 + ", ptr " + pslot)
+    if takeE >= 0 {
+        tv2 = cg.nextTmp()
+        tv3 = cg.nextTmp()
+        cg.emit(tv2 + " = load i64, ptr " + tkp)
+        cg.emit(tv3 + " = add i64 " + tv2 + ", 1")
+        cg.emit("store i64 " + tv3 + ", ptr " + tkp)
+    }
+    cg.popVarScope()
+    cg.emit("br label %" + lnext)
+
+    cg.body.append(lnext + ":\n")
+    iv2 = cg.nextTmp()
+    cg.emit(iv2 + " = add i64 " + iv + ", 1")
+    cg.emit("store i64 " + iv2 + ", ptr " + ip)
+    cg.emit("br label %" + lc)
+
+    cg.body.append(le + ":\n")
+    cg.lastType = "List<" + selT + ">"
+    return outList
+}
+

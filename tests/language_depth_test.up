@@ -1,0 +1,417 @@
+# Comprehensive tests for Rust/Zig/Go-grade language depth:
+# - Match exhaustiveness (enum, union, bool, optional T?, byte/int ranges, guarded arms)
+# - Generics (default type params, where clauses, associated types & T.Item projection)
+# - Postfix `?` propagation, `??`, `?.` in nested expressions and generic functions
+# - Multi-span secondary labels (`DiagLabel`), structured fix-its (`DiagFixIt`), & E0xxx doc URLs
+
+import os
+import file
+import process
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import Diag, diagWithLabel, diagWithFix, diagCanonicalCode, diagErrorDocUrl, diagRenderWithColor, diagFormatLspItem from src.diag
+
+func ldCheckCode(src: str) -> List<Diag> {
+    lx = lexFileWithDiags(src, "ld_test.up", 1, 1, 0)
+    p = Parser(lx.toks)
+    p.sources["ld_test.up"] = src
+    p.parseProgram()
+    out = List<Diag>()
+    for i in range(len(lx.diags)) { out.push(lx.diags[i]) }
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    if len(out) > 0 { return out }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    for i in range(len(bc.diags)) { out.push(bc.diags[i]) }
+    return out
+}
+
+func ldRunSnippet(tag: str, code: str) -> str {
+    tmpDir = "/tmp/up-ld-test-" + str(os.pid())
+    if os.platform() == "windows" {
+        tmpDir = os.env("TEMP") + "\\up-ld-test-" + str(os.pid())
+    }
+    file.mkdirAll(tmpDir)
+    srcP = tmpDir + "/" + tag + ".up"
+    binP = tmpDir + "/" + tag + ".bin"
+    if os.platform() == "windows" { binP = tmpDir + "\\" + tag + ".exe" }
+    file.writeAll(srcP, code)
+    upBin = os.env("HOME") + "/.local/bin/up"
+    if !file.exists(upBin) { upBin = "up" }
+    rcB = process.exec("\"" + upBin + "\" build -O0 --no-cache -o \"" + binP + "\" \"" + srcP + "\"")
+    assertEq(rcB, 0)
+    out = process.capture("\"" + binP + "\"")
+    return out.trim()
+}
+
+test "exhaustiveness: enum, union, bool, optional, byte/int ranges, and guarded arms" {
+    # 1. Non-exhaustive enum lists missing variants and emits fix-it
+    ds1 = ldCheckCode("enum Color { Red; Green; Blue }\nfunc f(c: Color) -> int {\n    return match c { Color.Red => 1 }\n}\n")
+    assertGe(len(ds1), 1)
+    assertEq(ds1[0].code, "E_NON_EXHAUSTIVE_MATCH")
+    assertTrue(ds1[0].msg.contains("Color.Green"))
+    assertTrue(ds1[0].msg.contains("Color.Blue"))
+    assertGe(len(ds1[0].fixes), 1)
+
+    # 2. Guarded wildcard `_ if cond => ...` MUST NOT satisfy exhaustiveness!
+    ds2 = ldCheckCode("enum Color { Red; Blue }\nfunc f(c: Color, ok: bool) -> int {\n    return match c { Color.Red => 1, _ if ok => 2 }\n}\n")
+    assertGe(len(ds2), 1)
+    assertEq(ds2[0].code, "E_NON_EXHAUSTIVE_MATCH")
+    assertTrue(ds2[0].msg.contains("Color.Blue"))
+
+    # 3. Guarded enum arm `Color.Blue if ok => ...` MUST NOT count as covered!
+    ds3 = ldCheckCode("enum Color { Red; Blue }\nfunc f(c: Color, ok: bool) -> int {\n    return match c { Color.Red => 1, Color.Blue if ok => 2 }\n}\n")
+    assertGe(len(ds3), 1)
+    assertEq(ds3[0].code, "E_NON_EXHAUSTIVE_MATCH")
+
+    # 4. Optional `int?` non-exhaustive (missing nil) vs exhaustive (nil + v: int)
+    ds4 = ldCheckCode("func f(x: int?) -> int {\n    return match x { v: int => v }\n}\n")
+    assertGe(len(ds4), 1)
+    assertEq(ds4[0].code, "E_NON_EXHAUSTIVE_MATCH")
+    assertTrue(ds4[0].msg.contains("nil"))
+
+    ds4Ok = ldCheckCode("func f(x: int?) -> int {\n    return match x { nil => 0, v: int => v + 1 }\n}\n")
+    assertEq(len(ds4Ok), 0)
+
+    # 5. Bounded byte (0..=255): gap rejected with exact range, complete coverage accepted!
+    ds5 = ldCheckCode("func f(b: byte) -> int {\n    return match b { 0..=100 => 1, 150..=255 => 2 }\n}\n")
+    assertGe(len(ds5), 1)
+    assertEq(ds5[0].code, "E_NON_EXHAUSTIVE_MATCH")
+    assertTrue(ds5[0].msg.contains("101..=149"))
+
+    ds5Ok = ldCheckCode("func f(b: byte) -> int {\n    return match b { 0..128 => 1, 128..=255 => 2 }\n}\n")
+    assertEq(len(ds5Ok), 0)
+
+    # 6. Unbounded int range match without wildcard rejected with uncovered gaps
+    ds6 = ldCheckCode("func f(x: int) -> int {\n    return match x { 0..10 => 1, 10..=20 => 2 }\n}\n")
+    assertGe(len(ds6), 1)
+    assertEq(ds6[0].code, "E_NON_EXHAUSTIVE_MATCH")
+    assertTrue(ds6[0].msg.contains("..0"))
+    assertTrue(ds6[0].msg.contains("21.."))
+
+    # 7. Runtime execution of ranges (.. and ..=), match guards, and optional match
+    out = ldRunSnippet("match_runtime", """func classify(x: int, boost: bool) -> str {
+    return match x {
+        0..=5 if boost => "small-boost"
+        0..=5 => "small"
+        6..10 => "mid"
+        10..=20 => "high"
+        _ => "other"
+    }
+}
+func optMatch(v: int?) -> int {
+    return match v {
+        nil => -1
+        n: int if n > 10 => n * 2
+        n: int => n + 1
+    }
+}
+func main() {
+    a = classify(3, true)
+    b = classify(3, false)
+    c = classify(7, false)
+    d = classify(10, false)
+    e = classify(99, false)
+    n0: int? = nil
+    n1: int? = 5
+    n2: int? = 20
+    print(a + "|" + b + "|" + c + "|" + d + "|" + e + "|" + str(optMatch(n0)) + "|" + str(optMatch(n1)) + "|" + str(optMatch(n2)))
+}
+""")
+    assertEq(out, "small-boost|small|mid|high|other|-1|6|40")
+}
+
+test "generics: default type params, associated types, T.Item projection, and where bounds" {
+    # 1. Missing required associated type on implementing class -> E_MISSING_ASSOC_TYPE with fix-it
+    ds1 = ldCheckCode("interface Container {\n    type Item\n    func head() -> int\n}\nclass BadBag : Container {\n    func head() -> int => 1\n}\n")
+    assertGe(len(ds1), 1)
+    assertEq(ds1[0].code, "E_MISSING_ASSOC_TYPE")
+    assertGe(len(ds1[0].fixes), 1)
+
+    # 2. `where C.Item: Numeric` violation -> E_BOUND_NOT_SATISFIED
+    ds2 = ldCheckCode("interface Boxed {\n    type Item\n    func get() -> int\n}\nclass StrBox : Boxed {\n    type Item = str\n    func get() -> int => 1\n}\nfunc sumBox<C: Boxed>(b: C) -> int where C.Item: Numeric {\n    return b.get()\n}\nfunc main() { _ = sumBox<StrBox>(StrBox()) }\n")
+    assertGe(len(ds2), 1)
+    assertEq(ds2[0].code, "E_BOUND_NOT_SATISFIED")
+
+    # 3. Runtime execution: default generic type params (`Pair<A, B = A>`, `Holder<T = int>`) + associated types (`C.Item`)!
+    out = ldRunSnippet("generics_depth", """class Holder<T = int> {
+    val: T
+    func init(v: T) { this.val = v }
+    func get() -> T => this.val
+}
+class Pair<A, B = A> {
+    first: A
+    second: B
+    func init(a: A, b: B) { this.first = a; this.second = b }
+}
+interface Producer {
+    type Item
+    func produce() -> int
+}
+class IntProducer : Producer {
+    type Item = int
+    base: int
+    func init(b: int) { this.base = b }
+    func produce() -> int => this.base + 7
+}
+func extract<P: Producer>(p: P) -> P.Item where P.Item: Numeric {
+    return p.produce()
+}
+func main() {
+    h: Holder = Holder(42)
+    p: Pair<int> = Pair<int>(10, 20)
+    ip = IntProducer(35)
+    v: IntProducer.Item = extract<IntProducer>(ip)
+    print(str(h.get()) + "|" + str(p.first + p.second) + "|" + str(v))
+}
+""")
+    assertEq(out, "42|30|42")
+}
+
+test "try propagation (?): nested expressions, generic functions, and incompatibility diagnostics" {
+    # 1. `?` on non-optional operand -> E_TRY_INCOMPATIBLE
+    ds1 = ldCheckCode("func f() -> int? {\n    x = 42?\n    return x\n}\n")
+    assertGe(len(ds1), 1)
+    assertEq(ds1[0].code, "E_TRY_INCOMPATIBLE")
+
+    # 2. `?` inside non-optional function -> E_TRY_INCOMPATIBLE with secondary DiagLabel to enclosing func!
+    ds2 = ldCheckCode("func getOpt() -> int? => 5\nfunc bad() -> int {\n    x = getOpt()?\n    return x\n}\n")
+    assertGe(len(ds2), 1)
+    assertEq(ds2[0].code, "E_TRY_INCOMPATIBLE")
+    assertGe(len(ds2[0].labels), 1)
+    assertEq(ds2[0].labels[0].line, 2)
+
+    # 3. Incompatible fallback type in `??` -> E_TYPE_MISMATCH
+    ds3 = ldCheckCode("func f(x: int?) -> int {\n    return x ?? \"oops\"\n}\n")
+    assertGe(len(ds3), 1)
+    assertEq(ds3[0].code, "E_TYPE_MISMATCH")
+
+    # 4. Runtime execution: `?` propagation (nil early return + Some unwrap), nested `?.` + `??`, and inside generic functions!
+    out = ldRunSnippet("try_prop_runtime", """class NodeBox<T> {
+    item: T
+    next: NodeBox<T>?
+    func init(it: T, nx: NodeBox<T>?) { this.item = it; this.next = nx }
+    func value() -> T => this.item
+}
+func maybeNum(ok: bool, v: int) -> int? {
+    if !ok { return nil }
+    return v
+}
+func addTwo(aOk: bool, bOk: bool) -> int? {
+    a = maybeNum(aOk, 10)?
+    b = maybeNum(bOk, 32)?
+    return a + b
+}
+func chainGeneric<T>(b: NodeBox<T>?) -> T? {
+    first = b?
+    second = first.next?
+    return second.value()
+}
+func ternaryWithTry(flag: bool, v: int?) -> int? {
+    x = flag ? v? : 99
+    return x
+}
+func main() {
+    r1 = addTwo(true, true) ?? -1
+    r2 = addTwo(true, false) ?? -1
+    r3 = addTwo(false, true) ?? -1
+    leaf = NodeBox<int>(77, nil)
+    head: NodeBox<int>? = NodeBox<int>(11, leaf)
+    g1 = chainGeneric<int>(head) ?? -1
+    g2 = chainGeneric<int>(leaf) ?? -1
+    t1 = ternaryWithTry(true, 55) ?? -1
+    t2 = ternaryWithTry(true, nil) ?? -1
+    t3 = ternaryWithTry(false, nil) ?? -1
+    print(str(r1) + "|" + str(r2) + "|" + str(r3) + "|" + str(g1) + "|" + str(g2) + "|" + str(t1) + "|" + str(t2) + "|" + str(t3))
+}
+""")
+    assertEq(out, "42|-1|-1|77|-1|55|-1|99")
+}
+
+test "diagnostics: multi-span secondary labels, structured fix-its, canonical E0xxx doc URLs, and LSP JSON" {
+    src = "func bad() -> int {\n    x = getOpt()?\n    return x\n}\n"
+    srcs = Map<str, str>()
+    srcs["demo.up"] = src
+    d = Diag("E_TRY_INCOMPATIBLE", "cannot use '?' in non-optional function", "change return type to 'int?'", "demo.up", 2, 17, 36, 37)
+    d = diagWithLabel(d, "demo.up", 1, 15, 14, 17, "enclosing function returns 'int'")
+    d = diagWithFix(d, "Change return type to 'int?'", "demo.up", 1, 15, 14, 17, "int?")
+
+    assertEq(diagCanonicalCode("E_TRY_INCOMPATIBLE"), "E0031")
+    assertEq(diagErrorDocUrl("E_TRY_INCOMPATIBLE"), "https://up-lang.org/docs/errors#E0031")
+    assertEq(diagCanonicalCode("E_NON_EXHAUSTIVE_MATCH"), "E0030")
+    assertEq(diagCanonicalCode("E_MISSING_ASSOC_TYPE"), "E0026")
+
+    plain = diagRenderWithColor(d, srcs, false)
+    assertTrue(plain.contains("error[E_TRY_INCOMPATIBLE]"))
+    assertTrue(plain.contains("::: demo.up:1:15"))
+    assertTrue(plain.contains("--- enclosing function returns 'int'"))
+    assertTrue(plain.contains("fix: Change return type to 'int?' -> `int?`"))
+    assertTrue(plain.contains("docs: https://up-lang.org/docs/errors#E0031"))
+
+    colored = diagRenderWithColor(d, srcs, true)
+    assertTrue(colored.contains("\x1b["))
+
+    lspJson = diagFormatLspItem(d, src)
+    assertTrue(lspJson.contains("\"codeDescription\":{\"href\":\"https://up-lang.org/docs/errors#E0031\"}"))
+    assertTrue(lspJson.contains("\"relatedInformation\":["))
+    assertTrue(lspJson.contains("enclosing function returns 'int'"))
+}
+
+func ldEmitIr(src: str, traceMode: bool = false) -> str {
+    lx = lexFileWithDiags(src, "ld_ir.up", 1, 1, 0)
+    assertEq(len(lx.diags), 0)
+    p = Parser(lx.toks)
+    p.sources["ld_ir.up"] = src
+    p.parseProgram()
+    assertEq(len(p.diags), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.diags), 0)
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.diags), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    cg.traceMode = traceMode
+    return cg.generate()
+}
+
+test "in-process codegen & type/match/generics deep branch coverage" {
+    # 1. types_match.up negative ranges, insertion sort, single & range gaps, empty optional, str match expr
+    dsNeg = ldCheckCode("func f(x: int) -> int {\n    return match x { 0..=127 => 1, -128..-10 => 2 }\n}\n")
+    assertGe(len(dsNeg), 1)
+    assertEq(dsNeg[0].code, "E_NON_EXHAUSTIVE_MATCH")
+
+    dsUnsorted = ldCheckCode("func f(x: int) -> int {\n    return match x { 12..=20 => 1, 0..=10 => 2, 30..=40 => 3 }\n}\n")
+    assertGe(len(dsUnsorted), 1)
+    assertTrue(dsUnsorted[0].msg.contains("11"))
+    assertTrue(dsUnsorted[0].msg.contains("21..=29"))
+
+    dsIntNone = ldCheckCode("func f(x: int, ok: bool) -> int {\n    return match x { 1 if ok => 1 }\n}\n")
+    assertGe(len(dsIntNone), 1)
+    assertTrue(dsIntNone[0].msg.contains("all values"))
+
+    dsOptNone = ldCheckCode("func f(x: int?, ok: bool) -> int {\n    return match x { nil if ok => 0 }\n}\n")
+    assertGe(len(dsOptNone), 1)
+    assertTrue(dsOptNone[0].msg.contains("nil, int"))
+
+    dsStrExpr = ldCheckCode("func f(s: str) -> int {\n    return match s { \"a\" => 1 }\n}\n")
+    assertGe(len(dsStrExpr), 1)
+    assertEq(dsStrExpr[0].code, "E_NON_EXHAUSTIVE_MATCH")
+
+    # 2. types_generics.up: default type args, associated types in T.Item?, List<T.Item>, inherited assoc type, generic match arm
+    genSrc = """class ParentProd {
+    type Item = int
+    func first() -> int => 1
+}
+class ChildProd extends ParentProd {
+    func extra() -> int => 2
+}
+class GenBox<A = int, B = A> {
+    type Item = List<A>?
+    val: A
+    other: B
+    func init(a: A, b: B) { this.val = a; this.other = b }
+}
+func unwrapMatch<T>(v: T?, fallback: T) -> T {
+    return match v {
+        nil => fallback
+        x: T => x
+    }
+}
+func assocCheck(a: ChildProd.Item?, c: List<ChildProd.Item>) -> int {
+    if a != nil { return len(c) + 1 }
+    return len(c)
+}
+func main() {
+    g1: GenBox = GenBox(1, 2)
+    g2: GenBox<int> = GenBox<int>(3, 4)
+    u = unwrapMatch<int>(5, 0)
+    print(g1.val + g2.other + u + assocCheck(1, [3]))
+}
+"""
+    irGen = ldEmitIr(genSrc)
+    assertTrue(irGen.contains("define "))
+
+    # 3. codegen_expr_ops.up + codegen_stmt.up: ? propagation (int?, str?, traceMode), match stmt/expr (ranges, guards, optional, float), ops (enum!=, int*str, **, float==/!=, str>=, tagged union narrowing in ternary, ?? opt)
+    opsSrc = """enum Color { Red; Blue }
+type NumOrStr = int | str
+class Counter {
+    val: int
+    func init(v: int) { this.val = v }
+}
+func maybeInt(ok: bool) -> int? {
+    if !ok { return nil }
+    return 10
+}
+func maybeStr(ok: bool) -> str? {
+    if !ok { return nil }
+    return "hi"
+}
+func tryStrChain(ok: bool) -> str? {
+    _ = maybeInt(ok)?
+    s = maybeStr(ok)?
+    return s
+}
+func tryIntChain(ok: bool) -> int? {
+    a = maybeInt(ok)?
+    s = maybeStr(ok)?
+    return a + len(s)
+}
+func opsAndMatch(flag: bool, x: int, optI: int?, optS: str?, u: NumOrStr, f1: float, f2: float, c1: Color, c2: Color) -> float {
+    neqE = c1 != c2
+    rep = 2 * "ab"
+    pw = 2.0 ** 3.0
+    feq = f1 == f2
+    fne = f1 != f2
+    sge = "b" >= "a"
+    tFloat = flag ? 1.0 : 2.5
+    tUnion = u is int ? u + 1 : 0
+    coalI = optI ?? 7
+    coalS = optS ?? "z"
+    arr: Array[int|3] = [1, 2, 3]
+    ctr = Counter(1)
+    ctr.val += 2
+    res = 0
+    match x {
+        0..5 => { res = 1 }
+        5..=10 if flag => { res = 2 }
+        _ if !flag => { res = 3 }
+        _ => { res = 4 }
+    }
+    match optI {
+        nil => { res += 10 }
+        v: int if v > 5 => { res += v }
+        v: int => { res += 1 }
+    }
+    match f1 {
+        1.5 => { res += 100 }
+        _ => { res += 0 }
+    }
+    if neqE && feq && !fne && sge {
+        return pw + tFloat + float(tUnion + coalI + len(coalS) + len(rep) + arr[0] + ctr.val + res)
+    }
+    return tFloat
+}
+func main() {
+    _ = tryStrChain(true)
+    _ = tryIntChain(true)
+    print(opsAndMatch(true, 6, 8, "ok", 5, 1.5, 1.5, Color.Red, Color.Blue))
+}
+"""
+    irOps = ldEmitIr(opsSrc)
+    assertTrue(irOps.contains("try_nil"))
+    assertTrue(irOps.contains("up_math_pow"))
+    assertTrue(irOps.contains("up_strings_repeat"))
+    irOpsTrace = ldEmitIr(opsSrc, true)
+    assertTrue(irOpsTrace.contains("up_dbg_leave"))
+}

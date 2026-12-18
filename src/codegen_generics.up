@@ -1,0 +1,1004 @@
+# Self-hosted up compiler: Codegen scope unwinding, cleanup, move/borrow uniqueness, and loop-hoisting helpers.
+
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+
+func cggEmitWasmUnwindReturn(cg: Codegen)  -> nil {
+    if len(cg.wasmCatchStack) > 0 {
+        cg.emit("br label %" + cg.wasmCatchStack[len(cg.wasmCatchStack) - 1])
+        return
+    }
+    lt = cg.llvmTy(cg.curRet)
+    if lt == "void" {
+        cg.emit("ret void")
+    } else {
+        cg.emit("ret " + lt + " " + cg.nullValForLlvm(lt))
+    }
+}
+
+
+func cggEmitWasmExcCheckAfterStmt(cg: Codegen)  -> nil {
+    if !cg.wasmMode || !cg.wasmHasTryCatch || cg.terminated { return }
+    ex = cg.nextTmp()
+    cg.emit(ex + " = call i1 @up_wasm_exc_check()")
+    lUnw = cg.nextLbl("wunw")
+    lOk = cg.nextLbl("wok")
+    cg.emit("br i1 " + ex + ", label %" + lUnw + ", label %" + lOk)
+    cg.body.append(lUnw + ":\n")
+    cg.emitWasmUnwindReturn()
+    cg.body.append(lOk + ":\n")
+}
+
+
+func cggEmitBlockStmts(cg: Codegen, bid: int)  -> nil {
+    if bid < 0 || cg.terminated { return }
+    b = cg.p.nodes[bid]
+    if b.kind != NodeKind.Block {
+        cg.emitStmt(bid)
+        cg.emitWasmExcCheckAfterStmt()
+        return
+    }
+    prevBlk = cg.curBlockId
+    prevIdx = cg.curStmtIdx
+    cg.curBlockId = bid
+    for i in range(len(b.kids)) {
+        if cg.terminated { break }
+        cg.curStmtIdx = i
+        cg.emitStmt(b.kids[i])
+        cg.emitWasmExcCheckAfterStmt()
+    }
+    cg.curBlockId = prevBlk
+    cg.curStmtIdx = prevIdx
+}
+
+
+func cggCountIdentUses(cg: Codegen, id: int, vname: str)  -> int {
+    if id < 0 { return 0 }
+    n = cg.p.nodes[id]
+    if n.kind == NodeKind.Ident {
+        if n.s1 == vname { return 1 }
+        return 0
+    }
+    cnt = 0
+    if n.kind == NodeKind.VarAssign && n.s1 == vname {
+        cnt += 1
+    }
+    if n.a >= 0 { cnt += cg.countIdentUses(n.a, vname) }
+    if n.b >= 0 { cnt += cg.countIdentUses(n.b, vname) }
+    if n.c >= 0 { cnt += cg.countIdentUses(n.c, vname) }
+    for i in range(len(n.kids)) {
+        cnt += cg.countIdentUses(n.kids[i], vname)
+    }
+    return cnt
+}
+
+
+func cggPushCleanup(cg: Codegen, kind: int, nodeId: int, flag: int, varPtr: str, tyName: str)  -> nil {
+    cg.cleanKind.push(kind)
+    cg.cleanNode.push(nodeId)
+    cg.cleanFlag.push(flag)
+    cg.cleanVar.push(varPtr)
+    cg.cleanTy.push(tyName)
+}
+
+
+func cggEmitCleanupsTo(cg: Codegen, base: int)  -> nil {
+    i = len(cg.cleanKind) - 1
+    while i >= base {
+        k = cg.cleanKind[i]
+        if k == 1 {
+            nid = cg.cleanNode[i]
+            flg = cg.cleanFlag[i]
+            savedT = cg.terminated
+            cg.terminated = false
+            if flg == 1 { cg.emitScopedBlock(nid) } else { cg.emitExpr(nid) }
+            cg.terminated = savedT
+        } else if k == 2 {
+            ap = cg.cleanVar[i]
+            ct = cg.cleanTy[i]
+            cv = cg.nextTmp()
+            if ct == "Mock" {
+                cg.emit(cv + " = load ptr, ptr " + ap)
+                cg.emit("call void @up_mock_reset(ptr " + cv + ")")
+            } else {
+                cg.emit(cv + " = load i64, ptr " + ap)
+                cg.emit("call void @u_" + ct + "__close(i64 " + cv + ")")
+            }
+        } else if k == 3 {
+            cg.emit("call void @up_try_pop()")
+            finId = cg.cleanNode[i]
+            if finId >= 0 {
+                savedT2 = cg.terminated
+                cg.terminated = false
+                cg.emitScopedBlock(finId)
+                cg.terminated = savedT2
+            }
+        } else if k == 4 {
+            finId2 = cg.cleanNode[i]
+            if finId2 >= 0 {
+                savedT3 = cg.terminated
+                cg.terminated = false
+                cg.emitScopedBlock(finId2)
+                cg.terminated = savedT3
+            }
+        }
+        i -= 1
+    }
+}
+
+
+func cggTruncateCleanups(cg: Codegen, base: int)  -> nil {
+    while len(cg.cleanKind) > base {
+        cg.cleanKind.pop()
+        cg.cleanNode.pop()
+        cg.cleanFlag.pop()
+        cg.cleanVar.pop()
+        cg.cleanTy.pop()
+    }
+}
+
+
+func cggCanMoveLocal(cg: Codegen, vname: str)  -> bool {
+    if cg.curBlockId < 0 || cg.curStmtIdx < 0 { return false }
+    if cg.varWeakLock.has(vname) && cg.varWeakLock[vname] == 1 { return false }
+    if !cg.varPtrs.has(vname) { return false }
+    for ci in range(len(cg.cleanKind)) {
+        if cg.cleanKind[ci] == 1 && cg.countIdentUses(cg.cleanNode[ci], vname) > 0 {
+            return false
+        }
+    }
+    blk = cg.p.nodes[cg.curBlockId]
+    if cg.curStmtIdx >= len(blk.kids) { return false }
+    curUses = cg.countIdentUses(blk.kids[cg.curStmtIdx], vname)
+    if curUses != 1 { return false }
+    # Case A: Immediately overwritten on the very next statement without being read (e.g. `n.left = head; head = n`)
+    if cg.curStmtIdx + 1 < len(blk.kids) {
+        nxt = cg.p.nodes[blk.kids[cg.curStmtIdx + 1]]
+        if nxt.kind == NodeKind.VarAssign && nxt.i1 == TokKind.Assign && nxt.s1 == vname {
+            if cg.countIdentUses(nxt.a, vname) == 0 {
+                nrhs = cg.p.nodes[nxt.a]
+                if nrhs.kind == NodeKind.Ident || nrhs.kind == NodeKind.NilLit {
+                    return true
+                }
+            }
+        }
+    }
+    # Case B: Block-local variable with no remaining uses in this block
+    if !cg.varDepth.has(vname) || cg.varDepth[vname] != cg.curDepth { return false }
+    j = cg.curStmtIdx + 1
+    while j < len(blk.kids) {
+        if cg.countIdentUses(blk.kids[j], vname) > 0 { return false }
+        j += 1
+    }
+    return true
+}
+
+
+func cggExprIsFresh(cg: Codegen, exprId: int)  -> bool {
+    if exprId < 0 { return false }
+    en = cg.p.nodes[exprId]
+    if en.kind == NodeKind.ListLit || en.kind == NodeKind.MapLit || en.kind == NodeKind.SetLit || en.kind == NodeKind.TupleLit || en.kind == NodeKind.NewGen {
+        return true
+    }
+    if en.kind == NodeKind.CastExpr {
+        return cg.exprIsFresh(en.a)
+    }
+    if en.kind == NodeKind.Binary && en.i1 == TokKind.Star {
+        return true
+    }
+    if en.kind == NodeKind.Call {
+        cn = upCanonBuiltin(en.s1)
+        if cg.tc.clsIds.has(en.s1) { return true }
+        if cn == "list_fill" || cn == "StrBuf" || cn == "Error" || cn == "take" { return true }
+        if cn == "expect" && len(en.kids) >= 1 { return cg.exprIsFresh(en.kids[0]) }
+        if cn == "unwrap_or" && len(en.kids) >= 2 { return cg.exprIsFresh(en.kids[0]) }
+        if cg.tc.fnReturnsFresh.has(en.s1) && cg.tc.fnReturnsFresh[en.s1] == 1 { return true }
+        return false
+    }
+    if en.kind == NodeKind.MethodCall && en.s1 == "take" {
+        return true
+    }
+    if en.kind == NodeKind.MethodCall {
+        m = upCanonBuiltin(en.s1)
+        if m == "to_array" || m == "to_list" || m == "split" || m == "lines" || m == "chars" || m == "slice" || m == "clone" || m == "keys" || m == "values" || m == "union" || m == "intersect" || m == "diff" || m == "difference" || m == "args" || m == "pop" || m == "remove" || m == "swap_remove" || m == "open" || m == "bind" || m == "accept" || m == "parse" || m == "object" || m == "array" { return true }
+        if m == "expect" { return cg.exprIsFresh(en.a) }
+        if m == "unwrap_or" && len(en.kids) >= 1 { return cg.exprIsFresh(en.a) }
+        return false
+    }
+    return false
+}
+
+
+func cggStmtMayMutateOrEscape(cg: Codegen, id: int, vname: str)  -> bool {
+    if id < 0 { return false }
+    n = cg.p.nodes[id]
+    if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.DropStmt || n.kind == NodeKind.FieldAssign || n.kind == NodeKind.IndexAssign || n.kind == NodeKind.VarAssign || n.kind == NodeKind.MultiAssign {
+        return true
+    }
+    if n.kind == NodeKind.MethodCall {
+        m = upCanonBuiltin(n.s1)
+        if m == "delete" || m == "take" || m == "pop" || m == "clear" || m == "push" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" { return true }
+        # User method call may mutate owners
+        if m != "is_alive" && m != "lock" && m != "len" && m != "cap" && m != "is_empty" && m != "has" && m != "read_n" && m != "to_str" && m != "to_int" && m != "to_float" && m != "starts_with" && m != "ends_with" && m != "contains" && m != "index_of" && m != "last_index_of" && m != "byte_at" {
+            return true
+        }
+    }
+    if n.kind == NodeKind.Call {
+        cn = upCanonBuiltin(n.s1)
+        if cn != "print" && cn != "len" && cn != "str" && cn != "int" && cn != "float" && cn != "bool" && cn != "is_alive" && cn != "weak" && cn != "mem_live" && cn != "mem_freed" && cn != "mem_str_live" && cn != "mem_scope_slots" && cn != "mem_scope_regions" && cn != "map_cap" && cn != "assert_eq" {
+            return true
+        }
+    }
+    if n.a >= 0 && cg.stmtMayMutateOrEscape(n.a, vname) { return true }
+    if n.b >= 0 && cg.stmtMayMutateOrEscape(n.b, vname) { return true }
+    if n.c >= 0 && cg.stmtMayMutateOrEscape(n.c, vname) { return true }
+    for i in range(len(n.kids)) {
+        if cg.stmtMayMutateOrEscape(n.kids[i], vname) { return true }
+    }
+    return false
+}
+
+
+func cggExprRootVar(cg: Codegen, id: int)  -> str {
+    cur = id
+    while cur >= 0 {
+        n = cg.p.nodes[cur]
+        if n.kind == NodeKind.Ident { return n.s1 }
+        if n.kind == NodeKind.Index || n.kind == NodeKind.Field {
+            cur = n.a
+        } else {
+            return ""
+        }
+    }
+    return ""
+}
+
+
+func cggIsPrimTy(cg: Codegen, t: str)  -> bool {
+    b = cg.stripOpt(t)
+    return b == "bool" || b == "Ptr" || upIsIntType(b) || upIsFloatType(b)
+}
+
+
+func cggInferBorrowExprTy(cg: Codegen, id: int)  -> str {
+    if id < 0 { return "" }
+    n = cg.p.nodes[id]
+    if n.kind == NodeKind.IntLit { return "int" }
+    if n.kind == NodeKind.FloatLit { return "float" }
+    if n.kind == NodeKind.BoolLit { return "bool" }
+    if n.kind == NodeKind.StrLit { return "str" }
+    if n.kind == NodeKind.Ident {
+        if cg.varTypes.has(n.s1) { return cg.varTypes[n.s1] }
+        if cg.tc.constTypes.has(n.s1) { return cg.tc.constTypes[n.s1] }
+        return ""
+    }
+    if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
+        ot = cg.tc.resolveCls(cg.stripOpt(cg.inferBorrowExprTy(n.a)))
+        if ot != "" && cg.tc.clsFields.has(ot) {
+            ft = cg.tc.findClassField(ot, n.s1)
+            if n.kind == NodeKind.OptField { return cg.tc.makeOpt(ft) }
+            return ft
+        }
+        return ""
+    }
+    if n.kind == NodeKind.Elvis {
+        lt = cg.inferBorrowExprTy(n.a)
+        if lt != "" && lt != "nil" { return cg.stripOpt(lt) }
+        return cg.inferBorrowExprTy(n.b)
+    }
+    if n.kind == NodeKind.Ternary {
+        tt = cg.inferBorrowExprTy(n.b)
+        if tt != "" && tt != "nil" { return tt }
+        return cg.inferBorrowExprTy(n.c)
+    }
+    if n.kind == NodeKind.Unary {
+        if n.i1 == TokKind.Bang { return "bool" }
+        return cg.inferBorrowExprTy(n.a)
+    }
+    if n.kind == NodeKind.Binary {
+        if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne || n.i1 == TokKind.Lt || n.i1 == TokKind.Gt || n.i1 == TokKind.Le || n.i1 == TokKind.Ge || n.i1 == TokKind.And || n.i1 == TokKind.Or {
+            return "bool"
+        }
+        lt = cg.inferBorrowExprTy(n.a)
+        rt = cg.inferBorrowExprTy(n.b)
+        if upIsFloatType(lt) || upIsFloatType(rt) { return "float" }
+        if lt == "str" || rt == "str" { return "str" }
+        return lt
+    }
+    if n.kind == NodeKind.Call && cg.tc.fnRets.has(n.s1) {
+        return cg.tc.fnRets[n.s1]
+    }
+    return ""
+}
+
+
+func cggContainerHasPrimElem(cg: Codegen, ct: str)  -> bool {
+    if ct.startsWith("List<") || ct.startsWith("Array[") {
+        return cg.isPrimTy(cg.tc.arrayElemType(ct))
+    }
+    if ct.startsWith("Map<") {
+        return cg.isPrimTy(cg.tc.mapValType(ct))
+    }
+    return false
+}
+
+
+func cggExprSafeForBorrow(cg: Codegen, id: int, vname: str, ownerRoot: str, directOk: bool)  -> bool {
+    if id < 0 { return true }
+    n = cg.p.nodes[id]
+    if n.kind == NodeKind.IntLit || n.kind == NodeKind.FloatLit || n.kind == NodeKind.StrLit || n.kind == NodeKind.BoolLit || n.kind == NodeKind.NilLit {
+        return true
+    }
+    if n.kind == NodeKind.Ident {
+        if n.s1 == vname { return directOk }
+        return true
+    }
+    if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
+        # Reading a field of vname (e.g. x.owner, x.price, x.tag) never escapes vname itself
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true)
+    }
+    if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
+        # Indexing into vname or using a field read as index never escapes vname itself
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) && cg.exprSafeForBorrow(n.b, vname, ownerRoot, true)
+    }
+    if n.kind == NodeKind.Unary {
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true)
+    }
+    if n.kind == NodeKind.Binary || n.kind == NodeKind.Elvis {
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) && cg.exprSafeForBorrow(n.b, vname, ownerRoot, true)
+    }
+    if n.kind == NodeKind.Ternary {
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) && cg.exprSafeForBorrow(n.b, vname, ownerRoot, true) && cg.exprSafeForBorrow(n.c, vname, ownerRoot, true)
+    }
+    if n.kind == NodeKind.Call {
+        cn = upCanonBuiltin(n.s1)
+        isSafeBi = (cn == "print" || cn == "len" || cn == "str" || cn == "int" || cn == "float" || cn == "bool" || cn == "is_alive" || cn == "mem_live" || cn == "mem_freed" || cn == "mem_str_live" || cn == "mem_scope_slots" || cn == "mem_scope_regions" || cn == "map_cap" || cn == "assert_eq" || cn == "assert_ne" || cn == "abs" || cn == "min" || cn == "max" || cn == "sqrt")
+        if isSafeBi {
+            for i in range(len(n.kids)) {
+                if !cg.exprSafeForBorrow(n.kids[i], vname, ownerRoot, true) { return false }
+            }
+            return true
+        }
+        # User function call: safe if every argument mentioning vname or ownerRoot is a primitive scalar (e.g., subtotal(x.price, x.qty))
+        for i in range(len(n.kids)) {
+            ak = n.kids[i]
+            usesV = cg.countIdentUses(ak, vname) > 0
+            usesO = ownerRoot != "" && cg.countIdentUses(ak, ownerRoot) > 0
+            if usesV || usesO {
+                if !cg.isPrimTy(cg.inferBorrowExprTy(ak)) { return false }
+                if usesV && !cg.exprSafeForBorrow(ak, vname, ownerRoot, true) { return false }
+            }
+        }
+        return true
+    }
+    if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
+        m = upCanonBuiltin(n.s1)
+        if m != "is_alive" && m != "len" && m != "has" && m != "read_n" && m != "to_str" && m != "to_int" && m != "to_float" && m != "starts_with" && m != "ends_with" && m != "contains" && m != "byte_at" && m != "trim" {
+            return false
+        }
+        if !cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) { return false }
+        for i in range(len(n.kids)) {
+            if !cg.exprSafeForBorrow(n.kids[i], vname, ownerRoot, true) { return false }
+        }
+        return true
+    }
+    return false
+}
+
+
+func cggStmtSafeForBorrow(cg: Codegen, id: int, vname: str, ownerRoot: str, ownerTy: str)  -> bool {
+    if id < 0 { return true }
+    n = cg.p.nodes[id]
+    if n.kind == NodeKind.PassStmt || n.kind == NodeKind.NoErrStmt || n.kind == NodeKind.BreakStmt || n.kind == NodeKind.ContinueStmt {
+        return true
+    }
+    if n.kind == NodeKind.Block {
+        for i in range(len(n.kids)) {
+            if !cg.stmtSafeForBorrow(n.kids[i], vname, ownerRoot, ownerTy) { return false }
+        }
+        return true
+    }
+    if n.kind == NodeKind.ExprStmt {
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true)
+    }
+    if n.kind == NodeKind.AssertStmt {
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) && cg.exprSafeForBorrow(n.b, vname, ownerRoot, true)
+    }
+    if n.kind == NodeKind.IfStmt {
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) && cg.stmtSafeForBorrow(n.b, vname, ownerRoot, ownerTy) && cg.stmtSafeForBorrow(n.c, vname, ownerRoot, ownerTy)
+    }
+    if n.kind == NodeKind.WhileStmt {
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) && cg.stmtSafeForBorrow(n.b, vname, ownerRoot, ownerTy)
+    }
+    if n.kind == NodeKind.ForStmt {
+        if n.s1 == vname || n.s1 == ownerRoot { return false }
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, true) && cg.exprSafeForBorrow(n.b, vname, ownerRoot, true) && cg.stmtSafeForBorrow(n.c, vname, ownerRoot, ownerTy)
+    }
+    if n.kind == NodeKind.VarAssign {
+        if n.s1 == vname || n.s1 == ownerRoot { return false }
+        lt = n.s2
+        if lt == "" && cg.varTypes.has(n.s1) { lt = cg.varTypes[n.s1] }
+        if lt == "" {
+            rhsN = cg.p.nodes[n.a]
+            if rhsN.kind == NodeKind.IntLit || rhsN.kind == NodeKind.FloatLit || rhsN.kind == NodeKind.BoolLit {
+                lt = "int"
+            } else if rhsN.kind == NodeKind.Binary {
+                lt = "int"
+            }
+        }
+        if !cg.isPrimTy(lt) { return false }
+        return cg.exprSafeForBorrow(n.a, vname, ownerRoot, false)
+    }
+    if n.kind == NodeKind.IndexAssign {
+        tRoot = cg.exprRootVar(n.a)
+        if tRoot == "" || tRoot == ownerRoot || tRoot == vname { return false }
+        if !cg.varTypes.has(tRoot) { return false }
+        tTy = cg.varTypes[tRoot]
+        if tTy == ownerTy { return false }
+        if !cg.containerHasPrimElem(tTy) { return false }
+        return cg.exprSafeForBorrow(n.b, vname, ownerRoot, false) && cg.exprSafeForBorrow(n.c, vname, ownerRoot, false)
+    }
+    if n.kind == NodeKind.FieldAssign {
+        tRoot = cg.exprRootVar(n.a)
+        if tRoot == "" || tRoot == ownerRoot || tRoot == vname { return false }
+        if !cg.varTypes.has(tRoot) { return false }
+        tTy = cg.stripOpt(cg.varTypes[tRoot])
+        if tTy == cg.stripOpt(ownerTy) { return false }
+        ft = cg.fieldTy(tTy, n.s1)
+        if !cg.isPrimTy(ft) { return false }
+        return cg.exprSafeForBorrow(n.b, vname, ownerRoot, false)
+    }
+    return false
+}
+
+
+func cggIsReadOnlyLocalBorrow(cg: Codegen, vname: str, rhsId: int)  -> bool {
+    if rhsId < 0 || cg.curBlockId < 0 || cg.curStmtIdx < 0 { return false }
+    rhs = cg.p.nodes[rhsId]
+    if rhs.kind != NodeKind.Index && rhs.kind != NodeKind.Field { return false }
+    ownerRoot = cg.exprRootVar(rhs.a)
+    if ownerRoot == "" || !cg.varTypes.has(ownerRoot) { return false }
+    ownerTy = cg.varTypes[ownerRoot]
+    for ci in range(len(cg.cleanKind)) {
+        if cg.cleanKind[ci] == 1 && cg.countIdentUses(cg.cleanNode[ci], vname) > 0 {
+            return false
+        }
+    }
+    blk = cg.p.nodes[cg.curBlockId]
+    lastUse = -1
+    j = cg.curStmtIdx + 1
+    while j < len(blk.kids) {
+        if cg.countIdentUses(blk.kids[j], vname) > 0 { lastUse = j }
+        j += 1
+    }
+    if lastUse < 0 { return true }
+    k = cg.curStmtIdx + 1
+    while k <= lastUse {
+        if !cg.stmtSafeForBorrow(blk.kids[k], vname, ownerRoot, ownerTy) { return false }
+        k += 1
+    }
+    return true
+}
+
+
+func cggWeakLockNeedsShare(cg: Codegen, vname: str)  -> bool {
+    if cg.curBlockId < 0 || cg.curStmtIdx < 0 { return true }
+    for ci in range(len(cg.cleanKind)) {
+        if cg.cleanKind[ci] == 1 && cg.countIdentUses(cg.cleanNode[ci], vname) > 0 {
+            return true
+        }
+    }
+    blk = cg.p.nodes[cg.curBlockId]
+    lastUse = -1
+    j = cg.curStmtIdx + 1
+    while j < len(blk.kids) {
+        if cg.countIdentUses(blk.kids[j], vname) > 0 { lastUse = j }
+        j += 1
+    }
+    if lastUse < 0 { return false }
+    k = cg.curStmtIdx + 1
+    while k <= lastUse {
+        if cg.stmtMayMutateOrEscape(blk.kids[k], vname) { return true }
+        k += 1
+    }
+    return false
+}
+
+
+func cggStmtSafeForUniqueLocal(cg: Codegen, id: int, vname: str)  -> bool {
+    if id < 0 { return true }
+    s = cg.p.nodes[id]
+    # Never treat a reassignment of vname itself as safe
+    if s.kind == NodeKind.VarAssign && s.s1 == vname { return false }
+    # Only allow side-effect-free non-aliasing statements that do NOT mention vname
+    # (Never allow mutating another object's field/index like `holder.left = nil` which could destroy vname!)
+    if cg.countIdentUses(id, vname) == 0 {
+        if s.kind == NodeKind.PassStmt { return true }
+        if s.kind == NodeKind.AssertStmt {
+            return cg.isPrimTy(cg.inferBorrowExprTy(s.a)) && !cg.stmtMayMutateOrEscape(s.a, vname)
+        }
+        if s.kind == NodeKind.VarAssign {
+            return cg.isPrimTy(cg.inferBorrowExprTy(s.a)) && !cg.stmtMayMutateOrEscape(s.a, vname)
+        }
+        return false
+    }
+    if s.kind == NodeKind.FieldAssign {
+        if s.a >= 0 && cg.p.nodes[s.a].kind == NodeKind.Ident && cg.p.nodes[s.a].s1 == vname {
+            if cg.countIdentUses(s.b, vname) == 0 && !cg.stmtMayMutateOrEscape(s.b, vname) {
+                return true
+            }
+        }
+        return false
+    }
+    if s.kind == NodeKind.IndexAssign {
+        if s.a >= 0 && cg.p.nodes[s.a].kind == NodeKind.Ident && cg.p.nodes[s.a].s1 == vname {
+            if cg.countIdentUses(s.b, vname) == 0 && cg.countIdentUses(s.c, vname) == 0 && !cg.stmtMayMutateOrEscape(s.b, vname) && !cg.stmtMayMutateOrEscape(s.c, vname) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+
+func cggLocalHandleCanStayUnique(cg: Codegen, vname: str)  -> bool {
+    if cg.curBlockId < 0 || cg.curStmtIdx < 0 { return false }
+    if cg.varWeakLock.has(vname) && cg.varWeakLock[vname] == 1 { return false }
+    if !cg.varDepth.has(vname) || cg.varDepth[vname] != cg.curDepth { return false }
+    for ci in range(len(cg.cleanKind)) {
+        if cg.cleanKind[ci] == 1 && cg.countIdentUses(cg.cleanNode[ci], vname) > 0 {
+            return false
+        }
+    }
+    blk = cg.p.nodes[cg.curBlockId]
+    if cg.curStmtIdx >= len(blk.kids) { return false }
+    # Only preserve uniqueness when current statement is a direct field/index store (e.g. a.mate = b),
+    # NOT when passing vname to a function (y = echo(a)) or creating a list/literal alias.
+    curS = cg.p.nodes[blk.kids[cg.curStmtIdx]]
+    if curS.kind != NodeKind.FieldAssign && curS.kind != NodeKind.IndexAssign { return false }
+    if cg.countIdentUses(blk.kids[cg.curStmtIdx], vname) != 1 { return false }
+    lastUse = -1
+    j = cg.curStmtIdx + 1
+    while j < len(blk.kids) {
+        sn = cg.p.nodes[blk.kids[j]]
+        if sn.kind == NodeKind.VarAssign && sn.s1 == vname { return false }
+        if cg.countIdentUses(blk.kids[j], vname) > 0 { lastUse = j }
+        j += 1
+    }
+    if lastUse < 0 { return false }
+    k = cg.curStmtIdx + 1
+    while k <= lastUse {
+        if !cg.stmtSafeForUniqueLocal(blk.kids[k], vname) { return false }
+        k += 1
+    }
+    return true
+}
+
+
+func cggEmitMarkSharedOrMove(cg: Codegen, exprId: int, valReg: str)  -> nil {
+    if exprId < 0 { return }
+    if cg.exprIsFresh(exprId) { return }
+    en = cg.p.nodes[exprId]
+    if en.kind == NodeKind.Ident {
+        if cg.canMoveLocal(en.s1) {
+            mp = cg.varPtrs[en.s1]
+            cg.emit("store i64 0, ptr " + mp)
+            return
+        }
+        if cg.localHandleCanStayUnique(en.s1) {
+            return
+        }
+        cg.emit("call void @up_mark_shared(i64 " + valReg + ")")
+        return
+    }
+    # Any non-fresh expression (Field, Index, non-fresh Call/MethodCall, DownFlow) may alias an existing handle
+    cg.emit("call void @up_mark_shared(i64 " + valReg + ")")
+}
+
+
+func cggStrExprIsFresh(cg: Codegen, exprId: int)  -> bool {
+    if exprId < 0 { return false }
+    en = cg.p.nodes[exprId]
+    if en.kind == NodeKind.StrLit || en.kind == NodeKind.Binary { return true }
+    if en.kind == NodeKind.Call {
+        cn = upCanonBuiltin(en.s1)
+        if cn == "str" || cn == "format" || cn == "input" || cn == "read_line" || cn == "chr" || cn == "format_float" || cn == "stacktrace" { return true }
+        return false
+    }
+    if en.kind == NodeKind.MethodCall {
+        m = upCanonBuiltin(en.s1)
+        if m == "to_str" || m == "str" || m == "trim" || m == "trim_start" || m == "trim_end" || m == "strip_prefix" || m == "strip_suffix" || m == "repeat" || m == "pad_left" || m == "pad_right" || m == "to_upper" || m == "to_lower" || m == "replace" || m == "slice" || m == "join" || m == "read_all" || m == "sha256" { return true }
+        return false
+    }
+    return false
+}
+
+
+func cggEmitStrMarkShared(cg: Codegen, exprId: int, valReg: str)  -> nil {
+    if exprId < 0 { return }
+    if cg.strExprIsFresh(exprId) { return }
+    en = cg.p.nodes[exprId]
+    if en.kind == NodeKind.StrLit { return }
+    if en.kind == NodeKind.Ident {
+        if cg.canMoveLocal(en.s1) {
+            mp = cg.varPtrs[en.s1]
+            cg.emit("store ptr null, ptr " + mp)
+            return
+        }
+        cg.emit("call void @up_str_mark_shared(ptr " + valReg + ")")
+        return
+    }
+    cg.emit("call void @up_str_mark_shared(ptr " + valReg + ")")
+}
+
+
+func cggStrRhsNeedsClone(cg: Codegen, exprId: int)  -> str {
+    if exprId < 0 { return "0" }
+    if cg.strExprIsFresh(exprId) { return "0" }
+    en = cg.p.nodes[exprId]
+    if en.kind == NodeKind.Ident {
+        if cg.canMoveLocal(en.s1) {
+            mp = cg.varPtrs[en.s1]
+            cg.emit("store ptr null, ptr " + mp)
+            return "0"
+        }
+        # Function parameter at top-level function block with no remaining uses:
+        # caller already marked shared if retained; runtime clones iff shared and moves zero-copy if unique.
+        if cg.curDepth == 1 && cg.varDepth.has(en.s1) && cg.varDepth[en.s1] == 0 {
+            if cg.curBlockId >= 0 && cg.curStmtIdx >= 0 {
+                blk = cg.p.nodes[cg.curBlockId]
+                if cg.curStmtIdx < len(blk.kids) && cg.countIdentUses(blk.kids[cg.curStmtIdx], en.s1) == 1 {
+                    usedLater = false
+                    j = cg.curStmtIdx + 1
+                    while j < len(blk.kids) {
+                        if cg.countIdentUses(blk.kids[j], en.s1) > 0 { usedLater = true; break }
+                        j += 1
+                    }
+                    if !usedLater { return "0" }
+                }
+            }
+        }
+        return "1"
+    }
+    return "1"
+}
+
+
+func cggLoopIsLayoutPure(cg: Codegen, nid: int)  -> bool {
+    if nid < 0 { return true }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.DropStmt || n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall || n.kind == NodeKind.UpFlow || n.kind == NodeKind.DownFlow || n.kind == NodeKind.OutStmt || n.kind == NodeKind.WithStmt || n.kind == NodeKind.TryCatch || n.kind == NodeKind.ThrowStmt {
+        return false
+    }
+    if n.kind == NodeKind.Call {
+        cn = upCanonBuiltin(n.s1)
+        if cn != "sqrt" && cn != "abs" && cn != "float" && cn != "int" && cn != "bool" && cn != "str" && cn != "print" && cn != "len" && cn != "assert_eq" && cn != "assert_ne" {
+            if !cg.pureScalarFns.has(n.s1) { return false }
+        }
+    }
+    if !cg.loopIsLayoutPure(n.a) { return false }
+    if !cg.loopIsLayoutPure(n.b) { return false }
+    if !cg.loopIsLayoutPure(n.c) { return false }
+    for i in range(len(n.kids)) {
+        if !cg.loopIsLayoutPure(n.kids[i]) { return false }
+    }
+    return true
+}
+
+
+func cggLoopHasInnerControl(cg: Codegen, nid: int)  -> bool {
+    if nid < 0 { return false }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.ForStmt || n.kind == NodeKind.WhileStmt || n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.BreakStmt || n.kind == NodeKind.ContinueStmt || n.kind == NodeKind.ThrowStmt {
+        return true
+    }
+    if cg.loopHasInnerControl(n.a) { return true }
+    if cg.loopHasInnerControl(n.b) { return true }
+    if cg.loopHasInnerControl(n.c) { return true }
+    for i in range(len(n.kids)) {
+        if cg.loopHasInnerControl(n.kids[i]) { return true }
+    }
+    return false
+}
+
+
+func cggIsHoistableListType(cg: Codegen, vt: str)  -> bool {
+    if vt.endsWith("?") { return false }
+    b = cg.stripOpt(vt)
+    if b.startsWith("List<") || b.startsWith("Array[") || b.startsWith("[") { return true }
+    return false
+}
+
+
+func cggCollectLoopLists(cg: Codegen, nid: int, cands: List<str>, seen: Map<str, int>, banned: Map<str, int>, ivName: str, ivIdx: Map<str, int>)  -> nil {
+    if nid < 0 { return }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.VarAssign {
+        banned[n.s1] = 1
+    } else if n.kind == NodeKind.MultiAssign {
+        for si in range(len(n.slist)) { banned[n.slist[si]] = 1 }
+    } else if n.kind == NodeKind.Index || n.kind == NodeKind.IndexAssign {
+        if n.a >= 0 && cg.p.nodes[n.a].kind == NodeKind.Ident {
+            v = cg.p.nodes[n.a].s1
+            if cg.isVarActive(v) {
+                vt = cg.varTypes[v]
+                if cg.isHoistableListType(vt) {
+                    et = cg.listElemTy(vt)
+                    if n.kind == NodeKind.IndexAssign && cg.elemKind(et) != 0 {
+                        banned[v] = 1
+                    } else {
+                        if !cg.hoistListData.has(v) && !seen.has(v) {
+                            seen[v] = 1
+                            cands.push(v)
+                        }
+                        if ivName != "" && n.b >= 0 && cg.p.nodes[n.b].kind == NodeKind.Ident && cg.p.nodes[n.b].s1 == ivName {
+                            ivIdx[v] = 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cg.collectLoopLists(n.a, cands, seen, banned, ivName, ivIdx)
+    cg.collectLoopLists(n.b, cands, seen, banned, ivName, ivIdx)
+    cg.collectLoopLists(n.c, cands, seen, banned, ivName, ivIdx)
+    for i in range(len(n.kids)) {
+        cg.collectLoopLists(n.kids[i], cands, seen, banned, ivName, ivIdx)
+    }
+}
+
+
+func cggHoistListsBeforeLoop(cg: Codegen, bodyId: int, line: int, ivName: str, ivIdxOut: Map<str, int>)  -> List<str> {
+    hoisted = List<str>()
+    if !cg.loopIsLayoutPure(bodyId) { return hoisted }
+    cands = List<str>()
+    seen = Map<str, int>()
+    banned = Map<str, int>()
+    cg.collectLoopLists(bodyId, cands, seen, banned, ivName, ivIdxOut)
+    for i in range(len(cands)) {
+        v = cands[i]
+        if banned.has(v) { continue }
+        ap = cg.varPtrs[v]
+        hv = cg.nextTmp()
+        cg.emit(hv + " = load i64, ptr " + ap)
+        pay = cg.nextTmp()
+        cg.emit(pay + " = call ptr @up_deref_exact(i64 " + hv + ", i32 2147483647, i32 " + str(line) + ", i32 1)")
+        dp = cg.nextTmp()
+        lp = cg.nextTmp()
+        dat = cg.nextTmp()
+        ln = cg.nextTmp()
+        cg.emit(dp + " = getelementptr %UpList, ptr " + pay + ", i32 0, i32 0")
+        cg.emit(lp + " = getelementptr %UpList, ptr " + pay + ", i32 0, i32 1")
+        cg.emit(dat + " = load ptr, ptr " + dp + ", !tbaa !15")
+        if cg.localConstListLen.has(v) {
+            ln = cg.localConstListLen[v]
+        } else {
+            cg.emit(ln + " = load i64, ptr " + lp + ", !tbaa !15")
+        }
+        cg.hoistListData[v] = dat
+        cg.hoistListLen[v] = ln
+        cg.hoistListOrder.push(v)
+        hoisted.push(v)
+    }
+    return hoisted
+}
+
+
+func cggUnhoistLists(cg: Codegen, hoisted: List<str>)  -> nil {
+    for i in range(len(hoisted)) {
+        v = hoisted[i]
+        cg.hoistListData.delete(v)
+        cg.hoistListLen.delete(v)
+        cg.hoistBoundsVar.delete(v)
+        cg.hoistRevBoundsVar.delete(v)
+        cg.hoistAddBoundsVar.delete(v)
+        cg.hoistNextBoundsVar.delete(v)
+        if len(cg.hoistListOrder) > 0 { cg.hoistListOrder.pop() }
+    }
+}
+
+
+func cggCollectRevListIdx(cg: Codegen, nid: int, ivName: str, outMap: Map<str, str>, mutated: Map<str, int>)  -> nil {
+    if nid < 0 { return }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.VarAssign {
+        mutated[n.s1] = 1
+    } else if n.kind == NodeKind.MultiAssign {
+        for si in range(len(n.slist)) { mutated[n.slist[si]] = 1 }
+    } else if (n.kind == NodeKind.Index || n.kind == NodeKind.IndexAssign) && n.a >= 0 && n.b >= 0 {
+        an = cg.p.nodes[n.a]
+        bn = cg.p.nodes[n.b]
+        if an.kind == NodeKind.Ident && bn.kind == NodeKind.Binary && bn.i1 == TokKind.Minus {
+            ln = cg.p.nodes[bn.a]
+            rn = cg.p.nodes[bn.b]
+            if ln.kind == NodeKind.Ident && rn.kind == NodeKind.Ident && rn.s1 == ivName && cg.isVarActive(ln.s1) && cg.varTypes[ln.s1] == "int" {
+                if !outMap.has(an.s1) {
+                    outMap[an.s1] = ln.s1
+                }
+            }
+        }
+    }
+    cg.collectRevListIdx(n.a, ivName, outMap, mutated)
+    cg.collectRevListIdx(n.b, ivName, outMap, mutated)
+    cg.collectRevListIdx(n.c, ivName, outMap, mutated)
+    for ki in range(len(n.kids)) {
+        cg.collectRevListIdx(n.kids[ki], ivName, outMap, mutated)
+    }
+}
+
+
+func cggCollectAddListIdx(cg: Codegen, nid: int, ivName: str, outMap: Map<str, str>, mutated: Map<str, int>)  -> nil {
+    if nid < 0 { return }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.VarAssign {
+        mutated[n.s1] = 1
+    } else if n.kind == NodeKind.MultiAssign {
+        for si in range(len(n.slist)) { mutated[n.slist[si]] = 1 }
+    } else if (n.kind == NodeKind.Index || n.kind == NodeKind.IndexAssign) && n.a >= 0 && n.b >= 0 {
+        an = cg.p.nodes[n.a]
+        bn = cg.p.nodes[n.b]
+        if an.kind == NodeKind.Ident && cg.hoistListData.has(an.s1) && bn.kind == NodeKind.Binary && bn.i1 == TokKind.Plus {
+            ln = cg.p.nodes[bn.a]
+            rn = cg.p.nodes[bn.b]
+            if ln.kind == NodeKind.Ident && rn.kind == NodeKind.Ident {
+                bvar = ""
+                if rn.s1 == ivName && ln.s1 != ivName && cg.isVarActive(ln.s1) && cg.varTypes[ln.s1] == "int" {
+                    bvar = ln.s1
+                } else if ln.s1 == ivName && rn.s1 != ivName && cg.isVarActive(rn.s1) && cg.varTypes[rn.s1] == "int" {
+                    bvar = rn.s1
+                }
+                if bvar != "" && !outMap.has(an.s1) {
+                    outMap[an.s1] = bvar
+                }
+            }
+        }
+    }
+    cg.collectAddListIdx(n.a, ivName, outMap, mutated)
+    cg.collectAddListIdx(n.b, ivName, outMap, mutated)
+    cg.collectAddListIdx(n.c, ivName, outMap, mutated)
+    for ki in range(len(n.kids)) {
+        cg.collectAddListIdx(n.kids[ki], ivName, outMap, mutated)
+    }
+}
+
+
+func cggCollectWasmLeaf32Args(cg: Codegen, nid: int, ivName: str, outVars: List<str>, seen: Map<str, int>, hasHit: List<int>)  -> nil {
+    if nid < 0 { return }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.Call && cg.wasmLeaf32.has(n.s1) {
+        allId = true
+        for ki in range(len(n.kids)) {
+            ak = cg.p.nodes[n.kids[ki]]
+            if ak.kind != NodeKind.Ident || (ak.s1 != ivName && (!cg.isVarActive(ak.s1) || cg.varTypes[ak.s1] != "int")) {
+                allId = false
+                break
+            }
+        }
+        if allId && len(n.kids) > 0 {
+            hasHit.push(1)
+            for ki in range(len(n.kids)) {
+                anm = cg.p.nodes[n.kids[ki]].s1
+                if anm != ivName && !seen.has(anm) {
+                    seen[anm] = 1
+                    outVars.push(anm)
+                }
+            }
+        }
+    }
+    cg.collectWasmLeaf32Args(n.a, ivName, outVars, seen, hasHit)
+    cg.collectWasmLeaf32Args(n.b, ivName, outVars, seen, hasHit)
+    cg.collectWasmLeaf32Args(n.c, ivName, outVars, seen, hasHit)
+    for ki in range(len(n.kids)) {
+        cg.collectWasmLeaf32Args(n.kids[ki], ivName, outVars, seen, hasHit)
+    }
+}
+
+
+func cggEmitListElemPtr(cg: Codegen, contNodeId: int, contReg: str, idxNodeId: int, idxReg: str, line: int)  -> str {
+    ep = cg.nextTmp()
+    if contNodeId >= 0 && cg.p.nodes[contNodeId].kind == NodeKind.Ident {
+        v = cg.p.nodes[contNodeId].s1
+        if cg.hoistListData.has(v) {
+            dat = cg.hoistListData[v]
+            ln = cg.hoistListLen[v]
+            if idxNodeId >= 0 {
+                idxN = cg.p.nodes[idxNodeId]
+                if cg.hoistBoundsVar.has(v) && idxN.kind == NodeKind.Ident && idxN.s1 == cg.hoistBoundsVar[v] {
+                    cg.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
+                    return ep
+                }
+                if cg.hoistNextBoundsVar.has(v) && idxN.kind == NodeKind.Ident && idxN.s1 == cg.hoistNextBoundsVar[v] {
+                    cg.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
+                    return ep
+                }
+                if cg.hoistRevBoundsVar.has(v) && idxN.kind == NodeKind.Binary && idxN.i1 == TokKind.Minus {
+                    ln2 = cg.p.nodes[idxN.a]
+                    rn2 = cg.p.nodes[idxN.b]
+                    if ln2.kind == NodeKind.Ident && rn2.kind == NodeKind.Ident && (ln2.s1 + "|" + rn2.s1) == cg.hoistRevBoundsVar[v] {
+                        cg.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
+                        return ep
+                    }
+                }
+                if cg.hoistAddBoundsVar.has(v) && idxN.kind == NodeKind.Binary && idxN.i1 == TokKind.Plus {
+                    ln3 = cg.p.nodes[idxN.a]
+                    rn3 = cg.p.nodes[idxN.b]
+                    if ln3.kind == NodeKind.Ident && rn3.kind == NodeKind.Ident {
+                        ak1 = ln3.s1 + "|" + rn3.s1
+                        ak2 = rn3.s1 + "|" + ln3.s1
+                        if ak1 == cg.hoistAddBoundsVar[v] || ak2 == cg.hoistAddBoundsVar[v] {
+                            cg.emit(ep + " = getelementptr inbounds i64, ptr " + dat + ", i64 " + idxReg)
+                            return ep
+                        }
+                    }
+                }
+            }
+            cg.emit(ep + " = call ptr @up_raw_elem_ptr_8(ptr " + dat + ", i64 " + ln + ", i64 " + idxReg + ", i32 " + str(line) + ", i32 1)")
+            return ep
+        }
+    }
+    cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + contReg + ", i64 " + idxReg + ", i32 " + str(line) + ", i32 1)")
+    return ep
+}
+
+
+func cggEmitScopedBlock(cg: Codegen, bid: int)  -> nil {
+    if bid < 0 || cg.terminated { return }
+    prevSc = cg.curScope
+    cleanBase = len(cg.cleanKind)
+    cg.pushVarScope()
+    scReg = ""
+    bnode = cg.p.nodes[bid]
+    needBlk = (bnode.i1 == 1) || (!cg.curDirectEscape && cg.opt.needsBlockScope(bid))
+    if needBlk {
+        scReg = cg.nextTmp()
+        cg.emit(scReg + " = call i32 @up_scope_enter()")
+        cg.curScope = scReg
+    }
+    cg.emitBlockStmts(bid)
+    if !cg.terminated {
+        cg.emitCleanupsTo(cleanBase)
+        if scReg != "" {
+            cg.emit("call void @up_scope_exit(i32 " + scReg + ")")
+        }
+    }
+    cg.truncateCleanups(cleanBase)
+    cg.popVarScope()
+    cg.curScope = prevSc
+}
+
+
+func cggClearRoCacheForVar(cg: Codegen, vname: str)  -> nil {
+    if !cg.curFuncReadOnly || len(cg.roDerefCache) == 0 { return }
+    pre = vname + "|"
+    ks = cg.roDerefCache.keys()
+    for i in range(len(ks)) {
+        if ks[i].startsWith(pre) {
+            cg.roDerefCache.delete(ks[i])
+        }
+    }
+}
+
+
+func cggCollectAssignedVars(cg: Codegen, nid: int, out: Map<str, int>)  -> nil {
+    if nid < 0 { return }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.VarAssign && n.s1 != "" {
+        out[n.s1] = 1
+    }
+    if n.kind == NodeKind.ForStmt {
+        if n.s1 != "" { out[n.s1] = 1 }
+        if n.s2 != "" { out[n.s2] = 1 }
+    }
+    if n.a >= 0 { cg.collectAssignedVars(n.a, out) }
+    if n.b >= 0 { cg.collectAssignedVars(n.b, out) }
+    if n.c >= 0 { cg.collectAssignedVars(n.c, out) }
+    for i in range(len(n.kids)) {
+        cg.collectAssignedVars(n.kids[i], out)
+    }
+}
+

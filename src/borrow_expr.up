@@ -1,0 +1,679 @@
+# Self-hosted up compiler: BorrowChecker expression type inference and expression checking.
+
+import TokKind from token
+import Node, NodeKind from ast
+import BorrowChecker from borrow
+import upCanonBuiltin, upIsFnType, upFnRetType, upIsFloatType from type_helpers
+
+func bcInferExprTyBasic(bc: BorrowChecker, n: Node) -> str {
+    if n.kind == NodeKind.TryProp {
+        it = bc.inferExprTy(n.a)
+        if it.endsWith("?") { return it.slice(0, len(it) - 1) }
+        return it
+    }
+    if n.kind == NodeKind.RangePat { return "int" }
+    if n.kind == NodeKind.IntLit { return "int" }
+    if n.kind == NodeKind.FloatLit { return "float" }
+    if n.kind == NodeKind.StrLit { return "str" }
+    if n.kind == NodeKind.BoolLit { return "bool" }
+    if n.kind == NodeKind.NilLit { return "nil" }
+    if n.kind == NodeKind.Ident {
+        if bc.isVarActive(n.s1) && bc.vars.has(n.s1) { return bc.vars[n.s1] }
+        if bc.tc.constTypes.has(n.s1) { return bc.tc.constTypes[n.s1] }
+        return n.s1
+    }
+    if n.kind == NodeKind.Elvis {
+        lt = bc.inferExprTy(n.a)
+        rt = bc.inferExprTy(n.b)
+        if lt == "nil" { return rt }
+        base = bc.tc.stripOpt(lt)
+        if rt == "nil" || rt.endsWith("?") { return bc.tc.makeOpt(base) }
+        if base == "int" && rt == "float" { return "float" }
+        if base == "float" && rt == "int" { return "float" }
+        return base
+    }
+    if n.kind == NodeKind.Ternary {
+        tt = bc.inferExprTy(n.b)
+        et = bc.inferExprTy(n.c)
+        if tt == "nil" && et == "nil" { return "nil" }
+        if tt == "nil" { return bc.tc.makeOpt(et) }
+        if et == "nil" { return bc.tc.makeOpt(tt) }
+        if (tt == "int" && et == "float") || (tt == "float" && et == "int") { return "float" }
+        if tt.endsWith("?") || et.endsWith("?") { return bc.tc.makeOpt(bc.tc.stripOpt(tt)) }
+        return tt
+    }
+    if n.kind == NodeKind.MatchExpr {
+        resT = ""
+        for ai in range(len(n.kids)) {
+            arm = bc.p.nodes[n.kids[ai]]
+            at = bc.inferExprTy(arm.a)
+            if at != "nil" && resT == "" { resT = at }
+        }
+        if resT == "" { return "nil" }
+        return resT
+    }
+    if n.kind == NodeKind.Unary {
+        st = bc.inferExprTy(n.a)
+        if n.i1 == TokKind.Bang { return "bool" }
+        return st
+    }
+    if n.kind == NodeKind.Binary {
+        lt = bc.inferExprTy(n.a)
+        rt = bc.inferExprTy(n.b)
+        if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne || n.i1 == TokKind.Le || n.i1 == TokKind.Ge || n.i1 == TokKind.And || n.i1 == TokKind.Or || n.i1 == TokKind.Lt || n.i1 == TokKind.Gt {
+            return "bool"
+        }
+        if lt == "str" && n.i1 == TokKind.Plus { return "str" }
+        if lt == "float" || rt == "float" { return "float" }
+        return lt
+    }
+    if n.kind == NodeKind.Call {
+        cn = upCanonBuiltin(n.s1)
+        if cn == "str" { return "str" }
+        if cn == "int" || cn == "len" || cn == "clock_ms" || cn == "mem_live" || cn == "mem_freed" || cn == "mem_str_live" || cn == "mem_scope_slots" || cn == "mem_scope_regions" || cn == "map_cap" { return "int" }
+        if cn == "float" || cn == "sqrt" || cn == "abs" { return "float" }
+        if cn == "is_alive" { return "bool" }
+        if cn == "weak" && len(n.kids) >= 1 {
+            return "Weak<" + bc.tc.stripOpt(bc.inferExprTy(n.kids[0])) + ">"
+        }
+        if cn == "freeze" && len(n.kids) >= 1 {
+            ft = bc.tc.stripOpt(bc.inferExprTy(n.kids[0]))
+            if ft.startsWith("Frozen<") { return ft }
+            return "Frozen<" + ft + ">"
+        }
+        if cn == "StrBuf" { return "StrBuf" }
+        if cn == "Error" { return "Error" }
+        if cn == "list_fill" && len(n.kids) >= 2 {
+            return "List<" + bc.inferExprTy(n.kids[1]) + ">"
+        }
+        if bc.tc.clsFields.has(n.s1) { return n.s1 }
+        if bc.tc.fnRets.has(n.s1) { return bc.tc.fnRets[n.s1] }
+        return "int"
+    }
+    return ""
+}
+
+func bcInferExprTyRest(bc: BorrowChecker, n: Node) -> str {
+    if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
+        rtRaw = bc.inferExprTy(n.a)
+        rt = bc.tc.stripFrozen(rtRaw)
+        m = upCanonBuiltin(n.s1)
+        isOptMc = (n.kind == NodeKind.OptMethodCall)
+        resMc = "int"
+        if m == "to_str" || m == "slice" || m == "str" || m == "read_all" || m == "env" || m == "sha256" || m == "trim" || m == "to_upper" || m == "to_lower" || m == "replace" { resMc = "str" }
+        else if m == "to_float" {
+            if len(n.kids) == 0 { resMc = "float" } else { resMc = "str" }
+        }
+        else if m == "to_bytes" { resMc = "Bytes" }
+        else if m == "to" && n.s2 != "" { resMc = n.s2 }
+        else if m == "to_array" && len(n.kids) == 1 {
+            et = bc.tc.arrayElemType(rt)
+            an = bc.p.nodes[n.kids[0]]
+            resMc = "Array[" + et + "|" + an.s1 + "]"
+        }
+        else if m == "to_int" || m == "len" || m == "exec" || m == "write_all" || m == "byte_at" { resMc = "int" }
+        else {
+            rtBase = bc.tc.stripOpt(rt)
+            if rtBase.startsWith("Weak<") && m == "is_alive" { resMc = "bool" }
+            else if rtBase.startsWith("Weak<") && m == "lock" { resMc = rtBase.slice(5, len(rtBase) - 1) + "?" }
+            else if m == "to_list" && rtBase.startsWith("Span<") { resMc = "List<" + rtBase.slice(5, len(rtBase) - 1) + ">" }
+            else if m == "read_n" && (rtBase == "str" || rtBase == "StrSpan") { resMc = "StrSpan" }
+            else if m == "read_n" && rtBase.startsWith("Span<") { resMc = rtBase }
+            else if m == "read_n" && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) { resMc = "Span<" + bc.tc.arrayElemType(rtBase) + ">" }
+            else if m == "pop" && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) { resMc = bc.tc.arrayElemType(rtBase) }
+            else if m == "join" && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) { resMc = "str" }
+            else if m == "filter" && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) { resMc = "List<" + bc.tc.arrayElemType(rtBase) + ">" }
+            else if m == "map" && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) && len(n.kids) == 1 {
+                mkn = bc.p.nodes[n.kids[0]]
+                if mkn.kind == NodeKind.Lambda && mkn.s2 != "" { resMc = "List<" + mkn.s2 + ">" }
+                else {
+                    mft = bc.inferExprTy(n.kids[0])
+                    if upIsFnType(mft) { resMc = "List<" + upFnRetType(mft) + ">" }
+                    else { resMc = "List<" + bc.tc.arrayElemType(rtBase) + ">" }
+                }
+            }
+            else if (m == "any" || m == "all") && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) { resMc = "bool" }
+            else if m == "for_each" && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) { resMc = "nil" }
+            else if (m == "reduce" || m == "fold") && (rtBase.startsWith("List<") || rtBase.startsWith("Array[")) && len(n.kids) >= 1 { resMc = bc.inferExprTy(n.kids[0]) }
+            else if bc.tc.isUpQueryGroup(rtBase) {
+                if m == "count" { resMc = "int" }
+                else if m == "items" { resMc = "List<" + bc.tc.upqueryGroupItemType(rtBase) + ">" }
+                else if m == "avg" { resMc = "float" }
+                else if m == "sum" {
+                    if upIsFloatType(bc.tc.stripOpt(bc.tc.upqueryGroupItemType(rtBase))) { resMc = "float" }
+                    else { resMc = "int" }
+                } else if m == "min" || m == "max" {
+                    resMc = bc.tc.upqueryGroupItemType(rtBase)
+                }
+            }
+            else if rtBase.startsWith("Side<") && m == "done" { resMc = "bool" }
+            else if rtBase.startsWith("Side<") && m == "next" { resMc = rtBase.slice(5, len(rtBase) - 1) }
+            else if m == "has" || m == "delete" || m == "exists" || m == "mkdir" || m == "starts_with" || m == "ends_with" || m == "contains" { resMc = "bool" }
+            else if m == "args" || m == "split" { resMc = "List<str>" }
+            else {
+                mk = rtBase + "__" + n.s1
+                if bc.tc.fnRets.has(mk) { resMc = bc.tc.fnRets[mk] }
+                else if bc.tc.receiverFuncs.has(rtBase + "." + n.s1) {
+                    rk = bc.tc.receiverFuncs[rtBase + "." + n.s1]
+                    if bc.tc.fnRets.has(rk) { resMc = bc.tc.fnRets[rk] }
+                }
+            }
+        }
+        if isOptMc { return bc.tc.makeOpt(resMc) }
+        return resMc
+    }
+    if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
+        ot = bc.tc.stripOpt(bc.tc.stripFrozen(bc.inferExprTy(n.a)))
+        resF = "int"
+        if bc.tc.isUpQueryGroup(ot) && n.s1 == "key" {
+            resF = bc.tc.upqueryGroupKeyType(ot)
+        } else if bc.tc.enumIsStr.has(ot) {
+            if bc.tc.enumIsStr[ot] == 1 { resF = "str" }
+            else { resF = "int" }
+        } else if bc.tc.clsFields.has(ot) {
+            fl = bc.tc.clsFields[ot]
+            ft = bc.tc.clsFtypes[ot]
+            for i in range(len(fl)) {
+                if fl[i] == n.s1 { resF = ft[i]; break }
+            }
+        }
+        if n.kind == NodeKind.OptField { return bc.tc.makeOpt(resF) }
+        return resF
+    }
+    if n.kind == NodeKind.CastExpr {
+        if n.i1 == 1 { return bc.tc.makeOpt(n.s1) }
+        if n.s1 == "record" { return bc.inferExprTy(n.a) }
+        return n.s1
+    }
+    if n.kind == NodeKind.IsExpr {
+        return "bool"
+    }
+    if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
+        ct = bc.tc.stripOpt(bc.tc.stripFrozen(bc.inferExprTy(n.a)))
+        resI = bc.tc.arrayElemType(ct)
+        if ct == "str" || ct == "StrSpan" { resI = "str" }
+        else if ct == "Json" { resI = "Json" }
+        else if ct.startsWith("Span<") { resI = ct.slice(5, len(ct) - 1) }
+        else if ct.startsWith("Map<") {
+            i = 4
+            while i < len(ct) {
+                if ct[i] == "," { resI = ct.readN(i + 1, len(ct) - 1 - (i + 1)).toStr(); break }
+                i += 1
+            }
+        }
+        if n.kind == NodeKind.OptIndex { return bc.tc.makeOpt(resI) }
+        return resI
+    }
+    if n.kind == NodeKind.UpFlow {
+        return "UpFlow<" + bc.inferExprTy(n.a) + ">"
+    }
+    if n.kind == NodeKind.NewGen {
+        return n.s1 + "<" + n.s2 + ">"
+    }
+    if n.kind == NodeKind.DownFlow {
+        flowT = bc.inferExprTy(n.a)
+        if flowT.startsWith("UpFlow<") { return flowT.slice(7, len(flowT) - 1) }
+        if flowT.startsWith("Side<") { return flowT.slice(5, len(flowT) - 1) }
+        return "int"
+    }
+    if n.kind == NodeKind.SideCall {
+        return "Side<" + bc.inferExprTy(n.a) + ">"
+    }
+    if n.kind == NodeKind.UpQuery {
+        srcT = bc.tc.stripFrozen(bc.inferExprTy(n.a))
+        isProv = bc.tc.isUpQueryProvider(srcT)
+        elemT = bc.tc.upquerySourceElemType(srcT)
+        bc.pushScope()
+        bc.bindVar(n.s1, elemT)
+        hasGrp = false
+        grpId = -1
+        for ci in range(3, len(n.kids)) {
+            clId = n.kids[ci]
+            if clId < 0 { continue }
+            cl = bc.p.nodes[clId]
+            if cl.kind != NodeKind.UpQueryClause { continue }
+            if cl.s1 == "join" || cl.s1 == "cross_join" {
+                jElemT = bc.tc.upquerySourceElemType(bc.tc.stripFrozen(bc.inferExprTy(cl.a)))
+                bc.bindVar(cl.s2, jElemT)
+            } else if cl.s1 == "left_join" {
+                jElemT = bc.tc.upquerySourceElemType(bc.tc.stripFrozen(bc.inferExprTy(cl.a)))
+                bc.bindVar(cl.s2, bc.tc.makeOpt(jElemT))
+            } else if cl.s1 == "group" {
+                hasGrp = true
+                grpId = clId
+            }
+        }
+        if hasGrp && grpId >= 0 {
+            gcl = bc.p.nodes[grpId]
+            gKeyT = bc.inferExprTy(gcl.b)
+            gItemT = elemT
+            if gcl.a >= 0 { gItemT = bc.inferExprTy(gcl.a) }
+            bc.pushScope()
+            bc.bindVar(gcl.s2, "UpQueryGroup<" + gKeyT + "," + gItemT + ">")
+        }
+        selT = bc.inferExprTy(n.c)
+        if hasGrp && grpId >= 0 { bc.popScope(n.line) }
+        bc.popScope(n.line)
+        if isProv { return bc.tc.upqueryProviderRetType(srcT, selT) }
+        return "List<" + selT + ">"
+    }
+    if n.kind == NodeKind.ListLit {
+        if len(n.kids) > 0 { return "List<" + bc.inferExprTy(n.kids[0]) + ">" }
+        return "List<int>"
+    }
+    return "int"
+}
+
+
+func bcInferExprTy(bc: BorrowChecker, id: int) -> str {
+    if id < 0 { return "int" }
+    n = bc.p.nodes[id]
+    r = bcInferExprTyBasic(bc, n)
+    if r != "" { return r }
+    return bcInferExprTyRest(bc, n)
+}
+
+func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bool) -> str {
+    if n.kind == NodeKind.TryProp {
+        it = bc.checkExpr(n.a, false)
+        if it.endsWith("?") { return it.slice(0, len(it) - 1) }
+        return it
+    }
+    if n.kind == NodeKind.RangePat {
+        bc.checkExpr(n.a, false)
+        bc.checkExpr(n.b, false)
+        return "int"
+    }
+    if n.kind == NodeKind.Ident {
+        if !allowDroppedIdent { bc.checkReadIdent(n.s1, n.line) }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.Unary {
+        bc.checkExpr(n.a, false)
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.Binary || n.kind == NodeKind.Elvis {
+        bc.remExprs.push(n.b)
+        bc.checkExpr(n.a, false)
+        bc.remExprs.pop()
+        bc.checkExpr(n.b, false)
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.Ternary {
+        bc.remExprs.push(n.b)
+        bc.remExprs.push(n.c)
+        bc.checkExpr(n.a, false)
+        bc.remExprs.pop()
+        bc.remExprs.pop()
+        bc.checkExpr(n.b, false)
+        bc.checkExpr(n.c, false)
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.MatchExpr {
+        bc.checkExpr(n.a, false)
+        for ai in range(len(n.kids)) {
+            arm = bc.p.nodes[n.kids[ai]]
+            for pi in range(len(arm.kids)) { bc.checkExpr(arm.kids[pi], false) }
+            bc.checkExpr(arm.a, false)
+        }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
+        bc.checkExpr(n.a, false)
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
+        bc.checkExpr(n.a, false)
+        bc.checkExpr(n.b, false)
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.NewGen {
+        # Reject containers holding borrowed views: List<StrSpan>(), Map<K, StrSpan>()
+        if n.s1 == "List" && bc.isSpanType(n.s2) {
+            bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type '" + n.s2 + "' inside list")
+        }
+        if n.s1 == "Map" {
+            i = 0
+            while i < len(n.s2) {
+                if n.s2[i] == "," {
+                    vt = n.s2.readN(i + 1, len(n.s2) - 1 - i).toStr().trim()
+                    if bc.isSpanType(vt) {
+                        bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type '" + vt + "' inside Map")
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.ListLit {
+        for i in range(len(n.kids)) {
+            et = bc.checkExpr(n.kids[i], false)
+            if bc.isSpanType(et) {
+                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in list literal")
+            }
+            if et.startsWith("UpFlow<") {
+                kn = bc.p.nodes[n.kids[i]]
+                if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) {
+                    if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
+                        bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
+                    }
+                    bc.flowState[kn.s1] = 1
+                }
+            }
+        }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.TupleLit {
+        for i in range(len(n.kids)) { bc.checkExpr(n.kids[i], false) }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.SetLit || n.kind == NodeKind.MapLit {
+        for i in range(len(n.kids)) { bc.checkExpr(n.kids[i], false) }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.CastExpr {
+        bc.checkExpr(n.a, false)
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.IsExpr {
+        bc.checkExpr(n.a, false)
+        return "bool"
+    }
+    if n.kind == NodeKind.UpFlow {
+        cn = bc.p.nodes[n.a]
+        for i in range(len(cn.kids)) {
+            at = bc.checkExpr(cn.kids[i], false)
+            if !bc.isSendable(at) {
+                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot pass non-Sendable type '" + at + "' across thread boundary in up flow (hint: pass scalar/str fields or communicate via Pipe)")
+            }
+        }
+        rt = bc.inferExprTy(n.a)
+        if !bc.isSendable(rt) {
+            bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot return non-Sendable type '" + rt + "' across thread boundary in up flow (hint: return a scalar, str, or enum value)")
+        }
+        return "UpFlow<" + rt + ">"
+    }
+    if n.kind == NodeKind.DownFlow {
+        dt = bc.checkExpr(n.a, false)
+        if dt.startsWith("UpFlow<") {
+            an = bc.p.nodes[n.a]
+            if an.kind == NodeKind.Ident && bc.isVarActive(an.s1) {
+                if bc.flowState.has(an.s1) && bc.flowState[an.s1] == 1 {
+                    bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + an.s1 + "' was already consumed by down")
+                }
+                bc.flowState[an.s1] = 1
+            } else if an.kind == NodeKind.Index {
+                cn = bc.p.nodes[an.a]
+                if cn.kind == NodeKind.Ident && bc.isVarActive(cn.s1) {
+                    bc.consumeFlowListIndex(cn.s1, an.b, n.line)
+                }
+            }
+        }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.SideCall {
+        cn = bc.p.nodes[n.a]
+        for i in range(len(cn.kids)) {
+            bc.checkExpr(cn.kids[i], false)
+        }
+        return "Side<" + bc.inferExprTy(n.a) + ">"
+    }
+    return ""
+}
+
+func bcCheckExprUpQueryAndCall(bc: BorrowChecker, id: int, n: Node) -> str {
+    if n.kind == NodeKind.UpQuery {
+        srcT = bc.tc.stripFrozen(bc.checkExpr(n.a, false))
+        isProv = bc.tc.isUpQueryProvider(srcT)
+        elemT = bc.tc.upquerySourceElemType(srcT)
+        bc.pushScope()
+        bc.bindVar(n.s1, elemT)
+        hasGrp = false
+        grpId = -1
+        havId = -1
+        ordIds = List<int>()
+        for ci in range(3, len(n.kids)) {
+            clId = n.kids[ci]
+            if clId < 0 { continue }
+            cl = bc.p.nodes[clId]
+            if cl.kind != NodeKind.UpQueryClause { continue }
+            if cl.s1 == "join" || cl.s1 == "cross_join" {
+                jSrcT = bc.tc.stripFrozen(bc.checkExpr(cl.a, false))
+                jElemT = bc.tc.upquerySourceElemType(jSrcT)
+                bc.bindVar(cl.s2, jElemT)
+                if cl.b >= 0 { bc.checkExpr(cl.b, false) }
+            } else if cl.s1 == "left_join" {
+                jSrcT = bc.tc.stripFrozen(bc.checkExpr(cl.a, false))
+                jElemT = bc.tc.upquerySourceElemType(jSrcT)
+                bc.pushScope()
+                bc.bindVar(cl.s2, jElemT)
+                if cl.b >= 0 { bc.checkExpr(cl.b, false) }
+                bc.popScope(cl.line)
+                bc.bindVar(cl.s2, bc.tc.makeOpt(jElemT))
+            } else if cl.s1 == "group" {
+                hasGrp = true
+                grpId = clId
+            } else if cl.s1 == "having" {
+                havId = clId
+            } else if cl.s1 == "orderby" {
+                ordIds.push(clId)
+            }
+        }
+        if n.b >= 0 { bc.checkExpr(n.b, false) }
+        if hasGrp && grpId >= 0 {
+            gcl = bc.p.nodes[grpId]
+            gKeyT = bc.checkExpr(gcl.b, false)
+            gItemT = elemT
+            if gcl.a >= 0 { gItemT = bc.checkExpr(gcl.a, false) }
+            bc.pushScope()
+            bc.bindVar(gcl.s2, "UpQueryGroup<" + gKeyT + "," + gItemT + ">")
+        }
+        if havId >= 0 {
+            hcl = bc.p.nodes[havId]
+            if hcl.a >= 0 { bc.checkExpr(hcl.a, false) }
+        }
+        if len(ordIds) > 0 {
+            for oi in range(len(ordIds)) {
+                ocl = bc.p.nodes[ordIds[oi]]
+                if ocl.a >= 0 { bc.checkExpr(ocl.a, false) }
+            }
+        } else if len(n.kids) >= 1 && n.kids[0] >= 0 {
+            bc.checkExpr(n.kids[0], false)
+        }
+        if len(n.kids) >= 2 && n.kids[1] >= 0 { bc.checkExpr(n.kids[1], false) }
+        if len(n.kids) >= 3 && n.kids[2] >= 0 { bc.checkExpr(n.kids[2], false) }
+        selT = bc.checkExpr(n.c, false)
+        if hasGrp && grpId >= 0 { bc.popScope(n.line) }
+        bc.popScope(n.line)
+        if isProv { return bc.tc.upqueryProviderRetType(srcT, selT) }
+        return "List<" + selT + ">"
+    }
+    if n.kind == NodeKind.Call {
+        cn = upCanonBuiltin(n.s1)
+        if cn == "down_all" {
+            for i in range(len(n.kids)) {
+                bc.checkExpr(n.kids[i], false)
+                kn = bc.p.nodes[n.kids[i]]
+                if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) {
+                    if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
+                        bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed")
+                    }
+                    bc.flowState[kn.s1] = 1
+                } else if kn.kind == NodeKind.Index {
+                    cn2 = bc.p.nodes[kn.a]
+                    if cn2.kind == NodeKind.Ident && bc.isVarActive(cn2.s1) {
+                        bc.consumeFlowListIndex(cn2.s1, kn.b, n.line)
+                    }
+                }
+            }
+            return "tuple"
+        }
+        if cn == "is_alive" {
+            for i in range(len(n.kids)) { bc.checkExpr(n.kids[i], true) }
+            return "bool"
+        }
+        if cn == "freeze" && len(n.kids) >= 1 {
+            ft = bc.checkExpr(n.kids[0], false)
+            kn = bc.p.nodes[n.kids[0]]
+            if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) && bc.aliasGroup.has(kn.s1) {
+                fg = bc.aliasGroup[kn.s1]
+                if fg >= 0 && fg < len(bc.frozenGrp) { bc.frozenGrp[fg] = 1 }
+            }
+            if ft.startsWith("Frozen<") { return ft }
+            return "Frozen<" + ft + ">"
+        }
+        if cn == "list_fill" && len(n.kids) >= 2 {
+            bc.checkExpr(n.kids[0], false)
+            ft = bc.checkExpr(n.kids[1], false)
+            if bc.isSpanType(ft) {
+                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in listFill()")
+            }
+            return "List<" + ft + ">"
+        }
+        if (cn == "clear" || cn == "copy" || cn == "take") && len(n.kids) >= 1 {
+            for i in range(len(n.kids)) { bc.checkExpr(n.kids[i], false) }
+            ap0 = bc.resolveOwnerPath(n.kids[0])
+            if ap0 != "" {
+                bc.checkMutateOwner(ap0, n.line)
+                bc.checkCallMutViewConflict(ap0, n.kids, 0, n.line)
+            }
+            return bc.inferExprTy(id)
+        }
+        isCtor = bc.tc.clsIds.has(n.s1)
+        hasMut = bc.fnMutatesParams.has(n.s1)
+        for i in range(len(n.kids)) {
+            # Push remaining sibling args so mutations in arg[i] detect reads in arg[i+1..]
+            remBase = len(bc.remExprs)
+            for j in range(i + 1, len(n.kids)) { bc.remExprs.push(n.kids[j]) }
+            at = bc.checkExpr(n.kids[i], false)
+            while len(bc.remExprs) > remBase { bc.remExprs.pop() }
+            if isCtor && bc.isSpanType(at) {
+                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot pass borrowed view into class constructor '" + n.s1 + "'")
+            }
+            if at.startsWith("UpFlow<") {
+                kn = bc.p.nodes[n.kids[i]]
+                if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) {
+                    if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
+                        bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
+                    }
+                }
+            }
+            if hasMut && bc.intListContains(bc.fnMutatesParams[n.s1], i) {
+                ap = bc.resolveOwnerPath(n.kids[i])
+                if ap != "" {
+                    bc.checkMutateOwner(ap, n.line)
+                    bc.checkCallMutViewConflict(ap, n.kids, i, n.line)
+                }
+            }
+        }
+        return bc.inferExprTy(id)
+    }
+    return ""
+}
+
+func bcCheckExprMethodCall(bc: BorrowChecker, id: int, n: Node) -> str {
+    if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
+        m = upCanonBuiltin(n.s1)
+        rn = bc.p.nodes[n.a]
+        # Handle (f1, f2).down_all()
+        if m == "down_all" && rn.kind == NodeKind.TupleLit {
+            for i in range(len(rn.kids)) {
+                bc.checkExpr(rn.kids[i], false)
+                kn = bc.p.nodes[rn.kids[i]]
+                if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) {
+                    if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
+                        bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed")
+                    }
+                    bc.flowState[kn.s1] = 1
+                } else if kn.kind == NodeKind.Index {
+                    cn2 = bc.p.nodes[kn.a]
+                    if cn2.kind == NodeKind.Ident && bc.isVarActive(cn2.s1) {
+                        bc.consumeFlowListIndex(cn2.s1, kn.b, n.line)
+                    }
+                }
+            }
+            return "tuple"
+        }
+        remRecvBase = len(bc.remExprs)
+        for j in range(len(n.kids)) { bc.remExprs.push(n.kids[j]) }
+        recvT = bc.checkExpr(n.a, false)
+        while len(bc.remExprs) > remRecvBase { bc.remExprs.pop() }
+        for i in range(len(n.kids)) {
+            remArgBase = len(bc.remExprs)
+            for j in range(i + 1, len(n.kids)) { bc.remExprs.push(n.kids[j]) }
+            at = bc.checkExpr(n.kids[i], false)
+            while len(bc.remExprs) > remArgBase { bc.remExprs.pop() }
+            if m == "push" && bc.isSpanType(at) {
+                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot push borrowed view into list")
+            }
+            if m == "push" && at.startsWith("UpFlow<") {
+                kn = bc.p.nodes[n.kids[i]]
+                if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) {
+                    if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
+                        bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
+                    }
+                    bc.flowState[kn.s1] = 1
+                }
+                if rn.kind == NodeKind.Ident && bc.isVarActive(rn.s1) {
+                    bc.pushFlowList(rn.s1)
+                }
+            }
+        }
+        rpath = bc.resolveOwnerPath(n.a)
+        if rpath != "" {
+            if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "take" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" {
+                bc.checkMutateOwner(rpath, n.line)
+                bc.checkCallMutViewConflict(rpath, n.kids, -1, n.line)
+            } else {
+                rbaseT = bc.tc.stripOpt(bc.tc.stripFrozen(recvT))
+                mkey = rbaseT + "__" + n.s1
+                if bc.fnMutatesParams.has(mkey) {
+                    mps = bc.fnMutatesParams[mkey]
+                    if bc.intListContains(mps, 0) {
+                        bc.checkMutateOwner(rpath, n.line)
+                        bc.checkCallMutViewConflict(rpath, n.kids, -1, n.line)
+                    }
+                    for mi in range(len(n.kids)) {
+                        if bc.intListContains(mps, mi + 1) {
+                            mapath = bc.resolveOwnerPath(n.kids[mi])
+                            if mapath != "" {
+                                bc.checkMutateOwner(mapath, n.line)
+                                bc.checkCallMutViewConflict(mapath, n.kids, mi, n.line)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if rn.kind == NodeKind.Ident && bc.isVarActive(rn.s1) {
+            if recvT.startsWith("UpFlow<") && (m == "down" || m == "wait" || m == "detach") {
+                if bc.flowState.has(rn.s1) && bc.flowState[rn.s1] == 1 {
+                    bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + rn.s1 + "' was already consumed")
+                }
+                bc.flowState[rn.s1] = 1
+            } else if recvT.startsWith("List<UpFlow<") && (m == "down_all" || m == "wait_all" || m == "wait_any") {
+                bc.consumeFlowListAll(rn.s1, n.line)
+            }
+        } else if rn.kind == NodeKind.Index && recvT.startsWith("UpFlow<") && (m == "down" || m == "wait" || m == "detach") {
+            cn3 = bc.p.nodes[rn.a]
+            if cn3.kind == NodeKind.Ident && bc.isVarActive(cn3.s1) {
+                bc.consumeFlowListIndex(cn3.s1, rn.b, n.line)
+            }
+        }
+        return bc.inferExprTy(id)
+    }
+    return bc.inferExprTy(id)
+}
+
+
+func bcCheckExpr(bc: BorrowChecker, id: int, allowMoved: bool) -> str {
+    if id < 0 { return "int" }
+    n = bc.p.nodes[id]
+    r1 = bcCheckExprBasic(bc, id, n, allowMoved)
+    if r1 != "" { return r1 }
+    r2 = bcCheckExprUpQueryAndCall(bc, id, n)
+    if r2 != "" { return r2 }
+    return bcCheckExprMethodCall(bc, id, n)
+}

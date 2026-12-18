@@ -1,8 +1,49 @@
 # Self-hosted up compiler: Unified structured diagnostics with exact spans, UTF-8/UTF-16 coordinates,
-# Rust-style CLI rendering (`^~~~`), NO_COLOR-aware ANSI styling, edit-distance suggestions, and LSP JSON formatting.
+# Rust-style multi-span secondary labels (`^~~~` / `---`), structured fix-it patches, canonical E0xxx
+# error doc links, NO_COLOR-aware ANSI styling, edit-distance suggestions, and LSP JSON formatting.
 
 import os
 import term
+
+class DiagLabel {
+    file: str
+    line: int
+    col: int
+    startByte: int
+    endByte: int
+    msg: str
+    isPrimary: bool
+
+    func init(file: str, line: int, col: int, startByte: int, endByte: int, msg: str, isPrimary: bool) {
+        this.file = file
+        this.line = line
+        this.col = col
+        this.startByte = startByte
+        this.endByte = endByte
+        this.msg = msg
+        this.isPrimary = isPrimary
+    }
+}
+
+class DiagFixIt {
+    title: str
+    file: str
+    line: int
+    col: int
+    startByte: int
+    endByte: int
+    replacement: str
+
+    func init(title: str, file: str, line: int, col: int, startByte: int, endByte: int, replacement: str) {
+        this.title = title
+        this.file = file
+        this.line = line
+        this.col = col
+        this.startByte = startByte
+        this.endByte = endByte
+        this.replacement = replacement
+    }
+}
 
 class Diag {
     code: str
@@ -17,6 +58,8 @@ class Diag {
     relLine: int
     relCol: int
     relMsg: str
+    labels: List<DiagLabel>
+    fixes: List<DiagFixIt>
 
     func init(code: str, msg: str, help: str, file: str, line: int, col: int, startByte: int, endByte: int) {
         this.code = code
@@ -31,6 +74,8 @@ class Diag {
         this.relLine = 0
         this.relCol = 0
         this.relMsg = ""
+        this.labels = List<DiagLabel>()
+        this.fixes = List<DiagFixIt>()
     }
 }
 
@@ -40,6 +85,61 @@ func diagWithNote(d: Diag, rfile: str, rline: int, rcol: int, rmsg: str) -> Diag
     d.relCol = rcol
     d.relMsg = rmsg
     return d
+}
+
+func diagWithLabel(d: Diag, lfile: str, lline: int, lcol: int, sbyte: int, ebyte: int, lmsg: str) -> Diag {
+    d.labels.push(DiagLabel(lfile, lline, lcol, sbyte, ebyte, lmsg, false))
+    if d.relLine == 0 && lline > 0 && lmsg != "" {
+        d.relFile = lfile
+        d.relLine = lline
+        d.relCol = lcol
+        d.relMsg = lmsg
+    }
+    return d
+}
+
+func diagWithFix(d: Diag, title: str, ffile: str, fline: int, fcol: int, sbyte: int, ebyte: int, repl: str) -> Diag {
+    d.fixes.push(DiagFixIt(title, ffile, fline, fcol, sbyte, ebyte, repl))
+    return d
+}
+
+func diagCanonicalCode(code: str) -> str {
+    match code {
+        "E_LEX" => return "E0001"
+        "E_PARSE" => return "E0002"
+        "E_UNKNOWN_MODULE" => return "E0003"
+        "E_PRIVATE_SYMBOL" => return "E0004"
+        "E_TYPE_CYCLE" => return "E0005"
+        "E_INHERIT_CYCLE" => return "E0006"
+        "E_UNDEFINED_VAR" => return "E0010"
+        "E_UNDEFINED_FUNC" => return "E0011"
+        "E_UNDEFINED_TYPE" => return "E0012"
+        "E_UNDEFINED_FIELD" => return "E0013"
+        "E_UNDEFINED_METHOD" => return "E0014"
+        "E_TYPE_MISMATCH" => return "E0020"
+        "E_RETURN_TYPE" => return "E0021"
+        "E_INVALID_ARG_TYPE" => return "E0022"
+        "E_ARG_COUNT" => return "E0023"
+        "E_TYPE_ARITY" => return "E0024"
+        "E_BOUND_NOT_SATISFIED" => return "E0025"
+        "E_MISSING_ASSOC_TYPE" => return "E0026"
+        "E_NON_EXHAUSTIVE_MATCH" => return "E0030"
+        "E_TRY_INCOMPATIBLE" => return "E0031"
+        "E_IMMUTABLE_ASSIGN", "E_CONST_ASSIGN" => return "E0040"
+        "E_BORROW_MUT" => return "E0050"
+        "E_BORROW_ESCAPE" => return "E0051"
+        "E_USE_AFTER_MOVE" => return "E0052"
+        "E_DOUBLE_DROP" => return "E0053"
+        "E_FLOW_UNHANDLED" => return "E0060"
+        "E_FLOW_CONSUMED" => return "E0061"
+        _ => return ""
+    }
+}
+
+func diagErrorDocUrl(code: str) -> str {
+    canon = diagCanonicalCode(code)
+    if canon == "" { return "" }
+    return "https://up-lang.org/docs/errors#" + canon
 }
 
 func diagUtf8CharLen(b: int) -> int {
@@ -249,8 +349,123 @@ func diagDefaultHelp(code: str) -> str {
         "E_RETURN_TYPE" => return "return a value matching the declared function return type"
         "E_INVALID_ARG_TYPE" => return "pass an argument matching the parameter type or cast explicitly"
         "E_IMMUTABLE_ASSIGN", "E_CONST_ASSIGN" => return "bind a mutable variable instead of reassigning a 'const' or frozen binding"
+        "E_NON_EXHAUSTIVE_MATCH" => return "add the missing match arm(s) or a wildcard '_ => ...' arm"
+        "E_TRY_INCOMPATIBLE" => return "use '?' only on optional values inside a function returning an optional type 'T?'"
+        "E_MISSING_ASSOC_TYPE" => return "define the required associated type with `type <Name> = <ConcreteType>` inside the class body"
         "E_PARSE" => return "check syntax near the caret for missing braces, parentheses, or separators"
         _ => return ""
+    }
+}
+
+func diagLookupSource(sources: Map<str, str>, fpath: str) -> str {
+    if sources.has(fpath) { return sources[fpath] }
+    if sources.has("") { return sources[""] }
+    return ""
+}
+
+func diagRenderSpanBlock(sb: StrBuf, src: str, ln: int, cl: int, startByte: int, endByte: int, markerCh: str, tailCh: str, ansiStyle: str, labelMsg: str, useColor: bool) -> nil {
+    if src == "" { return }
+    srcLine = diagLineSlice(src, ln)
+    lineStart = diagLineStartByte(src, ln)
+    lineEnd = lineStart + len(srcLine)
+    gutter = str(ln)
+    pad = diagRepeatCh(" ", len(gutter))
+    bar = diagAnsi("36", "|", useColor)
+    sb.append("\n ")
+    sb.append(pad)
+    sb.append(" ")
+    sb.append(bar)
+    sb.append("\n ")
+    sb.append(diagAnsi("36", gutter, useColor))
+    sb.append(" ")
+    sb.append(bar)
+    sb.append(" ")
+    sb.append(srcLine)
+
+    lead = diagCaretLead(srcLine, cl - 1)
+    spanLen = 1
+    if endByte > startByte && startByte >= lineStart {
+        eb = endByte
+        if eb > lineEnd { eb = lineEnd }
+        if eb > startByte {
+            spanLen = diagCountCodePoints(src, startByte, eb)
+        }
+    } else if startByte >= lineStart {
+        inf = diagInferEndByte(src, startByte)
+        if inf > lineEnd { inf = lineEnd }
+        if inf > startByte {
+            spanLen = diagCountCodePoints(src, startByte, inf)
+        }
+    }
+    if spanLen < 1 { spanLen = 1 }
+    caret = markerCh
+    if spanLen > 1 {
+        caret = caret + diagRepeatCh(tailCh, spanLen - 1)
+    }
+    sb.append("\n ")
+    sb.append(pad)
+    sb.append(" ")
+    sb.append(bar)
+    sb.append(" ")
+    sb.append(lead)
+    sb.append(diagAnsi(ansiStyle, caret, useColor))
+    if labelMsg != "" {
+        sb.append(" ")
+        sb.append(diagAnsi(ansiStyle, labelMsg, useColor))
+    }
+}
+
+func diagRenderSecondaryLabels(sb: StrBuf, d: Diag, flabel: str, sources: Map<str, str>, useColor: bool) -> nil {
+    if len(d.labels) > 0 {
+        for li in range(len(d.labels)) {
+            lb = d.labels[li]
+            lf = lb.file
+            if lf == "" { lf = flabel }
+            lsrc = diagLookupSource(sources, lf)
+            lln = lb.line
+            lcl = lb.col
+            if lsrc != "" && (lb.startByte > 0 || lb.endByte > 0) {
+                llc = diagLineCol(lsrc, lb.startByte)
+                if llc[0] > 0 {
+                    lln = llc[0]
+                    lcl = llc[1]
+                }
+            }
+            if lln < 1 { lln = 1 }
+            if lcl < 1 { lcl = 1 }
+            sb.append("\n  ")
+            sb.append(diagAnsi("1;36", ":::", useColor))
+            sb.append(" ")
+            sb.append(lf)
+            sb.append(":")
+            sb.append(str(lln))
+            sb.append(":")
+            sb.append(str(lcl))
+            if lsrc != "" {
+                diagRenderSpanBlock(sb, lsrc, lln, lcl, lb.startByte, lb.endByte, "-", "-", "1;36", lb.msg, useColor)
+            } else if lb.msg != "" {
+                sb.append(" — ")
+                sb.append(lb.msg)
+            }
+        }
+        return
+    }
+    if d.relLine > 0 && d.relMsg != "" {
+        rf = d.relFile
+        if rf == "" { rf = flabel }
+        rc = d.relCol
+        if rc < 1 { rc = 1 }
+        sb.append("\n")
+        sb.append(diagAnsi("1;36", "note", useColor))
+        sb.append(": ")
+        sb.append(d.relMsg)
+        sb.append(" (")
+        sb.append(rf)
+        sb.append(":")
+        sb.append(str(d.relLine))
+        sb.append(":")
+        sb.append(str(rc))
+        sb.append(")")
     }
 }
 
@@ -263,13 +478,7 @@ func diagRenderWithColor(d: Diag, sources: Map<str, str>, useColor: bool) -> str
     sb.append(diagAnsi("1", d.msg, useColor))
     sb.append("\n")
 
-    src = ""
-    if sources.has(d.file) {
-        src = sources[d.file]
-    } else if sources.has("") {
-        src = sources[""]
-    }
-
+    src = diagLookupSource(sources, d.file)
     ln = d.line
     cl = d.col
     if src != "" && (d.startByte > 0 || d.endByte > 0) {
@@ -293,70 +502,9 @@ func diagRenderWithColor(d: Diag, sources: Map<str, str>, useColor: bool) -> str
     sb.append(":")
     sb.append(str(cl))
 
-    if src != "" {
-        srcLine = diagLineSlice(src, ln)
-        lineStart = diagLineStartByte(src, ln)
-        lineEnd = lineStart + len(srcLine)
-        gutter = str(ln)
-        pad = diagRepeatCh(" ", len(gutter))
-        bar = diagAnsi("36", "|", useColor)
-        sb.append("\n ")
-        sb.append(pad)
-        sb.append(" ")
-        sb.append(bar)
-        sb.append("\n ")
-        sb.append(diagAnsi("36", gutter, useColor))
-        sb.append(" ")
-        sb.append(bar)
-        sb.append(" ")
-        sb.append(srcLine)
+    diagRenderSpanBlock(sb, src, ln, cl, d.startByte, d.endByte, "^", "~", "1;31", "", useColor)
+    diagRenderSecondaryLabels(sb, d, flabel, sources, useColor)
 
-        lead = diagCaretLead(srcLine, cl - 1)
-        spanLen = 1
-        if d.endByte > d.startByte && d.startByte >= lineStart {
-            eb = d.endByte
-            if eb > lineEnd { eb = lineEnd }
-            if eb > d.startByte {
-                spanLen = diagCountCodePoints(src, d.startByte, eb)
-            }
-        } else if d.startByte >= lineStart {
-            inf = diagInferEndByte(src, d.startByte)
-            if inf > lineEnd { inf = lineEnd }
-            if inf > d.startByte {
-                spanLen = diagCountCodePoints(src, d.startByte, inf)
-            }
-        }
-        if spanLen < 1 { spanLen = 1 }
-        caret = "^"
-        if spanLen > 1 {
-            caret = caret + diagRepeatCh("~", spanLen - 1)
-        }
-        sb.append("\n ")
-        sb.append(pad)
-        sb.append(" ")
-        sb.append(bar)
-        sb.append(" ")
-        sb.append(lead)
-        sb.append(diagAnsi("1;31", caret, useColor))
-    }
-
-    if d.relLine > 0 && d.relMsg != "" {
-        rf = d.relFile
-        if rf == "" { rf = flabel }
-        rc = d.relCol
-        if rc < 1 { rc = 1 }
-        sb.append("\n")
-        sb.append(diagAnsi("1;36", "note", useColor))
-        sb.append(": ")
-        sb.append(d.relMsg)
-        sb.append(" (")
-        sb.append(rf)
-        sb.append(":")
-        sb.append(str(d.relLine))
-        sb.append(":")
-        sb.append(str(rc))
-        sb.append(")")
-    }
     helpText = d.help
     if helpText == "" {
         helpText = diagDefaultHelp(code)
@@ -366,6 +514,25 @@ func diagRenderWithColor(d: Diag, sources: Map<str, str>, useColor: bool) -> str
         sb.append(diagAnsi("1;32", "help", useColor))
         sb.append(": ")
         sb.append(helpText)
+    }
+    for fi in range(len(d.fixes)) {
+        fx = d.fixes[fi]
+        sb.append("\n")
+        sb.append(diagAnsi("1;32", "fix", useColor))
+        sb.append(": ")
+        sb.append(fx.title)
+        if fx.replacement != "" {
+            sb.append(" -> `")
+            sb.append(fx.replacement.replace("\n", "\\n"))
+            sb.append("`")
+        }
+    }
+    docUrl = diagErrorDocUrl(code)
+    if docUrl != "" {
+        sb.append("\n")
+        sb.append(diagAnsi("36", "docs", useColor))
+        sb.append(": ")
+        sb.append(docUrl)
     }
     return sb.str()
 }
@@ -420,7 +587,30 @@ func diagFormatLspItem(d: Diag, src: str) -> str {
     }
     code = d.code
     if code == "" { code = "E_COMPILER" }
-    return "{\"range\":{\"start\":{\"line\":" + str(sl) + ",\"character\":" + str(sc) + "},\"end\":{\"line\":" + str(el) + ",\"character\":" + str(ec) + "}},\"severity\":1,\"code\":\"" + diagLspJsonEscape(code) + "\",\"source\":\"up\",\"message\":\"" + diagLspJsonEscape(fullMsg) + "\"}"
+    extra = ""
+    docUrl = diagErrorDocUrl(code)
+    if docUrl != "" {
+        extra = extra + ",\"codeDescription\":{\"href\":\"" + diagLspJsonEscape(docUrl) + "\"}"
+    }
+    if len(d.labels) > 0 {
+        relBuf = StrBuf()
+        relBuf.append(",\"relatedInformation\":[")
+        for li in range(len(d.labels)) {
+            lb = d.labels[li]
+            if li > 0 { relBuf.append(",") }
+            rln = lb.line - 1
+            rcl = lb.col - 1
+            if rln < 0 { rln = 0 }
+            if rcl < 0 { rcl = 0 }
+            ruri = lb.file
+            if ruri == "" { ruri = d.file }
+            if ruri != "" && !ruri.startsWith("file://") { ruri = "file://" + ruri }
+            relBuf.append("{\"location\":{\"uri\":\"" + diagLspJsonEscape(ruri) + "\",\"range\":{\"start\":{\"line\":" + str(rln) + ",\"character\":" + str(rcl) + "},\"end\":{\"line\":" + str(rln) + ",\"character\":" + str(rcl + 1) + "}}},\"message\":\"" + diagLspJsonEscape(lb.msg) + "\"}")
+        }
+        relBuf.append("]")
+        extra = extra + relBuf.str()
+    }
+    return "{\"range\":{\"start\":{\"line\":" + str(sl) + ",\"character\":" + str(sc) + "},\"end\":{\"line\":" + str(el) + ",\"character\":" + str(ec) + "}},\"severity\":1,\"code\":\"" + diagLspJsonEscape(code) + "\"" + extra + ",\"source\":\"up\",\"message\":\"" + diagLspJsonEscape(fullMsg) + "\"}"
 }
 
 func diagEditDist(a: str, b: str) -> int {

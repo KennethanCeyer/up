@@ -1,0 +1,2036 @@
+# Self-hosted up compiler: Modular expression type inference (literals, calls, methods,
+# optional chaining, `?` propagation, pattern matching, comprehensions, records, and lambdas).
+
+import TokKind from token
+import Node, NodeKind from ast
+import diagSuggest, diagWithFix from diag
+import TypeChecker from types
+import tcCheckMatchExhaustiveness from types_match
+import upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType, upCanonSimdType, upIsSimdType, upSimdIsInt from type_helpers
+
+func tcInferIdentUnaryBinary(tc: TypeChecker, id: int, n: Node) -> str {
+    if n.kind == NodeKind.Ident {
+        if n.s1 == "_" {
+            tc.addErrNode("E_INVALID_DISCARD", "cannot use '_' as a value", "'_' is a discard placeholder and cannot be read as an expression", n)
+            return "unknown"
+        }
+        if tc.isVarActive(n.s1) { return tc.vars[n.s1] }
+        if tc.constTypes.has(n.s1) {
+            tc.checkSymVisible(n.s1, n, id)
+            return tc.constTypes[n.s1]
+        }
+        if tc.fnRets.has(n.s1) {
+            tc.checkSymVisible(n.s1, n, id)
+            pts = List<str>()
+            if tc.fnParamTypes.has(n.s1) { pts = tc.fnParamTypes[n.s1] }
+            return upMakeFnType(pts, tc.fnRets[n.s1])
+        }
+        if tc.enumIsStr.has(n.s1) || tc.clsIds.has(n.s1) {
+            tc.checkSymVisible(n.s1, n, id)
+            return n.s1
+        }
+        if !tc.isKnownSymbol(n.s1) {
+            sug = diagSuggest(n.s1, tc.collectActiveVarNames())
+            hp = ""
+            rf = ""
+            rl = 0
+            rc = 1
+            rm = ""
+            if sug != "" {
+                if tc.varLines.has(sug) && tc.varLines[sug] > 0 {
+                    rl = tc.varLines[sug]
+                    if tc.varCols.has(sug) { rc = tc.varCols[sug] }
+                    if tc.varFiles.has(sug) { rf = tc.varFiles[sug] }
+                    hp = "did you mean `" + sug + "` (defined at line " + str(rl) + ")?"
+                    rm = "`" + sug + "` defined here"
+                } else {
+                    hp = "did you mean `" + sug + "`?"
+                }
+            }
+            tc.addErrNote("E_UNDEFINED_NAME", "undefined variable " + n.s1, hp, n, rf, rl, rc, rm)
+            if sug != "" && len(tc.diags) > 0 {
+                diagWithFix(tc.diags[len(tc.diags) - 1], "Replace `" + n.s1 + "` with `" + sug + "`", n.file, n.line, n.col, n.startByte, n.endByte, sug)
+            }
+            return "unknown"
+        }
+        return n.s1
+    }
+    if n.kind == NodeKind.Unary {
+        st = tc.inferExpr(n.a)
+        if n.i1 == TokKind.Bang {
+            if n.a >= 0 { tc.checkCondType(st, tc.p.nodes[n.a], false, "operator '!'") }
+            return "bool"
+        }
+        return st
+    }
+    if n.kind == NodeKind.Binary {
+        lt = tc.inferExpr(n.a)
+        rt = tc.inferExpr(n.b)
+        lBase = tc.normalizeEnumType(tc.stripOpt(tc.stripFrozen(lt)))
+        rBase = tc.normalizeEnumType(tc.stripOpt(tc.stripFrozen(rt)))
+        if (upIsIntType(lBase) && upIsFloatType(rBase)) || (upIsFloatType(lBase) && upIsIntType(rBase)) {
+            tc.addErrNode("E_TYPE_MISMATCH", "cannot mix " + lt + " and " + rt + " without explicit cast", "cast explicitly with `as float` or `as int`", n)
+        }
+        if n.i1 == TokKind.Eq || n.i1 == TokKind.Ne {
+            if lt != "nil" && rt != "nil" && lBase != "unknown" && rBase != "unknown" && !tc.typesCompat(lt, rt) && !tc.typesCompat(rt, lt) {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot compare incompatible types " + lt + " and " + rt, "convert operands to matching types before comparing", n)
+            }
+            return "bool"
+        }
+        if n.i1 == TokKind.Lt || n.i1 == TokKind.Le || n.i1 == TokKind.Gt || n.i1 == TokKind.Ge {
+            if lBase != "unknown" && rBase != "unknown" {
+                ordOk = (upIsIntType(lBase) && upIsIntType(rBase)) || (upIsFloatType(lBase) && upIsFloatType(rBase)) || ((lBase == "str" || lBase == "StrSpan") && (rBase == "str" || rBase == "StrSpan"))
+                if !ordOk {
+                    tc.addErrNode("E_TYPE_MISMATCH", "cannot order-compare types " + lt + " and " + rt, "ordering comparisons require matching numeric or string types", n)
+                }
+            }
+            return "bool"
+        }
+        if n.i1 == TokKind.And || n.i1 == TokKind.Or {
+            opSym = "&&"
+            if n.i1 == TokKind.Or { opSym = "||" }
+            if n.a >= 0 { tc.checkCondType(lt, tc.p.nodes[n.a], false, "operator '" + opSym + "'") }
+            if n.b >= 0 { tc.checkCondType(rt, tc.p.nodes[n.b], false, "operator '" + opSym + "'") }
+            return "bool"
+        }
+        if n.i1 == TokKind.Plus && (lBase == "str" || rBase == "str") {
+            if (lBase != "str" && lBase != "StrSpan" && lBase != "unknown") || (rBase != "str" && rBase != "StrSpan" && rBase != "unknown") {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot concatenate " + lt + " and " + rt + " with '+'", "convert explicitly with `as str` or `str(...)`", n)
+            }
+            return "str"
+        }
+        if n.i1 == TokKind.At {
+            if upIsSimdType(lBase) && upIsSimdType(rBase) && upCanonSimdType(lBase) == upCanonSimdType(rBase) {
+                if upSimdIsInt(lBase) { return "int" }
+                return "float"
+            }
+            if (lBase.startsWith("List<") || lBase.startsWith("Array[")) && (rBase.startsWith("List<") || rBase.startsWith("Array[")) {
+                leAt = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(lBase)))
+                reAt = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(rBase)))
+                if upIsFloatType(leAt) && upIsFloatType(reAt) { return "float" }
+                if upIsIntType(leAt) && upIsIntType(reAt) { return "int" }
+                if (leAt.startsWith("List<") || leAt.startsWith("Array[")) && (reAt.startsWith("List<") || reAt.startsWith("Array[")) {
+                    return "List<List<float>>"
+                }
+            }
+            if lBase != "unknown" && rBase != "unknown" {
+                tc.addErrNode("E_TYPE_MISMATCH", "operator '@' requires matching Simd, numeric List, or 2D float matrix operands, got " + lt + " and " + rt, "use List<float> @ List<float>, List<int> @ List<int>, Simd @ Simd, or List<List<float>> @ List<List<float>>", n)
+            }
+            return "float"
+        }
+        if upIsSimdType(lBase) || upIsSimdType(rBase) {
+            lcS = upCanonSimdType(lBase)
+            rcS = upCanonSimdType(rBase)
+            if lcS != "" && rcS != "" && lcS == rcS && (n.i1 == TokKind.Plus || n.i1 == TokKind.Minus || n.i1 == TokKind.Star || (!upSimdIsInt(lcS) && n.i1 == TokKind.Slash)) {
+                return lcS
+            }
+            if n.i1 == TokKind.Star {
+                if lcS != "" && ((!upSimdIsInt(lcS) && (upIsFloatType(rBase) || rBase == "unknown")) || (upSimdIsInt(lcS) && (upIsIntType(rBase) || rBase == "unknown"))) {
+                    return lcS
+                }
+                if rcS != "" && ((!upSimdIsInt(rcS) && (upIsFloatType(lBase) || lBase == "unknown")) || (upSimdIsInt(rcS) && (upIsIntType(lBase) || lBase == "unknown"))) {
+                    return rcS
+                }
+            }
+            if lBase != "unknown" && rBase != "unknown" {
+                tc.addErrNode("E_TYPE_MISMATCH", "invalid Simd binary operation between " + lt + " and " + rt, "use matching Simd lanes with +/-/*/ / Simd, Simd * scalar, or Simd @ Simd", n)
+            }
+            if lcS != "" { return lcS }
+            return rcS
+        }
+        if n.i1 == TokKind.Star {
+            if (lBase.startsWith("List<") || lBase.startsWith("Array[")) && (rBase.startsWith("List<") || rBase.startsWith("Array[")) {
+                leV = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(lBase)))
+                reV = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(rBase)))
+                if upIsFloatType(leV) && upIsFloatType(reV) { return "List<float>" }
+                if upIsIntType(leV) && upIsIntType(reV) { return "List<int>" }
+            }
+            if (lBase.startsWith("List<") || lBase.startsWith("Array[")) && upIsFloatType(rBase) && upIsFloatType(tc.stripOpt(tc.stripFrozen(tc.arrayElemType(lBase)))) {
+                return "List<float>"
+            }
+            if upIsFloatType(lBase) && (rBase.startsWith("List<") || rBase.startsWith("Array[")) && upIsFloatType(tc.stripOpt(tc.stripFrozen(tc.arrayElemType(rBase)))) {
+                return "List<float>"
+            }
+            if (lt.startsWith("List<") || lt.startsWith("Array[")) && (upIsIntType(rBase) || rBase == "unknown") { return "List<" + tc.arrayElemType(lt) + ">" }
+            if (upIsIntType(lBase) || lBase == "unknown") && (rt.startsWith("List<") || rt.startsWith("Array[")) { return "List<" + tc.arrayElemType(rt) + ">" }
+            if (lBase == "str" || lBase == "StrSpan") && (upIsIntType(rBase) || rBase == "unknown") { return "str" }
+            if (upIsIntType(lBase) || lBase == "unknown") && (rBase == "str" || rBase == "StrSpan") { return "str" }
+            if lBase != "unknown" && rBase != "unknown" && !((upIsIntType(lBase) && upIsIntType(rBase)) || (upIsFloatType(lBase) && upIsFloatType(rBase))) {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot multiply types " + lt + " and " + rt, "use matching numeric types, or repeat a string/List by an int", n)
+            }
+        }
+        if (n.i1 == TokKind.Plus || n.i1 == TokKind.Minus || n.i1 == TokKind.Slash) && (lBase.startsWith("List<") || lBase.startsWith("Array[")) && (rBase.startsWith("List<") || rBase.startsWith("Array[")) {
+            leV2 = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(lBase)))
+            reV2 = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(rBase)))
+            if upIsFloatType(leV2) && upIsFloatType(reV2) { return "List<float>" }
+            if n.i1 != TokKind.Slash && upIsIntType(leV2) && upIsIntType(reV2) { return "List<int>" }
+        }
+        if n.i1 == TokKind.Plus || n.i1 == TokKind.Minus || n.i1 == TokKind.Slash || n.i1 == TokKind.Percent || n.i1 == TokKind.FloorDiv || n.i1 == TokKind.Pow {
+            if lBase != "unknown" && rBase != "unknown" && !((upIsIntType(lBase) && upIsIntType(rBase)) || (upIsFloatType(lBase) && upIsFloatType(rBase))) {
+                tc.addErrNode("E_TYPE_MISMATCH", "arithmetic operator requires matching numeric types, got " + lt + " and " + rt, "convert operands explicitly before applying arithmetic", n)
+            }
+        }
+        if n.i1 == TokKind.Amp || n.i1 == TokKind.Pipe || n.i1 == TokKind.Caret || n.i1 == TokKind.Shl || n.i1 == TokKind.Shr {
+            if lBase != "unknown" && rBase != "unknown" && !(upIsIntType(lBase) && upIsIntType(rBase)) {
+                tc.addErrNode("E_TYPE_MISMATCH", "bitwise operator requires integer types, got " + lt + " and " + rt, "use integer operands for bitwise operations", n)
+            }
+        }
+        if upIsFloatType(lBase) || upIsFloatType(rBase) { return "float" }
+        if upIsIntType(lBase) && upIsIntType(rBase) { return "int" }
+        return lt
+    }
+    return ""
+}
+
+func tcInferCallBuiltin(tc: TypeChecker, n: Node, argTypes: List<str>) -> str {
+    # Direct call to a function-typed local variable or parameter (`f(x)`)!
+    if tc.isVarActive(n.s1) && upIsFnType(tc.stripOpt(tc.vars[n.s1])) {
+        ft = tc.stripOpt(tc.vars[n.s1])
+        pts = upFnParamTypes(ft)
+        if len(argTypes) != len(pts) {
+            tc.addErrNode("E_ARITY_MISMATCH", "function value '" + n.s1 + "' expects " + str(len(pts)) + " argument(s), got " + str(len(argTypes)), "", n)
+        } else {
+            for ai in range(len(argTypes)) {
+                if !tc.typesCompat(pts[ai], argTypes[ai]) {
+                    tc.addErrNode("E_TYPE_MISMATCH", "argument " + str(ai + 1) + " of '" + n.s1 + "' expects " + pts[ai] + ", got " + argTypes[ai], "", tc.p.nodes[n.kids[ai]])
+                }
+            }
+        }
+        return upFnRetType(ft)
+    }
+    if n.s1 == "str" || n.s1 == "format" || n.s1 == "input" || n.s1 == "read_line" || n.s1 == "readLine" || n.s1 == "chr" || n.s1 == "typeof" || n.s1 == "stacktrace" || n.s1 == "__upFmtSpec" || n.s1 == "__upTplFilter" || n.s1 == "format_float" || n.s1 == "formatFloat" || n.s1 == "__udb_frame_fn" || n.s1 == "__udb_frame_file" || n.s1 == "__udb_var_name" || n.s1 == "__udb_var_type" || n.s1 == "__udb_var_ptr" || n.s1 == "__udb_get_last_cmd" || n.s1 == "__udb_bp_file" || n.s1 == "__udb_bp_fn" || n.s1 == "__udb_bp_cond" || n.s1 == "__udb_wp_var" || n.s1 == "__udb_wp_last" || n.s1 == "__udb_tr_fn" || n.s1 == "__udb_tr_file" { return "str" }
+    if n.s1 == "copy" {
+        if len(argTypes) >= 1 && argTypes[0].startsWith("Frozen<") {
+            tc.addErrNode("E_FROZEN_MUT", "cannot call copy() into " + argTypes[0], "make a mutable copy before calling copy()", n)
+        }
+        return "int"
+    }
+    if n.s1 == "int" || n.s1 == "len" || n.s1 == "cap" || n.s1 == "ord" || n.s1 == "hash" || n.s1 == "clock_ms" || n.s1 == "clockMs" || n.s1 == "mem_live" || n.s1 == "memLive" || n.s1 == "mem_freed" || n.s1 == "memFreed" || n.s1 == "mem_str_live" || n.s1 == "memStrLive" || n.s1 == "mem_scope_slots" || n.s1 == "memScopeSlots" || n.s1 == "mem_scope_regions" || n.s1 == "memScopeRegions" || n.s1 == "map_cap" || n.s1 == "mapCap" || n.s1 == "__udb_scope_top" || n.s1 == "__udb_scope_slots" || n.s1 == "__udb_scope_strs" || n.s1 == "__udb_depth" || n.s1 == "__udb_frame_line" || n.s1 == "__udb_var_count" || n.s1 == "__udb_var_kind" || n.s1 == "__udb_var_i64" || n.s1 == "__udb_var_extra" || n.s1 == "__udb_get_state" || n.s1 == "__udb_bp_add" || n.s1 == "__udb_bp_del" || n.s1 == "__udb_bp_count" || n.s1 == "__udb_bp_active" || n.s1 == "__udb_bp_line" || n.s1 == "__udb_bp_hits" || n.s1 == "__udb_wp_add" || n.s1 == "__udb_wp_del" || n.s1 == "__udb_wp_count" || n.s1 == "__udb_wp_active" || n.s1 == "__udb_tr_enabled" || n.s1 == "__udb_tr_count" || n.s1 == "__udb_tr_dropped" || n.s1 == "__udb_tr_kind" || n.s1 == "__udb_tr_ts" || n.s1 == "__udb_tr_line" || n.s1 == "__udb_tr_depth" || n.s1 == "__udb_tr_live" || n.s1 == "__udb_tr_str" { return "int" }
+    if n.s1 == "float" || n.s1 == "sqrt" || n.s1 == "floor" || n.s1 == "ceil" || n.s1 == "round" || n.s1 == "trunc" || n.s1 == "pow" || n.s1 == "__udb_var_f64" { return "float" }
+    if n.s1 == "__udb_set_state" || n.s1 == "__udb_set_last_cmd" || n.s1 == "__udb_bp_clear" || n.s1 == "__udb_bp_inc_hit" || n.s1 == "__udb_wp_set_last" || n.s1 == "__udb_tr_set" || n.s1 == "__udb_tr_reset" { return "nil" }
+    if n.s1 == "abs" || n.s1 == "sign" {
+        if len(argTypes) >= 1 && argTypes[0] == "float" { return "float" }
+        return "int"
+    }
+    if n.s1 == "min" || n.s1 == "max" || n.s1 == "clamp" {
+        for ai in range(len(argTypes)) {
+            if argTypes[ai] == "float" { return "float" }
+        }
+        if len(argTypes) >= 1 && argTypes[0] == "str" { return "str" }
+        return "int"
+    }
+    if n.s1 == "bool" || n.s1 == "is_alive" || n.s1 == "isAlive" || n.s1 == "is_frozen" || n.s1 == "isFrozen" || n.s1 == "is_nan" || n.s1 == "isNaN" || n.s1 == "is_inf" || n.s1 == "isInf" || n.s1 == "is_finite" || n.s1 == "isFinite" || n.s1 == "is_nil" || n.s1 == "isNil" || n.s1 == "is_some" || n.s1 == "isSome" { return "bool" }
+    if n.s1 == "dbg" && len(n.kids) >= 1 { return argTypes[0] }
+    if (n.s1 == "unwrap_or" || n.s1 == "unwrapOr") && len(n.kids) >= 2 { return tc.stripOpt(argTypes[0]) }
+    if n.s1 == "expect" && len(n.kids) >= 1 { return tc.stripOpt(argTypes[0]) }
+    if n.s1 == "clear" {
+        if len(argTypes) >= 1 {
+            if argTypes[0].startsWith("Frozen<") {
+                tc.addErrNode("E_FROZEN_MUT", "cannot call clear() on " + argTypes[0], "make a mutable copy before calling clear()", n)
+            } else if tc.isFixedArray(argTypes[0]) {
+                tc.addErrNode("E_FIXED_ARRAY_MUT", "cannot call clear() on fixed-length " + argTypes[0], "convert via `.to<List<" + tc.arrayElemType(argTypes[0]) + ">>()` first", n)
+            }
+        }
+        return "nil"
+    }
+    if n.s1 == "weak" && len(n.kids) >= 1 {
+        wt = tc.stripOpt(argTypes[0])
+        return "Weak<" + wt + ">"
+    }
+    if n.s1 == "freeze" && len(n.kids) >= 1 {
+        ft = tc.stripOpt(argTypes[0])
+        if ft.startsWith("Frozen<") { return ft }
+        return "Frozen<" + ft + ">"
+    }
+    if n.s1 == "take" && len(n.kids) == 1 {
+        an0 = tc.p.nodes[n.kids[0]]
+        if an0.kind == NodeKind.Field {
+            ot0 = tc.inferExpr(an0.a)
+            if ot0.startsWith("Frozen<") {
+                tc.addErrNode("E_FROZEN_MUT", "cannot call take() on field of " + ot0, "make a mutable copy before calling take()", n)
+            }
+        }
+        return argTypes[0]
+    }
+    if n.s1 == "StrBuf" { return "StrBuf" }
+    if n.s1 == "Simd" {
+        if n.s2 != "" {
+            scT = upCanonSimdType("Simd<" + n.s2 + ">")
+            if scT != "" { return scT }
+        }
+        return "Simd"
+    }
+    if n.s1 == "Error" { return "Error" }
+    if (n.s1 == "list_fill" || n.s1 == "listFill") && len(n.kids) >= 2 {
+        return "List<" + argTypes[1] + ">"
+    }
+    return ""
+}
+
+func tcInferCallUser(tc: TypeChecker, id: int, n: Node, argTypes: List<str>, normOk: bool) -> str {
+    if tc.genFuncNodeIds.has(n.s1) {
+        baseG = n.s1
+        tparamsG = tc.p.genericFuncParams[baseG]
+        targsG = List<str>()
+        if n.s2 != "" {
+            targsG = tc.splitTopLevel(n.s2, ",")
+            for gi in range(len(targsG)) { tc.checkTypeName(targsG[gi], n) }
+        } else {
+            tpSet = Map<str, int>()
+            for ti in range(len(tparamsG)) { tpSet[tparamsG[ti]] = 1 }
+            infMap = Map<str, str>()
+            tmplFn = tc.p.nodes[tc.genFuncNodeIds[baseG]]
+            for ai in range(len(argTypes)) {
+                if ai < len(tmplFn.tlist) {
+                    tc.inferTypeParamFromPattern(tmplFn.tlist[ai], argTypes[ai], tpSet, infMap)
+                }
+            }
+            for ti in range(len(tparamsG)) {
+                tp = tparamsG[ti]
+                if infMap.has(tp) { targsG.push(infMap[tp]) } else { targsG.push("int") }
+            }
+        }
+        specFn = tc.instantiateGenericFunc(baseG, targsG, n)
+        n.s1 = specFn
+        n.s2 = ""
+        if tc.fnParamTypes.has(specFn) {
+            tc.checkCallArgs(n, specFn, tc.fnParamNames[specFn], tc.fnParamTypes[specFn], n.kids, argTypes, 0)
+        }
+        if tc.fnRets.has(specFn) { return tc.fnRets[specFn] }
+        return "unknown"
+    }
+    if tc.genClsNodeIds.has(n.s1) {
+        baseCG = n.s1
+        tparamsCG = tc.p.genericClassParams[baseCG]
+        targsCG = List<str>()
+        if n.s2 != "" {
+            targsCG = tc.splitTopLevel(n.s2, ",")
+            for gi in range(len(targsCG)) { tc.checkTypeName(targsCG[gi], n) }
+        } else {
+            tpSetC = Map<str, int>()
+            for ti in range(len(tparamsCG)) { tpSetC[tparamsCG[ti]] = 1 }
+            infMapC = Map<str, str>()
+            tmplCn = tc.p.nodes[tc.genClsNodeIds[baseCG]]
+            initFound = false
+            for mi in range(len(tmplCn.kids)) {
+                mnI = tc.p.nodes[tmplCn.kids[mi]]
+                if mnI.s1 == baseCG + "__init" {
+                    initFound = true
+                    for ai in range(len(argTypes)) {
+                        if ai + 1 < len(mnI.tlist) {
+                            tc.inferTypeParamFromPattern(mnI.tlist[ai + 1], argTypes[ai], tpSetC, infMapC)
+                        }
+                    }
+                }
+            }
+            if !initFound {
+                for ai in range(len(argTypes)) {
+                    if ai < len(tmplCn.tlist) {
+                        tc.inferTypeParamFromPattern(tmplCn.tlist[ai], argTypes[ai], tpSetC, infMapC)
+                    }
+                }
+            }
+            for ti in range(len(tparamsCG)) {
+                tp = tparamsCG[ti]
+                if infMapC.has(tp) { targsCG.push(infMapC[tp]) } else { targsCG.push("int") }
+            }
+        }
+        specCls = tc.instantiateGenericClass(baseCG, targsCG, n)
+        n.s1 = specCls
+        n.s2 = ""
+        initKeyG = specCls + "__init"
+        if tc.fnParamTypes.has(initKeyG) {
+            tc.checkCallArgs(n, initKeyG, tc.fnParamNames[initKeyG], tc.fnParamTypes[initKeyG], n.kids, argTypes, 1)
+        } else if len(n.kids) > 0 && tc.clsFields.has(specCls) {
+            tc.checkCallArgs(n, specCls, tc.clsFields[specCls], tc.clsFtypes[specCls], n.kids, argTypes, 0)
+        }
+        return specCls
+    }
+    if tc.interfaceIds.has(n.s1) || tc.abstractClasses.has(n.s1) {
+        kindBad = "abstract class"
+        if tc.interfaceIds.has(n.s1) { kindBad = "interface" }
+        tc.addErrNode("E_ABSTRACT_INSTANTIATION", "cannot instantiate " + kindBad + " '" + n.s1 + "'", "instantiate a concrete subclass implementing '" + n.s1 + "'", n)
+        return n.s1
+    }
+    if tc.clsFields.has(n.s1) {
+        tc.checkSymVisible(n.s1, n, id)
+        initKey = n.s1 + "__init"
+        if tc.fnParamTypes.has(initKey) {
+            if normOk {
+                tc.checkCallArgs(n, initKey, tc.fnParamNames[initKey], tc.fnParamTypes[initKey], n.kids, argTypes, 1)
+            }
+        } else if len(n.kids) > 0 {
+            fl = tc.clsFields[n.s1]
+            ft = tc.clsFtypes[n.s1]
+            if len(n.kids) == len(fl) {
+                if normOk { tc.checkCallArgs(n, n.s1, fl, ft, n.kids, argTypes, 0) }
+            } else if normOk {
+                tc.addErrNode("E_ARITY_MISMATCH", "constructor '" + n.s1 + "' expects 0 or " + str(len(fl)) + " argument(s), got " + str(len(n.kids)), "pass " + str(len(fl)) + " field value(s) to `" + n.s1 + "`", n)
+            }
+        }
+        return n.s1
+    }
+    if tc.fnRets.has(n.s1) {
+        tc.checkSymVisible(n.s1, n, id)
+        if normOk && tc.fnParamTypes.has(n.s1) {
+            tc.checkCallArgs(n, n.s1, tc.fnParamNames[n.s1], tc.fnParamTypes[n.s1], n.kids, argTypes, 0)
+        }
+        return tc.fnRets[n.s1]
+    }
+    if !tc.isBuiltinFunc(n.s1) && !tc.isVarActive(n.s1) {
+        sug = diagSuggest(n.s1, tc.collectFuncAndClassNames())
+        hp = ""
+        if sug != "" { hp = "did you mean `" + sug + "`?" }
+        tc.addErrNode("E_UNDEFINED_FUNC", "undefined function or class '" + n.s1 + "'", hp, n)
+        if sug != "" && len(tc.diags) > 0 {
+            diagWithFix(tc.diags[len(tc.diags) - 1], "Replace `" + n.s1 + "` with `" + sug + "`", n.file, n.line, n.col, n.startByte, n.endByte, sug)
+        }
+        return "unknown"
+    }
+    return "int"
+}
+
+func tcInferCall(tc: TypeChecker, id: int, n: Node) -> str {
+    # Resolve named arguments & defaults before inferring arguments so expectedFnHint matches target slots!
+    expPts = List<str>()
+    hasExpPts = false
+    expSkip = 0
+    normOk = true
+    if tc.isVarActive(n.s1) && upIsFnType(tc.stripOpt(tc.vars[n.s1])) {
+        expPts = upFnParamTypes(tc.stripOpt(tc.vars[n.s1]))
+        hasExpPts = true
+    } else if tc.clsFields.has(n.s1) {
+        initKey = n.s1 + "__init"
+        if tc.fnParamTypes.has(initKey) {
+            pdefs = List<int>()
+            if tc.fnParamDefaults.has(initKey) { pdefs = tc.fnParamDefaults[initKey] }
+            normOk = tc.normalizeCallArgs(n, n.s1, tc.fnParamNames[initKey], tc.fnParamTypes[initKey], pdefs, 1)
+            expPts = tc.fnParamTypes[initKey]
+            expSkip = 1
+            hasExpPts = true
+        } else if len(n.kids) > 0 {
+            fl0 = tc.clsFields[n.s1]
+            ft0 = tc.clsFtypes[n.s1]
+            normOk = tc.normalizeCallArgs(n, n.s1, fl0, ft0, List<int>(), 0)
+            expPts = ft0
+            hasExpPts = true
+        }
+    } else if tc.fnParamTypes.has(n.s1) {
+        pdefs2 = List<int>()
+        if tc.fnParamDefaults.has(n.s1) { pdefs2 = tc.fnParamDefaults[n.s1] }
+        normOk = tc.normalizeCallArgs(n, n.s1, tc.fnParamNames[n.s1], tc.fnParamTypes[n.s1], pdefs2, 0)
+        expPts = tc.fnParamTypes[n.s1]
+        hasExpPts = true
+    }
+    argTypes = List<str>()
+    for i in range(len(n.kids)) {
+        prevH = tc.expectedFnHint
+        prevTH = tc.expectedTypeHint
+        if hasExpPts && i + expSkip < len(expPts) && upIsFnType(tc.stripOpt(expPts[i + expSkip])) {
+            tc.expectedFnHint = tc.stripOpt(expPts[i + expSkip])
+        } else {
+            tc.expectedFnHint = ""
+        }
+        if hasExpPts && i + expSkip < len(expPts) {
+            tc.expectedTypeHint = expPts[i + expSkip]
+        } else {
+            tc.expectedTypeHint = ""
+        }
+        argTypes.push(tc.inferExpr(n.kids[i]))
+        tc.expectedFnHint = prevH
+        tc.expectedTypeHint = prevTH
+    }
+    bRes = tcInferCallBuiltin(tc, n, argTypes)
+    if bRes != "" { return bRes }
+    return tcInferCallUser(tc, id, n, argTypes, normOk)
+}
+
+func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, argTypes: List<str>) -> str {
+    if tc.isStdlibModule(mod0) {
+        tc.checkStdlibImported(mod0, rn0, n.a)
+    }
+    if mod0 == "os" {
+        if m == "platform" || m == "hostname" || m == "cwd" || m == "env" { return "str" }
+        if m == "pid" || m == "ppid" || m == "cpu_count" || m == "rss_bytes" { return "int" }
+        if m == "set_env" || m == "has_env" { return "bool" }
+        if m == "args" { return "List<str>" }
+        if m == "exit" { return "nil" }
+    }
+    if mod0 == "file" {
+        if m == "open" { return "File" }
+        if m == "read_bytes" || m == "read_bytes_range" { return "Bytes" }
+        if m == "read_all" || m == "try_read_all" || m == "read_hex" || m == "temp_dir" { return "str" }
+        if m == "write_all" || m == "write_byte_list" || m == "write_hex" || m == "write_bytes" || m == "size" || m == "file_size" { return "int" }
+        if m == "exists" || m == "mkdir" || m == "mkdir_all" || m == "is_dir" || m == "remove" || m == "rename" { return "bool" }
+        if m == "list_dir" { return "List<str>" }
+    }
+    if mod0 == "path" {
+        if m == "join" || m == "base" || m == "dir" || m == "ext" { return "str" }
+        if m == "is_abs" { return "bool" }
+    }
+    if mod0 == "time" {
+        if m == "now_ms" || m == "now_us" || m == "now_ns" || m == "now_sec" || m == "since_ms" || m == "since_ns" { return "int" }
+        if m == "sleep_ms" || m == "sleep_us" || m == "sleep_sec" { return "nil" }
+    }
+    if mod0 == "process" {
+        if m == "capture" { return "str" }
+        return "int"
+    }
+    if mod0 == "bytes" {
+        if m == "alloc" || m == "from_str" || m == "from_hex" || m == "concat" || m == "slice" { return "Bytes" }
+        if m == "to_str" || m == "to_hex" { return "str" }
+        return "int"
+    }
+    if mod0 == "crypto" {
+        if m == "const_eq" || m == "aead_verify" { return "bool" }
+        if m == "random_bytes" { return "Bytes" }
+        if m == "sha256" || m == "hmac_sha256" || m == "b64_enc" || m == "b64_dec" || m == "hex_enc" || m == "hex_dec" || m == "sha1_b64" || m == "random_hex" || m == "chacha20_hex" || m == "chacha20_xor" || m == "aead_seal" || m == "aead_open" { return "str" }
+    }
+    if mod0 == "compress" {
+        if m == "crc32" || m == "crc32_bytes" || m == "adler32" || m == "adler32_bytes" || m == "xxhash64" || m == "xxhash64_bytes" { return "int" }
+        if m == "inflate_str" || m == "zlib_decompress_str" || m == "gzip_decompress_str" || m == "lz4_decompress_str" || m == "zstd_decompress_str" || m == "lz4_frame_decompress_str" || m == "lzw_decompress_str" || m == "ltz_decompress_str" || m == "snappy_decompress_str" { return "str" }
+        if m == "zip_list" || m == "tar_list" { return "List<str>" }
+        return "Bytes"
+    }
+    if mod0 == "encoding" {
+        if m == "utf8_valid" { return "bool" }
+        if m == "utf8_len" || m == "varint_decode" || m == "zigzag_encode" || m == "zigzag_decode" { return "int" }
+        if m == "query_parse" { return "Json" }
+        if m == "base64_decode_bytes" || m == "base64_url_decode_bytes" || m == "base32_decode_bytes" || m == "base58_decode_bytes" || m == "hex_decode_bytes" || m == "utf16_le_encode" || m == "latin1_encode" || m == "varint_encode" { return "Bytes" }
+        return "str"
+    }
+    if mod0 == "jsonl" {
+        if m == "parse" { return "Json" }
+        if m == "count" { return "int" }
+        return "str"
+    }
+    if mod0 == "csv" {
+        if m == "parse" || m == "parse_records" || m == "parse_typed" || m == "parse_tsv" { return "Json" }
+        return "str"
+    }
+    if mod0 == "toml" || mod0 == "yaml" || mod0 == "ini" || mod0 == "xml" {
+        if m == "parse" { return "Json" }
+        return "str"
+    }
+    if mod0 == "xlsx" {
+        if m == "read" || m == "read_sheet" { return "Json" }
+        if m == "sheet_names" { return "List<str>" }
+        return "Bytes"
+    }
+    return ""
+}
+
+func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, argTypes: List<str>) -> str {
+    if mod0 == "msgpack" || mod0 == "cbor" {
+        if m == "decode" { return "Json" }
+        return "Bytes"
+    }
+    if mod0 == "math" {
+        if m == "is_nan" || m == "is_inf" || m == "is_finite" { return "bool" }
+        return "float"
+    }
+    if mod0 == "log" {
+        if m == "level" { return "int" }
+        if m == "set_level" || m == "debug" || m == "info" || m == "warn" || m == "error" { return "nil" }
+    }
+    if mod0 == "net" {
+        if m == "read_fd" || m == "last_read_buf" || m == "udp_recv_from" || m == "udp_last_peer_host" || m == "peer_host" || m == "local_ipv4" || m == "ws_unmask" { return "str" }
+        if m == "set_nonblocking" || m == "set_nodelay" || m == "set_keepalive" || m == "set_timeout" || m == "peer_closed" || m == "udp_set_broadcast" || m == "set_quickack" { return "bool" }
+        return "int"
+    }
+    if mod0 == "tcp" {
+        if m == "bind" || m == "listen" || m == "listen_nb" { return "TcpListener" }
+        if m == "connect" || m == "dial" { return "TcpStream" }
+    }
+    if mod0 == "udp" {
+        if m == "bind" || m == "new" { return "UdpSocket" }
+    }
+    if mod0 == "asyncio" {
+        if m == "loop_add" || m == "loop_mod" || m == "loop_del" || m == "fdq_push" { return "bool" }
+        if m == "loop_close" || m == "wake_signal" || m == "wake_drain" || m == "fdq_free" { return "nil" }
+        if m == "read_file" { return "str" }
+        return "int"
+    }
+    if mod0 == "cancel" {
+        if m == "is_cancelled" { return "bool" }
+        if m == "reason" { return "str" }
+        if m == "trigger" || m == "trigger_reason" || m == "free" { return "nil" }
+        return "int"
+    }
+    if mod0 == "atomic" {
+        if m == "cas" { return "bool" }
+        if m == "store" || m == "free" { return "nil" }
+        return "int"
+    }
+    if mod0 == "lock" {
+        if m == "new" { return "int" }
+        return "nil"
+    }
+    if mod0 == "pipe" {
+        if m == "send" || m == "is_closed" { return "bool" }
+        if m == "close" || m == "free" { return "nil" }
+        return "int"
+    }
+    if mod0 == "signal" {
+        if m == "watch" || m == "listen" || m == "received" || m == "raise" || m == "wait" { return "bool" }
+        if m == "clear" { return "nil" }
+        return "int"
+    }
+    if mod0 == "reflect" {
+        if n.s2 != "" {
+            rTargs = tc.splitTopLevel(n.s2, ",")
+            for rti in range(len(rTargs)) {
+                rtArg = rTargs[rti]
+                if rtArg != "Comparable" && rtArg != "Equatable" && rtArg != "Numeric" && rtArg != "Integer" && rtArg != "Printable" && rtArg != "Stringable" && rtArg != "Hashable" {
+                    tc.checkTypeName(rtArg, n)
+                }
+            }
+        }
+        if m == "annotations_json" || m == "type_name" || m == "type_kind" || m == "field_type" || m == "type_info_json" || m == "all_types_json" { return "str" }
+        if m == "invoke" || m == "invoke_id" || m == "has_field" || m == "has_method" || m == "implements" { return "bool" }
+        if m == "fields" || m == "methods" || m == "enum_variants" { return "List<str>" }
+        return "int"
+    }
+    if mod0 == "mock" {
+        if m == "fn" || m == "on" || m == "create" { return "Mock" }
+        if m == "has_stub" || m == "called" || m == "called_with" || m == "called_with_prefix" || m == "called_with_contains" { return "bool" }
+        if m == "call" || m == "first_arg" || m == "last_arg" || m == "arg_at" { return "str" }
+        if m == "args" { return "List<str>" }
+        if m == "call_count" { return "int" }
+        return "nil"
+    }
+    if mod0 == "dynlib" {
+        if m == "open" { return "DynLib" }
+    }
+    if mod0 == "c" {
+        if m == "null" || m == "ptr" || m == "cstr" || m == "malloc" || m == "calloc" || m == "realloc" || m == "resolve" || m == "handle_of" || m == "get_global" || m == "bytes_ptr" || m == "list_ptr" || m == "field_ptr" { return "Ptr" }
+        if m == "fn_ptr" {
+            if len(n.kids) == 1 {
+                fnArg = tc.p.nodes[n.kids[0]]
+                if fnArg.kind != NodeKind.Ident || !tc.cCallbacks.has(fnArg.s1) {
+                    tc.addErrNode("E_C_CALLBACK_REQUIRED", "c.fnPtr() requires a top-level function annotated with @c.callback", "add `@c.callback` directly above `func " + fnArg.s1 + "(...)`", n)
+                }
+            }
+            return "Ptr"
+        }
+        if m == "alloc" || m == "utf16" { return "CMem" }
+        if m == "has_lib" || m == "has_sym" { return "bool" }
+        if m == "free" || m == "set_global" || m == "store" { return "nil" }
+        if m == "size_of" || m == "align_of" || m == "offset_of" {
+            if n.s2 != "" && !tc.cStructs.has(n.s2) {
+                tc.addErrNode("E_C_STRUCT_REQUIRED", "c." + n.s1 + "<" + n.s2 + ">() requires a class annotated with @c.struct", "add `@c.struct` directly above `class " + n.s2 + "`", n)
+            }
+            return "int"
+        }
+        if m == "spawn_thread" || m == "join_thread" { return "int" }
+        if m == "load" {
+            if n.s2 != "" && !tc.cStructs.has(n.s2) {
+                tc.addErrNode("E_C_STRUCT_REQUIRED", "c.load<" + n.s2 + ">() requires a class annotated with @c.struct", "add `@c.struct` directly above `class " + n.s2 + "`", n)
+            }
+            if n.s2 != "" { return n.s2 }
+            return "unknown"
+        }
+        if m == "from_handle" {
+            if n.s2 != "" { return n.s2 }
+            return "unknown"
+        }
+        return "int"
+    }
+    if mod0 == "Simd" {
+        sRet = "Simd"
+        if rn0.s2 != "" {
+            scM = upCanonSimdType("Simd<" + rn0.s2 + ">")
+            if scM != "" { sRet = scM }
+        }
+        if m == "splat" || m == "load" || m == "load_ptr" { return sRet }
+        if m == "store" || m == "store_ptr" { return "nil" }
+        if m == "lanes" { return "int" }
+    }
+    if mod0 == "accel" || mod0 == "Accel" {
+        if m == "simd_lanes" || m == "ilp_width" { return "int" }
+        if m == "dot_ilp" || m == "norm" { return "float" }
+        if m == "dot" || m == "sum" {
+            if len(argTypes) >= 1 {
+                a0b = tc.stripOpt(tc.stripFrozen(argTypes[0]))
+                if a0b.startsWith("List<") || a0b.startsWith("Array[") {
+                    ae0 = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(a0b)))
+                    if upIsIntType(ae0) { return "int" }
+                }
+            }
+            return "float"
+        }
+        if m == "matmul" { return "List<List<float>>" }
+        if m == "axpy" || m == "fma" || m == "add" || m == "sub" || m == "mul" || m == "div" || m == "scale" || m == "relu" || m == "clamp" || m == "sqrt" || m == "abs" || m == "sigmoid" || m == "softmax" {
+            if len(argTypes) >= 1 && m != "axpy" {
+                a0b2 = tc.stripOpt(tc.stripFrozen(argTypes[0]))
+                if a0b2.startsWith("List<") || a0b2.startsWith("Array[") {
+                    ae2 = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(a0b2)))
+                    if upIsIntType(ae2) { return "List<int>" }
+                }
+            }
+            return "List<float>"
+        }
+    }
+    if mod0 == "http" {
+        if m == "bind" { return "HttpServer" }
+        if m == "get" || m == "post" { return "HttpResponse" }
+    }
+    if mod0 == "json" {
+        if m == "parse" || m == "object" || m == "array" { return "Json" }
+        if m == "stringify" { return "str" }
+    }
+    if mod0 == "regex" {
+        if m == "compile" { return "Regex" }
+    }
+    if mod0 == "term" {
+        if m == "is_tty" || m == "is_stdin_tty" || m == "color_enabled" || m == "supports_truecolor" || m == "raw_mode" || m == "stdin_ready" || m == "history_save" || m == "eof" || m == "confirm" || m == "pty_resize" || m == "pty_alive" { return "bool" }
+        if m == "width" || m == "height" || m == "visible_len" || m == "read_key" || m == "history_len" || m == "history_load" || m == "pty_spawn" || m == "pty_write" || m == "pty_close" { return "int" }
+        if m == "set_color" || m == "reset_color" || m == "clear" || m == "clear_line" || m == "move_to" || m == "hide_cursor" || m == "show_cursor" || m == "history_add" || m == "history_clear" { return "nil" }
+        return "str"
+    }
+    return ""
+}
+
+func tcInferMethodEarly(tc: TypeChecker, n: Node, rtRaw: str, rt: str, m: str, isFrz: bool, isListLike: bool, listEt: str, isUqGrp: bool, uqGrpItemT: str, argTypes: List<str>) -> str {
+    if isUqGrp {
+        if m == "count" { return "int" }
+        if m == "items" { return "List<" + uqGrpItemT + ">" }
+        if m == "avg" { return "float" }
+        if m == "sum" {
+            if len(argTypes) == 1 && upIsFnType(argTypes[0]) {
+                sr = tc.stripOpt(upFnRetType(argTypes[0]))
+                if upIsFloatType(sr) { return "float" }
+                return "int"
+            }
+            if upIsFloatType(tc.stripOpt(uqGrpItemT)) { return "float" }
+            return "int"
+        }
+        if m == "min" || m == "max" {
+            if len(argTypes) == 1 && upIsFnType(argTypes[0]) {
+                return upFnRetType(argTypes[0])
+            }
+            return uqGrpItemT
+        }
+        tc.addErrNode("E_UNDEFINED_METHOD", "UpQueryGroup has no method '" + n.s1 + "'", "available methods: count(), items(), sum(...), avg(...), min(...), max(...)", n)
+        return "unknown"
+    }
+    if isListLike {
+        if m == "filter" && len(argTypes) == 1 { return "List<" + listEt + ">" }
+        if m == "map" && len(argTypes) == 1 {
+            if upIsFnType(argTypes[0]) { return "List<" + upFnRetType(argTypes[0]) + ">" }
+            return "List<" + listEt + ">"
+        }
+        if (m == "any" || m == "all") && len(argTypes) == 1 { return "bool" }
+        if m == "for_each" && len(argTypes) == 1 { return "nil" }
+        if (m == "reduce" || m == "fold") && len(argTypes) == 2 { return argTypes[0] }
+    }
+    if isFrz && (m == "push" || m == "pop" || m == "add" || m == "delete" || m == "take" || m == "set" || m == "clear" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte") {
+        tc.addErrNode("E_FROZEN_MUT", "cannot call mutating method ." + n.s1 + "() on " + rtRaw, "make a mutable copy before calling ." + n.s1 + "()", n)
+    }
+    if tc.isFixedArray(rt) && (m == "push" || m == "pop" || m == "clear" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "extend") {
+        tc.addErrNode("E_FIXED_ARRAY_MUT", "cannot call ." + n.s1 + "() on fixed-length " + rt, "convert via `.to<List<" + tc.arrayElemType(rt) + ">>()` first", n)
+    }
+    if (rt.endsWith("?") || rt == "nil") && (m == "is_nil" || m == "is_some") { return "bool" }
+    if (rt.endsWith("?") || rt == "nil") && (m == "unwrap_or" || m == "expect") { return tc.stripOpt(rt) }
+    if m == "is_alive" { return "bool" }
+    if m == "is_empty" && (rt == "str" || rt == "StrSpan" || rt.startsWith("Span<") || rt.startsWith("List<") || rt.startsWith("Array[") || rt.startsWith("Map<") || rt.startsWith("Set<")) { return "bool" }
+    if tc.stripOpt(rt) == "Error" {
+        if m == "is_ok" || m == "is_err" { return "bool" }
+        if m == "code" { return "int" }
+        if m == "message" { return "str" }
+        if m == "wrap" { return "Error" }
+    }
+    return ""
+}
+
+func tcInferMethodRtObj(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: List<str>) -> str {
+    if tc.stripOpt(rt) == "DynLib" {
+        if m == "is_valid" { return "bool" }
+        if m == "call_f64_1" { return "float" }
+        if m == "call0_str" || m == "call1_str" || m == "call_str1_str" || m == "call_str2_str" || m == "call_i64_str1_str" { return "str" }
+        return "int"
+    }
+    if tc.stripOpt(rt) == "Ptr" || tc.stripOpt(rt) == "CMem" {
+        if m == "is_null" { return "bool" }
+        if m == "ptr" || m == "offset" || m == "read_ptr" { return "Ptr" }
+        if m == "read_f32" || m == "read_f64" { return "float" }
+        if m == "read_str" || m == "read_str_n" || m == "read_utf16" || m == "read_utf16_n" { return "str" }
+        if m == "write_i8" || m == "write_u8" || m == "write_i16" || m == "write_u16" || m == "write_i32" || m == "write_u32" || m == "write_i64" || m == "write_u64" || m == "write_f32" || m == "write_f64" || m == "write_ptr" || m == "copy_from" || m == "fill" || m == "zero" { return "nil" }
+        return "int"
+    }
+    simdRt = upCanonSimdType(tc.stripOpt(rt))
+    if simdRt != "" {
+        if m == "lanes" { return "int" }
+        if upSimdIsInt(simdRt) {
+            if m == "sum" || m == "dot" || m == "lane" { return "int" }
+            if m == "add" || m == "sub" || m == "mul" || m == "scale" || m == "clamp" || m == "abs" || m == "max" || m == "min" || m == "band" || m == "bor" || m == "bxor" { return simdRt }
+        } else {
+            if m == "sum" || m == "dot" || m == "norm" || m == "lane" { return "float" }
+            if m == "add" || m == "sub" || m == "mul" || m == "div" || m == "scale" || m == "fma" || m == "relu" || m == "clamp" || m == "sqrt" || m == "abs" || m == "max" || m == "min" { return simdRt }
+        }
+    }
+    if tc.stripOpt(rt) == "Bytes" {
+        if m == "ptr" || m == "c_ptr" { return "Ptr" }
+        if m == "slice" || m == "set" || m == "write_u16_le" || m == "write_i16_le" || m == "write_u32_le" || m == "write_u32_be" || m == "copy_from" { return "Bytes" }
+        if m == "to_str" || m == "to_hex" { return "str" }
+        return "int"
+    }
+    if tc.cStructs.has(tc.stripOpt(rt)) && m == "c_ptr" {
+        return "Ptr"
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "File" {
+        if m == "read" { return "str" }
+        if m == "write" || m == "seek" || m == "seek_cur" || m == "seek_end" || m == "flush" { return "File" }
+        if m == "tell" || m == "size" || m == "fd" || m == "copy_to" { return "int" }
+        if m == "close" { return "nil" }
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "Mock" {
+        if m == "name" || m == "call" || m == "first_arg" || m == "last_arg" || m == "arg_at" { return "str" }
+        if m == "has_stub" || m == "called" || m == "called_with" || m == "called_with_prefix" || m == "called_with_contains" { return "bool" }
+        if m == "call_count" { return "int" }
+        if m == "args" { return "List<str>" }
+        if m == "close" { return "nil" }
+        return "Mock"
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "HttpServer" {
+        if m == "port" { return "int" }
+        if m == "accept" { return "HttpRequest" }
+        if m == "close" { return "nil" }
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "HttpRequest" {
+        if m == "method" || m == "path" || m == "body" { return "str" }
+        if m == "status" || m == "header" { return "HttpRequest" }
+        if m == "send" || m == "send_file" { return "int" }
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "HttpResponse" {
+        if m == "status" { return "int" }
+        if m == "body" { return "str" }
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "TcpListener" {
+        if m == "is_valid" || m == "set_nonblocking" { return "bool" }
+        if m == "accept" || m == "accept_nb" { return "TcpStream" }
+        if m == "port" || m == "fd" || m == "close" { return "int" }
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "TcpStream" {
+        if m == "is_valid" || m == "set_nodelay" || m == "set_keepalive" || m == "set_timeout" || m == "set_nonblocking" || m == "peer_closed" { return "bool" }
+        if m == "read" || m == "peer_host" { return "str" }
+        if m == "fd" || m == "write" || m == "write_all" || m == "send_file" || m == "peer_port" || m == "local_port" || m == "shutdown_write" || m == "close" { return "int" }
+    }
+    if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "UdpSocket" {
+        if m == "is_valid" || m == "set_broadcast" || m == "set_timeout" || m == "set_nonblocking" { return "bool" }
+        if m == "recv" || m == "recv_from" || m == "last_peer_host" { return "str" }
+        if m == "fd" || m == "port" || m == "send_to" || m == "last_peer_port" || m == "close" { return "int" }
+    }
+    if tc.stripOpt(rt) == "Json" {
+        if m == "is_valid" || m == "has" || m == "as_bool" || m == "is_null" { return "bool" }
+        if m == "kind" || m == "as_str" || m == "stringify" { return "str" }
+        if m == "len" || m == "as_int" { return "int" }
+        if m == "as_float" { return "float" }
+        if m == "get" || m == "at" || m == "set_str" || m == "set_int" || m == "set_float" || m == "set_bool" || m == "set" || m == "push_str" || m == "push_int" || m == "push" { return "Json" }
+        if m == "keys" { return "List<str>" }
+    }
+    if tc.stripOpt(rt) == "Regex" {
+        if m == "is_valid" || m == "is_match" { return "bool" }
+        if m == "find" || m == "replace_all" { return "str" }
+        if m == "find_index" || m == "count" { return "int" }
+    }
+    return ""
+}
+
+func tcInferMethodCollections(tc: TypeChecker, n: Node, rt: str, m: str, isListLike: bool, listEt: str, argTypes: List<str>) -> str {
+    if m == "slice" && (rt.startsWith("List<") || rt.startsWith("Array[")) {
+        return "List<" + tc.arrayElemType(rt) + ">"
+    }
+    if m == "clone" {
+        if rt.startsWith("List<") || rt.startsWith("Array[") { return "List<" + tc.arrayElemType(rt) + ">" }
+        if rt.startsWith("Map<") || rt.startsWith("Set<") { return rt }
+    }
+    if rt.startsWith("Set<") {
+        se = tc.setElemType(rt)
+        if m == "add" || m == "insert" {
+            if len(argTypes) >= 1 && !tc.typesCompat(se, argTypes[0]) {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot add value of type " + argTypes[0] + " to " + rt, "pass an element of type " + se, tc.p.nodes[n.kids[0]])
+            }
+            return "nil"
+        }
+        if m == "has" || m == "contains" || m == "delete" || m == "remove" {
+            if len(argTypes) >= 1 && !tc.typesCompat(se, argTypes[0]) {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot pass value of type " + argTypes[0] + " to " + rt + "." + n.s1 + "()", "pass an element of type " + se, tc.p.nodes[n.kids[0]])
+            }
+            return "bool"
+        }
+        if m == "len" || m == "cap" { return "int" }
+        if m == "clear" { return "nil" }
+        if m == "to_list" || m == "values" { return "List<" + se + ">" }
+        if m == "union" || m == "intersect" || m == "diff" || m == "difference" { return rt }
+    }
+    if isListLike {
+        if m == "c_ptr" {
+            cEt = tc.stripOpt(tc.stripFrozen(listEt))
+            if cEt != "unknown" && !upIsFloatType(cEt) && !upIsIntType(cEt) {
+                tc.addErrNode("E_TYPE_MISMATCH", "cPtr() is only supported on contiguous numeric lists (List<float> or List<int>), got " + rt, "use List<float>.cPtr() or List<int>.cPtr()", n)
+            }
+            return "Ptr"
+        }
+        if m == "dot" {
+            dEt = tc.stripOpt(tc.stripFrozen(listEt))
+            if upIsIntType(dEt) { return "int" }
+            return "float"
+        }
+        if m == "norm" { return "float" }
+        if m == "fma" || m == "relu" || m == "clamp" || m == "sqrt" || m == "abs" || m == "sigmoid" || m == "softmax" {
+            return "List<float>"
+        }
+        if m == "scale" {
+            sEt = tc.stripOpt(tc.stripFrozen(listEt))
+            if upIsIntType(sEt) { return "List<int>" }
+            return "List<float>"
+        }
+        if m == "push" && len(argTypes) == 1 && !tc.typesCompat(listEt, argTypes[0]) {
+            tc.addErrNode("E_TYPE_MISMATCH", "cannot push value of type " + argTypes[0] + " to " + rt, "pass an element of type " + listEt, tc.p.nodes[n.kids[0]])
+        }
+        if m == "insert" && len(argTypes) == 2 {
+            insIdxB = tc.normalizeEnumType(tc.stripOpt(tc.stripFrozen(argTypes[0])))
+            if insIdxB != "unknown" && !upIsIntType(insIdxB) {
+                tc.addErrNode("E_TYPE_MISMATCH", "insert index expects int, got " + argTypes[0], "use an integer index", tc.p.nodes[n.kids[0]])
+            }
+            if !tc.typesCompat(listEt, argTypes[1]) {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot insert value of type " + argTypes[1] + " into " + rt, "pass an element of type " + listEt, tc.p.nodes[n.kids[1]])
+            }
+        }
+        if m == "extend" && len(argTypes) == 1 && !tc.typesCompat("List<" + listEt + ">", argTypes[0]) {
+            tc.addErrNode("E_TYPE_MISMATCH", "cannot extend " + rt + " with " + argTypes[0], "pass a List<" + listEt + ">", tc.p.nodes[n.kids[0]])
+        }
+        if (m == "contains" || m == "index_of") && len(argTypes) == 1 && !tc.typesCompat(listEt, argTypes[0]) {
+            tc.addErrNode("E_TYPE_MISMATCH", "cannot pass value of type " + argTypes[0] + " to " + rt + "." + n.s1 + "()", "pass an element of type " + listEt, tc.p.nodes[n.kids[0]])
+        }
+    }
+    if rt.startsWith("Map<") {
+        mkM = tc.mapKeyType(rt)
+        mvM = tc.mapValType(rt)
+        if m == "set" && len(argTypes) == 2 {
+            if !tc.typesCompat(mkM, argTypes[0]) {
+                tc.addErrNode("E_TYPE_MISMATCH", "Map.set key expects " + mkM + ", got " + argTypes[0], "pass a key of type " + mkM, tc.p.nodes[n.kids[0]])
+            }
+            if !tc.typesCompat(mvM, argTypes[1]) {
+                tc.addErrNode("E_TYPE_MISMATCH", "Map.set value expects " + mvM + ", got " + argTypes[1], "pass a value of type " + mvM, tc.p.nodes[n.kids[1]])
+            }
+            return "nil"
+        }
+        if (m == "get" || m == "has" || m == "delete") && len(argTypes) == 1 && !tc.typesCompat(mkM, argTypes[0]) {
+            tc.addErrNode("E_TYPE_MISMATCH", "Map." + n.s1 + " key expects " + mkM + ", got " + argTypes[0], "pass a key of type " + mkM, tc.p.nodes[n.kids[0]])
+        }
+        if m == "get_or" && len(argTypes) == 2 {
+            if !tc.typesCompat(mkM, argTypes[0]) {
+                tc.addErrNode("E_TYPE_MISMATCH", "Map.getOr key expects " + mkM + ", got " + argTypes[0], "pass a key of type " + mkM, tc.p.nodes[n.kids[0]])
+            }
+            if !tc.typesCompat(mvM, argTypes[1]) {
+                tc.addErrNode("E_TYPE_MISMATCH", "Map.getOr fallback expects " + mvM + ", got " + argTypes[1], "pass a default value of type " + mvM, tc.p.nodes[n.kids[1]])
+            }
+        }
+    }
+    if m == "keys" && rt.startsWith("Map<") { return "List<" + tc.mapKeyType(rt) + ">" }
+    if m == "values" && rt.startsWith("Map<") { return "List<" + tc.mapValType(rt) + ">" }
+    if (m == "get_or" || m == "get") && rt.startsWith("Map<") { return tc.mapValType(rt) }
+    if m == "set" && rt.startsWith("Map<") { return "nil" }
+    if (m == "first" || m == "last" || m == "remove" || m == "swap_remove" || m == "min_val" || m == "max_val" || m == "sum") && (rt.startsWith("List<") || rt.startsWith("Array[")) {
+        return tc.arrayElemType(rt)
+    }
+    if rt == "str" {
+        if m == "lines" || m == "chars" { return "List<str>" }
+        if m == "last_index_of" { return "int" }
+        if m == "trim_start" || m == "trim_end" || m == "strip_prefix" || m == "strip_suffix" { return "str" }
+    }
+    if rt == "int" && (m == "count_ones" || m == "leading_zeros" || m == "trailing_zeros" || m == "rotate_left" || m == "rotate_right" || m == "swap_bytes") { return "int" }
+    if m == "cap" && (rt.startsWith("List<") || rt.startsWith("Array[") || rt.startsWith("Map<")) { return "int" }
+    if m == "clear" || m == "reserve" || m == "reverse" || m == "sort" || m == "insert" || m == "extend" {
+        if rt.startsWith("List<") || rt.startsWith("Array[") || rt.startsWith("Map<") { return "nil" }
+    }
+    return ""
+}
+
+func tcInferMethodClassAndExt(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: List<str>, mNormOk: bool) -> str {
+    baseCls = tc.stripOpt(rt)
+    if tc.clsIds.has(baseCls) {
+        mkey0 = tc.findClassMethodKey(baseCls, n.s1)
+        if mkey0 != "" {
+            if mNormOk && tc.fnParamTypes.has(mkey0) {
+                tc.checkCallArgs(n, baseCls + "." + n.s1, tc.fnParamNames[mkey0], tc.fnParamTypes[mkey0], n.kids, argTypes, 1)
+            }
+            return tc.fnRets[mkey0]
+        }
+    }
+    if n.s1 == "to_str" || n.s1 == "toStr" || n.s1 == "to_float" || n.s1 == "toFloat" || n.s1 == "slice" || n.s1 == "str" || n.s1 == "message" || n.s1 == "read_all" || n.s1 == "readAll" || n.s1 == "read_line" || n.s1 == "readLine" || n.s1 == "capture" || n.s1 == "join" || n.s1 == "replace" || n.s1 == "to_upper" || n.s1 == "toUpper" || n.s1 == "to_lower" || n.s1 == "toLower" || n.s1 == "env" || n.s1 == "sha256" || n.s1 == "trim" || n.s1 == "pad_left" || n.s1 == "padLeft" || n.s1 == "pad_right" || n.s1 == "padRight" || n.s1 == "repeat" {
+        if (n.s1 == "to_float" || n.s1 == "toFloat") && len(n.kids) == 0 { return "float" }
+        return "str"
+    }
+    if n.s1 == "to_bytes" || n.s1 == "toBytes" { return "Bytes" }
+    if n.s1 == "to" && n.s2 != "" {
+        tc.checkTypeName(n.s2, n)
+        return n.s2
+    }
+    if (n.s1 == "to_array" || n.s1 == "toArray") && len(n.kids) == 1 {
+        et = tc.arrayElemType(rt)
+        an = tc.p.nodes[n.kids[0]]
+        return "Array[" + et + "|" + an.s1 + "]"
+    }
+    if n.s1 == "to_int" || n.s1 == "toInt" || n.s1 == "len" || n.s1 == "exec" || n.s1 == "write_all" || n.s1 == "writeAll" || n.s1 == "byte_at" || n.s1 == "byteAt" || n.s1 == "index_of" || n.s1 == "indexOf" { return "int" }
+    rtBase = tc.stripOpt(rt)
+    if rtBase.startsWith("Weak<") {
+        if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
+        if n.s1 == "lock" { return rtBase.slice(5, len(rtBase) - 1) + "?" }
+    }
+    if m == "to_list" && rtBase.startsWith("Span<") {
+        return "List<" + rtBase.slice(5, len(rtBase) - 1) + ">"
+    }
+    if m == "read_n" {
+        if rtBase == "str" || rtBase == "StrSpan" { return "StrSpan" }
+        if rtBase.startsWith("Span<") { return rtBase }
+        if rtBase.startsWith("List<") || rtBase.startsWith("Array[") {
+            return "Span<" + tc.arrayElemType(rtBase) + ">"
+        }
+    }
+    if rtBase == "StrSpan" {
+        if m == "index_of_byte" || m == "to_int" { return "int" }
+        if m == "eq_str" || m == "starts_with" { return "bool" }
+    }
+    if rtBase.startsWith("Side<") {
+        if m == "done" { return "bool" }
+        if m == "next" { return rtBase.slice(5, len(rtBase) - 1) }
+    }
+    if rtBase.startsWith("UpFlow<") {
+        if m == "is_done" { return "bool" }
+        if m == "wait" || m == "detach" { return "nil" }
+        if m == "down" { return rtBase.slice(7, len(rtBase) - 1) }
+    }
+    if n.s1 == "take" && rt.startsWith("Map<") {
+        mv = tc.mapValType(rt)
+        if !mv.endsWith("?") && mv != "int" && mv != "float" && mv != "bool" && mv != "byte" {
+            return mv + "?"
+        }
+        return mv
+    }
+    if n.s1 == "pop" && (rt.startsWith("List<") || rt.startsWith("Array[")) {
+        return tc.arrayElemType(rt)
+    }
+    if n.s1 == "has" || n.s1 == "delete" || n.s1 == "exists" || n.s1 == "mkdir" || n.s1 == "starts_with" || n.s1 == "startsWith" || n.s1 == "ends_with" || n.s1 == "endsWith" || n.s1 == "contains" { return "bool" }
+    if n.s1 == "args" || n.s1 == "split" { return "List<str>" }
+    base = tc.stripOpt(rt)
+    mkey = tc.findClassMethodKey(base, n.s1)
+    if mkey != "" {
+        if mNormOk && tc.fnParamTypes.has(mkey) {
+            tc.checkCallArgs(n, base + "." + n.s1, tc.fnParamNames[mkey], tc.fnParamTypes[mkey], n.kids, argTypes, 1)
+        }
+        return tc.fnRets[mkey]
+    }
+    rkey = ""
+    if tc.receiverFuncs.has(base + "." + n.s1) {
+        rkey = tc.receiverFuncs[base + "." + n.s1]
+    } else if tc.receiverFuncs.has(rt + "." + n.s1) {
+        rkey = tc.receiverFuncs[rt + "." + n.s1]
+    }
+    if rkey != "" {
+        tc.checkReceiverExtVisible(base, n.s1, rkey, n)
+        if mNormOk && tc.fnParamTypes.has(rkey) {
+            tc.checkCallArgs(n, base + "." + n.s1, tc.fnParamNames[rkey], tc.fnParamTypes[rkey], n.kids, argTypes, 1)
+        }
+        return tc.fnRets[rkey]
+    }
+    if tc.clsIds.has(base) && m != "is_alive" && m != "to_str" && n.s1 != "init" && n.s1 != "deinit" && n.s1 != "close" {
+        sug = diagSuggest(n.s1, tc.collectClassMethods(base))
+        hp = ""
+        if sug != "" { hp = "did you mean `." + sug + "(...)`?" }
+        tc.addErrNode("E_UNDEFINED_METHOD", "class " + base + " has no method '" + n.s1 + "'", hp, n)
+        return "unknown"
+    }
+    if (upIsIntType(base) || upIsFloatType(base) || base == "bool" || base == "str") && m != "is_alive" && m != "to_str" && m != "to_int" && m != "to_float" {
+        tc.addErrNode("E_UNDEFINED_METHOD", "type " + base + " has no method '" + n.s1 + "'", "", n)
+        return "unknown"
+    }
+    return "int"
+    return "int"
+}
+
+func tcInferMethodCall(tc: TypeChecker, n: Node) -> str {
+    rtRaw = tc.inferExpr(n.a)
+    isFrz = rtRaw.startsWith("Frozen<")
+    rt = tc.stripFrozen(rtRaw)
+    m = upCanonBuiltin(n.s1)
+    # Pre-resolve class or receiver method signature for named args, defaults, and trailing lambda type hints
+    mBasePre = tc.resolveCls(rt)
+    preKey = ""
+    if tc.clsIds.has(mBasePre) {
+        preKey = tc.findClassMethodKey(mBasePre, n.s1)
+    }
+    if preKey == "" {
+        if tc.receiverFuncs.has(mBasePre + "." + n.s1) {
+            preKey = tc.receiverFuncs[mBasePre + "." + n.s1]
+        } else if tc.receiverFuncs.has(rt + "." + n.s1) {
+            preKey = tc.receiverFuncs[rt + "." + n.s1]
+        }
+    }
+    mNormOk = true
+    mExpPts = List<str>()
+    hasMExpPts = false
+    if preKey != "" && tc.fnParamTypes.has(preKey) {
+        mpdefs = List<int>()
+        if tc.fnParamDefaults.has(preKey) { mpdefs = tc.fnParamDefaults[preKey] }
+        mNormOk = tc.normalizeCallArgs(n, mBasePre + "." + n.s1, tc.fnParamNames[preKey], tc.fnParamTypes[preKey], mpdefs, 1)
+        mExpPts = tc.fnParamTypes[preKey]
+        hasMExpPts = true
+    }
+    argTypes = List<str>()
+    isListLike = rt.startsWith("List<") || rt.startsWith("Array[")
+    listEt = ""
+    if isListLike { listEt = tc.arrayElemType(rt) }
+    isUqGrp = tc.isUpQueryGroup(rt)
+    uqGrpItemT = ""
+    if isUqGrp { uqGrpItemT = tc.upqueryGroupItemType(rt) }
+    for i in range(len(n.kids)) {
+        prevH = tc.expectedFnHint
+        prevTH = tc.expectedTypeHint
+        if hasMExpPts && i + 1 < len(mExpPts) {
+            if upIsFnType(tc.stripOpt(mExpPts[i + 1])) {
+                tc.expectedFnHint = tc.stripOpt(mExpPts[i + 1])
+            } else {
+                tc.expectedFnHint = ""
+            }
+            tc.expectedTypeHint = mExpPts[i + 1]
+        } else if isListLike && i == 0 && (m == "filter" || m == "any" || m == "all") {
+            tc.expectedFnHint = "fn(" + listEt + ")->bool"
+        } else if isListLike && i == 0 && m == "map" {
+            tc.expectedFnHint = "fn(" + listEt + ")->?"
+        } else if isListLike && i == 0 && m == "for_each" {
+            tc.expectedFnHint = "fn(" + listEt + ")->nil"
+        } else if isListLike && i == 1 && (m == "reduce" || m == "fold") && len(argTypes) >= 1 {
+            tc.expectedFnHint = "fn(" + argTypes[0] + "," + listEt + ")->" + argTypes[0]
+        } else if isUqGrp && i == 0 && (m == "sum" || m == "avg" || m == "min" || m == "max" || m == "count") {
+            tc.expectedFnHint = "fn(" + uqGrpItemT + ")->?"
+        }
+        argTypes.push(tc.inferExpr(n.kids[i]))
+        tc.expectedFnHint = prevH
+        tc.expectedTypeHint = prevTH
+    }
+    earlyRes = tcInferMethodEarly(tc, n, rtRaw, rt, m, isFrz, isListLike, listEt, isUqGrp, uqGrpItemT, argTypes)
+    if earlyRes != "" { return earlyRes }
+    rn0 = tc.p.nodes[n.a]
+    if rn0.kind == NodeKind.Ident && !tc.isVarActive(rn0.s1) {
+        mod0 = rn0.s1
+        stdA = tcInferStdlibModA(tc, mod0, m, rn0, n, argTypes)
+        if stdA != "" { return stdA }
+        stdB = tcInferStdlibModB(tc, mod0, m, rn0, n, argTypes)
+        if stdB != "" { return stdB }
+    }
+    rtRes = tcInferMethodRtObj(tc, n, rt, m, argTypes)
+    if rtRes != "" { return rtRes }
+    collRes = tcInferMethodCollections(tc, n, rt, m, isListLike, listEt, argTypes)
+    if collRes != "" { return collRes }
+    return tcInferMethodClassAndExt(tc, n, rt, m, argTypes, mNormOk)
+}
+
+func tcInferTryProp(tc: TypeChecker, n: Node) -> str {
+    innerT = tc.inferExpr(n.a)
+    if innerT == "unknown" { return "unknown" }
+    if !innerT.endsWith("?") && innerT != "nil" {
+        tc.addErrNode("E_TRY_INCOMPATIBLE", "cannot apply '?' operator to non-optional type '" + innerT + "'", "remove '?' or ensure the operand returns an optional type '" + innerT + "?'", n)
+        return innerT
+    }
+    if !tc.curFnRet.endsWith("?") {
+        fnLine = 0
+        fnFile = n.file
+        if tc.fnLines.has(tc.curFnName) { fnLine = tc.fnLines[tc.curFnName] }
+        if tc.fnFiles.has(tc.curFnName) && tc.fnFiles[tc.curFnName] != "" { fnFile = tc.fnFiles[tc.curFnName] }
+        tc.addErrLabel("E_TRY_INCOMPATIBLE", "cannot use '?' operator in function '" + tc.curFnName + "' returning '" + tc.curFnRet + "'", "change the return type of '" + tc.curFnName + "' to '" + tc.curFnRet + "?' or handle nil with '??' / '.unwrapOr(...)'", n, fnFile, fnLine, 1, 0, 0, "enclosing function '" + tc.curFnName + "' returns non-optional '" + tc.curFnRet + "'")
+    }
+    if innerT == "nil" { return "nil" }
+    return tc.stripOpt(innerT)
+}
+
+func tcInferRangePat(tc: TypeChecker, n: Node) -> str {
+    loT = tc.inferExpr(n.a)
+    hiT = tc.inferExpr(n.b)
+    loB = tc.stripOpt(tc.stripFrozen(loT))
+    hiB = tc.stripOpt(tc.stripFrozen(hiT))
+    if loB != "unknown" && !upIsIntType(loB) {
+        tc.addErrNode("E_TYPE_MISMATCH", "range pattern lower bound must be an integer, got '" + loT + "'", "use integer literals or integer expressions in range patterns", n)
+    }
+    if hiB != "unknown" && !upIsIntType(hiB) {
+        tc.addErrNode("E_TYPE_MISMATCH", "range pattern upper bound must be an integer, got '" + hiT + "'", "use integer literals or integer expressions in range patterns", n)
+    }
+    return "int"
+}
+
+func tcInferFieldIndexFlow(tc: TypeChecker, n: Node) -> str {
+    if n.kind == NodeKind.Field {
+        ot = tc.stripOpt(tc.stripFrozen(tc.inferExpr(n.a)))
+        if tc.isUpQueryGroup(ot) {
+            if n.s1 == "key" { return tc.upqueryGroupKeyType(ot) }
+            tc.addErrNode("E_UNDEFINED_FIELD", "UpQueryGroup has no field '" + n.s1 + "'", "use `.key`, `.count()`, `.items()`, `.sum(...)`, `.avg(...)`, `.min(...)`, or `.max(...)`", n)
+            return "unknown"
+        }
+        if ot == "Error" && n.s1 == "message" { return "str" }
+        if tc.enumIsStr.has(ot) {
+            ek = ot + "." + n.s1
+            if !tc.enumVals.has(ek) {
+                sug = ""
+                if tc.enumMembers.has(ot) { sug = diagSuggest(n.s1, tc.enumMembers[ot]) }
+                hp = ""
+                if sug != "" { hp = "did you mean `" + ot + "." + sug + "`?" }
+                tc.addErrNode("E_UNDEFINED_ENUM", "unknown enum member '" + ek + "'", hp, n)
+            }
+            return ot
+        }
+        otCls = tc.resolveCls(ot)
+        if tc.clsFields.has(otCls) {
+            ft = tc.findClassField(otCls, n.s1)
+            if ft != "" { return ft }
+            sug = diagSuggest(n.s1, tc.collectClassFields(otCls))
+            hp = ""
+            if sug != "" { hp = "did you mean `." + sug + "`?" }
+            tc.addErrNode("E_UNDEFINED_FIELD", "type " + ot + " has no field '" + n.s1 + "'", hp, n)
+            return "unknown"
+        }
+        return "int"
+    }
+    if n.kind == NodeKind.Index {
+        ct = tc.stripFrozen(tc.inferExpr(n.a))
+        idxT = tc.inferExpr(n.b)
+        idxBase = tc.normalizeEnumType(tc.stripOpt(tc.stripFrozen(idxT)))
+        if ct == "str" || ct == "StrSpan" {
+            if idxBase != "unknown" && !upIsIntType(idxBase) {
+                tc.addErrNode("E_TYPE_MISMATCH", "string index expects int, got " + idxT, "use an integer index", tc.p.nodes[n.b])
+            }
+            return "str"
+        }
+        if ct == "Bytes" {
+            if idxBase != "unknown" && !upIsIntType(idxBase) {
+                tc.addErrNode("E_TYPE_MISMATCH", "Bytes index expects int, got " + idxT, "use an integer index", tc.p.nodes[n.b])
+            }
+            return "byte"
+        }
+        if ct == "Json" { return "Json" }
+        if ct.startsWith("Span<") {
+            if idxBase != "unknown" && !upIsIntType(idxBase) {
+                tc.addErrNode("E_TYPE_MISMATCH", "Span index expects int, got " + idxT, "use an integer index", tc.p.nodes[n.b])
+            }
+            return ct.slice(5, len(ct) - 1)
+        }
+        if ct.startsWith("Map<") {
+            mkR = tc.mapKeyType(ct)
+            if !tc.typesCompat(mkR, idxT) {
+                tc.addErrNode("E_TYPE_MISMATCH", "map index expects key type " + mkR + ", got " + idxT, "use a key of type " + mkR, tc.p.nodes[n.b])
+            }
+            return tc.mapValType(ct)
+        }
+        if ct.startsWith("List<") || ct.startsWith("Array[") {
+            if idxBase != "unknown" && !upIsIntType(idxBase) {
+                tc.addErrNode("E_TYPE_MISMATCH", "list index expects int, got " + idxT, "use an integer index", tc.p.nodes[n.b])
+            }
+        }
+        return tc.arrayElemType(ct)
+    }
+    if n.kind == NodeKind.UpFlow {
+        ct = tc.inferExpr(n.a)
+        return "UpFlow<" + ct + ">"
+    }
+    if n.kind == NodeKind.NewGen {
+        gt = n.s1 + "<" + n.s2 + ">"
+        tc.checkTypeName(gt, n)
+        return gt
+    }
+    if n.kind == NodeKind.DownFlow {
+        flowT = tc.inferExpr(n.a)
+        if tc.inSideFunc { return "nil" }
+        if flowT.startsWith("UpFlow<") { return flowT.slice(7, len(flowT) - 1) }
+        if flowT.startsWith("Side<") { return flowT.slice(5, len(flowT) - 1) }
+        return "int"
+    }
+    if n.kind == NodeKind.SideCall {
+        ct = tc.inferExpr(n.a)
+        return "Side<" + ct + ">"
+    }
+    return ""
+}
+
+func tcInferUpQuery(tc: TypeChecker, n: Node) -> str {
+    if n.kind == NodeKind.UpQuery {
+        srcT = tc.stripFrozen(tc.inferExpr(n.a))
+        isProv = tc.isUpQueryProvider(srcT)
+        elemT = tc.upquerySourceElemType(srcT)
+        tc.pushScope()
+        tc.bindVarAt(n.s1, elemT, n.file, n.line, n.col)
+
+        # 1. Process join / left join / cross join clauses
+        hasGroup = false
+        groupNodeId = -1
+        havingNodeId = -1
+        orderNodes = List<int>()
+        for ci in range(3, len(n.kids)) {
+            clId = n.kids[ci]
+            if clId < 0 { continue }
+            cl = tc.p.nodes[clId]
+            if cl.kind != NodeKind.UpQueryClause { continue }
+            if cl.s1 == "join" || cl.s1 == "left_join" || cl.s1 == "cross_join" {
+                jSrcT = tc.stripFrozen(tc.inferExpr(cl.a))
+                jElemT = tc.upquerySourceElemType(jSrcT)
+                if cl.s1 == "left_join" {
+                    # Inside `on`, the candidate right row is non-optional; afterwards it becomes T?
+                    tc.pushScope()
+                    tc.bindVarAt(cl.s2, jElemT, cl.file, cl.line, cl.col)
+                    if cl.b >= 0 {
+                        onT = tc.inferExpr(cl.b)
+                        tc.checkCondType(onT, tc.p.nodes[cl.b], true, "join on")
+                    }
+                    tc.popScope()
+                    tc.bindVarAt(cl.s2, tc.makeOpt(jElemT), cl.file, cl.line, cl.col)
+                } else {
+                    tc.bindVarAt(cl.s2, jElemT, cl.file, cl.line, cl.col)
+                    if cl.b >= 0 {
+                        onT = tc.inferExpr(cl.b)
+                        tc.checkCondType(onT, tc.p.nodes[cl.b], true, "join on")
+                    }
+                }
+            } else if cl.s1 == "group" {
+                hasGroup = true
+                groupNodeId = clId
+            } else if cl.s1 == "having" {
+                havingNodeId = clId
+            } else if cl.s1 == "orderby" {
+                orderNodes.push(clId)
+            }
+        }
+
+        # 2. where clause
+        if n.b >= 0 {
+            wT = tc.inferExpr(n.b)
+            tc.checkCondType(wT, tc.p.nodes[n.b], true, "where")
+        }
+
+        # 3. group / groupby + having clauses
+        if hasGroup && groupNodeId >= 0 {
+            gcl = tc.p.nodes[groupNodeId]
+            gKeyT = tc.inferExpr(gcl.b)
+            gItemT = elemT
+            if gcl.a >= 0 { gItemT = tc.inferExpr(gcl.a) }
+            tc.pushScope()
+            tc.bindVarAt(gcl.s2, "UpQueryGroup<" + gKeyT + "," + gItemT + ">", gcl.file, gcl.line, gcl.col)
+        }
+        if havingNodeId >= 0 {
+            hcl = tc.p.nodes[havingNodeId]
+            if !hasGroup {
+                tc.addErrNode("E_TYPE_MISMATCH", "'having' clause requires a 'group ... by ... into <g>' or 'groupby ... into <g>' clause", "add a group clause before `having`, or use `where` for row filtering", hcl)
+            }
+            if hcl.a >= 0 {
+                hT = tc.inferExpr(hcl.a)
+                tc.checkCondType(hT, tc.p.nodes[hcl.a], true, "having")
+            }
+        }
+
+        # 4. orderby, skip, take, select
+        if len(orderNodes) > 0 {
+            for oi in range(len(orderNodes)) {
+                ocl = tc.p.nodes[orderNodes[oi]]
+                if ocl.a >= 0 { tc.inferExpr(ocl.a) }
+            }
+        } else if len(n.kids) >= 1 && n.kids[0] >= 0 {
+            tc.inferExpr(n.kids[0])
+        }
+        if len(n.kids) >= 2 && n.kids[1] >= 0 {
+            skT = tc.inferExpr(n.kids[1])
+            if !upIsIntType(tc.stripOpt(tc.stripFrozen(skT))) && skT != "unknown" {
+                tc.addErrNode("E_TYPE_MISMATCH", "'skip' expects int, got " + skT, "pass an integer count to `skip`", tc.p.nodes[n.kids[1]])
+            }
+        }
+        if len(n.kids) >= 3 && n.kids[2] >= 0 {
+            tkT = tc.inferExpr(n.kids[2])
+            if !upIsIntType(tc.stripOpt(tc.stripFrozen(tkT))) && tkT != "unknown" {
+                tc.addErrNode("E_TYPE_MISMATCH", "'take' expects int, got " + tkT, "pass an integer count to `take`", tc.p.nodes[n.kids[2]])
+            }
+        }
+        selT = tc.inferExpr(n.c)
+        if hasGroup && groupNodeId >= 0 { tc.popScope() }
+        tc.popScope()
+        if isProv {
+            return tc.upqueryProviderRetType(srcT, selT)
+        }
+        return "List<" + selT + ">"
+    }
+    return ""
+}
+
+func tcInferOptAndTernary(tc: TypeChecker, n: Node) -> str {
+    if n.kind == NodeKind.OptField {
+        ot = tc.stripOpt(tc.stripFrozen(tc.inferExpr(n.a)))
+        if ot == "nil" { return "nil" }
+        if ot == "Error" && n.s1 == "message" { return "str?" }
+        otClsQ = tc.resolveCls(ot)
+        if tc.clsFields.has(otClsQ) {
+            ft = tc.findClassField(otClsQ, n.s1)
+            if ft != "" { return tc.makeOpt(ft) }
+            sug = diagSuggest(n.s1, tc.collectClassFields(otClsQ))
+            hp = ""
+            if sug != "" { hp = "did you mean `?." + sug + "`?" }
+            tc.addErrNode("E_UNDEFINED_FIELD", "type " + ot + " has no field '" + n.s1 + "'", hp, n)
+            return "unknown"
+        }
+        return "int?"
+    }
+    if n.kind == NodeKind.OptMethodCall {
+        rtRaw = tc.inferExpr(n.a)
+        base = tc.resolveCls(tc.stripOpt(tc.stripFrozen(rtRaw)))
+        qPreKey = ""
+        if tc.clsIds.has(base) { qPreKey = tc.findClassMethodKey(base, n.s1) }
+        if qPreKey == "" && tc.receiverFuncs.has(base + "." + n.s1) { qPreKey = tc.receiverFuncs[base + "." + n.s1] }
+        qNormOk = true
+        qExpPts = List<str>()
+        hasQExp = false
+        if qPreKey != "" && tc.fnParamTypes.has(qPreKey) {
+            qpdefs = List<int>()
+            if tc.fnParamDefaults.has(qPreKey) { qpdefs = tc.fnParamDefaults[qPreKey] }
+            qNormOk = tc.normalizeCallArgs(n, base + "." + n.s1, tc.fnParamNames[qPreKey], tc.fnParamTypes[qPreKey], qpdefs, 1)
+            qExpPts = tc.fnParamTypes[qPreKey]
+            hasQExp = true
+        }
+        argTypes = List<str>()
+        for i in range(len(n.kids)) {
+            prevH = tc.expectedFnHint
+            prevTH = tc.expectedTypeHint
+            if hasQExp && i + 1 < len(qExpPts) {
+                if upIsFnType(tc.stripOpt(qExpPts[i + 1])) { tc.expectedFnHint = tc.stripOpt(qExpPts[i + 1]) }
+                else { tc.expectedFnHint = "" }
+                tc.expectedTypeHint = qExpPts[i + 1]
+            }
+            argTypes.push(tc.inferExpr(n.kids[i]))
+            tc.expectedFnHint = prevH
+            tc.expectedTypeHint = prevTH
+        }
+        if base == "nil" { return "nil" }
+        if tc.clsIds.has(base) {
+            mkey = tc.findClassMethodKey(base, n.s1)
+            if mkey != "" {
+                if qNormOk && tc.fnParamTypes.has(mkey) {
+                    tc.checkCallArgs(n, base + "." + n.s1, tc.fnParamNames[mkey], tc.fnParamTypes[mkey], n.kids, argTypes, 1)
+                }
+                retM = tc.fnRets[mkey]
+                if retM == "nil" { return "nil" }
+                return tc.makeOpt(retM)
+            }
+        }
+        rkey = ""
+        if tc.receiverFuncs.has(base + "." + n.s1) { rkey = tc.receiverFuncs[base + "." + n.s1] }
+        if rkey != "" {
+            tc.checkReceiverExtVisible(base, n.s1, rkey, n)
+            if qNormOk && tc.fnParamTypes.has(rkey) {
+                tc.checkCallArgs(n, base + "." + n.s1, tc.fnParamNames[rkey], tc.fnParamTypes[rkey], n.kids, argTypes, 1)
+            }
+            retR = tc.fnRets[rkey]
+            if retR == "nil" { return "nil" }
+            return tc.makeOpt(retR)
+        }
+        m = upCanonBuiltin(n.s1)
+        if base == "str" {
+            if m == "len" || m == "to_int" || m == "byte_at" || m == "index_of" || m == "last_index_of" { return "int?" }
+            if m == "starts_with" || m == "ends_with" || m == "contains" || m == "is_empty" { return "bool?" }
+            if m == "split" || m == "lines" || m == "chars" { return "List<str>?" }
+            return "str?"
+        }
+        if base.startsWith("List<") || base.startsWith("Array[") {
+            if m == "len" || m == "cap" { return "int?" }
+            if m == "is_empty" || m == "contains" { return "bool?" }
+            if m == "first" || m == "last" || m == "pop" { return tc.makeOpt(tc.arrayElemType(base)) }
+            return "nil"
+        }
+        if base.startsWith("Map<") {
+            if m == "len" || m == "cap" { return "int?" }
+            if m == "has" || m == "delete" || m == "is_empty" { return "bool?" }
+            if m == "get" || m == "get_or" { return tc.makeOpt(tc.mapValType(base)) }
+            if m == "keys" { return "List<" + tc.mapKeyType(base) + ">?" }
+            return "nil"
+        }
+        if tc.clsIds.has(base) {
+            sug = diagSuggest(n.s1, tc.collectClassMethods(base))
+            hp = ""
+            if sug != "" { hp = "did you mean `?." + sug + "(...)`?" }
+            tc.addErrNode("E_UNDEFINED_METHOD", "class " + base + " has no method '" + n.s1 + "'", hp, n)
+            return "unknown"
+        }
+        return "int?"
+    }
+    if n.kind == NodeKind.OptIndex {
+        ct = tc.stripOpt(tc.stripFrozen(tc.inferExpr(n.a)))
+        tc.inferExpr(n.b)
+        if ct == "nil" { return "nil" }
+        if ct == "str" || ct == "StrSpan" { return "str?" }
+        if ct.startsWith("Span<") { return tc.makeOpt(ct.slice(5, len(ct) - 1)) }
+        if ct.startsWith("Map<") { return tc.makeOpt(tc.mapValType(ct)) }
+        return tc.makeOpt(tc.arrayElemType(ct))
+    }
+    if n.kind == NodeKind.Elvis {
+        lt = tc.inferExpr(n.a)
+        rt = tc.inferExpr(n.b)
+        if lt == "nil" { return rt }
+        baseL = tc.stripOpt(lt)
+        if (upIsIntType(baseL) && upIsFloatType(tc.stripOpt(rt))) || (upIsFloatType(baseL) && upIsIntType(tc.stripOpt(rt))) {
+            tc.addErrNode("E_TYPE_MISMATCH", "cannot mix " + lt + " and " + rt + " in '?:'", "cast explicitly with `as float` or `as int`", n)
+        } else if baseL != "unknown" && rt != "nil" && rt != "unknown" && !tc.typesCompat(baseL, rt) && !tc.typesCompat(tc.makeOpt(baseL), rt) && !tc.typesCompat(rt, baseL) {
+            tc.addErrNode("E_TYPE_MISMATCH", "incompatible fallback type '" + rt + "' for optional '" + lt + "' in '??'", "provide a fallback of type `" + baseL + "`", n)
+        }
+        if rt == "nil" || rt.endsWith("?") { return tc.makeOpt(baseL) }
+        return baseL
+    }
+    if n.kind == NodeKind.Ternary {
+        tCondT = tc.inferExpr(n.a)
+        if n.a >= 0 { tc.checkCondType(tCondT, tc.p.nodes[n.a], true, "ternary") }
+        tNarrowVar = ""
+        tPrevTy = ""
+        if n.a >= 0 {
+            tcn = tc.p.nodes[n.a]
+            if tcn.kind == NodeKind.IsExpr && tcn.a >= 0 {
+                tvn = tc.p.nodes[tcn.a]
+                if tvn.kind == NodeKind.Ident && tc.isVarActive(tvn.s1) {
+                    tCurT = tc.vars[tvn.s1]
+                    tCurB = tc.stripOpt(tc.stripFrozen(tCurT))
+                    tTgtB = tc.stripOpt(tc.stripFrozen(tcn.s1))
+                    tCanN = (tc.clsIds.has(tCurB) && tc.clsIds.has(tTgtB) && tc.isSubclass(tTgtB, tCurB)) || (tCurT.endsWith("?") && tCurB == tTgtB) || (tc.p.unionTypes.has(tCurB) && tc.unionMemberIdx(tCurB, tTgtB) >= 0)
+                    if tCanN {
+                        tNarrowVar = tvn.s1
+                        tPrevTy = tCurT
+                        tc.vars[tNarrowVar] = tcn.s1
+                    }
+                }
+            } else {
+                tNnV = tc.condNonNilNarrowVar(n.a, true)
+                if tNnV != "" {
+                    tNarrowVar = tNnV
+                    tPrevTy = tc.vars[tNnV]
+                    tc.vars[tNarrowVar] = tc.stripOpt(tPrevTy)
+                }
+            }
+        }
+        tt = tc.inferExpr(n.b)
+        if tNarrowVar != "" {
+            tc.vars[tNarrowVar] = tPrevTy
+        }
+        eNarrowVar = ""
+        ePrevTy = ""
+        if n.a >= 0 {
+            eNnV = tc.condNonNilNarrowVar(n.a, false)
+            if eNnV != "" {
+                eNarrowVar = eNnV
+                ePrevTy = tc.vars[eNnV]
+                tc.vars[eNarrowVar] = tc.stripOpt(ePrevTy)
+            }
+        }
+        ft = tc.inferExpr(n.c)
+        if eNarrowVar != "" {
+            tc.vars[eNarrowVar] = ePrevTy
+        }
+        if tt == "nil" && ft != "nil" { return tc.makeOpt(ft) }
+        if ft == "nil" && tt != "nil" { return tc.makeOpt(tt) }
+        if (upIsIntType(tc.stripOpt(tt)) && upIsFloatType(tc.stripOpt(ft))) || (upIsFloatType(tc.stripOpt(tt)) && upIsIntType(tc.stripOpt(ft))) {
+            tc.addErrNode("E_TYPE_MISMATCH", "ternary branches cannot mix " + tt + " and " + ft, "cast explicitly with `as float` or `as int`", n)
+        }
+        if tt.endsWith("?") || ft.endsWith("?") { return tc.makeOpt(tc.stripOpt(tt)) }
+        return tt
+    }
+    return ""
+}
+
+func tcInferMatchAndCasts(tc: TypeChecker, n: Node) -> str {
+    if n.kind == NodeKind.MatchExpr {
+        subjT = tc.inferExpr(n.a)
+        resT = ""
+        hasNilArm = false
+        for ai in range(len(n.kids)) {
+            arm = tc.p.nodes[n.kids[ai]]
+            at = "nil"
+            if arm.i1 == 2 {
+                tc.checkTypeName(arm.s2, arm)
+                tc.pushScope()
+                if arm.s1 != "" {
+                    tc.bindVarAt(arm.s1, arm.s2, arm.file, arm.line, arm.col)
+                }
+                if arm.b >= 0 {
+                    gT = tc.inferExpr(arm.b)
+                    tc.checkCondType(gT, tc.p.nodes[arm.b], true, "match guard")
+                }
+                at = tc.inferExpr(arm.a)
+                tc.popScope()
+            } else {
+                for pi in range(len(arm.kids)) {
+                    tc.inferExpr(arm.kids[pi])
+                }
+                if arm.b >= 0 {
+                    gT = tc.inferExpr(arm.b)
+                    tc.checkCondType(gT, tc.p.nodes[arm.b], true, "match guard")
+                }
+                at = tc.inferExpr(arm.a)
+            }
+            if at == "nil" {
+                hasNilArm = true
+            } else if resT == "" {
+                resT = at
+            } else if resT != at && !tc.typesCompat(resT, at) && tc.typesCompat(at, resT) {
+                resT = at
+            } else if resT != at && tc.isSubclass(resT, at) {
+                resT = at
+            }
+        }
+        tcCheckMatchExhaustiveness(tc, subjT, n.kids, true, n)
+        if resT == "" { return "nil" }
+        if hasNilArm { return tc.makeOpt(resT) }
+        return resT
+    }
+    if n.kind == NodeKind.IndirectCall {
+        ct = tc.stripOpt(tc.inferExpr(n.a))
+        expPts = List<str>()
+        if upIsFnType(ct) { expPts = upFnParamTypes(ct) }
+        argTypes = List<str>()
+        for i in range(len(n.kids)) {
+            prevH = tc.expectedFnHint
+            if i < len(expPts) && upIsFnType(tc.stripOpt(expPts[i])) {
+                tc.expectedFnHint = tc.stripOpt(expPts[i])
+            } else {
+                tc.expectedFnHint = ""
+            }
+            argTypes.push(tc.inferExpr(n.kids[i]))
+            tc.expectedFnHint = prevH
+        }
+        if !upIsFnType(ct) {
+            tc.addErrNode("E_TYPE_MISMATCH", "cannot call value of non-function type " + ct, "callee must have function type `(A) -> R`", n)
+            return "unknown"
+        }
+        if len(argTypes) != len(expPts) {
+            tc.addErrNode("E_ARITY_MISMATCH", "function value expects " + str(len(expPts)) + " argument(s), got " + str(len(argTypes)), "", n)
+        } else {
+            for ai in range(len(argTypes)) {
+                if !tc.typesCompat(expPts[ai], argTypes[ai]) {
+                    tc.addErrNode("E_TYPE_MISMATCH", "argument " + str(ai + 1) + " expects " + expPts[ai] + ", got " + argTypes[ai], "", tc.p.nodes[n.kids[ai]])
+                }
+            }
+        }
+        return upFnRetType(ct)
+    }
+    if n.kind == NodeKind.TupleLit {
+        etys = List<str>()
+        for i in range(len(n.kids)) {
+            prevTH = tc.expectedTypeHint
+            tc.expectedTypeHint = ""
+            etys.push(tc.inferExpr(n.kids[i]))
+            tc.expectedTypeHint = prevTH
+        }
+        res = "("
+        for i in range(len(etys)) {
+            if i > 0 { res += "," }
+            res += etys[i]
+        }
+        res += ")"
+        tc.ensureSynthType(res)
+        return res
+    }
+    if n.kind == NodeKind.CastExpr {
+        if n.s1 == "record" {
+            inner = tc.p.nodes[n.a]
+            if inner.kind == NodeKind.MapLit {
+                return tc.checkRecordLit(n.a, "record")
+            }
+            tc.addErrNode("E_TYPE_MISMATCH", "`as record` can only be applied to a literal `{k: v, ...}`", "use `{a: 1, b: 2} as record`", n)
+            return "unknown"
+        }
+        tc.checkTypeName(n.s1, n)
+        prevTH = tc.expectedTypeHint
+        tc.expectedTypeHint = n.s1
+        srcT = tc.inferExpr(n.a)
+        tc.expectedTypeHint = prevTH
+        ck = tc.classifyCast(srcT, n.s1)
+        if ck == "invalid" {
+            opS = "as"
+            if n.i1 == 1 { opS = "as?" }
+            tc.addErrNode("E_INVALID_CAST", "cannot cast value of type " + srcT + " to " + n.s1 + " using '" + opS + "'", "casts are allowed across numeric/scalar conversions, class inheritance hierarchies, optionals, and Json values", n)
+        }
+        if n.i1 == 1 {
+            return tc.makeOpt(n.s1)
+        }
+        return n.s1
+    }
+    if n.kind == NodeKind.IsExpr {
+        tc.checkTypeName(n.s1, n)
+        srcT = tc.inferExpr(n.a)
+        sBase = tc.normalizeEnumType(tc.stripOpt(tc.stripFrozen(srcT)))
+        dBase = tc.normalizeEnumType(tc.stripOpt(tc.stripFrozen(n.s1)))
+        if tc.clsIds.has(sBase) && tc.clsIds.has(dBase) && !tc.isSubclass(sBase, dBase) && !tc.isSubclass(dBase, sBase) {
+            tc.addErrNode("E_INVALID_CAST", "value of type " + srcT + " can never be an instance of unrelated class " + n.s1, "`is` checks require an inheritance relationship between classes", n)
+        }
+        return "bool"
+    }
+    return ""
+}
+
+func tcInferCollectionLits(tc: TypeChecker, id: int, n: Node) -> str {
+    if n.kind == NodeKind.ListLit {
+        expElem = ""
+        hBase = tc.stripOpt(tc.stripFrozen(tc.expectedTypeHint))
+        if hBase.startsWith("List<") || hBase.startsWith("Array[") {
+            expElem = tc.arrayElemType(hBase)
+        }
+        if len(n.kids) > 0 {
+            prevTH = tc.expectedTypeHint
+            et = expElem
+            for i in range(len(n.kids)) {
+                tc.expectedTypeHint = expElem
+                curT = tc.inferExpr(n.kids[i])
+                if et == "" {
+                    et = curT
+                } else if expElem == "" && et == "nil" && curT != "nil" {
+                    et = tc.makeOpt(curT)
+                } else if expElem == "" && curT == "nil" && !et.endsWith("?") && et != "nil" {
+                    et = tc.makeOpt(et)
+                } else if !tc.typesCompat(et, curT) {
+                    if expElem == "" && tc.typesCompat(curT, et) {
+                        et = curT
+                    } else {
+                        tc.addErrNode("E_TYPE_MISMATCH", "list literal element expects " + et + ", got " + curT, "all elements in a List literal must have compatible types", tc.p.nodes[n.kids[i]])
+                    }
+                }
+            }
+            tc.expectedTypeHint = prevTH
+            resL = "List<" + et + ">"
+            tc.ensureSynthType(resL)
+            return resL
+        }
+        if expElem != "" {
+            resL2 = "List<" + expElem + ">"
+            tc.ensureSynthType(resL2)
+            return resL2
+        }
+        return "List<int>"
+    }
+    if n.kind == NodeKind.SetLit {
+        et = "int"
+        expElemS = ""
+        hBaseS = tc.stripOpt(tc.stripFrozen(tc.expectedTypeHint))
+        if hBaseS.startsWith("Set<") { expElemS = tc.setElemType(hBaseS) }
+        prevTHS = tc.expectedTypeHint
+        for i in range(len(n.kids)) {
+            tc.expectedTypeHint = expElemS
+            curT = tc.inferExpr(n.kids[i])
+            if i == 0 {
+                if expElemS != "" { et = expElemS } else { et = curT }
+            }
+            if !tc.typesCompat(et, curT) {
+                tc.addErrNode("E_TYPE_MISMATCH", "set literal element expects " + et + ", got " + curT, "all elements in a Set literal must have compatible types", tc.p.nodes[n.kids[i]])
+            }
+        }
+        tc.expectedTypeHint = prevTHS
+        if !tc.isHashableType(et) {
+            tc.addErrNode("E_UNHASHABLE_KEY", "set element type '" + et + "' is not hashable", "use a primitive, str, enum, or tuple of hashable types as a Set element", n)
+        }
+        resS = "Set<" + et + ">"
+        tc.ensureSynthType(resS)
+        return resS
+    }
+    if n.kind == NodeKind.MapLit {
+        hBaseM = tc.stripOpt(tc.stripFrozen(tc.expectedTypeHint))
+        if tc.isRecordType(hBaseM) {
+            return tc.checkRecordLit(id, hBaseM)
+        }
+        expK = ""
+        expV = ""
+        if hBaseM.startsWith("Map<") && hBaseM.endsWith(">") {
+            expK = tc.mapKeyType(hBaseM)
+            expV = tc.mapValType(hBaseM)
+        }
+        if len(n.kids) == 0 {
+            if expK != "" && expV != "" {
+                mt0 = "Map<" + expK + "," + expV + ">"
+                tc.ensureSynthType(mt0)
+                tc.mapLitTypes[id] = mt0
+                return mt0
+            }
+            tc.mapLitTypes[id] = "Map<str,int>"
+            return "Map<str,int>"
+        }
+        kt = "str"
+        vt = "int"
+        prevTHM = tc.expectedTypeHint
+        i = 0
+        while i + 1 < len(n.kids) {
+            tc.expectedTypeHint = expK
+            ck = tc.inferExpr(n.kids[i])
+            tc.expectedTypeHint = expV
+            cv = tc.inferExpr(n.kids[i + 1])
+            if i == 0 {
+                if expK != "" { kt = expK } else { kt = ck }
+                if expV != "" { vt = expV } else { vt = cv }
+            } else {
+                if !tc.typesCompat(kt, ck) {
+                    tc.addErrNode("E_TYPE_MISMATCH", "map key expects " + kt + ", got " + ck, "all keys in a Map literal must share a single type", tc.p.nodes[n.kids[i]])
+                }
+                if !tc.typesCompat(vt, cv) {
+                    tc.addErrNode("E_TYPE_MISMATCH", "map value expects " + vt + ", got " + cv, "use `as record` or a structural record type `{k: T, ...}` for heterogeneous fields", tc.p.nodes[n.kids[i + 1]])
+                }
+            }
+            i += 2
+        }
+        tc.expectedTypeHint = prevTHM
+        if !tc.isHashableType(kt) {
+            tc.addErrNode("E_UNHASHABLE_KEY", "map key type '" + kt + "' is not hashable", "use a primitive, str, enum, or tuple of hashable types as a Map key", n)
+        }
+        mt = "Map<" + kt + "," + vt + ">"
+        tc.ensureSynthType(mt)
+        tc.mapLitTypes[id] = mt
+        return mt
+    }
+    return "int"
+    return ""
+}
+
+func tcCheckRecordLit(tc: TypeChecker, nid: int, targetRecTy: str) -> str {
+    n = tc.p.nodes[nid]
+    isInfer = (targetRecTy == "record")
+    expMap = Map<str, str>()
+    expNames = List<str>()
+    if !isInfer {
+        expTypes = List<str>()
+        tc.parseRecordFields(targetRecTy, expNames, expTypes)
+        for ei in range(len(expNames)) {
+            expMap[expNames[ei]] = expTypes[ei]
+        }
+    }
+    seen = Map<str, int>()
+    fnames = List<str>()
+    ftypes = List<str>()
+    prevTH = tc.expectedTypeHint
+    pairIdx = 0
+    ki = 0
+    while ki + 1 < len(n.kids) {
+        kn = tc.p.nodes[n.kids[ki]]
+        tag = "lit"
+        if pairIdx < len(n.slist) { tag = n.slist[pairIdx] }
+        if tag == "dyn" {
+            tc.addErrNode("E_RECORD_DYNAMIC_KEY", "computed key `[...]` cannot be used in a fixed-field record", "remove `as record` / record type annotation to build a dynamic Map instead", kn)
+            tc.expectedTypeHint = ""
+            tc.inferExpr(n.kids[ki])
+            tc.inferExpr(n.kids[ki + 1])
+            ki += 2
+            pairIdx += 1
+            continue
+        }
+        if kn.kind != NodeKind.StrLit {
+            tc.addErrNode("E_RECORD_KEY", "record field key must be a static identifier or string literal", "use `{field: value}` syntax for structural records", kn)
+            tc.expectedTypeHint = ""
+            tc.inferExpr(n.kids[ki])
+            tc.inferExpr(n.kids[ki + 1])
+            ki += 2
+            pairIdx += 1
+            continue
+        }
+        fname = kn.s1
+        if seen.has(fname) {
+            tc.addErrNode("E_RECORD_DUP_FIELD", "duplicate field '" + fname + "' in record literal", "remove the duplicate field entry", kn)
+        }
+        seen[fname] = 1
+        if !isInfer {
+            if !expMap.has(fname) {
+                tc.addErrNode("E_RECORD_EXTRA_FIELD", "unknown field '" + fname + "' for record type " + targetRecTy, "remove '" + fname + "' or add it to the record type", kn)
+                tc.expectedTypeHint = ""
+                tc.inferExpr(n.kids[ki + 1])
+            } else {
+                tc.expectedTypeHint = expMap[fname]
+                vt = tc.inferExpr(n.kids[ki + 1])
+                if !tc.typesCompat(expMap[fname], vt) {
+                    tc.addErrNode("E_TYPE_MISMATCH", "field '" + fname + "' expects " + expMap[fname] + ", got " + vt, "assign a value of type " + expMap[fname], tc.p.nodes[n.kids[ki + 1]])
+                }
+            }
+        } else {
+            tc.expectedTypeHint = ""
+            vt = tc.inferExpr(n.kids[ki + 1])
+            fnames.push(fname)
+            ftypes.push(vt)
+        }
+        ki += 2
+        pairIdx += 1
+    }
+    tc.expectedTypeHint = prevTH
+    if !isInfer {
+        for ei in range(len(expNames)) {
+            if !seen.has(expNames[ei]) {
+                tc.addErrNode("E_RECORD_MISSING_FIELD", "missing required field '" + expNames[ei] + "' for record type " + targetRecTy, "add `" + expNames[ei] + ": ...` to the record literal", n)
+            }
+        }
+        tc.ensureSynthType(targetRecTy)
+        tc.recordLitCls[nid] = targetRecTy
+        return targetRecTy
+    }
+    recTy = tc.p.canonicalRecordType(fnames, ftypes)
+    tc.ensureSynthType(recTy)
+    tc.recordLitCls[nid] = recTy
+    return recTy
+}
+
+func tcCollectLambdaCaps(tc: TypeChecker, nid: int, bound: Map<str, int>, seen: Map<str, int>, caps: List<str>, capTypes: List<str>) -> nil {
+    if nid < 0 || nid >= len(tc.p.nodes) { return }
+    nd = tc.p.nodes[nid]
+    if nd.kind == NodeKind.Ident {
+        nm = nd.s1
+        if !bound.has(nm) && !seen.has(nm) && tc.isVarActive(nm) {
+            seen[nm] = 1
+            caps.push(nm)
+            capTypes.push(tc.vars[nm])
+        }
+        return
+    }
+    if nd.kind == NodeKind.Call {
+        nm = nd.s1
+        if !bound.has(nm) && !seen.has(nm) && tc.isVarActive(nm) && upIsFnType(tc.stripOpt(tc.vars[nm])) {
+            seen[nm] = 1
+            caps.push(nm)
+            capTypes.push(tc.vars[nm])
+        }
+        for i in range(len(nd.kids)) { tc.collectLambdaCaps(nd.kids[i], bound, seen, caps, capTypes) }
+        return
+    }
+    if nd.kind == NodeKind.VarAssign {
+        tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+        bound[nd.s1] = 1
+        return
+    }
+    if nd.kind == NodeKind.Lambda {
+        innerBound = Map<str, int>()
+        bks = bound.keys()
+        for bi in range(len(bks)) { innerBound[bks[bi]] = 1 }
+        for pi in range(len(nd.slist)) { innerBound[nd.slist[pi]] = 1 }
+        tc.collectLambdaCaps(nd.a, innerBound, seen, caps, capTypes)
+        return
+    }
+    if nd.kind == NodeKind.ForStmt {
+        tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+        tc.collectLambdaCaps(nd.b, bound, seen, caps, capTypes)
+        innerB = Map<str, int>()
+        bks = bound.keys()
+        for bi in range(len(bks)) { innerB[bks[bi]] = 1 }
+        if nd.s1 != "" { innerB[nd.s1] = 1 }
+        if nd.s2 != "" { innerB[nd.s2] = 1 }
+        tc.collectLambdaCaps(nd.c, innerB, seen, caps, capTypes)
+        return
+    }
+    if nd.a >= 0 { tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes) }
+    if nd.b >= 0 { tc.collectLambdaCaps(nd.b, bound, seen, caps, capTypes) }
+    if nd.c >= 0 { tc.collectLambdaCaps(nd.c, bound, seen, caps, capTypes) }
+    for i in range(len(nd.kids)) { tc.collectLambdaCaps(nd.kids[i], bound, seen, caps, capTypes) }
+}
+
+func tcFindBlockReturnType(tc: TypeChecker, bid: int) -> str {
+    if bid < 0 || bid >= len(tc.p.nodes) { return "nil" }
+    nd = tc.p.nodes[bid]
+    if nd.kind == NodeKind.ReturnStmt && nd.a >= 0 {
+        return tc.inferExpr(nd.a)
+    }
+    if nd.kind == NodeKind.Block {
+        for i in range(len(nd.kids)) {
+            rt = tc.findBlockReturnType(nd.kids[i])
+            if rt != "nil" { return rt }
+        }
+    }
+    if nd.kind == NodeKind.IfStmt {
+        r1 = tc.findBlockReturnType(nd.b)
+        if r1 != "nil" { return r1 }
+        if nd.c >= 0 { return tc.findBlockReturnType(nd.c) }
+    }
+    return "nil"
+}
+
+func tcInferLambda(tc: TypeChecker, nid: int) -> str {
+    nd = tc.p.nodes[nid]
+    if !tc.lambdaNames.has(nid) {
+        tc.lambdaNames[nid] = "__up_lam_" + str(tc.lambdaCounter)
+        tc.lambdaCounter += 1
+    }
+    # Resolve parameter types from annotations or contextual hint
+    hintPts = List<str>()
+    hintRet = ""
+    if upIsFnType(tc.expectedFnHint) {
+        hintPts = upFnParamTypes(tc.expectedFnHint)
+        hintRet = upFnRetType(tc.expectedFnHint)
+    }
+    finalPts = List<str>()
+    for i in range(len(nd.slist)) {
+        pt = ""
+        if i < len(nd.tlist) { pt = nd.tlist[i] }
+        if pt == "" && i < len(hintPts) { pt = hintPts[i] }
+        if pt == "" { pt = "int" }
+        finalPts.push(pt)
+        if i < len(nd.tlist) { nd.tlist[i] = pt }
+    }
+    # Collect outer captured variables BEFORE pushing lambda params
+    bound = Map<str, int>()
+    for i in range(len(nd.slist)) { bound[nd.slist[i]] = 1 }
+    seen = Map<str, int>()
+    caps = List<str>()
+    capTypes = List<str>()
+    tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+    tc.lambdaCaps[nid] = caps
+    tc.lambdaCapTypes[nid] = capTypes
+
+    # Type-check lambda body in a child scope with parameters bound
+    prevRet = tc.curFnRet
+    prevHint = tc.expectedFnHint
+    expRet = nd.s2
+    if expRet == "" && hintRet != "" && hintRet != "?" { expRet = hintRet }
+    tc.curFnRet = expRet
+    tc.expectedFnHint = ""
+    if upIsFnType(tc.stripOpt(expRet)) { tc.expectedFnHint = tc.stripOpt(expRet) }
+    tc.pushScope()
+    for i in range(len(nd.slist)) {
+        tc.bindVarAt(nd.slist[i], finalPts[i], nd.file, nd.line, nd.col)
+    }
+    inferredRet = expRet
+    if nd.i1 == 1 {
+        bt = tc.inferExpr(nd.a)
+        if inferredRet == "" { inferredRet = bt }
+    } else {
+        tc.checkStmt(nd.a)
+        if inferredRet == "" {
+            inferredRet = tc.findBlockReturnType(nd.a)
+        }
+    }
+    if inferredRet == "" { inferredRet = "nil" }
+    tc.popScope()
+    tc.curFnRet = prevRet
+    tc.expectedFnHint = prevHint
+    nd.s2 = inferredRet
+    nd.s1 = tc.lambdaNames[nid]
+    return upMakeFnType(finalPts, inferredRet)
+}
+
+func tcInferExpr(tc: TypeChecker, id: int) -> str {
+    if id < 0 { return "int" }
+    n = tc.p.nodes[id]
+    if n.kind == NodeKind.IntLit { return "int" }
+    if n.kind == NodeKind.FloatLit { return "float" }
+    if n.kind == NodeKind.StrLit { return "str" }
+    if n.kind == NodeKind.BoolLit { return "bool" }
+    if n.kind == NodeKind.NilLit { return "nil" }
+    if n.kind == NodeKind.Ident || n.kind == NodeKind.Unary || n.kind == NodeKind.Binary {
+        return tcInferIdentUnaryBinary(tc, id, n)
+    }
+    if n.kind == NodeKind.Call { return tcInferCall(tc, id, n) }
+    if n.kind == NodeKind.MethodCall { return tcInferMethodCall(tc, n) }
+    if n.kind == NodeKind.TryProp { return tcInferTryProp(tc, n) }
+    if n.kind == NodeKind.RangePat { return tcInferRangePat(tc, n) }
+    if n.kind == NodeKind.Field || n.kind == NodeKind.Index || n.kind == NodeKind.UpFlow || n.kind == NodeKind.NewGen || n.kind == NodeKind.DownFlow || n.kind == NodeKind.SideCall {
+        return tcInferFieldIndexFlow(tc, n)
+    }
+    if n.kind == NodeKind.UpQuery { return tcInferUpQuery(tc, n) }
+    if n.kind == NodeKind.OptField || n.kind == NodeKind.OptMethodCall || n.kind == NodeKind.OptIndex || n.kind == NodeKind.Elvis || n.kind == NodeKind.Ternary {
+        return tcInferOptAndTernary(tc, n)
+    }
+    if n.kind == NodeKind.Lambda { return tcInferLambda(tc, id) }
+    if n.kind == NodeKind.MatchExpr || n.kind == NodeKind.IndirectCall || n.kind == NodeKind.TupleLit || n.kind == NodeKind.CastExpr || n.kind == NodeKind.IsExpr {
+        return tcInferMatchAndCasts(tc, n)
+    }
+    if n.kind == NodeKind.ListLit || n.kind == NodeKind.SetLit || n.kind == NodeKind.MapLit {
+        return tcInferCollectionLits(tc, id, n)
+    }
+    return "int"
+}

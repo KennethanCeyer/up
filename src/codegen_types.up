@@ -1,0 +1,1551 @@
+# Self-hosted up compiler: Codegen type lowering, WASM arena/leaf32 analysis, reflect JSON, ABI & scope helpers.
+
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+
+func cgtExprIsReadOnly(cg: Codegen, id: int)  -> bool {
+    if id < 0 { return true }
+    n = cg.p.nodes[id]
+    if n.kind == NodeKind.IntLit || n.kind == NodeKind.FloatLit || n.kind == NodeKind.StrLit || n.kind == NodeKind.BoolLit || n.kind == NodeKind.NilLit || n.kind == NodeKind.Ident {
+        return true
+    }
+    if n.kind == NodeKind.Unary { return cg.exprIsReadOnly(n.a) }
+    if n.kind == NodeKind.Binary {
+        if n.i1 == TokKind.Plus && cg.opt.exprMayBeStr(n.a) { return false }
+        return cg.exprIsReadOnly(n.a) && cg.exprIsReadOnly(n.b)
+    }
+    if n.kind == NodeKind.Field { return cg.exprIsReadOnly(n.a) }
+    if n.kind == NodeKind.Index { return cg.exprIsReadOnly(n.a) && cg.exprIsReadOnly(n.b) }
+    if n.kind == NodeKind.Call {
+        cn = upCanonBuiltin(n.s1)
+        if cg.tc.clsIds.has(n.s1) { return false }
+        okFn = (cn == "len" || cn == "abs" || cn == "sqrt" || cn == "int" || cn == "float" || cn == "bool" || cn == "is_alive")
+        if !okFn && (!cg.readOnlyFns.has(n.s1) || cg.readOnlyFns[n.s1] != 1) { return false }
+        for i in range(len(n.kids)) {
+            if !cg.exprIsReadOnly(n.kids[i]) { return false }
+        }
+        return true
+    }
+    if n.kind == NodeKind.MethodCall {
+        m = upCanonBuiltin(n.s1)
+        if m != "len" && m != "byte_at" && m != "is_alive" && m != "read_n" { return false }
+        if !cg.exprIsReadOnly(n.a) { return false }
+        for i in range(len(n.kids)) {
+            if !cg.exprIsReadOnly(n.kids[i]) { return false }
+        }
+        return true
+    }
+    return false
+}
+
+
+func cgtFieldNameIsScalarOnly(cg: Codegen, fname: str)  -> bool {
+    found = false
+    for ci in range(len(cg.p.classes)) {
+        cn = cg.p.nodes[cg.p.classes[ci]]
+        cName = cn.s1
+        if !cg.tc.clsFields.has(cName) { continue }
+        fs = cg.tc.clsFields[cName]
+        fts = cg.tc.clsFtypes[cName]
+        for fi in range(len(fs)) {
+            if fs[fi] == fname {
+                found = true
+                ft = cg.stripOpt(fts[fi])
+                if ft != "int" && ft != "float" && ft != "bool" && ft != "byte" { return false }
+            }
+        }
+    }
+    return found
+}
+
+
+func cgtStmtIsReadOnly(cg: Codegen, id: int)  -> bool {
+    if id < 0 { return true }
+    n = cg.p.nodes[id]
+    if n.kind == NodeKind.Block {
+        for i in range(len(n.kids)) {
+            if !cg.stmtIsReadOnly(n.kids[i]) { return false }
+        }
+        return true
+    }
+    if n.kind == NodeKind.PassStmt { return true }
+    if n.kind == NodeKind.ReturnStmt { return cg.exprIsReadOnly(n.a) }
+    if n.kind == NodeKind.VarAssign { return cg.exprIsReadOnly(n.a) }
+    if n.kind == NodeKind.FieldAssign {
+        return cg.fieldNameIsScalarOnly(n.s1) && cg.exprIsReadOnly(n.a) && cg.exprIsReadOnly(n.b)
+    }
+    if n.kind == NodeKind.IfStmt {
+        return cg.exprIsReadOnly(n.a) && cg.stmtIsReadOnly(n.b) && cg.stmtIsReadOnly(n.c)
+    }
+    if n.kind == NodeKind.WhileStmt {
+        return cg.exprIsReadOnly(n.a) && cg.stmtIsReadOnly(n.b)
+    }
+    if n.kind == NodeKind.ForStmt {
+        if n.i1 == 1 { return false }
+        return cg.exprIsReadOnly(n.a) && cg.exprIsReadOnly(n.b) && cg.stmtIsReadOnly(n.c)
+    }
+    return false
+}
+
+
+func cgtComputeReadOnlyFns(cg: Codegen)  -> nil {
+    for i in range(len(cg.p.funcs)) {
+        fn = cg.p.nodes[cg.p.funcs[i]]
+        if !cg.opt.needsFuncScope(fn.s1) && !cg.opt.isDirectEscape(fn.s1) && fn.a >= 0 {
+            cg.readOnlyFns[fn.s1] = 1
+        }
+    }
+    changed = true
+    passes = 0
+    while changed && passes < 16 {
+        changed = false
+        passes += 1
+        for i in range(len(cg.p.funcs)) {
+            fn = cg.p.nodes[cg.p.funcs[i]]
+            if cg.readOnlyFns.has(fn.s1) && cg.readOnlyFns[fn.s1] == 1 {
+                if !cg.stmtIsReadOnly(fn.a) {
+                    cg.readOnlyFns[fn.s1] = 0
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+
+func cgtIsSimpleFieldInit(cg: Codegen, cn: Node, initId: int)  -> bool {
+    if initId < 0 { return false }
+    inN = cg.p.nodes[initId]
+    if inN.a < 0 { return false }
+    blk = cg.p.nodes[inN.a]
+    if blk.kind != NodeKind.Block { return false }
+    seenFields = Map<str, int>()
+    paramUses = Map<str, int>()
+    for i in range(len(blk.kids)) {
+        st = cg.p.nodes[blk.kids[i]]
+        if st.kind != NodeKind.FieldAssign || st.i1 != TokKind.Assign { return false }
+        lhs = cg.p.nodes[st.a]
+        if lhs.kind != NodeKind.Ident || lhs.s1 != "this" { return false }
+        if seenFields.has(st.s1) { return false }
+        seenFields[st.s1] = 1
+        rn = cg.p.nodes[st.b]
+        if rn.kind == NodeKind.IntLit || rn.kind == NodeKind.FloatLit || rn.kind == NodeKind.BoolLit || rn.kind == NodeKind.StrLit || rn.kind == NodeKind.NilLit {
+            continue
+        }
+        if rn.kind == NodeKind.Ident {
+            pidx = -1
+            for j in range(1, len(inN.slist)) {
+                if inN.slist[j] == rn.s1 { pidx = j; break }
+            }
+            if pidx < 0 { return false }
+            ft = cg.fieldTy(cn.s1, st.s1)
+            if cg.isHeapHandle(ft) || cg.stripOpt(ft) == "str" {
+                if paramUses.has(rn.s1) { return false }
+                paramUses[rn.s1] = 1
+            }
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+
+func cgtClsIsInline16(cg: Codegen, clsName: str)  -> bool {
+    base = cg.tc.resolveCls(cg.stripOpt(clsName))
+    if !cg.tc.clsFtypes.has(base) { return false }
+    ft = cg.tc.clsFtypes[base]
+    sz = 0
+    maxAlign = 1
+    for i in range(len(ft)) {
+        st = cg.storageTy(ft[i])
+        fsz = 8
+        fal = 8
+        if st == "i8" { fsz = 1; fal = 1 }
+        else if st == "%UpSpan" { fsz = 16; fal = 8 }
+        else if st == "ptr" && cg.wasmMode { fsz = 4; fal = 4 }
+        if fal > maxAlign { maxAlign = fal }
+        rem = sz % fal
+        if rem != 0 { sz = sz + (fal - rem) }
+        sz = sz + fsz
+    }
+    remEnd = sz % maxAlign
+    if remEnd != 0 { sz = sz + (maxAlign - remEnd) }
+    return sz <= 16
+}
+
+
+func cgtIsWasmArenaCls(cg: Codegen, t: str)  -> bool {
+    if !cg.wasmMode || len(cg.wasmArenaCls) == 0 { return false }
+    b = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(t)))
+    return cg.wasmArenaCls.has(b)
+}
+
+
+func cgtWasmExprClsTag(cg: Codegen, nid: int, varCls: Map<str, str>)  -> str {
+    if nid < 0 { return "" }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.Ident {
+        if varCls.has(n.s1) { return varCls[n.s1] }
+        return ""
+    }
+    if n.kind == NodeKind.Call {
+        if cg.wasmArenaCls.has(n.s1) { return n.s1 }
+        if cg.tc.fnRets.has(n.s1) {
+            rb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cg.tc.fnRets[n.s1])))
+            if cg.wasmArenaCls.has(rb) { return rb }
+        }
+        return ""
+    }
+    if n.kind == NodeKind.ListLit {
+        for li in range(len(n.kids)) {
+            et = cg.wasmExprClsTag(n.kids[li], varCls)
+            if et != "" && !et.startsWith("list:") { return "list:" + et }
+        }
+        return ""
+    }
+    if n.kind == NodeKind.Index {
+        ct = cg.wasmExprClsTag(n.a, varCls)
+        if ct.startsWith("list:") { return ct.slice(5, len(ct)) }
+        return ""
+    }
+    if n.kind == NodeKind.Field {
+        ot = cg.wasmExprClsTag(n.a, varCls)
+        if ot != "" && !ot.startsWith("list:") && cg.tc.clsFields.has(ot) {
+            ft = cg.fieldTy(ot, n.s1)
+            fb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(ft)))
+            if cg.wasmArenaCls.has(fb) { return fb }
+        }
+        return ""
+    }
+    return ""
+}
+
+
+func cgtWasmScanArenaSafety(cg: Codegen, nid: int, depth: int, curFnName: str, varDepths: Map<str, int>, varCls: Map<str, str>, ban: Map<str, int>)  -> nil {
+    if nid < 0 { return }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.Block {
+        nd = depth + 1
+        for ki in range(len(n.kids)) {
+            cg.wasmScanArenaSafety(n.kids[ki], nd, curFnName, varDepths, varCls, ban)
+        }
+        return
+    }
+    if n.kind == NodeKind.DropStmt || n.kind == NodeKind.CastExpr || n.kind == NodeKind.IsExpr || n.kind == NodeKind.Lambda || n.kind == NodeKind.UpFlow || n.kind == NodeKind.SideCall || n.kind == NodeKind.TryCatch || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.NewGen || n.kind == NodeKind.OptField || n.kind == NodeKind.OptMethodCall {
+        # Conservative: disqualify any candidate class referenced in this function
+        for k in varCls {
+            cv = varCls[k]
+            if cv.startsWith("list:") { ban[cv.readN(5, len(cv) - 5).toStr()] = 1 }
+            else if cv != "" { ban[cv] = 1 }
+        }
+        if n.s1 != "" && cg.wasmArenaCls.has(cg.stripOpt(n.s1)) { ban[cg.stripOpt(n.s1)] = 1 }
+        if n.s2 != "" && cg.wasmArenaCls.has(cg.stripOpt(n.s2)) { ban[cg.stripOpt(n.s2)] = 1 }
+    }
+    if n.kind == NodeKind.VarAssign {
+        cg.wasmScanArenaSafety(n.a, depth, curFnName, varDepths, varCls, ban)
+        rhsTag = cg.wasmExprClsTag(n.a, varCls)
+        if n.s2 != "" {
+            tb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(n.s2)))
+            if cg.wasmArenaCls.has(tb) { rhsTag = tb }
+            else if tb.startsWith("List<") || tb.startsWith("[") {
+                eb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cg.listElemTy(tb))))
+                if cg.wasmArenaCls.has(eb) { rhsTag = "list:" + eb }
+            }
+        }
+        if varDepths.has(n.s1) {
+            if varDepths[n.s1] < depth {
+                # Reassigning an outer variable from an inner scope -> disqualify!
+                if varCls.has(n.s1) {
+                    cv = varCls[n.s1]
+                    if cv.startsWith("list:") { ban[cv.readN(5, len(cv) - 5).toStr()] = 1 }
+                    else if cv != "" { ban[cv] = 1 }
+                }
+                if rhsTag != "" {
+                    if rhsTag.startsWith("list:") { ban[rhsTag.slice(5, len(rhsTag))] = 1 }
+                    else { ban[rhsTag] = 1 }
+                }
+            }
+        } else {
+            varDepths[n.s1] = depth
+            if rhsTag != "" { varCls[n.s1] = rhsTag }
+        }
+        return
+    }
+    if n.kind == NodeKind.FieldAssign {
+        ot = cg.wasmExprClsTag(n.a, varCls)
+        if ot != "" && !ot.startsWith("list:") && cg.tc.clsFields.has(ot) {
+            ft = cg.fieldTy(ot, n.s1)
+            fb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(ft)))
+            if cg.wasmArenaCls.has(fb) && curFnName != ot + "__init" {
+                ban[fb] = 1
+                ban[ot] = 1
+            }
+        }
+        rt = cg.wasmExprClsTag(n.b, varCls)
+        if rt != "" && !rt.startsWith("list:") && curFnName != ot + "__init" { ban[rt] = 1 }
+    }
+    if n.kind == NodeKind.IndexAssign {
+        ct = cg.wasmExprClsTag(n.a, varCls)
+        if ct.startsWith("list:") { ban[ct.slice(5, len(ct))] = 1 }
+        rt = cg.wasmExprClsTag(n.c, varCls)
+        if rt != "" && !rt.startsWith("list:") { ban[rt] = 1 }
+    }
+    if n.kind == NodeKind.MethodCall {
+        ct = cg.wasmExprClsTag(n.a, varCls)
+        m = cg.canonName(n.s1)
+        if ct.startsWith("list:") && (m == "push" || m == "insert" || m == "set" || m == "extend" || m == "concat" || m == "pop" || m == "remove") {
+            ban[ct.slice(5, len(ct))] = 1
+        }
+    }
+    if n.kind == NodeKind.Call {
+        cnm = upCanonBuiltin(n.s1)
+        if cnm == "weak" || cnm == "take" || cnm == "drop" || cnm == "down" || cnm == "print" || cnm == "eprint" || cnm == "str" {
+            for ki in range(len(n.kids)) {
+                kt = cg.wasmExprClsTag(n.kids[ki], varCls)
+                if kt.startsWith("list:") { ban[kt.readN(5, len(kt) - 5).toStr()] = 1 }
+                else if kt != "" { ban[kt] = 1 }
+            }
+        }
+    }
+    cg.wasmScanArenaSafety(n.a, depth, curFnName, varDepths, varCls, ban)
+    cg.wasmScanArenaSafety(n.b, depth, curFnName, varDepths, varCls, ban)
+    cg.wasmScanArenaSafety(n.c, depth, curFnName, varDepths, varCls, ban)
+    for ki in range(len(n.kids)) {
+        cg.wasmScanArenaSafety(n.kids[ki], depth, curFnName, varDepths, varCls, ban)
+    }
+}
+
+
+func cgtComputeWasmArenaClasses(cg: Codegen)  -> nil {
+    if !cg.wasmMode || cg.covEnabled || cg.wasmHasTryCatch || cg.hasSide || cg.hasUpFlow { return }
+    cand = Map<str, int>()
+    for ci in range(len(cg.p.classes)) {
+        cn = cg.p.nodes[cg.p.classes[ci]]
+        cname = cn.s1
+        if cg.tc.cStructs.has(cname) || cg.tc.clsToTupleType.has(cname) || cname.startsWith("__up_") { continue }
+        if cn.s2 != "" || cg.clsHasSub.has(cname) { continue }
+        hasDeinit = false
+        for mi in range(len(cn.kids)) {
+            if cg.p.nodes[cn.kids[mi]].s1 == cname + "__deinit" { hasDeinit = true }
+        }
+        if hasDeinit { continue }
+        cand[cname] = 1
+    }
+    if len(cand) == 0 { return }
+    # Fixed-point field type purity: only primitives or other candidate arena classes
+    changed = true
+    while changed {
+        changed = false
+        for ci in range(len(cg.p.classes)) {
+            cn = cg.p.nodes[cg.p.classes[ci]]
+            cname = cn.s1
+            if !cand.has(cname) { continue }
+            ok = true
+            for fi in range(len(cn.tlist)) {
+                fb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cn.tlist[fi])))
+                if upIsIntType(fb) || upIsFloatType(fb) || fb == "bool" { continue }
+                if cg.tc.enumIsStr.has(fb) && cg.tc.enumIsStr[fb] == 0 { continue }
+                if cand.has(fb) { continue }
+                ok = false
+                break
+            }
+            if !ok {
+                cand.delete(cname)
+                changed = true
+            }
+        }
+    }
+    if len(cand) == 0 { return }
+    cg.wasmArenaCls = cand
+    ban = Map<str, int>()
+    # Disqualify if referenced inside Weak/Map/Set/any/Json or non-arena class fields
+    for ni in range(len(cg.p.nodes)) {
+        nd = cg.p.nodes[ni]
+        if nd.s2 != "" {
+            for ci in range(len(cg.p.classes)) {
+                cname = cg.p.nodes[cg.p.classes[ci]].s1
+                if cand.has(cname) && (nd.s2.contains("Weak<" + cname) || nd.s2.contains("Map<") && nd.s2.contains(cname) || nd.s2.contains("Set<" + cname)) {
+                    ban[cname] = 1
+                }
+            }
+        }
+        for ti in range(len(nd.tlist)) {
+            ts = nd.tlist[ti]
+            for ci in range(len(cg.p.classes)) {
+                cname = cg.p.nodes[cg.p.classes[ci]].s1
+                if cand.has(cname) && (ts.contains("Weak<" + cname) || ts.contains("Map<") && ts.contains(cname) || ts.contains("Set<" + cname)) {
+                    ban[cname] = 1
+                }
+            }
+        }
+    }
+    for ci in range(len(cg.p.classes)) {
+        cn = cg.p.nodes[cg.p.classes[ci]]
+        if !cand.has(cn.s1) {
+            for fi in range(len(cn.tlist)) {
+                fb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cn.tlist[fi])))
+                if cand.has(fb) { ban[fb] = 1 }
+            }
+        }
+    }
+    # Scan every function & method for scope escape, mutation, or slot-requiring ops
+    allFns = List<int>()
+    for fi in range(len(cg.p.funcs)) { allFns.push(cg.p.funcs[fi]) }
+    for ti in range(len(cg.p.tests)) { allFns.push(cg.p.tests[ti]) }
+    for ci in range(len(cg.p.classes)) {
+        cn = cg.p.nodes[cg.p.classes[ci]]
+        for mi in range(len(cn.kids)) { allFns.push(cn.kids[mi]) }
+    }
+    for ai in range(len(allFns)) {
+        fid = allFns[ai]
+        fn = cg.p.nodes[fid]
+        if cg.opt.needsFuncScope(fn.s1) && fn.s2 != "" {
+            rb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(fn.s2)))
+            if cand.has(rb) { ban[rb] = 1 }
+            if rb.startsWith("List<") || rb.startsWith("[") {
+                eb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cg.listElemTy(rb))))
+                if cand.has(eb) { ban[eb] = 1 }
+            }
+        }
+        vd = Map<str, int>()
+        vc = Map<str, str>()
+        for pi in range(len(fn.slist)) {
+            pn = fn.slist[pi]
+            vd[pn] = 0
+            if pi < len(fn.tlist) {
+                pt = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(fn.tlist[pi])))
+                if cand.has(pt) { vc[pn] = pt }
+                else if pt.startsWith("List<") || pt.startsWith("[") {
+                    eb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cg.listElemTy(pt))))
+                    if cand.has(eb) { vc[pn] = "list:" + eb }
+                }
+            }
+        }
+        cg.wasmScanArenaSafety(fn.a, 0, fn.s1, vd, vc, ban)
+    }
+    # Propagate bans across arena-class references
+    for bk in ban { cand.delete(bk) }
+    changed = true
+    while changed {
+        changed = false
+        for ci in range(len(cg.p.classes)) {
+            cn = cg.p.nodes[cg.p.classes[ci]]
+            if !cand.has(cn.s1) { continue }
+            for fi in range(len(cn.tlist)) {
+                fb = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cn.tlist[fi])))
+                if cg.tc.clsIds.has(fb) && !cand.has(fb) {
+                    cand.delete(cn.s1)
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    cg.wasmArenaCls = cand
+}
+
+
+func cgtWasmLeaf32CheckIntExpr(cg: Codegen, nid: int, mulDepth: int, locals: Map<str, int>)  -> int {
+    if nid < 0 || mulDepth > 1 { return -1 }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.Ident {
+        if locals.has(n.s1) { return mulDepth }
+        return -1
+    }
+    if n.kind == NodeKind.IntLit {
+        v = int(n.s1)
+        if v >= -1000 && v <= 1000 { return mulDepth }
+        return -1
+    }
+    if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+        return cg.wasmLeaf32CheckIntExpr(n.a, mulDepth, locals)
+    }
+    if n.kind == NodeKind.Binary {
+        if n.i1 == TokKind.Plus || n.i1 == TokKind.Minus {
+            dl = cg.wasmLeaf32CheckIntExpr(n.a, mulDepth, locals)
+            dr = cg.wasmLeaf32CheckIntExpr(n.b, mulDepth, locals)
+            if dl < 0 || dr < 0 { return -1 }
+            if dl > dr { return dl }
+            return dr
+        }
+        if n.i1 == TokKind.Star {
+            if mulDepth >= 1 { return -1 }
+            dl = cg.wasmLeaf32CheckIntExpr(n.a, 0, locals)
+            dr = cg.wasmLeaf32CheckIntExpr(n.b, 0, locals)
+            if dl != 0 || dr != 0 { return -1 }
+            return 1
+        }
+        if n.i1 == TokKind.Slash {
+            rn = cg.p.nodes[n.b]
+            if rn.kind != NodeKind.IntLit || int(rn.s1) <= 0 { return -1 }
+            return cg.wasmLeaf32CheckIntExpr(n.a, mulDepth, locals)
+        }
+    }
+    return -1
+}
+
+
+func cgtWasmLeaf32CheckFloatExpr(cg: Codegen, nid: int, locals: Map<str, int>, hasCast: List<int>)  -> bool {
+    if nid < 0 { return false }
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.FloatLit { return true }
+    if n.kind == NodeKind.Call && n.s1 == "float" && len(n.kids) == 1 {
+        if cg.wasmLeaf32CheckIntExpr(n.kids[0], 0, locals) >= 0 {
+            hasCast.push(1)
+            return true
+        }
+        return false
+    }
+    if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+        return cg.wasmLeaf32CheckFloatExpr(n.a, locals, hasCast)
+    }
+    if n.kind == NodeKind.Binary && (n.i1 == TokKind.Plus || n.i1 == TokKind.Minus || n.i1 == TokKind.Star || n.i1 == TokKind.Slash) {
+        return cg.wasmLeaf32CheckFloatExpr(n.a, locals, hasCast) && cg.wasmLeaf32CheckFloatExpr(n.b, locals, hasCast)
+    }
+    return false
+}
+
+
+func cgtWasmLeaf32EmitInt(cg: Codegen, nid: int, locals: Map<str, str>, buf: StrBuf, tc: List<int>)  -> str {
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.Ident { return locals[n.s1] }
+    if n.kind == NodeKind.IntLit { return n.s1 }
+    if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+        a = cg.wasmLeaf32EmitInt(n.a, locals, buf, tc)
+        tc[0] = tc[0] + 1
+        r = "%w" + str(tc[0])
+        buf.append("  " + r + " = sub nsw i32 0, " + a + "\n")
+        return r
+    }
+    l = cg.wasmLeaf32EmitInt(n.a, locals, buf, tc)
+    r2 = cg.wasmLeaf32EmitInt(n.b, locals, buf, tc)
+    tc[0] = tc[0] + 1
+    res = "%w" + str(tc[0])
+    if n.i1 == TokKind.Plus { buf.append("  " + res + " = add nsw i32 " + l + ", " + r2 + "\n") }
+    else if n.i1 == TokKind.Minus { buf.append("  " + res + " = sub nsw i32 " + l + ", " + r2 + "\n") }
+    else if n.i1 == TokKind.Star { buf.append("  " + res + " = mul nsw i32 " + l + ", " + r2 + "\n") }
+    else if n.i1 == TokKind.Slash { buf.append("  " + res + " = sdiv i32 " + l + ", " + r2 + "\n") }
+    return res
+}
+
+
+func cgtWasmLeaf32EmitFloat(cg: Codegen, nid: int, locals: Map<str, str>, buf: StrBuf, tc: List<int>)  -> str {
+    n = cg.p.nodes[nid]
+    if n.kind == NodeKind.FloatLit { return n.s1 }
+    if n.kind == NodeKind.Call && n.s1 == "float" && len(n.kids) == 1 {
+        iv = cg.wasmLeaf32EmitInt(n.kids[0], locals, buf, tc)
+        tc[0] = tc[0] + 1
+        r = "%w" + str(tc[0])
+        buf.append("  " + r + " = sitofp i32 " + iv + " to double\n")
+        return r
+    }
+    if n.kind == NodeKind.Unary && n.i1 == TokKind.Minus {
+        a = cg.wasmLeaf32EmitFloat(n.a, locals, buf, tc)
+        tc[0] = tc[0] + 1
+        r = "%w" + str(tc[0])
+        buf.append("  " + r + " = fneg double " + a + "\n")
+        return r
+    }
+    l = cg.wasmLeaf32EmitFloat(n.a, locals, buf, tc)
+    r2 = cg.wasmLeaf32EmitFloat(n.b, locals, buf, tc)
+    tc[0] = tc[0] + 1
+    res = "%w" + str(tc[0])
+    fpF = cg.fpOpFlags()
+    if n.i1 == TokKind.Plus { buf.append("  " + res + " = fadd " + fpF + "double " + l + ", " + r2 + "\n") }
+    else if n.i1 == TokKind.Minus { buf.append("  " + res + " = fsub " + fpF + "double " + l + ", " + r2 + "\n") }
+    else if n.i1 == TokKind.Star { buf.append("  " + res + " = fmul " + fpF + "double " + l + ", " + r2 + "\n") }
+    else if n.i1 == TokKind.Slash { buf.append("  " + res + " = fdiv double " + l + ", " + r2 + "\n") }
+    return res
+}
+
+
+func cgtWasmTryEmitLeaf32(cg: Codegen, fid: int)  -> nil {
+    if !cg.wasmMode || cg.covEnabled { return }
+    fn = cg.p.nodes[fid]
+    if fn.s2 != "float" || len(fn.tlist) == 0 || fn.a < 0 { return }
+    for pi in range(len(fn.tlist)) {
+        if fn.tlist[pi] != "int" { return }
+    }
+    blk = cg.p.nodes[fn.a]
+    if blk.kind != NodeKind.Block || len(blk.kids) == 0 { return }
+    locals = Map<str, int>()
+    for pi in range(len(fn.slist)) { locals[fn.slist[pi]] = 1 }
+    hasCast = List<int>()
+    retId = -1
+    for si in range(len(blk.kids)) {
+        st = cg.p.nodes[blk.kids[si]]
+        if st.kind == NodeKind.VarAssign && si < len(blk.kids) - 1 {
+            if cg.wasmLeaf32CheckIntExpr(st.a, 0, locals) != 0 { return }
+            locals[st.s1] = 1
+        } else if st.kind == NodeKind.ReturnStmt && si == len(blk.kids) - 1 {
+            if !cg.wasmLeaf32CheckFloatExpr(st.a, locals, hasCast) { return }
+            retId = st.a
+        } else {
+            return
+        }
+    }
+    if retId < 0 || len(hasCast) == 0 { return }
+    cg.wasmLeaf32[fn.s1] = fid
+    buf = StrBuf()
+    buf.append("define internal double @u_" + fn.s1 + "__w32(")
+    lmap = Map<str, str>()
+    for pi in range(len(fn.slist)) {
+        if pi > 0 { buf.append(", ") }
+        pn = "%p" + str(pi)
+        buf.append("i32 " + pn)
+        lmap[fn.slist[pi]] = pn
+    }
+    buf.append(") nounwind alwaysinline {\nentry:\n")
+    tc = [0]
+    for si in range(len(blk.kids) - 1) {
+        st = cg.p.nodes[blk.kids[si]]
+        v = cg.wasmLeaf32EmitInt(st.a, lmap, buf, tc)
+        lmap[st.s1] = v
+    }
+    rv = cg.wasmLeaf32EmitFloat(retId, lmap, buf, tc)
+    buf.append("  ret double " + rv + "\n}\n\n")
+    cg.funcs.append(buf.str())
+}
+
+
+func cgtDerefFn(cg: Codegen, clsName: str)  -> str {
+    isOpt = clsName.endsWith("?")
+    base = cg.tc.resolveCls(cg.stripOpt(clsName))
+    if cg.isWasmArenaCls(base) {
+        if isOpt { return "@up_wasm_arena_deref" }
+        return "@up_wasm_arena_deref_nn"
+    }
+    if cg.tc.cStructs.has(base) { return "@up_deref" }
+    if cg.clsHasSub.has(base) { return "@up_deref" }
+    if cg.clsIsInline16(base) { return "@up_deref_inline" }
+    return "@up_deref_heap"
+}
+
+
+func cgtStrExprIsLocalOrStatic(cg: Codegen, exprId: int)  -> bool {
+    if exprId < 0 { return false }
+    en = cg.p.nodes[exprId]
+    if en.kind == NodeKind.StrLit { return true }
+    if en.kind == NodeKind.Binary && en.i1 == TokKind.Plus { return true }
+    if en.kind == NodeKind.Call && upCanonBuiltin(en.s1) == "str" { return true }
+    if en.kind == NodeKind.MethodCall {
+        m = upCanonBuiltin(en.s1)
+        if m == "str" || m == "to_str" { return true }
+    }
+    return false
+}
+
+
+func cgtNextTmp(cg: Codegen)  -> str {
+    cg.tmpCnt += 1
+    return "%t" + str(cg.tmpCnt)
+}
+
+
+func cgtNextLbl(cg: Codegen, pre: str)  -> str {
+    cg.lblCnt += 1
+    return pre + "_" + str(cg.lblCnt)
+}
+
+
+func cgtEmitLbl(cg: Codegen, lbl: str) {
+    cg.body.append(lbl + ":\n")
+}
+
+
+func cgtEmit(cg: Codegen, line: str) {
+    cg.body.append("  ")
+    cg.body.append(line)
+    cg.body.append("\n")
+}
+
+
+func cgtEmitAlloca(cg: Codegen, line: str) {
+    cg.allocaBuf.append("  ")
+    cg.allocaBuf.append(line)
+    cg.allocaBuf.append("\n")
+}
+
+
+func cgtFnLlvmSym(cg: Codegen, fname: str)  -> str {
+    if cg.rtExportSyms.has(fname) {
+        return "@" + cg.rtExportSyms[fname]
+    }
+    if cg.rtMode {
+        return "@up_rt_" + cg.rtModTag + "_" + fname
+    }
+    return "@u_" + fname
+}
+
+
+func cgtGenerateRuntimeModule(cg: Codegen, modTag: str)  -> str {
+    cg.rtMode = true
+    cg.rtModTag = modTag
+    cg.strPrefix = ".us_rt_" + modTag + "."
+    cg.globs = StrBuf()
+    cg.funcs = StrBuf()
+    for i in range(len(cg.p.funcs)) {
+        cg.emitFunc(cg.p.funcs[i])
+    }
+    out = StrBuf()
+    out.append("; === Self-hosted runtime module: runtime/up/" + modTag + ".up ===\n")
+    g = cg.globs.str()
+    if g != "" {
+        out.append(g)
+        out.append("\n")
+    }
+    out.append(cg.funcs.str())
+    return out.str()
+}
+
+
+func cgtInternStr(cg: Codegen, s: str)  -> str {
+    cg.strCnt += 1
+    sym = "@" + cg.strPrefix + str(cg.strCnt)
+    esc = cgIrEscape(s)
+    n = len(s) + 1
+    cg.globs.append(sym + " = private unnamed_addr constant [" + str(n) + " x i8] c\"" + esc + "\\00\", align 1\n")
+    return sym
+}
+
+
+func cgtEmitJsonTypedVal(cg: Codegen, sb: StrBuf, enc: str) -> nil {
+    cgEmitJsonTypedVal(sb, enc)
+}
+
+func cgtIsZeroArgConstructible(cg: Codegen, cname: str)  -> bool {
+    if !cg.clsNodeByName.has(cname) { return false }
+    cn = cg.p.nodes[cg.clsNodeByName[cname]]
+    for m in range(len(cn.kids)) {
+        mn = cg.p.nodes[cn.kids[m]]
+        if mn.s1 == cname + "__init" {
+            return len(mn.tlist) == 1
+        }
+    }
+    return len(cn.tlist) == 0
+}
+
+
+func cgtCollectReflectCallables(cg: Codegen)  -> List<ReflectCallable> {
+    out = List<ReflectCallable>()
+    seen = Map<str, int>()
+    fnByName = Map<str, int>()
+    for fi in range(len(cg.p.funcs)) {
+        fid = cg.p.funcs[fi]
+        fnByName[cg.p.nodes[fid].s1] = fid
+    }
+    nextId = 1
+    for i in range(len(cg.p.annotations)) {
+        nd = cg.p.nodes[cg.p.annotations[i]]
+        parts = nd.s2.split("|")
+        if len(parts) < 3 { continue }
+        aKind = parts[0]
+        aOwner = parts[1]
+        aTarget = parts[2]
+        if aKind == "func" {
+            if seen.has(aTarget) || !fnByName.has(aTarget) { continue }
+            fn = cg.p.nodes[fnByName[aTarget]]
+            if len(fn.tlist) == 1 && fn.s2 == "nil" {
+                seen[aTarget] = nextId
+                out.push(ReflectCallable(nextId, aTarget, "", "@u_" + fn.s1, cg.stripOpt(fn.tlist[0])))
+                nextId += 1
+            }
+        } else if aKind == "method" && aOwner != "" {
+            key = aOwner + "." + aTarget
+            if seen.has(key) || !cg.isZeroArgConstructible(aOwner) { continue }
+            cn = cg.p.nodes[cg.clsNodeByName[aOwner]]
+            fullM = aOwner + "__" + aTarget
+            for mi in range(len(cn.kids)) {
+                mn = cg.p.nodes[cn.kids[mi]]
+                if mn.s1 == fullM && len(mn.tlist) == 2 && mn.s2 == "nil" {
+                    seen[key] = nextId
+                    out.push(ReflectCallable(nextId, key, aOwner, "@u_" + mn.s1, cg.stripOpt(mn.tlist[1])))
+                    nextId += 1
+                    break
+                }
+            }
+        } else if aKind == "class" && aTarget != "" && cg.clsNodeByName.has(aTarget) && cg.isZeroArgConstructible(aTarget) {
+            cn = cg.p.nodes[cg.clsNodeByName[aTarget]]
+            pfxC = aTarget + "__"
+            for mi in range(len(cn.kids)) {
+                mn = cg.p.nodes[cn.kids[mi]]
+                if len(mn.tlist) != 2 || mn.s2 != "nil" { continue }
+                if !mn.s1.startsWith(pfxC) { continue }
+                mShort = mn.s1.readN(len(pfxC), len(mn.s1) - len(pfxC)).toStr()
+                if mShort == "init" || mShort == "deinit" { continue }
+                key = aTarget + "." + mShort
+                if seen.has(key) { continue }
+                seen[key] = nextId
+                out.push(ReflectCallable(nextId, key, aTarget, "@u_" + mn.s1, cg.stripOpt(mn.tlist[1])))
+                nextId += 1
+            }
+        }
+    }
+    return out
+}
+
+
+func cgtEmitStrListConst(cg: Codegen, items: List<str>, ln: int)  -> str {
+    sc = cg.curScope
+    if sc == "" {
+        sc = cg.nextTmp()
+        cg.emit(sc + " = call i32 @up_scope_current()")
+    }
+    lh = cg.nextTmp()
+    cg.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(len(items)) + ", i64 8, i8 2, i32 " + str(ln) + ", i32 1)")
+    if len(items) > 0 {
+        lp = cg.nextTmp()
+        cg.emit(lp + " = call ptr @up_deref(i64 " + lh + ", i32 2147483647, i32 " + str(ln) + ", i32 1)")
+        dp = cg.nextTmp()
+        cg.emit(dp + " = load ptr, ptr " + lp)
+        for i in range(len(items)) {
+            sym = cg.internStr(items[i])
+            ep = cg.nextTmp()
+            cg.emit(ep + " = getelementptr ptr, ptr " + dp + ", i64 " + str(i))
+            cg.emit("store ptr " + sym + ", ptr " + ep)
+        }
+    }
+    return lh
+}
+
+
+func cgtEmitStrSetContains(cg: Codegen, kv: str, items: List<str>)  -> str {
+    if len(items) == 0 { return "false" }
+    resP = cg.nextTmp()
+    cg.emitAlloca(resP + " = alloca i1, align 1")
+    cg.emit("store i1 false, ptr " + resP)
+    doneL = cg.nextLbl("rset_done")
+    for i in range(len(items)) {
+        sym = cg.internStr(items[i])
+        cR = cg.nextTmp()
+        eqR = cg.nextTmp()
+        hitL = cg.nextLbl("rset_hit")
+        nxL = cg.nextLbl("rset_nx")
+        cg.emit(cR + " = call i32 @strcmp(ptr " + kv + ", ptr " + sym + ")")
+        cg.emit(eqR + " = icmp eq i32 " + cR + ", 0")
+        cg.emit("br i1 " + eqR + ", label %" + hitL + ", label %" + nxL)
+        cg.emitLbl(hitL)
+        cg.emit("store i1 true, ptr " + resP)
+        cg.emit("br label %" + doneL)
+        cg.emitLbl(nxL)
+    }
+    cg.emit("br label %" + doneL)
+    cg.emitLbl(doneL)
+    outR = cg.nextTmp()
+    cg.emit(outR + " = load i1, ptr " + resP)
+    return outR
+}
+
+
+func cgtEmitStrMapLookup(cg: Codegen, kv: str, keys: List<str>, vals: List<str>)  -> str {
+    emptySym = cg.internStr("")
+    if len(keys) == 0 { return emptySym }
+    resP = cg.nextTmp()
+    cg.emitAlloca(resP + " = alloca ptr, align 8")
+    cg.emit("store ptr " + emptySym + ", ptr " + resP)
+    doneL = cg.nextLbl("rmap_done")
+    for i in range(len(keys)) {
+        ksym = cg.internStr(keys[i])
+        vsym = emptySym
+        if i < len(vals) { vsym = cg.internStr(vals[i]) }
+        cR = cg.nextTmp()
+        eqR = cg.nextTmp()
+        hitL = cg.nextLbl("rmap_hit")
+        nxL = cg.nextLbl("rmap_nx")
+        cg.emit(cR + " = call i32 @strcmp(ptr " + kv + ", ptr " + ksym + ")")
+        cg.emit(eqR + " = icmp eq i32 " + cR + ", 0")
+        cg.emit("br i1 " + eqR + ", label %" + hitL + ", label %" + nxL)
+        cg.emitLbl(hitL)
+        cg.emit("store ptr " + vsym + ", ptr " + resP)
+        cg.emit("br label %" + doneL)
+        cg.emitLbl(nxL)
+    }
+    cg.emit("br label %" + doneL)
+    cg.emitLbl(doneL)
+    outR = cg.nextTmp()
+    cg.emit(outR + " = load ptr, ptr " + resP)
+    return outR
+}
+
+
+func cgtBuildReflectAnnotationsJson(cg: Codegen)  -> str {
+    callables = cg.collectReflectCallables()
+    cidByKey = Map<str, int>()
+    for ci in range(len(callables)) {
+        cidByKey[callables[ci].key] = callables[ci].id
+    }
+    sb = StrBuf()
+    sb.append("[")
+    for i in range(len(cg.p.annotations)) {
+        if i > 0 { sb.append(",") }
+        nd = cg.p.nodes[cg.p.annotations[i]]
+        parts = nd.s2.split("|")
+        aKind = ""
+        aOwner = ""
+        aTarget = ""
+        aMeta = ""
+        if len(parts) > 0 { aKind = parts[0] }
+        if len(parts) > 1 { aOwner = parts[1] }
+        if len(parts) > 2 { aTarget = parts[2] }
+        if len(parts) > 3 { aMeta = parts[3] }
+        cKey = aTarget
+        if aKind == "method" && aOwner != "" { cKey = aOwner + "." + aTarget }
+        cId = 0
+        if (aKind == "func" || aKind == "method") && cidByKey.has(cKey) {
+            cId = cidByKey[cKey]
+        }
+        sb.append("{\"name\":\"")
+        sb.append(cgJsonEscape(nd.s1))
+        sb.append("\",\"kind\":\"")
+        sb.append(cgJsonEscape(aKind))
+        sb.append("\",\"owner\":\"")
+        sb.append(cgJsonEscape(aOwner))
+        sb.append("\",\"target\":\"")
+        sb.append(cgJsonEscape(aTarget))
+        sb.append("\",\"meta\":\"")
+        sb.append(cgJsonEscape(aMeta))
+        sb.append("\",\"callableId\":")
+        sb.append(str(cId))
+        sb.append(",\"file\":\"")
+        sb.append(cgJsonEscape(nd.file))
+        sb.append("\",\"line\":")
+        sb.append(str(nd.line))
+        sb.append(",\"args\":[")
+        posCnt = 0
+        for ai in range(len(nd.slist)) {
+            if nd.slist[ai] == "" {
+                if posCnt > 0 { sb.append(",") }
+                cg.emitJsonTypedVal(sb, nd.tlist[ai])
+                posCnt += 1
+            }
+        }
+        sb.append("],\"named\":{")
+        namedCnt = 0
+        for ai in range(len(nd.slist)) {
+            if nd.slist[ai] != "" {
+                if namedCnt > 0 { sb.append(",") }
+                sb.append("\"")
+                sb.append(cgJsonEscape(nd.slist[ai]))
+                sb.append("\":")
+                cg.emitJsonTypedVal(sb, nd.tlist[ai])
+                namedCnt += 1
+            }
+        }
+        sb.append("}}")
+    }
+    sb.append("]")
+    return sb.str()
+}
+
+
+func cgtFpOpFlags(cg: Codegen)  -> str {
+    if cg.fmaContract { return "contract " }
+    return ""
+}
+
+
+func cgtIsStrLike(cg: Codegen, t: str)  -> bool {
+    b = cg.stripOpt(cg.tc.stripFrozen(t))
+    if b == "str" { return true }
+    return cg.tc.enumIsStr.has(b) && cg.tc.enumIsStr[b] == 1
+}
+
+
+func cgtIsHeapHandle(cg: Codegen, t: str)  -> bool {
+    b = cg.stripOpt(t)
+    if b == "bool" || b == "str" || b == "Mock" || b == "nil" || b == "Ptr" || upIsSimdType(b) || upIsIntType(b) || upIsFloatType(b) { return false }
+    if cg.tc.enumIsStr.has(b) { return false }
+    if cg.tc.isTaggedUnion(b) { return false }
+    if b.startsWith("UpFlow<") || b.startsWith("Weak<") || b == "StrSpan" || b.startsWith("Span<") { return false }
+    if cg.isWasmArenaCls(b) { return false }
+    return true
+}
+
+
+func cgtEmitIsNonNil(cg: Codegen, val: str, lty: str)  -> str {
+    r = cg.nextTmp()
+    if lty == "ptr" {
+        cg.emit(r + " = icmp ne ptr " + val + ", null")
+        return r
+    }
+    if lty == "double" {
+        cg.emit(r + " = fcmp one double " + val + ", 0.0")
+        return r
+    }
+    if lty == "i1" {
+        cg.emit(r + " = icmp ne i1 " + val + ", false")
+        return r
+    }
+    if lty == "%UpSpan" {
+        p = cg.nextTmp()
+        cg.emit(p + " = extractvalue %UpSpan " + val + ", 0")
+        cg.emit(r + " = icmp ne ptr " + p + ", null")
+        return r
+    }
+    if lty == "{ i8, i64 }" {
+        tg = cg.nextTmp()
+        py = cg.nextTmp()
+        tz = cg.nextTmp()
+        pz = cg.nextTmp()
+        cg.emit(tg + " = extractvalue { i8, i64 } " + val + ", 0")
+        cg.emit(py + " = extractvalue { i8, i64 } " + val + ", 1")
+        cg.emit(tz + " = icmp ne i8 " + tg + ", 0")
+        cg.emit(pz + " = icmp ne i64 " + py + ", 0")
+        cg.emit(r + " = or i1 " + tz + ", " + pz)
+        return r
+    }
+    cg.emit(r + " = icmp ne i64 " + val + ", 0")
+    return r
+}
+
+
+func cgtEmitCondBool(cg: Codegen, exprId: int)  -> str {
+    cv = cg.emitExpr(exprId)
+    ct = cg.lastType
+    hasFlag = cg.lastOptHasVal
+    u = cg.tc.stripFrozen(ct)
+    if u == "bool" { return cv }
+    if u == "nil" { return "false" }
+    if u.endsWith("?") {
+        if hasFlag != "" && cg.isPrimTy(cg.stripOpt(u)) {
+            return hasFlag
+        }
+        return cg.emitIsNonNil(cv, cg.llvmTy(u))
+    }
+    return cv
+}
+
+
+func cgtCgCondNonNilNarrowVar(cg: Codegen, condId: int, onThen: bool)  -> str {
+    if condId < 0 || condId >= len(cg.p.nodes) { return "" }
+    cn = cg.p.nodes[condId]
+    if onThen && cn.kind == NodeKind.Ident {
+        if cg.isVarActive(cn.s1) {
+            curT = cg.tc.stripFrozen(cg.varTypes[cn.s1])
+            if curT.endsWith("?") && cg.stripOpt(curT) != "bool" {
+                return cn.s1
+            }
+        }
+        return ""
+    }
+    if cn.kind == NodeKind.Binary && cn.a >= 0 && cn.b >= 0 {
+        wantOp = TokKind.Ne
+        if !onThen { wantOp = TokKind.Eq }
+        if cn.i1 == wantOp {
+            ln = cg.p.nodes[cn.a]
+            rn = cg.p.nodes[cn.b]
+            if ln.kind == NodeKind.Ident && rn.kind == NodeKind.NilLit && cg.isVarActive(ln.s1) {
+                if cg.tc.stripFrozen(cg.varTypes[ln.s1]).endsWith("?") { return ln.s1 }
+            }
+            if rn.kind == NodeKind.Ident && ln.kind == NodeKind.NilLit && cg.isVarActive(rn.s1) {
+                if cg.tc.stripFrozen(cg.varTypes[rn.s1]).endsWith("?") { return rn.s1 }
+            }
+        }
+    }
+    return ""
+}
+
+
+func cgtEmitPackUnion(cg: Codegen, val: str, srcTy: str, dstUnionTy: str)  -> str {
+    ub = cg.stripOpt(cg.tc.stripFrozen(dstUnionTy))
+    sb = cg.stripOpt(cg.tc.stripFrozen(srcTy))
+    if sb == ub { return val }
+    if srcTy == "nil" { return "zeroinitializer" }
+    tagIdx = cg.tc.unionMemberIdx(ub, sb)
+    if tagIdx < 0 { tagIdx = 0 }
+    pay = val
+    sLlvm = cg.llvmTy(srcTy)
+    if sLlvm == "double" {
+        pay = cg.nextTmp()
+        cg.emit(pay + " = bitcast double " + val + " to i64")
+    } else if sLlvm == "ptr" {
+        pay = cg.nextTmp()
+        cg.emit(pay + " = ptrtoint ptr " + val + " to i64")
+    } else if sLlvm == "i1" {
+        pay = cg.nextTmp()
+        cg.emit(pay + " = zext i1 " + val + " to i64")
+    }
+    u0 = cg.nextTmp()
+    u1 = cg.nextTmp()
+    cg.emit(u0 + " = insertvalue { i8, i64 } undef, i8 " + str(tagIdx) + ", 0")
+    cg.emit(u1 + " = insertvalue { i8, i64 } " + u0 + ", i64 " + pay + ", 1")
+    return u1
+}
+
+
+func cgtEmitUnpackUnion(cg: Codegen, uval: str, memberTy: str)  -> str {
+    pay = cg.nextTmp()
+    cg.emit(pay + " = extractvalue { i8, i64 } " + uval + ", 1")
+    mLlvm = cg.llvmTy(memberTy)
+    if mLlvm == "double" {
+        r = cg.nextTmp()
+        cg.emit(r + " = bitcast i64 " + pay + " to double")
+        return r
+    }
+    if mLlvm == "ptr" {
+        r = cg.nextTmp()
+        cg.emit(r + " = inttoptr i64 " + pay + " to ptr")
+        return r
+    }
+    if mLlvm == "i1" {
+        r = cg.nextTmp()
+        cg.emit(r + " = trunc i64 " + pay + " to i1")
+        return r
+    }
+    return pay
+}
+
+
+func cgtCoerceToType(cg: Codegen, val: str, srcTy: str, dstTy: str)  -> str {
+    if cg.tc.isTaggedUnion(dstTy) {
+        return cg.emitPackUnion(val, srcTy, dstTy)
+    }
+    return cg.coerceToLlvm(val, srcTy, cg.llvmTy(dstTy))
+}
+
+
+func cgtCoerceToLlvm(cg: Codegen, val: str, srcTy: str, dstLlvm: str)  -> str {
+    if srcTy == "nil" { return cg.nullValForLlvm(dstLlvm) }
+    if dstLlvm == "double" && cg.llvmTy(srcTy) == "i64" {
+        return cg.coerceFloat(val, "int")
+    }
+    return val
+}
+
+
+func cgtEmitToCStorage(cg: Codegen, val: str, srcTy: str, dstTy: str)  -> str {
+    b = cg.stripOpt(dstTy)
+    if b == "bool" {
+        r = cg.nextTmp()
+        cg.emit(r + " = zext i1 " + val + " to i8")
+        return r
+    }
+    if b == "int8" || b == "uint8" || b == "byte" {
+        r = cg.nextTmp()
+        cg.emit(r + " = trunc i64 " + val + " to i8")
+        return r
+    }
+    if b == "int16" || b == "uint16" {
+        r = cg.nextTmp()
+        cg.emit(r + " = trunc i64 " + val + " to i16")
+        return r
+    }
+    if b == "int32" || b == "uint32" {
+        r = cg.nextTmp()
+        cg.emit(r + " = trunc i64 " + val + " to i32")
+        return r
+    }
+    if b == "float32" {
+        v = val
+        if upIsIntType(cg.stripOpt(srcTy)) { v = cg.coerceFloat(v, "int") }
+        r = cg.nextTmp()
+        cg.emit(r + " = fptrunc double " + v + " to float")
+        return r
+    }
+    if b == "float64" || b == "float" {
+        if upIsIntType(cg.stripOpt(srcTy)) { return cg.coerceFloat(val, "int") }
+        return val
+    }
+    if b == "Ptr" {
+        r = cg.nextTmp()
+        cg.emit(r + " = inttoptr i64 " + val + " to ptr")
+        return r
+    }
+    return val
+}
+
+
+func cgtEmitFromCStorage(cg: Codegen, raw: str, fieldTy: str)  -> str {
+    b = cg.stripOpt(fieldTy)
+    if b == "bool" {
+        r = cg.nextTmp()
+        cg.emit(r + " = icmp ne i8 " + raw + ", 0")
+        return r
+    }
+    if b == "int8" {
+        r = cg.nextTmp()
+        cg.emit(r + " = sext i8 " + raw + " to i64")
+        return r
+    }
+    if b == "uint8" || b == "byte" {
+        r = cg.nextTmp()
+        cg.emit(r + " = zext i8 " + raw + " to i64")
+        return r
+    }
+    if b == "int16" {
+        r = cg.nextTmp()
+        cg.emit(r + " = sext i16 " + raw + " to i64")
+        return r
+    }
+    if b == "uint16" {
+        r = cg.nextTmp()
+        cg.emit(r + " = zext i16 " + raw + " to i64")
+        return r
+    }
+    if b == "int32" {
+        r = cg.nextTmp()
+        cg.emit(r + " = sext i32 " + raw + " to i64")
+        return r
+    }
+    if b == "uint32" {
+        r = cg.nextTmp()
+        cg.emit(r + " = zext i32 " + raw + " to i64")
+        return r
+    }
+    if b == "float32" {
+        r = cg.nextTmp()
+        cg.emit(r + " = fpext float " + raw + " to double")
+        return r
+    }
+    if b == "Ptr" {
+        r = cg.nextTmp()
+        cg.emit(r + " = ptrtoint ptr " + raw + " to i64")
+        return r
+    }
+    return raw
+}
+
+
+func cgtCCallbackProto(cg: Codegen, fid: int)  -> str {
+    fn = cg.p.nodes[fid]
+    sb = StrBuf()
+    sb.append("declare dso_local " + cg.cAbiTy(fn.s2) + " @up_ccb_" + fn.s1 + "(")
+    for i in range(len(fn.tlist)) {
+        if i > 0 { sb.append(", ") }
+        sb.append(cg.cAbiTy(fn.tlist[i]))
+    }
+    sb.append(")")
+    return sb.str()
+}
+
+
+func cgtStorageTy(cg: Codegen, t: str)  -> str {
+    if cg.stripOpt(t) == "bool" { return "i8" }
+    if cg.isWasmArenaCls(t) { return "ptr" }
+    return cg.llvmTy(t)
+}
+
+
+func cgtElemKind(cg: Codegen, t: str)  -> int {
+    b = cg.stripOpt(t)
+    if b == "str" || b == "Mock" { return 2 }
+    if cg.isHeapHandle(b) { return 1 }
+    return 0
+}
+
+
+func cgtListElemTy(cg: Codegen, ct: str)  -> str {
+    return cg.tc.arrayElemType(ct)
+}
+
+
+func cgtMapValTy(cg: Codegen, ct: str)  -> str {
+    return cg.tc.mapValType(ct)
+}
+
+
+func cgtMapKeyIsStr(cg: Codegen, ct: str)  -> int {
+    kt = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(cg.tc.mapKeyType(ct))))
+    if kt == "str" { return 1 }
+    if cg.tc.isTupleType(kt) { return 2 }
+    return 0
+}
+
+
+func cgtEmitGmapNew(cg: Codegen, keyTy: str, valKind: int)  -> str {
+    kb = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(keyTy)))
+    r = cg.nextTmp()
+    if kb == "str" {
+        cg.emit(r + " = call i64 @up_gmap_new(i8 1, i8 " + str(valKind) + ")")
+        return r
+    }
+    if cg.tc.isTupleType(kb) {
+        tcls = cg.tc.resolveCls(kb)
+        cg.emit(r + " = call i64 @up_gmap_new_custom(i8 2, i8 " + str(valKind) + ", ptr @up_hash_" + tcls + ", ptr @up_eq_" + tcls + ")")
+        return r
+    }
+    cg.emit(r + " = call i64 @up_gmap_new(i8 0, i8 " + str(valKind) + ")")
+    return r
+}
+
+
+func cgtFieldIdx(cg: Codegen, clsName: str, fname: str)  -> int {
+    base = cg.tc.resolveCls(cg.stripOpt(clsName))
+    if !cg.tc.clsFields.has(base) { return 0 }
+    fl = cg.tc.clsFields[base]
+    for i in range(len(fl)) {
+        if fl[i] == fname { return i }
+    }
+    return 0
+}
+
+
+func cgtFieldTy(cg: Codegen, clsName: str, fname: str)  -> str {
+    base = cg.tc.resolveCls(cg.stripOpt(clsName))
+    if !cg.tc.clsFields.has(base) { return "int" }
+    fl = cg.tc.clsFields[base]
+    ft = cg.tc.clsFtypes[base]
+    for i in range(len(fl)) {
+        if fl[i] == fname { return ft[i] }
+    }
+    return "int"
+}
+
+
+func cgtToI64(cg: Codegen, val: str, t: str)  -> str {
+    lt = cg.llvmTy(t)
+    if lt == "i64" { return val }
+    r = cg.nextTmp()
+    if lt == "ptr" {
+        cg.emit(r + " = ptrtoint ptr " + val + " to i64")
+        return r
+    }
+    if lt == "i1" {
+        cg.emit(r + " = zext i1 " + val + " to i64")
+        return r
+    }
+    if lt == "double" {
+        cg.emit(r + " = bitcast double " + val + " to i64")
+        return r
+    }
+    return val
+}
+
+
+func cgtFromI64(cg: Codegen, val: str, t: str)  -> str {
+    lt = cg.llvmTy(t)
+    if lt == "i64" { return val }
+    r = cg.nextTmp()
+    if lt == "ptr" {
+        cg.emit(r + " = inttoptr i64 " + val + " to ptr")
+        return r
+    }
+    if lt == "i1" {
+        cg.emit(r + " = trunc i64 " + val + " to i1")
+        return r
+    }
+    if lt == "double" {
+        cg.emit(r + " = bitcast i64 " + val + " to double")
+        return r
+    }
+    return val
+}
+
+
+func cgtCoerceFloat(cg: Codegen, val: str, t: str)  -> str {
+    if upIsFloatType(cg.stripOpt(t)) { return val }
+    r = cg.nextTmp()
+    cg.emit(r + " = sitofp i64 " + val + " to double")
+    return r
+}
+
+
+func cgtIsVarActive(cg: Codegen, vname: str)  -> bool {
+    return cg.varDepth.has(vname) && cg.varDepth[vname] >= 0
+}
+
+
+func cgtPushVarScope(cg: Codegen) {
+    cg.curDepth += 1
+    cg.scopeVarStack.push("__MARK__")
+}
+
+
+func cgtPopVarScope(cg: Codegen) {
+    while len(cg.scopeVarStack) > 0 {
+        top = cg.scopeVarStack.pop()
+        if top == "__MARK__" { break }
+        cg.varDepth[top] = -1
+        if cg.localConstListLen.has(top) { cg.localConstListLen.delete(top) }
+        cg.clearRoCacheForVar(top)
+    }
+    cg.curDepth -= 1
+}
+
+
+func cgtBindVar(cg: Codegen, vname: str, ap: str, vt: str, sc: str) {
+    if cg.localConstListLen.has(vname) { cg.localConstListLen.delete(vname) }
+    cg.clearRoCacheForVar(vname)
+    cg.varPtrs[vname] = ap
+    cg.varTypes[vname] = vt
+    cg.varScopes[vname] = sc
+    cg.varDepth[vname] = cg.curDepth
+    cg.scopeVarStack.push(vname)
+}
+
+
+func cgtPopStrList(cg: Codegen, xs: List<str>)  -> List<str> {
+    res = List<str>()
+    for i in range(len(xs) - 1) {
+        res.push(xs[i])
+    }
+    return res
+}
+
+
+func cgtEmitCovHit(cg: Codegen, ln: int, fn: str) {
+    if !cg.covEnabled || ln <= 0 { return }
+    f = fn
+    if f == "" { f = cg.covRootFile }
+    if f == cg.covRootFile && cg.covMaxLine > 0 && ln > cg.covMaxLine { return }
+    key = f + ":" + str(ln)
+    idx = 0
+    if cg.covKeys.has(key) {
+        idx = cg.covKeys[key]
+    } else {
+        idx = len(cg.covLines)
+        cg.covKeys[key] = idx
+        cg.covFiles.push(f)
+        cg.covLines.push(ln)
+    }
+    p = cg.nextTmp()
+    v = cg.nextTmp()
+    nv = cg.nextTmp()
+    cg.emit(p + " = getelementptr i64, ptr @up_cov_hits, i64 " + str(idx))
+    cg.emit(v + " = load i64, ptr " + p)
+    cg.emit(nv + " = add i64 " + v + ", 1")
+    cg.emit("store i64 " + nv + ", ptr " + p)
+}
+
+
+func cgtEmitDbgSyncVars(cg: Codegen) {
+    cg.emit("call void @up_dbg_vars_clear()")
+    seen = Map<str, int>()
+    i = len(cg.scopeVarStack) - 1
+    while i >= 0 {
+        vn = cg.scopeVarStack[i]
+        i -= 1
+        if seen.has(vn) || vn.startsWith("__") || !cg.isVarActive(vn) { continue }
+        if !cg.varPtrs.has(vn) || !cg.varTypes.has(vn) { continue }
+        seen[vn] = 1
+        ap = cg.varPtrs[vn]
+        vt = cg.varTypes[vn]
+        lt = cg.llvmTy(vt)
+        if lt != "i64" && lt != "double" && lt != "i1" && lt != "ptr" { continue }
+        nsym = cg.internStr(vn)
+        tsym = cg.internStr(vt)
+        lv = cg.nextTmp()
+        cg.emit(lv + " = load " + lt + ", ptr " + ap)
+        if lt == "double" {
+            cg.emit("call void @up_dbg_var_float(ptr " + nsym + ", ptr " + tsym + ", double " + lv + ")")
+        } else if lt == "i1" {
+            cg.emit("call void @up_dbg_var_bool(ptr " + nsym + ", ptr " + tsym + ", i1 " + lv + ")")
+        } else if lt == "ptr" {
+            cg.emit("call void @up_dbg_var_str(ptr " + nsym + ", ptr " + tsym + ", ptr " + lv + ")")
+        } else {
+            baseVt = cg.stripOpt(vt)
+            isH = cg.isHeapHandle(baseVt) || baseVt.startsWith("Weak<") || baseVt.startsWith("Frozen<")
+            if isH {
+                a8 = cg.nextTmp()
+                cg.emit(a8 + " = call i8 @up_is_alive(i64 " + lv + ")")
+                isList = baseVt.startsWith("List<") || cg.tc.isFixedArray(baseVt)
+                isMap = baseVt.startsWith("Map<") || baseVt.startsWith("Set<")
+                if isList || isMap {
+                    exPtr = cg.nextTmp()
+                    cg.emitAlloca(exPtr + " = alloca i64")
+                    cg.emit("store i64 -1, ptr " + exPtr)
+                    acmp = cg.nextTmp()
+                    cg.emit(acmp + " = icmp ne i8 " + a8 + ", 0")
+                    lAlive = cg.nextLbl("dbga")
+                    lDone = cg.nextLbl("dbgd")
+                    cg.emit("br i1 " + acmp + ", label %" + lAlive + ", label %" + lDone)
+                    cg.body.append(lAlive + ":\n")
+                    lnv = cg.nextTmp()
+                    if isList {
+                        cg.emit(lnv + " = call i64 @up_list_len(i64 " + lv + ", i32 0, i32 0)")
+                    } else {
+                        cg.emit(lnv + " = call i64 @up_gmap_len(i64 " + lv + ")")
+                    }
+                    cg.emit("store i64 " + lnv + ", ptr " + exPtr)
+                    cg.emit("br label %" + lDone)
+                    cg.body.append(lDone + ":\n")
+                    exVal = cg.nextTmp()
+                    cg.emit(exVal + " = load i64, ptr " + exPtr)
+                    cg.emit("call void @up_dbg_var_handle(ptr " + nsym + ", ptr " + tsym + ", i64 " + lv + ", i64 " + exVal + ")")
+                } else {
+                    a64 = cg.nextTmp()
+                    cg.emit(a64 + " = zext i8 " + a8 + " to i64")
+                    cg.emit("call void @up_dbg_var_handle(ptr " + nsym + ", ptr " + tsym + ", i64 " + lv + ", i64 " + a64 + ")")
+                }
+            } else {
+                cg.emit("call void @up_dbg_var_int(ptr " + nsym + ", ptr " + tsym + ", i64 " + lv + ")")
+            }
+        }
+    }
+}
+
+
+func cgtEmitDbgStep(cg: Codegen, ln: int, fn: str) {
+    if !cg.curDebugFn || ln <= 0 { return }
+    fsym = cg.internStr(fn)
+    cond = cg.nextTmp()
+    cg.emit(cond + " = call i1 @up_dbg_should_pause(ptr " + fsym + ", i64 " + str(ln) + ")")
+    lHit = cg.nextLbl("dbgh")
+    lCont = cg.nextLbl("dbgc")
+    cg.emit("br i1 " + cond + ", label %" + lHit + ", label %" + lCont)
+    cg.body.append(lHit + ":\n")
+    liveV = cg.nextTmp()
+    strLiveV = cg.nextTmp()
+    scTopV = cg.nextTmp()
+    cg.emit(liveV + " = call i64 @up_mem_live()")
+    cg.emit(strLiveV + " = call i64 @up_mem_str_live()")
+    cg.emit(scTopV + " = call i64 @up_dbg_scope_top()")
+    cg.emitDbgSyncVars()
+    cg.emit("call void @u___udb_pause(ptr " + fsym + ", i64 " + str(ln) + ", i64 " + liveV + ", i64 " + strLiveV + ", i64 " + scTopV + ")")
+    cg.emit("br label %" + lCont)
+    cg.body.append(lCont + ":\n")
+}
+
+
+func cgtEmitCovTables(cg: Codegen) {
+    m = len(cg.covLines)
+    if m == 0 { return }
+    fmtSym = cg.internStr("UP_COV|%s|%d|%lld\n")
+    cg.globs.append("@up_cov_hits = internal global [" + str(m) + " x i64] zeroinitializer, align 8\n")
+    cg.globs.append("@up_cov_lines = private unnamed_addr constant [" + str(m) + " x i32] [ ")
+    for i in range(m) {
+        if i > 0 { cg.globs.append(", ") }
+        cg.globs.append("i32 " + str(cg.covLines[i]))
+    }
+    cg.globs.append(" ], align 4\n")
+    fSyms = List<str>()
+    for i in range(m) {
+        fSyms.push(cg.internStr(cg.covFiles[i]))
+    }
+    cg.globs.append("@up_cov_files = private unnamed_addr constant [" + str(m) + " x ptr] [ ")
+    for i in range(m) {
+        if i > 0 { cg.globs.append(", ") }
+        cg.globs.append("ptr " + fSyms[i])
+    }
+    cg.globs.append(" ], align 8\n")
+
+    cg.funcs.append(```define internal void @up_cov_dump() {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %done = icmp uge i64 %i, {m}
+  br i1 %done, label %fin, label %body
+body:
+  %fp = getelementptr [{m} x ptr], ptr @up_cov_files, i64 0, i64 %i
+  %fn = load ptr, ptr %fp
+  %lp = getelementptr [{m} x i32], ptr @up_cov_lines, i64 0, i64 %i
+  %ln = load i32, ptr %lp
+  %hp = getelementptr [{m} x i64], ptr @up_cov_hits, i64 0, i64 %i
+  %hv = load i64, ptr %hp
+  call i32 (ptr, ...) @printf(ptr {fmtSym}, ptr %fn, i32 %ln, i64 %hv)
+  %ni = add i64 %i, 1
+  br label %loop
+fin:
+  call i32 @fflush(ptr null)
+  ret void
+}}
+
+```)
+}
+

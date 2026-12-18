@@ -1,0 +1,322 @@
+# Self-hosted up compiler: Generic type substitution, default type parameters, trait/where bounds,
+# associated type projection (`T.Item`), and monomorphization AST cloning.
+
+import Node, NodeKind from ast
+import TypeChecker from types
+import thSubTypeStr, upIsIntType, upIsFloatType from type_helpers
+
+func tcResolveAssocType(tc: TypeChecker, ty: str) -> str {
+    if ty == "" || !ty.contains(".") { return ty }
+    if ty.endsWith("?") {
+        return tcResolveAssocType(tc, ty.slice(0, len(ty) - 1)) + "?"
+    }
+    if ty.startsWith("frozen ") {
+        return "frozen " + tcResolveAssocType(tc, ty.slice(7, len(ty)))
+    }
+    lt = ty.indexOf("<")
+    if lt > 0 && ty.endsWith(">") {
+        head = ty.slice(0, lt)
+        inner = ty.slice(lt + 1, len(ty) - 1)
+        parts = tc.splitTopLevel(inner, ",")
+        sb = StrBuf()
+        sb.append(head)
+        sb.append("<")
+        for i in range(len(parts)) {
+            if i > 0 { sb.append(",") }
+            sb.append(tcResolveAssocType(tc, parts[i].trim()))
+        }
+        sb.append(">")
+        return sb.str()
+    }
+    dot = ty.lastIndexOf(".")
+    if dot > 0 && dot + 1 < len(ty) {
+        lhs = ty.slice(0, dot)
+        rhs = ty.slice(dot + 1, len(ty))
+        cls = tc.resolveCls(lhs)
+        if tc.p.classAssocTypes.has(cls) && tc.p.classAssocTypes[cls].has(rhs) {
+            return tcResolveAssocType(tc, tc.p.classAssocTypes[cls][rhs])
+        }
+        # Also walk superclass chain for inherited associated type bindings
+        cur = cls
+        steps = 0
+        while cur != "" && steps < 16 {
+            if tc.p.classAssocTypes.has(cur) && tc.p.classAssocTypes[cur].has(rhs) {
+                return tcResolveAssocType(tc, tc.p.classAssocTypes[cur][rhs])
+            }
+            if !tc.clsParents.has(cur) { break }
+            cur = tc.clsParents[cur]
+            steps += 1
+        }
+    }
+    return ty
+}
+
+func tcSubTypeStr(tc: TypeChecker, t: str, sub: Map<str, str>) -> str {
+    if t == "" { return "" }
+    # Handle associated type projection `T.Item` or `T.Item?` directly before generic substitution
+    if t.contains(".") {
+        if t.endsWith("?") {
+            return tcSubTypeStr(tc, t.slice(0, len(t) - 1), sub) + "?"
+        }
+        lt = t.indexOf("<")
+        if lt > 0 && t.endsWith(">") {
+            head = t.slice(0, lt)
+            inner = t.slice(lt + 1, len(t) - 1)
+            parts = tc.splitTopLevel(inner, ",")
+            sb = StrBuf()
+            sb.append(head)
+            sb.append("<")
+            for i in range(len(parts)) {
+                if i > 0 { sb.append(",") }
+                sb.append(tcSubTypeStr(tc, parts[i].trim(), sub))
+            }
+            sb.append(">")
+            return tcResolveAssocType(tc, sb.str())
+        }
+        dot = t.indexOf(".")
+        if dot > 0 && dot + 1 < len(t) {
+            lhs = t.slice(0, dot)
+            rhs = t.slice(dot + 1, len(t))
+            if sub.has(lhs) {
+                return tcResolveAssocType(tc, sub[lhs] + "." + rhs)
+            }
+        }
+    }
+    return tcResolveAssocType(tc, thSubTypeStr(t, sub))
+}
+
+func tcCloneNodeWithSub(tc: TypeChecker, nid: int, sub: Map<str, str>) -> int {
+    if nid < 0 { return -1 }
+    orig = tc.p.nodes[nid]
+    newS1 = orig.s1
+    newS2 = orig.s2
+    if orig.kind == NodeKind.FuncDecl || orig.kind == NodeKind.VarAssign || orig.kind == NodeKind.Lambda {
+        newS2 = tcSubTypeStr(tc, orig.s2, sub)
+    } else if orig.kind == NodeKind.CastExpr || orig.kind == NodeKind.IsExpr {
+        newS1 = tcSubTypeStr(tc, orig.s1, sub)
+    } else if orig.kind == NodeKind.NewGen || orig.kind == NodeKind.Call || orig.kind == NodeKind.MethodCall || orig.kind == NodeKind.OptMethodCall || orig.kind == NodeKind.Ident {
+        if orig.s2 != "" {
+            partsC = tc.splitTopLevel(orig.s2, ",")
+            sbC = StrBuf()
+            for pi in range(len(partsC)) {
+                if pi > 0 { sbC.append(",") }
+                sbC.append(tcSubTypeStr(tc, partsC[pi], sub))
+            }
+            newS2 = sbC.str()
+        }
+    } else if orig.kind == NodeKind.MatchArm && orig.i1 == 2 {
+        newS2 = tcSubTypeStr(tc, orig.s2, sub)
+    }
+    newA = tcCloneNodeWithSub(tc, orig.a, sub)
+    newB = tcCloneNodeWithSub(tc, orig.b, sub)
+    newC = tcCloneNodeWithSub(tc, orig.c, sub)
+    newId = tc.p.addNode(orig.kind, newS1, newS2, orig.i1, newA, newB, newC, orig.line, orig.file)
+    nn = tc.p.nodes[newId]
+    nn.col = orig.col
+    nn.startByte = orig.startByte
+    nn.endByte = orig.endByte
+    for ki in range(len(orig.kids)) {
+        tc.p.pushKid(newId, tcCloneNodeWithSub(tc, orig.kids[ki], sub))
+    }
+    for si in range(len(orig.slist)) {
+        tc.p.pushS(newId, orig.slist[si])
+    }
+    for ti in range(len(orig.tlist)) {
+        if orig.kind == NodeKind.FuncDecl || orig.kind == NodeKind.ClassDecl || orig.kind == NodeKind.Lambda {
+            tc.p.pushT(newId, tcSubTypeStr(tc, orig.tlist[ti], sub))
+        } else {
+            tc.p.pushT(newId, orig.tlist[ti])
+        }
+    }
+    return newId
+}
+
+func tcFillDefaultTypeArgs(tc: TypeChecker, tparams: List<str>, targs: List<str>, defaultsMap: Map<str, Map<str, str>>, baseName: str) -> List<str> {
+    out = List<str>()
+    sub = Map<str, str>()
+    for i in range(len(targs)) {
+        out.push(targs[i])
+        if i < len(tparams) {
+            sub[tparams[i]] = targs[i]
+        }
+    }
+    if len(out) >= len(tparams) || !defaultsMap.has(baseName) {
+        return out
+    }
+    defs = defaultsMap[baseName]
+    idx = len(out)
+    while idx < len(tparams) {
+        tp = tparams[idx]
+        if !defs.has(tp) { break }
+        resolved = tcSubTypeStr(tc, defs[tp], sub)
+        out.push(resolved)
+        sub[tp] = resolved
+        idx += 1
+    }
+    return out
+}
+
+func tcCheckGenericBounds(tc: TypeChecker, baseName: str, tparams: List<str>, targs: List<str>, sub: Map<str, str>, boundsAll: Map<str, Map<str, List<str>>>, kindLabel: str, nd: Node) -> nil {
+    if !boundsAll.has(baseName) { return }
+    bmap = boundsAll[baseName]
+    # 1. Direct type-parameter bounds (`T: Bound`)
+    for i in range(len(tparams)) {
+        tp = tparams[i]
+        ta = targs[i]
+        if bmap.has(tp) {
+            bls = bmap[tp]
+            for bi in range(len(bls)) {
+                bnd = tcSubTypeStr(tc, bls[bi], sub)
+                if !tc.satisfiesBound(ta, bnd) {
+                    tc.addErrNode("E_BOUND_NOT_SATISFIED", "type '" + ta + "' does not satisfy constraint '" + bnd + "' for type parameter '" + tp + "' of " + kindLabel + "'" + baseName + "'", "implement interface '" + bnd + "' on '" + ta + "' or pass a type satisfying '" + bnd + "'", nd)
+                }
+            }
+        }
+    }
+    # 2. Associated-type where bounds (`where T.Item: Bound`)
+    bks = bmap.keys()
+    for ki in range(len(bks)) {
+        bk = bks[ki]
+        if !bk.contains(".") { continue }
+        resolvedTy = tcSubTypeStr(tc, bk, sub)
+        bls = bmap[bk]
+        for bi in range(len(bls)) {
+            bnd = tcSubTypeStr(tc, bls[bi], sub)
+            if resolvedTy.contains(".") || !tc.satisfiesBound(resolvedTy, bnd) {
+                tc.addErrNode("E_BOUND_NOT_SATISFIED", "associated type '" + bk + "' (resolved as '" + resolvedTy + "') does not satisfy constraint '" + bnd + "' of " + kindLabel + "'" + baseName + "'", "bind a concrete associated type satisfying '" + bnd + "' (e.g. `type Item = ...`)", nd)
+            }
+        }
+    }
+}
+
+func tcInstantiateGenericFunc(tc: TypeChecker, baseName: str, rawTargs: List<str>, nd: Node) -> str {
+    tparams = tc.p.genericFuncParams[baseName]
+    targs = tcFillDefaultTypeArgs(tc, tparams, rawTargs, tc.p.genericFuncDefaults, baseName)
+    if len(targs) != len(tparams) {
+        tc.addErrNode("E_TYPE_ARITY", "generic function '" + baseName + "' expects " + str(len(tparams)) + " type argument(s), got " + str(len(rawTargs)), "pass " + str(len(tparams)) + " type argument(s) or let them be inferred", nd)
+        return baseName
+    }
+    sub = Map<str, str>()
+    mangled = baseName + "__m"
+    for i in range(len(tparams)) {
+        tp = tparams[i]
+        ta = tcResolveAssocType(tc, targs[i])
+        targs[i] = ta
+        sub[tp] = ta
+        mangled = mangled + "_" + tc.sanitizeMonoTag(ta)
+    }
+    tcCheckGenericBounds(tc, baseName, tparams, targs, sub, tc.p.genericFuncBounds, "", nd)
+    if tc.monoFuncs.has(mangled) { return mangled }
+    tc.monoFuncs[mangled] = 1
+    tmplId = tc.genFuncNodeIds[baseName]
+    newFid = tcCloneNodeWithSub(tc, tmplId, sub)
+    tc.p.nodes[newFid].s1 = mangled
+    fn = tc.p.nodes[newFid]
+    tc.p.funcs.push(newFid)
+    tc.fnRets[mangled] = fn.s2
+    tc.fnParamTypes[mangled] = fn.tlist
+    tc.fnParamNames[mangled] = fn.slist
+    tc.fnParamDefaults[mangled] = fn.kids
+    tc.fnLines[mangled] = fn.line
+    tc.fnFiles[mangled] = fn.file
+    tc.pendingMonoFuncs.push(newFid)
+    return mangled
+}
+
+func tcInstantiateGenericClass(tc: TypeChecker, baseName: str, rawTargs: List<str>, nd: Node) -> str {
+    tparams = tc.p.genericClassParams[baseName]
+    targs = tcFillDefaultTypeArgs(tc, tparams, rawTargs, tc.p.genericClassDefaults, baseName)
+    if len(targs) != len(tparams) {
+        tc.addErrNode("E_TYPE_ARITY", "generic class '" + baseName + "' expects " + str(len(tparams)) + " type argument(s), got " + str(len(rawTargs)), "pass " + str(len(tparams)) + " type argument(s)", nd)
+        return baseName
+    }
+    joined = ""
+    mangled = baseName + "__m"
+    sub = Map<str, str>()
+    for i in range(len(tparams)) {
+        tp = tparams[i]
+        ta = tcResolveAssocType(tc, targs[i])
+        targs[i] = ta
+        if i > 0 { joined = joined + "," }
+        joined = joined + ta
+        sub[tp] = ta
+        mangled = mangled + "_" + tc.sanitizeMonoTag(ta)
+    }
+    tcCheckGenericBounds(tc, baseName, tparams, targs, sub, tc.p.genericClassBounds, "class ", nd)
+    rawKey = baseName
+    if len(rawTargs) > 0 {
+        rawJoined = ""
+        for ri in range(len(rawTargs)) {
+            if ri > 0 { rawJoined = rawJoined + "," }
+            rawJoined = rawJoined + rawTargs[ri]
+        }
+        rawKey = baseName + "<" + rawJoined + ">"
+    }
+    fullKey = baseName + "<" + joined + ">"
+    if tc.monoClsMap.has(fullKey) {
+        tc.monoClsMap[rawKey] = tc.monoClsMap[fullKey]
+        return tc.monoClsMap[fullKey]
+    }
+    tc.monoClsMap[fullKey] = mangled
+    tc.monoClsMap[rawKey] = mangled
+    if tc.upqueryProviders.has(baseName) && len(targs) >= 1 {
+        tc.upqueryProviders[mangled] = targs[0]
+    }
+    # Propagate substituted associated types from template class to monomorphized class
+    if tc.p.classAssocTypes.has(baseName) {
+        mAssoc = Map<str, str>()
+        baseAssoc = tc.p.classAssocTypes[baseName]
+        aks = baseAssoc.keys()
+        for ai in range(len(aks)) {
+            mAssoc[aks[ai]] = tcSubTypeStr(tc, baseAssoc[aks[ai]], sub)
+        }
+        tc.p.classAssocTypes[mangled] = mAssoc
+    }
+    sub[baseName] = mangled
+    sub[fullKey] = mangled
+    tmplCid = tc.genClsNodeIds[baseName]
+    newCid = tcCloneNodeWithSub(tc, tmplCid, sub)
+    cn = tc.p.nodes[newCid]
+    cn.s1 = mangled
+    tc.p.classes.push(newCid)
+    newTid = len(tc.p.classes)
+    tc.clsIds[mangled] = newTid
+    tc.clsParents[mangled] = cn.s2
+    tc.clsFields[mangled] = cn.slist
+    tc.clsFtypes[mangled] = cn.tlist
+    mlist = List<str>()
+    oldPfx = baseName + "__"
+    for m in range(len(cn.kids)) {
+        mid = cn.kids[m]
+        mn = tc.p.nodes[mid]
+        if mn.s1.startsWith(oldPfx) {
+            mShort = mn.s1.readN(len(oldPfx), len(mn.s1) - len(oldPfx)).toStr()
+            mn.s1 = mangled + "__" + mShort
+            mlist.push(mShort)
+        }
+        if len(mn.tlist) > 0 && mn.slist[0] == "this" {
+            mn.tlist[0] = mangled
+        }
+        tc.fnRets[mn.s1] = mn.s2
+        tc.fnParamTypes[mn.s1] = mn.tlist
+        tc.fnParamNames[mn.s1] = mn.slist
+        tc.fnParamDefaults[mn.s1] = mn.kids
+        tc.fnLines[mn.s1] = mn.line
+        tc.fnFiles[mn.s1] = mn.file
+    }
+    tc.clsMethods[mangled] = mlist
+    tc.pendingMonoClasses.push(newCid)
+    return mangled
+}
+
+func tcVerifyIfaceAssocTypes(tc: TypeChecker, clsName: str, ifaceName: str, cn: Node) -> nil {
+    if !tc.p.ifaceAssocTypes.has(ifaceName) { return }
+    reqs = tc.p.ifaceAssocTypes[ifaceName]
+    for i in range(len(reqs)) {
+        aname = reqs[i]
+        hasDef = tc.p.classAssocTypes.has(clsName) && tc.p.classAssocTypes[clsName].has(aname)
+        if !hasDef {
+            tc.addErrFix("E_MISSING_ASSOC_TYPE", "class '" + clsName + "' does not define associated type '" + aname + "' required by interface '" + ifaceName + "'", "add `type " + aname + " = <ConcreteType>` inside class '" + clsName + "'", cn, "Add associated type '" + aname + "'", "    type " + aname + " = int\n")
+        }
+    }
+}

@@ -1,0 +1,180 @@
+# Comprehensive tests for:
+# - ABI interface-hash incremental recompilation (body-only edits skip dependent recompilation;
+#   signature edits invalidate dependents)
+# - Multi-package workspace discovery, topological build order, cycle detection, and validation
+
+import os
+import file
+import process
+import incLoadOrLexModule, incUpdateAndAnalyzeGraph, incComputeModuleAbiHash from src.inc_cache
+import pkgWorkspaceBuildPlan, pkgWorkspaceFindEntryFile from src.pkg_workspace
+import loaderParseWithImports from src.loader
+import TypeChecker from src.types
+
+test "incremental cache: body-only edit keeps dependent ABI hash stable and skips dependent recompilation" {
+    baseDir = "/tmp/up-inc-abi-" + str(os.pid())
+    cacheDir = baseDir + "/cache"
+    file.mkdirAll(cacheDir)
+    libPath = baseDir + "/math_mod.up"
+    appPath = baseDir + "/app_entry.up"
+
+    libV1 = "func addNums(a: int, b: int) -> int {\n    return a + b\n}\n"
+    appSrc = "import addNums from math_mod\nfunc main() {\n    print(addNums(20, 22))\n}\n"
+    file.writeAll(libPath, libV1)
+    file.writeAll(appPath, appSrc)
+
+    # Pass 1: Cold graph snapshot
+    eLib1 = incLoadOrLexModule(libPath, libPath, libV1, false)
+    eApp1 = incLoadOrLexModule(appPath, appPath, appSrc, false)
+    modPaths = [appPath, libPath]
+    srcH1 = Map<str, str>()
+    sigH1 = Map<str, str>()
+    fc1 = Map<str, int>()
+    deps = Map<str, List<str>>()
+    srcH1[appPath] = eApp1.srcHash
+    srcH1[libPath] = eLib1.srcHash
+    sigH1[appPath] = eApp1.sigHash
+    sigH1[libPath] = eLib1.sigHash
+    fc1[appPath] = 0
+    fc1[libPath] = 0
+    deps[appPath] = [libPath]
+    deps[libPath] = List<str>()
+
+    st1 = incUpdateAndAnalyzeGraph(appPath, modPaths, srcH1, sigH1, fc1, deps, false)
+    assertEq(st1.totalMods, 2)
+    assertEq(st1.affectedMods, 2)
+    appAbi1 = st1.abiHashes[appPath]
+    assertGt(len(appAbi1), 10)
+
+    # Pass 2: Body-only edit to math_mod.up (signature unchanged!)
+    libV2 = "func addNums(a: int, b: int) -> int {\n    tmp = a + b\n    return tmp\n}\n"
+    file.writeAll(libPath, libV2)
+    eLib2 = incLoadOrLexModule(libPath, libPath, libV2, false)
+    eApp2 = incLoadOrLexModule(appPath, appPath, appSrc, false)
+    assertEq(eLib1.sigHash, eLib2.sigHash)
+    assertNe(eLib1.srcHash, eLib2.srcHash)
+    assertTrue(eApp2.fromCache)
+
+    srcH2 = Map<str, str>()
+    sigH2 = Map<str, str>()
+    fc2 = Map<str, int>()
+    srcH2[appPath] = eApp2.srcHash
+    srcH2[libPath] = eLib2.srcHash
+    sigH2[appPath] = eApp2.sigHash
+    sigH2[libPath] = eLib2.sigHash
+    fc2[appPath] = 1
+    fc2[libPath] = 0
+
+    st2 = incUpdateAndAnalyzeGraph(appPath, modPaths, srcH2, sigH2, fc2, deps, false)
+    assertEq(st2.bodyOnlyEdits, 1)
+    assertEq(st2.sigChangedMods, 0)
+    assertEq(st2.affectedMods, 1)
+    assertEq(st2.skippedDependents, 1)
+    assertTrue(st2.affectedPaths.has(libPath))
+    assertFalse(st2.affectedPaths.has(appPath))
+    # Composite ABI key of app_entry is 100% IDENTICAL across body-only edit!
+    assertEq(st2.abiHashes[appPath], appAbi1)
+
+    # Pass 3: Exported signature edit to math_mod.up (adds 3rd parameter!)
+    libV3 = "func addNums(a: int, b: int, c: int = 0) -> int {\n    return a + b + c\n}\n"
+    file.writeAll(libPath, libV3)
+    eLib3 = incLoadOrLexModule(libPath, libPath, libV3, false)
+    assertNe(eLib2.sigHash, eLib3.sigHash)
+    srcH3 = Map<str, str>()
+    sigH3 = Map<str, str>()
+    srcH3[appPath] = eApp2.srcHash
+    srcH3[libPath] = eLib3.srcHash
+    sigH3[appPath] = eApp2.sigHash
+    sigH3[libPath] = eLib3.sigHash
+
+    st3 = incUpdateAndAnalyzeGraph(appPath, modPaths, srcH3, sigH3, fc2, deps, false)
+    assertEq(st3.sigChangedMods, 1)
+    assertEq(st3.affectedMods, 2)
+    assertEq(st3.skippedDependents, 0)
+    assertTrue(st3.affectedPaths.has(appPath))
+    assertNe(st3.abiHashes[appPath], appAbi1)
+
+    # Direct helper check
+    kDirect = incComputeModuleAbiHash(eApp2.srcHash, [libPath], sigH3)
+    assertEq(kDirect, st3.abiHashes[appPath])
+}
+
+test "workspace: multi-package topological build order, entry checking, cycle & missing-dep errors" {
+    wsRoot = "/tmp/up-ws-plan-" + str(os.pid())
+    file.mkdirAll(wsRoot + "/pkgs/core/src")
+    file.mkdirAll(wsRoot + "/pkgs/utils/src")
+    file.mkdirAll(wsRoot + "/pkgs/app/src")
+
+    file.writeAll(wsRoot + "/upkg.toml", "[package]\nname = \"demo-ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"pkgs/core\", \"pkgs/utils\", \"pkgs/app\"]\n")
+    file.writeAll(wsRoot + "/pkgs/core/upkg.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n")
+    file.writeAll(wsRoot + "/pkgs/core/src/mod.up", "func coreMagic() -> int => 40\n")
+
+    file.writeAll(wsRoot + "/pkgs/utils/upkg.toml", "[package]\nname = \"utils\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore = \"../core\"\n")
+    file.writeAll(wsRoot + "/pkgs/utils/src/mod.up", "import coreMagic from core\nfunc utilCalc() -> int => coreMagic() + 2\n")
+
+    file.writeAll(wsRoot + "/pkgs/app/upkg.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nutils = \"../utils\"\n")
+    file.writeAll(wsRoot + "/pkgs/app/src/main.up", "import utilCalc from utils\nfunc main() { print(utilCalc()) }\n")
+
+    plan = pkgWorkspaceBuildPlan(wsRoot)
+    assertTrue(plan.ok)
+    assertEq(len(plan.order), 3)
+    assertEq(plan.order[0], "core")
+    assertEq(plan.order[1], "utils")
+    assertEq(plan.order[2], "app")
+
+    # Verify every workspace member entry file locates and type-checks cleanly in topo order!
+    for i in range(len(plan.order)) {
+        mName = plan.order[i]
+        ent = pkgWorkspaceFindEntryFile(plan.memberDirs[mName])
+        assertNe(ent, "")
+        p = loaderParseWithImports(ent, file.readAll(ent))
+        assertEq(len(p.errs), 0)
+        tc = TypeChecker(p)
+        tc.checkProgram()
+        assertEq(len(tc.errs), 0)
+    }
+
+    # Failure case 1: circular workspace dependency (cyc_a -> cyc_b -> cyc_a)
+    cycRoot = wsRoot + "_cyc"
+    file.mkdirAll(cycRoot + "/a")
+    file.mkdirAll(cycRoot + "/b")
+    file.writeAll(cycRoot + "/upkg.toml", "[package]\nname = \"cyc\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"a\", \"b\"]\n")
+    file.writeAll(cycRoot + "/a/upkg.toml", "[package]\nname = \"pkga\"\nversion = \"0.1.0\"\n\n[dependencies]\npkgb = \"workspace:*\"\n")
+    file.writeAll(cycRoot + "/b/upkg.toml", "[package]\nname = \"pkgb\"\nversion = \"0.1.0\"\n\n[dependencies]\npkga = \"workspace:*\"\n")
+    cycPlan = pkgWorkspaceBuildPlan(cycRoot)
+    assertFalse(cycPlan.ok)
+    assertGe(len(cycPlan.errs), 1)
+    assertTrue(cycPlan.errs[0].contains("circular"))
+
+    # Failure case 2: unknown workspace dependency reference
+    badRoot = wsRoot + "_bad"
+    file.mkdirAll(badRoot + "/x")
+    file.writeAll(badRoot + "/upkg.toml", "[package]\nname = \"bad\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"x\"]\n")
+    file.writeAll(badRoot + "/x/upkg.toml", "[package]\nname = \"pkgx\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing_pkg = \"workspace:*\"\n")
+    badPlan = pkgWorkspaceBuildPlan(badRoot)
+    assertFalse(badPlan.ok)
+    assertTrue(badPlan.errs[0].contains("missing_pkg"))
+
+    # Edge cases: missing manifest, empty members, duplicate member name, empty entry dir
+    missPlan = pkgWorkspaceBuildPlan(wsRoot + "_nonexistent_dir")
+    assertFalse(missPlan.ok)
+    assertTrue(missPlan.errs[0].contains("not found"))
+
+    emptyWs = wsRoot + "_empty"
+    file.mkdirAll(emptyWs)
+    file.writeAll(emptyWs + "/upkg.toml", "[package]\nname = \"empty-ws\"\nversion = \"0.1.0\"\n")
+    emptyPlan = pkgWorkspaceBuildPlan(emptyWs)
+    assertTrue(emptyPlan.ok)
+    assertEq(len(emptyPlan.order), 0)
+    assertEq(pkgWorkspaceFindEntryFile(emptyWs), "")
+
+    dupWs = wsRoot + "_dup"
+    file.mkdirAll(dupWs + "/d1")
+    file.mkdirAll(dupWs + "/d2")
+    file.writeAll(dupWs + "/upkg.toml", "[package]\nname = \"dup-ws\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"d1\", \"d2\"]\n")
+    file.writeAll(dupWs + "/d1/upkg.toml", "[package]\nname = \"same_pkg\"\nversion = \"0.1.0\"\n")
+    file.writeAll(dupWs + "/d2/upkg.toml", "[package]\nname = \"same_pkg\"\nversion = \"0.1.0\"\n")
+    dupPlan = pkgWorkspaceBuildPlan(dupWs)
+    assertFalse(dupPlan.ok)
+    assertTrue(dupPlan.errs[0].contains("duplicate"))
+}

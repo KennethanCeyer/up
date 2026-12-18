@@ -1,0 +1,1047 @@
+# Self-hosted up compiler: Primary expression LLVM IR codegen (literals, identifiers,
+# lambdas, fields, indexing, collections, UpFlow/DownFlow, and emitExpr dispatcher).
+
+import TokKind from token
+import Node, NodeKind from ast
+import Codegen from codegen
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import cgeEmitBinary, cgeEmitElvis, cgeEmitTernary, cgeEmitTryProp, cgeEmitMatchExpr, cgeEmitCastExpr, cgeEmitIsExpr from codegen_expr_ops
+
+func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
+    if n.kind == NodeKind.IntLit {
+        cg.lastType = "int"
+        return n.s1
+    }
+    if n.kind == NodeKind.FloatLit {
+        cg.lastType = "float"
+        return n.s1
+    }
+    if n.kind == NodeKind.StrLit {
+        cg.lastType = "str"
+        return cg.internStr(n.s1)
+    }
+    if n.kind == NodeKind.BoolLit {
+        cg.lastType = "bool"
+        if n.i1 != 0 { return "true" }
+        return "false"
+    }
+    if n.kind == NodeKind.NilLit {
+        cg.lastType = "nil"
+        return "0"
+    }
+    if n.kind == NodeKind.Ident {
+        if cg.isVarActive(n.s1) {
+            vt = cg.varTypes[n.s1]
+            r = cg.nextTmp()
+            cg.emit(r + " = load " + cg.llvmTy(vt) + ", ptr " + cg.varPtrs[n.s1])
+            if cg.varOptHasPtrs.has(n.s1) {
+                hv = cg.nextTmp()
+                cg.emit(hv + " = load i1, ptr " + cg.varOptHasPtrs[n.s1])
+                cg.lastOptHasVal = hv
+            }
+            cg.lastType = vt
+            return r
+        }
+        if cg.tc.constNodes.has(n.s1) {
+            cv = cg.emitExpr(cg.tc.constNodes[n.s1])
+            ct = cg.tc.constTypes[n.s1]
+            srcT = cg.lastType
+            srcHas = cg.lastOptHasVal
+            cv = cg.coerceToLlvm(cv, srcT, cg.llvmTy(ct))
+            if ct.endsWith("?") && cg.isPrimTy(cg.stripOpt(ct)) {
+                if srcT == "nil" { cg.lastOptHasVal = "false" }
+                else if srcHas != "" { cg.lastOptHasVal = srcHas }
+                else if !srcT.endsWith("?") { cg.lastOptHasVal = "true" }
+            }
+            cg.lastType = ct
+            return cv
+        }
+        if cg.tc.fnRets.has(n.s1) {
+            cg.pendingWraps.push(n.s1)
+            sc = "0"
+            if cg.curScope != "" { sc = cg.curScope }
+            lh = cg.nextTmp()
+            cg.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 1, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+            fpInt = cg.nextTmp()
+            cg.emit(fpInt + " = ptrtoint ptr @__up_fnwrap_" + n.s1 + " to i64")
+            ep = cg.nextTmp()
+            cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store i64 " + fpInt + ", ptr " + ep + ", !tbaa !20")
+            pts = List<str>()
+            if cg.tc.fnParamTypes.has(n.s1) { pts = cg.tc.fnParamTypes[n.s1] }
+            cg.lastType = upMakeFnType(pts, cg.tc.fnRets[n.s1])
+            return lh
+        }
+        cg.lastType = n.s1
+        return "null"
+    }
+    if n.kind == NodeKind.Lambda {
+        lamName = n.s1
+        if lamName == "" { lamName = "__up_lam_" + str(id) }
+        cg.pendingLambdas.push(id)
+        caps = List<str>()
+        capTypes = List<str>()
+        if cg.tc.lambdaCaps.has(id) {
+            caps = cg.tc.lambdaCaps[id]
+            capTypes = cg.tc.lambdaCapTypes[id]
+        }
+        sc = "0"
+        if cg.curScope != "" { sc = cg.curScope }
+        hasRefCaps = false
+        kindsSb = StrBuf()
+        kindsSb.append("0")
+        for ci0 in range(len(caps)) {
+            ct0 = capTypes[ci0]
+            if cg.isHeapHandle(ct0) {
+                hasRefCaps = true
+                kindsSb.append("1")
+            } else if cg.stripOpt(ct0) == "str" {
+                hasRefCaps = true
+                kindsSb.append("2")
+            } else {
+                kindsSb.append("0")
+            }
+        }
+        lh = cg.nextTmp()
+        if hasRefCaps {
+            kPtr = cg.internStr(kindsSb.str())
+            cg.emit(lh + " = call i64 @up_closure_new(i32 " + sc + ", i64 " + str(1 + len(caps)) + ", ptr " + kPtr + ", i32 " + str(n.line) + ", i32 1)")
+        } else {
+            cg.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(1 + len(caps)) + ", i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+        }
+        fpInt = cg.nextTmp()
+        cg.emit(fpInt + " = ptrtoint ptr @" + lamName + " to i64")
+        ep0 = cg.nextTmp()
+        cg.emit(ep0 + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+        cg.emit("store i64 " + fpInt + ", ptr " + ep0 + ", !tbaa !20")
+        for ci in range(len(caps)) {
+            cnm = caps[ci]
+            cty = capTypes[ci]
+            lt = cg.llvmTy(cty)
+            cv = cg.nextTmp()
+            cg.emit(cv + " = load " + lt + ", ptr " + cg.varPtrs[cnm])
+            c64 = cg.toI64(cv, cty)
+            if cg.isHeapHandle(cty) {
+                cg.emit("call void @up_mark_shared(i64 " + c64 + ")")
+                cg.emit("call void @up_promote(i64 " + c64 + ", i32 " + sc + ")")
+            } else if cg.stripOpt(cty) == "str" {
+                cg.emit("call void @up_str_promote(ptr " + cv + ", i32 " + sc + ")")
+            }
+            epi = cg.nextTmp()
+            cg.emit(epi + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(ci + 1) + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store i64 " + c64 + ", ptr " + epi + ", !tbaa !20")
+        }
+        cg.lastType = upMakeFnType(n.tlist, n.s2)
+        return lh
+    }
+    if n.kind == NodeKind.IndirectCall {
+        closH = cg.emitExpr(n.a)
+        fnTy = cg.stripOpt(cg.lastType)
+        return cg.emitIndirectCall(closH, fnTy, n.kids, n.line)
+    }
+    # Unary
+    if n.kind == NodeKind.Unary {
+        sv = cg.emitExpr(n.a)
+        st = cg.lastType
+        r = cg.nextTmp()
+        if n.i1 == TokKind.Minus {
+            if st == "float" {
+                cg.emit(r + " = fneg double " + sv)
+                cg.lastType = "float"
+            } else {
+                cg.emit(r + " = sub i64 0, " + sv)
+                cg.lastType = "int"
+            }
+            return r
+        }
+        if n.i1 == TokKind.Bang {
+            cg.emit(r + " = xor i1 " + sv + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        if n.i1 == TokKind.Tilde {
+            cg.emit(r + " = xor i64 " + sv + ", -1")
+            cg.lastType = "int"
+            return r
+        }
+        return sv
+    }
+    # Binary
+    return ""
+}
+
+func cgeEmitFieldAndOptField(cg: Codegen, id: int, n: Node) -> str {
+    if n.kind == NodeKind.Field {
+        an = cg.p.nodes[n.a]
+        if an.kind == NodeKind.Ident && !cg.isVarActive(an.s1) && cg.tc.enumIsStr.has(an.s1) {
+            ekey = an.s1 + "." + n.s1
+            ev = cg.tc.enumVals[ekey]
+            cg.lastType = an.s1
+            if cg.tc.enumIsStr[an.s1] == 1 {
+                return cg.internStr(ev)
+            }
+            return ev
+        }
+        ot = ""
+        pay = ""
+        isFlatFieldRead = false
+        if cg.flatThisPtr != "" && an.kind == NodeKind.Ident && an.s1 == "this" {
+            pay = cg.flatThisPtr
+            ot = cg.flatThisCls
+            isFlatFieldRead = true
+        } else if an.kind == NodeKind.Ident && cg.flatObjAliasAlloca.has(an.s1) {
+            pay = cg.nextTmp()
+            cg.emit(pay + " = load ptr, ptr " + cg.flatObjAliasAlloca[an.s1])
+            ot = cg.flatObjAliasCls[an.s1]
+            isFlatFieldRead = true
+        } else if an.kind == NodeKind.Index && an.a >= 0 && cg.p.nodes[an.a].kind == NodeKind.Ident && cg.stackPodPtrs.has(cg.p.nodes[an.a].s1) {
+            xsR = cg.p.nodes[an.a].s1
+            pay = cg.emitStackPodElemPtr(xsR, an.b, n.line)
+            ot = cg.stackPodCls[xsR]
+            isFlatFieldRead = true
+        }
+        if !isFlatFieldRead {
+            obj = cg.emitExpr(n.a)
+            otRawE = cg.lastType
+            if cg.tc.isUpQueryGroup(otRawE) && n.s1 == "key" {
+                keyT = cg.tc.upqueryGroupKeyType(otRawE)
+                kp = cg.nextTmp()
+                cg.emit(kp + " = call ptr @up_list_elem_ptr_8(i64 " + obj + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+                kraw = cg.nextTmp()
+                cg.emit(kraw + " = load i64, ptr " + kp)
+                kv = cg.fromI64(kraw, keyT)
+                cg.lastType = keyT
+                return kv
+            }
+            ot = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(otRawE)))
+            tid = cg.tc.clsIds[ot]
+            if cg.curFuncReadOnly && an.kind == NodeKind.Ident && cg.isVarActive(an.s1) {
+                dk = an.s1 + "|" + ot
+                if cg.roDerefCache.has(dk) {
+                    pay = cg.roDerefCache[dk]
+                } else {
+                    pay = cg.nextTmp()
+                    cg.emit(pay + " = call ptr " + cg.derefFn(otRawE) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+                    cg.roDerefCache[dk] = pay
+                }
+            } else {
+                pay = cg.nextTmp()
+                cg.emit(pay + " = call ptr " + cg.derefFn(otRawE) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            }
+        }
+        fidx = cg.fieldIdx(ot, n.s1)
+        ft = cg.fieldTy(ot, n.s1)
+        ftb = cg.fieldTbaa(fidx)
+        gep = cg.nextTmp()
+        cg.emit(gep + " = getelementptr inbounds %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+        r = ""
+        if cg.tc.cStructs.has(ot) {
+            rawF = cg.nextTmp()
+            cg.emit(rawF + " = load " + cg.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
+            r = cg.emitFromCStorage(rawF, ft)
+        } else if cg.stripOpt(ft) == "bool" {
+            r = cg.nextTmp()
+            b8 = cg.nextTmp()
+            cg.emit(b8 + " = load i8, ptr " + gep + ", " + ftb)
+            cg.emit(r + " = icmp ne i8 " + b8 + ", 0")
+        } else if cg.isWasmArenaCls(ft) {
+            ap = cg.nextTmp()
+            a32 = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(ap + " = load ptr, ptr " + gep + ", " + ftb)
+            cg.emit(a32 + " = ptrtoint ptr " + ap + " to i32")
+            cg.emit(r + " = zext i32 " + a32 + " to i64")
+        } else {
+            r = cg.nextTmp()
+            cg.emit(r + " = load " + cg.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
+        }
+        cg.lastType = ft
+        return r
+    }
+    # Null-safe field navigation: obj?.field
+    if n.kind == NodeKind.OptField {
+        obj = cg.emitExpr(n.a)
+        otRaw = cg.lastType
+        if otRaw == "nil" {
+            cg.lastType = "nil"
+            return "0"
+        }
+        ot = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(otRaw)))
+        tid = cg.tc.clsIds[ot]
+        fidx = cg.fieldIdx(ot, n.s1)
+        ft = cg.fieldTy(ot, n.s1)
+        ftb = cg.fieldTbaa(fidx)
+        resTy = cg.tc.makeOpt(ft)
+        resLlvm = cg.llvmTy(resTy)
+        resP = cg.nextTmp()
+        cg.emitAlloca(resP + " = alloca " + resLlvm)
+        cg.emit("store " + resLlvm + " " + cg.nullValForLlvm(resLlvm) + ", ptr " + resP)
+        hasP = cg.nextTmp()
+        cg.emitAlloca(hasP + " = alloca i1")
+        cg.emit("store i1 false, ptr " + hasP)
+        nn = cg.emitIsNonNil(obj, cg.llvmTy(otRaw))
+        lOk = cg.nextLbl("optf_ok")
+        lEnd = cg.nextLbl("optf_end")
+        cg.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lEnd)
+        cg.body.append(lOk + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        pay = cg.nextTmp()
+        cg.emit(pay + " = call ptr " + cg.derefFn(ot) + "(i64 " + obj + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+        gep = cg.nextTmp()
+        cg.emit(gep + " = getelementptr %struct." + ot + ", ptr " + pay + ", i32 0, i32 " + str(fidx))
+        fv = ""
+        if cg.tc.cStructs.has(ot) {
+            rawF = cg.nextTmp()
+            cg.emit(rawF + " = load " + cg.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
+            fv = cg.emitFromCStorage(rawF, ft)
+        } else if cg.stripOpt(ft) == "bool" {
+            fv = cg.nextTmp()
+            b8 = cg.nextTmp()
+            cg.emit(b8 + " = load i8, ptr " + gep + ", " + ftb)
+            cg.emit(fv + " = icmp ne i8 " + b8 + ", 0")
+        } else if cg.isWasmArenaCls(ft) {
+            ap = cg.nextTmp()
+            a32 = cg.nextTmp()
+            fv = cg.nextTmp()
+            cg.emit(ap + " = load ptr, ptr " + gep + ", " + ftb)
+            cg.emit(a32 + " = ptrtoint ptr " + ap + " to i32")
+            cg.emit(fv + " = zext i32 " + a32 + " to i64")
+        } else {
+            fv = cg.nextTmp()
+            cg.emit(fv + " = load " + cg.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
+        }
+        cg.emit("store " + resLlvm + " " + fv + ", ptr " + resP)
+        cg.emit("store i1 true, ptr " + hasP)
+        cg.emit("br label %" + lEnd)
+        cg.body.append(lEnd + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        out = cg.nextTmp()
+        cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
+        if !ft.endsWith("?") && cg.isPrimTy(ft) {
+            hv = cg.nextTmp()
+            cg.emit(hv + " = load i1, ptr " + hasP)
+            cg.lastOptHasVal = hv
+        }
+        cg.lastType = resTy
+        return out
+    }
+    return ""
+}
+
+func cgeEmitIndexAndOptIndex(cg: Codegen, id: int, n: Node) -> str {
+    if n.kind == NodeKind.Index {
+        cont = cg.emitExpr(n.a)
+        ct = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+        idx = cg.emitExpr(n.b)
+        kt = cg.lastType
+        if ct == "str" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_str_char_at(ptr " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "str"
+            return r
+        }
+        if ct == "StrSpan" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_span_char_at(%UpSpan " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "str"
+            return r
+        }
+        if ct.startsWith("Span<") {
+            et = ct.slice(5, len(ct) - 1)
+            ep = cg.nextTmp()
+            cg.emit(ep + " = call ptr @up_span_elem_ptr_8(%UpSpan " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+            raw = cg.nextTmp()
+            cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+            cg.lastType = et
+            return cg.fromI64(raw, et)
+        }
+        if ct == "Json" {
+            r = cg.nextTmp()
+            if upIsIntType(cg.stripOpt(kt)) {
+                cg.emit(r + " = call i64 @up_json_at(i64 " + cont + ", i64 " + idx + ")")
+            } else {
+                cg.emit(r + " = call i64 @up_json_get(i64 " + cont + ", ptr " + idx + ")")
+            }
+            cg.lastType = "Json"
+            return r
+        }
+        if ct.startsWith("Map<") {
+            k64 = cg.toI64(idx, kt)
+            raw = cg.nextTmp()
+            cg.emit(raw + " = call i64 @up_gmap_get(i64 " + cont + ", i64 " + k64 + ")")
+            vt = cg.mapValTy(ct)
+            cg.lastType = vt
+            return cg.fromI64(raw, vt)
+        }
+        et = cg.listElemTy(ct)
+        ep = cg.emitListElemPtr(n.a, cont, n.b, idx, n.line)
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        cg.lastType = et
+        return cg.fromI64(raw, et)
+    }
+    # Null-safe indexing: arr?.[idx], map?.[key], str?.[i]
+    if n.kind == NodeKind.OptIndex {
+        cont = cg.emitExpr(n.a)
+        ctRaw = cg.lastType
+        if ctRaw == "nil" {
+            cg.lastType = "nil"
+            return "0"
+        }
+        ct = cg.stripOpt(cg.tc.stripFrozen(ctRaw))
+        et = cg.listElemTy(ct)
+        if ct == "str" || ct == "StrSpan" { et = "str" }
+        else if ct.startsWith("Span<") { et = ct.slice(5, len(ct) - 1) }
+        else if ct.startsWith("Map<") { et = cg.mapValTy(ct) }
+        resTy = cg.tc.makeOpt(et)
+        resLlvm = cg.llvmTy(resTy)
+        resP = cg.nextTmp()
+        cg.emitAlloca(resP + " = alloca " + resLlvm)
+        cg.emit("store " + resLlvm + " " + cg.nullValForLlvm(resLlvm) + ", ptr " + resP)
+        hasP = cg.nextTmp()
+        cg.emitAlloca(hasP + " = alloca i1")
+        cg.emit("store i1 false, ptr " + hasP)
+        nn = cg.emitIsNonNil(cont, cg.llvmTy(ctRaw))
+        lOk = cg.nextLbl("opti_ok")
+        lEnd = cg.nextLbl("opti_end")
+        cg.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lEnd)
+        cg.body.append(lOk + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        idx = cg.emitExpr(n.b)
+        kt = cg.lastType
+        iv = ""
+        if ct == "str" {
+            iv = cg.nextTmp()
+            cg.emit(iv + " = call ptr @up_str_char_at(ptr " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+        } else if ct == "StrSpan" {
+            iv = cg.nextTmp()
+            cg.emit(iv + " = call ptr @up_span_char_at(%UpSpan " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+        } else if ct.startsWith("Span<") {
+            ep = cg.nextTmp()
+            cg.emit(ep + " = call ptr @up_span_elem_ptr_8(%UpSpan " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+            raw = cg.nextTmp()
+            cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+            iv = cg.fromI64(raw, et)
+        } else if ct.startsWith("Map<") {
+            k64 = cg.toI64(idx, kt)
+            raw = cg.nextTmp()
+            cg.emit(raw + " = call i64 @up_gmap_get(i64 " + cont + ", i64 " + k64 + ")")
+            iv = cg.fromI64(raw, et)
+        } else {
+            ep = cg.emitListElemPtr(n.a, cont, n.b, idx, n.line)
+            raw = cg.nextTmp()
+            cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+            iv = cg.fromI64(raw, et)
+        }
+        cg.emit("store " + resLlvm + " " + iv + ", ptr " + resP)
+        cg.emit("store i1 true, ptr " + hasP)
+        cg.emit("br label %" + lEnd)
+        cg.body.append(lEnd + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        out = cg.nextTmp()
+        cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
+        if !et.endsWith("?") && cg.isPrimTy(et) {
+            hv = cg.nextTmp()
+            cg.emit(hv + " = load i1, ptr " + hasP)
+            cg.lastOptHasVal = hv
+        }
+        cg.lastType = resTy
+        return out
+    }
+    # Generic container constructors: List<T>(), Map<K, V>(), Set<T>()
+    return ""
+}
+
+func cgeEmitNewListTuple(cg: Codegen, id: int, n: Node) -> str {
+    if n.kind == NodeKind.NewGen {
+        if n.s1 == "Map" {
+            ct = "Map<" + n.s2 + ">"
+            ktM = cg.tc.mapKeyType(ct)
+            vk = cg.elemKind(cg.mapValTy(ct))
+            r = cg.emitGmapNew(ktM, vk)
+            cg.lastType = ct
+            return r
+        }
+        if n.s1 == "Set" {
+            ct = "Set<" + n.s2 + ">"
+            etS = cg.tc.setElemType(ct)
+            r = cg.emitGmapNew(etS, 0)
+            cg.lastType = ct
+            return r
+        }
+        sc = cg.curScope
+        if sc == "" {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @up_scope_current()")
+        }
+        ek = cg.elemKind(n.s2)
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "List<" + n.s2 + ">"
+        return r
+    }
+    # List literal `[a, b, ...]`
+    if n.kind == NodeKind.ListLit {
+        sc = cg.curScope
+        if sc == "" {
+            sc = cg.nextTmp()
+            cg.emit(sc + " = call i32 @up_scope_current()")
+        }
+        et = "int"
+        hintEt = cg.expectedListElemTy
+        cg.expectedListElemTy = ""
+        if hintEt != "" { et = hintEt }
+        vals = List<str>()
+        rawVals = List<str>()
+        for i in range(len(n.kids)) {
+            ev = cg.emitExpr(n.kids[i])
+            if hintEt == "" && i == 0 && cg.lastType != "nil" { et = cg.lastType }
+            rawVals.push(ev)
+            vals.push(cg.toI64(ev, et))
+        }
+        ek = cg.elemKind(et)
+        lh = cg.nextTmp()
+        cg.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(len(vals)) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+        isH = cg.isHeapHandle(et)
+        isS = (cg.stripOpt(et) == "str")
+        for i in range(len(vals)) {
+            if isH {
+                cg.emitMarkSharedOrMove(n.kids[i], vals[i])
+                cg.emit("call void @up_promote(i64 " + vals[i] + ", i32 " + sc + ")")
+            } else if isS {
+                cg.emitStrMarkShared(n.kids[i], rawVals[i])
+                cg.emit("call void @up_str_promote(ptr " + rawVals[i] + ", i32 " + sc + ")")
+            }
+            ep = cg.nextTmp()
+            cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(i) + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store i64 " + vals[i] + ", ptr " + ep + ", !tbaa !20")
+        }
+        cg.lastType = "List<" + et + ">"
+        return lh
+    }
+    # Tuple literal `(a, b, ...)`
+    if n.kind == NodeKind.TupleLit {
+        tvals = List<str>()
+        ttypes = List<str>()
+        for i in range(len(n.kids)) {
+            tv = cg.emitExpr(n.kids[i])
+            tt = cg.lastType
+            tvals.push(tv)
+            ttypes.push(tt)
+        }
+        tupTy = "("
+        for i in range(len(ttypes)) {
+            if i > 0 { tupTy += "," }
+            tupTy += ttypes[i]
+        }
+        tupTy += ")"
+        tcls = cg.tc.resolveCls(tupTy)
+        ftList = cg.tc.clsFtypes[tcls]
+        callArgs = StrBuf()
+        for i in range(len(tvals)) {
+            ft = ftList[i]
+            cv = cg.coerceToLlvm(tvals[i], ttypes[i], cg.llvmTy(ft))
+            if cg.isHeapHandle(ft) {
+                cg.emitMarkSharedOrMove(n.kids[i], cv)
+            } else if cg.stripOpt(ft) == "str" {
+                cg.emitStrMarkShared(n.kids[i], cv)
+            }
+            if i > 0 { callArgs.append(", ") }
+            callArgs.append(cg.llvmTy(ft) + " " + cv)
+        }
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_ctor_" + tcls + "(" + callArgs.str() + ")")
+        cg.lastType = tupTy
+        return r
+    }
+    # Cast / safe cast / record assertion: `expr as T`, `expr as? T`, `expr as record`
+    return ""
+}
+
+func cgeEmitSetMapLit(cg: Codegen, id: int, n: Node) -> str {
+    if n.kind == NodeKind.SetLit {
+        et = "int"
+        evals = List<str>()
+        eraws = List<str>()
+        for i in range(len(n.kids)) {
+            ev = cg.emitExpr(n.kids[i])
+            if i == 0 && cg.lastType != "nil" { et = cg.lastType }
+            eraws.push(ev)
+            evals.push(cg.toI64(ev, et))
+        }
+        sh = cg.emitGmapNew(et, 0)
+        isEH = cg.isHeapHandle(et)
+        for si in range(len(evals)) {
+            if isEH {
+                cg.emitMarkSharedOrMove(n.kids[si], evals[si])
+            }
+            cg.emit("call i64 @up_gmap_set(i64 " + sh + ", i64 " + evals[si] + ", i64 1)")
+        }
+        cg.lastType = "Set<" + et + ">"
+        return sh
+    }
+    # Map literal `{k: v, ...}` or structural record literal
+    if n.kind == NodeKind.MapLit {
+        if cg.tc.recordLitCls.has(id) {
+            recTy = cg.tc.recordLitCls[id]
+            rcls = cg.tc.resolveCls(recTy)
+            fl = cg.tc.clsFields[rcls]
+            ftList = cg.tc.clsFtypes[rcls]
+            valByName = Map<str, str>()
+            tyByName = Map<str, str>()
+            nodeByName = Map<str, int>()
+            ki = 0
+            while ki + 1 < len(n.kids) {
+                kn = cg.p.nodes[n.kids[ki]]
+                fname = kn.s1
+                vv = cg.emitExpr(n.kids[ki + 1])
+                valByName[fname] = vv
+                tyByName[fname] = cg.lastType
+                nodeByName[fname] = n.kids[ki + 1]
+                ki += 2
+            }
+            callArgs = StrBuf()
+            for fi in range(len(fl)) {
+                fname = fl[fi]
+                ft = ftList[fi]
+                rawV = valByName[fname]
+                rawT = tyByName[fname]
+                nidV = nodeByName[fname]
+                cv = cg.coerceToLlvm(rawV, rawT, cg.llvmTy(ft))
+                if cg.isHeapHandle(ft) {
+                    cg.emitMarkSharedOrMove(nidV, cv)
+                } else if cg.stripOpt(ft) == "str" {
+                    cg.emitStrMarkShared(nidV, cv)
+                }
+                if fi > 0 { callArgs.append(", ") }
+                callArgs.append(cg.llvmTy(ft) + " " + cv)
+            }
+            rh = cg.nextTmp()
+            cg.emit(rh + " = call i64 @up_ctor_" + rcls + "(" + callArgs.str() + ")")
+            cg.lastType = recTy
+            return rh
+        }
+        kt = "str"
+        vt = "int"
+        if cg.tc.mapLitTypes.has(id) {
+            mt0 = cg.tc.mapLitTypes[id]
+            kt = cg.tc.mapKeyType(mt0)
+            vt = cg.tc.mapValType(mt0)
+        }
+        kvals = List<str>()
+        vvals = List<str>()
+        kraws = List<str>()
+        vraws = List<str>()
+        ki = 0
+        while ki + 1 < len(n.kids) {
+            kv = cg.emitExpr(n.kids[ki])
+            if ki == 0 && !cg.tc.mapLitTypes.has(id) { kt = cg.lastType }
+            vv = cg.emitExpr(n.kids[ki + 1])
+            if ki == 0 && !cg.tc.mapLitTypes.has(id) && cg.lastType != "nil" { vt = cg.lastType }
+            kraws.push(kv)
+            vraws.push(vv)
+            kvals.push(cg.toI64(kv, kt))
+            vvals.push(cg.toI64(vv, vt))
+            ki += 2
+        }
+        vk = cg.elemKind(vt)
+        mh = cg.emitGmapNew(kt, vk)
+        scM = cg.nextTmp()
+        cg.emit(scM + " = call i32 @up_handle_owner_scope(i64 " + mh + ")")
+        isKH = cg.isHeapHandle(kt)
+        isVH = cg.isHeapHandle(vt)
+        isVS = (cg.stripOpt(vt) == "str")
+        for mi in range(len(kvals)) {
+            if isKH {
+                cg.emitMarkSharedOrMove(n.kids[mi * 2], kvals[mi])
+            }
+            if isVH {
+                cg.emitMarkSharedOrMove(n.kids[mi * 2 + 1], vvals[mi])
+                cg.emit("call void @up_promote(i64 " + vvals[mi] + ", i32 " + scM + ")")
+            } else if isVS {
+                cg.emitStrMarkShared(n.kids[mi * 2 + 1], vraws[mi])
+                cg.emit("call void @up_str_promote(ptr " + vraws[mi] + ", i32 " + scM + ")")
+            }
+            cg.emit("call i64 @up_gmap_set(i64 " + mh + ", i64 " + kvals[mi] + ", i64 " + vvals[mi] + ")")
+        }
+        cg.lastType = "Map<" + kt + "," + vt + ">"
+        return mh
+    }
+    # `up call(...)` parallel pthread flow
+    return ""
+}
+
+func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
+    if n.kind == NodeKind.UpFlow {
+        cg.hasUpFlow = true
+        cn = cg.p.nodes[n.a]
+        cname = cn.s1
+        retT = "int"
+        if cg.tc.fnRets.has(cname) { retT = cg.tc.fnRets[cname] }
+        avals = List<str>()
+        atypes = List<str>()
+        for i in range(len(cn.kids)) {
+            av = cg.emitExpr(cn.kids[i])
+            avals.push(av)
+            atypes.push(cg.lastType)
+        }
+        cg.thunkCnt += 1
+        tk = "up_sh_thunk_" + str(cg.thunkCnt)
+        sty = "%ShArg_" + str(cg.thunkCnt)
+        # Build arg struct { %UpFlowBox, arg0, arg1, ... }
+        cg.thunks.append(sty + " = type { %UpFlowBox")
+        for i in range(len(atypes)) {
+            cg.thunks.append(", " + cg.llvmTy(atypes[i]))
+        }
+        cg.thunks.append(" }\n")
+        hasStrArg = false
+        for i in range(len(atypes)) {
+            if atypes[i] == "str" { hasStrArg = true }
+        }
+        pureThunk = !cg.opt.needsFuncScope(cname) && !cg.opt.canFuncThrow(cname) && retT != "str" && !hasStrArg
+        if pureThunk {
+            cg.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
+            for i in range(len(atypes)) {
+                cg.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
+                cg.thunks.append("  %av_" + str(i) + " = load " + cg.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
+            }
+            if retT == "nil" {
+                cg.thunks.append("  call void @u_" + cname + "(")
+            } else {
+                cg.thunks.append("  %res = call " + cg.llvmTy(retT) + " @u_" + cname + "(")
+            }
+            for i in range(len(atypes)) {
+                if i > 0 { cg.thunks.append(", ") }
+                cg.thunks.append(cg.llvmTy(atypes[i]) + " %av_" + str(i))
+            }
+            cg.thunks.append(")\n")
+            if retT != "nil" {
+                rbit = "%res"
+                if cg.llvmTy(retT) == "double" {
+                    cg.thunks.append("  %rb = bitcast double %res to i64\n")
+                    rbit = "%rb"
+                } else if cg.llvmTy(retT) == "ptr" {
+                    cg.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
+                    rbit = "%rb"
+                } else if cg.llvmTy(retT) == "i1" {
+                    cg.thunks.append("  %rb = zext i1 %res to i64\n")
+                    rbit = "%rb"
+                }
+                cg.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
+                cg.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
+            }
+            cg.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
+            cg.thunks.append("  ret ptr null\n}\n\n")
+        } else {
+            cg.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
+            cg.thunks.append("  %sc = call i32 @up_scope_enter()\n")
+            cg.thunks.append("  %jb = call ptr @up_try_push()\n")
+            if cg.wasmMode {
+                cg.thunks.append("  br label %run\nrun:\n")
+            } else {
+                cg.thunks.append("  %sj = call i32 @_setjmp(ptr %jb) returns_twice\n")
+                cg.thunks.append("  %ok = icmp eq i32 %sj, 0\n")
+                cg.thunks.append("  br i1 %ok, label %run, label %on_err\nrun:\n")
+            }
+            for i in range(len(atypes)) {
+                cg.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
+                cg.thunks.append("  %av_" + str(i) + " = load " + cg.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
+            }
+            if retT == "nil" {
+                cg.thunks.append("  call void @u_" + cname + "(")
+            } else {
+                cg.thunks.append("  %res = call " + cg.llvmTy(retT) + " @u_" + cname + "(")
+            }
+            for i in range(len(atypes)) {
+                if i > 0 { cg.thunks.append(", ") }
+                cg.thunks.append(cg.llvmTy(atypes[i]) + " %av_" + str(i))
+            }
+            cg.thunks.append(")\n")
+            if cg.wasmMode {
+                cg.thunks.append("  %wex = call i1 @up_wasm_exc_check()\n")
+                cg.thunks.append("  br i1 %wex, label %on_err, label %ok_pop\nok_pop:\n")
+            }
+            cg.thunks.append("  call void @up_try_pop()\n")
+            if retT != "nil" {
+                rbit = "%res"
+                if cg.llvmTy(retT) == "double" {
+                    cg.thunks.append("  %rb = bitcast double %res to i64\n")
+                    rbit = "%rb"
+                } else if retT == "str" {
+                    cg.thunks.append("  %rlen = call i64 @up_str_len(ptr %res)\n")
+                    cg.thunks.append("  %rdup = call ptr @up_str_dup_c(ptr %res, i64 %rlen)\n")
+                    cg.thunks.append("  %rb = ptrtoint ptr %rdup to i64\n")
+                    rbit = "%rb"
+                } else if cg.llvmTy(retT) == "ptr" {
+                    cg.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
+                    rbit = "%rb"
+                } else if cg.llvmTy(retT) == "i1" {
+                    cg.thunks.append("  %rb = zext i1 %res to i64\n")
+                    rbit = "%rb"
+                }
+                cg.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
+                cg.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
+                if retT == "str" {
+                    cg.thunks.append("  %rkp = getelementptr %UpTaskBase, ptr %raw, i32 0, i32 5\n")
+                    cg.thunks.append("  store i8 1, ptr %rkp\n")
+                }
+            }
+            cg.thunks.append("  br label %fin\non_err:\n")
+            if cg.wasmMode {
+                cg.thunks.append("  call void @up_wasm_exc_clear()\n")
+            }
+            cg.thunks.append("  %eh = call i64 @up_exc_take_error()\n  %emsg = call ptr @up_err_msg(i64 %eh)\n  %elen = call i64 @up_str_len(ptr %emsg)\n  %edup = call ptr @up_str_dup_c(ptr %emsg, i64 %elen)\n  call void @up_flow_set_err(ptr %raw, ptr %edup)\n  br label %fin\nfin:\n")
+            for i in range(len(atypes)) {
+                if atypes[i] == "str" {
+                    si = str(i)
+                    cg.thunks.append("  %fap_" + si + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n  %fav_" + si + " = load ptr, ptr %fap_" + si + "\n  call void @free(ptr %fav_" + si + ")\n  store ptr null, ptr %fap_" + si + "\n")
+                }
+            }
+            cg.thunks.append("  call void @up_scope_exit(i32 %sc)\n  call void @up_task_mark_done(ptr %raw)\n  ret ptr null\n}\n\n")
+        }
+
+        szp = cg.nextTmp()
+        sz = cg.nextTmp()
+        box = cg.nextTmp()
+        cg.emit(szp + " = getelementptr " + sty + ", ptr null, i32 1")
+        cg.emit(sz + " = ptrtoint ptr " + szp + " to i64")
+        cg.emit(box + " = call ptr @up_flow_box_alloc(i64 " + sz + ")")
+        for i in range(len(avals)) {
+            fp = cg.nextTmp()
+            cg.emit(fp + " = getelementptr " + sty + ", ptr " + box + ", i32 0, i32 " + str(i + 1))
+            if atypes[i] == "str" {
+                slen = cg.nextTmp()
+                sdup = cg.nextTmp()
+                cg.emit(slen + " = call i64 @up_str_len(ptr " + avals[i] + ")")
+                cg.emit(sdup + " = call ptr @up_str_dup_c(ptr " + avals[i] + ", i64 " + slen + ")")
+                cg.emit("store ptr " + sdup + ", ptr " + fp)
+            } else {
+                cg.emit("store " + cg.llvmTy(atypes[i]) + " " + avals[i] + ", ptr " + fp)
+            }
+        }
+        cg.emit("call void @up_flow_spawn(ptr @" + tk + ", ptr " + box + ")")
+        if cg.fnScope != "" {
+            cg.emit("call void @up_scope_add_task(i32 " + cg.fnScope + ", ptr " + box + ")")
+        }
+        cg.lastType = "UpFlow<" + retT + ">"
+        return box
+    }
+    # `down flow` / `down side` / `down yieldVal` inside side func
+    return ""
+}
+
+func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
+    if n.kind == NodeKind.DownFlow {
+        if cg.curIsSide {
+            yv = cg.emitExpr(n.a)
+            yt = cg.lastType
+            if cg.fnScope != "" && cg.stripOpt(yt) == "str" {
+                psc = cg.nextTmp()
+                cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                cg.emit("call void @up_str_promote(ptr " + yv + ", i32 " + psc + ")")
+            } else if cg.fnScope != "" && cg.isHeapHandle(yt) {
+                psc = cg.nextTmp()
+                cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                cg.emit("call void @up_promote(i64 " + yv + ", i32 " + psc + ")")
+            }
+            y64 = cg.toI64(yv, yt)
+            cg.emit("call void @up_side_yield(i64 " + y64 + ")")
+            cg.lastType = "nil"
+            return "0"
+        }
+        fv = cg.emitExpr(n.a)
+        ft = cg.lastType
+        if ft.startsWith("Side<") {
+            cg.hasSide = true
+            retS = ft.slice(5, len(ft) - 1)
+            r64 = cg.nextTmp()
+            cg.emit(r64 + " = call i64 @up_side_resume(i64 " + fv + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = retS
+            return cg.fromI64(r64, retS)
+        }
+        retT = "int"
+        if ft.startsWith("UpFlow<") { retT = ft.slice(7, len(ft) - 1) }
+        cg.emit("call void @up_task_join_base(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit("call void @up_flow_assert_ok(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = retT
+        if retT == "str" {
+            ad = cg.nextTmp()
+            cg.emit(ad + " = call ptr @up_flow_take_str(ptr " + fv + ")")
+            return ad
+        }
+        r64 = cg.nextTmp()
+        cg.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
+        return cg.fromI64(r64, retT)
+    }
+    # `side call(...)` stackful cooperative coroutine
+    if n.kind == NodeKind.SideCall {
+        cg.hasSide = true
+        cn = cg.p.nodes[n.a]
+        cname = cn.s1
+        retT = "int"
+        if cg.tc.fnRets.has(cname) { retT = cg.tc.fnRets[cname] }
+        avals = List<str>()
+        atypes = List<str>()
+        for i in range(len(cn.kids)) {
+            av = cg.emitExpr(cn.kids[i])
+            avals.push(av)
+            atypes.push(cg.lastType)
+        }
+        cg.thunkCnt += 1
+        tk = "up_side_entry_" + str(cg.thunkCnt)
+        sty = "%SideArg_" + str(cg.thunkCnt)
+        cg.thunks.append(sty + " = type { i64")
+        for i in range(len(atypes)) {
+            cg.thunks.append(", " + cg.llvmTy(atypes[i]))
+        }
+        cg.thunks.append(" }\n")
+        cg.thunks.append("define internal void @" + tk + "() {\nentry:\n")
+        cg.thunks.append("  %raw = call ptr @up_side_arg_box()\n")
+        for i in range(len(atypes)) {
+            cg.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
+            cg.thunks.append("  %av_" + str(i) + " = load " + cg.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
+        }
+        if retT == "nil" {
+            cg.thunks.append("  call void @u_" + cname + "(")
+        } else {
+            cg.thunks.append("  %res = call " + cg.llvmTy(retT) + " @u_" + cname + "(")
+        }
+        for i in range(len(atypes)) {
+            if i > 0 { cg.thunks.append(", ") }
+            cg.thunks.append(cg.llvmTy(atypes[i]) + " %av_" + str(i))
+        }
+        cg.thunks.append(")\n")
+        if retT == "nil" {
+            cg.thunks.append("  call void @up_side_finish(i64 0)\n")
+        } else {
+            rbit = "%res"
+            if cg.llvmTy(retT) == "double" {
+                cg.thunks.append("  %rb = bitcast double %res to i64\n")
+                rbit = "%rb"
+            } else if cg.llvmTy(retT) == "ptr" {
+                cg.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
+                rbit = "%rb"
+            } else if cg.llvmTy(retT) == "i1" {
+                cg.thunks.append("  %rb = zext i1 %res to i64\n")
+                rbit = "%rb"
+            }
+            cg.thunks.append("  call void @up_side_finish(i64 " + rbit + ")\n")
+        }
+        if cg.wasmMode {
+            cg.thunks.append("  ret void\n}\n\n")
+        } else {
+            cg.thunks.append("  unreachable\n}\n\n")
+        }
+
+        szp = cg.nextTmp()
+        sz = cg.nextTmp()
+        box = cg.nextTmp()
+        cg.emit(szp + " = getelementptr " + sty + ", ptr null, i32 1")
+        cg.emit(sz + " = ptrtoint ptr " + szp + " to i64")
+        cg.emit(box + " = call ptr @calloc(i64 1, i64 " + sz + ")")
+        for i in range(len(avals)) {
+            fp = cg.nextTmp()
+            cg.emit(fp + " = getelementptr " + sty + ", ptr " + box + ", i32 0, i32 " + str(i + 1))
+            cg.emit("store " + cg.llvmTy(atypes[i]) + " " + avals[i] + ", ptr " + fp)
+        }
+        sh = cg.nextTmp()
+        cg.emit(sh + " = call i64 @up_side_new(ptr @" + tk + ", ptr " + box + ", i32 " + str(n.line) + ", i32 1)")
+        cg.lastType = "Side<" + retT + ">"
+        return sh
+    }
+    # SQL-like upquery expression: from x in xs [where ...] [orderby ... [asc|desc]] [skip ...] [take ...] select ...
+    if n.kind == NodeKind.UpQuery {
+        return cg.emitUpQuery(n)
+    }
+    # Function / builtin / constructor calls
+    if n.kind == NodeKind.Call {
+        return cg.emitCall(n)
+    }
+    # Method / stdlib package calls
+    if n.kind == NodeKind.MethodCall {
+        return cg.emitMethodCall(n)
+    }
+    # Null-safe method call: obj?.method(args...)
+    if n.kind == NodeKind.OptMethodCall {
+        recv = cg.emitExpr(n.a)
+        rtRaw = cg.lastType
+        if rtRaw == "nil" {
+            cg.lastType = "nil"
+            return "0"
+        }
+        rtClean = cg.stripOpt(cg.tc.stripFrozen(rtRaw))
+        hasP = cg.nextTmp()
+        cg.emitAlloca(hasP + " = alloca i1")
+        cg.emit("store i1 false, ptr " + hasP)
+        nn = cg.emitIsNonNil(recv, cg.llvmTy(rtRaw))
+        lOk = cg.nextLbl("optm_ok")
+        lNil = cg.nextLbl("optm_nil")
+        lEnd = cg.nextLbl("optm_end")
+        cg.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lNil)
+        cg.body.append(lOk + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        mv = cg.emitMethodCallWithRecv(n, recv, rtClean)
+        mRet = cg.lastType
+        resTy = "nil"
+        resLlvm = "void"
+        resP = ""
+        if mRet != "nil" && cg.llvmTy(mRet) != "void" {
+            resTy = cg.tc.makeOpt(mRet)
+            resLlvm = cg.llvmTy(resTy)
+            resP = cg.nextTmp()
+            cg.emitAlloca(resP + " = alloca " + resLlvm)
+            cg.emit("store " + resLlvm + " " + mv + ", ptr " + resP)
+            cg.emit("store i1 true, ptr " + hasP)
+        }
+        cg.emit("br label %" + lEnd)
+        cg.body.append(lNil + ":\n")
+        if resP != "" {
+            cg.emit("store " + resLlvm + " " + cg.nullValForLlvm(resLlvm) + ", ptr " + resP)
+        }
+        cg.emit("br label %" + lEnd)
+        cg.body.append(lEnd + ":\n")
+        if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+        if resP == "" {
+            cg.lastType = "nil"
+            return "0"
+        }
+        out = cg.nextTmp()
+        cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
+        if !mRet.endsWith("?") && cg.isPrimTy(mRet) {
+            hv = cg.nextTmp()
+            cg.emit(hv + " = load i1, ptr " + hasP)
+            cg.lastOptHasVal = hv
+        }
+        cg.lastType = resTy
+        return out
+    }
+    cg.lastType = "int"
+    return "0"
+    return ""
+}
+
+func cgeEmitExpr(cg: Codegen, id: int) -> str {
+    if id < 0 { cg.lastType = "int"; return "0" }
+    n = cg.p.nodes[id]
+    cg.lastOptHasVal = ""
+    if n.kind == NodeKind.IntLit || n.kind == NodeKind.FloatLit || n.kind == NodeKind.StrLit || n.kind == NodeKind.BoolLit || n.kind == NodeKind.NilLit || n.kind == NodeKind.Ident || n.kind == NodeKind.Lambda || n.kind == NodeKind.IndirectCall || n.kind == NodeKind.Unary {
+        return cgeEmitLitIdentLambdaUnary(cg, id, n)
+    }
+    if n.kind == NodeKind.Binary { return cgeEmitBinary(cg, n) }
+    if n.kind == NodeKind.Elvis { return cgeEmitElvis(cg, n) }
+    if n.kind == NodeKind.Ternary { return cgeEmitTernary(cg, n) }
+    if n.kind == NodeKind.TryProp { return cgeEmitTryProp(cg, n) }
+    if n.kind == NodeKind.MatchExpr { return cgeEmitMatchExpr(cg, n) }
+    if n.kind == NodeKind.Field || n.kind == NodeKind.OptField { return cgeEmitFieldAndOptField(cg, id, n) }
+    if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex { return cgeEmitIndexAndOptIndex(cg, id, n) }
+    if n.kind == NodeKind.NewGen || n.kind == NodeKind.ListLit || n.kind == NodeKind.TupleLit { return cgeEmitNewListTuple(cg, id, n) }
+    if n.kind == NodeKind.CastExpr { return cgeEmitCastExpr(cg, n) }
+    if n.kind == NodeKind.IsExpr { return cgeEmitIsExpr(cg, n) }
+    if n.kind == NodeKind.SetLit || n.kind == NodeKind.MapLit { return cgeEmitSetMapLit(cg, id, n) }
+    if n.kind == NodeKind.UpFlow { return cgeEmitUpFlow(cg, id, n) }
+    rTail = cgeEmitDownSideCalls(cg, id, n)
+    if rTail != "" { return rTail }
+    cg.lastType = "int"
+    return "0"
+}
