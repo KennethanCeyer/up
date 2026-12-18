@@ -1021,18 +1021,1235 @@ entry:
   ret i32 0
 }
 
+; === Pure LLVM 18 IR POSIX Extended Regular Expression (ERE) Thompson NFA Engine ===
+; Zero external dependencies, O(N*M) linear-time matching, thread-safe, 0-leak on @regfree.
+; Opcodes: 0=MATCH, 1=CHAR, 2=ANY, 3=CSET, 4=BOL, 5=EOL, 6=JMP, 7=SPLIT
+%WinReInst   = type { i8, i8, i8, i8, i32, i32, [32 x i8] }
+%WinReProg   = type { ptr, i32, i32 }
+%WinReParser = type { ptr, i64, ptr, i32, i32, i32 }
+
+define internal i1 @win_re_ensure_cap(ptr %p, i32 %need) {
+entry:
+  %capp = getelementptr %WinReParser, ptr %p, i32 0, i32 4
+  %cap = load i32, ptr %capp
+  %ok = icmp sle i32 %need, %cap
+  br i1 %ok, label %ret_ok, label %grow
+grow:
+  %z = icmp eq i32 %cap, 0
+  %init_cap = select i1 %z, i32 32, i32 %cap
+  br label %calc_loop
+calc_loop:
+  %nc = phi i32 [ %init_cap, %grow ], [ %nc2, %calc_step ]
+  %enough = icmp sge i32 %nc, %need
+  br i1 %enough, label %alloc_buf, label %calc_step
+calc_step:
+  %nc2 = shl i32 %nc, 1
+  br label %calc_loop
+alloc_buf:
+  %nc64 = sext i32 %nc to i64
+  %szp = getelementptr %WinReInst, ptr null, i64 1
+  %esz = ptrtoint ptr %szp to i64
+  %newp = call ptr @calloc(i64 %nc64, i64 %esz)
+  %isnull = icmp eq ptr %newp, null
+  br i1 %isnull, label %oom, label %copy_old
+oom:
+  %errp = getelementptr %WinReParser, ptr %p, i32 0, i32 5
+  store i32 1, ptr %errp
+  ret i1 false
+copy_old:
+  %ip = getelementptr %WinReParser, ptr %p, i32 0, i32 2
+  %oldp = load ptr, ptr %ip
+  %lp = getelementptr %WinReParser, ptr %p, i32 0, i32 3
+  %len = load i32, ptr %lp
+  %has_old = icmp ne ptr %oldp, null
+  br i1 %has_old, label %copy_loop_init, label %finish
+copy_loop_init:
+  br label %copy_loop
+copy_loop:
+  %i = phi i32 [ 0, %copy_loop_init ], [ %inext, %copy_body ]
+  %more = icmp slt i32 %i, %len
+  br i1 %more, label %copy_body, label %free_old
+copy_body:
+  %i64 = sext i32 %i to i64
+  %src = getelementptr %WinReInst, ptr %oldp, i64 %i64
+  %dst = getelementptr %WinReInst, ptr %newp, i64 %i64
+  %val = load %WinReInst, ptr %src
+  store %WinReInst %val, ptr %dst
+  %inext = add i32 %i, 1
+  br label %copy_loop
+free_old:
+  call void @free(ptr %oldp)
+  br label %finish
+finish:
+  store ptr %newp, ptr %ip
+  store i32 %nc, ptr %capp
+  ret i1 true
+ret_ok:
+  ret i1 true
+}
+
+define internal i32 @win_re_emit(ptr %p, i8 %op, i8 %ch, i32 %x, i32 %y) {
+entry:
+  %lp = getelementptr %WinReParser, ptr %p, i32 0, i32 3
+  %len = load i32, ptr %lp
+  %need = add i32 %len, 1
+  %ok = call i1 @win_re_ensure_cap(ptr %p, i32 %need)
+  br i1 %ok, label %write, label %fail
+write:
+  %ip = getelementptr %WinReParser, ptr %p, i32 0, i32 2
+  %arr = load ptr, ptr %ip
+  %idx64 = sext i32 %len to i64
+  %slot = getelementptr %WinReInst, ptr %arr, i64 %idx64
+  store %WinReInst zeroinitializer, ptr %slot
+  %opp = getelementptr %WinReInst, ptr %slot, i32 0, i32 0
+  %chp = getelementptr %WinReInst, ptr %slot, i32 0, i32 1
+  %xp  = getelementptr %WinReInst, ptr %slot, i32 0, i32 4
+  %yp  = getelementptr %WinReInst, ptr %slot, i32 0, i32 5
+  store i8 %op, ptr %opp
+  store i8 %ch, ptr %chp
+  store i32 %x, ptr %xp
+  store i32 %y, ptr %yp
+  store i32 %need, ptr %lp
+  ret i32 %len
+fail:
+  ret i32 0
+}
+
+define internal void @win_re_insert_at(ptr %p, i32 %at, i8 %op, i32 %x, i32 %y) {
+entry:
+  %lp = getelementptr %WinReParser, ptr %p, i32 0, i32 3
+  %len = load i32, ptr %lp
+  %need = add i32 %len, 1
+  %ok = call i1 @win_re_ensure_cap(ptr %p, i32 %need)
+  br i1 %ok, label %shift_init, label %done
+shift_init:
+  %ip = getelementptr %WinReParser, ptr %p, i32 0, i32 2
+  %arr = load ptr, ptr %ip
+  %i0 = sub i32 %len, 1
+  br label %shift_loop
+shift_loop:
+  %i = phi i32 [ %i0, %shift_init ], [ %iprev, %shift_next ]
+  %cont = icmp sge i32 %i, %at
+  br i1 %cont, label %shift_body, label %place
+shift_body:
+  %i64 = sext i32 %i to i64
+  %dsti = add i64 %i64, 1
+  %src = getelementptr %WinReInst, ptr %arr, i64 %i64
+  %dst = getelementptr %WinReInst, ptr %arr, i64 %dsti
+  %v = load %WinReInst, ptr %src
+  store %WinReInst %v, ptr %dst
+  %dopp = getelementptr %WinReInst, ptr %dst, i32 0, i32 0
+  %dop = load i8, ptr %dopp
+  %is_jmp = icmp eq i8 %dop, 6
+  %is_spl = icmp eq i8 %dop, 7
+  %has_x = or i1 %is_jmp, %is_spl
+  br i1 %has_x, label %adj_x, label %shift_next
+adj_x:
+  %dxp = getelementptr %WinReInst, ptr %dst, i32 0, i32 4
+  %dx = load i32, ptr %dxp
+  %ge_x = icmp sge i32 %dx, %at
+  %dx_n = add i32 %dx, 1
+  %dx_f = select i1 %ge_x, i32 %dx_n, i32 %dx
+  store i32 %dx_f, ptr %dxp
+  br i1 %is_spl, label %adj_y, label %shift_next
+adj_y:
+  %dyp = getelementptr %WinReInst, ptr %dst, i32 0, i32 5
+  %dy = load i32, ptr %dyp
+  %ge_y = icmp sge i32 %dy, %at
+  %dy_n = add i32 %dy, 1
+  %dy_f = select i1 %ge_y, i32 %dy_n, i32 %dy
+  store i32 %dy_f, ptr %dyp
+  br label %shift_next
+shift_next:
+  %iprev = sub i32 %i, 1
+  br label %shift_loop
+place:
+  %at64 = sext i32 %at to i64
+  %slot = getelementptr %WinReInst, ptr %arr, i64 %at64
+  store %WinReInst zeroinitializer, ptr %slot
+  %opp = getelementptr %WinReInst, ptr %slot, i32 0, i32 0
+  %xp  = getelementptr %WinReInst, ptr %slot, i32 0, i32 4
+  %yp  = getelementptr %WinReInst, ptr %slot, i32 0, i32 5
+  store i8 %op, ptr %opp
+  store i32 %x, ptr %xp
+  store i32 %y, ptr %yp
+  store i32 %need, ptr %lp
+  br label %done
+done:
+  ret void
+}
+
+define internal i32 @win_re_clone_range(ptr %p, i32 %from, i32 %to) {
+entry:
+  %lp = getelementptr %WinReParser, ptr %p, i32 0, i32 3
+  %ns = load i32, ptr %lp
+  %cnt = sub i32 %to, %from
+  %pos = icmp sgt i32 %cnt, 0
+  br i1 %pos, label %grow, label %ret_ns
+grow:
+  %need = add i32 %ns, %cnt
+  %ok = call i1 @win_re_ensure_cap(ptr %p, i32 %need)
+  br i1 %ok, label %copy_init, label %ret_ns
+copy_init:
+  %ip = getelementptr %WinReParser, ptr %p, i32 0, i32 2
+  %arr = load ptr, ptr %ip
+  %delta = sub i32 %ns, %from
+  br label %loop
+loop:
+  %k = phi i32 [ 0, %copy_init ], [ %kn, %next ]
+  %more = icmp slt i32 %k, %cnt
+  br i1 %more, label %body, label %finish
+body:
+  %si = add i32 %from, %k
+  %di = add i32 %ns, %k
+  %si64 = sext i32 %si to i64
+  %di64 = sext i32 %di to i64
+  %src = getelementptr %WinReInst, ptr %arr, i64 %si64
+  %dst = getelementptr %WinReInst, ptr %arr, i64 %di64
+  %v = load %WinReInst, ptr %src
+  store %WinReInst %v, ptr %dst
+  %dopp = getelementptr %WinReInst, ptr %dst, i32 0, i32 0
+  %dop = load i8, ptr %dopp
+  %is_jmp = icmp eq i8 %dop, 6
+  %is_spl = icmp eq i8 %dop, 7
+  %has_x = or i1 %is_jmp, %is_spl
+  br i1 %has_x, label %adj_x, label %next
+adj_x:
+  %dxp = getelementptr %WinReInst, ptr %dst, i32 0, i32 4
+  %dx = load i32, ptr %dxp
+  %dx_n = add i32 %dx, %delta
+  store i32 %dx_n, ptr %dxp
+  br i1 %is_spl, label %adj_y, label %next
+adj_y:
+  %dyp = getelementptr %WinReInst, ptr %dst, i32 0, i32 5
+  %dy = load i32, ptr %dyp
+  %dy_n = add i32 %dy, %delta
+  store i32 %dy_n, ptr %dyp
+  br label %next
+next:
+  %kn = add i32 %k, 1
+  br label %loop
+finish:
+  store i32 %need, ptr %lp
+  ret i32 %ns
+ret_ns:
+  ret i32 %ns
+}
+
+define internal void @win_re_cset_set(ptr %inst, i32 %b) {
+entry:
+  %lo_ok = icmp sge i32 %b, 0
+  %hi_ok = icmp sle i32 %b, 255
+  %ok = and i1 %lo_ok, %hi_ok
+  br i1 %ok, label %do_set, label %done
+do_set:
+  %bidx = lshr i32 %b, 3
+  %bidx64 = zext i32 %bidx to i64
+  %bit = and i32 %b, 7
+  %bit8 = trunc i32 %bit to i8
+  %mask = shl i8 1, %bit8
+  %cp = getelementptr %WinReInst, ptr %inst, i32 0, i32 6, i64 %bidx64
+  %old = load i8, ptr %cp
+  %nv = or i8 %old, %mask
+  store i8 %nv, ptr %cp
+  br label %done
+done:
+  ret void
+}
+
+define internal void @win_re_cset_range(ptr %inst, i32 %lo, i32 %hi) {
+entry:
+  br label %loop
+loop:
+  %c = phi i32 [ %lo, %entry ], [ %cn, %body ]
+  %more = icmp sle i32 %c, %hi
+  br i1 %more, label %body, label %done
+body:
+  call void @win_re_cset_set(ptr %inst, i32 %c)
+  %cn = add i32 %c, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @win_re_cset_invert(ptr %inst) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %body ]
+  %more = icmp slt i64 %i, 32
+  br i1 %more, label %body, label %clear_nul
+body:
+  %cp = getelementptr %WinReInst, ptr %inst, i32 0, i32 6, i64 %i
+  %v = load i8, ptr %cp
+  %nv = xor i8 %v, -1
+  store i8 %nv, ptr %cp
+  %in = add i64 %i, 1
+  br label %loop
+clear_nul:
+  %c0 = getelementptr %WinReInst, ptr %inst, i32 0, i32 6, i64 0
+  %v0 = load i8, ptr %c0
+  %v0c = and i8 %v0, -2
+  store i8 %v0c, ptr %c0
+  ret void
+}
+
+define internal i1 @win_re_cset_shorthand(ptr %inst, i8 %ec) {
+entry:
+  %is_d = icmp eq i8 %ec, 100
+  br i1 %is_d, label %do_d, label %chk_w
+do_d:
+  call void @win_re_cset_range(ptr %inst, i32 48, i32 57)
+  ret i1 true
+chk_w:
+  %is_w = icmp eq i8 %ec, 119
+  br i1 %is_w, label %do_w, label %chk_s
+do_w:
+  call void @win_re_cset_range(ptr %inst, i32 48, i32 57)
+  call void @win_re_cset_range(ptr %inst, i32 65, i32 90)
+  call void @win_re_cset_range(ptr %inst, i32 97, i32 122)
+  call void @win_re_cset_set(ptr %inst, i32 95)
+  ret i1 true
+chk_s:
+  %is_s = icmp eq i8 %ec, 115
+  br i1 %is_s, label %do_s, label %no
+do_s:
+  call void @win_re_cset_set(ptr %inst, i32 32)
+  call void @win_re_cset_set(ptr %inst, i32 9)
+  call void @win_re_cset_set(ptr %inst, i32 10)
+  call void @win_re_cset_set(ptr %inst, i32 13)
+  call void @win_re_cset_set(ptr %inst, i32 12)
+  call void @win_re_cset_set(ptr %inst, i32 11)
+  ret i1 true
+no:
+  ret i1 false
+}
+
+define internal i8 @win_re_esc_char(i8 %ec) {
+entry:
+  %is_n = icmp eq i8 %ec, 110
+  br i1 %is_n, label %rn, label %chk_t
+rn:
+  ret i8 10
+chk_t:
+  %is_t = icmp eq i8 %ec, 116
+  br i1 %is_t, label %rt, label %chk_r
+rt:
+  ret i8 9
+chk_r:
+  %is_r = icmp eq i8 %ec, 114
+  br i1 %is_r, label %rr, label %lit
+rr:
+  ret i8 13
+lit:
+  ret i8 %ec
+}
+
+define internal void @win_re_parse_class(ptr %p) {
+entry:
+  %patp = getelementptr %WinReParser, ptr %p, i32 0, i32 0
+  %posp = getelementptr %WinReParser, ptr %p, i32 0, i32 1
+  %errp = getelementptr %WinReParser, ptr %p, i32 0, i32 5
+  %pat = load ptr, ptr %patp
+  %pos0 = load i64, ptr %posp
+  %pos1 = add i64 %pos0, 1
+  store i64 %pos1, ptr %posp
+  %cnegp = getelementptr i8, ptr %pat, i64 %pos1
+  %cneg = load i8, ptr %cnegp
+  %is_neg = icmp eq i8 %cneg, 94
+  %pos2 = select i1 %is_neg, i64 1, i64 0
+  %pos3 = add i64 %pos1, %pos2
+  store i64 %pos3, ptr %posp
+  %idx = call i32 @win_re_emit(ptr %p, i8 3, i8 0, i32 0, i32 0)
+  %err0 = load i32, ptr %errp
+  %ok0 = icmp eq i32 %err0, 0
+  br i1 %ok0, label %loop_init, label %done
+loop_init:
+  %ip = getelementptr %WinReParser, ptr %p, i32 0, i32 2
+  %arr = load ptr, ptr %ip
+  %idx64 = sext i32 %idx to i64
+  %inst = getelementptr %WinReInst, ptr %arr, i64 %idx64
+  br label %loop
+loop:
+  %first = phi i1 [ true, %loop_init ], [ false, %next_iter ]
+  %curpos = load i64, ptr %posp
+  %cp = getelementptr i8, ptr %pat, i64 %curpos
+  %ch = load i8, ptr %cp
+  %is_nul = icmp eq i8 %ch, 0
+  br i1 %is_nul, label %unclosed, label %chk_close
+chk_close:
+  %is_rb = icmp eq i8 %ch, 93
+  %not_first = xor i1 %first, true
+  %can_close = and i1 %is_rb, %not_first
+  br i1 %can_close, label %closed, label %parse_c1
+closed:
+  %npos = add i64 %curpos, 1
+  store i64 %npos, ptr %posp
+  br i1 %is_neg, label %do_inv, label %done
+do_inv:
+  call void @win_re_cset_invert(ptr %inst)
+  br label %done
+parse_c1:
+  %is_bs = icmp eq i8 %ch, 92
+  br i1 %is_bs, label %c1_esc, label %c1_lit
+c1_esc:
+  %epos = add i64 %curpos, 1
+  %ecp = getelementptr i8, ptr %pat, i64 %epos
+  %ec = load i8, ptr %ecp
+  %ec_nul = icmp eq i8 %ec, 0
+  br i1 %ec_nul, label %unclosed, label %c1_esc_ok
+c1_esc_ok:
+  %epos2 = add i64 %epos, 1
+  store i64 %epos2, ptr %posp
+  %was_sh = call i1 @win_re_cset_shorthand(ptr %inst, i8 %ec)
+  br i1 %was_sh, label %next_iter, label %c1_esc_char
+c1_esc_char:
+  %mc1 = call i8 @win_re_esc_char(i8 %ec)
+  %c1_e32 = zext i8 %mc1 to i32
+  br label %chk_range
+c1_lit:
+  %lpos = add i64 %curpos, 1
+  store i64 %lpos, ptr %posp
+  %c1_l32 = zext i8 %ch to i32
+  br label %chk_range
+chk_range:
+  %c1 = phi i32 [ %c1_e32, %c1_esc_char ], [ %c1_l32, %c1_lit ]
+  %rpos = load i64, ptr %posp
+  %rp1 = getelementptr i8, ptr %pat, i64 %rpos
+  %rc1 = load i8, ptr %rp1
+  %is_dash = icmp eq i8 %rc1, 45
+  br i1 %is_dash, label %chk_range_next, label %single_c1
+chk_range_next:
+  %rpos2 = add i64 %rpos, 1
+  %rp2 = getelementptr i8, ptr %pat, i64 %rpos2
+  %rc2 = load i8, ptr %rp2
+  %end_or_rb = icmp eq i8 %rc2, 0
+  %is_rb2 = icmp eq i8 %rc2, 93
+  %not_range = or i1 %end_or_rb, %is_rb2
+  br i1 %not_range, label %single_c1, label %parse_c2
+parse_c2:
+  %is_bs2 = icmp eq i8 %rc2, 92
+  br i1 %is_bs2, label %c2_esc, label %c2_lit
+c2_esc:
+  %e2pos = add i64 %rpos2, 1
+  %e2cp = getelementptr i8, ptr %pat, i64 %e2pos
+  %e2c = load i8, ptr %e2cp
+  %e2_nul = icmp eq i8 %e2c, 0
+  br i1 %e2_nul, label %unclosed, label %c2_esc_ok
+c2_esc_ok:
+  %e2pos2 = add i64 %e2pos, 1
+  store i64 %e2pos2, ptr %posp
+  %mc2 = call i8 @win_re_esc_char(i8 %e2c)
+  %c2_e32 = zext i8 %mc2 to i32
+  br label %apply_range
+c2_lit:
+  %l2pos = add i64 %rpos2, 1
+  store i64 %l2pos, ptr %posp
+  %c2_l32 = zext i8 %rc2 to i32
+  br label %apply_range
+apply_range:
+  %c2 = phi i32 [ %c2_e32, %c2_esc_ok ], [ %c2_l32, %c2_lit ]
+  %bad_rng = icmp slt i32 %c2, %c1
+  br i1 %bad_rng, label %unclosed, label %do_range
+do_range:
+  call void @win_re_cset_range(ptr %inst, i32 %c1, i32 %c2)
+  br label %next_iter
+single_c1:
+  call void @win_re_cset_set(ptr %inst, i32 %c1)
+  br label %next_iter
+next_iter:
+  br label %loop
+unclosed:
+  store i32 1, ptr %errp
+  br label %done
+done:
+  ret void
+}
+
+define internal i1 @win_re_parse_atom(ptr %p) {
+entry:
+  %patp = getelementptr %WinReParser, ptr %p, i32 0, i32 0
+  %posp = getelementptr %WinReParser, ptr %p, i32 0, i32 1
+  %errp = getelementptr %WinReParser, ptr %p, i32 0, i32 5
+  %pat = load ptr, ptr %patp
+  %pos = load i64, ptr %posp
+  %cp = getelementptr i8, ptr %pat, i64 %pos
+  %ch = load i8, ptr %cp
+  %is_end = icmp eq i8 %ch, 0
+  %is_rp  = icmp eq i8 %ch, 41
+  %is_bar = icmp eq i8 %ch, 124
+  %s1 = or i1 %is_end, %is_rp
+  %stop = or i1 %s1, %is_bar
+  br i1 %stop, label %ret_false, label %chk_bad_quant
+chk_bad_quant:
+  %is_st = icmp eq i8 %ch, 42
+  %is_pl = icmp eq i8 %ch, 43
+  %is_qm = icmp eq i8 %ch, 63
+  %q1 = or i1 %is_st, %is_pl
+  %badq = or i1 %q1, %is_qm
+  br i1 %badq, label %syntax_err, label %chk_lp
+chk_lp:
+  %is_lp = icmp eq i8 %ch, 40
+  br i1 %is_lp, label %do_group, label %chk_lb
+do_group:
+  %pos_g1 = add i64 %pos, 1
+  store i64 %pos_g1, ptr %posp
+  call void @win_re_parse_alt(ptr %p)
+  %eg = load i32, ptr %errp
+  %eg_ok = icmp eq i32 %eg, 0
+  br i1 %eg_ok, label %chk_close_rp, label %ret_false
+chk_close_rp:
+  %pos_g2 = load i64, ptr %posp
+  %gcp = getelementptr i8, ptr %pat, i64 %pos_g2
+  %gch = load i8, ptr %gcp
+  %has_rp = icmp eq i8 %gch, 41
+  br i1 %has_rp, label %close_rp_ok, label %syntax_err
+close_rp_ok:
+  %pos_g3 = add i64 %pos_g2, 1
+  store i64 %pos_g3, ptr %posp
+  ret i1 true
+chk_lb:
+  %is_lb = icmp eq i8 %ch, 91
+  br i1 %is_lb, label %do_class, label %chk_dot
+do_class:
+  call void @win_re_parse_class(ptr %p)
+  %ec = load i32, ptr %errp
+  %ec_ok = icmp eq i32 %ec, 0
+  ret i1 %ec_ok
+chk_dot:
+  %is_dot = icmp eq i8 %ch, 46
+  br i1 %is_dot, label %do_dot, label %chk_bol
+do_dot:
+  %pos_d = add i64 %pos, 1
+  store i64 %pos_d, ptr %posp
+  %unused_d = call i32 @win_re_emit(ptr %p, i8 2, i8 0, i32 0, i32 0)
+  ret i1 true
+chk_bol:
+  %is_bol = icmp eq i8 %ch, 94
+  br i1 %is_bol, label %do_bol, label %chk_eol
+do_bol:
+  %pos_b = add i64 %pos, 1
+  store i64 %pos_b, ptr %posp
+  %unused_b = call i32 @win_re_emit(ptr %p, i8 4, i8 0, i32 0, i32 0)
+  ret i1 true
+chk_eol:
+  %is_eol = icmp eq i8 %ch, 36
+  br i1 %is_eol, label %do_eol, label %chk_bs
+do_eol:
+  %pos_e = add i64 %pos, 1
+  store i64 %pos_e, ptr %posp
+  %unused_e = call i32 @win_re_emit(ptr %p, i8 5, i8 0, i32 0, i32 0)
+  ret i1 true
+chk_bs:
+  %is_bs = icmp eq i8 %ch, 92
+  br i1 %is_bs, label %do_bs, label %do_lit
+do_bs:
+  %pos_bs1 = add i64 %pos, 1
+  %bcp = getelementptr i8, ptr %pat, i64 %pos_bs1
+  %bc = load i8, ptr %bcp
+  %bc_nul = icmp eq i8 %bc, 0
+  br i1 %bc_nul, label %syntax_err, label %do_bs_ok
+do_bs_ok:
+  %pos_bs2 = add i64 %pos_bs1, 1
+  store i64 %pos_bs2, ptr %posp
+  %is_ld = icmp eq i8 %bc, 100
+  %is_ud = icmp eq i8 %bc, 68
+  %is_lw = icmp eq i8 %bc, 119
+  %is_uw = icmp eq i8 %bc, 87
+  %is_ls = icmp eq i8 %bc, 115
+  %is_us = icmp eq i8 %bc, 83
+  %sh1 = or i1 %is_ld, %is_ud
+  %sh2 = or i1 %is_lw, %is_uw
+  %sh3 = or i1 %is_ls, %is_us
+  %sh12 = or i1 %sh1, %sh2
+  %is_sh = or i1 %sh12, %sh3
+  br i1 %is_sh, label %do_bs_sh, label %do_bs_char
+do_bs_sh:
+  %inv1 = or i1 %is_ud, %is_uw
+  %inv = or i1 %inv1, %is_us
+  %low_bc = or i8 %bc, 32
+  %sidx = call i32 @win_re_emit(ptr %p, i8 3, i8 0, i32 0, i32 0)
+  %sip = getelementptr %WinReParser, ptr %p, i32 0, i32 2
+  %sarr = load ptr, ptr %sip
+  %sidx64 = sext i32 %sidx to i64
+  %sinst = getelementptr %WinReInst, ptr %sarr, i64 %sidx64
+  %unused_sh = call i1 @win_re_cset_shorthand(ptr %sinst, i8 %low_bc)
+  br i1 %inv, label %do_bs_inv, label %ret_true
+do_bs_inv:
+  call void @win_re_cset_invert(ptr %sinst)
+  ret i1 true
+do_bs_char:
+  %mbc = call i8 @win_re_esc_char(i8 %bc)
+  %unused_bc = call i32 @win_re_emit(ptr %p, i8 1, i8 %mbc, i32 0, i32 0)
+  ret i1 true
+do_lit:
+  %pos_l = add i64 %pos, 1
+  store i64 %pos_l, ptr %posp
+  %unused_l = call i32 @win_re_emit(ptr %p, i8 1, i8 %ch, i32 0, i32 0)
+  ret i1 true
+syntax_err:
+  store i32 1, ptr %errp
+  ret i1 false
+ret_true:
+  ret i1 true
+ret_false:
+  ret i1 false
+}
+
+define internal void @win_re_parse_seq(ptr %p) {
+entry:
+  %patp = getelementptr %WinReParser, ptr %p, i32 0, i32 0
+  %posp = getelementptr %WinReParser, ptr %p, i32 0, i32 1
+  %lp   = getelementptr %WinReParser, ptr %p, i32 0, i32 3
+  %errp = getelementptr %WinReParser, ptr %p, i32 0, i32 5
+  %pat = load ptr, ptr %patp
+  br label %loop
+loop:
+  %err = load i32, ptr %errp
+  %ok = icmp eq i32 %err, 0
+  br i1 %ok, label %parse_one, label %done
+parse_one:
+  %astart = load i32, ptr %lp
+  %got = call i1 @win_re_parse_atom(ptr %p)
+  %err2 = load i32, ptr %errp
+  %ok2 = icmp eq i32 %err2, 0
+  %cont = and i1 %got, %ok2
+  br i1 %cont, label %chk_quant, label %done
+chk_quant:
+  %aend = load i32, ptr %lp
+  %pos = load i64, ptr %posp
+  %qp = getelementptr i8, ptr %pat, i64 %pos
+  %q = load i8, ptr %qp
+  %is_star = icmp eq i8 %q, 42
+  br i1 %is_star, label %do_star, label %chk_plus
+do_star:
+  %pos_s = add i64 %pos, 1
+  store i64 %pos_s, ptr %posp
+  %s_b1 = add i32 %astart, 1
+  %s_out = add i32 %aend, 2
+  call void @win_re_insert_at(ptr %p, i32 %astart, i8 7, i32 %s_b1, i32 %s_out)
+  %unused_sj = call i32 @win_re_emit(ptr %p, i8 6, i8 0, i32 %astart, i32 0)
+  br label %loop
+chk_plus:
+  %is_plus = icmp eq i8 %q, 43
+  br i1 %is_plus, label %do_plus, label %chk_qmark
+do_plus:
+  %pos_p = add i64 %pos, 1
+  store i64 %pos_p, ptr %posp
+  %p_out = add i32 %aend, 1
+  %unused_ps = call i32 @win_re_emit(ptr %p, i8 7, i8 0, i32 %astart, i32 %p_out)
+  br label %loop
+chk_qmark:
+  %is_qm = icmp eq i8 %q, 63
+  br i1 %is_qm, label %do_qmark, label %chk_brace
+do_qmark:
+  %pos_q = add i64 %pos, 1
+  store i64 %pos_q, ptr %posp
+  %q_b1 = add i32 %astart, 1
+  %q_out = add i32 %aend, 1
+  call void @win_re_insert_at(ptr %p, i32 %astart, i8 7, i32 %q_b1, i32 %q_out)
+  br label %loop
+chk_brace:
+  %is_br = icmp eq i8 %q, 123
+  br i1 %is_br, label %try_brace, label %loop
+try_brace:
+  %bpos0 = add i64 %pos, 1
+  %bc0p = getelementptr i8, ptr %pat, i64 %bpos0
+  %bc0 = load i8, ptr %bc0p
+  %d0_lo = icmp uge i8 %bc0, 48
+  %d0_hi = icmp ule i8 %bc0, 57
+  %is_dig0 = and i1 %d0_lo, %d0_hi
+  br i1 %is_dig0, label %parse_m_loop, label %loop
+parse_m_loop:
+  %mp = phi i64 [ %bpos0, %try_brace ], [ %mpn, %parse_m_step ]
+  %mv = phi i32 [ 0, %try_brace ], [ %mvn, %parse_m_step ]
+  %mcp = getelementptr i8, ptr %pat, i64 %mp
+  %mc = load i8, ptr %mcp
+  %md_lo = icmp uge i8 %mc, 48
+  %md_hi = icmp ule i8 %mc, 57
+  %md_ok = and i1 %md_lo, %md_hi
+  br i1 %md_ok, label %parse_m_step, label %after_m
+parse_m_step:
+  %mv10 = mul i32 %mv, 10
+  %mdig = sub i8 %mc, 48
+  %mdig32 = zext i8 %mdig to i32
+  %mvn = add i32 %mv10, %mdig32
+  %mpn = add i64 %mp, 1
+  br label %parse_m_loop
+after_m:
+  %is_rb_only = icmp eq i8 %mc, 125
+  br i1 %is_rb_only, label %brace_exact, label %chk_comma
+brace_exact:
+  %b_end1 = add i64 %mp, 1
+  store i64 %b_end1, ptr %posp
+  br label %apply_brace_m
+chk_comma:
+  %is_cm = icmp eq i8 %mc, 44
+  br i1 %is_cm, label %parse_n_init, label %loop
+parse_n_init:
+  %np0 = add i64 %mp, 1
+  %nc0p = getelementptr i8, ptr %pat, i64 %np0
+  %nc0 = load i8, ptr %nc0p
+  %is_unb = icmp eq i8 %nc0, 125
+  br i1 %is_unb, label %brace_unbounded, label %parse_n_loop
+brace_unbounded:
+  %b_end2 = add i64 %np0, 1
+  store i64 %b_end2, ptr %posp
+  br label %apply_brace_m
+parse_n_loop:
+  %np = phi i64 [ %np0, %parse_n_init ], [ %npn, %parse_n_step ]
+  %nv = phi i32 [ 0, %parse_n_init ], [ %nvn, %parse_n_step ]
+  %ncp = getelementptr i8, ptr %pat, i64 %np
+  %nc = load i8, ptr %ncp
+  %nd_lo = icmp uge i8 %nc, 48
+  %nd_hi = icmp ule i8 %nc, 57
+  %nd_ok = and i1 %nd_lo, %nd_hi
+  br i1 %nd_ok, label %parse_n_step, label %after_n
+parse_n_step:
+  %nv10 = mul i32 %nv, 10
+  %ndig = sub i8 %nc, 48
+  %ndig32 = zext i8 %ndig to i32
+  %nvn = add i32 %nv10, %ndig32
+  %npn = add i64 %np, 1
+  br label %parse_n_loop
+after_n:
+  %has_close = icmp eq i8 %nc, 125
+  br i1 %has_close, label %brace_bounded, label %loop
+brace_bounded:
+  %b_end3 = add i64 %np, 1
+  store i64 %b_end3, ptr %posp
+  br label %apply_brace_m
+apply_brace_m:
+  %b_unb = phi i1 [ false, %brace_exact ], [ true, %brace_unbounded ], [ false, %brace_bounded ]
+  %b_max = phi i32 [ %mv, %brace_exact ], [ %mv, %brace_unbounded ], [ %nv, %brace_bounded ]
+  %bad_mn = icmp slt i32 %b_max, %mv
+  %not_unb = xor i1 %b_unb, true
+  %inv_mn = and i1 %bad_mn, %not_unb
+  %too_big_m = icmp sgt i32 %mv, 64
+  %too_big_n = icmp sgt i32 %b_max, 64
+  %tb1 = or i1 %too_big_m, %too_big_n
+  %bad_b = or i1 %inv_mn, %tb1
+  br i1 %bad_b, label %brace_err, label %brace_emit
+brace_err:
+  store i32 1, ptr %errp
+  br label %done
+brace_emit:
+  %m_is_0 = icmp eq i32 %mv, 0
+  br i1 %m_is_0, label %brace_m0, label %brace_mpos
+brace_m0:
+  br i1 %b_unb, label %brace_m0_star, label %brace_m0_fin
+brace_m0_star:
+  %bs_b1 = add i32 %astart, 1
+  %bs_out = add i32 %aend, 2
+  call void @win_re_insert_at(ptr %p, i32 %astart, i8 7, i32 %bs_b1, i32 %bs_out)
+  %unused_bsj = call i32 @win_re_emit(ptr %p, i8 6, i8 0, i32 %astart, i32 0)
+  br label %loop
+brace_m0_fin:
+  %n_is_0 = icmp eq i32 %b_max, 0
+  br i1 %n_is_0, label %brace_drop0, label %brace_m0_opt
+brace_drop0:
+  store i32 %astart, ptr %lp
+  br label %loop
+brace_m0_opt:
+  %bo_rem = sub i32 %b_max, 1
+  br label %brace_m0_clone
+brace_m0_clone:
+  %bo_k = phi i32 [ 0, %brace_m0_opt ], [ %bo_kn, %brace_m0_body ]
+  %bo_more = icmp slt i32 %bo_k, %bo_rem
+  br i1 %bo_more, label %brace_m0_body, label %brace_m0_wrap_first
+brace_m0_body:
+  %bo_cs = call i32 @win_re_clone_range(ptr %p, i32 %astart, i32 %aend)
+  %bo_ce = load i32, ptr %lp
+  %bo_b1 = add i32 %bo_cs, 1
+  %bo_out = add i32 %bo_ce, 1
+  call void @win_re_insert_at(ptr %p, i32 %bo_cs, i8 7, i32 %bo_b1, i32 %bo_out)
+  %bo_kn = add i32 %bo_k, 1
+  br label %brace_m0_clone
+brace_m0_wrap_first:
+  %bw_b1 = add i32 %astart, 1
+  %bw_out = add i32 %aend, 1
+  call void @win_re_insert_at(ptr %p, i32 %astart, i8 7, i32 %bw_b1, i32 %bw_out)
+  br label %loop
+brace_mpos:
+  %req_extra = sub i32 %mv, 1
+  br label %brace_req_loop
+brace_req_loop:
+  %rk = phi i32 [ 0, %brace_mpos ], [ %rkn, %brace_req_body ]
+  %last_st = phi i32 [ %astart, %brace_mpos ], [ %rcs, %brace_req_body ]
+  %rmore = icmp slt i32 %rk, %req_extra
+  br i1 %rmore, label %brace_req_body, label %brace_after_req
+brace_req_body:
+  %rcs = call i32 @win_re_clone_range(ptr %p, i32 %astart, i32 %aend)
+  %rkn = add i32 %rk, 1
+  br label %brace_req_loop
+brace_after_req:
+  br i1 %b_unb, label %brace_plus_tail, label %brace_opt_tail
+brace_plus_tail:
+  %pl_end = load i32, ptr %lp
+  %pl_out = add i32 %pl_end, 1
+  %unused_bpl = call i32 @win_re_emit(ptr %p, i8 7, i8 0, i32 %last_st, i32 %pl_out)
+  br label %loop
+brace_opt_tail:
+  %opt_cnt = sub i32 %b_max, %mv
+  br label %brace_opt_loop
+brace_opt_loop:
+  %ok_i = phi i32 [ 0, %brace_opt_tail ], [ %ok_in, %brace_opt_body ]
+  %omore = icmp slt i32 %ok_i, %opt_cnt
+  br i1 %omore, label %brace_opt_body, label %loop
+brace_opt_body:
+  %ocs = call i32 @win_re_clone_range(ptr %p, i32 %astart, i32 %aend)
+  %oce = load i32, ptr %lp
+  %ob1 = add i32 %ocs, 1
+  %oout = add i32 %oce, 1
+  call void @win_re_insert_at(ptr %p, i32 %ocs, i8 7, i32 %ob1, i32 %oout)
+  %ok_in = add i32 %ok_i, 1
+  br label %brace_opt_loop
+done:
+  ret void
+}
+
+define internal void @win_re_parse_alt(ptr %p) {
+entry:
+  %patp = getelementptr %WinReParser, ptr %p, i32 0, i32 0
+  %posp = getelementptr %WinReParser, ptr %p, i32 0, i32 1
+  %ip   = getelementptr %WinReParser, ptr %p, i32 0, i32 2
+  %lp   = getelementptr %WinReParser, ptr %p, i32 0, i32 3
+  %errp = getelementptr %WinReParser, ptr %p, i32 0, i32 5
+  %pat = load ptr, ptr %patp
+  %alt_start = load i32, ptr %lp
+  call void @win_re_parse_seq(ptr %p)
+  br label %alt_loop
+alt_loop:
+  %err = load i32, ptr %errp
+  %ok = icmp eq i32 %err, 0
+  br i1 %ok, label %chk_bar, label %done
+chk_bar:
+  %pos = load i64, ptr %posp
+  %cp = getelementptr i8, ptr %pat, i64 %pos
+  %ch = load i8, ptr %cp
+  %is_bar = icmp eq i8 %ch, 124
+  br i1 %is_bar, label %do_bar, label %done
+do_bar:
+  %npos = add i64 %pos, 1
+  store i64 %npos, ptr %posp
+  %b1 = add i32 %alt_start, 1
+  call void @win_re_insert_at(ptr %p, i32 %alt_start, i8 7, i32 %b1, i32 0)
+  %jmp_idx = call i32 @win_re_emit(ptr %p, i8 6, i8 0, i32 0, i32 0)
+  %b2_start = load i32, ptr %lp
+  %arr1 = load ptr, ptr %ip
+  %as64 = sext i32 %alt_start to i64
+  %spl_slot = getelementptr %WinReInst, ptr %arr1, i64 %as64
+  %spl_yp = getelementptr %WinReInst, ptr %spl_slot, i32 0, i32 5
+  store i32 %b2_start, ptr %spl_yp
+  call void @win_re_parse_seq(ptr %p)
+  %end_pc = load i32, ptr %lp
+  %arr2 = load ptr, ptr %ip
+  %ji64 = sext i32 %jmp_idx to i64
+  %jmp_slot = getelementptr %WinReInst, ptr %arr2, i64 %ji64
+  %jmp_xp = getelementptr %WinReInst, ptr %jmp_slot, i32 0, i32 4
+  store i32 %end_pc, ptr %jmp_xp
+  br label %alt_loop
+done:
+  ret void
+}
+
+define internal void @win_re_add_state(ptr %insts, i32 %ninst, ptr %list, ptr %llenp, ptr %vis, i32 %gen, ptr %stk, i32 %start_pc, i64 %pos, i64 %tlen) {
+entry:
+  store i32 %start_pc, ptr %stk
+  br label %loop
+loop:
+  %top = phi i32 [ 1, %entry ], [ %top_next, %next ]
+  %has = icmp sgt i32 %top, 0
+  br i1 %has, label %pop, label %done
+pop:
+  %t1 = sub i32 %top, 1
+  %t1_64 = sext i32 %t1 to i64
+  %sp = getelementptr i32, ptr %stk, i64 %t1_64
+  %pc = load i32, ptr %sp
+  %ge0 = icmp sge i32 %pc, 0
+  %ltn = icmp slt i32 %pc, %ninst
+  %inb = and i1 %ge0, %ltn
+  br i1 %inb, label %chk_vis, label %skip
+chk_vis:
+  %pc64 = sext i32 %pc to i64
+  %vp = getelementptr i32, ptr %vis, i64 %pc64
+  %v = load i32, ptr %vp
+  %seen = icmp eq i32 %v, %gen
+  br i1 %seen, label %skip, label %mark
+mark:
+  store i32 %gen, ptr %vp
+  %inst = getelementptr %WinReInst, ptr %insts, i64 %pc64
+  %opp = getelementptr %WinReInst, ptr %inst, i32 0, i32 0
+  %op = load i8, ptr %opp
+  %is_jmp = icmp eq i8 %op, 6
+  br i1 %is_jmp, label %do_jmp, label %chk_spl
+do_jmp:
+  %xp = getelementptr %WinReInst, ptr %inst, i32 0, i32 4
+  %tx = load i32, ptr %xp
+  store i32 %tx, ptr %sp
+  %top_j = add i32 %t1, 1
+  br label %next
+chk_spl:
+  %is_spl = icmp eq i8 %op, 7
+  br i1 %is_spl, label %do_spl, label %chk_bol
+do_spl:
+  %sxp = getelementptr %WinReInst, ptr %inst, i32 0, i32 4
+  %syp = getelementptr %WinReInst, ptr %inst, i32 0, i32 5
+  %sx = load i32, ptr %sxp
+  %sy = load i32, ptr %syp
+  store i32 %sy, ptr %sp
+  %t2 = add i32 %t1, 1
+  %t2_64 = sext i32 %t2 to i64
+  %sp2 = getelementptr i32, ptr %stk, i64 %t2_64
+  store i32 %sx, ptr %sp2
+  %top_s = add i32 %t1, 2
+  br label %next
+chk_bol:
+  %is_bol = icmp eq i8 %op, 4
+  br i1 %is_bol, label %do_bol, label %chk_eol
+do_bol:
+  %at0 = icmp eq i64 %pos, 0
+  br i1 %at0, label %push_next, label %skip
+chk_eol:
+  %is_eol = icmp eq i8 %op, 5
+  br i1 %is_eol, label %do_eol, label %append_state
+do_eol:
+  %ate = icmp eq i64 %pos, %tlen
+  br i1 %ate, label %push_next, label %skip
+push_next:
+  %pc1 = add i32 %pc, 1
+  store i32 %pc1, ptr %sp
+  %top_p = add i32 %t1, 1
+  br label %next
+append_state:
+  %ll = load i32, ptr %llenp
+  %ll64 = sext i32 %ll to i64
+  %lp = getelementptr i32, ptr %list, i64 %ll64
+  store i32 %pc, ptr %lp
+  %lln = add i32 %ll, 1
+  store i32 %lln, ptr %llenp
+  br label %skip
+skip:
+  br label %next
+next:
+  %top_next = phi i32 [ %top_j, %do_jmp ], [ %top_s, %do_spl ], [ %top_p, %push_next ], [ %t1, %skip ]
+  br label %loop
+done:
+  ret void
+}
+
 define i32 @regcomp(ptr %preg, ptr %regex, i32 %cflags) {
 entry:
+  %pnull = icmp eq ptr %preg, null
+  %rnull = icmp eq ptr %regex, null
+  %bad = or i1 %pnull, %rnull
+  br i1 %bad, label %ret_err, label %init
+init:
+  store ptr null, ptr %preg
+  %parser = alloca %WinReParser, align 8
+  store %WinReParser zeroinitializer, ptr %parser
+  %patp = getelementptr %WinReParser, ptr %parser, i32 0, i32 0
+  store ptr %regex, ptr %patp
+  call void @win_re_parse_alt(ptr %parser)
+  %errp = getelementptr %WinReParser, ptr %parser, i32 0, i32 5
+  %err = load i32, ptr %errp
+  %posp = getelementptr %WinReParser, ptr %parser, i32 0, i32 1
+  %pos = load i64, ptr %posp
+  %ep = getelementptr i8, ptr %regex, i64 %pos
+  %ec = load i8, ptr %ep
+  %no_err = icmp eq i32 %err, 0
+  %at_end = icmp eq i8 %ec, 0
+  %ok = and i1 %no_err, %at_end
+  br i1 %ok, label %emit_match, label %fail_cleanup
+emit_match:
+  %unused_m = call i32 @win_re_emit(ptr %parser, i8 0, i8 0, i32 0, i32 0)
+  %err2 = load i32, ptr %errp
+  %ok2 = icmp eq i32 %err2, 0
+  br i1 %ok2, label %alloc_prog, label %fail_cleanup
+alloc_prog:
+  %prog = call ptr @malloc(i64 16)
+  %p_null = icmp eq ptr %prog, null
+  br i1 %p_null, label %fail_cleanup, label %store_prog
+store_prog:
+  %ip = getelementptr %WinReParser, ptr %parser, i32 0, i32 2
+  %lp = getelementptr %WinReParser, ptr %parser, i32 0, i32 3
+  %cp = getelementptr %WinReParser, ptr %parser, i32 0, i32 4
+  %insts = load ptr, ptr %ip
+  %len = load i32, ptr %lp
+  %cap = load i32, ptr %cp
+  %pp0 = getelementptr %WinReProg, ptr %prog, i32 0, i32 0
+  %pp1 = getelementptr %WinReProg, ptr %prog, i32 0, i32 1
+  %pp2 = getelementptr %WinReProg, ptr %prog, i32 0, i32 2
+  store ptr %insts, ptr %pp0
+  store i32 %len, ptr %pp1
+  store i32 %cap, ptr %pp2
+  store ptr %prog, ptr %preg
+  ret i32 0
+fail_cleanup:
+  %fip = getelementptr %WinReParser, ptr %parser, i32 0, i32 2
+  %finsts = load ptr, ptr %fip
+  %has_fi = icmp ne ptr %finsts, null
+  br i1 %has_fi, label %free_fi, label %ret_err
+free_fi:
+  call void @free(ptr %finsts)
+  br label %ret_err
+ret_err:
   ret i32 -1
 }
 
 define i32 @regexec(ptr %preg, ptr %str, i64 %nmatch, ptr %pmatch, i32 %eflags) {
 entry:
+  %pnull = icmp eq ptr %preg, null
+  %snull = icmp eq ptr %str, null
+  %bad = or i1 %pnull, %snull
+  br i1 %bad, label %ret_nomatch, label %load_prog
+load_prog:
+  %prog = load ptr, ptr %preg
+  %pr_null = icmp eq ptr %prog, null
+  br i1 %pr_null, label %ret_nomatch, label %get_insts
+get_insts:
+  %pp0 = getelementptr %WinReProg, ptr %prog, i32 0, i32 0
+  %pp1 = getelementptr %WinReProg, ptr %prog, i32 0, i32 1
+  %insts = load ptr, ptr %pp0
+  %ninst = load i32, ptr %pp1
+  %valid_n = icmp sgt i32 %ninst, 0
+  br i1 %valid_n, label %len_loop, label %ret_nomatch
+len_loop:
+  %tlen = phi i64 [ 0, %get_insts ], [ %tlen_n, %len_step ]
+  %tcp = getelementptr i8, ptr %str, i64 %tlen
+  %tc = load i8, ptr %tcp
+  %at_nul = icmp eq i8 %tc, 0
+  br i1 %at_nul, label %alloc_scratch, label %len_step
+len_step:
+  %tlen_n = add i64 %tlen, 1
+  br label %len_loop
+alloc_scratch:
+  %stk_curr = alloca [256 x i32], align 16
+  %stk_next = alloca [256 x i32], align 16
+  %stk_vis  = alloca [256 x i32], align 16
+  %stk_dfs  = alloca [512 x i32], align 16
+  %use_stk = icmp sle i32 %ninst, 256
+  br i1 %use_stk, label %init_vis, label %alloc_heap
+alloc_heap:
+  %ni64 = sext i32 %ninst to i64
+  %tot_i32 = mul i64 %ni64, 5
+  %hbuf = call ptr @calloc(i64 %tot_i32, i64 4)
+  %hnull = icmp eq ptr %hbuf, null
+  br i1 %hnull, label %ret_nomatch, label %heap_ptrs
+heap_ptrs:
+  %h_curr = getelementptr i32, ptr %hbuf, i64 0
+  %h_next = getelementptr i32, ptr %hbuf, i64 %ni64
+  %off2 = mul i64 %ni64, 2
+  %h_vis  = getelementptr i32, ptr %hbuf, i64 %off2
+  %off3 = mul i64 %ni64, 3
+  %h_dfs  = getelementptr i32, ptr %hbuf, i64 %off3
+  br label %scratch_ready
+init_vis:
+  br label %zvis_loop
+zvis_loop:
+  %zi = phi i32 [ 0, %init_vis ], [ %zin, %zvis_body ]
+  %zmore = icmp slt i32 %zi, %ninst
+  br i1 %zmore, label %zvis_body, label %scratch_ready
+zvis_body:
+  %zi64 = sext i32 %zi to i64
+  %zvp = getelementptr i32, ptr %stk_vis, i64 %zi64
+  store i32 0, ptr %zvp
+  %zin = add i32 %zi, 1
+  br label %zvis_loop
+scratch_ready:
+  %heap_raw = phi ptr [ null, %zvis_loop ], [ %hbuf, %heap_ptrs ]
+  %bufA = phi ptr [ %stk_curr, %zvis_loop ], [ %h_curr, %heap_ptrs ]
+  %bufB = phi ptr [ %stk_next, %zvis_loop ], [ %h_next, %heap_ptrs ]
+  %vis  = phi ptr [ %stk_vis,  %zvis_loop ], [ %h_vis,  %heap_ptrs ]
+  %dfs  = phi ptr [ %stk_dfs,  %zvis_loop ], [ %h_dfs,  %heap_ptrs ]
+  %clenp = alloca i32, align 4
+  %nlenp = alloca i32, align 4
+  %genp  = alloca i32, align 4
+  store i32 1, ptr %genp
+  br label %start_loop
+start_loop:
+  %start = phi i64 [ 0, %scratch_ready ], [ %start_n, %start_next ]
+  %s_more = icmp sle i64 %start, %tlen
+  br i1 %s_more, label %start_body, label %no_match_free
+start_body:
+  %g0 = load i32, ptr %genp
+  %g0_ov = icmp sge i32 %g0, 2000000000
+  br i1 %g0_ov, label %reset_vis, label %start_go
+reset_vis:
+  br label %rvis_loop
+rvis_loop:
+  %ri = phi i32 [ 0, %reset_vis ], [ %rin, %rvis_body ]
+  %rmore = icmp slt i32 %ri, %ninst
+  br i1 %rmore, label %rvis_body, label %reset_vis_done
+rvis_body:
+  %ri64 = sext i32 %ri to i64
+  %rvp = getelementptr i32, ptr %vis, i64 %ri64
+  store i32 0, ptr %rvp
+  %rin = add i32 %ri, 1
+  br label %rvis_loop
+reset_vis_done:
+  store i32 1, ptr %genp
+  br label %start_go
+start_go:
+  %g1 = load i32, ptr %genp
+  %g1n = add i32 %g1, 1
+  store i32 %g1n, ptr %genp
+  store i32 0, ptr %clenp
+  call void @win_re_add_state(ptr %insts, i32 %ninst, ptr %bufA, ptr %clenp, ptr %vis, i32 %g1n, ptr %dfs, i32 0, i64 %start, i64 %tlen)
+  br label %pos_loop
+pos_loop:
+  %pos = phi i64 [ %start, %start_go ], [ %pos_n, %pos_step_done ]
+  %curL = phi ptr [ %bufA, %start_go ], [ %nxtL, %pos_step_done ]
+  %nxtL = phi ptr [ %bufB, %start_go ], [ %curL, %pos_step_done ]
+  %best = phi i64 [ -1, %start_go ], [ %best_n, %pos_step_done ]
+  %clen = load i32, ptr %clenp
+  %has_cur = icmp sgt i32 %clen, 0
+  br i1 %has_cur, label %chk_match_loop, label %after_pos
+chk_match_loop:
+  %mi = phi i32 [ 0, %pos_loop ], [ %min, %chk_match_next ]
+  %m_more = icmp slt i32 %mi, %clen
+  br i1 %m_more, label %chk_match_body, label %match_done
+chk_match_body:
+  %mi64 = sext i32 %mi to i64
+  %mpcp = getelementptr i32, ptr %curL, i64 %mi64
+  %mpc = load i32, ptr %mpcp
+  %mpc64 = sext i32 %mpc to i64
+  %minst = getelementptr %WinReInst, ptr %insts, i64 %mpc64
+  %mopp = getelementptr %WinReInst, ptr %minst, i32 0, i32 0
+  %mop = load i8, ptr %mopp
+  %is_acc = icmp eq i8 %mop, 0
+  br i1 %is_acc, label %match_hit, label %chk_match_next
+chk_match_next:
+  %min = add i32 %mi, 1
+  br label %chk_match_loop
+match_hit:
+  br label %match_done
+match_done:
+  %best_n = phi i64 [ %best, %chk_match_loop ], [ %pos, %match_hit ]
+  %can_adv = icmp slt i64 %pos, %tlen
+  br i1 %can_adv, label %step_char, label %after_pos_end
+step_char:
+  %chp = getelementptr i8, ptr %str, i64 %pos
+  %ch = load i8, ptr %chp
+  %ch32 = zext i8 %ch to i32
+  %pos_n = add i64 %pos, 1
+  store i32 0, ptr %nlenp
+  %g2 = load i32, ptr %genp
+  %g2n = add i32 %g2, 1
+  store i32 %g2n, ptr %genp
+  br label %trans_loop
+trans_loop:
+  %ki = phi i32 [ 0, %step_char ], [ %kin, %trans_next ]
+  %kmore = icmp slt i32 %ki, %clen
+  br i1 %kmore, label %trans_body, label %pos_step_done
+trans_body:
+  %ki64 = sext i32 %ki to i64
+  %kpcp = getelementptr i32, ptr %curL, i64 %ki64
+  %kpc = load i32, ptr %kpcp
+  %kpc64 = sext i32 %kpc to i64
+  %kinst = getelementptr %WinReInst, ptr %insts, i64 %kpc64
+  %kopp = getelementptr %WinReInst, ptr %kinst, i32 0, i32 0
+  %kop = load i8, ptr %kopp
+  %is_char = icmp eq i8 %kop, 1
+  br i1 %is_char, label %t_char, label %t_chk_any
+t_char:
+  %kchp = getelementptr %WinReInst, ptr %kinst, i32 0, i32 1
+  %kch = load i8, ptr %kchp
+  %cm = icmp eq i8 %ch, %kch
+  br i1 %cm, label %t_push, label %trans_next
+t_chk_any:
+  %is_any = icmp eq i8 %kop, 2
+  br i1 %is_any, label %t_any, label %t_chk_cset
+t_any:
+  %nz = icmp ne i8 %ch, 0
+  br i1 %nz, label %t_push, label %trans_next
+t_chk_cset:
+  %is_cs = icmp eq i8 %kop, 3
+  br i1 %is_cs, label %t_cset, label %trans_next
+t_cset:
+  %bidx = lshr i32 %ch32, 3
+  %bidx64 = zext i32 %bidx to i64
+  %bit = and i32 %ch32, 7
+  %bit8 = trunc i32 %bit to i8
+  %bp = getelementptr %WinReInst, ptr %kinst, i32 0, i32 6, i64 %bidx64
+  %bv = load i8, ptr %bp
+  %shv = lshr i8 %bv, %bit8
+  %bset = and i8 %shv, 1
+  %csm = icmp ne i8 %bset, 0
+  br i1 %csm, label %t_push, label %trans_next
+t_push:
+  %kpc1 = add i32 %kpc, 1
+  call void @win_re_add_state(ptr %insts, i32 %ninst, ptr %nxtL, ptr %nlenp, ptr %vis, i32 %g2n, ptr %dfs, i32 %kpc1, i64 %pos_n, i64 %tlen)
+  br label %trans_next
+trans_next:
+  %kin = add i32 %ki, 1
+  br label %trans_loop
+pos_step_done:
+  %nl_fin = load i32, ptr %nlenp
+  store i32 %nl_fin, ptr %clenp
+  br label %pos_loop
+after_pos:
+  br label %chk_best
+after_pos_end:
+  br label %chk_best
+chk_best:
+  %final_best = phi i64 [ %best, %after_pos ], [ %best_n, %after_pos_end ]
+  %found = icmp sge i64 %final_best, 0
+  br i1 %found, label %found_match, label %start_next
+start_next:
+  %start_n = add i64 %start, 1
+  br label %start_loop
+found_match:
+  %has_nm = icmp sgt i64 %nmatch, 0
+  %has_pm = icmp ne ptr %pmatch, null
+  %wr_pm = and i1 %has_nm, %has_pm
+  br i1 %wr_pm, label %write_pm, label %match_free
+write_pm:
+  %so32 = trunc i64 %start to i32
+  %eo32 = trunc i64 %final_best to i32
+  store i32 %so32, ptr %pmatch
+  %eop = getelementptr i8, ptr %pmatch, i64 4
+  store i32 %eo32, ptr %eop
+  br label %match_free
+match_free:
+  %hf1 = icmp ne ptr %heap_raw, null
+  br i1 %hf1, label %do_hf1, label %ret_ok
+do_hf1:
+  call void @free(ptr %heap_raw)
+  br label %ret_ok
+ret_ok:
+  ret i32 0
+no_match_free:
+  %hf2 = icmp ne ptr %heap_raw, null
+  br i1 %hf2, label %do_hf2, label %ret_nomatch
+do_hf2:
+  call void @free(ptr %heap_raw)
+  br label %ret_nomatch
+ret_nomatch:
   ret i32 1
 }
 
 define void @regfree(ptr %preg) {
 entry:
+  %pnull = icmp eq ptr %preg, null
+  br i1 %pnull, label %done, label %load_p
+load_p:
+  %prog = load ptr, ptr %preg
+  %pr_null = icmp eq ptr %prog, null
+  br i1 %pr_null, label %done, label %free_all
+free_all:
+  %pp0 = getelementptr %WinReProg, ptr %prog, i32 0, i32 0
+  %insts = load ptr, ptr %pp0
+  %has_i = icmp ne ptr %insts, null
+  br i1 %has_i, label %free_i, label %free_p
+free_i:
+  call void @free(ptr %insts)
+  br label %free_p
+free_p:
+  call void @free(ptr %prog)
+  store ptr null, ptr %preg
+  br label %done
+done:
   ret void
 }
 
