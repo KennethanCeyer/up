@@ -1506,8 +1506,65 @@ class Codegen {
             this.emit(r + " = icmp ne ptr " + p + ", null")
             return r
         }
+        if lty == "{ i8, i64 }" {
+            tg = this.nextTmp()
+            py = this.nextTmp()
+            tz = this.nextTmp()
+            pz = this.nextTmp()
+            this.emit(tg + " = extractvalue { i8, i64 } " + val + ", 0")
+            this.emit(py + " = extractvalue { i8, i64 } " + val + ", 1")
+            this.emit(tz + " = icmp ne i8 " + tg + ", 0")
+            this.emit(pz + " = icmp ne i64 " + py + ", 0")
+            this.emit(r + " = or i1 " + tz + ", " + pz)
+            return r
+        }
         this.emit(r + " = icmp ne i64 " + val + ", 0")
         return r
+    }
+
+    func emitCondBool(exprId: int) -> str {
+        cv = this.emitExpr(exprId)
+        ct = this.lastType
+        hasFlag = this.lastOptHasVal
+        u = this.tc.stripFrozen(ct)
+        if u == "bool" { return cv }
+        if u == "nil" { return "false" }
+        if u.endsWith("?") {
+            if hasFlag != "" && this.isPrimTy(this.stripOpt(u)) {
+                return hasFlag
+            }
+            return this.emitIsNonNil(cv, this.llvmTy(u))
+        }
+        return cv
+    }
+
+    func cgCondNonNilNarrowVar(condId: int, onThen: bool) -> str {
+        if condId < 0 || condId >= len(this.p.nodes) { return "" }
+        cn = this.p.nodes[condId]
+        if onThen && cn.kind == NodeKind.Ident {
+            if this.isVarActive(cn.s1) {
+                curT = this.tc.stripFrozen(this.varTypes[cn.s1])
+                if curT.endsWith("?") && this.stripOpt(curT) != "bool" {
+                    return cn.s1
+                }
+            }
+            return ""
+        }
+        if cn.kind == NodeKind.Binary && cn.a >= 0 && cn.b >= 0 {
+            wantOp = TokKind.Ne
+            if !onThen { wantOp = TokKind.Eq }
+            if cn.i1 == wantOp {
+                ln = this.p.nodes[cn.a]
+                rn = this.p.nodes[cn.b]
+                if ln.kind == NodeKind.Ident && rn.kind == NodeKind.NilLit && this.isVarActive(ln.s1) {
+                    if this.tc.stripFrozen(this.varTypes[ln.s1]).endsWith("?") { return ln.s1 }
+                }
+                if rn.kind == NodeKind.Ident && ln.kind == NodeKind.NilLit && this.isVarActive(rn.s1) {
+                    if this.tc.stripFrozen(this.varTypes[rn.s1]).endsWith("?") { return rn.s1 }
+                }
+            }
+        }
+        return ""
     }
 
     func emitPackUnion(val: str, srcTy: str, dstUnionTy: str) -> str {
@@ -5800,7 +5857,7 @@ entry:
         }
         # `if`
         if n.kind == NodeKind.IfStmt {
-            cond = this.emitExpr(n.a)
+            cond = this.emitCondBool(n.a)
             lThen = this.nextLbl("then")
             lElse = this.nextLbl("else")
             lEnd = this.nextLbl("endif")
@@ -5842,6 +5899,13 @@ entry:
                             this.varTypes[narrowVar] = cnIf.s1
                         }
                     }
+                } else {
+                    nnIf = this.cgCondNonNilNarrowVar(n.a, true)
+                    if nnIf != "" && !this.tc.stmtAssignsVar(n.b, nnIf) {
+                        narrowVar = nnIf
+                        prevNarrowTy = this.varTypes[nnIf]
+                        this.varTypes[narrowVar] = this.tc.stripOpt(prevNarrowTy)
+                    }
                 }
             }
             this.emitScopedBlock(n.b)
@@ -5857,10 +5921,23 @@ entry:
             if n.c >= 0 {
                 this.body.append(lElse + ":\n")
                 this.terminated = false
+                eNarrowVar = ""
+                ePrevNarrowTy = ""
+                if n.a >= 0 {
+                    nnElse = this.cgCondNonNilNarrowVar(n.a, false)
+                    if nnElse != "" && !this.tc.stmtAssignsVar(n.c, nnElse) {
+                        eNarrowVar = nnElse
+                        ePrevNarrowTy = this.varTypes[nnElse]
+                        this.varTypes[eNarrowVar] = this.tc.stripOpt(ePrevNarrowTy)
+                    }
+                }
                 if this.p.nodes[n.c].kind == NodeKind.Block {
                     this.emitScopedBlock(n.c)
                 } else {
                     this.emitStmt(n.c)
+                }
+                if eNarrowVar != "" {
+                    this.varTypes[eNarrowVar] = ePrevNarrowTy
                 }
                 elseTerm = this.terminated
                 if !elseTerm { this.emit("br label %" + lEnd) }
@@ -6008,7 +6085,7 @@ entry:
             this.emit("br label %" + lc)
             this.body.append(lc + ":\n")
             this.terminated = false
-            cond = this.emitExpr(n.a)
+            cond = this.emitCondBool(n.a)
             this.emit("br i1 " + cond + ", label %" + lb + ", label %" + le)
             this.body.append(lb + ":\n")
             this.terminated = false
@@ -7001,7 +7078,14 @@ entry:
             if this.tc.constNodes.has(n.s1) {
                 cv = this.emitExpr(this.tc.constNodes[n.s1])
                 ct = this.tc.constTypes[n.s1]
-                cv = this.coerceToLlvm(cv, this.lastType, this.llvmTy(ct))
+                srcT = this.lastType
+                srcHas = this.lastOptHasVal
+                cv = this.coerceToLlvm(cv, srcT, this.llvmTy(ct))
+                if ct.endsWith("?") && this.isPrimTy(this.stripOpt(ct)) {
+                    if srcT == "nil" { this.lastOptHasVal = "false" }
+                    else if srcHas != "" { this.lastOptHasVal = srcHas }
+                    else if !srcT.endsWith("?") { this.lastOptHasVal = "true" }
+                }
                 this.lastType = ct
                 return cv
             }
@@ -7502,7 +7586,7 @@ entry:
         }
         # Ternary conditional: cond ? thenExpr : elseExpr (short-circuiting)
         if n.kind == NodeKind.Ternary {
-            cv = this.emitExpr(n.a)
+            cv = this.emitCondBool(n.a)
             lThen = this.nextLbl("ter_then")
             lElse = this.nextLbl("ter_else")
             lThenFin = this.nextLbl("ter_tfin")
@@ -7511,13 +7595,74 @@ entry:
             this.emit("br i1 " + cv + ", label %" + lThen + ", label %" + lElse)
             this.body.append(lThen + ":\n")
             if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
+            tNarrowVar = ""
+            tPrevNarrowTy = ""
+            tPrevNarrowPtr = ""
+            if n.a >= 0 {
+                cnT = this.p.nodes[n.a]
+                if cnT.kind == NodeKind.IsExpr && cnT.a >= 0 {
+                    vnT = this.p.nodes[cnT.a]
+                    if vnT.kind == NodeKind.Ident && this.isVarActive(vnT.s1) {
+                        curTT = this.varTypes[vnT.s1]
+                        curBT = this.stripOpt(this.tc.stripFrozen(curTT))
+                        tgtBT = this.stripOpt(this.tc.stripFrozen(cnT.s1))
+                        canNT = (this.tc.clsIds.has(curBT) && this.tc.clsIds.has(tgtBT) && this.tc.isSubclass(tgtBT, curBT)) || (curTT.endsWith("?") && curBT == tgtBT) || (this.tc.isClassOnlyUnion(curBT) && this.tc.unionMemberIdx(curBT, tgtBT) >= 0)
+                        if canNT {
+                            tNarrowVar = vnT.s1
+                            tPrevNarrowTy = curTT
+                            this.varTypes[tNarrowVar] = cnT.s1
+                        } else if this.tc.isTaggedUnion(curBT) && this.tc.unionMemberIdx(curBT, tgtBT) >= 0 {
+                            tNarrowVar = vnT.s1
+                            tPrevNarrowTy = curTT
+                            tPrevNarrowPtr = this.varPtrs[tNarrowVar]
+                            rawUT = this.nextTmp()
+                            this.emit(rawUT + " = load { i8, i64 }, ptr " + tPrevNarrowPtr)
+                            unpT = this.emitUnpackUnion(rawUT, cnT.s1)
+                            nSlotT = this.nextTmp()
+                            nLlvmT = this.llvmTy(cnT.s1)
+                            this.emitAlloca(nSlotT + " = alloca " + nLlvmT)
+                            this.emit("store " + nLlvmT + " " + unpT + ", ptr " + nSlotT)
+                            this.varPtrs[tNarrowVar] = nSlotT
+                            this.varTypes[tNarrowVar] = cnT.s1
+                        }
+                    }
+                } else {
+                    nnT = this.cgCondNonNilNarrowVar(n.a, true)
+                    if nnT != "" {
+                        tNarrowVar = nnT
+                        tPrevNarrowTy = this.varTypes[nnT]
+                        this.varTypes[tNarrowVar] = this.tc.stripOpt(tPrevNarrowTy)
+                    }
+                }
+            }
             tv = this.emitExpr(n.b)
             tt = this.lastType
+            tOptHas = this.lastOptHasVal
+            if tNarrowVar != "" {
+                this.varTypes[tNarrowVar] = tPrevNarrowTy
+                if tPrevNarrowPtr != "" {
+                    this.varPtrs[tNarrowVar] = tPrevNarrowPtr
+                }
+            }
             this.emit("br label %" + lThenFin)
             this.body.append(lElse + ":\n")
             if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
+            eNarrowVar = ""
+            ePrevNarrowTy = ""
+            if n.a >= 0 {
+                nnET = this.cgCondNonNilNarrowVar(n.a, false)
+                if nnET != "" {
+                    eNarrowVar = nnET
+                    ePrevNarrowTy = this.varTypes[nnET]
+                    this.varTypes[eNarrowVar] = this.tc.stripOpt(ePrevNarrowTy)
+                }
+            }
             ev = this.emitExpr(n.c)
             et = this.lastType
+            eOptHas = this.lastOptHasVal
+            if eNarrowVar != "" {
+                this.varTypes[eNarrowVar] = ePrevNarrowTy
+            }
             this.emit("br label %" + lElseFin)
             resTy = tt
             if tt == "nil" && et == "nil" { resTy = "nil" }
@@ -7536,20 +7681,45 @@ entry:
                 this.lastType = "nil"
                 return "0"
             }
+            trackPrimOpt = resTy.endsWith("?") && this.isPrimTy(this.stripOpt(resTy))
             resP = this.nextTmp()
             this.emitAlloca(resP + " = alloca " + resLlvm)
+            hasP = ""
+            if trackPrimOpt {
+                hasP = this.nextTmp()
+                this.emitAlloca(hasP + " = alloca i1")
+            }
             this.body.append(lThenFin + ":\n")
             tv2 = this.coerceToLlvm(tv, tt, resLlvm)
             this.emit("store " + resLlvm + " " + tv2 + ", ptr " + resP)
+            if trackPrimOpt {
+                thv = "true"
+                if tt == "nil" { thv = "false" }
+                else if tOptHas != "" { thv = tOptHas }
+                else if tt.endsWith("?") { thv = this.emitIsNonNil(tv, this.llvmTy(tt)) }
+                this.emit("store i1 " + thv + ", ptr " + hasP)
+            }
             this.emit("br label %" + lEnd)
             this.body.append(lElseFin + ":\n")
             ev2 = this.coerceToLlvm(ev, et, resLlvm)
             this.emit("store " + resLlvm + " " + ev2 + ", ptr " + resP)
+            if trackPrimOpt {
+                ehv = "true"
+                if et == "nil" { ehv = "false" }
+                else if eOptHas != "" { ehv = eOptHas }
+                else if et.endsWith("?") { ehv = this.emitIsNonNil(ev, this.llvmTy(et)) }
+                this.emit("store i1 " + ehv + ", ptr " + hasP)
+            }
             this.emit("br label %" + lEnd)
             this.body.append(lEnd + ":\n")
             if this.curFuncReadOnly && len(this.roDerefCache) > 0 { this.roDerefCache = Map<str, str>() }
             out = this.nextTmp()
             this.emit(out + " = load " + resLlvm + ", ptr " + resP)
+            if trackPrimOpt {
+                hvT = this.nextTmp()
+                this.emit(hvT + " = load i1, ptr " + hasP)
+                this.lastOptHasVal = hvT
+            }
             this.lastType = resTy
             return out
         }

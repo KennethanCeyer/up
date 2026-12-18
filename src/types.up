@@ -1357,6 +1357,124 @@ class TypeChecker {
         return t
     }
 
+    func checkCondType(condTy: str, nd: Node, allowNullable: bool, ctx: str) -> nil {
+        if condTy == "" || condTy == "unknown" || condTy == "?" { return }
+        u = this.stripFrozen(condTy)
+        if u == "bool" { return }
+        if allowNullable {
+            if u == "nil" { return }
+            if u.endsWith("?") {
+                base = this.stripOpt(this.stripFrozen(u))
+                if base == "bool" {
+                    this.addErrNode(
+                        "E_TYPE_MISMATCH",
+                        ctx + " condition of type " + condTy + " is ambiguous",
+                        "bool? is ambiguous between null-check and boolean value; use `!= nil` to check presence or `== true` / `?: false` to test the boolean value",
+                        nd
+                    )
+                    return
+                }
+                return
+            }
+            hp = "no implicit truthy/falsy conversion; use a bool expression or nullable T?"
+            if upIsIntType(u) || upIsFloatType(u) {
+                hp = "no implicit truthy/falsy conversion; compare explicitly (e.g. `!= 0`)"
+            } else if u == "str" || u == "StrSpan" {
+                hp = "no implicit truthy/falsy conversion; compare explicitly (e.g. `!= \"\"` or `len(...) > 0`)"
+            } else if u.startsWith("List<") || u.startsWith("Array[") || u.startsWith("Map<") || u.startsWith("Set<") || u.startsWith("Span<") {
+                hp = "no implicit truthy/falsy conversion; compare explicitly (e.g. `len(...) > 0`)"
+            }
+            this.addErrNode("E_TYPE_MISMATCH", ctx + " condition must be bool or nullable T?, got " + condTy, hp, nd)
+            return
+        }
+        hp2 = "no implicit truthy/falsy conversion; use a bool expression"
+        if u.endsWith("?") {
+            base2 = this.stripOpt(this.stripFrozen(u))
+            if base2 == "bool" {
+                hp2 = "unwrap bool? explicitly (e.g. `== true`, `?: false`, or `!= nil`)"
+            } else {
+                hp2 = "compare nullable explicitly (e.g. `!= nil` or `== nil`)"
+            }
+        } else if upIsIntType(u) || upIsFloatType(u) {
+            hp2 = "no implicit truthy/falsy conversion; compare explicitly (e.g. `!= 0`)"
+        } else if u == "str" || u == "StrSpan" {
+            hp2 = "no implicit truthy/falsy conversion; compare explicitly (e.g. `!= \"\"` or `len(...) > 0`)"
+        } else if u.startsWith("List<") || u.startsWith("Array[") || u.startsWith("Map<") || u.startsWith("Set<") || u.startsWith("Span<") {
+            hp2 = "no implicit truthy/falsy conversion; compare explicitly (e.g. `len(...) > 0`)"
+        }
+        this.addErrNode("E_TYPE_MISMATCH", ctx + " operand must be bool, got " + condTy, hp2, nd)
+    }
+
+    func stmtAssignsVar(id: int, vname: str) -> bool {
+        if id < 0 || id >= len(this.p.nodes) { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.VarAssign && n.s1 == vname { return true }
+        if n.kind == NodeKind.MultiAssign {
+            for i in range(len(n.slist)) {
+                if n.slist[i] == vname { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if this.stmtAssignsVar(n.kids[i], vname) { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.IfStmt {
+            return this.stmtAssignsVar(n.b, vname) || this.stmtAssignsVar(n.c, vname)
+        }
+        if n.kind == NodeKind.WhileStmt || n.kind == NodeKind.WithStmt {
+            return this.stmtAssignsVar(n.b, vname)
+        }
+        if n.kind == NodeKind.ForStmt {
+            return this.stmtAssignsVar(n.c, vname)
+        }
+        if n.kind == NodeKind.TryCatch {
+            return this.stmtAssignsVar(n.a, vname) || this.stmtAssignsVar(n.b, vname) || this.stmtAssignsVar(n.c, vname)
+        }
+        if n.kind == NodeKind.MatchStmt {
+            for i in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[i]]
+                if this.stmtAssignsVar(arm.a, vname) { return true }
+            }
+            return false
+        }
+        if n.kind == NodeKind.OutStmt && n.i1 == 1 {
+            return this.stmtAssignsVar(n.a, vname)
+        }
+        return false
+    }
+
+    func condNonNilNarrowVar(condId: int, onThen: bool) -> str {
+        if condId < 0 || condId >= len(this.p.nodes) { return "" }
+        cn = this.p.nodes[condId]
+        if onThen && cn.kind == NodeKind.Ident {
+            if this.isVarActive(cn.s1) {
+                curT = this.stripFrozen(this.vars[cn.s1])
+                if curT.endsWith("?") && this.stripOpt(curT) != "bool" {
+                    return cn.s1
+                }
+            }
+            return ""
+        }
+        if cn.kind == NodeKind.Binary && cn.a >= 0 && cn.b >= 0 {
+            wantOp = TokKind.Ne
+            if !onThen { wantOp = TokKind.Eq }
+            if cn.i1 == wantOp {
+                ln = this.p.nodes[cn.a]
+                rn = this.p.nodes[cn.b]
+                if ln.kind == NodeKind.Ident && rn.kind == NodeKind.NilLit && this.isVarActive(ln.s1) {
+                    if this.stripFrozen(this.vars[ln.s1]).endsWith("?") { return ln.s1 }
+                }
+                if rn.kind == NodeKind.Ident && ln.kind == NodeKind.NilLit && this.isVarActive(rn.s1) {
+                    if this.stripFrozen(this.vars[rn.s1]).endsWith("?") { return rn.s1 }
+                }
+            }
+        }
+        return ""
+    }
+
     func normalizeEnumType(t: str) -> str {
         if this.enumIsStr.has(t) {
             if this.enumIsStr[t] == 1 { return "str" }
@@ -3251,7 +3369,8 @@ class TypeChecker {
             return
         }
         if n.kind == NodeKind.IfStmt {
-            this.inferExpr(n.a)
+            condT = this.inferExpr(n.a)
+            if n.a >= 0 { this.checkCondType(condT, this.p.nodes[n.a], true, "if") }
             narrowVar = ""
             prevVarTy = ""
             if n.a >= 0 {
@@ -3269,17 +3388,40 @@ class TypeChecker {
                             this.vars[narrowVar] = cn.s1
                         }
                     }
+                } else {
+                    nnV = this.condNonNilNarrowVar(n.a, true)
+                    if nnV != "" && !this.stmtAssignsVar(n.b, nnV) {
+                        narrowVar = nnV
+                        prevVarTy = this.vars[nnV]
+                        this.vars[narrowVar] = this.stripOpt(prevVarTy)
+                    }
                 }
             }
             this.checkStmt(n.b)
             if narrowVar != "" {
                 this.vars[narrowVar] = prevVarTy
             }
-            if n.c >= 0 { this.checkStmt(n.c) }
+            if n.c >= 0 {
+                elseNarrowVar = ""
+                elsePrevVarTy = ""
+                if n.a >= 0 {
+                    nnE = this.condNonNilNarrowVar(n.a, false)
+                    if nnE != "" && !this.stmtAssignsVar(n.c, nnE) {
+                        elseNarrowVar = nnE
+                        elsePrevVarTy = this.vars[nnE]
+                        this.vars[elseNarrowVar] = this.stripOpt(elsePrevVarTy)
+                    }
+                }
+                this.checkStmt(n.c)
+                if elseNarrowVar != "" {
+                    this.vars[elseNarrowVar] = elsePrevVarTy
+                }
+            }
             return
         }
         if n.kind == NodeKind.WhileStmt {
-            this.inferExpr(n.a)
+            wCondT = this.inferExpr(n.a)
+            if n.a >= 0 { this.checkCondType(wCondT, this.p.nodes[n.a], true, "while") }
             this.checkStmt(n.b)
             return
         }
@@ -3398,7 +3540,8 @@ class TypeChecker {
             return
         }
         if n.kind == NodeKind.AssertStmt {
-            this.inferExpr(n.a)
+            aCondT = this.inferExpr(n.a)
+            if n.a >= 0 { this.checkCondType(aCondT, this.p.nodes[n.a], false, "assert") }
             if n.b >= 0 { this.inferExpr(n.b) }
             return
         }
@@ -3651,7 +3794,10 @@ class TypeChecker {
         }
         if n.kind == NodeKind.Unary {
             st = this.inferExpr(n.a)
-            if n.i1 == TokKind.Bang { return "bool" }
+            if n.i1 == TokKind.Bang {
+                if n.a >= 0 { this.checkCondType(st, this.p.nodes[n.a], false, "operator '!'") }
+                return "bool"
+            }
             return st
         }
         if n.kind == NodeKind.Binary {
@@ -3678,6 +3824,10 @@ class TypeChecker {
                 return "bool"
             }
             if n.i1 == TokKind.And || n.i1 == TokKind.Or {
+                opSym = "&&"
+                if n.i1 == TokKind.Or { opSym = "||" }
+                if n.a >= 0 { this.checkCondType(lt, this.p.nodes[n.a], false, "operator '" + opSym + "'") }
+                if n.b >= 0 { this.checkCondType(rt, this.p.nodes[n.b], false, "operator '" + opSym + "'") }
                 return "bool"
             }
             if n.i1 == TokKind.Plus && (lBase == "str" || rBase == "str") {
@@ -4849,9 +4999,52 @@ class TypeChecker {
             return baseL
         }
         if n.kind == NodeKind.Ternary {
-            this.inferExpr(n.a)
+            tCondT = this.inferExpr(n.a)
+            if n.a >= 0 { this.checkCondType(tCondT, this.p.nodes[n.a], true, "ternary") }
+            tNarrowVar = ""
+            tPrevTy = ""
+            if n.a >= 0 {
+                tcn = this.p.nodes[n.a]
+                if tcn.kind == NodeKind.IsExpr && tcn.a >= 0 {
+                    tvn = this.p.nodes[tcn.a]
+                    if tvn.kind == NodeKind.Ident && this.isVarActive(tvn.s1) {
+                        tCurT = this.vars[tvn.s1]
+                        tCurB = this.stripOpt(this.stripFrozen(tCurT))
+                        tTgtB = this.stripOpt(this.stripFrozen(tcn.s1))
+                        tCanN = (this.clsIds.has(tCurB) && this.clsIds.has(tTgtB) && this.isSubclass(tTgtB, tCurB)) || (tCurT.endsWith("?") && tCurB == tTgtB) || (this.p.unionTypes.has(tCurB) && this.unionMemberIdx(tCurB, tTgtB) >= 0)
+                        if tCanN {
+                            tNarrowVar = tvn.s1
+                            tPrevTy = tCurT
+                            this.vars[tNarrowVar] = tcn.s1
+                        }
+                    }
+                } else {
+                    tNnV = this.condNonNilNarrowVar(n.a, true)
+                    if tNnV != "" {
+                        tNarrowVar = tNnV
+                        tPrevTy = this.vars[tNnV]
+                        this.vars[tNarrowVar] = this.stripOpt(tPrevTy)
+                    }
+                }
+            }
             tt = this.inferExpr(n.b)
+            if tNarrowVar != "" {
+                this.vars[tNarrowVar] = tPrevTy
+            }
+            eNarrowVar = ""
+            ePrevTy = ""
+            if n.a >= 0 {
+                eNnV = this.condNonNilNarrowVar(n.a, false)
+                if eNnV != "" {
+                    eNarrowVar = eNnV
+                    ePrevTy = this.vars[eNnV]
+                    this.vars[eNarrowVar] = this.stripOpt(ePrevTy)
+                }
+            }
             ft = this.inferExpr(n.c)
+            if eNarrowVar != "" {
+                this.vars[eNarrowVar] = ePrevTy
+            }
             if tt == "nil" && ft != "nil" { return this.makeOpt(ft) }
             if ft == "nil" && tt != "nil" { return this.makeOpt(tt) }
             if (upIsIntType(this.stripOpt(tt)) && upIsFloatType(this.stripOpt(ft))) || (upIsFloatType(this.stripOpt(tt)) && upIsIntType(this.stripOpt(ft))) {

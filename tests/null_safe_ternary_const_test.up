@@ -7,6 +7,7 @@ const MODULE_PI: float = 3.14
 const MODULE_LABEL = "up-const"
 const MODULE_DOUBLED = MODULE_MAX * 2
 const MODULE_OPT: str? = nil
+const MODULE_ZERO_OPT: int? = 0
 
 class Box {
     label: str
@@ -85,6 +86,34 @@ func maybeMap(present: bool) -> Map<str, str>? {
         return m
     }
     return nil
+}
+
+func takeNonOptStr(s: str) -> str {
+    return "ok:" + s
+}
+
+class Pet {
+    name: str
+    func init(name: str) { this.name = name }
+}
+
+class Pup : Pet {
+    func init(name: str) { this.name = name }
+    func bark() -> str { return this.name + ":woof" }
+}
+
+func assertCheckRejects(upBin: str, tag: str, src: str, wantCode: str, wantSub: str) -> nil {
+    td = file.tempDir().replace("\\", "/")
+    isWin = os.platform() == "windows"
+    p = td + "/up_test_cond_" + tag + "_" + str(os.pid()) + ".up"
+    file.writeAll(p, src)
+    cmd = "\"" + upBin + "\" check \"" + p + "\" 2>&1 || true"
+    if isWin { cmd = "call \"" + upBin + "\" check \"" + p + "\" 2>&1" }
+    out = process.capture(cmd)
+    assertEq(out.contains(wantCode), true)
+    if wantSub != "" {
+        assertEq(out.contains(wantSub), true)
+    }
 }
 
 test "null-safe field navigation and chaining" {
@@ -283,6 +312,170 @@ test "const local and module declarations" {
     assertEq(out3.contains("E_CONST_MUT"), true)
 }
 
+test "nullable ternary pattern (a ? X : Y and a? X:Y) without truthy/falsy" {
+    ctr = Counter()
+
+    # Nullable class: spacing variants (a ? X : Y, a? X:Y, a?X:Y) and short-circuiting
+    b: Box? = maybeBox(true)
+    empty: Box? = maybeBox(false)
+    assertEq(b ? "has" : "nil", "has")
+    assertEq(b? "has":"nil", "has")
+    assertEq(empty? "has":"nil", "nil")
+    assertEq(b != nil ? "has" : "nil", b ? "has" : "nil")
+    assertEq(empty != nil ? "has" : "nil", empty ? "has" : "nil")
+
+    assertEq(b ? ctr.tickInt(10) : ctr.tickInt(20), 10)
+    assertEq(ctr.hits, 1)
+    assertEq(empty ? ctr.tickInt(10) : ctr.tickInt(20), 20)
+    assertEq(ctr.hits, 2)
+
+    # nil literal takes else branch and short-circuits then branch
+    assertEq(nil ? ctr.tickInt(1) : ctr.tickInt(2), 2)
+    assertEq(ctr.hits, 3)
+
+    # Nullable str?: empty string "" is non-nil (NOT falsy!)
+    sFull: str? = "hello"
+    sEmpty: str? = ""
+    sNil: str? = nil
+    assertEq(sFull ? "present" : "nil", "present")
+    assertEq(sEmpty ? "present" : "nil", "present")
+    assertEq(sNil ? "present" : "nil", "nil")
+
+    # Nullable int?: 0 is non-nil (NOT falsy!)
+    iPos: int? = 42
+    iZero: int? = 0
+    iNil: int? = nil
+    assertEq(iPos ? "present" : "nil", "present")
+    assertEq(iZero ? "present" : "nil", "present")
+    assertEq(iNil ? "present" : "nil", "nil")
+
+    # Nullable float?: 0.0 is non-nil (NOT falsy!)
+    fPos: float? = 3.14
+    fZero: float? = 0.0
+    fNil: float? = nil
+    assertEq(fPos ? "present" : "nil", "present")
+    assertEq(fZero ? "present" : "nil", "present")
+    assertEq(fNil ? "present" : "nil", "nil")
+
+    # Nullable collections: empty [] and {} are non-nil (NOT falsy!)
+    xsEmpty: List<int>? = List<int>()
+    xsNil: List<int>? = nil
+    assertEq(xsEmpty ? "present" : "nil", "present")
+    assertEq(xsNil ? "present" : "nil", "nil")
+
+    mEmpty: Map<str, str>? = Map<str, str>()
+    mNil: Map<str, str>? = nil
+    assertEq(mEmpty ? "present" : "nil", "present")
+    assertEq(mNil ? "present" : "nil", "nil")
+
+    # Module constants (nil and 0 int?)
+    assertEq(MODULE_OPT ? "present" : "nil", "nil")
+    assertEq(MODULE_ZERO_OPT ? "present" : "nil", "present")
+
+    # Primitive optional produced by ternary preserves non-nil 0 vs nil
+    zSome = true ? 0 : nil
+    zNone = false ? 0 : nil
+    assertEq(zSome ? "present" : "nil", "present")
+    assertEq(zNone ? "present" : "nil", "nil")
+
+    # Chained nullable ternary, safe-nav ?. and safe-cast as?
+    assertEq(sNil ? "first" : sEmpty ? "second" : "none", "second")
+    assertEq(b?.child ? "has-child" : "no-child", "has-child")
+    assertEq(empty?.child ? "has-child" : "no-child", "no-child")
+    assertEq(("0" as? int) ? "parsed" : "bad", "parsed")
+    assertEq(("bad" as? int) ? "parsed" : "bad", "bad")
+
+    # Flow-sensitive non-nil narrowing in ternary and if-expression
+    n1: str = sFull ? takeNonOptStr(sFull) : "fallback"
+    n2: str = sFull ? sFull : "fallback"
+    n3: str = sFull != nil ? takeNonOptStr(sFull) : "fallback"
+    n4: str = sNil == nil ? "fallback" : takeNonOptStr(sNil)
+    n5: str = sFull == nil ? "fallback" : takeNonOptStr(sFull)
+    assertEq(n1, "ok:hello")
+    assertEq(n2, "hello")
+    assertEq(n3, "ok:hello")
+    assertEq(n4, "fallback")
+    assertEq(n5, "ok:hello")
+    ifExprVal = if b { b.label } else { "none" }
+    assertEq(ifExprVal, "mid")
+
+    # Nullable condition in if and while (including safe reassignment to nil)
+    if sFull {
+        assertEq(takeNonOptStr(sFull), "ok:hello")
+    }
+    if sNil {
+        assertEq(true, false)
+    }
+    mutOpt: str? = "temp"
+    if mutOpt {
+        mutOpt = nil
+    }
+    assertEq(mutOpt == nil, true)
+
+    labels = List<str>()
+    cur: Box? = maybeBox(true)
+    while cur {
+        labels.push(cur.label)
+        cur = cur.child
+    }
+    assertEq(len(labels), 2)
+    assertEq(labels[0], "mid")
+    assertEq(labels[1], "leaf")
+
+    # `is` and `as?` directly before ternary without extra parentheses
+    p1: Pet = Pup("rex")
+    p2: Pet = Pet("anon")
+    assertEq(p1 is Pup ? p1.bark() : "quiet", "rex:woof")
+    assertEq(p2 is Pup ? p2.bark() : "quiet", "quiet")
+    assertEq(p1 as? Pup ? "pup" : "other", "pup")
+    assertEq(p2 as? Pup ? "pup" : "other", "other")
+
+    # Explicit bool? disambiguation (presence vs boolean value)
+    bf: bool? = false
+    bt: bool? = true
+    bn: bool? = nil
+    assertEq(bf != nil ? "present" : "nil", "present")
+    assertEq(bn != nil ? "present" : "nil", "nil")
+    assertEq((bf == true) ? "true" : "not-true", "not-true")
+    assertEq((bt == true) ? "true" : "not-true", "true")
+    assertEq((bf ?: false) ? "true" : "false", "false")
+    assertEq((bn ?: true) ? "true" : "false", "true")
+}
+
+test "spec: reject truthy/falsy and ambiguous bool? conditions at compile time" {
+    upBin = os.env("UP_BIN")
+    if upBin == "" { upBin = "up" }
+
+    # Reject non-bool, non-nullable Truthy/Falsy in ternary
+    assertCheckRejects(upBin, "ter_int", "func main() {\n    x = 1\n    _ = x ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "ter_zero", "func main() {\n    _ = 0 ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "ter_float", "func main() {\n    _ = 0.0 ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "ter_str", "func main() {\n    _ = \"\" ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "ter_list", "func main() {\n    xs = [1, 2]\n    _ = xs ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "ter_map", "func main() {\n    m = {\"a\": 1}\n    _ = m ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "ter_cls", "class C { v: int }\nfunc main() {\n    c = C(1)\n    _ = c ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+
+    # Reject Truthy/Falsy in if, while, assert, !, &&, ||
+    assertCheckRejects(upBin, "if_int", "func main() {\n    if 1 { print(1) }\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "if_str", "func main() {\n    if \"\" { print(1) }\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "while_int", "func main() {\n    while 1 { break }\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "assert_int", "func main() {\n    assert 1\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "not_int", "func main() {\n    _ = !0\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "and_int", "func main() {\n    _ = 1 && 2\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+    assertCheckRejects(upBin, "or_str", "func main() {\n    _ = \"\" || \"a\"\n}\n", "E_TYPE_MISMATCH", "truthy/falsy")
+
+    # Reject ambiguous bool? in ternary, if, and while
+    assertCheckRejects(upBin, "ter_opt_bool", "func main() {\n    f: bool? = false\n    _ = f ? \"a\" : \"b\"\n}\n", "E_TYPE_MISMATCH", "ambiguous")
+    assertCheckRejects(upBin, "if_opt_bool", "func main() {\n    f: bool? = false\n    if f { print(1) }\n}\n", "E_TYPE_MISMATCH", "ambiguous")
+    assertCheckRejects(upBin, "while_opt_bool", "func main() {\n    f: bool? = false\n    while f { break }\n}\n", "E_TYPE_MISMATCH", "ambiguous")
+
+    # Reject nullable T? in strict boolean operators (!, &&, ||) and assert
+    assertCheckRejects(upBin, "not_opt", "func main() {\n    s: str? = \"hi\"\n    _ = !s\n}\n", "E_TYPE_MISMATCH", "!= nil")
+    assertCheckRejects(upBin, "and_opt", "func main() {\n    s: str? = \"hi\"\n    _ = s && true\n}\n", "E_TYPE_MISMATCH", "!= nil")
+    assertCheckRejects(upBin, "or_opt", "func main() {\n    s: str? = \"hi\"\n    _ = s || false\n}\n", "E_TYPE_MISMATCH", "!= nil")
+    assertCheckRejects(upBin, "assert_opt", "func main() {\n    s: str? = \"hi\"\n    assert s\n}\n", "E_TYPE_MISMATCH", "!= nil")
+}
+
 test "null-safe and ternary zero memory leak" {
     baseLive = memLive()
     baseStr = memStrLive()
@@ -290,7 +483,9 @@ test "null-safe and ternary zero memory leak" {
         for i in range(200) {
             b: Box? = maybeBox(i % 2 == 0)
             s = b?.nextBox()?.tag("k") ?: (i % 3 == 0 ? "tri" : "alt")
+            t = b ? b.tag("p") : "none"
             assertEq(len(s) > 0, true)
+            assertEq(len(t) > 0, true)
         }
     }
     assertEq(memLive(), baseLive)

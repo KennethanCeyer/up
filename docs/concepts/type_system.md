@@ -49,6 +49,24 @@ parsed = "42" as? int                      # int? -> Some(42)
 fallback = ("bad" as? int) ?: 0            # 0
 ```
 
+### Nullable Conditions and Strict No-Truthy/Falsy Rules
+
+Branch conditions (`a ? X : Y`, `if a { ... }`, `while a { ... }`) accept **`bool`** or **non-boolean nullable `T?`** (checking presence `a != nil`, with automatic flow-sensitive narrowing from `T?` to `T` in the non-nil branch). `up` deliberately rejects implicit Truthy/Falsy conversions and ambiguous `bool?` conditions at compile time (`E_TYPE_MISMATCH`):
+
+- **Allowed:** `bool`, `str?`, `int?`, `float?`, `Box?`, `List<T>?`, `Map<K, V>?`, etc. Non-nil zero or empty values (`x: int? = 0`, `s: str? = ""`, `xs: List<int>? = []`) are **present** (non-nil) and always take the `then` branch.
+- **Rejected (`E_TYPE_MISMATCH`):** non-nullable `int`, `float`, `str`, `List<T>`, `Map<K, V>`, class instances (no implicit Truthy/Falsy), and `bool?` (ambiguous between `!= nil` and `== true`; disambiguate explicitly with `flag != nil`, `flag == true`, or `flag ?: false`).
+- **Strict boolean operators:** `!`, `&&`, `||`, and `assert` require `bool` operands only.
+
+```up
+name: str? = ""
+label: str = name ? name : "anonymous"     # "" (non-nil empty str takes then-branch)
+zero: int? = 0
+tag = zero ? "present" : "missing"         # "present" (non-nil 0 is NOT falsy)
+flag: bool? = false
+explicit = flag != nil ? "set" : "unset"   # "set" (explicit presence check for bool?)
+print(label, tag, explicit)
+```
+
 ### Class Inheritance Upcasting, Downcasting, and Narrowing
 
 Single class inheritance uses prefix-compatible struct layouts and a static `type_id` parent table, so upcasts are implicit and downcasts verify the exact runtime hierarchy without heap wrappers:

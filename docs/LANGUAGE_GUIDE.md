@@ -148,7 +148,7 @@ Functions that omit parameter types (`func double(x) { return x + x }`) automati
 - **Null-Safe Navigation, Calling, Indexing, Elvis, Ternary, and `const`:**
   - Safe navigation and calling: `user?.profile?.name`, `obj?.method(arg)`, `items?.[0]` short-circuit on `nil` and return `T?`.
   - Null-coalescing (Elvis): both `opt ?: fallback` and `opt ?? fallback` unwrap `T?` to `T` and evaluate `fallback` only when the left side is `nil`.
-  - Conditional ternary: `cond ? thenExpr : elseExpr` (short-circuiting, right-associative, supports numeric promotion and optional `nil` branches).
+  - Conditional ternary and nullable conditions: `cond ? thenExpr : elseExpr` (short-circuiting, right-associative, supports optional `nil` branches). Conditions in `? :`, `if`, and `while` accept `bool` or non-boolean nullable `T?` (equivalent to `a != nil`, with automatic non-nil narrowing in the `then` branch). Non-nullable Truthy/Falsy types (`int`, `float`, `str`, collections, classes) and ambiguous `bool?` are rejected at compile time with `E_TYPE_MISMATCH`; `!`, `&&`, `||`, and `assert` strictly require `bool`.
   - Immutable bindings (`const`): both block-local `const limit = 100` and module-level `const MAX_CONN: int = 1024`; reassignment is rejected at compile time with `E_CONST_MUT`.
 - **Built-in `Map<K, V>`:** `{ "alice": 90, "bob": 80 }` literals, `Map<int, str>()`, `m[k]`, `m[k] = v`, `m[k] += 1`, `len(m)`, `.set()`, `.get()`, `.has()`, `.delete()`, `.len()`, `.keys()`.
 - **Native Ergonomic `Atomic`:** Direct operators (`a += 1`, `a -= 1`, `a |= mask`, `a &= mask`, `a ^= mask`, `a = 0`, `print(a)`) compiled directly to LLVM `atomicrmw`/`store atomic`, plus `.load()`, `.get()`, `.inc()`, `.dec()`, `.min()`, `.max()`, `.swap()`, `.cas()`.
