@@ -7,6 +7,7 @@ Core system utilities including compression (`compress`), encodings (`encoding`)
 | Package | Domain | Install Command | Documentation and Repository |
 | --- | --- | --- | --- |
 | `up.data` | Columnar DataFrames, Series, GroupBy, joins, pivot tables, rolling windows, time series, CSV/JSONL/XLSX/TOML/YAML I/O, parallel `upflow` transforms | `up pkg add up.data` | [data.uplang.dev](https://data.uplang.dev), [GitHub](https://github.com/KennethanCeyer/up.data) |
+| `up.orm` | Zero-GC, type-safe database ORM, schema migrations, diff/introspect/ERD, native `upquery` SQL pushdown, testing toolkit, and 10-dialect multi-DB driver suite | `up pkg add up.orm` | [orm.uplang.dev](https://orm.uplang.dev), [GitHub](https://github.com/KennethanCeyer/up.orm) |
 | `up.plot` | Declarative charts (line, bar, scatter, histogram, box, violin, heatmap, candlestick, radar, treemap, facets), SVG/PNG renderers, `upterm` OSC 1337 inline display | `up pkg add up.plot` | [plot.uplang.dev](https://plot.uplang.dev), [GitHub](https://github.com/KennethanCeyer/up.plot) |
 | `up.image` | 2D vector and raster graphics rendering, filters, typography, PNG/JPEG/BMP/TGA/QOI/SVG codecs | `up pkg add up.image` | [image.uplang.dev](https://image.uplang.dev), [GitHub](https://github.com/KennethanCeyer/up.image) |
 | `up.audio` | Audio buffers, WAV/AIFF/AU codecs, PolyBLEP/FM/Karplus-Strong synthesis, Biquad/SVF/Moog/FIR filters, FFT/STFT/MFCC, studio FX | `up pkg add up.audio` | [audio.uplang.dev](https://audio.uplang.dev), [GitHub](https://github.com/KennethanCeyer/up.audio) |
@@ -21,6 +22,7 @@ Add any official module to your project with `up pkg`:
 ```bash
 up pkg init my_app
 up pkg add up.data
+up pkg add up.orm
 up pkg add up.plot
 up pkg add up.num
 up pkg add up.image
@@ -38,6 +40,7 @@ version = "0.1.0"
 
 [dependencies]
 "up.data" = "github.com/KennethanCeyer/up.data"
+"up.orm" = "github.com/KennethanCeyer/up.orm"
 "up.plot" = "github.com/KennethanCeyer/up.plot"
 "up.num" = "github.com/KennethanCeyer/up.num"
 "up.image" = "github.com/KennethanCeyer/up.image"
@@ -49,6 +52,7 @@ Once installed, explicitly import the symbols you need (or bind a qualified name
 
 ```up
 import { DataFrame, Series } from up.data
+import { DbTable, dbSqlite, Migrator } from up.orm
 import { Chart } from up.plot
 import { NdArray, linspace, toNdArray } from up.num
 import { Image, Color, toColor } from up.image
