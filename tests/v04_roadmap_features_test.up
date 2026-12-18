@@ -13,8 +13,13 @@ import json
 import reflect
 import c
 import lexFile from lexer
+import NodeKind from ast
 import loaderParseWithImportsOpt from loader
 import TypeChecker from types
+import BorrowChecker from borrow
+import Linter from linter
+import docAnalyzeFile, docRenderModuleMd from docgen
+import DapAdapter, DapBreakpoint, dapJsonEscape, dapFrameMessage, dapUnframeStream, dapShellQuote, dapBaseName from dap
 import incCacheRoot, incEscapeVal, incUnescapeVal, incComputeSigHash, incSerializeMod, incDeserializeMod, incLoadOrLexModule, incUpdateAndAnalyzeGraph from inc_cache
 import compEmitIrForTargetOpt, compBuildCached, compUseThinLto, compBuildShared, compBuildWithDebugInfo, compBuildNativeFile, compCheckFile, compNormalizeIosTarget, compFindAndroidNdkClang, compResolveDriver, compIsMuslTarget, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compPatchTargetPlatform, compLinkLibs, compZigTargetFlag, compCompatArg, compShellQuote, compSanitizeUser, compTryEmbeddedCompileAndLink from compiler
 import llvmLibCandidatesFor, llvmLldCandidatesFor, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObjEx, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinuxCrtIr, llvmWasmRtIr, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmBuildLldRspContent, llvmWriteLldRspFile, llvmBuildLinuxLinkArgs, llvmLinkObjectsEx from llvm_backend
@@ -1228,9 +1233,13 @@ class U {
     name: str
     dept: str
     score: float
+    active: bool
     tag: str?
-    func init(id: int, name: str, dept: str, score: float, tag: str? = nil) {
-        this.id = id; this.name = name; this.dept = dept; this.score = score; this.tag = tag
+    optId: int?
+    tags: List<str>
+    func init(id: int, name: str, dept: str, score: float, active: bool = true, tag: str? = nil, optId: int? = nil) {
+        this.id = id; this.name = name; this.dept = dept; this.score = score
+        this.active = active; this.tag = tag; this.optId = optId; this.tags = [dept]
     }
 }
 class O {
@@ -1239,8 +1248,11 @@ class O {
     amt: int
     famt: float
     optAmt: int?
-    func init(id: int, uid: int, amt: int, famt: float, optAmt: int? = nil) {
-        this.id = id; this.uid = uid; this.amt = amt; this.famt = famt; this.optAmt = optAmt
+    optFamt: float?
+    tag: str?
+    func init(id: int, uid: int, amt: int, famt: float, optAmt: int? = nil, optFamt: float? = nil, tag: str? = nil) {
+        this.id = id; this.uid = uid; this.amt = amt; this.famt = famt
+        this.optAmt = optAmt; this.optFamt = optFamt; this.tag = tag
     }
 }
 class Bld {
@@ -1268,9 +1280,32 @@ class Tbl<T> {
 class PlanProv {
     func upqueryPlan(pj: str, ps: List<str>) -> str { return pj }
 }
+## Generic fn/tuple signature helper
+func applyPair<T>(f: (T) -> (T, int), x: T) -> (T, int) {
+    return f(x)
+}
+func retUq(us: List<U>, os: List<O>) -> List<str> {
+    res = from u in us
+          join o in os on u.id == o.uid
+          left join o2 in os on u.id == o2.uid
+          cross join x in [1]
+          group o by u.dept into g
+          select g.key
+    return res
+}
+func retProv(t1: Tbl<U>) -> str {
+    p = from u in t1 select u.name
+    return p
+}
 func main() {
-    us = [U(1, "a", "d1", 1.5, "x"), U(2, "b", "d1", 2.5, nil)]
-    os = [O(10, 1, 50, 5.5, 10), O(11, 1, 70, 7.5, nil)]
+    us = [U(1, "a", "d1", 1.5, true, "x", 10), U(2, "b", "d1", 2.5, false, nil, nil)]
+    os = [O(10, 1, 50, 5.5, 10, 2.5, "x"), O(11, 1, 70, 7.5, nil, nil, nil)]
+    # 1. Fast-path simple query (where + skip + take, no joins/group/orderby/distinct)
+    rSimple = from u in us where u.id > 0 skip 0 take 2 select u.name
+    rSimple2 = from n in [1, 2, 3, 4] where n >= 2 skip 1 take 2 select n * 10
+    # 2. Full join/left/cross/multi-from + group/having/agg + multi-orderby + distinct + skip/take
+    fnAmt = (it: O) => it.amt
+    fnPred = (it: O) => it.amt > 0
     r1 = from u in us
          join o in os on o.uid == u.id && o.amt > 10
          left join o2 in os on u.id == o2.uid
@@ -1278,17 +1313,27 @@ func main() {
          from y in [3]
          where u.id > 0
          group o by (u.dept, x) into g
-         having g.count() >= 1 && g.count(it => it.amt > 0) >= 1
+         having g.count() >= 1 && g.count(it => it.amt > 0) >= 1 && g.count(fnPred) >= 1
          orderby g.sum(it => it.amt) desc, g.avg(it => it.famt) asc, g.min(it => it.amt) asc, g.max(it => it.optAmt) desc
          distinct
          skip 0
          take 5
-         select (g.key, g.items(), g.sum(it => it.famt), g.avg(it => it.amt), g.min(it => it.famt), g.max(it => it.famt))
+         select (g.key, g.items(), g.sum(fnAmt), g.sum(it => it.famt), g.sum(it => it.optAmt), g.sum(it => it.optFamt), g.avg(it => it.amt), g.avg(it => it.optAmt), g.min(it => it.famt), g.max(it => it.famt), g.min(it => it.optFamt), g.max(it => it.optFamt))
+    # 3. Scalar groups (no-selector sum/avg/min/max on int, float, bool, str, int?)
+    gInt = from n in [1, 2, 3, 4] group n by n % 2 into g select (g.key, g.sum(), g.avg(), g.min(), g.max())
+    gFlt = from f in [1.5, 2.5, 3.5] group f by f > 2.0 into g select (g.key, g.sum(), g.avg(), g.min(), g.max())
+    gBool = from u in us groupby u.dept into g select (g.min(it => it.active), g.max(it => it.active))
     r2 = from u in us groupby u.dept into g orderby g.min(it => it.name) asc, g.max(it => it.name) desc select distinct g.key
+    # 4. Hash joins with str, float, and optional keys + non-equi joins + distinct/skip/take without orderby
     r3 = from a in [1, 2] left join b in [2] on a == b orderby b asc select b ?? -1
     r4 = from a in [1, 2] join b in [2, 3] on a < b select a + b
     r5 = from a in [1, 2] left join b in [3] on a < b select b ?? 0
     r6 = from u in us orderby u.tag asc, u.score desc select u.name
+    r7 = from u in us join o in os on u.score == o.famt select u.name
+    r8 = from u in us join o in os on u.tag == o.tag select u.name
+    r9 = from u in us join o in os on u.optId == o.optAmt select u.name
+    r10 = from u in us left join o in os on u.optId == o.optAmt distinct skip 0 take 1 select u.dept
+    # 5. @upqueryProvider Builder Chain + Single-Shot PlanProv (all clauses + literals/index/method/fn/list)
     t1 = Tbl<U>("users")
     t2 = Tbl<O>("orders")
     lim = 5
@@ -1300,24 +1345,110 @@ func main() {
          join o in t2 on u.id == o.uid
          left join o2 in t2 on u.id == o2.uid
          cross join o3 in t2
-         where u.dept == sval && u.score >= fval && !(u.id == 0) && (u.tag ?? "z") != ""
+         where u.dept == sval && u.score >= fval && u.score <= 9.5 && u.active == true && u.active != false && u.tag != nil && !(u.id == 0) && (u.tag ?? "z") != "" && u.name.startsWith("a") && len(u.name) > 0 && u.tags[0] == "d1"
          group o by u.dept into g
          having g.count() >= 1 && g.sum(it => it.amt) > 0
          orderby g.key asc, g.count() desc
          distinct
          skip 0
          take lim
-         select (g.key, g.count(), o.id > 0 ? 1 : 0, bval, nval)
+         select (g.key, g.count(), o.id > 0 ? 1 : 0, bval, nval, [1, 2])
     pp = PlanProv()
-    p2 = from u in pp where u.id > lim orderby u.name asc select u.name
-    print(len(r1), len(r2), len(r3), len(r4), len(r5), len(r6), len(p1), len(p2))
+    p2 = from u in pp
+         join o in t2 on u.id == o.uid
+         left join o2 in t2 on u.id == o2.uid
+         cross join o3 in t2
+         where u.id > lim
+         groupby u.dept into g
+         having g.count() > 0
+         orderby g.key asc
+         distinct
+         skip 0
+         take 3
+         select g.key
+    _ = applyPair((k: int) => (k, k + 1), 7)
+    _ = retUq(us, os)
+    _ = retProv(t1)
+    print(len(rSimple), len(rSimple2), len(r1), len(gInt), len(gFlt), len(gBool), len(r2), len(r3), len(r4), len(r5), len(r6), len(r7), len(r8), len(r9), len(r10), len(p1), len(p2))
 }
 """
+    # Full compiler pipeline: parse + typecheck + borrowcheck + codegen
+    pUq = loaderParseWithImportsOpt("<v042_upquery_cov>", uqSrc, true)
+    assertEq(len(pUq.diags), 0)
+    tcUq = TypeChecker(pUq)
+    tcUq.checkProgram()
+    assertEq(len(tcUq.diags), 0)
+    bcUq = BorrowChecker(pUq, tcUq)
+    bcUq.checkProgram()
+    assertEq(len(bcUq.diags), 0)
+    for ni in range(len(pUq.nodes)) {
+        if pUq.nodes[ni].kind == NodeKind.UpQuery {
+            _ = bcUq.inferExprTy(ni)
+        }
+    }
     irUq = compEmitIrForTargetOpt("<v042_upquery_cov>", uqSrc, "", "", 0, "0")
     assert len(irUq) > 500
+
+    # Linter in-process coverage (clean + bad camelCase upquery bindings)
+    lnClean = Linter(pUq, "<v042_upquery_cov>")
+    lnClean.run()
+    pBadLint = loaderParseWithImportsOpt("<v042_bad_lint>", "func main() { xs = [1]\n _ = from Bad_Name in xs join Bad_Join in xs on Bad_Name == Bad_Join group Bad_Name by Bad_Name into Bad_Grp select Bad_Grp.key }\n", true)
+    lnBad = Linter(pBadLint, "<v042_bad_lint>")
+    lnBad.run()
+    assert len(lnBad.diags) >= 3
+
+    # Docgen in-process coverage (@upqueryProvider doc badge)
+    tdDoc = file.tempDir().replace("\\", "/") + "/up_v042_doc_" + str(os.pid()) + "_" + str(clockMs())
+    file.mkdirAll(tdDoc)
+    docFile = tdDoc + "/prov.up"
+    file.writeAll(docFile, "## Provider module\n## Table provider.\n@upqueryProvider\nclass DbSet<T> {\n    name: str\n    func init(name: str) { this.name = name }\n}\n## Explicit provider.\n@upqueryProvider(\"Row\")\nclass RowProv {\n    func init() {}\n}\n")
+    mDoc = docAnalyzeFile(docFile)
+    mdDoc = docRenderModuleMd(mDoc)
+    assert mdDoc.contains("@upqueryProvider")
+    if os.platform() == "windows" {
+        _ = process.exec("rmdir /S /Q \"" + tdDoc.replace("/", "\\") + "\" >NUL 2>&1")
+    } else {
+        _ = process.exec("rm -rf '" + tdDoc + "'")
+    }
+
+    # Negative typecheck & parser error branches
     assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs having x > 0 select x }\n", "E_TYPE_MISMATCH")
     assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs skip \"a\" select x }\n", "E_TYPE_MISMATCH")
     assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs take \"a\" select x }\n", "E_TYPE_MISMATCH")
     assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs groupby x into g select g.badField }\n", "E_UNDEFINED_FIELD")
     assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs groupby x into g select g.badMethod() }\n", "E_UNDEFINED_METHOD")
+    assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs left join y in xs select x }\n", "E_PARSE")
+    assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs join y in xs select x }\n", "E_PARSE")
+    assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs group x select x }\n", "E_PARSE")
+    assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs group x by x select x }\n", "E_PARSE")
+    assert v04CheckHasDiag("func main() { xs = [1]\n _ = from x in xs groupby x select x }\n", "E_PARSE")
+
+    # Cross-platform pure DAP helper & adapter in-process coverage
+    assert dapJsonEscape("a\"b\\c\nd\re\tf").contains("\\\"")
+    fr1 = dapFrameMessage("{\"seq\":1,\"type\":\"request\",\"command\":\"threads\"}")
+    un1 = dapUnframeStream(fr1 + "Content-Length: 2\n\n{}")
+    assertEq(len(un1), 2)
+    assert dapShellQuote("a'b").contains("'\"'\"'")
+    assertEq(dapBaseName("C:\\dir\\app.up"), "app.up")
+    assertEq(dapBaseName("plain.up"), "plain.up")
+    bp1 = DapBreakpoint(1, "a.up", 10, "", "x > 0")
+    assertEq(bp1.toSpec(), "a.up:10 if x > 0")
+    bp2 = DapBreakpoint(2, "", 0, "foo", "")
+    assertEq(bp2.toSpec(), "foo")
+    adap = DapAdapter("app.up", false, true, false, true)
+    adap.addInitBreakSpec("app.up:5 if i == 1")
+    adap.addInitBreakSpec("12")
+    adap.addInitBreakSpec("helper")
+    assert adap.buildInitBreakSpecs().contains("helper")
+    assert adap.handleMessage("{\"seq\":1,\"command\":\"initialize\"}")
+    assert adap.handleMessage("{\"seq\":2,\"command\":\"launch\",\"arguments\":{\"program\":\"app.up\",\"cwd\":\".\",\"stopOnEntry\":true,\"trace\":true,\"watches\":[\"x\"]}}")
+    assert adap.buildInitWatches() == "x"
+    assert adap.handleMessage("{\"seq\":3,\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"app.up\"},\"breakpoints\":[{\"line\":7,\"condition\":\"n > 0\"}]}}")
+    assert adap.handleMessage("{\"seq\":4,\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[{\"name\":\"main\",\"condition\":\"true\"}]}}")
+    assert adap.handleMessage("{\"seq\":5,\"command\":\"setExceptionBreakpoints\"}")
+    assert adap.handleMessage("{\"seq\":6,\"command\":\"configurationDone\"}")
+    assert adap.handleMessage("{\"seq\":7,\"command\":\"threads\"}")
+    assert adap.handleMessage("{\"seq\":8,\"command\":\"unknownCmd\"}")
+    assert !adap.handleMessage("{\"seq\":9,\"command\":\"terminate\"}")
+    assert len(adap.outFrames) >= 9
 }
