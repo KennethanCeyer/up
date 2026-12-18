@@ -13,7 +13,7 @@ const UPTRANS_DOWNLOAD_URLS = [
   process.env.UPTRANS_DOWNLOAD_URL,
   process.env.UPX_DOWNLOAD_URL,
   "https://github.com/KennethanCeyer/uptrans/releases/latest/download/uptrans-linux-x86_64",
-  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.1.0/uptrans-linux-x86_64",
+  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.2.2/uptrans-linux-x86_64",
 ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
 
 function isExecutable(filePath) {
