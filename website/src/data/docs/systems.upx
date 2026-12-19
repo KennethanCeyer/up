@@ -1,0 +1,585 @@
+// Systems & Runtime: Memory Model, Concurrency, SIMD, Networking, Crypto, C Interop, Android, iOS (8 chapters)
+import { UP_IOS_WORKFLOW_CAST } from '../casts.upx'
+
+export const DOCS_SYSTEMS = [
+    {
+        slug: "memory-model",
+        group: "Systems & Runtime",
+        title: "Lexical Scope Memory",
+        subtitle: "Zero-GC lexical scopes, promotion, 1-bit unique reuse, Weak<T>",
+        description: "Understand how `up` achieves deterministic memory safety without a garbage collector, reference counting, or lifetime annotations.",
+        related: ["classes-structs", "error-handling", "concurrency", "cli-debug"],
+        sections: [
+            {
+                id: "mental-model",
+                heading: "No GC, No Refcount, No Lifetime Annotations",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: Every Heap Object Belongs to a Lexical Scope Frame",
+                    body: "Every heap allocation (`class`, `[T]`, `Map`, `Side<T>`, sockets, files) registers in the current thread-local scope frame through a generation-tagged 64-bit handle. When the block exits, live slots tear down in deterministic LIFO order -- zero stop-the-world GC pauses and zero borrow-checker syntax."
+                },
+                body: "Returning a handle from a function or storing it into an outer variable, field, or list promotes the reachable object graph (cycle-safe) into the enclosing scope automatically. You can also write `up obj` to lift a handle one scope level explicitly.",
+                bullets: [
+                    "**Deterministic LIFO teardown**: exiting any `{ ... }` block or function runs `deinit()` in reverse allocation order and frees scope-owned strings.",
+                    "**1-bit unique reclamation**: reassigning an unaliased variable frees the overwritten object immediately inside loops without waiting for scope exit.",
+                    "**Explicit transfer (`take`)**: `take(obj.field)` or `map.take(key)` transfers sole ownership cleanly without shared retention.",
+                    "**Generational `Weak<T>`**: every handle carries a generation counter checked on dereference; use `Weak<T>` (`.lock() -> T?`) to break parent-child cycles safely."
+                ],
+                codeTitle: "scope_memory.up",
+                codeLang: "up",
+                code: `class Resource {
+    label: str
+    func init(label: str) {
+        this.label = label
+        print(\`alloc: \${label}\`)
+    }
+    func deinit() {
+        print(\`free: \${this.label}\`)
+    }
+}
+
+func makePromoted() -> Resource {
+    temp = Resource("inner-temp")
+    kept = Resource("promoted-result")
+    return kept
+}
+
+func main() {
+    r = makePromoted()
+    print(\`using: \${r.label}\`)
+}`,
+                output: `alloc: inner-temp
+alloc: promoted-result
+free: inner-temp
+using: promoted-result
+free: promoted-result`
+            },
+            {
+                id: "comparison",
+                heading: "How Lexical Scope Memory Compares to GC, ARC, and Rust",
+                body: "Lexical scope frames trade unpredictable GC spikes and viral Rust lifetime annotations (`'a`) for predictable block-level ownership.",
+                table: {
+                    headers: ["Model", "Language", "Pause Time", "Cycles", "Developer Ergonomics"],
+                    rows: [
+                        ["Lexical Scope + Gen Handles", "up", "0 ms (LIFO teardown)", "Cycle-safe promotion + `Weak<T>`", "No lifetime annotations; plain `{ ... }` blocks"],
+                        ["Tracing GC", "Go / Java / JS / Python", "Stop-the-world / concurrent GC", "Collected automatically", "Simple, but higher RSS & tail latency"],
+                        ["Reference Counting (ARC)", "Swift / Objective-C", "Deterministic, atomic inc/dec overhead", "Leaks without `weak`", "Atomic refcount traffic on shared reads"],
+                        ["Compile-Time Borrow Checker", "Rust", "0 ms", "`Rc<RefCell<T>>` / `Weak`", "Maximum static control, steeper learning curve"]
+                    ]
+                },
+                callouts: [
+                    {
+                        tone: "warning",
+                        title: "Pitfall: Keeping Temporary Allocations Alive Inside a Huge Function",
+                        body: "If a long-running loop builds throwaway objects inside a single outer scope, wrap each iteration body or phase in `{ ... }` so temporary objects reclaim at the end of every step. Avoid manual `drop()` (`up lint` flags `memory/avoid-manual-drop`)."
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "concurrency",
+        group: "Systems & Runtime",
+        title: "Concurrency (upflow, FlowGroup, Pipe)",
+        subtitle: "Structured up/down tasks, FlowGroup, Pipe, side, Atomic",
+        description: "Spawn structured parallel tasks with `up fn(...)` -> `UpFlow<T>`, coordinate pools and cancellation via `FlowGroup` and `Pipe`, and synchronize shared counters with hardware `Atomic`.",
+        related: ["memory-model", "streams-iterators", "networking", "error-handling"],
+        sections: [
+            {
+                id: "mental-model",
+                heading: "Structured Concurrency Tied to Lexical Scopes",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: No Orphan Threads, Ever",
+                    body: "Launching a parallel task with `f = up work(x)` returns a linear `UpFlow<T>` handle bound to the enclosing lexical scope. Even if you forget `down f` or an error unwinds the block, scope exit joins active flows cleanly so tasks never leak past their parent scope."
+                },
+                body: "`UpFlow<T>` supports Kotlin-style fluent chaining (`.then { ... }`, `.pipe_to(p)`, `.recover { ... }`, `.or_else(fallback)`), structured cancellation (`FlowGroup` + `CancelToken`), and typed channels (`Pipe`).",
+                bullets: [
+                    "**Launch & join**: `f = up compute(n)` spawns work; `res = down f` awaits and unwraps the result.",
+                    "**Fluent error recovery**: call `fail(\"reason\")` inside a flow stage to short-circuit downstream `.then` stages and recover cleanly with `.recover` or `.or_else`.",
+                    "**`FlowGroup` & `Pipe`**: orchestrate fan-out/fan-in (`g.wait_any()`, `g.cancel().wait_all()`) and send/receive with `val >> p` and `p >> out`.",
+                    "**Native `Atomic`**: `a += 1`, `a.cas(old, next)`, `a.load()` compile straight to LLVM `atomicrmw` instructions."
+                ],
+                codeTitle: "upflow.up",
+                codeLang: "up",
+                runnable: true,
+                code: `func fib(n: int) -> int {
+    if n <= 1 => return n
+    return fib(n - 1) + fib(n - 2)
+}
+
+func main() {
+    f1 = up fib(10)
+    f2 = up fib(12)
+    r1 = down f1
+    r2 = down f2
+    print(\`fib(10)=\${r1} fib(12)=\${r2} sum=\${r1 + r2}\`)
+}`,
+                output: `fib(10)=55 fib(12)=144 sum=199`
+            },
+            {
+                id: "primitives-table",
+                heading: "Concurrency Primitives at a Glance",
+                table: {
+                    headers: ["Primitive", "Purpose", "Go / Rust Equivalent"],
+                    rows: [
+                        ["`up fn(...)` / `down f`", "Structured parallel task (`UpFlow<T>`) with value return", "`go fn()` + WaitGroup / `tokio::spawn`"],
+                        ["`FlowGroup` + `CancelToken`", "Group wait (`wait_all`, `wait_any`) and cooperative cancel", "`errgroup.Group` + `context.Context`"],
+                        ["`Pipe(cap)`", "Bounded typed channel (`val >> p`, `p >> v`)", "`make(chan T, cap)` / `mpsc::sync_channel`"],
+                        ["`side func` -> `Side<T>`", "User-space stackful cooperative generator (`down val`)", "Python generator / stackful coroutine"],
+                        ["`Atomic` / `Lock` / `RwLock`", "Lock-free LLVM atomics and scope-safe mutexes", "`sync/atomic`, `sync.RWMutex` / `std::sync`"],
+                        ["`asyncio` / `IoRing`", "Non-blocking `epoll`/`WSAPoll`/`io_uring` event reactor", "Go netpoller / `tokio` mio reactor"]
+                    ]
+                },
+                callouts: [
+                    {
+                        tone: "warning",
+                        title: "Pitfall: Mutating Unsynchronized Shared Lists Across up Tasks",
+                        body: "Pass immutable/frozen snapshots, communicate results via return values (`down f`) or `Pipe`, or guard shared state with `Atomic`/`Lock` rather than sharing a raw mutable list between concurrent tasks."
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "simd-acceleration",
+        group: "Systems & Runtime",
+        title: "SIMD & Hardware Acceleration",
+        subtitle: "List-native @ dot/matmul, 16-wide FMA, Simd<f32, 8>, @vectorize",
+        description: "Saturate modern AVX2 and NEON vector ports using list-native `@` dot products and matrix multiplication, portable `Simd` register types, and `@vectorize`/`@unroll` loop hints.",
+        related: ["primitive-types", "collections", "annotations-reflect", "cli-build"],
+        sections: [
+            {
+                id: "mental-model",
+                heading: "Portable Hardware Vectorization Without Intrinsics Soup",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: High-Level Math Syntax That Emits Real LLVM Vectors",
+                    body: "Instead of writing architecture-specific `#ifdef __AVX2__` / `__ARM_NEON` intrinsics, `up` lowers list-native numeric operations (`a @ b`, `.fma()`, `.relu()`, `.softmax()`) and explicit `Simd<f64, 4>` / `Simd<f32, 8>` register types directly to portable LLVM 18 vector IR with 4-accumulator superscalar ILP."
+                },
+                body: "Whether you write a linear algebra kernel, audio DSP filter, or ML inference layer (`up.num`, `up.ml`), you get vector registers and affine bounds-check elision automatically.",
+                bullets: [
+                    "**List-native SIMD on `[float]` and `[int]`**: `a @ b` (dot product or 2D matmul), `.sum()`, `.min_val()`, `.max_val()`, `.add(b)`, `.mul(b)`, `.fma(b, c)`, `.norm()`, `.relu()`, `.softmax()`, `.sigmoid()`.",
+                    "**Portable `Simd` value registers**: `Simd` (`Simd<f64, 4>`), `Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, `Simd<i64, 4>` with `.splat`, `.load`/`.store`, `.fma`, `.dot`, `.sum`, `.lane(i)`.",
+                    "**Loop auto-vectorization hints**: annotate hot `for` loops with `@vectorize(width = 8)` and `@unroll(4)`, and enable `--fp-contract` in `up build -O3 --fp-contract` for hardware FMA fusion."
+                ],
+                codeTitle: "simd_dot.up",
+                codeLang: "up",
+                code: `import accel
+
+func main() {
+    a = [1.0, 2.0, 3.0, 4.0]
+    b = [5.0, 6.0, 7.0, 8.0]
+    dot = a @ b
+    total = a.sum()
+    print(\`dot=\${dot} sum=\${total} lanes=\${Accel.simd_lanes()}\`)
+}`,
+                output: `dot=70 sum=10 lanes=4`
+            },
+            {
+                id: "simd-ops",
+                heading: "SIMD Feature Matrix",
+                table: {
+                    headers: ["Layer", "API / Syntax", "When To Use"],
+                    rows: [
+                        ["Operator & list methods", "`a @ b`, `a + b`, `a.fma(b, c)`, `a.relu()`", "Bulk vector/matrix math on `[float]` or `[int]`"],
+                        ["`Accel` helpers", "`Accel.dot_ilp(a, b, 4)`, `Accel.axpy(alpha, x, y)`", "Explicit 1/2/4-way superscalar ILP accumulator tuning"],
+                        ["`Simd<T, W>` registers", "`Simd<f32, 8>.splat(1.0)`, `.loadPtr()`, `.fma()`", "Custom inner kernels with deterministic register width"],
+                        ["Loop hints", "`@vectorize(width = 8)`, `@unroll(4)`", "Guiding LLVM 18 auto-vectorization on scalar `for` loops"]
+                    ]
+                },
+                callouts: [
+                    {
+                        tone: "tip",
+                        title: "Best Practice: Compile Numeric Benchmarks With -O3 --fp-contract",
+                        body: "Always measure SIMD workloads with `up build -O3 --fp-contract` (or `up profile run`). `-O0` uses the fast direct native backend for instant dev compiles rather than LLVM vector optimization passes."
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "networking",
+        group: "Systems & Runtime",
+        title: "Networking (TCP, UDP & HTTP)",
+        subtitle: "Scope-owned sockets, http client/server, net descriptors, IoRing",
+        description: "Build low-latency network services and HTTP clients with `tcp`, `udp`, `http`, zero-copy `net` descriptors (`writev2Fd`, `sendFileFd`), and `asyncio` / `IoRing`.",
+        related: ["concurrency", "crypto", "memory-model", "encodings"],
+        sections: [
+            {
+                id: "mental-model",
+                heading: "Sockets Owned by Lexical Scopes Never Leak File Descriptors",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: Every Listener and Connection Closes Deterministically",
+                    body: "In `up`, `TcpListener`, `TcpStream`, and `UdpSocket` attach to the lexical scope that created them. Even if a handler throws halfway through parsing a malformed request, leaving the scope closes the OS descriptor automatically."
+                },
+                body: "Start with high-level `import http` or `import tcp` for everyday services, and drop down to `import net` or `import asyncio` (`epoll`/`WSAPoll`/`IoRing`) when building high-connection-count servers.",
+                bullets: [
+                    "**TCP**: `tcp.listen(\"127.0.0.1\", 8080)`, `listener.accept()`, `tcp.connect(host, port)`, `.read(n)`, `.write(data)`.",
+                    "**UDP**: `udp.bind(host, port)` for stateless datagrams and discovery protocols.",
+                    "**HTTP**: `http.bind(host, port)` server plus `http.get(url)` / `http.post(url, body)` client.",
+                    "**Zero-copy `net` & `asyncio`**: `net.writev2Fd` scatter-gather writes, `net.sendFileFd` kernel file transfers, and `IoRing` on Linux."
+                ],
+                codeTitle: "tcp_echo.up",
+                codeLang: "up",
+                code: `import tcp
+
+func serveOnce(port: int) {
+    listener = tcp.listen("127.0.0.1", port)
+    conn = listener.accept()
+    req = conn.read(4096)
+    conn.write("HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nOK")
+    print(\`handled \${len(req)} bytes\`)
+}`
+            },
+            {
+                id: "net-table",
+                heading: "Networking Module Guide",
+                table: {
+                    headers: ["Module", "Primary Types / Functions", "Ideal Workload"],
+                    rows: [
+                        ["`http`", "`http.bind`, `http.get`, `http.post`, `HttpRequest`, `HttpResponse`", "REST APIs, webhooks, service-to-service calls"],
+                        ["`tcp`", "`tcp.listen`, `tcp.listenNb`, `tcp.connect`, `TcpStream`", "Custom binary protocols, RPC, proxies"],
+                        ["`udp`", "`udp.bind`, `udp.new`, `UdpSocket`", "DNS, telemetry, real-time game state"],
+                        ["`net`", "`writev2Fd`, `sendFileFd`, WebSocket helpers", "High-throughput static servers and framing"],
+                        ["`asyncio`", "`loopNew`, `loopAdd`, `loopWait`, `IoRing`", "C10K+ event-driven non-blocking I/O"]
+                    ]
+                },
+                callouts: [
+                    {
+                        tone: "warning",
+                        title: "Pitfall: Blocking the Event Loop Inside Non-Blocking Handlers",
+                        body: "When using `tcp.listenNb` + `asyncio`, offload CPU-heavy parsing or compression into an `up fn(...)` worker flow rather than stalling the reactor thread."
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "crypto",
+        group: "Systems & Runtime",
+        title: "Cryptography",
+        subtitle: "Constant-time SHA-256, HMAC, CSPRNG, and AEAD sealing",
+        description: "Compute SHA-256 digests and HMAC signatures, compare secrets in constant time with `constEq`, generate CSPRNG tokens, and encrypt binary payloads with authenticated AEAD.",
+        related: ["networking", "encodings", "compression", "stdlib"],
+        sections: [
+            {
+                id: "mental-model",
+                heading: "Safe-by-Default Primitives With Constant-Time Verification",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: Authenticated Encryption and Timing-Safe Equality Built In",
+                    body: "`import crypto` ships self-contained, zero-dependency primitives pruned completely from binaries that never import it. Secrets are verified with `crypto.constEq` so attackers cannot infer signature bytes from response timing."
+                },
+                body: "Use `crypto.sha256` and `crypto.hmacSha256` for content integrity and webhook signatures, `crypto.randomHex` for CSPRNG tokens and nonces, and `crypto.aeadSeal` / `crypto.aeadOpen` for domain-separated ChaCha20 + HMAC-SHA256 authenticated encryption.",
+                bullets: [
+                    "`crypto.sha256(data)` returns the lowercase 64-character hex SHA-256 digest.",
+                    "`crypto.hmacSha256(key, msg)` signs messages; always compare tags via `crypto.constEq(a, b)`.",
+                    "`crypto.aeadSeal` / `crypto.aeadVerify` / `crypto.aeadOpen` protect both confidentiality and integrity."
+                ],
+                codeTitle: "crypto_demo.up",
+                codeLang: "up",
+                code: `import crypto
+
+func main() {
+    digest = crypto.sha256("up-lang")
+    sig1 = crypto.hmacSha256("secret-key", "payload-v1")
+    sig2 = crypto.hmacSha256("secret-key", "payload-v1")
+    verified = crypto.constEq(sig1, sig2)
+    print(\`sha256_len=\${len(digest)} hmac_ok=\${verified}\`)
+}`,
+                output: `sha256_len=64 hmac_ok=true`
+            },
+            {
+                id: "api-matrix",
+                heading: "Core crypto API Summary",
+                table: {
+                    headers: ["Function", "Behavior"],
+                    rows: [
+                        ["`crypto.sha256(data)`", "Cryptographic SHA-256 hex digest"],
+                        ["`crypto.hmacSha256(key, msg)`", "Keyed HMAC-SHA256 authentication tag"],
+                        ["`crypto.constEq(a, b)`", "Constant-time comparison safe against timing side channels"],
+                        ["`crypto.aeadSeal / aeadVerify / aeadOpen`", "Domain-separated ChaCha20 + HMAC-SHA256 authenticated encryption"],
+                        ["`crypto.randomHex(nBytes)`", "OS CSPRNG random token generation"]
+                    ]
+                },
+                callouts: [
+                    {
+                        tone: "warning",
+                        title: "Pitfall: Comparing Signatures With ==",
+                        body: "Standard string `==` short-circuits on the first differing byte. Always compare MACs, API keys, and CSRF tokens with `crypto.constEq(expected, actual)`."
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "c-interop",
+        group: "Systems & Runtime",
+        title: "C ABI Interop",
+        subtitle: "@c.extern, @c.struct, @c.callback, Ptr, CMem, and dynlib",
+        description: "Call existing C libraries directly from `.up` files with zero C wrapper glue using `@c.extern`, `@c.struct`, `@c.callback`, `Ptr`, `dynlib`, and scope-owned `CMem`.",
+        related: ["memory-model", "android", "ios", "annotations-reflect"],
+        sections: [
+            {
+                id: "mental-model",
+                heading: "Zero-Glue Direct Native ABI Calls",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: Same Calling Convention, Scope-Managed Buffers",
+                    body: "`up` compiles directly through LLVM 18 using the platform C ABI. Declaring `@c.extern(lib = \"m\")` links directly against `libm` with zero marshalling thunks, while `CMem` binds raw C allocations to your lexical scope so native memory still frees deterministically."
+                },
+                body: "Use static `@c.extern` bindings when linking system or vendor libraries at build time, and `import dynlib` when loading optional `.so`, `.dylib`, or `.dll` plugins dynamically at runtime.",
+                bullets: [
+                    "`@c.extern(lib = \"m\")` declares an external C symbol and links `-lm` automatically.",
+                    "`@c.struct` guarantees C ABI field order, padding, and alignment.",
+                    "`@c.callback` exports an `up` function as a C function pointer for C APIs like `qsort` or GUI event hooks.",
+                    "`c.alloc`, `c.utf16`, `c.sizeOf<T>()`, `c.load<T>()`, `c.store()`, and `CMem` provide full low-level memory control."
+                ],
+                codeTitle: "c_bindings.up",
+                codeLang: "up",
+                code: `import c
+
+@c.extern(lib = "m")
+func cos(x: float) -> float
+
+@c.struct
+class Point2D {
+    x: float
+    y: float
+}
+
+func unitCos() -> float {
+    return cos(0.0)
+}`
+            },
+            {
+                id: "comparison",
+                heading: "C FFI Comparison Across Languages",
+                table: {
+                    headers: ["Language", "C Call Mechanism", "Call Overhead"],
+                    rows: [
+                        ["up", "`@c.extern(lib = \"...\")` direct LLVM call", "Zero (identical to C call)"],
+                        ["Go (cgo)", "`import \"C\"` stack switch + scheduler handoff", "High (~50-100 ns per call)"],
+                        ["Rust", "`extern \"C\"` + `unsafe { ... }`", "Zero (direct ABI call)"],
+                        ["Python (ctypes)", "Dynamic libffi marshalling", "Very high (microseconds)"]
+                    ]
+                },
+                callouts: [
+                    {
+                        tone: "warning",
+                        title: "Pitfall: Returning a Pointer to a Scoped CMem Buffer",
+                        body: "Wrap raw C pointers that need manual cleanup inside `CMem`, and never pass a pointer out of the scope that frees it unless you transfer or allocate with the callee's expected allocator."
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "android",
+        group: "Systems & Runtime",
+        title: "Android Target",
+        subtitle: "NDK cross-compile, dual-ABI APK, JNI bridge, and Java SDK",
+        description: "Cross-compile `.up` apps into native `arm64-v8a` and `x86_64` Android libraries (`libupapp.so`), package signed APKs, or bridge directly into existing Kotlin and Jetpack Compose projects.",
+        related: ["ios", "c-interop", "cli-build", "memory-model"],
+        sections: [
+            {
+                id: "android-live-result",
+                heading: "Live Rendered Android 14 Showcase",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: Native LLVM .so Core With Zero-Leak JNI Frame Scopes",
+                    body: "Every Android render or event frame runs inside a lexical scope frame so `memLive == 0` after every interaction -- yielding a 148.5 KB APK, 634 ms cold start, and 26.7 MB idle PSS on Android 14."
+                },
+                body: "All 4 showcase apps in `examples/android/` (`flutter_counter.up`, `todo_app.up`, `complex_dashboard.up`, and `android_widgets.up`) compile from `.up` to native LLVM 18 `libupapp.so` and run on Android 14 (API 34).",
+                demo: {
+                    light: "/assets/android_up_apps.webp",
+                    dark: "/assets/android_up_apps.webp",
+                    alt: "Animated recording of real up Android 14 apps including Flutter Counter, TODO App, Complex Dashboard, and native Android Widgets",
+                    caption: "Real Android 14 (API 34) emulator capture cycling through flutter_counter.up, todo_app.up, complex_dashboard.up, and android_widgets.up compiled natively with up."
+                }
+            },
+            {
+                id: "android-prereqs",
+                heading: "Step 1: Install Prerequisites",
+                body: "Install the `up` compiler, Android SDK Platform 34 (`android-34`), Build-Tools 35 (`aapt2`, `d8`, `apksigner`), and Android NDK 27+. Export `ANDROID_SDK_ROOT` and `ANDROID_NDK_HOME` so `up` resolves `<arch>-linux-android24-clang` automatically.",
+                steps: [
+                    { title: "Verify up toolchain", text: "Run `up version` and confirm LLVM 18 driver discovery works on your machine." },
+                    { title: "Install Android SDK & NDK", text: "Install `platforms;android-34`, `build-tools;35.0.0`, `platform-tools`, and `ndk;27.2.12479018` via Android Studio SDK Manager or `sdkmanager`." },
+                    { title: "Export environment variables", text: "Set `ANDROID_SDK_ROOT` and `ANDROID_NDK_HOME` in your shell profile (`~/.bashrc` or `~/.zshrc`)." }
+                ],
+                codeTitle: "shell",
+                codeLang: "bash",
+                code: `export ANDROID_SDK_ROOT="$HOME/Android/Sdk"
+export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"
+
+up version
+adb devices`
+            },
+            {
+                id: "android-step-by-step",
+                heading: "Steps 2 to 5: Build, Package, Install, and Verify",
+                body: "Follow this 5-step workflow to compile any `.up` app into a dual-ABI (`arm64-v8a` + `x86_64`) APK and verify zero leaks on a connected Android device or emulator.",
+                steps: [
+                    { title: "Author declarative UI in .up", text: "Use `examples/android/up_ui.up` (`scaffold`, `column`, `row`, `grid`, `card`, `button`, `input`, `tabs`, `barChart`) with reactive state and named arguments." },
+                    { title: "Cross-compile native .so libraries", text: "Run `up build --shared -O2 --target aarch64-linux-android` (device) and `--target x86_64-linux-android` (emulator). `runtime/android_jni.ll` exports the JNI hooks with zero C wrapper files." },
+                    { title: "Package and sign the APK", text: "Run `examples/android/build_apk.sh` to compile the thin `UpActivity.java` host, dex with `d8 --release`, bundle both `.so` slices, zipalign, and sign." },
+                    { title: "Install and launch via adb", text: "Deploy directly to your emulator or USB device using `adb install -r` and launch `UpActivity`." },
+                    { title: "Verify zero leaks", text: "Check `adb logcat -s UpAndroid` to confirm `memLive=0` after every interaction frame." }
+                ],
+                codeTitle: "shell",
+                codeLang: "bash",
+                code: `# Step 2: Cross-compile arm64-v8a shared library (.so)
+UP_PATH=examples/android up build --shared -O2 \\
+  --target aarch64-linux-android \\
+  -o build/arm64-v8a/libupapp.so examples/android/todo_app.up
+
+# Step 3: Package dual-ABI (arm64-v8a + x86_64) signed APK
+./examples/android/build_apk.sh \\
+  examples/android/todo_app.up dev.uplang.todo "up TODO" /tmp/up_todo.apk
+
+# Step 4: Install and launch
+adb install -r /tmp/up_todo.apk
+adb shell am start -n dev.uplang.todo/dev.uplang.android.UpActivity
+
+# Step 5: Verify zero native leaks on every UI frame
+adb logcat -d -s UpAndroid`
+            },
+            {
+                id: "android-sdk-uptrans",
+                heading: "Calling Android SDK APIs & Gradle Integration (uptrans)",
+                body: "When your app needs direct Android SDK access (`Activity`, `SharedPreferences`, `Toast`, `Intent`, Kotlin, or Jetpack Compose), pair `up` with `uptrans emit-java --android` and `uptrans android bridge --gradle`.",
+                demo: {
+                    light: "/assets/android_sdk_demo.webp",
+                    dark: "/assets/android_sdk_demo.webp",
+                    alt: "Animated recording of SdkDemoActivity running on Android 14 saving clicks to SharedPreferences and showing native Android Toast popups",
+                    caption: "Real Android 14 recording of SdkDemoActivity.up transpiled via uptrans emit-java --android, persisting clicks to SharedPreferences and triggering native Android Toasts."
+                },
+                codeTitle: "shell",
+                codeLang: "bash",
+                code: `# Model A: Transpile an Android Activity directly to Java 8
+uptrans emit-java uptrans/examples/android_sdk/SdkDemoActivity.up \\
+  --package dev.uplang.sdkdemo --android -o build/SdkDemoActivity.java
+
+# Model B: Generate native JNI bridge + LLVM thunks + Gradle AAR + Kotlin wrapper
+uptrans android bridge uptrans/examples/native_bridge/calc_engine.up \\
+  --package dev.uplang.calc --lib calcengine --gradle -o build/android-calc
+
+UP_EXTRA_IR=build/android-calc/CalcEngine_jni.ll \\
+  up build --shared -O2 --target aarch64-linux-android \\
+  -o build/android-calc/src/main/jniLibs/arm64-v8a/libcalcengine.so \\
+  uptrans/examples/native_bridge/calc_engine.up`
+            },
+            {
+                id: "android-troubleshooting",
+                heading: "Troubleshooting Common Pitfalls",
+                callouts: [
+                    {
+                        tone: "warning",
+                        title: "Common Android Build Pitfalls",
+                        body: "`clang not found`: confirm `ANDROID_NDK_HOME` points to the versioned NDK folder (`.../ndk/27.2.12479018`). `INSTALL_FAILED_NO_MATCHING_ABIS`: Intel/AMD emulators need `x86_64` while phones need `arm64-v8a`. `UnsatisfiedLinkError`: `System.loadLibrary(\"upapp\")` must match `libupapp.so` without `lib` or `.so`."
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "ios",
+        group: "Systems & Runtime",
+        title: "iOS Target",
+        subtitle: "Mach-O arm64, Swift 5.9, SwiftPM, and XCFramework",
+        description: "Cross-compile native Mach-O static libraries (`.a`) for iPhone (`aarch64-apple-ios`) and Apple Silicon or Intel iOS Simulators, and mount into SwiftUI or UIKit via zero-leak C-ABI bridges.",
+        related: ["android", "c-interop", "cli-build", "memory-model"],
+        sections: [
+            {
+                id: "ios-live-workflow",
+                heading: "Live Cross-Compile & Swift Interop Recording",
+                callout: {
+                    tone: "info",
+                    title: "Mental Model: Mach-O Static Archives + Generated SwiftPM Wrappers",
+                    body: "Every exported C-ABI function runs inside an automatic `@up_scope_enter` / `@up_scope_exit` frame and returns owned C strings freed via `defer { up_ios_free_str(ptr) }` so `up_ios_mem_live() == 0` stays invariant on iOS."
+                },
+                body: "Watch the full workflow: lowering `ProfileVC.up` to Swift 5.9, generating `UpBridge.h`, `module.modulemap`, `CalcEngine_ios.ll`, and `Package.swift`, cross-compiling `libcalc.a` for `aarch64-apple-ios`, and inspecting Mach-O symbols.",
+                demo: {
+                    cast: UP_IOS_WORKFLOW_CAST,
+                    castTitle: "up + uptrans iOS Mach-O & Swift",
+                    alt: "Interactive termrec playback showing uptrans emit-swift, uptrans ios bridge, up build --target aarch64-apple-ios, and Mach-O symbol verification",
+                    caption: "Interactive termrec playback of uptrans emit-swift, SwiftPM bridge generation, Mach-O arm64 compilation, and exported C-ABI symbol audit."
+                }
+            },
+            {
+                id: "ios-host-matrix",
+                heading: "What Runs on Linux vs macOS",
+                body: "LLVM 18 Mach-O cross-compilation and Swift code generation run on both Linux and macOS. Final `.xcframework` packaging, iOS Simulator execution, and App Store signing require Xcode on macOS.",
+                table: {
+                    headers: ["Host OS", "Capabilities"],
+                    rows: [
+                        ["Linux & macOS", "`up build --target aarch64-apple-ios`, simulator targets, `uptrans emit-swift`, `uptrans ios bridge --spm`, `llvm-nm` audits"],
+                        ["macOS + Xcode 15+", "`lipo`, `xcodebuild -create-xcframework`, SwiftPM linking, iOS Simulator UI tests, App Store signing"]
+                    ]
+                }
+            },
+            {
+                id: "ios-step-by-step",
+                heading: "Steps 1 to 5: Cross-Compile, Bridge, Package, and Mount",
+                steps: [
+                    { title: "Write shared logic or UIKit/SwiftUI source", text: "Start from `examples/ios/ios_showcase.up` or reuse an isomorphic `up_ui` app." },
+                    { title: "Cross-compile all 3 Mach-O slices", text: "Run `./examples/ios/build_ios_lib.sh` to emit `libupapp_arm64.a` (device), `libupapp_sim_arm64.a` (Apple Silicon Simulator), and `libupapp_sim_x64.a` (Intel Simulator)." },
+                    { title: "Generate C-ABI header, LLVM thunks & SPM package", text: "Run `uptrans ios bridge <file.up> --module <Name> --spm` to emit `UpBridge.h`, `module.modulemap`, `<Name>_ios.ll`, and `Package.swift`." },
+                    { title: "Create XCFramework (macOS)", text: "Combine simulator slices with `lipo` and build `UpApp.xcframework` with `xcodebuild -create-xcframework`." },
+                    { title: "Mount in SwiftUI / UIKit", text: "Render `UpSwiftUIHost()` and assert `up_ios_mem_live() == 0`." }
+                ],
+                codeTitle: "shell",
+                codeLang: "bash",
+                code: `# Step 2: Build all 3 Mach-O static libraries (Linux or macOS)
+./examples/ios/build_ios_lib.sh examples/ios/ios_showcase.up /tmp/up_ios_build
+
+# Step 3: Generate custom C-ABI bridge + LLVM _ios.ll thunks + Package.swift
+uptrans ios bridge uptrans/examples/native_bridge/calc_engine.up \\
+  --module CalcEngine --spm -o /tmp/ios-calc
+
+UP_EXTRA_IR=/tmp/ios-calc/CalcEngine_ios.ll \\
+  up build -O2 --target aarch64-apple-ios \\
+  -o /tmp/ios-calc/libcalcengine_arm64.a \\
+  uptrans/examples/native_bridge/calc_engine.up
+
+# Step 4 (macOS + Xcode): Combine simulator slices and create XCFramework
+lipo -create libupapp_sim_arm64.a libupapp_sim_x64.a -output libupapp_sim.a
+xcodebuild -create-xcframework \\
+  -library libupapp_arm64.a -headers examples/ios/host \\
+  -library libupapp_sim.a   -headers examples/ios/host \\
+  -output UpApp.xcframework`
+            },
+            {
+                id: "ios-swiftui-mount",
+                heading: "Mounting in SwiftUI or UIKit",
+                body: "Once `UpApp.xcframework` or the local Swift Package is linked in Xcode, host the native `up` engine in 3 lines of Swift.",
+                codeTitle: "ContentView.swift",
+                codeLang: "swift",
+                code: `import SwiftUI
+import UpApp
+
+struct ContentView: View {
+    var body: some View {
+        UpSwiftUIHost()
+    }
+}
+
+// Direct C-ABI call with deterministic zero-leak string cleanup
+let raw = up_native_formatReceipt("Pro", 1200)
+defer { up_ios_free_str(raw) }
+let receipt = String(cString: raw)
+assert(up_ios_mem_live() == 0)`,
+                callouts: [
+                    {
+                        tone: "warning",
+                        title: "Pitfall: Linking Device arm64 Into an Apple Silicon Simulator",
+                        body: "iOS devices (`aarch64-apple-ios`) and Apple Silicon Simulators (`aarch64-apple-ios-simulator`) are both arm64 but carry distinct Mach-O platform tags. Always package both slices in an XCFramework."
+                    }
+                ]
+            }
+        ]
+    }
+]

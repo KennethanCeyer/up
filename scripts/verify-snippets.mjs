@@ -46,6 +46,7 @@ function collectSnippets() {
         list.push({
           id: `docs/${ch.slug}#${sec.id}`,
           code: sec.code,
+          expectedOutput: typeof sec.output === "string" ? sec.output.trim() : null,
           maxSteps: 50000,
         });
       }
@@ -226,6 +227,42 @@ function collectAllUpSnippets() {
 }
 
 const allUpSnippets = collectAllUpSnippets();
+console.log(`[verify-snippets] docs structure gate across ${DOC_CHAPTERS.length} chapter(s)...`);
+const docSlugSet = new Set();
+let docStructFailures = 0;
+for (const ch of DOC_CHAPTERS) {
+  if (docSlugSet.has(ch.slug)) {
+    docStructFailures++;
+    console.error(`STRUCT FAIL duplicate chapter slug: ${ch.slug}`);
+  }
+  docSlugSet.add(ch.slug);
+}
+for (const ch of DOC_CHAPTERS) {
+  const rel = ch.related || [];
+  if (rel.length < 2) {
+    docStructFailures++;
+    console.error(`STRUCT FAIL docs/${ch.slug}: expected >= 2 related chapters, got ${rel.length}`);
+  }
+  for (const target of rel) {
+    if (!docSlugSet.has(target)) {
+      docStructFailures++;
+      console.error(`STRUCT FAIL docs/${ch.slug}: broken related slug '${target}'`);
+    }
+  }
+  const seenSecIds = new Set();
+  for (const sec of ch.sections || []) {
+    if (seenSecIds.has(sec.id)) {
+      docStructFailures++;
+      console.error(`STRUCT FAIL docs/${ch.slug}: duplicate section id '${sec.id}'`);
+    }
+    seenSecIds.add(sec.id);
+  }
+}
+if (docStructFailures > 0) {
+  console.error(`\n[verify-snippets] ${docStructFailures} docs structure issue(s) found.`);
+  process.exit(1);
+}
+console.log(`[verify-snippets] ALL ${DOC_CHAPTERS.length} chapter(s) passed structure & Related Docs checks.`);
 console.log(`[verify-snippets] static formatting & escaping gate across ${allUpSnippets.length} up snippet(s)...`);
 let lintFailures = 0;
 for (const s of allUpSnippets) {
@@ -253,6 +290,9 @@ for (const s of snippets) {
   const webRes = runUpInBrowser(s.code);
   const webErr = checkRes("browser", webRes);
   if (webErr) errs.push(webErr);
+  if (!webErr && s.expectedOutput && webRes.output.trim() !== s.expectedOutput) {
+    errs.push(`browser vs documented output mismatch: got ${JSON.stringify(webRes.output.trim())}, documented ${JSON.stringify(s.expectedOutput)}`);
+  }
 
   let natOut = null;
   if (upxBin) {
