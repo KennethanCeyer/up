@@ -1,4 +1,20 @@
-// Google Analytics 4 helpers for SPA routing and per-article reading telemetry
+// Google Analytics 4 helpers for SPA routing, article reading, and privacy-safe code Run telemetry.
+//
+// Privacy & GA4 compliance guarantees for code execution telemetry:
+// 1. NEVER send raw source code, stdout/output, query strings, or unsanitized error text.
+// 2. Strip emails, URLs, IP addresses, filesystem paths, secrets/tokens, quoted literals,
+//    user identifiers in ReferenceError/assert messages, and numeric values before emitting
+//    `error_signature` (capped at <= 96 chars, strictly within GA4's 100-char value limit).
+// 3. Emit low-cardinality structured enums (`run_site`, `run_surface`, `run_status`, `run_engine`,
+//    `error_category`, `error_code`) so errors aggregate cleanly without PII or `(other)` collapse.
+
+const SITE_ID = "up"
+
+const SAFE_CAPABILITY_RE = new RegExp("^(import:)?(fs|file|net|http|https|tcp|udp|os|process|env|c|ffi|crypto|dynlib|syscall|threads|worker_threads|node:[a-z_]+)(\\.[a-zA-Z0-9_]+)?$")
+const SAFE_TYPE_TOKENS = new Set([
+    "int", "float", "str", "bool", "byte", "nil", "void", "any",
+    "List", "Map", "Set", "Array", "Tuple", "Option", "Result", "Error"
+])
 
 func getGtag() {
     if typeof window === "undefined" { return null }
@@ -15,9 +31,174 @@ export func resolveContentGroup(route) {
     if route === "/docs" || route.startsWith("/docs/") { return "docs" }
     if route === "/reference" || route.startsWith("/reference/") { return "reference" }
     if route === "/benchmarks" { return "benchmarks" }
-    if route === "/playground" { return "playground" }
+    if route === "/playground" || route.startsWith("/playground") { return "playground" }
+    if route === "/examples" || route.startsWith("/examples/") { return "examples" }
+    if route === "/guides" || route.startsWith("/guides/") { return "guides" }
     if route === "/downloads" || route === "/install" { return "downloads" }
     return "other"
+}
+
+export func sanitizeSlug(raw, maxLen) {
+    const cap = typeof maxLen === "number" && maxLen > 0 ? maxLen : 64
+    const s = String(raw || "")
+        .trim()
+        .toLowerCase()
+        .replace(new RegExp("[^a-z0-9._:/-]+", "g"), "_")
+        .replace(new RegExp("^_+|_+$", "g"), "")
+    if !s { return "unknown" }
+    return s.length > cap ? s.slice(0, cap) : s
+}
+
+export func normalizeEngine(rawEngine) {
+    const raw = String(rawEngine || "").trim().toLowerCase()
+    if !raw { return "unknown" }
+    if raw.indexOf("compat") >= 0 { return "upx_vm_compat" }
+    if raw.indexOf("fallback") >= 0 || raw.indexOf("local") >= 0 || raw.indexOf("browser") >= 0 {
+        return "browser_fallback"
+    }
+    if raw.indexOf("upx") >= 0 { return "upx_vm" }
+    if raw.indexOf("wasm") >= 0 { return "wasm_vm" }
+    return sanitizeSlug(raw.replace(new RegExp("[\\s()-]+", "g"), "_"), 40)
+}
+
+export func sanitizeCapability(rawCap) {
+    const cap = String(rawCap || "").trim()
+    if !cap { return "" }
+    return SAFE_CAPABILITY_RE.test(cap) ? cap : ""
+}
+
+export func extractErrorLineNumber(rawError, explicitLine) {
+    if typeof explicitLine === "number" && Number.isFinite(explicitLine) && explicitLine > 0 {
+        return Math.trunc(explicitLine)
+    }
+    const msg = String(rawError || "")
+    if !msg { return 0 }
+    const mArrow = new RegExp("-->\\s*[^\\s:]+:(\\d+):(\\d+)").exec(msg)
+    if mArrow { return parseInt(mArrow[1], 10) || 0 }
+    const mFile = new RegExp("(?:main\\.up|script\\.up|<eval>|<source>|[A-Za-z0-9_.-]+\\.upx?):(\\d+)(?::\\d+)?").exec(msg)
+    if mFile { return parseInt(mFile[1], 10) || 0 }
+    const mLine = new RegExp("\\bline\\s+(\\d+)\\b", "i").exec(msg)
+    if mLine { return parseInt(mLine[1], 10) || 0 }
+    return 0
+}
+
+export func sanitizeErrorSignature(rawError) {
+    const raw = String(rawError || "")
+    if !raw.trim() { return "unknown_error" }
+
+    // Keep only the first non-empty diagnostic line to avoid stack dumps or source excerpts.
+    const lines = raw.split(new RegExp("\\r?\\n"))
+    let line = ""
+    for (let i = 0; i < lines.length; i = i + 1) {
+        const t = lines[i].trim()
+        if t !== "" {
+            line = t
+            break
+        }
+    }
+    if !line { return "unknown_error" }
+
+    // Strip assertion operand values completely so user runtime values never leave the browser.
+    if new RegExp("^assert(Eq|Ne|Lt|Gt|Le|Ge|True|False)?\\s+failed", "i").test(line) {
+        const am = new RegExp("^(assert(?:Eq|Ne|Lt|Gt|Le|Ge|True|False)?\\s+failed)", "i").exec(line)
+        return am ? am[1] : "assertion failed"
+    }
+    if new RegExp("^assertion\\s+failed", "i").test(line) {
+        return "assertion failed"
+    }
+
+    // Redact emails, URLs, IP addresses, auth headers, and filesystem paths.
+    line = line.replace(new RegExp("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "g"), "<email>")
+    line = line.replace(new RegExp("https?://[^\\s'\"`)]+", "gi"), "<url>")
+    line = line.replace(new RegExp("\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?\\b", "g"), "<ip>")
+    line = line.replace(new RegExp("\\b(Bearer|Basic|Token)\\s+[A-Za-z0-9._~+/=-]+", "gi"), "$1 <redacted>")
+    line = line.replace(new RegExp("\\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|AIza|xox[baprs])[-_A-Za-z0-9]{8,}", "g"), "<redacted>")
+    line = line.replace(new RegExp("(?:[A-Za-z]:\\\\|/(?:Users|home|tmp|var|etc|opt|srv|root|workspace)/)[^\\s'\"`:;)]+", "g"), "<path>")
+
+    // Redact quoted strings except strictly allowlisted sandbox capabilities and primitive type names.
+    line = line.replace(new RegExp("([\"'`])([^\"'`\\\\]*(?:\\\\.[^\"'`\\\\]*)*)\\1", "g"), (_m, _q, inner) => {
+        const trimmed = String(inner || "").trim()
+        if SAFE_CAPABILITY_RE.test(trimmed) { return "'" + trimmed + "'" }
+        if SAFE_TYPE_TOKENS.has(trimmed) { return "'" + trimmed + "'" }
+        return "<str>"
+    })
+
+    // Redact user identifier names in standard JS/runtime error messages.
+    line = line.replace(new RegExp("\\b(ReferenceError:\\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\\s+is\\s+not\\s+defined)", "g"), "$1<ident>$3")
+    line = line.replace(new RegExp("(Cannot\\s+read\\s+propert(?:y|ies)\\s+of\\s+(?:null|undefined)\\s*\\(reading\\s+)[^)]+(\\))", "gi"), "$1<prop>$2")
+    line = line.replace(new RegExp("(Unexpected\\s+(?:token|identifier|end\\s+of\\s+input))(?:\\s+[^\\s,;]+)?", "gi"), "$1")
+    line = line.replace(new RegExp("([A-Za-z0-9_.-]+\\.upx?):\\d+(?::\\d+)?", "g"), "$1:<line>")
+
+    // Redact long high-entropy tokens and standalone numeric literals.
+    line = line.replace(new RegExp("\\b[0-9a-fA-F]{16,}\\b", "g"), "<redacted>")
+    line = line.replace(new RegExp("\\b[A-Za-z0-9_-]{24,}\\b", "g"), "<redacted>")
+    line = line.replace(new RegExp("\\b\\d+(?:\\.\\d+)?\\b", "g"), "<num>")
+
+    // Collapse whitespace and enforce <= 96 chars (GA4 parameter value max is 100 chars).
+    line = line.replace(new RegExp("\\s+", "g"), " ").trim()
+    if !line { return "unknown_error" }
+    return line.length > 96 ? line.slice(0, 96).trim() : line
+}
+
+export func classifyRunError(rawError, blockedCapability) {
+    const raw = String(rawError || "").trim()
+    const lower = raw.toLowerCase()
+    const cap = sanitizeCapability(blockedCapability)
+    const signature = sanitizeErrorSignature(raw)
+
+    // 1. Explicit compiler / VM diagnostic codes (E_SANDBOX, E_UNDEFINED_CALL, E_CAST, etc.)
+    const codeMatch = new RegExp("\\b(E_[A-Z0-9_]{2,32})\\b").exec(raw)
+    let code = codeMatch ? codeMatch[1] : ""
+
+    // 2. Fallback structured code classification
+    if !code {
+        if cap !== "" || lower.indexOf("sandboxpolicy") >= 0 || lower.indexOf("capability") >= 0 && lower.indexOf("blocked") >= 0 {
+            code = "E_SANDBOX"
+        } else if lower.indexOf("timed out") >= 0 || lower.indexOf("timeout") >= 0 {
+            code = "E_TIMEOUT"
+        } else if lower.indexOf("step limit") >= 0 || lower.indexOf("max-steps") >= 0 || lower.indexOf("iterations") >= 0 {
+            code = "E_STEP_LIMIT"
+        } else if lower.indexOf("buffer limit") >= 0 || lower.indexOf("byte limit") >= 0 || lower.indexOf("size limit") >= 0 || lower.indexOf("too large") >= 0 {
+            code = "E_RESOURCE_LIMIT"
+        } else if new RegExp("assert(?:eq|ne|lt|gt|le|ge|true|false)?\\s+failed|assertion\\s+failed").test(lower) {
+            code = "E_ASSERT"
+        } else if new RegExp("^(syntaxerror|referenceerror|typeerror|rangeerror|urierror|evalerror)\\b", "i").test(raw) {
+            const jsMatch = new RegExp("^([A-Za-z]+Error)\\b").exec(raw)
+            code = jsMatch ? jsMatch[1] : "E_RUNTIME"
+        } else if lower.indexOf("failed to fetch") >= 0 || lower.indexOf("networkerror") >= 0 || lower.indexOf("http 5") >= 0 || lower.indexOf("http 4") >= 0 || lower.indexOf("unreachable") >= 0 || lower.indexOf("invalid json request") >= 0 {
+            code = "E_API_NETWORK"
+        } else if lower.indexOf("out of bounds") >= 0 || lower.indexOf("index out") >= 0 {
+            code = "E_BOUNDS"
+        } else if lower.indexOf("unexpected token") >= 0 || lower.indexOf("unexpected end") >= 0 || lower.indexOf("parse error") >= 0 || lower.indexOf("syntax error") >= 0 || lower.indexOf("expected ") >= 0 {
+            code = "E_SYNTAX"
+        } else if lower.indexOf("undefined") >= 0 || lower.indexOf("not defined") >= 0 || lower.indexOf("is not a function") >= 0 || lower.indexOf("unknown function") >= 0 {
+            code = "E_UNDEFINED"
+        } else if lower.indexOf("cannot cast") >= 0 || lower.indexOf("cannot mix") >= 0 || lower.indexOf("type mismatch") >= 0 || lower.indexOf("expects ") >= 0 {
+            code = "E_TYPE"
+        } else {
+            code = "E_RUNTIME"
+        }
+    }
+
+    // 3. Fixed low-cardinality category enum
+    let category = "runtime"
+    if code === "E_SANDBOX" { category = "sandbox_blocked" }
+    else if code === "E_STEP_LIMIT" { category = "step_limit" }
+    else if code === "E_TIMEOUT" { category = "timeout" }
+    else if code === "E_RESOURCE_LIMIT" { category = "resource_limit" }
+    else if code === "E_SYNTAX" || code === "E_PARSE" || code === "SyntaxError" { category = "syntax" }
+    else if code === "E_TYPE" || code === "E_CAST" || code === "TypeError" { category = "type_error" }
+    else if code === "E_UNDEFINED" || code === "E_UNDEFINED_CALL" || code === "ReferenceError" { category = "undefined_symbol" }
+    else if code === "E_ASSERT" { category = "assertion" }
+    else if code === "E_BOUNDS" || code === "RangeError" { category = "bounds" }
+    else if code === "E_API_NETWORK" { category = "network_api" }
+
+    return {
+        category: category,
+        code: code,
+        signature: signature,
+        capability: cap
+    }
 }
 
 export func trackEvent(name, params) {
@@ -31,17 +212,18 @@ export func trackEvent(name, params) {
 export func trackPageView(route, meta) {
     const gtag = getGtag()
     if !gtag { return }
-    const pagePath = typeof window !== "undefined" && window.location
-        ? (window.location.pathname + (window.location.search || ""))
+    const pathname = typeof window !== "undefined" && window.location && window.location.pathname
+        ? window.location.pathname
         : (route || "/")
     const pageLocation = typeof window !== "undefined" && window.location
-        ? window.location.href
-        : ("https://uplang.dev" + (route || "/"))
+        ? (window.location.origin + pathname)
+        : ("https://uplang.dev" + pathname)
     const params = {
-        page_title: (meta && meta.title) ? meta.title : (typeof document !== "undefined" ? document.title : "up"),
-        page_path: pagePath,
+        page_title: (meta && meta.title) ? meta.title : (typeof document !== "undefined" ? document.title : SITE_ID),
+        page_path: pathname,
         page_location: pageLocation,
-        content_group: resolveContentGroup(route)
+        content_group: resolveContentGroup(route || pathname),
+        run_site: SITE_ID
     }
     if meta && meta.articleSlug {
         params.article_slug = meta.articleSlug
@@ -52,6 +234,54 @@ export func trackPageView(route, meta) {
     try {
         gtag("event", "page_view", params)
     } catch (e) {}
+}
+
+export func trackCodeRun(info) {
+    if !info { return }
+    const ok = !!info.ok
+    const pathname = typeof window !== "undefined" && window.location && window.location.pathname
+        ? window.location.pathname
+        : "/"
+    const codeStr = typeof info.code === "string" ? info.code : ""
+    const codeLines = typeof info.codeLines === "number"
+        ? Math.max(0, Math.trunc(info.codeLines))
+        : (codeStr ? codeStr.split("\n").length : 0)
+    const durationMs = typeof info.elapsedMs === "number" && Number.isFinite(info.elapsedMs)
+        ? Math.max(0, Math.round(info.elapsedMs))
+        : 0
+
+    const params = {
+        run_site: sanitizeSlug(info.site || SITE_ID, 32),
+        run_surface: sanitizeSlug(info.surface || "code_block", 32),
+        run_status: ok ? "ok" : "error",
+        run_engine: normalizeEngine(info.engine),
+        run_preset: sanitizeSlug(info.preset || "custom", 64),
+        run_modified: info.modified ? "true" : "false",
+        run_duration_ms: durationMs,
+        run_code_lines: codeLines,
+        content_group: resolveContentGroup(pathname),
+        page_path: pathname
+    }
+
+    if info.fallbackReason && info.fallbackReason !== "none" {
+        params.run_fallback = sanitizeSlug(info.fallbackReason, 32)
+    }
+
+    if !ok {
+        const classified = classifyRunError(info.error, info.blockedCapability)
+        params.error_category = classified.category
+        params.error_code = classified.code
+        params.error_signature = classified.signature
+        params.error_line = extractErrorLineNumber(info.error, info.errorLine)
+        if classified.capability !== "" {
+            params.error_capability = classified.capability
+        }
+    }
+
+    trackEvent("code_run", params)
+    if !ok {
+        trackEvent("code_run_error", params)
+    }
 }
 
 export func trackArticleView(post) {
