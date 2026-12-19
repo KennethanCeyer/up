@@ -125,6 +125,7 @@ const SECTION_LABELS = {
   downloads: "Downloads",
   benchmarks: "Benchmarks",
   playground: "Playground",
+  blog: "Blog",
 };
 
 function cleanBreadcrumbTitle(title) {
@@ -193,7 +194,7 @@ function injectSeo(templateHtml, route, ssrHtml, meta, routeSet) {
   if (breadcrumb) jsonLdList.push(breadcrumb);
 
   if (route === "/") {
-    const navOrder = ["docs", "reference", "install", "downloads", "benchmarks", "playground"];
+    const navOrder = ["docs", "reference", "install", "downloads", "benchmarks", "playground", "blog"];
     const navItems = navOrder
       .filter((sec) => routeSet && routeSet.has(`/${sec}`))
       .map((sec) => ({
@@ -226,6 +227,40 @@ function injectSeo(templateHtml, route, ssrHtml, meta, routeSet) {
       },
       ...navItems
     );
+  } else if (route.startsWith("/blog/")) {
+    const blogOgImage = meta.ogImage ? `${SITE_URL}${meta.ogImage}` : `${SITE_URL}/og-image.png`;
+    jsonLdList.push({
+      "@context": "https://schema.org",
+      "@type": "BlogPosting",
+      headline: cleanBreadcrumbTitle(meta.title),
+      description: meta.description,
+      image: blogOgImage,
+      datePublished: meta.date || undefined,
+      dateModified: meta.date || undefined,
+      url: canonical,
+      mainEntityOfPage: { "@type": "WebPage", "@id": canonical },
+      inLanguage: "en",
+      keywords: (meta.tags || []).join(", ") || undefined,
+      author: authorObj,
+      publisher: {
+        "@type": "Organization",
+        name: "up",
+        url: SITE_URL,
+        logo: { "@type": "ImageObject", url: `${SITE_URL}/apple-touch-icon.png` },
+      },
+      isPartOf: { "@type": "Blog", name: "up Blog", url: `${SITE_URL}/blog` },
+    });
+  } else if (route === "/blog") {
+    jsonLdList.push({
+      "@context": "https://schema.org",
+      "@type": "Blog",
+      name: meta.title,
+      description: meta.description,
+      url: canonical,
+      inLanguage: "en",
+      author: authorObj,
+      isPartOf: { "@type": "WebSite", url: SITE_URL },
+    });
   } else if (route.startsWith("/docs") || route.startsWith("/reference")) {
     jsonLdList.push({
       "@context": "https://schema.org",
@@ -270,7 +305,15 @@ function injectSeo(templateHtml, route, ssrHtml, meta, routeSet) {
     /<meta property="og:description" content="[^"]*"\s*\/>/,
     `<meta property="og:description" content="${escapeAttr(meta.description)}" />`
   );
-  const ogImageUrl = `${SITE_URL}/og-image.png`;
+  const ogType = meta.ogType || (route.startsWith("/blog/") ? "article" : "website");
+  const ogImageUrl = meta.ogImage ? `${SITE_URL}${meta.ogImage}` : `${SITE_URL}/og-image.png`;
+  const ogImageType = /\.(jpe?g)$/i.test(ogImageUrl) ? "image/jpeg" : "image/png";
+  const ogImageAlt = meta.ogImageAlt || "up programming language logo and overview card";
+
+  html = html.replace(
+    /<meta property="og:type" content="[^"]*"\s*\/>/,
+    `<meta property="og:type" content="${escapeAttr(ogType)}" />`
+  );
   html = html.replace(
     /<meta property="og:url" content="[^"]*"\s*\/>/,
     `<meta property="og:url" content="${escapeAttr(canonical)}" />`
@@ -284,12 +327,20 @@ function injectSeo(templateHtml, route, ssrHtml, meta, routeSet) {
     `<meta property="og:image:secure_url" content="${escapeAttr(ogImageUrl)}" />`
   );
   html = html.replace(
+    /<meta property="og:image:type" content="[^"]*"\s*\/>/,
+    `<meta property="og:image:type" content="${escapeAttr(ogImageType)}" />`
+  );
+  html = html.replace(
     /<meta property="og:image:width" content="[^"]*"\s*\/>/,
     `<meta property="og:image:width" content="1200" />`
   );
   html = html.replace(
     /<meta property="og:image:height" content="[^"]*"\s*\/>/,
     `<meta property="og:image:height" content="630" />`
+  );
+  html = html.replace(
+    /<meta property="og:image:alt" content="[^"]*"\s*\/>/,
+    `<meta property="og:image:alt" content="${escapeAttr(ogImageAlt)}" />`
   );
   html = html.replace(
     /<meta name="twitter:card" content="[^"]*"\s*\/>/,
@@ -308,9 +359,23 @@ function injectSeo(templateHtml, route, ssrHtml, meta, routeSet) {
     `<meta name="twitter:image" content="${escapeAttr(ogImageUrl)}" />`
   );
   html = html.replace(
-    "<!--SEO_EXTRA-->",
-    `<script type="application/ld+json">${jsonLd}</script>`
+    /<meta name="twitter:image:alt" content="[^"]*"\s*\/>/,
+    `<meta name="twitter:image:alt" content="${escapeAttr(ogImageAlt)}" />`
   );
+
+  const extraMetaLines = [];
+  if (route.startsWith("/blog/")) {
+    if (meta.date) {
+      extraMetaLines.push(`<meta property="article:published_time" content="${escapeAttr(meta.date)}T00:00:00Z" />`);
+      extraMetaLines.push(`<meta property="article:modified_time" content="${escapeAttr(meta.date)}T00:00:00Z" />`);
+    }
+    extraMetaLines.push(`<meta property="article:author" content="https://www.sungmin.me" />`);
+    for (const tag of meta.tags || []) {
+      extraMetaLines.push(`<meta property="article:tag" content="${escapeAttr(tag)}" />`);
+    }
+  }
+  extraMetaLines.push(`<script type="application/ld+json">${jsonLd}</script>`);
+  html = html.replace("<!--SEO_EXTRA-->", extraMetaLines.join("\n  "));
   html = html.replace("<!--SSR_OUTLET-->", ssrHtml);
   return html;
 }

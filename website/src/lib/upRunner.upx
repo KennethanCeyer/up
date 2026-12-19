@@ -455,6 +455,7 @@ func normalizeExpr(line, classNames) {
         s = s.replace(new RegExp("\\.toLower\\(\\)", "g"), ".toLowerCase()")
         s = s.replace(new RegExp("([0-9A-Za-z_\\)\\]]+)\\s*//\\s*([0-9A-Za-z_\\(]+)", "g"), "Math.trunc(($1) / ($2))")
         s = s.replace(new RegExp("\\bup\\s+([A-Za-z_][A-Za-z0-9_]*\\s*\\([^\\n]*\\))", "g"), "__upFlow(() => ($1))")
+        s = s.replace(new RegExp("\\bside\\s+([A-Za-z_][A-Za-z0-9_]*\\s*\\([^\\n]*\\))", "g"), "__upSide($1)")
         s = s.replace(new RegExp("\\bdown\\s+([A-Za-z_][A-Za-z0-9_]*)", "g"), "__upDown($1)")
         s = s.replace(new RegExp("\\.reduce\\(([^,]+),\\s*(\\([^)]*\\)\\s*=>[^\\n)]+)\\)", "g"), ".reduce($2, $1)")
         s = stripGenericCallsRaw(s)
@@ -567,6 +568,8 @@ export func transpileUpToJs(source) {
     let outFnBraceDepth = 0
     let inOutBlock = false
     let outBlockBraceDepth = 0
+    let inSideFn = false
+    let sideFnBraceDepth = 0
     const receivers = []
     const classNames = []
     const classNameSet = new Set()
@@ -837,6 +840,21 @@ export func transpileUpToJs(source) {
             }
         }
 
+        if inSideFn {
+            sideFnBraceDepth = sideFnBraceDepth + braceDelta
+            if sideFnBraceDepth <= 0 && trimmed === "}" {
+                inSideFn = false
+                sideFnBraceDepth = 0
+                out.push("}")
+                continue
+            }
+            const sideYield = new RegExp("^down\\s+(.+)$").exec(trimmed)
+            if sideYield {
+                out.push("yield (" + normalizeExpr(sideYield[1], classNames) + ");")
+                continue
+            }
+        }
+
         // Top-level test block: `test "label" {`
         const testM = new RegExp("^test\\s+[\"']([^\"']+)[\"']\\s*\\{$").exec(trimmed)
         if testM && !inClass {
@@ -893,6 +911,16 @@ export func transpileUpToJs(source) {
             const isAsync = trimmed.startsWith("async ")
             const body = normalizeExpr(fnSingle[3].trim(), classNames)
             out.push((isAsync ? "async " : "") + "function " + fnSingle[1] + "(" + stripTypeAnn(fnSingle[2]) + ") { " + body + " }")
+            continue
+        }
+
+        // Side coroutine function: `side func name<T>(args) -> Ret {`
+        const sideFnM = new RegExp("^side\\s+func\\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]+>)?\\s*\\(([^)]*)\\)(?:\\s*->\\s*[^{=>]+)?\\s*\\{$").exec(trimmed)
+        if sideFnM && !inClass {
+            resetDeclaredVars(declaredVars, sideFnM[2])
+            inSideFn = true
+            sideFnBraceDepth = 1
+            out.push("function* " + sideFnM[1] + "(" + stripTypeAnn(sideFnM[2]) + ") {")
             continue
         }
 
@@ -1040,7 +1068,11 @@ export func transpileUpToJs(source) {
                 if declaredVars.has(names[k]) { allNew = false }
                 declaredVars.add(names[k])
             }
-            out.push((allNew ? "let [" : "[") + names.join(", ") + "] = " + tupAssign[2])
+            let rhsVal = tupAssign[2].trim()
+            if rhsVal.startsWith("(") && rhsVal.endsWith(")") {
+                rhsVal = "[" + rhsVal.slice(1, rhsVal.length - 1) + "]"
+            }
+            out.push((allNew ? "let [" : "[") + names.join(", ") + "] = " + rhsVal)
             continue
         }
         // const / typed var assignment: `const x: T = expr` or `x: T = expr` or `x = expr`
@@ -1329,7 +1361,14 @@ export func runUpInBrowser(source) {
     }
     const __upClone = (xs) => Array.isArray(xs) ? xs.slice() : []
     const __upFlow = (fn) => ({ __val: fn() })
-    const __upDown = (f) => f && typeof f === "object" && "__val" in f ? f.__val : f
+    const __upSide = (gen) => ({
+        __isSide: true,
+        next: () => {
+            const r = gen.next()
+            return r.value
+        }
+    })
+    const __upDown = (f) => f && typeof f === "object" ? (f.__isSide ? f.next() : ("__val" in f ? f.__val : f)) : f
     const __upTupleKey = (...parts) => "(" + parts.map((p) => String(p)).join(", ") + ")"
     const __upMapFromPairs = (pairs) => {
         const obj = Object.create(null)
@@ -1525,7 +1564,7 @@ export func runUpInBrowser(source) {
             "StrBuf", "Error", "json", "crypto",
             "isNil", "isSome", "unwrapOr", "expect",
             "assertEq", "assertTrue",
-            "__upTick", "__upRange", "__upClone", "__upFlow", "__upDown",
+            "__upTick", "__upRange", "__upClone", "__upFlow", "__upSide", "__upDown",
             "__upCast", "__upTryCast", "__upIs", "__upTypeof",
             "__upIsNil", "__upIsSome", "__upUnwrapOr", "__upExpect",
             "__upTupleKey", "__upMapFromPairs", "__upSet", "__upFixedArr",
@@ -1539,7 +1578,7 @@ export func runUpInBrowser(source) {
             StrBuf, UpError, json, cryptoApi,
             __upIsNil, __upIsSome, __upUnwrapOr, __upExpect,
             assertEq, assertTrue,
-            __upTick, __upRange, __upClone, __upFlow, __upDown,
+            __upTick, __upRange, __upClone, __upFlow, __upSide, __upDown,
             __upCast, __upTryCast, __upIs, __upTypeof,
             __upIsNil, __upIsSome, __upUnwrapOr, __upExpect,
             __upTupleKey, __upMapFromPairs, __upSet, __upFixedArr

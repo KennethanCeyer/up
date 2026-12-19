@@ -1,0 +1,529 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Callout, HeadingAnchor, renderInline, scrollToCurrentHash, scrollToElementById } from 'wrapup'
+import { BLOG_POSTS, findBlogPost } from '../data/blog.upx'
+import { CodeBlock } from '../components/CodeBlock.upx'
+import { TermrecCastPlayer } from '../components/TermrecCastPlayer.upx'
+import { BlogImageLightbox } from '../components/BlogImageLightbox.upx'
+import { trackArticleReadComplete, trackArticleScroll, trackArticleShare, trackArticleView } from '../lib/analytics.upx'
+
+const UP_MARK_D = "M80.00 110.20 C75.77 108.92 72.14 105.84 69.50 102.33 C69.22 96.58 74.02 91.11 73.79 85.28 C73.58 79.96 70.34 75.10 69.89 69.71 C68.95 72.60 69.64 76.32 70.03 79.40 C50.80 77.66 32.51 68.21 19.53 53.98 C6.89 40.11 -0.33 20.56 2.75 1.82 C7.57 12.27 15.21 21.27 24.47 28.16 C31.84 33.65 41.47 35.33 48.14 41.60 C54.73 47.78 61.34 56.27 71.12 56.25 C75.00 51.69 75.21 43.36 83.89 41.99 C86.36 41.60 90.04 40.38 90.20 44.08 C88.11 43.00 86.67 45.97 85.96 47.56 C84.59 50.59 87.68 56.95 88.88 56.25 C98.66 56.27 105.27 47.78 111.86 41.60 C118.53 35.33 128.16 33.65 135.53 28.16 C144.79 21.27 152.43 12.27 157.25 1.82 C160.33 20.56 153.11 40.11 140.47 53.98 C127.49 68.21 109.20 77.66 89.97 79.40 C90.36 76.32 91.05 72.60 90.11 69.71 C89.66 75.10 86.42 79.96 86.21 85.28 C85.98 91.11 90.78 96.58 90.50 102.33 C87.86 105.84 84.23 108.92 80.00 110.20 Z"
+
+func copyText(text) {
+    if typeof window === "undefined" { return }
+    if navigator.clipboard && navigator.clipboard.writeText {
+        navigator.clipboard.writeText(text).catch(() => {})
+    }
+}
+
+export func BlogPostPage({ slug, navigate, openPlaygroundWith, theme }) {
+    const post = findBlogPost(slug)
+    const firstSecId = post && post.sections && post.sections.length > 0 ? post.sections[0].id : ""
+    const [activeSectionId, setActiveSectionId] = useState(firstSecId)
+    const [readProgress, setReadProgress] = useState(0)
+    const [copied, setCopied] = useState(false)
+    const [lightboxIdx, setLightboxIdx] = useState(-1)
+    const articleRef = useRef(null)
+    const copyTimerRef = useRef(null)
+    const lightboxTriggerRef = useRef(null)
+
+    const mediaItems = useMemo(() => {
+        if !post || !post.sections { return [] }
+        const list = []
+        for (let i = 0; i < post.sections.length; i = i + 1) {
+            const sec = post.sections[i]
+            if sec.diagram {
+                list.push({
+                    key: "diag-" + sec.id,
+                    src: theme === "dark" ? sec.diagram.dark : sec.diagram.light,
+                    alt: sec.diagram.alt || sec.heading,
+                    caption: sec.diagram.caption || sec.heading
+                })
+            }
+            if sec.gallery {
+                for (let g = 0; g < sec.gallery.length; g = g + 1) {
+                    const gi = sec.gallery[g]
+                    list.push({
+                        key: "gal-" + sec.id + "-" + g,
+                        src: theme === "dark" ? (gi.dark || gi.light) : gi.light,
+                        alt: gi.alt || gi.title,
+                        caption: gi.title
+                    })
+                }
+            }
+        }
+        return list
+    }, [post, theme])
+
+    const openMediaByKey = (key, triggerEl) => {
+        lightboxTriggerRef.current = triggerEl || null
+        for (let i = 0; i < mediaItems.length; i = i + 1) {
+            if mediaItems[i].key === key {
+                setLightboxIdx(i)
+                return
+            }
+        }
+    }
+
+    const closeLightbox = () => {
+        setLightboxIdx(-1)
+        if lightboxTriggerRef.current && lightboxTriggerRef.current.focus {
+            lightboxTriggerRef.current.focus()
+        }
+    }
+
+    useEffect(() => {
+        setCopied(false)
+        setReadProgress(0)
+        setLightboxIdx(-1)
+        if typeof window === "undefined" || !post || !post.sections || post.sections.length === 0 {
+            setActiveSectionId(firstSecId)
+            return
+        }
+        let initId = firstSecId
+        const hashId = window.location && window.location.hash ? window.location.hash.slice(1) : ""
+        if hashId {
+            for (let i = 0; i < post.sections.length; i = i + 1) {
+                if post.sections[i].id === hashId { initId = hashId; break }
+            }
+            setTimeout(() => { scrollToCurrentHash(88) }, 40)
+        }
+        setActiveSectionId(initId)
+
+        trackArticleView(post)
+        const firedMilestones = {}
+        let maxPct = 0
+        let activeSeconds = 0
+        let readCompleteSent = false
+
+        const maybeSendReadComplete = () => {
+            if !readCompleteSent && maxPct >= 75 && activeSeconds >= 20 {
+                readCompleteSent = true
+                trackArticleReadComplete(post, activeSeconds)
+            }
+        }
+
+        const readTimer = setInterval(() => {
+            if typeof document !== "undefined" && document.visibilityState === "hidden" { return }
+            activeSeconds = activeSeconds + 5
+            maybeSendReadComplete()
+        }, 5000)
+
+        let rafId = 0
+        const updateScroll = () => {
+            rafId = 0
+            let current = post.sections[0].id
+            for (let i = 0; i < post.sections.length; i = i + 1) {
+                const el = document.getElementById(post.sections[i].id)
+                if el && el.getBoundingClientRect && el.getBoundingClientRect().top <= 140 {
+                    current = post.sections[i].id
+                }
+            }
+            setActiveSectionId(current)
+
+            const sy = window.scrollY || 0
+            const vh = window.innerHeight || 0
+            const articleEl = articleRef.current
+            let startY = 0
+            let endY = Math.max(1, document.documentElement.scrollHeight - vh)
+            if articleEl {
+                startY = Math.max(0, articleEl.getBoundingClientRect().top + sy - 80)
+                endY = Math.max(startY + 1, articleEl.getBoundingClientRect().bottom + sy - vh * 0.7)
+            }
+            const ratio = (sy - startY) / Math.max(1, endY - startY)
+            const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)))
+            setReadProgress(pct)
+            if pct > maxPct { maxPct = pct }
+            const marks = [25, 50, 75, 90]
+            for (let m = 0; m < marks.length; m = m + 1) {
+                const mark = marks[m]
+                if pct >= mark && !firedMilestones[mark] {
+                    firedMilestones[mark] = true
+                    trackArticleScroll(post, mark)
+                }
+            }
+            maybeSendReadComplete()
+        }
+
+        const onScroll = () => {
+            if rafId === 0 { rafId = window.requestAnimationFrame(updateScroll) }
+        }
+
+        updateScroll()
+        window.addEventListener("scroll", onScroll, { passive: true })
+        window.addEventListener("resize", onScroll, { passive: true })
+        return () => {
+            clearInterval(readTimer)
+            if rafId !== 0 { window.cancelAnimationFrame(rafId) }
+            window.removeEventListener("scroll", onScroll)
+            window.removeEventListener("resize", onScroll)
+        }
+    }, [slug, firstSecId])
+
+    useEffect(() => {
+        return () => {
+            if copyTimerRef.current != null { clearTimeout(copyTimerRef.current) }
+        }
+    }, [])
+
+    if !post {
+        return <div className="section">
+            <div className="container">
+                <div className="blog-not-found">
+                    <i className="ri-file-warning-line blog-not-found-icon" aria-hidden="true" />
+                    <h1>Article not found</h1>
+                    <p>The requested blog post does not exist or has moved.</p>
+                    <a
+                        href="/blog"
+                        className="blog-back-link"
+                        onClick={(e) => {
+                            e.preventDefault()
+                            navigate("/blog")
+                        }}
+                    >
+                        <i className="ri-arrow-left-line" aria-hidden="true" />
+                        <span>Back to Blog</span>
+                    </a>
+                </div>
+            </div>
+        </div>
+    }
+
+    let postIdx = -1
+    for (let i = 0; i < BLOG_POSTS.length; i = i + 1) {
+        if BLOG_POSTS[i].slug === post.slug {
+            postIdx = i
+            break
+        }
+    }
+    const prevPost = postIdx >= 0 && postIdx + 1 < BLOG_POSTS.length ? BLOG_POSTS[postIdx + 1] : null
+    const nextPost = postIdx > 0 ? BLOG_POSTS[postIdx - 1] : null
+
+    const handleCopyUrl = () => {
+        if typeof window !== "undefined" {
+            copyText(window.location.href)
+        }
+        trackArticleShare(post, "copy_link")
+        setCopied(true)
+        if copyTimerRef.current != null { clearTimeout(copyTimerRef.current) }
+        copyTimerRef.current = setTimeout(() => setCopied(false), 2000)
+    }
+
+    return <div className="blog-post-root">
+        <div
+            className="blog-reading-progress-track"
+            role="progressbar"
+            aria-label="Reading progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={readProgress}
+        >
+            <div className="blog-reading-progress-bar" style={{ width: readProgress + "%" }} />
+        </div>
+
+        <header className="blog-hero-band">
+            <div className="container">
+                <div className="blog-article-nav-top">
+                    <a
+                        href="/blog"
+                        className="blog-back-link"
+                        onClick={(e) => {
+                            e.preventDefault()
+                            navigate("/blog")
+                        }}
+                    >
+                        <i className="ri-arrow-left-line" aria-hidden="true" />
+                        <span>All posts</span>
+                    </a>
+                </div>
+
+                <div className="blog-hero-header-copy">
+                    <div className="blog-list-meta">
+                        <time className="blog-meta-date tnum" dateTime={post.date}>{post.date}</time>
+                        <span className="blog-meta-sep" aria-hidden="true">/</span>
+                        <span className="blog-meta-reading">{post.readingTime}</span>
+                        <span className="blog-meta-sep" aria-hidden="true">/</span>
+                        <a
+                            href={post.authorUrl}
+                            className="blog-meta-author-link"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                        >
+                            {post.author}
+                        </a>
+                    </div>
+
+                    <h1 className="blog-article-title">{post.title}</h1>
+                    {post.subtitle && <p className="blog-article-subtitle">{post.subtitle}</p>}
+                </div>
+
+                <div className="blog-article-header-bar">
+                    <div className="blog-chip-row">
+                        {(post.tags || []).map((tag) => <span key={tag} className="blog-tag-chip">{tag}</span>)}
+                    </div>
+                    <button
+                        type="button"
+                        className="blog-copy-btn"
+                        onClick={handleCopyUrl}
+                        aria-label="Copy article URL"
+                    >
+                        <i className={copied ? "ri-check-line" : "ri-link"} aria-hidden="true" />
+                        <span>{copied ? "Copied" : "Copy link"}</span>
+                    </button>
+                </div>
+
+                {post.cover && <figure className="blog-hero-cover">
+                    <img
+                        src={theme === "dark" ? post.cover.dark : post.cover.light}
+                        alt={post.cover.alt || post.title}
+                        className="blog-hero-cover-img"
+                        loading="eager"
+                    />
+                    <div className="blog-hero-lockup">
+                        <span className="blog-cover-mark" aria-hidden="true">
+                            <svg viewBox="0 0 160 112" width="32" height="22" fill="none">
+                                <path fill="currentColor" d={UP_MARK_D} />
+                            </svg>
+                        </span>
+                        <div className="blog-hero-lockup-text">
+                            <span className="blog-hero-lockup-name">up</span>
+                            <span className="blog-hero-lockup-sub">{post.cover.eyebrow || "Engineering"}</span>
+                        </div>
+                        {post.cover.badge && <span className="blog-cover-badge tnum">{post.cover.badge}</span>}
+                    </div>
+                </figure>}
+            </div>
+        </header>
+
+        <div className="blog-post-grid">
+            <article ref={articleRef} className="blog-article">
+                <div className="blog-article-body">
+                    {post.sections.map((sec) => <section key={sec.id} className="blog-section">
+                        <HeadingAnchor id={sec.id} as="h2" title={sec.heading}>{sec.heading}</HeadingAnchor>
+
+                        {sec.paragraphs && sec.paragraphs.map((para, pIdx) => <p key={pIdx}>{renderInline(para, navigate)}</p>)}
+
+                        {sec.callout && <Callout
+                            tone={sec.callout.tone || "note"}
+                            title={sec.callout.title}
+                            body={sec.callout.body}
+                            navigate={navigate}
+                        />}
+
+                        {sec.diagram && <figure className="blog-diagram-figure">
+                            <button
+                                type="button"
+                                className="blog-diagram-frame blog-zoom-trigger"
+                                aria-label={"Expand diagram: " + (sec.diagram.alt || sec.heading)}
+                                onClick={(e) => openMediaByKey("diag-" + sec.id, e.currentTarget)}
+                            >
+                                <img
+                                    src={theme === "dark" ? sec.diagram.dark : sec.diagram.light}
+                                    alt={sec.diagram.alt || sec.heading}
+                                    className="blog-diagram-img"
+                                    loading="lazy"
+                                />
+                                <span className="blog-zoom-badge" aria-hidden="true">
+                                    <i className="ri-zoom-in-line" />
+                                </span>
+                            </button>
+                            {sec.diagram.caption && <figcaption className="blog-diagram-caption">{renderInline(sec.diagram.caption, navigate)}</figcaption>}
+                        </figure>}
+
+                        {sec.cast && <figure className="blog-diagram-figure">
+                            <div className="blog-cast-frame">
+                                <TermrecCastPlayer
+                                    cast={sec.cast.data}
+                                    title={sec.cast.title || "up terminal"}
+                                    autoplay={true}
+                                    loop={true}
+                                />
+                            </div>
+                            {sec.cast.caption && <figcaption className="blog-diagram-caption">{renderInline(sec.cast.caption, navigate)}</figcaption>}
+                        </figure>}
+
+                        {sec.gallery && <div className="blog-gallery-grid">
+                            {sec.gallery.map((item, gIdx) => <figure key={gIdx} className="blog-gallery-card">
+                                <button
+                                    type="button"
+                                    className="blog-gallery-media blog-zoom-trigger"
+                                    aria-label={"Expand preview: " + (item.title || item.alt)}
+                                    onClick={(e) => openMediaByKey("gal-" + sec.id + "-" + gIdx, e.currentTarget)}
+                                >
+                                    <img
+                                        src={theme === "dark" ? (item.dark || item.light) : item.light}
+                                        alt={item.alt || item.title}
+                                        className="blog-gallery-img"
+                                        loading="lazy"
+                                    />
+                                    <span className="blog-zoom-badge" aria-hidden="true">
+                                        <i className="ri-zoom-in-line" />
+                                    </span>
+                                </button>
+                                <figcaption className="blog-gallery-meta">
+                                    <span className="blog-gallery-title">{item.title}</span>
+                                    <span className="blog-gallery-caption">{renderInline(item.caption, navigate)}</span>
+                                </figcaption>
+                            </figure>)}
+                        </div>}
+
+                        {sec.cards && <div className="blog-insight-grid">
+                            {sec.cards.map((card, cIdx) => <div key={cIdx} className="blog-insight-card">
+                                <div className="blog-insight-head">
+                                    {card.icon && <i className={card.icon + " blog-insight-icon"} aria-hidden="true" />}
+                                    <h3 className="blog-insight-title">{card.title}</h3>
+                                </div>
+                                <p className="blog-insight-body">{renderInline(card.body, navigate)}</p>
+                            </div>)}
+                        </div>}
+
+                        {sec.paragraphsMid && sec.paragraphsMid.map((para, mIdx) => <p key={mIdx}>{renderInline(para, navigate)}</p>)}
+
+                        {sec.bullets && <ul className="blog-bullet-list">
+                            {sec.bullets.map((b, bIdx) => <li key={bIdx}>{renderInline(b, navigate)}</li>)}
+                        </ul>}
+
+                        {sec.code && <CodeBlock
+                            title={sec.codeTitle}
+                            lang={sec.codeLang || "up"}
+                            code={sec.code}
+                            output={sec.output}
+                            runnable={!!sec.runnable}
+                            onRun={openPlaygroundWith}
+                        />}
+
+                        {sec.table && <figure className="blog-table-figure">
+                            {sec.tableCaption && <figcaption className="blog-table-caption">{sec.tableCaption}</figcaption>}
+                            <div className="docs-table-wrap" style={{ overflowX: "auto" }}>
+                                <table className="docs-table blog-data-table">
+                                    <thead>
+                                        <tr>
+                                            {sec.table.headers.map((h, hIdx) => <th
+                                                key={h}
+                                                className={sec.table.highlightCol === hIdx ? "blog-col-highlight-th" : undefined}
+                                            >{h}</th>)}
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {sec.table.rows.map((r, rIdx) => <tr key={rIdx}>
+                                            {r.map((cell, cIdx) => {
+                                                let cls = cIdx === 0 ? "blog-data-col-label" : "tnum"
+                                                if sec.table.highlightCol === cIdx {
+                                                    cls = cls + " blog-col-highlight"
+                                                }
+                                                return <td key={cIdx} className={cls}>
+                                                    {renderInline(cell, navigate)}
+                                                </td>
+                                            })}
+                                        </tr>)}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </figure>}
+
+                        {sec.table2 && <figure className="blog-table-figure">
+                            {sec.table2Caption && <figcaption className="blog-table-caption">{sec.table2Caption}</figcaption>}
+                            <div className="docs-table-wrap" style={{ overflowX: "auto" }}>
+                                <table className="docs-table blog-data-table">
+                                    <thead>
+                                        <tr>
+                                            {sec.table2.headers.map((h, hIdx) => <th
+                                                key={h}
+                                                className={sec.table2.highlightCol === hIdx ? "blog-col-highlight-th" : undefined}
+                                            >{h}</th>)}
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {sec.table2.rows.map((r, rIdx) => <tr key={rIdx}>
+                                            {r.map((cell, cIdx) => {
+                                                let cls = cIdx === 0 ? "blog-data-col-label" : "tnum"
+                                                if sec.table2.highlightCol === cIdx {
+                                                    cls = cls + " blog-col-highlight"
+                                                }
+                                                return <td key={cIdx} className={cls}>
+                                                    {renderInline(cell, navigate)}
+                                                </td>
+                                            })}
+                                        </tr>)}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </figure>}
+
+                        {sec.paragraphsAfter && sec.paragraphsAfter.map((para, aIdx) => <p key={aIdx}>{renderInline(para, navigate)}</p>)}
+                    </section>)}
+                </div>
+
+                {post.footnotes && post.footnotes.length > 0 && <section className="blog-footnotes" aria-label="Notes">
+                    <h2 className="blog-footnotes-heading">Notes</h2>
+                    <ol className="blog-footnotes-list">
+                        {post.footnotes.map((fn) => <li key={fn.id} id={fn.id}>
+                            <span>{renderInline(fn.text, navigate)}</span>
+                        </li>)}
+                    </ol>
+                </section>}
+
+                <footer className="blog-author-card" aria-label="About the author">
+                    <div className="blog-author-info">
+                        <p className="blog-author-label">Written by</p>
+                        <p className="blog-author-name">{post.author}</p>
+                        <p className="blog-author-bio">
+                            Creator of the up programming language. Writing technical deep dives on compilers, systems architecture, and machine learning.
+                        </p>
+                    </div>
+                    <div className="blog-author-links">
+                        <a href="https://blog.sungmin.me/en" target="_blank" rel="noopener noreferrer" className="blog-author-link">
+                            <i className="ri-article-line" aria-hidden="true" />
+                            <span>blog.sungmin.me</span>
+                        </a>
+                        <a href="https://www.sungmin.me/en" target="_blank" rel="noopener noreferrer" className="blog-author-link">
+                            <i className="ri-global-line" aria-hidden="true" />
+                            <span>sungmin.me</span>
+                        </a>
+                        <a href="https://github.com/KennethanCeyer/up" target="_blank" rel="noopener noreferrer" className="blog-author-link">
+                            <i className="ri-github-line" aria-hidden="true" />
+                            <span>GitHub</span>
+                        </a>
+                    </div>
+                </footer>
+
+                {(prevPost || nextPost) && <nav className="docs-pager" aria-label="Article pagination">
+                    {prevPost ? <button type="button" className="docs-pager-btn" onClick={() => navigate("/blog/" + prevPost.slug)}>
+                        <span className="docs-pager-dir">Older</span>
+                        <span className="docs-pager-title">{prevPost.title}</span>
+                    </button> : <span />}
+                    {nextPost ? <button type="button" className="docs-pager-btn" style={{ textAlign: "right" }} onClick={() => navigate("/blog/" + nextPost.slug)}>
+                        <span className="docs-pager-dir">Newer</span>
+                        <span className="docs-pager-title">{nextPost.title}</span>
+                    </button> : <span />}
+                </nav>}
+            </article>
+
+            <aside className="blog-toc" aria-label="On this page">
+                <p className="docs-toc-title">On this page</p>
+                {post.sections.map((sec) => <a
+                    key={sec.id}
+                    href={"#" + sec.id}
+                    className={activeSectionId === sec.id ? "docs-toc-link is-active" : "docs-toc-link"}
+                    aria-current={activeSectionId === sec.id ? "location" : undefined}
+                    onClick={(e) => {
+                        e.preventDefault()
+                        setActiveSectionId(sec.id)
+                        if typeof window !== "undefined" {
+                            if window.history && window.history.pushState { window.history.pushState(null, "", "#" + sec.id) }
+                            scrollToElementById(sec.id, 88)
+                        }
+                    }}
+                >
+                    {sec.heading}
+                </a>)}
+            </aside>
+        </div>
+
+        <BlogImageLightbox
+            items={mediaItems}
+            index={lightboxIdx}
+            onChangeIndex={setLightboxIdx}
+            onClose={closeLightbox}
+        />
+    </div>
+}
