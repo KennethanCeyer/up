@@ -2,6 +2,7 @@
 declare double @sin(double)
 declare double @cos(double)
 declare double @tan(double)
+declare double @tanh(double)
 declare double @asin(double)
 declare double @acos(double)
 declare double @atan(double)
@@ -63,6 +64,12 @@ entry:
   ret double %r
 }
 
+define internal double @up_math_tanh(double %x) alwaysinline nounwind {
+entry:
+  %r = call double @tanh(double %x)
+  ret double %r
+}
+
 define internal double @up_math_asin(double %x) alwaysinline nounwind {
 entry:
   %r = call double @asin(double %x)
@@ -114,6 +121,21 @@ entry:
 define internal double @up_math_pow(double %a, double %b) alwaysinline nounwind {
 entry:
   %r = call double @llvm.pow.f64(double %a, double %b)
+  ret double %r
+}
+
+define internal double @up_math_fmod(double %a, double %b) alwaysinline nounwind {
+entry:
+  %r = frem double %a, %b
+  ret double %r
+}
+
+define internal double @up_math_hypot(double %a, double %b) alwaysinline nounwind {
+entry:
+  %a2 = fmul double %a, %a
+  %b2 = fmul double %b, %b
+  %sum = fadd double %a2, %b2
+  %r = call double @llvm.sqrt.f64(double %sum)
   ret double %r
 }
 
