@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://github.com/KennethanCeyer/up/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/KennethanCeyer/up/ci.yml?branch=main&style=flat&label=CI&labelColor=222222" alt="CI" /></a>
   <a href="https://github.com/KennethanCeyer/up/releases"><img src="https://img.shields.io/github/v/release/KennethanCeyer/up?style=flat&label=release&labelColor=222222&color=555555" alt="Release" /></a>
+  <a href="https://apps.microsoft.com/detail/9P5PRHHQS76M"><img src="https://img.shields.io/badge/Microsoft_Store-available-555555?style=flat&labelColor=222222" alt="Microsoft Store" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/KennethanCeyer/up?style=flat&label=license&labelColor=222222&color=555555" alt="License" /></a>
   <a href="https://uplang.dev"><img src="https://img.shields.io/badge/docs-uplang.dev-555555?style=flat&labelColor=222222" alt="Docs" /></a>
 </p>
@@ -28,7 +29,7 @@
 
 ## Install
 
-Download an installer (`.dmg`, `.msi`, `.deb`) or archive (`.tar.gz`, `.zip`) from [uplang.dev/install](https://uplang.dev/install) or [GitHub Releases](https://github.com/KennethanCeyer/up/releases), or install the latest release directly. The release bundles LLVM 18 and LLD 18, so no separate C compiler or Zig install is needed.
+Install on Windows from the [Microsoft Store](https://apps.microsoft.com/detail/9P5PRHHQS76M) (`ms-windows-store://pdp/?ProductId=9P5PRHHQS76M`), download an installer (`.dmg`, `.msi`, `.deb`) or archive (`.tar.gz`, `.zip`) from [uplang.dev/install](https://uplang.dev/install) or [GitHub Releases](https://github.com/KennethanCeyer/up/releases), or install the latest release directly. The release bundles LLVM 18 and LLD 18, so no separate C compiler or Zig install is needed.
 
 macOS / Linux:
 
