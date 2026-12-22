@@ -644,7 +644,15 @@ entry:
 
 define internal i64 @up_sock_udp_bind(ptr %host, i64 %port) {
 entry:
+  %p_lt0 = icmp slt i64 %port, 0
+  %p_gt = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_lt0, %p_gt
+  br i1 %p_bad, label %store_bad, label %do_sock
+do_sock:
   %fd = call i32 @socket(i32 2, i32 2, i32 0)
+  %fd_bad = icmp slt i32 %fd, 0
+  br i1 %fd_bad, label %store_bad, label %do_bind
+do_bind:
   %one = alloca i32, align 4
   store i32 1, ptr %one
   %so = call i32 @setsockopt(i32 %fd, i32 1, i32 2, ptr %one, i32 4)
@@ -659,12 +667,30 @@ entry:
   store i16 %pn, ptr %f1
   store i32 0, ptr %f2
   store i64 0, ptr %f3
+  %h0 = load i8, ptr %host
+  %h_empty = icmp eq i8 %h0, 0
+  br i1 %h_empty, label %call_bind, label %do_pton
+do_pton:
   %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %f2)
+  %ip_ok = icmp eq i32 %ip, 1
+  br i1 %ip_ok, label %call_bind, label %fail_close
+call_bind:
   %br = call i32 @bind(i32 %fd, ptr %sa, i32 16)
+  %br_ok = icmp eq i32 %br, 0
+  br i1 %br_ok, label %alloc_ok, label %fail_close
+fail_close:
+  %cl = call i32 @close(i32 %fd)
+  br label %store_bad
+store_bad:
+  br label %alloc_final
+alloc_ok:
+  br label %alloc_final
+alloc_final:
+  %final_fd = phi i32 [ -1, %store_bad ], [ %fd, %alloc_ok ]
   %sc = call i32 @up_scope_current()
   %h = call i64 @up_alloc(i32 %sc, i32 2147483623, ptr @.cl_sock_type, i64 4, ptr @up_sock_deinit, ptr null, i32 0, i32 0)
   %b = call ptr @up_deref(i64 %h, i32 2147483623, i32 0, i32 0)
-  store i32 %fd, ptr %b
+  store i32 %final_fd, ptr %b
   ret i64 %h
 }
 
@@ -680,21 +706,37 @@ define internal i64 @up_sock_port(i64 %h) {
 entry:
   %b = call ptr @up_deref(i64 %h, i32 2147483623, i32 0, i32 0)
   %fd = load i32, ptr %b
+  %fd_bad = icmp slt i32 %fd, 0
+  br i1 %fd_bad, label %ret0, label %do_get
+do_get:
   %sa = alloca %UpSockAddrIn, align 8
+  store %UpSockAddrIn zeroinitializer, ptr %sa
   %alen = alloca i32, align 4
   store i32 16, ptr %alen
   %rc = call i32 @getsockname(i32 %fd, ptr %sa, ptr %alen)
+  %rc_bad = icmp slt i32 %rc, 0
+  br i1 %rc_bad, label %ret0, label %ok
+ok:
   %f1 = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 1
   %pn = load i16, ptr %f1
   %ph = call i16 @ntohs(i16 %pn)
   %r = zext i16 %ph to i64
   ret i64 %r
+ret0:
+  ret i64 0
 }
 
 define internal i64 @up_sock_send_to(i64 %h, ptr %host, i64 %port, ptr %data) {
 entry:
   %b = call ptr @up_deref(i64 %h, i32 2147483623, i32 0, i32 0)
   %fd = load i32, ptr %b
+  %fd_bad = icmp slt i32 %fd, 0
+  %p_lt = icmp slt i64 %port, 1
+  %p_gt = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_lt, %p_gt
+  %bad0 = or i1 %fd_bad, %p_bad
+  br i1 %bad0, label %ret_err, label %do_prep
+do_prep:
   %sa = alloca %UpSockAddrIn, align 8
   %f0 = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 0
   %f1 = getelementptr %UpSockAddrIn, ptr %sa, i32 0, i32 1
@@ -707,18 +749,33 @@ entry:
   store i32 0, ptr %f2
   store i64 0, ptr %f3
   %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %f2)
+  %ip_ok = icmp eq i32 %ip, 1
+  br i1 %ip_ok, label %do_send, label %ret_err
+do_send:
   %ln = call i64 @up_str_len(ptr %data)
   %n = call i64 @sendto(i32 %fd, ptr %data, i64 %ln, i32 0, ptr %sa, i32 16)
   ret i64 %n
+ret_err:
+  ret i64 -1
 }
 
 define internal ptr @up_sock_recv_from(i64 %h, i64 %max_bytes) {
 entry:
   %b = call ptr @up_deref(i64 %h, i32 2147483623, i32 0, i32 0)
   %fd = load i32, ptr %b
-  %sz = add i64 %max_bytes, 1
+  %fd_bad = icmp slt i32 %fd, 0
+  %m_bad = icmp sle i64 %max_bytes, 0
+  %skip = or i1 %fd_bad, %m_bad
+  br i1 %skip, label %ret_empty, label %do_alloc
+do_alloc:
+  %gt_cap = icmp sgt i64 %max_bytes, 1048576
+  %clamped = select i1 %gt_cap, i64 1048576, i64 %max_bytes
+  %sz = add i64 %clamped, 1
   %buf = call ptr @malloc(i64 %sz)
-  %n = call i64 @recvfrom(i32 %fd, ptr %buf, i64 %max_bytes, i32 0, ptr null, ptr null)
+  %bnull = icmp eq ptr %buf, null
+  br i1 %bnull, label %ret_empty, label %do_recv
+do_recv:
+  %n = call i64 @recvfrom(i32 %fd, ptr %buf, i64 %clamped, i32 0, ptr null, ptr null)
   %gt0 = icmp sgt i64 %n, 0
   br i1 %gt0, label %copy, label %empty
 copy:
@@ -727,6 +784,8 @@ copy:
   ret ptr %res
 empty:
   call void @free(ptr %buf)
+  br label %ret_empty
+ret_empty:
   %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
   ret ptr %es
 }

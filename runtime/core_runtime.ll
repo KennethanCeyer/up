@@ -7062,7 +7062,8 @@ cont:
 alloc_buf:
   %nbytes = shl i64 %len, 3
   %tmp = call ptr @malloc(i64 %nbytes)
-  br label %width_loop
+  %tmp_null = icmp eq ptr %tmp, null
+  br i1 %tmp_null, label %done, label %width_loop
 width_loop:
   %w = phi i64 [ 1, %alloc_buf ], [ %w2, %width_next ]
   %src = phi ptr [ %data, %alloc_buf ], [ %dst, %width_next ]
@@ -7923,10 +7924,15 @@ define internal ptr @up_float_to_str(double %v) {
 entry:
   %buf = alloca [64 x i8], align 1
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @.rt_fmt_f64, double %v)
-  %n64 = sext i32 %n to i64
+  %n64_raw = sext i32 %n to i64
+  %n_neg = icmp slt i64 %n64_raw, 0
+  %n64_0 = select i1 %n_neg, i64 0, i64 %n64_raw
+  %n_hi = icmp sgt i64 %n64_0, 63
+  %n64 = select i1 %n_hi, i64 63, i64 %n64_0
   %res = call ptr @up_str_alloc(i64 %n64)
-  %n1 = add i64 %n64, 1
-  %m = call ptr @memcpy(ptr %res, ptr %buf, i64 %n1)
+  %m = call ptr @memcpy(ptr %res, ptr %buf, i64 %n64)
+  %zp = getelementptr i8, ptr %res, i64 %n64
+  store i8 0, ptr %zp
   ret ptr %res
 }
 
@@ -8041,7 +8047,7 @@ entry:
   %z = icmp eq i64 %b, 0
   br i1 %z, label %err, label %chk_ovf
 err:
-  call void @up_fail(ptr @.rt_err_mod0, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_mod0, i32 %line, i32 %col)
   unreachable
 chk_ovf:
   %is_min = icmp eq i64 %a, -9223372036854775808

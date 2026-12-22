@@ -729,6 +729,7 @@ func cgeEmitTryProp(cg: Codegen, n: Node) -> str {
 
 func cgeEmitMatchExpr(cg: Codegen, n: Node) -> str {
     sv = cg.emitExpr(n.a)
+    svHasVal = cg.lastOptHasVal
     st = cg.lastType
     stIsOpt = st.endsWith("?")
     stNorm = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(st)))
@@ -750,18 +751,43 @@ func cgeEmitMatchExpr(cg: Codegen, n: Node) -> str {
             patBM = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(arm.s2)))
             matchedTM = "false"
             if stIsOpt && patBM == "nil" {
-                isNn = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                isNn = svHasVal
+                if isNn == "" { isNn = cg.emitIsNonNil(sv, cg.llvmTy(st)) }
                 matchedTM = cg.nextTmp()
                 cg.emit(matchedTM + " = xor i1 " + isNn + ", true")
             } else if stIsOpt && stNorm == patBM {
-                matchedTM = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                if svHasVal != "" { matchedTM = svHasVal }
+                else { matchedTM = cg.emitIsNonNil(sv, cg.llvmTy(st)) }
             } else if cg.tc.isTaggedUnion(stNorm) {
                 tIdxME = cg.tc.unionMemberIdx(stNorm, patBM)
                 if tIdxME >= 0 {
                     tvME = cg.nextTmp()
-                    matchedTM = cg.nextTmp()
+                    tagEqME = cg.nextTmp()
                     cg.emit(tvME + " = extractvalue { i8, i64 } " + sv + ", 0")
-                    cg.emit(matchedTM + " = icmp eq i8 " + tvME + ", " + str(tIdxME))
+                    cg.emit(tagEqME + " = icmp eq i8 " + tvME + ", " + str(tIdxME))
+                    matchedTM = tagEqME
+                    uPartsME = cg.tc.unionParts(stNorm)
+                    partBME = ""
+                    if tIdxME < len(uPartsME) { partBME = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uPartsME[tIdxME]))) }
+                    patClsME = cg.tc.resolveCls(patBM)
+                    if cg.tc.clsIds.has(patClsME) && patClsME != partBME {
+                        uPayME = cg.nextTmp()
+                        cg.emit(uPayME + " = extractvalue { i8, i64 } " + sv + ", 1")
+                        resSlotME = cg.nextTmp()
+                        cg.emitAlloca(resSlotME + " = alloca i1")
+                        cg.emit("store i1 false, ptr " + resSlotME)
+                        lSubE = cg.nextLbl("meu_sub")
+                        lSubEE = cg.nextLbl("meu_sub_e")
+                        cg.emit("br i1 " + tagEqME + ", label %" + lSubE + ", label %" + lSubEE)
+                        cg.body.append(lSubE + ":\n")
+                        isSubME = cg.nextTmp()
+                        cg.emit(isSubME + " = call i1 @up_is_handle_type(i64 " + uPayME + ", i32 " + str(cg.tc.clsIds[patClsME]) + ")")
+                        cg.emit("store i1 " + isSubME + ", ptr " + resSlotME)
+                        cg.emit("br label %" + lSubEE)
+                        cg.body.append(lSubEE + ":\n")
+                        matchedTM = cg.nextTmp()
+                        cg.emit(matchedTM + " = load i1, ptr " + resSlotME)
+                    }
                 }
             } else if (cg.tc.isClassOnlyUnion(stNorm) || cg.tc.clsIds.has(stNorm)) && cg.tc.clsIds.has(patBM) {
                 dstTidME = cg.tc.clsIds[patBM]
@@ -790,7 +816,8 @@ func cgeEmitMatchExpr(cg: Codegen, n: Node) -> str {
                     }
                     cg.emit(cm + " = and i1 " + cLo + ", " + cHi)
                 } else if stIsOpt && pNode.kind == NodeKind.NilLit {
-                    isNn2 = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                    isNn2 = svHasVal
+                    if isNn2 == "" { isNn2 = cg.emitIsNonNil(sv, cg.llvmTy(st)) }
                     cg.emit(cm + " = xor i1 " + isNn2 + ", true")
                 } else {
                     pv = cg.emitExpr(arm.kids[k])
@@ -1269,6 +1296,9 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
         } else if dstBase == "uint4" {
             cg.emit(geMin + " = fcmp oge double " + v + ", 0.0")
             cg.emit(ltMax + " = fcmp olt double " + v + ", 16.0")
+        } else if dstBase == "int4" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", -8.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 8.0")
         } else {
             cg.emit(geMin + " = fcmp oge double " + v + ", -9223372036854775808.0")
             cg.emit(ltMax + " = fcmp olt double " + v + ", 9223372036854775808.0")
@@ -1448,6 +1478,7 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
         else if dstBase == "uint32" { wLo = 0; wHi = 4294967295; chkW = true }
         else if dstBase == "int32" { wLo = -2147483648; wHi = 2147483647; chkW = true }
         else if dstBase == "uint4" { wLo = 0; wHi = 15; chkW = true }
+        else if dstBase == "int4" { wLo = -8; wHi = 7; chkW = true }
         if chkW {
             wGe = cg.nextTmp()
             wLe = cg.nextTmp()
@@ -1458,6 +1489,12 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
             cg.emit(wIn + " = and i1 " + wGe + ", " + wLe)
             cg.emit(okW + " = and i1 " + okRaw + ", " + wIn)
             ok = okW
+        } else if dstBase == "uint64" {
+            uGe = cg.nextTmp()
+            okU = cg.nextTmp()
+            cg.emit(uGe + " = icmp sge i64 " + iv + ", 0")
+            cg.emit(okU + " = and i1 " + okRaw + ", " + uGe)
+            ok = okU
         }
         ivM = cgeEmitIntWidthMask(cg, iv, dstBase)
         if isSafe {

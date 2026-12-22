@@ -210,6 +210,7 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
     req.append("\r\nConnection: close\r\n")
     hasUa = false
     hasCl = false
+    hasTe = false
     hks = headers.keys()
     for i in range(len(hks)) {
         k = hks[i]
@@ -217,6 +218,7 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         if kl == "host" || kl == "connection" { continue }
         if kl == "user-agent" { hasUa = true }
         if kl == "content-length" { hasCl = true }
+        if kl == "transfer-encoding" { hasTe = true }
         hv = headers[k]
         if len(k) == 0 || rtHttpHasCtrlOrSpace(k) || k.contains(":") || rtHttpHasCrlf(hv) { continue }
         req.append(k)
@@ -225,7 +227,7 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         req.append("\r\n")
     }
     if !hasUa { req.append("User-Agent: up-http/0.5.0\r\n") }
-    if !hasCl && (len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
+    if !hasCl && !hasTe && (len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
         req.append("Content-Length: ")
         req.append(str(len(body)))
         req.append("\r\n")
@@ -344,7 +346,16 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         else { status = restSt.toInt() }
     }
     bodyRaw = rawAll.slice(hdrEnd + 4, rawAll.len())
-    if hdrStr.toLower().contains("transfer-encoding:") && hdrStr.toLower().contains("chunked") {
+    isChunked = false
+    hLines = hdrStr.split("\n")
+    for hli in range(len(hLines)) {
+        hln = hLines[hli].trim().toLower()
+        if hln.startsWith("transfer-encoding:") && hln.contains("chunked") {
+            isChunked = true
+            break
+        }
+    }
+    if isChunked {
         bodyRaw = rtHttpDecodeChunked(bodyRaw)
     }
     return http.makeResponse(status, bodyRaw, hdrStr)
@@ -375,6 +386,7 @@ func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, tim
         if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && hop < 5 {
             loc = res.header("location")
             if loc == "" { return res }
+            prevWasHttps = curUrl.toLower().startsWith("https://")
             prevOrigin = rtHttpUrlOrigin(curUrl)
             if loc.startsWith("http://") || loc.startsWith("https://") {
                 curUrl = loc
@@ -393,6 +405,9 @@ func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, tim
                     curUrl = origin + loc
                 }
             } else {
+                return res
+            }
+            if prevWasHttps && curUrl.toLower().startsWith("http://") && len(curBody) > 0 {
                 return res
             }
             if rtHttpUrlOrigin(curUrl) != prevOrigin {

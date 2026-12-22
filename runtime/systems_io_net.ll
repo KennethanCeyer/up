@@ -346,12 +346,17 @@ chk_c3:
 mode_ok:
   %c1_w2 = icmp eq i8 %c1, 119
   %c1_plus2 = icmp eq i8 %c1, 43
-  %c1_rw = or i1 %c1_w2, %c1_plus2
-  %is_rw = and i1 %is_r, %c1_rw
-  ; O_RDONLY=0, O_WRONLY|O_CREAT|O_TRUNC=577, O_RDWR|O_CREAT=66, O_WRONLY|O_CREAT|O_APPEND=1089
+  %is_r_rw = and i1 %is_r, %c1_w2
+  %is_r_plus = and i1 %is_r, %c1_plus2
+  %is_w_plus = and i1 %is_w, %c1_plus2
+  %is_a_plus = and i1 %is_a, %c1_plus2
+  ; O_RDONLY=0, O_RDWR=2, O_RDWR|O_CREAT=66, O_WRONLY|O_CREAT|O_TRUNC=577, O_RDWR|O_CREAT|O_TRUNC=578, O_WRONLY|O_CREAT|O_APPEND=1089, O_RDWR|O_CREAT|O_APPEND=1090
   %f0 = select i1 %is_w, i32 577, i32 0
   %f1 = select i1 %is_a, i32 1089, i32 %f0
-  %flags = select i1 %is_rw, i32 66, i32 %f1
+  %f2 = select i1 %is_r_plus, i32 2, i32 %f1
+  %f3 = select i1 %is_r_rw, i32 66, i32 %f2
+  %f4 = select i1 %is_w_plus, i32 578, i32 %f3
+  %flags = select i1 %is_a_plus, i32 1090, i32 %f4
   %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 %flags, i32 420)
   %bad = icmp slt i32 %fd, 0
   br i1 %bad, label %err, label %ok
@@ -669,8 +674,30 @@ map_rings:
   %sqes_sz = shl i64 %sq_ent64, 6
 
   %sq_ring = call ptr @mmap(ptr null, i64 %sq_sz, i32 3, i32 32769, i32 %fd, i64 0)
+  %sq_i = ptrtoint ptr %sq_ring to i64
+  %sq_bad = icmp eq i64 %sq_i, -1
+  br i1 %sq_bad, label %mmap_fail0, label %map_cq
+map_cq:
   %cq_ring = call ptr @mmap(ptr null, i64 %cq_sz, i32 3, i32 32769, i32 %fd, i64 134217728)
+  %cq_i = ptrtoint ptr %cq_ring to i64
+  %cq_bad = icmp eq i64 %cq_i, -1
+  br i1 %cq_bad, label %mmap_fail1, label %map_sqes
+map_sqes:
   %sqes = call ptr @mmap(ptr null, i64 %sqes_sz, i32 3, i32 32769, i32 %fd, i64 268435456)
+  %sqes_i = ptrtoint ptr %sqes to i64
+  %sqes_bad = icmp eq i64 %sqes_i, -1
+  br i1 %sqes_bad, label %mmap_fail2, label %mmap_ok
+mmap_fail2:
+  %um2 = call i32 @munmap(ptr %cq_ring, i64 %cq_sz)
+  br label %mmap_fail1
+mmap_fail1:
+  %um1 = call i32 @munmap(ptr %sq_ring, i64 %sq_sz)
+  br label %mmap_fail0
+mmap_fail0:
+  %cl0 = call i32 @close(i32 %fd)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_open, i32 0, i32 0)
+  unreachable
+mmap_ok:
 
   %sc = call i32 @up_scope_current()
   %rsz_p = getelementptr %UpIoRing, ptr null, i32 1
@@ -1288,12 +1315,38 @@ alloc_req:
   ret i64 %rh
 }
 
+define internal i1 @up_http_has_crlf(ptr %s) inlinehint {
+entry:
+  %snull = icmp eq ptr %s, null
+  br i1 %snull, label %ret_f, label %chk_cr
+chk_cr:
+  %cr = call ptr @strchr(ptr %s, i32 13)
+  %has_cr = icmp ne ptr %cr, null
+  br i1 %has_cr, label %ret_t, label %chk_lf
+chk_lf:
+  %lf = call ptr @strchr(ptr %s, i32 10)
+  %has_lf = icmp ne ptr %lf, null
+  ret i1 %has_lf
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define internal ptr @up_http_req_method(i64 %h) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
   %p = getelementptr %UpHttpReq, ptr %r, i32 0, i32 1
   %s = load ptr, ptr %p
-  ret ptr %s
+  %sn = icmp eq ptr %s, null
+  br i1 %sn, label %emp, label %cp
+cp:
+  %ln = call i64 @strlen(ptr %s)
+  %out = call ptr @up_str_copy_scope(ptr %s, i64 %ln)
+  ret ptr %out
+emp:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
 }
 
 define internal ptr @up_http_req_path(i64 %h) {
@@ -1301,7 +1354,15 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
   %p = getelementptr %UpHttpReq, ptr %r, i32 0, i32 2
   %s = load ptr, ptr %p
-  ret ptr %s
+  %sn = icmp eq ptr %s, null
+  br i1 %sn, label %emp, label %cp
+cp:
+  %ln = call i64 @strlen(ptr %s)
+  %out = call ptr @up_str_copy_scope(ptr %s, i64 %ln)
+  ret ptr %out
+emp:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
 }
 
 define internal ptr @up_http_req_body(i64 %h) {
@@ -1309,7 +1370,15 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
   %p = getelementptr %UpHttpReq, ptr %r, i32 0, i32 3
   %s = load ptr, ptr %p
-  ret ptr %s
+  %sn = icmp eq ptr %s, null
+  br i1 %sn, label %emp, label %cp
+cp:
+  %ln = call i64 @strlen(ptr %s)
+  %out = call ptr @up_str_copy_scope(ptr %s, i64 %ln)
+  ret ptr %out
+emp:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
 }
 
 define internal i64 @up_http_req_status(i64 %h, i64 %code) {
@@ -1323,6 +1392,11 @@ entry:
 define internal i64 @up_http_req_header(i64 %h, ptr %key, ptr %val) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %kc = call i1 @up_http_has_crlf(ptr %key)
+  %vc = call i1 @up_http_has_crlf(ptr %val)
+  %bad_h = or i1 %kc, %vc
+  br i1 %bad_h, label %ret_same, label %do_hdr
+do_hdr:
   %hp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
   %old = load ptr, ptr %hp
   %lo = call i64 @strlen(ptr %old)
@@ -1332,9 +1406,14 @@ entry:
   %t1 = add i64 %t0, %lv
   %tot = add i64 %t1, 8
   %nb = call ptr @malloc(i64 %tot)
+  %nb_null = icmp eq ptr %nb, null
+  br i1 %nb_null, label %ret_same, label %do_fmt
+do_fmt:
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %nb, i64 %tot, ptr @.http_fmt_hdr, ptr %old, ptr %key, ptr %val)
   call void @free(ptr %old)
   store ptr %nb, ptr %hp
+  br label %ret_same
+ret_same:
   ret i64 %h
 }
 
@@ -1529,11 +1608,23 @@ entry:
 
 define internal i64 @up_http_get(ptr %host, i64 %port, ptr %path) {
 entry:
+  %hc = call i1 @up_http_has_crlf(ptr %host)
+  %pc = call i1 @up_http_has_crlf(ptr %path)
+  %bad_in = or i1 %hc, %pc
+  br i1 %bad_in, label %bad_req, label %prep
+bad_req:
+  %eb = call i64 @up_bytes_alloc(i64 0)
+  %er = call i64 @up_http_res_make(i64 0, i64 %eb, ptr @.rt_str_empty)
+  ret i64 %er
+prep:
   %lh = call i64 @strlen(ptr %host)
   %lp = call i64 @strlen(ptr %path)
   %t0 = add i64 %lh, %lp
   %sz = add i64 %t0, 128
   %buf = call ptr @malloc(i64 %sz)
+  %bnull = icmp eq ptr %buf, null
+  br i1 %bnull, label %bad_req, label %do_get
+do_get:
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 %sz, ptr @.http_fmt_get, ptr %path, ptr %host)
   %n64_0 = sext i32 %n to i64
   %n_neg = icmp slt i64 %n64_0, 0
@@ -1548,6 +1639,15 @@ entry:
 
 define internal i64 @up_http_post(ptr %host, i64 %port, ptr %path, ptr %body) {
 entry:
+  %hc = call i1 @up_http_has_crlf(ptr %host)
+  %pc = call i1 @up_http_has_crlf(ptr %path)
+  %bad_in = or i1 %hc, %pc
+  br i1 %bad_in, label %bad_req, label %prep
+bad_req:
+  %eb = call i64 @up_bytes_alloc(i64 0)
+  %er = call i64 @up_http_res_make(i64 0, i64 %eb, ptr @.rt_str_empty)
+  ret i64 %er
+prep:
   %lh = call i64 @strlen(ptr %host)
   %lp = call i64 @strlen(ptr %path)
   %lb = call i64 @strlen(ptr %body)
@@ -1555,6 +1655,9 @@ entry:
   %t1 = add i64 %t0, %lb
   %sz = add i64 %t1, 160
   %buf = call ptr @malloc(i64 %sz)
+  %bnull = icmp eq ptr %buf, null
+  br i1 %bnull, label %bad_req, label %do_post
+do_post:
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 %sz, ptr @.http_fmt_post, ptr %path, ptr %host, i64 %lb, ptr %body)
   %n64_0 = sext i32 %n to i64
   %n_neg = icmp slt i64 %n64_0, 0
@@ -1579,8 +1682,17 @@ define internal ptr @up_http_res_body(i64 %h) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483645, i32 0, i32 0)
   %p = getelementptr %UpHttpRes, ptr %r, i32 0, i32 1
+  %lp = getelementptr %UpHttpRes, ptr %r, i32 0, i32 2
   %v = load ptr, ptr %p
-  ret ptr %v
+  %bl = load i64, ptr %lp
+  %vn = icmp eq ptr %v, null
+  br i1 %vn, label %emp, label %cp
+cp:
+  %out = call ptr @up_str_copy_scope(ptr %v, i64 %bl)
+  ret ptr %out
+emp:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
 }
 
 define internal i1 @up_http_res_ok(i64 %h) {

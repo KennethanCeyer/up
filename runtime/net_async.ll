@@ -1398,6 +1398,11 @@ ret0:
 define internal i64 @up_net_connect_timeout(ptr %host, i64 %port, i64 %timeout_ms) {
 entry:
   call void @up_net_ignore_sigpipe()
+  %p_lo = icmp slt i64 %port, 1
+  %p_hi = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_lo, %p_hi
+  br i1 %p_bad, label %err_ret, label %do_sock
+do_sock:
   %fd = call i32 @socket(i32 2, i32 1, i32 0)
   %sbad = icmp slt i32 %fd, 0
   br i1 %sbad, label %err_ret, label %prep
@@ -1434,7 +1439,9 @@ do_poll:
   store i16 4, ptr %p1
   store i16 0, ptr %p2
   %to_le = icmp sle i64 %timeout_ms, 0
-  %to_cl = select i1 %to_le, i64 1000, i64 %timeout_ms
+  %to_cl0 = select i1 %to_le, i64 1000, i64 %timeout_ms
+  %to_gt = icmp sgt i64 %to_cl0, 2147483647
+  %to_cl = select i1 %to_gt, i64 2147483647, i64 %to_cl0
   %to32 = trunc i64 %to_cl to i32
   %prc = call i32 @poll(ptr %pfd, i64 1, i32 %to32)
   %pok = icmp sgt i32 %prc, 0
@@ -2242,22 +2249,39 @@ entry:
   %szp = getelementptr %UpFdQueue, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
   %q = call ptr @calloc(i64 1, i64 %sz)
+  %qnull = icmp eq ptr %q, null
+  br i1 %qnull, label %fail_q, label %alloc_buf
+alloc_buf:
   %buf = call ptr @calloc(i64 %cap, i64 4)
+  %bnull = icmp eq ptr %buf, null
+  br i1 %bnull, label %fail_buf, label %init_q
+init_q:
   %p3 = getelementptr %UpFdQueue, ptr %q, i32 0, i32 3
   %p4 = getelementptr %UpFdQueue, ptr %q, i32 0, i32 4
   %cap32 = trunc i64 %cap to i32
   store i32 %cap32, ptr %p3
   store ptr %buf, ptr %p4
-  %id = ptrtoint ptr %q to i64
+  %id = call i64 @up_nh_alloc(ptr %q, i64 6)
+  %id_bad = icmp eq i64 %id, 0
+  br i1 %id_bad, label %fail_nh, label %ret_ok
+ret_ok:
   ret i64 %id
+fail_nh:
+  call void @free(ptr %buf)
+  br label %fail_buf
+fail_buf:
+  call void @free(ptr %q)
+  br label %fail_q
+fail_q:
+  ret i64 0
 }
 
 define internal i1 @up_aio_fdq_push(i64 %qid, i64 %fd64) {
 entry:
-  %z = icmp eq i64 %qid, 0
+  %q = call ptr @up_nh_lookup(i64 %qid, i64 6)
+  %z = icmp eq ptr %q, null
   br i1 %z, label %fail, label %lock_loop
 lock_loop:
-  %q = inttoptr i64 %qid to ptr
   %prev = atomicrmw xchg ptr %q, i32 1 acquire
   %got = icmp eq i32 %prev, 0
   br i1 %got, label %locked, label %lock_loop
@@ -2292,10 +2316,10 @@ fail:
 
 define internal i64 @up_aio_fdq_pop(i64 %qid) {
 entry:
-  %z = icmp eq i64 %qid, 0
+  %q = call ptr @up_nh_lookup(i64 %qid, i64 6)
+  %z = icmp eq ptr %q, null
   br i1 %z, label %ret_neg, label %lock_loop
 lock_loop:
-  %q = inttoptr i64 %qid to ptr
   %prev = atomicrmw xchg ptr %q, i32 1 acquire
   %got = icmp eq i32 %prev, 0
   br i1 %got, label %locked, label %lock_loop
@@ -2330,10 +2354,10 @@ ret_neg:
 
 define internal void @up_aio_fdq_free(i64 %qid) {
 entry:
-  %z = icmp eq i64 %qid, 0
+  %q = call ptr @up_nh_take(i64 %qid, i64 6)
+  %z = icmp eq ptr %q, null
   br i1 %z, label %done, label %do_free
 do_free:
-  %q = inttoptr i64 %qid to ptr
   %bp = getelementptr %UpFdQueue, ptr %q, i32 0, i32 4
   %buf = load ptr, ptr %bp
   call void @free(ptr %buf)
@@ -2438,11 +2462,12 @@ go:
   %p3 = getelementptr %UpCancelCtx, ptr %node, i32 0, i32 3
   %rlen = call i64 @up_str_len(ptr %reason)
   %rdup = call ptr @up_str_dup_c(ptr %reason, i64 %rlen)
-  %old = atomicrmw xchg ptr %p3, ptr %rdup acq_rel, align 8
-  %has_old = icmp ne ptr %old, null
-  br i1 %has_old, label %free_old, label %mark
-free_old:
-  call void @free(ptr %old)
+  ; Write-once CAS prevents concurrent UAF while another thread reads reason
+  %cas = cmpxchg ptr %p3, ptr null, ptr %rdup acq_rel acquire
+  %won = extractvalue { ptr, i1 } %cas, 1
+  br i1 %won, label %mark, label %free_dup
+free_dup:
+  call void @free(ptr %rdup)
   br label %mark
 mark:
   store atomic i64 1, ptr %p0 release, align 8

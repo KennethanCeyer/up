@@ -412,7 +412,8 @@ do_map:
   %base = call ptr @mmap(ptr null, i64 %sz, i32 3, i32 1, i32 %fd, i64 0)
   %bi = ptrtoint ptr %base to i64
   %bad = icmp eq i64 %bi, -1
-  %use_base = select i1 %bad, ptr null, ptr %base
+  br i1 %bad, label %fail_close, label %map_ok
+map_ok:
   %sc = call i32 @up_scope_current()
   %hszp = getelementptr %UpShm, ptr null, i32 1
   %hsz = ptrtoint ptr %hszp to i64
@@ -421,7 +422,7 @@ do_map:
   %bp = getelementptr %UpShm, ptr %box, i32 0, i32 0
   %sp = getelementptr %UpShm, ptr %box, i32 0, i32 1
   %fp = getelementptr %UpShm, ptr %box, i32 0, i32 2
-  store ptr %use_base, ptr %bp
+  store ptr %base, ptr %bp
   store i64 %sz, ptr %sp
   store i32 %fd, ptr %fp
   ret i64 %h
@@ -453,12 +454,20 @@ do_open:
   ; O_RDWR = 2
   %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 2)
   %ok = icmp sge i32 %fd, 0
-  br i1 %ok, label %do_map, label %fail
+  br i1 %ok, label %chk_fsize, label %fail
+chk_fsize:
+  %fsz = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %fsz_ok = icmp sge i64 %fsz, %sz
+  br i1 %fsz_ok, label %do_map, label %fail_close
+fail_close:
+  %cl_f = call i32 @close(i32 %fd)
+  br label %fail
 do_map:
   %base = call ptr @mmap(ptr null, i64 %sz, i32 3, i32 1, i32 %fd, i64 0)
   %bi = ptrtoint ptr %base to i64
   %bad = icmp eq i64 %bi, -1
-  %use_base = select i1 %bad, ptr null, ptr %base
+  br i1 %bad, label %fail_close, label %map_ok
+map_ok:
   %sc = call i32 @up_scope_current()
   %hszp = getelementptr %UpShm, ptr null, i32 1
   %hsz = ptrtoint ptr %hszp to i64
@@ -467,7 +476,7 @@ do_map:
   %bp = getelementptr %UpShm, ptr %box, i32 0, i32 0
   %sp = getelementptr %UpShm, ptr %box, i32 0, i32 1
   %fp = getelementptr %UpShm, ptr %box, i32 0, i32 2
-  store ptr %use_base, ptr %bp
+  store ptr %base, ptr %bp
   store i64 %sz, ptr %sp
   store i32 %fd, ptr %fp
   ret i64 %h
@@ -726,7 +735,11 @@ do_poll:
   store i32 0, ptr %p0
   store i16 1, ptr %p1
   store i16 0, ptr %p2
-  %ms32 = trunc i64 %timeout_ms to i32
+  %ms_lt0 = icmp slt i64 %timeout_ms, 0
+  %ms_0 = select i1 %ms_lt0, i64 0, i64 %timeout_ms
+  %ms_gt = icmp sgt i64 %ms_0, 2147483647
+  %ms_cl = select i1 %ms_gt, i64 2147483647, i64 %ms_0
+  %ms32 = trunc i64 %ms_cl to i32
   %rc = call i32 @poll(ptr %pfd, i64 1, i32 %ms32)
   %ready = icmp sgt i32 %rc, 0
   ret i1 %ready
@@ -737,7 +750,9 @@ ret_t:
 define internal void @up_io_set_input_buf(i64 %size) {
 entry:
   %small = icmp slt i64 %size, 64
-  %cap = select i1 %small, i64 64, i64 %size
+  %cap0 = select i1 %small, i64 64, i64 %size
+  %too_big = icmp sgt i64 %cap0, 16777216
+  %cap = select i1 %too_big, i64 16777216, i64 %cap0
   %old = load ptr, ptr @up_io_inbuf_ptr
   %has_old = icmp ne ptr %old, null
   br i1 %has_old, label %free_old, label %alloc_new
@@ -746,8 +761,10 @@ free_old:
   br label %alloc_new
 alloc_new:
   %nb = call ptr @malloc(i64 %cap)
+  %nb_null = icmp eq ptr %nb, null
+  %eff_cap = select i1 %nb_null, i64 0, i64 %cap
   store ptr %nb, ptr @up_io_inbuf_ptr
-  store i64 %cap, ptr @up_io_inbuf_cap
+  store i64 %eff_cap, ptr @up_io_inbuf_cap
   store i64 0, ptr @up_io_inbuf_head
   store i64 0, ptr @up_io_inbuf_tail
   ret void

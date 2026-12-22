@@ -1111,13 +1111,25 @@ delegate_flow:
   call void @up_flow_fail_throw(ptr %msg, i32 %line, i32 %col)
   unreachable
 unwind:
-  ; Copy message onto heap before unwinding nested scopes
+  ; Copy message onto heap before unwinding nested scopes; free any prior unconsumed msg
+  %prev_msg = load ptr, ptr @up_g_exc_msg
   %ml = call i64 @up_str_len(ptr %msg)
   %ml1 = add i64 %ml, 1
   %dup = call ptr @malloc(i64 %ml1)
+  %dup_ok = icmp ne ptr %dup, null
+  br i1 %dup_ok, label %do_copy, label %after_copy
+do_copy:
   %mc = call ptr @memcpy(ptr %dup, ptr %msg, i64 %ml1)
+  br label %after_copy
+after_copy:
   store i64 %code, ptr @up_g_exc_code
   store ptr %dup, ptr @up_g_exc_msg
+  %has_prev = icmp ne ptr %prev_msg, null
+  br i1 %has_prev, label %free_prev, label %do_unwind
+free_prev:
+  call void @free(ptr %prev_msg)
+  br label %do_unwind
+do_unwind:
   %top_i = sub i32 %d, 1
   store i32 %top_i, ptr @up_g_try_depth
   %t64 = zext i32 %top_i to i64
@@ -1169,9 +1181,9 @@ define internal void @up_exc_rethrow(i32 %line, i32 %col) noreturn {
 entry:
   %code = load i64, ptr @up_g_exc_code
   %msg = load ptr, ptr @up_g_exc_msg
-  store ptr null, ptr @up_g_exc_msg
   %is_null = icmp eq ptr %msg, null
   %use_msg = select i1 %is_null, ptr @.rt_str_empty, ptr %msg
+  ; Keep @up_g_exc_msg set so up_throw_code_msg copies %use_msg then frees %msg without leaking
   call void @up_throw_code_msg(i64 %code, ptr %use_msg, i32 %line, i32 %col)
   unreachable
 }

@@ -19,6 +19,24 @@ func parserIsSymlink(p: str) -> bool {
     return n >= 0
 }
 
+func parserHasSymlinkComponent(normP: str) -> bool {
+    if normP == "" || os.platform() == "windows" { return false }
+    isAbs = normP.startsWith("/")
+    segs = normP.split("/")
+    cur = ""
+    for si in range(len(segs)) {
+        seg = segs[si]
+        if seg == "" || seg == "." { continue }
+        if cur == "" {
+            if isAbs { cur = "/" + seg } else { cur = seg }
+        } else {
+            cur = cur + "/" + seg
+        }
+        if parserIsSymlink(cur) { return true }
+    }
+    return false
+}
+
 class Parser {
     toks: List<Tok>
     pos: int
@@ -351,8 +369,13 @@ class Parser {
             this.depth -= 1
             return "int"
         }
+        startTok = this.cur()
         res = this.parseTypeStrInner()
         this.depth -= 1
+        if len(res) > 8192 {
+            this.addErr("E_TYPE_CYCLE", "type expression exceeds maximum size (8192 bytes)", "simplify deeply expanded generic/tuple type aliases", startTok)
+            return "unknown"
+        }
         return res
     }
 
@@ -2886,23 +2909,33 @@ class Parser {
             firstIsMap = false
             firstKey = -1
             firstTag = "lit"
+            parsedFirst = false
             if this.cur().kind == TokKind.Ident && this.peek(1).kind == TokKind.Colon {
                 kt = this.adv()
                 firstKey = this.addNode(NodeKind.StrLit, kt.val, "", 1, -1, -1, -1, kt.line, kt.file)
                 firstIsMap = true
                 firstTag = "bare"
+                parsedFirst = true
             } else if this.cur().kind == TokKind.LBracket {
                 savePosM = this.pos
                 saveErrM = len(this.errs)
                 saveDiagM = len(this.diags)
                 saveGtM = len(this.gtLogPos)
-                this.adv()
+                lbTokM = this.adv()
                 candK = this.parseExpr()
                 if this.cur().kind == TokKind.RBracket && this.peek(1).kind == TokKind.Colon {
                     this.adv()
                     firstKey = candK
                     firstIsMap = true
                     firstTag = "dyn"
+                    parsedFirst = true
+                } else if this.cur().kind == TokKind.RBracket && (this.peek(1).kind == TokKind.RBrace || this.peek(1).kind == TokKind.Comma) {
+                    # Reuse already-parsed single-element list literal to prevent O(2^N) backtracking on nested `{[`
+                    this.adv()
+                    lidM = this.addNode(NodeKind.ListLit, "", "", 0, -1, -1, -1, lbTokM.line, lbTokM.file)
+                    this.pushKid(lidM, candK)
+                    firstKey = lidM
+                    parsedFirst = true
                 } else {
                     this.restoreGtLog(saveGtM)
                     this.pos = savePosM
@@ -2910,7 +2943,7 @@ class Parser {
                     while len(this.diags) > saveDiagM { this.diags.pop() }
                 }
             }
-            if !firstIsMap {
+            if !firstIsMap && !parsedFirst {
                 firstKey = this.parseExpr()
                 if this.cur().kind == TokKind.Colon {
                     firstIsMap = true
@@ -3071,7 +3104,7 @@ class Parser {
             normPE = cleanSegsE.join("/")
             if isAbsNormE { normPE = "/" + normPE }
             isSpecialE = normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/")
-            if isSpecialE || file.isDir(normPE) || parserIsSymlink(normPE) {
+            if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)
                 if embKind == "embed" {
                     return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)

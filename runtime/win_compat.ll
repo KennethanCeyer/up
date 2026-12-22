@@ -1147,7 +1147,7 @@ entry:
 ; Opcodes: 0=MATCH, 1=CHAR, 2=ANY, 3=CSET, 4=BOL, 5=EOL, 6=JMP, 7=SPLIT
 %WinReInst   = type { i8, i8, i8, i8, i32, i32, [32 x i8] }
 %WinReProg   = type { ptr, i32, i32 }
-%WinReParser = type { ptr, i64, ptr, i32, i32, i32 }
+%WinReParser = type { ptr, i64, ptr, i32, i32, i32, i32 }
 
 define internal i1 @win_re_ensure_cap(ptr %p, i32 %need) {
 entry:
@@ -1936,6 +1936,16 @@ entry:
   %ip   = getelementptr %WinReParser, ptr %p, i32 0, i32 2
   %lp   = getelementptr %WinReParser, ptr %p, i32 0, i32 3
   %errp = getelementptr %WinReParser, ptr %p, i32 0, i32 5
+  %depp = getelementptr %WinReParser, ptr %p, i32 0, i32 6
+  %dep = load i32, ptr %depp
+  %too_deep = icmp sge i32 %dep, 64
+  br i1 %too_deep, label %depth_err, label %depth_ok
+depth_err:
+  store i32 1, ptr %errp
+  ret void
+depth_ok:
+  %dep_inc = add i32 %dep, 1
+  store i32 %dep_inc, ptr %depp
   %pat = load ptr, ptr %patp
   %alt_start = load i32, ptr %lp
   call void @win_re_parse_seq(ptr %p)
@@ -1971,6 +1981,7 @@ do_bar:
   store i32 %end_pc, ptr %jmp_xp
   br label %alt_loop
 done:
+  store i32 %dep, ptr %depp
   ret void
 }
 

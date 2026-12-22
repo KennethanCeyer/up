@@ -9049,7 +9049,7 @@ define internal fastcc ptr @up_serde_int_xlsx_read_all(i64 noundef %0) unnamed_a
   %31 = load ptr, ptr %27, align 8
   %32 = getelementptr inbounds ptr, ptr %31, i64 %30
   %33 = load ptr, ptr %32, align 8
-  call fastcc void @up_serde_int_xml_collect_text(ptr noundef %33, ptr noundef nonnull %5)
+  call fastcc void @up_serde_int_xml_collect_text(ptr noundef %33, ptr noundef nonnull %5, i32 noundef 0)
   %34 = load ptr, ptr %5, align 8
   %35 = icmp eq ptr %34, null
   %36 = select i1 %35, ptr @.serde_str, ptr %34
@@ -9432,7 +9432,7 @@ define internal fastcc ptr @up_serde_int_xlsx_read_all(i64 noundef %0) unnamed_a
 275:                                              ; preds = %270
   call void @llvm.lifetime.start.p0(i64 24, ptr nonnull %3)
   call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(24) %3, i8 0, i64 24, i1 false)
-  call fastcc void @up_serde_int_xml_collect_text(ptr noundef nonnull %241, ptr noundef nonnull %3)
+  call fastcc void @up_serde_int_xml_collect_text(ptr noundef nonnull %241, ptr noundef nonnull %3, i32 noundef 0)
   %276 = load ptr, ptr %3, align 8
   %277 = icmp eq ptr %276, null
   %278 = select i1 %277, ptr @.serde_str, ptr %276
@@ -12301,9 +12301,11 @@ define internal fastcc noalias noundef ptr @up_serde_int_zip_extract_str(i64 nou
 }
 
 ; Function Attrs: nounwind optsize
-define internal fastcc void @up_serde_int_xml_collect_text(ptr noundef %0, ptr nocapture noundef %1) unnamed_addr {
+define internal fastcc void @up_serde_int_xml_collect_text(ptr noundef %0, ptr nocapture noundef %1, i32 noundef %depth) unnamed_addr {
+  %d_ov = icmp sge i32 %depth, 128
   %3 = icmp eq ptr %0, null
-  br i1 %3, label %39, label %4
+  %skip0 = or i1 %d_ov, %3
+  br i1 %skip0, label %39, label %4
 
 4:                                                ; preds = %2
   %5 = load i8, ptr %0, align 8
@@ -12356,7 +12358,8 @@ define internal fastcc void @up_serde_int_xml_collect_text(ptr noundef %0, ptr n
   %33 = load ptr, ptr %30, align 8
   %34 = getelementptr inbounds ptr, ptr %33, i64 %32
   %35 = load ptr, ptr %34, align 8
-  tail call fastcc void @up_serde_int_xml_collect_text(ptr noundef %35, ptr noundef %1)
+  %next_d = add nsw i32 %depth, 1
+  tail call fastcc void @up_serde_int_xml_collect_text(ptr noundef %35, ptr noundef %1, i32 noundef %next_d)
   %36 = add nuw nsw i64 %32, 1
   %37 = load i64, ptr %26, align 8
   %38 = icmp slt i64 %36, %37

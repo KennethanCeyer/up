@@ -718,6 +718,7 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
 
 func cgsEmitMatchStmt(cg: Codegen, n: Node) -> nil {
     sv = cg.emitExpr(n.a)
+    svHasVal = cg.lastOptHasVal
     st = cg.lastType
     stIsOpt = st.endsWith("?")
     stNorm = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(st)))
@@ -736,18 +737,43 @@ func cgsEmitMatchStmt(cg: Codegen, n: Node) -> nil {
             patB = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(arm.s2)))
             matchedT = "false"
             if stIsOpt && patB == "nil" {
-                isNn = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                isNn = svHasVal
+                if isNn == "" { isNn = cg.emitIsNonNil(sv, cg.llvmTy(st)) }
                 matchedT = cg.nextTmp()
                 cg.emit(matchedT + " = xor i1 " + isNn + ", true")
             } else if stIsOpt && stNorm == patB {
-                matchedT = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                if svHasVal != "" { matchedT = svHasVal }
+                else { matchedT = cg.emitIsNonNil(sv, cg.llvmTy(st)) }
             } else if cg.tc.isTaggedUnion(stNorm) {
                 tIdxM = cg.tc.unionMemberIdx(stNorm, patB)
                 if tIdxM >= 0 {
                     tvM = cg.nextTmp()
-                    matchedT = cg.nextTmp()
+                    tagEqM = cg.nextTmp()
                     cg.emit(tvM + " = extractvalue { i8, i64 } " + sv + ", 0")
-                    cg.emit(matchedT + " = icmp eq i8 " + tvM + ", " + str(tIdxM))
+                    cg.emit(tagEqM + " = icmp eq i8 " + tvM + ", " + str(tIdxM))
+                    matchedT = tagEqM
+                    uPartsM = cg.tc.unionParts(stNorm)
+                    partBM = ""
+                    if tIdxM < len(uPartsM) { partBM = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uPartsM[tIdxM]))) }
+                    patClsM = cg.tc.resolveCls(patB)
+                    if cg.tc.clsIds.has(patClsM) && patClsM != partBM {
+                        uPayM = cg.nextTmp()
+                        cg.emit(uPayM + " = extractvalue { i8, i64 } " + sv + ", 1")
+                        resSlotM = cg.nextTmp()
+                        cg.emitAlloca(resSlotM + " = alloca i1")
+                        cg.emit("store i1 false, ptr " + resSlotM)
+                        lSubChk = cg.nextLbl("mu_sub")
+                        lSubEnd = cg.nextLbl("mu_sub_e")
+                        cg.emit("br i1 " + tagEqM + ", label %" + lSubChk + ", label %" + lSubEnd)
+                        cg.body.append(lSubChk + ":\n")
+                        isSubM = cg.nextTmp()
+                        cg.emit(isSubM + " = call i1 @up_is_handle_type(i64 " + uPayM + ", i32 " + str(cg.tc.clsIds[patClsM]) + ")")
+                        cg.emit("store i1 " + isSubM + ", ptr " + resSlotM)
+                        cg.emit("br label %" + lSubEnd)
+                        cg.body.append(lSubEnd + ":\n")
+                        matchedT = cg.nextTmp()
+                        cg.emit(matchedT + " = load i1, ptr " + resSlotM)
+                    }
                 }
             } else if (cg.tc.isClassOnlyUnion(stNorm) || cg.tc.clsIds.has(stNorm)) && cg.tc.clsIds.has(patB) {
                 dstTidM = cg.tc.clsIds[patB]
@@ -776,14 +802,35 @@ func cgsEmitMatchStmt(cg: Codegen, n: Node) -> nil {
                     }
                     cg.emit(cm + " = and i1 " + cLo + ", " + cHi)
                 } else if stIsOpt && pNode.kind == NodeKind.NilLit {
-                    isNn2 = cg.emitIsNonNil(sv, cg.llvmTy(st))
+                    isNn2 = svHasVal
+                    if isNn2 == "" { isNn2 = cg.emitIsNonNil(sv, cg.llvmTy(st)) }
                     cg.emit(cm + " = xor i1 " + isNn2 + ", true")
                 } else {
                     pv = cg.emitExpr(arm.kids[k])
                     if stNorm == "str" {
-                        sc = cg.nextTmp()
-                        cg.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
-                        cg.emit(cm + " = icmp eq i32 " + sc + ", 0")
+                        if stIsOpt {
+                            cmpP = cg.nextTmp()
+                            cg.emitAlloca(cmpP + " = alloca i1")
+                            cg.emit("store i1 false, ptr " + cmpP)
+                            svNn = cg.nextTmp()
+                            cg.emit(svNn + " = icmp ne ptr " + sv + ", null")
+                            lCmpS = cg.nextLbl("ms_cmp")
+                            lEndS = cg.nextLbl("ms_end")
+                            cg.emit("br i1 " + svNn + ", label %" + lCmpS + ", label %" + lEndS)
+                            cg.body.append(lCmpS + ":\n")
+                            sc = cg.nextTmp()
+                            eqS = cg.nextTmp()
+                            cg.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                            cg.emit(eqS + " = icmp eq i32 " + sc + ", 0")
+                            cg.emit("store i1 " + eqS + ", ptr " + cmpP)
+                            cg.emit("br label %" + lEndS)
+                            cg.body.append(lEndS + ":\n")
+                            cg.emit(cm + " = load i1, ptr " + cmpP)
+                        } else {
+                            sc = cg.nextTmp()
+                            cg.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                            cg.emit(cm + " = icmp eq i32 " + sc + ", 0")
+                        }
                     } else if upIsFloatType(stNorm) {
                         cg.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
                     } else {
@@ -1901,7 +1948,8 @@ func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
         }
         prevCatSc = cg.curScope
         catCleanBase = len(cg.cleanKind)
-        if n.c >= 0 && n.b >= 0 { cg.pushCleanup(4, n.c, 0, "", "") }
+        wrapCatFin = (n.c >= 0 && n.b >= 0)
+        if wrapCatFin { cg.pushCleanup(3, n.c, 0, "", "") }
         cg.pushVarScope()
         catSc = cg.nextTmp()
         cg.emit(catSc + " = call i32 @up_scope_enter()")
@@ -1915,13 +1963,62 @@ func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
             cg.emit("store i64 " + eh + ", ptr " + ap)
         }
         if n.b >= 0 {
-            cg.emitBlockStmts(n.b)
-            if !cg.terminated {
-                catOutBase = catCleanBase
-                if n.c >= 0 { catOutBase = catCleanBase + 1 }
-                cg.emitCleanupsTo(catOutBase)
+            if wrapCatFin {
+                jbC = cg.nextTmp()
+                cg.emit(jbC + " = call ptr @up_try_push()")
+                lCatRun = cg.nextLbl("cat_run")
+                lCatExc = cg.nextLbl("cat_exc")
+                if cg.wasmMode {
+                    cg.emit("br label %" + lCatRun)
+                } else {
+                    sjC = cg.nextTmp()
+                    cg.emit(sjC + " = call i32 @_setjmp(ptr " + jbC + ") returns_twice")
+                    isCatRun = cg.nextTmp()
+                    cg.emit(isCatRun + " = icmp eq i32 " + sjC + ", 0")
+                    cg.emit("br i1 " + isCatRun + ", label %" + lCatRun + ", label %" + lCatExc)
+                }
+                cg.body.append(lCatRun + ":\n")
+                cg.terminated = false
+                if cg.wasmMode { cg.wasmCatchStack.push(lCatExc) }
+                cg.emitBlockStmts(n.b)
+                if cg.wasmMode { _ = cg.wasmCatchStack.pop() }
+                if !cg.terminated {
+                    if cg.wasmMode {
+                        wexC = cg.nextTmp()
+                        cg.emit(wexC + " = call i1 @up_wasm_exc_check()")
+                        lCatNoEx = cg.nextLbl("cat_noex")
+                        cg.emit("br i1 " + wexC + ", label %" + lCatExc + ", label %" + lCatNoEx)
+                        cg.body.append(lCatNoEx + ":\n")
+                    }
+                    cg.emit("call void @up_try_pop()")
+                    cg.emitCleanupsTo(catCleanBase + 1)
+                    cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
+                    cg.emit("br label %" + lFin)
+                }
+                cg.body.append(lCatExc + ":\n")
+                if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
+                cg.terminated = false
+                if cg.wasmMode {
+                    cg.emit("call void @up_wasm_exc_clear()")
+                }
                 cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
-                cg.emit("br label %" + lFin)
+                cg.emitScopedBlock(n.c)
+                if !cg.terminated {
+                    cg.emit("call void @up_exc_rethrow(i32 " + str(n.line) + ", i32 1)")
+                    if cg.wasmMode {
+                        cg.emitWasmUnwindReturn()
+                    } else {
+                        cg.emit("unreachable")
+                    }
+                    cg.terminated = true
+                }
+            } else {
+                cg.emitBlockStmts(n.b)
+                if !cg.terminated {
+                    cg.emitCleanupsTo(catCleanBase)
+                    cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
+                    cg.emit("br label %" + lFin)
+                }
             }
         } else {
             if n.c >= 0 { cg.emitScopedBlock(n.c) }
@@ -2285,11 +2382,42 @@ func cgsEmitCompound(cg: Codegen, op: int, vt: str, cur: str, rhs: str) -> str {
         else if op == TokKind.PowAssign { cg.emit(r + " = call double @up_math_pow(double " + cur + ", double " + rhs + ")") }
         return r
     }
+    isU64C = (cg.stripOpt(cg.tc.stripFrozen(vt)) == "uint64")
     if op == TokKind.AddAssign { cg.emit(r + " = add i64 " + cur + ", " + rhs) }
     else if op == TokKind.SubAssign { cg.emit(r + " = sub i64 " + cur + ", " + rhs) }
     else if op == TokKind.MulAssign { cg.emit(r + " = mul i64 " + cur + ", " + rhs) }
-    else if op == TokKind.DivAssign { cg.emit(r + " = call i64 @up_checked_sdiv(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)") }
-    else if op == TokKind.ModAssign { cg.emit(r + " = call i64 @up_checked_srem(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)") }
+    else if op == TokKind.DivAssign {
+        if isU64C {
+            izU = cg.nextTmp()
+            lErrU = cg.nextLbl("udiv_z")
+            lOkU = cg.nextLbl("udiv_ok")
+            cg.emit(izU + " = icmp eq i64 " + rhs + ", 0")
+            cg.emit("br i1 " + izU + ", label %" + lErrU + ", label %" + lOkU)
+            cg.body.append(lErrU + ":\n")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + cg.internStr("division by zero") + ", i32 0, i32 0)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOkU + ":\n")
+            cg.emit(r + " = udiv i64 " + cur + ", " + rhs)
+        } else {
+            cg.emit(r + " = call i64 @up_checked_sdiv(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)")
+        }
+    }
+    else if op == TokKind.ModAssign {
+        if isU64C {
+            izU2 = cg.nextTmp()
+            lErrU2 = cg.nextLbl("urem_z")
+            lOkU2 = cg.nextLbl("urem_ok")
+            cg.emit(izU2 + " = icmp eq i64 " + rhs + ", 0")
+            cg.emit("br i1 " + izU2 + ", label %" + lErrU2 + ", label %" + lOkU2)
+            cg.body.append(lErrU2 + ":\n")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + cg.internStr("modulo by zero") + ", i32 0, i32 0)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOkU2 + ":\n")
+            cg.emit(r + " = urem i64 " + cur + ", " + rhs)
+        } else {
+            cg.emit(r + " = call i64 @up_checked_srem(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)")
+        }
+    }
     else if op == TokKind.FloorDivAssign { cg.emit(r + " = call i64 @up_floordiv_i64(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)") }
     else if op == TokKind.PowAssign { cg.emit(r + " = call i64 @up_pow_i64(i64 " + cur + ", i64 " + rhs + ")") }
     else if op == TokKind.AndAssign { cg.emit(r + " = and i64 " + cur + ", " + rhs) }
@@ -2303,7 +2431,8 @@ func cgsEmitCompound(cg: Codegen, op: int, vt: str, cur: str, rhs: str) -> str {
     else if op == TokKind.ShrAssign {
         sm = cg.nextTmp()
         cg.emit(sm + " = and i64 " + rhs + ", 63")
-        cg.emit(r + " = ashr i64 " + cur + ", " + sm)
+        if isU64C { cg.emit(r + " = lshr i64 " + cur + ", " + sm) }
+        else { cg.emit(r + " = ashr i64 " + cur + ", " + sm) }
     }
     else if op == TokKind.UshrAssign {
         sm = cg.nextTmp()

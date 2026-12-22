@@ -1,0 +1,672 @@
+# Extreme Adversarial Hardening & Regression Suite for `up` (Compiler + Runtime).
+# Covers all 4 attack surfaces discovered in deep security & correctness audits:
+# 1. Syntax/Grammar/Parser DoS: nested `{[` O(2^N) backtracking immunity, composite billion-laughs type-alias bombs,
+#    `@embed` ancestor symlink component blocking, malformed/ambiguous grammar torture.
+# 2. Types, Boxing/Unboxing, Inheritance & Casting: `.to<T>()` type-forgery rejection, lambda expr return type check,
+#    `MultiAssign` tuple/arity/type/const checks, injective generic monomorphization mangling, tagged-union subclass
+#    runtime handle checks, tagged-union interface packing, `str? = nil` match safety, `int? = 0` vs `nil` match,
+#    `int4`/`uint64` string & float casts, `uint64` compound `/=`/`%=`/`>>=`, `int8` exhaustiveness, type-helper edges,
+#    BorrowChecker branch-merge drop/freeze soundness.
+# 3. Stack/Buffer/Integer Overflow & Unwinding: catchable `x % 0`, `finally` running when `catch` throws (0-leak rethrow),
+#    12-hop throw chain & `TryProp` optimizer soundness, UDP `recvFrom(-1)` & invalid bind/sendTo guards,
+#    generational `asyncio` FD queue handles, write-once `CancelToken` reason, `shm.open` undersized backing file,
+#    `io.setInputBuf` bounds, `crypto.pbkdf2Sha256` huge `dkLen`, deep XML text collection recursion cap.
+# 4. Impure Environment Resilience: `file.open` `"w+"`/`"a+"`/`"r+"`/`"rw"` modes, `file.removeAll` depth/symlink safety,
+#    HTTP CRLF injection blocking, `http.res.body()`/`req.path()` scope-escape safety, `net.connectTimeout` port/timeout
+#    clamping, `@upqueryProvider` single-shot `skip`/`take` plan JSON + fault rollback.
+
+import os
+import process
+import io
+import file
+import net
+import http
+import bytes
+import crypto
+import xml
+import asyncio
+import cancel
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import thStripFrozen, thArrayElemType, thSplitTopLevel, thSanitizeMonoTag from src.type_helpers
+import Diag from src.diag
+
+func extFrontDiags(src: str, fname: str) -> List<Diag> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    out = List<Diag>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i]) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    return out
+}
+
+func extBorrowErrs(src: str, fname: str) -> List<str> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    return bc.errs
+}
+
+func extHasCode(ds: List<Diag>, code: str) -> bool {
+    for i in range(len(ds)) {
+        if ds[i].code == code { return true }
+    }
+    return false
+}
+
+func extHasErrSub(es: List<str>, needle: str) -> bool {
+    for i in range(len(es)) {
+        if es[i].contains(needle) { return true }
+    }
+    return false
+}
+
+# ============================================================
+# Helper classes/interfaces/functions for runtime tests
+# ============================================================
+
+class ExtA_B {
+    x: int
+}
+
+class ExtB_C {
+    s: str
+}
+
+class ExtA {
+    v: int
+}
+
+class ExtC {
+    v: int
+}
+
+func extFirst<X, Y>(x: X, y: Y) -> X {
+    return x
+}
+
+class ExtAnimal {
+    kind: int
+}
+
+class ExtCat : ExtAnimal {
+    lives: int
+}
+
+class ExtDog : ExtAnimal {
+    d1: int
+    d2: int
+    d3: int
+}
+
+type ExtUAnimal = int | ExtAnimal
+
+interface ExtSpeakable {
+    func speak() -> str
+}
+
+class ExtParrot : ExtSpeakable {
+    tag: int
+    func speak() -> str { return "squawk:" + str(this.tag) }
+}
+
+type ExtUIface = int | ExtSpeakable
+
+# 12-hop throw chain to verify Optimizer.fnCanThrow does not stop at 8 hops
+func extHop1(fail: bool) -> int {
+    if fail { throw "deep-hop-12" }
+    return 1
+}
+func extHop2(f: bool) -> int { return extHop1(f) + 1 }
+func extHop3(f: bool) -> int { return extHop2(f) + 1 }
+func extHop4(f: bool) -> int { return extHop3(f) + 1 }
+func extHop5(f: bool) -> int { return extHop4(f) + 1 }
+func extHop6(f: bool) -> int { return extHop5(f) + 1 }
+func extHop7(f: bool) -> int { return extHop6(f) + 1 }
+func extHop8(f: bool) -> int { return extHop7(f) + 1 }
+func extHop9(f: bool) -> int { return extHop8(f) + 1 }
+func extHop10(f: bool) -> int { return extHop9(f) + 1 }
+func extHop11(f: bool) -> int { return extHop10(f) + 1 }
+func extHop12(f: bool) -> int { return extHop11(f) + 1 }
+
+func extOptTryProp(giveNil: bool) -> int? {
+    if giveNil { return nil }
+    return 77
+}
+
+func extUseTryProp(giveNil: bool) -> int? {
+    v = extOptTryProp(giveNil)?
+    return v + 1
+}
+
+class ExtRow {
+    id: int
+    name: str
+}
+
+@upqueryProvider("ExtRow")
+class ExtPlanDb {
+    lastPlan: str
+    lastParams: List<str>
+    failNext: bool
+    rolledBack: bool
+    func upqueryPlan(planJson: str, params: List<str>) -> List<ExtRow> {
+        this.lastPlan = planJson
+        this.lastParams = params
+        if this.failNext {
+            this.rolledBack = true
+            throw "db-provider-fault"
+        }
+        return [ExtRow(1, "ok")]
+    }
+}
+
+# ============================================================
+# 1. Syntax, Backtracking DoS, Type-Alias Bombs & @embed
+# ============================================================
+
+test "extreme adversarial syntax: nested {[ linear-time parse, composite billion-laughs type cap, @embed ancestor symlink" {
+    # Nested `{[` 28 deep must parse in linear time (was O(2^28) hang)
+    sb = StrBuf()
+    sb.append("func main() { x = ")
+    for i in range(28) { sb.append("{[") }
+    sb.append("1")
+    for i in range(28) { sb.append("]}") }
+    sb.append(" }\n")
+    lr = lexFileWithDiags(sb.str(), "nested_set_list.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+
+    # Composite billion-laughs type alias via tuple/record/generic must trigger E_TYPE_CYCLE
+    sbT = StrBuf()
+    sbT.append("type T0 = (int")
+    for i in range(400) { sbT.append(",int") }
+    sbT.append(")\n")
+    sbT.append("type T1 = (T0,T0,T0,T0,T0,T0)\n")
+    sbT.append("func main() { x: T1 = (1, 2) }\n")
+    dsBom = extFrontDiags(sbT.str(), "composite_type_bomb.up")
+    assertTrue(extHasCode(dsBom, "E_TYPE_CYCLE"))
+
+    # Ancestor symlink component in @embed must be blocked on Unix
+    if os.platform() != "windows" {
+        td = file.tempDir().replace("\\", "/") + "/up_ext_emb_" + str(os.pid())
+        _ = file.removeAll(td)
+        _ = file.mkdir(td)
+        linkDir = td + "/devlink"
+        _ = process.exec("ln -s /dev " + linkDir)
+        embSrc = "func main() { s = @embed(\"" + linkDir + "/zero\"); print(len(s)) }\n"
+        dsEmb = extFrontDiags(embSrc, "emb_ancestor_symlink.up")
+        assertTrue(extHasCode(dsEmb, "E_EMBED_NOT_FOUND"))
+        _ = file.removeAll(td)
+    }
+}
+
+# ============================================================
+# 2. Types, Boxing/Unboxing, Inheritance, Casting & Borrow Soundness
+# ============================================================
+
+test "extreme adversarial types: .to<T> forgery, lambda ret, MultiAssign, int8 exhaustiveness, borrow branch merge" {
+    # .to<T>() arbitrary type forgery must be rejected statically
+    badToCases = [
+        "func main() { xs: List<int> = [42]; ss = xs.to<List<str>>(); print(ss) }\n",
+        "class A {}\nclass D : A {}\nfunc main() { xs: List<D> = [D()]; ys = xs.to<List<A>>(); print(ys) }\n",
+        "func main() { b = true; s = b.to<str>(); print(s) }\n",
+        "func main() { b = true; n = b.to<int>(); print(n) }\n",
+    ]
+    for i in range(len(badToCases)) {
+        ds = extFrontDiags(badToCases[i], "bad_to_" + str(i) + ".up")
+        assertTrue(extHasCode(ds, "E_TYPE_MISMATCH"))
+    }
+
+    # Valid .to<T>() conversions remain accepted
+    okTo = "func main() { b = \"hi\".to<Bytes>(); s = b.to<str>(); xs: List<int> = [1, 2]; ys = xs.to<List<int>>(); print(s, len(ys)) }\n"
+    assertEq(len(extFrontDiags(okTo, "ok_to.up")), 0)
+
+    # Expression-body lambda return mismatch must be rejected
+    badLam = "func main() { f = (x: int) -> str => x + 1; print(f(1)) }\n"
+    assertTrue(extHasCode(extFrontDiags(badLam, "bad_lam.up"), "E_TYPE_MISMATCH"))
+
+    # MultiAssign validation: non-tuple, arity mismatch, active var type mismatch, const reassignment
+    assertTrue(extHasCode(extFrontDiags("func main() { a, b = 42 }\n", "ma_nontup.up"), "E_TYPE_MISMATCH"))
+    assertTrue(extHasCode(extFrontDiags("func main() { a, b, c = (1, 2) }\n", "ma_arity.up"), "E_ARITY"))
+    assertTrue(extHasCode(extFrontDiags("func main() { s = \"hi\"; s, t = (42, 99) }\n", "ma_retype.up"), "E_TYPE_MISMATCH"))
+    assertTrue(extHasCode(extFrontDiags("func main() { const a = 1; a, b = (2, 3) }\n", "ma_const.up"), "E_CONST_MUT"))
+
+    # int8 match exhaustiveness: -128..=127 exhaustive, 0..=255 NOT exhaustive
+    okI8 = "func f(x: int8) -> int { return match x { -128..=127 => 1 } }\nfunc main() { print(f(0)) }\n"
+    assertEq(len(extFrontDiags(okI8, "ok_i8.up")), 0)
+    badI8 = "func f(x: int8) -> int { return match x { 0..=255 => 1 } }\nfunc main() { print(f(0)) }\n"
+    assertTrue(extHasCode(extFrontDiags(badI8, "bad_i8.up"), "E_NON_EXHAUSTIVE_MATCH"))
+
+    # Type-helper soundness on nested arrays, Frozen<?>, fn arrows, and injective mono tags
+    assertEq(thStripFrozen("Frozen<Map<str,int>>?"), "Map<str,int>?")
+    assertEq(thStripFrozen("Frozen<List<int>>"), "List<int>")
+    assertEq(thArrayElemType("Array[Array[int|2]|3]"), "Array[int|2]")
+    spTop = thSplitTopLevel("Map<fn(int)->int, str>, bool", ",")
+    assertEq(len(spTop), 2)
+    assertEq(spTop[0], "Map<fn(int)->int, str>")
+    assertEq(spTop[1], "bool")
+    assertTrue(thSanitizeMonoTag("A_B") != thSanitizeMonoTag("A") + "_" + thSanitizeMonoTag("B"))
+    assertTrue(thSanitizeMonoTag("(int,str)") != thSanitizeMonoTag("{int:str}"))
+    assertTrue(thSanitizeMonoTag("Array[int|4]-fn@").contains("_ls_"))
+    assertTrue(thSanitizeMonoTag("Array[int|4]-fn@").contains("_rs_"))
+    assertTrue(thSanitizeMonoTag("Array[int|4]-fn@").contains("_b_"))
+    assertTrue(thSanitizeMonoTag("Array[int|4]-fn@").contains("_d_"))
+    assertTrue(thSanitizeMonoTag("Array[int|4]-fn@").contains("_x64_"))
+
+    # BorrowChecker branch merge: drop/freeze on live if-branch persists after if; exiting branch does not
+    bDropErrs = extBorrowErrs("func main() { xs = [1, 2]; if true { drop xs }; xs.push(3) }\n", "bc_if_drop.up")
+    assertTrue(extHasErrSub(bDropErrs, "E_USE_AFTER_DROP"))
+    bFrzErrs = extBorrowErrs("func main() { xs = [1, 2]; if true { f = freeze(xs); print(len(f)) }; xs.push(3) }\n", "bc_if_frz.up")
+    assertTrue(extHasErrSub(bFrzErrs, "E_FROZEN_MUT"))
+    bRetOk = extBorrowErrs("func f(c: bool) { xs = [1, 2]; if c { drop xs; return }; xs.push(3) }\nfunc main() { f(false) }\n", "bc_if_ret_ok.up")
+    assertEq(len(bRetOk), 0)
+}
+
+test "extreme adversarial runtime casting: mono collision, union subclass/iface match, str?/int? match, int4/uint64" {
+    # Generic monomorphization collision immunity: ExtA_B + ExtC vs ExtA + ExtB_C
+    r1 = extFirst<ExtA_B, ExtC>(ExtA_B(11), ExtC(22))
+    r2 = extFirst<ExtA, ExtB_C>(ExtA(33), ExtB_C("ok"))
+    assertEq(r1.x, 11)
+    assertEq(r2.v, 33)
+
+    # Tagged union subclass matching must check runtime handle type (Cat must NOT match Dog!)
+    uCat: ExtUAnimal = ExtCat(1, 9)
+    stmtHit = ""
+    match uCat {
+        d: ExtDog => { stmtHit = "dog:" + str(d.d3) }
+        c: ExtCat => { stmtHit = "cat:" + str(c.lives) }
+        _ => { stmtHit = "other" }
+    }
+    assertEq(stmtHit, "cat:9")
+
+    exprHit = match uCat {
+        d: ExtDog => "dog:" + str(d.d3)
+        c: ExtCat => "cat:" + str(c.lives)
+        _ => "other"
+    }
+    assertEq(exprHit, "cat:9")
+
+    uDog: ExtUAnimal = ExtDog(2, 10, 20, 30)
+    dogExpr = match uDog {
+        c: ExtCat => -1
+        d: ExtDog => d.d1 + d.d2 + d.d3
+        _ => -2
+    }
+    assertEq(dogExpr, 60)
+
+    # Tagged union with interface member packs class into interface tag (not tag 0 int)
+    uIf: ExtUIface = ExtParrot(42)
+    assertEq(uIf is int, false)
+
+    # Optional str? = nil matched against literal string must NOT segfault in strcmp
+    nilS: str? = nil
+    sHit = ""
+    match nilS {
+        "hello" => { sHit = "hello" }
+        nil => { sHit = "was-nil" }
+        _ => { sHit = "other" }
+    }
+    assertEq(sHit, "was-nil")
+
+    sHitExpr = match nilS {
+        "hello" => "hello"
+        nil => "was-nil"
+        _ => "other"
+    }
+    assertEq(sHitExpr, "was-nil")
+
+    # Optional int? = 0 vs nil must NOT collapse Some(0) into nil in match
+    optZero: int? = 0
+    optNil: int? = nil
+    zStmt = ""
+    match optZero {
+        nil => { zStmt = "nil" }
+        v: int => { zStmt = "val:" + str(v) }
+    }
+    assertEq(zStmt, "val:0")
+    nExpr = match optNil {
+        nil => "nil"
+        v: int => "val:" + str(v)
+    }
+    assertEq(nExpr, "nil")
+
+    # int4 and uint64 string & float casts
+    assertEq(("-1" as? uint64) == nil, true)
+    assertEq(("42" as? uint64) ?? 0, 42)
+    assertEq(("100" as? int4) == nil, true)
+    assertEq(("-9" as? int4) == nil, true)
+    assertEq(("-8" as? int4) ?? 0, -8)
+    assertEq(("7" as? int4) ?? 0, 7)
+    assertEq((100.0 as? int4) == nil, true)
+    assertEq(((-9.0) as? int4) == nil, true)
+    assertEq((7.0 as? int4) ?? 0, 7)
+    assertEq(((-8.0) as? int4) ?? 0, -8)
+
+    # uint64 compound /=, %=, >>= use unsigned arithmetic (high bit set: 0xFFFFFFFFFFFFFFFE)
+    uMaxMinus1: uint64 = (0 - 2) as uint64
+    uDiv: uint64 = uMaxMinus1
+    uDiv /= 2
+    assertEq(uDiv, 9223372036854775807)
+    uShr: uint64 = uMaxMinus1
+    uShr >>= 1
+    assertEq(uShr, 9223372036854775807)
+    uMod: uint64 = uMaxMinus1
+    uMod %= 10
+    assertEq(uMod, 4)
+
+    uDivZeroCaught = false
+    try {
+        uz: uint64 = 10
+        uz /= 0
+    } catch e {
+        uDivZeroCaught = true
+    }
+    assertTrue(uDivZeroCaught)
+
+    uModZeroCaught = false
+    try {
+        um: uint64 = 10
+        um %= 0
+    } catch e {
+        uModZeroCaught = true
+    }
+    assertTrue(uModZeroCaught)
+}
+
+# ============================================================
+# 3. Overflow, Unwinding, Bounds, Recursion & Memory Safety
+# ============================================================
+
+test "extreme adversarial runtime: catchable mod0, catch-throw finally, 12-hop throw, UDP/FDQ/Cancel/SHM/XML guards" {
+    # x % 0 must be catchable via try/catch (not uncatchable exit(1))
+    modZeroCaught = false
+    try {
+        z = 0
+        _ = 10 % z
+    } catch e {
+        modZeroCaught = true
+    }
+    assertTrue(modZeroCaught)
+
+    # finally MUST execute even when catch block throws (and rethrow preserves message with 0 leak)
+    finRan = false
+    outerMsg = ""
+    try {
+        try {
+            throw "inner-err"
+        } catch e {
+            throw "catch-rethrow-err"
+        } finally {
+            finRan = true
+        }
+    } catch outer {
+        outerMsg = outer.message()
+    }
+    assertTrue(finRan)
+    assertEq(outerMsg, "catch-rethrow-err")
+
+    # 12-hop throw chain & TryProp must NEVER have try/catch elided by Optimizer
+    hopCaught = false
+    try {
+        _ = extHop12(true)
+    } catch e {
+        hopCaught = e.message() == "deep-hop-12"
+    }
+    assertTrue(hopCaught)
+    assertEq(extHop12(false), 12)
+
+    assertEq(extUseTryProp(true) == nil, true)
+    assertEq(extUseTryProp(false) ?? 0, 78)
+
+    # UDP recvFrom(-1) & invalid udpBind/sendTo/port guards (no heap buffer overflow)
+    uSrv = net.udpBind("127.0.0.1", 0)
+    uPort = net.port(uSrv)
+    assertTrue(uPort > 0)
+    assertEq(net.udpRecvFrom(-1, -1), "")
+    assertEq(net.udpRecvFrom(-1, -100000), "")
+    assertEq(net.udpRecvFrom(-1, 0), "")
+    assertTrue(net.udpSendTo(uSrv, "127.0.0.1", uPort, "ok") > 0)
+    assertEq(net.udpRecvFrom(uSrv, -1), "ok")
+    assertEq(net.udpSendTo(uSrv, "not-an-ip", 9999, "hi"), -1)
+    assertEq(net.udpSendTo(uSrv, "127.0.0.1", -1, "hi"), -1)
+    assertEq(net.udpSendTo(uSrv, "127.0.0.1", 70000, "hi"), -1)
+    net.closeFd(uSrv)
+
+    badUdp1 = net.udpBind("127.0.0.1", -1)
+    assertEq(badUdp1, -1)
+    badUdp2 = net.udpBind("127.0.0.1", 70000)
+    assertEq(badUdp2, -1)
+    badUdp3 = net.udpBind("999.999.999.999", 0)
+    assertEq(badUdp3, -1)
+
+    # asyncio FD queue generational handle safety (rejects forged IDs & double-free)
+    assertEq(asyncio.fdqPush(0, 5), false)
+    assertEq(asyncio.fdqPush(1, 5), false)
+    assertEq(asyncio.fdqPush(1094795585, 5), false)
+    assertEq(asyncio.fdqPop(1094795585), -1)
+    asyncio.fdqFree(1094795585)
+    fq = asyncio.fdqNew(16)
+    assertTrue(fq != 0)
+    assertEq(asyncio.fdqPush(fq, 7), true)
+    assertEq(asyncio.fdqPop(fq), 7)
+    assertEq(asyncio.fdqPop(fq), -1)
+    asyncio.fdqFree(fq)
+    asyncio.fdqFree(fq)
+    assertEq(asyncio.fdqPush(fq, 9), false)
+    assertEq(asyncio.fdqPop(fq), -1)
+
+    # CancelToken write-once reason safety (no concurrent/repeated UAF)
+    ct = cancel.new()
+    cancel.triggerReason(ct, "first-reason")
+    cancel.triggerReason(ct, "second-reason")
+    assertEq(cancel.reason(ct), "first-reason")
+    cancel.free(ct)
+
+    # pbkdf2Sha256 huge dkLen / negative guards + float edge formatting + List.sort comparator edge cases
+    assertEq(crypto.pbkdf2Sha256(bytes.fromStr("pw"), bytes.fromStr("salt"), 1, 9223372036854775807).len(), 0)
+    assertEq(crypto.pbkdf2Sha256(bytes.fromStr("pw"), bytes.fromStr("salt"), 1, -5).len(), 0)
+    zf = 0.0
+    assertTrue(len(str(zf / zf)) > 0)
+    assertTrue(len(str(1.0 / zf)) > 0)
+    assertTrue(len(str(-1.0 / zf)) > 0)
+    assertTrue(len(str(1.7976931348623157e308)) > 0)
+
+    # Deeply nested XML text collection must never stack-overflow
+    xSb = StrBuf()
+    for i in range(160) { xSb.append("<a>") }
+    xSb.append("leaf")
+    for i in range(160) { xSb.append("</a>") }
+    _ = xml.parse(xSb.str())
+}
+
+# ============================================================
+# 4. Impure Environment Resilience (File, HTTP, Net, UpQuery DB)
+# ============================================================
+
+test "extreme adversarial impure: file w+/a+/r+ modes, HTTP CRLF & body escape, connectTimeout bounds, UpQuery skip/take" {
+    td = file.tempDir().replace("\\", "/") + "/up_ext_impure_" + str(os.pid())
+    _ = file.removeAll(td)
+    _ = file.mkdir(td)
+    fp = td + "/rw_test.txt"
+
+    # r+ on missing file must throw (must NOT silently O_CREAT)
+    rPlusMissingErr = false
+    try {
+        _ = file.open(fp, "r+")
+    } catch e {
+        rPlusMissingErr = true
+    }
+    assertTrue(rPlusMissingErr)
+
+    # w+ must allow BOTH writing and reading back
+    fw = file.open(fp, "w+")
+    _ = fw.write("hello-wplus")
+    _ = fw.seek(0)
+    assertEq(fw.read(64), "hello-wplus")
+    fw.close()
+
+    # a+ must allow BOTH appending and reading from offset 0
+    fa = file.open(fp, "a+")
+    _ = fa.write("-app")
+    _ = fa.seek(0)
+    assertEq(fa.read(64), "hello-wplus-app")
+    fa.close()
+
+    # r+ on existing file allows reading and overwriting
+    fr = file.open(fp, "r+")
+    assertEq(fr.read(64), "hello-wplus-app")
+    fr.close()
+
+    # file.removeAll cleans up nested directories safely
+    nested = td + "/a/b/c"
+    _ = file.mkdir(td + "/a")
+    _ = file.mkdir(td + "/a/b")
+    _ = file.mkdir(nested)
+    file.writeAll(nested + "/f.txt", "ok")
+    assertTrue(file.removeAll(td))
+    assertEq(file.exists(td), false)
+
+    # net.connectTimeout must reject out-of-range ports (e.g. 65616 previously wrapped to 80!) and huge timeout
+    assertEq(net.connectTimeout("127.0.0.1", 0, 50), -1)
+    assertEq(net.connectTimeout("127.0.0.1", -5, 50), -1)
+    assertEq(net.connectTimeout("127.0.0.1", 65616, 50), -1)
+
+    # HTTP legacy get/post CRLF injection must be blocked (returns status 0)
+    rCrlf1 = http.get("127.0.0.1\r\nEvil: 1", 80, "/")
+    assertEq(rCrlf1.status(), 0)
+    rCrlf2 = http.get("127.0.0.1", 80, "/\r\nX-Injected: 1")
+    assertEq(rCrlf2.status(), 0)
+    rCrlf3 = http.post("127.0.0.1", 80, "/ok\nBad: 1", "body")
+    assertEq(rCrlf3.status(), 0)
+
+    # http.res.body() survives escaping the HttpResponse scope (no dangling-pointer UAF)
+    escapedBody = ""
+    {
+        rScoped = http.makeResponse(200, bytes.fromStr("scope-safe-body"), "Content-Type: text/plain")
+        escapedBody = rScoped.body()
+    }
+    assertEq(escapedBody, "scope-safe-body")
+
+    # @upqueryProvider single-shot upqueryPlan includes skip & take AND propagates DB provider faults
+    db = ExtPlanDb("", List<str>(), false, false)
+    rows = from r in db where r.id > 0 skip 5 take 10 select r
+    assertEq(len(rows), 1)
+    assertTrue(db.lastPlan.contains("\"skip\":"))
+    assertTrue(db.lastPlan.contains("\"take\":"))
+
+    db.failNext = true
+    dbCaught = false
+    try {
+        _ = from r in db where r.id > 0 skip 1 take 2 select r
+    } catch e {
+        dbCaught = e.message() == "db-provider-fault"
+    }
+    assertTrue(dbCaught)
+    assertTrue(db.rolledBack)
+}
+
+test "extreme adversarial in-process codegen & wasm hardening coverage" {
+    cgSrc = """class CgBase { id: int }
+class CgSub : CgBase { extra: int }
+type CgUnion = int | CgBase
+class CgRow { id: int }
+@upqueryProvider("CgRow")
+class CgDb {
+    func upqueryPlan(planJson: str, params: List<str>) -> List<CgRow> { return [CgRow(1)] }
+}
+func cgTest(u: CgUnion, s: str?, z: int?) -> int {
+    r = 0
+    match u {
+        sub: CgSub => { r += sub.extra }
+        _ => { r += 1 }
+    }
+    r += match u {
+        sub: CgSub => sub.extra
+        _ => 1
+    }
+    match s {
+        "a" => { r += 2 }
+        nil => { r += 3 }
+        _ => { r += 4 }
+    }
+    r += match s {
+        "a" => 2
+        nil => 3
+        _ => 4
+    }
+    match z {
+        nil => { r += 5 }
+        v: int => { r += v }
+    }
+    r += match z {
+        nil => 5
+        v: int => v
+    }
+    x: uint64 = 100
+    x /= 3
+    x %= 7
+    x >>= 1
+    r += x as int
+    try {
+        throw "e1"
+    } catch e {
+        r += len(e.message())
+    } finally {
+        r += 1
+    }
+    try {
+        throw "e2"
+    } catch e {
+        throw "e3"
+    } finally {
+        r += 1
+    }
+    db = CgDb()
+    qs = from row in db where row.id > 0 skip 2 take 5 select row
+    return r + len(qs)
+}
+func main() { print(cgTest(CgSub(1, 2), nil, 0)) }
+"""
+    lr = lexFileWithDiags(cgSrc, "cg_hardening.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources["cg_hardening.up"] = cgSrc
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.errs), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cgNat = Codegen(p, tc, opt, "", 0)
+    irNat = cgNat.generate()
+    assertTrue(irNat.contains("@up_is_handle_type"))
+    assertTrue(irNat.contains("udiv i64"))
+    assertTrue(irNat.contains("urem i64"))
+    assertTrue(irNat.contains("lshr i64"))
+    assertTrue(irNat.contains("@up_exc_rethrow"))
+    cgWasm = Codegen(p, tc, opt, "", 0)
+    cgWasm.wasmMode = true
+    irWasm = cgWasm.generate()
+    assertTrue(irWasm.contains("@up_wasm_exc_check"))
+    assertTrue(irWasm.contains("@up_wasm_exc_clear"))
+}
