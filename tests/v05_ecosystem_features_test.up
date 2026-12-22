@@ -1,0 +1,821 @@
+# Comprehensive v0.5.0 language & stdlib test suite (zero-leak verified).
+
+import os
+import file
+import io
+import process
+import bytes
+import crypto
+import date
+import time
+import random
+import math
+import json
+import strings
+import http
+import net
+import chan
+import c
+import v05_globals_fixture as gmod
+import { sharedTag, V05_FIXTURE_PORT } from v05_globals_fixture
+
+const V05_LIBC_DEF: str = ""
+
+@c.extern(lib = V05_LIBC_DEF, sym = "abs")
+func v05CAbs(x: int) -> int
+
+var gModCounter: int = 10
+var gModLabel: str = "init"
+var gModItems: List<int> = [1, 2, 3]
+var gModOpt: int? = nil
+
+class V05Config {
+    host: str = "localhost"
+    port: int = 8080
+    tls: bool = true
+}
+
+class V05ImportedDefault {
+    port: int = V05_FIXTURE_PORT
+}
+
+class V05SubConfig extends V05Config {
+    workers: int = 4
+}
+
+class V05WithInit {
+    tag: str = "def"
+    n: int = 40
+    func init(delta: int) {
+        this.n += delta
+    }
+}
+
+class V05Point {
+    x: int
+    y: int
+    score: float
+}
+
+func v05RoDerefDominanceCheck(p: V05Point) -> int {
+    if p.x == 1 || p.x == 2 || p.x == 3 {
+        return p.y
+    }
+    if p.x == 4 {
+        return p.y + 1
+    }
+    return p.x + p.y
+}
+
+func v05Double(x: int) -> int => x * 2
+func v05Add(x: int, y: int) -> int => x + y
+func v05RunZero(f: () -> int) -> int => f()
+
+func v05BumpGlobals() {
+    gModCounter += 5
+    gModLabel = "updated"
+    gModItems.push(99)
+}
+
+func v05MakeCounter(start: int) -> () -> int {
+    n = start
+    return () => {
+        n += 1
+        return n
+    }
+}
+
+class V05CbHolder {
+    cb: (int) -> int
+}
+
+var gV05FinLog: int = 0
+var gV05Cb: (int) -> int = (x: int) => x + 1
+
+func v05TryReturnWithFinally() -> int {
+    try {
+        return 77
+    } finally {
+        gV05FinLog += 10
+    }
+}
+
+func v05MakeFibStep() -> () -> int {
+    a, b = (0, 1)
+    return () => {
+        a, b = (b, a + b)
+        return a
+    }
+}
+
+func v05MakeNestedCounter(start: int) -> () -> int {
+    outer = (base: int) => {
+        acc = base
+        return () => {
+            acc += 2
+            return acc
+        }
+    }
+    return outer(start)
+}
+
+func v05WorkerBytes(b: Bytes) -> Bytes {
+    out = bytes.alloc(b.len())
+    for i in range(b.len()) {
+        out[i] = (b[i] + 1) & 255
+    }
+    return out
+}
+
+func v05WorkerPod(p: V05Point) -> V05Point {
+    return V05Point(p.x * 2, p.y + 10, p.score + 1.5)
+}
+
+func v05HttpClient(p: int) -> str {
+    hdrs = Map<str, str>()
+    hdrs["X-Test"] = "up05"
+    res = http.request("POST", "http://127.0.0.1:" + str(p) + "/echo", hdrs, "body-ok", 5000)
+    bLen = res.bodyBytes().len()
+    return str(res.status()) + "|" + res.header("x-resp") + "|" + res.body() + "|" + str(res.ok()) + "|" + str(bLen)
+}
+
+func v05HttpGetPostCheck(p: int) -> str {
+    r1 = http.getUrl("http://localhost:" + str(p) + "/g")
+    r2 = http.postUrl("http://127.0.0.1:" + str(p) + "/p", "payload")
+    return r1.body() + ":" + r2.body()
+}
+
+func v05IoCompileOnly() {
+    _ = io.readAll()
+    _ = io.readAllBytes()
+    _ = io.readExact(4)
+    _ = io.writeBytes(bytes.alloc(0))
+}
+
+func v05ChanProducer(ch: Chan, base: int) -> int {
+    _ = ch.send(base + 1)
+    _ = ch.send(base + 2)
+    return base + 3
+}
+
+func v05GroupWorker(ch: Chan, tok: CancelToken, v: int) -> int {
+    if !tok.isCancelled() {
+        _ = ch.send(v * 10)
+    }
+    return v
+}
+
+func v05MakeEscapedChan() -> Chan {
+    ch = chan.new()
+    _ = ch.send(42)
+    return ch
+}
+
+func v05MakeEscapedToken() -> CancelToken {
+    tok = CancelToken()
+    return tok
+}
+
+func v05MakeEscapedGroup() -> FlowGroup {
+    fg = FlowGroup()
+    return fg
+}
+
+test "v0.5.0 syntax: char/octal literals, >>>, pipe, trailing blocks, 3-arg range, str < >" {
+    assert b'A' == 65
+    assert b'\n' == 10
+    assert b'\t' == 9
+    assert b'\'' == 39
+    assert b'\x41' == 65
+    assert b'\0' == 0
+    assert b'\r' == 13
+    assert b'\\' == 92
+    assert b'\"' == 34
+    assert c'A' == 65
+    assert c'한' == 54620
+    assert c'\u0041' == 65
+    assert c'\u{D55C}' == 54620
+    assert "\u0041\u{D55C}" == "A한"
+    assert `\u0041\u{D55C}` == "A한"
+    assert """\u0041\u{D55C}""" == "A한"
+    assert 'hello' == "hello"
+    assert 'q' == "q"
+    assert 'a\'b' == "a'b"
+    assert 0o600 == 384
+    assert 0o755 == 493
+
+    neg = -1
+    assert (neg >>> 60) == 15
+    assert (neg >>> 63) == 1
+    u = -1
+    u >>>= 56
+    assert u == 255
+    fdI = -7
+    fdI //= 2
+    assert fdI == -4
+    fdF = 7.5
+    fdF //= 2.0
+    assert fdF == 3.0
+    pwI = 3
+    pwI **= 4
+    assert pwI == 81
+    pwF = 2.0
+    pwF **= 3.0
+    assert pwF == 8.0
+    nested = List<List<List<int>>>()
+    assert len(nested) == 0
+
+    assert (5 |> v05Double |> v05Add(3)) == 13
+    assert (4 |> (v: int) => v * v) == 16
+    assert (v05Double <| 21) == 42
+    assert (v05Add(10) <| v05Double <| 6) == 22
+    assert v05CAbs(-42) == 42
+
+    assert v05RunZero { 123 } == 123
+    assert v05RunZero() { 456 } == 456
+    assert v05RunZero { => 789 } == 789
+    xs = [1, 2, 3, 4, 5].filter { it % 2 == 1 }.map { it * 10 }
+    assert len(xs) == 3 && xs[0] == 10 && xs[2] == 50
+
+    s1 = 0
+    for i in range(0, 10, 2) { s1 += i }
+    assert s1 == 20
+    s2 = 0
+    for i in range(10, 0, -3) { s2 += i }
+    assert s2 == 22
+
+    assert "apple" < "banana"
+    assert "banana" > "apple"
+    assert "a" <= "a"
+    assert !("b" < "a")
+    sp1 = "hello world".readN(0, 5)
+    sp2 = "hello world".readN(6, 5)
+    assert sp1 < sp2
+    assert sp2 > sp1
+}
+
+test "v0.5.0 language: class defaults, var globals, List.sort(cmp), mutable closures, Sendable" {
+    c0 = V05Config()
+    assert c0.host == "localhost" && c0.port == 8080 && c0.tls == true
+    c1 = V05Config(port = 9090)
+    assert c1.host == "localhost" && c1.port == 9090
+    sc = V05SubConfig()
+    assert sc.host == "localhost" && sc.workers == 4
+    w = V05WithInit(2)
+    assert w.tag == "def" && w.n == 42
+    impDef = V05ImportedDefault()
+    assert impDef.port == 9443
+
+    # Cross-module `var` global reads & writes (namespace-qualified & bare selective import)
+    assert gmod.sharedCount == 100
+    gmod.sharedCount += 25
+    assert gmod.sharedCount == 125
+    assert gmod.bumpSharedCount(5) == 130
+    assert sharedTag == "v05"
+    sharedTag = "v05-updated"
+    assert gmod.sharedTag == "v05-updated"
+    gmod.sharedCount = 100
+    sharedTag = "v05"
+
+    gModCounter = 10
+    gModLabel = "init"
+    gModItems = [1, 2, 3]
+    v05BumpGlobals()
+    assert gModCounter == 15 && gModLabel == "updated" && len(gModItems) == 4 && gModItems[3] == 99
+    gModItems = [7, 8]
+    assert len(gModItems) == 2
+    assert gModOpt == nil
+    gModOpt = 42
+    assert gModOpt == 42
+    gModOpt = nil
+
+    nums = [3, 1, 4, 1, 5, 9, 2]
+    nums.sort((a, b) => b - a)
+    assert nums[0] == 9 && nums[1] == 5 && nums[6] == 1
+    emptyNums = List<int>()
+    emptyNums.sort((a, b) => a - b)
+    assert len(emptyNums) == 0
+    singleNums = [42]
+    singleNums.sort((a, b) => a - b)
+    assert singleNums[0] == 42
+
+    flts = [3.5, 1.25, 2.75]
+    flts.sort((a, b) => {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    })
+    assert flts[0] == 1.25 && flts[1] == 2.75 && flts[2] == 3.5
+
+    words = ["pear", "fig", "apple", "kiwi"]
+    words.sort((a, b) => len(a) - len(b))
+    assert words[0] == "fig" && words[3] == "apple"
+
+    # Stable sort verification: equal `x` keys preserve original `y` insertion order
+    pts = [V05Point(2, 10, 0.0), V05Point(1, 20, 0.0), V05Point(2, 30, 0.0), V05Point(1, 40, 0.0), V05Point(2, 50, 0.0)]
+    pts.sort((a, b) => a.x - b.x)
+    assert pts[0].x == 1 && pts[0].y == 20
+    assert pts[1].x == 1 && pts[1].y == 40
+    assert pts[2].x == 2 && pts[2].y == 10
+    assert pts[3].x == 2 && pts[3].y == 30
+    assert pts[4].x == 2 && pts[4].y == 50
+
+    total = 0
+    msgAcc = "hi"
+    addTo = (v: int) => {
+        total += v
+        msgAcc = msgAcc + "!"
+    }
+    addTo(10)
+    addTo(25)
+    assert total == 35 && msgAcc == "hi!!"
+
+    cA = v05MakeCounter(10)
+    cB = v05MakeCounter(100)
+    assert cA() == 11 && cA() == 12
+    assert cB() == 101 && cA() == 13
+
+    nc = v05MakeNestedCounter(20)
+    assert nc() == 22 && nc() == 24 && nc() == 26
+
+    # MultiAssign mutable capture inside closure + global closure call + global MultiAssign
+    fib = v05MakeFibStep()
+    assert fib() == 1 && fib() == 1 && fib() == 2 && fib() == 3 && fib() == 5
+    assert gV05Cb(9) == 10
+    gV05Cb = (x: int) => x * 2
+    assert gV05Cb(9) == 18
+    gModCounter, gModLabel = (77, "tup")
+    assert gModCounter == 77 && gModLabel == "tup"
+    mutCb = (x: int) => x + 1
+    swapCb = () => { mutCb = (x: int) => x + 100 }
+    assert mutCb(5) == 6
+    swapCb()
+    assert mutCb(5) == 105
+
+    # First-class closure field call + untyped lambda expected-type hints
+    h = V05CbHolder((v) => v + 1)
+    assert h.cb(41) == 42
+    h.cb = (v) => v * 3
+    assert h.cb(7) == 21
+    cbMap = Map<str, (str) -> int>()
+    cbMap["len"] = (s) => len(s)
+    cbMap.set("dbl", (s) => len(s) * 2)
+    fLen = cbMap["len"]
+    fDbl = cbMap["dbl"]
+    assert fLen("abcd") == 4 && fDbl("abc") == 6
+
+    # Non-throwing try { return ... } finally { ... } must execute finally
+    gV05FinLog = 0
+    assert v05TryReturnWithFinally() == 77
+    assert gV05FinLog == 10
+
+    # Throwing try { ... } finally { ... } (without catch) must run finally AND rethrow
+    caughtRethrow = ""
+    try {
+        try {
+            throw "v05-rethrow"
+        } finally {
+            gV05FinLog += 20
+        }
+    } catch e {
+        caughtRethrow = e.message()
+    }
+    assert gV05FinLog == 30 && caughtRethrow == "v05-rethrow"
+
+    # Mutable parameter capture inside nested lambda
+    mkParamBump = (x: int) => {
+        inc = () => {
+            x += 5
+            return x
+        }
+        return inc() + inc()
+    }
+    assert mkParamBump(10) == 35
+
+    srcB = bytes.fromStr("ABC")
+    fB = up v05WorkerBytes(srcB)
+    resB = down fB
+    assert resB.len() == 3 && resB[0] == b'B' && resB[2] == b'D'
+
+    fP = up v05WorkerPod(V05Point(5, 7, 2.5))
+    resP = down fP
+    assert resP.x == 10 && resP.y == 17 && resP.score == 4.0
+    assert v05RoDerefDominanceCheck(V05Point(9, 11, 0.0)) == 20
+    assert v05RoDerefDominanceCheck(V05Point(2, 11, 0.0)) == 11
+}
+
+test "v0.5.0 stdlib: date, random, math bitcast, json.quote, strings unicode/levenshtein/fnv1a" {
+    d = date.of(2024, 2, 29, 13, 45, 59)
+    assert d.year() == 2024 && d.month() == 2 && d.day() == 29
+    assert d.hour() == 13 && d.minute() == 45 && d.second() == 59
+    assert d.weekday() == 4
+    assert d.iso() == "2024-02-29T13:45:59Z"
+    assert d.formatDate() == "2024-02-29"
+    assert d.formatTime() == "13:45:59"
+    dNext = d.addDays(1)
+    assert dNext.formatDate() == "2024-03-01"
+    assert dNext.diffSeconds(d) == 86400
+    dPlus = d.addSeconds(60)
+    assert dPlus.diffSeconds(d) == 60
+    dParsed = date.parseIso("2026-12-22T04:05:06Z")
+    assert dParsed.year() == 2026 && dParsed.month() == 12 && dParsed.day() == 22
+    assert dParsed.hour() == 4 && dParsed.minute() == 5 && dParsed.second() == 6
+    dUnix = date.fromUnix(0)
+    assert dUnix.iso() == "1970-01-01T00:00:00Z" && dUnix.weekday() == 4
+    assert date.utc().unix() > 1700000000
+    assert date.now().unix() > 1700000000
+
+    random.seed(42)
+    r1 = random.u64()
+    random.seed(42)
+    assert random.u64() == r1
+    ri = random.int(10, 20)
+    assert ri >= 10 && ri < 20
+    rf = random.float()
+    assert rf >= 0.0 && rf < 1.0
+    rf2 = random.rangeFloat(5.0, 10.0)
+    assert rf2 >= 5.0 && rf2 < 10.0
+    _ = random.bool()
+    rb = random.bytes(16)
+    assert rb.len() == 16
+
+    f64Bits = math.floatToBits(1.5)
+    assert math.bitsToFloat(f64Bits) == 1.5
+    f32Bits = math.f32ToBits(1.5)
+    assert f32Bits == 1069547520
+    assert math.bitsToF32(f32Bits) == 1.5
+
+    assert json.quote("a\"b\\c\nd\te") == "\"a\\\"b\\\\c\\nd\\te\""
+
+    assert strings.padLeft("7", 3, "0") == "007"
+    assert strings.padRight("hi", 5, ".") == "hi..."
+    assert "banana".indexOf("na", 3) == 4
+    assert "banana".indexOf("na", 5) == -1
+    assert strings.fromCodePoint(65) == "A"
+    assert strings.fromCodePoint(54620) == "한"
+    assert "A한".codePointAt(0) == 65
+    assert "A한".codePointAt(1) == 54620
+    assert strings.utf8ByteLen(65) == 1
+    assert strings.utf8ByteLen(237) == 3
+    assert strings.charWidth(65) == 1
+    assert strings.charWidth(54620) == 2
+    assert strings.charWidth(768) == 0
+    assert strings.levenshtein("kitten", "sitting") == 3
+    assert strings.levenshtein("same", "same") == 0
+    assert strings.fnv1a64("hello") != strings.fnv1a64("world")
+}
+
+test "v0.5.0 stdlib: Bytes indexing/endian/views, ByteBuf, and Bytes-first crypto RFC vectors" {
+    b = bytes.alloc(16)
+    b[0] = 0xAB
+    b[1] = 0xCD
+    assert b[0] == 171 && b[1] == 205
+    b[0] += 1
+    b[0] ^= 0x0F
+    assert b[0] == ((172 ^ 0x0F) & 255)
+    assert bytes.toStr(bytes.slice(bytes.fromStr("abcdef"), 1, 4)) == "bcd"
+    assert bytes.toHex(bytes.fromStr("AB")) == "4142"
+    mCmp = Map<str, int>()
+    mCmp["k"] = 10
+    mCmp["k"] += 5
+    mCmp["k"] *= 2
+    assert mCmp["k"] == 30
+    b.writeU16Be(0, 0x1234)
+    assert b.readU16Be(0) == 0x1234
+    b.writeU16Le(0, 0x1234)
+    assert b.readU16Le(0) == 0x1234
+    b.writeI16Le(2, -1234)
+    assert b.readI16Le(2) == -1234
+    b.writeI16Be(2, -567)
+    assert b.readI16Be(2) == -567
+    b.writeU32Le(4, 0x12345678)
+    assert b.readU32Le(4) == 0x12345678
+    b.writeU32Be(4, 0x12345678)
+    assert b.readU32Be(4) == 0x12345678
+    b.writeI32Le(4, -42)
+    assert b.readI32Le(4) == -42
+    b.writeI32Be(4, -1000)
+    assert b.readI32Be(4) == -1000
+    b.writeI64Le(8, 123456789012345)
+    assert b.readI64Le(8) == 123456789012345
+    b.writeI64Be(8, 987654321098765)
+    assert b.readI64Be(8) == 987654321098765
+    b.writeF32Le(0, 1.25)
+    assert b.readF32Le(0) == 1.25
+    b.writeF32Be(0, 2.75)
+    assert b.readF32Be(0) == 2.75
+    b.writeF64Le(8, 3.5)
+    assert b.readF64Le(8) == 3.5
+    b.setF32(0, 3.25)
+    assert b.getF32(0) == 3.25
+    b.setU32(1, 777)
+    assert b.getU32(1) == 777
+    b.setI32(1, -777)
+    assert b.getI32(1) == -777
+    b.writeF64Be(8, 2.5)
+    assert b.readF64Be(8) == 2.5
+
+    bb = bytes.buf(32)
+    assert bb.cap() >= 32
+    bb.push(1).pushU16Le(0x0203).pushU16Be(0x0405).pushU32Le(0x06070809).pushU32Be(0x0A0B0C0D)
+    bb.pushI64Le(11).pushI64Be(22).pushF32Le(1.5).pushF32Be(2.5).pushF64Le(3.5).pushF64Be(4.5)
+    bb.pushBytes(bytes.fromStr("xy")).pushStr("ok")
+    assert bb.len() > 40 && !bb.ptr().isNull()
+    bb.clear()
+    assert bb.len() == 0
+    bb.push(1).pushU16Be(0x0203).pushU32Le(0x04050607).pushStr("ok")
+    assert len(bb) == 9 && bb[0] == 1 && bb[1] == 2 && bb[2] == 3
+    bb[0] = 9
+    bb[0] += 3
+    assert bb[0] == 12
+    bb[0] = 9
+    assert bb[0] == 9
+    outB = bb.toBytes()
+    assert bb.toStr() == outB.toStr()
+    assert outB.len() == 9 && outB[0] == 9 && outB[7] == b'o' && outB[8] == b'k'
+    assert outB.equals(bytes.fromHex(outB.toHex()))
+    catB = bytes.concat(bytes.fromStr("ab"), bytes.fromStr("cd"))
+    assert catB.toStr() == "abcd"
+    assert bytes.fnv1a64(bytes.fromStr("hello")) == strings.fnv1a64("hello")
+
+    # Binary NUL-safe SHA-256
+    nulA = bytes.alloc(4)
+    nulA[0] = b'a'; nulA[1] = 0; nulA[2] = b'b'; nulA[3] = 1
+    nulB = bytes.alloc(4)
+    nulB[0] = b'a'; nulB[1] = 0; nulB[2] = b'c'; nulB[3] = 2
+    assert crypto.sha256HexBytes(nulA) != crypto.sha256HexBytes(nulB)
+    assert crypto.sha256Bytes(nulA).len() == 32
+    assert crypto.constEqBytes(nulA, nulA)
+    assert !crypto.constEqBytes(nulA, nulB)
+
+    # RFC 4231 HMAC-SHA256 Test Case 2 ("Jefe", "what do ya want for nothing?")
+    hm = crypto.hmacSha256HexBytes(bytes.fromStr("Jefe"), bytes.fromStr("what do ya want for nothing?"))
+    assert hm == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    # RFC 6070 PBKDF2-HMAC-SHA256 ("password", "salt", c=1, dkLen=32)
+    dk = crypto.pbkdf2Sha256(bytes.fromStr("password"), bytes.fromStr("salt"), 1, 32)
+    assert dk.toHex() == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+
+    # FIPS 180-4 SHA-1 ("abc")
+    assert crypto.sha1HexBytes(bytes.fromStr("abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+    # RFC 1321 MD5 ("abc")
+    assert crypto.md5HexBytes(bytes.fromStr("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+
+    # ChaCha20 raw bytes roundtrip with embedded NULs
+    k32 = bytes.alloc(32).fill(7)
+    n12 = bytes.alloc(12).fill(3)
+    ct = crypto.chacha20XorBytes(k32, n12, 1, nulA)
+    pt = crypto.chacha20XorBytes(k32, n12, 1, ct)
+    assert pt.equals(nulA)
+
+    # Binary NUL-safe AEAD seal/verify/open roundtrip + tamper rejection
+    aeadKey = bytes.fromStr("super-secret-key")
+    aeadNonce = nulA
+    aeadAad = bytes.fromStr("hdr\0aad")
+    sealed = crypto.aeadSealBytes(aeadKey, aeadNonce, aeadAad, nulA)
+    assert sealed.len() == 32 + nulA.len()
+    assert crypto.aeadVerifyBytes(aeadKey, aeadNonce, aeadAad, sealed)
+    opened = crypto.aeadOpenBytes(aeadKey, aeadNonce, aeadAad, sealed)
+    assert opened.equals(nulA)
+    tampered = bytes.alloc(sealed.len())
+    tampered.copyFrom(0, sealed, 0, sealed.len())
+    tampered[0] = tampered[0] ^ 1
+    assert !crypto.aeadVerifyBytes(aeadKey, aeadNonce, aeadAad, tampered)
+    assert crypto.aeadOpenBytes(aeadKey, aeadNonce, aeadAad, tampered).len() == 0
+}
+
+test "v0.5.0 stdlib: process.run, process.spawn, file.*, os.*, and http.request" {
+    td = file.tempDir() + "/up_v05_test_" + str(os.pid())
+    _ = file.removeAll(td)
+    assert file.mkdirAll(td + "/sub")
+
+    # file.append, appendBytes, copy, chmod, symlink, readLink, isFile, isSymlink, sha256File, removeAll
+    f1 = td + "/log.txt"
+    _ = file.writeAll(f1, "line1\n")
+    _ = file.append(f1, "line2\n")
+    assert file.readAll(f1) == "line1\nline2\n"
+    assert file.isFile(f1) && !file.isDir(f1) && !file.isSymlink(f1)
+
+    fb = td + "/bin.dat"
+    rawBin = bytes.alloc(4)
+    rawBin[0] = 0xDE; rawBin[1] = 0x00; rawBin[2] = 0xAD; rawBin[3] = 0xBE
+    _ = file.writeBytes(fb, rawBin)
+    _ = file.appendBytes(fb, rawBin)
+    assert file.size(fb) == 8
+    assert crypto.sha256File(fb) == crypto.sha256HexBytes(bytes.concat(rawBin, rawBin))
+
+    f2 = td + "/sub/copied.txt"
+    assert file.copy(f1, f2)
+    assert file.readAll(f2) == "line1\nline2\n"
+    assert file.chmod(f2, 0o600)
+
+    if os.platform() != "windows" {
+        symP = td + "/link.txt"
+        assert file.symlink(f1, symP)
+        assert file.isSymlink(symP)
+        assert file.readLink(symP) == f1
+    }
+
+    # os.arch, os.homeDir, os.lookPath, os.unsetEnv
+    assert os.arch() != ""
+    assert os.homeDir() != ""
+    if os.platform() != "windows" {
+        assert os.lookPath("sh") != ""
+    } else {
+        assert os.lookPath("cmd") != ""
+    }
+    _ = os.setEnv("UP_V05_TMP_ENV", "hello")
+    assert os.env("UP_V05_TMP_ENV") == "hello"
+    assert os.unsetEnv("UP_V05_TMP_ENV")
+    assert !os.hasEnv("UP_V05_TMP_ENV")
+
+    if os.platform() != "windows" {
+        # process.run: zero shell injection, stdout+stderr+exit code+stdin+cwd+timeout
+        r1 = process.run(["sh", "-c", "printf 'out:%s' \"$1\"; printf 'err!' >&2; exit 7", "--", "a; echo pwned"])
+        assert r1.code() == 7
+        assert !r1.ok() && !r1.timedOut()
+        assert r1.stdout() == "out:a; echo pwned"
+        assert r1.stderr() == "err!"
+
+        r2 = process.run(["cat"], "", "hello stdin\n", 5000)
+        assert r2.ok() && r2.stdout() == "hello stdin\n"
+
+        # Large stdin (> 128 KiB) must not deadlock pipe buffers
+        bigSb = StrBuf()
+        for bi in range(4096) { bigSb.append("0123456789abcdef0123456789abcdef\n") }
+        bigStr = bigSb.str()
+        rBig = process.run(["cat"], "", bigStr, 10000)
+        assert rBig.ok() && len(rBig.stdout()) == len(bigStr)
+
+        r3 = process.run(["pwd"], td + "/sub")
+        assert r3.ok() && r3.stdout().trim().endsWith("/sub")
+
+        r4 = process.run(["sleep", "5"], "", "", 150)
+        assert r4.timedOut() && !r4.ok()
+
+        # process.spawn: interactive stdin/stdout pipes
+        ch = process.spawn(["cat"])
+        assert ch.pid() > 0 && ch.alive()
+        _ = ch.write("ping1\nping2\n")
+        _ = ch.writeBytes(bytes.fromStr("ping3\n"))
+        ch.closeStdin()
+        assert ch.readLine() == "ping1"
+        assert ch.readLine() == "ping2"
+        assert ch.read(16).trim() == "ping3"
+        assert ch.readStderr(16) == ""
+        assert ch.wait() == 0
+        ch.close()
+
+        chKill = process.spawn(["sleep", "5"])
+        assert chKill.kill()
+        _ = chKill.wait()
+        chKill.close()
+
+        # alive() after child exit must preserve exit code for wait()
+        chExit = process.spawn(["sh", "-c", "exit 42"])
+        for wi in range(100) {
+            if !chExit.alive() { break }
+            _ = process.run(["sleep", "0.01"])
+        }
+        assert !chExit.alive()
+        assert chExit.wait() == 42
+        chExit.close()
+    }
+
+    # net.resolve (DNS + numeric IPv4) & http.request/getUrl/postUrl against local http.bind server
+    assert net.resolve("127.0.0.1") == "127.0.0.1"
+    locIp = net.resolve("localhost")
+    assert locIp == "127.0.0.1" || locIp != ""
+    srv = http.bind("127.0.0.1", 0)
+    port = srv.port()
+    fl = up v05HttpClient(port)
+    req = srv.accept()
+    assert req.method() == "POST" && req.path() == "/echo" && req.body() == "body-ok"
+    _ = req.status(200).header("X-Resp", "yes-hdr").send("hello-http")
+    got = down fl
+    assert got == "200|yes-hdr|hello-http|true|10"
+
+    fl2 = up v05HttpGetPostCheck(port)
+    rq1 = srv.accept()
+    _ = rq1.status(200).send("G1")
+    rq2 = srv.accept()
+    _ = rq2.status(200).send("P2:" + rq2.body())
+    srv.close()
+    assert down fl2 == "G1:P2:payload"
+    assert net.readPtrFd(-1, c.null(), 0) == 0
+    assert net.writePtrFd(-1, c.null(), 0) == 0
+    if false { v05IoCompileOnly() }
+
+    assert file.removeAll(td)
+    assert !file.exists(td)
+}
+
+test "v0.5.0 concurrency & @embed: Chan, CancelToken, FlowGroup, @embed, @embedBytes" {
+    ch = chan.new(8)
+    assert !ch.isClosed()
+    fProd = up v05ChanProducer(ch, 100)
+    v1 = ch.recv()
+    v2 = ch.recv()
+    rc = down fProd
+    assert v1 == 101 && v2 == 102 && rc == 103
+    _ = ch.close()
+    assert ch.isClosed()
+
+    ch2 = Chan(4)
+    _ = ch2.send(77)
+    assert ch2.recv() == 77
+    _ = ch2.close()
+
+    tok = CancelToken()
+    assert !tok.isCancelled()
+    _ = tok.afterMs(60000)
+    assert !tok.isCancelled()
+    _ = tok.trigger()
+    assert tok.isCancelled()
+
+    fg = FlowGroup()
+    gch = fg.chan(8)
+    gtok = fg.token()
+    assert !gtok.isCancelled()
+    _ = fg.add(up v05GroupWorker(gch, gtok, 2))
+    _ = fg.add(up v05GroupWorker(gch, gtok, 3))
+    assert fg.count() == 2
+    firstDone = fg.waitAny()
+    assert firstDone == 0 || firstDone == 1
+    _ = fg.waitAll()
+    assert fg.doneCount() == 2
+    gsum = gch.recv() + gch.recv()
+    assert gsum == 50
+    _ = fg.cancel()
+    assert gtok.isCancelled()
+
+    # Escape-promotion & zero-UAF verification for Chan, CancelToken, and FlowGroup
+    escCh = v05MakeEscapedChan()
+    assert escCh.recv() == 42
+    _ = escCh.close()
+    escTok = v05MakeEscapedToken()
+    assert !escTok.isCancelled()
+    _ = escTok.trigger()
+    assert escTok.isCancelled()
+    escFg = v05MakeEscapedGroup()
+    escFgTok = escFg.token()
+    assert !escFgTok.isCancelled()
+    _ = escFg.cancel()
+    assert escFgTok.isCancelled()
+
+    _ = io.stdinReady(0)
+    embStr = @embed("../LICENSE")
+    assert len(embStr) > 100
+    embRaw = @embedBytes("../LICENSE")
+    assert embRaw.len() == len(embStr)
+}
+
+var gV05OptPairA: int? = nil
+var gV05OptPairB: int? = nil
+
+func v05PairInts() -> (int, int) {
+    return (11, 22)
+}
+
+test "v0.5.0 regressions: optional global multi-assign, crypto multi-block, unicode 4-byte, ByteBuf growth, CancelToken expiry" {
+    # Optional primitive global MultiAssign must update _has flag
+    assert gV05OptPairA == nil && gV05OptPairB == nil
+    gV05OptPairA, gV05OptPairB = v05PairInts()
+    assert gV05OptPairA != nil && gV05OptPairB != nil
+    assert (gV05OptPairA ?? 0) == 11 && (gV05OptPairB ?? 0) == 22
+
+    # PBKDF2 multi-iteration + multi-block (dkLen > 32)
+    dk40 = crypto.pbkdf2Sha256(bytes.fromStr("password"), bytes.fromStr("salt"), 2, 40)
+    assert dk40.len() == 40
+    assert dk40.toHex().startsWith("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+
+    # SHA-1 & MD5 on empty and >64-byte multi-block payloads
+    assert crypto.sha1HexBytes(bytes.alloc(0)) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert crypto.md5HexBytes(bytes.alloc(0)) == "d41d8cd98f00b204e9800998ecf8427e"
+    longMsg = bytes.fromStr("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq0123456789ABCDEF")
+    assert len(crypto.sha1HexBytes(longMsg)) == 40
+    assert len(crypto.md5HexBytes(longMsg)) == 32
+
+    # ByteBuf auto-growth past initial capacity
+    bb = bytes.buf(8)
+    for bi in range(200) {
+        bb.push(bi & 255)
+    }
+    assert bb.len() == 200 && bb.cap() >= 200
+    assert bb[0] == 0 && bb[199] == 199
+
+    # 4-byte Unicode emoji (U+1F600)
+    cpEmoji = c'\u{1F600}'
+    assert cpEmoji == 0x1F600
+    emStr = strings.fromCodePoint(cpEmoji)
+    assert len(emStr) == 4
+    assert emStr.codePointAt(0) == 0x1F600
+    assert strings.utf8ByteLen(emStr.byteAt(0)) == 4
+
+    # CancelToken.afterMs actual expiry
+    shortTok = CancelToken()
+    _ = shortTok.afterMs(25)
+    time.sleepMs(60)
+    assert shortTok.isCancelled()
+}

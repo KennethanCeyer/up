@@ -1,0 +1,303 @@
+# Self-hosted `up` runtime module: Bytes helpers and pure-`up` binary-safe crypto (PBKDF2-SHA256, SHA-1, MD5).
+# Compiled by `up build-runtime` into `runtime/selfhost_up.ll`.
+
+import bytes
+import crypto
+
+func rtHexNibble(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    return -1
+}
+
+## Decode a hexadecimal string into raw `Bytes`.
+@rt.export(sym = "up_bytes_from_hex")
+func rtBytesFromHex(s: str) -> Bytes {
+    n = len(s)
+    outLen = n / 2
+    out = bytes.alloc(outLen)
+    sp = s.readN(0, n)
+    for i in range(outLen) {
+        hi = rtHexNibble(sp.byteAt(i * 2))
+        lo = rtHexNibble(sp.byteAt(i * 2 + 1))
+        if hi < 0 { hi = 0 }
+        if lo < 0 { lo = 0 }
+        out.set(i, (hi << 4) | lo)
+    }
+    return out
+}
+
+## Concatenate two `Bytes` buffers into a newly allocated `Bytes`.
+@rt.export(sym = "up_bytes_concat")
+func rtBytesConcat(a: Bytes, b: Bytes) -> Bytes {
+    la = a.len()
+    lb = b.len()
+    out = bytes.alloc(la + lb)
+    if la > 0 { out.copyFrom(0, a, 0, la) }
+    if lb > 0 { out.copyFrom(la, b, 0, lb) }
+    return out
+}
+
+## Compute the 64-bit FNV-1a hash of `Bytes`.
+@rt.export(sym = "up_bytes_fnv1a64")
+func rtBytesFnv1a64(b: Bytes) -> int {
+    h = -3750763034362895579
+    n = b.len()
+    for i in range(n) {
+        h = (h ^ b.get(i)) * 1099511628211
+    }
+    return h
+}
+
+## Derive a key of `dkLen` bytes using PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 6070).
+@rt.export(sym = "up_crypto_pbkdf2_sha256")
+func rtCryptoPbkdf2Sha256(pwd: Bytes, salt: Bytes, iter: int, dkLen: int) -> Bytes {
+    if dkLen <= 0 || iter <= 0 { return bytes.alloc(0) }
+    out = bytes.alloc(dkLen)
+    saltLen = salt.len()
+    blocks = (dkLen + 31) / 32
+    saltBlk = bytes.alloc(saltLen + 4)
+    if saltLen > 0 { saltBlk.copyFrom(0, salt, 0, saltLen) }
+    for blk in range(1, blocks + 1) {
+        saltBlk.writeU32Be(saltLen, blk)
+        u = crypto.hmacSha256Bytes(pwd, saltBlk)
+        t = bytes.alloc(32)
+        t.copyFrom(0, u, 0, 32)
+        for c in range(1, iter) {
+            u = crypto.hmacSha256Bytes(pwd, u)
+            for j in range(32) {
+                t.set(j, t.get(j) ^ u.get(j))
+            }
+        }
+        off = (blk - 1) * 32
+        take = dkLen - off
+        if take > 32 { take = 32 }
+        out.copyFrom(off, t, 0, take)
+    }
+    return out
+}
+
+func rtRotl32(x: int, k: int) -> int {
+    u = x & 4294967295
+    return ((u << k) | ((u >>> (32 - k)) & 4294967295)) & 4294967295
+}
+
+## Compute the 20-byte FIPS 180-4 SHA-1 digest of raw `Bytes`.
+@rt.export(sym = "up_crypto_sha1_bytes")
+func rtCryptoSha1Bytes(data: Bytes) -> Bytes {
+    n = data.len()
+    bitLen = n * 8
+    padRem = (n + 9) % 64
+    padZeros = 0
+    if padRem != 0 { padZeros = 64 - padRem }
+    tot = n + 1 + padZeros + 8
+    buf = bytes.alloc(tot)
+    if n > 0 { buf.copyFrom(0, data, 0, n) }
+    buf.set(n, 128)
+    buf.writeI64Be(tot - 8, bitLen)
+
+    h0 = 1732584193
+    h1 = 4023233417
+    h2 = 2562383102
+    h3 = 271733878
+    h4 = 3285377520
+
+    w = List<int>()
+    for wi in range(80) { w.push(0) }
+
+    off = 0
+    while off < tot {
+        for i in range(16) {
+            w[i] = buf.readU32Be(off + i * 4)
+        }
+        for i in range(16, 80) {
+            w[i] = rtRotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        }
+        a = h0
+        b = h1
+        c = h2
+        d = h3
+        e = h4
+        for i in range(80) {
+            f = 0
+            k = 0
+            if i < 20 {
+                f = ((b & c) | ((b ^ 4294967295) & d)) & 4294967295
+                k = 1518500249
+            } else if i < 40 {
+                f = (b ^ c ^ d) & 4294967295
+                k = 1859775393
+            } else if i < 60 {
+                f = ((b & c) | (b & d) | (c & d)) & 4294967295
+                k = 2400959708
+            } else {
+                f = (b ^ c ^ d) & 4294967295
+                k = 3395469782
+            }
+            tmp = (rtRotl32(a, 5) + f + e + k + w[i]) & 4294967295
+            e = d
+            d = c
+            c = rtRotl32(b, 30)
+            b = a
+            a = tmp
+        }
+        h0 = (h0 + a) & 4294967295
+        h1 = (h1 + b) & 4294967295
+        h2 = (h2 + c) & 4294967295
+        h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295
+        off += 64
+    }
+    out = bytes.alloc(20)
+    out.writeU32Be(0, h0)
+    out.writeU32Be(4, h1)
+    out.writeU32Be(8, h2)
+    out.writeU32Be(12, h3)
+    out.writeU32Be(16, h4)
+    return out
+}
+
+## Return the 40-char lowercase hexadecimal SHA-1 digest of raw `Bytes`.
+@rt.export(sym = "up_crypto_sha1_hex_bytes")
+func rtCryptoSha1HexBytes(data: Bytes) -> str {
+    return rtCryptoSha1Bytes(data).toHex()
+}
+
+## Compute the 16-byte RFC 1321 MD5 digest of raw `Bytes`.
+@rt.export(sym = "up_crypto_md5_bytes")
+func rtCryptoMd5Bytes(data: Bytes) -> Bytes {
+    n = data.len()
+    bitLen = n * 8
+    padRem = (n + 9) % 64
+    padZeros = 0
+    if padRem != 0 { padZeros = 64 - padRem }
+    tot = n + 1 + padZeros + 8
+    buf = bytes.alloc(tot)
+    if n > 0 { buf.copyFrom(0, data, 0, n) }
+    buf.set(n, 128)
+    buf.writeI64Le(tot - 8, bitLen)
+
+    ks = [
+        3614090360, 3905402710, 606105819, 3250441966, 4118548399, 1200080426, 2821735955, 4249261313,
+        1770035416, 2336552879, 4294925233, 2304563134, 1804603682, 4254626195, 2792965006, 1236535329,
+        4129170786, 3225465664, 643717713, 3921069994, 3593408605, 38016083, 3634488961, 3889429448,
+        568446438, 3275163606, 4107603335, 1163531501, 2850285829, 4243563512, 1735328473, 2368359562,
+        4294588738, 2272392833, 1839030562, 4259657740, 2763975236, 1272893353, 4139469664, 3200236656,
+        681279174, 3936430074, 3572445317, 76029189, 3654602809, 3873151461, 530742520, 3299628645,
+        4096336452, 1126891415, 2878612391, 4237533241, 1700485571, 2399980690, 4293915773, 2240044497,
+        1873313359, 4264355552, 2734768916, 1309151649, 4149444226, 3174756917, 718787259, 3951481745
+    ]
+    ss = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+    ]
+
+    a0 = 1732584193
+    b0 = 4023233417
+    c0 = 2562383102
+    d0 = 271733878
+
+    m = List<int>()
+    for mi in range(16) { m.push(0) }
+
+    off = 0
+    while off < tot {
+        for i in range(16) {
+            m[i] = buf.readU32Le(off + i * 4)
+        }
+        a = a0
+        b = b0
+        c = c0
+        d = d0
+        for i in range(64) {
+            f = 0
+            g = 0
+            if i < 16 {
+                f = ((b & c) | ((b ^ 4294967295) & d)) & 4294967295
+                g = i
+            } else if i < 32 {
+                f = ((d & b) | ((d ^ 4294967295) & c)) & 4294967295
+                g = (5 * i + 1) % 16
+            } else if i < 48 {
+                f = (b ^ c ^ d) & 4294967295
+                g = (3 * i + 5) % 16
+            } else {
+                f = (c ^ (b | (d ^ 4294967295))) & 4294967295
+                g = (7 * i) % 16
+            }
+            f = (f + a + ks[i] + m[g]) & 4294967295
+            a = d
+            d = c
+            c = b
+            b = (b + rtRotl32(f, ss[i])) & 4294967295
+        }
+        a0 = (a0 + a) & 4294967295
+        b0 = (b0 + b) & 4294967295
+        c0 = (c0 + c) & 4294967295
+        d0 = (d0 + d) & 4294967295
+        off += 64
+    }
+    out = bytes.alloc(16)
+    out.writeU32Le(0, a0)
+    out.writeU32Le(4, b0)
+    out.writeU32Le(8, c0)
+    out.writeU32Le(12, d0)
+    return out
+}
+
+## Return the 32-char lowercase hexadecimal MD5 digest of raw `Bytes`.
+@rt.export(sym = "up_crypto_md5_hex_bytes")
+func rtCryptoMd5HexBytes(data: Bytes) -> str {
+    return rtCryptoMd5Bytes(data).toHex()
+}
+
+func rtAeadTagBytes(kmac: Bytes, nonce: Bytes, aad: Bytes, ct: Bytes) -> Bytes {
+    nl = nonce.len()
+    al = aad.len()
+    cl = ct.len()
+    macIn = bytes.alloc(8 + nl + 8 + al + 8 + cl)
+    macIn.writeI64Le(0, nl)
+    if nl > 0 { macIn.copyFrom(8, nonce, 0, nl) }
+    offA = 8 + nl
+    macIn.writeI64Le(offA, al)
+    if al > 0 { macIn.copyFrom(offA + 8, aad, 0, al) }
+    offC = offA + 8 + al
+    macIn.writeI64Le(offC, cl)
+    if cl > 0 { macIn.copyFrom(offC + 8, ct, 0, cl) }
+    return crypto.hmacSha256Bytes(kmac, macIn)
+}
+
+## Encrypt-then-MAC AEAD Seal over raw `Bytes`: returns `tag[32] || ciphertext[n]`.
+@rt.export(sym = "up_crypto_aead_seal_bytes")
+func rtCryptoAeadSealBytes(key: Bytes, nonce: Bytes, aad: Bytes, pt: Bytes) -> Bytes {
+    kenc = crypto.sha256Bytes(rtBytesConcat(bytes.fromStr("enc|"), key))
+    kmac = crypto.sha256Bytes(rtBytesConcat(bytes.fromStr("mac|"), key))
+    n12 = crypto.sha256Bytes(nonce).slice(0, 12)
+    ct = crypto.chacha20XorBytes(kenc, n12, 1, pt)
+    tag = rtAeadTagBytes(kmac, nonce, aad, ct)
+    return rtBytesConcat(tag, ct)
+}
+
+## Constant-time AEAD tag verification over raw `Bytes` (`tag[32] || ciphertext`).
+@rt.export(sym = "up_crypto_aead_verify_bytes")
+func rtCryptoAeadVerifyBytes(key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> bool {
+    if sealed.len() < 32 { return false }
+    kmac = crypto.sha256Bytes(rtBytesConcat(bytes.fromStr("mac|"), key))
+    gotTag = sealed.slice(0, 32)
+    ct = sealed.slice(32, sealed.len())
+    expTag = rtAeadTagBytes(kmac, nonce, aad, ct)
+    return crypto.constEqBytes(gotTag, expTag)
+}
+
+## Authenticated AEAD Open over raw `Bytes`: returns plaintext `Bytes` (or empty `Bytes` on auth failure).
+@rt.export(sym = "up_crypto_aead_open_bytes")
+func rtCryptoAeadOpenBytes(key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> Bytes {
+    if !rtCryptoAeadVerifyBytes(key, nonce, aad, sealed) { return bytes.alloc(0) }
+    kenc = crypto.sha256Bytes(rtBytesConcat(bytes.fromStr("enc|"), key))
+    n12 = crypto.sha256Bytes(nonce).slice(0, 12)
+    ct = sealed.slice(32, sealed.len())
+    return crypto.chacha20XorBytes(kenc, n12, 1, ct)
+}

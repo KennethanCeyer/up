@@ -7,7 +7,7 @@ import Diag, diagWithNote, diagWithLabel, diagWithFix, diagSuggest, diagDedup fr
 import tcResolveAssocType, tcSubTypeStr, tcCloneNodeWithSub, tcInstantiateGenericFunc, tcInstantiateGenericClass from types_generics
 import tcCheckMatchExhaustiveness from types_match
 import tcCheckProgram, tcCheckStmt from types_stmt
-import tcInferExpr, tcCheckRecordLit, tcCollectLambdaCaps, tcFindBlockReturnType, tcInferLambda from types_expr
+import tcInferExpr, tcCheckRecordLit, tcCollectLambdaCaps, tcInferLambda from types_expr
 
 import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnFindCloseParen, upFnParamTypes, upFnRetType, upMakeFnType, thStripOpt, thStripFrozen, thIsFixedArray, thArrayElemType, thSplitTopLevel, thMapKeyType, thMapValType, thSetElemType, thIsUpQueryGroup, thUpqueryGroupKeyType, thUpqueryGroupItemType, thIsTupleType, thTupleElemTypes, thIsRecordType, thParseRecordFields, thSanitizeMonoTag, thSubTypeStr from type_helpers
 
@@ -57,6 +57,9 @@ class TypeChecker {
     varConst: Map<str, int>
     constTypes: Map<str, str>
     constNodes: Map<str, int>
+    globalTypes: Map<str, str>
+    globalNodes: Map<str, int>
+    clsFieldDefaults: Map<str, List<int>>
     varLines: Map<str, int>
     varCols: Map<str, int>
     varFiles: Map<str, str>
@@ -71,6 +74,9 @@ class TypeChecker {
     diags: List<Diag>
     lambdaCaps: Map<int, List<str>>
     lambdaCapTypes: Map<int, List<str>>
+    lambdaMutCaps: Map<int, Map<str, int>>
+    funcMutCaps: Map<str, Map<str, int>>
+    curFnMutVars: Map<str, int>
     lambdaNames: Map<int, str>
     lambdaCounter: int
     expectedFnHint: str
@@ -136,6 +142,9 @@ class TypeChecker {
         this.varConst = Map<str, int>()
         this.constTypes = Map<str, str>()
         this.constNodes = Map<str, int>()
+        this.globalTypes = Map<str, str>()
+        this.globalNodes = Map<str, int>()
+        this.clsFieldDefaults = Map<str, List<int>>()
         this.varLines = Map<str, int>()
         this.varCols = Map<str, int>()
         this.varFiles = Map<str, str>()
@@ -150,6 +159,9 @@ class TypeChecker {
         this.diags = List<Diag>()
         this.lambdaCaps = Map<int, List<str>>()
         this.lambdaCapTypes = Map<int, List<str>>()
+        this.lambdaMutCaps = Map<int, Map<str, int>>()
+        this.funcMutCaps = Map<str, Map<str, int>>()
+        this.curFnMutVars = Map<str, int>()
         this.lambdaNames = Map<int, str>()
         this.interfaceIds = Map<str, int>()
         this.abstractClasses = Map<str, int>()
@@ -236,6 +248,69 @@ class TypeChecker {
 
     func isConstVar(name: str) -> bool {
         return (this.varConst.has(name) && this.varConst[name] == 1) || this.constTypes.has(name)
+    }
+
+    func classHasFieldDefaults(cname: str) -> bool {
+        if !this.clsFieldDefaults.has(cname) { return false }
+        ds = this.clsFieldDefaults[cname]
+        for i in range(len(ds)) {
+            if ds[i] >= 0 { return true }
+        }
+        return false
+    }
+
+    func isPodStructType(t: str) -> bool {
+        b = this.stripOpt(this.stripFrozen(t))
+        if !this.clsIds.has(b) || !this.clsFields.has(b) { return false }
+        if this.interfaceIds.has(b) || this.abstractClasses.has(b) { return false }
+        if this.fnRets.has(b + "__deinit") { return false }
+        ft = this.clsFtypes[b]
+        for i in range(len(ft)) {
+            fb = this.stripOpt(this.stripFrozen(ft[i]))
+            if !(upIsIntType(fb) || upIsFloatType(fb) || fb == "bool" || fb == "Ptr" || (this.enumIsStr.has(fb) && this.enumIsStr[fb] == 0)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func scanFnMutVars(nid: int, seenAssign: Map<str, int>, inLoopOrLam: bool) -> nil {
+        if nid < 0 || nid >= len(this.p.nodes) { return }
+        n = this.p.nodes[nid]
+        if n.kind == NodeKind.VarAssign {
+            this.scanFnMutVars(n.a, seenAssign, inLoopOrLam)
+            if n.s1 != "" && n.s1 != "_" {
+                if n.i1 != TokKind.Assign || inLoopOrLam || seenAssign.has(n.s1) {
+                    this.curFnMutVars[n.s1] = 1
+                }
+                seenAssign[n.s1] = 1
+            }
+            return
+        }
+        if n.kind == NodeKind.MultiAssign {
+            this.scanFnMutVars(n.a, seenAssign, inLoopOrLam)
+            for mi in range(len(n.slist)) {
+                mn = n.slist[mi]
+                if mn != "" && mn != "_" {
+                    if inLoopOrLam || seenAssign.has(mn) {
+                        this.curFnMutVars[mn] = 1
+                    }
+                    seenAssign[mn] = 1
+                }
+            }
+            return
+        }
+        if n.kind == NodeKind.WhileStmt || n.kind == NodeKind.ForStmt || n.kind == NodeKind.Lambda {
+            if n.a >= 0 { this.scanFnMutVars(n.a, seenAssign, true) }
+            if n.b >= 0 { this.scanFnMutVars(n.b, seenAssign, true) }
+            if n.c >= 0 { this.scanFnMutVars(n.c, seenAssign, true) }
+            for i in range(len(n.kids)) { this.scanFnMutVars(n.kids[i], seenAssign, true) }
+            return
+        }
+        if n.a >= 0 { this.scanFnMutVars(n.a, seenAssign, inLoopOrLam) }
+        if n.b >= 0 { this.scanFnMutVars(n.b, seenAssign, inLoopOrLam) }
+        if n.c >= 0 { this.scanFnMutVars(n.c, seenAssign, inLoopOrLam) }
+        for i in range(len(n.kids)) { this.scanFnMutVars(n.kids[i], seenAssign, inLoopOrLam) }
     }
 
     func makeOpt(t: str) -> str {
@@ -768,10 +843,11 @@ class TypeChecker {
         if upIsIntType(b) || upIsFloatType(b) { return true }
         match b {
             "str", "bool", "nil", "unknown",
-            "Bytes", "StrBuf", "StrSpan", "Error", "Json", "Regex", "File",
+            "Bytes", "ByteBuf", "StrBuf", "StrSpan", "Error", "Json", "Regex", "File",
+            "ProcessResult", "ChildProcess",
             "Ptr", "CMem", "TcpListener", "TcpStream", "UdpSocket",
             "HttpServer", "HttpRequest", "HttpResponse",
-            "Pipe", "FlowGroup", "FlowPool", "ProcessPool", "CancelToken",
+            "Pipe", "Chan", "FlowGroup", "FlowPool", "ProcessPool", "CancelToken",
             "DynLib", "IoRing", "Date", "Mock", "TypeInfo",
             "SharedMem", "Lock", "RwLock", "Atomic", "Scheduler",
             "Socket", "Simd", "Stream", "Lazy" => return true
@@ -783,8 +859,8 @@ class TypeChecker {
         out = [
             "int", "float", "str", "bool", "byte", "nil",
             "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64",
-            "List", "Array", "Map", "Set", "Bytes", "StrBuf", "Span", "StrSpan",
-            "Weak", "Frozen", "UpFlow", "Side", "Error", "Json", "Regex", "File", "Ptr", "CMem", "Simd"
+            "List", "Array", "Map", "Set", "Bytes", "ByteBuf", "StrBuf", "Span", "StrSpan",
+            "Weak", "Frozen", "UpFlow", "Side", "Error", "Json", "Regex", "File", "ProcessResult", "ChildProcess", "Ptr", "CMem", "Simd"
         ]
         for i in range(len(this.p.classes)) {
             out.push(this.p.nodes[this.p.classes[i]].s1)
@@ -1239,11 +1315,22 @@ class TypeChecker {
         if sym != orig { ex[sym] = sym }
     }
 
-    func collectLocalsInStmt(nid: int, locals: Map<str, int>) -> nil {
+    func isImportedGlobalAlias(cf: str, sym: str) -> bool {
+        if !this.fileBareAliases.has(cf) || !this.fileBareAliases[cf].has(sym) { return false }
+        tsym = this.fileBareAliases[cf][sym]
+        for gi in range(len(this.p.globals)) {
+            if this.p.nodes[this.p.globals[gi]].s1 == tsym { return true }
+        }
+        return false
+    }
+
+    func collectLocalsInStmt(nid: int, locals: Map<str, int>, cf: str = "") -> nil {
         if nid < 0 || nid >= len(this.p.nodes) { return }
         n = this.p.nodes[nid]
         if n.kind == NodeKind.VarAssign && n.s1 != "" && n.s1 != "_" {
-            locals[n.s1] = 1
+            if n.s2 != "" || cf == "" || !this.isImportedGlobalAlias(cf, n.s1) {
+                locals[n.s1] = 1
+            }
         } else if n.kind == NodeKind.MultiAssign {
             for i in range(len(n.slist)) {
                 if n.slist[i] != "" && n.slist[i] != "_" { locals[n.slist[i]] = 1 }
@@ -1262,11 +1349,11 @@ class TypeChecker {
                 if n.slist[i] != "" && n.slist[i] != "_" { locals[n.slist[i]] = 1 }
             }
         }
-        if n.a >= 0 { this.collectLocalsInStmt(n.a, locals) }
-        if n.b >= 0 { this.collectLocalsInStmt(n.b, locals) }
-        if n.c >= 0 { this.collectLocalsInStmt(n.c, locals) }
+        if n.a >= 0 { this.collectLocalsInStmt(n.a, locals, cf) }
+        if n.b >= 0 { this.collectLocalsInStmt(n.b, locals, cf) }
+        if n.c >= 0 { this.collectLocalsInStmt(n.c, locals, cf) }
         for i in range(len(n.kids)) {
-            if n.kids[i] >= 0 { this.collectLocalsInStmt(n.kids[i], locals) }
+            if n.kids[i] >= 0 { this.collectLocalsInStmt(n.kids[i], locals, cf) }
         }
     }
 
@@ -1462,8 +1549,41 @@ class TypeChecker {
             }
             return
         }
-        if n.kind == NodeKind.VarAssign && n.s2 != "" {
-            n.s2 = this.resolveTypeStrInFile(cf, n.s2, n)
+        if n.kind == NodeKind.FieldAssign {
+            if n.a >= 0 && n.a < len(this.p.nodes) {
+                rn = this.p.nodes[n.a]
+                if rn.kind == NodeKind.Ident && !locals.has(rn.s1) && this.fileNsUser.has(cf) && this.fileNsUser[cf].has(rn.s1) {
+                    tgt = this.fileNsUser[cf][rn.s1]
+                    if n.s1.startsWith("_") {
+                        this.addErrNode("E_PRIVATE_SYMBOL", "cannot access private symbol '" + n.s1 + "' of module '" + rn.s1 + "'", "symbols starting with '_' are private to their defining module", n)
+                    } else if this.fileExports.has(tgt) && this.fileExports[tgt].has(n.s1) {
+                        tsym = this.fileExports[tgt][n.s1]
+                        rhsNid = n.b
+                        n.kind = NodeKind.VarAssign
+                        n.s1 = tsym
+                        n.s2 = ""
+                        n.a = rhsNid
+                        n.b = -1
+                        this.resolvedImportNodes[nid] = 1
+                        if rhsNid >= 0 { this.resolveNodeInFile(rhsNid, cf, locals) }
+                    } else {
+                        sug = ""
+                        if this.fileExports.has(tgt) { sug = diagSuggest(n.s1, this.fileExports[tgt].keys()) }
+                        hp = ""
+                        if sug != "" { hp = "did you mean `" + rn.s1 + "." + sug + "`?" }
+                        this.addErrNode("E_UNKNOWN_IMPORT", "module '" + rn.s1 + "' does not export '" + n.s1 + "'", hp, n)
+                    }
+                    return
+                }
+            }
+        }
+        if n.kind == NodeKind.VarAssign {
+            if n.s2 != "" {
+                n.s2 = this.resolveTypeStrInFile(cf, n.s2, n)
+            } else if !locals.has(n.s1) && this.fileBareAliases.has(cf) && this.fileBareAliases[cf].has(n.s1) {
+                n.s1 = this.fileBareAliases[cf][n.s1]
+                this.resolvedImportNodes[nid] = 1
+            }
         } else if n.kind == NodeKind.CastExpr || n.kind == NodeKind.IsExpr {
             n.s1 = this.resolveTypeStrInFile(cf, n.s1, n)
         } else if n.kind == NodeKind.NewGen && n.s2 != "" {
@@ -1516,6 +1636,10 @@ class TypeChecker {
         for i in range(len(this.p.consts)) {
             cn = this.p.nodes[this.p.consts[i]]
             this.addFileExport(this.canonFile(cn.file), cn.s1)
+        }
+        for i in range(len(this.p.globals)) {
+            gn = this.p.nodes[this.p.globals[i]]
+            this.addFileExport(this.canonFile(gn.file), gn.s1)
         }
         taks = this.p.typeAliasFiles.keys()
         for i in range(len(taks)) {
@@ -1629,6 +1753,13 @@ class TypeChecker {
             for f in range(len(cn.tlist)) {
                 cn.tlist[f] = this.resolveTypeStrInFile(cf, cn.tlist[f], cn)
             }
+            if this.p.classFieldDefaults.has(cn.s1) {
+                defIds = this.p.classFieldDefaults[cn.s1]
+                emptyLocsC = Map<str, int>()
+                for di in range(len(defIds)) {
+                    if defIds[di] >= 0 { this.resolveNodeInFile(defIds[di], cf, emptyLocsC) }
+                }
+            }
             for m in range(len(cn.kids)) {
                 mn = this.p.nodes[cn.kids[m]]
                 mcf = this.canonFile(mn.file)
@@ -1639,7 +1770,7 @@ class TypeChecker {
                     if mn.slist[pi] != "" { locs[mn.slist[pi]] = 1 }
                     if pi < len(mn.tlist) { mn.tlist[pi] = this.resolveTypeStrInFile(mcf, mn.tlist[pi], mn) }
                 }
-                this.collectLocalsInStmt(mn.a, locs)
+                this.collectLocalsInStmt(mn.a, locs, mcf)
                 for pi in range(len(mn.kids)) {
                     if mn.kids[pi] >= 0 { this.resolveNodeInFile(mn.kids[pi], mcf, locs) }
                 }
@@ -1655,7 +1786,7 @@ class TypeChecker {
                 if fn.slist[pi] != "" { locs[fn.slist[pi]] = 1 }
                 if pi < len(fn.tlist) { fn.tlist[pi] = this.resolveTypeStrInFile(cf, fn.tlist[pi], fn) }
             }
-            this.collectLocalsInStmt(fn.a, locs)
+            this.collectLocalsInStmt(fn.a, locs, cf)
             for pi in range(len(fn.kids)) {
                 if fn.kids[pi] >= 0 { this.resolveNodeInFile(fn.kids[pi], cf, locs) }
             }
@@ -1665,7 +1796,7 @@ class TypeChecker {
             tn = this.p.nodes[this.p.tests[i]]
             cf = this.canonFile(tn.file)
             locs = Map<str, int>()
-            this.collectLocalsInStmt(tn.a, locs)
+            this.collectLocalsInStmt(tn.a, locs, cf)
             if tn.a >= 0 { this.resolveNodeInFile(tn.a, cf, locs) }
         }
         for i in range(len(this.p.consts)) {
@@ -1674,6 +1805,13 @@ class TypeChecker {
             if cn.s2 != "" { cn.s2 = this.resolveTypeStrInFile(cf, cn.s2, cn) }
             emptyLocs = Map<str, int>()
             if cn.a >= 0 { this.resolveNodeInFile(cn.a, cf, emptyLocs) }
+        }
+        for i in range(len(this.p.globals)) {
+            gn = this.p.nodes[this.p.globals[i]]
+            cf = this.canonFile(gn.file)
+            if gn.s2 != "" { gn.s2 = this.resolveTypeStrInFile(cf, gn.s2, gn) }
+            emptyLocsG = Map<str, int>()
+            if gn.a >= 0 { this.resolveNodeInFile(gn.a, cf, emptyLocsG) }
         }
         this.modVisReady = true
     }
@@ -1803,7 +1941,11 @@ class TypeChecker {
         if fn.i1 == 3 && len(fn.tlist) > 0 {
             this.bindVarAt("this", fn.tlist[0], fn.file, fn.line, fn.col)
         }
+        this.curFnMutVars = Map<str, int>()
         if fn.a >= 0 {
+            seenMutInit = Map<str, int>()
+            for pi in range(len(fn.slist)) { seenMutInit[fn.slist[pi]] = 1 }
+            this.scanFnMutVars(fn.a, seenMutInit, false)
             this.checkStmt(fn.a)
         }
     }
@@ -1816,7 +1958,7 @@ class TypeChecker {
             "is_nan", "isNaN", "is_inf", "isInf", "is_finite", "isFinite",
             "is_nil", "isNil", "is_some", "isSome", "unwrap_or", "unwrapOr", "expect",
             "weak", "freeze", "is_alive", "isAlive", "is_frozen", "isFrozen", "drop",
-            "StrBuf", "Error", "list_fill", "listFill", "down_all", "downAll",
+            "StrBuf", "ByteBuf", "Chan", "CancelToken", "FlowGroup", "Error", "list_fill", "listFill", "down_all", "downAll",
             "clock_ms", "clockMs", "mem_live", "memLive", "mem_freed", "memFreed",
             "mem_str_live", "memStrLive", "mem_scope_slots", "memScopeSlots",
             "mem_scope_regions", "memScopeRegions", "map_cap", "mapCap",
@@ -2118,6 +2260,5 @@ class TypeChecker {
     func inferExpr(id: int) -> str => tcInferExpr(this, id)
     func checkRecordLit(nid: int, targetRecTy: str) -> str => tcCheckRecordLit(this, nid, targetRecTy)
     func collectLambdaCaps(nid: int, bound: Map<str, int>, seen: Map<str, int>, caps: List<str>, capTypes: List<str>) -> nil => tcCollectLambdaCaps(this, nid, bound, seen, caps, capTypes)
-    func findBlockReturnType(bid: int) -> str => tcFindBlockReturnType(this, bid)
     func inferLambda(nid: int) -> str => tcInferLambda(this, nid)
 }

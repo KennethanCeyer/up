@@ -592,14 +592,98 @@ entry:
   ret i64 %h
 }
 
+define internal i64 @up_date_alloc(i64 %unix_sec, i32 %yr, i32 %mon, i32 %mday, i32 %hour, i32 %min, i32 %sec, i32 %wday) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %sz_p = getelementptr %UpDateBox, ptr null, i32 1
+  %sz = ptrtoint ptr %sz_p to i64
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483621, ptr @.dt_type_name, i64 %sz, ptr null, ptr null, i32 0, i32 0)
+  %d = call ptr @up_deref(i64 %h, i32 2147483621, i32 0, i32 0)
+  %p0 = getelementptr %UpDateBox, ptr %d, i32 0, i32 0
+  %p1 = getelementptr %UpDateBox, ptr %d, i32 0, i32 1
+  %p2 = getelementptr %UpDateBox, ptr %d, i32 0, i32 2
+  %p3 = getelementptr %UpDateBox, ptr %d, i32 0, i32 3
+  %p4 = getelementptr %UpDateBox, ptr %d, i32 0, i32 4
+  %p5 = getelementptr %UpDateBox, ptr %d, i32 0, i32 5
+  %p6 = getelementptr %UpDateBox, ptr %d, i32 0, i32 6
+  %p7 = getelementptr %UpDateBox, ptr %d, i32 0, i32 7
+  store i64 %unix_sec, ptr %p0
+  store i32 %yr, ptr %p1
+  store i32 %mon, ptr %p2
+  store i32 %mday, ptr %p3
+  store i32 %hour, ptr %p4
+  store i32 %min, ptr %p5
+  store i32 %sec, ptr %p6
+  store i32 %wday, ptr %p7
+  ret i64 %h
+}
+
 define internal i64 @up_date_from_unix(i64 %unix_sec) {
 entry:
-  %sec_a = alloca i64, align 8
-  store i64 %unix_sec, ptr %sec_a
-  %tm = alloca [16 x i64], align 8
-  store [16 x i64] zeroinitializer, ptr %tm
-  %r = call ptr @gmtime_r(ptr %sec_a, ptr %tm)
-  %h = call i64 @up_date_from_tm(i64 %unix_sec, ptr %tm)
+  ; Pure arithmetic Howard Hinnant civil-from-days (portable across Linux/macOS/Windows/WASM)
+  %q0 = sdiv i64 %unix_sec, 86400
+  %r0 = srem i64 %unix_sec, 86400
+  %r_neg = icmp slt i64 %r0, 0
+  %days = select i1 %r_neg, i64 -1, i64 0
+  %days1 = add i64 %q0, %days
+  %rem_adj = add i64 %r0, 86400
+  %rem = select i1 %r_neg, i64 %rem_adj, i64 %r0
+  %hr64 = sdiv i64 %rem, 3600
+  %rem2 = srem i64 %rem, 3600
+  %min64 = sdiv i64 %rem2, 60
+  %sec64 = srem i64 %rem2, 60
+  ; Weekday: 1970-01-01 was Thursday (4); Sunday=0..Saturday=6
+  %wd0 = add i64 %days1, 4
+  %wd1 = srem i64 %wd0, 7
+  %wd_neg = icmp slt i64 %wd1, 0
+  %wd2 = add i64 %wd1, 7
+  %wday64 = select i1 %wd_neg, i64 %wd2, i64 %wd1
+  ; Civil date from days since 1970-01-01
+  %z = add i64 %days1, 719468
+  %z_neg = icmp slt i64 %z, 0
+  %z_adj = sub i64 %z, 146096
+  %z_num = select i1 %z_neg, i64 %z_adj, i64 %z
+  %era = sdiv i64 %z_num, 146097
+  %era_days = mul i64 %era, 146097
+  %doe = sub i64 %z, %era_days
+  %doe_d1460 = sdiv i64 %doe, 1460
+  %doe_d36524 = sdiv i64 %doe, 36524
+  %doe_d146096 = sdiv i64 %doe, 146096
+  %t1 = sub i64 %doe, %doe_d1460
+  %t2 = add i64 %t1, %doe_d36524
+  %t3 = sub i64 %t2, %doe_d146096
+  %yoe = sdiv i64 %t3, 365
+  %era400 = mul i64 %era, 400
+  %y0 = add i64 %yoe, %era400
+  %y365 = mul i64 %yoe, 365
+  %y_d4 = sdiv i64 %yoe, 4
+  %y_d100 = sdiv i64 %yoe, 100
+  %ydays1 = add i64 %y365, %y_d4
+  %ydays2 = sub i64 %ydays1, %y_d100
+  %doy = sub i64 %doe, %ydays2
+  %mp0 = mul i64 5, %doy
+  %mp1 = add i64 %mp0, 2
+  %mp = sdiv i64 %mp1, 153
+  %mp153 = mul i64 153, %mp
+  %mp153_2 = add i64 %mp153, 2
+  %mp_d = sdiv i64 %mp153_2, 5
+  %d_sub = sub i64 %doy, %mp_d
+  %mday64 = add i64 %d_sub, 1
+  %mp_lt10 = icmp slt i64 %mp, 10
+  %m_add3 = add i64 %mp, 3
+  %m_sub9 = sub i64 %mp, 9
+  %mon64 = select i1 %mp_lt10, i64 %m_add3, i64 %m_sub9
+  %is_jf = icmp sle i64 %mon64, 2
+  %y_inc = add i64 %y0, 1
+  %yr64 = select i1 %is_jf, i64 %y_inc, i64 %y0
+  %yr32 = trunc i64 %yr64 to i32
+  %mon32 = trunc i64 %mon64 to i32
+  %mday32 = trunc i64 %mday64 to i32
+  %hr32 = trunc i64 %hr64 to i32
+  %min32 = trunc i64 %min64 to i32
+  %sec32 = trunc i64 %sec64 to i32
+  %wday32 = trunc i64 %wday64 to i32
+  %h = call i64 @up_date_alloc(i64 %unix_sec, i32 %yr32, i32 %mon32, i32 %mday32, i32 %hr32, i32 %min32, i32 %sec32, i32 %wday32)
   ret i64 %h
 }
 
@@ -624,31 +708,108 @@ entry:
 
 define internal i64 @up_date_of(i64 %yr, i64 %mon, i64 %day, i64 %hr, i64 %min, i64 %sec) {
 entry:
-  %tm = alloca [16 x i64], align 8
-  store [16 x i64] zeroinitializer, ptr %tm
-  %s32 = trunc i64 %sec to i32
-  %mi32 = trunc i64 %min to i32
-  %h32 = trunc i64 %hr to i32
-  %d32 = trunc i64 %day to i32
-  %mo0 = sub i64 %mon, 1
-  %mo32 = trunc i64 %mo0 to i32
-  %yr0 = sub i64 %yr, 1900
-  %y32 = trunc i64 %yr0 to i32
-  %p0 = getelementptr i32, ptr %tm, i64 0
-  %p1 = getelementptr i32, ptr %tm, i64 1
-  %p2 = getelementptr i32, ptr %tm, i64 2
-  %p3 = getelementptr i32, ptr %tm, i64 3
-  %p4 = getelementptr i32, ptr %tm, i64 4
-  %p5 = getelementptr i32, ptr %tm, i64 5
-  store i32 %s32, ptr %p0
-  store i32 %mi32, ptr %p1
-  store i32 %h32, ptr %p2
-  store i32 %d32, ptr %p3
-  store i32 %mo32, ptr %p4
-  store i32 %y32, ptr %p5
-  %unix = call i64 @timegm(ptr %tm)
+  ; Pure arithmetic Howard Hinnant days-from-civil (portable across all targets)
+  %is_jf = icmp sle i64 %mon, 2
+  %y_dec = sub i64 %yr, 1
+  %y = select i1 %is_jf, i64 %y_dec, i64 %yr
+  %y_neg = icmp slt i64 %y, 0
+  %y_adj = sub i64 %y, 399
+  %y_num = select i1 %y_neg, i64 %y_adj, i64 %y
+  %era = sdiv i64 %y_num, 400
+  %era400 = mul i64 %era, 400
+  %yoe = sub i64 %y, %era400
+  %m_gt2 = icmp sgt i64 %mon, 2
+  %m_sub3 = sub i64 %mon, 3
+  %m_add9 = add i64 %mon, 9
+  %mp = select i1 %m_gt2, i64 %m_sub3, i64 %m_add9
+  %mp153 = mul i64 153, %mp
+  %mp153_2 = add i64 %mp153, 2
+  %mp_d = sdiv i64 %mp153_2, 5
+  %doy0 = add i64 %mp_d, %day
+  %doy = sub i64 %doy0, 1
+  %y365 = mul i64 %yoe, 365
+  %y_d4 = sdiv i64 %yoe, 4
+  %y_d100 = sdiv i64 %yoe, 100
+  %doe0 = add i64 %y365, %y_d4
+  %doe1 = sub i64 %doe0, %y_d100
+  %doe = add i64 %doe1, %doy
+  %era_days = mul i64 %era, 146097
+  %days0 = add i64 %era_days, %doe
+  %days = sub i64 %days0, 719468
+  %dsec = mul i64 %days, 86400
+  %hsec = mul i64 %hr, 3600
+  %msec = mul i64 %min, 60
+  %u0 = add i64 %dsec, %hsec
+  %u1 = add i64 %u0, %msec
+  %unix = add i64 %u1, %sec
   %h = call i64 @up_date_from_unix(i64 %unix)
   ret i64 %h
+}
+
+define internal i64 @up_date_parse_digits(ptr %s, i64 %off, i64 %cnt, i64 %slen) {
+entry:
+  %end = add i64 %off, %cnt
+  %ok = icmp sle i64 %end, %slen
+  br i1 %ok, label %loop, label %fail
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %next ]
+  %acc = phi i64 [ 0, %entry ], [ %nacc, %next ]
+  %done = icmp sge i64 %i, %cnt
+  br i1 %done, label %ret_ok, label %body
+body:
+  %idx = add i64 %off, %i
+  %p = getelementptr i8, ptr %s, i64 %idx
+  %c = load i8, ptr %p
+  %ge0 = icmp uge i8 %c, 48
+  %le9 = icmp ule i8 %c, 57
+  %isd = and i1 %ge0, %le9
+  br i1 %isd, label %next, label %fail
+next:
+  %d8 = sub i8 %c, 48
+  %d64 = zext i8 %d8 to i64
+  %a10 = mul i64 %acc, 10
+  %nacc = add i64 %a10, %d64
+  %ni = add i64 %i, 1
+  br label %loop
+ret_ok:
+  ret i64 %acc
+fail:
+  ret i64 -1
+}
+
+define internal i64 @up_date_parse_iso(ptr %s) {
+entry:
+  %slen = call i64 @strlen(ptr %s)
+  %yr = call i64 @up_date_parse_digits(ptr %s, i64 0, i64 4, i64 %slen)
+  %mo = call i64 @up_date_parse_digits(ptr %s, i64 5, i64 2, i64 %slen)
+  %dy = call i64 @up_date_parse_digits(ptr %s, i64 8, i64 2, i64 %slen)
+  %bad_y = icmp slt i64 %yr, 0
+  %bad_m = icmp slt i64 %mo, 1
+  %bad_d = icmp slt i64 %dy, 1
+  %b1 = or i1 %bad_y, %bad_m
+  %bad = or i1 %b1, %bad_d
+  br i1 %bad, label %ret_epoch, label %chk_time
+ret_epoch:
+  %hz = call i64 @up_date_from_unix(i64 0)
+  ret i64 %hz
+chk_time:
+  %has_t = icmp sge i64 %slen, 19
+  br i1 %has_t, label %parse_t, label %mk_date_only
+parse_t:
+  %hr0 = call i64 @up_date_parse_digits(ptr %s, i64 11, i64 2, i64 %slen)
+  %mi0 = call i64 @up_date_parse_digits(ptr %s, i64 14, i64 2, i64 %slen)
+  %sc0 = call i64 @up_date_parse_digits(ptr %s, i64 17, i64 2, i64 %slen)
+  %hr_ok = icmp sge i64 %hr0, 0
+  %mi_ok = icmp sge i64 %mi0, 0
+  %sc_ok = icmp sge i64 %sc0, 0
+  %hr = select i1 %hr_ok, i64 %hr0, i64 0
+  %mi = select i1 %mi_ok, i64 %mi0, i64 0
+  %sc = select i1 %sc_ok, i64 %sc0, i64 0
+  %ht = call i64 @up_date_of(i64 %yr, i64 %mo, i64 %dy, i64 %hr, i64 %mi, i64 %sc)
+  ret i64 %ht
+mk_date_only:
+  %hd = call i64 @up_date_of(i64 %yr, i64 %mo, i64 %dy, i64 0, i64 0, i64 0)
+  ret i64 %hd
 }
 
 define internal i64 @up_date_unix(i64 %h) {

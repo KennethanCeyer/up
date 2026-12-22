@@ -1795,7 +1795,7 @@ define internal void @up_flow_free_payload(ptr %box) {
 entry:
   %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
   %rk = load i8, ptr %rkp
-  %is_str = icmp eq i8 %rk, 1
+  %is_str = icmp ne i8 %rk, 0
   br i1 %is_str, label %free_str, label %chk_em
 free_str:
   %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
@@ -2977,7 +2977,7 @@ tfree:
   %csp = getelementptr %UpTaskBase, ptr %tp, i32 0, i32 6
   %rk = load i8, ptr %rkp
   %cs = load i8, ptr %csp
-  %is_raw_str = icmp eq i8 %rk, 1
+  %is_raw_str = icmp ne i8 %rk, 0
   %not_cons = icmp eq i8 %cs, 0
   %free_rstr = and i1 %is_raw_str, %not_cons
   br i1 %free_rstr, label %tfree_rstr, label %tfree_box
@@ -6855,6 +6855,117 @@ done:
   ret void
 }
 
+define internal void @up_merge_cmp(ptr %src, ptr %dst, i64 %left, i64 %mid, i64 %right, i64 %clos_h, ptr %thunk) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ %left, %entry ], [ %i_next, %latch ]
+  %j = phi i64 [ %mid, %entry ], [ %j_next, %latch ]
+  %k = phi i64 [ %left, %entry ], [ %k_next, %latch ]
+  %i_ok = icmp slt i64 %i, %mid
+  %j_ok = icmp slt i64 %j, %right
+  %both = and i1 %i_ok, %j_ok
+  br i1 %both, label %cmp_both, label %drain
+cmp_both:
+  %pi = getelementptr i64, ptr %src, i64 %i
+  %pj = getelementptr i64, ptr %src, i64 %j
+  %vi = load i64, ptr %pi
+  %vj = load i64, ptr %pj
+  %c = call i64 %thunk(i64 %clos_h, i64 %vi, i64 %vj)
+  %take_l = icmp sle i64 %c, 0
+  %pk = getelementptr i64, ptr %dst, i64 %k
+  %chosen = select i1 %take_l, i64 %vi, i64 %vj
+  store i64 %chosen, ptr %pk
+  %i1 = add i64 %i, 1
+  %j1 = add i64 %j, 1
+  %i_n1 = select i1 %take_l, i64 %i1, i64 %i
+  %j_n1 = select i1 %take_l, i64 %j, i64 %j1
+  br label %latch
+drain:
+  br i1 %i_ok, label %take_left, label %chk_right
+take_left:
+  %pil = getelementptr i64, ptr %src, i64 %i
+  %vil = load i64, ptr %pil
+  %pkl = getelementptr i64, ptr %dst, i64 %k
+  store i64 %vil, ptr %pkl
+  %il1 = add i64 %i, 1
+  br label %latch
+chk_right:
+  br i1 %j_ok, label %take_right, label %done
+take_right:
+  %pjr = getelementptr i64, ptr %src, i64 %j
+  %vjr = load i64, ptr %pjr
+  %pkr = getelementptr i64, ptr %dst, i64 %k
+  store i64 %vjr, ptr %pkr
+  %jr1 = add i64 %j, 1
+  br label %latch
+latch:
+  %i_next = phi i64 [ %i_n1, %cmp_both ], [ %il1, %take_left ], [ %i, %take_right ]
+  %j_next = phi i64 [ %j_n1, %cmp_both ], [ %j, %take_left ], [ %jr1, %take_right ]
+  %k_next = add i64 %k, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_cmp(i64 %h, i64 %clos_h, ptr %thunk, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %alloc_buf
+alloc_buf:
+  %nbytes = shl i64 %len, 3
+  %tmp = call ptr @malloc(i64 %nbytes)
+  br label %width_loop
+width_loop:
+  %w = phi i64 [ 1, %alloc_buf ], [ %w2, %width_next ]
+  %src = phi ptr [ %data, %alloc_buf ], [ %dst, %width_next ]
+  %dst = phi ptr [ %tmp, %alloc_buf ], [ %src, %width_next ]
+  %w_done = icmp sge i64 %w, %len
+  br i1 %w_done, label %finish_copy, label %run_loop
+run_loop:
+  %left = phi i64 [ 0, %width_loop ], [ %left_next, %run_body ]
+  %r_done = icmp sge i64 %left, %len
+  br i1 %r_done, label %width_next, label %run_body
+run_body:
+  %mid_raw = add i64 %left, %w
+  %mid_over = icmp sgt i64 %mid_raw, %len
+  %mid = select i1 %mid_over, i64 %len, i64 %mid_raw
+  %w_twice = shl i64 %w, 1
+  %right_raw = add i64 %left, %w_twice
+  %right_over = icmp sgt i64 %right_raw, %len
+  %right = select i1 %right_over, i64 %len, i64 %right_raw
+  call void @up_merge_cmp(ptr %src, ptr %dst, i64 %left, i64 %mid, i64 %right, i64 %clos_h, ptr %thunk)
+  %left_next = add i64 %left, %w_twice
+  br label %run_loop
+width_next:
+  %w2 = shl i64 %w, 1
+  br label %width_loop
+finish_copy:
+  %need_cp = icmp ne ptr %src, %data
+  br i1 %need_cp, label %do_copy, label %free_buf
+do_copy:
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %src, i64 %nbytes, i1 false)
+  br label %free_buf
+free_buf:
+  call void @free(ptr %tmp)
+  br label %done
+done:
+  ret void
+}
+
 define internal i64 @up_list_min_i64(i64 %h, i32 %line, i32 %col) {
 entry:
   %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
@@ -7199,6 +7310,29 @@ entry:
   ret ptr %ad
 }
 
+define internal i64 @up_flow_take_bytes(ptr %box) {
+entry:
+  %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
+  %cp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 6
+  %r64 = load i64, ptr %rp
+  store i8 1, ptr %cp
+  store i64 0, ptr %rp
+  %rawp = inttoptr i64 %r64 to ptr
+  %h = call i64 @up_bytes_import_raw(ptr %rawp)
+  ret i64 %h
+}
+
+define internal ptr @up_flow_take_raw_ptr(ptr %box) {
+entry:
+  %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
+  %cp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 6
+  %r64 = load i64, ptr %rp
+  store i8 1, ptr %cp
+  store i64 0, ptr %rp
+  %rawp = inttoptr i64 %r64 to ptr
+  ret ptr %rawp
+}
+
 define internal i64 @up_flow_take_bits(ptr %box) inlinehint {
 entry:
   %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
@@ -7224,7 +7358,7 @@ mark_j:
 chk_str:
   %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
   %rk = load i8, ptr %rkp
-  %is_str = icmp eq i8 %rk, 1
+  %is_str = icmp ne i8 %rk, 0
   br i1 %is_str, label %free_str, label %mark_c
 free_str:
   %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1

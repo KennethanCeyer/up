@@ -19,6 +19,10 @@ func tcInferIdentUnaryBinary(tc: TypeChecker, id: int, n: Node) -> str {
             tc.checkSymVisible(n.s1, n, id)
             return tc.constTypes[n.s1]
         }
+        if tc.globalTypes.has(n.s1) {
+            tc.checkSymVisible(n.s1, n, id)
+            return tc.globalTypes[n.s1]
+        }
         if tc.fnRets.has(n.s1) {
             tc.checkSymVisible(n.s1, n, id)
             pts = List<str>()
@@ -170,7 +174,7 @@ func tcInferIdentUnaryBinary(tc: TypeChecker, id: int, n: Node) -> str {
                 tc.addErrNode("E_TYPE_MISMATCH", "arithmetic operator requires matching numeric types, got " + lt + " and " + rt, "convert operands explicitly before applying arithmetic", n)
             }
         }
-        if n.i1 == TokKind.Amp || n.i1 == TokKind.Pipe || n.i1 == TokKind.Caret || n.i1 == TokKind.Shl || n.i1 == TokKind.Shr {
+        if n.i1 == TokKind.Amp || n.i1 == TokKind.Pipe || n.i1 == TokKind.Caret || n.i1 == TokKind.Shl || n.i1 == TokKind.Shr || n.i1 == TokKind.Ushr {
             if lBase != "unknown" && rBase != "unknown" && !(upIsIntType(lBase) && upIsIntType(rBase)) {
                 tc.addErrNode("E_TYPE_MISMATCH", "bitwise operator requires integer types, got " + lt + " and " + rt, "use integer operands for bitwise operations", n)
             }
@@ -183,9 +187,15 @@ func tcInferIdentUnaryBinary(tc: TypeChecker, id: int, n: Node) -> str {
 }
 
 func tcInferCallBuiltin(tc: TypeChecker, n: Node, argTypes: List<str>) -> str {
-    # Direct call to a function-typed local variable or parameter (`f(x)`)!
+    # Direct call to a function-typed local variable, parameter, or module `var` global (`f(x)`)!
+    fnVarTy = ""
     if tc.isVarActive(n.s1) && upIsFnType(tc.stripOpt(tc.vars[n.s1])) {
-        ft = tc.stripOpt(tc.vars[n.s1])
+        fnVarTy = tc.stripOpt(tc.vars[n.s1])
+    } else if !tc.isVarActive(n.s1) && tc.globalTypes.has(n.s1) && upIsFnType(tc.stripOpt(tc.globalTypes[n.s1])) {
+        fnVarTy = tc.stripOpt(tc.globalTypes[n.s1])
+    }
+    if fnVarTy != "" {
+        ft = fnVarTy
         pts = upFnParamTypes(ft)
         if len(argTypes) != len(pts) {
             tc.addErrNode("E_ARITY_MISMATCH", "function value '" + n.s1 + "' expects " + str(len(pts)) + " argument(s), got " + str(len(argTypes)), "", n)
@@ -253,6 +263,10 @@ func tcInferCallBuiltin(tc: TypeChecker, n: Node, argTypes: List<str>) -> str {
         return argTypes[0]
     }
     if n.s1 == "StrBuf" { return "StrBuf" }
+    if n.s1 == "ByteBuf" { return "ByteBuf" }
+    if n.s1 == "Chan" { return "Chan" }
+    if n.s1 == "CancelToken" { return "CancelToken" }
+    if n.s1 == "FlowGroup" { return "FlowGroup" }
     if n.s1 == "Simd" {
         if n.s2 != "" {
             scT = upCanonSimdType("Simd<" + n.s2 + ">")
@@ -399,6 +413,9 @@ func tcInferCall(tc: TypeChecker, id: int, n: Node) -> str {
     if tc.isVarActive(n.s1) && upIsFnType(tc.stripOpt(tc.vars[n.s1])) {
         expPts = upFnParamTypes(tc.stripOpt(tc.vars[n.s1]))
         hasExpPts = true
+    } else if !tc.isVarActive(n.s1) && tc.globalTypes.has(n.s1) && upIsFnType(tc.stripOpt(tc.globalTypes[n.s1])) {
+        expPts = upFnParamTypes(tc.stripOpt(tc.globalTypes[n.s1]))
+        hasExpPts = true
     } else if tc.clsFields.has(n.s1) {
         initKey = n.s1 + "__init"
         if tc.fnParamTypes.has(initKey) {
@@ -408,10 +425,12 @@ func tcInferCall(tc: TypeChecker, id: int, n: Node) -> str {
             expPts = tc.fnParamTypes[initKey]
             expSkip = 1
             hasExpPts = true
-        } else if len(n.kids) > 0 {
+        } else if len(n.kids) > 0 || tc.classHasFieldDefaults(n.s1) {
             fl0 = tc.clsFields[n.s1]
             ft0 = tc.clsFtypes[n.s1]
-            normOk = tc.normalizeCallArgs(n, n.s1, fl0, ft0, List<int>(), 0)
+            fdefs0 = List<int>()
+            if tc.clsFieldDefaults.has(n.s1) { fdefs0 = tc.clsFieldDefaults[n.s1] }
+            normOk = tc.normalizeCallArgs(n, n.s1, fl0, ft0, fdefs0, 0)
             expPts = ft0
             hasExpPts = true
         }
@@ -450,19 +469,26 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         tc.checkStdlibImported(mod0, rn0, n.a)
     }
     if mod0 == "os" {
-        if m == "platform" || m == "hostname" || m == "cwd" || m == "env" { return "str" }
+        if m == "platform" || m == "arch" || m == "hostname" || m == "cwd" || m == "env" || m == "home_dir" || m == "look_path" { return "str" }
         if m == "pid" || m == "ppid" || m == "cpu_count" || m == "rss_bytes" { return "int" }
-        if m == "set_env" || m == "has_env" { return "bool" }
+        if m == "set_env" || m == "has_env" || m == "unset_env" { return "bool" }
         if m == "args" { return "List<str>" }
         if m == "exit" { return "nil" }
     }
     if mod0 == "file" {
         if m == "open" { return "File" }
         if m == "read_bytes" || m == "read_bytes_range" { return "Bytes" }
-        if m == "read_all" || m == "try_read_all" || m == "read_hex" || m == "temp_dir" { return "str" }
-        if m == "write_all" || m == "write_byte_list" || m == "write_hex" || m == "write_bytes" || m == "size" || m == "file_size" { return "int" }
-        if m == "exists" || m == "mkdir" || m == "mkdir_all" || m == "is_dir" || m == "remove" || m == "rename" { return "bool" }
+        if m == "read_all" || m == "try_read_all" || m == "read_hex" || m == "temp_dir" || m == "read_link" { return "str" }
+        if m == "write_all" || m == "write_byte_list" || m == "write_hex" || m == "write_bytes" || m == "append" || m == "append_bytes" || m == "size" || m == "file_size" { return "int" }
+        if m == "exists" || m == "mkdir" || m == "mkdir_all" || m == "is_dir" || m == "is_file" || m == "is_symlink" || m == "remove" || m == "remove_all" || m == "rename" || m == "copy" || m == "chmod" || m == "symlink" || m == "rmdir" { return "bool" }
         if m == "list_dir" { return "List<str>" }
+    }
+    if mod0 == "io" {
+        if m == "read_line" || m == "read_all" { return "str" }
+        if m == "read_all_bytes" || m == "read_exact" { return "Bytes" }
+        if m == "read_byte" || m == "write_bytes" { return "int" }
+        if m == "stdin_ready" { return "bool" }
+        if m == "print" || m == "eprint" || m == "eprintln" || m == "flush" { return "nil" }
     }
     if mod0 == "path" {
         if m == "join" || m == "base" || m == "dir" || m == "ext" { return "str" }
@@ -472,19 +498,36 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         if m == "now_ms" || m == "now_us" || m == "now_ns" || m == "now_sec" || m == "since_ms" || m == "since_ns" { return "int" }
         if m == "sleep_ms" || m == "sleep_us" || m == "sleep_sec" { return "nil" }
     }
+    if mod0 == "date" {
+        return "Date"
+    }
+    if mod0 == "random" {
+        if m == "seed" { return "nil" }
+        if m == "u64" || m == "int" { return "int" }
+        if m == "float" || m == "range_float" { return "float" }
+        if m == "bool" { return "bool" }
+        if m == "bytes" { return "Bytes" }
+    }
+    if mod0 == "strings" {
+        if m == "utf8_byte_len" || m == "char_width" || m == "levenshtein" || m == "fnv1a64" { return "int" }
+        return "str"
+    }
     if mod0 == "process" {
+        if m == "run" { return "ProcessResult" }
+        if m == "spawn" { return "ChildProcess" }
         if m == "capture" { return "str" }
         return "int"
     }
     if mod0 == "bytes" {
+        if m == "buf" || m == "buf_with_cap" { return "ByteBuf" }
         if m == "alloc" || m == "from_str" || m == "from_hex" || m == "concat" || m == "slice" { return "Bytes" }
         if m == "to_str" || m == "to_hex" { return "str" }
         return "int"
     }
     if mod0 == "crypto" {
-        if m == "const_eq" || m == "aead_verify" { return "bool" }
-        if m == "random_bytes" { return "Bytes" }
-        if m == "sha256" || m == "hmac_sha256" || m == "b64_enc" || m == "b64_dec" || m == "hex_enc" || m == "hex_dec" || m == "sha1_b64" || m == "random_hex" || m == "chacha20_hex" || m == "chacha20_xor" || m == "aead_seal" || m == "aead_open" { return "str" }
+        if m == "const_eq" || m == "const_eq_bytes" || m == "aead_verify" || m == "aead_verify_bytes" { return "bool" }
+        if m == "random_bytes" || m == "sha256_bytes" || m == "hmac_sha256_bytes" || m == "pbkdf2_sha256" || m == "sha1_bytes" || m == "md5_bytes" || m == "chacha20_xor_bytes" || m == "aead_seal_bytes" || m == "aead_open_bytes" { return "Bytes" }
+        if m == "sha256" || m == "sha256_hex_bytes" || m == "sha256_file" || m == "hmac_sha256" || m == "hmac_sha256_hex_bytes" || m == "sha1_hex_bytes" || m == "md5_hex_bytes" || m == "b64_enc" || m == "b64_dec" || m == "hex_enc" || m == "hex_dec" || m == "sha1_b64" || m == "random_hex" || m == "chacha20_hex" || m == "chacha20_xor" || m == "aead_seal" || m == "aead_open" { return "str" }
     }
     if mod0 == "compress" {
         if m == "crc32" || m == "crc32_bytes" || m == "adler32" || m == "adler32_bytes" || m == "xxhash64" || m == "xxhash64_bytes" { return "int" }
@@ -527,6 +570,7 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     }
     if mod0 == "math" {
         if m == "is_nan" || m == "is_inf" || m == "is_finite" { return "bool" }
+        if m == "float_to_bits" || m == "f32_to_bits" { return "int" }
         return "float"
     }
     if mod0 == "log" {
@@ -534,7 +578,8 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         if m == "set_level" || m == "debug" || m == "info" || m == "warn" || m == "error" { return "nil" }
     }
     if mod0 == "net" {
-        if m == "read_fd" || m == "last_read_buf" || m == "udp_recv_from" || m == "udp_last_peer_host" || m == "peer_host" || m == "local_ipv4" || m == "ws_unmask" { return "str" }
+        if m == "read_bytes_fd" { return "Bytes" }
+        if m == "read_fd" || m == "last_read_buf" || m == "udp_recv_from" || m == "udp_last_peer_host" || m == "peer_host" || m == "local_ipv4" || m == "resolve" || m == "ws_unmask" { return "str" }
         if m == "set_nonblocking" || m == "set_nodelay" || m == "set_keepalive" || m == "set_timeout" || m == "peer_closed" || m == "udp_set_broadcast" || m == "set_quickack" { return "bool" }
         return "int"
     }
@@ -550,6 +595,12 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         if m == "loop_close" || m == "wake_signal" || m == "wake_drain" || m == "fdq_free" { return "nil" }
         if m == "read_file" { return "str" }
         return "int"
+    }
+    if mod0 == "chan" {
+        if m == "new" { return "Chan" }
+        if m == "is_closed" { return "bool" }
+        if m == "recv" { return "int" }
+        return "Chan"
     }
     if mod0 == "cancel" {
         if m == "is_cancelled" { return "bool" }
@@ -673,11 +724,11 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     }
     if mod0 == "http" {
         if m == "bind" { return "HttpServer" }
-        if m == "get" || m == "post" { return "HttpResponse" }
+        if m == "get" || m == "post" || m == "request" || m == "get_url" || m == "post_url" || m == "make_response" { return "HttpResponse" }
     }
     if mod0 == "json" {
         if m == "parse" || m == "object" || m == "array" { return "Json" }
-        if m == "stringify" { return "str" }
+        if m == "stringify" || m == "quote" { return "str" }
     }
     if mod0 == "regex" {
         if m == "compile" { return "Regex" }
@@ -771,9 +822,44 @@ func tcInferMethodRtObj(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: Lis
     }
     if tc.stripOpt(rt) == "Bytes" {
         if m == "ptr" || m == "c_ptr" { return "Ptr" }
-        if m == "slice" || m == "set" || m == "write_u16_le" || m == "write_i16_le" || m == "write_u32_le" || m == "write_u32_be" || m == "copy_from" { return "Bytes" }
+        if m == "equals" { return "bool" }
+        if m == "read_f32_le" || m == "read_f32_be" || m == "read_f64_le" || m == "read_f64_be" || m == "get_f32" { return "float" }
+        if m == "slice" || m == "set" || m == "fill" || m == "concat" || m == "xor" || m == "write_u16_le" || m == "write_i16_le" || m == "write_u16_be" || m == "write_i16_be" || m == "write_u32_le" || m == "write_i32_le" || m == "write_u32_be" || m == "write_i32_be" || m == "write_i64_le" || m == "write_i64_be" || m == "write_f32_le" || m == "write_f32_be" || m == "write_f64_le" || m == "write_f64_be" || m == "set_f32" || m == "set_u32" || m == "set_i32" || m == "copy_from" { return "Bytes" }
         if m == "to_str" || m == "to_hex" { return "str" }
         return "int"
+    }
+    if tc.stripOpt(rt) == "ByteBuf" {
+        if m == "ptr" || m == "c_ptr" { return "Ptr" }
+        if m == "to_bytes" { return "Bytes" }
+        if m == "to_str" { return "str" }
+        if m == "len" || m == "cap" || m == "get" { return "int" }
+        return "ByteBuf"
+    }
+    if tc.stripOpt(rt) == "Chan" {
+        if m == "recv" { return "int" }
+        if m == "is_closed" { return "bool" }
+        return "Chan"
+    }
+    if tc.stripOpt(rt) == "CancelToken" {
+        if m == "is_cancelled" { return "bool" }
+        return "CancelToken"
+    }
+    if tc.stripOpt(rt) == "FlowGroup" {
+        if m == "wait_any" || m == "count" || m == "done_count" { return "int" }
+        if m == "token" { return "CancelToken" }
+        if m == "chan" { return "Chan" }
+        return "FlowGroup"
+    }
+    if tc.stripOpt(rt) == "ProcessResult" {
+        if m == "code" { return "int" }
+        if m == "stdout" || m == "stderr" { return "str" }
+        if m == "ok" || m == "timed_out" { return "bool" }
+    }
+    if tc.stripOpt(rt) == "ChildProcess" {
+        if m == "pid" || m == "write" || m == "write_bytes" || m == "wait" { return "int" }
+        if m == "read" || m == "read_line" || m == "read_stderr" { return "str" }
+        if m == "alive" || m == "kill" { return "bool" }
+        if m == "close_stdin" || m == "close" { return "nil" }
     }
     if tc.cStructs.has(tc.stripOpt(rt)) && m == "c_ptr" {
         return "Ptr"
@@ -804,7 +890,9 @@ func tcInferMethodRtObj(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: Lis
     }
     if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "HttpResponse" {
         if m == "status" { return "int" }
-        if m == "body" { return "str" }
+        if m == "body" || m == "header" || m == "headers_raw" { return "str" }
+        if m == "body_bytes" { return "Bytes" }
+        if m == "ok" { return "bool" }
     }
     if !tc.clsIds.has(tc.stripOpt(rt)) && tc.stripOpt(rt) == "TcpListener" {
         if m == "is_valid" || m == "set_nonblocking" { return "bool" }
@@ -833,6 +921,11 @@ func tcInferMethodRtObj(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: Lis
         if m == "is_valid" || m == "is_match" { return "bool" }
         if m == "find" || m == "replace_all" { return "str" }
         if m == "find_index" || m == "count" { return "int" }
+    }
+    if tc.stripOpt(rt) == "Date" {
+        if m == "unix" || m == "year" || m == "month" || m == "day" || m == "hour" || m == "minute" || m == "second" || m == "weekday" || m == "diff_seconds" { return "int" }
+        if m == "iso" || m == "format_date" || m == "format_time" { return "str" }
+        if m == "add_seconds" || m == "add_days" { return "Date" }
     }
     return ""
 }
@@ -943,6 +1036,25 @@ func tcInferMethodCollections(tc: TypeChecker, n: Node, rt: str, m: str, isListL
     }
     if rt == "int" && (m == "count_ones" || m == "leading_zeros" || m == "trailing_zeros" || m == "rotate_left" || m == "rotate_right" || m == "swap_bytes") { return "int" }
     if m == "cap" && (rt.startsWith("List<") || rt.startsWith("Array[") || rt.startsWith("Map<")) { return "int" }
+    if m == "sort" && (rt.startsWith("List<") || rt.startsWith("Array[")) {
+        if len(argTypes) == 1 {
+            cmpT = tc.stripOpt(argTypes[0])
+            if !upIsFnType(cmpT) {
+                tc.addErrNode("E_TYPE_MISMATCH", "sort() comparator must be a function (T, T) -> int, got " + argTypes[0], "pass a comparator closure like `xs.sort((a, b) => a - b)`", n)
+            } else {
+                cmpPts = upFnParamTypes(cmpT)
+                cmpRet = tc.stripOpt(upFnRetType(cmpT))
+                if len(cmpPts) != 2 {
+                    tc.addErrNode("E_ARITY_MISMATCH", "sort() comparator must take 2 parameters, got " + str(len(cmpPts)), "use `(a, b) => ...`", n)
+                } else if cmpRet != "" && cmpRet != "?" && !upIsIntType(cmpRet) {
+                    tc.addErrNode("E_TYPE_MISMATCH", "sort() comparator must return int, got " + cmpRet, "return an int (<0, 0, >0), e.g. `if a < b { -1 } else if a > b { 1 } else { 0 }`", n)
+                }
+            }
+        } else if len(argTypes) > 1 {
+            tc.addErrNode("E_ARITY_MISMATCH", "sort() expects 0 or 1 argument(s), got " + str(len(argTypes)), "", n)
+        }
+        return "nil"
+    }
     if m == "clear" || m == "reserve" || m == "reverse" || m == "sort" || m == "insert" || m == "extend" {
         if rt.startsWith("List<") || rt.startsWith("Array[") || rt.startsWith("Map<") { return "nil" }
     }
@@ -974,7 +1086,7 @@ func tcInferMethodClassAndExt(tc: TypeChecker, n: Node, rt: str, m: str, argType
         an = tc.p.nodes[n.kids[0]]
         return "Array[" + et + "|" + an.s1 + "]"
     }
-    if n.s1 == "to_int" || n.s1 == "toInt" || n.s1 == "len" || n.s1 == "exec" || n.s1 == "write_all" || n.s1 == "writeAll" || n.s1 == "byte_at" || n.s1 == "byteAt" || n.s1 == "index_of" || n.s1 == "indexOf" { return "int" }
+    if n.s1 == "to_int" || n.s1 == "toInt" || n.s1 == "len" || n.s1 == "exec" || n.s1 == "write_all" || n.s1 == "writeAll" || n.s1 == "byte_at" || n.s1 == "byteAt" || n.s1 == "code_point_at" || n.s1 == "codePointAt" || n.s1 == "index_of" || n.s1 == "indexOf" { return "int" }
     rtBase = tc.stripOpt(rt)
     if rtBase.startsWith("Weak<") {
         if n.s1 == "is_alive" || n.s1 == "isAlive" { return "bool" }
@@ -1036,6 +1148,23 @@ func tcInferMethodClassAndExt(tc: TypeChecker, n: Node, rt: str, m: str, argType
         }
         return tc.fnRets[rkey]
     }
+    if tc.clsIds.has(base) && tc.clsFields.has(base) {
+        fClsTy = tc.findClassField(base, n.s1)
+        if fClsTy != "" && upIsFnType(tc.stripOpt(fClsTy)) {
+            fnSig = tc.stripOpt(fClsTy)
+            fPts = upFnParamTypes(fnSig)
+            if len(argTypes) != len(fPts) {
+                tc.addErrNode("E_ARITY", "closure field '" + base + "." + n.s1 + "' expects " + str(len(fPts)) + " argument(s), got " + str(len(argTypes)), "", n)
+            } else {
+                for fi in range(len(argTypes)) {
+                    if !tc.typesCompat(fPts[fi], argTypes[fi]) {
+                        tc.addErrNode("E_TYPE_MISMATCH", "argument " + str(fi + 1) + " of '" + base + "." + n.s1 + "' expects " + fPts[fi] + ", got " + argTypes[fi], "", tc.p.nodes[n.kids[fi]])
+                    }
+                }
+            }
+            return upFnRetType(fnSig)
+        }
+    }
     if tc.clsIds.has(base) && m != "is_alive" && m != "to_str" && n.s1 != "init" && n.s1 != "deinit" && n.s1 != "close" {
         sug = diagSuggest(n.s1, tc.collectClassMethods(base))
         hp = ""
@@ -1072,12 +1201,20 @@ func tcInferMethodCall(tc: TypeChecker, n: Node) -> str {
     mNormOk = true
     mExpPts = List<str>()
     hasMExpPts = false
+    mExpOffset = 1
     if preKey != "" && tc.fnParamTypes.has(preKey) {
         mpdefs = List<int>()
         if tc.fnParamDefaults.has(preKey) { mpdefs = tc.fnParamDefaults[preKey] }
         mNormOk = tc.normalizeCallArgs(n, mBasePre + "." + n.s1, tc.fnParamNames[preKey], tc.fnParamTypes[preKey], mpdefs, 1)
         mExpPts = tc.fnParamTypes[preKey]
         hasMExpPts = true
+    } else if tc.clsFields.has(mBasePre) {
+        fPreTy = tc.findClassField(mBasePre, n.s1)
+        if fPreTy != "" && upIsFnType(tc.stripOpt(fPreTy)) {
+            mExpPts = upFnParamTypes(tc.stripOpt(fPreTy))
+            hasMExpPts = true
+            mExpOffset = 0
+        }
     }
     argTypes = List<str>()
     isListLike = rt.startsWith("List<") || rt.startsWith("Array[")
@@ -1089,19 +1226,25 @@ func tcInferMethodCall(tc: TypeChecker, n: Node) -> str {
     for i in range(len(n.kids)) {
         prevH = tc.expectedFnHint
         prevTH = tc.expectedTypeHint
-        if hasMExpPts && i + 1 < len(mExpPts) {
-            if upIsFnType(tc.stripOpt(mExpPts[i + 1])) {
-                tc.expectedFnHint = tc.stripOpt(mExpPts[i + 1])
+        if hasMExpPts && i + mExpOffset < len(mExpPts) {
+            if upIsFnType(tc.stripOpt(mExpPts[i + mExpOffset])) {
+                tc.expectedFnHint = tc.stripOpt(mExpPts[i + mExpOffset])
             } else {
                 tc.expectedFnHint = ""
             }
-            tc.expectedTypeHint = mExpPts[i + 1]
+            tc.expectedTypeHint = mExpPts[i + mExpOffset]
+        } else if rt.startsWith("Map<") && m == "set" && i == 1 {
+            mvT = tc.mapValType(rt)
+            if upIsFnType(tc.stripOpt(mvT)) { tc.expectedFnHint = tc.stripOpt(mvT) }
+            tc.expectedTypeHint = mvT
         } else if isListLike && i == 0 && (m == "filter" || m == "any" || m == "all") {
             tc.expectedFnHint = "fn(" + listEt + ")->bool"
         } else if isListLike && i == 0 && m == "map" {
             tc.expectedFnHint = "fn(" + listEt + ")->?"
         } else if isListLike && i == 0 && m == "for_each" {
             tc.expectedFnHint = "fn(" + listEt + ")->nil"
+        } else if isListLike && i == 0 && m == "sort" {
+            tc.expectedFnHint = "fn(" + listEt + "," + listEt + ")->int"
         } else if isListLike && i == 1 && (m == "reduce" || m == "fold") && len(argTypes) >= 1 {
             tc.expectedFnHint = "fn(" + argTypes[0] + "," + listEt + ")->" + argTypes[0]
         } else if isUqGrp && i == 0 && (m == "sum" || m == "avg" || m == "min" || m == "max" || m == "count") {
@@ -1202,9 +1345,9 @@ func tcInferFieldIndexFlow(tc: TypeChecker, n: Node) -> str {
             }
             return "str"
         }
-        if ct == "Bytes" {
+        if ct == "Bytes" || ct == "ByteBuf" {
             if idxBase != "unknown" && !upIsIntType(idxBase) {
-                tc.addErrNode("E_TYPE_MISMATCH", "Bytes index expects int, got " + idxT, "use an integer index", tc.p.nodes[n.b])
+                tc.addErrNode("E_TYPE_MISMATCH", ct + " index expects int, got " + idxT, "use an integer index", tc.p.nodes[n.b])
             }
             return "byte"
         }
@@ -1892,7 +2035,16 @@ func tcCollectLambdaCaps(tc: TypeChecker, nid: int, bound: Map<str, int>, seen: 
     }
     if nd.kind == NodeKind.VarAssign {
         tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
-        bound[nd.s1] = 1
+        if !bound.has(nd.s1) && tc.isVarActive(nd.s1) {
+            if !seen.has(nd.s1) {
+                seen[nd.s1] = 1
+                caps.push(nd.s1)
+                capTypes.push(tc.vars[nd.s1])
+            }
+            tc.curFnMutVars[nd.s1] = 1
+        } else {
+            bound[nd.s1] = 1
+        }
         return
     }
     if nd.kind == NodeKind.Lambda {
@@ -1920,28 +2072,11 @@ func tcCollectLambdaCaps(tc: TypeChecker, nid: int, bound: Map<str, int>, seen: 
     for i in range(len(nd.kids)) { tc.collectLambdaCaps(nd.kids[i], bound, seen, caps, capTypes) }
 }
 
-func tcFindBlockReturnType(tc: TypeChecker, bid: int) -> str {
-    if bid < 0 || bid >= len(tc.p.nodes) { return "nil" }
-    nd = tc.p.nodes[bid]
-    if nd.kind == NodeKind.ReturnStmt && nd.a >= 0 {
-        return tc.inferExpr(nd.a)
-    }
-    if nd.kind == NodeKind.Block {
-        for i in range(len(nd.kids)) {
-            rt = tc.findBlockReturnType(nd.kids[i])
-            if rt != "nil" { return rt }
-        }
-    }
-    if nd.kind == NodeKind.IfStmt {
-        r1 = tc.findBlockReturnType(nd.b)
-        if r1 != "nil" { return r1 }
-        if nd.c >= 0 { return tc.findBlockReturnType(nd.c) }
-    }
-    return "nil"
-}
-
 func tcInferLambda(tc: TypeChecker, nid: int) -> str {
     nd = tc.p.nodes[nid]
+    if tc.lambdaNames.has(nid) && tc.lambdaCaps.has(nid) && nd.s2 != "" {
+        return upMakeFnType(nd.tlist, nd.s2)
+    }
     if !tc.lambdaNames.has(nid) {
         tc.lambdaNames[nid] = "__up_lam_" + str(tc.lambdaCounter)
         tc.lambdaCounter += 1
@@ -1953,6 +2088,11 @@ func tcInferLambda(tc: TypeChecker, nid: int) -> str {
         hintPts = upFnParamTypes(tc.expectedFnHint)
         hintRet = upFnRetType(tc.expectedFnHint)
     }
+    if nd.s1 == "__impl_it__" && upIsFnType(tc.expectedFnHint) && len(hintPts) == 0 {
+        nd.slist = List<str>()
+        nd.tlist = List<str>()
+    }
+    if nd.s1 == "__impl_it__" { nd.s1 = "" }
     finalPts = List<str>()
     for i in range(len(nd.slist)) {
         pt = ""
@@ -1971,12 +2111,28 @@ func tcInferLambda(tc: TypeChecker, nid: int) -> str {
     tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
     tc.lambdaCaps[nid] = caps
     tc.lambdaCapTypes[nid] = capTypes
+    lamMut = Map<str, int>()
+    for ciM in range(len(caps)) {
+        cnmM = caps[ciM]
+        if tc.curFnMutVars.has(cnmM) {
+            lamMut[cnmM] = 1
+            if !tc.funcMutCaps.has(tc.curFnName) {
+                tc.funcMutCaps[tc.curFnName] = Map<str, int>()
+            }
+            tc.funcMutCaps[tc.curFnName][cnmM] = 1
+        }
+    }
+    if len(lamMut.keys()) > 0 {
+        tc.lambdaMutCaps[nid] = lamMut
+    }
 
     # Type-check lambda body in a child scope with parameters bound
     prevRet = tc.curFnRet
     prevHint = tc.expectedFnHint
+    prevFnName = tc.curFnName
     expRet = nd.s2
     if expRet == "" && hintRet != "" && hintRet != "?" { expRet = hintRet }
+    tc.curFnName = tc.lambdaNames[nid]
     tc.curFnRet = expRet
     tc.expectedFnHint = ""
     if upIsFnType(tc.stripOpt(expRet)) { tc.expectedFnHint = tc.stripOpt(expRet) }
@@ -1990,12 +2146,13 @@ func tcInferLambda(tc: TypeChecker, nid: int) -> str {
         if inferredRet == "" { inferredRet = bt }
     } else {
         tc.checkStmt(nd.a)
-        if inferredRet == "" {
-            inferredRet = tc.findBlockReturnType(nd.a)
+        if inferredRet == "" && tc.curFnRet != "" {
+            inferredRet = tc.curFnRet
         }
     }
     if inferredRet == "" { inferredRet = "nil" }
     tc.popScope()
+    tc.curFnName = prevFnName
     tc.curFnRet = prevRet
     tc.expectedFnHint = prevHint
     nd.s2 = inferredRet
@@ -2009,6 +2166,7 @@ func tcInferExpr(tc: TypeChecker, id: int) -> str {
     if n.kind == NodeKind.IntLit { return "int" }
     if n.kind == NodeKind.FloatLit { return "float" }
     if n.kind == NodeKind.StrLit { return "str" }
+    if n.kind == NodeKind.EmbedBytes { return "Bytes" }
     if n.kind == NodeKind.BoolLit { return "bool" }
     if n.kind == NodeKind.NilLit { return "nil" }
     if n.kind == NodeKind.Ident || n.kind == NodeKind.Unary || n.kind == NodeKind.Binary {

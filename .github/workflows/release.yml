@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to package and publish (e.g. v0.3.0)'
+        description: 'Release tag to package and publish (e.g. v0.5.0)'
         required: true
-        default: 'v0.3.0'
+        default: 'v0.5.0'
 
 permissions:
   contents: write
@@ -670,6 +670,74 @@ jobs:
             Remove-Item $PfxPath -Force -ErrorAction SilentlyContinue
           }
           Get-Item $MsixPath | Select-Object Name, Length
+
+      - name: Verify unpacked MSIX layout, VCLibs manifest, and zero-Zig REPL smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ needs.build-binaries.outputs.tag }}"
+          $MsixPath = (Resolve-Path "out\up-$Tag-windows-x86_64.msix").Path
+          $MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $MakeAppx) { throw "makeappx.exe not found in Windows Kits" }
+
+          $UnpackDir = Join-Path $env:RUNNER_TEMP "up-msix-unpack"
+          if (Test-Path $UnpackDir) { Remove-Item $UnpackDir -Recurse -Force }
+          & $MakeAppx.FullName unpack /v /o /p $MsixPath /d $UnpackDir
+          if ($LASTEXITCODE -ne 0) { throw "makeappx unpack failed with exit code $LASTEXITCODE" }
+
+          $ManifestText = Get-Content (Join-Path $UnpackDir "AppxManifest.xml") -Raw
+          if ($ManifestText -notmatch "Microsoft\.VCLibs\.140\.00\.UWPDesktop") {
+            throw "MSIX AppxManifest.xml is missing Microsoft.VCLibs.140.00.UWPDesktop dependency"
+          }
+          if ($ManifestText -notmatch 'Alias="up\.exe"') {
+            throw "MSIX AppxManifest.xml is missing up.exe AppExecutionAlias"
+          }
+          foreach ($rel in @("bin\up.exe", "lib\LLVM-C.dll", "lib\lld-link.exe", "runtime\core_runtime.ll", "runtime\sysroot\windows\kernel32.lib")) {
+            if (-not (Test-Path (Join-Path $UnpackDir $rel))) {
+              throw "Missing required MSIX payload file: $rel"
+            }
+          }
+
+          $OrigPath = $env:PATH
+          $OrigRt = $env:UP_RUNTIME_DIR
+          $OrigBe = $env:UP_BACKEND
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+            Remove-Item Env:\UP_RUNTIME_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:\UP_BACKEND -ErrorAction SilentlyContinue
+            Push-Location $env:RUNNER_TEMP
+            try {
+              $UpBin = Join-Path $UnpackDir "bin\up.exe"
+              $VerOut = (& $UpBin version --verbose 2>&1) -join "`n"
+              Write-Host $VerOut
+              if ($VerOut -notmatch "libLLVM 18 in-process") {
+                throw "Expected embedded libLLVM 18 backend in MSIX payload, got: $VerOut"
+              }
+              if ($VerOut -match "zig cc") {
+                throw "MSIX payload unexpectedly fell back to zig cc: $VerOut"
+              }
+
+              $ReplInput = @("1 + 2", "xs = [10, 20, 30]", "len(xs)", '"msix".toUpper()', ":quit") -join "`n"
+              $ReplOut = ($ReplInput | & $UpBin repl 2>&1) -join "`n"
+              Write-Host $ReplOut
+              if ($LASTEXITCODE -ne 0) {
+                throw "MSIX up repl failed with exit code $LASTEXITCODE"
+              }
+              if ($ReplOut -match "zig") {
+                throw "MSIX up repl unexpectedly invoked or referenced zig: $ReplOut"
+              }
+              if ($ReplOut -notmatch "MSIX") {
+                throw "MSIX up repl did not evaluate embedded-LLVM expression: $ReplOut"
+              }
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            $env:PATH = $OrigPath
+            if ($OrigRt) { $env:UP_RUNTIME_DIR = $OrigRt } else { Remove-Item Env:\UP_RUNTIME_DIR -ErrorAction SilentlyContinue }
+            if ($OrigBe) { $env:UP_BACKEND = $OrigBe } else { Remove-Item Env:\UP_BACKEND -ErrorAction SilentlyContinue }
+            Remove-Item $UnpackDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload Windows release packages (.zip + .msi + .msix)
         uses: actions/upload-artifact@v4

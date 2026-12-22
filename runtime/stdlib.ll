@@ -23,9 +23,9 @@ declare void @regfree(ptr)
 
 ; === Stdlib struct layouts ===
 ; UpCancelToken: { atomic i64 cancelled, atomic i64 deadline_ms }
-%UpCancelToken = type { i64, i64 }
+%UpCancelToken = type { i64, i64, i64 }
 ; UpFlowGroup: { ptr flows, i64 len, i64 cap, ptr token }
-%UpFlowGroup = type { ptr, i64, i64, ptr }
+%UpFlowGroup = type { ptr, i64, i64, i64 }
 ; UpStrBuf: { ptr data, i64 len, i64 cap }
 %UpStrBuf = type { ptr, i64, i64 }
 ; UpMapEntry: { ptr key, ptr val, i64 hash, i8 state } (0=empty, 1=occupied, 2=tombstone)
@@ -687,36 +687,82 @@ ret:
 ; =====================================================================
 ; 2. CancelToken & FlowGroup (channel-propagated multi-upflow orchestration)
 ; =====================================================================
-define internal ptr @up_cancel_new() {
+define internal void @up_cancel_deinit(i64 %h) {
 entry:
-  %sc = call i32 @up_scope_current()
-  %h = call i64 @up_alloc(i32 %sc, i32 2147483631, ptr @.std_type_cancel, i64 16, ptr null, ptr null, i32 0, i32 0)
-  %p = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
-  %p0 = getelementptr %UpCancelToken, ptr %p, i32 0, i32 0
-  %p1 = getelementptr %UpCancelToken, ptr %p, i32 0, i32 1
-  store atomic i64 0, ptr %p0 seq_cst, align 8
-  store atomic i64 0, ptr %p1 seq_cst, align 8
-  ret ptr %p
+  %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
+  %tok = load ptr, ptr %box
+  %isnull = icmp eq ptr %tok, null
+  br i1 %isnull, label %done, label %dec
+dec:
+  %rcp = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 2
+  %old = atomicrmw sub ptr %rcp, i64 1 acq_rel
+  %last = icmp eq i64 %old, 1
+  br i1 %last, label %free_tok, label %done
+free_tok:
+  call void @free(ptr %tok)
+  br label %done
+done:
+  ret void
 }
 
-define internal ptr @up_cancel_trigger(ptr %tok) alwaysinline nounwind {
+define internal i64 @up_cancel_new() {
 entry:
-  %p0 = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 0
-  store atomic i64 1, ptr %p0 seq_cst, align 8
+  %p = call ptr @calloc(i64 1, i64 24)
+  %p0 = getelementptr %UpCancelToken, ptr %p, i32 0, i32 0
+  %p1 = getelementptr %UpCancelToken, ptr %p, i32 0, i32 1
+  %p2 = getelementptr %UpCancelToken, ptr %p, i32 0, i32 2
+  store atomic i64 0, ptr %p0 seq_cst, align 8
+  store atomic i64 0, ptr %p1 seq_cst, align 8
+  store atomic i64 1, ptr %p2 release, align 8
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483631, ptr @.std_type_cancel, i64 8, ptr @up_cancel_deinit, ptr null, i32 0, i32 0)
+  %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
+  store ptr %p, ptr %box
+  ret i64 %h
+}
+
+define internal ptr @up_cancel_export_raw(i64 %h) {
+entry:
+  %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
+  %tok = load ptr, ptr %box
+  %rcp = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 2
+  %old = atomicrmw add ptr %rcp, i64 1 monotonic
   ret ptr %tok
 }
 
-define internal ptr @up_cancel_after_ms(ptr %tok, i64 %ms) {
+define internal i64 @up_cancel_import_raw(ptr %tok) {
 entry:
+  %sc = call i32 @up_scope_current()
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483631, ptr @.std_type_cancel, i64 8, ptr @up_cancel_deinit, ptr null, i32 0, i32 0)
+  %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
+  store ptr %tok, ptr %box
+  ret i64 %h
+}
+
+define internal i64 @up_cancel_trigger(i64 %h) {
+entry:
+  %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
+  %tok = load ptr, ptr %box
+  %p0 = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 0
+  store atomic i64 1, ptr %p0 seq_cst, align 8
+  ret i64 %h
+}
+
+define internal i64 @up_cancel_after_ms(i64 %h, i64 %ms) {
+entry:
+  %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
+  %tok = load ptr, ptr %box
   %now = call i64 @up_clock_ms()
   %dl = add i64 %now, %ms
   %p1 = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 1
   store atomic i64 %dl, ptr %p1 seq_cst, align 8
-  ret ptr %tok
+  ret i64 %h
 }
 
-define internal i1 @up_cancel_is_cancelled(ptr %tok) {
+define internal i1 @up_cancel_is_cancelled(i64 %h) {
 entry:
+  %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
+  %tok = load ptr, ptr %box
   %p0 = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 0
   %v = load atomic i64, ptr %p0 seq_cst, align 8
   %c = icmp ne i64 %v, 0
@@ -739,6 +785,14 @@ ret_false:
   ret i1 false
 }
 
+define internal void @up_fgroup_visit(ptr %pay, ptr %hcb, ptr %scb, ptr %ctx) {
+entry:
+  %tkp = getelementptr %UpFlowGroup, ptr %pay, i32 0, i32 3
+  %tok = load i64, ptr %tkp
+  call void %hcb(i64 %tok, ptr %ctx)
+  ret void
+}
+
 define internal void @up_fgroup_deinit(i64 %h) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483630, i32 0, i32 0)
@@ -751,9 +805,10 @@ entry:
 
 define internal i64 @up_fgroup_new() {
 entry:
-  %tok = call ptr @up_cancel_new()
+  %tok = call i64 @up_cancel_new()
+  call void @up_mark_shared(i64 %tok)
   %sc = call i32 @up_scope_current()
-  %h = call i64 @up_alloc(i32 %sc, i32 2147483630, ptr @.std_type_fgroup, i64 32, ptr @up_fgroup_deinit, ptr null, i32 0, i32 0)
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483630, ptr @.std_type_fgroup, i64 32, ptr @up_fgroup_deinit, ptr @up_fgroup_visit, i32 0, i32 0)
   %p = call ptr @up_deref(i64 %h, i32 2147483630, i32 0, i32 0)
   %p0 = getelementptr %UpFlowGroup, ptr %p, i32 0, i32 0
   %p1 = getelementptr %UpFlowGroup, ptr %p, i32 0, i32 1
@@ -762,7 +817,7 @@ entry:
   store ptr null, ptr %p0
   store i64 0, ptr %p1
   store i64 0, ptr %p2
-  store ptr %tok, ptr %p3
+  store i64 %tok, ptr %p3
   ret i64 %h
 }
 
@@ -844,7 +899,10 @@ scan_body:
   %t = load ptr, ptr %tp
   %jp = getelementptr %UpTaskBase, ptr %t, i32 0, i32 1
   %j = load i8, ptr %jp
-  %unjoined = icmp eq i8 %j, 0
+  %is_j1 = icmp eq i8 %j, 1
+  %is_j2 = icmp eq i8 %j, 2
+  %already = or i1 %is_j1, %is_j2
+  %unjoined = xor i1 %already, true
   br i1 %unjoined, label %chk_done, label %scan_skip
 chk_done:
   %is_d = call i1 @up_task_is_done(ptr %t)
@@ -875,24 +933,24 @@ define internal i64 @up_fgroup_cancel(i64 %h) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483630, i32 0, i32 0)
   %tkp = getelementptr %UpFlowGroup, ptr %p, i32 0, i32 3
-  %tok = load ptr, ptr %tkp
-  %r = call ptr @up_cancel_trigger(ptr %tok)
+  %tok = load i64, ptr %tkp
+  %r = call i64 @up_cancel_trigger(i64 %tok)
   ret i64 %h
 }
 
-define internal ptr @up_fgroup_token(i64 %h) {
+define internal i64 @up_fgroup_token(i64 %h) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483630, i32 0, i32 0)
   %tkp = getelementptr %UpFlowGroup, ptr %p, i32 0, i32 3
-  %tok = load ptr, ptr %tkp
-  ret ptr %tok
+  %tok = load i64, ptr %tkp
+  ret i64 %tok
 }
 
-define internal ptr @up_fgroup_chan(i64 %h, i64 %cap) {
+define internal i64 @up_fgroup_chan(i64 %h, i64 %cap) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483630, i32 0, i32 0)
-  %ch = call ptr @up_chan_new(i64 %cap)
-  ret ptr %ch
+  %ch = call i64 @up_chan_new(i64 %cap)
+  ret i64 %ch
 }
 
 define internal i64 @up_fgroup_count(i64 %h) {
@@ -921,7 +979,9 @@ body:
   %t = load ptr, ptr %tp
   %jp = getelementptr %UpTaskBase, ptr %t, i32 0, i32 1
   %j = load i8, ptr %jp
-  %is_j = icmp ne i8 %j, 0
+  %is_j1 = icmp eq i8 %j, 1
+  %is_j2 = icmp eq i8 %j, 2
+  %is_j = or i1 %is_j1, %is_j2
   %is_d = call i1 @up_task_is_done(ptr %t)
   %fin = or i1 %is_j, %is_d
   %add = zext i1 %fin to i64
@@ -2027,4 +2087,1049 @@ do_call:
   %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
   ret ptr %out
 }
+
+; =====================================================================
+; 12. Extended File, IO, and Safe Subprocess APIs (v0.5.0)
+; =====================================================================
+declare i32 @chmod(ptr, i32)
+declare i32 @symlink(ptr, ptr)
+declare i64 @readlink(ptr, ptr, i64)
+declare i32 @rmdir(ptr)
+declare i32 @execvp(ptr, ptr)
+declare i32 @setpgid(i32, i32)
+declare i32 @pipe(ptr)
+declare i32 @dup2(i32, i32)
+declare i32 @chdir(ptr)
+declare i32 @fork()
+declare i32 @kill(i32, i32)
+declare i32 @waitpid(i32, ptr, i32)
+declare i32 @poll(ptr, i64, i32)
+declare void @_exit(i32) noreturn
+
+@.std_mode_rb2 = private unnamed_addr constant [3 x i8] c"rb\00", align 1
+@.std_mode_wb2 = private unnamed_addr constant [3 x i8] c"wb\00", align 1
+@.std_type_procres = private unnamed_addr constant [14 x i8] c"ProcessResult\00", align 1
+@.std_type_childproc = private unnamed_addr constant [13 x i8] c"ChildProcess\00", align 1
+
+%UpProcRes = type { i64, ptr, ptr, i8 }
+%UpChildProc = type { i32, i32, i32, i32, i8, i64 }
+%UpProcPollFd = type { i32, i16, i16 }
+
+define internal i1 @up_fs_rmdir(ptr %path) {
+entry:
+  %rc = call i32 @rmdir(ptr %path)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
+}
+
+define internal i1 @up_file_is_file(ptr %path) {
+entry:
+  %ex = call i1 @up_fs_exists(ptr %path)
+  br i1 %ex, label %chk_dir, label %ret_f
+chk_dir:
+  %isdir = call i1 @up_fs_is_dir(ptr %path)
+  %isfile = xor i1 %isdir, true
+  ret i1 %isfile
+ret_f:
+  ret i1 false
+}
+
+define internal i1 @up_file_chmod(ptr %path, i64 %mode) {
+entry:
+  %m32 = trunc i64 %mode to i32
+  %rc = call i32 @chmod(ptr %path, i32 %m32)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
+}
+
+define internal i1 @up_file_symlink(ptr %target, ptr %linkp) {
+entry:
+  %rc = call i32 @symlink(ptr %target, ptr %linkp)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
+}
+
+define internal ptr @up_file_read_link(ptr %path) {
+entry:
+  %buf = alloca [4096 x i8], align 1
+  %n = call i64 @readlink(ptr %path, ptr %buf, i64 4095)
+  %ok = icmp sge i64 %n, 0
+  br i1 %ok, label %got, label %emp
+got:
+  %res = call ptr @up_str_copy_scope(ptr %buf, i64 %n)
+  ret ptr %res
+emp:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
+}
+
+define internal i1 @up_file_is_symlink(ptr %path) {
+entry:
+  %buf = alloca [16 x i8], align 1
+  %n = call i64 @readlink(ptr %path, ptr %buf, i64 15)
+  %ok = icmp sge i64 %n, 0
+  ret i1 %ok
+}
+
+define internal i1 @up_file_copy(ptr %src, ptr %dst) {
+entry:
+  %f1 = call ptr @fopen(ptr %src, ptr @.std_mode_rb2)
+  %bad1 = icmp eq ptr %f1, null
+  br i1 %bad1, label %ret_f, label %open_dst
+open_dst:
+  %f2 = call ptr @fopen(ptr %dst, ptr @.std_mode_wb2)
+  %bad2 = icmp eq ptr %f2, null
+  br i1 %bad2, label %close1_f, label %copy_init
+close1_f:
+  %c0 = call i32 @fclose(ptr %f1)
+  ret i1 false
+copy_init:
+  %buf = alloca [16384 x i8], align 8
+  br label %cloop
+cloop:
+  %got = call i64 @fread(ptr %buf, i64 1, i64 16384, ptr %f1)
+  %has = icmp ugt i64 %got, 0
+  br i1 %has, label %cwrite, label %cdone
+cwrite:
+  %wr = call i64 @fwrite(ptr %buf, i64 1, i64 %got, ptr %f2)
+  %okw = icmp eq i64 %wr, %got
+  br i1 %okw, label %cloop, label %cfail
+cfail:
+  %cf1 = call i32 @fclose(ptr %f1)
+  %cf2 = call i32 @fclose(ptr %f2)
+  ret i1 false
+cdone:
+  %cd1 = call i32 @fclose(ptr %f1)
+  %cd2 = call i32 @fclose(ptr %f2)
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal ptr @up_io_read_all() {
+entry:
+  %buf = alloca %UpStrBuf, align 8
+  %bp0 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
+  %bp1 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
+  %bp2 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
+  store ptr null, ptr %bp0
+  store i64 0, ptr %bp1
+  store i64 0, ptr %bp2
+  %chunk = alloca [4096 x i8], align 8
+  br label %rloop
+rloop:
+  %n = call i64 @read(i32 0, ptr %chunk, i64 4096)
+  %got = icmp sgt i64 %n, 0
+  br i1 %got, label %radd, label %rdone
+radd:
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr %chunk, i64 %n)
+  br label %rloop
+rdone:
+  %d = load ptr, ptr %bp0
+  %l = load i64, ptr %bp1
+  %has = icmp ne ptr %d, null
+  %src = select i1 %has, ptr %d, ptr @.rt_str_empty
+  %out = call ptr @up_str_copy_scope(ptr %src, i64 %l)
+  call void @free(ptr %d)
+  ret ptr %out
+}
+
+define internal i64 @up_io_read_all_bytes() {
+entry:
+  %buf = alloca %UpStrBuf, align 8
+  %bp0 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
+  %bp1 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
+  %bp2 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
+  store ptr null, ptr %bp0
+  store i64 0, ptr %bp1
+  store i64 0, ptr %bp2
+  %chunk = alloca [4096 x i8], align 8
+  br label %rloop
+rloop:
+  %n = call i64 @read(i32 0, ptr %chunk, i64 4096)
+  %got = icmp sgt i64 %n, 0
+  br i1 %got, label %radd, label %rdone
+radd:
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr %chunk, i64 %n)
+  br label %rloop
+rdone:
+  %d = load ptr, ptr %bp0
+  %l = load i64, ptr %bp1
+  %has = icmp ne ptr %d, null
+  %src = select i1 %has, ptr %d, ptr @.rt_str_empty
+  %out = call i64 @up_bytes_from_static(ptr %src, i64 %l)
+  call void @free(ptr %d)
+  ret i64 %out
+}
+
+define internal i64 @up_io_read_exact(i64 %want) {
+entry:
+  %pos = icmp sgt i64 %want, 0
+  br i1 %pos, label %do_alloc, label %ret0
+ret0:
+  %h0 = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %h0
+do_alloc:
+  %tmp = call ptr @malloc(i64 %want)
+  br label %rloop
+rloop:
+  %off = phi i64 [ 0, %do_alloc ], [ %off2, %rcont ]
+  %done = icmp sge i64 %off, %want
+  br i1 %done, label %fin, label %rstep
+rstep:
+  %rem = sub i64 %want, %off
+  %dst = getelementptr i8, ptr %tmp, i64 %off
+  %got = call i64 @read(i32 0, ptr %dst, i64 %rem)
+  %ok = icmp sgt i64 %got, 0
+  br i1 %ok, label %rcont, label %fin
+rcont:
+  %off2 = add i64 %off, %got
+  br label %rloop
+fin:
+  %bh = call i64 @up_bytes_from_static(ptr %tmp, i64 %off)
+  call void @free(ptr %tmp)
+  ret i64 %bh
+}
+
+define internal i64 @up_io_write_bytes(i64 %bh) {
+entry:
+  call void @up_stdout_flush()
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  br label %wloop
+wloop:
+  %off = phi i64 [ 0, %entry ], [ %off2, %wcont ]
+  %done = icmp sge i64 %off, %n
+  br i1 %done, label %fin, label %wstep
+wstep:
+  %rem = sub i64 %n, %off
+  %src = getelementptr i8, ptr %d, i64 %off
+  %w = call i64 @write(i32 1, ptr %src, i64 %rem)
+  %ok = icmp sgt i64 %w, 0
+  br i1 %ok, label %wcont, label %fin
+wcont:
+  %off2 = add i64 %off, %w
+  br label %wloop
+fin:
+  ret i64 %off
+}
+
+define internal void @up_proc_res_deinit(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483611, i32 0, i32 0)
+  %p1 = getelementptr %UpProcRes, ptr %r, i32 0, i32 1
+  %p2 = getelementptr %UpProcRes, ptr %r, i32 0, i32 2
+  %s1 = load ptr, ptr %p1
+  %s2 = load ptr, ptr %p2
+  call void @free(ptr %s1)
+  call void @free(ptr %s2)
+  ret void
+}
+
+define internal i64 @up_proc_res_alloc(i64 %code, ptr %out_raw, i64 %out_len, ptr %err_raw, i64 %err_len, i8 %timed_out) {
+entry:
+  %has_o = icmp ne ptr %out_raw, null
+  %src_o = select i1 %has_o, ptr %out_raw, ptr @.rt_str_empty
+  %osz = add i64 %out_len, 1
+  %obuf = call ptr @malloc(i64 %osz)
+  %ho = icmp sgt i64 %out_len, 0
+  br i1 %ho, label %cp_o, label %nul_o
+cp_o:
+  %mco = call ptr @memcpy(ptr %obuf, ptr %src_o, i64 %out_len)
+  br label %nul_o
+nul_o:
+  %oz = getelementptr i8, ptr %obuf, i64 %out_len
+  store i8 0, ptr %oz
+  %has_e = icmp ne ptr %err_raw, null
+  %src_e = select i1 %has_e, ptr %err_raw, ptr @.rt_str_empty
+  %esz = add i64 %err_len, 1
+  %ebuf = call ptr @malloc(i64 %esz)
+  %he = icmp sgt i64 %err_len, 0
+  br i1 %he, label %cp_e, label %nul_e
+cp_e:
+  %mce = call ptr @memcpy(ptr %ebuf, ptr %src_e, i64 %err_len)
+  br label %nul_e
+nul_e:
+  %ez = getelementptr i8, ptr %ebuf, i64 %err_len
+  store i8 0, ptr %ez
+  %sc = call i32 @up_scope_current()
+  %szp = getelementptr %UpProcRes, ptr null, i32 1
+  %sz = ptrtoint ptr %szp to i64
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483611, ptr @.std_type_procres, i64 %sz, ptr @up_proc_res_deinit, ptr null, i32 0, i32 0)
+  %pr = call ptr @up_deref(i64 %h, i32 2147483611, i32 0, i32 0)
+  %f0 = getelementptr %UpProcRes, ptr %pr, i32 0, i32 0
+  %f1 = getelementptr %UpProcRes, ptr %pr, i32 0, i32 1
+  %f2 = getelementptr %UpProcRes, ptr %pr, i32 0, i32 2
+  %f3 = getelementptr %UpProcRes, ptr %pr, i32 0, i32 3
+  store i64 %code, ptr %f0
+  store ptr %obuf, ptr %f1
+  store ptr %ebuf, ptr %f2
+  store i8 %timed_out, ptr %f3
+  ret i64 %h
+}
+
+define internal i64 @up_proc_res_code(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483611, i32 0, i32 0)
+  %p = getelementptr %UpProcRes, ptr %r, i32 0, i32 0
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define internal ptr @up_proc_res_stdout(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483611, i32 0, i32 0)
+  %p = getelementptr %UpProcRes, ptr %r, i32 0, i32 1
+  %s = load ptr, ptr %p
+  %n = call i64 @strlen(ptr %s)
+  %out = call ptr @up_str_copy_scope(ptr %s, i64 %n)
+  ret ptr %out
+}
+
+define internal ptr @up_proc_res_stderr(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483611, i32 0, i32 0)
+  %p = getelementptr %UpProcRes, ptr %r, i32 0, i32 2
+  %s = load ptr, ptr %p
+  %n = call i64 @strlen(ptr %s)
+  %out = call ptr @up_str_copy_scope(ptr %s, i64 %n)
+  ret ptr %out
+}
+
+define internal i1 @up_proc_res_timed_out(i64 %h) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483611, i32 0, i32 0)
+  %p = getelementptr %UpProcRes, ptr %r, i32 0, i32 3
+  %v = load i8, ptr %p
+  %b = icmp ne i8 %v, 0
+  ret i1 %b
+}
+
+define internal i1 @up_proc_res_ok(i64 %h) {
+entry:
+  %c = call i64 @up_proc_res_code(i64 %h)
+  %to = call i1 @up_proc_res_timed_out(i64 %h)
+  %c0 = icmp eq i64 %c, 0
+  %nto = xor i1 %to, true
+  %ok = and i1 %c0, %nto
+  ret i1 %ok
+}
+
+define internal ptr @up_proc_build_argv(i64 %argv_list_h) {
+entry:
+  %lp = call ptr @up_deref(i64 %argv_list_h, i32 2147483647, i32 0, i32 0)
+  %dp = getelementptr %UpList, ptr %lp, i32 0, i32 0
+  %np = getelementptr %UpList, ptr %lp, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %n = load i64, ptr %np
+  %sz = add i64 %n, 1
+  %bytes = shl i64 %sz, 3
+  %arr = call ptr @malloc(i64 %bytes)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %fin, label %body
+body:
+  %sp = getelementptr ptr, ptr %data, i64 %i
+  %s = load ptr, ptr %sp
+  %dst = getelementptr ptr, ptr %arr, i64 %i
+  store ptr %s, ptr %dst
+  %ni = add i64 %i, 1
+  br label %loop
+fin:
+  %term = getelementptr ptr, ptr %arr, i64 %n
+  store ptr null, ptr %term
+  ret ptr %arr
+}
+
+define internal i32 @up_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out) {
+entry:
+  %in_p = alloca [2 x i32], align 4
+  %out_p = alloca [2 x i32], align 4
+  %err_p = alloca [2 x i32], align 4
+  %r1 = call i32 @pipe(ptr %in_p)
+  %b1 = icmp ne i32 %r1, 0
+  br i1 %b1, label %fail_ret, label %mk_p2
+mk_p2:
+  %r2 = call i32 @pipe(ptr %out_p)
+  %b2 = icmp ne i32 %r2, 0
+  br i1 %b2, label %fail_p1, label %mk_p3
+mk_p3:
+  %r3 = call i32 @pipe(ptr %err_p)
+  %b3 = icmp ne i32 %r3, 0
+  br i1 %b3, label %fail_p2, label %do_fork
+fail_p2:
+  %fo0 = load i32, ptr %out_p
+  %fo1p = getelementptr [2 x i32], ptr %out_p, i64 0, i64 1
+  %fo1 = load i32, ptr %fo1p
+  %fco0 = call i32 @close(i32 %fo0)
+  %fco1 = call i32 @close(i32 %fo1)
+  br label %fail_p1
+fail_p1:
+  %fi0 = load i32, ptr %in_p
+  %fi1p = getelementptr [2 x i32], ptr %in_p, i64 0, i64 1
+  %fi1 = load i32, ptr %fi1p
+  %fci0 = call i32 @close(i32 %fi0)
+  %fci1 = call i32 @close(i32 %fi1)
+  br label %fail_ret
+fail_ret:
+  ret i32 -1
+do_fork:
+  %in_r = load i32, ptr %in_p
+  %in_w_p = getelementptr [2 x i32], ptr %in_p, i64 0, i64 1
+  %in_w = load i32, ptr %in_w_p
+  %out_r = load i32, ptr %out_p
+  %out_w_p = getelementptr [2 x i32], ptr %out_p, i64 0, i64 1
+  %out_w = load i32, ptr %out_w_p
+  %err_r = load i32, ptr %err_p
+  %err_w_p = getelementptr [2 x i32], ptr %err_p, i64 0, i64 1
+  %err_w = load i32, ptr %err_w_p
+  call void @up_stdout_flush()
+  %pid = call i32 @fork()
+  %is_child = icmp eq i32 %pid, 0
+  br i1 %is_child, label %child, label %chk_fork
+child:
+  %pg = call i32 @setpgid(i32 0, i32 0)
+  %d0 = call i32 @dup2(i32 %in_r, i32 0)
+  %d1 = call i32 @dup2(i32 %out_w, i32 1)
+  %d2 = call i32 @dup2(i32 %err_w, i32 2)
+  %c1 = call i32 @close(i32 %in_r)
+  %c2 = call i32 @close(i32 %in_w)
+  %c3 = call i32 @close(i32 %out_r)
+  %c4 = call i32 @close(i32 %out_w)
+  %c5 = call i32 @close(i32 %err_r)
+  %c6 = call i32 @close(i32 %err_w)
+  %has_cwd = icmp ne ptr %cwd, null
+  br i1 %has_cwd, label %chk_cwd_len, label %do_exec
+chk_cwd_len:
+  %cw0 = load i8, ptr %cwd
+  %cw_nz = icmp ne i8 %cw0, 0
+  br i1 %cw_nz, label %do_chdir, label %do_exec
+do_chdir:
+  %chrc = call i32 @chdir(ptr %cwd)
+  %chbad = icmp ne i32 %chrc, 0
+  br i1 %chbad, label %child_fail, label %do_exec
+do_exec:
+  %cmd0 = load ptr, ptr %argv_arr
+  %erc = call i32 @execvp(ptr %cmd0, ptr %argv_arr)
+  br label %child_fail
+child_fail:
+  call void @_exit(i32 127)
+  unreachable
+chk_fork:
+  %pc1 = call i32 @close(i32 %in_r)
+  %pc2 = call i32 @close(i32 %out_w)
+  %pc3 = call i32 @close(i32 %err_w)
+  %fork_ok = icmp sgt i32 %pid, 0
+  br i1 %fork_ok, label %save_fds, label %fork_err
+fork_err:
+  %fe1 = call i32 @close(i32 %in_w)
+  %fe2 = call i32 @close(i32 %out_r)
+  %fe3 = call i32 @close(i32 %err_r)
+  ret i32 -1
+save_fds:
+  %fd0p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 0
+  %fd1p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 1
+  %fd2p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 2
+  store i32 %in_w, ptr %fd0p
+  store i32 %out_r, ptr %fd1p
+  store i32 %err_r, ptr %fd2p
+  ret i32 %pid
+}
+
+define internal i64 @up_proc_run(i64 %argv_h, ptr %cwd, ptr %stdin_s, i64 %timeout_ms) {
+entry:
+  %lp = call ptr @up_deref(i64 %argv_h, i32 2147483647, i32 0, i32 0)
+  %np = getelementptr %UpList, ptr %lp, i32 0, i32 1
+  %argc = load i64, ptr %np
+  %empty_a = icmp sle i64 %argc, 0
+  br i1 %empty_a, label %fail_early, label %do_spawn
+fail_early:
+  %ef = call i64 @up_proc_res_alloc(i64 -1, ptr null, i64 0, ptr null, i64 0, i8 0)
+  ret i64 %ef
+do_spawn:
+  %fds_out = alloca [3 x i32], align 4
+  %argv_arr = call ptr @up_proc_build_argv(i64 %argv_h)
+  %pid = call i32 @up_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out)
+  call void @free(ptr %argv_arr)
+  %fork_bad = icmp sle i32 %pid, 0
+  br i1 %fork_bad, label %fail_early, label %parent
+parent:
+  %fd0p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 0
+  %fd1p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 1
+  %fd2p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 2
+  %in_w = load i32, ptr %fd0p
+  %out_r = load i32, ptr %fd1p
+  %err_r = load i32, ptr %fd2p
+  %obuf = alloca %UpStrBuf, align 8
+  %ebuf = alloca %UpStrBuf, align 8
+  %ob0 = getelementptr %UpStrBuf, ptr %obuf, i32 0, i32 0
+  %ob1 = getelementptr %UpStrBuf, ptr %obuf, i32 0, i32 1
+  %ob2 = getelementptr %UpStrBuf, ptr %obuf, i32 0, i32 2
+  store ptr null, ptr %ob0
+  store i64 0, ptr %ob1
+  store i64 0, ptr %ob2
+  %eb0 = getelementptr %UpStrBuf, ptr %ebuf, i32 0, i32 0
+  %eb1 = getelementptr %UpStrBuf, ptr %ebuf, i32 0, i32 1
+  %eb2 = getelementptr %UpStrBuf, ptr %ebuf, i32 0, i32 2
+  store ptr null, ptr %eb0
+  store i64 0, ptr %eb1
+  store i64 0, ptr %eb2
+  %chunk = alloca [4096 x i8], align 8
+  %pfds = alloca [3 x %UpProcPollFd], align 4
+  %has_to = icmp sgt i64 %timeout_ms, 0
+  %now0 = call i64 @up_time_now_ms()
+  %deadline = add i64 %now0, %timeout_ms
+  %open_o_p = alloca i8, align 1
+  %open_e_p = alloca i8, align 1
+  %open_i_p = alloca i8, align 1
+  %inoff_p = alloca i64, align 8
+  %inlen_p = alloca i64, align 8
+  %to_flag_p = alloca i8, align 1
+  store i8 1, ptr %open_o_p
+  store i8 1, ptr %open_e_p
+  store i64 0, ptr %inoff_p
+  store i8 0, ptr %to_flag_p
+  %has_in = icmp ne ptr %stdin_s, null
+  br i1 %has_in, label %chk_in_len, label %close_in_now
+chk_in_len:
+  %in_len0 = call i64 @strlen(ptr %stdin_s)
+  store i64 %in_len0, ptr %inlen_p
+  %in_pos = icmp sgt i64 %in_len0, 0
+  br i1 %in_pos, label %keep_in_open, label %close_in_now
+keep_in_open:
+  store i8 1, ptr %open_i_p
+  br label %ploop
+close_in_now:
+  store i64 0, ptr %inlen_p
+  store i8 0, ptr %open_i_p
+  %pc4 = call i32 @close(i32 %in_w)
+  br label %ploop
+ploop:
+  %oo = load i8, ptr %open_o_p
+  %oe = load i8, ptr %open_e_p
+  %oi = load i8, ptr %open_i_p
+  %any_oe = or i8 %oo, %oe
+  %any_open = or i8 %any_oe, %oi
+  %all_closed = icmp eq i8 %any_open, 0
+  br i1 %all_closed, label %pdone, label %prep_poll
+prep_poll:
+  %pfd0 = getelementptr [3 x %UpProcPollFd], ptr %pfds, i64 0, i64 0
+  %pfd1 = getelementptr [3 x %UpProcPollFd], ptr %pfds, i64 0, i64 1
+  %pfd2 = getelementptr [3 x %UpProcPollFd], ptr %pfds, i64 0, i64 2
+  %oo_b = icmp ne i8 %oo, 0
+  %oe_b = icmp ne i8 %oe, 0
+  %oi_b = icmp ne i8 %oi, 0
+  %fd0_v = select i1 %oo_b, i32 %out_r, i32 -1
+  %fd1_v = select i1 %oe_b, i32 %err_r, i32 -1
+  %fd2_v = select i1 %oi_b, i32 %in_w, i32 -1
+  %p0_fd = getelementptr %UpProcPollFd, ptr %pfd0, i32 0, i32 0
+  %p0_ev = getelementptr %UpProcPollFd, ptr %pfd0, i32 0, i32 1
+  %p0_rv = getelementptr %UpProcPollFd, ptr %pfd0, i32 0, i32 2
+  store i32 %fd0_v, ptr %p0_fd
+  store i16 1, ptr %p0_ev
+  store i16 0, ptr %p0_rv
+  %p1_fd = getelementptr %UpProcPollFd, ptr %pfd1, i32 0, i32 0
+  %p1_ev = getelementptr %UpProcPollFd, ptr %pfd1, i32 0, i32 1
+  %p1_rv = getelementptr %UpProcPollFd, ptr %pfd1, i32 0, i32 2
+  store i32 %fd1_v, ptr %p1_fd
+  store i16 1, ptr %p1_ev
+  store i16 0, ptr %p1_rv
+  %p2_fd = getelementptr %UpProcPollFd, ptr %pfd2, i32 0, i32 0
+  %p2_ev = getelementptr %UpProcPollFd, ptr %pfd2, i32 0, i32 1
+  %p2_rv = getelementptr %UpProcPollFd, ptr %pfd2, i32 0, i32 2
+  store i32 %fd2_v, ptr %p2_fd
+  store i16 4, ptr %p2_ev
+  store i16 0, ptr %p2_rv
+  br i1 %has_to, label %calc_to, label %do_poll_inf
+calc_to:
+  %now1 = call i64 @up_time_now_ms()
+  %rem_ms = sub i64 %deadline, %now1
+  %expired = icmp sle i64 %rem_ms, 0
+  br i1 %expired, label %on_timeout, label %clamp_to
+clamp_to:
+  %gt_max = icmp sgt i64 %rem_ms, 1000
+  %wait64 = select i1 %gt_max, i64 1000, i64 %rem_ms
+  %wait32 = trunc i64 %wait64 to i32
+  br label %call_poll
+do_poll_inf:
+  br label %call_poll
+call_poll:
+  %p_to = phi i32 [ %wait32, %clamp_to ], [ -1, %do_poll_inf ]
+  %prc = call i32 @poll(ptr %pfds, i64 3, i32 %p_to)
+  %p_err = icmp slt i32 %prc, 0
+  br i1 %p_err, label %pdone, label %chk_p_zero
+chk_p_zero:
+  %p_zero = icmp eq i32 %prc, 0
+  br i1 %p_zero, label %ploop, label %chk_in
+chk_in:
+  %rv2 = load i16, ptr %p2_rv
+  %r2_ready = icmp ne i16 %rv2, 0
+  br i1 %r2_ready, label %write_in, label %chk_out
+write_in:
+  %r2_bad = and i16 %rv2, 24
+  %r2_err = icmp ne i16 %r2_bad, 0
+  br i1 %r2_err, label %close_in_f, label %write_in_go
+write_in_go:
+  %cur_io = load i64, ptr %inoff_p
+  %tot_il = load i64, ptr %inlen_p
+  %in_rem = sub i64 %tot_il, %cur_io
+  %in_gt = icmp sgt i64 %in_rem, 4096
+  %in_step = select i1 %in_gt, i64 4096, i64 %in_rem
+  %in_src = getelementptr i8, ptr %stdin_s, i64 %cur_io
+  %in_wr = call i64 @write(i32 %in_w, ptr %in_src, i64 %in_step)
+  %in_ok = icmp sgt i64 %in_wr, 0
+  br i1 %in_ok, label %adv_in, label %close_in_f
+adv_in:
+  %next_io = add i64 %cur_io, %in_wr
+  store i64 %next_io, ptr %inoff_p
+  %in_fin = icmp sge i64 %next_io, %tot_il
+  br i1 %in_fin, label %close_in_f, label %chk_out
+close_in_f:
+  store i8 0, ptr %open_i_p
+  %cli_f = call i32 @close(i32 %in_w)
+  br label %chk_out
+on_timeout:
+  store i8 1, ptr %to_flag_p
+  %neg_pid = sub i32 0, %pid
+  %k1 = call i32 @kill(i32 %neg_pid, i32 9)
+  %k2 = call i32 @kill(i32 %pid, i32 9)
+  br label %pdone
+chk_out:
+  %rv0 = load i16, ptr %p0_rv
+  %r0_ready = icmp ne i16 %rv0, 0
+  br i1 %r0_ready, label %read_out, label %chk_err
+read_out:
+  %no = call i64 @read(i32 %out_r, ptr %chunk, i64 4096)
+  %no_pos = icmp sgt i64 %no, 0
+  br i1 %no_pos, label %add_out, label %close_out_f
+add_out:
+  call void @up_rawbuf_append_bytes(ptr %obuf, ptr %chunk, i64 %no)
+  br label %chk_err
+close_out_f:
+  store i8 0, ptr %open_o_p
+  br label %chk_err
+chk_err:
+  %rv1 = load i16, ptr %p1_rv
+  %r1_ready = icmp ne i16 %rv1, 0
+  br i1 %r1_ready, label %read_err, label %ploop
+read_err:
+  %ne = call i64 @read(i32 %err_r, ptr %chunk, i64 4096)
+  %ne_pos = icmp sgt i64 %ne, 0
+  br i1 %ne_pos, label %add_err, label %close_err_f
+add_err:
+  call void @up_rawbuf_append_bytes(ptr %ebuf, ptr %chunk, i64 %ne)
+  br label %ploop
+close_err_f:
+  store i8 0, ptr %open_e_p
+  br label %ploop
+pdone:
+  %oi_end = load i8, ptr %open_i_p
+  %oi_still = icmp ne i8 %oi_end, 0
+  br i1 %oi_still, label %close_in_end, label %close_oe
+close_in_end:
+  %cli_e = call i32 @close(i32 %in_w)
+  br label %close_oe
+close_oe:
+  %clo = call i32 @close(i32 %out_r)
+  %cle = call i32 @close(i32 %err_r)
+  %st_p = alloca i32, align 4
+  store i32 0, ptr %st_p
+  %wrc = call i32 @waitpid(i32 %pid, ptr %st_p, i32 0)
+  %st = load i32, ptr %st_p
+  %sig = and i32 %st, 127
+  %exited = icmp eq i32 %sig, 0
+  %sh = lshr i32 %st, 8
+  %ec32 = and i32 %sh, 255
+  %sc32 = add i32 %sig, 128
+  %code32 = select i1 %exited, i32 %ec32, i32 %sc32
+  %to_v = load i8, ptr %to_flag_p
+  %is_to = icmp ne i8 %to_v, 0
+  %fcode32 = select i1 %is_to, i32 124, i32 %code32
+  %code64 = sext i32 %fcode32 to i64
+  %od = load ptr, ptr %ob0
+  %ol = load i64, ptr %ob1
+  %ed = load ptr, ptr %eb0
+  %el = load i64, ptr %eb1
+  %res = call i64 @up_proc_res_alloc(i64 %code64, ptr %od, i64 %ol, ptr %ed, i64 %el, i8 %to_v)
+  call void @free(ptr %od)
+  call void @free(ptr %ed)
+  ret i64 %res
+}
+
+define internal void @up_child_proc_close_fds(ptr %cp) {
+entry:
+  %p1 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 1
+  %p2 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 2
+  %p3 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 3
+  %f1 = load i32, ptr %p1
+  %f2 = load i32, ptr %p2
+  %f3 = load i32, ptr %p3
+  %o1 = icmp sge i32 %f1, 0
+  br i1 %o1, label %c1, label %k2
+c1:
+  %r1 = call i32 @close(i32 %f1)
+  store i32 -1, ptr %p1
+  br label %k2
+k2:
+  %o2 = icmp sge i32 %f2, 0
+  br i1 %o2, label %c2, label %k3
+c2:
+  %r2 = call i32 @close(i32 %f2)
+  store i32 -1, ptr %p2
+  br label %k3
+k3:
+  %o3 = icmp sge i32 %f3, 0
+  br i1 %o3, label %c3, label %done
+c3:
+  %r3 = call i32 @close(i32 %f3)
+  store i32 -1, ptr %p3
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_child_proc_deinit(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  call void @up_child_proc_close_fds(ptr %cp)
+  %pp = getelementptr %UpChildProc, ptr %cp, i32 0, i32 0
+  %wp = getelementptr %UpChildProc, ptr %cp, i32 0, i32 4
+  %pid = load i32, ptr %pp
+  %w = load i8, ptr %wp
+  %need = icmp eq i8 %w, 0
+  %valid = icmp sgt i32 %pid, 0
+  %both = and i1 %need, %valid
+  br i1 %both, label %reap, label %done
+reap:
+  %st = alloca i32, align 4
+  %wr = call i32 @waitpid(i32 %pid, ptr %st, i32 1)
+  %reaped = icmp ne i32 %wr, 0
+  br i1 %reaped, label %mark_reaped, label %done
+mark_reaped:
+  store i8 1, ptr %wp
+  br label %done
+done:
+  ret void
+}
+
+define internal i64 @up_proc_spawn(i64 %argv_h, ptr %cwd) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %szp = getelementptr %UpChildProc, ptr null, i32 1
+  %sz = ptrtoint ptr %szp to i64
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483610, ptr @.std_type_childproc, i64 %sz, ptr @up_child_proc_deinit, ptr null, i32 0, i32 0)
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p0 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 0
+  %p1 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 1
+  %p2 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 2
+  %p3 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 3
+  %p4 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 4
+  %p5 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 5
+  store i32 -1, ptr %p0
+  store i32 -1, ptr %p1
+  store i32 -1, ptr %p2
+  store i32 -1, ptr %p3
+  store i8 1, ptr %p4
+  store i64 -1, ptr %p5
+  %lp = call ptr @up_deref(i64 %argv_h, i32 2147483647, i32 0, i32 0)
+  %np = getelementptr %UpList, ptr %lp, i32 0, i32 1
+  %argc = load i64, ptr %np
+  %emp = icmp sle i64 %argc, 0
+  br i1 %emp, label %done, label %do_spawn
+do_spawn:
+  %fds_out = alloca [3 x i32], align 4
+  %argv_arr = call ptr @up_proc_build_argv(i64 %argv_h)
+  %pid = call i32 @up_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out)
+  call void @free(ptr %argv_arr)
+  %okp = icmp sgt i32 %pid, 0
+  br i1 %okp, label %store_ok, label %done
+store_ok:
+  %fd0p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 0
+  %fd1p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 1
+  %fd2p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 2
+  %in_w = load i32, ptr %fd0p
+  %out_r = load i32, ptr %fd1p
+  %err_r = load i32, ptr %fd2p
+  store i32 %pid, ptr %p0
+  store i32 %in_w, ptr %p1
+  store i32 %out_r, ptr %p2
+  store i32 %err_r, ptr %p3
+  store i8 0, ptr %p4
+  br label %done
+done:
+  ret i64 %h
+}
+
+define internal i64 @up_child_proc_pid(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p0 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 0
+  %pid = load i32, ptr %p0
+  %r = sext i32 %pid to i64
+  ret i64 %r
+}
+
+define internal i64 @up_child_proc_write(i64 %h, ptr %s) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p1 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 1
+  %fd = load i32, ptr %p1
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_neg, label %wr
+ret_neg:
+  ret i64 -1
+wr:
+  %n = call i64 @strlen(ptr %s)
+  br label %wloop
+wloop:
+  %off = phi i64 [ 0, %wr ], [ %off2, %wcont ]
+  %done = icmp sge i64 %off, %n
+  br i1 %done, label %fin, label %wstep
+wstep:
+  %rem = sub i64 %n, %off
+  %src = getelementptr i8, ptr %s, i64 %off
+  %w = call i64 @write(i32 %fd, ptr %src, i64 %rem)
+  %ok = icmp sgt i64 %w, 0
+  br i1 %ok, label %wcont, label %fin
+wcont:
+  %off2 = add i64 %off, %w
+  br label %wloop
+fin:
+  ret i64 %off
+}
+
+define internal i64 @up_child_proc_write_bytes(i64 %h, i64 %bh) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p1 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 1
+  %fd = load i32, ptr %p1
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %ret_neg, label %wr
+ret_neg:
+  ret i64 -1
+wr:
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  br label %wloop
+wloop:
+  %off = phi i64 [ 0, %wr ], [ %off2, %wcont ]
+  %done = icmp sge i64 %off, %n
+  br i1 %done, label %fin, label %wstep
+wstep:
+  %rem = sub i64 %n, %off
+  %src = getelementptr i8, ptr %d, i64 %off
+  %w = call i64 @write(i32 %fd, ptr %src, i64 %rem)
+  %ok = icmp sgt i64 %w, 0
+  br i1 %ok, label %wcont, label %fin
+wcont:
+  %off2 = add i64 %off, %w
+  br label %wloop
+fin:
+  ret i64 %off
+}
+
+define internal void @up_child_proc_close_stdin(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p1 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 1
+  %fd = load i32, ptr %p1
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %cls, label %done
+cls:
+  %r = call i32 @close(i32 %fd)
+  store i32 -1, ptr %p1
+  br label %done
+done:
+  ret void
+}
+
+define internal ptr @up_child_proc_read_fd(i32 %fd, i64 %max_b) {
+entry:
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %emp, label %do_r
+do_r:
+  %pos = icmp sgt i64 %max_b, 0
+  %cap = select i1 %pos, i64 %max_b, i64 4096
+  %tmp = call ptr @malloc(i64 %cap)
+  %got = call i64 @read(i32 %fd, ptr %tmp, i64 %cap)
+  %ok = icmp sgt i64 %got, 0
+  br i1 %ok, label %mk, label %free_emp
+mk:
+  %out = call ptr @up_str_copy_scope(ptr %tmp, i64 %got)
+  call void @free(ptr %tmp)
+  ret ptr %out
+free_emp:
+  call void @free(ptr %tmp)
+  br label %emp
+emp:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
+}
+
+define internal ptr @up_child_proc_read(i64 %h, i64 %max_b) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p2 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 2
+  %fd = load i32, ptr %p2
+  %out = call ptr @up_child_proc_read_fd(i32 %fd, i64 %max_b)
+  ret ptr %out
+}
+
+define internal ptr @up_child_proc_read_stderr(i64 %h, i64 %max_b) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p3 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 3
+  %fd = load i32, ptr %p3
+  %out = call ptr @up_child_proc_read_fd(i32 %fd, i64 %max_b)
+  ret ptr %out
+}
+
+define internal ptr @up_child_proc_read_line(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p2 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 2
+  %fd = load i32, ptr %p2
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %emp, label %init
+emp:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
+init:
+  %buf = alloca %UpStrBuf, align 8
+  %bp0 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
+  %bp1 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
+  %bp2 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
+  store ptr null, ptr %bp0
+  store i64 0, ptr %bp1
+  store i64 0, ptr %bp2
+  %ch = alloca i8, align 1
+  br label %rloop
+rloop:
+  %got = call i64 @read(i32 %fd, ptr %ch, i64 1)
+  %ok = icmp sgt i64 %got, 0
+  br i1 %ok, label %gotc, label %rdone
+gotc:
+  %c = load i8, ptr %ch
+  %isnl = icmp eq i8 %c, 10
+  br i1 %isnl, label %rdone, label %addc
+addc:
+  %iscr = icmp eq i8 %c, 13
+  br i1 %iscr, label %rloop, label %pushc
+pushc:
+  call void @up_rawbuf_append_byte(ptr %buf, i8 %c)
+  br label %rloop
+rdone:
+  %d = load ptr, ptr %bp0
+  %l = load i64, ptr %bp1
+  %has = icmp ne ptr %d, null
+  %src = select i1 %has, ptr %d, ptr @.rt_str_empty
+  %out = call ptr @up_str_copy_scope(ptr %src, i64 %l)
+  call void @free(ptr %d)
+  ret ptr %out
+}
+
+define internal i1 @up_child_proc_alive(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p0 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 0
+  %p4 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 4
+  %p5 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 5
+  %pid = load i32, ptr %p0
+  %w = load i8, ptr %p4
+  %inv = icmp sle i32 %pid, 0
+  %done = icmp ne i8 %w, 0
+  %not_a = or i1 %inv, %done
+  br i1 %not_a, label %ret_f, label %chk
+chk:
+  %st_p = alloca i32, align 4
+  store i32 0, ptr %st_p
+  %wr = call i32 @waitpid(i32 %pid, ptr %st_p, i32 1)
+  %still = icmp eq i32 %wr, 0
+  br i1 %still, label %ret_t, label %mark_done
+mark_done:
+  %st = load i32, ptr %st_p
+  %sig = and i32 %st, 127
+  %exited = icmp eq i32 %sig, 0
+  %sh = lshr i32 %st, 8
+  %ec32 = and i32 %sh, 255
+  %sc32 = add i32 %sig, 128
+  %code32 = select i1 %exited, i32 %ec32, i32 %sc32
+  %code64 = sext i32 %code32 to i64
+  %reap_ok = icmp sgt i32 %wr, 0
+  %saved = select i1 %reap_ok, i64 %code64, i64 -1
+  store i64 %saved, ptr %p5
+  store i8 1, ptr %p4
+  ret i1 false
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal i64 @up_child_proc_wait(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p0 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 0
+  %p4 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 4
+  %p5 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 5
+  %pid = load i32, ptr %p0
+  %w = load i8, ptr %p4
+  %inv = icmp sle i32 %pid, 0
+  br i1 %inv, label %ret_neg, label %chk_already
+chk_already:
+  %already = icmp ne i8 %w, 0
+  br i1 %already, label %ret_saved, label %do_wait
+ret_saved:
+  %sv = load i64, ptr %p5
+  ret i64 %sv
+ret_neg:
+  ret i64 -1
+do_wait:
+  %st_p = alloca i32, align 4
+  store i32 0, ptr %st_p
+  %wr = call i32 @waitpid(i32 %pid, ptr %st_p, i32 0)
+  store i8 1, ptr %p4
+  %st = load i32, ptr %st_p
+  %sig = and i32 %st, 127
+  %exited = icmp eq i32 %sig, 0
+  %sh = lshr i32 %st, 8
+  %ec32 = and i32 %sh, 255
+  %sc32 = add i32 %sig, 128
+  %code32 = select i1 %exited, i32 %ec32, i32 %sc32
+  %code64 = sext i32 %code32 to i64
+  store i64 %code64, ptr %p5
+  ret i64 %code64
+}
+
+define internal i1 @up_child_proc_kill(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p0 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 0
+  %pid = load i32, ptr %p0
+  %ok = icmp sgt i32 %pid, 0
+  br i1 %ok, label %do_k, label %ret_f
+do_k:
+  %np = sub i32 0, %pid
+  %k1 = call i32 @kill(i32 %np, i32 9)
+  %k2 = call i32 @kill(i32 %pid, i32 9)
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal void @up_child_proc_close(i64 %h) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  call void @up_child_proc_close_fds(ptr %cp)
+  ret void
+}
+
 

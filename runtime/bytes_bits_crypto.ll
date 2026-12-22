@@ -5,6 +5,10 @@ declare i64 @llvm.fshl.i64(i64, i64, i64)
 declare i64 @llvm.fshr.i64(i64, i64, i64)
 declare i64 @llvm.bswap.i64(i64)
 declare i32 @llvm.bswap.i32(i32)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare ptr @fopen(ptr, ptr)
+declare i64 @fwrite(ptr, i64, i64, ptr)
+declare i32 @fclose(ptr)
 
 @.ext_assert_def  = private unnamed_addr constant [17 x i8] c"assertion failed\00", align 1
 @.ext_bytes_name  = private unnamed_addr constant [6 x i8] c"Bytes\00", align 1
@@ -64,6 +68,67 @@ entry:
   %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
   %d = load ptr, ptr %dp
   %mc = call ptr @memcpy(ptr %d, ptr %s, i64 %n)
+  ret i64 %h
+}
+
+define internal i64 @up_bytes_from_static(ptr %s, i64 %n) {
+entry:
+  %h = call i64 @up_bytes_alloc(i64 %n)
+  %has = icmp sgt i64 %n, 0
+  br i1 %has, label %cp, label %done
+cp:
+  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %mc = call ptr @memcpy(ptr %d, ptr %s, i64 %n)
+  br label %done
+done:
+  ret i64 %h
+}
+
+define internal ptr @up_bytes_export_raw(i64 %h) {
+entry:
+  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %tot = add i64 %n, 8
+  %raw = call ptr @malloc(i64 %tot)
+  store i64 %n, ptr %raw
+  %has = icmp sgt i64 %n, 0
+  br i1 %has, label %cp, label %done
+cp:
+  %dst = getelementptr i8, ptr %raw, i64 8
+  %mc = call ptr @memcpy(ptr %dst, ptr %d, i64 %n)
+  br label %done
+done:
+  ret ptr %raw
+}
+
+define internal i64 @up_bytes_copy_from_raw(ptr %raw) {
+entry:
+  %z = icmp eq ptr %raw, null
+  br i1 %z, label %empty, label %ok
+empty:
+  %h0 = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %h0
+ok:
+  %n = load i64, ptr %raw
+  %src = getelementptr i8, ptr %raw, i64 8
+  %h = call i64 @up_bytes_from_static(ptr %src, i64 %n)
+  ret i64 %h
+}
+
+define internal i64 @up_bytes_import_raw(ptr %raw) {
+entry:
+  %h = call i64 @up_bytes_copy_from_raw(ptr %raw)
+  %nz = icmp ne ptr %raw, null
+  br i1 %nz, label %dofree, label %done
+dofree:
+  call void @free(ptr %raw)
+  br label %done
+done:
   ret i64 %h
 }
 
@@ -1845,5 +1910,884 @@ wfail:
   %c2 = call i32 @close(i32 %fd)
   ret i64 -1
 }
+
+; === Extended Bytes endianness, typed views, fill, equals (v0.5.0) ===
+@.ext_bytebuf_name = private unnamed_addr constant [8 x i8] c"ByteBuf\00", align 1
+@.ext_mode_ab = private unnamed_addr constant [3 x i8] c"ab\00", align 1
+@.ext_mode_rb = private unnamed_addr constant [3 x i8] c"rb\00", align 1
+
+define internal i64 @up_bytes_read_u16_be(i64 %h, i64 %off) {
+entry:
+  %b0 = call i64 @up_bytes_get(i64 %h, i64 %off)
+  %o1 = add i64 %off, 1
+  %b1 = call i64 @up_bytes_get(i64 %h, i64 %o1)
+  %s0 = shl i64 %b0, 8
+  %v = or i64 %s0, %b1
+  ret i64 %v
+}
+
+define internal i64 @up_bytes_write_u16_be(i64 %h, i64 %off, i64 %v) {
+entry:
+  %v0 = lshr i64 %v, 8
+  %b0 = and i64 %v0, 255
+  %b1 = and i64 %v, 255
+  %r0 = call i64 @up_bytes_set(i64 %h, i64 %off, i64 %b0)
+  %o1 = add i64 %off, 1
+  %r1 = call i64 @up_bytes_set(i64 %h, i64 %o1, i64 %b1)
+  ret i64 %h
+}
+
+define internal i64 @up_bytes_read_i16_be(i64 %h, i64 %off) {
+entry:
+  %u = call i64 @up_bytes_read_u16_be(i64 %h, i64 %off)
+  %u16 = trunc i64 %u to i16
+  %s = sext i16 %u16 to i64
+  ret i64 %s
+}
+
+define internal i64 @up_bytes_write_i16_be(i64 %h, i64 %off, i64 %v) {
+entry:
+  %r = call i64 @up_bytes_write_u16_be(i64 %h, i64 %off, i64 %v)
+  ret i64 %r
+}
+
+define internal i64 @up_bytes_read_i32_le(i64 %h, i64 %off) {
+entry:
+  %u = call i64 @up_bytes_read_u32_le(i64 %h, i64 %off)
+  %u32 = trunc i64 %u to i32
+  %s = sext i32 %u32 to i64
+  ret i64 %s
+}
+
+define internal i64 @up_bytes_write_i32_le(i64 %h, i64 %off, i64 %v) {
+entry:
+  %r = call i64 @up_bytes_write_u32_le(i64 %h, i64 %off, i64 %v)
+  ret i64 %r
+}
+
+define internal i64 @up_bytes_read_i32_be(i64 %h, i64 %off) {
+entry:
+  %u = call i64 @up_bytes_read_u32_be(i64 %h, i64 %off)
+  %u32 = trunc i64 %u to i32
+  %s = sext i32 %u32 to i64
+  ret i64 %s
+}
+
+define internal i64 @up_bytes_write_i32_be(i64 %h, i64 %off, i64 %v) {
+entry:
+  %r = call i64 @up_bytes_write_u32_be(i64 %h, i64 %off, i64 %v)
+  ret i64 %r
+}
+
+define internal i64 @up_bytes_read_i64_le(i64 %h, i64 %off) {
+entry:
+  %lo = call i64 @up_bytes_read_u32_le(i64 %h, i64 %off)
+  %o4 = add i64 %off, 4
+  %hi = call i64 @up_bytes_read_u32_le(i64 %h, i64 %o4)
+  %his = shl i64 %hi, 32
+  %v = or i64 %lo, %his
+  ret i64 %v
+}
+
+define internal i64 @up_bytes_write_i64_le(i64 %h, i64 %off, i64 %v) {
+entry:
+  %lo = and i64 %v, 4294967295
+  %hi = lshr i64 %v, 32
+  %r0 = call i64 @up_bytes_write_u32_le(i64 %h, i64 %off, i64 %lo)
+  %o4 = add i64 %off, 4
+  %r1 = call i64 @up_bytes_write_u32_le(i64 %h, i64 %o4, i64 %hi)
+  ret i64 %h
+}
+
+define internal i64 @up_bytes_read_i64_be(i64 %h, i64 %off) {
+entry:
+  %hi = call i64 @up_bytes_read_u32_be(i64 %h, i64 %off)
+  %o4 = add i64 %off, 4
+  %lo = call i64 @up_bytes_read_u32_be(i64 %h, i64 %o4)
+  %his = shl i64 %hi, 32
+  %v = or i64 %his, %lo
+  ret i64 %v
+}
+
+define internal i64 @up_bytes_write_i64_be(i64 %h, i64 %off, i64 %v) {
+entry:
+  %hi = lshr i64 %v, 32
+  %lo = and i64 %v, 4294967295
+  %r0 = call i64 @up_bytes_write_u32_be(i64 %h, i64 %off, i64 %hi)
+  %o4 = add i64 %off, 4
+  %r1 = call i64 @up_bytes_write_u32_be(i64 %h, i64 %o4, i64 %lo)
+  ret i64 %h
+}
+
+define internal double @up_bytes_read_f32_le(i64 %h, i64 %off) {
+entry:
+  %u = call i64 @up_bytes_read_u32_le(i64 %h, i64 %off)
+  %u32 = trunc i64 %u to i32
+  %f32 = bitcast i32 %u32 to float
+  %d = fpext float %f32 to double
+  ret double %d
+}
+
+define internal i64 @up_bytes_write_f32_le(i64 %h, i64 %off, double %val) {
+entry:
+  %f32 = fptrunc double %val to float
+  %u32 = bitcast float %f32 to i32
+  %u64 = zext i32 %u32 to i64
+  %r = call i64 @up_bytes_write_u32_le(i64 %h, i64 %off, i64 %u64)
+  ret i64 %r
+}
+
+define internal double @up_bytes_read_f32_be(i64 %h, i64 %off) {
+entry:
+  %u = call i64 @up_bytes_read_u32_be(i64 %h, i64 %off)
+  %u32 = trunc i64 %u to i32
+  %f32 = bitcast i32 %u32 to float
+  %d = fpext float %f32 to double
+  ret double %d
+}
+
+define internal i64 @up_bytes_write_f32_be(i64 %h, i64 %off, double %val) {
+entry:
+  %f32 = fptrunc double %val to float
+  %u32 = bitcast float %f32 to i32
+  %u64 = zext i32 %u32 to i64
+  %r = call i64 @up_bytes_write_u32_be(i64 %h, i64 %off, i64 %u64)
+  ret i64 %r
+}
+
+define internal double @up_bytes_read_f64_le(i64 %h, i64 %off) {
+entry:
+  %u = call i64 @up_bytes_read_i64_le(i64 %h, i64 %off)
+  %d = bitcast i64 %u to double
+  ret double %d
+}
+
+define internal i64 @up_bytes_write_f64_le(i64 %h, i64 %off, double %val) {
+entry:
+  %u = bitcast double %val to i64
+  %r = call i64 @up_bytes_write_i64_le(i64 %h, i64 %off, i64 %u)
+  ret i64 %r
+}
+
+define internal double @up_bytes_read_f64_be(i64 %h, i64 %off) {
+entry:
+  %u = call i64 @up_bytes_read_i64_be(i64 %h, i64 %off)
+  %d = bitcast i64 %u to double
+  ret double %d
+}
+
+define internal i64 @up_bytes_write_f64_be(i64 %h, i64 %off, double %val) {
+entry:
+  %u = bitcast double %val to i64
+  %r = call i64 @up_bytes_write_i64_be(i64 %h, i64 %off, i64 %u)
+  ret i64 %r
+}
+
+define internal double @up_bytes_get_f32(i64 %h, i64 %idx) {
+entry:
+  %off = shl i64 %idx, 2
+  %d = call double @up_bytes_read_f32_le(i64 %h, i64 %off)
+  ret double %d
+}
+
+define internal i64 @up_bytes_set_f32(i64 %h, i64 %idx, double %val) {
+entry:
+  %off = shl i64 %idx, 2
+  %r = call i64 @up_bytes_write_f32_le(i64 %h, i64 %off, double %val)
+  ret i64 %r
+}
+
+define internal i64 @up_bytes_get_u32(i64 %h, i64 %idx) {
+entry:
+  %off = shl i64 %idx, 2
+  %v = call i64 @up_bytes_read_u32_le(i64 %h, i64 %off)
+  ret i64 %v
+}
+
+define internal i64 @up_bytes_set_u32(i64 %h, i64 %idx, i64 %val) {
+entry:
+  %off = shl i64 %idx, 2
+  %r = call i64 @up_bytes_write_u32_le(i64 %h, i64 %off, i64 %val)
+  ret i64 %r
+}
+
+define internal i64 @up_bytes_get_i32(i64 %h, i64 %idx) {
+entry:
+  %off = shl i64 %idx, 2
+  %v = call i64 @up_bytes_read_i32_le(i64 %h, i64 %off)
+  ret i64 %v
+}
+
+define internal i64 @up_bytes_set_i32(i64 %h, i64 %idx, i64 %val) {
+entry:
+  %off = shl i64 %idx, 2
+  %r = call i64 @up_bytes_write_i32_le(i64 %h, i64 %off, i64 %val)
+  ret i64 %r
+}
+
+define internal i64 @up_bytes_fill(i64 %h, i64 %v) {
+entry:
+  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %has = icmp sgt i64 %n, 0
+  br i1 %has, label %do_fill, label %done
+do_fill:
+  %v8 = trunc i64 %v to i8
+  call void @llvm.memset.p0.i64(ptr %d, i8 %v8, i64 %n, i1 false)
+  br label %done
+done:
+  ret i64 %h
+}
+
+define internal i1 @up_bytes_equals(i64 %ha, i64 %hb) {
+entry:
+  %a = call ptr @up_deref(i64 %ha, i32 2147483620, i32 0, i32 0)
+  %b = call ptr @up_deref(i64 %hb, i32 2147483620, i32 0, i32 0)
+  %lap = getelementptr %UpBytes, ptr %a, i32 0, i32 1
+  %lbp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %la = load i64, ptr %lap
+  %lb = load i64, ptr %lbp
+  %same_len = icmp eq i64 %la, %lb
+  br i1 %same_len, label %chk_empty, label %ret_f
+chk_empty:
+  %is0 = icmp sle i64 %la, 0
+  br i1 %is0, label %ret_t, label %cmp_mem
+cmp_mem:
+  %dap = getelementptr %UpBytes, ptr %a, i32 0, i32 0
+  %dbp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %da = load ptr, ptr %dap
+  %db = load ptr, ptr %dbp
+  %c = call i32 @memcmp(ptr %da, ptr %db, i64 %la)
+  %eq = icmp eq i32 %c, 0
+  ret i1 %eq
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+; === Growable ByteBuf (typeID 2147483612) ===
+%UpByteBuf = type { ptr, i64, i64 }
+
+define internal void @up_bytebuf_deinit(i64 %h) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  call void @free(ptr %d)
+  store ptr null, ptr %dp
+  ret void
+}
+
+define internal i64 @up_bytebuf_new(i64 %cap_in) {
+entry:
+  %pos = icmp sgt i64 %cap_in, 16
+  %cap = select i1 %pos, i64 %cap_in, i64 64
+  %buf = call ptr @malloc(i64 %cap)
+  %sc = call i32 @up_scope_current()
+  %szp = getelementptr %UpByteBuf, ptr null, i32 1
+  %sz = ptrtoint ptr %szp to i64
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483612, ptr @.ext_bytebuf_name, i64 %sz, ptr @up_bytebuf_deinit, ptr null, i32 0, i32 0)
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %cp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 2
+  store ptr %buf, ptr %dp
+  store i64 0, ptr %lp
+  store i64 %cap, ptr %cp
+  ret i64 %h
+}
+
+define internal void @up_bytebuf_ensure(ptr %bb, i64 %need) {
+entry:
+  %cp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 2
+  %cap = load i64, ptr %cp
+  %ok = icmp ule i64 %need, %cap
+  br i1 %ok, label %done, label %grow
+grow:
+  %c2 = shl i64 %cap, 1
+  %gt = icmp ugt i64 %c2, %need
+  %nc = select i1 %gt, i64 %c2, i64 %need
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %old = load ptr, ptr %dp
+  %nb = call ptr @realloc(ptr %old, i64 %nc)
+  store ptr %nb, ptr %dp
+  store i64 %nc, ptr %cp
+  br label %done
+done:
+  ret void
+}
+
+define internal i64 @up_bytebuf_len(i64 %h) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %n = load i64, ptr %lp
+  ret i64 %n
+}
+
+define internal i64 @up_bytebuf_cap(i64 %h) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %cp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 2
+  %c = load i64, ptr %cp
+  ret i64 %c
+}
+
+define internal i64 @up_bytebuf_clear(i64 %h) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  store i64 0, ptr %lp
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_ptr(i64 %h) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %pi = ptrtoint ptr %d to i64
+  ret i64 %pi
+}
+
+define internal i64 @up_bytebuf_get(i64 %h, i64 %idx) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %oob1 = icmp slt i64 %idx, 0
+  %oob2 = icmp sge i64 %idx, %n
+  %oob = or i1 %oob1, %oob2
+  br i1 %oob, label %fail, label %ok
+fail:
+  call void @up_fail(ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok:
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %p = getelementptr i8, ptr %d, i64 %idx
+  %v8 = load i8, ptr %p
+  %v64 = zext i8 %v8 to i64
+  ret i64 %v64
+}
+
+define internal i64 @up_bytebuf_set(i64 %h, i64 %idx, i64 %v) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %oob1 = icmp slt i64 %idx, 0
+  %oob2 = icmp sge i64 %idx, %n
+  %oob = or i1 %oob1, %oob2
+  br i1 %oob, label %fail, label %ok
+fail:
+  call void @up_fail(ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok:
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %p = getelementptr i8, ptr %d, i64 %idx
+  %v8 = trunc i64 %v to i8
+  store i8 %v8, ptr %p
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_push(i64 %h, i64 %b) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %n1 = add i64 %n, 1
+  call void @up_bytebuf_ensure(ptr %bb, i64 %n1)
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %p = getelementptr i8, ptr %d, i64 %n
+  %b8 = trunc i64 %b to i8
+  store i8 %b8, ptr %p
+  store i64 %n1, ptr %lp
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_push_raw(i64 %h, ptr %src, i64 %slen) {
+entry:
+  %has = icmp sgt i64 %slen, 0
+  br i1 %has, label %do_push, label %done
+do_push:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %nn = add i64 %n, %slen
+  call void @up_bytebuf_ensure(ptr %bb, i64 %nn)
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %dst = getelementptr i8, ptr %d, i64 %n
+  %mc = call ptr @memcpy(ptr %dst, ptr %src, i64 %slen)
+  store i64 %nn, ptr %lp
+  br label %done
+done:
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_push_bytes(i64 %h, i64 %bh) {
+entry:
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %r = call i64 @up_bytebuf_push_raw(i64 %h, ptr %d, i64 %n)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_str(i64 %h, ptr %s) {
+entry:
+  %n = call i64 @strlen(ptr %s)
+  %r = call i64 @up_bytebuf_push_raw(i64 %h, ptr %s, i64 %n)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_u16_le(i64 %h, i64 %v) {
+entry:
+  %tmp = alloca [2 x i8], align 1
+  %v0 = trunc i64 %v to i8
+  %s1 = lshr i64 %v, 8
+  %v1 = trunc i64 %s1 to i8
+  %p0 = getelementptr [2 x i8], ptr %tmp, i64 0, i64 0
+  %p1 = getelementptr [2 x i8], ptr %tmp, i64 0, i64 1
+  store i8 %v0, ptr %p0
+  store i8 %v1, ptr %p1
+  %r = call i64 @up_bytebuf_push_raw(i64 %h, ptr %tmp, i64 2)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_u16_be(i64 %h, i64 %v) {
+entry:
+  %tmp = alloca [2 x i8], align 1
+  %s1 = lshr i64 %v, 8
+  %v0 = trunc i64 %s1 to i8
+  %v1 = trunc i64 %v to i8
+  %p0 = getelementptr [2 x i8], ptr %tmp, i64 0, i64 0
+  %p1 = getelementptr [2 x i8], ptr %tmp, i64 0, i64 1
+  store i8 %v0, ptr %p0
+  store i8 %v1, ptr %p1
+  %r = call i64 @up_bytebuf_push_raw(i64 %h, ptr %tmp, i64 2)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_u32_le(i64 %h, i64 %v) {
+entry:
+  %tmp = alloca [4 x i8], align 1
+  %v0 = trunc i64 %v to i8
+  %s1 = lshr i64 %v, 8
+  %v1 = trunc i64 %s1 to i8
+  %s2 = lshr i64 %v, 16
+  %v2 = trunc i64 %s2 to i8
+  %s3 = lshr i64 %v, 24
+  %v3 = trunc i64 %s3 to i8
+  %p0 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 0
+  %p1 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 1
+  %p2 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 2
+  %p3 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 3
+  store i8 %v0, ptr %p0
+  store i8 %v1, ptr %p1
+  store i8 %v2, ptr %p2
+  store i8 %v3, ptr %p3
+  %r = call i64 @up_bytebuf_push_raw(i64 %h, ptr %tmp, i64 4)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_u32_be(i64 %h, i64 %v) {
+entry:
+  %tmp = alloca [4 x i8], align 1
+  %s3 = lshr i64 %v, 24
+  %v0 = trunc i64 %s3 to i8
+  %s2 = lshr i64 %v, 16
+  %v1 = trunc i64 %s2 to i8
+  %s1 = lshr i64 %v, 8
+  %v2 = trunc i64 %s1 to i8
+  %v3 = trunc i64 %v to i8
+  %p0 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 0
+  %p1 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 1
+  %p2 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 2
+  %p3 = getelementptr [4 x i8], ptr %tmp, i64 0, i64 3
+  store i8 %v0, ptr %p0
+  store i8 %v1, ptr %p1
+  store i8 %v2, ptr %p2
+  store i8 %v3, ptr %p3
+  %r = call i64 @up_bytebuf_push_raw(i64 %h, ptr %tmp, i64 4)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_i64_le(i64 %h, i64 %v) {
+entry:
+  %lo = and i64 %v, 4294967295
+  %hi = lshr i64 %v, 32
+  %r0 = call i64 @up_bytebuf_push_u32_le(i64 %h, i64 %lo)
+  %r1 = call i64 @up_bytebuf_push_u32_le(i64 %h, i64 %hi)
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_push_i64_be(i64 %h, i64 %v) {
+entry:
+  %hi = lshr i64 %v, 32
+  %lo = and i64 %v, 4294967295
+  %r0 = call i64 @up_bytebuf_push_u32_be(i64 %h, i64 %hi)
+  %r1 = call i64 @up_bytebuf_push_u32_be(i64 %h, i64 %lo)
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_push_f32_le(i64 %h, double %val) {
+entry:
+  %f32 = fptrunc double %val to float
+  %u32 = bitcast float %f32 to i32
+  %u64 = zext i32 %u32 to i64
+  %r = call i64 @up_bytebuf_push_u32_le(i64 %h, i64 %u64)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_f32_be(i64 %h, double %val) {
+entry:
+  %f32 = fptrunc double %val to float
+  %u32 = bitcast float %f32 to i32
+  %u64 = zext i32 %u32 to i64
+  %r = call i64 @up_bytebuf_push_u32_be(i64 %h, i64 %u64)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_f64_le(i64 %h, double %val) {
+entry:
+  %u = bitcast double %val to i64
+  %r = call i64 @up_bytebuf_push_i64_le(i64 %h, i64 %u)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_push_f64_be(i64 %h, double %val) {
+entry:
+  %u = bitcast double %val to i64
+  %r = call i64 @up_bytebuf_push_i64_be(i64 %h, i64 %u)
+  ret i64 %r
+}
+
+define internal i64 @up_bytebuf_to_bytes(i64 %h) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %out = call i64 @up_bytes_from_static(ptr %d, i64 %n)
+  ret i64 %out
+}
+
+define internal ptr @up_bytebuf_to_str(i64 %h) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %has = icmp sgt i64 %n, 0
+  %src = select i1 %has, ptr %d, ptr @.rt_str_empty
+  %out = call ptr @up_str_copy_scope(ptr %src, i64 %n)
+  ret ptr %out
+}
+
+; === Bytes-first Crypto APIs (NUL-safe, v0.5.0) ===
+define internal i64 @up_crypto_sha256_bytes(i64 %bh) {
+entry:
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %out = call i64 @up_bytes_alloc(i64 32)
+  %ob = call ptr @up_deref(i64 %out, i32 2147483620, i32 0, i32 0)
+  %odp = getelementptr %UpBytes, ptr %ob, i32 0, i32 0
+  %od = load ptr, ptr %odp
+  call void @up_crypto_sha256_raw(ptr %d, i64 %n, ptr %od)
+  ret i64 %out
+}
+
+define internal ptr @up_crypto_sha256_hex_bytes(i64 %bh) {
+entry:
+  %dig = call i64 @up_crypto_sha256_bytes(i64 %bh)
+  %hex = call ptr @up_bytes_to_hex(i64 %dig)
+  ret ptr %hex
+}
+
+define internal ptr @up_crypto_sha256_file(ptr %path) {
+entry:
+  %fp = call ptr @fopen(ptr %path, ptr @.ext_mode_rb)
+  %bad = icmp eq ptr %fp, null
+  br i1 %bad, label %ret_empty, label %do_read
+ret_empty:
+  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %es
+do_read:
+  %buf = alloca %UpStrBuf, align 8
+  %bp0 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
+  %bp1 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
+  %bp2 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
+  store ptr null, ptr %bp0
+  store i64 0, ptr %bp1
+  store i64 0, ptr %bp2
+  %chunk = alloca [16384 x i8], align 8
+  br label %rloop
+rloop:
+  %got = call i64 @fread(ptr %chunk, i64 1, i64 16384, ptr %fp)
+  %more = icmp ugt i64 %got, 0
+  br i1 %more, label %radd, label %rdone
+radd:
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr %chunk, i64 %got)
+  br label %rloop
+rdone:
+  %fc = call i32 @fclose(ptr %fp)
+  %data = load ptr, ptr %bp0
+  %dlen = load i64, ptr %bp1
+  %has = icmp ne ptr %data, null
+  %src = select i1 %has, ptr %data, ptr @.rt_str_empty
+  %dig = alloca [32 x i8], align 8
+  call void @up_crypto_sha256_raw(ptr %src, i64 %dlen, ptr %dig)
+  call void @free(ptr %data)
+  %hex = alloca [65 x i8], align 1
+  br label %hloop
+hloop:
+  %i = phi i64 [ 0, %rdone ], [ %ni, %hbody ]
+  %hd = icmp uge i64 %i, 32
+  br i1 %hd, label %hdone, label %hbody
+hbody:
+  %dp = getelementptr [32 x i8], ptr %dig, i64 0, i64 %i
+  %bv = load i8, ptr %dp
+  %b64 = zext i8 %bv to i64
+  %hi = lshr i64 %b64, 4
+  %lo = and i64 %b64, 15
+  %hp = getelementptr [17 x i8], ptr @.ext_hex_digits, i64 0, i64 %hi
+  %lp = getelementptr [17 x i8], ptr @.ext_hex_digits, i64 0, i64 %lo
+  %hc = load i8, ptr %hp
+  %lc = load i8, ptr %lp
+  %i2 = shl i64 %i, 1
+  %i21 = or i64 %i2, 1
+  %o0 = getelementptr [65 x i8], ptr %hex, i64 0, i64 %i2
+  %o1 = getelementptr [65 x i8], ptr %hex, i64 0, i64 %i21
+  store i8 %hc, ptr %o0
+  store i8 %lc, ptr %o1
+  %ni = add i64 %i, 1
+  br label %hloop
+hdone:
+  %res = call ptr @up_str_copy_scope(ptr %hex, i64 64)
+  ret ptr %res
+}
+
+define internal i64 @up_crypto_hmac_sha256_bytes(i64 %kh, i64 %dh) {
+entry:
+  %kb = call ptr @up_deref(i64 %kh, i32 2147483620, i32 0, i32 0)
+  %kdp = getelementptr %UpBytes, ptr %kb, i32 0, i32 0
+  %klp = getelementptr %UpBytes, ptr %kb, i32 0, i32 1
+  %kd = load ptr, ptr %kdp
+  %kn = load i64, ptr %klp
+  %db = call ptr @up_deref(i64 %dh, i32 2147483620, i32 0, i32 0)
+  %ddp = getelementptr %UpBytes, ptr %db, i32 0, i32 0
+  %dlp = getelementptr %UpBytes, ptr %db, i32 0, i32 1
+  %dd = load ptr, ptr %ddp
+  %dn = load i64, ptr %dlp
+  %kblk = alloca [64 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %kblk, i8 0, i64 64, i1 false)
+  %longk = icmp ugt i64 %kn, 64
+  br i1 %longk, label %hashk, label %copyk
+hashk:
+  call void @up_crypto_sha256_raw(ptr %kd, i64 %kn, ptr %kblk)
+  br label %mk_pads
+copyk:
+  %hask = icmp sgt i64 %kn, 0
+  br i1 %hask, label %docpk, label %mk_pads
+docpk:
+  %mc0 = call ptr @memcpy(ptr %kblk, ptr %kd, i64 %kn)
+  br label %mk_pads
+mk_pads:
+  %inlen = add i64 %dn, 64
+  %inbuf = call ptr @malloc(i64 %inlen)
+  %obuf = alloca [96 x i8], align 8
+  br label %ploop
+ploop:
+  %pi = phi i64 [ 0, %mk_pads ], [ %pni, %pbody ]
+  %pd = icmp uge i64 %pi, 64
+  br i1 %pd, label %pdone, label %pbody
+pbody:
+  %kp = getelementptr [64 x i8], ptr %kblk, i64 0, i64 %pi
+  %kv = load i8, ptr %kp
+  %iv = xor i8 %kv, 54
+  %ov = xor i8 %kv, 92
+  %ip = getelementptr i8, ptr %inbuf, i64 %pi
+  %op = getelementptr [96 x i8], ptr %obuf, i64 0, i64 %pi
+  store i8 %iv, ptr %ip
+  store i8 %ov, ptr %op
+  %pni = add i64 %pi, 1
+  br label %ploop
+pdone:
+  %hasd = icmp sgt i64 %dn, 0
+  br i1 %hasd, label %cp_d, label %do_h
+cp_d:
+  %idst = getelementptr i8, ptr %inbuf, i64 64
+  %mc1 = call ptr @memcpy(ptr %idst, ptr %dd, i64 %dn)
+  br label %do_h
+do_h:
+  %idig = getelementptr [96 x i8], ptr %obuf, i64 0, i64 64
+  call void @up_crypto_sha256_raw(ptr %inbuf, i64 %inlen, ptr %idig)
+  call void @free(ptr %inbuf)
+  %out = call i64 @up_bytes_alloc(i64 32)
+  %outb = call ptr @up_deref(i64 %out, i32 2147483620, i32 0, i32 0)
+  %outdp = getelementptr %UpBytes, ptr %outb, i32 0, i32 0
+  %outd = load ptr, ptr %outdp
+  call void @up_crypto_sha256_raw(ptr %obuf, i64 96, ptr %outd)
+  ret i64 %out
+}
+
+define internal ptr @up_crypto_hmac_sha256_hex_bytes(i64 %kh, i64 %dh) {
+entry:
+  %dig = call i64 @up_crypto_hmac_sha256_bytes(i64 %kh, i64 %dh)
+  %hex = call ptr @up_bytes_to_hex(i64 %dig)
+  ret ptr %hex
+}
+
+define internal i1 @up_crypto_const_eq_bytes(i64 %ah, i64 %bh) {
+entry:
+  %a = call ptr @up_deref(i64 %ah, i32 2147483620, i32 0, i32 0)
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dap = getelementptr %UpBytes, ptr %a, i32 0, i32 0
+  %lap = getelementptr %UpBytes, ptr %a, i32 0, i32 1
+  %dbp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lbp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %da = load ptr, ptr %dap
+  %la = load i64, ptr %lap
+  %db = load ptr, ptr %dbp
+  %lb = load i64, ptr %lbp
+  %init_diff = xor i64 %la, %lb
+  %lt = icmp slt i64 %la, %lb
+  %n = select i1 %lt, i64 %la, i64 %lb
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %diff = phi i64 [ %init_diff, %entry ], [ %ndiff, %body ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %fin, label %body
+body:
+  %pa = getelementptr i8, ptr %da, i64 %i
+  %pb = getelementptr i8, ptr %db, i64 %i
+  %va = load i8, ptr %pa
+  %vb = load i8, ptr %pb
+  %vx = xor i8 %va, %vb
+  %vx64 = zext i8 %vx to i64
+  %ndiff = or i64 %diff, %vx64
+  %ni = add i64 %i, 1
+  br label %loop
+fin:
+  %eq = icmp eq i64 %diff, 0
+  ret i1 %eq
+}
+
+define internal i64 @up_crypto_chacha20_xor_bytes(i64 %kh, i64 %nh, i64 %ctr, i64 %dh) {
+entry:
+  %kb = call ptr @up_deref(i64 %kh, i32 2147483620, i32 0, i32 0)
+  %kdp = getelementptr %UpBytes, ptr %kb, i32 0, i32 0
+  %klp = getelementptr %UpBytes, ptr %kb, i32 0, i32 1
+  %kd = load ptr, ptr %kdp
+  %kn = load i64, ptr %klp
+  %nb = call ptr @up_deref(i64 %nh, i32 2147483620, i32 0, i32 0)
+  %ndp = getelementptr %UpBytes, ptr %nb, i32 0, i32 0
+  %nlp = getelementptr %UpBytes, ptr %nb, i32 0, i32 1
+  %nd = load ptr, ptr %ndp
+  %nn = load i64, ptr %nlp
+  %db = call ptr @up_deref(i64 %dh, i32 2147483620, i32 0, i32 0)
+  %ddp = getelementptr %UpBytes, ptr %db, i32 0, i32 0
+  %dlp = getelementptr %UpBytes, ptr %db, i32 0, i32 1
+  %dd = load ptr, ptr %ddp
+  %dn = load i64, ptr %dlp
+  %k32 = alloca [32 x i8], align 8
+  %n32 = alloca [32 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %k32, i8 0, i64 32, i1 false)
+  call void @llvm.memset.p0.i64(ptr %n32, i8 0, i64 32, i1 false)
+  %k_is32 = icmp eq i64 %kn, 32
+  br i1 %k_is32, label %cp_k, label %hash_k
+cp_k:
+  %mck = call ptr @memcpy(ptr %k32, ptr %kd, i64 32)
+  br label %prep_n
+hash_k:
+  call void @up_crypto_sha256_raw(ptr %kd, i64 %kn, ptr %k32)
+  br label %prep_n
+prep_n:
+  %n_is12 = icmp eq i64 %nn, 12
+  br i1 %n_is12, label %cp_n12, label %chk_n32
+cp_n12:
+  %mcn12 = call ptr @memcpy(ptr %n32, ptr %nd, i64 12)
+  br label %run_cc
+chk_n32:
+  %n_gt12 = icmp ugt i64 %nn, 12
+  br i1 %n_gt12, label %hash_n, label %cp_nsmall
+cp_nsmall:
+  %hasn = icmp sgt i64 %nn, 0
+  br i1 %hasn, label %docpn, label %run_cc
+docpn:
+  %mcns = call ptr @memcpy(ptr %n32, ptr %nd, i64 %nn)
+  br label %run_cc
+hash_n:
+  call void @up_crypto_sha256_raw(ptr %nd, i64 %nn, ptr %n32)
+  br label %run_cc
+run_cc:
+  %out = call i64 @up_bytes_alloc(i64 %dn)
+  %outb = call ptr @up_deref(i64 %out, i32 2147483620, i32 0, i32 0)
+  %outdp = getelementptr %UpBytes, ptr %outb, i32 0, i32 0
+  %outd = load ptr, ptr %outdp
+  call void @up_chacha20_raw_buf(ptr %k32, ptr %n32, i64 %ctr, ptr %dd, ptr %outd, i64 %dn)
+  ret i64 %out
+}
+
+define internal i64 @up_file_append(ptr %path, ptr %s) {
+entry:
+  %fp = call ptr @fopen(ptr %path, ptr @.ext_mode_ab)
+  %bad = icmp eq ptr %fp, null
+  br i1 %bad, label %ret_neg, label %wr
+ret_neg:
+  ret i64 -1
+wr:
+  %n = call i64 @strlen(ptr %s)
+  %has = icmp ugt i64 %n, 0
+  br i1 %has, label %do_wr, label %cls
+do_wr:
+  %w = call i64 @fwrite(ptr %s, i64 1, i64 %n, ptr %fp)
+  br label %cls
+cls:
+  %res = phi i64 [ 0, %wr ], [ %w, %do_wr ]
+  %c = call i32 @fclose(ptr %fp)
+  ret i64 %res
+}
+
+define internal i64 @up_file_append_bytes(ptr %path, i64 %bh) {
+entry:
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  %fp = call ptr @fopen(ptr %path, ptr @.ext_mode_ab)
+  %bad = icmp eq ptr %fp, null
+  br i1 %bad, label %ret_neg, label %wr
+ret_neg:
+  ret i64 -1
+wr:
+  %has = icmp sgt i64 %n, 0
+  br i1 %has, label %do_wr, label %cls
+do_wr:
+  %w = call i64 @fwrite(ptr %d, i64 1, i64 %n, ptr %fp)
+  br label %cls
+cls:
+  %res = phi i64 [ 0, %wr ], [ %w, %do_wr ]
+  %c = call i32 @fclose(ptr %fp)
+  ret i64 %res
+}
+
 
 

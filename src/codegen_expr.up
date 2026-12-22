@@ -1,6 +1,7 @@
 # Self-hosted up compiler: Primary expression LLVM IR codegen (literals, identifiers,
 # lambdas, fields, indexing, collections, UpFlow/DownFlow, and emitExpr dispatcher).
 
+import file
 import TokKind from token
 import Node, NodeKind from ast
 import Codegen from codegen
@@ -21,6 +22,20 @@ func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
         cg.lastType = "str"
         return cg.internStr(n.s1)
     }
+    if n.kind == NodeKind.EmbedBytes {
+        if n.s1 == "" || !file.exists(n.s1) {
+            r0 = cg.nextTmp()
+            cg.emit(r0 + " = call i64 @up_bytes_alloc(i64 0)")
+            cg.lastType = "Bytes"
+            return r0
+        }
+        rawB = file.readBytes(n.s1)
+        bsym = cg.internRawBytes(rawB)
+        rB = cg.nextTmp()
+        cg.emit(rB + " = call i64 @up_bytes_from_static(ptr " + bsym + ", i64 " + str(rawB.len()) + ")")
+        cg.lastType = "Bytes"
+        return rB
+    }
     if n.kind == NodeKind.BoolLit {
         cg.lastType = "bool"
         if n.i1 != 0 { return "true" }
@@ -33,6 +48,17 @@ func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
     if n.kind == NodeKind.Ident {
         if cg.isVarActive(n.s1) {
             vt = cg.varTypes[n.s1]
+            if cg.varCellHandles.has(n.s1) {
+                ch = cg.nextTmp()
+                cg.emit(ch + " = load i64, ptr " + cg.varCellHandles[n.s1])
+                epC = cg.nextTmp()
+                cg.emit(epC + " = call ptr @up_list_elem_ptr_8(i64 " + ch + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+                rawC = cg.nextTmp()
+                cg.emit(rawC + " = load i64, ptr " + epC + ", !tbaa !20")
+                valC = cg.fromI64(rawC, vt)
+                cg.lastType = vt
+                return valC
+            }
             r = cg.nextTmp()
             cg.emit(r + " = load " + cg.llvmTy(vt) + ", ptr " + cg.varPtrs[n.s1])
             if cg.varOptHasPtrs.has(n.s1) {
@@ -56,6 +82,18 @@ func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
             }
             cg.lastType = ct
             return cv
+        }
+        if cg.tc.globalTypes.has(n.s1) {
+            gt = cg.tc.globalTypes[n.s1]
+            gr = cg.nextTmp()
+            cg.emit(gr + " = load " + cg.llvmTy(gt) + ", ptr @__up_g_" + n.s1)
+            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
+                ghv = cg.nextTmp()
+                cg.emit(ghv + " = load i1, ptr @__up_g_" + n.s1 + "_has")
+                cg.lastOptHasVal = ghv
+            }
+            cg.lastType = gt
+            return gr
         }
         if cg.tc.fnRets.has(n.s1) {
             cg.pendingWraps.push(n.s1)
@@ -92,8 +130,12 @@ func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
         kindsSb = StrBuf()
         kindsSb.append("0")
         for ci0 in range(len(caps)) {
+            cnm0 = caps[ci0]
             ct0 = capTypes[ci0]
-            if cg.isHeapHandle(ct0) {
+            if cg.varCellHandles.has(cnm0) {
+                hasRefCaps = true
+                kindsSb.append("1")
+            } else if cg.isHeapHandle(ct0) {
                 hasRefCaps = true
                 kindsSb.append("1")
             } else if cg.stripOpt(ct0) == "str" {
@@ -118,15 +160,24 @@ func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
         for ci in range(len(caps)) {
             cnm = caps[ci]
             cty = capTypes[ci]
-            lt = cg.llvmTy(cty)
-            cv = cg.nextTmp()
-            cg.emit(cv + " = load " + lt + ", ptr " + cg.varPtrs[cnm])
-            c64 = cg.toI64(cv, cty)
-            if cg.isHeapHandle(cty) {
-                cg.emit("call void @up_mark_shared(i64 " + c64 + ")")
-                cg.emit("call void @up_promote(i64 " + c64 + ", i32 " + sc + ")")
-            } else if cg.stripOpt(cty) == "str" {
-                cg.emit("call void @up_str_promote(ptr " + cv + ", i32 " + sc + ")")
+            c64 = ""
+            if cg.varCellHandles.has(cnm) {
+                ch = cg.nextTmp()
+                cg.emit(ch + " = load i64, ptr " + cg.varCellHandles[cnm])
+                cg.emit("call void @up_mark_shared(i64 " + ch + ")")
+                cg.emit("call void @up_promote(i64 " + ch + ", i32 " + sc + ")")
+                c64 = ch
+            } else {
+                lt = cg.llvmTy(cty)
+                cv = cg.nextTmp()
+                cg.emit(cv + " = load " + lt + ", ptr " + cg.varPtrs[cnm])
+                c64 = cg.toI64(cv, cty)
+                if cg.isHeapHandle(cty) {
+                    cg.emit("call void @up_mark_shared(i64 " + c64 + ")")
+                    cg.emit("call void @up_promote(i64 " + c64 + ", i32 " + sc + ")")
+                } else if cg.stripOpt(cty) == "str" {
+                    cg.emit("call void @up_str_promote(ptr " + cv + ", i32 " + sc + ")")
+                }
             }
             epi = cg.nextTmp()
             cg.emit(epi + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(ci + 1) + ", i32 " + str(n.line) + ", i32 1)")
@@ -345,6 +396,18 @@ func cgeEmitIndexAndOptIndex(cg: Codegen, id: int, n: Node) -> str {
             r = cg.nextTmp()
             cg.emit(r + " = call ptr @up_span_char_at(%UpSpan " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
             cg.lastType = "str"
+            return r
+        }
+        if ct == "Bytes" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_bytes_get(i64 " + cont + ", i64 " + idx + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if ct == "ByteBuf" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_bytebuf_get(i64 " + cont + ", i64 " + idx + ")")
+            cg.lastType = "int"
             return r
         }
         if ct.startsWith("Span<") {
@@ -691,15 +754,19 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
         sty = "%ShArg_" + str(cg.thunkCnt)
         # Build arg struct { %UpFlowBox, arg0, arg1, ... }
         cg.thunks.append(sty + " = type { %UpFlowBox")
+        hasMarshaledArg = false
         for i in range(len(atypes)) {
-            cg.thunks.append(", " + cg.llvmTy(atypes[i]))
+            atF = atypes[i]
+            if atF == "str" || atF == "Bytes" || atF == "Chan" || atF == "CancelToken" || cg.tc.isPodStructType(atF) {
+                hasMarshaledArg = true
+                cg.thunks.append(", ptr")
+            } else {
+                cg.thunks.append(", " + cg.llvmTy(atF))
+            }
         }
         cg.thunks.append(" }\n")
-        hasStrArg = false
-        for i in range(len(atypes)) {
-            if atypes[i] == "str" { hasStrArg = true }
-        }
-        pureThunk = !cg.opt.needsFuncScope(cname) && !cg.opt.canFuncThrow(cname) && retT != "str" && !hasStrArg
+        retIsPod = cg.tc.isPodStructType(retT)
+        pureThunk = !cg.opt.needsFuncScope(cname) && !cg.opt.canFuncThrow(cname) && retT != "str" && retT != "Bytes" && !retIsPod && !hasMarshaledArg
         if pureThunk {
             cg.thunks.append("define internal ptr @" + tk + "(ptr %raw) {\nentry:\n")
             for i in range(len(atypes)) {
@@ -745,8 +812,32 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
                 cg.thunks.append("  br i1 %ok, label %run, label %on_err\nrun:\n")
             }
             for i in range(len(atypes)) {
-                cg.thunks.append("  %ap_" + str(i) + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
-                cg.thunks.append("  %av_" + str(i) + " = load " + cg.llvmTy(atypes[i]) + ", ptr %ap_" + str(i) + "\n")
+                si = str(i)
+                atF = atypes[i]
+                cg.thunks.append("  %ap_" + si + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n")
+                if atF == "Bytes" {
+                    cg.thunks.append("  %araw_" + si + " = load ptr, ptr %ap_" + si + "\n")
+                    cg.thunks.append("  %av_" + si + " = call i64 @up_bytes_copy_from_raw(ptr %araw_" + si + ")\n")
+                } else if atF == "Chan" {
+                    cg.thunks.append("  %araw_" + si + " = load ptr, ptr %ap_" + si + "\n")
+                    cg.thunks.append("  %av_" + si + " = call i64 @up_chan_import_raw(ptr %araw_" + si + ")\n")
+                } else if atF == "CancelToken" {
+                    cg.thunks.append("  %araw_" + si + " = load ptr, ptr %ap_" + si + "\n")
+                    cg.thunks.append("  %av_" + si + " = call i64 @up_cancel_import_raw(ptr %araw_" + si + ")\n")
+                } else if cg.tc.isPodStructType(atF) {
+                    bCls = cg.tc.stripOpt(cg.tc.stripFrozen(atF))
+                    tidA = cg.tc.clsIds[bCls]
+                    tnmA = cg.internStr(bCls)
+                    cg.thunks.append("  %araw_" + si + " = load ptr, ptr %ap_" + si + "\n" +
+                        "  %aszp_" + si + " = getelementptr %struct." + bCls + ", ptr null, i32 1\n" +
+                        "  %asz_" + si + " = ptrtoint ptr %aszp_" + si + " to i64\n" +
+                        "  %aar_" + si + " = call %UpAllocRes @up_alloc_pay(i32 %sc, i32 " + str(tidA) + ", ptr " + tnmA + ", i64 %asz_" + si + ", ptr null, ptr null, i32 0, i32 1)\n" +
+                        "  %av_" + si + " = extractvalue %UpAllocRes %aar_" + si + ", 0\n" +
+                        "  %apay_" + si + " = extractvalue %UpAllocRes %aar_" + si + ", 1\n" +
+                        "  call ptr @memcpy(ptr %apay_" + si + ", ptr %araw_" + si + ", i64 %asz_" + si + ")\n")
+                } else {
+                    cg.thunks.append("  %av_" + si + " = load " + cg.llvmTy(atF) + ", ptr %ap_" + si + "\n")
+                }
             }
             if retT == "nil" {
                 cg.thunks.append("  call void @u_" + cname + "(")
@@ -765,6 +856,7 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
             cg.thunks.append("  call void @up_try_pop()\n")
             if retT != "nil" {
                 rbit = "%res"
+                retKindCode = 0
                 if cg.llvmTy(retT) == "double" {
                     cg.thunks.append("  %rb = bitcast double %res to i64\n")
                     rbit = "%rb"
@@ -773,6 +865,23 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
                     cg.thunks.append("  %rdup = call ptr @up_str_dup_c(ptr %res, i64 %rlen)\n")
                     cg.thunks.append("  %rb = ptrtoint ptr %rdup to i64\n")
                     rbit = "%rb"
+                    retKindCode = 1
+                } else if retT == "Bytes" {
+                    cg.thunks.append("  %rdup = call ptr @up_bytes_export_raw(i64 %res)\n")
+                    cg.thunks.append("  %rb = ptrtoint ptr %rdup to i64\n")
+                    rbit = "%rb"
+                    retKindCode = 2
+                } else if retIsPod {
+                    rCls = cg.tc.stripOpt(cg.tc.stripFrozen(retT))
+                    tidR = cg.tc.clsIds[rCls]
+                    cg.thunks.append("  %rpay = call ptr @up_deref(i64 %res, i32 " + str(tidR) + ", i32 0, i32 1)\n" +
+                        "  %rszp = getelementptr %struct." + rCls + ", ptr null, i32 1\n" +
+                        "  %rsz = ptrtoint ptr %rszp to i64\n" +
+                        "  %rdup = call ptr @malloc(i64 %rsz)\n" +
+                        "  call ptr @memcpy(ptr %rdup, ptr %rpay, i64 %rsz)\n" +
+                        "  %rb = ptrtoint ptr %rdup to i64\n")
+                    rbit = "%rb"
+                    retKindCode = 2
                 } else if cg.llvmTy(retT) == "ptr" {
                     cg.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
                     rbit = "%rb"
@@ -782,9 +891,9 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
                 }
                 cg.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
                 cg.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
-                if retT == "str" {
+                if retKindCode != 0 {
                     cg.thunks.append("  %rkp = getelementptr %UpTaskBase, ptr %raw, i32 0, i32 5\n")
-                    cg.thunks.append("  store i8 1, ptr %rkp\n")
+                    cg.thunks.append("  store i8 " + str(retKindCode) + ", ptr %rkp\n")
                 }
             }
             cg.thunks.append("  br label %fin\non_err:\n")
@@ -793,7 +902,8 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
             }
             cg.thunks.append("  %eh = call i64 @up_exc_take_error()\n  %emsg = call ptr @up_err_msg(i64 %eh)\n  %elen = call i64 @up_str_len(ptr %emsg)\n  %edup = call ptr @up_str_dup_c(ptr %emsg, i64 %elen)\n  call void @up_flow_set_err(ptr %raw, ptr %edup)\n  br label %fin\nfin:\n")
             for i in range(len(atypes)) {
-                if atypes[i] == "str" {
+                atF = atypes[i]
+                if atF == "str" || atF == "Bytes" || cg.tc.isPodStructType(atF) {
                     si = str(i)
                     cg.thunks.append("  %fap_" + si + " = getelementptr " + sty + ", ptr %raw, i32 0, i32 " + str(i + 1) + "\n  %fav_" + si + " = load ptr, ptr %fap_" + si + "\n  call void @free(ptr %fav_" + si + ")\n  store ptr null, ptr %fap_" + si + "\n")
                 }
@@ -810,14 +920,40 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
         for i in range(len(avals)) {
             fp = cg.nextTmp()
             cg.emit(fp + " = getelementptr " + sty + ", ptr " + box + ", i32 0, i32 " + str(i + 1))
-            if atypes[i] == "str" {
+            atF = atypes[i]
+            if atF == "str" {
                 slen = cg.nextTmp()
                 sdup = cg.nextTmp()
                 cg.emit(slen + " = call i64 @up_str_len(ptr " + avals[i] + ")")
                 cg.emit(sdup + " = call ptr @up_str_dup_c(ptr " + avals[i] + ", i64 " + slen + ")")
                 cg.emit("store ptr " + sdup + ", ptr " + fp)
+            } else if atF == "Bytes" {
+                bdup = cg.nextTmp()
+                cg.emit(bdup + " = call ptr @up_bytes_export_raw(i64 " + avals[i] + ")")
+                cg.emit("store ptr " + bdup + ", ptr " + fp)
+            } else if atF == "Chan" {
+                cdup = cg.nextTmp()
+                cg.emit(cdup + " = call ptr @up_chan_export_raw(i64 " + avals[i] + ")")
+                cg.emit("store ptr " + cdup + ", ptr " + fp)
+            } else if atF == "CancelToken" {
+                tdup = cg.nextTmp()
+                cg.emit(tdup + " = call ptr @up_cancel_export_raw(i64 " + avals[i] + ")")
+                cg.emit("store ptr " + tdup + ", ptr " + fp)
+            } else if cg.tc.isPodStructType(atF) {
+                bCls = cg.tc.stripOpt(cg.tc.stripFrozen(atF))
+                tidA = cg.tc.clsIds[bCls]
+                apay = cg.nextTmp()
+                aszp = cg.nextTmp()
+                asz = cg.nextTmp()
+                adup = cg.nextTmp()
+                cg.emit(apay + " = call ptr @up_deref(i64 " + avals[i] + ", i32 " + str(tidA) + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit(aszp + " = getelementptr %struct." + bCls + ", ptr null, i32 1")
+                cg.emit(asz + " = ptrtoint ptr " + aszp + " to i64")
+                cg.emit(adup + " = call ptr @malloc(i64 " + asz + ")")
+                cg.emit("call ptr @memcpy(ptr " + adup + ", ptr " + apay + ", i64 " + asz + ")")
+                cg.emit("store ptr " + adup + ", ptr " + fp)
             } else {
-                cg.emit("store " + cg.llvmTy(atypes[i]) + " " + avals[i] + ", ptr " + fp)
+                cg.emit("store " + cg.llvmTy(atF) + " " + avals[i] + ", ptr " + fp)
             }
         }
         cg.emit("call void @up_flow_spawn(ptr @" + tk + ", ptr " + box + ")")
@@ -869,6 +1005,33 @@ func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
             ad = cg.nextTmp()
             cg.emit(ad + " = call ptr @up_flow_take_str(ptr " + fv + ")")
             return ad
+        }
+        if retT == "Bytes" {
+            bh = cg.nextTmp()
+            cg.emit(bh + " = call i64 @up_flow_take_bytes(ptr " + fv + ")")
+            return bh
+        }
+        if cg.tc.isPodStructType(retT) {
+            rClsD = cg.tc.stripOpt(cg.tc.stripFrozen(retT))
+            tidD = cg.tc.clsIds[rClsD]
+            tnmD = cg.internStr(rClsD)
+            rawD = cg.nextTmp()
+            scD = cg.nextTmp()
+            szpD = cg.nextTmp()
+            szD = cg.nextTmp()
+            arD = cg.nextTmp()
+            hD = cg.nextTmp()
+            payD = cg.nextTmp()
+            cg.emit(rawD + " = call ptr @up_flow_take_raw_ptr(ptr " + fv + ")")
+            cg.emit(scD + " = call i32 @up_scope_current()")
+            cg.emit(szpD + " = getelementptr %struct." + rClsD + ", ptr null, i32 1")
+            cg.emit(szD + " = ptrtoint ptr " + szpD + " to i64")
+            cg.emit(arD + " = call %UpAllocRes @up_alloc_pay(i32 " + scD + ", i32 " + str(tidD) + ", ptr " + tnmD + ", i64 " + szD + ", ptr null, ptr null, i32 " + str(n.line) + ", i32 1)")
+            cg.emit(hD + " = extractvalue %UpAllocRes " + arD + ", 0")
+            cg.emit(payD + " = extractvalue %UpAllocRes " + arD + ", 1")
+            cg.emit("call ptr @memcpy(ptr " + payD + ", ptr " + rawD + ", i64 " + szD + ")")
+            cg.emit("call void @free(ptr " + rawD + ")")
+            return hD
         }
         r64 = cg.nextTmp()
         cg.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
@@ -1025,7 +1188,7 @@ func cgeEmitExpr(cg: Codegen, id: int) -> str {
     if id < 0 { cg.lastType = "int"; return "0" }
     n = cg.p.nodes[id]
     cg.lastOptHasVal = ""
-    if n.kind == NodeKind.IntLit || n.kind == NodeKind.FloatLit || n.kind == NodeKind.StrLit || n.kind == NodeKind.BoolLit || n.kind == NodeKind.NilLit || n.kind == NodeKind.Ident || n.kind == NodeKind.Lambda || n.kind == NodeKind.IndirectCall || n.kind == NodeKind.Unary {
+    if n.kind == NodeKind.IntLit || n.kind == NodeKind.FloatLit || n.kind == NodeKind.StrLit || n.kind == NodeKind.EmbedBytes || n.kind == NodeKind.BoolLit || n.kind == NodeKind.NilLit || n.kind == NodeKind.Ident || n.kind == NodeKind.Lambda || n.kind == NodeKind.IndirectCall || n.kind == NodeKind.Unary {
         return cgeEmitLitIdentLambdaUnary(cg, id, n)
     }
     if n.kind == NodeKind.Binary { return cgeEmitBinary(cg, n) }

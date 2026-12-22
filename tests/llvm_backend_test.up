@@ -4,7 +4,7 @@ import c
 import os
 import file
 import process
-import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
+import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmNormLibPathFor, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendDiagReason, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
 import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared, compCacheDir from src.compiler
 import irFindRuntimeDir, irResolveExePath from src.ir_prune
 
@@ -424,7 +424,40 @@ test "llvm_backend: compiler embedded and driver fallback build modes end-to-end
     upBin = os.env("UP_BIN")
     if upBin != "" && llvmHostOs() != "windows" {
         verDrv = process.capture("UP_BACKEND=driver '" + upBin + "' version --verbose")
-        assertTrue(verDrv.contains("up 0.4.2"))
+        assertTrue(verDrv.contains("up 0.5.0"))
         assertTrue(verDrv.contains("driver"))
     }
+}
+
+test "llvm_backend: windows DLL path normalization, MSIX VCLibs, and fallback diagnostics" {
+    assertEq(llvmNormLibPathFor("windows", "C:/Program Files/WindowsApps/Up/lib/LLVM-C.dll"), "C:\\Program Files\\WindowsApps\\Up\\lib\\LLVM-C.dll")
+    assertEq(llvmNormLibPathFor("linux", "/usr/local/lib/libLLVM-18.so"), "/usr/local/lib/libLLVM-18.so")
+
+    winCands = llvmLibCandidatesFor("windows")
+    for i in range(len(winCands)) {
+        assertFalse(winCands[i].contains("/"))
+    }
+    winLldCands = llvmLldCandidatesFor("windows")
+    for i in range(len(winLldCands)) {
+        assertFalse(winLldCands[i].contains("/"))
+    }
+
+    prevBe = os.env("UP_BACKEND")
+    prevDrv = os.env("UP_LLVM_DRIVER")
+    os.setEnv("UP_BACKEND", "driver")
+    os.setEnv("UP_LLVM_DRIVER", "")
+    assertTrue(llvmBackendDiagReason().contains("UP_BACKEND=driver"))
+    os.setEnv("UP_BACKEND", "")
+    os.setEnv("UP_LLVM_DRIVER", "clang")
+    assertTrue(llvmBackendDiagReason().contains("UP_LLVM_DRIVER=clang"))
+    os.setEnv("UP_BACKEND", prevBe)
+    os.setEnv("UP_LLVM_DRIVER", prevDrv)
+
+    winCompat = file.readAll("runtime/win_compat.ll")
+    assertTrue(winCompat.contains("GetModuleHandleA"))
+    assertTrue(winCompat.contains("icmp eq i8 %ch, 47"))
+    assertTrue(winCompat.contains("select i1 %is_sl, i8 92, i8 %ch"))
+
+    msixManifest = file.readAll("packaging/windows/msix/AppxManifest.xml.template")
+    assertTrue(msixManifest.contains("Microsoft.VCLibs.140.00.UWPDesktop"))
 }

@@ -10,8 +10,8 @@ This document tracks the release milestones for `up` from initial self-hosting t
 | `v0.2.0` | Done | Embedded `libLLVM 18` and `lld 18` backend, prebuilt installers (`.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip`), built-in encodings, ser/de, extended compression, and coverage tooling |
 | `v0.3.0` | Done | Self-hosted runtime (`runtime/up/*.up`), direct `-O0` native x86-64/ARM64 backend & linker, `up lsp` IDE extensions + `up debug --dap`, LLVM 18 numeric codegen (`List.cPtr()`, `Simd`, bounds elision, `--fp-contract`), and SSA dominance `-O3` fix |
 | `v0.4.0` | Done | Incremental module AST/signature caching, ThinLTO (`--lto=thin`), exhaustive `match` on enums/unions/`bool`, generic interface bounds (`where T: Comparable`), compile-time `reflect` metadata, extended `Simd<f32, 8>`/`Simd<i32, 4>`, and `@vectorize`/`@unroll` loop hints |
-| `v0.5.0` | Planned | Work-stealing M:N scheduler tuning, `upkg.lock` deterministic dependency resolution, workspace builds, and WASI Preview 2 / mobile zero-copy FFI |
-| `v0.6.0` | Planned | Built-in `up fuzz` compiler and runtime fuzzing, continuous 0 byte leak and RSS regression gates on GCP `n2-standard-8`, and pre-1.0 standard library stabilization |
+| `v0.5.0` | Done | Module `var` globals, class field defaults, `List.sort(cmp)`, mutable closures, `str < >`, char/octal literals, `>>>`/`>>>=`/`//=`/`**=`, `|>`/`<|`, 0-arg trailing blocks, 3-arg `range`, `@embedBytes`, `ByteBuf`, `process.run`/`spawn`, `http.request` (HTTPS/TLS), Bytes-first `crypto`, `date`, `random`, and `chan`/`CancelToken`/`FlowGroup` |
+| `v0.6.0` | Planned | Work-stealing M:N scheduler tuning, `upkg.lock` deterministic dependency resolution, workspace builds, WASI Preview 2, built-in `up fuzz`, and pre-1.0 standard library stabilization |
 | `v1.0.0` | Planned | Stable language specification, C ABI compatibility guarantee, LTS release channels across Linux/macOS/Windows, and 100% verified documentation and reference coverage |
 
 ## Shipped `v0.3.0` Milestone

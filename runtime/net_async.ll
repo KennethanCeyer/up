@@ -13,6 +13,8 @@ declare i32 @getpeername(i32, ptr, ptr)
 declare ptr @inet_ntop(i32, ptr, ptr, i32)
 declare i32 @getsockopt(i32, i32, i32, ptr, ptr)
 declare i32 @accept4(i32, ptr, ptr, i32)
+declare i32 @getaddrinfo(ptr, ptr, ptr, ptr)
+declare void @freeaddrinfo(ptr)
 
 @.net_sh_bin  = private unnamed_addr constant [8 x i8] c"/bin/sh\00", align 1
 @.net_sh_arg0 = private unnamed_addr constant [3 x i8] c"sh\00", align 1
@@ -222,6 +224,75 @@ ret_neg:
   ret i64 -1
 }
 
+define internal i1 @up_net_resolve_ipv4(ptr %host, ptr %out_addr) {
+entry:
+  %isnull = icmp eq ptr %host, null
+  br i1 %isnull, label %fail, label %try_pton
+try_pton:
+  %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %out_addr)
+  %is_ip = icmp eq i32 %ip, 1
+  br i1 %is_ip, label %ok, label %try_dns
+try_dns:
+  %hints = alloca [64 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %hints, i8 0, i64 64, i1 false)
+  %fam_p = getelementptr i8, ptr %hints, i64 4
+  store i32 2, ptr %fam_p, align 4
+  %sock_p = getelementptr i8, ptr %hints, i64 8
+  store i32 1, ptr %sock_p, align 4
+  %res_p = alloca ptr, align 8
+  store ptr null, ptr %res_p, align 8
+  %rc = call i32 @getaddrinfo(ptr %host, ptr null, ptr %hints, ptr %res_p)
+  %bad = icmp ne i32 %rc, 0
+  br i1 %bad, label %fail, label %got_res
+got_res:
+  %res = load ptr, ptr %res_p, align 8
+  %rnull = icmp eq ptr %res, null
+  br i1 %rnull, label %fail, label %pick_sa
+pick_sa:
+  ; With ai_flags == 0 (no AI_CANONNAME): Linux places ai_addr at +24 (ai_canonname=null at +32);
+  ; macOS/iOS/Windows place ai_canonname=null at +24 and ai_addr at +32.
+  %p24p = getelementptr i8, ptr %res, i64 24
+  %p24 = load ptr, ptr %p24p, align 8
+  %p32p = getelementptr i8, ptr %res, i64 32
+  %p32 = load ptr, ptr %p32p, align 8
+  %use24 = icmp ne ptr %p24, null
+  %sa = select i1 %use24, ptr %p24, ptr %p32
+  %sanull = icmp eq ptr %sa, null
+  br i1 %sanull, label %free_fail, label %copy_addr
+copy_addr:
+  %sin_addr_p = getelementptr i8, ptr %sa, i64 4
+  %v4 = load i32, ptr %sin_addr_p, align 4
+  store i32 %v4, ptr %out_addr, align 4
+  call void @freeaddrinfo(ptr %res)
+  br label %ok
+free_fail:
+  call void @freeaddrinfo(ptr %res)
+  br label %fail
+ok:
+  ret i1 true
+fail:
+  ret i1 false
+}
+
+define internal ptr @up_net_resolve(ptr %host) {
+entry:
+  %addr = alloca i32, align 4
+  store i32 0, ptr %addr, align 4
+  %ok = call i1 @up_net_resolve_ipv4(ptr %host, ptr %addr)
+  br i1 %ok, label %fmt, label %emp
+fmt:
+  %buf = alloca [64 x i8], align 1
+  %p = call ptr @inet_ntop(i32 2, ptr %addr, ptr %buf, i32 64)
+  %pnull = icmp eq ptr %p, null
+  br i1 %pnull, label %emp, label %mk
+mk:
+  %n = call i64 @strlen(ptr %p)
+  %s = call ptr @up_str_copy_scope(ptr %p, i64 %n)
+  ret ptr %s
+emp:
+  ret ptr @.rt_str_empty
+}
+
 define internal i64 @up_net_connect(ptr %host, i64 %port) {
 entry:
   call void @up_net_ignore_sigpipe()
@@ -238,7 +309,9 @@ do_conn:
   %p16 = trunc i64 %port to i16
   %np = call i16 @htons(i16 %p16)
   store i16 %np, ptr %prt_p
-  %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %rok = call i1 @up_net_resolve_ipv4(ptr %host, ptr %adr_p)
+  br i1 %rok, label %try_conn, label %err_close
+try_conn:
   %crc = call i32 @connect(i32 %fd, ptr %sa, i32 16)
   %cbad = icmp slt i32 %crc, 0
   br i1 %cbad, label %err_close, label %ok
@@ -1255,9 +1328,8 @@ prep:
   %p16 = trunc i64 %port to i16
   %np = call i16 @htons(i16 %p16)
   store i16 %np, ptr %prt_p
-  %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
-  %ipbad = icmp ne i32 %ip, 1
-  br i1 %ipbad, label %err_close, label %do_conn
+  %rok = call i1 @up_net_resolve_ipv4(ptr %host, ptr %adr_p)
+  br i1 %rok, label %do_conn, label %err_close
 do_conn:
   %crc = call i32 @connect(i32 %fd, ptr %sa, i32 16)
   %imm_ok = icmp eq i32 %crc, 0

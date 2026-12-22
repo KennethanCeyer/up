@@ -1,5 +1,7 @@
 # Self-hosted up compiler: Full recursive-descent + Pratt parser
 
+import file
+import path
 import TokKind, Tok from token
 import NodeKind, Node from ast
 import Diag, diagDedup from diag
@@ -13,6 +15,9 @@ class Parser {
     classes: List<int>
     funcs: List<int>
     consts: List<int>
+    globals: List<int>
+    classFieldDefaults: Map<str, List<int>>
+    embedFiles: List<str>
     annotations: List<int>
     tests: List<int>
     testNames: List<str>
@@ -60,6 +65,9 @@ class Parser {
         this.classes = List<int>()
         this.funcs = List<int>()
         this.consts = List<int>()
+        this.globals = List<int>()
+        this.classFieldDefaults = Map<str, List<int>>()
+        this.embedFiles = List<str>()
         this.annotations = List<int>()
         this.tests = List<int>()
         this.testNames = List<str>()
@@ -212,6 +220,10 @@ class Parser {
         }
         if t.kind == TokKind.Shr {
             this.toks[this.pos] = Tok(TokKind.Gt, ">", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
+            return
+        }
+        if t.kind == TokKind.Ushr {
+            this.toks[this.pos] = Tok(TokKind.Shr, ">>", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
             return
         }
         this.addErr("E_PARSE", "expected '>', got '" + t.val + "'", "", t)
@@ -628,7 +640,7 @@ class Parser {
                 this.adv()
                 v = v + "." + this.adv().val
             }
-            return "s:" + v
+            return "r:" + v
         }
         this.addErr("E_PARSE", "unexpected token '" + t.val + "' in annotation argument", "annotation arguments must be string, int, float, bool, nil, or identifier literals", t)
         this.adv()
@@ -795,6 +807,21 @@ class Parser {
                 this.consts.push(cid)
                 continue
             }
+            if t.kind == TokKind.Ident && t.val == "var" && this.peek(1).kind == TokKind.Ident {
+                this.adv()
+                vtok = this.expect(TokKind.Ident)
+                vtann = ""
+                if this.cur().kind == TokKind.Colon {
+                    this.adv()
+                    vtann = this.parseTypeStr()
+                }
+                this.expect(TokKind.Assign)
+                vrhs = this.parseExpr()
+                vid = this.addNode(NodeKind.VarAssign, vtok.val, vtann, TokKind.Assign, vrhs, -1, 2, vtok.line, vtok.file)
+                this.setSpan(vid, vtok)
+                this.globals.push(vid)
+                continue
+            }
             if t.kind == TokKind.KwEnum {
                 eid = this.parseEnum()
                 this.enums.push(eid)
@@ -957,6 +984,7 @@ class Parser {
             if tk == TokKind.Lt { depth += 1 }
             else if tk == TokKind.Gt { depth -= 1 }
             else if tk == TokKind.Shr { depth -= 2 }
+            else if tk == TokKind.Ushr { depth -= 3 }
             else if tk == TokKind.LBrace || tk == TokKind.RBrace || tk == TokKind.EOF { return false }
             i += 1
         }
@@ -1076,12 +1104,17 @@ class Parser {
                 fname = this.expect(TokKind.Ident).val
                 this.expect(TokKind.Colon)
                 ftype = this.parseTypeStr()
+                defExpr = -1
                 if this.cur().kind == TokKind.Assign {
                     this.adv()
-                    this.parseExpr()
+                    defExpr = this.parseExpr()
                 }
                 this.pushS(cid, fname)
                 this.pushT(cid, ftype)
+                if !this.classFieldDefaults.has(cname) {
+                    this.classFieldDefaults[cname] = List<int>()
+                }
+                this.classFieldDefaults[cname].push(defExpr)
                 if len(memberAnns) > 0 {
                     this.attachAnnotations(memberAnns, "field", cname, fname, ftype)
                 }
@@ -1567,14 +1600,21 @@ class Parser {
                 a1 = this.parseExpr()
                 startE = -1
                 endE = a1
+                stepE = -1
                 if this.cur().kind == TokKind.Comma {
                     this.adv()
                     startE = a1
                     endE = this.parseExpr()
+                    if this.cur().kind == TokKind.Comma {
+                        this.adv()
+                        stepE = this.parseExpr()
+                    }
                 }
                 this.expect(TokKind.RParen)
                 body = this.parseBlock(0)
-                return this.addNode(NodeKind.ForStmt, vname, "", 0, startE, endE, body, t.line, t.file)
+                fidR = this.addNode(NodeKind.ForStmt, vname, "", 0, startE, endE, body, t.line, t.file)
+                if stepE >= 0 { this.pushKid(fidR, stepE) }
+                return fidR
             }
             iterE = this.parseCondExpr()
             body = this.parseBlock(0)
@@ -1617,7 +1657,7 @@ class Parser {
         }
         lhs = this.parseExpr()
         op = this.cur().kind
-        if op == TokKind.Assign || (op >= TokKind.AddAssign && op <= TokKind.ModAssign) || (op >= TokKind.AndAssign && op <= TokKind.XorAssign) || op == TokKind.ShlAssign || op == TokKind.ShrAssign {
+        if op == TokKind.Assign || (op >= TokKind.AddAssign && op <= TokKind.ModAssign) || (op >= TokKind.AndAssign && op <= TokKind.XorAssign) || op == TokKind.ShlAssign || op == TokKind.ShrAssign || op == TokKind.UshrAssign || op == TokKind.FloorDivAssign || op == TokKind.PowAssign {
             this.adv()
             rhs = this.parseExpr()
             ln = this.nodes[lhs]
@@ -1692,7 +1732,7 @@ class Parser {
     }
 
     func parseTernary() -> int {
-        cond = this.parseElvis()
+        cond = this.parsePipe()
         if this.cur().kind == TokKind.Question {
             t = this.adv()
             thenE = this.parseExpr()
@@ -1701,6 +1741,69 @@ class Parser {
             return this.addNode(NodeKind.Ternary, "", "", 0, cond, thenE, elseE, t.line, t.file)
         }
         return cond
+    }
+
+    func parsePipe() -> int {
+        left = this.parseElvis()
+        while this.cur().kind == TokKind.PipeFwd {
+            pt = this.adv()
+            right = this.parseElvis()
+            rn = this.nodes[right]
+            if rn.kind == NodeKind.Call || rn.kind == NodeKind.MethodCall {
+                newKids = List<int>()
+                newKids.push(left)
+                for ki in range(len(rn.kids)) { newKids.push(rn.kids[ki]) }
+                this.nodes[right].kids = newKids
+                if len(rn.slist) > 0 {
+                    newS = List<str>()
+                    newS.push("")
+                    for si in range(len(rn.slist)) { newS.push(rn.slist[si]) }
+                    this.nodes[right].slist = newS
+                }
+                left = right
+            } else if rn.kind == NodeKind.Ident {
+                cid = this.addNode(NodeKind.Call, rn.s1, rn.s2, 0, -1, -1, -1, pt.line, pt.file)
+                this.setSpan(cid, pt)
+                this.pushKid(cid, left)
+                left = cid
+            } else if rn.kind == NodeKind.Field {
+                mid = this.addNode(NodeKind.MethodCall, rn.s1, "", 0, rn.a, -1, -1, pt.line, pt.file)
+                this.setSpan(mid, pt)
+                this.pushKid(mid, left)
+                left = mid
+            } else {
+                iid = this.addNode(NodeKind.IndirectCall, "", "", 0, right, -1, -1, pt.line, pt.file)
+                this.setSpan(iid, pt)
+                this.pushKid(iid, left)
+                left = iid
+            }
+        }
+        if this.cur().kind == TokKind.PipeBack {
+            pt = this.adv()
+            arg = this.parsePipe()
+            ln = this.nodes[left]
+            if ln.kind == NodeKind.Call || ln.kind == NodeKind.MethodCall {
+                this.pushKid(left, arg)
+                if len(ln.slist) > 0 { this.nodes[left].slist.push("") }
+                return left
+            } else if ln.kind == NodeKind.Ident {
+                cid = this.addNode(NodeKind.Call, ln.s1, ln.s2, 0, -1, -1, -1, pt.line, pt.file)
+                this.setSpan(cid, pt)
+                this.pushKid(cid, arg)
+                return cid
+            } else if ln.kind == NodeKind.Field {
+                mid = this.addNode(NodeKind.MethodCall, ln.s1, "", 0, ln.a, -1, -1, pt.line, pt.file)
+                this.setSpan(mid, pt)
+                this.pushKid(mid, arg)
+                return mid
+            } else {
+                iid = this.addNode(NodeKind.IndirectCall, "", "", 0, left, -1, -1, pt.line, pt.file)
+                this.setSpan(iid, pt)
+                this.pushKid(iid, arg)
+                return iid
+            }
+        }
+        return left
     }
 
     func parseElvis() -> int {
@@ -1792,7 +1895,7 @@ class Parser {
 
     func parseShift() -> int {
         left = this.parseAdd()
-        while this.cur().kind == TokKind.Shl || this.cur().kind == TokKind.Shr {
+        while this.cur().kind == TokKind.Shl || this.cur().kind == TokKind.Shr || this.cur().kind == TokKind.Ushr {
             t = this.adv()
             right = this.parseAdd()
             left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
@@ -1874,7 +1977,10 @@ class Parser {
         savedPos = this.pos
         params = List<str>()
         hasArrow = false
-        if this.cur().kind == TokKind.Ident {
+        if this.cur().kind == TokKind.FatArrow {
+            this.adv()
+            hasArrow = true
+        } else if this.cur().kind == TokKind.Ident {
             while this.cur().kind == TokKind.Ident {
                 params.push(this.adv().val)
                 if this.cur().kind == TokKind.Comma { this.adv() } else { break }
@@ -1887,10 +1993,12 @@ class Parser {
                 params = List<str>()
             }
         }
+        lamTag = ""
         if !hasArrow {
             params.push("it")
+            lamTag = "__impl_it__"
         }
-        lid = this.addNode(NodeKind.Lambda, "", "", 0, -1, -1, -1, t0.line, t0.file)
+        lid = this.addNode(NodeKind.Lambda, lamTag, "", 0, -1, -1, -1, t0.line, t0.file)
         for pi in range(len(params)) {
             this.pushS(lid, params[pi])
             this.pushT(lid, "")
@@ -1998,7 +2106,7 @@ class Parser {
                         this.adv()
                         targsM = targsM + "," + this.parseTypeStr()
                     }
-                    if (this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Shr) && len(this.errs) == saveErrM {
+                    if (this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Shr || this.cur().kind == TokKind.Ushr) && len(this.errs) == saveErrM {
                         this.expectGt()
                         if this.cur().kind == TokKind.LParen {
                             targ = targsM
@@ -2704,7 +2812,7 @@ class Parser {
                     this.adv()
                     gArgs = gArgs + "," + this.parseTypeStr()
                 }
-                if (this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Shr) && len(this.errs) == saveErrG {
+                if (this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Shr || this.cur().kind == TokKind.Ushr) && len(this.errs) == saveErrG {
                     this.expectGt()
                     if this.cur().kind == TokKind.LParen || this.cur().kind == TokKind.Dot {
                         return this.addNode(NodeKind.Ident, name, gArgs, 0, -1, -1, -1, t.line, t.file)
@@ -2715,6 +2823,34 @@ class Parser {
                 while len(this.diags) > saveDiagG { this.diags.pop() }
             }
             return this.addNode(NodeKind.Ident, name, "", 0, -1, -1, -1, t.line, t.file)
+        }
+        if t.kind == TokKind.At && this.peek(1).kind == TokKind.Ident && (this.peek(1).val == "embed" || this.peek(1).val == "embedBytes" || this.peek(1).val == "embed_bytes") {
+            this.adv()
+            embKind = this.adv().val
+            this.expect(TokKind.LParen)
+            pathTok = this.expect(TokKind.Str)
+            this.expect(TokKind.RParen)
+            relP = pathTok.val
+            fullP = relP
+            if !path.isAbs(relP) && t.file != "" {
+                baseDir = path.dir(t.file)
+                if baseDir != "" && baseDir != "." {
+                    fullP = path.join(baseDir, relP)
+                }
+            }
+            if !file.exists(fullP) {
+                this.addErr("E_EMBED_NOT_FOUND", "embedded asset not found: '" + relP + "' (resolved to '" + fullP + "')", "verify the path relative to the current .up source file", pathTok)
+                if embKind == "embed" {
+                    return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
+                }
+                return this.addNode(NodeKind.EmbedBytes, "", "", 0, -1, -1, -1, t.line, t.file)
+            }
+            this.embedFiles.push(fullP)
+            if embKind == "embed" {
+                embContent = file.readAll(fullP)
+                return this.addNode(NodeKind.StrLit, embContent, "", 0, -1, -1, -1, t.line, t.file)
+            }
+            return this.addNode(NodeKind.EmbedBytes, fullP, "", 0, -1, -1, -1, t.line, t.file)
         }
         this.addErr("E_PARSE", "unexpected expression token '" + t.val + "'", "", t)
         this.adv()

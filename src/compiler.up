@@ -14,7 +14,7 @@ import Codegen from codegen
 import Diag, diagRender, diagDedup from diag
 import irFindRuntimeDir from ir_prune
 import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmLowerIr from wasm_lower
-import llvmHasEmbeddedCodegen, llvmHasThinLto, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinkObjects, llvmLinkObjectsEx, llvmLinkObjectsFull, llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr from llvm_backend
+import llvmHasEmbeddedCodegen, llvmHasThinLto, llvmBackendDiagReason, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinkObjects, llvmLinkObjectsEx, llvmLinkObjectsFull, llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr from llvm_backend
 import nbTryCompileAndLink from native_link
 
 func compPrintDiags(diags: List<Diag>, fallbackErrs: List<str>, sources: Map<str, str>) -> nil {
@@ -195,6 +195,18 @@ func compLinkDriverObjs(cdir: str, objPaths: List<str>, binKey: str, cachedBin: 
     return compLinkDriverObjsEx(cdir, objPaths, binKey, cachedBin, target, sharedLib, debugSym, false)
 }
 
+func compReportDriverFailure(driver: str, rc: int) -> nil {
+    if rc == 0 { return }
+    if os.env("UP_BACKEND").toLower() == "driver" || os.env("UP_LLVM_DRIVER") != "" {
+        return
+    }
+    if !llvmHasEmbeddedCodegen() {
+        io.eprintln("up: fallback external driver '" + driver + "' failed (exit " + str(rc) + ") because the embedded LLVM 18 backend could not be loaded:")
+        io.eprintln("  " + llvmBackendDiagReason())
+        io.eprintln("  run 'up version --verbose' for full backend diagnostics.")
+    }
+}
+
 func compLinkDriverObjsEx(cdir: str, objPaths: List<str>, binKey: str, cachedBin: str, target: str, sharedLib: bool, debugSym: bool, useThinLto: bool) -> int {
     driver = compResolveDriver(target)
     lcmd = StrBuf()
@@ -229,6 +241,7 @@ func compLinkDriverObjsEx(cdir: str, objPaths: List<str>, binKey: str, cachedBin
     if rspPath != "" && file.exists(rspPath) {
         file.remove(rspPath)
     }
+    if lrc != 0 { compReportDriverFailure(driver, lrc) }
     return lrc
 }
 
@@ -351,8 +364,8 @@ func compUseFpContract(optLevel: str) -> bool {
     return v == "1" || v == "true" || v == "fast" || v == "on"
 }
 
-func compEmitIrForTargetOpt(entryPath: str, entrySrc: str, target: str, covFile: str, covMaxLine: int, optLevel: str) -> str {
-    p = loaderParseWithImports(entryPath, entrySrc)
+func compEmitIrForTargetOptEx(entryPath: str, entrySrc: str, target: str, covFile: str, covMaxLine: int, optLevel: str, noCache: bool) -> str {
+    p = loaderParseWithImportsOpt(entryPath, entrySrc, noCache)
     if len(p.errs) > 0 || len(p.diags) > 0 {
         compPrintDiags(p.diags, p.errs, p.sources)
         return ""
@@ -385,6 +398,10 @@ func compEmitIrForTargetOpt(entryPath: str, entrySrc: str, target: str, covFile:
         return wasmLowerIr(ir, target, exports)
     }
     return compPatchTargetPlatform(ir, target)
+}
+
+func compEmitIrForTargetOpt(entryPath: str, entrySrc: str, target: str, covFile: str, covMaxLine: int, optLevel: str) -> str {
+    return compEmitIrForTargetOptEx(entryPath, entrySrc, target, covFile, covMaxLine, optLevel, false)
 }
 
 func compEmitIrForTarget(entryPath: str, entrySrc: str, target: str, covFile: str, covMaxLine: int) -> str {
@@ -456,7 +473,10 @@ func compBuildDebugEx(entryPath: str, entrySrc: str, extraSrc: str, outPath: str
     if extraObjs != "" { extraObjs = " " + extraObjs }
     cmd = driver + " -g -O0" + compZigTargetFlag(driver, "") + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compCompatArg("") + extraObjs + compLinkLibs("", false) + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
-    if rc != 0 { return rc }
+    if rc != 0 {
+        compReportDriverFailure(driver, rc)
+        return rc
+    }
 
     if outPath != cachedBin {
         return compCopyFile(cachedBin, outPath)
@@ -530,7 +550,10 @@ func compBuildTrace(entryPath: str, entrySrc: str, extraSrc: str, outPath: str, 
     if extraObjs != "" { extraObjs = " " + extraObjs }
     cmd = driver + " " + flags + compZigTargetFlag(driver, "") + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compCompatArg("") + extraObjs + compLinkLibs("", false) + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
-    if rc != 0 { return rc }
+    if rc != 0 {
+        compReportDriverFailure(driver, rc)
+        return rc
+    }
 
     if outPath != cachedBin {
         return compCopyFile(cachedBin, outPath)
@@ -576,7 +599,10 @@ func compBuildWithDebugInfo(entryPath: str, entrySrc: str, outPath: str, optLeve
     if extraObjs != "" { extraObjs = " " + extraObjs }
     cmd = driver + " " + flags + rdyn + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compCompatArg(target) + extraObjs + compLinkLibs(target, false) + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
-    if rc != 0 { return rc }
+    if rc != 0 {
+        compReportDriverFailure(driver, rc)
+        return rc
+    }
 
     if outPath != cachedBin {
         return compCopyFile(cachedBin, outPath)
@@ -791,6 +817,12 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
     if eff == "" { return ir }
     lo = eff.toLower()
     out = ir
+    patArch = "@.cl_" + "arch      = private unnamed_addr constant [7 x i8] c\"x86_64\\00\", align 1\n"
+    patArchCp = "call ptr @up_str_" + "copy_scope(ptr @.cl_arch, i64 6)\n"
+    if (lo.contains("aarch64") || lo.contains("arm64") || (target == "" && !compHostIsX86_64())) && out.contains("@.cl_arch") {
+        out = out.replace(patArch, "@.cl_arch      = private unnamed_addr constant [8 x i8] c\"aarch64\\00\", align 1\n")
+        out = out.replace(patArchCp, "call ptr @up_str_copy_scope(ptr @.cl_arch, i64 7)\n")
+    }
     if lo == "linux" {
         if compIsMuslTarget(target) {
             out = compPatchRegMatch64(out)
@@ -851,7 +883,7 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         # Patch 32-bit int returning Winsock2 / CRT calls on instruction lines only (never string constants)
         out = compPatchWinIoCalls(out)
         # Patch socket & epoll close calls to @up_win_close_sock (closesocket + epoll cleanup + CRT _close fallback)
-        if out.contains("@up_net_close_fd") || out.contains("@up_tcp_listener_close") || out.contains("@up_tcp_stream_close") || out.contains("@up_udp_socket_close") || out.contains("@up_aio_loop_close") || out.contains("@up_fd_deinit") {
+        if out.contains("@up_net_close_fd") || out.contains("@up_tcp_listener_close") || out.contains("@up_tcp_stream_close") || out.contains("@up_udp_socket_close") || out.contains("@up_aio_loop_close") || out.contains("@up_fd_deinit") || out.contains("@up_http_") {
             patCl1 = "  %rc = call i32 @close(" + "i32 %fd)\n"
             patCl2 = "  %cl = call i32 @close(" + "i32 %fd)\n"
             patCl3 = "  %cl1 = call i32 @close(" + "i32 %fd)\n"
@@ -880,6 +912,11 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         if out.contains(patRaiseW) {
             out = out.replace(patRaiseW, "  %rc = call i32 @up_win_raise(i32 %s32)\n")
             winDecls = winDecls + "declare i32 @up_win_raise(i32)\n"
+        }
+        patSpawnW = "  %pid = call i32 @up_proc_" + "spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out)\n"
+        if out.contains(patSpawnW) {
+            out = out.replace(patSpawnW, "  %pid = call i32 @up_win_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out)\n")
+            winDecls = winDecls + "declare i32 @up_win_proc_spawn_raw(ptr, ptr, ptr)\n"
         }
         if winDecls != "" {
             out = out + "\n" + winDecls
@@ -1251,7 +1288,10 @@ func compBuildMonolithicIr(ir: str, outPath: str, optLevel: str, target: str, no
     if extraObjs != "" { extraObjs = " " + extraObjs }
     cmd = driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\"" + compatArg + extraObjs + linkLibs + " -o \"" + cachedBin + "\""
     rc = process.exec(cmd)
-    if rc != 0 { return rc }
+    if rc != 0 {
+        compReportDriverFailure(driver, rc)
+        return rc
+    }
 
     if outPath != cachedBin {
         return compCopyFile(cachedBin, outPath)
@@ -1260,7 +1300,7 @@ func compBuildMonolithicIr(ir: str, outPath: str, optLevel: str, target: str, no
 }
 
 func compBuildMonolithicEx(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool, sharedLib: bool) -> int {
-    ir = compEmitIrForTargetOpt(entryPath, entrySrc, target, covFile, covMaxLine, optLevel)
+    ir = compEmitIrForTargetOptEx(entryPath, entrySrc, target, covFile, covMaxLine, optLevel, noCache)
     return compBuildMonolithicIr(ir, outPath, optLevel, target, noCache, sharedLib)
 }
 
@@ -1503,7 +1543,10 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
         } else {
             rc1 = compRunCcUnit(missCmds[0], missTmpObjs[0], missObjs[0], missLls[0])
         }
-        if rc1 != 0 { return rc1 }
+        if rc1 != 0 {
+            if !useEmbedded { compReportDriverFailure(driver, rc1) }
+            return rc1
+        }
     } else if len(missObjs) > 1 {
         flows = List<UpFlow<int>>()
         for mi in range(len(missObjs)) {
@@ -1520,7 +1563,10 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
             r = down flows[mi]
             if r != 0 && failRc == 0 { failRc = r }
         }
-        if failRc != 0 { return failRc }
+        if failRc != 0 {
+            if !useEmbedded { compReportDriverFailure(driver, failRc) }
+            return failRc
+        }
     }
 
     # Link all cached + newly compiled object files into final binary

@@ -1,0 +1,361 @@
+# Self-hosted `up` runtime module: HTTP/1.1 & HTTPS client with headers, chunked decoding, redirects, and dynamic OpenSSL TLS.
+# Compiled by `up build-runtime` into `runtime/selfhost_up.ll`.
+
+import bytes
+import net
+import http
+import dynlib
+import c
+
+## Sign-extend a 32-bit C `int` return value carried in a 64-bit register.
+func rtSextI32(v: int) -> int => (v << 32) >> 32
+
+## Look up response header `name` case-insensitively from an `HttpResponse`.
+@rt.export(sym = "up_http_res_header")
+func rtHttpResHeader(res: HttpResponse, name: str) -> str {
+    raw = res.headersRaw()
+    if raw == "" || name == "" { return "" }
+    want = name.toLower()
+    lines = raw.split("\n")
+    for i in range(len(lines)) {
+        ln = lines[i].trim()
+        col = ln.indexOf(":")
+        if col > 0 {
+            k = ln.slice(0, col).trim().toLower()
+            if k == want {
+                return ln.slice(col + 1, len(ln)).trim()
+            }
+        }
+    }
+    return ""
+}
+
+func rtHttpOpenSsl() -> DynLib {
+    cands = [
+        "libssl.so.3",
+        "libssl.so.1.1",
+        "libssl.so",
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        "libssl.3.dylib",
+        "libssl.dylib",
+        "libssl-3-x64.dll"
+    ]
+    for i in range(len(cands)) {
+        dl = dynlib.open(cands[i])
+        if dl.isValid() { return dl }
+    }
+    return dynlib.open("libssl.so.3")
+}
+
+func rtHttpParseHexInt(s: str) -> int {
+    t = s.trim()
+    semi = t.indexOf(";")
+    if semi >= 0 { t = t.slice(0, semi).trim() }
+    n = len(t)
+    if n == 0 { return -1 }
+    val = 0
+    sp = t.readN(0, n)
+    for i in range(n) {
+        b = sp.byteAt(i)
+        d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        else if b >= 97 && b <= 102 { d = b - 87 }
+        else if b >= 65 && b <= 70 { d = b - 55 }
+        else { return -1 }
+        val = (val << 4) | d
+    }
+    return val
+}
+
+func rtHttpDecodeChunked(raw: Bytes) -> Bytes {
+    n = raw.len()
+    out = ByteBuf(n)
+    pos = 0
+    while pos < n {
+        # Find CRLF ending chunk-size line
+        le = pos
+        while le + 1 < n && !(raw.get(le) == 13 && raw.get(le + 1) == 10) {
+            le += 1
+        }
+        if le + 1 >= n { break }
+        szStr = raw.slice(pos, le).toStr()
+        csz = rtHttpParseHexInt(szStr)
+        if csz <= 0 { break }
+        dataStart = le + 2
+        if dataStart + csz > n { csz = n - dataStart }
+        if csz > 0 {
+            out.pushBytes(raw.slice(dataStart, dataStart + csz))
+        }
+        pos = dataStart + csz
+        if pos + 1 < n && raw.get(pos) == 13 && raw.get(pos + 1) == 10 {
+            pos += 2
+        }
+    }
+    return out.toBytes()
+}
+
+func rtHttpFindHeaderEnd(raw: Bytes) -> int {
+    n = raw.len()
+    i = 0
+    while i + 3 < n {
+        if raw.get(i) == 13 && raw.get(i + 1) == 10 && raw.get(i + 2) == 13 && raw.get(i + 3) == 10 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int) -> HttpResponse {
+    isHttps = false
+    rest = url
+    if rest.startsWith("https://") {
+        isHttps = true
+        rest = rest.slice(8, len(rest))
+    } else if rest.startsWith("http://") {
+        rest = rest.slice(7, len(rest))
+    } else {
+        return http.makeResponse(0, bytes.alloc(0), "")
+    }
+    slash = rest.indexOf("/")
+    qmark = rest.indexOf("?")
+    authority = rest
+    reqPath = "/"
+    if slash >= 0 && (qmark < 0 || slash < qmark) {
+        authority = rest.slice(0, slash)
+        reqPath = rest.slice(slash, len(rest))
+    } else if qmark >= 0 {
+        authority = rest.slice(0, qmark)
+        reqPath = "/" + rest.slice(qmark, len(rest))
+    }
+    host = authority
+    port = 80
+    if isHttps { port = 443 }
+    if authority.startsWith("[") {
+        rb = authority.indexOf("]")
+        if rb > 0 {
+            host = authority.slice(1, rb)
+            if rb + 2 < len(authority) && authority.byteAt(rb + 1) == 58 {
+                port = authority.slice(rb + 2, len(authority)).toInt()
+            }
+        }
+    } else {
+        col = authority.indexOf(":")
+        if col > 0 {
+            host = authority.slice(0, col)
+            port = authority.slice(col + 1, len(authority)).toInt()
+        }
+    }
+    if host == "" { return http.makeResponse(0, bytes.alloc(0), "") }
+
+    tmo = timeoutMs
+    if tmo <= 0 { tmo = 30000 }
+    fd = net.connectTimeout(host, port, tmo)
+    if fd < 0 { return http.makeResponse(0, bytes.alloc(0), "") }
+    _ = net.setTimeout(fd, tmo, tmo)
+
+    req = StrBuf()
+    req.append(method)
+    req.append(" ")
+    req.append(reqPath)
+    req.append(" HTTP/1.1\r\nHost: ")
+    req.append(authority)
+    req.append("\r\nConnection: close\r\n")
+    hasUa = false
+    hasCl = false
+    hks = headers.keys()
+    for i in range(len(hks)) {
+        k = hks[i]
+        kl = k.toLower()
+        if kl == "host" || kl == "connection" { continue }
+        if kl == "user-agent" { hasUa = true }
+        if kl == "content-length" { hasCl = true }
+        req.append(k)
+        req.append(": ")
+        req.append(headers[k])
+        req.append("\r\n")
+    }
+    if !hasUa { req.append("User-Agent: up-http/0.5.0\r\n") }
+    if !hasCl && (len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
+        req.append("Content-Length: ")
+        req.append(str(len(body)))
+        req.append("\r\n")
+    }
+    req.append("\r\n")
+    req.append(body)
+    reqBytes = bytes.fromStr(req.str())
+
+    respBuf = ByteBuf(4096)
+    if !isHttps {
+        _ = net.writeBytesFd(fd, reqBytes)
+        while true {
+            chunk = net.readBytesFd(fd, 16384)
+            if chunk.len() <= 0 { break }
+            respBuf.pushBytes(chunk)
+        }
+        _ = net.closeFd(fd)
+    } else {
+        dl = rtHttpOpenSsl()
+        if !dl.isValid() {
+            _ = net.closeFd(fd)
+            return http.makeResponse(0, bytes.alloc(0), "")
+        }
+        fMeth = dl.sym("TLS_client_method")
+        fCtxNew = dl.sym("SSL_CTX_new")
+        fCtxFree = dl.sym("SSL_CTX_free")
+        fCtxDefPaths = dl.sym("SSL_CTX_set_default_verify_paths")
+        fCtxSetVerify = dl.sym("SSL_CTX_set_verify")
+        fSslNew = dl.sym("SSL_new")
+        fSslFree = dl.sym("SSL_free")
+        fSslSetFd = dl.sym("SSL_set_fd")
+        fSslSet1Host = dl.sym("SSL_set1_host")
+        fSslGetVerify = dl.sym("SSL_get_verify_result")
+        fSslCtrl = dl.sym("SSL_ctrl")
+        fSslConn = dl.sym("SSL_connect")
+        fSslWrite = dl.sym("SSL_write")
+        fSslRead = dl.sym("SSL_read")
+        fSslShut = dl.sym("SSL_shutdown")
+        if fMeth == 0 || fCtxNew == 0 || fSslNew == 0 || fSslSet1Host == 0 || fSslConn == 0 || fSslWrite == 0 || fSslRead == 0 {
+            _ = net.closeFd(fd)
+            return http.makeResponse(0, bytes.alloc(0), "")
+        }
+        methPtr = dl.call0(fMeth)
+        ctx = dl.call1(fCtxNew, methPtr)
+        if ctx == 0 {
+            _ = net.closeFd(fd)
+            return http.makeResponse(0, bytes.alloc(0), "")
+        }
+        if fCtxDefPaths != 0 { _ = dl.call1(fCtxDefPaths, ctx) }
+        if fCtxSetVerify != 0 { _ = dl.call3(fCtxSetVerify, ctx, 1, 0) }
+        ssl = dl.call1(fSslNew, ctx)
+        if ssl == 0 {
+            if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
+            _ = net.closeFd(fd)
+            return http.makeResponse(0, bytes.alloc(0), "")
+        }
+        _ = dl.call2(fSslSetFd, ssl, fd)
+        hostPtr = int(c.cstr(host))
+        if fSslCtrl != 0 {
+            _ = dl.call4(fSslCtrl, ssl, 55, 0, hostPtr)
+        }
+        if fSslSet1Host != 0 {
+            _ = dl.call2(fSslSet1Host, ssl, hostPtr)
+        }
+        connRc = rtSextI32(dl.call1(fSslConn, ssl))
+        verifyOk = connRc == 1
+        if verifyOk && fSslGetVerify != 0 {
+            verifyOk = rtSextI32(dl.call1(fSslGetVerify, ssl)) == 0
+        }
+        if verifyOk {
+            reqPtr = int(reqBytes.ptr())
+            reqLen = reqBytes.len()
+            sent = 0
+            while sent < reqLen {
+                w = rtSextI32(dl.call3(fSslWrite, ssl, reqPtr + sent, reqLen - sent))
+                if w <= 0 { break }
+                sent += w
+            }
+            tmpB = bytes.alloc(16384)
+            tmpPtr = int(tmpB.ptr())
+            while true {
+                rn = rtSextI32(dl.call3(fSslRead, ssl, tmpPtr, 16384))
+                if rn <= 0 { break }
+                {
+                    seg = tmpB.slice(0, rn)
+                    respBuf.pushBytes(seg)
+                }
+            }
+            if fSslShut != 0 { _ = dl.call1(fSslShut, ssl) }
+        }
+        if fSslFree != 0 { _ = dl.call1(fSslFree, ssl) }
+        if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
+        _ = net.closeFd(fd)
+    }
+
+    rawAll = respBuf.toBytes()
+    hdrEnd = rtHttpFindHeaderEnd(rawAll)
+    if hdrEnd < 0 {
+        return http.makeResponse(0, rawAll, "")
+    }
+    hdrStr = rawAll.slice(0, hdrEnd).toStr()
+    status = 0
+    nl0 = hdrStr.indexOf("\n")
+    statusLine = hdrStr
+    if nl0 >= 0 { statusLine = hdrStr.slice(0, nl0).trim() }
+    sp1 = statusLine.indexOf(" ")
+    if sp1 >= 0 {
+        restSt = statusLine.slice(sp1 + 1, len(statusLine)).trim()
+        sp2 = restSt.indexOf(" ")
+        if sp2 > 0 { status = restSt.slice(0, sp2).toInt() }
+        else { status = restSt.toInt() }
+    }
+    bodyRaw = rawAll.slice(hdrEnd + 4, rawAll.len())
+    if hdrStr.toLower().contains("transfer-encoding:") && hdrStr.toLower().contains("chunked") {
+        bodyRaw = rtHttpDecodeChunked(bodyRaw)
+    }
+    return http.makeResponse(status, bodyRaw, hdrStr)
+}
+
+func rtHttpUrlOrigin(u: str) -> str {
+    schEnd = u.indexOf("://")
+    if schEnd < 0 { return "" }
+    after = u.slice(schEnd + 3, len(u))
+    sl = after.indexOf("/")
+    qm = after.indexOf("?")
+    cut = sl
+    if qm >= 0 && (cut < 0 || qm < cut) { cut = qm }
+    if cut >= 0 { return u.slice(0, schEnd + 3 + cut).toLower() }
+    return u.toLower()
+}
+
+## Perform an HTTP/HTTPS request with custom headers, timeout, chunked decoding, and redirect following.
+@rt.export(sym = "up_http_request")
+func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int) -> HttpResponse {
+    curUrl = url
+    curMethod = method
+    curBody = body
+    curHeaders = headers
+    for hop in range(6) {
+        res = rtHttpExchangeOnce(curMethod, curUrl, curHeaders, curBody, timeoutMs)
+        st = res.status()
+        if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && hop < 5 {
+            loc = res.header("location")
+            if loc == "" { return res }
+            prevOrigin = rtHttpUrlOrigin(curUrl)
+            if loc.startsWith("http://") || loc.startsWith("https://") {
+                curUrl = loc
+            } else if loc.startsWith("/") {
+                schEnd = curUrl.indexOf("://")
+                if schEnd >= 0 {
+                    after = curUrl.slice(schEnd + 3, len(curUrl))
+                    sl = after.indexOf("/")
+                    origin = curUrl
+                    if sl >= 0 { origin = curUrl.slice(0, schEnd + 3 + sl) }
+                    curUrl = origin + loc
+                }
+            } else {
+                return res
+            }
+            if rtHttpUrlOrigin(curUrl) != prevOrigin {
+                safeH = Map<str, str>()
+                hks = curHeaders.keys()
+                for hi in range(len(hks)) {
+                    hk = hks[hi]
+                    hkl = hk.toLower()
+                    if hkl != "authorization" && hkl != "proxy-authorization" && hkl != "cookie" {
+                        safeH[hk] = curHeaders[hk]
+                    }
+                }
+                curHeaders = safeH
+            }
+            if st == 303 || ((st == 301 || st == 302) && curMethod == "POST") {
+                curMethod = "GET"
+                curBody = ""
+            }
+            continue
+        }
+        return res
+    }
+    return http.makeResponse(0, bytes.alloc(0), "")
+}

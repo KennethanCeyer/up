@@ -157,6 +157,46 @@ func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
     }
     if m == "sort" {
         et = cg.listElemTy(rt)
+        if len(n.kids) == 1 {
+            closH = cg.emitExpr(n.kids[0])
+            elt = cg.llvmTy(et)
+            etTag = elt
+            if etTag == "ptr" { etTag = "ptr" }
+            else if etTag == "double" { etTag = "f64" }
+            else if etTag == "i1" { etTag = "i1" }
+            else { etTag = "i64" }
+            thunkNm = "__up_sort_cmp_" + etTag
+            if !cg.emittedSortThunks.has(thunkNm) {
+                cg.emittedSortThunks[thunkNm] = 1
+                cg.thunks.append("define internal i64 @" + thunkNm + "(i64 %clos, i64 %a64, i64 %b64) {\nentry:\n" +
+                    "  %fp_slot = call ptr @up_list_elem_ptr_8(i64 %clos, i64 0, i32 0, i32 1)\n" +
+                    "  %fp_i = load i64, ptr %fp_slot\n" +
+                    "  %fp = inttoptr i64 %fp_i to ptr\n")
+                aVal = "%a64"
+                bVal = "%b64"
+                if elt == "double" {
+                    cg.thunks.append("  %av = bitcast i64 %a64 to double\n")
+                    cg.thunks.append("  %bv = bitcast i64 %b64 to double\n")
+                    aVal = "%av"
+                    bVal = "%bv"
+                } else if elt == "ptr" {
+                    cg.thunks.append("  %av = inttoptr i64 %a64 to ptr\n")
+                    cg.thunks.append("  %bv = inttoptr i64 %b64 to ptr\n")
+                    aVal = "%av"
+                    bVal = "%bv"
+                } else if elt == "i1" {
+                    cg.thunks.append("  %av = trunc i64 %a64 to i1\n")
+                    cg.thunks.append("  %bv = trunc i64 %b64 to i1\n")
+                    aVal = "%av"
+                    bVal = "%bv"
+                }
+                cg.thunks.append("  %res = call i64 %fp(i64 %clos, " + elt + " " + aVal + ", " + elt + " " + bVal + ")\n")
+                cg.thunks.append("  ret i64 %res\n}\n\n")
+            }
+            cg.emit("call void @up_list_sort_cmp(i64 " + recv + ", i64 " + closH + ", ptr @" + thunkNm + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = "nil"
+            return "0"
+        }
         if et == "float" {
             cg.emit("call void @up_list_sort_f64(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
         } else if cg.stripOpt(et) == "str" {
@@ -863,9 +903,24 @@ func cgmcEmitCollPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvO
         cg.lastType = retTR
         return resR
     }
-    # User class / interface / abstract polymorphic method call
+    # User class / interface / abstract polymorphic method call (or first-class closure field call)
     base = cg.tc.resolveCls(base)
     mkey = cg.tc.findClassMethodKey(base, n.s1)
+    if mkey == "" && cg.tc.clsFields.has(base) {
+        fClsTy = cg.tc.findClassField(base, n.s1)
+        if fClsTy != "" && upIsFnType(cg.stripOpt(fClsTy)) {
+            fidx = cg.fieldIdx(base, n.s1)
+            tid = 0
+            if cg.tc.clsIds.has(base) { tid = cg.tc.clsIds[base] }
+            objP = cg.nextTmp()
+            cg.emit(objP + " = call ptr " + cg.derefFn(base) + "(i64 " + recv + ", i32 " + str(tid) + ", i32 " + str(n.line) + ", i32 1)")
+            fp = cg.nextTmp()
+            cg.emit(fp + " = getelementptr %struct." + base + ", ptr " + objP + ", i32 0, i32 " + str(fidx))
+            closH = cg.nextTmp()
+            cg.emit(closH + " = load i64, ptr " + fp)
+            return cg.emitIndirectCall(closH, cg.stripOpt(fClsTy), n.kids, n.line)
+        }
+    }
     if mkey == "" { mkey = base + "__" + n.s1 }
     avals = List<str>()
     atypes = List<str>()

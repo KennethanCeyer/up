@@ -245,11 +245,18 @@ func llvmCollectLibDirs() -> List<str> {
     return dirs
 }
 
+func llvmNormLibPathFor(host: str, p: str) -> str {
+    if host == "windows" {
+        return p.replace("/", "\\")
+    }
+    return p
+}
+
 func llvmLibCandidatesFor(host: str) -> List<str> {
     cands = List<str>()
     envLib = os.env("UP_LLVM_LIB")
     if envLib != "" {
-        cands.push(envLib)
+        cands.push(llvmNormLibPathFor(host, envLib))
     }
     # Check symbols already linked in-process first
     cands.push("")
@@ -257,14 +264,14 @@ func llvmLibCandidatesFor(host: str) -> List<str> {
     dirs = llvmCollectLibDirs()
     if host == "windows" {
         for i in range(len(dirs)) {
-            cands.push(dirs[i] + "/up_llvm.dll")
-            cands.push(dirs[i] + "/LLVM-C.dll")
-            cands.push(dirs[i] + "/libLLVM-18.dll")
+            cands.push(llvmNormLibPathFor(host, dirs[i] + "/up_llvm.dll"))
+            cands.push(llvmNormLibPathFor(host, dirs[i] + "/LLVM-C.dll"))
+            cands.push(llvmNormLibPathFor(host, dirs[i] + "/libLLVM-18.dll"))
         }
         cands.push("up_llvm.dll")
         cands.push("LLVM-C.dll")
         cands.push("libLLVM-18.dll")
-        cands.push("C:/Program Files/LLVM/bin/LLVM-C.dll")
+        cands.push("C:\\Program Files\\LLVM\\bin\\LLVM-C.dll")
     } else if host == "macos" || host == "darwin" {
         for i in range(len(dirs)) {
             cands.push(dirs[i] + "/libup_llvm.dylib")
@@ -300,15 +307,15 @@ func llvmLldCandidatesFor(host: str) -> List<str> {
     cands = List<str>()
     envLld = os.env("UP_LLD_LIB")
     if envLld != "" {
-        cands.push(envLld)
+        cands.push(llvmNormLibPathFor(host, envLld))
     }
     cands.push("")
 
     dirs = llvmCollectLibDirs()
     if host == "windows" {
         for i in range(len(dirs)) {
-            cands.push(dirs[i] + "/up_llvm.dll")
-            cands.push(dirs[i] + "/up_lld.dll")
+            cands.push(llvmNormLibPathFor(host, dirs[i] + "/up_llvm.dll"))
+            cands.push(llvmNormLibPathFor(host, dirs[i] + "/up_lld.dll"))
         }
         cands.push("up_lld.dll")
     } else if host == "macos" || host == "darwin" {
@@ -362,7 +369,7 @@ func llvmBackendInit() -> bool {
     cands = llvmLibCandidates()
     for i in range(len(cands)) {
         cand = cands[i]
-        if cand != "" && cand.contains("/") && !file.exists(cand) {
+        if cand != "" && (cand.contains("/") || cand.contains("\\")) && !file.exists(cand) {
             continue
         }
         if c.hasLib("@reg:__up_llvm__=" + cand) {
@@ -416,7 +423,7 @@ func llvmBackendInit() -> bool {
         # Re-open the already-found libLLVM under "__up_lld__"
         for i in range(len(cands)) {
             cand = cands[i]
-            if cand != "" && cand.contains("/") && !file.exists(cand) {
+            if cand != "" && (cand.contains("/") || cand.contains("\\")) && !file.exists(cand) {
                 continue
             }
             if c.hasLib("@reg:__up_lld__=" + cand) && c.hasSym("__up_lld__", "up_lld_link") {
@@ -429,7 +436,7 @@ func llvmBackendInit() -> bool {
         lcands = llvmLldCandidates()
         for i in range(len(lcands)) {
             lc = lcands[i]
-            if lc != "" && lc.contains("/") && !file.exists(lc) {
+            if lc != "" && (lc.contains("/") || lc.contains("\\")) && !file.exists(lc) {
                 continue
             }
             if c.hasLib("@reg:__up_lld__=" + lc) && c.hasSym("__up_lld__", "up_lld_link") {
@@ -464,6 +471,37 @@ func llvmBackendMode() -> str {
     return "driver"
 }
 
+func llvmBackendDiagReason() -> str {
+    mode = os.env("UP_BACKEND").toLower()
+    if mode == "driver" {
+        return "disabled via UP_BACKEND=driver"
+    }
+    envDrv = os.env("UP_LLVM_DRIVER")
+    if mode != "embedded" && envDrv != "" {
+        return "external driver forced via UP_LLVM_DRIVER=" + envDrv
+    }
+    host = llvmHostOs()
+    cands = llvmLibCandidatesFor(host)
+    for i in range(len(cands)) {
+        cand = cands[i]
+        if cand != "" && (cand.contains("/") || cand.contains("\\")) && file.exists(cand) {
+            if host == "windows" {
+                return "found " + cand + " but LoadLibraryA failed (ensure Visual C++ 2015-2022 x64 runtime / Microsoft.VCLibs is installed)"
+            }
+            return "found " + cand + " but failed to load LLVM 18 symbols"
+        }
+    }
+    dirs = llvmCollectLibDirs()
+    shown = StrBuf()
+    lim = len(dirs)
+    if lim > 3 { lim = 3 }
+    for di in range(lim) {
+        if di > 0 { shown.append(", ") }
+        shown.append(llvmNormLibPathFor(host, dirs[di]))
+    }
+    return "embedded LLVM 18 library not found (exe=" + irResolveExePath() + ", searched=" + shown.str() + ")"
+}
+
 func llvmBackendSummary() -> str {
     mode = llvmBackendMode()
     if mode == "embedded" {
@@ -474,7 +512,7 @@ func llvmBackendSummary() -> str {
     }
     drv = os.env("UP_LLVM_DRIVER")
     if drv == "" { drv = "zig cc" }
-    return "driver (" + drv + ")"
+    return "driver (" + drv + ") [embedded unavailable: " + llvmBackendDiagReason() + "]"
 }
 
 # === Triple, CPU, and Pass Pipeline normalization ===

@@ -2,6 +2,7 @@
 ; Zero C runtime files; maps POSIX thread, clock, and dynamic-loader symbols to Win32 SRWLOCK/CV/LoadLibraryA.
 
 declare dllimport ptr @LoadLibraryA(ptr)
+declare dllimport ptr @GetModuleHandleA(ptr)
 declare dllimport ptr @GetProcAddress(ptr, ptr)
 declare dllimport i32 @FreeLibrary(ptr)
 declare dllimport void @AcquireSRWLockExclusive(ptr)
@@ -12,6 +13,15 @@ declare dllimport void @WakeAllConditionVariable(ptr)
 declare dllimport ptr @CreateThread(ptr, i64, ptr, ptr, i32, ptr)
 declare dllimport i32 @WaitForSingleObject(ptr, i32)
 declare dllimport i32 @CloseHandle(ptr)
+declare dllimport i32 @CreatePipe(ptr, ptr, ptr, i32)
+declare dllimport i32 @SetHandleInformation(ptr, i32, i32)
+declare dllimport i32 @CreateProcessA(ptr, ptr, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr)
+declare dllimport i32 @GetExitCodeProcess(ptr, ptr)
+declare dllimport i32 @TerminateProcess(ptr, i32)
+declare dllimport i32 @PeekNamedPipe(ptr, ptr, i32, ptr, ptr, ptr)
+declare i32 @_open_osfhandle(i64, i32)
+declare i64 @_get_osfhandle(i32)
+declare i32 @_setmode(i32, i32)
 declare dllimport i32 @SwitchToThread()
 declare dllimport void @GetSystemTimeAsFileTime(ptr)
 declare dllimport i32 @SetEnvironmentVariableA(ptr, ptr)
@@ -285,10 +295,37 @@ entry:
   ret i32 %fd
 }
 
-; Dynamic library loading
+; Dynamic library loading (normalizes '/' to '\\' for Win32 LoadLibraryA and handles NULL via GetModuleHandleA)
 define ptr @dlopen(ptr %path, i32 %flags) {
 entry:
-  %h = call ptr @LoadLibraryA(ptr %path)
+  %isnull = icmp eq ptr %path, null
+  br i1 %isnull, label %open_self, label %copy_init
+open_self:
+  %hself = call ptr @GetModuleHandleA(ptr null)
+  ret ptr %hself
+copy_init:
+  %buf = alloca [4096 x i8], align 1
+  br label %copy_loop
+copy_loop:
+  %i = phi i64 [ 0, %copy_init ], [ %inext, %copy_store ]
+  %at_end = icmp sge i64 %i, 4095
+  br i1 %at_end, label %term, label %copy_load
+copy_load:
+  %sp = getelementptr i8, ptr %path, i64 %i
+  %ch = load i8, ptr %sp
+  %is_nul = icmp eq i8 %ch, 0
+  br i1 %is_nul, label %term, label %copy_store
+copy_store:
+  %is_sl = icmp eq i8 %ch, 47
+  %out_ch = select i1 %is_sl, i8 92, i8 %ch
+  %dp = getelementptr [4096 x i8], ptr %buf, i64 0, i64 %i
+  store i8 %out_ch, ptr %dp
+  %inext = add i64 %i, 1
+  br label %copy_loop
+term:
+  %tp = getelementptr [4096 x i8], ptr %buf, i64 0, i64 %i
+  store i8 0, ptr %tp
+  %h = call ptr @LoadLibraryA(ptr %buf)
   ret ptr %h
 }
 
@@ -838,18 +875,24 @@ entry:
   ret i32 -1
 }
 
-; POSIX poll(2) shim over WSAPoll for single-fd timeout connects & probes
+; POSIX poll(2) shim: single-fd uses WSAPoll (sockets); multi-fd polls CRT pipes via PeekNamedPipe
 %WinPosixPollFd = type { i32, i16, i16 }
 
 define i32 @poll(ptr %fds, i64 %nfds, i32 %timeout_ms) {
 entry:
   %empty = icmp eq i64 %nfds, 0
-  br i1 %empty, label %ret0, label %do_one
+  br i1 %empty, label %ret0, label %chk_multi
+chk_multi:
+  %is_one = icmp eq i64 %nfds, 1
+  br i1 %is_one, label %do_one, label %do_pipes
 do_one:
   %fdp = getelementptr %WinPosixPollFd, ptr %fds, i64 0, i32 0
   %evp = getelementptr %WinPosixPollFd, ptr %fds, i64 0, i32 1
   %revp = getelementptr %WinPosixPollFd, ptr %fds, i64 0, i32 2
   %fd32 = load i32, ptr %fdp
+  %is_stdio = icmp sle i32 %fd32, 2
+  br i1 %is_stdio, label %do_pipes, label %do_wsa_one
+do_wsa_one:
   %ev16 = load i16, ptr %evp
   %wp = alloca %WinPollEntry, align 8
   %w0 = getelementptr %WinPollEntry, ptr %wp, i32 0, i32 0
@@ -868,9 +911,87 @@ do_one:
   store i16 %wev, ptr %w1
   store i16 0, ptr %w2
   %rc = call i32 @WSAPoll(ptr %wp, i32 1, i32 %timeout_ms)
+  %wsa_err = icmp slt i32 %rc, 0
+  br i1 %wsa_err, label %do_pipes, label %wsa_ok
+wsa_ok:
   %wrev = load i16, ptr %w2
   store i16 %wrev, ptr %revp
   ret i32 %rc
+do_pipes:
+  %avail_p = alloca i32, align 4
+  %elapsed_p = alloca i32, align 4
+  store i32 0, ptr %elapsed_p
+  br label %pipe_round
+pipe_round:
+  br label %pipe_loop
+pipe_loop:
+  %i = phi i64 [ 0, %pipe_round ], [ %ni, %pipe_next ]
+  %ready = phi i32 [ 0, %pipe_round ], [ %ready_n, %pipe_next ]
+  %done = icmp uge i64 %i, %nfds
+  br i1 %done, label %pipe_round_end, label %pipe_chk
+pipe_chk:
+  %ep = getelementptr %WinPosixPollFd, ptr %fds, i64 %i
+  %pfd_p = getelementptr %WinPosixPollFd, ptr %ep, i32 0, i32 0
+  %pev_p = getelementptr %WinPosixPollFd, ptr %ep, i32 0, i32 1
+  %prv_p = getelementptr %WinPosixPollFd, ptr %ep, i32 0, i32 2
+  store i16 0, ptr %prv_p
+  %pfd = load i32, ptr %pfd_p
+  %neg_fd = icmp slt i32 %pfd, 0
+  br i1 %neg_fd, label %pipe_skip, label %pipe_ev
+pipe_ev:
+  %pev = load i16, ptr %pev_p
+  %want_out = and i16 %pev, 4
+  %is_wout = icmp ne i16 %want_out, 0
+  br i1 %is_wout, label %pipe_mark_out, label %pipe_peek
+pipe_mark_out:
+  store i16 4, ptr %prv_p
+  %r_out = add i32 %ready, 1
+  br label %pipe_next
+pipe_peek:
+  %osf = call i64 @_get_osfhandle(i32 %pfd)
+  %bad_h = icmp eq i64 %osf, -1
+  br i1 %bad_h, label %pipe_mark_hup, label %pipe_do_peek
+pipe_do_peek:
+  %hptr = inttoptr i64 %osf to ptr
+  store i32 0, ptr %avail_p
+  %pk = call i32 @PeekNamedPipe(ptr %hptr, ptr null, i32 0, ptr null, ptr %avail_p, ptr null)
+  %pk_ok = icmp ne i32 %pk, 0
+  br i1 %pk_ok, label %pipe_chk_av, label %pipe_mark_hup
+pipe_chk_av:
+  %av = load i32, ptr %avail_p
+  %has_d = icmp ugt i32 %av, 0
+  br i1 %has_d, label %pipe_mark_in, label %pipe_skip
+pipe_mark_in:
+  store i16 1, ptr %prv_p
+  %r_in = add i32 %ready, 1
+  br label %pipe_next
+pipe_mark_hup:
+  store i16 16, ptr %prv_p
+  %r_hup = add i32 %ready, 1
+  br label %pipe_next
+pipe_skip:
+  br label %pipe_next
+pipe_next:
+  %ready_n = phi i32 [ %r_out, %pipe_mark_out ], [ %r_in, %pipe_mark_in ], [ %r_hup, %pipe_mark_hup ], [ %ready, %pipe_skip ]
+  %ni = add i64 %i, 1
+  br label %pipe_loop
+pipe_round_end:
+  %any_r = icmp sgt i32 %ready, 0
+  br i1 %any_r, label %ret_ready, label %pipe_wait_chk
+ret_ready:
+  ret i32 %ready
+pipe_wait_chk:
+  %el = load i32, ptr %elapsed_p
+  %no_to = icmp slt i32 %timeout_ms, 0
+  br i1 %no_to, label %pipe_nap, label %pipe_to_chk
+pipe_to_chk:
+  %timed = icmp sge i32 %el, %timeout_ms
+  br i1 %timed, label %ret0, label %pipe_nap
+pipe_nap:
+  call void @Sleep(i32 2)
+  %el2 = add i32 %el, 2
+  store i32 %el2, ptr %elapsed_p
+  br label %pipe_round
 ret0:
   ret i32 0
 }
@@ -2283,12 +2404,388 @@ entry:
   ret i32 -1
 }
 
+%WinProcSlot = type { i32, ptr }
+@up_win_proc_slots = internal global [64 x %WinProcSlot] zeroinitializer, align 8
+
+define internal void @up_win_proc_reg(i32 %pid, ptr %hproc) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %next ]
+  %end = icmp uge i64 %i, 64
+  br i1 %end, label %done, label %chk
+chk:
+  %sp = getelementptr [64 x %WinProcSlot], ptr @up_win_proc_slots, i64 0, i64 %i
+  %pp = getelementptr %WinProcSlot, ptr %sp, i32 0, i32 0
+  %cur = load i32, ptr %pp
+  %free = icmp eq i32 %cur, 0
+  br i1 %free, label %put, label %next
+put:
+  %hp = getelementptr %WinProcSlot, ptr %sp, i32 0, i32 1
+  store i32 %pid, ptr %pp
+  store ptr %hproc, ptr %hp
+  br label %done
+next:
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal ptr @up_win_proc_find(i32 %pid_in, i1 %clear_slot) {
+entry:
+  %is_neg = icmp slt i32 %pid_in, 0
+  %neg_p = sub i32 0, %pid_in
+  %pid = select i1 %is_neg, i32 %neg_p, i32 %pid_in
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %next ]
+  %end = icmp uge i64 %i, 64
+  br i1 %end, label %not_found, label %chk
+chk:
+  %sp = getelementptr [64 x %WinProcSlot], ptr @up_win_proc_slots, i64 0, i64 %i
+  %pp = getelementptr %WinProcSlot, ptr %sp, i32 0, i32 0
+  %cur = load i32, ptr %pp
+  %hit = icmp eq i32 %cur, %pid
+  br i1 %hit, label %found, label %next
+found:
+  %hp = getelementptr %WinProcSlot, ptr %sp, i32 0, i32 1
+  %h = load ptr, ptr %hp
+  br i1 %clear_slot, label %do_clr, label %ret_h
+do_clr:
+  store i32 0, ptr %pp
+  store ptr null, ptr %hp
+  br label %ret_h
+ret_h:
+  ret ptr %h
+next:
+  %ni = add i64 %i, 1
+  br label %loop
+not_found:
+  ret ptr null
+}
+
+define internal ptr @up_win_build_cmdline(ptr %argv_arr) {
+entry:
+  %cap_p = alloca i64, align 8
+  %len_p = alloca i64, align 8
+  %buf_p = alloca ptr, align 8
+  store i64 256, ptr %cap_p
+  store i64 0, ptr %len_p
+  %b0 = call ptr @malloc(i64 256)
+  store ptr %b0, ptr %buf_p
+  br label %arg_loop
+arg_loop:
+  %ai = phi i64 [ 0, %entry ], [ %nai, %arg_next ]
+  %ap = getelementptr ptr, ptr %argv_arr, i64 %ai
+  %arg = load ptr, ptr %ap
+  %isnull = icmp eq ptr %arg, null
+  br i1 %isnull, label %fin, label %arg_body
+arg_body:
+  %has_prev = icmp ugt i64 %ai, 0
+  br i1 %has_prev, label %emit_sp, label %emit_q1
+emit_sp:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 32)
+  br label %emit_q1
+emit_q1:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 34)
+  br label %ch_loop
+ch_loop:
+  %ci = phi i64 [ 0, %emit_q1 ], [ %nci, %ch_next ]
+  %bs = phi i64 [ 0, %emit_q1 ], [ %nbs, %ch_next ]
+  %cp = getelementptr i8, ptr %arg, i64 %ci
+  %ch = load i8, ptr %cp
+  %cend = icmp eq i8 %ch, 0
+  br i1 %cend, label %trail_bs_loop, label %ch_chk
+ch_chk:
+  %is_bs = icmp eq i8 %ch, 92
+  br i1 %is_bs, label %got_bs, label %chk_q
+got_bs:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 92)
+  %bs_inc = add i64 %bs, 1
+  br label %ch_next
+chk_q:
+  %is_q = icmp eq i8 %ch, 34
+  br i1 %is_q, label %esc_bs_loop, label %emit_ch
+esc_bs_loop:
+  %ebi = phi i64 [ 0, %chk_q ], [ %ebi_n, %esc_bs_body ]
+  %eb_done = icmp uge i64 %ebi, %bs
+  br i1 %eb_done, label %esc_q, label %esc_bs_body
+esc_bs_body:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 92)
+  %ebi_n = add i64 %ebi, 1
+  br label %esc_bs_loop
+esc_q:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 92)
+  br label %emit_ch
+emit_ch:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 %ch)
+  br label %ch_next
+ch_next:
+  %nbs = phi i64 [ %bs_inc, %got_bs ], [ 0, %emit_ch ]
+  %nci = add i64 %ci, 1
+  br label %ch_loop
+trail_bs_loop:
+  %tbi = phi i64 [ 0, %ch_loop ], [ %tbi_n, %trail_bs_body ]
+  %tb_done = icmp uge i64 %tbi, %bs
+  br i1 %tb_done, label %emit_q2, label %trail_bs_body
+trail_bs_body:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 92)
+  %tbi_n = add i64 %tbi, 1
+  br label %trail_bs_loop
+emit_q2:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 34)
+  br label %arg_next
+arg_next:
+  %nai = add i64 %ai, 1
+  br label %arg_loop
+fin:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 0)
+  %res = load ptr, ptr %buf_p
+  ret ptr %res
+}
+
+define internal void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 %ch) {
+entry:
+  %l = load i64, ptr %len_p
+  %c = load i64, ptr %cap_p
+  %need = icmp uge i64 %l, %c
+  br i1 %need, label %grow, label %put
+grow:
+  %nc = shl i64 %c, 1
+  %old = load ptr, ptr %buf_p
+  %nb = call ptr @malloc(i64 %nc)
+  br label %cp_loop
+cp_loop:
+  %k = phi i64 [ 0, %grow ], [ %nk, %cp_step ]
+  %cdone = icmp uge i64 %k, %l
+  br i1 %cdone, label %cp_end, label %cp_step
+cp_step:
+  %sp = getelementptr i8, ptr %old, i64 %k
+  %dp = getelementptr i8, ptr %nb, i64 %k
+  %bv = load i8, ptr %sp
+  store i8 %bv, ptr %dp
+  %nk = add i64 %k, 1
+  br label %cp_loop
+cp_end:
+  call void @free(ptr %old)
+  store ptr %nb, ptr %buf_p
+  store i64 %nc, ptr %cap_p
+  br label %put
+put:
+  %b = load ptr, ptr %buf_p
+  %p = getelementptr i8, ptr %b, i64 %l
+  store i8 %ch, ptr %p
+  %nl = add i64 %l, 1
+  store i64 %nl, ptr %len_p
+  ret void
+}
+
+define i32 @up_win_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out) {
+entry:
+  %sa = alloca [24 x i8], align 8
+  store i64 0, ptr %sa
+  %sa8 = getelementptr i8, ptr %sa, i64 8
+  store i64 0, ptr %sa8
+  %sa16 = getelementptr i8, ptr %sa, i64 16
+  store i64 0, ptr %sa16
+  store i32 24, ptr %sa
+  store i32 1, ptr %sa16
+  %in_r_p = alloca ptr, align 8
+  %in_w_p = alloca ptr, align 8
+  %out_r_p = alloca ptr, align 8
+  %out_w_p = alloca ptr, align 8
+  %err_r_p = alloca ptr, align 8
+  %err_w_p = alloca ptr, align 8
+  %c1 = call i32 @CreatePipe(ptr %in_r_p, ptr %in_w_p, ptr %sa, i32 0)
+  %ok1 = icmp ne i32 %c1, 0
+  br i1 %ok1, label %mk2, label %fail0
+mk2:
+  %c2 = call i32 @CreatePipe(ptr %out_r_p, ptr %out_w_p, ptr %sa, i32 0)
+  %ok2 = icmp ne i32 %c2, 0
+  br i1 %ok2, label %mk3, label %fail1
+mk3:
+  %c3 = call i32 @CreatePipe(ptr %err_r_p, ptr %err_w_p, ptr %sa, i32 0)
+  %ok3 = icmp ne i32 %c3, 0
+  br i1 %ok3, label %launch, label %fail2
+launch:
+  %in_r = load ptr, ptr %in_r_p
+  %in_w = load ptr, ptr %in_w_p
+  %out_r = load ptr, ptr %out_r_p
+  %out_w = load ptr, ptr %out_w_p
+  %err_r = load ptr, ptr %err_r_p
+  %err_w = load ptr, ptr %err_w_p
+  %s1 = call i32 @SetHandleInformation(ptr %in_w, i32 1, i32 0)
+  %s2 = call i32 @SetHandleInformation(ptr %out_r, i32 1, i32 0)
+  %s3 = call i32 @SetHandleInformation(ptr %err_r, i32 1, i32 0)
+  %si = alloca [104 x i8], align 8
+  br label %z_si
+z_si:
+  %zi = phi i64 [ 0, %launch ], [ %nzi, %z_si_step ]
+  %zd = icmp uge i64 %zi, 13
+  br i1 %zd, label %si_init, label %z_si_step
+z_si_step:
+  %zp = getelementptr i64, ptr %si, i64 %zi
+  store i64 0, ptr %zp
+  %nzi = add i64 %zi, 1
+  br label %z_si
+si_init:
+  store i32 104, ptr %si
+  %flp = getelementptr i8, ptr %si, i64 60
+  store i32 256, ptr %flp
+  %hi_p = getelementptr i8, ptr %si, i64 80
+  %ho_p = getelementptr i8, ptr %si, i64 88
+  %he_p = getelementptr i8, ptr %si, i64 96
+  store ptr %in_r, ptr %hi_p
+  store ptr %out_w, ptr %ho_p
+  store ptr %err_w, ptr %he_p
+  %pi = alloca [24 x i8], align 8
+  store i64 0, ptr %pi
+  %pi8 = getelementptr i8, ptr %pi, i64 8
+  store i64 0, ptr %pi8
+  %pi16 = getelementptr i8, ptr %pi, i64 16
+  store i64 0, ptr %pi16
+  %cmd = call ptr @up_win_build_cmdline(ptr %argv_arr)
+  %has_cw = icmp ne ptr %cwd, null
+  br i1 %has_cw, label %chk_cw0, label %do_cp
+chk_cw0:
+  %cw0 = load i8, ptr %cwd
+  %cwnz = icmp ne i8 %cw0, 0
+  %cw_arg = select i1 %cwnz, ptr %cwd, ptr null
+  br label %do_cp
+do_cp:
+  %cwd_use = phi ptr [ null, %si_init ], [ %cw_arg, %chk_cw0 ]
+  %cp_ok = call i32 @CreateProcessA(ptr null, ptr %cmd, ptr null, ptr null, i32 1, i32 0, ptr null, ptr %cwd_use, ptr %si, ptr %pi)
+  call void @free(ptr %cmd)
+  %cl1 = call i32 @CloseHandle(ptr %in_r)
+  %cl2 = call i32 @CloseHandle(ptr %out_w)
+  %cl3 = call i32 @CloseHandle(ptr %err_w)
+  %ok_p = icmp ne i32 %cp_ok, 0
+  br i1 %ok_p, label %cp_good, label %cp_fail
+cp_fail:
+  %cf1 = call i32 @CloseHandle(ptr %in_w)
+  %cf2 = call i32 @CloseHandle(ptr %out_r)
+  %cf3 = call i32 @CloseHandle(ptr %err_r)
+  ret i32 -1
+cp_good:
+  %hproc = load ptr, ptr %pi
+  %hthr = load ptr, ptr %pi8
+  %pid = load i32, ptr %pi16
+  %clt = call i32 @CloseHandle(ptr %hthr)
+  call void @up_win_proc_reg(i32 %pid, ptr %hproc)
+  %iw_i = ptrtoint ptr %in_w to i64
+  %or_i = ptrtoint ptr %out_r to i64
+  %er_i = ptrtoint ptr %err_r to i64
+  %fd_in = call i32 @_open_osfhandle(i64 %iw_i, i32 32768)
+  %fd_out = call i32 @_open_osfhandle(i64 %or_i, i32 32768)
+  %fd_err = call i32 @_open_osfhandle(i64 %er_i, i32 32768)
+  %f0p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 0
+  %f1p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 1
+  %f2p = getelementptr [3 x i32], ptr %fds_out, i64 0, i64 2
+  store i32 %fd_in, ptr %f0p
+  store i32 %fd_out, ptr %f1p
+  store i32 %fd_err, ptr %f2p
+  ret i32 %pid
+fail2:
+  %f2a = load ptr, ptr %out_r_p
+  %f2b = load ptr, ptr %out_w_p
+  %f2c1 = call i32 @CloseHandle(ptr %f2a)
+  %f2c2 = call i32 @CloseHandle(ptr %f2b)
+  br label %fail1
+fail1:
+  %f1a = load ptr, ptr %in_r_p
+  %f1b = load ptr, ptr %in_w_p
+  %f1c1 = call i32 @CloseHandle(ptr %f1a)
+  %f1c2 = call i32 @CloseHandle(ptr %f1b)
+  br label %fail0
+fail0:
+  ret i32 -1
+}
+
 define i32 @kill(i32 %pid, i32 %sig) {
 entry:
+  %h = call ptr @up_win_proc_find(i32 %pid, i1 false)
+  %isnull = icmp eq ptr %h, null
+  br i1 %isnull, label %fail, label %do_k
+do_k:
+  %ok = call i32 @TerminateProcess(ptr %h, i32 137)
+  %good = icmp ne i32 %ok, 0
+  %rc = select i1 %good, i32 0, i32 -1
+  ret i32 %rc
+fail:
   ret i32 -1
 }
 
 define i32 @waitpid(i32 %pid, ptr %status, i32 %opts) {
 entry:
+  %h = call ptr @up_win_proc_find(i32 %pid, i1 false)
+  %isnull = icmp eq ptr %h, null
+  br i1 %isnull, label %fail, label %do_w
+do_w:
+  %nonblock = icmp ne i32 %opts, 0
+  %ms = select i1 %nonblock, i32 0, i32 -1
+  %wr = call i32 @WaitForSingleObject(ptr %h, i32 %ms)
+  %done = icmp eq i32 %wr, 0
+  br i1 %done, label %reaped, label %chk_to
+chk_to:
+  %is_to = icmp eq i32 %wr, 258
+  %rc_w = select i1 %is_to, i32 0, i32 -1
+  ret i32 %rc_w
+reaped:
+  %ec_p = alloca i32, align 4
+  store i32 0, ptr %ec_p
+  %ge = call i32 @GetExitCodeProcess(ptr %h, ptr %ec_p)
+  %has_st = icmp ne ptr %status, null
+  br i1 %has_st, label %st_wr, label %cleanup
+st_wr:
+  %ec = load i32, ptr %ec_p
+  %ec8 = and i32 %ec, 255
+  %st = shl i32 %ec8, 8
+  store i32 %st, ptr %status
+  br label %cleanup
+cleanup:
+  %h2 = call ptr @up_win_proc_find(i32 %pid, i1 true)
+  %cl = call i32 @CloseHandle(ptr %h)
+  ret i32 %pid
+fail:
   ret i32 -1
+}
+
+declare i32 @_chmod(ptr, i32)
+declare i32 @_execvp(ptr, ptr)
+
+define i32 @chmod(ptr %path, i32 %mode) {
+entry:
+  %rc = call i32 @_chmod(ptr %path, i32 %mode)
+  ret i32 %rc
+}
+
+define i32 @execvp(ptr %file, ptr %argv) {
+entry:
+  %rc = call i32 @_execvp(ptr %file, ptr %argv)
+  ret i32 %rc
+}
+
+define i32 @symlink(ptr %target, ptr %linkp) {
+entry:
+  ret i32 -1
+}
+
+define i64 @readlink(ptr %path, ptr %buf, i64 %sz) {
+entry:
+  ret i64 -1
+}
+
+define i32 @unsetenv(ptr %key) {
+entry:
+  %emp = alloca [1 x i8], align 1
+  store i8 0, ptr %emp
+  %_ = call i32 @SetEnvironmentVariableA(ptr %key, ptr null)
+  %rc = call i32 @_putenv_s(ptr %key, ptr %emp)
+  ret i32 %rc
+}
+
+define i32 @setpgid(i32 %pid, i32 %pgid) {
+entry:
+  ret i32 0
 }

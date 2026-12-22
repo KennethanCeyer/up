@@ -274,6 +274,17 @@ func cgrComputeReachableDecls(cg: Codegen)  -> nil {
         }
     }
 
+    # Keep functions/classes referenced by top-level mutable `var` global initializers reachable
+    for gi in range(len(cg.p.globals)) {
+        gnR = cg.p.nodes[cg.p.globals[gi]]
+        if cg.tc.globalTypes.has(gnR.s1) {
+            cg.tsMarkTypes(cg.tc.globalTypes[gnR.s1], clsNameToId, clsWork)
+        }
+        if gnR.a >= 0 {
+            cgrTsScanNode(cg, gnR.a, fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts)
+        }
+    }
+
     cgrDrainReachableWorklist(cg, fnNameToId, recvMethodMap, clsNameToId, clsMethodsByName, fnWork, clsWork, calledMethods, newMethods, visitedConsts)
 }
 
@@ -304,6 +315,14 @@ func cgrDrainReachableWorklist(
             }
             for f in range(len(cn.tlist)) {
                 cg.tsMarkTypes(cn.tlist[f], clsNameToId, clsWork)
+            }
+            if cg.tc.clsFieldDefaults.has(cname) {
+                fdefsR = cg.tc.clsFieldDefaults[cname]
+                for fdi in range(len(fdefsR)) {
+                    if fdefsR[fdi] >= 0 {
+                        cgrTsScanNode(cg, fdefsR[fdi], fnNameToId, clsNameToId, fnWork, clsWork, calledMethods, newMethods, visitedConsts)
+                    }
+                }
             }
             mmap = clsMethodsByName[cname]
             if mmap.has("init") {
@@ -524,6 +543,8 @@ func cgrGenerate(cg: Codegen)  -> str {
     }
 
     cg.emitEntryMain()
+    cg.drainPendingLambdas()
+    cg.drainFlatClones()
 
     userIr = ""
     {
@@ -659,6 +680,17 @@ func cgrGenerateSplitUnits(cg: Codegen)  -> List<str> {
         tn = cg.p.nodes[cg.p.tests[i]]
         userDecls["@u_" + tn.s1] = cg.funcDeclProto(cg.p.tests[i])
     }
+    if len(cg.p.globals) > 0 {
+        userDecls["@__up_root_scope"] = "@__up_root_scope = external dso_local global i32"
+        for gi in range(len(cg.p.globals)) {
+            gnS = cg.p.nodes[cg.p.globals[gi]]
+            gtS = cg.tc.globalTypes[gnS.s1]
+            userDecls["@__up_g_" + gnS.s1] = "@__up_g_" + gnS.s1 + " = external dso_local global " + cg.llvmTy(gtS)
+            if gtS.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtS)) {
+                userDecls["@__up_g_" + gnS.s1 + "_has"] = "@__up_g_" + gnS.s1 + "_has = external dso_local global i1"
+            }
+        }
+    }
 
     # Group emission items by source file: kind 0=class_ctor_vis, 1=func/method/test
     fileOrder = List<str>()
@@ -748,6 +780,7 @@ func cgrEmitSplitFileUnits(cg: Codegen, layoutsStr: str, userDecls: Map<str, str
             cg.cDeclaredSyms = Map<str, int>()
             cg.pendingLambdas = List<int>()
             cg.emittedLambdas = Map<int, int>()
+            cg.emittedSortThunks = Map<str, int>()
             cg.pendingWraps = List<str>()
             cg.emittedWraps = Map<str, int>()
             cg.flatInitQueue = List<str>()
@@ -784,7 +817,21 @@ func cgrEmitSplitFileUnits(cg: Codegen, layoutsStr: str, userDecls: Map<str, str
             cg.drainFlatClones()
             if isLastFile && end >= total {
                 cg.emitEntryMain()
+                cg.drainPendingLambdas()
+                cg.drainFlatClones()
                 defs.push("@main")
+                if len(cg.p.globals) > 0 {
+                    defs.push("@__up_root_scope")
+                    defs.push("@__up_init_globals")
+                    for giD in range(len(cg.p.globals)) {
+                        gnD = cg.p.nodes[cg.p.globals[giD]]
+                        gtD = cg.tc.globalTypes[gnD.s1]
+                        defs.push("@__up_g_" + gnD.s1)
+                        if gtD.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtD)) {
+                            defs.push("@__up_g_" + gnD.s1 + "_has")
+                        }
+                    }
+                }
             }
 
             ub = StrBuf()
@@ -1040,7 +1087,7 @@ entry:
   %pay = extractvalue %UpAllocRes %ar, 1
 ```)
     }
-    simpleInit = !cg.covEnabled && cg.isSimpleFieldInit(cn, initId)
+    simpleInit = !cg.covEnabled && !cg.tc.classHasFieldDefaults(cname) && cg.isSimpleFieldInit(cn, initId)
     if isArena && (!simpleInit || (initId >= 0 && len(cg.p.nodes[cg.p.nodes[initId].a].kids) < len(cn.tlist))) {
         cg.funcs.append("  call void @llvm.memset.p0.i32(ptr %pay, i8 0, i32 %sz32, i1 false)\n")
     }
@@ -1193,12 +1240,85 @@ func cgrEmitEntryMain(cg: Codegen) {
         tp.append("], align 4\n")
         cg.globs.append(tp.str())
     }
+    if len(cg.p.globals) > 0 {
+        gLnk = "internal"
+        if cg.splitMode { gLnk = "dso_local" }
+        cg.globs.append("@__up_root_scope = " + gLnk + " global i32 0, align 4\n")
+        for gi in range(len(cg.p.globals)) {
+            gn = cg.p.nodes[cg.p.globals[gi]]
+            gt = cg.tc.globalTypes[gn.s1]
+            glt = cg.llvmTy(gt)
+            cg.globs.append("@__up_g_" + gn.s1 + " = " + gLnk + " global " + glt + " " + cg.nullValForLlvm(glt) + ", align 8\n")
+            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
+                cg.globs.append("@__up_g_" + gn.s1 + "_has = " + gLnk + " global i1 false, align 1\n")
+            }
+        }
+        cg.allocaBuf = StrBuf()
+        cg.body = StrBuf()
+        cg.varPtrs = Map<str, str>()
+        cg.varTypes = Map<str, str>()
+        cg.varOptHasPtrs = Map<str, str>()
+        cg.varScopes = Map<str, str>()
+        cg.varDepth = Map<str, int>()
+        cg.varWeakLock = Map<str, int>()
+        cg.scopeVarStack = List<str>()
+        cg.tmpCnt = 0
+        cg.lblCnt = 0
+        cg.curDepth = 0
+        cg.curRet = "nil"
+        cg.curScope = "%gsc"
+        cg.fnScope = ""
+        cg.curFuncName = "__up_init_globals"
+        cg.curIsMainFn = false
+        cg.curDebugFn = false
+        cg.curTraceFn = false
+        cg.curFuncReadOnly = false
+        cg.roDerefCache = Map<str, str>()
+        cg.terminated = false
+        cg.emit("%gsc = load i32, ptr @__up_root_scope")
+        for gi in range(len(cg.p.globals)) {
+            gn = cg.p.nodes[cg.p.globals[gi]]
+            gt = cg.tc.globalTypes[gn.s1]
+            rv = cg.emitExpr(gn.a)
+            rt = cg.lastType
+            rvHas = cg.lastOptHasVal
+            rv = cg.coerceToType(rv, rt, gt)
+            if cg.isHeapHandle(gt) {
+                cg.emit("call void @up_promote(i64 " + rv + ", i32 %gsc)")
+            } else if cg.stripOpt(gt) == "str" {
+                if rv == "0" || rt == "nil" { rv = "null" }
+                rvS = cg.nextTmp()
+                cg.emit(rvS + " = call ptr @up_str_overwrite(ptr null, ptr " + rv + ", i32 %gsc, i1 1)")
+                rv = rvS
+            }
+            cg.emit("store " + cg.llvmTy(gt) + " " + rv + ", ptr @__up_g_" + gn.s1)
+            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
+                if rt == "nil" { cg.emit("store i1 false, ptr @__up_g_" + gn.s1 + "_has") }
+                else if rvHas != "" { cg.emit("store i1 " + rvHas + ", ptr @__up_g_" + gn.s1 + "_has") }
+                else if !rt.endsWith("?") { cg.emit("store i1 true, ptr @__up_g_" + gn.s1 + "_has") }
+                else {
+                    nnInit = cg.emitIsNonNil(rv, cg.llvmTy(gt))
+                    cg.emit("store i1 " + nnInit + ", ptr @__up_g_" + gn.s1 + "_has")
+                }
+            }
+        }
+        cg.emit("ret void")
+        cg.funcs.append("define internal void @__up_init_globals() {\nentry:\n")
+        cg.funcs.append(cg.allocaBuf.str())
+        cg.funcs.append(cg.body.str())
+        cg.funcs.append("}\n\n")
+        cgrDrainPendingLambdas(cg)
+    }
     cg.funcs.append("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
     cg.funcs.append("  call void @up_env_init(i32 %argc, ptr %argv)\n")
     if hasSub {
         cg.funcs.append("  call void @up_register_type_parents(ptr @__up_type_parents, i32 " + str(tpCnt) + ")\n")
     }
     cg.funcs.append("  %root_scope = call i32 @up_scope_enter()\n")
+    if len(cg.p.globals) > 0 {
+        cg.funcs.append("  store i32 %root_scope, ptr @__up_root_scope\n")
+        cg.funcs.append("  call void @__up_init_globals()\n")
+    }
     if len(cg.p.tests) > 0 && !cg.tc.fnRets.has("main") {
         # Direct test runner entry when compiled standalone
         strFmtSym = cg.internStr("%s")
@@ -1243,6 +1363,12 @@ func cgrEmitFunc(cg: Codegen, fid: int) {
     cg.varScopes = Map<str, str>()
     cg.varDepth = Map<str, int>()
     cg.varWeakLock = Map<str, int>()
+    cg.varCellHandles = Map<str, str>()
+    if cg.tc.funcMutCaps.has(fn.s1) {
+        cg.curFnMutCaps = cg.tc.funcMutCaps[fn.s1]
+    } else {
+        cg.curFnMutCaps = Map<str, int>()
+    }
     cg.scopeVarStack = List<str>()
     cg.curDepth = 0
     cg.loopBrk = List<str>()
@@ -1306,11 +1432,37 @@ func cgrEmitFunc(cg: Codegen, fid: int) {
     for i in range(len(fn.slist)) {
         pn = fn.slist[i]
         pt = fn.tlist[i]
-        lt = cg.llvmTy(pt)
-        ap = cg.nextTmp()
-        cg.emitAlloca(ap + " = alloca " + lt)
-        cg.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
-        cg.bindVar(pn, ap, pt, cg.curScope)
+        if cg.curFnMutCaps.has(pn) {
+            scP = "0"
+            if cg.curScope != "" { scP = cg.curScope }
+            ekP = cg.elemKind(pt)
+            chP = cg.nextTmp()
+            cg.emit(chP + " = call i64 @up_list_new(i32 " + scP + ", i64 1, i64 8, i8 " + str(ekP) + ", i32 " + str(fn.line) + ", i32 1)")
+            epP = cg.nextTmp()
+            cg.emit(epP + " = call ptr @up_list_elem_ptr_8(i64 " + chP + ", i64 0, i32 " + str(fn.line) + ", i32 1)")
+            pval = "%p" + str(i)
+            if cg.isHeapHandle(pt) {
+                cg.emit("call void @up_mark_shared(i64 " + pval + ")")
+                cg.emit("call void @up_promote(i64 " + pval + ", i32 " + scP + ")")
+            } else if cg.stripOpt(pt) == "str" {
+                pvS = cg.nextTmp()
+                cg.emit(pvS + " = call ptr @up_str_overwrite(ptr null, ptr " + pval + ", i32 " + scP + ", i1 1)")
+                pval = pvS
+            }
+            p64 = cg.toI64(pval, pt)
+            cg.emit("store i64 " + p64 + ", ptr " + epP + ", !tbaa !20")
+            apP = cg.nextTmp()
+            cg.emitAlloca(apP + " = alloca i64")
+            cg.emit("store i64 " + chP + ", ptr " + apP)
+            cg.bindVar(pn, apP, pt, cg.curScope)
+            cg.varCellHandles[pn] = apP
+        } else {
+            lt = cg.llvmTy(pt)
+            ap = cg.nextTmp()
+            cg.emitAlloca(ap + " = alloca " + lt)
+            cg.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
+            cg.bindVar(pn, ap, pt, cg.curScope)
+        }
     }
     if fn.i1 == 3 && len(fn.slist) > 0 && cg.varPtrs.has(fn.slist[0]) {
         cg.bindVar("this", cg.varPtrs[fn.slist[0]], fn.tlist[0], cg.curScope)
@@ -1322,6 +1474,54 @@ func cgrEmitFunc(cg: Codegen, fid: int) {
         fnSym = cg.internStr(fn.s1)
         flSym = cg.internStr(fn.file)
         cg.emit("call void @up_dbg_enter(ptr " + fnSym + ", ptr " + flSym + ", i64 " + str(fn.line) + ")")
+    }
+
+    if fn.s1.endsWith("__init") && len(fn.slist) > 0 {
+        initClsN = fn.s1.slice(0, len(fn.s1) - 6)
+        if cg.tc.classHasFieldDefaults(initClsN) && cg.tc.clsIds.has(initClsN) {
+            fdefsI = cg.tc.clsFieldDefaults[initClsN]
+            ftypesI = cg.tc.clsFtypes[initClsN]
+            tidI = cg.tc.clsIds[initClsN]
+            thisObj = cg.nextTmp()
+            cg.emit(thisObj + " = load i64, ptr " + cg.varPtrs[fn.slist[0]])
+            thisPay = cg.nextTmp()
+            if cg.isWasmArenaCls(initClsN) {
+                t32 = cg.nextTmp()
+                cg.emit(t32 + " = trunc i64 " + thisObj + " to i32")
+                cg.emit(thisPay + " = inttoptr i32 " + t32 + " to ptr")
+            } else {
+                cg.emit(thisPay + " = call ptr " + cg.derefFn(initClsN) + "(i64 " + thisObj + ", i32 " + str(tidI) + ", i32 " + str(fn.line) + ", i32 1)")
+            }
+            for fi in range(len(fdefsI)) {
+                defEid = fdefsI[fi]
+                if defEid < 0 || fi >= len(ftypesI) { continue }
+                ftI = ftypesI[fi]
+                gepI = cg.nextTmp()
+                cg.emit(gepI + " = getelementptr inbounds %struct." + initClsN + ", ptr " + thisPay + ", i32 0, i32 " + str(fi))
+                rvI = cg.emitExpr(defEid)
+                rtI = cg.lastType
+                if ftI == "float" && rtI == "int" { rvI = cg.coerceFloat(rvI, rtI) }
+                if cg.isHeapHandle(ftI) {
+                    oscI = cg.nextTmp()
+                    cg.emit(oscI + " = call i32 @up_handle_owner_scope(i64 " + thisObj + ")")
+                    cg.emit("call void @up_overwrite(i64 0, i64 " + rvI + ", i32 " + oscI + ")")
+                    cg.emit("store i64 " + rvI + ", ptr " + gepI)
+                } else if cg.stripOpt(ftI) == "str" {
+                    oscI = cg.nextTmp()
+                    cg.emit(oscI + " = call i32 @up_handle_owner_scope(i64 " + thisObj + ")")
+                    rvS = cg.nextTmp()
+                    cg.emit(rvS + " = call ptr @up_str_overwrite(ptr null, ptr " + rvI + ", i32 " + oscI + ", i1 1)")
+                    cg.emit("store ptr " + rvS + ", ptr " + gepI)
+                } else if cg.stripOpt(ftI) == "bool" {
+                    b8I = cg.nextTmp()
+                    cg.emit(b8I + " = zext i1 " + rvI + " to i8")
+                    cg.emit("store i8 " + b8I + ", ptr " + gepI)
+                } else {
+                    rvI = cg.coerceToType(rvI, rtI, ftI)
+                    cg.emit("store " + cg.llvmTy(ftI) + " " + rvI + ", ptr " + gepI)
+                }
+            }
+        }
     }
 
     if fn.a >= 0 {
@@ -1536,6 +1736,12 @@ func cgrEmitFlatFuncClone(cg: Codegen, fname: str, primMask: int, podMask: int) 
     cg.varScopes = Map<str, str>()
     cg.varDepth = Map<str, int>()
     cg.varWeakLock = Map<str, int>()
+    cg.varCellHandles = Map<str, str>()
+    if cg.tc.funcMutCaps.has(fn.s1) {
+        cg.curFnMutCaps = cg.tc.funcMutCaps[fn.s1]
+    } else {
+        cg.curFnMutCaps = Map<str, int>()
+    }
     cg.scopeVarStack = List<str>()
     cg.curDepth = 0
     cg.loopBrk = List<str>()
@@ -1687,6 +1893,8 @@ func cgrDrainFlatClones(cg: Codegen)  -> nil {
             cg.emitFlatFuncClone(parts[0], parts[1].toInt(), parts[2].toInt())
         }
     }
+    cg.flatInitQueue = List<str>()
+    cg.flatCloneQueue = List<str>()
 }
 
 
@@ -1711,6 +1919,12 @@ func cgrEmitLambdaDef(cg: Codegen, nid: int) {
     cg.varScopes = Map<str, str>()
     cg.varDepth = Map<str, int>()
     cg.varWeakLock = Map<str, int>()
+    cg.varCellHandles = Map<str, str>()
+    if cg.tc.funcMutCaps.has(lamName) {
+        cg.curFnMutCaps = cg.tc.funcMutCaps[lamName]
+    } else {
+        cg.curFnMutCaps = Map<str, int>()
+    }
     cg.scopeVarStack = List<str>()
     cg.curDepth = 0
     cg.loopBrk = List<str>()
@@ -1769,16 +1983,24 @@ func cgrEmitLambdaDef(cg: Codegen, nid: int) {
         for ci in range(len(caps)) {
             cnm = caps[ci]
             cty = capTypes[ci]
-            lt = cg.llvmTy(cty)
             ep = cg.nextTmp()
             cg.emit(ep + " = getelementptr inbounds i64, ptr " + envData + ", i64 " + str(ci + 1))
             raw64 = cg.nextTmp()
             cg.emit(raw64 + " = load i64, ptr " + ep + ", !tbaa !20")
-            val = cg.fromI64(raw64, cty)
-            ap = cg.nextTmp()
-            cg.emitAlloca(ap + " = alloca " + lt)
-            cg.emit("store " + lt + " " + val + ", ptr " + ap)
-            cg.bindVar(cnm, ap, cty, cg.curScope)
+            if cg.tc.lambdaMutCaps.has(nid) && cg.tc.lambdaMutCaps[nid].has(cnm) {
+                apC = cg.nextTmp()
+                cg.emitAlloca(apC + " = alloca i64")
+                cg.emit("store i64 " + raw64 + ", ptr " + apC)
+                cg.bindVar(cnm, apC, cty, "")
+                cg.varCellHandles[cnm] = apC
+            } else {
+                lt = cg.llvmTy(cty)
+                val = cg.fromI64(raw64, cty)
+                ap = cg.nextTmp()
+                cg.emitAlloca(ap + " = alloca " + lt)
+                cg.emit("store " + lt + " " + val + ", ptr " + ap)
+                cg.bindVar(cnm, ap, cty, cg.curScope)
+            }
         }
     }
 
@@ -1786,11 +2008,37 @@ func cgrEmitLambdaDef(cg: Codegen, nid: int) {
     for i in range(len(nd.slist)) {
         pn = nd.slist[i]
         pt = nd.tlist[i]
-        lt = cg.llvmTy(pt)
-        ap = cg.nextTmp()
-        cg.emitAlloca(ap + " = alloca " + lt)
-        cg.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
-        cg.bindVar(pn, ap, pt, cg.curScope)
+        if cg.curFnMutCaps.has(pn) {
+            scP = "0"
+            if cg.curScope != "" { scP = cg.curScope }
+            ekP = cg.elemKind(pt)
+            chP = cg.nextTmp()
+            cg.emit(chP + " = call i64 @up_list_new(i32 " + scP + ", i64 1, i64 8, i8 " + str(ekP) + ", i32 " + str(nd.line) + ", i32 1)")
+            epP = cg.nextTmp()
+            cg.emit(epP + " = call ptr @up_list_elem_ptr_8(i64 " + chP + ", i64 0, i32 " + str(nd.line) + ", i32 1)")
+            pval = "%p" + str(i)
+            if cg.isHeapHandle(pt) {
+                cg.emit("call void @up_mark_shared(i64 " + pval + ")")
+                cg.emit("call void @up_promote(i64 " + pval + ", i32 " + scP + ")")
+            } else if cg.stripOpt(pt) == "str" {
+                pvS = cg.nextTmp()
+                cg.emit(pvS + " = call ptr @up_str_overwrite(ptr null, ptr " + pval + ", i32 " + scP + ", i1 1)")
+                pval = pvS
+            }
+            p64 = cg.toI64(pval, pt)
+            cg.emit("store i64 " + p64 + ", ptr " + epP + ", !tbaa !20")
+            apP = cg.nextTmp()
+            cg.emitAlloca(apP + " = alloca i64")
+            cg.emit("store i64 " + chP + ", ptr " + apP)
+            cg.bindVar(pn, apP, pt, cg.curScope)
+            cg.varCellHandles[pn] = apP
+        } else {
+            lt = cg.llvmTy(pt)
+            ap = cg.nextTmp()
+            cg.emitAlloca(ap + " = alloca " + lt)
+            cg.emit("store " + lt + " %p" + str(i) + ", ptr " + ap)
+            cg.bindVar(pn, ap, pt, cg.curScope)
+        }
     }
 
     if nd.i1 == 1 {

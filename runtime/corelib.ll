@@ -24,10 +24,14 @@ declare i32 @pthread_rwlock_unlock(ptr)
 declare i32 @pthread_rwlock_destroy(ptr)
 declare i64 @sendto(i32, ptr, i64, i32, ptr, i32)
 declare i64 @recvfrom(i32, ptr, i64, i32, ptr, ptr)
+declare i32 @unsetenv(ptr)
 
 %UpErrorBox = type { i64, ptr }
 
 @.cl_platform  = private unnamed_addr constant [6 x i8] c"linux\00", align 1
+@.cl_arch      = private unnamed_addr constant [7 x i8] c"x86_64\00", align 1
+@.cl_env_home  = private unnamed_addr constant [5 x i8] c"HOME\00", align 1
+@.cl_env_uprof = private unnamed_addr constant [12 x i8] c"USERPROFILE\00", align 1
 @.cl_sock_type = private unnamed_addr constant [7 x i8] c"Socket\00", align 1
 @.cl_err_type  = private unnamed_addr constant [6 x i8] c"Error\00", align 1
 @.cl_rwlock_type = private unnamed_addr constant [7 x i8] c"RwLock\00", align 1
@@ -379,6 +383,44 @@ define internal ptr @up_os_platform() {
 entry:
   %res = call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)
   ret ptr %res
+}
+
+define internal ptr @up_os_arch() {
+entry:
+  %res = call ptr @up_str_copy_scope(ptr @.cl_arch, i64 6)
+  ret ptr %res
+}
+
+define internal ptr @up_os_home_dir() {
+entry:
+  %h1 = call ptr @getenv(ptr @.cl_env_home)
+  %ok1 = icmp ne ptr %h1, null
+  br i1 %ok1, label %chk1, label %try2
+chk1:
+  %l1 = call i64 @strlen(ptr %h1)
+  %nz1 = icmp ugt i64 %l1, 0
+  br i1 %nz1, label %ret1, label %try2
+ret1:
+  %s1 = call ptr @up_str_copy_scope(ptr %h1, i64 %l1)
+  ret ptr %s1
+try2:
+  %h2 = call ptr @getenv(ptr @.cl_env_uprof)
+  %ok2 = icmp ne ptr %h2, null
+  br i1 %ok2, label %ret2, label %ret_emp
+ret2:
+  %l2 = call i64 @strlen(ptr %h2)
+  %s2 = call ptr @up_str_copy_scope(ptr %h2, i64 %l2)
+  ret ptr %s2
+ret_emp:
+  %se = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %se
+}
+
+define internal i1 @up_os_unset_env(ptr %key) {
+entry:
+  %rc = call i32 @unsetenv(ptr %key)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
 }
 
 ; === Path module ===

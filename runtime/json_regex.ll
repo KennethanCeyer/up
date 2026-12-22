@@ -1501,6 +1501,25 @@ entry:
   ret ptr %out
 }
 
+define internal ptr @up_json_quote(ptr %s) {
+entry:
+  %buf = alloca %UpStrBuf, align 8
+  %bp0 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
+  %bp1 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
+  %bp2 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
+  store ptr null, ptr %bp0
+  store i64 0, ptr %bp1
+  store i64 0, ptr %bp2
+  call void @up_json_write_escaped_str(ptr %buf, ptr %s)
+  %d = load ptr, ptr %bp0
+  %len = load i64, ptr %bp1
+  %has = icmp ne ptr %d, null
+  %src = select i1 %has, ptr %d, ptr @.rt_str_empty
+  %out = call ptr @up_str_copy_scope(ptr %src, i64 %len)
+  call void @free(ptr %d)
+  ret ptr %out
+}
+
 ; =====================================================================
 ; 8. Regex (C-speed compiled POSIX Extended Regular Expressions)
 ; =====================================================================

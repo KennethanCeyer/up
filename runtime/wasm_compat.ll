@@ -812,3 +812,56 @@ entry:
   call void @up_scope_exit(i32 %sc)
   ret void
 }
+
+; === Freestanding WASM POSIX stubs for v0.5.0 stdlib modules ===
+define internal i32 @chmod(ptr %path, i32 %mode) nounwind {
+  ret i32 -1
+}
+define internal i32 @symlink(ptr %target, ptr %linkp) nounwind {
+  ret i32 -1
+}
+define internal i64 @readlink(ptr %path, ptr %buf, i64 %sz) nounwind {
+  ret i64 -1
+}
+define internal i32 @rmdir(ptr %path) nounwind {
+  ret i32 -1
+}
+define internal i32 @unsetenv(ptr %key) nounwind {
+  ret i32 -1
+}
+define internal i32 @pipe(ptr %fds) nounwind {
+  ret i32 -1
+}
+define internal i32 @dup2(i32 %a, i32 %b) nounwind {
+  ret i32 -1
+}
+define internal i32 @chdir(ptr %path) nounwind {
+  ret i32 -1
+}
+define internal i32 @fork() nounwind {
+  ret i32 -1
+}
+define internal i32 @kill(i32 %pid, i32 %sig) nounwind {
+  ret i32 -1
+}
+define internal i32 @waitpid(i32 %pid, ptr %st, i32 %opts) nounwind {
+  ret i32 -1
+}
+define internal i32 @poll(ptr %fds, i64 %nfds, i32 %timeout_ms) nounwind {
+  ret i32 -1
+}
+define internal i32 @execvp(ptr %file, ptr %argv) nounwind {
+  ret i32 -1
+}
+define internal i32 @setpgid(i32 %pid, i32 %pgid) nounwind {
+  ret i32 0
+}
+define internal ptr @localtime_r(ptr %tp, ptr %res) nounwind {
+  ret ptr null
+}
+define internal i32 @getaddrinfo(ptr %node, ptr %svc, ptr %hints, ptr %res) nounwind {
+  ret i32 -1
+}
+define internal void @freeaddrinfo(ptr %res) nounwind {
+  ret void
+}
