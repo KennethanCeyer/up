@@ -53,7 +53,7 @@ func rtHttpParseHexInt(s: str) -> int {
     semi = t.indexOf(";")
     if semi >= 0 { t = t.slice(0, semi).trim() }
     n = len(t)
-    if n == 0 { return -1 }
+    if n == 0 || n > 14 { return -1 }
     val = 0
     sp = t.readN(0, n)
     for i in range(n) {
@@ -63,9 +63,20 @@ func rtHttpParseHexInt(s: str) -> int {
         else if b >= 97 && b <= 102 { d = b - 87 }
         else if b >= 65 && b <= 70 { d = b - 55 }
         else { return -1 }
+        if val > 16777216 { return -1 }
         val = (val << 4) | d
     }
     return val
+}
+
+func rtHttpHasCrlf(s: str) -> bool {
+    n = len(s)
+    sp = s.readN(0, n)
+    for i in range(n) {
+        b = sp.byteAt(i)
+        if b == 13 || b == 10 || b == 0 { return true }
+    }
+    return false
 }
 
 func rtHttpDecodeChunked(raw: Bytes) -> Bytes {
@@ -83,7 +94,9 @@ func rtHttpDecodeChunked(raw: Bytes) -> Bytes {
         csz = rtHttpParseHexInt(szStr)
         if csz <= 0 { break }
         dataStart = le + 2
-        if dataStart + csz > n { csz = n - dataStart }
+        if dataStart >= n { break }
+        rem = n - dataStart
+        if csz > rem { csz = rem }
         if csz > 0 {
             out.pushBytes(raw.slice(dataStart, dataStart + csz))
         }
@@ -147,7 +160,10 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
             port = authority.slice(col + 1, len(authority)).toInt()
         }
     }
-    if host == "" { return http.makeResponse(0, bytes.alloc(0), "") }
+    if host == "" || port <= 0 || port > 65535 { return http.makeResponse(0, bytes.alloc(0), "") }
+    if rtHttpHasCrlf(method) || rtHttpHasCrlf(reqPath) || rtHttpHasCrlf(authority) {
+        return http.makeResponse(0, bytes.alloc(0), "")
+    }
 
     tmo = timeoutMs
     if tmo <= 0 { tmo = 30000 }
@@ -171,9 +187,11 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         if kl == "host" || kl == "connection" { continue }
         if kl == "user-agent" { hasUa = true }
         if kl == "content-length" { hasCl = true }
+        hv = headers[k]
+        if rtHttpHasCrlf(k) || rtHttpHasCrlf(hv) { continue }
         req.append(k)
         req.append(": ")
-        req.append(headers[k])
+        req.append(hv)
         req.append("\r\n")
     }
     if !hasUa { req.append("User-Agent: up-http/0.5.0\r\n") }

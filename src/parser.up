@@ -55,6 +55,8 @@ class Parser {
     classAssocTypes: Map<str, Map<str, str>>
     ifaceAssocTypes: Map<str, List<str>>
     virtualMethods: Map<str, int>
+    gtLogPos: List<int>
+    gtLogTok: List<Tok>
 
     func init(toks: List<Tok>) {
         this.toks = toks
@@ -105,6 +107,8 @@ class Parser {
         this.classAssocTypes = Map<str, Map<str, str>>()
         this.ifaceAssocTypes = Map<str, List<str>>()
         this.virtualMethods = Map<str, int>()
+        this.gtLogPos = List<int>()
+        this.gtLogTok = List<Tok>()
     }
 
     func reportNestingLimit() -> nil {
@@ -212,6 +216,14 @@ class Parser {
         return t
     }
 
+    func restoreGtLog(base: int) -> nil {
+        while len(this.gtLogPos) > base {
+            idx = this.gtLogPos.pop()
+            orig = this.gtLogTok.pop()
+            this.toks[idx] = orig
+        }
+    }
+
     func expectGt() {
         t = this.cur()
         if t.kind == TokKind.Gt {
@@ -219,10 +231,14 @@ class Parser {
             return
         }
         if t.kind == TokKind.Shr {
+            this.gtLogPos.push(this.pos)
+            this.gtLogTok.push(t)
             this.toks[this.pos] = Tok(TokKind.Gt, ">", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
             return
         }
         if t.kind == TokKind.Ushr {
+            this.gtLogPos.push(this.pos)
+            this.gtLogTok.push(t)
             this.toks[this.pos] = Tok(TokKind.Shr, ">>", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
             return
         }
@@ -1301,6 +1317,19 @@ class Parser {
     }
 
     func parseStmt() -> int {
+        this.depth += 1
+        if this.depth > 256 {
+            this.reportNestingLimit()
+            this.depth -= 1
+            t0 = this.cur()
+            return this.addNode(NodeKind.PassStmt, "", "", 0, -1, -1, -1, t0.line, t0.file)
+        }
+        res = this.parseStmtInner()
+        this.depth -= 1
+        return res
+    }
+
+    func parseStmtInner() -> int {
         this.skipSemi()
         t = this.cur()
         # Loop optimization hints: `@vectorize`, `@vectorize(width = 8)`, `@unroll(4)`
@@ -1713,6 +1742,10 @@ class Parser {
     }
 
     func parseIfExpr(t: Tok) -> int {
+        this.depth += 1
+        if this.depth > 256 {
+            return this.failNestingExpr()
+        }
         cond = this.parseCondExpr()
         this.expect(TokKind.LBrace)
         thenE = this.parseExpr()
@@ -1727,6 +1760,7 @@ class Parser {
             elseE = this.parseExpr()
             this.expect(TokKind.RBrace)
         }
+        this.depth -= 1
         tid = this.addNode(NodeKind.Ternary, "", "", 0, cond, thenE, elseE, t.line, t.file)
         return this.setSpan(tid, t)
     }
@@ -1734,10 +1768,15 @@ class Parser {
     func parseTernary() -> int {
         cond = this.parsePipe()
         if this.cur().kind == TokKind.Question {
+            this.depth += 1
+            if this.depth > 256 {
+                return this.failNestingExpr()
+            }
             t = this.adv()
             thenE = this.parseExpr()
             this.expect(TokKind.Colon)
             elseE = this.parseTernary()
+            this.depth -= 1
             return this.addNode(NodeKind.Ternary, "", "", 0, cond, thenE, elseE, t.line, t.file)
         }
         return cond
@@ -1779,8 +1818,13 @@ class Parser {
             }
         }
         if this.cur().kind == TokKind.PipeBack {
+            this.depth += 1
+            if this.depth > 256 {
+                return this.failNestingExpr()
+            }
             pt = this.adv()
             arg = this.parsePipe()
+            this.depth -= 1
             ln = this.nodes[left]
             if ln.kind == NodeKind.Call || ln.kind == NodeKind.MethodCall {
                 this.pushKid(left, arg)
@@ -2099,6 +2143,7 @@ class Parser {
                     savePosM = this.pos
                     saveErrM = len(this.errs)
                     saveDiagM = len(this.diags)
+                    saveGtM = len(this.gtLogPos)
                     this.adv()
                     t1M = this.parseTypeStr()
                     targsM = t1M
@@ -2111,11 +2156,13 @@ class Parser {
                         if this.cur().kind == TokKind.LParen {
                             targ = targsM
                         } else {
+                            this.restoreGtLog(saveGtM)
                             this.pos = savePosM
                             while len(this.errs) > saveErrM { this.errs.pop() }
                             while len(this.diags) > saveDiagM { this.diags.pop() }
                         }
                     } else {
+                        this.restoreGtLog(saveGtM)
                         this.pos = savePosM
                         while len(this.errs) > saveErrM { this.errs.pop() }
                         while len(this.diags) > saveDiagM { this.diags.pop() }
@@ -2805,6 +2852,7 @@ class Parser {
                 savePosG = this.pos
                 saveErrG = len(this.errs)
                 saveDiagG = len(this.diags)
+                saveGtG = len(this.gtLogPos)
                 this.adv()
                 g1 = this.parseTypeStr()
                 gArgs = g1
@@ -2818,6 +2866,7 @@ class Parser {
                         return this.addNode(NodeKind.Ident, name, gArgs, 0, -1, -1, -1, t.line, t.file)
                     }
                 }
+                this.restoreGtLog(saveGtG)
                 this.pos = savePosG
                 while len(this.errs) > saveErrG { this.errs.pop() }
                 while len(this.diags) > saveDiagG { this.diags.pop() }

@@ -251,12 +251,24 @@ ret_empty:
   ret ptr %es
 go:
   %sl = call i64 @up_str_len(ptr %s)
-  %tot = mul i64 %sl, %count
+  %sl0 = icmp eq i64 %sl, 0
+  br i1 %sl0, label %ret_empty, label %chk_mul
+chk_mul:
+  %mul_res = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %sl, i64 %count)
+  %tot = extractvalue { i64, i1 } %mul_res, 0
+  %ovf = extractvalue { i64, i1 } %mul_res, 1
+  %too_big = icmp ugt i64 %tot, 268435456
+  %bad = or i1 %ovf, %too_big
+  br i1 %bad, label %err_ovf, label %do_alloc
+err_ovf:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_oom, i32 0, i32 0)
+  unreachable
+do_alloc:
   %out = call ptr @up_str_alloc(i64 %tot)
   br label %loop
 loop:
-  %i = phi i64 [ 0, %go ], [ %i_n, %body ]
-  %off = phi i64 [ 0, %go ], [ %off_n, %body ]
+  %i = phi i64 [ 0, %do_alloc ], [ %i_n, %body ]
+  %off = phi i64 [ 0, %do_alloc ], [ %off_n, %body ]
   %done = icmp uge i64 %i, %count
   br i1 %done, label %finish, label %body
 body:

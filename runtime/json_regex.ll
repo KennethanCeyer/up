@@ -1176,7 +1176,11 @@ entry:
   %cnp = getelementptr %UpJsonHandle, ptr %cbox, i32 0, i32 0
   %cop = getelementptr %UpJsonHandle, ptr %cbox, i32 0, i32 1
   %cnode = load ptr, ptr %cnp
-  %ok = icmp ne ptr %cnode, null
+  %ok1 = icmp ne ptr %obj, null
+  %ok2 = icmp ne ptr %cnode, null
+  %not_self = icmp ne ptr %obj, %cnode
+  %ok0 = and i1 %ok1, %ok2
+  %ok = and i1 %ok0, %not_self
   br i1 %ok, label %chk_own, label %ret
 chk_own:
   %owns = load i8, ptr %cop
@@ -1270,7 +1274,9 @@ entry:
   %cnode = load ptr, ptr %cnp
   %ok1 = icmp ne ptr %arr, null
   %ok2 = icmp ne ptr %cnode, null
-  %ok = and i1 %ok1, %ok2
+  %not_self = icmp ne ptr %arr, %cnode
+  %ok0 = and i1 %ok1, %ok2
+  %ok = and i1 %ok0, %not_self
   br i1 %ok, label %chk_own, label %ret
 chk_own:
   %owns = load i8, ptr %cop
@@ -1331,7 +1337,28 @@ finish:
   ret void
 }
 
+@up_g_json_str_depth = internal thread_local global i32 0, align 4
+
 define internal void @up_json_stringify_node(ptr %buf, ptr %n) {
+entry:
+  %null = icmp eq ptr %n, null
+  br i1 %null, label %w_null, label %chk_d
+chk_d:
+  %jd = load i32, ptr @up_g_json_str_depth, align 4
+  %jover = icmp sge i32 %jd, 512
+  br i1 %jover, label %w_null, label %enter_d
+enter_d:
+  %jd1 = add i32 %jd, 1
+  store i32 %jd1, ptr @up_g_json_str_depth, align 4
+  call void @up_json_stringify_node_inner(ptr %buf, ptr %n)
+  store i32 %jd, ptr @up_g_json_str_depth, align 4
+  ret void
+w_null:
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr @.std_jk_null, i64 4)
+  ret void
+}
+
+define internal void @up_json_stringify_node_inner(ptr %buf, ptr %n) {
 entry:
   %null = icmp eq ptr %n, null
   br i1 %null, label %w_null, label %sw

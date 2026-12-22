@@ -139,6 +139,11 @@ done:
 define internal i64 @up_net_listen_impl(ptr %host, i64 %port, i64 %backlog_in, i1 %nonblock) {
 entry:
   call void @up_net_ignore_sigpipe()
+  %p_neg = icmp slt i64 %port, 0
+  %p_hi = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_neg, %p_hi
+  br i1 %p_bad, label %err_ret, label %do_sock
+do_sock:
   %fd = call i32 @socket(i32 2, i32 1, i32 0)
   %sbad = icmp slt i32 %fd, 0
   br i1 %sbad, label %err_ret, label %opts
@@ -157,7 +162,14 @@ opts:
   %p16 = trunc i64 %port to i16
   %np = call i16 @htons(i16 %p16)
   store i16 %np, ptr %prt_p
+  %h0 = load i8, ptr %host
+  %h_empty = icmp eq i8 %h0, 0
+  br i1 %h_empty, label %do_bind, label %parse_ip
+parse_ip:
   %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %ip_bad = icmp ne i32 %ip, 1
+  br i1 %ip_bad, label %err_close, label %do_bind
+do_bind:
   %brc = call i32 @bind(i32 %fd, ptr %sa, i32 16)
   %bbad = icmp slt i32 %brc, 0
   br i1 %bbad, label %err_close, label %do_listen
@@ -661,7 +673,24 @@ fail_ret:
 define internal ptr @up_net_ws_unmask(ptr %raw, i64 %data_off, i64 %pay_len, i64 %mask_off) {
 entry:
   %le0 = icmp sle i64 %pay_len, 0
-  br i1 %le0, label %ret_empty, label %alloc
+  %neg_d = icmp slt i64 %data_off, 0
+  %neg_m = icmp slt i64 %mask_off, 0
+  %b0 = or i1 %le0, %neg_d
+  %b1 = or i1 %b0, %neg_m
+  br i1 %b1, label %ret_empty, label %chk_bounds
+chk_bounds:
+  %rlen = call i64 @up_str_len(ptr %raw)
+  %d_oob = icmp ugt i64 %data_off, %rlen
+  %m_oob = icmp ugt i64 %mask_off, %rlen
+  %b2 = or i1 %d_oob, %m_oob
+  br i1 %b2, label %ret_empty, label %chk_rem
+chk_rem:
+  %drem = sub i64 %rlen, %data_off
+  %mrem = sub i64 %rlen, %mask_off
+  %d_short = icmp ugt i64 %pay_len, %drem
+  %m_short = icmp ult i64 %mrem, 4
+  %b3 = or i1 %d_short, %m_short
+  br i1 %b3, label %ret_empty, label %alloc
 ret_empty:
   ret ptr @.rt_str_empty
 alloc:
@@ -1154,6 +1183,11 @@ entry:
 
 define internal i64 @up_net_udp_bind(ptr %host, i64 %port) {
 entry:
+  %p_neg = icmp slt i64 %port, 0
+  %p_hi = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_neg, %p_hi
+  br i1 %p_bad, label %err_ret, label %do_sock
+do_sock:
   %fd = call i32 @socket(i32 2, i32 2, i32 0)
   %bad = icmp slt i32 %fd, 0
   br i1 %bad, label %err_ret, label %do_bind
@@ -1170,7 +1204,14 @@ do_bind:
   %p16 = trunc i64 %port to i16
   %np = call i16 @htons(i16 %p16)
   store i16 %np, ptr %prt_p
+  %h0 = load i8, ptr %host
+  %h_empty = icmp eq i8 %h0, 0
+  br i1 %h_empty, label %call_bind, label %parse_ip
+parse_ip:
   %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %ip_bad = icmp ne i32 %ip, 1
+  br i1 %ip_bad, label %err_cl, label %call_bind
+call_bind:
   %brc = call i32 @bind(i32 %fd, ptr %sa, i32 16)
   %bbad = icmp slt i32 %brc, 0
   br i1 %bbad, label %err_cl, label %ok
@@ -1186,6 +1227,13 @@ err_ret:
 
 define internal i64 @up_net_udp_send_to(i64 %fd64, ptr %host, i64 %port, ptr %data) {
 entry:
+  %fd_bad = icmp slt i64 %fd64, 0
+  %p_neg = icmp sle i64 %port, 0
+  %p_hi = icmp sgt i64 %port, 65535
+  %b0 = or i1 %fd_bad, %p_neg
+  %b1 = or i1 %b0, %p_hi
+  br i1 %b1, label %err_ret, label %do_send
+do_send:
   %fd = trunc i64 %fd64 to i32
   %sa = alloca %UpSockAddrIn, align 4
   store %UpSockAddrIn zeroinitializer, ptr %sa
@@ -1197,9 +1245,14 @@ entry:
   %np = call i16 @htons(i16 %p16)
   store i16 %np, ptr %prt_p
   %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %ip_bad = icmp ne i32 %ip, 1
+  br i1 %ip_bad, label %err_ret, label %send_ok
+send_ok:
   %len = call i64 @up_str_len(ptr %data)
   %n = call i64 @sendto(i32 %fd, ptr %data, i64 %len, i32 0, ptr %sa, i32 16)
   ret i64 %n
+err_ret:
+  ret i64 -1
 }
 
 define internal ptr @up_net_udp_recv_from(i64 %fd64, i64 %max_in) {
@@ -1906,6 +1959,11 @@ fail:
 
 define internal i64 @up_aio_loop_event_tag(i64 %lid, i64 %idx) inlinehint {
 entry:
+  %oob = icmp uge i64 %idx, 512
+  br i1 %oob, label %ret0, label %ok
+ret0:
+  ret i64 0
+ok:
   %ev = getelementptr <{ i32, i64 }>, ptr @up_g_aio_evbuf, i64 %idx
   %dp = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 1
   %tag = load i64, ptr %dp
@@ -1914,6 +1972,11 @@ entry:
 
 define internal i64 @up_aio_loop_event_flags(i64 %lid, i64 %idx) inlinehint {
 entry:
+  %oob = icmp uge i64 %idx, 512
+  br i1 %oob, label %ret0, label %ok
+ret0:
+  ret i64 0
+ok:
   %ev = getelementptr <{ i32, i64 }>, ptr @up_g_aio_evbuf, i64 %idx
   %fp = getelementptr <{ i32, i64 }>, ptr %ev, i32 0, i32 0
   %raw = load i32, ptr %fp
@@ -2417,10 +2480,18 @@ done:
 define internal i64 @up_pipe_new(i64 %cap_in) {
 entry:
   %le0 = icmp sle i64 %cap_in, 0
-  %cap = select i1 %le0, i64 64, i64 %cap_in
+  %cap0 = select i1 %le0, i64 64, i64 %cap_in
+  %hi = icmp sgt i64 %cap0, 16777216
+  %cap = select i1 %hi, i64 16777216, i64 %cap0
   %szp = getelementptr %UpRawPipe, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
   %ch = call ptr @calloc(i64 1, i64 %sz)
+  %isnull1 = icmp eq ptr %ch, null
+  br i1 %isnull1, label %err_oom, label %init_p
+err_oom:
+  call void @up_oom()
+  unreachable
+init_p:
   %m  = getelementptr %UpRawPipe, ptr %ch, i32 0, i32 0
   %c1 = getelementptr %UpRawPipe, ptr %ch, i32 0, i32 1
   %c2 = getelementptr %UpRawPipe, ptr %ch, i32 0, i32 2
@@ -2431,6 +2502,9 @@ entry:
   %r2 = call i32 @pthread_cond_init(ptr %c2, ptr null)
   %bytes = shl i64 %cap, 3
   %buf = call ptr @calloc(i64 1, i64 %bytes)
+  %isnull2 = icmp eq ptr %buf, null
+  br i1 %isnull2, label %err_oom, label %done_p
+done_p:
   store ptr %buf, ptr %bp
   store i64 %cap, ptr %cp
   %h = ptrtoint ptr %ch to i64
@@ -3108,7 +3182,9 @@ parent:
 
 define internal i64 @up_proc_kill_group(i64 %pid64) {
 entry:
-  %bad = icmp sle i64 %pid64, 0
+  %le1 = icmp sle i64 %pid64, 1
+  %gt_max = icmp sgt i64 %pid64, 2147483647
+  %bad = or i1 %le1, %gt_max
   br i1 %bad, label %done, label %send_term
 send_term:
   %pid = trunc i64 %pid64 to i32

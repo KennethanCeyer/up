@@ -8719,8 +8719,10 @@ define internal fastcc ptr @up_serde_int_cbor_dec_node(ptr noundef %0, i64 nound
 40:                                               ; preds = %37
   %41 = load i64, ptr %2, align 8
   %42 = load i64, ptr %5, align 8
-  %43 = add i64 %42, %41
-  %44 = icmp ugt i64 %43, %1
+  %cbor_rem = sub i64 %1, %41
+  %cbor_too_big = icmp ugt i64 %42, 268435456
+  %cbor_oob = icmp ugt i64 %42, %cbor_rem
+  %44 = or i1 %cbor_too_big, %cbor_oob
   br i1 %44, label %154, label %45
 
 45:                                               ; preds = %40
@@ -11008,17 +11010,30 @@ define internal fastcc ptr @up_serde_int_yaml_read_block_scalar(ptr nocapture no
   ret ptr %53
 }
 
+@up_g_yaml_scalar_depth = internal thread_local global i32 0, align 4
+
 ; Function Attrs: nounwind optsize
 define internal fastcc ptr @up_serde_int_yaml_parse_scalar(ptr noundef %0, ptr noundef %1, i64 noundef %2) unnamed_addr {
   %4 = alloca ptr, align 8
   %5 = alloca %serde_UpSerdeSB, align 8
   %6 = alloca ptr, align 8
+  %yd_cur = load i32, ptr @up_g_yaml_scalar_depth, align 4
+  %yd_over = icmp sge i32 %yd_cur, 128
+  br i1 %yd_over, label %yd_bail, label %yd_enter
+
+yd_bail:
+  %yd_nil = tail call ptr @up_json_alloc_node(i8 noundef signext 1)
+  ret ptr %yd_nil
+
+yd_enter:
+  %yd_next = add i32 %yd_cur, 1
+  store i32 %yd_next, ptr @up_g_yaml_scalar_depth, align 4
   %7 = icmp eq i64 %2, 0
   br i1 %7, label %23, label %8
 
-8:                                                ; preds = %3, %12
-  %9 = phi ptr [ %13, %12 ], [ %1, %3 ]
-  %10 = phi i64 [ %14, %12 ], [ %2, %3 ]
+8:                                                ; preds = %yd_enter, %12
+  %9 = phi ptr [ %13, %12 ], [ %1, %yd_enter ]
+  %10 = phi i64 [ %14, %12 ], [ %2, %yd_enter ]
   %11 = load i8, ptr %9, align 1
   switch i8 %11, label %16 [
     i8 32, label %12
@@ -11722,6 +11737,9 @@ define internal fastcc ptr @up_serde_int_yaml_parse_scalar(ptr noundef %0, ptr n
 
 396:                                              ; preds = %385, %395, %70, %72, %49, %23
   %397 = phi ptr [ %24, %23 ], [ %50, %49 ], [ %71, %70 ], [ %73, %72 ], [ %387, %395 ], [ %387, %385 ]
+  %yd_end = load i32, ptr @up_g_yaml_scalar_depth, align 4
+  %yd_dec = sub i32 %yd_end, 1
+  store i32 %yd_dec, ptr @up_g_yaml_scalar_depth, align 4
   ret ptr %397
 }
 

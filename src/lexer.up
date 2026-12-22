@@ -163,7 +163,12 @@ func lexAdvancePos(baseLine: int, baseCol: int, baseByte: int, raw: str, endIdx:
     return out
 }
 
-func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, stCol: int, stByte: int, endByte: int, contentLine: int, contentCol: int, contentByte: int, filename: str) -> nil {
+func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, stCol: int, stByte: int, endByte: int, contentLine: int, contentCol: int, contentByte: int, filename: str, tplDepth: int) -> nil {
+    if tplDepth > 32 {
+        diags.push(Diag("E_NESTING_LIMIT", "maximum template interpolation nesting depth (32) exceeded", "simplify deeply nested template strings", filename, stLine, stCol, stByte, endByte))
+        toks.push(Tok(TokKind.Str, "", stLine, stCol, stByte, endByte, filename))
+        return
+    }
     n = len(raw)
     hasInterp = false
     scan = 0
@@ -307,7 +312,8 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
                     else if fc == 125 { cD -= 1 }
                     else if fc == 124 && pD == 0 && bD == 0 && cD == 0 {
                         isOr = (fi + 1 < len(inner) && inner.byteAt(fi + 1) == 124) || (fi > 0 && inner.byteAt(fi - 1) == 124)
-                        if !isOr {
+                        isPipeOp = (fi + 1 < len(inner) && inner.byteAt(fi + 1) == 62) || (fi > 0 && inner.byteAt(fi - 1) == 60)
+                        if !isOr && !isPipeOp {
                             pipeParts.push(inner.readN(segSt, fi - segSt).toStr().trim())
                             segSt = fi + 1
                         }
@@ -359,11 +365,12 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
                 }
             }
 
-            # 2. Extract top-level format specifier `{expr:spec}`
+            # 2. Extract top-level format specifier `{expr:spec}` (skip ternary `?:` and Elvis `?:`)
             fmtSpec = ""
             pD = 0
             bD = 0
             cD = 0
+            qD = 0
             inS = false
             si = 0
             while si < len(inner) {
@@ -380,10 +387,23 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
                     else if sc == 93 { bD -= 1 }
                     else if sc == 123 { cD += 1 }
                     else if sc == 125 { cD -= 1 }
-                    else if sc == 58 && pD == 0 && bD == 0 && cD == 0 {
-                        fmtSpec = inner.readN(si + 1, len(inner) - si - 1).toStr().trim()
-                        inner = inner.readN(0, si).toStr().trim()
-                        break
+                    else if sc == 63 && pD == 0 && bD == 0 && cD == 0 {
+                        nxB = 0
+                        if si + 1 < len(inner) { nxB = inner.byteAt(si + 1) }
+                        if nxB != 46 && nxB != 63 && nxB != 58 {
+                            qD += 1
+                        }
+                    } else if sc == 58 && pD == 0 && bD == 0 && cD == 0 {
+                        isElvis = si > 0 && inner.byteAt(si - 1) == 63
+                        if !isElvis {
+                            if qD > 0 {
+                                qD -= 1
+                            } else {
+                                fmtSpec = inner.readN(si + 1, len(inner) - si - 1).toStr().trim()
+                                inner = inner.readN(0, si).toStr().trim()
+                                break
+                            }
+                        }
                     }
                 }
                 si += 1
@@ -421,7 +441,7 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
                 toks.push(Tok(TokKind.LParen, "(", epos[0], epos[1], epos[2], epos[2] + 1, filename))
             }
 
-            subRes = lexFileWithDiags(inner, filename, epos[0], epos[1], epos[2])
+            subRes = lexFileWithDiagsDepth(inner, filename, epos[0], epos[1], epos[2], tplDepth + 1)
             for di in range(len(subRes.diags)) {
                 diags.push(subRes.diags[di])
             }
@@ -461,6 +481,10 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
 }
 
 func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, baseByte: int) -> LexResult {
+    return lexFileWithDiagsDepth(src, filename, baseLine, baseCol, baseByte, 0)
+}
+
+func lexFileWithDiagsDepth(src: str, filename: str, baseLine: int, baseCol: int, baseByte: int, tplDepth: int) -> LexResult {
     toks = List<Tok>()
     diags = List<Diag>()
     n = len(src)
@@ -543,7 +567,7 @@ func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, base
                     i += 3
                     col += 3
                     closed = true
-                    lexEmitTemplate(toks, diags, raw, stLine, stCol, stByte, baseByte + i, cLine, cCol, cByte, filename)
+                    lexEmitTemplate(toks, diags, raw, stLine, stCol, stByte, baseByte + i, cLine, cCol, cByte, filename, tplDepth)
                     break
                 }
                 cb = sp.byteAt(i)
@@ -621,7 +645,7 @@ func lexFileWithDiags(src: str, filename: str, baseLine: int, baseCol: int, base
             if !closed {
                 diags.push(Diag("E_UNTERMINATED_STRING", "unterminated template string", "add a closing '`' to terminate the template string", filename, stLine, stCol, stByte, stByte + 1))
             } else {
-                lexEmitTemplate(toks, diags, sb.str(), stLine, stCol, stByte, baseByte + i, cLine, cCol, cByte, filename)
+                lexEmitTemplate(toks, diags, sb.str(), stLine, stCol, stByte, baseByte + i, cLine, cCol, cByte, filename, tplDepth)
             }
             continue
         }

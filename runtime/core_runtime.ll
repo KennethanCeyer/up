@@ -5550,7 +5550,16 @@ entry:
   %ek = load i8, ptr %ekp
   %pos = icmp sgt i64 %count, 0
   %cnt = select i1 %pos, i64 %count, i64 0
-  %tot = mul i64 %len, %cnt
+  %mul_res = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %len, i64 %cnt)
+  %tot = extractvalue { i64, i1 } %mul_res, 0
+  %ovf = extractvalue { i64, i1 } %mul_res, 1
+  %too_big = icmp ugt i64 %tot, 134217728
+  %bad_rep = or i1 %ovf, %too_big
+  br i1 %bad_rep, label %rep_ovf, label %rep_ok
+rep_ovf:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_oom, i32 %line, i32 %col)
+  unreachable
+rep_ok:
   %sc = call i32 @up_scope_current()
   %out_h = call i64 @up_list_new(i32 %sc, i64 %tot, i64 %esz, i8 %ek, i32 %line, i32 %col)
   %empty = icmp eq i64 %tot, 0
@@ -7799,12 +7808,21 @@ entry:
 define internal ptr @up_format_float(double %v, i64 %prec) {
 entry:
   %buf = alloca [128 x i8], align 1
-  %p32 = trunc i64 %prec to i32
+  %p_neg = icmp slt i64 %prec, 0
+  %p0 = select i1 %p_neg, i64 0, i64 %prec
+  %p_hi = icmp sgt i64 %p0, 64
+  %p1 = select i1 %p_hi, i64 64, i64 %p0
+  %p32 = trunc i64 %p1 to i32
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 128, ptr @.rt_fmt_fprec, i32 %p32, double %v)
-  %n64 = sext i32 %n to i64
+  %n64_raw = sext i32 %n to i64
+  %n_neg = icmp slt i64 %n64_raw, 0
+  %n64_0 = select i1 %n_neg, i64 0, i64 %n64_raw
+  %n_hi = icmp sgt i64 %n64_0, 127
+  %n64 = select i1 %n_hi, i64 127, i64 %n64_0
   %res = call ptr @up_str_alloc(i64 %n64)
-  %n1 = add i64 %n64, 1
-  %m = call ptr @memcpy(ptr %res, ptr %buf, i64 %n1)
+  %m = call ptr @memcpy(ptr %res, ptr %buf, i64 %n64)
+  %zp = getelementptr i8, ptr %res, i64 %n64
+  store i8 0, ptr %zp
   ret ptr %res
 }
 
@@ -7846,10 +7864,15 @@ fmt:
   %tn = load ptr, ptr %tn_p
   %buf = alloca [96 x i8], align 1
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 96, ptr @.rt_fmt_handle, ptr %tn, i32 %idx)
-  %n64 = sext i32 %n to i64
+  %n64_raw = sext i32 %n to i64
+  %n_neg = icmp slt i64 %n64_raw, 0
+  %n64_0 = select i1 %n_neg, i64 0, i64 %n64_raw
+  %n_hi = icmp sgt i64 %n64_0, 95
+  %n64 = select i1 %n_hi, i64 95, i64 %n64_0
   %res = call ptr @up_str_alloc(i64 %n64)
-  %n1 = add i64 %n64, 1
-  %m = call ptr @memcpy(ptr %res, ptr %buf, i64 %n1)
+  %m = call ptr @memcpy(ptr %res, ptr %buf, i64 %n64)
+  %zp = getelementptr i8, ptr %res, i64 %n64
+  store i8 0, ptr %zp
   ret ptr %res
 }
 

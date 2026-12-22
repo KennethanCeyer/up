@@ -305,8 +305,14 @@ done:
 define internal i64 @up_file_open(ptr %path, ptr %mode) {
 entry:
   %c0 = load i8, ptr %mode
+  %m_empty = icmp eq i8 %c0, 0
+  br i1 %m_empty, label %mode_done, label %load_c1
+load_c1:
   %p1 = getelementptr i8, ptr %mode, i64 1
-  %c1 = load i8, ptr %p1
+  %c1_loaded = load i8, ptr %p1
+  br label %mode_done
+mode_done:
+  %c1 = phi i8 [ 0, %entry ], [ %c1_loaded, %load_c1 ]
   %is_w = icmp eq i8 %c0, 119 ; 'w'
   %is_a = icmp eq i8 %c0, 97  ; 'a'
   %is_r = icmp eq i8 %c0, 114 ; 'r'
@@ -320,7 +326,7 @@ entry:
   %bad = icmp slt i32 %fd, 0
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.sys_err_open, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_open, i32 0, i32 0)
   unreachable
 ok:
   %sc = call i32 @up_scope_current()
@@ -718,16 +724,26 @@ entry:
 
 define internal i64 @up_uring_prep_read(i64 %h, i64 %file_h, i64 %max_bytes, i64 %off) {
 entry:
+  %le0 = icmp sle i64 %max_bytes, 0
+  %gt_max = icmp sgt i64 %max_bytes, 67108864
+  %m0 = select i1 %le0, i64 0, i64 %max_bytes
+  %eff_max = select i1 %gt_max, i64 67108864, i64 %m0
   %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
   %fp = call ptr @up_deref(i64 %file_h, i32 2147483640, i32 0, i32 0)
   %fd = load i32, ptr %fp
   %rbp = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
   %old_rb = load ptr, ptr %rbp
   call void @free(ptr %old_rb)
-  %alloc_sz = add i64 %max_bytes, 1
+  %alloc_sz = add i64 %eff_max, 1
   %rb = call ptr @calloc(i64 1, i64 %alloc_sz)
+  %isnull = icmp eq ptr %rb, null
+  br i1 %isnull, label %err_oom, label %ok_rb
+err_oom:
+  call void @up_oom()
+  unreachable
+ok_rb:
   store ptr %rb, ptr %rbp
-  %len32 = trunc i64 %max_bytes to i32
+  %len32 = trunc i64 %eff_max to i32
   %sqe = call ptr @up_uring_next_sqe(ptr %r)
   store i8 22, ptr %sqe ; IORING_OP_READ = 22
   %fdp = getelementptr i8, ptr %sqe, i64 4
@@ -869,13 +885,25 @@ opt:
   %p16 = trunc i64 %port to i16
   %np = call i16 @htons(i16 %p16)
   store i16 %np, ptr %prt_p
+  %p_neg = icmp slt i64 %port, 0
+  %p_hi = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_neg, %p_hi
+  br i1 %p_bad, label %err_b, label %chk_ip_b
+chk_ip_b:
+  %h0 = load i8, ptr %host
+  %h_empty = icmp eq i8 %h0, 0
+  br i1 %h_empty, label %do_bind_b, label %parse_ip_b
+parse_ip_b:
   %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %ip_bad = icmp ne i32 %ip, 1
+  br i1 %ip_bad, label %err_b, label %do_bind_b
+do_bind_b:
   %brc = call i32 @bind(i32 %fd, ptr %sa, i32 16)
   %bbad = icmp slt i32 %brc, 0
   br i1 %bbad, label %err_b, label %lst
 err_b:
   %c = call i32 @close(i32 %fd)
-  call void @up_fail(ptr @.sys_err_bind, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_bind, i32 0, i32 0)
   unreachable
 lst:
   %lrc = call i32 @listen(i32 %fd, i32 128)
@@ -914,13 +942,21 @@ conn:
   %p16 = trunc i64 %port to i16
   %np = call i16 @htons(i16 %p16)
   store i16 %np, ptr %prt_p
+  %p_neg = icmp sle i64 %port, 0
+  %p_hi = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_neg, %p_hi
+  br i1 %p_bad, label %err_c, label %parse_ip_c
+parse_ip_c:
   %ip = call i32 @inet_pton(i32 2, ptr %host, ptr %adr_p)
+  %ip_bad = icmp ne i32 %ip, 1
+  br i1 %ip_bad, label %err_c, label %do_conn_c
+do_conn_c:
   %crc = call i32 @connect(i32 %fd, ptr %sa, i32 16)
   %cbad = icmp slt i32 %crc, 0
   br i1 %cbad, label %err_c, label %ok
 err_c:
   %c = call i32 @close(i32 %fd)
-  call void @up_fail(ptr @.sys_err_conn, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_conn, i32 0, i32 0)
   unreachable
 ok:
   ret i32 %fd
@@ -1213,6 +1249,12 @@ entry:
 
 define internal i64 @up_http_write_all(i32 %fd, ptr %buf, i64 %len) {
 entry:
+  %fd_bad = icmp slt i32 %fd, 0
+  br i1 %fd_bad, label %ret_bad, label %go
+ret_bad:
+  ret i64 -1
+go:
+  call void @up_net_ignore_sigpipe()
   %off_p = alloca i64
   store i64 0, ptr %off_p
   br label %loop
@@ -1461,9 +1503,20 @@ entry:
 
 define internal i64 @up_net_read_bytes_fd(i64 %fd64, i64 %max_bytes) {
 entry:
+  %fd_bad = icmp slt i64 %fd64, 0
+  br i1 %fd_bad, label %emp_no_free, label %do_r
+emp_no_free:
+  %bh_z = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %bh_z
+do_r:
   %pos = icmp sgt i64 %max_bytes, 0
-  %cap = select i1 %pos, i64 %max_bytes, i64 4096
+  %cap0 = select i1 %pos, i64 %max_bytes, i64 4096
+  %hi = icmp sgt i64 %cap0, 67108864
+  %cap = select i1 %hi, i64 67108864, i64 %cap0
   %tmp = call ptr @malloc(i64 %cap)
+  %isnull = icmp eq ptr %tmp, null
+  br i1 %isnull, label %emp_no_free, label %do_recv
+do_recv:
   %fd = trunc i64 %fd64 to i32
   %got = call i64 @recv(i32 %fd, ptr %tmp, i64 %cap, i32 0)
   %ok = icmp sgt i64 %got, 0
@@ -1480,6 +1533,11 @@ emp:
 
 define internal i64 @up_net_write_bytes_fd(i64 %fd64, i64 %bh) {
 entry:
+  %fd_bad = icmp slt i64 %fd64, 0
+  br i1 %fd_bad, label %ret_bad, label %do_w
+ret_bad:
+  ret i64 -1
+do_w:
   %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
   %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
   %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
@@ -1492,9 +1550,11 @@ entry:
 
 define internal i64 @up_net_read_ptr_fd(i64 %fd64, i64 %buf_addr, i64 %max_len) {
 entry:
+  %fd_bad = icmp slt i64 %fd64, 0
   %bad = icmp eq i64 %buf_addr, 0
   %le0 = icmp sle i64 %max_len, 0
-  %skip = or i1 %bad, %le0
+  %s0 = or i1 %fd_bad, %bad
+  %skip = or i1 %s0, %le0
   br i1 %skip, label %ret0, label %do_r
 do_r:
   %buf = inttoptr i64 %buf_addr to ptr
@@ -1507,9 +1567,11 @@ ret0:
 
 define internal i64 @up_net_write_ptr_fd(i64 %fd64, i64 %buf_addr, i64 %n) {
 entry:
+  %fd_bad = icmp slt i64 %fd64, 0
   %bad = icmp eq i64 %buf_addr, 0
   %le0 = icmp sle i64 %n, 0
-  %skip = or i1 %bad, %le0
+  %s0 = or i1 %fd_bad, %bad
+  %skip = or i1 %s0, %le0
   br i1 %skip, label %ret0, label %do_w
 do_w:
   %buf = inttoptr i64 %buf_addr to ptr
@@ -1586,10 +1648,18 @@ done:
 define internal i64 @up_chan_new(i64 %cap_in) {
 entry:
   %le0 = icmp sle i64 %cap_in, 0
-  %cap = select i1 %le0, i64 1, i64 %cap_in
+  %cap0 = select i1 %le0, i64 1, i64 %cap_in
+  %hi = icmp sgt i64 %cap0, 16777216
+  %cap = select i1 %hi, i64 16777216, i64 %cap0
   %szp = getelementptr %UpChan, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
   %ch = call ptr @calloc(i64 1, i64 %sz)
+  %isnull1 = icmp eq ptr %ch, null
+  br i1 %isnull1, label %err_oom, label %init_c
+err_oom:
+  call void @up_oom()
+  unreachable
+init_c:
   %m  = getelementptr %UpChan, ptr %ch, i32 0, i32 0
   %c1 = getelementptr %UpChan, ptr %ch, i32 0, i32 1
   %c2 = getelementptr %UpChan, ptr %ch, i32 0, i32 2
@@ -1601,6 +1671,9 @@ entry:
   %r2 = call i32 @pthread_cond_init(ptr %c2, ptr null)
   %bytes = shl i64 %cap, 3
   %buf = call ptr @calloc(i64 1, i64 %bytes)
+  %isnull2 = icmp eq ptr %buf, null
+  br i1 %isnull2, label %err_oom, label %ok_c
+ok_c:
   store ptr %buf, ptr %bp
   store i64 %cap, ptr %cp
   store atomic i64 1, ptr %rcp release, align 8

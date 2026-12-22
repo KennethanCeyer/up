@@ -52,9 +52,17 @@ entry:
 define internal ptr @up_format_int_pad(i64 %v, i64 %width) {
 entry:
   %buf = alloca [64 x i8], align 1
-  %w32 = trunc i64 %width to i32
+  %w_neg = icmp slt i64 %width, 0
+  %w0 = select i1 %w_neg, i64 0, i64 %width
+  %w_hi = icmp sgt i64 %w0, 63
+  %w1 = select i1 %w_hi, i64 63, i64 %w0
+  %w32 = trunc i64 %w1 to i32
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @.fmt_pad_int, i32 %w32, i64 %v)
-  %n64 = sext i32 %n to i64
+  %n64_raw = sext i32 %n to i64
+  %n_neg = icmp slt i64 %n64_raw, 0
+  %n64_0 = select i1 %n_neg, i64 0, i64 %n64_raw
+  %n_hi = icmp sgt i64 %n64_0, 63
+  %n64 = select i1 %n_hi, i64 63, i64 %n64_0
   %res = call ptr @up_str_copy_scope(ptr %buf, i64 %n64)
   ret ptr %res
 }

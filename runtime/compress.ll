@@ -3583,15 +3583,28 @@ define internal i64 @up_comp_rle_decode(i64 %0) {
 
 ; Function Attrs: nounwind optsize uwtable(sync)
 define internal i32 @up_comp_int_db_reserve(ptr nocapture %0, i64 %1) unnamed_addr {
+  %too_big_arg = icmp ugt i64 %1, 268435456
+  br i1 %too_big_arg, label %cap_fail, label %chk_sum
+
+cap_fail:
+  ret i32 0
+
+chk_sum:
   %3 = getelementptr inbounds %UpCompDynBuf, ptr %0, i64 0, i32 1
   %4 = load i64, ptr %3, align 8
   %5 = add i64 %4, %1
+  %wrap_sum = icmp ult i64 %5, %4
+  %over_cap = icmp ugt i64 %5, 268435456
+  %bad_sum = or i1 %wrap_sum, %over_cap
+  br i1 %bad_sum, label %cap_fail, label %ok_sum
+
+ok_sum:
   %6 = getelementptr inbounds %UpCompDynBuf, ptr %0, i64 0, i32 2
   %7 = load i64, ptr %6, align 8
   %8 = icmp ugt i64 %5, %7
   br i1 %8, label %9, label %22
 
-9:                                                ; preds = %2
+9:                                                ; preds = %ok_sum
   %10 = icmp eq i64 %7, 0
   %11 = shl i64 %7, 1
   %12 = select i1 %10, i64 256, i64 %11
@@ -3614,8 +3627,8 @@ define internal i32 @up_comp_int_db_reserve(ptr nocapture %0, i64 %1) unnamed_ad
   store i64 %14, ptr %6, align 8
   br label %22
 
-22:                                               ; preds = %21, %17, %2
-  %23 = phi i32 [ 1, %2 ], [ 1, %21 ], [ 0, %17 ]
+22:                                               ; preds = %21, %17, %ok_sum
+  %23 = phi i32 [ 1, %ok_sum ], [ 1, %21 ], [ 0, %17 ]
   ret i32 %23
 }
 

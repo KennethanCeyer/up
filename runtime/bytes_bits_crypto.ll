@@ -46,8 +46,20 @@ define internal i64 @up_bytes_alloc(i64 %n) {
 entry:
   %neg = icmp slt i64 %n, 0
   %len = select i1 %neg, i64 0, i64 %n
+  %too_big = icmp ugt i64 %len, 2147483648
+  br i1 %too_big, label %err_big, label %do_alloc
+err_big:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+do_alloc:
   %alloc_n = add i64 %len, 1
   %buf = call ptr @calloc(i64 %alloc_n, i64 1)
+  %isnull = icmp eq ptr %buf, null
+  br i1 %isnull, label %err_oom, label %ok_alloc
+err_oom:
+  call void @up_oom()
+  unreachable
+ok_alloc:
   %sc = call i32 @up_scope_current()
   %szp = getelementptr %UpBytes, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
@@ -62,12 +74,17 @@ entry:
 
 define internal i64 @up_bytes_from_str(ptr %s) {
 entry:
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   %h = call i64 @up_bytes_alloc(i64 %n)
   %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
   %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
   %d = load ptr, ptr %dp
+  %has = icmp sgt i64 %n, 0
+  br i1 %has, label %cp, label %done
+cp:
   %mc = call ptr @memcpy(ptr %d, ptr %s, i64 %n)
+  br label %done
+done:
   ret i64 %h
 }
 
@@ -149,7 +166,7 @@ entry:
   %oob = icmp uge i64 %i, %n
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.ext_bytes_oob, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
   unreachable
 ok:
   %d = load ptr, ptr %dp
@@ -168,7 +185,7 @@ entry:
   %oob = icmp uge i64 %i, %n
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.ext_bytes_oob, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
   unreachable
 ok:
   %d = load ptr, ptr %dp
@@ -178,8 +195,29 @@ ok:
   ret i64 %h
 }
 
+define internal void @up_bytes_check_range(i64 %h, i64 %off, i64 %width) inlinehint {
+entry:
+  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %off, 0
+  %too_small = icmp ult i64 %n, %width
+  %bad0 = or i1 %neg, %too_small
+  br i1 %bad0, label %err, label %chk_hi
+chk_hi:
+  %max_off = sub i64 %n, %width
+  %oob = icmp ugt i64 %off, %max_off
+  br i1 %oob, label %err, label %ok
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok:
+  ret void
+}
+
 define internal i64 @up_bytes_read_u16_le(i64 %h, i64 %off) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 2)
   %b0 = call i64 @up_bytes_get(i64 %h, i64 %off)
   %o1 = add i64 %off, 1
   %b1 = call i64 @up_bytes_get(i64 %h, i64 %o1)
@@ -190,6 +228,7 @@ entry:
 
 define internal i64 @up_bytes_write_u16_le(i64 %h, i64 %off, i64 %v) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 2)
   %lo = and i64 %v, 255
   %hi0 = lshr i64 %v, 8
   %hi = and i64 %hi0, 255
@@ -215,6 +254,7 @@ entry:
 
 define internal i64 @up_bytes_read_u32_le(i64 %h, i64 %off) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 4)
   %b0 = call i64 @up_bytes_get(i64 %h, i64 %off)
   %o1 = add i64 %off, 1
   %b1 = call i64 @up_bytes_get(i64 %h, i64 %o1)
@@ -233,6 +273,7 @@ entry:
 
 define internal i64 @up_bytes_write_u32_le(i64 %h, i64 %off, i64 %v) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 4)
   %v1 = lshr i64 %v, 8
   %v2 = lshr i64 %v, 16
   %v3 = lshr i64 %v, 24
@@ -248,6 +289,7 @@ entry:
 
 define internal i64 @up_bytes_read_u32_be(i64 %h, i64 %off) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 4)
   %b0 = call i64 @up_bytes_get(i64 %h, i64 %off)
   %o1 = add i64 %off, 1
   %b1 = call i64 @up_bytes_get(i64 %h, i64 %o1)
@@ -266,6 +308,7 @@ entry:
 
 define internal i64 @up_bytes_write_u32_be(i64 %h, i64 %off, i64 %v) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 4)
   %v0 = lshr i64 %v, 24
   %v1 = lshr i64 %v, 16
   %v2 = lshr i64 %v, 8
@@ -309,13 +352,44 @@ done:
 
 define internal i64 @up_bytes_copy_from(i64 %dst, i64 %doff, i64 %src, i64 %soff, i64 %n) {
 entry:
+  %neg_d = icmp slt i64 %doff, 0
+  %neg_s = icmp slt i64 %soff, 0
+  %neg_n = icmp slt i64 %n, 0
+  %bad0 = or i1 %neg_d, %neg_s
+  %bad1 = or i1 %bad0, %neg_n
+  br i1 %bad1, label %err, label %chk_bounds
+chk_bounds:
   %db = call ptr @up_deref(i64 %dst, i32 2147483620, i32 0, i32 0)
   %sb = call ptr @up_deref(i64 %src, i32 2147483620, i32 0, i32 0)
+  %dlp = getelementptr %UpBytes, ptr %db, i32 0, i32 1
+  %slp = getelementptr %UpBytes, ptr %sb, i32 0, i32 1
+  %dlen = load i64, ptr %dlp
+  %slen = load i64, ptr %slp
+  %do_oob = icmp ugt i64 %doff, %dlen
+  %so_oob = icmp ugt i64 %soff, %slen
+  %oob0 = or i1 %do_oob, %so_oob
+  br i1 %oob0, label %err, label %chk_rem
+chk_rem:
+  %drem = sub i64 %dlen, %doff
+  %srem = sub i64 %slen, %soff
+  %d_short = icmp ugt i64 %n, %drem
+  %s_short = icmp ugt i64 %n, %srem
+  %oob1 = or i1 %d_short, %s_short
+  br i1 %oob1, label %err, label %do_copy
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+do_copy:
+  %zero = icmp eq i64 %n, 0
+  br i1 %zero, label %done, label %move_it
+move_it:
   %dd = load ptr, ptr %db
   %sd = load ptr, ptr %sb
   %dp = getelementptr i8, ptr %dd, i64 %doff
   %sp = getelementptr i8, ptr %sd, i64 %soff
-  %mc = call ptr @memcpy(ptr %dp, ptr %sp, i64 %n)
+  %mc = call ptr @memmove(ptr %dp, ptr %sp, i64 %n)
+  br label %done
+done:
   ret i64 %n
 }
 
@@ -1837,6 +1911,13 @@ do_open:
   %bad = icmp slt i32 %fd, 0
   br i1 %bad, label %ret_empty, label %do_seek
 do_seek:
+  %fend = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %ebad = icmp sle i64 %fend, %start
+  br i1 %ebad, label %close_empty, label %seek_pos
+seek_pos:
+  %rem_f = sub i64 %fend, %start
+  %clamped_hi = icmp sgt i64 %length, %rem_f
+  %eff_len = select i1 %clamped_hi, i64 %rem_f, i64 %length
   %sk = call i64 @lseek(i32 %fd, i64 %start, i32 0)
   %sbad = icmp slt i64 %sk, 0
   br i1 %sbad, label %close_empty, label %alloc_it
@@ -1845,7 +1926,7 @@ close_empty:
   %e1 = call i64 @up_bytes_alloc(i64 0)
   ret i64 %e1
 alloc_it:
-  %h = call i64 @up_bytes_alloc(i64 %length)
+  %h = call i64 @up_bytes_alloc(i64 %eff_len)
   %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
   %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
   %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
@@ -1853,10 +1934,10 @@ alloc_it:
   br label %rloop
 rloop:
   %off = phi i64 [ 0, %alloc_it ], [ %off2, %rcont ]
-  %done = icmp uge i64 %off, %length
+  %done = icmp uge i64 %off, %eff_len
   br i1 %done, label %rdone, label %rstep
 rstep:
-  %rem = sub i64 %length, %off
+  %rem = sub i64 %eff_len, %off
   %p = getelementptr i8, ptr %buf, i64 %off
   %got = call i64 @read(i32 %fd, ptr %p, i64 %rem)
   %eof = icmp sle i64 %got, 0
@@ -1918,6 +1999,7 @@ wfail:
 
 define internal i64 @up_bytes_read_u16_be(i64 %h, i64 %off) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 2)
   %b0 = call i64 @up_bytes_get(i64 %h, i64 %off)
   %o1 = add i64 %off, 1
   %b1 = call i64 @up_bytes_get(i64 %h, i64 %o1)
@@ -1928,6 +2010,7 @@ entry:
 
 define internal i64 @up_bytes_write_u16_be(i64 %h, i64 %off, i64 %v) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 2)
   %v0 = lshr i64 %v, 8
   %b0 = and i64 %v0, 255
   %b1 = and i64 %v, 255
@@ -1981,6 +2064,7 @@ entry:
 
 define internal i64 @up_bytes_read_i64_le(i64 %h, i64 %off) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 8)
   %lo = call i64 @up_bytes_read_u32_le(i64 %h, i64 %off)
   %o4 = add i64 %off, 4
   %hi = call i64 @up_bytes_read_u32_le(i64 %h, i64 %o4)
@@ -1991,6 +2075,7 @@ entry:
 
 define internal i64 @up_bytes_write_i64_le(i64 %h, i64 %off, i64 %v) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 8)
   %lo = and i64 %v, 4294967295
   %hi = lshr i64 %v, 32
   %r0 = call i64 @up_bytes_write_u32_le(i64 %h, i64 %off, i64 %lo)
@@ -2001,6 +2086,7 @@ entry:
 
 define internal i64 @up_bytes_read_i64_be(i64 %h, i64 %off) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 8)
   %hi = call i64 @up_bytes_read_u32_be(i64 %h, i64 %off)
   %o4 = add i64 %off, 4
   %lo = call i64 @up_bytes_read_u32_be(i64 %h, i64 %o4)
@@ -2011,6 +2097,7 @@ entry:
 
 define internal i64 @up_bytes_write_i64_be(i64 %h, i64 %off, i64 %v) {
 entry:
+  call void @up_bytes_check_range(i64 %h, i64 %off, i64 8)
   %hi = lshr i64 %v, 32
   %lo = and i64 %v, 4294967295
   %r0 = call i64 @up_bytes_write_u32_be(i64 %h, i64 %off, i64 %hi)
@@ -2083,44 +2170,56 @@ entry:
   ret i64 %r
 }
 
+define internal i64 @up_bytes_idx4_off(i64 %idx) inlinehint {
+entry:
+  %bad = icmp ugt i64 %idx, 536870911
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok:
+  %off = shl i64 %idx, 2
+  ret i64 %off
+}
+
 define internal double @up_bytes_get_f32(i64 %h, i64 %idx) {
 entry:
-  %off = shl i64 %idx, 2
+  %off = call i64 @up_bytes_idx4_off(i64 %idx)
   %d = call double @up_bytes_read_f32_le(i64 %h, i64 %off)
   ret double %d
 }
 
 define internal i64 @up_bytes_set_f32(i64 %h, i64 %idx, double %val) {
 entry:
-  %off = shl i64 %idx, 2
+  %off = call i64 @up_bytes_idx4_off(i64 %idx)
   %r = call i64 @up_bytes_write_f32_le(i64 %h, i64 %off, double %val)
   ret i64 %r
 }
 
 define internal i64 @up_bytes_get_u32(i64 %h, i64 %idx) {
 entry:
-  %off = shl i64 %idx, 2
+  %off = call i64 @up_bytes_idx4_off(i64 %idx)
   %v = call i64 @up_bytes_read_u32_le(i64 %h, i64 %off)
   ret i64 %v
 }
 
 define internal i64 @up_bytes_set_u32(i64 %h, i64 %idx, i64 %val) {
 entry:
-  %off = shl i64 %idx, 2
+  %off = call i64 @up_bytes_idx4_off(i64 %idx)
   %r = call i64 @up_bytes_write_u32_le(i64 %h, i64 %off, i64 %val)
   ret i64 %r
 }
 
 define internal i64 @up_bytes_get_i32(i64 %h, i64 %idx) {
 entry:
-  %off = shl i64 %idx, 2
+  %off = call i64 @up_bytes_idx4_off(i64 %idx)
   %v = call i64 @up_bytes_read_i32_le(i64 %h, i64 %off)
   ret i64 %v
 }
 
 define internal i64 @up_bytes_set_i32(i64 %h, i64 %idx, i64 %val) {
 entry:
-  %off = shl i64 %idx, 2
+  %off = call i64 @up_bytes_idx4_off(i64 %idx)
   %r = call i64 @up_bytes_write_i32_le(i64 %h, i64 %off, i64 %val)
   ret i64 %r
 }
@@ -2184,9 +2283,21 @@ entry:
 
 define internal i64 @up_bytebuf_new(i64 %cap_in) {
 entry:
+  %too_big = icmp sgt i64 %cap_in, 2147483648
+  br i1 %too_big, label %err_big, label %do_new
+err_big:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+do_new:
   %pos = icmp sgt i64 %cap_in, 16
   %cap = select i1 %pos, i64 %cap_in, i64 64
   %buf = call ptr @malloc(i64 %cap)
+  %isnull = icmp eq ptr %buf, null
+  br i1 %isnull, label %err_oom, label %ok_new
+err_oom:
+  call void @up_oom()
+  unreachable
+ok_new:
   %sc = call i32 @up_scope_current()
   %szp = getelementptr %UpByteBuf, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
@@ -2203,6 +2314,12 @@ entry:
 
 define internal void @up_bytebuf_ensure(ptr %bb, i64 %need) {
 entry:
+  %too_big = icmp ugt i64 %need, 2147483648
+  br i1 %too_big, label %err_big, label %chk
+err_big:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+chk:
   %cp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 2
   %cap = load i64, ptr %cp
   %ok = icmp ule i64 %need, %cap
@@ -2210,10 +2327,18 @@ entry:
 grow:
   %c2 = shl i64 %cap, 1
   %gt = icmp ugt i64 %c2, %need
-  %nc = select i1 %gt, i64 %c2, i64 %need
+  %nc0 = select i1 %gt, i64 %c2, i64 %need
+  %cap_hi = icmp ugt i64 %nc0, 2147483648
+  %nc = select i1 %cap_hi, i64 %need, i64 %nc0
   %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
   %old = load ptr, ptr %dp
   %nb = call ptr @realloc(ptr %old, i64 %nc)
+  %isnull = icmp eq ptr %nb, null
+  br i1 %isnull, label %err_oom, label %ok_grow
+err_oom:
+  call void @up_oom()
+  unreachable
+ok_grow:
   store ptr %nb, ptr %dp
   store i64 %nc, ptr %cp
   br label %done
@@ -2264,7 +2389,7 @@ entry:
   %oob = or i1 %oob1, %oob2
   br i1 %oob, label %fail, label %ok
 fail:
-  call void @up_fail(ptr @.ext_bytes_oob, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
   unreachable
 ok:
   %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
@@ -2285,7 +2410,7 @@ entry:
   %oob = or i1 %oob1, %oob2
   br i1 %oob, label %fail, label %ok
 fail:
-  call void @up_fail(ptr @.ext_bytes_oob, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
   unreachable
 ok:
   %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
@@ -2321,6 +2446,12 @@ do_push:
   %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
   %n = load i64, ptr %lp
   %nn = add i64 %n, %slen
+  %wrap = icmp ult i64 %nn, %n
+  br i1 %wrap, label %err_wrap, label %ok_push
+err_wrap:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok_push:
   call void @up_bytebuf_ensure(ptr %bb, i64 %nn)
   %dp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 0
   %d = load ptr, ptr %dp
@@ -2345,7 +2476,7 @@ entry:
 
 define internal i64 @up_bytebuf_push_str(i64 %h, ptr %s) {
 entry:
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   %r = call i64 @up_bytebuf_push_raw(i64 %h, ptr %s, i64 %n)
   ret i64 %r
 }

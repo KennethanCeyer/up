@@ -867,13 +867,23 @@ entry:
 loop:
   %i = phi i64 [ 0, %entry ], [ %i_n, %body ]
   %done = icmp uge i64 %i, %len
-  br i1 %done, label %ret, label %body
+  br i1 %done, label %chk_loop, label %body
 body:
   %tp = getelementptr ptr, ptr %arr, i64 %i
   %t = load ptr, ptr %tp
   call void @up_task_join_group(ptr %t)
   %i_n = add i64 %i, 1
   br label %loop
+chk_loop:
+  %j = phi i64 [ 0, %loop ], [ %j_n, %chk_body ]
+  %jdone = icmp uge i64 %j, %len
+  br i1 %jdone, label %ret, label %chk_body
+chk_body:
+  %tp2 = getelementptr ptr, ptr %arr, i64 %j
+  %t2 = load ptr, ptr %tp2
+  call void @up_flow_assert_ok(ptr %t2, i32 0, i32 0)
+  %j_n = add i64 %j, 1
+  br label %chk_loop
 ret:
   ret i64 %h
 }
@@ -909,6 +919,7 @@ chk_done:
   br i1 %is_d, label %found, label %still_run
 found:
   call void @up_task_join_group(ptr %t)
+  call void @up_flow_assert_ok(ptr %t, i32 0, i32 0)
   ret i64 %i
 still_run:
   %pend_inc = add i64 %pending, 1
@@ -2675,6 +2686,7 @@ write_in:
   %r2_err = icmp ne i16 %r2_bad, 0
   br i1 %r2_err, label %close_in_f, label %write_in_go
 write_in_go:
+  call void @up_net_ignore_sigpipe()
   %cur_io = load i64, ptr %inoff_p
   %tot_il = load i64, ptr %inlen_p
   %in_rem = sub i64 %tot_il, %cur_io

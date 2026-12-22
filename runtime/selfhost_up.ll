@@ -3263,65 +3263,66 @@ fend_4:
 @.us_rt_http_core.27 = private unnamed_addr constant [1 x i8] c"\00", align 1
 @.us_rt_http_core.28 = private unnamed_addr constant [1 x i8] c"\00", align 1
 @.us_rt_http_core.29 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_http_core.30 = private unnamed_addr constant [2 x i8] c" \00", align 1
-@.us_rt_http_core.31 = private unnamed_addr constant [18 x i8] c" HTTP/1.1\0D\0AHost: \00", align 1
-@.us_rt_http_core.32 = private unnamed_addr constant [22 x i8] c"\0D\0AConnection: close\0D\0A\00", align 1
-@.us_rt_http_core.33 = private unnamed_addr constant [5 x i8] c"host\00", align 1
-@.us_rt_http_core.34 = private unnamed_addr constant [11 x i8] c"connection\00", align 1
-@.us_rt_http_core.35 = private unnamed_addr constant [11 x i8] c"user-agent\00", align 1
-@.us_rt_http_core.36 = private unnamed_addr constant [15 x i8] c"content-length\00", align 1
-@.us_rt_http_core.37 = private unnamed_addr constant [3 x i8] c": \00", align 1
-@.us_rt_http_core.38 = private unnamed_addr constant [3 x i8] c"\0D\0A\00", align 1
-@.us_rt_http_core.39 = private unnamed_addr constant [28 x i8] c"User-Agent: up-http/0.5.0\0D\0A\00", align 1
-@.us_rt_http_core.40 = private unnamed_addr constant [5 x i8] c"POST\00", align 1
-@.us_rt_http_core.41 = private unnamed_addr constant [4 x i8] c"PUT\00", align 1
-@.us_rt_http_core.42 = private unnamed_addr constant [6 x i8] c"PATCH\00", align 1
-@.us_rt_http_core.43 = private unnamed_addr constant [17 x i8] c"Content-Length: \00", align 1
-@.us_rt_http_core.44 = private unnamed_addr constant [3 x i8] c"\0D\0A\00", align 1
+@.us_rt_http_core.30 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.31 = private unnamed_addr constant [2 x i8] c" \00", align 1
+@.us_rt_http_core.32 = private unnamed_addr constant [18 x i8] c" HTTP/1.1\0D\0AHost: \00", align 1
+@.us_rt_http_core.33 = private unnamed_addr constant [22 x i8] c"\0D\0AConnection: close\0D\0A\00", align 1
+@.us_rt_http_core.34 = private unnamed_addr constant [5 x i8] c"host\00", align 1
+@.us_rt_http_core.35 = private unnamed_addr constant [11 x i8] c"connection\00", align 1
+@.us_rt_http_core.36 = private unnamed_addr constant [11 x i8] c"user-agent\00", align 1
+@.us_rt_http_core.37 = private unnamed_addr constant [15 x i8] c"content-length\00", align 1
+@.us_rt_http_core.38 = private unnamed_addr constant [3 x i8] c": \00", align 1
+@.us_rt_http_core.39 = private unnamed_addr constant [3 x i8] c"\0D\0A\00", align 1
+@.us_rt_http_core.40 = private unnamed_addr constant [28 x i8] c"User-Agent: up-http/0.5.0\0D\0A\00", align 1
+@.us_rt_http_core.41 = private unnamed_addr constant [5 x i8] c"POST\00", align 1
+@.us_rt_http_core.42 = private unnamed_addr constant [4 x i8] c"PUT\00", align 1
+@.us_rt_http_core.43 = private unnamed_addr constant [6 x i8] c"PATCH\00", align 1
+@.us_rt_http_core.44 = private unnamed_addr constant [17 x i8] c"Content-Length: \00", align 1
 @.us_rt_http_core.45 = private unnamed_addr constant [3 x i8] c"\0D\0A\00", align 1
-@.us_rt_http_core.46 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_http_core.47 = private unnamed_addr constant [18 x i8] c"TLS_client_method\00", align 1
-@.us_rt_http_core.48 = private unnamed_addr constant [12 x i8] c"SSL_CTX_new\00", align 1
-@.us_rt_http_core.49 = private unnamed_addr constant [13 x i8] c"SSL_CTX_free\00", align 1
-@.us_rt_http_core.50 = private unnamed_addr constant [33 x i8] c"SSL_CTX_set_default_verify_paths\00", align 1
-@.us_rt_http_core.51 = private unnamed_addr constant [19 x i8] c"SSL_CTX_set_verify\00", align 1
-@.us_rt_http_core.52 = private unnamed_addr constant [8 x i8] c"SSL_new\00", align 1
-@.us_rt_http_core.53 = private unnamed_addr constant [9 x i8] c"SSL_free\00", align 1
-@.us_rt_http_core.54 = private unnamed_addr constant [11 x i8] c"SSL_set_fd\00", align 1
-@.us_rt_http_core.55 = private unnamed_addr constant [14 x i8] c"SSL_set1_host\00", align 1
-@.us_rt_http_core.56 = private unnamed_addr constant [22 x i8] c"SSL_get_verify_result\00", align 1
-@.us_rt_http_core.57 = private unnamed_addr constant [9 x i8] c"SSL_ctrl\00", align 1
-@.us_rt_http_core.58 = private unnamed_addr constant [12 x i8] c"SSL_connect\00", align 1
-@.us_rt_http_core.59 = private unnamed_addr constant [10 x i8] c"SSL_write\00", align 1
-@.us_rt_http_core.60 = private unnamed_addr constant [9 x i8] c"SSL_read\00", align 1
-@.us_rt_http_core.61 = private unnamed_addr constant [13 x i8] c"SSL_shutdown\00", align 1
-@.us_rt_http_core.62 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.46 = private unnamed_addr constant [3 x i8] c"\0D\0A\00", align 1
+@.us_rt_http_core.47 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.48 = private unnamed_addr constant [18 x i8] c"TLS_client_method\00", align 1
+@.us_rt_http_core.49 = private unnamed_addr constant [12 x i8] c"SSL_CTX_new\00", align 1
+@.us_rt_http_core.50 = private unnamed_addr constant [13 x i8] c"SSL_CTX_free\00", align 1
+@.us_rt_http_core.51 = private unnamed_addr constant [33 x i8] c"SSL_CTX_set_default_verify_paths\00", align 1
+@.us_rt_http_core.52 = private unnamed_addr constant [19 x i8] c"SSL_CTX_set_verify\00", align 1
+@.us_rt_http_core.53 = private unnamed_addr constant [8 x i8] c"SSL_new\00", align 1
+@.us_rt_http_core.54 = private unnamed_addr constant [9 x i8] c"SSL_free\00", align 1
+@.us_rt_http_core.55 = private unnamed_addr constant [11 x i8] c"SSL_set_fd\00", align 1
+@.us_rt_http_core.56 = private unnamed_addr constant [14 x i8] c"SSL_set1_host\00", align 1
+@.us_rt_http_core.57 = private unnamed_addr constant [22 x i8] c"SSL_get_verify_result\00", align 1
+@.us_rt_http_core.58 = private unnamed_addr constant [9 x i8] c"SSL_ctrl\00", align 1
+@.us_rt_http_core.59 = private unnamed_addr constant [12 x i8] c"SSL_connect\00", align 1
+@.us_rt_http_core.60 = private unnamed_addr constant [10 x i8] c"SSL_write\00", align 1
+@.us_rt_http_core.61 = private unnamed_addr constant [9 x i8] c"SSL_read\00", align 1
+@.us_rt_http_core.62 = private unnamed_addr constant [13 x i8] c"SSL_shutdown\00", align 1
 @.us_rt_http_core.63 = private unnamed_addr constant [1 x i8] c"\00", align 1
 @.us_rt_http_core.64 = private unnamed_addr constant [1 x i8] c"\00", align 1
 @.us_rt_http_core.65 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_http_core.66 = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
-@.us_rt_http_core.67 = private unnamed_addr constant [2 x i8] c" \00", align 1
+@.us_rt_http_core.66 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.67 = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
 @.us_rt_http_core.68 = private unnamed_addr constant [2 x i8] c" \00", align 1
-@.us_rt_http_core.69 = private unnamed_addr constant [19 x i8] c"transfer-encoding:\00", align 1
-@.us_rt_http_core.70 = private unnamed_addr constant [8 x i8] c"chunked\00", align 1
-@.us_rt_http_core.71 = private unnamed_addr constant [4 x i8] c"://\00", align 1
-@.us_rt_http_core.72 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_http_core.73 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_http_core.74 = private unnamed_addr constant [2 x i8] c"?\00", align 1
-@.us_rt_http_core.75 = private unnamed_addr constant [9 x i8] c"location\00", align 1
-@.us_rt_http_core.76 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_http_core.77 = private unnamed_addr constant [8 x i8] c"http://\00", align 1
-@.us_rt_http_core.78 = private unnamed_addr constant [9 x i8] c"https://\00", align 1
-@.us_rt_http_core.79 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_http_core.80 = private unnamed_addr constant [4 x i8] c"://\00", align 1
-@.us_rt_http_core.81 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_http_core.82 = private unnamed_addr constant [14 x i8] c"authorization\00", align 1
-@.us_rt_http_core.83 = private unnamed_addr constant [20 x i8] c"proxy-authorization\00", align 1
-@.us_rt_http_core.84 = private unnamed_addr constant [7 x i8] c"cookie\00", align 1
-@.us_rt_http_core.85 = private unnamed_addr constant [5 x i8] c"POST\00", align 1
-@.us_rt_http_core.86 = private unnamed_addr constant [4 x i8] c"GET\00", align 1
-@.us_rt_http_core.87 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.69 = private unnamed_addr constant [2 x i8] c" \00", align 1
+@.us_rt_http_core.70 = private unnamed_addr constant [19 x i8] c"transfer-encoding:\00", align 1
+@.us_rt_http_core.71 = private unnamed_addr constant [8 x i8] c"chunked\00", align 1
+@.us_rt_http_core.72 = private unnamed_addr constant [4 x i8] c"://\00", align 1
+@.us_rt_http_core.73 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.74 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_http_core.75 = private unnamed_addr constant [2 x i8] c"?\00", align 1
+@.us_rt_http_core.76 = private unnamed_addr constant [9 x i8] c"location\00", align 1
+@.us_rt_http_core.77 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.78 = private unnamed_addr constant [8 x i8] c"http://\00", align 1
+@.us_rt_http_core.79 = private unnamed_addr constant [9 x i8] c"https://\00", align 1
+@.us_rt_http_core.80 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_http_core.81 = private unnamed_addr constant [4 x i8] c"://\00", align 1
+@.us_rt_http_core.82 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_http_core.83 = private unnamed_addr constant [14 x i8] c"authorization\00", align 1
+@.us_rt_http_core.84 = private unnamed_addr constant [20 x i8] c"proxy-authorization\00", align 1
+@.us_rt_http_core.85 = private unnamed_addr constant [7 x i8] c"cookie\00", align 1
+@.us_rt_http_core.86 = private unnamed_addr constant [5 x i8] c"POST\00", align 1
+@.us_rt_http_core.87 = private unnamed_addr constant [4 x i8] c"GET\00", align 1
 @.us_rt_http_core.88 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_http_core.89 = private unnamed_addr constant [1 x i8] c"\00", align 1
 
 define internal i64 @up_rt_http_core_rtSextI32(i64 %p0) nounwind inlinehint {
 entry:
@@ -3547,15 +3548,16 @@ entry:
   %t5 = alloca ptr
   %t8 = alloca i64
   %t20 = alloca i64
-  %t24 = alloca i64
-  %t28 = alloca %UpSpan
-  %t30 = alloca i64
-  %t31 = alloca i64
-  %t37 = alloca i64
-  %t39 = alloca i64
-  %t40 = alloca i1
-  %t48 = alloca i1
-  %t56 = alloca i1
+  %t21 = alloca i1
+  %t28 = alloca i64
+  %t32 = alloca %UpSpan
+  %t34 = alloca i64
+  %t35 = alloca i64
+  %t41 = alloca i64
+  %t43 = alloca i64
+  %t44 = alloca i1
+  %t52 = alloca i1
+  %t60 = alloca i1
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -3585,111 +3587,195 @@ endif_3:
   %t18 = load ptr, ptr %t5
   %t19 = call i64 @up_str_len(ptr %t18)
   store i64 %t19, ptr %t20
-  %t21 = load i64, ptr %t20
-  %t22 = icmp eq i64 %t21, 0
-  br i1 %t22, label %then_4, label %endif_6
-then_4:
-  %t23 = sub i64 0, 1
+  %t22 = load i64, ptr %t20
+  %t23 = icmp eq i64 %t22, 0
+  store i1 %t23, ptr %t21
+  br i1 %t23, label %send_5, label %srhs_4
+srhs_4:
+  %t24 = load i64, ptr %t20
+  %t25 = icmp sgt i64 %t24, 14
+  store i1 %t25, ptr %t21
+  br label %send_5
+send_5:
+  %t26 = load i1, ptr %t21
+  br i1 %t26, label %then_6, label %endif_8
+then_6:
+  %t27 = sub i64 0, 1
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t23
-endif_6:
-  store i64 0, ptr %t24
-  %t25 = load ptr, ptr %t5
-  %t26 = load i64, ptr %t20
-  %t27 = call %UpSpan @up_str_read_n(ptr %t25, i64 0, i64 %t26, i32 58, i32 1)
-  store %UpSpan %t27, ptr %t28
-  %t29 = load i64, ptr %t20
-  store i64 0, ptr %t30
-  br label %fcond_7
-fcond_7:
-  %t32 = load i64, ptr %t30
-  %t33 = icmp slt i64 %t32, %t29
-  br i1 %t33, label %fbody_8, label %fend_10
-fbody_8:
-  store i64 %t32, ptr %t31
-  %t34 = load %UpSpan, ptr %t28
-  %t35 = load i64, ptr %t31
-  %t36 = call i64 @up_span_byte_at(%UpSpan %t34, i64 %t35, i32 60, i32 1)
-  store i64 %t36, ptr %t37
-  %t38 = sub i64 0, 1
-  store i64 %t38, ptr %t39
-  %t41 = load i64, ptr %t37
-  %t42 = icmp sge i64 %t41, 48
-  store i1 %t42, ptr %t40
-  br i1 %t42, label %srhs_11, label %send_12
-srhs_11:
-  %t43 = load i64, ptr %t37
-  %t44 = icmp sle i64 %t43, 57
-  store i1 %t44, ptr %t40
-  br label %send_12
-send_12:
-  %t45 = load i1, ptr %t40
-  br i1 %t45, label %then_13, label %else_14
-then_13:
-  %t46 = load i64, ptr %t37
-  %t47 = sub i64 %t46, 48
-  store i64 %t47, ptr %t39
-  br label %endif_15
-else_14:
-  %t49 = load i64, ptr %t37
-  %t50 = icmp sge i64 %t49, 97
-  store i1 %t50, ptr %t48
-  br i1 %t50, label %srhs_16, label %send_17
-srhs_16:
-  %t51 = load i64, ptr %t37
-  %t52 = icmp sle i64 %t51, 102
-  store i1 %t52, ptr %t48
-  br label %send_17
-send_17:
-  %t53 = load i1, ptr %t48
-  br i1 %t53, label %then_18, label %else_19
-then_18:
-  %t54 = load i64, ptr %t37
-  %t55 = sub i64 %t54, 87
-  store i64 %t55, ptr %t39
-  br label %endif_20
-else_19:
-  %t57 = load i64, ptr %t37
-  %t58 = icmp sge i64 %t57, 65
-  store i1 %t58, ptr %t56
-  br i1 %t58, label %srhs_21, label %send_22
-srhs_21:
-  %t59 = load i64, ptr %t37
-  %t60 = icmp sle i64 %t59, 70
-  store i1 %t60, ptr %t56
-  br label %send_22
-send_22:
-  %t61 = load i1, ptr %t56
-  br i1 %t61, label %then_23, label %else_24
-then_23:
-  %t62 = load i64, ptr %t37
-  %t63 = sub i64 %t62, 55
-  store i64 %t63, ptr %t39
-  br label %endif_25
-else_24:
-  %t64 = sub i64 0, 1
+  ret i64 %t27
+endif_8:
+  store i64 0, ptr %t28
+  %t29 = load ptr, ptr %t5
+  %t30 = load i64, ptr %t20
+  %t31 = call %UpSpan @up_str_read_n(ptr %t29, i64 0, i64 %t30, i32 58, i32 1)
+  store %UpSpan %t31, ptr %t32
+  %t33 = load i64, ptr %t20
+  store i64 0, ptr %t34
+  br label %fcond_9
+fcond_9:
+  %t36 = load i64, ptr %t34
+  %t37 = icmp slt i64 %t36, %t33
+  br i1 %t37, label %fbody_10, label %fend_12
+fbody_10:
+  store i64 %t36, ptr %t35
+  %t38 = load %UpSpan, ptr %t32
+  %t39 = load i64, ptr %t35
+  %t40 = call i64 @up_span_byte_at(%UpSpan %t38, i64 %t39, i32 60, i32 1)
+  store i64 %t40, ptr %t41
+  %t42 = sub i64 0, 1
+  store i64 %t42, ptr %t43
+  %t45 = load i64, ptr %t41
+  %t46 = icmp sge i64 %t45, 48
+  store i1 %t46, ptr %t44
+  br i1 %t46, label %srhs_13, label %send_14
+srhs_13:
+  %t47 = load i64, ptr %t41
+  %t48 = icmp sle i64 %t47, 57
+  store i1 %t48, ptr %t44
+  br label %send_14
+send_14:
+  %t49 = load i1, ptr %t44
+  br i1 %t49, label %then_15, label %else_16
+then_15:
+  %t50 = load i64, ptr %t41
+  %t51 = sub i64 %t50, 48
+  store i64 %t51, ptr %t43
+  br label %endif_17
+else_16:
+  %t53 = load i64, ptr %t41
+  %t54 = icmp sge i64 %t53, 97
+  store i1 %t54, ptr %t52
+  br i1 %t54, label %srhs_18, label %send_19
+srhs_18:
+  %t55 = load i64, ptr %t41
+  %t56 = icmp sle i64 %t55, 102
+  store i1 %t56, ptr %t52
+  br label %send_19
+send_19:
+  %t57 = load i1, ptr %t52
+  br i1 %t57, label %then_20, label %else_21
+then_20:
+  %t58 = load i64, ptr %t41
+  %t59 = sub i64 %t58, 87
+  store i64 %t59, ptr %t43
+  br label %endif_22
+else_21:
+  %t61 = load i64, ptr %t41
+  %t62 = icmp sge i64 %t61, 65
+  store i1 %t62, ptr %t60
+  br i1 %t62, label %srhs_23, label %send_24
+srhs_23:
+  %t63 = load i64, ptr %t41
+  %t64 = icmp sle i64 %t63, 70
+  store i1 %t64, ptr %t60
+  br label %send_24
+send_24:
+  %t65 = load i1, ptr %t60
+  br i1 %t65, label %then_25, label %else_26
+then_25:
+  %t66 = load i64, ptr %t41
+  %t67 = sub i64 %t66, 55
+  store i64 %t67, ptr %t43
+  br label %endif_27
+else_26:
+  %t68 = sub i64 0, 1
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t64
-endif_25:
-  br label %endif_20
-endif_20:
-  br label %endif_15
-endif_15:
-  %t65 = load i64, ptr %t24
-  %t66 = shl i64 %t65, 4
-  %t67 = load i64, ptr %t39
-  %t68 = or i64 %t66, %t67
-  store i64 %t68, ptr %t24
-  br label %fstep_9
-fstep_9:
-  %t69 = load i64, ptr %t30
-  %t70 = add i64 %t69, 1
-  store i64 %t70, ptr %t30
-  br label %fcond_7
-fend_10:
-  %t71 = load i64, ptr %t24
+  ret i64 %t68
+endif_27:
+  br label %endif_22
+endif_22:
+  br label %endif_17
+endif_17:
+  %t69 = load i64, ptr %t28
+  %t70 = icmp sgt i64 %t69, 16777216
+  br i1 %t70, label %then_28, label %endif_30
+then_28:
+  %t71 = sub i64 0, 1
   call void @up_scope_exit(i32 %t1)
   ret i64 %t71
+endif_30:
+  %t72 = load i64, ptr %t28
+  %t73 = shl i64 %t72, 4
+  %t74 = load i64, ptr %t43
+  %t75 = or i64 %t73, %t74
+  store i64 %t75, ptr %t28
+  br label %fstep_11
+fstep_11:
+  %t76 = load i64, ptr %t34
+  %t77 = add i64 %t76, 1
+  store i64 %t77, ptr %t34
+  br label %fcond_9
+fend_12:
+  %t78 = load i64, ptr %t28
+  call void @up_scope_exit(i32 %t1)
+  ret i64 %t78
+}
+
+define internal i1 @up_rt_http_core_rtHttpHasCrlf(ptr %p0) nounwind inlinehint {
+entry:
+  %t1 = alloca ptr
+  %t4 = alloca i64
+  %t8 = alloca %UpSpan
+  %t10 = alloca i64
+  %t11 = alloca i64
+  %t17 = alloca i64
+  %t18 = alloca i1
+  %t19 = alloca i1
+  br label %body
+body:
+  store ptr %p0, ptr %t1
+  %t2 = load ptr, ptr %t1
+  %t3 = call i64 @up_str_len(ptr %t2)
+  store i64 %t3, ptr %t4
+  %t5 = load ptr, ptr %t1
+  %t6 = load i64, ptr %t4
+  %t7 = call %UpSpan @up_str_read_n(ptr %t5, i64 0, i64 %t6, i32 74, i32 1)
+  store %UpSpan %t7, ptr %t8
+  %t9 = load i64, ptr %t4
+  store i64 0, ptr %t10
+  br label %fcond_1
+fcond_1:
+  %t12 = load i64, ptr %t10
+  %t13 = icmp slt i64 %t12, %t9
+  br i1 %t13, label %fbody_2, label %fend_4
+fbody_2:
+  store i64 %t12, ptr %t11
+  %t14 = load %UpSpan, ptr %t8
+  %t15 = load i64, ptr %t11
+  %t16 = call i64 @up_span_byte_at(%UpSpan %t14, i64 %t15, i32 76, i32 1)
+  store i64 %t16, ptr %t17
+  %t20 = load i64, ptr %t17
+  %t21 = icmp eq i64 %t20, 13
+  store i1 %t21, ptr %t19
+  br i1 %t21, label %send_6, label %srhs_5
+srhs_5:
+  %t22 = load i64, ptr %t17
+  %t23 = icmp eq i64 %t22, 10
+  store i1 %t23, ptr %t19
+  br label %send_6
+send_6:
+  %t24 = load i1, ptr %t19
+  store i1 %t24, ptr %t18
+  br i1 %t24, label %send_8, label %srhs_7
+srhs_7:
+  %t25 = load i64, ptr %t17
+  %t26 = icmp eq i64 %t25, 0
+  store i1 %t26, ptr %t18
+  br label %send_8
+send_8:
+  %t27 = load i1, ptr %t18
+  br i1 %t27, label %then_9, label %endif_11
+then_9:
+  ret i1 true
+endif_11:
+  br label %fstep_3
+fstep_3:
+  %t28 = load i64, ptr %t10
+  %t29 = add i64 %t28, 1
+  store i64 %t29, ptr %t10
+  br label %fcond_1
+fend_4:
+  ret i1 false
 }
 
 define internal i64 @up_rt_http_core_rtHttpDecodeChunked(i64 %p0) {
@@ -3704,8 +3790,9 @@ entry:
   %t45 = alloca ptr
   %t48 = alloca i64
   %t53 = alloca i64
-  %t76 = alloca i1
-  %t77 = alloca i1
+  %t60 = alloca i64
+  %t79 = alloca i1
+  %t80 = alloca i1
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -3794,81 +3881,89 @@ endif_16:
   %t52 = add i64 %t51, 2
   store i64 %t52, ptr %t53
   %t54 = load i64, ptr %t53
-  %t55 = load i64, ptr %t48
-  %t56 = add i64 %t54, %t55
-  %t57 = load i64, ptr %t5
-  %t58 = icmp sgt i64 %t56, %t57
-  br i1 %t58, label %then_17, label %endif_19
+  %t55 = load i64, ptr %t5
+  %t56 = icmp sge i64 %t54, %t55
+  br i1 %t56, label %then_17, label %endif_19
 then_17:
-  %t59 = load i64, ptr %t5
-  %t60 = load i64, ptr %t53
-  %t61 = sub i64 %t59, %t60
-  store i64 %t61, ptr %t48
-  br label %endif_19
+  call void @up_scope_exit(i32 %t13)
+  br label %wend_3
 endif_19:
-  %t62 = load i64, ptr %t48
-  %t63 = icmp sgt i64 %t62, 0
+  %t57 = load i64, ptr %t5
+  %t58 = load i64, ptr %t53
+  %t59 = sub i64 %t57, %t58
+  store i64 %t59, ptr %t60
+  %t61 = load i64, ptr %t48
+  %t62 = load i64, ptr %t60
+  %t63 = icmp sgt i64 %t61, %t62
   br i1 %t63, label %then_20, label %endif_22
 then_20:
-  %t64 = call i32 @up_scope_enter()
-  %t65 = load i64, ptr %t8
-  %t66 = load i64, ptr %t2
-  %t67 = load i64, ptr %t53
-  %t68 = load i64, ptr %t53
-  %t69 = load i64, ptr %t48
-  %t70 = add i64 %t68, %t69
-  %t71 = call i64 @up_bytes_slice(i64 %t66, i64 %t67, i64 %t70)
-  %t72 = call i64 @up_bytebuf_push_bytes(i64 %t65, i64 %t71)
-  call void @up_scope_exit(i32 %t64)
+  %t64 = load i64, ptr %t60
+  store i64 %t64, ptr %t48
   br label %endif_22
 endif_22:
-  %t73 = load i64, ptr %t53
-  %t74 = load i64, ptr %t48
-  %t75 = add i64 %t73, %t74
-  store i64 %t75, ptr %t9
-  %t78 = load i64, ptr %t9
-  %t79 = add i64 %t78, 1
-  %t80 = load i64, ptr %t5
-  %t81 = icmp slt i64 %t79, %t80
-  store i1 %t81, ptr %t77
-  br i1 %t81, label %srhs_23, label %send_24
-srhs_23:
-  %t82 = load i64, ptr %t2
-  %t83 = load i64, ptr %t9
-  %t84 = call i64 @up_bytes_get(i64 %t82, i64 %t83)
-  %t85 = icmp eq i64 %t84, 13
-  store i1 %t85, ptr %t77
-  br label %send_24
-send_24:
-  %t86 = load i1, ptr %t77
-  store i1 %t86, ptr %t76
-  br i1 %t86, label %srhs_25, label %send_26
-srhs_25:
-  %t87 = load i64, ptr %t2
-  %t88 = load i64, ptr %t9
-  %t89 = add i64 %t88, 1
-  %t90 = call i64 @up_bytes_get(i64 %t87, i64 %t89)
-  %t91 = icmp eq i64 %t90, 10
-  store i1 %t91, ptr %t76
-  br label %send_26
-send_26:
-  %t92 = load i1, ptr %t76
-  br i1 %t92, label %then_27, label %endif_29
-then_27:
-  %t93 = load i64, ptr %t9
-  %t94 = add i64 %t93, 2
-  store i64 %t94, ptr %t9
-  br label %endif_29
-endif_29:
+  %t65 = load i64, ptr %t48
+  %t66 = icmp sgt i64 %t65, 0
+  br i1 %t66, label %then_23, label %endif_25
+then_23:
+  %t67 = call i32 @up_scope_enter()
+  %t68 = load i64, ptr %t8
+  %t69 = load i64, ptr %t2
+  %t70 = load i64, ptr %t53
+  %t71 = load i64, ptr %t53
+  %t72 = load i64, ptr %t48
+  %t73 = add i64 %t71, %t72
+  %t74 = call i64 @up_bytes_slice(i64 %t69, i64 %t70, i64 %t73)
+  %t75 = call i64 @up_bytebuf_push_bytes(i64 %t68, i64 %t74)
+  call void @up_scope_exit(i32 %t67)
+  br label %endif_25
+endif_25:
+  %t76 = load i64, ptr %t53
+  %t77 = load i64, ptr %t48
+  %t78 = add i64 %t76, %t77
+  store i64 %t78, ptr %t9
+  %t81 = load i64, ptr %t9
+  %t82 = add i64 %t81, 1
+  %t83 = load i64, ptr %t5
+  %t84 = icmp slt i64 %t82, %t83
+  store i1 %t84, ptr %t80
+  br i1 %t84, label %srhs_26, label %send_27
+srhs_26:
+  %t85 = load i64, ptr %t2
+  %t86 = load i64, ptr %t9
+  %t87 = call i64 @up_bytes_get(i64 %t85, i64 %t86)
+  %t88 = icmp eq i64 %t87, 13
+  store i1 %t88, ptr %t80
+  br label %send_27
+send_27:
+  %t89 = load i1, ptr %t80
+  store i1 %t89, ptr %t79
+  br i1 %t89, label %srhs_28, label %send_29
+srhs_28:
+  %t90 = load i64, ptr %t2
+  %t91 = load i64, ptr %t9
+  %t92 = add i64 %t91, 1
+  %t93 = call i64 @up_bytes_get(i64 %t90, i64 %t92)
+  %t94 = icmp eq i64 %t93, 10
+  store i1 %t94, ptr %t79
+  br label %send_29
+send_29:
+  %t95 = load i1, ptr %t79
+  br i1 %t95, label %then_30, label %endif_32
+then_30:
+  %t96 = load i64, ptr %t9
+  %t97 = add i64 %t96, 2
+  store i64 %t97, ptr %t9
+  br label %endif_32
+endif_32:
   call void @up_scope_exit(i32 %t13)
   br label %wcond_1
 wend_3:
-  %t95 = load i64, ptr %t8
-  %t96 = call i64 @up_bytebuf_to_bytes(i64 %t95)
-  %t97 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t96, i32 %t97)
+  %t98 = load i64, ptr %t8
+  %t99 = call i64 @up_bytebuf_to_bytes(i64 %t98)
+  %t100 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t99, i32 %t100)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t96
+  ret i64 %t99
 }
 
 define internal i64 @up_rt_http_core_rtHttpFindHeaderEnd(i64 %p0) {
@@ -3973,72 +4068,78 @@ entry:
   %t90 = alloca i64
   %t99 = alloca i1
   %t122 = alloca i64
-  %t146 = alloca i64
-  %t153 = alloca i64
-  %t165 = alloca i64
-  %t181 = alloca i1
-  %t182 = alloca i1
-  %t185 = alloca i64
-  %t188 = alloca i64
-  %t189 = alloca i64
-  %t198 = alloca ptr
-  %t201 = alloca ptr
-  %t202 = alloca i1
-  %t236 = alloca i1
-  %t239 = alloca i1
-  %t240 = alloca i1
-  %t241 = alloca i1
-  %t276 = alloca i64
-  %t278 = alloca i64
-  %t286 = alloca i64
-  %t297 = alloca i64
-  %t309 = alloca i64
-  %t312 = alloca i64
-  %t315 = alloca i64
-  %t318 = alloca i64
-  %t321 = alloca i64
-  %t324 = alloca i64
+  %t138 = alloca i1
+  %t139 = alloca i1
+  %t153 = alloca i1
+  %t154 = alloca i1
+  %t168 = alloca i64
+  %t175 = alloca i64
+  %t187 = alloca i64
+  %t203 = alloca i1
+  %t204 = alloca i1
+  %t207 = alloca i64
+  %t210 = alloca i64
+  %t211 = alloca i64
+  %t220 = alloca ptr
+  %t223 = alloca ptr
+  %t224 = alloca i1
+  %t243 = alloca ptr
+  %t244 = alloca i1
+  %t266 = alloca i1
+  %t269 = alloca i1
+  %t270 = alloca i1
+  %t271 = alloca i1
+  %t306 = alloca i64
+  %t308 = alloca i64
+  %t316 = alloca i64
   %t327 = alloca i64
-  %t330 = alloca i64
-  %t333 = alloca i64
-  %t336 = alloca i64
   %t339 = alloca i64
   %t342 = alloca i64
   %t345 = alloca i64
   %t348 = alloca i64
   %t351 = alloca i64
-  %t352 = alloca i1
-  %t353 = alloca i1
-  %t354 = alloca i1
-  %t355 = alloca i1
-  %t356 = alloca i1
-  %t357 = alloca i1
-  %t387 = alloca i64
-  %t392 = alloca i64
+  %t354 = alloca i64
+  %t357 = alloca i64
+  %t360 = alloca i64
+  %t363 = alloca i64
+  %t366 = alloca i64
+  %t369 = alloca i64
+  %t372 = alloca i64
+  %t375 = alloca i64
+  %t378 = alloca i64
+  %t381 = alloca i64
+  %t382 = alloca i1
+  %t383 = alloca i1
+  %t384 = alloca i1
+  %t385 = alloca i1
+  %t386 = alloca i1
+  %t387 = alloca i1
   %t417 = alloca i64
-  %t439 = alloca i64
-  %t459 = alloca i64
-  %t462 = alloca i1
-  %t463 = alloca i1
-  %t478 = alloca i64
-  %t481 = alloca i64
-  %t482 = alloca i64
-  %t497 = alloca i64
-  %t504 = alloca i64
-  %t507 = alloca i64
-  %t515 = alloca i64
-  %t522 = alloca i64
-  %t548 = alloca i64
-  %t551 = alloca i64
-  %t561 = alloca ptr
-  %t562 = alloca i64
-  %t565 = alloca i64
-  %t567 = alloca ptr
-  %t579 = alloca i64
-  %t590 = alloca ptr
-  %t593 = alloca i64
+  %t422 = alloca i64
+  %t447 = alloca i64
+  %t469 = alloca i64
+  %t489 = alloca i64
+  %t492 = alloca i1
+  %t493 = alloca i1
+  %t508 = alloca i64
+  %t511 = alloca i64
+  %t512 = alloca i64
+  %t527 = alloca i64
+  %t534 = alloca i64
+  %t537 = alloca i64
+  %t545 = alloca i64
+  %t552 = alloca i64
+  %t578 = alloca i64
+  %t581 = alloca i64
+  %t591 = alloca ptr
+  %t592 = alloca i64
+  %t595 = alloca i64
+  %t597 = alloca ptr
   %t609 = alloca i64
-  %t610 = alloca i1
+  %t620 = alloca ptr
+  %t623 = alloca i64
+  %t639 = alloca i64
+  %t640 = alloca i1
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -4266,769 +4367,842 @@ endif_33:
   call void @up_scope_exit(i32 %t119)
   br label %endif_22
 endif_22:
-  %t138 = load ptr, ptr %t82
-  %t140 = call i32 @strcmp(ptr %t138, ptr @.us_rt_http_core.27)
-  %t139 = icmp eq i32 %t140, 0
-  br i1 %t139, label %then_34, label %endif_36
-then_34:
-  %t141 = call i32 @up_scope_enter()
-  %t142 = call i64 @up_bytes_alloc(i64 0)
-  %t143 = call i64 @up_http_res_make(i64 0, i64 %t142, ptr @.us_rt_http_core.28)
-  %t144 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t143, i32 %t144)
+  %t140 = load ptr, ptr %t82
+  %t142 = call i32 @strcmp(ptr %t140, ptr @.us_rt_http_core.27)
+  %t141 = icmp eq i32 %t142, 0
+  store i1 %t141, ptr %t139
+  br i1 %t141, label %send_35, label %srhs_34
+srhs_34:
+  %t143 = load i64, ptr %t83
+  %t144 = icmp sle i64 %t143, 0
+  store i1 %t144, ptr %t139
+  br label %send_35
+send_35:
+  %t145 = load i1, ptr %t139
+  store i1 %t145, ptr %t138
+  br i1 %t145, label %send_37, label %srhs_36
+srhs_36:
+  %t146 = load i64, ptr %t83
+  %t147 = icmp sgt i64 %t146, 65535
+  store i1 %t147, ptr %t138
+  br label %send_37
+send_37:
+  %t148 = load i1, ptr %t138
+  br i1 %t148, label %then_38, label %endif_40
+then_38:
+  %t149 = call i32 @up_scope_enter()
+  %t150 = call i64 @up_bytes_alloc(i64 0)
+  %t151 = call i64 @up_http_res_make(i64 0, i64 %t150, ptr @.us_rt_http_core.28)
+  %t152 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t151, i32 %t152)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t143
-endif_36:
-  %t145 = load i64, ptr %t6
-  store i64 %t145, ptr %t146
-  %t147 = load i64, ptr %t146
-  %t148 = icmp sle i64 %t147, 0
-  br i1 %t148, label %then_37, label %endif_39
-then_37:
-  store i64 30000, ptr %t146
-  br label %endif_39
-endif_39:
-  %t149 = load ptr, ptr %t82
-  %t150 = load i64, ptr %t83
-  %t151 = load i64, ptr %t146
-  %t152 = call i64 @up_net_connect_timeout(ptr %t149, i64 %t150, i64 %t151)
-  store i64 %t152, ptr %t153
-  %t154 = load i64, ptr %t153
-  %t155 = icmp slt i64 %t154, 0
-  br i1 %t155, label %then_40, label %endif_42
-then_40:
-  %t156 = call i32 @up_scope_enter()
-  %t157 = call i64 @up_bytes_alloc(i64 0)
-  %t158 = call i64 @up_http_res_make(i64 0, i64 %t157, ptr @.us_rt_http_core.29)
-  %t159 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t158, i32 %t159)
+  ret i64 %t151
+endif_40:
+  %t155 = load ptr, ptr %t2
+  call void @up_str_mark_shared(ptr %t155)
+  %t156 = call i1 @up_rt_http_core_rtHttpHasCrlf(ptr %t155)
+  store i1 %t156, ptr %t154
+  br i1 %t156, label %send_42, label %srhs_41
+srhs_41:
+  %t157 = load ptr, ptr %t40
+  call void @up_str_mark_shared(ptr %t157)
+  %t158 = call i1 @up_rt_http_core_rtHttpHasCrlf(ptr %t157)
+  store i1 %t158, ptr %t154
+  br label %send_42
+send_42:
+  %t159 = load i1, ptr %t154
+  store i1 %t159, ptr %t153
+  br i1 %t159, label %send_44, label %srhs_43
+srhs_43:
+  %t160 = load ptr, ptr %t39
+  call void @up_str_mark_shared(ptr %t160)
+  %t161 = call i1 @up_rt_http_core_rtHttpHasCrlf(ptr %t160)
+  store i1 %t161, ptr %t153
+  br label %send_44
+send_44:
+  %t162 = load i1, ptr %t153
+  br i1 %t162, label %then_45, label %endif_47
+then_45:
+  %t163 = call i32 @up_scope_enter()
+  %t164 = call i64 @up_bytes_alloc(i64 0)
+  %t165 = call i64 @up_http_res_make(i64 0, i64 %t164, ptr @.us_rt_http_core.29)
+  %t166 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t165, i32 %t166)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t158
-endif_42:
-  %t160 = load i64, ptr %t153
-  %t161 = load i64, ptr %t146
-  %t162 = load i64, ptr %t146
-  %t163 = call i1 @up_net_set_timeout(i64 %t160, i64 %t161, i64 %t162)
-  %t164 = call i64 @up_strbuf_new()
-  store i64 %t164, ptr %t165
-  %t166 = load i64, ptr %t165
-  %t167 = load ptr, ptr %t2
-  %t168 = call i64 @up_strbuf_append(i64 %t166, ptr %t167)
-  %t169 = load i64, ptr %t165
-  %t170 = call i64 @up_strbuf_append(i64 %t169, ptr @.us_rt_http_core.30)
-  %t171 = load i64, ptr %t165
-  %t172 = load ptr, ptr %t40
-  %t173 = call i64 @up_strbuf_append(i64 %t171, ptr %t172)
-  %t174 = load i64, ptr %t165
-  %t175 = call i64 @up_strbuf_append(i64 %t174, ptr @.us_rt_http_core.31)
-  %t176 = load i64, ptr %t165
-  %t177 = load ptr, ptr %t39
-  %t178 = call i64 @up_strbuf_append(i64 %t176, ptr %t177)
-  %t179 = load i64, ptr %t165
-  %t180 = call i64 @up_strbuf_append(i64 %t179, ptr @.us_rt_http_core.32)
-  store i1 false, ptr %t181
-  store i1 false, ptr %t182
-  %t183 = load i64, ptr %t4
-  %t184 = call i64 @up_gmap_keys(i64 %t183, i64 8)
-  store i64 %t184, ptr %t185
-  %t186 = load i64, ptr %t185
-  %t187 = call i64 @up_list_len(i64 %t186, i32 168, i32 1)
-  store i64 0, ptr %t188
-  br label %fcond_43
-fcond_43:
-  %t190 = load i64, ptr %t188
-  %t191 = icmp slt i64 %t190, %t187
-  br i1 %t191, label %fbody_44, label %fend_46
-fbody_44:
-  store i64 %t190, ptr %t189
-  %t192 = call i32 @up_scope_enter()
-  %t193 = load i64, ptr %t185
-  %t194 = load i64, ptr %t189
-  %t195 = call ptr @up_list_elem_ptr_8(i64 %t193, i64 %t194, i32 169, i32 1)
-  %t196 = load i64, ptr %t195, !tbaa !20
-  %t197 = inttoptr i64 %t196 to ptr
-  call void @up_str_mark_shared(ptr %t197)
-  call void @up_str_promote(ptr %t197, i32 %t192)
-  store ptr %t197, ptr %t198
-  %t199 = load ptr, ptr %t198
-  %t200 = call ptr @up_str_to_lower(ptr %t199)
-  call void @up_str_promote(ptr %t200, i32 %t192)
-  store ptr %t200, ptr %t201
-  %t203 = load ptr, ptr %t201
-  %t205 = call i32 @strcmp(ptr %t203, ptr @.us_rt_http_core.33)
-  %t204 = icmp eq i32 %t205, 0
-  store i1 %t204, ptr %t202
-  br i1 %t204, label %send_48, label %srhs_47
-srhs_47:
-  %t206 = load ptr, ptr %t201
-  %t208 = call i32 @strcmp(ptr %t206, ptr @.us_rt_http_core.34)
-  %t207 = icmp eq i32 %t208, 0
-  store i1 %t207, ptr %t202
-  br label %send_48
-send_48:
-  %t209 = load i1, ptr %t202
-  br i1 %t209, label %then_49, label %endif_51
-then_49:
-  call void @up_scope_exit(i32 %t192)
-  br label %fstep_45
-endif_51:
-  %t210 = load ptr, ptr %t201
-  %t212 = call i32 @strcmp(ptr %t210, ptr @.us_rt_http_core.35)
-  %t211 = icmp eq i32 %t212, 0
-  br i1 %t211, label %then_52, label %endif_54
-then_52:
-  store i1 true, ptr %t181
-  br label %endif_54
-endif_54:
-  %t213 = load ptr, ptr %t201
-  %t215 = call i32 @strcmp(ptr %t213, ptr @.us_rt_http_core.36)
-  %t214 = icmp eq i32 %t215, 0
-  br i1 %t214, label %then_55, label %endif_57
-then_55:
-  store i1 true, ptr %t182
-  br label %endif_57
-endif_57:
-  %t216 = load i64, ptr %t165
-  %t217 = load ptr, ptr %t198
-  %t218 = call i64 @up_strbuf_append(i64 %t216, ptr %t217)
-  %t219 = load i64, ptr %t165
-  %t220 = call i64 @up_strbuf_append(i64 %t219, ptr @.us_rt_http_core.37)
-  %t221 = load i64, ptr %t165
-  %t222 = load i64, ptr %t4
-  %t223 = load ptr, ptr %t198
-  %t224 = ptrtoint ptr %t223 to i64
-  %t225 = call i64 @up_gmap_get(i64 %t222, i64 %t224)
-  %t226 = inttoptr i64 %t225 to ptr
-  %t227 = call i64 @up_strbuf_append(i64 %t221, ptr %t226)
-  %t228 = load i64, ptr %t165
-  %t229 = call i64 @up_strbuf_append(i64 %t228, ptr @.us_rt_http_core.38)
-  call void @up_scope_exit(i32 %t192)
-  br label %fstep_45
-fstep_45:
-  %t230 = load i64, ptr %t188
-  %t231 = add i64 %t230, 1
-  store i64 %t231, ptr %t188
-  br label %fcond_43
-fend_46:
-  %t232 = load i1, ptr %t181
-  %t233 = xor i1 %t232, true
-  br i1 %t233, label %then_58, label %endif_60
-then_58:
-  %t234 = load i64, ptr %t165
-  %t235 = call i64 @up_strbuf_append(i64 %t234, ptr @.us_rt_http_core.39)
-  br label %endif_60
-endif_60:
-  %t237 = load i1, ptr %t182
-  %t238 = xor i1 %t237, true
-  store i1 %t238, ptr %t236
-  br i1 %t238, label %srhs_61, label %send_62
-srhs_61:
-  %t242 = load ptr, ptr %t5
-  %t243 = call i64 @up_str_len(ptr %t242)
-  %t244 = icmp sgt i64 %t243, 0
-  store i1 %t244, ptr %t241
-  br i1 %t244, label %send_64, label %srhs_63
-srhs_63:
-  %t245 = load ptr, ptr %t2
-  %t247 = call i32 @strcmp(ptr %t245, ptr @.us_rt_http_core.40)
-  %t246 = icmp eq i32 %t247, 0
-  store i1 %t246, ptr %t241
-  br label %send_64
-send_64:
-  %t248 = load i1, ptr %t241
-  store i1 %t248, ptr %t240
-  br i1 %t248, label %send_66, label %srhs_65
-srhs_65:
-  %t249 = load ptr, ptr %t2
-  %t251 = call i32 @strcmp(ptr %t249, ptr @.us_rt_http_core.41)
-  %t250 = icmp eq i32 %t251, 0
-  store i1 %t250, ptr %t240
-  br label %send_66
-send_66:
-  %t252 = load i1, ptr %t240
-  store i1 %t252, ptr %t239
-  br i1 %t252, label %send_68, label %srhs_67
-srhs_67:
-  %t253 = load ptr, ptr %t2
-  %t255 = call i32 @strcmp(ptr %t253, ptr @.us_rt_http_core.42)
-  %t254 = icmp eq i32 %t255, 0
-  store i1 %t254, ptr %t239
-  br label %send_68
-send_68:
-  %t256 = load i1, ptr %t239
-  store i1 %t256, ptr %t236
-  br label %send_62
-send_62:
-  %t257 = load i1, ptr %t236
-  br i1 %t257, label %then_69, label %endif_71
-then_69:
-  %t258 = call i32 @up_scope_enter()
-  %t259 = load i64, ptr %t165
-  %t260 = call i64 @up_strbuf_append(i64 %t259, ptr @.us_rt_http_core.43)
-  %t261 = load i64, ptr %t165
-  %t262 = load ptr, ptr %t5
-  %t263 = call i64 @up_str_len(ptr %t262)
-  %t264 = call ptr @up_int_to_str(i64 %t263)
-  %t265 = call i64 @up_strbuf_append(i64 %t261, ptr %t264)
-  %t266 = load i64, ptr %t165
-  %t267 = call i64 @up_strbuf_append(i64 %t266, ptr @.us_rt_http_core.44)
-  call void @up_scope_exit(i32 %t258)
-  br label %endif_71
-endif_71:
-  %t268 = load i64, ptr %t165
-  %t269 = call i64 @up_strbuf_append(i64 %t268, ptr @.us_rt_http_core.45)
-  %t270 = load i64, ptr %t165
-  %t271 = load ptr, ptr %t5
-  %t272 = call i64 @up_strbuf_append(i64 %t270, ptr %t271)
-  %t273 = load i64, ptr %t165
-  %t274 = call ptr @up_strbuf_str(i64 %t273)
-  %t275 = call i64 @up_bytes_from_str(ptr %t274)
-  call void @up_mark_shared(i64 %t275)
-  call void @up_promote(i64 %t275, i32 %t1)
-  store i64 %t275, ptr %t276
-  %t277 = call i64 @up_bytebuf_new(i64 4096)
-  store i64 %t277, ptr %t278
-  %t279 = load i1, ptr %t7
-  %t280 = xor i1 %t279, true
-  br i1 %t280, label %then_72, label %else_73
-then_72:
-  %t281 = load i64, ptr %t153
-  %t282 = load i64, ptr %t276
-  %t283 = call i64 @up_net_write_bytes_fd(i64 %t281, i64 %t282)
-  br label %wcond_75
-wcond_75:
-  br i1 true, label %wbody_76, label %wend_77
-wbody_76:
-  %t284 = load i64, ptr %t153
-  %t285 = call i64 @up_net_read_bytes_fd(i64 %t284, i64 16384)
-  call void @up_mark_shared(i64 %t285)
-  call void @up_promote(i64 %t285, i32 %t1)
-  store i64 %t285, ptr %t286
-  %t287 = load i64, ptr %t286
-  %t288 = call i64 @up_bytes_len(i64 %t287)
-  %t289 = icmp sle i64 %t288, 0
-  br i1 %t289, label %then_78, label %endif_80
-then_78:
-  br label %wend_77
-endif_80:
-  %t290 = load i64, ptr %t278
-  %t291 = load i64, ptr %t286
-  %t292 = call i64 @up_bytebuf_push_bytes(i64 %t290, i64 %t291)
-  br label %wcond_75
-wend_77:
-  %t293 = load i64, ptr %t153
-  %t294 = call i64 @up_net_close_fd(i64 %t293)
-  br label %endif_74
-else_73:
-  %t295 = call i32 @up_scope_enter()
-  %t296 = call i64 @up_rt_http_core_rtHttpOpenSsl()
-  store i64 %t296, ptr %t297
-  %t298 = load i64, ptr %t297
-  %t299 = call i1 @up_dynlib_is_valid(i64 %t298)
-  %t300 = xor i1 %t299, true
-  br i1 %t300, label %then_81, label %endif_83
-then_81:
-  %t301 = call i32 @up_scope_enter()
-  %t302 = load i64, ptr %t153
-  %t303 = call i64 @up_net_close_fd(i64 %t302)
-  %t304 = call i64 @up_bytes_alloc(i64 0)
-  %t305 = call i64 @up_http_res_make(i64 0, i64 %t304, ptr @.us_rt_http_core.46)
-  %t306 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t305, i32 %t306)
+  ret i64 %t165
+endif_47:
+  %t167 = load i64, ptr %t6
+  store i64 %t167, ptr %t168
+  %t169 = load i64, ptr %t168
+  %t170 = icmp sle i64 %t169, 0
+  br i1 %t170, label %then_48, label %endif_50
+then_48:
+  store i64 30000, ptr %t168
+  br label %endif_50
+endif_50:
+  %t171 = load ptr, ptr %t82
+  %t172 = load i64, ptr %t83
+  %t173 = load i64, ptr %t168
+  %t174 = call i64 @up_net_connect_timeout(ptr %t171, i64 %t172, i64 %t173)
+  store i64 %t174, ptr %t175
+  %t176 = load i64, ptr %t175
+  %t177 = icmp slt i64 %t176, 0
+  br i1 %t177, label %then_51, label %endif_53
+then_51:
+  %t178 = call i32 @up_scope_enter()
+  %t179 = call i64 @up_bytes_alloc(i64 0)
+  %t180 = call i64 @up_http_res_make(i64 0, i64 %t179, ptr @.us_rt_http_core.30)
+  %t181 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t180, i32 %t181)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t305
-endif_83:
-  %t307 = load i64, ptr %t297
-  %t308 = call i64 @up_dynlib_sym(i64 %t307, ptr @.us_rt_http_core.47)
-  store i64 %t308, ptr %t309
-  %t310 = load i64, ptr %t297
-  %t311 = call i64 @up_dynlib_sym(i64 %t310, ptr @.us_rt_http_core.48)
-  store i64 %t311, ptr %t312
-  %t313 = load i64, ptr %t297
-  %t314 = call i64 @up_dynlib_sym(i64 %t313, ptr @.us_rt_http_core.49)
-  store i64 %t314, ptr %t315
-  %t316 = load i64, ptr %t297
-  %t317 = call i64 @up_dynlib_sym(i64 %t316, ptr @.us_rt_http_core.50)
-  store i64 %t317, ptr %t318
-  %t319 = load i64, ptr %t297
-  %t320 = call i64 @up_dynlib_sym(i64 %t319, ptr @.us_rt_http_core.51)
-  store i64 %t320, ptr %t321
-  %t322 = load i64, ptr %t297
-  %t323 = call i64 @up_dynlib_sym(i64 %t322, ptr @.us_rt_http_core.52)
-  store i64 %t323, ptr %t324
-  %t325 = load i64, ptr %t297
-  %t326 = call i64 @up_dynlib_sym(i64 %t325, ptr @.us_rt_http_core.53)
+  ret i64 %t180
+endif_53:
+  %t182 = load i64, ptr %t175
+  %t183 = load i64, ptr %t168
+  %t184 = load i64, ptr %t168
+  %t185 = call i1 @up_net_set_timeout(i64 %t182, i64 %t183, i64 %t184)
+  %t186 = call i64 @up_strbuf_new()
+  store i64 %t186, ptr %t187
+  %t188 = load i64, ptr %t187
+  %t189 = load ptr, ptr %t2
+  %t190 = call i64 @up_strbuf_append(i64 %t188, ptr %t189)
+  %t191 = load i64, ptr %t187
+  %t192 = call i64 @up_strbuf_append(i64 %t191, ptr @.us_rt_http_core.31)
+  %t193 = load i64, ptr %t187
+  %t194 = load ptr, ptr %t40
+  %t195 = call i64 @up_strbuf_append(i64 %t193, ptr %t194)
+  %t196 = load i64, ptr %t187
+  %t197 = call i64 @up_strbuf_append(i64 %t196, ptr @.us_rt_http_core.32)
+  %t198 = load i64, ptr %t187
+  %t199 = load ptr, ptr %t39
+  %t200 = call i64 @up_strbuf_append(i64 %t198, ptr %t199)
+  %t201 = load i64, ptr %t187
+  %t202 = call i64 @up_strbuf_append(i64 %t201, ptr @.us_rt_http_core.33)
+  store i1 false, ptr %t203
+  store i1 false, ptr %t204
+  %t205 = load i64, ptr %t4
+  %t206 = call i64 @up_gmap_keys(i64 %t205, i64 8)
+  store i64 %t206, ptr %t207
+  %t208 = load i64, ptr %t207
+  %t209 = call i64 @up_list_len(i64 %t208, i32 184, i32 1)
+  store i64 0, ptr %t210
+  br label %fcond_54
+fcond_54:
+  %t212 = load i64, ptr %t210
+  %t213 = icmp slt i64 %t212, %t209
+  br i1 %t213, label %fbody_55, label %fend_57
+fbody_55:
+  store i64 %t212, ptr %t211
+  %t214 = call i32 @up_scope_enter()
+  %t215 = load i64, ptr %t207
+  %t216 = load i64, ptr %t211
+  %t217 = call ptr @up_list_elem_ptr_8(i64 %t215, i64 %t216, i32 185, i32 1)
+  %t218 = load i64, ptr %t217, !tbaa !20
+  %t219 = inttoptr i64 %t218 to ptr
+  call void @up_str_mark_shared(ptr %t219)
+  call void @up_str_promote(ptr %t219, i32 %t214)
+  store ptr %t219, ptr %t220
+  %t221 = load ptr, ptr %t220
+  %t222 = call ptr @up_str_to_lower(ptr %t221)
+  call void @up_str_promote(ptr %t222, i32 %t214)
+  store ptr %t222, ptr %t223
+  %t225 = load ptr, ptr %t223
+  %t227 = call i32 @strcmp(ptr %t225, ptr @.us_rt_http_core.34)
+  %t226 = icmp eq i32 %t227, 0
+  store i1 %t226, ptr %t224
+  br i1 %t226, label %send_59, label %srhs_58
+srhs_58:
+  %t228 = load ptr, ptr %t223
+  %t230 = call i32 @strcmp(ptr %t228, ptr @.us_rt_http_core.35)
+  %t229 = icmp eq i32 %t230, 0
+  store i1 %t229, ptr %t224
+  br label %send_59
+send_59:
+  %t231 = load i1, ptr %t224
+  br i1 %t231, label %then_60, label %endif_62
+then_60:
+  call void @up_scope_exit(i32 %t214)
+  br label %fstep_56
+endif_62:
+  %t232 = load ptr, ptr %t223
+  %t234 = call i32 @strcmp(ptr %t232, ptr @.us_rt_http_core.36)
+  %t233 = icmp eq i32 %t234, 0
+  br i1 %t233, label %then_63, label %endif_65
+then_63:
+  store i1 true, ptr %t203
+  br label %endif_65
+endif_65:
+  %t235 = load ptr, ptr %t223
+  %t237 = call i32 @strcmp(ptr %t235, ptr @.us_rt_http_core.37)
+  %t236 = icmp eq i32 %t237, 0
+  br i1 %t236, label %then_66, label %endif_68
+then_66:
+  store i1 true, ptr %t204
+  br label %endif_68
+endif_68:
+  %t238 = load i64, ptr %t4
+  %t239 = load ptr, ptr %t220
+  %t240 = ptrtoint ptr %t239 to i64
+  %t241 = call i64 @up_gmap_get(i64 %t238, i64 %t240)
+  %t242 = inttoptr i64 %t241 to ptr
+  call void @up_str_mark_shared(ptr %t242)
+  call void @up_str_promote(ptr %t242, i32 %t214)
+  store ptr %t242, ptr %t243
+  %t245 = load ptr, ptr %t220
+  call void @up_str_mark_shared(ptr %t245)
+  %t246 = call i1 @up_rt_http_core_rtHttpHasCrlf(ptr %t245)
+  store i1 %t246, ptr %t244
+  br i1 %t246, label %send_70, label %srhs_69
+srhs_69:
+  %t247 = load ptr, ptr %t243
+  call void @up_str_mark_shared(ptr %t247)
+  %t248 = call i1 @up_rt_http_core_rtHttpHasCrlf(ptr %t247)
+  store i1 %t248, ptr %t244
+  br label %send_70
+send_70:
+  %t249 = load i1, ptr %t244
+  br i1 %t249, label %then_71, label %endif_73
+then_71:
+  call void @up_scope_exit(i32 %t214)
+  br label %fstep_56
+endif_73:
+  %t250 = load i64, ptr %t187
+  %t251 = load ptr, ptr %t220
+  %t252 = call i64 @up_strbuf_append(i64 %t250, ptr %t251)
+  %t253 = load i64, ptr %t187
+  %t254 = call i64 @up_strbuf_append(i64 %t253, ptr @.us_rt_http_core.38)
+  %t255 = load i64, ptr %t187
+  %t256 = load ptr, ptr %t243
+  %t257 = call i64 @up_strbuf_append(i64 %t255, ptr %t256)
+  %t258 = load i64, ptr %t187
+  %t259 = call i64 @up_strbuf_append(i64 %t258, ptr @.us_rt_http_core.39)
+  call void @up_scope_exit(i32 %t214)
+  br label %fstep_56
+fstep_56:
+  %t260 = load i64, ptr %t210
+  %t261 = add i64 %t260, 1
+  store i64 %t261, ptr %t210
+  br label %fcond_54
+fend_57:
+  %t262 = load i1, ptr %t203
+  %t263 = xor i1 %t262, true
+  br i1 %t263, label %then_74, label %endif_76
+then_74:
+  %t264 = load i64, ptr %t187
+  %t265 = call i64 @up_strbuf_append(i64 %t264, ptr @.us_rt_http_core.40)
+  br label %endif_76
+endif_76:
+  %t267 = load i1, ptr %t204
+  %t268 = xor i1 %t267, true
+  store i1 %t268, ptr %t266
+  br i1 %t268, label %srhs_77, label %send_78
+srhs_77:
+  %t272 = load ptr, ptr %t5
+  %t273 = call i64 @up_str_len(ptr %t272)
+  %t274 = icmp sgt i64 %t273, 0
+  store i1 %t274, ptr %t271
+  br i1 %t274, label %send_80, label %srhs_79
+srhs_79:
+  %t275 = load ptr, ptr %t2
+  %t277 = call i32 @strcmp(ptr %t275, ptr @.us_rt_http_core.41)
+  %t276 = icmp eq i32 %t277, 0
+  store i1 %t276, ptr %t271
+  br label %send_80
+send_80:
+  %t278 = load i1, ptr %t271
+  store i1 %t278, ptr %t270
+  br i1 %t278, label %send_82, label %srhs_81
+srhs_81:
+  %t279 = load ptr, ptr %t2
+  %t281 = call i32 @strcmp(ptr %t279, ptr @.us_rt_http_core.42)
+  %t280 = icmp eq i32 %t281, 0
+  store i1 %t280, ptr %t270
+  br label %send_82
+send_82:
+  %t282 = load i1, ptr %t270
+  store i1 %t282, ptr %t269
+  br i1 %t282, label %send_84, label %srhs_83
+srhs_83:
+  %t283 = load ptr, ptr %t2
+  %t285 = call i32 @strcmp(ptr %t283, ptr @.us_rt_http_core.43)
+  %t284 = icmp eq i32 %t285, 0
+  store i1 %t284, ptr %t269
+  br label %send_84
+send_84:
+  %t286 = load i1, ptr %t269
+  store i1 %t286, ptr %t266
+  br label %send_78
+send_78:
+  %t287 = load i1, ptr %t266
+  br i1 %t287, label %then_85, label %endif_87
+then_85:
+  %t288 = call i32 @up_scope_enter()
+  %t289 = load i64, ptr %t187
+  %t290 = call i64 @up_strbuf_append(i64 %t289, ptr @.us_rt_http_core.44)
+  %t291 = load i64, ptr %t187
+  %t292 = load ptr, ptr %t5
+  %t293 = call i64 @up_str_len(ptr %t292)
+  %t294 = call ptr @up_int_to_str(i64 %t293)
+  %t295 = call i64 @up_strbuf_append(i64 %t291, ptr %t294)
+  %t296 = load i64, ptr %t187
+  %t297 = call i64 @up_strbuf_append(i64 %t296, ptr @.us_rt_http_core.45)
+  call void @up_scope_exit(i32 %t288)
+  br label %endif_87
+endif_87:
+  %t298 = load i64, ptr %t187
+  %t299 = call i64 @up_strbuf_append(i64 %t298, ptr @.us_rt_http_core.46)
+  %t300 = load i64, ptr %t187
+  %t301 = load ptr, ptr %t5
+  %t302 = call i64 @up_strbuf_append(i64 %t300, ptr %t301)
+  %t303 = load i64, ptr %t187
+  %t304 = call ptr @up_strbuf_str(i64 %t303)
+  %t305 = call i64 @up_bytes_from_str(ptr %t304)
+  call void @up_mark_shared(i64 %t305)
+  call void @up_promote(i64 %t305, i32 %t1)
+  store i64 %t305, ptr %t306
+  %t307 = call i64 @up_bytebuf_new(i64 4096)
+  store i64 %t307, ptr %t308
+  %t309 = load i1, ptr %t7
+  %t310 = xor i1 %t309, true
+  br i1 %t310, label %then_88, label %else_89
+then_88:
+  %t311 = load i64, ptr %t175
+  %t312 = load i64, ptr %t306
+  %t313 = call i64 @up_net_write_bytes_fd(i64 %t311, i64 %t312)
+  br label %wcond_91
+wcond_91:
+  br i1 true, label %wbody_92, label %wend_93
+wbody_92:
+  %t314 = load i64, ptr %t175
+  %t315 = call i64 @up_net_read_bytes_fd(i64 %t314, i64 16384)
+  call void @up_mark_shared(i64 %t315)
+  call void @up_promote(i64 %t315, i32 %t1)
+  store i64 %t315, ptr %t316
+  %t317 = load i64, ptr %t316
+  %t318 = call i64 @up_bytes_len(i64 %t317)
+  %t319 = icmp sle i64 %t318, 0
+  br i1 %t319, label %then_94, label %endif_96
+then_94:
+  br label %wend_93
+endif_96:
+  %t320 = load i64, ptr %t308
+  %t321 = load i64, ptr %t316
+  %t322 = call i64 @up_bytebuf_push_bytes(i64 %t320, i64 %t321)
+  br label %wcond_91
+wend_93:
+  %t323 = load i64, ptr %t175
+  %t324 = call i64 @up_net_close_fd(i64 %t323)
+  br label %endif_90
+else_89:
+  %t325 = call i32 @up_scope_enter()
+  %t326 = call i64 @up_rt_http_core_rtHttpOpenSsl()
   store i64 %t326, ptr %t327
-  %t328 = load i64, ptr %t297
-  %t329 = call i64 @up_dynlib_sym(i64 %t328, ptr @.us_rt_http_core.54)
-  store i64 %t329, ptr %t330
-  %t331 = load i64, ptr %t297
-  %t332 = call i64 @up_dynlib_sym(i64 %t331, ptr @.us_rt_http_core.55)
-  store i64 %t332, ptr %t333
-  %t334 = load i64, ptr %t297
-  %t335 = call i64 @up_dynlib_sym(i64 %t334, ptr @.us_rt_http_core.56)
-  store i64 %t335, ptr %t336
-  %t337 = load i64, ptr %t297
-  %t338 = call i64 @up_dynlib_sym(i64 %t337, ptr @.us_rt_http_core.57)
+  %t328 = load i64, ptr %t327
+  %t329 = call i1 @up_dynlib_is_valid(i64 %t328)
+  %t330 = xor i1 %t329, true
+  br i1 %t330, label %then_97, label %endif_99
+then_97:
+  %t331 = call i32 @up_scope_enter()
+  %t332 = load i64, ptr %t175
+  %t333 = call i64 @up_net_close_fd(i64 %t332)
+  %t334 = call i64 @up_bytes_alloc(i64 0)
+  %t335 = call i64 @up_http_res_make(i64 0, i64 %t334, ptr @.us_rt_http_core.47)
+  %t336 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t335, i32 %t336)
+  call void @up_scope_exit(i32 %t1)
+  ret i64 %t335
+endif_99:
+  %t337 = load i64, ptr %t327
+  %t338 = call i64 @up_dynlib_sym(i64 %t337, ptr @.us_rt_http_core.48)
   store i64 %t338, ptr %t339
-  %t340 = load i64, ptr %t297
-  %t341 = call i64 @up_dynlib_sym(i64 %t340, ptr @.us_rt_http_core.58)
+  %t340 = load i64, ptr %t327
+  %t341 = call i64 @up_dynlib_sym(i64 %t340, ptr @.us_rt_http_core.49)
   store i64 %t341, ptr %t342
-  %t343 = load i64, ptr %t297
-  %t344 = call i64 @up_dynlib_sym(i64 %t343, ptr @.us_rt_http_core.59)
+  %t343 = load i64, ptr %t327
+  %t344 = call i64 @up_dynlib_sym(i64 %t343, ptr @.us_rt_http_core.50)
   store i64 %t344, ptr %t345
-  %t346 = load i64, ptr %t297
-  %t347 = call i64 @up_dynlib_sym(i64 %t346, ptr @.us_rt_http_core.60)
+  %t346 = load i64, ptr %t327
+  %t347 = call i64 @up_dynlib_sym(i64 %t346, ptr @.us_rt_http_core.51)
   store i64 %t347, ptr %t348
-  %t349 = load i64, ptr %t297
-  %t350 = call i64 @up_dynlib_sym(i64 %t349, ptr @.us_rt_http_core.61)
+  %t349 = load i64, ptr %t327
+  %t350 = call i64 @up_dynlib_sym(i64 %t349, ptr @.us_rt_http_core.52)
   store i64 %t350, ptr %t351
-  %t358 = load i64, ptr %t309
-  %t359 = icmp eq i64 %t358, 0
-  store i1 %t359, ptr %t357
-  br i1 %t359, label %send_85, label %srhs_84
-srhs_84:
-  %t360 = load i64, ptr %t312
-  %t361 = icmp eq i64 %t360, 0
-  store i1 %t361, ptr %t357
-  br label %send_85
-send_85:
-  %t362 = load i1, ptr %t357
-  store i1 %t362, ptr %t356
-  br i1 %t362, label %send_87, label %srhs_86
-srhs_86:
-  %t363 = load i64, ptr %t324
-  %t364 = icmp eq i64 %t363, 0
-  store i1 %t364, ptr %t356
-  br label %send_87
-send_87:
-  %t365 = load i1, ptr %t356
-  store i1 %t365, ptr %t355
-  br i1 %t365, label %send_89, label %srhs_88
-srhs_88:
-  %t366 = load i64, ptr %t333
-  %t367 = icmp eq i64 %t366, 0
-  store i1 %t367, ptr %t355
-  br label %send_89
-send_89:
-  %t368 = load i1, ptr %t355
-  store i1 %t368, ptr %t354
-  br i1 %t368, label %send_91, label %srhs_90
-srhs_90:
-  %t369 = load i64, ptr %t342
-  %t370 = icmp eq i64 %t369, 0
-  store i1 %t370, ptr %t354
-  br label %send_91
-send_91:
-  %t371 = load i1, ptr %t354
-  store i1 %t371, ptr %t353
-  br i1 %t371, label %send_93, label %srhs_92
-srhs_92:
-  %t372 = load i64, ptr %t345
-  %t373 = icmp eq i64 %t372, 0
-  store i1 %t373, ptr %t353
-  br label %send_93
-send_93:
-  %t374 = load i1, ptr %t353
-  store i1 %t374, ptr %t352
-  br i1 %t374, label %send_95, label %srhs_94
-srhs_94:
-  %t375 = load i64, ptr %t348
-  %t376 = icmp eq i64 %t375, 0
-  store i1 %t376, ptr %t352
-  br label %send_95
-send_95:
-  %t377 = load i1, ptr %t352
-  br i1 %t377, label %then_96, label %endif_98
-then_96:
-  %t378 = call i32 @up_scope_enter()
-  %t379 = load i64, ptr %t153
-  %t380 = call i64 @up_net_close_fd(i64 %t379)
-  %t381 = call i64 @up_bytes_alloc(i64 0)
-  %t382 = call i64 @up_http_res_make(i64 0, i64 %t381, ptr @.us_rt_http_core.62)
-  %t383 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t382, i32 %t383)
-  call void @up_scope_exit(i32 %t1)
-  ret i64 %t382
-endif_98:
-  %t384 = load i64, ptr %t297
-  %t385 = load i64, ptr %t309
-  %t386 = call i64 @up_dynlib_call0(i64 %t384, i64 %t385)
-  store i64 %t386, ptr %t387
-  %t388 = load i64, ptr %t297
-  %t389 = load i64, ptr %t312
-  %t390 = load i64, ptr %t387
-  %t391 = call i64 @up_dynlib_call1(i64 %t388, i64 %t389, i64 %t390)
-  store i64 %t391, ptr %t392
-  %t393 = load i64, ptr %t392
+  %t352 = load i64, ptr %t327
+  %t353 = call i64 @up_dynlib_sym(i64 %t352, ptr @.us_rt_http_core.53)
+  store i64 %t353, ptr %t354
+  %t355 = load i64, ptr %t327
+  %t356 = call i64 @up_dynlib_sym(i64 %t355, ptr @.us_rt_http_core.54)
+  store i64 %t356, ptr %t357
+  %t358 = load i64, ptr %t327
+  %t359 = call i64 @up_dynlib_sym(i64 %t358, ptr @.us_rt_http_core.55)
+  store i64 %t359, ptr %t360
+  %t361 = load i64, ptr %t327
+  %t362 = call i64 @up_dynlib_sym(i64 %t361, ptr @.us_rt_http_core.56)
+  store i64 %t362, ptr %t363
+  %t364 = load i64, ptr %t327
+  %t365 = call i64 @up_dynlib_sym(i64 %t364, ptr @.us_rt_http_core.57)
+  store i64 %t365, ptr %t366
+  %t367 = load i64, ptr %t327
+  %t368 = call i64 @up_dynlib_sym(i64 %t367, ptr @.us_rt_http_core.58)
+  store i64 %t368, ptr %t369
+  %t370 = load i64, ptr %t327
+  %t371 = call i64 @up_dynlib_sym(i64 %t370, ptr @.us_rt_http_core.59)
+  store i64 %t371, ptr %t372
+  %t373 = load i64, ptr %t327
+  %t374 = call i64 @up_dynlib_sym(i64 %t373, ptr @.us_rt_http_core.60)
+  store i64 %t374, ptr %t375
+  %t376 = load i64, ptr %t327
+  %t377 = call i64 @up_dynlib_sym(i64 %t376, ptr @.us_rt_http_core.61)
+  store i64 %t377, ptr %t378
+  %t379 = load i64, ptr %t327
+  %t380 = call i64 @up_dynlib_sym(i64 %t379, ptr @.us_rt_http_core.62)
+  store i64 %t380, ptr %t381
+  %t388 = load i64, ptr %t339
+  %t389 = icmp eq i64 %t388, 0
+  store i1 %t389, ptr %t387
+  br i1 %t389, label %send_101, label %srhs_100
+srhs_100:
+  %t390 = load i64, ptr %t342
+  %t391 = icmp eq i64 %t390, 0
+  store i1 %t391, ptr %t387
+  br label %send_101
+send_101:
+  %t392 = load i1, ptr %t387
+  store i1 %t392, ptr %t386
+  br i1 %t392, label %send_103, label %srhs_102
+srhs_102:
+  %t393 = load i64, ptr %t354
   %t394 = icmp eq i64 %t393, 0
-  br i1 %t394, label %then_99, label %endif_101
-then_99:
-  %t395 = call i32 @up_scope_enter()
-  %t396 = load i64, ptr %t153
-  %t397 = call i64 @up_net_close_fd(i64 %t396)
-  %t398 = call i64 @up_bytes_alloc(i64 0)
-  %t399 = call i64 @up_http_res_make(i64 0, i64 %t398, ptr @.us_rt_http_core.63)
-  %t400 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t399, i32 %t400)
+  store i1 %t394, ptr %t386
+  br label %send_103
+send_103:
+  %t395 = load i1, ptr %t386
+  store i1 %t395, ptr %t385
+  br i1 %t395, label %send_105, label %srhs_104
+srhs_104:
+  %t396 = load i64, ptr %t363
+  %t397 = icmp eq i64 %t396, 0
+  store i1 %t397, ptr %t385
+  br label %send_105
+send_105:
+  %t398 = load i1, ptr %t385
+  store i1 %t398, ptr %t384
+  br i1 %t398, label %send_107, label %srhs_106
+srhs_106:
+  %t399 = load i64, ptr %t372
+  %t400 = icmp eq i64 %t399, 0
+  store i1 %t400, ptr %t384
+  br label %send_107
+send_107:
+  %t401 = load i1, ptr %t384
+  store i1 %t401, ptr %t383
+  br i1 %t401, label %send_109, label %srhs_108
+srhs_108:
+  %t402 = load i64, ptr %t375
+  %t403 = icmp eq i64 %t402, 0
+  store i1 %t403, ptr %t383
+  br label %send_109
+send_109:
+  %t404 = load i1, ptr %t383
+  store i1 %t404, ptr %t382
+  br i1 %t404, label %send_111, label %srhs_110
+srhs_110:
+  %t405 = load i64, ptr %t378
+  %t406 = icmp eq i64 %t405, 0
+  store i1 %t406, ptr %t382
+  br label %send_111
+send_111:
+  %t407 = load i1, ptr %t382
+  br i1 %t407, label %then_112, label %endif_114
+then_112:
+  %t408 = call i32 @up_scope_enter()
+  %t409 = load i64, ptr %t175
+  %t410 = call i64 @up_net_close_fd(i64 %t409)
+  %t411 = call i64 @up_bytes_alloc(i64 0)
+  %t412 = call i64 @up_http_res_make(i64 0, i64 %t411, ptr @.us_rt_http_core.63)
+  %t413 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t412, i32 %t413)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t399
-endif_101:
-  %t401 = load i64, ptr %t318
-  %t402 = icmp ne i64 %t401, 0
-  br i1 %t402, label %then_102, label %endif_104
-then_102:
-  %t403 = load i64, ptr %t297
-  %t404 = load i64, ptr %t318
-  %t405 = load i64, ptr %t392
-  %t406 = call i64 @up_dynlib_call1(i64 %t403, i64 %t404, i64 %t405)
-  br label %endif_104
-endif_104:
-  %t407 = load i64, ptr %t321
-  %t408 = icmp ne i64 %t407, 0
-  br i1 %t408, label %then_105, label %endif_107
-then_105:
-  %t409 = load i64, ptr %t297
-  %t410 = load i64, ptr %t321
-  %t411 = load i64, ptr %t392
-  %t412 = call i64 @up_dynlib_call3(i64 %t409, i64 %t410, i64 %t411, i64 1, i64 0)
-  br label %endif_107
-endif_107:
-  %t413 = load i64, ptr %t297
-  %t414 = load i64, ptr %t324
-  %t415 = load i64, ptr %t392
-  %t416 = call i64 @up_dynlib_call1(i64 %t413, i64 %t414, i64 %t415)
+  ret i64 %t412
+endif_114:
+  %t414 = load i64, ptr %t327
+  %t415 = load i64, ptr %t339
+  %t416 = call i64 @up_dynlib_call0(i64 %t414, i64 %t415)
   store i64 %t416, ptr %t417
-  %t418 = load i64, ptr %t417
-  %t419 = icmp eq i64 %t418, 0
-  br i1 %t419, label %then_108, label %endif_110
-then_108:
-  %t420 = call i32 @up_scope_enter()
-  %t421 = load i64, ptr %t315
-  %t422 = icmp ne i64 %t421, 0
-  br i1 %t422, label %then_111, label %endif_113
-then_111:
-  %t423 = load i64, ptr %t297
-  %t424 = load i64, ptr %t315
-  %t425 = load i64, ptr %t392
-  %t426 = call i64 @up_dynlib_call1(i64 %t423, i64 %t424, i64 %t425)
-  br label %endif_113
-endif_113:
-  %t427 = load i64, ptr %t153
-  %t428 = call i64 @up_net_close_fd(i64 %t427)
-  %t429 = call i64 @up_bytes_alloc(i64 0)
-  %t430 = call i64 @up_http_res_make(i64 0, i64 %t429, ptr @.us_rt_http_core.64)
-  %t431 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t430, i32 %t431)
+  %t418 = load i64, ptr %t327
+  %t419 = load i64, ptr %t342
+  %t420 = load i64, ptr %t417
+  %t421 = call i64 @up_dynlib_call1(i64 %t418, i64 %t419, i64 %t420)
+  store i64 %t421, ptr %t422
+  %t423 = load i64, ptr %t422
+  %t424 = icmp eq i64 %t423, 0
+  br i1 %t424, label %then_115, label %endif_117
+then_115:
+  %t425 = call i32 @up_scope_enter()
+  %t426 = load i64, ptr %t175
+  %t427 = call i64 @up_net_close_fd(i64 %t426)
+  %t428 = call i64 @up_bytes_alloc(i64 0)
+  %t429 = call i64 @up_http_res_make(i64 0, i64 %t428, ptr @.us_rt_http_core.64)
+  %t430 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t429, i32 %t430)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t430
-endif_110:
-  %t432 = load i64, ptr %t297
-  %t433 = load i64, ptr %t330
-  %t434 = load i64, ptr %t417
-  %t435 = load i64, ptr %t153
-  %t436 = call i64 @up_dynlib_call2(i64 %t432, i64 %t433, i64 %t434, i64 %t435)
-  %t437 = load ptr, ptr %t82
-  %t438 = ptrtoint ptr %t437 to i64
-  store i64 %t438, ptr %t439
-  %t440 = load i64, ptr %t339
-  %t441 = icmp ne i64 %t440, 0
-  br i1 %t441, label %then_114, label %endif_116
-then_114:
-  %t442 = load i64, ptr %t297
-  %t443 = load i64, ptr %t339
-  %t444 = load i64, ptr %t417
-  %t445 = load i64, ptr %t439
-  %t446 = call i64 @up_dynlib_call4(i64 %t442, i64 %t443, i64 %t444, i64 55, i64 0, i64 %t445)
-  br label %endif_116
-endif_116:
-  %t447 = load i64, ptr %t333
-  %t448 = icmp ne i64 %t447, 0
-  br i1 %t448, label %then_117, label %endif_119
-then_117:
-  %t449 = load i64, ptr %t297
-  %t450 = load i64, ptr %t333
-  %t451 = load i64, ptr %t417
-  %t452 = load i64, ptr %t439
-  %t453 = call i64 @up_dynlib_call2(i64 %t449, i64 %t450, i64 %t451, i64 %t452)
-  br label %endif_119
-endif_119:
-  %t454 = load i64, ptr %t297
-  %t455 = load i64, ptr %t342
-  %t456 = load i64, ptr %t417
-  %t457 = call i64 @up_dynlib_call1(i64 %t454, i64 %t455, i64 %t456)
-  %t458 = call i64 @up_rt_http_core_rtSextI32(i64 %t457)
-  store i64 %t458, ptr %t459
-  %t460 = load i64, ptr %t459
-  %t461 = icmp eq i64 %t460, 1
-  store i1 %t461, ptr %t462
-  %t464 = load i1, ptr %t462
-  store i1 %t464, ptr %t463
-  br i1 %t464, label %srhs_120, label %send_121
-srhs_120:
-  %t465 = load i64, ptr %t336
-  %t466 = icmp ne i64 %t465, 0
-  store i1 %t466, ptr %t463
-  br label %send_121
-send_121:
-  %t467 = load i1, ptr %t463
-  br i1 %t467, label %then_122, label %endif_124
-then_122:
-  %t468 = load i64, ptr %t297
-  %t469 = load i64, ptr %t336
-  %t470 = load i64, ptr %t417
-  %t471 = call i64 @up_dynlib_call1(i64 %t468, i64 %t469, i64 %t470)
-  %t472 = call i64 @up_rt_http_core_rtSextI32(i64 %t471)
-  %t473 = icmp eq i64 %t472, 0
-  store i1 %t473, ptr %t462
-  br label %endif_124
-endif_124:
-  %t474 = load i1, ptr %t462
-  br i1 %t474, label %then_125, label %endif_127
-then_125:
-  %t475 = call i32 @up_scope_enter()
-  %t476 = load i64, ptr %t276
-  %t477 = call i64 @up_c_bytes_ptr(i64 %t476)
-  store i64 %t477, ptr %t478
-  %t479 = load i64, ptr %t276
-  %t480 = call i64 @up_bytes_len(i64 %t479)
-  store i64 %t480, ptr %t481
-  store i64 0, ptr %t482
-  br label %wcond_128
-wcond_128:
-  %t483 = load i64, ptr %t482
-  %t484 = load i64, ptr %t481
-  %t485 = icmp slt i64 %t483, %t484
-  br i1 %t485, label %wbody_129, label %wend_130
-wbody_129:
-  %t486 = load i64, ptr %t297
-  %t487 = load i64, ptr %t345
-  %t488 = load i64, ptr %t417
-  %t489 = load i64, ptr %t478
-  %t490 = load i64, ptr %t482
-  %t491 = add i64 %t489, %t490
-  %t492 = load i64, ptr %t481
-  %t493 = load i64, ptr %t482
-  %t494 = sub i64 %t492, %t493
-  %t495 = call i64 @up_dynlib_call3(i64 %t486, i64 %t487, i64 %t488, i64 %t491, i64 %t494)
-  %t496 = call i64 @up_rt_http_core_rtSextI32(i64 %t495)
-  store i64 %t496, ptr %t497
-  %t498 = load i64, ptr %t497
-  %t499 = icmp sle i64 %t498, 0
-  br i1 %t499, label %then_131, label %endif_133
-then_131:
-  br label %wend_130
-endif_133:
-  %t500 = load i64, ptr %t497
-  %t501 = load i64, ptr %t482
-  %t502 = add i64 %t501, %t500
-  store i64 %t502, ptr %t482
-  br label %wcond_128
-wend_130:
-  %t503 = call i64 @up_bytes_alloc(i64 16384)
-  call void @up_mark_shared(i64 %t503)
-  call void @up_promote(i64 %t503, i32 %t475)
-  store i64 %t503, ptr %t504
-  %t505 = load i64, ptr %t504
-  %t506 = call i64 @up_c_bytes_ptr(i64 %t505)
-  store i64 %t506, ptr %t507
-  br label %wcond_134
-wcond_134:
-  br i1 true, label %wbody_135, label %wend_136
-wbody_135:
-  %t508 = call i32 @up_scope_enter()
-  %t509 = load i64, ptr %t297
-  %t510 = load i64, ptr %t348
-  %t511 = load i64, ptr %t417
-  %t512 = load i64, ptr %t507
-  %t513 = call i64 @up_dynlib_call3(i64 %t509, i64 %t510, i64 %t511, i64 %t512, i64 16384)
-  %t514 = call i64 @up_rt_http_core_rtSextI32(i64 %t513)
-  store i64 %t514, ptr %t515
-  %t516 = load i64, ptr %t515
-  %t517 = icmp sle i64 %t516, 0
-  br i1 %t517, label %then_137, label %endif_139
-then_137:
-  call void @up_scope_exit(i32 %t508)
-  br label %wend_136
-endif_139:
-  %t518 = call i32 @up_scope_enter()
-  %t519 = load i64, ptr %t504
-  %t520 = load i64, ptr %t515
-  %t521 = call i64 @up_bytes_slice(i64 %t519, i64 0, i64 %t520)
-  store i64 %t521, ptr %t522
-  %t523 = load i64, ptr %t278
-  %t524 = load i64, ptr %t522
-  %t525 = call i64 @up_bytebuf_push_bytes(i64 %t523, i64 %t524)
-  call void @up_scope_exit(i32 %t518)
-  call void @up_scope_exit(i32 %t508)
-  br label %wcond_134
-wend_136:
-  %t526 = load i64, ptr %t351
-  %t527 = icmp ne i64 %t526, 0
-  br i1 %t527, label %then_140, label %endif_142
-then_140:
-  %t528 = load i64, ptr %t297
-  %t529 = load i64, ptr %t351
-  %t530 = load i64, ptr %t417
-  %t531 = call i64 @up_dynlib_call1(i64 %t528, i64 %t529, i64 %t530)
-  br label %endif_142
-endif_142:
-  call void @up_scope_exit(i32 %t475)
-  br label %endif_127
-endif_127:
-  %t532 = load i64, ptr %t327
-  %t533 = icmp ne i64 %t532, 0
-  br i1 %t533, label %then_143, label %endif_145
-then_143:
-  %t534 = load i64, ptr %t297
-  %t535 = load i64, ptr %t327
-  %t536 = load i64, ptr %t417
-  %t537 = call i64 @up_dynlib_call1(i64 %t534, i64 %t535, i64 %t536)
-  br label %endif_145
-endif_145:
-  %t538 = load i64, ptr %t315
-  %t539 = icmp ne i64 %t538, 0
-  br i1 %t539, label %then_146, label %endif_148
-then_146:
-  %t540 = load i64, ptr %t297
-  %t541 = load i64, ptr %t315
-  %t542 = load i64, ptr %t392
-  %t543 = call i64 @up_dynlib_call1(i64 %t540, i64 %t541, i64 %t542)
-  br label %endif_148
-endif_148:
-  %t544 = load i64, ptr %t153
-  %t545 = call i64 @up_net_close_fd(i64 %t544)
-  call void @up_scope_exit(i32 %t295)
-  br label %endif_74
-endif_74:
-  %t546 = load i64, ptr %t278
-  %t547 = call i64 @up_bytebuf_to_bytes(i64 %t546)
-  call void @up_mark_shared(i64 %t547)
-  call void @up_promote(i64 %t547, i32 %t1)
-  store i64 %t547, ptr %t548
-  %t549 = load i64, ptr %t548
-  %t550 = call i64 @up_rt_http_core_rtHttpFindHeaderEnd(i64 %t549)
-  store i64 %t550, ptr %t551
-  %t552 = load i64, ptr %t551
-  %t553 = icmp slt i64 %t552, 0
-  br i1 %t553, label %then_149, label %endif_151
-then_149:
-  %t554 = load i64, ptr %t548
-  %t555 = call i64 @up_http_res_make(i64 0, i64 %t554, ptr @.us_rt_http_core.65)
-  %t556 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t555, i32 %t556)
+  ret i64 %t429
+endif_117:
+  %t431 = load i64, ptr %t348
+  %t432 = icmp ne i64 %t431, 0
+  br i1 %t432, label %then_118, label %endif_120
+then_118:
+  %t433 = load i64, ptr %t327
+  %t434 = load i64, ptr %t348
+  %t435 = load i64, ptr %t422
+  %t436 = call i64 @up_dynlib_call1(i64 %t433, i64 %t434, i64 %t435)
+  br label %endif_120
+endif_120:
+  %t437 = load i64, ptr %t351
+  %t438 = icmp ne i64 %t437, 0
+  br i1 %t438, label %then_121, label %endif_123
+then_121:
+  %t439 = load i64, ptr %t327
+  %t440 = load i64, ptr %t351
+  %t441 = load i64, ptr %t422
+  %t442 = call i64 @up_dynlib_call3(i64 %t439, i64 %t440, i64 %t441, i64 1, i64 0)
+  br label %endif_123
+endif_123:
+  %t443 = load i64, ptr %t327
+  %t444 = load i64, ptr %t354
+  %t445 = load i64, ptr %t422
+  %t446 = call i64 @up_dynlib_call1(i64 %t443, i64 %t444, i64 %t445)
+  store i64 %t446, ptr %t447
+  %t448 = load i64, ptr %t447
+  %t449 = icmp eq i64 %t448, 0
+  br i1 %t449, label %then_124, label %endif_126
+then_124:
+  %t450 = call i32 @up_scope_enter()
+  %t451 = load i64, ptr %t345
+  %t452 = icmp ne i64 %t451, 0
+  br i1 %t452, label %then_127, label %endif_129
+then_127:
+  %t453 = load i64, ptr %t327
+  %t454 = load i64, ptr %t345
+  %t455 = load i64, ptr %t422
+  %t456 = call i64 @up_dynlib_call1(i64 %t453, i64 %t454, i64 %t455)
+  br label %endif_129
+endif_129:
+  %t457 = load i64, ptr %t175
+  %t458 = call i64 @up_net_close_fd(i64 %t457)
+  %t459 = call i64 @up_bytes_alloc(i64 0)
+  %t460 = call i64 @up_http_res_make(i64 0, i64 %t459, ptr @.us_rt_http_core.65)
+  %t461 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t460, i32 %t461)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t555
-endif_151:
-  %t557 = load i64, ptr %t548
-  %t558 = load i64, ptr %t551
-  %t559 = call i64 @up_bytes_slice(i64 %t557, i64 0, i64 %t558)
-  %t560 = call ptr @up_bytes_to_str(i64 %t559)
-  store ptr %t560, ptr %t561
-  store i64 0, ptr %t562
-  %t563 = load ptr, ptr %t561
-  %t564 = call i64 @up_str_index_of(ptr %t563, ptr @.us_rt_http_core.66)
-  store i64 %t564, ptr %t565
-  %t566 = load ptr, ptr %t561
-  call void @up_str_mark_shared(ptr %t566)
-  call void @up_str_promote(ptr %t566, i32 %t1)
-  store ptr %t566, ptr %t567
-  %t568 = load i64, ptr %t565
-  %t569 = icmp sge i64 %t568, 0
-  br i1 %t569, label %then_152, label %endif_154
-then_152:
-  %t570 = call i32 @up_scope_enter()
-  %t571 = load ptr, ptr %t561
-  %t572 = load i64, ptr %t565
-  %t573 = call ptr @up_str_slice(ptr %t571, i64 0, i64 %t572)
-  %t574 = call ptr @up_str_trim(ptr %t573)
-  %t575 = load ptr, ptr %t567
-  %t576 = call ptr @up_str_overwrite(ptr %t575, ptr %t574, i32 %t1, i1 0)
-  store ptr %t576, ptr %t567
-  call void @up_scope_exit(i32 %t570)
-  br label %endif_154
-endif_154:
-  %t577 = load ptr, ptr %t567
-  %t578 = call i64 @up_str_index_of(ptr %t577, ptr @.us_rt_http_core.67)
-  store i64 %t578, ptr %t579
-  %t580 = load i64, ptr %t579
-  %t581 = icmp sge i64 %t580, 0
-  br i1 %t581, label %then_155, label %endif_157
-then_155:
-  %t582 = call i32 @up_scope_enter()
-  %t583 = load ptr, ptr %t567
-  %t584 = load i64, ptr %t579
-  %t585 = add i64 %t584, 1
-  %t586 = load ptr, ptr %t567
-  %t587 = call i64 @up_str_len(ptr %t586)
-  %t588 = call ptr @up_str_slice(ptr %t583, i64 %t585, i64 %t587)
-  %t589 = call ptr @up_str_trim(ptr %t588)
-  call void @up_str_promote(ptr %t589, i32 %t582)
-  store ptr %t589, ptr %t590
-  %t591 = load ptr, ptr %t590
-  %t592 = call i64 @up_str_index_of(ptr %t591, ptr @.us_rt_http_core.68)
-  store i64 %t592, ptr %t593
-  %t594 = load i64, ptr %t593
-  %t595 = icmp sgt i64 %t594, 0
-  br i1 %t595, label %then_158, label %else_159
-then_158:
-  %t596 = call i32 @up_scope_enter()
-  %t597 = load ptr, ptr %t590
-  %t598 = load i64, ptr %t593
-  %t599 = call ptr @up_str_slice(ptr %t597, i64 0, i64 %t598)
-  %t600 = call i64 @up_str_to_int(ptr %t599)
-  store i64 %t600, ptr %t562
-  call void @up_scope_exit(i32 %t596)
-  br label %endif_160
-else_159:
-  %t601 = load ptr, ptr %t590
-  %t602 = call i64 @up_str_to_int(ptr %t601)
-  store i64 %t602, ptr %t562
-  br label %endif_160
-endif_160:
-  call void @up_scope_exit(i32 %t582)
-  br label %endif_157
-endif_157:
-  %t603 = load i64, ptr %t548
-  %t604 = load i64, ptr %t551
-  %t605 = add i64 %t604, 4
-  %t606 = load i64, ptr %t548
-  %t607 = call i64 @up_bytes_len(i64 %t606)
-  %t608 = call i64 @up_bytes_slice(i64 %t603, i64 %t605, i64 %t607)
+  ret i64 %t460
+endif_126:
+  %t462 = load i64, ptr %t327
+  %t463 = load i64, ptr %t360
+  %t464 = load i64, ptr %t447
+  %t465 = load i64, ptr %t175
+  %t466 = call i64 @up_dynlib_call2(i64 %t462, i64 %t463, i64 %t464, i64 %t465)
+  %t467 = load ptr, ptr %t82
+  %t468 = ptrtoint ptr %t467 to i64
+  store i64 %t468, ptr %t469
+  %t470 = load i64, ptr %t369
+  %t471 = icmp ne i64 %t470, 0
+  br i1 %t471, label %then_130, label %endif_132
+then_130:
+  %t472 = load i64, ptr %t327
+  %t473 = load i64, ptr %t369
+  %t474 = load i64, ptr %t447
+  %t475 = load i64, ptr %t469
+  %t476 = call i64 @up_dynlib_call4(i64 %t472, i64 %t473, i64 %t474, i64 55, i64 0, i64 %t475)
+  br label %endif_132
+endif_132:
+  %t477 = load i64, ptr %t363
+  %t478 = icmp ne i64 %t477, 0
+  br i1 %t478, label %then_133, label %endif_135
+then_133:
+  %t479 = load i64, ptr %t327
+  %t480 = load i64, ptr %t363
+  %t481 = load i64, ptr %t447
+  %t482 = load i64, ptr %t469
+  %t483 = call i64 @up_dynlib_call2(i64 %t479, i64 %t480, i64 %t481, i64 %t482)
+  br label %endif_135
+endif_135:
+  %t484 = load i64, ptr %t327
+  %t485 = load i64, ptr %t372
+  %t486 = load i64, ptr %t447
+  %t487 = call i64 @up_dynlib_call1(i64 %t484, i64 %t485, i64 %t486)
+  %t488 = call i64 @up_rt_http_core_rtSextI32(i64 %t487)
+  store i64 %t488, ptr %t489
+  %t490 = load i64, ptr %t489
+  %t491 = icmp eq i64 %t490, 1
+  store i1 %t491, ptr %t492
+  %t494 = load i1, ptr %t492
+  store i1 %t494, ptr %t493
+  br i1 %t494, label %srhs_136, label %send_137
+srhs_136:
+  %t495 = load i64, ptr %t366
+  %t496 = icmp ne i64 %t495, 0
+  store i1 %t496, ptr %t493
+  br label %send_137
+send_137:
+  %t497 = load i1, ptr %t493
+  br i1 %t497, label %then_138, label %endif_140
+then_138:
+  %t498 = load i64, ptr %t327
+  %t499 = load i64, ptr %t366
+  %t500 = load i64, ptr %t447
+  %t501 = call i64 @up_dynlib_call1(i64 %t498, i64 %t499, i64 %t500)
+  %t502 = call i64 @up_rt_http_core_rtSextI32(i64 %t501)
+  %t503 = icmp eq i64 %t502, 0
+  store i1 %t503, ptr %t492
+  br label %endif_140
+endif_140:
+  %t504 = load i1, ptr %t492
+  br i1 %t504, label %then_141, label %endif_143
+then_141:
+  %t505 = call i32 @up_scope_enter()
+  %t506 = load i64, ptr %t306
+  %t507 = call i64 @up_c_bytes_ptr(i64 %t506)
+  store i64 %t507, ptr %t508
+  %t509 = load i64, ptr %t306
+  %t510 = call i64 @up_bytes_len(i64 %t509)
+  store i64 %t510, ptr %t511
+  store i64 0, ptr %t512
+  br label %wcond_144
+wcond_144:
+  %t513 = load i64, ptr %t512
+  %t514 = load i64, ptr %t511
+  %t515 = icmp slt i64 %t513, %t514
+  br i1 %t515, label %wbody_145, label %wend_146
+wbody_145:
+  %t516 = load i64, ptr %t327
+  %t517 = load i64, ptr %t375
+  %t518 = load i64, ptr %t447
+  %t519 = load i64, ptr %t508
+  %t520 = load i64, ptr %t512
+  %t521 = add i64 %t519, %t520
+  %t522 = load i64, ptr %t511
+  %t523 = load i64, ptr %t512
+  %t524 = sub i64 %t522, %t523
+  %t525 = call i64 @up_dynlib_call3(i64 %t516, i64 %t517, i64 %t518, i64 %t521, i64 %t524)
+  %t526 = call i64 @up_rt_http_core_rtSextI32(i64 %t525)
+  store i64 %t526, ptr %t527
+  %t528 = load i64, ptr %t527
+  %t529 = icmp sle i64 %t528, 0
+  br i1 %t529, label %then_147, label %endif_149
+then_147:
+  br label %wend_146
+endif_149:
+  %t530 = load i64, ptr %t527
+  %t531 = load i64, ptr %t512
+  %t532 = add i64 %t531, %t530
+  store i64 %t532, ptr %t512
+  br label %wcond_144
+wend_146:
+  %t533 = call i64 @up_bytes_alloc(i64 16384)
+  call void @up_mark_shared(i64 %t533)
+  call void @up_promote(i64 %t533, i32 %t505)
+  store i64 %t533, ptr %t534
+  %t535 = load i64, ptr %t534
+  %t536 = call i64 @up_c_bytes_ptr(i64 %t535)
+  store i64 %t536, ptr %t537
+  br label %wcond_150
+wcond_150:
+  br i1 true, label %wbody_151, label %wend_152
+wbody_151:
+  %t538 = call i32 @up_scope_enter()
+  %t539 = load i64, ptr %t327
+  %t540 = load i64, ptr %t378
+  %t541 = load i64, ptr %t447
+  %t542 = load i64, ptr %t537
+  %t543 = call i64 @up_dynlib_call3(i64 %t539, i64 %t540, i64 %t541, i64 %t542, i64 16384)
+  %t544 = call i64 @up_rt_http_core_rtSextI32(i64 %t543)
+  store i64 %t544, ptr %t545
+  %t546 = load i64, ptr %t545
+  %t547 = icmp sle i64 %t546, 0
+  br i1 %t547, label %then_153, label %endif_155
+then_153:
+  call void @up_scope_exit(i32 %t538)
+  br label %wend_152
+endif_155:
+  %t548 = call i32 @up_scope_enter()
+  %t549 = load i64, ptr %t534
+  %t550 = load i64, ptr %t545
+  %t551 = call i64 @up_bytes_slice(i64 %t549, i64 0, i64 %t550)
+  store i64 %t551, ptr %t552
+  %t553 = load i64, ptr %t308
+  %t554 = load i64, ptr %t552
+  %t555 = call i64 @up_bytebuf_push_bytes(i64 %t553, i64 %t554)
+  call void @up_scope_exit(i32 %t548)
+  call void @up_scope_exit(i32 %t538)
+  br label %wcond_150
+wend_152:
+  %t556 = load i64, ptr %t381
+  %t557 = icmp ne i64 %t556, 0
+  br i1 %t557, label %then_156, label %endif_158
+then_156:
+  %t558 = load i64, ptr %t327
+  %t559 = load i64, ptr %t381
+  %t560 = load i64, ptr %t447
+  %t561 = call i64 @up_dynlib_call1(i64 %t558, i64 %t559, i64 %t560)
+  br label %endif_158
+endif_158:
+  call void @up_scope_exit(i32 %t505)
+  br label %endif_143
+endif_143:
+  %t562 = load i64, ptr %t357
+  %t563 = icmp ne i64 %t562, 0
+  br i1 %t563, label %then_159, label %endif_161
+then_159:
+  %t564 = load i64, ptr %t327
+  %t565 = load i64, ptr %t357
+  %t566 = load i64, ptr %t447
+  %t567 = call i64 @up_dynlib_call1(i64 %t564, i64 %t565, i64 %t566)
+  br label %endif_161
+endif_161:
+  %t568 = load i64, ptr %t345
+  %t569 = icmp ne i64 %t568, 0
+  br i1 %t569, label %then_162, label %endif_164
+then_162:
+  %t570 = load i64, ptr %t327
+  %t571 = load i64, ptr %t345
+  %t572 = load i64, ptr %t422
+  %t573 = call i64 @up_dynlib_call1(i64 %t570, i64 %t571, i64 %t572)
+  br label %endif_164
+endif_164:
+  %t574 = load i64, ptr %t175
+  %t575 = call i64 @up_net_close_fd(i64 %t574)
+  call void @up_scope_exit(i32 %t325)
+  br label %endif_90
+endif_90:
+  %t576 = load i64, ptr %t308
+  %t577 = call i64 @up_bytebuf_to_bytes(i64 %t576)
+  call void @up_mark_shared(i64 %t577)
+  call void @up_promote(i64 %t577, i32 %t1)
+  store i64 %t577, ptr %t578
+  %t579 = load i64, ptr %t578
+  %t580 = call i64 @up_rt_http_core_rtHttpFindHeaderEnd(i64 %t579)
+  store i64 %t580, ptr %t581
+  %t582 = load i64, ptr %t581
+  %t583 = icmp slt i64 %t582, 0
+  br i1 %t583, label %then_165, label %endif_167
+then_165:
+  %t584 = load i64, ptr %t578
+  %t585 = call i64 @up_http_res_make(i64 0, i64 %t584, ptr @.us_rt_http_core.66)
+  %t586 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t585, i32 %t586)
+  call void @up_scope_exit(i32 %t1)
+  ret i64 %t585
+endif_167:
+  %t587 = load i64, ptr %t578
+  %t588 = load i64, ptr %t581
+  %t589 = call i64 @up_bytes_slice(i64 %t587, i64 0, i64 %t588)
+  %t590 = call ptr @up_bytes_to_str(i64 %t589)
+  store ptr %t590, ptr %t591
+  store i64 0, ptr %t592
+  %t593 = load ptr, ptr %t591
+  %t594 = call i64 @up_str_index_of(ptr %t593, ptr @.us_rt_http_core.67)
+  store i64 %t594, ptr %t595
+  %t596 = load ptr, ptr %t591
+  call void @up_str_mark_shared(ptr %t596)
+  call void @up_str_promote(ptr %t596, i32 %t1)
+  store ptr %t596, ptr %t597
+  %t598 = load i64, ptr %t595
+  %t599 = icmp sge i64 %t598, 0
+  br i1 %t599, label %then_168, label %endif_170
+then_168:
+  %t600 = call i32 @up_scope_enter()
+  %t601 = load ptr, ptr %t591
+  %t602 = load i64, ptr %t595
+  %t603 = call ptr @up_str_slice(ptr %t601, i64 0, i64 %t602)
+  %t604 = call ptr @up_str_trim(ptr %t603)
+  %t605 = load ptr, ptr %t597
+  %t606 = call ptr @up_str_overwrite(ptr %t605, ptr %t604, i32 %t1, i1 0)
+  store ptr %t606, ptr %t597
+  call void @up_scope_exit(i32 %t600)
+  br label %endif_170
+endif_170:
+  %t607 = load ptr, ptr %t597
+  %t608 = call i64 @up_str_index_of(ptr %t607, ptr @.us_rt_http_core.68)
   store i64 %t608, ptr %t609
-  %t611 = load ptr, ptr %t561
-  %t612 = call ptr @up_str_to_lower(ptr %t611)
-  %t613 = call i1 @up_str_contains(ptr %t612, ptr @.us_rt_http_core.69)
-  store i1 %t613, ptr %t610
-  br i1 %t613, label %srhs_161, label %send_162
-srhs_161:
-  %t614 = load ptr, ptr %t561
-  %t615 = call ptr @up_str_to_lower(ptr %t614)
-  %t616 = call i1 @up_str_contains(ptr %t615, ptr @.us_rt_http_core.70)
-  store i1 %t616, ptr %t610
-  br label %send_162
-send_162:
-  %t617 = load i1, ptr %t610
-  br i1 %t617, label %then_163, label %endif_165
-then_163:
-  %t618 = call i32 @up_scope_enter()
-  %t619 = load i64, ptr %t609
-  %t620 = call i64 @up_rt_http_core_rtHttpDecodeChunked(i64 %t619)
-  call void @up_mark_shared(i64 %t620)
-  %t621 = load i64, ptr %t609
-  call void @up_overwrite(i64 %t621, i64 %t620, i32 %t1)
-  store i64 %t620, ptr %t609
-  call void @up_scope_exit(i32 %t618)
-  br label %endif_165
-endif_165:
-  %t622 = load i64, ptr %t562
-  %t623 = load i64, ptr %t609
-  %t624 = load ptr, ptr %t561
-  %t625 = call i64 @up_http_res_make(i64 %t622, i64 %t623, ptr %t624)
-  %t626 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t625, i32 %t626)
+  %t610 = load i64, ptr %t609
+  %t611 = icmp sge i64 %t610, 0
+  br i1 %t611, label %then_171, label %endif_173
+then_171:
+  %t612 = call i32 @up_scope_enter()
+  %t613 = load ptr, ptr %t597
+  %t614 = load i64, ptr %t609
+  %t615 = add i64 %t614, 1
+  %t616 = load ptr, ptr %t597
+  %t617 = call i64 @up_str_len(ptr %t616)
+  %t618 = call ptr @up_str_slice(ptr %t613, i64 %t615, i64 %t617)
+  %t619 = call ptr @up_str_trim(ptr %t618)
+  call void @up_str_promote(ptr %t619, i32 %t612)
+  store ptr %t619, ptr %t620
+  %t621 = load ptr, ptr %t620
+  %t622 = call i64 @up_str_index_of(ptr %t621, ptr @.us_rt_http_core.69)
+  store i64 %t622, ptr %t623
+  %t624 = load i64, ptr %t623
+  %t625 = icmp sgt i64 %t624, 0
+  br i1 %t625, label %then_174, label %else_175
+then_174:
+  %t626 = call i32 @up_scope_enter()
+  %t627 = load ptr, ptr %t620
+  %t628 = load i64, ptr %t623
+  %t629 = call ptr @up_str_slice(ptr %t627, i64 0, i64 %t628)
+  %t630 = call i64 @up_str_to_int(ptr %t629)
+  store i64 %t630, ptr %t592
+  call void @up_scope_exit(i32 %t626)
+  br label %endif_176
+else_175:
+  %t631 = load ptr, ptr %t620
+  %t632 = call i64 @up_str_to_int(ptr %t631)
+  store i64 %t632, ptr %t592
+  br label %endif_176
+endif_176:
+  call void @up_scope_exit(i32 %t612)
+  br label %endif_173
+endif_173:
+  %t633 = load i64, ptr %t578
+  %t634 = load i64, ptr %t581
+  %t635 = add i64 %t634, 4
+  %t636 = load i64, ptr %t578
+  %t637 = call i64 @up_bytes_len(i64 %t636)
+  %t638 = call i64 @up_bytes_slice(i64 %t633, i64 %t635, i64 %t637)
+  store i64 %t638, ptr %t639
+  %t641 = load ptr, ptr %t591
+  %t642 = call ptr @up_str_to_lower(ptr %t641)
+  %t643 = call i1 @up_str_contains(ptr %t642, ptr @.us_rt_http_core.70)
+  store i1 %t643, ptr %t640
+  br i1 %t643, label %srhs_177, label %send_178
+srhs_177:
+  %t644 = load ptr, ptr %t591
+  %t645 = call ptr @up_str_to_lower(ptr %t644)
+  %t646 = call i1 @up_str_contains(ptr %t645, ptr @.us_rt_http_core.71)
+  store i1 %t646, ptr %t640
+  br label %send_178
+send_178:
+  %t647 = load i1, ptr %t640
+  br i1 %t647, label %then_179, label %endif_181
+then_179:
+  %t648 = call i32 @up_scope_enter()
+  %t649 = load i64, ptr %t639
+  %t650 = call i64 @up_rt_http_core_rtHttpDecodeChunked(i64 %t649)
+  call void @up_mark_shared(i64 %t650)
+  %t651 = load i64, ptr %t639
+  call void @up_overwrite(i64 %t651, i64 %t650, i32 %t1)
+  store i64 %t650, ptr %t639
+  call void @up_scope_exit(i32 %t648)
+  br label %endif_181
+endif_181:
+  %t652 = load i64, ptr %t592
+  %t653 = load i64, ptr %t639
+  %t654 = load ptr, ptr %t591
+  %t655 = call i64 @up_http_res_make(i64 %t652, i64 %t653, ptr %t654)
+  %t656 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t655, i32 %t656)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t625
+  ret i64 %t655
 }
 
 define internal ptr @up_rt_http_core_rtHttpUrlOrigin(ptr %p0) {
@@ -5046,16 +5220,16 @@ body:
   %t1 = call i32 @up_scope_enter()
   store ptr %p0, ptr %t2
   %t3 = load ptr, ptr %t2
-  %t4 = call i64 @up_str_index_of(ptr %t3, ptr @.us_rt_http_core.71)
+  %t4 = call i64 @up_str_index_of(ptr %t3, ptr @.us_rt_http_core.72)
   store i64 %t4, ptr %t5
   %t6 = load i64, ptr %t5
   %t7 = icmp slt i64 %t6, 0
   br i1 %t7, label %then_1, label %endif_3
 then_1:
   %t8 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr @.us_rt_http_core.72, i32 %t8)
+  call void @up_str_promote(ptr @.us_rt_http_core.73, i32 %t8)
   call void @up_scope_exit(i32 %t1)
-  ret ptr @.us_rt_http_core.72
+  ret ptr @.us_rt_http_core.73
 endif_3:
   %t9 = load ptr, ptr %t2
   %t10 = load i64, ptr %t5
@@ -5066,10 +5240,10 @@ endif_3:
   call void @up_str_promote(ptr %t14, i32 %t1)
   store ptr %t14, ptr %t15
   %t16 = load ptr, ptr %t15
-  %t17 = call i64 @up_str_index_of(ptr %t16, ptr @.us_rt_http_core.73)
+  %t17 = call i64 @up_str_index_of(ptr %t16, ptr @.us_rt_http_core.74)
   store i64 %t17, ptr %t18
   %t19 = load ptr, ptr %t15
-  %t20 = call i64 @up_str_index_of(ptr %t19, ptr @.us_rt_http_core.74)
+  %t20 = call i64 @up_str_index_of(ptr %t19, ptr @.us_rt_http_core.75)
   store i64 %t20, ptr %t21
   %t22 = load i64, ptr %t18
   store i64 %t22, ptr %t23
@@ -5262,12 +5436,12 @@ send_14:
 then_15:
   %t52 = call i32 @up_scope_enter()
   %t53 = load i64, ptr %t26
-  %t54 = call ptr @up_http_res_header(i64 %t53, ptr @.us_rt_http_core.75)
+  %t54 = call ptr @up_http_res_header(i64 %t53, ptr @.us_rt_http_core.76)
   call void @up_str_mark_shared(ptr %t54)
   call void @up_str_promote(ptr %t54, i32 %t52)
   store ptr %t54, ptr %t55
   %t56 = load ptr, ptr %t55
-  %t58 = call i32 @strcmp(ptr %t56, ptr @.us_rt_http_core.76)
+  %t58 = call i32 @strcmp(ptr %t56, ptr @.us_rt_http_core.77)
   %t57 = icmp eq i32 %t58, 0
   br i1 %t57, label %then_18, label %endif_20
 then_18:
@@ -5284,12 +5458,12 @@ endif_20:
   call void @up_str_promote(ptr %t62, i32 %t52)
   store ptr %t62, ptr %t63
   %t65 = load ptr, ptr %t55
-  %t66 = call i1 @up_str_starts_with(ptr %t65, ptr @.us_rt_http_core.77)
+  %t66 = call i1 @up_str_starts_with(ptr %t65, ptr @.us_rt_http_core.78)
   store i1 %t66, ptr %t64
   br i1 %t66, label %send_22, label %srhs_21
 srhs_21:
   %t67 = load ptr, ptr %t55
-  %t68 = call i1 @up_str_starts_with(ptr %t67, ptr @.us_rt_http_core.78)
+  %t68 = call i1 @up_str_starts_with(ptr %t67, ptr @.us_rt_http_core.79)
   store i1 %t68, ptr %t64
   br label %send_22
 send_22:
@@ -5303,12 +5477,12 @@ then_23:
   br label %endif_25
 else_24:
   %t73 = load ptr, ptr %t55
-  %t74 = call i1 @up_str_starts_with(ptr %t73, ptr @.us_rt_http_core.79)
+  %t74 = call i1 @up_str_starts_with(ptr %t73, ptr @.us_rt_http_core.80)
   br i1 %t74, label %then_26, label %else_27
 then_26:
   %t75 = call i32 @up_scope_enter()
   %t76 = load ptr, ptr %t8
-  %t77 = call i64 @up_str_index_of(ptr %t76, ptr @.us_rt_http_core.80)
+  %t77 = call i64 @up_str_index_of(ptr %t76, ptr @.us_rt_http_core.81)
   store i64 %t77, ptr %t78
   %t79 = load i64, ptr %t78
   %t80 = icmp sge i64 %t79, 0
@@ -5324,7 +5498,7 @@ then_29:
   call void @up_str_promote(ptr %t87, i32 %t81)
   store ptr %t87, ptr %t88
   %t89 = load ptr, ptr %t88
-  %t90 = call i64 @up_str_index_of(ptr %t89, ptr @.us_rt_http_core.81)
+  %t90 = call i64 @up_str_index_of(ptr %t89, ptr @.us_rt_http_core.82)
   store i64 %t90, ptr %t91
   %t92 = load ptr, ptr %t8
   call void @up_str_mark_shared(ptr %t92)
@@ -5382,7 +5556,7 @@ then_35:
   %t121 = call i64 @up_gmap_keys(i64 %t120, i64 8)
   store i64 %t121, ptr %t122
   %t123 = load i64, ptr %t122
-  %t124 = call i64 @up_list_len(i64 %t123, i32 343, i32 1)
+  %t124 = call i64 @up_list_len(i64 %t123, i32 361, i32 1)
   store i64 0, ptr %t125
   br label %fcond_38
 fcond_38:
@@ -5394,7 +5568,7 @@ fbody_39:
   %t129 = call i32 @up_scope_enter()
   %t130 = load i64, ptr %t122
   %t131 = load i64, ptr %t126
-  %t132 = call ptr @up_list_elem_ptr_8(i64 %t130, i64 %t131, i32 344, i32 1)
+  %t132 = call ptr @up_list_elem_ptr_8(i64 %t130, i64 %t131, i32 362, i32 1)
   %t133 = load i64, ptr %t132, !tbaa !20
   %t134 = inttoptr i64 %t133 to ptr
   call void @up_str_mark_shared(ptr %t134)
@@ -5405,13 +5579,13 @@ fbody_39:
   call void @up_str_promote(ptr %t137, i32 %t129)
   store ptr %t137, ptr %t138
   %t141 = load ptr, ptr %t138
-  %t143 = call i32 @strcmp(ptr %t141, ptr @.us_rt_http_core.82)
+  %t143 = call i32 @strcmp(ptr %t141, ptr @.us_rt_http_core.83)
   %t142 = icmp ne i32 %t143, 0
   store i1 %t142, ptr %t140
   br i1 %t142, label %srhs_42, label %send_43
 srhs_42:
   %t144 = load ptr, ptr %t138
-  %t146 = call i32 @strcmp(ptr %t144, ptr @.us_rt_http_core.83)
+  %t146 = call i32 @strcmp(ptr %t144, ptr @.us_rt_http_core.84)
   %t145 = icmp ne i32 %t146, 0
   store i1 %t145, ptr %t140
   br label %send_43
@@ -5421,7 +5595,7 @@ send_43:
   br i1 %t147, label %srhs_44, label %send_45
 srhs_44:
   %t148 = load ptr, ptr %t138
-  %t150 = call i32 @strcmp(ptr %t148, ptr @.us_rt_http_core.84)
+  %t150 = call i32 @strcmp(ptr %t148, ptr @.us_rt_http_core.85)
   %t149 = icmp ne i32 %t150, 0
   store i1 %t149, ptr %t139
   br label %send_45
@@ -5477,7 +5651,7 @@ send_52:
   br i1 %t174, label %srhs_53, label %send_54
 srhs_53:
   %t175 = load ptr, ptr %t10
-  %t177 = call i32 @strcmp(ptr %t175, ptr @.us_rt_http_core.85)
+  %t177 = call i32 @strcmp(ptr %t175, ptr @.us_rt_http_core.86)
   %t176 = icmp eq i32 %t177, 0
   store i1 %t176, ptr %t168
   br label %send_54
@@ -5490,10 +5664,10 @@ send_50:
   br i1 %t179, label %then_55, label %endif_57
 then_55:
   %t180 = load ptr, ptr %t10
-  %t181 = call ptr @up_str_overwrite(ptr %t180, ptr @.us_rt_http_core.86, i32 %t1, i1 0)
+  %t181 = call ptr @up_str_overwrite(ptr %t180, ptr @.us_rt_http_core.87, i32 %t1, i1 0)
   store ptr %t181, ptr %t10
   %t182 = load ptr, ptr %t12
-  %t183 = call ptr @up_str_overwrite(ptr %t182, ptr @.us_rt_http_core.87, i32 %t1, i1 0)
+  %t183 = call ptr @up_str_overwrite(ptr %t182, ptr @.us_rt_http_core.88, i32 %t1, i1 0)
   store ptr %t183, ptr %t12
   br label %endif_57
 endif_57:
@@ -5512,7 +5686,7 @@ fstep_3:
   br label %fcond_1
 fend_4:
   %t188 = call i64 @up_bytes_alloc(i64 0)
-  %t189 = call i64 @up_http_res_make(i64 0, i64 %t188, ptr @.us_rt_http_core.88)
+  %t189 = call i64 @up_http_res_make(i64 0, i64 %t188, ptr @.us_rt_http_core.89)
   %t190 = call i32 @up_scope_parent(i32 %t1)
   call void @up_promote(i64 %t189, i32 %t190)
   call void @up_scope_exit(i32 %t1)
