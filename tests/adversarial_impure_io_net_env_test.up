@@ -1,0 +1,310 @@
+# Aggressive Impure & Environment Error-Handling Stress Tests for `up`.
+# Covers:
+# 1. Socket & Network failures: ECONNREFUSED, EADDRINUSE, invalid host/port, peer EOF, closed stream, invalid/64-bit FDs, UDP errors, HTTP refused/malformed/truncated responses
+# 2. Generational handle safety: double-close/double-free, stale handle UAF, 0/-1/forged int, cross-kind handles on asyncio/pipe/lock/atomic/cancel, parent-before-child cancel free
+# 3. File, storage-corruption, and DB/codec errors: invalid open modes, missing/directory files, corrupt JSON/TOML/YAML/CSV/XML/INI/CBOR/MsgPack/encoding/crypto/date/dynlib
+# 4. Process & environment errors: nonexistent command, non-zero exit, timeout enforcement, huge timeout no-overflow, signal-killed exit code, binary/NUL stdin
+
+import os
+import file
+import net
+import tcp
+import udp
+import http
+import asyncio
+import pipe
+import lock
+import atomic
+import cancel
+import chan
+import process
+import json
+import toml
+import yaml
+import csv
+import xml
+import ini
+import cbor
+import msgpack
+import encoding
+import crypto
+import bytes
+import date
+import dynlib
+
+test "adversarial impure: TCP/UDP/net/HTTP socket failures, EADDRINUSE, ECONNREFUSED, and 64-bit FD guards" {
+    # 1. Bind a listener on ephemeral port; SO_REUSEPORT allows co-binding on Linux, so close both before ECONNREFUSED check
+    ln1 = tcp.listen("127.0.0.1", 0)
+    assertTrue(ln1.isValid())
+    port = ln1.port()
+    assertTrue(port > 0)
+    ln2 = tcp.listen("127.0.0.1", port)
+    if ln2.isValid() { ln2.close() }
+
+    # 2. Close ln1 and connect to the now-unused port -> connection refused (must fail cleanly)
+    ln1.close()
+    ln1.close()
+    stRefused = tcp.connect("127.0.0.1", port)
+    assertFalse(stRefused.isValid())
+
+    # 3. Invalid host / port connections
+    stBadHost = tcp.connect("nonexistent.invalid.host.test", 80)
+    assertFalse(stBadHost.isValid())
+    stBadPort = tcp.connect("127.0.0.1", -1)
+    assertFalse(stBadPort.isValid())
+
+    # 4. net.*Fd with invalid negative, huge, and (1 << 32) FDs (must NOT truncate to fd 0 stdin!)
+    fd64ZeroAlias = 1 << 32
+    assertEq(net.readFd(-1, 64), "")
+    assertEq(net.readFd(fd64ZeroAlias, 64), "")
+    assertEq(net.readFd(999999, 64), "")
+    assertEq(net.writeFd(-1, "hi"), -1)
+    assertEq(net.writeFd(fd64ZeroAlias, "hi"), -1)
+    assertEq(net.writeSliceFd(fd64ZeroAlias, "hello", 0, 3), -1)
+    assertEq(net.writeAllFd(fd64ZeroAlias, "hello"), -1)
+    assertEq(net.closeFd(-1), 0)
+    assertEq(net.closeFd(fd64ZeroAlias), 0)
+
+    # 5. Live TCP peer abrupt close / EOF and double-close
+    srv = tcp.listen("127.0.0.1", 0)
+    assertTrue(srv.isValid())
+    srvPort = srv.port()
+    cli = tcp.connect("127.0.0.1", srvPort)
+    assertTrue(cli.isValid())
+    acc = srv.accept()
+    assertTrue(acc.isValid())
+    acc.close()
+    # Reading from client after peer closed returns empty EOF cleanly
+    eofData = cli.read(128)
+    assertEq(eofData, "")
+    cli.close()
+    cli.close()
+    srv.close()
+
+    # 6. UDP non-blocking empty recv and closed socket handling
+    u = udp.bind("127.0.0.1", 0)
+    assertTrue(u.isValid())
+    _ = u.setNonBlocking(true)
+    assertEq(u.recv(64), "")
+    u.close()
+    u.close()
+
+    # 7. HTTP client against refused port and malformed URLs
+    hdrs = Map<str, str>()
+    resRef = http.request("GET", "http://127.0.0.1:" + str(port) + "/fail", hdrs, "", 500)
+    assertEq(resRef.status(), 0)
+    assertFalse(resRef.ok())
+    resBadUrl = http.request("GET", "not-a-valid-url", hdrs, "", 500)
+    assertEq(resBadUrl.status(), 0)
+    resBadScheme = http.request("GET", "ftp://127.0.0.1/file", hdrs, "", 500)
+    assertEq(resBadScheme.status(), 0)
+}
+
+test "adversarial impure: generational handle safety for asyncio, pipe, lock, atomic, cancel, and chan" {
+    # 1. asyncio loop double-close & invalid/forged handle safety
+    lp = asyncio.loopNew(16)
+    assertTrue(lp != 0)
+    assertEq(asyncio.loopWait(lp, 0), 0)
+    asyncio.loopClose(lp)
+    asyncio.loopClose(lp)
+    assertFalse(asyncio.loopAdd(lp, 0, 1, 1))
+    assertFalse(asyncio.loopMod(lp, 0, 1, 1))
+    assertFalse(asyncio.loopDel(lp, 0))
+    assertEq(asyncio.loopWait(lp, 0), 0)
+    assertFalse(asyncio.loopAdd(0, 0, 1, 1))
+    assertFalse(asyncio.loopAdd(-1, 0, 1, 1))
+    assertFalse(asyncio.loopAdd(12345, 0, 1, 1))
+    assertEq(asyncio.loopWait(12345, 0), 0)
+    asyncio.loopClose(0)
+    asyncio.loopClose(-1)
+    asyncio.loopClose(12345)
+
+    # 2. pipe double-free, closed operations, forged handles, and cross-kind handle rejection
+    p = pipe.new(4)
+    assertTrue(pipe.send(p, 42))
+    assertEq(pipe.len(p), 1)
+    assertEq(pipe.tryRecv(p), 42)
+    pipe.close(p)
+    assertTrue(pipe.isClosed(p))
+    assertFalse(pipe.send(p, 99))
+    assertEq(pipe.recv(p), -1)
+    pipe.free(p)
+    pipe.free(p)
+    assertFalse(pipe.send(p, 1))
+    assertEq(pipe.recv(p), -1)
+    assertEq(pipe.tryRecv(p), -1)
+    assertEq(pipe.len(p), 0)
+    assertTrue(pipe.isClosed(p))
+    assertFalse(pipe.send(0, 1))
+    assertFalse(pipe.send(-1, 1))
+    assertFalse(pipe.send(999999, 1))
+    assertEq(pipe.recv(0), -1)
+    pipe.free(0)
+    pipe.free(999999)
+
+    # 3. lock, atomic, and cancel double-free, invalid handles, cross-kind handles, parent-before-child free
+    m = lock.new()
+    a = atomic.new(10)
+    # Cross-kind safety: passing Lock handle to atomic/pipe/asyncio/cancel must safely no-op/fail
+    assertFalse(pipe.send(m, 1))
+    assertEq(atomic.load(m), 0)
+    assertFalse(cancel.isCancelled(m))
+    assertEq(asyncio.loopWait(m, 0), 0)
+    lock.lock(m)
+    lock.unlock(m)
+    lock.free(m)
+    lock.free(m)
+    lock.lock(m)
+    lock.unlock(m)
+    lock.lock(0)
+    lock.lock(12345)
+
+    assertEq(atomic.add(a, 5), 15)
+    assertTrue(atomic.cas(a, 15, 20))
+    atomic.free(a)
+    atomic.free(a)
+    assertEq(atomic.load(a), 0)
+    assertEq(atomic.add(a, 1), 0)
+    assertFalse(atomic.cas(a, 0, 1))
+    assertEq(atomic.load(0), 0)
+    assertEq(atomic.load(-1), 0)
+
+    cParent = cancel.new()
+    cChild = cancel.child(cParent)
+    cancel.free(cParent)
+    cancel.free(cParent)
+    # Parent was freed before child — walking parent chain must safely stop without UAF
+    assertFalse(cancel.isCancelled(cChild))
+    assertEq(cancel.reason(cChild), "")
+    cancel.triggerReason(cChild, "abort")
+    assertTrue(cancel.isCancelled(cChild))
+    assertEq(cancel.reason(cChild), "abort")
+    cancel.free(cChild)
+    cancel.free(cChild)
+    assertFalse(cancel.isCancelled(cChild))
+    assertFalse(cancel.isCancelled(12345))
+
+    # 4. chan closed-channel safety
+    ch = chan.new(2)
+    ch.send(7)
+    assertEq(ch.recv(), 7)
+    ch.close()
+    assertTrue(ch.isClosed())
+    ch.send(8)
+    assertEq(ch.recv(), 0)
+}
+
+test "adversarial impure: file errors, invalid modes, corrupt DB/data formats, crypto, date, and dynlib" {
+    td = file.tempDir().replace("\\", "/")
+    missing = td + "/up_does_not_exist_" + str(os.pid()) + ".dat"
+    tmpFile = td + "/up_corrupt_store_" + str(os.pid()) + ".bin"
+    file.writeAll(tmpFile, "corrupt\x00\xff\xfe\xfdheader")
+
+    # 1. File open invalid modes and missing paths must throw cleanly
+    fErr = 0
+    try { _ = file.open(tmpFile, "") } catch e { fErr += 1 }
+    try { _ = file.open(tmpFile, "z") } catch e { fErr += 1 }
+    try { _ = file.open(tmpFile, "xyz") } catch e { fErr += 1 }
+    try { _ = file.open(missing, "r") } catch e { fErr += 1 }
+    try { _ = file.readAll(missing) } catch e { fErr += 1 }
+    assertEq(fErr, 5)
+    assertEq(file.tryReadAll(missing), "")
+    assertFalse(file.exists(missing))
+
+    # 2. Corrupt structured data / DB-like file payloads across parsers (never crash)
+    corruptDocs = [
+        "",
+        "{unclosed",
+        "[[[[",
+        "\xff\xfe\x00\x01garbage",
+        "key = [unclosed",
+        "<root><unclosed>",
+        "a,b\n\"unterminated",
+    ]
+    for i in range(len(corruptDocs)) {
+        cd = corruptDocs[i]
+        assertFalse(json.parse(cd).isValid())
+        try { _ = toml.parse(cd) } catch e {}
+        try { _ = yaml.parse(cd) } catch e {}
+        try { _ = csv.parse(cd) } catch e {}
+        try { _ = xml.parse(cd) } catch e {}
+        try { _ = ini.parse(cd) } catch e {}
+    }
+    # Corrupt binary serialization (CBOR / MsgPack)
+    corruptBin = bytes.fromStr("\xff\xfe\xfd\xfc\x00\x01")
+    try { _ = cbor.decode(corruptBin) } catch e {}
+    try { _ = msgpack.decode(corruptBin) } catch e {}
+
+    # 3. Corrupt encoding & crypto authentication failures
+    key = bytes.alloc(32)
+    nonce = bytes.alloc(12)
+    aad = bytes.fromStr("hdr")
+    pt = bytes.fromStr("secret-row")
+    ct = crypto.aeadSealBytes(key, nonce, aad, pt)
+    assertEq(crypto.aeadOpenBytes(key, nonce, aad, ct).toStr(), "secret-row")
+    # Tamper ciphertext & wrong AAD -> must fail auth cleanly (empty result, never return plaintext)
+    ctBad = ct.slice(0, ct.len())
+    ctBad.set(0, ctBad.get(0) ^ 1)
+    assertEq(crypto.aeadOpenBytes(key, nonce, aad, ctBad).len(), 0)
+    assertEq(crypto.aeadOpenBytes(key, nonce, bytes.fromStr("wrong"), ct).len(), 0)
+    assertEq(crypto.aeadOpenBytes(key, bytes.alloc(4), aad, ct).len(), 0)
+    assertEq(crypto.pbkdf2Sha256(bytes.fromStr("pw"), bytes.fromStr("s"), 0, 32).len(), 0)
+    hexErr = false
+    try { _ = encoding.hexDecode("zzzz") } catch e { hexErr = true }
+    assertTrue(hexErr)
+
+    # 4. Date ISO validation rejects garbage separators and out-of-range dates/times
+    badDates = [
+        "",
+        "not-a-date",
+        "2025X05Y12",
+        "2025-13-01",
+        "2025-00-10",
+        "2025-05-32",
+        "2025-05-10X12:00:00",
+        "2025-05-10T25:00:00",
+        "2025-05-10T12:60:00",
+        "2025-05-10T12:00:99",
+    ]
+    for i in range(len(badDates)) {
+        assertEq(date.parseIso(badDates[i]).unix(), 0)
+    }
+    assertTrue(date.parseIso("2025-05-10T12:30:45Z").unix() > 1700000000)
+
+    # 5. Dynamic library open on missing & corrupt non-library file fails cleanly
+    dl1 = dynlib.open(missing)
+    assertFalse(dl1.isValid())
+    dl2 = dynlib.open(tmpFile)
+    assertFalse(dl2.isValid())
+
+    file.remove(tmpFile)
+}
+
+test "adversarial impure: process errors, missing binary, timeout, huge timeout no-overflow, and signal exit" {
+    if os.platform() != "windows" {
+        # Nonexistent executable returns non-zero cleanly
+        rMiss = process.run(["/nonexistent_up_binary_xyz_999"])
+        assertTrue(rMiss.code() != 0)
+        assertFalse(rMiss.ok())
+
+        # Non-zero exit code & stderr capture
+        rErr = process.run(["sh", "-c", "printf 'err-msg' >&2; exit 42"])
+        assertEq(rErr.code(), 42)
+        assertEq(rErr.stderr(), "err-msg")
+
+        # Short timeout kills slow process cleanly
+        rTo = process.run(["sleep", "5"], "", "", 100)
+        assertTrue(rTo.code() != 0)
+        assertTrue(rTo.timedOut())
+
+        # Huge timeout must NOT overflow signed i64 deadline and instantly time out
+        rHuge = process.run(["sh", "-c", "printf 'ok'"], "", "", 1 << 60)
+        assertEq(rHuge.code(), 0)
+        assertTrue(rHuge.ok())
+        assertEq(rHuge.stdout(), "ok")
+
+        # process.exec killed by SIGKILL must return 128 + 9 == 137 (NOT 0!)
+        rcSig = process.exec("kill -9 $$")
+        assertTrue(rcSig != 0)
+    }
+}

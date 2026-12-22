@@ -1,0 +1,289 @@
+# Aggressive Syntax, Grammar, Lexer, Parser Recovery, and Ambiguity Stress Tests for `up`.
+# Covers:
+# 1. Lexer UTF-16 surrogates, 64-bit based-literal overflow (0x/0b/0o), decimal overflow, bad escapes/exponents/NUL/UTF-8
+# 2. Non-lvalue assignment rejection, bodyless non-abstract function rejection, malformed match/enum/class/try recovery
+# 3. Generic closing token splits (`>=`, `>>=`, `>>>=`, `>>`, `>>>`), lambda-vs-paren rollback with `>>`
+# 4. Indirect & union recursive type alias cycle detection (`type A = List<A>`, `type U = int | U`)
+# 5. Deep nesting bombs across parens, blocks, unary ops, generic types, arrays, ternaries, match, if/else
+# 6. Ambiguous valid grammar execution (comparisons, generics, lambdas, pipes, elvis, ternaries, shift combos)
+
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Diag from src.diag
+
+func runFrontendDiags(src: str, fname: str) -> List<Diag> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    out = List<Diag>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i]) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    if len(out) > 0 { return out }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    for i in range(len(bc.diags)) { out.push(bc.diags[i]) }
+    return out
+}
+
+func hasDiagCode(diags: List<Diag>, code: str) -> bool {
+    for i in range(len(diags)) {
+        if diags[i].code == code { return true }
+    }
+    return false
+}
+
+test "adversarial syntax: lexer surrogates, based-literal 64-bit overflows, escapes, and bad literals" {
+    # UTF-16 surrogate codepoints in \uXXXX and \u{...} must be rejected cleanly
+    surrogates = [
+        "func main() { s = \"\\uD800\" }\n",
+        "func main() { s = \"\\uDFFF\" }\n",
+        "func main() { s = \"\\u{D800}\" }\n",
+        "func main() { s = \"\\u{DABC}\" }\n",
+        "func main() { s = \"\\u{110000}\" }\n",
+        "func main() { s = \"\\u{}\" }\n",
+        "func main() { s = \"\\u123\" }\n",
+        "func main() { s = \"\\uZZZZ\" }\n",
+        "func main() { s = \"\\x\" }\n",
+        "func main() { s = \"\\x1\" }\n",
+        "func main() { s = \"\\xGG\" }\n",
+    ]
+    for i in range(len(surrogates)) {
+        ds = runFrontendDiags(surrogates[i], "surr_" + str(i) + ".up")
+        assertTrue(hasDiagCode(ds, "E_INVALID_ESCAPE"))
+    }
+
+    # Valid boundary Unicode escapes must lex cleanly
+    okUni = "func main() { a = \"\\u0041\"; b = \"\\uD7FF\"; c = \"\\uE000\"; d = \"\\u{10FFFF}\"; print(a + b + c + d) }\n"
+    assertEq(len(runFrontendDiags(okUni, "uni_ok.up")), 0)
+
+    # Based integer literals: 64-bit boundary OK, >64-bit overflow rejected
+    okBased = """func main() {
+    a = 0xFFFFFFFFFFFFFFFF
+    b = 0x0000_0000_FFFF_FFFF_FFFF_FFFF
+    c = 0b1111111111111111111111111111111111111111111111111111111111111111
+    d = 0o1777777777777777777777
+    e = 0o0000_1777777777777777777777
+    print(a + b + c + d + e)
+}
+"""
+    assertEq(len(runFrontendDiags(okBased, "based_ok.up")), 0)
+
+    badBased = [
+        "func main() { x = 0x10000000000000000 }\n",
+        "func main() { x = 0x1_0000_0000_0000_0000 }\n",
+        "func main() { x = 0xFFFFFFFFFFFFFFFFF }\n",
+        "func main() { x = 0b10000000000000000000000000000000000000000000000000000000000000000 }\n",
+        "func main() { x = 0o2000000000000000000000 }\n",
+        "func main() { x = 0o10000000000000000000000 }\n",
+        "func main() { x = 0x }\n",
+        "func main() { x = 0x12G }\n",
+        "func main() { x = 0b }\n",
+        "func main() { x = 0b102 }\n",
+        "func main() { x = 0o }\n",
+        "func main() { x = 0o789 }\n",
+        "func main() { x = 9223372036854775809 }\n",
+        "func main() { x = 1e }\n",
+        "func main() { x = 1e+ }\n",
+        "func main() { x = 1e- }\n",
+    ]
+    for i in range(len(badBased)) {
+        ds = runFrontendDiags(badBased[i], "bad_based_" + str(i) + ".up")
+        assertTrue(hasDiagCode(ds, "E_INVALID_NUMBER"))
+    }
+
+    # Unterminated strings, char literals, templates, empty template interpolation
+    badLits = [
+        "func main() { s = \"unterminated\n }\n",
+        "func main() { c = 'a\n }\n",
+        "func main() { s = `unterminated ${x` }\n",
+        "func main() { s = `{}` }\n",
+    ]
+    for i in range(len(badLits)) {
+        ds = runFrontendDiags(badLits[i], "bad_lit_" + str(i) + ".up")
+        assertGe(len(ds), 1)
+    }
+}
+
+test "adversarial syntax: non-lvalue assignment, bodyless func, malformed match/class/enum recovery" {
+    # Non-lvalue assignments must emit E_PARSE (never silently discard RHS)
+    badAssigns = [
+        "func main() { 1 = 2 }\n",
+        "func f() -> int => 1\nfunc main() { f() = 3 }\n",
+        "func main() { a = 1; b = 2; (a + b) += 1 }\n",
+        "func main() { true = false }\n",
+        "func main() { \"hi\" = \"bye\" }\n",
+    ]
+    for i in range(len(badAssigns)) {
+        ds = runFrontendDiags(badAssigns[i], "bad_lhs_" + str(i) + ".up")
+        assertTrue(hasDiagCode(ds, "E_PARSE"))
+    }
+
+    # Bodyless non-abstract functions must emit E_PARSE
+    badFuncs = [
+        "func missingBody()\n",
+        "func missingBodyRet(x: int) -> int\n",
+        "class C { func noBody(x: int) -> int }\n",
+    ]
+    for i in range(len(badFuncs)) {
+        ds = runFrontendDiags(badFuncs[i], "bad_fn_" + str(i) + ".up")
+        assertTrue(hasDiagCode(ds, "E_PARSE"))
+    }
+
+    # Malformed match expressions, match statements, enums, classes, tries, loops must never hang
+    malformed = [
+        "func main() { x = match 1 { ) } }\n",
+        "func main() { x = match 1 { 1 => } }\n",
+        "func main() { x = match 1 { + - * } }\n",
+        "func main() { match 1 { ) } }\n",
+        "enum Bad { + - 123 }\n",
+        "class Bad { + - 123 }\n",
+        "interface BadI { + }\n",
+        "func main() { try { x = 1 } catch }\n",
+        "func main() { for in [1, 2] { } }\n",
+        "func main() { while { } }\n",
+        "func main() { if { } }\n",
+        "func main() { x = from in [1] select }\n",
+        "func main() { x = [1, 2, }\n",
+        "func main() { x = { a: , b: 2 } }\n",
+        "@\nfunc main() {}\n",
+        "import from\n",
+        "from import a\n",
+    ]
+    for i in range(len(malformed)) {
+        ds = runFrontendDiags(malformed[i], "mal_" + str(i) + ".up")
+        assertGe(len(ds), 1)
+    }
+}
+
+test "adversarial syntax: indirect cyclic type aliases, generic closing splits, and lambda rollback" {
+    # Direct, mutual, indirect generic, and union recursive type aliases -> E_TYPE_CYCLE
+    cycles = [
+        "type A = A\nfunc main() {}\n",
+        "type A = B\ntype B = A\nfunc main() {}\n",
+        "type A = List<A>\nfunc main() {}\n",
+        "type A = Map<str, A>\nfunc main() {}\n",
+        "type A = B\ntype B = List<A>\nfunc main() {}\n",
+        "type U = int | U\nfunc main() {}\n",
+    ]
+    for i in range(len(cycles)) {
+        ds = runFrontendDiags(cycles[i], "cyc_" + str(i) + ".up")
+        assertTrue(hasDiagCode(ds, "E_TYPE_CYCLE"))
+    }
+
+    # Generic closing splits: `>=`, `>>=`, `>>>=`, `>>`, `>>>`
+    genClose = """func main() {
+    a: List<int>=[]
+    b: List<List<int>>=[]
+    c: List<List<List<int>>>=[]
+    d: Map<str, List<Map<int, List<int>>>> = Map<str, List<Map<int, List<int>>>>()
+    a.push(1)
+    b.push(a)
+    c.push(b)
+    print(len(c) + len(d))
+}
+"""
+    assertEq(len(runFrontendDiags(genClose, "gen_close.up")), 0)
+
+    # Parenthesized lambda speculation rollback with `>>` and nested generics must NOT corrupt tokens
+    lamRollback = """func takeFn(f: (List<List<int>>) -> int) -> int => f([[1, 2]])
+func main() {
+    v1 = (64 >> 2)
+    v2 = (64 >>> 2)
+    t = (16 >> 1, 32 >>> 2)
+    v3 = takeFn((xs: List<List<int>>) => len(xs[0]))
+    print(v1 + v2 + t.0 + t.1 + v3)
+}
+"""
+    assertEq(len(runFrontendDiags(lamRollback, "lam_rb.up")), 0)
+}
+
+test "adversarial syntax: deep nesting bombs across all recursive parser productions" {
+    # 1. Nested unary minus/tilde/bang
+    sbU = StrBuf()
+    sbU.append("func f() -> int { return ")
+    for i in range(300) { sbU.append("-") }
+    sbU.append("1 }\n")
+    assertTrue(hasDiagCode(runFrontendDiags(sbU.str(), "nest_minus.up"), "E_NESTING_LIMIT"))
+
+    sbT = StrBuf()
+    sbT.append("func f() -> int { return ")
+    for i in range(300) { sbT.append("~") }
+    sbT.append("1 }\n")
+    assertTrue(hasDiagCode(runFrontendDiags(sbT.str(), "nest_tilde.up"), "E_NESTING_LIMIT"))
+
+    # 2. Nested array literals [[[...]]]
+    sbA = StrBuf()
+    sbA.append("func f() { x = ")
+    for i in range(300) { sbA.append("[") }
+    sbA.append("1")
+    for i in range(300) { sbA.append("]") }
+    sbA.append(" }\n")
+    assertTrue(hasDiagCode(runFrontendDiags(sbA.str(), "nest_arr.up"), "E_NESTING_LIMIT"))
+
+    # 3. Deeply nested if/else statements
+    sbIf = StrBuf()
+    sbIf.append("func f(c: bool) {\n")
+    for i in range(300) { sbIf.append("if c { ") }
+    sbIf.append("x = 1")
+    for i in range(300) { sbIf.append(" }") }
+    sbIf.append("\n}\n")
+    assertTrue(hasDiagCode(runFrontendDiags(sbIf.str(), "nest_if.up"), "E_NESTING_LIMIT"))
+
+    # 4. Deeply nested ternary expressions
+    sbTer = StrBuf()
+    sbTer.append("func f(c: bool) -> int { return ")
+    for i in range(300) { sbTer.append("c ? ") }
+    sbTer.append("1")
+    for i in range(300) { sbTer.append(" : 0") }
+    sbTer.append(" }\n")
+    assertTrue(hasDiagCode(runFrontendDiags(sbTer.str(), "nest_ter.up"), "E_NESTING_LIMIT"))
+
+    # 5. Deeply nested Map<str, Map<str, ...>> generic types
+    sbMap = StrBuf()
+    sbMap.append("func f(x: ")
+    for i in range(300) { sbMap.append("Map<str, ") }
+    sbMap.append("int")
+    for i in range(300) { sbMap.append(">") }
+    sbMap.append(") {}\n")
+    assertTrue(hasDiagCode(runFrontendDiags(sbMap.str(), "nest_map.up"), "E_NESTING_LIMIT"))
+}
+
+func syntaxHelperAdd(a: int, b: int) -> int => a + b
+func syntaxHelperApply(x: int, f: (int) -> int) -> int => f(x)
+
+test "adversarial syntax runtime: ambiguous-looking valid expressions execute deterministically" {
+    # Generic closing adjacent to `=`
+    xs: List<int>=[]
+    xs.push(10)
+    xs.push(20)
+    ys: List<List<int>>=[]
+    ys.push(xs)
+    assertEq(len(ys), 1)
+    assertEq(ys[0][1], 20)
+
+    # Parenthesized shifts and tuple of shifts (lambda rollback path)
+    a = (256 >> 3)
+    b = (-1 >>> 60)
+    tup = (64 >> 2, 128 >>> 3)
+    assertEq(a, 32)
+    assertEq(b, 15)
+    assertEq(tup.0, 16)
+    assertEq(tup.1, 16)
+
+    # Comparisons, elvis, ternary, pipe, trailing lambda
+    opt: int? = nil
+    val = (opt ?: 5) > 3 ? (10 |> syntaxHelperAdd(5)) : 0
+    assertEq(val, 15)
+    assertEq(syntaxHelperApply(7) { it * 3 }, 21)
+
+    # Boolean comparisons without misparsing as generics
+    assertTrue((1 < 2) && (3 > 2))
+    assertEq(syntaxHelperAdd(1, 2), 3)
+}

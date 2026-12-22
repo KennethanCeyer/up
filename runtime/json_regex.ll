@@ -671,6 +671,9 @@ fail:
 
 define internal i64 @up_json_parse(ptr %text) {
 entry:
+  %is_null = icmp eq ptr %text, null
+  br i1 %is_null, label %wrap_inv, label %go
+go:
   %cur = alloca ptr, align 8
   store ptr %text, ptr %cur
   %node = call ptr @up_json_parse_value(ptr %cur, i32 0)
@@ -1683,7 +1686,9 @@ loop:
   %end = icmp eq i8 %ch, 0
   br i1 %end, label %done, label %exec
 exec:
-  %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 0)
+  %not_bol = icmp ne ptr %cur, %text
+  %eflags = select i1 %not_bol, i32 1, i32 0
+  %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 %eflags)
   %hit = icmp eq i32 %rc, 0
   br i1 %hit, label %adv, label %done
 adv:
@@ -1728,7 +1733,9 @@ loop:
   %end = icmp eq i8 %ch, 0
   br i1 %end, label %finish, label %exec
 exec:
-  %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 0)
+  %not_bol = icmp ne ptr %cur, %text
+  %eflags = select i1 %not_bol, i32 1, i32 0
+  %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 %eflags)
   %hit = icmp eq i32 %rc, 0
   br i1 %hit, label %adv, label %tail
 adv:

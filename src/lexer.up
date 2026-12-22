@@ -47,13 +47,14 @@ func lexParseUnicodeEsc(sp: StrSpan, uPos: int, n: int) -> int {
             j += 1
             cnt += 1
         }
-        if cnt > 0 && j < n && sp.byteAt(j) == 125 && cp <= 1114111 {
+        if cnt > 0 && j < n && sp.byteAt(j) == 125 && cp <= 1114111 && (cp < 55296 || cp > 57343) {
             return ((j - uPos) << 24) | cp
         }
         return -1
     }
     if uPos + 4 < n && lexIsHex(sp.byteAt(uPos + 1)) && lexIsHex(sp.byteAt(uPos + 2)) && lexIsHex(sp.byteAt(uPos + 3)) && lexIsHex(sp.byteAt(uPos + 4)) {
         cp = lexHexVal(sp.byteAt(uPos + 1)) * 4096 + lexHexVal(sp.byteAt(uPos + 2)) * 256 + lexHexVal(sp.byteAt(uPos + 3)) * 16 + lexHexVal(sp.byteAt(uPos + 4))
+        if cp >= 55296 && cp <= 57343 { return -1 }
         return (4 << 24) | cp
     }
     return -1
@@ -102,6 +103,30 @@ func lexHexByteStr(b: int) -> str {
     hi = (b >> 4) & 15
     lo = b & 15
     return "\\x" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1)
+}
+
+func lexBasedOverflowsU64Max(raw: str, base: int) -> bool {
+    n = len(raw)
+    i = 2
+    firstNonZero = -1
+    sig = 0
+    while i < n {
+        c = raw.byteAt(i)
+        if c != 95 {
+            if sig > 0 || c != 48 {
+                if firstNonZero < 0 { firstNonZero = c }
+                sig += 1
+            }
+        }
+        i += 1
+    }
+    if base == 16 { return sig > 16 }
+    if base == 2 { return sig > 64 }
+    if base == 8 {
+        if sig > 22 { return true }
+        if sig == 22 && firstNonZero > 49 { return true }
+    }
+    return false
 }
 
 func lexParseBased(raw: str, base: int) -> str {
@@ -995,7 +1020,13 @@ func lexFileWithDiagsDepth(src: str, filename: str, baseLine: int, baseCol: int,
                         toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
                         continue
                     }
-                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 16), stLine, stCol, stByte, baseByte + i, filename))
+                    rawHex = sp.readN(st, i - st).toStr()
+                    if lexBasedOverflowsU64Max(rawHex, 16) {
+                        diags.push(Diag("E_INVALID_NUMBER", "hexadecimal literal overflows 64-bit integer range", "use a value with at most 16 significant hex digits", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    toks.push(Tok(TokKind.Int, lexParseBased(rawHex, 16), stLine, stCol, stByte, baseByte + i, filename))
                     continue
                 }
                 if nx == 98 || nx == 66 {
@@ -1018,7 +1049,13 @@ func lexFileWithDiagsDepth(src: str, filename: str, baseLine: int, baseCol: int,
                         toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
                         continue
                     }
-                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 2), stLine, stCol, stByte, baseByte + i, filename))
+                    rawBin = sp.readN(st, i - st).toStr()
+                    if lexBasedOverflowsU64Max(rawBin, 2) {
+                        diags.push(Diag("E_INVALID_NUMBER", "binary literal overflows 64-bit integer range", "use a value with at most 64 significant binary digits", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    toks.push(Tok(TokKind.Int, lexParseBased(rawBin, 2), stLine, stCol, stByte, baseByte + i, filename))
                     continue
                 }
                 if nx == 111 || nx == 79 {
@@ -1041,7 +1078,13 @@ func lexFileWithDiagsDepth(src: str, filename: str, baseLine: int, baseCol: int,
                         toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
                         continue
                     }
-                    toks.push(Tok(TokKind.Int, lexParseBased(sp.readN(st, i - st).toStr(), 8), stLine, stCol, stByte, baseByte + i, filename))
+                    rawOct = sp.readN(st, i - st).toStr()
+                    if lexBasedOverflowsU64Max(rawOct, 8) {
+                        diags.push(Diag("E_INVALID_NUMBER", "octal literal overflows 64-bit integer range", "use a value within 64-bit integer range", filename, stLine, stCol, stByte, baseByte + i))
+                        toks.push(Tok(TokKind.Int, "0", stLine, stCol, stByte, baseByte + i, filename))
+                        continue
+                    }
+                    toks.push(Tok(TokKind.Int, lexParseBased(rawOct, 8), stLine, stCol, stByte, baseByte + i, filename))
                     continue
                 }
             }

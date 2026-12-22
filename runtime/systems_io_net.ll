@@ -316,8 +316,14 @@ mode_done:
   %is_w = icmp eq i8 %c0, 119 ; 'w'
   %is_a = icmp eq i8 %c0, 97  ; 'a'
   %is_r = icmp eq i8 %c0, 114 ; 'r'
+  %v0 = or i1 %is_r, %is_w
+  %v_mode = or i1 %v0, %is_a
+  br i1 %v_mode, label %mode_ok, label %err
+mode_ok:
   %c1_w = icmp eq i8 %c1, 119
-  %is_rw = and i1 %is_r, %c1_w
+  %c1_plus = icmp eq i8 %c1, 43
+  %c1_rw = or i1 %c1_w, %c1_plus
+  %is_rw = and i1 %is_r, %c1_rw
   ; O_RDONLY=0, O_WRONLY|O_CREAT|O_TRUNC=577, O_RDWR|O_CREAT=66, O_WRONLY|O_CREAT|O_APPEND=1089
   %f0 = select i1 %is_w, i32 577, i32 0
   %f1 = select i1 %is_a, i32 1089, i32 %f0
@@ -358,12 +364,30 @@ define internal ptr @up_file_read(i64 %h, i64 %max_bytes) {
 entry:
   %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
   %fd = load i32, ptr %pay
-  %buf = call ptr @up_str_alloc(i64 %max_bytes)
-  %n = call i64 @read(i32 %fd, ptr %buf, i64 %max_bytes)
+  %le0 = icmp sle i64 %max_bytes, 0
+  br i1 %le0, label %ret_empty, label %chk_cap
+ret_empty:
+  ret ptr @.rt_str_empty
+chk_cap:
+  %too_big = icmp sgt i64 %max_bytes, 268435456
+  %req = select i1 %too_big, i64 268435456, i64 %max_bytes
+  %buf = call ptr @up_str_alloc(i64 %req)
+  %n = call i64 @read(i32 %fd, ptr %buf, i64 %req)
   %neg = icmp slt i64 %n, 0
   %cnt = select i1 %neg, i64 0, i64 %n
   %endp = getelementptr i8, ptr %buf, i64 %cnt
   store i8 0, ptr %endp
+  %short = icmp ne i64 %cnt, %req
+  br i1 %short, label %fix_len, label %done
+fix_len:
+  %ent = call ptr @up_strmap_find(ptr %buf)
+  %has_ent = icmp ne ptr %ent, null
+  br i1 %has_ent, label %set_len, label %done
+set_len:
+  %lnp = getelementptr %UpStrEnt, ptr %ent, i32 0, i32 1
+  store i64 %cnt, ptr %lnp
+  br label %done
+done:
   ret ptr %buf
 }
 
@@ -403,7 +427,7 @@ entry:
   %bad = icmp slt i32 %fd, 0
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.sys_err_open, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_open, i32 0, i32 0)
   unreachable
 ok:
   %res = call ptr @up_file_read_all_fd(i32 %fd)
@@ -436,6 +460,17 @@ fast_path:
   %endp = getelementptr i8, ptr %buf, i64 %cnt
   store i8 0, ptr %endp
   %c = call i32 @close(i32 %fd)
+  %short = icmp ne i64 %cnt, %sz
+  br i1 %short, label %fp_fix, label %fp_done
+fp_fix:
+  %fent = call ptr @up_strmap_find(ptr %buf)
+  %fhas = icmp ne ptr %fent, null
+  br i1 %fhas, label %fp_set, label %fp_done
+fp_set:
+  %flnp = getelementptr %UpStrEnt, ptr %fent, i32 0, i32 1
+  store i64 %cnt, ptr %flnp
+  br label %fp_done
+fp_done:
   ret ptr %buf
 stream_init:
   %init_cap = add i64 0, 4096
@@ -495,7 +530,7 @@ entry:
   %bad = icmp slt i32 %fd, 0
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.sys_err_open, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_open, i32 0, i32 0)
   unreachable
 ok:
   %len = call i64 @up_str_len(ptr %data)

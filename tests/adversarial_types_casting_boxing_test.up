@@ -1,0 +1,253 @@
+# Aggressive Type System, Boxing/Unboxing, Optional Tagged Unions, Inheritance, and Casting Tests for `up`.
+# Covers:
+# 1. Optional tagged union `U?` nil sentinel vs tag-0 payload (`0`, `""`, `false`) & union equality
+# 2. Optional primitive boxing/unboxing casts (`int?`/`float?`/`bool?` `as? str` / `as str`)
+# 3. Generic class casting & runtime `is` checks (`GenBox<int>`, `GenSubBox<int>`)
+# 4. Deep 20-level inheritance hierarchy upcast, downcast, safe cast, `is`, and sibling cross-cast rejection
+# 5. `Ptr <-> int` casts, mismatched container cast rejection (`List<str> as Span<int>`), cyclic inheritance rejection
+# 6. `Json` polymorphic boxing/unboxing & builtin nominal field rejection (`E_UNDEFINED_FIELD`)
+
+import c
+import json
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import Diag from src.diag
+
+type AdvUnion = int | str | float | bool
+
+class GenBox<T> {
+    value: T
+    func init(v: T) {
+        this.value = v
+    }
+}
+
+class GenSubBox<T> : GenBox<T> {
+    tag: str
+    func init(v: T, tag: str) {
+        this.value = v
+        this.tag = tag
+    }
+}
+
+# 20-level deep inheritance chain (exceeds former 16-step cap)
+class Deep0 {
+    d0: int
+    func init(v: int) { this.d0 = v }
+}
+class Deep1 : Deep0 { func init(v: int) { this.d0 = v } }
+class Deep2 : Deep1 { func init(v: int) { this.d0 = v } }
+class Deep3 : Deep2 { func init(v: int) { this.d0 = v } }
+class Deep4 : Deep3 { func init(v: int) { this.d0 = v } }
+class Deep5 : Deep4 { func init(v: int) { this.d0 = v } }
+class Deep6 : Deep5 { func init(v: int) { this.d0 = v } }
+class Deep7 : Deep6 { func init(v: int) { this.d0 = v } }
+class Deep8 : Deep7 { func init(v: int) { this.d0 = v } }
+class Deep9 : Deep8 { func init(v: int) { this.d0 = v } }
+class Deep10 : Deep9 { func init(v: int) { this.d0 = v } }
+class Deep11 : Deep10 { func init(v: int) { this.d0 = v } }
+class Deep12 : Deep11 { func init(v: int) { this.d0 = v } }
+class Deep13 : Deep12 { func init(v: int) { this.d0 = v } }
+class Deep14 : Deep13 { func init(v: int) { this.d0 = v } }
+class Deep15 : Deep14 { func init(v: int) { this.d0 = v } }
+class Deep16 : Deep15 { func init(v: int) { this.d0 = v } }
+class Deep17 : Deep16 { func init(v: int) { this.d0 = v } }
+class Deep18 : Deep17 { func init(v: int) { this.d0 = v } }
+class Deep19 : Deep18 { func init(v: int) { this.d0 = v } }
+class Deep20 : Deep19 {
+    leaf: str
+    func init(v: int, leaf: str) {
+        this.d0 = v
+        this.leaf = leaf
+    }
+}
+class DeepSibling : Deep0 {
+    sib: int
+    func init(v: int) {
+        this.d0 = v
+        this.sib = v * 2
+    }
+}
+
+func checkHasErr(src: str, wantCode: str) -> bool {
+    lr = lexFileWithDiags(src, "type_adv.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.parseProgram()
+    if len(lr.diags) > 0 || len(p.diags) > 0 || len(p.errs) > 0 { return false }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) {
+        if tc.diags[i].code == wantCode { return true }
+    }
+    return false
+}
+
+test "adversarial boxing: optional tagged union nil sentinel never collides with tag-0 value 0" {
+    # nil optional union MUST be distinct from tag-0 int value 0
+    uNil: AdvUnion? = nil
+    assertTrue(uNil == nil)
+    assertFalse(uNil != nil)
+    assertTrue(uNil is nil)
+    assertFalse(uNil is int)
+    assertFalse(uNil is str)
+    assertFalse(uNil is float)
+    assertFalse(uNil is bool)
+    assertTrue((uNil as? int).isNil())
+    assertTrue((uNil as? str).isNil())
+
+    caughtNilU = false
+    try { _ = uNil as int } catch e { caughtNilU = true }
+    assertTrue(caughtNilU)
+
+    # Tag-0 payload 0 MUST be non-nil and unbox cleanly to 0
+    uZero: AdvUnion? = 0
+    assertFalse(uZero == nil)
+    assertTrue(uZero != nil)
+    assertFalse(uZero is nil)
+    assertTrue(uZero is int)
+    assertFalse(uZero is str)
+    assertEq((uZero as? int) ?: -99, 0)
+    assertEq(uZero as int, 0)
+
+    # Other union members and union equality
+    uStr: AdvUnion? = "hello"
+    uFlt: AdvUnion? = 2.5
+    uBool: AdvUnion? = false
+    assertTrue(uStr != nil)
+    assertTrue(uStr is str)
+    assertEq(uStr as str, "hello")
+    assertTrue(uFlt is float)
+    assertEq(uFlt as float, 2.5)
+    assertTrue(uBool is bool)
+    assertEq(uBool as bool, false)
+
+    uZero2: AdvUnion? = 0
+    assertTrue(uZero == uZero2)
+    assertFalse(uZero != uZero2)
+    assertFalse(uZero == uNil)
+    assertTrue(uZero != uNil)
+    assertFalse(uZero == uStr)
+}
+
+test "adversarial boxing: optional primitive to str casts preserve nil and zero/false values" {
+    ni: int? = nil
+    nf: float? = nil
+    nb: bool? = nil
+    assertTrue((ni as? str) == nil)
+    assertTrue((nf as? str) == nil)
+    assertTrue((nb as? str) == nil)
+    assertEq((ni as? str) ?: "NONE", "NONE")
+    assertEq((nf as? str) ?: "NONE", "NONE")
+    assertEq((nb as? str) ?: "NONE", "NONE")
+
+    # Checked cast from nil optional primitive to non-optional str must throw
+    cNil = 0
+    try { _ = ni as str } catch e { cNil += 1 }
+    try { _ = nf as str } catch e { cNil += 1 }
+    try { _ = nb as str } catch e { cNil += 1 }
+    assertEq(cNil, 3)
+
+    # Non-nil zero/false optional primitives must NOT be treated as nil
+    si0: int? = 0
+    si42: int? = 42
+    sf0: float? = 0.0
+    sbF: bool? = false
+    sbT: bool? = true
+    assertEq((si0 as? str) ?: "ERR", "0")
+    assertEq((si42 as? str) ?: "ERR", "42")
+    assertTrue(((sf0 as? str) ?: "ERR").startsWith("0"))
+    assertEq((sbF as? str) ?: "ERR", "false")
+    assertEq((sbT as? str) ?: "ERR", "true")
+}
+
+test "adversarial inheritance & casting: 20-level hierarchy, generic classes, Ptr casts, and Json unboxing" {
+    # 20-level deep hierarchy upcast, is, checked downcast, safe downcast
+    leaf = Deep20(77, "tip")
+    asRoot: Deep0 = leaf
+    assertTrue(asRoot is Deep0)
+    assertTrue(asRoot is Deep10)
+    assertTrue(asRoot is Deep19)
+    assertTrue(asRoot is Deep20)
+    assertFalse(asRoot is DeepSibling)
+
+    downObj = asRoot as Deep20
+    assertEq(downObj.d0, 77)
+    assertEq(downObj.leaf, "tip")
+
+    safeOk = asRoot as? Deep20
+    assertTrue(safeOk != nil)
+    safeBad = asRoot as? DeepSibling
+    assertTrue(safeBad == nil)
+
+    caughtCross = false
+    try { _ = asRoot as DeepSibling } catch e { caughtCross = true }
+    assertTrue(caughtCross)
+
+    # Nil class handle is/as?/as safety
+    nilRoot: Deep0? = nil
+    assertFalse(nilRoot is Deep20)
+    assertTrue((nilRoot as? Deep20) == nil)
+    caughtNilCls = false
+    try { _ = nilRoot as Deep20 } catch e { caughtNilCls = true }
+    assertTrue(caughtNilCls)
+
+    # Generic class upcast, is, checked downcast, safe downcast
+    subB = GenSubBox<int>(99, "g1")
+    baseB: GenBox<int> = subB
+    assertTrue(baseB is GenBox<int>)
+    assertTrue(baseB is GenSubBox<int>)
+    downB = baseB as GenSubBox<int>
+    assertEq(downB.value, 99)
+    assertEq(downB.tag, "g1")
+    assertTrue((baseB as? GenSubBox<int>) != nil)
+
+    # Ptr <-> int explicit cast roundtrip
+    pNull = c.null()
+    addr0 = pNull as int
+    assertEq(addr0, 0)
+    pBack = addr0 as Ptr
+    assertEq(pBack as int, 0)
+
+    # Json unboxing matrix across mismatched types
+    doc = json.parse("{\"i\":42,\"f\":3.5,\"s\":\"ok\",\"b\":true,\"n\":null,\"a\":[1,2]}")
+    assertTrue(doc.isValid())
+    assertTrue(doc["i"] is int)
+    assertFalse(doc["i"] is str)
+    assertTrue(doc["s"] is str)
+    assertFalse(doc["s"] is int)
+    assertTrue(doc["n"] is nil)
+    assertTrue(doc["missing"] is nil)
+    assertTrue((doc["s"] as? int).isNil())
+    assertTrue((doc["i"] as? str) == nil)
+    assertTrue((doc["n"] as? int).isNil())
+    assertTrue((doc["missing"] as? bool).isNil())
+
+    jErr = 0
+    try { _ = doc["s"] as int } catch e { jErr += 1 }
+    try { _ = doc["n"] as int } catch e { jErr += 1 }
+    try { _ = doc["a"] as int } catch e { jErr += 1 }
+    assertEq(jErr, 3)
+}
+
+test "adversarial static type rejection: cyclic inheritance, invalid casts, mismatched containers, missing overrides" {
+    # Cyclic inheritance -> E_INHERIT_CYCLE
+    assertTrue(checkHasErr("class A : A { x: int }\nfunc main() {}\n", "E_INHERIT_CYCLE"))
+    assertTrue(checkHasErr("class A : B { x: int }\nclass B : A { y: int }\nfunc main() {}\n", "E_INHERIT_CYCLE"))
+    assertTrue(checkHasErr("class A : B {}\nclass B : C {}\nclass C : A {}\nfunc main() {}\n", "E_INHERIT_CYCLE"))
+
+    # Mismatched container casts -> E_INVALID_CAST
+    assertTrue(checkHasErr("func main() { xs: List<str> = [\"a\"]; _ = xs as Span<int> }\n", "E_INVALID_CAST"))
+    assertTrue(checkHasErr("func main() { xs: List<str> = [\"a\"]; _ = xs as List<int> }\n", "E_INVALID_CAST"))
+
+    # Unrelated class cast & `is` check -> E_INVALID_CAST
+    assertTrue(checkHasErr("class X { a: int }\nclass Y { b: int }\nfunc main() { x = X(1); _ = x as Y }\n", "E_INVALID_CAST"))
+    assertTrue(checkHasErr("class X { a: int }\nclass Y { b: int }\nfunc main() { x = X(1); _ = x is Y }\n", "E_INVALID_CAST"))
+
+    # Unimplemented interface & abstract method -> E_INTERFACE_NOT_IMPLEMENTED
+    assertTrue(checkHasErr("interface Speak { func say() -> str }\nclass Mute : Speak { x: int }\nfunc main() {}\n", "E_INTERFACE_NOT_IMPLEMENTED"))
+    assertTrue(checkHasErr("abstract class Shape { abstract func area() -> float }\nclass BadShape : Shape { x: int }\nfunc main() {}\n", "E_INTERFACE_NOT_IMPLEMENTED"))
+
+    # Builtin nominal type nonexistent field -> E_UNDEFINED_FIELD (never LLVM GEP crash)
+    assertTrue(checkHasErr("import http\nfunc main() { h = Map<str, str>(); r = http.request(\"GET\", \"http://127.0.0.1/\", h, \"\", 10); _ = r.status }\n", "E_UNDEFINED_FIELD"))
+}

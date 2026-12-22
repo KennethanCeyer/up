@@ -1579,6 +1579,14 @@ entry:
 err:
   ret i64 -1
 extract:
+  %sig = and i32 %rc, 127
+  %was_sig = icmp ne i32 %sig, 0
+  br i1 %was_sig, label %ret_sig, label %ret_exit
+ret_sig:
+  %sc = add i32 %sig, 128
+  %sc64 = zext i32 %sc to i64
+  ret i64 %sc64
+ret_exit:
   %shifted = lshr i32 %rc, 8
   %code = and i32 %shifted, 255
   %c64 = zext i32 %code to i64
@@ -2593,8 +2601,10 @@ parent:
   %chunk = alloca [4096 x i8], align 8
   %pfds = alloca [3 x %UpProcPollFd], align 4
   %has_to = icmp sgt i64 %timeout_ms, 0
+  %to_huge = icmp sgt i64 %timeout_ms, 31536000000
+  %to_clamped = select i1 %to_huge, i64 31536000000, i64 %timeout_ms
   %now0 = call i64 @up_time_now_ms()
-  %deadline = add i64 %now0, %timeout_ms
+  %deadline = add i64 %now0, %to_clamped
   %open_o_p = alloca i8, align 1
   %open_e_p = alloca i8, align 1
   %open_i_p = alloca i8, align 1
@@ -2608,7 +2618,7 @@ parent:
   %has_in = icmp ne ptr %stdin_s, null
   br i1 %has_in, label %chk_in_len, label %close_in_now
 chk_in_len:
-  %in_len0 = call i64 @strlen(ptr %stdin_s)
+  %in_len0 = call i64 @up_str_len(ptr %stdin_s)
   store i64 %in_len0, ptr %inlen_p
   %in_pos = icmp sgt i64 %in_len0, 0
   br i1 %in_pos, label %keep_in_open, label %close_in_now

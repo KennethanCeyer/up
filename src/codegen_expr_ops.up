@@ -26,6 +26,44 @@ func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHa
         cg.lastType = "bool"
         return rOptHas
     }
+    if (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) && (cg.llvmTy(lt) == "{ i8, i64 }" || cg.llvmTy(rt) == "{ i8, i64 }") {
+        if rt == "nil" {
+            tgL = cg.nextTmp()
+            cg.emit(tgL + " = extractvalue { i8, i64 } " + lv + ", 0")
+            if n.i1 == TokKind.Eq { cg.emit(r + " = icmp eq i8 " + tgL + ", -1") }
+            else { cg.emit(r + " = icmp ne i8 " + tgL + ", -1") }
+            cg.lastType = "bool"
+            return r
+        }
+        if lt == "nil" {
+            tgR = cg.nextTmp()
+            cg.emit(tgR + " = extractvalue { i8, i64 } " + rv + ", 0")
+            if n.i1 == TokKind.Eq { cg.emit(r + " = icmp eq i8 " + tgR + ", -1") }
+            else { cg.emit(r + " = icmp ne i8 " + tgR + ", -1") }
+            cg.lastType = "bool"
+            return r
+        }
+        if cg.llvmTy(lt) == "{ i8, i64 }" && cg.llvmTy(rt) == "{ i8, i64 }" {
+            t1 = cg.nextTmp()
+            t2 = cg.nextTmp()
+            p1 = cg.nextTmp()
+            p2 = cg.nextTmp()
+            teq = cg.nextTmp()
+            peq = cg.nextTmp()
+            beq = cg.nextTmp()
+            cg.emit(t1 + " = extractvalue { i8, i64 } " + lv + ", 0")
+            cg.emit(t2 + " = extractvalue { i8, i64 } " + rv + ", 0")
+            cg.emit(p1 + " = extractvalue { i8, i64 } " + lv + ", 1")
+            cg.emit(p2 + " = extractvalue { i8, i64 } " + rv + ", 1")
+            cg.emit(teq + " = icmp eq i8 " + t1 + ", " + t2)
+            cg.emit(peq + " = icmp eq i64 " + p1 + ", " + p2)
+            cg.emit(beq + " = and i1 " + teq + ", " + peq)
+            if n.i1 == TokKind.Eq { cg.lastType = "bool"; return beq }
+            cg.emit(r + " = xor i1 " + beq + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+    }
     if (cg.isStrLike(lt) && cg.isStrLike(rt)) && n.i1 == TokKind.Plus {
         cg.emit(r + " = call ptr @up_str_concat(ptr " + lv + ", ptr " + rv + ")")
         cg.lastType = "str"
@@ -260,9 +298,27 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
     if n.i1 == TokKind.Amp { cg.emit(r + " = and i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
     if n.i1 == TokKind.Pipe { cg.emit(r + " = or i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
     if n.i1 == TokKind.Caret { cg.emit(r + " = xor i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
-    if n.i1 == TokKind.Shl { cg.emit(r + " = shl i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
-    if n.i1 == TokKind.Shr { cg.emit(r + " = ashr i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
-    if n.i1 == TokKind.Ushr { cg.emit(r + " = lshr i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Shl {
+        sm = cg.nextTmp()
+        cg.emit(sm + " = and i64 " + rv + ", 63")
+        cg.emit(r + " = shl i64 " + lv + ", " + sm)
+        cg.lastType = "int"
+        return r
+    }
+    if n.i1 == TokKind.Shr {
+        sm = cg.nextTmp()
+        cg.emit(sm + " = and i64 " + rv + ", 63")
+        cg.emit(r + " = ashr i64 " + lv + ", " + sm)
+        cg.lastType = "int"
+        return r
+    }
+    if n.i1 == TokKind.Ushr {
+        sm = cg.nextTmp()
+        cg.emit(sm + " = and i64 " + rv + ", 63")
+        cg.emit(r + " = lshr i64 " + lv + ", " + sm)
+        cg.lastType = "int"
+        return r
+    }
     cty = cg.llvmTy(lt)
     if lt == "nil" { cty = cg.llvmTy(rt) }
     lvC = cg.coerceToLlvm(lv, lt, cty)
@@ -1010,9 +1066,11 @@ func cgeEmitIntWidthMask(cg: Codegen, v: str, dstBase: str) -> str {
 }
 
 func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, srcBase: str, dstBase: str, resTy: str, isSafe: bool) -> str {
-    if cg.tc.clsIds.has(srcBase) && cg.tc.clsIds.has(dstBase) {
-        dstTid = cg.tc.clsIds[dstBase]
-        if cg.tc.isSubclass(srcBase, dstBase) {
+    srcCls = cg.tc.resolveCls(srcBase)
+    dstCls = cg.tc.resolveCls(dstBase)
+    if cg.tc.clsIds.has(srcCls) && cg.tc.clsIds.has(dstCls) {
+        dstTid = cg.tc.clsIds[dstCls]
+        if cg.tc.isSubclass(srcCls, dstCls) {
             # Upcast is statically guaranteed (if non-nil)
             cg.lastType = resTy
             return v
@@ -1129,7 +1187,50 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
 }
 
 func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, srcBase: str, dstBase: str, resTy: str, isSafe: bool) -> str {
+    if srcBase == "Ptr" && upIsIntType(dstBase) {
+        rm = cgeEmitIntWidthMask(cg, v, dstBase)
+        if isSafe {
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+        }
+        cg.lastType = resTy
+        return rm
+    }
+    if upIsIntType(srcBase) && dstBase == "Ptr" {
+        if isSafe {
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+        }
+        cg.lastType = resTy
+        return v
+    }
     if dstBase == "str" && srcBase != "str" {
+        if st.endsWith("?") && (upIsIntType(srcBase) || upIsFloatType(srcBase) || srcBase == "bool" || srcBase == "StrSpan") {
+            hasP = vOptHas
+            if hasP == "" { hasP = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            resPS = cg.nextTmp()
+            cg.emitAlloca(resPS + " = alloca ptr")
+            cg.emit("store ptr null, ptr " + resPS)
+            lFmt = cg.nextLbl("opt2s_go")
+            lEnd = cg.nextLbl("opt2s_end")
+            cg.emit("br i1 " + hasP + ", label %" + lFmt + ", label %" + lEnd)
+            cg.body.append(lFmt + ":\n")
+            rf = cg.nextTmp()
+            if upIsIntType(srcBase) {
+                cg.emit(rf + " = call ptr @up_int_to_str(i64 " + v + ")")
+            } else if upIsFloatType(srcBase) {
+                cg.emit(rf + " = call ptr @up_float_to_str(double " + v + ")")
+            } else if srcBase == "bool" {
+                cg.emit(rf + " = call ptr @up_bool_to_str(i1 " + v + ")")
+            } else {
+                cg.emit(rf + " = call ptr @up_span_to_str(%UpSpan " + v + ")")
+            }
+            cg.emit("store ptr " + rf + ", ptr " + resPS)
+            cg.emit("br label %" + lEnd)
+            cg.body.append(lEnd + ":\n")
+            outS = cg.nextTmp()
+            cg.emit(outS + " = load ptr, ptr " + resPS)
+            cg.lastType = resTy
+            return outS
+        }
         r = cg.nextTmp()
         if upIsIntType(srcBase) {
             cg.emit(r + " = call ptr @up_int_to_str(i64 " + v + ")")
@@ -1541,8 +1642,10 @@ func cgeEmitIsExpr(cg: Codegen, n: Node) -> str {
         cg.lastType = "bool"
         return r
     }
-    if cg.tc.clsIds.has(srcBase) && cg.tc.clsIds.has(dstBase) {
-        dstTid = cg.tc.clsIds[dstBase]
+    srcClsIs = cg.tc.resolveCls(srcBase)
+    dstClsIs = cg.tc.resolveCls(dstBase)
+    if cg.tc.clsIds.has(srcClsIs) && cg.tc.clsIds.has(dstClsIs) {
+        dstTid = cg.tc.clsIds[dstClsIs]
         r = cg.nextTmp()
         cg.emit(r + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
         cg.lastType = "bool"

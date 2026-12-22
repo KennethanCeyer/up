@@ -787,33 +787,76 @@ fail:
 
 define internal i64 @up_date_parse_iso(ptr %s) {
 entry:
+  %is_null = icmp eq ptr %s, null
+  br i1 %is_null, label %ret_epoch, label %go
+go:
   %slen = call i64 @strlen(ptr %s)
+  %len_ok = icmp sge i64 %slen, 10
+  br i1 %len_ok, label %chk_dsep, label %ret_epoch
+chk_dsep:
+  %p4 = getelementptr i8, ptr %s, i64 4
+  %c4 = load i8, ptr %p4
+  %p7 = getelementptr i8, ptr %s, i64 7
+  %c7 = load i8, ptr %p7
+  %sep4 = icmp eq i8 %c4, 45
+  %sep7 = icmp eq i8 %c7, 45
+  %dsep_ok = and i1 %sep4, %sep7
+  br i1 %dsep_ok, label %parse_d, label %ret_epoch
+parse_d:
   %yr = call i64 @up_date_parse_digits(ptr %s, i64 0, i64 4, i64 %slen)
   %mo = call i64 @up_date_parse_digits(ptr %s, i64 5, i64 2, i64 %slen)
   %dy = call i64 @up_date_parse_digits(ptr %s, i64 8, i64 2, i64 %slen)
   %bad_y = icmp slt i64 %yr, 0
-  %bad_m = icmp slt i64 %mo, 1
-  %bad_d = icmp slt i64 %dy, 1
-  %b1 = or i1 %bad_y, %bad_m
-  %bad = or i1 %b1, %bad_d
+  %bad_m1 = icmp slt i64 %mo, 1
+  %bad_m2 = icmp sgt i64 %mo, 12
+  %bad_d1 = icmp slt i64 %dy, 1
+  %bad_d2 = icmp sgt i64 %dy, 31
+  %b1 = or i1 %bad_y, %bad_m1
+  %b2 = or i1 %b1, %bad_m2
+  %b3 = or i1 %b2, %bad_d1
+  %bad = or i1 %b3, %bad_d2
   br i1 %bad, label %ret_epoch, label %chk_time
 ret_epoch:
   %hz = call i64 @up_date_from_unix(i64 0)
   ret i64 %hz
 chk_time:
   %has_t = icmp sge i64 %slen, 19
-  br i1 %has_t, label %parse_t, label %mk_date_only
+  br i1 %has_t, label %chk_tsep, label %mk_date_only
+chk_tsep:
+  %p10 = getelementptr i8, ptr %s, i64 10
+  %c10 = load i8, ptr %p10
+  %p13 = getelementptr i8, ptr %s, i64 13
+  %c13 = load i8, ptr %p13
+  %p16 = getelementptr i8, ptr %s, i64 16
+  %c16 = load i8, ptr %p16
+  %is_T = icmp eq i8 %c10, 84
+  %is_t = icmp eq i8 %c10, 116
+  %is_sp = icmp eq i8 %c10, 32
+  %t10a = or i1 %is_T, %is_t
+  %t10 = or i1 %t10a, %is_sp
+  %c13_ok = icmp eq i8 %c13, 58
+  %c16_ok = icmp eq i8 %c16, 58
+  %ts1 = and i1 %t10, %c13_ok
+  %ts_ok = and i1 %ts1, %c16_ok
+  br i1 %ts_ok, label %parse_t, label %ret_epoch
 parse_t:
   %hr0 = call i64 @up_date_parse_digits(ptr %s, i64 11, i64 2, i64 %slen)
   %mi0 = call i64 @up_date_parse_digits(ptr %s, i64 14, i64 2, i64 %slen)
   %sc0 = call i64 @up_date_parse_digits(ptr %s, i64 17, i64 2, i64 %slen)
-  %hr_ok = icmp sge i64 %hr0, 0
-  %mi_ok = icmp sge i64 %mi0, 0
-  %sc_ok = icmp sge i64 %sc0, 0
-  %hr = select i1 %hr_ok, i64 %hr0, i64 0
-  %mi = select i1 %mi_ok, i64 %mi0, i64 0
-  %sc = select i1 %sc_ok, i64 %sc0, i64 0
-  %ht = call i64 @up_date_of(i64 %yr, i64 %mo, i64 %dy, i64 %hr, i64 %mi, i64 %sc)
+  %hb1 = icmp slt i64 %hr0, 0
+  %hb2 = icmp sgt i64 %hr0, 23
+  %mb1 = icmp slt i64 %mi0, 0
+  %mb2 = icmp sgt i64 %mi0, 59
+  %sb1 = icmp slt i64 %sc0, 0
+  %sb2 = icmp sgt i64 %sc0, 60
+  %tb1 = or i1 %hb1, %hb2
+  %tb2 = or i1 %tb1, %mb1
+  %tb3 = or i1 %tb2, %mb2
+  %tb4 = or i1 %tb3, %sb1
+  %tbad = or i1 %tb4, %sb2
+  br i1 %tbad, label %ret_epoch, label %mk_dt
+mk_dt:
+  %ht = call i64 @up_date_of(i64 %yr, i64 %mo, i64 %dy, i64 %hr0, i64 %mi0, i64 %sc0)
   ret i64 %ht
 mk_date_only:
   %hd = call i64 @up_date_of(i64 %yr, i64 %mo, i64 %dy, i64 0, i64 0, i64 0)

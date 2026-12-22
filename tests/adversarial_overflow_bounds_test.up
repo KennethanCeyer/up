@@ -1,0 +1,289 @@
+# Aggressive Stack Overflow, Buffer Overflow, Arithmetic UB, and Boundary Stress Tests for `up`.
+# Covers:
+# 1. Compiler recursion & monomorphization bombs (cyclic assoc types, polymorphic recursion, recursive generic classes)
+# 2. Shift UB boundaries (`<<`, `>>`, `>>>`, `<<=`, `>>=`, `>>>=` with <0, >=64, INT64_MIN) & `bits.*` boundaries
+# 3. Signed 64-bit integer boundaries (`INT64_MIN`, div/mod/floordiv by 0 and -1) & non-finite/OOB float casts
+# 4. List/str/Bytes/ByteBuf OOB, negative/huge sizes, string-list repeat sharing & leak safety, `strings.*` 256MB caps
+# 5. File short-read length accuracy (`up_file_read` never exposes uninitialized heap bytes)
+# 6. Regex `REG_NOTBOL` anchoring, deep JSON nesting limits, corrupt compress/codec buffers
+
+import os
+import file
+import bytes
+import strings
+import json
+import regex
+import compress
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import Diag from src.diag
+
+func runTypeDiags(src: str, fname: str) -> List<Diag> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    out = List<Diag>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i]) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    return out
+}
+
+func hasCode(ds: List<Diag>, code: str) -> bool {
+    for i in range(len(ds)) {
+        if ds[i].code == code { return true }
+    }
+    return false
+}
+
+test "adversarial overflow: compiler monomorphization and cyclic associated type guards" {
+    # 1. Cyclic associated type must NOT stack overflow tcResolveAssocType
+    cycAssoc = """class LoopA {
+    type Item = LoopA.Item
+    v: int
+    func init(v: int) { this.v = v }
+}
+func f<T>(x: T) -> T.Item => x
+func main() {
+    a = LoopA(1)
+    _ = f<LoopA>(a)
+}
+"""
+    dsAssoc = runTypeDiags(cycAssoc, "cyc_assoc.up")
+    assertGe(len(dsAssoc), 0)
+
+    # 2. Unbounded polymorphic recursion `f<List<T>>` must hit E_GENERIC_RECURSION (never OOM)
+    polyRec = """func boom<T>(n: int, x: T) -> int {
+    if n <= 0 { return 0 }
+    xs = List<T>()
+    xs.push(x)
+    return boom<List<T>>(n - 1, xs)
+}
+func main() {
+    print(boom<int>(10, 1))
+}
+"""
+    dsPoly = runTypeDiags(polyRec, "poly_rec.up")
+    assertTrue(hasCode(dsPoly, "E_GENERIC_RECURSION"))
+
+    # 3. Mutually recursive generic class expansion `Wrap<List<T>>` must hit E_GENERIC_RECURSION
+    recCls = """class Wrap<T> {
+    next: Wrap<List<T>>?
+    func init() { this.next = nil }
+    func grow() -> Wrap<List<T>> => Wrap<List<T>>()
+}
+func main() {
+    w = Wrap<int>()
+    print(w != nil)
+}
+"""
+    dsCls = runTypeDiags(recCls, "rec_cls.up")
+    assertTrue(hasCode(dsCls, "E_GENERIC_RECURSION"))
+}
+
+test "adversarial overflow: bit shifts, compound shifts, bits.* intrinsics, and INT64_MIN arithmetic" {
+    # Shift amounts <0 and >=64 are safely masked (& 63) without LLVM poison UB
+    base = 1
+    s64 = 64
+    s65 = 65
+    sNeg1 = -1
+    sNeg63 = -63
+    sMin = -9223372036854775807 - 1
+
+    assertEq(base << s64, 1)
+    assertEq(base << s65, 2)
+    assertEq(base << sNeg63, 2)
+    assertEq(base << sMin, 1)
+    assertEq((-1) >>> s64, -1)
+    assertEq((-1) >>> sNeg1, 1)
+    assertEq(sMin >> s64, sMin)
+    assertEq(sMin >> sNeg1, -1)
+
+    # Compound shift assignments with out-of-range counts
+    acc = 1
+    acc <<= s65
+    assertEq(acc, 2)
+    acc >>= s64
+    assertEq(acc, 2)
+    acc >>>= s64
+    assertEq(acc, 2)
+
+    # int bit methods (countOnes, leadingZeros, trailingZeros, rotateLeft, rotateRight, swapBytes)
+    assertEq(1.rotateLeft(-1), sMin)
+    assertEq(sMin.rotateRight(-1), 1)
+    assertEq(1.rotateLeft(64), 1)
+    assertEq(1.rotateRight(64), 1)
+    assertEq(0.leadingZeros(), 64)
+    assertEq(0.trailingZeros(), 64)
+    assertEq(0.countOnes(), 0)
+    assertEq((-1).countOnes(), 64)
+    assertEq(0x0102030405060708.swapBytes(), 0x0807060504030201)
+
+    # Signed division, modulo, floor-div traps (div by 0 caught cleanly; INT64_MIN / -1 safe)
+    z = 0
+    m1 = -1
+    assertEq(sMin / m1, sMin)
+    assertEq(sMin % m1, 0)
+    assertEq(sMin // m1, sMin)
+
+    caughtDiv = 0
+    try { _ = 42 / z } catch e { caughtDiv += 1 }
+    try { _ = 42 % z } catch e { caughtDiv += 1 }
+    try { _ = 42 // z } catch e { caughtDiv += 1 }
+    try { x = 42; x /= z } catch e { caughtDiv += 1 }
+    try { x = 42; x %= z } catch e { caughtDiv += 1 }
+    try { x = 42; x //= z } catch e { caughtDiv += 1 }
+    assertEq(caughtDiv, 6)
+
+    # Non-finite and out-of-range float -> int casts (checked throws, safe returns nil)
+    zf = 0.0
+    nanV = zf / zf
+    infV = 1.0 / zf
+    ninfV = -1.0 / zf
+    hugeF = 1.0e30
+    negHugeF = -1.0e30
+    assertTrue((nanV as? int).isNil())
+    assertTrue((infV as? int).isNil())
+    assertTrue((ninfV as? int).isNil())
+    assertTrue((hugeF as? int).isNil())
+    assertTrue((negHugeF as? int).isNil())
+
+    caughtF2I = 0
+    try { _ = nanV as int } catch e { caughtF2I += 1 }
+    try { _ = infV as int } catch e { caughtF2I += 1 }
+    try { _ = ninfV as int } catch e { caughtF2I += 1 }
+    try { _ = hugeF as int } catch e { caughtF2I += 1 }
+    try { _ = negHugeF as int } catch e { caughtF2I += 1 }
+    assertEq(caughtF2I, 5)
+}
+
+test "adversarial bounds: List, str, strings.*, Bytes, and ByteBuf OOB & overflow caps" {
+    # List OOB read, write, pop on empty -> clean catchable errors
+    xs = [10, 20, 30]
+    oobCaught = 0
+    try { _ = xs[-1] } catch e { oobCaught += 1 }
+    try { _ = xs[3] } catch e { oobCaught += 1 }
+    try { _ = xs[999999] } catch e { oobCaught += 1 }
+    try { xs[-1] = 1 } catch e { oobCaught += 1 }
+    try { xs[3] = 1 } catch e { oobCaught += 1 }
+    emptyL = List<int>()
+    try { _ = emptyL.pop() } catch e { oobCaught += 1 }
+    assertEq(oobCaught, 6)
+
+    # List repeat with heap-allocated strings (verifies up_str_mark_shared + 0 double-free / 0 leak)
+    sDyn1 = "alpha_" + str(os.pid())
+    sDyn2 = "beta_" + str(os.pid())
+    repS = [sDyn1, sDyn2] * 4
+    assertEq(len(repS), 8)
+    assertEq(repS[0], sDyn1)
+    assertEq(repS[7], sDyn2)
+    assertEq(len(["x"] * 0), 0)
+    assertEq(len(["x"] * -5), 0)
+
+    # Huge List repeat overflow must throw cleanly
+    repOom = false
+    try { _ = [1, 2, 3, 4] * 1000000000 } catch e { repOom = true }
+    assertTrue(repOom)
+
+    # String OOB & slice boundaries
+    s = "hello"
+    sOob = 0
+    try { _ = s.byteAt(-1) } catch e { sOob += 1 }
+    try { _ = s.byteAt(5) } catch e { sOob += 1 }
+    assertEq(sOob, 2)
+    assertEq(s.slice(10, 20), "")
+    assertEq(s.slice(4, 2), "")
+    assertEq(s.slice(-5, 2), "he")
+
+    # strings.repeat / padLeft / padRight huge allocation caps -> throw cleanly (never OOM/hang)
+    assertEq(strings.repeat("ab", 0), "")
+    assertEq(strings.repeat("ab", -10), "")
+    assertEq(strings.padLeft("a", -5, "0"), "a")
+    assertEq(strings.padRight("a", 0, "0"), "a")
+    strCapCaught = 0
+    try { _ = strings.repeat("abcd", 100000000) } catch e { strCapCaught += 1 }
+    try { _ = strings.padLeft("a", 1000000000, " ") } catch e { strCapCaught += 1 }
+    try { _ = strings.padRight("a", 1000000000, " ") } catch e { strCapCaught += 1 }
+    assertEq(strCapCaught, 3)
+
+    # Bytes & ByteBuf boundary safety
+    b = bytes.alloc(4)
+    b[0] = 65
+    b[3] = 90
+    assertEq(b[0], 65)
+    assertEq(b[3], 90)
+    bErr = 0
+    try { _ = b.get(-1) } catch e { bErr += 1 }
+    try { _ = b.get(4) } catch e { bErr += 1 }
+    try { b.set(-1, 1) } catch e { bErr += 1 }
+    try { b.set(4, 1) } catch e { bErr += 1 }
+    assertEq(bErr, 4)
+
+    bb = ByteBuf(2)
+    for i in range(64) { bb.push(i & 255) }
+    outB = bb.toBytes()
+    assertEq(outB.len(), 64)
+    assertEq(outB.get(0), 0)
+    assertEq(outB.get(63), 63)
+}
+
+test "adversarial bounds: file.read exact length (no heap leak), regex REG_NOTBOL, deep JSON, corrupt compress" {
+    # file.read(4096) on a 5-byte file must return len == 5, NEVER 4096 uninitialized heap bytes
+    td = file.tempDir().replace("\\", "/")
+    fp = td + "/up_adv_shortread_" + str(os.pid()) + ".txt"
+    file.writeAll(fp, "hello")
+    f = file.open(fp, "r")
+    chunk = f.read(4096)
+    assertEq(len(chunk), 5)
+    assertEq(chunk, "hello")
+    assertEq(f.read(0), "")
+    assertEq(f.read(-100), "")
+    file.remove(fp)
+
+    # Regex REG_NOTBOL: `^a` matches ONLY at offset 0
+    reCaret = regex.compile("^a")
+    assertTrue(reCaret.isValid())
+    assertEq(reCaret.count("aaa"), 1)
+    assertEq(reCaret.replaceAll("aaa", "X"), "Xaa")
+    assertEq(reCaret.count("baa"), 0)
+
+    # Invalid regex patterns must fail cleanly (isValid == false, no crash)
+    badPats = ["[unclosed", "(abc", "*bad", "(?P<bad"]
+    for i in range(len(badPats)) {
+        reB = regex.compile(badPats[i])
+        assertFalse(reB.isValid())
+        assertFalse(reB.isMatch("abc"))
+        assertEq(reB.count("abc"), 0)
+    }
+
+    # Deeply nested JSON (600 levels > 512 limit) must fail cleanly without stack overflow
+    sbJ = StrBuf()
+    for i in range(600) { sbJ.append("[") }
+    sbJ.append("1")
+    for i in range(600) { sbJ.append("]") }
+    jDeep = json.parse(sbJ.str())
+    assertFalse(jDeep.isValid())
+
+    # Corrupt compressed streams across all codecs must throw cleanly (never crash or OOB)
+    corruptPayloads = [
+        bytes.fromStr(""),
+        bytes.fromStr("not-valid-header"),
+        bytes.fromStr("\x1f\x8b\x08\x00\x00\x00\x00\x00"),
+        bytes.fromStr("\x78\x9c\xff\xff\xff\xff"),
+        bytes.fromStr("\x28\xb5\x2f\xfd\xff\xff\xff"),
+    ]
+    for i in range(len(corruptPayloads)) {
+        cp = corruptPayloads[i]
+        cBad = 0
+        try { _ = compress.gzipDecompress(cp) } catch e { cBad += 1 }
+        try { _ = compress.zlibDecompress(cp) } catch e { cBad += 1 }
+        try { _ = compress.zstdDecompress(cp) } catch e { cBad += 1 }
+        try { _ = compress.lz4FrameDecompress(cp) } catch e { cBad += 1 }
+        assertGe(cBad, 3)
+    }
+}

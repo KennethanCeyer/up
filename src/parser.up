@@ -242,7 +242,50 @@ class Parser {
             this.toks[this.pos] = Tok(TokKind.Shr, ">>", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
             return
         }
+        if t.kind == TokKind.Ge {
+            this.gtLogPos.push(this.pos)
+            this.gtLogTok.push(t)
+            this.toks[this.pos] = Tok(TokKind.Assign, "=", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
+            return
+        }
+        if t.kind == TokKind.ShrAssign {
+            this.gtLogPos.push(this.pos)
+            this.gtLogTok.push(t)
+            this.toks[this.pos] = Tok(TokKind.Ge, ">=", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
+            return
+        }
+        if t.kind == TokKind.UshrAssign {
+            this.gtLogPos.push(this.pos)
+            this.gtLogTok.push(t)
+            this.toks[this.pos] = Tok(TokKind.ShrAssign, ">>=", t.line, t.col + 1, t.startByte + 1, t.endByte, t.file)
+            return
+        }
         this.addErr("E_PARSE", "expected '>', got '" + t.val + "'", "", t)
+    }
+
+    func typeRefsIdent(ty: str, name: str) -> bool {
+        if ty == name { return true }
+        nl = len(name)
+        tl = len(ty)
+        if nl == 0 || tl < nl { return false }
+        i = 0
+        while i + nl <= tl {
+            if ty.slice(i, i + nl) == name {
+                leftOk = (i == 0)
+                if !leftOk {
+                    lb = ty.byteAt(i - 1)
+                    leftOk = !((lb >= 65 && lb <= 90) || (lb >= 97 && lb <= 122) || (lb >= 48 && lb <= 57) || lb == 95)
+                }
+                rightOk = (i + nl == tl)
+                if !rightOk {
+                    rb = ty.byteAt(i + nl)
+                    rightOk = !((rb >= 65 && rb <= 90) || (rb >= 97 && rb <= 122) || (rb >= 48 && rb <= 57) || rb == 95)
+                }
+                if leftOk && rightOk { return true }
+            }
+            i += 1
+        }
+        return false
     }
 
     func strGt(a: str, b: str) -> bool {
@@ -472,10 +515,26 @@ class Parser {
         return name
     }
 
+    func isModuleSegTok(t: Tok) -> bool {
+        if t.kind == TokKind.Ident { return true }
+        if t.kind == TokKind.KwFrom || t.kind == TokKind.KwImport || t.kind == TokKind.EOF { return false }
+        if len(t.val) == 0 { return false }
+        b = t.val.byteAt(0)
+        return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    }
+
     func parseDottedPath() -> str {
+        if !this.isModuleSegTok(this.cur()) {
+            this.addErr("E_PARSE", "expected module path identifier", "provide a valid module name in import path", this.cur())
+            return ""
+        }
         p = this.adv().val
         while this.cur().kind == TokKind.Dot {
             this.adv()
+            if !this.isModuleSegTok(this.cur()) {
+                this.addErr("E_PARSE", "expected identifier after '.' in module path", "provide a valid module segment after '.'", this.cur())
+                break
+            }
             p = p + "/" + this.adv().val
         }
         return p
@@ -746,7 +805,17 @@ class Parser {
                         isSide = true
                         this.adv()
                     }
-                    fid = this.parseFunc("")
+                    isCExtern = false
+                    for ai in range(len(declAnns)) {
+                        if this.nodes[declAnns[ai]].s1 == "c.extern" { isCExtern = true }
+                    }
+                    fid = this.parseFuncEx("", false)
+                    if isCExtern && len(this.errs) > 0 && this.nodes[fid].a == -1 {
+                        if this.errs[len(this.errs) - 1].contains("expected '{' or '=>' for function body") {
+                            this.errs.pop()
+                            if len(this.diags) > 0 { this.diags.pop() }
+                        }
+                    }
                     if isSide {
                         this.nodes[fid].i1 = 2
                     }
@@ -786,12 +855,12 @@ class Parser {
                     }
                     if aliasName != "" {
                         if !isUnion {
-                            isCycle = firstTy == aliasName
+                            isCycle = this.typeRefsIdent(firstTy, aliasName)
                             curT = firstTy
                             steps = 0
                             while !isCycle && steps < 32 && this.typeAliases.has(curT) {
                                 curT = this.typeAliases[curT]
-                                if curT == aliasName { isCycle = true }
+                                if this.typeRefsIdent(curT, aliasName) { isCycle = true }
                                 steps += 1
                             }
                             if isCycle {
@@ -801,8 +870,12 @@ class Parser {
                                 this.typeAliasFiles[aliasName] = aliasTok.file
                             }
                         } else {
-                            this.unionTypes[aliasName] = unionParts
-                            this.typeAliasFiles[aliasName] = aliasTok.file
+                            if this.typeRefsIdent(unionParts, aliasName) {
+                                this.addErr("E_TYPE_CYCLE", "cyclic type alias involving '" + aliasName + "'", "break the cycle so the union type resolves to concrete types", aliasTok)
+                            } else {
+                                this.unionTypes[aliasName] = unionParts
+                                this.typeAliasFiles[aliasName] = aliasTok.file
+                            }
                         }
                     }
                 }
@@ -1263,6 +1336,8 @@ class Parser {
         }
         if this.cur().kind == TokKind.LBrace {
             this.nodes[fid].a = this.parseBlock(0)
+        } else {
+            this.addErr("E_PARSE", "expected '{' or '=>' for function body", "add a `{ ... }` block or `=> expr` body to the function declaration", this.cur())
         }
         return fid
     }
@@ -1702,6 +1777,7 @@ class Parser {
                 iid = this.addNode(NodeKind.IndexAssign, "", "", op, ln.a, ln.b, rhs, t.line, t.file)
                 return this.setSpan(iid, t)
             }
+            this.addErr("E_PARSE", "invalid assignment target", "only variables, fields, and index expressions can be assigned to", t)
         }
         return this.addNode(NodeKind.ExprStmt, "", "", 0, lhs, -1, -1, t.line, t.file)
     }
@@ -2344,6 +2420,7 @@ class Parser {
             this.inCondHeader = false
             midM = this.addNode(NodeKind.MatchExpr, "", "", 0, subj, -1, -1, t.line, t.file)
             while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+                beforeMatchPos = this.pos
                 this.skipSemi()
                 if this.cur().kind == TokKind.RBrace { break }
                 atM = this.cur()
@@ -2396,6 +2473,7 @@ class Parser {
                 this.pushKid(midM, armM)
                 if this.cur().kind == TokKind.Comma { this.adv() }
                 this.skipSemi()
+                if this.pos == beforeMatchPos { this.adv() }
             }
             this.expect(TokKind.RBrace)
             this.inCondHeader = prevCondM
@@ -2640,6 +2718,7 @@ class Parser {
             savePos = this.pos
             saveErrLen = len(this.errs)
             saveDiagLen = len(this.diags)
+            saveGtLen = len(this.gtLogPos)
             this.adv()
             lamOk = true
             lNames = List<str>()
@@ -2682,6 +2761,7 @@ class Parser {
             }
             # Not a lambda — restore and parse as parenthesized expression or tuple literal
             this.pos = savePos
+            this.restoreGtLog(saveGtLen)
             while len(this.errs) > saveErrLen { this.errs.pop() }
             while len(this.diags) > saveDiagLen { this.diags.pop() }
             this.adv()

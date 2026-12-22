@@ -6,12 +6,16 @@ import TypeChecker from types
 import thSubTypeStr, upIsIntType, upIsFloatType from type_helpers
 
 func tcResolveAssocType(tc: TypeChecker, ty: str) -> str {
-    if ty == "" || !ty.contains(".") { return ty }
+    return tcResolveAssocTypeD(tc, ty, 0)
+}
+
+func tcResolveAssocTypeD(tc: TypeChecker, ty: str, depth: int) -> str {
+    if depth > 32 || ty == "" || !ty.contains(".") { return ty }
     if ty.endsWith("?") {
-        return tcResolveAssocType(tc, ty.slice(0, len(ty) - 1)) + "?"
+        return tcResolveAssocTypeD(tc, ty.slice(0, len(ty) - 1), depth + 1) + "?"
     }
     if ty.startsWith("frozen ") {
-        return "frozen " + tcResolveAssocType(tc, ty.slice(7, len(ty)))
+        return "frozen " + tcResolveAssocTypeD(tc, ty.slice(7, len(ty)), depth + 1)
     }
     lt = ty.indexOf("<")
     if lt > 0 && ty.endsWith(">") {
@@ -23,7 +27,7 @@ func tcResolveAssocType(tc: TypeChecker, ty: str) -> str {
         sb.append("<")
         for i in range(len(parts)) {
             if i > 0 { sb.append(",") }
-            sb.append(tcResolveAssocType(tc, parts[i].trim()))
+            sb.append(tcResolveAssocTypeD(tc, parts[i].trim(), depth + 1))
         }
         sb.append(">")
         return sb.str()
@@ -34,14 +38,14 @@ func tcResolveAssocType(tc: TypeChecker, ty: str) -> str {
         rhs = ty.slice(dot + 1, len(ty))
         cls = tc.resolveCls(lhs)
         if tc.p.classAssocTypes.has(cls) && tc.p.classAssocTypes[cls].has(rhs) {
-            return tcResolveAssocType(tc, tc.p.classAssocTypes[cls][rhs])
+            return tcResolveAssocTypeD(tc, tc.p.classAssocTypes[cls][rhs], depth + 1)
         }
         # Also walk superclass chain for inherited associated type bindings
         cur = cls
         steps = 0
-        while cur != "" && steps < 16 {
+        while cur != "" && steps < 64 {
             if tc.p.classAssocTypes.has(cur) && tc.p.classAssocTypes[cur].has(rhs) {
-                return tcResolveAssocType(tc, tc.p.classAssocTypes[cur][rhs])
+                return tcResolveAssocTypeD(tc, tc.p.classAssocTypes[cur][rhs], depth + 1)
             }
             if !tc.clsParents.has(cur) { break }
             cur = tc.clsParents[cur]
@@ -90,7 +94,7 @@ func tcCloneNodeWithSub(tc: TypeChecker, nid: int, sub: Map<str, str>) -> int {
     orig = tc.p.nodes[nid]
     newS1 = orig.s1
     newS2 = orig.s2
-    if orig.kind == NodeKind.FuncDecl || orig.kind == NodeKind.VarAssign || orig.kind == NodeKind.Lambda {
+    if orig.kind == NodeKind.FuncDecl || orig.kind == NodeKind.ClassDecl || orig.kind == NodeKind.VarAssign || orig.kind == NodeKind.Lambda {
         newS2 = tcSubTypeStr(tc, orig.s2, sub)
     } else if orig.kind == NodeKind.CastExpr || orig.kind == NodeKind.IsExpr {
         newS1 = tcSubTypeStr(tc, orig.s1, sub)
@@ -207,6 +211,10 @@ func tcInstantiateGenericFunc(tc: TypeChecker, baseName: str, rawTargs: List<str
     }
     tcCheckGenericBounds(tc, baseName, tparams, targs, sub, tc.p.genericFuncBounds, "", nd)
     if tc.monoFuncs.has(mangled) { return mangled }
+    if len(mangled) > 200 || len(tc.monoFuncs) >= 256 {
+        tc.addErrNode("E_GENERIC_RECURSION", "generic instantiation limit exceeded for function '" + baseName + "'", "break unbounded polymorphic recursion in generic type arguments", nd)
+        return baseName
+    }
     tc.monoFuncs[mangled] = 1
     tmplId = tc.genFuncNodeIds[baseName]
     newFid = tcCloneNodeWithSub(tc, tmplId, sub)
@@ -257,6 +265,10 @@ func tcInstantiateGenericClass(tc: TypeChecker, baseName: str, rawTargs: List<st
         tc.monoClsMap[rawKey] = tc.monoClsMap[fullKey]
         return tc.monoClsMap[fullKey]
     }
+    if len(mangled) > 200 || len(tc.monoClsMap) >= 512 {
+        tc.addErrNode("E_GENERIC_RECURSION", "generic instantiation limit exceeded for class '" + baseName + "'", "break unbounded recursive generic class instantiation", nd)
+        return baseName
+    }
     tc.monoClsMap[fullKey] = mangled
     tc.monoClsMap[rawKey] = mangled
     if tc.upqueryProviders.has(baseName) && len(targs) >= 1 {
@@ -278,12 +290,36 @@ func tcInstantiateGenericClass(tc: TypeChecker, baseName: str, rawTargs: List<st
     newCid = tcCloneNodeWithSub(tc, tmplCid, sub)
     cn = tc.p.nodes[newCid]
     cn.s1 = mangled
+    if cn.s2 != "" {
+        cn.s2 = tc.resolveCls(cn.s2)
+    }
     tc.p.classes.push(newCid)
     newTid = len(tc.p.classes)
     tc.clsIds[mangled] = newTid
     tc.clsParents[mangled] = cn.s2
-    tc.clsFields[mangled] = cn.slist
-    tc.clsFtypes[mangled] = cn.tlist
+    flatNamesG = List<str>()
+    flatTypesG = List<str>()
+    seenFG = Map<str, int>()
+    if cn.s2 != "" && tc.clsFields.has(cn.s2) {
+        pFl = tc.clsFields[cn.s2]
+        pFt = tc.clsFtypes[cn.s2]
+        for pfi in range(len(pFl)) {
+            seenFG[pFl[pfi]] = 1
+            flatNamesG.push(pFl[pfi])
+            flatTypesG.push(pFt[pfi])
+        }
+    }
+    for sfi in range(len(cn.slist)) {
+        if !seenFG.has(cn.slist[sfi]) {
+            seenFG[cn.slist[sfi]] = 1
+            flatNamesG.push(cn.slist[sfi])
+            flatTypesG.push(cn.tlist[sfi])
+        }
+    }
+    cn.slist = flatNamesG
+    cn.tlist = flatTypesG
+    tc.clsFields[mangled] = flatNamesG
+    tc.clsFtypes[mangled] = flatTypesG
     if tc.p.classFieldDefaults.has(baseName) {
         bdefs = tc.p.classFieldDefaults[baseName]
         mdefs = List<int>()

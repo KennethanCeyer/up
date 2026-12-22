@@ -3674,10 +3674,22 @@ fail:
 define internal i32 @up_handle_type_id(i64 %h) inlinehint nounwind {
 entry:
   %is0 = icmp eq i64 %h, 0
-  br i1 %is0, label %ret0, label %ok
-ok:
+  br i1 %is0, label %ret0, label %chk_bounds
+chk_bounds:
   %idx = trunc i64 %h to i32
+  %gen64 = lshr i64 %h, 32
+  %gen = trunc i64 %gen64 to i32
+  %cnt = load i32, ptr @up_g_slot_count, !tbaa !14
+  %idx_m1 = sub i32 %idx, 1
+  %oob = icmp uge i32 %idx_m1, %cnt
+  br i1 %oob, label %ret0, label %chk_gen
+chk_gen:
   %s = call ptr @up_slot_ptr(i32 %idx)
+  %gn_p = getelementptr %UpSlot, ptr %s, i32 0, i32 2
+  %sg = load i32, ptr %gn_p, !tbaa !14
+  %alive = icmp eq i32 %sg, %gen
+  br i1 %alive, label %ok, label %ret0
+ok:
   %tid_p = getelementptr %UpSlot, ptr %s, i32 0, i32 5
   %tid16 = load i16, ptr %tid_p
   %tid = zext i16 %tid16 to i32
@@ -4936,7 +4948,7 @@ entry:
   %z = icmp eq i64 %b, 0
   br i1 %z, label %err0, label %chk_ovf
 err0:
-  call void @up_fail(ptr @.rt_err_div0, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_div0, i32 %line, i32 %col)
   unreachable
 chk_ovf:
   %is_min = icmp eq i64 %a, -9223372036854775808
@@ -4955,7 +4967,7 @@ entry:
   %z = icmp eq i64 %b, 0
   br i1 %z, label %err0, label %chk_ovf
 err0:
-  call void @up_fail(ptr @.rt_err_mod0, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_mod0, i32 %line, i32 %col)
   unreachable
 chk_ovf:
   %is_min = icmp eq i64 %a, -9223372036854775808
@@ -5239,7 +5251,7 @@ entry:
   %neg = icmp slt i64 %count, 0
   br i1 %neg, label %err, label %alloc_hdr
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 alloc_hdr:
   %sz_p = getelementptr %UpList, ptr null, i32 1
@@ -5328,7 +5340,7 @@ entry:
   %oob = icmp uge i64 %idx, %len
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -5346,7 +5358,7 @@ entry:
   %oob = call i1 @llvm.expect.i1(i1 %oob0, i1 false)
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %ep = getelementptr inbounds i64, ptr %data, i64 %idx
@@ -5362,7 +5374,7 @@ entry:
   %oob = call i1 @llvm.expect.i1(i1 %oob0, i1 false)
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -5439,7 +5451,7 @@ cont:
   %empty = icmp eq i64 %len, 0
   br i1 %empty, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_pop_empty, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_pop_empty, i32 %line, i32 %col)
   unreachable
 ok:
   %nlen = sub i64 %len, 1
@@ -5570,7 +5582,7 @@ fill:
   %odata = load ptr, ptr %odp
   %chunk_bytes = mul i64 %len, %esz
   %is_h = icmp eq i8 %ek, 1
-  br i1 %is_h, label %mark_h_loop, label %copy_loop
+  br i1 %is_h, label %mark_h_loop, label %chk_s
 mark_h_loop:
   %hi = phi i64 [ 0, %fill ], [ %hi_n, %mark_h_body ]
   %hd = icmp uge i64 %hi, %len
@@ -5579,10 +5591,25 @@ mark_h_body:
   %hp = getelementptr i64, ptr %data, i64 %hi
   %hv = load i64, ptr %hp
   call void @up_mark_shared(i64 %hv)
+  call void @up_promote(i64 %hv, i32 %sc)
   %hi_n = add i64 %hi, 1
   br label %mark_h_loop
+chk_s:
+  %is_s = icmp eq i8 %ek, 2
+  br i1 %is_s, label %mark_s_loop, label %copy_loop
+mark_s_loop:
+  %si = phi i64 [ 0, %chk_s ], [ %si_n, %mark_s_body ]
+  %sd = icmp uge i64 %si, %len
+  br i1 %sd, label %copy_loop, label %mark_s_body
+mark_s_body:
+  %sp_p = getelementptr ptr, ptr %data, i64 %si
+  %sp = load ptr, ptr %sp_p
+  call void @up_str_mark_shared(ptr %sp)
+  call void @up_str_promote(ptr %sp, i32 %sc)
+  %si_n = add i64 %si, 1
+  br label %mark_s_loop
 copy_loop:
-  %ci = phi i64 [ 0, %fill ], [ 0, %mark_h_loop ], [ %ci_n, %copy_body ]
+  %ci = phi i64 [ 0, %chk_s ], [ 0, %mark_h_loop ], [ 0, %mark_s_loop ], [ %ci_n, %copy_body ]
   %cd = icmp uge i64 %ci, %cnt
   br i1 %cd, label %done, label %copy_body
 copy_body:
@@ -6195,7 +6222,7 @@ entry:
   %emp = icmp eq i64 %len, 0
   br i1 %emp, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6211,7 +6238,7 @@ entry:
   %emp = icmp eq i64 %len, 0
   br i1 %emp, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6242,7 +6269,7 @@ chk_bounds:
   %oob = or i1 %neg, %gt
   br i1 %oob, label %err_oob, label %do_ins
 err_oob:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 do_ins:
   %end_slot = call ptr @up_list_push_slot(i64 %h, i32 %line, i32 %col)
@@ -6282,7 +6309,7 @@ chk_bounds:
   %oob = or i1 %neg, %ge
   br i1 %oob, label %err_oob, label %do_rem
 err_oob:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 do_rem:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6350,7 +6377,7 @@ chk_bounds:
   %oob = or i1 %neg, %ge
   br i1 %oob, label %err_oob, label %do_rem
 err_oob:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 do_rem:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6983,7 +7010,7 @@ entry:
   %emp = icmp eq i64 %len, 0
   br i1 %emp, label %err, label %init
 err:
-  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
   unreachable
 init:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -7014,7 +7041,7 @@ entry:
   %emp = icmp eq i64 %len, 0
   br i1 %emp, label %err, label %init
 err:
-  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
   unreachable
 init:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -7045,7 +7072,7 @@ entry:
   %emp = icmp eq i64 %len, 0
   br i1 %emp, label %err, label %init
 err:
-  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
   unreachable
 init:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -7076,7 +7103,7 @@ entry:
   %emp = icmp eq i64 %len, 0
   br i1 %emp, label %err, label %init
 err:
-  call void @up_fail(ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
   unreachable
 init:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -7465,7 +7492,7 @@ entry:
   %oob = icmp uge i64 %idx, %len
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %ep = getelementptr i8, ptr %s, i64 %idx
@@ -7524,7 +7551,7 @@ chk_n:
   %oob_n = icmp sgt i64 %n, %rem
   br i1 %oob_n, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -7552,7 +7579,7 @@ chk_n:
   %oob_n = icmp sgt i64 %n, %rem
   br i1 %oob_n, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %ptr = getelementptr i8, ptr %s, i64 %off
@@ -7576,7 +7603,7 @@ chk_n:
   %oob_n = icmp sgt i64 %n, %rem
   br i1 %oob_n, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %boff = mul i64 %off, %esz
@@ -7592,7 +7619,7 @@ entry:
   %oob = icmp uge i64 %idx, %len
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %base = extractvalue %UpSpan %sp, 0
@@ -7606,7 +7633,7 @@ entry:
   %oob = icmp uge i64 %idx, %len
   br i1 %oob, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %base = extractvalue %UpSpan %sp, 0
@@ -7897,7 +7924,7 @@ entry:
   %z = icmp eq i64 %b, 0
   br i1 %z, label %err, label %chk_ovf
 err:
-  call void @up_fail(ptr @.rt_err_div0, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_div0, i32 %line, i32 %col)
   unreachable
 chk_ovf:
   %is_min = icmp eq i64 %a, -9223372036854775808
@@ -7935,7 +7962,7 @@ entry:
   %z = icmp eq i64 %b, 0
   br i1 %z, label %err, label %chk_ovf
 err:
-  call void @up_fail(ptr @.rt_err_div0, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_div0, i32 %line, i32 %col)
   unreachable
 chk_ovf:
   %is_min = icmp eq i64 %a, -9223372036854775808
