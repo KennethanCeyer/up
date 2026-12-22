@@ -10,6 +10,9 @@ declare void @_exit(i32) noreturn
 @.ext_tpool_name  = private unnamed_addr constant [9 x i8] c"FlowPool\00", align 1
 @.ext_ppool_name  = private unnamed_addr constant [12 x i8] c"ProcessPool\00", align 1
 @.ext_watch_name  = private unnamed_addr constant [6 x i8] c"Watch\00", align 1
+@.ext_ppool_err   = private unnamed_addr constant [29 x i8] c"ProcessPool worker failed\00\00\00\00", align 1
+@.ext_watch_err   = private unnamed_addr constant [38 x i8] c"Watch re-entrancy depth exceeded (64)\00", align 1
+@up_g_watch_depth = internal thread_local global i32 0, align 4
 
 ; === OS Event Scheduler (Linux epoll, typeID 2147483619) ===
 ; Packed epoll_event on x86_64 Linux: { i32 events, i64 data } = 12 bytes
@@ -247,13 +250,15 @@ ret_f:
 
 ; === FlowPool (fixed-worker upflow pool with atomic work-stealing, typeID 2147483618) ===
 %UpFlowPool = type { i64 }
-; %UpTPoolJob = { ptr in_data, ptr out_data, i64 len, i64 in_esz, i64 out_esz, ptr fn_ptr, i64 next_idx, i8 is_foreach }
-%UpTPoolJob = type { ptr, ptr, i64, i64, i64, ptr, i64, i8 }
+; %UpTPoolJob = { ptr in_data, ptr out_data, i64 len, i64 in_esz, i64 out_esz, ptr fn_ptr, i64 next_idx, i8 is_foreach, i32 err_flag, i64 err_code, ptr err_msg }
+%UpTPoolJob = type { ptr, ptr, i64, i64, i64, ptr, i64, i8, i32, i64, ptr }
 
 define internal i64 @up_tpool_new(i64 %workers) {
 entry:
   %le0 = icmp sle i64 %workers, 0
-  %w = select i1 %le0, i64 1, i64 %workers
+  %w0 = select i1 %le0, i64 1, i64 %workers
+  %gt_max = icmp sgt i64 %w0, 256
+  %w = select i1 %gt_max, i64 256, i64 %w0
   %sc = call i32 @up_scope_current()
   %h = call i64 @up_alloc(i32 %sc, i32 2147483618, ptr @.ext_tpool_name, i64 8, ptr null, ptr null, i32 0, i32 0)
   %p = call ptr @up_deref(i64 %h, i32 2147483618, i32 0, i32 0)
@@ -312,8 +317,34 @@ ld8:
   br label %invoke
 invoke:
   %arg = phi i64 [ %a1, %ld1 ], [ %a8, %ld8 ]
+  %jb = call ptr @up_try_push()
+  %sj = call i32 @_setjmp(ptr %jb) returns_twice
+  %caught = icmp ne i32 %sj, 0
+  br i1 %caught, label %on_err, label %do_call
+do_call:
   %res = call i64 %fn(i64 %arg)
+  call void @up_try_pop()
   br i1 %fe_bool, label %loop, label %store_out
+on_err:
+  %efp = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 8
+  %prev_ef = atomicrmw xchg ptr %efp, i32 1 seq_cst, align 4
+  %first_err = icmp eq i32 %prev_ef, 0
+  %ec = load i64, ptr @up_g_exc_code
+  %em = load ptr, ptr @up_g_exc_msg
+  store ptr null, ptr @up_g_exc_msg
+  br i1 %first_err, label %save_err, label %drop_err
+save_err:
+  %ecp = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 9
+  %emp = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 10
+  store i64 %ec, ptr %ecp
+  store ptr %em, ptr %emp
+  br label %finish
+drop_err:
+  %em_nz = icmp ne ptr %em, null
+  br i1 %em_nz, label %free_em, label %finish
+free_em:
+  call void @free(ptr %em)
+  br label %finish
 store_out:
   %ooff = mul i64 %idx, %out_esz
   %op = getelementptr i8, ptr %out_d, i64 %ooff
@@ -359,6 +390,9 @@ run:
   %j5 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 5
   %j6 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 6
   %j7 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 7
+  %j8 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 8
+  %j9 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 9
+  %j10 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 10
   store ptr %in_d, ptr %j0
   store ptr %out_d, ptr %j1
   store i64 %n, ptr %j2
@@ -367,32 +401,61 @@ run:
   store ptr %fn, ptr %j5
   store i64 0, ptr %j6
   store i8 %is_fe, ptr %j7
+  store i32 0, ptr %j8
+  store i64 0, ptr %j9
+  store ptr null, ptr %j10
   %lt = icmp ult i64 %w, %n
   %nw = select i1 %lt, i64 %w, i64 %n
   %tids = call ptr @calloc(i64 %nw, i64 8)
   br label %spawn_loop
 spawn_loop:
-  %si = phi i64 [ 0, %run ], [ %si_n, %spawn_body ]
+  %si = phi i64 [ 0, %run ], [ %si_n, %spawn_next ]
   %sdone = icmp uge i64 %si, %nw
   br i1 %sdone, label %join_loop, label %spawn_body
 spawn_body:
   %tp = getelementptr i64, ptr %tids, i64 %si
   %rc = call i32 @pthread_create(ptr %tp, ptr null, ptr @up_tpool_worker_fn, ptr %job)
+  %cr_fail = icmp ne i32 %rc, 0
+  br i1 %cr_fail, label %spawn_zero, label %spawn_next
+spawn_zero:
+  store i64 0, ptr %tp
+  br label %spawn_next
+spawn_next:
   %si_n = add i64 %si, 1
   br label %spawn_loop
 join_loop:
-  %ji = phi i64 [ 0, %spawn_loop ], [ %ji_n, %join_body ]
+  %ji = phi i64 [ 0, %spawn_loop ], [ %ji_n, %join_next ]
   %jdone = icmp uge i64 %ji, %nw
   br i1 %jdone, label %cleanup, label %join_body
 join_body:
   %jp = getelementptr i64, ptr %tids, i64 %ji
   %tid = load i64, ptr %jp
+  %tid_ok = icmp ne i64 %tid, 0
+  br i1 %tid_ok, label %do_join, label %join_next
+do_join:
   %jrc = call i32 @pthread_join(i64 %tid, ptr null)
+  br label %join_next
+join_next:
   %ji_n = add i64 %ji, 1
   br label %join_loop
 cleanup:
   call void @free(ptr %tids)
-  br label %ret_out
+  %had_ef = load i32, ptr %j8
+  %has_err = icmp ne i32 %had_ef, 0
+  br i1 %has_err, label %rethrow_worker, label %ret_out
+rethrow_worker:
+  %wec = load i64, ptr %j9
+  %wem = load ptr, ptr %j10
+  %wem_null = icmp eq ptr %wem, null
+  %wmsg_src = select i1 %wem_null, ptr @.rt_str_empty, ptr %wem
+  %wmsg_cp = call ptr @up_str_copy_scope(ptr %wmsg_src, i64 -1)
+  br i1 %wem_null, label %do_wthrow, label %free_wem
+free_wem:
+  call void @free(ptr %wem)
+  br label %do_wthrow
+do_wthrow:
+  call void @up_throw_code_msg(i64 %wec, ptr %wmsg_cp, i32 0, i32 0)
+  unreachable
 ret_out:
   ret i64 %out_h
 }
@@ -401,7 +464,9 @@ ret_out:
 define internal i64 @up_ppool_new(i64 %workers) {
 entry:
   %le0 = icmp sle i64 %workers, 0
-  %w = select i1 %le0, i64 1, i64 %workers
+  %w0 = select i1 %le0, i64 1, i64 %workers
+  %gt_max = icmp sgt i64 %w0, 64
+  %w = select i1 %gt_max, i64 64, i64 %w0
   %sc = call i32 @up_scope_current()
   %h = call i64 @up_alloc(i32 %sc, i32 2147483617, ptr @.ext_ppool_name, i64 8, ptr null, ptr null, i32 0, i32 0)
   %p = call ptr @up_deref(i64 %h, i32 2147483617, i32 0, i32 0)
@@ -455,11 +520,27 @@ fork_loop:
   br i1 %fdone, label %collect_loop, label %fork_body
 fork_body:
   %prc = call i32 @pipe(ptr %pfd)
+  %pbad = icmp slt i32 %prc, 0
+  br i1 %pbad, label %parent_fail, label %do_fork
+do_fork:
   %rfd_p = getelementptr [2 x i32], ptr %pfd, i64 0, i64 0
   %wfd_p = getelementptr [2 x i32], ptr %pfd, i64 0, i64 1
   %rfd = load i32, ptr %rfd_p
   %wfd = load i32, ptr %wfd_p
   %pid = call i32 @fork()
+  %fbad = icmp slt i32 %pid, 0
+  br i1 %fbad, label %fork_fail, label %fork_ok
+fork_fail:
+  %cfr = call i32 @close(i32 %rfd)
+  %cfw = call i32 @close(i32 %wfd)
+  br label %parent_fail
+parent_fail:
+  %pp_f = getelementptr i32, ptr %pids, i64 %wi
+  %rp_f = getelementptr i32, ptr %rfds, i64 %wi
+  store i32 -1, ptr %pp_f
+  store i32 -1, ptr %rp_f
+  br label %parent_next
+fork_ok:
   %is_child = icmp eq i32 %pid, 0
   br i1 %is_child, label %child_run, label %parent_rec
 child_run:
@@ -508,6 +589,7 @@ parent_next:
   br label %fork_loop
 collect_loop:
   %ki = phi i64 [ 0, %fork_loop ], [ %ki_n, %collect_done ]
+  %kerr = phi i1 [ false, %fork_loop ], [ %kerr_n, %collect_done ]
   %kdone = icmp uge i64 %ki, %nw
   br i1 %kdone, label %cleanup, label %collect_body
 collect_body:
@@ -518,13 +600,20 @@ collect_body:
   %kend = udiv i64 %ke0, %nw
   %krp = getelementptr i32, ptr %rfds, i64 %ki
   %krfd = load i32, ptr %krp
-  br label %rloop
+  %krfd_bad = icmp slt i32 %krfd, 0
+  br i1 %krfd_bad, label %collect_skip_err, label %rloop
+collect_skip_err:
+  br label %collect_done
 rloop:
   %ri = phi i64 [ %kstart, %collect_body ], [ %ri_n, %rlatch ]
+  %rerr = phi i1 [ %kerr, %collect_body ], [ %rerr_n, %rlatch ]
   %rdone = icmp uge i64 %ri, %kend
   br i1 %rdone, label %collect_done, label %rbody
 rbody:
+  store i64 0, ptr %rbuf
   %rn = call i64 @read(i32 %krfd, ptr %rbuf, i64 8)
+  %short_r = icmp ne i64 %rn, 8
+  %rerr_n = or i1 %rerr, %short_r
   %val = load i64, ptr %rbuf
   %ooff = mul i64 %ri, %out_esz
   %op = getelementptr i8, ptr %out_d, i64 %ooff
@@ -540,16 +629,30 @@ rlatch:
   %ri_n = add i64 %ri, 1
   br label %rloop
 collect_done:
+  %kerr_n = phi i1 [ true, %collect_skip_err ], [ %rerr, %rloop ]
+  %krfd_ok = icmp sge i32 %krfd, 0
+  br i1 %krfd_ok, label %close_krfd, label %chk_wait
+close_krfd:
   %cr2 = call i32 @close(i32 %krfd)
+  br label %chk_wait
+chk_wait:
   %kpp = getelementptr i32, ptr %pids, i64 %ki
   %kpid = load i32, ptr %kpp
+  %kpid_ok = icmp sgt i32 %kpid, 0
+  br i1 %kpid_ok, label %do_wait, label %collect_next
+do_wait:
   %wp = call i32 @waitpid(i32 %kpid, ptr null, i32 0)
+  br label %collect_next
+collect_next:
   %ki_n = add i64 %ki, 1
   br label %collect_loop
 cleanup:
   call void @free(ptr %pids)
   call void @free(ptr %rfds)
-  br label %ret_out
+  br i1 %kerr, label %ppool_throw, label %ret_out
+ppool_throw:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_ppool_err, i32 0, i32 0)
+  unreachable
 ret_out:
   ret i64 %out_h
 }
@@ -599,6 +702,15 @@ entry:
 
 define internal void @up_watch_set(i64 %h, i64 %new_bits) {
 entry:
+  %wd0 = load i32, ptr @up_g_watch_depth
+  %wd_ov = icmp sge i32 %wd0, 64
+  br i1 %wd_ov, label %wd_err, label %wd_ok
+wd_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_watch_err, i32 0, i32 0)
+  unreachable
+wd_ok:
+  %wd1 = add i32 %wd0, 1
+  store i32 %wd1, ptr @up_g_watch_depth
   %w = call ptr @up_deref(i64 %h, i32 2147483616, i32 0, i32 0)
   %old = load i64, ptr %w
   store i64 %new_bits, ptr %w
@@ -607,7 +719,7 @@ entry:
   %n_init = load i64, ptr %lp
   br label %loop
 loop:
-  %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
+  %i = phi i64 [ 0, %wd_ok ], [ %i_n, %latch ]
   %cur_n = load i64, ptr %lp
   %lim = select i1 false, i64 %n_init, i64 %cur_n
   %min_cond = icmp ult i64 %n_init, %cur_n
@@ -624,18 +736,30 @@ dispatch:
   %ap = getelementptr %UpWatchSub, ptr %ent, i32 0, i32 1
   %fn = load ptr, ptr %fp
   %ar = load i8, ptr %ap
+  %jb = call ptr @up_try_push()
+  %sj = call i32 @_setjmp(ptr %jb) returns_twice
+  %caught = icmp ne i32 %sj, 0
+  br i1 %caught, label %sub_err, label %do_sub
+do_sub:
   %is2 = icmp eq i8 %ar, 2
   br i1 %is2, label %call2, label %call1
 call1:
   call void %fn(i64 %new_bits)
+  call void @up_try_pop()
   br label %latch
 call2:
   call void %fn(i64 %old, i64 %new_bits)
+  call void @up_try_pop()
   br label %latch
+sub_err:
+  store i32 %wd0, ptr @up_g_watch_depth
+  call void @up_exc_rethrow(i32 0, i32 0)
+  unreachable
 latch:
   %i_n = add i64 %i, 1
   br label %loop
 done:
+  store i32 %wd0, ptr @up_g_watch_depth
   ret void
 }
 

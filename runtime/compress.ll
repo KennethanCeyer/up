@@ -3094,7 +3094,12 @@ define internal i32 @up_comp_int_lz4_decompress_raw(ptr %0, i64 %1, ptr nocaptur
   br label %124
 
 23:                                               ; preds = %19
-  %24 = tail call i32 @up_comp_int_db_reserve(ptr %2, i64 %17)
+  %lz4_in_cap0 = mul i64 %1, 256
+  %lz4_in_small = icmp ult i64 %lz4_in_cap0, 65536
+  %lz4_in_cap = select i1 %lz4_in_small, i64 65536, i64 %lz4_in_cap0
+  %lz4_too_big = icmp ugt i64 %17, %lz4_in_cap
+  %lz4_init_cap = select i1 %lz4_too_big, i64 %lz4_in_cap, i64 %17
+  %24 = tail call i32 @up_comp_int_db_reserve(ptr %2, i64 %lz4_init_cap)
   %25 = icmp eq i32 %24, 0
   br i1 %25, label %124, label %26
 

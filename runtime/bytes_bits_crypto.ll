@@ -1288,7 +1288,9 @@ body:
   store i8 %b0, ptr %op0
   %o1 = add i64 %o, 1
   %pad2 = icmp eq i8 %c2, 61
-  br i1 %pad2, label %latch, label %w2
+  br i1 %pad2, label %done_pad2, label %w2
+done_pad2:
+  br label %done
 w2:
   %b1a = lshr i64 %tr, 8
   %b1 = trunc i64 %b1a to i8
@@ -1296,7 +1298,9 @@ w2:
   store i8 %b1, ptr %op1
   %o2 = add i64 %o1, 1
   %pad3 = icmp eq i8 %c3, 61
-  br i1 %pad3, label %latch, label %w3
+  br i1 %pad3, label %done_pad3, label %w3
+done_pad3:
+  br label %done
 w3:
   %b2 = trunc i64 %tr to i8
   %op2 = getelementptr i8, ptr %out, i64 %o2
@@ -1304,11 +1308,12 @@ w3:
   %o3 = add i64 %o2, 1
   br label %latch
 latch:
-  %o_n = phi i64 [ %o1, %body ], [ %o2, %w2 ], [ %o3, %w3 ]
+  %o_n = phi i64 [ %o3, %w3 ]
   %i_n = add i64 %i, 4
   br label %loop
 done:
-  %zp = getelementptr i8, ptr %out, i64 %o
+  %o_fin = phi i64 [ %o, %loop ], [ %o1, %done_pad2 ], [ %o2, %done_pad3 ]
+  %zp = getelementptr i8, ptr %out, i64 %o_fin
   store i8 0, ptr %zp
   ret ptr %out
 }
@@ -1323,16 +1328,21 @@ done:
 define internal ptr @up_crypto_random_hex(i64 %n_in) {
 entry:
   %le0 = icmp sle i64 %n_in, 0
-  br i1 %le0, label %ret_emp, label %alloc
+  %gt_cap = icmp sgt i64 %n_in, 16777216
+  %bad_n = or i1 %le0, %gt_cap
+  br i1 %bad_n, label %ret_emp, label %alloc
 ret_emp:
   ret ptr @.rt_str_empty
 alloc:
   %buf = call ptr @calloc(i64 %n_in, i64 1)
+  %buf_null = icmp eq ptr %buf, null
+  br i1 %buf_null, label %ret_emp, label %open_urand
+open_urand:
   %fd = call i32 (ptr, i32, ...) @open(ptr @.ext_urandom, i32 0, i32 0)
   %ok = icmp sge i32 %fd, 0
   br i1 %ok, label %rd_loop, label %fb_init
 rd_loop:
-  %off = phi i64 [ 0, %alloc ], [ %off2, %rd_cont ]
+  %off = phi i64 [ 0, %open_urand ], [ %off2, %rd_cont ]
   %rd_done = icmp uge i64 %off, %n_in
   br i1 %rd_done, label %rd_close, label %rd_step
 rd_step:

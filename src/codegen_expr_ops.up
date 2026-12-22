@@ -1248,6 +1248,27 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
         if isDstU64 {
             cg.emit(geMin + " = fcmp oge double " + v + ", 0.0")
             cg.emit(ltMax + " = fcmp olt double " + v + ", 18446744073709551616.0")
+        } else if dstBase == "uint8" || dstBase == "byte" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", 0.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 256.0")
+        } else if dstBase == "int8" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", -128.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 128.0")
+        } else if dstBase == "uint16" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", 0.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 65536.0")
+        } else if dstBase == "int16" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", -32768.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 32768.0")
+        } else if dstBase == "uint32" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", 0.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 4294967296.0")
+        } else if dstBase == "int32" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", -2147483648.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 2147483648.0")
+        } else if dstBase == "uint4" {
+            cg.emit(geMin + " = fcmp oge double " + v + ", 0.0")
+            cg.emit(ltMax + " = fcmp olt double " + v + ", 16.0")
         } else {
             cg.emit(geMin + " = fcmp oge double " + v + ", -9223372036854775808.0")
             cg.emit(ltMax + " = fcmp olt double " + v + ", 9223372036854775808.0")
@@ -1413,8 +1434,31 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
         }
         iv = cg.nextTmp()
         cg.emit(iv + " = load i64, ptr " + resP)
-        ok = cg.nextTmp()
-        cg.emit(ok + " = load i1, ptr " + okP)
+        okRaw = cg.nextTmp()
+        cg.emit(okRaw + " = load i1, ptr " + okP)
+        ok = okRaw
+        # Validate exact integer width bounds so `"300" as? uint8` / `"-1" as? uint8` return nil rather than truncating
+        wLo = 0
+        wHi = 0
+        chkW = false
+        if dstBase == "uint8" || dstBase == "byte" { wLo = 0; wHi = 255; chkW = true }
+        else if dstBase == "int8" { wLo = -128; wHi = 127; chkW = true }
+        else if dstBase == "uint16" { wLo = 0; wHi = 65535; chkW = true }
+        else if dstBase == "int16" { wLo = -32768; wHi = 32767; chkW = true }
+        else if dstBase == "uint32" { wLo = 0; wHi = 4294967295; chkW = true }
+        else if dstBase == "int32" { wLo = -2147483648; wHi = 2147483647; chkW = true }
+        else if dstBase == "uint4" { wLo = 0; wHi = 15; chkW = true }
+        if chkW {
+            wGe = cg.nextTmp()
+            wLe = cg.nextTmp()
+            wIn = cg.nextTmp()
+            okW = cg.nextTmp()
+            cg.emit(wGe + " = icmp sge i64 " + iv + ", " + str(wLo))
+            cg.emit(wLe + " = icmp sle i64 " + iv + ", " + str(wHi))
+            cg.emit(wIn + " = and i1 " + wGe + ", " + wLe)
+            cg.emit(okW + " = and i1 " + okRaw + ", " + wIn)
+            ok = okW
+        }
         ivM = cgeEmitIntWidthMask(cg, iv, dstBase)
         if isSafe {
             cg.lastOptHasVal = ok
@@ -1610,22 +1654,25 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
     # 0. Tagged union / class union extraction & wrapping
     if cg.tc.isTaggedUnion(srcBase) && dstBase != srcBase {
         tIdxU = cg.tc.unionMemberIdx(srcBase, dstBase)
-        tvU = cg.nextTmp()
-        okU0 = cg.nextTmp()
-        cg.emit(tvU + " = extractvalue { i8, i64 } " + v + ", 0")
-        cg.emit(okU0 + " = icmp eq i8 " + tvU + ", " + str(tIdxU))
-        okU = okU0
-        uParts = cg.tc.unionParts(srcBase)
-        dstClsU = cg.tc.resolveCls(dstBase)
-        if tIdxU >= 0 && tIdxU < len(uParts) {
-            mTyU = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uParts[tIdxU])))
-            if mTyU != dstClsU && cg.tc.clsIds.has(mTyU) && cg.tc.clsIds.has(dstClsU) {
-                payU = cg.nextTmp()
-                clsOk = cg.nextTmp()
-                okU = cg.nextTmp()
-                cg.emit(payU + " = extractvalue { i8, i64 } " + v + ", 1")
-                cg.emit(clsOk + " = call i1 @up_is_handle_type(i64 " + payU + ", i32 " + str(cg.tc.clsIds[dstClsU]) + ")")
-                cg.emit(okU + " = and i1 " + okU0 + ", " + clsOk)
+        okU = "false"
+        if tIdxU >= 0 {
+            tvU = cg.nextTmp()
+            okU0 = cg.nextTmp()
+            cg.emit(tvU + " = extractvalue { i8, i64 } " + v + ", 0")
+            cg.emit(okU0 + " = icmp eq i8 " + tvU + ", " + str(tIdxU))
+            okU = okU0
+            uParts = cg.tc.unionParts(srcBase)
+            dstClsU = cg.tc.resolveCls(dstBase)
+            if tIdxU < len(uParts) {
+                mTyU = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uParts[tIdxU])))
+                if mTyU != dstClsU && cg.tc.clsIds.has(mTyU) && cg.tc.clsIds.has(dstClsU) {
+                    payU = cg.nextTmp()
+                    clsOk = cg.nextTmp()
+                    okU = cg.nextTmp()
+                    cg.emit(payU + " = extractvalue { i8, i64 } " + v + ", 1")
+                    cg.emit(clsOk + " = call i1 @up_is_handle_type(i64 " + payU + ", i32 " + str(cg.tc.clsIds[dstClsU]) + ")")
+                    cg.emit(okU + " = and i1 " + okU0 + ", " + clsOk)
+                }
             }
         }
         dstLlvmU = cg.llvmTy(dstBase)
@@ -1778,6 +1825,14 @@ func cgeEmitIsExpr(cg: Codegen, n: Node) -> str {
         return r
     }
     if cg.tc.isTaggedUnion(srcBase) {
+        if dstBase == srcBase {
+            tvSame = cg.nextTmp()
+            rSame = cg.nextTmp()
+            cg.emit(tvSame + " = extractvalue { i8, i64 } " + v + ", 0")
+            cg.emit(rSame + " = icmp ne i8 " + tvSame + ", -1")
+            cg.lastType = "bool"
+            return rSame
+        }
         tIdx = cg.tc.unionMemberIdx(srcBase, dstBase)
         if tIdx < 0 {
             cg.lastType = "bool"

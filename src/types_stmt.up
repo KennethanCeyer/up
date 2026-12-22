@@ -246,10 +246,11 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
                                 tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + cnV.s1 + "." + rm + "' has wrong parameter count for interface '" + ifN + "' (expected " + str(len(reqPs)) + ", got " + str(len(impPs)) + ")", "match the parameter count declared in interface '" + ifN + "'", cnV)
                             } else {
                                 for pi in range(len(reqPs)) {
+                                    if pi == 0 { continue }
                                     rp = reqPs[pi]
                                     ip = impPs[pi]
-                                    if !tc.typesCompat(ip, rp) && !tc.typesCompat(rp, ip) {
-                                        tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + cnV.s1 + "." + rm + "' parameter " + str(pi + 1) + " has incompatible type " + ip + " (interface '" + ifN + "' expects " + rp + ")", "align parameter type with interface '" + ifN + "'", cnV)
+                                    if !tc.typesCompat(ip, rp) {
+                                        tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + cnV.s1 + "." + rm + "' parameter " + str(pi) + " has incompatible type " + ip + " (interface '" + ifN + "' expects " + rp + ")", "align parameter type with interface '" + ifN + "'", cnV)
                                     }
                                 }
                             }
@@ -257,7 +258,7 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
                         if tc.fnRets.has(reqKey) && tc.fnRets.has(implKey) {
                             rRet = tc.fnRets[reqKey]
                             iRet = tc.fnRets[implKey]
-                            if rRet != "nil" && !tc.typesCompat(rRet, iRet) {
+                            if (rRet == "nil" && iRet != "nil") || (rRet != "nil" && !tc.typesCompat(rRet, iRet)) {
                                 tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + cnV.s1 + "." + rm + "' returns " + iRet + " (interface '" + ifN + "' requires " + rRet + ")", "return a type compatible with " + rRet, cnV)
                             }
                         }
@@ -267,7 +268,7 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
         }
         curAncV = cnV.s2
         stepsV = 0
-        while curAncV != "" && stepsV < 16 {
+        while curAncV != "" && stepsV < 64 {
             if tc.abstractMethods.has(curAncV) {
                 reqA = tc.abstractMethods[curAncV]
                 for ri in range(len(reqA)) {
@@ -275,6 +276,60 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
                     mk = tc.findClassMethodKey(cnV.s1, rm)
                     if mk == "" || mk == curAncV + "__" + rm {
                         tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "class '" + cnV.s1 + "' does not implement abstract method '" + rm + "' from '" + curAncV + "'", "implement `func " + rm + "(...)` in class '" + cnV.s1 + "'", cnV)
+                    } else {
+                        absKey = curAncV + "__" + rm
+                        if tc.fnParamTypes.has(absKey) && tc.fnParamTypes.has(mk) {
+                            reqPsA = tc.fnParamTypes[absKey]
+                            impPsA = tc.fnParamTypes[mk]
+                            if len(reqPsA) != len(impPsA) {
+                                tc.addErrNode("E_OVERRIDE_MISMATCH", "method '" + cnV.s1 + "." + rm + "' has wrong parameter count for abstract '" + curAncV + "." + rm + "'", "match the abstract method parameter count", cnV)
+                            } else {
+                                for pi in range(len(reqPsA)) {
+                                    if pi == 0 { continue }
+                                    if !tc.typesCompat(impPsA[pi], reqPsA[pi]) {
+                                        tc.addErrNode("E_OVERRIDE_MISMATCH", "method '" + cnV.s1 + "." + rm + "' parameter " + str(pi) + " has incompatible type " + impPsA[pi] + " (expected " + reqPsA[pi] + ")", "align parameter type with ancestor method", cnV)
+                                    }
+                                }
+                            }
+                        }
+                        if tc.fnRets.has(absKey) && tc.fnRets.has(mk) {
+                            aRet = tc.fnRets[absKey]
+                            iRetA = tc.fnRets[mk]
+                            if (aRet == "nil" && iRetA != "nil") || (aRet != "nil" && !tc.typesCompat(aRet, iRetA)) {
+                                tc.addErrNode("E_OVERRIDE_MISMATCH", "method '" + cnV.s1 + "." + rm + "' returns " + iRetA + " (ancestor '" + curAncV + "' requires " + aRet + ")", "return a type compatible with " + aRet, cnV)
+                            }
+                        }
+                    }
+                }
+            }
+            # Verify concrete overrides match ancestor method signatures
+            if tc.clsMethods.has(cnV.s1) {
+                ownMs = tc.clsMethods[cnV.s1]
+                for oi in range(len(ownMs)) {
+                    om = ownMs[oi]
+                    if om == "init" { continue }
+                    ownKey = cnV.s1 + "__" + om
+                    ancKey = curAncV + "__" + om
+                    if tc.fnParamTypes.has(ownKey) && tc.fnParamTypes.has(ancKey) {
+                        ancPs = tc.fnParamTypes[ancKey]
+                        ownPs = tc.fnParamTypes[ownKey]
+                        if len(ancPs) != len(ownPs) {
+                            tc.addErrNode("E_OVERRIDE_MISMATCH", "override '" + cnV.s1 + "." + om + "' has wrong parameter count (expected " + str(len(ancPs) - 1) + ", got " + str(len(ownPs) - 1) + ")", "match the parameter count of '" + curAncV + "." + om + "'", cnV)
+                        } else {
+                            for pi in range(len(ancPs)) {
+                                if pi == 0 { continue }
+                                if !tc.typesCompat(ownPs[pi], ancPs[pi]) {
+                                    tc.addErrNode("E_OVERRIDE_MISMATCH", "override '" + cnV.s1 + "." + om + "' parameter " + str(pi) + " has incompatible type " + ownPs[pi] + " (ancestor expects " + ancPs[pi] + ")", "align parameter type with ancestor method", cnV)
+                                }
+                            }
+                        }
+                    }
+                    if tc.fnRets.has(ownKey) && tc.fnRets.has(ancKey) {
+                        ancRet = tc.fnRets[ancKey]
+                        ownRet = tc.fnRets[ownKey]
+                        if (ancRet == "nil" && ownRet != "nil") || (ancRet != "nil" && !tc.typesCompat(ancRet, ownRet)) {
+                            tc.addErrNode("E_OVERRIDE_MISMATCH", "override '" + cnV.s1 + "." + om + "' returns " + ownRet + " (ancestor '" + curAncV + "' requires " + ancRet + ")", "return a type compatible with " + ancRet, cnV)
+                        }
                     }
                 }
             }

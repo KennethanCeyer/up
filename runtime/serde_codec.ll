@@ -5161,9 +5161,21 @@ define internal ptr @up_serde_xml_stringify(i64 noundef %0) unnamed_addr {
   ret ptr %9
 }
 
+@up_g_serde_enc_depth = internal thread_local global i32 0, align 4
+
 ; Function Attrs: nounwind optsize
 define internal fastcc void @up_serde_int_xml_write(ptr nocapture noundef %0, ptr noundef %1) unnamed_addr {
   %3 = alloca %serde_UpSerdeSB, align 8
+  %_sd_d0 = load i32, ptr @up_g_serde_enc_depth, align 4
+  %_sd_ov = icmp sge i32 %_sd_d0, 128
+  br i1 %_sd_ov, label %_sd_bail, label %_sd_go
+
+_sd_bail:
+  ret void
+
+_sd_go:
+  %_sd_d1 = add nsw i32 %_sd_d0, 1
+  store i32 %_sd_d1, ptr @up_g_serde_enc_depth, align 4
   %4 = icmp eq ptr %1, null
   br i1 %4, label %95, label %5
 
@@ -5327,6 +5339,7 @@ define internal fastcc void @up_serde_int_xml_write(ptr nocapture noundef %0, pt
   br label %95
 
 95:                                               ; preds = %14, %11, %8, %93, %73, %2, %5
+  store i32 %_sd_d0, ptr @up_g_serde_enc_depth, align 4
   ret void
 }
 
@@ -6224,6 +6237,16 @@ define internal ptr @up_serde_toml_stringify(i64 noundef %0) unnamed_addr {
 ; Function Attrs: nounwind optsize
 define internal fastcc void @up_serde_int_toml_write_table(ptr noundef %0, ptr noundef readonly %1, ptr noundef readonly %2) unnamed_addr {
   %4 = alloca %serde_UpSerdeSB, align 8
+  %_sd_d0 = load i32, ptr @up_g_serde_enc_depth, align 4
+  %_sd_ov = icmp sge i32 %_sd_d0, 128
+  br i1 %_sd_ov, label %_sd_bail, label %_sd_go
+
+_sd_bail:
+  ret void
+
+_sd_go:
+  %_sd_d1 = add nsw i32 %_sd_d0, 1
+  store i32 %_sd_d1, ptr @up_g_serde_enc_depth, align 4
   %5 = icmp eq ptr %1, null
   br i1 %5, label %104, label %6
 
@@ -6400,6 +6423,7 @@ define internal fastcc void @up_serde_int_toml_write_table(ptr noundef %0, ptr n
   br i1 %103, label %54, label %104
 
 104:                                              ; preds = %99, %9, %16, %3, %6
+  store i32 %_sd_d0, ptr @up_g_serde_enc_depth, align 4
   ret void
 }
 
@@ -7315,6 +7339,17 @@ define internal ptr @up_serde_yaml_stringify(i64 noundef %0) unnamed_addr {
 define internal fastcc void @up_serde_int_yaml_write(ptr noundef %0, ptr noundef readonly %1, i32 noundef %2) unnamed_addr {
   %4 = alloca [32 x i8], align 16
   %5 = alloca [64 x i8], align 16
+  %_sd_d0 = load i32, ptr @up_g_serde_enc_depth, align 4
+  %_sd_ov = icmp sge i32 %_sd_d0, 128
+  br i1 %_sd_ov, label %_sd_bail, label %_sd_go
+
+_sd_bail:
+  tail call fastcc void @up_serde_int_sb_mem(ptr noundef %0, ptr noundef nonnull @.serde_str.41, i64 noundef 4)
+  ret void
+
+_sd_go:
+  %_sd_d1 = add nsw i32 %_sd_d0, 1
+  store i32 %_sd_d1, ptr @up_g_serde_enc_depth, align 4
   %6 = icmp eq ptr %1, null
   br i1 %6, label %9, label %7
 
@@ -7522,6 +7557,7 @@ define internal fastcc void @up_serde_int_yaml_write(ptr noundef %0, ptr noundef
   br i1 %115, label %84, label %116
 
 116:                                              ; preds = %112, %66, %74, %33, %7, %9, %10, %16, %21, %26, %41, %83
+  store i32 %_sd_d0, ptr @up_g_serde_enc_depth, align 4
   ret void
 }
 
@@ -7544,6 +7580,17 @@ define internal i64 @up_serde_msgpack_encode(i64 noundef %0) unnamed_addr {
 
 ; Function Attrs: nounwind optsize
 define internal fastcc void @up_serde_int_mp_enc_node(ptr noundef %0, ptr noundef readonly %1) unnamed_addr {
+  %_sd_d0 = load i32, ptr @up_g_serde_enc_depth, align 4
+  %_sd_ov = icmp sge i32 %_sd_d0, 128
+  br i1 %_sd_ov, label %_sd_bail, label %_sd_go
+
+_sd_bail:
+  tail call fastcc void @up_serde_int_sb_ch(ptr noundef %0, i8 noundef signext -64)
+  ret void
+
+_sd_go:
+  %_sd_d1 = add nsw i32 %_sd_d0, 1
+  store i32 %_sd_d1, ptr @up_g_serde_enc_depth, align 4
   %3 = icmp eq ptr %1, null
   br i1 %3, label %6, label %4
 
@@ -7788,6 +7835,7 @@ define internal fastcc void @up_serde_int_mp_enc_node(ptr noundef %0, ptr nounde
   br i1 %118, label %107, label %119
 
 119:                                              ; preds = %107, %80, %101, %75, %4, %22, %30, %32, %26, %18, %39, %47, %49, %43, %35, %6, %7, %50, %56
+  store i32 %_sd_d0, ptr @up_g_serde_enc_depth, align 4
   ret void
 }
 
@@ -8504,6 +8552,17 @@ define internal i64 @up_serde_cbor_encode(i64 noundef %0) unnamed_addr {
 
 ; Function Attrs: nounwind optsize
 define internal fastcc void @up_serde_int_cbor_enc_node(ptr noundef %0, ptr noundef readonly %1) unnamed_addr {
+  %_sd_d0 = load i32, ptr @up_g_serde_enc_depth, align 4
+  %_sd_ov = icmp sge i32 %_sd_d0, 128
+  br i1 %_sd_ov, label %_sd_bail, label %_sd_go
+
+_sd_bail:
+  tail call fastcc void @up_serde_int_sb_ch(ptr noundef %0, i8 noundef signext -10)
+  ret void
+
+_sd_go:
+  %_sd_d1 = add nsw i32 %_sd_d0, 1
+  store i32 %_sd_d1, ptr @up_g_serde_enc_depth, align 4
   %3 = icmp eq ptr %1, null
   br i1 %3, label %6, label %4
 
@@ -8624,6 +8683,7 @@ define internal fastcc void @up_serde_int_cbor_enc_node(ptr noundef %0, ptr noun
   br i1 %68, label %54, label %69
 
 69:                                               ; preds = %54, %38, %46, %31, %4, %16, %17, %6, %7, %19, %25
+  store i32 %_sd_d0, ptr @up_g_serde_enc_depth, align 4
   ret void
 }
 
@@ -10690,6 +10750,17 @@ define internal fastcc void @up_serde_int_toml_write_key(ptr nocapture noundef %
 define internal fastcc void @up_serde_int_toml_write_inline(ptr noundef %0, ptr noundef readonly %1) unnamed_addr {
   %3 = alloca [32 x i8], align 16
   %4 = alloca [64 x i8], align 16
+  %_sd_d0 = load i32, ptr @up_g_serde_enc_depth, align 4
+  %_sd_ov = icmp sge i32 %_sd_d0, 128
+  br i1 %_sd_ov, label %_sd_bail, label %_sd_go
+
+_sd_bail:
+  tail call fastcc void @up_serde_int_sb_mem(ptr noundef %0, ptr noundef nonnull @.serde_str.40, i64 noundef 2)
+  ret void
+
+_sd_go:
+  %_sd_d1 = add nsw i32 %_sd_d0, 1
+  store i32 %_sd_d1, ptr @up_g_serde_enc_depth, align 4
   %5 = icmp eq ptr %1, null
   br i1 %5, label %8, label %6
 
@@ -10865,6 +10936,7 @@ define internal fastcc void @up_serde_int_toml_write_inline(ptr noundef %0, ptr 
   br i1 %81, label %68, label %67
 
 82:                                               ; preds = %6, %15, %33, %67, %48, %20, %8, %9
+  store i32 %_sd_d0, ptr @up_g_serde_enc_depth, align 4
   ret void
 }
 

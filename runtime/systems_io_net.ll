@@ -302,27 +302,51 @@ done:
   ret void
 }
 
+@.sys_err_write = private unnamed_addr constant [18 x i8] c"file write failed\00", align 1
+
 define internal i64 @up_file_open(ptr %path, ptr %mode) {
 entry:
   %c0 = load i8, ptr %mode
   %m_empty = icmp eq i8 %c0, 0
-  br i1 %m_empty, label %mode_done, label %load_c1
+  br i1 %m_empty, label %err, label %load_c1
 load_c1:
   %p1 = getelementptr i8, ptr %mode, i64 1
-  %c1_loaded = load i8, ptr %p1
-  br label %mode_done
-mode_done:
-  %c1 = phi i8 [ 0, %entry ], [ %c1_loaded, %load_c1 ]
+  %c1 = load i8, ptr %p1
   %is_w = icmp eq i8 %c0, 119 ; 'w'
   %is_a = icmp eq i8 %c0, 97  ; 'a'
   %is_r = icmp eq i8 %c0, 114 ; 'r'
   %v0 = or i1 %is_r, %is_w
   %v_mode = or i1 %v0, %is_a
-  br i1 %v_mode, label %mode_ok, label %err
+  br i1 %v_mode, label %chk_c1, label %err
+chk_c1:
+  %c1_0 = icmp eq i8 %c1, 0
+  br i1 %c1_0, label %mode_ok, label %chk_c1_nz
+chk_c1_nz:
+  %p2 = getelementptr i8, ptr %mode, i64 2
+  %c2 = load i8, ptr %p2
+  %c1_b = icmp eq i8 %c1, 98   ; 'b'
+  %c1_p = icmp eq i8 %c1, 43   ; '+'
+  %c1_w = icmp eq i8 %c1, 119  ; 'w'
+  %c1_rw_ok = and i1 %is_r, %c1_w
+  %c1_v0 = or i1 %c1_b, %c1_p
+  %c1_v = or i1 %c1_v0, %c1_rw_ok
+  br i1 %c1_v, label %chk_c2, label %err
+chk_c2:
+  %c2_0 = icmp eq i8 %c2, 0
+  br i1 %c2_0, label %mode_ok, label %chk_c2_b
+chk_c2_b:
+  %c2_is_b = icmp eq i8 %c2, 98
+  %allow_c2 = and i1 %c1_p, %c2_is_b
+  br i1 %allow_c2, label %chk_c3, label %err
+chk_c3:
+  %p3 = getelementptr i8, ptr %mode, i64 3
+  %c3 = load i8, ptr %p3
+  %c3_0 = icmp eq i8 %c3, 0
+  br i1 %c3_0, label %mode_ok, label %err
 mode_ok:
-  %c1_w = icmp eq i8 %c1, 119
-  %c1_plus = icmp eq i8 %c1, 43
-  %c1_rw = or i1 %c1_w, %c1_plus
+  %c1_w2 = icmp eq i8 %c1, 119
+  %c1_plus2 = icmp eq i8 %c1, 43
+  %c1_rw = or i1 %c1_w2, %c1_plus2
   %is_rw = and i1 %is_r, %c1_rw
   ; O_RDONLY=0, O_WRONLY|O_CREAT|O_TRUNC=577, O_RDWR|O_CREAT=66, O_WRONLY|O_CREAT|O_APPEND=1089
   %f0 = select i1 %is_w, i32 577, i32 0
@@ -355,8 +379,17 @@ define internal i64 @up_file_write(i64 %h, ptr %data) {
 entry:
   %pay = call ptr @up_deref(i64 %h, i32 2147483640, i32 0, i32 0)
   %fd = load i32, ptr %pay
+  %fd_bad = icmp slt i32 %fd, 0
+  br i1 %fd_bad, label %w_err, label %do_w
+do_w:
   %len = call i64 @up_str_len(ptr %data)
   %w = call i64 @write(i32 %fd, ptr %data, i64 %len)
+  %w_bad = icmp slt i64 %w, 0
+  br i1 %w_bad, label %w_err, label %w_ok
+w_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_write, i32 0, i32 0)
+  unreachable
+w_ok:
   ret i64 %h
 }
 
@@ -1349,7 +1382,12 @@ entry:
   %hbuf_sz = add i64 %hlen, 128
   %hbuf = call ptr @malloc(i64 %hbuf_sz)
   %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %blen)
-  %hn64 = sext i32 %hn to i64
+  %hn64_0 = sext i32 %hn to i64
+  %hn_neg = icmp slt i64 %hn64_0, 0
+  %hn64_1 = select i1 %hn_neg, i64 0, i64 %hn64_0
+  %hbuf_max = sub i64 %hbuf_sz, 1
+  %hn_ovf = icmp sgt i64 %hn64_1, %hbuf_max
+  %hn64 = select i1 %hn_ovf, i64 %hbuf_max, i64 %hn64_1
   %w1 = call i64 @up_http_write_all(i32 %fd, ptr %hbuf, i64 %hn64)
   %w2 = call i64 @up_http_write_all(i32 %fd, ptr %body, i64 %blen)
   call void @free(ptr %hbuf)
@@ -1375,7 +1413,12 @@ entry:
   %hbuf_sz = add i64 %hlen, 128
   %hbuf = call ptr @malloc(i64 %hbuf_sz)
   %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %fsz)
-  %hn64 = sext i32 %hn to i64
+  %hn64_0 = sext i32 %hn to i64
+  %hn_neg = icmp slt i64 %hn64_0, 0
+  %hn64_1 = select i1 %hn_neg, i64 0, i64 %hn64_0
+  %hbuf_max = sub i64 %hbuf_sz, 1
+  %hn_ovf = icmp sgt i64 %hn64_1, %hbuf_max
+  %hn64 = select i1 %hn_ovf, i64 %hbuf_max, i64 %hn64_1
   %w1 = call i64 @up_http_write_all(i32 %fd, ptr %hbuf, i64 %hn64)
   call void @free(ptr %hbuf)
   %sent = call i64 @sendfile(i32 %fd, i32 %ffd, ptr null, i64 %fsz)
@@ -1387,11 +1430,14 @@ entry:
 define internal i64 @up_http_exchange(ptr %host, i64 %port, ptr %req_buf, i64 %req_len) {
 entry:
   %fd = call i32 @up_raw_tcp_connect(ptr %host, i64 %port)
-  %w = call i64 @up_http_write_all(i32 %fd, ptr %req_buf, i64 %req_len)
   %resp = call ptr @calloc(i64 1, i64 32769)
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %def_st, label %do_send
+do_send:
+  %w = call i64 @up_http_write_all(i32 %fd, ptr %req_buf, i64 %req_len)
   br label %rloop
 rloop:
-  %tot = phi i64 [ 0, %entry ], [ %tot2, %rcont ]
+  %tot = phi i64 [ 0, %do_send ], [ %tot2, %rcont ]
   %rem = sub i64 32768, %tot
   %full = icmp sle i64 %rem, 0
   br i1 %full, label %rdone, label %rread
@@ -1489,7 +1535,12 @@ entry:
   %sz = add i64 %t0, 128
   %buf = call ptr @malloc(i64 %sz)
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 %sz, ptr @.http_fmt_get, ptr %path, ptr %host)
-  %n64 = sext i32 %n to i64
+  %n64_0 = sext i32 %n to i64
+  %n_neg = icmp slt i64 %n64_0, 0
+  %n64_1 = select i1 %n_neg, i64 0, i64 %n64_0
+  %sz_max = sub i64 %sz, 1
+  %n_ovf = icmp sgt i64 %n64_1, %sz_max
+  %n64 = select i1 %n_ovf, i64 %sz_max, i64 %n64_1
   %res = call i64 @up_http_exchange(ptr %host, i64 %port, ptr %buf, i64 %n64)
   call void @free(ptr %buf)
   ret i64 %res
@@ -1505,7 +1556,12 @@ entry:
   %sz = add i64 %t1, 160
   %buf = call ptr @malloc(i64 %sz)
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 %sz, ptr @.http_fmt_post, ptr %path, ptr %host, i64 %lb, ptr %body)
-  %n64 = sext i32 %n to i64
+  %n64_0 = sext i32 %n to i64
+  %n_neg = icmp slt i64 %n64_0, 0
+  %n64_1 = select i1 %n_neg, i64 0, i64 %n64_0
+  %sz_max = sub i64 %sz, 1
+  %n_ovf = icmp sgt i64 %n64_1, %sz_max
+  %n64 = select i1 %n_ovf, i64 %sz_max, i64 %n64_1
   %res = call i64 @up_http_exchange(ptr %host, i64 %port, ptr %buf, i64 %n64)
   call void @free(ptr %buf)
   ret i64 %res

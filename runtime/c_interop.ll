@@ -6,6 +6,7 @@
 %UpCThreadBox = type { ptr, ptr }
 
 @.up_c_cmem_name = private unnamed_addr constant [5 x i8] c"CMem\00", align 1
+@.up_c_err_oom  = private unnamed_addr constant [30 x i8] c"c.alloc: allocation too large\00", align 1
 @.up_c_err_sym = private unnamed_addr constant [37 x i8] c"c.resolve: failed to load C symbol\0A\00\00", align 1
 @.up_c_err_fmt = private unnamed_addr constant [41 x i8] c"up: @c.extern failed to resolve %s (%s)\0A\00", align 1
 
@@ -293,8 +294,17 @@ define internal i64 @up_cmem_alloc(i64 %size) {
 entry:
   %neg = icmp slt i64 %size, 0
   %len = select i1 %neg, i64 0, i64 %size
+  %too_big = icmp ugt i64 %len, 1073741824
+  br i1 %too_big, label %alloc_err, label %do_alloc
+do_alloc:
   %alloc_n = add i64 %len, 1
   %buf = call ptr @calloc(i64 %alloc_n, i64 1)
+  %isnull = icmp eq ptr %buf, null
+  br i1 %isnull, label %alloc_err, label %ok
+alloc_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.up_c_err_oom, i32 0, i32 0)
+  unreachable
+ok:
   %sc = call i32 @up_scope_current()
   %szp = getelementptr %UpCMem, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
@@ -331,8 +341,10 @@ entry:
   %lp = getelementptr %UpCMem, ptr %b, i32 0, i32 1
   %d = load ptr, ptr %dp
   %n = load i64, ptr %lp
+  %dnull = icmp eq ptr %d, null
   %z = icmp sle i64 %n, 0
-  br i1 %z, label %done, label %do_zero
+  %skip = or i1 %dnull, %z
+  br i1 %skip, label %done, label %do_zero
 do_zero:
   %ms = call ptr @memset(ptr %d, i32 0, i64 %n)
   br label %done

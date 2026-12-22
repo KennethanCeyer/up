@@ -1,6 +1,7 @@
 # Comprehensive in-process compiler pipeline coverage suite for `up`
 # Exercises token, lexer, ast, parser, loader, types, borrow, optimizer, ir_prune, codegen, diag, linter, pkgmgr, compiler.
 
+import bytes
 import file
 import os
 import process
@@ -383,4 +384,167 @@ func main() {
     cgW.wasmMode = true
     irW = cgW.generate()
     assertTrue(len(irW) > 500)
+}
+
+test "v0.5.0 hardening in-process coverage: cast width bounds, override signatures, variance, embed canonicalization" {
+    # 1. Codegen width-bounded float->int and str->int? casts, uint64->float coercion, impossible union casts
+    castSrc = """
+type UTwo = int | str
+
+func exerciseCasts(f: float, s: str, u: UTwo, u64: uint64) -> int {
+    a1 = f as uint8
+    a2 = f as int8
+    a3 = f as uint16
+    a4 = f as int16
+    a5 = f as uint32
+    a6 = f as int32
+    a7 = f as uint4
+    a8 = f as uint64
+    b1 = f as? uint8
+    b2 = f as? int8
+    b3 = f as? uint16
+    b4 = f as? int16
+    b5 = f as? uint32
+    b6 = f as? int32
+    b7 = f as? uint4
+    c1 = s as? uint8
+    c2 = s as? int8
+    c3 = s as? uint16
+    c4 = s as? int16
+    c5 = s as? uint32
+    c6 = s as? int32
+    c7 = s as? uint4
+    d1 = u as? str
+    d2 = u as? int
+    xf = (u64 as float) + 1.5
+    if b1 == nil && b2 == nil && b3 == nil && b4 == nil && b5 == nil && b6 == nil && b7 == nil && c1 == nil && c2 == nil && c3 == nil && c4 == nil && c5 == nil && c6 == nil && c7 == nil && d1 == nil && d2 == nil {
+        return int(a1) + int(a2) + int(a3) + int(a4) + int(a5) + int(a6) + int(a7) + int(a8) + int(xf)
+    }
+    return 0
+}
+
+func main() {
+    print(exerciseCasts(1.0, "1", 5, 10 as uint64))
+}
+"""
+    toksC = lexFile(castSrc, "cast_cov.up")
+    pC = Parser(toksC)
+    pC.sources["cast_cov.up"] = castSrc
+    pC.parseProgram()
+    assertEq(len(pC.errs), 0)
+    tcC = TypeChecker(pC)
+    tcC.checkProgram()
+    assertEq(len(tcC.errs), 0)
+    bcC = BorrowChecker(pC, tcC)
+    bcC.checkProgram()
+    optC = Optimizer(pC, tcC)
+    optC.analyze()
+    cgC = Codegen(pC, tcC, optC, "", 0)
+    irC = cgC.generate()
+    assertTrue(len(irC) > 500)
+
+    # 2. Override / abstract / interface signature mismatches & layout-preserving variance rejections
+    errCases = [
+        """
+interface IAct {
+    func run(a: int) -> int
+}
+class BadCount : IAct {
+    func run(a: int, b: int) -> int { return a + b }
+}
+func main() {}
+""",
+        """
+interface IAct2 {
+    func run(a: int) -> int
+}
+class BadParam : IAct2 {
+    func run(a: str) -> int { return len(a) }
+}
+func main() {}
+""",
+        """
+interface IAct3 {
+    func run(a: int) -> nil
+}
+class BadRetVoid : IAct3 {
+    func run(a: int) -> int { return a }
+}
+func main() {}
+""",
+        """
+interface IAct4 {
+    func run(a: int) -> int
+}
+class BadRetType : IAct4 {
+    func run(a: int) -> str { return "x" }
+}
+func main() {}
+""",
+        """
+abstract class AbsBase {
+    abstract func step(x: int) -> int
+    func concrete(x: int) -> int { return x }
+}
+class BadAbs1 : AbsBase {
+    func step(x: int, y: int) -> int { return x + y }
+    func concrete(x: int, y: int) -> int { return x + y }
+}
+class BadAbs2 : AbsBase {
+    func step(x: str) -> int { return len(x) }
+    func concrete(x: str) -> int { return len(x) }
+}
+class BadAbs3 : AbsBase {
+    func step(x: int) -> str { return "s" }
+    func concrete(x: int) -> str { return "s" }
+}
+func main() {}
+""",
+        """
+type UMix = int | str
+class BoxW { val: int = 0 }
+func mkInt() -> int { return 1 }
+func mkSide() -> Side<int> { yield 1 }
+func takeFn(f: (int) -> float) {}
+func giveFn(x: float) -> int { return int(x) }
+func takeFlow(f: UpFlow<float>) {}
+func takeSide(s: Side<float>) {}
+func takeWeak(w: Weak<UMix>) {}
+func takeTup(t: (float, int)) {}
+func main() {
+    takeFn(giveFn)
+    fl: UpFlow<int> = up mkInt()
+    takeFlow(fl)
+    sd: Side<int> = side mkSide()
+    takeSide(sd)
+    tp: (int, int) = (1, 2)
+    takeTup(tp)
+}
+""",
+        """
+func main() {
+    a = @embed("/dev/../dev/zero")
+    b = @embedBytes("/proc/self/status")
+    c = @embed("nonexistent_embed_cov_12345.txt")
+    d = @embedBytes("nonexistent_embed_cov_12345.bin")
+    print(a, b, c, d)
+}
+"""
+    ]
+    for ei in range(len(errCases)) {
+        tkE = lexFile(errCases[ei], "err_cov_" + str(ei) + ".up")
+        pE = Parser(tkE)
+        pE.sources["err_cov_" + str(ei) + ".up"] = errCases[ei]
+        pE.parseProgram()
+        tcE = TypeChecker(pE)
+        tcE.checkProgram()
+        assertTrue(len(pE.errs) > 0 || len(tcE.errs) > 0)
+    }
+
+    # 3. Invalid UTF-8 byte sequence in char literal
+    badB = bytes.alloc(1)
+    badB[0] = 255
+    badUtf8 = "x = c'" + badB.toStr() + "'"
+    lrU = lexFileWithDiags(badUtf8, "bad_utf8_char.up", 1, 1, 0)
+    assertTrue(len(lrU.diags) > 0)
 }

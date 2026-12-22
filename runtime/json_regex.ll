@@ -980,6 +980,23 @@ chk_f:
 gf:
   %fp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 3
   %fv = load double, ptr %fp
+  %is_nan = fcmp uno double %fv, %fv
+  br i1 %is_nan, label %ret0, label %gf_hi
+gf_hi:
+  %too_hi = fcmp oge double %fv, 9.223372036854775808e+18
+  br i1 %too_hi, label %ret_max, label %gf_lo
+ret_max:
+  %is_inf_hi = fcmp oeq double %fv, 0x7FF0000000000000
+  %hi_val = select i1 %is_inf_hi, i64 0, i64 9223372036854775807
+  ret i64 %hi_val
+gf_lo:
+  %too_lo = fcmp ole double %fv, -9.223372036854775808e+18
+  br i1 %too_lo, label %ret_min, label %gf_ok
+ret_min:
+  %is_inf_lo = fcmp oeq double %fv, 0xFFF0000000000000
+  %lo_val = select i1 %is_inf_lo, i64 0, i64 -9223372036854775808
+  ret i64 %lo_val
+gf_ok:
   %fi = fptosi double %fv to i64
   ret i64 %fi
 ret0:

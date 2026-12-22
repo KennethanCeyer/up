@@ -16,10 +16,27 @@ declare i32 @dlclose(ptr)
 declare i32 @regcomp(ptr, ptr, i32)
 declare i32 @regexec(ptr, ptr, i64, ptr, i32)
 declare void @regfree(ptr)
+declare ptr @signal(i32, ptr)
 
 ; === CLI argc/argv global storage ===
 @up_g_argc = internal global i32 0, align 4
 @up_g_argv = internal global ptr null, align 8
+@up_g_sigpipe_ign = internal global i64 0, align 8
+
+; Ensure SIGPIPE is ignored process-wide once (prevents crashes on closed pipe/socket writes)
+define internal void @up_net_ignore_sigpipe() inlinehint {
+entry:
+  %done = load atomic i64, ptr @up_g_sigpipe_ign acquire, align 8
+  %ok = icmp ne i64 %done, 0
+  br i1 %ok, label %ret_blk, label %do_ign
+do_ign:
+  %ign = inttoptr i64 1 to ptr
+  %prev = call ptr @signal(i32 13, ptr %ign)
+  store atomic i64 1, ptr @up_g_sigpipe_ign release, align 8
+  br label %ret_blk
+ret_blk:
+  ret void
+}
 
 ; === Stdlib struct layouts ===
 ; UpCancelToken: { atomic i64 cancelled, atomic i64 deadline_ms }
@@ -48,9 +65,17 @@ declare void @regfree(ptr)
 @.std_err_dlopen   = private unnamed_addr constant [19 x i8] c"DynLib.open failed\00", align 1
 @.std_err_dlsym    = private unnamed_addr constant [27 x i8] c"DynLib.call on null symbol\00", align 1
 
+@.std_err_rawbuf_ovf = private unnamed_addr constant [32 x i8] c"StrBuf capacity limit exceeded\00\00", align 1
+
 ; === Shared raw byte buffer helpers (used by StrBuf, replace, capture, Json, Regex) ===
 define internal void @up_rawbuf_ensure(ptr %buf, i64 %need_cap) {
 entry:
+  %too_big = icmp ugt i64 %need_cap, 268435456
+  br i1 %too_big, label %cap_err, label %chk_cur
+cap_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.std_err_rawbuf_ovf, i32 0, i32 0)
+  unreachable
+chk_cur:
   %dp = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
   %cp = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
   %cap = load i64, ptr %cp
@@ -66,7 +91,8 @@ dbl_loop:
   br i1 %ok_sz, label %do_realloc, label %dbl_step
 dbl_step:
   %nc2 = shl i64 %nc, 1
-  br label %dbl_loop
+  %nc_zero = icmp eq i64 %nc2, 0
+  br i1 %nc_zero, label %cap_err, label %dbl_loop
 do_realloc:
   %old = load ptr, ptr %dp
   %nb = call ptr @realloc(ptr %old, i64 %nc)
@@ -85,13 +111,21 @@ done:
 
 define internal void @up_rawbuf_append_bytes(ptr %buf, ptr %src, i64 %n) {
 entry:
-  %z = icmp eq i64 %n, 0
-  br i1 %z, label %done, label %work
+  %le0 = icmp sle i64 %n, 0
+  br i1 %le0, label %done, label %work
 work:
   %lp = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
   %len = load i64, ptr %lp
   %nlen = add i64 %len, %n
+  %ov1 = icmp ult i64 %nlen, %len
   %need = add i64 %nlen, 1
+  %ov2 = icmp ult i64 %need, %nlen
+  %ov = or i1 %ov1, %ov2
+  br i1 %ov, label %ov_err, label %do_app
+ov_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.std_err_rawbuf_ovf, i32 0, i32 0)
+  unreachable
+do_app:
   call void @up_rawbuf_ensure(ptr %buf, i64 %need)
   %dp = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
   %data = load ptr, ptr %dp

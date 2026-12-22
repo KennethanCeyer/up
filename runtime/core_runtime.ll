@@ -70,10 +70,10 @@ declare i1 @llvm.expect.i1(i1, i1)
 %UpFrame = type { ptr, i32, i32 }
 ; UpTimespec: { tv_sec, tv_nsec }
 %UpTimespec = type { i64, i64 }
-; UpPromoteCtx: { target_scope, epoch }
-%UpPromoteCtx = type { i32, i32 }
-; UpDemoteCtx: { orig_owner, target_scope, epoch }
-%UpDemoteCtx = type { i32, i32, i32 }
+; UpPromoteCtx: { target_scope, epoch, wl_ptr, wl_len, wl_cap, inl_ptr }
+%UpPromoteCtx = type { i32, i32, ptr, i64, i64, ptr }
+; UpDemoteCtx: { orig_owner, target_scope, epoch, wl_ptr, wl_len, wl_cap, inl_ptr }
+%UpDemoteCtx = type { i32, i32, i32, ptr, i64, i64, ptr }
 ; UpCollectCtx: { items_ptr, len, cap, exclude_slot, owner_scope, s_inl[4], sitems, slen, scap }
 %UpCollectCtx = type { ptr, i64, i64, i32, i32, [4 x ptr], ptr, i64, i64 }
 ; UpStrEnt: { str_ptr (0=empty, 1=tombstone), str_len (-1=lazy), owner_scope, scope_idx }
@@ -4258,6 +4258,48 @@ done:
   ret void
 }
 
+define internal void @up_wl_push_i32(ptr %wl_p_ptr, ptr %wl_len_ptr, ptr %wl_cap_ptr, ptr %inl_buf, i32 %val) inlinehint {
+entry:
+  %len = load i64, ptr %wl_len_ptr
+  %cap = load i64, ptr %wl_cap_ptr
+  %full = icmp uge i64 %len, %cap
+  br i1 %full, label %grow, label %ins
+grow:
+  %ncap = shl i64 %cap, 1
+  %nbytes = mul i64 %ncap, 4
+  %old = load ptr, ptr %wl_p_ptr
+  %is_inl = icmp eq ptr %old, %inl_buf
+  br i1 %is_inl, label %grow_inl, label %grow_heap
+grow_inl:
+  %nb1 = call ptr @malloc(i64 %nbytes)
+  %ok1 = icmp ne ptr %nb1, null
+  br i1 %ok1, label %cp_inl, label %oom
+cp_inl:
+  %cbytes = mul i64 %len, 4
+  %m1 = call ptr @memcpy(ptr %nb1, ptr %inl_buf, i64 %cbytes)
+  store ptr %nb1, ptr %wl_p_ptr
+  store i64 %ncap, ptr %wl_cap_ptr
+  br label %ins
+grow_heap:
+  %nb2 = call ptr @realloc(ptr %old, i64 %nbytes)
+  %ok2 = icmp ne ptr %nb2, null
+  br i1 %ok2, label %st_r, label %oom
+st_r:
+  store ptr %nb2, ptr %wl_p_ptr
+  store i64 %ncap, ptr %wl_cap_ptr
+  br label %ins
+oom:
+  call void @up_oom()
+  unreachable
+ins:
+  %arr = load ptr, ptr %wl_p_ptr
+  %dst = getelementptr i32, ptr %arr, i64 %len
+  store i32 %val, ptr %dst
+  %len1 = add i64 %len, 1
+  store i64 %len1, ptr %wl_len_ptr
+  ret void
+}
+
 ; === Demote a uniquely-owned handle (and its uniquely-owned children) popped from an outer container into current scope ===
 define internal void @up_demote_child_handle_cb(i64 %h, ptr %ctx) {
 entry:
@@ -4279,13 +4321,12 @@ inspect:
   %gok = icmp eq i32 %sg, %gen
   br i1 %gok, label %go, label %done
 go:
-  %p0 = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 0
-  %p1 = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 1
-  %p2 = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 2
-  %orig = load i32, ptr %p0
-  %tgt = load i32, ptr %p1
-  %ep = load i32, ptr %p2
-  call void @up_demote_rec(i32 %idx, i32 %orig, i32 %tgt, i32 %ep)
+  %wpp = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 3
+  %wlp = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 4
+  %wcp = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 5
+  %wip = getelementptr %UpDemoteCtx, ptr %ctx, i32 0, i32 6
+  %inl = load ptr, ptr %wip
+  call void @up_wl_push_i32(ptr %wpp, ptr %wlp, ptr %wcp, ptr %inl, i32 %idx)
   br label %done
 done:
   ret void
@@ -4299,7 +4340,35 @@ entry:
 
 define internal void @up_demote_rec(i32 %idx, i32 %orig_owner, i32 %target_scope, i32 %epoch) {
 entry:
-  %s = call ptr @up_slot_ptr(i32 %idx)
+  %inl = alloca [64 x i32], align 4
+  %dctx = alloca %UpDemoteCtx, align 8
+  %d0 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 0
+  %d1 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 1
+  %d2 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 2
+  %d3 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 3
+  %d4 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 4
+  %d5 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 5
+  %d6 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 6
+  store i32 %orig_owner, ptr %d0
+  store i32 %target_scope, ptr %d1
+  store i32 %epoch, ptr %d2
+  store ptr %inl, ptr %d3
+  store i64 1, ptr %d4
+  store i64 64, ptr %d5
+  store ptr %inl, ptr %d6
+  store i32 %idx, ptr %inl
+  br label %wl_loop
+wl_loop:
+  %wlen = load i64, ptr %d4
+  %has = icmp ugt i64 %wlen, 0
+  br i1 %has, label %wl_pop, label %wl_done
+wl_pop:
+  %wlen1 = sub i64 %wlen, 1
+  store i64 %wlen1, ptr %d4
+  %warr = load ptr, ptr %d3
+  %wp = getelementptr i32, ptr %warr, i64 %wlen1
+  %cur_idx = load i32, ptr %wp
+  %s = call ptr @up_slot_ptr(i32 %cur_idx)
   %st_p = getelementptr %UpSlot, ptr %s, i32 0, i32 6
   %pm_p = getelementptr %UpSlot, ptr %s, i32 0, i32 4
   %ow_p = getelementptr %UpSlot, ptr %s, i32 0, i32 3
@@ -4312,11 +4381,11 @@ entry:
   %c4 = icmp eq i32 %ow, %orig_owner
   %a1 = and i1 %c13, %c2
   %go = and i1 %a1, %c4
-  br i1 %go, label %move, label %done
+  br i1 %go, label %move, label %wl_loop
 move:
   store i32 %epoch, ptr %pm_p
   store i32 %target_scope, ptr %ow_p
-  call void @up_scope_add_slot(i32 %target_scope, i32 %idx)
+  call void @up_scope_add_slot(i32 %target_scope, i32 %cur_idx)
   %di = call i32 @up_slot_desc_idx(ptr %s)
   %di64 = zext i32 %di to i64
   %desc_p = getelementptr [2048 x %UpTypeDesc], ptr @up_g_descs, i64 0, i64 %di64
@@ -4326,16 +4395,16 @@ move:
   %hv = icmp ne ptr %vis, null
   %hp = icmp ne ptr %pay, null
   %do_v = and i1 %hv, %hp
-  br i1 %do_v, label %visit_kids, label %done
+  br i1 %do_v, label %visit_kids, label %wl_loop
 visit_kids:
-  %dctx = alloca %UpDemoteCtx, align 4
-  %d0 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 0
-  %d1 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 1
-  %d2 = getelementptr %UpDemoteCtx, ptr %dctx, i32 0, i32 2
-  store i32 %orig_owner, ptr %d0
-  store i32 %target_scope, ptr %d1
-  store i32 %epoch, ptr %d2
   call void %vis(ptr %pay, ptr @up_demote_child_handle_cb, ptr @up_demote_child_str_cb, ptr %dctx)
+  br label %wl_loop
+wl_done:
+  %final_p = load ptr, ptr %d3
+  %need_free = icmp ne ptr %final_p, %inl
+  br i1 %need_free, label %do_free, label %done
+do_free:
+  call void @free(ptr %final_p)
   br label %done
 done:
   ret void
@@ -4458,7 +4527,7 @@ entry:
   ret void
 }
 
-; === Cycle-safe recursive handle promotion ===
+; === Cycle-safe iterative handle promotion (O(1) C stack even for deep object graphs) ===
 define internal void @up_promote_child_handle_cb(i64 %h, ptr %ctx) {
 entry:
   %is0 = icmp eq i64 %h, 0
@@ -4484,11 +4553,12 @@ go:
   %ok = and i1 %ok1, %ok2
   br i1 %ok, label %rec, label %done
 rec:
-  %ts_p = getelementptr %UpPromoteCtx, ptr %ctx, i32 0, i32 0
-  %ep_p = getelementptr %UpPromoteCtx, ptr %ctx, i32 0, i32 1
-  %ts = load i32, ptr %ts_p
-  %ep = load i32, ptr %ep_p
-  call void @up_promote_rec(i32 %idx, i32 %ts, i32 %ep)
+  %wpp = getelementptr %UpPromoteCtx, ptr %ctx, i32 0, i32 2
+  %wlp = getelementptr %UpPromoteCtx, ptr %ctx, i32 0, i32 3
+  %wcp = getelementptr %UpPromoteCtx, ptr %ctx, i32 0, i32 4
+  %wip = getelementptr %UpPromoteCtx, ptr %ctx, i32 0, i32 5
+  %inl = load ptr, ptr %wip
+  call void @up_wl_push_i32(ptr %wpp, ptr %wlp, ptr %wcp, ptr %inl, i32 %idx)
   br label %done
 done:
   ret void
@@ -4504,7 +4574,34 @@ entry:
 
 define internal void @up_promote_rec(i32 %idx, i32 %target_scope, i32 %epoch) {
 entry:
-  %s = call ptr @up_slot_ptr(i32 %idx)
+  %inl = alloca [64 x i32], align 4
+  %pctx = alloca %UpPromoteCtx, align 8
+  %p0 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 0
+  %p1 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 1
+  %p2 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 2
+  %p3 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 3
+  %p4 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 4
+  %p5 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 5
+  store i32 %target_scope, ptr %p0
+  store i32 %epoch, ptr %p1
+  store ptr %inl, ptr %p2
+  store i64 1, ptr %p3
+  store i64 64, ptr %p4
+  store ptr %inl, ptr %p5
+  store i32 %idx, ptr %inl
+  %tgt_d = call i32 @up_scope_depth(i32 %target_scope)
+  br label %wl_loop
+wl_loop:
+  %wlen = load i64, ptr %p3
+  %has = icmp ugt i64 %wlen, 0
+  br i1 %has, label %wl_pop, label %wl_done
+wl_pop:
+  %wlen1 = sub i64 %wlen, 1
+  store i64 %wlen1, ptr %p3
+  %warr = load ptr, ptr %p2
+  %wp = getelementptr i32, ptr %warr, i64 %wlen1
+  %cur_idx = load i32, ptr %wp
+  %s = call ptr @up_slot_ptr(i32 %cur_idx)
   %st_p = getelementptr %UpSlot, ptr %s, i32 0, i32 6
   %pm_p = getelementptr %UpSlot, ptr %s, i32 0, i32 4
   %st = load i8, ptr %st_p
@@ -4513,13 +4610,12 @@ entry:
   %c1 = icmp ne i8 %al, 0
   %c2 = icmp ne i32 %pm, %epoch
   %go = and i1 %c1, %c2
-  br i1 %go, label %mark, label %done
+  br i1 %go, label %mark, label %wl_loop
 mark:
   store i32 %epoch, ptr %pm_p
   %ow_p = getelementptr %UpSlot, ptr %s, i32 0, i32 3
   %ow = load i32, ptr %ow_p
   %ow_d = call i32 @up_scope_depth(i32 %ow)
-  %tgt_d = call i32 @up_scope_depth(i32 %target_scope)
   %deeper = icmp ugt i32 %ow_d, %tgt_d
   %ow_is_reg = icmp slt i32 %ow, 0
   %ow_diff = icmp ne i32 %ow, %target_scope
@@ -4527,10 +4623,10 @@ mark:
   %esc0 = and i1 %ow_is_reg, %ow_diff
   %esc = and i1 %esc0, %tgt_le
   %should_move = or i1 %deeper, %esc
-  br i1 %should_move, label %move, label %done
+  br i1 %should_move, label %move, label %wl_loop
 move:
   store i32 %target_scope, ptr %ow_p
-  call void @up_scope_add_slot(i32 %target_scope, i32 %idx)
+  call void @up_scope_add_slot(i32 %target_scope, i32 %cur_idx)
   %di = call i32 @up_slot_desc_idx(ptr %s)
   %di64 = zext i32 %di to i64
   %desc_p = getelementptr [2048 x %UpTypeDesc], ptr @up_g_descs, i64 0, i64 %di64
@@ -4540,14 +4636,16 @@ move:
   %hv = icmp ne ptr %vis, null
   %hp = icmp ne ptr %pay, null
   %do_v = and i1 %hv, %hp
-  br i1 %do_v, label %visit_kids, label %done
+  br i1 %do_v, label %visit_kids, label %wl_loop
 visit_kids:
-  %pctx = alloca %UpPromoteCtx, align 4
-  %p0 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 0
-  %p1 = getelementptr %UpPromoteCtx, ptr %pctx, i32 0, i32 1
-  store i32 %target_scope, ptr %p0
-  store i32 %epoch, ptr %p1
   call void %vis(ptr %pay, ptr @up_promote_child_handle_cb, ptr @up_promote_child_str_cb, ptr %pctx)
+  br label %wl_loop
+wl_done:
+  %final_p = load ptr, ptr %p2
+  %need_free = icmp ne ptr %final_p, %inl
+  br i1 %need_free, label %do_free, label %done
+do_free:
+  call void @free(ptr %final_p)
   br label %done
 done:
   ret void

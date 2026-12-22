@@ -217,11 +217,17 @@ entry:
   %esz_p = getelementptr %UpGMapEntry, ptr null, i32 1
   %esz = ptrtoint ptr %esz_p to i64
   %new_entries = call ptr @calloc(i64 %new_cap, i64 %esz)
+  %ne_null = icmp eq ptr %new_entries, null
+  br i1 %ne_null, label %rehash_oom, label %rehash_ok
+rehash_oom:
+  call void @up_oom()
+  unreachable
+rehash_ok:
   %mask = sub i64 %new_cap, 1
   br label %loop
 loop:
-  %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
-  %nused = phi i64 [ 0, %entry ], [ %nused_n, %latch ]
+  %i = phi i64 [ 0, %rehash_ok ], [ %i_n, %latch ]
+  %nused = phi i64 [ 0, %rehash_ok ], [ %nused_n, %latch ]
   %end = icmp uge i64 %i, %old_cap
   br i1 %end, label %finish, label %body
 body:

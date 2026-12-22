@@ -493,7 +493,28 @@ class TypeChecker {
         for i in range(len(reqMs)) {
             rm = reqMs[i]
             if rm == "init" { continue }
-            if this.findClassMethodKey(clsName, rm) == "" { return false }
+            implKey = this.findClassMethodKey(clsName, rm)
+            if implKey == "" { return false }
+            reqKey = ifaceName + "__" + rm
+            if this.fnParamTypes.has(reqKey) && this.fnParamTypes.has(implKey) {
+                reqPs = this.fnParamTypes[reqKey]
+                impPs = this.fnParamTypes[implKey]
+                if len(reqPs) != len(impPs) { return false }
+                for pi in range(len(reqPs)) {
+                    # Skip implicit 'this' receiver at index 0
+                    if pi == 0 { continue }
+                    if !this.typesCompat(impPs[pi], reqPs[pi]) { return false }
+                }
+            }
+            if this.fnRets.has(reqKey) && this.fnRets.has(implKey) {
+                rRet = this.fnRets[reqKey]
+                iRet = this.fnRets[implKey]
+                if rRet == "nil" {
+                    if iRet != "nil" { return false }
+                } else if !this.typesCompat(rRet, iRet) {
+                    return false
+                }
+            }
         }
         return true
     }
@@ -974,29 +995,46 @@ class TypeChecker {
             gs = this.setElemType(gBase)
             return this.typesCompat(es, gs) && this.typesCompat(gs, es)
         }
-        # Wrapper handles: Weak<T>, UpFlow<T>, Side<T>
+        # Wrapper handles: Weak<T>, UpFlow<T>, Side<T> (layout-preserving compatibility)
         if eBase.startsWith("Weak<") || gBase.startsWith("Weak<") {
             if !eBase.startsWith("Weak<") || !gBase.startsWith("Weak<") { return false }
-            return this.typesCompat(eBase.slice(5, len(eBase) - 1), gBase.slice(5, len(gBase) - 1))
+            ew = eBase.slice(5, len(eBase) - 1)
+            gw = gBase.slice(5, len(gBase) - 1)
+            if this.isTaggedUnion(this.stripOpt(ew)) != this.isTaggedUnion(this.stripOpt(gw)) { return false }
+            return this.typesCompat(ew, gw)
         }
         if eBase.startsWith("UpFlow<") || gBase.startsWith("UpFlow<") {
             if !eBase.startsWith("UpFlow<") || !gBase.startsWith("UpFlow<") { return false }
-            return this.typesCompat(eBase.slice(7, len(eBase) - 1), gBase.slice(7, len(gBase) - 1))
+            ef = eBase.slice(7, len(eBase) - 1)
+            gf = gBase.slice(7, len(gBase) - 1)
+            if this.isTaggedUnion(this.stripOpt(ef)) != this.isTaggedUnion(this.stripOpt(gf)) { return false }
+            if upIsFloatType(this.stripOpt(ef)) != upIsFloatType(this.stripOpt(gf)) { return false }
+            return this.typesCompat(ef, gf)
         }
         if eBase.startsWith("Side<") || gBase.startsWith("Side<") {
             if !eBase.startsWith("Side<") || !gBase.startsWith("Side<") { return false }
-            return this.typesCompat(eBase.slice(5, len(eBase) - 1), gBase.slice(5, len(gBase) - 1))
+            esd = eBase.slice(5, len(eBase) - 1)
+            gsd = gBase.slice(5, len(gBase) - 1)
+            if this.isTaggedUnion(this.stripOpt(esd)) != this.isTaggedUnion(this.stripOpt(gsd)) { return false }
+            if upIsFloatType(this.stripOpt(esd)) != upIsFloatType(this.stripOpt(gsd)) { return false }
+            return this.typesCompat(esd, gsd)
         }
-        # Function types: exact arity + contravariant parameter types + covariant return type
+        # Function types: exact arity + contravariant parameter types + covariant return type (layout-preserving)
         if upIsFnType(eBase) || upIsFnType(gBase) {
             if !upIsFnType(eBase) || !upIsFnType(gBase) { return false }
             ep = upFnParamTypes(eBase)
             gp = upFnParamTypes(gBase)
             if len(ep) != len(gp) { return false }
             for fi in range(len(ep)) {
+                if this.isTaggedUnion(this.stripOpt(ep[fi])) != this.isTaggedUnion(this.stripOpt(gp[fi])) { return false }
+                if upIsFloatType(this.stripOpt(ep[fi])) != upIsFloatType(this.stripOpt(gp[fi])) { return false }
                 if !this.typesCompat(gp[fi], ep[fi]) { return false }
             }
-            return this.typesCompat(upFnRetType(eBase), upFnRetType(gBase))
+            er = upFnRetType(eBase)
+            gr = upFnRetType(gBase)
+            if this.isTaggedUnion(this.stripOpt(er)) != this.isTaggedUnion(this.stripOpt(gr)) { return false }
+            if upIsFloatType(this.stripOpt(er)) != upIsFloatType(this.stripOpt(gr)) { return false }
+            return this.typesCompat(er, gr)
         }
         # Class inheritance: implicit upcast (Derived -> Base) is valid; downcast & unrelated classes are rejected
         eRes = this.resolveCls(eBase)
@@ -1017,13 +1055,14 @@ class TypeChecker {
             if !this.isRecordType(eBase) || !this.isRecordType(gBase) { return false }
             return eBase == gBase
         }
-        # Tuple compatibility: exact arity & element compatibility
+        # Tuple compatibility: exact arity & layout-preserving element compatibility
         if this.isTupleType(eBase) || this.isTupleType(gBase) {
             if !this.isTupleType(eBase) || !this.isTupleType(gBase) { return false }
             ea = this.tupleElemTypes(eBase)
             ga = this.tupleElemTypes(gBase)
             if len(ea) != len(ga) { return false }
             for ti in range(len(ea)) {
+                if this.isTaggedUnion(this.stripOpt(ea[ti])) != this.isTaggedUnion(this.stripOpt(ga[ti])) { return false }
                 if !this.typesCompat(ea[ti], ga[ti]) { return false }
             }
             return true
@@ -2116,7 +2155,7 @@ class TypeChecker {
     func findClassField(clsName: str, fieldName: str) -> str {
         cur = clsName
         steps = 0
-        while cur != "" && steps < 16 {
+        while cur != "" && steps < 64 {
             if this.clsFields.has(cur) {
                 fl = this.clsFields[cur]
                 ft = this.clsFtypes[cur]
@@ -2135,7 +2174,7 @@ class TypeChecker {
         out = List<str>()
         cur = clsName
         steps = 0
-        while cur != "" && steps < 16 {
+        while cur != "" && steps < 64 {
             if this.clsFields.has(cur) {
                 fl = this.clsFields[cur]
                 for i in range(len(fl)) { out.push(fl[i]) }
@@ -2150,7 +2189,7 @@ class TypeChecker {
     func findClassMethodKey(clsName: str, mname: str) -> str {
         cur = clsName
         steps = 0
-        while cur != "" && steps < 16 {
+        while cur != "" && steps < 64 {
             mk = cur + "__" + mname
             if this.fnRets.has(mk) { return mk }
             if !this.clsParents.has(cur) { break }
@@ -2158,10 +2197,25 @@ class TypeChecker {
             steps += 1
         }
         if (this.interfaceIds.has(clsName) || this.abstractClasses.has(clsName)) && this.clsInterfaces.has(clsName) {
+            # BFS across multi-level interface inheritance (`interface C : B; interface B : A`)
+            queue = List<str>()
+            seenI = Map<str, int>()
             ifls = this.clsInterfaces[clsName]
-            for i in range(len(ifls)) {
-                mk2 = ifls[i] + "__" + mname
+            for i in range(len(ifls)) { queue.push(ifls[i]) }
+            qi = 0
+            while qi < len(queue) && qi < 64 {
+                ifn = queue[qi]
+                qi += 1
+                if seenI.has(ifn) { continue }
+                seenI[ifn] = 1
+                mk2 = ifn + "__" + mname
                 if this.fnRets.has(mk2) { return mk2 }
+                if this.clsInterfaces.has(ifn) {
+                    subIfls = this.clsInterfaces[ifn]
+                    for si in range(len(subIfls)) {
+                        if !seenI.has(subIfls[si]) { queue.push(subIfls[si]) }
+                    }
+                }
             }
         }
         return ""
@@ -2171,7 +2225,7 @@ class TypeChecker {
         out = List<str>()
         cur = clsName
         steps = 0
-        while cur != "" && steps < 16 {
+        while cur != "" && steps < 64 {
             if this.clsMethods.has(cur) {
                 ml = this.clsMethods[cur]
                 for i in range(len(ml)) { out.push(ml[i]) }

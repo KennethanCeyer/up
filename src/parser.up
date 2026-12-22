@@ -1,10 +1,23 @@
 # Self-hosted up compiler: Full recursive-descent + Pratt parser
 
+import c
+import os
 import file
 import path
 import TokKind, Tok from token
 import NodeKind, Node from ast
 import Diag, diagDedup from diag
+
+@c.extern(lib = "libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", sym = "readlink")
+func parserCReadlink(path: str, buf: Ptr, sz: int) -> int
+
+func parserIsSymlink(p: str) -> bool {
+    if p == "" || os.platform() == "windows" { return false }
+    if !c.hasSym("libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", "readlink") { return false }
+    buf = c.alloc(16)
+    n = parserCReadlink(p, buf.ptr(), 15)
+    return n >= 0
+}
 
 class Parser {
     toks: List<Tok>
@@ -2882,6 +2895,7 @@ class Parser {
                 savePosM = this.pos
                 saveErrM = len(this.errs)
                 saveDiagM = len(this.diags)
+                saveGtM = len(this.gtLogPos)
                 this.adv()
                 candK = this.parseExpr()
                 if this.cur().kind == TokKind.RBracket && this.peek(1).kind == TokKind.Colon {
@@ -2890,6 +2904,7 @@ class Parser {
                     firstIsMap = true
                     firstTag = "dyn"
                 } else {
+                    this.restoreGtLog(saveGtM)
                     this.pos = savePosM
                     while len(this.errs) > saveErrM { this.errs.pop() }
                     while len(this.diags) > saveDiagM { this.diags.pop() }
@@ -2934,6 +2949,7 @@ class Parser {
                     savePosE = this.pos
                     saveErrE = len(this.errs)
                     saveDiagE = len(this.diags)
+                    saveGtE = len(this.gtLogPos)
                     this.adv()
                     candEK = this.parseExpr()
                     if this.cur().kind == TokKind.RBracket && this.peek(1).kind == TokKind.Colon {
@@ -2941,6 +2957,7 @@ class Parser {
                         entryKey = candEK
                         entryTag = "dyn"
                     } else {
+                        this.restoreGtLog(saveGtE)
                         this.pos = savePosE
                         while len(this.errs) > saveErrE { this.errs.pop() }
                         while len(this.diags) > saveDiagE { this.diags.pop() }
@@ -3033,21 +3050,42 @@ class Parser {
                     fullP = path.join(baseDir, relP)
                 }
             }
-            if fullP.startsWith("/dev/") || fullP.startsWith("/proc/") || fullP.startsWith("/sys/") || file.isDir(fullP) {
+            # Canonicalize slashes and `.` / `..` segments to block `//dev/zero`, `/dev/../dev/zero`, symlinks, and NUL paths
+            normSrcE = fullP.replace("\\", "/")
+            isAbsNormE = normSrcE.startsWith("/")
+            rawSegsE = normSrcE.split("/")
+            cleanSegsE = List<str>()
+            for si in range(len(rawSegsE)) {
+                seg = rawSegsE[si]
+                if seg == "" || seg == "." { continue }
+                if seg == ".." {
+                    if len(cleanSegsE) > 0 && cleanSegsE[len(cleanSegsE) - 1] != ".." {
+                        _ = cleanSegsE.pop()
+                    } else if !isAbsNormE {
+                        cleanSegsE.push("..")
+                    }
+                    continue
+                }
+                cleanSegsE.push(seg)
+            }
+            normPE = cleanSegsE.join("/")
+            if isAbsNormE { normPE = "/" + normPE }
+            isSpecialE = normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/")
+            if isSpecialE || file.isDir(normPE) || parserIsSymlink(normPE) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)
                 if embKind == "embed" {
                     return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
                 }
                 return this.addNode(NodeKind.EmbedBytes, "", "", 0, -1, -1, -1, t.line, t.file)
             }
-            if !file.exists(fullP) {
-                this.addErr("E_EMBED_NOT_FOUND", "embedded asset not found: '" + relP + "' (resolved to '" + fullP + "')", "verify the path relative to the current .up source file", pathTok)
+            if !file.exists(normPE) {
+                this.addErr("E_EMBED_NOT_FOUND", "embedded asset not found: '" + relP + "' (resolved to '" + normPE + "')", "verify the path relative to the current .up source file", pathTok)
                 if embKind == "embed" {
                     return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
                 }
                 return this.addNode(NodeKind.EmbedBytes, "", "", 0, -1, -1, -1, t.line, t.file)
             }
-            embSz = file.fileSize(fullP)
+            embSz = file.fileSize(normPE)
             if embSz < 0 || embSz > 33554432 {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset '" + relP + "' exceeds maximum allowed size (32 MiB)", "keep embedded assets under 32 MiB", pathTok)
                 if embKind == "embed" {
@@ -3055,12 +3093,12 @@ class Parser {
                 }
                 return this.addNode(NodeKind.EmbedBytes, "", "", 0, -1, -1, -1, t.line, t.file)
             }
-            this.embedFiles.push(fullP)
+            this.embedFiles.push(normPE)
             if embKind == "embed" {
-                embContent = file.readAll(fullP)
+                embContent = file.readAll(normPE)
                 return this.addNode(NodeKind.StrLit, embContent, "", 0, -1, -1, -1, t.line, t.file)
             }
-            return this.addNode(NodeKind.EmbedBytes, fullP, "", 0, -1, -1, -1, t.line, t.file)
+            return this.addNode(NodeKind.EmbedBytes, normPE, "", 0, -1, -1, -1, t.line, t.file)
         }
         this.addErr("E_PARSE", "unexpected expression token '" + t.val + "'", "", t)
         this.adv()
