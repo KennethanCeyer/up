@@ -319,3 +319,68 @@ test "v0.5.0 lexer in-process coverage: escapes, unicode, char/byte literals, op
         assertTrue(len(lrBad.diags) > 0)
     }
 }
+
+test "v0.5.0 & adversarial in-process codegen coverage: uint64, casts, unions, StrSpan, wasm" {
+    # Exercise full in-process frontend + borrow + optimizer + codegen across v0.5.0 & adversarial suites
+    assertTrue(compilePathInProcess("tests/v05_ecosystem_features_test.up", false, false) > 1000)
+    assertTrue(compilePathInProcess("tests/adversarial_overflow_bounds_test.up", false, false) > 1000)
+    assertTrue(compilePathInProcess("tests/adversarial_types_casting_boxing_test.up", false, false) > 1000)
+
+    # Also exercise wasmMode codegen paths (uint64 div/mod/cmp, float->int casts, StrSpan, tagged union return, float %=)
+    wasmSrc = """
+type UVal = int | str | List<int>
+
+func makeUnionStr(flag: bool) -> UVal {
+    if flag { return "hello_" + str(123) }
+    xs = [1, 2, 3]
+    return xs
+}
+
+func runAll(uA: uint64, uB: uint64, f: float, oi: int?) -> int {
+    q = uA / uB
+    r = uA % uB
+    sh = uA >> uB
+    c1 = (uA > uB) && (uA >= uB) && !(uA < uB) && !(uA <= uB)
+    fx = f
+    fx %= 2.0
+    fi = f as int
+    fs = f as? int
+    s1 = "abcdef"
+    sp1 = s1.readN(0, 3)
+    sp2 = s1.readN(1, 3)
+    eqSp = (sp1 == sp2) || (sp1 != "xyz") || ("abc" == sp1)
+    uOpt: UVal? = oi as? UVal
+    xs = [1, 2, 3]
+    spL = xs as Span<int>
+    backL = spL as List<int>
+    for i in range(0, 4, 1) {
+        if c1 && eqSp && uOpt == nil && fs == nil {
+            return int(q) + int(r) + int(sh) + fi + len(backL) + i
+        }
+    }
+    return 0
+}
+
+func main() {
+    _ = makeUnionStr(true)
+    print(runAll(10 as uint64, 2 as uint64, 5.5, nil))
+}
+"""
+    toksW = lexFile(wasmSrc, "wasm_cov_v05.up")
+    pW = Parser(toksW)
+    pW.sources["wasm_cov_v05.up"] = wasmSrc
+    pW.parseProgram()
+    assertEq(len(pW.errs), 0)
+    tcW = TypeChecker(pW)
+    tcW.checkProgram()
+    assertEq(len(tcW.errs), 0)
+    bcW = BorrowChecker(pW, tcW)
+    bcW.checkProgram()
+    assertEq(len(bcW.errs), 0)
+    optW = Optimizer(pW, tcW)
+    optW.analyze()
+    cgW = Codegen(pW, tcW, optW, "", 0)
+    cgW.wasmMode = true
+    irW = cgW.generate()
+    assertTrue(len(irW) > 500)
+}

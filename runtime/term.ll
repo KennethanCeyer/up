@@ -503,7 +503,7 @@ entry:
   %w1 = select i1 %lo, i64 1, i64 %width
   %hi = icmp sgt i64 %w1, 200
   %w = select i1 %hi, i64 200, i64 %w1
-  %r_lt0 = fcmp olt double %ratio, 0.0
+  %r_lt0 = fcmp ule double %ratio, 0.0
   %r1 = select i1 %r_lt0, double 0.0, double %ratio
   %r_gt1 = fcmp ogt double %r1, 1.0
   %r = select i1 %r_gt1, double 1.0, double %r1

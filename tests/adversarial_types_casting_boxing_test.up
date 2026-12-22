@@ -12,6 +12,7 @@ import json
 import lexFileWithDiags from src.lexer
 import Parser from src.parser
 import TypeChecker from src.types
+import BorrowChecker from src.borrow
 import Diag from src.diag
 
 type AdvUnion = int | str | float | bool
@@ -250,4 +251,80 @@ test "adversarial static type rejection: cyclic inheritance, invalid casts, mism
 
     # Builtin nominal type nonexistent field -> E_UNDEFINED_FIELD (never LLVM GEP crash)
     assertTrue(checkHasErr("import http\nfunc main() { h = Map<str, str>(); r = http.request(\"GET\", \"http://127.0.0.1/\", h, \"\", 10); _ = r.status }\n", "E_UNDEFINED_FIELD"))
+
+    # Unsound mutable container covariance & fixed Array length mismatch -> E_TYPE_MISMATCH
+    assertTrue(checkHasErr("class Base { x: int }\nclass Sub : Base { y: int }\nfunc main() { subs: List<Sub> = [Sub(1, 2)]; bases: List<Base> = subs; _ = bases }\n", "E_TYPE_MISMATCH"))
+    assertTrue(checkHasErr("type U = int | str\nfunc main() { xs: List<int> = [1, 2]; us: List<U> = xs; _ = us }\n", "E_TYPE_MISMATCH"))
+    assertTrue(checkHasErr("func take4(a: Array[int|4]) {}\nfunc main() { a2: Array[int|2] = [1, 2]; take4(a2) }\n", "E_INVALID_ARG_TYPE"))
+    assertTrue(checkHasErr("class Base { x: int }\nclass Sub : Base { y: int }\nfunc main() { m: Map<str, Sub> = Map<str, Sub>(); m2: Map<str, Base> = m; _ = m2 }\n", "E_TYPE_MISMATCH"))
+    assertTrue(checkHasErr("class Base { x: int }\nclass Sub : Base { y: int }\nfunc main() { s: Set<Sub> = Set<Sub>(); s2: Set<Base> = s; _ = s2 }\n", "E_TYPE_MISMATCH"))
+
+    # Function parameter variance: (Sub)->int NOT assignable to (Base)->int; (Base)->int IS assignable to (Sub)->int
+    assertTrue(checkHasErr("class Base { x: int }\nclass Sub : Base { y: int }\nfunc needBase(f: (Base) -> int) -> int => f(Base(1))\nfunc onlySub(s: Sub) -> int => s.y\nfunc main() { _ = needBase(onlySub) }\n", "E_INVALID_ARG_TYPE"))
+    assertFalse(checkHasErr("class Base { x: int }\nclass Sub : Base { y: int }\nfunc needSub(f: (Sub) -> int) -> int => f(Sub(1, 2))\nfunc anyBase(b: Base) -> int => b.x\nfunc main() { _ = needSub(anyBase) }\n", "E_TYPE_MISMATCH"))
+}
+
+func makeUnionStr(n: int) -> AdvUnion {
+    s = "promoted_" + str(n) + "_payload"
+    return s
+}
+
+class UnionObj {
+    v: int
+    func init(v: int) { this.v = v }
+}
+type ObjOrInt = int | UnionObj
+
+func makeUnionObj(n: int) -> ObjOrInt {
+    o = UnionObj(n * 3)
+    return o
+}
+
+test "adversarial boxing & borrow: tagged union scope promotion, opt->union nil, List<->Span cast, lambda/upflow borrow" {
+    # 1. Returning a tagged union holding a scope-allocated str or class object must promote (zero UAF)
+    uStr = makeUnionStr(42)
+    assertTrue(uStr is str)
+    assertEq(uStr as str, "promoted_42_payload")
+
+    uObj = makeUnionObj(14)
+    assertTrue(uObj is UnionObj)
+    assertEq((uObj as UnionObj).v, 42)
+
+    # 2. Packing runtime-nil optional `str?` / `int?` into `AdvUnion?` via `as?` preserves nil (never NULL payload!)
+    sNil: str? = nil
+    uFromNil = sNil as? AdvUnion
+    assertTrue(uFromNil == nil)
+    assertFalse(uFromNil is str)
+    sSome: str? = "live"
+    uFromSome = sSome as? AdvUnion
+    assertFalse(uFromSome == nil)
+    assertTrue(uFromSome is str)
+    assertEq(uFromSome as str, "live")
+
+    # 3. List<int> as Span<int> and Span<int> as List<int> execute cleanly (formerly LLVM IR type crash)
+    xs = [10, 20, 30]
+    sp = xs as Span<int>
+    assertEq(len(sp), 3)
+    assertEq(sp[1], 20)
+    back = sp as List<int>
+    assertEq(len(back), 3)
+    assertEq(back[2], 30)
+
+    # 4. BorrowChecker catches use-after-drop in lambda, StrSpan escape in tuple/map/set, and non-Sendable upflow receiver
+    badBorrows = [
+        "func main() { xs = [1, 2]; f = () => { drop(xs); return len(xs) }; _ = f() }\n",
+        "func main() { s = \"hello\"; t = (s.readN(0, 2), 1); _ = t }\n",
+        "func main() { s = \"hello\"; m = {\"k\": s.readN(0, 2)}; _ = m }\n",
+        "func main() { xs = [1, 2]; f = up xs.push(3); _ = down f }\n",
+    ]
+    for i in range(len(badBorrows)) {
+        lr = lexFileWithDiags(badBorrows[i], "borr_" + str(i) + ".up", 1, 1, 0)
+        p = Parser(lr.toks)
+        p.parseProgram()
+        tc = TypeChecker(p)
+        tc.checkProgram()
+        bc = BorrowChecker(p, tc)
+        bc.checkProgram()
+        assertGe(len(bc.errs) + len(bc.diags), 1)
+    }
 }

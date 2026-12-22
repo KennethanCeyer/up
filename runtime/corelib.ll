@@ -583,8 +583,9 @@ entry:
 }
 
 ; === RwLock (pthread_rwlock_t — sync-shared multi-reader / single-writer lock) ===
-define internal void @up_rwlock_deinit(ptr %p) {
+define internal void @up_rwlock_deinit(i64 %h) {
 entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483635, i32 0, i32 0)
   %rc = call i32 @pthread_rwlock_destroy(ptr %p)
   ret void
 }
@@ -592,7 +593,7 @@ entry:
 define internal ptr @up_rwlock_new() {
 entry:
   %sc = call i32 @up_scope_current()
-  %h = call i64 @up_alloc(i32 %sc, i32 2147483635, ptr @.cl_rwlock_type, i64 64, ptr @up_rwlock_deinit, ptr null, i32 0, i32 0)
+  %h = call i64 @up_alloc(i32 %sc, i32 2147483635, ptr @.cl_rwlock_type, i64 256, ptr @up_rwlock_deinit, ptr null, i32 0, i32 0)
   %p = call ptr @up_deref(i64 %h, i32 2147483635, i32 0, i32 0)
   %rc = call i32 @pthread_rwlock_init(ptr %p, ptr null)
   ret ptr %p

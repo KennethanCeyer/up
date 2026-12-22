@@ -78,6 +78,94 @@ func lexAppendUtf8(sb: StrBuf, cp: int) -> nil {
     }
 }
 
+func lexIsUnescapedQuote(s: str, idx: int) -> bool {
+    if s.byteAt(idx) != 34 { return false }
+    bs = 0
+    k = idx - 1
+    while k >= 0 && s.byteAt(k) == 92 {
+        bs += 1
+        k -= 1
+    }
+    return (bs & 1) == 0
+}
+
+func lexFloatOverflowsF64(numS: str) -> bool {
+    # IEEE-754 double max is 1.7976931348623157e308.
+    # Compute effective base-10 exponent from mantissa significant digits + explicit exponent.
+    n = len(numS)
+    ePos = n
+    for k in range(n) {
+        b = numS.byteAt(k)
+        if b == 101 || b == 69 { ePos = k; break }
+    }
+    # Parse mantissa: track first non-zero significant digit and integer/fraction position
+    firstSig = -1
+    sigDigits = StrBuf()
+    intDigits = 0
+    seenDot = false
+    for k in range(ePos) {
+        b = numS.byteAt(k)
+        if b == 95 { continue }
+        if b == 46 { seenDot = true; continue }
+        if b >= 48 && b <= 57 {
+            if !seenDot {
+                if firstSig >= 0 || b != 48 {
+                    if firstSig < 0 { firstSig = 0 }
+                    intDigits += 1
+                    if sigDigits.len() < 18 { sigDigits.appendByte(byte(b)) }
+                }
+            } else {
+                if firstSig < 0 {
+                    if b != 48 {
+                        firstSig = 1
+                        if sigDigits.len() < 18 { sigDigits.appendByte(byte(b)) }
+                    } else {
+                        intDigits -= 1
+                    }
+                } else {
+                    if sigDigits.len() < 18 { sigDigits.appendByte(byte(b)) }
+                }
+            }
+        }
+    }
+    # All-zero mantissa (0.0e99999) never overflows
+    if firstSig < 0 { return false }
+    mantExp = intDigits - 1
+    if firstSig == 1 { mantExp = intDigits - 1 }
+    # Parse explicit exponent (if any)
+    explicitExp = 0
+    if ePos < n {
+        ep = ePos + 1
+        isNeg = false
+        if ep < n && numS.byteAt(ep) == 45 { isNeg = true; ep += 1 }
+        else if ep < n && numS.byteAt(ep) == 43 { ep += 1 }
+        while ep < n && (numS.byteAt(ep) == 48 || numS.byteAt(ep) == 95) { ep += 1 }
+        ev = 0
+        for k in range(ep, n) {
+            b = numS.byteAt(k)
+            if b == 95 { continue }
+            if b >= 48 && b <= 57 {
+                if ev < 1000000 { ev = ev * 10 + (b - 48) }
+            }
+        }
+        if isNeg { explicitExp = 0 - ev } else { explicitExp = ev }
+    }
+    effExp = mantExp + explicitExp
+    if effExp > 308 { return true }
+    if effExp < 308 { return false }
+    # Exact boundary effExp == 308: compare normalized significant digits against 17976931348623157
+    sig = sigDigits.str()
+    lim = "17976931348623157"
+    for k in range(len(lim)) {
+        a = 48
+        if k < len(sig) { a = sig.byteAt(k) }
+        c = lim.byteAt(k)
+        if a < c { return false }
+        if a > c { return true }
+    }
+    return false
+}
+
 func lexIntOverflowsU64Max(digits: str) -> bool {
     # Fast path: any literal shorter than 19 digits cannot overflow i64
     n = len(digits)
@@ -323,7 +411,7 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
             fi = 0
             while fi < len(inner) {
                 fc = inner.byteAt(fi)
-                if fc == 34 && (fi == 0 || inner.byteAt(fi - 1) != 92) {
+                if lexIsUnescapedQuote(inner, fi) {
                     inS = !inS
                     fi += 1
                     continue
@@ -365,7 +453,7 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
                         inQ = false
                         for ai in range(len(rawArgs)) {
                             ab = rawArgs.byteAt(ai)
-                            if ab == 34 && (ai == 0 || rawArgs.byteAt(ai - 1) != 92) { inQ = !inQ }
+                            if lexIsUnescapedQuote(rawArgs, ai) { inQ = !inQ }
                             else if ab == 44 && !inQ {
                                 fa1 = rawArgs.readN(0, ai).toStr().trim()
                                 fa2 = rawArgs.readN(ai + 1, len(rawArgs) - ai - 1).toStr().trim()
@@ -400,7 +488,7 @@ func lexEmitTemplate(toks: List<Tok>, diags: List<Diag>, raw: str, stLine: int, 
             si = 0
             while si < len(inner) {
                 sc = inner.byteAt(si)
-                if sc == 34 && (si == 0 || inner.byteAt(si - 1) != 92) {
+                if lexIsUnescapedQuote(inner, si) {
                     inS = !inS
                     si += 1
                     continue
@@ -1135,7 +1223,12 @@ func lexFileWithDiagsDepth(src: str, filename: str, baseLine: int, baseCol: int,
                     if numS.contains("e") { numS = numS.replace("e", ".0e") }
                     else if numS.contains("E") { numS = numS.replace("E", ".0E") }
                 }
-                toks.push(Tok(TokKind.Float, numS, stLine, stCol, stByte, baseByte + i, filename))
+                if lexFloatOverflowsF64(numS) {
+                    diags.push(Diag("E_INVALID_NUMBER", "float literal '" + numS + "' overflows 64-bit IEEE-754 double range", "use a finite value within [-1.79e308, 1.79e308] or `1.0 / 0.0` for infinity", filename, stLine, stCol, stByte, baseByte + i))
+                    toks.push(Tok(TokKind.Float, "0.0", stLine, stCol, stByte, baseByte + i, filename))
+                } else {
+                    toks.push(Tok(TokKind.Float, numS, stLine, stCol, stByte, baseByte + i, filename))
+                }
             } else {
                 if lexIntOverflowsU64Max(numS) {
                     diags.push(Diag("E_INVALID_NUMBER", "integer literal '" + numS + "' overflows 64-bit signed int range", "use a value within 64-bit signed int range or a float literal", filename, stLine, stCol, stByte, baseByte + i))

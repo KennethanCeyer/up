@@ -451,6 +451,10 @@ class Parser {
             if this.consumeOptTypeQuestion() { res += "?" }
             return res
         }
+        if t.kind != TokKind.Ident && t.kind != TokKind.Int && t.kind != TokKind.KwNil && t.kind != TokKind.KwFunc && t.kind != TokKind.KwSide && t.kind != TokKind.KwUp {
+            this.addErr("E_PARSE", "expected type name, got '" + t.val + "'", "provide a valid type name after ':' or in generic arguments", t)
+            return "unknown"
+        }
         name = this.adv().val
         # Module-qualified type name: `ns.TypeName` (never consume `.method(` in receiver declarations `func T.m(...)`)
         if this.cur().kind == TokKind.Dot && this.peek(1).kind == TokKind.Ident && this.peek(2).kind != TokKind.LParen {
@@ -507,10 +511,19 @@ class Parser {
             name = name + "." + this.adv().val
         }
         if this.typeAliases.has(name) {
-            name = this.typeAliases[name]
+            expAlias = this.typeAliases[name]
+            if len(expAlias) > 4096 {
+                this.addErr("E_TYPE_CYCLE", "expanded type alias '" + name + "' exceeds maximum type size (4096 bytes)", "break recursive or exponential type alias chains", t)
+                return "unknown"
+            }
+            name = expAlias
         }
         if this.consumeOptTypeQuestion() {
             name = name + "?"
+        }
+        if len(name) > 8192 {
+            this.addErr("E_TYPE_CYCLE", "type expression exceeds maximum size (8192 bytes)", "simplify deeply expanded generic/tuple type aliases", t)
+            return "unknown"
         }
         return name
     }
@@ -854,28 +867,53 @@ class Parser {
                         unionParts = unionParts + "|" + nextTy
                     }
                     if aliasName != "" {
-                        if !isUnion {
-                            isCycle = this.typeRefsIdent(firstTy, aliasName)
-                            curT = firstTy
-                            steps = 0
-                            while !isCycle && steps < 32 && this.typeAliases.has(curT) {
-                                curT = this.typeAliases[curT]
-                                if this.typeRefsIdent(curT, aliasName) { isCycle = true }
-                                steps += 1
+                        # Transitive cycle detection across both typeAliases and unionTypes (handles `type A = List<B>; type B = List<A>` and `type U = A | int; type A = U`)
+                        targetBody = firstTy
+                        if isUnion { targetBody = unionParts }
+                        isCycle = this.typeRefsIdent(targetBody, aliasName)
+                        if !isCycle {
+                            visited = Map<str, int>()
+                            queue = [targetBody]
+                            qi = 0
+                            while qi < len(queue) && !isCycle && qi < 256 {
+                                curBody = queue[qi]
+                                qi += 1
+                                # Scan identifiers inside curBody and expand any known alias/union
+                                bi = 0
+                                blen = len(curBody)
+                                while bi < blen {
+                                    bch = curBody.byteAt(bi)
+                                    if (bch >= 65 && bch <= 90) || (bch >= 97 && bch <= 122) || bch == 95 {
+                                        bst = bi
+                                        while bi < blen {
+                                            bc2 = curBody.byteAt(bi)
+                                            if (bc2 >= 65 && bc2 <= 90) || (bc2 >= 97 && bc2 <= 122) || (bc2 >= 48 && bc2 <= 57) || bc2 == 95 { bi += 1 }
+                                            else { break }
+                                        }
+                                        idName = curBody.slice(bst, bi)
+                                        if idName == aliasName {
+                                            isCycle = true
+                                            break
+                                        }
+                                        if !visited.has(idName) {
+                                            visited[idName] = 1
+                                            if this.typeAliases.has(idName) { queue.push(this.typeAliases[idName]) }
+                                            if this.unionTypes.has(idName) { queue.push(this.unionTypes[idName]) }
+                                        }
+                                    } else {
+                                        bi += 1
+                                    }
+                                }
                             }
-                            if isCycle {
-                                this.addErr("E_TYPE_CYCLE", "cyclic type alias involving '" + aliasName + "'", "break the cycle so the type alias resolves to a concrete type", aliasTok)
-                            } else {
-                                this.typeAliases[aliasName] = firstTy
-                                this.typeAliasFiles[aliasName] = aliasTok.file
-                            }
+                        }
+                        if isCycle {
+                            this.addErr("E_TYPE_CYCLE", "cyclic type alias involving '" + aliasName + "'", "break the cycle so the type alias resolves to a concrete type", aliasTok)
+                        } else if !isUnion {
+                            this.typeAliases[aliasName] = firstTy
+                            this.typeAliasFiles[aliasName] = aliasTok.file
                         } else {
-                            if this.typeRefsIdent(unionParts, aliasName) {
-                                this.addErr("E_TYPE_CYCLE", "cyclic type alias involving '" + aliasName + "'", "break the cycle so the union type resolves to concrete types", aliasTok)
-                            } else {
-                                this.unionTypes[aliasName] = unionParts
-                                this.typeAliasFiles[aliasName] = aliasTok.file
-                            }
+                            this.unionTypes[aliasName] = unionParts
+                            this.typeAliasFiles[aliasName] = aliasTok.file
                         }
                     }
                 }
@@ -976,11 +1014,13 @@ class Parser {
         this.expect(TokKind.LBrace)
         eid = this.addNode(NodeKind.EnumDecl, ename, "", 0, -1, -1, -1, t0.line, t0.file)
         nextV = 0
+        nextOverflow = false
         isStr = 0
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
             if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
             beforePos = this.pos
+            mTok = this.cur()
             mname = this.expect(TokKind.Ident).val
             if this.pos == beforePos {
                 this.adv()
@@ -996,14 +1036,30 @@ class Parser {
                     this.adv()
                     nextV = 0 - this.adv().val.toInt()
                     mval = str(nextV)
+                    nextOverflow = false
                     nextV += 1
-                } else {
-                    nextV = this.adv().val.toInt()
+                } else if this.cur().kind == TokKind.Int {
+                    ivTok = this.adv()
+                    nextV = ivTok.val.toInt()
                     mval = str(nextV)
-                    nextV += 1
+                    if nextV == 9223372036854775807 {
+                        nextOverflow = true
+                    } else {
+                        nextOverflow = false
+                        nextV += 1
+                    }
+                } else {
+                    badEt = this.adv()
+                    this.addErr("E_PARSE", "expected integer or string literal for enum value, got '" + badEt.val + "'", "assign an integer or string literal to enum member '" + mname + "'", badEt)
                 }
             } else {
-                nextV += 1
+                if nextOverflow {
+                    this.addErr("E_INVALID_NUMBER", "enum auto-increment overflows 64-bit signed int range at member '" + mname + "'", "assign an explicit integer value to enum member '" + mname + "'", mTok)
+                } else if nextV == 9223372036854775807 {
+                    nextOverflow = true
+                } else {
+                    nextV += 1
+                }
             }
             this.pushS(eid, mname)
             this.pushT(eid, mval)
@@ -2092,6 +2148,13 @@ class Parser {
 
     func parseTrailingLambda() -> int {
         t0 = this.expect(TokKind.LBrace)
+        if this.depth >= 256 {
+            this.addErr("E_NESTING_LIMIT", "maximum syntax nesting depth (256) exceeded in trailing block", "simplify or split deeply nested blocks", t0)
+            while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF { this.adv() }
+            if this.cur().kind == TokKind.RBrace { this.adv() }
+            return this.addNode(NodeKind.IntLit, "0", "", 0, -1, -1, -1, t0.line, t0.file)
+        }
+        this.depth += 1
         prevCond = this.inCondHeader
         this.inCondHeader = false
         savedPos = this.pos
@@ -2128,12 +2191,15 @@ class Parser {
         while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
             this.skipSemi()
             if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
+            beforePos = this.pos
             st = this.parseStmt()
             if st >= 0 { this.pushKid(bid, st) }
+            if this.pos == beforePos { this.adv() }
             this.skipSemi()
         }
         this.expect(TokKind.RBrace)
         this.inCondHeader = prevCond
+        this.depth -= 1
         bn = this.nodes[bid]
         if len(bn.kids) == 1 && this.nodes[bn.kids[0]].kind == NodeKind.ExprStmt {
             this.nodes[lid].i1 = 1
@@ -2967,8 +3033,23 @@ class Parser {
                     fullP = path.join(baseDir, relP)
                 }
             }
+            if fullP.startsWith("/dev/") || fullP.startsWith("/proc/") || fullP.startsWith("/sys/") || file.isDir(fullP) {
+                this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)
+                if embKind == "embed" {
+                    return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
+                }
+                return this.addNode(NodeKind.EmbedBytes, "", "", 0, -1, -1, -1, t.line, t.file)
+            }
             if !file.exists(fullP) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset not found: '" + relP + "' (resolved to '" + fullP + "')", "verify the path relative to the current .up source file", pathTok)
+                if embKind == "embed" {
+                    return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
+                }
+                return this.addNode(NodeKind.EmbedBytes, "", "", 0, -1, -1, -1, t.line, t.file)
+            }
+            embSz = file.fileSize(fullP)
+            if embSz < 0 || embSz > 33554432 {
+                this.addErr("E_EMBED_NOT_FOUND", "embedded asset '" + relP + "' exceeds maximum allowed size (32 MiB)", "keep embedded assets under 32 MiB", pathTok)
                 if embKind == "embed" {
                     return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
                 }

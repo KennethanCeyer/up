@@ -537,23 +537,47 @@ done:
 
 define internal void @up_time_sleep_ms(i64 %ms) nounwind {
 entry:
-  %ns = mul i64 %ms, 1000000
+  %bad = icmp sle i64 %ms, 0
+  br i1 %bad, label %done, label %ok
+ok:
+  %ov = icmp sgt i64 %ms, 9223372036854
+  %cm = select i1 %ov, i64 9223372036854, i64 %ms
+  %ns = mul i64 %cm, 1000000
   call void @up_time_sleep_ns(i64 %ns)
+  br label %done
+done:
   ret void
 }
 
 define internal void @up_time_sleep_us(i64 %us) nounwind {
 entry:
-  %ns = mul i64 %us, 1000
+  %bad = icmp sle i64 %us, 0
+  br i1 %bad, label %done, label %ok
+ok:
+  %ov = icmp sgt i64 %us, 9223372036854775
+  %cu = select i1 %ov, i64 9223372036854775, i64 %us
+  %ns = mul i64 %cu, 1000
   call void @up_time_sleep_ns(i64 %ns)
+  br label %done
+done:
   ret void
 }
 
 define internal void @up_time_sleep_sec(double %sec) nounwind {
 entry:
-  %ns_f = fmul double %sec, 1000000000.0
+  %fdiff = fsub double %sec, %sec
+  %isfin = fcmp oeq double %fdiff, 0.0
+  %pos = fcmp ogt double %sec, 0.0
+  %ok0 = and i1 %isfin, %pos
+  br i1 %ok0, label %ok, label %done
+ok:
+  %hi = fcmp ogt double %sec, 9223372036.0
+  %cs = select i1 %hi, double 9223372036.0, double %sec
+  %ns_f = fmul double %cs, 1000000000.0
   %ns = fptosi double %ns_f to i64
   call void @up_time_sleep_ns(i64 %ns)
+  br label %done
+done:
   ret void
 }
 
@@ -810,7 +834,26 @@ parse_d:
   %bad_m1 = icmp slt i64 %mo, 1
   %bad_m2 = icmp sgt i64 %mo, 12
   %bad_d1 = icmp slt i64 %dy, 1
-  %bad_d2 = icmp sgt i64 %dy, 31
+  %is_feb = icmp eq i64 %mo, 2
+  %is_30a = icmp eq i64 %mo, 4
+  %is_30b = icmp eq i64 %mo, 6
+  %is_30c = icmp eq i64 %mo, 9
+  %is_30d = icmp eq i64 %mo, 11
+  %m30_1 = or i1 %is_30a, %is_30b
+  %m30_2 = or i1 %is_30c, %is_30d
+  %is_30 = or i1 %m30_1, %m30_2
+  %rem4 = srem i64 %yr, 4
+  %rem100 = srem i64 %yr, 100
+  %rem400 = srem i64 %yr, 400
+  %d4 = icmp eq i64 %rem4, 0
+  %nd100 = icmp ne i64 %rem100, 0
+  %d400 = icmp eq i64 %rem400, 0
+  %lp1 = and i1 %d4, %nd100
+  %is_leap = or i1 %lp1, %d400
+  %feb_max = select i1 %is_leap, i64 29, i64 28
+  %nonfeb_max = select i1 %is_30, i64 30, i64 31
+  %max_day = select i1 %is_feb, i64 %feb_max, i64 %nonfeb_max
+  %bad_d2 = icmp sgt i64 %dy, %max_day
   %b1 = or i1 %bad_y, %bad_m1
   %b2 = or i1 %b1, %bad_m2
   %b3 = or i1 %b2, %bad_d1
@@ -949,9 +992,13 @@ entry:
   %v4 = load i32, ptr %p4
   %v5 = load i32, ptr %p5
   %v6 = load i32, ptr %p6
-  %buf = alloca [32 x i8], align 1
-  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 32, ptr @.dt_fmt_iso, i32 %v1, i32 %v2, i32 %v3, i32 %v4, i32 %v5, i32 %v6)
-  %n64 = sext i32 %n to i64
+  %buf = alloca [64 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @.dt_fmt_iso, i32 %v1, i32 %v2, i32 %v3, i32 %v4, i32 %v5, i32 %v6)
+  %n_neg = icmp slt i32 %n, 0
+  %n_hi = icmp sgt i32 %n, 63
+  %n_c0 = select i1 %n_neg, i32 0, i32 %n
+  %n_c1 = select i1 %n_hi, i32 63, i32 %n_c0
+  %n64 = sext i32 %n_c1 to i64
   %res = call ptr @up_str_copy_scope(ptr %buf, i64 %n64)
   ret ptr %res
 }
@@ -965,9 +1012,13 @@ entry:
   %v1 = load i32, ptr %p1
   %v2 = load i32, ptr %p2
   %v3 = load i32, ptr %p3
-  %buf = alloca [16 x i8], align 1
-  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 16, ptr @.dt_fmt_date, i32 %v1, i32 %v2, i32 %v3)
-  %n64 = sext i32 %n to i64
+  %buf = alloca [64 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @.dt_fmt_date, i32 %v1, i32 %v2, i32 %v3)
+  %n_neg = icmp slt i32 %n, 0
+  %n_hi = icmp sgt i32 %n, 63
+  %n_c0 = select i1 %n_neg, i32 0, i32 %n
+  %n_c1 = select i1 %n_hi, i32 63, i32 %n_c0
+  %n64 = sext i32 %n_c1 to i64
   %res = call ptr @up_str_copy_scope(ptr %buf, i64 %n64)
   ret ptr %res
 }
@@ -981,9 +1032,13 @@ entry:
   %v4 = load i32, ptr %p4
   %v5 = load i32, ptr %p5
   %v6 = load i32, ptr %p6
-  %buf = alloca [16 x i8], align 1
-  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 16, ptr @.dt_fmt_time, i32 %v4, i32 %v5, i32 %v6)
-  %n64 = sext i32 %n to i64
+  %buf = alloca [64 x i8], align 1
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @.dt_fmt_time, i32 %v4, i32 %v5, i32 %v6)
+  %n_neg = icmp slt i32 %n, 0
+  %n_hi = icmp sgt i32 %n, 63
+  %n_c0 = select i1 %n_neg, i32 0, i32 %n
+  %n_c1 = select i1 %n_hi, i32 63, i32 %n_c0
+  %n64 = sext i32 %n_c1 to i64
   %res = call ptr @up_str_copy_scope(ptr %buf, i64 %n64)
   ret ptr %res
 }

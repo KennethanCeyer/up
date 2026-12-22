@@ -175,8 +175,13 @@ func tcCheckIntRangeExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, isEx
                 if loR[0] == 1 && hiR[0] == 1 {
                     loV = loR[1]
                     hiV = hiR[1]
-                    if pn.i1 == 0 { hiV -= 1 }
-                    if loV <= hiV {
+                    i64Min = -9223372036854775807 - 1
+                    skipPat = false
+                    if pn.i1 == 0 {
+                        if hiV == i64Min { skipPat = true }
+                        else { hiV -= 1 }
+                    }
+                    if !skipPat && loV <= hiV {
                         los.push(loV)
                         his.push(hiV)
                     }
@@ -210,15 +215,23 @@ func tcCheckIntRangeExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, isEx
         his[sj + 1] = kh
         si += 1
     }
-    # Merge overlapping/adjacent intervals
+    # Merge overlapping/adjacent intervals (overflow-safe at INT64_MAX)
+    i64Max = 9223372036854775807
     mLos = List<int>()
     mHis = List<int>()
     for i in range(n) {
-        if len(mLos) == 0 || los[i] > mHis[len(mHis) - 1] + 1 {
+        if len(mLos) == 0 {
             mLos.push(los[i])
             mHis.push(his[i])
-        } else if his[i] > mHis[len(mHis) - 1] {
-            mHis[len(mHis) - 1] = his[i]
+        } else {
+            prevHi = mHis[len(mHis) - 1]
+            disjoint = (prevHi < i64Max) && (los[i] > prevHi + 1)
+            if disjoint {
+                mLos.push(los[i])
+                mHis.push(his[i])
+            } else if his[i] > prevHi {
+                mHis[len(mHis) - 1] = his[i]
+            }
         }
     }
     if isBounded {
@@ -227,7 +240,9 @@ func tcCheckIntRangeExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, isEx
         if sb == "i8" { domLo = -128; domHi = 127 }
         gaps = List<str>()
         cur = domLo
+        curDone = false
         for i in range(len(mLos)) {
+            if curDone { break }
             if mHis[i] < domLo { continue }
             if mLos[i] > domHi { break }
             if mLos[i] > cur {
@@ -236,9 +251,13 @@ func tcCheckIntRangeExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, isEx
                 if cur == gEnd { gaps.push(str(cur)) }
                 else { gaps.push(str(cur) + "..=" + str(gEnd)) }
             }
-            if mHis[i] >= cur { cur = mHis[i] + 1 }
+            if mHis[i] >= domHi {
+                curDone = true
+            } else if mHis[i] >= cur {
+                cur = mHis[i] + 1
+            }
         }
-        if cur <= domHi {
+        if !curDone && cur <= domHi {
             if cur == domHi { gaps.push(str(cur)) }
             else { gaps.push(str(cur) + "..=" + str(domHi)) }
         }
@@ -257,15 +276,19 @@ func tcCheckIntRangeExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, isEx
     if len(mLos) == 0 {
         gapsU.push("all values")
     } else {
-        gapsU.push(".." + str(mLos[0]))
+        i64MinU = -9223372036854775807 - 1
+        if mLos[0] > i64MinU { gapsU.push(".." + str(mLos[0])) }
         for i in range(len(mLos) - 1) {
             gLo = mHis[i] + 1
             gHi = mLos[i + 1] - 1
             if gLo == gHi { gapsU.push(str(gLo)) }
             else { gapsU.push(str(gLo) + "..=" + str(gHi)) }
         }
-        gapsU.push(str(mHis[len(mHis) - 1] + 1) + "..")
+        if mHis[len(mHis) - 1] < i64Max {
+            gapsU.push(str(mHis[len(mHis) - 1] + 1) + "..")
+        }
     }
+    if len(gapsU) == 0 { return }
     gsU = ""
     for gi in range(len(gapsU)) {
         if gi > 0 { gsU = gsU + ", " }
@@ -275,10 +298,11 @@ func tcCheckIntRangeExhaustive(tc: TypeChecker, sb: str, armIds: List<int>, isEx
 }
 
 func tcCheckMatchExhaustiveness(tc: TypeChecker, subjT: str, armIds: List<int>, isExpr: bool, nd: Node) -> nil {
-    # Only an UNGUARDED wildcard `_ => ...` satisfies exhaustiveness!
+    # An unguarded wildcard `_ => ...` or a matching typed wildcard `v: T => ...` satisfies exhaustiveness
     for i in range(len(armIds)) {
         arm = tc.p.nodes[armIds[i]]
         if arm.i1 == 1 && arm.b < 0 { return }
+        if arm.i1 == 2 && arm.b < 0 && arm.s2 != "" && tc.typesCompat(arm.s2, subjT) { return }
     }
     rawSubj = tc.stripFrozen(subjT)
     if rawSubj.endsWith("?") {

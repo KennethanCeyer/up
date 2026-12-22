@@ -1033,7 +1033,8 @@ rd_126:
   %b3_64 = zext i8 %b3 to i64
   %hi = shl i64 %b2_64, 8
   %pl_126 = or i64 %hi, %b3_64
-  br label %have_len
+  %non_canon_126 = icmp slt i64 %pl_126, 126
+  br i1 %non_canon_126, label %fallback, label %have_len
 have_len:
   %plen = phi i64 [ %pl_sm, %len_sm ], [ %pl_126, %rd_126 ]
   %hdr_in = phi i64 [ 2, %len_sm ], [ 4, %rd_126 ]

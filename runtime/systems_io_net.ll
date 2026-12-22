@@ -1047,8 +1047,15 @@ define internal i64 @up_tcp_write(i64 %h, ptr %data) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483643, i32 0, i32 0)
   %fd = load i32, ptr %p
+  %bad_fd = icmp slt i32 %fd, 0
+  %null_d = icmp eq ptr %data, null
+  %skip = or i1 %bad_fd, %null_d
+  br i1 %skip, label %done, label %go
+go:
   %len = call i64 @up_str_len(ptr %data)
   %w = call i64 @write(i32 %fd, ptr %data, i64 %len)
+  br label %done
+done:
   ret i64 %h
 }
 
@@ -1056,13 +1063,29 @@ define internal ptr @up_tcp_read(i64 %h, i64 %max_bytes) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483643, i32 0, i32 0)
   %fd = load i32, ptr %p
-  %buf = call ptr @up_str_alloc(i64 %max_bytes)
-  %n = call i64 @read(i32 %fd, ptr %buf, i64 %max_bytes)
-  %neg = icmp slt i64 %n, 0
-  %cnt = select i1 %neg, i64 0, i64 %n
-  %ep = getelementptr i8, ptr %buf, i64 %cnt
-  store i8 0, ptr %ep
-  ret ptr %buf
+  %bad_fd = icmp slt i32 %fd, 0
+  %bad_n = icmp sle i64 %max_bytes, 0
+  %skip = or i1 %bad_fd, %bad_n
+  br i1 %skip, label %ret_emp, label %do_alloc
+ret_emp:
+  ret ptr @.rt_str_empty
+do_alloc:
+  %too_big = icmp sgt i64 %max_bytes, 67108864
+  %cap = select i1 %too_big, i64 67108864, i64 %max_bytes
+  %raw = call ptr @malloc(i64 %cap)
+  %raw_null = icmp eq ptr %raw, null
+  br i1 %raw_null, label %ret_emp, label %do_read
+do_read:
+  %n = call i64 @read(i32 %fd, ptr %raw, i64 %cap)
+  %neg = icmp sle i64 %n, 0
+  br i1 %neg, label %fail_free, label %copy_out
+fail_free:
+  call void @free(ptr %raw)
+  ret ptr @.rt_str_empty
+copy_out:
+  %out = call ptr @up_str_copy_scope(ptr %raw, i64 %n)
+  call void @free(ptr %raw)
+  ret ptr %out
 }
 
 define internal i64 @up_tcp_send_file(i64 %sock_h, i64 %file_h) {

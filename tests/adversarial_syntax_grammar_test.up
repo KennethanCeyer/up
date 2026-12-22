@@ -286,4 +286,73 @@ test "adversarial syntax runtime: ambiguous-looking valid expressions execute de
     # Boolean comparisons without misparsing as generics
     assertTrue((1 < 2) && (3 > 2))
     assertEq(syntaxHelperAdd(1, 2), 3)
+
+    # Template string with trailing escaped backslash before quote + filter
+    escaped = `{"a\\\\" | upper}`
+    assertEq(escaped, "A\\")
+}
+
+test "adversarial syntax: trailing-lambda depth hang guard, transitive cycles, enum overflow, Array|0, float overflow, match INT64" {
+    # 1. 256-deep blocks containing a trailing lambda `f { x = 1 }` must terminate cleanly with E_NESTING_LIMIT (never infinite-loop!)
+    sbTl = StrBuf()
+    sbTl.append("func main() {\n")
+    for i in range(256) { sbTl.append("{ ") }
+    sbTl.append("f { x = 1 }")
+    for i in range(256) { sbTl.append(" }") }
+    sbTl.append("\n}\n")
+    assertTrue(hasDiagCode(runFrontendDiags(sbTl.str(), "nest_tlam.up"), "E_NESTING_LIMIT"))
+
+    # 2. Transitive cyclic aliases across generics & unions (`type A = List<B>; type B = List<A>`, `type U = A | int; type A = U`)
+    transCycles = [
+        "type A = List<B>\ntype B = List<A>\nfunc main() {}\n",
+        "type A = Map<str, B>\ntype B = Set<C>\ntype C = List<A>\nfunc main() {}\n",
+        "type U = A | int\ntype A = U\nfunc main() {}\n",
+        "type U1 = U2 | int\ntype U2 = U1 | str\nfunc main() {}\n",
+    ]
+    for i in range(len(transCycles)) {
+        ds = runFrontendDiags(transCycles[i], "tcyc_" + str(i) + ".up")
+        assertTrue(hasDiagCode(ds, "E_TYPE_CYCLE"))
+    }
+
+    # 3. Overflowing IEEE-754 float literals must be rejected cleanly (never crash LLVM IR parser)
+    badFloats = [
+        "func main() { x = 1e9999 }\n",
+        "func main() { x = 1.0e309 }\n",
+        "func main() { x = 1E100000 }\n",
+    ]
+    for i in range(len(badFloats)) {
+        ds = runFrontendDiags(badFloats[i], "bad_flt_" + str(i) + ".up")
+        assertTrue(hasDiagCode(ds, "E_INVALID_NUMBER"))
+    }
+
+    # 4. Enum integer overflow & non-literal enum values
+    dsEnumOv = runFrontendDiags("enum E { A = 9223372036854775807, B }\nfunc main() {}\n", "enum_ov.up")
+    assertTrue(hasDiagCode(dsEnumOv, "E_INVALID_NUMBER"))
+    dsEnumBad = runFrontendDiags("enum E { A = notALit }\nfunc main() {}\n", "enum_bad.up")
+    assertTrue(hasDiagCode(dsEnumBad, "E_PARSE"))
+
+    # 5. Fixed-length Array[T|0] must be rejected with E_INVALID_ARRAY_SIZE
+    dsArr0 = runFrontendDiags("func f(xs: Array[int|0]) {}\nfunc main() {}\n", "arr0.up")
+    assertTrue(hasDiagCode(dsArr0, "E_INVALID_ARRAY_SIZE"))
+
+    # 6. throw/drop/assert strict type rejection (prevents invalid LLVM IR crashes)
+    assertTrue(hasDiagCode(runFrontendDiags("func main() { throw 3.14 }\n", "throw_f.up"), "E_TYPE_MISMATCH"))
+    assertTrue(hasDiagCode(runFrontendDiags("func main() { throw true }\n", "throw_b.up"), "E_TYPE_MISMATCH"))
+    assertTrue(hasDiagCode(runFrontendDiags("func main() { drop(\"abc\") }\n", "drop_s.up"), "E_TYPE_MISMATCH"))
+    assertTrue(hasDiagCode(runFrontendDiags("func main() { drop(42) }\n", "drop_i.up"), "E_TYPE_MISMATCH"))
+    assertTrue(hasDiagCode(runFrontendDiags("func main() { assert false, 123 }\n", "assert_i.up"), "E_TYPE_MISMATCH"))
+
+    # 7. Match exhaustiveness at INT64_MAX/INT64_MIN boundaries & typed wildcard `v: int => v`
+    matchBoundaryOk = """func f(b: byte, x: int) -> int {
+    r1 = match b {
+        0..=9223372036854775807 => 1
+    }
+    r2 = match x {
+        v: int => v
+    }
+    return r1 + r2
+}
+func main() { print(f(byte(1), 5)) }
+"""
+    assertEq(len(runFrontendDiags(matchBoundaryOk, "match_bnd.up")), 0)
 }

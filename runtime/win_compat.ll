@@ -1974,7 +1974,7 @@ done:
   ret void
 }
 
-define internal void @win_re_add_state(ptr %insts, i32 %ninst, ptr %list, ptr %llenp, ptr %vis, i32 %gen, ptr %stk, i32 %start_pc, i64 %pos, i64 %tlen) {
+define internal void @win_re_add_state(ptr %insts, i32 %ninst, ptr %list, ptr %llenp, ptr %vis, i32 %gen, ptr %stk, i32 %start_pc, i64 %pos, i64 %tlen, i32 %eflags) {
 entry:
   store i32 %start_pc, ptr %stk
   br label %loop
@@ -2030,13 +2030,19 @@ chk_bol:
   br i1 %is_bol, label %do_bol, label %chk_eol
 do_bol:
   %at0 = icmp eq i64 %pos, 0
-  br i1 %at0, label %push_next, label %skip
+  %nb = and i32 %eflags, 1
+  %allow_bol = icmp eq i32 %nb, 0
+  %bol_ok = and i1 %at0, %allow_bol
+  br i1 %bol_ok, label %push_next, label %skip
 chk_eol:
   %is_eol = icmp eq i8 %op, 5
   br i1 %is_eol, label %do_eol, label %append_state
 do_eol:
   %ate = icmp eq i64 %pos, %tlen
-  br i1 %ate, label %push_next, label %skip
+  %ne = and i32 %eflags, 2
+  %allow_eol = icmp eq i32 %ne, 0
+  %eol_ok = and i1 %ate, %allow_eol
+  br i1 %eol_ok, label %push_next, label %skip
 push_next:
   %pc1 = add i32 %pc, 1
   store i32 %pc1, ptr %sp
@@ -2216,7 +2222,7 @@ start_go:
   %g1n = add i32 %g1, 1
   store i32 %g1n, ptr %genp
   store i32 0, ptr %clenp
-  call void @win_re_add_state(ptr %insts, i32 %ninst, ptr %bufA, ptr %clenp, ptr %vis, i32 %g1n, ptr %dfs, i32 0, i64 %start, i64 %tlen)
+  call void @win_re_add_state(ptr %insts, i32 %ninst, ptr %bufA, ptr %clenp, ptr %vis, i32 %g1n, ptr %dfs, i32 0, i64 %start, i64 %tlen, i32 %eflags)
   br label %pos_loop
 pos_loop:
   %pos = phi i64 [ %start, %start_go ], [ %pos_n, %pos_step_done ]
@@ -2300,7 +2306,7 @@ t_cset:
   br i1 %csm, label %t_push, label %trans_next
 t_push:
   %kpc1 = add i32 %kpc, 1
-  call void @win_re_add_state(ptr %insts, i32 %ninst, ptr %nxtL, ptr %nlenp, ptr %vis, i32 %g2n, ptr %dfs, i32 %kpc1, i64 %pos_n, i64 %tlen)
+  call void @win_re_add_state(ptr %insts, i32 %ninst, ptr %nxtL, ptr %nlenp, ptr %vis, i32 %g2n, ptr %dfs, i32 %kpc1, i64 %pos_n, i64 %tlen, i32 %eflags)
   br label %trans_next
 trans_next:
   %kin = add i32 %ki, 1

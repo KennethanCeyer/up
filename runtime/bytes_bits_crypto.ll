@@ -1619,23 +1619,74 @@ hash_it:
   ret void
 }
 
-; Internal AEAD MAC tag computation over (nonce || "|" || aad || "|" || ct_raw) -> out32
+; Helper: verify that all %n bytes of %s are valid ASCII hex digits [0-9a-fA-F]
+define internal i1 @up_is_valid_hex_str(ptr %s, i64 %n) {
+entry:
+  %is_null = icmp eq ptr %s, null
+  br i1 %is_null, label %ret_f, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %next ]
+  %done = icmp uge i64 %i, %n
+  br i1 %done, label %ret_t, label %chk
+chk:
+  %p = getelementptr i8, ptr %s, i64 %i
+  %c = load i8, ptr %p
+  %d0 = icmp uge i8 %c, 48
+  %d1 = icmp ule i8 %c, 57
+  %is_d = and i1 %d0, %d1
+  %l0 = icmp uge i8 %c, 97
+  %l1 = icmp ule i8 %c, 102
+  %is_l = and i1 %l0, %l1
+  %u0 = icmp uge i8 %c, 65
+  %u1 = icmp ule i8 %c, 70
+  %is_u = and i1 %u0, %u1
+  %ok1 = or i1 %is_d, %is_l
+  %ok = or i1 %ok1, %is_u
+  br i1 %ok, label %next, label %ret_f
+next:
+  %in = add i64 %i, 1
+  br label %loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+; Internal AEAD MAC tag computation with unambiguous length-prefixed framing:
+;   LE64(len(nonce)) || nonce || LE64(len(aad)) || aad || LE64(ct_len) || ct_raw
 define internal void @up_aead_compute_tag(ptr %kmac32, ptr %nonce, ptr %aad, ptr %ct_buf, i64 %ct_len, ptr %out32) {
 entry:
-  %nl = call i64 @strlen(ptr %nonce)
-  %al = call i64 @strlen(ptr %aad)
-  %s1 = add i64 %nl, 1
+  %n_null = icmp eq ptr %nonce, null
+  %n_ptr = select i1 %n_null, ptr @.rt_str_empty, ptr %nonce
+  %a_null = icmp eq ptr %aad, null
+  %a_ptr = select i1 %a_null, ptr @.rt_str_empty, ptr %aad
+  %nl = call i64 @strlen(ptr %n_ptr)
+  %al = call i64 @strlen(ptr %a_ptr)
+  %s0 = add i64 8, %nl
+  %s1 = add i64 %s0, 8
   %s2 = add i64 %s1, %al
-  %s3 = add i64 %s2, 1
+  %s3 = add i64 %s2, 8
   %tot = add i64 %s3, %ct_len
   %m = call ptr @malloc(i64 %tot)
-  %c0 = call ptr @memcpy(ptr %m, ptr %nonce, i64 %nl)
-  %p1 = getelementptr i8, ptr %m, i64 %nl
-  store i8 124, ptr %p1
-  %p2 = getelementptr i8, ptr %m, i64 %s1
-  %c1 = call ptr @memcpy(ptr %p2, ptr %aad, i64 %al)
-  %p3 = getelementptr i8, ptr %m, i64 %s2
-  store i8 124, ptr %p3
+  store i64 %nl, ptr %m, align 1
+  %p_n = getelementptr i8, ptr %m, i64 8
+  %has_n = icmp ugt i64 %nl, 0
+  br i1 %has_n, label %cp_n, label %wr_a
+cp_n:
+  %c0 = call ptr @memcpy(ptr %p_n, ptr %n_ptr, i64 %nl)
+  br label %wr_a
+wr_a:
+  %p_al = getelementptr i8, ptr %m, i64 %s0
+  store i64 %al, ptr %p_al, align 1
+  %p_a = getelementptr i8, ptr %m, i64 %s1
+  %has_a = icmp ugt i64 %al, 0
+  br i1 %has_a, label %cp_a, label %wr_ct
+cp_a:
+  %c1 = call ptr @memcpy(ptr %p_a, ptr %a_ptr, i64 %al)
+  br label %wr_ct
+wr_ct:
+  %p_cl = getelementptr i8, ptr %m, i64 %s2
+  store i64 %ct_len, ptr %p_cl, align 1
   %has_ct = icmp ugt i64 %ct_len, 0
   br i1 %has_ct, label %cp_ct, label %do_mac
 cp_ct:
@@ -1681,12 +1732,24 @@ do_tag:
 ; Constant-time AEAD tag verification
 define internal i1 @up_crypto_aead_verify(ptr %key, ptr %nonce, ptr %aad, ptr %sealed_hex) {
 entry:
+  %k_null = icmp eq ptr %key, null
+  %n_null = icmp eq ptr %nonce, null
+  %a_null = icmp eq ptr %aad, null
+  %s_null = icmp eq ptr %sealed_hex, null
+  %kn = or i1 %k_null, %n_null
+  %as = or i1 %a_null, %s_null
+  %any_null = or i1 %kn, %as
+  br i1 %any_null, label %ret_f, label %chk_len
+chk_len:
   %hn = call i64 @strlen(ptr %sealed_hex)
   %too_short = icmp ult i64 %hn, 64
   %odd = and i64 %hn, 1
   %is_odd = icmp ne i64 %odd, 0
   %bad = or i1 %too_short, %is_odd
-  br i1 %bad, label %ret_f, label %check
+  br i1 %bad, label %ret_f, label %chk_hex
+chk_hex:
+  %hex_ok = call i1 @up_is_valid_hex_str(ptr %sealed_hex, i64 %hn)
+  br i1 %hex_ok, label %check, label %ret_f
 ret_f:
   ret i1 false
 check:

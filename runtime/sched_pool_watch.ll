@@ -109,6 +109,18 @@ entry:
 define internal i64 @up_sched_ready_tag(i64 %h, i64 %idx) {
 entry:
   %s = call ptr @up_deref(i64 %h, i32 2147483619, i32 0, i32 0)
+  %np = getelementptr %UpSched, ptr %s, i32 0, i32 1
+  %n32 = load i32, ptr %np
+  %n64 = sext i32 %n32 to i64
+  %cap_hi = icmp sgt i64 %n64, 64
+  %lim = select i1 %cap_hi, i64 64, i64 %n64
+  %ok0 = icmp sge i64 %idx, 0
+  %ok1 = icmp slt i64 %idx, %lim
+  %ok = and i1 %ok0, %ok1
+  br i1 %ok, label %do_rd, label %oob
+oob:
+  ret i64 0
+do_rd:
   %ep = getelementptr %UpSched, ptr %s, i32 0, i32 2
   %evbuf = load ptr, ptr %ep
   %ev = getelementptr %UpEpollEvent, ptr %evbuf, i64 %idx
@@ -153,6 +165,13 @@ define internal i64 @up_sig_term() alwaysinline nounwind {
 
 define internal i1 @up_sig_watch(i64 %sig) {
 entry:
+  %ok0 = icmp sgt i64 %sig, 0
+  %ok1 = icmp slt i64 %sig, 64
+  %in_rng = and i1 %ok0, %ok1
+  br i1 %in_rng, label %do_watch, label %bad
+bad:
+  ret i1 false
+do_watch:
   %s32 = trunc i64 %sig to i32
   %p = getelementptr [64 x i64], ptr @up_g_sig_flags, i64 0, i64 %sig
   store atomic i64 0, ptr %p release, align 8
@@ -164,6 +183,13 @@ entry:
 
 define internal i1 @up_sig_received(i64 %sig) {
 entry:
+  %ok0 = icmp sge i64 %sig, 0
+  %ok1 = icmp slt i64 %sig, 64
+  %in_rng = and i1 %ok0, %ok1
+  br i1 %in_rng, label %do_rd, label %bad
+bad:
+  ret i1 false
+do_rd:
   %p = getelementptr [64 x i64], ptr @up_g_sig_flags, i64 0, i64 %sig
   %v = load atomic i64, ptr %p acquire, align 8
   %r = icmp ne i64 %v, 0
@@ -172,13 +198,27 @@ entry:
 
 define internal void @up_sig_clear(i64 %sig) {
 entry:
+  %ok0 = icmp sge i64 %sig, 0
+  %ok1 = icmp slt i64 %sig, 64
+  %in_rng = and i1 %ok0, %ok1
+  br i1 %in_rng, label %do_clr, label %done
+do_clr:
   %p = getelementptr [64 x i64], ptr @up_g_sig_flags, i64 0, i64 %sig
   store atomic i64 0, ptr %p release, align 8
+  br label %done
+done:
   ret void
 }
 
 define internal i1 @up_sig_raise(i64 %sig) {
 entry:
+  %ok0 = icmp sgt i64 %sig, 0
+  %ok1 = icmp slt i64 %sig, 64
+  %in_rng = and i1 %ok0, %ok1
+  br i1 %in_rng, label %do_raise, label %bad
+bad:
+  ret i1 false
+do_raise:
   %s32 = trunc i64 %sig to i32
   %rc = call i32 @raise(i32 %s32)
   %ok = icmp eq i32 %rc, 0
@@ -564,14 +604,21 @@ entry:
   store i64 %new_bits, ptr %w
   %sp = getelementptr %UpWatch, ptr %w, i32 0, i32 1
   %lp = getelementptr %UpWatch, ptr %w, i32 0, i32 2
-  %subs = load ptr, ptr %sp
-  %n = load i64, ptr %lp
+  %n_init = load i64, ptr %lp
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
-  %end = icmp uge i64 %i, %n
+  %cur_n = load i64, ptr %lp
+  %lim = select i1 false, i64 %n_init, i64 %cur_n
+  %min_cond = icmp ult i64 %n_init, %cur_n
+  %eff_n = select i1 %min_cond, i64 %n_init, i64 %lim
+  %end = icmp uge i64 %i, %eff_n
   br i1 %end, label %done, label %body
 body:
+  %subs = load ptr, ptr %sp
+  %snull = icmp eq ptr %subs, null
+  br i1 %snull, label %done, label %dispatch
+dispatch:
   %ent = getelementptr %UpWatchSub, ptr %subs, i64 %i
   %fp = getelementptr %UpWatchSub, ptr %ent, i32 0, i32 0
   %ap = getelementptr %UpWatchSub, ptr %ent, i32 0, i32 1
@@ -611,6 +658,11 @@ grow:
   %nbytes = mul i64 %ncap, %esz
   %old_s = load ptr, ptr %sp
   %new_s = call ptr @realloc(ptr %old_s, i64 %nbytes)
+  %alloc_fail = icmp eq ptr %new_s, null
+  br i1 %alloc_fail, label %oom_ret, label %grow_ok
+oom_ret:
+  ret void
+grow_ok:
   store ptr %new_s, ptr %sp
   store i64 %ncap, ptr %cp
   br label %ins

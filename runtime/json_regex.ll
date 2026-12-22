@@ -45,10 +45,35 @@ init:
   ret ptr %n
 }
 
-define internal void @up_json_free_node(ptr %n) {
+define internal void @up_json_free_node(ptr %root) {
 entry:
-  %null = icmp eq ptr %n, null
-  br i1 %null, label %done, label %chk
+  %null = icmp eq ptr %root, null
+  br i1 %null, label %done, label %init
+init:
+  %stk_p = alloca ptr, align 8
+  %cap_p = alloca i64, align 8
+  %top_p = alloca i64, align 8
+  %s0 = call ptr @malloc(i64 512)
+  %s0_null = icmp eq ptr %s0, null
+  br i1 %s0_null, label %done, label %push_root
+push_root:
+  store ptr %root, ptr %s0
+  store ptr %s0, ptr %stk_p
+  store i64 64, ptr %cap_p
+  store i64 1, ptr %top_p
+  br label %wloop
+wloop:
+  %top = load i64, ptr %top_p
+  %empty = icmp eq i64 %top, 0
+  br i1 %empty, label %cleanup, label %pop
+pop:
+  %ntop = sub i64 %top, 1
+  store i64 %ntop, ptr %top_p
+  %stk = load ptr, ptr %stk_p
+  %np = getelementptr ptr, ptr %stk, i64 %ntop
+  %n = load ptr, ptr %np
+  %n_null = icmp eq ptr %n, null
+  br i1 %n_null, label %wloop, label %chk
 chk:
   %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
   %k = load i8, ptr %kp
@@ -86,7 +111,30 @@ fk:
 fv:
   %v_i_p = getelementptr ptr, ptr %vals, i64 %i
   %v_i = load ptr, ptr %v_i_p
-  call void @up_json_free_node(ptr %v_i)
+  %v_null = icmp eq ptr %v_i, null
+  br i1 %v_null, label %flatch, label %push_child
+push_child:
+  %ct = load i64, ptr %top_p
+  %cc = load i64, ptr %cap_p
+  %need_g = icmp uge i64 %ct, %cc
+  br i1 %need_g, label %grow_stk, label %do_push
+grow_stk:
+  %ncap = mul i64 %cc, 2
+  %nbytes = mul i64 %ncap, 8
+  %ostk = load ptr, ptr %stk_p
+  %nstk = call ptr @realloc(ptr %ostk, i64 %nbytes)
+  %ng_null = icmp eq ptr %nstk, null
+  br i1 %ng_null, label %flatch, label %save_grow
+save_grow:
+  store ptr %nstk, ptr %stk_p
+  store i64 %ncap, ptr %cap_p
+  br label %do_push
+do_push:
+  %pstk = load ptr, ptr %stk_p
+  %pp = getelementptr ptr, ptr %pstk, i64 %ct
+  store ptr %v_i, ptr %pp
+  %ct1 = add i64 %ct, 1
+  store i64 %ct1, ptr %top_p
   br label %flatch
 flatch:
   %i_n = add i64 %i, 1
@@ -97,6 +145,10 @@ free_arrs:
   br label %free_self
 free_self:
   call void @free(ptr %n)
+  br label %wloop
+cleanup:
+  %fstk = load ptr, ptr %stk_p
+  call void @free(ptr %fstk)
   br label %done
 done:
   ret void
@@ -993,13 +1045,69 @@ ret0:
   ret i1 false
 }
 
+define internal i1 @up_json_contains_node(ptr %root, ptr %target, i32 %depth) {
+entry:
+  %n0 = icmp eq ptr %root, null
+  %n1 = icmp eq ptr %target, null
+  %over = icmp sge i32 %depth, 512
+  %b0 = or i1 %n0, %n1
+  %stop = or i1 %b0, %over
+  br i1 %stop, label %ret_f, label %chk_eq
+chk_eq:
+  %same = icmp eq ptr %root, %target
+  br i1 %same, label %ret_t, label %chk_k
+chk_k:
+  %kp = getelementptr %UpJsonNode, ptr %root, i32 0, i32 0
+  %k = load i8, ptr %kp
+  %is_arr = icmp eq i8 %k, 6
+  %is_obj = icmp eq i8 %k, 7
+  %is_cont = or i1 %is_arr, %is_obj
+  br i1 %is_cont, label %scan, label %ret_f
+scan:
+  %lp = getelementptr %UpJsonNode, ptr %root, i32 0, i32 7
+  %len = load i64, ptr %lp
+  %vp = getelementptr %UpJsonNode, ptr %root, i32 0, i32 6
+  %vals = load ptr, ptr %vp
+  %d1 = add i32 %depth, 1
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %scan ], [ %ni, %next ]
+  %end = icmp uge i64 %i, %len
+  br i1 %end, label %ret_f, label %body
+body:
+  %ep = getelementptr ptr, ptr %vals, i64 %i
+  %ch = load ptr, ptr %ep
+  %found = call i1 @up_json_contains_node(ptr %ch, ptr %target, i32 %d1)
+  br i1 %found, label %ret_t, label %next
+next:
+  %ni = add i64 %i, 1
+  br label %loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define internal ptr @up_json_clone_node(ptr %n) {
 entry:
+  %r = call ptr @up_json_clone_node_d(ptr %n, i32 0)
+  ret ptr %r
+}
+
+define internal ptr @up_json_clone_node_d(ptr %n, i32 %depth) {
+entry:
   %null = icmp eq ptr %n, null
-  br i1 %null, label %ret_null, label %chk
+  br i1 %null, label %ret_null, label %chk_d
+chk_d:
+  %over = icmp sge i32 %depth, 512
+  br i1 %over, label %ret_null_node, label %chk
 ret_null:
   ret ptr null
+ret_null_node:
+  %nn = call ptr @up_json_alloc_node(i8 1)
+  ret ptr %nn
 chk:
+  %d1 = add i32 %depth, 1
   %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
   %k = load i8, ptr %kp
   %c = call ptr @up_json_alloc_node(i8 %k)
@@ -1044,7 +1152,7 @@ aloop:
 abody:
   %avp = getelementptr ptr, ptr %avals, i64 %ai
   %avi = load ptr, ptr %avp
-  %ac = call ptr @up_json_clone_node(ptr %avi)
+  %ac = call ptr @up_json_clone_node_d(ptr %avi, i32 %d1)
   call void @up_json_arr_append(ptr %c, ptr %ac)
   %ai_n = add i64 %ai, 1
   br label %aloop
@@ -1070,7 +1178,7 @@ obody:
   %ovi = load ptr, ptr %ovp
   %okl = call i64 @strlen(ptr %oki)
   %okd = call ptr @up_str_dup_c(ptr %oki, i64 %okl)
-  %ovc = call ptr @up_json_clone_node(ptr %ovi)
+  %ovc = call ptr @up_json_clone_node_d(ptr %ovi, i32 %d1)
   call void @up_json_obj_put_owned(ptr %c, ptr %okd, ptr %ovc)
   %oi_n = add i64 %oi, 1
   br label %oloop
@@ -1184,7 +1292,10 @@ entry:
   %not_self = icmp ne ptr %obj, %cnode
   %ok0 = and i1 %ok1, %ok2
   %ok = and i1 %ok0, %not_self
-  br i1 %ok, label %chk_own, label %ret
+  br i1 %ok, label %chk_cyc, label %ret
+chk_cyc:
+  %has_cyc = call i1 @up_json_contains_node(ptr %cnode, ptr %obj, i32 0)
+  br i1 %has_cyc, label %ret, label %chk_own
 chk_own:
   %owns = load i8, ptr %cop
   %is_own = icmp ne i8 %owns, 0
@@ -1280,7 +1391,10 @@ entry:
   %not_self = icmp ne ptr %arr, %cnode
   %ok0 = and i1 %ok1, %ok2
   %ok = and i1 %ok0, %not_self
-  br i1 %ok, label %chk_own, label %ret
+  br i1 %ok, label %chk_cyc, label %ret
+chk_cyc:
+  %has_cyc = call i1 @up_json_contains_node(ptr %cnode, ptr %arr, i32 0)
+  br i1 %has_cyc, label %ret, label %chk_own
 chk_own:
   %owns = load i8, ptr %cop
   %is_own = icmp ne i8 %owns, 0
@@ -1300,14 +1414,15 @@ ret:
 define internal void @up_json_write_escaped_str(ptr %buf, ptr %s) {
 entry:
   call void @up_rawbuf_append_byte(ptr %buf, i8 34)
-  br label %loop
+  %is_null = icmp eq ptr %s, null
+  br i1 %is_null, label %finish, label %loop
 loop:
   %p = phi ptr [ %s, %entry ], [ %pn, %latch ]
   %c = load i8, ptr %p
   %done = icmp eq i8 %c, 0
   br i1 %done, label %finish, label %sw
 sw:
-  switch i8 %c, label %plain [
+  switch i8 %c, label %chk_ctrl [
     i8 34, label %eq
     i8 92, label %ebs
     i8 10, label %en
@@ -1328,6 +1443,27 @@ er:
   br label %latch
 et:
   call void @up_rawbuf_append_bytes(ptr %buf, ptr @.std_j_esc_t, i64 2)
+  br label %latch
+chk_ctrl:
+  %is_ctrl = icmp ult i8 %c, 32
+  br i1 %is_ctrl, label %ectrl, label %plain
+ectrl:
+  call void @up_rawbuf_append_byte(ptr %buf, i8 92)
+  call void @up_rawbuf_append_byte(ptr %buf, i8 117)
+  call void @up_rawbuf_append_byte(ptr %buf, i8 48)
+  call void @up_rawbuf_append_byte(ptr %buf, i8 48)
+  %hi = lshr i8 %c, 4
+  %lo = and i8 %c, 15
+  %hi_lt10 = icmp ult i8 %hi, 10
+  %hi_d = add i8 %hi, 48
+  %hi_a = add i8 %hi, 87
+  %hi_ch = select i1 %hi_lt10, i8 %hi_d, i8 %hi_a
+  %lo_lt10 = icmp ult i8 %lo, 10
+  %lo_d = add i8 %lo, 48
+  %lo_a = add i8 %lo, 87
+  %lo_ch = select i1 %lo_lt10, i8 %lo_d, i8 %lo_a
+  call void @up_rawbuf_append_byte(ptr %buf, i8 %hi_ch)
+  call void @up_rawbuf_append_byte(ptr %buf, i8 %lo_ch)
   br label %latch
 plain:
   call void @up_rawbuf_append_byte(ptr %buf, i8 %c)
@@ -1402,9 +1538,17 @@ w_int:
 w_flt:
   %fp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 3
   %fv = load double, ptr %fp
+  %fdiff = fsub double %fv, %fv
+  %isfin = fcmp oeq double %fdiff, 0.0
+  br i1 %isfin, label %w_flt_ok, label %w_null
+w_flt_ok:
   %fbuf = alloca [64 x i8], align 1
   %fn32 = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %fbuf, i64 64, ptr @.rt_fmt_f64, double %fv)
-  %fn64 = sext i32 %fn32 to i64
+  %fn_neg = icmp slt i32 %fn32, 0
+  %fn_hi = icmp sgt i32 %fn32, 63
+  %fn_c0 = select i1 %fn_neg, i32 0, i32 %fn32
+  %fn_c1 = select i1 %fn_hi, i32 63, i32 %fn_c0
+  %fn64 = sext i32 %fn_c1 to i64
   call void @up_rawbuf_append_bytes(ptr %buf, ptr %fbuf, i64 %fn64)
   ret void
 w_str:
@@ -1576,6 +1720,12 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
   %rp = getelementptr %UpRegex, ptr %r, i32 0, i32 0
   %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
+  %pat_null = icmp eq ptr %pat, null
+  br i1 %pat_null, label %bad_pat, label %do_comp
+bad_pat:
+  store i8 0, ptr %vp
+  ret i64 %h
+do_comp:
   %rc = call i32 @regcomp(ptr %rp, ptr %pat, i32 1)
   %ok = icmp eq i32 %rc, 0
   %v8 = zext i1 %ok to i8
@@ -1597,7 +1747,9 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
   %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
   %v = load i8, ptr %vp
-  %ok = icmp ne i8 %v, 0
+  %ok0 = icmp ne i8 %v, 0
+  %tnn = icmp ne ptr %text, null
+  %ok = and i1 %ok0, %tnn
   br i1 %ok, label %run, label %ret_f
 run:
   %rp = getelementptr %UpRegex, ptr %r, i32 0, i32 0
@@ -1628,7 +1780,9 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
   %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
   %v = load i8, ptr %vp
-  %ok = icmp ne i8 %v, 0
+  %ok0 = icmp ne i8 %v, 0
+  %tnn = icmp ne ptr %text, null
+  %ok = and i1 %ok0, %tnn
   br i1 %ok, label %run, label %empty
 run:
   %pm = alloca %UpRegMatch, align 8
@@ -1653,7 +1807,9 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
   %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
   %v = load i8, ptr %vp
-  %ok = icmp ne i8 %v, 0
+  %ok0 = icmp ne i8 %v, 0
+  %tnn = icmp ne ptr %text, null
+  %ok = and i1 %ok0, %tnn
   br i1 %ok, label %run, label %miss
 run:
   %pm = alloca %UpRegMatch, align 8
@@ -1673,7 +1829,9 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
   %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
   %v = load i8, ptr %vp
-  %ok = icmp ne i8 %v, 0
+  %ok0 = icmp ne i8 %v, 0
+  %tnn = icmp ne ptr %text, null
+  %ok = and i1 %ok0, %tnn
   br i1 %ok, label %init, label %ret0
 init:
   %pm = alloca %UpRegMatch, align 8
@@ -1709,11 +1867,15 @@ entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
   %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
   %v = load i8, ptr %vp
+  %t_null = icmp eq ptr %text, null
+  %t_safe = select i1 %t_null, ptr @.rt_str_empty, ptr %text
+  %r_null = icmp eq ptr %repl, null
+  %r_safe = select i1 %r_null, ptr @.rt_str_empty, ptr %repl
   %ok = icmp ne i8 %v, 0
   br i1 %ok, label %init, label %copy_orig
 copy_orig:
-  %tl0 = call i64 @strlen(ptr %text)
-  %co = call ptr @up_str_copy_scope(ptr %text, i64 %tl0)
+  %tl0 = call i64 @strlen(ptr %t_safe)
+  %co = call ptr @up_str_copy_scope(ptr %t_safe, i64 %tl0)
   ret ptr %co
 init:
   %buf = alloca %UpStrBuf, align 8
@@ -1723,17 +1885,17 @@ init:
   store ptr null, ptr %bp0
   store i64 0, ptr %bp1
   store i64 0, ptr %bp2
-  %rl = call i64 @strlen(ptr %repl)
+  %rl = call i64 @strlen(ptr %r_safe)
   %pm = alloca %UpRegMatch, align 8
   %rp = getelementptr %UpRegex, ptr %r, i32 0, i32 0
   br label %loop
 loop:
-  %cur = phi ptr [ %text, %init ], [ %next, %adv_join ]
+  %cur = phi ptr [ %t_safe, %init ], [ %next, %adv_join ]
   %ch = load i8, ptr %cur
   %end = icmp eq i8 %ch, 0
   br i1 %end, label %finish, label %exec
 exec:
-  %not_bol = icmp ne ptr %cur, %text
+  %not_bol = icmp ne ptr %cur, %t_safe
   %eflags = select i1 %not_bol, i32 1, i32 0
   %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 %eflags)
   %hit = icmp eq i32 %rc, 0
@@ -1742,7 +1904,7 @@ adv:
   %so = call i64 @up_regmatch_so(ptr %pm)
   %eo = call i64 @up_regmatch_eo(ptr %pm)
   call void @up_rawbuf_append_bytes(ptr %buf, ptr %cur, i64 %so)
-  call void @up_rawbuf_append_bytes(ptr %buf, ptr %repl, i64 %rl)
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr %r_safe, i64 %rl)
   %z = icmp sle i64 %eo, 0
   br i1 %z, label %zero_step, label %norm_step
 zero_step:

@@ -6,7 +6,7 @@ import diagSuggest, diagDedup from diag
 import Symbol, TypeChecker from types
 import tcVerifyIfaceAssocTypes from types_generics
 import tcCheckMatchExhaustiveness from types_match
-import upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType from type_helpers
+import upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upIsSimdType from type_helpers
 
 func tcProgRegisterDecls(tc: TypeChecker, origFields: Map<str, List<str>>, origFtypes: Map<str, List<str>>) -> nil {
     # -1. Build per-file export/import visibility tables and resolve module-qualified / aliased symbols
@@ -234,8 +234,33 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
                 for ri in range(len(reqM)) {
                     rm = reqM[ri]
                     if rm == "init" { continue }
-                    if tc.findClassMethodKey(cnV.s1, rm) == "" {
+                    implKey = tc.findClassMethodKey(cnV.s1, rm)
+                    if implKey == "" {
                         tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "class '" + cnV.s1 + "' does not implement method '" + rm + "' required by interface '" + ifN + "'", "add `func " + rm + "(...)` to class '" + cnV.s1 + "'", cnV)
+                    } else {
+                        reqKey = ifN + "__" + rm
+                        if tc.fnParamTypes.has(reqKey) && tc.fnParamTypes.has(implKey) {
+                            reqPs = tc.fnParamTypes[reqKey]
+                            impPs = tc.fnParamTypes[implKey]
+                            if len(reqPs) != len(impPs) {
+                                tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + cnV.s1 + "." + rm + "' has wrong parameter count for interface '" + ifN + "' (expected " + str(len(reqPs)) + ", got " + str(len(impPs)) + ")", "match the parameter count declared in interface '" + ifN + "'", cnV)
+                            } else {
+                                for pi in range(len(reqPs)) {
+                                    rp = reqPs[pi]
+                                    ip = impPs[pi]
+                                    if !tc.typesCompat(ip, rp) && !tc.typesCompat(rp, ip) {
+                                        tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + cnV.s1 + "." + rm + "' parameter " + str(pi + 1) + " has incompatible type " + ip + " (interface '" + ifN + "' expects " + rp + ")", "align parameter type with interface '" + ifN + "'", cnV)
+                                    }
+                                }
+                            }
+                        }
+                        if tc.fnRets.has(reqKey) && tc.fnRets.has(implKey) {
+                            rRet = tc.fnRets[reqKey]
+                            iRet = tc.fnRets[implKey]
+                            if rRet != "nil" && !tc.typesCompat(rRet, iRet) {
+                                tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + cnV.s1 + "." + rm + "' returns " + iRet + " (interface '" + ifN + "' requires " + rRet + ")", "return a type compatible with " + rRet, cnV)
+                            }
+                        }
                     }
                 }
             }
@@ -869,14 +894,40 @@ func tcCheckOtherStmt(tc: TypeChecker, id: int, n: Node) -> nil {
         }
         return
     }
-    if n.kind == NodeKind.ExprStmt || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.DropStmt {
+    if n.kind == NodeKind.ExprStmt {
         if n.a >= 0 { tc.inferExpr(n.a) }
+        return
+    }
+    if n.kind == NodeKind.ThrowStmt {
+        if n.a >= 0 {
+            tt = tc.inferExpr(n.a)
+            tb = tc.stripOpt(tc.stripFrozen(tt))
+            if tb != "Error" && tb != "str" && tb != "unknown" && tb != "" {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot throw value of type '" + tt + "' (expected Error or str)", "throw an Error(\"message\") or a str value", tc.p.nodes[n.a])
+            }
+        }
+        return
+    }
+    if n.kind == NodeKind.DropStmt {
+        if n.a >= 0 {
+            dt = tc.inferExpr(n.a)
+            db = tc.stripOpt(tc.stripFrozen(dt))
+            if upIsIntType(db) || upIsFloatType(db) || db == "bool" || db == "str" || db == "nil" || db == "Ptr" || upIsSimdType(db) {
+                tc.addErrNode("E_TYPE_MISMATCH", "cannot drop non-handle value of type '" + dt + "'", "drop() is only valid on heap-allocated objects and containers", tc.p.nodes[n.a])
+            }
+        }
         return
     }
     if n.kind == NodeKind.AssertStmt {
         aCondT = tc.inferExpr(n.a)
         if n.a >= 0 { tc.checkCondType(aCondT, tc.p.nodes[n.a], false, "assert") }
-        if n.b >= 0 { tc.inferExpr(n.b) }
+        if n.b >= 0 {
+            mt = tc.inferExpr(n.b)
+            mb = tc.stripOpt(tc.stripFrozen(mt))
+            if mb != "str" && mb != "unknown" && mb != "" {
+                tc.addErrNode("E_TYPE_MISMATCH", "assert message must be str, got '" + mt + "'", "convert the assert message to str using str(...)", tc.p.nodes[n.b])
+            }
+        }
         return
     }
     if n.kind == NodeKind.TryCatch {

@@ -149,7 +149,8 @@ func cgReflectTypeKindOf(tc: TypeChecker, t: str) -> str {
     return "unknown"
 }
 
-func cgReflectSizeOfType(tc: TypeChecker, t: str) -> int {
+func cgReflectSizeOfTypeDepth(tc: TypeChecker, t: str, depth: int) -> int {
+    if depth > 16 { return 8 }
     b = cgStripOpt(tc.stripFrozen(t))
     if b == "nil" { return 0 }
     if b == "bool" || b == "byte" || b == "int8" || b == "uint8" || b == "int4" || b == "uint4" { return 1 }
@@ -160,21 +161,30 @@ func cgReflectSizeOfType(tc: TypeChecker, t: str) -> int {
     if b == "Simd<i32,4>" || b == "Simd<int32,4>" || b == "Simd<f32,4>" || b == "Simd<float32,4>" { return 16 }
     if tc.isTaggedUnion(b) { return 16 }
     if tc.isFixedArray(b) {
-        return tc.arrayFixedLen(b) * cgReflectSizeOfType(tc, tc.arrayElemType(b))
+        arrLen = tc.arrayFixedLen(b)
+        if arrLen <= 0 { return 0 }
+        if arrLen > 16777216 { arrLen = 16777216 }
+        return arrLen * cgReflectSizeOfTypeDepth(tc, tc.arrayElemType(b), depth + 1)
     }
     rc = tc.resolveCls(b)
     if tc.clsFtypes.has(rc) {
+        # Non-@c.struct class fields hold 8-byte handles at nested depth (prevents infinite recursion on `class Node { next: Node? }`)
+        if depth > 0 && !tc.cStructs.has(rc) { return 8 }
         ft = tc.clsFtypes[rc]
         if len(ft) == 0 { return 1 }
         tot = 0
         for i in range(len(ft)) {
-            sz = cgReflectSizeOfType(tc, ft[i])
+            sz = cgReflectSizeOfTypeDepth(tc, ft[i], depth + 1)
             if sz < 8 && !tc.cStructs.has(rc) { sz = 8 }
             tot += sz
         }
         return tot
     }
     return 8
+}
+
+func cgReflectSizeOfType(tc: TypeChecker, t: str) -> int {
+    return cgReflectSizeOfTypeDepth(tc, t, 0)
 }
 
 func cgBuildReflectTypeInfoJson(tc: TypeChecker, t: str) -> str {
@@ -295,19 +305,25 @@ func cgCAbiTy(t: str) -> str {
     return "i64"
 }
 
-func cgCStorageTy(tc: TypeChecker, t: str) -> str {
+func cgCStorageTyDepth(tc: TypeChecker, t: str, depth: int) -> str {
+    if depth > 16 { return "i64" }
     b = cgStripOpt(t)
     if b == "bool" { return "i8" }
     if tc.isFixedArray(b) {
         et = tc.arrayElemType(b)
         n = tc.arrayFixedLen(b)
         if n <= 0 { n = 1 }
-        return "[" + str(n) + " x " + cgCStorageTy(tc, et) + "]"
+        if n > 16777216 { n = 16777216 }
+        return "[" + str(n) + " x " + cgCStorageTyDepth(tc, et, depth + 1) + "]"
     }
     if tc.cStructs.has(b) {
         return "%struct." + b
     }
     return cgCAbiTy(b)
+}
+
+func cgCStorageTy(tc: TypeChecker, t: str) -> str {
+    return cgCStorageTyDepth(tc, t, 0)
 }
 
 func cgIsRuntimeDeclaredCSym(sym: str) -> bool {
@@ -344,6 +360,7 @@ func cgSimdLlvmPrefix(st: str) -> str {
 
 func cgUqJsonEsc(s: str) -> str {
     sb = StrBuf()
+    hex = "0123456789abcdef"
     for i in range(len(s)) {
         b = s.byteAt(i)
         if b == 34 { sb.append("\\\"") }
@@ -351,6 +368,11 @@ func cgUqJsonEsc(s: str) -> str {
         else if b == 10 { sb.append("\\n") }
         else if b == 13 { sb.append("\\r") }
         else if b == 9 { sb.append("\\t") }
+        else if b < 32 {
+            sb.append("\\u00")
+            sb.appendByte(byte(hex.byteAt((b >> 4) & 15)))
+            sb.appendByte(byte(hex.byteAt(b & 15)))
+        }
         else { sb.appendByte(byte(b)) }
     }
     return sb.str()

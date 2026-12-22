@@ -1622,7 +1622,7 @@ func cgsEmitForStmt(cg: Codegen, n: Node) -> nil {
             cg.emit(zChk + " = icmp eq i64 " + stepV + ", 0")
             cg.emit("br i1 " + zChk + ", label %" + zBad + ", label %" + zOk)
             cg.body.append(zBad + ":\n")
-            cg.emit("call void @up_fail(ptr " + cg.internStr("range() step argument must not be zero") + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + cg.internStr("range() step argument must not be zero") + ", i32 " + str(n.line) + ", i32 1)")
             cg.emit("unreachable")
             cg.body.append(zOk + ":\n")
         }
@@ -1760,6 +1760,35 @@ func cgsEmitControlTailStmt(cg: Codegen, n: Node) -> bool {
                     psc = cg.nextTmp()
                     cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
                     cg.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
+                } else if cg.tc.isTaggedUnion(cg.curRet) {
+                    # Promote str / heap-handle payloads stored inside a returned tagged union before exiting fnScope
+                    uPartsRet = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(cg.curRet)))
+                    uTag = cg.nextTmp()
+                    uPay = cg.nextTmp()
+                    psc = cg.nextTmp()
+                    cg.emit(uTag + " = extractvalue { i8, i64 } " + rv + ", 0")
+                    cg.emit(uPay + " = extractvalue { i8, i64 } " + rv + ", 1")
+                    cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                    for ui in range(len(uPartsRet)) {
+                        upT = cg.stripOpt(cg.tc.stripFrozen(uPartsRet[ui]))
+                        if upT == "str" || cg.isHeapHandle(upT) {
+                            lProm = cg.nextLbl("uprom_" + str(ui))
+                            lSkip = cg.nextLbl("uskip_" + str(ui))
+                            isT = cg.nextTmp()
+                            cg.emit(isT + " = icmp eq i8 " + uTag + ", " + str(ui))
+                            cg.emit("br i1 " + isT + ", label %" + lProm + ", label %" + lSkip)
+                            cg.body.append(lProm + ":\n")
+                            if upT == "str" {
+                                spU = cg.nextTmp()
+                                cg.emit(spU + " = inttoptr i64 " + uPay + " to ptr")
+                                cg.emit("call void @up_str_promote(ptr " + spU + ", i32 " + psc + ")")
+                            } else {
+                                cg.emit("call void @up_promote(i64 " + uPay + ", i32 " + psc + ")")
+                            }
+                            cg.emit("br label %" + lSkip)
+                            cg.body.append(lSkip + ":\n")
+                        }
+                    }
                 }
                 cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
             }
@@ -2247,6 +2276,7 @@ func cgsEmitCompound(cg: Codegen, op: int, vt: str, cur: str, rhs: str) -> str {
         else if op == TokKind.SubAssign { cg.emit(r + " = fsub " + fpF + "double " + cur + ", " + rhs) }
         else if op == TokKind.MulAssign { cg.emit(r + " = fmul " + fpF + "double " + cur + ", " + rhs) }
         else if op == TokKind.DivAssign { cg.emit(r + " = fdiv double " + cur + ", " + rhs) }
+        else if op == TokKind.ModAssign { cg.emit(r + " = frem double " + cur + ", " + rhs) }
         else if op == TokKind.FloorDivAssign {
             fdC = cg.nextTmp()
             cg.emit(fdC + " = fdiv double " + cur + ", " + rhs)

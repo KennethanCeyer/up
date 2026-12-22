@@ -320,8 +320,24 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
         for ai in range(len(n.kids)) {
             arm = bc.p.nodes[n.kids[ai]]
             for pi in range(len(arm.kids)) { bc.checkExpr(arm.kids[pi], false) }
+            if arm.b >= 0 { bc.checkExpr(arm.b, false) }
             bc.checkExpr(arm.a, false)
         }
+        return bc.inferExprTy(id)
+    }
+    if n.kind == NodeKind.Lambda {
+        bc.pushScope()
+        for pi in range(len(n.slist)) {
+            pt = "int"
+            if pi < len(n.tlist) && n.tlist[pi] != "" { pt = n.tlist[pi] }
+            bc.bindVar(n.slist[pi], pt)
+        }
+        if n.i1 == 1 {
+            if n.a >= 0 { bc.checkExpr(n.a, false) }
+        } else if n.a >= 0 {
+            bc.checkStmt(n.a)
+        }
+        bc.popScope(n.line)
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
@@ -372,11 +388,21 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.TupleLit {
-        for i in range(len(n.kids)) { bc.checkExpr(n.kids[i], false) }
+        for i in range(len(n.kids)) {
+            et = bc.checkExpr(n.kids[i], false)
+            if bc.isSpanType(et) {
+                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in tuple literal")
+            }
+        }
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.SetLit || n.kind == NodeKind.MapLit {
-        for i in range(len(n.kids)) { bc.checkExpr(n.kids[i], false) }
+        for i in range(len(n.kids)) {
+            et = bc.checkExpr(n.kids[i], false)
+            if bc.isSpanType(et) {
+                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in map/set literal")
+            }
+        }
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.CastExpr {
@@ -389,6 +415,12 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
     }
     if n.kind == NodeKind.UpFlow {
         cn = bc.p.nodes[n.a]
+        if cn.kind == NodeKind.MethodCall || cn.kind == NodeKind.OptMethodCall {
+            recvT = bc.checkExpr(cn.a, false)
+            if !bc.isSendable(recvT) {
+                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot call method on non-Sendable receiver '" + recvT + "' across thread boundary in up flow")
+            }
+        }
         for i in range(len(cn.kids)) {
             at = bc.checkExpr(cn.kids[i], false)
             if !bc.isSendable(at) {

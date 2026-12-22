@@ -37,12 +37,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -58,12 +60,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -1861,12 +1865,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 8
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 8
+  %max_i = sub i64 %n, 8
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -1883,12 +1889,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 8
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 8
+  %max_i = sub i64 %n, 8
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -2047,12 +2055,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -2069,12 +2079,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -2224,12 +2236,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -2246,12 +2260,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -2376,12 +2392,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0
@@ -2397,12 +2415,14 @@ entry:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
-  %end = add i64 %idx, 4
-  %oob = icmp sgt i64 %end, %n
-  %bad = or i1 %neg, %oob
+  %small = icmp slt i64 %n, 4
+  %max_i = sub i64 %n, 4
+  %oob = icmp sgt i64 %idx, %max_i
+  %b0 = or i1 %neg, %small
+  %bad = or i1 %b0, %oob
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_bounds, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
   unreachable
 ok:
   %dp = getelementptr %UpList, ptr %p, i32 0, i32 0

@@ -832,12 +832,19 @@ class TypeChecker {
         parts = this.unionParts(uName)
         mb = this.stripOpt(this.stripFrozen(memberTy))
         mbNorm = this.normalizeEnumType(mb)
+        mbCls = this.resolveCls(mb)
+        # Pass 1: exact match first (prevents `type U = Animal | Dog` from mapping Dog to Animal)
         for i in range(len(parts)) {
             pb = this.stripOpt(this.stripFrozen(parts[i]))
-            if pb == mb || this.normalizeEnumType(pb) == mbNorm { return i }
+            if pb == mb || this.normalizeEnumType(pb) == mbNorm || this.resolveCls(pb) == mbCls { return i }
+        }
+        # Pass 2: numeric family / subclass match
+        for i in range(len(parts)) {
+            pb = this.stripOpt(this.stripFrozen(parts[i]))
+            pbCls = this.resolveCls(pb)
             if upIsIntType(pb) && upIsIntType(mbNorm) { return i }
             if upIsFloatType(pb) && upIsFloatType(mbNorm) { return i }
-            if this.clsIds.has(pb) && this.clsIds.has(mb) && this.isSubclass(mb, pb) { return i }
+            if this.clsIds.has(pbCls) && this.clsIds.has(mbCls) && this.isSubclass(mbCls, pbCls) { return i }
         }
         return -1
     }
@@ -915,29 +922,57 @@ class TypeChecker {
         if upIsFloatType(eBase) && upIsFloatType(gBase) { return true }
         if eBase == "Ptr" || gBase == "Ptr" { return eBase == gBase }
         if (eBase == "str" && gBase == "StrSpan") || (eBase == "StrSpan" && gBase == "str") { return true }
-        # Sequence containers: List<T>, Array[T|N], Span<T> require compatible element types
+        # Sequence containers: List<T>, Array[T|N], Span<T>
         eIsSeq = eBase.startsWith("List<") || eBase.startsWith("Array[") || eBase.startsWith("Span<")
         gIsSeq = gBase.startsWith("List<") || gBase.startsWith("Array[") || gBase.startsWith("Span<")
         if eIsSeq || gIsSeq {
             if !eIsSeq || !gIsSeq { return false }
             if eBase.startsWith("Array[") && gBase.startsWith("Span<") { return false }
+            if eBase.startsWith("Array[") && gBase.startsWith("Array[") {
+                # Fixed-length arrays require identical length N == M
+                eBar = eBase.lastIndexOf("|")
+                gBar = gBase.lastIndexOf("|")
+                if eBar > 0 && gBar > 0 {
+                    eLen = eBase.slice(eBar + 1, len(eBase) - 1)
+                    gLen = gBase.slice(gBar + 1, len(gBase) - 1)
+                    if eLen != gLen { return false }
+                }
+            }
             eEl = ""
             if eBase.startsWith("Span<") { eEl = eBase.slice(5, len(eBase) - 1) }
             else { eEl = this.arrayElemType(eBase) }
             gEl = ""
             if gBase.startsWith("Span<") { gEl = gBase.slice(5, len(gBase) - 1) }
             else { gEl = this.arrayElemType(gBase) }
-            return this.typesCompat(eEl, gEl)
+            if eBase.startsWith("Span<") {
+                # Span<T> is read-only: covariant ONLY for handle-compatible class/interface types (same 8-byte stride),
+                # never for layout-changing conversions like int -> TaggedUnion (8B vs 16B stride).
+                if this.typesCompat(eEl, gEl) && this.typesCompat(gEl, eEl) { return true }
+                eElCls = this.resolveCls(this.stripOpt(this.stripFrozen(eEl)))
+                gElCls = this.resolveCls(this.stripOpt(this.stripFrozen(gEl)))
+                if (this.clsIds.has(eElCls) || this.interfaceIds.has(eElCls)) && this.clsIds.has(gElCls) {
+                    return this.typesCompat(eEl, gEl)
+                }
+                return false
+            }
+            # Mutable List<T> / Array[T|N] are invariant in element type (prevents List<Dog>->List<Animal> and List<int>->List<Union> heap corruption)
+            return this.typesCompat(eEl, gEl) && this.typesCompat(gEl, eEl)
         }
-        # Map<K, V> compatibility
+        # Map<K, V> compatibility (invariant in K and V)
         if eBase.startsWith("Map<") || gBase.startsWith("Map<") {
             if !eBase.startsWith("Map<") || !gBase.startsWith("Map<") { return false }
-            return this.typesCompat(this.mapKeyType(eBase), this.mapKeyType(gBase)) && this.typesCompat(this.mapValType(eBase), this.mapValType(gBase))
+            ek = this.mapKeyType(eBase)
+            gk = this.mapKeyType(gBase)
+            ev = this.mapValType(eBase)
+            gv = this.mapValType(gBase)
+            return this.typesCompat(ek, gk) && this.typesCompat(gk, ek) && this.typesCompat(ev, gv) && this.typesCompat(gv, ev)
         }
-        # Set<T> compatibility
+        # Set<T> compatibility (invariant in T)
         if eBase.startsWith("Set<") || gBase.startsWith("Set<") {
             if !eBase.startsWith("Set<") || !gBase.startsWith("Set<") { return false }
-            return this.typesCompat(this.setElemType(eBase), this.setElemType(gBase))
+            es = this.setElemType(eBase)
+            gs = this.setElemType(gBase)
+            return this.typesCompat(es, gs) && this.typesCompat(gs, es)
         }
         # Wrapper handles: Weak<T>, UpFlow<T>, Side<T>
         if eBase.startsWith("Weak<") || gBase.startsWith("Weak<") {
@@ -952,14 +987,14 @@ class TypeChecker {
             if !eBase.startsWith("Side<") || !gBase.startsWith("Side<") { return false }
             return this.typesCompat(eBase.slice(5, len(eBase) - 1), gBase.slice(5, len(gBase) - 1))
         }
-        # Function types: exact arity + compatible parameter and return types
+        # Function types: exact arity + contravariant parameter types + covariant return type
         if upIsFnType(eBase) || upIsFnType(gBase) {
             if !upIsFnType(eBase) || !upIsFnType(gBase) { return false }
             ep = upFnParamTypes(eBase)
             gp = upFnParamTypes(gBase)
             if len(ep) != len(gp) { return false }
             for fi in range(len(ep)) {
-                if !this.typesCompat(ep[fi], gp[fi]) { return false }
+                if !this.typesCompat(gp[fi], ep[fi]) { return false }
             }
             return this.typesCompat(upFnRetType(eBase), upFnRetType(gBase))
         }
@@ -1036,6 +1071,14 @@ class TypeChecker {
         }
         sCls = this.resolveCls(sBase)
         dCls = this.resolveCls(dBase)
+        if this.interfaceIds.has(dCls) && (this.clsIds.has(sCls) || this.interfaceIds.has(sCls)) {
+            if this.satisfiesBound(sCls, dCls) { return "upcast" }
+            return "downcast"
+        }
+        if this.interfaceIds.has(sCls) && this.clsIds.has(dCls) {
+            if this.satisfiesBound(dCls, sCls) { return "downcast" }
+            return "invalid"
+        }
         if this.clsIds.has(sCls) && this.clsIds.has(dCls) {
             if this.isSubclass(sCls, dCls) { return "upcast" }
             if this.isSubclass(dCls, sCls) { return "downcast" }
@@ -1044,7 +1087,7 @@ class TypeChecker {
         if (sBase.startsWith("List<") && dBase.startsWith("List<")) {
             sEl = this.arrayElemType(sBase)
             dEl = this.arrayElemType(dBase)
-            if sEl == dEl || this.typesCompat(dEl, sEl) { return "container" }
+            if sEl == dEl || (this.typesCompat(dEl, sEl) && this.typesCompat(sEl, dEl)) { return "container" }
             return "invalid"
         }
         if (sBase.startsWith("List<") && (dBase.startsWith("Array[") || dBase.startsWith("Span<"))) || (sBase.startsWith("Array[") && dBase.startsWith("List<")) || (sBase.startsWith("Span<") && dBase.startsWith("List<")) {
@@ -1052,7 +1095,14 @@ class TypeChecker {
             if sBase.startsWith("Span<") { sEl2 = sBase.slice(5, len(sBase) - 1) } else { sEl2 = this.arrayElemType(sBase) }
             dEl2 = ""
             if dBase.startsWith("Span<") { dEl2 = dBase.slice(5, len(dBase) - 1) } else { dEl2 = this.arrayElemType(dBase) }
-            if sEl2 == dEl2 || this.typesCompat(dEl2, sEl2) { return "container" }
+            if sEl2 == dEl2 || (this.typesCompat(dEl2, sEl2) && this.typesCompat(sEl2, dEl2)) { return "container" }
+            if dBase.startsWith("Span<") {
+                sC = this.resolveCls(this.stripOpt(this.stripFrozen(sEl2)))
+                dC = this.resolveCls(this.stripOpt(this.stripFrozen(dEl2)))
+                if this.clsIds.has(sC) && (this.clsIds.has(dC) || this.interfaceIds.has(dC)) && this.typesCompat(dEl2, sEl2) {
+                    return "container"
+                }
+            }
             return "invalid"
         }
         if (sBase == "Ptr" && upIsIntType(dBase)) || (upIsIntType(sBase) && dBase == "Ptr") { return "convert" }

@@ -253,6 +253,11 @@ gen:
   %diff = sub i64 %hi, %lo
   %span = add i64 %diff, 1
   %r = call i64 @up_rand_u64()
+  %full_range = icmp eq i64 %span, 0
+  br i1 %full_range, label %ret_full, label %mod_range
+ret_full:
+  ret i64 %r
+mod_range:
   %rem = urem i64 %r, %span
   %out = add i64 %lo, %rem
   ret i64 %out
@@ -310,10 +315,41 @@ done:
 
 define internal void @up_shm_build_path(ptr %name, ptr %buf) {
 entry:
+  %is_null = icmp eq ptr %name, null
+  br i1 %is_null, label %reject, label %chk_lead
+chk_lead:
   %c0 = load i8, ptr %name
   %is_sl = icmp eq i8 %c0, 47
   %p1 = getelementptr i8, ptr %name, i64 1
   %clean = select i1 %is_sl, ptr %p1, ptr %name
+  %fc = load i8, ptr %clean
+  %empty = icmp eq i8 %fc, 0
+  br i1 %empty, label %reject, label %scan
+scan:
+  %i = phi i64 [ 0, %chk_lead ], [ %ni, %next ]
+  %prev_dot = phi i1 [ false, %chk_lead ], [ %is_dot, %next ]
+  %too_long = icmp sge i64 %i, 200
+  br i1 %too_long, label %reject, label %load_ch
+load_ch:
+  %cp = getelementptr i8, ptr %clean, i64 %i
+  %ch = load i8, ptr %cp
+  %is_end = icmp eq i8 %ch, 0
+  br i1 %is_end, label %emit, label %chk_ch
+chk_ch:
+  %bad_sl = icmp eq i8 %ch, 47
+  %bad_bs = icmp eq i8 %ch, 92
+  %is_dot = icmp eq i8 %ch, 46
+  %bad_dd = and i1 %prev_dot, %is_dot
+  %b0 = or i1 %bad_sl, %bad_bs
+  %bad = or i1 %b0, %bad_dd
+  br i1 %bad, label %reject, label %next
+next:
+  %ni = add i64 %i, 1
+  br label %scan
+reject:
+  store i8 0, ptr %buf
+  ret void
+emit:
   call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 256, ptr @.shm_prefix, ptr %clean)
   ret void
 }
@@ -356,12 +392,22 @@ entry:
   %small = icmp slt i64 %size, 8
   %sz = select i1 %small, i64 8, i64 %size
   call void @up_shm_build_path(ptr %name, ptr %path)
+  %p0c = load i8, ptr %path
+  %p_empty = icmp eq i8 %p0c, 0
+  br i1 %p_empty, label %fail, label %do_open
+do_open:
   ; O_RDWR|O_CREAT = 66, mode 0600 = 384
   %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 66, i32 384)
   %ok = icmp sge i32 %fd, 0
-  br i1 %ok, label %do_map, label %fail
+  br i1 %ok, label %do_trunc, label %fail
+do_trunc:
+  %ftrc = call i32 @ftruncate(i32 %fd, i64 %sz)
+  %ft_bad = icmp slt i32 %ftrc, 0
+  br i1 %ft_bad, label %fail_close, label %do_map
+fail_close:
+  call i32 @close(i32 %fd)
+  br label %fail
 do_map:
-  call i32 @ftruncate(i32 %fd, i64 %sz)
   ; PROT_READ|PROT_WRITE = 3, MAP_SHARED = 1
   %base = call ptr @mmap(ptr null, i64 %sz, i32 3, i32 1, i32 %fd, i64 0)
   %bi = ptrtoint ptr %base to i64
@@ -400,6 +446,10 @@ entry:
   %small = icmp slt i64 %size, 8
   %sz = select i1 %small, i64 8, i64 %size
   call void @up_shm_build_path(ptr %name, ptr %path)
+  %p0c = load i8, ptr %path
+  %p_empty = icmp eq i8 %p0c, 0
+  br i1 %p_empty, label %fail, label %do_open
+do_open:
   ; O_RDWR = 2
   %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 2)
   %ok = icmp sge i32 %fd, 0
@@ -440,6 +490,12 @@ define internal i1 @up_shm_unlink(ptr %name) {
 entry:
   %path = alloca [256 x i8], align 1
   call void @up_shm_build_path(ptr %name, ptr %path)
+  %p0c = load i8, ptr %path
+  %p_empty = icmp eq i8 %p0c, 0
+  br i1 %p_empty, label %ret_f, label %do_un
+ret_f:
+  ret i1 false
+do_un:
   %rc = call i32 @unlink(ptr %path)
   %ok = icmp eq i32 %rc, 0
   ret i1 %ok
@@ -461,9 +517,11 @@ entry:
   %base = load ptr, ptr %bp
   %sz = load i64, ptr %sp
   %null_b = icmp eq ptr %base, null
+  %null_s = icmp eq ptr %str, null
   %neg_o = icmp slt i64 %off, 0
   %oob = icmp sge i64 %off, %sz
-  %b1 = or i1 %null_b, %neg_o
+  %b0 = or i1 %null_b, %null_s
+  %b1 = or i1 %b0, %neg_o
   %b2 = or i1 %b1, %oob
   br i1 %b2, label %ret0, label %do_wr
 ret0:
@@ -489,9 +547,11 @@ entry:
   %base = load ptr, ptr %bp
   %sz = load i64, ptr %sp
   %null_b = icmp eq ptr %base, null
+  %bad_ml = icmp sle i64 %max_len, 0
   %neg_o = icmp slt i64 %off, 0
   %oob = icmp sge i64 %off, %sz
-  %b1 = or i1 %null_b, %neg_o
+  %b0 = or i1 %null_b, %bad_ml
+  %b1 = or i1 %b0, %neg_o
   %b2 = or i1 %b1, %oob
   br i1 %b2, label %ret_emp, label %scan_init
 ret_emp:
@@ -531,12 +591,17 @@ entry:
   %sp = getelementptr %UpShm, ptr %box, i32 0, i32 1
   %base = load ptr, ptr %bp
   %sz = load i64, ptr %sp
-  %end = add i64 %off, 8
+  %max_off = sub i64 %sz, 8
+  %align_m = and i64 %off, 7
   %ok1 = icmp ne ptr %base, null
+  %ok_sz = icmp sge i64 %sz, 8
   %ok2 = icmp sge i64 %off, 0
-  %ok3 = icmp sle i64 %end, %sz
-  %ok12 = and i1 %ok1, %ok2
-  %ok = and i1 %ok12, %ok3
+  %ok3 = icmp sle i64 %off, %max_off
+  %ok4 = icmp eq i64 %align_m, 0
+  %ok12 = and i1 %ok1, %ok_sz
+  %ok123 = and i1 %ok12, %ok2
+  %ok1234 = and i1 %ok123, %ok3
+  %ok = and i1 %ok1234, %ok4
   br i1 %ok, label %do_st, label %done
 do_st:
   %p = getelementptr i8, ptr %base, i64 %off
@@ -553,12 +618,17 @@ entry:
   %sp = getelementptr %UpShm, ptr %box, i32 0, i32 1
   %base = load ptr, ptr %bp
   %sz = load i64, ptr %sp
-  %end = add i64 %off, 8
+  %max_off = sub i64 %sz, 8
+  %align_m = and i64 %off, 7
   %ok1 = icmp ne ptr %base, null
+  %ok_sz = icmp sge i64 %sz, 8
   %ok2 = icmp sge i64 %off, 0
-  %ok3 = icmp sle i64 %end, %sz
-  %ok12 = and i1 %ok1, %ok2
-  %ok = and i1 %ok12, %ok3
+  %ok3 = icmp sle i64 %off, %max_off
+  %ok4 = icmp eq i64 %align_m, 0
+  %ok12 = and i1 %ok1, %ok_sz
+  %ok123 = and i1 %ok12, %ok2
+  %ok1234 = and i1 %ok123, %ok3
+  %ok = and i1 %ok1234, %ok4
   br i1 %ok, label %do_ld, label %ret0
 do_ld:
   %p = getelementptr i8, ptr %base, i64 %off
@@ -575,12 +645,17 @@ entry:
   %sp = getelementptr %UpShm, ptr %box, i32 0, i32 1
   %base = load ptr, ptr %bp
   %sz = load i64, ptr %sp
-  %end = add i64 %off, 8
+  %max_off = sub i64 %sz, 8
+  %align_m = and i64 %off, 7
   %ok1 = icmp ne ptr %base, null
+  %ok_sz = icmp sge i64 %sz, 8
   %ok2 = icmp sge i64 %off, 0
-  %ok3 = icmp sle i64 %end, %sz
-  %ok12 = and i1 %ok1, %ok2
-  %ok = and i1 %ok12, %ok3
+  %ok3 = icmp sle i64 %off, %max_off
+  %ok4 = icmp eq i64 %align_m, 0
+  %ok12 = and i1 %ok1, %ok_sz
+  %ok123 = and i1 %ok12, %ok2
+  %ok1234 = and i1 %ok123, %ok3
+  %ok = and i1 %ok1234, %ok4
   br i1 %ok, label %do_rmw, label %ret0
 do_rmw:
   %p = getelementptr i8, ptr %base, i64 %off

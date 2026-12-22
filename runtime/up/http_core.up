@@ -120,16 +120,41 @@ func rtHttpFindHeaderEnd(raw: Bytes) -> int {
     return -1
 }
 
+func rtHttpHasCtrlOrSpace(s: str) -> bool {
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b <= 32 || b == 127 { return true }
+    }
+    return false
+}
+
+func rtHttpParseStrictPort(ps: str) -> int {
+    if len(ps) == 0 || len(ps) > 5 { return -1 }
+    val = 0
+    for i in range(len(ps)) {
+        b = ps.byteAt(i)
+        if b < 48 || b > 57 { return -1 }
+        val = val * 10 + (b - 48)
+    }
+    return val
+}
+
 func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int) -> HttpResponse {
     isHttps = false
     rest = url
-    if rest.startsWith("https://") {
+    lowUrl = url.toLower()
+    if lowUrl.startsWith("https://") {
         isHttps = true
-        rest = rest.slice(8, len(rest))
-    } else if rest.startsWith("http://") {
-        rest = rest.slice(7, len(rest))
+        rest = url.slice(8, len(url))
+    } else if lowUrl.startsWith("http://") {
+        rest = url.slice(7, len(url))
     } else {
         return http.makeResponse(0, bytes.alloc(0), "")
+    }
+    # Strip URL fragment (#...) before parsing authority/path
+    hashPos = rest.indexOf("#")
+    if hashPos >= 0 {
+        rest = rest.slice(0, hashPos)
     }
     slash = rest.indexOf("/")
     qmark = rest.indexOf("?")
@@ -147,21 +172,26 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
     if isHttps { port = 443 }
     if authority.startsWith("[") {
         rb = authority.indexOf("]")
-        if rb > 0 {
-            host = authority.slice(1, rb)
-            if rb + 2 < len(authority) && authority.byteAt(rb + 1) == 58 {
-                port = authority.slice(rb + 2, len(authority)).toInt()
+        if rb <= 1 {
+            return http.makeResponse(0, bytes.alloc(0), "")
+        }
+        host = authority.slice(1, rb)
+        if rb + 1 < len(authority) {
+            if authority.byteAt(rb + 1) == 58 {
+                port = rtHttpParseStrictPort(authority.slice(rb + 2, len(authority)))
+            } else {
+                return http.makeResponse(0, bytes.alloc(0), "")
             }
         }
     } else {
         col = authority.indexOf(":")
         if col > 0 {
             host = authority.slice(0, col)
-            port = authority.slice(col + 1, len(authority)).toInt()
+            port = rtHttpParseStrictPort(authority.slice(col + 1, len(authority)))
         }
     }
     if host == "" || port <= 0 || port > 65535 { return http.makeResponse(0, bytes.alloc(0), "") }
-    if rtHttpHasCrlf(method) || rtHttpHasCrlf(reqPath) || rtHttpHasCrlf(authority) {
+    if rtHttpHasCtrlOrSpace(method) || rtHttpHasCtrlOrSpace(reqPath) || rtHttpHasCtrlOrSpace(authority) {
         return http.makeResponse(0, bytes.alloc(0), "")
     }
 
@@ -188,7 +218,7 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         if kl == "user-agent" { hasUa = true }
         if kl == "content-length" { hasCl = true }
         hv = headers[k]
-        if rtHttpHasCrlf(k) || rtHttpHasCrlf(hv) { continue }
+        if len(k) == 0 || rtHttpHasCtrlOrSpace(k) || k.contains(":") || rtHttpHasCrlf(hv) { continue }
         req.append(k)
         req.append(": ")
         req.append(hv)
@@ -205,11 +235,13 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
     reqBytes = bytes.fromStr(req.str())
 
     respBuf = ByteBuf(4096)
+    maxRespBytes = 67108864
     if !isHttps {
         _ = net.writeBytesFd(fd, reqBytes)
         while true {
             chunk = net.readBytesFd(fd, 16384)
             if chunk.len() <= 0 { break }
+            if respBuf.len() + chunk.len() > maxRespBytes { break }
             respBuf.pushBytes(chunk)
         }
         _ = net.closeFd(fd)
@@ -234,7 +266,7 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         fSslWrite = dl.sym("SSL_write")
         fSslRead = dl.sym("SSL_read")
         fSslShut = dl.sym("SSL_shutdown")
-        if fMeth == 0 || fCtxNew == 0 || fSslNew == 0 || fSslSet1Host == 0 || fSslConn == 0 || fSslWrite == 0 || fSslRead == 0 {
+        if fMeth == 0 || fCtxNew == 0 || fCtxDefPaths == 0 || fCtxSetVerify == 0 || fSslNew == 0 || fSslSet1Host == 0 || fSslGetVerify == 0 || fSslConn == 0 || fSslWrite == 0 || fSslRead == 0 {
             _ = net.closeFd(fd)
             return http.makeResponse(0, bytes.alloc(0), "")
         }
@@ -244,8 +276,12 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
             _ = net.closeFd(fd)
             return http.makeResponse(0, bytes.alloc(0), "")
         }
-        if fCtxDefPaths != 0 { _ = dl.call1(fCtxDefPaths, ctx) }
-        if fCtxSetVerify != 0 { _ = dl.call3(fCtxSetVerify, ctx, 1, 0) }
+        if rtSextI32(dl.call1(fCtxDefPaths, ctx)) != 1 {
+            if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
+            _ = net.closeFd(fd)
+            return http.makeResponse(0, bytes.alloc(0), "")
+        }
+        _ = dl.call3(fCtxSetVerify, ctx, 1, 0)
         ssl = dl.call1(fSslNew, ctx)
         if ssl == 0 {
             if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
@@ -257,14 +293,12 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         if fSslCtrl != 0 {
             _ = dl.call4(fSslCtrl, ssl, 55, 0, hostPtr)
         }
-        if fSslSet1Host != 0 {
-            _ = dl.call2(fSslSet1Host, ssl, hostPtr)
+        hostSetOk = rtSextI32(dl.call2(fSslSet1Host, ssl, hostPtr)) == 1
+        connRc = 0
+        if hostSetOk {
+            connRc = rtSextI32(dl.call1(fSslConn, ssl))
         }
-        connRc = rtSextI32(dl.call1(fSslConn, ssl))
-        verifyOk = connRc == 1
-        if verifyOk && fSslGetVerify != 0 {
-            verifyOk = rtSextI32(dl.call1(fSslGetVerify, ssl)) == 0
-        }
+        verifyOk = hostSetOk && connRc == 1 && rtSextI32(dl.call1(fSslGetVerify, ssl)) == 0
         if verifyOk {
             reqPtr = int(reqBytes.ptr())
             reqLen = reqBytes.len()
@@ -279,6 +313,7 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
             while true {
                 rn = rtSextI32(dl.call3(fSslRead, ssl, tmpPtr, 16384))
                 if rn <= 0 { break }
+                if respBuf.len() + rn > maxRespBytes { break }
                 {
                     seg = tmpB.slice(0, rn)
                     respBuf.pushBytes(seg)
@@ -348,8 +383,13 @@ func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, tim
                 if schEnd >= 0 {
                     after = curUrl.slice(schEnd + 3, len(curUrl))
                     sl = after.indexOf("/")
+                    qm = after.indexOf("?")
+                    hs = after.indexOf("#")
+                    cut = sl
+                    if qm >= 0 && (cut < 0 || qm < cut) { cut = qm }
+                    if hs >= 0 && (cut < 0 || hs < cut) { cut = hs }
                     origin = curUrl
-                    if sl >= 0 { origin = curUrl.slice(0, schEnd + 3 + sl) }
+                    if cut >= 0 { origin = curUrl.slice(0, schEnd + 3 + cut) }
                     curUrl = origin + loc
                 }
             } else {

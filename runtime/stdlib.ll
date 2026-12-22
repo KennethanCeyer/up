@@ -432,16 +432,51 @@ entry:
 define internal i64 @up_str_try_int(ptr %s, ptr %out_ok) {
 entry:
   %null = icmp eq ptr %s, null
-  br i1 %null, label %fail, label %parse
-parse:
-  %ep = alloca ptr, align 8
-  store ptr null, ptr %ep, align 8
-  %v = call i64 @strtoll(ptr %s, ptr %ep, i32 10)
-  %end = load ptr, ptr %ep, align 8
-  %no_adv = icmp eq ptr %end, %s
-  br i1 %no_adv, label %fail, label %ws_loop
+  br i1 %null, label %fail, label %skip_ws
+skip_ws:
+  %p0 = phi ptr [ %s, %entry ], [ %p0_n, %skip_ws_step ]
+  %c0 = load i8, ptr %p0
+  %sp0 = call i1 @up_is_space(i8 %c0)
+  br i1 %sp0, label %skip_ws_step, label %chk_sign
+skip_ws_step:
+  %p0_n = getelementptr i8, ptr %p0, i64 1
+  br label %skip_ws
+chk_sign:
+  %is_neg = icmp eq i8 %c0, 45
+  %is_pos = icmp eq i8 %c0, 43
+  %has_sign = or i1 %is_neg, %is_pos
+  %p_after = getelementptr i8, ptr %p0, i64 1
+  %p_dig0 = select i1 %has_sign, ptr %p_after, ptr %p0
+  %c_first = load i8, ptr %p_dig0
+  %fd_lo = icmp uge i8 %c_first, 48
+  %fd_hi = icmp ule i8 %c_first, 57
+  %is_fd = and i1 %fd_lo, %fd_hi
+  br i1 %is_fd, label %dig_loop, label %fail
+dig_loop:
+  %pd = phi ptr [ %p_dig0, %chk_sign ], [ %pd_n, %dig_ok ]
+  %acc = phi i64 [ 0, %chk_sign ], [ %acc_n, %dig_ok ]
+  %cd = load i8, ptr %pd
+  %d_lo = icmp uge i8 %cd, 48
+  %d_hi = icmp ule i8 %cd, 57
+  %is_d = and i1 %d_lo, %d_hi
+  br i1 %is_d, label %dig_acc, label %ws_loop
+dig_acc:
+  %dv8 = sub i8 %cd, 48
+  %dv = zext i8 %dv8 to i64
+  %ov_m = icmp ugt i64 %acc, 922337203685477580
+  br i1 %ov_m, label %fail, label %dig_mul
+dig_mul:
+  %acc10 = mul i64 %acc, 10
+  %lim = select i1 %is_neg, i64 9223372036854775808, i64 9223372036854775807
+  %rem = sub i64 %lim, %acc10
+  %ov_a = icmp ugt i64 %dv, %rem
+  br i1 %ov_a, label %fail, label %dig_ok
+dig_ok:
+  %acc_n = add i64 %acc10, %dv
+  %pd_n = getelementptr i8, ptr %pd, i64 1
+  br label %dig_loop
 ws_loop:
-  %p = phi ptr [ %end, %parse ], [ %pn, %ws_step ]
+  %p = phi ptr [ %pd, %dig_loop ], [ %pn, %ws_step ]
   %c = load i8, ptr %p
   %is0 = icmp eq i8 %c, 0
   br i1 %is0, label %ok, label %chk_sp
@@ -452,8 +487,10 @@ ws_step:
   %pn = getelementptr i8, ptr %p, i64 1
   br label %ws_loop
 ok:
+  %neg_v = sub i64 0, %acc
+  %res = select i1 %is_neg, i64 %neg_v, i64 %acc
   store i1 true, ptr %out_ok
-  ret i64 %v
+  ret i64 %res
 fail:
   store i1 false, ptr %out_ok
   ret i64 0
@@ -469,9 +506,13 @@ parse:
   %v = call double @strtod(ptr %s, ptr %ep)
   %end = load ptr, ptr %ep, align 8
   %no_adv = icmp eq ptr %end, %s
-  br i1 %no_adv, label %fail, label %ws_loop
+  br i1 %no_adv, label %fail, label %chk_fin
+chk_fin:
+  %fdiff = fsub double %v, %v
+  %isfin = fcmp oeq double %fdiff, 0.0
+  br i1 %isfin, label %ws_loop, label %fail
 ws_loop:
-  %p = phi ptr [ %end, %parse ], [ %pn, %ws_step ]
+  %p = phi ptr [ %end, %chk_fin ], [ %pn, %ws_step ]
   %c = load i8, ptr %p
   %is0 = icmp eq i8 %c, 0
   br i1 %is0, label %ok, label %chk_sp
@@ -753,7 +794,17 @@ entry:
   %box = call ptr @up_deref(i64 %h, i32 2147483631, i32 0, i32 0)
   %tok = load ptr, ptr %box
   %now = call i64 @up_clock_ms()
-  %dl = add i64 %now, %ms
+  %neg = icmp sle i64 %ms, 0
+  br i1 %neg, label %set_now, label %chk_ov
+set_now:
+  %p1z = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 1
+  store atomic i64 %now, ptr %p1z seq_cst, align 8
+  ret i64 %h
+chk_ov:
+  %rem = sub i64 9223372036854775807, %now
+  %ov = icmp sgt i64 %ms, %rem
+  %sum = add i64 %now, %ms
+  %dl = select i1 %ov, i64 9223372036854775807, i64 %sum
   %p1 = getelementptr %UpCancelToken, ptr %tok, i32 0, i32 1
   store atomic i64 %dl, ptr %p1 seq_cst, align 8
   ret i64 %h
@@ -2284,13 +2335,20 @@ rdone:
 define internal i64 @up_io_read_exact(i64 %want) {
 entry:
   %pos = icmp sgt i64 %want, 0
-  br i1 %pos, label %do_alloc, label %ret0
+  br i1 %pos, label %chk_cap, label %ret0
+chk_cap:
+  %too_big = icmp sgt i64 %want, 268435456
+  br i1 %too_big, label %ret0, label %do_alloc
 ret0:
   %h0 = call i64 @up_bytes_alloc(i64 0)
   ret i64 %h0
 do_alloc:
   %tmp = call ptr @malloc(i64 %want)
-  br label %rloop
+  %tmp_null = icmp eq ptr %tmp, null
+  br i1 %tmp_null, label %oom, label %rloop
+oom:
+  call void @up_oom()
+  unreachable
 rloop:
   %off = phi i64 [ 0, %do_alloc ], [ %off2, %rcont ]
   %done = icmp sge i64 %off, %want
@@ -2516,12 +2574,42 @@ child:
   %d0 = call i32 @dup2(i32 %in_r, i32 0)
   %d1 = call i32 @dup2(i32 %out_w, i32 1)
   %d2 = call i32 @dup2(i32 %err_w, i32 2)
+  %cl_in_r = icmp sgt i32 %in_r, 2
+  br i1 %cl_in_r, label %do_cl1, label %chk_cl2
+do_cl1:
   %c1 = call i32 @close(i32 %in_r)
+  br label %chk_cl2
+chk_cl2:
+  %cl_in_w = icmp sgt i32 %in_w, 2
+  br i1 %cl_in_w, label %do_cl2, label %chk_cl3
+do_cl2:
   %c2 = call i32 @close(i32 %in_w)
+  br label %chk_cl3
+chk_cl3:
+  %cl_out_r = icmp sgt i32 %out_r, 2
+  br i1 %cl_out_r, label %do_cl3, label %chk_cl4
+do_cl3:
   %c3 = call i32 @close(i32 %out_r)
+  br label %chk_cl4
+chk_cl4:
+  %cl_out_w = icmp sgt i32 %out_w, 2
+  br i1 %cl_out_w, label %do_cl4, label %chk_cl5
+do_cl4:
   %c4 = call i32 @close(i32 %out_w)
+  br label %chk_cl5
+chk_cl5:
+  %cl_err_r = icmp sgt i32 %err_r, 2
+  br i1 %cl_err_r, label %do_cl5, label %chk_cl6
+do_cl5:
   %c5 = call i32 @close(i32 %err_r)
+  br label %chk_cl6
+chk_cl6:
+  %cl_err_w = icmp sgt i32 %err_w, 2
+  br i1 %cl_err_w, label %do_cl6, label %after_cl
+do_cl6:
   %c6 = call i32 @close(i32 %err_w)
+  br label %after_cl
+after_cl:
   %has_cwd = icmp ne ptr %cwd, null
   br i1 %has_cwd, label %chk_cwd_len, label %do_exec
 chk_cwd_len:

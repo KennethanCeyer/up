@@ -1,0 +1,452 @@
+# Deep Adversarial Hardening & Regression Suite for `up` (Compiler + Runtime).
+# Covers all 4 attack surfaces beyond baseline tests:
+# 1. Syntax/Grammar: exact IEEE-754 f64 overflow boundary, non-type token annotations, billion-laughs type aliases, @embed device/dir safety
+# 2. Overflow/Memory Safety: SIMD INT64_MAX-1 overflow bypass, random.int full-i64 SIGFPE, shm traversal + readStr,
+#    tcp.read negative/short-read length, date huge-year format overread & leap-day validation, time.sleep NaN/Inf/overflow,
+#    JSON 2-node cycles, deep clone stack cap, non-finite float -> null, control-char escaping, CancelToken deadline overflow, recursive reflect.sizeOf
+# 3. Types/Boxing/Casting/Inheritance: runtime interface is/as/as? (multi-interface, cross-cast, downcast),
+#    interface method signature mismatch rejection, unsound List/Span covariance cast rejection,
+#    str->int/float overflow rejection (ERANGE), uint64 arithmetic chain & float->uint64 range/fptoui
+# 4. Impure/Env/DB/HTTP: uppercase HTTP scheme, malformed IPv6 authority, colon/space header filtering,
+#    @upqueryProvider control-char JSON escaping, FlowGroup / Chan / CancelToken stress
+
+import os
+import file
+import tcp
+import http
+import json
+import date
+import time
+import random
+import chan
+import reflect
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import Codegen from src.codegen
+import Diag from src.diag
+
+func deepFrontDiags(src: str, fname: str) -> List<Diag> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    out = List<Diag>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i]) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    return out
+}
+
+func deepHasCode(ds: List<Diag>, code: str) -> bool {
+    for i in range(len(ds)) {
+        if ds[i].code == code { return true }
+    }
+    return false
+}
+
+# ============================================================
+# 1. Syntax, Lexer, Parser, Type-Alias & @embed Hardening
+# ============================================================
+
+test "deep adversarial syntax: exact IEEE-754 f64 overflow, bad type annotations, billion-laughs aliases, @embed guards" {
+    # Exact IEEE-754 double boundary: 1.7976931348623157e308 and 0.0e99999 OK; 1.8e308, 9.9e308, 1000000000.0e300, 310-digit float REJECTED
+    okF = "func main() { a = 1.7976931348623157e308; b = 0.0e99999; c = 1.0e-308; print(a, b, c) }\n"
+    assertEq(len(deepFrontDiags(okF, "f64_ok.up")), 0)
+
+    sb310 = StrBuf()
+    sb310.append("func main() { x = 1")
+    for i in range(309) { sb310.append("0") }
+    sb310.append(".0 }\n")
+
+    badFloats = [
+        "func main() { x = 1.8e308 }\n",
+        "func main() { x = 1.7976931348623158e308 }\n",
+        "func main() { x = 9.9e308 }\n",
+        "func main() { x = 1000000000.0e300 }\n",
+        sb310.str(),
+    ]
+    for i in range(len(badFloats)) {
+        ds = deepFrontDiags(badFloats[i], "f64_bad_" + str(i) + ".up")
+        assertTrue(deepHasCode(ds, "E_INVALID_NUMBER"))
+    }
+
+    # Non-type tokens in type annotations must emit E_PARSE (never silently consume `=` or `)`)
+    badTypeAnns = [
+        "func main() { x: = 1 }\n",
+        "func f(a: ) {}\nfunc main() {}\n",
+        "func f(a: List<+>) {}\nfunc main() {}\n",
+    ]
+    for i in range(len(badTypeAnns)) {
+        ds = deepFrontDiags(badTypeAnns[i], "bad_tann_" + str(i) + ".up")
+        assertTrue(deepHasCode(ds, "E_PARSE"))
+    }
+
+    # Billion-laughs exponential type alias chain must abort cleanly with E_TYPE_CYCLE (never OOM!)
+    laughs = """type A0 = (int, int)
+type A1 = (A0, A0)
+type A2 = (A1, A1)
+type A3 = (A2, A2)
+type A4 = (A3, A3)
+type A5 = (A4, A4)
+type A6 = (A5, A5)
+type A7 = (A6, A6)
+type A8 = (A7, A7)
+type A9 = (A8, A8)
+type A10 = (A9, A9)
+type A11 = (A10, A10)
+type A12 = (A11, A11)
+func main() { x: A12? = nil; _ = x }
+"""
+    dsLaugh = deepFrontDiags(laughs, "billion_laughs.up")
+    assertTrue(deepHasCode(dsLaugh, "E_TYPE_CYCLE"))
+
+    # @embed on special device files or directories must be rejected cleanly (never hang on /dev/zero!)
+    badEmbeds = [
+        "func main() { s = @embed(\"/dev/zero\"); print(len(s)) }\n",
+        "func main() { s = @embed(\"/proc/self/environ\"); print(len(s)) }\n",
+        "func main() { s = @embed(\".\"); print(len(s)) }\n",
+        "func main() { b = @embedBytes(\"/dev/null\"); print(b.len()) }\n",
+    ]
+    for i in range(len(badEmbeds)) {
+        ds = deepFrontDiags(badEmbeds[i], "bad_emb_" + str(i) + ".up")
+        assertTrue(deepHasCode(ds, "E_EMBED_NOT_FOUND"))
+    }
+}
+
+# ============================================================
+# 2. Overflow, Memory Safety, SIMD, SHM, Random, Date, JSON
+# ============================================================
+
+class DeepRecNode {
+    val: int
+    next: DeepRecNode?
+    func init(v: int, nxt: DeepRecNode?) {
+        this.val = v
+        this.next = nxt
+    }
+}
+
+test "deep adversarial overflow: SIMD INT64_MAX-1 bounds, random.int full-i64, shm traversal & readStr, recursive reflect" {
+    # 1. SIMD list load/store bounds must NEVER wrap INT64_MAX-1 + 4 negative!
+    fbuf = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    iMax = 9223372036854775807
+    iMaxM1 = 9223372036854775806
+    iMin = -9223372036854775807 - 1
+    simdErrs = 0
+    try { _ = Simd.load(fbuf, iMaxM1) } catch e { simdErrs += 1 }
+    try { _ = Simd.load(fbuf, iMax) } catch e { simdErrs += 1 }
+    try { _ = Simd.load(fbuf, -1) } catch e { simdErrs += 1 }
+    try { _ = Simd.load(fbuf, 5) } catch e { simdErrs += 1 }
+    try { Simd.store(fbuf, iMaxM1, Simd.splat(9.0)) } catch e { simdErrs += 1 }
+    try { _ = Simd<f32, 8>.load(fbuf, iMaxM1) } catch e { simdErrs += 1 }
+    try { Simd<f32, 8>.store(fbuf, iMaxM1, Simd<f32, 8>.splat(1.0)) } catch e { simdErrs += 1 }
+    try { _ = Simd<f32, 4>.load(fbuf, iMaxM1) } catch e { simdErrs += 1 }
+    try { Simd<f32, 4>.store(fbuf, iMaxM1, Simd<f32, 4>.splat(1.0)) } catch e { simdErrs += 1 }
+    assertEq(simdErrs, 9)
+    # Valid SIMD load still succeeds
+    vOk = Simd.load(fbuf, 0)
+    assertEq(vOk.lane(0), 1.0)
+    assertEq(vOk.lane(3), 4.0)
+
+    # 2. random.int(INT64_MIN, INT64_MAX) must NOT trigger SIGFPE (span == 0)
+    rFull = random.int(iMin, iMax)
+    assertTrue(rFull >= iMin && rFull <= iMax)
+    rEq = random.int(42, 42)
+    assertEq(rEq, 42)
+    rInv = random.int(100, 10)
+    assertEq(rInv, 100)
+
+    # 3. Recursive class reflect.sizeOf & typeInfoJson must NOT stack-overflow compiler
+    assertEq(reflect.sizeOf<DeepRecNode>(), 16)
+    ri = json.parse(reflect.typeInfoJson<DeepRecNode>())
+    assertTrue(ri.isValid())
+    assertEq(ri["name"] as str, "DeepRecNode")
+    assertEq(ri["size"] as int, 16)
+}
+
+test "deep adversarial runtime: date overread/calendar, time.sleep NaN/overflow, JSON cycles/NaN/ctrl, CancelToken overflow" {
+    # 1. Extreme negative year date formatting must NOT stack-buffer overread
+    dExt = date.of(-2000000000, 12, 31, 23, 59, 59)
+    fd = dExt.formatDate()
+    fi = dExt.iso()
+    assertTrue(len(fd) > 0 && len(fd) < 64)
+    assertTrue(len(fi) > 0 && len(fi) < 64)
+
+    # 2. Calendar day-in-month & leap-year validation in date.parseIso
+    assertEq(date.parseIso("2024-02-30").unix(), 0)
+    assertEq(date.parseIso("2024-02-31").unix(), 0)
+    assertEq(date.parseIso("2023-02-29").unix(), 0)
+    assertEq(date.parseIso("2025-04-31").unix(), 0)
+    assertEq(date.parseIso("2025-06-31").unix(), 0)
+    assertEq(date.parseIso("2025-09-31").unix(), 0)
+    assertEq(date.parseIso("2025-11-31").unix(), 0)
+    assertTrue(date.parseIso("2024-02-29T00:00:00Z").unix() > 1700000000)
+
+    # 3. time.sleep with NaN, -Inf, negative values returns cleanly without UB or hang
+    zf = 0.0
+    nanV = zf / zf
+    ninfV = -1.0 / zf
+    time.sleepSec(nanV)
+    time.sleepSec(ninfV)
+    time.sleepSec(-5.0)
+    time.sleepMs(-100)
+    time.sleepMs(0)
+    time.sleepUs(-100)
+    time.sleepUs(0)
+
+    # 4. JSON 2-node object & array cycles safely prevented, non-finite float -> null, control chars escaped
+    ja = json.object()
+    jb = json.object()
+    _ = jb.setInt("x", 1)
+    _ = ja.set("b", jb)
+    _ = jb.set("a", ja)
+    sCyc = ja.stringify()
+    assertTrue(json.parse(sCyc).isValid())
+
+    jNan = json.object()
+    _ = jNan.setFloat("nan", nanV)
+    _ = jNan.setFloat("inf", 1.0 / zf)
+    _ = jNan.setFloat("ninf", ninfV)
+    _ = jNan.setStr("ctrl", "a\x01\x07\x1fb")
+    sNan = jNan.stringify()
+    pNan = json.parse(sNan)
+    assertTrue(pNan.isValid())
+    assertTrue(pNan["nan"] is nil)
+    assertTrue(pNan["inf"] is nil)
+    assertTrue(pNan["ninf"] is nil)
+    assertTrue(sNan.contains("\\u0001"))
+    assertTrue(sNan.contains("\\u001f"))
+
+    # Deep 600-level JSON clone + stringify never overflows stack
+    deep = json.array()
+    for i in range(600) {
+        p = json.array()
+        _ = p.push(deep)
+        deep = p
+    }
+    outer = json.array()
+    _ = outer.push(deep)
+    assertTrue(len(outer.stringify()) > 100)
+
+    # 5. CancelToken.afterMs with huge ms must NOT overflow negative and falsely cancel immediately
+    tok = CancelToken()
+    _ = tok.afterMs(1 << 62)
+    assertFalse(tok.isCancelled())
+    _ = tok.afterMs(0)
+    assertTrue(tok.isCancelled())
+}
+
+# ============================================================
+# 3. Interface Runtime is/as/as?, Cast Soundness, ERANGE, uint64
+# ============================================================
+
+interface AdvNamed {
+    func label() -> str
+}
+
+interface AdvRunner {
+    func speed() -> int
+}
+
+interface AdvUnusedIface {
+    func ping(x: int) -> int
+}
+
+class AdvAnimal {
+    id: int
+    func init(id: int) { this.id = id }
+}
+
+class AdvDog : AdvAnimal, AdvNamed, AdvRunner {
+    nm: str
+    func init(id: int, nm: str) {
+        this.id = id
+        this.nm = nm
+    }
+    func label() -> str => "dog:" + this.nm
+    func speed() -> int => 30
+}
+
+class AdvCat : AdvAnimal, AdvNamed {
+    nm: str
+    func init(id: int, nm: str) {
+        this.id = id
+        this.nm = nm
+    }
+    func label() -> str => "cat:" + this.nm
+}
+
+func callUnusedIface(u: AdvUnusedIface) -> int => u.ping(1)
+
+test "deep adversarial casting: runtime interface is/as/as?, signature checks, container casts, ERANGE, uint64" {
+    # 1. Runtime interface `is`, `as`, `as?` across hierarchy & multiple interfaces
+    dog = AdvDog(1, "rex")
+    cat = AdvCat(2, "milo")
+    aDog: AdvAnimal = dog
+    aCat: AdvAnimal = cat
+
+    assertTrue(aDog is AdvNamed)
+    assertTrue(aDog is AdvRunner)
+    assertTrue(aCat is AdvNamed)
+    assertFalse(aCat is AdvRunner)
+
+    nDog = aDog as AdvNamed
+    assertEq(nDog.label(), "dog:rex")
+    assertTrue(nDog is AdvDog)
+    assertFalse(nDog is AdvCat)
+    assertEq((nDog as AdvDog).nm, "rex")
+    assertTrue((nDog as? AdvCat) == nil)
+
+    rDog = aDog as AdvRunner
+    assertEq(rDog.speed(), 30)
+    assertTrue((aCat as? AdvRunner) == nil)
+    caughtIfaceBad = false
+    try { _ = aCat as AdvRunner } catch e { caughtIfaceBad = true }
+    assertTrue(caughtIfaceBad)
+
+    # 2. Compile-time interface signature mismatch & covariant container cast rejection
+    badSigArity = """interface I { func f(x: int) -> int }
+class C : I { func f() -> int => 1 }
+func main() {}
+"""
+    assertTrue(deepHasCode(deepFrontDiags(badSigArity, "if_arity.up"), "E_INTERFACE_NOT_IMPLEMENTED"))
+
+    badSigType = """interface I { func f(x: int) -> int }
+class C : I { func f(x: str) -> int => len(x) }
+func main() {}
+"""
+    assertTrue(deepHasCode(deepFrontDiags(badSigType, "if_ptype.up"), "E_INTERFACE_NOT_IMPLEMENTED"))
+
+    badSigRet = """interface I { func f(x: int) -> str }
+class C : I { func f(x: int) -> int => x }
+func main() {}
+"""
+    assertTrue(deepHasCode(deepFrontDiags(badSigRet, "if_ret.up"), "E_INTERFACE_NOT_IMPLEMENTED"))
+
+    badCovCast1 = """class B { x: int }
+class S : B { y: int }
+func main() { ss: List<S> = [S(1, 2)]; _ = ss as List<B> }
+"""
+    assertTrue(deepHasCode(deepFrontDiags(badCovCast1, "cov_list.up"), "E_INVALID_CAST"))
+
+    badCovCast2 = """type U = int | str
+func main() { xs: List<int> = [1]; _ = xs as List<U> }
+"""
+    assertTrue(deepHasCode(deepFrontDiags(badCovCast2, "cov_union.up"), "E_INVALID_CAST"))
+
+    badCovSpan = """type U = int | str
+func takeU(s: Span<U>) {}
+func main() { xs: List<int> = [1]; takeU(xs) }
+"""
+    assertTrue(deepHasCode(deepFrontDiags(badCovSpan, "cov_span.up"), "E_INVALID_ARG_TYPE"))
+
+    # Unary '-' and '~' reject non-numeric / optional operands (never emit invalid LLVM IR)
+    assertTrue(deepHasCode(deepFrontDiags("func main() { x = -\"abc\"; _ = x }\n", "u_neg_str.up"), "E_TYPE_MISMATCH"))
+    assertTrue(deepHasCode(deepFrontDiags("func main() { o: int? = 1; x = -o; _ = x }\n", "u_neg_opt.up"), "E_TYPE_MISMATCH"))
+    assertTrue(deepHasCode(deepFrontDiags("func main() { x = ~3.14; _ = x }\n", "u_tilde_f.up"), "E_TYPE_MISMATCH"))
+    assertTrue(deepHasCode(deepFrontDiags("func main() { o: int? = 1; x = ~o; _ = x }\n", "u_tilde_opt.up"), "E_TYPE_MISMATCH"))
+
+    # 3. str -> int / float ERANGE & non-finite rejection
+    assertTrue(("9999999999999999999999999999" as? int).isNil())
+    assertTrue(("-9999999999999999999999999999" as? int).isNil())
+    assertTrue(("9223372036854775808" as? int).isNil())
+    assertTrue(("-9223372036854775809" as? int).isNil())
+    assertEq(("9223372036854775807" as? int) ?: 0, 9223372036854775807)
+    assertEq(("-9223372036854775808" as? int) ?: 0, -9223372036854775807 - 1)
+    assertEq(("  +42  " as? int) ?: 0, 42)
+    assertTrue(("1e9999" as? float).isNil())
+    assertTrue(("-1e9999" as? float).isNil())
+    assertTrue(("NaN" as? float).isNil())
+    assertTrue(("Infinity" as? float).isNil())
+
+    # 4. uint64 arithmetic preserves unsigned type, and float -> uint64 accepts >INT64_MAX while rejecting <0/NaN/Inf
+    uBig: uint64 = 0xFFFFFFFFFFFFFFF0
+    uFour: uint64 = 4
+    uTwo: uint64 = 2
+    assertTrue((uBig + uFour) > uTwo)
+    assertEq((uBig + uFour) / uTwo, 0x7FFFFFFFFFFFFFFA)
+
+    fBigU = 1.0e19
+    assertTrue((fBigU as? uint64).isSome())
+    assertTrue(((-1.0) as? uint64).isNil())
+    assertTrue((1.0e20 as? uint64).isNil())
+    zf2 = 0.0
+    assertTrue(((zf2 / zf2) as? uint64).isNil())
+    uCastErrs = 0
+    try { _ = (-1.0) as uint64 } catch e { uCastErrs += 1 }
+    try { _ = (1.0e20) as uint64 } catch e { uCastErrs += 1 }
+    assertEq(uCastErrs, 2)
+}
+
+# ============================================================
+# 4. Impure TCP Short-Read / Negative-Read, HTTP Hardening, DB Escaping
+# ============================================================
+
+func deepRunEchoOnce(portCh: Chan, msg: str) -> int {
+    ln = tcp.listen("127.0.0.1", 0)
+    if !ln.isValid() { portCh.send(-1); return -1 }
+    portCh.send(ln.port())
+    c = ln.accept()
+    if c.isValid() {
+        _ = c.write(msg)
+        c.close()
+    }
+    ln.close()
+    return 0
+}
+
+class DeepDbRec {
+    id: int
+    txt: str
+    func init(id: int, txt: str) { this.id = id; this.txt = txt }
+}
+
+@upqueryProvider("DeepDbRec")
+class DeepDbProv {
+    lastPlan: str
+    func init() { this.lastPlan = "" }
+    func upqueryPlan(planJson: str, params: List<str>) -> List<DeepDbRec> {
+        this.lastPlan = planJson
+        assertTrue(json.parse(planJson).isValid())
+        return [DeepDbRec(1, "ok")]
+    }
+}
+
+test "deep adversarial impure: tcp.read exact length & negative guard, HTTP malformed IPv6/header, DB ctrl-char plan JSON" {
+    # 1. Live TCP short-read returns exact length (never 4096 uninitialized bytes) & negative/0 read returns ""
+    ch = chan.new(1)
+    srv = up deepRunEchoOnce(ch, "hello")
+    port = ch.recv()
+    assertTrue(port > 0)
+    cli = tcp.connect("127.0.0.1", port)
+    assertTrue(cli.isValid())
+    got = cli.read(4096)
+    assertEq(len(got), 5)
+    assertEq(got, "hello")
+    # Subsequent negative/zero/huge read after peer close returns "" cleanly without OOM or overflow
+    assertEq(cli.read(-1), "")
+    assertEq(cli.read(0), "")
+    assertEq(cli.read(1 << 40), "")
+    cli.close()
+    _ = down srv
+    ch.close()
+
+    # 2. HTTP malformed IPv6 authority, bad header names with ':', uppercase scheme refused cleanly
+    hdrs = Map<str, str>()
+    hdrs["Bad:Name"] = "val"
+    hdrs["Bad Name"] = "val"
+    assertEq(http.request("GET", "http://[::1/", hdrs, "", 300).status(), 0)
+    assertEq(http.request("GET", "http://[]/", hdrs, "", 300).status(), 0)
+    assertEq(http.request("GET", "HTTP://127.0.0.1:" + str(port) + "/", hdrs, "", 300).status(), 0)
+
+    # 3. @upqueryProvider with control characters in literal filter produces valid RFC 8259 plan JSON
+    prov = DeepDbProv()
+    rows = from r in prov where r.txt == "evil\x01\x07\x1f\"\\" select r
+    assertEq(len(rows), 1)
+    assertTrue(prov.lastPlan.contains("\\u0001"))
+    assertTrue(prov.lastPlan.contains("\\u001f"))
+}
