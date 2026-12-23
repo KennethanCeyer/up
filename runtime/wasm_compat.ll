@@ -33,12 +33,30 @@ attributes #91 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-na
 ; === Zero-overhead i64 <-> i32 size_t / ssize_t bridges (inlined to 0 extra ops at -O2/-O3) ===
 
 define internal noalias ptr @__up_w_malloc(i64 %n) alwaysinline {
+entry:
+  %ovf = icmp ugt i64 %n, 4294967295
+  br i1 %ovf, label %oom, label %ok
+oom:
+  ret ptr null
+ok:
   %n32 = trunc i64 %n to i32
   %p = call ptr @malloc(i32 %n32)
   ret ptr %p
 }
 
 define internal noalias ptr @__up_w_calloc(i64 %cnt, i64 %sz) alwaysinline {
+entry:
+  %o1 = icmp ugt i64 %cnt, 4294967295
+  %o2 = icmp ugt i64 %sz, 4294967295
+  %o12 = or i1 %o1, %o2
+  br i1 %o12, label %oom, label %chk_mul
+chk_mul:
+  %prod = mul i64 %cnt, %sz
+  %o3 = icmp ugt i64 %prod, 4294967295
+  br i1 %o3, label %oom, label %ok
+oom:
+  ret ptr null
+ok:
   %c32 = trunc i64 %cnt to i32
   %s32 = trunc i64 %sz to i32
   %p = call ptr @calloc(i32 %c32, i32 %s32)
@@ -46,6 +64,12 @@ define internal noalias ptr @__up_w_calloc(i64 %cnt, i64 %sz) alwaysinline {
 }
 
 define internal ptr @__up_w_realloc(ptr %p, i64 %n) alwaysinline {
+entry:
+  %ovf = icmp ugt i64 %n, 4294967295
+  br i1 %ovf, label %oom, label %ok
+oom:
+  ret ptr null
+ok:
   %n32 = trunc i64 %n to i32
   %r = call ptr @realloc(ptr %p, i32 %n32)
   ret ptr %r
@@ -106,6 +130,16 @@ define internal i64 @__up_w_fread(ptr %buf, i64 %sz, i64 %nmemb, ptr %fp) always
   %s32 = trunc i64 %sz to i32
   %m32 = trunc i64 %nmemb to i32
   %r32 = call i32 @fread(ptr %buf, i32 %s32, i32 %m32, ptr %fp)
+  %r64 = zext i32 %r32 to i64
+  ret i64 %r64
+}
+
+declare i32 @fwrite(ptr, i32, i32, ptr)
+
+define internal i64 @__up_w_fwrite(ptr %buf, i64 %sz, i64 %nmemb, ptr %fp) alwaysinline {
+  %s32 = trunc i64 %sz to i32
+  %m32 = trunc i64 %nmemb to i32
+  %r32 = call i32 @fwrite(ptr %buf, i32 %s32, i32 %m32, ptr %fp)
   %r64 = zext i32 %r32 to i64
   ret i64 %r64
 }
@@ -212,8 +246,16 @@ flow_fail:
   %fml = call i64 @__up_w_strlen(ptr %msg)
   %fml1 = add i64 %fml, 1
   %fdup = call ptr @__up_w_malloc(i64 %fml1)
+  %fdup_ok = icmp ne ptr %fdup, null
+  br i1 %fdup_ok, label %flow_copy, label %flow_oom
+flow_copy:
   %fmc = call ptr @__up_w_memcpy(ptr %fdup, ptr %msg, i64 %fml1)
-  store ptr %fdup, ptr @up_g_wasm_flow_err
+  br label %flow_store
+flow_oom:
+  br label %flow_store
+flow_store:
+  %fres = phi ptr [ %fdup, %flow_copy ], [ @.rt_str_empty, %flow_oom ]
+  store ptr %fres, ptr @up_g_wasm_flow_err
   store i1 true, ptr @up_g_wasm_exc_active
   ret void
 fatal:
@@ -223,9 +265,17 @@ unwind:
   %ml = call i64 @up_str_len(ptr %msg)
   %ml1 = add i64 %ml, 1
   %dup = call ptr @__up_w_malloc(i64 %ml1)
+  %dup_ok = icmp ne ptr %dup, null
+  br i1 %dup_ok, label %unw_copy, label %unw_oom
+unw_copy:
   %mc = call ptr @__up_w_memcpy(ptr %dup, ptr %msg, i64 %ml1)
+  br label %unw_store
+unw_oom:
+  br label %unw_store
+unw_store:
+  %ures = phi ptr [ %dup, %unw_copy ], [ @.rt_str_empty, %unw_oom ]
   store i64 %code, ptr @up_g_exc_code
-  store ptr %dup, ptr @up_g_exc_msg
+  store ptr %ures, ptr @up_g_exc_msg
   %top_i = sub i32 %d, 1
   store i32 %top_i, ptr @up_g_try_depth
   %t64 = zext i32 %top_i to i64
@@ -369,6 +419,11 @@ define internal ptr @up_wasm_side_arg_box() alwaysinline nounwind {
 define internal void @up_wasm_side_yield(i64 %bits) {
 entry:
   %c = load ptr, ptr @up_g_wasm_active_side
+  %c_null = icmp eq ptr %c, null
+  br i1 %c_null, label %done_null, label %go
+done_null:
+  ret void
+go:
   %bp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 2
   %lp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 3
   %cp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 4
@@ -383,6 +438,12 @@ grow:
   %nbytes = shl i64 %ncap, 3
   %old = load ptr, ptr %bp
   %nb = call ptr @__up_w_realloc(ptr %old, i64 %nbytes)
+  %nb_null = icmp eq ptr %nb, null
+  br i1 %nb_null, label %err_oom, label %grow_ok
+err_oom:
+  call void @up_oom()
+  unreachable
+grow_ok:
   store ptr %nb, ptr %bp
   store i64 %ncap, ptr %cp
   br label %store_v

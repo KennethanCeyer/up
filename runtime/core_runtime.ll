@@ -5942,7 +5942,6 @@ prep:
   %slp = getelementptr %UpList, ptr %ps, i32 0, i32 1
   %sep = getelementptr %UpList, ptr %ps, i32 0, i32 3
   %skp = getelementptr %UpList, ptr %ps, i32 0, i32 4
-  %sdata = load ptr, ptr %sdp
   %slen = load i64, ptr %slp
   %esz = load i64, ptr %sep
   %ek = load i8, ptr %skp
@@ -5953,9 +5952,10 @@ loop:
   %end = icmp uge i64 %i, %slen
   br i1 %end, label %done, label %body
 body:
+  %dst_p = call ptr @up_list_push_slot(i64 %dst, i32 0, i32 0)
+  %sdata = load ptr, ptr %sdp
   %off = mul i64 %i, %esz
   %src_p = getelementptr i8, ptr %sdata, i64 %off
-  %dst_p = call ptr @up_list_push_slot(i64 %dst, i32 0, i32 0)
   %mc = call ptr @memcpy(ptr %dst_p, ptr %src_p, i64 %esz)
   %is_h = icmp eq i8 %ek, 1
   br i1 %is_h, label %prom_h, label %chk_s

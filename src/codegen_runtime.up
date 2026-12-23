@@ -925,11 +925,21 @@ func cgrEmitSplitFileUnits(cg: Codegen, layoutsStr: str, userDecls: Map<str, str
 }
 
 
+func cgrUnionHasManaged(cg: Codegen, ft: str) -> bool {
+    if !cg.tc.isTaggedUnion(ft) { return false }
+    uParts = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(ft)))
+    for ui in range(len(uParts)) {
+        upT = cg.stripOpt(cg.tc.stripFrozen(uParts[ui]))
+        if upT == "str" || cg.isHeapHandle(upT) { return true }
+    }
+    return false
+}
+
 func cgrClassHasManaged(cg: Codegen, cn: Node)  -> bool {
     if cg.tc.cStructs.has(cn.s1) { return false }
     for i in range(len(cn.tlist)) {
         ft = cn.tlist[i]
-        if cg.isHeapHandle(ft) || cg.stripOpt(ft) == "str" { return true }
+        if cg.isHeapHandle(ft) || cg.stripOpt(ft) == "str" || cgrUnionHasManaged(cg, ft) { return true }
     }
     return false
 }
@@ -951,6 +961,30 @@ func cgrEmitClassVisitor(cg: Codegen, cn: Node) {
             cg.funcs.append("  %p_" + str(i) + " = getelementptr %struct." + cname + ", ptr %payload, i32 0, i32 " + str(i) + "\n")
             cg.funcs.append("  %v_" + str(i) + " = load ptr, ptr %p_" + str(i) + "\n")
             cg.funcs.append("  call void %scb(ptr %v_" + str(i) + ", ptr %ctx)\n")
+        } else if cgrUnionHasManaged(cg, ft) {
+            uParts = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(ft)))
+            cg.funcs.append("  %p_" + str(i) + " = getelementptr %struct." + cname + ", ptr %payload, i32 0, i32 " + str(i) + "\n")
+            cg.funcs.append("  %uv_" + str(i) + " = load { i8, i64 }, ptr %p_" + str(i) + "\n")
+            cg.funcs.append("  %ut_" + str(i) + " = extractvalue { i8, i64 } %uv_" + str(i) + ", 0\n")
+            cg.funcs.append("  %up_" + str(i) + " = extractvalue { i8, i64 } %uv_" + str(i) + ", 1\n")
+            for ui in range(len(uParts)) {
+                upT = cg.stripOpt(cg.tc.stripFrozen(uParts[ui]))
+                if upT == "str" || cg.isHeapHandle(upT) {
+                    lVis = "uvis_" + str(i) + "_" + str(ui)
+                    lNext = "unext_" + str(i) + "_" + str(ui)
+                    cg.funcs.append("  %um_" + str(i) + "_" + str(ui) + " = icmp eq i8 %ut_" + str(i) + ", " + str(ui) + "\n")
+                    cg.funcs.append("  br i1 %um_" + str(i) + "_" + str(ui) + ", label %" + lVis + ", label %" + lNext + "\n")
+                    cg.funcs.append(lVis + ":\n")
+                    if upT == "str" {
+                        cg.funcs.append("  %usp_" + str(i) + "_" + str(ui) + " = inttoptr i64 %up_" + str(i) + " to ptr\n")
+                        cg.funcs.append("  call void %scb(ptr %usp_" + str(i) + "_" + str(ui) + ", ptr %ctx)\n")
+                    } else {
+                        cg.funcs.append("  call void %hcb(i64 %up_" + str(i) + ", ptr %ctx)\n")
+                    }
+                    cg.funcs.append("  br label %" + lNext + "\n")
+                    cg.funcs.append(lNext + ":\n")
+                }
+            }
         }
     }
     cg.funcs.append("  ret void\n}\n\n")
@@ -1193,12 +1227,36 @@ entry:
                 cg.funcs.append("  %fap_" + str(j) + " = inttoptr i32 %fa32_" + str(j) + " to ptr\n")
                 cg.funcs.append("  store ptr %fap_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
             } else {
-                if cg.isHeapHandle(ft) {
-                    cg.funcs.append("  call void @up_promote(i64 %arg_" + str(j) + ", i32 %sc)\n")
-                } else if cg.stripOpt(ft) == "str" {
-                    cg.funcs.append("  %fs_" + str(j) + " = call ptr @up_str_overwrite(ptr null, ptr %arg_" + str(j) + ", i32 %sc, i1 0)\n")
+                if !isArena {
+                    if cg.isHeapHandle(ft) {
+                        cg.funcs.append("  call void @up_promote(i64 %arg_" + str(j) + ", i32 %sc)\n")
+                    } else if cg.stripOpt(ft) == "str" {
+                        cg.funcs.append("  %fs_" + str(j) + " = call ptr @up_str_overwrite(ptr null, ptr %arg_" + str(j) + ", i32 %sc, i1 0)\n")
+                    } else if cgrUnionHasManaged(cg, ft) {
+                        uPartsC = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(ft)))
+                        cg.funcs.append("  %ut_" + str(j) + " = extractvalue { i8, i64 } %arg_" + str(j) + ", 0\n")
+                        cg.funcs.append("  %up_" + str(j) + " = extractvalue { i8, i64 } %arg_" + str(j) + ", 1\n")
+                        for ui in range(len(uPartsC)) {
+                            upT = cg.stripOpt(cg.tc.stripFrozen(uPartsC[ui]))
+                            if upT == "str" || cg.isHeapHandle(upT) {
+                                lCp = "ucp_" + str(j) + "_" + str(ui)
+                                lCs = "ucs_" + str(j) + "_" + str(ui)
+                                cg.funcs.append("  %um_" + str(j) + "_" + str(ui) + " = icmp eq i8 %ut_" + str(j) + ", " + str(ui) + "\n")
+                                cg.funcs.append("  br i1 %um_" + str(j) + "_" + str(ui) + ", label %" + lCp + ", label %" + lCs + "\n")
+                                cg.funcs.append(lCp + ":\n")
+                                if upT == "str" {
+                                    cg.funcs.append("  %usp_" + str(j) + "_" + str(ui) + " = inttoptr i64 %up_" + str(j) + " to ptr\n")
+                                    cg.funcs.append("  call void @up_str_promote(ptr %usp_" + str(j) + "_" + str(ui) + ", i32 %sc)\n")
+                                } else {
+                                    cg.funcs.append("  call void @up_promote(i64 %up_" + str(j) + ", i32 %sc)\n")
+                                }
+                                cg.funcs.append("  br label %" + lCs + "\n")
+                                cg.funcs.append(lCs + ":\n")
+                            }
+                        }
+                    }
                 }
-                if cg.stripOpt(ft) == "str" {
+                if !isArena && cg.stripOpt(ft) == "str" {
                     cg.funcs.append("  store ptr %fs_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
                 } else {
                     cg.funcs.append("  store " + cg.llvmTy(ft) + " %arg_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")

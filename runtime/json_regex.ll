@@ -1,6 +1,6 @@
 ; === Json & Regex struct layouts ===
-; UpJsonNode: { i8 kind (0=inv,1=null,2=bool,3=int,4=float,5=str,6=arr,7=obj), i8 bval, i64 ival, double fval, ptr sval, ptr keys, ptr vals, i64 len, i64 cap }
-%UpJsonNode = type { i8, i8, i64, double, ptr, ptr, ptr, i64, i64 }
+; UpJsonNode: { i8 kind (0=inv,1=null,2=bool,3=int,4=float,5=str,6=arr,7=obj), i8 bval, i64 ival, double fval, ptr sval, ptr keys, ptr vals, i64 len, i64 cap, i32 refcnt }
+%UpJsonNode = type { i8, i8, i64, double, ptr, ptr, ptr, i64, i64, i32 }
 ; UpJsonHandle: { ptr node, i8 owns }
 %UpJsonHandle = type { ptr, i8 }
 ; UpRegex: { [64 x i8] regex_t, i8 valid }
@@ -42,7 +42,23 @@ oom:
 init:
   %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
   store i8 %kind, ptr %kp
+  %rcp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 9
+  store i32 1, ptr %rcp
   ret ptr %n
+}
+
+define internal void @up_json_retain(ptr %n) inlinehint {
+entry:
+  %null = icmp eq ptr %n, null
+  br i1 %null, label %done, label %inc
+inc:
+  %rcp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 9
+  %rc = load i32, ptr %rcp
+  %rc1 = add i32 %rc, 1
+  store i32 %rc1, ptr %rcp
+  br label %done
+done:
+  ret void
 }
 
 define internal void @up_json_free_node(ptr %root) {
@@ -73,7 +89,14 @@ pop:
   %np = getelementptr ptr, ptr %stk, i64 %ntop
   %n = load ptr, ptr %np
   %n_null = icmp eq ptr %n, null
-  br i1 %n_null, label %wloop, label %chk
+  br i1 %n_null, label %wloop, label %dec_rc
+dec_rc:
+  %rcp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 9
+  %rc0 = load i32, ptr %rcp
+  %rc1 = sub i32 %rc0, 1
+  store i32 %rc1, ptr %rcp
+  %still_alive = icmp sgt i32 %rc1, 0
+  br i1 %still_alive, label %wloop, label %chk
 chk:
   %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
   %k = load i8, ptr %kp
@@ -174,13 +197,19 @@ done:
 
 define internal i64 @up_json_wrap(ptr %node, i8 %owns) inlinehint {
 entry:
+  %need_ret = icmp eq i8 %owns, 0
+  br i1 %need_ret, label %do_ret, label %alloc_h
+do_ret:
+  call void @up_json_retain(ptr %node)
+  br label %alloc_h
+alloc_h:
   %sc = call i32 @up_scope_current()
   %h = call i64 @up_alloc(i32 %sc, i32 2147483626, ptr @.std_type_json, i64 16, ptr @up_json_deinit, ptr null, i32 0, i32 0)
   %box = call ptr @up_deref(i64 %h, i32 2147483626, i32 0, i32 0)
   %np = getelementptr %UpJsonHandle, ptr %box, i32 0, i32 0
   %op = getelementptr %UpJsonHandle, ptr %box, i32 0, i32 1
   store ptr %node, ptr %np
-  store i8 %owns, ptr %op
+  store i8 1, ptr %op
   ret i64 %h
 }
 
@@ -1066,10 +1095,11 @@ define internal i1 @up_json_contains_node(ptr %root, ptr %target, i32 %depth) {
 entry:
   %n0 = icmp eq ptr %root, null
   %n1 = icmp eq ptr %target, null
-  %over = icmp sge i32 %depth, 512
   %b0 = or i1 %n0, %n1
-  %stop = or i1 %b0, %over
-  br i1 %stop, label %ret_f, label %chk_eq
+  br i1 %b0, label %ret_f, label %chk_d
+chk_d:
+  %over = icmp sge i32 %depth, 512
+  br i1 %over, label %ret_t, label %chk_eq
 chk_eq:
   %same = icmp eq ptr %root, %target
   br i1 %same, label %ret_t, label %chk_k
@@ -1321,23 +1351,20 @@ entry:
   %ok = and i1 %ok0, %not_self
   br i1 %ok, label %chk_cyc, label %ret
 chk_cyc:
+  %orcp = getelementptr %UpJsonNode, ptr %obj, i32 0, i32 9
+  %orc = load i32, ptr %orcp
+  %can_cyc = icmp sgt i32 %orc, 1
+  br i1 %can_cyc, label %do_cyc, label %attach_safe
+do_cyc:
   %has_cyc = call i1 @up_json_contains_node(ptr %cnode, ptr %obj, i32 0)
-  br i1 %has_cyc, label %ret, label %chk_own
-chk_own:
-  %owns = load i8, ptr %cop
-  %is_own = icmp ne i8 %owns, 0
-  br i1 %is_own, label %attach_move, label %chk_same
-attach_move:
-  store i8 0, ptr %cop
-  call void @up_json_obj_set_node(ptr %obj, ptr %key, ptr %cnode)
-  br label %ret
-chk_same:
+  br i1 %has_cyc, label %ret, label %attach_safe
+attach_safe:
   %ex = call ptr @up_json_obj_find(ptr %obj, ptr %key)
   %same = icmp eq ptr %ex, %cnode
-  br i1 %same, label %ret, label %attach_clone
-attach_clone:
-  %cloned = call ptr @up_json_clone_node(ptr %cnode)
-  call void @up_json_obj_set_node(ptr %obj, ptr %key, ptr %cloned)
+  br i1 %same, label %ret, label %attach_retain
+attach_retain:
+  call void @up_json_retain(ptr %cnode)
+  call void @up_json_obj_set_node(ptr %obj, ptr %key, ptr %cnode)
   br label %ret
 ret:
   ret i64 %h
@@ -1420,19 +1447,16 @@ entry:
   %ok = and i1 %ok0, %not_self
   br i1 %ok, label %chk_cyc, label %ret
 chk_cyc:
+  %arcp = getelementptr %UpJsonNode, ptr %arr, i32 0, i32 9
+  %arc = load i32, ptr %arcp
+  %can_cyc = icmp sgt i32 %arc, 1
+  br i1 %can_cyc, label %do_cyc, label %attach_retain
+do_cyc:
   %has_cyc = call i1 @up_json_contains_node(ptr %cnode, ptr %arr, i32 0)
-  br i1 %has_cyc, label %ret, label %chk_own
-chk_own:
-  %owns = load i8, ptr %cop
-  %is_own = icmp ne i8 %owns, 0
-  br i1 %is_own, label %attach_move, label %attach_clone
-attach_move:
-  store i8 0, ptr %cop
+  br i1 %has_cyc, label %ret, label %attach_retain
+attach_retain:
+  call void @up_json_retain(ptr %cnode)
   call void @up_json_arr_append(ptr %arr, ptr %cnode)
-  br label %ret
-attach_clone:
-  %cloned = call ptr @up_json_clone_node(ptr %cnode)
-  call void @up_json_arr_append(ptr %arr, ptr %cloned)
   br label %ret
 ret:
   ret i64 %h

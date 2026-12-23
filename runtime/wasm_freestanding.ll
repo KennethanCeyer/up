@@ -90,6 +90,9 @@ bucket_sz:
   br label %bump_prep
 bump_prep:
   %alloc_sz = phi i32 [ %sz, %entry ], [ %bsz, %bucket_sz ]
+  %ovf_req = icmp ugt i32 %alloc_sz, -16
+  br i1 %ovf_req, label %oom, label %align_ok
+align_ok:
   %a1 = add i32 %alloc_sz, 15
   %aligned = and i32 %a1, -8
   %cur0 = load i32, ptr @__up_fs_heap_cur
@@ -108,11 +111,17 @@ chk_end:
   %cur = load i32, ptr @__up_fs_heap_cur
   %end = load i32, ptr @__up_fs_heap_end
   %nxt_cur = add i32 %cur, %aligned
+  %ovf_cur = icmp ult i32 %nxt_cur, %cur
+  br i1 %ovf_cur, label %oom, label %chk_grow
+chk_grow:
   %need_grow = icmp ugt i32 %nxt_cur, %end
   br i1 %need_grow, label %do_grow, label %finish
 do_grow:
   %diff = sub i32 %nxt_cur, %end
   %d1 = add i32 %diff, 65535
+  %ovf_d = icmp ult i32 %d1, %diff
+  br i1 %ovf_d, label %oom, label %do_grow2
+do_grow2:
   %pages = lshr i32 %d1, 16
   %prev_pg = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 %pages)
   %fail = icmp eq i32 %prev_pg, -1
@@ -121,7 +130,9 @@ oom:
   ret ptr null
 grew:
   %new_pg = add i32 %prev_pg, %pages
-  %new_end = shl i32 %new_pg, 16
+  %pg_ovf = icmp uge i32 %new_pg, 65536
+  %new_end0 = shl i32 %new_pg, 16
+  %new_end = select i1 %pg_ovf, i32 -1, i32 %new_end0
   store i32 %new_end, ptr @__up_fs_heap_end
   br label %finish
 finish:
@@ -155,7 +166,15 @@ done:
 
 define internal noalias ptr @calloc(i32 %cnt, i32 %sz) nounwind {
 entry:
-  %tot = mul i32 %cnt, %sz
+  %c64 = zext i32 %cnt to i64
+  %s64 = zext i32 %sz to i64
+  %tot64 = mul i64 %c64, %s64
+  %ovf = icmp ugt i64 %tot64, 4294967295
+  br i1 %ovf, label %ret_null, label %do_alloc
+ret_null:
+  ret ptr null
+do_alloc:
+  %tot = trunc i64 %tot64 to i32
   %p = call ptr @malloc(i32 %tot)
   %ok = icmp ne ptr %p, null
   br i1 %ok, label %zero, label %ret

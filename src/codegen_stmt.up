@@ -7,6 +7,44 @@ import Codegen from codegen
 import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
 import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 
+func cgsPromoteTaggedUnionPayload(cg: Codegen, valReg: str, unionTy: str, targetScope: str) -> nil {
+    if targetScope == "" || !cg.tc.isTaggedUnion(unionTy) { return }
+    uParts = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(unionTy)))
+    hasManaged = false
+    for ui0 in range(len(uParts)) {
+        upT0 = cg.stripOpt(cg.tc.stripFrozen(uParts[ui0]))
+        if upT0 == "str" || cg.isHeapHandle(upT0) {
+            hasManaged = true
+            break
+        }
+    }
+    if !hasManaged { return }
+    uTag = cg.nextTmp()
+    uPay = cg.nextTmp()
+    cg.emit(uTag + " = extractvalue { i8, i64 } " + valReg + ", 0")
+    cg.emit(uPay + " = extractvalue { i8, i64 } " + valReg + ", 1")
+    for ui in range(len(uParts)) {
+        upT = cg.stripOpt(cg.tc.stripFrozen(uParts[ui]))
+        if upT == "str" || cg.isHeapHandle(upT) {
+            lProm = cg.nextLbl("uprom_" + str(ui))
+            lSkip = cg.nextLbl("uskip_" + str(ui))
+            isT = cg.nextTmp()
+            cg.emit(isT + " = icmp eq i8 " + uTag + ", " + str(ui))
+            cg.emit("br i1 " + isT + ", label %" + lProm + ", label %" + lSkip)
+            cg.body.append(lProm + ":\n")
+            if upT == "str" {
+                spU = cg.nextTmp()
+                cg.emit(spU + " = inttoptr i64 " + uPay + " to ptr")
+                cg.emit("call void @up_str_promote(ptr " + spU + ", i32 " + targetScope + ")")
+            } else {
+                cg.emit("call void @up_promote(i64 " + uPay + ", i32 " + targetScope + ")")
+            }
+            cg.emit("br label %" + lSkip)
+            cg.body.append(lSkip + ":\n")
+        }
+    }
+}
+
 func cgsEmitVarAssignFast(cg: Codegen, n: Node) -> bool {
     if !cg.isVarActive(n.s1) && cg.tc.globalTypes.has(n.s1) { return false }
     if cg.curFnMutCaps.has(n.s1) || cg.varCellHandles.has(n.s1) { return false }
@@ -228,6 +266,10 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
                 rvG = cg.nextTmp()
                 cg.emit(rvG + " = call ptr @up_str_overwrite(ptr " + oldSG + ", ptr " + rv + ", i32 " + rscG + ", i1 " + rshG + ")")
                 rv = rvG
+            } else if cg.tc.isTaggedUnion(gt) {
+                rscG = cg.nextTmp()
+                cg.emit(rscG + " = load i32, ptr @__up_root_scope")
+                cgsPromoteTaggedUnionPayload(cg, rv, gt, rscG)
             }
             cg.emit("store " + cg.llvmTy(gt) + " " + rv + ", ptr " + gSym)
             if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
@@ -370,6 +412,9 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
                 }
             }
             rv = cg.coerceToType(rv, rt, vt)
+            if cg.tc.isTaggedUnion(vt) && cg.curScope != "" {
+                cgsPromoteTaggedUnionPayload(cg, rv, vt, cg.curScope)
+            }
             cg.emit("store " + lt + " " + rv + ", ptr " + ap)
             if cg.curFuncReadOnly && !cg.wasmMode && !vt.endsWith("?") && cg.tc.clsIds.has(vt) && !cg.tc.cStructs.has(vt) {
                 eTid = cg.tc.clsIds[vt]
@@ -438,6 +483,10 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
                     rv2 = cg.nextTmp()
                     cg.emit(rv2 + " = call ptr @up_str_overwrite(ptr " + oldStr + ", ptr " + rv + ", i32 " + vsc + ", i1 " + rsh + ")")
                     rv = rv2
+                }
+            } else if cg.tc.isTaggedUnion(vt2) {
+                if vsc != "" {
+                    cgsPromoteTaggedUnionPayload(cg, rv, vt2, vsc)
                 }
             }
             cg.emit("store " + cg.llvmTy(vt2) + " " + rv + ", ptr " + ap2)
@@ -578,6 +627,14 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 cg.emit(a32 + " = trunc i64 " + rv + " to i32")
                 cg.emit(ap + " = inttoptr i32 " + a32 + " to ptr")
                 cg.emit("store ptr " + ap + ", ptr " + gep + ", " + ftb)
+            } else if cg.tc.isTaggedUnion(ft) {
+                rv = cg.coerceToType(rv, rt, ft)
+                if !isFlatFieldAssign {
+                    oscU = cg.nextTmp()
+                    cg.emit(oscU + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
+                    cgsPromoteTaggedUnionPayload(cg, rv, ft, oscU)
+                }
+                cg.emit("store " + cg.llvmTy(ft) + " " + rv + ", ptr " + gep + ", " + ftb)
             } else {
                 rv = cg.coerceToType(rv, rt, ft)
                 cg.emit("store " + cg.llvmTy(ft) + " " + rv + ", ptr " + gep + ", " + ftb)
@@ -1051,7 +1108,7 @@ func cgsEmitWhileStmt(cg: Codegen, n: Node) -> nil {
                                                 break
                                             }
                                         }
-                                        if okMid {
+                                        if okMid && !cg.curFnMutCaps.has(wIvName) && !cg.curFnMutCaps.has(wNextVar) && !cg.curFnMutCaps.has(wBoundName) {
                                             for hki in range(len(cg.hoistListOrder)) {
                                                 hk = cg.hoistListOrder[hki]
                                                 if !cg.hoistBoundsVar.has(hk) && cg.countIdentUses(n.b, hk) > 0 {
@@ -1737,7 +1794,10 @@ func cgsEmitForStmt(cg: Codegen, n: Node) -> nil {
     addRaw = Map<str, str>()
     addMut = Map<str, int>()
     addCands = List<str>()
-    if n.i1 == 0 && len(n.kids) == 0 && !cg.inVersionedLoop && !cg.opt.needsBlockScope(n.c) && !cg.loopHasInnerControl(n.c) {
+    forMutVars = Map<str, int>()
+    cg.collectAssignedVars(n.c, forMutVars)
+    ivMutated = forMutVars.has(n.s1) || cg.curFnMutCaps.has(n.s1)
+    if n.i1 == 0 && len(n.kids) == 0 && !cg.inVersionedLoop && !cg.opt.needsBlockScope(n.c) && !cg.loopHasInnerControl(n.c) && !ivMutated {
         for hi in range(len(fHoisted)) {
             hvName = fHoisted[hi]
             if fIvIdx.has(hvName) && !verSeen.has(hvName) {
@@ -1815,34 +1875,9 @@ func cgsEmitControlTailStmt(cg: Codegen, n: Node) -> bool {
                         cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
                         cg.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
                     } else if cg.tc.isTaggedUnion(cg.curRet) {
-                        # Promote str / heap-handle payloads stored inside a returned tagged union before exiting fnScope
-                        uPartsRet = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(cg.curRet)))
-                        uTag = cg.nextTmp()
-                        uPay = cg.nextTmp()
                         psc = cg.nextTmp()
-                        cg.emit(uTag + " = extractvalue { i8, i64 } " + rv + ", 0")
-                        cg.emit(uPay + " = extractvalue { i8, i64 } " + rv + ", 1")
                         cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
-                        for ui in range(len(uPartsRet)) {
-                            upT = cg.stripOpt(cg.tc.stripFrozen(uPartsRet[ui]))
-                            if upT == "str" || cg.isHeapHandle(upT) {
-                                lProm = cg.nextLbl("uprom_" + str(ui))
-                                lSkip = cg.nextLbl("uskip_" + str(ui))
-                                isT = cg.nextTmp()
-                                cg.emit(isT + " = icmp eq i8 " + uTag + ", " + str(ui))
-                                cg.emit("br i1 " + isT + ", label %" + lProm + ", label %" + lSkip)
-                                cg.body.append(lProm + ":\n")
-                                if upT == "str" {
-                                    spU = cg.nextTmp()
-                                    cg.emit(spU + " = inttoptr i64 " + uPay + " to ptr")
-                                    cg.emit("call void @up_str_promote(ptr " + spU + ", i32 " + psc + ")")
-                                } else {
-                                    cg.emit("call void @up_promote(i64 " + uPay + ", i32 " + psc + ")")
-                                }
-                                cg.emit("br label %" + lSkip)
-                                cg.body.append(lSkip + ":\n")
-                            }
-                        }
+                        cgsPromoteTaggedUnionPayload(cg, rv, cg.curRet, psc)
                     }
                     cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
                 }

@@ -53,7 +53,7 @@ func wasmShouldDropDeclare(line: str, freestanding: bool) -> bool {
     if line.contains("@memcpy(") || line.contains("@memmove(") || line.contains("@memset(") { return true }
     if line.contains("@strlen(") || line.contains("@memcmp(") || line.contains("@memchr(") { return true }
     if line.contains("@snprintf(") || line.contains("@write(") || line.contains("@read(") { return true }
-    if line.contains("@fread(") || line.contains("@getcwd(") || line.contains("@gethostname(") { return true }
+    if line.contains("@fread(") || line.contains("@fwrite(") || line.contains("@getcwd(") || line.contains("@gethostname(") { return true }
     if line.contains("@regexec(") || line.contains("@_setjmp(") || line.contains("@_longjmp(") { return true }
     if line.contains("@pthread_") || line.contains("@sched_yield(") || line.contains("@syscall(") { return true }
     if line.contains("@open(") || line.contains("@stat(") || line.contains("@dlopen(") || line.contains("@dlsym(") || line.contains("@dlclose(") { return true }
@@ -75,8 +75,8 @@ func wasmRewriteSnprintfLine(line: str, tmpId: int) -> str {
     idx = line.indexOf("@snprintf(")
     if idx < 0 { return line }
     # Rewrite signature `(ptr, i64, ptr, ...)` -> `(ptr, i32, ptr, ...)`
-    s = line.replace("call i32 (ptr, i64, ptr, ...) @snprintf(", "call i32 (ptr, i32, ptr, ...) @snprintf(")
-    # Find 2nd argument (`i64 <val>,`) after `@snprintf(`
+    s = line.replace("i32 (ptr, i64, ptr, ...) @snprintf(", "i32 (ptr, i32, ptr, ...) @snprintf(")
+    # Find 2nd argument (`i64 [noundef] <val>,`) after `@snprintf(`
     sp = s.indexOf("@snprintf(")
     if sp < 0 { return s }
     after = s.slice(sp + 10, len(s))
@@ -88,6 +88,7 @@ func wasmRewriteSnprintfLine(line: str, tmpId: int) -> str {
     arg2 = rest1.slice(0, c2).trim()
     if !arg2.startsWith("i64 ") { return s }
     valStr = arg2.slice(4, len(arg2)).trim()
+    if valStr.startsWith("noundef ") { valStr = valStr.slice(8, len(valStr)).trim() }
     prefix = s.slice(0, sp + 10 + c1 + 1)
     suffix = rest1.slice(c2, len(rest1))
     if valStr.startsWith("%") {
@@ -157,23 +158,24 @@ func wasmRewriteLine(rawLine: str, tmpId: int) -> str {
     if s.contains("getelementptr i8, ptr %ent, i64 19") {
         s = s.replace("getelementptr i8, ptr %ent, i64 19", "getelementptr i8, ptr %ent, i64 9")
     }
-    # C size_t / ssize_t ABI bridges
-    if s.contains("call ptr @malloc(") { s = s.replace("call ptr @malloc(", "call ptr @__up_w_malloc(") }
-    if s.contains("call ptr @calloc(") { s = s.replace("call ptr @calloc(", "call ptr @__up_w_calloc(") }
-    if s.contains("call ptr @realloc(") { s = s.replace("call ptr @realloc(", "call ptr @__up_w_realloc(") }
-    if s.contains("call ptr @memcpy(") { s = s.replace("call ptr @memcpy(", "call ptr @__up_w_memcpy(") }
-    if s.contains("call ptr @memmove(") { s = s.replace("call ptr @memmove(", "call ptr @__up_w_memmove(") }
-    if s.contains("call ptr @memset(") { s = s.replace("call ptr @memset(", "call ptr @__up_w_memset(") }
-    if s.contains("call i64 @strlen(") { s = s.replace("call i64 @strlen(", "call i64 @__up_w_strlen(") }
-    if s.contains("call i32 @memcmp(") { s = s.replace("call i32 @memcmp(", "call i32 @__up_w_memcmp(") }
-    if s.contains("call ptr @memchr(") { s = s.replace("call ptr @memchr(", "call ptr @__up_w_memchr(") }
-    if s.contains("call i64 @write(") { s = s.replace("call i64 @write(", "call i64 @__up_w_write(") }
-    if s.contains("call i64 @read(") { s = s.replace("call i64 @read(", "call i64 @__up_w_read(") }
-    if s.contains("call i64 @fread(") { s = s.replace("call i64 @fread(", "call i64 @__up_w_fread(") }
-    if s.contains("call ptr @getcwd(") { s = s.replace("call ptr @getcwd(", "call ptr @__up_w_getcwd(") }
-    if s.contains("call i32 @gethostname(") { s = s.replace("call i32 @gethostname(", "call i32 @__up_w_gethostname(") }
-    if s.contains("call i32 @regexec(") { s = s.replace("call i32 @regexec(", "call i32 @__up_w_regexec(") }
-    if s.contains("call i32 (ptr, i32, ...) @open(") { s = s.replace("call i32 (ptr, i32, ...) @open(", "call i32 (ptr, i32, ...) @__up_w_open(") }
+    # C size_t / ssize_t ABI bridges (handles plain call, tail call, noalias, dereferenceable_or_null, etc.)
+    if s.contains("ptr @malloc(") { s = s.replace("ptr @malloc(", "ptr @__up_w_malloc(") }
+    if s.contains("ptr @calloc(") { s = s.replace("ptr @calloc(", "ptr @__up_w_calloc(") }
+    if s.contains("ptr @realloc(") { s = s.replace("ptr @realloc(", "ptr @__up_w_realloc(") }
+    if s.contains("ptr @memcpy(") { s = s.replace("ptr @memcpy(", "ptr @__up_w_memcpy(") }
+    if s.contains("ptr @memmove(") { s = s.replace("ptr @memmove(", "ptr @__up_w_memmove(") }
+    if s.contains("ptr @memset(") { s = s.replace("ptr @memset(", "ptr @__up_w_memset(") }
+    if s.contains("i64 @strlen(") { s = s.replace("i64 @strlen(", "i64 @__up_w_strlen(") }
+    if s.contains("i32 @memcmp(") { s = s.replace("i32 @memcmp(", "i32 @__up_w_memcmp(") }
+    if s.contains("ptr @memchr(") { s = s.replace("ptr @memchr(", "ptr @__up_w_memchr(") }
+    if s.contains("i64 @write(") { s = s.replace("i64 @write(", "i64 @__up_w_write(") }
+    if s.contains("i64 @read(") { s = s.replace("i64 @read(", "i64 @__up_w_read(") }
+    if s.contains("i64 @fread(") { s = s.replace("i64 @fread(", "i64 @__up_w_fread(") }
+    if s.contains("i64 @fwrite(") { s = s.replace("i64 @fwrite(", "i64 @__up_w_fwrite(") }
+    if s.contains("ptr @getcwd(") { s = s.replace("ptr @getcwd(", "ptr @__up_w_getcwd(") }
+    if s.contains("i32 @gethostname(") { s = s.replace("i32 @gethostname(", "i32 @__up_w_gethostname(") }
+    if s.contains("i32 @regexec(") { s = s.replace("i32 @regexec(", "i32 @__up_w_regexec(") }
+    if s.contains("i32 (ptr, i32, ...) @open(") { s = s.replace("i32 (ptr, i32, ...) @open(", "i32 (ptr, i32, ...) @__up_w_open(") }
     if s.contains("@snprintf(") { s = wasmRewriteSnprintfLine(s, tmpId) }
     # Single-threaded POSIX sync / process stubs
     if s.contains("@pthread_") || s.contains("@sched_yield(") || s.contains("@sysconf(") || s.contains("@dlopen(") || s.contains("@dlsym(") || s.contains("@dlclose(") || s.contains("@system(") {

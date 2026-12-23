@@ -245,7 +245,40 @@ class BorrowChecker {
         }
     }
 
+    func checkOutNodesAgainstDropped(minDepth: int, line: int) {
+        oi = len(this.outNodes) - 1
+        while oi >= 0 {
+            if this.outDepths[oi] < minDepth { break }
+            outNid = this.outNodes[oi]
+            for ai in range(len(this.activeTracked)) {
+                av = this.activeTracked[ai]
+                if !this.isVarActive(av) { continue }
+                isDrp = false
+                if this.aliasSets.has(av) {
+                    gsO = this.aliasSets[av]
+                    for giO in range(len(gsO)) {
+                        gO = gsO[giO]
+                        if gO >= 0 && gO < len(this.droppedGrp) && this.droppedGrp[gO] == 1 {
+                            isDrp = true
+                            break
+                        }
+                    }
+                } else if this.aliasGroup.has(av) {
+                    gO2 = this.aliasGroup[av]
+                    if gO2 >= 0 && gO2 < len(this.droppedGrp) && this.droppedGrp[gO2] == 1 {
+                        isDrp = true
+                    }
+                }
+                if isDrp && this.nodeUsesIdent(outNid, av) {
+                    this.bcRecordErr("E_USE_AFTER_DROP", "out block uses '" + av + "' after drop()", "remove drop(" + av + ") or move cleanup into the out block", line)
+                }
+            }
+            oi -= 1
+        }
+    }
+
     func popScope(endLine: int) {
+        this.checkOutNodesAgainstDropped(this.curDepth, endLine)
         while len(this.scopeStack) > 0 {
             top = this.scopeStack.pop()
             if top == "__MARK__" { break }
@@ -1292,6 +1325,7 @@ class BorrowChecker {
         if root == "__TEMP__" { return this.curDepth }
         bv = this.pathBaseVar(root)
         if this.isVarActive(bv) { return this.varDepth[bv] }
+        if this.tc.globalTypes.has(bv) { return 0 }
         return this.curDepth
     }
 
@@ -1404,8 +1438,9 @@ class BorrowChecker {
     func checkMutateOwner(ownerPath: str, line: int) {
         if ownerPath == "" { return }
         baseV = this.pathBaseVar(ownerPath)
-        if !this.isVarActive(baseV) { return }
-        this.checkNotFrozenPath(ownerPath, line)
+        isGlobal = this.tc.globalTypes.has(baseV)
+        if !this.isVarActive(baseV) && !isGlobal { return }
+        if this.isVarActive(baseV) { this.checkNotFrozenPath(ownerPath, line) }
         for i in range(len(this.activeSpans)) {
             sp = this.activeSpans[i]
             if !this.isVarActive(sp) { continue }
@@ -1431,6 +1466,17 @@ class BorrowChecker {
 
     func checkReadIdent(vname: str, line: int) {
         if !this.isVarActive(vname) { return }
+        if this.aliasSets.has(vname) {
+            gs = this.aliasSets[vname]
+            for gi in range(len(gs)) {
+                g = gs[gi]
+                if g >= 0 && g < len(this.droppedGrp) && this.droppedGrp[g] == 1 {
+                    this.bcRecordErr("E_USE_AFTER_DROP", "use of '" + vname + "' after drop()", "prefer { ... } block scopes or container .delete() over manual drop()", line)
+                    return
+                }
+            }
+            return
+        }
         if !this.aliasGroup.has(vname) { return }
         g = this.aliasGroup[vname]
         if g >= 0 && g < len(this.droppedGrp) && this.droppedGrp[g] == 1 {

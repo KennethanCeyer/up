@@ -33,8 +33,8 @@ declare i32 @atoi(ptr)
 
 ; === Systems struct layouts ===
 %UpFdBox = type { i32 }
-; UpIoRing: { fd, sq_ring, sq_sz, cq_ring, cq_sz, sqes, sqes_sz, sq_tail_off, sq_mask_off, sq_array_off, cq_head_off, cq_tail_off, cq_mask_off, cq_cqes_off, pending, last_res, read_buf }
-%UpIoRing = type { i32, ptr, i64, ptr, i64, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i64, ptr }
+; UpIoRing: { fd, sq_ring, sq_sz, cq_ring, cq_sz, sqes, sqes_sz, sq_tail_off, sq_mask_off, sq_array_off, cq_head_off, cq_tail_off, cq_mask_off, cq_cqes_off, pending, last_res, read_buf, read_buf_cap }
+%UpIoRing = type { i32, ptr, i64, ptr, i64, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i64, ptr, i64 }
 ; UpSockAddrIn: { sin_family, sin_port, sin_addr, zero }
 %UpSockAddrIn = type { i16, i16, i32, i64 }
 ; UpHttpReq: { fd, method, path, body, status, headers }
@@ -59,6 +59,10 @@ declare i32 @atoi(ptr)
 
 @.sys_err_open      = private unnamed_addr constant [20 x i8] c"failed to open file\00", align 1
 @.sys_err_uring     = private unnamed_addr constant [22 x i8] c"io_uring_setup failed\00", align 1
+@.sys_err_uring_closed = private unnamed_addr constant [16 x i8] c"io_uring closed\00", align 1
+@.sys_err_uring_full   = private unnamed_addr constant [17 x i8] c"io_uring SQ full\00", align 1
+@.sys_err_uring_busy   = private unnamed_addr constant [26 x i8] c"io_uring read buffer busy\00", align 1
+@.sys_err_nul_path     = private unnamed_addr constant [32 x i8] c"invalid path: embedded NUL byte\00", align 1
 @.sys_err_sock      = private unnamed_addr constant [23 x i8] c"socket creation failed\00", align 1
 @.sys_err_bind      = private unnamed_addr constant [19 x i8] c"socket bind failed\00", align 1
 @.sys_err_conn      = private unnamed_addr constant [22 x i8] c"socket connect failed\00", align 1
@@ -601,7 +605,9 @@ do_close:
   %p4 = getelementptr %UpIoRing, ptr %r, i32 0, i32 4
   %p5 = getelementptr %UpIoRing, ptr %r, i32 0, i32 5
   %p6 = getelementptr %UpIoRing, ptr %r, i32 0, i32 6
+  %p14 = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
   %p16 = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
+  %p17 = getelementptr %UpIoRing, ptr %r, i32 0, i32 17
   %sq = load ptr, ptr %p1
   %sqsz = load i64, ptr %p2
   %cq = load ptr, ptr %p3
@@ -611,9 +617,29 @@ do_close:
   %rb = load ptr, ptr %p16
   call void @free(ptr %rb)
   store ptr null, ptr %p16
+  store i64 0, ptr %p17
+  store i32 0, ptr %p14
+  %has_sqes = icmp ne ptr %sqes, null
+  br i1 %has_sqes, label %u_sqes, label %chk_cq
+u_sqes:
   %u1 = call i32 @munmap(ptr %sqes, i64 %sqesz)
+  store ptr null, ptr %p5
+  br label %chk_cq
+chk_cq:
+  %has_cq = icmp ne ptr %cq, null
+  br i1 %has_cq, label %u_cq, label %chk_sq
+u_cq:
   %u2 = call i32 @munmap(ptr %cq, i64 %cqsz)
+  store ptr null, ptr %p3
+  br label %chk_sq
+chk_sq:
+  %has_sq = icmp ne ptr %sq, null
+  br i1 %has_sq, label %u_sq, label %cl_fd
+u_sq:
   %u3 = call i32 @munmap(ptr %sq, i64 %sqsz)
+  store ptr null, ptr %p1
+  br label %cl_fd
+cl_fd:
   %c = call i32 @close(i32 %fd)
   store i32 -1, ptr %p0
   br label %done
@@ -721,6 +747,7 @@ mmap_ok:
   %f14 = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
   %f15 = getelementptr %UpIoRing, ptr %r, i32 0, i32 15
   %f16 = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
+  %f17 = getelementptr %UpIoRing, ptr %r, i32 0, i32 17
   store ptr %sq_ring, ptr %f1
   store i64 %sq_sz, ptr %f2
   store ptr %cq_ring, ptr %f3
@@ -737,20 +764,31 @@ mmap_ok:
   store i32 0, ptr %f14
   store i64 0, ptr %f15
   store ptr null, ptr %f16
+  store i64 0, ptr %f17
   ret i64 %h
 }
 
 define internal ptr @up_uring_next_sqe(ptr %r) {
 entry:
+  %fd = load i32, ptr %r
+  %fd_bad = icmp slt i32 %fd, 0
   %sqp = getelementptr %UpIoRing, ptr %r, i32 0, i32 1
   %sqesp = getelementptr %UpIoRing, ptr %r, i32 0, i32 5
+  %sq = load ptr, ptr %sqp
+  %sqes = load ptr, ptr %sqesp
+  %sq_null = icmp eq ptr %sq, null
+  %sqes_null = icmp eq ptr %sqes, null
+  %c0 = or i1 %fd_bad, %sq_null
+  %closed = or i1 %c0, %sqes_null
+  br i1 %closed, label %err_closed, label %go
+err_closed:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_closed, i32 0, i32 0)
+  unreachable
+go:
   %toffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 7
   %moffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 8
   %aoffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 9
   %pendp = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
-  %sq = load ptr, ptr %sqp
-  %sqes = load ptr, ptr %sqesp
-  %toff = zext i32 0 to i64
   %t32 = load i32, ptr %toffp
   %m32 = load i32, ptr %moffp
   %a32 = load i32, ptr %aoffp
@@ -763,6 +801,13 @@ entry:
   %arr_ptr  = getelementptr i8, ptr %sq, i64 %a64
   %cur_tail = load i32, ptr %tail_ptr
   %mask = load i32, ptr %mask_ptr
+  %ring_entries = add i32 %mask, 1
+  %sq_full = icmp uge i32 %pend, %ring_entries
+  br i1 %sq_full, label %err_full, label %alloc_sqe
+err_full:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_full, i32 0, i32 0)
+  unreachable
+alloc_sqe:
   %slot_tail = add i32 %cur_tail, %pend
   %idx = and i32 %slot_tail, %mask
   %idx64 = zext i32 %idx to i64
@@ -774,7 +819,7 @@ entry:
   %sqe = getelementptr i8, ptr %sqes, i64 %sqe_off
   br label %zloop
 zloop:
-  %zi = phi i64 [ 0, %entry ], [ %zi_n, %zbody ]
+  %zi = phi i64 [ 0, %alloc_sqe ], [ %zi_n, %zbody ]
   %zd = icmp uge i64 %zi, 64
   br i1 %zd, label %done, label %zbody
 zbody:
@@ -789,6 +834,13 @@ done:
 define internal i64 @up_uring_prep_nop(i64 %h, i64 %udata) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %rfd = load i32, ptr %r
+  %rbad = icmp slt i32 %rfd, 0
+  br i1 %rbad, label %err_closed, label %go
+err_closed:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_closed, i32 0, i32 0)
+  unreachable
+go:
   %sqe = call ptr @up_uring_next_sqe(ptr %r)
   store i8 0, ptr %sqe
   %up = getelementptr i8, ptr %sqe, i64 32
@@ -799,6 +851,13 @@ entry:
 define internal i64 @up_uring_prep_write(i64 %h, i64 %file_h, ptr %data, i64 %off) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %rfd = load i32, ptr %r
+  %rbad = icmp slt i32 %rfd, 0
+  br i1 %rbad, label %err_closed, label %go
+err_closed:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_closed, i32 0, i32 0)
+  unreachable
+go:
   %fp = call ptr @up_deref(i64 %file_h, i32 2147483640, i32 0, i32 0)
   %fd = load i32, ptr %fp
   %len64 = call i64 @up_str_len(ptr %data)
@@ -824,11 +883,32 @@ entry:
   %m0 = select i1 %le0, i64 0, i64 %max_bytes
   %eff_max = select i1 %gt_max, i64 67108864, i64 %m0
   %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %rfd = load i32, ptr %r
+  %rbad = icmp slt i32 %rfd, 0
+  br i1 %rbad, label %err_closed, label %chk_pend
+err_closed:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_closed, i32 0, i32 0)
+  unreachable
+chk_pend:
+  %pendp = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
+  %pend = load i32, ptr %pendp
+  %rbp = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
+  %rbcp = getelementptr %UpIoRing, ptr %r, i32 0, i32 17
+  %old_rb = load ptr, ptr %rbp
+  %has_pend = icmp ne i32 %pend, 0
+  %has_old = icmp ne ptr %old_rb, null
+  %busy = and i1 %has_pend, %has_old
+  br i1 %busy, label %err_busy, label %prep_buf
+err_busy:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_busy, i32 0, i32 0)
+  unreachable
+prep_buf:
   %fp = call ptr @up_deref(i64 %file_h, i32 2147483640, i32 0, i32 0)
   %fd = load i32, ptr %fp
-  %rbp = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
-  %old_rb = load ptr, ptr %rbp
+  %sqe = call ptr @up_uring_next_sqe(ptr %r)
   call void @free(ptr %old_rb)
+  store ptr null, ptr %rbp
+  store i64 0, ptr %rbcp
   %alloc_sz = add i64 %eff_max, 1
   %rb = call ptr @calloc(i64 1, i64 %alloc_sz)
   %isnull = icmp eq ptr %rb, null
@@ -838,8 +918,8 @@ err_oom:
   unreachable
 ok_rb:
   store ptr %rb, ptr %rbp
+  store i64 %eff_max, ptr %rbcp
   %len32 = trunc i64 %eff_max to i32
-  %sqe = call ptr @up_uring_next_sqe(ptr %r)
   store i8 22, ptr %sqe ; IORING_OP_READ = 22
   %fdp = getelementptr i8, ptr %sqe, i64 4
   store i32 %fd, ptr %fdp
@@ -857,10 +937,18 @@ define internal i64 @up_uring_submit(i64 %h) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
   %fd = load i32, ptr %r
+  %fd_bad = icmp slt i32 %fd, 0
   %sqp = getelementptr %UpIoRing, ptr %r, i32 0, i32 1
+  %sq = load ptr, ptr %sqp
+  %sq_null = icmp eq ptr %sq, null
+  %closed = or i1 %fd_bad, %sq_null
+  br i1 %closed, label %err_closed, label %go
+err_closed:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_closed, i32 0, i32 0)
+  unreachable
+go:
   %toffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 7
   %pendp = getelementptr %UpIoRing, ptr %r, i32 0, i32 14
-  %sq = load ptr, ptr %sqp
   %t32 = load i32, ptr %toffp
   %pend = load i32, ptr %pendp
   %t64 = zext i32 %t32 to i64
@@ -879,16 +967,23 @@ define internal i64 @up_uring_wait(i64 %h, i64 %min_complete) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
   %fd = load i32, ptr %r
+  %fd_bad = icmp slt i32 %fd, 0
+  %cqp = getelementptr %UpIoRing, ptr %r, i32 0, i32 3
+  %cq = load ptr, ptr %cqp
+  %cq_null = icmp eq ptr %cq, null
+  %closed = or i1 %fd_bad, %cq_null
+  br i1 %closed, label %err_closed, label %go
+err_closed:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring_closed, i32 0, i32 0)
+  unreachable
+go:
   %fd64 = sext i32 %fd to i64
   %ec = call i64 (i64, ...) @syscall(i64 426, i64 %fd64, i64 0, i64 %min_complete, i64 1, ptr null, i64 0)
-  %cqp = getelementptr %UpIoRing, ptr %r, i32 0, i32 3
   %hoffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 10
   %toffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 11
   %moffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 12
   %coffp = getelementptr %UpIoRing, ptr %r, i32 0, i32 13
   %resp  = getelementptr %UpIoRing, ptr %r, i32 0, i32 15
-  %cq = load ptr, ptr %cqp
-  %h64 = zext i32 0 to i64
   %ho = load i32, ptr %hoffp
   %to = load i32, ptr %toffp
   %mo = load i32, ptr %moffp
@@ -906,8 +1001,8 @@ entry:
   %mask = load i32, ptr %mask_ptr
   br label %loop
 loop:
-  %head = phi i32 [ %head0, %entry ], [ %head_next, %body ]
-  %cnt = phi i64 [ 0, %entry ], [ %cnt_next, %body ]
+  %head = phi i32 [ %head0, %go ], [ %head_next, %body ]
+  %cnt = phi i64 [ 0, %go ], [ %cnt_next, %body ]
   %done = icmp eq i32 %head, %tail
   br i1 %done, label %finish, label %body
 body:
@@ -938,13 +1033,20 @@ entry:
 define internal ptr @up_uring_read_str(i64 %h) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483641, i32 0, i32 0)
+  %fd = load i32, ptr %r
+  %fd_bad = icmp slt i32 %fd, 0
   %resp = getelementptr %UpIoRing, ptr %r, i32 0, i32 15
   %rbp = getelementptr %UpIoRing, ptr %r, i32 0, i32 16
-  %n = load i64, ptr %resp
+  %rbcp = getelementptr %UpIoRing, ptr %r, i32 0, i32 17
+  %n0 = load i64, ptr %resp
   %rb = load ptr, ptr %rbp
+  %rb_cap = load i64, ptr %rbcp
+  %over = icmp sgt i64 %n0, %rb_cap
+  %n = select i1 %over, i64 %rb_cap, i64 %n0
   %is0 = icmp eq ptr %rb, null
   %neg = icmp sle i64 %n, 0
-  %empty = or i1 %is0, %neg
+  %e0 = or i1 %is0, %neg
+  %empty = or i1 %e0, %fd_bad
   br i1 %empty, label %ret_empty, label %copy
 ret_empty:
   ret ptr @.rt_str_empty

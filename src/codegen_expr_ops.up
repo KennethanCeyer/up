@@ -77,7 +77,7 @@ func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHa
             cg.emit(lsS + " = call ptr @up_span_to_str(%UpSpan " + lv + ")")
             cg.emit(rsS + " = call ptr @up_span_to_str(%UpSpan " + rv + ")")
             cmS = cg.nextTmp()
-            cg.emit(cmS + " = call i32 @strcmp(ptr " + lsS + ", ptr " + rsS + ")")
+            cg.emit(cmS + " = call i32 @up_str_cmp(ptr " + lsS + ", ptr " + rsS + ")")
             cg.emit(eq + " = icmp eq i32 " + cmS + ", 0")
         } else if lt == "StrSpan" {
             cg.emit(eq + " = call i1 @up_span_eq_str(%UpSpan " + lv + ", ptr " + rv + ")")
@@ -95,7 +95,7 @@ func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHa
     if cg.isStrLike(lt) && cg.isStrLike(rt) && (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) {
         if !lt.endsWith("?") && !rt.endsWith("?") {
             cm = cg.nextTmp()
-            cg.emit(cm + " = call i32 @strcmp(ptr " + lv + ", ptr " + rv + ")")
+            cg.emit(cm + " = call i32 @up_str_cmp(ptr " + lv + ", ptr " + rv + ")")
             if n.i1 == TokKind.Eq { cg.emit(r + " = icmp eq i32 " + cm + ", 0") }
             else { cg.emit(r + " = icmp ne i32 " + cm + ", 0") }
             cg.lastType = "bool"
@@ -124,7 +124,7 @@ func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHa
         cg.emit("br i1 " + anyNull + ", label %" + lDone + ", label %" + lCmp)
         cg.body.append(lCmp + ":\n")
         cm = cg.nextTmp()
-        cg.emit(cm + " = call i32 @strcmp(ptr " + lv + ", ptr " + rv + ")")
+        cg.emit(cm + " = call i32 @up_str_cmp(ptr " + lv + ", ptr " + rv + ")")
         cv = cg.nextTmp()
         if n.i1 == TokKind.Eq { cg.emit(cv + " = icmp eq i32 " + cm + ", 0") }
         else { cg.emit(cv + " = icmp ne i32 " + cm + ", 0") }
@@ -1259,7 +1259,9 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
     if upIsFloatType(dstBase) && upIsIntType(srcBase) {
         r = cg.coerceFloat(v, st)
         if isSafe {
-            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
+            else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            else { cg.lastOptHasVal = "true" }
         }
         cg.lastType = resTy
         return r
@@ -1307,9 +1309,11 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
         cg.emit(okF2I + " = and i1 " + isFin + ", " + inRng)
         if isSafe {
             effOk = okF2I
-            if st.endsWith("?") && vOptHas != "" {
+            if st.endsWith("?") {
+                optChk = vOptHas
+                if optChk == "" { optChk = cg.emitIsNonNil(v, cg.llvmTy(st)) }
                 effOk = cg.nextTmp()
-                cg.emit(effOk + " = and i1 " + okF2I + ", " + vOptHas)
+                cg.emit(effOk + " = and i1 " + okF2I + ", " + optChk)
             }
             resP = cg.nextTmp()
             cg.emitAlloca(resP + " = alloca i64")
@@ -1355,7 +1359,9 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
     if upIsIntType(dstBase) && upIsIntType(srcBase) {
         r = cgeEmitIntWidthMask(cg, v, dstBase)
         if isSafe {
-            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
+            else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            else { cg.lastOptHasVal = "true" }
         }
         cg.lastType = resTy
         return r
@@ -1369,7 +1375,9 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
             cg.emit(r + " = fpext float " + tf + " to double")
         }
         if isSafe {
-            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
+            else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            else { cg.lastOptHasVal = "true" }
         }
         cg.lastType = resTy
         return r
@@ -1382,7 +1390,9 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
     if srcBase == "Ptr" && upIsIntType(dstBase) {
         rm = cgeEmitIntWidthMask(cg, v, dstBase)
         if isSafe {
-            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
+            else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            else { cg.lastOptHasVal = "true" }
         }
         cg.lastType = resTy
         return rm
@@ -1602,7 +1612,9 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
         r = cg.nextTmp()
         cg.emit(r + " = zext i1 " + v + " to i64")
         if isSafe {
-            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
+            else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            else { cg.lastOptHasVal = "true" }
         }
         cg.lastType = resTy
         return r
@@ -1611,7 +1623,9 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
         r = cg.nextTmp()
         cg.emit(r + " = uitofp i1 " + v + " to double")
         if isSafe {
-            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas } else { cg.lastOptHasVal = "true" }
+            if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
+            else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            else { cg.lastOptHasVal = "true" }
         }
         cg.lastType = resTy
         return r
@@ -1642,10 +1656,67 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
     if isSafe && cg.isPrimTy(dstBase) {
         if st == "nil" { cg.lastOptHasVal = "false" }
         else if vOptHas != "" { cg.lastOptHasVal = vOptHas }
+        else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
         else { cg.lastOptHasVal = "true" }
     }
     cg.lastType = resTy
     return v
+}
+
+func cgeEmitTaggedUnionMatch(cg: Codegen, v: str, srcBase: str, dstBase: str) -> str {
+    matchIdxs = cg.tc.unionMatchingIdxs(srcBase, dstBase)
+    if len(matchIdxs) == 0 { return "false" }
+    uParts = cg.tc.unionParts(srcBase)
+    dstNorm = cg.tc.normalizeEnumType(dstBase)
+    dstCls = cg.tc.resolveCls(dstNorm)
+    tv = cg.nextTmp()
+    cg.emit(tv + " = extractvalue { i8, i64 } " + v + ", 0")
+    pay = ""
+    acc = ""
+    for mi in range(len(matchIdxs)) {
+        tIdx = matchIdxs[mi]
+        tagOk = cg.nextTmp()
+        cg.emit(tagOk + " = icmp eq i8 " + tv + ", " + str(tIdx))
+        armOk = tagOk
+        if tIdx < len(uParts) {
+            mBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(uParts[tIdx])))
+            mCls = cg.tc.resolveCls(mBase)
+            statOk = (mBase == dstNorm) || (mCls == dstCls) || (upIsIntType(mBase) && upIsIntType(dstNorm)) || (upIsFloatType(mBase) && upIsFloatType(dstNorm))
+            if !statOk && cg.tc.clsIds.has(mCls) && cg.tc.clsIds.has(dstCls) && cg.tc.isSubclass(mCls, dstCls) {
+                statOk = true
+            }
+            if !statOk && cg.tc.clsIds.has(mCls) && cg.tc.interfaceIds.has(dstCls) && (cg.tc.classHasInterface(mCls, dstCls) || cg.tc.classStructurallySatisfiesInterface(mCls, dstCls)) {
+                statOk = true
+            }
+            if !statOk && (cg.tc.clsIds.has(mCls) || cg.tc.interfaceIds.has(mCls)) {
+                if pay == "" {
+                    pay = cg.nextTmp()
+                    cg.emit(pay + " = extractvalue { i8, i64 } " + v + ", 1")
+                }
+                safePay = cg.nextTmp()
+                cg.emit(safePay + " = select i1 " + tagOk + ", i64 " + pay + ", i64 0")
+                if cg.tc.interfaceIds.has(dstCls) {
+                    ifOk = cgeEmitIsInterfaceHandle(cg, safePay, dstCls)
+                    armOk = cg.nextTmp()
+                    cg.emit(armOk + " = and i1 " + tagOk + ", " + ifOk)
+                } else if cg.tc.clsIds.has(dstCls) {
+                    clsOk = cg.nextTmp()
+                    armOk = cg.nextTmp()
+                    cg.emit(clsOk + " = call i1 @up_is_handle_type(i64 " + safePay + ", i32 " + str(cg.tc.clsIds[dstCls]) + ")")
+                    cg.emit(armOk + " = and i1 " + tagOk + ", " + clsOk)
+                }
+            }
+        }
+        if acc == "" {
+            acc = armOk
+        } else {
+            nextAcc = cg.nextTmp()
+            cg.emit(nextAcc + " = or i1 " + acc + ", " + armOk)
+            acc = nextAcc
+        }
+    }
+    if acc == "" { return "false" }
+    return acc
 }
 
 func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
@@ -1690,37 +1761,7 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
 
     # 0. Tagged union / class union extraction & wrapping
     if cg.tc.isTaggedUnion(srcBase) && dstBase != srcBase {
-        tIdxU = cg.tc.unionExtractIdx(srcBase, dstBase)
-        okU = "false"
-        if tIdxU >= 0 {
-            tvU = cg.nextTmp()
-            okU0 = cg.nextTmp()
-            cg.emit(tvU + " = extractvalue { i8, i64 } " + v + ", 0")
-            cg.emit(okU0 + " = icmp eq i8 " + tvU + ", " + str(tIdxU))
-            okU = okU0
-            uParts = cg.tc.unionParts(srcBase)
-            dstClsU = cg.tc.resolveCls(dstBase)
-            if tIdxU < len(uParts) {
-                mTyU = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uParts[tIdxU])))
-                if mTyU != dstClsU && (cg.tc.clsIds.has(mTyU) || cg.tc.interfaceIds.has(mTyU)) {
-                    if cg.tc.interfaceIds.has(dstClsU) {
-                        payU2 = cg.nextTmp()
-                        ifOk = ""
-                        okU = cg.nextTmp()
-                        cg.emit(payU2 + " = extractvalue { i8, i64 } " + v + ", 1")
-                        ifOk = cgeEmitIsInterfaceHandle(cg, payU2, dstClsU)
-                        cg.emit(okU + " = and i1 " + okU0 + ", " + ifOk)
-                    } else if cg.tc.clsIds.has(dstClsU) {
-                        payU = cg.nextTmp()
-                        clsOk = cg.nextTmp()
-                        okU = cg.nextTmp()
-                        cg.emit(payU + " = extractvalue { i8, i64 } " + v + ", 1")
-                        cg.emit(clsOk + " = call i1 @up_is_handle_type(i64 " + payU + ", i32 " + str(cg.tc.clsIds[dstClsU]) + ")")
-                        cg.emit(okU + " = and i1 " + okU0 + ", " + clsOk)
-                    }
-                }
-            }
-        }
+        okU = cgeEmitTaggedUnionMatch(cg, v, srcBase, dstBase)
         dstLlvmU = cg.llvmTy(dstBase)
         if isSafe {
             resPU = cg.nextTmp()
@@ -1795,7 +1836,7 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
     if (srcBase.startsWith("List<") || srcBase.startsWith("Array[")) && dstBase.startsWith("Span<") {
         lnS = cg.nextTmp()
         spR = cg.nextTmp()
-        cg.emit(lnS + " = call i64 @up_list_len(i64 " + v + ")")
+        cg.emit(lnS + " = call i64 @up_list_len(i64 " + v + ", i32 " + str(n.line) + ", i32 1)")
         cg.emit(spR + " = call %UpSpan @up_list_read_n(i64 " + v + ", i64 0, i64 " + lnS + ", i32 " + str(n.line) + ", i32 1)")
         cg.lastType = resTy
         return spR
@@ -1884,38 +1925,7 @@ func cgeEmitIsExpr(cg: Codegen, n: Node) -> str {
             cg.lastType = "bool"
             return rSame
         }
-        tIdx = cg.tc.unionExtractIdx(srcBase, dstBase)
-        if tIdx < 0 {
-            cg.lastType = "bool"
-            return "false"
-        }
-        tv = cg.nextTmp()
-        r0 = cg.nextTmp()
-        cg.emit(tv + " = extractvalue { i8, i64 } " + v + ", 0")
-        cg.emit(r0 + " = icmp eq i8 " + tv + ", " + str(tIdx))
-        r = r0
-        uPartsIs = cg.tc.unionParts(srcBase)
-        dstClsIsU = cg.tc.resolveCls(dstBase)
-        if tIdx < len(uPartsIs) {
-            mTyIs = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uPartsIs[tIdx])))
-            if mTyIs != dstClsIsU && (cg.tc.clsIds.has(mTyIs) || cg.tc.interfaceIds.has(mTyIs)) {
-                if cg.tc.interfaceIds.has(dstClsIsU) {
-                    payIs2 = cg.nextTmp()
-                    ifOkIs = ""
-                    r = cg.nextTmp()
-                    cg.emit(payIs2 + " = extractvalue { i8, i64 } " + v + ", 1")
-                    ifOkIs = cgeEmitIsInterfaceHandle(cg, payIs2, dstClsIsU)
-                    cg.emit(r + " = and i1 " + r0 + ", " + ifOkIs)
-                } else if cg.tc.clsIds.has(dstClsIsU) {
-                    payIs = cg.nextTmp()
-                    clsOkIs = cg.nextTmp()
-                    r = cg.nextTmp()
-                    cg.emit(payIs + " = extractvalue { i8, i64 } " + v + ", 1")
-                    cg.emit(clsOkIs + " = call i1 @up_is_handle_type(i64 " + payIs + ", i32 " + str(cg.tc.clsIds[dstClsIsU]) + ")")
-                    cg.emit(r + " = and i1 " + r0 + ", " + clsOkIs)
-                }
-            }
-        }
+        r = cgeEmitTaggedUnionMatch(cg, v, srcBase, dstBase)
         cg.lastType = "bool"
         return r
     }

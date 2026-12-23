@@ -294,6 +294,73 @@ func bcInferExprTy(bc: BorrowChecker, id: int) -> str {
     return bcInferExprTyRest(bc, n)
 }
 
+func bcCheckUpFlowExprSendable(bc: BorrowChecker, nid: int, line: int) -> nil {
+    if nid < 0 { return }
+    nd = bc.p.nodes[nid]
+    if nd.kind == NodeKind.Ident {
+        if bc.isVarActive(nd.s1) && bc.vars.has(nd.s1) {
+            vt = bc.vars[nd.s1]
+            if !bc.isSendable(vt) {
+                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot capture non-Sendable variable '" + nd.s1 + "' of type '" + vt + "' across thread boundary in up flow")
+            }
+        }
+        return
+    }
+    if nd.kind == NodeKind.Lambda {
+        bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot pass closure across thread boundary in up flow")
+        return
+    }
+    if nd.kind == NodeKind.IndirectCall {
+        ct = bc.inferExprTy(nd.a)
+        if upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(ct))) {
+            bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot invoke closure/function value '" + ct + "' across thread boundary in up flow")
+        }
+        bcCheckUpFlowExprSendable(bc, nd.a, line)
+        for i in range(len(nd.kids)) {
+            at = bc.inferExprTy(nd.kids[i])
+            if !bc.isSendable(at) {
+                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot pass non-Sendable type '" + at + "' across thread boundary in up flow")
+            }
+            bcCheckUpFlowExprSendable(bc, nd.kids[i], line)
+        }
+        return
+    }
+    if nd.kind == NodeKind.Call {
+        if bc.isVarActive(nd.s1) && bc.vars.has(nd.s1) && upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(bc.vars[nd.s1]))) {
+            bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot invoke closure/function value '" + nd.s1 + "' across thread boundary in up flow")
+        }
+        for i in range(len(nd.kids)) {
+            at = bc.inferExprTy(nd.kids[i])
+            if !bc.isSendable(at) {
+                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot pass non-Sendable type '" + at + "' across thread boundary in up flow")
+            }
+            bcCheckUpFlowExprSendable(bc, nd.kids[i], line)
+        }
+        return
+    }
+    if nd.kind == NodeKind.MethodCall || nd.kind == NodeKind.OptMethodCall {
+        rtM = bc.inferExprTy(nd.a)
+        if !bc.isSendable(rtM) {
+            bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot call method on non-Sendable receiver '" + rtM + "' across thread boundary in up flow")
+        }
+        bcCheckUpFlowExprSendable(bc, nd.a, line)
+        for i in range(len(nd.kids)) {
+            at = bc.inferExprTy(nd.kids[i])
+            if !bc.isSendable(at) {
+                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(line) + ": cannot pass non-Sendable type '" + at + "' across thread boundary in up flow")
+            }
+            bcCheckUpFlowExprSendable(bc, nd.kids[i], line)
+        }
+        return
+    }
+    if nd.a >= 0 { bcCheckUpFlowExprSendable(bc, nd.a, line) }
+    if nd.b >= 0 { bcCheckUpFlowExprSendable(bc, nd.b, line) }
+    if nd.c >= 0 { bcCheckUpFlowExprSendable(bc, nd.c, line) }
+    for ki in range(len(nd.kids)) {
+        bcCheckUpFlowExprSendable(bc, nd.kids[ki], line)
+    }
+}
+
 func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bool) -> str {
     if n.kind == NodeKind.TryProp {
         it = bc.checkExpr(n.a, false)
@@ -341,6 +408,30 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.Lambda {
+        for siL in range(len(bc.activeSpans)) {
+            spL = bc.activeSpans[siL]
+            if !bc.isVarActive(spL) { continue }
+            shadowed = false
+            for piL in range(len(n.slist)) {
+                if n.slist[piL] == spL { shadowed = true; break }
+            }
+            if shadowed { continue }
+            if bc.nodeUsesIdent(n.a, spL) {
+                spRootsL = List<str>()
+                if bc.spanRoots.has(spL) && len(bc.spanRoots[spL]) > 0 {
+                    spRootsL = bc.spanRoots[spL]
+                } else if bc.spanRoot.has(spL) && bc.spanRoot[spL] != "" {
+                    spRootsL.push(bc.spanRoot[spL])
+                }
+                hasNonStaticL = len(spRootsL) == 0
+                for riL in range(len(spRootsL)) {
+                    if spRootsL[riL] != "__STATIC__" { hasNonStaticL = true; break }
+                }
+                if hasNonStaticL {
+                    bc.bcRecordErr("E_BORROW_ESCAPE", "cannot capture borrowed view '" + spL + "' inside closure", "copy the view with .toStr() or .toList() before capturing", n.line)
+                }
+            }
+        }
         bc.pushScope()
         for pi in range(len(n.slist)) {
             pt = "int"
@@ -357,11 +448,37 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
     }
     if n.kind == NodeKind.Field || n.kind == NodeKind.OptField {
         bc.checkExpr(n.a, false)
+        if !allowDroppedIdent {
+            fpath = bc.resolveOwnerPath(id)
+            if fpath != "" {
+                pgsF = bc.getPathGroups(fpath)
+                for pfi in range(len(pgsF)) {
+                    pgF = pgsF[pfi]
+                    if pgF >= 0 && pgF < len(bc.droppedGrp) && bc.droppedGrp[pgF] == 1 {
+                        bc.bcRecordErr("E_USE_AFTER_DROP", "use of '" + fpath + "' after drop()", "avoid manual drop() on fields still in use", n.line)
+                        break
+                    }
+                }
+            }
+        }
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.Index || n.kind == NodeKind.OptIndex {
         bc.checkExpr(n.a, false)
         bc.checkExpr(n.b, false)
+        if !allowDroppedIdent {
+            ipath = bc.resolveOwnerPath(id)
+            if ipath != "" {
+                pgsI = bc.getPathGroups(ipath)
+                for pii in range(len(pgsI)) {
+                    pgI = pgsI[pii]
+                    if pgI >= 0 && pgI < len(bc.droppedGrp) && bc.droppedGrp[pgI] == 1 {
+                        bc.bcRecordErr("E_USE_AFTER_DROP", "use of '" + ipath + "' after drop()", "avoid manual drop() on elements still in use", n.line)
+                        break
+                    }
+                }
+            }
+        }
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.NewGen {
@@ -430,29 +547,34 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
     }
     if n.kind == NodeKind.UpFlow {
         cn = bc.p.nodes[n.a]
-        if cn.kind == NodeKind.IndirectCall {
-            calleeT = bc.checkExpr(cn.a, false)
-            if upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(calleeT))) {
-                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot invoke closure/function value '" + calleeT + "' across thread boundary in up flow (hint: call a top-level function or method on a Sendable receiver)")
-            }
-        } else if cn.kind == NodeKind.Call {
-            if bc.isVarActive(cn.s1) && bc.vars.has(cn.s1) {
-                vtUp = bc.vars[cn.s1]
-                if upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(vtUp))) {
-                    bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot invoke closure/function value '" + cn.s1 + "' across thread boundary in up flow (hint: call a top-level function or method on a Sendable receiver)")
+        if cn.kind == NodeKind.IndirectCall || cn.kind == NodeKind.Call || cn.kind == NodeKind.MethodCall || cn.kind == NodeKind.OptMethodCall {
+            if cn.kind == NodeKind.IndirectCall {
+                calleeT = bc.checkExpr(cn.a, false)
+                if upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(calleeT))) {
+                    bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot invoke closure/function value '" + calleeT + "' across thread boundary in up flow (hint: call a top-level function or method on a Sendable receiver)")
+                }
+            } else if cn.kind == NodeKind.Call {
+                if bc.isVarActive(cn.s1) && bc.vars.has(cn.s1) {
+                    vtUp = bc.vars[cn.s1]
+                    if upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(vtUp))) {
+                        bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot invoke closure/function value '" + cn.s1 + "' across thread boundary in up flow (hint: call a top-level function or method on a Sendable receiver)")
+                    }
+                }
+            } else if cn.kind == NodeKind.MethodCall || cn.kind == NodeKind.OptMethodCall {
+                recvT = bc.checkExpr(cn.a, false)
+                if !bc.isSendable(recvT) {
+                    bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot call method on non-Sendable receiver '" + recvT + "' across thread boundary in up flow")
                 }
             }
-        } else if cn.kind == NodeKind.MethodCall || cn.kind == NodeKind.OptMethodCall {
-            recvT = bc.checkExpr(cn.a, false)
-            if !bc.isSendable(recvT) {
-                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot call method on non-Sendable receiver '" + recvT + "' across thread boundary in up flow")
+            for i in range(len(cn.kids)) {
+                at = bc.checkExpr(cn.kids[i], false)
+                if !bc.isSendable(at) {
+                    bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot pass non-Sendable type '" + at + "' across thread boundary in up flow (hint: pass scalar/str fields or communicate via Pipe)")
+                }
             }
-        }
-        for i in range(len(cn.kids)) {
-            at = bc.checkExpr(cn.kids[i], false)
-            if !bc.isSendable(at) {
-                bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot pass non-Sendable type '" + at + "' across thread boundary in up flow (hint: pass scalar/str fields or communicate via Pipe)")
-            }
+        } else {
+            bc.checkExpr(n.a, false)
+            bcCheckUpFlowExprSendable(bc, n.a, n.line)
         }
         rt = bc.inferExprTy(n.a)
         if !bc.isSendable(rt) {
@@ -670,8 +792,8 @@ func bcCheckExprMethodCall(bc: BorrowChecker, id: int, n: Node) -> str {
             for j in range(i + 1, len(n.kids)) { bc.remExprs.push(n.kids[j]) }
             at = bc.checkExpr(n.kids[i], false)
             while len(bc.remExprs) > remArgBase { bc.remExprs.pop() }
-            if m == "push" && bc.isSpanType(at) {
-                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot push borrowed view into list")
+            if (m == "push" || m == "add" || m == "set" || m == "insert") && bc.isSpanType(at) {
+                bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view into container via ." + m + "()")
             }
             if m == "add" && recvT == "FlowGroup" && at.startsWith("UpFlow<") {
                 kn = bc.p.nodes[n.kids[i]]
@@ -697,7 +819,7 @@ func bcCheckExprMethodCall(bc: BorrowChecker, id: int, n: Node) -> str {
         }
         rpath = bc.resolveOwnerPath(n.a)
         if rpath != "" {
-            if m == "push" || m == "pop" || m == "clear" || m == "delete" || m == "take" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" || m == "push_u8" || m == "push_u16_le" || m == "push_u16_be" || m == "push_u32_le" || m == "push_u32_be" || m == "push_u64_le" || m == "push_u64_be" || m == "push_i64_le" || m == "push_i64_be" || m == "push_f32_le" || m == "push_f32_be" || m == "push_f64_le" || m == "push_f64_be" || m == "push_str" || m == "push_bytes" || m == "write_u8" || m == "write_u16_le" || m == "write_u32_le" || m == "write_u64_le" {
+            if m == "push" || m == "add" || m == "pop" || m == "clear" || m == "delete" || m == "take" || m == "set" || m == "reserve" || m == "insert" || m == "remove" || m == "swap_remove" || m == "reverse" || m == "sort" || m == "extend" || m == "append" || m == "append_byte" || m == "push_u8" || m == "push_u16_le" || m == "push_u16_be" || m == "push_u32_le" || m == "push_u32_be" || m == "push_u64_le" || m == "push_u64_be" || m == "push_i64_le" || m == "push_i64_be" || m == "push_f32_le" || m == "push_f32_be" || m == "push_f64_le" || m == "push_f64_be" || m == "push_str" || m == "push_bytes" || m == "write_u8" || m == "write_u16_le" || m == "write_u32_le" || m == "write_u64_le" {
                 bc.checkMutateOwner(rpath, n.line)
                 bc.checkCallMutViewConflict(rpath, n.kids, -1, n.line)
             } else {

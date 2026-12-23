@@ -872,19 +872,63 @@ class TypeChecker {
         return -1
     }
 
-    func unionExtractIdx(uName: str, memberTy: str) -> int {
-        idx = this.unionMemberIdx(uName, memberTy)
-        if idx >= 0 { return idx }
+    func unionMatchingIdxs(uName: str, memberTy: str) -> List<int> {
+        res = List<int>()
+        parts = this.unionParts(uName)
         mb = this.stripOpt(this.stripFrozen(memberTy))
-        mbCls = this.resolveCls(mb)
-        if this.interfaceIds.has(mbCls) {
-            parts = this.unionParts(uName)
-            for i in range(len(parts)) {
-                pbCls = this.resolveCls(this.stripOpt(this.stripFrozen(parts[i])))
-                if this.interfaceIds.has(pbCls) { return i }
-                if this.clsIds.has(pbCls) && (this.classHasInterface(pbCls, mbCls) || this.classStructurallySatisfiesInterface(pbCls, mbCls)) { return i }
+        mbNorm = this.normalizeEnumType(mb)
+        mbCls = this.resolveCls(mbNorm)
+        for i in range(len(parts)) {
+            pb = this.stripOpt(this.stripFrozen(parts[i]))
+            pbNorm = this.normalizeEnumType(pb)
+            pbCls = this.resolveCls(pbNorm)
+            if pb == mb || pbNorm == mbNorm || pbCls == mbCls {
+                res.push(i)
+                continue
+            }
+            if upIsIntType(pbNorm) && upIsIntType(mbNorm) {
+                res.push(i)
+                continue
+            }
+            if upIsFloatType(pbNorm) && upIsFloatType(mbNorm) {
+                res.push(i)
+                continue
+            }
+            if this.clsIds.has(pbCls) && this.clsIds.has(mbCls) && (this.isSubclass(pbCls, mbCls) || this.isSubclass(mbCls, pbCls)) {
+                res.push(i)
+                continue
+            }
+            if this.interfaceIds.has(mbCls) {
+                if this.interfaceIds.has(pbCls) {
+                    res.push(i)
+                    continue
+                }
+                if this.clsIds.has(pbCls) {
+                    if this.classHasInterface(pbCls, mbCls) || this.classStructurallySatisfiesInterface(pbCls, mbCls) {
+                        res.push(i)
+                        continue
+                    }
+                    # Also allow base class arm if any subclass implements mbCls
+                    for cName in this.clsIds {
+                        if this.isSubclass(cName, pbCls) && (this.classHasInterface(cName, mbCls) || this.classStructurallySatisfiesInterface(cName, mbCls)) {
+                            res.push(i)
+                            break
+                        }
+                    }
+                    continue
+                }
+            }
+            if this.interfaceIds.has(pbCls) && this.clsIds.has(mbCls) {
+                res.push(i)
+                continue
             }
         }
+        return res
+    }
+
+    func unionExtractIdx(uName: str, memberTy: str) -> int {
+        idxs = this.unionMatchingIdxs(uName, memberTy)
+        if len(idxs) > 0 { return idxs[0] }
         return -1
     }
 
@@ -1031,23 +1075,21 @@ class TypeChecker {
             if !eBase.startsWith("Weak<") || !gBase.startsWith("Weak<") { return false }
             ew = eBase.slice(5, len(eBase) - 1)
             gw = gBase.slice(5, len(gBase) - 1)
-            if this.isTaggedUnion(this.stripOpt(ew)) != this.isTaggedUnion(this.stripOpt(gw)) { return false }
+            if !this.abiLayoutCompat(ew, gw) { return false }
             return this.typesCompat(ew, gw)
         }
         if eBase.startsWith("UpFlow<") || gBase.startsWith("UpFlow<") {
             if !eBase.startsWith("UpFlow<") || !gBase.startsWith("UpFlow<") { return false }
             ef = eBase.slice(7, len(eBase) - 1)
             gf = gBase.slice(7, len(gBase) - 1)
-            if this.isTaggedUnion(this.stripOpt(ef)) != this.isTaggedUnion(this.stripOpt(gf)) { return false }
-            if upIsFloatType(this.stripOpt(ef)) != upIsFloatType(this.stripOpt(gf)) { return false }
+            if !this.abiLayoutCompat(ef, gf) { return false }
             return this.typesCompat(ef, gf)
         }
         if eBase.startsWith("Side<") || gBase.startsWith("Side<") {
             if !eBase.startsWith("Side<") || !gBase.startsWith("Side<") { return false }
             esd = eBase.slice(5, len(eBase) - 1)
             gsd = gBase.slice(5, len(gBase) - 1)
-            if this.isTaggedUnion(this.stripOpt(esd)) != this.isTaggedUnion(this.stripOpt(gsd)) { return false }
-            if upIsFloatType(this.stripOpt(esd)) != upIsFloatType(this.stripOpt(gsd)) { return false }
+            if !this.abiLayoutCompat(esd, gsd) { return false }
             return this.typesCompat(esd, gsd)
         }
         # Function types: exact arity + contravariant parameter types + covariant return type (layout-preserving)
@@ -1057,14 +1099,12 @@ class TypeChecker {
             gp = upFnParamTypes(gBase)
             if len(ep) != len(gp) { return false }
             for fi in range(len(ep)) {
-                if this.isTaggedUnion(this.stripOpt(ep[fi])) != this.isTaggedUnion(this.stripOpt(gp[fi])) { return false }
-                if upIsFloatType(this.stripOpt(ep[fi])) != upIsFloatType(this.stripOpt(gp[fi])) { return false }
+                if !this.abiLayoutCompat(ep[fi], gp[fi]) { return false }
                 if !this.typesCompat(gp[fi], ep[fi]) { return false }
             }
             er = upFnRetType(eBase)
             gr = upFnRetType(gBase)
-            if this.isTaggedUnion(this.stripOpt(er)) != this.isTaggedUnion(this.stripOpt(gr)) { return false }
-            if upIsFloatType(this.stripOpt(er)) != upIsFloatType(this.stripOpt(gr)) { return false }
+            if !this.abiLayoutCompat(er, gr) { return false }
             return this.typesCompat(er, gr)
         }
         # Class inheritance: implicit upcast (Derived -> Base) is valid; downcast & unrelated classes are rejected
@@ -1093,12 +1133,22 @@ class TypeChecker {
             ga = this.tupleElemTypes(gBase)
             if len(ea) != len(ga) { return false }
             for ti in range(len(ea)) {
-                if this.isTaggedUnion(this.stripOpt(ea[ti])) != this.isTaggedUnion(this.stripOpt(ga[ti])) { return false }
+                if !this.abiLayoutCompat(ea[ti], ga[ti]) { return false }
                 if !this.typesCompat(ea[ti], ga[ti]) { return false }
             }
             return true
         }
         return eBase == gBase
+    }
+
+    func abiLayoutCompat(a: str, b: str) -> bool {
+        ab = this.stripOpt(this.stripFrozen(a))
+        bb = this.stripOpt(this.stripFrozen(b))
+        if this.isTaggedUnion(ab) != this.isTaggedUnion(bb) { return false }
+        if (ab == "StrSpan") != (bb == "StrSpan") { return false }
+        if upIsFloatType(ab) != upIsFloatType(bb) { return false }
+        if upIsSimdType(ab) != upIsSimdType(bb) { return false }
+        return true
     }
 
     func classifyCast(src: str, dst: str) -> str {

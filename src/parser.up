@@ -388,6 +388,15 @@ class Parser {
     }
 
     func consumeOptTypeQuestion() -> bool {
+        if this.cur().kind == TokKind.QuestionQuestion {
+            if !this.inExprType {
+                qt = this.cur()
+                this.addErr("E_PARSE", "nested optional type 'T??' is not supported", "use a single optional wrapper `T?` instead of `T??`", qt)
+                this.adv()
+                return true
+            }
+            return false
+        }
         if this.cur().kind != TokKind.Question { return false }
         if this.inExprType && this.pos > 0 {
             prev = this.toks[this.pos - 1]
@@ -2315,11 +2324,23 @@ class Parser {
                 if this.cur().kind == TokKind.Float {
                     ftok = this.adv()
                     parts = ftok.val.split(".")
+                    badTupleIdx = len(parts) < 2
                     for pi in range(len(parts)) {
-                        if parts[pi] != "" {
-                            fid = this.addNode(NodeKind.Field, "_" + parts[pi], "", 0, expr, -1, -1, ftok.line, ftok.file)
-                            expr = this.setSpan(fid, ftok)
+                        pt = parts[pi]
+                        if pt == "" { badTupleIdx = true; break }
+                        for ciT in range(len(pt)) {
+                            cbT = pt.byteAt(ciT)
+                            if cbT < 48 || cbT > 57 { badTupleIdx = true; break }
                         }
+                        if badTupleIdx { break }
+                    }
+                    if badTupleIdx {
+                        this.addErr("E_PARSE", "invalid tuple index '." + ftok.val + "'", "use integer tuple indices like `.0` or `.0.1`", ftok)
+                        continue
+                    }
+                    for pi in range(len(parts)) {
+                        fid = this.addNode(NodeKind.Field, "_" + parts[pi], "", 0, expr, -1, -1, ftok.line, ftok.file)
+                        expr = this.setSpan(fid, ftok)
                     }
                     continue
                 }
@@ -2332,6 +2353,7 @@ class Parser {
                     saveErrM = len(this.errs)
                     saveDiagM = len(this.diags)
                     saveGtM = len(this.gtLogPos)
+                    saveDepthExcM = this.depthExceeded
                     this.adv()
                     t1M = this.parseTypeStr()
                     targsM = t1M
@@ -2346,12 +2368,14 @@ class Parser {
                         } else {
                             this.restoreGtLog(saveGtM)
                             this.pos = savePosM
+                            this.depthExceeded = saveDepthExcM
                             while len(this.errs) > saveErrM { this.errs.pop() }
                             while len(this.diags) > saveDiagM { this.diags.pop() }
                         }
                     } else {
                         this.restoreGtLog(saveGtM)
                         this.pos = savePosM
+                        this.depthExceeded = saveDepthExcM
                         while len(this.errs) > saveErrM { this.errs.pop() }
                         while len(this.diags) > saveDiagM { this.diags.pop() }
                     }
@@ -2452,6 +2476,9 @@ class Parser {
         nxt = this.peek(1)
         if nxt.line != qLine { return false }
         nk = nxt.kind
+        if nk == TokKind.Minus && this.pos > 0 && qTok.startByte == this.toks[this.pos - 1].endByte && nxt.startByte > qTok.endByte {
+            return false
+        }
         if nk == TokKind.EOF || nk == TokKind.RParen || nk == TokKind.RBracket || nk == TokKind.RBrace || nk == TokKind.Comma || nk == TokKind.Semicolon || nk == TokKind.Colon || nk == TokKind.Dot || nk == TokKind.QuestionDot || nk == TokKind.QuestionQuestion || nk == TokKind.QuestionColon || nk == TokKind.Question || nk == TokKind.FatArrow || nk == TokKind.Assign || nk == TokKind.AddAssign || nk == TokKind.SubAssign || nk == TokKind.MulAssign || nk == TokKind.DivAssign || nk == TokKind.ModAssign || nk == TokKind.Plus || nk == TokKind.Star || nk == TokKind.Slash || nk == TokKind.Percent || nk == TokKind.Eq || nk == TokKind.Ne || nk == TokKind.Lt || nk == TokKind.Le || nk == TokKind.Gt || nk == TokKind.Ge || nk == TokKind.And || nk == TokKind.Or || nk == TokKind.Pipe || nk == TokKind.Amp || nk == TokKind.Caret || nk == TokKind.Shl || nk == TokKind.Shr || nk == TokKind.Ushr || nk == TokKind.FloorDiv || nk == TokKind.Pow || nk == TokKind.KwAs || nk == TokKind.KwIs {
             return false
         }
@@ -2477,8 +2504,9 @@ class Parser {
                 } else if tk == TokKind.Question {
                     if idx + 1 < n {
                         nk2 = this.toks[idx + 1].kind
-                        # Exclude postfix TryProp (`f()? + 1`, `f()? == 0`, etc.) from incrementing nestedQ
-                        if nk2 != TokKind.Colon && nk2 != TokKind.RParen && nk2 != TokKind.RBracket && nk2 != TokKind.RBrace && nk2 != TokKind.Comma && nk2 != TokKind.Semicolon && nk2 != TokKind.Dot && nk2 != TokKind.QuestionDot && nk2 != TokKind.Plus && nk2 != TokKind.Star && nk2 != TokKind.Slash && nk2 != TokKind.Percent && nk2 != TokKind.Eq && nk2 != TokKind.Ne && nk2 != TokKind.Lt && nk2 != TokKind.Le && nk2 != TokKind.Gt && nk2 != TokKind.Ge && nk2 != TokKind.And && nk2 != TokKind.Or && nk2 != TokKind.Pipe && nk2 != TokKind.Amp && nk2 != TokKind.Caret && nk2 != TokKind.Shl && nk2 != TokKind.Shr && nk2 != TokKind.Ushr && nk2 != TokKind.FloorDiv && nk2 != TokKind.Pow && nk2 != TokKind.QuestionQuestion && nk2 != TokKind.QuestionColon && nk2 != TokKind.KwAs && nk2 != TokKind.KwIs {
+                        # Exclude postfix TryProp (`f()? + 1`, `f()? - 1`, `f()? == 0`, etc.) from incrementing nestedQ
+                        isPostfixMinus = (nk2 == TokKind.Minus) && (idx > 0 && this.toks[idx].startByte == this.toks[idx - 1].endByte)
+                        if !isPostfixMinus && nk2 != TokKind.Colon && nk2 != TokKind.RParen && nk2 != TokKind.RBracket && nk2 != TokKind.RBrace && nk2 != TokKind.Comma && nk2 != TokKind.Semicolon && nk2 != TokKind.Dot && nk2 != TokKind.QuestionDot && nk2 != TokKind.Plus && nk2 != TokKind.Star && nk2 != TokKind.Slash && nk2 != TokKind.Percent && nk2 != TokKind.Eq && nk2 != TokKind.Ne && nk2 != TokKind.Lt && nk2 != TokKind.Le && nk2 != TokKind.Gt && nk2 != TokKind.Ge && nk2 != TokKind.And && nk2 != TokKind.Or && nk2 != TokKind.Pipe && nk2 != TokKind.Amp && nk2 != TokKind.Caret && nk2 != TokKind.Shl && nk2 != TokKind.Shr && nk2 != TokKind.Ushr && nk2 != TokKind.FloorDiv && nk2 != TokKind.Pow && nk2 != TokKind.QuestionQuestion && nk2 != TokKind.QuestionColon && nk2 != TokKind.KwAs && nk2 != TokKind.KwIs {
                             nestedQ += 1
                         }
                     }
@@ -2836,6 +2864,7 @@ class Parser {
             saveErrLen = len(this.errs)
             saveDiagLen = len(this.diags)
             saveGtLen = len(this.gtLogPos)
+            saveDepthExcP = this.depthExceeded
             this.adv()
             lamOk = true
             lNames = List<str>()
@@ -2879,6 +2908,7 @@ class Parser {
             # Not a lambda — restore and parse as parenthesized expression or tuple literal
             this.pos = savePos
             this.restoreGtLog(saveGtLen)
+            this.depthExceeded = saveDepthExcP
             while len(this.errs) > saveErrLen { this.errs.pop() }
             while len(this.diags) > saveDiagLen { this.diags.pop() }
             this.adv()
@@ -3074,6 +3104,7 @@ class Parser {
                 saveErrG = len(this.errs)
                 saveDiagG = len(this.diags)
                 saveGtG = len(this.gtLogPos)
+                saveDepthExcG = this.depthExceeded
                 this.adv()
                 g1 = this.parseTypeStr()
                 gArgs = g1
@@ -3089,6 +3120,7 @@ class Parser {
                 }
                 this.restoreGtLog(saveGtG)
                 this.pos = savePosG
+                this.depthExceeded = saveDepthExcG
                 while len(this.errs) > saveErrG { this.errs.pop() }
                 while len(this.diags) > saveDiagG { this.diags.pop() }
             }
@@ -3101,6 +3133,18 @@ class Parser {
             pathTok = this.expect(TokKind.Str)
             this.expect(TokKind.RParen)
             relP = pathTok.val
+            hasNulE = false
+            for ciE in range(len(relP)) {
+                if relP.byteAt(ciE) == 0 { hasNulE = true; break }
+            }
+            isAbsRelE = path.isAbs(relP) || relP.startsWith("/") || relP.startsWith("\\") || (len(relP) >= 2 && relP.byteAt(1) == 58)
+            if hasNulE || isAbsRelE {
+                this.addErr("E_EMBED_NOT_FOUND", "embedded asset path must be a relative path without NUL bytes, got '" + relP + "'", "use a relative path to a regular file inside the project", pathTok)
+                if embKind == "embed" {
+                    return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
+                }
+                return this.addNode(NodeKind.EmbedBytes, "", "", 0, -1, -1, -1, t.line, t.file)
+            }
             fullP = relP
             if !path.isAbs(relP) && t.file != "" {
                 baseDir = path.dir(t.file)
@@ -3108,7 +3152,7 @@ class Parser {
                     fullP = path.join(baseDir, relP)
                 }
             }
-            # Canonicalize slashes and `.` / `..` segments to block `//dev/zero`, `/dev/../dev/zero`, symlinks, and NUL paths
+            # Canonicalize slashes and `.` / `..` segments to block `//dev/zero`, `/dev/../dev/zero`, symlinks, and system paths
             normSrcE = fullP.replace("\\", "/")
             isAbsNormE = normSrcE.startsWith("/")
             rawSegsE = normSrcE.split("/")
@@ -3128,8 +3172,25 @@ class Parser {
             }
             normPE = cleanSegsE.join("/")
             if isAbsNormE { normPE = "/" + normPE }
-            isSpecialE = normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/")
-            if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) {
+            # Also resolve against cwd to block relative traversal (`../../../../etc/passwd`, `../../../dev/zero`)
+            absCheckE = normPE
+            if !isAbsNormE {
+                absRawE = path.join(os.cwd(), fullP).replace("\\", "/")
+                absSegsE = absRawE.split("/")
+                absCleanE = List<str>()
+                for aiE in range(len(absSegsE)) {
+                    asg = absSegsE[aiE]
+                    if asg == "" || asg == "." { continue }
+                    if asg == ".." {
+                        if len(absCleanE) > 0 { _ = absCleanE.pop() }
+                        continue
+                    }
+                    absCleanE.push(asg)
+                }
+                absCheckE = "/" + absCleanE.join("/")
+            }
+            isSpecialE = normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/") || normPE == "/etc" || normPE.startsWith("/etc/") || normPE == "/root" || normPE.startsWith("/root/") || absCheckE == "/dev" || absCheckE.startsWith("/dev/") || absCheckE == "/proc" || absCheckE.startsWith("/proc/") || absCheckE == "/sys" || absCheckE.startsWith("/sys/") || absCheckE == "/etc" || absCheckE.startsWith("/etc/") || absCheckE == "/root" || absCheckE.startsWith("/root/") || absCheckE.startsWith("/private/etc/") || absCheckE.startsWith("/private/var/root/")
+            if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) || parserIsSymlink(absCheckE) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)
                 if embKind == "embed" {
                     return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)

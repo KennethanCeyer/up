@@ -1029,7 +1029,7 @@ fill:
   %d = load ptr, ptr %dp
   %fd = call i32 (ptr, i32, ...) @open(ptr @.ext_urandom, i32 0, i32 0)
   %ok = icmp sge i32 %fd, 0
-  br i1 %ok, label %rd, label %done
+  br i1 %ok, label %rd, label %fb_init
 rd:
   br label %rd_loop
 rd_loop:
@@ -1047,7 +1047,43 @@ rd_cont:
   br label %rd_loop
 rd_close:
   %cl = call i32 @close(i32 %fd)
-  br label %done
+  %got_all = icmp sge i64 %off, %n
+  br i1 %got_all, label %done, label %fb_init
+fb_init:
+  %fo0 = phi i64 [ 0, %fill ], [ %off, %rd_close ]
+  %ts = alloca %UpTimespec, align 8
+  %seed = alloca [32 x i8], align 8
+  %blk = alloca [32 x i8], align 8
+  br label %fb_loop
+fb_loop:
+  %fo = phi i64 [ %fo0, %fb_init ], [ %fo_n, %fb_copy ]
+  %fdone = icmp sge i64 %fo, %n
+  br i1 %fdone, label %done, label %fb_gen
+fb_gen:
+  %ck = call i32 @clock_gettime(i32 0, ptr %ts)
+  %ctr = atomicrmw add ptr @up_g_rng_ctr, i64 1 seq_cst, align 8
+  %s0 = getelementptr i64, ptr %seed, i64 0
+  %s1 = getelementptr i64, ptr %seed, i64 1
+  %s2 = getelementptr i64, ptr %seed, i64 2
+  %s3 = getelementptr i64, ptr %seed, i64 3
+  %t0p = getelementptr i64, ptr %ts, i64 0
+  %t1p = getelementptr i64, ptr %ts, i64 1
+  %t0 = load i64, ptr %t0p
+  %t1 = load i64, ptr %t1p
+  store i64 %t0, ptr %s0
+  store i64 %t1, ptr %s1
+  store i64 %ctr, ptr %s2
+  store i64 %fo, ptr %s3
+  call void @up_crypto_sha256_raw(ptr %seed, i64 32, ptr %blk)
+  %remf = sub i64 %n, %fo
+  %gt32 = icmp ugt i64 %remf, 32
+  %take = select i1 %gt32, i64 32, i64 %remf
+  %fdst = getelementptr i8, ptr %d, i64 %fo
+  %mc = call ptr @memcpy(ptr %fdst, ptr %blk, i64 %take)
+  br label %fb_copy
+fb_copy:
+  %fo_n = add i64 %fo, 32
+  br label %fb_loop
 done:
   ret i64 %h
 }

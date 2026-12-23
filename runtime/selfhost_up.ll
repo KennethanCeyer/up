@@ -2712,7 +2712,7 @@ body:
   store ptr %p0, ptr %t2
   store i64 %p1, ptr %t3
   %t5 = load ptr, ptr %t2
-  %t7 = call i32 @strcmp(ptr %t5, ptr @.us_rt_fs_os_core.1)
+  %t7 = call i32 @up_str_cmp(ptr %t5, ptr @.us_rt_fs_os_core.1)
   %t6 = icmp eq i32 %t7, 0
   store i1 %t6, ptr %t4
   br i1 %t6, label %send_2, label %srhs_1
@@ -2855,7 +2855,7 @@ body:
   %t1 = call i32 @up_scope_enter()
   store ptr %p0, ptr %t2
   %t3 = load ptr, ptr %t2
-  %t5 = call i32 @strcmp(ptr %t3, ptr @.us_rt_fs_os_core.3)
+  %t5 = call i32 @up_str_cmp(ptr %t3, ptr @.us_rt_fs_os_core.3)
   %t4 = icmp eq i32 %t5, 0
   br i1 %t4, label %then_1, label %endif_3
 then_1:
@@ -2865,7 +2865,7 @@ then_1:
   ret ptr @.us_rt_fs_os_core.4
 endif_3:
   %t7 = call ptr @up_os_platform()
-  %t9 = call i32 @strcmp(ptr %t7, ptr @.us_rt_fs_os_core.5)
+  %t9 = call i32 @up_str_cmp(ptr %t7, ptr @.us_rt_fs_os_core.5)
   %t8 = icmp eq i32 %t9, 0
   store i1 %t8, ptr %t10
   %t12 = load ptr, ptr %t2
@@ -2944,7 +2944,7 @@ endif_8:
   call void @up_str_promote(ptr %t44, i32 %t1)
   store ptr %t44, ptr %t45
   %t46 = load ptr, ptr %t45
-  %t48 = call i32 @strcmp(ptr %t46, ptr @.us_rt_fs_os_core.13)
+  %t48 = call i32 @up_str_cmp(ptr %t46, ptr @.us_rt_fs_os_core.13)
   %t47 = icmp eq i32 %t48, 0
   br i1 %t47, label %then_21, label %endif_23
 then_21:
@@ -2986,7 +2986,7 @@ fbody_28:
   call void @up_str_promote(ptr %t70, i32 %t64)
   store ptr %t70, ptr %t71
   %t72 = load ptr, ptr %t71
-  %t74 = call i32 @strcmp(ptr %t72, ptr @.us_rt_fs_os_core.17)
+  %t74 = call i32 @up_str_cmp(ptr %t72, ptr @.us_rt_fs_os_core.17)
   %t73 = icmp eq i32 %t74, 0
   br i1 %t73, label %then_31, label %endif_33
 then_31:
@@ -3468,13 +3468,13 @@ body:
   call void @up_str_promote(ptr %t5, i32 %t1)
   store ptr %t5, ptr %t6
   %t8 = load ptr, ptr %t6
-  %t10 = call i32 @strcmp(ptr %t8, ptr @.us_rt_http_core.1)
+  %t10 = call i32 @up_str_cmp(ptr %t8, ptr @.us_rt_http_core.1)
   %t9 = icmp eq i32 %t10, 0
   store i1 %t9, ptr %t7
   br i1 %t9, label %send_2, label %srhs_1
 srhs_1:
   %t11 = load ptr, ptr %t3
-  %t13 = call i32 @strcmp(ptr %t11, ptr @.us_rt_http_core.2)
+  %t13 = call i32 @up_str_cmp(ptr %t11, ptr @.us_rt_http_core.2)
   %t12 = icmp eq i32 %t13, 0
   store i1 %t12, ptr %t7
   br label %send_2
@@ -3530,7 +3530,7 @@ then_10:
   store ptr %t46, ptr %t47
   %t48 = load ptr, ptr %t47
   %t49 = load ptr, ptr %t18
-  %t51 = call i32 @strcmp(ptr %t48, ptr %t49)
+  %t51 = call i32 @up_str_cmp(ptr %t48, ptr %t49)
   %t50 = icmp eq i32 %t51, 0
   br i1 %t50, label %then_13, label %endif_15
 then_13:
@@ -4652,7 +4652,7 @@ endif_37:
   br label %endif_25
 endif_25:
   %t160 = load ptr, ptr %t96
-  %t162 = call i32 @strcmp(ptr %t160, ptr @.us_rt_http_core.30)
+  %t162 = call i32 @up_str_cmp(ptr %t160, ptr @.us_rt_http_core.30)
   %t161 = icmp eq i32 %t162, 0
   store i1 %t161, ptr %t159
   br i1 %t161, label %send_39, label %srhs_38
@@ -4792,13 +4792,13 @@ fbody_59:
   call void @up_str_promote(ptr %t243, i32 %t235)
   store ptr %t243, ptr %t244
   %t246 = load ptr, ptr %t244
-  %t248 = call i32 @strcmp(ptr %t246, ptr @.us_rt_http_core.37)
+  %t248 = call i32 @up_str_cmp(ptr %t246, ptr @.us_rt_http_core.37)
   %t247 = icmp eq i32 %t248, 0
   store i1 %t247, ptr %t245
   br i1 %t247, label %send_63, label %srhs_62
 srhs_62:
   %t249 = load ptr, ptr %t244
-  %t251 = call i32 @strcmp(ptr %t249, ptr @.us_rt_http_core.38)
+  %t251 = call i32 @up_str_cmp(ptr %t249, ptr @.us_rt_http_core.38)
   %t250 = icmp eq i32 %t251, 0
   store i1 %t250, ptr %t245
   br label %send_63
@@ -4855,7 +4855,7 @@ then_73:
   br label %fstep_60
 endif_75:
   %t274 = load ptr, ptr %t244
-  %t276 = call i32 @strcmp(ptr %t274, ptr @.us_rt_http_core.40)
+  %t276 = call i32 @up_str_cmp(ptr %t274, ptr @.us_rt_http_core.40)
   %t275 = icmp eq i32 %t276, 0
   br i1 %t275, label %then_76, label %endif_78
 then_76:
@@ -4863,7 +4863,7 @@ then_76:
   br label %endif_78
 endif_78:
   %t277 = load ptr, ptr %t244
-  %t279 = call i32 @strcmp(ptr %t277, ptr @.us_rt_http_core.41)
+  %t279 = call i32 @up_str_cmp(ptr %t277, ptr @.us_rt_http_core.41)
   %t278 = icmp eq i32 %t279, 0
   br i1 %t278, label %then_79, label %endif_81
 then_79:
@@ -4871,7 +4871,7 @@ then_79:
   br label %endif_81
 endif_81:
   %t280 = load ptr, ptr %t244
-  %t282 = call i32 @strcmp(ptr %t280, ptr @.us_rt_http_core.42)
+  %t282 = call i32 @up_str_cmp(ptr %t280, ptr @.us_rt_http_core.42)
   %t281 = icmp eq i32 %t282, 0
   br i1 %t281, label %then_82, label %endif_84
 then_82:
@@ -4925,7 +4925,7 @@ srhs_90:
   br i1 %t311, label %send_93, label %srhs_92
 srhs_92:
   %t312 = load ptr, ptr %t2
-  %t314 = call i32 @strcmp(ptr %t312, ptr @.us_rt_http_core.46)
+  %t314 = call i32 @up_str_cmp(ptr %t312, ptr @.us_rt_http_core.46)
   %t313 = icmp eq i32 %t314, 0
   store i1 %t313, ptr %t308
   br label %send_93
@@ -4935,7 +4935,7 @@ send_93:
   br i1 %t315, label %send_95, label %srhs_94
 srhs_94:
   %t316 = load ptr, ptr %t2
-  %t318 = call i32 @strcmp(ptr %t316, ptr @.us_rt_http_core.47)
+  %t318 = call i32 @up_str_cmp(ptr %t316, ptr @.us_rt_http_core.47)
   %t317 = icmp eq i32 %t318, 0
   store i1 %t317, ptr %t307
   br label %send_95
@@ -4945,7 +4945,7 @@ send_95:
   br i1 %t319, label %send_97, label %srhs_96
 srhs_96:
   %t320 = load ptr, ptr %t2
-  %t322 = call i32 @strcmp(ptr %t320, ptr @.us_rt_http_core.48)
+  %t322 = call i32 @up_str_cmp(ptr %t320, ptr @.us_rt_http_core.48)
   %t321 = icmp eq i32 %t322, 0
   store i1 %t321, ptr %t306
   br label %send_97
@@ -5915,7 +5915,7 @@ then_15:
   call void @up_str_promote(ptr %t54, i32 %t52)
   store ptr %t54, ptr %t55
   %t56 = load ptr, ptr %t55
-  %t58 = call i32 @strcmp(ptr %t56, ptr @.us_rt_http_core.85)
+  %t58 = call i32 @up_str_cmp(ptr %t56, ptr @.us_rt_http_core.85)
   %t57 = icmp eq i32 %t58, 0
   br i1 %t57, label %then_18, label %endif_20
 then_18:
@@ -6118,7 +6118,7 @@ endif_55:
   call void @up_str_mark_shared(ptr %t164)
   %t165 = call ptr @up_rt_http_core_rtHttpUrlOrigin(ptr %t164)
   %t166 = load ptr, ptr %t67
-  %t168 = call i32 @strcmp(ptr %t165, ptr %t166)
+  %t168 = call i32 @up_str_cmp(ptr %t165, ptr %t166)
   %t167 = icmp ne i32 %t168, 0
   br i1 %t167, label %then_56, label %endif_58
 then_56:
@@ -6152,13 +6152,13 @@ fbody_60:
   call void @up_str_promote(ptr %t189, i32 %t181)
   store ptr %t189, ptr %t190
   %t193 = load ptr, ptr %t190
-  %t195 = call i32 @strcmp(ptr %t193, ptr @.us_rt_http_core.95)
+  %t195 = call i32 @up_str_cmp(ptr %t193, ptr @.us_rt_http_core.95)
   %t194 = icmp ne i32 %t195, 0
   store i1 %t194, ptr %t192
   br i1 %t194, label %srhs_63, label %send_64
 srhs_63:
   %t196 = load ptr, ptr %t190
-  %t198 = call i32 @strcmp(ptr %t196, ptr @.us_rt_http_core.96)
+  %t198 = call i32 @up_str_cmp(ptr %t196, ptr @.us_rt_http_core.96)
   %t197 = icmp ne i32 %t198, 0
   store i1 %t197, ptr %t192
   br label %send_64
@@ -6168,7 +6168,7 @@ send_64:
   br i1 %t199, label %srhs_65, label %send_66
 srhs_65:
   %t200 = load ptr, ptr %t190
-  %t202 = call i32 @strcmp(ptr %t200, ptr @.us_rt_http_core.97)
+  %t202 = call i32 @up_str_cmp(ptr %t200, ptr @.us_rt_http_core.97)
   %t201 = icmp ne i32 %t202, 0
   store i1 %t201, ptr %t191
   br label %send_66
@@ -6224,7 +6224,7 @@ send_73:
   br i1 %t226, label %srhs_74, label %send_75
 srhs_74:
   %t227 = load ptr, ptr %t10
-  %t229 = call i32 @strcmp(ptr %t227, ptr @.us_rt_http_core.98)
+  %t229 = call i32 @up_str_cmp(ptr %t227, ptr @.us_rt_http_core.98)
   %t228 = icmp eq i32 %t229, 0
   store i1 %t228, ptr %t220
   br label %send_75
@@ -6272,13 +6272,13 @@ fbody_80:
   call void @up_str_promote(ptr %t256, i32 %t248)
   store ptr %t256, ptr %t257
   %t259 = load ptr, ptr %t257
-  %t261 = call i32 @strcmp(ptr %t259, ptr @.us_rt_http_core.101)
+  %t261 = call i32 @up_str_cmp(ptr %t259, ptr @.us_rt_http_core.101)
   %t260 = icmp ne i32 %t261, 0
   store i1 %t260, ptr %t258
   br i1 %t260, label %srhs_83, label %send_84
 srhs_83:
   %t262 = load ptr, ptr %t257
-  %t264 = call i32 @strcmp(ptr %t262, ptr @.us_rt_http_core.102)
+  %t264 = call i32 @up_str_cmp(ptr %t262, ptr @.us_rt_http_core.102)
   %t263 = icmp ne i32 %t264, 0
   store i1 %t263, ptr %t258
   br label %send_84

@@ -16,6 +16,9 @@ class NbX64Emitter {
     strMod0Off: int
     strMinusOff: int
     strDotOff: int
+    strNanOff: int
+    strInfOff: int
+    strExpOff: int
 
     ## Initialize an x86-64 native code emitter for `osName` (`linux` or `windows`).
     func init(osName: str) {
@@ -29,6 +32,9 @@ class NbX64Emitter {
         this.strMod0Off = 0
         this.strMinusOff = 0
         this.strDotOff = 0
+        this.strNanOff = 0
+        this.strInfOff = 0
+        this.strExpOff = 0
     }
 
     ## Append a sequence of raw machine-code bytes to `.text`.
@@ -142,6 +148,9 @@ class NbX64Emitter {
         this.strMod0Off = this.obj.addRodataStr("runtime error: modulo by zero\n")
         this.strMinusOff = this.obj.addRodataStr("-")
         this.strDotOff = this.obj.addRodataStr(".")
+        this.strNanOff = this.obj.addRodataStr("nan")
+        this.strInfOff = this.obj.addRodataStr("inf")
+        this.strExpOff = this.obj.addRodataStr("e+")
 
         # _start: align stack, invoke user entry, then exit(0)
         this.obj.defineSym("_start", len(this.obj.code))
@@ -225,19 +234,62 @@ class NbX64Emitter {
         this.emitCallSym("__up_nb_write")
         this.emitBytes([0xC9, 0xC3])
 
-        # __up_nb_print_float(rdi = f64 bit pattern): prints fixed 6-decimal format (trimming trailing zeros)
+        # __up_nb_print_float(rdi = f64 bit pattern): prints nan / [-]inf / fixed 6-decimal / scientific for large floats
         this.obj.defineSym("__up_nb_print_float", len(this.obj.code))
         this.emitBytes([0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x30])
-        # mov [rbp-8], rdi; test rdi, rdi; jge fpos
-        this.emitBytes([0x48, 0x89, 0x7D, 0xF8, 0x48, 0x85, 0xFF, 0x7D, 0x00])
+        # Save rdi to [rbp-8], exp=0 to [rbp-24]
+        this.emitBytes([0x48, 0x89, 0x7D, 0xF8, 0x48, 0xC7, 0x45, 0xE8, 0x00, 0x00, 0x00, 0x00])
+        # rax = rdi & 0x7FFFFFFFFFFFFFFF (magnitude bits)
+        this.emitBytes([0x48, 0x89, 0xF8])
+        this.emitMovRcxImm64(9223372036854775807)
+        this.emitBytes([0x48, 0x21, 0xC8])
+        # Check NaN (> 0x7FF0000000000000) and Inf (== 0x7FF0000000000000)
+        this.emitMovRcxImm64(9218868437227405312)
+        this.emitBytes([0x48, 0x39, 0xC8, 0x72, 0x00]) # cmp rax, rcx; jb is_finite
+        jFin = len(this.obj.code) - 1
+        this.emitBytes([0x77, 0x00]) # ja is_nan
+        jNan = len(this.obj.code) - 1
+        # is_inf: if rdi < 0 print '-'
+        this.emitBytes([0x48, 0x85, 0xFF, 0x7D, 0x00])
+        jInfPos = len(this.obj.code) - 1
+        this.emitLoadRodataRdi(this.strMinusOff)
+        this.emitBytes([0xBE, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.obj.code[jInfPos] = (len(this.obj.code) - (jInfPos + 1)) & 255
+        this.emitLoadRodataRdi(this.strInfOff)
+        this.emitBytes([0xBE, 0x03, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.emitBytes([0xC9, 0xC3])
+        # is_nan: print "nan"
+        this.obj.code[jNan] = (len(this.obj.code) - (jNan + 1)) & 255
+        this.emitLoadRodataRdi(this.strNanOff)
+        this.emitBytes([0xBE, 0x03, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.emitBytes([0xC9, 0xC3])
+        # is_finite: store magnitude bits in [rbp-8]; if rdi < 0 print '-'
+        this.obj.code[jFin] = (len(this.obj.code) - (jFin + 1)) & 255
+        this.emitBytes([0x48, 0x89, 0x45, 0xF8, 0x48, 0x85, 0xFF, 0x7D, 0x00])
         fjz = len(this.obj.code) - 1
-        # Negative: clear sign bit in [rbp-8] and print '-'
-        this.emitMovRaxImm64(9223372036854775807)
-        this.emitBytes([0x48, 0x21, 0x45, 0xF8]) # and [rbp-8], rax
         this.emitLoadRodataRdi(this.strMinusOff)
         this.emitBytes([0xBE, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
         this.emitCallSym("__up_nb_write")
         this.obj.code[fjz] = (len(this.obj.code) - (fjz + 1)) & 255
+        # Guard large finite floats (|x| >= 2^43 = 0x42A0000000000000) to avoid cvttsd2si overflow
+        this.emitBytes([0x48, 0x8B, 0x45, 0xF8])
+        this.emitMovRcxImm64(4800839873732640768)
+        this.emitBytes([0x48, 0x39, 0xC8, 0x72, 0x00]) # cmp rax, rcx; jb do_fixed
+        jFixed = len(this.obj.code) - 1
+        this.emitBytes([0xF2, 0x0F, 0x10, 0x45, 0xF8]) # movsd xmm0, [rbp-8]
+        this.emitMovRaxImm64(4621819117588971520) # 10.0 in IEEE 754 f64
+        this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC8]) # movq xmm1, rax
+        sclLoop = len(this.obj.code)
+        this.emitBytes([0x66, 0x0F, 0x2E, 0xC1, 0x72, 0x00]) # ucomisd xmm0, xmm1; jb sclDone
+        jSclDone = len(this.obj.code) - 1
+        this.emitBytes([0xF2, 0x0F, 0x5E, 0xC1, 0x48, 0xFF, 0x45, 0xE8, 0xEB]) # divsd xmm0, xmm1; inc qword [rbp-24]; jmp sclLoop
+        this.obj.emit8((sclLoop - (len(this.obj.code) + 1)) & 255)
+        this.obj.code[jSclDone] = (len(this.obj.code) - (jSclDone + 1)) & 255
+        this.emitBytes([0xF2, 0x0F, 0x11, 0x45, 0xF8]) # movsd [rbp-8], xmm0
+        this.obj.code[jFixed] = (len(this.obj.code) - (jFixed + 1)) & 255
         # Scale by 1000000.0 + 0.5 -> integer hundred-thousandths
         this.emitBytes([0xF2, 0x0F, 0x10, 0x45, 0xF8]) # movsd xmm0, [rbp-8]
         this.emitMovRaxImm64(4696837146684686336) # 1000000.0 in IEEE 754 f64
@@ -277,6 +329,15 @@ class NbX64Emitter {
         # write(rbp-32, rcx, 1)
         this.emitBytes([0x4C, 0x89, 0xCF, 0x48, 0x89, 0xCE, 0xBA, 0x01, 0x00, 0x00, 0x00])
         this.emitCallSym("__up_nb_write")
+        # If scaled exponent [rbp-24] != 0, print "e+" and exponent
+        this.emitBytes([0x48, 0x8B, 0x7D, 0xE8, 0x48, 0x85, 0xFF, 0x74, 0x00]) # mov rdi, [rbp-24]; test rdi, rdi; jz ret_done
+        jRetDone = len(this.obj.code) - 1
+        this.emitLoadRodataRdi(this.strExpOff)
+        this.emitBytes([0xBE, 0x02, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00])
+        this.emitCallSym("__up_nb_write")
+        this.emitBytes([0x48, 0x8B, 0x7D, 0xE8]) # mov rdi, [rbp-24]
+        this.emitCallSym("__up_nb_print_int")
+        this.obj.code[jRetDone] = (len(this.obj.code) - (jRetDone + 1)) & 255
         this.emitBytes([0xC9, 0xC3])
 
         # __up_nb_streq(rdi=p1, rsi=l1, rdx=p2, rcx=l2) -> rax=0|1

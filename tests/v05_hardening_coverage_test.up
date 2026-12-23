@@ -1,0 +1,201 @@
+# Coverage & Regression Suite for v0.5.0 Hardening (Borrow, Types, Parser, Codegen, Native x64, WASM).
+
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import wasmRewriteLine, wasmShouldDropDeclare from src.wasm_lower
+import NbX64Emitter from src.native_x64
+import Diag from src.diag
+
+func hcFrontDiags(src: str, fname: str) -> List<Diag> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    out = List<Diag>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i]) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    return out
+}
+
+func hcBorrowErrs(src: str, fname: str) -> List<str> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    return bc.errs
+}
+
+func hcHasCode(ds: List<Diag>, code: str) -> bool {
+    for i in range(len(ds)) {
+        if ds[i].code == code { return true }
+    }
+    return false
+}
+
+func hcHasSub(es: List<str>, needle: str) -> bool {
+    for i in range(len(es)) {
+        if es[i].contains(needle) { return true }
+    }
+    return false
+}
+
+func hcCodegenIR(src: str, fname: str) -> str {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    return cg.generate()
+}
+
+test "v0.5 hardening coverage: borrow up-flow Sendable, closure span capture, drop/out/match/global" {
+    # 1. Non-call UpFlow expressions: Ident, Lambda, IndirectCall, Call(fnVar), MethodCall, Binary
+    u1 = hcBorrowErrs("func main() { xs = [1, 2]; f = up (len(xs) + 1); _ = down f }\n", "hc_u1.up")
+    assertTrue(hcHasSub(u1, "E_NOT_SENDABLE"))
+
+    u2 = hcBorrowErrs("func main() { f = up ((x: int) => x + 1); _ = down f }\n", "hc_u2.up")
+    assertTrue(hcHasSub(u2, "E_NOT_SENDABLE"))
+
+    u3 = hcBorrowErrs("func getFn() -> (List<int>) -> int { return (a: List<int>) => len(a) }\nfunc main() { xs = [1]; f = up (getFn()(xs) + 1); _ = down f }\n", "hc_u3.up")
+    assertTrue(hcHasSub(u3, "E_NOT_SENDABLE"))
+
+    u4 = hcBorrowErrs("func main() { xs = [1]; g = (a: List<int>) => len(a); f = up (g(xs) + 1); _ = down f }\n", "hc_u4.up")
+    assertTrue(hcHasSub(u4, "E_NOT_SENDABLE"))
+
+    u5 = hcBorrowErrs("func main() { xs = [1]; f = up (xs.contains(1)); _ = down f }\n", "hc_u5.up")
+    assertTrue(hcHasSub(u5, "E_NOT_SENDABLE"))
+
+    u6 = hcBorrowErrs("func main() { xs = [1]; f = up (1 + (xs.contains(1) ? 1 : 0)); _ = down f }\n", "hc_u6.up")
+    assertTrue(hcHasSub(u6, "E_NOT_SENDABLE"))
+
+    # 2. Closure capturing borrowed view vs shadowed parameter
+    l1 = hcBorrowErrs("func main() { s = \"hello\"; sp = s.readN(0, 3); f = () => len(sp); print(f()) }\n", "hc_l1.up")
+    assertTrue(hcHasSub(l1, "E_BORROW_ESCAPE"))
+
+    l2 = hcBorrowErrs("func main() { s = \"hello\"; sp = s.readN(0, 3); f = (sp: int) => sp + 1; print(f(1), len(sp)) }\n", "hc_l2.up")
+    assertEq(len(l2), 0)
+
+    # 3. out block using dropped variable (single group, aliasSet, early return)
+    o1 = hcBorrowErrs("func main() { xs = [1, 2]; out { print(len(xs)) }; drop xs }\n", "hc_o1.up")
+    assertTrue(hcHasSub(o1, "E_USE_AFTER_DROP"))
+
+    o2 = hcBorrowErrs("func f(c: bool) { a = [1]; b = [2]; m = a; if c { m = b }; out { print(len(m)) }; drop a; return }\nfunc main() { f(true) }\n", "hc_o2.up")
+    assertTrue(hcHasSub(o2, "E_USE_AFTER_DROP"))
+
+    o3 = hcBorrowErrs("func f(c: bool) { a = [1]; b = [2]; m = a; if c { m = b }; drop a; print(len(m)) }\nfunc main() { f(true) }\n", "hc_o3.up")
+    assertTrue(hcHasSub(o3, "E_USE_AFTER_DROP"))
+
+    # 4. Double-drop in loop, aliasSets double-drop, field/index path drop & use-after-drop
+    d1 = hcBorrowErrs("func main() { xs = [1, 2]; for i in range(2) { drop xs } }\n", "hc_d1.up")
+    assertTrue(hcHasSub(d1, "E_DOUBLE_DROP"))
+
+    d2 = hcBorrowErrs("func f(c: bool) { a = [1]; b = [2]; m = a; if c { m = b }; drop a; drop m }\nfunc main() { f(true) }\n", "hc_d2.up")
+    assertTrue(hcHasSub(d2, "E_DOUBLE_DROP"))
+
+    d3 = hcBorrowErrs("class HcBox { xs: List<int> }\nfunc main() { b = HcBox([1, 2]); drop b.xs; drop b.xs; print(len(b.xs)) }\n", "hc_d3.up")
+    assertTrue(hcHasSub(d3, "E_DOUBLE_DROP"))
+    assertTrue(hcHasSub(d3, "E_USE_AFTER_DROP"))
+
+    d4 = hcBorrowErrs("func main() { m = [[1], [2]]; drop m[0]; print(len(m[0])) }\n", "hc_d4.up")
+    assertTrue(hcHasSub(d4, "E_USE_AFTER_DROP"))
+
+    # 5. Match statement drop & freeze propagation (both nTrk == 0 and nTrk > 0)
+    m1 = hcBorrowErrs("func f(k: int) { xs = [1, 2]; match k { 1 => { drop xs } _ => { fz = freeze(xs); print(len(fz)) } }; xs.push(3) }\nfunc main() { f(1) }\n", "hc_m1.up")
+    assertTrue(hcHasSub(m1, "E_USE_AFTER_DROP") || hcHasSub(m1, "E_FROZEN_MUT"))
+
+    m2 = hcBorrowErrs("func f(k: int) { a = 1; match k { 1 => { a = 2 } _ => { a = 3 } }; print(a) }\nfunc main() { f(1) }\n", "hc_m2.up")
+    assertEq(len(m2), 0)
+
+    # 6. Global view escape & set/insert/add container view escape
+    g1 = hcBorrowErrs("var gSp: str = \"\"\nfunc main() { s = \"abc\"; sp = s.readN(0, 2); gSp = sp }\n", "hc_g1.up")
+    assertTrue(hcHasSub(g1, "E_BORROW_ESCAPE"))
+
+    c1 = hcBorrowErrs("func main() { s = \"abc\"; sp = s.readN(0, 2); st = Set<StrSpan>(); st.add(sp); print(len(st)) }\n", "hc_c1.up")
+    assertTrue(hcHasSub(c1, "E_BORROW_ESCAPE"))
+}
+
+test "v0.5 hardening coverage: parser, types ABI checks, codegen casts/unions/loops, wasm & x64" {
+    # 1. Parser: T?? rejection, invalid tuple index, @embed absolute & traversal rejection, ternary TryProp minus
+    assertTrue(hcHasCode(hcFrontDiags("func main() { x: int?? = nil }\n", "hc_p1.up"), "E_PARSE"))
+    assertTrue(hcHasCode(hcFrontDiags("func main() { t = (1, 2); x = t.0.1e2 }\n", "hc_p2.up"), "E_PARSE"))
+    assertTrue(hcHasCode(hcFrontDiags("func main() { s = @embed(\"/etc/passwd\"); print(s) }\n", "hc_p3.up"), "E_EMBED_NOT_FOUND"))
+    assertTrue(hcHasCode(hcFrontDiags("func main() { b = @embedBytes(\"/dev/zero\"); print(b.len()) }\n", "hc_p4.up"), "E_EMBED_NOT_FOUND"))
+    assertTrue(hcHasCode(hcFrontDiags("func main() { s = @embed(\"../../../../../../etc/passwd\"); print(s) }\n", "hc_p5.up"), "E_EMBED_NOT_FOUND"))
+
+    okTern = "func maybe(b: bool) -> int? { if b { return 5 }; return nil }\nfunc f(c: bool) -> int? { return c ? maybe(true)? - 1 : 2 }\nfunc main() { print(f(true) ?: 0) }\n"
+    assertEq(len(hcFrontDiags(okTern, "hc_p6.up")), 0)
+
+    # 2. Types: ABI layout incompatibility in interface & override methods
+    badIf = "interface I { func m(x: int) -> int }\nclass C : I { func m(x: float) -> float { return x } }\nfunc main() { _ = C() }\n"
+    assertTrue(hcHasCode(hcFrontDiags(badIf, "hc_t1.up"), "E_INTERFACE_NOT_IMPLEMENTED"))
+
+    badOv = "class Base { func m(x: int) -> int { return x } }\nclass Sub : Base { override func m(x: float) -> float { return x } }\nfunc main() { _ = Sub() }\n"
+    assertTrue(hcHasCode(hcFrontDiags(badOv, "hc_t2.up"), "E_OVERRIDE_MISMATCH"))
+
+    # 3. Codegen: StrSpan eq, optional safe casts, tagged union field promotion, mutated for-loop IV
+    cgSrc = """type HcU = int | str | List<int>
+class HcHolder {
+    u: HcU
+}
+func hcMakeU(flag: bool) -> HcU {
+    if flag { return "hello" + "!" }
+    return [1, 2, 3]
+}
+func hcCasts(oi: int?, ofv: float?, os: str?) -> int {
+    a = oi as? float
+    b = ofv as? int
+    c = oi as? int32
+    d = ofv as? float32
+    eq1 = os == "x"
+    s = "abcd"
+    sp1 = s.readN(0, 2)
+    sp2 = s.readN(0, 2)
+    eq2 = sp1 == sp2
+    h = HcHolder(0)
+    h.u = hcMakeU(true)
+    sum = 0
+    xs = [1, 2, 3, 4]
+    for i in range(len(xs)) {
+        if i == 1 { i += 1 }
+        sum += xs[i]
+    }
+    return sum + (a != nil ? 1 : 0) + (b != nil ? 1 : 0) + (c != nil ? 1 : 0) + (d != nil ? 1 : 0) + (eq1 ? 1 : 0) + (eq2 ? 1 : 0)
+}
+func main() { print(hcCasts(1, 2.0, "x")) }
+"""
+    ir = hcCodegenIR(cgSrc, "hc_cg.up")
+    assertTrue(ir.contains("@up_str_cmp"))
+    assertTrue(ir.contains("@up_handle_owner_scope"))
+
+    # 4. wasm_lower: @fwrite and noundef snprintf rewriting
+    assertTrue(wasmShouldDropDeclare("declare i64 @fwrite(ptr, i64, i64, ptr)", false))
+    rwFw = wasmRewriteLine("  %n = call i64 @fwrite(ptr %p, i64 1, i64 %l, ptr %f)", 1)
+    assertTrue(rwFw.contains("@__up_w_fwrite("))
+    rwSn = wasmRewriteLine("  %r = tail call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 noundef 32, ptr %fmt, i64 %x)", 2)
+    assertTrue(rwSn.contains("@snprintf(ptr %b, i32 32,"))
+
+    # 5. native_x64: runtime stubs include nan/inf/exp float formatting
+    em = NbX64Emitter("linux")
+    em.emitRuntimeHelpers("main")
+    assertTrue(em.strNanOff > 0)
+    assertTrue(em.strInfOff > 0)
+    assertTrue(em.strExpOff > 0)
+}
