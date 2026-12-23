@@ -22,15 +22,20 @@ declare void @_exit(i32) noreturn
 define internal void @up_sched_deinit(i64 %h) {
 entry:
   %s = call ptr @up_deref(i64 %h, i32 2147483619, i32 0, i32 0)
+  %ep = getelementptr %UpSched, ptr %s, i32 0, i32 2
+  %ev = load ptr, ptr %ep
+  %has_ev = icmp ne ptr %ev, null
+  br i1 %has_ev, label %free_ev, label %chk_fd
+free_ev:
+  call void @free(ptr %ev)
+  store ptr null, ptr %ep
+  br label %chk_fd
+chk_fd:
   %fp = getelementptr %UpSched, ptr %s, i32 0, i32 0
   %fd = load i32, ptr %fp
   %ok = icmp sge i32 %fd, 0
   br i1 %ok, label %cls, label %done
 cls:
-  %ep = getelementptr %UpSched, ptr %s, i32 0, i32 2
-  %ev = load ptr, ptr %ep
-  call void @free(ptr %ev)
-  store ptr null, ptr %ep
   %rc = call i32 @close(i32 %fd)
   store i32 -1, ptr %fp
   br label %done
@@ -58,6 +63,11 @@ entry:
 
 define internal i64 @up_sched_watch_ev(i64 %h, i64 %fd64, i64 %tag, i32 %mask) {
 entry:
+  %bad_lo = icmp slt i64 %fd64, 0
+  %bad_hi = icmp sgt i64 %fd64, 2147483647
+  %bad_fd = or i1 %bad_lo, %bad_hi
+  br i1 %bad_fd, label %done, label %go
+go:
   %s = call ptr @up_deref(i64 %h, i32 2147483619, i32 0, i32 0)
   %epfd = load i32, ptr %s
   %ev = alloca %UpEpollEvent, align 4
@@ -68,6 +78,8 @@ entry:
   %fd = trunc i64 %fd64 to i32
   ; EPOLL_CTL_ADD = 1
   %rc = call i32 @epoll_ctl(i32 %epfd, i32 1, i32 %fd, ptr %ev)
+  br label %done
+done:
   ret i64 %h
 }
 
@@ -87,11 +99,18 @@ entry:
 
 define internal i64 @up_sched_unwatch(i64 %h, i64 %fd64) {
 entry:
+  %bad_lo = icmp slt i64 %fd64, 0
+  %bad_hi = icmp sgt i64 %fd64, 2147483647
+  %bad_fd = or i1 %bad_lo, %bad_hi
+  br i1 %bad_fd, label %done, label %go
+go:
   %s = call ptr @up_deref(i64 %h, i32 2147483619, i32 0, i32 0)
   %epfd = load i32, ptr %s
   %fd = trunc i64 %fd64 to i32
   ; EPOLL_CTL_DEL = 2
   %rc = call i32 @epoll_ctl(i32 %epfd, i32 2, i32 %fd, ptr null)
+  br label %done
+done:
   ret i64 %h
 }
 
@@ -102,7 +121,11 @@ entry:
   %np = getelementptr %UpSched, ptr %s, i32 0, i32 1
   %ep = getelementptr %UpSched, ptr %s, i32 0, i32 2
   %evbuf = load ptr, ptr %ep
-  %tms = trunc i64 %timeout_ms to i32
+  %t_neg = icmp slt i64 %timeout_ms, -1
+  %t_big = icmp sgt i64 %timeout_ms, 2147483647
+  %t0 = select i1 %t_neg, i64 -1, i64 %timeout_ms
+  %t1 = select i1 %t_big, i64 2147483647, i64 %t0
+  %tms = trunc i64 %t1 to i32
   %n = call i32 @epoll_wait(i32 %epfd, ptr %evbuf, i32 64, i32 %tms)
   store i32 %n, ptr %np
   %n64 = sext i32 %n to i64
@@ -448,7 +471,8 @@ rethrow_worker:
   %wem = load ptr, ptr %j10
   %wem_null = icmp eq ptr %wem, null
   %wmsg_src = select i1 %wem_null, ptr @.rt_str_empty, ptr %wem
-  %wmsg_cp = call ptr @up_str_copy_scope(ptr %wmsg_src, i64 -1)
+  %wmsg_len = call i64 @strlen(ptr %wmsg_src)
+  %wmsg_cp = call ptr @up_str_copy_scope(ptr %wmsg_src, i64 %wmsg_len)
   br i1 %wem_null, label %do_wthrow, label %free_wem
 free_wem:
   call void @free(ptr %wem)

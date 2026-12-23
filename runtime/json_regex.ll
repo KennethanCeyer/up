@@ -1105,8 +1105,11 @@ ret_f:
   ret i1 false
 }
 
+@up_g_json_clone_rem = internal thread_local global i64 65536, align 8
+
 define internal ptr @up_json_clone_node(ptr %n) {
 entry:
+  store i64 65536, ptr @up_g_json_clone_rem
   %r = call ptr @up_json_clone_node_d(ptr %n, i32 0)
   ret ptr %r
 }
@@ -1117,7 +1120,14 @@ entry:
   br i1 %null, label %ret_null, label %chk_d
 chk_d:
   %over = icmp sge i32 %depth, 512
-  br i1 %over, label %ret_null_node, label %chk
+  %rem0 = load i64, ptr @up_g_json_clone_rem
+  %no_rem = icmp sle i64 %rem0, 0
+  %stop = or i1 %over, %no_rem
+  br i1 %stop, label %ret_null_node, label %dec_rem
+dec_rem:
+  %rem1 = sub i64 %rem0, 1
+  store i64 %rem1, ptr @up_g_json_clone_rem
+  br label %chk
 ret_null:
   ret ptr null
 ret_null_node:

@@ -1690,7 +1690,7 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
 
     # 0. Tagged union / class union extraction & wrapping
     if cg.tc.isTaggedUnion(srcBase) && dstBase != srcBase {
-        tIdxU = cg.tc.unionMemberIdx(srcBase, dstBase)
+        tIdxU = cg.tc.unionExtractIdx(srcBase, dstBase)
         okU = "false"
         if tIdxU >= 0 {
             tvU = cg.nextTmp()
@@ -1702,13 +1702,22 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
             dstClsU = cg.tc.resolveCls(dstBase)
             if tIdxU < len(uParts) {
                 mTyU = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uParts[tIdxU])))
-                if mTyU != dstClsU && cg.tc.clsIds.has(mTyU) && cg.tc.clsIds.has(dstClsU) {
-                    payU = cg.nextTmp()
-                    clsOk = cg.nextTmp()
-                    okU = cg.nextTmp()
-                    cg.emit(payU + " = extractvalue { i8, i64 } " + v + ", 1")
-                    cg.emit(clsOk + " = call i1 @up_is_handle_type(i64 " + payU + ", i32 " + str(cg.tc.clsIds[dstClsU]) + ")")
-                    cg.emit(okU + " = and i1 " + okU0 + ", " + clsOk)
+                if mTyU != dstClsU && (cg.tc.clsIds.has(mTyU) || cg.tc.interfaceIds.has(mTyU)) {
+                    if cg.tc.interfaceIds.has(dstClsU) {
+                        payU2 = cg.nextTmp()
+                        ifOk = ""
+                        okU = cg.nextTmp()
+                        cg.emit(payU2 + " = extractvalue { i8, i64 } " + v + ", 1")
+                        ifOk = cgeEmitIsInterfaceHandle(cg, payU2, dstClsU)
+                        cg.emit(okU + " = and i1 " + okU0 + ", " + ifOk)
+                    } else if cg.tc.clsIds.has(dstClsU) {
+                        payU = cg.nextTmp()
+                        clsOk = cg.nextTmp()
+                        okU = cg.nextTmp()
+                        cg.emit(payU + " = extractvalue { i8, i64 } " + v + ", 1")
+                        cg.emit(clsOk + " = call i1 @up_is_handle_type(i64 " + payU + ", i32 " + str(cg.tc.clsIds[dstClsU]) + ")")
+                        cg.emit(okU + " = and i1 " + okU0 + ", " + clsOk)
+                    }
                 }
             }
         }
@@ -1743,10 +1752,15 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
         cg.lastType = resTy
         return outU
     }
-    if cg.tc.isClassOnlyUnion(srcBase) && cg.tc.clsIds.has(dstBase) {
-        dstTidU = cg.tc.clsIds[dstBase]
-        okCU = cg.nextTmp()
-        cg.emit(okCU + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTidU) + ")")
+    if cg.tc.isClassOnlyUnion(srcBase) && (cg.tc.clsIds.has(dstBase) || cg.tc.interfaceIds.has(dstBase)) {
+        okCU = ""
+        if cg.tc.interfaceIds.has(dstBase) {
+            okCU = cgeEmitIsInterfaceHandle(cg, v, dstBase)
+        } else {
+            dstTidU = cg.tc.clsIds[dstBase]
+            okCU = cg.nextTmp()
+            cg.emit(okCU + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTidU) + ")")
+        }
         if isSafe {
             outCU = cg.nextTmp()
             cg.emit(outCU + " = select i1 " + okCU + ", i64 " + v + ", i64 0")
@@ -1870,7 +1884,7 @@ func cgeEmitIsExpr(cg: Codegen, n: Node) -> str {
             cg.lastType = "bool"
             return rSame
         }
-        tIdx = cg.tc.unionMemberIdx(srcBase, dstBase)
+        tIdx = cg.tc.unionExtractIdx(srcBase, dstBase)
         if tIdx < 0 {
             cg.lastType = "bool"
             return "false"
@@ -1884,19 +1898,33 @@ func cgeEmitIsExpr(cg: Codegen, n: Node) -> str {
         dstClsIsU = cg.tc.resolveCls(dstBase)
         if tIdx < len(uPartsIs) {
             mTyIs = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(uPartsIs[tIdx])))
-            if mTyIs != dstClsIsU && cg.tc.clsIds.has(mTyIs) && cg.tc.clsIds.has(dstClsIsU) {
-                payIs = cg.nextTmp()
-                clsOkIs = cg.nextTmp()
-                r = cg.nextTmp()
-                cg.emit(payIs + " = extractvalue { i8, i64 } " + v + ", 1")
-                cg.emit(clsOkIs + " = call i1 @up_is_handle_type(i64 " + payIs + ", i32 " + str(cg.tc.clsIds[dstClsIsU]) + ")")
-                cg.emit(r + " = and i1 " + r0 + ", " + clsOkIs)
+            if mTyIs != dstClsIsU && (cg.tc.clsIds.has(mTyIs) || cg.tc.interfaceIds.has(mTyIs)) {
+                if cg.tc.interfaceIds.has(dstClsIsU) {
+                    payIs2 = cg.nextTmp()
+                    ifOkIs = ""
+                    r = cg.nextTmp()
+                    cg.emit(payIs2 + " = extractvalue { i8, i64 } " + v + ", 1")
+                    ifOkIs = cgeEmitIsInterfaceHandle(cg, payIs2, dstClsIsU)
+                    cg.emit(r + " = and i1 " + r0 + ", " + ifOkIs)
+                } else if cg.tc.clsIds.has(dstClsIsU) {
+                    payIs = cg.nextTmp()
+                    clsOkIs = cg.nextTmp()
+                    r = cg.nextTmp()
+                    cg.emit(payIs + " = extractvalue { i8, i64 } " + v + ", 1")
+                    cg.emit(clsOkIs + " = call i1 @up_is_handle_type(i64 " + payIs + ", i32 " + str(cg.tc.clsIds[dstClsIsU]) + ")")
+                    cg.emit(r + " = and i1 " + r0 + ", " + clsOkIs)
+                }
             }
         }
         cg.lastType = "bool"
         return r
     }
-    if cg.tc.isClassOnlyUnion(srcBase) && cg.tc.clsIds.has(dstBase) {
+    if cg.tc.isClassOnlyUnion(srcBase) && (cg.tc.clsIds.has(dstBase) || cg.tc.interfaceIds.has(dstBase)) {
+        if cg.tc.interfaceIds.has(dstBase) {
+            rIfCu = cgeEmitIsInterfaceHandle(cg, v, dstBase)
+            cg.lastType = "bool"
+            return rIfCu
+        }
         dstTid = cg.tc.clsIds[dstBase]
         r = cg.nextTmp()
         cg.emit(r + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")

@@ -1171,8 +1171,10 @@ func cgsEmitWhileStmt(cg: Codegen, n: Node) -> nil {
         cg.loopCleanBase.pop()
         if !cg.terminated {
             cg.emitCleanupsTo(wCleanBase)
-            if iterSc != "" { cg.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
-            cg.emit("br label %" + lc + wHintMd)
+            if !cg.terminated {
+                if iterSc != "" { cg.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
+                cg.emit("br label %" + lc + wHintMd)
+            }
         }
         cg.truncateCleanups(wCleanBase)
         cg.popVarScope()
@@ -1623,8 +1625,10 @@ func cgsEmitForGenericLoop(
     cg.loopCleanBase.pop()
     if !cg.terminated {
         cg.emitCleanupsTo(fCleanBase)
-        if iterSc != "" { cg.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
-        cg.emit("br label %" + ls)
+        if !cg.terminated {
+            if iterSc != "" { cg.emit("call void @up_scope_exit(i32 " + iterSc + ")") }
+            cg.emit("br label %" + ls)
+        }
     }
     cg.truncateCleanups(fCleanBase)
     cg.curScope = prevSc
@@ -1780,72 +1784,76 @@ func cgsEmitControlTailStmt(cg: Codegen, n: Node) -> bool {
     if n.kind == NodeKind.ReturnStmt {
         if n.a < 0 || cg.curRet == "nil" {
             cg.emitCleanupsTo(0)
-            if cg.fnScope != "" {
-                cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
+            if !cg.terminated {
+                if cg.fnScope != "" {
+                    cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
+                }
+                if cg.curTraceFn {
+                    cg.emit("call void @up_dbg_leave()")
+                }
+                if cg.traceMode && cg.curIsMainFn {
+                    cg.emit("call void @u___udb_trace_flush()")
+                }
+                if cg.dapMode && cg.curIsMainFn {
+                    cg.emit("call void @u___udb_dap_finish()")
+                }
+                cg.emit("ret void")
             }
-            if cg.curTraceFn {
-                cg.emit("call void @up_dbg_leave()")
-            }
-            if cg.traceMode && cg.curIsMainFn {
-                cg.emit("call void @u___udb_trace_flush()")
-            }
-            if cg.dapMode && cg.curIsMainFn {
-                cg.emit("call void @u___udb_dap_finish()")
-            }
-            cg.emit("ret void")
         } else {
             rv = cg.emitExpr(n.a)
             rt = cg.lastType
             rv = cg.coerceToType(rv, rt, cg.curRet)
             cg.emitCleanupsTo(0)
-            if cg.fnScope != "" {
-                if cg.isHeapHandle(cg.curRet) {
-                    psc = cg.nextTmp()
-                    cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
-                    cg.emit("call void @up_promote(i64 " + rv + ", i32 " + psc + ")")
-                } else if cg.stripOpt(cg.curRet) == "str" {
-                    psc = cg.nextTmp()
-                    cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
-                    cg.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
-                } else if cg.tc.isTaggedUnion(cg.curRet) {
-                    # Promote str / heap-handle payloads stored inside a returned tagged union before exiting fnScope
-                    uPartsRet = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(cg.curRet)))
-                    uTag = cg.nextTmp()
-                    uPay = cg.nextTmp()
-                    psc = cg.nextTmp()
-                    cg.emit(uTag + " = extractvalue { i8, i64 } " + rv + ", 0")
-                    cg.emit(uPay + " = extractvalue { i8, i64 } " + rv + ", 1")
-                    cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
-                    for ui in range(len(uPartsRet)) {
-                        upT = cg.stripOpt(cg.tc.stripFrozen(uPartsRet[ui]))
-                        if upT == "str" || cg.isHeapHandle(upT) {
-                            lProm = cg.nextLbl("uprom_" + str(ui))
-                            lSkip = cg.nextLbl("uskip_" + str(ui))
-                            isT = cg.nextTmp()
-                            cg.emit(isT + " = icmp eq i8 " + uTag + ", " + str(ui))
-                            cg.emit("br i1 " + isT + ", label %" + lProm + ", label %" + lSkip)
-                            cg.body.append(lProm + ":\n")
-                            if upT == "str" {
-                                spU = cg.nextTmp()
-                                cg.emit(spU + " = inttoptr i64 " + uPay + " to ptr")
-                                cg.emit("call void @up_str_promote(ptr " + spU + ", i32 " + psc + ")")
-                            } else {
-                                cg.emit("call void @up_promote(i64 " + uPay + ", i32 " + psc + ")")
+            if !cg.terminated {
+                if cg.fnScope != "" {
+                    if cg.isHeapHandle(cg.curRet) {
+                        psc = cg.nextTmp()
+                        cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                        cg.emit("call void @up_promote(i64 " + rv + ", i32 " + psc + ")")
+                    } else if cg.stripOpt(cg.curRet) == "str" {
+                        psc = cg.nextTmp()
+                        cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                        cg.emit("call void @up_str_promote(ptr " + rv + ", i32 " + psc + ")")
+                    } else if cg.tc.isTaggedUnion(cg.curRet) {
+                        # Promote str / heap-handle payloads stored inside a returned tagged union before exiting fnScope
+                        uPartsRet = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(cg.curRet)))
+                        uTag = cg.nextTmp()
+                        uPay = cg.nextTmp()
+                        psc = cg.nextTmp()
+                        cg.emit(uTag + " = extractvalue { i8, i64 } " + rv + ", 0")
+                        cg.emit(uPay + " = extractvalue { i8, i64 } " + rv + ", 1")
+                        cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
+                        for ui in range(len(uPartsRet)) {
+                            upT = cg.stripOpt(cg.tc.stripFrozen(uPartsRet[ui]))
+                            if upT == "str" || cg.isHeapHandle(upT) {
+                                lProm = cg.nextLbl("uprom_" + str(ui))
+                                lSkip = cg.nextLbl("uskip_" + str(ui))
+                                isT = cg.nextTmp()
+                                cg.emit(isT + " = icmp eq i8 " + uTag + ", " + str(ui))
+                                cg.emit("br i1 " + isT + ", label %" + lProm + ", label %" + lSkip)
+                                cg.body.append(lProm + ":\n")
+                                if upT == "str" {
+                                    spU = cg.nextTmp()
+                                    cg.emit(spU + " = inttoptr i64 " + uPay + " to ptr")
+                                    cg.emit("call void @up_str_promote(ptr " + spU + ", i32 " + psc + ")")
+                                } else {
+                                    cg.emit("call void @up_promote(i64 " + uPay + ", i32 " + psc + ")")
+                                }
+                                cg.emit("br label %" + lSkip)
+                                cg.body.append(lSkip + ":\n")
                             }
-                            cg.emit("br label %" + lSkip)
-                            cg.body.append(lSkip + ":\n")
                         }
                     }
+                    cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
                 }
-                cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
+                if cg.curTraceFn {
+                    cg.emit("call void @up_dbg_leave()")
+                }
+                if cg.traceMode && cg.curIsMainFn {
+                    cg.emit("call void @u___udb_trace_flush()")
+                }
+                cg.emit("ret " + cg.llvmTy(cg.curRet) + " " + rv)
             }
-            if cg.curTraceFn {
-                cg.emit("call void @up_dbg_leave()")
-            }
-            if cg.traceMode && cg.curIsMainFn {
-                cg.emit("call void @u___udb_trace_flush()")
-            }
-            cg.emit("ret " + cg.llvmTy(cg.curRet) + " " + rv)
         }
         cg.terminated = true
         return true
@@ -1853,18 +1861,22 @@ func cgsEmitControlTailStmt(cg: Codegen, n: Node) -> bool {
     if n.kind == NodeKind.BreakStmt {
         lbBase = cg.loopCleanBase[len(cg.loopCleanBase) - 1]
         cg.emitCleanupsTo(lbBase)
-        lsc = cg.loopScopes[len(cg.loopScopes) - 1]
-        if lsc != "" { cg.emit("call void @up_scope_exit(i32 " + lsc + ")") }
-        cg.emit("br label %" + cg.loopBrk[len(cg.loopBrk) - 1])
+        if !cg.terminated {
+            lsc = cg.loopScopes[len(cg.loopScopes) - 1]
+            if lsc != "" { cg.emit("call void @up_scope_exit(i32 " + lsc + ")") }
+            cg.emit("br label %" + cg.loopBrk[len(cg.loopBrk) - 1])
+        }
         cg.terminated = true
         return true
     }
     if n.kind == NodeKind.ContinueStmt {
         lcBase = cg.loopCleanBase[len(cg.loopCleanBase) - 1]
         cg.emitCleanupsTo(lcBase)
-        lsc = cg.loopScopes[len(cg.loopScopes) - 1]
-        if lsc != "" { cg.emit("call void @up_scope_exit(i32 " + lsc + ")") }
-        cg.emit("br label %" + cg.loopCont[len(cg.loopCont) - 1])
+        if !cg.terminated {
+            lsc = cg.loopScopes[len(cg.loopScopes) - 1]
+            if lsc != "" { cg.emit("call void @up_scope_exit(i32 " + lsc + ")") }
+            cg.emit("br label %" + cg.loopCont[len(cg.loopCont) - 1])
+        }
         cg.terminated = true
         return true
     }
@@ -1992,8 +2004,10 @@ func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
                     }
                     cg.emit("call void @up_try_pop()")
                     cg.emitCleanupsTo(catCleanBase + 1)
-                    cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
-                    cg.emit("br label %" + lFin)
+                    if !cg.terminated {
+                        cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
+                        cg.emit("br label %" + lFin)
+                    }
                 }
                 cg.body.append(lCatExc + ":\n")
                 if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
@@ -2016,8 +2030,10 @@ func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
                 cg.emitBlockStmts(n.b)
                 if !cg.terminated {
                     cg.emitCleanupsTo(catCleanBase)
-                    cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
-                    cg.emit("br label %" + lFin)
+                    if !cg.terminated {
+                        cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
+                        cg.emit("br label %" + lFin)
+                    }
                 }
             }
         } else {
@@ -2070,6 +2086,10 @@ func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
 
 func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
     if n.kind == NodeKind.MultiAssign {
+        for miC in range(len(n.slist)) {
+            if cg.localConstIntVals.has(n.slist[miC]) { cg.localConstIntVals.delete(n.slist[miC]) }
+            if cg.localConstListLen.has(n.slist[miC]) { cg.localConstListLen.delete(n.slist[miC]) }
+        }
         rhs = cg.p.nodes[n.a]
         isDownAllMethod = (rhs.kind == NodeKind.MethodCall && upCanonBuiltin(rhs.s1) == "down_all")
         isDownAllCall = (rhs.kind == NodeKind.Call && upCanonBuiltin(rhs.s1) == "down_all")
@@ -2304,8 +2324,12 @@ func cgsEmitOutWithStmt(cg: Codegen, n: Node) -> nil {
             cg.bindVar(n.s1, ap, rt, wSc)
         }
         isMockClose = baseRt == "Mock"
-        hasClose = isMockClose || (cg.tc.clsIds.has(baseRt) && cg.tc.fnRets.has(baseRt + "__close"))
-        if hasClose {
+        closeKeyW = ""
+        if !isMockClose && cg.tc.clsIds.has(baseRt) {
+            closeKeyW = cg.tc.findClassMethodKey(baseRt, "close")
+        }
+        hasClose = isMockClose || closeKeyW != ""
+        if hasClose && !cg.wasmMode {
             cg.pushCleanup(2, -1, 0, ap, baseRt)
             wjb = cg.nextTmp()
             cg.emit(wjb + " = call ptr @up_try_push()")
@@ -2323,8 +2347,10 @@ func cgsEmitOutWithStmt(cg: Codegen, n: Node) -> nil {
             cg.emitBlockStmts(n.b)
             if !cg.terminated {
                 cg.emitCleanupsTo(wBase)
-                cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
-                cg.emit("br label %" + lWEnd)
+                if !cg.terminated {
+                    cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
+                    cg.emit("br label %" + lWEnd)
+                }
             }
             cg.truncateCleanups(wBase)
             cg.body.append(lWExc + ":\n")
@@ -2340,7 +2366,7 @@ func cgsEmitOutWithStmt(cg: Codegen, n: Node) -> nil {
                 cg.emit("call void @up_mock_reset(ptr " + wcv + ")")
             } else {
                 cg.emit(wcv + " = load i64, ptr " + ap)
-                cg.emit("call void @u_" + baseRt + "__close(i64 " + wcv + ")")
+                cg.emit("call void @u_" + closeKeyW + "(i64 " + wcv + ")")
             }
             cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
             cg.emit("call void @up_throw_error(i64 " + weh + ", i32 " + str(n.line) + ", i32 1)")
@@ -2348,10 +2374,13 @@ func cgsEmitOutWithStmt(cg: Codegen, n: Node) -> nil {
             cg.body.append(lWEnd + ":\n")
             cg.terminated = false
         } else {
+            if hasClose { cg.pushCleanup(2, -1, 0, ap, baseRt) }
             cg.emitBlockStmts(n.b)
             if !cg.terminated {
                 cg.emitCleanupsTo(wBase)
-                cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
+                if !cg.terminated {
+                    cg.emit("call void @up_scope_exit(i32 " + wSc + ")")
+                }
             }
             cg.truncateCleanups(wBase)
         }
@@ -2365,6 +2394,10 @@ func cgsEmitCompound(cg: Codegen, op: int, vt: str, cur: str, rhs: str) -> str {
     r = cg.nextTmp()
     if vt == "str" && op == TokKind.AddAssign {
         cg.emit(r + " = call ptr @up_str_concat(ptr " + cur + ", ptr " + rhs + ")")
+        return r
+    }
+    if vt == "str" && op == TokKind.MulAssign {
+        cg.emit(r + " = call ptr @up_strings_repeat(ptr " + cur + ", i64 " + rhs + ")")
         return r
     }
     if upIsFloatType(vt) {
@@ -2382,7 +2415,8 @@ func cgsEmitCompound(cg: Codegen, op: int, vt: str, cur: str, rhs: str) -> str {
         else if op == TokKind.PowAssign { cg.emit(r + " = call double @up_math_pow(double " + cur + ", double " + rhs + ")") }
         return r
     }
-    isU64C = (cg.stripOpt(cg.tc.stripFrozen(vt)) == "uint64")
+    baseVtC = cg.stripOpt(cg.tc.stripFrozen(vt))
+    isU64C = (baseVtC == "uint64" || baseVtC == "uint")
     if op == TokKind.AddAssign { cg.emit(r + " = add i64 " + cur + ", " + rhs) }
     else if op == TokKind.SubAssign { cg.emit(r + " = sub i64 " + cur + ", " + rhs) }
     else if op == TokKind.MulAssign { cg.emit(r + " = mul i64 " + cur + ", " + rhs) }

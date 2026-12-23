@@ -473,7 +473,7 @@ class TypeChecker {
         if clsName == ifaceName { return true }
         cur = clsName
         steps = 0
-        while cur != "" && steps < 16 {
+        while cur != "" && steps < 64 {
             if this.clsInterfaces.has(cur) {
                 ifls = this.clsInterfaces[cur]
                 for i in range(len(ifls)) {
@@ -557,6 +557,7 @@ class TypeChecker {
             return this.isHashableType(ty)
         }
         if this.interfaceIds.has(bound) {
+            if b == bound { return true }
             if this.clsIds.has(b) {
                 if this.classHasInterface(b, bound) { return true }
                 if this.classStructurallySatisfiesInterface(b, bound) { return true }
@@ -871,6 +872,22 @@ class TypeChecker {
         return -1
     }
 
+    func unionExtractIdx(uName: str, memberTy: str) -> int {
+        idx = this.unionMemberIdx(uName, memberTy)
+        if idx >= 0 { return idx }
+        mb = this.stripOpt(this.stripFrozen(memberTy))
+        mbCls = this.resolveCls(mb)
+        if this.interfaceIds.has(mbCls) {
+            parts = this.unionParts(uName)
+            for i in range(len(parts)) {
+                pbCls = this.resolveCls(this.stripOpt(this.stripFrozen(parts[i])))
+                if this.interfaceIds.has(pbCls) { return i }
+                if this.clsIds.has(pbCls) && (this.classHasInterface(pbCls, mbCls) || this.classStructurallySatisfiesInterface(pbCls, mbCls)) { return i }
+            }
+        }
+        return -1
+    }
+
 
     func checkMatchExhaustiveness(subjT: str, armIds: List<int>, nd: Node) -> nil => tcCheckMatchExhaustiveness(this, subjT, armIds, false, nd)
 
@@ -923,23 +940,31 @@ class TypeChecker {
         if expected == got { return true }
         expOpt = expected.endsWith("?")
         gotOpt = got.endsWith("?")
-        if got == "nil" {
-            return expOpt || expected == "nil"
-        }
-        if gotOpt && !expOpt {
-            return false
-        }
         eBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(expected)))
         gBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(got)))
-        if eBase == gBase { return true }
-        if upIsSimdType(eBase) && upIsSimdType(gBase) { return upCanonSimdType(eBase) == upCanonSimdType(gBase) }
         if this.p.unionTypes.has(eBase) {
+            if got == "nil" {
+                if expOpt { return true }
+                uPartsN = this.p.unionTypes[eBase].split("|")
+                for uni in range(len(uPartsN)) {
+                    if this.typesCompat(uPartsN[uni], "nil") { return true }
+                }
+                return false
+            }
             uParts = this.p.unionTypes[eBase].split("|")
             for ui in range(len(uParts)) {
                 if this.typesCompat(uParts[ui], got) { return true }
             }
             return false
         }
+        if got == "nil" {
+            return expOpt || expected == "nil"
+        }
+        if gotOpt && !expOpt {
+            return false
+        }
+        if eBase == gBase { return true }
+        if upIsSimdType(eBase) && upIsSimdType(gBase) { return upCanonSimdType(eBase) == upCanonSimdType(gBase) }
         if upIsIntType(eBase) && upIsIntType(gBase) { return true }
         if upIsFloatType(eBase) && upIsFloatType(gBase) { return true }
         if eBase == "Ptr" || gBase == "Ptr" { return eBase == gBase }
@@ -949,7 +974,8 @@ class TypeChecker {
         gIsSeq = gBase.startsWith("List<") || gBase.startsWith("Array[") || gBase.startsWith("Span<")
         if eIsSeq || gIsSeq {
             if !eIsSeq || !gIsSeq { return false }
-            if eBase.startsWith("Array[") && gBase.startsWith("Span<") { return false }
+            # Span<T> (%UpSpan) cannot implicitly convert to heap-handle List<T> or Array[T|N]
+            if (eBase.startsWith("Array[") || eBase.startsWith("List<")) && gBase.startsWith("Span<") { return false }
             if eBase.startsWith("Array[") && gBase.startsWith("Array[") {
                 # Fixed-length arrays require identical length N == M
                 eBar = eBase.lastIndexOf("|")
@@ -977,7 +1003,8 @@ class TypeChecker {
                 }
                 return false
             }
-            # Mutable List<T> / Array[T|N] are invariant in element type (prevents List<Dog>->List<Animal> and List<int>->List<Union> heap corruption)
+            # Mutable List<T> / Array[T|N] are invariant in element type (prevents List<Dog>->List<Animal>, List<int>->List<Union>, and List<str>->List<StrSpan> layout corruption)
+            if (this.stripOpt(this.stripFrozen(eEl)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gEl)) == "StrSpan") { return false }
             return this.typesCompat(eEl, gEl) && this.typesCompat(gEl, eEl)
         }
         # Map<K, V> compatibility (invariant in K and V)
@@ -987,6 +1014,8 @@ class TypeChecker {
             gk = this.mapKeyType(gBase)
             ev = this.mapValType(eBase)
             gv = this.mapValType(gBase)
+            if (this.stripOpt(this.stripFrozen(ek)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gk)) == "StrSpan") { return false }
+            if (this.stripOpt(this.stripFrozen(ev)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gv)) == "StrSpan") { return false }
             return this.typesCompat(ek, gk) && this.typesCompat(gk, ek) && this.typesCompat(ev, gv) && this.typesCompat(gv, ev)
         }
         # Set<T> compatibility (invariant in T)
@@ -994,6 +1023,7 @@ class TypeChecker {
             if !eBase.startsWith("Set<") || !gBase.startsWith("Set<") { return false }
             es = this.setElemType(eBase)
             gs = this.setElemType(gBase)
+            if (this.stripOpt(this.stripFrozen(es)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gs)) == "StrSpan") { return false }
             return this.typesCompat(es, gs) && this.typesCompat(gs, es)
         }
         # Wrapper handles: Weak<T>, UpFlow<T>, Side<T> (layout-preserving compatibility)
@@ -1102,7 +1132,7 @@ class TypeChecker {
         if sBase == "bool" && (upIsIntType(dBase) || upIsFloatType(dBase)) { return "convert" }
         if (sBase == "str" && dBase == "StrSpan") || (sBase == "StrSpan" && dBase == "str") { return "identity" }
         if this.p.unionTypes.has(sBase) {
-            if this.unionMemberIdx(sBase, dBase) >= 0 { return "union_extract" }
+            if this.unionExtractIdx(sBase, dBase) >= 0 { return "union_extract" }
             return "invalid"
         }
         if this.p.unionTypes.has(dBase) {

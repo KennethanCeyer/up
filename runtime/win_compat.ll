@@ -281,14 +281,20 @@ not_ready:
 define i32 @open(ptr %path, i32 %flags, i32 %mode) {
 entry:
   %is_w = icmp eq i32 %flags, 577
+  %is_wp = icmp eq i32 %flags, 578
   %is_a = icmp eq i32 %flags, 1089
+  %is_ap = icmp eq i32 %flags, 1090
   %is_rwc = icmp eq i32 %flags, 66
   %is_rw = icmp eq i32 %flags, 2
   %f0 = select i1 %is_w, i32 33537, i32 32768
-  %f1 = select i1 %is_a, i32 33033, i32 %f0
-  %f2 = select i1 %is_rwc, i32 33026, i32 %f1
+  %f0p = select i1 %is_wp, i32 33538, i32 %f0
+  %f1 = select i1 %is_a, i32 33033, i32 %f0p
+  %f1p = select i1 %is_ap, i32 33034, i32 %f1
+  %f2 = select i1 %is_rwc, i32 33026, i32 %f1p
   %wflags = select i1 %is_rw, i32 32770, i32 %f2
-  %need_mode = or i1 %is_w, %is_a
+  %nm0 = or i1 %is_w, %is_wp
+  %nm1 = or i1 %is_a, %is_ap
+  %need_mode = or i1 %nm0, %nm1
   %need_mode2 = or i1 %need_mode, %is_rwc
   %pmode = select i1 %need_mode2, i32 384, i32 0
   %fd = call i32 @_open(ptr %path, i32 %wflags, i32 %pmode)
@@ -1794,7 +1800,9 @@ parse_m_step:
   %mv10 = mul i32 %mv, 10
   %mdig = sub i8 %mc, 48
   %mdig32 = zext i8 %mdig to i32
-  %mvn = add i32 %mv10, %mdig32
+  %mv_cap = icmp sgt i32 %mv, 1000
+  %mvn0 = add i32 %mv10, %mdig32
+  %mvn = select i1 %mv_cap, i32 1001, i32 %mvn0
   %mpn = add i64 %mp, 1
   br label %parse_m_loop
 after_m:
@@ -1830,7 +1838,9 @@ parse_n_step:
   %nv10 = mul i32 %nv, 10
   %ndig = sub i8 %nc, 48
   %ndig32 = zext i8 %ndig to i32
-  %nvn = add i32 %nv10, %ndig32
+  %nv_cap = icmp sgt i32 %nv, 1000
+  %nvn0 = add i32 %nv10, %ndig32
+  %nvn = select i1 %nv_cap, i32 1001, i32 %nvn0
   %npn = add i64 %np, 1
   br label %parse_n_loop
 after_n:

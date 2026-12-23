@@ -105,6 +105,9 @@ entry:
 define internal i1 @up_net_set_timeout(i64 %fd64, i64 %read_ms, i64 %write_ms) {
 entry:
   %fd = call i32 @up_net_safe_fd32(i64 %fd64)
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %fail, label %init
+init:
   %tv = alloca %UpTimeval, align 8
   %sp = getelementptr %UpTimeval, ptr %tv, i32 0, i32 0
   %up = getelementptr %UpTimeval, ptr %tv, i32 0, i32 1
@@ -117,7 +120,8 @@ set_r:
   store i64 %rs, ptr %sp
   store i64 %rus, ptr %up
   %rc1 = call i32 @setsockopt(i32 %fd, i32 1, i32 20, ptr %tv, i32 16)
-  br label %chk_w
+  %r_ok = icmp eq i32 %rc1, 0
+  br i1 %r_ok, label %chk_w, label %fail
 chk_w:
   %has_w = icmp sge i64 %write_ms, 0
   br i1 %has_w, label %set_w, label %done
@@ -128,7 +132,10 @@ set_w:
   store i64 %ws, ptr %sp
   store i64 %wus, ptr %up
   %rc2 = call i32 @setsockopt(i32 %fd, i32 1, i32 21, ptr %tv, i32 16)
-  br label %done
+  %w_ok = icmp eq i32 %rc2, 0
+  br i1 %w_ok, label %done, label %fail
+fail:
+  ret i1 false
 done:
   ret i1 true
 }
@@ -305,6 +312,11 @@ emp:
 define internal i64 @up_net_connect(ptr %host, i64 %port) {
 entry:
   call void @up_net_ignore_sigpipe()
+  %p_lo = icmp sle i64 %port, 0
+  %p_hi = icmp sgt i64 %port, 65535
+  %p_bad = or i1 %p_lo, %p_hi
+  br i1 %p_bad, label %err_ret, label %mk_sock
+mk_sock:
   %fd = call i32 @socket(i32 2, i32 1, i32 0)
   %sbad = icmp slt i32 %fd, 0
   br i1 %sbad, label %err_ret, label %do_conn
@@ -810,10 +822,12 @@ fail:
 ; Copy last raw rx buffer bytes (populated when ws_echo_fd returns -3 for fallback)
 define internal ptr @up_net_last_read_buf() {
 entry:
-  %n = load i64, ptr @up_g_net_last_rc
-  %pos = icmp sgt i64 %n, 0
+  %n0 = load i64, ptr @up_g_net_last_rc
+  %pos = icmp sgt i64 %n0, 0
   br i1 %pos, label %cp_blk, label %ret_emp
 cp_blk:
+  %too_big = icmp ugt i64 %n0, 131072
+  %n = select i1 %too_big, i64 131072, i64 %n0
   %s = call ptr @up_str_alloc(i64 %n)
   %cp = call ptr @memcpy(ptr %s, ptr @up_g_net_rx_buf, i64 %n)
   ret ptr %s
@@ -2156,8 +2170,11 @@ fail:
 
 define internal i64 @up_aio_loop_event_tag(i64 %lid, i64 %idx) inlinehint {
 entry:
+  %lp = call ptr @up_nh_lookup(i64 %lid, i64 1)
+  %z = icmp eq ptr %lp, null
   %oob = icmp uge i64 %idx, 512
-  br i1 %oob, label %ret0, label %ok
+  %bad = or i1 %z, %oob
+  br i1 %bad, label %ret0, label %ok
 ret0:
   ret i64 0
 ok:
@@ -2169,8 +2186,11 @@ ok:
 
 define internal i64 @up_aio_loop_event_flags(i64 %lid, i64 %idx) inlinehint {
 entry:
+  %lp = call ptr @up_nh_lookup(i64 %lid, i64 1)
+  %z = icmp eq ptr %lp, null
   %oob = icmp uge i64 %idx, 512
-  br i1 %oob, label %ret0, label %ok
+  %bad = or i1 %z, %oob
+  br i1 %bad, label %ret0, label %ok
 ret0:
   ret i64 0
 ok:

@@ -528,7 +528,9 @@ define internal ptr @up_ptr_read_utf16_n(i64 %src_addr, i64 %units) {
 entry:
   %z = icmp eq i64 %src_addr, 0
   %zl = icmp sle i64 %units, 0
-  %bad = or i1 %z, %zl
+  %zh = icmp sgt i64 %units, 67108864
+  %bad0 = or i1 %z, %zl
+  %bad = or i1 %bad0, %zh
   br i1 %bad, label %ret_empty, label %start
 ret_empty:
   %e = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
@@ -538,7 +540,8 @@ start:
   %cap0 = mul i64 %units, 4
   %cap = add i64 %cap0, 4
   %buf = call ptr @malloc(i64 %cap)
-  br label %loop
+  %bn = icmp eq ptr %buf, null
+  br i1 %bn, label %ret_empty, label %loop
 loop:
   %i = phi i64 [ 0, %start ], [ %i_next, %cont ]
   %o = phi i64 [ 0, %start ], [ %o_next, %cont ]

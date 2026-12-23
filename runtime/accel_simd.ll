@@ -1453,7 +1453,7 @@ entry:
   %z = or i1 %z1, %z2
   br i1 %z, label %dim_err, label %chk_dims
 dim_err:
-  call void @up_fail(ptr @.accel_err_dim, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.accel_err_dim, i32 %line, i32 %col)
   unreachable
 chk_dims:
   %a_rows = load ptr, ptr %pa
@@ -1467,7 +1467,37 @@ chk_dims:
   %ka = load i64, ptr %ka_p
   %n = load i64, ptr %n_p
   %k_ok = icmp eq i64 %ka, %kb
-  br i1 %k_ok, label %alloc_out, label %dim_err
+  br i1 %k_ok, label %chk_a_rows, label %dim_err
+chk_a_rows:
+  %va_i = phi i64 [ 1, %chk_dims ], [ %va_next, %chk_a_next ]
+  %va_done = icmp uge i64 %va_i, %m
+  br i1 %va_done, label %chk_b_rows, label %chk_a_body
+chk_a_body:
+  %va_ep = getelementptr i64, ptr %a_rows, i64 %va_i
+  %va_h = load i64, ptr %va_ep
+  %va_p = call ptr @up_deref(i64 %va_h, i32 2147483647, i32 %line, i32 %col)
+  %va_lp = getelementptr %UpList, ptr %va_p, i32 0, i32 1
+  %va_len = load i64, ptr %va_lp
+  %va_ok = icmp eq i64 %va_len, %ka
+  br i1 %va_ok, label %chk_a_next, label %dim_err
+chk_a_next:
+  %va_next = add i64 %va_i, 1
+  br label %chk_a_rows
+chk_b_rows:
+  %vb_i = phi i64 [ 1, %chk_a_rows ], [ %vb_next, %chk_b_next ]
+  %vb_done = icmp uge i64 %vb_i, %kb
+  br i1 %vb_done, label %alloc_out, label %chk_b_body
+chk_b_body:
+  %vbr_ep = getelementptr i64, ptr %b_rows, i64 %vb_i
+  %vbr_h = load i64, ptr %vbr_ep
+  %vbr_p = call ptr @up_deref(i64 %vbr_h, i32 2147483647, i32 %line, i32 %col)
+  %vbr_lp = getelementptr %UpList, ptr %vbr_p, i32 0, i32 1
+  %vbr_len = load i64, ptr %vbr_lp
+  %vbr_ok = icmp eq i64 %vbr_len, %n
+  br i1 %vbr_ok, label %chk_b_next, label %dim_err
+chk_b_next:
+  %vb_next = add i64 %vb_i, 1
+  br label %chk_b_rows
 alloc_out:
   %sc = call i32 @up_scope_current()
   %out_h = call i64 @up_list_new(i32 %sc, i64 %m, i64 8, i8 1, i32 %line, i32 %col)

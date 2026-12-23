@@ -1112,6 +1112,7 @@ entry:
   %skip = or i1 %bad_fd, %null_d
   br i1 %skip, label %done, label %go
 go:
+  call void @up_net_ignore_sigpipe()
   %len = call i64 @up_str_len(ptr %data)
   %w = call i64 @write(i32 %fd, ptr %data, i64 %len)
   br label %done

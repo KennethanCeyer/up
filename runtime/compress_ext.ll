@@ -4352,7 +4352,7 @@ define internal fastcc noundef i32 @up_comp2_int_lzw_decompress_raw(ptr nocaptur
   br label %65
 
 63:                                               ; preds = %58
-  %64 = icmp sgt i32 %44, %52
+  %64 = icmp sge i32 %44, %52
   br i1 %64, label %122, label %65
 
 65:                                               ; preds = %63, %62
@@ -4369,7 +4369,7 @@ define internal fastcc noundef i32 @up_comp2_int_lzw_decompress_raw(ptr nocaptur
   br i1 %73, label %74, label %86
 
 74:                                               ; preds = %68
-  %75 = icmp eq i64 %70, 4096
+  %75 = icmp uge i64 %70, 4095
   br i1 %75, label %122, label %76
 
 76:                                               ; preds = %74
@@ -5442,7 +5442,10 @@ define internal fastcc i32 @up_comp2_int_snappy_decompress_raw(ptr nocapture nou
   br i1 %18, label %20, label %5
 
 20:                                               ; preds = %10
-  %21 = tail call fastcc i32 @up_comp2_int_db_reserve(ptr noundef %2, i64 noundef %17)
+  %sn_cap_in0 = shl i64 %1, 6
+  %sn_cap_in = tail call i64 @llvm.umax.i64(i64 %sn_cap_in0, i64 65536)
+  %sn_init_res = tail call i64 @llvm.umin.i64(i64 %17, i64 %sn_cap_in)
+  %21 = tail call fastcc i32 @up_comp2_int_db_reserve(ptr noundef %2, i64 noundef %sn_init_res)
   %22 = icmp eq i32 %21, 0
   br i1 %22, label %143, label %23
 

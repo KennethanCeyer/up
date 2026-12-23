@@ -10080,16 +10080,24 @@ define internal i64 @up_serde_xlsx_write_sheet(ptr noundef %0, i64 noundef %1) u
 
 ; Function Attrs: nounwind optsize
 define internal fastcc noundef i32 @up_serde_int_sb_res(ptr nocapture noundef %0, i64 noundef %1) unnamed_addr {
+  %cap_add_bad = icmp ugt i64 %1, 268435456
+  br i1 %cap_add_bad, label %sb_oom_ret, label %sb_ok_add
+sb_oom_ret:
+  ret i32 0
+sb_ok_add:
   %3 = getelementptr inbounds %serde_UpSerdeSB, ptr %0, i64 0, i32 1
   %4 = load i64, ptr %3, align 8
   %5 = add i64 %1, 1
   %6 = add i64 %5, %4
+  %cap_tot_bad = icmp ugt i64 %6, 268435456
+  br i1 %cap_tot_bad, label %sb_oom_ret, label %sb_chk_cap
+sb_chk_cap:
   %7 = getelementptr inbounds %serde_UpSerdeSB, ptr %0, i64 0, i32 2
   %8 = load i64, ptr %7, align 8
   %9 = icmp ugt i64 %6, %8
   br i1 %9, label %10, label %23
 
-10:                                               ; preds = %2
+10:                                               ; preds = %sb_chk_cap
   %11 = icmp eq i64 %8, 0
   %12 = shl i64 %8, 1
   %13 = select i1 %11, i64 128, i64 %12
@@ -10112,8 +10120,8 @@ define internal fastcc noundef i32 @up_serde_int_sb_res(ptr nocapture noundef %0
   store i64 %15, ptr %7, align 8
   br label %23
 
-23:                                               ; preds = %22, %18, %2
-  %24 = phi i32 [ 1, %2 ], [ 1, %22 ], [ 0, %18 ]
+23:                                               ; preds = %22, %18, %sb_chk_cap
+  %24 = phi i32 [ 1, %sb_chk_cap ], [ 1, %22 ], [ 0, %18 ]
   ret i32 %24
 }
 
@@ -11207,7 +11215,7 @@ yd_enter:
 60:                                               ; preds = %56
   %61 = tail call noalias ptr @malloc(i64 noundef %52)
   %62 = icmp eq ptr %61, null
-  br i1 %62, label %67, label %63
+  br i1 %62, label %72, label %63
 
 63:                                               ; preds = %60
   %64 = add i64 %52, -1

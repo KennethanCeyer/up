@@ -537,6 +537,11 @@ func bcCheckLoopStmt(bc: BorrowChecker, n: Node) -> bool {
                 bc.flowState[pv] = 0
             }
         }
+        # Conservatively retain pre-existing outer drops & freezes from loop body (prevents post-loop UAF)
+        for giW in range(len(snapDrop)) {
+            if giW < len(bc.droppedGrp) && bc.droppedGrp[giW] != 0 { snapDrop[giW] = 1 }
+            if giW < len(bc.frozenGrp) && bc.frozenGrp[giW] != 0 { snapFrz[giW] = 1 }
+        }
         bc.restoreIntList(bc.droppedGrp, snapDrop)
         bc.restoreIntList(bc.frozenGrp, snapFrz)
         bc.loopConds.pop()
@@ -604,6 +609,11 @@ func bcCheckLoopStmt(bc: BorrowChecker, n: Node) -> bool {
             if bc.flowState.has(pv) && bc.flowState[pv] == 1 {
                 bc.flowState[pv] = 0
             }
+        }
+        # Conservatively retain pre-existing outer drops & freezes from for-loop body (prevents post-loop UAF)
+        for giF in range(len(snapDrop)) {
+            if giF < len(bc.droppedGrp) && bc.droppedGrp[giF] != 0 { snapDrop[giF] = 1 }
+            if giF < len(bc.frozenGrp) && bc.frozenGrp[giF] != 0 { snapFrz[giF] = 1 }
         }
         bc.restoreIntList(bc.droppedGrp, snapDrop)
         bc.restoreIntList(bc.frozenGrp, snapFrz)
@@ -810,7 +820,11 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
         catchFlow = List<int>()
         catchAliases = Map<str, List<int>>()
         if n.b >= 0 {
-            # A throw inside try may happen before any down or alias overwrite; restore preFlow and join pre+try aliases
+            # A throw inside try may happen after a drop/freeze or before any down; merge pre+try drops/freezes/aliases
+            for giTc in range(len(snapDrop)) {
+                if giTc < len(tryDrop) && tryDrop[giTc] != 0 { bc.droppedGrp[giTc] = 1 }
+                if giTc < len(tryFrz) && tryFrz[giTc] != 0 { bc.frozenGrp[giTc] = 1 }
+            }
             for pi in range(len(preVars)) {
                 pv = preVars[pi]
                 if preFlow[pi] >= 0 { bc.flowState[pv] = preFlow[pi] }
@@ -884,6 +898,12 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
                     }
                 }
             }
+        } else {
+            # Merge try drops/freezes into post-try / finally state even when there is no catch block
+            for giTf in range(len(snapDrop)) {
+                if giTf < len(tryDrop) && tryDrop[giTf] != 0 { bc.droppedGrp[giTf] = 1 }
+                if giTf < len(tryFrz) && tryFrz[giTf] != 0 { bc.frozenGrp[giTf] = 1 }
+            }
         }
         if n.c >= 0 {
             bc.outNodes.pop()
@@ -921,14 +941,30 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
                 bc.bindVar(n.slist[i], vt)
             }
         } else {
-            for i in range(len(n.slist)) { bc.bindVar(n.slist[i], "int") }
+            rhsT = bc.inferExprTy(n.a)
+            tElems = List<str>()
+            if bc.tc.isTupleType(rhsT) { tElems = bc.tc.tupleElemTypes(rhsT) }
+            for i in range(len(n.slist)) {
+                vtM = "int"
+                if i < len(tElems) { vtM = tElems[i] }
+                bc.bindVar(n.slist[i], vtM)
+                if rhs.kind == NodeKind.TupleLit && i < len(rhs.kids) {
+                    tkNode = bc.p.nodes[rhs.kids[i]]
+                    if tkNode.kind == NodeKind.Ident {
+                        bc.copyAliasSet(n.slist[i], tkNode.s1)
+                    } else {
+                        tkPath = bc.resolveOwnerPath(rhs.kids[i])
+                        if tkPath != "" { bc.setAliasFromGroups(n.slist[i], bc.getPathGroups(tkPath)) }
+                    }
+                }
+            }
         }
         return
     }
     if n.kind == NodeKind.WithStmt {
         rt = bc.checkExpr(n.a, false)
         baseT = bc.tc.stripOpt(bc.tc.stripFrozen(rt))
-        if bc.tc.clsIds.has(baseT) && !bc.tc.fnRets.has(baseT + "__close") {
+        if bc.tc.clsIds.has(baseT) && bc.tc.findClassMethodKey(baseT, "close") == "" {
             bc.errs.push("compile error [E_WITH_NO_CLOSE] at line " + str(n.line) + ": class '" + baseT + "' used in with statement must define a close() method (hint: add 'func close()' to class " + baseT + ")")
         }
         bc.pushScope()

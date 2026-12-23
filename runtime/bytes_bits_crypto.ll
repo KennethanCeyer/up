@@ -1031,7 +1031,21 @@ fill:
   %ok = icmp sge i32 %fd, 0
   br i1 %ok, label %rd, label %done
 rd:
-  %got = call i64 @read(i32 %fd, ptr %d, i64 %n)
+  br label %rd_loop
+rd_loop:
+  %off = phi i64 [ 0, %rd ], [ %off_n, %rd_cont ]
+  %rd_done = icmp sge i64 %off, %n
+  br i1 %rd_done, label %rd_close, label %rd_step
+rd_step:
+  %rem = sub i64 %n, %off
+  %dst_p = getelementptr i8, ptr %d, i64 %off
+  %got = call i64 @read(i32 %fd, ptr %dst_p, i64 %rem)
+  %got_ok = icmp sgt i64 %got, 0
+  br i1 %got_ok, label %rd_cont, label %rd_close
+rd_cont:
+  %off_n = add i64 %off, %got
+  br label %rd_loop
+rd_close:
   %cl = call i32 @close(i32 %fd)
   br label %done
 done:

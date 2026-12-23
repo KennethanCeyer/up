@@ -1979,14 +1979,25 @@ ret0:
   ret i64 0
 }
 
-define internal i64 @up_dynlib_call0(i64 %h, i64 %fn_addr) alwaysinline {
+define internal void @up_dynlib_check_live(i64 %h, i64 %fn_addr) alwaysinline {
 entry:
   %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
+  br i1 %z, label %err, label %chk_h
+chk_h:
+  %p = call ptr @up_deref(i64 %h, i32 2147483627, i32 0, i32 0)
+  %dl = load ptr, ptr %p
+  %dln = icmp eq ptr %dl, null
+  br i1 %dln, label %err, label %ok
 err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.std_err_dlsym, i32 0, i32 0)
   unreachable
-do_call:
+ok:
+  ret void
+}
+
+define internal i64 @up_dynlib_call0(i64 %h, i64 %fn_addr) alwaysinline {
+entry:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn()
   ret i64 %r
@@ -1994,12 +2005,7 @@ do_call:
 
 define internal i64 @up_dynlib_call1(i64 %h, i64 %fn_addr, i64 %a1) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(i64 %a1)
   ret i64 %r
@@ -2007,12 +2013,7 @@ do_call:
 
 define internal i64 @up_dynlib_call2(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(i64 %a1, i64 %a2)
   ret i64 %r
@@ -2020,12 +2021,7 @@ do_call:
 
 define internal i64 @up_dynlib_call3(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2, i64 %a3) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(i64 %a1, i64 %a2, i64 %a3)
   ret i64 %r
@@ -2033,12 +2029,7 @@ do_call:
 
 define internal i64 @up_dynlib_call_str1(i64 %h, i64 %fn_addr, ptr %s) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(ptr %s)
   ret i64 %r
@@ -2046,12 +2037,7 @@ do_call:
 
 define internal double @up_dynlib_call_f64_1(i64 %h, i64 %fn_addr, double %x) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call double %fn(double %x)
   ret double %r
@@ -2059,12 +2045,7 @@ do_call:
 
 define internal i64 @up_dynlib_call4(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2, i64 %a3, i64 %a4) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(i64 %a1, i64 %a2, i64 %a3, i64 %a4)
   ret i64 %r
@@ -2072,12 +2053,7 @@ do_call:
 
 define internal i64 @up_dynlib_call_str2(i64 %h, i64 %fn_addr, ptr %s1, ptr %s2) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(ptr %s1, ptr %s2)
   ret i64 %r
@@ -2085,12 +2061,7 @@ do_call:
 
 define internal i64 @up_dynlib_call_i64_str1(i64 %h, i64 %fn_addr, i64 %a1, ptr %s1) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(i64 %a1, ptr %s1)
   ret i64 %r
@@ -2098,12 +2069,7 @@ do_call:
 
 define internal i64 @up_dynlib_call_i64_2_str1(i64 %h, i64 %fn_addr, i64 %a1, i64 %a2, ptr %s1) alwaysinline {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %r = call i64 %fn(i64 %a1, i64 %a2, ptr %s1)
   ret i64 %r
@@ -2124,12 +2090,7 @@ copy:
 
 define internal ptr @up_dynlib_call0_str(i64 %h, i64 %fn_addr) {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %raw = call ptr %fn()
   %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
@@ -2138,12 +2099,7 @@ do_call:
 
 define internal ptr @up_dynlib_call1_str(i64 %h, i64 %fn_addr, i64 %a1) {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %raw = call ptr %fn(i64 %a1)
   %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
@@ -2152,12 +2108,7 @@ do_call:
 
 define internal ptr @up_dynlib_call_str1_str(i64 %h, i64 %fn_addr, ptr %s1) {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %raw = call ptr %fn(ptr %s1)
   %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
@@ -2166,12 +2117,7 @@ do_call:
 
 define internal ptr @up_dynlib_call_str2_str(i64 %h, i64 %fn_addr, ptr %s1, ptr %s2) {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %raw = call ptr %fn(ptr %s1, ptr %s2)
   %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
@@ -2180,12 +2126,7 @@ do_call:
 
 define internal ptr @up_dynlib_call_i64_str1_str(i64 %h, i64 %fn_addr, i64 %a1, ptr %s1) {
 entry:
-  %z = icmp eq i64 %fn_addr, 0
-  br i1 %z, label %err, label %do_call
-err:
-  call void @up_fail(ptr @.std_err_dlsym, i32 0, i32 0)
-  unreachable
-do_call:
+  call void @up_dynlib_check_live(i64 %h, i64 %fn_addr)
   %fn = inttoptr i64 %fn_addr to ptr
   %raw = call ptr %fn(i64 %a1, ptr %s1)
   %out = call ptr @up_dynlib_copy_cstr(ptr %raw)
