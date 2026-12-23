@@ -1,0 +1,540 @@
+# Aggressive Deep Adversarial Hardening Matrix v3 (`up` compiler + LLVM runtime)
+# Attacks:
+#   1. Syntax, Lexer & Parser: left-deep expression chain stack overflow (>512 binary/postfix/pipe/elvis),
+#      @embed/@embedBytes project-root escape & ancestor symlink blocking, nested backtick template braces,
+#      ambiguous/malformed grammar stress.
+#   2. Stack/Buffer/Integer Overflow & Memory Safety:
+#      range(INT64_MAX-5, INT64_MAX, 10) wrap-around infinite loop, range step=0 catchable throw,
+#      uint64 //= unsigned division & div-by-0, m["a"] += 2 compound map assign,
+#      @up_ord truncated UTF-8 heap over-read, @up_stacktrace exact-length no-heap-disclosure,
+#      Span<TaggedUnion> <-> List<TaggedUnion> 16-byte stride roundtrip, List<T> -> Array[T|N] length validation,
+#      optional List/Span safe casts, JSON object push* type-confusion & stringify depth recovery,
+#      XLSX sparse cell column bomb (ZZZZZZZ1), side re-entrant self-resume, frozen Map catchable throws.
+#   3. Types, Boxing/Unboxing, Inheritance, Generics, Records, Unions & Borrow Holes:
+#      nil vs T? ABI layout mismatch in fn types & virtual/interface overrides,
+#      structural interface satisfaction (transitive super-interfaces & StrSpan/str ABI check),
+#      multiple concrete base classes, interface-before-base-class, interface:concrete-class,
+#      subclass field shadowing, cyclic @c.struct by-value containment,
+#      generic Sub<T> : Base<T> uninstantiated superclass inheritance,
+#      invariant List/Map/Set integer-width checks (int vs uint64/byte),
+#      optional record nil cast check, optional presence flag on u as int? and optInt ?: optInt2,
+#      borrow holes: with r { drop r }, Tuple/Map/Set UpFlow move double-down, Set<StrSpan>/Map<StrSpan,V>.
+#   4. Impure Environment (DB/UpQuery, Crypto, FS, Process, Sockets/HTTP):
+#      UpQuery List<str> & List<Class> live UAF prevention on source.clear(),
+#      AEAD embedded-NUL nonce open/verify consistency,
+#      file.readAll/tryReadAll/readBytes/readBytesRange on directory (/tmp) without OOM/FD leak,
+#      child process SIGPIPE-safe write after exit, huge readStdout clamp, post-wait kill() safety,
+#      socket bind/EADDRINUSE/ECONNREFUSED/malformed HTTP non-HTTP/ status line handling.
+
+import file
+import os
+import io
+import crypto
+import json
+import compress
+import xlsx
+import net
+import tcp
+import http
+import process
+import bytes
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+
+type V3TagUnion = int | str
+
+class V3Box<T> {
+    val: T
+    func getVal() -> T { return this.val }
+}
+
+class V3SubBox<T> : V3Box<T> {
+    extra: int
+    func getBoth() -> int { return this.extra }
+}
+
+interface V3IfaceA {
+    func tagA() -> int
+}
+
+class V3BaseC {
+    baseVal: int
+    func getBase() -> int { return this.baseVal }
+}
+
+# Interface listed before concrete base class must preserve concrete base class inheritance
+class V3IfaceFirst : V3IfaceA, V3BaseC {
+    func tagA() -> int { return this.baseVal + 1 }
+}
+
+class V3Item {
+    id: int
+    label: str
+}
+
+func v3CheckPipeline(src: str) -> str {
+    lr = lexFileWithDiags(src, "v3_adv.up", 1, 1, 0)
+    if len(lr.diags) > 0 { return "LEX:" + lr.diags[0].code + ":" + lr.diags[0].msg }
+    p = Parser(lr.toks)
+    p.sources["v3_adv.up"] = src
+    p.parseProgram()
+    if len(p.diags) > 0 { return "PARSE:" + p.diags[0].code + ":" + p.diags[0].msg }
+    if len(p.errs) > 0 { return "PARSE:" + p.errs[0] }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.diags) > 0 { return "TYPE:" + tc.diags[0].code + ":" + tc.diags[0].msg }
+    if len(tc.errs) > 0 { return "TYPE:" + tc.errs[0] }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 { return "BORROW:" + bc.errs[0] }
+    return "OK"
+}
+
+func v3FreezeMapHidden(m: Map<str, int>) -> nil {
+    _ = freeze(m)
+}
+
+func v3StackHelper(depth: int) -> str {
+    if depth <= 0 { return stacktrace() }
+    return v3StackHelper(depth - 1)
+}
+
+func v3MalformedHttpServer(listenFd: int) -> int {
+    cfd = net.accept(listenFd)
+    if cfd >= 0 {
+        _ = net.readBytesFd(cfd, 1024)
+        _ = net.writeBytesFd(cfd, bytes.fromStr("GARBAGE 200 OK\r\nContent-Length: 2\r\n\r\nhi"))
+        _ = net.closeFd(cfd)
+    }
+    return 1
+}
+
+side func v3SelfResumeSide(box: List<Side<int>>) -> int {
+    down 11
+    if len(box) > 0 {
+        # Re-entrant self-resume must throw catchably instead of corrupting active stack
+        _ = box[0].next()
+    }
+    return 99
+}
+
+test "adversarial v3 syntax: left-deep AST chain caps, @embed root containment, nested backtick interp" {
+    # 1. Left-deep binary, logical, pipe, elvis, and postfix chains (>512) rejected cleanly without SIGSEGV
+    sbAdd = StrBuf()
+    sbAdd.append("func main() { x = 1")
+    for i in range(600) { sbAdd.append(" + 1") }
+    sbAdd.append(" }\n")
+    rAdd = v3CheckPipeline(sbAdd.str())
+    assertTrue(rAdd.startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbOr = StrBuf()
+    sbOr.append("func main() { x = true")
+    for i in range(600) { sbOr.append(" || false") }
+    sbOr.append(" }\n")
+    assertTrue(v3CheckPipeline(sbOr.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbAnd = StrBuf()
+    sbAnd.append("func main() { x = true")
+    for i in range(600) { sbAnd.append(" && true") }
+    sbAnd.append(" }\n")
+    assertTrue(v3CheckPipeline(sbAnd.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbBit = StrBuf()
+    sbBit.append("func main() { x = 1")
+    for i in range(600) { sbBit.append(" | 1") }
+    sbBit.append(" }\n")
+    assertTrue(v3CheckPipeline(sbBit.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbXor = StrBuf()
+    sbXor.append("func main() { x = 1")
+    for i in range(600) { sbXor.append(" ^ 1") }
+    sbXor.append(" }\n")
+    assertTrue(v3CheckPipeline(sbXor.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbBAnd = StrBuf()
+    sbBAnd.append("func main() { x = 1")
+    for i in range(600) { sbBAnd.append(" & 1") }
+    sbBAnd.append(" }\n")
+    assertTrue(v3CheckPipeline(sbBAnd.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbEq = StrBuf()
+    sbEq.append("func main() { x = true")
+    for i in range(600) { sbEq.append(" == true") }
+    sbEq.append(" }\n")
+    assertTrue(v3CheckPipeline(sbEq.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbRel = StrBuf()
+    sbRel.append("func main() { x = 1")
+    for i in range(600) { sbRel.append(" < 2") }
+    sbRel.append(" }\n")
+    assertTrue(v3CheckPipeline(sbRel.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbSh = StrBuf()
+    sbSh.append("func main() { x = 1")
+    for i in range(600) { sbSh.append(" << 0") }
+    sbSh.append(" }\n")
+    assertTrue(v3CheckPipeline(sbSh.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbMul = StrBuf()
+    sbMul.append("func main() { x = 1")
+    for i in range(600) { sbMul.append(" * 1") }
+    sbMul.append(" }\n")
+    assertTrue(v3CheckPipeline(sbMul.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbElv = StrBuf()
+    sbElv.append("func main() { a: int? = nil; x = a")
+    for i in range(600) { sbElv.append(" ?: a") }
+    sbElv.append(" }\n")
+    assertTrue(v3CheckPipeline(sbElv.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbPipe = StrBuf()
+    sbPipe.append("func id(x: int) -> int { return x }\nfunc main() { x = 1")
+    for i in range(600) { sbPipe.append(" |> id") }
+    sbPipe.append(" }\n")
+    assertTrue(v3CheckPipeline(sbPipe.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    sbPf = StrBuf()
+    sbPf.append("class N { next: N? }\nfunc main() { a = N(nil); x = a")
+    for i in range(600) { sbPf.append(".next") }
+    sbPf.append(" }\n")
+    assertTrue(v3CheckPipeline(sbPf.str()).startsWith("PARSE:E_NESTING_LIMIT"))
+
+    # 2. @embed / @embedBytes cannot escape project root via relative traversal
+    rEsc1 = v3CheckPipeline("func main() { s = @embed(\"../../README.md\") }\n")
+    assertTrue(rEsc1.startsWith("PARSE:E_EMBED_NOT_FOUND"))
+    rEsc2 = v3CheckPipeline("func main() { b = @embedBytes(\"../../../etc/hosts\") }\n")
+    assertTrue(rEsc2.startsWith("PARSE:E_EMBED_NOT_FOUND"))
+    rNul = v3CheckPipeline("func main() { s = @embed(\"LICENSE\\0.txt\") }\n")
+    assertTrue(rNul.startsWith("PARSE:E_EMBED_NOT_FOUND"))
+
+    # 3. Template string interpolation brace scanner handles nested backtick strings with `}`
+    nestedTpl = ```val={`}`}```
+    assertEq(nestedTpl, "val=}")
+}
+
+test "adversarial v3 overflow, bounds, codecs & memory safety: range wrap, u64 //=, map +=, ord, stacktrace, Span<Union>, JSON, XLSX, side, frozen Map" {
+    # 1. for i in range(INT64_MAX - 5, INT64_MAX, 10) must not wrap negative and infinite-loop
+    posHits = 0
+    for i in range(9223372036854775802, 9223372036854775807, 10) {
+        posHits += 1
+        assertEq(i, 9223372036854775802)
+    }
+    assertEq(posHits, 1)
+
+    negHits = 0
+    for i in range(-9223372036854775803, -9223372036854775808, -10) {
+        negHits += 1
+        assertEq(i, -9223372036854775803)
+    }
+    assertEq(negHits, 1)
+
+    step0Caught = false
+    try {
+        for i in range(0, 10, 0) { _ = i }
+    } catch e {
+        step0Caught = true
+    }
+    assertTrue(step0Caught)
+
+    # 2. uint64 //= unsigned division & div-by-0 throw
+    u64v = "18446744073709551615" as uint64
+    u64v //= (2 as uint64)
+    assertEq(str(u64v), "9223372036854775807")
+    u64ZeroCaught = false
+    try {
+        u64v //= (0 as uint64)
+    } catch e {
+        u64ZeroCaught = true
+    }
+    assertTrue(u64ZeroCaught)
+
+    # 3. Compound map index assignment (previously wrong @up_gmap_get arity LLVM crash)
+    mc = {"a": 10, "b": 20}
+    mc["a"] += 5
+    mc["a"] *= 2
+    mc["b"] -= 7
+    assertEq(mc["a"], 30)
+    assertEq(mc["b"], 13)
+
+    # 4. @up_ord on truncated UTF-8 lead bytes (must not over-read heap)
+    assertEq(ord(bytes.fromHex("c2").toStr()), 194)
+    assertEq(ord(bytes.fromHex("e0").toStr()), 224)
+    assertEq(ord(bytes.fromHex("e0a0").toStr()), 224)
+    assertEq(ord(bytes.fromHex("f0").toStr()), 240)
+    assertEq(ord(bytes.fromHex("f09f98").toStr()), 240)
+    assertEq(ord("A"), 65)
+    assertEq(ord("가"), 44032)
+
+    # 5. @up_stacktrace exact length without 4KB uninitialized heap leak
+    st = v3StackHelper(3)
+    assertTrue(len(st) > 0 && len(st) < 4096)
+    hasNulSt = false
+    for si in range(len(st)) {
+        if st.byteAt(si) == 0 { hasNulSt = true; break }
+    }
+    assertFalse(hasNulSt)
+
+    # 6. Span<TaggedUnion> <-> List<TaggedUnion> 16-byte stride roundtrip + optional nil safe casts
+    uList = List<V3TagUnion>()
+    uList.push(777)
+    uList.push("hello_union")
+    uList.push(-42)
+    uSpan = uList as Span<V3TagUnion>
+    uBack = uSpan as List<V3TagUnion>
+    assertEq(len(uBack), 3)
+    assertEq(uBack[0] as int, 777)
+    assertEq(uBack[1] as str, "hello_union")
+    assertEq(uBack[2] as int, -42)
+
+    nilList: List<int>? = nil
+    nilSp = nilList as? Span<int>
+    assertTrue(nilSp == nil)
+    nilSpanOpt: Span<int>? = nil
+    nilBack = nilSpanOpt as? List<int>
+    assertTrue(nilBack == nil)
+
+    # List<T> -> Array[T|N] runtime length validation
+    arrSrc = [10, 20, 30]
+    arrOk = arrSrc as Array[int|3]
+    assertEq(arrOk[2], 30)
+    arrSafeBad = arrSrc as? Array[int|5]
+    assertTrue(arrSafeBad == nil)
+    arrSafeGood = arrSrc as? Array[int|3]
+    assertTrue(arrSafeGood != nil)
+    arrBadCaught = false
+    try {
+        _ = arrSrc as Array[int|5]
+    } catch e {
+        arrBadCaught = true
+    }
+    assertTrue(arrBadCaught)
+
+    # 7. JSON type confusion: push* on json.object() and scalar nodes must be safe no-ops
+    jObj = json.object()
+    _ = jObj.setStr("ok", "yes")
+    _ = jObj.pushInt(1)
+    _ = jObj.pushStr("bad")
+    _ = jObj.push(1.5)
+    _ = jObj.push(true)
+    jChild = json.array()
+    _ = jChild.pushInt(9)
+    _ = jObj.push(jChild)
+    assertEq(len(jObj.keys()), 1)
+    assertEq(jObj.stringify(), "{\"ok\":\"yes\"}")
+
+    # 8. XLSX sparse cell reference bomb (<c r="ZZZZZZZ1">) must be capped and not OOM
+    xlsxNames = ["xl/workbook.xml", "xl/worksheets/sheet1.xml"]
+    xlsxContents = [
+        bytes.fromStr("<?xml version=\"1.0\"?><workbook><sheets><sheet name=\"S1\" sheetId=\"1\"/></sheets></workbook>"),
+        bytes.fromStr("<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"><c r=\"ZZZZZZZ1\"><v>42</v></c></row></sheetData></worksheet>")
+    ]
+    xlsxZip = compress.zipPack(xlsxNames, xlsxContents, 6)
+    xlsxOut = xlsx.read(xlsxZip)
+    assertTrue(len(xlsxOut.stringify()) > 0)
+
+    # 9. Re-entrant side self-resume throws catchably instead of stack corruption
+    sBox = List<Side<int>>()
+    sr = side v3SelfResumeSide(sBox)
+    sBox.push(sr)
+    assertEq(sr.next(), 11)
+    reentCaught = false
+    try {
+        _ = sr.next()
+    } catch e {
+        reentCaught = true
+    }
+    assertTrue(reentCaught)
+    assertTrue(sr.done())
+
+    # 10. Frozen Map mutations (frozen across call boundary) throw catchably instead of uncatchable exit(1)
+    fm = {"k": 1}
+    v3FreezeMapHidden(fm)
+    fmCaught1 = false
+    try {
+        fm["k"] = 2
+    } catch e {
+        fmCaught1 = true
+    }
+    assertTrue(fmCaught1)
+    fmCaught2 = false
+    try {
+        _ = fm.delete("k")
+    } catch e {
+        fmCaught2 = true
+    }
+    assertTrue(fmCaught2)
+    fmCaught3 = false
+    try {
+        fm.clear()
+    } catch e {
+        fmCaught3 = true
+    }
+    assertTrue(fmCaught3)
+}
+
+test "adversarial v3 types, ABI, casting, boxing, inheritance, generics & borrow holes" {
+    # 1. nil (void) cannot satisfy optional T? return type in function values or overrides
+    rFnNil = v3CheckPipeline("func noop() -> nil {}\nfunc invoke(cb: () -> str?) -> str? { return cb() }\nfunc main() { _ = invoke(noop) }\n")
+    assertTrue(rFnNil.startsWith("TYPE:"))
+    rOvrNil = v3CheckPipeline("interface I { func f() -> str? }\nclass C : I { func f() -> nil {} }\nfunc main() {}\n")
+    assertTrue(rOvrNil.startsWith("TYPE:"))
+
+    # 2. Structural interface satisfaction checks super-interfaces AND ABI layout
+    rSup = v3CheckPipeline("interface I1 { func a() -> int }\ninterface I2 : I1 { func b() -> int }\nclass MissingA { func b() -> int { return 1 } }\nfunc use(x: I2) -> int { return x.a() }\nfunc main() { _ = use(MissingA()) }\n")
+    assertTrue(rSup.startsWith("TYPE:"))
+    rAbi = v3CheckPipeline("interface R { func get() -> str }\nclass Bad { func get() -> StrSpan { s = \"hi\"; return s.readN(0, 2) } }\nfunc use(r: R) -> str { return r.get() }\nfunc main() { _ = use(Bad()) }\n")
+    assertTrue(rAbi.startsWith("TYPE:"))
+
+    # 3. Multiple concrete base classes, interface:concrete, field shadowing, and cyclic @c.struct
+    rMulti = v3CheckPipeline("class A { a: int }\nclass B { b: int }\nclass C : A, B {}\nfunc main() {}\n")
+    assertTrue(rMulti.startsWith("TYPE:E_MULTIPLE_INHERITANCE"))
+    rIfCls = v3CheckPipeline("class A { a: int }\ninterface I : A { func f() -> int }\nfunc main() {}\n")
+    assertTrue(rIfCls.startsWith("TYPE:E_INVALID_INHERITANCE"))
+    rShad = v3CheckPipeline("class A { x: int }\nclass B : A { x: str }\nfunc main() {}\n")
+    assertTrue(rShad.startsWith("TYPE:E_DUPLICATE_FIELD"))
+    rCycC = v3CheckPipeline("@c.struct\nclass BadC { next: BadC }\nfunc main() {}\n")
+    assertTrue(rCycC.startsWith("TYPE:E_CYCLIC_TYPE"))
+    rMutC = v3CheckPipeline("@c.struct\nclass CA { b: CB }\n@c.struct\nclass CB { a: CA }\nfunc main() {}\n")
+    assertTrue(rMutC.startsWith("TYPE:E_CYCLIC_TYPE"))
+
+    # 4. Interface listed before concrete base class inherits properly at runtime
+    ifcObj = V3IfaceFirst(41)
+    assertEq(ifcObj.getBase(), 41)
+    assertEq(ifcObj.tagA(), 42)
+
+    # 5. Generic Sub<T> : Base<T> instantiates uninstantiated generic base class properly
+    sbx = V3SubBox<int>(100, 23)
+    assertEq(sbx.getVal(), 100)
+    assertEq(sbx.getBoth(), 23)
+
+    # 6. Invariant List/Map/Set reject integer-width mismatches (int vs uint64/byte)
+    rListW = v3CheckPipeline("func acceptList(xs: List<int>) {}\nfunc main() { ys = List<uint64>(); acceptList(ys) }\n")
+    assertTrue(rListW.startsWith("TYPE:"))
+    rMapW = v3CheckPipeline("func acceptMap(m: Map<str, int>) {}\nfunc main() { m = Map<str, uint64>(); acceptMap(m) }\n")
+    assertTrue(rMapW.startsWith("TYPE:"))
+    rSetW = v3CheckPipeline("func acceptSet(s: Set<int>) {}\nfunc main() { s = Set<uint64>(); acceptSet(s) }\n")
+    assertTrue(rSetW.startsWith("TYPE:"))
+
+    # 7. Optional record cast checks nil instead of null-dereferencing
+    rOpt: {a: int}? = nil
+    recCastCaught = false
+    try {
+        _ = rOpt as {a: int}
+    } catch e {
+        recCastCaught = true
+    }
+    assertTrue(recCastCaught)
+    rOpt2: {a: int}? = {a: 77}
+    rUnw = rOpt2 as {a: int}
+    assertEq(rUnw.a, 77)
+
+    # 8. Optional presence flag preserved for 0 in `u as int?` and `optInt ?: optInt2`
+    uZero: V3TagUnion = 0
+    zOpt = uZero as int?
+    assertTrue(zOpt != nil)
+    assertEq(zOpt ?: 99, 0)
+    oNone: int? = nil
+    oZero: int? = 0
+    oComb = oNone ?: oZero
+    assertTrue(oComb != nil)
+    assertEq(oComb ?: 88, 0)
+
+    # 9. Borrow holes: with r { drop r }, Tuple/Map/Set UpFlow double-down, Set<StrSpan>/Map<StrSpan,int>/Map<str,StrSpan>
+    rWithDrop = v3CheckPipeline("class Res { func close() {} }\nfunc main() { r = Res(); with r { drop r } }\n")
+    assertTrue(rWithDrop.startsWith("BORROW:") && rWithDrop.contains("E_USE_AFTER_DROP"))
+    rTupFlow = v3CheckPipeline("func w(x: int) -> int { return x }\nfunc main() { f = up w(1); t = (f, 2); _ = down f }\n")
+    assertTrue(rTupFlow.startsWith("BORROW:") && rTupFlow.contains("E_FLOW_CONSUMED"))
+    rMapFlow = v3CheckPipeline("func w(x: int) -> int { return x }\nfunc main() { f = up w(1); m = {\"k\": f}; _ = down f }\n")
+    assertTrue(rMapFlow.startsWith("BORROW:") && rMapFlow.contains("E_FLOW_CONSUMED"))
+    rSetSpan = v3CheckPipeline("func main() { s = Set<StrSpan>() }\n")
+    assertTrue(rSetSpan.startsWith("TYPE:") || rSetSpan.contains("E_BORROW_ESCAPE"))
+    rMapSpan = v3CheckPipeline("func main() { m = Map<StrSpan, int>() }\n")
+    assertTrue(rMapSpan.startsWith("TYPE:") || rMapSpan.contains("E_BORROW_ESCAPE"))
+    rMapValSpan = v3CheckPipeline("func main() { m = Map<str, StrSpan>() }\n")
+    assertTrue(rMapValSpan.startsWith("BORROW:") && rMapValSpan.contains("E_BORROW_ESCAPE"))
+}
+
+test "adversarial v3 impure: UpQuery UAF, AEAD NUL nonce, dir readAll/readBytes, child SIGPIPE/kill/read, HTTP/socket errors" {
+    # 1. UpQuery List<str> & List<Class> live UAF prevention after source.clear()
+    srcStrs = List<str>()
+    for i in range(16) {
+        srcStrs.push("dyn_uq_item_" + str(i))
+    }
+    resStrs = from s in srcStrs where len(s) > 0 select s
+    srcStrs.clear()
+    assertEq(len(resStrs), 16)
+    assertEq(resStrs[0], "dyn_uq_item_0")
+    assertEq(resStrs[15], "dyn_uq_item_15")
+
+    srcObjs = List<V3Item>()
+    for i in range(8) {
+        srcObjs.push(V3Item(i, "lbl_" + str(i)))
+    }
+    resObjs = from it in srcObjs where it.id >= 2 select it
+    srcObjs.clear()
+    assertEq(len(resObjs), 6)
+    assertEq(resObjs[0].id, 2)
+    assertEq(resObjs[0].label, "lbl_2")
+    assertEq(resObjs[5].id, 7)
+
+    # 2. AEAD embedded-NUL nonce open/verify consistency
+    nulNonce = bytes.fromHex("6100620063").toStr()
+    sealed = crypto.aeadSeal("v3_secret_key", nulNonce, "v3_aad", "68656c6c6f")
+    assertTrue(crypto.aeadVerify("v3_secret_key", nulNonce, "v3_aad", sealed))
+    opened = crypto.aeadOpen("v3_secret_key", nulNonce, "v3_aad", sealed)
+    assertEq(opened, "68656c6c6f")
+    # Different suffix after NUL must NOT verify/open
+    badNonce = bytes.fromHex("6100620064").toStr()
+    assertFalse(crypto.aeadVerify("v3_secret_key", badNonce, "v3_aad", sealed))
+    assertEq(crypto.aeadOpen("v3_secret_key", badNonce, "v3_aad", sealed), "")
+
+    # 3. Reading a directory via file.readAll / tryReadAll / readBytes / readBytesRange must not OOM or leak FD
+    dirPath = "."
+    dirS1 = ""
+    try { dirS1 = file.readAll(dirPath) } catch e { dirS1 = "" }
+    assertEq(dirS1, "")
+    dirS2 = file.tryReadAll(dirPath)
+    assertEq(dirS2, "")
+    dirB1 = file.readBytes(dirPath)
+    assertEq(dirB1.len(), 0)
+    dirB2 = file.readBytesRange(dirPath, 0, 64)
+    assertEq(dirB2.len(), 0)
+
+    # 4. Child process SIGPIPE-safe write after exit, huge read clamp, and post-wait kill()
+    childArgv = ["/bin/sh", "-c", "exit 0"]
+    if os.platform() == "windows" { childArgv = ["cmd.exe", "/c", "exit", "0"] }
+    ch = process.spawn(childArgv, "")
+    rcCh = ch.wait()
+    assertEq(rcCh, 0)
+    assertFalse(ch.alive())
+    # Post-wait kill() must return false and never signal a recycled PID
+    assertFalse(ch.kill())
+    # Writing to closed/exited child pipe must not kill process with SIGPIPE
+    _ = ch.write("post_exit_write\n")
+    _ = ch.writeBytes(bytes.fromStr("post_exit_bytes\n"))
+    # Huge read must clamp safely and not segfault
+    hugeOut = ch.read(9223372036854775807)
+    assertEq(hugeOut, "")
+    ch.close()
+
+    # 5. Socket & HTTP impure errors: malformed non-HTTP/ status line rejected (status 0, not 200)
+    lfd = net.listenBlocking("127.0.0.1", 0, 16)
+    assertTrue(lfd >= 0)
+    lport = net.port(lfd)
+    assertTrue(lport > 0)
+    srv = up v3MalformedHttpServer(lfd)
+    badHdrs = Map<str, str>()
+    badResp = http.request("GET", "http://127.0.0.1:" + str(lport) + "/test", badHdrs, "", 3000)
+    _ = down srv
+    _ = net.closeFd(lfd)
+    assertEq(badResp.status(), 0)
+
+    # Double-bind check (SO_REUSEPORT/SO_REUSEADDR may allow co-binding on some platforms; close cleanly if opened)
+    lfd2 = net.listenBlocking("127.0.0.1", 0, 16)
+    p2 = net.port(lfd2)
+    lfdDup = net.listenBlocking("127.0.0.1", p2, 16)
+    if lfdDup >= 0 { _ = net.closeFd(lfdDup) }
+    _ = net.closeFd(lfd2)
+}

@@ -458,6 +458,11 @@ entry:
   %sfd = load i32, ptr %sp
   %dfd = load i32, ptr %dp
   %sz = call i64 @up_file_size(i64 %src_h)
+  %sz_bad = icmp sle i64 %sz, 0
+  br i1 %sz_bad, label %ret0, label %do_copy
+ret0:
+  ret i64 0
+do_copy:
   %r0 = call i64 @lseek(i32 %sfd, i64 0, i32 0)
   %sent = call i64 @sendfile(i32 %dfd, i32 %sfd, ptr null, i64 %sz)
   ret i64 %sent
@@ -492,7 +497,9 @@ define internal ptr @up_file_read_all_fd(i32 %fd) {
 entry:
   %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
   %r0 = call i64 @lseek(i32 %fd, i64 0, i32 0)
-  %has_sz = icmp sgt i64 %sz, 0
+  %pos_sz = icmp sgt i64 %sz, 0
+  %sane_sz = icmp sle i64 %sz, 268435456
+  %has_sz = and i1 %pos_sz, %sane_sz
   br i1 %has_sz, label %fast_path, label %stream_init
 fast_path:
   %buf = call ptr @up_str_alloc(i64 %sz)
@@ -527,11 +534,18 @@ stream_loop:
   %ptr_cur = phi ptr [ %tmp0, %stream_init ], [ %ptr_next, %stream_step ]
   %cap_cur = phi i64 [ %init_cap, %stream_init ], [ %cap_next, %stream_step ]
   %len_cur = phi i64 [ 0, %stream_init ], [ %len_next, %stream_step ]
+  %too_big = icmp sge i64 %len_cur, 268435456
+  br i1 %too_big, label %stream_cap_hit, label %chk_avail
+stream_cap_hit:
+  br label %stream_done
+chk_avail:
   %avail = sub i64 %cap_cur, %len_cur
   %need_grow = icmp slt i64 %avail, 1024
   br i1 %need_grow, label %stream_grow, label %stream_read
 stream_grow:
-  %new_cap = mul i64 %cap_cur, 2
+  %new_cap0 = mul i64 %cap_cur, 2
+  %cap_over = icmp sgt i64 %new_cap0, 268435456
+  %new_cap = select i1 %cap_over, i64 268435456, i64 %new_cap0
   %grown = call ptr @realloc(ptr %ptr_cur, i64 %new_cap)
   %g_ok = icmp ne ptr %grown, null
   br i1 %g_ok, label %stream_read, label %stream_grow_fail
@@ -541,8 +555,8 @@ stream_grow_fail:
   call void @up_oom()
   unreachable
 stream_read:
-  %p_rd = phi ptr [ %ptr_cur, %stream_loop ], [ %grown, %stream_grow ]
-  %c_rd = phi i64 [ %cap_cur, %stream_loop ], [ %new_cap, %stream_grow ]
+  %p_rd = phi ptr [ %ptr_cur, %chk_avail ], [ %grown, %stream_grow ]
+  %c_rd = phi i64 [ %cap_cur, %chk_avail ], [ %new_cap, %stream_grow ]
   %dst = getelementptr i8, ptr %p_rd, i64 %len_cur
   %room = sub i64 %c_rd, %len_cur
   %got = call i64 @read(i32 %fd, ptr %dst, i64 %room)
@@ -554,15 +568,16 @@ stream_step:
   %cap_next = add i64 %c_rd, 0
   br label %stream_loop
 stream_done:
+  %p_fin = phi ptr [ %ptr_cur, %stream_cap_hit ], [ %p_rd, %stream_read ]
   %c2 = call i32 @close(i32 %fd)
   %out = call ptr @up_str_alloc(i64 %len_cur)
   %has_bytes = icmp sgt i64 %len_cur, 0
   br i1 %has_bytes, label %stream_copy, label %stream_ret
 stream_copy:
-  %mc = call ptr @memcpy(ptr %out, ptr %p_rd, i64 %len_cur)
+  %mc = call ptr @memcpy(ptr %out, ptr %p_fin, i64 %len_cur)
   br label %stream_ret
 stream_ret:
-  call void @free(ptr %p_rd)
+  call void @free(ptr %p_fin)
   ret ptr %out
 }
 
@@ -615,7 +630,6 @@ do_close:
   %sqes = load ptr, ptr %p5
   %sqesz = load i64, ptr %p6
   %rb = load ptr, ptr %p16
-  call void @free(ptr %rb)
   store ptr null, ptr %p16
   store i64 0, ptr %p17
   store i32 0, ptr %p14
@@ -642,6 +656,7 @@ u_sq:
 cl_fd:
   %c = call i32 @close(i32 %fd)
   store i32 -1, ptr %p0
+  call void @free(ptr %rb)
   br label %done
 done:
   ret void
@@ -1105,7 +1120,7 @@ do_bind_b:
   %bbad = icmp slt i32 %brc, 0
   br i1 %bbad, label %err_b, label %lst
 err_b:
-  %c = call i32 @close(i32 %fd)
+  %cl = call i32 @close(i32 %fd)
   call void @up_throw_code_msg(i64 -1, ptr @.sys_err_bind, i32 0, i32 0)
   unreachable
 lst:
@@ -1164,7 +1179,7 @@ do_conn_c:
   %cbad = icmp slt i32 %crc, 0
   br i1 %cbad, label %err_c, label %ok
 err_c:
-  %c = call i32 @close(i32 %fd)
+  %cl = call i32 @close(i32 %fd)
   call void @up_throw_code_msg(i64 -1, ptr @.sys_err_conn, i32 0, i32 0)
   unreachable
 ok:
@@ -1375,7 +1390,22 @@ err:
   unreachable
 parse:
   %raw = call ptr @calloc(i64 1, i64 16385)
+  %raw_null = icmp eq ptr %raw, null
+  br i1 %raw_null, label %parse_oom, label %do_recv
+parse_oom:
+  %c_oom = call i32 @close(i32 %cfd)
+  call void @up_oom()
+  unreachable
+do_recv:
   %n = call i64 @recv(i32 %cfd, ptr %raw, i64 16384, i32 0)
+  %n_bad = icmp sle i64 %n, 0
+  br i1 %n_bad, label %recv_err, label %parse_req
+recv_err:
+  call void @free(ptr %raw)
+  %c_rerr = call i32 @close(i32 %cfd)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_accept, i32 0, i32 0)
+  unreachable
+parse_req:
   ; Parse METHOD SP PATH SP ...
   %sp1 = call ptr @strchr(ptr %raw, i32 32)
   %has_sp1 = icmp ne ptr %sp1, null
@@ -1517,9 +1547,27 @@ entry:
 define internal i64 @up_http_req_header(i64 %h, ptr %key, ptr %val) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483644, i32 0, i32 0)
+  %knull = icmp eq ptr %key, null
+  %vnull = icmp eq ptr %val, null
+  %any_null = or i1 %knull, %vnull
+  br i1 %any_null, label %ret_same, label %chk_ctrl
+chk_ctrl:
+  %k0 = load i8, ptr %key
+  %k_emp = icmp eq i8 %k0, 0
+  br i1 %k_emp, label %ret_same, label %chk_chars
+chk_chars:
   %kc = call i1 @up_http_has_crlf(ptr %key)
   %vc = call i1 @up_http_has_crlf(ptr %val)
-  %bad_h = or i1 %kc, %vc
+  %kcol = call ptr @strchr(ptr %key, i32 58)
+  %kspc = call ptr @strchr(ptr %key, i32 32)
+  %ktab = call ptr @strchr(ptr %key, i32 9)
+  %has_col = icmp ne ptr %kcol, null
+  %has_spc = icmp ne ptr %kspc, null
+  %has_tab = icmp ne ptr %ktab, null
+  %b0 = or i1 %kc, %vc
+  %b1 = or i1 %has_col, %has_spc
+  %b2 = or i1 %b1, %has_tab
+  %bad_h = or i1 %b0, %b2
   br i1 %bad_h, label %ret_same, label %do_hdr
 do_hdr:
   %hp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5

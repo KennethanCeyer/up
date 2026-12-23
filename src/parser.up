@@ -159,6 +159,12 @@ class Parser {
         return this.addNode(NodeKind.IntLit, "0", "", 0, -1, -1, -1, t.line, t.file)
     }
 
+    func failNestingChainExpr() -> int {
+        this.reportNestingLimit()
+        t = this.cur()
+        return this.addNode(NodeKind.IntLit, "0", "", 0, -1, -1, -1, t.line, t.file)
+    }
+
     func cur() -> Tok {
         if this.pos >= len(this.toks) {
             return this.toks[len(this.toks) - 1]
@@ -415,6 +421,7 @@ class Parser {
             this.adv()
             fnames = List<str>()
             ftypes = List<str>()
+            dupRecF = Map<str, int>()
             while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
                 fnTok = this.cur()
                 fname = ""
@@ -426,8 +433,13 @@ class Parser {
                 }
                 this.expect(TokKind.Colon)
                 ftype = this.parseTypeStr()
-                fnames.push(fname)
-                ftypes.push(ftype)
+                if dupRecF.has(fname) {
+                    this.addErr("E_RECORD_DUP_FIELD", "duplicate field '" + fname + "' in record type", "rename or remove the duplicate field in the record type", fnTok)
+                } else {
+                    dupRecF[fname] = 1
+                    fnames.push(fname)
+                    ftypes.push(ftype)
+                }
                 if this.cur().kind == TokKind.Comma { this.adv() } else { break }
             }
             this.expect(TokKind.RBrace)
@@ -454,7 +466,7 @@ class Parser {
                 retT = this.parseTypeStr()
             }
             res = res + ")->" + retT
-            if this.consumeOptTypeQuestion() { res += "?" }
+            if this.consumeOptTypeQuestion() { res = "(" + res + ")?" }
             return res
         }
         # Tuple type `(A, B)` or Function type `(A, B) -> R` or grouped `(T)`
@@ -479,13 +491,15 @@ class Parser {
                 this.adv()
                 retT = this.parseTypeStr()
                 res = "fn(" + inner + ")->" + retT
-                if this.consumeOptTypeQuestion() { res += "?" }
+                if this.consumeOptTypeQuestion() { res = "(" + res + ")?" }
                 return res
             }
             res = "(" + inner + ")"
             if idx == 1 && !hadComma { res = inner }
             if this.consumeOptTypeQuestion() {
-                if res.endsWith("?") {
+                if res.startsWith("fn(") {
+                    res = "(" + res + ")?"
+                } else if res.endsWith("?") {
                     this.addErr("E_PARSE", "nested optional type '" + res + "?' is not supported", "use a single optional wrapper `T?` instead of `T??`", t)
                 } else {
                     res += "?"
@@ -760,6 +774,7 @@ class Parser {
             nt = this.cur()
             if nt.kind == TokKind.Int {
                 this.adv()
+                if nt.val.startsWith("-") { return "i:" + nt.val }
                 return "i:-" + nt.val
             }
             if nt.kind == TokKind.Float {
@@ -968,9 +983,11 @@ class Parser {
                         if isCycle {
                             this.addErr("E_TYPE_CYCLE", "cyclic type alias involving '" + aliasName + "'", "break the cycle so the type alias resolves to a concrete type", aliasTok)
                         } else if !isUnion {
+                            if this.unionTypes.has(aliasName) { this.unionTypes.delete(aliasName) }
                             this.typeAliases[aliasName] = firstTy
                             this.typeAliasFiles[aliasName] = aliasTok.file
                         } else {
+                            if this.typeAliases.has(aliasName) { this.typeAliases.delete(aliasName) }
                             this.unionTypes[aliasName] = unionParts
                             this.typeAliasFiles[aliasName] = aliasTok.file
                         }
@@ -1994,7 +2011,10 @@ class Parser {
 
     func parsePipe() -> int {
         left = this.parseElvis()
+        pChain = 0
         while this.cur().kind == TokKind.PipeFwd {
+            pChain += 1
+            if pChain > 512 { return this.failNestingChainExpr() }
             pt = this.adv()
             right = this.parseElvis()
             rn = this.nodes[right]
@@ -2062,7 +2082,10 @@ class Parser {
 
     func parseElvis() -> int {
         left = this.parseOr()
+        eChain = 0
         while this.cur().kind == TokKind.QuestionColon || this.cur().kind == TokKind.QuestionQuestion {
+            eChain += 1
+            if eChain > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseOr()
             left = this.addNode(NodeKind.Elvis, "", "", t.kind, left, right, -1, t.line, t.file)
@@ -2072,7 +2095,10 @@ class Parser {
 
     func parseOr() -> int {
         left = this.parseAnd()
+        c = 0
         while this.cur().kind == TokKind.Or {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseAnd()
             left = this.addNode(NodeKind.Binary, "", "", TokKind.Or, left, right, -1, t.line, t.file)
@@ -2082,7 +2108,10 @@ class Parser {
 
     func parseAnd() -> int {
         left = this.parseBitor()
+        c = 0
         while this.cur().kind == TokKind.And {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseBitor()
             left = this.addNode(NodeKind.Binary, "", "", TokKind.And, left, right, -1, t.line, t.file)
@@ -2092,7 +2121,10 @@ class Parser {
 
     func parseBitor() -> int {
         left = this.parseBitxor()
+        c = 0
         while this.cur().kind == TokKind.Pipe {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseBitxor()
             left = this.addNode(NodeKind.Binary, "", "", TokKind.Pipe, left, right, -1, t.line, t.file)
@@ -2102,7 +2134,10 @@ class Parser {
 
     func parseBitxor() -> int {
         left = this.parseBitand()
+        c = 0
         while this.cur().kind == TokKind.Caret {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseBitand()
             left = this.addNode(NodeKind.Binary, "", "", TokKind.Caret, left, right, -1, t.line, t.file)
@@ -2112,7 +2147,10 @@ class Parser {
 
     func parseBitand() -> int {
         left = this.parseEq()
+        c = 0
         while this.cur().kind == TokKind.Amp {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseEq()
             left = this.addNode(NodeKind.Binary, "", "", TokKind.Amp, left, right, -1, t.line, t.file)
@@ -2122,7 +2160,10 @@ class Parser {
 
     func parseEq() -> int {
         left = this.parseRel()
+        c = 0
         while this.cur().kind == TokKind.Eq || this.cur().kind == TokKind.Ne {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseRel()
             left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
@@ -2132,8 +2173,11 @@ class Parser {
 
     func parseRel() -> int {
         left = this.parseShift()
+        c = 0
         while this.cur().kind == TokKind.Lt || this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Le || this.cur().kind == TokKind.Ge || this.cur().kind == TokKind.KwIs {
             if this.cur().kind == TokKind.KwIs && this.cur().line != this.nodes[left].line { break }
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             if t.kind == TokKind.KwIs {
                 targetTy = this.parseExprTypeStr()
@@ -2149,7 +2193,10 @@ class Parser {
 
     func parseShift() -> int {
         left = this.parseAdd()
+        c = 0
         while this.cur().kind == TokKind.Shl || this.cur().kind == TokKind.Shr || this.cur().kind == TokKind.Ushr {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseAdd()
             left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
@@ -2159,7 +2206,10 @@ class Parser {
 
     func parseAdd() -> int {
         left = this.parseMul()
+        c = 0
         while this.cur().kind == TokKind.Plus || this.cur().kind == TokKind.Minus {
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseMul()
             left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
@@ -2169,8 +2219,11 @@ class Parser {
 
     func parseMul() -> int {
         left = this.parseUnary()
+        c = 0
         while this.cur().kind == TokKind.Star || this.cur().kind == TokKind.Slash || this.cur().kind == TokKind.Percent || this.cur().kind == TokKind.Pow || this.cur().kind == TokKind.FloorDiv || this.cur().kind == TokKind.At {
             if this.cur().kind == TokKind.At && this.cur().line != this.nodes[left].line { break }
+            c += 1
+            if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
             right = this.parseUnary()
             left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
@@ -2181,6 +2234,11 @@ class Parser {
     func parseUnary() -> int {
         t = this.cur()
         if t.kind == TokKind.Minus || t.kind == TokKind.Bang || t.kind == TokKind.Tilde {
+            if t.kind == TokKind.Minus && this.peek(1).kind == TokKind.Int && this.peek(1).val == "9223372036854775808" {
+                this.adv()
+                this.adv()
+                return this.addNode(NodeKind.IntLit, "-9223372036854775808", "", 0, -1, -1, -1, t.line, t.file)
+            }
             this.depth += 1
             if this.depth > 256 {
                 return this.failNestingExpr()
@@ -2291,7 +2349,10 @@ class Parser {
 
     func parsePostfix() -> int {
         expr = this.parsePrimary()
+        pfChain = 0
         while true {
+            pfChain += 1
+            if pfChain > 512 { return this.failNestingChainExpr() }
             t = this.cur()
             if t.kind == TokKind.LParen {
                 en = this.nodes[expr]
@@ -2439,9 +2500,29 @@ class Parser {
                 mnameQ = mtokQ.val
                 targQ = ""
                 if (mnameQ == "to" || mnameQ == "sizeOf" || mnameQ == "alignOf" || mnameQ == "offsetOf" || mnameQ == "load" || mnameQ == "fromHandle") && this.cur().kind == TokKind.Lt {
+                    savePosQ = this.pos
+                    saveErrQ = len(this.errs)
+                    saveDiagQ = len(this.diags)
+                    saveGtQ = len(this.gtLogPos)
+                    saveDepthExcQ = this.depthExceeded
                     this.adv()
-                    targQ = this.parseTypeStr()
-                    this.expectGt()
+                    candTargQ = this.parseTypeStr()
+                    if len(this.errs) == saveErrQ && len(this.diags) == saveDiagQ && (this.cur().kind == TokKind.Gt || this.cur().kind == TokKind.Shr || this.cur().kind == TokKind.Ushr) {
+                        this.expectGt()
+                        if this.cur().kind == TokKind.LParen {
+                            targQ = candTargQ
+                        } else {
+                            this.restoreGtLog(saveGtQ)
+                            this.pos = savePosQ
+                            this.depthExceeded = saveDepthExcQ
+                        }
+                    } else {
+                        this.restoreGtLog(saveGtQ)
+                        this.pos = savePosQ
+                        this.depthExceeded = saveDepthExcQ
+                        while len(this.errs) > saveErrQ { _ = this.errs.pop() }
+                        while len(this.diags) > saveDiagQ { _ = this.diags.pop() }
+                    }
                 }
                 if this.cur().kind == TokKind.LParen {
                     this.adv()
@@ -2552,6 +2633,10 @@ class Parser {
         t = this.cur()
         if t.kind == TokKind.Int {
             this.adv()
+            if t.val == "9223372036854775808" {
+                this.addErr("E_INVALID_NUMBER", "integer literal '9223372036854775808' overflows signed 64-bit int", "use `-9223372036854775808` or parse into `uint64` via `\"9223372036854775808\" as uint64`", t)
+                return this.addNode(NodeKind.IntLit, "0", "", 0, -1, -1, -1, t.line, t.file)
+            }
             return this.addNode(NodeKind.IntLit, t.val, "", 0, -1, -1, -1, t.line, t.file)
         }
         if t.kind == TokKind.Float {
@@ -3216,8 +3301,15 @@ class Parser {
                 }
                 absCheckE = "/" + absCleanE.join("/")
             }
-            isSpecialE = normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/") || normPE == "/etc" || normPE.startsWith("/etc/") || normPE == "/root" || normPE.startsWith("/root/") || absCheckE == "/dev" || absCheckE.startsWith("/dev/") || absCheckE == "/proc" || absCheckE.startsWith("/proc/") || absCheckE == "/sys" || absCheckE.startsWith("/sys/") || absCheckE == "/etc" || absCheckE.startsWith("/etc/") || absCheckE == "/root" || absCheckE.startsWith("/root/") || absCheckE.startsWith("/private/etc/") || absCheckE.startsWith("/private/var/root/")
-            if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) || parserIsSymlink(absCheckE) {
+            # Enforce project-root containment: resolved path must stay inside os.cwd() (even when source file path is absolute!)
+            cwdNormE = os.cwd().replace("\\", "/")
+            while len(cwdNormE) > 1 && cwdNormE.endsWith("/") { cwdNormE = cwdNormE.slice(0, len(cwdNormE) - 1) }
+            escapesRootE = false
+            if cwdNormE != "" {
+                escapesRootE = !(absCheckE == cwdNormE || absCheckE.startsWith(cwdNormE + "/"))
+            }
+            isSpecialE = escapesRootE || normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/") || normPE == "/etc" || normPE.startsWith("/etc/") || normPE == "/root" || normPE.startsWith("/root/") || absCheckE == "/dev" || absCheckE.startsWith("/dev/") || absCheckE == "/proc" || absCheckE.startsWith("/proc/") || absCheckE == "/sys" || absCheckE.startsWith("/sys/") || absCheckE == "/etc" || absCheckE.startsWith("/etc/") || absCheckE == "/root" || absCheckE.startsWith("/root/") || absCheckE.startsWith("/private/etc/") || absCheckE.startsWith("/private/var/root/")
+            if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) || parserHasSymlinkComponent(absCheckE) || parserIsSymlink(absCheckE) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)
                 if embKind == "embed" {
                     return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)

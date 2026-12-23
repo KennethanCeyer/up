@@ -288,7 +288,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.gmap_err_frozen, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.gmap_err_frozen, i32 0, i32 0)
   unreachable
 cont:
   %cp = getelementptr %UpGMap, ptr %m, i32 0, i32 1
@@ -528,7 +528,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.gmap_err_frozen, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.gmap_err_frozen, i32 0, i32 0)
   unreachable
 cont:
   %ent = call ptr @up_gmap_find(ptr %m, i64 %kbits)
@@ -623,7 +623,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.gmap_err_frozen, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.gmap_err_frozen, i32 0, i32 0)
   unreachable
 cont:
   %ent = call ptr @up_gmap_find(ptr %m, i64 %kbits)
@@ -788,7 +788,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.gmap_err_frozen, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.gmap_err_frozen, i32 0, i32 0)
   unreachable
 cont:
   %ep = getelementptr %UpGMap, ptr %m, i32 0, i32 0
@@ -1169,7 +1169,7 @@ cmp_v:
 cmp_s:
   %psa = inttoptr i64 %va to ptr
   %psb = inttoptr i64 %vb to ptr
-  %sc = call i32 @strcmp(ptr %psa, ptr %psb)
+  %sc = call i32 @up_str_cmp(ptr %psa, ptr %psb)
   %seq = icmp eq i32 %sc, 0
   br i1 %seq, label %latch, label %ret_f
 cmp_i:

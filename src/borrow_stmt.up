@@ -700,7 +700,16 @@ func bcCheckMatchStmt(bc: BorrowChecker, n: Node) -> bool {
             for i in range(len(n.kids)) {
                 arm = bc.p.nodes[n.kids[i]]
                 for k in range(len(arm.kids)) { bc.checkExpr(arm.kids[k], false) }
-                bc.checkBlockStmts(arm.a)
+                if arm.i1 == 2 && arm.s1 != "" {
+                    bc.pushScope()
+                    bc.bindVar(arm.s1, arm.s2)
+                    if arm.b >= 0 { bc.checkExpr(arm.b, false) }
+                    bc.checkBlockStmts(arm.a)
+                    bc.popScope(arm.line)
+                } else {
+                    if arm.b >= 0 { bc.checkExpr(arm.b, false) }
+                    bc.checkBlockStmts(arm.a)
+                }
                 if !bc.blockAlwaysExits(arm.a) {
                     for giM0 in range(len(bc.droppedGrp)) {
                         while len(mergedDrop) <= giM0 { mergedDrop.push(0) }
@@ -760,9 +769,20 @@ func bcCheckMatchStmt(bc: BorrowChecker, n: Node) -> bool {
                 }
             }
             arm = bc.p.nodes[n.kids[i]]
-            if arm.i1 == 1 { hasWild = true }
+            if arm.i1 == 1 && arm.b < 0 { hasWild = true }
             for k in range(len(arm.kids)) { bc.checkExpr(arm.kids[k], false) }
-            bc.checkBlockStmts(arm.a)
+            if arm.i1 == 2 && arm.s1 != "" {
+                bc.pushScope()
+                bc.bindVar(arm.s1, arm.s2)
+                subjP = bc.resolveOwnerPath(n.a)
+                if subjP != "" { bc.setAliasFromGroups(arm.s1, bc.getPathGroups(subjP)) }
+                if arm.b >= 0 { bc.checkExpr(arm.b, false) }
+                bc.checkBlockStmts(arm.a)
+                bc.popScope(arm.line)
+            } else {
+                if arm.b >= 0 { bc.checkExpr(arm.b, false) }
+                bc.checkBlockStmts(arm.a)
+            }
             if !bc.blockAlwaysExits(arm.a) {
                 anyNonExit = true
                 for giM2 in range(len(bc.droppedGrp)) {
@@ -968,9 +988,12 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
                         bc.flowState[pv] = 1
                     } else if tryFlow[pi] == 0 && catchFlow[pi] == 0 {
                         bc.flowState[pv] = 0
+                    } else if n.c >= 0 && tryFlow[pi] == 1 {
+                        bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' is settled on try path but not catch path; settle it uniformly or exclusively in finally")
+                        bc.flowState[pv] = 1
                     } else if n.c >= 0 {
-                        # finally block may settle remaining unsettled path
-                        bc.flowState[pv] = 0
+                        bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' is settled on catch path but not try path; settle it uniformly or exclusively in finally")
+                        bc.flowState[pv] = 1
                     } else {
                         bc.errs.push("compile error [E_FLOW_UNHANDLED] at line " + str(n.line) + ": upflow '" + pv + "' must be settled on both try and catch paths")
                         bc.flowState[pv] = 1
@@ -1025,12 +1048,16 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
             if bc.tc.isTupleType(rhsT) { tElems = bc.tc.tupleElemTypes(rhsT) }
             for i in range(len(n.slist)) {
                 vnM = n.slist[i]
-                if bc.isVarActive(vnM) && bc.flowState.has(vnM) && bc.flowState[vnM] == 0 {
-                    bc.errs.push("compile error [E_UNSETTLED_FLOW] at line " + str(n.line) + ": cannot overwrite unsettled upflow '" + vnM + "' in destructuring assignment before down/detach")
+                if bc.isVarActive(vnM) {
+                    bc.checkMutateOwner(vnM, n.line)
+                    if bc.flowState.has(vnM) && bc.flowState[vnM] == 0 {
+                        bc.errs.push("compile error [E_UNSETTLED_FLOW] at line " + str(n.line) + ": cannot overwrite unsettled upflow '" + vnM + "' in destructuring assignment before down/detach")
+                    }
                 }
                 vtM = "int"
                 if i < len(tElems) { vtM = tElems[i] }
                 bc.bindVar(vnM, vtM)
+                if vtM.startsWith("UpFlow<") { bc.flowState[vnM] = 0 }
                 if rhs.kind == NodeKind.TupleLit && i < len(rhs.kids) {
                     tkNode = bc.p.nodes[rhs.kids[i]]
                     if tkNode.kind == NodeKind.Ident {
@@ -1068,13 +1095,17 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
                 }
             }
         }
+        wCheckName = n.s1
+        if wCheckName == "" && n.a >= 0 {
+            wCheckName = bc.resolveOwnerPath(n.a)
+        }
         bc.checkBlockStmts(n.b)
-        if n.s1 != "" && bc.isVarActive(n.s1) {
-            wGrps = bc.getPathGroups(n.s1)
+        if wCheckName != "" {
+            wGrps = bc.getPathGroups(wCheckName)
             for wgi in range(len(wGrps)) {
                 wg = wGrps[wgi]
                 if wg >= 0 && wg < len(bc.droppedGrp) && bc.droppedGrp[wg] == 1 {
-                    bc.bcRecordErr("E_USE_AFTER_DROP", "resource '" + n.s1 + "' in with statement was dropped before automatic close() at block exit", "do not call drop() on a resource managed by a with statement", n.line)
+                    bc.bcRecordErr("E_USE_AFTER_DROP", "resource '" + wCheckName + "' in with statement was dropped before automatic close() at block exit", "do not call drop() on a resource managed by a with statement", n.line)
                     break
                 }
             }

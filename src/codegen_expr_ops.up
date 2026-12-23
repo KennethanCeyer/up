@@ -423,15 +423,15 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
         if cty == "%UpSpan" {
             lStrEq = cg.nextTmp()
             rStrEq = cg.nextTmp()
-            eqS = cg.nextTmp()
+            cmS = cg.nextTmp()
             cg.emit(lStrEq + " = call ptr @up_span_to_str(%UpSpan " + lvC + ")")
             cg.emit(rStrEq + " = call ptr @up_span_to_str(%UpSpan " + rvC + ")")
-            cg.emit(eqS + " = call i1 @up_str_eq(ptr " + lStrEq + ", ptr " + rStrEq + ")")
+            cg.emit(cmS + " = call i32 @up_str_cmp(ptr " + lStrEq + ", ptr " + rStrEq + ")")
             if n.i1 == TokKind.Eq {
-                cg.lastType = "bool"
-                return eqS
+                cg.emit(r + " = icmp eq i32 " + cmS + ", 0")
+            } else {
+                cg.emit(r + " = icmp ne i32 " + cmS + ", 0")
             }
-            cg.emit(r + " = xor i1 " + eqS + ", true")
             cg.lastType = "bool"
             return r
         }
@@ -547,18 +547,40 @@ func cgeEmitElvis(cg: Codegen, n: Node) -> str {
     resLlvm = cg.llvmTy(resTy)
     resP = cg.nextTmp()
     cg.emitAlloca(resP + " = alloca " + resLlvm)
+    hasElvisP = ""
+    if resTy.endsWith("?") {
+        hasElvisP = cg.nextTmp()
+        cg.emitAlloca(hasElvisP + " = alloca i1")
+        cg.emit("store i1 false, ptr " + hasElvisP)
+    }
+    rvOptHas = cg.lastOptHasVal
     rv2 = cg.coerceToLlvm(rv, rt, resLlvm)
     cg.emit("store " + resLlvm + " " + rv2 + ", ptr " + resP)
+    if hasElvisP != "" {
+        rHas = "true"
+        if rt == "nil" { rHas = "false" }
+        else if rt.endsWith("?") {
+            if rvOptHas != "" { rHas = rvOptHas }
+            else { rHas = cg.emitIsNonNil(rv, cg.llvmTy(rt)) }
+        }
+        cg.emit("store i1 " + rHas + ", ptr " + hasElvisP)
+    }
     cg.emit("br label %" + lEnd)
     cg.body.append(lLhs + ":\n")
     if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
     lv2 = cg.coerceToLlvm(lv, lt, resLlvm)
     cg.emit("store " + resLlvm + " " + lv2 + ", ptr " + resP)
+    if hasElvisP != "" { cg.emit("store i1 true, ptr " + hasElvisP) }
     cg.emit("br label %" + lEnd)
     cg.body.append(lEnd + ":\n")
     if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
     out = cg.nextTmp()
     cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
+    if hasElvisP != "" {
+        outHas = cg.nextTmp()
+        cg.emit(outHas + " = load i1, ptr " + hasElvisP)
+        cg.lastOptHasVal = outHas
+    }
     cg.lastType = resTy
     return out
 }
@@ -1733,16 +1755,13 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
     v = cg.emitExpr(n.a)
     st = cg.lastType
     vOptHas = cg.lastOptHasVal
-    if n.s1 == "record" || cg.tc.isRecordType(n.s1) {
-        return v
-    }
     isSafe = (n.i1 == 1)
     srcBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(st)))
     dstBase = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(n.s1)))
     resTy = n.s1
     if isSafe { resTy = cg.tc.makeOpt(dstBase) }
 
-    # Pre-check optional/nil source before any conversion or class upcast
+    # Pre-check optional/nil source before any conversion, record passthrough, or class upcast
     if (st == "nil" || st.endsWith("?")) && srcBase != "Json" && dstBase != "nil" {
         if isSafe && st == "nil" {
             cg.lastOptHasVal = "false"
@@ -1767,6 +1786,14 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
             if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
             cg.body.append(lPreOk + ":\n")
         }
+    }
+    if n.s1 == "record" {
+        cg.lastType = isSafe ? cg.tc.makeOpt(srcBase) : srcBase
+        return v
+    }
+    if cg.tc.isRecordType(dstBase) {
+        cg.lastType = resTy
+        return v
     }
 
     # 0. Tagged union / class union extraction & wrapping
@@ -1828,6 +1855,7 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
         if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
         cg.body.append(lOkU + ":\n")
         outU = cg.emitUnpackUnion(v, dstBase)
+        if resTy.endsWith("?") { cg.lastOptHasVal = "true" }
         cg.lastType = resTy
         return outU
     }
@@ -1870,8 +1898,31 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
         return packedU
     }
 
-    # Container casts: List/Array <-> Span<T>
+    # Container casts: List/Array <-> Span<T> and List<T> -> Array[T|N]
     if (srcBase.startsWith("List<") || srcBase.startsWith("Array[")) && dstBase.startsWith("Span<") {
+        if isSafe && st.endsWith("?") {
+            nnSp = vOptHas
+            if nnSp == "" { nnSp = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            spP = cg.nextTmp()
+            cg.emitAlloca(spP + " = alloca %UpSpan")
+            cg.emit("store %UpSpan zeroinitializer, ptr " + spP)
+            lSpOk = cg.nextLbl("l2s_ok")
+            lSpEnd = cg.nextLbl("l2s_end")
+            cg.emit("br i1 " + nnSp + ", label %" + lSpOk + ", label %" + lSpEnd)
+            cg.body.append(lSpOk + ":\n")
+            lnS0 = cg.nextTmp()
+            spR0 = cg.nextTmp()
+            cg.emit(lnS0 + " = call i64 @up_list_len(i64 " + v + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit(spR0 + " = call %UpSpan @up_list_read_n(i64 " + v + ", i64 0, i64 " + lnS0 + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store %UpSpan " + spR0 + ", ptr " + spP)
+            cg.emit("br label %" + lSpEnd)
+            cg.body.append(lSpEnd + ":\n")
+            spOut = cg.nextTmp()
+            cg.emit(spOut + " = load %UpSpan, ptr " + spP)
+            cg.lastOptHasVal = nnSp
+            cg.lastType = resTy
+            return spOut
+        }
         lnS = cg.nextTmp()
         spR = cg.nextTmp()
         cg.emit(lnS + " = call i64 @up_list_len(i64 " + v + ", i32 " + str(n.line) + ", i32 1)")
@@ -1881,12 +1932,80 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
     }
     if srcBase.startsWith("Span<") && dstBase.startsWith("List<") {
         elD = cg.tc.arrayElemType(dstBase)
-        ekD = 0
-        if cg.isHeapHandle(elD) { ekD = 1 } else if cg.stripOpt(elD) == "str" { ekD = 2 }
+        ekD = cg.elemKind(elD)
+        eszD = 8
+        elDB = cg.stripOpt(cg.tc.stripFrozen(elD))
+        if cg.tc.isTaggedUnion(elDB) || elDB == "StrSpan" || elDB.startsWith("Span<") { eszD = 16 }
+        else if upIsSimdType(elDB) { eszD = 32 }
+        if isSafe && st.endsWith("?") {
+            nnLs = vOptHas
+            if nnLs == "" { nnLs = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            lsP = cg.nextTmp()
+            cg.emitAlloca(lsP + " = alloca i64")
+            cg.emit("store i64 0, ptr " + lsP)
+            lLsOk = cg.nextLbl("s2l_ok")
+            lLsEnd = cg.nextLbl("s2l_end")
+            cg.emit("br i1 " + nnLs + ", label %" + lLsOk + ", label %" + lLsEnd)
+            cg.body.append(lLsOk + ":\n")
+            lsR0 = cg.nextTmp()
+            cg.emit(lsR0 + " = call i64 @up_span_to_list(%UpSpan " + v + ", i64 " + str(eszD) + ", i8 " + str(ekD) + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store i64 " + lsR0 + ", ptr " + lsP)
+            cg.emit("br label %" + lLsEnd)
+            cg.body.append(lLsEnd + ":\n")
+            lsOut = cg.nextTmp()
+            cg.emit(lsOut + " = load i64, ptr " + lsP)
+            cg.lastOptHasVal = nnLs
+            cg.lastType = resTy
+            return lsOut
+        }
         lsR = cg.nextTmp()
-        cg.emit(lsR + " = call i64 @up_span_to_list(%UpSpan " + v + ", i64 8, i8 " + str(ekD) + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit(lsR + " = call i64 @up_span_to_list(%UpSpan " + v + ", i64 " + str(eszD) + ", i8 " + str(ekD) + ", i32 " + str(n.line) + ", i32 1)")
         cg.lastType = resTy
         return lsR
+    }
+    if srcBase.startsWith("List<") && dstBase.startsWith("Array[") {
+        expArrLen = cg.tc.arrayFixedLen(dstBase)
+        if expArrLen > 0 {
+            if isSafe {
+                nnA = vOptHas
+                if nnA == "" { nnA = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+                arrP = cg.nextTmp()
+                cg.emitAlloca(arrP + " = alloca i64")
+                cg.emit("store i64 0, ptr " + arrP)
+                lAChk = cg.nextLbl("l2a_chk")
+                lAOk = cg.nextLbl("l2a_ok")
+                lAEnd = cg.nextLbl("l2a_end")
+                cg.emit("br i1 " + nnA + ", label %" + lAChk + ", label %" + lAEnd)
+                cg.body.append(lAChk + ":\n")
+                actLnS = cg.nextTmp()
+                cg.emit(actLnS + " = call i64 @up_list_len(i64 " + v + ", i32 " + str(n.line) + ", i32 1)")
+                lenEqS = cg.nextTmp()
+                cg.emit(lenEqS + " = icmp eq i64 " + actLnS + ", " + str(expArrLen))
+                cg.emit("br i1 " + lenEqS + ", label %" + lAOk + ", label %" + lAEnd)
+                cg.body.append(lAOk + ":\n")
+                cg.emit("store i64 " + v + ", ptr " + arrP)
+                cg.emit("br label %" + lAEnd)
+                cg.body.append(lAEnd + ":\n")
+                arrOut = cg.nextTmp()
+                cg.emit(arrOut + " = load i64, ptr " + arrP)
+                cg.lastType = resTy
+                return arrOut
+            }
+            actLn = cg.nextTmp()
+            cg.emit(actLn + " = call i64 @up_list_len(i64 " + v + ", i32 " + str(n.line) + ", i32 1)")
+            lenEq = cg.nextTmp()
+            cg.emit(lenEq + " = icmp eq i64 " + actLn + ", " + str(expArrLen))
+            lAOk2 = cg.nextLbl("l2a_ok2")
+            lAFail = cg.nextLbl("l2a_fail")
+            cg.emit("br i1 " + lenEq + ", label %" + lAOk2 + ", label %" + lAFail)
+            cg.body.append(lAFail + ":\n")
+            msA = cg.internStr("bad cast: List length does not match " + dstBase)
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + msA + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lAOk2 + ":\n")
+        }
+        cg.lastType = resTy
+        return v
     }
 
     r1 = cgeEmitCastJson(cg, n, v, st, vOptHas, srcBase, dstBase, resTy, isSafe)

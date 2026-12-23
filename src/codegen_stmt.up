@@ -35,8 +35,10 @@ func cgsPromoteTaggedUnionPayload(cg: Codegen, valReg: str, unionTy: str, target
             if upT == "str" {
                 spU = cg.nextTmp()
                 cg.emit(spU + " = inttoptr i64 " + uPay + " to ptr")
+                cg.emit("call void @up_str_mark_shared(ptr " + spU + ")")
                 cg.emit("call void @up_str_promote(ptr " + spU + ", i32 " + targetScope + ")")
             } else {
+                cg.emit("call void @up_mark_shared(i64 " + uPay + ")")
                 cg.emit("call void @up_promote(i64 " + uPay + ", i32 " + targetScope + ")")
             }
             cg.emit("br label %" + lSkip)
@@ -302,16 +304,39 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
         vt = rt
         if n.s2 != "" { vt = n.s2 }
         # Fixed-length Array[T|N] cutting & padding on assignment!
-        if cg.tc.isFixedArray(vt) {
+        if cg.tc.isFixedArray(vt) && rt != "nil" {
             fl = cg.tc.arrayFixedLen(vt)
             et = cg.tc.arrayElemType(vt)
             ek = cg.elemKind(et)
-            fit = cg.nextTmp()
-            cg.emit(fit + " = call i64 @up_list_fit_array(i64 " + rv + ", i64 " + str(fl) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
-            if cg.p.nodes[n.a].kind == NodeKind.ListLit {
-                cg.emit("call void @up_overwrite(i64 " + rv + ", i64 " + fit + ", i32 0)")
+            if vt.endsWith("?") {
+                fitP = cg.nextTmp()
+                cg.emitAlloca(fitP + " = alloca i64")
+                cg.emit("store i64 0, ptr " + fitP)
+                fitNn = cg.nextTmp()
+                cg.emit(fitNn + " = icmp ne i64 " + rv + ", 0")
+                lFitGo = cg.nextLbl("fit_go")
+                lFitEnd = cg.nextLbl("fit_end")
+                cg.emit("br i1 " + fitNn + ", label %" + lFitGo + ", label %" + lFitEnd)
+                cg.body.append(lFitGo + ":\n")
+                fit0 = cg.nextTmp()
+                cg.emit(fit0 + " = call i64 @up_list_fit_array(i64 " + rv + ", i64 " + str(fl) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+                if cg.p.nodes[n.a].kind == NodeKind.ListLit {
+                    cg.emit("call void @up_overwrite(i64 " + rv + ", i64 " + fit0 + ", i32 0)")
+                }
+                cg.emit("store i64 " + fit0 + ", ptr " + fitP)
+                cg.emit("br label %" + lFitEnd)
+                cg.body.append(lFitEnd + ":\n")
+                fitOut = cg.nextTmp()
+                cg.emit(fitOut + " = load i64, ptr " + fitP)
+                rv = fitOut
+            } else {
+                fit = cg.nextTmp()
+                cg.emit(fit + " = call i64 @up_list_fit_array(i64 " + rv + ", i64 " + str(fl) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+                if cg.p.nodes[n.a].kind == NodeKind.ListLit {
+                    cg.emit("call void @up_overwrite(i64 " + rv + ", i64 " + fit + ", i32 0)")
+                }
+                rv = fit
             }
-            rv = fit
         }
         if !cg.isVarActive(vname) && cg.curFnMutCaps.has(vname) {
             scCell = "0"
@@ -707,7 +732,7 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
             mvVal = val
             if n.i1 != TokKind.Assign {
                 cur64 = cg.nextTmp()
-                cg.emit(cur64 + " = call i64 @up_gmap_get(i64 " + cont + ", i64 " + k64 + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit(cur64 + " = call i64 @up_gmap_get(i64 " + cont + ", i64 " + k64 + ")")
                 curV = cg.fromI64(cur64, mvt)
                 mvVal = cg.emitCompound(n.i1, mvt, curV, val)
             } else if mvt == "float" && vt == "int" {
@@ -902,7 +927,7 @@ func cgsEmitMatchStmt(cg: Codegen, n: Node) -> nil {
                             cg.body.append(lCmpS + ":\n")
                             sc = cg.nextTmp()
                             eqS = cg.nextTmp()
-                            cg.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                            cg.emit(sc + " = call i32 @up_str_cmp(ptr " + sv + ", ptr " + pv + ")")
                             cg.emit(eqS + " = icmp eq i32 " + sc + ", 0")
                             cg.emit("store i1 " + eqS + ", ptr " + cmpP)
                             cg.emit("br label %" + lEndS)
@@ -910,7 +935,7 @@ func cgsEmitMatchStmt(cg: Codegen, n: Node) -> nil {
                             cg.emit(cm + " = load i1, ptr " + cmpP)
                         } else {
                             sc = cg.nextTmp()
-                            cg.emit(sc + " = call i32 @strcmp(ptr " + sv + ", ptr " + pv + ")")
+                            cg.emit(sc + " = call i32 @up_str_cmp(ptr " + sv + ", ptr " + pv + ")")
                             cg.emit(cm + " = icmp eq i32 " + sc + ", 0")
                         }
                     } else if upIsFloatType(stNorm) {
@@ -1718,10 +1743,14 @@ func cgsEmitForGenericLoop(
     cg.terminated = false
     iv2 = cg.nextTmp()
     cg.emit(iv2 + " = load i64, ptr " + idxP)
+    ovRes = cg.nextTmp()
     iv3 = cg.nextTmp()
-    cg.emit(iv3 + " = add i64 " + iv2 + ", " + stepV)
+    ovFlag = cg.nextTmp()
+    cg.emit(ovRes + " = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 " + iv2 + ", i64 " + stepV + ")")
+    cg.emit(iv3 + " = extractvalue {i64, i1} " + ovRes + ", 0")
+    cg.emit(ovFlag + " = extractvalue {i64, i1} " + ovRes + ", 1")
     cg.emit("store i64 " + iv3 + ", ptr " + idxP)
-    cg.emit("br label %" + lc + fHintMd)
+    cg.emit("br i1 " + ovFlag + ", label %" + le + ", label %" + lc + fHintMd)
     cg.body.append(le + ":\n")
     if cg.curFuncReadOnly {
         if hasSavedRoFor { cg.roDerefCache = savedRoFor }
@@ -1756,7 +1785,7 @@ func cgsEmitForStmt(cg: Codegen, n: Node) -> nil {
             cg.emit("br i1 " + zChk + ", label %" + zBad + ", label %" + zOk)
             cg.body.append(zBad + ":\n")
             cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + cg.internStr("range() step argument must not be zero") + ", i32 " + str(n.line) + ", i32 1)")
-            cg.emit("unreachable")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
             cg.body.append(zOk + ":\n")
         }
     } else {
@@ -2076,8 +2105,18 @@ func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
                     cg.emit("call void @up_wasm_exc_clear()")
                 }
                 cg.emit("call void @up_scope_exit(i32 " + catSc + ")")
+                catSvCodeP = cg.nextTmp()
+                catSvMsgP = cg.nextTmp()
+                cg.emitAlloca(catSvCodeP + " = alloca i64")
+                cg.emitAlloca(catSvMsgP + " = alloca ptr")
+                cg.emit("call void @up_exc_save(ptr " + catSvCodeP + ", ptr " + catSvMsgP + ")")
                 cg.emitScopedBlock(n.c)
                 if !cg.terminated {
+                    catSvCode = cg.nextTmp()
+                    catSvMsg = cg.nextTmp()
+                    cg.emit(catSvCode + " = load i64, ptr " + catSvCodeP)
+                    cg.emit(catSvMsg + " = load ptr, ptr " + catSvMsgP)
+                    cg.emit("call void @up_exc_restore(i64 " + catSvCode + ", ptr " + catSvMsg + ")")
                     cg.emit("call void @up_exc_rethrow(i32 " + str(n.line) + ", i32 1)")
                     if cg.wasmMode {
                         cg.emitWasmUnwindReturn()
@@ -2512,7 +2551,22 @@ func cgsEmitCompound(cg: Codegen, op: int, vt: str, cur: str, rhs: str) -> str {
             cg.emit(r + " = call i64 @up_checked_srem(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)")
         }
     }
-    else if op == TokKind.FloorDivAssign { cg.emit(r + " = call i64 @up_floordiv_i64(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)") }
+    else if op == TokKind.FloorDivAssign {
+        if isU64C {
+            izU3 = cg.nextTmp()
+            lErrU3 = cg.nextLbl("ufdiv_z")
+            lOkU3 = cg.nextLbl("ufdiv_ok")
+            cg.emit(izU3 + " = icmp eq i64 " + rhs + ", 0")
+            cg.emit("br i1 " + izU3 + ", label %" + lErrU3 + ", label %" + lOkU3)
+            cg.body.append(lErrU3 + ":\n")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + cg.internStr("division by zero") + ", i32 0, i32 0)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOkU3 + ":\n")
+            cg.emit(r + " = udiv i64 " + cur + ", " + rhs)
+        } else {
+            cg.emit(r + " = call i64 @up_floordiv_i64(i64 " + cur + ", i64 " + rhs + ", i32 0, i32 0)")
+        }
+    }
     else if op == TokKind.PowAssign { cg.emit(r + " = call i64 @up_pow_i64(i64 " + cur + ", i64 " + rhs + ")") }
     else if op == TokKind.AndAssign { cg.emit(r + " = and i64 " + cur + ", " + rhs) }
     else if op == TokKind.OrAssign { cg.emit(r + " = or i64 " + cur + ", " + rhs) }

@@ -314,7 +314,9 @@ class TypeChecker {
     }
 
     func makeOpt(t: str) -> str {
-        if t == "nil" || t == "unknown" || t.endsWith("?") { return t }
+        if t == "nil" || t == "unknown" { return t }
+        if t.startsWith("fn(") { return "(" + t + ")?" }
+        if t.endsWith("?") { return t }
         return t + "?"
     }
 
@@ -489,30 +491,51 @@ class TypeChecker {
 
     func classStructurallySatisfiesInterface(clsName: str, ifaceName: str) -> bool {
         if !this.interfaceIds.has(ifaceName) || !this.clsMethods.has(ifaceName) { return false }
-        reqMs = this.clsMethods[ifaceName]
-        for i in range(len(reqMs)) {
-            rm = reqMs[i]
-            if rm == "init" { continue }
-            implKey = this.findClassMethodKey(clsName, rm)
-            if implKey == "" { return false }
-            reqKey = ifaceName + "__" + rm
-            if this.fnParamTypes.has(reqKey) && this.fnParamTypes.has(implKey) {
-                reqPs = this.fnParamTypes[reqKey]
-                impPs = this.fnParamTypes[implKey]
-                if len(reqPs) != len(impPs) { return false }
-                for pi in range(len(reqPs)) {
-                    # Skip implicit 'this' receiver at index 0
-                    if pi == 0 { continue }
-                    if !this.typesCompat(impPs[pi], reqPs[pi]) { return false }
+        qIf = List<str>()
+        visIf = Map<str, int>()
+        qIf.push(ifaceName)
+        visIf[ifaceName] = 1
+        qi = 0
+        while qi < len(qIf) {
+            curIf = qIf[qi]
+            qi += 1
+            if this.clsMethods.has(curIf) {
+                reqMs = this.clsMethods[curIf]
+                for i in range(len(reqMs)) {
+                    rm = reqMs[i]
+                    if rm == "init" { continue }
+                    implKey = this.findClassMethodKey(clsName, rm)
+                    if implKey == "" { return false }
+                    reqKey = curIf + "__" + rm
+                    if this.fnParamTypes.has(reqKey) && this.fnParamTypes.has(implKey) {
+                        reqPs = this.fnParamTypes[reqKey]
+                        impPs = this.fnParamTypes[implKey]
+                        if len(reqPs) != len(impPs) { return false }
+                        for pi in range(len(reqPs)) {
+                            # Skip implicit 'this' receiver at index 0
+                            if pi == 0 { continue }
+                            if !this.abiLayoutCompat(impPs[pi], reqPs[pi]) || !this.typesCompat(impPs[pi], reqPs[pi]) { return false }
+                        }
+                    }
+                    if this.fnRets.has(reqKey) && this.fnRets.has(implKey) {
+                        rRet = this.fnRets[reqKey]
+                        iRet = this.fnRets[implKey]
+                        if rRet == "nil" {
+                            if iRet != "nil" { return false }
+                        } else if !this.abiLayoutCompat(rRet, iRet) || !this.typesCompat(rRet, iRet) {
+                            return false
+                        }
+                    }
                 }
             }
-            if this.fnRets.has(reqKey) && this.fnRets.has(implKey) {
-                rRet = this.fnRets[reqKey]
-                iRet = this.fnRets[implKey]
-                if rRet == "nil" {
-                    if iRet != "nil" { return false }
-                } else if !this.typesCompat(rRet, iRet) {
-                    return false
+            if this.clsInterfaces.has(curIf) {
+                sups = this.clsInterfaces[curIf]
+                for si in range(len(sups)) {
+                    sn = sups[si]
+                    if this.interfaceIds.has(sn) && !visIf.has(sn) {
+                        visIf[sn] = 1
+                        qIf.push(sn)
+                    }
                 }
             }
         }
@@ -691,12 +714,9 @@ class TypeChecker {
     func arrayFixedLen(t: str) -> int {
         if !t.startsWith("Array[") { return -1 }
         inner = t.slice(6, len(t) - 1)
-        i = 0
-        while i < len(inner) {
-            if inner[i] == "|" {
-                return inner.readN(i + 1, len(inner) - (i + 1)).toStr().toInt()
-            }
-            i += 1
+        bar = inner.lastIndexOf("|")
+        if bar >= 0 {
+            return inner.readN(bar + 1, len(inner) - (bar + 1)).toStr().toInt()
         }
         return -1
     }
@@ -1000,8 +1020,8 @@ class TypeChecker {
     func typesCompat(expected: str, got: str) -> bool {
         if expected == "" || got == "" || got == "unknown" || expected == "unknown" || expected == "?" || got == "?" { return true }
         if expected == got { return true }
-        expOpt = expected.endsWith("?")
-        gotOpt = got.endsWith("?")
+        expOpt = expected.endsWith("?") && !expected.startsWith("fn(")
+        gotOpt = got.endsWith("?") && !got.startsWith("fn(")
         eBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(expected)))
         gBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(got)))
         if this.p.unionTypes.has(eBase) {
@@ -1065,8 +1085,11 @@ class TypeChecker {
                 }
                 return false
             }
-            # Mutable List<T> / Array[T|N] are invariant in element type (prevents List<Dog>->List<Animal>, List<int>->List<Union>, and List<str>->List<StrSpan> layout corruption)
-            if (this.stripOpt(this.stripFrozen(eEl)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gEl)) == "StrSpan") { return false }
+            # Mutable List<T> / Array[T|N] are invariant in element type (prevents List<Dog>->List<Animal>, List<int>->List<Union>, List<int>->List<uint64>/List<byte>, and List<str>->List<StrSpan> layout corruption)
+            eElBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(eEl)))
+            gElBase = this.normalizeEnumType(this.stripOpt(this.stripFrozen(gEl)))
+            if (eElBase == "StrSpan") != (gElBase == "StrSpan") { return false }
+            if upIsIntType(eElBase) && upIsIntType(gElBase) && eElBase != gElBase { return false }
             return this.typesCompat(eEl, gEl) && this.typesCompat(gEl, eEl)
         }
         # Map<K, V> compatibility (invariant in K and V)
@@ -1076,8 +1099,14 @@ class TypeChecker {
             gk = this.mapKeyType(gBase)
             ev = this.mapValType(eBase)
             gv = this.mapValType(gBase)
-            if (this.stripOpt(this.stripFrozen(ek)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gk)) == "StrSpan") { return false }
-            if (this.stripOpt(this.stripFrozen(ev)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gv)) == "StrSpan") { return false }
+            ekB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(ek)))
+            gkB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(gk)))
+            evB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(ev)))
+            gvB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(gv)))
+            if (ekB == "StrSpan") != (gkB == "StrSpan") { return false }
+            if (evB == "StrSpan") != (gvB == "StrSpan") { return false }
+            if upIsIntType(ekB) && upIsIntType(gkB) && ekB != gkB { return false }
+            if upIsIntType(evB) && upIsIntType(gvB) && evB != gvB { return false }
             return this.typesCompat(ek, gk) && this.typesCompat(gk, ek) && this.typesCompat(ev, gv) && this.typesCompat(gv, ev)
         }
         # Set<T> compatibility (invariant in T)
@@ -1085,7 +1114,10 @@ class TypeChecker {
             if !eBase.startsWith("Set<") || !gBase.startsWith("Set<") { return false }
             es = this.setElemType(eBase)
             gs = this.setElemType(gBase)
-            if (this.stripOpt(this.stripFrozen(es)) == "StrSpan") != (this.stripOpt(this.stripFrozen(gs)) == "StrSpan") { return false }
+            esB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(es)))
+            gsB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(gs)))
+            if (esB == "StrSpan") != (gsB == "StrSpan") { return false }
+            if upIsIntType(esB) && upIsIntType(gsB) && esB != gsB { return false }
             return this.typesCompat(es, gs) && this.typesCompat(gs, es)
         }
         # Wrapper handles: Weak<T>, UpFlow<T>, Side<T> (layout-preserving compatibility)
@@ -1162,6 +1194,7 @@ class TypeChecker {
     func abiLayoutCompat(a: str, b: str) -> bool {
         ab = this.stripOpt(this.stripFrozen(a))
         bb = this.stripOpt(this.stripFrozen(b))
+        if (ab == "nil") != (bb == "nil") { return false }
         if this.isTaggedUnion(ab) != this.isTaggedUnion(bb) { return false }
         if (ab == "StrSpan") != (bb == "StrSpan") { return false }
         if ab.startsWith("Span<") != bb.startsWith("Span<") { return false }
@@ -1226,6 +1259,11 @@ class TypeChecker {
         if (sBase.startsWith("List<") && dBase.startsWith("List<")) {
             sEl = this.arrayElemType(sBase)
             dEl = this.arrayElemType(dBase)
+            sElB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(sEl)))
+            dElB = this.normalizeEnumType(this.stripOpt(this.stripFrozen(dEl)))
+            if (sElB == "StrSpan") != (dElB == "StrSpan") { return "invalid" }
+            if upIsIntType(sElB) && upIsIntType(dElB) && sElB != dElB { return "invalid" }
+            if !this.abiLayoutCompat(sEl, dEl) { return "invalid" }
             if sEl == dEl || (this.typesCompat(dEl, sEl) && this.typesCompat(sEl, dEl)) { return "container" }
             return "invalid"
         }
@@ -1234,6 +1272,11 @@ class TypeChecker {
             if sBase.startsWith("Span<") { sEl2 = sBase.slice(5, len(sBase) - 1) } else { sEl2 = this.arrayElemType(sBase) }
             dEl2 = ""
             if dBase.startsWith("Span<") { dEl2 = dBase.slice(5, len(dBase) - 1) } else { dEl2 = this.arrayElemType(dBase) }
+            sEl2B = this.normalizeEnumType(this.stripOpt(this.stripFrozen(sEl2)))
+            dEl2B = this.normalizeEnumType(this.stripOpt(this.stripFrozen(dEl2)))
+            if (sEl2B == "StrSpan") != (dEl2B == "StrSpan") { return "invalid" }
+            if upIsIntType(sEl2B) && upIsIntType(dEl2B) && sEl2B != dEl2B { return "invalid" }
+            if !this.abiLayoutCompat(sEl2, dEl2) { return "invalid" }
             if sEl2 == dEl2 || (this.typesCompat(dEl2, sEl2) && this.typesCompat(sEl2, dEl2)) { return "container" }
             if dBase.startsWith("Span<") {
                 sC = this.resolveCls(this.stripOpt(this.stripFrozen(sEl2)))

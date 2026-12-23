@@ -793,6 +793,7 @@ entry:
   br label %loop
 loop:
   %off = phi i64 [ 0, %entry ], [ %off2, %cont ], [ %off, %retry_wait ]
+  %tries = phi i32 [ 0, %entry ], [ 0, %cont ], [ %tries2, %retry_wait ]
   %done = icmp uge i64 %off, %len
   br i1 %done, label %ok_done, label %step
 step:
@@ -807,10 +808,15 @@ cont:
 chk_err:
   %en = call i32 @up_net_get_errno()
   %is_intr = icmp eq i32 %en, 4
-  %is_again = icmp eq i32 %en, 11
+  %is_again_l = icmp eq i32 %en, 11
+  %is_again_d = icmp eq i32 %en, 35
+  %is_again = or i1 %is_again_l, %is_again_d
   %retry = or i1 %is_intr, %is_again
-  br i1 %retry, label %retry_wait, label %fail
+  %under = icmp slt i32 %tries, 4096
+  %can_retry = and i1 %retry, %under
+  br i1 %can_retry, label %retry_wait, label %fail
 retry_wait:
+  %tries2 = add i32 %tries, 1
   %y = call i32 @sched_yield()
   br label %loop
 ok_done:

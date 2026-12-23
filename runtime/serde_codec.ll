@@ -9344,7 +9344,9 @@ define internal fastcc ptr @up_serde_int_xlsx_read_all(i64 noundef %0) unnamed_a
   %214 = icmp ult i8 %213, 26
   %215 = add nsw i8 %205, -32
   %216 = select i1 %214, i8 %215, i8 %205
-  %217 = mul nsw i64 %206, 26
+  %col_cap_chk = icmp sgt i64 %206, 16384
+  %col_base = select i1 %col_cap_chk, i64 16384, i64 %206
+  %217 = mul nsw i64 %col_base, 26
   %218 = zext nneg i8 %216 to i64
   %219 = add i64 %217, -64
   %220 = add i64 %219, %218
@@ -9357,7 +9359,9 @@ define internal fastcc ptr @up_serde_int_xlsx_read_all(i64 noundef %0) unnamed_a
   %225 = freeze i64 %224
   %226 = icmp sgt i64 %225, 0
   %227 = add nsw i64 %225, -1
-  %228 = select i1 %226, i64 %227, i64 0
+  %col_hi = icmp sgt i64 %227, 16383
+  %col_clamped = select i1 %col_hi, i64 16383, i64 %227
+  %228 = select i1 %226, i64 %col_clamped, i64 0
   br label %229
 
 229:                                              ; preds = %223, %195

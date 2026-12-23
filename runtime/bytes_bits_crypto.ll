@@ -1788,11 +1788,24 @@ entry:
   call void @up_crypto_sha256_raw(ptr %n_ptr, i64 %nlen, ptr %n32)
   %tot = add i64 32, %n
   %out_raw = call ptr @malloc(i64 %tot)
+  %out_null = icmp eq ptr %out_raw, null
+  br i1 %out_null, label %oom_seal, label %seal_ok
+oom_seal:
+  call void @up_oom()
+  unreachable
+seal_ok:
   %ct_ptr = getelementptr i8, ptr %out_raw, i64 32
   %has_pt = icmp ugt i64 %n, 0
   br i1 %has_pt, label %do_enc, label %do_tag
 do_enc:
   %in_raw = call ptr @malloc(i64 %n)
+  %in_null = icmp eq ptr %in_raw, null
+  br i1 %in_null, label %oom_in, label %do_enc_ok
+oom_in:
+  call void @free(ptr %out_raw)
+  call void @up_oom()
+  unreachable
+do_enc_ok:
   call void @up_hex_decode_into(ptr %pt_ptr, ptr %in_raw, i64 %n)
   call void @up_chacha20_raw_buf(ptr %kenc, ptr %n32, i64 1, ptr %in_raw, ptr %ct_ptr, i64 %n)
   call void @free(ptr %in_raw)
@@ -1876,11 +1889,20 @@ run:
   %kenc = alloca [32 x i8], align 4
   %n32 = alloca [32 x i8], align 4
   call void @up_aead_subkey(ptr @.ext_aead_enc_pre, ptr %key, ptr %kenc)
-  %nlen = call i64 @strlen(ptr %nonce)
+  %nlen = call i64 @up_str_len(ptr %nonce)
   call void @up_crypto_sha256_raw(ptr %nonce, i64 %nlen, ptr %n32)
   %ct_hex = getelementptr i8, ptr %sealed_hex, i64 64
   %in_b = call ptr @malloc(i64 %ct_len)
   %out_b = call ptr @malloc(i64 %ct_len)
+  %in_null = icmp eq ptr %in_b, null
+  %out_null = icmp eq ptr %out_b, null
+  %any_null = or i1 %in_null, %out_null
+  br i1 %any_null, label %alloc_fail, label %do_dec
+alloc_fail:
+  call void @free(ptr %in_b)
+  call void @free(ptr %out_b)
+  ret ptr @.rt_str_empty
+do_dec:
   call void @up_hex_decode_into(ptr %ct_hex, ptr %in_b, i64 %ct_len)
   call void @up_chacha20_raw_buf(ptr %kenc, ptr %n32, i64 1, ptr %in_b, ptr %out_b, i64 %ct_len)
   %res = call ptr @up_raw_to_hex(ptr %out_b, i64 %ct_len)
@@ -1912,38 +1934,58 @@ ret_emp:
   ret ptr @.rt_str_empty
 rd_init:
   %buf0 = call ptr @malloc(i64 4096)
-  br label %loop
+  %buf0_null = icmp eq ptr %buf0, null
+  br i1 %buf0_null, label %rd_oom0, label %loop
+rd_oom0:
+  %cl0 = call i32 @close(i32 %fd)
+  ret ptr @.rt_str_empty
 loop:
   %buf = phi ptr [ %buf0, %rd_init ], [ %cbuf, %cont ]
   %cap = phi i64 [ 4096, %rd_init ], [ %ccap, %cont ]
   %len = phi i64 [ 0, %rd_init ], [ %len2, %cont ]
+  %hit_cap = icmp uge i64 %len, 67108864
+  br i1 %hit_cap, label %cap_done, label %chk_sp
+cap_done:
+  br label %done
+chk_sp:
   %space = sub i64 %cap, %len
   %need = icmp ult i64 %space, 4096
   br i1 %need, label %grow, label %do_rd
 grow:
-  %ncap = shl i64 %cap, 1
+  %ncap0 = shl i64 %cap, 1
+  %ncap_gt = icmp ugt i64 %ncap0, 67108864
+  %ncap = select i1 %ncap_gt, i64 67108864, i64 %ncap0
   %nbuf = call ptr @realloc(ptr %buf, i64 %ncap)
-  br label %do_rd
+  %nb_null = icmp eq ptr %nbuf, null
+  br i1 %nb_null, label %grow_oom, label %do_rd
+grow_oom:
+  call void @free(ptr %buf)
+  %clg = call i32 @close(i32 %fd)
+  ret ptr @.rt_str_empty
 do_rd:
-  %cbuf = phi ptr [ %buf, %loop ], [ %nbuf, %grow ]
-  %ccap = phi i64 [ %cap, %loop ], [ %ncap, %grow ]
+  %cbuf = phi ptr [ %buf, %chk_sp ], [ %nbuf, %grow ]
+  %ccap = phi i64 [ %cap, %chk_sp ], [ %ncap, %grow ]
   %dst = getelementptr i8, ptr %cbuf, i64 %len
-  %n = call i64 @read(i32 %fd, ptr %dst, i64 4096)
+  %rm = sub i64 %ccap, %len
+  %step_gt = icmp ugt i64 %rm, 4096
+  %rd_sz = select i1 %step_gt, i64 4096, i64 %rm
+  %n = call i64 @read(i32 %fd, ptr %dst, i64 %rd_sz)
   %pos = icmp sgt i64 %n, 0
   br i1 %pos, label %cont, label %done
 cont:
   %len2 = add i64 %len, %n
   br label %loop
 done:
+  %fbuf = phi ptr [ %buf, %cap_done ], [ %cbuf, %do_rd ]
   %cl = call i32 @close(i32 %fd)
   %is0 = icmp eq i64 %len, 0
   br i1 %is0, label %free_emp, label %enc
 free_emp:
-  call void @free(ptr %cbuf)
+  call void @free(ptr %fbuf)
   ret ptr @.rt_str_empty
 enc:
-  %hex = call ptr @up_raw_to_hex(ptr %cbuf, i64 %len)
-  call void @free(ptr %cbuf)
+  %hex = call ptr @up_raw_to_hex(ptr %fbuf, i64 %len)
+  call void @free(ptr %fbuf)
   ret ptr %hex
 }
 
@@ -2002,7 +2044,9 @@ sized:
   %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
   %r0 = call i64 @lseek(i32 %fd, i64 0, i32 0)
   %neg = icmp sle i64 %sz, 0
-  br i1 %neg, label %close_empty, label %alloc_it
+  %too_big = icmp sgt i64 %sz, 268435456
+  %skip_rb = or i1 %neg, %too_big
+  br i1 %skip_rb, label %close_empty, label %alloc_it
 close_empty:
   %c0 = call i32 @close(i32 %fd)
   %e0 = call i64 @up_bytes_alloc(i64 0)
@@ -2051,7 +2095,9 @@ do_open:
 do_seek:
   %fend = call i64 @lseek(i32 %fd, i64 0, i32 2)
   %ebad = icmp sle i64 %fend, %start
-  br i1 %ebad, label %close_empty, label %seek_pos
+  %ef_big = icmp sgt i64 %fend, 268435456
+  %ebad2 = or i1 %ebad, %ef_big
+  br i1 %ebad2, label %close_empty, label %seek_pos
 seek_pos:
   %rem_f = sub i64 %fend, %start
   %clamped_hi = icmp sgt i64 %length, %rem_f

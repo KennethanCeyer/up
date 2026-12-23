@@ -1465,7 +1465,12 @@ define internal i64 @up_json_push_str(i64 %h, ptr %v) {
 entry:
   %arr = call ptr @up_json_node_of(i64 %h)
   %ok = icmp ne ptr %arr, null
-  br i1 %ok, label %do_push, label %ret
+  br i1 %ok, label %chk_arr, label %ret
+chk_arr:
+  %akp = getelementptr %UpJsonNode, ptr %arr, i32 0, i32 0
+  %ak = load i8, ptr %akp
+  %is_arr = icmp eq i8 %ak, 6
+  br i1 %is_arr, label %do_push, label %ret
 do_push:
   %sn = call ptr @up_json_alloc_node(i8 5)
   %vl = call i64 @strlen(ptr %v)
@@ -1482,7 +1487,12 @@ define internal i64 @up_json_push_int(i64 %h, i64 %v) {
 entry:
   %arr = call ptr @up_json_node_of(i64 %h)
   %ok = icmp ne ptr %arr, null
-  br i1 %ok, label %do_push, label %ret
+  br i1 %ok, label %chk_arr, label %ret
+chk_arr:
+  %akp = getelementptr %UpJsonNode, ptr %arr, i32 0, i32 0
+  %ak = load i8, ptr %akp
+  %is_arr = icmp eq i8 %ak, 6
+  br i1 %is_arr, label %do_push, label %ret
 do_push:
   %in = call ptr @up_json_alloc_node(i8 3)
   %ip = getelementptr %UpJsonNode, ptr %in, i32 0, i32 2
@@ -1497,7 +1507,12 @@ define internal i64 @up_json_push_float(i64 %h, double %v) {
 entry:
   %arr = call ptr @up_json_node_of(i64 %h)
   %ok = icmp ne ptr %arr, null
-  br i1 %ok, label %do_push, label %ret
+  br i1 %ok, label %chk_arr, label %ret
+chk_arr:
+  %akp = getelementptr %UpJsonNode, ptr %arr, i32 0, i32 0
+  %ak = load i8, ptr %akp
+  %is_arr = icmp eq i8 %ak, 6
+  br i1 %is_arr, label %do_push, label %ret
 do_push:
   %fn = call ptr @up_json_alloc_node(i8 4)
   %fp = getelementptr %UpJsonNode, ptr %fn, i32 0, i32 3
@@ -1512,7 +1527,12 @@ define internal i64 @up_json_push_bool(i64 %h, i1 %v) {
 entry:
   %arr = call ptr @up_json_node_of(i64 %h)
   %ok = icmp ne ptr %arr, null
-  br i1 %ok, label %do_push, label %ret
+  br i1 %ok, label %chk_arr, label %ret
+chk_arr:
+  %akp = getelementptr %UpJsonNode, ptr %arr, i32 0, i32 0
+  %ak = load i8, ptr %akp
+  %is_arr = icmp eq i8 %ak, 6
+  br i1 %is_arr, label %do_push, label %ret
 do_push:
   %bn = call ptr @up_json_alloc_node(i8 2)
   %bp = getelementptr %UpJsonNode, ptr %bn, i32 0, i32 1
@@ -1536,7 +1556,12 @@ entry:
   %not_self = icmp ne ptr %arr, %cnode
   %ok0 = and i1 %ok1, %ok2
   %ok = and i1 %ok0, %not_self
-  br i1 %ok, label %chk_cyc, label %ret
+  br i1 %ok, label %chk_arr, label %ret
+chk_arr:
+  %akp = getelementptr %UpJsonNode, ptr %arr, i32 0, i32 0
+  %ak = load i8, ptr %akp
+  %is_arr = icmp eq i8 %ak, 6
+  br i1 %is_arr, label %chk_cyc, label %ret
 chk_cyc:
   %arcp = getelementptr %UpJsonNode, ptr %arr, i32 0, i32 9
   %arc = load i32, ptr %arcp
@@ -1807,7 +1832,15 @@ entry:
   store ptr null, ptr %bp0
   store i64 0, ptr %bp1
   store i64 0, ptr %bp2
+  store i32 0, ptr @up_g_json_str_depth, align 4
+  %jb = call ptr @up_try_push()
+  %sj = call i32 @_setjmp(ptr %jb) returns_twice
+  %caught = icmp ne i32 %sj, 0
+  br i1 %caught, label %on_exc, label %do_str
+do_str:
   call void @up_json_stringify_node(ptr %buf, ptr %n)
+  call void @up_try_pop()
+  store i32 0, ptr @up_g_json_str_depth, align 4
   %d = load ptr, ptr %bp0
   %len = load i64, ptr %bp1
   %has = icmp ne ptr %d, null
@@ -1815,6 +1848,12 @@ entry:
   %out = call ptr @up_str_copy_scope(ptr %src, i64 %len)
   call void @free(ptr %d)
   ret ptr %out
+on_exc:
+  store i32 0, ptr @up_g_json_str_depth, align 4
+  %d_exc = load ptr, ptr %bp0
+  call void @free(ptr %d_exc)
+  call void @up_exc_rethrow(i32 0, i32 0)
+  unreachable
 }
 
 define internal ptr @up_json_quote(ptr %s) {

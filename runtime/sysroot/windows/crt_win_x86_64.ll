@@ -195,12 +195,22 @@ entry:
 
 define i32 @close(i32 %fd) {
 entry:
+  %neg = icmp slt i32 %fd, 0
+  br i1 %neg, label %err, label %go
+err:
+  ret i32 -1
+go:
   %r = call i32 @_close(i32 %fd)
   ret i32 %r
 }
 
 define i64 @read(i32 %fd, ptr %buf, i64 %n) {
 entry:
+  %neg = icmp slt i32 %fd, 0
+  br i1 %neg, label %err, label %go
+err:
+  ret i64 -1
+go:
   %n32 = trunc i64 %n to i32
   %r = call i32 @_read(i32 %fd, ptr %buf, i32 %n32)
   %r64 = sext i32 %r to i64
@@ -209,6 +219,11 @@ entry:
 
 define i64 @write(i32 %fd, ptr %buf, i64 %n) {
 entry:
+  %neg = icmp slt i32 %fd, 0
+  br i1 %neg, label %err, label %go
+err:
+  ret i64 -1
+go:
   %n32 = trunc i64 %n to i32
   %r = call i32 @_write(i32 %fd, ptr %buf, i32 %n32)
   %r64 = sext i32 %r to i64

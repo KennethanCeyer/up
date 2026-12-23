@@ -37,6 +37,7 @@ declare void @_longjmp(ptr, i32) noreturn
 declare double @llvm.sqrt.f64(double)
 declare double @llvm.fabs.f64(double)
 declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
 declare i1 @llvm.expect.i1(i1, i1)
 
 ; === Runtime struct layouts ===
@@ -253,14 +254,18 @@ done:
 define internal ptr @up_stacktrace() {
 entry:
   %d = load i32, ptr @up_g_frame_depth
-  %buf = call ptr @up_str_alloc(i64 4096)
+  %buf = alloca [4096 x i8], align 1
   %off0 = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 4096, ptr @.rt_st_hdr)
-  %off0_64 = sext i32 %off0 to i64
+  %off0_neg = icmp slt i32 %off0, 0
+  %off0_c = select i1 %off0_neg, i32 0, i32 %off0
+  %off0_64 = sext i32 %off0_c to i64
+  %off0_hi = icmp ugt i64 %off0_64, 4095
+  %off0_ok = select i1 %off0_hi, i64 4095, i64 %off0_64
   br label %loop
 loop:
   %i = phi i32 [ %d, %entry ], [ %i_dec, %body ]
   %num = phi i32 [ 0, %entry ], [ %num_next, %body ]
-  %off = phi i64 [ %off0_64, %entry ], [ %off_next, %body ]
+  %off = phi i64 [ %off0_ok, %entry ], [ %off_next, %body ]
   %end = icmp eq i32 %i, 0
   %full = icmp uge i64 %off, 3900
   %stop = or i1 %end, %full
@@ -278,12 +283,17 @@ body:
   %dst = getelementptr i8, ptr %buf, i64 %off
   %rem = sub i64 4096, %off
   %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %dst, i64 %rem, ptr @.rt_st_frame, i32 %num, ptr %fn, i32 %ln, i32 %cl)
-  %n64 = sext i32 %n to i64
-  %off_next = add i64 %off, %n64
+  %n_neg = icmp slt i32 %n, 0
+  %n_c = select i1 %n_neg, i32 0, i32 %n
+  %n64 = sext i32 %n_c to i64
+  %off_raw = add i64 %off, %n64
+  %off_ov = icmp ugt i64 %off_raw, 4095
+  %off_next = select i1 %off_ov, i64 4095, i64 %off_raw
   %num_next = add i32 %num, 1
   br label %loop
 done:
-  ret ptr %buf
+  %out = call ptr @up_str_copy_scope(ptr %buf, i64 %off)
+  ret ptr %out
 }
 
 ; === Error reporting (writes directly to fd 2 / stderr with automatic stacktrace) ===
@@ -5640,6 +5650,7 @@ m_str:
 ms_copy:
   %ssp = getelementptr ptr, ptr %sdata, i64 %i
   %sv = load ptr, ptr %ssp
+  call void @up_str_mark_shared(ptr %sv)
   call void @up_str_promote(ptr %sv, i32 %sc)
   store ptr %sv, ptr %dsp
   br label %mlatch
@@ -5996,6 +6007,7 @@ chk_s:
   br i1 %is_s, label %prom_s, label %latch
 prom_s:
   %vs = load ptr, ptr %dst_p
+  call void @up_str_mark_shared(ptr %vs)
   call void @up_str_promote(ptr %vs, i32 %dsc)
   br label %latch
 latch:
@@ -7381,6 +7393,10 @@ entry:
 ret0:
   ret i64 0
 ld0:
+  %slen = call i64 @up_str_len(ptr %s)
+  %e_len = icmp eq i64 %slen, 0
+  br i1 %e_len, label %ret0, label %ld_b0
+ld_b0:
   %b0 = load i8, ptr %s
   %e0 = icmp eq i8 %b0, 0
   br i1 %e0, label %ret0, label %dec
@@ -7393,7 +7409,9 @@ r1:
 chk2:
   %m2 = and i64 %u0, 224
   %is2 = icmp eq i64 %m2, 192
-  br i1 %is2, label %d2, label %chk3
+  %ok2 = icmp uge i64 %slen, 2
+  %go2 = and i1 %is2, %ok2
+  br i1 %go2, label %d2, label %chk3
 d2:
   %p1 = getelementptr i8, ptr %s, i64 1
   %b1 = load i8, ptr %p1
@@ -7406,7 +7424,9 @@ d2:
 chk3:
   %m3 = and i64 %u0, 240
   %is3 = icmp eq i64 %m3, 224
-  br i1 %is3, label %d3, label %chk4
+  %ok3 = icmp uge i64 %slen, 3
+  %go3 = and i1 %is3, %ok3
+  br i1 %go3, label %d3, label %chk4
 d3:
   %p31 = getelementptr i8, ptr %s, i64 1
   %p32 = getelementptr i8, ptr %s, i64 2
@@ -7425,7 +7445,9 @@ d3:
 chk4:
   %m4 = and i64 %u0, 248
   %is4 = icmp eq i64 %m4, 240
-  br i1 %is4, label %d4, label %r1
+  %ok4 = icmp uge i64 %slen, 4
+  %go4 = and i1 %is4, %ok4
+  br i1 %go4, label %d4, label %r1
 d4:
   %p41 = getelementptr i8, ptr %s, i64 1
   %p42 = getelementptr i8, ptr %s, i64 2

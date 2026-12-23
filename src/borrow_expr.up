@@ -114,7 +114,7 @@ func bcInferExprTyBasic(bc: BorrowChecker, n: Node) -> str {
     return ""
 }
 
-func bcInferExprTyRest(bc: BorrowChecker, n: Node) -> str {
+func bcInferExprTyRest(bc: BorrowChecker, id: int, n: Node) -> str {
     if n.kind == NodeKind.MethodCall || n.kind == NodeKind.OptMethodCall {
         rtRaw = bc.inferExprTy(n.a)
         rt = bc.tc.stripFrozen(rtRaw)
@@ -282,6 +282,25 @@ func bcInferExprTyRest(bc: BorrowChecker, n: Node) -> str {
         if len(n.kids) > 0 { return "List<" + bc.inferExprTy(n.kids[0]) + ">" }
         return "List<int>"
     }
+    if n.kind == NodeKind.SetLit {
+        if len(n.kids) > 0 { return "Set<" + bc.inferExprTy(n.kids[0]) + ">" }
+        return "Set<int>"
+    }
+    if n.kind == NodeKind.MapLit {
+        if bc.tc.mapLitTypes.has(id) { return bc.tc.mapLitTypes[id] }
+        if len(n.kids) >= 2 { return "Map<" + bc.inferExprTy(n.kids[0]) + "," + bc.inferExprTy(n.kids[1]) + ">" }
+        return "Map<str,int>"
+    }
+    if n.kind == NodeKind.TupleLit {
+        sbT = StrBuf()
+        sbT.append("(")
+        for ti in range(len(n.kids)) {
+            if ti > 0 { sbT.append(",") }
+            sbT.append(bc.inferExprTy(n.kids[ti]))
+        }
+        sbT.append(")")
+        return sbT.str()
+    }
     return "int"
 }
 
@@ -291,7 +310,7 @@ func bcInferExprTy(bc: BorrowChecker, id: int) -> str {
     n = bc.p.nodes[id]
     r = bcInferExprTyBasic(bc, n)
     if r != "" { return r }
-    return bcInferExprTyRest(bc, n)
+    return bcInferExprTyRest(bc, id, n)
 }
 
 func bcCheckUpFlowExprSendable(bc: BorrowChecker, nid: int, line: int) -> nil {
@@ -408,6 +427,17 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.Lambda {
+        for fiL in range(len(bc.activeTracked)) {
+            fvL = bc.activeTracked[fiL]
+            if !bc.isVarActive(fvL) || !bc.vars.has(fvL) || !bc.vars[fvL].startsWith("UpFlow<") { continue }
+            shF = false
+            for piL in range(len(n.slist)) {
+                if n.slist[piL] == fvL { shF = true; break }
+            }
+            if !shF && bc.nodeUsesIdent(n.a, fvL) {
+                bc.bcRecordErr("E_FLOW_ESCAPE", "cannot capture linear UpFlow '" + fvL + "' inside closure", "settle '" + fvL + "' with `down` before creating the closure", n.line)
+            }
+        }
         for siL in range(len(bc.activeSpans)) {
             spL = bc.activeSpans[siL]
             if !bc.isVarActive(spL) { continue }
@@ -439,7 +469,12 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
             bc.bindVar(n.slist[pi], pt)
         }
         if n.i1 == 1 {
-            if n.a >= 0 { bc.checkExpr(n.a, false) }
+            if n.a >= 0 {
+                lRetT = bc.checkExpr(n.a, false)
+                if bc.isSpanType(lRetT) {
+                    bc.bcRecordErr("E_BORROW_ESCAPE", "cannot return borrowed view '" + lRetT + "' from lambda", "copy the view with .toStr() or .toList() before returning", n.line)
+                }
+            }
         } else if n.a >= 0 {
             bc.checkStmt(n.a)
         }
@@ -482,17 +517,18 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
         return bc.inferExprTy(id)
     }
     if n.kind == NodeKind.NewGen {
-        # Reject containers holding borrowed views: List<StrSpan>(), Map<K, StrSpan>()
-        if n.s1 == "List" && bc.isSpanType(n.s2) {
-            bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type '" + n.s2 + "' inside list")
+        # Reject containers holding borrowed views: List<StrSpan>(), Set<StrSpan>(), Map<StrSpan, V>(), Map<K, StrSpan>()
+        if (n.s1 == "List" || n.s1 == "Set") && bc.isSpanType(n.s2) {
+            bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type '" + n.s2 + "' inside " + n.s1)
         }
         if n.s1 == "Map" {
             i = 0
             while i < len(n.s2) {
                 if n.s2[i] == "," {
+                    ktM = n.s2.readN(0, i).toStr().trim()
                     vt = n.s2.readN(i + 1, len(n.s2) - 1 - i).toStr().trim()
-                    if bc.isSpanType(vt) {
-                        bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type '" + vt + "' inside Map")
+                    if bc.isSpanType(ktM) || bc.isSpanType(vt) {
+                        bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view type inside Map")
                     }
                     break
                 }
@@ -525,6 +561,15 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
             if bc.isSpanType(et) {
                 bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in tuple literal")
             }
+            if et.startsWith("UpFlow<") {
+                kn = bc.p.nodes[n.kids[i]]
+                if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) {
+                    if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
+                        bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
+                    }
+                    bc.flowState[kn.s1] = 1
+                }
+            }
         }
         return bc.inferExprTy(id)
     }
@@ -533,6 +578,15 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
             et = bc.checkExpr(n.kids[i], false)
             if bc.isSpanType(et) {
                 bc.errs.push("compile error [E_BORROW_ESCAPE] at line " + str(n.line) + ": cannot store borrowed view in map/set literal")
+            }
+            if et.startsWith("UpFlow<") {
+                kn = bc.p.nodes[n.kids[i]]
+                if kn.kind == NodeKind.Ident && bc.isVarActive(kn.s1) {
+                    if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
+                        bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
+                    }
+                    bc.flowState[kn.s1] = 1
+                }
             }
         }
         return bc.inferExprTy(id)
@@ -554,11 +608,11 @@ func bcCheckExprBasic(bc: BorrowChecker, id: int, n: Node, allowDroppedIdent: bo
                     bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot invoke closure/function value '" + calleeT + "' across thread boundary in up flow (hint: call a top-level function or method on a Sendable receiver)")
                 }
             } else if cn.kind == NodeKind.Call {
-                if bc.isVarActive(cn.s1) && bc.vars.has(cn.s1) {
-                    vtUp = bc.vars[cn.s1]
-                    if upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(vtUp))) {
-                        bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot invoke closure/function value '" + cn.s1 + "' across thread boundary in up flow (hint: call a top-level function or method on a Sendable receiver)")
-                    }
+                vtUp = ""
+                if bc.isVarActive(cn.s1) && bc.vars.has(cn.s1) { vtUp = bc.vars[cn.s1] }
+                else if bc.tc.globalTypes.has(cn.s1) { vtUp = bc.tc.globalTypes[cn.s1] }
+                if vtUp != "" && upIsFnType(bc.tc.stripOpt(bc.tc.stripFrozen(vtUp))) {
+                    bc.errs.push("compile error [E_NOT_SENDABLE] at line " + str(n.line) + ": cannot invoke closure/function value '" + cn.s1 + "' across thread boundary in up flow (hint: call a top-level function or method on a Sendable receiver)")
                 }
             } else if cn.kind == NodeKind.MethodCall || cn.kind == NodeKind.OptMethodCall {
                 recvT = bc.checkExpr(cn.a, false)
@@ -757,6 +811,7 @@ func bcCheckExprUpQueryAndCall(bc: BorrowChecker, id: int, n: Node) -> str {
                     if bc.flowState.has(kn.s1) && bc.flowState[kn.s1] == 1 {
                         bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": upflow '" + kn.s1 + "' was already consumed or moved")
                     }
+                    bc.flowState[kn.s1] = 1
                 }
             }
             if hasMut && bc.intListContains(bc.fnMutatesParams[n.s1], i) {

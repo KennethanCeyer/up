@@ -141,11 +141,11 @@ no:
 }
 
 ; === random package (xoshiro256** PRNG + SplitMix64) ===
-@up_rng_s0   = internal global i64 0, align 8
-@up_rng_s1   = internal global i64 0, align 8
-@up_rng_s2   = internal global i64 0, align 8
-@up_rng_s3   = internal global i64 0, align 8
-@up_rng_init = internal global i1 false, align 1
+@up_rng_s0   = internal thread_local global i64 0, align 8
+@up_rng_s1   = internal thread_local global i64 0, align 8
+@up_rng_s2   = internal thread_local global i64 0, align 8
+@up_rng_s3   = internal thread_local global i64 0, align 8
+@up_rng_init = internal thread_local global i1 false, align 1
 
 define internal i64 @up_splitmix64(ptr %state_ptr) {
 entry:
@@ -833,13 +833,18 @@ ret_emp:
   %e = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
   ret ptr %e
 prep:
-  %alloc_n = add i64 %max_len, 1
+  %hi_m = icmp sgt i64 %max_len, 67108864
+  %eff_max = select i1 %hi_m, i64 67108864, i64 %max_len
+  %alloc_n = add i64 %eff_max, 1
   %tmp = call ptr @malloc(i64 %alloc_n)
+  %tmp_null = icmp eq ptr %tmp, null
+  br i1 %tmp_null, label %ret_emp, label %prep_ok
+prep_ok:
   store i64 0, ptr %cnt
   br label %drain_u
 drain_u:
   %c1 = load i64, ptr %cnt
-  %need1 = icmp slt i64 %c1, %max_len
+  %need1 = icmp slt i64 %c1, %eff_max
   %un = load i64, ptr @up_io_unbuf_len
   %has_u = icmp sgt i64 %un, 0
   %go_u = and i1 %need1, %has_u
@@ -856,7 +861,7 @@ step_u:
   br label %drain_u
 drain_b:
   %c2 = load i64, ptr %cnt
-  %need2 = icmp slt i64 %c2, %max_len
+  %need2 = icmp slt i64 %c2, %eff_max
   %hd = load i64, ptr @up_io_inbuf_head
   %tl = load i64, ptr @up_io_inbuf_tail
   %has_b = icmp slt i64 %hd, %tl
@@ -884,6 +889,9 @@ ensure_buf:
 init_buf:
   %cap0 = load i64, ptr @up_io_inbuf_cap
   %nb = call ptr @malloc(i64 %cap0)
+  %nb_null = icmp eq ptr %nb, null
+  br i1 %nb_null, label %finish, label %init_ok
+init_ok:
   store ptr %nb, ptr @up_io_inbuf_ptr
   br label %do_refill
 do_refill:
@@ -893,8 +901,8 @@ do_refill:
   %got = icmp sgt i64 %nr, 0
   br i1 %got, label %copy_refill, label %finish
 copy_refill:
-  %take_gt = icmp sgt i64 %nr, %max_len
-  %take = select i1 %take_gt, i64 %max_len, i64 %nr
+  %take_gt = icmp sgt i64 %nr, %eff_max
+  %take = select i1 %take_gt, i64 %eff_max, i64 %nr
   call ptr @memcpy(ptr %tmp, ptr %bufp, i64 %take)
   store i64 %take, ptr %cnt
   store i64 %take, ptr @up_io_inbuf_head

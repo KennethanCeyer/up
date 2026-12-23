@@ -2542,7 +2542,11 @@ entry:
   %sz = add i64 %n, 1
   %bytes = shl i64 %sz, 3
   %arr = call ptr @malloc(i64 %bytes)
-  br label %loop
+  %arr_null = icmp eq ptr %arr, null
+  br i1 %arr_null, label %oom_argv, label %loop
+oom_argv:
+  call void @up_oom()
+  unreachable
 loop:
   %i = phi i64 [ 0, %entry ], [ %ni, %body ]
   %done = icmp sge i64 %i, %n
@@ -2825,8 +2829,8 @@ write_in_go:
   %cur_io = load i64, ptr %inoff_p
   %tot_il = load i64, ptr %inlen_p
   %in_rem = sub i64 %tot_il, %cur_io
-  %in_gt = icmp sgt i64 %in_rem, 4096
-  %in_step = select i1 %in_gt, i64 4096, i64 %in_rem
+  %in_gt = icmp sgt i64 %in_rem, 512
+  %in_step = select i1 %in_gt, i64 512, i64 %in_rem
   %in_src = getelementptr i8, ptr %stdin_s, i64 %cur_io
   %in_wr = call i64 @write(i32 %in_w, ptr %in_src, i64 %in_step)
   %in_ok = icmp sgt i64 %in_wr, 0
@@ -3031,7 +3035,8 @@ entry:
 ret_neg:
   ret i64 -1
 wr:
-  %n = call i64 @strlen(ptr %s)
+  call void @up_net_ignore_sigpipe()
+  %n = call i64 @up_str_len(ptr %s)
   br label %wloop
 wloop:
   %off = phi i64 [ 0, %wr ], [ %off2, %wcont ]
@@ -3060,6 +3065,7 @@ entry:
 ret_neg:
   ret i64 -1
 wr:
+  call void @up_net_ignore_sigpipe()
   %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
   %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
   %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
@@ -3104,8 +3110,13 @@ entry:
   br i1 %bad, label %emp, label %do_r
 do_r:
   %pos = icmp sgt i64 %max_b, 0
-  %cap = select i1 %pos, i64 %max_b, i64 4096
+  %cap0 = select i1 %pos, i64 %max_b, i64 4096
+  %hi_c = icmp sgt i64 %cap0, 67108864
+  %cap = select i1 %hi_c, i64 67108864, i64 %cap0
   %tmp = call ptr @malloc(i64 %cap)
+  %tmp_null = icmp eq ptr %tmp, null
+  br i1 %tmp_null, label %emp, label %do_read
+do_read:
   %got = call i64 @read(i32 %fd, ptr %tmp, i64 %cap)
   %ok = icmp sgt i64 %got, 0
   br i1 %ok, label %mk, label %free_emp
@@ -3260,8 +3271,12 @@ define internal i1 @up_child_proc_kill(i64 %h) {
 entry:
   %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
   %p0 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 0
+  %p4 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 4
   %pid = load i32, ptr %p0
-  %ok = icmp sgt i32 %pid, 0
+  %waited = load i8, ptr %p4
+  %ok_pid = icmp sgt i32 %pid, 0
+  %not_waited = icmp eq i8 %waited, 0
+  %ok = and i1 %ok_pid, %not_waited
   br i1 %ok, label %do_k, label %ret_f
 do_k:
   %np = sub i32 0, %pid

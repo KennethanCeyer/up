@@ -1074,6 +1074,34 @@ func cgtEmitPackUnion(cg: Codegen, val: str, srcTy: str, dstUnionTy: str)  -> st
     sb = cg.stripOpt(cg.tc.stripFrozen(srcTy))
     if sb == ub { return val }
     if srcTy == "nil" { return "{ i8 -1, i64 0 }" }
+    if cg.tc.isTaggedUnion(sb) {
+        srcParts = cg.tc.unionParts(sb)
+        sTag = cg.nextTmp()
+        sPay = cg.nextTmp()
+        cg.emit(sTag + " = extractvalue { i8, i64 } " + val + ", 0")
+        cg.emit(sPay + " = extractvalue { i8, i64 } " + val + ", 1")
+        dstTag = "i8 -1"
+        for spi in range(len(srcParts)) {
+            dIdx = cg.tc.unionMemberIdx(ub, cg.stripOpt(cg.tc.stripFrozen(srcParts[spi])))
+            if dIdx >= 0 {
+                eqT = cg.nextTmp()
+                cg.emit(eqT + " = icmp eq i8 " + sTag + ", " + str(spi))
+                nxtT = cg.nextTmp()
+                if dstTag == "i8 -1" {
+                    cg.emit(nxtT + " = select i1 " + eqT + ", i8 " + str(dIdx) + ", i8 -1")
+                } else {
+                    cg.emit(nxtT + " = select i1 " + eqT + ", i8 " + str(dIdx) + ", i8 " + dstTag)
+                }
+                dstTag = nxtT
+            }
+        }
+        if dstTag == "i8 -1" { return "{ i8 -1, i64 0 }" }
+        uw0 = cg.nextTmp()
+        uw1 = cg.nextTmp()
+        cg.emit(uw0 + " = insertvalue { i8, i64 } undef, i8 " + dstTag + ", 0")
+        cg.emit(uw1 + " = insertvalue { i8, i64 } " + uw0 + ", i64 " + sPay + ", 1")
+        return uw1
+    }
     tagIdx = cg.tc.unionMemberIdx(ub, sb)
     if tagIdx < 0 { tagIdx = 0 }
     pay = val
@@ -1130,9 +1158,93 @@ func cgtCoerceToType(cg: Codegen, val: str, srcTy: str, dstTy: str)  -> str {
 func cgtCoerceToLlvm(cg: Codegen, val: str, srcTy: str, dstLlvm: str)  -> str {
     if srcTy == "nil" { return cg.nullValForLlvm(dstLlvm) }
     if dstLlvm == "double" && cg.llvmTy(srcTy) == "i64" {
+        sbC = cg.stripOpt(cg.tc.stripFrozen(srcTy))
+        if sbC == "uint64" {
+            rU = cg.nextTmp()
+            cg.emit(rU + " = uitofp i64 " + val + " to double")
+            return rU
+        }
         return cg.coerceFloat(val, "int")
     }
     return val
+}
+
+func cgtPromoteTaggedUnionPayload(cg: Codegen, valReg: str, unionTy: str, targetScope: str) -> nil {
+    if targetScope == "" || !cg.tc.isTaggedUnion(unionTy) { return }
+    uParts = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(unionTy)))
+    hasManaged = false
+    for ui0 in range(len(uParts)) {
+        upT0 = cg.stripOpt(cg.tc.stripFrozen(uParts[ui0]))
+        if upT0 == "str" || cg.isHeapHandle(upT0) {
+            hasManaged = true
+            break
+        }
+    }
+    if !hasManaged { return }
+    uTag = cg.nextTmp()
+    uPay = cg.nextTmp()
+    cg.emit(uTag + " = extractvalue { i8, i64 } " + valReg + ", 0")
+    cg.emit(uPay + " = extractvalue { i8, i64 } " + valReg + ", 1")
+    for ui in range(len(uParts)) {
+        upT = cg.stripOpt(cg.tc.stripFrozen(uParts[ui]))
+        if upT == "str" || cg.isHeapHandle(upT) {
+            lProm = cg.nextLbl("uprom_" + str(ui))
+            lSkip = cg.nextLbl("uskip_" + str(ui))
+            isT = cg.nextTmp()
+            cg.emit(isT + " = icmp eq i8 " + uTag + ", " + str(ui))
+            cg.emit("br i1 " + isT + ", label %" + lProm + ", label %" + lSkip)
+            cg.body.append(lProm + ":\n")
+            if upT == "str" {
+                spU = cg.nextTmp()
+                cg.emit(spU + " = inttoptr i64 " + uPay + " to ptr")
+                cg.emit("call void @up_str_mark_shared(ptr " + spU + ")")
+                cg.emit("call void @up_str_promote(ptr " + spU + ", i32 " + targetScope + ")")
+            } else {
+                cg.emit("call void @up_mark_shared(i64 " + uPay + ")")
+                cg.emit("call void @up_promote(i64 " + uPay + ", i32 " + targetScope + ")")
+            }
+            cg.emit("br label %" + lSkip)
+            cg.body.append(lSkip + ":\n")
+        }
+    }
+}
+
+func cgtEmitSafeFloatToInt(cg: Codegen, fv: str) -> str {
+    resP = cg.nextTmp()
+    cg.emitAlloca(resP + " = alloca i64")
+    cg.emit("store i64 0, ptr " + resP)
+    isOrd = cg.nextTmp()
+    cg.emit(isOrd + " = fcmp ord double " + fv + ", " + fv)
+    lOrd = cg.nextLbl("sf2i_ord")
+    lHi = cg.nextLbl("sf2i_hi")
+    lChkLo = cg.nextLbl("sf2i_chklo")
+    lLo = cg.nextLbl("sf2i_lo")
+    lIn = cg.nextLbl("sf2i_in")
+    lEnd = cg.nextLbl("sf2i_end")
+    cg.emit("br i1 " + isOrd + ", label %" + lOrd + ", label %" + lEnd)
+    cg.body.append(lOrd + ":\n")
+    geMax = cg.nextTmp()
+    cg.emit(geMax + " = fcmp oge double " + fv + ", 9223372036854775808.0")
+    cg.emit("br i1 " + geMax + ", label %" + lHi + ", label %" + lChkLo)
+    cg.body.append(lHi + ":\n")
+    cg.emit("store i64 9223372036854775807, ptr " + resP)
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lChkLo + ":\n")
+    leMin = cg.nextTmp()
+    cg.emit(leMin + " = fcmp ole double " + fv + ", -9223372036854775808.0")
+    cg.emit("br i1 " + leMin + ", label %" + lLo + ", label %" + lIn)
+    cg.body.append(lLo + ":\n")
+    cg.emit("store i64 -9223372036854775808, ptr " + resP)
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lIn + ":\n")
+    iv = cg.nextTmp()
+    cg.emit(iv + " = fptosi double " + fv + " to i64")
+    cg.emit("store i64 " + iv + ", ptr " + resP)
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lEnd + ":\n")
+    out = cg.nextTmp()
+    cg.emit(out + " = load i64, ptr " + resP)
+    return out
 }
 
 

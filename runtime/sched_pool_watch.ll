@@ -634,6 +634,23 @@ fork_ok:
   br i1 %is_child, label %child_run, label %parent_rec
 child_run:
   %cr = call i32 @close(i32 %rfd)
+  br label %close_prev_rfds
+close_prev_rfds:
+  %pi_c = phi i64 [ 0, %child_run ], [ %pi_cn, %close_prev_step ]
+  %pi_done = icmp uge i64 %pi_c, %wi
+  br i1 %pi_done, label %child_calc, label %close_prev_step
+close_prev_step:
+  %prp = getelementptr i32, ptr %rfds, i64 %pi_c
+  %prfd = load i32, ptr %prp
+  %pr_ok = icmp sge i32 %prfd, 0
+  br i1 %pr_ok, label %close_prev_do, label %close_prev_next
+close_prev_do:
+  %cprev = call i32 @close(i32 %prfd)
+  br label %close_prev_next
+close_prev_next:
+  %pi_cn = add i64 %pi_c, 1
+  br label %close_prev_rfds
+child_calc:
   %s0 = mul i64 %wi, %n
   %start = udiv i64 %s0, %nw
   %wi1 = add i64 %wi, 1
@@ -641,7 +658,7 @@ child_run:
   %end_i = udiv i64 %e0, %nw
   br label %cloop
 cloop:
-  %ci = phi i64 [ %start, %child_run ], [ %ci_n, %cwrite ]
+  %ci = phi i64 [ %start, %child_calc ], [ %ci_n, %cwrite ]
   %cdone = icmp uge i64 %ci, %end_i
   br i1 %cdone, label %cexit, label %cbody
 cbody:
@@ -700,8 +717,26 @@ rloop:
   br i1 %rdone, label %collect_done, label %rbody
 rbody:
   store i64 0, ptr %rbuf
-  %rn = call i64 @read(i32 %krfd, ptr %rbuf, i64 8)
-  %short_r = icmp ne i64 %rn, 8
+  br label %rfill
+rfill:
+  %roff = phi i64 [ 0, %rbody ], [ %roff_n, %rfill_adv ]
+  %rdone8 = icmp uge i64 %roff, 8
+  br i1 %rdone8, label %rfill_ok, label %rfill_step
+rfill_step:
+  %rp_cur = getelementptr i8, ptr %rbuf, i64 %roff
+  %rrem = sub i64 8, %roff
+  %rn = call i64 @read(i32 %krfd, ptr %rp_cur, i64 %rrem)
+  %rn_pos = icmp sgt i64 %rn, 0
+  br i1 %rn_pos, label %rfill_adv, label %rfill_fail
+rfill_adv:
+  %roff_n = add i64 %roff, %rn
+  br label %rfill
+rfill_ok:
+  br label %rfill_merge
+rfill_fail:
+  br label %rfill_merge
+rfill_merge:
+  %short_r = phi i1 [ false, %rfill_ok ], [ true, %rfill_fail ]
   %rerr_n = or i1 %rerr, %short_r
   %val = load i64, ptr %rbuf
   %ooff = mul i64 %ri, %out_esz

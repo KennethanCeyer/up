@@ -82,17 +82,38 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
         if tc.p.classInterfaces.has(cnI.s1) {
             rawSups = tc.p.classInterfaces[cnI.s1]
             ifList = List<str>()
+            baseClsFound = cnI.s2
+            if cnI.i1 == 1 && baseClsFound != "" && tc.clsIds.has(baseClsFound) {
+                tc.addErrNode("E_INVALID_INHERITANCE", "interface '" + cnI.s1 + "' cannot inherit from concrete class '" + baseClsFound + "'", "interfaces may only extend other interfaces", cnI)
+                cnI.s2 = ""
+                tc.clsParents[cnI.s1] = ""
+                baseClsFound = ""
+            }
             for si in range(len(rawSups)) {
                 supN = rawSups[si]
                 if tc.interfaceIds.has(supN) {
                     ifList.push(supN)
-                } else if supN != cnI.s2 && !tc.clsIds.has(supN) && supN != "Comparable" && supN != "Equatable" && supN != "Printable" && supN != "Stringable" && supN != "Hashable" {
+                } else if tc.clsIds.has(supN) {
+                    if cnI.i1 == 1 {
+                        tc.addErrNode("E_INVALID_INHERITANCE", "interface '" + cnI.s1 + "' cannot inherit from concrete class '" + supN + "'", "interfaces may only extend other interfaces", cnI)
+                    } else if baseClsFound == "" {
+                        baseClsFound = supN
+                        cnI.s2 = supN
+                        tc.clsParents[cnI.s1] = supN
+                    } else if supN != baseClsFound {
+                        tc.addErrNode("E_MULTIPLE_INHERITANCE", "class '" + cnI.s1 + "' cannot inherit from multiple base classes ('" + baseClsFound + "' and '" + supN + "')", "inherit from a single base class and implement interfaces for additional behavior", cnI)
+                    }
+                } else if supN != cnI.s2 && supN != "Comparable" && supN != "Equatable" && supN != "Printable" && supN != "Stringable" && supN != "Hashable" {
                     tc.addErrNode("E_UNDEFINED_TYPE", "unknown interface or base class '" + supN + "' for '" + cnI.s1 + "'", "define interface/class '" + supN + "' or import it", cnI)
                 } else if supN == "Comparable" || supN == "Equatable" || supN == "Printable" || supN == "Stringable" || supN == "Hashable" {
                     ifList.push(supN)
                 }
             }
             tc.clsInterfaces[cnI.s1] = ifList
+        } else if cnI.i1 == 1 && cnI.s2 != "" && tc.clsIds.has(cnI.s2) {
+            tc.addErrNode("E_INVALID_INHERITANCE", "interface '" + cnI.s1 + "' cannot inherit from concrete class '" + cnI.s2 + "'", "interfaces may only extend other interfaces", cnI)
+            cnI.s2 = ""
+            tc.clsParents[cnI.s1] = ""
         }
     }
     # Detect cyclic interface inheritance (e.g. `interface A : B {}; interface B : A {}`)
@@ -242,6 +263,8 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
                             sdef = tc.p.classFieldDefaults[cn.s1][sfi]
                         }
                         flatDefs.push(sdef)
+                    } else {
+                        tc.addErrNode("E_DUPLICATE_FIELD", "field '" + fnm + "' in class '" + cn.s1 + "' shadows inherited field from ancestor class", "rename the field or reuse the inherited field directly", cn)
                     }
                 }
                 tc.clsFields[cn.s1] = flatNames
@@ -536,6 +559,43 @@ func tcProgRegisterFuncsConsts(tc: TypeChecker) -> nil {
             tc.cStructs[target] = mode
         }
     }
+    # Detect cyclic by-value @c.struct containment (would emit invalid recursive LLVM struct type)
+    cKeys = tc.cStructs.keys()
+    for ciC in range(len(cKeys)) {
+        rootC = cKeys[ciC]
+        qC = List<str>()
+        visC = Map<str, int>()
+        qC.push(rootC)
+        qiC = 0
+        cycFound = false
+        while qiC < len(qC) && !cycFound {
+            curC = qC[qiC]
+            qiC += 1
+            if !tc.clsFtypes.has(curC) { continue }
+            ftsC = tc.clsFtypes[curC]
+            for fiC in range(len(ftsC)) {
+                ftB = tc.stripOpt(tc.stripFrozen(ftsC[fiC]))
+                while tc.isFixedArray(ftB) { ftB = tc.stripOpt(tc.stripFrozen(tc.arrayElemType(ftB))) }
+                ftR = tc.resolveCls(ftB)
+                if ftR == rootC {
+                    cycFound = true
+                    break
+                }
+                if tc.cStructs.has(ftR) && !visC.has(ftR) {
+                    visC[ftR] = 1
+                    qC.push(ftR)
+                }
+            }
+        }
+        if cycFound {
+            errNd = tc.p.nodes[0]
+            for kiC in range(len(tc.p.classes)) {
+                candC = tc.p.nodes[tc.p.classes[kiC]]
+                if candC.s1 == rootC { errNd = candC; break }
+            }
+            tc.addErrNode("E_CYCLIC_TYPE", "@c.struct '" + rootC + "' contains itself by value (recursive C struct layout)", "break the cycle using a Ptr field instead of by-value inclusion", errNd)
+        }
+    }
 }
 
 func tcProgCheckAndDrain(tc: TypeChecker) -> nil {
@@ -567,6 +627,92 @@ func tcProgCheckAndDrain(tc: TypeChecker) -> nil {
             mcid = tc.pendingMonoClasses[mci]
             mci += 1
             mcn = tc.p.nodes[mcid]
+            # Validate monomorphized generic class inheritance cycle, interfaces, and method overrides
+            if mcn.s2 != "" {
+                seenAncM = Map<str, int>()
+                seenAncM[mcn.s1] = 1
+                curAncM = mcn.s2
+                stepsM = 0
+                while curAncM != "" && stepsM < 64 {
+                    if seenAncM.has(curAncM) {
+                        tc.addErrNode("E_INHERIT_CYCLE", "circular class inheritance involving '" + mcn.s1 + "' and '" + curAncM + "'", "break the inheritance cycle", mcn)
+                        break
+                    }
+                    seenAncM[curAncM] = 1
+                    if tc.clsMethods.has(curAncM) && tc.clsMethods.has(mcn.s1) {
+                        ancMs = tc.clsMethods[curAncM]
+                        for ami in range(len(ancMs)) {
+                            am = ancMs[ami]
+                            if am == "init" || am == "deinit" { continue }
+                            impKeyM = mcn.s1 + "__" + am
+                            ancKeyM = curAncM + "__" + am
+                            if tc.fnParamTypes.has(impKeyM) && tc.fnParamTypes.has(ancKeyM) {
+                                aPsM = tc.fnParamTypes[ancKeyM]
+                                iPsM = tc.fnParamTypes[impKeyM]
+                                if len(aPsM) != len(iPsM) {
+                                    tc.addErrNode("E_OVERRIDE_MISMATCH", "method '" + mcn.s1 + "." + am + "' has wrong parameter count for '" + curAncM + "." + am + "'", "match the ancestor method parameter count", mcn)
+                                } else {
+                                    for pim in range(len(aPsM)) {
+                                        if pim == 0 { continue }
+                                        if !tc.abiLayoutCompat(iPsM[pim], aPsM[pim]) || !tc.typesCompat(iPsM[pim], aPsM[pim]) {
+                                            tc.addErrNode("E_OVERRIDE_MISMATCH", "method '" + mcn.s1 + "." + am + "' parameter " + str(pim) + " has incompatible type " + iPsM[pim] + " (expected " + aPsM[pim] + ")", "align parameter type with ancestor method", mcn)
+                                        }
+                                    }
+                                }
+                            }
+                            if tc.fnRets.has(impKeyM) && tc.fnRets.has(ancKeyM) {
+                                aRetM = tc.fnRets[ancKeyM]
+                                iRetM = tc.fnRets[impKeyM]
+                                if (aRetM == "nil" && iRetM != "nil") || (aRetM != "nil" && (!tc.abiLayoutCompat(aRetM, iRetM) || !tc.typesCompat(aRetM, iRetM))) {
+                                    tc.addErrNode("E_OVERRIDE_MISMATCH", "method '" + mcn.s1 + "." + am + "' returns " + iRetM + " (ancestor '" + curAncM + "' requires " + aRetM + ")", "return a type compatible with " + aRetM, mcn)
+                                }
+                            }
+                        }
+                    }
+                    if !tc.clsParents.has(curAncM) { break }
+                    curAncM = tc.clsParents[curAncM]
+                    stepsM += 1
+                }
+            }
+            if mcn.i1 == 0 && tc.clsInterfaces.has(mcn.s1) {
+                ifsM = tc.clsInterfaces[mcn.s1]
+                for iim in range(len(ifsM)) {
+                    ifNM = ifsM[iim]
+                    if !tc.interfaceIds.has(ifNM) || !tc.clsMethods.has(ifNM) { continue }
+                    reqMM = tc.clsMethods[ifNM]
+                    for rim in range(len(reqMM)) {
+                        rmM = reqMM[rim]
+                        if rmM == "init" { continue }
+                        implKeyIM = tc.findClassMethodKey(mcn.s1, rmM)
+                        if implKeyIM == "" {
+                            tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "class '" + mcn.s1 + "' does not implement method '" + rmM + "' required by interface '" + ifNM + "'", "add `func " + rmM + "(...)` to class '" + mcn.s1 + "'", mcn)
+                        } else {
+                            reqKeyIM = ifNM + "__" + rmM
+                            if tc.fnParamTypes.has(reqKeyIM) && tc.fnParamTypes.has(implKeyIM) {
+                                rPsIM = tc.fnParamTypes[reqKeyIM]
+                                iPsIM = tc.fnParamTypes[implKeyIM]
+                                if len(rPsIM) != len(iPsIM) {
+                                    tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + mcn.s1 + "." + rmM + "' has wrong parameter count for interface '" + ifNM + "'", "match the interface parameter count", mcn)
+                                } else {
+                                    for pim in range(len(rPsIM)) {
+                                        if pim == 0 { continue }
+                                        if !tc.abiLayoutCompat(iPsIM[pim], rPsIM[pim]) || !tc.typesCompat(iPsIM[pim], rPsIM[pim]) {
+                                            tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + mcn.s1 + "." + rmM + "' parameter " + str(pim) + " has incompatible type " + iPsIM[pim], "align parameter type with interface '" + ifNM + "'", mcn)
+                                        }
+                                    }
+                                }
+                            }
+                            if tc.fnRets.has(reqKeyIM) && tc.fnRets.has(implKeyIM) {
+                                rRetIM = tc.fnRets[reqKeyIM]
+                                iRetIM = tc.fnRets[implKeyIM]
+                                if (rRetIM == "nil" && iRetIM != "nil") || (rRetIM != "nil" && (!tc.abiLayoutCompat(rRetIM, iRetIM) || !tc.typesCompat(rRetIM, iRetIM))) {
+                                    tc.addErrNode("E_INTERFACE_NOT_IMPLEMENTED", "method '" + mcn.s1 + "." + rmM + "' returns " + iRetIM + " (interface '" + ifNM + "' requires " + rRetIM + ")", "return a type compatible with " + rRetIM, mcn)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for mm in range(len(mcn.kids)) {
                 mmn = tc.p.nodes[mcn.kids[mm]]
                 if mmn.a < 0 || mmn.i1 == 4 { continue }

@@ -57,6 +57,14 @@ ok:
 define internal void @up_simd_store_list(i64 %h, i64 %idx, <4 x double> %v, i32 %line, i32 %col) inlinehint {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %p, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %err_frz, label %chk_b
+err_frz:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_b:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
@@ -1916,6 +1924,14 @@ ok:
 define internal void @up_simd_f32x8_store_list(i64 %h, i64 %idx, <8 x float> %v, i32 %line, i32 %col) inlinehint {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %p, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %err_frz, label %chk_b
+err_frz:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_b:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
@@ -2106,6 +2122,14 @@ ok:
 define internal void @up_simd_f32x4_store_list(i64 %h, i64 %idx, <4 x float> %v, i32 %line, i32 %col) inlinehint {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %p, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %err_frz, label %chk_b
+err_frz:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_b:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
@@ -2287,6 +2311,14 @@ ok:
 define internal void @up_simd_i32x4_store_list(i64 %h, i64 %idx, <4 x i32> %v, i32 %line, i32 %col) inlinehint {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %p, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %err_frz, label %chk_b
+err_frz:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_b:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0
@@ -2442,6 +2474,14 @@ ok:
 define internal void @up_simd_i64x4_store_list(i64 %h, i64 %idx, <4 x i64> %v, i32 %line, i32 %col) inlinehint {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %p, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %err_frz, label %chk_b
+err_frz:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+chk_b:
   %lp = getelementptr %UpList, ptr %p, i32 0, i32 1
   %n = load i64, ptr %lp
   %neg = icmp slt i64 %idx, 0

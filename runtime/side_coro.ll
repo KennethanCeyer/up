@@ -1,12 +1,13 @@
 ; === Stackful User-Space Side Routine Engine ===
-; UpSide: { caller_ctx[22], side_ctx[22], stack_base, yield_bits, done, started, arg_box }
-%UpSide = type { [22 x i64], [22 x i64], ptr, i64, i8, i8, ptr }
+; UpSide: { caller_ctx[22], side_ctx[22], stack_base, yield_bits, done, started, arg_box, saved_try_cnt, saved_try_buf, resume_try_base }
+%UpSide = type { [22 x i64], [22 x i64], ptr, i64, i8, i8, ptr, i32, ptr, i32 }
 
 @up_g_active_side = internal thread_local global ptr null, align 8
 @up_g_side_stk_pool = internal thread_local global [16 x ptr] zeroinitializer, align 8
 @up_g_side_stk_cnt  = internal thread_local global i32 0, align 4
 @.side_type_name  = private unnamed_addr constant [5 x i8] c"side\00", align 1
 @.side_err_done   = private unnamed_addr constant [37 x i8] c"cannot resume completed side routine\00", align 1
+@.side_err_reent  = private unnamed_addr constant [42 x i8] c"cannot re-entrantly resume active side\00\00\00\00", align 1
 
 define internal ptr @up_side_stk_acquire() inlinehint {
 entry:
@@ -100,12 +101,16 @@ entry:
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 0, i32 0)
   %sp = getelementptr %UpSide, ptr %c, i32 0, i32 2
   %ap = getelementptr %UpSide, ptr %c, i32 0, i32 6
+  %tbp = getelementptr %UpSide, ptr %c, i32 0, i32 8
   %stk = load ptr, ptr %sp
   %ab = load ptr, ptr %ap
+  %tb = load ptr, ptr %tbp
   call void @up_side_stk_release(ptr %stk)
   call void @free(ptr %ab)
+  call void @free(ptr %tb)
   store ptr null, ptr %sp
   store ptr null, ptr %ap
+  store ptr null, ptr %tbp
   ret void
 }
 
@@ -155,6 +160,36 @@ entry:
   %c = load ptr, ptr @up_g_active_side
   %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
   store i64 %bits, ptr %yp
+  ; Save any coroutine-owned try frames above resume_try_base so caller try stack stays intact
+  %bp = getelementptr %UpSide, ptr %c, i32 0, i32 9
+  %base_d = load i32, ptr %bp
+  %cur_d = load i32, ptr @up_g_try_depth
+  %has_tf = icmp sgt i32 %cur_d, %base_d
+  br i1 %has_tf, label %save_tf, label %no_tf
+save_tf:
+  %cnt = sub i32 %cur_d, %base_d
+  %cnt64 = sext i32 %cnt to i64
+  %bszp = getelementptr %UpTryFrame, ptr null, i64 %cnt64
+  %bsz = ptrtoint ptr %bszp to i64
+  %tbp = getelementptr %UpSide, ptr %c, i32 0, i32 8
+  %old_tb = load ptr, ptr %tbp
+  %new_tb = call ptr @realloc(ptr %old_tb, i64 %bsz)
+  %tb_ok = icmp ne ptr %new_tb, null
+  br i1 %tb_ok, label %copy_tf, label %no_tf
+copy_tf:
+  store ptr %new_tb, ptr %tbp
+  %tcp = getelementptr %UpSide, ptr %c, i32 0, i32 7
+  store i32 %cnt, ptr %tcp
+  %base64 = sext i32 %base_d to i64
+  %src_tf = getelementptr [256 x %UpTryFrame], ptr @up_g_try_stack, i64 0, i64 %base64
+  %mc_tf = call ptr @memcpy(ptr %new_tb, ptr %src_tf, i64 %bsz)
+  store i32 %base_d, ptr @up_g_try_depth
+  br label %do_sw
+no_tf:
+  %tcp0 = getelementptr %UpSide, ptr %c, i32 0, i32 7
+  store i32 0, ptr %tcp0
+  br label %do_sw
+do_sw:
   %from = getelementptr %UpSide, ptr %c, i32 0, i32 1
   %to   = getelementptr %UpSide, ptr %c, i32 0, i32 0
   call void @up_side_swap(ptr %from, ptr %to)
@@ -179,12 +214,19 @@ entry:
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
   %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
   %is_done = load i8, ptr %dp
-  %bad = icmp ne i8 %is_done, 0
-  br i1 %bad, label %err, label %go
+  %bad_done = icmp eq i8 %is_done, 1
+  br i1 %bad_done, label %err, label %chk_reent
+chk_reent:
+  %is_act = icmp eq i8 %is_done, 2
+  br i1 %is_act, label %err_reent, label %go
 err:
   call void @up_throw_code_msg(i64 -1, ptr @.side_err_done, i32 %line, i32 %col)
   unreachable
+err_reent:
+  call void @up_throw_code_msg(i64 -1, ptr @.side_err_reent, i32 %line, i32 %col)
+  unreachable
 go:
+  store i8 2, ptr %dp
   %prev = load ptr, ptr @up_g_active_side
   store ptr %c, ptr @up_g_active_side
   %from = getelementptr %UpSide, ptr %c, i32 0, i32 0
@@ -194,8 +236,39 @@ go:
   %caught = icmp ne i32 %sj, 0
   br i1 %caught, label %on_exc, label %do_swap
 do_swap:
+  %base_now = load i32, ptr @up_g_try_depth
+  %bp_r = getelementptr %UpSide, ptr %c, i32 0, i32 9
+  store i32 %base_now, ptr %bp_r
+  %tcp_r = getelementptr %UpSide, ptr %c, i32 0, i32 7
+  %sv_cnt = load i32, ptr %tcp_r
+  %has_sv = icmp sgt i32 %sv_cnt, 0
+  br i1 %has_sv, label %rest_tf, label %sw_go
+rest_tf:
+  %new_top = add i32 %base_now, %sv_cnt
+  %fits_tf = icmp sle i32 %new_top, 256
+  br i1 %fits_tf, label %rest_copy, label %sw_go
+rest_copy:
+  %tbp_r = getelementptr %UpSide, ptr %c, i32 0, i32 8
+  %sv_buf = load ptr, ptr %tbp_r
+  %sv_cnt64 = sext i32 %sv_cnt to i64
+  %rbszp = getelementptr %UpTryFrame, ptr null, i64 %sv_cnt64
+  %rbsz = ptrtoint ptr %rbszp to i64
+  %b64_r = sext i32 %base_now to i64
+  %dst_tf = getelementptr [256 x %UpTryFrame], ptr @up_g_try_stack, i64 0, i64 %b64_r
+  %mc_r = call ptr @memcpy(ptr %dst_tf, ptr %sv_buf, i64 %rbsz)
+  store i32 %new_top, ptr @up_g_try_depth
+  store i32 0, ptr %tcp_r
+  br label %sw_go
+sw_go:
   call void @up_side_swap(ptr %from, ptr %to)
   call void @up_try_pop()
+  %d_after = load i8, ptr %dp
+  %still_act = icmp eq i8 %d_after, 2
+  br i1 %still_act, label %clr_act, label %fin_ret
+clr_act:
+  store i8 0, ptr %dp
+  br label %fin_ret
+fin_ret:
   store ptr %prev, ptr @up_g_active_side
   %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
   %bits = load i64, ptr %yp
@@ -212,7 +285,7 @@ entry:
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
   %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
   %d = load i8, ptr %dp
-  %r = icmp ne i8 %d, 0
+  %r = icmp eq i8 %d, 1
   ret i1 %r
 }
 

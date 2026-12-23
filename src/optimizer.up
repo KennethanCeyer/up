@@ -192,9 +192,10 @@ class Optimizer {
         if n.kind == NodeKind.Call {
             cn = upCanonBuiltin(n.s1)
             if this.clsNames.has(n.s1) { return true }
-            if this.tc.cExternSym.has(n.s1) && this.tc.fnRets.has(n.s1) && this.tc.stripOpt(this.tc.fnRets[n.s1]) == "str" { return true }
+            if this.tc.cExternSym.has(n.s1) { return true }
             if cn == "str" || cn == "format" || cn == "chr" || cn == "format_float" || cn == "stacktrace" || cn == "input" || cn == "read_line" || cn == "dbg" || cn == "__upFmtSpec" || cn == "__upTplFilter" || cn == "StrBuf" || cn == "ByteBuf" || cn == "Chan" || cn == "CancelToken" || cn == "FlowGroup" || cn == "list_fill" || cn == "Error" || cn == "down_all" { return true }
             if this.fnNeedsScope.has(n.s1) && this.fnNeedsScope[n.s1] == 1 { return true }
+            if !this.tc.fnRets.has(n.s1) && !this.tc.isBuiltinFunc(n.s1) { return true }
             for i in range(len(n.kids)) {
                 if this.exprAllocates(n.kids[i]) { return true }
             }
@@ -259,7 +260,10 @@ class Optimizer {
             }
             return false
         }
-        if n.kind == NodeKind.VarAssign { return this.exprAllocates(n.a) }
+        if n.kind == NodeKind.VarAssign {
+            if (n.i1 == TokKind.AddAssign || n.i1 == TokKind.MulAssign) && this.curStrVars.has(n.s1) { return true }
+            return this.exprAllocates(n.a)
+        }
         if n.kind == NodeKind.FieldAssign { return this.exprAllocates(n.a) || this.exprAllocates(n.b) }
         if n.kind == NodeKind.IndexAssign { return this.exprAllocates(n.a) || this.exprAllocates(n.b) || this.exprAllocates(n.c) }
         if n.kind == NodeKind.IfStmt {
@@ -381,7 +385,7 @@ class Optimizer {
         if id < 0 { return false }
         n = this.p.nodes[id]
         if n.kind == NodeKind.ListLit || n.kind == NodeKind.MapLit || n.kind == NodeKind.SetLit || n.kind == NodeKind.TupleLit || n.kind == NodeKind.NewGen {
-            return true
+            return !this.exprForbidsDirect(id)
         }
         if n.kind == NodeKind.CastExpr { return this.exprIsDirectFresh(n.a) }
         if n.kind == NodeKind.Call {
@@ -528,6 +532,13 @@ class Optimizer {
             }
         }
         # Conservative throwability fixed-point for pure lightweight upflow thunks
+        for i in range(len(this.p.funcs)) {
+            fnExt = this.p.nodes[this.p.funcs[i]]
+            if this.tc.cExternSym.has(fnExt.s1) {
+                this.fnCanThrow[fnExt.s1] = 1
+                this.fnNeedsScope[fnExt.s1] = 1
+            }
+        }
         tChanged = true
         tIter = 0
         while tChanged && tIter < 64 {
@@ -627,6 +638,12 @@ class Optimizer {
             if n.s1 == vname { return false }
             return this.primListBorrowOk(n.a, vname, declId)
         }
+        if n.kind == NodeKind.MultiAssign {
+            for mi in range(len(n.slist)) {
+                if n.slist[mi] == vname { return false }
+            }
+            return this.primListBorrowOk(n.a, vname, declId)
+        }
         if n.kind == NodeKind.Index {
             if n.a >= 0 && this.p.nodes[n.a].kind == NodeKind.Ident && this.p.nodes[n.a].s1 == vname {
                 return this.primListBorrowOk(n.b, vname, declId)
@@ -714,6 +731,12 @@ class Optimizer {
                     return this.podListBorrowOk(rn.b, vname, declId, aliases)
                 }
                 return false
+            }
+            return this.podListBorrowOk(n.a, vname, declId, aliases)
+        }
+        if n.kind == NodeKind.MultiAssign {
+            for mi in range(len(n.slist)) {
+                if n.slist[mi] == vname || aliases.has(n.slist[mi]) { return false }
             }
             return this.podListBorrowOk(n.a, vname, declId, aliases)
         }
@@ -971,11 +994,39 @@ class Optimizer {
             }
         }
 
+        # 2b. Conservatively disallow noalias for any function with >= 2 flat-list params or global reads,
+        # and scan ALL functions, class methods, and tests (not only non-unwind top-level funcs)
+        for i in range(len(this.p.funcs)) {
+            fnA = this.p.nodes[this.p.funcs[i]]
+            maskA = 0
+            if this.flatPrimFnMask.has(fnA.s1) { maskA = maskA | this.flatPrimFnMask[fnA.s1] }
+            if this.flatPodFnMask.has(fnA.s1) { maskA = maskA | this.flatPodFnMask[fnA.s1] }
+            if maskA != 0 {
+                cntA = 0
+                for piA in range(16) {
+                    if ((maskA >> piA) & 1) != 0 { cntA += 1 }
+                }
+                if cntA >= 2 || len(this.p.globals) > 0 {
+                    this.flatFnHasAlias[fnA.s1] = 1
+                }
+            }
+            if fnA.a >= 0 { this.scanCallAliases(fnA.a) }
+        }
+        for i in range(len(this.p.tests)) {
+            tnA = this.p.nodes[this.p.tests[i]]
+            if tnA.a >= 0 { this.scanCallAliases(tnA.a) }
+        }
+        for i in range(len(this.p.classes)) {
+            cnA = this.p.nodes[this.p.classes[i]]
+            for mA in range(len(cnA.kids)) {
+                mnA = this.p.nodes[cnA.kids[mA]]
+                if mnA.a >= 0 { this.scanCallAliases(mnA.a) }
+            }
+        }
         # 3. Discover non-escaping local list_fill(n, init) & POD ListLit declarations in top-level function blocks
         for i in range(len(this.p.funcs)) {
             fn = this.p.nodes[this.p.funcs[i]]
             if fn.a < 0 || this.astHasUnwind(fn.a) { continue }
-            this.scanCallAliases(fn.a)
             blk = this.p.nodes[fn.a]
             if blk.kind != NodeKind.Block { continue }
             localConsts = Map<str, int>()

@@ -127,6 +127,11 @@ entry:
 
 define i32 @up_win_close_sock(i32 %fd) {
 entry:
+  %is_neg = icmp slt i32 %fd, 0
+  br i1 %is_neg, label %ret_err, label %chk_ep
+ret_err:
+  ret i32 -1
+chk_ep:
   %is_ep = icmp sge i32 %fd, 100001
   br i1 %is_ep, label %ep_close, label %do_cs
 ep_close:
@@ -233,6 +238,11 @@ entry:
 
 define i64 @up_win_read(i32 %fd, ptr %buf, i64 %len) {
 entry:
+  %fneg = icmp slt i32 %fd, 0
+  br i1 %fneg, label %ret_err, label %go
+ret_err:
+  ret i64 -1
+go:
   %neg = icmp slt i64 %len, 0
   %cl0 = select i1 %neg, i64 0, i64 %len
   %big = icmp sgt i64 %cl0, 2147483647
@@ -245,6 +255,11 @@ entry:
 
 define i64 @up_win_write(i32 %fd, ptr %buf, i64 %len) {
 entry:
+  %fneg = icmp slt i32 %fd, 0
+  br i1 %fneg, label %ret_err, label %go
+ret_err:
+  ret i64 -1
+go:
   %neg = icmp slt i64 %len, 0
   %cl0 = select i1 %neg, i64 0, i64 %len
   %big = icmp sgt i64 %cl0, 2147483647
