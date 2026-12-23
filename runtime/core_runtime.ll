@@ -5489,7 +5489,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -5528,6 +5528,12 @@ ret_slot:
   %data = load ptr, ptr %dp
   %off = mul i64 %len, %esz
   %ep = getelementptr i8, ptr %data, i64 %off
+  %wide_slot = icmp ugt i64 %esz, 8
+  br i1 %wide_slot, label %zero_slot, label %bump_len
+zero_slot:
+  %zm_s = call ptr @memset(ptr %ep, i32 0, i64 %esz)
+  br label %bump_len
+bump_len:
   %nlen = add i64 %len, 1
   store i64 %nlen, ptr %lp
   ret ptr %ep
@@ -5541,7 +5547,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
@@ -5779,7 +5785,28 @@ compute:
   br i1 %is_str, label %sloop, label %chk_sz
 chk_sz:
   %is1 = icmp eq i64 %esz, 1
-  br i1 %is1, label %bloop, label %iloop
+  br i1 %is1, label %bloop, label %chk_sz8
+chk_sz8:
+  %is8 = icmp eq i64 %esz, 8
+  br i1 %is8, label %iloop, label %gloop
+gloop:
+  %tot_b = mul i64 %len, %esz
+  br label %gloop_h
+gloop_h:
+  %gi = phi i64 [ 0, %gloop ], [ %gi_n, %gbody ]
+  %gh = phi i64 [ %seed, %gloop ], [ %gh_n, %gbody ]
+  %gd = icmp uge i64 %gi, %tot_b
+  br i1 %gd, label %ret_g, label %gbody
+gbody:
+  %gep = getelementptr i8, ptr %data, i64 %gi
+  %gbv = load i8, ptr %gep
+  %gbv64 = zext i8 %gbv to i64
+  %gm = mul i64 %gh, 1099511628211
+  %gh_n = xor i64 %gm, %gbv64
+  %gi_n = add i64 %gi, 1
+  br label %gloop_h
+ret_g:
+  ret i64 %gh
 sloop:
   %si = phi i64 [ 0, %compute ], [ %si_n, %sbody ]
   %sh = phi i64 [ %seed, %compute ], [ %sh_n, %sbody ]
@@ -5811,8 +5838,8 @@ bbody:
 ret_b:
   ret i64 %bh
 iloop:
-  %ii = phi i64 [ 0, %chk_sz ], [ %ii_n, %ibody ]
-  %ih = phi i64 [ %seed, %chk_sz ], [ %ih_n, %ibody ]
+  %ii = phi i64 [ 0, %chk_sz8 ], [ %ii_n, %ibody ]
+  %ih = phi i64 [ %seed, %chk_sz8 ], [ %ih_n, %ibody ]
   %id = icmp uge i64 %ii, %len
   br i1 %id, label %ret_i, label %ibody
 ibody:
@@ -6157,7 +6184,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %neg = icmp sle i64 %additional, 0
@@ -6208,7 +6235,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6263,7 +6290,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6277,7 +6304,38 @@ cont:
 init:
   %r0 = sub i64 %len, 1
   %is1 = icmp eq i64 %esz, 1
-  br i1 %is1, label %loop1, label %loop8
+  br i1 %is1, label %loop1, label %chk_rev8
+chk_rev8:
+  %is8 = icmp eq i64 %esz, 8
+  br i1 %is8, label %loop8, label %loopg
+loopg:
+  %lg = phi i64 [ 0, %chk_rev8 ], [ %lg_n, %bodyg_end ]
+  %rg = phi i64 [ %r0, %chk_rev8 ], [ %rg_n, %bodyg_end ]
+  %cg = icmp ult i64 %lg, %rg
+  br i1 %cg, label %bodyg, label %done
+bodyg:
+  %off_lg = mul i64 %lg, %esz
+  %off_rg = mul i64 %rg, %esz
+  %pag = getelementptr i8, ptr %data, i64 %off_lg
+  %pbg = getelementptr i8, ptr %data, i64 %off_rg
+  br label %swap_bytes
+swap_bytes:
+  %bi = phi i64 [ 0, %bodyg ], [ %bi_n, %swap_step ]
+  %bd = icmp uge i64 %bi, %esz
+  br i1 %bd, label %bodyg_end, label %swap_step
+swap_step:
+  %sa = getelementptr i8, ptr %pag, i64 %bi
+  %sb = getelementptr i8, ptr %pbg, i64 %bi
+  %va = load i8, ptr %sa
+  %vb = load i8, ptr %sb
+  store i8 %vb, ptr %sa
+  store i8 %va, ptr %sb
+  %bi_n = add i64 %bi, 1
+  br label %swap_bytes
+bodyg_end:
+  %lg_n = add i64 %lg, 1
+  %rg_n = sub i64 %rg, 1
+  br label %loopg
 loop1:
   %l1 = phi i64 [ 0, %init ], [ %l1_n, %body1 ]
   %r1 = phi i64 [ %r0, %init ], [ %r1_n, %body1 ]
@@ -6294,8 +6352,8 @@ body1:
   %r1_n = sub i64 %r1, 1
   br label %loop1
 loop8:
-  %l8 = phi i64 [ 0, %init ], [ %l8_n, %body8 ]
-  %r8 = phi i64 [ %r0, %init ], [ %r8_n, %body8 ]
+  %l8 = phi i64 [ 0, %chk_rev8 ], [ %l8_n, %body8 ]
+  %r8 = phi i64 [ %r0, %chk_rev8 ], [ %r8_n, %body8 ]
   %c8 = icmp ult i64 %l8, %r8
   br i1 %c8, label %body8, label %done
 body8:
@@ -6357,7 +6415,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %chk_bounds
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 chk_bounds:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
@@ -6397,7 +6455,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %chk_bounds
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 chk_bounds:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
@@ -6465,7 +6523,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %chk_bounds
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 chk_bounds:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
@@ -6491,7 +6549,10 @@ do_rem:
   %loff = mul i64 %nlen, %esz
   %lep = getelementptr i8, ptr %data, i64 %loff
   %is1 = icmp eq i64 %esz, 1
-  br i1 %is1, label %sw1, label %sw8
+  br i1 %is1, label %sw1, label %chk_sw8
+chk_sw8:
+  %is8 = icmp eq i64 %esz, 8
+  br i1 %is8, label %sw8, label %swg
 sw1:
   %b1 = load i8, ptr %ep
   %lb1 = load i8, ptr %lep
@@ -6503,8 +6564,16 @@ sw8:
   %lv8 = load i64, ptr %lep
   store i64 %lv8, ptr %ep
   br label %demote_chk
+swg:
+  %same_sw = icmp eq i64 %idx, %nlen
+  br i1 %same_sw, label %swg_done, label %swg_cp
+swg_cp:
+  %ign_sw = call ptr @memmove(ptr %ep, ptr %lep, i64 %esz)
+  br label %swg_done
+swg_done:
+  br label %demote_chk
 demote_chk:
-  %val = phi i64 [ %v1, %sw1 ], [ %v8, %sw8 ]
+  %val = phi i64 [ %v1, %sw1 ], [ %v8, %sw8 ], [ 0, %swg_done ]
   %is_h = icmp eq i8 %ek, 1
   br i1 %is_h, label %dem_h, label %chk_s
 dem_h:
@@ -6659,7 +6728,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %sp_pay = call ptr @up_deref(i64 %src, i32 2147483647, i32 %line, i32 %col)
@@ -6777,7 +6846,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6863,7 +6932,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -6951,7 +7020,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
@@ -7050,7 +7119,7 @@ entry:
   %is_frz = icmp ne i8 %frz, 0
   br i1 %is_frz, label %frz_err, label %cont
 frz_err:
-  call void @up_fail(ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
   unreachable
 cont:
   %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0

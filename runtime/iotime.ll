@@ -1075,7 +1075,7 @@ entry:
   %ovf = icmp uge i32 %d, 256
   br i1 %ovf, label %err, label %ok
 err:
-  call void @up_fail(ptr @.rt_err_try_ovf, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_try_ovf, i32 0, i32 0)
   unreachable
 ok:
   %d64 = zext i32 %d to i64

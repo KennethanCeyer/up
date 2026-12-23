@@ -940,6 +940,11 @@ entry:
 
 define internal i64 @up_c_realloc(i64 %p, i64 %n) {
 entry:
+  %neg = icmp slt i64 %n, 0
+  br i1 %neg, label %ret0, label %go
+ret0:
+  ret i64 0
+go:
   %op = inttoptr i64 %p to ptr
   %np = call ptr @realloc(ptr %op, i64 %n)
   %a = ptrtoint ptr %np to i64

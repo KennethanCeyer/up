@@ -352,8 +352,8 @@ fchk:
   %is_bs = icmp eq i8 %c, 92
   br i1 %is_bs, label %slow_path, label %fchk_nul
 fchk_nul:
-  %is_nul = icmp eq i8 %c, 0
-  br i1 %is_nul, label %fail, label %fstep
+  %is_ctrl = icmp ult i8 %c, 32
+  br i1 %is_ctrl, label %fail, label %fstep
 fstep:
   %pn = getelementptr i8, ptr %p, i64 1
   br label %floop
@@ -384,8 +384,8 @@ sloop:
   %s_end = icmp eq i8 %sc, 34
   br i1 %s_end, label %slow_ok, label %s_chk_nul
 s_chk_nul:
-  %s_nul = icmp eq i8 %sc, 0
-  br i1 %s_nul, label %slow_fail, label %s_chk_bs
+  %s_ctrl = icmp ult i8 %sc, 32
+  br i1 %s_ctrl, label %slow_fail, label %s_chk_bs
 s_chk_bs:
   %s_bs = icmp eq i8 %sc, 92
   br i1 %s_bs, label %do_esc, label %plain_ch
@@ -423,7 +423,82 @@ esc_u_ok:
   %u2s = shl i32 %uh2, 4
   %uc0 = or i32 %u0s, %u1s
   %uc1 = or i32 %u2s, %uh3
-  %ucp = or i32 %uc0, %uc1
+  %ucp_raw = or i32 %uc0, %uc1
+  ; Check for UTF-16 surrogates: 0xD800..0xDBFF (high) must be followed by \uDC00..\uDFFF (low); lone surrogates are rejected
+  %is_hi_ge = icmp uge i32 %ucp_raw, 55296
+  %is_hi_le = icmp ule i32 %ucp_raw, 56319
+  %is_hi_sur = and i1 %is_hi_ge, %is_hi_le
+  br i1 %is_hi_sur, label %esc_sur_pair, label %esc_chk_lo_sur
+esc_chk_lo_sur:
+  %is_lo_ge = icmp uge i32 %ucp_raw, 56320
+  %is_lo_le = icmp ule i32 %ucp_raw, 57343
+  %is_lo_sur = and i1 %is_lo_ge, %is_lo_le
+  br i1 %is_lo_sur, label %slow_fail, label %esc_bmp
+esc_sur_pair:
+  %sp_nx0 = getelementptr i8, ptr %sp, i64 6
+  %sc_nx0 = load i8, ptr %sp_nx0
+  %nx_bs = icmp eq i8 %sc_nx0, 92
+  br i1 %nx_bs, label %esc_sur_u, label %slow_fail
+esc_sur_u:
+  %sp_nx1 = getelementptr i8, ptr %sp, i64 7
+  %sc_nx1 = load i8, ptr %sp_nx1
+  %nx_u = icmp eq i8 %sc_nx1, 117
+  br i1 %nx_u, label %esc_sur_h0, label %slow_fail
+esc_sur_h0:
+  %lh0 = call i32 @up_json_hex_nibble(ptr %sp_nx0, i64 2)
+  %lb0 = icmp slt i32 %lh0, 0
+  br i1 %lb0, label %slow_fail, label %esc_sur_h1
+esc_sur_h1:
+  %lh1 = call i32 @up_json_hex_nibble(ptr %sp_nx0, i64 3)
+  %lb1 = icmp slt i32 %lh1, 0
+  br i1 %lb1, label %slow_fail, label %esc_sur_h2
+esc_sur_h2:
+  %lh2 = call i32 @up_json_hex_nibble(ptr %sp_nx0, i64 4)
+  %lb2 = icmp slt i32 %lh2, 0
+  br i1 %lb2, label %slow_fail, label %esc_sur_h3
+esc_sur_h3:
+  %lh3 = call i32 @up_json_hex_nibble(ptr %sp_nx0, i64 5)
+  %lb3 = icmp slt i32 %lh3, 0
+  br i1 %lb3, label %slow_fail, label %esc_sur_comb
+esc_sur_comb:
+  %l0s = shl i32 %lh0, 12
+  %l1s = shl i32 %lh1, 8
+  %l2s = shl i32 %lh2, 4
+  %lc0 = or i32 %l0s, %l1s
+  %lc1 = or i32 %l2s, %lh3
+  %lcp = or i32 %lc0, %lc1
+  %l_ge = icmp uge i32 %lcp, 56320
+  %l_le = icmp ule i32 %lcp, 57343
+  %l_ok = and i1 %l_ge, %l_le
+  br i1 %l_ok, label %u_b4, label %slow_fail
+u_b4:
+  %hi_off = sub i32 %ucp_raw, 55296
+  %lo_off = sub i32 %lcp, 56320
+  %hi_sh = shl i32 %hi_off, 10
+  %sp_off = or i32 %hi_sh, %lo_off
+  %cp4 = add i32 %sp_off, 65536
+  %u4a = lshr i32 %cp4, 18
+  %u4a2 = or i32 %u4a, 240
+  %u4b0 = trunc i32 %u4a2 to i8
+  %u4b = lshr i32 %cp4, 12
+  %u4b_m = and i32 %u4b, 63
+  %u4b_o = or i32 %u4b_m, 128
+  %u4b1 = trunc i32 %u4b_o to i8
+  %u4c = lshr i32 %cp4, 6
+  %u4c_m = and i32 %u4c, 63
+  %u4c_o = or i32 %u4c_m, 128
+  %u4b2 = trunc i32 %u4c_o to i8
+  %u4d_m = and i32 %cp4, 63
+  %u4d_o = or i32 %u4d_m, 128
+  %u4b3 = trunc i32 %u4d_o to i8
+  call void @up_rawbuf_append_byte(ptr %buf, i8 %u4b0)
+  call void @up_rawbuf_append_byte(ptr %buf, i8 %u4b1)
+  call void @up_rawbuf_append_byte(ptr %buf, i8 %u4b2)
+  call void @up_rawbuf_append_byte(ptr %buf, i8 %u4b3)
+  %sp_p12 = getelementptr i8, ptr %sp, i64 12
+  br label %slatch
+esc_bmp:
+  %ucp = add i32 %ucp_raw, 0
   %u_ascii = icmp ult i32 %ucp, 128
   br i1 %u_ascii, label %u_b1, label %u_chk2
 u_b1:
@@ -488,7 +563,7 @@ esc_emit:
   %sp_p2 = getelementptr i8, ptr %sp, i64 2
   br label %slatch
 slatch:
-  %sp_n = phi ptr [ %sp_p1, %plain_ch ], [ %sp_p2, %esc_emit ], [ %sp_p6, %esc_u_done ]
+  %sp_n = phi ptr [ %sp_p1, %plain_ch ], [ %sp_p2, %esc_emit ], [ %sp_p6, %esc_u_done ], [ %sp_p12, %u_b4 ]
   br label %sloop
 slow_ok:
   %after_s = getelementptr i8, ptr %sp, i64 1
@@ -521,6 +596,7 @@ int_loop:
   %p = phi ptr [ %p_digits, %entry ], [ %pn, %int_step ]
   %acc = phi i64 [ 0, %entry ], [ %acc_n, %int_step ]
   %dcnt = phi i64 [ 0, %entry ], [ %dcnt_n, %int_step ]
+  %ovf = phi i1 [ false, %entry ], [ %ovf_n, %int_step ]
   %c = load i8, ptr %p
   %ge0 = icmp uge i8 %c, 48
   %le9 = icmp ule i8 %c, 57
@@ -529,7 +605,13 @@ int_loop:
 int_step:
   %d8 = sub i8 %c, 48
   %d64 = zext i8 %d8 to i64
+  %ov_m = icmp ugt i64 %acc, 922337203685477580
   %t10 = mul i64 %acc, 10
+  %lim = select i1 %is_neg, i64 9223372036854775808, i64 9223372036854775807
+  %rem = sub i64 %lim, %t10
+  %ov_a = icmp ugt i64 %d64, %rem
+  %step_ov = or i1 %ov_m, %ov_a
+  %ovf_n = or i1 %ovf, %step_ov
   %acc_n = add i64 %t10, %d64
   %dcnt_n = add i64 %dcnt, 1
   %pn = getelementptr i8, ptr %p, i64 1
@@ -539,10 +621,19 @@ after_int:
   br i1 %no_dig, label %fail, label %chk_float
 chk_float:
   %is_dot = icmp eq i8 %c, 46
+  br i1 %is_dot, label %chk_frac_dig, label %chk_exp_or_ovf
+chk_frac_dig:
+  %p_frac = getelementptr i8, ptr %p, i64 1
+  %cf = load i8, ptr %p_frac
+  %fge0 = icmp uge i8 %cf, 48
+  %fle9 = icmp ule i8 %cf, 57
+  %fdig = and i1 %fge0, %fle9
+  br i1 %fdig, label %parse_flt, label %fail
+chk_exp_or_ovf:
   %is_e = icmp eq i8 %c, 101
   %is_E = icmp eq i8 %c, 69
   %e_any = or i1 %is_e, %is_E
-  %is_flt = or i1 %is_dot, %e_any
+  %is_flt = or i1 %e_any, %ovf
   br i1 %is_flt, label %parse_flt, label %make_int
 parse_flt:
   %endp = alloca ptr, align 8

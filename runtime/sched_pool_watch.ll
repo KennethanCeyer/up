@@ -273,8 +273,8 @@ ret_f:
 
 ; === FlowPool (fixed-worker upflow pool with atomic work-stealing, typeID 2147483618) ===
 %UpFlowPool = type { i64 }
-; %UpTPoolJob = { ptr in_data, ptr out_data, i64 len, i64 in_esz, i64 out_esz, ptr fn_ptr, i64 next_idx, i8 is_foreach, i32 err_flag, i64 err_code, ptr err_msg }
-%UpTPoolJob = type { ptr, ptr, i64, i64, i64, ptr, i64, i8, i32, i64, ptr }
+; %UpTPoolJob = { ptr in_data, ptr out_data, i64 len, i64 in_esz, i64 out_esz, ptr fn_ptr, i64 next_idx, i8 is_foreach, i32 err_flag, i64 err_code, ptr err_msg, i8 out_ek }
+%UpTPoolJob = type { ptr, ptr, i64, i64, i64, ptr, i64, i8, i32, i64, ptr, i8 }
 
 define internal i64 @up_tpool_new(i64 %workers) {
 entry:
@@ -312,6 +312,7 @@ entry:
   %fnp = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 5
   %nip = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 6
   %fep = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 7
+  %oekp = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 11
   %in_d = load ptr, ptr %idp
   %out_d = load ptr, ptr %odp
   %n = load i64, ptr %lp
@@ -319,8 +320,10 @@ entry:
   %out_esz = load i64, ptr %oep
   %fn = load ptr, ptr %fnp
   %is_fe = load i8, ptr %fep
+  %out_ek = load i8, ptr %oekp
   %in_b1 = icmp eq i64 %in_esz, 1
   %out_b1 = icmp eq i64 %out_esz, 1
+  %out_str = icmp eq i8 %out_ek, 2
   %fe_bool = icmp ne i8 %is_fe, 0
   br label %loop
 loop:
@@ -371,7 +374,36 @@ free_em:
 store_out:
   %ooff = mul i64 %idx, %out_esz
   %op = getelementptr i8, ptr %out_d, i64 %ooff
-  br i1 %out_b1, label %st1, label %st8
+  br i1 %out_b1, label %st1, label %chk_st_str
+chk_st_str:
+  br i1 %out_str, label %st_str, label %st8
+st_str:
+  %sp_raw = inttoptr i64 %res to ptr
+  %sp_null = icmp eq ptr %sp_raw, null
+  br i1 %sp_null, label %st_str_null, label %st_str_dup
+st_str_null:
+  store i64 0, ptr %op
+  br label %loop
+st_str_dup:
+  %slen = call i64 @up_str_len(ptr %sp_raw)
+  %alloc_sz = add i64 %slen, 9
+  %box = call ptr @malloc(i64 %alloc_sz)
+  %box_null = icmp eq ptr %box, null
+  br i1 %box_null, label %st_str_null, label %st_str_cp
+st_str_cp:
+  store i64 %slen, ptr %box
+  %box_dat = getelementptr i8, ptr %box, i64 8
+  %has_sl = icmp ugt i64 %slen, 0
+  br i1 %has_sl, label %st_str_mc, label %st_str_z
+st_str_mc:
+  %mc_s = call ptr @memcpy(ptr %box_dat, ptr %sp_raw, i64 %slen)
+  br label %st_str_z
+st_str_z:
+  %box_end = getelementptr i8, ptr %box_dat, i64 %slen
+  store i8 0, ptr %box_end
+  %box_i = ptrtoint ptr %box to i64
+  store i64 %box_i, ptr %op
+  br label %loop
 st1:
   %t1 = trunc i64 %res to i8
   store i8 %t1, ptr %op
@@ -416,6 +448,7 @@ run:
   %j8 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 8
   %j9 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 9
   %j10 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 10
+  %j11 = getelementptr %UpTPoolJob, ptr %job, i32 0, i32 11
   store ptr %in_d, ptr %j0
   store ptr %out_d, ptr %j1
   store i64 %n, ptr %j2
@@ -427,6 +460,7 @@ run:
   store i32 0, ptr %j8
   store i64 0, ptr %j9
   store ptr null, ptr %j10
+  store i8 %out_ek, ptr %j11
   %lt = icmp ult i64 %w, %n
   %nw = select i1 %lt, i64 %w, i64 %n
   %tids = call ptr @calloc(i64 %nw, i64 8)
@@ -463,6 +497,37 @@ join_next:
   br label %join_loop
 cleanup:
   call void @free(ptr %tids)
+  %need_adopt_str = icmp eq i8 %out_ek, 2
+  %not_fe = icmp eq i8 %is_fe, 0
+  %do_adopt = and i1 %need_adopt_str, %not_fe
+  br i1 %do_adopt, label %adopt_loop, label %chk_err
+adopt_loop:
+  %ai = phi i64 [ 0, %cleanup ], [ %ai_n, %adopt_next ]
+  %adone = icmp uge i64 %ai, %n
+  br i1 %adone, label %chk_err, label %adopt_body
+adopt_body:
+  %ap = getelementptr i64, ptr %out_d, i64 %ai
+  %raw_box_i = load i64, ptr %ap
+  %has_box = icmp ne i64 %raw_box_i, 0
+  br i1 %has_box, label %adopt_copy, label %adopt_emp
+adopt_copy:
+  %raw_box = inttoptr i64 %raw_box_i to ptr
+  %blen = load i64, ptr %raw_box
+  %bdat = getelementptr i8, ptr %raw_box, i64 8
+  %adopted = call ptr @up_str_copy_scope(ptr %bdat, i64 %blen)
+  call void @free(ptr %raw_box)
+  %ad_i = ptrtoint ptr %adopted to i64
+  store i64 %ad_i, ptr %ap
+  br label %adopt_next
+adopt_emp:
+  %emp_s = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  %emp_i = ptrtoint ptr %emp_s to i64
+  store i64 %emp_i, ptr %ap
+  br label %adopt_next
+adopt_next:
+  %ai_n = add i64 %ai, 1
+  br label %adopt_loop
+chk_err:
   %had_ef = load i32, ptr %j8
   %has_err = icmp ne i32 %had_ef, 0
   br i1 %has_err, label %rethrow_worker, label %ret_out
@@ -744,14 +809,20 @@ wd_ok:
   br label %loop
 loop:
   %i = phi i64 [ 0, %wd_ok ], [ %i_n, %latch ]
-  %cur_n = load i64, ptr %lp
+  %alive = call i1 @up_is_alive(i64 %h)
+  br i1 %alive, label %recheck, label %done
+recheck:
+  %w_cur = call ptr @up_deref(i64 %h, i32 2147483616, i32 0, i32 0)
+  %sp_cur = getelementptr %UpWatch, ptr %w_cur, i32 0, i32 1
+  %lp_cur = getelementptr %UpWatch, ptr %w_cur, i32 0, i32 2
+  %cur_n = load i64, ptr %lp_cur
   %lim = select i1 false, i64 %n_init, i64 %cur_n
   %min_cond = icmp ult i64 %n_init, %cur_n
   %eff_n = select i1 %min_cond, i64 %n_init, i64 %lim
   %end = icmp uge i64 %i, %eff_n
   br i1 %end, label %done, label %body
 body:
-  %subs = load ptr, ptr %sp
+  %subs = load ptr, ptr %sp_cur
   %snull = icmp eq ptr %subs, null
   br i1 %snull, label %done, label %dispatch
 dispatch:

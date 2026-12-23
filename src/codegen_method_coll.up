@@ -23,6 +23,32 @@ func cgmcBig0Sub1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
         a0 = cg.emitExpr(n.kids[0])
         at = cg.lastType
         et = cg.listElemTy(rt)
+        eltP = cg.llvmTy(et)
+        if eltP != "i64" && eltP != "double" && eltP != "ptr" && eltP != "i1" && eltP != "i8" {
+            pv = a0
+            if cg.tc.isTaggedUnion(et) && cg.stripOpt(at) != cg.stripOpt(et) {
+                if cg.isHeapHandle(at) {
+                    lscU = cg.nextTmp()
+                    cg.emit(lscU + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+                    cg.emitMarkSharedOrMove(n.kids[0], a0)
+                    cg.emit("call void @up_overwrite(i64 0, i64 " + a0 + ", i32 " + lscU + ")")
+                } else if cg.stripOpt(at) == "str" {
+                    cg.emitStrMarkShared(n.kids[0], a0)
+                    lscU = cg.nextTmp()
+                    cg.emit(lscU + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+                    cg.emit("call void @up_str_promote(ptr " + a0 + ", i32 " + lscU + ")")
+                }
+                pv = cg.emitPackUnion(a0, at, et)
+            }
+            spW = cg.nextTmp()
+            cg.emit(spW + " = call ptr @up_list_push_slot(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.tc.isTaggedUnion(et) {
+                cg.emit("call ptr @memset(ptr " + spW + ", i32 0, i64 16)")
+            }
+            cg.emit("store " + eltP + " " + pv + ", ptr " + spW)
+            cg.lastType = "nil"
+            return "0"
+        }
         v64 = cg.toI64(a0, et)
         if cg.isHeapHandle(et) {
             lsc = cg.nextTmp()
@@ -43,8 +69,15 @@ func cgmcBig0Sub1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
     }
     if m == "pop" {
         et = cg.listElemTy(rt)
+        eltPop = cg.llvmTy(et)
         sp = cg.nextTmp()
         cg.emit(sp + " = call ptr @up_list_pop_slot(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        if eltPop != "i64" && eltPop != "double" && eltPop != "ptr" && eltPop != "i1" && eltPop != "i8" {
+            valPop = cg.nextTmp()
+            cg.emit(valPop + " = load " + eltPop + ", ptr " + sp)
+            cg.lastType = et
+            return valPop
+        }
         raw = cg.nextTmp()
         cg.emit(raw + " = load i64, ptr " + sp + ", !tbaa !20")
         resPop = cg.fromI64(raw, et)
@@ -209,10 +242,17 @@ func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
     }
     if m == "first" || m == "last" {
         et = cg.listElemTy(rt)
+        elt = cg.llvmTy(et)
         sp = cg.nextTmp()
         fnS = "up_list_first_slot"
         if m == "last" { fnS = "up_list_last_slot" }
         cg.emit(sp + " = call ptr @" + fnS + "(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
+        if elt != "i64" && elt != "double" && elt != "ptr" && elt != "i1" && elt != "i8" {
+            valW = cg.nextTmp()
+            cg.emit(valW + " = load " + elt + ", ptr " + sp)
+            cg.lastType = et
+            return valW
+        }
         raw = cg.nextTmp()
         cg.emit(raw + " = load i64, ptr " + sp + ", !tbaa !20")
         cg.lastType = et
@@ -221,7 +261,34 @@ func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
     if m == "insert" && len(n.kids) == 2 {
         idxV = cg.emitExpr(n.kids[0])
         valV = cg.emitExpr(n.kids[1])
+        atI = cg.lastType
         et = cg.listElemTy(rt)
+        elt = cg.llvmTy(et)
+        if elt != "i64" && elt != "double" && elt != "ptr" && elt != "i1" && elt != "i8" {
+            ivW = valV
+            if cg.tc.isTaggedUnion(et) && cg.stripOpt(atI) != cg.stripOpt(et) {
+                if cg.isHeapHandle(atI) {
+                    lscU = cg.nextTmp()
+                    cg.emit(lscU + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+                    cg.emitMarkSharedOrMove(n.kids[1], valV)
+                    cg.emit("call void @up_overwrite(i64 0, i64 " + valV + ", i32 " + lscU + ")")
+                } else if cg.stripOpt(atI) == "str" {
+                    cg.emitStrMarkShared(n.kids[1], valV)
+                    lscU = cg.nextTmp()
+                    cg.emit(lscU + " = call i32 @up_handle_owner_scope(i64 " + recv + ")")
+                    cg.emit("call void @up_str_promote(ptr " + valV + ", i32 " + lscU + ")")
+                }
+                ivW = cg.emitPackUnion(valV, atI, et)
+            }
+            spW = cg.nextTmp()
+            cg.emit(spW + " = call ptr @up_list_insert_slot(i64 " + recv + ", i64 " + idxV + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.tc.isTaggedUnion(et) {
+                cg.emit("call ptr @memset(ptr " + spW + ", i32 0, i64 16)")
+            }
+            cg.emit("store " + elt + " " + ivW + ", ptr " + spW)
+            cg.lastType = "nil"
+            return "0"
+        }
         v64 = cg.toI64(valV, et)
         if cg.isHeapHandle(et) {
             lsc = cg.nextTmp()
@@ -243,9 +310,20 @@ func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
     if (m == "remove" || m == "swap_remove") && len(n.kids) == 1 {
         idxV = cg.emitExpr(n.kids[0])
         et = cg.listElemTy(rt)
-        raw = cg.nextTmp()
+        elt = cg.llvmTy(et)
         fnR = "up_list_remove"
         if m == "swap_remove" { fnR = "up_list_swap_remove" }
+        if elt != "i64" && elt != "double" && elt != "ptr" && elt != "i1" && elt != "i8" {
+            epR = cg.nextTmp()
+            cg.emit(epR + " = call ptr @up_list_elem_ptr(i64 " + recv + ", i64 " + idxV + ", i32 " + str(n.line) + ", i32 1)")
+            valW = cg.nextTmp()
+            cg.emit(valW + " = load " + elt + ", ptr " + epR)
+            ignR = cg.nextTmp()
+            cg.emit(ignR + " = call i64 @" + fnR + "(i64 " + recv + ", i64 " + idxV + ", i32 " + str(n.line) + ", i32 1)")
+            cg.lastType = et
+            return valW
+        }
+        raw = cg.nextTmp()
         cg.emit(raw + " = call i64 @" + fnR + "(i64 " + recv + ", i64 " + idxV + ", i32 " + str(n.line) + ", i32 1)")
         cg.lastType = et
         return cg.fromI64(raw, et)

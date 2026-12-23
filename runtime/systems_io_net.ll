@@ -666,7 +666,7 @@ setup:
   %bad = icmp slt i64 %fd64, 0
   br i1 %bad, label %err, label %map_rings
 err:
-  call void @up_fail(ptr @.sys_err_uring, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_uring, i32 0, i32 0)
   unreachable
 map_rings:
   %fd = trunc i64 %fd64 to i32
@@ -1063,11 +1063,17 @@ copy:
 ; =====================================================================
 define internal i32 @up_raw_tcp_bind(ptr %host, i64 %port) {
 entry:
+  %h_null = icmp eq ptr %host, null
+  br i1 %h_null, label %err_hnull, label %mk_sock
+err_hnull:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_bind, i32 0, i32 0)
+  unreachable
+mk_sock:
   %fd = call i32 @socket(i32 2, i32 1, i32 0)
   %sbad = icmp slt i32 %fd, 0
   br i1 %sbad, label %err_s, label %opt
 err_s:
-  call void @up_fail(ptr @.sys_err_sock, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_sock, i32 0, i32 0)
   unreachable
 opt:
   %one = alloca i32, align 4
@@ -1123,11 +1129,17 @@ entry:
 
 define internal i32 @up_raw_tcp_connect(ptr %host, i64 %port) {
 entry:
+  %h_null = icmp eq ptr %host, null
+  br i1 %h_null, label %err_hnull, label %mk_sock
+err_hnull:
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_conn, i32 0, i32 0)
+  unreachable
+mk_sock:
   %fd = call i32 @socket(i32 2, i32 1, i32 0)
   %sbad = icmp slt i32 %fd, 0
   br i1 %sbad, label %err_s, label %conn
 err_s:
-  call void @up_fail(ptr @.sys_err_sock, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_sock, i32 0, i32 0)
   unreachable
 conn:
   %sa = alloca %UpSockAddrIn, align 4
@@ -1185,7 +1197,7 @@ entry:
   %bad = icmp slt i32 %cfd, 0
   br i1 %bad, label %err, label %ok
 err:
-  call void @up_fail(ptr @.sys_err_accept, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_accept, i32 0, i32 0)
   unreachable
 ok:
   %sc = call i32 @up_scope_current()
@@ -1258,6 +1270,16 @@ entry:
   %sfd = load i32, ptr %sp
   %ffd = load i32, ptr %fp
   %sz = call i64 @up_file_size(i64 %file_h)
+  %bad_sz = icmp sle i64 %sz, 0
+  %bad_s = icmp slt i32 %sfd, 0
+  %bad_f = icmp slt i32 %ffd, 0
+  %b0 = or i1 %bad_sz, %bad_s
+  %skip = or i1 %b0, %bad_f
+  br i1 %skip, label %ret0, label %go
+ret0:
+  ret i64 0
+go:
+  call void @up_net_ignore_sigpipe()
   %r0 = call i64 @lseek(i32 %ffd, i64 0, i32 0)
   %sent = call i64 @sendfile(i32 %sfd, i32 %ffd, ptr null, i64 %sz)
   ret i64 %sent
@@ -1349,7 +1371,7 @@ entry:
   %bad = icmp slt i32 %cfd, 0
   br i1 %bad, label %err, label %parse
 err:
-  call void @up_fail(ptr @.sys_err_accept, i32 0, i32 0)
+  call void @up_throw_code_msg(i64 -1, ptr @.sys_err_accept, i32 0, i32 0)
   unreachable
 parse:
   %raw = call ptr @calloc(i64 1, i64 16385)
@@ -1557,6 +1579,11 @@ entry:
   %stp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 4
   %hdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
   %fd = load i32, ptr %fdp
+  %fd_closed = icmp slt i32 %fd, 0
+  br i1 %fd_closed, label %already_closed, label %do_send
+already_closed:
+  ret i64 0
+do_send:
   %st = load i64, ptr %stp
   %hd = load ptr, ptr %hdp
   %blen = call i64 @up_str_len(ptr %body)
@@ -1724,7 +1751,7 @@ prep:
   %lp = call i64 @strlen(ptr %path)
   %t0 = add i64 %lh, %lp
   %sz = add i64 %t0, 128
-  %buf = call ptr @malloc(i64 %sz)
+  %buf = call ptr @up_str_alloc(i64 %sz)
   %bnull = icmp eq ptr %buf, null
   br i1 %bnull, label %bad_req, label %do_get
 do_get:
@@ -1736,7 +1763,6 @@ do_get:
   %n_ovf = icmp sgt i64 %n64_1, %sz_max
   %n64 = select i1 %n_ovf, i64 %sz_max, i64 %n64_1
   %res = call i64 @up_http_exchange(ptr %host, i64 %port, ptr %buf, i64 %n64)
-  call void @free(ptr %buf)
   ret i64 %res
 }
 
@@ -1757,7 +1783,7 @@ prep:
   %t0 = add i64 %lh, %lp
   %t1 = add i64 %t0, %lb
   %sz = add i64 %t1, 160
-  %buf = call ptr @malloc(i64 %sz)
+  %buf = call ptr @up_str_alloc(i64 %sz)
   %bnull = icmp eq ptr %buf, null
   br i1 %bnull, label %bad_req, label %do_post
 do_post:
@@ -1769,7 +1795,6 @@ do_post:
   %n_ovf = icmp sgt i64 %n64_1, %sz_max
   %n64 = select i1 %n_ovf, i64 %sz_max, i64 %n64_1
   %res = call i64 @up_http_exchange(ptr %host, i64 %port, ptr %buf, i64 %n64)
-  call void @free(ptr %buf)
   ret i64 %res
 }
 
@@ -1832,7 +1857,9 @@ entry:
 
 define internal i64 @up_net_read_bytes_fd(i64 %fd64, i64 %max_bytes) {
 entry:
-  %fd_bad = icmp slt i64 %fd64, 0
+  %fd_neg = icmp slt i64 %fd64, 0
+  %fd_hi = icmp sgt i64 %fd64, 2147483647
+  %fd_bad = or i1 %fd_neg, %fd_hi
   br i1 %fd_bad, label %emp_no_free, label %do_r
 emp_no_free:
   %bh_z = call i64 @up_bytes_alloc(i64 0)
@@ -1862,7 +1889,9 @@ emp:
 
 define internal i64 @up_net_write_bytes_fd(i64 %fd64, i64 %bh) {
 entry:
-  %fd_bad = icmp slt i64 %fd64, 0
+  %fd_neg = icmp slt i64 %fd64, 0
+  %fd_hi = icmp sgt i64 %fd64, 2147483647
+  %fd_bad = or i1 %fd_neg, %fd_hi
   br i1 %fd_bad, label %ret_bad, label %do_w
 ret_bad:
   ret i64 -1
@@ -1879,7 +1908,9 @@ do_w:
 
 define internal i64 @up_net_read_ptr_fd(i64 %fd64, i64 %buf_addr, i64 %max_len) {
 entry:
-  %fd_bad = icmp slt i64 %fd64, 0
+  %fd_neg = icmp slt i64 %fd64, 0
+  %fd_hi = icmp sgt i64 %fd64, 2147483647
+  %fd_bad = or i1 %fd_neg, %fd_hi
   %bad = icmp eq i64 %buf_addr, 0
   %le0 = icmp sle i64 %max_len, 0
   %s0 = or i1 %fd_bad, %bad
@@ -1896,7 +1927,9 @@ ret0:
 
 define internal i64 @up_net_write_ptr_fd(i64 %fd64, i64 %buf_addr, i64 %n) {
 entry:
-  %fd_bad = icmp slt i64 %fd64, 0
+  %fd_neg = icmp slt i64 %fd64, 0
+  %fd_hi = icmp sgt i64 %fd64, 2147483647
+  %fd_bad = or i1 %fd_neg, %fd_hi
   %bad = icmp eq i64 %buf_addr, 0
   %le0 = icmp sle i64 %n, 0
   %s0 = or i1 %fd_bad, %bad

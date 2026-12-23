@@ -1303,8 +1303,12 @@ chk_pad:
   br label %do_alloc
 do_alloc:
   %exact_len = phi i64 [ 0, %entry ], [ %adj_len, %chk_pad ]
-  %out = call ptr @up_str_alloc(i64 %exact_len)
-  br label %loop
+  %tmp_sz = add i64 %exact_len, 1
+  %out = call ptr @calloc(i64 %tmp_sz, i64 1)
+  %out_null = icmp eq ptr %out, null
+  br i1 %out_null, label %ret_emp, label %loop
+ret_emp:
+  ret ptr @.rt_str_empty
 loop:
   %i = phi i64 [ 0, %do_alloc ], [ %i_n, %latch ]
   %o = phi i64 [ 0, %do_alloc ], [ %o_n, %latch ]
@@ -1363,9 +1367,9 @@ latch:
   br label %loop
 done:
   %o_fin = phi i64 [ %o, %loop ], [ %o1, %done_pad2 ], [ %o2, %done_pad3 ]
-  %zp = getelementptr i8, ptr %out, i64 %o_fin
-  store i8 0, ptr %zp
-  ret ptr %out
+  %res = call ptr @up_str_copy_scope(ptr %out, i64 %o_fin)
+  call void @free(ptr %out)
+  ret ptr %res
 }
 
 ; @up_crypto_const_eq migrated to `runtime/up/hash_core.up` -> `runtime/selfhost_up.ll` (v0.3.0).
@@ -1627,12 +1631,19 @@ run:
 ; Internal domain-separated 32-byte subkey derivation: SHA256(prefix4 || key)
 define internal void @up_aead_subkey(ptr %prefix4, ptr %key, ptr %out32) {
 entry:
-  %klen = call i64 @strlen(ptr %key)
+  %k_null = icmp eq ptr %key, null
+  %k_ptr = select i1 %k_null, ptr @.rt_str_empty, ptr %key
+  %klen = call i64 @up_str_len(ptr %k_ptr)
   %tot = add i64 4, %klen
   %buf = call ptr @malloc(i64 %tot)
   %m0 = call ptr @memcpy(ptr %buf, ptr %prefix4, i64 4)
   %dst = getelementptr i8, ptr %buf, i64 4
-  %m1 = call ptr @memcpy(ptr %dst, ptr %key, i64 %klen)
+  %has_k = icmp ugt i64 %klen, 0
+  br i1 %has_k, label %cp_k, label %do_h
+cp_k:
+  %m1 = call ptr @memcpy(ptr %dst, ptr %k_ptr, i64 %klen)
+  br label %do_h
+do_h:
   call void @up_crypto_sha256_raw(ptr %buf, i64 %tot, ptr %out32)
   call void @free(ptr %buf)
   ret void
@@ -1720,8 +1731,8 @@ entry:
   %n_ptr = select i1 %n_null, ptr @.rt_str_empty, ptr %nonce
   %a_null = icmp eq ptr %aad, null
   %a_ptr = select i1 %a_null, ptr @.rt_str_empty, ptr %aad
-  %nl = call i64 @strlen(ptr %n_ptr)
-  %al = call i64 @strlen(ptr %a_ptr)
+  %nl = call i64 @up_str_len(ptr %n_ptr)
+  %al = call i64 @up_str_len(ptr %a_ptr)
   %s0 = add i64 8, %nl
   %s1 = add i64 %s0, 8
   %s2 = add i64 %s1, %al
@@ -1762,15 +1773,19 @@ do_mac:
 ; Encrypt-then-MAC AEAD Seal: returns lowercase hex(tag[32] || ciphertext[n])
 define internal ptr @up_crypto_aead_seal(ptr %key, ptr %nonce, ptr %aad, ptr %pt_hex) {
 entry:
-  %hn = call i64 @strlen(ptr %pt_hex)
+  %pt_null = icmp eq ptr %pt_hex, null
+  %pt_ptr = select i1 %pt_null, ptr @.rt_str_empty, ptr %pt_hex
+  %n_null = icmp eq ptr %nonce, null
+  %n_ptr = select i1 %n_null, ptr @.rt_str_empty, ptr %nonce
+  %hn = call i64 @strlen(ptr %pt_ptr)
   %n = lshr i64 %hn, 1
   %kenc = alloca [32 x i8], align 4
   %kmac = alloca [32 x i8], align 4
   %n32 = alloca [32 x i8], align 4
   call void @up_aead_subkey(ptr @.ext_aead_enc_pre, ptr %key, ptr %kenc)
   call void @up_aead_subkey(ptr @.ext_aead_mac_pre, ptr %key, ptr %kmac)
-  %nlen = call i64 @strlen(ptr %nonce)
-  call void @up_crypto_sha256_raw(ptr %nonce, i64 %nlen, ptr %n32)
+  %nlen = call i64 @up_str_len(ptr %n_ptr)
+  call void @up_crypto_sha256_raw(ptr %n_ptr, i64 %nlen, ptr %n32)
   %tot = add i64 32, %n
   %out_raw = call ptr @malloc(i64 %tot)
   %ct_ptr = getelementptr i8, ptr %out_raw, i64 32
@@ -1778,7 +1793,7 @@ entry:
   br i1 %has_pt, label %do_enc, label %do_tag
 do_enc:
   %in_raw = call ptr @malloc(i64 %n)
-  call void @up_hex_decode_into(ptr %pt_hex, ptr %in_raw, i64 %n)
+  call void @up_hex_decode_into(ptr %pt_ptr, ptr %in_raw, i64 %n)
   call void @up_chacha20_raw_buf(ptr %kenc, ptr %n32, i64 1, ptr %in_raw, ptr %ct_ptr, i64 %n)
   call void @free(ptr %in_raw)
   br label %do_tag

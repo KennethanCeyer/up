@@ -1,0 +1,454 @@
+# Aggressive Deep Adversarial Hardening Matrix v2 (`up` compiler + LLVM runtime)
+# Attacks:
+#   1. Syntax, Lexer, Parser & LSP overflow/ambiguity/recovery traps
+#   2. Wide-element List<TaggedUnion> memory safety, frozen-list catchability, Base64 heap leak, AEAD NUL isolation, RFC 8259 JSON, try depth > 256, c.realloc(-1)
+#   3. Types, ABI layout safety (Span vs List), nested unions, nilable unions, optional union casts, uint64 full-range parsing/ops, deep reverse-order inheritance, interface cycles, abstract overrides, and borrow checker holes
+#   4. Impure environment: side coroutine exception unwinding & double-resume, FlowPool<str> worker scope safety, 64-bit net FD truncation, catchable accept/connect/uring errors, HTTP leak-free failure, SIGPIPE-safe sendfile, and permission/FS/process errors
+
+import file
+import os
+import c
+import crypto
+import json
+import net
+import tcp
+import http
+import process
+import bytes
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import lspUnframeStream from src.lsp
+
+type V2InnerUnion = int | str
+type V2OuterUnion = V2InnerUnion | float
+type V2NilableUnion = int | nil
+type V2TagPair = int | str
+
+enum V2ExtremeEnum {
+    MinVal = -9223372036854775808,
+    MinPlusOne
+}
+
+# 7-level reverse-declared inheritance hierarchy implementing an interface (>4 hops!)
+class V2Rev7 : V2Rev6 {
+    func tag() -> int { return 7 }
+}
+class V2Rev6 : V2Rev5 {}
+class V2Rev5 : V2Rev4 {}
+class V2Rev4 : V2Rev3 {}
+class V2Rev3 : V2Rev2 {}
+class V2Rev2 : V2Rev1 {}
+class V2Rev1 : V2RevIface {
+    func tag() -> int { return 1 }
+}
+interface V2RevIface {
+    func tag() -> int
+}
+
+side func v2ThrowingSide(shouldThrow: bool) -> int {
+    down 10
+    if shouldThrow {
+        throw "side_boom"
+    }
+    down 20
+    return 30
+}
+
+side func v2NormalSide() -> int {
+    down 100
+    return 200
+}
+
+func v2WorkerStr(id: int, boom: bool) -> str {
+    if boom { throw "worker_str_boom_" + str(id) }
+    return "item_" + str(id)
+}
+
+func v2DeepTry(depth: int) -> int {
+    if depth <= 0 {
+        return 1
+    }
+    try {
+        return 1 + v2DeepTry(depth - 1)
+    } catch e {
+        return -999
+    }
+}
+
+func v2CheckPipeline(src: str) -> str {
+    lr = lexFileWithDiags(src, "v2_adv.up", 1, 1, 0)
+    if len(lr.diags) > 0 { return "LEX:" + lr.diags[0].code + ":" + lr.diags[0].msg }
+    p = Parser(lr.toks)
+    p.sources["v2_adv.up"] = src
+    p.parseProgram()
+    if len(p.diags) > 0 { return "PARSE:" + p.diags[0].code + ":" + p.diags[0].msg }
+    if len(p.errs) > 0 { return "PARSE:" + p.errs[0] }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.diags) > 0 { return "TYPE:" + tc.diags[0].code + ":" + tc.diags[0].msg }
+    if len(tc.errs) > 0 { return "TYPE:" + tc.errs[0] }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 { return "BORROW:" + bc.errs[0] }
+    return "OK"
+}
+
+func v2FreezeHidden(xs: List<int>) -> nil {
+    _ = freeze(xs)
+}
+
+func v2MatchExhaustiveInt(x: int) -> int {
+    return match x {
+        -9223372036854775808..=9223372036854775807 => 42
+    }
+}
+
+test "adversarial v2 syntax: trailing alpha, INT64_MIN enum/match, abstract/int-type/dangling-ann, LSP overflow" {
+    # 1. Trailing identifier chars on decimal integer/float literals must be rejected
+    r1 = v2CheckPipeline("func main() { x = 123abc }\n")
+    assertTrue(r1.startsWith("LEX:E_INVALID_NUMBER"))
+    r2 = v2CheckPipeline("func main() { x = 1.5e2foo }\n")
+    assertTrue(r2.startsWith("LEX:E_INVALID_NUMBER"))
+    r3 = v2CheckPipeline("func main() { x = 3.14bar }\n")
+    assertTrue(r3.startsWith("LEX:E_INVALID_NUMBER"))
+
+    # 2. Exact INT64_MIN in enum & exhaustive match, and positive 2^63 rejected in enum
+    assertEq(V2ExtremeEnum.MinVal, -9223372036854775807 - 1)
+    assertEq(V2ExtremeEnum.MinPlusOne, -9223372036854775807)
+    assertEq(v2MatchExhaustiveInt(-9223372036854775807 - 1), 42)
+    assertEq(v2MatchExhaustiveInt(9223372036854775807), 42)
+    rEnumOvf = v2CheckPipeline("enum BadE { A = 9223372036854775808 }\nfunc main() {}\n")
+    assertTrue(rEnumOvf.startsWith("PARSE:E_INVALID_NUMBER"))
+
+    # 3. `abstract Foo {}` without `class` must fail cleanly without swallowing `Foo`
+    rAbs1 = v2CheckPipeline("abstract Foo { x: int }\nfunc main() {}\n")
+    assertTrue(rAbs1.startsWith("PARSE:"))
+    rAbs2 = v2CheckPipeline("abstract interface Bar { func f() -> int }\nfunc main() {}\n")
+    assertTrue(rAbs2.startsWith("PARSE:"))
+
+    # 4. Integer literal cannot be used as a type name
+    rIntTy = v2CheckPipeline("func main() { x: 123 = 1 }\n")
+    assertTrue(rIntTy.startsWith("PARSE:"))
+
+    # 5. Dangling statement annotation right before `}` must not swallow `}`
+    rAnn = v2CheckPipeline("func f() { @vectorize }\nfunc main() {}\n")
+    assertTrue(rAnn.startsWith("PARSE:"))
+
+    # 6. LSP Content-Length signed int64 overflow must not wrap negative and crash
+    ovfFrames = lspUnframeStream("Content-Length: 9223372036854775807\r\n\r\n{\"jsonrpc\":\"2.0\"}")
+    assertEq(len(ovfFrames), 0)
+    negFrames = lspUnframeStream("Content-Length: -5\r\n\r\nhello")
+    assertEq(len(negFrames), 0)
+    okFrames = lspUnframeStream("Content-Length: 2\r\n\r\n{}Content-Length: 4\r\n\r\nnull")
+    assertEq(len(okFrames), 2)
+    assertEq(okFrames[0], "{}")
+    assertEq(okFrames[1], "null")
+}
+
+test "adversarial v2 memory & codecs: List<TaggedUnion> ops, frozen catch, Base64 heap leak, AEAD NUL, JSON RFC8259, try depth" {
+    # 1. List<TaggedUnion> (16-byte elements): reverse, swapRemove, remove, insert, first, last, eq, hash/freeze
+    us = List<V2TagPair>()
+    us.push(10)
+    us.push("alpha")
+    us.push(20)
+    us.push("beta")
+    us.push(30)
+    us.reverse()
+    assertEq(us[0] as int, 30)
+    assertEq(us[1] as str, "beta")
+    assertEq(us[2] as int, 20)
+    assertEq(us[3] as str, "alpha")
+    assertEq(us[4] as int, 10)
+    assertEq(us.first() as int, 30)
+    assertEq(us.last() as int, 10)
+
+    # swapRemove(0) must move FULL 16-byte {tag, payload} without splitting tag & payload!
+    sw = us.swapRemove(0)
+    assertEq(sw as int, 30)
+    assertEq(len(us), 4)
+    assertEq(us[0] as int, 10)
+    assertEq(us[1] as str, "beta")
+    assertEq(us[2] as int, 20)
+    assertEq(us[3] as str, "alpha")
+
+    # remove(1) returns full 16-byte element ("beta") and shifts remaining intact
+    rm = us.remove(1)
+    assertEq(rm as str, "beta")
+    assertEq(len(us), 3)
+    assertEq(us[0] as int, 10)
+    assertEq(us[1] as int, 20)
+    assertEq(us[2] as str, "alpha")
+
+    # insert(1, "mid") writes full 16-byte element cleanly
+    us.insert(1, "mid")
+    assertEq(len(us), 4)
+    assertEq(us[1] as str, "mid")
+    assertEq(us[3] as str, "alpha")
+
+    # Equality across independently grown List<TaggedUnion> (zero uninitialized padding!)
+    uA = List<V2TagPair>()
+    uB = List<V2TagPair>()
+    sv = "v"
+    for i in range(12) {
+        if i % 2 == 0 {
+            uA.push(i * 10)
+            uB.push(i * 10)
+        } else {
+            uA.push(sv)
+            uB.push(sv)
+        }
+    }
+    fuA = freeze(uA)
+    fuB = freeze(uB)
+    assertEq(len(fuA), 12)
+    assertEq(len(fuB), 12)
+    assertEq(fuA[0] as int, fuB[0] as int)
+    assertEq(fuA[1] as str, fuB[1] as str)
+    assertEq(fuA[10] as int, 100)
+    assertEq(fuB[11] as str, "v")
+
+    # 2. Frozen list mutation (frozen dynamically across call boundary) must throw catchable error (not abort via @up_fail)
+    fl = [1, 2, 3]
+    v2FreezeHidden(fl)
+    caughtFrz = 0
+    try { fl.push(4) } catch e { caughtFrz += 1 }
+    try { _ = fl.pop() } catch e { caughtFrz += 1 }
+    try { fl.reverse() } catch e { caughtFrz += 1 }
+    try { _ = fl.remove(0) } catch e { caughtFrz += 1 }
+    try { _ = fl.swapRemove(0) } catch e { caughtFrz += 1 }
+    try { fl.insert(0, 9) } catch e { caughtFrz += 1 }
+    assertEq(caughtFrz, 6)
+
+    # 3. Base64 mid-stream padding must NOT expose uninitialized heap bytes
+    b64Mid = crypto.base64Decode("AA==AAAA")
+    assertEq(len(b64Mid), 1)
+    assertEq(b64Mid.byteAt(0), 0)
+    b64One = crypto.base64Decode("AQ==")
+    assertEq(len(b64One), 1)
+    assertEq(b64One.byteAt(0), 1)
+
+    # 4. AEAD key / nonce / AAD with embedded NUL bytes (runtime strings) must NOT truncate or collide
+    k1 = bytes.fromHex("61006b31").toStr()
+    k2 = bytes.fromHex("61006b32").toStr()
+    n1 = bytes.fromHex("6e0031").toStr()
+    n2 = bytes.fromHex("6e0032").toStr()
+    aad1 = bytes.fromHex("780031").toStr()
+    aad2 = bytes.fromHex("780032").toStr()
+    ct = crypto.aeadSeal(k1, n1, aad1, "deadbeef")
+    assertTrue(crypto.aeadVerify(k1, n1, aad1, ct))
+    assertFalse(crypto.aeadVerify(k2, n1, aad1, ct))
+    assertFalse(crypto.aeadVerify(k1, n2, aad1, ct))
+    assertFalse(crypto.aeadVerify(k1, n1, aad2, ct))
+
+    # 5. JSON RFC 8259 strictness: UTF-16 surrogate pairs, lone surrogates, control chars, trailing dot, huge int
+    jEmoji = json.parse("\"\\uD83D\\uDE00\"")
+    assertEq(jEmoji.kind(), "string")
+    assertEq(jEmoji.asStr(), "😀")
+    assertFalse(json.parse("\"\\uD800\"").isValid())
+    assertFalse(json.parse("\"\\uDC00\"").isValid())
+    assertFalse(json.parse("\"\\uD83D\\u0041\"").isValid())
+    assertFalse(json.parse("\"bad\x01ctrl\"").isValid())
+    assertFalse(json.parse("\"bad\nnewline\"").isValid())
+    assertFalse(json.parse("1.").isValid())
+    jHuge = json.parse("99999999999999999999999")
+    assertEq(jHuge.kind(), "float")
+    assertTrue(jHuge.asFloat() > 1e22)
+
+    # 6. c.realloc negative size must safely return null (0), never wrap size_t
+    pNeg = c.realloc(c.null(), -1)
+    assertTrue(pNeg == c.null())
+
+    # 7. Deep recursive try nesting > 256 must be caught cleanly (never exit(1))
+    resTry = v2DeepTry(260)
+    assertTrue(resTry < 0)
+}
+
+test "adversarial v2 types, casting, boxing, nested unions, uint64, inheritance & borrow holes" {
+    # 1. Nested unions flatten cleanly in both static typing and runtime tags
+    o1: V2OuterUnion = 42
+    o2: V2OuterUnion = "nested"
+    o3: V2OuterUnion = 3.5
+    assertTrue(o1 is int)
+    assertFalse(o1 is str)
+    assertEq(o1 as int, 42)
+    assertTrue(o2 is str)
+    assertEq(o2 as str, "nested")
+    assertTrue(o3 is float)
+    assertEq(o3 as float, 3.5)
+
+    # 2. Explicit `int | nil` union supports `is nil` accurately
+    nu: V2NilableUnion = nil
+    assertTrue(nu is nil)
+    assertFalse(nu is int)
+    nu = 77
+    assertFalse(nu is nil)
+    assertTrue(nu is int)
+    assertEq(nu as int, 77)
+
+    # 3. Optional tagged union `u: V2TagPair? = nil; u as int?` returns nil (does not throw)
+    optU: V2TagPair? = nil
+    castOpt = optU as int?
+    assertTrue(castOpt == nil)
+    optU = 99
+    assertEq((optU as int?) ?: -1, 99)
+    optU = "wrong"
+    threwWrong = false
+    try { _ = optU as int? } catch e { threwWrong = true }
+    assertTrue(threwWrong)
+
+    # 4. Full-range uint64 string casts and bitwise/floordiv unsigned semantics
+    uMax = "18446744073709551615" as uint64
+    uMaxOpt = "18446744073709551615" as? uint64
+    assertTrue(uMaxOpt != nil)
+    assertTrue(("18446744073709551616" as? uint64) == nil)
+    assertTrue(("-1" as? uint64) == nil)
+    uHalf = (uMax & uMax) // (2 as uint64)
+    assertEq(uHalf as int, 9223372036854775807)
+    uSh = ((1 as uint64) << 63) >>> 1
+    assertEq(uSh as int, 4611686018427387904)
+
+    # 5. 7-level reverse-declared class hierarchy preserves transitive interface conformance
+    r7 = V2Rev7()
+    ri: V2RevIface = r7
+    assertEq(ri.tag(), 7)
+    assertTrue(r7 is V2RevIface)
+
+    # 6. Static type-system rejections: Span vs List ABI mismatch, interface cycles, abstract override mismatch
+    badTypes = [
+        # Span<int> (16B) vs List<int> (8B) in function types
+        "func takeFn(f: (List<int>) -> int) -> int { return f([1]) }\nfunc badFn(s: Span<int>) -> int { return len(s) }\nfunc main() { _ = takeFn(badFn) }\n",
+        # Span<int> vs List<int> in virtual override return
+        "class Base { virtual func get() -> Span<int> { xs = [1]; return xs.readN(0, 1) } }\nclass Sub : Base { override func get() -> List<int> { return [1] } }\nfunc main() {}\n",
+        # Interface inheritance cycle
+        "interface CycA : CycB { func a() -> int }\ninterface CycB : CycA { func b() -> int }\nfunc main() {}\n",
+        # Bad override inside an abstract class
+        "class BaseO { virtual func f(x: int) -> int { return x } }\nabstract class MidO : BaseO { override func f(x: str) -> int { return 0 } }\nclass LeafO : MidO {}\nfunc main() {}\n"
+    ]
+    for i in range(len(badTypes)) {
+        resT = v2CheckPipeline(badTypes[i])
+        assertTrue(resT.startsWith("TYPE:"))
+    }
+
+    # 7. Borrow checker regressions: loop double-down, with UAF, side UAF/escape, freeze aliases, Frozen<Bytes>, MultiAssign unsettled flow
+    badBorrows = [
+        # Outer upflow consumed inside while loop
+        "func w(x: int) -> int { return x }\nfunc main() { f = up w(1); i = 0; while i < 2 { _ = down f; i += 1 }; _ = down f }\n",
+        # Outer upflow consumed inside for loop
+        "func w(x: int) -> int { return x }\nfunc main() { f = up w(1); for i in range(2) { _ = down f }; _ = down f }\n",
+        # Drop resource inside with block via original binding
+        "class Res { x: int; func close() {} }\nfunc main() { r = Res(1); with r as a { drop r } }\n",
+        # Drop resource inside with block via with binding
+        "class Res { x: int; func close() {} }\nfunc main() { r = Res(1); with r as a { drop a } }\n",
+        # Passing borrowed view into side coroutine
+        "side func genS(s: StrSpan) -> int { down len(s); return 0 }\nfunc main() { t = \"hello\"; sp = t.readN(0, 3); _ = side genS(sp) }\n",
+        # Freeze conditional alias must freeze both possible alias groups
+        "func main() { a = [1]; b = [2]; c = a; if true { c = b }; _ = freeze(c); b.push(3) }\n",
+        # Frozen<Bytes> mutation via writeU32Be / copyFrom
+        "import bytes\nfunc main() { b = bytes.alloc(8); _ = freeze(b); b.writeU32Be(0, 42) }\n",
+        # MultiAssign overwriting unsettled UpFlow
+        "func w(x: int) -> int { return x }\nfunc main() { f = up w(1); f, y = (up w(2), 3); _ = down f }\n"
+    ]
+    for i in range(len(badBorrows)) {
+        resB = v2CheckPipeline(badBorrows[i])
+        assertTrue(resB.startsWith("BORROW:"))
+    }
+}
+
+test "adversarial v2 impure: side exception unwinding, FlowPool<str>, 64-bit FD guard, catchable accept/http/fs" {
+    # 1. Exception thrown inside `side` coroutine must cleanly unwind, restore active_side, and mark side done
+    sThrow = side v2ThrowingSide(true)
+    assertEq(sThrow.next(), 10)
+    caughtSide = false
+    try {
+        _ = sThrow.next()
+    } catch e {
+        caughtSide = true
+    }
+    assertTrue(caughtSide)
+    assertTrue(sThrow.done())
+
+    # Resuming aborted or normally completed `side` must throw catchable error (not @up_fail)
+    caughtResAborted = false
+    try {
+        _ = sThrow.next()
+    } catch e {
+        caughtResAborted = true
+    }
+    assertTrue(caughtResAborted)
+
+    sOk = side v2NormalSide()
+    assertEq(sOk.next(), 100)
+    assertEq(sOk.next(), 200)
+    assertTrue(sOk.done())
+    caughtResDone = false
+    try {
+        _ = sOk.next()
+    } catch e {
+        caughtResDone = true
+    }
+    assertTrue(caughtResDone)
+
+    # 2. Multi-threaded upflow returning heap-allocated strings & throwing mid-way (zero UAF & zero leak!)
+    flows = List<UpFlow<str>>()
+    for fi in range(8) {
+        flows.push(up v2WorkerStr(fi, false))
+    }
+    resList = List<str>()
+    for fi in range(8) {
+        resList.push(down flows[fi])
+    }
+    assertEq(len(resList), 8)
+    assertEq(resList[0], "item_0")
+    assertEq(resList[7], "item_7")
+
+    caughtFp = false
+    try {
+        badF = up v2WorkerStr(3, true)
+        _ = down badF
+    } catch e {
+        caughtFp = true
+    }
+    assertTrue(caughtFp)
+
+    # 3. 64-bit net FD truncation guard (4294967296 must NOT truncate to fd 0 / stdin!)
+    badRd = net.readBytesFd(4294967296, 16)
+    assertEq(len(badRd), 0)
+    badWr = net.writeBytesFd(4294967296, bytes.alloc(4))
+    assertEq(badWr, -1)
+
+    # 4. Safe closed-listener accept on TCP (returns invalid stream, never crashes) & HTTP (catchable throw, not @up_fail!)
+    tl = tcp.listen("127.0.0.1", 0)
+    tl.close()
+    closedStream = tl.accept()
+    assertFalse(closedStream.isValid())
+
+    hl = http.bind("127.0.0.1", 0)
+    hl.close()
+    caughtHttpAcc = false
+    try { _ = hl.accept() } catch e { caughtHttpAcc = true }
+    assertTrue(caughtHttpAcc)
+
+    # 5. HTTP get/post connection refused must unwind cleanly with 0-byte buffer leak
+    caughtHttpConn = false
+    try { _ = http.get("127.0.0.1", 1, "/fail") } catch e { caughtHttpConn = true }
+    assertTrue(caughtHttpConn)
+    caughtHttpPost = false
+    try { _ = http.post("127.0.0.1", 1, "/fail", "payload") } catch e { caughtHttpPost = true }
+    assertTrue(caughtHttpPost)
+
+    # 6. Impure FS permission-denied (0000 mode) & directory-as-file errors caught cleanly
+    tmpDir = "/tmp/up_v2_adv_" + str(os.pid())
+    _ = file.mkdirAll(tmpDir)
+    secPath = tmpDir + "/no_perm.txt"
+    file.writeAll(secPath, "secret")
+    _ = process.exec("chmod 000 " + secPath)
+    caughtPerm = false
+    try { _ = file.readAll(secPath) } catch e { caughtPerm = true }
+    # Note: root ignores 0000 chmod; non-root catches permission denied cleanly
+    _ = process.exec("chmod 600 " + secPath)
+    _ = file.remove(secPath)
+    _ = file.rmdir(tmpDir)
+    assertTrue(caughtPerm || os.env("USER") == "root")
+}

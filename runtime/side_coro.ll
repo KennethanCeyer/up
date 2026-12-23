@@ -117,6 +117,13 @@ entry:
   %h = call i64 @up_alloc(i32 %sc, i32 2147483637, ptr @.side_type_name, i64 %sz, ptr @up_side_deinit, ptr null, i32 %line, i32 %col)
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
   %stk = call ptr @up_side_stk_acquire()
+  %stk_null = icmp eq ptr %stk, null
+  br i1 %stk_null, label %oom_stk, label %stk_ok
+oom_stk:
+  call void @free(ptr %arg_box)
+  call void @up_oom()
+  unreachable
+stk_ok:
   %sp_field = getelementptr %UpSide, ptr %c, i32 0, i32 2
   %ab_field = getelementptr %UpSide, ptr %c, i32 0, i32 6
   store ptr %stk, ptr %sp_field
@@ -175,18 +182,29 @@ entry:
   %bad = icmp ne i8 %is_done, 0
   br i1 %bad, label %err, label %go
 err:
-  call void @up_fail(ptr @.side_err_done, i32 %line, i32 %col)
+  call void @up_throw_code_msg(i64 -1, ptr @.side_err_done, i32 %line, i32 %col)
   unreachable
 go:
   %prev = load ptr, ptr @up_g_active_side
   store ptr %c, ptr @up_g_active_side
   %from = getelementptr %UpSide, ptr %c, i32 0, i32 0
   %to   = getelementptr %UpSide, ptr %c, i32 0, i32 1
+  %jb = call ptr @up_try_push()
+  %sj = call i32 @_setjmp(ptr %jb) returns_twice
+  %caught = icmp ne i32 %sj, 0
+  br i1 %caught, label %on_exc, label %do_swap
+do_swap:
   call void @up_side_swap(ptr %from, ptr %to)
+  call void @up_try_pop()
   store ptr %prev, ptr @up_g_active_side
   %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
   %bits = load i64, ptr %yp
   ret i64 %bits
+on_exc:
+  store i8 1, ptr %dp
+  store ptr %prev, ptr @up_g_active_side
+  call void @up_exc_rethrow(i32 %line, i32 %col)
+  unreachable
 }
 
 define internal i1 @up_side_done(i64 %h, i32 %line, i32 %col) inlinehint {

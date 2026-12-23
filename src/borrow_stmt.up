@@ -583,10 +583,12 @@ func bcCheckLoopStmt(bc: BorrowChecker, n: Node) -> bool {
             }
         }
         bc.checkBlockStmts(n.b)
-        # Merge with 0-iteration path: an outer upflow consumed only inside a loop may remain unsettled
+        # Reject consuming an outer single-shot UpFlow inside a loop (can execute >1 iterations -> double-down)
+        # while also keeping 0-iteration unsettled tracking (E_FLOW_UNHANDLED if not settled after loop).
         for pi in range(len(preFlowVars)) {
             pv = preFlowVars[pi]
             if bc.flowState.has(pv) && bc.flowState[pv] == 1 {
+                bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": cannot consume outer upflow '" + pv + "' inside a loop (may execute multiple times)")
                 bc.flowState[pv] = 0
             }
         }
@@ -656,10 +658,12 @@ func bcCheckLoopStmt(bc: BorrowChecker, n: Node) -> bool {
         if forInFlowList != "" && bc.flowState.has(n.s1) && bc.flowState[n.s1] == 1 {
             bc.consumeFlowListAll(forInFlowList, n.line)
         }
-        # Merge with 0-iteration path: an outer upflow consumed only inside a loop may remain unsettled
+        # Reject consuming an outer single-shot UpFlow inside a loop (can execute >1 iterations -> double-down)
+        # while also keeping 0-iteration unsettled tracking (E_FLOW_UNHANDLED if not settled after loop).
         for pi in range(len(preFlowVars)) {
             pv = preFlowVars[pi]
             if bc.flowState.has(pv) && bc.flowState[pv] == 1 {
+                bc.errs.push("compile error [E_FLOW_CONSUMED] at line " + str(n.line) + ": cannot consume outer upflow '" + pv + "' inside a loop (may execute multiple times)")
                 bc.flowState[pv] = 0
             }
         }
@@ -1020,16 +1024,20 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
             tElems = List<str>()
             if bc.tc.isTupleType(rhsT) { tElems = bc.tc.tupleElemTypes(rhsT) }
             for i in range(len(n.slist)) {
+                vnM = n.slist[i]
+                if bc.isVarActive(vnM) && bc.flowState.has(vnM) && bc.flowState[vnM] == 0 {
+                    bc.errs.push("compile error [E_UNSETTLED_FLOW] at line " + str(n.line) + ": cannot overwrite unsettled upflow '" + vnM + "' in destructuring assignment before down/detach")
+                }
                 vtM = "int"
                 if i < len(tElems) { vtM = tElems[i] }
-                bc.bindVar(n.slist[i], vtM)
+                bc.bindVar(vnM, vtM)
                 if rhs.kind == NodeKind.TupleLit && i < len(rhs.kids) {
                     tkNode = bc.p.nodes[rhs.kids[i]]
                     if tkNode.kind == NodeKind.Ident {
-                        bc.copyAliasSet(n.slist[i], tkNode.s1)
+                        bc.copyAliasSet(vnM, tkNode.s1)
                     } else {
                         tkPath = bc.resolveOwnerPath(rhs.kids[i])
-                        if tkPath != "" { bc.setAliasFromGroups(n.slist[i], bc.getPathGroups(tkPath)) }
+                        if tkPath != "" { bc.setAliasFromGroups(vnM, bc.getPathGroups(tkPath)) }
                     }
                 }
             }
@@ -1043,8 +1051,34 @@ func bcCheckTryAndTailStmt(bc: BorrowChecker, n: Node) -> nil {
             bc.errs.push("compile error [E_WITH_NO_CLOSE] at line " + str(n.line) + ": class '" + baseT + "' used in with statement must define a close() method (hint: add 'func close()' to class " + baseT + ")")
         }
         bc.pushScope()
-        if n.s1 != "" { bc.bindVar(n.s1, rt) }
+        if n.s1 != "" {
+            bc.bindVar(n.s1, rt)
+            wSrcN = bc.p.nodes[n.a]
+            if wSrcN.kind == NodeKind.Ident {
+                bc.copyAliasSet(n.s1, wSrcN.s1)
+                if bc.spanRoots.has(wSrcN.s1) { bc.spanRoots[n.s1] = bc.spanRoots[wSrcN.s1] }
+                if bc.spanRoot.has(wSrcN.s1) { bc.spanRoot[n.s1] = bc.spanRoot[wSrcN.s1] }
+            } else {
+                wPath = bc.resolveOwnerPath(n.a)
+                if wPath != "" { bc.setAliasFromGroups(n.s1, bc.getPathGroups(wPath)) }
+                wRoots = bc.resolveSpanRoots(n.a)
+                if len(wRoots) > 0 {
+                    bc.spanRoot[n.s1] = wRoots[0]
+                    bc.spanRoots[n.s1] = wRoots
+                }
+            }
+        }
         bc.checkBlockStmts(n.b)
+        if n.s1 != "" && bc.isVarActive(n.s1) {
+            wGrps = bc.getPathGroups(n.s1)
+            for wgi in range(len(wGrps)) {
+                wg = wGrps[wgi]
+                if wg >= 0 && wg < len(bc.droppedGrp) && bc.droppedGrp[wg] == 1 {
+                    bc.bcRecordErr("E_USE_AFTER_DROP", "resource '" + n.s1 + "' in with statement was dropped before automatic close() at block exit", "do not call drop() on a resource managed by a with statement", n.line)
+                    break
+                }
+            }
+        }
         bc.popScope(n.line)
         return
     }

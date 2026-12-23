@@ -95,14 +95,44 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
             tc.clsInterfaces[cnI.s1] = ifList
         }
     }
-    for passI in range(4) {
+    # Detect cyclic interface inheritance (e.g. `interface A : B {}; interface B : A {}`)
+    for i in range(len(tc.p.classes)) {
+        cnI = tc.p.nodes[tc.p.classes[i]]
+        if cnI.i1 != 1 || tc.genClsNodeIds.has(cnI.s1) { continue }
+        if !tc.clsInterfaces.has(cnI.s1) { continue }
+        qIf = List<str>()
+        visIf = Map<str, int>()
+        initIfs = tc.clsInterfaces[cnI.s1]
+        for k in range(len(initIfs)) { qIf.push(initIfs[k]) }
+        qi = 0
+        while qi < len(qIf) {
+            curIf = qIf[qi]
+            qi += 1
+            if curIf == cnI.s1 {
+                tc.addErrNode("E_INHERIT_CYCLE", "circular interface inheritance involving '" + cnI.s1 + "'", "break the cyclic interface hierarchy", cnI)
+                break
+            }
+            if visIf.has(curIf) { continue }
+            visIf[curIf] = 1
+            if tc.clsInterfaces.has(curIf) {
+                nxIfs = tc.clsInterfaces[curIf]
+                for k in range(len(nxIfs)) { qIf.push(nxIfs[k]) }
+            }
+        }
+    }
+    maxPassI = len(tc.p.classes) + 2
+    if maxPassI > 64 { maxPassI = 64 }
+    for passI in range(maxPassI) {
+        changedIf = false
         for i in range(len(tc.p.classes)) {
             cnI = tc.p.nodes[tc.p.classes[i]]
             if tc.genClsNodeIds.has(cnI.s1) { continue }
             curIfs = List<str>()
             seenIf = Map<str, int>()
+            prevLen = 0
             if tc.clsInterfaces.has(cnI.s1) {
                 exIf = tc.clsInterfaces[cnI.s1]
+                prevLen = len(exIf)
                 for k in range(len(exIf)) {
                     if !seenIf.has(exIf[k]) { seenIf[exIf[k]] = 1; curIfs.push(exIf[k]) }
                 }
@@ -124,8 +154,12 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
                     }
                 }
             }
-            if len(curIfs) > 0 { tc.clsInterfaces[cnI.s1] = curIfs }
+            if len(curIfs) > prevLen {
+                tc.clsInterfaces[cnI.s1] = curIfs
+                changedIf = true
+            }
         }
+        if !changedIf { break }
     }
     # 1b. Validate field types, detect duplicate fields / unknown parents / inheritance cycles, and flatten inherited layouts
     for i in range(len(tc.p.classes)) {
@@ -220,11 +254,12 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
             tc.clsFieldDefaults[cn.s1] = tc.p.classFieldDefaults[cn.s1]
         }
     }
-    # 1c. Verify concrete classes implement all required interface and abstract ancestor methods
+    # 1c. Verify concrete classes implement all required interface and abstract ancestor methods,
+    #     and validate override signatures for both concrete and abstract subclasses
     for i in range(len(tc.p.classes)) {
         cnV = tc.p.nodes[tc.p.classes[i]]
-        if tc.genClsNodeIds.has(cnV.s1) || cnV.i1 != 0 { continue }
-        if tc.clsInterfaces.has(cnV.s1) {
+        if tc.genClsNodeIds.has(cnV.s1) || cnV.i1 == 1 { continue }
+        if cnV.i1 == 0 && tc.clsInterfaces.has(cnV.s1) {
             ifsV = tc.clsInterfaces[cnV.s1]
             for ii in range(len(ifsV)) {
                 ifN = ifsV[ii]
@@ -269,7 +304,7 @@ func tcProgValidateClasses(tc: TypeChecker, origFields: Map<str, List<str>>, ori
         curAncV = cnV.s2
         stepsV = 0
         while curAncV != "" && stepsV < 64 {
-            if tc.abstractMethods.has(curAncV) {
+            if cnV.i1 == 0 && tc.abstractMethods.has(curAncV) {
                 reqA = tc.abstractMethods[curAncV]
                 for ri in range(len(reqA)) {
                     rm = reqA[ri]

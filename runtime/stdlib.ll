@@ -530,6 +530,68 @@ fail:
   ret i64 0
 }
 
+define internal i64 @up_str_try_uint64(ptr %s, ptr %out_ok) {
+entry:
+  %null = icmp eq ptr %s, null
+  br i1 %null, label %fail, label %skip_ws
+skip_ws:
+  %p0 = phi ptr [ %s, %entry ], [ %p0_n, %skip_ws_step ]
+  %c0 = load i8, ptr %p0
+  %sp0 = call i1 @up_is_space(i8 %c0)
+  br i1 %sp0, label %skip_ws_step, label %chk_sign
+skip_ws_step:
+  %p0_n = getelementptr i8, ptr %p0, i64 1
+  br label %skip_ws
+chk_sign:
+  %is_pos = icmp eq i8 %c0, 43
+  %p_after = getelementptr i8, ptr %p0, i64 1
+  %p_dig0 = select i1 %is_pos, ptr %p_after, ptr %p0
+  %c_first = load i8, ptr %p_dig0
+  %fd_lo = icmp uge i8 %c_first, 48
+  %fd_hi = icmp ule i8 %c_first, 57
+  %is_fd = and i1 %fd_lo, %fd_hi
+  br i1 %is_fd, label %dig_loop, label %fail
+dig_loop:
+  %pd = phi ptr [ %p_dig0, %chk_sign ], [ %pd_n, %dig_ok ]
+  %acc = phi i64 [ 0, %chk_sign ], [ %acc_n, %dig_ok ]
+  %cd = load i8, ptr %pd
+  %d_lo = icmp uge i8 %cd, 48
+  %d_hi = icmp ule i8 %cd, 57
+  %is_d = and i1 %d_lo, %d_hi
+  br i1 %is_d, label %dig_acc, label %ws_loop
+dig_acc:
+  %dv8 = sub i8 %cd, 48
+  %dv = zext i8 %dv8 to i64
+  %ov_m = icmp ugt i64 %acc, 1844674407370955161
+  br i1 %ov_m, label %fail, label %dig_mul
+dig_mul:
+  %acc10 = mul i64 %acc, 10
+  %rem = sub i64 -1, %acc10
+  %ov_a = icmp ugt i64 %dv, %rem
+  br i1 %ov_a, label %fail, label %dig_ok
+dig_ok:
+  %acc_n = add i64 %acc10, %dv
+  %pd_n = getelementptr i8, ptr %pd, i64 1
+  br label %dig_loop
+ws_loop:
+  %p = phi ptr [ %pd, %dig_loop ], [ %pn, %ws_step ]
+  %c = load i8, ptr %p
+  %is0 = icmp eq i8 %c, 0
+  br i1 %is0, label %ok, label %chk_sp
+chk_sp:
+  %sp = call i1 @up_is_space(i8 %c)
+  br i1 %sp, label %ws_step, label %fail
+ws_step:
+  %pn = getelementptr i8, ptr %p, i64 1
+  br label %ws_loop
+ok:
+  store i1 true, ptr %out_ok
+  ret i64 %acc
+fail:
+  store i1 false, ptr %out_ok
+  ret i64 0
+}
+
 define internal double @up_str_try_float(ptr %s, ptr %out_ok) {
 entry:
   %null = icmp eq ptr %s, null

@@ -305,6 +305,20 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
         return r
     }
     if n.i1 == TokKind.FloorDiv {
+        if isUnsigned64 {
+            isZ = cg.nextTmp()
+            lOk = cg.nextLbl("ufdiv_ok")
+            lBad = cg.nextLbl("ufdiv_zero")
+            cg.emit(isZ + " = icmp eq i64 " + rv + ", 0")
+            cg.emit("br i1 " + isZ + ", label %" + lBad + ", label %" + lOk)
+            cg.body.append(lBad + ":\n")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr @.rt_err_div0, i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOk + ":\n")
+            cg.emit(r + " = udiv i64 " + lv + ", " + rv)
+            cg.lastType = "uint64"
+            return r
+        }
         cg.emit(r + " = call i64 @up_floordiv_i64(i64 " + lv + ", i64 " + rv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
         cg.lastType = "int"
         return r
@@ -338,14 +352,14 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
         cg.lastType = "int"
         return r
     }
-    if n.i1 == TokKind.Amp { cg.emit(r + " = and i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
-    if n.i1 == TokKind.Pipe { cg.emit(r + " = or i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
-    if n.i1 == TokKind.Caret { cg.emit(r + " = xor i64 " + lv + ", " + rv); cg.lastType = "int"; return r }
+    if n.i1 == TokKind.Amp { cg.emit(r + " = and i64 " + lv + ", " + rv); cg.lastType = intResTy; return r }
+    if n.i1 == TokKind.Pipe { cg.emit(r + " = or i64 " + lv + ", " + rv); cg.lastType = intResTy; return r }
+    if n.i1 == TokKind.Caret { cg.emit(r + " = xor i64 " + lv + ", " + rv); cg.lastType = intResTy; return r }
     if n.i1 == TokKind.Shl {
         sm = cg.nextTmp()
         cg.emit(sm + " = and i64 " + rv + ", 63")
         cg.emit(r + " = shl i64 " + lv + ", " + sm)
-        cg.lastType = "int"
+        cg.lastType = intResTy
         return r
     }
     if n.i1 == TokKind.Shr {
@@ -364,7 +378,7 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
         sm = cg.nextTmp()
         cg.emit(sm + " = and i64 " + rv + ", 63")
         cg.emit(r + " = lshr i64 " + lv + ", " + sm)
-        cg.lastType = "int"
+        cg.lastType = intResTy
         return r
     }
     cty = cg.llvmTy(lt)
@@ -1455,6 +1469,8 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
         resP = cg.nextTmp()
         cg.emitAlloca(resP + " = alloca i64")
         cg.emit("store i64 0, ptr " + resP)
+        tryFn = "@up_str_try_int"
+        if dstBase == "uint64" { tryFn = "@up_str_try_uint64" }
         if st.endsWith("?") {
             svNn = cg.nextTmp()
             cg.emit(svNn + " = icmp ne ptr " + v + ", null")
@@ -1463,13 +1479,13 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
             cg.emit("br i1 " + svNn + ", label %" + lParse + ", label %" + lDone)
             cg.body.append(lParse + ":\n")
             iv0 = cg.nextTmp()
-            cg.emit(iv0 + " = call i64 @up_str_try_int(ptr " + v + ", ptr " + okP + ")")
+            cg.emit(iv0 + " = call i64 " + tryFn + "(ptr " + v + ", ptr " + okP + ")")
             cg.emit("store i64 " + iv0 + ", ptr " + resP)
             cg.emit("br label %" + lDone)
             cg.body.append(lDone + ":\n")
         } else {
             iv0 = cg.nextTmp()
-            cg.emit(iv0 + " = call i64 @up_str_try_int(ptr " + v + ", ptr " + okP + ")")
+            cg.emit(iv0 + " = call i64 " + tryFn + "(ptr " + v + ", ptr " + okP + ")")
             cg.emit("store i64 " + iv0 + ", ptr " + resP)
         }
         iv = cg.nextTmp()
@@ -1499,12 +1515,6 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
             cg.emit(wIn + " = and i1 " + wGe + ", " + wLe)
             cg.emit(okW + " = and i1 " + okRaw + ", " + wIn)
             ok = okW
-        } else if dstBase == "uint64" {
-            uGe = cg.nextTmp()
-            okU = cg.nextTmp()
-            cg.emit(uGe + " = icmp sge i64 " + iv + ", 0")
-            cg.emit(okU + " = and i1 " + okRaw + ", " + uGe)
-            ok = okU
         }
         ivM = cgeEmitIntWidthMask(cg, iv, dstBase)
         if isSafe {
@@ -1781,6 +1791,34 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
             cg.lastType = resTy
             return outU
         }
+        if st.endsWith("?") && resTy.endsWith("?") {
+            nnU0 = vOptHas
+            if nnU0 == "" { nnU0 = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            resPU = cg.nextTmp()
+            cg.emitAlloca(resPU + " = alloca " + dstLlvmU)
+            cg.emit("store " + dstLlvmU + " " + cg.nullValForLlvm(dstLlvmU) + ", ptr " + resPU)
+            lChkU = cg.nextLbl("uc_opt_chk")
+            lOkU = cg.nextLbl("uc_opt_ok")
+            lFailU = cg.nextLbl("uc_opt_fail")
+            lEndU = cg.nextLbl("uc_opt_end")
+            cg.emit("br i1 " + nnU0 + ", label %" + lChkU + ", label %" + lEndU)
+            cg.body.append(lChkU + ":\n")
+            cg.emit("br i1 " + okU + ", label %" + lOkU + ", label %" + lFailU)
+            cg.body.append(lFailU + ":\n")
+            msU = cg.internStr("bad cast: union " + srcBase + " does not hold " + dstBase)
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + msU + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOkU + ":\n")
+            unpU = cg.emitUnpackUnion(v, dstBase)
+            cg.emit("store " + dstLlvmU + " " + unpU + ", ptr " + resPU)
+            cg.emit("br label %" + lEndU)
+            cg.body.append(lEndU + ":\n")
+            outU = cg.nextTmp()
+            cg.emit(outU + " = load " + dstLlvmU + ", ptr " + resPU)
+            cg.lastOptHasVal = nnU0
+            cg.lastType = resTy
+            return outU
+        }
         lOkU = cg.nextLbl("uc_ok")
         lFailU = cg.nextLbl("uc_fail")
         cg.emit("br i1 " + okU + ", label %" + lOkU + ", label %" + lFailU)
@@ -1868,6 +1906,27 @@ func cgeEmitIsExpr(cg: Codegen, n: Node) -> str {
         if st == "nil" {
             cg.lastType = "bool"
             return "true"
+        }
+        if cg.tc.isTaggedUnion(srcBase) {
+            tNil = cg.nextTmp()
+            cg.emit(tNil + " = extractvalue { i8, i64 } " + v + ", 0")
+            isSent = cg.nextTmp()
+            cg.emit(isSent + " = icmp eq i8 " + tNil + ", -1")
+            nilArmIdx = cg.tc.unionMemberIdx(srcBase, "nil")
+            if nilArmIdx >= 0 {
+                isNilArm = cg.nextTmp()
+                rNilU = cg.nextTmp()
+                cg.emit(isNilArm + " = icmp eq i8 " + tNil + ", " + str(nilArmIdx))
+                cg.emit(rNilU + " = or i1 " + isSent + ", " + isNilArm)
+                cg.lastType = "bool"
+                return rNilU
+            }
+            if !st.endsWith("?") {
+                cg.lastType = "bool"
+                return "false"
+            }
+            cg.lastType = "bool"
+            return isSent
         }
         if !st.endsWith("?") && srcBase != "Json" {
             cg.lastType = "bool"
