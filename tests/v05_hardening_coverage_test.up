@@ -66,6 +66,22 @@ func hcCodegenIR(src: str, fname: str) -> str {
     return cg.generate()
 }
 
+func hcCodegenWasmIR(src: str, fname: str) -> str {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    cg.wasmMode = true
+    return cg.generate()
+}
+
 test "v0.5 hardening coverage: borrow up-flow Sendable, closure span capture, drop/out/match/global" {
     # 1. Non-call UpFlow expressions: Ident, Lambda, IndirectCall, Call(fnVar), MethodCall, Binary
     u1 = hcBorrowErrs("func main() { xs = [1, 2]; f = up (len(xs) + 1); _ = down f }\n", "hc_u1.up")
@@ -198,4 +214,233 @@ func main() { print(hcCasts(1, 2.0, "x")) }
     assertTrue(em.strNanOff > 0)
     assertTrue(em.strInfOff > 0)
     assertTrue(em.strExpOff > 0)
+}
+
+test "v0.5 hardening coverage: codegen_expr_ops, codegen_stmt, codegen_runtime & types cross-platform matrix" {
+    # 1. Multi-level interface inheritance, class/interface unions, casts, is-expr, match-expr, StrSpan cmp, Map/Tuple eq
+    opsSrc = """interface IBase {
+    func id() -> int
+}
+interface IMid : IBase {
+    func tag() -> int
+}
+interface ITop : IMid {
+    func extra() -> int
+}
+class Base {
+    v: int
+}
+class Sub : Base, ITop {
+    func id() -> int { return this.v }
+    func tag() -> int { return 2 }
+    func extra() -> int { return 3 }
+}
+class Other : Base {
+    w: int
+}
+type MixU = Base | int | float | str | IBase
+type ClsU = Sub | Other
+
+func exerciseCasts(
+    f: float,
+    oi: int?,
+    ofv: float?,
+    ob: bool?,
+    os: str?,
+    osp: StrSpan?,
+    op: Ptr?,
+    b: Base,
+    u: MixU,
+    cu: ClsU
+) -> int {
+    # Nil on LHS with union
+    n1 = nil == u
+    n2 = nil != u
+    # StrSpan ordering comparisons
+    s0 = "alpha"
+    s1 = "beta"
+    sp0 = s0.readN(0, 3)
+    sp1 = s1.readN(0, 3)
+    o1 = sp0 < s1
+    o2 = s0 <= sp1
+    o3 = sp1 > sp0
+    o4 = sp1 >= s0
+    # Tuple & Map/Set inequality
+    t1 = (1, "a") != (2, "b")
+    m1 = {"a": 1}
+    m2 = {"b": 2}
+    meq = m1 == m2
+    mneq = m1 != m2
+    # Int4 & full float->int width casts (safe and checked)
+    i4a = f as int4
+    i4b = f as? int4
+    u4a = f as uint4
+    i8a = f as int8
+    u8a = f as uint8
+    i16a = f as int16
+    u16a = f as uint16
+    i32a = f as int32
+    u32a = f as uint32
+    u64a = f as uint64
+    # Class/Interface casts & is checks
+    ci1 = b as? IBase
+    ci2 = b as IBase
+    ci3 = b is IBase
+    cu1 = cu as? IBase
+    cu2 = cu as IBase
+    cu3 = cu is IBase
+    cu4 = cu is Sub
+    # Tagged union matches (subclass, interface, int/float families, same union)
+    um1 = u is Sub
+    um2 = u is IBase
+    um3 = u is ITop
+    um4 = u is int32
+    um5 = u is float32
+    um6 = u is MixU
+    um7 = u as? Sub
+    um8 = u as? IBase
+    um9 = u as Sub
+    # Optional scalar casts (Ptr, str, int/float/bool)
+    ps1 = op as? int
+    ip1 = oi as? Ptr
+    s_i = oi as str
+    s_f = ofv as str
+    s_b = ob as str
+    s_sp = osp as str
+    p_i4 = os as? int4
+    p_u4 = os as? uint4
+    p_i8 = os as? int8
+    p_u8 = os as? uint8
+    p_i16 = os as? int16
+    p_u16 = os as? uint16
+    p_i32 = os as? int32
+    p_u32 = os as? uint32
+    p_u64 = os as? uint64
+    p_f = os as? float
+    p_b = os as? bool
+    b_i = ob as? int
+    b_f = ob as? float
+    i_b = oi as? bool
+    f_b = ofv as? bool
+    # Checked scalar parses & checked optional unwrap
+    ci_s = "42" as int
+    cf_s = "3.5" as float
+    unw = oi as int
+    # Match expressions: tagged union subclass, class-only union, str?, float, nil guard, nil-result
+    mv1 = match u {
+        sub: Sub => sub.id()
+        _ if n1 => 1
+        _ => 0
+    }
+    mv2 = match cu {
+        s: Sub => s.id()
+        _ => 2
+    }
+    mv3 = match os {
+        nil => 0
+        "hi" => 1
+        _ => 2
+    }
+    mv4 = match f {
+        1.5 => 1
+        _ => 0
+    }
+    _ = match oi {
+        1 => { print(1) }
+        _ => { print(0) }
+    }
+    # Multi-level interface method lookup (ITop -> IMid -> IBase)
+    itop: ITop = Sub(7)
+    iv = itop.id() + itop.tag() + itop.extra()
+    return iv + mv1 + mv2 + mv3 + mv4 + i4a + u4a + i8a + u8a + i16a + u16a + i32a + u32a + ci_s + unw + (n1 || n2 || o1 || o2 || o3 || o4 || t1 || meq || mneq || ci3 || cu3 || cu4 || um1 || um2 || um3 || um4 || um5 || um6 ? 1 : 0) + (i4b != nil || ci1 != nil || cu1 != nil || um7 != nil || um8 != nil || ps1 != nil || ip1 != nil || p_i4 != nil || p_u4 != nil || p_i8 != nil || p_u8 != nil || p_i16 != nil || p_u16 != nil || p_i32 != nil || p_u32 != nil || p_u64 != nil || p_f != nil || p_b != nil || b_i != nil || b_f != nil || i_b != nil || f_b != nil ? 1 : 0) + len(s_i) + len(s_f) + len(s_b) + len(s_sp) + (u64a > 0 ? 1 : 0) + (cf_s > 0.0 ? 1 : 0) + ci2.id() + cu2.id() + um9.id()
+}
+
+func main() {
+    b: Base = Sub(5)
+    u: MixU = Sub(5)
+    cu: ClsU = Sub(5)
+    s = "ab"
+    sp = s.readN(0, 1)
+    print(exerciseCasts(1.5, 1, 2.0, true, "7", sp, nil, b, u, cu))
+}
+"""
+    assertEq(len(hcFrontDiags(opsSrc, "hc_ops.up")), 0)
+    irOps = hcCodegenIR(opsSrc, "hc_ops.up")
+    assertTrue(irOps.contains("@up_is_handle_type"))
+    assertTrue(irOps.contains("@up_gmap_eq"))
+    irOpsWasm = hcCodegenWasmIR(opsSrc, "hc_ops_wasm.up")
+    assertTrue(irOpsWasm.contains("@up_is_handle_type"))
+
+    # 2. Tuple destructuring into mutably captured locals (existing & new), globals (List, str, int?),
+    #    mutably captured function params, class field defaults with custom init, and wasm versioned loop
+    stmtSrc = """var gList: List<int> = [0]
+var gStr: str = ""
+var gOpt: int? = nil
+
+class WithDefs {
+    xs: List<int> = [1, 2]
+    label: str = "init"
+    flag: bool = true
+    score: float = 1.0
+    func init(extra: int) {
+        this.xs.push(extra)
+    }
+}
+
+func mutParamCap(xs: List<int>, s: str, n: int) -> int {
+    cb = () => {
+        xs = [10, 20]
+        s = "updated"
+        n = n + 1
+    }
+    cb()
+    return len(xs) + len(s) + n
+}
+
+func destructureTargets() -> int {
+    # Existing mutably-captured closure cells
+    cx = [1]
+    cs = "a"
+    fn1 = () => { cx = [2]; cs = "b" }
+    cx, cs = ([3, 4], "cd")
+    fn1()
+
+    # Newly-declared mutably-captured closure cells via tuple destructuring
+    nx, ns = ([5], "ef")
+    fn2 = () => { nx = [6, 7]; ns = "gh" }
+    fn2()
+
+    # Module globals via tuple destructuring
+    gList, gStr, gOpt = ([8, 9], "ij", 42)
+    gOpt = nil
+    gList, gStr, gOpt = ([1], "k", nil)
+
+    wd = WithDefs(3)
+    return len(cx) + len(cs) + len(nx) + len(ns) + len(gList) + len(gStr) + len(wd.xs)
+}
+
+func evalA(i: int, j: int) -> int {
+    return (i + j) * (i + j + 1)
+}
+
+func wasmLoop(xs: List<int>, n: int) -> int {
+    acc = 0
+    for i in range(n) {
+        for j in range(n) {
+            acc += xs[j] + evalA(i, j)
+        }
+    }
+    return acc
+}
+
+func main() {
+    print(mutParamCap([1], "x", 2) + destructureTargets() + wasmLoop([1, 2, 3], 3))
+}
+"""
+    assertEq(len(hcFrontDiags(stmtSrc, "hc_stmt.up")), 0)
+    irStmt = hcCodegenIR(stmtSrc, "hc_stmt.up")
+    assertTrue(irStmt.contains("@__up_g_gList"))
+    assertTrue(irStmt.contains("@__up_g_gOpt_has"))
+    irStmtWasm = hcCodegenWasmIR(stmtSrc, "hc_stmt_wasm.up")
+    assertTrue(irStmtWasm.contains("icmp sle i64"))
 }
