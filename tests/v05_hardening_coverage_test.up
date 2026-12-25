@@ -471,4 +471,126 @@ func main() {
     assertTrue(irExt.contains("@u___recv_VecBox__repeat"))
     assertTrue(irExt.contains("@u___recv_Bytes__toBox"))
     assertTrue(irExt.contains("@u___recv_ByteBuf__toBox"))
+
+    # 4. Cross-platform codegen coverage boost: tagged-union List ops, List<float> SIMD/math methods,
+    #    optional container casts (List/Span/Array), add/rev loop versioning, and debug-mode variable sync
+    boostSrc = """type StrOrInt = str | int
+type NumOrFlt = int | float
+
+class DbgBox {
+    x: int
+}
+
+func testUnionAndMathLists() -> int {
+    us = List<StrOrInt>()
+    us.push("hi")
+    us.push(42)
+    us.insert(0, "head")
+    hasS = us.contains("hi")
+    idxI = us.indexOf(42)
+    popped = us.pop()
+    rem = us.swapRemove(0)
+
+    nf = List<NumOrFlt>()
+    nf.push(7)
+    nf.push(2.5)
+    hasN = nf.contains(7)
+    idxF = nf.indexOf(2.5)
+
+    a = [1.0, 2.0, 3.0]
+    b = [4.0, 5.0, 6.0]
+    c = [0.5, 0.5, 0.5]
+    d = a.dot(b)
+    _ = a.fma(b, c)
+    _ = a.scale(2.0)
+    _ = a.clamp(0.0, 5.0)
+    nm = a.norm()
+
+    nums = [3, 1, 2]
+    nums.reverse()
+    nums.insert(1, 9)
+    _ = nums.swapRemove(0)
+    f0 = nums.first()
+    l0 = nums.last()
+
+    # Optional & direct container casts: List <-> Span and List -> Array[T|N]
+    optL: List<int>? = nums
+    optSp: Span<int>? = optL as? Span<int>
+    optBack: List<int>? = optSp as? List<int>
+    optArr: Array[int|3]? = optL as? Array[int|3]
+    dirSp = nums as Span<int>
+    dirBack = dirSp as List<int>
+    dirArr = [10, 20, 30] as Array[int|3]
+
+    # Add-offset and reverse-offset loop bounds hoisting
+    xs = [1, 2, 3, 4, 5, 6]
+    ys = [6, 5, 4, 3, 2, 1]
+    base = 1
+    endBase = 5
+    acc = 0
+    for i in range(4) {
+        acc += xs[base + i] + ys[endBase - i]
+    }
+    return acc + idxI + idxF + len(dirBack) + len(dirArr) + (hasS && hasN && popped != nil && rem != nil && f0 != nil && l0 != nil && optBack != nil && optArr != nil && d > 0.0 && nm > 0.0 ? 1 : 0)
+}
+
+func dbgTarget(n: int) -> int {
+    iv = n + 1
+    fv = 2.5
+    bv = true
+    sv = "hello"
+    lv = [1, 2, 3]
+    mv = {"a": 1}
+    bx = DbgBox(iv)
+    return bx.x + len(lv) + len(mv) + len(sv) + (bv && fv > 0.0 ? 1 : 0)
+}
+
+func main() {
+    print(testUnionAndMathLists() + dbgTarget(5))
+}
+"""
+    assertEq(len(hcFrontDiags(boostSrc, "hc_boost.up")), 0)
+    lrB = lexFileWithDiags(boostSrc, "hc_boost.up", 1, 1, 0)
+    pB = Parser(lrB.toks)
+    pB.sources["hc_boost.up"] = boostSrc
+    pB.parseProgram()
+    tcB = TypeChecker(pB)
+    tcB.checkProgram()
+    optB = Optimizer(pB, tcB)
+    optB.analyze()
+    cgB = Codegen(pB, tcB, optB, "", 0)
+    cgB.debugMode = true
+    irBoost = cgB.generate()
+    assertTrue(irBoost.contains("@up_str_cmp"))
+    assertTrue(irBoost.contains("@up_span_to_list"))
+    assertTrue(irBoost.contains("@up_dbg_var_handle"))
+    assertTrue(irBoost.contains("@up_dbg_var_float"))
+    assertTrue(irBoost.contains("@u___udb_pause"))
+
+    # 5. Stack-allocated primitive listFill (zero + non-zero + const size) and stack POD ListLit fast paths
+    stackFastSrc = """const SF_N = 8
+class PodPt {
+    x: int
+    y: float
+}
+func stackFastTest() -> float {
+    z = listFill(8, 0)
+    f = listFill(SF_N, 1.5)
+    nLoc = 4
+    c = listFill(nLoc, 7)
+    pts = [PodPt(1, 2.0), PodPt(3, 4.0)]
+    acc = 0.0
+    for i in range(4) {
+        acc += float(z[i] + c[i]) + f[i]
+    }
+    return acc + float(pts[0].x + pts[1].x) + pts[0].y + pts[1].y
+}
+func main() {
+    print(stackFastTest())
+}
+"""
+    assertEq(len(hcFrontDiags(stackFastSrc, "hc_sfast.up")), 0)
+    irSfast = hcCodegenIR(stackFastSrc, "hc_sfast.up")
+    assertTrue(irSfast.contains("alloca [8 x i64]"))
+    assertTrue(irSfast.contains("alloca [2 x %struct.PodPt]"))
 }
