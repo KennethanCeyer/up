@@ -2719,11 +2719,11 @@ entry:
   %t2 = alloca ptr
   %t3 = alloca i64
   %t4 = alloca i1
-  %t27 = alloca i64
-  %t28 = alloca i1
-  %t31 = alloca i64
-  %t32 = alloca i64
-  %t44 = alloca ptr
+  %t33 = alloca i64
+  %t34 = alloca i1
+  %t37 = alloca i64
+  %t38 = alloca i64
+  %t50 = alloca ptr
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -2772,67 +2772,78 @@ then_12:
   %t22 = call i32 @up_scope_enter()
   %t23 = load ptr, ptr %t2
   %t24 = call i1 @up_file_remove(ptr %t23)
+  %t25 = xor i1 %t24, true
+  br i1 %t25, label %then_15, label %endif_17
+then_15:
+  %t26 = call i32 @up_scope_enter()
+  %t27 = load ptr, ptr %t2
+  %t28 = call i1 @up_file_chmod(ptr %t27, i64 438)
+  %t29 = load ptr, ptr %t2
+  %t30 = call i1 @up_file_remove(ptr %t29)
   call void @up_scope_exit(i32 %t1)
-  ret i1 %t24
+  ret i1 %t30
+endif_17:
+  call void @up_scope_exit(i32 %t1)
+  ret i1 true
 endif_14:
-  %t25 = load ptr, ptr %t2
-  %t26 = call i64 @up_fs_list_dir(ptr %t25)
-  call void @up_mark_shared(i64 %t26)
-  call void @up_promote(i64 %t26, i32 %t1)
-  store i64 %t26, ptr %t27
-  store i1 true, ptr %t28
-  %t29 = load i64, ptr %t27
-  %t30 = call i64 @up_list_len(i64 %t29, i32 18, i32 1)
-  store i64 0, ptr %t31
-  br label %fcond_15
-fcond_15:
-  %t33 = load i64, ptr %t31
-  %t34 = icmp slt i64 %t33, %t30
-  br i1 %t34, label %fbody_16, label %fend_18
-fbody_16:
-  store i64 %t33, ptr %t32
-  %t35 = call i32 @up_scope_enter()
-  %t36 = load ptr, ptr %t2
-  %t37 = call ptr @up_str_concat(ptr %t36, ptr @.us_rt_fs_os_core.2)
-  %t38 = load i64, ptr %t27
-  %t39 = load i64, ptr %t32
-  %t40 = call ptr @up_list_elem_ptr_8(i64 %t38, i64 %t39, i32 19, i32 1)
-  %t41 = load i64, ptr %t40, !tbaa !20
-  %t42 = inttoptr i64 %t41 to ptr
-  %t43 = call ptr @up_str_concat(ptr %t37, ptr %t42)
-  store ptr %t43, ptr %t44
-  %t45 = load ptr, ptr %t44
-  store ptr null, ptr %t44
-  %t46 = load i64, ptr %t3
-  %t47 = add i64 %t46, 1
-  %t48 = call i1 @up_rt_fs_os_core_rtFileRemoveAllDepth(ptr %t45, i64 %t47)
-  %t49 = xor i1 %t48, true
-  br i1 %t49, label %then_19, label %endif_21
-then_19:
-  store i1 false, ptr %t28
-  br label %endif_21
-endif_21:
-  call void @up_scope_exit(i32 %t35)
-  br label %fstep_17
-fstep_17:
-  %t50 = load i64, ptr %t31
-  %t51 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t50, i64 1)
-  %t52 = extractvalue {i64, i1} %t51, 0
-  %t53 = extractvalue {i64, i1} %t51, 1
-  store i64 %t52, ptr %t31
-  br i1 %t53, label %fend_18, label %fcond_15
-fend_18:
-  %t54 = load ptr, ptr %t2
-  %t55 = call i1 @up_fs_rmdir(ptr %t54)
-  %t56 = xor i1 %t55, true
-  br i1 %t56, label %then_22, label %endif_24
+  %t31 = load ptr, ptr %t2
+  %t32 = call i64 @up_fs_list_dir(ptr %t31)
+  call void @up_mark_shared(i64 %t32)
+  call void @up_promote(i64 %t32, i32 %t1)
+  store i64 %t32, ptr %t33
+  store i1 true, ptr %t34
+  %t35 = load i64, ptr %t33
+  %t36 = call i64 @up_list_len(i64 %t35, i32 22, i32 1)
+  store i64 0, ptr %t37
+  br label %fcond_18
+fcond_18:
+  %t39 = load i64, ptr %t37
+  %t40 = icmp slt i64 %t39, %t36
+  br i1 %t40, label %fbody_19, label %fend_21
+fbody_19:
+  store i64 %t39, ptr %t38
+  %t41 = call i32 @up_scope_enter()
+  %t42 = load ptr, ptr %t2
+  %t43 = call ptr @up_str_concat(ptr %t42, ptr @.us_rt_fs_os_core.2)
+  %t44 = load i64, ptr %t33
+  %t45 = load i64, ptr %t38
+  %t46 = call ptr @up_list_elem_ptr_8(i64 %t44, i64 %t45, i32 23, i32 1)
+  %t47 = load i64, ptr %t46, !tbaa !20
+  %t48 = inttoptr i64 %t47 to ptr
+  %t49 = call ptr @up_str_concat(ptr %t43, ptr %t48)
+  store ptr %t49, ptr %t50
+  %t51 = load ptr, ptr %t50
+  store ptr null, ptr %t50
+  %t52 = load i64, ptr %t3
+  %t53 = add i64 %t52, 1
+  %t54 = call i1 @up_rt_fs_os_core_rtFileRemoveAllDepth(ptr %t51, i64 %t53)
+  %t55 = xor i1 %t54, true
+  br i1 %t55, label %then_22, label %endif_24
 then_22:
-  store i1 false, ptr %t28
+  store i1 false, ptr %t34
   br label %endif_24
 endif_24:
-  %t57 = load i1, ptr %t28
+  call void @up_scope_exit(i32 %t41)
+  br label %fstep_20
+fstep_20:
+  %t56 = load i64, ptr %t37
+  %t57 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t56, i64 1)
+  %t58 = extractvalue {i64, i1} %t57, 0
+  %t59 = extractvalue {i64, i1} %t57, 1
+  store i64 %t58, ptr %t37
+  br i1 %t59, label %fend_21, label %fcond_18
+fend_21:
+  %t60 = load ptr, ptr %t2
+  %t61 = call i1 @up_fs_rmdir(ptr %t60)
+  %t62 = xor i1 %t61, true
+  br i1 %t62, label %then_25, label %endif_27
+then_25:
+  store i1 false, ptr %t34
+  br label %endif_27
+endif_27:
+  %t63 = load i1, ptr %t34
   call void @up_scope_exit(i32 %t1)
-  ret i1 %t57
+  ret i1 %t63
 }
 
 define internal i1 @up_file_remove_all(ptr %p0) {
@@ -2987,7 +2998,7 @@ endif_26:
   %t56 = call i64 @up_str_split(ptr %t54, ptr %t55)
   store i64 %t56, ptr %t57
   %t58 = load i64, ptr %t57
-  %t59 = call i64 @up_list_len(i64 %t58, i32 47, i32 1)
+  %t59 = call i64 @up_list_len(i64 %t58, i32 51, i32 1)
   store i64 0, ptr %t60
   br label %fcond_27
 fcond_27:
@@ -2999,7 +3010,7 @@ fbody_28:
   %t64 = call i32 @up_scope_enter()
   %t65 = load i64, ptr %t57
   %t66 = load i64, ptr %t61
-  %t67 = call ptr @up_list_elem_ptr_8(i64 %t65, i64 %t66, i32 48, i32 1)
+  %t67 = call ptr @up_list_elem_ptr_8(i64 %t65, i64 %t66, i32 52, i32 1)
   %t68 = load i64, ptr %t67, !tbaa !20
   %t69 = inttoptr i64 %t68 to ptr
   %t70 = call ptr @up_str_trim(ptr %t69)
@@ -3038,7 +3049,7 @@ wbody_35:
   %t87 = load ptr, ptr %t77
   %t88 = call i64 @up_str_len(ptr %t87)
   %t89 = sub i64 %t88, 1
-  %t90 = call %UpSpan @up_str_read_n(ptr %t86, i64 0, i64 %t89, i32 52, i32 1)
+  %t90 = call %UpSpan @up_str_read_n(ptr %t86, i64 0, i64 %t89, i32 56, i32 1)
   %t91 = call ptr @up_span_to_str(%UpSpan %t90)
   %t92 = load ptr, ptr %t77
   %t93 = call ptr @up_str_overwrite(ptr %t92, ptr %t91, i32 %t64, i1 0)
