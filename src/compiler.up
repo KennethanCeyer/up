@@ -835,6 +835,12 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         if compIsMuslTarget(target) {
             out = compPatchRegMatch64(out)
         }
+        if target == "" && !compHostIsX86_64() {
+            patStA64 = "  %up_st_mode_" + "p = getelementptr i8, ptr %sb, i64 24\n"
+            if out.contains(patStA64) {
+                out = out.replace(patStA64, "  %up_st_mode_p = getelementptr i8, ptr %sb, i64 16\n")
+            }
+        }
         return out
     }
     # Build search literals dynamically and anchor with trailing newline so string constants are never mutated
@@ -851,6 +857,10 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
             patEpAllocA = "call ptr @calloc(i64 64, " + "i64 12)"
             out = out.replace(patEpA, "{ i32, i64 }")
             out = out.replace(patEpAllocA, "call ptr @calloc(i64 64, i64 16)")
+            patStAnd = "  %up_st_mode_" + "p = getelementptr i8, ptr %sb, i64 24\n"
+            if out.contains(patStAnd) {
+                out = out.replace(patStAnd, "  %up_st_mode_p = getelementptr i8, ptr %sb, i64 16\n")
+            }
         }
         return out
     }
@@ -898,7 +908,7 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         # Patch 32-bit int returning Winsock2 / CRT calls on instruction lines only (never string constants)
         out = compPatchWinIoCalls(out)
         # Patch socket & epoll close calls to @up_win_close_sock (closesocket + epoll cleanup + CRT _close fallback)
-        if out.contains("@up_net_close_fd") || out.contains("@up_tcp_listener_close") || out.contains("@up_tcp_stream_close") || out.contains("@up_udp_socket_close") || out.contains("@up_aio_loop_close") || out.contains("@up_fd_deinit") || out.contains("@up_http_") {
+        if out.contains("@up_net_close_fd") || out.contains("@up_tcp_listener_close") || out.contains("@up_tcp_stream_close") || out.contains("@up_udp_sock_close") || out.contains("@up_aio_loop_close") || out.contains("@up_fd_deinit") || out.contains("@up_http_") {
             patCl1 = "  %rc = call i32 @close(" + "i32 %fd)\n"
             patCl2 = "  %cl = call i32 @close(" + "i32 %fd)\n"
             patCl3 = "  %cl1 = call i32 @close(" + "i32 %fd)\n"
@@ -944,6 +954,21 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         patExecW = "  %sig = and i32 %rc, 127\n  %was_" + "sig = icmp ne i32 %sig, 0\n  br i1 %was_sig, label %ret_sig, label %ret_exit\n"
         if out.contains(patExecW) {
             out = out.replace(patExecW, "  %wrc64 = sext i32 %rc to i64\n  ret i64 %wrc64\ndead_exec_posix:\n" + patExecW)
+        }
+        patModeW = "define internal i64 @up_file_" + "mode(ptr %path) {\nentry:\n"
+        if out.contains(patModeW) {
+            out = out.replace(patModeW, "define internal i64 @up_file_mode(ptr %path) {\nentry:\n  %wm = call i64 @up_win_file_mode(ptr %path)\n  ret i64 %wm\ndead_mode_posix:\n")
+            winDecls = winDecls + "declare i64 @up_win_file_mode(ptr)\n"
+        }
+        patMtimeW = "define internal i64 @up_file_" + "mtime(ptr %path) {\nentry:\n"
+        if out.contains(patMtimeW) {
+            out = out.replace(patMtimeW, "define internal i64 @up_file_mtime(ptr %path) {\nentry:\n  %wt = call i64 @up_win_file_mtime(ptr %path)\n  ret i64 %wt\ndead_mtime_posix:\n")
+            winDecls = winDecls + "declare i64 @up_win_file_mtime(ptr)\n"
+        }
+        patUtimesW = "  %rc = call i32 @utimes(" + "ptr %path, ptr %tv)\n"
+        if out.contains(patUtimesW) {
+            out = out.replace(patUtimesW, "  %rc = call i32 @up_win_utimes(ptr %path, ptr %tv)\n")
+            winDecls = winDecls + "declare i32 @up_win_utimes(ptr, ptr)\n"
         }
         if winDecls != "" {
             out = out + "\n" + winDecls
@@ -1058,6 +1083,14 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
             out = compReplaceOnInstrLines(out, patRawM, "call i1 @up_mac_set_raw_mode(")
             macDecls = macDecls + "declare i1 @up_mac_set_raw_mode(i1)\n"
         }
+        patStModeM = "  %up_st_mode_" + "p = getelementptr i8, ptr %sb, i64 24\n  %up_st_m32 = load i32, ptr %up_st_mode_p\n  %up_st_m64 = zext i32 %up_st_m32 to i64\n"
+        if out.contains(patStModeM) {
+            out = out.replace(patStModeM, "  %up_st_mode_p = getelementptr i8, ptr %sb, i64 4\n  %up_st_m16 = load i16, ptr %up_st_mode_p\n  %up_st_m64 = zext i16 %up_st_m16 to i64\n")
+        }
+        patStMtimeM = "  %up_st_mtime_" + "p = getelementptr i8, ptr %sb, i64 88\n"
+        if out.contains(patStMtimeM) {
+            out = out.replace(patStMtimeM, "  %up_st_mtime_p = getelementptr i8, ptr %sb, i64 48\n")
+        }
         if macDecls != "" {
             out = out + "\n" + macDecls
         }
@@ -1084,6 +1117,10 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         patEpAllocL = "call ptr @calloc(i64 64, " + "i64 12)"
         out = out.replace(patEpL, "{ i32, i64 }")
         out = out.replace(patEpAllocL, "call ptr @calloc(i64 64, i64 16)")
+        patStL = "  %up_st_mode_" + "p = getelementptr i8, ptr %sb, i64 24\n"
+        if out.contains(patStL) {
+            out = out.replace(patStL, "  %up_st_mode_p = getelementptr i8, ptr %sb, i64 16\n")
+        }
     }
     return out
 }

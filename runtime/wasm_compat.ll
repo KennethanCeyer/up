@@ -878,6 +878,9 @@ entry:
 define internal i32 @chmod(ptr %path, i32 %mode) nounwind {
   ret i32 -1
 }
+define internal i32 @utimes(ptr %path, ptr %tv) nounwind {
+  ret i32 -1
+}
 define internal i32 @symlink(ptr %target, ptr %linkp) nounwind {
   ret i32 -1
 }

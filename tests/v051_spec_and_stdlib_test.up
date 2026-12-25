@@ -1,0 +1,312 @@
+# v0.5.1 Spec Parity, Visibility, Unsigned uint, Extended Format Specs, Multi-word Sort, and File Metadata Tests
+
+import file
+import os
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import compPatchTargetPlatform from src.compiler
+import Diag, diagCanonicalCode from src.diag
+
+class VisBase {
+    pub tag: str = "base"
+    prot secret: int = 41
+    priv pin: int = 99
+
+    priv func readPin() -> int {
+        return this.pin
+    }
+
+    prot func readSecret() -> int {
+        return this.secret
+    }
+
+    pub func sumAll() -> int {
+        return this.readPin() + this.readSecret()
+    }
+}
+
+class VisChild extends VisBase {
+    func childSecret() -> int {
+        this.secret = this.secret + 1
+        return this.readSecret()
+    }
+}
+
+type SortVal = int | str
+
+func v51FrontDiags(src: str, fname: str) -> List<Diag> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    out = List<Diag>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i]) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    return out
+}
+
+func v51BorrowErrs(src: str, fname: str) -> List<str> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    return bc.errs
+}
+
+func v51EmitIr(src: str, fname: str) -> str {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    return cg.generate()
+}
+
+func v51HasDiag(ds: List<Diag>, code: str) -> bool {
+    for i in range(len(ds)) {
+        if ds[i].code == code { return true }
+    }
+    return false
+}
+
+test "v0.5.1: exponentiation ** precedence and right-associativity" {
+    assertEq(2 ** 3 ** 2, 512)
+    assertEq(2 * 3 ** 2, 18)
+    assertEq(3 ** 2 * 2, 18)
+    assertEq(2 ** 3 ** 2 + 1, 513)
+    assertEq(2.0 ** 3.0 ** 2.0, 512.0)
+    assertEq(-2 ** 2, 4)
+    assertEq(2.0 ** -1.0, 0.5)
+}
+
+test "v0.5.1: for x in a..b and a..=b range loops" {
+    acc = 0
+    for i in 1..5 {
+        acc += i
+    }
+    assertEq(acc, 10)
+
+    inc = 0
+    for j in 1..=5 {
+        inc += j
+    }
+    assertEq(inc, 15)
+
+    empty = 0
+    for k in 5..5 {
+        empty += 1
+    }
+    assertEq(empty, 0)
+
+    negAcc = 0
+    for m in -2..=2 {
+        negAcc += m
+    }
+    assertEq(negAcc, 0)
+}
+
+test "v0.5.1: class visibility pub/priv/prot runtime and compile-time enforcement" {
+    b = VisBase()
+    assertEq(b.tag, "base")
+    assertEq(b.sumAll(), 140)
+    ch = VisChild()
+    assertEq(ch.childSecret(), 42)
+    assertEq(diagCanonicalCode("E_PRIVATE_MEMBER"), "E0004")
+
+    d1 = v51FrontDiags("class A { priv x: int = 1 }\nfunc main() { a = A(); print(a.x) }\n", "v1.up")
+    assertTrue(v51HasDiag(d1, "E_PRIVATE_MEMBER"))
+
+    d2 = v51FrontDiags("class A { priv x: int = 1 }\nfunc main() { a = A(); a.x = 2 }\n", "v2.up")
+    assertTrue(v51HasDiag(d2, "E_PRIVATE_MEMBER"))
+
+    d3 = v51FrontDiags("class A { priv func f() -> int { return 1 } }\nfunc main() { a = A(); print(a.f()) }\n", "v3.up")
+    assertTrue(v51HasDiag(d3, "E_PRIVATE_MEMBER"))
+
+    d4 = v51FrontDiags("class A { prot x: int = 1 }\nfunc main() { a = A(); print(a.x) }\n", "v4.up")
+    assertTrue(v51HasDiag(d4, "E_PRIVATE_MEMBER"))
+
+    d5 = v51FrontDiags("class A { priv x: int = 1\n priv func f() -> int { return this.x } }\nfunc main() { a: A? = A(); _ = a?.x; _ = a?.f() }\n", "v5.up")
+    assertTrue(v51HasDiag(d5, "E_PRIVATE_MEMBER"))
+}
+
+test "v0.5.1: uint full unsigned 64-bit semantics" {
+    uMax: uint = (-1) as uint
+    uOne: uint = 1 as uint
+    uTwo: uint = 2 as uint
+    uTen: uint = 10 as uint
+    assertTrue(uMax > uOne)
+    assertTrue(uOne < uMax)
+    assertEq(str(uMax), "18446744073709551615")
+    assertEq(uMax.toStr(), "18446744073709551615")
+    assertEq(str(uMax / uTwo), "9223372036854775807")
+    assertEq(str(uMax % uTen), "5")
+    assertEq(str(uMax >> uOne), "9223372036854775807")
+    assertTrue(float(uMax) > 1.0e19)
+    assertTrue(uMax.toFloat() > 1.0e19)
+    assertEq(str(min(uMax, uOne)), "1")
+    assertEq(str(max(uMax, uOne)), "18446744073709551615")
+    assertEq(str(clamp(uMax, uOne, uTen)), "10")
+    parsed = "18446744073709551615" as? uint
+    assertTrue(parsed != nil)
+    assertEq(str(parsed ?? (0 as uint)), "18446744073709551615")
+    fCast = 42.0 as? uint
+    assertEq(str(fCast ?? (0 as uint)), "42")
+}
+
+test "v0.5.1: List.sort(cmp) on multi-word TaggedUnion and Tuple" {
+    vals = List<SortVal>()
+    vals.push(30)
+    vals.push("beta")
+    vals.push(10)
+    vals.push("alpha")
+    vals.sort((a: SortVal, b: SortVal) => {
+        ka = match a { n: int => n, s: str => 1000 + len(s) }
+        kb = match b { n: int => n, s: str => 1000 + len(s) }
+        return ka - kb
+    })
+    out0 = match vals[0] { n: int => n, _ => -1 }
+    out1 = match vals[1] { n: int => n, _ => -1 }
+    out2 = match vals[2] { s: str => s, _ => "" }
+    out3 = match vals[3] { s: str => s, _ => "" }
+    assertEq(out0, 10)
+    assertEq(out1, 30)
+    assertEq(out2, "beta")
+    assertEq(out3, "alpha")
+
+    pairs = List<(str, int)>()
+    pairs.push(("pear", 4))
+    pairs.push(("fig", 3))
+    pairs.push(("banana", 6))
+    pairs.push(("apple", 5))
+    pairs.sort((a: (str, int), b: (str, int)) => a.1 - b.1)
+    assertEq(pairs[0].0, "fig")
+    assertEq(pairs[1].0, "pear")
+    assertEq(pairs[2].0, "apple")
+    assertEq(pairs[3].0, "banana")
+}
+
+test "v0.5.1: extended format specifiers" {
+    n = 42
+    neg = -42
+    big = 1234567
+    uVal: uint = 255 as uint
+    assertEq(`{n:b}`, "101010")
+    assertEq(`{n:o}`, "52")
+    assertEq(`{n:x}`, "2a")
+    assertEq(`{n:X}`, "2A")
+    assertEq(`{n:05d}`, "00042")
+    assertEq(`{n:+d}`, "+42")
+    assertEq(`{n: d}`, " 42")
+    assertEq(`{neg:+d}`, "-42")
+    assertEq(`{big:,d}`, "1,234,567")
+    assertEq(`{n:>6}`, "    42")
+    assertEq(`{n:<6}`, "42    ")
+    assertEq(`{n:^6}`, "  42  ")
+    assertEq(`{n:*>5}`, "***42")
+    assertEq(`{uVal:X}`, "FF")
+    assertEq(`{n:.2f}`, "42.00")
+
+    f = 1234.5
+    assertEq(`{f:.2f}`, "1234.50")
+    assertEq(`{f:,.2f}`, "1,234.50")
+    assertEq(`{f:+9.2f}`, " +1234.50")
+    assertEq(`{f:09.2f}`, "001234.50")
+    assertEq(`{f:.2e}`, "1.23e+03")
+    assertEq(`{f:.2E}`, "1.23E+03")
+
+    s = "hello"
+    sp = s.readN(0, 5)
+    b = true
+    assertEq(`{s:>8}`, "   hello")
+    assertEq(`{s:<8}`, "hello   ")
+    assertEq(`{s:^9}`, "  hello  ")
+    assertEq(`{s:_>7}`, "__hello")
+    assertEq(`{s:.3}`, "hel")
+    assertEq(`{sp:>7}`, "  hello")
+    assertEq(`{b:>6}`, "  true")
+}
+
+test "v0.5.1: file.mode, file.mtime, file.setMtime" {
+    td = file.tempDir() + "/up_v051_stat_" + str(os.pid())
+    _ = file.mkdirAll(td)
+    p = td + "/sample.txt"
+    _ = file.writeAll(p, "hello")
+    assertTrue(file.mtime(p) > 1000000000)
+    assertTrue(file.mode(p) >= 0)
+    assertEq(file.mode(td + "/missing.txt"), -1)
+    assertEq(file.mtime(td + "/missing.txt"), -1)
+    assertFalse(file.setMtime(td + "/missing.txt", 1700000000))
+    assertTrue(file.setMtime(p, 1700000000))
+    assertEq(file.mtime(p), 1700000000)
+    if os.platform() != "windows" {
+        assertTrue(file.chmod(p, 0o600))
+        assertEq(file.mode(p) & 0o777, 0o600)
+    }
+    _ = file.removeAll(td)
+}
+
+test "v0.5.1: up flow non-Sendable module global check, variadic fixed FFI, and target IR patching" {
+    bErrs = v51BorrowErrs("var g: List<int> = [1, 2]\nfunc work(xs: List<int>) -> int { return len(xs) }\nfunc main() { f = up work(g); print(down f) }\n", "gflow.up")
+    assertTrue(len(bErrs) > 0)
+    assertTrue(bErrs[0].contains("E_NOT_SENDABLE"))
+
+    ffiIr = v51EmitIr("""@c.extern(sym = "custom_varfn", variadic = true, fixed = 1)
+func customVar(fmt: str, a: int8, b: uint8, c: float32) -> int
+func main() { print(customVar("x", 1 as int8, 2 as uint8, 1.5 as float32)) }
+""", "vffi.up")
+    assertTrue(ffiIr.contains("declare i64 @custom_varfn(ptr, ...)"))
+    assertTrue(ffiIr.contains("sext i8"))
+    assertTrue(ffiIr.contains("zext i8"))
+
+    sampleIr = """@.cl_arch      = private unnamed_addr constant [7 x i8] c"x86_64\\00", align 1
+@.cl_platform  = private unnamed_addr constant [6 x i8] c"linux\\00", align 1
+define internal i64 @up_file_mode(ptr %path) {
+entry:
+  %rc = call i32 @stat(ptr %path, ptr %sb)
+  %up_st_mode_p = getelementptr i8, ptr %sb, i64 24
+  %up_st_m32 = load i32, ptr %up_st_mode_p
+  %up_st_m64 = zext i32 %up_st_m32 to i64
+  ret i64 %up_st_m64
+}
+define internal i64 @up_file_mtime(ptr %path) {
+entry:
+  %rc = call i32 @stat(ptr %path, ptr %sb)
+  %up_st_mtime_p = getelementptr i8, ptr %sb, i64 88
+  ret i64 0
+}
+define internal i1 @up_file_set_mtime(ptr %path, i64 %mtime) {
+entry:
+  %rc = call i32 @utimes(ptr %path, ptr %tv)
+  %cl = call i32 @close(i32 %fd)
+  call void @up_udp_sock_close(i64 0)
+  ret i1 true
+}
+"""
+    irArm = compPatchTargetPlatform(sampleIr, "aarch64-linux-gnu")
+    assertTrue(irArm.contains("i64 16"))
+    irMac = compPatchTargetPlatform(sampleIr, "aarch64-macos")
+    assertTrue(irMac.contains("i64 4"))
+    assertTrue(irMac.contains("load i16"))
+    assertTrue(irMac.contains("i64 48"))
+    irWin = compPatchTargetPlatform(sampleIr, "x86_64-windows-gnu")
+    assertTrue(irWin.contains("@up_win_file_mode("))
+    assertTrue(irWin.contains("@up_win_file_mtime("))
+    assertTrue(irWin.contains("@up_win_utimes("))
+    assertTrue(irWin.contains("@up_win_close_sock("))
+}

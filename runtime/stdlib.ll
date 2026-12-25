@@ -2199,6 +2199,8 @@ entry:
 ; 12. Extended File, IO, and Safe Subprocess APIs (v0.5.0)
 ; =====================================================================
 declare i32 @chmod(ptr, i32)
+declare i32 @stat(ptr, ptr)
+declare i32 @utimes(ptr, ptr)
 declare i32 @symlink(ptr, ptr)
 declare i64 @readlink(ptr, ptr, i64)
 declare i32 @rmdir(ptr)
@@ -2245,6 +2247,48 @@ define internal i1 @up_file_chmod(ptr %path, i64 %mode) {
 entry:
   %m32 = trunc i64 %mode to i32
   %rc = call i32 @chmod(ptr %path, i32 %m32)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
+}
+
+define internal i64 @up_file_mode(ptr %path) {
+entry:
+  %sb = alloca [256 x i8], align 8
+  %rc = call i32 @stat(ptr %path, ptr %sb)
+  %bad = icmp ne i32 %rc, 0
+  br i1 %bad, label %fail, label %ok
+ok:
+  %up_st_mode_p = getelementptr i8, ptr %sb, i64 24
+  %up_st_m32 = load i32, ptr %up_st_mode_p
+  %up_st_m64 = zext i32 %up_st_m32 to i64
+  %perm = and i64 %up_st_m64, 4095
+  ret i64 %perm
+fail:
+  ret i64 -1
+}
+
+define internal i64 @up_file_mtime(ptr %path) {
+entry:
+  %sb = alloca [256 x i8], align 8
+  %rc = call i32 @stat(ptr %path, ptr %sb)
+  %bad = icmp ne i32 %rc, 0
+  br i1 %bad, label %fail, label %ok
+ok:
+  %up_st_mtime_p = getelementptr i8, ptr %sb, i64 88
+  %up_st_mt = load i64, ptr %up_st_mtime_p
+  ret i64 %up_st_mt
+fail:
+  ret i64 -1
+}
+
+define internal i1 @up_file_set_mtime(ptr %path, i64 %mtime) {
+entry:
+  %tv = alloca [32 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %tv, i8 0, i64 32, i1 false)
+  store i64 %mtime, ptr %tv
+  %tp2 = getelementptr i8, ptr %tv, i64 16
+  store i64 %mtime, ptr %tp2
+  %rc = call i32 @utimes(ptr %path, ptr %tv)
   %ok = icmp eq i32 %rc, 0
   ret i1 %ok
 }

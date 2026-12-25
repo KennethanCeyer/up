@@ -7182,6 +7182,121 @@ done:
   ret void
 }
 
+define internal void @up_merge_cmp_gen(ptr %src, ptr %dst, i64 %left, i64 %mid, i64 %right, i64 %elem_sz, i64 %clos_h, ptr %thunk) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ %left, %entry ], [ %i_next, %latch ]
+  %j = phi i64 [ %mid, %entry ], [ %j_next, %latch ]
+  %k = phi i64 [ %left, %entry ], [ %k_next, %latch ]
+  %i_ok = icmp slt i64 %i, %mid
+  %j_ok = icmp slt i64 %j, %right
+  %both = and i1 %i_ok, %j_ok
+  br i1 %both, label %cmp_both, label %drain
+cmp_both:
+  %oi = mul i64 %i, %elem_sz
+  %oj = mul i64 %j, %elem_sz
+  %ok = mul i64 %k, %elem_sz
+  %pi = getelementptr i8, ptr %src, i64 %oi
+  %pj = getelementptr i8, ptr %src, i64 %oj
+  %pk = getelementptr i8, ptr %dst, i64 %ok
+  %c = call i64 %thunk(i64 %clos_h, ptr %pi, ptr %pj)
+  %take_l = icmp sle i64 %c, 0
+  %pchosen = select i1 %take_l, ptr %pi, ptr %pj
+  call void @llvm.memcpy.p0.p0.i64(ptr %pk, ptr %pchosen, i64 %elem_sz, i1 false)
+  %i1 = add i64 %i, 1
+  %j1 = add i64 %j, 1
+  %i_n1 = select i1 %take_l, i64 %i1, i64 %i
+  %j_n1 = select i1 %take_l, i64 %j, i64 %j1
+  br label %latch
+drain:
+  br i1 %i_ok, label %take_left, label %chk_right
+take_left:
+  %oil = mul i64 %i, %elem_sz
+  %okl = mul i64 %k, %elem_sz
+  %pil = getelementptr i8, ptr %src, i64 %oil
+  %pkl = getelementptr i8, ptr %dst, i64 %okl
+  call void @llvm.memcpy.p0.p0.i64(ptr %pkl, ptr %pil, i64 %elem_sz, i1 false)
+  %il1 = add i64 %i, 1
+  br label %latch
+chk_right:
+  br i1 %j_ok, label %take_right, label %done
+take_right:
+  %ojr = mul i64 %j, %elem_sz
+  %okr = mul i64 %k, %elem_sz
+  %pjr = getelementptr i8, ptr %src, i64 %ojr
+  %pkr = getelementptr i8, ptr %dst, i64 %okr
+  call void @llvm.memcpy.p0.p0.i64(ptr %pkr, ptr %pjr, i64 %elem_sz, i1 false)
+  %jr1 = add i64 %j, 1
+  br label %latch
+latch:
+  %i_next = phi i64 [ %i_n1, %cmp_both ], [ %il1, %take_left ], [ %i, %take_right ]
+  %j_next = phi i64 [ %j_n1, %cmp_both ], [ %j, %take_left ], [ %jr1, %take_right ]
+  %k_next = add i64 %k, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_cmp_gen(i64 %h, i64 %elem_sz, i64 %clos_h, ptr %thunk, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %alloc_buf
+alloc_buf:
+  %nbytes = mul i64 %len, %elem_sz
+  %tmp = call ptr @malloc(i64 %nbytes)
+  %tmp_null = icmp eq ptr %tmp, null
+  br i1 %tmp_null, label %done, label %width_loop
+width_loop:
+  %w = phi i64 [ 1, %alloc_buf ], [ %w2, %width_next ]
+  %src = phi ptr [ %data, %alloc_buf ], [ %dst, %width_next ]
+  %dst = phi ptr [ %tmp, %alloc_buf ], [ %src, %width_next ]
+  %w_done = icmp sge i64 %w, %len
+  br i1 %w_done, label %finish_copy, label %run_loop
+run_loop:
+  %left = phi i64 [ 0, %width_loop ], [ %left_next, %run_body ]
+  %r_done = icmp sge i64 %left, %len
+  br i1 %r_done, label %width_next, label %run_body
+run_body:
+  %mid_raw = add i64 %left, %w
+  %mid_over = icmp sgt i64 %mid_raw, %len
+  %mid = select i1 %mid_over, i64 %len, i64 %mid_raw
+  %w_twice = shl i64 %w, 1
+  %right_raw = add i64 %left, %w_twice
+  %right_over = icmp sgt i64 %right_raw, %len
+  %right = select i1 %right_over, i64 %len, i64 %right_raw
+  call void @up_merge_cmp_gen(ptr %src, ptr %dst, i64 %left, i64 %mid, i64 %right, i64 %elem_sz, i64 %clos_h, ptr %thunk)
+  %left_next = add i64 %left, %w_twice
+  br label %run_loop
+width_next:
+  %w2 = shl i64 %w, 1
+  br label %width_loop
+finish_copy:
+  %need_cp = icmp ne ptr %src, %data
+  br i1 %need_cp, label %do_copy, label %free_buf
+do_copy:
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %src, i64 %nbytes, i1 false)
+  br label %free_buf
+free_buf:
+  call void @free(ptr %tmp)
+  br label %done
+done:
+  ret void
+}
+
 define internal i64 @up_list_min_i64(i64 %h, i32 %line, i32 %col) {
 entry:
   %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)

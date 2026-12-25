@@ -2829,6 +2829,92 @@ fail:
 
 declare i32 @_chmod(ptr, i32)
 declare i32 @_execvp(ptr, ptr)
+declare dllimport ptr @FindFirstFileA(ptr, ptr)
+declare dllimport i32 @FindClose(ptr)
+
+@.win_k32_name = private unnamed_addr constant [13 x i8] c"kernel32.dll\00", align 1
+@.win_cf_name  = private unnamed_addr constant [12 x i8] c"CreateFileA\00", align 1
+@.win_sft_name = private unnamed_addr constant [12 x i8] c"SetFileTime\00", align 1
+
+define i64 @up_win_file_mode(ptr %path) {
+entry:
+  %fd = alloca [320 x i8], align 8
+  %h = call ptr @FindFirstFileA(ptr %path, ptr %fd)
+  %inv = inttoptr i64 -1 to ptr
+  %bad = icmp eq ptr %h, %inv
+  br i1 %bad, label %fail, label %got
+got:
+  %attr = load i32, ptr %fd
+  %cl = call i32 @FindClose(ptr %h)
+  %is_dir_b = and i32 %attr, 16
+  %is_dir = icmp ne i32 %is_dir_b, 0
+  br i1 %is_dir, label %ret_dir, label %chk_ro
+ret_dir:
+  ret i64 493
+chk_ro:
+  %is_ro_b = and i32 %attr, 1
+  %is_ro = icmp ne i32 %is_ro_b, 0
+  %m = select i1 %is_ro, i64 292, i64 420
+  ret i64 %m
+fail:
+  ret i64 -1
+}
+
+define i64 @up_win_file_mtime(ptr %path) {
+entry:
+  %fd = alloca [320 x i8], align 8
+  %h = call ptr @FindFirstFileA(ptr %path, ptr %fd)
+  %inv = inttoptr i64 -1 to ptr
+  %bad = icmp eq ptr %h, %inv
+  br i1 %bad, label %fail, label %got
+got:
+  %lop = getelementptr i8, ptr %fd, i64 20
+  %hip = getelementptr i8, ptr %fd, i64 24
+  %lo32 = load i32, ptr %lop
+  %hi32 = load i32, ptr %hip
+  %cl = call i32 @FindClose(ptr %h)
+  %lo64 = zext i32 %lo32 to i64
+  %hi64 = zext i32 %hi32 to i64
+  %hi_sh = shl i64 %hi64, 32
+  %ft = or i64 %hi_sh, %lo64
+  %secs = udiv i64 %ft, 10000000
+  %unix = sub i64 %secs, 11644473600
+  ret i64 %unix
+fail:
+  ret i64 -1
+}
+
+define i32 @up_win_utimes(ptr %path, ptr %tv) {
+entry:
+  %k32 = call ptr @GetModuleHandleA(ptr @.win_k32_name)
+  %kbad = icmp eq ptr %k32, null
+  br i1 %kbad, label %fail, label %res
+res:
+  %p_cf = call ptr @GetProcAddress(ptr %k32, ptr @.win_cf_name)
+  %p_sft = call ptr @GetProcAddress(ptr %k32, ptr @.win_sft_name)
+  %c_null = icmp eq ptr %p_cf, null
+  %s_null = icmp eq ptr %p_sft, null
+  %any_null = or i1 %c_null, %s_null
+  br i1 %any_null, label %fail, label %do_open
+do_open:
+  %sec = load i64, ptr %tv
+  %wsec = add i64 %sec, 11644473600
+  %ft = mul i64 %wsec, 10000000
+  %ft_p = alloca i64, align 8
+  store i64 %ft, ptr %ft_p
+  %h = call ptr %p_cf(ptr %path, i32 256, i32 3, ptr null, i32 3, i32 33554432, ptr null)
+  %inv = inttoptr i64 -1 to ptr
+  %bad = icmp eq ptr %h, %inv
+  br i1 %bad, label %fail, label %ok
+ok:
+  %st = call i32 %p_sft(ptr %h, ptr null, ptr %ft_p, ptr %ft_p)
+  %cl = call i32 @CloseHandle(ptr %h)
+  %good = icmp ne i32 %st, 0
+  %rc = select i1 %good, i32 0, i32 -1
+  ret i32 %rc
+fail:
+  ret i32 -1
+}
 
 define i32 @chmod(ptr %path, i32 %mode) {
 entry:

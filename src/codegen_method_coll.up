@@ -3,7 +3,7 @@
 import TokKind from token
 import Node, NodeKind from ast
 import Codegen from codegen
-import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import upCanonBuiltin, upIsIntType, upIsUnsigned64, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
 import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 import cgLookupStdlibCall from codegen_stdlib
 import cgmvEmitValueMethods from codegen_method_val
@@ -196,6 +196,35 @@ func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
         if len(n.kids) == 1 {
             closH = cg.emitExpr(n.kids[0])
             elt = cg.llvmTy(et)
+            if elt != "i64" && elt != "double" && elt != "ptr" && elt != "i1" && elt != "i8" {
+                es = 8
+                if cg.tc.isTaggedUnion(et) || cg.stripOpt(et) == "StrSpan" { es = 16 }
+                else if upIsSimdType(cg.stripOpt(et)) { es = 32 }
+                sane = StrBuf()
+                for si in range(len(elt)) {
+                    b = elt.byteAt(si)
+                    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                        sane.appendByte(byte(b))
+                    } else {
+                        sane.append("_")
+                    }
+                }
+                thunkNm = "__up_sort_cmp_gen_" + sane.str()
+                if !cg.emittedSortThunks.has(thunkNm) {
+                    cg.emittedSortThunks[thunkNm] = 1
+                    cg.thunks.append("define internal i64 @" + thunkNm + "(i64 %clos, ptr %pa, ptr %pb) {\nentry:\n" +
+                        "  %fp_slot = call ptr @up_list_elem_ptr_8(i64 %clos, i64 0, i32 0, i32 1)\n" +
+                        "  %fp_i = load i64, ptr %fp_slot\n" +
+                        "  %fp = inttoptr i64 %fp_i to ptr\n" +
+                        "  %av = load " + elt + ", ptr %pa\n" +
+                        "  %bv = load " + elt + ", ptr %pb\n" +
+                        "  %res = call i64 %fp(i64 %clos, " + elt + " %av, " + elt + " %bv)\n" +
+                        "  ret i64 %res\n}\n\n")
+                }
+                cg.emit("call void @up_list_sort_cmp_gen(i64 " + recv + ", i64 " + str(es) + ", i64 " + closH + ", ptr @" + thunkNm + ", i32 " + str(n.line) + ", i32 1)")
+                cg.lastType = "nil"
+                return "0"
+            }
             etTag = elt
             if etTag == "ptr" { etTag = "ptr" }
             else if etTag == "double" { etTag = "f64" }
@@ -1270,6 +1299,43 @@ func cgmcEmitFmtWithSpec(cg: Codegen, av: str, at: str, spec: str) -> str {
         cg.emit(r + " = call ptr @up_format_int_pad(i64 " + av + ", i64 " + str(w) + ")")
         cg.lastType = "str"
         return r
+    }
+    if spec != "" {
+        spPtr = cg.internStr(spec)
+        atBase = cg.stripOpt(cg.tc.stripFrozen(at))
+        if atBase == "str" {
+            cg.emit(r + " = call ptr @up_format_spec_str(ptr " + av + ", ptr " + spPtr + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if atBase == "StrSpan" {
+            sTmp = cg.nextTmp()
+            cg.emit(sTmp + " = call ptr @up_span_to_str(%UpSpan " + av + ")")
+            cg.emit(r + " = call ptr @up_format_spec_str(ptr " + sTmp + ", ptr " + spPtr + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if upIsFloatType(atBase) {
+            cg.emit(r + " = call ptr @up_format_spec_float(double " + av + ", ptr " + spPtr + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if upIsIntType(atBase) {
+            uFlag = "false"
+            if upIsUnsigned64(atBase) { uFlag = "true" }
+            cg.emit(r + " = call ptr @up_format_spec_int(i64 " + av + ", i1 " + uFlag + ", ptr " + spPtr + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if atBase == "bool" {
+            b8 = cg.nextTmp()
+            bs = cg.nextTmp()
+            cg.emit(b8 + " = zext i1 " + av + " to i8")
+            cg.emit(bs + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+            cg.emit(r + " = call ptr @up_format_spec_str(ptr " + bs + ", ptr " + spPtr + ")")
+            cg.lastType = "str"
+            return r
+        }
     }
     if at == "str" {
         cg.lastType = "str"

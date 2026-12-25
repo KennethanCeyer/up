@@ -95,6 +95,7 @@ class Parser {
     consts: List<int>
     globals: List<int>
     classFieldDefaults: Map<str, List<int>>
+    classMemberVis: Map<str, str>
     embedFiles: List<str>
     annotations: List<int>
     tests: List<int>
@@ -147,6 +148,7 @@ class Parser {
         this.consts = List<int>()
         this.globals = List<int>()
         this.classFieldDefaults = Map<str, List<int>>()
+        this.classMemberVis = Map<str, str>()
         this.embedFiles = List<str>()
         this.annotations = List<int>()
         this.tests = List<int>()
@@ -1343,9 +1345,13 @@ class Parser {
             }
             isAbsM = (clsKind == 1)
             isVirtM = (clsKind == 1)
+            memberVis = "pub"
             while this.cur().kind == TokKind.KwVirtual || this.cur().kind == TokKind.KwAbstract || (this.cur().kind == TokKind.Ident && (this.cur().val == "override" || this.cur().val == "pub" || this.cur().val == "priv" || this.cur().val == "prot") && (this.peek(1).kind == TokKind.KwFunc || this.peek(1).kind == TokKind.KwSide || this.peek(1).kind == TokKind.KwVirtual || this.peek(1).kind == TokKind.KwAbstract || this.peek(1).kind == TokKind.Ident)) {
                 if this.cur().kind == TokKind.KwAbstract { isAbsM = true; isVirtM = true }
                 if this.cur().kind == TokKind.KwVirtual || (this.cur().kind == TokKind.Ident && this.cur().val == "override") { isVirtM = true }
+                if this.cur().kind == TokKind.Ident && (this.cur().val == "pub" || this.cur().val == "priv" || this.cur().val == "prot") {
+                    memberVis = this.cur().val
+                }
                 this.adv()
             }
             if this.cur().kind == TokKind.KwType {
@@ -1374,13 +1380,16 @@ class Parser {
                     this.virtualMethods[this.nodes[mid].s1] = 1
                 }
                 this.pushKid(cid, mid)
+                mn = this.nodes[mid]
+                mShort = mn.s1
+                mPos = mShort.lastIndexOf("__")
+                if mPos >= 0 {
+                    mShort = mShort.readN(mPos + 2, len(mShort) - (mPos + 2)).toStr()
+                }
+                if memberVis != "pub" {
+                    this.classMemberVis[cname + "." + mShort] = memberVis
+                }
                 if len(memberAnns) > 0 {
-                    mn = this.nodes[mid]
-                    mShort = mn.s1
-                    mPos = mShort.lastIndexOf("__")
-                    if mPos >= 0 {
-                        mShort = mShort.readN(mPos + 2, len(mShort) - (mPos + 2)).toStr()
-                    }
                     this.attachAnnotations(memberAnns, "method", cname, mShort, mn.s2)
                 }
             } else {
@@ -1398,6 +1407,9 @@ class Parser {
                     this.classFieldDefaults[cname] = List<int>()
                 }
                 this.classFieldDefaults[cname].push(defExpr)
+                if memberVis != "pub" {
+                    this.classMemberVis[cname + "." + fname] = memberVis
+                }
                 if len(memberAnns) > 0 {
                     this.attachAnnotations(memberAnns, "field", cname, fname, ftype)
                 }
@@ -1919,6 +1931,16 @@ class Parser {
                 return fidR
             }
             iterE = this.parseCondExpr()
+            if iname == "" && (this.cur().kind == TokKind.DotDot || this.cur().kind == TokKind.DotDotEq) {
+                rtokF = this.adv()
+                endE = this.parseCondExpr()
+                if rtokF.kind == TokKind.DotDotEq {
+                    oneNodeF = this.addNode(NodeKind.IntLit, "1", "", 0, -1, -1, -1, rtokF.line, rtokF.file)
+                    endE = this.addNode(NodeKind.Binary, "", "", TokKind.Plus, endE, oneNodeF, -1, rtokF.line, rtokF.file)
+                }
+                body = this.parseBlock(0)
+                return this.addNode(NodeKind.ForStmt, vname, "", 0, iterE, endE, body, t.line, t.file)
+            }
             body = this.parseBlock(0)
             return this.addNode(NodeKind.ForStmt, vname, iname, 1, iterE, -1, body, t.line, t.file)
         }
@@ -2265,15 +2287,30 @@ class Parser {
     }
 
     func parseMul() -> int {
-        left = this.parseUnary()
+        left = this.parsePow()
         c = 0
-        while this.cur().kind == TokKind.Star || this.cur().kind == TokKind.Slash || this.cur().kind == TokKind.Percent || this.cur().kind == TokKind.Pow || this.cur().kind == TokKind.FloorDiv || this.cur().kind == TokKind.At {
+        while this.cur().kind == TokKind.Star || this.cur().kind == TokKind.Slash || this.cur().kind == TokKind.Percent || this.cur().kind == TokKind.FloorDiv || this.cur().kind == TokKind.At {
             if this.cur().kind == TokKind.At && this.cur().line != this.nodes[left].line { break }
             c += 1
             if c > 512 { return this.failNestingChainExpr() }
             t = this.adv()
-            right = this.parseUnary()
+            right = this.parsePow()
             left = this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
+        }
+        return left
+    }
+
+    func parsePow() -> int {
+        left = this.parseUnary()
+        if this.cur().kind == TokKind.Pow {
+            this.depth += 1
+            if this.depth > 256 {
+                return this.failNestingExpr()
+            }
+            t = this.adv()
+            right = this.parsePow()
+            this.depth -= 1
+            return this.addNode(NodeKind.Binary, "", "", t.kind, left, right, -1, t.line, t.file)
         }
         return left
     }
