@@ -11,6 +11,53 @@ import Diag, diagDedup from diag
 @c.extern(lib = "libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", sym = "readlink")
 func parserCReadlink(path: str, buf: Ptr, sz: int) -> int
 
+func parserIsWinDrive(s: str) -> bool {
+    if len(s) < 2 { return false }
+    c0 = s.byteAt(0)
+    isAlpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    return isAlpha && s.byteAt(1) == 58
+}
+
+func parserCanonPath(rawP: str) -> str {
+    norm = rawP.replace("\\", "/")
+    isUnixAbs = norm.startsWith("/")
+    isWinAbs = parserIsWinDrive(norm)
+    isAbs = isUnixAbs || isWinAbs
+    minRoot = 0
+    if isWinAbs { minRoot = 1 }
+    rawSegs = norm.split("/")
+    cleanSegs = List<str>()
+    for si in range(len(rawSegs)) {
+        seg = rawSegs[si]
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if len(cleanSegs) > minRoot && cleanSegs[len(cleanSegs) - 1] != ".." {
+                _ = cleanSegs.pop()
+            } else if !isAbs {
+                cleanSegs.push("..")
+            }
+            continue
+        }
+        cleanSegs.push(seg)
+    }
+    res = cleanSegs.join("/")
+    if isUnixAbs { return "/" + res }
+    return res
+}
+
+func parserIsWithinRoot(absP: str, rootP: str) -> bool {
+    if rootP == "" { return true }
+    r = parserCanonPath(rootP)
+    while len(r) > 1 && r.endsWith("/") { r = r.slice(0, len(r) - 1) }
+    a = parserCanonPath(absP)
+    if parserIsWinDrive(r) || parserIsWinDrive(a) {
+        r = r.toLower()
+        a = a.toLower()
+    }
+    if r == "/" { return a.startsWith("/") }
+    return a == r || a.startsWith(r + "/")
+}
+
 func parserIsSymlink(p: str) -> bool {
     if p == "" || os.platform() == "windows" { return false }
     if !c.hasSym("libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", "readlink") { return false }
@@ -3265,49 +3312,15 @@ class Parser {
                 }
             }
             # Canonicalize slashes and `.` / `..` segments to block `//dev/zero`, `/dev/../dev/zero`, symlinks, and system paths
-            normSrcE = fullP.replace("\\", "/")
-            isAbsNormE = normSrcE.startsWith("/")
-            rawSegsE = normSrcE.split("/")
-            cleanSegsE = List<str>()
-            for si in range(len(rawSegsE)) {
-                seg = rawSegsE[si]
-                if seg == "" || seg == "." { continue }
-                if seg == ".." {
-                    if len(cleanSegsE) > 0 && cleanSegsE[len(cleanSegsE) - 1] != ".." {
-                        _ = cleanSegsE.pop()
-                    } else if !isAbsNormE {
-                        cleanSegsE.push("..")
-                    }
-                    continue
-                }
-                cleanSegsE.push(seg)
-            }
-            normPE = cleanSegsE.join("/")
-            if isAbsNormE { normPE = "/" + normPE }
+            normPE = parserCanonPath(fullP)
+            isAbsNormE = normPE.startsWith("/") || parserIsWinDrive(normPE)
             # Also resolve against cwd to block relative traversal (`../../../../etc/passwd`, `../../../dev/zero`)
             absCheckE = normPE
             if !isAbsNormE {
-                absRawE = path.join(os.cwd(), fullP).replace("\\", "/")
-                absSegsE = absRawE.split("/")
-                absCleanE = List<str>()
-                for aiE in range(len(absSegsE)) {
-                    asg = absSegsE[aiE]
-                    if asg == "" || asg == "." { continue }
-                    if asg == ".." {
-                        if len(absCleanE) > 0 { _ = absCleanE.pop() }
-                        continue
-                    }
-                    absCleanE.push(asg)
-                }
-                absCheckE = "/" + absCleanE.join("/")
+                absCheckE = parserCanonPath(path.join(os.cwd(), fullP))
             }
             # Enforce project-root containment: resolved path must stay inside os.cwd() (even when source file path is absolute!)
-            cwdNormE = os.cwd().replace("\\", "/")
-            while len(cwdNormE) > 1 && cwdNormE.endsWith("/") { cwdNormE = cwdNormE.slice(0, len(cwdNormE) - 1) }
-            escapesRootE = false
-            if cwdNormE != "" {
-                escapesRootE = !(absCheckE == cwdNormE || absCheckE.startsWith(cwdNormE + "/"))
-            }
+            escapesRootE = !parserIsWithinRoot(absCheckE, os.cwd())
             isSpecialE = escapesRootE || normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/") || normPE == "/etc" || normPE.startsWith("/etc/") || normPE == "/root" || normPE.startsWith("/root/") || absCheckE == "/dev" || absCheckE.startsWith("/dev/") || absCheckE == "/proc" || absCheckE.startsWith("/proc/") || absCheckE == "/sys" || absCheckE.startsWith("/sys/") || absCheckE == "/etc" || absCheckE.startsWith("/etc/") || absCheckE == "/root" || absCheckE.startsWith("/root/") || absCheckE.startsWith("/private/etc/") || absCheckE.startsWith("/private/var/root/")
             if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) || parserHasSymlinkComponent(absCheckE) || parserIsSymlink(absCheckE) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)

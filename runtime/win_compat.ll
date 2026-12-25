@@ -2525,10 +2525,44 @@ arg_loop:
   br i1 %isnull, label %fin, label %arg_body
 arg_body:
   %has_prev = icmp ugt i64 %ai, 0
-  br i1 %has_prev, label %emit_sp, label %emit_q1
+  br i1 %has_prev, label %emit_sp, label %chk_empty
 emit_sp:
   call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 32)
-  br label %emit_q1
+  br label %chk_empty
+chk_empty:
+  %c0 = load i8, ptr %arg
+  %is_emp = icmp eq i8 %c0, 0
+  br i1 %is_emp, label %emit_q1, label %scan_loop
+scan_loop:
+  %si = phi i64 [ 0, %chk_empty ], [ %nsi, %scan_next ]
+  %sp = getelementptr i8, ptr %arg, i64 %si
+  %sc = load i8, ptr %sp
+  %send = icmp eq i8 %sc, 0
+  br i1 %send, label %raw_loop, label %scan_chk
+scan_chk:
+  %sq_sp = icmp eq i8 %sc, 32
+  %sq_tb = icmp eq i8 %sc, 9
+  %sq_nl = icmp eq i8 %sc, 10
+  %sq_vt = icmp eq i8 %sc, 11
+  %sq_qt = icmp eq i8 %sc, 34
+  %sq_a = or i1 %sq_sp, %sq_tb
+  %sq_b = or i1 %sq_nl, %sq_vt
+  %sq_ab = or i1 %sq_a, %sq_b
+  %sq_all = or i1 %sq_ab, %sq_qt
+  br i1 %sq_all, label %emit_q1, label %scan_next
+scan_next:
+  %nsi = add i64 %si, 1
+  br label %scan_loop
+raw_loop:
+  %ri = phi i64 [ 0, %scan_loop ], [ %nri, %raw_step ]
+  %rp = getelementptr i8, ptr %arg, i64 %ri
+  %rc = load i8, ptr %rp
+  %rend = icmp eq i8 %rc, 0
+  br i1 %rend, label %arg_next, label %raw_step
+raw_step:
+  call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 %rc)
+  %nri = add i64 %ri, 1
+  br label %raw_loop
 emit_q1:
   call void @up_win_cmd_push(ptr %buf_p, ptr %len_p, ptr %cap_p, i8 34)
   br label %ch_loop
