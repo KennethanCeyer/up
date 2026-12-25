@@ -593,4 +593,83 @@ func main() {
     irSfast = hcCodegenIR(stackFastSrc, "hc_sfast.up")
     assertTrue(irSfast.contains("alloca [8 x i64]"))
     assertTrue(irSfast.contains("alloca [2 x %struct.PodPt]"))
+
+    # 6. Cross-platform coverage boost part 2: union return promotion (str+handle), TryProp in debugMode,
+    #    optional union cast (native+wasm), ternary union narrowing, StrSpan eq/ne, uint64 //
+    boost2Src = """type StrOrBox = str | DbgBox2
+type IntOrStr2 = int | str
+
+class DbgBox2 {
+    v: int
+}
+
+func retUnionBox(flag: bool) -> StrOrBox {
+    if flag {
+        s = "hi" + "!"
+        return s
+    }
+    b = DbgBox2(42)
+    return b
+}
+
+func tryRetOpt(x: int?) -> int? {
+    a = x?
+    return a + 1
+}
+
+func tryRetNil(x: str?) -> str? {
+    s = x?
+    return s
+}
+
+func optUnionCast(u: IntOrStr2?) -> int? {
+    return u as int?
+}
+
+func ternaryNarrowAndSpan(u: IntOrStr2, s: str, a: uint64, b: uint64) -> int {
+    n = u is str ? len(u) : 0
+    sp1 = s.readN(0, 1)
+    sp2 = s.readN(0, 1)
+    eq = sp1 == sp2
+    ne = sp1 != sp2
+    q: uint64 = a // b
+    vf1 = [1.0, 2.0]; vf2 = [3.0, 4.0]
+    _ = vf1 @ vf2; _ = vf1 + vf2; _ = vf1 - vf2; _ = vf1 * vf2; _ = vf1 / vf2; _ = vf1 * 2.0
+    vi1 = [1, 2]; vi2 = [3, 4]
+    _ = vi1 @ vi2; _ = vi1 + vi2; _ = vi1 - vi2; _ = vi1 * vi2
+    mat1 = [[1.0, 2.0], [3.0, 4.0]]; mat2 = [[5.0, 6.0], [7.0, 8.0]]
+    _ = mat1 @ mat2
+    return n + (eq && !ne && q > 0 ? 1 : 0)
+}
+
+func main() {
+    _ = retUnionBox(true)
+    _ = retUnionBox(false)
+    _ = tryRetOpt(5)
+    _ = tryRetNil("ok")
+    _ = optUnionCast(7)
+    u: IntOrStr2 = "abc"
+    a: uint64 = 10
+    b: uint64 = 3
+    print(ternaryNarrowAndSpan(u, "xy", a, b))
+}
+"""
+    assertEq(len(hcFrontDiags(boost2Src, "hc_boost2.up")), 0)
+    lrB2 = lexFileWithDiags(boost2Src, "hc_boost2.up", 1, 1, 0)
+    pB2 = Parser(lrB2.toks)
+    pB2.sources["hc_boost2.up"] = boost2Src
+    pB2.parseProgram()
+    tcB2 = TypeChecker(pB2)
+    tcB2.checkProgram()
+    optB2 = Optimizer(pB2, tcB2)
+    optB2.analyze()
+    cgB2 = Codegen(pB2, tcB2, optB2, "", 0)
+    cgB2.debugMode = true
+    irB2 = cgB2.generate()
+    assertTrue(irB2.contains("@up_str_promote"))
+    assertTrue(irB2.contains("@up_promote"))
+    assertTrue(irB2.contains("@up_dbg_leave"))
+    assertTrue(irB2.contains("udiv i64"))
+    irB2Wasm = hcCodegenWasmIR(boost2Src, "hc_boost2_wasm.up")
+    assertTrue(irB2Wasm.contains("udiv i64"))
 }
