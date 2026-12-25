@@ -2254,8 +2254,8 @@ entry:
 define internal i64 @up_file_mode(ptr %path) {
 entry:
   %sb = alloca [256 x i8], align 8
-  %rc = call i32 @stat(ptr %path, ptr %sb)
-  %bad = icmp ne i32 %rc, 0
+  %rc_m = call i32 @stat(ptr %path, ptr %sb)
+  %bad = icmp ne i32 %rc_m, 0
   br i1 %bad, label %fail, label %ok
 ok:
   %up_st_mode_p = getelementptr i8, ptr %sb, i64 24
@@ -2270,8 +2270,8 @@ fail:
 define internal i64 @up_file_mtime(ptr %path) {
 entry:
   %sb = alloca [256 x i8], align 8
-  %rc = call i32 @stat(ptr %path, ptr %sb)
-  %bad = icmp ne i32 %rc, 0
+  %rc_t = call i32 @stat(ptr %path, ptr %sb)
+  %bad = icmp ne i32 %rc_t, 0
   br i1 %bad, label %fail, label %ok
 ok:
   %up_st_mtime_p = getelementptr i8, ptr %sb, i64 88
