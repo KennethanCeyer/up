@@ -672,4 +672,111 @@ func main() {
     assertTrue(irB2.contains("udiv i64"))
     irB2Wasm = hcCodegenWasmIR(boost2Src, "hc_boost2_wasm.up")
     assertTrue(irB2Wasm.contains("udiv i64"))
+
+    # 7. Guaranteed 0-hit cross-platform coverage boost: union widening (U2 -> U3), tagged-union variable return
+    #    promotion (cgtPromoteTaggedUnionPayload), List<Union> index-assign, generateRuntimeModule,
+    #    from-import brace/plain aliases, generic >>= / >>>= closing tokens, and interface mismatch diagnostics
+    boost3Src = """type U2 = int | str
+type U3 = int | str | float
+type StrOrBox3 = str | DbgBox3
+type BoolFloat = bool | float | str
+
+class DbgBox3 {
+    v: int
+}
+
+func packBF(flag: bool) -> BoolFloat {
+    if flag { return true }
+    return 3.5
+}
+
+func optUnionNil() -> U3? {
+    return nil
+}
+
+func u64ToF(x: uint64) -> float {
+    return x as float
+}
+
+func retUnionVar(flag: bool) -> StrOrBox3 {
+    u: StrOrBox3 = "hello" + "!"
+    if !flag { u = DbgBox3(99) }
+    return u
+}
+
+func mutateUnionList() -> int {
+    xs = List<StrOrBox3>()
+    xs.push("a")
+    xs[0] = DbgBox3(7)
+    return len(xs)
+}
+
+func main() {
+    a: U2 = "ok"
+    _ = a
+    _ = packBF(true)
+    _ = optUnionNil()
+    u64v: uint64 = 12
+    _ = u64ToF(u64v)
+    _ = retUnionVar(true)
+    _ = retUnionVar(false)
+    print(mutateUnionList())
+}
+"""
+    assertEq(len(hcFrontDiags(boost3Src, "hc_boost3.up")), 0)
+    lrB3 = lexFileWithDiags(boost3Src, "hc_boost3.up", 1, 1, 0)
+    pB3 = Parser(lrB3.toks); pB3.sources["hc_boost3.up"] = boost3Src; pB3.parseProgram()
+    tcB3 = TypeChecker(pB3); tcB3.checkProgram()
+    optB3 = Optimizer(pB3, tcB3); optB3.analyze()
+    cgB3 = Codegen(pB3, tcB3, optB3, "", 0)
+    irB3 = cgB3.generate()
+    assertTrue(irB3.contains("@up_str_mark_shared"))
+    assertTrue(irB3.contains("@up_mark_shared"))
+    assertTrue(irB3.contains("@up_list_elem_ptr"))
+    assertTrue(irB3.contains("uitofp i64"))
+    # Direct emitPackUnion U2 -> U3 widening + nil packing coverage
+    _ = cgB3.emitPackUnion("%u2_val", "U2", "U3")
+    _ = cgB3.emitPackUnion("null", "nil", "U3")
+    _ = cgB3.emitUnpackUnion("%u3_val", "bool")
+    _ = cgB3.emitUnpackUnion("%u3_val", "float")
+    _ = cgB3.emitUnpackUnion("%u3_val", "str")
+
+    # generateRuntimeModule coverage
+    rtSrc = "func rtAdd(a: int, b: int) -> int { s = \"rt\"; return a + b + len(s) }\n"
+    lrRt = lexFileWithDiags(rtSrc, "hc_rt.up", 1, 1, 0)
+    pRt = Parser(lrRt.toks); pRt.sources["hc_rt.up"] = rtSrc; pRt.parseProgram()
+    tcRt = TypeChecker(pRt); tcRt.checkProgram()
+    optRt = Optimizer(pRt, tcRt); optRt.analyze()
+    cgRt = Codegen(pRt, tcRt, optRt, "", 0)
+    irRt = cgRt.generateRuntimeModule("hc_mod")
+    assertTrue(irRt.contains("runtime/up/hc_mod.up"))
+
+    # Parser from-import { a as b, c } & plain + generic closing tokens >= / >>= / >>>=
+    pImpSrc = """from mod_a import { foo as f1, bar }
+from mod_b import baz as b1, qux
+func f(x: List<int>=List<int>(), y: List<List<int>>=List<List<int>>(), z: List<List<List<int>>>=List<List<List<int>>>()) -> int {
+    return len(x) + len(y) + len(z)
+}
+"""
+    lrImp = lexFileWithDiags(pImpSrc, "hc_imp.up", 1, 1, 0)
+    pImp = Parser(lrImp.toks); pImp.sources["hc_imp.up"] = pImpSrc; pImp.parseProgram()
+    assertTrue(len(pImp.imports) >= 2)
+
+    # Interface implementation mismatch diagnostics (param count, param type, return type)
+    ifBadSrc = """interface IWork {
+    func calc(a: int, b: str) -> int
+}
+class BadArity implements IWork {
+    func calc(a: int) -> int { return a }
+}
+class BadParam implements IWork {
+    func calc(a: int, b: int) -> int { return a + b }
+}
+class BadRet implements IWork {
+    func calc(a: int, b: str) -> str { return b }
+}
+func main() { print(1) }
+"""
+    dIfBad = hcFrontDiags(ifBadSrc, "hc_ifbad.up")
+    assertTrue(hcHasCode(dIfBad, "E_INTERFACE_NOT_IMPLEMENTED"))
 }
