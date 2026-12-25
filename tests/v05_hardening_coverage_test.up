@@ -6,6 +6,7 @@ import TypeChecker from src.types
 import BorrowChecker from src.borrow
 import Optimizer from src.optimizer
 import Codegen from src.codegen
+import cgtPromoteTaggedUnionPayload from src.codegen_types
 import wasmRewriteLine, wasmShouldDropDeclare from src.wasm_lower
 import NbX64Emitter from src.native_x64
 import Diag from src.diag
@@ -734,12 +735,123 @@ func main() {
     assertTrue(irB3.contains("@up_mark_shared"))
     assertTrue(irB3.contains("@up_list_elem_ptr"))
     assertTrue(irB3.contains("uitofp i64"))
-    # Direct emitPackUnion U2 -> U3 widening + nil packing coverage
+    # Direct emitPackUnion U2 -> U3 widening + nil packing + promoteTaggedUnionPayload coverage
     _ = cgB3.emitPackUnion("%u2_val", "U2", "U3")
     _ = cgB3.emitPackUnion("null", "nil", "U3")
     _ = cgB3.emitUnpackUnion("%u3_val", "bool")
     _ = cgB3.emitUnpackUnion("%u3_val", "float")
     _ = cgB3.emitUnpackUnion("%u3_val", "str")
+    cgtPromoteTaggedUnionPayload(cgB3, "%u3_val", "StrOrBox3", "%sc_id")
+    cgtPromoteTaggedUnionPayload(cgB3, "%u3_val", "int", "%sc_id")
+
+    # Monomorphized generic class override mismatch & interface mismatch diagnostics (types_stmt.up L640-710)
+    modIfSrc = """interface IModWork {
+    func calc(a: int, b: str) -> int
+}
+class BaseM {
+    func calc(a: int, b: str) -> int { return a }
+}
+class SubArity<T> : BaseM {
+    v: T
+    override func calc(a: int) -> int { return a }
+}
+class SubParam<T> : BaseM {
+    v: T
+    override func calc(a: int, b: int) -> int { return a + b }
+}
+class SubRet<T> : BaseM {
+    v: T
+    override func calc(a: int, b: str) -> str { return b }
+}
+class BadMissing<T> : IModWork {
+    v: T
+}
+class BadArityM<T> : IModWork {
+    v: T
+    func calc(a: int) -> int { return a }
+}
+class BadParamM<T> : IModWork {
+    v: T
+    func calc(a: int, b: int) -> int { return a + b }
+}
+class BadRetM<T> : IModWork {
+    v: T
+    func calc(a: int, b: str) -> str { return b }
+}
+func main() {
+    _ = SubArity<int>(1)
+    _ = SubParam<int>(1)
+    _ = SubRet<int>(1)
+    _ = BadMissing<int>(1)
+    _ = BadArityM<int>(1)
+    _ = BadParamM<int>(1)
+    _ = BadRetM<int>(1)
+}
+"""
+    dModIf = hcFrontDiags(modIfSrc, "hc_modif.up")
+    assertTrue(hcHasCode(dModIf, "E_OVERRIDE_MISMATCH"))
+    assertTrue(hcHasCode(dModIf, "E_INTERFACE_NOT_IMPLEMENTED"))
+
+    # Stdlib module type inference coverage (encoding, jsonl, csv, toml, xlsx) + opt-chain generic backtrack
+    stdInfSrc = """import encoding
+import jsonl
+import csv
+import toml
+import xlsx
+
+class OptG {
+    v: int
+    func id<T>(x: T) -> T { return x }
+}
+
+func checkStd(o: OptG?) -> int {
+    _ = encoding.utf8_valid("ok")
+    _ = encoding.utf8_len("ok")
+    _ = encoding.query_parse("a=1")
+    _ = encoding.base64_decode_bytes("YQ==")
+    _ = encoding.base64_encode("a")
+    _ = jsonl.parse("{}")
+    _ = jsonl.count("{}")
+    _ = jsonl.stringify(json.object())
+    _ = csv.parse("a,b")
+    _ = csv.stringify(json.array())
+    _ = toml.parse("a = 1")
+    _ = toml.stringify(json.object())
+    _ = xlsx.read("f")
+    _ = xlsx.sheet_names("f")
+    _ = xlsx.write(json.object())
+    _ = o?.id<int>(7)
+    _ = o?.v < 5
+    return 1
+}
+func main() { print(checkStd(nil)) }
+"""
+    _ = hcFrontDiags(stdInfSrc, "hc_stdinf.up")
+
+    # Generic associated-type projection inside generic container & optional (types_generics.up L61-84)
+    assocSrc = """interface IProducer {
+    type Item
+    func produce() -> Item
+}
+class IntProd : IProducer {
+    type Item = int
+    func produce() -> int { return 42 }
+}
+func collectItems<P: IProducer>(p: P) -> List<P.Item> {
+    out = List<P.Item>()
+    out.push(p.produce())
+    return out
+}
+func maybeItem<P: IProducer>(p: P) -> P.Item? {
+    return p.produce()
+}
+func main() {
+    pr = IntProd()
+    _ = collectItems(pr)
+    _ = maybeItem(pr)
+}
+"""
+    _ = hcFrontDiags(assocSrc, "hc_assoc.up")
 
     # generateRuntimeModule coverage
     rtSrc = "func rtAdd(a: int, b: int) -> int { s = \"rt\"; return a + b + len(s) }\n"
@@ -766,13 +878,13 @@ func f(x: List<int>=List<int>(), y: List<List<int>>=List<List<int>>(), z: List<L
     ifBadSrc = """interface IWork {
     func calc(a: int, b: str) -> int
 }
-class BadArity implements IWork {
+class BadArity : IWork {
     func calc(a: int) -> int { return a }
 }
-class BadParam implements IWork {
+class BadParam : IWork {
     func calc(a: int, b: int) -> int { return a + b }
 }
-class BadRet implements IWork {
+class BadRet : IWork {
     func calc(a: int, b: str) -> str { return b }
 }
 func main() { print(1) }
