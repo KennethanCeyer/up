@@ -58,6 +58,8 @@
 @.comp_str.36 = private unnamed_addr constant [30 x i8] c"compress.gzipCompress: failed\00", align 1
 @.comp_str.37 = private unnamed_addr constant [37 x i8] c"compress.gzipCompress: out of memory\00", align 1
 @.comp_str.38 = private unnamed_addr constant [18 x i8] c"compress.lz4: oom\00", align 1
+@.comp_str.39 = private unnamed_addr constant [61 x i8] c"compress.decompressBounded: invalid stream or limit exceeded\00", align 1
+@up_comp_tls_max_out = internal thread_local global i64 268435456, align 8
 
 ; Function Attrs: nounwind optsize uwtable(sync)
 define internal i64 @up_comp_crc32_str(ptr %0) {
@@ -744,6 +746,120 @@ define internal i64 @up_comp_deflate_str(ptr %0, i64 %1) {
 
 16:                                               ; preds = %11, %9
   %17 = phi i64 [ %14, %11 ], [ %10, %9 ]
+  ret i64 %17
+}
+
+; Function Attrs: nounwind optsize uwtable(sync)
+define internal i64 @up_comp_inflate_bounded(i64 %0, i64 %max_in) {
+  %2 = alloca %UpCompDynBuf, align 8
+  %3 = tail call ptr @up_deref(i64 %0, i32 2147483620, i32 0, i32 0)
+  call void @llvm.memset.p0.i64(ptr nonnull align 8 dereferenceable(24) %2, i8 0, i64 24, i1 false)
+  %4 = load ptr, ptr %3, align 8
+  %5 = getelementptr inbounds %UpCompUpBytes, ptr %3, i64 0, i32 1
+  %6 = load i64, ptr %5, align 8
+  %neg = icmp slt i64 %max_in, 0
+  %cl0 = select i1 %neg, i64 0, i64 %max_in
+  %gtmax = icmp ugt i64 %cl0, 268435456
+  %lim = select i1 %gtmax, i64 268435456, i64 %cl0
+  %prev = load i64, ptr @up_comp_tls_max_out, align 8
+  store i64 %lim, ptr @up_comp_tls_max_out, align 8
+  %7 = call i32 @up_comp_int_inflate_raw_buf(ptr %4, i64 %6, ptr nonnull %2, ptr null)
+  store i64 %prev, ptr @up_comp_tls_max_out, align 8
+  %8 = icmp eq i32 %7, 0
+  %9 = load ptr, ptr %2, align 8
+  br i1 %8, label %10, label %12
+
+10:
+  tail call void @free(ptr %9)
+  tail call void @up_throw_code_msg(i64 400, ptr nonnull @.comp_str.39, i32 0, i32 0)
+  %11 = tail call i64 @up_bytes_alloc(i64 0)
+  br label %16
+
+12:
+  %13 = getelementptr inbounds %UpCompDynBuf, ptr %2, i64 0, i32 1
+  %14 = load i64, ptr %13, align 8
+  %15 = tail call i64 @up_comp_int_bytes_from_buf(ptr %9, i64 %14)
+  tail call void @free(ptr %9)
+  br label %16
+
+16:
+  %17 = phi i64 [ %15, %12 ], [ %11, %10 ]
+  ret i64 %17
+}
+
+; Function Attrs: nounwind optsize uwtable(sync)
+define internal i64 @up_comp_zlib_decompress_bounded(i64 %0, i64 %max_in) {
+  %2 = alloca %UpCompDynBuf, align 8
+  %3 = tail call ptr @up_deref(i64 %0, i32 2147483620, i32 0, i32 0)
+  call void @llvm.memset.p0.i64(ptr nonnull align 8 dereferenceable(24) %2, i8 0, i64 24, i1 false)
+  %4 = load ptr, ptr %3, align 8
+  %5 = getelementptr inbounds %UpCompUpBytes, ptr %3, i64 0, i32 1
+  %6 = load i64, ptr %5, align 8
+  %neg = icmp slt i64 %max_in, 0
+  %cl0 = select i1 %neg, i64 0, i64 %max_in
+  %gtmax = icmp ugt i64 %cl0, 268435456
+  %lim = select i1 %gtmax, i64 268435456, i64 %cl0
+  %prev = load i64, ptr @up_comp_tls_max_out, align 8
+  store i64 %lim, ptr @up_comp_tls_max_out, align 8
+  %7 = call i32 @up_comp_int_zlib_decompress_raw(ptr %4, i64 %6, ptr nonnull %2)
+  store i64 %prev, ptr @up_comp_tls_max_out, align 8
+  %8 = icmp eq i32 %7, 0
+  %9 = load ptr, ptr %2, align 8
+  br i1 %8, label %10, label %12
+
+10:
+  tail call void @free(ptr %9)
+  tail call void @up_throw_code_msg(i64 400, ptr nonnull @.comp_str.39, i32 0, i32 0)
+  %11 = tail call i64 @up_bytes_alloc(i64 0)
+  br label %16
+
+12:
+  %13 = getelementptr inbounds %UpCompDynBuf, ptr %2, i64 0, i32 1
+  %14 = load i64, ptr %13, align 8
+  %15 = tail call i64 @up_comp_int_bytes_from_buf(ptr %9, i64 %14)
+  tail call void @free(ptr %9)
+  br label %16
+
+16:
+  %17 = phi i64 [ %15, %12 ], [ %11, %10 ]
+  ret i64 %17
+}
+
+; Function Attrs: nounwind optsize uwtable(sync)
+define internal i64 @up_comp_gzip_decompress_bounded(i64 %0, i64 %max_in) {
+  %2 = alloca %UpCompDynBuf, align 8
+  %3 = tail call ptr @up_deref(i64 %0, i32 2147483620, i32 0, i32 0)
+  call void @llvm.memset.p0.i64(ptr nonnull align 8 dereferenceable(24) %2, i8 0, i64 24, i1 false)
+  %4 = load ptr, ptr %3, align 8
+  %5 = getelementptr inbounds %UpCompUpBytes, ptr %3, i64 0, i32 1
+  %6 = load i64, ptr %5, align 8
+  %neg = icmp slt i64 %max_in, 0
+  %cl0 = select i1 %neg, i64 0, i64 %max_in
+  %gtmax = icmp ugt i64 %cl0, 268435456
+  %lim = select i1 %gtmax, i64 268435456, i64 %cl0
+  %prev = load i64, ptr @up_comp_tls_max_out, align 8
+  store i64 %lim, ptr @up_comp_tls_max_out, align 8
+  %7 = call i32 @up_comp_int_gzip_decompress_raw(ptr %4, i64 %6, ptr nonnull %2)
+  store i64 %prev, ptr @up_comp_tls_max_out, align 8
+  %8 = icmp eq i32 %7, 0
+  %9 = load ptr, ptr %2, align 8
+  br i1 %8, label %10, label %12
+
+10:
+  tail call void @free(ptr %9)
+  tail call void @up_throw_code_msg(i64 400, ptr nonnull @.comp_str.39, i32 0, i32 0)
+  %11 = tail call i64 @up_bytes_alloc(i64 0)
+  br label %16
+
+12:
+  %13 = getelementptr inbounds %UpCompDynBuf, ptr %2, i64 0, i32 1
+  %14 = load i64, ptr %13, align 8
+  %15 = tail call i64 @up_comp_int_bytes_from_buf(ptr %9, i64 %14)
+  tail call void @free(ptr %9)
+  br label %16
+
+16:
+  %17 = phi i64 [ %15, %12 ], [ %11, %10 ]
   ret i64 %17
 }
 
@@ -3588,7 +3704,8 @@ define internal i64 @up_comp_rle_decode(i64 %0) {
 
 ; Function Attrs: nounwind optsize uwtable(sync)
 define internal i32 @up_comp_int_db_reserve(ptr nocapture %0, i64 %1) unnamed_addr {
-  %too_big_arg = icmp ugt i64 %1, 268435456
+  %cap = load i64, ptr @up_comp_tls_max_out, align 8
+  %too_big_arg = icmp ugt i64 %1, %cap
   br i1 %too_big_arg, label %cap_fail, label %chk_sum
 
 cap_fail:
@@ -3599,7 +3716,7 @@ chk_sum:
   %4 = load i64, ptr %3, align 8
   %5 = add i64 %4, %1
   %wrap_sum = icmp ult i64 %5, %4
-  %over_cap = icmp ugt i64 %5, 268435456
+  %over_cap = icmp ugt i64 %5, %cap
   %bad_sum = or i1 %wrap_sum, %over_cap
   br i1 %bad_sum, label %cap_fail, label %ok_sum
 

@@ -1,0 +1,322 @@
+# Comprehensive v0.5.3 spec & stdlib tests:
+# - Unary `+x` (int, float, chained, match pattern, enum value, leaf32 expressions)
+# - Block-level `@c.extern(lib = ...) { ... }` with visibility modifiers, sibling annotations, and per-function `sym` overrides
+# - Single-backtick template interpolation (escaped quotes, quote fill char in format spec, ternary, nested backtick)
+# - Lexer strictness: reject `1e_5` / `1e+_5` leading exponent underscore
+# - `List<byte>.sort(cmp)` (i8 comparator thunk codegen fix)
+# - `crypto.hmacSha1Bytes`, `crypto.hmacSha1HexBytes` (RFC 2202 test vectors)
+# - `crypto.hkdfSha256` (RFC 5869 test vector 1)
+# - `file.copyDir` (recursive files/subdirs, symlink preservation, self-containment guard, missing src)
+# - `process.runEnv`, `process.spawnEnv`, `process.runInherit`, `process.spawnDetached` (direct argv + env isolation)
+# - `encoding.utf8Sanitize` (valid ASCII/UTF-8 fast path + invalid sequences -> U+FFFD)
+# - `compress.inflateBounded`, `compress.zlibDecompressBounded`, `compress.gzipDecompressBounded`
+# - `http.requestTls` (invalid CA/cert/key fail-closed behavior)
+# - `json.escape` (inner JSON escaping without surrounding quotes)
+# - `strings.utf8Prev`, `strings.utf8Next`, `strings.displayWidth`, `strings.truncateWidth`
+# - `bytes.fromPtr`, `file.writePtr` (zero-boilerplate C FFI buffer bridging)
+
+import crypto
+import bytes
+import file
+import os
+import process
+import encoding
+import compress
+import http
+import json
+import strings
+import c
+import lexFileWithDiags from lexer
+
+const V053_LIBC = "libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib|ucrtbase.dll|msvcrt.dll"
+
+@c.extern(lib = V053_LIBC) {
+    pub func abs(x: int) -> int
+    @c.extern(sym = "strlen")
+    func v053StrLen(s: str) -> int
+}
+
+enum V053PosEnum {
+    One = +1,
+    Two,
+    Ten = +10
+}
+
+func v053LeafInt(x: int) -> int {
+    return +x + (+5)
+}
+
+func v053LeafFloat(x: float) -> float {
+    return +x + (+1.5)
+}
+
+test "v0.5.3 unary plus across expressions, enums, match patterns, and leaf helpers" {
+    a = +42
+    b = +(-7)
+    cf = +3.5
+    d = +(+10)
+    assertEq(a, 42)
+    assertEq(b, -7)
+    assertTrue(cf > 3.49 && cf < 3.51)
+    assertEq(d, 10)
+    x = 123
+    assertEq(+x, 123)
+    f = 2.25
+    assertTrue(+f == 2.25)
+    assertEq(int(V053PosEnum.One), 1)
+    assertEq(int(V053PosEnum.Two), 2)
+    assertEq(int(V053PosEnum.Ten), 10)
+    assertEq(v053LeafInt(7), 12)
+    assertTrue(v053LeafFloat(2.0) > 3.49 && v053LeafFloat(2.0) < 3.51)
+
+    mres = match 1 {
+        +1 => "pos-one",
+        -1 => "neg-one",
+        _ => "other"
+    }
+    assertEq(mres, "pos-one")
+}
+
+test "v0.5.3 block @c.extern with pub func and per-function sym override" {
+    assertEq(abs(-99), 99)
+    assertEq(abs(15), 15)
+    assertEq(v053StrLen("hello world"), 11)
+    assertEq(v053StrLen(""), 0)
+}
+
+test "v0.5.3 single-backtick template interpolation edge cases and lexer 1e_5 rejection" {
+    s = `val={"a\"b"}`
+    assertEq(s, "val=a\"b")
+    s2 = `esc={{ok}} and {"x\\y"}`
+    assertEq(s2, "esc={ok} and x\\y")
+    s3 = `pad={7:'<4}`
+    assertEq(s3, "pad=7'''")
+    s4 = `pad2={7:"<4}`
+    assertEq(s4, "pad2=7\"\"\"")
+    flag = true
+    s5 = `tern={flag ? "yes" : "no"}`
+    assertEq(s5, "tern=yes")
+    s6 = `nest={`hi`}`
+    assertEq(s6, "nest=hi")
+
+    lrBad = lexFileWithDiags("x = 1e_5\n", "exp_u.up", 1, 1, 0)
+    assertTrue(len(lrBad.diags) > 0)
+    lrBad2 = lexFileWithDiags("x = 1e+_5\n", "exp_u2.up", 1, 1, 0)
+    assertTrue(len(lrBad2.diags) > 0)
+    lrOk = lexFileWithDiags("x = 1e1_0\n", "exp_ok.up", 1, 1, 0)
+    assertEq(len(lrOk.diags), 0)
+}
+
+test "v0.5.3 List<byte>.sort with custom comparator" {
+    bs = [byte(5), byte(1), byte(4), byte(2), byte(3)]
+    bs.sort((a: byte, b: byte) => int(b) - int(a))
+    assertEq(int(bs[0]), 5)
+    assertEq(int(bs[1]), 4)
+    assertEq(int(bs[2]), 3)
+    assertEq(int(bs[3]), 2)
+    assertEq(int(bs[4]), 1)
+}
+
+test "v0.5.3 crypto.hmacSha1Bytes and hmacSha1HexBytes RFC 2202" {
+    k1 = bytes.alloc(20)
+    for i in range(20) { k1.set(i, 0x0b) }
+    d1 = bytes.fromStr("Hi There")
+    mac1 = crypto.hmacSha1Bytes(k1, d1)
+    assertEq(mac1.len(), 20)
+    assertEq(mac1.toHex(), "b617318655057264e28bc0b6fb378c8ef146be00")
+    assertEq(crypto.hmacSha1HexBytes(k1, d1), "b617318655057264e28bc0b6fb378c8ef146be00")
+
+    assertEq(
+        crypto.hmacSha1HexBytes(bytes.fromStr("Jefe"), bytes.fromStr("what do ya want for nothing?")),
+        "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+    )
+
+    longKey = bytes.alloc(80)
+    for i in range(80) { longKey.set(i, 0xaa) }
+    assertEq(
+        crypto.hmacSha1HexBytes(longKey, bytes.fromStr("Test Using Larger Than Block-Size Key - Hash Key First")),
+        "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+    )
+}
+
+test "v0.5.3 crypto.hkdfSha256 RFC 5869 Test Case 1" {
+    ikm = bytes.fromHex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+    salt = bytes.fromHex("000102030405060708090a0b0c")
+    info = bytes.fromHex("f0f1f2f3f4f5f6f7f8f9")
+    okm = crypto.hkdfSha256(ikm, salt, info, 42)
+    assertEq(okm.len(), 42)
+    assertEq(okm.toHex(), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+
+    okm2 = crypto.hkdfSha256(ikm, bytes.alloc(0), bytes.alloc(0), 16)
+    assertEq(okm2.len(), 16)
+    assertEq(crypto.hkdfSha256(ikm, salt, info, 0).len(), 0)
+    assertEq(crypto.hkdfSha256(ikm, salt, info, 9000).len(), 0)
+}
+
+test "v0.5.3 file.copyDir recursive copy and self-containment guard" {
+    base = file.tempDir() + "/up_v053_copydir_" + str(os.pid())
+    src = base + "/src"
+    dst = base + "/dst"
+    _ = file.removeAll(base)
+    assertTrue(file.mkdirAll(src + "/sub/deep"))
+    _ = file.writeAll(src + "/root.txt", "root-data")
+    _ = file.writeAll(src + "/sub/mid.txt", "mid-data")
+    _ = file.writeAll(src + "/sub/deep/leaf.txt", "leaf-data")
+
+    assertTrue(file.copyDir(src, dst))
+    assertEq(file.readAll(dst + "/root.txt"), "root-data")
+    assertEq(file.readAll(dst + "/sub/mid.txt"), "mid-data")
+    assertEq(file.readAll(dst + "/sub/deep/leaf.txt"), "leaf-data")
+    # Self / descendant destination must be rejected
+    assertFalse(file.copyDir(src, src))
+    assertFalse(file.copyDir(src, src + "/nested_dst"))
+    assertFalse(file.copyDir(base + "/does_not_exist", dst + "_bad"))
+    _ = file.removeAll(base)
+}
+
+test "v0.5.3 process.runEnv, spawnEnv, runInherit, and spawnDetached" {
+    envMap = Map<str, str>()
+    envMap["UP_V053_ENV_KEY"] = "hello_v053"
+    assertFalse(os.hasEnv("UP_V053_ENV_KEY"))
+
+    argv = ["sh", "-c", "printf '%s' \"$UP_V053_ENV_KEY\""]
+    okArgv = ["sh", "-c", "exit 0"]
+    failArgv = ["sh", "-c", "exit 7"]
+    if os.platform() == "windows" {
+        argv = ["cmd.exe", "/d", "/c", "echo %UP_V053_ENV_KEY%"]
+        okArgv = ["cmd.exe", "/d", "/c", "exit /b 0"]
+        failArgv = ["cmd.exe", "/d", "/c", "exit /b 7"]
+    }
+    res = process.runEnv(argv, "", envMap, "", 10000)
+    assertEq(res.code(), 0)
+    assertTrue(res.stdout().trim().contains("hello_v053"))
+    assertFalse(os.hasEnv("UP_V053_ENV_KEY"))
+
+    cp = process.spawnEnv(argv, "", envMap)
+    cp.closeStdin()
+    out = cp.read(4096)
+    rc = cp.wait()
+    cp.close()
+    assertEq(rc, 0)
+    assertTrue(out.trim().contains("hello_v053"))
+    assertFalse(os.hasEnv("UP_V053_ENV_KEY"))
+
+    # runInherit without and with env
+    assertEq(process.runInherit(okArgv), 0)
+    assertEq(process.runInherit(failArgv, ""), 7)
+    assertEq(process.runInherit(okArgv, "", envMap), 0)
+    assertFalse(os.hasEnv("UP_V053_ENV_KEY"))
+
+    # spawnDetached without and with env
+    dpid1 = process.spawnDetached(okArgv)
+    assertTrue(dpid1 > 0)
+    dpid2 = process.spawnDetached(okArgv, "", envMap)
+    assertTrue(dpid2 > 0)
+    assertFalse(os.hasEnv("UP_V053_ENV_KEY"))
+}
+
+test "v0.5.3 encoding.utf8Sanitize" {
+    assertEq(encoding.utf8Sanitize(""), "")
+    assertEq(encoding.utf8Sanitize("hello world 123"), "hello world 123")
+    assertEq(encoding.utf8Sanitize("한글 🚀 café"), "한글 🚀 café")
+    b = bytes.alloc(6)
+    b.set(0, 65)
+    b.set(1, 255)
+    b.set(2, 66)
+    b.set(3, 195)
+    b.set(4, 40)
+    b.set(5, 67)
+    bad = b.toStr()
+    assertFalse(encoding.utf8Valid(bad))
+    clean = encoding.utf8Sanitize(bad)
+    assertTrue(encoding.utf8Valid(clean))
+    assertTrue(clean.startsWith("A"))
+    assertTrue(clean.contains("B"))
+    assertTrue(clean.endsWith("(C"))
+}
+
+test "v0.5.3 compress bounded decompression (inflate, zlib, gzip)" {
+    payload = bytes.fromStr("AAAA".repeat(250))
+    rawDef = compress.deflateBytes(payload, 6)
+    zlibDef = compress.zlibCompressBytes(payload, 6)
+    gzipDef = compress.gzipCompressBytes(payload, 6)
+
+    assertEq(compress.inflateBounded(rawDef, 1000).len(), 1000)
+    assertEq(compress.zlibDecompressBounded(zlibDef, 1000).len(), 1000)
+    assertEq(compress.gzipDecompressBounded(gzipDef, 1000).len(), 1000)
+
+    threw1 = false
+    try { _ = compress.inflateBounded(rawDef, 100) } catch e { threw1 = true }
+    assertTrue(threw1)
+
+    threw2 = false
+    try { _ = compress.zlibDecompressBounded(zlibDef, 100) } catch e { threw2 = true }
+    assertTrue(threw2)
+
+    threw3 = false
+    try { _ = compress.gzipDecompressBounded(gzipDef, 100) } catch e { threw3 = true }
+    assertTrue(threw3)
+
+    assertEq(compress.zlibDecompress(zlibDef).len(), 1000)
+}
+
+test "v0.5.3 http.requestTls invalid CA path fails closed" {
+    hdrs = Map<str, str>()
+    res = http.requestTls("GET", "https://127.0.0.1:1/", hdrs, "", 500, "/nonexistent/ca.pem", "", "")
+    assertEq(res.status(), 0)
+}
+
+test "v0.5.3 json.escape" {
+    assertEq(json.escape(""), "")
+    assertEq(json.escape("hello"), "hello")
+    assertEq(json.escape("a\"b\\c\n\t"), "a\\\"b\\\\c\\n\\t")
+    q = json.quote("line1\n\"quoted\"\\end")
+    assertEq(json.escape("line1\n\"quoted\"\\end"), q.slice(1, len(q) - 1))
+}
+
+test "v0.5.3 strings UTF-8 stepping, displayWidth, and truncateWidth" {
+    s = "A한🚀B"
+    assertEq(strings.utf8Next(s, 0), 1)
+    assertEq(strings.utf8Next(s, 1), 4)
+    assertEq(strings.utf8Next(s, 4), 8)
+    assertEq(strings.utf8Next(s, 8), 9)
+    assertEq(strings.utf8Next(s, 9), 9)
+
+    assertEq(strings.utf8Prev(s, 9), 8)
+    assertEq(strings.utf8Prev(s, 8), 4)
+    assertEq(strings.utf8Prev(s, 4), 1)
+    assertEq(strings.utf8Prev(s, 1), 0)
+    assertEq(strings.utf8Prev(s, 0), 0)
+
+    # A(1) + 한(2) + 🚀(2) + B(1) = 6
+    assertEq(strings.displayWidth(s), 6)
+    assertEq(strings.displayWidth(""), 0)
+    assertEq(strings.truncateWidth(s, 0), "")
+    assertEq(strings.truncateWidth(s, 1), "A")
+    assertEq(strings.truncateWidth(s, 2), "A")
+    assertEq(strings.truncateWidth(s, 3), "A한")
+    assertEq(strings.truncateWidth(s, 5), "A한🚀")
+    assertEq(strings.truncateWidth(s, 10), s)
+}
+
+test "v0.5.3 bytes.fromPtr and file.writePtr" {
+    mem = c.alloc(5)
+    mem.writeU8(0, b'H')
+    mem.writeU8(1, b'e')
+    mem.writeU8(2, b'l')
+    mem.writeU8(3, b'l')
+    mem.writeU8(4, b'o')
+    b = bytes.fromPtr(mem.ptr(), 5)
+    assertEq(b.len(), 5)
+    assertEq(b.toStr(), "Hello")
+    assertEq(bytes.fromPtr(c.null(), 5).len(), 0)
+    assertEq(bytes.fromPtr(mem.ptr(), 0).len(), 0)
+
+    outPath = file.tempDir() + "/up_v053_writeptr_" + str(os.pid()) + ".bin"
+    _ = file.remove(outPath)
+    w = file.writePtr(outPath, mem.ptr(), 5)
+    assertEq(w, 5)
+    assertEq(file.readBytes(outPath).toStr(), "Hello")
+    assertEq(file.writePtr(outPath, c.null(), 5), -1)
+    _ = file.remove(outPath)
+}

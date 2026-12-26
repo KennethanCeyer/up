@@ -179,6 +179,90 @@ func rtStringsCharWidth(cp: int) -> int {
     return 1
 }
 
+## Return the byte offset of the UTF-8 character immediately preceding `pos` in `s`.
+@rt.export(sym = "up_strings_utf8_prev")
+func rtStringsUtf8Prev(s: str, pos: int) -> int {
+    n = len(s)
+    if pos <= 0 || n == 0 { return 0 }
+    p = pos
+    if p > n { p = n }
+    p -= 1
+    sp = s.readN(0, n)
+    steps = 0
+    while p > 0 && steps < 3 && (sp.byteAt(p) & 192) == 128 {
+        p -= 1
+        steps += 1
+    }
+    return p
+}
+
+## Return the byte offset of the UTF-8 character immediately following `pos` in `s`.
+@rt.export(sym = "up_strings_utf8_next")
+func rtStringsUtf8Next(s: str, pos: int) -> int {
+    n = len(s)
+    if pos < 0 { return 0 }
+    if pos >= n { return n }
+    sp = s.readN(0, n)
+    b0 = sp.byteAt(pos)
+    step = rtStringsUtf8ByteLen(b0)
+    nxt = pos + step
+    if nxt > n { nxt = n }
+    return nxt
+}
+
+## Return the total terminal display column width of UTF-8 string `s`.
+@rt.export(sym = "up_strings_display_width")
+func rtStringsDisplayWidth(s: str) -> int {
+    n = len(s)
+    if n == 0 { return 0 }
+    sp = s.readN(0, n)
+    i = 0
+    total = 0
+    while i < n {
+        b0 = sp.byteAt(i)
+        if b0 < 128 {
+            total += rtStringsCharWidth(b0)
+            i += 1
+        } else {
+            cp = rtStrCodepointAt(s, i)
+            total += rtStringsCharWidth(cp)
+            step = rtStringsUtf8ByteLen(b0)
+            i += step
+        }
+    }
+    return total
+}
+
+## Truncate UTF-8 string `s` to the longest prefix whose terminal display width is `<= maxCols`.
+@rt.export(sym = "up_strings_truncate_width")
+func rtStringsTruncateWidth(s: str, maxCols: int) -> str {
+    if maxCols <= 0 { return "" }
+    n = len(s)
+    if n == 0 { return "" }
+    sp = s.readN(0, n)
+    i = 0
+    cols = 0
+    while i < n {
+        b0 = sp.byteAt(i)
+        step = 1
+        w = 0
+        if b0 < 128 {
+            w = rtStringsCharWidth(b0)
+        } else {
+            cp = rtStrCodepointAt(s, i)
+            w = rtStringsCharWidth(cp)
+            step = rtStringsUtf8ByteLen(b0)
+            if i + step > n { step = n - i }
+        }
+        if cols + w > maxCols {
+            return s.slice(0, i)
+        }
+        cols += w
+        i += step
+    }
+    return s
+}
+
 ## Compute the Levenshtein edit distance between strings `a` and `b`.
 @rt.export(sym = "up_strings_levenshtein")
 func rtStringsLevenshtein(a: str, b: str) -> int {
@@ -541,4 +625,91 @@ func rtFormatSpecFloat(v: float, spec: str) -> str {
     full = prefix + body
     if align == 0 { align = 2 }
     return rtFmtApplyAlign(full, fillB, align, width)
+}
+
+## Sanitize a string to valid UTF-8, replacing invalid byte sequences with U+FFFD (zero-copy fast path if already valid).
+@rt.export(sym = "up_enc_utf8_sanitize")
+func rtEncUtf8Sanitize(s: str) -> str {
+    n = len(s)
+    if n == 0 { return s }
+    sp = s.readN(0, n)
+    i = 0
+    valid = true
+    while i < n {
+        b0 = sp.byteAt(i)
+        if b0 < 128 {
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+            b1 = sp.byteAt(i + 1)
+            if (b1 & 192) == 128 { i += 2 } else { valid = false; break }
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+            b1 = sp.byteAt(i + 1)
+            b2 = sp.byteAt(i + 2)
+            ok3 = (b1 & 192) == 128 && (b2 & 192) == 128
+            if ok3 && b0 == 224 && b1 < 160 { ok3 = false }
+            if ok3 && b0 == 237 && b1 >= 160 { ok3 = false }
+            if ok3 { i += 3 } else { valid = false; break }
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+            b1 = sp.byteAt(i + 1)
+            b2 = sp.byteAt(i + 2)
+            b3 = sp.byteAt(i + 3)
+            ok4 = (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128
+            if ok4 && b0 == 240 && b1 < 144 { ok4 = false }
+            if ok4 && b0 == 244 && b1 > 143 { ok4 = false }
+            if ok4 { i += 4 } else { valid = false; break }
+        } else {
+            valid = false
+            break
+        }
+    }
+    if valid { return s }
+    sb = StrBuf()
+    if i > 0 { sb.append(s.slice(0, i)) }
+    while i < n {
+        b0 = sp.byteAt(i)
+        if b0 < 128 {
+            sb.appendByte(byte(b0))
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < n && (sp.byteAt(i + 1) & 192) == 128 {
+            sb.appendByte(byte(b0))
+            sb.appendByte(byte(sp.byteAt(i + 1)))
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+            b1 = sp.byteAt(i + 1)
+            b2 = sp.byteAt(i + 2)
+            ok3 = (b1 & 192) == 128 && (b2 & 192) == 128
+            if ok3 && b0 == 224 && b1 < 160 { ok3 = false }
+            if ok3 && b0 == 237 && b1 >= 160 { ok3 = false }
+            if ok3 {
+                sb.appendByte(byte(b0))
+                sb.appendByte(byte(b1))
+                sb.appendByte(byte(b2))
+                i += 3
+            } else {
+                sb.appendByte(byte(239)); sb.appendByte(byte(191)); sb.appendByte(byte(189))
+                i += 1
+            }
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+            b1 = sp.byteAt(i + 1)
+            b2 = sp.byteAt(i + 2)
+            b3 = sp.byteAt(i + 3)
+            ok4 = (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128
+            if ok4 && b0 == 240 && b1 < 144 { ok4 = false }
+            if ok4 && b0 == 244 && b1 > 143 { ok4 = false }
+            if ok4 {
+                sb.appendByte(byte(b0))
+                sb.appendByte(byte(b1))
+                sb.appendByte(byte(b2))
+                sb.appendByte(byte(b3))
+                i += 4
+            } else {
+                sb.appendByte(byte(239)); sb.appendByte(byte(191)); sb.appendByte(byte(189))
+                i += 1
+            }
+        } else {
+            sb.appendByte(byte(239)); sb.appendByte(byte(191)); sb.appendByte(byte(189))
+            i += 1
+        }
+    }
+    return sb.str()
 }

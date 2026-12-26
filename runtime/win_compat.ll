@@ -2951,3 +2951,97 @@ define i32 @setpgid(i32 %pid, i32 %pgid) {
 entry:
   ret i32 0
 }
+
+define i32 @up_win_proc_spawn_inherit_raw(ptr %argv_arr, ptr %cwd) {
+entry:
+  %si = alloca [104 x i8], align 8
+  br label %z_si
+z_si:
+  %zi = phi i64 [ 0, %entry ], [ %nzi, %z_step ]
+  %zd = icmp uge i64 %zi, 13
+  br i1 %zd, label %si_done, label %z_step
+z_step:
+  %zp = getelementptr i64, ptr %si, i64 %zi
+  store i64 0, ptr %zp
+  %nzi = add i64 %zi, 1
+  br label %z_si
+si_done:
+  store i32 104, ptr %si
+  %pi = alloca [24 x i8], align 8
+  store i64 0, ptr %pi
+  %pi8 = getelementptr i8, ptr %pi, i64 8
+  store i64 0, ptr %pi8
+  %pi16 = getelementptr i8, ptr %pi, i64 16
+  store i64 0, ptr %pi16
+  %cmd = call ptr @up_win_build_cmdline(ptr %argv_arr)
+  %has_cw = icmp ne ptr %cwd, null
+  br i1 %has_cw, label %chk_cw, label %do_cp
+chk_cw:
+  %cw0 = load i8, ptr %cwd
+  %cwnz = icmp ne i8 %cw0, 0
+  %cw_arg = select i1 %cwnz, ptr %cwd, ptr null
+  br label %do_cp
+do_cp:
+  %cwd_use = phi ptr [ null, %si_done ], [ %cw_arg, %chk_cw ]
+  %ok = call i32 @CreateProcessA(ptr null, ptr %cmd, ptr null, ptr null, i32 1, i32 0, ptr null, ptr %cwd_use, ptr %si, ptr %pi)
+  call void @free(ptr %cmd)
+  %good = icmp ne i32 %ok, 0
+  br i1 %good, label %cp_ok, label %cp_fail
+cp_ok:
+  %hproc = load ptr, ptr %pi
+  %hthr = load ptr, ptr %pi8
+  %pid = load i32, ptr %pi16
+  %clt = call i32 @CloseHandle(ptr %hthr)
+  call void @up_win_proc_reg(i32 %pid, ptr %hproc)
+  ret i32 %pid
+cp_fail:
+  ret i32 -1
+}
+
+define i64 @up_win_proc_spawn_detached_raw(ptr %argv_arr, ptr %cwd) {
+entry:
+  %si = alloca [104 x i8], align 8
+  br label %z_si
+z_si:
+  %zi = phi i64 [ 0, %entry ], [ %nzi, %z_step ]
+  %zd = icmp uge i64 %zi, 13
+  br i1 %zd, label %si_done, label %z_step
+z_step:
+  %zp = getelementptr i64, ptr %si, i64 %zi
+  store i64 0, ptr %zp
+  %nzi = add i64 %zi, 1
+  br label %z_si
+si_done:
+  store i32 104, ptr %si
+  %pi = alloca [24 x i8], align 8
+  store i64 0, ptr %pi
+  %pi8 = getelementptr i8, ptr %pi, i64 8
+  store i64 0, ptr %pi8
+  %pi16 = getelementptr i8, ptr %pi, i64 16
+  store i64 0, ptr %pi16
+  %cmd = call ptr @up_win_build_cmdline(ptr %argv_arr)
+  %has_cw = icmp ne ptr %cwd, null
+  br i1 %has_cw, label %chk_cw, label %do_cp
+chk_cw:
+  %cw0 = load i8, ptr %cwd
+  %cwnz = icmp ne i8 %cw0, 0
+  %cw_arg = select i1 %cwnz, ptr %cwd, ptr null
+  br label %do_cp
+do_cp:
+  %cwd_use = phi ptr [ null, %si_done ], [ %cw_arg, %chk_cw ]
+  ; 520 = DETACHED_PROCESS (0x08) | CREATE_NEW_PROCESS_GROUP (0x200)
+  %ok = call i32 @CreateProcessA(ptr null, ptr %cmd, ptr null, ptr null, i32 0, i32 520, ptr null, ptr %cwd_use, ptr %si, ptr %pi)
+  call void @free(ptr %cmd)
+  %good = icmp ne i32 %ok, 0
+  br i1 %good, label %cp_ok, label %cp_fail
+cp_ok:
+  %hproc = load ptr, ptr %pi
+  %hthr = load ptr, ptr %pi8
+  %pid = load i32, ptr %pi16
+  %clt = call i32 @CloseHandle(ptr %hthr)
+  %clp = call i32 @CloseHandle(ptr %hproc)
+  %pid64 = zext i32 %pid to i64
+  ret i64 %pid64
+cp_fail:
+  ret i64 -1
+}

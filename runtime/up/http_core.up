@@ -39,7 +39,9 @@ func rtHttpOpenSsl() -> DynLib {
         "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
         "libssl.3.dylib",
         "libssl.dylib",
-        "libssl-3-x64.dll"
+        "libssl-3-x64.dll",
+        "libssl-3-arm64.dll",
+        "libssl-3.dll"
     ]
     for i in range(len(cands)) {
         dl = dynlib.open(cands[i])
@@ -140,7 +142,7 @@ func rtHttpParseStrictPort(ps: str) -> int {
     return val
 }
 
-func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int) -> HttpResponse {
+func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int, caCertPath: str, clientCertPath: str, clientKeyPath: str) -> HttpResponse {
     isHttps = false
     rest = url
     lowUrl = url.toLower()
@@ -230,7 +232,7 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         req.append(hv)
         req.append("\r\n")
     }
-    if !hasUa { req.append("User-Agent: up-http/0.5.2\r\n") }
+    if !hasUa { req.append("User-Agent: up-http/0.5.3\r\n") }
     if !hasCl && !hasTe && (len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
         req.append("Content-Length: ")
         req.append(str(len(body)))
@@ -265,6 +267,11 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
         fCtxNew = dl.sym("SSL_CTX_new")
         fCtxFree = dl.sym("SSL_CTX_free")
         fCtxDefPaths = dl.sym("SSL_CTX_set_default_verify_paths")
+        fCtxLoadVerify = dl.sym("SSL_CTX_load_verify_locations")
+        fCtxUseCertChain = dl.sym("SSL_CTX_use_certificate_chain_file")
+        fCtxUseCertFile = dl.sym("SSL_CTX_use_certificate_file")
+        fCtxUseKeyFile = dl.sym("SSL_CTX_use_PrivateKey_file")
+        fCtxCheckKey = dl.sym("SSL_CTX_check_private_key")
         fCtxSetVerify = dl.sym("SSL_CTX_set_verify")
         fSslNew = dl.sym("SSL_new")
         fSslFree = dl.sym("SSL_free")
@@ -288,11 +295,53 @@ func rtHttpExchangeOnce(method: str, url: str, headers: Map<str, str>, body: str
             _ = net.closeFd(fd)
             return http.makeResponse(0, bytes.alloc(0), "")
         }
-        if rtSextI32(dl.call1(fCtxDefPaths, ctx)) != 1 {
+        caOk = false
+        if caCertPath != "" {
+            if fCtxLoadVerify != 0 {
+                caOk = rtSextI32(dl.call3(fCtxLoadVerify, ctx, int(c.cstr(caCertPath)), 0)) == 1
+            }
+        } else {
+            caOk = rtSextI32(dl.call1(fCtxDefPaths, ctx)) == 1
+        }
+        if !caOk {
             if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
             dl.close()
             _ = net.closeFd(fd)
             return http.makeResponse(0, bytes.alloc(0), "")
+        }
+        if clientCertPath != "" {
+            certOk = false
+            if fCtxUseCertChain != 0 {
+                certOk = rtSextI32(dl.call2(fCtxUseCertChain, ctx, int(c.cstr(clientCertPath)))) == 1
+            } else if fCtxUseCertFile != 0 {
+                certOk = rtSextI32(dl.call3(fCtxUseCertFile, ctx, int(c.cstr(clientCertPath)), 1)) == 1
+            }
+            if !certOk {
+                if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
+                dl.close()
+                _ = net.closeFd(fd)
+                return http.makeResponse(0, bytes.alloc(0), "")
+            }
+        }
+        if clientKeyPath != "" {
+            keyOk = false
+            if fCtxUseKeyFile != 0 {
+                keyOk = rtSextI32(dl.call3(fCtxUseKeyFile, ctx, int(c.cstr(clientKeyPath)), 1)) == 1
+            }
+            if !keyOk {
+                if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
+                dl.close()
+                _ = net.closeFd(fd)
+                return http.makeResponse(0, bytes.alloc(0), "")
+            }
+            if clientCertPath != "" && fCtxCheckKey != 0 {
+                if rtSextI32(dl.call1(fCtxCheckKey, ctx)) != 1 {
+                    if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
+                    dl.close()
+                    _ = net.closeFd(fd)
+                    return http.makeResponse(0, bytes.alloc(0), "")
+                }
+            }
         }
         _ = dl.call3(fCtxSetVerify, ctx, 1, 0)
         ssl = dl.call1(fSslNew, ctx)
@@ -391,15 +440,17 @@ func rtHttpUrlOrigin(u: str) -> str {
     return u.toLower()
 }
 
-## Perform an HTTP/HTTPS request with custom headers, timeout, chunked decoding, and redirect following.
-@rt.export(sym = "up_http_request")
-func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int) -> HttpResponse {
+## Perform an HTTP/HTTPS request with optional custom CA bundle and mTLS client cert/key.
+@rt.export(sym = "up_http_request_tls")
+func rtHttpRequestTls(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int, caCertPath: str, clientCertPath: str, clientKeyPath: str) -> HttpResponse {
     curUrl = url
     curMethod = method
     curBody = body
     curHeaders = headers
+    curClientCert = clientCertPath
+    curClientKey = clientKeyPath
     for hop in range(6) {
-        res = rtHttpExchangeOnce(curMethod, curUrl, curHeaders, curBody, timeoutMs)
+        res = rtHttpExchangeOnceTls(curMethod, curUrl, curHeaders, curBody, timeoutMs, caCertPath, curClientCert, curClientKey)
         st = res.status()
         if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && hop < 5 {
             loc = res.header("location")
@@ -430,6 +481,8 @@ func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, tim
                 return res
             }
             if rtHttpUrlOrigin(curUrl) != prevOrigin {
+                curClientCert = ""
+                curClientKey = ""
                 safeH = Map<str, str>()
                 hks = curHeaders.keys()
                 for hi in range(len(hks)) {
@@ -460,4 +513,10 @@ func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, tim
         return res
     }
     return http.makeResponse(0, bytes.alloc(0), "")
+}
+
+## Perform an HTTP/HTTPS request with custom headers, timeout, chunked decoding, and redirect following.
+@rt.export(sym = "up_http_request")
+func rtHttpRequest(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int) -> HttpResponse {
+    return rtHttpRequestTls(method, url, headers, body, timeoutMs, "", "", "")
 }

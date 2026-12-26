@@ -2214,6 +2214,138 @@ declare i32 @kill(i32, i32)
 declare i32 @waitpid(i32, ptr, i32)
 declare i32 @poll(ptr, i64, i32)
 declare void @_exit(i32) noreturn
+declare i32 @unsetenv(ptr)
+declare i32 @setsid()
+@.std_devnull = private unnamed_addr constant [10 x i8] c"/dev/null\00", align 1
+@up_proc_env_spin = internal global i32 0, align 4
+
+define internal void @up_proc_env_lock() {
+entry:
+  br label %spin
+spin:
+  %cx = cmpxchg ptr @up_proc_env_spin, i32 0, i32 1 acquire monotonic
+  %ok = extractvalue { i32, i1 } %cx, 1
+  br i1 %ok, label %done, label %yield
+yield:
+  %yr = call i32 @sched_yield()
+  br label %spin
+done:
+  ret void
+}
+
+define internal void @up_proc_env_unlock() {
+entry:
+  store atomic i32 0, ptr @up_proc_env_spin release, align 4
+  ret void
+}
+
+define internal ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_out) {
+entry:
+  store i64 0, ptr %cnt_out
+  %has_k = icmp ne i64 %keys_h, 0
+  %has_v = icmp ne i64 %vals_h, 0
+  %both = and i1 %has_k, %has_v
+  br i1 %both, label %load_lists, label %ret_null
+ret_null:
+  ret ptr null
+load_lists:
+  %klp = call ptr @up_deref(i64 %keys_h, i32 2147483647, i32 0, i32 0)
+  %kdp = getelementptr %UpList, ptr %klp, i32 0, i32 0
+  %knp = getelementptr %UpList, ptr %klp, i32 0, i32 1
+  %kdata = load ptr, ptr %kdp
+  %kn = load i64, ptr %knp
+  %vlp = call ptr @up_deref(i64 %vals_h, i32 2147483647, i32 0, i32 0)
+  %vdp = getelementptr %UpList, ptr %vlp, i32 0, i32 0
+  %vnp = getelementptr %UpList, ptr %vlp, i32 0, i32 1
+  %vdata = load ptr, ptr %vdp
+  %vn = load i64, ptr %vnp
+  %klt = icmp slt i64 %kn, %vn
+  %n = select i1 %klt, i64 %kn, i64 %vn
+  %empty = icmp sle i64 %n, 0
+  br i1 %empty, label %ret_null, label %alloc_save
+alloc_save:
+  %nbytes = shl i64 %n, 3
+  %saved = call ptr @malloc(i64 %nbytes)
+  %oom = icmp eq ptr %saved, null
+  br i1 %oom, label %do_oom, label %loop
+do_oom:
+  call void @up_oom()
+  unreachable
+loop:
+  %i = phi i64 [ 0, %alloc_save ], [ %ni, %next ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %fin, label %body
+body:
+  %kp = getelementptr ptr, ptr %kdata, i64 %i
+  %vp = getelementptr ptr, ptr %vdata, i64 %i
+  %k = load ptr, ptr %kp
+  %v = load ptr, ptr %vp
+  %sp = getelementptr ptr, ptr %saved, i64 %i
+  %prev = call ptr @getenv(ptr %k)
+  %has_prev = icmp ne ptr %prev, null
+  br i1 %has_prev, label %copy_prev, label %store_null
+copy_prev:
+  %plen = call i64 @strlen(ptr %prev)
+  %p1 = add i64 %plen, 1
+  %pcopy = call ptr @malloc(i64 %p1)
+  %poom = icmp eq ptr %pcopy, null
+  br i1 %poom, label %do_oom, label %do_cp
+do_cp:
+  %mc = call ptr @memcpy(ptr %pcopy, ptr %prev, i64 %p1)
+  store ptr %pcopy, ptr %sp
+  br label %do_set
+store_null:
+  store ptr null, ptr %sp
+  br label %do_set
+do_set:
+  %sr = call i32 @setenv(ptr %k, ptr %v, i32 1)
+  br label %next
+next:
+  %ni = add i64 %i, 1
+  br label %loop
+fin:
+  store i64 %n, ptr %cnt_out
+  ret ptr %saved
+}
+
+define internal void @up_proc_env_restore(i64 %keys_h, ptr %saved, i64 %cnt) {
+entry:
+  %none = icmp eq ptr %saved, null
+  %le0 = icmp sle i64 %cnt, 0
+  %skip = or i1 %none, %le0
+  br i1 %skip, label %done, label %load_k
+load_k:
+  %klp = call ptr @up_deref(i64 %keys_h, i32 2147483647, i32 0, i32 0)
+  %kdp = getelementptr %UpList, ptr %klp, i32 0, i32 0
+  %kdata = load ptr, ptr %kdp
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %load_k ], [ %ni, %next ]
+  %end = icmp sge i64 %i, %cnt
+  br i1 %end, label %free_arr, label %body
+body:
+  %kp = getelementptr ptr, ptr %kdata, i64 %i
+  %k = load ptr, ptr %kp
+  %sp = getelementptr ptr, ptr %saved, i64 %i
+  %prev = load ptr, ptr %sp
+  %had = icmp ne ptr %prev, null
+  br i1 %had, label %do_rest, label %do_unset
+do_rest:
+  %sr = call i32 @setenv(ptr %k, ptr %prev, i32 1)
+  call void @free(ptr %prev)
+  br label %next
+do_unset:
+  %ur = call i32 @unsetenv(ptr %k)
+  br label %next
+next:
+  %ni = add i64 %i, 1
+  br label %loop
+free_arr:
+  call void @free(ptr %saved)
+  br label %done
+done:
+  ret void
+}
 
 @.std_mode_rb2 = private unnamed_addr constant [3 x i8] c"rb\00", align 1
 @.std_mode_wb2 = private unnamed_addr constant [3 x i8] c"wb\00", align 1
@@ -2735,6 +2867,12 @@ save_fds:
 
 define internal i64 @up_proc_run(i64 %argv_h, ptr %cwd, ptr %stdin_s, i64 %timeout_ms) {
 entry:
+  %r = tail call i64 @up_proc_run_kv(i64 %argv_h, ptr %cwd, i64 0, i64 0, ptr %stdin_s, i64 %timeout_ms)
+  ret i64 %r
+}
+
+define internal i64 @up_proc_run_kv(i64 %argv_h, ptr %cwd, i64 %keys_h, i64 %vals_h, ptr %stdin_s, i64 %timeout_ms) {
+entry:
   %lp = call ptr @up_deref(i64 %argv_h, i32 2147483647, i32 0, i32 0)
   %np = getelementptr %UpList, ptr %lp, i32 0, i32 1
   %argc = load i64, ptr %np
@@ -2746,7 +2884,24 @@ fail_early:
 do_spawn:
   %fds_out = alloca [3 x i32], align 4
   %argv_arr = call ptr @up_proc_build_argv(i64 %argv_h)
+  %has_env = icmp ne i64 %keys_h, 0
+  %cnt_p = alloca i64, align 8
+  store i64 0, ptr %cnt_p
+  br i1 %has_env, label %env_lock_blk, label %do_spawn_call
+env_lock_blk:
+  call void @up_proc_env_lock()
+  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  br label %do_spawn_call
+do_spawn_call:
+  %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
   %pid = call i32 @up_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out)
+  br i1 %has_env, label %env_unlock_blk, label %after_spawn
+env_unlock_blk:
+  %ecnt = load i64, ptr %cnt_p
+  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
+  call void @up_proc_env_unlock()
+  br label %after_spawn
+after_spawn:
   call void @free(ptr %argv_arr)
   %fork_bad = icmp sle i32 %pid, 0
   br i1 %fork_bad, label %fail_early, label %parent
@@ -3014,6 +3169,12 @@ done:
 
 define internal i64 @up_proc_spawn(i64 %argv_h, ptr %cwd) {
 entry:
+  %r = tail call i64 @up_proc_spawn_kv(i64 %argv_h, ptr %cwd, i64 0, i64 0)
+  ret i64 %r
+}
+
+define internal i64 @up_proc_spawn_kv(i64 %argv_h, ptr %cwd, i64 %keys_h, i64 %vals_h) {
+entry:
   %sc = call i32 @up_scope_current()
   %szp = getelementptr %UpChildProc, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
@@ -3039,7 +3200,24 @@ entry:
 do_spawn:
   %fds_out = alloca [3 x i32], align 4
   %argv_arr = call ptr @up_proc_build_argv(i64 %argv_h)
+  %has_env = icmp ne i64 %keys_h, 0
+  %cnt_p = alloca i64, align 8
+  store i64 0, ptr %cnt_p
+  br i1 %has_env, label %env_lock_blk, label %do_spawn_call
+env_lock_blk:
+  call void @up_proc_env_lock()
+  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  br label %do_spawn_call
+do_spawn_call:
+  %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
   %pid = call i32 @up_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out)
+  br i1 %has_env, label %env_unlock_blk, label %after_spawn
+env_unlock_blk:
+  %ecnt = load i64, ptr %cnt_p
+  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
+  call void @up_proc_env_unlock()
+  br label %after_spawn
+after_spawn:
   call void @free(ptr %argv_arr)
   %okp = icmp sgt i32 %pid, 0
   br i1 %okp, label %store_ok, label %done
@@ -3336,6 +3514,214 @@ entry:
   %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
   call void @up_child_proc_close_fds(ptr %cp)
   ret void
+}
+
+define internal i32 @up_proc_spawn_inherit_raw(ptr %argv_arr, ptr %cwd) {
+entry:
+  call void @up_stdout_flush()
+  %pid = call i32 @fork()
+  %is_child = icmp eq i32 %pid, 0
+  br i1 %is_child, label %child, label %parent
+child:
+  %has_cwd = icmp ne ptr %cwd, null
+  br i1 %has_cwd, label %chk_cwd, label %do_exec
+chk_cwd:
+  %c0 = load i8, ptr %cwd
+  %cnz = icmp ne i8 %c0, 0
+  br i1 %cnz, label %do_chdir, label %do_exec
+do_chdir:
+  %chrc = call i32 @chdir(ptr %cwd)
+  %chbad = icmp ne i32 %chrc, 0
+  br i1 %chbad, label %child_fail, label %do_exec
+do_exec:
+  %cmd0 = load ptr, ptr %argv_arr
+  %erc = call i32 @execvp(ptr %cmd0, ptr %argv_arr)
+  br label %child_fail
+child_fail:
+  call void @_exit(i32 127)
+  unreachable
+parent:
+  ret i32 %pid
+}
+
+define internal i64 @up_proc_run_inherit(i64 %argv_h, ptr %cwd) {
+entry:
+  %r = tail call i64 @up_proc_run_inherit_kv(i64 %argv_h, ptr %cwd, i64 0, i64 0)
+  ret i64 %r
+}
+
+define internal i64 @up_proc_run_inherit_kv(i64 %argv_h, ptr %cwd, i64 %keys_h, i64 %vals_h) {
+entry:
+  %lp = call ptr @up_deref(i64 %argv_h, i32 2147483647, i32 0, i32 0)
+  %np = getelementptr %UpList, ptr %lp, i32 0, i32 1
+  %argc = load i64, ptr %np
+  %emp = icmp sle i64 %argc, 0
+  br i1 %emp, label %ret_neg, label %do_spawn
+ret_neg:
+  ret i64 -1
+do_spawn:
+  %argv_arr = call ptr @up_proc_build_argv(i64 %argv_h)
+  %has_env = icmp ne i64 %keys_h, 0
+  %cnt_p = alloca i64, align 8
+  store i64 0, ptr %cnt_p
+  br i1 %has_env, label %env_lock_blk, label %do_spawn_call
+env_lock_blk:
+  call void @up_proc_env_lock()
+  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  br label %do_spawn_call
+do_spawn_call:
+  %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
+  %pid = call i32 @up_proc_spawn_inherit_raw(ptr %argv_arr, ptr %cwd)
+  br i1 %has_env, label %env_unlock_blk, label %after_spawn
+env_unlock_blk:
+  %ecnt = load i64, ptr %cnt_p
+  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
+  call void @up_proc_env_unlock()
+  br label %after_spawn
+after_spawn:
+  call void @free(ptr %argv_arr)
+  %bad = icmp sle i32 %pid, 0
+  br i1 %bad, label %ret_neg, label %do_wait
+do_wait:
+  %st_p = alloca i32, align 4
+  store i32 0, ptr %st_p
+  %wr = call i32 @waitpid(i32 %pid, ptr %st_p, i32 0)
+  %wbad = icmp slt i32 %wr, 0
+  br i1 %wbad, label %ret_neg, label %decode
+decode:
+  %st = load i32, ptr %st_p
+  %sig = and i32 %st, 127
+  %exited = icmp eq i32 %sig, 0
+  %sh = lshr i32 %st, 8
+  %ec32 = and i32 %sh, 255
+  %sc32 = add i32 %sig, 128
+  %code32 = select i1 %exited, i32 %ec32, i32 %sc32
+  %code64 = sext i32 %code32 to i64
+  ret i64 %code64
+}
+
+define internal i64 @up_proc_spawn_detached_raw(ptr %argv_arr, ptr %cwd) {
+entry:
+  %pfd = alloca [2 x i32], align 4
+  %pr = call i32 @pipe(ptr %pfd)
+  %pbad = icmp ne i32 %pr, 0
+  br i1 %pbad, label %ret_neg, label %do_fork1
+ret_neg:
+  ret i64 -1
+do_fork1:
+  %pr_fd = load i32, ptr %pfd
+  %pw_p = getelementptr [2 x i32], ptr %pfd, i64 0, i64 1
+  %pw_fd = load i32, ptr %pw_p
+  call void @up_stdout_flush()
+  %pid1 = call i32 @fork()
+  %is_mid = icmp eq i32 %pid1, 0
+  br i1 %is_mid, label %mid_child, label %parent
+mid_child:
+  %mc1 = call i32 @close(i32 %pr_fd)
+  %ss = call i32 @setsid()
+  %pid2 = call i32 @fork()
+  %is_gc = icmp eq i32 %pid2, 0
+  br i1 %is_gc, label %grandchild, label %mid_report
+mid_report:
+  %gp_p = alloca i32, align 4
+  store i32 %pid2, ptr %gp_p
+  %mw = call i64 @write(i32 %pw_fd, ptr %gp_p, i64 4)
+  %mc2 = call i32 @close(i32 %pw_fd)
+  call void @_exit(i32 0)
+  unreachable
+grandchild:
+  %gc1 = call i32 @close(i32 %pw_fd)
+  %dn = call i32 (ptr, i32, ...) @open(ptr @.std_devnull, i32 2, i32 0)
+  %dn_ok = icmp sge i32 %dn, 0
+  br i1 %dn_ok, label %redir_dn, label %chk_cwd
+redir_dn:
+  %d0 = call i32 @dup2(i32 %dn, i32 0)
+  %d1 = call i32 @dup2(i32 %dn, i32 1)
+  %d2 = call i32 @dup2(i32 %dn, i32 2)
+  %dn_gt = icmp sgt i32 %dn, 2
+  br i1 %dn_gt, label %close_dn, label %chk_cwd
+close_dn:
+  %cdn = call i32 @close(i32 %dn)
+  br label %chk_cwd
+chk_cwd:
+  %has_cwd = icmp ne ptr %cwd, null
+  br i1 %has_cwd, label %chk_cwd0, label %do_exec
+chk_cwd0:
+  %c0 = load i8, ptr %cwd
+  %cnz = icmp ne i8 %c0, 0
+  br i1 %cnz, label %do_chdir, label %do_exec
+do_chdir:
+  %chrc = call i32 @chdir(ptr %cwd)
+  %chbad = icmp ne i32 %chrc, 0
+  br i1 %chbad, label %gc_fail, label %do_exec
+do_exec:
+  %cmd0 = load ptr, ptr %argv_arr
+  %erc = call i32 @execvp(ptr %cmd0, ptr %argv_arr)
+  br label %gc_fail
+gc_fail:
+  call void @_exit(i32 127)
+  unreachable
+parent:
+  %pc1 = call i32 @close(i32 %pw_fd)
+  %f1bad = icmp slt i32 %pid1, 0
+  br i1 %f1bad, label %parent_fail, label %parent_read
+parent_fail:
+  %pc2 = call i32 @close(i32 %pr_fd)
+  ret i64 -1
+parent_read:
+  %gpid_p = alloca i32, align 4
+  store i32 -1, ptr %gpid_p
+  %rd = call i64 @read(i32 %pr_fd, ptr %gpid_p, i64 4)
+  %pc3 = call i32 @close(i32 %pr_fd)
+  %st_p = alloca i32, align 4
+  %wr = call i32 @waitpid(i32 %pid1, ptr %st_p, i32 0)
+  %got4 = icmp eq i64 %rd, 4
+  br i1 %got4, label %ret_gpid, label %ret_neg
+ret_gpid:
+  %gpid = load i32, ptr %gpid_p
+  %gok = icmp sgt i32 %gpid, 0
+  %g64 = sext i32 %gpid to i64
+  %res = select i1 %gok, i64 %g64, i64 -1
+  ret i64 %res
+}
+
+define internal i64 @up_proc_spawn_detached(i64 %argv_h, ptr %cwd) {
+entry:
+  %r = tail call i64 @up_proc_spawn_detached_kv(i64 %argv_h, ptr %cwd, i64 0, i64 0)
+  ret i64 %r
+}
+
+define internal i64 @up_proc_spawn_detached_kv(i64 %argv_h, ptr %cwd, i64 %keys_h, i64 %vals_h) {
+entry:
+  %lp = call ptr @up_deref(i64 %argv_h, i32 2147483647, i32 0, i32 0)
+  %np = getelementptr %UpList, ptr %lp, i32 0, i32 1
+  %argc = load i64, ptr %np
+  %emp = icmp sle i64 %argc, 0
+  br i1 %emp, label %ret_neg, label %do_spawn
+ret_neg:
+  ret i64 -1
+do_spawn:
+  %argv_arr = call ptr @up_proc_build_argv(i64 %argv_h)
+  %has_env = icmp ne i64 %keys_h, 0
+  %cnt_p = alloca i64, align 8
+  store i64 0, ptr %cnt_p
+  br i1 %has_env, label %env_lock_blk, label %do_spawn_call
+env_lock_blk:
+  call void @up_proc_env_lock()
+  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  br label %do_spawn_call
+do_spawn_call:
+  %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
+  %dpid = call i64 @up_proc_spawn_detached_raw(ptr %argv_arr, ptr %cwd)
+  br i1 %has_env, label %env_unlock_blk, label %after_spawn
+env_unlock_blk:
+  %ecnt = load i64, ptr %cnt_p
+  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
+  call void @up_proc_env_unlock()
+  br label %after_spawn
+after_spawn:
+  call void @free(ptr %argv_arr)
+  ret i64 %dpid
 }
 
 

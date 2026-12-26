@@ -922,6 +922,65 @@ class Parser {
             declAnns = this.parseAnnotations()
             t = this.cur()
             if len(declAnns) > 0 {
+                if t.kind == TokKind.LBrace {
+                    blockCExtern = -1
+                    for ai in range(len(declAnns)) {
+                        if this.nodes[declAnns[ai]].s1 == "c.extern" { blockCExtern = declAnns[ai] }
+                    }
+                    if blockCExtern >= 0 {
+                        this.adv()
+                        while this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.EOF {
+                            this.skipSemi()
+                            if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF { break }
+                            innerAnns = this.parseAnnotations()
+                            if this.cur().kind == TokKind.Ident && (this.cur().val == "pub" || this.cur().val == "priv" || this.cur().val == "prot") && this.peek(1).kind == TokKind.KwFunc {
+                                this.adv()
+                            }
+                            if this.cur().kind != TokKind.KwFunc {
+                                this.addErr("E_PARSE", "expected 'func' inside @c.extern block", "declare C extern functions inside @c.extern(...) { ... }", this.cur())
+                                this.adv()
+                                continue
+                            }
+                            fid = this.parseFuncEx("", false)
+                            if len(this.errs) > 0 && this.nodes[fid].a == -1 {
+                                if this.errs[len(this.errs) - 1].contains("expected '{' or '=>' for function body") {
+                                    this.errs.pop()
+                                    if len(this.diags) > 0 { this.diags.pop() }
+                                }
+                            }
+                            # Clone block @c.extern annotation, sibling block annotations, and merge inner @c.extern overrides
+                            bn = this.nodes[blockCExtern]
+                            mergedId = this.addNode(NodeKind.AnnotationDecl, "c.extern", "", 0, -1, -1, -1, bn.line, bn.file)
+                            for bk in range(len(bn.slist)) {
+                                this.pushS(mergedId, bn.slist[bk])
+                                this.pushT(mergedId, bn.tlist[bk])
+                            }
+                            fnAnns = List<int>()
+                            for bai in range(len(declAnns)) {
+                                if declAnns[bai] != blockCExtern {
+                                    fnAnns.push(declAnns[bai])
+                                }
+                            }
+                            for iai in range(len(innerAnns)) {
+                                ian = this.nodes[innerAnns[iai]]
+                                if ian.s1 == "c.extern" {
+                                    for ik in range(len(ian.slist)) {
+                                        this.pushS(mergedId, ian.slist[ik])
+                                        this.pushT(mergedId, ian.tlist[ik])
+                                    }
+                                } else {
+                                    fnAnns.push(innerAnns[iai])
+                                }
+                            }
+                            fnAnns.push(mergedId)
+                            this.funcs.push(fid)
+                            fn = this.nodes[fid]
+                            this.attachAnnotations(fnAnns, "func", "", fn.s1, fn.s2)
+                        }
+                        this.expect(TokKind.RBrace)
+                        continue
+                    }
+                }
                 if t.kind == TokKind.KwEnum {
                     eid = this.parseEnum()
                     this.enums.push(eid)
@@ -1168,7 +1227,8 @@ class Parser {
                     mval = str(nextV)
                     nextOverflow = false
                     nextV += 1
-                } else if this.cur().kind == TokKind.Int {
+                } else if (this.cur().kind == TokKind.Plus && this.peek(1).kind == TokKind.Int) || this.cur().kind == TokKind.Int {
+                    if this.cur().kind == TokKind.Plus { this.adv() }
                     ivTok = this.adv()
                     if ivTok.val == "9223372036854775808" {
                         this.addErr("E_INVALID_NUMBER", "enum value '9223372036854775808' overflows 64-bit signed int range", "use a value within [-9223372036854775808, 9223372036854775807]", ivTok)
@@ -2317,7 +2377,7 @@ class Parser {
 
     func parseUnary() -> int {
         t = this.cur()
-        if t.kind == TokKind.Minus || t.kind == TokKind.Bang || t.kind == TokKind.Tilde {
+        if t.kind == TokKind.Minus || t.kind == TokKind.Plus || t.kind == TokKind.Bang || t.kind == TokKind.Tilde {
             if t.kind == TokKind.Minus && this.peek(1).kind == TokKind.Int && this.peek(1).val == "9223372036854775808" {
                 this.adv()
                 this.adv()
@@ -2339,7 +2399,7 @@ class Parser {
         }
         if t.kind == TokKind.KwDown {
             this.adv()
-            sub = this.parsePostfix()
+            sub = this.parseUnary()
             return this.addNode(NodeKind.DownFlow, "", "", 0, sub, -1, -1, t.line, t.file)
         }
         if t.kind == TokKind.KwSide {

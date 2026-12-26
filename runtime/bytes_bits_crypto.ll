@@ -103,6 +103,21 @@ done:
   ret i64 %h
 }
 
+define internal i64 @up_bytes_from_ptr(i64 %p_addr, i64 %n) {
+entry:
+  %isnull = icmp eq i64 %p_addr, 0
+  %le0 = icmp sle i64 %n, 0
+  %emp = or i1 %isnull, %le0
+  br i1 %emp, label %ret_emp, label %do_cp
+ret_emp:
+  %eh = call i64 @up_bytes_alloc(i64 0)
+  ret i64 %eh
+do_cp:
+  %p = inttoptr i64 %p_addr to ptr
+  %h = call i64 @up_bytes_from_static(ptr %p, i64 %n)
+  ret i64 %h
+}
+
 define internal ptr @up_bytes_export_raw(i64 %h) {
 entry:
   %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
@@ -2144,6 +2159,27 @@ entry:
   %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
   %buf = load ptr, ptr %dp
   %n = load i64, ptr %lp
+  %r = call i64 @up_file_write_raw_ptr(ptr %path, ptr %buf, i64 %n)
+  ret i64 %r
+}
+
+define internal i64 @up_file_write_ptr(ptr %path, i64 %p_addr, i64 %n) {
+entry:
+  %buf = inttoptr i64 %p_addr to ptr
+  %r = call i64 @up_file_write_raw_ptr(ptr %path, ptr %buf, i64 %n)
+  ret i64 %r
+}
+
+define internal i64 @up_file_write_raw_ptr(ptr %path, ptr %buf, i64 %n) {
+entry:
+  %neg = icmp slt i64 %n, 0
+  br i1 %neg, label %ret_neg, label %chk_null
+chk_null:
+  %pos = icmp sgt i64 %n, 0
+  %isnull = icmp eq ptr %buf, null
+  %bad_arg = and i1 %pos, %isnull
+  br i1 %bad_arg, label %ret_neg, label %do_open
+do_open:
   %fd = call i32 (ptr, i32, ...) @open(ptr %path, i32 577, i32 420)
   %bad = icmp slt i32 %fd, 0
   br i1 %bad, label %ret_neg, label %chk_empty
