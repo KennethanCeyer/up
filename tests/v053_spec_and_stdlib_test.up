@@ -26,7 +26,14 @@ import http
 import json
 import strings
 import c
-import lexFileWithDiags from lexer
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import compEmitIrForTarget from src.compiler
+import NbLowerer from src.native_ir
 
 const V053_LIBC = "libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib|ucrtbase.dll|msvcrt.dll"
 
@@ -319,4 +326,122 @@ test "v0.5.3 bytes.fromPtr and file.writePtr" {
     assertEq(file.readBytes(outPath).toStr(), "Hello")
     assertEq(file.writePtr(outPath, c.null(), 5), -1)
     _ = file.remove(outPath)
+}
+
+test "v0.5.3 compiler coverage: lexer, parser, types, codegen, native_ir, wasmLeaf32, and win IR patch" {
+    # 1. Full end-to-end compiler pipeline across all v0.5.3 syntax, stdlib, wasm32 leaf32, and Windows IR patch
+    fullSrc = """
+import crypto
+import bytes
+import file
+import os
+import process
+import encoding
+import compress
+import http
+import json
+import strings
+import c
+
+@deprecated
+@c.extern(lib = "libc.so.6") {
+    pub func abs(x: int) -> int
+    @inline
+    @c.extern(sym = "strlen")
+    func myStrLen(s: str) -> int
+}
+
+enum EPos {
+    A = +1,
+    B = -1
+}
+
+func leafI(x: int) -> int { return +x + 1 }
+func leafF(x: float) -> float { return +x + 1.0 }
+
+func main() {
+    a = +42
+    f = +1.5
+    m = match a {
+        +42 => 1,
+        -1 => 2,
+        _ => 0
+    }
+    bs = [byte(2), byte(1)]
+    bs.sort((x: byte, y: byte) => int(x) - int(y))
+    flag = true
+    optB: bool? = nil
+    s1 = `a={flag ? "x" : "y"} b={7:'<4} c={7:"<4} d={`ok`} e={{"esc"}} f={"p\\"q"} g={optB ?: true}`
+    _ = s1
+    b0 = bytes.fromStr("hi")
+    _ = crypto.hmacSha1Bytes(b0, b0)
+    _ = crypto.hmacSha1HexBytes(b0, b0)
+    _ = crypto.hkdfSha256(b0, b0, b0, 16)
+    _ = file.copyDir("/a", "/b")
+    _ = file.writePtr("/a", c.null(), 0)
+    _ = bytes.fromPtr(c.null(), 0)
+    _ = encoding.utf8Sanitize("hi")
+    _ = compress.inflateBounded(b0, 64)
+    _ = compress.zlibDecompressBounded(b0, 64)
+    _ = compress.gzipDecompressBounded(b0, 64)
+    _ = json.escape("hi")
+    _ = strings.utf8Prev("hi", 1)
+    _ = strings.utf8Next("hi", 0)
+    _ = strings.displayWidth("hi")
+    _ = strings.truncateWidth("hi", 1)
+    em = Map<str, str>()
+    em["K"] = "V"
+    _ = process.runEnv(["true"], "", em, "", 1000)
+    _ = process.spawnEnv(["true"], "", em)
+    _ = process.runInherit(["true"])
+    _ = process.runInherit(["true"], "", em)
+    _ = process.spawnDetached(["true"])
+    _ = process.spawnDetached(["true"], "", em)
+    _ = http.requestTls("GET", "https://127.0.0.1:1/", em, "", 100, "", "", "")
+    print(m, leafI(a), leafF(f), abs(-1), myStrLen("a"), int(EPos.A))
+}
+"""
+    irHost = compEmitIrForTarget("v053_cov_full.up", fullSrc, "", "", 0)
+    assertTrue(irHost.contains("@up_proc_run_kv"))
+    assertTrue(irHost.contains("@up_proc_spawn_kv"))
+    assertTrue(irHost.contains("@up_proc_run_inherit"))
+    assertTrue(irHost.contains("@up_proc_spawn_detached"))
+    assertTrue(irHost.contains("@up_http_request_tls"))
+    assertTrue(irHost.contains("@up_json_escape"))
+    assertTrue(irHost.contains("@up_strings_truncate_width"))
+    assertTrue(irHost.contains("@up_bytes_from_ptr"))
+    assertTrue(irHost.contains("@up_file_write_ptr"))
+    assertTrue(irHost.contains("@up_list_sort_cmp"))
+
+    # Windows target IR patching for spawn_inherit_raw & spawn_detached_raw
+    irWin = compEmitIrForTarget("v053_cov_win.up", fullSrc, "x86_64-windows-gnu", "", 0)
+    assertTrue(irWin.contains("@up_win_proc_spawn_inherit_raw"))
+    assertTrue(irWin.contains("@up_win_proc_spawn_detached_raw"))
+
+    # WASM32 target exercises wasmLeaf32Check/Emit unary `+` on int and float
+    wasmSrc = "func leafI(x: int) -> int { return +x + (+2) }\nfunc leafF(x: int) -> float { return +float(x) + (+1.5) }\nfunc main() { print(leafI(3), leafF(4)) }\n"
+    irWasm = compEmitIrForTarget("v053_cov_wasm.up", wasmSrc, "wasm32", "", 0)
+    assertTrue(len(irWasm) > 100)
+
+    # Native IR lowering of unary `+`
+    nbSrc = "func main() { x = +42; y = +1.5; print(x, y) }\n"
+    lrNb = lexFileWithDiags(nbSrc, "v053_nb.up", 1, 1, 0)
+    pNb = Parser(lrNb.toks)
+    pNb.parseProgram()
+    tcNb = TypeChecker(pNb)
+    tcNb.checkProgram()
+    nl = NbLowerer(pNb, tcNb)
+    _ = nl.lowerProgram()
+    assertTrue(nl.ok)
+
+    # Error branches: non-numeric unary `+`, invalid token in `@c.extern` block, unclosed backtick `{x`
+    badSrc = "@c.extern(lib = \"libc\") {\n    badTok\n}\nfunc main() { x = +\"oops\"; s = `unclosed={x` }\n"
+    lrBad = lexFileWithDiags(badSrc, "v053_bad.up", 1, 1, 0)
+    assertTrue(len(lrBad.diags) > 0)
+    pBad = Parser(lrBad.toks)
+    pBad.parseProgram()
+    assertTrue(len(pBad.errs) > 0)
+    tcBad = TypeChecker(pBad)
+    tcBad.checkProgram()
+    assertTrue(len(tcBad.errs) > 0)
 }
