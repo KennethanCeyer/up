@@ -83,9 +83,12 @@ func parserIsSymlink(p: str) -> bool {
     return n >= 0
 }
 
-func parserHasSymlinkComponent(normP: str) -> bool {
+func parserHasSymlinkComponent(normP: str, skipPrefix: str) -> bool {
     if normP == "" || os.platform() == "windows" { return false }
+    if !c.hasSym("libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", "readlink") { return false }
     isAbs = normP.startsWith("/")
+    skip = parserCanonPath(skipPrefix)
+    while len(skip) > 1 && skip.endsWith("/") { skip = skip.slice(0, len(skip) - 1) }
     segs = normP.split("/")
     cur = ""
     for si in range(len(segs)) {
@@ -96,6 +99,8 @@ func parserHasSymlinkComponent(normP: str) -> bool {
         } else {
             cur = cur + "/" + seg
         }
+        # Do not reject OS-level root symlinks (e.g. macOS /var -> /private/var, /tmp -> /private/tmp) above the allowed project/package root
+        if skip != "" && (cur == skip || skip.startsWith(cur + "/")) { continue }
         if parserIsSymlink(cur) { return true }
     }
     return false
@@ -3507,15 +3512,17 @@ class Parser {
             srcInCwdE = srcAbsE == "" || parserIsWithinRoot(srcAbsE, os.cwd())
             withinCwdE = parserIsWithinRoot(absCheckE, os.cwd())
             withinPkgE = false
+            allowedRootE = os.cwd()
             if !srcInCwdE {
                 pkgRootE = parserFindPkgRoot(srcAbsE)
                 if pkgRootE != "" {
                     withinPkgE = parserIsWithinRoot(absCheckE, pkgRootE)
+                    if withinPkgE { allowedRootE = pkgRootE }
                 }
             }
             escapesRootE = !withinCwdE && !withinPkgE
             isSpecialE = escapesRootE || normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/") || normPE == "/etc" || normPE.startsWith("/etc/") || normPE == "/root" || normPE.startsWith("/root/") || absCheckE == "/dev" || absCheckE.startsWith("/dev/") || absCheckE == "/proc" || absCheckE.startsWith("/proc/") || absCheckE == "/sys" || absCheckE.startsWith("/sys/") || absCheckE == "/etc" || absCheckE.startsWith("/etc/") || absCheckE == "/root" || absCheckE.startsWith("/root/") || absCheckE.startsWith("/private/etc/") || absCheckE.startsWith("/private/var/root/")
-            if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) || parserHasSymlinkComponent(absCheckE) || parserIsSymlink(absCheckE) {
+            if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE, allowedRootE) || parserHasSymlinkComponent(absCheckE, allowedRootE) || parserIsSymlink(absCheckE) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)
                 if embKind == "embed" {
                     return this.addNode(NodeKind.StrLit, "", "", 0, -1, -1, -1, t.line, t.file)
