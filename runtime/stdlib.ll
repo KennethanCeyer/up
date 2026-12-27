@@ -2245,19 +2245,12 @@ entry:
   %has_k = icmp ne i64 %keys_h, 0
   %has_v = icmp ne i64 %vals_h, 0
   %both = and i1 %has_k, %has_v
-  br i1 %both, label %try_load, label %ret_null
-ret_null:
+  br i1 %both, label %load_lists, label %lock_ret_null
+lock_ret_null:
+  call void @up_proc_env_lock()
   ret ptr null
-try_load:
-  %jb = call ptr @up_try_push()
-  %sj = call i32 @_setjmp(ptr %jb) returns_twice
-  %caught = icmp ne i32 %sj, 0
-  br i1 %caught, label %on_deref_exc, label %load_lists
-on_deref_exc:
-  call void @up_proc_env_unlock()
-  call void @up_exc_rethrow(i32 0, i32 0)
-  unreachable
 load_lists:
+  ; Validate & deref both lists BEFORE acquiring the env spinlock so invalid handles never deadlock or touch _setjmp
   %klp = call ptr @up_deref(i64 %keys_h, i32 2147483647, i32 0, i32 0)
   %kdp = getelementptr %UpList, ptr %klp, i32 0, i32 0
   %knp = getelementptr %UpList, ptr %klp, i32 0, i32 1
@@ -2268,22 +2261,28 @@ load_lists:
   %vnp = getelementptr %UpList, ptr %vlp, i32 0, i32 1
   %vdata = load ptr, ptr %vdp
   %vn = load i64, ptr %vnp
-  call void @up_try_pop()
   %klt = icmp slt i64 %kn, %vn
   %n = select i1 %klt, i64 %kn, i64 %vn
   %empty = icmp sle i64 %n, 0
-  br i1 %empty, label %ret_null, label %alloc_save
+  br i1 %empty, label %lock_ret_null, label %alloc_save
 alloc_save:
   %nbytes = shl i64 %n, 3
   %saved = call ptr @malloc(i64 %nbytes)
   %oom = icmp eq ptr %saved, null
-  br i1 %oom, label %do_oom, label %loop
+  br i1 %oom, label %do_oom_unlocked, label %acquire_lock
+do_oom_unlocked:
+  call void @up_oom()
+  unreachable
+acquire_lock:
+  call void @up_proc_env_lock()
+  br label %loop
 do_oom:
+  call void @up_proc_env_restore(i64 %keys_h, ptr %saved, i64 %i)
   call void @up_proc_env_unlock()
   call void @up_oom()
   unreachable
 loop:
-  %i = phi i64 [ 0, %alloc_save ], [ %ni, %next ]
+  %i = phi i64 [ 0, %acquire_lock ], [ %ni, %next ]
   %done = icmp sge i64 %i, %n
   br i1 %done, label %fin, label %body
 body:
@@ -2918,7 +2917,6 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  call void @up_proc_env_lock()
   %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:
@@ -3234,7 +3232,6 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  call void @up_proc_env_lock()
   %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:
@@ -3595,7 +3592,6 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  call void @up_proc_env_lock()
   %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:
@@ -3736,7 +3732,6 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  call void @up_proc_env_lock()
   %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:

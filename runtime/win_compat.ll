@@ -2448,9 +2448,31 @@ entry:
 
 %WinProcSlot = type { i32, ptr }
 @up_win_proc_slots = internal global [64 x %WinProcSlot] zeroinitializer, align 8
+@up_win_proc_spin  = internal global i32 0, align 4
+
+define internal void @up_win_proc_lock() {
+entry:
+  br label %spin
+spin:
+  %r = cmpxchg ptr @up_win_proc_spin, i32 0, i32 1 acquire monotonic
+  %ok = extractvalue { i32, i1 } %r, 1
+  br i1 %ok, label %done, label %yield
+yield:
+  %yr = call i32 @SwitchToThread()
+  br label %spin
+done:
+  ret void
+}
+
+define internal void @up_win_proc_unlock() {
+entry:
+  store atomic i32 0, ptr @up_win_proc_spin release, align 4
+  ret void
+}
 
 define internal void @up_win_proc_reg(i32 %pid, ptr %hproc) {
 entry:
+  call void @up_win_proc_lock()
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %ni, %next ]
@@ -2471,11 +2493,13 @@ next:
   %ni = add i64 %i, 1
   br label %loop
 done:
+  call void @up_win_proc_unlock()
   ret void
 }
 
 define internal ptr @up_win_proc_find(i32 %pid_in, i1 %clear_slot) {
 entry:
+  call void @up_win_proc_lock()
   %is_neg = icmp slt i32 %pid_in, 0
   %neg_p = sub i32 0, %pid_in
   %pid = select i1 %is_neg, i32 %neg_p, i32 %pid_in
@@ -2499,11 +2523,13 @@ do_clr:
   store ptr null, ptr %hp
   br label %ret_h
 ret_h:
+  call void @up_win_proc_unlock()
   ret ptr %h
 next:
   %ni = add i64 %i, 1
   br label %loop
 not_found:
+  call void @up_win_proc_unlock()
   ret ptr null
 }
 

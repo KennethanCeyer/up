@@ -1389,11 +1389,12 @@ err:
   call void @up_throw_code_msg(i64 -1, ptr @.sys_err_accept, i32 0, i32 0)
   unreachable
 parse:
+  %fd = add i32 %cfd, 0
   %raw = call ptr @calloc(i64 1, i64 16385)
   %raw_null = icmp eq ptr %raw, null
   br i1 %raw_null, label %parse_oom, label %do_recv
 parse_oom:
-  %c_oom = call i32 @close(i32 %cfd)
+  %cl1 = call i32 @close(i32 %fd)
   call void @up_oom()
   unreachable
 do_recv:
@@ -1402,7 +1403,7 @@ do_recv:
   br i1 %n_bad, label %recv_err, label %parse_req
 recv_err:
   call void @free(ptr %raw)
-  %c_rerr = call i32 @close(i32 %cfd)
+  %cl2 = call i32 @close(i32 %fd)
   call void @up_throw_code_msg(i64 -1, ptr @.sys_err_accept, i32 0, i32 0)
   unreachable
 parse_req:
@@ -1641,7 +1642,7 @@ do_send:
   %hbuf_null = icmp eq ptr %hbuf, null
   br i1 %hbuf_null, label %send_oom, label %send_ok
 send_oom:
-  %cl_o = call i32 @close(i32 %fd)
+  %cl1 = call i32 @close(i32 %fd)
   store i32 -1, ptr %fdp
   ret i64 -1
 send_ok:
@@ -1681,7 +1682,7 @@ chk_sz:
   %fsz_bad = icmp slt i64 %fsz, 0
   br i1 %fsz_bad, label %bad_file, label %do_sendf
 bad_file:
-  %cl_b = call i32 @close(i32 %fd)
+  %cl1 = call i32 @close(i32 %fd)
   store i32 -1, ptr %fdp
   ret i64 -1
 do_sendf:
