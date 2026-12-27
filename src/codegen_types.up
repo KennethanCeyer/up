@@ -1074,6 +1074,87 @@ func cgtCgCondNonNilNarrowVar(cg: Codegen, condId: int, onThen: bool)  -> str {
     return ""
 }
 
+func cgtApplyIsNarrow(cg: Codegen, isNode: Node, bodyId: int, savedVars: List<str>, savedTys: List<str>, savedPtrs: List<str>) -> nil {
+    if isNode.a < 0 { return }
+    vn = cg.p.nodes[isNode.a]
+    if vn.kind != NodeKind.Ident || !cg.isVarActive(vn.s1) { return }
+    if bodyId >= 0 && cg.tc.stmtAssignsVar(bodyId, vn.s1) { return }
+    curT = cg.varTypes[vn.s1]
+    curB = cg.stripOpt(cg.tc.stripFrozen(curT))
+    tgtB = cg.stripOpt(cg.tc.stripFrozen(isNode.s1))
+    canN = (cg.tc.clsIds.has(curB) && cg.tc.clsIds.has(tgtB) && cg.tc.isSubclass(tgtB, curB)) || (curT.endsWith("?") && curB == tgtB) || (cg.tc.isClassOnlyUnion(curB) && cg.tc.unionMemberIdx(curB, tgtB) >= 0)
+    if canN {
+        savedVars.push(vn.s1)
+        savedTys.push(curT)
+        savedPtrs.push("")
+        cg.varTypes[vn.s1] = isNode.s1
+    } else if cg.tc.isTaggedUnion(curB) && cg.tc.unionMemberIdx(curB, tgtB) >= 0 {
+        savedVars.push(vn.s1)
+        savedTys.push(curT)
+        prevPtr = cg.varPtrs[vn.s1]
+        savedPtrs.push(prevPtr)
+        rawU = cg.nextTmp()
+        cg.emit(rawU + " = load { i8, i64 }, ptr " + prevPtr)
+        unp = cg.emitUnpackUnion(rawU, isNode.s1)
+        nSlot = cg.nextTmp()
+        nLlvm = cg.llvmTy(isNode.s1)
+        cg.emitAlloca(nSlot + " = alloca " + nLlvm)
+        cg.emit("store " + nLlvm + " " + unp + ", ptr " + nSlot)
+        cg.varPtrs[vn.s1] = nSlot
+        cg.varTypes[vn.s1] = isNode.s1
+    }
+}
+
+func cgtPushCondNarrow(cg: Codegen, condId: int, onThen: bool, bodyId: int, savedVars: List<str>, savedTys: List<str>, savedPtrs: List<str>) -> nil {
+    if condId < 0 || condId >= len(cg.p.nodes) { return }
+    cn = cg.p.nodes[condId]
+    if onThen {
+        if cn.kind == NodeKind.Binary && cn.i1 == TokKind.And && cn.a >= 0 && cn.b >= 0 {
+            cgtPushCondNarrow(cg, cn.a, true, bodyId, savedVars, savedTys, savedPtrs)
+            cgtPushCondNarrow(cg, cn.b, true, bodyId, savedVars, savedTys, savedPtrs)
+            return
+        }
+        if cn.kind == NodeKind.IsExpr {
+            cgtApplyIsNarrow(cg, cn, bodyId, savedVars, savedTys, savedPtrs)
+            return
+        }
+        nn = cg.cgCondNonNilNarrowVar(condId, true)
+        if nn != "" && (bodyId < 0 || !cg.tc.stmtAssignsVar(bodyId, nn)) {
+            savedVars.push(nn)
+            savedTys.push(cg.varTypes[nn])
+            savedPtrs.push("")
+            cg.varTypes[nn] = cg.tc.stripOpt(cg.varTypes[nn])
+        }
+        return
+    }
+    if cn.kind == NodeKind.Unary && cn.i1 == TokKind.Bang && cn.a >= 0 {
+        inN = cg.p.nodes[cn.a]
+        if inN.kind == NodeKind.IsExpr {
+            cgtApplyIsNarrow(cg, inN, bodyId, savedVars, savedTys, savedPtrs)
+            return
+        }
+    }
+    nnE = cg.cgCondNonNilNarrowVar(condId, false)
+    if nnE != "" && (bodyId < 0 || !cg.tc.stmtAssignsVar(bodyId, nnE)) {
+        savedVars.push(nnE)
+        savedTys.push(cg.varTypes[nnE])
+        savedPtrs.push("")
+        cg.varTypes[nnE] = cg.tc.stripOpt(cg.varTypes[nnE])
+    }
+}
+
+func cgtPopCondNarrow(cg: Codegen, savedVars: List<str>, savedTys: List<str>, savedPtrs: List<str>) -> nil {
+    i = len(savedVars) - 1
+    while i >= 0 {
+        v = savedVars[i]
+        cg.varTypes[v] = savedTys[i]
+        if savedPtrs[i] != "" {
+            cg.varPtrs[v] = savedPtrs[i]
+        }
+        i -= 1
+    }
+}
+
 
 func cgtEmitPackUnion(cg: Codegen, val: str, srcTy: str, dstUnionTy: str)  -> str {
     ub = cg.stripOpt(cg.tc.stripFrozen(dstUnionTy))

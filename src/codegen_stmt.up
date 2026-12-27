@@ -1035,53 +1035,14 @@ func cgsEmitIfStmt(cg: Codegen, n: Node) -> nil {
         }
         cg.body.append(lThen + ":\n")
         cg.terminated = false
-        narrowVar = ""
-        prevNarrowTy = ""
-        prevNarrowPtr = ""
+        thenVars = List<str>()
+        thenTys = List<str>()
+        thenPtrs = List<str>()
         if n.a >= 0 {
-            cnIf = cg.p.nodes[n.a]
-            if cnIf.kind == NodeKind.IsExpr && cnIf.a >= 0 {
-                vnIf = cg.p.nodes[cnIf.a]
-                if vnIf.kind == NodeKind.Ident && cg.isVarActive(vnIf.s1) {
-                    curTIf = cg.varTypes[vnIf.s1]
-                    curBIf = cg.stripOpt(cg.tc.stripFrozen(curTIf))
-                    tgtBIf = cg.stripOpt(cg.tc.stripFrozen(cnIf.s1))
-                    canNIf = (cg.tc.clsIds.has(curBIf) && cg.tc.clsIds.has(tgtBIf) && cg.tc.isSubclass(tgtBIf, curBIf)) || (curTIf.endsWith("?") && curBIf == tgtBIf) || (cg.tc.isClassOnlyUnion(curBIf) && cg.tc.unionMemberIdx(curBIf, tgtBIf) >= 0)
-                    if canNIf {
-                        narrowVar = vnIf.s1
-                        prevNarrowTy = curTIf
-                        cg.varTypes[narrowVar] = cnIf.s1
-                    } else if cg.tc.isTaggedUnion(curBIf) && cg.tc.unionMemberIdx(curBIf, tgtBIf) >= 0 {
-                        narrowVar = vnIf.s1
-                        prevNarrowTy = curTIf
-                        prevNarrowPtr = cg.varPtrs[narrowVar]
-                        rawUIf = cg.nextTmp()
-                        cg.emit(rawUIf + " = load { i8, i64 }, ptr " + prevNarrowPtr)
-                        unpIf = cg.emitUnpackUnion(rawUIf, cnIf.s1)
-                        nSlotIf = cg.nextTmp()
-                        nLlvmIf = cg.llvmTy(cnIf.s1)
-                        cg.emitAlloca(nSlotIf + " = alloca " + nLlvmIf)
-                        cg.emit("store " + nLlvmIf + " " + unpIf + ", ptr " + nSlotIf)
-                        cg.varPtrs[narrowVar] = nSlotIf
-                        cg.varTypes[narrowVar] = cnIf.s1
-                    }
-                }
-            } else {
-                nnIf = cg.cgCondNonNilNarrowVar(n.a, true)
-                if nnIf != "" && !cg.tc.stmtAssignsVar(n.b, nnIf) {
-                    narrowVar = nnIf
-                    prevNarrowTy = cg.varTypes[nnIf]
-                    cg.varTypes[narrowVar] = cg.tc.stripOpt(prevNarrowTy)
-                }
-            }
+            cg.pushCondNarrow(n.a, true, n.b, thenVars, thenTys, thenPtrs)
         }
         cg.emitScopedBlock(n.b)
-        if narrowVar != "" {
-            cg.varTypes[narrowVar] = prevNarrowTy
-            if prevNarrowPtr != "" {
-                cg.varPtrs[narrowVar] = prevNarrowPtr
-            }
-        }
+        cg.popCondNarrow(thenVars, thenTys, thenPtrs)
         thenTerm = cg.terminated
         if !thenTerm { cg.emit("br label %" + lEnd) }
         elseTerm = false
@@ -1089,24 +1050,18 @@ func cgsEmitIfStmt(cg: Codegen, n: Node) -> nil {
             cg.body.append(lElse + ":\n")
             if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
             cg.terminated = false
-            eNarrowVar = ""
-            ePrevNarrowTy = ""
+            elseVars = List<str>()
+            elseTys = List<str>()
+            elsePtrs = List<str>()
             if n.a >= 0 {
-                nnElse = cg.cgCondNonNilNarrowVar(n.a, false)
-                if nnElse != "" && !cg.tc.stmtAssignsVar(n.c, nnElse) {
-                    eNarrowVar = nnElse
-                    ePrevNarrowTy = cg.varTypes[nnElse]
-                    cg.varTypes[eNarrowVar] = cg.tc.stripOpt(ePrevNarrowTy)
-                }
+                cg.pushCondNarrow(n.a, false, n.c, elseVars, elseTys, elsePtrs)
             }
             if cg.p.nodes[n.c].kind == NodeKind.Block {
                 cg.emitScopedBlock(n.c)
             } else {
                 cg.emitStmt(n.c)
             }
-            if eNarrowVar != "" {
-                cg.varTypes[eNarrowVar] = ePrevNarrowTy
-            }
+            cg.popCondNarrow(elseVars, elseTys, elsePtrs)
             elseTerm = cg.terminated
             if !elseTerm { cg.emit("br label %" + lEnd) }
         }

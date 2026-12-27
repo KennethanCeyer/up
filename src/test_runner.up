@@ -7,40 +7,15 @@ import crypto
 import lexFile from lexer
 import Parser from parser
 import loaderHashTransitiveDeps from loader
-import irLoadRuntimeRaw from ir_prune
+import irResolveExePath, irRuntimeFingerprint from ir_prune
 import compBuildCached, compCacheDir, compHostPlatform, compShellQuote from compiler
-import llvmBackendInit from llvm_backend
+import llvmBackendInit, llvmEnsureTargetInit from llvm_backend
 import CovReport, covBuildReport, covParseProfileFile, covRenderConsole, covWriteExports, covServeWeb from coverage
 
 func trResolveSelfBin() -> str {
     envBin = os.env("UP_BIN")
     if envBin != "" { return envBin }
-    args = os.args()
-    if len(args) == 0 { return "" }
-    exe = args[0]
-    if compHostPlatform() == "windows" {
-        if exe.contains("\\") || exe.contains("/") || exe.contains(":") {
-            return exe
-        }
-        wOut = process.capture("where " + exe + " 2>NUL")
-        wLines = wOut.split("\n")
-        if len(wLines) > 0 && wLines[0].trim() != "" {
-            return wLines[0].trim()
-        }
-        return exe
-    }
-    if exe.startsWith("/") { return exe }
-    if exe.contains("/") {
-        qExe = compShellQuote(exe)
-        absP = process.capture("realpath " + qExe + " 2>/dev/null").trim()
-        if absP != "" { return absP }
-        absP2 = process.capture("cd \"$(dirname " + qExe + ")\" 2>/dev/null && printf '%s/%s' \"$(pwd)\" \"$(basename " + qExe + ")\"").trim()
-        if absP2 != "" { return absP2 }
-        return exe
-    }
-    whichP = process.capture("command -v " + compShellQuote(exe) + " 2>/dev/null").trim()
-    if whichP != "" { return whichP }
-    return exe
+    return irResolveExePath()
 }
 
 func trCountLines(s: str) -> int {
@@ -194,18 +169,8 @@ func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, no
             return "ERR|" + filePath + "|compile failed"
         }
     }
-    out = ""
-    if compHostPlatform() == "windows" {
-        winBin = binPath.replace("/", "\\")
-        out = process.capture("\"" + winBin + "\" <NUL")
-    } else {
-        selfBin = trResolveSelfBin()
-        runCmd = compShellQuote(binPath)
-        if selfBin != "" {
-            runCmd = "UP_BIN=" + compShellQuote(selfBin) + " " + compShellQuote(binPath)
-        }
-        out = process.capture(runCmd + " </dev/null")
-    }
+    res = process.run([binPath], "", "", 0)
+    out = res.stdout()
     return "HIT|" + hitFlag + "|" + filePath + "\n" + out
 }
 
@@ -286,26 +251,19 @@ func trRunSuiteFull(
         return 0
     }
 
-    # Compute runtime + compiler fingerprint once so runtime/compiler edits invalidate cached test binaries
+    # Compute fast stat-based runtime + compiler fingerprint (zero 2.6MB read or sha256sum shell-out)
     selfBinPath = trResolveSelfBin()
     binSig = ""
     if selfBinPath != "" {
         os.setEnv("UP_BIN", selfBinPath)
-        if compHostPlatform() == "windows" {
-            binSig = str(file.size(selfBinPath)) + "|" + selfBinPath
-        } else {
-            qSelf = compShellQuote(selfBinPath)
-            binSig = process.capture("sha256sum " + qSelf + " 2>/dev/null").trim()
-            if binSig == "" {
-                binSig = process.capture("shasum -a 256 " + qSelf + " 2>/dev/null").trim()
-            }
-            if binSig == "" {
-                binSig = str(file.size(selfBinPath)) + "|" + selfBinPath
-            }
+        binSig = str(file.size(selfBinPath)) + ":" + str(file.mtime(selfBinPath)) + "|" + selfBinPath
+    }
+    envSig = crypto.sha256(irRuntimeFingerprint() + "|" + binSig)
+    if len(files) > 1 {
+        if llvmBackendInit() {
+            llvmEnsureTargetInit("")
         }
     }
-    envSig = crypto.sha256(irLoadRuntimeRaw(false) + "|" + binSig)
-    _ = llvmBackendInit()
 
     # Execute test files concurrently in parallel batches using native `up` / `down` flows
     outputs = List<str>()

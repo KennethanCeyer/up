@@ -4,9 +4,9 @@ import c
 import os
 import file
 import process
-import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmNormLibPathFor, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendDiagReason, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
-import compBuildCached, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared, compCacheDir from src.compiler
-import irFindRuntimeDir, irResolveExePath from src.ir_prune
+import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmNormLibPathFor, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmEnsureTargetInit, llvmDetectSystemDriver, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendDiagReason, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmLinuxStubSyms, llvmLinuxStubIr, llvmEnsureLinuxCrossStubLibs, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmFindWasiSysroot, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
+import compBuildCached, compBuildForRun, compBuildObjectFile, compFastEnvSig, compWriteArArchive, compArPadField, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared, compCacheDir from src.compiler
+import irFindRuntimeDir, irResolveExePath, irRuntimeFingerprint from src.ir_prune
 
 func tmpDirForBackendTest() -> str {
     base = os.env("TMPDIR")
@@ -123,6 +123,7 @@ test "llvm_backend: CRT IR, sysroot discovery, and dynamic library alias registr
 
     assertEq(llvmFindFirstExisting(["/definitely/does/not/exist/up_xyz"]), "")
     assertTrue(llvmFindMacSysLib().endsWith("libSystem.tbd"))
+    _ = llvmFindWasiSysroot()
 
     # Verify Linux ELF linker argument construction across PIE, shared, and debug modes
     pieArgs = llvmBuildLinuxLinkArgs("crt.o", ["a.o", "b.o"], "app", false, true, "/lib64/ld-linux-x86-64.so.2", ["/lib/libc.so.6"])
@@ -424,7 +425,7 @@ test "llvm_backend: compiler embedded and driver fallback build modes end-to-end
     upBin = os.env("UP_BIN")
     if upBin != "" && llvmHostOs() != "windows" {
         verDrv = process.capture("UP_BACKEND=driver '" + upBin + "' version --verbose")
-        assertTrue(verDrv.contains("up 0.5.6"))
+        assertTrue(verDrv.contains("up 0.5.7"))
         assertTrue(verDrv.contains("driver"))
     }
 }
@@ -465,4 +466,94 @@ test "llvm_backend: windows DLL path normalization, MSIX VCLibs, and fallback di
 
     msixManifest = file.readAll("packaging/windows/msix/AppxManifest.xml.template")
     assertTrue(msixManifest.contains("Microsoft.VCLibs.140.00.UWPDesktop"))
+}
+
+test "llvm_backend: zero-Zig driver discovery, Linux ELF cross-linking, iOS archive, -c object emit, and fast run cache" {
+    prevBe = os.env("UP_BACKEND")
+    prevDrv = os.env("UP_LLVM_DRIVER")
+    os.setEnv("UP_BACKEND", "driver")
+    os.setEnv("UP_LLVM_DRIVER", "")
+    llvmResetBackendState()
+    # Default fallback driver must never hardcode or require zig
+    drvLabel = llvmDetectSystemDriver()
+    assertFalse(drvLabel.contains("zig"))
+    assertFalse(compResolveDriver("").contains("zig"))
+    assertFalse(llvmBackendSummary().contains("zig cc"))
+    os.setEnv("UP_BACKEND", prevBe)
+    os.setEnv("UP_LLVM_DRIVER", prevDrv)
+    llvmResetBackendState()
+
+    # Runtime stat fingerprint and fast env sig are non-empty and stable
+    fp1 = irRuntimeFingerprint()
+    fp2 = irRuntimeFingerprint()
+    assertTrue(len(fp1) > 10 && fp1 == fp2)
+    assertTrue(len(compFastEnvSig()) > 10)
+
+    # Pure-IR Linux stub symbol tables & IR generation
+    assertTrue(len(llvmLinuxStubSyms("libc")) > 50)
+    assertTrue(len(llvmLinuxStubSyms("libm")) >= 20)
+    assertTrue(len(llvmLinuxStubSyms("musl")) > len(llvmLinuxStubSyms("libc")))
+    assertTrue(llvmLinuxStubIr("libm").contains("define void @sin()"))
+
+    # Pure-up Unix static archive writer
+    assertEq(len(compArPadField("abc", 10)), 10)
+    assertEq(compArPadField("0123456789abcdefXYZ", 16), "0123456789abcdef")
+
+    if !llvmHasEmbeddedCodegen() { return }
+    llvmEnsureTargetInit("")
+    llvmEnsureTargetInit("aarch64-linux-gnu")
+    llvmEnsureTargetInit("wasm32")
+
+    d = tmpDirForBackendTest()
+    # Cross-link Linux aarch64 glibc, x86_64 musl, and aarch64 musl purely in-process
+    muslStubs = llvmEnsureLinuxCrossStubLibs(d, "x86_64", true)
+    armStubs = llvmEnsureLinuxCrossStubLibs(d, "aarch64", false)
+    assertTrue(len(muslStubs) == 1 && file.exists(muslStubs[0]))
+    assertTrue(len(armStubs) == 2 && file.exists(armStubs[0]) && file.exists(armStubs[1]))
+
+    srcFile = d + "/fast_run_prog.up"
+    src1 = "class Pair { a: int\n b: int\n func init(a: int, b: int) { this.a = a; this.b = b } }\nfunc main() { p = Pair(20, 22); print(p.a + p.b) }\n"
+    file.writeAll(srcFile, src1)
+
+    # Native object emission (`up build -c`)
+    objOut = d + "/fast_run_prog.o"
+    assertEq(compBuildObjectFile(srcFile, src1, objOut, "0", "", true), 0)
+    assertTrue(file.exists(objOut) && file.size(objOut) > 64)
+
+    # Pure-up .a archive creation from emitted .o
+    arOut = d + "/libfast_run.a"
+    assertEq(compWriteArArchive(objOut, arOut), 0)
+    assertTrue(file.exists(arOut))
+    assertEq(file.readBytesRange(arOut, 0, 8).toStr(), "!<arch>\n")
+
+    # Zero-Zig iOS static archive & object build
+    iosAr = d + "/libios_zero_zig.a"
+    assertEq(compBuildMonolithic(srcFile, src1, iosAr, "0", "aarch64-ios", "", 0, true), 0)
+    assertTrue(file.exists(iosAr))
+    assertEq(file.readBytesRange(iosAr, 0, 8).toStr(), "!<arch>\n")
+
+    # Zero-Zig Linux cross-target builds (aarch64-linux-gnu & x86_64-linux-musl)
+    outArmLinux = d + "/prog_arm64_linux"
+    outMuslLinux = d + "/prog_x64_musl"
+    assertEq(compBuildMonolithic(srcFile, src1, outArmLinux, "0", "aarch64-linux-gnu", "", 0, true), 0)
+    assertEq(compBuildMonolithic(srcFile, src1, outMuslLinux, "0", "x86_64-linux-musl", "", 0, true), 0)
+    assertTrue(file.exists(outArmLinux) && file.readBytesRange(outArmLinux, 1, 3).toStr() == "ELF")
+    assertTrue(file.exists(outMuslLinux) && file.readBytesRange(outMuslLinux, 1, 3).toStr() == "ELF")
+
+    # Fast-run cache hit & invalidation on source edit
+    runBin1 = compBuildForRun(srcFile, src1, "0", "", false)
+    assertTrue(runBin1 != "" && file.exists(runBin1))
+    runBin2 = compBuildForRun(srcFile, src1, "0", "", false)
+    assertEq(runBin1, runBin2)
+    r1 = process.run([runBin2], "", "", 0)
+    assertEq(r1.code(), 0)
+    assertEq(r1.stdout().trim(), "42")
+
+    src2 = "class Pair { a: int\n b: int\n func init(a: int, b: int) { this.a = a; this.b = b } }\nfunc main() { p = Pair(50, 49); print(p.a + p.b) }\n"
+    file.writeAll(srcFile, src2)
+    runBin3 = compBuildForRun(srcFile, src2, "0", "", false)
+    assertTrue(runBin3 != "" && runBin3 != runBin1)
+    r3 = process.run([runBin3], "", "", 0)
+    assertEq(r3.code(), 0)
+    assertEq(r3.stdout().trim(), "99")
 }

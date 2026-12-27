@@ -102,7 +102,7 @@ up emit-llvm examples/benchmarks/spectral_norm.up
 
 ## Embedded LLVM 18 / LLD 18 Backend & Driver Selection
 
-Starting with `v0.2.0`, `up` compiles LLVM 18 IR directly to native object files in-process via `libLLVM` (`LLVMParseIRInContext`, `LLVMRunPasses`, `LLVMTargetMachineEmitToFile`) and links executables and libraries via in-process `lld` (`ELF`, `Mach-O`, `COFF`, and `WebAssembly`) with bundled minimal CRT/sysroot stubs. No separate `zig` or `clang-18` installation is required for native `-O0`/`-O2`/`-O3` builds or cross-linking to macOS, Windows, and freestanding `wasm32`.
+Starting with `v0.2.0`, `up` compiles LLVM 18 IR directly to native object files in-process via `libLLVM` (`LLVMParseIRInContext`, `LLVMRunPasses`, `LLVMTargetMachineEmitToFile`) and links executables and libraries via in-process `lld` (`ELF`, `Mach-O`, `COFF`, and `WebAssembly`) with bundled minimal CRT/sysroot stubs. No separate `zig` or `clang-18` installation is required for native `-O0`/`-O2`/`-O3` builds or cross-linking to Linux (`x86_64`/`aarch64`, glibc & musl), macOS, iOS, Windows, and freestanding `wasm32`.
 
 Inspect the active backend at any time:
 
@@ -114,7 +114,7 @@ Control backend selection via environment variables when needed:
 
 ```bash
 UP_BACKEND=embedded up build -O3 main.up          # require embedded in-process LLVM + LLD
-UP_BACKEND=driver up build -O3 main.up            # force external driver (zig cc / clang-18)
+UP_BACKEND=driver up build -O3 main.up            # force external system driver (clang-18 / clang / cc)
 UP_LLVM_DRIVER=clang-18 up build -O3 main.up      # use a specific external Clang 18 driver
 UP_LLVM_LIB=/path/to/libup_llvm.so up build main.up
 ```

@@ -6,7 +6,7 @@ import file
 import process
 import crypto
 import io
-import compEmitIr, compEmitIrForTarget, compEmitIrForTargetOpt, compBuildCached, compBuildShared, compBuildWithDebugInfo, compBuildNativeFile, compCheckFile, compCacheDir, compHostPlatform, compShellQuote from compiler
+import compEmitIr, compEmitIrForTarget, compEmitIrForTargetOpt, compBuildCached, compBuildForRun, compBuildObjectFile, compBuildShared, compBuildWithDebugInfo, compBuildNativeFile, compCheckFile, compCacheDir, compHostPlatform, compShellQuote from compiler
 import llvmBackendSummary from llvm_backend
 import nbBackendSummary from native_link
 import wasmIsTarget from wasm_lower
@@ -25,12 +25,12 @@ import diagColorEnabled from diag
 import cliFilterColorFlags, cliFormatUnknownCommand, cliCompletionCmd from cli_completion
 
 func printUsage() {
-    print("""up 0.5.6
+    print("""up 0.5.7
 
 Usage:
   up run [-O0|-O2|-O3] [--backend auto|native|embedded] <file.up>  Compile and run
   up --script <file.up|subcmd...>             Run via decoupled upx Bytecode VM engine
-  up build [-O0|-O2|-O3] [--lto=thin|off] [--fp-contract] [-g] [-o out] [--target t] [--backend auto|native|embedded] [--shared] <file.up>  Build binary or shared library
+  up build [-O0|-O2|-O3] [-c|--emit-obj] [--lto=thin|off] [--fp-contract] [-g] [-o out] [--target t] [--backend auto|native|embedded] [--shared] <file.up>  Build binary, object, or shared library
   up debug [--native|--vm|--dap] [-b spec] [--batch cmds] [file.up]  Interactive or DAP debugger (udb)
   up udb   [--native|--vm|--dap] [-b spec] [--batch cmds] [file.up]  Alias for up debug
   up trace [run|calltree|flame|events|mem.histogram|vm.stats|ps|inspect] [...]  Exact call-tree tracing & jcmd diagnostics
@@ -71,7 +71,7 @@ func main() {
     cmd = args[1]
 
     if cmd == "version" || cmd == "--version" || cmd == "-v" {
-        print("up 0.5.6")
+        print("up 0.5.7")
         if len(args) >= 3 && (args[2] == "--verbose" || args[2] == "-V") {
             print("backend:", nbBackendSummary() + " + " + llvmBackendSummary())
         }
@@ -87,41 +87,21 @@ func main() {
         return
     }
     if cmd == "--script" || cmd == "script" {
-        upxBin = ""
-        if compHostPlatform() == "windows" {
-            wOut = process.capture("where upx 2>NUL")
-            wLines = wOut.split("\n")
-            if len(wLines) > 0 { upxBin = wLines[0].trim() }
-        } else {
-            upxBin = process.capture("command -v upx 2>/dev/null").trim()
-        }
+        upxBin = os.lookPath("upx")
         if upxBin == "" {
             io.eprintln("up --script: decoupled 'upx' engine binary not found in PATH")
             os.exit(1)
         }
-        sb = StrBuf()
-        if compHostPlatform() == "windows" {
-            sb.append("call \"" + upxBin + "\"")
-            if len(args) >= 3 && (args[2].endsWith(".up") || args[2].endsWith(".upx") || args[2].endsWith(".us")) {
-                sb.append(" run")
-            }
-            si = 2
-            while si < len(args) {
-                sb.append(" \"" + args[si] + "\"")
-                si += 1
-            }
-        } else {
-            sb.append("'" + upxBin + "'")
-            if len(args) >= 3 && (args[2].endsWith(".up") || args[2].endsWith(".upx") || args[2].endsWith(".us")) {
-                sb.append(" run")
-            }
-            si = 2
-            while si < len(args) {
-                sb.append(" '" + args[si].replace("'", "'\\''") + "'")
-                si += 1
-            }
+        runArgs = [upxBin]
+        if len(args) >= 3 && (args[2].endsWith(".up") || args[2].endsWith(".upx") || args[2].endsWith(".us")) {
+            runArgs.push("run")
         }
-        rc = process.exec(sb.str())
+        si = 2
+        while si < len(args) {
+            runArgs.push(args[si])
+            si += 1
+        }
+        rc = process.runInherit(runArgs, "")
         if rc != 0 { os.exit(rc) }
         return
     }
@@ -272,6 +252,7 @@ func main() {
         inFile = ""
         noCache = false
         sharedLib = false
+        emitObj = false
         debugSym = false
         backendOpt = ""
         i = 2
@@ -283,6 +264,7 @@ func main() {
             else if a == "-O3" { opt = "3"; optExplicit = true }
             else if a == "-Os" { opt = "s"; optExplicit = true }
             else if a == "-Oz" { opt = "z"; optExplicit = true }
+            else if a == "-c" || a == "--emit-obj" { emitObj = true }
             else if a == "-g" || a == "--debug" { debugSym = true }
             else if a == "--fp-contract" { os.setEnv("UP_FP_CONTRACT", "1") }
             else if a == "--thinlto" || a == "--lto=thin" { os.setEnv("UP_LTO", "thin") }
@@ -320,8 +302,22 @@ func main() {
             io.eprintln("error: file not found: " + inFile)
             os.exit(1)
         }
+        src = file.readAll(inFile)
+        if cmd == "run" && backendOpt != "native" && backendOpt != "native-o0" && !sharedLib && !debugSym && !emitObj && outPath == "" {
+            runBin = compBuildForRun(inFile, src, opt, target, noCache)
+            if runBin == "" { os.exit(1) }
+            rc2 = process.runInherit([runBin], "")
+            if rc2 != 0 { os.exit(rc2) }
+            return
+        }
         if outPath == "" {
-            if cmd == "build" && wasmIsTarget(target) {
+            if cmd == "build" && emitObj {
+                if inFile.endsWith(".up") {
+                    outPath = inFile.slice(0, len(inFile) - 3) + ".o"
+                } else {
+                    outPath = inFile + ".o"
+                }
+            } else if cmd == "build" && wasmIsTarget(target) {
                 if inFile.endsWith(".up") {
                     outPath = inFile.slice(0, len(inFile) - 3) + ".wasm"
                 } else {
@@ -334,10 +330,11 @@ func main() {
                 }
             }
         }
-        src = file.readAll(inFile)
         rc = 0
         if backendOpt == "native" || backendOpt == "native-o0" {
             rc = compBuildNativeFile(inFile, src, outPath, target)
+        } else if emitObj {
+            rc = compBuildObjectFile(inFile, src, outPath, opt, target, noCache)
         } else if sharedLib {
             rc = compBuildShared(inFile, src, outPath, opt, target, noCache)
         } else if debugSym {
@@ -353,12 +350,8 @@ func main() {
                 print("built", outPath, "(LLVM -O" + opt + ")")
             }
         } else {
-            runCmd = compShellQuote(outPath)
-            if compHostPlatform() == "windows" {
-                runCmd = "\"" + outPath.replace("/", "\\") + "\""
-            }
-            rc2 = process.exec(runCmd)
-            if rc2 != 0 { os.exit(1) }
+            rc2 = process.runInherit([outPath], "")
+            if rc2 != 0 { os.exit(rc2) }
         }
         return
     }

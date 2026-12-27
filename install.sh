@@ -205,6 +205,6 @@ HAS_EMBEDDED_BACKEND=0
 if [ -f "$SHARE_DIR/lib/libup_llvm.so" ] || [ -f "$SHARE_DIR/lib/libup_llvm.dylib" ] || [ -f "$SHARE_DIR/lib/libLLVM.dylib" ] || [ -f "$SHARE_DIR/lib/libLLVM-18.so" ]; then
     HAS_EMBEDDED_BACKEND=1
 fi
-if [ "$HAS_EMBEDDED_BACKEND" = "0" ] && ! command -v zig >/dev/null 2>&1 && ! command -v clang-18 >/dev/null 2>&1 && [ -z "${UP_LLVM_DRIVER:-}" ]; then
-    printf 'warn no embedded LLVM backend or external driver found (install zig 0.13+ or clang-18, or set UP_LLVM_DRIVER)\n'
+if [ "$HAS_EMBEDDED_BACKEND" = "0" ] && ! command -v clang-18 >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1 && [ -z "${UP_LLVM_DRIVER:-}" ]; then
+    printf 'warn no embedded LLVM backend or system C/LLVM driver found (install clang-18 / llvm@18, or set UP_LLVM_DRIVER)\n'
 fi

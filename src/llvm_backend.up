@@ -291,9 +291,12 @@ func llvmLibCandidatesFor(host: str) -> List<str> {
         cands.push("libLLVM.so.18.1")
         cands.push("libLLVM.so.18")
         cands.push("/usr/lib/llvm-18/lib/libLLVM.so.1")
+        cands.push("/usr/lib/llvm-18/lib/libLLVM-18.so.1")
+        cands.push("/usr/lib/llvm18/lib/libLLVM.so.18.1")
         cands.push("/usr/lib/x86_64-linux-gnu/libLLVM-18.so")
         cands.push("/usr/lib/aarch64-linux-gnu/libLLVM-18.so")
         cands.push("/usr/lib64/libLLVM.so.18.1")
+        cands.push("/usr/lib/libLLVM.so.18.1")
         cands.push("/usr/lib/libLLVM-18.so")
     }
     return cands
@@ -340,13 +343,83 @@ func llvmLldCandidates() -> List<str> {
 
 # Global atomic status slots:
 # 200: 1 once initialized
-# 201: 1 if in-process libLLVM is loaded and targets initialized
+# 201: 1 if in-process libLLVM is loaded
 # 202: 1 if in-process LLD (`up_lld_link`) is loaded
+# 203: 1 if X86 target initialized
+# 204: 1 if AArch64 target initialized
+# 205: 1 if WebAssembly target initialized
 
 func llvmResetBackendState() -> nil {
     c.setGlobal(200, c.null())
     c.setGlobal(201, c.null())
     c.setGlobal(202, c.null())
+}
+
+func llvmEnsureTargetInit(target: str) -> nil {
+    if c.getGlobal(201).addr() != 1 { return }
+    lo = target.toLower()
+    needX86 = false
+    needArm = false
+    needWasm = false
+    if lo == "" {
+        hos = llvmHostOs()
+        if hos == "windows" {
+            needX86 = true
+        } else if hos == "macos" || hos == "darwin" {
+            if file.exists("/opt/homebrew") || !file.exists("/usr/local/Homebrew") { needArm = true }
+            else { needX86 = true }
+        } else if llvmHostIsX64() {
+            needX86 = true
+        } else {
+            needArm = true
+        }
+    } else if lo.startsWith("wasm") {
+        needWasm = true
+    } else if lo.contains("aarch64") || lo.contains("arm64") || lo == "ios" || lo == "ios-sim" {
+        needArm = true
+    } else {
+        needX86 = true
+        if !lo.contains("x86_64") && !lo.contains("amd64") && !lo.contains("i686") {
+            needArm = true
+            needWasm = true
+        }
+    }
+    if needX86 && c.getGlobal(203).addr() == 0 {
+        if c.hasSym("__up_llvm__", "LLVMInitializeX86TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeX86AsmPrinter") {
+            llvmInitX86TargetInfo()
+            llvmInitX86Target()
+            llvmInitX86TargetMC()
+            llvmInitX86AsmPrinter()
+            if c.hasSym("__up_llvm__", "LLVMInitializeX86AsmParser") {
+                llvmInitX86AsmParser()
+            }
+        }
+        c.setGlobal(203, c.null().offset(1))
+    }
+    if needArm && c.getGlobal(204).addr() == 0 {
+        if c.hasSym("__up_llvm__", "LLVMInitializeAArch64TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeAArch64AsmPrinter") {
+            llvmInitAArch64TargetInfo()
+            llvmInitAArch64Target()
+            llvmInitAArch64TargetMC()
+            llvmInitAArch64AsmPrinter()
+            if c.hasSym("__up_llvm__", "LLVMInitializeAArch64AsmParser") {
+                llvmInitAArch64AsmParser()
+            }
+        }
+        c.setGlobal(204, c.null().offset(1))
+    }
+    if needWasm && c.getGlobal(205).addr() == 0 {
+        if c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyTargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyAsmPrinter") {
+            llvmInitWasmTargetInfo()
+            llvmInitWasmTarget()
+            llvmInitWasmTargetMC()
+            llvmInitWasmAsmPrinter()
+            if c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyAsmParser") {
+                llvmInitWasmAsmParser()
+            }
+        }
+        c.setGlobal(205, c.null().offset(1))
+    }
 }
 
 func llvmBackendInit() -> bool {
@@ -366,6 +439,7 @@ func llvmBackendInit() -> bool {
 
     # Probe & register libLLVM
     llvmFound = false
+    foundCand = ""
     cands = llvmLibCandidates()
     for i in range(len(cands)) {
         cand = cands[i]
@@ -375,6 +449,7 @@ func llvmBackendInit() -> bool {
         if c.hasLib("@reg:__up_llvm__=" + cand) {
             if c.hasSym("__up_llvm__", "LLVMContextCreate") && c.hasSym("__up_llvm__", "LLVMRunPasses") && c.hasSym("__up_llvm__", "LLVMTargetMachineEmitToFile") {
                 llvmFound = true
+                foundCand = cand
                 break
             }
         }
@@ -388,48 +463,12 @@ func llvmBackendInit() -> bool {
         _ = llvmGlibcMallopt(-8, 2)
     }
 
-    # Initialize all available LLVM targets once on main thread
-    if c.hasSym("__up_llvm__", "LLVMInitializeX86TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeX86AsmPrinter") {
-        llvmInitX86TargetInfo()
-        llvmInitX86Target()
-        llvmInitX86TargetMC()
-        llvmInitX86AsmPrinter()
-        if c.hasSym("__up_llvm__", "LLVMInitializeX86AsmParser") {
-            llvmInitX86AsmParser()
-        }
-    }
-    if c.hasSym("__up_llvm__", "LLVMInitializeAArch64TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeAArch64AsmPrinter") {
-        llvmInitAArch64TargetInfo()
-        llvmInitAArch64Target()
-        llvmInitAArch64TargetMC()
-        llvmInitAArch64AsmPrinter()
-        if c.hasSym("__up_llvm__", "LLVMInitializeAArch64AsmParser") {
-            llvmInitAArch64AsmParser()
-        }
-    }
-    if c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyTargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyAsmPrinter") {
-        llvmInitWasmTargetInfo()
-        llvmInitWasmTarget()
-        llvmInitWasmTargetMC()
-        llvmInitWasmAsmPrinter()
-        if c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyAsmParser") {
-            llvmInitWasmAsmParser()
-        }
-    }
     c.setGlobal(201, c.null().offset(1))
 
-    # Probe & register in-process LLD (`up_lld_link`)
+    # Probe & register in-process LLD (`up_lld_link`) directly from the loaded library first
     if c.hasSym("__up_llvm__", "up_lld_link") {
-        # Re-open the already-found libLLVM under "__up_lld__"
-        for i in range(len(cands)) {
-            cand = cands[i]
-            if cand != "" && (cand.contains("/") || cand.contains("\\")) && !file.exists(cand) {
-                continue
-            }
-            if c.hasLib("@reg:__up_lld__=" + cand) && c.hasSym("__up_lld__", "up_lld_link") {
-                c.setGlobal(202, c.null().offset(1))
-                break
-            }
+        if c.hasLib("@reg:__up_lld__=" + foundCand) && c.hasSym("__up_lld__", "up_lld_link") {
+            c.setGlobal(202, c.null().offset(1))
         }
     }
     if c.getGlobal(202).addr() == 0 {
@@ -502,6 +541,18 @@ func llvmBackendDiagReason() -> str {
     return "embedded LLVM 18 library not found (exe=" + irResolveExePath() + ", searched=" + shown.str() + ")"
 }
 
+func llvmDetectSystemDriver() -> str {
+    drv = os.env("UP_LLVM_DRIVER")
+    if drv != "" { return drv }
+    cands = ["clang-18", "clang", "cc", "gcc"]
+    for i in range(len(cands)) {
+        if os.lookPath(cands[i]) != "" {
+            return cands[i]
+        }
+    }
+    return "clang"
+}
+
 func llvmBackendSummary() -> str {
     mode = llvmBackendMode()
     if mode == "embedded" {
@@ -510,8 +561,7 @@ func llvmBackendSummary() -> str {
     if mode == "embedded-llvm" {
         return "embedded-llvm (libLLVM 18 in-process + lld linker)"
     }
-    drv = os.env("UP_LLVM_DRIVER")
-    if drv == "" { drv = "zig cc" }
+    drv = llvmDetectSystemDriver()
     return "driver (" + drv + ") [embedded unavailable: " + llvmBackendDiagReason() + "]"
 }
 
@@ -597,6 +647,7 @@ func llvmCompileIrToObjEx(ir: str, outObjPath: str, optLevel: str, target: str, 
     if thinLto && !llvmHasThinLto() {
         return -2
     }
+    llvmEnsureTargetInit(target)
     ctx = llvmContextCreate()
     if ctx.isNull() {
         io.eprintln("up: embedded LLVM failed to create context")
@@ -800,9 +851,109 @@ func llvmLinuxDynLinker(arch: str, musl: bool) -> str {
         return "/lib/ld-musl-x86_64.so.1"
     }
     if arch == "aarch64" {
-        return llvmFindFirstExisting(["/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-aarch64.so.1"])
+        found = llvmFindFirstExisting(["/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-aarch64.so.1"])
+        if found != "" { return found }
+        return "/lib/ld-linux-aarch64.so.1"
     }
-    return llvmFindFirstExisting(["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2"])
+    found = llvmFindFirstExisting(["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2"])
+    if found != "" { return found }
+    return "/lib64/ld-linux-x86-64.so.2"
+}
+
+func llvmLinuxStubSyms(kind: str) -> List<str> {
+    if kind == "libm" {
+        return [
+            "acos", "asin", "atan", "atan2", "cbrt", "ceil", "cos", "cosh", "exp", "fabs",
+            "floor", "fmod", "hypot", "log", "log10", "log2", "pow", "round", "sin", "sinh",
+            "sqrt", "tan", "tanh", "trunc"
+        ]
+    }
+    syms = [
+        "__libc_start_main", "__errno_location", "__tls_get_addr", "__cxa_atexit",
+        "abort", "accept", "accept4", "access", "atoi", "bcmp", "bind", "calloc", "chdir",
+        "chmod", "clock_gettime", "close", "closedir", "connect", "dlclose", "dlopen", "dlsym",
+        "dup2", "epoll_create1", "epoll_ctl", "epoll_wait", "eventfd", "execl", "execvp",
+        "exit", "_exit", "fclose", "fcntl", "fflush", "fopen", "fork", "fread", "free",
+        "freeaddrinfo", "fsync", "ftruncate", "fwrite", "getaddrinfo", "getcwd", "getenv",
+        "gethostname", "getpeername", "getpid", "getppid", "getrusage", "getsockname",
+        "getsockopt", "gmtime_r", "grantpt", "htons", "inet_ntop", "inet_pton", "ioctl",
+        "isatty", "kill", "listen", "localtime_r", "longjmp", "_longjmp", "lseek", "malloc",
+        "mallopt", "malloc_trim", "memchr", "memcmp", "memcpy", "memmove", "memset", "mkdir",
+        "mmap", "munmap", "nanosleep", "ntohs", "open", "opendir", "pclose", "pipe", "poll",
+        "popen", "posix_openpt", "pread", "printf", "pthread_attr_destroy", "pthread_attr_init",
+        "pthread_attr_setstacksize", "pthread_cond_broadcast", "pthread_cond_destroy",
+        "pthread_cond_init", "pthread_cond_signal", "pthread_cond_wait", "pthread_create",
+        "pthread_detach", "pthread_join", "pthread_mutex_destroy", "pthread_mutex_init",
+        "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock",
+        "pthread_rwlock_destroy", "pthread_rwlock_init", "pthread_rwlock_rdlock",
+        "pthread_rwlock_unlock", "pthread_rwlock_wrlock", "pthread_self", "ptsname", "putchar",
+        "puts", "raise", "read", "readdir", "readlink", "realpath", "realloc", "recv",
+        "recvfrom", "regcomp", "regexec", "regfree", "rename", "rmdir", "sched_yield", "send",
+        "sendfile", "sendto", "setenv", "_setjmp", "setpgid", "setsid", "setsockopt",
+        "shutdown", "signal", "snprintf", "socket", "stat", "strchr", "strcmp", "strdup",
+        "strlen", "strstr", "strtod", "strtoll", "symlink", "syscall", "sysconf", "system",
+        "tcflush", "tcgetattr", "tcsetattr", "time", "timegm", "umask", "unlink", "unlockpt",
+        "unsetenv", "usleep", "utimes", "waitpid", "write", "writev"
+    ]
+    if kind == "musl" {
+        ms = llvmLinuxStubSyms("libm")
+        for i in range(len(ms)) { syms.push(ms[i]) }
+    }
+    return syms
+}
+
+func llvmLinuxStubIr(kind: str) -> str {
+    syms = llvmLinuxStubSyms(kind)
+    sb = StrBuf()
+    for i in range(len(syms)) {
+        sb.append("define void @" + syms[i] + "() {\n  ret void\n}\n")
+    }
+    return sb.str()
+}
+
+func llvmEnsureLinuxStubSo(cdir: str, arch: str, kind: str, soname: str) -> str {
+    tgt = arch + "-linux-gnu"
+    if kind == "musl" { tgt = arch + "-linux-musl" }
+    ir = llvmLinuxStubIr(kind)
+    h = crypto.sha256("up_elf_stub_v1|" + arch + "|" + soname + "|" + ir).slice(0, 16)
+    soPath = cdir + "/stub_" + arch + "_" + kind + "_" + h + ".so"
+    if file.exists(soPath) { return soPath }
+    objPath = llvmEnsureCachedObj(cdir, "stub_obj_" + arch + "_" + kind, ir, tgt)
+    if objPath == "" { return "" }
+    tmpSo = soPath + "." + str(os.pid()) + "_" + crypto.randomHex(6) + ".tmp.so"
+    lrc = llvmInvokeLld(0, ["ld.lld", "-shared", "-soname", soname, objPath, "-o", tmpSo])
+    if lrc != 0 {
+        if file.exists(tmpSo) { _ = file.remove(tmpSo) }
+        return ""
+    }
+    if !file.rename(tmpSo, soPath) {
+        if file.exists(soPath) {
+            _ = file.remove(tmpSo)
+        } else {
+            _ = file.remove(soPath)
+            if !file.rename(tmpSo, soPath) {
+                _ = file.remove(tmpSo)
+                return ""
+            }
+        }
+    }
+    return soPath
+}
+
+func llvmEnsureLinuxCrossStubLibs(cdir: str, arch: str, musl: bool) -> List<str> {
+    libs = List<str>()
+    if musl {
+        soname = "ld-musl-x86_64.so.1"
+        if arch == "aarch64" { soname = "ld-musl-aarch64.so.1" }
+        s = llvmEnsureLinuxStubSo(cdir, arch, "musl", soname)
+        if s != "" { libs.push(s) }
+        return libs
+    }
+    libcSo = llvmEnsureLinuxStubSo(cdir, arch, "libc", "libc.so.6")
+    libmSo = llvmEnsureLinuxStubSo(cdir, arch, "libm", "libm.so.6")
+    if libcSo != "" { libs.push(libcSo) }
+    if libmSo != "" { libs.push(libmSo) }
+    return libs
 }
 
 func llvmLinuxRuntimeLibs(arch: str, musl: bool) -> List<str> {
@@ -834,6 +985,38 @@ func llvmLinuxRuntimeLibs(arch: str, musl: bool) -> List<str> {
     if libdl != "" { libs.push(libdl) }
     if ldso != "" { libs.push(ldso) }
     return libs
+}
+
+func llvmFindWasiSysroot() -> str {
+    envSys = os.env("UP_WASI_SYSROOT")
+    if envSys != "" && (file.exists(envSys + "/lib/wasm32-wasi/libc.a") || file.exists(envSys + "/lib/wasm32-wasip1/libc.a")) {
+        return envSys
+    }
+    wasiSdk = os.env("WASI_SDK_PATH")
+    if wasiSdk != "" {
+        cand = wasiSdk.replace("\\", "/") + "/share/wasi-sysroot"
+        if file.exists(cand + "/lib/wasm32-wasi/libc.a") || file.exists(cand + "/lib/wasm32-wasip1/libc.a") {
+            return cand
+        }
+    }
+    rt = irFindRuntimeDir()
+    cands = [
+        rt + "/sysroot/wasi",
+        "/opt/wasi-sdk/share/wasi-sysroot",
+        "/usr/share/wasi-sysroot"
+    ]
+    home = os.env("HOME")
+    if home != "" {
+        cands.push(home + "/.local/share/up/wasi-sysroot")
+        cands.push(home + "/.local/opt/wasi-sysroot")
+    }
+    for i in range(len(cands)) {
+        c = cands[i]
+        if file.exists(c + "/lib/wasm32-wasi/libc.a") || file.exists(c + "/lib/wasm32-wasip1/libc.a") {
+            return c
+        }
+    }
+    return ""
 }
 
 func llvmFindMacSysLib() -> str {
@@ -890,7 +1073,7 @@ func llvmInvokeLld(flavor: int, args: List<str>) -> int {
         return rc
     }
 
-    # 2. Fall back to bundled or PATH standalone LLD executable (ld.lld / ld64.lld / lld-link / wasm-ld) or zig lld subcommand
+    # 2. Fall back to bundled or PATH standalone LLD executable (ld.lld / ld64.lld / lld-link / wasm-ld) — zero Zig dependency
     exe = ""
     isWin = llvmHostOs() == "windows"
     binName = "ld.lld"
@@ -910,67 +1093,30 @@ func llvmInvokeLld(flavor: int, args: List<str>) -> int {
     }
 
     if exe == "" {
-        if flavor == 0 {
-            if !isWin && process.capture("command -v ld.lld 2>/dev/null").trim() != "" {
-                exe = "ld.lld"
-            } else if !isWin && process.capture("command -v zig 2>/dev/null").trim() != "" {
-                exe = "zig ld.lld"
-            }
-        } else if flavor == 1 {
-            if !isWin && process.capture("command -v ld64.lld 2>/dev/null").trim() != "" {
-                exe = "ld64.lld"
-            }
-        } else if flavor == 2 {
-            if isWin {
-                if process.capture("where lld-link 2>NUL").trim() != "" {
-                    exe = "lld-link"
-                } else if process.capture("where zig 2>NUL").trim() != "" {
-                    exe = "zig lld-link"
-                }
-            } else if process.capture("command -v lld-link 2>/dev/null").trim() != "" {
-                exe = "lld-link"
-            } else if process.capture("command -v zig 2>/dev/null").trim() != "" {
-                exe = "zig lld-link"
-            }
-        } else if flavor == 3 {
-            if !isWin && process.capture("command -v wasm-ld 2>/dev/null").trim() != "" {
-                exe = "wasm-ld"
-            } else if !isWin && process.capture("command -v zig 2>/dev/null").trim() != "" {
-                exe = "zig wasm-ld"
-            }
-        }
+        exe = os.lookPath(binName)
     }
     if exe == "" {
         return -2
     }
 
-    sb = StrBuf()
-    if exe.contains("/") || exe.contains("\\") {
-        if isWin {
-            sb.append("call \"" + exe.replace("/", "\\") + "\"")
-        } else {
-            sb.append("'" + exe.replace("'", "'\\''") + "'")
-        }
+    runArgs = List<str>()
+    if isWin {
+        runArgs.push(exe.replace("/", "\\"))
     } else {
-        sb.append(exe)
+        runArgs.push(exe)
     }
     rspPath = ""
     if isWin && len(args) > 16 {
         rspPath = llvmWriteLldRspFile(args)
-        sb.append(" \"@" + rspPath + "\"")
+        runArgs.push("@" + rspPath)
     } else {
         i = 1
         while i < len(args) {
-            a = args[i]
-            if isWin {
-                sb.append(" \"" + a.replace("\"", "\\\"") + "\"")
-            } else {
-                sb.append(" '" + a.replace("'", "'\\''") + "'")
-            }
+            runArgs.push(args[i])
             i += 1
         }
     }
-    rc = process.exec(sb.str())
+    rc = process.runInherit(runArgs, "")
     if rspPath != "" && file.exists(rspPath) {
         file.remove(rspPath)
     }
@@ -1044,8 +1190,27 @@ func llvmLinkObjectsFull(cdir: str, objPaths: List<str>, outPath: str, target: s
         return llvmInvokeLld(3, args)
     }
     if lo.startsWith("wasm32") {
-        # wasm32-wasi requires WASI libc sysroot
-        return -2
+        wasiSys = llvmFindWasiSysroot()
+        if wasiSys == "" { return -2 }
+        wasiLibDir = wasiSys + "/lib/wasm32-wasi"
+        if !file.exists(wasiLibDir + "/libc.a") {
+            wasiLibDir = wasiSys + "/lib/wasm32-wasip1"
+        }
+        if !file.exists(wasiLibDir + "/libc.a") { return -2 }
+        crt1 = wasiLibDir + "/crt1-command.o"
+        if !file.exists(crt1) { crt1 = wasiLibDir + "/crt1.o" }
+        if !file.exists(crt1) { return -2 }
+        wasmRtObj = llvmEnsureCachedObj(cdir, "wasm_rt", llvmWasmRtIr(), "wasm32")
+        args = ["wasm-ld", "-L" + wasiLibDir, crt1, "--export-dynamic", "-z", "stack-size=" + stackSz, "--gc-sections", "--strip-all"]
+        for i in range(len(objPaths)) { args.push(objPaths[i]) }
+        if wasmRtObj != "" { args.push(wasmRtObj) }
+        args.push(wasiLibDir + "/libc.a")
+        if file.exists(wasiLibDir + "/libwasi-emulated-signal.a") { args.push(wasiLibDir + "/libwasi-emulated-signal.a") }
+        if file.exists(wasiLibDir + "/libwasi-emulated-process-clocks.a") { args.push(wasiLibDir + "/libwasi-emulated-process-clocks.a") }
+        if file.exists(wasiLibDir + "/libclang_rt.builtins-wasm32.a") { args.push(wasiLibDir + "/libclang_rt.builtins-wasm32.a") }
+        args.push("-o")
+        args.push(outPath)
+        return llvmInvokeLld(3, args)
     }
 
     rtDir = irFindRuntimeDir()
@@ -1122,47 +1287,50 @@ func llvmLinkObjectsFull(cdir: str, objPaths: List<str>, outPath: str, target: s
         return wrc
     }
 
-    # 4. Linux ELF (`ld.lld`) — zero crt1.o, zero libc-dev, works on glibc & musl!
+    # 4. Linux ELF (`ld.lld`) — zero crt1.o, zero libc-dev, works natively AND cross-links glibc/musl/aarch64 with zero Zig!
     isLinuxHost = llvmHostOs() == "linux"
     if target != "" && !lo.contains("linux") {
         return -2
     }
-    # Cross-arch Linux linking requires target sysroot libs; only link directly when matching host arch/libc
     arch = "x86_64"
     if lo.contains("aarch64") || lo.contains("arm64") {
         arch = "aarch64"
     } else if target == "" && !llvmHostIsX64() {
         arch = "aarch64"
     }
-    if !isLinuxHost {
-        return -2
-    }
     hostArch = "x86_64"
     if !llvmHostIsX64() { hostArch = "aarch64" }
-    if arch != hostArch {
-        return -2
-    }
+    hostMusl = isLinuxHost && (file.exists("/lib/ld-musl-x86_64.so.1") || file.exists("/lib/ld-musl-aarch64.so.1")) && !file.exists("/lib64/ld-linux-x86-64.so.2") && !file.exists("/lib/x86_64-linux-gnu/libc.so.6") && !file.exists("/lib/ld-linux-aarch64.so.1")
 
     musl = lo.contains("musl")
     if target == "" {
         if os.env("UP_LIBC") == "musl" {
             musl = true
-        } else if (file.exists("/lib/ld-musl-x86_64.so.1") || file.exists("/lib/ld-musl-aarch64.so.1")) && !file.exists("/lib64/ld-linux-x86-64.so.2") && !file.exists("/lib/x86_64-linux-gnu/libc.so.6") && !file.exists("/lib/ld-linux-aarch64.so.1") {
+        } else if hostMusl {
             musl = true
         }
-    } else if musl != ((file.exists("/lib/ld-musl-x86_64.so.1") || file.exists("/lib/ld-musl-aarch64.so.1")) && !file.exists("/lib64/ld-linux-x86-64.so.2") && !file.exists("/lib/x86_64-linux-gnu/libc.so.6") && !file.exists("/lib/ld-linux-aarch64.so.1")) {
-        return -2
     }
 
     dynLinker = llvmLinuxDynLinker(arch, musl)
-    rlibs = llvmLinuxRuntimeLibs(arch, musl)
+    rlibs = List<str>()
+    if isLinuxHost && arch == hostArch && musl == hostMusl {
+        rlibs = llvmLinuxRuntimeLibs(arch, musl)
+    }
+    if len(rlibs) == 0 {
+        rlibs = llvmEnsureLinuxCrossStubLibs(cdir, arch, musl)
+    }
     if dynLinker == "" || len(rlibs) == 0 {
         return -2
     }
 
     crtObj = ""
     if !sharedLib && !inlineCrt {
-        crtObj = llvmEnsureCachedObj(cdir, "crt_linux_" + arch, llvmLinuxCrtIr(arch), target)
+        crtTarget = target
+        if crtTarget == "" {
+            if musl { crtTarget = arch + "-linux-musl" }
+            else { crtTarget = arch + "-linux-gnu" }
+        }
+        crtObj = llvmEnsureCachedObj(cdir, "crt_linux_" + arch, llvmLinuxCrtIr(arch), crtTarget)
         if crtObj == "" { return 1 }
     }
     args = llvmBuildLinuxLinkArgs(crtObj, objPaths, outPath, sharedLib, debugSym, dynLinker, rlibs)

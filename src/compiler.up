@@ -3,18 +3,20 @@
 import os
 import io
 import file
+import bytes
 import process
 import crypto
+import lexFile from lexer
 import Parser from parser
-import loaderParseWithImports, loaderParseWithImportsOpt, loaderParseWithExtra, loaderDirOf from loader
+import loaderParseWithImports, loaderParseWithImportsOpt, loaderParseWithExtra, loaderDirOf, loaderHashTransitiveDeps from loader
 import TypeChecker from types
 import BorrowChecker from borrow
 import Optimizer from optimizer
 import Codegen from codegen
 import Diag, diagRender, diagDedup from diag
-import irFindRuntimeDir from ir_prune
+import irFindRuntimeDir, irResolveExePath, irRuntimeFingerprint from ir_prune
 import wasmIsTarget, wasmIsFreestanding, wasmNormalizeTarget, wasmLowerIr from wasm_lower
-import llvmHasEmbeddedCodegen, llvmHasThinLto, llvmBackendDiagReason, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinkObjects, llvmLinkObjectsEx, llvmLinkObjectsFull, llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr from llvm_backend
+import llvmHasEmbeddedCodegen, llvmHasThinLto, llvmEnsureTargetInit, llvmDetectSystemDriver, llvmBackendDiagReason, llvmCompileIrToObj, llvmCompileIrToThinLtoBitcode, llvmLinkObjects, llvmLinkObjectsEx, llvmLinkObjectsFull, llvmCanInlineLinuxCrt, llvmInlineLinuxCrtIr from llvm_backend
 import nbTryCompileAndLink from native_link
 
 func compPrintDiags(diags: List<Diag>, fallbackErrs: List<str>, sources: Map<str, str>) -> nil {
@@ -134,12 +136,42 @@ func compHostPlatform() -> str {
 }
 
 func compCopyFile(srcPath: str, dstPath: str) -> int {
-    if compHostPlatform() == "windows" {
-        s = srcPath.replace("/", "\\")
-        d = dstPath.replace("/", "\\")
-        return process.exec("copy /Y \"" + s + "\" \"" + d + "\" >NUL")
+    if srcPath == dstPath { return 0 }
+    if !file.copy(srcPath, dstPath) { return 1 }
+    if compHostPlatform() != "windows" && !dstPath.endsWith(".o") && !dstPath.endsWith(".a") && !dstPath.endsWith(".wasm") {
+        _ = file.chmod(dstPath, 493)
     }
-    return process.exec("cp " + compShellQuote(srcPath) + " " + compShellQuote(dstPath))
+    return 0
+}
+
+func compArPadField(s: str, width: int) -> str {
+    if len(s) >= width { return s.slice(0, width) }
+    sb = StrBuf()
+    sb.append(s)
+    for i in range(width - len(s)) { sb.append(" ") }
+    return sb.str()
+}
+
+func compWriteArArchive(objPath: str, arPath: str) -> int {
+    objBytes = file.readBytes(objPath)
+    n = len(objBytes)
+    if n <= 0 { return 1 }
+    hdr = "!<arch>\n" + compArPadField("up_module.o", 16) + compArPadField("0", 12) + compArPadField("0", 6) + compArPadField("0", 6) + compArPadField("100644", 8) + compArPadField(str(n), 10) + "`\n"
+    pad = 0
+    if (n & 1) == 1 { pad = 1 }
+    out = bytes.alloc(len(hdr) + n + pad)
+    for i in range(len(hdr)) {
+        _ = out.set(i, hdr.byteAt(i))
+    }
+    off = len(hdr)
+    for i in range(n) {
+        _ = out.set(off + i, objBytes.get(i))
+    }
+    if pad == 1 {
+        _ = out.set(off + n, 10)
+    }
+    if file.writeBytes(arPath, out) < 0 { return 1 }
+    return 0
 }
 
 func compRunCc(cmd: str) -> int {
@@ -637,20 +669,17 @@ func compBuildWasm(entryPath: str, entrySrc: str, outPath: str, optLevel: str, t
         return 0
     }
 
-    if freestanding {
-        embRc = compTryEmbeddedCompileAndLink(cdir, ir, key, cachedBin, optLevel, normT, false, false, stackSz)
-        if embRc == 0 {
-            if outPath != cachedBin { return compCopyFile(cachedBin, outPath) }
-            return 0
-        }
-        if embRc > 0 { return embRc }
+    embRc = compTryEmbeddedCompileAndLink(cdir, ir, key, cachedBin, optLevel, normT, false, false, stackSz)
+    if embRc == 0 {
+        if outPath != cachedBin { return compCopyFile(cachedBin, outPath) }
+        return 0
     }
+    if embRc > 0 { return embRc }
 
     llPath = cdir + "/wasm_" + key + ".ll"
     file.writeAll(llPath, ir)
 
-    driver = os.env("UP_LLVM_DRIVER")
-    if driver == "" { driver = "zig cc" }
+    driver = compResolveDriver(normT)
 
     flags = "-target " + normT + " -O" + optLevel
     if optLevel != "0" {
@@ -1211,7 +1240,7 @@ func compResolveDriver(target: str) -> str {
         ndkClang = compFindAndroidNdkClang(target)
         if ndkClang != "" { return ndkClang }
     }
-    return "zig cc"
+    return llvmDetectSystemDriver()
 }
 
 func compBuildMonolithic(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool) -> int {
@@ -1336,25 +1365,28 @@ func compBuildMonolithicIr(ir: str, outPath: str, optLevel: str, target: str, no
         if embRc > 0 { return embRc }
     }
 
-    llPath = cdir + "/mod_" + key + ".ll"
-    file.writeAll(llPath, ir)
-
-    driver = compResolveDriver(target)
-
     if isIos {
-        zigTgt = compNormalizeIosTarget(target)
+        iosTgt = compNormalizeIosTarget(target)
         objPath = cdir + "/ios_" + key + ".o"
-        iosFlags = "-O" + optLevel + " -Xclang -O" + optLevel + " -fPIC -c -target " + zigTgt
-        if optLevel == "3" { iosFlags = iosFlags + " -fvectorize -fslp-vectorize" }
-        ccCmd = driver + " " + iosFlags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\" -o \"" + objPath + "\""
-        rc = process.exec(ccCmd)
+        rc = -2
+        if llvmHasEmbeddedCodegen() {
+            rc = llvmCompileIrToObj(ir, objPath, optLevel, iosTgt)
+        }
+        if rc == -2 {
+            llPathIos = cdir + "/mod_" + key + ".ll"
+            file.writeAll(llPathIos, ir)
+            driverIos = compResolveDriver(target)
+            iosFlags = "-O" + optLevel + " -Xclang -O" + optLevel + " -fPIC -c -target " + iosTgt
+            if optLevel == "3" { iosFlags = iosFlags + " -fvectorize -fslp-vectorize" }
+            ccCmd = driverIos + " " + iosFlags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPathIos + "\" -o \"" + objPath + "\""
+            rc = process.exec(ccCmd)
+        }
         if rc != 0 { return rc }
         if outPath.endsWith(".o") {
             rc2 = compCopyFile(objPath, cachedBin)
             if rc2 != 0 { return rc2 }
         } else {
-            arCmd = "zig ar rcs \"" + cachedBin + "\" \"" + objPath + "\""
-            rc2 = process.exec(arCmd)
+            rc2 = compWriteArArchive(objPath, cachedBin)
             if rc2 != 0 { return rc2 }
         }
         if outPath != cachedBin {
@@ -1362,6 +1394,11 @@ func compBuildMonolithicIr(ir: str, outPath: str, optLevel: str, target: str, no
         }
         return 0
     }
+
+    llPath = cdir + "/mod_" + key + ".ll"
+    file.writeAll(llPath, ir)
+
+    driver = compResolveDriver(target)
 
     flags = "-O" + optLevel + " -Xclang -O" + optLevel
     if optLevel == "3" {
@@ -1440,6 +1477,69 @@ func compBuildNativeFile(entryPath: str, entrySrc: str, outPath: str, target: st
     return nbTryCompileAndLink(p, tc, outPath, target, true)
 }
 
+func compBuildObjectFile(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, noCache: bool) -> int {
+    ir = compEmitIrForTargetOptEx(entryPath, entrySrc, target, "", 0, optLevel, noCache)
+    if ir == "" { return 1 }
+    if llvmHasEmbeddedCodegen() {
+        return llvmCompileIrToObj(ir, outPath, optLevel, target)
+    }
+    cdir = compCacheDir()
+    llPath = cdir + "/obj_" + crypto.sha256(outPath + "|" + ir).slice(0, 16) + "_" + str(os.pid()) + ".ll"
+    file.writeAll(llPath, ir)
+    driver = compResolveDriver(target)
+    flags = "-c -O" + optLevel
+    if optLevel != "0" { flags = flags + " -Xclang -O" + optLevel }
+    flags = flags + compZigTargetFlag(driver, target)
+    rc = process.exec(driver + " " + flags + " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument \"" + llPath + "\" -o \"" + outPath + "\"")
+    if file.exists(llPath) { _ = file.remove(llPath) }
+    if rc != 0 { compReportDriverFailure(driver, rc) }
+    return rc
+}
+
+func compFastEnvSig() -> str {
+    exe = irResolveExePath()
+    exeSig = exe
+    if exe != "" {
+        exeSig = exe + ":" + str(file.size(exe)) + ":" + str(file.mtime(exe))
+    }
+    return exeSig + "|" + irRuntimeFingerprint() + "|" + os.env("UP_BACKEND") + "|" + os.env("UP_LLVM_DRIVER") + "|" + os.env("UP_FP_CONTRACT") + "|" + os.env("UP_LTO") + "|" + os.env("UP_LIBC")
+}
+
+func compBuildForRun(entryPath: str, entrySrc: str, optLevel: str, target: str, noCache: bool) -> str {
+    cdir = compCacheDir()
+    canFast = !noCache && target == "" && !entrySrc.contains("@embed") && os.env("UP_EXTRA_OBJS") == "" && os.env("UP_EXTRA_IR") == "" && os.env("UP_CACHE_STATS") != "1" && os.env("UP_NO_SPLIT") != "1"
+    ptrPath = ""
+    outBin = ""
+    if canFast {
+        depHash = "noimp"
+        if entrySrc.contains("import ") {
+            toks = lexFile(entrySrc, entryPath)
+            depHash = loaderHashTransitiveDeps(entryPath, toks)
+        }
+        fkey = crypto.sha256("up_fastrun_v1|" + optLevel + "|" + compFastEnvSig() + "|" + depHash + "|" + entrySrc)
+        ptrPath = cdir + "/fastrun_" + fkey + ".ptr"
+        if file.exists(ptrPath) {
+            cachedTarget = file.readAll(ptrPath).trim()
+            if cachedTarget != "" && file.exists(cachedTarget) {
+                return cachedTarget
+            }
+        }
+        outBin = cdir + "/fastrun_" + fkey
+        if compHostPlatform() == "windows" { outBin = outBin + ".exe" }
+    } else {
+        outBin = cdir + "/run_" + crypto.sha256(entryPath)
+        if compHostPlatform() == "windows" { outBin = outBin + ".exe" }
+    }
+    rc = compBuildCached(entryPath, entrySrc, outBin, optLevel, target, "", 0, noCache)
+    if rc != 0 { return "" }
+    if ptrPath != "" {
+        tmpPtr = ptrPath + "." + str(os.pid()) + ".tmp"
+        file.writeAll(tmpPtr, outBin)
+        _ = file.rename(tmpPtr, ptrPath)
+    }
+    return outBin
+}
+
 func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str, target: str, covFile: str, covMaxLine: int, noCache: bool) -> int {
     if wasmIsTarget(target) {
         return compBuildWasm(entryPath, entrySrc, outPath, optLevel, target, noCache)
@@ -1492,48 +1592,20 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     units = cg.generateSplitUnits()
 
     cdir = compCacheDir()
-    driver = compResolveDriver(target)
     isAnd = compIsAndroidTarget(target)
     useThinLto = compUseThinLto(optLevel, target)
-    useEmbedded = !isAnd && llvmHasEmbeddedCodegen()
-    useEmbeddedThinLto = useThinLto && useEmbedded && llvmHasThinLto()
-    if useThinLto && !useEmbeddedThinLto {
-        if os.env("UP_BACKEND").toLower() == "embedded" {
-            useThinLto = false
-        } else {
-            useEmbedded = false
-        }
-    }
 
     tkey = compEffectiveTarget(target)
     if tkey == "" { tkey = "host" }
     ltoTag = "off"
     if useThinLto { ltoTag = "thin" }
 
-    flags = "-c -O" + optLevel
-    if optLevel != "0" {
-        flags = flags + " -Xclang -O" + optLevel
-    }
-    if useThinLto {
-        flags = flags + " -flto=thin"
-    }
-    if optLevel == "3" {
-        flags = flags + " -fvectorize -fslp-vectorize"
-    }
-    flags = flags + compZigTargetFlag(driver, target)
-    if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX86_64() {
-        flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
-    }
-    commonWarn = " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument "
-
     objPaths = List<str>()
     linkKeyBuf = StrBuf()
     linkKeyBuf.append("up_split_v6|" + optLevel + "|" + ltoTag + "|" + tkey)
-    missCmds = List<str>()
     missIrs = List<str>()
     missTmpObjs = List<str>()
     missObjs = List<str>()
-    missLls = List<str>()
     missSizes = List<int>()
     seenMiss = Map<str, int>()
     totalUnits = 0
@@ -1560,24 +1632,10 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
             seenMiss[objPath] = 1
             pidTag = str(os.pid()) + "_" + crypto.sha256(entryPath).readN(0, 8).toStr() + "_" + crypto.randomHex(4)
             tmpObj = objPath + "." + pidTag + ".tmp.o"
-            if useEmbedded {
-                missCmds.push("")
-                missIrs.push(uir)
-                missTmpObjs.push(tmpObj)
-                missObjs.push(objPath)
-                missLls.push("")
-                missSizes.push(len(uir))
-            } else {
-                llPath = objPath + "." + pidTag + ".ll"
-                file.writeAll(llPath, uir)
-                cmd = driver + " " + flags + commonWarn + "\"" + llPath + "\" -o \"" + tmpObj + "\""
-                missCmds.push(cmd)
-                missIrs.push("")
-                missTmpObjs.push(tmpObj)
-                missObjs.push(objPath)
-                missLls.push(llPath)
-                missSizes.push(len(uir))
-            }
+            missIrs.push(uir)
+            missTmpObjs.push(tmpObj)
+            missObjs.push(objPath)
+            missSizes.push(len(uir))
         }
     }
 
@@ -1585,27 +1643,21 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
     if len(missObjs) > 1 {
         si = 1
         while si < len(missObjs) {
-            curCmd = missCmds[si]
             curIr = missIrs[si]
             curTmp = missTmpObjs[si]
             curObj = missObjs[si]
-            curLl = missLls[si]
             curSz = missSizes[si]
             sj = si - 1
             while sj >= 0 && missSizes[sj] < curSz {
-                missCmds[sj + 1] = missCmds[sj]
                 missIrs[sj + 1] = missIrs[sj]
                 missTmpObjs[sj + 1] = missTmpObjs[sj]
                 missObjs[sj + 1] = missObjs[sj]
-                missLls[sj + 1] = missLls[sj]
                 missSizes[sj + 1] = missSizes[sj]
                 sj -= 1
             }
-            missCmds[sj + 1] = curCmd
             missIrs[sj + 1] = curIr
             missTmpObjs[sj + 1] = curTmp
             missObjs[sj + 1] = curObj
-            missLls[sj + 1] = curLl
             missSizes[sj + 1] = curSz
             si += 1
         }
@@ -1623,6 +1675,48 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
             return compCopyFile(cachedBin, outPath)
         }
         return 0
+    }
+
+    # Lazily initialize embedded LLVM backend ONLY on actual compile/link miss (avoids ~41ms dlopen on cache hits!)
+    useEmbedded = !isAnd && llvmHasEmbeddedCodegen()
+    useEmbeddedThinLto = useThinLto && useEmbedded && llvmHasThinLto()
+    if useThinLto && !useEmbeddedThinLto {
+        if os.env("UP_BACKEND").toLower() == "embedded" {
+            useThinLto = false
+        } else {
+            useEmbedded = false
+        }
+    }
+    if useEmbedded {
+        llvmEnsureTargetInit(target)
+    }
+
+    driver = ""
+    missCmds = List<str>()
+    missLls = List<str>()
+    if !useEmbedded && len(missObjs) > 0 {
+        driver = compResolveDriver(target)
+        flags = "-c -O" + optLevel
+        if optLevel != "0" {
+            flags = flags + " -Xclang -O" + optLevel
+        }
+        if useThinLto {
+            flags = flags + " -flto=thin"
+        }
+        if optLevel == "3" {
+            flags = flags + " -fvectorize -fslp-vectorize"
+        }
+        flags = flags + compZigTargetFlag(driver, target)
+        if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX86_64() {
+            flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
+        }
+        commonWarn = " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument "
+        for mi in range(len(missObjs)) {
+            llPath = missTmpObjs[mi] + ".ll"
+            file.writeAll(llPath, missIrs[mi])
+            missCmds.push(driver + " " + flags + commonWarn + "\"" + llPath + "\" -o \"" + missTmpObjs[mi] + "\"")
+            missLls.push(llPath)
+        }
     }
 
     # Compile cache-miss IR units in parallel across native upflow work-stealing pool

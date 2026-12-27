@@ -125,8 +125,8 @@ echo "Installed up to $TARGET_BIN/up"
 echo "Runtime copied to $TARGET_SHARE/runtime"
 if [ "$HAS_EMBEDDED_LIB" = "1" ]; then
     echo "Embedded LLVM 18 + LLD 18 backend copied to $TARGET_SHARE/lib/libup_llvm.dylib"
-elif ! command -v zig >/dev/null 2>&1 && ! command -v clang-18 >/dev/null 2>&1 && [ -z "${UP_LLVM_DRIVER:-}" ]; then
-    echo "Note: this Intel x64 package uses an external LLVM driver (install via: brew install zig)."
+elif ! command -v clang-18 >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1 && [ -z "${UP_LLVM_DRIVER:-}" ]; then
+    echo "Note: this Intel x64 package uses an external LLVM driver (install via: brew install llvm@18)."
 fi
 
 "$TARGET_BIN/up" version --verbose

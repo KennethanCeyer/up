@@ -21,47 +21,23 @@ jobs:
         include:
           - label: Linux x86_64
             os: ubuntu-latest
-            zig_arch: linux-x86_64
+            arch_id: linux-x86_64
             bootstrap_target: ""
             leak_check: true
           - label: macOS arm64
             os: macos-15
-            zig_arch: macos-aarch64
+            arch_id: macos-aarch64
             bootstrap_target: "aarch64-macos"
             leak_check: false
           - label: Windows x86_64
             os: windows-latest
-            zig_arch: windows-x86_64
+            arch_id: windows-x86_64
             bootstrap_target: "x86_64-windows-gnu"
             leak_check: false
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Zig 0.13.0 (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
-          curl -fsSL "https://ziglang.org/download/0.13.0/zig-${{ matrix.zig_arch }}-0.13.0.tar.xz" \
-            | tar -xJ -C "$HOME/.local/opt"
-          ln -sf "$HOME/.local/opt/zig-${{ matrix.zig_arch }}-0.13.0/zig" "$HOME/.local/bin/zig"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/zig" version
-
-      - name: Install Zig 0.13.0 (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ZigDir = Join-Path $env:RUNNER_TEMP "zig"
-          New-Item -ItemType Directory -Path $ZigDir -Force | Out-Null
-          $ZipPath = Join-Path $ZigDir "zig.zip"
-          Invoke-WebRequest -Uri "https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip" -OutFile $ZipPath -UseBasicParsing
-          tar.exe -xf $ZipPath -C $ZigDir
-          $ZigBin = Join-Path $ZigDir "zig-windows-x86_64-0.13.0"
-          Add-Content -Path $env:GITHUB_PATH -Value $ZigBin
-          & (Join-Path $ZigBin "zig.exe") version
 
       - name: Install latest released up bootstrap binary (Unix)
         if: runner.os != 'Windows'
@@ -229,7 +205,7 @@ jobs:
             "$HOME/.local/bin/up" build -O3 --no-cache -o "$STAGE_EMB/nbody" examples/benchmarks/nbody.up
           "$STAGE_EMB/nbody" | grep -q -- "-0.169075164"
 
-          # Zero-Zig cross-linking to macOS arm64, macOS x86_64, Windows x64, and freestanding wasm32
+          # Zero-Zig cross-linking to macOS arm64, macOS x86_64, Windows x64, Linux arm64/musl, iOS, and freestanding wasm32
           env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
             "$HOME/.local/bin/up" build -O2 --no-cache --target aarch64-macos -o "$STAGE_EMB/hello-mac-arm64" examples/primitives/hello_world.up
           env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
@@ -237,8 +213,14 @@ jobs:
           env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
             "$HOME/.local/bin/up" build -O2 --no-cache --target x86_64-windows-gnu -o "$STAGE_EMB/hello-win.exe" examples/primitives/hello_world.up
           env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O2 --no-cache --target aarch64-linux-gnu -o "$STAGE_EMB/hello-linux-arm64" examples/primitives/hello_world.up
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O2 --no-cache --target x86_64-linux-musl -o "$STAGE_EMB/hello-linux-musl" examples/primitives/hello_world.up
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
+            "$HOME/.local/bin/up" build -O2 --no-cache --target aarch64-ios -o "$STAGE_EMB/libhello-ios.a" examples/primitives/hello_world.up
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" UP_BACKEND=embedded UP_RUNTIME_DIR="$PWD/runtime" \
             "$HOME/.local/bin/up" build -O2 --no-cache --target wasm32 -o "$STAGE_EMB/hello.wasm" examples/primitives/hello_world.up
-          file "$STAGE_EMB/hello-mac-arm64" "$STAGE_EMB/hello-mac-x64" "$STAGE_EMB/hello-win.exe" "$STAGE_EMB/hello.wasm"
+          file "$STAGE_EMB/hello-mac-arm64" "$STAGE_EMB/hello-mac-x64" "$STAGE_EMB/hello-win.exe" "$STAGE_EMB/hello-linux-arm64" "$STAGE_EMB/hello-linux-musl" "$STAGE_EMB/libhello-ios.a" "$STAGE_EMB/hello.wasm"
 
       - name: Build in-process LLVM 18 + LLD 18 backend library and verify zero-Zig standalone mode (macOS)
         if: runner.os == 'macOS'
@@ -362,7 +344,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-reports-${{ matrix.zig_arch }}
+          name: ci-reports-${{ matrix.arch_id }}
           path: ${{ runner.temp }}/up-ci-reports
           if-no-files-found: ignore
           retention-days: 7
@@ -443,16 +425,16 @@ jobs:
             ubuntu|debian)
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
-              apt-get install -y -qq --no-install-recommends bash ca-certificates curl git tar xz-utils diffutils coreutils
+              apt-get install -y -qq --no-install-recommends bash ca-certificates curl git tar xz-utils diffutils coreutils gcc libc6-dev
               ;;
             alpine)
-              apk add --no-cache bash ca-certificates curl git tar xz diffutils coreutils
+              apk add --no-cache bash ca-certificates curl git tar xz diffutils coreutils llvm18-libs lld gcc musl-dev
               ;;
             fedora)
-              dnf install -y -q bash ca-certificates curl-minimal git-core tar xz diffutils coreutils findutils
+              dnf install -y -q bash ca-certificates curl-minimal git-core tar xz diffutils coreutils findutils gcc glibc-devel
               ;;
             arch)
-              pacman -Sy --noconfirm --needed bash ca-certificates curl git tar xz diffutils coreutils
+              pacman -Sy --noconfirm --needed bash ca-certificates curl git tar xz diffutils coreutils gcc
               ;;
           esac
 
@@ -465,17 +447,6 @@ jobs:
         with:
           name: up-musl-x86_64
           path: /tmp/up-musl-boot
-
-      - name: Install Zig 0.13.0
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
-          curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz" \
-            | tar -xJ -C "$HOME/.local/opt"
-          ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/zig" version
 
       - name: Bootstrap, self-host fixed-point, test, and leak-check (${{ matrix.label }})
         shell: bash
@@ -521,7 +492,7 @@ jobs:
             tests/type_casting_test.up \
             tests/null_safe_ternary_const_test.up
 
-          # Verify 0-byte strict memory leaks using zig cc (zero gcc dependency!)
+          # Verify 0-byte strict memory leaks using embedded LLVM + gcc (zero Zig dependency!)
           UP_BIN="$HOME/.local/bin/up" UP_LEAK_STRICT=1 OPT=0 bash tests/check_leaks.sh \
             tests/memory_unwinding_leak_test.up \
             tests/memory_gate_test.up

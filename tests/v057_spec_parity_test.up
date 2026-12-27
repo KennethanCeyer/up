@@ -1,0 +1,154 @@
+# v0.5.7 specification parity: && conjunction narrowing, !is else-narrowing in if & ternary,
+# safe reassignment guard, pipe over range(), StrBuf.clear() chaining, and macOS libSystem.tbd symbol coverage.
+
+import file
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+
+type V057IntStr = int | str
+
+class V057Animal {
+    name: str
+    func init(name: str) { this.name = name }
+}
+
+class V057Dog extends V057Animal {
+    func init(name: str) { this.name = name }
+    func bark() -> str => "woof:" + this.name
+}
+
+class V057Cat extends V057Animal {
+    func init(name: str) { this.name = name }
+    func meow() -> str => "meow:" + this.name
+}
+
+func v057CheckAndNarrow(a: str?, b: int?) -> int {
+    if a != nil && b != nil {
+        return len(a) + b
+    }
+    if a == nil {
+        return 0
+    } else {
+        return len(a)
+    }
+}
+
+func v057CheckNotIsElse(u: V057IntStr) -> int {
+    if u !is str {
+        return 1
+    } else {
+        return len(u)
+    }
+}
+
+func v057CheckNotIsClassElse(a: V057Animal) -> str {
+    if a !is V057Dog {
+        return "other:" + a.name
+    } else {
+        return a.bark()
+    }
+}
+
+func v057CheckAndClassNarrow(a: V057Animal, b: V057Animal) -> str {
+    if a is V057Dog && b is V057Cat {
+        return a.bark() + "+" + b.meow()
+    }
+    return "none"
+}
+
+func v057DoubleList(xs: List<int>) -> List<int> {
+    out = List<int>()
+    for x in xs { out.push(x * 2) }
+    return out
+}
+
+test "v0.5.7: && narrowing, !is else-narrowing in if and ternary, and StrBuf.clear() chaining" {
+    assertEq(v057CheckAndNarrow("abc", 4), 7)
+    assertEq(v057CheckAndNarrow("xy", nil), 2)
+    assertEq(v057CheckAndNarrow(nil, 9), 0)
+
+    u1: V057IntStr = "hello"
+    u2: V057IntStr = 42
+    assertEq(v057CheckNotIsElse(u1), 5)
+    assertEq(v057CheckNotIsElse(u2), 1)
+    assertEq(u1 !is str ? 0 : len(u1), 5)
+    assertEq(u2 !is str ? 0 : len(u2), 0)
+
+    d: V057Animal = V057Dog("rex")
+    c: V057Animal = V057Cat("mimi")
+    assertEq(v057CheckNotIsClassElse(d), "woof:rex")
+    assertEq(v057CheckNotIsClassElse(c), "other:mimi")
+    assertEq(v057CheckAndClassNarrow(d, c), "woof:rex+meow:mimi")
+    assertEq(v057CheckAndClassNarrow(c, d), "none")
+
+    # Ternary with as/is and bitwise OR precedence
+    s = "ok"
+    assertEq(s is str ? "yes" : "no", "yes")
+    assertEq(s !is int ? "not-int" : "int", "not-int")
+    assertEq(3.9 as int | 4, 7)
+
+    # Pipe over range() in for..in
+    acc = 0
+    for v in range(1, 5) |> v057DoubleList {
+        acc += v
+    }
+    assertEq(acc, 20)
+
+    # StrBuf.clear() returns StrBuf for fluent chaining
+    sb = StrBuf()
+    res = sb.append("old").clear().append("new").toStr()
+    assertEq(res, "new")
+}
+
+test "v0.5.7: macOS libSystem.tbd exports _umask and _realpath and compiler pipeline coverage" {
+    tbd = file.readAll("runtime/sysroot/macos/libSystem.tbd")
+    assertTrue(tbd.contains("- _umask"))
+    assertTrue(tbd.contains("- _realpath"))
+
+    # Direct pipeline coverage for pushCondNarrow / popCondNarrow (&&, !is else, ternary, reassignment guard)
+    src = """
+type U057 = int | str
+class A057 {
+    n: str
+    func init(n: str) { this.n = n }
+}
+class D057 extends A057 {
+    func init(n: str) { this.n = n }
+    func bark() -> str => this.n
+}
+func f(a: str?, b: int?, u: U057, x: A057) -> int {
+    r = 0
+    if a != nil && b != nil { r += len(a) + b }
+    if u !is str { r += 1 } else { r += len(u) }
+    if x !is D057 { r += 0 } else { r += len(x.bark()) }
+    if a != nil { _ = len(a) }
+    r += (u !is str ? 0 : len(u))
+    r += (a == nil ? 0 : len(a))
+    r += (a != nil && b != nil ? len(a) + b : 0)
+    if x is D057 {
+        x = A057("reset")
+    }
+    return r
+}
+func main() {
+    print(f("hi", 3, "abc", D057("rex")))
+}
+"""
+    lr = lexFileWithDiags(src, "v057_direct.up", 1, 1, 0)
+    assertEq(len(lr.diags), 0)
+    p = Parser(lr.toks)
+    p.sources["v057_direct.up"] = src
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.diags), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    ir = cg.generate()
+    assertTrue(ir.contains("define "))
+}
