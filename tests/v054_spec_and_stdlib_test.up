@@ -1,0 +1,347 @@
+import bytes
+import errors
+import file
+import json
+import os
+import process
+import strings
+import chan
+import compEmitIrForTarget from compiler
+
+class V054Base {
+    priv secret: int = 10
+    prot shared: int = 20
+
+    func getViaNestedLambda() -> int {
+        outer = () -> int => {
+            inner = () -> int => this.secret + this.shared
+            return inner()
+        }
+        return outer()
+    }
+}
+
+class V054Child : V054Base {
+    func getProtViaLambda() -> int {
+        fn = () -> int => this.shared * 2
+        return fn()
+    }
+}
+
+class V054Pod {
+    a: int
+    b: int
+}
+
+func v054MakeBytes(tag: int) -> Bytes {
+    bb = bytes.buf()
+    bb.pushU8(tag)
+    bb.pushU16Le(0x1234)
+    return bb.toBytes()
+}
+
+func v054MakePod(a: int, b: int) -> V054Pod {
+    return V054Pod(a, b)
+}
+
+func v054Noop() -> nil {
+    return
+}
+
+test "v0.5.4 lambda inside class method preserves private/protected visibility" {
+    b = V054Base()
+    assertEq(b.getViaNestedLambda(), 30)
+    c = V054Child()
+    assertEq(c.getProtViaLambda(), 40)
+}
+
+test "v0.5.4 UpFlow Bytes and POD struct via down(), down_all(), and nil flow" {
+    fb1 = up v054MakeBytes(0x41)
+    b1 = fb1.down()
+    assertEq(b1.len(), 3)
+    assertEq(b1[0], 0x41)
+    assertEq(b1.readU16Le(1), 0x1234)
+
+    fp1 = up v054MakePod(7, 9)
+    p1 = fp1.down()
+    assertEq(p1.a, 7)
+    assertEq(p1.b, 9)
+
+    fnil = up v054Noop()
+    fnil.down()
+
+    fb2 = up v054MakeBytes(0x42)
+    fp2 = up v054MakePod(11, 22)
+    rb, rp = down_all(fb2, fp2)
+    assertEq(rb[0], 0x42)
+    assertEq(rp.a, 11)
+    assertEq(rp.b, 22)
+}
+
+test "v0.5.4 List.sort/minVal/maxVal for uint64, float32, and Simd/Span comparator sort" {
+    uMax: uint64 = (0 as uint64) - (1 as uint64)
+    uNear: uint64 = (0 as uint64) - (5 as uint64)
+    us: List<uint64> = [10 as uint64, uMax, 1 as uint64, uNear]
+    assertEq(us.minVal(), 1 as uint64)
+    assertEq(us.maxVal(), uMax)
+    us.sort()
+    assertEq(us[0], 1 as uint64)
+    assertEq(us[1], 10 as uint64)
+    assertEq(us[2], uNear)
+    assertEq(us[3], uMax)
+
+    fs: List<float32> = [3.5 as float32, -1.25 as float32, 2.0 as float32]
+    assertEq(fs.minVal(), -1.25)
+    assertEq(fs.maxVal(), 3.5)
+    fs.sort()
+    assertEq(fs[0], -1.25)
+    assertEq(fs[1], 2.0)
+    assertEq(fs[2], 3.5)
+
+    svs = [Simd<f32, 4>.splat(3.0), Simd<f32, 4>.splat(1.0), Simd<f32, 4>.splat(2.0)]
+    svs.sort((x: Simd<f32, 4>, y: Simd<f32, 4>) -> int => {
+        if x.lane(0) < y.lane(0) { return -1 }
+        if x.lane(0) > y.lane(0) { return 1 }
+        return 0
+    })
+    assertEq(svs[0].lane(0), 1.0)
+    assertEq(svs[1].lane(0), 2.0)
+    assertEq(svs[2].lane(0), 3.0)
+
+    ivs = [Simd<i32, 4>.splat(30), Simd<i32, 4>.splat(10), Simd<i32, 4>.splat(20)]
+    ivs.sort((x: Simd<i32, 4>, y: Simd<i32, 4>) -> int => x.lane(0) - y.lane(0))
+    assertEq(ivs[0].lane(0), 10)
+    assertEq(ivs[1].lane(0), 20)
+    assertEq(ivs[2].lane(0), 30)
+}
+
+test "v0.5.4 Bytes and ByteBuf extended endian, indexed views, reserve, and truncate" {
+    b = bytes.alloc(16)
+    b.writeU64Le(0, 0x0102030405060708)
+    assertEq(b.readU64Le(0), 0x0102030405060708)
+    b.writeU64Be(8, 0x1122334455667788)
+    assertEq(b.readU64Be(8), 0x1122334455667788)
+
+    b.setU16(0, 0xBEEF)
+    assertEq(b.getU16(0), 0xBEEF)
+    b.setI16(1, -1234)
+    assertEq(b.getI16(1), -1234)
+    b.setF64(1, 3.25)
+    assertEq(b.getF64(1), 3.25)
+
+    bb = bytes.buf()
+    bb.reserve(64)
+    assertTrue(bb.cap() >= 64)
+    bb.pushU8(0xAA)
+    bb.pushI16Le(-5)
+    bb.pushI16Be(-6)
+    bb.pushI32Le(-100)
+    bb.pushI32Be(-200)
+    bb.pushU64Le(0x0102030405060708)
+    bb.pushU64Be(0x1122334455667788)
+    assertEq(bb.len(), 29)
+    out = bb.toBytes()
+    assertEq(out[0], 0xAA)
+    assertEq(out.readI16Le(1), -5)
+    assertEq(out.readI16Be(3), -6)
+    assertEq(out.readI32Le(5), -100)
+    assertEq(out.readI32Be(9), -200)
+    assertEq(out.readU64Le(13), 0x0102030405060708)
+    assertEq(out.readU64Be(21), 0x1122334455667788)
+
+    bb.truncate(5)
+    assertEq(bb.len(), 5)
+    bb.truncate(999)
+    assertEq(bb.len(), 5)
+    bb.truncate(-3)
+    assertEq(bb.len(), 0)
+}
+
+test "v0.5.4 Json predicates, typed getters, and pushFloat/pushBool" {
+    obj = json.object()
+    obj.setStr("s", "hello")
+    obj.setInt("i", 42)
+    obj.setFloat("f", 2.5)
+    obj.setBool("b", true)
+    arr = json.array()
+    arr.pushFloat(1.5)
+    arr.pushBool(false)
+    obj.set("a", arr)
+
+    assertTrue(obj.isObject())
+    assertTrue(!obj.isArray())
+    assertTrue(obj.get("s").isStr())
+    assertTrue(obj.get("i").isInt())
+    assertTrue(obj.get("f").isFloat())
+    assertTrue(obj.get("b").isBool())
+    assertTrue(obj.get("a").isArray())
+
+    assertEq(obj.getStr("s"), "hello")
+    assertEq(obj.getInt("i"), 42)
+    assertEq(obj.getFloat("f"), 2.5)
+    assertTrue(obj.getBool("b"))
+    assertEq(obj.get("a").at(0).asFloat(), 1.5)
+    assertTrue(!obj.get("a").at(1).asBool())
+
+    jn = json.parse("null")
+    assertTrue(jn.isNull())
+    assertTrue(!jn.isBool())
+}
+
+test "v0.5.4 errors module, process.shellQuote, strings.utf8Codepoints, and os.lookPath exec bit" {
+    eOk = errors.ok()
+    assertTrue(eOk.isOk())
+    assertEq(eOk.code(), 0)
+    e1 = errors.new(404, "missing")
+    assertTrue(e1.isErr())
+    assertEq(e1.code(), 404)
+    assertEq(e1.message(), "missing")
+    e2 = errors.wrap(e1, "load")
+    assertEq(e2.code(), 404)
+    assertEq(e2.message(), "load: missing")
+
+    assertEq(process.shellQuote("simple"), "'simple'")
+    assertEq(process.shellQuote(""), "''")
+    assertEq(process.shellQuote("a'b c"), "'a'\\''b c'")
+
+    cps = strings.utf8Codepoints("Aé한🚀")
+    assertEq(len(cps), 4)
+    assertEq(cps[0], 65)
+    assertEq(cps[1], 233)
+    assertEq(cps[2], 54620)
+    assertEq(cps[3], 128640)
+    assertEq(len(strings.utf8Codepoints("")), 0)
+
+    if os.platform() != "windows" {
+        tmpDir = file.tempDir() + "/up_v054_lp_" + str(os.pid())
+        _ = file.mkdirAll(tmpDir)
+        binPath = tmpDir + "/my_v054_tool"
+        _ = file.writeAll(binPath, "#!/bin/sh\necho ok\n")
+        _ = file.chmod(binPath, 0o644)
+        assertEq(os.lookPath(binPath), "")
+        _ = file.chmod(binPath, 0o755)
+        assertEq(os.lookPath(binPath), binPath)
+        _ = file.removeAll(tmpDir)
+    }
+
+    ch = chan.new(1)
+    ch.send(9)
+    assertEq(ch.recv(), 9)
+}
+
+test "v0.5.4 compiler pipeline coverage" {
+    src = """
+import bytes
+import errors
+import json
+import process
+import strings
+import chan
+
+class P {
+    priv x: int = 1
+    func f() -> int {
+        g = () -> int => this.x
+        return g()
+    }
+}
+
+class Pod { v: int }
+func mkB() -> Bytes { return bytes.alloc(4) }
+func mkP() -> Pod { return Pod(3) }
+func mkN() -> nil { return }
+
+func main() {
+    p = P()
+    _ = p.f()
+    f1 = up mkB()
+    f2 = up mkP()
+    f3 = up mkN()
+    _ = f1.down()
+    _ = f2.down()
+    f3.down()
+    fb = up mkB()
+    fp = up mkP()
+    a, b = down_all(fb, fp)
+    _ = a
+    _ = b
+
+    us: List<uint64> = [2 as uint64, 1 as uint64]
+    us.sort()
+    _ = us.minVal()
+    _ = us.maxVal()
+    fs: List<float32> = [2.0 as float32, 1.0 as float32]
+    fs.sort()
+    _ = fs.minVal()
+    _ = fs.maxVal()
+    svs = [Simd<f32, 4>.splat(2.0), Simd<f32, 4>.splat(1.0)]
+    svs.sort((x: Simd<f32, 4>, y: Simd<f32, 4>) -> int => 0)
+    ivs = [Simd<i32, 4>.splat(2), Simd<i32, 4>.splat(1)]
+    ivs.sort((x: Simd<i32, 4>, y: Simd<i32, 4>) -> int => 0)
+
+    bs = bytes.alloc(16)
+    bs.writeU64Le(0, 1)
+    bs.writeU64Be(8, 2)
+    _ = bs.readU64Le(0)
+    _ = bs.readU64Be(8)
+    bs.setU16(0, 1)
+    bs.setI16(1, -1)
+    bs.setF64(1, 1.5)
+    _ = bs.getU16(0)
+    _ = bs.getI16(1)
+    _ = bs.getF64(1)
+
+    bb = bytes.buf()
+    bb.reserve(32)
+    bb.pushU8(1)
+    bb.pushI16Le(1)
+    bb.pushI16Be(1)
+    bb.pushI32Le(1)
+    bb.pushI32Be(1)
+    bb.pushU64Le(1)
+    bb.pushU64Be(1)
+    bb.truncate(4)
+
+    j = json.object()
+    j.setStr("s", "a")
+    j.setInt("i", 1)
+    j.setFloat("f", 1.5)
+    j.setBool("b", true)
+    _ = j.isObject()
+    _ = j.isArray()
+    _ = j.isStr()
+    _ = j.isInt()
+    _ = j.isFloat()
+    _ = j.isBool()
+    _ = j.isNull()
+    _ = j.getStr("s")
+    _ = j.getInt("i")
+    _ = j.getFloat("f")
+    _ = j.getBool("b")
+    ja = json.array()
+    ja.pushFloat(1.5)
+    ja.pushBool(true)
+
+    e = errors.new(1, "e")
+    _ = errors.ok()
+    _ = errors.wrap(e, "w")
+    _ = process.shellQuote("a'b")
+    _ = strings.utf8Codepoints("hi")
+    _ = chan.new(1)
+}
+"""
+    ir = compEmitIrForTarget("v054_cov.up", src, "", "", 0)
+    assertTrue(ir.contains("@up_list_sort_u64"))
+    assertTrue(ir.contains("@up_list_min_u64"))
+    assertTrue(ir.contains("@up_list_max_u64"))
+    assertTrue(ir.contains("@up_proc_shell_quote"))
+    assertTrue(ir.contains("@up_strings_utf8_codepoints"))
+    assertTrue(ir.contains("@up_json_is_object"))
+    assertTrue(ir.contains("@up_json_get_str"))
+    assertTrue(ir.contains("@up_bytebuf_reserve"))
+    assertTrue(ir.contains("@up_bytebuf_truncate"))
+    assertTrue(ir.contains("@up_bytes_get_f64"))
+    assertTrue(ir.contains("@up_flow_take_bytes"))
+    assertTrue(ir.contains("@up_flow_take_raw_ptr"))
+    assertTrue(ir.contains("@up_err_wrap"))
+}

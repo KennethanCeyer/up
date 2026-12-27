@@ -553,8 +553,9 @@ func cgeEmitNewListTuple(cg: Codegen, id: int, n: Node) -> str {
         }
         ek = cg.elemKind(n.s2)
         eszNew = 8
-        if cg.tc.isTaggedUnion(n.s2) || cg.stripOpt(n.s2) == "StrSpan" { eszNew = 16 }
-        else if upIsSimdType(cg.stripOpt(n.s2)) { eszNew = 32 }
+        n2B = cg.stripOpt(n.s2)
+        if cg.tc.isTaggedUnion(n.s2) || n2B == "StrSpan" || n2B.startsWith("Span<") { eszNew = 16 }
+        else if upIsSimdType(n2B) { eszNew = cgReflectSizeOfType(cg.tc, n2B) }
         r = cg.nextTmp()
         cg.emit(r + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 " + str(eszNew) + ", i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
         cg.lastType = "List<" + n.s2 + ">"
@@ -573,28 +574,47 @@ func cgeEmitNewListTuple(cg: Codegen, id: int, n: Node) -> str {
         if hintEt != "" { et = hintEt }
         vals = List<str>()
         rawVals = List<str>()
+        rawTys = List<str>()
         for i in range(len(n.kids)) {
             ev = cg.emitExpr(n.kids[i])
             if hintEt == "" && i == 0 && cg.lastType != "nil" { et = cg.lastType }
             rawVals.push(ev)
-            vals.push(cg.toI64(ev, et))
+            rawTys.push(cg.lastType)
         }
+        etB = cg.stripOpt(et)
+        isMultiWord = cg.tc.isTaggedUnion(et) || etB == "StrSpan" || etB.startsWith("Span<") || upIsSimdType(etB)
+        eszLit = 8
+        if cg.tc.isTaggedUnion(et) || etB == "StrSpan" || etB.startsWith("Span<") { eszLit = 16 }
+        else if upIsSimdType(etB) { eszLit = cgReflectSizeOfType(cg.tc, etB) }
         ek = cg.elemKind(et)
         lh = cg.nextTmp()
-        cg.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(len(vals)) + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
-        isH = cg.isHeapHandle(et)
-        isS = (cg.stripOpt(et) == "str")
-        for i in range(len(vals)) {
-            if isH {
-                cg.emitMarkSharedOrMove(n.kids[i], vals[i])
-                cg.emit("call void @up_promote(i64 " + vals[i] + ", i32 " + sc + ")")
-            } else if isS {
-                cg.emitStrMarkShared(n.kids[i], rawVals[i])
-                cg.emit("call void @up_str_promote(ptr " + rawVals[i] + ", i32 " + sc + ")")
+        cg.emit(lh + " = call i64 @up_list_new(i32 " + sc + ", i64 " + str(len(rawVals)) + ", i64 " + str(eszLit) + ", i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+        if isMultiWord {
+            eltL = cg.llvmTy(et)
+            for i in range(len(rawVals)) {
+                sv = cg.coerceToType(rawVals[i], rawTys[i], et)
+                ep = cg.nextTmp()
+                cg.emit(ep + " = call ptr @up_list_elem_ptr(i64 " + lh + ", i64 " + str(i) + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit("store " + eltL + " " + sv + ", ptr " + ep)
             }
-            ep = cg.nextTmp()
-            cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(i) + ", i32 " + str(n.line) + ", i32 1)")
-            cg.emit("store i64 " + vals[i] + ", ptr " + ep + ", !tbaa !20")
+        } else {
+            for i in range(len(rawVals)) {
+                vals.push(cg.toI64(rawVals[i], et))
+            }
+            isH = cg.isHeapHandle(et)
+            isS = (etB == "str")
+            for i in range(len(vals)) {
+                if isH {
+                    cg.emitMarkSharedOrMove(n.kids[i], vals[i])
+                    cg.emit("call void @up_promote(i64 " + vals[i] + ", i32 " + sc + ")")
+                } else if isS {
+                    cg.emitStrMarkShared(n.kids[i], rawVals[i])
+                    cg.emit("call void @up_str_promote(ptr " + rawVals[i] + ", i32 " + sc + ")")
+                }
+                ep = cg.nextTmp()
+                cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + lh + ", i64 " + str(i) + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit("store i64 " + vals[i] + ", ptr " + ep + ", !tbaa !20")
+            }
         }
         cg.lastType = "List<" + et + ">"
         return lh
@@ -983,6 +1003,48 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
     return ""
 }
 
+func cgeTakeFlowResult(cg: Codegen, fv: str, retT: str, line: int) -> str {
+    if retT == "str" {
+        ad = cg.nextTmp()
+        cg.emit(ad + " = call ptr @up_flow_take_str(ptr " + fv + ")")
+        return ad
+    }
+    if retT == "Bytes" {
+        bh = cg.nextTmp()
+        cg.emit(bh + " = call i64 @up_flow_take_bytes(ptr " + fv + ")")
+        return bh
+    }
+    if retT == "nil" {
+        cg.emit("call void @up_flow_discard(ptr " + fv + ")")
+        return "0"
+    }
+    if cg.tc.isPodStructType(retT) {
+        rClsD = cg.tc.stripOpt(cg.tc.stripFrozen(retT))
+        tidD = cg.tc.clsIds[rClsD]
+        tnmD = cg.internStr(rClsD)
+        rawD = cg.nextTmp()
+        scD = cg.nextTmp()
+        szpD = cg.nextTmp()
+        szD = cg.nextTmp()
+        arD = cg.nextTmp()
+        hD = cg.nextTmp()
+        payD = cg.nextTmp()
+        cg.emit(rawD + " = call ptr @up_flow_take_raw_ptr(ptr " + fv + ")")
+        cg.emit(scD + " = call i32 @up_scope_current()")
+        cg.emit(szpD + " = getelementptr %struct." + rClsD + ", ptr null, i32 1")
+        cg.emit(szD + " = ptrtoint ptr " + szpD + " to i64")
+        cg.emit(arD + " = call %UpAllocRes @up_alloc_pay(i32 " + scD + ", i32 " + str(tidD) + ", ptr " + tnmD + ", i64 " + szD + ", ptr null, ptr null, i32 " + str(line) + ", i32 1)")
+        cg.emit(hD + " = extractvalue %UpAllocRes " + arD + ", 0")
+        cg.emit(payD + " = extractvalue %UpAllocRes " + arD + ", 1")
+        cg.emit("call ptr @memcpy(ptr " + payD + ", ptr " + rawD + ", i64 " + szD + ")")
+        cg.emit("call void @free(ptr " + rawD + ")")
+        return hD
+    }
+    r64 = cg.nextTmp()
+    cg.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
+    return cg.fromI64(r64, retT)
+}
+
 func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
     if n.kind == NodeKind.DownFlow {
         if cg.curIsSide {
@@ -1017,41 +1079,7 @@ func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
         cg.emit("call void @up_task_join_base(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
         cg.emit("call void @up_flow_assert_ok(ptr " + fv + ", i32 " + str(n.line) + ", i32 1)")
         cg.lastType = retT
-        if retT == "str" {
-            ad = cg.nextTmp()
-            cg.emit(ad + " = call ptr @up_flow_take_str(ptr " + fv + ")")
-            return ad
-        }
-        if retT == "Bytes" {
-            bh = cg.nextTmp()
-            cg.emit(bh + " = call i64 @up_flow_take_bytes(ptr " + fv + ")")
-            return bh
-        }
-        if cg.tc.isPodStructType(retT) {
-            rClsD = cg.tc.stripOpt(cg.tc.stripFrozen(retT))
-            tidD = cg.tc.clsIds[rClsD]
-            tnmD = cg.internStr(rClsD)
-            rawD = cg.nextTmp()
-            scD = cg.nextTmp()
-            szpD = cg.nextTmp()
-            szD = cg.nextTmp()
-            arD = cg.nextTmp()
-            hD = cg.nextTmp()
-            payD = cg.nextTmp()
-            cg.emit(rawD + " = call ptr @up_flow_take_raw_ptr(ptr " + fv + ")")
-            cg.emit(scD + " = call i32 @up_scope_current()")
-            cg.emit(szpD + " = getelementptr %struct." + rClsD + ", ptr null, i32 1")
-            cg.emit(szD + " = ptrtoint ptr " + szpD + " to i64")
-            cg.emit(arD + " = call %UpAllocRes @up_alloc_pay(i32 " + scD + ", i32 " + str(tidD) + ", ptr " + tnmD + ", i64 " + szD + ", ptr null, ptr null, i32 " + str(n.line) + ", i32 1)")
-            cg.emit(hD + " = extractvalue %UpAllocRes " + arD + ", 0")
-            cg.emit(payD + " = extractvalue %UpAllocRes " + arD + ", 1")
-            cg.emit("call ptr @memcpy(ptr " + payD + ", ptr " + rawD + ", i64 " + szD + ")")
-            cg.emit("call void @free(ptr " + rawD + ")")
-            return hD
-        }
-        r64 = cg.nextTmp()
-        cg.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
-        return cg.fromI64(r64, retT)
+        return cgeTakeFlowResult(cg, fv, retT, n.line)
     }
     # `side call(...)` stackful cooperative coroutine
     if n.kind == NodeKind.SideCall {

@@ -1170,16 +1170,79 @@ ret0:
 
 define internal i1 @up_json_is_null(i64 %h) {
 entry:
-  %n = call ptr @up_json_node_of(i64 %h)
-  %null = icmp eq ptr %n, null
-  br i1 %null, label %ret0, label %chk
-chk:
-  %kp = getelementptr %UpJsonNode, ptr %n, i32 0, i32 0
-  %k = load i8, ptr %kp
+  %k = call i8 @up_json_kind_id(i64 %h)
   %r = icmp eq i8 %k, 1
   ret i1 %r
-ret0:
-  ret i1 false
+}
+
+define internal i1 @up_json_is_bool(i64 %h) {
+entry:
+  %k = call i8 @up_json_kind_id(i64 %h)
+  %r = icmp eq i8 %k, 2
+  ret i1 %r
+}
+
+define internal i1 @up_json_is_int(i64 %h) {
+entry:
+  %k = call i8 @up_json_kind_id(i64 %h)
+  %r = icmp eq i8 %k, 3
+  ret i1 %r
+}
+
+define internal i1 @up_json_is_float(i64 %h) {
+entry:
+  %k = call i8 @up_json_kind_id(i64 %h)
+  %r = icmp eq i8 %k, 4
+  ret i1 %r
+}
+
+define internal i1 @up_json_is_str(i64 %h) {
+entry:
+  %k = call i8 @up_json_kind_id(i64 %h)
+  %r = icmp eq i8 %k, 5
+  ret i1 %r
+}
+
+define internal i1 @up_json_is_array(i64 %h) {
+entry:
+  %k = call i8 @up_json_kind_id(i64 %h)
+  %r = icmp eq i8 %k, 6
+  ret i1 %r
+}
+
+define internal i1 @up_json_is_object(i64 %h) {
+entry:
+  %k = call i8 @up_json_kind_id(i64 %h)
+  %r = icmp eq i8 %k, 7
+  ret i1 %r
+}
+
+define internal ptr @up_json_get_str(i64 %h, ptr %key) {
+entry:
+  %c = call i64 @up_json_get(i64 %h, ptr %key)
+  %r = call ptr @up_json_as_str(i64 %c)
+  ret ptr %r
+}
+
+define internal i64 @up_json_get_int(i64 %h, ptr %key) {
+entry:
+  %c = call i64 @up_json_get(i64 %h, ptr %key)
+  %r = call i64 @up_json_as_int(i64 %c)
+  ret i64 %r
+}
+
+define internal double @up_json_get_float(i64 %h, ptr %key) {
+entry:
+  %c = call i64 @up_json_get(i64 %h, ptr %key)
+  %r = call double @up_json_as_float(i64 %c)
+  ret double %r
+}
+
+define internal i1 @up_json_get_bool(i64 %h, ptr %key) {
+entry:
+  %c = call i64 @up_json_get(i64 %h, ptr %key)
+  %r = call i1 @up_json_as_bool(i64 %c)
+  ret i1 %r
 }
 
 define internal i1 @up_json_contains_node(ptr %root, ptr %target, i32 %depth) {

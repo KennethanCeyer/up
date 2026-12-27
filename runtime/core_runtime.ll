@@ -6896,6 +6896,92 @@ done:
   ret void
 }
 
+define internal void @up_sift_u64(ptr %data, i64 %start, i64 %end) {
+entry:
+  br label %loop
+loop:
+  %root = phi i64 [ %start, %entry ], [ %sw, %do_swap ]
+  %c1 = shl i64 %root, 1
+  %left = add i64 %c1, 1
+  %has_l = icmp slt i64 %left, %end
+  br i1 %has_l, label %chk_l, label %done
+chk_l:
+  %rp = getelementptr i64, ptr %data, i64 %root
+  %lp = getelementptr i64, ptr %data, i64 %left
+  %rv = load i64, ptr %rp
+  %lv = load i64, ptr %lp
+  %l_gt = icmp ugt i64 %lv, %rv
+  %sw0 = select i1 %l_gt, i64 %left, i64 %root
+  %swv0 = select i1 %l_gt, i64 %lv, i64 %rv
+  %right = add i64 %left, 1
+  %has_r = icmp slt i64 %right, %end
+  br i1 %has_r, label %chk_r, label %decide
+chk_r:
+  %rgp = getelementptr i64, ptr %data, i64 %right
+  %rgv = load i64, ptr %rgp
+  %r_gt = icmp ugt i64 %rgv, %swv0
+  %sw1 = select i1 %r_gt, i64 %right, i64 %sw0
+  br label %decide
+decide:
+  %sw = phi i64 [ %sw0, %chk_l ], [ %sw1, %chk_r ]
+  %same = icmp eq i64 %sw, %root
+  br i1 %same, label %done, label %do_swap
+do_swap:
+  %swp = getelementptr i64, ptr %data, i64 %sw
+  %sw_val = load i64, ptr %swp
+  store i64 %sw_val, ptr %rp
+  store i64 %rv, ptr %swp
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_u64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data = load ptr, ptr %dp
+  %len = load i64, ptr %lp
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_u64(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr i64, ptr %data, i64 0
+  %pe = getelementptr i64, ptr %data, i64 %end_dec
+  %v0 = load i64, ptr %p0
+  %ve = load i64, ptr %pe
+  store i64 %ve, ptr %p0
+  store i64 %v0, ptr %pe
+  call void @up_sift_u64(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
 define internal void @up_sift_f64(ptr %data, i64 %start, i64 %end) {
 entry:
   br label %loop
@@ -7352,6 +7438,68 @@ body:
   %ep = getelementptr i64, ptr %data, i64 %i
   %v = load i64, ptr %ep
   %gt = icmp sgt i64 %v, %best
+  %nbest = select i1 %gt, i64 %v, i64 %best
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret i64 %best
+}
+
+define internal i64 @up_list_min_u64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %init
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+init:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %data = load ptr, ptr %dp
+  %v0 = load i64, ptr %data
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %init ], [ %i_n, %body ]
+  %best = phi i64 [ %v0, %init ], [ %nbest, %body ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %ret, label %body
+body:
+  %ep = getelementptr i64, ptr %data, i64 %i
+  %v = load i64, ptr %ep
+  %lt = icmp ult i64 %v, %best
+  %nbest = select i1 %lt, i64 %v, i64 %best
+  %i_n = add i64 %i, 1
+  br label %loop
+ret:
+  ret i64 %best
+}
+
+define internal i64 @up_list_max_u64(i64 %h, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %len = load i64, ptr %lp
+  %emp = icmp eq i64 %len, 0
+  br i1 %emp, label %err, label %init
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_empty_list, i32 %line, i32 %col)
+  unreachable
+init:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %data = load ptr, ptr %dp
+  %v0 = load i64, ptr %data
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %init ], [ %i_n, %body ]
+  %best = phi i64 [ %v0, %init ], [ %nbest, %body ]
+  %done = icmp uge i64 %i, %len
+  br i1 %done, label %ret, label %body
+body:
+  %ep = getelementptr i64, ptr %data, i64 %i
+  %v = load i64, ptr %ep
+  %gt = icmp ugt i64 %v, %best
   %nbest = select i1 %gt, i64 %v, i64 %best
   %i_n = add i64 %i, 1
   br label %loop

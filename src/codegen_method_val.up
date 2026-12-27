@@ -448,18 +448,7 @@ func cgmvEmitValPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             cg.emit("call void @up_task_join_base(ptr " + recv + ", i32 " + str(n.line) + ", i32 1)")
             cg.emit("call void @up_flow_assert_ok(ptr " + recv + ", i32 " + str(n.line) + ", i32 1)")
             cg.lastType = retTF
-            if retTF == "str" {
-                ad = cg.nextTmp()
-                cg.emit(ad + " = call ptr @up_flow_take_str(ptr " + recv + ")")
-                return ad
-            }
-            if retTF == "nil" {
-                cg.emit("call void @up_flow_discard(ptr " + recv + ")")
-                return "0"
-            }
-            r64 = cg.nextTmp()
-            cg.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + recv + ")")
-            return cg.fromI64(r64, retTF)
+            return cg.emitTakeFlowResult(recv, retTF, n.line)
         }
     }
     # Error methods
@@ -1143,9 +1132,37 @@ func cgmvEmitValJson(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOpt
             cg.lastType = "bool"
             return r
         }
-        if m == "is_null" {
+        if m == "is_null" || m == "is_bool" || m == "is_int" || m == "is_float" || m == "is_str" || m == "is_array" || m == "is_object" {
             r = cg.nextTmp()
-            cg.emit(r + " = call i1 @up_json_is_null(i64 " + recv + ")")
+            cg.emit(r + " = call i1 @up_json_" + m + "(i64 " + recv + ")")
+            cg.lastType = "bool"
+            return r
+        }
+        if m == "get_str" && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_json_get_str(i64 " + recv + ", ptr " + k + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if m == "get_int" && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_json_get_int(i64 " + recv + ", ptr " + k + ")")
+            cg.lastType = "int"
+            return r
+        }
+        if m == "get_float" && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_json_get_float(i64 " + recv + ", ptr " + k + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if m == "get_bool" && len(n.kids) == 1 {
+            k = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i1 @up_json_get_bool(i64 " + recv + ", ptr " + k + ")")
             cg.lastType = "bool"
             return r
         }
@@ -1211,6 +1228,21 @@ func cgmvEmitValJson(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOpt
             v = cg.emitExpr(n.kids[0])
             r = cg.nextTmp()
             cg.emit(r + " = call i64 @up_json_push_int(i64 " + recv + ", i64 " + v + ")")
+            cg.lastType = "Json"
+            return r
+        }
+        if m == "push_float" && len(n.kids) == 1 {
+            v = cg.emitExpr(n.kids[0])
+            vf = cg.coerceFloat(v, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_json_push_float(i64 " + recv + ", double " + vf + ")")
+            cg.lastType = "Json"
+            return r
+        }
+        if m == "push_bool" && len(n.kids) == 1 {
+            v = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_json_push_bool(i64 " + recv + ", i1 " + v + ")")
             cg.lastType = "Json"
             return r
         }
@@ -1519,29 +1551,35 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             cg.lastType = "Bytes"
             return r
         }
-        if m == "read_u16_be" || m == "read_i16_be" || m == "read_i32_le" || m == "read_i32_be" || m == "read_i64_le" || m == "read_i64_be" || m == "get_u32" || m == "get_i32" {
+        if m == "read_u16_be" || m == "read_i16_be" || m == "read_i32_le" || m == "read_i32_be" || m == "read_i64_le" || m == "read_i64_be" || m == "read_u64_le" || m == "read_u64_be" || m == "get_u16" || m == "get_i16" || m == "get_u32" || m == "get_i32" {
             off = cg.emitExpr(n.kids[0])
+            fnSym = m
+            if m == "read_u64_le" { fnSym = "read_i64_le" }
+            else if m == "read_u64_be" { fnSym = "read_i64_be" }
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_bytes_" + m + "(i64 " + recv + ", i64 " + off + ")")
+            cg.emit(r + " = call i64 @up_bytes_" + fnSym + "(i64 " + recv + ", i64 " + off + ")")
             cg.lastType = "int"
             return r
         }
-        if m == "write_u16_be" || m == "write_i16_be" || m == "write_i32_le" || m == "write_i32_be" || m == "write_i64_le" || m == "write_i64_be" || m == "set_u32" || m == "set_i32" {
+        if m == "write_u16_be" || m == "write_i16_be" || m == "write_i32_le" || m == "write_i32_be" || m == "write_i64_le" || m == "write_i64_be" || m == "write_u64_le" || m == "write_u64_be" || m == "set_u16" || m == "set_i16" || m == "set_u32" || m == "set_i32" {
             off = cg.emitExpr(n.kids[0])
             v = cg.emitExpr(n.kids[1])
+            fnSym = m
+            if m == "write_u64_le" { fnSym = "write_i64_le" }
+            else if m == "write_u64_be" { fnSym = "write_i64_be" }
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_bytes_" + m + "(i64 " + recv + ", i64 " + off + ", i64 " + v + ")")
+            cg.emit(r + " = call i64 @up_bytes_" + fnSym + "(i64 " + recv + ", i64 " + off + ", i64 " + v + ")")
             cg.lastType = "Bytes"
             return r
         }
-        if m == "read_f32_le" || m == "read_f32_be" || m == "read_f64_le" || m == "read_f64_be" || m == "get_f32" {
+        if m == "read_f32_le" || m == "read_f32_be" || m == "read_f64_le" || m == "read_f64_be" || m == "get_f32" || m == "get_f64" {
             off = cg.emitExpr(n.kids[0])
             r = cg.nextTmp()
             cg.emit(r + " = call double @up_bytes_" + m + "(i64 " + recv + ", i64 " + off + ")")
             cg.lastType = "float"
             return r
         }
-        if m == "write_f32_le" || m == "write_f32_be" || m == "write_f64_le" || m == "write_f64_be" || m == "set_f32" {
+        if m == "write_f32_le" || m == "write_f32_be" || m == "write_f64_le" || m == "write_f64_be" || m == "set_f32" || m == "set_f64" {
             off = cg.emitExpr(n.kids[0])
             v = cg.emitExpr(n.kids[1])
             vf = cg.coerceFloat(v, cg.lastType)
@@ -1606,10 +1644,18 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             cg.lastType = "ByteBuf"
             return r
         }
-        if m == "push" || m == "push_bytes" || m == "push_u16_le" || m == "push_u16_be" || m == "push_u32_le" || m == "push_u32_be" || m == "push_i64_le" || m == "push_i64_be" {
+        if m == "push" || m == "push_u8" || m == "push_bytes" || m == "push_u16_le" || m == "push_u16_be" || m == "push_i16_le" || m == "push_i16_be" || m == "push_u32_le" || m == "push_u32_be" || m == "push_i32_le" || m == "push_i32_be" || m == "push_u64_le" || m == "push_u64_be" || m == "push_i64_le" || m == "push_i64_be" || m == "reserve" || m == "truncate" {
             v = cg.emitExpr(n.kids[0])
+            fnSym = m
+            if m == "push_u8" { fnSym = "push" }
+            else if m == "push_i16_le" { fnSym = "push_u16_le" }
+            else if m == "push_i16_be" { fnSym = "push_u16_be" }
+            else if m == "push_i32_le" { fnSym = "push_u32_le" }
+            else if m == "push_i32_be" { fnSym = "push_u32_be" }
+            else if m == "push_u64_le" { fnSym = "push_i64_le" }
+            else if m == "push_u64_be" { fnSym = "push_i64_be" }
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_bytebuf_" + m + "(i64 " + recv + ", i64 " + v + ")")
+            cg.emit(r + " = call i64 @up_bytebuf_" + fnSym + "(i64 " + recv + ", i64 " + v + ")")
             cg.lastType = "ByteBuf"
             return r
         }

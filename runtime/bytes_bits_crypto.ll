@@ -2444,6 +2444,72 @@ entry:
   ret i64 %r
 }
 
+define internal i64 @up_bytes_idx2_off(i64 %idx) inlinehint {
+entry:
+  %bad = icmp ugt i64 %idx, 1073741823
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok:
+  %off = shl i64 %idx, 1
+  ret i64 %off
+}
+
+define internal i64 @up_bytes_idx8_off(i64 %idx) inlinehint {
+entry:
+  %bad = icmp ugt i64 %idx, 268435455
+  br i1 %bad, label %err, label %ok
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok:
+  %off = shl i64 %idx, 3
+  ret i64 %off
+}
+
+define internal i64 @up_bytes_get_u16(i64 %h, i64 %idx) {
+entry:
+  %off = call i64 @up_bytes_idx2_off(i64 %idx)
+  %v = call i64 @up_bytes_read_u16_le(i64 %h, i64 %off)
+  ret i64 %v
+}
+
+define internal i64 @up_bytes_set_u16(i64 %h, i64 %idx, i64 %val) {
+entry:
+  %off = call i64 @up_bytes_idx2_off(i64 %idx)
+  %r = call i64 @up_bytes_write_u16_le(i64 %h, i64 %off, i64 %val)
+  ret i64 %r
+}
+
+define internal i64 @up_bytes_get_i16(i64 %h, i64 %idx) {
+entry:
+  %off = call i64 @up_bytes_idx2_off(i64 %idx)
+  %v = call i64 @up_bytes_read_i16_le(i64 %h, i64 %off)
+  ret i64 %v
+}
+
+define internal i64 @up_bytes_set_i16(i64 %h, i64 %idx, i64 %val) {
+entry:
+  %off = call i64 @up_bytes_idx2_off(i64 %idx)
+  %r = call i64 @up_bytes_write_i16_le(i64 %h, i64 %off, i64 %val)
+  ret i64 %r
+}
+
+define internal double @up_bytes_get_f64(i64 %h, i64 %idx) {
+entry:
+  %off = call i64 @up_bytes_idx8_off(i64 %idx)
+  %d = call double @up_bytes_read_f64_le(i64 %h, i64 %off)
+  ret double %d
+}
+
+define internal i64 @up_bytes_set_f64(i64 %h, i64 %idx, double %val) {
+entry:
+  %off = call i64 @up_bytes_idx8_off(i64 %idx)
+  %r = call i64 @up_bytes_write_f64_le(i64 %h, i64 %off, double %val)
+  ret i64 %r
+}
+
 define internal i64 @up_bytes_fill(i64 %h, i64 %v) {
 entry:
   %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
@@ -2587,6 +2653,40 @@ entry:
   %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
   %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
   store i64 0, ptr %lp
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_reserve(i64 %h, i64 %extra) {
+entry:
+  %neg = icmp sle i64 %extra, 0
+  br i1 %neg, label %done, label %do_res
+do_res:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %need = add i64 %n, %extra
+  %wrap = icmp ult i64 %need, %n
+  br i1 %wrap, label %err_wrap, label %ok_res
+err_wrap:
+  call void @up_throw_code_msg(i64 -1, ptr @.ext_bytes_oob, i32 0, i32 0)
+  unreachable
+ok_res:
+  call void @up_bytebuf_ensure(ptr %bb, i64 %need)
+  br label %done
+done:
+  ret i64 %h
+}
+
+define internal i64 @up_bytebuf_truncate(i64 %h, i64 %new_len) {
+entry:
+  %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)
+  %lp = getelementptr %UpByteBuf, ptr %bb, i32 0, i32 1
+  %n = load i64, ptr %lp
+  %neg = icmp slt i64 %new_len, 0
+  %cl0 = select i1 %neg, i64 0, i64 %new_len
+  %lt = icmp slt i64 %cl0, %n
+  %final = select i1 %lt, i64 %cl0, i64 %n
+  store i64 %final, ptr %lp
   ret i64 %h
 }
 
