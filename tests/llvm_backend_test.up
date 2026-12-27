@@ -494,8 +494,9 @@ test "llvm_backend: zero-Zig driver discovery, Linux ELF cross-linking, iOS arch
     assertTrue(len(llvmLinuxStubSyms("libm")) >= 20)
     assertTrue(len(llvmLinuxStubSyms("musl")) > len(llvmLinuxStubSyms("libc")))
     assertTrue(llvmLinuxStubIr("libm").contains("define void @sin()"))
+    assertTrue(len(irResolveExePath()) > 0)
 
-    # Pure-up Unix static archive writer
+    # Pure-up Unix static archive writer (including odd-length padding & missing-input error)
     assertEq(len(compArPadField("abc", 10)), 10)
     assertEq(compArPadField("0123456789abcdefXYZ", 16), "0123456789abcdef")
 
@@ -505,20 +506,35 @@ test "llvm_backend: zero-Zig driver discovery, Linux ELF cross-linking, iOS arch
     llvmEnsureTargetInit("wasm32")
 
     d = tmpDirForBackendTest()
-    # Cross-link Linux aarch64 glibc, x86_64 musl, and aarch64 musl purely in-process
+    # Odd-length file archive padding + nonexistent object error path
+    oddObj = d + "/odd_len.o"
+    file.writeAll(oddObj, "ABC")
+    oddAr = d + "/odd_len.a"
+    assertEq(compWriteArArchive(oddObj, oddAr), 0)
+    assertTrue(file.exists(oddAr))
+    assertEq(compWriteArArchive(d + "/does_not_exist.o", d + "/bad.a"), 1)
+
+    # Cross-link Linux aarch64 glibc, x86_64 musl, and aarch64 musl purely in-process (cold + warm stub cache)
     muslStubs = llvmEnsureLinuxCrossStubLibs(d, "x86_64", true)
+    muslStubsWarm = llvmEnsureLinuxCrossStubLibs(d, "x86_64", true)
     armStubs = llvmEnsureLinuxCrossStubLibs(d, "aarch64", false)
-    assertTrue(len(muslStubs) == 1 && file.exists(muslStubs[0]))
+    armMuslStubs = llvmEnsureLinuxCrossStubLibs(d, "aarch64", true)
+    assertTrue(len(muslStubs) == 1 && file.exists(muslStubs[0]) && muslStubsWarm[0] == muslStubs[0])
     assertTrue(len(armStubs) == 2 && file.exists(armStubs[0]) && file.exists(armStubs[1]))
+    assertTrue(len(armMuslStubs) == 1 && file.exists(armMuslStubs[0]))
 
     srcFile = d + "/fast_run_prog.up"
     src1 = "class Pair { a: int\n b: int\n func init(a: int, b: int) { this.a = a; this.b = b } }\nfunc main() { p = Pair(20, 22); print(p.a + p.b) }\n"
     file.writeAll(srcFile, src1)
 
-    # Native object emission (`up build -c`)
+    # Native object emission (`up build -c`) at -O0, -O2, iOS target, and error path
     objOut = d + "/fast_run_prog.o"
     assertEq(compBuildObjectFile(srcFile, src1, objOut, "0", "", true), 0)
     assertTrue(file.exists(objOut) && file.size(objOut) > 64)
+    objO2 = d + "/fast_run_prog_o2.o"
+    assertEq(compBuildObjectFile(srcFile, src1, objO2, "2", "aarch64-ios", true), 0)
+    assertTrue(file.exists(objO2) && file.size(objO2) > 64)
+    assertEq(compBuildObjectFile(d + "/bad_obj.up", "func main() { x: int = \"bad\" }\n", d + "/bad_obj.o", "0", "", true), 1)
 
     # Pure-up .a archive creation from emitted .o
     arOut = d + "/libfast_run.a"
@@ -532,19 +548,31 @@ test "llvm_backend: zero-Zig driver discovery, Linux ELF cross-linking, iOS arch
     assertTrue(file.exists(iosAr))
     assertEq(file.readBytesRange(iosAr, 0, 8).toStr(), "!<arch>\n")
 
-    # Zero-Zig Linux cross-target builds (aarch64-linux-gnu & x86_64-linux-musl)
+    # Zero-Zig cross-target builds (Linux arm64/musl, macOS arm64, Windows x64)
     outArmLinux = d + "/prog_arm64_linux"
     outMuslLinux = d + "/prog_x64_musl"
+    outArmMusl = d + "/prog_arm64_musl"
+    outMacArm = d + "/prog_mac_arm64"
+    outWinX64 = d + "/prog_win_x64.exe"
     assertEq(compBuildMonolithic(srcFile, src1, outArmLinux, "0", "aarch64-linux-gnu", "", 0, true), 0)
     assertEq(compBuildMonolithic(srcFile, src1, outMuslLinux, "0", "x86_64-linux-musl", "", 0, true), 0)
+    assertEq(compBuildMonolithic(srcFile, src1, outArmMusl, "0", "aarch64-linux-musl", "", 0, true), 0)
+    assertEq(compBuildMonolithic(srcFile, src1, outMacArm, "0", "aarch64-macos", "", 0, true), 0)
+    assertEq(compBuildMonolithic(srcFile, src1, outWinX64, "0", "x86_64-windows-gnu", "", 0, true), 0)
     assertTrue(file.exists(outArmLinux) && file.readBytesRange(outArmLinux, 1, 3).toStr() == "ELF")
     assertTrue(file.exists(outMuslLinux) && file.readBytesRange(outMuslLinux, 1, 3).toStr() == "ELF")
+    assertTrue(file.exists(outArmMusl) && file.readBytesRange(outArmMusl, 1, 3).toStr() == "ELF")
+    assertTrue(file.exists(outMacArm) && file.size(outMacArm) > 1024)
+    assertTrue(file.exists(outWinX64) && file.readBytesRange(outWinX64, 0, 2).toStr() == "MZ")
 
-    # Fast-run cache hit & invalidation on source edit
+    # Fast-run cache hit, noCache bypass, invalidation on source edit, and compile-error return
     runBin1 = compBuildForRun(srcFile, src1, "0", "", false)
     assertTrue(runBin1 != "" && file.exists(runBin1))
     runBin2 = compBuildForRun(srcFile, src1, "0", "", false)
     assertEq(runBin1, runBin2)
+    runBinNc = compBuildForRun(srcFile, src1, "0", "", true)
+    assertTrue(runBinNc != "" && file.exists(runBinNc))
+    assertEq(compBuildForRun(d + "/bad_run.up", "func main() { x: int = \"bad\" }\n", "0", "", false), "")
     r1 = process.run([runBin2], "", "", 0)
     assertEq(r1.code(), 0)
     assertEq(r1.stdout().trim(), "42")
