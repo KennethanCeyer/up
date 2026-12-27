@@ -3594,3 +3594,34 @@ force_kill:
 done:
   ret i64 0
 }
+
+define internal i64 @up_proc_kill(i64 %pid64, i64 %sig64) {
+entry:
+  %le1 = icmp sle i64 %pid64, 1
+  %gt_max = icmp sgt i64 %pid64, 2147483647
+  %bad = or i1 %le1, %gt_max
+  br i1 %bad, label %ret_bad, label %do_kill
+ret_bad:
+  ret i64 -1
+do_kill:
+  %pid = trunc i64 %pid64 to i32
+  %sig = trunc i64 %sig64 to i32
+  %rc = call i32 @kill(i32 %pid, i32 %sig)
+  %r64 = sext i32 %rc to i64
+  ret i64 %r64
+}
+
+define internal i1 @up_proc_is_alive(i64 %pid64) {
+entry:
+  %le0 = icmp sle i64 %pid64, 0
+  %gt_max = icmp sgt i64 %pid64, 2147483647
+  %bad = or i1 %le0, %gt_max
+  br i1 %bad, label %ret_false, label %do_chk
+ret_false:
+  ret i1 false
+do_chk:
+  %pid = trunc i64 %pid64 to i32
+  %rc = call i32 @kill(i32 %pid, i32 0)
+  %ok = icmp eq i32 %rc, 0
+  ret i1 %ok
+}

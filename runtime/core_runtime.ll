@@ -6027,6 +6027,50 @@ ret_f:
   ret i1 false
 }
 
+define internal i1 @up_list_eq_f64(i64 %ha, i64 %hb) {
+entry:
+  %za = icmp eq i64 %ha, 0
+  %zb = icmp eq i64 %hb, 0
+  %bothz = and i1 %za, %zb
+  br i1 %bothz, label %ret_t, label %chk_one_z
+chk_one_z:
+  %anyz = or i1 %za, %zb
+  br i1 %anyz, label %ret_f, label %deref
+deref:
+  %pa = call ptr @up_deref(i64 %ha, i32 2147483647, i32 0, i32 0)
+  %pb = call ptr @up_deref(i64 %hb, i32 2147483647, i32 0, i32 0)
+  %lap = getelementptr %UpList, ptr %pa, i32 0, i32 1
+  %lbp = getelementptr %UpList, ptr %pb, i32 0, i32 1
+  %la = load i64, ptr %lap
+  %lb = load i64, ptr %lbp
+  %leq = icmp eq i64 %la, %lb
+  br i1 %leq, label %prep, label %ret_f
+prep:
+  %dap = getelementptr %UpList, ptr %pa, i32 0, i32 0
+  %dbp = getelementptr %UpList, ptr %pb, i32 0, i32 0
+  %da = load ptr, ptr %dap
+  %db = load ptr, ptr %dbp
+  br label %floop
+floop:
+  %fi = phi i64 [ 0, %prep ], [ %fi_n, %fnext ]
+  %fdone = icmp uge i64 %fi, %la
+  br i1 %fdone, label %ret_t, label %fbody
+fbody:
+  %fa_p = getelementptr double, ptr %da, i64 %fi
+  %fb_p = getelementptr double, ptr %db, i64 %fi
+  %fa_v = load double, ptr %fa_p
+  %fb_v = load double, ptr %fb_p
+  %feq = fcmp oeq double %fa_v, %fb_v
+  br i1 %feq, label %fnext, label %ret_f
+fnext:
+  %fi_n = add i64 %fi, 1
+  br label %floop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define internal i64 @up_list_append_all(i64 %dst, i64 %src) {
 entry:
   %zs = icmp eq i64 %src, 0

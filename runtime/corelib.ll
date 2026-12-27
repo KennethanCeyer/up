@@ -25,6 +25,7 @@ declare i32 @pthread_rwlock_destroy(ptr)
 declare i64 @sendto(i32, ptr, i64, i32, ptr, i32)
 declare i64 @recvfrom(i32, ptr, i64, i32, ptr, ptr)
 declare i32 @unsetenv(ptr)
+declare i32 @umask(i32)
 
 %UpErrorBox = type { i64, ptr }
 
@@ -411,6 +412,14 @@ define internal i64 @up_os_pid() nounwind {
 entry:
   %p = call i32 @getpid()
   %r = sext i32 %p to i64
+  ret i64 %r
+}
+
+define internal i64 @up_os_umask(i64 %mask) nounwind {
+entry:
+  %m32 = trunc i64 %mask to i32
+  %old = call i32 @umask(i32 %m32)
+  %r = zext i32 %old to i64
   ret i64 %r
 }
 

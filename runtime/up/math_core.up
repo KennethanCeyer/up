@@ -1,6 +1,8 @@
 # Self-hosted `up` runtime module: Core floating-point math constants and predicates (`math.*`).
 # Compiled by `up build-runtime` into `runtime/selfhost_up.ll`, replacing hand-written LLVM IR.
 
+import math
+
 ## Return the IEEE 754 double-precision constant pi.
 @rt.export(sym = "up_math_pi", inline = "always")
 func rtMathPi() -> float {
@@ -79,4 +81,67 @@ func rtMathMax(a: float, b: float) -> float {
     if b != b { return b }
     if a > b { return a }
     return b
+}
+
+## Decode an IEEE 754 binary16 (half-precision) 16-bit integer payload into a `float`.
+@rt.export(sym = "up_math_bits_to_f16")
+func rtMathBitsToF16(bits: int) -> float {
+    h = bits & 65535
+    sign = (h >> 15) & 1
+    exp = (h >> 10) & 31
+    frac = h & 1023
+    if exp == 0 {
+        if frac == 0 { return math.bitsToFloat(sign << 63) }
+        val = float(frac) * 5.9604644775390625e-8
+        if sign != 0 { return -val }
+        return val
+    }
+    if exp == 31 {
+        if frac == 0 {
+            if sign != 0 { return -1.0 / 0.0 }
+            return 1.0 / 0.0
+        }
+        return 0.0 / 0.0
+    }
+    dExp = exp - 15 + 1023
+    dBits = (sign << 63) | (dExp << 52) | (frac << 42)
+    return math.bitsToFloat(dBits)
+}
+
+## Encode a `float` into an IEEE 754 binary16 (half-precision) 16-bit unsigned integer payload (round-to-nearest-even).
+@rt.export(sym = "up_math_f16_to_bits")
+func rtMathF16ToBits(x: float) -> int {
+    b = math.floatToBits(x)
+    sign = (b >>> 63) & 1
+    exp = (b >>> 52) & 2047
+    mant = b & 4503599627370495
+    if exp == 2047 {
+        if mant == 0 { return (sign << 15) | 31744 }
+        return 32256
+    }
+    e16 = exp - 1023 + 15
+    if e16 >= 31 { return (sign << 15) | 31744 }
+    if e16 <= 0 {
+        if e16 < -10 { return sign << 15 }
+        fullMant = mant | 4503599627370496
+        shift = 43 - e16
+        sub = fullMant >>> shift
+        remMask = (1 << shift) - 1
+        rem = fullMant & remMask
+        half = 1 << (shift - 1)
+        if rem > half || (rem == half && (sub & 1) == 1) { sub += 1 }
+        return (sign << 15) | sub
+    }
+    hMant = mant >>> 42
+    rem = mant & 4398046511103
+    half = 2199023255552
+    if rem > half || (rem == half && (hMant & 1) == 1) {
+        hMant += 1
+        if hMant == 1024 {
+            hMant = 0
+            e16 += 1
+            if e16 >= 31 { return (sign << 15) | 31744 }
+        }
+    }
+    return (sign << 15) | (e16 << 10) | hMant
 }

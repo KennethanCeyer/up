@@ -1,5 +1,7 @@
-# Self-hosted `up` runtime module: Constant-time comparison and hashing helpers.
+# Self-hosted `up` runtime module: Constant-time comparison, hashing, Bytes/ByteBuf, and custom CRC helpers.
 # Compiled by `up build-runtime` into `runtime/selfhost_up.ll`.
+
+import bytes
 
 ## Compare two strings in constant time over the shorter length plus length XOR.
 @rt.export(sym = "up_crypto_const_eq")
@@ -51,4 +53,207 @@ func rtAdler32Up(s: str) -> int {
         b = (b + a) % 65521
     }
     return (b << 16) | a
+}
+
+## Compute the unsigned 32-bit FNV-1a hash of string `s`.
+@rt.export(sym = "up_hash_fnv1a32_str")
+func rtHashFnv1a32Str(s: str) -> int {
+    h = 2166136261
+    n = len(s)
+    sp = s.readN(0, n)
+    for i in range(n) {
+        h = ((h ^ sp.byteAt(i)) * 16777619) & 4294967295
+    }
+    return h
+}
+
+## Compute the unsigned 32-bit FNV-1a hash of `Bytes` buffer `b`.
+@rt.export(sym = "up_bytes_fnv1a32")
+func rtBytesFnv1a32(b: Bytes) -> int {
+    h = 2166136261
+    n = len(b)
+    for i in range(n) {
+        h = ((h ^ b.get(i)) * 16777619) & 4294967295
+    }
+    return h
+}
+
+## Build a `Bytes` buffer from a `List<int>` (low 8 bits per element).
+@rt.export(sym = "up_bytes_from_list")
+func rtBytesFromList(xs: List<int>) -> Bytes {
+    n = len(xs)
+    out = bytes.alloc(n)
+    for i in range(n) {
+        _ = out.set(i, xs[i] & 255)
+    }
+    return out
+}
+
+## Copy all bytes of `b` into a new `List<int>`.
+@rt.export(sym = "up_bytes_to_list")
+func rtBytesToList(b: Bytes) -> List<int> {
+    n = len(b)
+    out = List<int>()
+    out.reserve(n)
+    for i in range(n) {
+        out.push(b.get(i))
+    }
+    return out
+}
+
+## Create an independent deep copy of `Bytes` buffer `b`.
+@rt.export(sym = "up_bytes_clone")
+func rtBytesClone(b: Bytes) -> Bytes {
+    n = len(b)
+    out = bytes.alloc(n)
+    if n > 0 {
+        _ = out.copyFrom(0, b, 0, n)
+    }
+    return out
+}
+
+## Return the first byte offset of `needle` inside `hay`, or `-1` if not found.
+@rt.export(sym = "up_bytes_index_of")
+func rtBytesIndexOf(hay: Bytes, needle: Bytes) -> int {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return 0 }
+    if nn > hn { return -1 }
+    first = needle.get(0)
+    lim = hn - nn + 1
+    for i in range(lim) {
+        if hay.get(i) != first { continue }
+        matched = true
+        for j in range(1, nn) {
+            if hay.get(i + j) != needle.get(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return i }
+    }
+    return -1
+}
+
+## Read a signed 24-bit little-endian integer at byte offset `off`.
+@rt.export(sym = "up_bytes_read_i24_le")
+func rtBytesReadI24Le(b: Bytes, off: int) -> int {
+    if off < 0 || off + 3 > len(b) { return 0 }
+    v = b.get(off) | (b.get(off + 1) << 8) | (b.get(off + 2) << 16)
+    if (v & 8388608) != 0 { return v - 16777216 }
+    return v
+}
+
+## Write a signed/unsigned 24-bit little-endian integer at byte offset `off`.
+@rt.export(sym = "up_bytes_write_i24_le")
+func rtBytesWriteI24Le(b: Bytes, off: int, v: int) -> Bytes {
+    if off >= 0 && off + 3 <= len(b) {
+        _ = b.set(off, v & 255)
+        _ = b.set(off + 1, (v >> 8) & 255)
+        _ = b.set(off + 2, (v >> 16) & 255)
+    }
+    return b
+}
+
+## Return true if `ByteBuf` has zero length.
+@rt.export(sym = "up_bytebuf_is_empty")
+func rtBytebufIsEmpty(bb: ByteBuf) -> bool {
+    return bb.len() == 0
+}
+
+## Slice `[start, end)` from a `ByteBuf` directly into a `Bytes` buffer without copying the whole buffer.
+@rt.export(sym = "up_bytebuf_slice")
+func rtBytebufSlice(bb: ByteBuf, start: int, end: int) -> Bytes {
+    n = bb.len()
+    s = start
+    e = end
+    if s < 0 { s = 0 }
+    if e > n { e = n }
+    if e <= s { return bytes.alloc(0) }
+    cnt = e - s
+    return bytes.fromPtr(bb.ptr().offset(s), cnt)
+}
+
+## Read an unsigned 16-bit little-endian integer directly from `ByteBuf` at `off`.
+@rt.export(sym = "up_bytebuf_read_u16_le")
+func rtBytebufReadU16Le(bb: ByteBuf, off: int) -> int {
+    if off < 0 || off + 2 > bb.len() { return 0 }
+    return bb.get(off) | (bb.get(off + 1) << 8)
+}
+
+## Read an unsigned 16-bit big-endian integer directly from `ByteBuf` at `off`.
+@rt.export(sym = "up_bytebuf_read_u16_be")
+func rtBytebufReadU16Be(bb: ByteBuf, off: int) -> int {
+    if off < 0 || off + 2 > bb.len() { return 0 }
+    return (bb.get(off) << 8) | bb.get(off + 1)
+}
+
+## Read an unsigned 32-bit little-endian integer directly from `ByteBuf` at `off`.
+@rt.export(sym = "up_bytebuf_read_u32_le")
+func rtBytebufReadU32Le(bb: ByteBuf, off: int) -> int {
+    if off < 0 || off + 4 > bb.len() { return 0 }
+    return bb.get(off) | (bb.get(off + 1) << 8) | (bb.get(off + 2) << 16) | (bb.get(off + 3) << 24)
+}
+
+## Read an unsigned 32-bit big-endian integer directly from `ByteBuf` at `off`.
+@rt.export(sym = "up_bytebuf_read_u32_be")
+func rtBytebufReadU32Be(bb: ByteBuf, off: int) -> int {
+    if off < 0 || off + 4 > bb.len() { return 0 }
+    return (bb.get(off) << 24) | (bb.get(off + 1) << 16) | (bb.get(off + 2) << 8) | bb.get(off + 3)
+}
+
+## Read a signed 64-bit little-endian integer directly from `ByteBuf` at `off`.
+@rt.export(sym = "up_bytebuf_read_i64_le")
+func rtBytebufReadI64Le(bb: ByteBuf, off: int) -> int {
+    if off < 0 || off + 8 > bb.len() { return 0 }
+    lo = bb.get(off) | (bb.get(off + 1) << 8) | (bb.get(off + 2) << 16) | (bb.get(off + 3) << 24)
+    hi = bb.get(off + 4) | (bb.get(off + 5) << 8) | (bb.get(off + 6) << 16) | (bb.get(off + 7) << 24)
+    return lo | (hi << 32)
+}
+
+## Read a signed 64-bit big-endian integer directly from `ByteBuf` at `off`.
+@rt.export(sym = "up_bytebuf_read_i64_be")
+func rtBytebufReadI64Be(bb: ByteBuf, off: int) -> int {
+    if off < 0 || off + 8 > bb.len() { return 0 }
+    hi = (bb.get(off) << 24) | (bb.get(off + 1) << 16) | (bb.get(off + 2) << 8) | bb.get(off + 3)
+    lo = (bb.get(off + 4) << 24) | (bb.get(off + 5) << 16) | (bb.get(off + 6) << 8) | bb.get(off + 7)
+    return (hi << 32) | lo
+}
+
+## Compute a custom 32-bit CRC over `Bytes` with configurable polynomial, initial value, reflection, and final XOR.
+@rt.export(sym = "up_comp_crc32_custom")
+func rtCompCrc32Custom(b: Bytes, poly: int, init: int, reflect: bool, xorOut: int) -> int {
+    crc = init & 4294967295
+    p = poly & 4294967295
+    n = len(b)
+    if reflect {
+        for i in range(n) {
+            crc = crc ^ b.get(i)
+            for _ in range(8) {
+                if (crc & 1) != 0 {
+                    crc = ((crc >>> 1) ^ p) & 4294967295
+                } else {
+                    crc = (crc >>> 1) & 4294967295
+                }
+            }
+        }
+    } else {
+        for i in range(n) {
+            crc = (crc ^ (b.get(i) << 24)) & 4294967295
+            for _ in range(8) {
+                if (crc & 2147483648) != 0 {
+                    crc = (((crc << 1) & 4294967295) ^ p) & 4294967295
+                } else {
+                    crc = (crc << 1) & 4294967295
+                }
+            }
+        }
+    }
+    return (crc ^ (xorOut & 4294967295)) & 4294967295
+}
+
+## Compute the RFC 3533 Ogg CRC-32 (non-reflected polynomial 0x04C11DB7, init 0, xorOut 0).
+@rt.export(sym = "up_comp_crc32_ogg")
+func rtCompCrc32Ogg(b: Bytes) -> int {
+    return rtCompCrc32Custom(b, 79764919, 0, false, 0)
 }

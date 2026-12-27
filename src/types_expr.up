@@ -7,6 +7,7 @@ import diagSuggest, diagWithFix from diag
 import TypeChecker from types
 import tcCheckMatchExhaustiveness from types_match
 import upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType, upCanonSimdType, upIsSimdType, upSimdIsInt from type_helpers
+import cgLookupStdlibCall from codegen_stdlib
 
 func tcInferIdentUnaryBinary(tc: TypeChecker, id: int, n: Node) -> str {
     if n.kind == NodeKind.Ident {
@@ -501,9 +502,17 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     if tc.isStdlibModule(mod0) {
         tc.checkStdlibImported(mod0, rn0, n.a)
     }
+    stdSpecChk = cgLookupStdlibCall(mod0, m)
+    if len(stdSpecChk) == 4 {
+        wantArgs = 0
+        if stdSpecChk[1] != "" { wantArgs = len(stdSpecChk[1].split(",")) }
+        if len(argTypes) != wantArgs {
+            tc.addErrNode("E_ARITY", mod0 + "." + n.s1 + "() expects " + str(wantArgs) + " argument(s), got " + str(len(argTypes)), "check the argument count for " + mod0 + "." + n.s1 + "()", n)
+        }
+    }
     if mod0 == "os" {
         if m == "platform" || m == "arch" || m == "hostname" || m == "cwd" || m == "env" || m == "home_dir" || m == "look_path" { return "str" }
-        if m == "pid" || m == "ppid" || m == "cpu_count" || m == "rss_bytes" { return "int" }
+        if m == "pid" || m == "ppid" || m == "cpu_count" || m == "rss_bytes" || m == "umask" { return "int" }
         if m == "set_env" || m == "has_env" || m == "unset_env" { return "bool" }
         if m == "args" { return "List<str>" }
         if m == "exit" { return "nil" }
@@ -543,13 +552,14 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     }
     if mod0 == "strings" {
         if m == "utf8_codepoints" { return "List<int>" }
-        if m == "utf8_byte_len" || m == "char_width" || m == "utf8_prev" || m == "utf8_next" || m == "display_width" || m == "levenshtein" || m == "fnv1a64" { return "int" }
+        if m == "utf8_byte_len" || m == "char_width" || m == "utf8_prev" || m == "utf8_next" || m == "utf8_snap_boundary" || m == "display_width" || m == "levenshtein" || m == "fnv1a64" || m == "fnv1a32" { return "int" }
         return "str"
     }
     if mod0 == "process" {
         if m == "run" || m == "run_env" { return "ProcessResult" }
         if m == "spawn" || m == "spawn_env" { return "ChildProcess" }
         if m == "capture" || m == "shell_quote" { return "str" }
+        if m == "is_alive" { return "bool" }
         return "int"
     }
     if mod0 == "errors" {
@@ -557,7 +567,7 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     }
     if mod0 == "bytes" {
         if m == "buf" || m == "buf_with_cap" { return "ByteBuf" }
-        if m == "alloc" || m == "from_str" || m == "from_hex" || m == "from_ptr" || m == "concat" || m == "slice" { return "Bytes" }
+        if m == "alloc" || m == "from_str" || m == "from_hex" || m == "from_ptr" || m == "from_list" || m == "concat" || m == "slice" { return "Bytes" }
         if m == "to_str" || m == "to_hex" { return "str" }
         return "int"
     }
@@ -567,7 +577,7 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         if m == "sha256" || m == "sha256_hex_bytes" || m == "sha256_file" || m == "hmac_sha256" || m == "hmac_sha256_hex_bytes" || m == "hmac_sha1_hex_bytes" || m == "sha1_hex_bytes" || m == "md5_hex_bytes" || m == "b64_enc" || m == "b64_dec" || m == "hex_enc" || m == "hex_dec" || m == "sha1_b64" || m == "random_hex" || m == "chacha20_hex" || m == "chacha20_xor" || m == "aead_seal" || m == "aead_open" { return "str" }
     }
     if mod0 == "compress" {
-        if m == "crc32" || m == "crc32_bytes" || m == "adler32" || m == "adler32_bytes" || m == "xxhash64" || m == "xxhash64_bytes" { return "int" }
+        if m == "crc32" || m == "crc32_bytes" || m == "crc32_ogg" || m == "crc32_custom" || m == "adler32" || m == "adler32_bytes" || m == "xxhash64" || m == "xxhash64_bytes" { return "int" }
         if m == "inflate_str" || m == "zlib_decompress_str" || m == "gzip_decompress_str" || m == "lz4_decompress_str" || m == "zstd_decompress_str" || m == "lz4_frame_decompress_str" || m == "lzw_decompress_str" || m == "ltz_decompress_str" || m == "snappy_decompress_str" { return "str" }
         if m == "zip_list" || m == "tar_list" { return "List<str>" }
         return "Bytes"
@@ -607,7 +617,7 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     }
     if mod0 == "math" {
         if m == "is_nan" || m == "is_inf" || m == "is_finite" { return "bool" }
-        if m == "float_to_bits" || m == "f32_to_bits" { return "int" }
+        if m == "float_to_bits" || m == "f32_to_bits" || m == "f16_to_bits" { return "int" }
         return "float"
     }
     if mod0 == "log" {
@@ -762,9 +772,13 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
             return "List<float>"
         }
     }
+    if mod0 == "Ptr" {
+        if m == "null" || m == "from_addr" { return "Ptr" }
+    }
     if mod0 == "http" {
         if m == "bind" { return "HttpServer" }
-        if m == "get" || m == "post" || m == "request" || m == "request_tls" || m == "get_url" || m == "post_url" || m == "make_response" { return "HttpResponse" }
+        if m == "download_file" { return "int" }
+        if m == "get" || m == "post" || m == "request" || m == "request_tls" || m == "get_url" || m == "post_url" || m == "put_url" || m == "delete_url" || m == "patch_url" || m == "make_response" { return "HttpResponse" }
     }
     if mod0 == "json" {
         if m == "parse" || m == "object" || m == "array" { return "Json" }
@@ -947,7 +961,7 @@ func tcInferMethodRtObj(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: Lis
         if m == "ptr" || m == "offset" || m == "read_ptr" { return "Ptr" }
         if m == "read_f32" || m == "read_f64" { return "float" }
         if m == "read_str" || m == "read_str_n" || m == "read_utf16" || m == "read_utf16_n" { return "str" }
-        if m == "write_i8" || m == "write_u8" || m == "write_i16" || m == "write_u16" || m == "write_i32" || m == "write_u32" || m == "write_i64" || m == "write_u64" || m == "write_f32" || m == "write_f64" || m == "write_ptr" || m == "copy_from" || m == "fill" || m == "zero" { return "nil" }
+        if m == "write_i8" || m == "write_u8" || m == "write_i16" || m == "write_u16" || m == "write_u16_be" || m == "write_i32" || m == "write_u32" || m == "write_u32_be" || m == "write_i64" || m == "write_u64" || m == "write_f32" || m == "write_f64" || m == "write_ptr" || m == "copy_from" || m == "fill" || m == "zero" { return "nil" }
         return "int"
     }
     simdRt = upCanonSimdType(tc.stripOpt(rt))
@@ -964,19 +978,26 @@ func tcInferMethodRtObj(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: Lis
     if tc.stripOpt(rt) == "Bytes" {
         if m == "ptr" || m == "c_ptr" { return "Ptr" }
         if m == "equals" { return "bool" }
+        if m == "to_list" { return "List<int>" }
         if m == "read_f32_le" || m == "read_f32_be" || m == "read_f64_le" || m == "read_f64_be" || m == "get_f32" || m == "get_f64" { return "float" }
-        if m == "slice" || m == "set" || m == "fill" || m == "concat" || m == "xor" || m == "write_u16_le" || m == "write_i16_le" || m == "write_u16_be" || m == "write_i16_be" || m == "write_u32_le" || m == "write_i32_le" || m == "write_u32_be" || m == "write_i32_be" || m == "write_i64_le" || m == "write_i64_be" || m == "write_u64_le" || m == "write_u64_be" || m == "write_f32_le" || m == "write_f32_be" || m == "write_f64_le" || m == "write_f64_be" || m == "set_f32" || m == "set_f64" || m == "set_u16" || m == "set_i16" || m == "set_u32" || m == "set_i32" || m == "copy_from" { return "Bytes" }
+        if m == "slice" || m == "clone" || m == "set" || m == "fill" || m == "concat" || m == "xor" || m == "write_u16_le" || m == "write_i16_le" || m == "write_u16_be" || m == "write_i16_be" || m == "write_i24_le" || m == "write_u32_le" || m == "write_i32_le" || m == "write_u32_be" || m == "write_i32_be" || m == "write_i64_le" || m == "write_i64_be" || m == "write_u64_le" || m == "write_u64_be" || m == "write_f32_le" || m == "write_f32_be" || m == "write_f64_le" || m == "write_f64_be" || m == "set_f32" || m == "set_f64" || m == "set_u16" || m == "set_i16" || m == "set_u32" || m == "set_i32" || m == "copy_from" { return "Bytes" }
         if m == "to_str" || m == "to_hex" { return "str" }
         if tc.receiverFuncs.has("Bytes." + n.s1) || tc.receiverFuncs.has(rt + "." + n.s1) { return "" }
         return "int"
     }
     if tc.stripOpt(rt) == "ByteBuf" {
         if m == "ptr" || m == "c_ptr" { return "Ptr" }
-        if m == "to_bytes" { return "Bytes" }
+        if m == "to_bytes" || m == "slice" { return "Bytes" }
         if m == "to_str" { return "str" }
-        if m == "len" || m == "cap" || m == "get" { return "int" }
+        if m == "is_empty" { return "bool" }
+        if m == "len" || m == "cap" || m == "get" || m == "read_u16_le" || m == "read_u16_be" || m == "read_u32_le" || m == "read_u32_be" || m == "read_i64_le" || m == "read_i64_be" { return "int" }
         if tc.receiverFuncs.has("ByteBuf." + n.s1) || tc.receiverFuncs.has(rt + "." + n.s1) { return "" }
         return "ByteBuf"
+    }
+    if tc.stripOpt(rt) == "StrBuf" {
+        if m == "str" || m == "to_str" { return "str" }
+        if m == "len" { return "int" }
+        if m == "append" || m == "append_byte" || m == "clear" { return "StrBuf" }
     }
     if tc.stripOpt(rt) == "Chan" {
         if m == "recv" { return "int" }
@@ -1104,8 +1125,8 @@ func tcInferMethodCollections(tc: TypeChecker, n: Node, rt: str, m: str, isListL
     if isListLike {
         if m == "c_ptr" {
             cEt = tc.stripOpt(tc.stripFrozen(listEt))
-            if cEt != "unknown" && !upIsFloatType(cEt) && !upIsIntType(cEt) {
-                tc.addErrNode("E_TYPE_MISMATCH", "cPtr() is only supported on contiguous numeric lists (List<float> or List<int>), got " + rt, "use List<float>.cPtr() or List<int>.cPtr()", n)
+            if cEt != "unknown" && !upIsFloatType(cEt) && !upIsIntType(cEt) && cEt != "bool" {
+                tc.addErrNode("E_TYPE_MISMATCH", "cPtr() is only supported on contiguous primitive lists (List<float>, List<int>, or List<bool>), got " + rt, "use List<float>.cPtr(), List<int>.cPtr(), or List<bool>.cPtr()", n)
             }
             return "Ptr"
         }

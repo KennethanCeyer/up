@@ -29,6 +29,7 @@ declare dllimport void @Sleep(i32)
 declare dllimport i32 @GetComputerNameA(ptr, ptr)
 declare dllimport i32 @GetCurrentProcessId()
 declare dllimport ptr @GetCurrentProcess()
+declare dllimport i32 @GetFileAttributesA(ptr)
 declare dllimport i32 @K32GetProcessMemoryInfo(ptr, ptr, i32)
 declare ptr @signal(i32, ptr)
 declare i32 @raise(i32)
@@ -2806,6 +2807,24 @@ fail0:
 
 define i32 @kill(i32 %pid, i32 %sig) {
 entry:
+  %is_zero = icmp eq i32 %sig, 0
+  br i1 %is_zero, label %chk_alive, label %find_term
+chk_alive:
+  %self_pid = call i32 @GetCurrentProcessId()
+  %is_self = icmp eq i32 %pid, %self_pid
+  br i1 %is_self, label %ret_ok, label %chk_child
+chk_child:
+  %hc = call ptr @up_win_proc_find(i32 %pid, i1 false)
+  %hc_null = icmp eq ptr %hc, null
+  br i1 %hc_null, label %fail, label %chk_wait
+chk_wait:
+  %wr = call i32 @WaitForSingleObject(ptr %hc, i32 0)
+  %still_alive = icmp eq i32 %wr, 258
+  %rc0 = select i1 %still_alive, i32 0, i32 -1
+  ret i32 %rc0
+ret_ok:
+  ret i32 0
+find_term:
   %h = call ptr @up_win_proc_find(i32 %pid, i1 false)
   %isnull = icmp eq ptr %h, null
   br i1 %isnull, label %fail, label %do_k
@@ -3002,6 +3021,24 @@ entry:
 define i64 @readlink(ptr %path, ptr %buf, i64 %sz) {
 entry:
   ret i64 -1
+}
+
+define i1 @up_win_file_is_symlink(ptr %path) {
+entry:
+  %attr = call i32 @GetFileAttributesA(ptr %path)
+  %inv = icmp eq i32 %attr, -1
+  br i1 %inv, label %ret_f, label %chk_rp
+chk_rp:
+  %rp = and i32 %attr, 1024
+  %is_s = icmp ne i32 %rp, 0
+  ret i1 %is_s
+ret_f:
+  ret i1 false
+}
+
+define i32 @umask(i32 %m) {
+entry:
+  ret i32 0
 }
 
 define i32 @unsetenv(ptr %key) {

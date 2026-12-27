@@ -745,6 +745,22 @@ entry:
   ret i64 %r
 }
 
+define internal i64 @up_ptr_read_u16_be(i64 %p, i64 %off) alwaysinline {
+entry:
+  call void @up_ptr_check_nonnull(i64 %p)
+  %base = inttoptr i64 %p to ptr
+  %p0 = getelementptr i8, ptr %base, i64 %off
+  %off1 = add i64 %off, 1
+  %p1 = getelementptr i8, ptr %base, i64 %off1
+  %b0 = load i8, ptr %p0
+  %b1 = load i8, ptr %p1
+  %z0 = zext i8 %b0 to i64
+  %z1 = zext i8 %b1 to i64
+  %s0 = shl i64 %z0, 8
+  %r = or i64 %s0, %z1
+  ret i64 %r
+}
+
 define internal i64 @up_ptr_read_i32(i64 %p, i64 %off) alwaysinline {
 entry:
   call void @up_ptr_check_nonnull(i64 %p)
@@ -762,6 +778,34 @@ entry:
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i32, ptr %ep, align 1
   %r = zext i32 %v to i64
+  ret i64 %r
+}
+
+define internal i64 @up_ptr_read_u32_be(i64 %p, i64 %off) alwaysinline {
+entry:
+  call void @up_ptr_check_nonnull(i64 %p)
+  %base = inttoptr i64 %p to ptr
+  %p0 = getelementptr i8, ptr %base, i64 %off
+  %off1 = add i64 %off, 1
+  %off2 = add i64 %off, 2
+  %off3 = add i64 %off, 3
+  %p1 = getelementptr i8, ptr %base, i64 %off1
+  %p2 = getelementptr i8, ptr %base, i64 %off2
+  %p3 = getelementptr i8, ptr %base, i64 %off3
+  %b0 = load i8, ptr %p0
+  %b1 = load i8, ptr %p1
+  %b2 = load i8, ptr %p2
+  %b3 = load i8, ptr %p3
+  %z0 = zext i8 %b0 to i64
+  %z1 = zext i8 %b1 to i64
+  %z2 = zext i8 %b2 to i64
+  %z3 = zext i8 %b3 to i64
+  %s0 = shl i64 %z0, 24
+  %s1 = shl i64 %z1, 16
+  %s2 = shl i64 %z2, 8
+  %a0 = or i64 %s0, %s1
+  %a1 = or i64 %a0, %s2
+  %r = or i64 %a1, %z3
   ret i64 %r
 }
 
@@ -823,6 +867,21 @@ entry:
   ret void
 }
 
+define internal void @up_ptr_write_u16_be(i64 %p, i64 %off, i64 %v) alwaysinline {
+entry:
+  call void @up_ptr_check_nonnull(i64 %p)
+  %base = inttoptr i64 %p to ptr
+  %p0 = getelementptr i8, ptr %base, i64 %off
+  %off1 = add i64 %off, 1
+  %p1 = getelementptr i8, ptr %base, i64 %off1
+  %hi = lshr i64 %v, 8
+  %b0 = trunc i64 %hi to i8
+  %b1 = trunc i64 %v to i8
+  store i8 %b0, ptr %p0
+  store i8 %b1, ptr %p1
+  ret void
+}
+
 define internal void @up_ptr_write_i32(i64 %p, i64 %off, i64 %v) alwaysinline {
 entry:
   call void @up_ptr_check_nonnull(i64 %p)
@@ -830,6 +889,31 @@ entry:
   %ep = getelementptr i8, ptr %base, i64 %off
   %t = trunc i64 %v to i32
   store i32 %t, ptr %ep, align 1
+  ret void
+}
+
+define internal void @up_ptr_write_u32_be(i64 %p, i64 %off, i64 %v) alwaysinline {
+entry:
+  call void @up_ptr_check_nonnull(i64 %p)
+  %base = inttoptr i64 %p to ptr
+  %p0 = getelementptr i8, ptr %base, i64 %off
+  %off1 = add i64 %off, 1
+  %off2 = add i64 %off, 2
+  %off3 = add i64 %off, 3
+  %p1 = getelementptr i8, ptr %base, i64 %off1
+  %p2 = getelementptr i8, ptr %base, i64 %off2
+  %p3 = getelementptr i8, ptr %base, i64 %off3
+  %sh0 = lshr i64 %v, 24
+  %sh1 = lshr i64 %v, 16
+  %sh2 = lshr i64 %v, 8
+  %b0 = trunc i64 %sh0 to i8
+  %b1 = trunc i64 %sh1 to i8
+  %b2 = trunc i64 %sh2 to i8
+  %b3 = trunc i64 %v to i8
+  store i8 %b0, ptr %p0
+  store i8 %b1, ptr %p1
+  store i8 %b2, ptr %p2
+  store i8 %b3, ptr %p3
   ret void
 }
 

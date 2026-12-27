@@ -717,19 +717,53 @@ func cgmEmitModPart1(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
         if m == "get_url" {
             url = cg.emitExpr(n.kids[0])
             hdrs = cg.emitGmapNew("str", 2)
+            if len(n.kids) >= 2 { hdrs = cg.emitExpr(n.kids[1]) }
+            tmo = "30000"
+            if len(n.kids) >= 3 { tmo = cg.emitExpr(n.kids[2]) }
             body = cg.internStr("")
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_http_request(ptr " + cg.internStr("GET") + ", ptr " + url + ", i64 " + hdrs + ", ptr " + body + ", i64 30000)")
+            cg.emit(r + " = call i64 @up_http_request(ptr " + cg.internStr("GET") + ", ptr " + url + ", i64 " + hdrs + ", ptr " + body + ", i64 " + tmo + ")")
             cg.lastType = "HttpResponse"
             return r
         }
-        if m == "post_url" {
+        if m == "post_url" || m == "put_url" || m == "patch_url" {
             url = cg.emitExpr(n.kids[0])
-            body = cg.emitExpr(n.kids[1])
+            body = cg.internStr("")
+            if len(n.kids) >= 2 { body = cg.emitExpr(n.kids[1]) }
             hdrs = cg.emitGmapNew("str", 2)
+            if len(n.kids) >= 3 { hdrs = cg.emitExpr(n.kids[2]) }
+            tmo = "30000"
+            if len(n.kids) >= 4 { tmo = cg.emitExpr(n.kids[3]) }
+            verb = "POST"
+            if m == "put_url" { verb = "PUT" }
+            else if m == "patch_url" { verb = "PATCH" }
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_http_request(ptr " + cg.internStr("POST") + ", ptr " + url + ", i64 " + hdrs + ", ptr " + body + ", i64 30000)")
+            cg.emit(r + " = call i64 @up_http_request(ptr " + cg.internStr(verb) + ", ptr " + url + ", i64 " + hdrs + ", ptr " + body + ", i64 " + tmo + ")")
             cg.lastType = "HttpResponse"
+            return r
+        }
+        if m == "delete_url" {
+            url = cg.emitExpr(n.kids[0])
+            hdrs = cg.emitGmapNew("str", 2)
+            if len(n.kids) >= 2 { hdrs = cg.emitExpr(n.kids[1]) }
+            tmo = "30000"
+            if len(n.kids) >= 3 { tmo = cg.emitExpr(n.kids[2]) }
+            body = cg.internStr("")
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_http_request(ptr " + cg.internStr("DELETE") + ", ptr " + url + ", i64 " + hdrs + ", ptr " + body + ", i64 " + tmo + ")")
+            cg.lastType = "HttpResponse"
+            return r
+        }
+        if m == "download_file" {
+            url = cg.emitExpr(n.kids[0])
+            dst = cg.emitExpr(n.kids[1])
+            hdrs = cg.emitGmapNew("str", 2)
+            if len(n.kids) >= 3 { hdrs = cg.emitExpr(n.kids[2]) }
+            tmo = "60000"
+            if len(n.kids) >= 4 { tmo = cg.emitExpr(n.kids[3]) }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_http_download_file(ptr " + url + ", ptr " + dst + ", i64 " + hdrs + ", i64 " + tmo + ")")
+            cg.lastType = "int"
             return r
         }
     }
@@ -811,6 +845,20 @@ func cgmEmitModPart1(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
             r = cg.nextTmp()
             cg.emit(r + " = fpext float " + f32v + " to double")
             cg.lastType = "float"
+            return r
+        }
+        if m == "bits_to_f16" {
+            bv = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call double @up_math_bits_to_f16(i64 " + bv + ")")
+            cg.lastType = "float"
+            return r
+        }
+        if m == "f16_to_bits" {
+            xv = cg.emitExpr(n.kids[0]); fx = cg.coerceFloat(xv, cg.lastType)
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_math_f16_to_bits(double " + fx + ")")
+            cg.lastType = "int"
             return r
         }
     }
@@ -930,6 +978,17 @@ func cgmEmitModPart2(cg: Codegen, n: Node, rn: Node, mod: str, m: str) -> str {
             cg.emit(r + " = call ptr @up_serde_csv_stringify(i64 " + jv + ", ptr " + dl + ")")
             cg.lastType = "str"
             return r
+        }
+    }
+    if mod == "Ptr" {
+        if m == "null" {
+            cg.lastType = "Ptr"
+            return "0"
+        }
+        if m == "from_addr" && len(n.kids) >= 1 {
+            a0 = cg.emitExpr(n.kids[0])
+            cg.lastType = "Ptr"
+            return a0
         }
     }
     if mod == "c" {
@@ -1615,8 +1674,12 @@ func cgmEmitMethodCall(cg: Codegen, n: Node) -> str {
                 aTys = argSig.split(",")
                 for ai in range(len(aTys)) {
                     if ai > 0 { argSb.append(", ") }
-                    av = cg.emitExpr(n.kids[ai])
-                    argSb.append(aTys[ai] + " " + av)
+                    if ai < len(n.kids) {
+                        av = cg.emitExpr(n.kids[ai])
+                        argSb.append(aTys[ai] + " " + av)
+                    } else {
+                        argSb.append(aTys[ai] + " " + cgNullValForLlvm(aTys[ai]))
+                    }
                 }
             }
             if retLl == "void" {

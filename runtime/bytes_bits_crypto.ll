@@ -2529,6 +2529,14 @@ done:
 
 define internal i1 @up_bytes_equals(i64 %ha, i64 %hb) {
 entry:
+  %same = icmp eq i64 %ha, %hb
+  br i1 %same, label %ret_t, label %chk_nil
+chk_nil:
+  %za = icmp eq i64 %ha, 0
+  %zb = icmp eq i64 %hb, 0
+  %anyz = or i1 %za, %zb
+  br i1 %anyz, label %ret_f, label %deref
+deref:
   %a = call ptr @up_deref(i64 %ha, i32 2147483620, i32 0, i32 0)
   %b = call ptr @up_deref(i64 %hb, i32 2147483620, i32 0, i32 0)
   %lap = getelementptr %UpBytes, ptr %a, i32 0, i32 1

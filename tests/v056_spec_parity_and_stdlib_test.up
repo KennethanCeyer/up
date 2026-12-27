@@ -1,0 +1,361 @@
+# v0.5.6 specification parity, structural equality, !is, template bitwise OR, chained range loops,
+# List<bool>.cPtr(), Ptr.null()/big-endian, Bytes/ByteBuf/StrBuf/math/strings/compress/http/os/process stdlib,
+# and stdlib arity diagnostics test suite.
+
+import bytes
+import compress
+import file
+import http
+import math
+import os
+import process
+import strings
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import compEmitIrForTarget from src.compiler
+
+type V056IntStr = int | str
+
+class V056Animal {
+    name: str
+    func init(name: str) { this.name = name }
+}
+
+class V056Dog extends V056Animal {
+    func init(name: str) { this.name = name }
+}
+
+class V056Cat extends V056Animal {
+    func init(name: str) { this.name = name }
+}
+
+test "v0.5.6: !is operator and chained range() iterable loops" {
+    a: V056Animal = V056Dog("rex")
+    b: V056Animal = V056Cat("mimi")
+    assertTrue(a is V056Dog)
+    assertTrue(a !is V056Cat)
+    assertFalse(a !is V056Dog)
+    assertTrue(b !is V056Dog)
+
+    u: V056IntStr = "hello"
+    assertTrue(u !is int)
+    assertFalse(u !is str)
+
+    # Chained range() expression inside for..in
+    got = List<int>()
+    for x in range(10).slice(2, 6) {
+        got.push(x)
+    }
+    assertTrue(got == [2, 3, 4, 5])
+}
+
+test "v0.5.6: template interpolation bitwise OR vs known filters" {
+    flags = 4
+    mask = 2
+    assertEq(`{1 | 2}`, "3")
+    assertEq(`{flags | mask}`, "6")
+    assertEq(`{"  hi  " | trim | upper}`, "HI")
+    assertEq(`{"abc" | reverse}`, "cba")
+    assertEq(`{"7" | padLeft(3, "0")}`, "007")
+    assertEq(`{"" | default("fallback")}`, "fallback")
+}
+
+test "v0.5.6: structural equality on List, Bytes, Map, Set, Tuple" {
+    assertTrue([1, 2, 3] == [1, 2, 3])
+    assertFalse([1, 2, 3] != [1, 2, 3])
+    assertTrue([1, 2, 3] != [1, 2, 4])
+    assertTrue(["a", "b"] == ["a", "b"])
+    assertTrue(["a", "b"] != ["a", "c"])
+    assertTrue([0.0, 1.5] == [-0.0, 1.5])
+    nanVal = 0.0 / 0.0
+    assertFalse([nanVal] == [nanVal])
+
+    b1 = bytes.fromStr("hello")
+    b2 = bytes.fromStr("hello")
+    b3 = bytes.fromStr("world")
+    assertTrue(b1 == b2)
+    assertFalse(b1 != b2)
+    assertTrue(b1 != b3)
+
+    m1 = {"a": 1, "b": 2}
+    m2 = {"b": 2, "a": 1}
+    assertTrue(m1 == m2)
+    assertTrue({1, 2, 3} == {3, 2, 1})
+    assertTrue((1, "x") == (1, "x"))
+}
+
+test "v0.5.6: List<bool>.cPtr(), Ptr.null()/fromAddr(), and Ptr big-endian read/write" {
+    p0 = Ptr.null()
+    assertTrue(p0.isNull())
+    assertEq(p0.addr(), 0)
+
+    bs = [true, false, true, true]
+    bp = bs.cPtr()
+    assertFalse(bp.isNull())
+    assertEq(bp.readI64(0), 1)
+    assertEq(bp.readI64(8), 0)
+    assertEq(bp.readI64(16), 1)
+    assertEq(bp.readI64(24), 1)
+
+    pRound = Ptr.fromAddr(bp.addr())
+    assertEq(pRound.readI64(0), 1)
+
+    buf = bytes.alloc(8)
+    p = buf.ptr()
+    p.writeU16Be(0, 0x1234)
+    p.writeU32Be(2, 0xCAFEBABE)
+    assertEq(p.readU16Be(0), 0x1234)
+    assertEq(p.readU8(0), 0x12)
+    assertEq(p.readU8(1), 0x34)
+    assertEq(p.readU32Be(2), 0xCAFEBABE)
+    assertEq(p.readU8(2), 0xCA)
+    assertEq(p.readU8(5), 0xBE)
+}
+
+test "v0.5.6: Bytes, ByteBuf, and StrBuf new native methods" {
+    b = bytes.fromList([0x41, 0x42, 0x43, 0x44])
+    assertEq(b.toStr(), "ABCD")
+    ls = b.toList()
+    assertTrue(ls == [65, 66, 67, 68])
+
+    c = b.clone()
+    assertTrue(c == b)
+    _ = c.set(0, 0x5A)
+    assertTrue(c != b)
+    assertEq(b.get(0), 0x41)
+
+    assertEq(b.indexOf(bytes.fromStr("BC")), 1)
+    assertEq(b.indexOf(bytes.fromStr("ZZ")), -1)
+    assertEq(b.indexOf(bytes.alloc(0)), 0)
+
+    # 24-bit signed little-endian PCM helpers
+    pcm = bytes.alloc(6)
+    _ = pcm.writeI24Le(0, 8388607)
+    _ = pcm.writeI24Le(3, -8388608)
+    assertEq(pcm.readI24Le(0), 8388607)
+    assertEq(pcm.readI24Le(3), -8388608)
+    _ = pcm.writeI24Le(0, -12345)
+    assertEq(pcm.readI24Le(0), -12345)
+    assertEq(pcm.readI24Le(10), 0)
+
+    # FNV-1a-32
+    assertEq(strings.fnv1a32(""), 2166136261)
+    assertEq(strings.fnv1a32("hello"), 1335831723)
+    assertEq(bytes.fnv1a32(bytes.fromStr("hello")), 1335831723)
+
+    # ByteBuf O(1) readers, isEmpty, slice
+    bb = bytes.buf()
+    assertTrue(bb.isEmpty())
+    _ = bb.pushU16Le(0x3412)
+    _ = bb.pushU16Be(0x5678)
+    _ = bb.pushU32Le(0x11223344)
+    _ = bb.pushU32Be(0x55667788)
+    _ = bb.pushI64Le(-123456789012345)
+    _ = bb.pushI64Be(987654321098765)
+    assertFalse(bb.isEmpty())
+    assertEq(bb.readU16Le(0), 0x3412)
+    assertEq(bb.readU16Be(2), 0x5678)
+    assertEq(bb.readU32Le(4), 0x11223344)
+    assertEq(bb.readU32Be(8), 0x55667788)
+    assertEq(bb.readI64Le(12), -123456789012345)
+    assertEq(bb.readI64Be(20), 987654321098765)
+    assertEq(bb.readU32Le(999), 0)
+    sl = bb.slice(0, 4)
+    assertEq(len(sl), 4)
+    assertEq(sl.readU16Le(0), 0x3412)
+    assertEq(sl.readU16Be(2), 0x5678)
+
+    # StrBuf clear & toStr
+    sb = StrBuf()
+    _ = sb.append("hello")
+    assertEq(sb.toStr(), "hello")
+    _ = sb.clear()
+    assertEq(sb.len(), 0)
+    assertEq(sb.toStr(), "")
+    _ = sb.append("world")
+    assertEq(sb.toStr(), "world")
+}
+
+test "v0.5.6: math f16 bits, strings.utf8SnapBoundary, compress.crc32Ogg/Custom" {
+    # IEEE-754 binary16 roundtrips
+    assertEq(math.f16ToBits(0.0), 0)
+    assertEq(math.f16ToBits(1.0), 0x3C00)
+    assertEq(math.f16ToBits(-2.0), 0xC000)
+    assertEq(math.f16ToBits(65504.0), 0x7BFF)
+    assertEq(math.bitsToF16(0x3C00), 1.0)
+    assertEq(math.bitsToF16(0xC000), -2.0)
+    assertEq(math.bitsToF16(0x0000), 0.0)
+    assertTrue(math.isInf(math.bitsToF16(0x7C00)))
+    assertTrue(math.isInf(math.bitsToF16(0xFC00)))
+    assertTrue(math.isNaN(math.bitsToF16(0x7E00)))
+    assertEq(math.f16ToBits(1.0 / 0.0), 0x7C00)
+    assertEq(math.f16ToBits(0.0 / 0.0), 0x7E00)
+    # Subnormal binary16 (smallest positive = 2^-24)
+    sub = math.bitsToF16(1)
+    assertTrue(sub > 0.0 && sub < 1.0e-7)
+    assertEq(math.f16ToBits(sub), 1)
+
+    # UTF-8 boundary snapping ("A" + 3-byte Hangul "가" + "B")
+    u = "A가B"
+    assertEq(strings.utf8SnapBoundary(u, -5), 0)
+    assertEq(strings.utf8SnapBoundary(u, 0), 0)
+    assertEq(strings.utf8SnapBoundary(u, 1), 1)
+    assertEq(strings.utf8SnapBoundary(u, 2), 1)
+    assertEq(strings.utf8SnapBoundary(u, 3), 1)
+    assertEq(strings.utf8SnapBoundary(u, 4), 4)
+    assertEq(strings.utf8SnapBoundary(u, 99), 5)
+
+    # Ogg CRC-32 & custom IEEE CRC-32 parity
+    payload = bytes.fromStr("123456789")
+    assertEq(compress.crc32Custom(payload, 0xEDB88320, 0xFFFFFFFF, true, 0xFFFFFFFF), 0xCBF43926)
+    oggCrc = compress.crc32Ogg(payload)
+    assertEq(oggCrc, 0x89A1897F)
+}
+
+func v056HttpClient(port: int, tmpFile: str) -> str {
+    base = "http://127.0.0.1:" + str(port) + "/v056"
+    rPut = http.putUrl(base, "put-body")
+    rPatch = http.patchUrl(base, "patch-body")
+    rDel = http.deleteUrl(base)
+    st = http.downloadFile(base, tmpFile)
+    return str(rPut.status()) + "|" + rPut.body() + "|" + str(rPatch.status()) + "|" + rPatch.body() + "|" + str(rDel.status()) + "|" + rDel.body() + "|" + str(st)
+}
+
+test "v0.5.6: os.umask, process.isAlive/kill, and local http.putUrl/deleteUrl/patchUrl/downloadFile" {
+    # os.umask preserves prior mask cleanly
+    oldMask = os.umask(0o022)
+    _ = os.umask(oldMask)
+    assertTrue(oldMask >= 0)
+
+    # process.isAlive on current PID and invalid PID
+    assertTrue(process.isAlive(os.pid()))
+    assertFalse(process.isAlive(0))
+    assertFalse(process.isAlive(-1))
+    assertEq(process.kill(0, 0), -1)
+
+    # Local loopback HTTP server test for putUrl / deleteUrl / patchUrl / downloadFile
+    srv = http.bind("127.0.0.1", 0)
+    port = srv.port()
+    assertTrue(port > 0)
+    tmpFile = file.tempDir() + "/up_v056_dl_" + str(os.pid()) + ".txt"
+
+    f = up v056HttpClient(port, tmpFile)
+    for _ in range(4) {
+        req = srv.accept()
+        _ = req.status(200).header("Content-Type", "text/plain").send(req.method() + ":" + req.body())
+    }
+    srv.close()
+    resStr = down f
+    assertEq(resStr, "200|PUT:put-body|200|PATCH:patch-body|200|DELETE:|200")
+    assertEq(file.readAll(tmpFile), "GET:")
+    _ = file.remove(tmpFile)
+}
+
+test "v0.5.6: direct compiler pipeline coverage & stdlib E_ARITY check" {
+    # Cover E_ARITY check on stdlib call
+    badSrc = "import file\nfunc main() {\n    _ = file.copy(\"only_one\")\n}\n"
+    lr = lexFileWithDiags(badSrc, "bad_arity.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources["bad_arity.up"] = badSrc
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    hasArity = false
+    for di in range(len(tc.diags)) {
+        if tc.diags[di].code == "E_ARITY" { hasArity = true }
+    }
+    assertTrue(hasArity)
+
+    # Cover codegen directly for all v0.5.6 syntax + stdlib paths (ensuring cross-platform >=95% coverage)
+    directSrc = """
+import bytes
+import compress
+import file
+import http
+import math
+import os
+import process
+import strings
+type D056U = int | str
+func main() {
+    a: D056U = "x"
+    _ = a !is int
+    for x in range(5).slice(1, 3) { _ = x }
+    _ = `{1 | 2}`
+    _ = `{"hi" | upper}`
+    _ = [1, 2] == [1, 2]
+    _ = [1, 2] != [1, 3]
+    _ = bytes.fromStr("a") == bytes.fromStr("a")
+    _ = bytes.fromStr("a") != bytes.fromStr("b")
+    bs = [true, false]
+    bp = bs.cPtr()
+    _ = Ptr.null()
+    _ = Ptr.fromAddr(bp.addr())
+    b = bytes.fromList([1, 2, 3, 4])
+    _ = b.toList()
+    _ = b.clone()
+    _ = b.indexOf(b)
+    _ = b.writeI24Le(0, 42)
+    _ = b.readI24Le(0)
+    _ = bytes.fnv1a32(b)
+    _ = strings.fnv1a32("hi")
+    _ = strings.utf8SnapBoundary("hi", 1)
+    p = b.ptr()
+    p.writeU16Be(0, 1)
+    p.writeU32Be(0, 2)
+    _ = p.readU16Be(0)
+    _ = p.readU32Be(0)
+    bb = bytes.buf()
+    _ = bb.isEmpty()
+    _ = bb.slice(0, 0)
+    _ = bb.readU16Le(0)
+    _ = bb.readU16Be(0)
+    _ = bb.readU32Le(0)
+    _ = bb.readU32Be(0)
+    _ = bb.readI64Le(0)
+    _ = bb.readI64Be(0)
+    sb = StrBuf()
+    _ = sb.clear()
+    _ = sb.toStr()
+    _ = math.bitsToF16(0x3C00)
+    _ = math.f16ToBits(1.0)
+    _ = compress.crc32Ogg(b)
+    _ = compress.crc32Custom(b, 0xEDB88320, 0xFFFFFFFF, true, 0xFFFFFFFF)
+    _ = os.umask(0o022)
+    _ = process.isAlive(1)
+    _ = process.kill(0, 0)
+    _ = http.getUrl("http://127.0.0.1:1/")
+    _ = http.postUrl("http://127.0.0.1:1/", "a")
+    _ = http.putUrl("http://127.0.0.1:1/", "a")
+    _ = http.patchUrl("http://127.0.0.1:1/", "a")
+    _ = http.deleteUrl("http://127.0.0.1:1/")
+    _ = http.downloadFile("http://127.0.0.1:1/", "/tmp/x")
+}
+"""
+    lr2 = lexFileWithDiags(directSrc, "v056_direct.up", 1, 1, 0)
+    assertEq(len(lr2.diags), 0)
+    p2 = Parser(lr2.toks)
+    p2.sources["v056_direct.up"] = directSrc
+    p2.parseProgram()
+    assertEq(len(p2.errs), 0)
+    tc2 = TypeChecker(p2)
+    tc2.checkProgram()
+    assertEq(len(tc2.diags), 0)
+    opt2 = Optimizer(p2, tc2)
+    opt2.analyze()
+    cg2 = Codegen(p2, tc2, opt2, "", 0)
+    ir2 = cg2.generate()
+    assertTrue(ir2.contains("@up_list_eq"))
+    assertTrue(ir2.contains("@up_bytes_equals"))
+    assertTrue(ir2.contains("@up_ptr_read_u32_be"))
+    assertTrue(ir2.contains("@up_strbuf_clear"))
+    assertTrue(ir2.contains("@up_http_download_file"))
+
+    # Windows IR patching path for @up_file_is_symlink
+    winSrc = "import file\nfunc main() {\n    print(file.isSymlink(\"x\"))\n}\n"
+    winIr = compEmitIrForTarget("win_sym.up", winSrc, "x86_64-pc-windows-msvc", "", 0)
+    assertTrue(winIr.contains("@up_win_file_is_symlink"))
+}
