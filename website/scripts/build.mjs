@@ -13,7 +13,7 @@ const UPTRANS_DOWNLOAD_URLS = [
   process.env.UPTRANS_DOWNLOAD_URL,
   process.env.UPX_DOWNLOAD_URL,
   "https://github.com/KennethanCeyer/uptrans/releases/latest/download/uptrans-linux-x86_64",
-  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.2.2/uptrans-linux-x86_64",
+  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.3.10/uptrans-linux-x86_64",
 ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
 
 function isExecutable(filePath) {
@@ -400,13 +400,12 @@ async function main() {
       "index.html",
       "--public-dir",
       "public",
-      "--no-check",
     ],
     { cwd: rootDir, stdio: "inherit" }
   );
 
   console.log(`[build] emitting SSR modules via ${path.basename(bundlerBin)} emit-js`);
-  execFileSync(bundlerBin, ["emit-js", "src", "-o", ".ssr", "--no-check"], {
+  execFileSync(bundlerBin, ["emit-js", "src", "-o", ".ssr"], {
     cwd: rootDir,
     stdio: "inherit",
   });

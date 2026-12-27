@@ -49,13 +49,71 @@ func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHa
             p1 = cg.nextTmp()
             p2 = cg.nextTmp()
             teq = cg.nextTmp()
-            peq = cg.nextTmp()
-            beq = cg.nextTmp()
             cg.emit(t1 + " = extractvalue { i8, i64 } " + lv + ", 0")
             cg.emit(t2 + " = extractvalue { i8, i64 } " + rv + ", 0")
             cg.emit(p1 + " = extractvalue { i8, i64 } " + lv + ", 1")
             cg.emit(p2 + " = extractvalue { i8, i64 } " + rv + ", 1")
             cg.emit(teq + " = icmp eq i8 " + t1 + ", " + t2)
+            strIdxU = cg.tc.unionMemberIdx(cg.stripOpt(cg.tc.stripFrozen(lt)), "str")
+            fltIdxU = cg.tc.unionMemberIdx(cg.stripOpt(cg.tc.stripFrozen(lt)), "float")
+            if strIdxU >= 0 || fltIdxU >= 0 {
+                resSlot = cg.nextTmp()
+                cg.emitAlloca(resSlot + " = alloca i1")
+                cg.emit("store i1 false, ptr " + resSlot)
+                lSameTag = cg.nextLbl("ueq_tag")
+                lDoneU = cg.nextLbl("ueq_done")
+                cg.emit("br i1 " + teq + ", label %" + lSameTag + ", label %" + lDoneU)
+                cg.body.append(lSameTag + ":\n")
+                if strIdxU >= 0 {
+                    isStrU = cg.nextTmp()
+                    lStrU = cg.nextLbl("ueq_str")
+                    lNonStrU = cg.nextLbl("ueq_nonstr")
+                    cg.emit(isStrU + " = icmp eq i8 " + t1 + ", " + str(strIdxU))
+                    cg.emit("br i1 " + isStrU + ", label %" + lStrU + ", label %" + lNonStrU)
+                    cg.body.append(lStrU + ":\n")
+                    sp1 = cg.nextTmp()
+                    sp2 = cg.nextTmp()
+                    scm = cg.nextTmp()
+                    seq = cg.nextTmp()
+                    cg.emit(sp1 + " = inttoptr i64 " + p1 + " to ptr")
+                    cg.emit(sp2 + " = inttoptr i64 " + p2 + " to ptr")
+                    cg.emit(scm + " = call i32 @up_str_cmp(ptr " + sp1 + ", ptr " + sp2 + ")")
+                    cg.emit(seq + " = icmp eq i32 " + scm + ", 0")
+                    cg.emit("store i1 " + seq + ", ptr " + resSlot)
+                    cg.emit("br label %" + lDoneU)
+                    cg.body.append(lNonStrU + ":\n")
+                }
+                if fltIdxU >= 0 {
+                    isFltU = cg.nextTmp()
+                    lFltU = cg.nextLbl("ueq_flt")
+                    lNonFltU = cg.nextLbl("ueq_nonflt")
+                    cg.emit(isFltU + " = icmp eq i8 " + t1 + ", " + str(fltIdxU))
+                    cg.emit("br i1 " + isFltU + ", label %" + lFltU + ", label %" + lNonFltU)
+                    cg.body.append(lFltU + ":\n")
+                    fp1 = cg.nextTmp()
+                    fp2 = cg.nextTmp()
+                    feq = cg.nextTmp()
+                    cg.emit(fp1 + " = bitcast i64 " + p1 + " to double")
+                    cg.emit(fp2 + " = bitcast i64 " + p2 + " to double")
+                    cg.emit(feq + " = fcmp oeq double " + fp1 + ", " + fp2)
+                    cg.emit("store i1 " + feq + ", ptr " + resSlot)
+                    cg.emit("br label %" + lDoneU)
+                    cg.body.append(lNonFltU + ":\n")
+                }
+                peq2 = cg.nextTmp()
+                cg.emit(peq2 + " = icmp eq i64 " + p1 + ", " + p2)
+                cg.emit("store i1 " + peq2 + ", ptr " + resSlot)
+                cg.emit("br label %" + lDoneU)
+                cg.body.append(lDoneU + ":\n")
+                beqU = cg.nextTmp()
+                cg.emit(beqU + " = load i1, ptr " + resSlot)
+                if n.i1 == TokKind.Eq { cg.lastType = "bool"; return beqU }
+                cg.emit(r + " = xor i1 " + beqU + ", true")
+                cg.lastType = "bool"
+                return r
+            }
+            peq = cg.nextTmp()
+            beq = cg.nextTmp()
             cg.emit(peq + " = icmp eq i64 " + p1 + ", " + p2)
             cg.emit(beq + " = and i1 " + teq + ", " + peq)
             if n.i1 == TokKind.Eq { cg.lastType = "bool"; return beq }
@@ -63,6 +121,62 @@ func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHa
             cg.lastType = "bool"
             return r
         }
+        # Tagged union compared directly to a non-union member value (e.g. `u == "hello"` or `u == 42`)
+        uVal = lv
+        uTy = lt
+        vVal = rv
+        vTy = rt
+        if cg.llvmTy(rt) == "{ i8, i64 }" {
+            uVal = rv
+            uTy = rt
+            vVal = lv
+            vTy = lt
+        }
+        uBase = cg.stripOpt(cg.tc.stripFrozen(uTy))
+        vBase = cg.stripOpt(cg.tc.stripFrozen(vTy))
+        mIdxU = cg.tc.unionMemberIdx(uBase, vBase)
+        if mIdxU < 0 {
+            cg.lastType = "bool"
+            if n.i1 == TokKind.Eq { return "false" }
+            return "true"
+        }
+        mPartsU = cg.tc.unionParts(uBase)
+        memTyU = mPartsU[mIdxU]
+        memBaseU = cg.stripOpt(cg.tc.stripFrozen(memTyU))
+        uResP = cg.nextTmp()
+        cg.emitAlloca(uResP + " = alloca i1")
+        cg.emit("store i1 false, ptr " + uResP)
+        uTagM = cg.nextTmp()
+        uTagOk = cg.nextTmp()
+        cg.emit(uTagM + " = extractvalue { i8, i64 } " + uVal + ", 0")
+        cg.emit(uTagOk + " = icmp eq i8 " + uTagM + ", " + str(mIdxU))
+        lMemCmp = cg.nextLbl("umem_cmp")
+        lMemDone = cg.nextLbl("umem_done")
+        cg.emit("br i1 " + uTagOk + ", label %" + lMemCmp + ", label %" + lMemDone)
+        cg.body.append(lMemCmp + ":\n")
+        uUnp = cg.emitUnpackUnion(uVal, memTyU)
+        vCoerced = cg.coerceToType(vVal, vTy, memTyU)
+        mEq = cg.nextTmp()
+        if cg.isStrLike(memBaseU) {
+            mcm = cg.nextTmp()
+            cg.emit(mcm + " = call i32 @up_str_cmp(ptr " + uUnp + ", ptr " + vCoerced + ")")
+            cg.emit(mEq + " = icmp eq i32 " + mcm + ", 0")
+        } else if upIsFloatType(memBaseU) {
+            fltLlvm = cg.llvmTy(memTyU)
+            cg.emit(mEq + " = fcmp oeq " + fltLlvm + " " + uUnp + ", " + vCoerced)
+        } else {
+            mLlvm = cg.llvmTy(memTyU)
+            cg.emit(mEq + " = icmp eq " + mLlvm + " " + uUnp + ", " + vCoerced)
+        }
+        cg.emit("store i1 " + mEq + ", ptr " + uResP)
+        cg.emit("br label %" + lMemDone)
+        cg.body.append(lMemDone + ":\n")
+        uEqOut = cg.nextTmp()
+        cg.emit(uEqOut + " = load i1, ptr " + uResP)
+        if n.i1 == TokKind.Eq { cg.lastType = "bool"; return uEqOut }
+        cg.emit(r + " = xor i1 " + uEqOut + ", true")
+        cg.lastType = "bool"
+        return r
     }
     if (cg.isStrLike(lt) && cg.isStrLike(rt)) && n.i1 == TokKind.Plus {
         cg.emit(r + " = call ptr @up_str_concat(ptr " + lv + ", ptr " + rv + ")")

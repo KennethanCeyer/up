@@ -1074,72 +1074,61 @@ func cgtCgCondNonNilNarrowVar(cg: Codegen, condId: int, onThen: bool)  -> str {
     return ""
 }
 
-func cgtApplyIsNarrow(cg: Codegen, isNode: Node, bodyId: int, savedVars: List<str>, savedTys: List<str>, savedPtrs: List<str>) -> nil {
-    if isNode.a < 0 { return }
-    vn = cg.p.nodes[isNode.a]
-    if vn.kind != NodeKind.Ident || !cg.isVarActive(vn.s1) { return }
-    if bodyId >= 0 && cg.tc.stmtAssignsVar(bodyId, vn.s1) { return }
-    curT = cg.varTypes[vn.s1]
+func cgtApplyNarrowOne(cg: Codegen, vname: str, tgtTy: str, savedVars: List<str>, savedTys: List<str>, savedPtrs: List<str>) -> nil {
+    if !cg.isVarActive(vname) { return }
+    curT = cg.varTypes[vname]
+    if curT == tgtTy { return }
     curB = cg.stripOpt(cg.tc.stripFrozen(curT))
-    tgtB = cg.stripOpt(cg.tc.stripFrozen(isNode.s1))
-    canN = (cg.tc.clsIds.has(curB) && cg.tc.clsIds.has(tgtB) && cg.tc.isSubclass(tgtB, curB)) || (curT.endsWith("?") && curB == tgtB) || (cg.tc.isClassOnlyUnion(curB) && cg.tc.unionMemberIdx(curB, tgtB) >= 0)
-    if canN {
-        savedVars.push(vn.s1)
+    tgtB = cg.stripOpt(cg.tc.stripFrozen(tgtTy))
+    if cg.tc.isTaggedUnion(curB) && cg.tc.unionMemberIdx(curB, tgtB) >= 0 {
+        prevPtr = cg.varPtrs[vname]
+        savedVars.push(vname)
         savedTys.push(curT)
-        savedPtrs.push("")
-        cg.varTypes[vn.s1] = isNode.s1
-    } else if cg.tc.isTaggedUnion(curB) && cg.tc.unionMemberIdx(curB, tgtB) >= 0 {
-        savedVars.push(vn.s1)
-        savedTys.push(curT)
-        prevPtr = cg.varPtrs[vn.s1]
         savedPtrs.push(prevPtr)
+        if !cg.narrowDepth.has(vname) || cg.narrowDepth[vname] == 0 {
+            cg.narrowBaseTy[vname] = curT
+            cg.narrowBasePtr[vname] = prevPtr
+            cg.narrowDepth[vname] = 1
+        } else {
+            cg.narrowDepth[vname] = cg.narrowDepth[vname] + 1
+        }
         rawU = cg.nextTmp()
         cg.emit(rawU + " = load { i8, i64 }, ptr " + prevPtr)
-        unp = cg.emitUnpackUnion(rawU, isNode.s1)
+        unp = cg.emitUnpackUnion(rawU, tgtTy)
         nSlot = cg.nextTmp()
-        nLlvm = cg.llvmTy(isNode.s1)
+        nLlvm = cg.llvmTy(tgtTy)
         cg.emitAlloca(nSlot + " = alloca " + nLlvm)
         cg.emit("store " + nLlvm + " " + unp + ", ptr " + nSlot)
-        cg.varPtrs[vn.s1] = nSlot
-        cg.varTypes[vn.s1] = isNode.s1
+        cg.varPtrs[vname] = nSlot
+        cg.varTypes[vname] = tgtTy
+        return
     }
+    savedVars.push(vname)
+    savedTys.push(curT)
+    savedPtrs.push("")
+    if !cg.narrowDepth.has(vname) || cg.narrowDepth[vname] == 0 {
+        cg.narrowBaseTy[vname] = curT
+        cg.narrowBasePtr[vname] = cg.varPtrs[vname]
+        cg.narrowDepth[vname] = 1
+    } else {
+        cg.narrowDepth[vname] = cg.narrowDepth[vname] + 1
+    }
+    cg.varTypes[vname] = tgtTy
 }
 
 func cgtPushCondNarrow(cg: Codegen, condId: int, onThen: bool, bodyId: int, savedVars: List<str>, savedTys: List<str>, savedPtrs: List<str>) -> nil {
     if condId < 0 || condId >= len(cg.p.nodes) { return }
-    cn = cg.p.nodes[condId]
-    if onThen {
-        if cn.kind == NodeKind.Binary && cn.i1 == TokKind.And && cn.a >= 0 && cn.b >= 0 {
-            cgtPushCondNarrow(cg, cn.a, true, bodyId, savedVars, savedTys, savedPtrs)
-            cgtPushCondNarrow(cg, cn.b, true, bodyId, savedVars, savedTys, savedPtrs)
-            return
-        }
-        if cn.kind == NodeKind.IsExpr {
-            cgtApplyIsNarrow(cg, cn, bodyId, savedVars, savedTys, savedPtrs)
-            return
-        }
-        nn = cg.cgCondNonNilNarrowVar(condId, true)
-        if nn != "" && (bodyId < 0 || !cg.tc.stmtAssignsVar(bodyId, nn)) {
-            savedVars.push(nn)
-            savedTys.push(cg.varTypes[nn])
-            savedPtrs.push("")
-            cg.varTypes[nn] = cg.tc.stripOpt(cg.varTypes[nn])
-        }
-        return
+    activeM = Map<str, str>()
+    ks = cg.varTypes.keys()
+    for ki in range(len(ks)) {
+        k = ks[ki]
+        if cg.isVarActive(k) { activeM[k] = cg.varTypes[k] }
     }
-    if cn.kind == NodeKind.Unary && cn.i1 == TokKind.Bang && cn.a >= 0 {
-        inN = cg.p.nodes[cn.a]
-        if inN.kind == NodeKind.IsExpr {
-            cgtApplyIsNarrow(cg, inN, bodyId, savedVars, savedTys, savedPtrs)
-            return
-        }
-    }
-    nnE = cg.cgCondNonNilNarrowVar(condId, false)
-    if nnE != "" && (bodyId < 0 || !cg.tc.stmtAssignsVar(bodyId, nnE)) {
-        savedVars.push(nnE)
-        savedTys.push(cg.varTypes[nnE])
-        savedPtrs.push("")
-        cg.varTypes[nnE] = cg.tc.stripOpt(cg.varTypes[nnE])
+    nVars = List<str>()
+    nTys = List<str>()
+    cg.tc.collectCondNarrowsFrom(condId, onThen, activeM, nVars, nTys)
+    for i in range(len(nVars)) {
+        cgtApplyNarrowOne(cg, nVars[i], nTys[i], savedVars, savedTys, savedPtrs)
     }
 }
 
@@ -1147,11 +1136,76 @@ func cgtPopCondNarrow(cg: Codegen, savedVars: List<str>, savedTys: List<str>, sa
     i = len(savedVars) - 1
     while i >= 0 {
         v = savedVars[i]
-        cg.varTypes[v] = savedTys[i]
-        if savedPtrs[i] != "" {
-            cg.varPtrs[v] = savedPtrs[i]
+        if cg.narrowDepth.has(v) && cg.narrowDepth[v] > 0 {
+            nd = cg.narrowDepth[v] - 1
+            cg.narrowDepth[v] = nd
+            if nd == 0 {
+                if cg.narrowBaseTy.has(v) {
+                    cg.varTypes[v] = cg.narrowBaseTy[v]
+                    cg.narrowBaseTy.delete(v)
+                } else {
+                    cg.varTypes[v] = savedTys[i]
+                }
+                if cg.narrowBasePtr.has(v) {
+                    cg.varPtrs[v] = cg.narrowBasePtr[v]
+                    cg.narrowBasePtr.delete(v)
+                } else if savedPtrs[i] != "" {
+                    cg.varPtrs[v] = savedPtrs[i]
+                }
+            } else {
+                cg.varTypes[v] = savedTys[i]
+                if savedPtrs[i] != "" { cg.varPtrs[v] = savedPtrs[i] }
+            }
+        } else {
+            cg.varTypes[v] = savedTys[i]
+            if savedPtrs[i] != "" {
+                cg.varPtrs[v] = savedPtrs[i]
+            }
         }
         i -= 1
+    }
+}
+
+func cgtIsVarNarrowed(cg: Codegen, vname: str) -> bool {
+    return cg.narrowDepth.has(vname) && cg.narrowDepth[vname] > 0
+}
+
+func cgtWidenNarrowedVar(cg: Codegen, vname: str) -> nil {
+    if cg.narrowDepth.has(vname) && cg.narrowDepth[vname] > 0 {
+        if cg.narrowBaseTy.has(vname) { cg.varTypes[vname] = cg.narrowBaseTy[vname] }
+        if cg.narrowBasePtr.has(vname) { cg.varPtrs[vname] = cg.narrowBasePtr[vname] }
+    }
+}
+
+func cgtWidenNarrowedInStmt(cg: Codegen, id: int) -> nil {
+    ks = cg.narrowBaseTy.keys()
+    for i in range(len(ks)) {
+        v = ks[i]
+        if cg.narrowDepth.has(v) && cg.narrowDepth[v] > 0 && cg.tc.stmtAssignsVar(id, v) {
+            cg.varTypes[v] = cg.narrowBaseTy[v]
+            if cg.narrowBasePtr.has(v) { cg.varPtrs[v] = cg.narrowBasePtr[v] }
+        }
+    }
+}
+
+func cgtSnapshotNarrowed(cg: Codegen, outVars: List<str>, outTys: List<str>, outPtrs: List<str>) -> nil {
+    ks = cg.narrowBaseTy.keys()
+    for i in range(len(ks)) {
+        v = ks[i]
+        if cg.narrowDepth.has(v) && cg.narrowDepth[v] > 0 && cg.isVarActive(v) {
+            outVars.push(v)
+            outTys.push(cg.varTypes[v])
+            outPtrs.push(cg.varPtrs[v])
+        }
+    }
+}
+
+func cgtRestoreNarrowed(cg: Codegen, snapVars: List<str>, snapTys: List<str>, snapPtrs: List<str>) -> nil {
+    for i in range(len(snapVars)) {
+        if cg.isVarActive(snapVars[i]) {
+            cg.varTypes[snapVars[i]] = snapTys[i]
+            cg.varPtrs[snapVars[i]] = snapPtrs[i]
+        }
     }
 }
 

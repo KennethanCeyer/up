@@ -116,6 +116,8 @@ class TypeChecker {
     upqueryProviders: Map<str, str>
     hostVariadicFuncs: Map<str, int>
     allowUnresolvedImports: bool
+    narrowBaseTy: Map<str, str>
+    narrowDepth: Map<str, int>
 
     func init(p: Parser) {
         this.p = p
@@ -183,6 +185,8 @@ class TypeChecker {
         this.upqueryProviders = Map<str, str>()
         this.hostVariadicFuncs = Map<str, int>()
         this.allowUnresolvedImports = false
+        this.narrowBaseTy = Map<str, str>()
+        this.narrowDepth = Map<str, int>()
         this.lambdaCounter = 0
         this.expectedFnHint = ""
         this.expectedTypeHint = ""
@@ -836,100 +840,258 @@ class TypeChecker {
         return false
     }
 
-    func condNonNilNarrowVar(condId: int, onThen: bool) -> str {
-        if condId < 0 || condId >= len(this.p.nodes) { return "" }
-        cn = this.p.nodes[condId]
-        if onThen && cn.kind == NodeKind.Ident {
-            if this.isVarActive(cn.s1) {
-                curT = this.stripFrozen(this.vars[cn.s1])
-                if curT.endsWith("?") && this.stripOpt(curT) != "bool" {
-                    return cn.s1
-                }
-            }
-            return ""
+    func stmtAlwaysExits(id: int) -> bool {
+        if id < 0 || id >= len(this.p.nodes) { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.ReturnStmt || n.kind == NodeKind.ThrowStmt || n.kind == NodeKind.BreakStmt || n.kind == NodeKind.ContinueStmt {
+            return true
         }
-        if cn.kind == NodeKind.Binary && cn.a >= 0 && cn.b >= 0 {
-            wantOp = TokKind.Ne
-            if !onThen { wantOp = TokKind.Eq }
-            if cn.i1 == wantOp {
-                ln = this.p.nodes[cn.a]
-                rn = this.p.nodes[cn.b]
-                if ln.kind == NodeKind.Ident && rn.kind == NodeKind.NilLit && this.isVarActive(ln.s1) {
-                    if this.stripFrozen(this.vars[ln.s1]).endsWith("?") { return ln.s1 }
-                }
-                if rn.kind == NodeKind.Ident && ln.kind == NodeKind.NilLit && this.isVarActive(rn.s1) {
-                    if this.stripFrozen(this.vars[rn.s1]).endsWith("?") { return rn.s1 }
-                }
+        if n.kind == NodeKind.Block {
+            for i in range(len(n.kids)) {
+                if this.stmtAlwaysExits(n.kids[i]) { return true }
             }
+            return false
+        }
+        if n.kind == NodeKind.IfStmt {
+            return n.c >= 0 && this.stmtAlwaysExits(n.b) && this.stmtAlwaysExits(n.c)
+        }
+        return false
+    }
+
+    func litTypeOfNode(id: int) -> str {
+        if id < 0 || id >= len(this.p.nodes) { return "" }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.IntLit { return "int" }
+        if n.kind == NodeKind.FloatLit { return "float" }
+        if n.kind == NodeKind.StrLit { return "str" }
+        if n.kind == NodeKind.BoolLit { return "bool" }
+        return ""
+    }
+
+    func narrowVarTarget(curT: str, targetT: str) -> str {
+        if curT == "" || targetT == "" { return "" }
+        curB = this.stripOpt(this.stripFrozen(curT))
+        tgtB = this.stripOpt(this.stripFrozen(targetT))
+        if curT.endsWith("?") && curB == tgtB && !targetT.endsWith("?") {
+            return this.stripOpt(curT)
+        }
+        if this.clsIds.has(curB) && this.clsIds.has(tgtB) && this.isSubclass(tgtB, curB) && tgtB != curB {
+            return targetT
+        }
+        if this.p.unionTypes.has(curB) && this.unionMemberIdx(curB, tgtB) >= 0 {
+            return targetT
         }
         return ""
     }
 
-    func pushCondNarrow(condId: int, onThen: bool, bodyId: int, savedVars: List<str>, savedTys: List<str>) -> nil {
+    func unionSubtractMember(curT: str, exclT: str) -> str {
+        if curT == "" || exclT == "" { return "" }
+        curB = this.stripOpt(this.stripFrozen(curT))
+        exclB = this.stripOpt(this.stripFrozen(exclT))
+        if curT.endsWith("?") && exclB == "nil" {
+            return this.stripOpt(curT)
+        }
+        if !curT.endsWith("?") && this.p.unionTypes.has(curB) && this.unionMemberIdx(curB, exclB) >= 0 {
+            parts = this.unionParts(curB)
+            rem = List<str>()
+            for i in range(len(parts)) {
+                pb = this.stripOpt(this.stripFrozen(parts[i]))
+                if pb != exclB { rem.push(parts[i]) }
+            }
+            if len(rem) == 1 { return rem[0] }
+        }
+        return ""
+    }
+
+    func collectCondNarrowsFrom(condId: int, onThen: bool, activeVars: Map<str, str>, outVars: List<str>, outTys: List<str>) -> nil {
         if condId < 0 || condId >= len(this.p.nodes) { return }
         cn = this.p.nodes[condId]
-        if onThen {
-            if cn.kind == NodeKind.Binary && cn.i1 == TokKind.And && cn.a >= 0 && cn.b >= 0 {
-                this.pushCondNarrow(cn.a, true, bodyId, savedVars, savedTys)
-                this.pushCondNarrow(cn.b, true, bodyId, savedVars, savedTys)
+        if cn.kind == NodeKind.Unary && cn.i1 == TokKind.Bang && cn.a >= 0 {
+            this.collectCondNarrowsFrom(cn.a, !onThen, activeVars, outVars, outTys)
+            return
+        }
+        if cn.kind == NodeKind.Binary && cn.a >= 0 && cn.b >= 0 {
+            if (cn.i1 == TokKind.And && onThen) || (cn.i1 == TokKind.Or && !onThen) {
+                this.collectCondNarrowsFrom(cn.a, onThen, activeVars, outVars, outTys)
+                this.collectCondNarrowsFrom(cn.b, onThen, activeVars, outVars, outTys)
                 return
             }
-            if cn.kind == NodeKind.IsExpr && cn.a >= 0 {
-                vn = this.p.nodes[cn.a]
-                if vn.kind == NodeKind.Ident && this.isVarActive(vn.s1) && (bodyId < 0 || !this.stmtAssignsVar(bodyId, vn.s1)) {
-                    curT = this.vars[vn.s1]
-                    curB = this.stripOpt(this.stripFrozen(curT))
-                    tgtB = this.stripOpt(this.stripFrozen(cn.s1))
-                    canNarrow = (this.clsIds.has(curB) && this.clsIds.has(tgtB) && this.isSubclass(tgtB, curB)) || (curT.endsWith("?") && curB == tgtB) || (this.p.unionTypes.has(curB) && this.unionMemberIdx(curB, tgtB) >= 0)
-                    if canNarrow {
-                        savedVars.push(vn.s1)
-                        savedTys.push(curT)
-                        this.vars[vn.s1] = cn.s1
+            if (cn.i1 == TokKind.Or && onThen) || (cn.i1 == TokKind.And && !onThen) {
+                lv = List<str>()
+                lt = List<str>()
+                rv = List<str>()
+                rt = List<str>()
+                this.collectCondNarrowsFrom(cn.a, onThen, activeVars, lv, lt)
+                this.collectCondNarrowsFrom(cn.b, onThen, activeVars, rv, rt)
+                for i in range(len(lv)) {
+                    for j in range(len(rv)) {
+                        if lv[i] == rv[j] && lt[i] == rt[j] {
+                            outVars.push(lv[i])
+                            outTys.push(lt[i])
+                            break
+                        }
                     }
                 }
                 return
             }
-            nnV = this.condNonNilNarrowVar(condId, true)
-            if nnV != "" && (bodyId < 0 || !this.stmtAssignsVar(bodyId, nnV)) {
-                curT2 = this.vars[nnV]
-                savedVars.push(nnV)
-                savedTys.push(curT2)
-                this.vars[nnV] = this.stripOpt(curT2)
+            if cn.i1 == TokKind.Eq || cn.i1 == TokKind.Ne {
+                ln = this.p.nodes[cn.a]
+                rn = this.p.nodes[cn.b]
+                vnm = ""
+                othId = -1
+                if ln.kind == NodeKind.Ident && activeVars.has(ln.s1) {
+                    vnm = ln.s1
+                    othId = cn.b
+                } else if rn.kind == NodeKind.Ident && activeVars.has(rn.s1) {
+                    vnm = rn.s1
+                    othId = cn.a
+                }
+                if vnm != "" && othId >= 0 {
+                    oth = this.p.nodes[othId]
+                    curT = activeVars[vnm]
+                    if oth.kind == NodeKind.NilLit {
+                        if (cn.i1 == TokKind.Ne && onThen) || (cn.i1 == TokKind.Eq && !onThen) {
+                            if curT.endsWith("?") {
+                                outVars.push(vnm)
+                                outTys.push(this.stripOpt(curT))
+                            } else {
+                                subT = this.unionSubtractMember(curT, "nil")
+                                if subT != "" {
+                                    outVars.push(vnm)
+                                    outTys.push(subT)
+                                }
+                            }
+                        }
+                        return
+                    }
+                    litTy = this.litTypeOfNode(othId)
+                    if litTy != "" && ((cn.i1 == TokKind.Eq && onThen) || (cn.i1 == TokKind.Ne && !onThen)) {
+                        nt = this.narrowVarTarget(curT, litTy)
+                        if nt != "" {
+                            outVars.push(vnm)
+                            outTys.push(nt)
+                        }
+                        return
+                    }
+                }
+                return
+            }
+        }
+        if cn.kind == NodeKind.IsExpr && cn.a >= 0 {
+            vn = this.p.nodes[cn.a]
+            if vn.kind == NodeKind.Ident && activeVars.has(vn.s1) {
+                curT = activeVars[vn.s1]
+                nt = ""
+                if onThen {
+                    nt = this.narrowVarTarget(curT, cn.s1)
+                } else {
+                    nt = this.unionSubtractMember(curT, cn.s1)
+                }
+                if nt != "" {
+                    outVars.push(vn.s1)
+                    outTys.push(nt)
+                }
             }
             return
         }
-        if cn.kind == NodeKind.Unary && cn.i1 == TokKind.Bang && cn.a >= 0 {
-            inN = this.p.nodes[cn.a]
-            if inN.kind == NodeKind.IsExpr && inN.a >= 0 {
-                vnE = this.p.nodes[inN.a]
-                if vnE.kind == NodeKind.Ident && this.isVarActive(vnE.s1) && (bodyId < 0 || !this.stmtAssignsVar(bodyId, vnE.s1)) {
-                    curTE = this.vars[vnE.s1]
-                    curBE = this.stripOpt(this.stripFrozen(curTE))
-                    tgtBE = this.stripOpt(this.stripFrozen(inN.s1))
-                    canNarrowE = (this.clsIds.has(curBE) && this.clsIds.has(tgtBE) && this.isSubclass(tgtBE, curBE)) || (curTE.endsWith("?") && curBE == tgtBE) || (this.p.unionTypes.has(curBE) && this.unionMemberIdx(curBE, tgtBE) >= 0)
-                    if canNarrowE {
-                        savedVars.push(vnE.s1)
-                        savedTys.push(curTE)
-                        this.vars[vnE.s1] = inN.s1
-                    }
-                }
-                return
+        if onThen && cn.kind == NodeKind.Ident && activeVars.has(cn.s1) {
+            curT = this.stripFrozen(activeVars[cn.s1])
+            if curT.endsWith("?") && this.stripOpt(curT) != "bool" {
+                outVars.push(cn.s1)
+                outTys.push(this.stripOpt(activeVars[cn.s1]))
             }
         }
-        nnE = this.condNonNilNarrowVar(condId, false)
-        if nnE != "" && (bodyId < 0 || !this.stmtAssignsVar(bodyId, nnE)) {
-            curTE2 = this.vars[nnE]
-            savedVars.push(nnE)
-            savedTys.push(curTE2)
-            this.vars[nnE] = this.stripOpt(curTE2)
+    }
+
+    func collectActiveVarMap() -> Map<str, str> {
+        m = Map<str, str>()
+        ks = this.vars.keys()
+        for i in range(len(ks)) {
+            k = ks[i]
+            if this.isVarActive(k) { m[k] = this.vars[k] }
+        }
+        return m
+    }
+
+    func pushCondNarrow(condId: int, onThen: bool, bodyId: int, savedVars: List<str>, savedTys: List<str>) -> nil {
+        if condId < 0 || condId >= len(this.p.nodes) { return }
+        nVars = List<str>()
+        nTys = List<str>()
+        this.collectCondNarrowsFrom(condId, onThen, this.collectActiveVarMap(), nVars, nTys)
+        for i in range(len(nVars)) {
+            v = nVars[i]
+            nt = nTys[i]
+            if !this.isVarActive(v) { continue }
+            curT = this.vars[v]
+            if curT == nt { continue }
+            savedVars.push(v)
+            savedTys.push(curT)
+            if !this.narrowDepth.has(v) || this.narrowDepth[v] == 0 {
+                this.narrowBaseTy[v] = curT
+                this.narrowDepth[v] = 1
+            } else {
+                this.narrowDepth[v] = this.narrowDepth[v] + 1
+            }
+            this.vars[v] = nt
         }
     }
 
     func popCondNarrow(savedVars: List<str>, savedTys: List<str>) -> nil {
         i = len(savedVars) - 1
         while i >= 0 {
-            this.vars[savedVars[i]] = savedTys[i]
+            v = savedVars[i]
+            if this.narrowDepth.has(v) && this.narrowDepth[v] > 0 {
+                nd = this.narrowDepth[v] - 1
+                this.narrowDepth[v] = nd
+                if nd == 0 {
+                    if this.narrowBaseTy.has(v) {
+                        this.vars[v] = this.narrowBaseTy[v]
+                        this.narrowBaseTy.delete(v)
+                    } else {
+                        this.vars[v] = savedTys[i]
+                    }
+                } else {
+                    this.vars[v] = savedTys[i]
+                }
+            } else {
+                this.vars[v] = savedTys[i]
+            }
             i -= 1
+        }
+    }
+
+    func widenNarrowedVar(vname: str) -> nil {
+        if this.narrowDepth.has(vname) && this.narrowDepth[vname] > 0 && this.narrowBaseTy.has(vname) {
+            this.vars[vname] = this.narrowBaseTy[vname]
+        }
+    }
+
+    func widenNarrowedInStmt(id: int) -> nil {
+        ks = this.narrowBaseTy.keys()
+        for i in range(len(ks)) {
+            v = ks[i]
+            if this.narrowDepth.has(v) && this.narrowDepth[v] > 0 && this.stmtAssignsVar(id, v) {
+                this.vars[v] = this.narrowBaseTy[v]
+            }
+        }
+    }
+
+    func snapshotNarrowed(outVars: List<str>, outTys: List<str>) -> nil {
+        ks = this.narrowBaseTy.keys()
+        for i in range(len(ks)) {
+            v = ks[i]
+            if this.narrowDepth.has(v) && this.narrowDepth[v] > 0 && this.isVarActive(v) {
+                outVars.push(v)
+                outTys.push(this.vars[v])
+            }
+        }
+    }
+
+    func restoreNarrowed(snapVars: List<str>, snapTys: List<str>) -> nil {
+        for i in range(len(snapVars)) {
+            if this.isVarActive(snapVars[i]) {
+                this.vars[snapVars[i]] = snapTys[i]
+            }
         }
     }
 

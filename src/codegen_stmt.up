@@ -49,7 +49,7 @@ func cgsPromoteTaggedUnionPayload(cg: Codegen, valReg: str, unionTy: str, target
 
 func cgsEmitVarAssignFast(cg: Codegen, n: Node) -> bool {
     if !cg.isVarActive(n.s1) && cg.tc.globalTypes.has(n.s1) { return false }
-    if cg.curFnMutCaps.has(n.s1) || cg.varCellHandles.has(n.s1) { return false }
+    if cg.curFnMutCaps.has(n.s1) || cg.varCellHandles.has(n.s1) || cg.isVarNarrowed(n.s1) { return false }
     # Fast-path 1: Escape-analyzed non-escaping local primitive list_fill(n, init) -> stack alloca
     if !cg.splitMode && !cg.curDebugFn && !cg.curTraceFn && !cg.covEnabled && n.i1 == TokKind.Assign && !cg.isVarActive(n.s1) && cg.opt.isStackPrimList(cg.curFuncName, n.s1) {
         vnameS = n.s1
@@ -232,6 +232,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
     if vname == "_" {
         return
     }
+    cg.widenNarrowedVar(vname)
     cg.clearRoCacheForVar(vname)
     if cg.localConstListLen.has(vname) { cg.localConstListLen.delete(vname) }
     if n.i1 == TokKind.Assign && n.a >= 0 && cg.p.nodes[n.a].kind == NodeKind.IntLit && !cg.isVarActive(vname) {
@@ -620,7 +621,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
         cg.emit(cur + " = load " + cg.llvmTy(vt3) + ", ptr " + ap3)
         if vt3 == "float" && rt == "int" { rv = cg.coerceFloat(rv, rt) }
         nv = cg.emitCompound(n.i1, vt3, cur, rv)
-        if vt3 == "str" && vsc3 != "" {
+        if cg.stripOpt(vt3) == "str" && vsc3 != "" {
             nv2 = cg.nextTmp()
             cg.emit(nv2 + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + vsc3 + ", i1 0)")
             nv = nv2
@@ -1089,6 +1090,10 @@ func cgsEmitIfStmt(cg: Codegen, n: Node) -> nil {
         }
         cg.body.append(lThen + ":\n")
         cg.terminated = false
+        snapV = List<str>()
+        snapT = List<str>()
+        snapP = List<str>()
+        cg.snapshotNarrowed(snapV, snapT, snapP)
         thenVars = List<str>()
         thenTys = List<str>()
         thenPtrs = List<str>()
@@ -1097,6 +1102,7 @@ func cgsEmitIfStmt(cg: Codegen, n: Node) -> nil {
         }
         cg.emitScopedBlock(n.b)
         cg.popCondNarrow(thenVars, thenTys, thenPtrs)
+        cg.restoreNarrowed(snapV, snapT, snapP)
         thenTerm = cg.terminated
         if !thenTerm { cg.emit("br label %" + lEnd) }
         elseTerm = false
@@ -1116,6 +1122,7 @@ func cgsEmitIfStmt(cg: Codegen, n: Node) -> nil {
                 cg.emitStmt(n.c)
             }
             cg.popCondNarrow(elseVars, elseTys, elsePtrs)
+            cg.restoreNarrowed(snapV, snapT, snapP)
             elseTerm = cg.terminated
             if !elseTerm { cg.emit("br label %" + lEnd) }
         }
@@ -2267,6 +2274,7 @@ func cgsEmitTryThrowDropStmt(cg: Codegen, n: Node) -> bool {
 func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
     if n.kind == NodeKind.MultiAssign {
         for miC in range(len(n.slist)) {
+            cg.widenNarrowedVar(n.slist[miC])
             if cg.localConstIntVals.has(n.slist[miC]) { cg.localConstIntVals.delete(n.slist[miC]) }
             if cg.localConstListLen.has(n.slist[miC]) { cg.localConstListLen.delete(n.slist[miC]) }
         }
@@ -2682,11 +2690,14 @@ func cgsEmitStmt(cg: Codegen, id: int) -> nil {
         return
     }
     if cgsEmitFieldIndexAssign(cg, n) { return }
-    if n.kind == NodeKind.MatchStmt { cgsEmitMatchStmt(cg, n); return }
-    if n.kind == NodeKind.IfStmt { cgsEmitIfStmt(cg, n); return }
-    if n.kind == NodeKind.WhileStmt { cgsEmitWhileStmt(cg, n); return }
-    if n.kind == NodeKind.ForStmt { cgsEmitForStmt(cg, n); return }
+    if n.kind == NodeKind.MatchStmt { cgsEmitMatchStmt(cg, n); cg.widenNarrowedInStmt(id); return }
+    if n.kind == NodeKind.IfStmt { cgsEmitIfStmt(cg, n); cg.widenNarrowedInStmt(id); return }
+    if n.kind == NodeKind.WhileStmt { cg.widenNarrowedInStmt(id); cgsEmitWhileStmt(cg, n); return }
+    if n.kind == NodeKind.ForStmt { cg.widenNarrowedInStmt(id); cgsEmitForStmt(cg, n); return }
     if cgsEmitControlTailStmt(cg, n) { return }
-    if cgsEmitTryThrowDropStmt(cg, n) { return }
+    if cgsEmitTryThrowDropStmt(cg, n) {
+        if n.kind == NodeKind.TryCatch { cg.widenNarrowedInStmt(id) }
+        return
+    }
     cgsEmitMultiOutWithStmt(cg, n)
 }

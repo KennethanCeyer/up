@@ -1,0 +1,202 @@
+# v0.5.11 tests: flow-sensitive control-flow narrowing (literal equality, || disjunction,
+# early-return guards, else-branch union subtraction, per-statement reassignment invalidation)
+# and scriptMode top-level variable visibility to functions.
+
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+
+type IntOrStr = int | str
+
+func checkSrcErrors(src: str, isScript: bool) -> List<str> {
+    lr = lexFileWithDiags(src, "test.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources["test.up"] = src
+    p.scriptMode = isScript
+    p.parseProgram()
+    if len(p.errs) > 0 { return p.errs }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    return tc.errs
+}
+
+func narrowEarlyReturnOpt(x: int?) -> int {
+    if x == nil { return -1 }
+    return x + 10
+}
+
+func narrowEarlyReturnBoth(a: int?, b: int?) -> int {
+    if a == nil || b == nil { return 0 }
+    return a + b
+}
+
+func narrowElseExits(x: int?) -> int {
+    if x != nil {
+        y = x + 1
+        _ = y
+    } else {
+        return -99
+    }
+    return x + 5
+}
+
+func narrowElseUnionSubtract(u: IntOrStr) -> int {
+    if u is int {
+        return u * 2
+    } else {
+        return len(u)
+    }
+}
+
+func narrowNotIsUnionSubtract(u: IntOrStr) -> int {
+    if !(u is int) {
+        return len(u) + 100
+    }
+    return u + 1
+}
+
+func narrowGuardUnionSubtract(u: IntOrStr) -> int {
+    if u is int { return u * 3 }
+    return len(u) + 10
+}
+
+func narrowLiteralEq(u: IntOrStr) -> int {
+    if u == "hello" {
+        return len(u)
+    }
+    if u == 42 {
+        return u + 8
+    }
+    return 0
+}
+
+func narrowOrDisjunction(u: IntOrStr) -> int {
+    if u == "aa" || u == "bbb" {
+        return len(u)
+    }
+    if u == 10 || u == 20 {
+        return u + 5
+    }
+    return -1
+}
+
+func narrowReassignInvalidates(x: int?, cond: bool) -> int {
+    if x != nil {
+        first = x + 1
+        if cond {
+            x = nil
+        } else {
+            return x + 2
+        }
+        return first
+    }
+    return 0
+}
+
+func narrowTaggedUnionMutate(u: IntOrStr) -> IntOrStr {
+    if u is int {
+        u = u + 7
+        return u
+    }
+    return u
+}
+
+func narrowTernaryUnionSubtract(u: IntOrStr) -> int {
+    return u is int ? u + 1 : len(u)
+}
+
+test "v0.5.11 early-return and || De Morgan narrowing" {
+    assertEq(narrowEarlyReturnOpt(nil), -1)
+    assertEq(narrowEarlyReturnOpt(5), 15)
+    assertEq(narrowEarlyReturnBoth(nil, 4), 0)
+    assertEq(narrowEarlyReturnBoth(3, nil), 0)
+    assertEq(narrowEarlyReturnBoth(3, 4), 7)
+    assertEq(narrowElseExits(nil), -99)
+    assertEq(narrowElseExits(10), 15)
+}
+
+test "v0.5.11 else-branch and guard union subtraction + ternary" {
+    uInt: IntOrStr = 12
+    uStr: IntOrStr = "abcd"
+    assertEq(narrowElseUnionSubtract(uInt), 24)
+    assertEq(narrowElseUnionSubtract(uStr), 4)
+    assertEq(narrowNotIsUnionSubtract(uInt), 13)
+    assertEq(narrowNotIsUnionSubtract(uStr), 104)
+    assertEq(narrowGuardUnionSubtract(uInt), 36)
+    assertEq(narrowGuardUnionSubtract(uStr), 14)
+    assertEq(narrowTernaryUnionSubtract(uInt), 13)
+    assertEq(narrowTernaryUnionSubtract(uStr), 4)
+}
+
+test "v0.5.11 literal-equality and ||-disjunction narrowing" {
+    u1: IntOrStr = "hello"
+    u2: IntOrStr = 42
+    u3: IntOrStr = "bbb"
+    u4: IntOrStr = 20
+    u5: IntOrStr = "other"
+    assertEq(narrowLiteralEq(u1), 5)
+    assertEq(narrowLiteralEq(u2), 50)
+    assertEq(narrowLiteralEq(u5), 0)
+    assertEq(narrowOrDisjunction(u3), 3)
+    assertEq(narrowOrDisjunction(u4), 25)
+    assertEq(narrowOrDisjunction(u5), -1)
+}
+
+test "v0.5.11 per-statement reassignment invalidation and tagged union RHS narrowing" {
+    assertEq(narrowReassignInvalidates(10, true), 11)
+    assertEq(narrowReassignInvalidates(10, false), 12)
+    assertEq(narrowReassignInvalidates(nil, true), 0)
+    u: IntOrStr = 35
+    u2 = narrowTaggedUnionMutate(u)
+    assertTrue(u2 is int)
+    if u2 is int {
+        assertEq(u2, 42)
+    }
+    us: IntOrStr = "keep"
+    us2 = narrowTaggedUnionMutate(us)
+    assertTrue(us2 is str)
+    if us2 is str {
+        assertEq(us2, "keep")
+    }
+}
+
+test "v0.5.11 tagged union structural string and member equality" {
+    sDyn = "hel" + "lo"
+    u1: IntOrStr = "hello"
+    u2: IntOrStr = sDyn
+    u3: IntOrStr = "world"
+    u4: IntOrStr = 42
+    assertTrue(u1 == u2)
+    assertTrue(!(u1 != u2))
+    assertTrue(u1 != u3)
+    assertTrue(u1 == "hello")
+    assertTrue("hello" == u2)
+    assertTrue(u1 != "world")
+    assertTrue(u4 == 42)
+    assertTrue(42 == u4)
+    assertTrue(u4 != "42")
+    assertTrue(u1 != 42)
+}
+
+test "v0.5.11 narrowing rejects unsafe use after reassignment or loop mutation" {
+    # After `x = nil`, x must be widened back to int? so returning it as `int` is rejected
+    errs1 = checkSrcErrors("func f(x: int?) -> int {\n    if x != nil {\n        a: int = x\n        _ = a\n        x = nil\n        return x\n    }\n    return 0\n}\n", false)
+    assertTrue(len(errs1) > 0)
+
+    # Inside loop that reassigns x, narrowing must be invalidated
+    errs2 = checkSrcErrors("func f(x: int?) -> int {\n    if x != nil {\n        i = 0\n        while i < 2 {\n            y: int = x\n            _ = y\n            x = nil\n            i += 1\n        }\n    }\n    return 0\n}\n", false)
+    assertTrue(len(errs2) > 0)
+
+    # After sibling if-branch reassigns x, narrowing must be widened
+    errs3 = checkSrcErrors("func f(x: int?, c: bool) -> int {\n    if x != nil {\n        if c { x = nil }\n        return x\n    }\n    return 0\n}\n", false)
+    assertTrue(len(errs3) > 0)
+}
+
+test "v0.5.11 scriptMode top-level variables visible to functions" {
+    errsOk = checkSrcErrors("x = 10\ny: float = 2.5\na, b = (3, 4)\nfunc getSum() -> float {\n    x = x + a + b\n    return float(x) + y\n}\nres = getSum()\n", true)
+    assertEq(len(errsOk), 0)
+
+    # Type mismatch when mutating script-level variable from a function is caught
+    errsBad = checkSrcErrors("x = 10\nfunc bad() {\n    x = \"oops\"\n}\n", true)
+    assertTrue(len(errsBad) > 0)
+}
