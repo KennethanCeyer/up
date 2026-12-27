@@ -2635,6 +2635,31 @@ fin:
   ret i64 %off
 }
 
+define internal i64 @up_io_ewrite_bytes(i64 %bh) {
+entry:
+  %b = call ptr @up_deref(i64 %bh, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %lp = getelementptr %UpBytes, ptr %b, i32 0, i32 1
+  %d = load ptr, ptr %dp
+  %n = load i64, ptr %lp
+  br label %wloop
+wloop:
+  %off = phi i64 [ 0, %entry ], [ %off2, %wcont ]
+  %done = icmp sge i64 %off, %n
+  br i1 %done, label %fin, label %wstep
+wstep:
+  %rem = sub i64 %n, %off
+  %src = getelementptr i8, ptr %d, i64 %off
+  %w = call i64 @write(i32 2, ptr %src, i64 %rem)
+  %ok = icmp sgt i64 %w, 0
+  br i1 %ok, label %wcont, label %fin
+wcont:
+  %off2 = add i64 %off, %w
+  br label %wloop
+fin:
+  ret i64 %off
+}
+
 define internal void @up_proc_res_deinit(i64 %h) {
 entry:
   %r = call ptr @up_deref(i64 %h, i32 2147483611, i32 0, i32 0)
@@ -3396,6 +3421,52 @@ entry:
   %fd = load i32, ptr %p3
   %out = call ptr @up_child_proc_read_fd(i32 %fd, i64 %max_b)
   ret ptr %out
+}
+
+define internal i64 @up_child_proc_read_bytes_fd(i32 %fd, i64 %max_b) {
+entry:
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %emp, label %do_r
+do_r:
+  %pos = icmp sgt i64 %max_b, 0
+  %cap0 = select i1 %pos, i64 %max_b, i64 4096
+  %hi_c = icmp sgt i64 %cap0, 67108864
+  %cap = select i1 %hi_c, i64 67108864, i64 %cap0
+  %tmp = call ptr @malloc(i64 %cap)
+  %tmp_null = icmp eq ptr %tmp, null
+  br i1 %tmp_null, label %emp, label %do_read
+do_read:
+  %got = call i64 @read(i32 %fd, ptr %tmp, i64 %cap)
+  %ok = icmp sgt i64 %got, 0
+  br i1 %ok, label %mk, label %free_emp
+mk:
+  %bh = call i64 @up_bytes_from_static(ptr %tmp, i64 %got)
+  call void @free(ptr %tmp)
+  ret i64 %bh
+free_emp:
+  call void @free(ptr %tmp)
+  br label %emp
+emp:
+  %eb = call i64 @up_bytes_from_static(ptr @.rt_str_empty, i64 0)
+  ret i64 %eb
+}
+
+define internal i64 @up_child_proc_read_bytes(i64 %h, i64 %max_b) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p2 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 2
+  %fd = load i32, ptr %p2
+  %out = call i64 @up_child_proc_read_bytes_fd(i32 %fd, i64 %max_b)
+  ret i64 %out
+}
+
+define internal i64 @up_child_proc_read_stderr_bytes(i64 %h, i64 %max_b) {
+entry:
+  %cp = call ptr @up_deref(i64 %h, i32 2147483610, i32 0, i32 0)
+  %p3 = getelementptr %UpChildProc, ptr %cp, i32 0, i32 3
+  %fd = load i32, ptr %p3
+  %out = call i64 @up_child_proc_read_bytes_fd(i32 %fd, i64 %max_b)
+  ret i64 %out
 }
 
 define internal ptr @up_child_proc_read_line(i64 %h) {

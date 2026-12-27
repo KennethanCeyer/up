@@ -1,0 +1,345 @@
+# v0.5.8 spec parity, visibility, capture-by-ref, overflow-safe inclusive range, and stdlib tests
+
+import os
+import file
+import bytes
+import compress
+import strings
+import io
+import std.process as stdProc
+import std.math as stdMath
+from std.math import pi as stdPi
+import env
+import sys
+import fmt
+import sync
+import thread
+import { compCheckFile } from src.compiler
+
+type V058Union = int | str
+
+var gV058Union: V058Union = "global_union_ok"
+var gV058IntUnion: V058Union = 77
+
+class V058CbHolder {
+    cb: (int) -> int
+
+    func init(f: (int) -> int) {
+        this.cb = f
+    }
+}
+
+class V058GenericSecret<T> {
+    priv inner: T
+    pub tag: str
+
+    func init(v: T, t: str) {
+        this.inner = v
+        this.tag = t
+    }
+
+    func reveal() -> T {
+        return this.inner
+    }
+
+    priv func secretHelper() -> T {
+        return this.inner
+    }
+}
+
+test "v0.5.8: explicit std.* import disambiguation and newly wired env/sys/fmt/sync/thread" {
+    assertEq(stdProc.shellQuote("a'b"), "'a'\\''b'")
+    assert(stdMath.pi() > 3.14)
+    assert(stdPi() > 3.14)
+
+    # env module
+    envKey = "UP_V058_TEST_ENV_" + str(sys.pid())
+    assert(env.set(envKey, "hello58"))
+    assert(env.has(envKey))
+    assertEq(env.get(envKey), "hello58")
+    assert(env.unset(envKey))
+    assert(!env.has(envKey))
+
+    # sys module
+    assert(len(sys.platform()) > 0)
+    assert(len(sys.arch()) > 0)
+    assert(len(sys.cwd()) > 0)
+    assert(sys.pid() > 0)
+    assert(sys.cpuCount() >= 1)
+    assert(sys.rssBytes() >= 0)
+    _ = sys.args()
+
+    # fmt module
+    assertEq(fmt.join(["a", "b", "c"], "-"), "a-b-c")
+    assertEq(fmt.repeat("xy", 3), "xyxyxy")
+    assertEq(fmt.padLeft("7", 3, "0"), "007")
+    assertEq(fmt.padRight("7", 3, "."), "7..")
+
+    # sync module
+    m = sync.mutex()
+    assert(m != 0)
+    sync.mutexFree(m)
+    a = sync.atomicNew(10)
+    assertEq(sync.atomicLoad(a), 10)
+    sync.atomicStore(a, 20)
+    assertEq(sync.atomicAdd(a, 5), 25)
+    assertEq(sync.atomicLoad(a), 25)
+    assert(sync.atomicCas(a, 25, 42))
+    assertEq(sync.atomicLoad(a), 42)
+    sync.atomicFree(a)
+
+    # thread module
+    thread.sleepMs(1)
+
+    # Shadowing test: local process.up sibling must NOT shadow `import std.process`
+    tmpDir = file.tempDir() + "/up_v058_std_shadow_" + str(os.pid())
+    _ = file.mkdirAll(tmpDir)
+    _ = file.writeAll(tmpDir + "/process.up", "func localOnly() -> int { return 99 }\n")
+    _ = file.writeAll(tmpDir + "/main.up", "import std.process\nimport process as localProc\nfunc main() { _ = process.shellQuote(\"ok\"); _ = localProc.localOnly() }\n")
+    rShadow = compCheckFile(tmpDir + "/main.up")
+    assertEq(rShadow, 0)
+    _ = file.removeAll(tmpDir)
+}
+
+test "v0.5.8: top-level priv visibility and generic class priv/prot enforcement" {
+    # Valid in-class access to generic private field
+    box = V058GenericSecret<int>(123, "ok")
+    assertEq(box.reveal(), 123)
+    assertEq(box.tag, "ok")
+
+    tmpDir = file.tempDir() + "/up_v058_priv_" + str(os.pid())
+    _ = file.mkdirAll(tmpDir)
+    _ = file.writeAll(tmpDir + "/lib.up", """priv func hiddenFn() -> int { return 1 }
+priv var hiddenVar: int = 2
+priv const HIDDEN_CONST: int = 3
+priv class HiddenCls { x: int; func init(x: int) { this.x = x } }
+priv type HiddenAlias = int
+pub func pubFn() -> int { return hiddenFn() + hiddenVar + HIDDEN_CONST }
+""")
+    _ = file.writeAll(tmpDir + "/ok_main.up", "import { pubFn } from lib\nfunc main() { _ = pubFn() }\n")
+    assertEq(compCheckFile(tmpDir + "/ok_main.up"), 0)
+
+    _ = file.writeAll(tmpDir + "/bad_fn.up", "import { hiddenFn } from lib\nfunc main() { _ = hiddenFn() }\n")
+    assert(compCheckFile(tmpDir + "/bad_fn.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_ns.up", "import lib\nfunc main() { _ = lib.hiddenFn() }\n")
+    assert(compCheckFile(tmpDir + "/bad_ns.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_var.up", "import lib\nfunc main() { _ = lib.hiddenVar }\n")
+    assert(compCheckFile(tmpDir + "/bad_var.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_var_set.up", "import lib\nfunc main() { lib.hiddenVar = 99 }\n")
+    assert(compCheckFile(tmpDir + "/bad_var_set.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_type.up", "import lib\nfunc f(x: lib.HiddenAlias) -> int { return x }\nfunc main() { _ = f(1) }\n")
+    assert(compCheckFile(tmpDir + "/bad_type.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_gen_field.up", """class GenSec<T> {
+    priv secret: T
+    func init(v: T) { this.secret = v }
+}
+func main() {
+    g = GenSec<int>(5)
+    _ = g.secret
+}
+""")
+    assert(compCheckFile(tmpDir + "/bad_gen_field.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_gen_method.up", """class GenSecM<T> {
+    v: T
+    func init(v: T) { this.v = v }
+    priv func peek() -> T { return this.v }
+}
+func main() {
+    g = GenSecM<int>(5)
+    _ = g.peek()
+}
+""")
+    assert(compCheckFile(tmpDir + "/bad_gen_method.up") != 0)
+    _ = file.removeAll(tmpDir)
+}
+
+test "v0.5.8: overflow-safe inclusive range 0..=INT64_MAX" {
+    # Normal inclusive ranges
+    sum = 0
+    for i in 0..=5 { sum += i }
+    assertEq(sum, 15)
+
+    single = 0
+    for i in 5..=5 { single += i }
+    assertEq(single, 5)
+
+    empty = 0
+    for i in 6..=5 { empty += 1 }
+    assertEq(empty, 0)
+
+    # Boundary near INT64_MAX (9223372036854775807): must NOT overflow or loop forever
+    hi = 9223372036854775807
+    lo = hi - 2
+    cnt = 0
+    lastV = 0
+    for x in lo..=hi {
+        cnt += 1
+        lastV = x
+    }
+    assertEq(cnt, 3)
+    assertEq(lastV, hi)
+}
+
+test "v0.5.8: mutable capture-by-ref for optional primitives, tagged unions, and global tagged unions" {
+    # Module global tagged union init promotion
+    match gV058Union {
+        s: str => assertEq(s, "global_union_ok")
+        _ => assert(false)
+    }
+    match gV058IntUnion {
+        n: int => assertEq(n, 77)
+        _ => assert(false)
+    }
+
+    # Optional primitive mutable capture-by-reference
+    optVal: int? = nil
+    setOpt = (v: int) => { optVal = v }
+    clearOpt = () => { optVal = nil }
+    readOpt = () -> int => optVal ?? -1
+
+    assertEq(readOpt(), -1)
+    assert(optVal == nil)
+    setOpt(42)
+    assert(optVal != nil)
+    assertEq(readOpt(), 42)
+    assertEq(optVal ?? 0, 42)
+    clearOpt()
+    assert(optVal == nil)
+    assertEq(readOpt(), -1)
+
+    # TaggedUnion mutable capture-by-reference
+    u: V058Union = 10
+    setStr = (s: str) => { u = s }
+    setInt = (n: int) => { u = n }
+    setStr("captured_union")
+    match u {
+        s: str => assertEq(s, "captured_union")
+        _ => assert(false)
+    }
+    setInt(99)
+    match u {
+        n: int => assertEq(n, 99)
+        _ => assert(false)
+    }
+
+    # StrSpan mutable capture-by-reference (borrowing outer owner)
+    baseStr = "abcdef"
+    sp = baseStr.readN(0, 3)
+    setSp = (off: int) => { sp = baseStr.readN(off, 3) }
+    setSp(2)
+    assertEq(sp.toStr(), "cde")
+}
+
+test "v0.5.8: optional callback field call obj?.cb(arg)" {
+    h1: V058CbHolder? = V058CbHolder((x: int) -> int => x * 3)
+    h2: V058CbHolder? = nil
+    r1 = h1?.cb(7)
+    r2 = h2?.cb(7)
+    assertEq(r1 ?? -1, 21)
+    assert(r2 == nil)
+}
+
+test "v0.5.8: padLeft/padRight 1-arg & UTF-8, codePointAt validation, charWidth emoji" {
+    assertEq("7".padLeft(3), "  7")
+    assertEq("7".padRight(3), "7  ")
+    assertEq(strings.padLeft("7", 3), "  7")
+    assertEq(strings.padRight("7", 3), "7  ")
+    assertEq("a".padLeft(3, "★"), "★★a")
+    assertEq("a".padRight(3, "★"), "a★★")
+
+    # codePointAt valid & invalid UTF-8
+    assertEq("A한".codePointAt(0), 65)
+    assertEq("A한".codePointAt(1), 54620)
+    # Stray continuation byte (0x80) inside a Korean 3-byte char at offset 2 -> invalid (-1)
+    assertEq("A한".codePointAt(2), -1)
+    assertEq("A한".codePointAt(-1), -1)
+    assertEq("A한".codePointAt(99), -1)
+
+    # charWidth extended wide ranges
+    assertEq(strings.charWidth(0x2705), 2)
+    assertEq(strings.charWidth(0x2B50), 2)
+    assertEq(strings.charWidth(0x231A), 2)
+    assertEq(strings.charWidth(0xA960), 2)
+    assertEq(strings.charWidth(65), 1)
+}
+
+test "v0.5.8: compress slice CRC32/Adler32, incremental FNV1a32, List.sortRange, io.ewriteBytes, ChildProcess.readBytes" {
+    raw = bytes.fromStr("xxhello worldyy")
+    sub = raw.slice(2, 13)
+    assertEq(compress.crc32Slice(raw, 2, 11), compress.crc32Bytes(sub))
+    assertEq(compress.adler32Slice(raw, 2, 11), compress.adler32Bytes(sub))
+    assertEq(compress.crc32Slice(raw, -1, 5), 0)
+    assertEq(compress.adler32Slice(raw, 100, 5), 1)
+
+    # Incremental FNV-1a 32-bit matches full strings.fnv1a32 / bytes.fnv1a32
+    h = 2166136261
+    h = strings.fnv1a32Update(h, "hello")
+    h = strings.fnv1a32Update(h, " world")
+    assertEq(h, strings.fnv1a32("hello world"))
+
+    hb = 2166136261
+    for i in range(len(sub)) {
+        hb = bytes.fnv1a32Update(hb, sub.get(i))
+    }
+    assertEq(hb, bytes.fnv1a32(sub))
+
+    # List.sortRange on int, float, str, uint64
+    ints = [9, 8, 5, 1, 4, 2, 0]
+    ints.sortRange(1, 6)
+    assert(ints == [9, 1, 2, 4, 5, 8, 0])
+
+    flts = [9.0, 3.5, 1.2, 2.8, 0.0]
+    flts.sortRange(1, 4)
+    assertEq(flts[0], 9.0)
+    assertEq(flts[1], 1.2)
+    assertEq(flts[2], 2.8)
+    assertEq(flts[3], 3.5)
+    assertEq(flts[4], 0.0)
+
+    strs = ["z", "d", "b", "c", "a"]
+    strs.sortRange(1, 4)
+    assert(strs == ["z", "b", "c", "d", "a"])
+
+    # Frozen list sortRange rejected at compile time (E_FROZEN_MUT)
+    tmpFrz = file.tempDir() + "/up_v058_frz_" + str(os.pid()) + ".up"
+    _ = file.writeAll(tmpFrz, "func main() { frz = freeze([3, 1, 2]); frz.sortRange(0, 3) }\n")
+    assert(compCheckFile(tmpFrz) != 0)
+    _ = file.remove(tmpFrz)
+
+    # uint64 List.sortRange
+    u64s = List<uint64>()
+    u64s.push(10 as uint64)
+    u64s.push(5 as uint64)
+    u64s.push(1 as uint64)
+    u64s.push(3 as uint64)
+    u64s.push(0 as uint64)
+    u64s.sortRange(1, 4)
+    assertEq(u64s[0], 10 as uint64)
+    assertEq(u64s[1], 1 as uint64)
+    assertEq(u64s[2], 3 as uint64)
+    assertEq(u64s[3], 5 as uint64)
+    assertEq(u64s[4], 0 as uint64)
+
+    # io.ewriteBytes (empty buffer writes 0 cleanly without noisy stderr)
+    assertEq(io.ewriteBytes(bytes.alloc(0)), 0)
+
+    # ChildProcess.readBytes / readStderrBytes
+    argv = ["sh", "-c", "printf 'OUT_BIN'; printf 'ERR_BIN' >&2"]
+    if os.platform() == "windows" {
+        argv = ["cmd", "/c", "echo OUT_BIN & echo ERR_BIN 1>&2"]
+    }
+    cp = stdProc.spawn(argv)
+    outB = cp.readBytes(64)
+    errB = cp.readStderrBytes(64)
+    rc = cp.wait()
+    cp.close()
+    assertEq(rc, 0)
+    assert(outB.toStr().contains("OUT_BIN"))
+    assert(errB.toStr().contains("ERR_BIN"))
+}

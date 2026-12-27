@@ -118,6 +118,7 @@ class Parser {
     globals: List<int>
     classFieldDefaults: Map<str, List<int>>
     classMemberVis: Map<str, str>
+    privateTopSyms: Map<str, int>
     embedFiles: List<str>
     annotations: List<int>
     tests: List<int>
@@ -171,6 +172,7 @@ class Parser {
         this.globals = List<int>()
         this.classFieldDefaults = Map<str, List<int>>()
         this.classMemberVis = Map<str, str>()
+        this.privateTopSyms = Map<str, int>()
         this.embedFiles = List<str>()
         this.annotations = List<int>()
         this.tests = List<int>()
@@ -1059,9 +1061,11 @@ class Parser {
                 this.addErr("E_PARSE", "annotation must precede a class, enum, or function declaration", "place @Annotation directly above a class, enum, or func", t)
                 continue
             }
+            topVis = ""
             if t.kind == TokKind.Ident && (t.val == "pub" || t.val == "priv" || t.val == "prot") {
                 pkT = this.peek(1)
                 if pkT.kind == TokKind.KwFunc || pkT.kind == TokKind.KwSide || pkT.kind == TokKind.KwClass || pkT.kind == TokKind.KwInterface || pkT.kind == TokKind.KwAbstract || pkT.kind == TokKind.KwEnum || pkT.kind == TokKind.KwConst || pkT.kind == TokKind.KwType || (pkT.kind == TokKind.Ident && pkT.val == "var" && this.peek(2).kind == TokKind.Ident) {
+                    topVis = t.val
                     this.adv()
                     t = this.cur()
                 }
@@ -1138,10 +1142,12 @@ class Parser {
                             if this.unionTypes.has(aliasName) { this.unionTypes.delete(aliasName) }
                             this.typeAliases[aliasName] = firstTy
                             this.typeAliasFiles[aliasName] = aliasTok.file
+                            if topVis == "priv" { this.privateTopSyms[aliasTok.file + "|" + aliasName] = 1 }
                         } else {
                             if this.typeAliases.has(aliasName) { this.typeAliases.delete(aliasName) }
                             this.unionTypes[aliasName] = unionParts
                             this.typeAliasFiles[aliasName] = aliasTok.file
+                            if topVis == "priv" { this.privateTopSyms[aliasTok.file + "|" + aliasName] = 1 }
                         }
                     }
                 } else {
@@ -1161,6 +1167,7 @@ class Parser {
                 crhs = this.parseExpr()
                 cid = this.addNode(NodeKind.VarAssign, ctok.val, ctann, TokKind.Assign, crhs, -1, 1, ctok.line, ctok.file)
                 this.setSpan(cid, ctok)
+                if topVis == "priv" { this.privateTopSyms[ctok.file + "|" + ctok.val] = 1 }
                 this.consts.push(cid)
                 continue
             }
@@ -1176,16 +1183,19 @@ class Parser {
                 vrhs = this.parseExpr()
                 vid = this.addNode(NodeKind.VarAssign, vtok.val, vtann, TokKind.Assign, vrhs, -1, 2, vtok.line, vtok.file)
                 this.setSpan(vid, vtok)
+                if topVis == "priv" { this.privateTopSyms[vtok.file + "|" + vtok.val] = 1 }
                 this.globals.push(vid)
                 continue
             }
             if t.kind == TokKind.KwEnum {
                 eid = this.parseEnum()
+                if topVis == "priv" { this.privateTopSyms[this.nodes[eid].file + "|" + this.nodes[eid].s1] = 1 }
                 this.enums.push(eid)
                 continue
             }
             if t.kind == TokKind.KwClass || t.kind == TokKind.KwInterface || t.kind == TokKind.KwAbstract {
                 cid = this.parseClass()
+                if topVis == "priv" { this.privateTopSyms[this.nodes[cid].file + "|" + this.nodes[cid].s1] = 1 }
                 this.classes.push(cid)
                 continue
             }
@@ -1199,6 +1209,7 @@ class Parser {
                 if isSide {
                     this.nodes[fid].i1 = 2
                 }
+                if topVis == "priv" { this.privateTopSyms[this.nodes[fid].file + "|" + this.nodes[fid].s1] = 1 }
                 this.funcs.push(fid)
                 continue
             }
@@ -2061,12 +2072,10 @@ class Parser {
             if iname == "" && (this.cur().kind == TokKind.DotDot || this.cur().kind == TokKind.DotDotEq) {
                 rtokF = this.adv()
                 endE = this.parseCondExpr()
-                if rtokF.kind == TokKind.DotDotEq {
-                    oneNodeF = this.addNode(NodeKind.IntLit, "1", "", 0, -1, -1, -1, rtokF.line, rtokF.file)
-                    endE = this.addNode(NodeKind.Binary, "", "", TokKind.Plus, endE, oneNodeF, -1, rtokF.line, rtokF.file)
-                }
+                forKind = 0
+                if rtokF.kind == TokKind.DotDotEq { forKind = 2 }
                 body = this.parseBlock(0)
-                return this.addNode(NodeKind.ForStmt, vname, "", 0, iterE, endE, body, t.line, t.file)
+                return this.addNode(NodeKind.ForStmt, vname, "", forKind, iterE, endE, body, t.line, t.file)
             }
             body = this.parseBlock(0)
             return this.addNode(NodeKind.ForStmt, vname, iname, 1, iterE, -1, body, t.line, t.file)

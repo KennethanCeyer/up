@@ -7259,6 +7259,214 @@ done:
   ret void
 }
 
+define internal void @up_list_sort_range_i64(i64 %h, i64 %lo0, i64 %hi0, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data0 = load ptr, ptr %dp
+  %total = load i64, ptr %lp
+  %lo_neg = icmp slt i64 %lo0, 0
+  %lo1 = select i1 %lo_neg, i64 0, i64 %lo0
+  %hi_big = icmp sgt i64 %hi0, %total
+  %hi1 = select i1 %hi_big, i64 %total, i64 %hi0
+  %len = sub i64 %hi1, %lo1
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %data = getelementptr i64, ptr %data0, i64 %lo1
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_i64(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr i64, ptr %data, i64 0
+  %pe = getelementptr i64, ptr %data, i64 %end_dec
+  %v0 = load i64, ptr %p0
+  %ve = load i64, ptr %pe
+  store i64 %ve, ptr %p0
+  store i64 %v0, ptr %pe
+  call void @up_sift_i64(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_range_u64(i64 %h, i64 %lo0, i64 %hi0, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data0 = load ptr, ptr %dp
+  %total = load i64, ptr %lp
+  %lo_neg = icmp slt i64 %lo0, 0
+  %lo1 = select i1 %lo_neg, i64 0, i64 %lo0
+  %hi_big = icmp sgt i64 %hi0, %total
+  %hi1 = select i1 %hi_big, i64 %total, i64 %hi0
+  %len = sub i64 %hi1, %lo1
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %data = getelementptr i64, ptr %data0, i64 %lo1
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_u64(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr i64, ptr %data, i64 0
+  %pe = getelementptr i64, ptr %data, i64 %end_dec
+  %v0 = load i64, ptr %p0
+  %ve = load i64, ptr %pe
+  store i64 %ve, ptr %p0
+  store i64 %v0, ptr %pe
+  call void @up_sift_u64(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_range_f64(i64 %h, i64 %lo0, i64 %hi0, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data0 = load ptr, ptr %dp
+  %total = load i64, ptr %lp
+  %lo_neg = icmp slt i64 %lo0, 0
+  %lo1 = select i1 %lo_neg, i64 0, i64 %lo0
+  %hi_big = icmp sgt i64 %hi0, %total
+  %hi1 = select i1 %hi_big, i64 %total, i64 %hi0
+  %len = sub i64 %hi1, %lo1
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %data = getelementptr double, ptr %data0, i64 %lo1
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_f64(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr double, ptr %data, i64 0
+  %pe = getelementptr double, ptr %data, i64 %end_dec
+  %v0 = load double, ptr %p0
+  %ve = load double, ptr %pe
+  store double %ve, ptr %p0
+  store double %v0, ptr %pe
+  call void @up_sift_f64(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
+define internal void @up_list_sort_range_str(i64 %h, i64 %lo0, i64 %hi0, i32 %line, i32 %col) {
+entry:
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %fp = getelementptr %UpList, ptr %pay, i32 0, i32 5
+  %frz = load i8, ptr %fp
+  %is_frz = icmp ne i8 %frz, 0
+  br i1 %is_frz, label %frz_err, label %cont
+frz_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_frozen_list, i32 %line, i32 %col)
+  unreachable
+cont:
+  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
+  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
+  %data0 = load ptr, ptr %dp
+  %total = load i64, ptr %lp
+  %lo_neg = icmp slt i64 %lo0, 0
+  %lo1 = select i1 %lo_neg, i64 0, i64 %lo0
+  %hi_big = icmp sgt i64 %hi0, %total
+  %hi1 = select i1 %hi_big, i64 %total, i64 %hi0
+  %len = sub i64 %hi1, %lo1
+  %small = icmp sle i64 %len, 1
+  br i1 %small, label %done, label %heapify_init
+heapify_init:
+  %data = getelementptr ptr, ptr %data0, i64 %lo1
+  %half = sdiv i64 %len, 2
+  br label %heapify_loop
+heapify_loop:
+  %i = phi i64 [ %half, %heapify_init ], [ %i_dec, %heapify_body ]
+  %h_done = icmp sle i64 %i, 0
+  br i1 %h_done, label %sort_loop, label %heapify_body
+heapify_body:
+  %i_dec = sub i64 %i, 1
+  call void @up_sift_str(ptr %data, i64 %i_dec, i64 %len)
+  br label %heapify_loop
+sort_loop:
+  %end = phi i64 [ %len, %heapify_loop ], [ %end_dec, %sort_body ]
+  %s_done = icmp sle i64 %end, 1
+  br i1 %s_done, label %done, label %sort_body
+sort_body:
+  %end_dec = sub i64 %end, 1
+  %p0 = getelementptr ptr, ptr %data, i64 0
+  %pe = getelementptr ptr, ptr %data, i64 %end_dec
+  %v0 = load ptr, ptr %p0
+  %ve = load ptr, ptr %pe
+  store ptr %ve, ptr %p0
+  store ptr %v0, ptr %pe
+  call void @up_sift_str(ptr %data, i64 0, i64 %end_dec)
+  br label %sort_loop
+done:
+  ret void
+}
+
 define internal void @up_merge_cmp(ptr %src, ptr %dst, i64 %left, i64 %mid, i64 %right, i64 %clos_h, ptr %thunk) {
 entry:
   br label %loop

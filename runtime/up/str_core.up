@@ -30,7 +30,7 @@ func rtStringsRepeat(s: str, count: int) -> str {
     return sb.str()
 }
 
-## Left-pad `s` with the first byte of `ch` (or ASCII space) to reach `width` bytes.
+## Left-pad `s` with the first UTF-8 character of `ch` (or ASCII space) to reach `width`.
 @rt.export(sym = "up_strings_pad_left")
 func rtStringsPadLeft(s: str, width: int, ch: str) -> str {
     sl = len(s)
@@ -38,17 +38,25 @@ func rtStringsPadLeft(s: str, width: int, ch: str) -> str {
     if width > 268435456 {
         throw "E_OOM: strings.padLeft exceeds 256MB limit"
     }
-    padByte = 32
-    if len(ch) > 0 { padByte = ch.byteAt(0) }
+    pad = " "
+    if len(ch) > 0 {
+        cl = rtStringsUtf8ByteLen(ch.byteAt(0))
+        if cl > len(ch) { cl = len(ch) }
+        pad = ch.readN(0, cl).toStr()
+    }
+    need = width - sl
+    if need > 268435456 / len(pad) {
+        throw "E_OOM: strings.padLeft exceeds 256MB limit"
+    }
     sb = StrBuf()
-    for i in range(width - sl) {
-        sb.appendByte(byte(padByte))
+    for i in range(need) {
+        sb.append(pad)
     }
     sb.append(s)
     return sb.str()
 }
 
-## Right-pad `s` with the first byte of `ch` (or ASCII space) to reach `width` bytes.
+## Right-pad `s` with the first UTF-8 character of `ch` (or ASCII space) to reach `width`.
 @rt.export(sym = "up_strings_pad_right")
 func rtStringsPadRight(s: str, width: int, ch: str) -> str {
     sl = len(s)
@@ -56,12 +64,20 @@ func rtStringsPadRight(s: str, width: int, ch: str) -> str {
     if width > 268435456 {
         throw "E_OOM: strings.padRight exceeds 256MB limit"
     }
-    padByte = 32
-    if len(ch) > 0 { padByte = ch.byteAt(0) }
+    pad = " "
+    if len(ch) > 0 {
+        cl = rtStringsUtf8ByteLen(ch.byteAt(0))
+        if cl > len(ch) { cl = len(ch) }
+        pad = ch.readN(0, cl).toStr()
+    }
+    need = width - sl
+    if need > 268435456 / len(pad) {
+        throw "E_OOM: strings.padRight exceeds 256MB limit"
+    }
     sb = StrBuf()
     sb.append(s)
-    for i in range(width - sl) {
-        sb.appendByte(byte(padByte))
+    for i in range(need) {
+        sb.append(pad)
     }
     return sb.str()
 }
@@ -120,7 +136,7 @@ func rtStringsUtf8ByteLen(lead: int) -> int {
     return 1
 }
 
-## Decode the Unicode code point at byte offset `idx` in UTF-8 string `s` (-1 if out of bounds).
+## Decode the Unicode code point at byte offset `idx` in UTF-8 string `s` (-1 if out of bounds or invalid UTF-8).
 @rt.export(sym = "up_str_codepoint_at")
 func rtStrCodepointAt(s: str, idx: int) -> int {
     n = len(s)
@@ -128,16 +144,29 @@ func rtStrCodepointAt(s: str, idx: int) -> int {
     sp = s.readN(0, n)
     b0 = sp.byteAt(idx)
     if b0 < 128 { return b0 }
-    if b0 >= 240 && idx + 3 < n {
-        return ((b0 & 7) << 18) | ((sp.byteAt(idx + 1) & 63) << 12) | ((sp.byteAt(idx + 2) & 63) << 6) | (sp.byteAt(idx + 3) & 63)
+    if b0 >= 240 && b0 <= 244 && idx + 3 < n {
+        b1 = sp.byteAt(idx + 1)
+        b2 = sp.byteAt(idx + 2)
+        b3 = sp.byteAt(idx + 3)
+        if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 { return -1 }
+        cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        if cp < 65536 || cp > 1114111 { return -1 }
+        return cp
     }
-    if b0 >= 224 && idx + 2 < n {
-        return ((b0 & 15) << 12) | ((sp.byteAt(idx + 1) & 63) << 6) | (sp.byteAt(idx + 2) & 63)
+    if b0 >= 224 && b0 <= 239 && idx + 2 < n {
+        b1 = sp.byteAt(idx + 1)
+        b2 = sp.byteAt(idx + 2)
+        if (b1 & 192) != 128 || (b2 & 192) != 128 { return -1 }
+        cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        if cp < 2048 || (cp >= 55296 && cp <= 57343) { return -1 }
+        return cp
     }
-    if b0 >= 192 && idx + 1 < n {
-        return ((b0 & 31) << 6) | (sp.byteAt(idx + 1) & 63)
+    if b0 >= 194 && b0 <= 223 && idx + 1 < n {
+        b1 = sp.byteAt(idx + 1)
+        if (b1 & 192) != 128 { return -1 }
+        return ((b0 & 31) << 6) | (b1 & 63)
     }
-    return b0
+    return -1
 }
 
 ## Encode a single Unicode code point `cp` as a UTF-8 string.
@@ -172,8 +201,8 @@ func rtStringsCharWidth(cp: int) -> int {
     if (cp >= 768 && cp <= 879) || (cp >= 6832 && cp <= 6911) || (cp >= 7616 && cp <= 7679) || (cp >= 8400 && cp <= 8447) || (cp >= 65024 && cp <= 65039) || (cp >= 65056 && cp <= 65071) || cp == 8203 || cp == 8204 || cp == 8205 || cp == 65279 {
         return 0
     }
-    # Hangul Jamo, CJK Unified Ideographs, Hiragana/Katakana, Hangul Syllables, Fullwidth, Emoji
-    if (cp >= 4352 && cp <= 4447) || cp == 9001 || cp == 9002 || (cp >= 11904 && cp <= 42191 && cp != 12351) || (cp >= 44032 && cp <= 55203) || (cp >= 63744 && cp <= 64255) || (cp >= 65040 && cp <= 65049) || (cp >= 65072 && cp <= 65131) || (cp >= 65281 && cp <= 65376) || (cp >= 65504 && cp <= 65510) || (cp >= 126976 && cp <= 131071) || (cp >= 131072 && cp <= 196605) {
+    # Hangul Jamo (+ Ext-A), CJK Unified Ideographs (+ Ext G/H), Hiragana/Katakana, Hangul Syllables, Fullwidth, Emoji/Symbols
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43388) || cp == 9001 || cp == 9002 || (cp >= 8986 && cp <= 8987) || (cp >= 9193 && cp <= 9196) || cp == 9200 || cp == 9203 || (cp >= 9725 && cp <= 9726) || (cp >= 9748 && cp <= 9749) || (cp >= 9800 && cp <= 9811) || cp == 9855 || cp == 9875 || cp == 9889 || (cp >= 9898 && cp <= 9899) || (cp >= 9917 && cp <= 9918) || (cp >= 9924 && cp <= 9925) || cp == 9934 || cp == 9940 || cp == 9962 || (cp >= 9970 && cp <= 9971) || cp == 9973 || cp == 9978 || cp == 9981 || cp == 9989 || (cp >= 9994 && cp <= 9995) || cp == 10024 || cp == 10060 || cp == 10062 || (cp >= 10067 && cp <= 10069) || cp == 10071 || (cp >= 10133 && cp <= 10135) || cp == 10160 || cp == 10175 || (cp >= 11035 && cp <= 11036) || cp == 11088 || cp == 11093 || (cp >= 11904 && cp <= 42191 && cp != 12351) || (cp >= 44032 && cp <= 55203) || (cp >= 63744 && cp <= 64255) || (cp >= 65040 && cp <= 65049) || (cp >= 65072 && cp <= 65131) || (cp >= 65281 && cp <= 65376) || (cp >= 65504 && cp <= 65510) || (cp >= 126976 && cp <= 131071) || (cp >= 131072 && cp <= 262141) {
         return 2
     }
     return 1
