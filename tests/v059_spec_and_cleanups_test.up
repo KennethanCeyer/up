@@ -1,0 +1,97 @@
+# v0.5.9 spec parity, sync mutex lock/unlock, clean @c.extern parsing, and annotated priv visibility tests
+
+import os
+import file
+import sync
+import { compCheckFile, compEmitIrForTarget } from src.compiler
+
+test "v0.5.9: sync.mutexLock and sync.mutexUnlock runtime and IR" {
+    m = sync.mutex()
+    assert(m != 0)
+    sync.mutexLock(m)
+    sync.mutexUnlock(m)
+    sync.mutexFree(m)
+
+    # In-process compiler pipeline coverage for sync.mutexLock / mutexUnlock
+    tmpDir = file.tempDir() + "/up_v059_sync_" + str(os.pid())
+    _ = file.mkdirAll(tmpDir)
+    srcPath = tmpDir + "/sync_ok.up"
+    srcCode = """import sync
+func main() {
+    m = sync.mutex()
+    sync.mutexLock(m)
+    sync.mutexUnlock(m)
+    sync.mutexFree(m)
+}
+"""
+    _ = file.writeAll(srcPath, srcCode)
+    assertEq(compCheckFile(srcPath), 0)
+    irText = compEmitIrForTarget(srcPath, srcCode, "", "", 0)
+    assert(irText.contains("@up_mtx_lock"))
+    assert(irText.contains("@up_mtx_unlock"))
+
+    # Arity check failure for sync.mutexLock with 0 args
+    badPath = tmpDir + "/sync_bad.up"
+    _ = file.writeAll(badPath, """import sync
+func main() {
+    sync.mutexLock()
+}
+""")
+    assert(compCheckFile(badPath) != 0)
+    _ = file.removeAll(tmpDir)
+}
+
+test "v0.5.9: clean @c.extern bodyless parsing and annotated priv top-level enforcement" {
+    tmpDir = file.tempDir() + "/up_v059_ann_priv_" + str(os.pid())
+    _ = file.mkdirAll(tmpDir)
+    _ = file.writeAll(tmpDir + "/mod_priv.up", """import c
+
+@c.extern(lib = "c", sym = "abs")
+priv func cAbsPriv(x: int) -> int
+
+@c.extern(lib = "c") {
+    priv func abs(x: int) -> int
+}
+
+@inline
+priv func secretCalc(x: int) -> int {
+    return x + 1
+}
+
+@inline
+priv class SecretBox {
+    v: int
+    func init(v: int) { this.v = v }
+}
+
+@inline
+priv enum SecretKind {
+    A = 1
+    B = 2
+}
+
+pub func expose(x: int) -> int {
+    b = SecretBox(secretCalc(x))
+    return b.v + int(SecretKind.A)
+}
+""")
+    _ = file.writeAll(tmpDir + "/ok.up", "import { expose } from mod_priv\nfunc main() { _ = expose(5) }\n")
+    assertEq(compCheckFile(tmpDir + "/ok.up"), 0)
+
+    _ = file.writeAll(tmpDir + "/bad_fn.up", "import { secretCalc } from mod_priv\nfunc main() { _ = secretCalc(1) }\n")
+    assert(compCheckFile(tmpDir + "/bad_fn.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_ext.up", "import { cAbsPriv } from mod_priv\nfunc main() { _ = cAbsPriv(-1) }\n")
+    assert(compCheckFile(tmpDir + "/bad_ext.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_ext_blk.up", "import { abs } from mod_priv\nfunc main() { _ = abs(-1) }\n")
+    assert(compCheckFile(tmpDir + "/bad_ext_blk.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_cls.up", "import { SecretBox } from mod_priv\nfunc main() { _ = SecretBox(1) }\n")
+    assert(compCheckFile(tmpDir + "/bad_cls.up") != 0)
+
+    _ = file.writeAll(tmpDir + "/bad_enum.up", "import { SecretKind } from mod_priv\nfunc main() { _ = SecretKind.A }\n")
+    assert(compCheckFile(tmpDir + "/bad_enum.up") != 0)
+
+    _ = file.removeAll(tmpDir)
+}
