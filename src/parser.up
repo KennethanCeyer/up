@@ -1043,8 +1043,8 @@ class Parser {
             if t.kind == TokKind.KwType {
                 # `type Alias = TargetType` (register alias for non-union definitions)
                 this.adv()
-                aliasTok = this.cur()
-                aliasName = this.adv().val
+                aliasTok = this.expect(TokKind.Ident)
+                aliasName = aliasTok.val
                 if this.cur().kind == TokKind.Assign {
                     this.adv()
                     firstTy = this.parseTypeStr()
@@ -1108,6 +1108,8 @@ class Parser {
                             this.typeAliasFiles[aliasName] = aliasTok.file
                         }
                     }
+                } else {
+                    this.addErr("E_PARSE", "expected '=' in type alias declaration", "write `type " + aliasName + " = <Type>`", this.cur())
                 }
                 continue
             }
@@ -1834,6 +1836,9 @@ class Parser {
                 this.adv()
                 fb = this.parseBlock(0)
             }
+            if cb < 0 && fb < 0 {
+                this.addErr("E_PARSE", "try statement requires a 'catch' or 'finally' block", "add `catch e { ... }` or `finally { ... }` after the try block", t)
+            }
             return this.addNode(NodeKind.TryCatch, evar, "", 0, tb, cb, fb, t.line, t.file)
         }
         # `throw expr`
@@ -2406,8 +2411,13 @@ class Parser {
             return this.addNode(NodeKind.UpFlow, "", "", 0, sub, -1, -1, t.line, t.file)
         }
         if t.kind == TokKind.KwDown {
+            this.depth += 1
+            if this.depth > 256 {
+                return this.failNestingExpr()
+            }
             this.adv()
             sub = this.parseUnary()
+            this.depth -= 1
             return this.addNode(NodeKind.DownFlow, "", "", 0, sub, -1, -1, t.line, t.file)
         }
         if t.kind == TokKind.KwSide {
@@ -2758,7 +2768,8 @@ class Parser {
                         return true
                     }
                 } else if tk == TokKind.Question {
-                    if idx + 1 < n {
+                    isAsSafeQ = idx > 0 && this.toks[idx - 1].kind == TokKind.KwAs
+                    if !isAsSafeQ && idx + 1 < n {
                         nk2 = this.toks[idx + 1].kind
                         # Exclude postfix TryProp (`f()? + 1`, `f()? - 1`, `f()? == 0`, etc.) from incrementing nestedQ
                         isPostfixMinus = (nk2 == TokKind.Minus) && (idx > 0 && this.toks[idx].startByte == this.toks[idx - 1].endByte)
@@ -2903,9 +2914,15 @@ class Parser {
             clauses = List<int>()
 
             # Optional joins / secondary from clauses
+            joinCnt = 0
             while true {
                 ct = this.cur()
+                if joinCnt >= 512 {
+                    this.addErr("E_NESTING_LIMIT", "UpQuery join chain exceeds maximum limit (512)", "split the query into smaller stages", ct)
+                    break
+                }
                 if ct.kind == TokKind.KwFrom {
+                    joinCnt += 1
                     this.adv()
                     jv = this.expect(TokKind.Ident).val
                     this.expect(TokKind.KwIn)
@@ -2916,6 +2933,7 @@ class Parser {
                     continue
                 }
                 if ct.kind == TokKind.Ident && ct.val == "cross" && this.peek(1).kind == TokKind.Ident && this.peek(1).val == "join" {
+                    joinCnt += 1
                     this.adv()
                     this.adv()
                     jv = this.expect(TokKind.Ident).val
@@ -2927,6 +2945,7 @@ class Parser {
                     continue
                 }
                 if ct.kind == TokKind.Ident && ct.val == "left" && this.peek(1).kind == TokKind.Ident && this.peek(1).val == "join" {
+                    joinCnt += 1
                     this.adv()
                     this.adv()
                     jv = this.expect(TokKind.Ident).val
@@ -2945,6 +2964,7 @@ class Parser {
                     continue
                 }
                 if ct.kind == TokKind.Ident && ct.val == "join" {
+                    joinCnt += 1
                     this.adv()
                     jv = this.expect(TokKind.Ident).val
                     this.expect(TokKind.KwIn)
@@ -3035,6 +3055,10 @@ class Parser {
                     clauses.push(cid)
                     ordCnt += 1
                     if this.cur().kind == TokKind.Comma {
+                        if ordCnt >= 512 {
+                            this.addErr("E_NESTING_LIMIT", "UpQuery orderby key list exceeds maximum limit (512)", "reduce the number of orderby keys", this.cur())
+                            break
+                        }
                         this.adv()
                         continue
                     }

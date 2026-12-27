@@ -2245,9 +2245,18 @@ entry:
   %has_k = icmp ne i64 %keys_h, 0
   %has_v = icmp ne i64 %vals_h, 0
   %both = and i1 %has_k, %has_v
-  br i1 %both, label %load_lists, label %ret_null
+  br i1 %both, label %try_load, label %ret_null
 ret_null:
   ret ptr null
+try_load:
+  %jb = call ptr @up_try_push()
+  %sj = call i32 @_setjmp(ptr %jb) returns_twice
+  %caught = icmp ne i32 %sj, 0
+  br i1 %caught, label %on_deref_exc, label %load_lists
+on_deref_exc:
+  call void @up_proc_env_unlock()
+  call void @up_exc_rethrow(i32 0, i32 0)
+  unreachable
 load_lists:
   %klp = call ptr @up_deref(i64 %keys_h, i32 2147483647, i32 0, i32 0)
   %kdp = getelementptr %UpList, ptr %klp, i32 0, i32 0
@@ -2259,6 +2268,7 @@ load_lists:
   %vnp = getelementptr %UpList, ptr %vlp, i32 0, i32 1
   %vdata = load ptr, ptr %vdp
   %vn = load i64, ptr %vnp
+  call void @up_try_pop()
   %klt = icmp slt i64 %kn, %vn
   %n = select i1 %klt, i64 %kn, i64 %vn
   %empty = icmp sle i64 %n, 0
@@ -2269,6 +2279,7 @@ alloc_save:
   %oom = icmp eq ptr %saved, null
   br i1 %oom, label %do_oom, label %loop
 do_oom:
+  call void @up_proc_env_unlock()
   call void @up_oom()
   unreachable
 loop:
@@ -2281,6 +2292,12 @@ body:
   %k = load ptr, ptr %kp
   %v = load ptr, ptr %vp
   %sp = getelementptr ptr, ptr %saved, i64 %i
+  %k_null = icmp eq ptr %k, null
+  br i1 %k_null, label %skip_null_k, label %chk_prev
+skip_null_k:
+  store ptr null, ptr %sp
+  br label %next
+chk_prev:
   %prev = call ptr @getenv(ptr %k)
   %has_prev = icmp ne ptr %prev, null
   br i1 %has_prev, label %copy_prev, label %store_null
@@ -2298,7 +2315,9 @@ store_null:
   store ptr null, ptr %sp
   br label %do_set
 do_set:
-  %sr = call i32 @setenv(ptr %k, ptr %v, i32 1)
+  %v_null = icmp eq ptr %v, null
+  %v_safe = select i1 %v_null, ptr @.rt_str_empty, ptr %v
+  %sr = call i32 @setenv(ptr %k, ptr %v_safe, i32 1)
   br label %next
 next:
   %ni = add i64 %i, 1
@@ -2318,16 +2337,26 @@ load_k:
   %klp = call ptr @up_deref(i64 %keys_h, i32 2147483647, i32 0, i32 0)
   %kdp = getelementptr %UpList, ptr %klp, i32 0, i32 0
   %kdata = load ptr, ptr %kdp
+  %start_i = sub i64 %cnt, 1
   br label %loop
 loop:
-  %i = phi i64 [ 0, %load_k ], [ %ni, %next ]
-  %end = icmp sge i64 %i, %cnt
+  %i = phi i64 [ %start_i, %load_k ], [ %ni, %next ]
+  %end = icmp slt i64 %i, 0
   br i1 %end, label %free_arr, label %body
 body:
   %kp = getelementptr ptr, ptr %kdata, i64 %i
   %k = load ptr, ptr %kp
   %sp = getelementptr ptr, ptr %saved, i64 %i
   %prev = load ptr, ptr %sp
+  %k_null = icmp eq ptr %k, null
+  br i1 %k_null, label %free_only, label %chk_had
+free_only:
+  %had_fn = icmp ne ptr %prev, null
+  br i1 %had_fn, label %free_prev_only, label %next
+free_prev_only:
+  call void @free(ptr %prev)
+  br label %next
+chk_had:
   %had = icmp ne ptr %prev, null
   br i1 %had, label %do_rest, label %do_unset
 do_rest:
@@ -2338,7 +2367,7 @@ do_unset:
   %ur = call i32 @unsetenv(ptr %k)
   br label %next
 next:
-  %ni = add i64 %i, 1
+  %ni = sub i64 %i, 1
   br label %loop
 free_arr:
   call void @free(ptr %saved)

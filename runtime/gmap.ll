@@ -1186,8 +1186,19 @@ ret_f:
 
 define internal i64 @up_gmap_merge_into(i64 %dst, i64 %src) {
 entry:
+  %md = call ptr @up_deref(i64 %dst, i32 2147483624, i32 0, i32 0)
+  %dfp = getelementptr %UpGMap, ptr %md, i32 0, i32 6
+  %dfrz = load i8, ptr %dfp
+  %is_dfrz = icmp ne i8 %dfrz, 0
+  br i1 %is_dfrz, label %frz_err, label %chk_src
+frz_err:
+  call void @up_throw_code_msg(i64 -1, ptr @.gmap_err_frozen, i32 0, i32 0)
+  unreachable
+chk_src:
   %zs = icmp eq i64 %src, 0
-  br i1 %zs, label %done, label %prep
+  %same = icmp eq i64 %dst, %src
+  %skip = or i1 %zs, %same
+  br i1 %skip, label %done, label %prep
 prep:
   %ms = call ptr @up_deref(i64 %src, i32 2147483624, i32 0, i32 0)
   %ep = getelementptr %UpGMap, ptr %ms, i32 0, i32 0

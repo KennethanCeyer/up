@@ -2836,8 +2836,35 @@ declare dllimport i32 @FindClose(ptr)
 @.win_cf_name  = private unnamed_addr constant [12 x i8] c"CreateFileA\00", align 1
 @.win_sft_name = private unnamed_addr constant [12 x i8] c"SetFileTime\00", align 1
 
+define internal i1 @up_win_has_wildcard(ptr %path) {
+entry:
+  %pnull = icmp eq ptr %path, null
+  br i1 %pnull, label %ret_t, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %cp = getelementptr i8, ptr %path, i64 %i
+  %ch = load i8, ptr %cp
+  %end = icmp eq i8 %ch, 0
+  br i1 %end, label %ret_f, label %chk
+chk:
+  %is_star = icmp eq i8 %ch, 42
+  %is_q = icmp eq i8 %ch, 63
+  %wild = or i1 %is_star, %is_q
+  br i1 %wild, label %ret_t, label %next
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define i64 @up_win_file_mode(ptr %path) {
 entry:
+  %wild = call i1 @up_win_has_wildcard(ptr %path)
+  br i1 %wild, label %fail, label %do_find
+do_find:
   %fd = alloca [320 x i8], align 8
   %h = call ptr @FindFirstFileA(ptr %path, ptr %fd)
   %inv = inttoptr i64 -1 to ptr
@@ -2862,6 +2889,9 @@ fail:
 
 define i64 @up_win_file_mtime(ptr %path) {
 entry:
+  %wild = call i1 @up_win_has_wildcard(ptr %path)
+  br i1 %wild, label %fail, label %do_find
+do_find:
   %fd = alloca [320 x i8], align 8
   %h = call ptr @FindFirstFileA(ptr %path, ptr %fd)
   %inv = inttoptr i64 -1 to ptr
@@ -2886,6 +2916,11 @@ fail:
 
 define i32 @up_win_utimes(ptr %path, ptr %tv) {
 entry:
+  %pnull = icmp eq ptr %path, null
+  %tnull = icmp eq ptr %tv, null
+  %bad_arg = or i1 %pnull, %tnull
+  br i1 %bad_arg, label %fail, label %load_k32
+load_k32:
   %k32 = call ptr @GetModuleHandleA(ptr @.win_k32_name)
   %kbad = icmp eq ptr %k32, null
   br i1 %kbad, label %fail, label %res
@@ -2898,6 +2933,11 @@ res:
   br i1 %any_null, label %fail, label %do_open
 do_open:
   %sec = load i64, ptr %tv
+  %lo_oob = icmp slt i64 %sec, -11644473600
+  %hi_oob = icmp sgt i64 %sec, 910692730085
+  %sec_oob = or i1 %lo_oob, %hi_oob
+  br i1 %sec_oob, label %fail, label %do_time
+do_time:
   %wsec = add i64 %sec, 11644473600
   %ft = mul i64 %wsec, 10000000
   %ft_p = alloca i64, align 8

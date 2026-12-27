@@ -5945,10 +5945,35 @@ do_scan:
   %is_str = icmp eq i8 %ek, 2
   br i1 %is_str, label %sloop, label %raw_cmp
 raw_cmp:
+  %is16 = icmp eq i64 %esz, 16
+  br i1 %is16, label %loop16, label %raw_memcmp
+raw_memcmp:
   %bytes = mul i64 %la, %esz
   %mc = call i32 @memcmp(ptr %da, ptr %db, i64 %bytes)
   %mr = icmp eq i32 %mc, 0
   ret i1 %mr
+loop16:
+  %i16 = phi i64 [ 0, %raw_cmp ], [ %i16_n, %next16 ]
+  %done16 = icmp uge i64 %i16, %la
+  br i1 %done16, label %ret_t, label %body16
+body16:
+  %off16 = shl i64 %i16, 4
+  %pa16 = getelementptr i8, ptr %da, i64 %off16
+  %pb16 = getelementptr i8, ptr %db, i64 %off16
+  %ta16 = load i8, ptr %pa16
+  %tb16 = load i8, ptr %pb16
+  %teq16 = icmp eq i8 %ta16, %tb16
+  br i1 %teq16, label %chk_pay16, label %ret_f
+chk_pay16:
+  %va16_p = getelementptr i8, ptr %pa16, i64 8
+  %vb16_p = getelementptr i8, ptr %pb16, i64 8
+  %va16 = load i64, ptr %va16_p
+  %vb16 = load i64, ptr %vb16_p
+  %veq16 = icmp eq i64 %va16, %vb16
+  br i1 %veq16, label %next16, label %ret_f
+next16:
+  %i16_n = add i64 %i16, 1
+  br label %loop16
 sloop:
   %i = phi i64 [ 0, %do_scan ], [ %i_n, %snext ]
   %done = icmp uge i64 %i, %la
@@ -6211,7 +6236,9 @@ chk:
   %esz = load i64, ptr %esp
   %req = add i64 %len, %additional
   %ovf0 = icmp slt i64 %req, %len
-  br i1 %ovf0, label %oom, label %cmp_cap
+  %too_big = icmp sgt i64 %req, 134217728
+  %bad_req = or i1 %ovf0, %too_big
+  br i1 %bad_req, label %oom, label %cmp_cap
 cmp_cap:
   %need = icmp sgt i64 %req, %cap
   br i1 %need, label %grow, label %done
@@ -6229,7 +6256,7 @@ do_realloc:
   %ok = icmp ne ptr %nb, null
   br i1 %ok, label %grow_ok, label %oom
 oom:
-  call void @up_oom()
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_oom, i32 %line, i32 %col)
   unreachable
 grow_ok:
   store ptr %nb, ptr %dp
@@ -7230,11 +7257,21 @@ alloc_buf:
   %nbytes = shl i64 %len, 3
   %tmp = call ptr @malloc(i64 %nbytes)
   %tmp_null = icmp eq ptr %tmp, null
-  br i1 %tmp_null, label %done, label %width_loop
+  br i1 %tmp_null, label %done, label %try_sort
+try_sort:
+  %tmp_slot = alloca ptr, align 8
+  %fp_slot = alloca ptr, align 8
+  store ptr %tmp, ptr %tmp_slot
+  store ptr %fp, ptr %fp_slot
+  store i8 1, ptr %fp
+  %jb = call ptr @up_try_push()
+  %sj = call i32 @_setjmp(ptr %jb) returns_twice
+  %caught = icmp ne i32 %sj, 0
+  br i1 %caught, label %on_exc, label %width_loop
 width_loop:
-  %w = phi i64 [ 1, %alloc_buf ], [ %w2, %width_next ]
-  %src = phi ptr [ %data, %alloc_buf ], [ %dst, %width_next ]
-  %dst = phi ptr [ %tmp, %alloc_buf ], [ %src, %width_next ]
+  %w = phi i64 [ 1, %try_sort ], [ %w2, %width_next ]
+  %src = phi ptr [ %data, %try_sort ], [ %dst, %width_next ]
+  %dst = phi ptr [ %tmp, %try_sort ], [ %src, %width_next ]
   %w_done = icmp sge i64 %w, %len
   br i1 %w_done, label %finish_copy, label %run_loop
 run_loop:
@@ -7256,6 +7293,8 @@ width_next:
   %w2 = shl i64 %w, 1
   br label %width_loop
 finish_copy:
+  call void @up_try_pop()
+  store i8 0, ptr %fp
   %need_cp = icmp ne ptr %src, %data
   br i1 %need_cp, label %do_copy, label %free_buf
 do_copy:
@@ -7264,6 +7303,13 @@ do_copy:
 free_buf:
   call void @free(ptr %tmp)
   br label %done
+on_exc:
+  %fp_e = load ptr, ptr %fp_slot
+  store i8 0, ptr %fp_e
+  %tmp_e = load ptr, ptr %tmp_slot
+  call void @free(ptr %tmp_e)
+  call void @up_exc_rethrow(i32 %line, i32 %col)
+  unreachable
 done:
   ret void
 }
@@ -7345,11 +7391,21 @@ alloc_buf:
   %nbytes = mul i64 %len, %elem_sz
   %tmp = call ptr @malloc(i64 %nbytes)
   %tmp_null = icmp eq ptr %tmp, null
-  br i1 %tmp_null, label %done, label %width_loop
+  br i1 %tmp_null, label %done, label %try_sort
+try_sort:
+  %tmp_slot = alloca ptr, align 8
+  %fp_slot = alloca ptr, align 8
+  store ptr %tmp, ptr %tmp_slot
+  store ptr %fp, ptr %fp_slot
+  store i8 1, ptr %fp
+  %jb = call ptr @up_try_push()
+  %sj = call i32 @_setjmp(ptr %jb) returns_twice
+  %caught = icmp ne i32 %sj, 0
+  br i1 %caught, label %on_exc, label %width_loop
 width_loop:
-  %w = phi i64 [ 1, %alloc_buf ], [ %w2, %width_next ]
-  %src = phi ptr [ %data, %alloc_buf ], [ %dst, %width_next ]
-  %dst = phi ptr [ %tmp, %alloc_buf ], [ %src, %width_next ]
+  %w = phi i64 [ 1, %try_sort ], [ %w2, %width_next ]
+  %src = phi ptr [ %data, %try_sort ], [ %dst, %width_next ]
+  %dst = phi ptr [ %tmp, %try_sort ], [ %src, %width_next ]
   %w_done = icmp sge i64 %w, %len
   br i1 %w_done, label %finish_copy, label %run_loop
 run_loop:
@@ -7371,6 +7427,8 @@ width_next:
   %w2 = shl i64 %w, 1
   br label %width_loop
 finish_copy:
+  call void @up_try_pop()
+  store i8 0, ptr %fp
   %need_cp = icmp ne ptr %src, %data
   br i1 %need_cp, label %do_copy, label %free_buf
 do_copy:
@@ -7379,6 +7437,13 @@ do_copy:
 free_buf:
   call void @free(ptr %tmp)
   br label %done
+on_exc:
+  %fp_e = load ptr, ptr %fp_slot
+  store i8 0, ptr %fp_e
+  %tmp_e = load ptr, ptr %tmp_slot
+  call void @free(ptr %tmp_e)
+  call void @up_exc_rethrow(i32 %line, i32 %col)
+  unreachable
 done:
   ret void
 }

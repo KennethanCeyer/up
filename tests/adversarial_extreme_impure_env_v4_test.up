@@ -1,0 +1,383 @@
+# Aggressive Extreme Impure Environment Errors Suite (v4) for `up`.
+# Attacks:
+# 1. Process env lock & duplicate-key restore + contention + invalid/missing binaries + huge timeouts
+# 2. Live HTTP server/client adversarial responses: negative/out-of-range status (`-200`, `99`, `600`),
+#    malformed chunked framing (missing trailing CRLF, bad hex), abrupt EOF, req.sendFile double-close & closed file
+# 3. Live TCP/UDP/Net socket fault injection: ECONNREFUSED, EADDRINUSE, invalid ports/hosts, closed FD ops
+# 4. Database (@upqueryProvider) & UpQuery fault injection: mid-query predicate/selector throws, nested tx rollback,
+#    SQL-injection-like payloads, duplicate keys, huge/negative skip & take, concurrent provider queries
+# 5. Filesystem non-canonical `copyDir` self-containment (`./dir` -> `dir/sub`, `a/../a/sub`), regex empty-string
+#    `count`/`replaceAll` (`^$`, `.*`, `a*`), corrupt compress/JSON/crypto/channel/pipe error recovery
+
+import os
+import file
+import net
+import tcp
+import http
+import process
+import regex
+import bytes
+import json
+import crypto
+import compress
+import chan
+
+class V4DbItem {
+    id: int
+    name: str
+    score: int
+    func init(id: int, name: str, score: int) {
+        this.id = id
+        this.name = name
+        this.score = score
+    }
+}
+
+class V4DbTx {
+    active: int
+    rollbacks: int
+    commits: int
+    failMode: str
+    func init(failMode: str) {
+        this.active = 0
+        this.rollbacks = 0
+        this.commits = 0
+        this.failMode = failMode
+    }
+    func begin() { this.active += 1 }
+    func commit() {
+        if this.failMode == "deadlock" {
+            throw Error(40001, "DB_DEADLOCK: serialization failure")
+        }
+        if this.active > 0 { this.active -= 1; this.commits += 1 }
+    }
+    func rollback() {
+        if this.active > 0 { this.active -= 1; this.rollbacks += 1 }
+    }
+}
+
+@upqueryProvider("V4DbItem")
+class V4FaultyRepo {
+    tx: V4DbTx
+    rows: List<V4DbItem>
+    func init(tx: V4DbTx, rows: List<V4DbItem>) {
+        this.tx = tx
+        this.rows = rows
+    }
+    func upqueryPlan(planJson: str, params: List<str>) -> List<V4DbItem> {
+        if this.tx.failMode == "conn_lost" {
+            throw Error(8006, "DB_CONN_LOST: broken pipe to database server")
+        }
+        if this.tx.failMode == "syntax" {
+            throw Error(42601, "DB_SYNTAX_ERROR: malformed SQL query")
+        }
+        if this.tx.failMode == "constraint" {
+            throw Error(23505, "DB_UNIQUE_VIOLATION: duplicate key value")
+        }
+        return this.rows
+    }
+}
+
+func v4RunEnvWorker(isWin: bool, k: str, v: str) -> int {
+    m = Map<str, str>()
+    m[k] = v
+    cmd = isWin ? ["cmd.exe", "/c", "echo ok"] : ["sh", "-c", "printf ok"]
+    return process.runEnv(cmd, "", m, "", 5000).code()
+}
+
+func v4ServeOneRaw(portCh: Chan, rawResp: str) -> int {
+    ln = tcp.listen("127.0.0.1", 0)
+    if !ln.isValid() {
+        portCh.send(-1)
+        return -1
+    }
+    portCh.send(ln.port())
+    c = ln.accept()
+    if c.isValid() {
+        _ = c.read(4096)
+        _ = c.write(rawResp)
+        c.close()
+    }
+    ln.close()
+    return 1
+}
+
+func v4ServeSendFileTest(portCh: Chan, tmpF: str) -> int {
+    hsrv = http.bind("127.0.0.1", 0)
+    portCh.send(hsrv.port())
+    # Request 1: sendFile twice -> second call must safely return 0 (no double-close)
+    r1 = hsrv.accept()
+    fh1 = file.open(tmpF, "r")
+    w1 = r1.sendFile(fh1)
+    w2 = r1.sendFile(fh1)
+    fh1.close()
+    # Request 2: sendFile on closed file -> generational handle check throws catchable error without crashing
+    r2 = hsrv.accept()
+    fh2 = file.open(tmpF, "r")
+    fh2.close()
+    w3 = 0
+    try {
+        w3 = r2.sendFile(fh2)
+    } catch e {
+        w3 = -1
+        _ = r2.status(500).send("closed")
+    }
+    hsrv.close()
+    return w1 * 1000 + w2 * 10 + (w3 < 0 ? 1 : 0)
+}
+
+test "adversarial v4 impure: process env isolation, duplicate-key restoration, and spawn fault matrix" {
+    isWin = os.platform() == "windows"
+    # Verify parent env restoration even when env var is set before and overwritten during runEnv
+    key = "UP_V4_ADV_ENV_KEY_" + str(os.pid())
+    os.setEnv(key, "ORIGINAL_VAL")
+    em = Map<str, str>()
+    em[key] = "CHILD_OVERRIDE"
+    if isWin {
+        r1 = process.runEnv(["cmd.exe", "/c", "echo %" + key + "%"], "", em, "", 5000)
+        assertEq(r1.code(), 0)
+        assertTrue(r1.stdout().contains("CHILD_OVERRIDE"))
+    } else {
+        r1 = process.runEnv(["sh", "-c", "printf '%s' \"$" + key + "\""], "", em, "", 5000)
+        assertEq(r1.code(), 0)
+        assertEq(r1.stdout(), "CHILD_OVERRIDE")
+    }
+    # Parent MUST still have ORIGINAL_VAL
+    assertEq(os.env(key), "ORIGINAL_VAL")
+
+    # Unset key must stay unset after runEnv
+    unsetKey = "UP_V4_ADV_UNSET_KEY_" + str(os.pid())
+    em2 = Map<str, str>()
+    em2[unsetKey] = "TEMP_VAL"
+    if isWin {
+        r2 = process.runEnv(["cmd.exe", "/c", "echo ok"], "", em2, "", 5000)
+        assertEq(r2.code(), 0)
+    } else {
+        r2 = process.runEnv(["sh", "-c", "printf '%s' \"$" + unsetKey + "\""], "", em2, "", 5000)
+        assertEq(r2.code(), 0)
+        assertEq(r2.stdout(), "TEMP_VAL")
+    }
+    assertEq(os.env(unsetKey), "")
+
+    # Concurrent process.runEnv across multiple upflow workers must never deadlock the env spinlock
+    f1 = up v4RunEnvWorker(isWin, "UP_V4_CONC_1", "A")
+    f2 = up v4RunEnvWorker(isWin, "UP_V4_CONC_2", "B")
+    assertEq(down f1, 0)
+    assertEq(down f2, 0)
+
+    # Empty argv & missing binary must fail cleanly without crashing
+    rEmpty = process.run(List<str>())
+    assertNe(rEmpty.code(), 0)
+    rMiss = process.run(["/nonexistent_v4_binary_99999"])
+    assertNe(rMiss.code(), 0)
+}
+
+test "adversarial v4 impure: live HTTP bad status codes, malformed chunked framing, and req.sendFile guards" {
+    # 1. Live adversarial raw TCP servers sending invalid HTTP status codes & malformed chunked bodies
+    payloads = [
+        "HTTP/1.1 -200 OK\r\nContent-Length: 2\r\n\r\nhi",
+        "HTTP/1.1 99 Low\r\nContent-Length: 2\r\n\r\nhi",
+        "HTTP/1.1 600 High\r\nContent-Length: 2\r\n\r\nhi",
+        "HTTP/1.1 abc Bad\r\nContent-Length: 2\r\n\r\nhi",
+        "NOT_HTTP_AT_ALL\r\n\r\nbody",
+    ]
+    for pi in range(len(payloads)) {
+        rawResp = payloads[pi]
+        pch = chan.new(1)
+        srv = up v4ServeOneRaw(pch, rawResp)
+        port = pch.recv()
+        assertGt(port, 0)
+        resp = http.getUrl("http://127.0.0.1:" + str(port) + "/test", Map<str, str>(), 3000)
+        _ = down srv
+        pch.close()
+        assertEq(resp.status(), 0)
+    }
+
+    # 2. Malformed chunked transfer encoding missing trailing CRLF after chunk payload -> rejected as empty body
+    pchC = chan.new(1)
+    srvC = up v4ServeOneRaw(pchC, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n")
+    portC = pchC.recv()
+    respC = http.getUrl("http://127.0.0.1:" + str(portC) + "/chunk", Map<str, str>(), 3000)
+    _ = down srvC
+    pchC.close()
+    assertEq(respC.status(), 200)
+    assertEq(len(respC.body()), 0)
+
+    # 3. Valid chunked transfer encoding still decodes accurately
+    pchOk = chan.new(1)
+    srvOk = up v4ServeOneRaw(pchOk, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    portOk = pchOk.recv()
+    respOk = http.getUrl("http://127.0.0.1:" + str(portOk) + "/chunkok", Map<str, str>(), 3000)
+    _ = down srvOk
+    pchOk.close()
+    assertEq(respOk.status(), 200)
+    assertEq(respOk.body(), "hello world")
+
+    # 4. http.bind server: double req.sendFile and closed-file req.sendFile must NOT crash or double-close
+    td = file.tempDir() + "/up_v4_http_" + str(os.pid())
+    _ = file.mkdirAll(td)
+    tmpF = td + "/sample.txt"
+    try {
+        assertTrue(file.writeAll(tmpF, "hello-sendfile"))
+        pchH = chan.new(1)
+        bg = up v4ServeSendFileTest(pchH, tmpF)
+        hport = pchH.recv()
+        got1 = http.getUrl("http://127.0.0.1:" + str(hport) + "/f1", Map<str, str>(), 3000)
+        got2 = http.getUrl("http://127.0.0.1:" + str(hport) + "/f2", Map<str, str>(), 3000)
+        srvCode = down bg
+        pchH.close()
+        assertEq(got1.status(), 200)
+        assertEq(got1.body(), "hello-sendfile")
+        assertEq(got2.status(), 0)
+        assertTrue((srvCode % 10) == 1)
+    } finally {
+        _ = file.removeAll(td)
+    }
+}
+
+func v4ThrowOn2(id: int) -> bool {
+    if id == 2 { throw "pred boom" }
+    return true
+}
+
+test "adversarial v4 impure: database/UpQuery fault injection, rollback invariants, and SQL-injection strings" {
+    rows = [
+        V4DbItem(1, "alice'; DROP TABLE users; --", 100),
+        V4DbItem(2, "bob\" OR 1=1 --", 50),
+        V4DbItem(3, "carol\\x00\\n\\r", 75),
+    ]
+
+    # 1. Faulty DB provider errors propagate cleanly and trigger try/finally transaction rollback
+    modes = ["conn_lost", "syntax", "constraint", "deadlock"]
+    for mi in range(len(modes)) {
+        tx = V4DbTx(modes[mi])
+        repo = V4FaultyRepo(tx, rows)
+        errCaught = false
+        tx.begin()
+        try {
+            if modes[mi] == "deadlock" {
+                res = from r in repo where r.score >= 50 select r.id
+                assertEq(len(res), 3)
+                tx.commit()
+            } else {
+                _ = from r in repo where r.score > 0 select r.id
+                tx.commit()
+            }
+        } catch e {
+            errCaught = true
+            tx.rollback()
+        }
+        assertTrue(errCaught)
+        assertEq(tx.active, 0)
+        assertEq(tx.rollbacks, 1)
+        assertEq(tx.commits, 0)
+    }
+
+    # 2. Healthy DB provider with SQL-injection-like payloads, negative/huge skip & take, and mid-query throw
+    okTx = V4DbTx("ok")
+    okRepo = V4FaultyRepo(okTx, rows)
+    dbRows = from r in okRepo where r.score >= 50 select r
+    assertEq(len(dbRows), 3)
+    sqlNames = from r in dbRows where r.name.contains("DROP TABLE") select r.name
+    assertEq(len(sqlNames), 1)
+    assertTrue(sqlNames[0].contains("DROP TABLE"))
+
+    # Huge skip and negative/zero take must return empty list cleanly
+    qSkip = from r in dbRows skip 999999 take 10 select r.id
+    assertEq(len(qSkip), 0)
+    qZero = from r in dbRows take 0 select r.id
+    assertEq(len(qZero), 0)
+
+    # Exception thrown inside UpQuery predicate must unwind cleanly
+    predThrew = false
+    try {
+        _ = from r in rows where v4ThrowOn2(r.id) select r.id
+    } catch e {
+        predThrew = true
+    }
+    assertTrue(predThrew)
+}
+
+test "adversarial v4 impure: copyDir non-canonical self-containment, regex empty-string, and socket/codec errors" {
+    # 1. file.copyDir non-canonical self-containment attack (a/../a/sub and ./sub)
+    td = file.tempDir() + "/up_v4_cp_" + str(os.pid())
+    src = td + "/orig"
+    _ = file.mkdirAll(src)
+    try {
+        assertTrue(file.writeAll(src + "/f.txt", "data"))
+        # Self-containment via `..` traversal must be rejected!
+        assertFalse(file.copyDir(src, src + "/../orig/nested"))
+        assertFalse(file.copyDir(src + "/./", src + "/nested2"))
+        assertFalse(file.copyDir(src, src + "/../orig"))
+        # Legitimate sibling copy must still succeed
+        dst = td + "/sibling"
+        assertTrue(file.copyDir(src, dst))
+        assertEq(file.readAll(dst + "/f.txt"), "data")
+    } finally {
+        _ = file.removeAll(td)
+    }
+
+    # 2. Regex empty-string count and replaceAll must match once without infinite looping
+    reAnchor = regex.compile("^$")
+    assertTrue(reAnchor.isValid())
+    assertEq(reAnchor.count(""), 1)
+    assertEq(reAnchor.replaceAll("", "EMPTY"), "EMPTY")
+    assertEq(reAnchor.count("abc"), 0)
+
+    reStar = regex.compile("a*")
+    assertTrue(reStar.isValid())
+    assertEq(reStar.count(""), 1)
+    assertEq(reStar.replaceAll("", "Z"), "Z")
+
+    reInvalid = regex.compile("[unclosed(")
+    assertFalse(reInvalid.isValid())
+    assertEq(reInvalid.count("abc"), 0)
+    assertEq(reInvalid.find("abc"), "")
+    assertEq(reInvalid.replaceAll("abc", "X"), "abc")
+
+    # 3. Socket bind/double-close, ECONNREFUSED, invalid ports, and closed-handle safety
+    l1 = tcp.listen("127.0.0.1", 0)
+    assertTrue(l1.isValid())
+    p1 = l1.port()
+    l2 = tcp.listen("127.0.0.1", p1)
+    if l2.isValid() { l2.close() }
+    l1.close()
+    l1.close()
+
+    # Connecting to now-closed port -> ECONNREFUSED (isValid() == false)
+    cBad = tcp.connect("127.0.0.1", p1)
+    assertFalse(cBad.isValid())
+
+    # Invalid ports / hosts fail cleanly
+    assertFalse(tcp.connect("nonexistent.invalid.v4.test", 80).isValid())
+    assertFalse(tcp.connect("127.0.0.1", -1).isValid())
+    badPorts = [-1, 0, 65536, 999999]
+    for bi in range(len(badPorts)) {
+        rBad = http.getUrl("http://127.0.0.1:" + str(badPorts[bi]) + "/", Map<str, str>(), 500)
+        assertEq(rBad.status(), 0)
+    }
+
+    # 4. Corrupt compress / JSON / crypto / closed channel recovery
+    corrupt = bytes.fromStr("\x78\x9c\xff\xff\x00\x01\x02\x03")
+    compCaught = 0
+    try { _ = compress.zlibDecompress(corrupt) } catch e { compCaught += 1 }
+    try { _ = compress.gzipDecompress(corrupt) } catch e { compCaught += 1 }
+    assertEq(compCaught, 2)
+
+    assertFalse(json.parse("{bad json").isValid())
+    assertFalse(json.parse("[1, 2,").isValid())
+
+    # Tampered AEAD ciphertext must not decrypt to valid plaintext
+    ct = crypto.aeadSeal("secret-key-32bytes-padded-000000", "nonce-123456", "hello", "aad")
+    tampered = ct + "ff"
+    assertEq(crypto.aeadOpen("secret-key-32bytes-padded-000000", "nonce-123456", tampered, "aad"), "")
+
+    # Closed channel send must be safe no-op and receive returns 0
+    ch = chan.new(2)
+    ch.send(11)
+    assertEq(ch.recv(), 11)
+    ch.close()
+    assertTrue(ch.isClosed())
+    ch.send(1)
+    assertEq(ch.recv(), 0)
+}

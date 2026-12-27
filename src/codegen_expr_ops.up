@@ -1248,6 +1248,13 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
                 cg.lastType = resTy
                 return rIf
             }
+            if st.endsWith("?") && resTy.endsWith("?") {
+                isNilIf = cg.nextTmp()
+                okIfOpt = cg.nextTmp()
+                cg.emit(isNilIf + " = icmp eq i64 " + v + ", 0")
+                cg.emit(okIfOpt + " = or i1 " + isNilIf + ", " + okIf)
+                okIf = okIfOpt
+            }
             msIf = cg.internStr("bad cast: cannot cast " + srcBase + " to interface " + dstBase)
             lOkIf = cg.nextLbl("ifcast_ok")
             lFailIf = cg.nextLbl("ifcast_fail")
@@ -1272,6 +1279,23 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
             return r
         }
         ms = cg.internStr("bad cast: cannot cast " + srcBase + " to " + dstBase)
+        if st.endsWith("?") && resTy.endsWith("?") {
+            isNilC = cg.nextTmp()
+            okH0 = cg.nextTmp()
+            okHOpt = cg.nextTmp()
+            cg.emit(isNilC + " = icmp eq i64 " + v + ", 0")
+            cg.emit(okH0 + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
+            cg.emit(okHOpt + " = or i1 " + isNilC + ", " + okH0)
+            lOkO = cg.nextLbl("chk_opt_ok")
+            lFailO = cg.nextLbl("chk_opt_fail")
+            cg.emit("br i1 " + okHOpt + ", label %" + lOkO + ", label %" + lFailO)
+            cg.body.append(lFailO + ":\n")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + ms + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOkO + ":\n")
+            cg.lastType = resTy
+            return v
+        }
         if cg.wasmMode {
             okH = cg.nextTmp()
             cg.emit(okH + " = call i1 @up_is_handle_type(i64 " + v + ", i32 " + str(dstTid) + ")")
@@ -1294,7 +1318,7 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
     # 3. Numeric conversions (`int <-> float`, integer family widths, `bool <-> int/float`)
     if upIsFloatType(dstBase) && upIsIntType(srcBase) {
         r = cg.coerceFloat(v, st)
-        if isSafe {
+        if isSafe || resTy.endsWith("?") {
             if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
             else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
             else { cg.lastOptHasVal = "true" }
@@ -1374,6 +1398,40 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
             cg.lastType = resTy
             return out
         }
+        if !isSafe && st.endsWith("?") && resTy.endsWith("?") {
+            optChk2 = vOptHas
+            if optChk2 == "" { optChk2 = cg.emitIsNonNil(v, cg.llvmTy(st)) }
+            resP2 = cg.nextTmp()
+            cg.emitAlloca(resP2 + " = alloca i64")
+            cg.emit("store i64 0, ptr " + resP2)
+            lChk2 = cg.nextLbl("f2i_opt_chk")
+            lOk2 = cg.nextLbl("f2i_opt_ok")
+            lFail2 = cg.nextLbl("f2i_opt_fail")
+            lEnd2 = cg.nextLbl("f2i_opt_end")
+            cg.emit("br i1 " + optChk2 + ", label %" + lChk2 + ", label %" + lEnd2)
+            cg.body.append(lChk2 + ":\n")
+            cg.emit("br i1 " + okF2I + ", label %" + lOk2 + ", label %" + lFail2)
+            cg.body.append(lFail2 + ":\n")
+            msF2 = cg.internStr("bad cast: cannot cast non-finite or out-of-range float to " + dstBase)
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + msF2 + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOk2 + ":\n")
+            ti2 = cg.nextTmp()
+            if isDstU64 {
+                cg.emit(ti2 + " = fptoui double " + v + " to i64")
+            } else {
+                cg.emit(ti2 + " = fptosi double " + v + " to i64")
+            }
+            tm2 = cgeEmitIntWidthMask(cg, ti2, dstBase)
+            cg.emit("store i64 " + tm2 + ", ptr " + resP2)
+            cg.emit("br label %" + lEnd2)
+            cg.body.append(lEnd2 + ":\n")
+            out2 = cg.nextTmp()
+            cg.emit(out2 + " = load i64, ptr " + resP2)
+            cg.lastOptHasVal = optChk2
+            cg.lastType = resTy
+            return out2
+        }
         lOk = cg.nextLbl("f2i_chk_ok")
         lFail = cg.nextLbl("f2i_chk_fail")
         cg.emit("br i1 " + okF2I + ", label %" + lOk + ", label %" + lFail)
@@ -1389,12 +1447,13 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
             cg.emit(r + " = fptosi double " + v + " to i64")
         }
         rm = cgeEmitIntWidthMask(cg, r, dstBase)
+        if resTy.endsWith("?") { cg.lastOptHasVal = "true" }
         cg.lastType = resTy
         return rm
     }
     if upIsIntType(dstBase) && upIsIntType(srcBase) {
         r = cgeEmitIntWidthMask(cg, v, dstBase)
-        if isSafe {
+        if isSafe || resTy.endsWith("?") {
             if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
             else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
             else { cg.lastOptHasVal = "true" }
@@ -1410,7 +1469,7 @@ func cgeEmitCastClassNumeric(cg: Codegen, n: Node, v: str, st: str, vOptHas: str
             r = cg.nextTmp()
             cg.emit(r + " = fpext float " + tf + " to double")
         }
-        if isSafe {
+        if isSafe || resTy.endsWith("?") {
             if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
             else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
             else { cg.lastOptHasVal = "true" }
@@ -1452,7 +1511,10 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
             cg.emit("br i1 " + hasP + ", label %" + lFmt + ", label %" + lEnd)
             cg.body.append(lFmt + ":\n")
             rf = cg.nextTmp()
-            if upIsIntType(srcBase) {
+            if upIsUnsigned64(srcBase) {
+                emU1 = cg.internStr("")
+                cg.emit(rf + " = call ptr @up_format_spec_int(i64 " + v + ", i1 true, ptr " + emU1 + ")")
+            } else if upIsIntType(srcBase) {
                 cg.emit(rf + " = call ptr @up_int_to_str(i64 " + v + ")")
             } else if upIsFloatType(srcBase) {
                 cg.emit(rf + " = call ptr @up_float_to_str(double " + v + ")")
@@ -1470,7 +1532,10 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
             return outS
         }
         r = cg.nextTmp()
-        if upIsIntType(srcBase) {
+        if upIsUnsigned64(srcBase) {
+            emU2 = cg.internStr("")
+            cg.emit(r + " = call ptr @up_format_spec_int(i64 " + v + ", i1 true, ptr " + emU2 + ")")
+        } else if upIsIntType(srcBase) {
             cg.emit(r + " = call ptr @up_int_to_str(i64 " + v + ")")
         } else if upIsFloatType(srcBase) {
             cg.emit(r + " = call ptr @up_float_to_str(double " + v + ")")
@@ -1581,6 +1646,13 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
         }
         fv = cg.nextTmp()
         cg.emit(fv + " = load double, ptr " + resP)
+        if dstBase == "float32" {
+            tf32 = cg.nextTmp()
+            fv32 = cg.nextTmp()
+            cg.emit(tf32 + " = fptrunc double " + fv + " to float")
+            cg.emit(fv32 + " = fpext float " + tf32 + " to double")
+            fv = fv32
+        }
         ok = cg.nextTmp()
         cg.emit(ok + " = load i1, ptr " + okP)
         if isSafe {
@@ -1632,7 +1704,7 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
         } else {
             cg.emit(r + " = icmp ne i64 " + v + ", 0")
         }
-        if isSafe {
+        if isSafe || resTy.endsWith("?") {
             if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
             else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
             else { cg.lastOptHasVal = "true" }
@@ -1643,7 +1715,7 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
     if srcBase == "bool" && upIsIntType(dstBase) {
         r = cg.nextTmp()
         cg.emit(r + " = zext i1 " + v + " to i64")
-        if isSafe {
+        if isSafe || resTy.endsWith("?") {
             if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
             else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
             else { cg.lastOptHasVal = "true" }
@@ -1654,7 +1726,7 @@ func cgeEmitCastScalarOpt(cg: Codegen, n: Node, v: str, st: str, vOptHas: str, s
     if srcBase == "bool" && upIsFloatType(dstBase) {
         r = cg.nextTmp()
         cg.emit(r + " = uitofp i1 " + v + " to double")
-        if isSafe {
+        if isSafe || resTy.endsWith("?") {
             if st.endsWith("?") && vOptHas != "" { cg.lastOptHasVal = vOptHas }
             else if st.endsWith("?") { cg.lastOptHasVal = cg.emitIsNonNil(v, cg.llvmTy(st)) }
             else { cg.lastOptHasVal = "true" }
@@ -1763,7 +1835,7 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
 
     # Pre-check optional/nil source before any conversion, record passthrough, or class upcast
     if (st == "nil" || st.endsWith("?")) && srcBase != "Json" && dstBase != "nil" {
-        if isSafe && st == "nil" {
+        if (isSafe || resTy.endsWith("?")) && st == "nil" {
             cg.lastOptHasVal = "false"
             cg.lastType = resTy
             return cg.nullValForLlvm(cg.llvmTy(resTy))
@@ -1873,6 +1945,13 @@ func cgeEmitCastExpr(cg: Codegen, n: Node) -> str {
             cg.emit(outCU + " = select i1 " + okCU + ", i64 " + v + ", i64 0")
             cg.lastType = resTy
             return outCU
+        }
+        if st.endsWith("?") && resTy.endsWith("?") {
+            isNilCU = cg.nextTmp()
+            okCUOpt = cg.nextTmp()
+            cg.emit(isNilCU + " = icmp eq i64 " + v + ", 0")
+            cg.emit(okCUOpt + " = or i1 " + isNilCU + ", " + okCU)
+            okCU = okCUOpt
         }
         lOkCU = cg.nextLbl("ucu_ok")
         lFailCU = cg.nextLbl("ucu_fail")

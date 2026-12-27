@@ -1638,6 +1638,13 @@ do_send:
   %hlen = call i64 @strlen(ptr %hd)
   %hbuf_sz = add i64 %hlen, 128
   %hbuf = call ptr @malloc(i64 %hbuf_sz)
+  %hbuf_null = icmp eq ptr %hbuf, null
+  br i1 %hbuf_null, label %send_oom, label %send_ok
+send_oom:
+  %cl_o = call i32 @close(i32 %fd)
+  store i32 -1, ptr %fdp
+  ret i64 -1
+send_ok:
   %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %blen)
   %hn64_0 = sext i32 %hn to i64
   %hn_neg = icmp slt i64 %hn64_0, 0
@@ -1661,14 +1668,32 @@ entry:
   %stp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 4
   %hdp = getelementptr %UpHttpReq, ptr %r, i32 0, i32 5
   %fd = load i32, ptr %fdp
+  %fd_closed = icmp slt i32 %fd, 0
+  br i1 %fd_closed, label %already_closed, label %chk_file
+already_closed:
+  ret i64 0
+chk_file:
   %ffd = load i32, ptr %fp
+  %ffd_bad = icmp slt i32 %ffd, 0
+  br i1 %ffd_bad, label %bad_file, label %chk_sz
+chk_sz:
+  %fsz = call i64 @up_file_size(i64 %file_h)
+  %fsz_bad = icmp slt i64 %fsz, 0
+  br i1 %fsz_bad, label %bad_file, label %do_sendf
+bad_file:
+  %cl_b = call i32 @close(i32 %fd)
+  store i32 -1, ptr %fdp
+  ret i64 -1
+do_sendf:
   %st = load i64, ptr %stp
   %hd = load ptr, ptr %hdp
-  %fsz = call i64 @up_file_size(i64 %file_h)
   %r0 = call i64 @lseek(i32 %ffd, i64 0, i32 0)
   %hlen = call i64 @strlen(ptr %hd)
   %hbuf_sz = add i64 %hlen, 128
   %hbuf = call ptr @malloc(i64 %hbuf_sz)
+  %hbuf_null = icmp eq ptr %hbuf, null
+  br i1 %hbuf_null, label %bad_file, label %do_writef
+do_writef:
   %hn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %hbuf, i64 %hbuf_sz, ptr @.http_fmt_resp, i64 %st, ptr %hd, i64 %fsz)
   %hn64_0 = sext i32 %hn to i64
   %hn_neg = icmp slt i64 %hn64_0, 0

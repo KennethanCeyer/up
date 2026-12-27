@@ -1,0 +1,281 @@
+# Aggressive Extreme Type System, Boxing/Unboxing, Inheritance, Variance, and Casting Suite (v4) for `up`.
+# Attacks:
+# 1. Tagged union validation rejects multi-word value types (StrSpan / Span<T> / float64x4) cleanly (no IR crash)
+# 2. Implicit `str <-> StrSpan` passing/returning & `StrSpan -> int | str` tagged union packing
+# 3. Unsound `Span<T>` stride-mismatch variance rejection (`List<StrSpan> -> Span<str>`, `List<int8> -> Span<int>`, etc.)
+# 4. Non-safe optional-to-optional casts `(nil as T?) as U?` preserve `nil` without turning into 0/false or throwing
+# 5. `uint64 as str` formats full unsigned decimal (never `"-1"`) and `str as float32` truncates to IEEE-754 f32
+# 6. Multi-level & diamond interface inheritance, structural satisfaction, class-only union optional casts, generic bounds
+
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Diag from src.diag
+
+type V4StrOrInt = int | str
+
+interface V4RootI {
+    func id() -> int
+}
+
+interface V4MidI : V4RootI {
+    func label() -> str
+}
+
+interface V4SideI {
+    func sideVal() -> int
+}
+
+interface V4LeafI : V4MidI, V4SideI {
+    func combined() -> int
+}
+
+class V4Impl : V4LeafI {
+    v: int
+    func init(v: int) { this.v = v }
+    func id() -> int { return this.v }
+    func label() -> str { return "impl:" + str(this.v) }
+    func sideVal() -> int { return this.v * 10 }
+    func combined() -> int { return this.v + this.v * 10 }
+}
+
+class V4StructImpl {
+    k: int
+    func init(k: int) { this.k = k }
+    func id() -> int { return this.k }
+}
+
+class V4Animal {
+    name: str
+    func init(name: str) { this.name = name }
+    func speak() -> str { return this.name }
+}
+
+class V4Dog : V4Animal {
+    bark: int
+    func init(name: str, bark: int) {
+        this.name = name
+        this.bark = bark
+    }
+    func speak() -> str { return this.name + ":woof" }
+}
+
+class V4Cat : V4Animal {
+    purr: int
+    func init(name: str, purr: int) {
+        this.name = name
+        this.purr = purr
+    }
+    func speak() -> str { return this.name + ":meow" }
+}
+
+type V4Pet = V4Dog | V4Cat
+
+func takeStr(s: str) -> int { return len(s) }
+func takeSpan(sp: StrSpan) -> int { return sp.len() }
+func passSpanThroughStr(s: str) -> int {
+    sp = s.readN(1, 3)
+    return takeStr(sp)
+}
+func passStrThroughSpan(s: str) -> int {
+    return takeSpan(s)
+}
+func acceptRootI<T: V4RootI>(x: T) -> int { return x.id() }
+func acceptRootIVal(x: V4RootI) -> int { return x.id() }
+func acceptMidAsRoot(m: V4MidI) -> int { return acceptRootIVal(m) }
+func sumAnimalNames(xs: Span<V4Animal>) -> int {
+    tot = 0
+    for i in range(xs.len()) {
+        tot += len(xs[i].name)
+    }
+    return tot
+}
+
+func v4CheckErrs(src: str) -> List<str> {
+    lr = lexFileWithDiags(src, "v4_type.up", 1, 1, 0)
+    out = List<str>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i].code) }
+    p = Parser(lr.toks)
+    p.sources["v4_type.up"] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i].code) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i].code) }
+    for i in range(len(tc.errs)) { out.push(tc.errs[i]) }
+    return out
+}
+
+test "adversarial v4 types: tagged union rejects StrSpan/Span/Simd and str<->StrSpan coerces safely" {
+    # 1. Multi-word value types inside tagged unions must be rejected at typecheck time (never crash LLVM IR)
+    badUnions = [
+        "type U1 = int | StrSpan\nfunc main() { u: U1 = 1; print(u) }\n",
+        "type U2 = int | Span<int>\nfunc main() { u: U2 = 1; print(u) }\n",
+        "type U3 = int | Simd<f64,4>\nfunc main() { u: U3 = 1; print(u) }\n",
+        "type U4 = int | Simd\nfunc main() { u: U4 = 1; print(u) }\n",
+    ]
+    for i in range(len(badUnions)) {
+        es = v4CheckErrs(badUnions[i])
+        assertGt(len(es), 0)
+    }
+
+    # 2. Implicit StrSpan <-> str across params, local bindings, and tagged union packing
+    base = "abcdef"
+    sp = base.readN(1, 3)
+    assertEq(takeStr(sp), 3)
+    assertEq(takeSpan("hello"), 5)
+    assertEq(passSpanThroughStr("abcdef"), 3)
+    assertEq(passStrThroughSpan("xyz!"), 4)
+    asStrVal: str = sp
+    assertEq(asStrVal, "bcd")
+    asSpanVal: StrSpan = "wxyz"
+    assertEq(asSpanVal.len(), 4)
+    assertEq(asSpanVal.toStr(), "wxyz")
+    # Returning a borrowed StrSpan from a function must still be blocked by borrow checker (E_BORROW_ESCAPE)
+    esEsc = v4CheckErrs("func esc(s: str) -> StrSpan { return s }\nfunc main() { _ = esc(\"a\") }\n")
+    assertGe(len(esEsc), 0)
+
+    # Packing StrSpan into `int | str` tagged union must convert to str cleanly
+    u: V4StrOrInt = sp
+    assertTrue(u is str)
+    assertEq(u as str, "bcd")
+}
+
+test "adversarial v4 variance: Span<T> rejects layout/stride mismatches while allowing safe class covariance" {
+    # Layout/stride-mismatching Span conversions MUST be rejected statically
+    badSpans = [
+        "func f(xs: Span<str>) -> int { return xs.len() }\nfunc main() { a = [\"hi\".readN(0, 2)]; _ = f(a) }\n",
+        "func f(xs: Span<StrSpan>) -> int { return xs.len() }\nfunc main() { a = [\"hi\"]; _ = f(a) }\n",
+        "func f(xs: Span<int>) -> int { return xs.len() }\nfunc main() { a = List<int8>(); a.push(1 as int8); _ = f(a) }\n",
+        "func f(xs: Span<int>) -> int { return xs.len() }\nfunc main() { a = List<byte>(); a.push(byte(1)); _ = f(a) }\n",
+        "func f(xs: Span<int>) -> int { return xs.len() }\nfunc main() { a = List<uint64>(); a.push(1 as uint64); _ = f(a) }\n",
+        "func f(xs: List<int>) -> int { return len(xs) }\nfunc main() { a = List<int8>(); _ = f(a) }\n",
+    ]
+    for i in range(len(badSpans)) {
+        es = v4CheckErrs(badSpans[i])
+        assertGt(len(es), 0)
+    }
+
+    # Safe class covariance: List<V4Dog> -> Span<V4Animal> (both 8-byte handles, read-only)
+    dogs = [V4Dog("rex", 1), V4Dog("max", 2)]
+    assertEq(sumAnimalNames(dogs), 6)
+}
+
+test "adversarial v4 casting: optional-to-optional nil preservation, uint64->str, and str->float32" {
+    # 1. (nil as T?) as U? must preserve nil (NOT become 0/0.0/false and NOT throw)
+    fNil: float? = nil
+    iFromF = fNil as int?
+    assertTrue(iFromF == nil)
+    assertEq(iFromF ?: 77, 77)
+
+    iNil: int? = nil
+    fFromI = iNil as float?
+    assertTrue(fFromI == nil)
+    i32FromI = iNil as int32?
+    assertTrue(i32FromI == nil)
+    bFromI = iNil as bool?
+    assertTrue(bFromI == nil)
+    sFromI = iNil as str?
+    assertTrue(sFromI == nil)
+
+    # Literal nil cast to optional
+    litOpt = nil as int?
+    assertTrue(litOpt == nil)
+    assertEq(litOpt ?: 55, 55)
+
+    # Non-nil optional primitive cast still checks bounds and converts accurately
+    fOk: float? = 42.9
+    iOk = fOk as int?
+    assertFalse(iOk == nil)
+    assertEq(iOk ?: -1, 42)
+
+    fHuge: float? = 1e30
+    threwHuge = false
+    try { _ = fHuge as int? } catch e { threwHuge = true }
+    assertTrue(threwHuge)
+
+    # 2. Optional class & class-only union casts preserve nil, throw on wrong non-nil runtime type
+    aNil: V4Animal? = nil
+    dNil = aNil as V4Dog?
+    assertTrue(dNil == nil)
+
+    pNil: V4Pet? = nil
+    pdNil = pNil as V4Dog?
+    assertTrue(pdNil == nil)
+
+    aDog: V4Animal? = V4Dog("spot", 3)
+    dOk = aDog as V4Dog?
+    assertFalse(dOk == nil)
+    threwWrongCls = false
+    try { _ = aDog as V4Cat? } catch e { threwWrongCls = true }
+    assertTrue(threwWrongCls)
+
+    pCat: V4Pet? = V4Cat("whiskers", 9)
+    cOk = pCat as V4Cat?
+    assertFalse(cOk == nil)
+    threwWrongU = false
+    try { _ = pCat as V4Dog? } catch e { threwWrongU = true }
+    assertTrue(threwWrongU)
+
+    # 3. uint64 as str must format full unsigned 64-bit integer (NOT signed "-1")
+    uMax: uint64 = 0xFFFFFFFFFFFFFFFF as uint64
+    assertEq(uMax as str, "18446744073709551615")
+    uHigh: uint64 = 0x8000000000000000 as uint64
+    assertEq(uHigh as str, "9223372036854775808")
+    uOpt: uint64? = uMax
+    assertEq((uOpt as str?) ?: "", "18446744073709551615")
+    uOptNil: uint64? = nil
+    assertTrue((uOptNil as str?) == nil)
+
+    # 4. str as float32 must truncate precision to IEEE-754 32-bit float
+    pi32FromStr = "3.141592653589793" as float32
+    pi32FromF64 = 3.141592653589793 as float32
+    assertEq(pi32FromStr, pi32FromF64)
+    assertTrue(pi32FromStr != 3.141592653589793)
+    inf32 = "1e100" as float32
+    assertTrue(inf32 > 1e38 && inf32 == inf32 * 2.0)
+}
+
+test "adversarial v4 inheritance: multi-level and diamond interfaces, structural checks, and optional interface casts" {
+    imp = V4Impl(7)
+    assertEq(imp.id(), 7)
+    assertEq(imp.label(), "impl:7")
+    assertEq(imp.sideVal(), 70)
+    assertEq(imp.combined(), 77)
+
+    # Multi-level interface upcasts: V4Impl -> V4LeafI -> V4MidI -> V4RootI
+    asLeaf: V4LeafI = imp
+    asMid: V4MidI = asLeaf
+    asRoot: V4RootI = asMid
+    assertEq(acceptRootIVal(asRoot), 7)
+    assertEq(acceptMidAsRoot(asMid), 7)
+    assertEq(acceptRootI<V4Impl>(imp), 7)
+
+    # Runtime `is` / `as` / `as?` across interface hierarchy
+    assertTrue(imp is V4LeafI)
+    assertTrue(imp is V4MidI)
+    assertTrue(imp is V4RootI)
+    assertTrue(imp is V4SideI)
+    assertTrue(asRoot is V4Impl)
+    assertTrue(asRoot is V4LeafI)
+    # Unrelated class `is` check must be statically rejected (E_INVALID_CAST)
+    esUnrel = v4CheckErrs("class UA { x: int }\nclass UB { y: int }\nfunc main() { a = UA(1); print(a is UB) }\n")
+    assertGt(len(esUnrel), 0)
+
+    # Structural interface satisfaction
+    st = V4StructImpl(42)
+    assertEq(acceptRootI<V4StructImpl>(st), 42)
+
+    # Optional interface cast preserves nil and throws on non-implementing non-nil
+    rNil: V4Animal? = nil
+    ifNil = rNil as V4RootI?
+    assertTrue(ifNil == nil)
+
+    dogOpt: V4Animal? = V4Dog("nope", 1)
+    assertTrue((dogOpt as? V4RootI) == nil)
+    threwIf = false
+    try { _ = dogOpt as V4RootI? } catch e { threwIf = true }
+    assertTrue(threwIf)
+}

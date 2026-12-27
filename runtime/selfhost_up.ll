@@ -3006,39 +3006,49 @@ endif_3:
 @.us_rt_fs_os_core.3 = private unnamed_addr constant [2 x i8] c"\5C\00", align 1
 @.us_rt_fs_os_core.4 = private unnamed_addr constant [2 x i8] c"/\00", align 1
 @.us_rt_fs_os_core.5 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.6 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_fs_os_core.6 = private unnamed_addr constant [2 x i8] c"/\00", align 1
 @.us_rt_fs_os_core.7 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.8 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.9 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.10 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.11 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.12 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.13 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.14 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.15 = private unnamed_addr constant [8 x i8] c"windows\00", align 1
-@.us_rt_fs_os_core.16 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.17 = private unnamed_addr constant [2 x i8] c"\5C\00", align 1
-@.us_rt_fs_os_core.18 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
-@.us_rt_fs_os_core.19 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
-@.us_rt_fs_os_core.20 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
-@.us_rt_fs_os_core.21 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.22 = private unnamed_addr constant [5 x i8] c"PATH\00", align 1
+@.us_rt_fs_os_core.8 = private unnamed_addr constant [2 x i8] c".\00", align 1
+@.us_rt_fs_os_core.9 = private unnamed_addr constant [3 x i8] c"..\00", align 1
+@.us_rt_fs_os_core.10 = private unnamed_addr constant [3 x i8] c"..\00", align 1
+@.us_rt_fs_os_core.11 = private unnamed_addr constant [3 x i8] c"..\00", align 1
+@.us_rt_fs_os_core.12 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.13 = private unnamed_addr constant [2 x i8] c".\00", align 1
+@.us_rt_fs_os_core.14 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.15 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.16 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_fs_os_core.17 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_fs_os_core.18 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_fs_os_core.19 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.20 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.21 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.22 = private unnamed_addr constant [1 x i8] c"\00", align 1
 @.us_rt_fs_os_core.23 = private unnamed_addr constant [1 x i8] c"\00", align 1
 @.us_rt_fs_os_core.24 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.25 = private unnamed_addr constant [2 x i8] c":\00", align 1
-@.us_rt_fs_os_core.26 = private unnamed_addr constant [2 x i8] c";\00", align 1
-@.us_rt_fs_os_core.27 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.28 = private unnamed_addr constant [2 x i8] c"\5C\00", align 1
-@.us_rt_fs_os_core.29 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.30 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.31 = private unnamed_addr constant [2 x i8] c"/\00", align 1
-@.us_rt_fs_os_core.32 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
-@.us_rt_fs_os_core.33 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
+@.us_rt_fs_os_core.25 = private unnamed_addr constant [8 x i8] c"windows\00", align 1
+@.us_rt_fs_os_core.26 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.27 = private unnamed_addr constant [2 x i8] c"\5C\00", align 1
+@.us_rt_fs_os_core.28 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
+@.us_rt_fs_os_core.29 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
+@.us_rt_fs_os_core.30 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
+@.us_rt_fs_os_core.31 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_fs_os_core.32 = private unnamed_addr constant [5 x i8] c"PATH\00", align 1
+@.us_rt_fs_os_core.33 = private unnamed_addr constant [1 x i8] c"\00", align 1
 @.us_rt_fs_os_core.34 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_fs_os_core.35 = private unnamed_addr constant [2 x i8] c"'\00", align 1
-@.us_rt_fs_os_core.36 = private unnamed_addr constant [2 x i8] c"'\00", align 1
-@.us_rt_fs_os_core.37 = private unnamed_addr constant [5 x i8] c"'\5C''\00", align 1
-@.us_rt_fs_os_core.38 = private unnamed_addr constant [2 x i8] c"'\00", align 1
+@.us_rt_fs_os_core.35 = private unnamed_addr constant [2 x i8] c":\00", align 1
+@.us_rt_fs_os_core.36 = private unnamed_addr constant [2 x i8] c";\00", align 1
+@.us_rt_fs_os_core.37 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_fs_os_core.38 = private unnamed_addr constant [2 x i8] c"\5C\00", align 1
+@.us_rt_fs_os_core.39 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.40 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.41 = private unnamed_addr constant [2 x i8] c"/\00", align 1
+@.us_rt_fs_os_core.42 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
+@.us_rt_fs_os_core.43 = private unnamed_addr constant [5 x i8] c".exe\00", align 1
+@.us_rt_fs_os_core.44 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_fs_os_core.45 = private unnamed_addr constant [2 x i8] c"'\00", align 1
+@.us_rt_fs_os_core.46 = private unnamed_addr constant [2 x i8] c"'\00", align 1
+@.us_rt_fs_os_core.47 = private unnamed_addr constant [5 x i8] c"'\5C''\00", align 1
+@.us_rt_fs_os_core.48 = private unnamed_addr constant [2 x i8] c"'\00", align 1
 
 define internal i1 @up_rt_fs_os_core_rtFileRemoveAllDepth(ptr %p0, i64 %p1) {
 entry:
@@ -3190,7 +3200,17 @@ define internal ptr @up_rt_fs_os_core_rtNormPath(ptr %p0) {
 entry:
   %t2 = alloca ptr
   %t5 = alloca ptr
-  %t6 = alloca i1
+  %t8 = alloca i1
+  %t11 = alloca i64
+  %t13 = alloca i64
+  %t16 = alloca i64
+  %t17 = alloca i64
+  %t26 = alloca ptr
+  %t27 = alloca i1
+  %t39 = alloca i1
+  %t80 = alloca i64
+  %t86 = alloca i64
+  %t87 = alloca i64
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -3199,40 +3219,189 @@ body:
   %t4 = call ptr @up_str_replace(ptr %t3, ptr @.us_rt_fs_os_core.3, ptr @.us_rt_fs_os_core.4)
   call void @up_str_promote(ptr %t4, i32 %t1)
   store ptr %t4, ptr %t5
-  br label %wcond_1
-wcond_1:
-  %t7 = load ptr, ptr %t5
-  %t8 = call i64 @up_str_len(ptr %t7)
-  %t9 = icmp sgt i64 %t8, 1
-  store i1 %t9, ptr %t6
-  br i1 %t9, label %srhs_4, label %send_5
-srhs_4:
-  %t10 = load ptr, ptr %t5
-  %t11 = call i1 @up_str_ends_with(ptr %t10, ptr @.us_rt_fs_os_core.5)
-  store i1 %t11, ptr %t6
-  br label %send_5
-send_5:
-  %t12 = load i1, ptr %t6
-  br i1 %t12, label %wbody_2, label %wend_3
-wbody_2:
-  %t13 = call i32 @up_scope_enter()
-  %t14 = load ptr, ptr %t5
-  %t15 = load ptr, ptr %t5
-  %t16 = call i64 @up_str_len(ptr %t15)
-  %t17 = sub i64 %t16, 1
-  %t18 = call %UpSpan @up_str_read_n(ptr %t14, i64 0, i64 %t17, i32 39, i32 1)
-  %t19 = call ptr @up_span_to_str(%UpSpan %t18)
-  %t20 = load ptr, ptr %t5
-  %t21 = call ptr @up_str_overwrite(ptr %t20, ptr %t19, i32 %t1, i1 0)
-  store ptr %t21, ptr %t5
-  call void @up_scope_exit(i32 %t13)
-  br label %wcond_1
-wend_3:
-  %t22 = load ptr, ptr %t5
-  %t23 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t22, i32 %t23)
+  %t6 = load ptr, ptr %t5
+  %t7 = call i1 @up_str_starts_with(ptr %t6, ptr @.us_rt_fs_os_core.5)
+  store i1 %t7, ptr %t8
+  %t9 = load ptr, ptr %t5
+  %t10 = call i64 @up_str_split(ptr %t9, ptr @.us_rt_fs_os_core.6)
+  store i64 %t10, ptr %t11
+  %t12 = call i64 @up_list_new(i32 %t1, i64 0, i64 8, i8 2, i32 40, i32 1)
+  store i64 %t12, ptr %t13
+  %t14 = load i64, ptr %t11
+  %t15 = call i64 @up_list_len(i64 %t14, i32 41, i32 1)
+  store i64 0, ptr %t16
+  br label %fcond_1
+fcond_1:
+  %t18 = load i64, ptr %t16
+  %t19 = icmp slt i64 %t18, %t15
+  br i1 %t19, label %fbody_2, label %fend_4
+fbody_2:
+  store i64 %t18, ptr %t17
+  %t20 = call i32 @up_scope_enter()
+  %t21 = load i64, ptr %t11
+  %t22 = load i64, ptr %t17
+  %t23 = call ptr @up_list_elem_ptr_8(i64 %t21, i64 %t22, i32 42, i32 1)
+  %t24 = load i64, ptr %t23, !tbaa !20
+  %t25 = inttoptr i64 %t24 to ptr
+  call void @up_str_mark_shared(ptr %t25)
+  call void @up_str_promote(ptr %t25, i32 %t20)
+  store ptr %t25, ptr %t26
+  %t28 = load ptr, ptr %t26
+  %t30 = call i32 @up_str_cmp(ptr %t28, ptr @.us_rt_fs_os_core.7)
+  %t29 = icmp eq i32 %t30, 0
+  store i1 %t29, ptr %t27
+  br i1 %t29, label %send_6, label %srhs_5
+srhs_5:
+  %t31 = load ptr, ptr %t26
+  %t33 = call i32 @up_str_cmp(ptr %t31, ptr @.us_rt_fs_os_core.8)
+  %t32 = icmp eq i32 %t33, 0
+  store i1 %t32, ptr %t27
+  br label %send_6
+send_6:
+  %t34 = load i1, ptr %t27
+  br i1 %t34, label %then_7, label %endif_9
+then_7:
+  call void @up_scope_exit(i32 %t20)
+  br label %fstep_3
+endif_9:
+  %t35 = load ptr, ptr %t26
+  %t37 = call i32 @up_str_cmp(ptr %t35, ptr @.us_rt_fs_os_core.9)
+  %t36 = icmp eq i32 %t37, 0
+  br i1 %t36, label %then_10, label %endif_12
+then_10:
+  %t38 = call i32 @up_scope_enter()
+  %t40 = load i64, ptr %t13
+  %t41 = call i64 @up_list_len(i64 %t40, i32 45, i32 1)
+  %t42 = icmp sgt i64 %t41, 0
+  store i1 %t42, ptr %t39
+  br i1 %t42, label %srhs_13, label %send_14
+srhs_13:
+  %t43 = load i64, ptr %t13
+  %t44 = load i64, ptr %t13
+  %t45 = call i64 @up_list_len(i64 %t44, i32 45, i32 1)
+  %t46 = sub i64 %t45, 1
+  %t47 = call ptr @up_list_elem_ptr_8(i64 %t43, i64 %t46, i32 45, i32 1)
+  %t48 = load i64, ptr %t47, !tbaa !20
+  %t49 = inttoptr i64 %t48 to ptr
+  %t51 = call i32 @up_str_cmp(ptr %t49, ptr @.us_rt_fs_os_core.10)
+  %t50 = icmp ne i32 %t51, 0
+  store i1 %t50, ptr %t39
+  br label %send_14
+send_14:
+  %t52 = load i1, ptr %t39
+  br i1 %t52, label %then_15, label %else_16
+then_15:
+  %t53 = call i32 @up_scope_enter()
+  %t54 = load i64, ptr %t13
+  %t55 = call ptr @up_list_pop_slot(i64 %t54, i32 46, i32 1)
+  %t56 = load i64, ptr %t55, !tbaa !20
+  %t57 = inttoptr i64 %t56 to ptr
+  call void @up_str_demote_if_unique(ptr %t57)
+  call void @up_scope_exit(i32 %t53)
+  br label %endif_17
+else_16:
+  %t58 = load i1, ptr %t8
+  %t59 = xor i1 %t58, true
+  br i1 %t59, label %then_18, label %endif_20
+then_18:
+  %t60 = load i64, ptr %t13
+  %t61 = ptrtoint ptr @.us_rt_fs_os_core.11 to i64
+  %t62 = call i32 @up_handle_owner_scope(i64 %t60)
+  call void @up_str_promote(ptr @.us_rt_fs_os_core.11, i32 %t62)
+  %t63 = call ptr @up_list_push_slot(i64 %t60, i32 48, i32 1)
+  store i64 %t61, ptr %t63, !tbaa !20
+  br label %endif_20
+endif_20:
+  br label %endif_17
+endif_17:
+  call void @up_scope_exit(i32 %t20)
+  br label %fstep_3
+endif_12:
+  %t64 = load i64, ptr %t13
+  %t65 = load ptr, ptr %t26
+  %t66 = ptrtoint ptr %t65 to i64
+  store ptr null, ptr %t26
+  %t67 = call i32 @up_handle_owner_scope(i64 %t64)
+  call void @up_str_promote(ptr %t65, i32 %t67)
+  %t68 = call ptr @up_list_push_slot(i64 %t64, i32 52, i32 1)
+  store i64 %t66, ptr %t68, !tbaa !20
+  call void @up_scope_exit(i32 %t20)
+  br label %fstep_3
+fstep_3:
+  %t69 = load i64, ptr %t16
+  %t70 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t69, i64 1)
+  %t71 = extractvalue {i64, i1} %t70, 0
+  %t72 = extractvalue {i64, i1} %t70, 1
+  store i64 %t71, ptr %t16
+  br i1 %t72, label %fend_4, label %fcond_1
+fend_4:
+  %t73 = load i64, ptr %t13
+  %t74 = call i64 @up_list_len(i64 %t73, i32 54, i32 1)
+  %t75 = icmp eq i64 %t74, 0
+  br i1 %t75, label %then_21, label %endif_23
+then_21:
+  %t76 = load i1, ptr %t8
+  br i1 %t76, label %then_24, label %endif_26
+then_24:
+  %t77 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr @.us_rt_fs_os_core.12, i32 %t77)
   call void @up_scope_exit(i32 %t1)
-  ret ptr %t22
+  ret ptr @.us_rt_fs_os_core.12
+endif_26:
+  %t78 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr @.us_rt_fs_os_core.13, i32 %t78)
+  call void @up_scope_exit(i32 %t1)
+  ret ptr @.us_rt_fs_os_core.13
+endif_23:
+  %t79 = call i64 @up_strbuf_new()
+  store i64 %t79, ptr %t80
+  %t81 = load i1, ptr %t8
+  br i1 %t81, label %then_27, label %endif_29
+then_27:
+  %t82 = load i64, ptr %t80
+  %t83 = call i64 @up_strbuf_append(i64 %t82, ptr @.us_rt_fs_os_core.14)
+  br label %endif_29
+endif_29:
+  %t84 = load i64, ptr %t13
+  %t85 = call i64 @up_list_len(i64 %t84, i32 60, i32 1)
+  store i64 0, ptr %t86
+  br label %fcond_30
+fcond_30:
+  %t88 = load i64, ptr %t86
+  %t89 = icmp slt i64 %t88, %t85
+  br i1 %t89, label %fbody_31, label %fend_33
+fbody_31:
+  store i64 %t88, ptr %t87
+  %t90 = load i64, ptr %t87
+  %t91 = icmp sgt i64 %t90, 0
+  br i1 %t91, label %then_34, label %endif_36
+then_34:
+  %t92 = load i64, ptr %t80
+  %t93 = call i64 @up_strbuf_append(i64 %t92, ptr @.us_rt_fs_os_core.15)
+  br label %endif_36
+endif_36:
+  %t94 = load i64, ptr %t80
+  %t95 = load i64, ptr %t13
+  %t96 = load i64, ptr %t87
+  %t97 = call ptr @up_list_elem_ptr_8(i64 %t95, i64 %t96, i32 62, i32 1)
+  %t98 = load i64, ptr %t97, !tbaa !20
+  %t99 = inttoptr i64 %t98 to ptr
+  %t100 = call i64 @up_strbuf_append(i64 %t94, ptr %t99)
+  br label %fstep_32
+fstep_32:
+  %t101 = load i64, ptr %t86
+  %t102 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t101, i64 1)
+  %t103 = extractvalue {i64, i1} %t102, 0
+  %t104 = extractvalue {i64, i1} %t102, 1
+  store i64 %t103, ptr %t86
+  br i1 %t104, label %fend_33, label %fcond_30
+fend_33:
+  %t105 = load i64, ptr %t80
+  %t106 = call ptr @up_strbuf_str(i64 %t105)
+  %t107 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t106, i32 %t107)
+  call void @up_scope_exit(i32 %t1)
+  ret ptr %t106
 }
 
 define internal i1 @up_rt_fs_os_core_rtFileCopyDirDepth(ptr %p0, ptr %p1, i64 %p2) {
@@ -3261,13 +3430,13 @@ body:
   store ptr %p1, ptr %t3
   store i64 %p2, ptr %t4
   %t7 = load ptr, ptr %t2
-  %t9 = call i32 @up_str_cmp(ptr %t7, ptr @.us_rt_fs_os_core.6)
+  %t9 = call i32 @up_str_cmp(ptr %t7, ptr @.us_rt_fs_os_core.16)
   %t8 = icmp eq i32 %t9, 0
   store i1 %t8, ptr %t6
   br i1 %t8, label %send_2, label %srhs_1
 srhs_1:
   %t10 = load ptr, ptr %t3
-  %t12 = call i32 @up_str_cmp(ptr %t10, ptr @.us_rt_fs_os_core.7)
+  %t12 = call i32 @up_str_cmp(ptr %t10, ptr @.us_rt_fs_os_core.17)
   %t11 = icmp eq i32 %t12, 0
   store i1 %t11, ptr %t6
   br label %send_2
@@ -3297,7 +3466,7 @@ then_8:
   call void @up_str_promote(ptr %t20, i32 %t1)
   store ptr %t20, ptr %t21
   %t22 = load ptr, ptr %t21
-  %t24 = call i32 @up_str_cmp(ptr %t22, ptr @.us_rt_fs_os_core.8)
+  %t24 = call i32 @up_str_cmp(ptr %t22, ptr @.us_rt_fs_os_core.18)
   %t23 = icmp ne i32 %t24, 0
   br i1 %t23, label %then_11, label %endif_13
 then_11:
@@ -3358,7 +3527,7 @@ then_20:
 srhs_23:
   %t54 = load ptr, ptr %t48
   %t55 = load ptr, ptr %t45
-  %t56 = call ptr @up_str_concat(ptr %t55, ptr @.us_rt_fs_os_core.9)
+  %t56 = call ptr @up_str_concat(ptr %t55, ptr @.us_rt_fs_os_core.19)
   %t57 = call i1 @up_str_starts_with(ptr %t54, ptr %t56)
   store i1 %t57, ptr %t49
   br label %send_24
@@ -3394,7 +3563,7 @@ endif_30:
   store i64 %t66, ptr %t67
   store i1 true, ptr %t68
   %t69 = load i64, ptr %t67
-  %t70 = call i64 @up_list_len(i64 %t69, i32 68, i32 1)
+  %t70 = call i64 @up_list_len(i64 %t69, i32 91, i32 1)
   store i64 0, ptr %t71
   br label %fcond_34
 fcond_34:
@@ -3406,17 +3575,17 @@ fbody_35:
   %t75 = call i32 @up_scope_enter()
   %t76 = load i64, ptr %t67
   %t77 = load i64, ptr %t72
-  %t78 = call ptr @up_list_elem_ptr_8(i64 %t76, i64 %t77, i32 69, i32 1)
+  %t78 = call ptr @up_list_elem_ptr_8(i64 %t76, i64 %t77, i32 92, i32 1)
   %t79 = load i64, ptr %t78, !tbaa !20
   %t80 = inttoptr i64 %t79 to ptr
   store ptr %t80, ptr %t81
   %t82 = load ptr, ptr %t2
-  %t83 = call ptr @up_str_concat(ptr %t82, ptr @.us_rt_fs_os_core.10)
+  %t83 = call ptr @up_str_concat(ptr %t82, ptr @.us_rt_fs_os_core.20)
   %t84 = load ptr, ptr %t81
   %t85 = call ptr @up_str_concat(ptr %t83, ptr %t84)
   store ptr %t85, ptr %t86
   %t87 = load ptr, ptr %t3
-  %t88 = call ptr @up_str_concat(ptr %t87, ptr @.us_rt_fs_os_core.11)
+  %t88 = call ptr @up_str_concat(ptr %t87, ptr @.us_rt_fs_os_core.21)
   %t89 = load ptr, ptr %t81
   %t90 = call ptr @up_str_concat(ptr %t88, ptr %t89)
   store ptr %t90, ptr %t91
@@ -3431,7 +3600,7 @@ then_38:
   call void @up_str_promote(ptr %t96, i32 %t94)
   store ptr %t96, ptr %t97
   %t98 = load ptr, ptr %t97
-  %t100 = call i32 @up_str_cmp(ptr %t98, ptr @.us_rt_fs_os_core.12)
+  %t100 = call i32 @up_str_cmp(ptr %t98, ptr @.us_rt_fs_os_core.22)
   %t99 = icmp ne i32 %t100, 0
   br i1 %t99, label %then_41, label %else_42
 then_41:
@@ -3596,26 +3765,26 @@ body:
   %t1 = call i32 @up_scope_enter()
   store ptr %p0, ptr %t2
   %t3 = load ptr, ptr %t2
-  %t5 = call i32 @up_str_cmp(ptr %t3, ptr @.us_rt_fs_os_core.13)
+  %t5 = call i32 @up_str_cmp(ptr %t3, ptr @.us_rt_fs_os_core.23)
   %t4 = icmp eq i32 %t5, 0
   br i1 %t4, label %then_1, label %endif_3
 then_1:
   %t6 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr @.us_rt_fs_os_core.14, i32 %t6)
+  call void @up_str_promote(ptr @.us_rt_fs_os_core.24, i32 %t6)
   call void @up_scope_exit(i32 %t1)
-  ret ptr @.us_rt_fs_os_core.14
+  ret ptr @.us_rt_fs_os_core.24
 endif_3:
   %t7 = call ptr @up_os_platform()
-  %t9 = call i32 @up_str_cmp(ptr %t7, ptr @.us_rt_fs_os_core.15)
+  %t9 = call i32 @up_str_cmp(ptr %t7, ptr @.us_rt_fs_os_core.25)
   %t8 = icmp eq i32 %t9, 0
   store i1 %t8, ptr %t10
   %t12 = load ptr, ptr %t2
-  %t13 = call i1 @up_str_contains(ptr %t12, ptr @.us_rt_fs_os_core.16)
+  %t13 = call i1 @up_str_contains(ptr %t12, ptr @.us_rt_fs_os_core.26)
   store i1 %t13, ptr %t11
   br i1 %t13, label %send_5, label %srhs_4
 srhs_4:
   %t14 = load ptr, ptr %t2
-  %t15 = call i1 @up_str_contains(ptr %t14, ptr @.us_rt_fs_os_core.17)
+  %t15 = call i1 @up_str_contains(ptr %t14, ptr @.us_rt_fs_os_core.27)
   store i1 %t15, ptr %t11
   br label %send_5
 send_5:
@@ -3641,7 +3810,7 @@ endif_11:
 srhs_12:
   %t26 = load ptr, ptr %t2
   %t27 = call ptr @up_str_to_lower(ptr %t26)
-  %t28 = call i1 @up_str_ends_with(ptr %t27, ptr @.us_rt_fs_os_core.18)
+  %t28 = call i1 @up_str_ends_with(ptr %t27, ptr @.us_rt_fs_os_core.28)
   %t29 = xor i1 %t28, true
   store i1 %t29, ptr %t24
   br label %send_13
@@ -3651,7 +3820,7 @@ send_13:
   br i1 %t30, label %srhs_14, label %send_15
 srhs_14:
   %t31 = load ptr, ptr %t2
-  %t32 = call ptr @up_str_concat(ptr %t31, ptr @.us_rt_fs_os_core.19)
+  %t32 = call ptr @up_str_concat(ptr %t31, ptr @.us_rt_fs_os_core.29)
   %t33 = load i1, ptr %t10
   %t34 = call i1 @up_rt_fs_os_core_rtIsExecFile(ptr %t32, i1 %t33)
   store i1 %t34, ptr %t23
@@ -3662,37 +3831,37 @@ send_15:
 then_16:
   %t36 = call i32 @up_scope_enter()
   %t37 = load ptr, ptr %t2
-  %t38 = call ptr @up_str_concat(ptr %t37, ptr @.us_rt_fs_os_core.20)
+  %t38 = call ptr @up_str_concat(ptr %t37, ptr @.us_rt_fs_os_core.30)
   %t39 = call i32 @up_scope_parent(i32 %t1)
   call void @up_str_promote(ptr %t38, i32 %t39)
   call void @up_scope_exit(i32 %t1)
   ret ptr %t38
 endif_18:
   %t40 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr @.us_rt_fs_os_core.21, i32 %t40)
+  call void @up_str_promote(ptr @.us_rt_fs_os_core.31, i32 %t40)
   call void @up_scope_exit(i32 %t1)
-  ret ptr @.us_rt_fs_os_core.21
+  ret ptr @.us_rt_fs_os_core.31
 endif_8:
-  %t41 = call ptr @up_env_get(ptr @.us_rt_fs_os_core.22)
+  %t41 = call ptr @up_env_get(ptr @.us_rt_fs_os_core.32)
   call void @up_str_mark_shared(ptr %t41)
   call void @up_str_promote(ptr %t41, i32 %t1)
   store ptr %t41, ptr %t42
   %t43 = load ptr, ptr %t42
-  %t45 = call i32 @up_str_cmp(ptr %t43, ptr @.us_rt_fs_os_core.23)
+  %t45 = call i32 @up_str_cmp(ptr %t43, ptr @.us_rt_fs_os_core.33)
   %t44 = icmp eq i32 %t45, 0
   br i1 %t44, label %then_19, label %endif_21
 then_19:
   %t46 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr @.us_rt_fs_os_core.24, i32 %t46)
+  call void @up_str_promote(ptr @.us_rt_fs_os_core.34, i32 %t46)
   call void @up_scope_exit(i32 %t1)
-  ret ptr @.us_rt_fs_os_core.24
+  ret ptr @.us_rt_fs_os_core.34
 endif_21:
-  store ptr @.us_rt_fs_os_core.25, ptr %t47
+  store ptr @.us_rt_fs_os_core.35, ptr %t47
   %t48 = load i1, ptr %t10
   br i1 %t48, label %then_22, label %endif_24
 then_22:
   %t49 = load ptr, ptr %t47
-  %t50 = call ptr @up_str_overwrite(ptr %t49, ptr @.us_rt_fs_os_core.26, i32 %t1, i1 0)
+  %t50 = call ptr @up_str_overwrite(ptr %t49, ptr @.us_rt_fs_os_core.36, i32 %t1, i1 0)
   store ptr %t50, ptr %t47
   br label %endif_24
 endif_24:
@@ -3701,7 +3870,7 @@ endif_24:
   %t53 = call i64 @up_str_split(ptr %t51, ptr %t52)
   store i64 %t53, ptr %t54
   %t55 = load i64, ptr %t54
-  %t56 = call i64 @up_list_len(i64 %t55, i32 117, i32 1)
+  %t56 = call i64 @up_list_len(i64 %t55, i32 140, i32 1)
   store i64 0, ptr %t57
   br label %fcond_25
 fcond_25:
@@ -3713,14 +3882,14 @@ fbody_26:
   %t61 = call i32 @up_scope_enter()
   %t62 = load i64, ptr %t54
   %t63 = load i64, ptr %t58
-  %t64 = call ptr @up_list_elem_ptr_8(i64 %t62, i64 %t63, i32 118, i32 1)
+  %t64 = call ptr @up_list_elem_ptr_8(i64 %t62, i64 %t63, i32 141, i32 1)
   %t65 = load i64, ptr %t64, !tbaa !20
   %t66 = inttoptr i64 %t65 to ptr
   %t67 = call ptr @up_str_trim(ptr %t66)
   call void @up_str_promote(ptr %t67, i32 %t61)
   store ptr %t67, ptr %t68
   %t69 = load ptr, ptr %t68
-  %t71 = call i32 @up_str_cmp(ptr %t69, ptr @.us_rt_fs_os_core.27)
+  %t71 = call i32 @up_str_cmp(ptr %t69, ptr @.us_rt_fs_os_core.37)
   %t70 = icmp eq i32 %t71, 0
   br i1 %t70, label %then_29, label %endif_31
 then_29:
@@ -3728,7 +3897,7 @@ then_29:
   br label %fstep_27
 endif_31:
   %t72 = load ptr, ptr %t68
-  %t73 = call ptr @up_str_replace(ptr %t72, ptr @.us_rt_fs_os_core.28, ptr @.us_rt_fs_os_core.29)
+  %t73 = call ptr @up_str_replace(ptr %t72, ptr @.us_rt_fs_os_core.38, ptr @.us_rt_fs_os_core.39)
   call void @up_str_promote(ptr %t73, i32 %t61)
   store ptr %t73, ptr %t74
   br label %wcond_32
@@ -3740,7 +3909,7 @@ wcond_32:
   br i1 %t78, label %srhs_35, label %send_36
 srhs_35:
   %t79 = load ptr, ptr %t74
-  %t80 = call i1 @up_str_ends_with(ptr %t79, ptr @.us_rt_fs_os_core.30)
+  %t80 = call i1 @up_str_ends_with(ptr %t79, ptr @.us_rt_fs_os_core.40)
   store i1 %t80, ptr %t75
   br label %send_36
 send_36:
@@ -3752,7 +3921,7 @@ wbody_33:
   %t84 = load ptr, ptr %t74
   %t85 = call i64 @up_str_len(ptr %t84)
   %t86 = sub i64 %t85, 1
-  %t87 = call %UpSpan @up_str_read_n(ptr %t83, i64 0, i64 %t86, i32 122, i32 1)
+  %t87 = call %UpSpan @up_str_read_n(ptr %t83, i64 0, i64 %t86, i32 145, i32 1)
   %t88 = call ptr @up_span_to_str(%UpSpan %t87)
   %t89 = load ptr, ptr %t74
   %t90 = call ptr @up_str_overwrite(ptr %t89, ptr %t88, i32 %t61, i1 0)
@@ -3761,7 +3930,7 @@ wbody_33:
   br label %wcond_32
 wend_34:
   %t91 = load ptr, ptr %t74
-  %t92 = call ptr @up_str_concat(ptr %t91, ptr @.us_rt_fs_os_core.31)
+  %t92 = call ptr @up_str_concat(ptr %t91, ptr @.us_rt_fs_os_core.41)
   %t93 = load ptr, ptr %t2
   %t94 = call ptr @up_str_concat(ptr %t92, ptr %t93)
   store ptr %t94, ptr %t95
@@ -3783,7 +3952,7 @@ endif_39:
 srhs_40:
   %t103 = load ptr, ptr %t2
   %t104 = call ptr @up_str_to_lower(ptr %t103)
-  %t105 = call i1 @up_str_ends_with(ptr %t104, ptr @.us_rt_fs_os_core.32)
+  %t105 = call i1 @up_str_ends_with(ptr %t104, ptr @.us_rt_fs_os_core.42)
   %t106 = xor i1 %t105, true
   store i1 %t106, ptr %t101
   br label %send_41
@@ -3793,7 +3962,7 @@ send_41:
 then_42:
   %t108 = call i32 @up_scope_enter()
   %t109 = load ptr, ptr %t95
-  %t110 = call ptr @up_str_concat(ptr %t109, ptr @.us_rt_fs_os_core.33)
+  %t110 = call ptr @up_str_concat(ptr %t109, ptr @.us_rt_fs_os_core.43)
   store ptr %t110, ptr %t111
   %t112 = load ptr, ptr %t111
   call void @up_str_mark_shared(ptr %t112)
@@ -3821,9 +3990,9 @@ fstep_27:
   br i1 %t120, label %fend_28, label %fcond_25
 fend_28:
   %t121 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr @.us_rt_fs_os_core.34, i32 %t121)
+  call void @up_str_promote(ptr @.us_rt_fs_os_core.44, i32 %t121)
   call void @up_scope_exit(i32 %t1)
-  ret ptr @.us_rt_fs_os_core.34
+  ret ptr @.us_rt_fs_os_core.44
 }
 
 define internal ptr @up_proc_shell_quote(ptr %p0) {
@@ -3834,9 +4003,9 @@ body:
   %t1 = call i32 @up_scope_enter()
   store ptr %p0, ptr %t2
   %t3 = load ptr, ptr %t2
-  %t4 = call ptr @up_str_replace(ptr %t3, ptr @.us_rt_fs_os_core.36, ptr @.us_rt_fs_os_core.37)
-  %t5 = call ptr @up_str_concat(ptr @.us_rt_fs_os_core.35, ptr %t4)
-  %t6 = call ptr @up_str_concat(ptr %t5, ptr @.us_rt_fs_os_core.38)
+  %t4 = call ptr @up_str_replace(ptr %t3, ptr @.us_rt_fs_os_core.46, ptr @.us_rt_fs_os_core.47)
+  %t5 = call ptr @up_str_concat(ptr @.us_rt_fs_os_core.45, ptr %t4)
+  %t6 = call ptr @up_str_concat(ptr %t5, ptr @.us_rt_fs_os_core.48)
   %t7 = call i32 @up_scope_parent(i32 %t1)
   call void @up_str_promote(ptr %t6, i32 %t7)
   call void @up_scope_exit(i32 %t1)
@@ -4826,46 +4995,51 @@ endif_28:
   %t86 = load i64, ptr %t9
   %t87 = add i64 %t86, 1
   %t88 = load i64, ptr %t5
-  %t89 = icmp slt i64 %t87, %t88
+  %t89 = icmp sge i64 %t87, %t88
   store i1 %t89, ptr %t85
-  br i1 %t89, label %srhs_29, label %send_30
+  br i1 %t89, label %send_30, label %srhs_29
 srhs_29:
   %t90 = load i64, ptr %t2
   %t91 = load i64, ptr %t9
   %t92 = call i64 @up_bytes_get(i64 %t90, i64 %t91)
-  %t93 = icmp eq i64 %t92, 13
+  %t93 = icmp ne i64 %t92, 13
   store i1 %t93, ptr %t85
   br label %send_30
 send_30:
   %t94 = load i1, ptr %t85
   store i1 %t94, ptr %t84
-  br i1 %t94, label %srhs_31, label %send_32
+  br i1 %t94, label %send_32, label %srhs_31
 srhs_31:
   %t95 = load i64, ptr %t2
   %t96 = load i64, ptr %t9
   %t97 = add i64 %t96, 1
   %t98 = call i64 @up_bytes_get(i64 %t95, i64 %t97)
-  %t99 = icmp eq i64 %t98, 10
+  %t99 = icmp ne i64 %t98, 10
   store i1 %t99, ptr %t84
   br label %send_32
 send_32:
   %t100 = load i1, ptr %t84
   br i1 %t100, label %then_33, label %endif_35
 then_33:
-  %t101 = load i64, ptr %t9
-  %t102 = add i64 %t101, 2
-  store i64 %t102, ptr %t9
-  br label %endif_35
+  %t101 = call i32 @up_scope_enter()
+  %t102 = call i64 @up_bytes_alloc(i64 0)
+  %t103 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t102, i32 %t103)
+  call void @up_scope_exit(i32 %t1)
+  ret i64 %t102
 endif_35:
+  %t104 = load i64, ptr %t9
+  %t105 = add i64 %t104, 2
+  store i64 %t105, ptr %t9
   call void @up_scope_exit(i32 %t13)
   br label %wcond_1
 wend_3:
-  %t103 = load i64, ptr %t8
-  %t104 = call i64 @up_bytebuf_to_bytes(i64 %t103)
-  %t105 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_promote(i64 %t104, i32 %t105)
+  %t106 = load i64, ptr %t8
+  %t107 = call i64 @up_bytebuf_to_bytes(i64 %t106)
+  %t108 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t107, i32 %t108)
   call void @up_scope_exit(i32 %t1)
-  ret i64 %t104
+  ret i64 %t107
 }
 
 define internal i64 @up_rt_http_core_rtHttpFindHeaderEnd(i64 %p0) {
@@ -5196,13 +5370,21 @@ entry:
   %t847 = alloca i64
   %t858 = alloca ptr
   %t861 = alloca i64
-  %t877 = alloca i64
-  %t878 = alloca i1
-  %t881 = alloca i64
-  %t884 = alloca i64
-  %t885 = alloca i64
-  %t896 = alloca ptr
-  %t897 = alloca i1
+  %t863 = alloca ptr
+  %t872 = alloca i1
+  %t873 = alloca i1
+  %t874 = alloca i1
+  %t875 = alloca i1
+  %t876 = alloca i1
+  %t877 = alloca i1
+  %t907 = alloca i1
+  %t923 = alloca i64
+  %t924 = alloca i1
+  %t927 = alloca i64
+  %t930 = alloca i64
+  %t931 = alloca i64
+  %t942 = alloca ptr
+  %t943 = alloca i1
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -5595,7 +5777,7 @@ endif_60:
   %t236 = call i64 @up_gmap_keys(i64 %t235, i64 8)
   store i64 %t236, ptr %t237
   %t238 = load i64, ptr %t237
-  %t239 = call i64 @up_list_len(i64 %t238, i32 221, i32 1)
+  %t239 = call i64 @up_list_len(i64 %t238, i32 222, i32 1)
   store i64 0, ptr %t240
   br label %fcond_61
 fcond_61:
@@ -5607,7 +5789,7 @@ fbody_62:
   %t244 = call i32 @up_scope_enter()
   %t245 = load i64, ptr %t237
   %t246 = load i64, ptr %t241
-  %t247 = call ptr @up_list_elem_ptr_8(i64 %t245, i64 %t246, i32 222, i32 1)
+  %t247 = call ptr @up_list_elem_ptr_8(i64 %t245, i64 %t246, i32 223, i32 1)
   %t248 = load i64, ptr %t247, !tbaa !20
   %t249 = inttoptr i64 %t248 to ptr
   call void @up_str_mark_shared(ptr %t249)
@@ -6609,106 +6791,197 @@ then_250:
   %t859 = load ptr, ptr %t858
   %t860 = call i64 @up_str_index_of(ptr %t859, ptr @.us_rt_http_core.93)
   store i64 %t860, ptr %t861
-  %t862 = load i64, ptr %t861
-  %t863 = icmp sgt i64 %t862, 0
-  br i1 %t863, label %then_253, label %else_254
+  %t862 = load ptr, ptr %t858
+  call void @up_str_mark_shared(ptr %t862)
+  call void @up_str_promote(ptr %t862, i32 %t850)
+  store ptr %t862, ptr %t863
+  %t864 = load i64, ptr %t861
+  %t865 = icmp sgt i64 %t864, 0
+  br i1 %t865, label %then_253, label %endif_255
 then_253:
-  %t864 = call i32 @up_scope_enter()
-  %t865 = load ptr, ptr %t858
-  %t866 = load i64, ptr %t861
-  %t867 = call ptr @up_str_slice(ptr %t865, i64 0, i64 %t866)
-  %t868 = call i64 @up_str_to_int(ptr %t867)
-  store i64 %t868, ptr %t823
-  call void @up_scope_exit(i32 %t864)
-  br label %endif_255
-else_254:
-  %t869 = load ptr, ptr %t858
-  %t870 = call i64 @up_str_to_int(ptr %t869)
-  store i64 %t870, ptr %t823
+  %t866 = call i32 @up_scope_enter()
+  %t867 = load ptr, ptr %t858
+  %t868 = load i64, ptr %t861
+  %t869 = call ptr @up_str_slice(ptr %t867, i64 0, i64 %t868)
+  %t870 = load ptr, ptr %t863
+  %t871 = call ptr @up_str_overwrite(ptr %t870, ptr %t869, i32 %t850, i1 0)
+  store ptr %t871, ptr %t863
+  call void @up_scope_exit(i32 %t866)
   br label %endif_255
 endif_255:
+  %t878 = load ptr, ptr %t863
+  %t879 = call i64 @up_str_len(ptr %t878)
+  %t880 = icmp eq i64 %t879, 3
+  store i1 %t880, ptr %t877
+  br i1 %t880, label %srhs_256, label %send_257
+srhs_256:
+  %t881 = load ptr, ptr %t863
+  %t882 = call i64 @up_str_byte_at_i64(ptr %t881, i64 0)
+  %t883 = icmp sge i64 %t882, 49
+  store i1 %t883, ptr %t877
+  br label %send_257
+send_257:
+  %t884 = load i1, ptr %t877
+  store i1 %t884, ptr %t876
+  br i1 %t884, label %srhs_258, label %send_259
+srhs_258:
+  %t885 = load ptr, ptr %t863
+  %t886 = call i64 @up_str_byte_at_i64(ptr %t885, i64 0)
+  %t887 = icmp sle i64 %t886, 53
+  store i1 %t887, ptr %t876
+  br label %send_259
+send_259:
+  %t888 = load i1, ptr %t876
+  store i1 %t888, ptr %t875
+  br i1 %t888, label %srhs_260, label %send_261
+srhs_260:
+  %t889 = load ptr, ptr %t863
+  %t890 = call i64 @up_str_byte_at_i64(ptr %t889, i64 1)
+  %t891 = icmp sge i64 %t890, 48
+  store i1 %t891, ptr %t875
+  br label %send_261
+send_261:
+  %t892 = load i1, ptr %t875
+  store i1 %t892, ptr %t874
+  br i1 %t892, label %srhs_262, label %send_263
+srhs_262:
+  %t893 = load ptr, ptr %t863
+  %t894 = call i64 @up_str_byte_at_i64(ptr %t893, i64 1)
+  %t895 = icmp sle i64 %t894, 57
+  store i1 %t895, ptr %t874
+  br label %send_263
+send_263:
+  %t896 = load i1, ptr %t874
+  store i1 %t896, ptr %t873
+  br i1 %t896, label %srhs_264, label %send_265
+srhs_264:
+  %t897 = load ptr, ptr %t863
+  %t898 = call i64 @up_str_byte_at_i64(ptr %t897, i64 2)
+  %t899 = icmp sge i64 %t898, 48
+  store i1 %t899, ptr %t873
+  br label %send_265
+send_265:
+  %t900 = load i1, ptr %t873
+  store i1 %t900, ptr %t872
+  br i1 %t900, label %srhs_266, label %send_267
+srhs_266:
+  %t901 = load ptr, ptr %t863
+  %t902 = call i64 @up_str_byte_at_i64(ptr %t901, i64 2)
+  %t903 = icmp sle i64 %t902, 57
+  store i1 %t903, ptr %t872
+  br label %send_267
+send_267:
+  %t904 = load i1, ptr %t872
+  br i1 %t904, label %then_268, label %endif_270
+then_268:
+  %t905 = load ptr, ptr %t863
+  %t906 = call i64 @up_str_to_int(ptr %t905)
+  store i64 %t906, ptr %t823
+  br label %endif_270
+endif_270:
   call void @up_scope_exit(i32 %t850)
   br label %endif_252
 endif_252:
-  %t871 = load i64, ptr %t809
-  %t872 = load i64, ptr %t812
-  %t873 = add i64 %t872, 4
-  %t874 = load i64, ptr %t809
-  %t875 = call i64 @up_bytes_len(i64 %t874)
-  %t876 = call i64 @up_bytes_slice(i64 %t871, i64 %t873, i64 %t875)
-  store i64 %t876, ptr %t877
-  store i1 false, ptr %t878
-  %t879 = load ptr, ptr %t822
-  %t880 = call i64 @up_str_split(ptr %t879, ptr @.us_rt_http_core.94)
-  store i64 %t880, ptr %t881
-  %t882 = load i64, ptr %t881
-  %t883 = call i64 @up_list_len(i64 %t882, i32 416, i32 1)
-  store i64 0, ptr %t884
-  br label %fcond_256
-fcond_256:
-  %t886 = load i64, ptr %t884
-  %t887 = icmp slt i64 %t886, %t883
-  br i1 %t887, label %fbody_257, label %fend_259
-fbody_257:
-  store i64 %t886, ptr %t885
-  %t888 = call i32 @up_scope_enter()
-  %t889 = load i64, ptr %t881
-  %t890 = load i64, ptr %t885
-  %t891 = call ptr @up_list_elem_ptr_8(i64 %t889, i64 %t890, i32 417, i32 1)
-  %t892 = load i64, ptr %t891, !tbaa !20
-  %t893 = inttoptr i64 %t892 to ptr
-  %t894 = call ptr @up_str_trim(ptr %t893)
-  %t895 = call ptr @up_str_to_lower(ptr %t894)
-  call void @up_str_promote(ptr %t895, i32 %t888)
-  store ptr %t895, ptr %t896
-  %t898 = load ptr, ptr %t896
-  %t899 = call i1 @up_str_starts_with(ptr %t898, ptr @.us_rt_http_core.95)
-  store i1 %t899, ptr %t897
-  br i1 %t899, label %srhs_260, label %send_261
-srhs_260:
-  %t900 = load ptr, ptr %t896
-  %t901 = call i1 @up_str_contains(ptr %t900, ptr @.us_rt_http_core.96)
-  store i1 %t901, ptr %t897
-  br label %send_261
-send_261:
-  %t902 = load i1, ptr %t897
-  br i1 %t902, label %then_262, label %endif_264
-then_262:
-  store i1 true, ptr %t878
-  call void @up_scope_exit(i32 %t888)
-  br label %fend_259
-endif_264:
-  call void @up_scope_exit(i32 %t888)
-  br label %fstep_258
-fstep_258:
-  %t903 = load i64, ptr %t884
-  %t904 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t903, i64 1)
-  %t905 = extractvalue {i64, i1} %t904, 0
-  %t906 = extractvalue {i64, i1} %t904, 1
-  store i64 %t905, ptr %t884
-  br i1 %t906, label %fend_259, label %fcond_256
-fend_259:
-  %t907 = load i1, ptr %t878
-  br i1 %t907, label %then_265, label %endif_267
-then_265:
-  %t908 = call i32 @up_scope_enter()
-  %t909 = load i64, ptr %t877
-  %t910 = call i64 @up_rt_http_core_rtHttpDecodeChunked(i64 %t909)
-  call void @up_mark_shared(i64 %t910)
-  %t911 = load i64, ptr %t877
-  call void @up_overwrite(i64 %t911, i64 %t910, i32 %t1)
-  store i64 %t910, ptr %t877
-  call void @up_scope_exit(i32 %t908)
-  br label %endif_267
-endif_267:
-  %t912 = load i64, ptr %t823
-  %t913 = load i64, ptr %t877
+  %t908 = load i64, ptr %t823
+  %t909 = icmp slt i64 %t908, 100
+  store i1 %t909, ptr %t907
+  br i1 %t909, label %send_272, label %srhs_271
+srhs_271:
+  %t910 = load i64, ptr %t823
+  %t911 = icmp sgt i64 %t910, 599
+  store i1 %t911, ptr %t907
+  br label %send_272
+send_272:
+  %t912 = load i1, ptr %t907
+  br i1 %t912, label %then_273, label %endif_275
+then_273:
+  %t913 = load i64, ptr %t809
   %t914 = load ptr, ptr %t822
-  %t915 = call i64 @up_http_res_make(i64 %t912, i64 %t913, ptr %t914)
+  %t915 = call i64 @up_http_res_make(i64 0, i64 %t913, ptr %t914)
   %t916 = call i32 @up_scope_parent(i32 %t1)
   call void @up_promote(i64 %t915, i32 %t916)
   call void @up_scope_exit(i32 %t1)
   ret i64 %t915
+endif_275:
+  %t917 = load i64, ptr %t809
+  %t918 = load i64, ptr %t812
+  %t919 = add i64 %t918, 4
+  %t920 = load i64, ptr %t809
+  %t921 = call i64 @up_bytes_len(i64 %t920)
+  %t922 = call i64 @up_bytes_slice(i64 %t917, i64 %t919, i64 %t921)
+  store i64 %t922, ptr %t923
+  store i1 false, ptr %t924
+  %t925 = load ptr, ptr %t822
+  %t926 = call i64 @up_str_split(ptr %t925, ptr @.us_rt_http_core.94)
+  store i64 %t926, ptr %t927
+  %t928 = load i64, ptr %t927
+  %t929 = call i64 @up_list_len(i64 %t928, i32 423, i32 1)
+  store i64 0, ptr %t930
+  br label %fcond_276
+fcond_276:
+  %t932 = load i64, ptr %t930
+  %t933 = icmp slt i64 %t932, %t929
+  br i1 %t933, label %fbody_277, label %fend_279
+fbody_277:
+  store i64 %t932, ptr %t931
+  %t934 = call i32 @up_scope_enter()
+  %t935 = load i64, ptr %t927
+  %t936 = load i64, ptr %t931
+  %t937 = call ptr @up_list_elem_ptr_8(i64 %t935, i64 %t936, i32 424, i32 1)
+  %t938 = load i64, ptr %t937, !tbaa !20
+  %t939 = inttoptr i64 %t938 to ptr
+  %t940 = call ptr @up_str_trim(ptr %t939)
+  %t941 = call ptr @up_str_to_lower(ptr %t940)
+  call void @up_str_promote(ptr %t941, i32 %t934)
+  store ptr %t941, ptr %t942
+  %t944 = load ptr, ptr %t942
+  %t945 = call i1 @up_str_starts_with(ptr %t944, ptr @.us_rt_http_core.95)
+  store i1 %t945, ptr %t943
+  br i1 %t945, label %srhs_280, label %send_281
+srhs_280:
+  %t946 = load ptr, ptr %t942
+  %t947 = call i1 @up_str_contains(ptr %t946, ptr @.us_rt_http_core.96)
+  store i1 %t947, ptr %t943
+  br label %send_281
+send_281:
+  %t948 = load i1, ptr %t943
+  br i1 %t948, label %then_282, label %endif_284
+then_282:
+  store i1 true, ptr %t924
+  call void @up_scope_exit(i32 %t934)
+  br label %fend_279
+endif_284:
+  call void @up_scope_exit(i32 %t934)
+  br label %fstep_278
+fstep_278:
+  %t949 = load i64, ptr %t930
+  %t950 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t949, i64 1)
+  %t951 = extractvalue {i64, i1} %t950, 0
+  %t952 = extractvalue {i64, i1} %t950, 1
+  store i64 %t951, ptr %t930
+  br i1 %t952, label %fend_279, label %fcond_276
+fend_279:
+  %t953 = load i1, ptr %t924
+  br i1 %t953, label %then_285, label %endif_287
+then_285:
+  %t954 = call i32 @up_scope_enter()
+  %t955 = load i64, ptr %t923
+  %t956 = call i64 @up_rt_http_core_rtHttpDecodeChunked(i64 %t955)
+  call void @up_mark_shared(i64 %t956)
+  %t957 = load i64, ptr %t923
+  call void @up_overwrite(i64 %t957, i64 %t956, i32 %t1)
+  store i64 %t956, ptr %t923
+  call void @up_scope_exit(i32 %t954)
+  br label %endif_287
+endif_287:
+  %t958 = load i64, ptr %t823
+  %t959 = load i64, ptr %t923
+  %t960 = load ptr, ptr %t822
+  %t961 = call i64 @up_http_res_make(i64 %t958, i64 %t959, ptr %t960)
+  %t962 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_promote(i64 %t961, i32 %t962)
+  call void @up_scope_exit(i32 %t1)
+  ret i64 %t961
 }
 
 define internal ptr @up_rt_http_core_rtHttpUrlOrigin(ptr %p0) {
@@ -7229,7 +7502,7 @@ then_54:
   %t182 = call i64 @up_gmap_keys(i64 %t181, i64 8)
   store i64 %t182, ptr %t183
   %t184 = load i64, ptr %t183
-  %t185 = call i64 @up_list_len(i64 %t184, i32 488, i32 1)
+  %t185 = call i64 @up_list_len(i64 %t184, i32 495, i32 1)
   store i64 0, ptr %t186
   br label %fcond_57
 fcond_57:
@@ -7241,7 +7514,7 @@ fbody_58:
   %t190 = call i32 @up_scope_enter()
   %t191 = load i64, ptr %t183
   %t192 = load i64, ptr %t187
-  %t193 = call ptr @up_list_elem_ptr_8(i64 %t191, i64 %t192, i32 489, i32 1)
+  %t193 = call ptr @up_list_elem_ptr_8(i64 %t191, i64 %t192, i32 496, i32 1)
   %t194 = load i64, ptr %t193, !tbaa !20
   %t195 = inttoptr i64 %t194 to ptr
   call void @up_str_mark_shared(ptr %t195)
@@ -7351,7 +7624,7 @@ then_74:
   %t251 = call i64 @up_gmap_keys(i64 %t250, i64 8)
   store i64 %t251, ptr %t252
   %t253 = load i64, ptr %t252
-  %t254 = call i64 @up_list_len(i64 %t253, i32 502, i32 1)
+  %t254 = call i64 @up_list_len(i64 %t253, i32 509, i32 1)
   store i64 0, ptr %t255
   br label %fcond_77
 fcond_77:
@@ -7363,7 +7636,7 @@ fbody_78:
   %t259 = call i32 @up_scope_enter()
   %t260 = load i64, ptr %t252
   %t261 = load i64, ptr %t256
-  %t262 = call ptr @up_list_elem_ptr_8(i64 %t260, i64 %t261, i32 503, i32 1)
+  %t262 = call ptr @up_list_elem_ptr_8(i64 %t260, i64 %t261, i32 510, i32 1)
   %t263 = load i64, ptr %t262, !tbaa !20
   %t264 = inttoptr i64 %t263 to ptr
   call void @up_str_mark_shared(ptr %t264)
@@ -7896,34 +8169,37 @@ endif_3:
 @.us_rt_str_core.9 = private unnamed_addr constant [2 x i8] c"0\00", align 1
 @.us_rt_str_core.10 = private unnamed_addr constant [17 x i8] c"0123456789abcdef\00", align 1
 @.us_rt_str_core.11 = private unnamed_addr constant [17 x i8] c"0123456789ABCDEF\00", align 1
-@.us_rt_str_core.12 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_str_core.13 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_str_core.14 = private unnamed_addr constant [2 x i8] c"-\00", align 1
-@.us_rt_str_core.15 = private unnamed_addr constant [2 x i8] c"+\00", align 1
-@.us_rt_str_core.16 = private unnamed_addr constant [2 x i8] c" \00", align 1
-@.us_rt_str_core.17 = private unnamed_addr constant [3 x i8] c"0b\00", align 1
-@.us_rt_str_core.18 = private unnamed_addr constant [3 x i8] c"0o\00", align 1
-@.us_rt_str_core.19 = private unnamed_addr constant [3 x i8] c"0x\00", align 1
-@.us_rt_str_core.20 = private unnamed_addr constant [3 x i8] c"0X\00", align 1
-@.us_rt_str_core.21 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_str_core.22 = private unnamed_addr constant [2 x i8] c"e\00", align 1
-@.us_rt_str_core.23 = private unnamed_addr constant [2 x i8] c"E\00", align 1
-@.us_rt_str_core.24 = private unnamed_addr constant [2 x i8] c"+\00", align 1
-@.us_rt_str_core.25 = private unnamed_addr constant [2 x i8] c"-\00", align 1
-@.us_rt_str_core.26 = private unnamed_addr constant [2 x i8] c"0\00", align 1
-@.us_rt_str_core.27 = private unnamed_addr constant [2 x i8] c".\00", align 1
-@.us_rt_str_core.28 = private unnamed_addr constant [2 x i8] c".\00", align 1
-@.us_rt_str_core.29 = private unnamed_addr constant [2 x i8] c".\00", align 1
+@.us_rt_str_core.12 = private unnamed_addr constant [38 x i8] c"E_OOM: format width exceeds 1MB limit\00", align 1
+@.us_rt_str_core.13 = private unnamed_addr constant [38 x i8] c"E_OOM: format width exceeds 1MB limit\00", align 1
+@.us_rt_str_core.14 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_str_core.15 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_str_core.16 = private unnamed_addr constant [2 x i8] c"-\00", align 1
+@.us_rt_str_core.17 = private unnamed_addr constant [2 x i8] c"+\00", align 1
+@.us_rt_str_core.18 = private unnamed_addr constant [2 x i8] c" \00", align 1
+@.us_rt_str_core.19 = private unnamed_addr constant [3 x i8] c"0b\00", align 1
+@.us_rt_str_core.20 = private unnamed_addr constant [3 x i8] c"0o\00", align 1
+@.us_rt_str_core.21 = private unnamed_addr constant [3 x i8] c"0x\00", align 1
+@.us_rt_str_core.22 = private unnamed_addr constant [3 x i8] c"0X\00", align 1
+@.us_rt_str_core.23 = private unnamed_addr constant [38 x i8] c"E_OOM: format width exceeds 1MB limit\00", align 1
+@.us_rt_str_core.24 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_str_core.25 = private unnamed_addr constant [2 x i8] c"e\00", align 1
+@.us_rt_str_core.26 = private unnamed_addr constant [2 x i8] c"E\00", align 1
+@.us_rt_str_core.27 = private unnamed_addr constant [2 x i8] c"+\00", align 1
+@.us_rt_str_core.28 = private unnamed_addr constant [2 x i8] c"-\00", align 1
+@.us_rt_str_core.29 = private unnamed_addr constant [2 x i8] c"0\00", align 1
 @.us_rt_str_core.30 = private unnamed_addr constant [2 x i8] c".\00", align 1
 @.us_rt_str_core.31 = private unnamed_addr constant [2 x i8] c".\00", align 1
-@.us_rt_str_core.32 = private unnamed_addr constant [1 x i8] c"\00", align 1
-@.us_rt_str_core.33 = private unnamed_addr constant [2 x i8] c"-\00", align 1
-@.us_rt_str_core.34 = private unnamed_addr constant [2 x i8] c"+\00", align 1
-@.us_rt_str_core.35 = private unnamed_addr constant [2 x i8] c" \00", align 1
-@.us_rt_str_core.36 = private unnamed_addr constant [3 x i8] c"0b\00", align 1
-@.us_rt_str_core.37 = private unnamed_addr constant [3 x i8] c"0o\00", align 1
-@.us_rt_str_core.38 = private unnamed_addr constant [3 x i8] c"0x\00", align 1
-@.us_rt_str_core.39 = private unnamed_addr constant [3 x i8] c"0X\00", align 1
+@.us_rt_str_core.32 = private unnamed_addr constant [2 x i8] c".\00", align 1
+@.us_rt_str_core.33 = private unnamed_addr constant [2 x i8] c".\00", align 1
+@.us_rt_str_core.34 = private unnamed_addr constant [2 x i8] c".\00", align 1
+@.us_rt_str_core.35 = private unnamed_addr constant [1 x i8] c"\00", align 1
+@.us_rt_str_core.36 = private unnamed_addr constant [2 x i8] c"-\00", align 1
+@.us_rt_str_core.37 = private unnamed_addr constant [2 x i8] c"+\00", align 1
+@.us_rt_str_core.38 = private unnamed_addr constant [2 x i8] c" \00", align 1
+@.us_rt_str_core.39 = private unnamed_addr constant [3 x i8] c"0b\00", align 1
+@.us_rt_str_core.40 = private unnamed_addr constant [3 x i8] c"0o\00", align 1
+@.us_rt_str_core.41 = private unnamed_addr constant [3 x i8] c"0x\00", align 1
+@.us_rt_str_core.42 = private unnamed_addr constant [3 x i8] c"0X\00", align 1
 
 define internal ptr @up_strings_join(i64 %p0, ptr %p1) {
 entry:
@@ -8632,138 +8908,158 @@ define internal ptr @up_strings_from_codepoint(i64 %p0) {
 entry:
   %t2 = alloca i64
   %t3 = alloca i1
-  %t11 = alloca i64
+  %t4 = alloca i1
+  %t10 = alloca i1
+  %t19 = alloca i64
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
   store i64 %p0, ptr %t2
-  %t4 = load i64, ptr %t2
-  %t5 = icmp slt i64 %t4, 0
-  store i1 %t5, ptr %t3
-  br i1 %t5, label %send_2, label %srhs_1
+  %t5 = load i64, ptr %t2
+  %t6 = icmp slt i64 %t5, 0
+  store i1 %t6, ptr %t4
+  br i1 %t6, label %send_2, label %srhs_1
 srhs_1:
-  %t6 = load i64, ptr %t2
-  %t7 = icmp sgt i64 %t6, 1114111
-  store i1 %t7, ptr %t3
+  %t7 = load i64, ptr %t2
+  %t8 = icmp sgt i64 %t7, 1114111
+  store i1 %t8, ptr %t4
   br label %send_2
 send_2:
-  %t8 = load i1, ptr %t3
-  br i1 %t8, label %then_3, label %endif_5
-then_3:
-  %t9 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr @.us_rt_str_core.6, i32 %t9)
+  %t9 = load i1, ptr %t4
+  store i1 %t9, ptr %t3
+  br i1 %t9, label %send_4, label %srhs_3
+srhs_3:
+  %t11 = load i64, ptr %t2
+  %t12 = icmp sge i64 %t11, 55296
+  store i1 %t12, ptr %t10
+  br i1 %t12, label %srhs_5, label %send_6
+srhs_5:
+  %t13 = load i64, ptr %t2
+  %t14 = icmp sle i64 %t13, 57343
+  store i1 %t14, ptr %t10
+  br label %send_6
+send_6:
+  %t15 = load i1, ptr %t10
+  store i1 %t15, ptr %t3
+  br label %send_4
+send_4:
+  %t16 = load i1, ptr %t3
+  br i1 %t16, label %then_7, label %endif_9
+then_7:
+  %t17 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr @.us_rt_str_core.6, i32 %t17)
   call void @up_scope_exit(i32 %t1)
   ret ptr @.us_rt_str_core.6
-endif_5:
-  %t10 = call i64 @up_strbuf_new()
-  store i64 %t10, ptr %t11
-  %t12 = load i64, ptr %t2
-  %t13 = icmp slt i64 %t12, 128
-  br i1 %t13, label %then_6, label %else_7
-then_6:
-  %t14 = load i64, ptr %t11
-  %t15 = load i64, ptr %t2
-  %t16 = and i64 %t15, 255
-  %t17 = trunc i64 %t16 to i8
-  %t18 = call i64 @up_strbuf_append_byte(i64 %t14, i8 %t17)
-  br label %endif_8
-else_7:
-  %t19 = load i64, ptr %t2
-  %t20 = icmp slt i64 %t19, 2048
-  br i1 %t20, label %then_9, label %else_10
-then_9:
-  %t21 = load i64, ptr %t11
-  %t22 = load i64, ptr %t2
-  %t24 = and i64 6, 63
-  %t23 = ashr i64 %t22, %t24
-  %t25 = or i64 192, %t23
-  %t26 = and i64 %t25, 255
-  %t27 = trunc i64 %t26 to i8
-  %t28 = call i64 @up_strbuf_append_byte(i64 %t21, i8 %t27)
-  %t29 = load i64, ptr %t11
+endif_9:
+  %t18 = call i64 @up_strbuf_new()
+  store i64 %t18, ptr %t19
+  %t20 = load i64, ptr %t2
+  %t21 = icmp slt i64 %t20, 128
+  br i1 %t21, label %then_10, label %else_11
+then_10:
+  %t22 = load i64, ptr %t19
+  %t23 = load i64, ptr %t2
+  %t24 = and i64 %t23, 255
+  %t25 = trunc i64 %t24 to i8
+  %t26 = call i64 @up_strbuf_append_byte(i64 %t22, i8 %t25)
+  br label %endif_12
+else_11:
+  %t27 = load i64, ptr %t2
+  %t28 = icmp slt i64 %t27, 2048
+  br i1 %t28, label %then_13, label %else_14
+then_13:
+  %t29 = load i64, ptr %t19
   %t30 = load i64, ptr %t2
-  %t31 = and i64 %t30, 63
-  %t32 = or i64 128, %t31
-  %t33 = and i64 %t32, 255
-  %t34 = trunc i64 %t33 to i8
-  %t35 = call i64 @up_strbuf_append_byte(i64 %t29, i8 %t34)
-  br label %endif_11
-else_10:
-  %t36 = load i64, ptr %t2
-  %t37 = icmp slt i64 %t36, 65536
-  br i1 %t37, label %then_12, label %else_13
-then_12:
-  %t38 = load i64, ptr %t11
-  %t39 = load i64, ptr %t2
-  %t41 = and i64 12, 63
-  %t40 = ashr i64 %t39, %t41
-  %t42 = or i64 224, %t40
-  %t43 = and i64 %t42, 255
-  %t44 = trunc i64 %t43 to i8
-  %t45 = call i64 @up_strbuf_append_byte(i64 %t38, i8 %t44)
-  %t46 = load i64, ptr %t11
+  %t32 = and i64 6, 63
+  %t31 = ashr i64 %t30, %t32
+  %t33 = or i64 192, %t31
+  %t34 = and i64 %t33, 255
+  %t35 = trunc i64 %t34 to i8
+  %t36 = call i64 @up_strbuf_append_byte(i64 %t29, i8 %t35)
+  %t37 = load i64, ptr %t19
+  %t38 = load i64, ptr %t2
+  %t39 = and i64 %t38, 63
+  %t40 = or i64 128, %t39
+  %t41 = and i64 %t40, 255
+  %t42 = trunc i64 %t41 to i8
+  %t43 = call i64 @up_strbuf_append_byte(i64 %t37, i8 %t42)
+  br label %endif_15
+else_14:
+  %t44 = load i64, ptr %t2
+  %t45 = icmp slt i64 %t44, 65536
+  br i1 %t45, label %then_16, label %else_17
+then_16:
+  %t46 = load i64, ptr %t19
   %t47 = load i64, ptr %t2
-  %t49 = and i64 6, 63
+  %t49 = and i64 12, 63
   %t48 = ashr i64 %t47, %t49
-  %t50 = and i64 %t48, 63
-  %t51 = or i64 128, %t50
-  %t52 = and i64 %t51, 255
-  %t53 = trunc i64 %t52 to i8
-  %t54 = call i64 @up_strbuf_append_byte(i64 %t46, i8 %t53)
-  %t55 = load i64, ptr %t11
-  %t56 = load i64, ptr %t2
-  %t57 = and i64 %t56, 63
-  %t58 = or i64 128, %t57
-  %t59 = and i64 %t58, 255
-  %t60 = trunc i64 %t59 to i8
-  %t61 = call i64 @up_strbuf_append_byte(i64 %t55, i8 %t60)
-  br label %endif_14
-else_13:
-  %t62 = load i64, ptr %t11
-  %t63 = load i64, ptr %t2
-  %t65 = and i64 18, 63
-  %t64 = ashr i64 %t63, %t65
-  %t66 = or i64 240, %t64
+  %t50 = or i64 224, %t48
+  %t51 = and i64 %t50, 255
+  %t52 = trunc i64 %t51 to i8
+  %t53 = call i64 @up_strbuf_append_byte(i64 %t46, i8 %t52)
+  %t54 = load i64, ptr %t19
+  %t55 = load i64, ptr %t2
+  %t57 = and i64 6, 63
+  %t56 = ashr i64 %t55, %t57
+  %t58 = and i64 %t56, 63
+  %t59 = or i64 128, %t58
+  %t60 = and i64 %t59, 255
+  %t61 = trunc i64 %t60 to i8
+  %t62 = call i64 @up_strbuf_append_byte(i64 %t54, i8 %t61)
+  %t63 = load i64, ptr %t19
+  %t64 = load i64, ptr %t2
+  %t65 = and i64 %t64, 63
+  %t66 = or i64 128, %t65
   %t67 = and i64 %t66, 255
   %t68 = trunc i64 %t67 to i8
-  %t69 = call i64 @up_strbuf_append_byte(i64 %t62, i8 %t68)
-  %t70 = load i64, ptr %t11
+  %t69 = call i64 @up_strbuf_append_byte(i64 %t63, i8 %t68)
+  br label %endif_18
+else_17:
+  %t70 = load i64, ptr %t19
   %t71 = load i64, ptr %t2
-  %t73 = and i64 12, 63
+  %t73 = and i64 18, 63
   %t72 = ashr i64 %t71, %t73
-  %t74 = and i64 %t72, 63
-  %t75 = or i64 128, %t74
-  %t76 = and i64 %t75, 255
-  %t77 = trunc i64 %t76 to i8
-  %t78 = call i64 @up_strbuf_append_byte(i64 %t70, i8 %t77)
-  %t79 = load i64, ptr %t11
-  %t80 = load i64, ptr %t2
-  %t82 = and i64 6, 63
-  %t81 = ashr i64 %t80, %t82
-  %t83 = and i64 %t81, 63
-  %t84 = or i64 128, %t83
-  %t85 = and i64 %t84, 255
-  %t86 = trunc i64 %t85 to i8
-  %t87 = call i64 @up_strbuf_append_byte(i64 %t79, i8 %t86)
-  %t88 = load i64, ptr %t11
-  %t89 = load i64, ptr %t2
-  %t90 = and i64 %t89, 63
-  %t91 = or i64 128, %t90
-  %t92 = and i64 %t91, 255
-  %t93 = trunc i64 %t92 to i8
-  %t94 = call i64 @up_strbuf_append_byte(i64 %t88, i8 %t93)
-  br label %endif_14
-endif_14:
-  br label %endif_11
-endif_11:
-  br label %endif_8
-endif_8:
-  %t95 = load i64, ptr %t11
-  %t96 = call ptr @up_strbuf_str(i64 %t95)
-  %t97 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t96, i32 %t97)
+  %t74 = or i64 240, %t72
+  %t75 = and i64 %t74, 255
+  %t76 = trunc i64 %t75 to i8
+  %t77 = call i64 @up_strbuf_append_byte(i64 %t70, i8 %t76)
+  %t78 = load i64, ptr %t19
+  %t79 = load i64, ptr %t2
+  %t81 = and i64 12, 63
+  %t80 = ashr i64 %t79, %t81
+  %t82 = and i64 %t80, 63
+  %t83 = or i64 128, %t82
+  %t84 = and i64 %t83, 255
+  %t85 = trunc i64 %t84 to i8
+  %t86 = call i64 @up_strbuf_append_byte(i64 %t78, i8 %t85)
+  %t87 = load i64, ptr %t19
+  %t88 = load i64, ptr %t2
+  %t90 = and i64 6, 63
+  %t89 = ashr i64 %t88, %t90
+  %t91 = and i64 %t89, 63
+  %t92 = or i64 128, %t91
+  %t93 = and i64 %t92, 255
+  %t94 = trunc i64 %t93 to i8
+  %t95 = call i64 @up_strbuf_append_byte(i64 %t87, i8 %t94)
+  %t96 = load i64, ptr %t19
+  %t97 = load i64, ptr %t2
+  %t98 = and i64 %t97, 63
+  %t99 = or i64 128, %t98
+  %t100 = and i64 %t99, 255
+  %t101 = trunc i64 %t100 to i8
+  %t102 = call i64 @up_strbuf_append_byte(i64 %t96, i8 %t101)
+  br label %endif_18
+endif_18:
+  br label %endif_15
+endif_15:
+  br label %endif_12
+endif_12:
+  %t103 = load i64, ptr %t19
+  %t104 = call ptr @up_strbuf_str(i64 %t103)
+  %t105 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t104, i32 %t105)
   call void @up_scope_exit(i32 %t1)
-  ret ptr %t96
+  ret ptr %t104
 }
 
 define internal i64 @up_strings_char_width(i64 %p0) nounwind inlinehint {
@@ -10235,12 +10531,12 @@ entry:
   %t38 = alloca i64
   %t39 = alloca i1
   %t40 = alloca i1
-  %t64 = alloca i64
-  %t65 = alloca i1
-  %t76 = alloca i1
-  %t77 = alloca i1
-  %t101 = alloca ptr
-  %t102 = alloca i1
+  %t68 = alloca i64
+  %t69 = alloca i1
+  %t80 = alloca i1
+  %t81 = alloca i1
+  %t107 = alloca ptr
+  %t108 = alloca i1
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -10336,124 +10632,140 @@ send_18:
   %t53 = load i1, ptr %t39
   br i1 %t53, label %wbody_13, label %wend_14
 wbody_13:
-  %t54 = load i64, ptr %t38
-  %t55 = mul i64 %t54, 10
-  %t56 = load %UpSpan, ptr %t14
-  %t57 = load i64, ptr %t15
-  %t58 = call i64 @up_span_byte_at(%UpSpan %t56, i64 %t57, i32 386, i32 1)
-  %t59 = sub i64 %t58, 48
-  %t60 = add i64 %t55, %t59
-  store i64 %t60, ptr %t38
-  %t61 = load i64, ptr %t15
-  %t62 = add i64 %t61, 1
-  store i64 %t62, ptr %t15
+  %t54 = call i32 @up_scope_enter()
+  %t55 = load i64, ptr %t38
+  %t56 = mul i64 %t55, 10
+  %t57 = load %UpSpan, ptr %t14
+  %t58 = load i64, ptr %t15
+  %t59 = call i64 @up_span_byte_at(%UpSpan %t57, i64 %t58, i32 386, i32 1)
+  %t60 = sub i64 %t59, 48
+  %t61 = add i64 %t56, %t60
+  store i64 %t61, ptr %t38
+  %t62 = load i64, ptr %t38
+  %t63 = icmp sgt i64 %t62, 1048576
+  br i1 %t63, label %then_19, label %endif_21
+then_19:
+  %t64 = call i32 @up_scope_enter()
+  call void @up_throw_code_msg(i64 -1, ptr @.us_rt_str_core.12, i32 388, i32 1)
+  unreachable
+endif_21:
+  %t65 = load i64, ptr %t15
+  %t66 = add i64 %t65, 1
+  store i64 %t66, ptr %t15
+  call void @up_scope_exit(i32 %t54)
   br label %wcond_12
 wend_14:
-  %t63 = sub i64 0, 1
-  store i64 %t63, ptr %t64
-  %t66 = load i64, ptr %t15
-  %t67 = load i64, ptr %t6
-  %t68 = icmp slt i64 %t66, %t67
-  store i1 %t68, ptr %t65
-  br i1 %t68, label %srhs_19, label %send_20
-srhs_19:
-  %t69 = load %UpSpan, ptr %t14
+  %t67 = sub i64 0, 1
+  store i64 %t67, ptr %t68
   %t70 = load i64, ptr %t15
-  %t71 = call i64 @up_span_byte_at(%UpSpan %t69, i64 %t70, i32 390, i32 1)
-  %t72 = icmp eq i64 %t71, 46
-  store i1 %t72, ptr %t65
-  br label %send_20
-send_20:
-  %t73 = load i1, ptr %t65
-  br i1 %t73, label %then_21, label %endif_23
-then_21:
+  %t71 = load i64, ptr %t6
+  %t72 = icmp slt i64 %t70, %t71
+  store i1 %t72, ptr %t69
+  br i1 %t72, label %srhs_22, label %send_23
+srhs_22:
+  %t73 = load %UpSpan, ptr %t14
   %t74 = load i64, ptr %t15
-  %t75 = add i64 %t74, 1
-  store i64 %t75, ptr %t15
-  store i64 0, ptr %t64
-  br label %wcond_24
-wcond_24:
+  %t75 = call i64 @up_span_byte_at(%UpSpan %t73, i64 %t74, i32 393, i32 1)
+  %t76 = icmp eq i64 %t75, 46
+  store i1 %t76, ptr %t69
+  br label %send_23
+send_23:
+  %t77 = load i1, ptr %t69
+  br i1 %t77, label %then_24, label %endif_26
+then_24:
   %t78 = load i64, ptr %t15
-  %t79 = load i64, ptr %t6
-  %t80 = icmp slt i64 %t78, %t79
-  store i1 %t80, ptr %t77
-  br i1 %t80, label %srhs_27, label %send_28
-srhs_27:
-  %t81 = load %UpSpan, ptr %t14
+  %t79 = add i64 %t78, 1
+  store i64 %t79, ptr %t15
+  store i64 0, ptr %t68
+  br label %wcond_27
+wcond_27:
   %t82 = load i64, ptr %t15
-  %t83 = call i64 @up_span_byte_at(%UpSpan %t81, i64 %t82, i32 393, i32 1)
-  %t84 = icmp sge i64 %t83, 48
-  store i1 %t84, ptr %t77
-  br label %send_28
-send_28:
-  %t85 = load i1, ptr %t77
-  store i1 %t85, ptr %t76
-  br i1 %t85, label %srhs_29, label %send_30
-srhs_29:
-  %t86 = load %UpSpan, ptr %t14
-  %t87 = load i64, ptr %t15
-  %t88 = call i64 @up_span_byte_at(%UpSpan %t86, i64 %t87, i32 393, i32 1)
-  %t89 = icmp sle i64 %t88, 57
-  store i1 %t89, ptr %t76
-  br label %send_30
-send_30:
-  %t90 = load i1, ptr %t76
-  br i1 %t90, label %wbody_25, label %wend_26
-wbody_25:
-  %t91 = load i64, ptr %t64
-  %t92 = mul i64 %t91, 10
-  %t93 = load %UpSpan, ptr %t14
-  %t94 = load i64, ptr %t15
-  %t95 = call i64 @up_span_byte_at(%UpSpan %t93, i64 %t94, i32 394, i32 1)
-  %t96 = sub i64 %t95, 48
-  %t97 = add i64 %t92, %t96
-  store i64 %t97, ptr %t64
-  %t98 = load i64, ptr %t15
-  %t99 = add i64 %t98, 1
-  store i64 %t99, ptr %t15
-  br label %wcond_24
-wend_26:
-  br label %endif_23
-endif_23:
-  %t100 = load ptr, ptr %t2
+  %t83 = load i64, ptr %t6
+  %t84 = icmp slt i64 %t82, %t83
+  store i1 %t84, ptr %t81
+  br i1 %t84, label %srhs_30, label %send_31
+srhs_30:
+  %t85 = load %UpSpan, ptr %t14
+  %t86 = load i64, ptr %t15
+  %t87 = call i64 @up_span_byte_at(%UpSpan %t85, i64 %t86, i32 396, i32 1)
+  %t88 = icmp sge i64 %t87, 48
+  store i1 %t88, ptr %t81
+  br label %send_31
+send_31:
+  %t89 = load i1, ptr %t81
+  store i1 %t89, ptr %t80
+  br i1 %t89, label %srhs_32, label %send_33
+srhs_32:
+  %t90 = load %UpSpan, ptr %t14
+  %t91 = load i64, ptr %t15
+  %t92 = call i64 @up_span_byte_at(%UpSpan %t90, i64 %t91, i32 396, i32 1)
+  %t93 = icmp sle i64 %t92, 57
+  store i1 %t93, ptr %t80
+  br label %send_33
+send_33:
+  %t94 = load i1, ptr %t80
+  br i1 %t94, label %wbody_28, label %wend_29
+wbody_28:
+  %t95 = load i64, ptr %t68
+  %t96 = icmp slt i64 %t95, 1048576
+  br i1 %t96, label %then_34, label %endif_36
+then_34:
+  %t97 = load i64, ptr %t68
+  %t98 = mul i64 %t97, 10
+  %t99 = load %UpSpan, ptr %t14
+  %t100 = load i64, ptr %t15
+  %t101 = call i64 @up_span_byte_at(%UpSpan %t99, i64 %t100, i32 398, i32 1)
+  %t102 = sub i64 %t101, 48
+  %t103 = add i64 %t98, %t102
+  store i64 %t103, ptr %t68
+  br label %endif_36
+endif_36:
+  %t104 = load i64, ptr %t15
+  %t105 = add i64 %t104, 1
+  store i64 %t105, ptr %t15
+  br label %wcond_27
+wend_29:
+  br label %endif_26
+endif_26:
+  %t106 = load ptr, ptr %t2
   store ptr null, ptr %t2
-  call void @up_str_promote(ptr %t100, i32 %t1)
-  store ptr %t100, ptr %t101
-  %t103 = load i64, ptr %t64
-  %t104 = icmp sge i64 %t103, 0
-  store i1 %t104, ptr %t102
-  br i1 %t104, label %srhs_31, label %send_32
-srhs_31:
-  %t105 = load i64, ptr %t64
-  %t106 = load ptr, ptr %t101
-  %t107 = call i64 @up_str_len(ptr %t106)
-  %t108 = icmp slt i64 %t105, %t107
-  store i1 %t108, ptr %t102
-  br label %send_32
-send_32:
-  %t109 = load i1, ptr %t102
-  br i1 %t109, label %then_33, label %endif_35
-then_33:
-  %t110 = call i32 @up_scope_enter()
-  %t111 = load ptr, ptr %t101
-  %t112 = load i64, ptr %t64
-  %t113 = call ptr @up_str_slice(ptr %t111, i64 0, i64 %t112)
-  %t114 = load ptr, ptr %t101
-  %t115 = call ptr @up_str_overwrite(ptr %t114, ptr %t113, i32 %t1, i1 0)
-  store ptr %t115, ptr %t101
-  call void @up_scope_exit(i32 %t110)
-  br label %endif_35
-endif_35:
-  %t116 = load ptr, ptr %t101
-  store ptr null, ptr %t101
-  %t117 = load i64, ptr %t16
-  %t118 = load i64, ptr %t17
-  %t119 = load i64, ptr %t38
-  %t120 = call ptr @up_rt_str_core_rtFmtApplyAlign(ptr %t116, i64 %t117, i64 %t118, i64 %t119)
-  %t121 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t120, i32 %t121)
+  call void @up_str_promote(ptr %t106, i32 %t1)
+  store ptr %t106, ptr %t107
+  %t109 = load i64, ptr %t68
+  %t110 = icmp sge i64 %t109, 0
+  store i1 %t110, ptr %t108
+  br i1 %t110, label %srhs_37, label %send_38
+srhs_37:
+  %t111 = load i64, ptr %t68
+  %t112 = load ptr, ptr %t107
+  %t113 = call i64 @up_str_len(ptr %t112)
+  %t114 = icmp slt i64 %t111, %t113
+  store i1 %t114, ptr %t108
+  br label %send_38
+send_38:
+  %t115 = load i1, ptr %t108
+  br i1 %t115, label %then_39, label %endif_41
+then_39:
+  %t116 = call i32 @up_scope_enter()
+  %t117 = load ptr, ptr %t107
+  %t118 = load i64, ptr %t68
+  %t119 = call ptr @up_str_slice(ptr %t117, i64 0, i64 %t118)
+  %t120 = load ptr, ptr %t107
+  %t121 = call ptr @up_str_overwrite(ptr %t120, ptr %t119, i32 %t1, i1 0)
+  store ptr %t121, ptr %t107
+  call void @up_scope_exit(i32 %t116)
+  br label %endif_41
+endif_41:
+  %t122 = load ptr, ptr %t107
+  store ptr null, ptr %t107
+  %t123 = load i64, ptr %t16
+  %t124 = load i64, ptr %t17
+  %t125 = load i64, ptr %t38
+  %t126 = call ptr @up_rt_str_core_rtFmtApplyAlign(ptr %t122, i64 %t123, i64 %t124, i64 %t125)
+  %t127 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t126, i32 %t127)
   call void @up_scope_exit(i32 %t1)
-  ret ptr %t120
+  ret ptr %t126
 }
 
 define internal ptr @up_format_spec_int(i64 %p0, i1 %p1, ptr %p2) {
@@ -10478,29 +10790,29 @@ entry:
   %t97 = alloca i64
   %t98 = alloca i1
   %t99 = alloca i1
-  %t122 = alloca i1
-  %t123 = alloca i1
-  %t135 = alloca i64
-  %t136 = alloca i1
-  %t147 = alloca i1
-  %t148 = alloca i1
-  %t171 = alloca i64
-  %t178 = alloca i1
-  %t179 = alloca i1
-  %t180 = alloca i1
-  %t195 = alloca double
-  %t203 = alloca i1
+  %t126 = alloca i1
+  %t127 = alloca i1
+  %t139 = alloca i64
+  %t140 = alloca i1
+  %t151 = alloca i1
+  %t152 = alloca i1
+  %t177 = alloca i64
+  %t184 = alloca i1
+  %t185 = alloca i1
+  %t186 = alloca i1
+  %t201 = alloca double
   %t209 = alloca i1
-  %t211 = alloca i64
-  %t215 = alloca ptr
-  %t255 = alloca ptr
-  %t297 = alloca i1
-  %t298 = alloca i1
-  %t319 = alloca i64
-  %t321 = alloca i64
-  %t326 = alloca i64
+  %t215 = alloca i1
+  %t217 = alloca i64
+  %t221 = alloca ptr
+  %t261 = alloca ptr
+  %t303 = alloca i1
+  %t304 = alloca i1
+  %t325 = alloca i64
   %t327 = alloca i64
-  %t347 = alloca ptr
+  %t332 = alloca i64
+  %t333 = alloca i64
+  %t353 = alloca ptr
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -10535,7 +10847,7 @@ endif_6:
 endif_3:
   %t19 = load ptr, ptr %t4
   %t20 = load i64, ptr %t7
-  %t21 = call %UpSpan @up_str_read_n(ptr %t19, i64 0, i64 %t20, i32 413, i32 1)
+  %t21 = call %UpSpan @up_str_read_n(ptr %t19, i64 0, i64 %t20, i32 418, i32 1)
   store %UpSpan %t21, ptr %t22
   store i64 0, ptr %t23
   store i64 32, ptr %t24
@@ -10546,7 +10858,7 @@ endif_3:
   br i1 %t28, label %srhs_7, label %send_8
 srhs_7:
   %t29 = load %UpSpan, ptr %t22
-  %t30 = call i64 @up_span_byte_at(%UpSpan %t29, i64 1, i32 417, i32 1)
+  %t30 = call i64 @up_span_byte_at(%UpSpan %t29, i64 1, i32 422, i32 1)
   %t31 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t30)
   %t32 = icmp ne i64 %t31, 0
   store i1 %t32, ptr %t26
@@ -10556,23 +10868,23 @@ send_8:
   br i1 %t33, label %then_9, label %else_10
 then_9:
   %t34 = load %UpSpan, ptr %t22
-  %t35 = call i64 @up_span_byte_at(%UpSpan %t34, i64 0, i32 418, i32 1)
+  %t35 = call i64 @up_span_byte_at(%UpSpan %t34, i64 0, i32 423, i32 1)
   store i64 %t35, ptr %t24
   %t36 = load %UpSpan, ptr %t22
-  %t37 = call i64 @up_span_byte_at(%UpSpan %t36, i64 1, i32 419, i32 1)
+  %t37 = call i64 @up_span_byte_at(%UpSpan %t36, i64 1, i32 424, i32 1)
   %t38 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t37)
   store i64 %t38, ptr %t25
   store i64 2, ptr %t23
   br label %endif_11
 else_10:
   %t39 = load %UpSpan, ptr %t22
-  %t40 = call i64 @up_span_byte_at(%UpSpan %t39, i64 0, i32 421, i32 1)
+  %t40 = call i64 @up_span_byte_at(%UpSpan %t39, i64 0, i32 426, i32 1)
   %t41 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t40)
   %t42 = icmp ne i64 %t41, 0
   br i1 %t42, label %then_12, label %endif_14
 then_12:
   %t43 = load %UpSpan, ptr %t22
-  %t44 = call i64 @up_span_byte_at(%UpSpan %t43, i64 0, i32 422, i32 1)
+  %t44 = call i64 @up_span_byte_at(%UpSpan %t43, i64 0, i32 427, i32 1)
   %t45 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t44)
   store i64 %t45, ptr %t25
   store i64 1, ptr %t23
@@ -10589,14 +10901,14 @@ endif_11:
 srhs_15:
   %t53 = load %UpSpan, ptr %t22
   %t54 = load i64, ptr %t23
-  %t55 = call i64 @up_span_byte_at(%UpSpan %t53, i64 %t54, i32 426, i32 1)
+  %t55 = call i64 @up_span_byte_at(%UpSpan %t53, i64 %t54, i32 431, i32 1)
   %t56 = icmp eq i64 %t55, 43
   store i1 %t56, ptr %t52
   br i1 %t56, label %send_18, label %srhs_17
 srhs_17:
   %t57 = load %UpSpan, ptr %t22
   %t58 = load i64, ptr %t23
-  %t59 = call i64 @up_span_byte_at(%UpSpan %t57, i64 %t58, i32 426, i32 1)
+  %t59 = call i64 @up_span_byte_at(%UpSpan %t57, i64 %t58, i32 431, i32 1)
   %t60 = icmp eq i64 %t59, 45
   store i1 %t60, ptr %t52
   br label %send_18
@@ -10607,7 +10919,7 @@ send_18:
 srhs_19:
   %t62 = load %UpSpan, ptr %t22
   %t63 = load i64, ptr %t23
-  %t64 = call i64 @up_span_byte_at(%UpSpan %t62, i64 %t63, i32 426, i32 1)
+  %t64 = call i64 @up_span_byte_at(%UpSpan %t62, i64 %t63, i32 431, i32 1)
   %t65 = icmp eq i64 %t64, 32
   store i1 %t65, ptr %t51
   br label %send_20
@@ -10621,7 +10933,7 @@ send_16:
 then_21:
   %t68 = load %UpSpan, ptr %t22
   %t69 = load i64, ptr %t23
-  %t70 = call i64 @up_span_byte_at(%UpSpan %t68, i64 %t69, i32 427, i32 1)
+  %t70 = call i64 @up_span_byte_at(%UpSpan %t68, i64 %t69, i32 432, i32 1)
   store i64 %t70, ptr %t46
   %t71 = load i64, ptr %t23
   %t72 = add i64 %t71, 1
@@ -10637,7 +10949,7 @@ endif_23:
 srhs_24:
   %t78 = load %UpSpan, ptr %t22
   %t79 = load i64, ptr %t23
-  %t80 = call i64 @up_span_byte_at(%UpSpan %t78, i64 %t79, i32 431, i32 1)
+  %t80 = call i64 @up_span_byte_at(%UpSpan %t78, i64 %t79, i32 436, i32 1)
   %t81 = icmp eq i64 %t80, 35
   store i1 %t81, ptr %t74
   br label %send_25
@@ -10660,7 +10972,7 @@ endif_28:
 srhs_29:
   %t90 = load %UpSpan, ptr %t22
   %t91 = load i64, ptr %t23
-  %t92 = call i64 @up_span_byte_at(%UpSpan %t90, i64 %t91, i32 436, i32 1)
+  %t92 = call i64 @up_span_byte_at(%UpSpan %t90, i64 %t91, i32 441, i32 1)
   %t93 = icmp eq i64 %t92, 48
   store i1 %t93, ptr %t86
   br label %send_30
@@ -10685,7 +10997,7 @@ wcond_34:
 srhs_37:
   %t103 = load %UpSpan, ptr %t22
   %t104 = load i64, ptr %t23
-  %t105 = call i64 @up_span_byte_at(%UpSpan %t103, i64 %t104, i32 441, i32 1)
+  %t105 = call i64 @up_span_byte_at(%UpSpan %t103, i64 %t104, i32 446, i32 1)
   %t106 = icmp sge i64 %t105, 48
   store i1 %t106, ptr %t99
   br label %send_38
@@ -10696,7 +11008,7 @@ send_38:
 srhs_39:
   %t108 = load %UpSpan, ptr %t22
   %t109 = load i64, ptr %t23
-  %t110 = call i64 @up_span_byte_at(%UpSpan %t108, i64 %t109, i32 441, i32 1)
+  %t110 = call i64 @up_span_byte_at(%UpSpan %t108, i64 %t109, i32 446, i32 1)
   %t111 = icmp sle i64 %t110, 57
   store i1 %t111, ptr %t98
   br label %send_40
@@ -10704,464 +11016,480 @@ send_40:
   %t112 = load i1, ptr %t98
   br i1 %t112, label %wbody_35, label %wend_36
 wbody_35:
-  %t113 = load i64, ptr %t97
-  %t114 = mul i64 %t113, 10
-  %t115 = load %UpSpan, ptr %t22
-  %t116 = load i64, ptr %t23
-  %t117 = call i64 @up_span_byte_at(%UpSpan %t115, i64 %t116, i32 442, i32 1)
-  %t118 = sub i64 %t117, 48
-  %t119 = add i64 %t114, %t118
-  store i64 %t119, ptr %t97
-  %t120 = load i64, ptr %t23
-  %t121 = add i64 %t120, 1
-  store i64 %t121, ptr %t23
+  %t113 = call i32 @up_scope_enter()
+  %t114 = load i64, ptr %t97
+  %t115 = mul i64 %t114, 10
+  %t116 = load %UpSpan, ptr %t22
+  %t117 = load i64, ptr %t23
+  %t118 = call i64 @up_span_byte_at(%UpSpan %t116, i64 %t117, i32 447, i32 1)
+  %t119 = sub i64 %t118, 48
+  %t120 = add i64 %t115, %t119
+  store i64 %t120, ptr %t97
+  %t121 = load i64, ptr %t97
+  %t122 = icmp sgt i64 %t121, 1048576
+  br i1 %t122, label %then_41, label %endif_43
+then_41:
+  %t123 = call i32 @up_scope_enter()
+  call void @up_throw_code_msg(i64 -1, ptr @.us_rt_str_core.13, i32 449, i32 1)
+  unreachable
+endif_43:
+  %t124 = load i64, ptr %t23
+  %t125 = add i64 %t124, 1
+  store i64 %t125, ptr %t23
+  call void @up_scope_exit(i32 %t113)
   br label %wcond_34
 wend_36:
-  store i1 false, ptr %t122
-  %t124 = load i64, ptr %t23
-  %t125 = load i64, ptr %t7
-  %t126 = icmp slt i64 %t124, %t125
-  store i1 %t126, ptr %t123
-  br i1 %t126, label %srhs_41, label %send_42
-srhs_41:
-  %t127 = load %UpSpan, ptr %t22
+  store i1 false, ptr %t126
   %t128 = load i64, ptr %t23
-  %t129 = call i64 @up_span_byte_at(%UpSpan %t127, i64 %t128, i32 446, i32 1)
-  %t130 = icmp eq i64 %t129, 44
-  store i1 %t130, ptr %t123
-  br label %send_42
-send_42:
-  %t131 = load i1, ptr %t123
-  br i1 %t131, label %then_43, label %endif_45
-then_43:
-  store i1 true, ptr %t122
+  %t129 = load i64, ptr %t7
+  %t130 = icmp slt i64 %t128, %t129
+  store i1 %t130, ptr %t127
+  br i1 %t130, label %srhs_44, label %send_45
+srhs_44:
+  %t131 = load %UpSpan, ptr %t22
   %t132 = load i64, ptr %t23
-  %t133 = add i64 %t132, 1
-  store i64 %t133, ptr %t23
-  br label %endif_45
-endif_45:
-  %t134 = sub i64 0, 1
-  store i64 %t134, ptr %t135
-  %t137 = load i64, ptr %t23
-  %t138 = load i64, ptr %t7
-  %t139 = icmp slt i64 %t137, %t138
-  store i1 %t139, ptr %t136
-  br i1 %t139, label %srhs_46, label %send_47
-srhs_46:
-  %t140 = load %UpSpan, ptr %t22
+  %t133 = call i64 @up_span_byte_at(%UpSpan %t131, i64 %t132, i32 454, i32 1)
+  %t134 = icmp eq i64 %t133, 44
+  store i1 %t134, ptr %t127
+  br label %send_45
+send_45:
+  %t135 = load i1, ptr %t127
+  br i1 %t135, label %then_46, label %endif_48
+then_46:
+  store i1 true, ptr %t126
+  %t136 = load i64, ptr %t23
+  %t137 = add i64 %t136, 1
+  store i64 %t137, ptr %t23
+  br label %endif_48
+endif_48:
+  %t138 = sub i64 0, 1
+  store i64 %t138, ptr %t139
   %t141 = load i64, ptr %t23
-  %t142 = call i64 @up_span_byte_at(%UpSpan %t140, i64 %t141, i32 451, i32 1)
-  %t143 = icmp eq i64 %t142, 46
-  store i1 %t143, ptr %t136
-  br label %send_47
-send_47:
-  %t144 = load i1, ptr %t136
-  br i1 %t144, label %then_48, label %endif_50
-then_48:
+  %t142 = load i64, ptr %t7
+  %t143 = icmp slt i64 %t141, %t142
+  store i1 %t143, ptr %t140
+  br i1 %t143, label %srhs_49, label %send_50
+srhs_49:
+  %t144 = load %UpSpan, ptr %t22
   %t145 = load i64, ptr %t23
-  %t146 = add i64 %t145, 1
-  store i64 %t146, ptr %t23
-  store i64 0, ptr %t135
-  br label %wcond_51
-wcond_51:
+  %t146 = call i64 @up_span_byte_at(%UpSpan %t144, i64 %t145, i32 459, i32 1)
+  %t147 = icmp eq i64 %t146, 46
+  store i1 %t147, ptr %t140
+  br label %send_50
+send_50:
+  %t148 = load i1, ptr %t140
+  br i1 %t148, label %then_51, label %endif_53
+then_51:
   %t149 = load i64, ptr %t23
-  %t150 = load i64, ptr %t7
-  %t151 = icmp slt i64 %t149, %t150
-  store i1 %t151, ptr %t148
-  br i1 %t151, label %srhs_54, label %send_55
-srhs_54:
-  %t152 = load %UpSpan, ptr %t22
+  %t150 = add i64 %t149, 1
+  store i64 %t150, ptr %t23
+  store i64 0, ptr %t139
+  br label %wcond_54
+wcond_54:
   %t153 = load i64, ptr %t23
-  %t154 = call i64 @up_span_byte_at(%UpSpan %t152, i64 %t153, i32 454, i32 1)
-  %t155 = icmp sge i64 %t154, 48
-  store i1 %t155, ptr %t148
-  br label %send_55
-send_55:
-  %t156 = load i1, ptr %t148
-  store i1 %t156, ptr %t147
-  br i1 %t156, label %srhs_56, label %send_57
-srhs_56:
-  %t157 = load %UpSpan, ptr %t22
-  %t158 = load i64, ptr %t23
-  %t159 = call i64 @up_span_byte_at(%UpSpan %t157, i64 %t158, i32 454, i32 1)
-  %t160 = icmp sle i64 %t159, 57
-  store i1 %t160, ptr %t147
-  br label %send_57
-send_57:
-  %t161 = load i1, ptr %t147
-  br i1 %t161, label %wbody_52, label %wend_53
-wbody_52:
-  %t162 = load i64, ptr %t135
-  %t163 = mul i64 %t162, 10
-  %t164 = load %UpSpan, ptr %t22
-  %t165 = load i64, ptr %t23
-  %t166 = call i64 @up_span_byte_at(%UpSpan %t164, i64 %t165, i32 455, i32 1)
-  %t167 = sub i64 %t166, 48
-  %t168 = add i64 %t163, %t167
-  store i64 %t168, ptr %t135
-  %t169 = load i64, ptr %t23
-  %t170 = add i64 %t169, 1
-  store i64 %t170, ptr %t23
-  br label %wcond_51
-wend_53:
-  br label %endif_50
-endif_50:
-  store i64 0, ptr %t171
-  %t172 = load i64, ptr %t23
-  %t173 = load i64, ptr %t7
-  %t174 = icmp slt i64 %t172, %t173
-  br i1 %t174, label %then_58, label %endif_60
-then_58:
-  %t175 = load %UpSpan, ptr %t22
-  %t176 = load i64, ptr %t23
-  %t177 = call i64 @up_span_byte_at(%UpSpan %t175, i64 %t176, i32 460, i32 1)
-  store i64 %t177, ptr %t171
-  br label %endif_60
-endif_60:
-  %t181 = load i64, ptr %t171
-  %t182 = icmp eq i64 %t181, 102
-  store i1 %t182, ptr %t180
-  br i1 %t182, label %send_62, label %srhs_61
-srhs_61:
-  %t183 = load i64, ptr %t171
-  %t184 = icmp eq i64 %t183, 70
-  store i1 %t184, ptr %t180
-  br label %send_62
-send_62:
-  %t185 = load i1, ptr %t180
-  store i1 %t185, ptr %t179
-  br i1 %t185, label %send_64, label %srhs_63
-srhs_63:
-  %t186 = load i64, ptr %t171
-  %t187 = icmp eq i64 %t186, 101
-  store i1 %t187, ptr %t179
-  br label %send_64
-send_64:
-  %t188 = load i1, ptr %t179
-  store i1 %t188, ptr %t178
-  br i1 %t188, label %send_66, label %srhs_65
-srhs_65:
-  %t189 = load i64, ptr %t171
-  %t190 = icmp eq i64 %t189, 69
-  store i1 %t190, ptr %t178
-  br label %send_66
-send_66:
-  %t191 = load i1, ptr %t178
-  br i1 %t191, label %then_67, label %endif_69
-then_67:
-  %t192 = call i32 @up_scope_enter()
-  %t193 = load i64, ptr %t2
-  %t194 = sitofp i64 %t193 to double
-  store double %t194, ptr %t195
-  %t196 = load i1, ptr %t3
-  br i1 %t196, label %then_70, label %endif_72
-then_70:
-  %t197 = load i64, ptr %t2
-  %t198 = uitofp i64 %t197 to double
-  store double %t198, ptr %t195
-  br label %endif_72
-endif_72:
-  %t199 = load double, ptr %t195
-  %t200 = load ptr, ptr %t4
-  call void @up_str_mark_shared(ptr %t200)
-  %t201 = call ptr @up_format_spec_float(double %t199, ptr %t200)
-  %t202 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t201, i32 %t202)
+  %t154 = load i64, ptr %t7
+  %t155 = icmp slt i64 %t153, %t154
+  store i1 %t155, ptr %t152
+  br i1 %t155, label %srhs_57, label %send_58
+srhs_57:
+  %t156 = load %UpSpan, ptr %t22
+  %t157 = load i64, ptr %t23
+  %t158 = call i64 @up_span_byte_at(%UpSpan %t156, i64 %t157, i32 462, i32 1)
+  %t159 = icmp sge i64 %t158, 48
+  store i1 %t159, ptr %t152
+  br label %send_58
+send_58:
+  %t160 = load i1, ptr %t152
+  store i1 %t160, ptr %t151
+  br i1 %t160, label %srhs_59, label %send_60
+srhs_59:
+  %t161 = load %UpSpan, ptr %t22
+  %t162 = load i64, ptr %t23
+  %t163 = call i64 @up_span_byte_at(%UpSpan %t161, i64 %t162, i32 462, i32 1)
+  %t164 = icmp sle i64 %t163, 57
+  store i1 %t164, ptr %t151
+  br label %send_60
+send_60:
+  %t165 = load i1, ptr %t151
+  br i1 %t165, label %wbody_55, label %wend_56
+wbody_55:
+  %t166 = load i64, ptr %t139
+  %t167 = icmp slt i64 %t166, 1024
+  br i1 %t167, label %then_61, label %endif_63
+then_61:
+  %t168 = load i64, ptr %t139
+  %t169 = mul i64 %t168, 10
+  %t170 = load %UpSpan, ptr %t22
+  %t171 = load i64, ptr %t23
+  %t172 = call i64 @up_span_byte_at(%UpSpan %t170, i64 %t171, i32 464, i32 1)
+  %t173 = sub i64 %t172, 48
+  %t174 = add i64 %t169, %t173
+  store i64 %t174, ptr %t139
+  br label %endif_63
+endif_63:
+  %t175 = load i64, ptr %t23
+  %t176 = add i64 %t175, 1
+  store i64 %t176, ptr %t23
+  br label %wcond_54
+wend_56:
+  br label %endif_53
+endif_53:
+  store i64 0, ptr %t177
+  %t178 = load i64, ptr %t23
+  %t179 = load i64, ptr %t7
+  %t180 = icmp slt i64 %t178, %t179
+  br i1 %t180, label %then_64, label %endif_66
+then_64:
+  %t181 = load %UpSpan, ptr %t22
+  %t182 = load i64, ptr %t23
+  %t183 = call i64 @up_span_byte_at(%UpSpan %t181, i64 %t182, i32 470, i32 1)
+  store i64 %t183, ptr %t177
+  br label %endif_66
+endif_66:
+  %t187 = load i64, ptr %t177
+  %t188 = icmp eq i64 %t187, 102
+  store i1 %t188, ptr %t186
+  br i1 %t188, label %send_68, label %srhs_67
+srhs_67:
+  %t189 = load i64, ptr %t177
+  %t190 = icmp eq i64 %t189, 70
+  store i1 %t190, ptr %t186
+  br label %send_68
+send_68:
+  %t191 = load i1, ptr %t186
+  store i1 %t191, ptr %t185
+  br i1 %t191, label %send_70, label %srhs_69
+srhs_69:
+  %t192 = load i64, ptr %t177
+  %t193 = icmp eq i64 %t192, 101
+  store i1 %t193, ptr %t185
+  br label %send_70
+send_70:
+  %t194 = load i1, ptr %t185
+  store i1 %t194, ptr %t184
+  br i1 %t194, label %send_72, label %srhs_71
+srhs_71:
+  %t195 = load i64, ptr %t177
+  %t196 = icmp eq i64 %t195, 69
+  store i1 %t196, ptr %t184
+  br label %send_72
+send_72:
+  %t197 = load i1, ptr %t184
+  br i1 %t197, label %then_73, label %endif_75
+then_73:
+  %t198 = call i32 @up_scope_enter()
+  %t199 = load i64, ptr %t2
+  %t200 = sitofp i64 %t199 to double
+  store double %t200, ptr %t201
+  %t202 = load i1, ptr %t3
+  br i1 %t202, label %then_76, label %endif_78
+then_76:
+  %t203 = load i64, ptr %t2
+  %t204 = uitofp i64 %t203 to double
+  store double %t204, ptr %t201
+  br label %endif_78
+endif_78:
+  %t205 = load double, ptr %t201
+  %t206 = load ptr, ptr %t4
+  call void @up_str_mark_shared(ptr %t206)
+  %t207 = call ptr @up_format_spec_float(double %t205, ptr %t206)
+  %t208 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t207, i32 %t208)
   call void @up_scope_exit(i32 %t1)
-  ret ptr %t201
-endif_69:
-  %t204 = load i1, ptr %t3
-  %t205 = xor i1 %t204, true
-  store i1 %t205, ptr %t203
-  br i1 %t205, label %srhs_73, label %send_74
-srhs_73:
-  %t206 = load i64, ptr %t2
-  %t207 = icmp slt i64 %t206, 0
-  store i1 %t207, ptr %t203
-  br label %send_74
-send_74:
-  %t208 = load i1, ptr %t203
-  store i1 %t208, ptr %t209
-  %t210 = load i64, ptr %t2
-  store i64 %t210, ptr %t211
-  %t212 = load i1, ptr %t209
-  br i1 %t212, label %then_75, label %endif_77
-then_75:
-  %t213 = load i64, ptr %t2
-  %t214 = sub i64 0, %t213
-  store i64 %t214, ptr %t211
-  br label %endif_77
-endif_77:
-  store ptr @.us_rt_str_core.12, ptr %t215
-  %t216 = load i64, ptr %t171
-  %t217 = icmp eq i64 %t216, 98
-  br i1 %t217, label %then_78, label %else_79
-then_78:
-  %t218 = call i32 @up_scope_enter()
-  %t219 = load i64, ptr %t211
-  %t220 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t219, i64 2, i1 false)
-  %t221 = load ptr, ptr %t215
-  %t222 = call ptr @up_str_overwrite(ptr %t221, ptr %t220, i32 %t1, i1 1)
-  store ptr %t222, ptr %t215
-  call void @up_scope_exit(i32 %t218)
-  br label %endif_80
-else_79:
-  %t223 = load i64, ptr %t171
-  %t224 = icmp eq i64 %t223, 111
-  br i1 %t224, label %then_81, label %else_82
+  ret ptr %t207
+endif_75:
+  %t210 = load i1, ptr %t3
+  %t211 = xor i1 %t210, true
+  store i1 %t211, ptr %t209
+  br i1 %t211, label %srhs_79, label %send_80
+srhs_79:
+  %t212 = load i64, ptr %t2
+  %t213 = icmp slt i64 %t212, 0
+  store i1 %t213, ptr %t209
+  br label %send_80
+send_80:
+  %t214 = load i1, ptr %t209
+  store i1 %t214, ptr %t215
+  %t216 = load i64, ptr %t2
+  store i64 %t216, ptr %t217
+  %t218 = load i1, ptr %t215
+  br i1 %t218, label %then_81, label %endif_83
 then_81:
-  %t225 = call i32 @up_scope_enter()
-  %t226 = load i64, ptr %t211
-  %t227 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t226, i64 8, i1 false)
-  %t228 = load ptr, ptr %t215
-  %t229 = call ptr @up_str_overwrite(ptr %t228, ptr %t227, i32 %t1, i1 1)
-  store ptr %t229, ptr %t215
-  call void @up_scope_exit(i32 %t225)
+  %t219 = load i64, ptr %t2
+  %t220 = sub i64 0, %t219
+  store i64 %t220, ptr %t217
   br label %endif_83
-else_82:
-  %t230 = load i64, ptr %t171
-  %t231 = icmp eq i64 %t230, 120
-  br i1 %t231, label %then_84, label %else_85
+endif_83:
+  store ptr @.us_rt_str_core.14, ptr %t221
+  %t222 = load i64, ptr %t177
+  %t223 = icmp eq i64 %t222, 98
+  br i1 %t223, label %then_84, label %else_85
 then_84:
-  %t232 = call i32 @up_scope_enter()
-  %t233 = load i64, ptr %t211
-  %t234 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t233, i64 16, i1 false)
-  %t235 = load ptr, ptr %t215
-  %t236 = call ptr @up_str_overwrite(ptr %t235, ptr %t234, i32 %t1, i1 1)
-  store ptr %t236, ptr %t215
-  call void @up_scope_exit(i32 %t232)
+  %t224 = call i32 @up_scope_enter()
+  %t225 = load i64, ptr %t217
+  %t226 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t225, i64 2, i1 false)
+  %t227 = load ptr, ptr %t221
+  %t228 = call ptr @up_str_overwrite(ptr %t227, ptr %t226, i32 %t1, i1 1)
+  store ptr %t228, ptr %t221
+  call void @up_scope_exit(i32 %t224)
   br label %endif_86
 else_85:
-  %t237 = load i64, ptr %t171
-  %t238 = icmp eq i64 %t237, 88
-  br i1 %t238, label %then_87, label %else_88
+  %t229 = load i64, ptr %t177
+  %t230 = icmp eq i64 %t229, 111
+  br i1 %t230, label %then_87, label %else_88
 then_87:
-  %t239 = call i32 @up_scope_enter()
-  %t240 = load i64, ptr %t211
-  %t241 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t240, i64 16, i1 true)
-  %t242 = load ptr, ptr %t215
-  %t243 = call ptr @up_str_overwrite(ptr %t242, ptr %t241, i32 %t1, i1 1)
-  store ptr %t243, ptr %t215
-  call void @up_scope_exit(i32 %t239)
+  %t231 = call i32 @up_scope_enter()
+  %t232 = load i64, ptr %t217
+  %t233 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t232, i64 8, i1 false)
+  %t234 = load ptr, ptr %t221
+  %t235 = call ptr @up_str_overwrite(ptr %t234, ptr %t233, i32 %t1, i1 1)
+  store ptr %t235, ptr %t221
+  call void @up_scope_exit(i32 %t231)
   br label %endif_89
 else_88:
-  %t244 = call i32 @up_scope_enter()
-  %t245 = load i64, ptr %t211
-  %t246 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t245, i64 10, i1 false)
-  %t247 = load ptr, ptr %t215
-  %t248 = call ptr @up_str_overwrite(ptr %t247, ptr %t246, i32 %t1, i1 1)
-  store ptr %t248, ptr %t215
-  %t249 = load i1, ptr %t122
-  br i1 %t249, label %then_90, label %endif_92
+  %t236 = load i64, ptr %t177
+  %t237 = icmp eq i64 %t236, 120
+  br i1 %t237, label %then_90, label %else_91
 then_90:
+  %t238 = call i32 @up_scope_enter()
+  %t239 = load i64, ptr %t217
+  %t240 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t239, i64 16, i1 false)
+  %t241 = load ptr, ptr %t221
+  %t242 = call ptr @up_str_overwrite(ptr %t241, ptr %t240, i32 %t1, i1 1)
+  store ptr %t242, ptr %t221
+  call void @up_scope_exit(i32 %t238)
+  br label %endif_92
+else_91:
+  %t243 = load i64, ptr %t177
+  %t244 = icmp eq i64 %t243, 88
+  br i1 %t244, label %then_93, label %else_94
+then_93:
+  %t245 = call i32 @up_scope_enter()
+  %t246 = load i64, ptr %t217
+  %t247 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t246, i64 16, i1 true)
+  %t248 = load ptr, ptr %t221
+  %t249 = call ptr @up_str_overwrite(ptr %t248, ptr %t247, i32 %t1, i1 1)
+  store ptr %t249, ptr %t221
+  call void @up_scope_exit(i32 %t245)
+  br label %endif_95
+else_94:
   %t250 = call i32 @up_scope_enter()
-  %t251 = load ptr, ptr %t215
-  call void @up_str_mark_shared(ptr %t251)
-  %t252 = call ptr @up_rt_str_core_rtFmtGroupCommas(ptr %t251)
-  %t253 = load ptr, ptr %t215
+  %t251 = load i64, ptr %t217
+  %t252 = call ptr @up_rt_str_core_rtFmtIntBaseUnsigned(i64 %t251, i64 10, i1 false)
+  %t253 = load ptr, ptr %t221
   %t254 = call ptr @up_str_overwrite(ptr %t253, ptr %t252, i32 %t1, i1 1)
-  store ptr %t254, ptr %t215
+  store ptr %t254, ptr %t221
+  %t255 = load i1, ptr %t126
+  br i1 %t255, label %then_96, label %endif_98
+then_96:
+  %t256 = call i32 @up_scope_enter()
+  %t257 = load ptr, ptr %t221
+  call void @up_str_mark_shared(ptr %t257)
+  %t258 = call ptr @up_rt_str_core_rtFmtGroupCommas(ptr %t257)
+  %t259 = load ptr, ptr %t221
+  %t260 = call ptr @up_str_overwrite(ptr %t259, ptr %t258, i32 %t1, i1 1)
+  store ptr %t260, ptr %t221
+  call void @up_scope_exit(i32 %t256)
+  br label %endif_98
+endif_98:
   call void @up_scope_exit(i32 %t250)
+  br label %endif_95
+endif_95:
   br label %endif_92
 endif_92:
-  call void @up_scope_exit(i32 %t244)
   br label %endif_89
 endif_89:
   br label %endif_86
 endif_86:
-  br label %endif_83
-endif_83:
-  br label %endif_80
-endif_80:
-  store ptr @.us_rt_str_core.13, ptr %t255
-  %t256 = load i1, ptr %t209
-  br i1 %t256, label %then_93, label %else_94
-then_93:
-  %t257 = load ptr, ptr %t255
-  %t258 = call ptr @up_str_overwrite(ptr %t257, ptr @.us_rt_str_core.14, i32 %t1, i1 0)
-  store ptr %t258, ptr %t255
-  br label %endif_95
-else_94:
-  %t259 = load i64, ptr %t46
-  %t260 = icmp eq i64 %t259, 43
-  br i1 %t260, label %then_96, label %else_97
-then_96:
-  %t261 = load ptr, ptr %t255
-  %t262 = call ptr @up_str_overwrite(ptr %t261, ptr @.us_rt_str_core.15, i32 %t1, i1 0)
-  store ptr %t262, ptr %t255
-  br label %endif_98
-else_97:
-  %t263 = load i64, ptr %t46
-  %t264 = icmp eq i64 %t263, 32
-  br i1 %t264, label %then_99, label %endif_101
+  store ptr @.us_rt_str_core.15, ptr %t261
+  %t262 = load i1, ptr %t215
+  br i1 %t262, label %then_99, label %else_100
 then_99:
-  %t265 = load ptr, ptr %t255
-  %t266 = call ptr @up_str_overwrite(ptr %t265, ptr @.us_rt_str_core.16, i32 %t1, i1 0)
-  store ptr %t266, ptr %t255
+  %t263 = load ptr, ptr %t261
+  %t264 = call ptr @up_str_overwrite(ptr %t263, ptr @.us_rt_str_core.16, i32 %t1, i1 0)
+  store ptr %t264, ptr %t261
+  br label %endif_101
+else_100:
+  %t265 = load i64, ptr %t46
+  %t266 = icmp eq i64 %t265, 43
+  br i1 %t266, label %then_102, label %else_103
+then_102:
+  %t267 = load ptr, ptr %t261
+  %t268 = call ptr @up_str_overwrite(ptr %t267, ptr @.us_rt_str_core.17, i32 %t1, i1 0)
+  store ptr %t268, ptr %t261
+  br label %endif_104
+else_103:
+  %t269 = load i64, ptr %t46
+  %t270 = icmp eq i64 %t269, 32
+  br i1 %t270, label %then_105, label %endif_107
+then_105:
+  %t271 = load ptr, ptr %t261
+  %t272 = call ptr @up_str_overwrite(ptr %t271, ptr @.us_rt_str_core.18, i32 %t1, i1 0)
+  store ptr %t272, ptr %t261
+  br label %endif_107
+endif_107:
+  br label %endif_104
+endif_104:
   br label %endif_101
 endif_101:
-  br label %endif_98
-endif_98:
-  br label %endif_95
-endif_95:
-  %t267 = load i1, ptr %t73
-  br i1 %t267, label %then_102, label %endif_104
-then_102:
-  %t268 = call i32 @up_scope_enter()
-  %t269 = load i64, ptr %t171
-  %t270 = icmp eq i64 %t269, 98
-  br i1 %t270, label %then_105, label %else_106
-then_105:
-  %t271 = call i32 @up_scope_enter()
-  %t272 = load ptr, ptr %t255
-  %t273 = call ptr @up_str_concat(ptr %t272, ptr @.us_rt_str_core.17)
-  %t274 = load ptr, ptr %t255
-  %t275 = call ptr @up_str_overwrite(ptr %t274, ptr %t273, i32 %t1, i1 0)
-  store ptr %t275, ptr %t255
-  call void @up_scope_exit(i32 %t271)
-  br label %endif_107
-else_106:
-  %t276 = load i64, ptr %t171
-  %t277 = icmp eq i64 %t276, 111
-  br i1 %t277, label %then_108, label %else_109
+  %t273 = load i1, ptr %t73
+  br i1 %t273, label %then_108, label %endif_110
 then_108:
-  %t278 = call i32 @up_scope_enter()
-  %t279 = load ptr, ptr %t255
-  %t280 = call ptr @up_str_concat(ptr %t279, ptr @.us_rt_str_core.18)
-  %t281 = load ptr, ptr %t255
-  %t282 = call ptr @up_str_overwrite(ptr %t281, ptr %t280, i32 %t1, i1 0)
-  store ptr %t282, ptr %t255
-  call void @up_scope_exit(i32 %t278)
-  br label %endif_110
-else_109:
-  %t283 = load i64, ptr %t171
-  %t284 = icmp eq i64 %t283, 120
-  br i1 %t284, label %then_111, label %else_112
+  %t274 = call i32 @up_scope_enter()
+  %t275 = load i64, ptr %t177
+  %t276 = icmp eq i64 %t275, 98
+  br i1 %t276, label %then_111, label %else_112
 then_111:
-  %t285 = call i32 @up_scope_enter()
-  %t286 = load ptr, ptr %t255
-  %t287 = call ptr @up_str_concat(ptr %t286, ptr @.us_rt_str_core.19)
-  %t288 = load ptr, ptr %t255
-  %t289 = call ptr @up_str_overwrite(ptr %t288, ptr %t287, i32 %t1, i1 0)
-  store ptr %t289, ptr %t255
-  call void @up_scope_exit(i32 %t285)
+  %t277 = call i32 @up_scope_enter()
+  %t278 = load ptr, ptr %t261
+  %t279 = call ptr @up_str_concat(ptr %t278, ptr @.us_rt_str_core.19)
+  %t280 = load ptr, ptr %t261
+  %t281 = call ptr @up_str_overwrite(ptr %t280, ptr %t279, i32 %t1, i1 0)
+  store ptr %t281, ptr %t261
+  call void @up_scope_exit(i32 %t277)
   br label %endif_113
 else_112:
-  %t290 = load i64, ptr %t171
-  %t291 = icmp eq i64 %t290, 88
-  br i1 %t291, label %then_114, label %endif_116
+  %t282 = load i64, ptr %t177
+  %t283 = icmp eq i64 %t282, 111
+  br i1 %t283, label %then_114, label %else_115
 then_114:
-  %t292 = call i32 @up_scope_enter()
-  %t293 = load ptr, ptr %t255
-  %t294 = call ptr @up_str_concat(ptr %t293, ptr @.us_rt_str_core.20)
-  %t295 = load ptr, ptr %t255
-  %t296 = call ptr @up_str_overwrite(ptr %t295, ptr %t294, i32 %t1, i1 0)
-  store ptr %t296, ptr %t255
-  call void @up_scope_exit(i32 %t292)
+  %t284 = call i32 @up_scope_enter()
+  %t285 = load ptr, ptr %t261
+  %t286 = call ptr @up_str_concat(ptr %t285, ptr @.us_rt_str_core.20)
+  %t287 = load ptr, ptr %t261
+  %t288 = call ptr @up_str_overwrite(ptr %t287, ptr %t286, i32 %t1, i1 0)
+  store ptr %t288, ptr %t261
+  call void @up_scope_exit(i32 %t284)
+  br label %endif_116
+else_115:
+  %t289 = load i64, ptr %t177
+  %t290 = icmp eq i64 %t289, 120
+  br i1 %t290, label %then_117, label %else_118
+then_117:
+  %t291 = call i32 @up_scope_enter()
+  %t292 = load ptr, ptr %t261
+  %t293 = call ptr @up_str_concat(ptr %t292, ptr @.us_rt_str_core.21)
+  %t294 = load ptr, ptr %t261
+  %t295 = call ptr @up_str_overwrite(ptr %t294, ptr %t293, i32 %t1, i1 0)
+  store ptr %t295, ptr %t261
+  call void @up_scope_exit(i32 %t291)
+  br label %endif_119
+else_118:
+  %t296 = load i64, ptr %t177
+  %t297 = icmp eq i64 %t296, 88
+  br i1 %t297, label %then_120, label %endif_122
+then_120:
+  %t298 = call i32 @up_scope_enter()
+  %t299 = load ptr, ptr %t261
+  %t300 = call ptr @up_str_concat(ptr %t299, ptr @.us_rt_str_core.22)
+  %t301 = load ptr, ptr %t261
+  %t302 = call ptr @up_str_overwrite(ptr %t301, ptr %t300, i32 %t1, i1 0)
+  store ptr %t302, ptr %t261
+  call void @up_scope_exit(i32 %t298)
+  br label %endif_122
+endif_122:
+  br label %endif_119
+endif_119:
   br label %endif_116
 endif_116:
   br label %endif_113
 endif_113:
+  call void @up_scope_exit(i32 %t274)
   br label %endif_110
 endif_110:
-  br label %endif_107
-endif_107:
-  call void @up_scope_exit(i32 %t268)
-  br label %endif_104
-endif_104:
-  %t299 = load i1, ptr %t85
-  store i1 %t299, ptr %t298
-  br i1 %t299, label %srhs_117, label %send_118
-srhs_117:
-  %t300 = load i64, ptr %t25
-  %t301 = icmp eq i64 %t300, 0
-  store i1 %t301, ptr %t298
-  br label %send_118
-send_118:
-  %t302 = load i1, ptr %t298
-  store i1 %t302, ptr %t297
-  br i1 %t302, label %srhs_119, label %send_120
-srhs_119:
-  %t303 = load i64, ptr %t97
-  %t304 = load ptr, ptr %t255
-  %t305 = call i64 @up_str_len(ptr %t304)
-  %t306 = load ptr, ptr %t215
-  %t307 = call i64 @up_str_len(ptr %t306)
-  %t308 = add i64 %t305, %t307
-  %t309 = icmp sgt i64 %t303, %t308
-  store i1 %t309, ptr %t297
-  br label %send_120
-send_120:
-  %t310 = load i1, ptr %t297
-  br i1 %t310, label %then_121, label %endif_123
-then_121:
-  %t311 = call i32 @up_scope_enter()
-  %t312 = load i64, ptr %t97
-  %t313 = load ptr, ptr %t255
-  %t314 = call i64 @up_str_len(ptr %t313)
-  %t315 = sub i64 %t312, %t314
-  %t316 = load ptr, ptr %t215
-  %t317 = call i64 @up_str_len(ptr %t316)
-  %t318 = sub i64 %t315, %t317
-  store i64 %t318, ptr %t319
-  %t320 = call i64 @up_strbuf_new()
-  store i64 %t320, ptr %t321
-  %t322 = load i64, ptr %t321
-  %t323 = load ptr, ptr %t255
-  %t324 = call i64 @up_strbuf_append(i64 %t322, ptr %t323)
-  %t325 = load i64, ptr %t319
-  store i64 0, ptr %t326
-  br label %fcond_124
-fcond_124:
-  %t328 = load i64, ptr %t326
-  %t329 = icmp slt i64 %t328, %t325
-  br i1 %t329, label %fbody_125, label %fend_127
-fbody_125:
-  store i64 %t328, ptr %t327
-  %t330 = load i64, ptr %t321
-  %t331 = and i64 48, 255
-  %t332 = trunc i64 %t331 to i8
-  %t333 = call i64 @up_strbuf_append_byte(i64 %t330, i8 %t332)
-  br label %fstep_126
-fstep_126:
-  %t334 = load i64, ptr %t326
-  %t335 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t334, i64 1)
-  %t336 = extractvalue {i64, i1} %t335, 0
-  %t337 = extractvalue {i64, i1} %t335, 1
-  store i64 %t336, ptr %t326
-  br i1 %t337, label %fend_127, label %fcond_124
-fend_127:
-  %t338 = load i64, ptr %t321
-  %t339 = load ptr, ptr %t215
-  %t340 = call i64 @up_strbuf_append(i64 %t338, ptr %t339)
-  %t341 = load i64, ptr %t321
-  %t342 = call ptr @up_strbuf_str(i64 %t341)
-  %t343 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t342, i32 %t343)
+  %t305 = load i1, ptr %t85
+  store i1 %t305, ptr %t304
+  br i1 %t305, label %srhs_123, label %send_124
+srhs_123:
+  %t306 = load i64, ptr %t25
+  %t307 = icmp eq i64 %t306, 0
+  store i1 %t307, ptr %t304
+  br label %send_124
+send_124:
+  %t308 = load i1, ptr %t304
+  store i1 %t308, ptr %t303
+  br i1 %t308, label %srhs_125, label %send_126
+srhs_125:
+  %t309 = load i64, ptr %t97
+  %t310 = load ptr, ptr %t261
+  %t311 = call i64 @up_str_len(ptr %t310)
+  %t312 = load ptr, ptr %t221
+  %t313 = call i64 @up_str_len(ptr %t312)
+  %t314 = add i64 %t311, %t313
+  %t315 = icmp sgt i64 %t309, %t314
+  store i1 %t315, ptr %t303
+  br label %send_126
+send_126:
+  %t316 = load i1, ptr %t303
+  br i1 %t316, label %then_127, label %endif_129
+then_127:
+  %t317 = call i32 @up_scope_enter()
+  %t318 = load i64, ptr %t97
+  %t319 = load ptr, ptr %t261
+  %t320 = call i64 @up_str_len(ptr %t319)
+  %t321 = sub i64 %t318, %t320
+  %t322 = load ptr, ptr %t221
+  %t323 = call i64 @up_str_len(ptr %t322)
+  %t324 = sub i64 %t321, %t323
+  store i64 %t324, ptr %t325
+  %t326 = call i64 @up_strbuf_new()
+  store i64 %t326, ptr %t327
+  %t328 = load i64, ptr %t327
+  %t329 = load ptr, ptr %t261
+  %t330 = call i64 @up_strbuf_append(i64 %t328, ptr %t329)
+  %t331 = load i64, ptr %t325
+  store i64 0, ptr %t332
+  br label %fcond_130
+fcond_130:
+  %t334 = load i64, ptr %t332
+  %t335 = icmp slt i64 %t334, %t331
+  br i1 %t335, label %fbody_131, label %fend_133
+fbody_131:
+  store i64 %t334, ptr %t333
+  %t336 = load i64, ptr %t327
+  %t337 = and i64 48, 255
+  %t338 = trunc i64 %t337 to i8
+  %t339 = call i64 @up_strbuf_append_byte(i64 %t336, i8 %t338)
+  br label %fstep_132
+fstep_132:
+  %t340 = load i64, ptr %t332
+  %t341 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t340, i64 1)
+  %t342 = extractvalue {i64, i1} %t341, 0
+  %t343 = extractvalue {i64, i1} %t341, 1
+  store i64 %t342, ptr %t332
+  br i1 %t343, label %fend_133, label %fcond_130
+fend_133:
+  %t344 = load i64, ptr %t327
+  %t345 = load ptr, ptr %t221
+  %t346 = call i64 @up_strbuf_append(i64 %t344, ptr %t345)
+  %t347 = load i64, ptr %t327
+  %t348 = call ptr @up_strbuf_str(i64 %t347)
+  %t349 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t348, i32 %t349)
   call void @up_scope_exit(i32 %t1)
-  ret ptr %t342
-endif_123:
-  %t344 = load ptr, ptr %t255
-  %t345 = load ptr, ptr %t215
-  %t346 = call ptr @up_str_concat(ptr %t344, ptr %t345)
-  store ptr %t346, ptr %t347
-  %t348 = load i64, ptr %t25
-  %t349 = icmp eq i64 %t348, 0
-  br i1 %t349, label %then_128, label %endif_130
-then_128:
+  ret ptr %t348
+endif_129:
+  %t350 = load ptr, ptr %t261
+  %t351 = load ptr, ptr %t221
+  %t352 = call ptr @up_str_concat(ptr %t350, ptr %t351)
+  store ptr %t352, ptr %t353
+  %t354 = load i64, ptr %t25
+  %t355 = icmp eq i64 %t354, 0
+  br i1 %t355, label %then_134, label %endif_136
+then_134:
   store i64 2, ptr %t25
-  br label %endif_130
-endif_130:
-  %t350 = load ptr, ptr %t347
-  store ptr null, ptr %t347
-  %t351 = load i64, ptr %t24
-  %t352 = load i64, ptr %t25
-  %t353 = load i64, ptr %t97
-  %t354 = call ptr @up_rt_str_core_rtFmtApplyAlign(ptr %t350, i64 %t351, i64 %t352, i64 %t353)
-  %t355 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t354, i32 %t355)
+  br label %endif_136
+endif_136:
+  %t356 = load ptr, ptr %t353
+  store ptr null, ptr %t353
+  %t357 = load i64, ptr %t24
+  %t358 = load i64, ptr %t25
+  %t359 = load i64, ptr %t97
+  %t360 = call ptr @up_rt_str_core_rtFmtApplyAlign(ptr %t356, i64 %t357, i64 %t358, i64 %t359)
+  %t361 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t360, i32 %t361)
   call void @up_scope_exit(i32 %t1)
-  ret ptr %t354
+  ret ptr %t360
 }
 
 define internal ptr @up_format_spec_float(double %p0, ptr %p1) {
@@ -11185,43 +11513,42 @@ entry:
   %t91 = alloca i64
   %t92 = alloca i1
   %t93 = alloca i1
-  %t116 = alloca i1
-  %t117 = alloca i1
-  %t129 = alloca i64
-  %t130 = alloca i1
-  %t141 = alloca i1
-  %t142 = alloca i1
-  %t165 = alloca i64
-  %t174 = alloca i1
-  %t176 = alloca double
-  %t180 = alloca ptr
-  %t181 = alloca i1
-  %t189 = alloca i64
-  %t192 = alloca i64
-  %t194 = alloca double
-  %t195 = alloca i1
-  %t196 = alloca i1
-  %t220 = alloca ptr
-  %t225 = alloca ptr
-  %t227 = alloca i64
+  %t120 = alloca i1
+  %t121 = alloca i1
+  %t133 = alloca i64
+  %t134 = alloca i1
+  %t145 = alloca i1
+  %t146 = alloca i1
+  %t171 = alloca i64
+  %t180 = alloca i1
+  %t182 = alloca double
+  %t186 = alloca ptr
+  %t187 = alloca i1
+  %t195 = alloca i64
+  %t198 = alloca i1
+  %t214 = alloca i64
+  %t216 = alloca double
+  %t231 = alloca ptr
   %t236 = alloca ptr
-  %t248 = alloca ptr
-  %t249 = alloca i1
-  %t250 = alloca i1
-  %t273 = alloca i1
-  %t274 = alloca i1
-  %t285 = alloca i64
-  %t293 = alloca i1
-  %t294 = alloca i1
-  %t317 = alloca i64
-  %t338 = alloca ptr
-  %t380 = alloca i1
-  %t381 = alloca i1
-  %t402 = alloca i64
-  %t404 = alloca i64
-  %t409 = alloca i64
-  %t410 = alloca i64
-  %t430 = alloca ptr
+  %t238 = alloca i64
+  %t247 = alloca ptr
+  %t259 = alloca ptr
+  %t260 = alloca i1
+  %t261 = alloca i1
+  %t284 = alloca i1
+  %t285 = alloca i1
+  %t296 = alloca i64
+  %t304 = alloca i1
+  %t305 = alloca i1
+  %t328 = alloca i64
+  %t349 = alloca ptr
+  %t391 = alloca i1
+  %t392 = alloca i1
+  %t413 = alloca i64
+  %t415 = alloca i64
+  %t420 = alloca i64
+  %t421 = alloca i64
+  %t441 = alloca ptr
   br label %body
 body:
   %t1 = call i32 @up_scope_enter()
@@ -11244,7 +11571,7 @@ then_1:
 endif_3:
   %t13 = load ptr, ptr %t3
   %t14 = load i64, ptr %t6
-  %t15 = call %UpSpan @up_str_read_n(ptr %t13, i64 0, i64 %t14, i32 516, i32 1)
+  %t15 = call %UpSpan @up_str_read_n(ptr %t13, i64 0, i64 %t14, i32 526, i32 1)
   store %UpSpan %t15, ptr %t16
   store i64 0, ptr %t17
   store i64 32, ptr %t18
@@ -11255,7 +11582,7 @@ endif_3:
   br i1 %t22, label %srhs_4, label %send_5
 srhs_4:
   %t23 = load %UpSpan, ptr %t16
-  %t24 = call i64 @up_span_byte_at(%UpSpan %t23, i64 1, i32 520, i32 1)
+  %t24 = call i64 @up_span_byte_at(%UpSpan %t23, i64 1, i32 530, i32 1)
   %t25 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t24)
   %t26 = icmp ne i64 %t25, 0
   store i1 %t26, ptr %t20
@@ -11265,23 +11592,23 @@ send_5:
   br i1 %t27, label %then_6, label %else_7
 then_6:
   %t28 = load %UpSpan, ptr %t16
-  %t29 = call i64 @up_span_byte_at(%UpSpan %t28, i64 0, i32 521, i32 1)
+  %t29 = call i64 @up_span_byte_at(%UpSpan %t28, i64 0, i32 531, i32 1)
   store i64 %t29, ptr %t18
   %t30 = load %UpSpan, ptr %t16
-  %t31 = call i64 @up_span_byte_at(%UpSpan %t30, i64 1, i32 522, i32 1)
+  %t31 = call i64 @up_span_byte_at(%UpSpan %t30, i64 1, i32 532, i32 1)
   %t32 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t31)
   store i64 %t32, ptr %t19
   store i64 2, ptr %t17
   br label %endif_8
 else_7:
   %t33 = load %UpSpan, ptr %t16
-  %t34 = call i64 @up_span_byte_at(%UpSpan %t33, i64 0, i32 524, i32 1)
+  %t34 = call i64 @up_span_byte_at(%UpSpan %t33, i64 0, i32 534, i32 1)
   %t35 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t34)
   %t36 = icmp ne i64 %t35, 0
   br i1 %t36, label %then_9, label %endif_11
 then_9:
   %t37 = load %UpSpan, ptr %t16
-  %t38 = call i64 @up_span_byte_at(%UpSpan %t37, i64 0, i32 525, i32 1)
+  %t38 = call i64 @up_span_byte_at(%UpSpan %t37, i64 0, i32 535, i32 1)
   %t39 = call i64 @up_rt_str_core_rtFmtParseAlign(i64 %t38)
   store i64 %t39, ptr %t19
   store i64 1, ptr %t17
@@ -11298,14 +11625,14 @@ endif_8:
 srhs_12:
   %t47 = load %UpSpan, ptr %t16
   %t48 = load i64, ptr %t17
-  %t49 = call i64 @up_span_byte_at(%UpSpan %t47, i64 %t48, i32 529, i32 1)
+  %t49 = call i64 @up_span_byte_at(%UpSpan %t47, i64 %t48, i32 539, i32 1)
   %t50 = icmp eq i64 %t49, 43
   store i1 %t50, ptr %t46
   br i1 %t50, label %send_15, label %srhs_14
 srhs_14:
   %t51 = load %UpSpan, ptr %t16
   %t52 = load i64, ptr %t17
-  %t53 = call i64 @up_span_byte_at(%UpSpan %t51, i64 %t52, i32 529, i32 1)
+  %t53 = call i64 @up_span_byte_at(%UpSpan %t51, i64 %t52, i32 539, i32 1)
   %t54 = icmp eq i64 %t53, 45
   store i1 %t54, ptr %t46
   br label %send_15
@@ -11316,7 +11643,7 @@ send_15:
 srhs_16:
   %t56 = load %UpSpan, ptr %t16
   %t57 = load i64, ptr %t17
-  %t58 = call i64 @up_span_byte_at(%UpSpan %t56, i64 %t57, i32 529, i32 1)
+  %t58 = call i64 @up_span_byte_at(%UpSpan %t56, i64 %t57, i32 539, i32 1)
   %t59 = icmp eq i64 %t58, 32
   store i1 %t59, ptr %t45
   br label %send_17
@@ -11330,7 +11657,7 @@ send_13:
 then_18:
   %t62 = load %UpSpan, ptr %t16
   %t63 = load i64, ptr %t17
-  %t64 = call i64 @up_span_byte_at(%UpSpan %t62, i64 %t63, i32 530, i32 1)
+  %t64 = call i64 @up_span_byte_at(%UpSpan %t62, i64 %t63, i32 540, i32 1)
   store i64 %t64, ptr %t40
   %t65 = load i64, ptr %t17
   %t66 = add i64 %t65, 1
@@ -11346,7 +11673,7 @@ endif_20:
 srhs_21:
   %t72 = load %UpSpan, ptr %t16
   %t73 = load i64, ptr %t17
-  %t74 = call i64 @up_span_byte_at(%UpSpan %t72, i64 %t73, i32 534, i32 1)
+  %t74 = call i64 @up_span_byte_at(%UpSpan %t72, i64 %t73, i32 544, i32 1)
   %t75 = icmp eq i64 %t74, 35
   store i1 %t75, ptr %t68
   br label %send_22
@@ -11369,7 +11696,7 @@ endif_25:
 srhs_26:
   %t84 = load %UpSpan, ptr %t16
   %t85 = load i64, ptr %t17
-  %t86 = call i64 @up_span_byte_at(%UpSpan %t84, i64 %t85, i32 539, i32 1)
+  %t86 = call i64 @up_span_byte_at(%UpSpan %t84, i64 %t85, i32 549, i32 1)
   %t87 = icmp eq i64 %t86, 48
   store i1 %t87, ptr %t80
   br label %send_27
@@ -11394,7 +11721,7 @@ wcond_31:
 srhs_34:
   %t97 = load %UpSpan, ptr %t16
   %t98 = load i64, ptr %t17
-  %t99 = call i64 @up_span_byte_at(%UpSpan %t97, i64 %t98, i32 544, i32 1)
+  %t99 = call i64 @up_span_byte_at(%UpSpan %t97, i64 %t98, i32 554, i32 1)
   %t100 = icmp sge i64 %t99, 48
   store i1 %t100, ptr %t93
   br label %send_35
@@ -11405,7 +11732,7 @@ send_35:
 srhs_36:
   %t102 = load %UpSpan, ptr %t16
   %t103 = load i64, ptr %t17
-  %t104 = call i64 @up_span_byte_at(%UpSpan %t102, i64 %t103, i32 544, i32 1)
+  %t104 = call i64 @up_span_byte_at(%UpSpan %t102, i64 %t103, i32 554, i32 1)
   %t105 = icmp sle i64 %t104, 57
   store i1 %t105, ptr %t92
   br label %send_37
@@ -11413,619 +11740,644 @@ send_37:
   %t106 = load i1, ptr %t92
   br i1 %t106, label %wbody_32, label %wend_33
 wbody_32:
-  %t107 = load i64, ptr %t91
-  %t108 = mul i64 %t107, 10
-  %t109 = load %UpSpan, ptr %t16
-  %t110 = load i64, ptr %t17
-  %t111 = call i64 @up_span_byte_at(%UpSpan %t109, i64 %t110, i32 545, i32 1)
-  %t112 = sub i64 %t111, 48
-  %t113 = add i64 %t108, %t112
-  store i64 %t113, ptr %t91
-  %t114 = load i64, ptr %t17
-  %t115 = add i64 %t114, 1
-  store i64 %t115, ptr %t17
+  %t107 = call i32 @up_scope_enter()
+  %t108 = load i64, ptr %t91
+  %t109 = mul i64 %t108, 10
+  %t110 = load %UpSpan, ptr %t16
+  %t111 = load i64, ptr %t17
+  %t112 = call i64 @up_span_byte_at(%UpSpan %t110, i64 %t111, i32 555, i32 1)
+  %t113 = sub i64 %t112, 48
+  %t114 = add i64 %t109, %t113
+  store i64 %t114, ptr %t91
+  %t115 = load i64, ptr %t91
+  %t116 = icmp sgt i64 %t115, 1048576
+  br i1 %t116, label %then_38, label %endif_40
+then_38:
+  %t117 = call i32 @up_scope_enter()
+  call void @up_throw_code_msg(i64 -1, ptr @.us_rt_str_core.23, i32 557, i32 1)
+  unreachable
+endif_40:
+  %t118 = load i64, ptr %t17
+  %t119 = add i64 %t118, 1
+  store i64 %t119, ptr %t17
+  call void @up_scope_exit(i32 %t107)
   br label %wcond_31
 wend_33:
-  store i1 false, ptr %t116
-  %t118 = load i64, ptr %t17
-  %t119 = load i64, ptr %t6
-  %t120 = icmp slt i64 %t118, %t119
-  store i1 %t120, ptr %t117
-  br i1 %t120, label %srhs_38, label %send_39
-srhs_38:
-  %t121 = load %UpSpan, ptr %t16
+  store i1 false, ptr %t120
   %t122 = load i64, ptr %t17
-  %t123 = call i64 @up_span_byte_at(%UpSpan %t121, i64 %t122, i32 549, i32 1)
-  %t124 = icmp eq i64 %t123, 44
-  store i1 %t124, ptr %t117
-  br label %send_39
-send_39:
-  %t125 = load i1, ptr %t117
-  br i1 %t125, label %then_40, label %endif_42
-then_40:
-  store i1 true, ptr %t116
+  %t123 = load i64, ptr %t6
+  %t124 = icmp slt i64 %t122, %t123
+  store i1 %t124, ptr %t121
+  br i1 %t124, label %srhs_41, label %send_42
+srhs_41:
+  %t125 = load %UpSpan, ptr %t16
   %t126 = load i64, ptr %t17
-  %t127 = add i64 %t126, 1
-  store i64 %t127, ptr %t17
-  br label %endif_42
-endif_42:
-  %t128 = sub i64 0, 1
-  store i64 %t128, ptr %t129
-  %t131 = load i64, ptr %t17
-  %t132 = load i64, ptr %t6
-  %t133 = icmp slt i64 %t131, %t132
-  store i1 %t133, ptr %t130
-  br i1 %t133, label %srhs_43, label %send_44
-srhs_43:
-  %t134 = load %UpSpan, ptr %t16
+  %t127 = call i64 @up_span_byte_at(%UpSpan %t125, i64 %t126, i32 562, i32 1)
+  %t128 = icmp eq i64 %t127, 44
+  store i1 %t128, ptr %t121
+  br label %send_42
+send_42:
+  %t129 = load i1, ptr %t121
+  br i1 %t129, label %then_43, label %endif_45
+then_43:
+  store i1 true, ptr %t120
+  %t130 = load i64, ptr %t17
+  %t131 = add i64 %t130, 1
+  store i64 %t131, ptr %t17
+  br label %endif_45
+endif_45:
+  %t132 = sub i64 0, 1
+  store i64 %t132, ptr %t133
   %t135 = load i64, ptr %t17
-  %t136 = call i64 @up_span_byte_at(%UpSpan %t134, i64 %t135, i32 554, i32 1)
-  %t137 = icmp eq i64 %t136, 46
-  store i1 %t137, ptr %t130
-  br label %send_44
-send_44:
-  %t138 = load i1, ptr %t130
-  br i1 %t138, label %then_45, label %endif_47
-then_45:
+  %t136 = load i64, ptr %t6
+  %t137 = icmp slt i64 %t135, %t136
+  store i1 %t137, ptr %t134
+  br i1 %t137, label %srhs_46, label %send_47
+srhs_46:
+  %t138 = load %UpSpan, ptr %t16
   %t139 = load i64, ptr %t17
-  %t140 = add i64 %t139, 1
-  store i64 %t140, ptr %t17
-  store i64 0, ptr %t129
-  br label %wcond_48
-wcond_48:
+  %t140 = call i64 @up_span_byte_at(%UpSpan %t138, i64 %t139, i32 567, i32 1)
+  %t141 = icmp eq i64 %t140, 46
+  store i1 %t141, ptr %t134
+  br label %send_47
+send_47:
+  %t142 = load i1, ptr %t134
+  br i1 %t142, label %then_48, label %endif_50
+then_48:
   %t143 = load i64, ptr %t17
-  %t144 = load i64, ptr %t6
-  %t145 = icmp slt i64 %t143, %t144
-  store i1 %t145, ptr %t142
-  br i1 %t145, label %srhs_51, label %send_52
-srhs_51:
-  %t146 = load %UpSpan, ptr %t16
+  %t144 = add i64 %t143, 1
+  store i64 %t144, ptr %t17
+  store i64 0, ptr %t133
+  br label %wcond_51
+wcond_51:
   %t147 = load i64, ptr %t17
-  %t148 = call i64 @up_span_byte_at(%UpSpan %t146, i64 %t147, i32 557, i32 1)
-  %t149 = icmp sge i64 %t148, 48
-  store i1 %t149, ptr %t142
-  br label %send_52
-send_52:
-  %t150 = load i1, ptr %t142
-  store i1 %t150, ptr %t141
-  br i1 %t150, label %srhs_53, label %send_54
-srhs_53:
-  %t151 = load %UpSpan, ptr %t16
-  %t152 = load i64, ptr %t17
-  %t153 = call i64 @up_span_byte_at(%UpSpan %t151, i64 %t152, i32 557, i32 1)
-  %t154 = icmp sle i64 %t153, 57
-  store i1 %t154, ptr %t141
-  br label %send_54
-send_54:
-  %t155 = load i1, ptr %t141
-  br i1 %t155, label %wbody_49, label %wend_50
-wbody_49:
-  %t156 = load i64, ptr %t129
-  %t157 = mul i64 %t156, 10
-  %t158 = load %UpSpan, ptr %t16
-  %t159 = load i64, ptr %t17
-  %t160 = call i64 @up_span_byte_at(%UpSpan %t158, i64 %t159, i32 558, i32 1)
-  %t161 = sub i64 %t160, 48
-  %t162 = add i64 %t157, %t161
-  store i64 %t162, ptr %t129
-  %t163 = load i64, ptr %t17
-  %t164 = add i64 %t163, 1
-  store i64 %t164, ptr %t17
-  br label %wcond_48
-wend_50:
-  br label %endif_47
-endif_47:
-  store i64 0, ptr %t165
-  %t166 = load i64, ptr %t17
-  %t167 = load i64, ptr %t6
-  %t168 = icmp slt i64 %t166, %t167
-  br i1 %t168, label %then_55, label %endif_57
-then_55:
-  %t169 = load %UpSpan, ptr %t16
-  %t170 = load i64, ptr %t17
-  %t171 = call i64 @up_span_byte_at(%UpSpan %t169, i64 %t170, i32 563, i32 1)
-  store i64 %t171, ptr %t165
-  br label %endif_57
-endif_57:
-  %t172 = load double, ptr %t2
-  %t173 = fcmp olt double %t172, 0.0
-  store i1 %t173, ptr %t174
-  %t175 = load double, ptr %t2
-  store double %t175, ptr %t176
-  %t177 = load i1, ptr %t174
-  br i1 %t177, label %then_58, label %endif_60
+  %t148 = load i64, ptr %t6
+  %t149 = icmp slt i64 %t147, %t148
+  store i1 %t149, ptr %t146
+  br i1 %t149, label %srhs_54, label %send_55
+srhs_54:
+  %t150 = load %UpSpan, ptr %t16
+  %t151 = load i64, ptr %t17
+  %t152 = call i64 @up_span_byte_at(%UpSpan %t150, i64 %t151, i32 570, i32 1)
+  %t153 = icmp sge i64 %t152, 48
+  store i1 %t153, ptr %t146
+  br label %send_55
+send_55:
+  %t154 = load i1, ptr %t146
+  store i1 %t154, ptr %t145
+  br i1 %t154, label %srhs_56, label %send_57
+srhs_56:
+  %t155 = load %UpSpan, ptr %t16
+  %t156 = load i64, ptr %t17
+  %t157 = call i64 @up_span_byte_at(%UpSpan %t155, i64 %t156, i32 570, i32 1)
+  %t158 = icmp sle i64 %t157, 57
+  store i1 %t158, ptr %t145
+  br label %send_57
+send_57:
+  %t159 = load i1, ptr %t145
+  br i1 %t159, label %wbody_52, label %wend_53
+wbody_52:
+  %t160 = load i64, ptr %t133
+  %t161 = icmp slt i64 %t160, 1024
+  br i1 %t161, label %then_58, label %endif_60
 then_58:
-  %t178 = load double, ptr %t2
-  %t179 = fneg double %t178
-  store double %t179, ptr %t176
+  %t162 = load i64, ptr %t133
+  %t163 = mul i64 %t162, 10
+  %t164 = load %UpSpan, ptr %t16
+  %t165 = load i64, ptr %t17
+  %t166 = call i64 @up_span_byte_at(%UpSpan %t164, i64 %t165, i32 572, i32 1)
+  %t167 = sub i64 %t166, 48
+  %t168 = add i64 %t163, %t167
+  store i64 %t168, ptr %t133
   br label %endif_60
 endif_60:
-  store ptr @.us_rt_str_core.21, ptr %t180
-  %t182 = load i64, ptr %t165
-  %t183 = icmp eq i64 %t182, 101
-  store i1 %t183, ptr %t181
-  br i1 %t183, label %send_62, label %srhs_61
-srhs_61:
-  %t184 = load i64, ptr %t165
-  %t185 = icmp eq i64 %t184, 69
-  store i1 %t185, ptr %t181
-  br label %send_62
-send_62:
-  %t186 = load i1, ptr %t181
-  br i1 %t186, label %then_63, label %else_64
-then_63:
-  %t187 = call i32 @up_scope_enter()
-  %t188 = load i64, ptr %t129
-  store i64 %t188, ptr %t189
-  %t190 = load i64, ptr %t189
-  %t191 = icmp slt i64 %t190, 0
-  br i1 %t191, label %then_66, label %endif_68
-then_66:
-  store i64 6, ptr %t189
-  br label %endif_68
-endif_68:
-  store i64 0, ptr %t192
-  %t193 = load double, ptr %t176
-  store double %t193, ptr %t194
-  %t197 = load double, ptr %t194
-  %t198 = fcmp ogt double %t197, 0.0
-  store i1 %t198, ptr %t196
-  br i1 %t198, label %srhs_69, label %send_70
-srhs_69:
-  %t199 = load double, ptr %t194
-  %t200 = load double, ptr %t194
-  %t201 = fcmp oeq double %t199, %t200
-  store i1 %t201, ptr %t196
-  br label %send_70
-send_70:
-  %t202 = load i1, ptr %t196
-  store i1 %t202, ptr %t195
-  br i1 %t202, label %srhs_71, label %send_72
-srhs_71:
-  %t203 = load double, ptr %t194
-  %t204 = load double, ptr %t194
-  %t205 = fsub double %t203, %t204
-  %t206 = fcmp oeq double %t205, 0.0
-  store i1 %t206, ptr %t195
-  br label %send_72
-send_72:
-  %t207 = load i1, ptr %t195
-  br i1 %t207, label %then_73, label %endif_75
-then_73:
-  br label %wcond_76
-wcond_76:
-  %t208 = load double, ptr %t194
-  %t209 = fcmp oge double %t208, 10.0
-  br i1 %t209, label %wbody_77, label %wend_78
-wbody_77:
-  %t210 = load double, ptr %t194
-  %t211 = fdiv double %t210, 10.0
-  store double %t211, ptr %t194
-  %t212 = load i64, ptr %t192
-  %t213 = add i64 %t212, 1
-  store i64 %t213, ptr %t192
-  br label %wcond_76
-wend_78:
-  br label %wcond_79
-wcond_79:
-  %t214 = load double, ptr %t194
-  %t215 = fcmp olt double %t214, 1.0
-  br i1 %t215, label %wbody_80, label %wend_81
-wbody_80:
-  %t216 = load double, ptr %t194
-  %t217 = fmul double %t216, 10.0
-  store double %t217, ptr %t194
-  %t218 = load i64, ptr %t192
-  %t219 = sub i64 %t218, 1
-  store i64 %t219, ptr %t192
-  br label %wcond_79
-wend_81:
-  br label %endif_75
-endif_75:
-  store ptr @.us_rt_str_core.22, ptr %t220
-  %t221 = load i64, ptr %t165
-  %t222 = icmp eq i64 %t221, 69
-  br i1 %t222, label %then_82, label %endif_84
-then_82:
-  %t223 = load ptr, ptr %t220
-  %t224 = call ptr @up_str_overwrite(ptr %t223, ptr @.us_rt_str_core.23, i32 %t187, i1 0)
-  store ptr %t224, ptr %t220
-  br label %endif_84
-endif_84:
-  store ptr @.us_rt_str_core.24, ptr %t225
-  %t226 = load i64, ptr %t192
-  store i64 %t226, ptr %t227
-  %t228 = load i64, ptr %t227
-  %t229 = icmp slt i64 %t228, 0
-  br i1 %t229, label %then_85, label %endif_87
-then_85:
-  %t230 = load ptr, ptr %t225
-  %t231 = call ptr @up_str_overwrite(ptr %t230, ptr @.us_rt_str_core.25, i32 %t187, i1 0)
-  store ptr %t231, ptr %t225
-  %t232 = load i64, ptr %t227
-  %t233 = sub i64 0, %t232
-  store i64 %t233, ptr %t227
-  br label %endif_87
-endif_87:
-  %t234 = load i64, ptr %t227
-  %t235 = call ptr @up_int_to_str(i64 %t234)
-  store ptr %t235, ptr %t236
-  %t237 = load ptr, ptr %t236
-  %t238 = call i64 @up_str_len(ptr %t237)
-  %t239 = icmp eq i64 %t238, 1
-  br i1 %t239, label %then_88, label %endif_90
-then_88:
-  %t240 = call i32 @up_scope_enter()
+  %t169 = load i64, ptr %t17
+  %t170 = add i64 %t169, 1
+  store i64 %t170, ptr %t17
+  br label %wcond_51
+wend_53:
+  br label %endif_50
+endif_50:
+  store i64 0, ptr %t171
+  %t172 = load i64, ptr %t17
+  %t173 = load i64, ptr %t6
+  %t174 = icmp slt i64 %t172, %t173
+  br i1 %t174, label %then_61, label %endif_63
+then_61:
+  %t175 = load %UpSpan, ptr %t16
+  %t176 = load i64, ptr %t17
+  %t177 = call i64 @up_span_byte_at(%UpSpan %t175, i64 %t176, i32 578, i32 1)
+  store i64 %t177, ptr %t171
+  br label %endif_63
+endif_63:
+  %t178 = load double, ptr %t2
+  %t179 = fcmp olt double %t178, 0.0
+  store i1 %t179, ptr %t180
+  %t181 = load double, ptr %t2
+  store double %t181, ptr %t182
+  %t183 = load i1, ptr %t180
+  br i1 %t183, label %then_64, label %endif_66
+then_64:
+  %t184 = load double, ptr %t2
+  %t185 = fneg double %t184
+  store double %t185, ptr %t182
+  br label %endif_66
+endif_66:
+  store ptr @.us_rt_str_core.24, ptr %t186
+  %t188 = load i64, ptr %t171
+  %t189 = icmp eq i64 %t188, 101
+  store i1 %t189, ptr %t187
+  br i1 %t189, label %send_68, label %srhs_67
+srhs_67:
+  %t190 = load i64, ptr %t171
+  %t191 = icmp eq i64 %t190, 69
+  store i1 %t191, ptr %t187
+  br label %send_68
+send_68:
+  %t192 = load i1, ptr %t187
+  br i1 %t192, label %then_69, label %else_70
+then_69:
+  %t193 = call i32 @up_scope_enter()
+  %t194 = load i64, ptr %t133
+  store i64 %t194, ptr %t195
+  %t196 = load i64, ptr %t195
+  %t197 = icmp slt i64 %t196, 0
+  br i1 %t197, label %then_72, label %endif_74
+then_72:
+  store i64 6, ptr %t195
+  br label %endif_74
+endif_74:
+  %t199 = load double, ptr %t182
+  %t200 = load double, ptr %t182
+  %t201 = fcmp une double %t199, %t200
+  store i1 %t201, ptr %t198
+  br i1 %t201, label %send_76, label %srhs_75
+srhs_75:
+  %t202 = load double, ptr %t182
+  %t203 = load double, ptr %t182
+  %t204 = fsub double %t202, %t203
+  %t205 = fcmp une double %t204, 0.0
+  store i1 %t205, ptr %t198
+  br label %send_76
+send_76:
+  %t206 = load i1, ptr %t198
+  br i1 %t206, label %then_77, label %else_78
+then_77:
+  %t207 = call i32 @up_scope_enter()
+  %t208 = load double, ptr %t182
+  %t209 = load i64, ptr %t195
+  %t210 = call ptr @up_format_float(double %t208, i64 %t209)
+  %t211 = load ptr, ptr %t186
+  %t212 = call ptr @up_str_overwrite(ptr %t211, ptr %t210, i32 %t1, i1 0)
+  store ptr %t212, ptr %t186
+  call void @up_scope_exit(i32 %t207)
+  br label %endif_79
+else_78:
+  %t213 = call i32 @up_scope_enter()
+  store i64 0, ptr %t214
+  %t215 = load double, ptr %t182
+  store double %t215, ptr %t216
+  %t217 = load double, ptr %t216
+  %t218 = fcmp ogt double %t217, 0.0
+  br i1 %t218, label %then_80, label %endif_82
+then_80:
+  br label %wcond_83
+wcond_83:
+  %t219 = load double, ptr %t216
+  %t220 = fcmp oge double %t219, 10.0
+  br i1 %t220, label %wbody_84, label %wend_85
+wbody_84:
+  %t221 = load double, ptr %t216
+  %t222 = fdiv double %t221, 10.0
+  store double %t222, ptr %t216
+  %t223 = load i64, ptr %t214
+  %t224 = add i64 %t223, 1
+  store i64 %t224, ptr %t214
+  br label %wcond_83
+wend_85:
+  br label %wcond_86
+wcond_86:
+  %t225 = load double, ptr %t216
+  %t226 = fcmp olt double %t225, 1.0
+  br i1 %t226, label %wbody_87, label %wend_88
+wbody_87:
+  %t227 = load double, ptr %t216
+  %t228 = fmul double %t227, 10.0
+  store double %t228, ptr %t216
+  %t229 = load i64, ptr %t214
+  %t230 = sub i64 %t229, 1
+  store i64 %t230, ptr %t214
+  br label %wcond_86
+wend_88:
+  br label %endif_82
+endif_82:
+  store ptr @.us_rt_str_core.25, ptr %t231
+  %t232 = load i64, ptr %t171
+  %t233 = icmp eq i64 %t232, 69
+  br i1 %t233, label %then_89, label %endif_91
+then_89:
+  %t234 = load ptr, ptr %t231
+  %t235 = call ptr @up_str_overwrite(ptr %t234, ptr @.us_rt_str_core.26, i32 %t213, i1 0)
+  store ptr %t235, ptr %t231
+  br label %endif_91
+endif_91:
+  store ptr @.us_rt_str_core.27, ptr %t236
+  %t237 = load i64, ptr %t214
+  store i64 %t237, ptr %t238
+  %t239 = load i64, ptr %t238
+  %t240 = icmp slt i64 %t239, 0
+  br i1 %t240, label %then_92, label %endif_94
+then_92:
   %t241 = load ptr, ptr %t236
-  %t242 = call ptr @up_str_concat(ptr @.us_rt_str_core.26, ptr %t241)
-  %t243 = load ptr, ptr %t236
-  %t244 = call ptr @up_str_overwrite(ptr %t243, ptr %t242, i32 %t187, i1 0)
-  store ptr %t244, ptr %t236
-  call void @up_scope_exit(i32 %t240)
-  br label %endif_90
-endif_90:
-  %t245 = load double, ptr %t194
-  %t246 = load i64, ptr %t189
-  %t247 = call ptr @up_format_float(double %t245, i64 %t246)
-  call void @up_str_promote(ptr %t247, i32 %t187)
-  store ptr %t247, ptr %t248
-  %t251 = load i1, ptr %t67
-  store i1 %t251, ptr %t250
-  br i1 %t251, label %srhs_91, label %send_92
-srhs_91:
-  %t252 = load i64, ptr %t189
-  %t253 = icmp eq i64 %t252, 0
-  store i1 %t253, ptr %t250
-  br label %send_92
-send_92:
-  %t254 = load i1, ptr %t250
-  store i1 %t254, ptr %t249
-  br i1 %t254, label %srhs_93, label %send_94
-srhs_93:
-  %t255 = load ptr, ptr %t248
-  %t256 = call i64 @up_str_index_of(ptr %t255, ptr @.us_rt_str_core.27)
-  %t257 = icmp slt i64 %t256, 0
-  store i1 %t257, ptr %t249
-  br label %send_94
-send_94:
-  %t258 = load i1, ptr %t249
-  br i1 %t258, label %then_95, label %endif_97
+  %t242 = call ptr @up_str_overwrite(ptr %t241, ptr @.us_rt_str_core.28, i32 %t213, i1 0)
+  store ptr %t242, ptr %t236
+  %t243 = load i64, ptr %t238
+  %t244 = sub i64 0, %t243
+  store i64 %t244, ptr %t238
+  br label %endif_94
+endif_94:
+  %t245 = load i64, ptr %t238
+  %t246 = call ptr @up_int_to_str(i64 %t245)
+  store ptr %t246, ptr %t247
+  %t248 = load ptr, ptr %t247
+  %t249 = call i64 @up_str_len(ptr %t248)
+  %t250 = icmp eq i64 %t249, 1
+  br i1 %t250, label %then_95, label %endif_97
 then_95:
-  %t259 = call i32 @up_scope_enter()
-  %t260 = load ptr, ptr %t248
-  %t261 = call ptr @up_str_concat(ptr %t260, ptr @.us_rt_str_core.28)
-  %t262 = load ptr, ptr %t248
-  %t263 = call ptr @up_str_overwrite(ptr %t262, ptr %t261, i32 %t187, i1 0)
-  store ptr %t263, ptr %t248
-  call void @up_scope_exit(i32 %t259)
+  %t251 = call i32 @up_scope_enter()
+  %t252 = load ptr, ptr %t247
+  %t253 = call ptr @up_str_concat(ptr @.us_rt_str_core.29, ptr %t252)
+  %t254 = load ptr, ptr %t247
+  %t255 = call ptr @up_str_overwrite(ptr %t254, ptr %t253, i32 %t213, i1 0)
+  store ptr %t255, ptr %t247
+  call void @up_scope_exit(i32 %t251)
   br label %endif_97
 endif_97:
-  %t264 = load ptr, ptr %t248
-  %t265 = load ptr, ptr %t220
-  %t266 = call ptr @up_str_concat(ptr %t264, ptr %t265)
-  %t267 = load ptr, ptr %t225
-  %t268 = call ptr @up_str_concat(ptr %t266, ptr %t267)
-  %t269 = load ptr, ptr %t236
-  %t270 = call ptr @up_str_concat(ptr %t268, ptr %t269)
-  %t271 = load ptr, ptr %t180
-  %t272 = call ptr @up_str_overwrite(ptr %t271, ptr %t270, i32 %t1, i1 0)
-  store ptr %t272, ptr %t180
-  call void @up_scope_exit(i32 %t187)
-  br label %endif_65
-else_64:
-  %t275 = load i64, ptr %t129
-  %t276 = icmp sge i64 %t275, 0
-  store i1 %t276, ptr %t274
-  br i1 %t276, label %send_99, label %srhs_98
+  %t256 = load double, ptr %t216
+  %t257 = load i64, ptr %t195
+  %t258 = call ptr @up_format_float(double %t256, i64 %t257)
+  call void @up_str_promote(ptr %t258, i32 %t213)
+  store ptr %t258, ptr %t259
+  %t262 = load i1, ptr %t67
+  store i1 %t262, ptr %t261
+  br i1 %t262, label %srhs_98, label %send_99
 srhs_98:
-  %t277 = load i64, ptr %t165
-  %t278 = icmp eq i64 %t277, 102
-  store i1 %t278, ptr %t274
+  %t263 = load i64, ptr %t195
+  %t264 = icmp eq i64 %t263, 0
+  store i1 %t264, ptr %t261
   br label %send_99
 send_99:
-  %t279 = load i1, ptr %t274
-  store i1 %t279, ptr %t273
-  br i1 %t279, label %send_101, label %srhs_100
+  %t265 = load i1, ptr %t261
+  store i1 %t265, ptr %t260
+  br i1 %t265, label %srhs_100, label %send_101
 srhs_100:
-  %t280 = load i64, ptr %t165
-  %t281 = icmp eq i64 %t280, 70
-  store i1 %t281, ptr %t273
+  %t266 = load ptr, ptr %t259
+  %t267 = call i64 @up_str_index_of(ptr %t266, ptr @.us_rt_str_core.30)
+  %t268 = icmp slt i64 %t267, 0
+  store i1 %t268, ptr %t260
   br label %send_101
 send_101:
-  %t282 = load i1, ptr %t273
-  br i1 %t282, label %then_102, label %else_103
+  %t269 = load i1, ptr %t260
+  br i1 %t269, label %then_102, label %endif_104
 then_102:
-  %t283 = call i32 @up_scope_enter()
-  %t284 = load i64, ptr %t129
-  store i64 %t284, ptr %t285
-  %t286 = load i64, ptr %t285
-  %t287 = icmp slt i64 %t286, 0
-  br i1 %t287, label %then_105, label %endif_107
-then_105:
-  store i64 6, ptr %t285
-  br label %endif_107
-endif_107:
-  %t288 = load double, ptr %t176
-  %t289 = load i64, ptr %t285
-  %t290 = call ptr @up_format_float(double %t288, i64 %t289)
-  %t291 = load ptr, ptr %t180
-  %t292 = call ptr @up_str_overwrite(ptr %t291, ptr %t290, i32 %t1, i1 0)
-  store ptr %t292, ptr %t180
-  %t295 = load i1, ptr %t67
-  store i1 %t295, ptr %t294
-  br i1 %t295, label %srhs_108, label %send_109
-srhs_108:
-  %t296 = load i64, ptr %t285
-  %t297 = icmp eq i64 %t296, 0
-  store i1 %t297, ptr %t294
-  br label %send_109
-send_109:
-  %t298 = load i1, ptr %t294
-  store i1 %t298, ptr %t293
-  br i1 %t298, label %srhs_110, label %send_111
-srhs_110:
-  %t299 = load ptr, ptr %t180
-  %t300 = call i64 @up_str_index_of(ptr %t299, ptr @.us_rt_str_core.29)
-  %t301 = icmp slt i64 %t300, 0
-  store i1 %t301, ptr %t293
-  br label %send_111
-send_111:
-  %t302 = load i1, ptr %t293
-  br i1 %t302, label %then_112, label %endif_114
-then_112:
-  %t303 = call i32 @up_scope_enter()
-  %t304 = load ptr, ptr %t180
-  %t305 = call ptr @up_str_concat(ptr %t304, ptr @.us_rt_str_core.30)
-  %t306 = load ptr, ptr %t180
-  %t307 = call ptr @up_str_overwrite(ptr %t306, ptr %t305, i32 %t1, i1 0)
-  store ptr %t307, ptr %t180
-  call void @up_scope_exit(i32 %t303)
-  br label %endif_114
-endif_114:
-  call void @up_scope_exit(i32 %t283)
-  br label %endif_104
-else_103:
-  %t308 = call i32 @up_scope_enter()
-  %t309 = load double, ptr %t176
-  %t310 = call ptr @up_float_to_str(double %t309)
-  %t311 = load ptr, ptr %t180
-  %t312 = call ptr @up_str_overwrite(ptr %t311, ptr %t310, i32 %t1, i1 0)
-  store ptr %t312, ptr %t180
-  call void @up_scope_exit(i32 %t308)
+  %t270 = call i32 @up_scope_enter()
+  %t271 = load ptr, ptr %t259
+  %t272 = call ptr @up_str_concat(ptr %t271, ptr @.us_rt_str_core.31)
+  %t273 = load ptr, ptr %t259
+  %t274 = call ptr @up_str_overwrite(ptr %t273, ptr %t272, i32 %t213, i1 0)
+  store ptr %t274, ptr %t259
+  call void @up_scope_exit(i32 %t270)
   br label %endif_104
 endif_104:
-  br label %endif_65
-endif_65:
-  %t313 = load i1, ptr %t116
-  br i1 %t313, label %then_115, label %endif_117
-then_115:
+  %t275 = load ptr, ptr %t259
+  %t276 = load ptr, ptr %t231
+  %t277 = call ptr @up_str_concat(ptr %t275, ptr %t276)
+  %t278 = load ptr, ptr %t236
+  %t279 = call ptr @up_str_concat(ptr %t277, ptr %t278)
+  %t280 = load ptr, ptr %t247
+  %t281 = call ptr @up_str_concat(ptr %t279, ptr %t280)
+  %t282 = load ptr, ptr %t186
+  %t283 = call ptr @up_str_overwrite(ptr %t282, ptr %t281, i32 %t1, i1 0)
+  store ptr %t283, ptr %t186
+  call void @up_scope_exit(i32 %t213)
+  br label %endif_79
+endif_79:
+  call void @up_scope_exit(i32 %t193)
+  br label %endif_71
+else_70:
+  %t286 = load i64, ptr %t133
+  %t287 = icmp sge i64 %t286, 0
+  store i1 %t287, ptr %t285
+  br i1 %t287, label %send_106, label %srhs_105
+srhs_105:
+  %t288 = load i64, ptr %t171
+  %t289 = icmp eq i64 %t288, 102
+  store i1 %t289, ptr %t285
+  br label %send_106
+send_106:
+  %t290 = load i1, ptr %t285
+  store i1 %t290, ptr %t284
+  br i1 %t290, label %send_108, label %srhs_107
+srhs_107:
+  %t291 = load i64, ptr %t171
+  %t292 = icmp eq i64 %t291, 70
+  store i1 %t292, ptr %t284
+  br label %send_108
+send_108:
+  %t293 = load i1, ptr %t284
+  br i1 %t293, label %then_109, label %else_110
+then_109:
+  %t294 = call i32 @up_scope_enter()
+  %t295 = load i64, ptr %t133
+  store i64 %t295, ptr %t296
+  %t297 = load i64, ptr %t296
+  %t298 = icmp slt i64 %t297, 0
+  br i1 %t298, label %then_112, label %endif_114
+then_112:
+  store i64 6, ptr %t296
+  br label %endif_114
+endif_114:
+  %t299 = load double, ptr %t182
+  %t300 = load i64, ptr %t296
+  %t301 = call ptr @up_format_float(double %t299, i64 %t300)
+  %t302 = load ptr, ptr %t186
+  %t303 = call ptr @up_str_overwrite(ptr %t302, ptr %t301, i32 %t1, i1 0)
+  store ptr %t303, ptr %t186
+  %t306 = load i1, ptr %t67
+  store i1 %t306, ptr %t305
+  br i1 %t306, label %srhs_115, label %send_116
+srhs_115:
+  %t307 = load i64, ptr %t296
+  %t308 = icmp eq i64 %t307, 0
+  store i1 %t308, ptr %t305
+  br label %send_116
+send_116:
+  %t309 = load i1, ptr %t305
+  store i1 %t309, ptr %t304
+  br i1 %t309, label %srhs_117, label %send_118
+srhs_117:
+  %t310 = load ptr, ptr %t186
+  %t311 = call i64 @up_str_index_of(ptr %t310, ptr @.us_rt_str_core.32)
+  %t312 = icmp slt i64 %t311, 0
+  store i1 %t312, ptr %t304
+  br label %send_118
+send_118:
+  %t313 = load i1, ptr %t304
+  br i1 %t313, label %then_119, label %endif_121
+then_119:
   %t314 = call i32 @up_scope_enter()
-  %t315 = load ptr, ptr %t180
-  %t316 = call i64 @up_str_index_of(ptr %t315, ptr @.us_rt_str_core.31)
-  store i64 %t316, ptr %t317
-  %t318 = load i64, ptr %t317
-  %t319 = icmp sge i64 %t318, 0
-  br i1 %t319, label %then_118, label %else_119
-then_118:
-  %t320 = call i32 @up_scope_enter()
-  %t321 = load ptr, ptr %t180
-  %t322 = load i64, ptr %t317
-  %t323 = call ptr @up_str_slice(ptr %t321, i64 0, i64 %t322)
-  %t324 = call ptr @up_rt_str_core_rtFmtGroupCommas(ptr %t323)
-  %t325 = load ptr, ptr %t180
-  %t326 = load i64, ptr %t317
-  %t327 = load ptr, ptr %t180
-  %t328 = call i64 @up_str_len(ptr %t327)
-  %t329 = call ptr @up_str_slice(ptr %t325, i64 %t326, i64 %t328)
-  %t330 = call ptr @up_str_concat(ptr %t324, ptr %t329)
-  %t331 = load ptr, ptr %t180
-  %t332 = call ptr @up_str_overwrite(ptr %t331, ptr %t330, i32 %t1, i1 0)
-  store ptr %t332, ptr %t180
-  call void @up_scope_exit(i32 %t320)
-  br label %endif_120
-else_119:
-  %t333 = call i32 @up_scope_enter()
-  %t334 = load ptr, ptr %t180
-  call void @up_str_mark_shared(ptr %t334)
-  %t335 = call ptr @up_rt_str_core_rtFmtGroupCommas(ptr %t334)
-  %t336 = load ptr, ptr %t180
-  %t337 = call ptr @up_str_overwrite(ptr %t336, ptr %t335, i32 %t1, i1 1)
-  store ptr %t337, ptr %t180
-  call void @up_scope_exit(i32 %t333)
-  br label %endif_120
-endif_120:
+  %t315 = load ptr, ptr %t186
+  %t316 = call ptr @up_str_concat(ptr %t315, ptr @.us_rt_str_core.33)
+  %t317 = load ptr, ptr %t186
+  %t318 = call ptr @up_str_overwrite(ptr %t317, ptr %t316, i32 %t1, i1 0)
+  store ptr %t318, ptr %t186
   call void @up_scope_exit(i32 %t314)
-  br label %endif_117
-endif_117:
-  store ptr @.us_rt_str_core.32, ptr %t338
-  %t339 = load i1, ptr %t174
-  br i1 %t339, label %then_121, label %else_122
-then_121:
-  %t340 = load ptr, ptr %t338
-  %t341 = call ptr @up_str_overwrite(ptr %t340, ptr @.us_rt_str_core.33, i32 %t1, i1 0)
-  store ptr %t341, ptr %t338
-  br label %endif_123
-else_122:
-  %t342 = load i64, ptr %t40
-  %t343 = icmp eq i64 %t342, 43
-  br i1 %t343, label %then_124, label %else_125
-then_124:
-  %t344 = load ptr, ptr %t338
-  %t345 = call ptr @up_str_overwrite(ptr %t344, ptr @.us_rt_str_core.34, i32 %t1, i1 0)
-  store ptr %t345, ptr %t338
-  br label %endif_126
-else_125:
-  %t346 = load i64, ptr %t40
-  %t347 = icmp eq i64 %t346, 32
-  br i1 %t347, label %then_127, label %endif_129
-then_127:
-  %t348 = load ptr, ptr %t338
-  %t349 = call ptr @up_str_overwrite(ptr %t348, ptr @.us_rt_str_core.35, i32 %t1, i1 0)
-  store ptr %t349, ptr %t338
-  br label %endif_129
-endif_129:
-  br label %endif_126
-endif_126:
-  br label %endif_123
-endif_123:
-  %t350 = load i1, ptr %t67
-  br i1 %t350, label %then_130, label %endif_132
-then_130:
-  %t351 = call i32 @up_scope_enter()
-  %t352 = load i64, ptr %t165
-  %t353 = icmp eq i64 %t352, 98
-  br i1 %t353, label %then_133, label %else_134
-then_133:
-  %t354 = call i32 @up_scope_enter()
-  %t355 = load ptr, ptr %t338
-  %t356 = call ptr @up_str_concat(ptr %t355, ptr @.us_rt_str_core.36)
-  %t357 = load ptr, ptr %t338
-  %t358 = call ptr @up_str_overwrite(ptr %t357, ptr %t356, i32 %t1, i1 0)
-  store ptr %t358, ptr %t338
-  call void @up_scope_exit(i32 %t354)
-  br label %endif_135
-else_134:
-  %t359 = load i64, ptr %t165
-  %t360 = icmp eq i64 %t359, 111
-  br i1 %t360, label %then_136, label %else_137
-then_136:
-  %t361 = call i32 @up_scope_enter()
-  %t362 = load ptr, ptr %t338
-  %t363 = call ptr @up_str_concat(ptr %t362, ptr @.us_rt_str_core.37)
-  %t364 = load ptr, ptr %t338
-  %t365 = call ptr @up_str_overwrite(ptr %t364, ptr %t363, i32 %t1, i1 0)
-  store ptr %t365, ptr %t338
-  call void @up_scope_exit(i32 %t361)
-  br label %endif_138
-else_137:
-  %t366 = load i64, ptr %t165
-  %t367 = icmp eq i64 %t366, 120
-  br i1 %t367, label %then_139, label %else_140
-then_139:
-  %t368 = call i32 @up_scope_enter()
-  %t369 = load ptr, ptr %t338
-  %t370 = call ptr @up_str_concat(ptr %t369, ptr @.us_rt_str_core.38)
-  %t371 = load ptr, ptr %t338
-  %t372 = call ptr @up_str_overwrite(ptr %t371, ptr %t370, i32 %t1, i1 0)
-  store ptr %t372, ptr %t338
-  call void @up_scope_exit(i32 %t368)
-  br label %endif_141
-else_140:
-  %t373 = load i64, ptr %t165
-  %t374 = icmp eq i64 %t373, 88
-  br i1 %t374, label %then_142, label %endif_144
-then_142:
-  %t375 = call i32 @up_scope_enter()
-  %t376 = load ptr, ptr %t338
-  %t377 = call ptr @up_str_concat(ptr %t376, ptr @.us_rt_str_core.39)
-  %t378 = load ptr, ptr %t338
-  %t379 = call ptr @up_str_overwrite(ptr %t378, ptr %t377, i32 %t1, i1 0)
-  store ptr %t379, ptr %t338
-  call void @up_scope_exit(i32 %t375)
-  br label %endif_144
-endif_144:
-  br label %endif_141
-endif_141:
-  br label %endif_138
-endif_138:
-  br label %endif_135
-endif_135:
-  call void @up_scope_exit(i32 %t351)
-  br label %endif_132
-endif_132:
-  %t382 = load i1, ptr %t79
-  store i1 %t382, ptr %t381
-  br i1 %t382, label %srhs_145, label %send_146
-srhs_145:
-  %t383 = load i64, ptr %t19
-  %t384 = icmp eq i64 %t383, 0
-  store i1 %t384, ptr %t381
-  br label %send_146
-send_146:
-  %t385 = load i1, ptr %t381
-  store i1 %t385, ptr %t380
-  br i1 %t385, label %srhs_147, label %send_148
-srhs_147:
-  %t386 = load i64, ptr %t91
-  %t387 = load ptr, ptr %t338
-  %t388 = call i64 @up_str_len(ptr %t387)
-  %t389 = load ptr, ptr %t180
-  %t390 = call i64 @up_str_len(ptr %t389)
-  %t391 = add i64 %t388, %t390
-  %t392 = icmp sgt i64 %t386, %t391
-  store i1 %t392, ptr %t380
-  br label %send_148
-send_148:
-  %t393 = load i1, ptr %t380
-  br i1 %t393, label %then_149, label %endif_151
+  br label %endif_121
+endif_121:
+  call void @up_scope_exit(i32 %t294)
+  br label %endif_111
+else_110:
+  %t319 = call i32 @up_scope_enter()
+  %t320 = load double, ptr %t182
+  %t321 = call ptr @up_float_to_str(double %t320)
+  %t322 = load ptr, ptr %t186
+  %t323 = call ptr @up_str_overwrite(ptr %t322, ptr %t321, i32 %t1, i1 0)
+  store ptr %t323, ptr %t186
+  call void @up_scope_exit(i32 %t319)
+  br label %endif_111
+endif_111:
+  br label %endif_71
+endif_71:
+  %t324 = load i1, ptr %t120
+  br i1 %t324, label %then_122, label %endif_124
+then_122:
+  %t325 = call i32 @up_scope_enter()
+  %t326 = load ptr, ptr %t186
+  %t327 = call i64 @up_str_index_of(ptr %t326, ptr @.us_rt_str_core.34)
+  store i64 %t327, ptr %t328
+  %t329 = load i64, ptr %t328
+  %t330 = icmp sge i64 %t329, 0
+  br i1 %t330, label %then_125, label %else_126
+then_125:
+  %t331 = call i32 @up_scope_enter()
+  %t332 = load ptr, ptr %t186
+  %t333 = load i64, ptr %t328
+  %t334 = call ptr @up_str_slice(ptr %t332, i64 0, i64 %t333)
+  %t335 = call ptr @up_rt_str_core_rtFmtGroupCommas(ptr %t334)
+  %t336 = load ptr, ptr %t186
+  %t337 = load i64, ptr %t328
+  %t338 = load ptr, ptr %t186
+  %t339 = call i64 @up_str_len(ptr %t338)
+  %t340 = call ptr @up_str_slice(ptr %t336, i64 %t337, i64 %t339)
+  %t341 = call ptr @up_str_concat(ptr %t335, ptr %t340)
+  %t342 = load ptr, ptr %t186
+  %t343 = call ptr @up_str_overwrite(ptr %t342, ptr %t341, i32 %t1, i1 0)
+  store ptr %t343, ptr %t186
+  call void @up_scope_exit(i32 %t331)
+  br label %endif_127
+else_126:
+  %t344 = call i32 @up_scope_enter()
+  %t345 = load ptr, ptr %t186
+  call void @up_str_mark_shared(ptr %t345)
+  %t346 = call ptr @up_rt_str_core_rtFmtGroupCommas(ptr %t345)
+  %t347 = load ptr, ptr %t186
+  %t348 = call ptr @up_str_overwrite(ptr %t347, ptr %t346, i32 %t1, i1 1)
+  store ptr %t348, ptr %t186
+  call void @up_scope_exit(i32 %t344)
+  br label %endif_127
+endif_127:
+  call void @up_scope_exit(i32 %t325)
+  br label %endif_124
+endif_124:
+  store ptr @.us_rt_str_core.35, ptr %t349
+  %t350 = load i1, ptr %t180
+  br i1 %t350, label %then_128, label %else_129
+then_128:
+  %t351 = load ptr, ptr %t349
+  %t352 = call ptr @up_str_overwrite(ptr %t351, ptr @.us_rt_str_core.36, i32 %t1, i1 0)
+  store ptr %t352, ptr %t349
+  br label %endif_130
+else_129:
+  %t353 = load i64, ptr %t40
+  %t354 = icmp eq i64 %t353, 43
+  br i1 %t354, label %then_131, label %else_132
+then_131:
+  %t355 = load ptr, ptr %t349
+  %t356 = call ptr @up_str_overwrite(ptr %t355, ptr @.us_rt_str_core.37, i32 %t1, i1 0)
+  store ptr %t356, ptr %t349
+  br label %endif_133
+else_132:
+  %t357 = load i64, ptr %t40
+  %t358 = icmp eq i64 %t357, 32
+  br i1 %t358, label %then_134, label %endif_136
+then_134:
+  %t359 = load ptr, ptr %t349
+  %t360 = call ptr @up_str_overwrite(ptr %t359, ptr @.us_rt_str_core.38, i32 %t1, i1 0)
+  store ptr %t360, ptr %t349
+  br label %endif_136
+endif_136:
+  br label %endif_133
+endif_133:
+  br label %endif_130
+endif_130:
+  %t361 = load i1, ptr %t67
+  br i1 %t361, label %then_137, label %endif_139
+then_137:
+  %t362 = call i32 @up_scope_enter()
+  %t363 = load i64, ptr %t171
+  %t364 = icmp eq i64 %t363, 98
+  br i1 %t364, label %then_140, label %else_141
+then_140:
+  %t365 = call i32 @up_scope_enter()
+  %t366 = load ptr, ptr %t349
+  %t367 = call ptr @up_str_concat(ptr %t366, ptr @.us_rt_str_core.39)
+  %t368 = load ptr, ptr %t349
+  %t369 = call ptr @up_str_overwrite(ptr %t368, ptr %t367, i32 %t1, i1 0)
+  store ptr %t369, ptr %t349
+  call void @up_scope_exit(i32 %t365)
+  br label %endif_142
+else_141:
+  %t370 = load i64, ptr %t171
+  %t371 = icmp eq i64 %t370, 111
+  br i1 %t371, label %then_143, label %else_144
+then_143:
+  %t372 = call i32 @up_scope_enter()
+  %t373 = load ptr, ptr %t349
+  %t374 = call ptr @up_str_concat(ptr %t373, ptr @.us_rt_str_core.40)
+  %t375 = load ptr, ptr %t349
+  %t376 = call ptr @up_str_overwrite(ptr %t375, ptr %t374, i32 %t1, i1 0)
+  store ptr %t376, ptr %t349
+  call void @up_scope_exit(i32 %t372)
+  br label %endif_145
+else_144:
+  %t377 = load i64, ptr %t171
+  %t378 = icmp eq i64 %t377, 120
+  br i1 %t378, label %then_146, label %else_147
+then_146:
+  %t379 = call i32 @up_scope_enter()
+  %t380 = load ptr, ptr %t349
+  %t381 = call ptr @up_str_concat(ptr %t380, ptr @.us_rt_str_core.41)
+  %t382 = load ptr, ptr %t349
+  %t383 = call ptr @up_str_overwrite(ptr %t382, ptr %t381, i32 %t1, i1 0)
+  store ptr %t383, ptr %t349
+  call void @up_scope_exit(i32 %t379)
+  br label %endif_148
+else_147:
+  %t384 = load i64, ptr %t171
+  %t385 = icmp eq i64 %t384, 88
+  br i1 %t385, label %then_149, label %endif_151
 then_149:
-  %t394 = call i32 @up_scope_enter()
-  %t395 = load i64, ptr %t91
-  %t396 = load ptr, ptr %t338
-  %t397 = call i64 @up_str_len(ptr %t396)
-  %t398 = sub i64 %t395, %t397
-  %t399 = load ptr, ptr %t180
-  %t400 = call i64 @up_str_len(ptr %t399)
-  %t401 = sub i64 %t398, %t400
-  store i64 %t401, ptr %t402
-  %t403 = call i64 @up_strbuf_new()
-  store i64 %t403, ptr %t404
-  %t405 = load i64, ptr %t404
-  %t406 = load ptr, ptr %t338
-  %t407 = call i64 @up_strbuf_append(i64 %t405, ptr %t406)
-  %t408 = load i64, ptr %t402
-  store i64 0, ptr %t409
-  br label %fcond_152
-fcond_152:
-  %t411 = load i64, ptr %t409
-  %t412 = icmp slt i64 %t411, %t408
-  br i1 %t412, label %fbody_153, label %fend_155
-fbody_153:
-  store i64 %t411, ptr %t410
-  %t413 = load i64, ptr %t404
-  %t414 = and i64 48, 255
-  %t415 = trunc i64 %t414 to i8
-  %t416 = call i64 @up_strbuf_append_byte(i64 %t413, i8 %t415)
-  br label %fstep_154
-fstep_154:
-  %t417 = load i64, ptr %t409
-  %t418 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t417, i64 1)
-  %t419 = extractvalue {i64, i1} %t418, 0
-  %t420 = extractvalue {i64, i1} %t418, 1
-  store i64 %t419, ptr %t409
-  br i1 %t420, label %fend_155, label %fcond_152
-fend_155:
-  %t421 = load i64, ptr %t404
-  %t422 = load ptr, ptr %t180
-  %t423 = call i64 @up_strbuf_append(i64 %t421, ptr %t422)
-  %t424 = load i64, ptr %t404
-  %t425 = call ptr @up_strbuf_str(i64 %t424)
-  %t426 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t425, i32 %t426)
-  call void @up_scope_exit(i32 %t1)
-  ret ptr %t425
+  %t386 = call i32 @up_scope_enter()
+  %t387 = load ptr, ptr %t349
+  %t388 = call ptr @up_str_concat(ptr %t387, ptr @.us_rt_str_core.42)
+  %t389 = load ptr, ptr %t349
+  %t390 = call ptr @up_str_overwrite(ptr %t389, ptr %t388, i32 %t1, i1 0)
+  store ptr %t390, ptr %t349
+  call void @up_scope_exit(i32 %t386)
+  br label %endif_151
 endif_151:
-  %t427 = load ptr, ptr %t338
-  %t428 = load ptr, ptr %t180
-  %t429 = call ptr @up_str_concat(ptr %t427, ptr %t428)
-  store ptr %t429, ptr %t430
-  %t431 = load i64, ptr %t19
-  %t432 = icmp eq i64 %t431, 0
-  br i1 %t432, label %then_156, label %endif_158
+  br label %endif_148
+endif_148:
+  br label %endif_145
+endif_145:
+  br label %endif_142
+endif_142:
+  call void @up_scope_exit(i32 %t362)
+  br label %endif_139
+endif_139:
+  %t393 = load i1, ptr %t79
+  store i1 %t393, ptr %t392
+  br i1 %t393, label %srhs_152, label %send_153
+srhs_152:
+  %t394 = load i64, ptr %t19
+  %t395 = icmp eq i64 %t394, 0
+  store i1 %t395, ptr %t392
+  br label %send_153
+send_153:
+  %t396 = load i1, ptr %t392
+  store i1 %t396, ptr %t391
+  br i1 %t396, label %srhs_154, label %send_155
+srhs_154:
+  %t397 = load i64, ptr %t91
+  %t398 = load ptr, ptr %t349
+  %t399 = call i64 @up_str_len(ptr %t398)
+  %t400 = load ptr, ptr %t186
+  %t401 = call i64 @up_str_len(ptr %t400)
+  %t402 = add i64 %t399, %t401
+  %t403 = icmp sgt i64 %t397, %t402
+  store i1 %t403, ptr %t391
+  br label %send_155
+send_155:
+  %t404 = load i1, ptr %t391
+  br i1 %t404, label %then_156, label %endif_158
 then_156:
-  store i64 2, ptr %t19
-  br label %endif_158
-endif_158:
-  %t433 = load ptr, ptr %t430
-  store ptr null, ptr %t430
-  %t434 = load i64, ptr %t18
-  %t435 = load i64, ptr %t19
-  %t436 = load i64, ptr %t91
-  %t437 = call ptr @up_rt_str_core_rtFmtApplyAlign(ptr %t433, i64 %t434, i64 %t435, i64 %t436)
-  %t438 = call i32 @up_scope_parent(i32 %t1)
-  call void @up_str_promote(ptr %t437, i32 %t438)
+  %t405 = call i32 @up_scope_enter()
+  %t406 = load i64, ptr %t91
+  %t407 = load ptr, ptr %t349
+  %t408 = call i64 @up_str_len(ptr %t407)
+  %t409 = sub i64 %t406, %t408
+  %t410 = load ptr, ptr %t186
+  %t411 = call i64 @up_str_len(ptr %t410)
+  %t412 = sub i64 %t409, %t411
+  store i64 %t412, ptr %t413
+  %t414 = call i64 @up_strbuf_new()
+  store i64 %t414, ptr %t415
+  %t416 = load i64, ptr %t415
+  %t417 = load ptr, ptr %t349
+  %t418 = call i64 @up_strbuf_append(i64 %t416, ptr %t417)
+  %t419 = load i64, ptr %t413
+  store i64 0, ptr %t420
+  br label %fcond_159
+fcond_159:
+  %t422 = load i64, ptr %t420
+  %t423 = icmp slt i64 %t422, %t419
+  br i1 %t423, label %fbody_160, label %fend_162
+fbody_160:
+  store i64 %t422, ptr %t421
+  %t424 = load i64, ptr %t415
+  %t425 = and i64 48, 255
+  %t426 = trunc i64 %t425 to i8
+  %t427 = call i64 @up_strbuf_append_byte(i64 %t424, i8 %t426)
+  br label %fstep_161
+fstep_161:
+  %t428 = load i64, ptr %t420
+  %t429 = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %t428, i64 1)
+  %t430 = extractvalue {i64, i1} %t429, 0
+  %t431 = extractvalue {i64, i1} %t429, 1
+  store i64 %t430, ptr %t420
+  br i1 %t431, label %fend_162, label %fcond_159
+fend_162:
+  %t432 = load i64, ptr %t415
+  %t433 = load ptr, ptr %t186
+  %t434 = call i64 @up_strbuf_append(i64 %t432, ptr %t433)
+  %t435 = load i64, ptr %t415
+  %t436 = call ptr @up_strbuf_str(i64 %t435)
+  %t437 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t436, i32 %t437)
   call void @up_scope_exit(i32 %t1)
-  ret ptr %t437
+  ret ptr %t436
+endif_158:
+  %t438 = load ptr, ptr %t349
+  %t439 = load ptr, ptr %t186
+  %t440 = call ptr @up_str_concat(ptr %t438, ptr %t439)
+  store ptr %t440, ptr %t441
+  %t442 = load i64, ptr %t19
+  %t443 = icmp eq i64 %t442, 0
+  br i1 %t443, label %then_163, label %endif_165
+then_163:
+  store i64 2, ptr %t19
+  br label %endif_165
+endif_165:
+  %t444 = load ptr, ptr %t441
+  store ptr null, ptr %t441
+  %t445 = load i64, ptr %t18
+  %t446 = load i64, ptr %t19
+  %t447 = load i64, ptr %t91
+  %t448 = call ptr @up_rt_str_core_rtFmtApplyAlign(ptr %t444, i64 %t445, i64 %t446, i64 %t447)
+  %t449 = call i32 @up_scope_parent(i32 %t1)
+  call void @up_str_promote(ptr %t448, i32 %t449)
+  call void @up_scope_exit(i32 %t1)
+  ret ptr %t448
 }
 
 define internal ptr @up_enc_utf8_sanitize(ptr %p0) {
@@ -12107,7 +12459,7 @@ then_1:
 endif_3:
   %t10 = load ptr, ptr %t2
   %t11 = load i64, ptr %t5
-  %t12 = call %UpSpan @up_str_read_n(ptr %t10, i64 0, i64 %t11, i32 635, i32 1)
+  %t12 = call %UpSpan @up_str_read_n(ptr %t10, i64 0, i64 %t11, i32 654, i32 1)
   store %UpSpan %t12, ptr %t13
   store i64 0, ptr %t14
   store i1 true, ptr %t15
@@ -12120,7 +12472,7 @@ wcond_4:
 wbody_5:
   %t19 = load %UpSpan, ptr %t13
   %t20 = load i64, ptr %t14
-  %t21 = call i64 @up_span_byte_at(%UpSpan %t19, i64 %t20, i32 639, i32 1)
+  %t21 = call i64 @up_span_byte_at(%UpSpan %t19, i64 %t20, i32 658, i32 1)
   store i64 %t21, ptr %t22
   %t23 = load i64, ptr %t22
   %t24 = icmp slt i64 %t23, 128
@@ -12158,7 +12510,7 @@ then_14:
   %t39 = load %UpSpan, ptr %t13
   %t40 = load i64, ptr %t14
   %t41 = add i64 %t40, 1
-  %t42 = call i64 @up_span_byte_at(%UpSpan %t39, i64 %t41, i32 643, i32 1)
+  %t42 = call i64 @up_span_byte_at(%UpSpan %t39, i64 %t41, i32 662, i32 1)
   store i64 %t42, ptr %t43
   %t44 = load i64, ptr %t43
   %t45 = and i64 %t44, 192
@@ -12202,12 +12554,12 @@ then_24:
   %t61 = load %UpSpan, ptr %t13
   %t62 = load i64, ptr %t14
   %t63 = add i64 %t62, 1
-  %t64 = call i64 @up_span_byte_at(%UpSpan %t61, i64 %t63, i32 646, i32 1)
+  %t64 = call i64 @up_span_byte_at(%UpSpan %t61, i64 %t63, i32 665, i32 1)
   store i64 %t64, ptr %t65
   %t66 = load %UpSpan, ptr %t13
   %t67 = load i64, ptr %t14
   %t68 = add i64 %t67, 2
-  %t69 = call i64 @up_span_byte_at(%UpSpan %t66, i64 %t68, i32 647, i32 1)
+  %t69 = call i64 @up_span_byte_at(%UpSpan %t66, i64 %t68, i32 666, i32 1)
   store i64 %t69, ptr %t70
   %t72 = load i64, ptr %t65
   %t73 = and i64 %t72, 192
@@ -12311,17 +12663,17 @@ then_50:
   %t113 = load %UpSpan, ptr %t13
   %t114 = load i64, ptr %t14
   %t115 = add i64 %t114, 1
-  %t116 = call i64 @up_span_byte_at(%UpSpan %t113, i64 %t115, i32 653, i32 1)
+  %t116 = call i64 @up_span_byte_at(%UpSpan %t113, i64 %t115, i32 672, i32 1)
   store i64 %t116, ptr %t117
   %t118 = load %UpSpan, ptr %t13
   %t119 = load i64, ptr %t14
   %t120 = add i64 %t119, 2
-  %t121 = call i64 @up_span_byte_at(%UpSpan %t118, i64 %t120, i32 654, i32 1)
+  %t121 = call i64 @up_span_byte_at(%UpSpan %t118, i64 %t120, i32 673, i32 1)
   store i64 %t121, ptr %t122
   %t123 = load %UpSpan, ptr %t13
   %t124 = load i64, ptr %t14
   %t125 = add i64 %t124, 3
-  %t126 = call i64 @up_span_byte_at(%UpSpan %t123, i64 %t125, i32 655, i32 1)
+  %t126 = call i64 @up_span_byte_at(%UpSpan %t123, i64 %t125, i32 674, i32 1)
   store i64 %t126, ptr %t127
   %t130 = load i64, ptr %t117
   %t131 = and i64 %t130, 192
@@ -12452,7 +12804,7 @@ wcond_80:
 wbody_81:
   %t179 = load %UpSpan, ptr %t13
   %t180 = load i64, ptr %t14
-  %t181 = call i64 @up_span_byte_at(%UpSpan %t179, i64 %t180, i32 669, i32 1)
+  %t181 = call i64 @up_span_byte_at(%UpSpan %t179, i64 %t180, i32 688, i32 1)
   store i64 %t181, ptr %t182
   %t183 = load i64, ptr %t182
   %t184 = icmp slt i64 %t183, 128
@@ -12496,7 +12848,7 @@ srhs_90:
   %t205 = load %UpSpan, ptr %t13
   %t206 = load i64, ptr %t14
   %t207 = add i64 %t206, 1
-  %t208 = call i64 @up_span_byte_at(%UpSpan %t205, i64 %t207, i32 673, i32 1)
+  %t208 = call i64 @up_span_byte_at(%UpSpan %t205, i64 %t207, i32 692, i32 1)
   %t209 = and i64 %t208, 192
   %t210 = icmp eq i64 %t209, 128
   store i1 %t210, ptr %t192
@@ -12514,7 +12866,7 @@ then_92:
   %t218 = load %UpSpan, ptr %t13
   %t219 = load i64, ptr %t14
   %t220 = add i64 %t219, 1
-  %t221 = call i64 @up_span_byte_at(%UpSpan %t218, i64 %t220, i32 675, i32 1)
+  %t221 = call i64 @up_span_byte_at(%UpSpan %t218, i64 %t220, i32 694, i32 1)
   %t222 = and i64 %t221, 255
   %t223 = trunc i64 %t222 to i8
   %t224 = call i64 @up_strbuf_append_byte(i64 %t217, i8 %t223)
@@ -12550,12 +12902,12 @@ then_99:
   %t239 = load %UpSpan, ptr %t13
   %t240 = load i64, ptr %t14
   %t241 = add i64 %t240, 1
-  %t242 = call i64 @up_span_byte_at(%UpSpan %t239, i64 %t241, i32 678, i32 1)
+  %t242 = call i64 @up_span_byte_at(%UpSpan %t239, i64 %t241, i32 697, i32 1)
   store i64 %t242, ptr %t243
   %t244 = load %UpSpan, ptr %t13
   %t245 = load i64, ptr %t14
   %t246 = add i64 %t245, 2
-  %t247 = call i64 @up_span_byte_at(%UpSpan %t244, i64 %t246, i32 679, i32 1)
+  %t247 = call i64 @up_span_byte_at(%UpSpan %t244, i64 %t246, i32 698, i32 1)
   store i64 %t247, ptr %t248
   %t250 = load i64, ptr %t243
   %t251 = and i64 %t250, 192
@@ -12688,17 +13040,17 @@ then_125:
   %t320 = load %UpSpan, ptr %t13
   %t321 = load i64, ptr %t14
   %t322 = add i64 %t321, 1
-  %t323 = call i64 @up_span_byte_at(%UpSpan %t320, i64 %t322, i32 693, i32 1)
+  %t323 = call i64 @up_span_byte_at(%UpSpan %t320, i64 %t322, i32 712, i32 1)
   store i64 %t323, ptr %t324
   %t325 = load %UpSpan, ptr %t13
   %t326 = load i64, ptr %t14
   %t327 = add i64 %t326, 2
-  %t328 = call i64 @up_span_byte_at(%UpSpan %t325, i64 %t327, i32 694, i32 1)
+  %t328 = call i64 @up_span_byte_at(%UpSpan %t325, i64 %t327, i32 713, i32 1)
   store i64 %t328, ptr %t329
   %t330 = load %UpSpan, ptr %t13
   %t331 = load i64, ptr %t14
   %t332 = add i64 %t331, 3
-  %t333 = call i64 @up_span_byte_at(%UpSpan %t330, i64 %t332, i32 695, i32 1)
+  %t333 = call i64 @up_span_byte_at(%UpSpan %t330, i64 %t332, i32 714, i32 1)
   store i64 %t333, ptr %t334
   %t337 = load i64, ptr %t324
   %t338 = and i64 %t337, 192
@@ -12889,7 +13241,7 @@ entry:
 body:
   %t1 = call i32 @up_scope_enter()
   store ptr %p0, ptr %t2
-  %t3 = call i64 @up_list_new(i32 %t1, i64 0, i64 8, i8 0, i32 720, i32 1)
+  %t3 = call i64 @up_list_new(i32 %t1, i64 0, i64 8, i8 0, i32 739, i32 1)
   store i64 %t3, ptr %t4
   %t5 = load ptr, ptr %t2
   %t6 = call i64 @up_str_len(ptr %t5)
@@ -12906,7 +13258,7 @@ then_1:
 endif_3:
   %t12 = load ptr, ptr %t2
   %t13 = load i64, ptr %t7
-  %t14 = call %UpSpan @up_str_read_n(ptr %t12, i64 0, i64 %t13, i32 723, i32 1)
+  %t14 = call %UpSpan @up_str_read_n(ptr %t12, i64 0, i64 %t13, i32 742, i32 1)
   store %UpSpan %t14, ptr %t15
   store i64 0, ptr %t16
   br label %wcond_4
@@ -12918,7 +13270,7 @@ wcond_4:
 wbody_5:
   %t20 = load %UpSpan, ptr %t15
   %t21 = load i64, ptr %t16
-  %t22 = call i64 @up_span_byte_at(%UpSpan %t20, i64 %t21, i32 726, i32 1)
+  %t22 = call i64 @up_span_byte_at(%UpSpan %t20, i64 %t21, i32 745, i32 1)
   store i64 %t22, ptr %t23
   %t24 = load i64, ptr %t23
   %t25 = icmp slt i64 %t24, 128
@@ -12926,7 +13278,7 @@ wbody_5:
 then_7:
   %t26 = load i64, ptr %t4
   %t27 = load i64, ptr %t23
-  %t28 = call ptr @up_list_push_slot(i64 %t26, i32 728, i32 1)
+  %t28 = call ptr @up_list_push_slot(i64 %t26, i32 747, i32 1)
   store i64 %t27, ptr %t28, !tbaa !20
   %t29 = load i64, ptr %t16
   %t30 = add i64 %t29, 1
@@ -12960,7 +13312,7 @@ then_14:
   %t43 = load %UpSpan, ptr %t15
   %t44 = load i64, ptr %t16
   %t45 = add i64 %t44, 1
-  %t46 = call i64 @up_span_byte_at(%UpSpan %t43, i64 %t45, i32 731, i32 1)
+  %t46 = call i64 @up_span_byte_at(%UpSpan %t43, i64 %t45, i32 750, i32 1)
   store i64 %t46, ptr %t47
   %t48 = load i64, ptr %t47
   %t49 = and i64 %t48, 192
@@ -12975,7 +13327,7 @@ then_17:
   %t56 = load i64, ptr %t47
   %t57 = and i64 %t56, 63
   %t58 = or i64 %t54, %t57
-  %t59 = call ptr @up_list_push_slot(i64 %t51, i32 733, i32 1)
+  %t59 = call ptr @up_list_push_slot(i64 %t51, i32 752, i32 1)
   store i64 %t58, ptr %t59, !tbaa !20
   %t60 = load i64, ptr %t16
   %t61 = add i64 %t60, 2
@@ -12983,7 +13335,7 @@ then_17:
   br label %endif_19
 else_18:
   %t62 = load i64, ptr %t4
-  %t63 = call ptr @up_list_push_slot(i64 %t62, i32 736, i32 1)
+  %t63 = call ptr @up_list_push_slot(i64 %t62, i32 755, i32 1)
   store i64 65533, ptr %t63, !tbaa !20
   %t64 = load i64, ptr %t16
   %t65 = add i64 %t64, 1
@@ -13019,12 +13371,12 @@ then_24:
   %t78 = load %UpSpan, ptr %t15
   %t79 = load i64, ptr %t16
   %t80 = add i64 %t79, 1
-  %t81 = call i64 @up_span_byte_at(%UpSpan %t78, i64 %t80, i32 740, i32 1)
+  %t81 = call i64 @up_span_byte_at(%UpSpan %t78, i64 %t80, i32 759, i32 1)
   store i64 %t81, ptr %t82
   %t83 = load %UpSpan, ptr %t15
   %t84 = load i64, ptr %t16
   %t85 = add i64 %t84, 2
-  %t86 = call i64 @up_span_byte_at(%UpSpan %t83, i64 %t85, i32 741, i32 1)
+  %t86 = call i64 @up_span_byte_at(%UpSpan %t83, i64 %t85, i32 760, i32 1)
   store i64 %t86, ptr %t87
   %t89 = load i64, ptr %t82
   %t90 = and i64 %t89, 192
@@ -13104,7 +13456,7 @@ then_43:
   %t126 = load i64, ptr %t87
   %t127 = and i64 %t126, 63
   %t128 = or i64 %t125, %t127
-  %t129 = call ptr @up_list_push_slot(i64 %t116, i32 746, i32 1)
+  %t129 = call ptr @up_list_push_slot(i64 %t116, i32 765, i32 1)
   store i64 %t128, ptr %t129, !tbaa !20
   %t130 = load i64, ptr %t16
   %t131 = add i64 %t130, 3
@@ -13112,7 +13464,7 @@ then_43:
   br label %endif_45
 else_44:
   %t132 = load i64, ptr %t4
-  %t133 = call ptr @up_list_push_slot(i64 %t132, i32 749, i32 1)
+  %t133 = call ptr @up_list_push_slot(i64 %t132, i32 768, i32 1)
   store i64 65533, ptr %t133, !tbaa !20
   %t134 = load i64, ptr %t16
   %t135 = add i64 %t134, 1
@@ -13148,17 +13500,17 @@ then_50:
   %t148 = load %UpSpan, ptr %t15
   %t149 = load i64, ptr %t16
   %t150 = add i64 %t149, 1
-  %t151 = call i64 @up_span_byte_at(%UpSpan %t148, i64 %t150, i32 753, i32 1)
+  %t151 = call i64 @up_span_byte_at(%UpSpan %t148, i64 %t150, i32 772, i32 1)
   store i64 %t151, ptr %t152
   %t153 = load %UpSpan, ptr %t15
   %t154 = load i64, ptr %t16
   %t155 = add i64 %t154, 2
-  %t156 = call i64 @up_span_byte_at(%UpSpan %t153, i64 %t155, i32 754, i32 1)
+  %t156 = call i64 @up_span_byte_at(%UpSpan %t153, i64 %t155, i32 773, i32 1)
   store i64 %t156, ptr %t157
   %t158 = load %UpSpan, ptr %t15
   %t159 = load i64, ptr %t16
   %t160 = add i64 %t159, 3
-  %t161 = call i64 @up_span_byte_at(%UpSpan %t158, i64 %t160, i32 755, i32 1)
+  %t161 = call i64 @up_span_byte_at(%UpSpan %t158, i64 %t160, i32 774, i32 1)
   store i64 %t161, ptr %t162
   %t165 = load i64, ptr %t152
   %t166 = and i64 %t165, 192
@@ -13253,7 +13605,7 @@ then_71:
   %t211 = load i64, ptr %t162
   %t212 = and i64 %t211, 63
   %t213 = or i64 %t210, %t212
-  %t214 = call ptr @up_list_push_slot(i64 %t196, i32 760, i32 1)
+  %t214 = call ptr @up_list_push_slot(i64 %t196, i32 779, i32 1)
   store i64 %t213, ptr %t214, !tbaa !20
   %t215 = load i64, ptr %t16
   %t216 = add i64 %t215, 4
@@ -13261,7 +13613,7 @@ then_71:
   br label %endif_73
 else_72:
   %t217 = load i64, ptr %t4
-  %t218 = call ptr @up_list_push_slot(i64 %t217, i32 763, i32 1)
+  %t218 = call ptr @up_list_push_slot(i64 %t217, i32 782, i32 1)
   store i64 65533, ptr %t218, !tbaa !20
   %t219 = load i64, ptr %t16
   %t220 = add i64 %t219, 1
@@ -13271,7 +13623,7 @@ endif_73:
   br label %endif_52
 else_51:
   %t221 = load i64, ptr %t4
-  %t222 = call ptr @up_list_push_slot(i64 %t221, i32 767, i32 1)
+  %t222 = call ptr @up_list_push_slot(i64 %t221, i32 786, i32 1)
   store i64 65533, ptr %t222, !tbaa !20
   %t223 = load i64, ptr %t16
   %t224 = add i64 %t223, 1

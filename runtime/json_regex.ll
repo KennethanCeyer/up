@@ -2065,6 +2065,11 @@ run:
 slice:
   %so = call i64 @up_regmatch_so(ptr %pm)
   %eo = call i64 @up_regmatch_eo(ptr %pm)
+  %so_neg = icmp slt i64 %so, 0
+  %eo_lt = icmp slt i64 %eo, %so
+  %bad_rng = or i1 %so_neg, %eo_lt
+  br i1 %bad_rng, label %empty, label %do_slice
+do_slice:
   %n = sub i64 %eo, %so
   %src = getelementptr i8, ptr %text, i64 %so
   %out = call ptr @up_str_copy_scope(ptr %src, i64 %n)
@@ -2110,23 +2115,28 @@ init:
   %rp = getelementptr %UpRegex, ptr %r, i32 0, i32 0
   br label %loop
 loop:
-  %cur = phi ptr [ %text, %init ], [ %next, %adv ]
-  %cnt = phi i64 [ 0, %init ], [ %cnt_n, %adv ]
+  %cur = phi ptr [ %text, %init ], [ %next, %adv_nonempty ]
+  %cnt = phi i64 [ 0, %init ], [ %cnt_n, %adv_nonempty ]
   %ch = load i8, ptr %cur
-  %end = icmp eq i8 %ch, 0
-  br i1 %end, label %done, label %exec
+  %at_end = icmp eq i8 %ch, 0
+  %not_start = icmp ne ptr %cur, %text
+  %stop_end = and i1 %at_end, %not_start
+  br i1 %stop_end, label %done, label %exec
 exec:
-  %not_bol = icmp ne ptr %cur, %text
-  %eflags = select i1 %not_bol, i32 1, i32 0
+  %eflags = select i1 %not_start, i32 1, i32 0
   %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 %eflags)
   %hit = icmp eq i32 %rc, 0
   br i1 %hit, label %adv, label %done
 adv:
+  %cnt_n = add i64 %cnt, 1
+  br i1 %at_end, label %done_hit, label %adv_nonempty
+done_hit:
+  ret i64 %cnt_n
+adv_nonempty:
   %eo = call i64 @up_regmatch_eo(ptr %pm)
   %z = icmp sle i64 %eo, 0
   %step = select i1 %z, i64 1, i64 %eo
   %next = getelementptr i8, ptr %cur, i64 %step
-  %cnt_n = add i64 %cnt, 1
   br label %loop
 done:
   ret i64 %cnt
@@ -2164,19 +2174,27 @@ init:
 loop:
   %cur = phi ptr [ %t_safe, %init ], [ %next, %adv_join ]
   %ch = load i8, ptr %cur
-  %end = icmp eq i8 %ch, 0
-  br i1 %end, label %finish, label %exec
+  %at_end = icmp eq i8 %ch, 0
+  %not_start = icmp ne ptr %cur, %t_safe
+  %stop_end = and i1 %at_end, %not_start
+  br i1 %stop_end, label %finish, label %exec
 exec:
-  %not_bol = icmp ne ptr %cur, %t_safe
-  %eflags = select i1 %not_bol, i32 1, i32 0
+  %eflags = select i1 %not_start, i32 1, i32 0
   %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 %eflags)
   %hit = icmp eq i32 %rc, 0
   br i1 %hit, label %adv, label %tail
 adv:
   %so = call i64 @up_regmatch_so(ptr %pm)
   %eo = call i64 @up_regmatch_eo(ptr %pm)
+  %so_ok = icmp sgt i64 %so, 0
+  br i1 %so_ok, label %app_pre, label %app_repl
+app_pre:
   call void @up_rawbuf_append_bytes(ptr %buf, ptr %cur, i64 %so)
+  br label %app_repl
+app_repl:
   call void @up_rawbuf_append_bytes(ptr %buf, ptr %r_safe, i64 %rl)
+  br i1 %at_end, label %finish, label %chk_step
+chk_step:
   %z = icmp sle i64 %eo, 0
   br i1 %z, label %zero_step, label %norm_step
 zero_step:

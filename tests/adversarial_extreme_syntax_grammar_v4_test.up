@@ -1,0 +1,278 @@
+# Aggressive Extreme Syntax, Lexer, Parser Recovery, Recursion, and Grammar Ambiguity Suite (v4) for `up`.
+# Attacks:
+# 1. Deep `down` recursion bomb (`down down ... y`) -> E_NESTING_LIMIT (never stack-overflow SIGSEGV)
+# 2. Quadratic O(N^2) backtick-in-template lexer DoS bomb -> O(N) bounded completion
+# 3. Template interpolation `as?` + format specifiers + fill `=` align `>` + ternary + escaped braces
+# 4. UpQuery join/from & orderby chain-length cap (>512) -> E_NESTING_LIMIT
+# 5. Massive combinatorial malformed/ambiguous syntax torture matrix (truncated, unbalanced, NUL, bad UTF-8,
+#    dangling annotations, match/try/class/enum/interface/lambda/generic/pipe/destructuring/elvis recovery)
+
+import time
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Diag from src.diag
+
+func v4FrontendDiags(src: str, fname: str) -> List<Diag> {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    out = List<Diag>()
+    for i in range(len(lr.diags)) { out.push(lr.diags[i]) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { out.push(p.diags[i]) }
+    if len(out) > 0 || len(p.errs) > 0 { return out }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { out.push(tc.diags[i]) }
+    if len(out) > 0 { return out }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    for i in range(len(bc.diags)) { out.push(bc.diags[i]) }
+    return out
+}
+
+func v4HasCode(ds: List<Diag>, code: str) -> bool {
+    for i in range(len(ds)) {
+        if ds[i].code == code { return true }
+    }
+    return false
+}
+
+test "adversarial v4 syntax: deep down-chain recursion guard prevents compiler stack overflow" {
+    sb = StrBuf()
+    sb.append("func main() {\n  x = ")
+    for _ in range(1000) {
+        sb.append("down ")
+    }
+    sb.append("y\n}\n")
+    ds = v4FrontendDiags(sb.str(), "down_bomb.up")
+    assertTrue(v4HasCode(ds, "E_NESTING_LIMIT"))
+
+    # Mixed unary + down deep chain must also hit E_NESTING_LIMIT cleanly
+    sb2 = StrBuf()
+    sb2.append("func main() {\n  x = ")
+    for i in range(400) {
+        if (i % 2) == 0 { sb2.append("down ") } else { sb2.append("! ") }
+    }
+    sb2.append("true\n}\n")
+    ds2 = v4FrontendDiags(sb2.str(), "down_unary_bomb.up")
+    assertTrue(v4HasCode(ds2, "E_NESTING_LIMIT"))
+}
+
+test "adversarial v4 syntax: O(N) backtick-in-template lexer bomb and as? format specifiers" {
+    # 5000 backticks inside an unclosed template interpolation on one line must lex in O(N), not O(N^2)
+    sb = StrBuf()
+    sb.append("func main() { s = `{ ")
+    for _ in range(5000) {
+        sb.append("`")
+    }
+    sb.append("\n}\n")
+    t0 = time.nowMs()
+    lr = lexFileWithDiags(sb.str(), "bt_dos.up", 1, 1, 0)
+    elapsed = time.nowMs() - t0
+    assertTrue(len(lr.toks) > 0)
+    assertLt(elapsed, 2000)
+
+    # Template interpolation with `as?` followed by format spec `:04x` must NOT swallow format spec as ternary
+    u: float = 15.0
+    s1 = `{u as? int :04x}`
+    assertEq(s1, "000f")
+
+    # Ternary with `as?` inside branch + trailing format spec
+    flag = true
+    a: float = 10.0
+    b: float = 20.0
+    s2 = `{flag ? a as? int : b as? int :02x}`
+    assertEq(s2, "0a")
+    flag2 = false
+    s3 = `{flag2 ? a as? int : b as? int :02x}`
+    assertEq(s3, "14")
+
+    # Format specifier with fill `=` and right align `>` (`=>`) must remain intact
+    s4 = `{42:=>6}`
+    assertEq(s4, "====42")
+    s5 = `{42:*^6}`
+    assertEq(s5, "**42**")
+    s6 = `{{literal}} {7:03d}`
+    assertEq(s6, "{literal} 007")
+}
+
+test "adversarial v4 syntax: UpQuery join and orderby chain limits prevent runaway parsing" {
+    # >512 cross join clauses must terminate with E_NESTING_LIMIT
+    sbJ = StrBuf()
+    sbJ.append("func main() {\n  xs = [1]\n  q = from x in xs ")
+    for i in range(520) {
+        sbJ.append("cross join j" + str(i) + " in xs ")
+    }
+    sbJ.append("select x\n}\n")
+    dsJ = v4FrontendDiags(sbJ.str(), "uq_join_bomb.up")
+    assertTrue(v4HasCode(dsJ, "E_NESTING_LIMIT"))
+
+    # >512 orderby keys must terminate with E_NESTING_LIMIT
+    sbO = StrBuf()
+    sbO.append("func main() {\n  xs = [1]\n  q = from x in xs orderby ")
+    for i in range(520) {
+        if i > 0 { sbO.append(", ") }
+        sbO.append("x")
+    }
+    sbO.append(" select x\n}\n")
+    dsO = v4FrontendDiags(sbO.str(), "uq_ord_bomb.up")
+    assertTrue(v4HasCode(dsO, "E_NESTING_LIMIT"))
+}
+
+test "adversarial v4 syntax: massive malformed grammar torture matrix recovers without crashing" {
+    # Every malformed program must produce >=1 diagnostic or parser error and terminate cleanly
+    malformed = [
+        "func",
+        "func () {}",
+        "func f(a:, b: int) {}",
+        "func f(a: int = ) {}",
+        "func f<T: >(x: T) {}",
+        "func f<T>(x: T) where T: {}",
+        "class",
+        "class A : {}",
+        "class A { x: }",
+        "class A { @ann }",
+        "class A { func init( { } }",
+        "interface I : { func m() }",
+        "enum E { = 1 }",
+        "enum E { A = , B }",
+        "enum E { A = 99999999999999999999999999 }",
+        "type",
+        "type A =",
+        "type A = | int",
+        "type A = int |",
+        "type A = Map<int,>",
+        "type A = List<>",
+        "type A = Array[int|]",
+        "type A = Array[|3]",
+        "type A = (int, ) ->",
+        "func main() { if }",
+        "func main() { if true }",
+        "func main() { if true { } else }",
+        "func main() { while }",
+        "func main() { for in [1] {} }",
+        "func main() { for x [1] {} }",
+        "func main() { match }",
+        "func main() { match x { => 1 } }",
+        "func main() { match x { 1 => } }",
+        "func main() { match x { 1 if => 2 } }",
+        "func main() { try {} }",
+        "func main() { try {} catch }",
+        "func main() { try {} catch e }",
+        "func main() { try {} finally }",
+        "func main() { with {} }",
+        "func main() { with x = {} }",
+        "func main() { x = [1, 2, }",
+        "func main() { x = { a: 1, b: } }",
+        "func main() { x = (1 + ) }",
+        "func main() { x = a ? b }",
+        "func main() { x = a ? : c }",
+        "func main() { x = a |> }",
+        "func main() { x = |> a }",
+        "func main() { x = a ?? }",
+        "func main() { x = a ?: }",
+        "func main() { x = (a, b) => }",
+        "func main() { x = (a: ) => a }",
+        "func main() { 1 + 2 = 3 }",
+        "func main() { \"abc\" = \"def\" }",
+        "func main() { (a + b) += 1 }",
+        "func main() { _ += 1 }",
+        "func main() { from x in [1] left join y in [2] select x }",
+        "func main() { from x in [1] join y in [2] select x }",
+        "func main() { from x in [1] groupby x select x }",
+        "func main() { s = \"unterminated",
+        "func main() { s = `unterminated {1 + 2",
+        "func main() { s = `unclosed {1 + 2` }",
+        "func main() { s = \"\"\"unterminated triple",
+        "func main() { /* unterminated block comment",
+        "func main() { /* nested /* block comment */ still open }",
+        "func main() { x = 1e }",
+        "func main() { x = 1e+ }",
+        "func main() { x = 1e9999 }",
+        "func main() { x = 999999999999999999999999999999 }",
+        "func main() { x = 0x }",
+        "func main() { x = 0b2 }",
+        "func main() { x = 0o9 }",
+        "func main() { x = @unknown_expr }",
+        "import",
+        "import from",
+        "import { a, } from",
+        "export",
+        "const = 1",
+        "var = 1",
+        "func main() { return return }",
+        "func main() { break 123 }",
+        "func main() { continue 123 }",
+        "func main() { [a, ] = [1] }",
+        "func main() { (a, ) = (1, 2) }",
+        "func main() { f(1, , 2) }",
+        "func main() { a.. }",
+        "func main() { a..= }",
+        "func main() { x = a as }",
+        "func main() { x = a is }",
+        "func main() { x = a as? }",
+        "func main() { x = a. }",
+        "func main() { x = a?. }",
+        "func main() { x = a[] }",
+    ]
+    badAccepted = ""
+    for i in range(len(malformed)) {
+        src = malformed[i]
+        lr = lexFileWithDiags(src, "malf_" + str(i) + ".up", 1, 1, 0)
+        p = Parser(lr.toks)
+        p.sources["malf_" + str(i) + ".up"] = src
+        p.parseProgram()
+        totalErrs = len(lr.diags) + len(p.diags) + len(p.errs)
+        if totalErrs == 0 {
+            tc = TypeChecker(p)
+            tc.checkProgram()
+            totalErrs += len(tc.diags) + len(tc.errs)
+        }
+        if totalErrs == 0 {
+            badAccepted = badAccepted + "[" + str(i) + ":" + src + "] "
+        }
+    }
+    assertEq(badAccepted, "")
+}
+
+test "adversarial v4 syntax: ambiguous valid grammar expressions resolve deterministically" {
+    # Generic angle brackets vs relational comparisons and bit shifts
+    m = Map<str, List<Map<str, int>>>()
+    inner = Map<str, int>()
+    inner["k"] = 7
+    lst = List<Map<str, int>>()
+    lst.push(inner)
+    m["top"] = lst
+    assertEq(m["top"][0]["k"], 7)
+
+    # Unary chains: + - ~ !
+    x = 5
+    assertEq(+-+x, -5)
+    assertEq(-~x, 6)
+    assertEq(~~x, 5)
+    assertEq(!!true, true)
+    assertEq(!!!false, true)
+
+    # Shift + comparison + ternary + elvis combinations
+    a = 16
+    b = 2
+    assertEq((a >> b) > 3 ? (a << 1) : 0, 32)
+    opt: int? = nil
+    val = opt ?: (a > 10 ? 99 : 0)
+    assertEq(val, 99)
+
+    # Chained ternary right-associativity
+    c1 = false
+    c2 = true
+    assertEq(c1 ? 1 : c2 ? 2 : 3, 2)
+    assertEq(c1 ? (c2 ? 1 : 2) : 3, 3)
+
+    # Pipe + lambda + method chain
+    res = [1, 2, 3, 4].filter((v: int) => (v % 2) == 0).map((v: int) => v * 10)
+    assertEq(len(res), 2)
+    assertEq(res[0], 20)
+    assertEq(res[1], 40)
+}

@@ -1,0 +1,324 @@
+# Aggressive Extreme Stack/Buffer/Integer Overflow, UAF, OOM Bomb, and Runtime Bounds Suite (v4) for `up`.
+# Attacks:
+# 1. Format specifier width/precision OOM & int64 overflow bombs + Inf/NaN `:e`/`:E` formatting
+# 2. `List.sort(cmp)` comparator mutation UAF attack (push/clear/pop inside comparator) + throw unwind 0-leak check
+# 3. `Map += Map` / `Set |= Set` self-merge UAF attack (with tombstones/rehash) + frozen map/set merge guards
+# 4. `Ptr(0)` null-pointer dereference attacks across ALL typed read/write accessors -> catchable E_NULL_PTR
+# 5. `List.reserve` overflow / >128M cap -> catchable OOM throw (never hard-abort)
+# 6. `List<TaggedUnion>` equality & hashing without uninitialized padding corruption
+# 7. `strings.fromCodepoint` UTF-16 surrogate & out-of-range rejection + UTF-8 validity invariant
+# 8. `Bytes`, `ByteBuf`, `StrBuf`, `Array`, `List`, integer/shift/rotate extreme boundary stress
+
+import c
+import bytes
+import strings
+import encoding
+import math
+
+type V4BoxU = int | str | bool | float
+
+test "adversarial v4 overflow: format specifier width/prec OOM & int64 overflow bombs and Inf/NaN" {
+    # Huge width in string, int, and float format specifiers must throw catchable E_OOM (never OOM/hang)
+    caught = 0
+    try { _ = `{1:9999999999}` } catch e { caught += 1 }
+    try { _ = `{1:09999999999}` } catch e { caught += 1 }
+    try { _ = `{"a":>9999999999}` } catch e { caught += 1 }
+    try { _ = `{"a":<9999999999}` } catch e { caught += 1 }
+    try { _ = `{"a":^9999999999}` } catch e { caught += 1 }
+    try { _ = `{1.5:09999999999.2f}` } catch e { caught += 1 }
+    try { _ = `{1.5:>9999999999.2e}` } catch e { caught += 1 }
+    # 26-digit width would overflow signed int64 without per-digit guard
+    try { _ = `{1:99999999999999999999999999}` } catch e { caught += 1 }
+    try { _ = `{"x":99999999999999999999999999}` } catch e { caught += 1 }
+    try { _ = `{1.5:99999999999999999999999999.1f}` } catch e { caught += 1 }
+    assertEq(caught, 10)
+
+    # Huge precision on string/float must saturate safely without int64 overflow
+    sCap = `{"hello":.99999999999999999999}`
+    assertEq(sCap, "hello")
+    fCap = `{1.25:.99999999999999999999f}`
+    assertTrue(fCap.startsWith("1.25"))
+
+    # Inf / -Inf / NaN with :e / :E must NOT emit nonsensical "infe+00" / "nane+00"
+    posInf = 1.0 / 0.0
+    negInf = -1.0 / 0.0
+    nanVal = 0.0 / 0.0
+    sPosInf = `{posInf:e}`
+    sNegInf = `{negInf:E}`
+    sNan = `{nanVal:e}`
+    assertFalse(sPosInf.contains("e+"))
+    assertFalse(sPosInf.contains("E+"))
+    assertFalse(sNegInf.contains("E+"))
+    assertFalse(sNan.contains("e+"))
+    assertTrue(sPosInf.toLower().contains("inf"))
+    assertTrue(sNegInf.toLower().contains("inf"))
+    assertTrue(sNan.toLower().contains("nan"))
+}
+
+test "adversarial v4 memory: List.sort comparator mutation UAF guard and throw unwind safety" {
+    # 1. Comparator attempting to push/realloc or clear the list being sorted must throw frozen error (no UAF)
+    xs = [5, 3, 8, 1, 4, 2, 7, 6]
+    mutCaught = false
+    try {
+        xs.sort((a: int, b: int) => {
+            for k in range(32) { xs.push(k) }
+            return a - b
+        })
+    } catch e {
+        mutCaught = true
+        assertTrue(e.message().contains("frozen"))
+    }
+    assertTrue(mutCaught)
+    # After aborting sort, list MUST be unlocked/mutable again and intact
+    assertEq(len(xs), 8)
+    xs.push(99)
+    assertEq(len(xs), 9)
+    _ = xs.pop()
+
+    # 2. Comparator attempting clear() during sort must throw frozen error
+    clrCaught = false
+    try {
+        xs.sort((a: int, b: int) => {
+            xs.clear()
+            return a - b
+        })
+    } catch e {
+        clrCaught = true
+    }
+    assertTrue(clrCaught)
+    assertEq(len(xs), 8)
+
+    # 3. Repeated comparator throws on 8-byte List<int> and 16-byte List<TaggedUnion> must NOT leak scratch buffers or leave list frozen
+    for iter in range(40) {
+        threw = false
+        try {
+            xs.sort((a: int, b: int) => {
+                if a > b { throw "cmp boom" }
+                return a - b
+            })
+        } catch e {
+            threw = true
+        }
+        assertTrue(threw)
+        # Verify list is still mutable
+        xs.push(iter)
+        _ = xs.pop()
+    }
+
+    # 16-byte generic comparator sort (List<V4BoxU>) mutation + throw unwind
+    us = List<V4BoxU>()
+    us.push(3)
+    us.push(1)
+    us.push(2)
+    us.push(0)
+    uMutCaught = false
+    try {
+        us.sort((a: V4BoxU, b: V4BoxU) => {
+            us.push(99)
+            return 0
+        })
+    } catch e {
+        uMutCaught = true
+    }
+    assertTrue(uMutCaught)
+    assertEq(len(us), 4)
+    us.push(4)
+    assertEq(len(us), 5)
+
+    for _ in range(25) {
+        uThrew = false
+        try {
+            us.sort((a: V4BoxU, b: V4BoxU) => {
+                throw "gen cmp boom"
+                return 0
+            })
+        } catch e {
+            uThrew = true
+        }
+        assertTrue(uThrew)
+    }
+    # Normal sort after throws must succeed cleanly
+    xs.sort((a: int, b: int) => a - b)
+    assertEq(xs[0], 1)
+    assertEq(xs[7], 8)
+}
+
+func v4FreezeMapHidden(m: Map<str, int>) -> nil { _ = freeze(m) }
+func v4FreezeSetHidden(s: Set<str>) -> nil { _ = freeze(s) }
+
+test "adversarial v4 memory: Map/Set tombstone rehash, self-union, and frozen mutation rejection" {
+    # Populate map, delete keys to create tombstones, then trigger repeated rehash & updates
+    m = Map<str, int>()
+    for i in range(64) {
+        m["k" + str(i)] = i
+    }
+    for i in range(48) {
+        _ = m.delete("k" + str(i))
+    }
+    for i in range(64, 128) {
+        m["k" + str(i)] = i
+    }
+    assertEq(len(m), 80)
+    assertEq(m["k63"], 63)
+    assertEq(m["k127"], 127)
+
+    # Set self-union `s.union(s)` with tombstones
+    s = Set<str>()
+    for i in range(64) {
+        s.add("e" + str(i))
+    }
+    for i in range(48) {
+        _ = s.remove("e" + str(i))
+    }
+    for _ in range(10) {
+        s = s.union(s)
+    }
+    assertEq(len(s), 16)
+    assertTrue(s.has("e63"))
+    assertEq(len(s.intersect(s)), 16)
+    assertEq(len(s.diff(s)), 0)
+
+    # Runtime frozen map/set mutation checks must throw catchable frozen error
+    fm = Map<str, int>()
+    fm["a"] = 1
+    v4FreezeMapHidden(fm)
+    fs = Set<str>()
+    fs.add("x")
+    v4FreezeSetHidden(fs)
+    frzHits = 0
+    try { fm["b"] = 2 } catch e { frzHits += 1 }
+    try { _ = fm.delete("a") } catch e { frzHits += 1 }
+    try { fm.clear() } catch e { frzHits += 1 }
+    try { fs.add("y") } catch e { frzHits += 1 }
+    try { _ = fs.remove("x") } catch e { frzHits += 1 }
+    assertEq(frzHits, 5)
+}
+
+test "adversarial v4 memory: Ptr(0) null dereference throws catchable E_NULL_PTR across all typed accessors" {
+    p0 = c.null()
+    caught = 0
+    try { _ = p0.readI8(0) } catch e { caught += 1 }
+    try { _ = p0.readU8(0) } catch e { caught += 1 }
+    try { _ = p0.readI16(0) } catch e { caught += 1 }
+    try { _ = p0.readU16(0) } catch e { caught += 1 }
+    try { _ = p0.readI32(0) } catch e { caught += 1 }
+    try { _ = p0.readU32(0) } catch e { caught += 1 }
+    try { _ = p0.readI64(0) } catch e { caught += 1 }
+    try { _ = p0.readF32(0) } catch e { caught += 1 }
+    try { _ = p0.readF64(0) } catch e { caught += 1 }
+    try { _ = p0.readPtr(0) } catch e { caught += 1 }
+    try { p0.writeI8(0, 1) } catch e { caught += 1 }
+    try { p0.writeI16(0, 1) } catch e { caught += 1 }
+    try { p0.writeI32(0, 1) } catch e { caught += 1 }
+    try { p0.writeI64(0, 1) } catch e { caught += 1 }
+    try { p0.writeF32(0, 1.0) } catch e { caught += 1 }
+    try { p0.writeF64(0, 1.0) } catch e { caught += 1 }
+    try { p0.writePtr(0, c.null()) } catch e { caught += 1 }
+    assertEq(caught, 17)
+
+    # Valid Ptr read/write roundtrip still works accurately (and scope-owned CMem auto-frees)
+    buf = c.malloc(64)
+    buf.writeI8(0, -42)
+    buf.writeI16(2, -1234)
+    buf.writeI32(4, -100000)
+    buf.writeI64(8, 1234567890123)
+    buf.writeF32(16, 2.5)
+    buf.writeF64(24, 3.141592653589793)
+    assertEq(buf.readI8(0), -42)
+    assertEq(buf.readU8(0), 214)
+    assertEq(buf.readI16(2), -1234)
+    assertEq(buf.readI32(4), -100000)
+    assertEq(buf.readI64(8), 1234567890123)
+    assertEq(buf.readF32(16), 2.5)
+    assertEq(buf.readF64(24), 3.141592653589793)
+    c.free(buf)
+}
+
+test "adversarial v4 bounds: List.reserve OOM catchable, List<TaggedUnion> equality, and UTF-8 surrogates" {
+    # 1. List.reserve with huge / int64-overflowing sizes must throw catchable OOM
+    xs = [1, 2, 3]
+    resCaught = 0
+    try { xs.reserve(9223372036854775807) } catch e { resCaught += 1 }
+    try { xs.reserve(200000000) } catch e { resCaught += 1 }
+    assertEq(resCaught, 2)
+    assertEq(len(xs), 3)
+
+    # 2. List<TaggedUnion> element equality must be deterministic across fresh allocations (no uninit padding)
+    a = List<V4BoxU>()
+    b = List<V4BoxU>()
+    for i in range(20) {
+        if (i % 3) == 0 {
+            a.push(i)
+            b.push(i)
+        } else if (i % 3) == 1 {
+            a.push(true)
+            b.push(true)
+        } else {
+            a.push(1.5)
+            b.push(1.5)
+        }
+    }
+    assertEq(len(a), len(b))
+    for i in range(len(a)) {
+        assertTrue(a[i] == b[i])
+    }
+    b[19] = 999
+    assertFalse(a[19] == b[19])
+    b[19] = true
+    assertTrue(a[19] == b[19])
+
+    # 3. strings.fromCodePoint must reject UTF-16 surrogates (0xD800..0xDFFF) and out-of-range values
+    assertEq(strings.fromCodePoint(-1), "")
+    assertEq(strings.fromCodePoint(-9223372036854775807 - 1), "")
+    assertEq(strings.fromCodePoint(0xD800), "")
+    assertEq(strings.fromCodePoint(0xDBFF), "")
+    assertEq(strings.fromCodePoint(0xDC00), "")
+    assertEq(strings.fromCodePoint(0xDFFF), "")
+    assertEq(strings.fromCodePoint(0x110000), "")
+    assertEq(strings.fromCodePoint(9223372036854775807), "")
+    # Boundary valid codepoints must produce valid UTF-8
+    ok1 = strings.fromCodePoint(0xD7FF)
+    ok2 = strings.fromCodePoint(0xE000)
+    ok3 = strings.fromCodePoint(0x10FFFF)
+    assertEq(len(ok1), 3)
+    assertEq(len(ok2), 3)
+    assertEq(len(ok3), 4)
+    assertTrue(encoding.utf8Valid(ok1))
+    assertTrue(encoding.utf8Valid(ok2))
+    assertTrue(encoding.utf8Valid(ok3))
+
+    # 4. Bytes & ByteBuf boundary attacks (negative/huge/OOB indices and lengths)
+    raw = bytes.alloc(16)
+    bOob = 0
+    try { _ = raw.get(-1) } catch e { bOob += 1 }
+    try { _ = raw.get(16) } catch e { bOob += 1 }
+    try { _ = raw.get(9223372036854775807) } catch e { bOob += 1 }
+    try { raw.set(-1, 1) } catch e { bOob += 1 }
+    try { raw.set(16, 1) } catch e { bOob += 1 }
+    try { _ = raw.readU64Le(12) } catch e { bOob += 1 }
+    try { _ = raw.readU64Le(-1) } catch e { bOob += 1 }
+    try { _ = raw.readF64Be(10) } catch e { bOob += 1 }
+    assertEq(bOob, 8)
+
+    # ByteBuf negative/overflow truncate & push bounds
+    bb = bytes.buf(8)
+    bb.push(65)
+    bb.push(66)
+    bb.truncate(-5)
+    assertEq(bb.len(), 0)
+    bb.pushStr("hello")
+    bb.truncate(100)
+    assertEq(bb.len(), 5)
+    assertEq(bb.toBytes().toStr(), "hello")
+
+    # Bits & math extreme boundary values
+    minI = -9223372036854775807 - 1
+    assertEq(minI.rotateLeft(1), 1)
+    assertEq(1.rotateRight(1), minI)
+    assertEq(minI.countOnes(), 1)
+    assertEq(0.leadingZeros(), 64)
+    assertEq(0.trailingZeros(), 64)
+    assertTrue(math.isNaN(0.0 / 0.0))
+    assertTrue(math.isInf(1.0 / 0.0))
+    assertFalse(math.isFinite(1.0 / 0.0))
+}

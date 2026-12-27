@@ -692,8 +692,22 @@ decode:
 
 ; === Ptr typed memory reads & writes ===
 
+@.c_err_null_ptr = private unnamed_addr constant [33 x i8] c"E_NULL_PTR: null Ptr dereference\00", align 1
+
+define internal void @up_ptr_check_nonnull(i64 %p) alwaysinline {
+entry:
+  %z = icmp eq i64 %p, 0
+  br i1 %z, label %err, label %ok
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.c_err_null_ptr, i32 0, i32 0)
+  unreachable
+ok:
+  ret void
+}
+
 define internal i64 @up_ptr_read_i8(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i8, ptr %ep
@@ -703,6 +717,7 @@ entry:
 
 define internal i64 @up_ptr_read_u8(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i8, ptr %ep
@@ -712,6 +727,7 @@ entry:
 
 define internal i64 @up_ptr_read_i16(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i16, ptr %ep, align 1
@@ -721,6 +737,7 @@ entry:
 
 define internal i64 @up_ptr_read_u16(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i16, ptr %ep, align 1
@@ -730,6 +747,7 @@ entry:
 
 define internal i64 @up_ptr_read_i32(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i32, ptr %ep, align 1
@@ -739,6 +757,7 @@ entry:
 
 define internal i64 @up_ptr_read_u32(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i32, ptr %ep, align 1
@@ -748,6 +767,7 @@ entry:
 
 define internal i64 @up_ptr_read_i64(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load i64, ptr %ep, align 1
@@ -756,6 +776,7 @@ entry:
 
 define internal double @up_ptr_read_f32(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load float, ptr %ep, align 1
@@ -765,6 +786,7 @@ entry:
 
 define internal double @up_ptr_read_f64(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load double, ptr %ep, align 1
@@ -773,6 +795,7 @@ entry:
 
 define internal i64 @up_ptr_read_ptr(i64 %p, i64 %off) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %v = load ptr, ptr %ep, align 1
@@ -782,6 +805,7 @@ entry:
 
 define internal void @up_ptr_write_i8(i64 %p, i64 %off, i64 %v) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %t = trunc i64 %v to i8
@@ -791,6 +815,7 @@ entry:
 
 define internal void @up_ptr_write_i16(i64 %p, i64 %off, i64 %v) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %t = trunc i64 %v to i16
@@ -800,6 +825,7 @@ entry:
 
 define internal void @up_ptr_write_i32(i64 %p, i64 %off, i64 %v) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %t = trunc i64 %v to i32
@@ -809,6 +835,7 @@ entry:
 
 define internal void @up_ptr_write_i64(i64 %p, i64 %off, i64 %v) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   store i64 %v, ptr %ep, align 1
@@ -817,6 +844,7 @@ entry:
 
 define internal void @up_ptr_write_f32(i64 %p, i64 %off, double %v) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %t = fptrunc double %v to float
@@ -826,6 +854,7 @@ entry:
 
 define internal void @up_ptr_write_f64(i64 %p, i64 %off, double %v) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   store double %v, ptr %ep, align 1
@@ -834,6 +863,7 @@ entry:
 
 define internal void @up_ptr_write_ptr(i64 %p, i64 %off, i64 %v) alwaysinline {
 entry:
+  call void @up_ptr_check_nonnull(i64 %p)
   %base = inttoptr i64 %p to ptr
   %ep = getelementptr i8, ptr %base, i64 %off
   %vp = inttoptr i64 %v to ptr
