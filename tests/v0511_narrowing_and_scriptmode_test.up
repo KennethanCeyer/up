@@ -5,6 +5,9 @@
 import lexFileWithDiags from src.lexer
 import Parser from src.parser
 import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
 
 type IntOrStr = int | str
 
@@ -199,4 +202,93 @@ test "v0.5.11 scriptMode top-level variables visible to functions" {
     # Type mismatch when mutating script-level variable from a function is caught
     errsBad = checkSrcErrors("x = 10\nfunc bad() {\n    x = \"oops\"\n}\n", true)
     assertTrue(len(errsBad) > 0)
+}
+
+test "v0.5.11 compiler pipeline coverage: TypeChecker, BorrowChecker, and Codegen for narrowing & union Eq/Ne" {
+    src = """
+type Val = int | str | float | bool
+type IntStr2 = int | str
+func testAll(u: Val, v: Val, x: int?, y: int?, flag: bool) -> int {
+    # Union-to-union == and != (str + float + int/bool paths)
+    b1 = u == v
+    b2 = u != v
+    # Union-to-member and member-to-union == and != across str, float, bool, int
+    b3 = u == "ok"
+    b4 = "ok" != u
+    b5 = u == 3.5
+    b6 = 3.5 != u
+    b7 = u == true
+    b8 = false != u
+    b9 = u == 42
+    b10 = 42 != u
+    _ = b1; _ = b2; _ = b3; _ = b4; _ = b5; _ = b6; _ = b7; _ = b8; _ = b9; _ = b10
+    # Literal equality + || disjunction + else subtraction + ternary
+    if u == "aa" || u == "bb" {
+        return len(u)
+    } else if u == 10 || u == 20 {
+        return u + 1
+    }
+    if !(u is int) {
+        if u is str {
+            return len(u)
+        } else if u is float {
+            return int(u)
+        } else if u is bool {
+            return u ? 1 : 0
+        }
+    }
+    # Early return / De Morgan narrowing + else-exits + loop widening + reassignment invalidation
+    if x == nil || y == nil { return -1 }
+    sum = x + y
+    if flag {
+        x = nil
+    } else {
+        sum += x
+    }
+    i = 0
+    while i < 2 {
+        i += 1
+        if y == nil { break }
+        sum += y
+        if i == 1 { y = nil }
+    }
+    u2: IntStr2 = 7
+    if !flag { u2 = "hi" }
+    tRes = u2 is int ? u2 + 2 : len(u2)
+    return sum + tRes
+}
+"""
+    lr = lexFileWithDiags(src, "cg_v0511.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.sources["cg_v0511.up"] = src
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.errs), 0)
+    cg = Codegen(p, tc, Optimizer(p, tc), "", 0)
+    ir = cg.generate()
+    assertTrue(ir.contains("@up_str_cmp"))
+    assertTrue(ir.contains("fcmp oeq double"))
+
+    # Script mode full pipeline (TypeChecker + BorrowChecker + Codegen)
+    scSrc = "gCount = 10\ngList = [1, 2]\nfunc bump() -> int {\n    gCount += 1\n    return gCount\n}\n_ = bump()\n"
+    lr2 = lexFileWithDiags(scSrc, "sc_v0511.up", 1, 1, 0)
+    p2 = Parser(lr2.toks)
+    p2.sources["sc_v0511.up"] = scSrc
+    p2.scriptMode = true
+    p2.parseProgram()
+    assertEq(len(p2.errs), 0)
+    tc2 = TypeChecker(p2)
+    tc2.checkProgram()
+    assertEq(len(tc2.errs), 0)
+    bc2 = BorrowChecker(p2, tc2)
+    bc2.checkProgram()
+    assertEq(len(bc2.errs), 0)
+    cg2 = Codegen(p2, tc2, Optimizer(p2, tc2), "", 0)
+    ir2 = cg2.generate()
+    assertTrue(len(ir2) > 100)
 }
