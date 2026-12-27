@@ -4,8 +4,8 @@ import c
 import os
 import file
 import process
-import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmNormLibPathFor, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmEnsureTargetInit, llvmDetectSystemDriver, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendDiagReason, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmLinuxStubSyms, llvmLinuxStubIr, llvmEnsureLinuxCrossStubLibs, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmFindWasiSysroot, llvmBuildLinuxLinkArgs, llvmLinkObjects from src.llvm_backend
-import compBuildCached, compBuildForRun, compBuildObjectFile, compFastEnvSig, compWriteArArchive, compArPadField, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared, compCacheDir from src.compiler
+import llvmHostOs, llvmHostIsX64, llvmDirOf, llvmCollectLibDirs, llvmNormLibPathFor, llvmLibCandidates, llvmLibCandidatesFor, llvmLldCandidates, llvmLldCandidatesFor, llvmResetBackendState, llvmBackendInit, llvmEnsureTargetInit, llvmDetectSystemDriver, llvmHasEmbeddedCodegen, llvmHasInprocLld, llvmBackendMode, llvmBackendDiagReason, llvmBackendSummary, llvmCanonicalizeDarwinTriple, llvmNormalizeTriple, llvmSelectCpu, llvmSelectFeatures, llvmOptToCodegenLevel, llvmOptToPassPipeline, llvmCompileIrToObj, llvmLinuxCrtIr, llvmLinuxStubSyms, llvmLinuxStubIr, llvmEnsureLinuxCrossStubLibs, llvmWasmRtIr, llvmEnsureCachedObj, llvmEnsureCompatObj, llvmFindFirstExisting, llvmLinuxDynLinker, llvmLinuxRuntimeLibs, llvmFindMacSysLib, llvmFindWasiSysroot, llvmBuildLinuxLinkArgs, llvmInvokeLld, llvmLinkObjects, llvmLinkObjectsFull from src.llvm_backend
+import compBuildCached, compBuildForRun, compBuildObjectFile, compFastEnvSig, compCopyFile, compRunEmbeddedUnit, compRunEmbeddedThinLtoUnit, compReportDriverFailure, compWriteArArchive, compArPadField, compBuildMonolithic, compBuildWithDebugInfo, compBuildWasm, compLinkDriverObjs, compLinkDriverObjsEx, compResolveDriver, compLinkLibs, compZigTargetFlag, compCompatArg, compEffectiveTarget, compNormalizeIosTarget, compPatchTargetPlatform, compPatchRegMatch64, compPatchSideSwapWin, compPatchSideSwapArm64, compPatchWinIoCalls, compIsMuslTarget, compShellQuote, compBuildTrace, compBuildDebug, compEmitIrForTarget, compBuildShared, compCacheDir from src.compiler
 import irFindRuntimeDir, irResolveExePath, irRuntimeFingerprint from src.ir_prune
 
 func tmpDirForBackendTest() -> str {
@@ -588,4 +588,51 @@ test "llvm_backend: zero-Zig driver discovery, Linux ELF cross-linking, iOS arch
     r3 = process.run([runBin3], "", "", 0)
     assertEq(r3.code(), 0)
     assertEq(r3.stdout().trim(), "99")
+
+    # Cross-platform coverage for compCopyFile, empty-IR embedded guards, driver link rsp/extraObjs,
+    # WASI sysroot wasm-ld args, and standalone LLD fallback path
+    assertEq(compCopyFile(objOut, objOut), 0)
+    assertEq(compRunEmbeddedUnit("", d + "/empty.tmp.o", d + "/empty.o", "0", ""), 0)
+    assertEq(compRunEmbeddedThinLtoUnit("", d + "/empty.tmp.bc", d + "/empty.bc", "2", ""), 0)
+    compReportDriverFailure("clang", 0)
+    prevBe2 = os.env("UP_BACKEND")
+    prevDrv2 = os.env("UP_LLVM_DRIVER")
+    prevExtra = os.env("UP_EXTRA_OBJS")
+    os.setEnv("UP_BACKEND", "driver")
+    os.setEnv("UP_LLVM_DRIVER", "__nonexistent_up_drv__")
+    os.setEnv("UP_EXTRA_OBJS", d + "/extra_dummy.o")
+    manyObjs = List<str>()
+    for oi in range(18) { manyObjs.push(d + "/dummy_" + str(oi) + ".o") }
+    _ = compLinkDriverObjs(d, manyObjs, "0123456789abcdef0123456789abcdef", d + "/drv_win.exe", "x86_64-windows-gnu", true, true)
+    _ = compLinkDriverObjsEx(d, [d + "/dummy_0.o"], "0123456789abcdef0123456789abcdef", d + "/drv_lin", "x86_64-linux-gnu", false, true, true)
+    os.setEnv("UP_EXTRA_OBJS", prevExtra)
+    os.setEnv("UP_LLVM_DRIVER", prevDrv2)
+    os.setEnv("UP_BACKEND", prevBe2)
+
+    # WASI sysroot discovery & wasm32-wasi linker argument assembly
+    fakeWasi = d + "/fake_wasi"
+    fakeWasiLib = fakeWasi + "/lib/wasm32-wasip1"
+    file.mkdirAll(fakeWasiLib)
+    file.writeAll(fakeWasiLib + "/libc.a", "!<arch>\n")
+    file.writeAll(fakeWasiLib + "/crt1.o", "dummy")
+    file.writeAll(fakeWasiLib + "/libwasi-emulated-signal.a", "!<arch>\n")
+    file.writeAll(fakeWasiLib + "/libwasi-emulated-process-clocks.a", "!<arch>\n")
+    file.writeAll(fakeWasiLib + "/libclang_rt.builtins-wasm32.a", "!<arch>\n")
+    prevWasi = os.env("UP_WASI_SYSROOT")
+    os.setEnv("UP_WASI_SYSROOT", fakeWasi)
+    assertEq(llvmFindWasiSysroot(), fakeWasi)
+    _ = llvmLinkObjectsFull(d, [objOut], d + "/fake_wasi.wasm", "wasm32-wasi", false, false, "1048576", false, false)
+    os.setEnv("UP_WASI_SYSROOT", prevWasi)
+
+    # Standalone LLD fallback path across all 4 flavors (0=ELF, 1=MachO, 2=COFF, 3=Wasm)
+    prev202 = c.getGlobal(202)
+    c.setGlobal(202, c.null())
+    _ = llvmInvokeLld(0, ["ld.lld", "--version"])
+    _ = llvmInvokeLld(1, ["ld64.lld", "--version"])
+    _ = llvmInvokeLld(2, ["lld-link", "--version"])
+    _ = llvmInvokeLld(3, ["wasm-ld", "--version"])
+    manyLldArgs = ["lld-link"]
+    for li in range(18) { manyLldArgs.push("--opt" + str(li)) }
+    _ = llvmInvokeLld(2, manyLldArgs)
+    c.setGlobal(202, prev202)
 }
