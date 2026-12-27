@@ -1,0 +1,465 @@
+# v0.5.5 specification parity, multi-word list HOFs, range(), Bytes/Span iteration, math/regex/List stdlib, and lexer/parser diagnostics test suite.
+
+import os
+import file
+import path
+import math
+import regex
+import bytes
+import lexFileWithDiags from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import Diag from src.diag
+
+pub type PubVal = int | str
+
+pub const PUB_MAGIC: int = 77
+
+priv var privCounter: int = 10
+
+pub enum PubColor {
+    Red = 1,
+    Green = 2
+}
+
+pub interface PubNamed {
+    func label() -> str
+}
+
+pub class PubBox : PubNamed {
+    pub value: int = 5
+    func init(v: int) { this.value = v }
+    pub func label() -> str => "box:" + str(this.value)
+}
+
+@pure
+pub func pubAdd(a: int, b: int) -> int => a + b
+
+priv func privDouble(x: int) -> int => x * 2
+
+prot func protTriple(x: int) -> int => x * 3
+
+func sendableHelper(x: int, s: str) -> int {
+    return x + len(s)
+}
+
+func runFrontendV055(src: str, fname: str) -> List<str> {
+    codes = List<str>()
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    for i in range(len(lr.diags)) { codes.push(lr.diags[i].code) }
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    for i in range(len(p.diags)) { codes.push(p.diags[i].code) }
+    if len(codes) > 0 || len(p.errs) > 0 { return codes }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    for i in range(len(tc.diags)) { codes.push(tc.diags[i].code) }
+    if len(codes) > 0 { return codes }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    for i in range(len(bc.errs)) { codes.push(bc.errs[i]) }
+    return codes
+}
+
+func runCodegenV055(src: str, fname: str) -> str {
+    lr = lexFileWithDiags(src, fname, 1, 1, 0)
+    assertEq(len(lr.diags), 0)
+    p = Parser(lr.toks)
+    p.sources[fname] = src
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.errs), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    return cg.generate()
+}
+
+test "v0.5.5: top-level visibility modifiers and freeze sugar" {
+    assertEq(PUB_MAGIC, 77)
+    assertEq(privCounter, 10)
+    privCounter += 5
+    assertEq(privCounter, 15)
+    assertEq(pubAdd(3, 4), 7)
+    assertEq(privDouble(6), 12)
+    assertEq(protTriple(4), 12)
+    b = PubBox(9)
+    assertEq(b.label(), "box:9")
+    assertEq(PubColor.Red as int, 1)
+
+    xs = [1, 2, 3]
+    freeze xs
+    assertTrue(isFrozen(xs))
+    ys = [4, 5]
+    fz = freeze ys
+    assertTrue(isFrozen(fz))
+    assertEq(len(fz), 2)
+
+    # Frozen Sendable scalars/str across up flow
+    n = 40
+    fn = freeze n
+    s = "ab"
+    fs = freeze s
+    fl = up sendableHelper(fn, fs)
+    assertEq(down fl, 42)
+}
+
+test "v0.5.5: lexer rejects trailing underscores and unknown char escapes" {
+    badNums = [
+        "func main() { x = 1_000_ }\n",
+        "func main() { x = 0xFF_ }\n",
+        "func main() { x = 0b1010_ }\n",
+        "func main() { x = 0o77_ }\n",
+        "func main() { x = 1_.5 }\n",
+        "func main() { x = 1.5_ }\n",
+        "func main() { x = 1e5_ }\n"
+    ]
+    for i in range(len(badNums)) {
+        cs = runFrontendV055(badNums[i], "bad_num_" + str(i) + ".up")
+        assertTrue(cs.contains("E_INVALID_NUMBER"))
+    }
+    csEsc1 = runFrontendV055("func main() { c = b'\\q' }\n", "bad_esc1.up")
+    assertTrue(csEsc1.contains("E_INVALID_ESCAPE"))
+    csEsc2 = runFrontendV055("func main() { c = c'\\z' }\n", "bad_esc2.up")
+    assertTrue(csEsc2.contains("E_INVALID_ESCAPE"))
+}
+
+test "v0.5.5: standalone range() and indexed range iteration" {
+    r1 = range(5)
+    assertEq(len(r1), 5)
+    assertEq(r1[0], 0)
+    assertEq(r1[4], 4)
+
+    r2 = range(2, 6)
+    assertEq(r2.join(","), "2,3,4,5")
+
+    r3 = range(10, 0, -3)
+    assertEq(r3.join(","), "10,7,4,1")
+
+    rEmpty = range(5, 2)
+    assertEq(len(rEmpty), 0)
+
+    rOv = range(9223372036854775805, 9223372036854775807, 10)
+    assertEq(len(rOv), 1)
+    assertEq(rOv[0], 9223372036854775805)
+
+    caughtZero = false
+    try {
+        _ = range(0, 5, 0)
+    } catch e {
+        caughtZero = e.message().contains("zero")
+    }
+    assertTrue(caughtZero)
+
+    pairs = List<str>()
+    for idx, val in range(10, 16, 2) {
+        pairs.push(str(idx) + ":" + str(val))
+    }
+    assertEq(pairs.join(","), "0:10,1:12,2:14")
+}
+
+test "v0.5.5: for..in over Bytes, ByteBuf, StrSpan, and Span<T>" {
+    raw = bytes.fromStr("ABC")
+    bsum = 0
+    for b in raw {
+        bsum += b
+    }
+    assertEq(bsum, 65 + 66 + 67)
+
+    bidx = 0
+    for i, b in raw {
+        bidx += i * b
+    }
+    assertEq(bidx, 0 * 65 + 1 * 66 + 2 * 67)
+
+    bb = bytes.buf()
+    bb.push(10)
+    bb.push(20)
+    bb.push(30)
+    bbsum = 0
+    for b in bb {
+        bbsum += b
+    }
+    assertEq(bbsum, 60)
+
+    src = "hello"
+    sp = src.readN(1, 3)
+    chars = List<str>()
+    for ch in sp {
+        chars.push(ch)
+    }
+    assertEq(chars.join("-"), "e-l-l")
+
+    nums = [10, 20, 30, 40]
+    nsp = nums.readN(1, 2)
+    nsum = 0
+    for i, v in nsp {
+        nsum += v + i
+    }
+    assertEq(nsum, 20 + 0 + 30 + 1)
+}
+
+test "v0.5.5: multi-word List<int | str> and List<StrSpan> in for..in and HOFs" {
+    xs = List<PubVal>()
+    xs.push(1)
+    xs.push("hi")
+    xs.push(2)
+    xs.push("hi")
+    xs.push(1)
+
+    # for..in over multi-word union list
+    intSum = 0
+    strCnt = 0
+    for v in xs {
+        if v is int { intSum += v }
+        else if v is str { strCnt += 1 }
+    }
+    assertEq(intSum, 4)
+    assertEq(strCnt, 2)
+
+    # join on multi-word union list
+    assertEq(xs.join(","), "1,hi,2,hi,1")
+
+    # filter / map / any / all / forEach / reduce on multi-word union list
+    onlyInts = xs.filter(v => v is int)
+    assertEq(len(onlyInts), 3)
+    assertEq(onlyInts.join("-"), "1-2-1")
+
+    lens = xs.map(v => {
+        if v is str { return len(v) }
+        return v as int
+    })
+    assertEq(lens.join(","), "1,2,2,2,1")
+
+    assertTrue(xs.any(v => v is str))
+    assertFalse(xs.all(v => v is int))
+
+    feCnt = 0
+    xs.forEach(v => {
+        if v is int { feCnt += 1 }
+    })
+    assertEq(feCnt, 3)
+
+    redSum = xs.reduce(0, (acc: int, v: PubVal) => {
+        if v is int { return acc + (v as int) }
+        return acc + len(v as str)
+    })
+    assertEq(redSum, 8)
+
+    # unique and cross-tag contains/indexOf on multi-word union list
+    assertTrue(xs.contains("hi"))
+    assertTrue(xs.contains(2))
+    assertFalse(xs.contains("nope"))
+    assertFalse(xs.contains(999))
+    assertEq(xs.indexOf("hi"), 1)
+    assertEq(xs.indexOf(2), 2)
+    unq = xs.unique()
+    assertEq(len(unq), 3)
+    assertEq(unq.join(","), "1,hi,2")
+}
+
+test "v0.5.5: List find, findIndex, take, skip, unique, flatMap and str.replaceAll" {
+    xs = [1, 2, 3, 2, 4, 1, 5]
+    f1 = xs.find(x => x > 3)
+    assertFalse(f1.isNil())
+    assertEq(f1 ?? -1, 4)
+    fNone = xs.find(x => x > 100)
+    assertTrue(fNone.isNil())
+    assertEq(fNone ?? -1, -1)
+
+    assertEq(xs.findIndex(x => x == 4), 4)
+    assertEq(xs.findIndex(x => x == 99), -1)
+    assertEq(xs.take(3).join(","), "1,2,3")
+    assertEq(xs.take(0).len(), 0)
+    assertEq(xs.take(-5).len(), 0)
+    assertEq(xs.take(50).len(), 7)
+    assertEq(xs.skip(4).join(","), "4,1,5")
+    assertEq(xs.skip(50).len(), 0)
+    assertEq(xs.skip(-2).len(), 7)
+    assertEq(xs.unique().join(","), "1,2,3,4,5")
+
+    strs = ["b", "a", "b", "c", "a"]
+    assertEq(strs.unique().join(","), "b,a,c")
+    fs = strs.find(s => s == "c")
+    assertEq(fs ?? "", "c")
+    assertTrue(strs.find(s => s == "z").isNil())
+
+    fm = [1, 2, 3].flatMap(x => [x, x * 10])
+    assertEq(fm.join(","), "1,10,2,20,3,30")
+
+    assertEq("foo-bar-foo".replaceAll("foo", "baz"), "baz-bar-baz")
+    assertEq("aaa".replaceAll("a", "xy"), "xyxyxy")
+}
+
+test "v0.5.5: math module parity functions" {
+    assertTrue(abs(math.tau() - 2.0 * math.pi()) < 1e-12)
+    assertTrue(abs(math.sinh(0.0)) < 1e-12)
+    assertTrue(abs(math.sinh(1.0) - 1.1752011936438014) < 1e-12)
+    assertTrue(abs(math.cosh(0.0) - 1.0) < 1e-12)
+    assertTrue(abs(math.cosh(1.0) - 1.5430806348152437) < 1e-12)
+    assertTrue(abs(math.cbrt(27.0) - 3.0) < 1e-12)
+    assertTrue(abs(math.cbrt(-8.0) - (-2.0)) < 1e-12)
+    assertEq(math.cbrt(0.0), 0.0)
+    assertTrue(math.isNaN(math.cbrt(0.0 / 0.0)))
+    assertEq(math.sign(-42.5), -1.0)
+    assertEq(math.sign(0.0), 0.0)
+    assertEq(math.sign(9.5), 1.0)
+    assertTrue(math.isNaN(math.sign(0.0 / 0.0)))
+    assertEq(math.abs(-3.5), 3.5)
+    assertEq(math.abs(3.5), 3.5)
+    assertEq(math.min(2.5, -1.5), -1.5)
+    assertEq(math.max(2.5, -1.5), 2.5)
+    assertTrue(math.isNaN(math.min(0.0 / 0.0, 1.0)))
+    assertTrue(math.isNaN(math.max(1.0, 0.0 / 0.0)))
+}
+
+test "v0.5.5: regex module helpers and Regex methods (zero leaks)" {
+    assertTrue(regex.isMatch("[0-9]+", "abc123def"))
+    assertFalse(regex.isMatch("^[0-9]+$", "abc123"))
+    assertTrue(regex.match("[a-z]+", "123abc"))
+    assertEq(regex.find("[0-9]+", "a12b345c6"), "12")
+    assertEq(regex.find("[0-9]+", "abcdef"), "")
+    assertEq(regex.findAll("[0-9]+", "a12b345c6").join(","), "12,345,6")
+    assertEq(regex.replace("[0-9]+", "a12b345", "X"), "aXb345")
+    assertEq(regex.replaceFirst("[0-9]+", "a12b345", "X"), "aXb345")
+    assertEq(regex.replaceAll("[0-9]+", "a12b345", "X"), "aXbX")
+    assertEq(regex.split("[,;]+", "a,b;;c,d").join("|"), "a|b|c|d")
+
+    re = regex.compile("[0-9]+")
+    assertEq(re.findAll("x1y22z333").join("-"), "1-22-333")
+    assertEq(re.replace("x1y22", "#"), "x#y22")
+    assertEq(re.replaceFirst("x1y22", "#"), "x#y22")
+    assertEq(re.split("a1b22c").join("|"), "a|b|c")
+
+    # Invalid pattern does not crash
+    bad = regex.compile("[unclosed")
+    assertFalse(bad.isValid())
+    assertEq(len(bad.findAll("abc")), 0)
+    assertEq(bad.replaceFirst("abc", "X"), "abc")
+    assertEq(bad.split("abc").join(","), "abc")
+    assertFalse(regex.isMatch("[unclosed", "abc"))
+    assertEq(regex.find("[unclosed", "abc"), "")
+    assertEq(len(regex.findAll("[unclosed", "abc")), 0)
+    assertEq(regex.replaceFirst("[unclosed", "abc", "X"), "abc")
+    assertEq(regex.split("[unclosed", "abc").join(","), "abc")
+
+    # Tight loop leak check for regex.mod_*
+    for i in range(50) {
+        _ = regex.isMatch("[0-9]+", "v" + str(i))
+        _ = regex.findAll("[0-9]+", "a1b2")
+        _ = regex.replaceFirst("[0-9]+", "a1b2", "X")
+        _ = regex.split(",", "a,b,c")
+    }
+}
+
+test "v0.5.5: @embed allows external package root while blocking escapes" {
+    base = path.join(file.tempDir(), "up_v055_emb_" + str(os.pid()))
+    file.mkdirAll(path.join(base, "src"))
+    file.writeAll(path.join(base, "upkg.toml"), "[package]\nname = \"extpkg\"\nversion = \"0.1.0\"\n")
+    file.writeAll(path.join(base, "asset.txt"), "hello-ext-pkg")
+    srcFile = path.join(base, "src/mod.up")
+
+    okDiags = runFrontendV055("func main() { s = @embed(\"../asset.txt\"); print(s) }\n", srcFile)
+    assertEq(len(okDiags), 0)
+
+    escDiags = runFrontendV055("func main() { s = @embed(\"../../outside.txt\"); print(s) }\n", srcFile)
+    assertTrue(escDiags.contains("E_EMBED_NOT_FOUND"))
+
+    file.removeAll(base)
+}
+
+test "v0.5.5: direct compiler pipeline coverage for new codegen and typechecker paths" {
+    ir = runCodegenV055("""
+import math
+import regex
+import bytes
+
+pub type U = int | str | float | bool | uint64
+pub const C0: int = 1
+priv var g0: int = 2
+@pure
+pub func f0(x: int) -> int => x
+
+func main() {
+    xs = range(5)
+    ys = range(1, 5)
+    zs = range(1, 10, 2)
+    b = bytes.fromStr("ab")
+    for ch in b { _ = ch }
+    bb = bytes.buf()
+    bb.push(1)
+    for x in bb { _ = x }
+    s = "abc"
+    sp = s.readN(0, 2)
+    for c in sp { _ = c }
+    nsp = xs.readN(0, 2)
+    for v in nsp { _ = v }
+    us = List<U>()
+    us.push(1)
+    us.push("hi")
+    us.push(2.5)
+    us.push(true)
+    us.push(3 as uint64)
+    for u in us { _ = u }
+    _ = us.join(",")
+    _ = us.filter(u => u is int)
+    _ = us.map(u => 1)
+    _ = us.any(u => u is str)
+    _ = us.all(u => u is int)
+    us.forEach(u => { _ = u })
+    _ = us.reduce(0, (a: int, u: U) => a + 1)
+    _ = us.find(u => u is str)
+    _ = us.findIndex(u => u is str)
+    _ = us.take(2)
+    _ = us.skip(1)
+    _ = us.unique()
+    _ = xs.flatMap(n => [n, n])
+    _ = xs.unique()
+    _ = xs.find(n => n > 2)
+    _ = xs.findIndex(n => n > 2)
+    _ = "a-a".replaceAll("a", "b")
+    _ = math.tau() + math.sinh(1.0) + math.cosh(1.0) + math.cbrt(8.0) + math.sign(1.0) + math.abs(-1.0) + math.min(1.0, 2.0) + math.max(1.0, 2.0)
+    re = regex.compile("[0-9]+")
+    _ = re.findAll("a1b2")
+    _ = re.split("a1b2")
+    _ = re.replace("a1b2", "x")
+    _ = regex.isMatch("[0-9]+", "1")
+    _ = regex.find("[0-9]+", "1")
+    _ = regex.findAll("[0-9]+", "1")
+    _ = regex.replace("[0-9]+", "1", "x")
+    _ = regex.replaceAll("[0-9]+", "1", "x")
+    _ = regex.split(",", "a,b")
+    freeze xs
+    fz = freeze ys
+    _ = fz
+}
+""", "v055_direct_cg.up")
+    assertTrue(ir.contains("@up_range_list"))
+    assertTrue(ir.contains("@up_math_tau"))
+    assertTrue(ir.contains("@up_regex_mod_find_all"))
+
+    # Also cover typechecker error branches for range/find/findIndex/flatMap
+    badRange1 = runFrontendV055("func main() { x = range() }\n", "br1.up")
+    assertTrue(badRange1.contains("E_ARITY_MISMATCH"))
+    badRange2 = runFrontendV055("func main() { x = range(\"a\") }\n", "br2.up")
+    assertTrue(badRange2.contains("E_TYPE_MISMATCH"))
+    badFind1 = runFrontendV055("func main() { xs = [1]; _ = xs.find(42) }\n", "bf1.up")
+    assertTrue(badFind1.contains("E_TYPE_MISMATCH"))
+    badFind2 = runFrontendV055("func main() { xs = [1]; _ = xs.find((s: str) => true) }\n", "bf2.up")
+    assertTrue(badFind2.contains("E_TYPE_MISMATCH"))
+    badFind3 = runFrontendV055("func main() { xs = [1]; _ = xs.find(x => 123) }\n", "bf3.up")
+    assertTrue(badFind3.contains("E_TYPE_MISMATCH"))
+    badFm1 = runFrontendV055("func main() { xs = [1]; _ = xs.flatMap(42) }\n", "bfm1.up")
+    assertTrue(badFm1.contains("E_TYPE_MISMATCH"))
+    badFm2 = runFrontendV055("func main() { xs = [1]; _ = xs.flatMap((s: str) => [1]) }\n", "bfm2.up")
+    assertTrue(badFm2.contains("E_TYPE_MISMATCH"))
+}

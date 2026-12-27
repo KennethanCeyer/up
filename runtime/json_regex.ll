@@ -2222,3 +2222,331 @@ finish:
   ret ptr %out
 }
 
+define internal i64 @up_regex_find_all_ptr(ptr %rp, ptr %text) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %lst = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %tnn = icmp ne ptr %text, null
+  br i1 %tnn, label %init, label %done
+init:
+  %pm = alloca %UpRegMatch, align 8
+  br label %loop
+loop:
+  %cur = phi ptr [ %text, %init ], [ %next, %adv_nonempty ]
+  %ch = load i8, ptr %cur
+  %at_end = icmp eq i8 %ch, 0
+  %not_start = icmp ne ptr %cur, %text
+  %stop_end = and i1 %at_end, %not_start
+  br i1 %stop_end, label %done, label %exec
+exec:
+  %eflags = select i1 %not_start, i32 1, i32 0
+  %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 %eflags)
+  %hit = icmp eq i32 %rc, 0
+  br i1 %hit, label %adv, label %done
+adv:
+  %so = call i64 @up_regmatch_so(ptr %pm)
+  %eo = call i64 @up_regmatch_eo(ptr %pm)
+  %so_neg = icmp slt i64 %so, 0
+  %eo_lt = icmp slt i64 %eo, %so
+  %bad_rng = or i1 %so_neg, %eo_lt
+  br i1 %bad_rng, label %done, label %push_m
+push_m:
+  %mlen = sub i64 %eo, %so
+  %msrc = getelementptr i8, ptr %cur, i64 %so
+  %mstr = call ptr @up_str_copy_scope(ptr %msrc, i64 %mlen)
+  %mslot = call ptr @up_list_push_slot(i64 %lst, i32 0, i32 0)
+  store ptr %mstr, ptr %mslot
+  br i1 %at_end, label %done, label %adv_nonempty
+adv_nonempty:
+  %z = icmp sle i64 %eo, 0
+  %step = select i1 %z, i64 1, i64 %eo
+  %next = getelementptr i8, ptr %cur, i64 %step
+  br label %loop
+done:
+  ret i64 %lst
+}
+
+define internal i64 @up_regex_find_all(i64 %h, ptr %text) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
+  %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
+  %v = load i8, ptr %vp
+  %ok = icmp ne i8 %v, 0
+  br i1 %ok, label %run, label %empty
+run:
+  %rp = getelementptr %UpRegex, ptr %r, i32 0, i32 0
+  %res = call i64 @up_regex_find_all_ptr(ptr %rp, ptr %text)
+  ret i64 %res
+empty:
+  %sc = call i32 @up_scope_current()
+  %lst = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  ret i64 %lst
+}
+
+define internal i64 @up_regex_split_ptr(ptr %rp, ptr %text) {
+entry:
+  %sc = call i32 @up_scope_current()
+  %lst = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %t_null = icmp eq ptr %text, null
+  %t_safe = select i1 %t_null, ptr @.rt_str_empty, ptr %text
+  %pm = alloca %UpRegMatch, align 8
+  br label %loop
+loop:
+  %cur = phi ptr [ %t_safe, %entry ], [ %next, %adv_join ]
+  %ch = load i8, ptr %cur
+  %at_end = icmp eq i8 %ch, 0
+  %not_start = icmp ne ptr %cur, %t_safe
+  %stop_end = and i1 %at_end, %not_start
+  br i1 %stop_end, label %push_tail, label %exec
+exec:
+  %eflags = select i1 %not_start, i32 1, i32 0
+  %rc = call i32 @regexec(ptr %rp, ptr %cur, i64 1, ptr %pm, i32 %eflags)
+  %hit = icmp eq i32 %rc, 0
+  br i1 %hit, label %adv, label %push_tail
+adv:
+  %so = call i64 @up_regmatch_so(ptr %pm)
+  %eo = call i64 @up_regmatch_eo(ptr %pm)
+  %so_neg = icmp slt i64 %so, 0
+  %eo_lt = icmp slt i64 %eo, %so
+  %bad_rng = or i1 %so_neg, %eo_lt
+  br i1 %bad_rng, label %push_tail, label %push_pre
+push_pre:
+  %pstr = call ptr @up_str_copy_scope(ptr %cur, i64 %so)
+  %pslot = call ptr @up_list_push_slot(i64 %lst, i32 0, i32 0)
+  store ptr %pstr, ptr %pslot
+  br i1 %at_end, label %done, label %chk_step
+chk_step:
+  %z = icmp sle i64 %eo, 0
+  %step = select i1 %z, i64 1, i64 %eo
+  %next = getelementptr i8, ptr %cur, i64 %step
+  br label %adv_join
+adv_join:
+  br label %loop
+push_tail:
+  %tlen = call i64 @strlen(ptr %cur)
+  %tstr = call ptr @up_str_copy_scope(ptr %cur, i64 %tlen)
+  %tslot = call ptr @up_list_push_slot(i64 %lst, i32 0, i32 0)
+  store ptr %tstr, ptr %tslot
+  br label %done
+done:
+  ret i64 %lst
+}
+
+define internal i64 @up_regex_split(i64 %h, ptr %text) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
+  %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
+  %v = load i8, ptr %vp
+  %ok = icmp ne i8 %v, 0
+  br i1 %ok, label %run, label %orig
+run:
+  %rp = getelementptr %UpRegex, ptr %r, i32 0, i32 0
+  %res = call i64 @up_regex_split_ptr(ptr %rp, ptr %text)
+  ret i64 %res
+orig:
+  %sc = call i32 @up_scope_current()
+  %lst = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %t_null = icmp eq ptr %text, null
+  %t_safe = select i1 %t_null, ptr @.rt_str_empty, ptr %text
+  %tl = call i64 @strlen(ptr %t_safe)
+  %ts = call ptr @up_str_copy_scope(ptr %t_safe, i64 %tl)
+  %sl = call ptr @up_list_push_slot(i64 %lst, i32 0, i32 0)
+  store ptr %ts, ptr %sl
+  ret i64 %lst
+}
+
+define internal ptr @up_regex_replace_first_ptr(ptr %rp, ptr %text, ptr %repl) {
+entry:
+  %t_null = icmp eq ptr %text, null
+  %t_safe = select i1 %t_null, ptr @.rt_str_empty, ptr %text
+  %r_null = icmp eq ptr %repl, null
+  %r_safe = select i1 %r_null, ptr @.rt_str_empty, ptr %repl
+  %pm = alloca %UpRegMatch, align 8
+  %rc = call i32 @regexec(ptr %rp, ptr %t_safe, i64 1, ptr %pm, i32 0)
+  %hit = icmp eq i32 %rc, 0
+  br i1 %hit, label %matched, label %copy_orig
+copy_orig:
+  %tl0 = call i64 @strlen(ptr %t_safe)
+  %co = call ptr @up_str_copy_scope(ptr %t_safe, i64 %tl0)
+  ret ptr %co
+matched:
+  %so = call i64 @up_regmatch_so(ptr %pm)
+  %eo = call i64 @up_regmatch_eo(ptr %pm)
+  %so_neg = icmp slt i64 %so, 0
+  %eo_lt = icmp slt i64 %eo, %so
+  %bad = or i1 %so_neg, %eo_lt
+  br i1 %bad, label %copy_orig, label %build
+build:
+  %buf = alloca %UpStrBuf, align 8
+  %bp0 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
+  %bp1 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
+  %bp2 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
+  store ptr null, ptr %bp0
+  store i64 0, ptr %bp1
+  store i64 0, ptr %bp2
+  %rl = call i64 @strlen(ptr %r_safe)
+  %so_ok = icmp sgt i64 %so, 0
+  br i1 %so_ok, label %app_pre, label %app_rep
+app_pre:
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr %t_safe, i64 %so)
+  br label %app_rep
+app_rep:
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr %r_safe, i64 %rl)
+  %tailp = getelementptr i8, ptr %t_safe, i64 %eo
+  %tlen = call i64 @strlen(ptr %tailp)
+  call void @up_rawbuf_append_bytes(ptr %buf, ptr %tailp, i64 %tlen)
+  %d = load ptr, ptr %bp0
+  %len = load i64, ptr %bp1
+  %has = icmp ne ptr %d, null
+  %src = select i1 %has, ptr %d, ptr @.rt_str_empty
+  %out = call ptr @up_str_copy_scope(ptr %src, i64 %len)
+  call void @free(ptr %d)
+  ret ptr %out
+}
+
+define internal ptr @up_regex_replace_first(i64 %h, ptr %text, ptr %repl) {
+entry:
+  %r = call ptr @up_deref(i64 %h, i32 2147483625, i32 0, i32 0)
+  %vp = getelementptr %UpRegex, ptr %r, i32 0, i32 1
+  %v = load i8, ptr %vp
+  %ok = icmp ne i8 %v, 0
+  br i1 %ok, label %run, label %orig
+run:
+  %rp = getelementptr %UpRegex, ptr %r, i32 0, i32 0
+  %res = call ptr @up_regex_replace_first_ptr(ptr %rp, ptr %text, ptr %repl)
+  ret ptr %res
+orig:
+  %t_null = icmp eq ptr %text, null
+  %t_safe = select i1 %t_null, ptr @.rt_str_empty, ptr %text
+  %tl0 = call i64 @strlen(ptr %t_safe)
+  %co = call ptr @up_str_copy_scope(ptr %t_safe, i64 %tl0)
+  ret ptr %co
+}
+
+define internal i1 @up_regex_mod_is_match(ptr %pat, ptr %text) {
+entry:
+  %pn = icmp eq ptr %pat, null
+  %tn = icmp eq ptr %text, null
+  %bad = or i1 %pn, %tn
+  br i1 %bad, label %ret_f, label %comp
+comp:
+  %rp = alloca [64 x i8], align 8
+  %rc = call i32 @regcomp(ptr %rp, ptr %pat, i32 1)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %run, label %ret_f
+run:
+  %ec = call i32 @regexec(ptr %rp, ptr %text, i64 0, ptr null, i32 0)
+  call void @regfree(ptr %rp)
+  %m = icmp eq i32 %ec, 0
+  ret i1 %m
+ret_f:
+  ret i1 false
+}
+
+define internal ptr @up_regex_mod_find(ptr %pat, ptr %text) {
+entry:
+  %pn = icmp eq ptr %pat, null
+  %tn = icmp eq ptr %text, null
+  %bad = or i1 %pn, %tn
+  br i1 %bad, label %empty, label %comp
+comp:
+  %rp = alloca [64 x i8], align 8
+  %rc = call i32 @regcomp(ptr %rp, ptr %pat, i32 1)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %run, label %empty
+run:
+  %pm = alloca %UpRegMatch, align 8
+  %ec = call i32 @regexec(ptr %rp, ptr %text, i64 1, ptr %pm, i32 0)
+  call void @regfree(ptr %rp)
+  %hit = icmp eq i32 %ec, 0
+  br i1 %hit, label %slice, label %empty
+slice:
+  %so = call i64 @up_regmatch_so(ptr %pm)
+  %eo = call i64 @up_regmatch_eo(ptr %pm)
+  %so_neg = icmp slt i64 %so, 0
+  %eo_lt = icmp slt i64 %eo, %so
+  %bad_rng = or i1 %so_neg, %eo_lt
+  br i1 %bad_rng, label %empty, label %do_slice
+do_slice:
+  %n = sub i64 %eo, %so
+  %src = getelementptr i8, ptr %text, i64 %so
+  %out = call ptr @up_str_copy_scope(ptr %src, i64 %n)
+  ret ptr %out
+empty:
+  %e = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
+  ret ptr %e
+}
+
+define internal i64 @up_regex_mod_find_all(ptr %pat, ptr %text) {
+entry:
+  %pn = icmp eq ptr %pat, null
+  br i1 %pn, label %empty, label %comp
+comp:
+  %rp = alloca [64 x i8], align 8
+  %rc = call i32 @regcomp(ptr %rp, ptr %pat, i32 1)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %run, label %empty
+run:
+  %res = call i64 @up_regex_find_all_ptr(ptr %rp, ptr %text)
+  call void @regfree(ptr %rp)
+  ret i64 %res
+empty:
+  %sc = call i32 @up_scope_current()
+  %lst = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  ret i64 %lst
+}
+
+define internal i64 @up_regex_mod_split(ptr %pat, ptr %text) {
+entry:
+  %pn = icmp eq ptr %pat, null
+  br i1 %pn, label %orig, label %comp
+comp:
+  %rp = alloca [64 x i8], align 8
+  %rc = call i32 @regcomp(ptr %rp, ptr %pat, i32 1)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %run, label %orig
+run:
+  %res = call i64 @up_regex_split_ptr(ptr %rp, ptr %text)
+  call void @regfree(ptr %rp)
+  ret i64 %res
+orig:
+  %sc = call i32 @up_scope_current()
+  %lst = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 2, i32 0, i32 0)
+  %t_null = icmp eq ptr %text, null
+  %t_safe = select i1 %t_null, ptr @.rt_str_empty, ptr %text
+  %tl = call i64 @strlen(ptr %t_safe)
+  %ts = call ptr @up_str_copy_scope(ptr %t_safe, i64 %tl)
+  %sl = call ptr @up_list_push_slot(i64 %lst, i32 0, i32 0)
+  store ptr %ts, ptr %sl
+  ret i64 %lst
+}
+
+define internal ptr @up_regex_mod_replace_first(ptr %pat, ptr %text, ptr %repl) {
+entry:
+  %pn = icmp eq ptr %pat, null
+  br i1 %pn, label %orig, label %comp
+comp:
+  %rp = alloca [64 x i8], align 8
+  %rc = call i32 @regcomp(ptr %rp, ptr %pat, i32 1)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %run, label %orig
+run:
+  %res = call ptr @up_regex_replace_first_ptr(ptr %rp, ptr %text, ptr %repl)
+  call void @regfree(ptr %rp)
+  ret ptr %res
+orig:
+  %t_null = icmp eq ptr %text, null
+  %t_safe = select i1 %t_null, ptr @.rt_str_empty, ptr %text
+  %tl = call i64 @strlen(ptr %t_safe)
+  %co = call ptr @up_str_copy_scope(ptr %t_safe, i64 %tl)
+  ret ptr %co
+}
+
+define internal ptr @up_regex_mod_replace_all(ptr %pat, ptr %text, ptr %repl) {
+entry:
+  %h = call i64 @up_regex_compile(ptr %pat)
+  %res = call ptr @up_regex_replace_all(i64 %h, ptr %text, ptr %repl)
+  call void @up_regex_deinit(i64 %h)
+  ret ptr %res
+}
+

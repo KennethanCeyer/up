@@ -298,6 +298,19 @@ func tcInferCallBuiltin(tc: TypeChecker, n: Node, argTypes: List<str>) -> str {
     if (n.s1 == "list_fill" || n.s1 == "listFill") && len(n.kids) >= 2 {
         return "List<" + argTypes[1] + ">"
     }
+    if n.s1 == "range" {
+        if len(argTypes) < 1 || len(argTypes) > 3 {
+            tc.addErrNode("E_ARITY_MISMATCH", "range() expects 1 to 3 integer arguments, got " + str(len(argTypes)), "use range(end), range(start, end), or range(start, end, step)", n)
+        } else {
+            for ri in range(len(argTypes)) {
+                rtR = tc.stripOpt(tc.stripFrozen(argTypes[ri]))
+                if rtR != "unknown" && !upIsIntType(rtR) {
+                    tc.addErrNode("E_TYPE_MISMATCH", "range() argument " + str(ri + 1) + " must be an integer, got " + argTypes[ri], "pass integer arguments to range()", tc.p.nodes[n.kids[ri]])
+                }
+            }
+        }
+        return "List<int>"
+    }
     return ""
 }
 
@@ -759,6 +772,9 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     }
     if mod0 == "regex" {
         if m == "compile" { return "Regex" }
+        if m == "is_match" || m == "match" { return "bool" }
+        if m == "find" || m == "replace" || m == "replace_first" || m == "replace_all" { return "str" }
+        if m == "find_all" || m == "split" { return "List<str>" }
     }
     if mod0 == "term" {
         if m == "is_tty" || m == "is_stdin_tty" || m == "color_enabled" || m == "supports_truecolor" || m == "raw_mode" || m == "stdin_ready" || m == "history_save" || m == "eof" || m == "confirm" || m == "pty_resize" || m == "pty_alive" { return "bool" }
@@ -846,6 +862,45 @@ func tcInferMethodEarly(tc: TypeChecker, n: Node, rtRaw: str, rt: str, m: str, i
                 }
             }
             return "nil"
+        }
+        if (m == "find" || m == "find_index") && len(argTypes) == 1 {
+            cbT = tc.stripOpt(tc.stripFrozen(argTypes[0]))
+            if !upIsFnType(cbT) {
+                tc.addErrNode("E_TYPE_MISMATCH", n.s1 + "() expects a predicate function (" + listEt + ") -> bool, got " + argTypes[0], "pass a predicate taking " + listEt + " and returning bool", n)
+            } else {
+                cbPs = upFnParamTypes(cbT)
+                cbRet = upFnRetType(cbT)
+                if len(cbPs) != 1 || !tc.typesCompat(cbPs[0], listEt) || !tc.abiLayoutCompat(cbPs[0], listEt) {
+                    tc.addErrNode("E_TYPE_MISMATCH", n.s1 + "() callback parameter mismatch for " + rt + ", got " + argTypes[0], "use a callback accepting (" + listEt + ") -> bool", n)
+                } else if cbRet != "bool" && cbRet != "unknown" {
+                    tc.addErrNode("E_TYPE_MISMATCH", n.s1 + "() callback must return bool, got " + cbRet, "return a bool predicate from the callback", n)
+                }
+            }
+            if m == "find_index" { return "int" }
+            if listEt.endsWith("?") { return listEt }
+            return listEt + "?"
+        }
+        if m == "flat_map" && len(argTypes) == 1 {
+            cbT = tc.stripOpt(tc.stripFrozen(argTypes[0]))
+            if !upIsFnType(cbT) {
+                tc.addErrNode("E_TYPE_MISMATCH", "flatMap() expects a function (" + listEt + ") -> List<U>, got " + argTypes[0], "pass a function or lambda returning a List", n)
+                return "List<" + listEt + ">"
+            }
+            cbPs = upFnParamTypes(cbT)
+            cbRet = tc.stripOpt(tc.stripFrozen(upFnRetType(cbT)))
+            if len(cbPs) != 1 || !tc.typesCompat(cbPs[0], listEt) || !tc.abiLayoutCompat(cbPs[0], listEt) {
+                tc.addErrNode("E_TYPE_MISMATCH", "flatMap() callback parameter mismatch for " + rt + ", got " + argTypes[0], "use a callback accepting (" + listEt + ") -> List<U>", n)
+            }
+            if cbRet.startsWith("List<") || cbRet.startsWith("Array[") {
+                return "List<" + tc.arrayElemType(cbRet) + ">"
+            }
+            return "List<" + listEt + ">"
+        }
+        if (m == "take" || m == "skip") && len(argTypes) == 1 {
+            return "List<" + listEt + ">"
+        }
+        if m == "unique" && len(argTypes) == 0 {
+            return "List<" + listEt + ">"
         }
         if (m == "reduce" || m == "fold") && len(argTypes) == 2 {
             cbT = tc.stripOpt(tc.stripFrozen(argTypes[1]))
@@ -1007,7 +1062,8 @@ func tcInferMethodRtObj(tc: TypeChecker, n: Node, rt: str, m: str, argTypes: Lis
     }
     if tc.stripOpt(rt) == "Regex" {
         if m == "is_valid" || m == "is_match" { return "bool" }
-        if m == "find" || m == "replace_all" { return "str" }
+        if m == "find" || m == "replace" || m == "replace_first" || m == "replace_all" { return "str" }
+        if m == "find_all" || m == "split" { return "List<str>" }
         if m == "find_index" || m == "count" { return "int" }
     }
     if tc.stripOpt(rt) == "Date" {
@@ -1120,7 +1176,7 @@ func tcInferMethodCollections(tc: TypeChecker, n: Node, rt: str, m: str, isListL
     if rt == "str" {
         if m == "lines" || m == "chars" { return "List<str>" }
         if m == "last_index_of" { return "int" }
-        if m == "trim_start" || m == "trim_end" || m == "strip_prefix" || m == "strip_suffix" || m == "pad_left" || m == "pad_right" || m == "repeat" { return "str" }
+        if m == "trim_start" || m == "trim_end" || m == "strip_prefix" || m == "strip_suffix" || m == "pad_left" || m == "pad_right" || m == "repeat" || m == "replace_all" { return "str" }
     }
     if rt == "int" && (m == "count_ones" || m == "leading_zeros" || m == "trailing_zeros" || m == "rotate_left" || m == "rotate_right" || m == "swap_bytes") { return "int" }
     if m == "cap" && (rt.startsWith("List<") || rt.startsWith("Array[") || rt.startsWith("Map<")) { return "int" }
@@ -1356,9 +1412,9 @@ func tcInferMethodCall(tc: TypeChecker, n: Node) -> str {
             mvT = tc.mapValType(rt)
             if upIsFnType(tc.stripOpt(mvT)) { tc.expectedFnHint = tc.stripOpt(mvT) }
             tc.expectedTypeHint = mvT
-        } else if isListLike && i == 0 && (m == "filter" || m == "any" || m == "all") {
+        } else if isListLike && i == 0 && (m == "filter" || m == "any" || m == "all" || m == "find" || m == "find_index") {
             tc.expectedFnHint = "fn(" + listEt + ")->bool"
-        } else if isListLike && i == 0 && m == "map" {
+        } else if isListLike && i == 0 && (m == "map" || m == "flat_map") {
             tc.expectedFnHint = "fn(" + listEt + ")->?"
         } else if isListLike && i == 0 && m == "for_each" {
             tc.expectedFnHint = "fn(" + listEt + ")->nil"

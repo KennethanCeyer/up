@@ -7835,6 +7835,139 @@ endif_6:
   ret double %t12
 }
 
+define internal double @up_math_tau() alwaysinline nounwind {
+entry:
+  br label %body
+body:
+  ret double 6.28318530717958647692
+}
+
+define internal double @up_math_sign(double %p0) alwaysinline nounwind {
+entry:
+  %t1 = alloca double
+  br label %body
+body:
+  store double %p0, ptr %t1
+  %t2 = load double, ptr %t1
+  %t3 = load double, ptr %t1
+  %t4 = fcmp une double %t2, %t3
+  br i1 %t4, label %then_1, label %endif_3
+then_1:
+  %t5 = load double, ptr %t1
+  ret double %t5
+endif_3:
+  %t6 = load double, ptr %t1
+  %t7 = fcmp ogt double %t6, 0.0
+  br i1 %t7, label %then_4, label %endif_6
+then_4:
+  ret double 1.0
+endif_6:
+  %t8 = load double, ptr %t1
+  %t9 = fcmp olt double %t8, 0.0
+  br i1 %t9, label %then_7, label %endif_9
+then_7:
+  %t10 = fneg double 1.0
+  ret double %t10
+endif_9:
+  ret double 0.0
+}
+
+define internal double @up_math_abs(double %p0) alwaysinline nounwind {
+entry:
+  %t1 = alloca double
+  br label %body
+body:
+  store double %p0, ptr %t1
+  %t2 = load double, ptr %t1
+  %t3 = fcmp olt double %t2, 0.0
+  br i1 %t3, label %then_1, label %endif_3
+then_1:
+  %t4 = load double, ptr %t1
+  %t5 = fneg double %t4
+  ret double %t5
+endif_3:
+  %t6 = load double, ptr %t1
+  %t7 = fcmp oeq double %t6, 0.0
+  br i1 %t7, label %then_4, label %endif_6
+then_4:
+  ret double 0.0
+endif_6:
+  %t8 = load double, ptr %t1
+  ret double %t8
+}
+
+define internal double @up_math_min(double %p0, double %p1) alwaysinline nounwind {
+entry:
+  %t1 = alloca double
+  %t2 = alloca double
+  br label %body
+body:
+  store double %p0, ptr %t1
+  store double %p1, ptr %t2
+  %t3 = load double, ptr %t1
+  %t4 = load double, ptr %t1
+  %t5 = fcmp une double %t3, %t4
+  br i1 %t5, label %then_1, label %endif_3
+then_1:
+  %t6 = load double, ptr %t1
+  ret double %t6
+endif_3:
+  %t7 = load double, ptr %t2
+  %t8 = load double, ptr %t2
+  %t9 = fcmp une double %t7, %t8
+  br i1 %t9, label %then_4, label %endif_6
+then_4:
+  %t10 = load double, ptr %t2
+  ret double %t10
+endif_6:
+  %t11 = load double, ptr %t1
+  %t12 = load double, ptr %t2
+  %t13 = fcmp olt double %t11, %t12
+  br i1 %t13, label %then_7, label %endif_9
+then_7:
+  %t14 = load double, ptr %t1
+  ret double %t14
+endif_9:
+  %t15 = load double, ptr %t2
+  ret double %t15
+}
+
+define internal double @up_math_max(double %p0, double %p1) alwaysinline nounwind {
+entry:
+  %t1 = alloca double
+  %t2 = alloca double
+  br label %body
+body:
+  store double %p0, ptr %t1
+  store double %p1, ptr %t2
+  %t3 = load double, ptr %t1
+  %t4 = load double, ptr %t1
+  %t5 = fcmp une double %t3, %t4
+  br i1 %t5, label %then_1, label %endif_3
+then_1:
+  %t6 = load double, ptr %t1
+  ret double %t6
+endif_3:
+  %t7 = load double, ptr %t2
+  %t8 = load double, ptr %t2
+  %t9 = fcmp une double %t7, %t8
+  br i1 %t9, label %then_4, label %endif_6
+then_4:
+  %t10 = load double, ptr %t2
+  ret double %t10
+endif_6:
+  %t11 = load double, ptr %t1
+  %t12 = load double, ptr %t2
+  %t13 = fcmp ogt double %t11, %t12
+  br i1 %t13, label %then_7, label %endif_9
+then_7:
+  %t14 = load double, ptr %t1
+  ret double %t14
+endif_9:
+  %t15 = load double, ptr %t2
+  ret double %t15
+}
+
 ; === Self-hosted runtime module: runtime/up/path_core.up ===
 @.us_rt_path_core.1 = private unnamed_addr constant [2 x i8] c"/\00", align 1
 @.us_rt_path_core.2 = private unnamed_addr constant [2 x i8] c".\00", align 1

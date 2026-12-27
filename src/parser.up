@@ -58,6 +58,23 @@ func parserIsWithinRoot(absP: str, rootP: str) -> bool {
     return a == r || a.startsWith(r + "/")
 }
 
+func parserFindPkgRoot(fileP: str) -> str {
+    if fileP == "" { return "" }
+    cur = parserCanonPath(path.dir(fileP))
+    if !cur.startsWith("/") && !parserIsWinDrive(cur) {
+        cur = parserCanonPath(path.join(os.cwd(), cur))
+    }
+    depth = 0
+    while cur != "" && cur != "/" && depth < 16 {
+        if file.exists(path.join(cur, "upkg.toml")) { return cur }
+        parent = parserCanonPath(path.dir(cur))
+        if parent == cur { break }
+        cur = parent
+        depth += 1
+    }
+    return ""
+}
+
 func parserIsSymlink(p: str) -> bool {
     if p == "" || os.platform() == "windows" { return false }
     if !c.hasSym("libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", "readlink") { return false }
@@ -989,6 +1006,13 @@ class Parser {
                         continue
                     }
                 }
+                if t.kind == TokKind.Ident && (t.val == "pub" || t.val == "priv" || t.val == "prot") {
+                    pkA = this.peek(1).kind
+                    if pkA == TokKind.KwEnum || pkA == TokKind.KwClass || pkA == TokKind.KwInterface || pkA == TokKind.KwAbstract || pkA == TokKind.KwFunc || pkA == TokKind.KwSide {
+                        this.adv()
+                        t = this.cur()
+                    }
+                }
                 if t.kind == TokKind.KwEnum {
                     eid = this.parseEnum()
                     this.enums.push(eid)
@@ -1029,6 +1053,13 @@ class Parser {
                 }
                 this.addErr("E_PARSE", "annotation must precede a class, enum, or function declaration", "place @Annotation directly above a class, enum, or func", t)
                 continue
+            }
+            if t.kind == TokKind.Ident && (t.val == "pub" || t.val == "priv" || t.val == "prot") {
+                pkT = this.peek(1)
+                if pkT.kind == TokKind.KwFunc || pkT.kind == TokKind.KwSide || pkT.kind == TokKind.KwClass || pkT.kind == TokKind.KwInterface || pkT.kind == TokKind.KwAbstract || pkT.kind == TokKind.KwEnum || pkT.kind == TokKind.KwConst || pkT.kind == TokKind.KwType || (pkT.kind == TokKind.Ident && pkT.val == "var" && this.peek(2).kind == TokKind.Ident) {
+                    this.adv()
+                    t = this.cur()
+                }
             }
             if t.kind == TokKind.KwImport {
                 iid = this.parseImport()
@@ -1756,6 +1787,18 @@ class Parser {
             rhs = this.parseExpr()
             vid = this.addNode(NodeKind.VarAssign, vname, tann, TokKind.Assign, rhs, -1, -2, vtok.line, vtok.file)
             return this.setSpan(vid, vtok)
+        }
+        # `freeze expr` statement sugar (equivalent to `freeze(expr)`)
+        if t.kind == TokKind.Ident && t.val == "freeze" {
+            pkF = this.peek(1)
+            if pkF.kind != TokKind.LParen && pkF.kind != TokKind.Assign && pkF.kind != TokKind.Dot && pkF.kind != TokKind.LBracket && pkF.kind != TokKind.Colon && pkF.kind != TokKind.Semicolon && pkF.kind != TokKind.RBrace && pkF.kind != TokKind.EOF && pkF.line == t.line {
+                this.adv()
+                argF = this.parseExpr()
+                cidF = this.addNode(NodeKind.Call, "freeze", "", 0, -1, -1, -1, t.line, t.file)
+                this.pushKid(cidF, argF)
+                this.pushS(cidF, "")
+                return this.addNode(NodeKind.ExprStmt, "", "", 0, cidF, -1, -1, t.line, t.file)
+            }
         }
         # `return [expr]`
         if t.kind == TokKind.KwReturn {
@@ -3365,6 +3408,14 @@ class Parser {
                 return lid
             }
             name = this.adv().val
+            # `freeze expr` expression sugar (equivalent to `freeze(expr)`)
+            if name == "freeze" && this.cur().kind != TokKind.LParen && this.cur().kind != TokKind.Dot && this.cur().kind != TokKind.LBracket && this.cur().kind != TokKind.Assign && this.cur().kind != TokKind.Comma && this.cur().kind != TokKind.RParen && this.cur().kind != TokKind.RBracket && this.cur().kind != TokKind.RBrace && this.cur().kind != TokKind.Semicolon && this.cur().kind != TokKind.EOF && this.cur().line == t.line {
+                argFe = this.parseUnary()
+                cidFe = this.addNode(NodeKind.Call, "freeze", "", 0, -1, -1, -1, t.line, t.file)
+                this.pushKid(cidFe, argFe)
+                this.pushS(cidFe, "")
+                return cidFe
+            }
             if (name == "List" || name == "Map" || name == "Set") && this.cur().kind == TokKind.Lt {
                 this.adv()
                 a1 = this.parseTypeStr()
@@ -3448,8 +3499,21 @@ class Parser {
             if !isAbsNormE {
                 absCheckE = parserCanonPath(path.join(os.cwd(), fullP))
             }
-            # Enforce project-root containment: resolved path must stay inside os.cwd() (even when source file path is absolute!)
-            escapesRootE = !parserIsWithinRoot(absCheckE, os.cwd())
+            # Enforce project-root containment: files inside cwd stay inside cwd; external package files stay inside their own upkg.toml package root
+            srcAbsE = t.file
+            if srcAbsE != "" && !srcAbsE.startsWith("/") && !parserIsWinDrive(srcAbsE) {
+                srcAbsE = parserCanonPath(path.join(os.cwd(), srcAbsE))
+            }
+            srcInCwdE = srcAbsE == "" || parserIsWithinRoot(srcAbsE, os.cwd())
+            withinCwdE = parserIsWithinRoot(absCheckE, os.cwd())
+            withinPkgE = false
+            if !srcInCwdE {
+                pkgRootE = parserFindPkgRoot(srcAbsE)
+                if pkgRootE != "" {
+                    withinPkgE = parserIsWithinRoot(absCheckE, pkgRootE)
+                }
+            }
+            escapesRootE = !withinCwdE && !withinPkgE
             isSpecialE = escapesRootE || normPE == "" || normPE == "/" || normPE == "/dev" || normPE.startsWith("/dev/") || normPE == "/proc" || normPE.startsWith("/proc/") || normPE == "/sys" || normPE.startsWith("/sys/") || normPE == "/etc" || normPE.startsWith("/etc/") || normPE == "/root" || normPE.startsWith("/root/") || absCheckE == "/dev" || absCheckE.startsWith("/dev/") || absCheckE == "/proc" || absCheckE.startsWith("/proc/") || absCheckE == "/sys" || absCheckE.startsWith("/sys/") || absCheckE == "/etc" || absCheckE.startsWith("/etc/") || absCheckE == "/root" || absCheckE.startsWith("/root/") || absCheckE.startsWith("/private/etc/") || absCheckE.startsWith("/private/var/root/")
             if isSpecialE || file.isDir(normPE) || parserHasSymlinkComponent(normPE) || parserHasSymlinkComponent(absCheckE) || parserIsSymlink(absCheckE) {
                 this.addErr("E_EMBED_NOT_FOUND", "embedded asset must be a regular file, got '" + relP + "'", "embed only regular project asset files", pathTok)

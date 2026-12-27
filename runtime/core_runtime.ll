@@ -5491,6 +5491,38 @@ ok:
   ret ptr %ep
 }
 
+@.rt_err_range_step0 = private unnamed_addr constant [39 x i8] c"range() step argument must not be zero\00", align 1
+
+define internal i64 @up_range_list(i32 %sc, i64 %start, i64 %end, i64 %step, i32 %line) {
+entry:
+  %is_z = icmp eq i64 %step, 0
+  br i1 %is_z, label %step0, label %ok_step
+step0:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_range_step0, i32 %line, i32 1)
+  unreachable
+ok_step:
+  %h = call i64 @up_list_new(i32 %sc, i64 0, i64 8, i8 0, i32 %line, i32 1)
+  %is_pos = icmp sgt i64 %step, 0
+  br label %loop
+loop:
+  %cur = phi i64 [ %start, %ok_step ], [ %nxt, %step_ok ]
+  %c_lt = icmp slt i64 %cur, %end
+  %c_gt = icmp sgt i64 %cur, %end
+  %keep = select i1 %is_pos, i1 %c_lt, i1 %c_gt
+  br i1 %keep, label %body, label %done
+body:
+  %slot = call ptr @up_list_push_slot(i64 %h, i32 %line, i32 1)
+  store i64 %cur, ptr %slot
+  %ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %cur, i64 %step)
+  %nxt = extractvalue { i64, i1 } %ov, 0
+  %did_ov = extractvalue { i64, i1 } %ov, 1
+  br i1 %did_ov, label %done, label %step_ok
+step_ok:
+  br label %loop
+done:
+  ret i64 %h
+}
+
 define internal ptr @up_list_push_slot(i64 %h, i32 %line, i32 %col) {
 entry:
   %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)

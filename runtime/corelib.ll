@@ -173,6 +173,53 @@ entry:
   ret double %r
 }
 
+define internal double @up_math_sinh(double %x) inlinehint nounwind {
+entry:
+  %is_z = fcmp oeq double %x, 0.0
+  br i1 %is_z, label %ret_x, label %calc
+ret_x:
+  ret double %x
+calc:
+  %ep = call double @llvm.exp.f64(double %x)
+  %nx = fneg double %x
+  %em = call double @llvm.exp.f64(double %nx)
+  %diff = fsub double %ep, %em
+  %res = fmul double %diff, 5.000000e-01
+  ret double %res
+}
+
+define internal double @up_math_cosh(double %x) inlinehint nounwind {
+entry:
+  %ep = call double @llvm.exp.f64(double %x)
+  %nx = fneg double %x
+  %em = call double @llvm.exp.f64(double %nx)
+  %sum = fadd double %ep, %em
+  %res = fmul double %sum, 5.000000e-01
+  ret double %res
+}
+
+define internal double @up_math_cbrt(double %x) inlinehint nounwind {
+entry:
+  %is_nan = fcmp uno double %x, %x
+  br i1 %is_nan, label %ret_x, label %chk_z
+chk_z:
+  %is_z = fcmp oeq double %x, 0.0
+  br i1 %is_z, label %ret_x, label %chk_neg
+ret_x:
+  ret double %x
+chk_neg:
+  %is_neg = fcmp olt double %x, 0.0
+  br i1 %is_neg, label %do_neg, label %do_pos
+do_neg:
+  %ax = fneg double %x
+  %p1 = call double @llvm.pow.f64(double %ax, double 0x3FD5555555555555)
+  %r1 = fneg double %p1
+  ret double %r1
+do_pos:
+  %r2 = call double @llvm.pow.f64(double %x, double 0x3FD5555555555555)
+  ret double %r2
+}
+
 ; @up_math_isnan, @up_math_isinf, @up_math_isfinite, @up_math_clamp migrated to `runtime/up/math_core.up` -> `runtime/selfhost_up.ll` (v0.3.0).
 
 ; === Strings module ===
