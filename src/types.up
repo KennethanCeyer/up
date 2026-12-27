@@ -114,6 +114,8 @@ class TypeChecker {
     pendingMonoFuncs: List<int>
     pendingMonoClasses: List<int>
     upqueryProviders: Map<str, str>
+    hostVariadicFuncs: Map<str, int>
+    allowUnresolvedImports: bool
 
     func init(p: Parser) {
         this.p = p
@@ -179,6 +181,8 @@ class TypeChecker {
         this.pendingMonoFuncs = List<int>()
         this.pendingMonoClasses = List<int>()
         this.upqueryProviders = Map<str, str>()
+        this.hostVariadicFuncs = Map<str, int>()
+        this.allowUnresolvedImports = false
         this.lambdaCounter = 0
         this.expectedFnHint = ""
         this.expectedTypeHint = ""
@@ -202,6 +206,20 @@ class TypeChecker {
         this.resolvedStdlibNodes = Map<int, int>()
         this.resolvedTypeSyms = Map<str, int>()
         this.modVisReady = false
+    }
+
+    func registerHostFunc(name: str, paramTypes: List<str>, retType: str, variadic: bool) -> nil {
+        this.fnRets[name] = retType
+        this.fnParamTypes[name] = paramTypes
+        pnames = List<str>()
+        for i in range(len(paramTypes)) {
+            pnames.push("arg" + str(i))
+        }
+        this.fnParamNames[name] = pnames
+        this.fnParamDefaults[name] = List<int>()
+        if variadic {
+            this.hostVariadicFuncs[name] = 1
+        }
     }
 
 
@@ -2103,6 +2121,33 @@ class TypeChecker {
                     if ns == "" { ns = stdMod }
                     this.fileNsStdlib[cf][ns] = stdMod
                 }
+            } else if this.allowUnresolvedImports {
+                if im.i1 == 1 {
+                    for k in range(len(im.slist)) {
+                        orig = im.slist[k]
+                        loc = orig
+                        if k < len(im.tlist) && im.tlist[k] != "" { loc = im.tlist[k] }
+                        this.hostVariadicFuncs[loc] = 1
+                        this.fnRets[loc] = "unknown"
+                        this.constTypes[loc] = "unknown"
+                        if !this.clsIds.has(loc) && !this.enumIsStr.has(loc) && !this.p.typeAliases.has(loc) {
+                            this.p.typeAliases[loc] = "unknown"
+                        }
+                    }
+                } else {
+                    ns = im.s2
+                    if ns == "" {
+                        rawPath = im.s1.replace("\\", "/")
+                        slPos = rawPath.lastIndexOf("/")
+                        if slPos >= 0 {
+                            ns = rawPath.readN(slPos + 1, len(rawPath) - slPos - 1).toStr()
+                            if ns.endsWith(".up") && len(ns) > 3 { ns = ns.readN(0, len(ns) - 3).toStr() }
+                        } else {
+                            ns = this.lastPathSeg(im.s1)
+                        }
+                    }
+                    if ns != "" { this.constTypes[ns] = "unknown" }
+                }
             }
         }
 
@@ -2173,6 +2218,19 @@ class TypeChecker {
             if gn.s2 != "" { gn.s2 = this.resolveTypeStrInFile(cf, gn.s2, gn) }
             emptyLocsG = Map<str, int>()
             if gn.a >= 0 { this.resolveNodeInFile(gn.a, cf, emptyLocsG) }
+        }
+        if this.p.scriptMode && len(this.p.stmts) > 0 {
+            scriptLocs = Map<str, int>()
+            for i in range(len(this.p.stmts)) {
+                sidS = this.p.stmts[i]
+                snS = this.p.nodes[sidS]
+                skS = snS.kind
+                if skS == NodeKind.FuncDecl || skS == NodeKind.ClassDecl || skS == NodeKind.EnumDecl || skS == NodeKind.ImportDecl || skS == NodeKind.AnnotationDecl { continue }
+                if skS == NodeKind.VarAssign && (snS.c == 1 || snS.c == 2) { continue }
+                scf = this.canonFile(snS.file)
+                this.collectLocalsInStmt(sidS, scriptLocs, scf)
+                this.resolveNodeInFile(sidS, scf, scriptLocs)
+            }
         }
         this.modVisReady = true
     }

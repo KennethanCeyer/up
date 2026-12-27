@@ -159,6 +159,9 @@ class Parser {
     virtualMethods: Map<str, int>
     gtLogPos: List<int>
     gtLogTok: List<Tok>
+    scriptMode: bool
+    deferEmbeds: bool
+    stmts: List<int>
 
     func init(toks: List<Tok>) {
         this.toks = toks
@@ -213,6 +216,9 @@ class Parser {
         this.virtualMethods = Map<str, int>()
         this.gtLogPos = List<int>()
         this.gtLogTok = List<Tok>()
+        this.scriptMode = false
+        this.deferEmbeds = false
+        this.stmts = List<int>()
     }
 
     func reportNestingLimit() -> nil {
@@ -691,6 +697,9 @@ class Parser {
     }
 
     func parseDottedPath() -> str {
+        if this.scriptMode && this.cur().kind == TokKind.Str {
+            return this.adv().val
+        }
         if !this.isModuleSegTok(this.cur()) {
             this.addErr("E_PARSE", "expected module path identifier", "provide a valid module name in import path", this.cur())
             return ""
@@ -893,6 +902,9 @@ class Parser {
     func parseAnnotations() -> List<int> {
         res = List<int>()
         while this.cur().kind == TokKind.At {
+            if this.scriptMode && this.peek(1).kind == TokKind.Ident && (this.peek(1).val == "embed" || this.peek(1).val == "embedBytes" || this.peek(1).val == "embed_bytes") {
+                break
+            }
             t0 = this.adv()
             nameTok = this.cur()
             if nameTok.kind != TokKind.Ident && nameTok.kind < TokKind.KwFunc {
@@ -1005,6 +1017,7 @@ class Parser {
                             }
                             fnAnns.push(mergedId)
                             this.funcs.push(fid)
+                            if this.scriptMode { this.stmts.push(fid) }
                             fn = this.nodes[fid]
                             this.attachAnnotations(fnAnns, "func", "", fn.s1, fn.s2)
                         }
@@ -1025,6 +1038,7 @@ class Parser {
                     eid = this.parseEnum()
                     if annVis == "priv" { this.privateTopSyms[this.nodes[eid].file + "|" + this.nodes[eid].s1] = 1 }
                     this.enums.push(eid)
+                    if this.scriptMode { this.stmts.push(eid) }
                     this.attachAnnotations(declAnns, "enum", "", this.nodes[eid].s1, "")
                     continue
                 }
@@ -1032,6 +1046,7 @@ class Parser {
                     cid = this.parseClass()
                     if annVis == "priv" { this.privateTopSyms[this.nodes[cid].file + "|" + this.nodes[cid].s1] = 1 }
                     this.classes.push(cid)
+                    if this.scriptMode { this.stmts.push(cid) }
                     cn = this.nodes[cid]
                     this.attachAnnotations(declAnns, "class", "", cn.s1, cn.s2)
                     continue
@@ -1052,8 +1067,43 @@ class Parser {
                     }
                     if annVis == "priv" { this.privateTopSyms[this.nodes[fid].file + "|" + this.nodes[fid].s1] = 1 }
                     this.funcs.push(fid)
+                    if this.scriptMode { this.stmts.push(fid) }
                     fn = this.nodes[fid]
                     this.attachAnnotations(declAnns, "func", "", fn.s1, fn.s2)
+                    continue
+                }
+                if this.scriptMode && (t.kind == TokKind.KwFor || t.kind == TokKind.KwWhile) {
+                    lid = this.parseStmt()
+                    for ai in range(len(declAnns)) {
+                        an = this.nodes[declAnns[ai]]
+                        aname = an.s1
+                        if aname == "vectorize" || aname == "simd" {
+                            this.pushS(lid, "vectorize")
+                            this.pushT(lid, "1")
+                            for k in range(len(an.slist)) {
+                                ak = an.slist[k]
+                                av = an.tlist[k]
+                                if len(av) >= 2 && av.byteAt(1) == 58 { av = av.readN(2, len(av) - 2).toStr() }
+                                if ak == "" || ak == "width" {
+                                    this.pushS(lid, "width")
+                                    this.pushT(lid, av)
+                                } else if ak == "interleave" {
+                                    this.pushS(lid, "interleave")
+                                    this.pushT(lid, av)
+                                }
+                            }
+                        } else if aname == "unroll" {
+                            uVal = "4"
+                            if len(an.tlist) > 0 {
+                                av = an.tlist[0]
+                                if len(av) >= 2 && av.byteAt(1) == 58 { av = av.readN(2, len(av) - 2).toStr() }
+                                uVal = av
+                            }
+                            this.pushS(lid, "unroll")
+                            this.pushT(lid, uVal)
+                        }
+                    }
+                    this.stmts.push(lid)
                     continue
                 }
                 this.addErr("E_PARSE", "annotation must precede a class, enum, or function declaration", "place @Annotation directly above a class, enum, or func", t)
@@ -1071,12 +1121,16 @@ class Parser {
             if t.kind == TokKind.KwImport {
                 iid = this.parseImport()
                 this.imports.push(iid)
+                if this.scriptMode { this.stmts.push(iid) }
                 continue
             }
             if t.kind == TokKind.KwFrom {
-                iid = this.parseFromImport()
-                this.imports.push(iid)
-                continue
+                if !(this.scriptMode && this.peek(1).kind == TokKind.Ident && this.peek(2).kind == TokKind.KwIn) {
+                    iid = this.parseFromImport()
+                    this.imports.push(iid)
+                    if this.scriptMode { this.stmts.push(iid) }
+                    continue
+                }
             }
             if t.kind == TokKind.KwType {
                 # `type Alias = TargetType` (register alias for non-union definitions)
@@ -1167,6 +1221,7 @@ class Parser {
                 this.setSpan(cid, ctok)
                 if topVis == "priv" { this.privateTopSyms[ctok.file + "|" + ctok.val] = 1 }
                 this.consts.push(cid)
+                if this.scriptMode { this.stmts.push(cid) }
                 continue
             }
             if t.kind == TokKind.Ident && t.val == "var" && this.peek(1).kind == TokKind.Ident {
@@ -1183,18 +1238,21 @@ class Parser {
                 this.setSpan(vid, vtok)
                 if topVis == "priv" { this.privateTopSyms[vtok.file + "|" + vtok.val] = 1 }
                 this.globals.push(vid)
+                if this.scriptMode { this.stmts.push(vid) }
                 continue
             }
             if t.kind == TokKind.KwEnum {
                 eid = this.parseEnum()
                 if topVis == "priv" { this.privateTopSyms[this.nodes[eid].file + "|" + this.nodes[eid].s1] = 1 }
                 this.enums.push(eid)
+                if this.scriptMode { this.stmts.push(eid) }
                 continue
             }
             if t.kind == TokKind.KwClass || t.kind == TokKind.KwInterface || t.kind == TokKind.KwAbstract {
                 cid = this.parseClass()
                 if topVis == "priv" { this.privateTopSyms[this.nodes[cid].file + "|" + this.nodes[cid].s1] = 1 }
                 this.classes.push(cid)
+                if this.scriptMode { this.stmts.push(cid) }
                 continue
             }
             if t.kind == TokKind.KwFunc || t.kind == TokKind.KwSide {
@@ -1209,6 +1267,7 @@ class Parser {
                 }
                 if topVis == "priv" { this.privateTopSyms[this.nodes[fid].file + "|" + this.nodes[fid].s1] = 1 }
                 this.funcs.push(fid)
+                if this.scriptMode { this.stmts.push(fid) }
                 continue
             }
             if t.kind == TokKind.KwTest {
@@ -1226,7 +1285,17 @@ class Parser {
                 }
                 this.tests.push(tid)
                 this.testNames.push(tname)
+                if this.scriptMode { this.stmts.push(tid) }
                 testIdx += 1
+                continue
+            }
+            if this.scriptMode {
+                beforePos = this.pos
+                stId = this.parseStmt()
+                this.stmts.push(stId)
+                if this.pos == beforePos && this.cur().kind != TokKind.EOF {
+                    this.adv()
+                }
                 continue
             }
             helpTop = ""
@@ -1729,7 +1798,7 @@ class Parser {
         this.skipSemi()
         t = this.cur()
         # Loop optimization hints: `@vectorize`, `@vectorize(width = 8)`, `@unroll(4)`
-        if t.kind == TokKind.At {
+        if t.kind == TokKind.At && !(this.peek(1).kind == TokKind.Ident && (this.peek(1).val == "embed" || this.peek(1).val == "embedBytes" || this.peek(1).val == "embed_bytes")) {
             stmtAnns = this.parseAnnotations()
             if this.cur().kind == TokKind.RBrace || this.cur().kind == TokKind.EOF {
                 this.addErr("E_PARSE", "dangling annotation with no following statement", "attach the annotation to a loop or declaration", t)
@@ -3498,6 +3567,13 @@ class Parser {
             pathTok = this.expect(TokKind.Str)
             this.expect(TokKind.RParen)
             relP = pathTok.val
+            if this.deferEmbeds {
+                isStrEmb = 0
+                if embKind == "embed" { isStrEmb = 1 }
+                eidDef = this.addNode(NodeKind.EmbedBytes, relP, "", isStrEmb, -1, -1, -1, t.line, t.file)
+                this.setSpan(eidDef, pathTok)
+                return eidDef
+            }
             hasNulE = false
             for ciE in range(len(relP)) {
                 if relP.byteAt(ciE) == 0 { hasNulE = true; break }

@@ -419,6 +419,9 @@ func tcInferCallUser(tc: TypeChecker, id: int, n: Node, argTypes: List<str>, nor
         return n.s1
     }
     if tc.fnRets.has(n.s1) {
+        if tc.hostVariadicFuncs.has(n.s1) {
+            return tc.fnRets[n.s1]
+        }
         tc.checkSymVisible(n.s1, n, id)
         if normOk && tc.fnParamTypes.has(n.s1) {
             tc.checkCallArgs(n, n.s1, tc.fnParamNames[n.s1], tc.fnParamTypes[n.s1], n.kids, argTypes, 0)
@@ -468,7 +471,7 @@ func tcInferCall(tc: TypeChecker, id: int, n: Node) -> str {
             expPts = ft0
             hasExpPts = true
         }
-    } else if tc.fnParamTypes.has(n.s1) {
+    } else if tc.fnParamTypes.has(n.s1) && !tc.hostVariadicFuncs.has(n.s1) {
         pdefs2 = List<int>()
         if tc.fnParamDefaults.has(n.s1) { pdefs2 = tc.fnParamDefaults[n.s1] }
         normOk = tc.normalizeCallArgs(n, n.s1, tc.fnParamNames[n.s1], tc.fnParamTypes[n.s1], pdefs2, 0)
@@ -588,6 +591,9 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         if m == "new" || m == "ok" || m == "wrap" { return "Error" }
     }
     if mod0 == "bytes" {
+        if m == "slice" && len(argTypes) != 3 {
+            tc.addErrNode("E_ARITY", "bytes.slice() expects 3 argument(s), got " + str(len(argTypes)), "pass (bytes, start, end)", n)
+        }
         if m == "buf" || m == "buf_with_cap" { return "ByteBuf" }
         if m == "alloc" || m == "from_str" || m == "from_hex" || m == "from_ptr" || m == "from_list" || m == "concat" || m == "slice" { return "Bytes" }
         if m == "to_str" || m == "to_hex" { return "str" }
@@ -599,6 +605,9 @@ func tcInferStdlibModA(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         if m == "sha256" || m == "sha256_hex_bytes" || m == "sha256_file" || m == "hmac_sha256" || m == "hmac_sha256_hex_bytes" || m == "hmac_sha1_hex_bytes" || m == "sha1_hex_bytes" || m == "md5_hex_bytes" || m == "b64_enc" || m == "b64_dec" || m == "hex_enc" || m == "hex_dec" || m == "sha1_b64" || m == "random_hex" || m == "chacha20_hex" || m == "chacha20_xor" || m == "aead_seal" || m == "aead_open" { return "str" }
     }
     if mod0 == "compress" {
+        if (m == "crc32" || m == "adler32" || m == "xxhash64") && len(argTypes) != 1 {
+            tc.addErrNode("E_ARITY", "compress." + n.s1 + "() expects 1 argument(s), got " + str(len(argTypes)), "check the argument count for compress." + n.s1 + "()", n)
+        }
         if m == "crc32" || m == "crc32_bytes" || m == "crc32_slice" || m == "crc32_ogg" || m == "crc32_custom" || m == "adler32" || m == "adler32_bytes" || m == "adler32_slice" || m == "xxhash64" || m == "xxhash64_bytes" { return "int" }
         if m == "inflate_str" || m == "zlib_decompress_str" || m == "gzip_decompress_str" || m == "lz4_decompress_str" || m == "zstd_decompress_str" || m == "lz4_frame_decompress_str" || m == "lzw_decompress_str" || m == "ltz_decompress_str" || m == "snappy_decompress_str" { return "str" }
         if m == "zip_list" || m == "tar_list" { return "List<str>" }
@@ -795,9 +804,24 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
         }
     }
     if mod0 == "Ptr" {
+        if m == "null" && len(argTypes) != 0 {
+            tc.addErrNode("E_ARITY", "Ptr.null() expects 0 argument(s), got " + str(len(argTypes)), "call Ptr.null() with no arguments", n)
+        }
+        if m == "from_addr" && len(argTypes) != 1 {
+            tc.addErrNode("E_ARITY", "Ptr.fromAddr() expects 1 argument(s), got " + str(len(argTypes)), "pass an integer address to Ptr.fromAddr(addr)", n)
+        }
         if m == "null" || m == "from_addr" { return "Ptr" }
     }
     if mod0 == "http" {
+        if m == "download_file" && (len(argTypes) < 2 || len(argTypes) > 4) {
+            tc.addErrNode("E_ARITY", "http.downloadFile() expects 2 to 4 argument(s), got " + str(len(argTypes)), "pass (url, destPath [, headers [, timeoutMs]])", n)
+        }
+        if (m == "get_url" || m == "delete_url") && (len(argTypes) < 1 || len(argTypes) > 3) {
+            tc.addErrNode("E_ARITY", "http." + n.s1 + "() expects 1 to 3 argument(s), got " + str(len(argTypes)), "pass (url [, headers [, timeoutMs]])", n)
+        }
+        if (m == "post_url" || m == "put_url" || m == "patch_url") && (len(argTypes) < 2 || len(argTypes) > 4) {
+            tc.addErrNode("E_ARITY", "http." + n.s1 + "() expects 2 to 4 argument(s), got " + str(len(argTypes)), "pass (url, body [, headers [, timeoutMs]])", n)
+        }
         if m == "bind" { return "HttpServer" }
         if m == "download_file" { return "int" }
         if m == "get" || m == "post" || m == "request" || m == "request_tls" || m == "get_url" || m == "post_url" || m == "put_url" || m == "delete_url" || m == "patch_url" || m == "make_response" { return "HttpResponse" }
@@ -959,7 +983,7 @@ func tcInferMethodEarly(tc: TypeChecker, n: Node, rtRaw: str, rt: str, m: str, i
     }
     if (rt.endsWith("?") || rt == "nil") && (m == "is_nil" || m == "is_some") { return "bool" }
     if (rt.endsWith("?") || rt == "nil") && (m == "unwrap_or" || m == "expect") { return tc.stripOpt(rt) }
-    if m == "is_alive" { return "bool" }
+    if m == "is_alive" && !(tc.p.nodes[n.a].kind == NodeKind.Ident && !tc.isVarActive(tc.p.nodes[n.a].s1) && tc.isStdlibModule(tc.p.nodes[n.a].s1)) { return "bool" }
     if m == "is_empty" && (rt == "str" || rt == "StrSpan" || rt.startsWith("Span<") || rt.startsWith("List<") || rt.startsWith("Array[") || rt.startsWith("Map<") || rt.startsWith("Set<")) { return "bool" }
     if tc.stripOpt(rt) == "Error" {
         if m == "is_ok" || m == "is_err" { return "bool" }
@@ -2407,7 +2431,10 @@ func tcInferExpr(tc: TypeChecker, id: int) -> str {
     if n.kind == NodeKind.IntLit { return "int" }
     if n.kind == NodeKind.FloatLit { return "float" }
     if n.kind == NodeKind.StrLit { return "str" }
-    if n.kind == NodeKind.EmbedBytes { return "Bytes" }
+    if n.kind == NodeKind.EmbedBytes {
+        if n.i1 == 1 { return "str" }
+        return "Bytes"
+    }
     if n.kind == NodeKind.BoolLit { return "bool" }
     if n.kind == NodeKind.NilLit { return "nil" }
     if n.kind == NodeKind.Ident || n.kind == NodeKind.Unary || n.kind == NodeKind.Binary {

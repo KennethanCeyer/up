@@ -198,6 +198,26 @@ eof:
   ret i64 -1
 }
 
+define internal i64 @up_stdin_read_buf(ptr %dst, i64 %max) {
+entry:
+  %pos = load i64, ptr @up_stdin_pos
+  %len = load i64, ptr @up_stdin_len
+  %avail = sub i64 %len, %pos
+  %has = icmp sgt i64 %avail, 0
+  br i1 %has, label %drain, label %raw
+drain:
+  %take_lt = icmp slt i64 %avail, %max
+  %take = select i1 %take_lt, i64 %avail, i64 %max
+  %src = getelementptr [16384 x i8], ptr @up_stdin_buf, i64 0, i64 %pos
+  %mc = call ptr @memcpy(ptr %dst, ptr %src, i64 %take)
+  %pos1 = add i64 %pos, %take
+  store i64 %pos1, ptr @up_stdin_pos
+  ret i64 %take
+raw:
+  %n = call i64 @read(i32 0, ptr %dst, i64 %max)
+  ret i64 %n
+}
+
 define internal ptr @up_io_read_line() {
 entry:
   %stk = alloca [256 x i8], align 16

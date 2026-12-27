@@ -2529,7 +2529,7 @@ entry:
   %chunk = alloca [4096 x i8], align 8
   br label %rloop
 rloop:
-  %n = call i64 @read(i32 0, ptr %chunk, i64 4096)
+  %n = call i64 @up_stdin_read_buf(ptr %chunk, i64 4096)
   %got = icmp sgt i64 %n, 0
   br i1 %got, label %radd, label %rdone
 radd:
@@ -2557,7 +2557,7 @@ entry:
   %chunk = alloca [4096 x i8], align 8
   br label %rloop
 rloop:
-  %n = call i64 @read(i32 0, ptr %chunk, i64 4096)
+  %n = call i64 @up_stdin_read_buf(ptr %chunk, i64 4096)
   %got = icmp sgt i64 %n, 0
   br i1 %got, label %radd, label %rdone
 radd:
@@ -2597,7 +2597,7 @@ rloop:
 rstep:
   %rem = sub i64 %want, %off
   %dst = getelementptr i8, ptr %tmp, i64 %off
-  %got = call i64 @read(i32 0, ptr %dst, i64 %rem)
+  %got = call i64 @up_stdin_read_buf(ptr %dst, i64 %rem)
   %ok = icmp sgt i64 %got, 0
   br i1 %ok, label %rcont, label %fin
 rcont:

@@ -1,6 +1,6 @@
 ; === Stackful User-Space Side Routine Engine ===
-; UpSide: { caller_ctx[22], side_ctx[22], stack_base, yield_bits, done, started, arg_box, saved_try_cnt, saved_try_buf, resume_try_base }
-%UpSide = type { [22 x i64], [22 x i64], ptr, i64, i8, i8, ptr, i32, ptr, i32 }
+; UpSide: { caller_ctx[32], side_ctx[32], stack_base, yield_bits, done, started, arg_box, saved_try_cnt, saved_try_buf, resume_try_base }
+%UpSide = type { [32 x i64], [32 x i64], ptr, i64, i8, i8, ptr, i32, ptr, i32 }
 
 @up_g_active_side = internal thread_local global ptr null, align 8
 @up_g_side_stk_pool = internal thread_local global [16 x ptr] zeroinitializer, align 8

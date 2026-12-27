@@ -1,0 +1,306 @@
+# Direct in-process tests for reusable script-mode frontend hooks in up (Parser/TypeChecker/BorrowChecker).
+
+import NodeKind from ast
+import lexFileWithDiags from lexer
+import Parser from parser
+import TypeChecker from types
+import BorrowChecker from borrow
+import compPatchSideSwapWin64, compPatchTargetPlatform from compiler
+import file
+import os
+import process
+
+test "parser scriptMode parses top-level statements alongside decls and deferEmbeds skips host FS" {
+    src = """
+import math
+const BASE = 10
+var counter = 0
+enum Mode { A = 1, B = 2 }
+class Box {
+    v: int
+    func init(v: int) { this.v = v }
+}
+func add(a: int, b: int) -> int => a + b
+x = add(BASE, 5)
+counter += x
+txt = @embed("nonexistent_sandbox_asset.txt")
+raw = @embedBytes("nonexistent_sandbox_asset.bin")
+print(math.abs(-3), len(txt), raw)
+"""
+    lr = lexFileWithDiags(src, "script.up", 1, 1, 0)
+    assertEq(len(lr.diags), 0)
+    p = Parser(lr.toks)
+    p.scriptMode = true
+    p.deferEmbeds = true
+    p.sources["script.up"] = src
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    assertEq(len(p.diags), 0)
+    assertTrue(len(p.stmts) >= 9)
+    assertEq(len(p.imports), 1)
+    assertEq(len(p.consts), 1)
+    assertEq(len(p.globals), 1)
+    assertEq(len(p.enums), 1)
+    assertEq(len(p.classes), 1)
+    assertEq(len(p.funcs), 1)
+
+    # Verify deferred @embed vs @embedBytes node tags
+    sawEmbedStr = false
+    sawEmbedBin = false
+    for ni in range(len(p.nodes)) {
+        nd = p.nodes[ni]
+        if nd.kind == NodeKind.EmbedBytes {
+            if nd.i1 == 1 && nd.s1 == "nonexistent_sandbox_asset.txt" { sawEmbedStr = true }
+            if nd.i1 == 0 && nd.s1 == "nonexistent_sandbox_asset.bin" { sawEmbedBin = true }
+        }
+    }
+    assertTrue(sawEmbedStr)
+    assertTrue(sawEmbedBin)
+
+    # TypeChecker checks script statements, deferred embeds, and host functions
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    assertEq(len(tc.diags), 0)
+
+    # BorrowChecker checks script statements cleanly
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.errs), 0)
+}
+
+test "typechecker registerHostFunc and allowUnresolvedImports work in scriptMode" {
+    src = """
+import helperFn from "./virtual_mod.up"
+import "./other_mod.up" as extNs
+x = hostRead("buf.up")
+y = hostAny(1, "two", true)
+z = helperFn(42)
+_ = extNs
+_ = x
+_ = y
+_ = z
+"""
+    lr = lexFileWithDiags(src, "host_script.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.scriptMode = true
+    p.deferEmbeds = true
+    p.sources["host_script.up"] = src
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+
+    tc = TypeChecker(p)
+    tc.allowUnresolvedImports = true
+    p1 = List<str>(); p1.push("str")
+    tc.registerHostFunc("hostRead", p1, "str", false)
+    tc.registerHostFunc("hostAny", List<str>(), "unknown", true)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+}
+
+test "borrow checker catches top-level freeze mutation and unhandled flow in scriptMode" {
+    src = """
+xs = [1, 2, 3]
+freeze xs
+xs.push(4)
+"""
+    lr = lexFileWithDiags(src, "freeze_script.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.scriptMode = true
+    p.sources["freeze_script.up"] = src
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertTrue(len(bc.errs) > 0)
+    hasFrozen = false
+    for i in range(len(bc.diags)) {
+        if bc.diags[i].code == "E_FROZEN_MUT" { hasFrozen = true }
+    }
+    assertTrue(hasFrozen)
+}
+
+test "parser scriptMode handles top-level @embed expression and annotated decls" {
+    src = """
+@tag("demo")
+func f() -> int => 7
+@tag("c")
+class C { x: int }
+@tag("e")
+enum E { One = 1 }
+@embed("a.txt")
+"""
+    lr = lexFileWithDiags(src, "ann_script.up", 1, 1, 0)
+    p = Parser(lr.toks)
+    p.scriptMode = true
+    p.deferEmbeds = true
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    assertEq(len(p.funcs), 1)
+    assertEq(len(p.classes), 1)
+    assertEq(len(p.enums), 1)
+    assertEq(len(p.stmts), 4)
+}
+
+test "parser scriptMode supports top-level UpQuery, loop annotations, and unresolved imported types" {
+    src = """
+import Widget from "./ui_widget.up"
+import "./helper.up"
+xs = [1, 2, 3, 4]
+evens = from x in xs where x % 2 == 0 select x * 10
+from x in xs where x > 2 select x
+var acc = 0
+@vectorize(width = 4)
+for i in range(4) {
+    acc += i
+}
+@unroll(2)
+while acc < 20 {
+    acc += 5
+}
+func acceptWidget(w: Widget) -> Widget => w
+_ = evens
+_ = helper
+_ = acceptWidget
+"""
+    lr = lexFileWithDiags(src, "ext_script.up", 1, 1, 0)
+    assertEq(len(lr.diags), 0)
+    p = Parser(lr.toks)
+    p.scriptMode = true
+    p.deferEmbeds = true
+    p.sources["ext_script.up"] = src
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+
+    tc = TypeChecker(p)
+    tc.allowUnresolvedImports = true
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.errs), 0)
+}
+
+test "borrow checker catches top-level NLL span invalidation and var freeze mutation in scriptMode" {
+    srcSpan = """
+xs = [1, 2, 3, 4]
+sp = xs.readN(0, 2)
+xs.push(5)
+print(len(sp))
+"""
+    lr1 = lexFileWithDiags(srcSpan, "span_script.up", 1, 1, 0)
+    p1 = Parser(lr1.toks)
+    p1.scriptMode = true
+    p1.parseProgram()
+    assertEq(len(p1.errs), 0)
+    tc1 = TypeChecker(p1)
+    tc1.checkProgram()
+    bc1 = BorrowChecker(p1, tc1)
+    bc1.checkProgram()
+    assertTrue(len(bc1.errs) > 0)
+
+    srcVar = """
+var nums = [1, 2]
+freeze nums
+nums.push(3)
+"""
+    lr2 = lexFileWithDiags(srcVar, "var_freeze.up", 1, 1, 0)
+    p2 = Parser(lr2.toks)
+    p2.scriptMode = true
+    p2.parseProgram()
+    assertEq(len(p2.errs), 0)
+    tc2 = TypeChecker(p2)
+    tc2.checkProgram()
+    bc2 = BorrowChecker(p2, tc2)
+    bc2.checkProgram()
+    assertTrue(len(bc2.errs) > 0)
+}
+
+test "stdlib E_ARITY enforced for bytes.slice, Ptr, compress.crc32, process.isAlive, and http helpers" {
+    badCalls = [
+        "import bytes\nfunc main() { _ = bytes.slice(bytes.alloc(1), 0) }\n",
+        "func main() { _ = Ptr.null(1) }\n",
+        "func main() { _ = Ptr.fromAddr() }\n",
+        "import process\nfunc main() { _ = process.isAlive() }\n",
+        "import compress\nfunc main() { _ = compress.crc32() }\n",
+        "import http\nfunc main() { _ = http.downloadFile(\"http://127.0.0.1/\") }\n",
+        "import http\nfunc main() { _ = http.getUrl() }\n",
+        "import http\nfunc main() { _ = http.postUrl() }\n",
+    ]
+    for i in range(len(badCalls)) {
+        lr = lexFileWithDiags(badCalls[i], "arity_" + str(i) + ".up", 1, 1, 0)
+        p = Parser(lr.toks)
+        p.parseProgram()
+        assertEq(len(p.errs), 0)
+        tc = TypeChecker(p)
+        tc.checkProgram()
+        found = false
+        for di in range(len(tc.diags)) {
+            if tc.diags[di].code == "E_ARITY" { found = true }
+        }
+        assertTrue(found)
+    }
+}
+
+test "compPatchSideSwapWin64 rewrites side_coro context switch for Win64 ABI" {
+    sideIr = file.readAll("runtime/side_coro.ll")
+    assertTrue(sideIr.contains("%UpSide = type { [32 x i64], [32 x i64]"))
+    patched = compPatchSideSwapWin64(sideIr)
+    assertTrue(patched.contains("movq %rbx, 0(%rcx)"))
+    assertTrue(patched.contains("movups %xmm15, 224(%rcx)"))
+    assertTrue(patched.contains("movq 64(%rdx), %rsp"))
+    assertTrue(patched.contains("jmpq *72(%rdx)"))
+    assertTrue(patched.contains("sub i64 %aligned, 40"))
+    assertTrue(patched.contains("i32 0, i32 1, i64 8"))
+    assertTrue(patched.contains("i32 0, i32 1, i64 9"))
+    winFull = compPatchTargetPlatform(sideIr, "x86_64-windows-gnu")
+    assertTrue(winFull.contains("movq %rbx, 0(%rcx)"))
+}
+
+side func testSideGenWinSafe(n: int) -> int {
+    i = 0
+    while i < n {
+        down (i * 3 + 1)
+        i += 1
+    }
+    return -1
+}
+
+test "side coroutine generator works cleanly across host platforms and io.readExact drains buffered stdin" {
+    g = side testSideGenWinSafe(4)
+    vals = List<int>()
+    for _ in range(4) {
+        vals.push(down g)
+    }
+    assertEq(vals[0], 1)
+    assertEq(vals[1], 4)
+    assertEq(vals[2], 7)
+    assertEq(vals[3], 10)
+
+    # Verify io.readLine followed by io.readExact drains @up_stdin_buf (no EOF desync)
+    td = file.tempDir().replace("\\", "/")
+    if td.endsWith("/") && len(td) > 1 { td = td.slice(0, len(td) - 1) }
+    progPath = td + "/up_stdin_drain_prog.up"
+    inPath = td + "/up_stdin_drain.in"
+    srcProg = "import io\nfunc main() {\n    h = io.readLine()\n    b = io.readExact(5)\n    rest = io.readAll()\n    print(h + \"|\" + b.toStr() + \"|\" + rest)\n}\n"
+    _ = file.writeAll(progPath, srcProg)
+    _ = file.writeAll(inPath, "HDR\n12345TAIL")
+    upExe = os.env("UP_BIN")
+    if upExe == "" && file.exists("/tmp/up3") { upExe = "/tmp/up3" }
+    if upExe == "" && file.exists("./up1") { upExe = "./up1" }
+    if upExe == "" && file.exists("./up") { upExe = "./up" }
+    if upExe == "" { upExe = "up" }
+    out = ""
+    if os.platform() == "windows" {
+        out = process.capture("call \"" + upExe + "\" run \"" + progPath + "\" < \"" + inPath + "\"").trim()
+    } else {
+        out = process.capture("'" + upExe + "' run '" + progPath + "' < '" + inPath + "'").trim()
+    }
+    assertEq(out, "HDR|12345|TAIL")
+    _ = file.remove(progPath)
+    _ = file.remove(inPath)
+}
