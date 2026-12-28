@@ -8191,6 +8191,11 @@ entry:
   %r64 = load i64, ptr %rp
   store i8 1, ptr %cp
   store i64 0, ptr %rp
+  %is0 = icmp eq i64 %r64, 0
+  br i1 %is0, label %ret_null, label %adopt
+ret_null:
+  ret ptr null
+adopt:
   %rawp = inttoptr i64 %r64 to ptr
   %ad = call ptr @up_str_adopt_raw(ptr %rawp)
   ret ptr %ad
@@ -8203,6 +8208,11 @@ entry:
   %r64 = load i64, ptr %rp
   store i8 1, ptr %cp
   store i64 0, ptr %rp
+  %is0 = icmp eq i64 %r64, 0
+  br i1 %is0, label %ret_z, label %imp
+ret_z:
+  ret i64 0
+imp:
   %rawp = inttoptr i64 %r64 to ptr
   %h = call i64 @up_bytes_import_raw(ptr %rawp)
   ret i64 %h
@@ -8474,6 +8484,21 @@ err:
 ok:
   %base = extractvalue %UpSpan %sp, 0
   %ep = getelementptr i64, ptr %base, i64 %idx
+  ret ptr %ep
+}
+
+define internal ptr @up_span_elem_ptr(%UpSpan %sp, i64 %idx, i64 %elem_sz, i32 %line, i32 %col) alwaysinline {
+entry:
+  %len = extractvalue %UpSpan %sp, 1
+  %oob = icmp uge i64 %idx, %len
+  br i1 %oob, label %err, label %ok
+err:
+  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_bounds, i32 %line, i32 %col)
+  unreachable
+ok:
+  %base = extractvalue %UpSpan %sp, 0
+  %boff = mul i64 %idx, %elem_sz
+  %ep = getelementptr i8, ptr %base, i64 %boff
   ret ptr %ep
 }
 

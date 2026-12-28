@@ -2565,6 +2565,41 @@ ret_f:
 ; === Growable ByteBuf (typeID 2147483612) ===
 %UpByteBuf = type { ptr, i64, i64 }
 
+define internal i1 @up_bytebuf_equals(i64 %ha, i64 %hb) {
+entry:
+  %same = icmp eq i64 %ha, %hb
+  br i1 %same, label %ret_t, label %chk_nil
+chk_nil:
+  %za = icmp eq i64 %ha, 0
+  %zb = icmp eq i64 %hb, 0
+  %anyz = or i1 %za, %zb
+  br i1 %anyz, label %ret_f, label %deref
+deref:
+  %a = call ptr @up_deref(i64 %ha, i32 2147483612, i32 0, i32 0)
+  %b = call ptr @up_deref(i64 %hb, i32 2147483612, i32 0, i32 0)
+  %lap = getelementptr %UpByteBuf, ptr %a, i32 0, i32 1
+  %lbp = getelementptr %UpByteBuf, ptr %b, i32 0, i32 1
+  %la = load i64, ptr %lap
+  %lb = load i64, ptr %lbp
+  %same_len = icmp eq i64 %la, %lb
+  br i1 %same_len, label %chk_empty, label %ret_f
+chk_empty:
+  %is0 = icmp sle i64 %la, 0
+  br i1 %is0, label %ret_t, label %cmp_mem
+cmp_mem:
+  %dap = getelementptr %UpByteBuf, ptr %a, i32 0, i32 0
+  %dbp = getelementptr %UpByteBuf, ptr %b, i32 0, i32 0
+  %da = load ptr, ptr %dap
+  %db = load ptr, ptr %dbp
+  %c = call i32 @memcmp(ptr %da, ptr %db, i64 %la)
+  %eq = icmp eq i32 %c, 0
+  ret i1 %eq
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define internal void @up_bytebuf_deinit(i64 %h) {
 entry:
   %bb = call ptr @up_deref(i64 %h, i32 2147483612, i32 0, i32 0)

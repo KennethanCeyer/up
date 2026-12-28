@@ -1,0 +1,431 @@
+# Comprehensive v0.5.13 compiler hardening, runtime safety, and parity tests:
+# 1. OptPrim (int?/float?/bool?) .unwrapOr() and .expect()
+# 2. List<OptPrim>.sort(cmp) 16-byte stride sorting
+# 3. Span<OptPrim> and Span<TaggedUnion> multi-word indexing & optional indexing
+# 4. Captured mutable multi-word function & lambda parameters (OptPrim, StrSpan, TaggedUnion)
+# 5. Table-driven stdlib int -> double & StrSpan -> ptr & bool -> i64 coercions
+# 6. uint64 binary op type propagation
+# 7. ByteBuf deep structural equality (direct, List<ByteBuf>, Map<str, ByteBuf>, TaggedUnion)
+# 8. UpFlow optional Sendable marshaling (str?, Bytes?, Chan?, CancelToken?, PodStruct?) + FlowGroup non-Sendable rejection
+# 9. `for x in sideGen` native generator iteration + non-iterable for..in rejection
+# 10. Tuple destructuring `(a, b) = tup`, `const a, b = tup`, `const (a, b) = tup`
+# 11. In-process compiler coverage for all new codegen/typechecker/parser/borrow paths
+
+import bytes
+import fmt
+import random
+import lexFile from lexer
+import Parser from parser
+import TypeChecker from types
+import BorrowChecker from borrow
+import Codegen from codegen
+import Optimizer from optimizer
+
+type V513BufOrInt = ByteBuf | int
+
+class V513Pod {
+    x: int
+    y: float
+}
+
+func v513RetOptInt(some: bool, v: int) -> int? {
+    if some { return v }
+    return nil
+}
+
+func v513RetOptFlt(some: bool, v: float) -> float? {
+    if some { return v }
+    return nil
+}
+
+func v513RetOptBool(some: bool, v: bool) -> bool? {
+    if some { return v }
+    return nil
+}
+
+func v513MutCapOptParam(x: int?, y: float?) -> (int, float) {
+    inc = () => {
+        x = (x ?? 0) + 10
+        y = (y ?? 0.0) + 2.5
+    }
+    inc()
+    inc()
+    return (x.unwrapOr(-1), y.unwrapOr(-1.0))
+}
+
+func v513FlowOptStr(s: str?) -> str? {
+    if s == nil { return nil }
+    return (s ?? "") + "!"
+}
+
+func v513FlowOptBytes(b: Bytes?) -> Bytes? {
+    if b == nil { return nil }
+    bb = ByteBuf()
+    bb.pushBytes(b)
+    bb.pushU8(99)
+    return bb.toBytes()
+}
+
+func v513FlowOptPod(p: V513Pod?) -> V513Pod? {
+    if p == nil { return nil }
+    return V513Pod(p.x + 1, p.y + 0.5)
+}
+
+func v513FlowOptChan(ch: Chan?) -> Chan? {
+    if ch == nil { return nil }
+    ch.send(77)
+    return ch
+}
+
+func v513FlowOptCancel(ct: CancelToken?) -> CancelToken? {
+    if ct == nil { return nil }
+    ct.trigger()
+    return ct
+}
+
+func v513FlowNonOptChan(ch: Chan) -> Chan {
+    ch.send(88)
+    return ch
+}
+
+func v513FlowNonOptCancel(ct: CancelToken) -> CancelToken {
+    ct.trigger()
+    return ct
+}
+
+side func v513GenInts(n: int) -> int {
+    for i in range(1, n) {
+        down (i * 10)
+    }
+    return n * 10
+}
+
+side func v513GenOptInts() -> int? {
+    down (0 as int?)
+    down (nil as int?)
+    return 9
+}
+
+func v513Pair() -> (int, str) {
+    return (42, "ok")
+}
+
+func v513CheckFrontErr(src: str) -> str {
+    toks = lexFile(src, "v513_test.up")
+    p = Parser(toks)
+    p.parseProgram()
+    if len(p.errs) > 0 { return p.errs[0] }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.diags) > 0 { return tc.diags[0].code + ": " + tc.diags[0].msg }
+    if len(tc.errs) > 0 { return tc.errs[0] }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 { return bc.errs[0] }
+    return ""
+}
+
+test "v0.5.13 OptPrim unwrapOr and expect preserve 0/0.0/false and panic on nil" {
+    zi: int? = v513RetOptInt(true, 0)
+    ni: int? = v513RetOptInt(false, 0)
+    assertEq(zi.unwrapOr(99), 0)
+    assertEq(ni.unwrapOr(99), 99)
+    assertEq(zi.expect("non-nil zero"), 0)
+
+    zf: float? = v513RetOptFlt(true, 0.0)
+    nf: float? = v513RetOptFlt(false, 0.0)
+    assertEq(zf.unwrapOr(7.5), 0.0)
+    assertEq(nf.unwrapOr(7.5), 7.5)
+    assertEq(zf.expect("non-nil zero float"), 0.0)
+
+    fb: bool? = v513RetOptBool(true, false)
+    nb: bool? = v513RetOptBool(false, false)
+    assertEq(fb.unwrapOr(true), false)
+    assertEq(nb.unwrapOr(true), true)
+    assertEq(fb.expect("non-nil false"), false)
+
+    assertTrue(zi.isSome())
+    assertTrue(ni.isNil())
+    assertTrue(zf.isSome())
+    assertTrue(nf.isNil())
+    assertTrue(fb.isSome())
+    assertTrue(nb.isNil())
+}
+
+test "v0.5.13 List<OptPrim>.sort(cmp) and Span<OptPrim> multi-word indexing" {
+    xs: List<int?> = [nil, 3, 0, nil, -2, 1]
+    xs.sort((a: int?, b: int?) => {
+        if a == nil && b == nil { return 0 }
+        if a == nil { return 1 }
+        if b == nil { return -1 }
+        return a - b
+    })
+    assertEq(xs[0].unwrapOr(999), -2)
+    assertEq(xs[1].unwrapOr(999), 0)
+    assertEq(xs[2].unwrapOr(999), 1)
+    assertEq(xs[3].unwrapOr(999), 3)
+    assertTrue(xs[4] == nil)
+    assertTrue(xs[5] == nil)
+
+    sp: Span<int?> = xs.readN(0, len(xs))
+    assertEq(sp[0].unwrapOr(999), -2)
+    assertEq(sp[1].unwrapOr(999), 0)
+    assertTrue(sp[4] == nil)
+
+    optSp: Span<int?>? = sp
+    assertEq(optSp?.[2] ?? -99, 1)
+    nilSp: Span<int?>? = nil
+    assertTrue(nilSp?.[0] == nil)
+}
+
+test "v0.5.13 captured mutable multi-word function and lambda parameters" {
+    a, b = v513MutCapOptParam(0, 0.0)
+    assertEq(a, 20)
+    assertEq(b, 5.0)
+    a2, b2 = v513MutCapOptParam(nil, nil)
+    assertEq(a2, 20)
+    assertEq(b2, 5.0)
+
+    outer = (p: int?) => {
+        bump = () => {
+            p = (p ?? 5) + 3
+        }
+        bump()
+        bump()
+        return p.unwrapOr(-1)
+    }
+    assertEq(outer(0), 6)
+    assertEq(outer(nil), 11)
+}
+
+test "v0.5.13 table-driven stdlib coercions and uint64 arithmetic type propagation" {
+    # int -> double coercion in fmt.formatFloat and random.rangeFloat
+    s1 = fmt.formatFloat(42, ".2f")
+    assertEq(s1, "42.00")
+    random.seed(12345)
+    rf = random.rangeFloat(0, 10)
+    assertTrue(rf >= 0.0 && rf < 10.0)
+    # StrSpan -> ptr coercion in stdlib
+    base = "hello world"
+    sp = base.readN(0, 5)
+    assertEq(fmt.formatStr(sp, ">7"), "  hello")
+
+    # uint64 arithmetic stays uint64 so downstream division/comparison is unsigned
+    uHi: uint64 = (1 as uint64) << 63
+    uSum = uHi + (2 as uint64)
+    uDiv = uSum / (2 as uint64)
+    assertEq(uDiv, ((1 as uint64) << 62) + (1 as uint64))
+    assertTrue(uSum > (10 as uint64))
+}
+
+test "v0.5.13 ByteBuf deep equality across direct, List, Map, and TaggedUnion" {
+    b1 = ByteBuf()
+    b1.pushU8(1)
+    b1.pushU8(2)
+    b1.pushU8(3)
+    b2 = ByteBuf()
+    b2.pushU8(1)
+    b2.pushU8(2)
+    b2.pushU8(3)
+    b3 = ByteBuf()
+    b3.pushU8(1)
+    b3.pushU8(2)
+    b3.pushU8(4)
+    assertTrue(b1 == b2)
+    assertTrue(b1 != b3)
+    assertTrue([b1, b3] == [b2, b3])
+    assertFalse([b1, b3] == [b2, b1])
+
+    m1 = Map<str, ByteBuf>()
+    m1["a"] = b1
+    m2 = Map<str, ByteBuf>()
+    m2["a"] = b2
+    m3 = Map<str, ByteBuf>()
+    m3["a"] = b3
+    assertTrue(m1 == m2)
+    assertFalse(m1 == m3)
+
+    u1: List<V513BufOrInt> = [b1, 5]
+    u2: List<V513BufOrInt> = [b2, 5]
+    u3: List<V513BufOrInt> = [b3, 5]
+    assertTrue(u1 == u2)
+    assertFalse(u1 == u3)
+}
+
+test "v0.5.13 UpFlow optional Sendable marshaling and FlowGroup rejection" {
+    fs1 = up v513FlowOptStr("hi")
+    fs2 = up v513FlowOptStr(nil)
+    assertEq(down fs1, "hi!")
+    assertTrue((down fs2) == nil)
+
+    rawB = bytes.fromList([1, 2])
+    fb1 = up v513FlowOptBytes(rawB)
+    fb2 = up v513FlowOptBytes(nil)
+    rb1 = down fb1
+    assertTrue(rb1 != nil)
+    assertEq(rb1.expect("rb1").len(), 3)
+    assertEq(rb1.expect("rb1")[2], 99)
+    assertTrue((down fb2) == nil)
+
+    fp1 = up v513FlowOptPod(V513Pod(10, 1.5))
+    fp2 = up v513FlowOptPod(nil)
+    rp1 = down fp1
+    assertTrue(rp1 != nil)
+    assertEq(rp1.expect("rp1").x, 11)
+    assertEq(rp1.expect("rp1").y, 2.0)
+    assertTrue((down fp2) == nil)
+
+    ch = Chan(4)
+    fc1 = up v513FlowOptChan(ch)
+    fc2 = up v513FlowOptChan(nil)
+    rc1 = down fc1
+    assertTrue(rc1 != nil)
+    assertEq(rc1.expect("rc1").recv(), 77)
+    assertTrue((down fc2) == nil)
+
+    fc3 = up v513FlowNonOptChan(ch)
+    rc3 = down fc3
+    assertEq(rc3.recv(), 88)
+
+    ct = CancelToken()
+    ft1 = up v513FlowOptCancel(ct)
+    ft2 = up v513FlowOptCancel(nil)
+    rt1 = down ft1
+    assertTrue(rt1 != nil)
+    assertTrue(rt1.expect("rt1").isCancelled())
+    assertTrue((down ft2) == nil)
+
+    ct2 = CancelToken()
+    ft3 = up v513FlowNonOptCancel(ct2)
+    rt3 = down ft3
+    assertTrue(rt3.isCancelled())
+
+    errFg = v513CheckFrontErr("func w(fg: FlowGroup) -> int { return 0 }\nfunc main() { fg = FlowGroup(); f = up w(fg); _ = down f }\n")
+    assertTrue(errFg.contains("E_NOT_SENDABLE"))
+}
+
+test "v0.5.13 for..in over Side<T> generators and non-iterable rejection" {
+    g = side v513GenInts(4)
+    vals = List<int>()
+    idxs = List<int>()
+    for idx, v in g {
+        idxs.push(idx)
+        vals.push(v)
+    }
+    assertTrue(vals == [10, 20, 30, 40])
+    assertTrue(idxs == [0, 1, 2, 3])
+    assertTrue(g.done())
+
+    go = side v513GenOptInts()
+    out = List<int>()
+    for ov in go {
+        out.push(ov ?? -1)
+    }
+    assertTrue(out == [0, -1, 9])
+
+    errIter = v513CheckFrontErr("func main() { for x in 123 { print(x) } }\n")
+    assertTrue(errIter.contains("E_TYPE_MISMATCH"))
+}
+
+test "v0.5.13 parenthesized and const tuple destructuring" {
+    (a, b) = v513Pair()
+    assertEq(a, 42)
+    assertEq(b, "ok")
+    a = 100
+    assertEq(a, 100)
+
+    const c1, c2 = v513Pair()
+    assertEq(c1, 42)
+    assertEq(c2, "ok")
+
+    const (d1, d2) = v513Pair()
+    assertEq(d1, 42)
+    assertEq(d2, "ok")
+
+    errConst = v513CheckFrontErr("func pair() -> (int, int) { return (1, 2) }\nfunc main() { const (x, y) = pair(); x = 9 }\n")
+    assertTrue(errConst.contains("E_CONST_MUT"))
+}
+
+test "v0.5.13 in-process codegen coverage for new compiler paths" {
+    src = """
+import bytes
+import fmt
+import random
+class P { a: int }
+type UBB = ByteBuf | int
+func fStr(s: str?) -> str? { return s }
+func fByt(b: Bytes?) -> Bytes? { return b }
+func fPod(p: P?) -> P? { return p }
+func fCh(c: Chan?) -> Chan? { return c }
+func fCt(c: CancelToken?) -> CancelToken? { return c }
+func fCh2(c: Chan) -> Chan { return c }
+func fCt2(c: CancelToken) -> CancelToken { return c }
+func fMut(x: int?) -> int {
+    cb = () => { x = (x ?? 0) + 1 }
+    cb()
+    return x.unwrapOr(0)
+}
+side func gOpt() -> int? { down (0 as int?); return nil }
+side func gInt() -> int { down 1; return 2 }
+func pair() -> (int, int) { return (1, 2) }
+func main() {
+    oi: int? = 0
+    _ = oi.unwrapOr(1)
+    _ = oi.expect("ok")
+    xs: List<int?> = [nil, 1, 0]
+    xs.sort((a: int?, b: int?) => 0)
+    sp: Span<int?> = xs.readN(0, 2)
+    _ = sp[0]
+    osp: Span<int?>? = sp
+    _ = osp?.[0]
+    _ = fmt.formatFloat(3, ".1f")
+    _ = random.rangeFloat(0, 5)
+    b1 = ByteBuf()
+    b2 = ByteBuf()
+    _ = b1 == b2
+    _ = b1 != b2
+    _ = [b1] == [b2]
+    m1 = Map<str, ByteBuf>()
+    m2 = Map<str, ByteBuf>()
+    _ = m1 == m2
+    lu: List<UBB> = [b1]
+    _ = lu == lu
+    u: uint64 = (1 as uint64) + (2 as uint64)
+    _ = u / (1 as uint64)
+    _ = down (up fStr(nil))
+    _ = down (up fByt(nil))
+    _ = down (up fPod(nil))
+    _ = down (up fCh(nil))
+    _ = down (up fCt(nil))
+    ch = Chan(1)
+    ct = CancelToken()
+    _ = down (up fCh2(ch))
+    _ = down (up fCt2(ct))
+    for v in side gInt() { _ = v }
+    for ov in side gOpt() { _ = ov }
+    (x1, y1) = pair()
+    const x2, y2 = pair()
+    const (x3, y3) = pair()
+    _ = fMut(x1 + y1 + x2 + y2 + x3 + y3)
+}
+"""
+    toks = lexFile(src, "v513_cov.up")
+    p = Parser(toks)
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    ir = cg.generate()
+    assertTrue(ir.contains("@up_span_elem_ptr("))
+    assertTrue(ir.contains("@up_bytebuf_equals("))
+    assertTrue(ir.contains("@up_side_done("))
+
+    cgW = Codegen(p, tc, opt, "", 0)
+    cgW.wasmMode = true
+    irW = cgW.generate()
+    assertTrue(irW.contains("@up_bytebuf_equals("))
+}

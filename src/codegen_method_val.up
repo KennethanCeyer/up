@@ -1454,7 +1454,8 @@ func cgmvEmitValPart6(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
     return ""
 }
 
-func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recvOptHas: str, m: str) -> str {
+    rt = cg.stripOpt(rtIn)
     # bytes methods
     if rt == "Bytes" {
         if m == "len" {
@@ -1966,7 +1967,8 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
     return ""
 }
 
-func cgmvEmitValPart8(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
+func cgmvEmitValPart8(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recvOptHas: str, m: str) -> str {
+    rt = cg.stripOpt(rtIn)
     # @c.struct .cPtr()
     if cg.tc.cStructs.has(rt) && m == "c_ptr" {
         tid = cg.tc.clsIds[rt]
@@ -2223,10 +2225,19 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
         if m == "unwrap_or" && len(n.kids) == 1 {
             baseT = cg.stripOpt(rt)
             dv = cg.emitExpr(n.kids[0])
+            dvT = cg.lastType
             bLlvm = cg.llvmTy(baseT)
+            dv = cg.coerceToType(dv, dvT, baseT)
             isNilC = ""
+            unpRecv = recv
             if rt == "nil" {
                 isNilC = "true"
+                unpRecv = cg.nullValForLlvm(bLlvm)
+            } else if cg.isOptPrim(rt) {
+                hasP = cg.emitIsNonNil(recv, cg.llvmTy(rt))
+                isNilC = cg.nextTmp()
+                cg.emit(isNilC + " = xor i1 " + hasP + ", true")
+                unpRecv = cg.emitUnpackUnion(recv, baseT)
             } else if recvOptHas != "" {
                 isNilC = cg.nextTmp()
                 cg.emit(isNilC + " = xor i1 " + recvOptHas + ", true")
@@ -2237,11 +2248,11 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             }
             r = cg.nextTmp()
             if bLlvm == "ptr" {
-                cg.emit(r + " = select i1 " + isNilC + ", ptr " + dv + ", ptr " + recv)
+                cg.emit(r + " = select i1 " + isNilC + ", ptr " + dv + ", ptr " + unpRecv)
             } else if bLlvm == "double" {
-                cg.emit(r + " = select i1 " + isNilC + ", double " + dv + ", double " + recv)
+                cg.emit(r + " = select i1 " + isNilC + ", double " + dv + ", double " + unpRecv)
             } else if bLlvm == "i1" {
-                cg.emit(r + " = select i1 " + isNilC + ", i1 " + dv + ", i1 " + recv)
+                cg.emit(r + " = select i1 " + isNilC + ", i1 " + dv + ", i1 " + unpRecv)
             } else {
                 if cg.isHeapHandle(baseT) && !cg.exprIsFresh(n.kids[0]) {
                     lDef = cg.nextLbl("uor_def")
@@ -2252,7 +2263,7 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                     cg.emit("br label %" + lEnd)
                     cg.body.append(lEnd + ":\n")
                 }
-                cg.emit(r + " = select i1 " + isNilC + ", i64 " + dv + ", i64 " + recv)
+                cg.emit(r + " = select i1 " + isNilC + ", i64 " + dv + ", i64 " + unpRecv)
             }
             cg.lastType = baseT
             return r
@@ -2261,6 +2272,18 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             baseT = cg.stripOpt(rt)
             mv = cg.emitExpr(n.kids[0])
             bLlvm = cg.llvmTy(baseT)
+            if cg.isOptPrim(rt) {
+                nnP = cg.emitIsNonNil(recv, cg.llvmTy(rt))
+                lOkP = cg.nextLbl("exp_ok")
+                lFailP = cg.nextLbl("exp_fail")
+                cg.emit("br i1 " + nnP + ", label %" + lOkP + ", label %" + lFailP)
+                cg.body.append(lFailP + ":\n")
+                cg.emit("call void @up_panic(ptr " + mv + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit("unreachable")
+                cg.body.append(lOkP + ":\n")
+                cg.lastType = baseT
+                return cg.emitUnpackUnion(recv, baseT)
+            }
             if recvOptHas != "" || bLlvm == "double" || bLlvm == "i1" {
                 nn = recvOptHas
                 if nn == "" { nn = cg.emitIsNonNil(recv, bLlvm) }

@@ -1208,6 +1208,10 @@ class Parser {
                 continue
             }
             if t.kind == TokKind.KwConst {
+                if this.scriptMode && ((this.peek(1).kind == TokKind.Ident && this.peek(2).kind == TokKind.Comma) || this.peek(1).kind == TokKind.LParen) {
+                    this.stmts.push(this.parseStmt())
+                    continue
+                }
                 this.adv()
                 ctok = this.expect(TokKind.Ident)
                 ctann = ""
@@ -1856,9 +1860,34 @@ class Parser {
             this.adv()
             return this.addNode(NodeKind.PassStmt, "", "", 0, -1, -1, -1, t.line, t.file)
         }
-        # `const name [: type] = expr`
+        # `const name [: type] = expr` or `const a, b = expr` / `const (a, b) = expr`
         if t.kind == TokKind.KwConst {
             this.adv()
+            if (this.cur().kind == TokKind.Ident && this.peek(1).kind == TokKind.Comma) || (this.cur().kind == TokKind.LParen && this.peek(1).kind == TokKind.Ident) {
+                saveC = this.pos
+                hasP = false
+                if this.cur().kind == TokKind.LParen { this.adv(); hasP = true }
+                cnames = List<str>()
+                cok = true
+                while true {
+                    if this.cur().kind != TokKind.Ident { cok = false; break }
+                    cnames.push(this.adv().val)
+                    if this.cur().kind == TokKind.Comma { this.adv() }
+                    else { break }
+                }
+                if cok && hasP {
+                    if this.cur().kind == TokKind.RParen { this.adv() }
+                    else { cok = false }
+                }
+                if cok && len(cnames) >= 2 && this.cur().kind == TokKind.Assign {
+                    this.adv()
+                    crhs = this.parseExpr()
+                    cnid = this.addNode(NodeKind.MultiAssign, "", "", 1, crhs, -1, -1, t.line, t.file)
+                    for ci in range(len(cnames)) { this.pushS(cnid, cnames[ci]) }
+                    return cnid
+                }
+                this.pos = saveC
+            }
             vtok = this.expect(TokKind.Ident)
             vname = vtok.val
             tann = ""
@@ -2168,9 +2197,11 @@ class Parser {
             body = this.parseBlock(0)
             return this.addNode(NodeKind.ForStmt, vname, iname, 1, iterE, -1, body, t.line, t.file)
         }
-        # Multi-variable tuple assignment: `a, b, c = expr`
-        if t.kind == TokKind.Ident && this.peek(1).kind == TokKind.Comma {
+        # Multi-variable tuple assignment: `a, b, c = expr` or `(a, b, c) = expr`
+        if (t.kind == TokKind.Ident && this.peek(1).kind == TokKind.Comma) || (t.kind == TokKind.LParen && this.peek(1).kind == TokKind.Ident && this.peek(2).kind == TokKind.Comma) {
             save = this.pos
+            hasParenM = false
+            if this.cur().kind == TokKind.LParen { this.adv(); hasParenM = true }
             names = List<str>()
             ok = true
             while true {
@@ -2182,7 +2213,11 @@ class Parser {
                     break
                 }
             }
-            if ok && this.cur().kind == TokKind.Assign {
+            if ok && hasParenM {
+                if this.cur().kind == TokKind.RParen { this.adv() }
+                else { ok = false }
+            }
+            if ok && len(names) >= 2 && this.cur().kind == TokKind.Assign {
                 this.adv()
                 rhs = this.parseExpr()
                 nid = this.addNode(NodeKind.MultiAssign, "", "", 0, rhs, -1, -1, t.line, t.file)
