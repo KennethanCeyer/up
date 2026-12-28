@@ -2684,8 +2684,31 @@ put:
   ret void
 }
 
+@up_win_proc_spawn_spin = internal global i32 0, align 4
+
+define internal void @up_win_proc_spawn_lock() {
+entry:
+  br label %spin
+spin:
+  %cx = cmpxchg ptr @up_win_proc_spawn_spin, i32 0, i32 1 acquire monotonic
+  %ok = extractvalue { i32, i1 } %cx, 1
+  br i1 %ok, label %done, label %yield
+yield:
+  call void @Sleep(i32 0)
+  br label %spin
+done:
+  ret void
+}
+
+define internal void @up_win_proc_spawn_unlock() {
+entry:
+  store atomic i32 0, ptr @up_win_proc_spawn_spin release, align 4
+  ret void
+}
+
 define i32 @up_win_proc_spawn_raw(ptr %argv_arr, ptr %cwd, ptr %fds_out) {
 entry:
+  call void @up_win_proc_spawn_lock()
   %sa = alloca [24 x i8], align 8
   store i64 0, ptr %sa
   %sa8 = getelementptr i8, ptr %sa, i64 8
@@ -2763,6 +2786,7 @@ do_cp:
   %cl1 = call i32 @CloseHandle(ptr %in_r)
   %cl2 = call i32 @CloseHandle(ptr %out_w)
   %cl3 = call i32 @CloseHandle(ptr %err_w)
+  call void @up_win_proc_spawn_unlock()
   %ok_p = icmp ne i32 %cp_ok, 0
   br i1 %ok_p, label %cp_good, label %cp_fail
 cp_fail:
@@ -2802,6 +2826,7 @@ fail1:
   %f1c2 = call i32 @CloseHandle(ptr %f1b)
   br label %fail0
 fail0:
+  call void @up_win_proc_spawn_unlock()
   ret i32 -1
 }
 

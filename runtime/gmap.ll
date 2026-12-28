@@ -1,5 +1,5 @@
-; UpGMapEntry: { i64 key_bits, i64 val_bits, i64 hash, i8 state } (0=empty,1=occ,2=tomb)
-%UpGMapEntry = type { i64, i64, i64, i8 }
+; UpGMapEntry: { i64 key_bits, i64 val_bits, i64 hash, i8 state, i8 val_tag } (0=empty,1=occ,2=tomb)
+%UpGMapEntry = type { i64, i64, i64, i8, i8 }
 ; UpGMap: { ptr entries, i64 cap, i64 len, i64 used, i8 key_kind, i8 val_kind, i8 frozen, i64 cached_hash, ptr key_hash_fn, ptr key_eq_fn }
 ; key_kind: 0=prim, 1=string_ptr, 2=heap_handle_custom (tuple)
 ; val_kind: 0=prim, 1=heap_handle, 2=string_ptr
@@ -240,9 +240,11 @@ reins:
   %okp = getelementptr %UpGMapEntry, ptr %oe, i32 0, i32 0
   %ovp = getelementptr %UpGMapEntry, ptr %oe, i32 0, i32 1
   %ohp = getelementptr %UpGMapEntry, ptr %oe, i32 0, i32 2
+  %ovtp = getelementptr %UpGMapEntry, ptr %oe, i32 0, i32 4
   %ok = load i64, ptr %okp
   %ov = load i64, ptr %ovp
   %oh = load i64, ptr %ohp
+  %ovt = load i8, ptr %ovtp
   %idx0 = and i64 %oh, %mask
   br label %probe
 probe:
@@ -260,10 +262,12 @@ place:
   %nkp = getelementptr %UpGMapEntry, ptr %ne, i32 0, i32 0
   %nvp = getelementptr %UpGMapEntry, ptr %ne, i32 0, i32 1
   %nhp = getelementptr %UpGMapEntry, ptr %ne, i32 0, i32 2
+  %nvtp = getelementptr %UpGMapEntry, ptr %ne, i32 0, i32 4
   store i64 %ok, ptr %nkp
   store i64 %ov, ptr %nvp
   store i64 %oh, ptr %nhp
   store i8 1, ptr %nstp
+  store i8 %ovt, ptr %nvtp
   %nused_inc = add i64 %nused, 1
   br label %latch
 skip:
@@ -1237,7 +1241,16 @@ mk_sh:
   call void @up_mark_shared(i64 %vb)
   br label %do_set
 do_set:
+  %vtp_m = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 4
+  %vt_m = load i8, ptr %vtp_m
   %ign = call i64 @up_gmap_set(i64 %dst, i64 %kb, i64 %vb)
+  %dm_m = call ptr @up_deref(i64 %dst, i32 2147483624, i32 0, i32 0)
+  %dent_m = call ptr @up_gmap_find(ptr %dm_m, i64 %kb)
+  %dhit_m = icmp ne ptr %dent_m, null
+  br i1 %dhit_m, label %set_vt_m, label %latch
+set_vt_m:
+  %dvtp_m = getelementptr %UpGMapEntry, ptr %dent_m, i32 0, i32 4
+  store i8 %vt_m, ptr %dvtp_m
   br label %latch
 latch:
   %i_n = add i64 %i, 1
@@ -1379,3 +1392,226 @@ done:
   ret i64 %out
 }
 
+
+define internal i64 @up_gmap_set_tagged(i64 %h, i64 %kbits, { i8, i64 } %val) {
+entry:
+  %tg = extractvalue { i8, i64 } %val, 0
+  %pay = extractvalue { i8, i64 } %val, 1
+  %rh = call i64 @up_gmap_set(i64 %h, i64 %kbits, i64 %pay)
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %ent = call ptr @up_gmap_find(ptr %m, i64 %kbits)
+  %ok = icmp ne ptr %ent, null
+  br i1 %ok, label %st, label %done
+st:
+  %tp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 4
+  store i8 %tg, ptr %tp
+  br label %done
+done:
+  ret i64 %rh
+}
+
+define internal { i8, i64 } @up_gmap_get_tagged(i64 %h, i64 %kbits) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %ent = call ptr @up_gmap_find(ptr %m, i64 %kbits)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %ret_nil, label %found
+ret_nil:
+  ret { i8, i64 } { i8 -1, i64 0 }
+found:
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %tp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 4
+  %vb = load i64, ptr %vp
+  %tg = load i8, ptr %tp
+  %u0 = insertvalue { i8, i64 } zeroinitializer, i8 %tg, 0
+  %u1 = insertvalue { i8, i64 } %u0, i64 %vb, 1
+  ret { i8, i64 } %u1
+}
+
+define internal { i8, i64 } @up_gmap_get_or_tagged(i64 %h, i64 %kbits, { i8, i64 } %def) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %ent = call ptr @up_gmap_find(ptr %m, i64 %kbits)
+  %miss = icmp eq ptr %ent, null
+  br i1 %miss, label %ret_def, label %found
+ret_def:
+  ret { i8, i64 } %def
+found:
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %tp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 4
+  %vb = load i64, ptr %vp
+  %tg = load i8, ptr %tp
+  %u0 = insertvalue { i8, i64 } zeroinitializer, i8 %tg, 0
+  %u1 = insertvalue { i8, i64 } %u0, i64 %vb, 1
+  ret { i8, i64 } %u1
+}
+
+define internal i64 @up_gmap_values_tagged(i64 %h) {
+entry:
+  %m = call ptr @up_deref(i64 %h, i32 2147483624, i32 0, i32 0)
+  %ep = getelementptr %UpGMap, ptr %m, i32 0, i32 0
+  %cp = getelementptr %UpGMap, ptr %m, i32 0, i32 1
+  %entries = load ptr, ptr %ep
+  %cap = load i64, ptr %cp
+  %sc = call i32 @up_scope_current()
+  %out = call i64 @up_list_new(i32 %sc, i64 0, i64 16, i8 0, i32 0, i32 0)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_n, %latch ]
+  %end = icmp uge i64 %i, %cap
+  br i1 %end, label %done, label %body
+body:
+  %ent = getelementptr %UpGMapEntry, ptr %entries, i64 %i
+  %stp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 3
+  %st = load i8, ptr %stp
+  %occ = icmp eq i8 %st, 1
+  br i1 %occ, label %push_v, label %latch
+push_v:
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %tp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 4
+  %vb = load i64, ptr %vp
+  %tg = load i8, ptr %tp
+  %u0 = insertvalue { i8, i64 } zeroinitializer, i8 %tg, 0
+  %u1 = insertvalue { i8, i64 } %u0, i64 %vb, 1
+  %slot = call ptr @up_list_push_slot(i64 %out, i32 0, i32 0)
+  %zm = call ptr @memset(ptr %slot, i32 0, i64 16)
+  store { i8, i64 } %u1, ptr %slot
+  br label %latch
+latch:
+  %i_n = add i64 %i, 1
+  br label %loop
+done:
+  ret i64 %out
+}
+
+define internal i1 @up_gmap_eq_cb(i64 %ha, i64 %hb, ptr %val_eq_fn) {
+entry:
+  %za = icmp eq i64 %ha, 0
+  %zb = icmp eq i64 %hb, 0
+  %bothz = and i1 %za, %zb
+  br i1 %bothz, label %ret_t, label %chk_null
+chk_null:
+  %zany = or i1 %za, %zb
+  br i1 %zany, label %ret_f, label %deref
+deref:
+  %ma = call ptr @up_deref(i64 %ha, i32 2147483624, i32 0, i32 0)
+  %mb = call ptr @up_deref(i64 %hb, i32 2147483624, i32 0, i32 0)
+  %lap = getelementptr %UpGMap, ptr %ma, i32 0, i32 2
+  %lbp = getelementptr %UpGMap, ptr %mb, i32 0, i32 2
+  %la = load i64, ptr %lap
+  %lb = load i64, ptr %lbp
+  %leq = icmp eq i64 %la, %lb
+  br i1 %leq, label %scan, label %ret_f
+scan:
+  %ep = getelementptr %UpGMap, ptr %ma, i32 0, i32 0
+  %cp = getelementptr %UpGMap, ptr %ma, i32 0, i32 1
+  %entries = load ptr, ptr %ep
+  %cap = load i64, ptr %cp
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %scan ], [ %i_n, %latch ]
+  %end = icmp uge i64 %i, %cap
+  br i1 %end, label %ret_t, label %body
+body:
+  %ent = getelementptr %UpGMapEntry, ptr %entries, i64 %i
+  %stp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 3
+  %st = load i8, ptr %stp
+  %occ = icmp eq i8 %st, 1
+  br i1 %occ, label %lookup, label %latch
+lookup:
+  %kp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 0
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %kb = load i64, ptr %kp
+  %va = load i64, ptr %vp
+  %bent = call ptr @up_gmap_find(ptr %mb, i64 %kb)
+  %miss = icmp eq ptr %bent, null
+  br i1 %miss, label %ret_f, label %cmp_v
+cmp_v:
+  %bvp = getelementptr %UpGMapEntry, ptr %bent, i32 0, i32 1
+  %vb = load i64, ptr %bvp
+  %veq = call i1 %val_eq_fn(i64 %va, i64 %vb)
+  br i1 %veq, label %latch, label %ret_f
+latch:
+  %i_n = add i64 %i, 1
+  br label %loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal i1 @up_gmap_eq_tagged_cb(i64 %ha, i64 %hb, ptr %val_eq_fn) {
+entry:
+  %pa = alloca { i8, i64 }, align 8
+  %pb = alloca { i8, i64 }, align 8
+  %za = icmp eq i64 %ha, 0
+  %zb = icmp eq i64 %hb, 0
+  %bothz = and i1 %za, %zb
+  br i1 %bothz, label %ret_t, label %chk_null
+chk_null:
+  %zany = or i1 %za, %zb
+  br i1 %zany, label %ret_f, label %deref
+deref:
+  %ma = call ptr @up_deref(i64 %ha, i32 2147483624, i32 0, i32 0)
+  %mb = call ptr @up_deref(i64 %hb, i32 2147483624, i32 0, i32 0)
+  %lap = getelementptr %UpGMap, ptr %ma, i32 0, i32 2
+  %lbp = getelementptr %UpGMap, ptr %mb, i32 0, i32 2
+  %la = load i64, ptr %lap
+  %lb = load i64, ptr %lbp
+  %leq = icmp eq i64 %la, %lb
+  br i1 %leq, label %scan, label %ret_f
+scan:
+  %ep = getelementptr %UpGMap, ptr %ma, i32 0, i32 0
+  %cp = getelementptr %UpGMap, ptr %ma, i32 0, i32 1
+  %entries = load ptr, ptr %ep
+  %cap = load i64, ptr %cp
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %scan ], [ %i_n, %latch ]
+  %end = icmp uge i64 %i, %cap
+  br i1 %end, label %ret_t, label %body
+body:
+  %ent = getelementptr %UpGMapEntry, ptr %entries, i64 %i
+  %stp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 3
+  %st = load i8, ptr %stp
+  %occ = icmp eq i8 %st, 1
+  br i1 %occ, label %lookup, label %latch
+lookup:
+  %kp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 0
+  %vp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 1
+  %tp = getelementptr %UpGMapEntry, ptr %ent, i32 0, i32 4
+  %kb = load i64, ptr %kp
+  %va = load i64, ptr %vp
+  %ta = load i8, ptr %tp
+  %bent = call ptr @up_gmap_find(ptr %mb, i64 %kb)
+  %miss = icmp eq ptr %bent, null
+  br i1 %miss, label %ret_f, label %cmp_v
+cmp_v:
+  %bvp = getelementptr %UpGMapEntry, ptr %bent, i32 0, i32 1
+  %btp = getelementptr %UpGMapEntry, ptr %bent, i32 0, i32 4
+  %vb = load i64, ptr %bvp
+  %tb = load i8, ptr %btp
+  %ua0 = insertvalue { i8, i64 } zeroinitializer, i8 %ta, 0
+  %ua1 = insertvalue { i8, i64 } %ua0, i64 %va, 1
+  %ub0 = insertvalue { i8, i64 } zeroinitializer, i8 %tb, 0
+  %ub1 = insertvalue { i8, i64 } %ub0, i64 %vb, 1
+  store { i8, i64 } %ua1, ptr %pa
+  store { i8, i64 } %ub1, ptr %pb
+  %veq = call i1 %val_eq_fn(ptr %pa, ptr %pb)
+  br i1 %veq, label %latch, label %ret_f
+latch:
+  %i_n = add i64 %i, 1
+  br label %loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal i1 @up_val_eq_f64(i64 %a, i64 %b) {
+entry:
+  %fa = bitcast i64 %a to double
+  %fb = bitcast i64 %b to double
+  %eq = fcmp oeq double %fa, %fb
+  ret i1 %eq
+}

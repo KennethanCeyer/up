@@ -3,6 +3,7 @@ import file
 import path
 import time
 import process
+import TcConfig, tcCoreLocateBin, tcCoreEscapeDoubleQuote, tcCoreEscapePwsh, tcCoreSanitizeDotenv, tcCoreParseReleasesJson, tcCoreRenderShimScript, tcCoreRenderEnvExports, tcCoreCmdPin, tcCoreCmdEnv, tcCoreCmdUpgrade from tc_core
 import UpResolvedVersion, UpReleaseInfo, tcShellQuote, tcIsDigits, tcNormalizeVersion, tcIsValidSemver, tcParseSemverParts, tcCompareSemver, tcNormalizeOs, tcNormalizeArch, tcDetectOs, tcDetectArch, tcBinName, tcAssetName, tcHomeDir, tcRootDir, tcInstallDir, tcVersionsDir, tcVersionDir, tcVersionBinPath, tcVersionRuntimeDir, tcVersionLibDir, tcDefaultFile, tcRepoSlug, tcReleasesApiUrl, tcIsTruthy, tcReadTomlToolchainPin, tcWriteTomlToolchainPin, tcReadGlobalDefault, tcListInstalled, tcResolveVersion, tcIsCliTag, tcParseReleasesJson, tcParseSha256Sums, tcExtractHex64, tcComputeFileSha256, tcFetchText, tcCopyFile, tcCopyDir, tcDownloadFile, tcRemoveTree, tcExtractArchive, tcLocatePackageRoot, tcAtomicPlaceBin, tcActivateVersion, tcRenderShimScript, tcDetectShellName, tcRenderEnvExports, tcMaybeAutoDispatch, tcCmdPin, tcCmdEnv, tcCmdUpgrade from toolchain
 
 func upTcTmpDir(tag: str) -> str {
@@ -472,4 +473,71 @@ test "up toolchain: live auto-dispatch, certutil parser, local/toml pin, empty a
 
     tcRemoveTree(tmp)
     upTcClearEnv()
+}
+
+test "tc_core: parameterized non-runtime raw-bin tool config and shell escapers" {
+    assertEq(tcCoreEscapeDoubleQuote("a\"b$c`d\\e\n\r"), "a\\\"b\\$c\\`d\\\\e")
+    assertEq(tcCoreEscapePwsh("a\"b$c`d\n\r"), "a`\"b`$c``d")
+    assertEq(tcCoreSanitizeDotenv("val\n\r1"), "val1")
+    assert(!tcIsValidSemver("1.2.3-.rc"))
+    assert(!tcIsValidSemver("1.2.3-rc..1"))
+    assert(!tcIsValidSemver("1.2.3-rc$1"))
+
+    cfg = TcConfig("upx", "upx CLI", "0.2.12", "KennethanCeyer/upx", "UPX_CORE_T", ".upx-version", "upx", false, true, "0.1.0")
+    tmp = upTcTmpDir("core")
+    _ = os.setEnv("UPX_CORE_T_HOME", path.join(tmp, "h"))
+    _ = os.setEnv("UPX_CORE_T_INSTALL_DIR", path.join(tmp, "b"))
+    _ = os.setEnv("UPX_CORE_T_PIN_DIR", tmp)
+    _ = os.setEnv("UPX_CORE_T_NO_AUTO_DISPATCH", "1")
+
+    rawPath = path.join(tmp, "upx-linux-x86_64")
+    _ = file.writeAll(rawPath, "raw-bin")
+    rawJson = "[{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"upx-linux-x86_64\",\"browser_download_url\":\"file://" + rawPath + "\"}]}]"
+    rel = tcCoreParseReleasesJson(cfg, rawJson, "latest", "linux", "x86_64", false)
+    assert(rel.ok && rel.isRawBin)
+    assertEq(rel.assetName, "upx-linux-x86_64")
+
+    ext1 = path.join(tmp, "lb1")
+    _ = file.mkdirAll(path.join(ext1, "bin"))
+    _ = file.writeAll(path.join(path.join(ext1, "bin"), "upx"), "x")
+    assert(tcCoreLocateBin(cfg, ext1, "linux").endsWith("upx"))
+    ext2 = path.join(tmp, "lb2")
+    _ = file.mkdirAll(ext2)
+    _ = file.writeAll(path.join(ext2, "upx"), "x")
+    assert(tcCoreLocateBin(cfg, ext2, "linux").endsWith("upx"))
+    assertEq(tcCoreLocateBin(cfg, path.join(tmp, "missing-dir"), "linux"), "")
+
+    assert(!tcCoreRenderShimScript(cfg).contains("RUNTIME_DIR"))
+    assert(!tcCoreRenderEnvExports(cfg, "bash", "0.2.12", "/b", "", "/h").contains("RUNTIME_DIR"))
+    assert(!tcCoreRenderEnvExports(cfg, "fish", "0.2.12", "/b", "", "/h").contains("RUNTIME_DIR"))
+    assert(!tcCoreRenderEnvExports(cfg, "pwsh", "0.2.12", "/b", "", "/h").contains("RUNTIME_DIR"))
+    assert(!tcCoreRenderEnvExports(cfg, "dotenv", "0.2.12", "/b", "", "/h").contains("RUNTIME_DIR"))
+    assertEq(tcCoreCmdPin(cfg, ["upx", "pin"]), 0)
+    assertEq(tcCoreCmdPin(cfg, ["upx", "pin", "--json"]), 0)
+    assertEq(tcCoreCmdEnv(cfg, ["upx", "env"]), 0)
+    assertEq(tcCoreCmdEnv(cfg, ["upx", "env", "--json"]), 0)
+    _ = os.setEnv("UPX_CORE_T_TEST_OS", "linux")
+    _ = os.setEnv("UPX_CORE_T_TEST_ARCH", "x86_64")
+    _ = os.setEnv("UPX_CORE_T_UPDATE_MOCK_JSON", rawJson)
+    assertEq(tcCoreCmdUpgrade(cfg, ["upx", "upgrade", "--dry-run"]), 0)
+    assertEq(tcCoreCmdUpgrade(cfg, ["upx", "upgrade", "--json"]), 0)
+    assertEq(tcCoreCmdUpgrade(cfg, ["upx", "upgrade", "--force"]), 0)
+
+    badSumJson = "[{\"tag_name\":\"v0.3.1\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"upx-linux-x86_64\",\"browser_download_url\":\"file://" + rawPath + "\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"file://" + path.join(tmp, "no-sums.txt") + "\"}]}]"
+    _ = os.setEnv("UPX_CORE_T_UPDATE_MOCK_JSON", badSumJson)
+    assertEq(tcCoreCmdUpgrade(cfg, ["upx", "upgrade"]), 1)
+    emptySums = path.join(tmp, "empty_sums.txt")
+    _ = file.writeAll(emptySums, "abcd  other.bin\n")
+    missEntryJson = "[{\"tag_name\":\"v0.3.2\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"upx-linux-x86_64\",\"browser_download_url\":\"file://" + rawPath + "\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"file://" + emptySums + "\"}]}]"
+    _ = os.setEnv("UPX_CORE_T_UPDATE_MOCK_JSON", missEntryJson)
+    assertEq(tcCoreCmdUpgrade(cfg, ["upx", "upgrade"]), 1)
+
+    _ = os.setEnv("UPX_CORE_T_HOME", "")
+    _ = os.setEnv("UPX_CORE_T_INSTALL_DIR", "")
+    _ = os.setEnv("UPX_CORE_T_PIN_DIR", "")
+    _ = os.setEnv("UPX_CORE_T_NO_AUTO_DISPATCH", "")
+    _ = os.setEnv("UPX_CORE_T_TEST_OS", "")
+    _ = os.setEnv("UPX_CORE_T_TEST_ARCH", "")
+    _ = os.setEnv("UPX_CORE_T_UPDATE_MOCK_JSON", "")
+    tcRemoveTree(tmp)
 }

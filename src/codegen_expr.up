@@ -93,7 +93,7 @@ func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
             srcT = cg.lastType
             srcHas = cg.lastOptHasVal
             cv = cg.coerceToLlvm(cv, srcT, cg.llvmTy(ct))
-            if ct.endsWith("?") && cg.isPrimTy(cg.stripOpt(ct)) {
+            if ct.endsWith("?") && cg.isPrimTy(cg.stripOpt(ct)) && !cg.isOptPrim(ct) {
                 if srcT == "nil" { cg.lastOptHasVal = "false" }
                 else if srcHas != "" { cg.lastOptHasVal = srcHas }
                 else if !srcT.endsWith("?") { cg.lastOptHasVal = "true" }
@@ -105,7 +105,7 @@ func cgeEmitLitIdentLambdaUnary(cg: Codegen, id: int, n: Node) -> str {
             gt = cg.tc.globalTypes[n.s1]
             gr = cg.nextTmp()
             cg.emit(gr + " = load " + cg.llvmTy(gt) + ", ptr @__up_g_" + n.s1)
-            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
+            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) && !cg.isOptPrim(gt) {
                 ghv = cg.nextTmp()
                 cg.emit(ghv + " = load i1, ptr @__up_g_" + n.s1 + "_has")
                 cg.lastOptHasVal = ghv
@@ -313,7 +313,7 @@ func cgeEmitFieldAndOptField(cg: Codegen, id: int, n: Node) -> str {
             rawF = cg.nextTmp()
             cg.emit(rawF + " = load " + cg.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
             r = cg.emitFromCStorage(rawF, ft)
-        } else if cg.stripOpt(ft) == "bool" {
+        } else if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
             r = cg.nextTmp()
             b8 = cg.nextTmp()
             cg.emit(b8 + " = load i8, ptr " + gep + ", " + ftb)
@@ -368,7 +368,7 @@ func cgeEmitFieldAndOptField(cg: Codegen, id: int, n: Node) -> str {
             rawF = cg.nextTmp()
             cg.emit(rawF + " = load " + cg.cStorageTy(ft) + ", ptr " + gep + ", " + ftb)
             fv = cg.emitFromCStorage(rawF, ft)
-        } else if cg.stripOpt(ft) == "bool" {
+        } else if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
             fv = cg.nextTmp()
             b8 = cg.nextTmp()
             cg.emit(b8 + " = load i8, ptr " + gep + ", " + ftb)
@@ -384,18 +384,14 @@ func cgeEmitFieldAndOptField(cg: Codegen, id: int, n: Node) -> str {
             fv = cg.nextTmp()
             cg.emit(fv + " = load " + cg.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
         }
-        cg.emit("store " + resLlvm + " " + fv + ", ptr " + resP)
+        fvStore = cg.coerceToType(fv, ft, resTy)
+        cg.emit("store " + resLlvm + " " + fvStore + ", ptr " + resP)
         cg.emit("store i1 true, ptr " + hasP)
         cg.emit("br label %" + lEnd)
         cg.body.append(lEnd + ":\n")
         if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
         out = cg.nextTmp()
         cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
-        if !ft.endsWith("?") && cg.isPrimTy(ft) {
-            hv = cg.nextTmp()
-            cg.emit(hv + " = load i1, ptr " + hasP)
-            cg.lastOptHasVal = hv
-        }
         cg.lastType = resTy
         return out
     }
@@ -453,9 +449,15 @@ func cgeEmitIndexAndOptIndex(cg: Codegen, id: int, n: Node) -> str {
         }
         if ct.startsWith("Map<") {
             k64 = cg.toI64(idx, kt)
+            vt = cg.mapValTy(ct)
+            if cg.llvmTy(vt) == "{ i8, i64 }" {
+                rawT = cg.nextTmp()
+                cg.emit(rawT + " = call { i8, i64 } @up_gmap_get_tagged(i64 " + cont + ", i64 " + k64 + ")")
+                cg.lastType = vt
+                return rawT
+            }
             raw = cg.nextTmp()
             cg.emit(raw + " = call i64 @up_gmap_get(i64 " + cont + ", i64 " + k64 + ")")
-            vt = cg.mapValTy(ct)
             cg.lastType = vt
             return cg.fromI64(raw, vt)
         }
@@ -519,27 +521,36 @@ func cgeEmitIndexAndOptIndex(cg: Codegen, id: int, n: Node) -> str {
             iv = cg.fromI64(raw, et)
         } else if ct.startsWith("Map<") {
             k64 = cg.toI64(idx, kt)
-            raw = cg.nextTmp()
-            cg.emit(raw + " = call i64 @up_gmap_get(i64 " + cont + ", i64 " + k64 + ")")
-            iv = cg.fromI64(raw, et)
+            if cg.llvmTy(et) == "{ i8, i64 }" {
+                iv = cg.nextTmp()
+                cg.emit(iv + " = call { i8, i64 } @up_gmap_get_tagged(i64 " + cont + ", i64 " + k64 + ")")
+            } else {
+                raw = cg.nextTmp()
+                cg.emit(raw + " = call i64 @up_gmap_get(i64 " + cont + ", i64 " + k64 + ")")
+                iv = cg.fromI64(raw, et)
+            }
         } else {
-            ep = cg.emitListElemPtr(n.a, cont, n.b, idx, n.line)
-            raw = cg.nextTmp()
-            cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
-            iv = cg.fromI64(raw, et)
+            eltOI = cg.llvmTy(et)
+            if eltOI != "i64" && eltOI != "double" && eltOI != "ptr" && eltOI != "i1" && eltOI != "i8" {
+                epW = cg.nextTmp()
+                cg.emit(epW + " = call ptr @up_list_elem_ptr(i64 " + cont + ", i64 " + idx + ", i32 " + str(n.line) + ", i32 1)")
+                iv = cg.nextTmp()
+                cg.emit(iv + " = load " + eltOI + ", ptr " + epW)
+            } else {
+                ep = cg.emitListElemPtr(n.a, cont, n.b, idx, n.line)
+                raw = cg.nextTmp()
+                cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+                iv = cg.fromI64(raw, et)
+            }
         }
-        cg.emit("store " + resLlvm + " " + iv + ", ptr " + resP)
+        ivStore = cg.coerceToType(iv, et, resTy)
+        cg.emit("store " + resLlvm + " " + ivStore + ", ptr " + resP)
         cg.emit("store i1 true, ptr " + hasP)
         cg.emit("br label %" + lEnd)
         cg.body.append(lEnd + ":\n")
         if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
         out = cg.nextTmp()
         cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
-        if !et.endsWith("?") && cg.isPrimTy(et) {
-            hv = cg.nextTmp()
-            cg.emit(hv + " = load i1, ptr " + hasP)
-            cg.lastOptHasVal = hv
-        }
         cg.lastType = resTy
         return out
     }
@@ -572,7 +583,7 @@ func cgeEmitNewListTuple(cg: Codegen, id: int, n: Node) -> str {
         ek = cg.elemKind(n.s2)
         eszNew = 8
         n2B = cg.stripOpt(n.s2)
-        if cg.tc.isTaggedUnion(n.s2) || n2B == "StrSpan" || n2B.startsWith("Span<") { eszNew = 16 }
+        if cg.tc.isTaggedUnion(n.s2) || cg.isOptPrim(n.s2) || n2B == "StrSpan" || n2B.startsWith("Span<") { eszNew = 16 }
         else if upIsSimdType(n2B) { eszNew = cgReflectSizeOfType(cg.tc, n2B) }
         r = cg.nextTmp()
         cg.emit(r + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 " + str(eszNew) + ", i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
@@ -600,9 +611,9 @@ func cgeEmitNewListTuple(cg: Codegen, id: int, n: Node) -> str {
             rawTys.push(cg.lastType)
         }
         etB = cg.stripOpt(et)
-        isMultiWord = cg.tc.isTaggedUnion(et) || etB == "StrSpan" || etB.startsWith("Span<") || upIsSimdType(etB)
+        isMultiWord = cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) || etB == "StrSpan" || etB.startsWith("Span<") || upIsSimdType(etB)
         eszLit = 8
-        if cg.tc.isTaggedUnion(et) || etB == "StrSpan" || etB.startsWith("Span<") { eszLit = 16 }
+        if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) || etB == "StrSpan" || etB.startsWith("Span<") { eszLit = 16 }
         else if upIsSimdType(etB) { eszLit = cgReflectSizeOfType(cg.tc, etB) }
         ek = cg.elemKind(et)
         lh = cg.nextTmp()
@@ -658,7 +669,7 @@ func cgeEmitNewListTuple(cg: Codegen, id: int, n: Node) -> str {
         callArgs = StrBuf()
         for i in range(len(tvals)) {
             ft = ftList[i]
-            cv = cg.coerceToLlvm(tvals[i], ttypes[i], cg.llvmTy(ft))
+            cv = cg.coerceToType(tvals[i], ttypes[i], ft)
             if cg.isHeapHandle(ft) {
                 cg.emitMarkSharedOrMove(n.kids[i], cv)
             } else if cg.stripOpt(ft) == "str" {
@@ -750,16 +761,23 @@ func cgeEmitSetMapLit(cg: Codegen, id: int, n: Node) -> str {
         vvals = List<str>()
         kraws = List<str>()
         vraws = List<str>()
+        vtys = List<str>()
         ki = 0
         while ki + 1 < len(n.kids) {
             kv = cg.emitExpr(n.kids[ki])
             if ki == 0 && !cg.tc.mapLitTypes.has(id) { kt = cg.lastType }
             vv = cg.emitExpr(n.kids[ki + 1])
-            if ki == 0 && !cg.tc.mapLitTypes.has(id) && cg.lastType != "nil" { vt = cg.lastType }
+            vct = cg.lastType
+            if ki == 0 && !cg.tc.mapLitTypes.has(id) && vct != "nil" { vt = vct }
             kraws.push(kv)
             vraws.push(vv)
+            vtys.push(vct)
             kvals.push(cg.toI64(kv, kt))
-            vvals.push(cg.toI64(vv, vt))
+            if cg.llvmTy(vt) != "{ i8, i64 }" {
+                vvals.push(cg.toI64(vv, vt))
+            } else {
+                vvals.push("0")
+            }
             ki += 2
         }
         vk = cg.elemKind(vt)
@@ -769,18 +787,24 @@ func cgeEmitSetMapLit(cg: Codegen, id: int, n: Node) -> str {
         isKH = cg.isHeapHandle(kt)
         isVH = cg.isHeapHandle(vt)
         isVS = (cg.stripOpt(vt) == "str")
+        isVT = (cg.llvmTy(vt) == "{ i8, i64 }")
         for mi in range(len(kvals)) {
             if isKH {
                 cg.emitMarkSharedOrMove(n.kids[mi * 2], kvals[mi])
             }
-            if isVH {
-                cg.emitMarkSharedOrMove(n.kids[mi * 2 + 1], vvals[mi])
-                cg.emit("call void @up_promote(i64 " + vvals[mi] + ", i32 " + scM + ")")
-            } else if isVS {
-                cg.emitStrMarkShared(n.kids[mi * 2 + 1], vraws[mi])
-                cg.emit("call void @up_str_promote(ptr " + vraws[mi] + ", i32 " + scM + ")")
+            if isVT {
+                tv = cg.coerceToType(vraws[mi], vtys[mi], vt)
+                cg.emit("call i64 @up_gmap_set_tagged(i64 " + mh + ", i64 " + kvals[mi] + ", { i8, i64 } " + tv + ")")
+            } else {
+                if isVH {
+                    cg.emitMarkSharedOrMove(n.kids[mi * 2 + 1], vvals[mi])
+                    cg.emit("call void @up_promote(i64 " + vvals[mi] + ", i32 " + scM + ")")
+                } else if isVS {
+                    cg.emitStrMarkShared(n.kids[mi * 2 + 1], vraws[mi])
+                    cg.emit("call void @up_str_promote(ptr " + vraws[mi] + ", i32 " + scM + ")")
+                }
+                cg.emit("call i64 @up_gmap_set(i64 " + mh + ", i64 " + kvals[mi] + ", i64 " + vvals[mi] + ")")
             }
-            cg.emit("call i64 @up_gmap_set(i64 " + mh + ", i64 " + kvals[mi] + ", i64 " + vvals[mi] + ")")
         }
         cg.lastType = "Map<" + kt + "," + vt + ">"
         return mh
@@ -839,9 +863,14 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
             cg.thunks.append(")\n")
             if retT != "nil" {
                 rbit = "%res"
+                fastKindCode = 0
                 if cg.llvmTy(retT) == "double" {
                     cg.thunks.append("  %rb = bitcast double %res to i64\n")
                     rbit = "%rb"
+                } else if cg.llvmTy(retT) == "{ i8, i64 }" {
+                    cg.thunks.append("  %rdup = call ptr @malloc(i64 16)\n  store { i8, i64 } %res, ptr %rdup\n  %rb = ptrtoint ptr %rdup to i64\n")
+                    rbit = "%rb"
+                    fastKindCode = 2
                 } else if cg.llvmTy(retT) == "ptr" {
                     cg.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
                     rbit = "%rb"
@@ -851,6 +880,10 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
                 }
                 cg.thunks.append("  %rp = getelementptr %UpFlowBox, ptr %raw, i32 0, i32 1\n")
                 cg.thunks.append("  store i64 " + rbit + ", ptr %rp\n")
+                if fastKindCode != 0 {
+                    cg.thunks.append("  %rkp = getelementptr %UpTaskBase, ptr %raw, i32 0, i32 5\n")
+                    cg.thunks.append("  store i8 " + str(fastKindCode) + ", ptr %rkp\n")
+                }
             }
             cg.thunks.append("  call void @up_task_mark_done(ptr %raw)\n")
             cg.thunks.append("  ret ptr null\n}\n\n")
@@ -933,6 +966,12 @@ func cgeEmitUpFlow(cg: Codegen, id: int, n: Node) -> str {
                         "  %rsz = ptrtoint ptr %rszp to i64\n" +
                         "  %rdup = call ptr @malloc(i64 %rsz)\n" +
                         "  call ptr @memcpy(ptr %rdup, ptr %rpay, i64 %rsz)\n" +
+                        "  %rb = ptrtoint ptr %rdup to i64\n")
+                    rbit = "%rb"
+                    retKindCode = 2
+                } else if cg.llvmTy(retT) == "{ i8, i64 }" {
+                    cg.thunks.append("  %rdup = call ptr @malloc(i64 16)\n" +
+                        "  store { i8, i64 } %res, ptr %rdup\n" +
                         "  %rb = ptrtoint ptr %rdup to i64\n")
                     rbit = "%rb"
                     retKindCode = 2
@@ -1058,6 +1097,14 @@ func cgeTakeFlowResult(cg: Codegen, fv: str, retT: str, line: int) -> str {
         cg.emit("call void @free(ptr " + rawD + ")")
         return hD
     }
+    if cg.llvmTy(retT) == "{ i8, i64 }" {
+        rawT = cg.nextTmp()
+        resT = cg.nextTmp()
+        cg.emit(rawT + " = call ptr @up_flow_take_raw_ptr(ptr " + fv + ")")
+        cg.emit(resT + " = load { i8, i64 }, ptr " + rawT)
+        cg.emit("call void @free(ptr " + rawT + ")")
+        return resT
+    }
     r64 = cg.nextTmp()
     cg.emit(r64 + " = call i64 @up_flow_take_bits(ptr " + fv + ")")
     return cg.fromI64(r64, retT)
@@ -1077,8 +1124,17 @@ func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
                 cg.emit(psc + " = call i32 @up_scope_parent(i32 " + cg.fnScope + ")")
                 cg.emit("call void @up_promote(i64 " + yv + ", i32 " + psc + ")")
             }
-            y64 = cg.toI64(yv, yt)
-            cg.emit("call void @up_side_yield(i64 " + y64 + ")")
+            if cg.llvmTy(yt) == "{ i8, i64 }" {
+                ybP = cg.nextTmp()
+                y64 = cg.nextTmp()
+                cg.emit(ybP + " = call ptr @malloc(i64 16)")
+                cg.emit("store { i8, i64 } " + yv + ", ptr " + ybP)
+                cg.emit(y64 + " = ptrtoint ptr " + ybP + " to i64")
+                cg.emit("call void @up_side_yield(i64 " + y64 + ")")
+            } else {
+                y64 = cg.toI64(yv, yt)
+                cg.emit("call void @up_side_yield(i64 " + y64 + ")")
+            }
             cg.lastType = "nil"
             return "0"
         }
@@ -1090,6 +1146,14 @@ func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
             r64 = cg.nextTmp()
             cg.emit(r64 + " = call i64 @up_side_resume(i64 " + fv + ", i32 " + str(n.line) + ", i32 1)")
             cg.lastType = retS
+            if cg.llvmTy(retS) == "{ i8, i64 }" {
+                rpS = cg.nextTmp()
+                rvS = cg.nextTmp()
+                cg.emit(rpS + " = inttoptr i64 " + r64 + " to ptr")
+                cg.emit(rvS + " = load { i8, i64 }, ptr " + rpS)
+                cg.emit("call void @free(ptr " + rpS + ")")
+                return rvS
+            }
             return cg.fromI64(r64, retS)
         }
         retT = "int"
@@ -1143,6 +1207,9 @@ func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
             rbit = "%res"
             if cg.llvmTy(retT) == "double" {
                 cg.thunks.append("  %rb = bitcast double %res to i64\n")
+                rbit = "%rb"
+            } else if cg.llvmTy(retT) == "{ i8, i64 }" {
+                cg.thunks.append("  %rbox = call ptr @malloc(i64 16)\n  store { i8, i64 } %res, ptr %rbox\n  %rb = ptrtoint ptr %rbox to i64\n")
                 rbit = "%rb"
             } else if cg.llvmTy(retT) == "ptr" {
                 cg.thunks.append("  %rb = ptrtoint ptr %res to i64\n")
@@ -1216,7 +1283,8 @@ func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
             resLlvm = cg.llvmTy(resTy)
             resP = cg.nextTmp()
             cg.emitAlloca(resP + " = alloca " + resLlvm)
-            cg.emit("store " + resLlvm + " " + mv + ", ptr " + resP)
+            mvStore = cg.coerceToType(mv, mRet, resTy)
+            cg.emit("store " + resLlvm + " " + mvStore + ", ptr " + resP)
             cg.emit("store i1 true, ptr " + hasP)
         }
         cg.emit("br label %" + lEnd)
@@ -1233,11 +1301,6 @@ func cgeEmitDownSideCalls(cg: Codegen, id: int, n: Node) -> str {
         }
         out = cg.nextTmp()
         cg.emit(out + " = load " + resLlvm + ", ptr " + resP)
-        if !mRet.endsWith("?") && cg.isPrimTy(mRet) {
-            hv = cg.nextTmp()
-            cg.emit(hv + " = load i1, ptr " + hasP)
-            cg.lastOptHasVal = hv
-        }
         cg.lastType = resTy
         return out
     }

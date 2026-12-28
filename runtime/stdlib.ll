@@ -2216,8 +2216,30 @@ declare i32 @poll(ptr, i64, i32)
 declare void @_exit(i32) noreturn
 declare i32 @unsetenv(ptr)
 declare i32 @setsid()
+declare i32 @fcntl(i32, i32, ...)
 @.std_devnull = private unnamed_addr constant [10 x i8] c"/dev/null\00", align 1
 @up_proc_env_spin = internal global i32 0, align 4
+@up_proc_spawn_spin = internal global i32 0, align 4
+
+define internal void @up_proc_spawn_lock() {
+entry:
+  br label %spin
+spin:
+  %cx = cmpxchg ptr @up_proc_spawn_spin, i32 0, i32 1 acquire monotonic
+  %ok = extractvalue { i32, i1 } %cx, 1
+  br i1 %ok, label %done, label %yield
+yield:
+  %yr = call i32 @sched_yield()
+  br label %spin
+done:
+  ret void
+}
+
+define internal void @up_proc_spawn_unlock() {
+entry:
+  store atomic i32 0, ptr @up_proc_spawn_spin release, align 4
+  ret void
+}
 
 define internal void @up_proc_env_lock() {
 entry:
@@ -2798,6 +2820,7 @@ entry:
   %in_p = alloca [2 x i32], align 4
   %out_p = alloca [2 x i32], align 4
   %err_p = alloca [2 x i32], align 4
+  call void @up_proc_spawn_lock()
   %r1 = call i32 @pipe(ptr %in_p)
   %b1 = icmp ne i32 %r1, 0
   br i1 %b1, label %fail_ret, label %mk_p2
@@ -2824,6 +2847,7 @@ fail_p1:
   %fci1 = call i32 @close(i32 %fi1)
   br label %fail_ret
 fail_ret:
+  call void @up_proc_spawn_unlock()
   ret i32 -1
 do_fork:
   %in_r = load i32, ptr %in_p
@@ -2835,6 +2859,12 @@ do_fork:
   %err_r = load i32, ptr %err_p
   %err_w_p = getelementptr [2 x i32], ptr %err_p, i64 0, i64 1
   %err_w = load i32, ptr %err_w_p
+  %fc_in_r = call i32 (i32, i32, ...) @fcntl(i32 %in_r, i32 2, i32 1)
+  %fc_in_w = call i32 (i32, i32, ...) @fcntl(i32 %in_w, i32 2, i32 1)
+  %fc_out_r = call i32 (i32, i32, ...) @fcntl(i32 %out_r, i32 2, i32 1)
+  %fc_out_w = call i32 (i32, i32, ...) @fcntl(i32 %out_w, i32 2, i32 1)
+  %fc_err_r = call i32 (i32, i32, ...) @fcntl(i32 %err_r, i32 2, i32 1)
+  %fc_err_w = call i32 (i32, i32, ...) @fcntl(i32 %err_w, i32 2, i32 1)
   call void @up_stdout_flush()
   %pid = call i32 @fork()
   %is_child = icmp eq i32 %pid, 0
@@ -2901,6 +2931,7 @@ chk_fork:
   %pc1 = call i32 @close(i32 %in_r)
   %pc2 = call i32 @close(i32 %out_w)
   %pc3 = call i32 @close(i32 %err_w)
+  call void @up_proc_spawn_unlock()
   %fork_ok = icmp sgt i32 %pid, 0
   br i1 %fork_ok, label %save_fds, label %fork_err
 fork_err:

@@ -1,0 +1,1438 @@
+# Shared parameterized toolchain version manager, pinner, shim generator, and updater.
+# Used by both `up` (`src/toolchain.up`) and `upx` (`upx/src/toolchain.up`) to eliminate
+# copy-pasted self-upgrade, semver, SHA-256 verification, and shell-escaping logic.
+
+import os
+import io
+import file
+import path
+import time
+import json
+import process
+import crypto
+
+## Configuration describing a managed CLI tool in the `up` toolchain family.
+class TcConfig {
+    toolName: str
+    toolLabel: str
+    currentVersion: str
+    defaultRepo: str
+    envPrefix: str
+    pinFile: str
+    tomlKey: str
+    hasRuntimeLib: bool
+    allowRawBin: bool
+    exampleVer: str
+
+    ## Initializes a toolchain configuration record.
+    func init(
+        toolName: str,
+        toolLabel: str,
+        currentVersion: str,
+        defaultRepo: str,
+        envPrefix: str,
+        pinFile: str,
+        tomlKey: str,
+        hasRuntimeLib: bool,
+        allowRawBin: bool,
+        exampleVer: str
+    ) {
+        this.toolName = toolName
+        this.toolLabel = toolLabel
+        this.currentVersion = currentVersion
+        this.defaultRepo = defaultRepo
+        this.envPrefix = envPrefix
+        this.pinFile = pinFile
+        this.tomlKey = tomlKey
+        this.hasRuntimeLib = hasRuntimeLib
+        this.allowRawBin = allowRawBin
+        this.exampleVer = exampleVer
+    }
+}
+
+## Resolved toolchain version and installation paths for a project or environment.
+class TcResolvedVersion {
+    version: str
+    source: str
+    sourcePath: str
+    installed: bool
+    binPath: str
+    runtimeDir: str
+    libDir: str
+
+    ## Initializes a resolved version record defaulting to `defaultVer`.
+    func init(defaultVer: str) {
+        this.version = defaultVer
+        this.source = "binary"
+        this.sourcePath = ""
+        this.installed = false
+        this.binPath = ""
+        this.runtimeDir = ""
+        this.libDir = ""
+    }
+}
+
+## Parsed release asset metadata from GitHub Releases JSON.
+class TcReleaseInfo {
+    ok: bool
+    tag: str
+    version: str
+    releaseUrl: str
+    assetName: str
+    assetUrl: str
+    checksumsUrl: str
+    isRawBin: bool
+    err: str
+
+    ## Initializes an empty release metadata record.
+    func init() {
+        this.ok = false
+        this.tag = ""
+        this.version = ""
+        this.releaseUrl = ""
+        this.assetName = ""
+        this.assetUrl = ""
+        this.checksumsUrl = ""
+        this.isRawBin = false
+        this.err = ""
+    }
+}
+
+## Quotes an argument for POSIX or Windows shell commands.
+func tcCoreShellQuote(s: str) -> str {
+    if os.platform() == "windows" { return "\"" + s.replace("\"", "\\\"") + "\"" }
+    return "'" + s.replace("'", "'\\''") + "'"
+}
+
+## Returns true when `s` is non-empty and contains only ASCII decimal digits.
+func tcCoreIsDigits(s: str) -> bool {
+    if len(s) == 0 { return false }
+    for i in range(len(s)) {
+        ch = s.byteAt(i)
+        if ch < 48 || ch > 57 { return false }
+    }
+    return true
+}
+
+## Strips comments, whitespace, and leading `v`/`V` from a version string.
+func tcCoreNormalizeVersion(raw: str) -> str {
+    t = raw.trim()
+    hashIdx = t.indexOf("#")
+    if hashIdx >= 0 { t = t.slice(0, hashIdx).trim() }
+    if t.startsWith("v") || t.startsWith("V") {
+        t = t.slice(1, len(t))
+    }
+    return t
+}
+
+## Validates strict `MAJOR.MINOR.PATCH[-prerelease]` semver syntax.
+func tcCoreIsValidSemver(raw: str) -> bool {
+    v = tcCoreNormalizeVersion(raw)
+    if v == "" { return false }
+    core = v
+    dashIdx = v.indexOf("-")
+    if dashIdx >= 0 {
+        pre = v.slice(dashIdx + 1, len(v))
+        if pre == "" || pre.contains("..") || pre.startsWith(".") || pre.endsWith(".") { return false }
+        for pi in range(len(pre)) {
+            pb = pre.byteAt(pi)
+            okC = (pb >= 48 && pb <= 57) || (pb >= 65 && pb <= 90) || (pb >= 97 && pb <= 122) || pb == 45 || pb == 46
+            if !okC { return false }
+        }
+        core = v.slice(0, dashIdx)
+    }
+    parts = core.split(".")
+    if len(parts) != 3 { return false }
+    return tcCoreIsDigits(parts[0]) && tcCoreIsDigits(parts[1]) && tcCoreIsDigits(parts[2])
+}
+
+## Parses a semver string into `[major, minor, patch, isPrerelease]`.
+func tcCoreParseSemverParts(raw: str) -> List<int> {
+    out = [0, 0, 0, 0]
+    if !tcCoreIsValidSemver(raw) { return out }
+    v = tcCoreNormalizeVersion(raw)
+    core = v
+    isPre = 0
+    dashIdx = v.indexOf("-")
+    if dashIdx >= 0 {
+        isPre = 1
+        core = v.slice(0, dashIdx)
+    }
+    parts = core.split(".")
+    out[0] = parts[0].toInt()
+    out[1] = parts[1].toInt()
+    out[2] = parts[2].toInt()
+    out[3] = isPre
+    return out
+}
+
+## Compares two semver strings, returning `-1`, `0`, or `1`.
+func tcCoreCompareSemver(a: str, b: str) -> int {
+    pa = tcCoreParseSemverParts(a)
+    pb = tcCoreParseSemverParts(b)
+    for i in range(3) {
+        if pa[i] < pb[i] { return -1 }
+        if pa[i] > pb[i] { return 1 }
+    }
+    if pa[3] != pb[3] {
+        if pa[3] == 1 { return -1 }
+        return 1
+    }
+    return 0
+}
+
+## Normalizes OS names to `linux`, `darwin`, or `windows`.
+func tcCoreNormalizeOs(raw: str) -> str {
+    lo = raw.toLower().trim()
+    if lo == "darwin" || lo == "macos" { return "darwin" }
+    if lo == "windows" || lo == "win32" || lo == "win" { return "windows" }
+    return "linux"
+}
+
+## Normalizes CPU architecture names for release assets.
+func tcCoreNormalizeArch(osName: str, raw: str) -> str {
+    lo = raw.toLower().trim()
+    if lo == "arm64" || lo == "aarch64" {
+        if osName == "darwin" { return "arm64" }
+        return "aarch64"
+    }
+    return "x86_64"
+}
+
+## Detects the current OS, honoring `<ENV_PREFIX>_TEST_OS`.
+func tcCoreDetectOs(cfg: TcConfig) -> str {
+    ov = os.env(cfg.envPrefix + "_TEST_OS")
+    if ov != "" { return tcCoreNormalizeOs(ov) }
+    return tcCoreNormalizeOs(os.platform())
+}
+
+## Detects the current architecture, honoring `<ENV_PREFIX>_TEST_ARCH`.
+func tcCoreDetectArch(cfg: TcConfig, osName: str) -> str {
+    ov = os.env(cfg.envPrefix + "_TEST_ARCH")
+    if ov != "" { return tcCoreNormalizeArch(osName, ov) }
+    raw = os.env("PROCESSOR_ARCHITECTURE")
+    if osName != "windows" { raw = os.arch() }
+    if raw == "" { return "x86_64" }
+    return tcCoreNormalizeArch(osName, raw)
+}
+
+## Returns the platform binary filename (`<tool>` or `<tool>.exe`).
+func tcCoreBinName(cfg: TcConfig, osName: str) -> str {
+    if osName == "windows" { return cfg.toolName + ".exe" }
+    return cfg.toolName
+}
+
+## Returns the expected archive asset filename for a release tag and target.
+func tcCoreAssetName(cfg: TcConfig, tag: str, osName: str, archName: str) -> str {
+    if osName == "windows" {
+        return cfg.toolName + "-" + tag + "-windows-" + archName + ".zip"
+    }
+    return cfg.toolName + "-" + tag + "-" + osName + "-" + archName + ".tar.gz"
+}
+
+## Resolves the current user home directory across POSIX and Windows.
+func tcCoreHomeDir() -> str {
+    h = os.env("HOME")
+    if h != "" { return h }
+    u = os.env("USERPROFILE")
+    if u != "" { return u }
+    return os.cwd()
+}
+
+## Resolves the toolchain root store directory (`<ENV_PREFIX>_HOME`).
+func tcCoreRootDir(cfg: TcConfig) -> str {
+    ov = os.env(cfg.envPrefix + "_HOME")
+    if ov != "" { return ov }
+    sh = os.env(cfg.envPrefix + "_SHARE_DIR")
+    if sh != "" { return sh }
+    if cfg.hasRuntimeLib && os.platform() == "windows" {
+        lad = os.env("LOCALAPPDATA")
+        if lad != "" { return path.join(lad, cfg.toolName) }
+    }
+    return path.join(path.join(path.join(tcCoreHomeDir(), ".local"), "share"), cfg.toolName)
+}
+
+## Resolves the active binary install directory (`<ENV_PREFIX>_INSTALL_DIR`).
+func tcCoreInstallDir(cfg: TcConfig) -> str {
+    ov = os.env(cfg.envPrefix + "_INSTALL_DIR")
+    if ov != "" { return ov }
+    if cfg.hasRuntimeLib && os.platform() == "windows" {
+        return path.join(tcCoreRootDir(cfg), "bin")
+    }
+    return path.join(path.join(tcCoreHomeDir(), ".local"), "bin")
+}
+
+## Returns the versioned installs directory under `<root>/versions`.
+func tcCoreVersionsDir(cfg: TcConfig) -> str {
+    return path.join(tcCoreRootDir(cfg), "versions")
+}
+
+## Returns the version directory `<root>/versions/<ver>`.
+func tcCoreVersionDir(cfg: TcConfig, ver: str) -> str {
+    return path.join(tcCoreVersionsDir(cfg), tcCoreNormalizeVersion(ver))
+}
+
+## Returns the versioned binary path `<root>/versions/<ver>/bin/<tool>`.
+func tcCoreVersionBinPath(cfg: TcConfig, ver: str, osName: str) -> str {
+    return path.join(path.join(tcCoreVersionDir(cfg, ver), "bin"), tcCoreBinName(cfg, osName))
+}
+
+## Returns the versioned runtime directory `<root>/versions/<ver>/runtime`.
+func tcCoreVersionRuntimeDir(cfg: TcConfig, ver: str) -> str {
+    return path.join(tcCoreVersionDir(cfg, ver), "runtime")
+}
+
+## Returns the versioned lib directory `<root>/versions/<ver>/lib`.
+func tcCoreVersionLibDir(cfg: TcConfig, ver: str) -> str {
+    return path.join(tcCoreVersionDir(cfg, ver), "lib")
+}
+
+## Returns the global default version file `<root>/default`.
+func tcCoreDefaultFile(cfg: TcConfig) -> str {
+    return path.join(tcCoreRootDir(cfg), "default")
+}
+
+## Returns the GitHub `owner/repo` slug, honoring `<ENV_PREFIX>_REPO`.
+func tcCoreRepoSlug(cfg: TcConfig) -> str {
+    ov = os.env(cfg.envPrefix + "_REPO")
+    if ov != "" { return ov }
+    return cfg.defaultRepo
+}
+
+## Returns the GitHub Releases API URL, honoring `<ENV_PREFIX>_RELEASES_API_URL`.
+func tcCoreReleasesApiUrl(cfg: TcConfig) -> str {
+    ov = os.env(cfg.envPrefix + "_RELEASES_API_URL")
+    if ov != "" { return ov }
+    return "https://api.github.com/repos/" + tcCoreRepoSlug(cfg) + "/releases?per_page=30"
+}
+
+## Parses common boolean environment variable values (`1`, `true`, `yes`, `on`).
+func tcCoreIsTruthy(val: str) -> bool {
+    lo = val.trim().toLower()
+    return lo == "1" || lo == "true" || lo == "yes" || lo == "on"
+}
+
+## Reads `[toolchain] <toolKey> = "<ver>"` from a `upkg.toml` file.
+func tcCoreReadTomlToolchainPin(tomlPath: str, toolKey: str) -> str {
+    if !file.exists(tomlPath) || file.isDir(tomlPath) { return "" }
+    lines = file.readAll(tomlPath).split("\n")
+    inTc = false
+    for i in range(len(lines)) {
+        ln = lines[i].trim()
+        if ln == "" || ln.startsWith("#") { continue }
+        if ln.startsWith("[") && ln.endsWith("]") {
+            inTc = ln == "[toolchain]"
+            continue
+        }
+        if !inTc { continue }
+        eq = ln.indexOf("=")
+        if eq <= 0 { continue }
+        k = ln.readN(0, eq).toStr().trim()
+        if k != toolKey { continue }
+        val = ln.readN(eq + 1, len(ln) - eq - 1).toStr().trim()
+        if val.startsWith("\"") && val.endsWith("\"") && len(val) >= 2 {
+            val = val.readN(1, len(val) - 2).toStr()
+        } else if val.startsWith("'") && val.endsWith("'") && len(val) >= 2 {
+            val = val.readN(1, len(val) - 2).toStr()
+        }
+        norm = tcCoreNormalizeVersion(val)
+        if tcCoreIsValidSemver(norm) { return norm }
+    }
+    return ""
+}
+
+## Writes or updates `[toolchain] <toolKey> = "<ver>"` in a `upkg.toml` file.
+func tcCoreWriteTomlToolchainPin(tomlPath: str, toolKey: str, ver: str) -> bool {
+    norm = tcCoreNormalizeVersion(ver)
+    if !tcCoreIsValidSemver(norm) { return false }
+    if !file.exists(tomlPath) {
+        return file.writeAll(tomlPath, "[toolchain]\n" + toolKey + " = \"" + norm + "\"\n") >= 0
+    }
+    lines = file.readAll(tomlPath).split("\n")
+    out = List<str>()
+    inTc = false
+    sawTc = false
+    replaced = false
+    for i in range(len(lines)) {
+        ln = lines[i]
+        tr = ln.trim()
+        if tr.startsWith("[") && tr.endsWith("]") {
+            if inTc && !replaced {
+                out.push(toolKey + " = \"" + norm + "\"")
+                replaced = true
+            }
+            inTc = tr == "[toolchain]"
+            if inTc { sawTc = true }
+            out.push(ln)
+            continue
+        }
+        if inTc {
+            eq = tr.indexOf("=")
+            if eq > 0 && tr.readN(0, eq).toStr().trim() == toolKey {
+                out.push(toolKey + " = \"" + norm + "\"")
+                replaced = true
+                continue
+            }
+        }
+        out.push(ln)
+    }
+    if inTc && !replaced {
+        out.push(toolKey + " = \"" + norm + "\"")
+        replaced = true
+    }
+    if !sawTc {
+        if len(out) > 0 && out[len(out) - 1].trim() != "" { out.push("") }
+        out.push("[toolchain]")
+        out.push(toolKey + " = \"" + norm + "\"")
+    }
+    return file.writeAll(tomlPath, out.join("\n") + "\n") >= 0
+}
+
+## Reads the globally pinned default version from `<root>/default`.
+func tcCoreReadGlobalDefault(cfg: TcConfig) -> str {
+    df = tcCoreDefaultFile(cfg)
+    if !file.exists(df) || file.isDir(df) { return "" }
+    v = tcCoreNormalizeVersion(file.readAll(df))
+    if tcCoreIsValidSemver(v) { return v }
+    return ""
+}
+
+## Lists all locally installed versions sorted ascending.
+func tcCoreListInstalled(cfg: TcConfig) -> List<str> {
+    out = List<str>()
+    vd = tcCoreVersionsDir(cfg)
+    if !file.exists(vd) || !file.isDir(vd) { return out }
+    entries = file.listDir(vd)
+    osName = tcCoreDetectOs(cfg)
+    for i in range(len(entries)) {
+        nm = entries[i]
+        if tcCoreIsValidSemver(nm) && file.exists(tcCoreVersionBinPath(cfg, nm, osName)) {
+            out.push(nm)
+        }
+    }
+    out.sort()
+    return out
+}
+
+## Resolves the active version following env > pin file > upkg.toml > default > binary.
+func tcCoreResolveVersion(cfg: TcConfig, startDir: str) -> TcResolvedVersion {
+    res = TcResolvedVersion(cfg.currentVersion)
+    osName = tcCoreDetectOs(cfg)
+
+    envKey = cfg.envPrefix + "_VERSION"
+    envVer = tcCoreNormalizeVersion(os.env(envKey))
+    if envVer != "" && envVer != "latest" && tcCoreIsValidSemver(envVer) {
+        res.version = envVer
+        res.source = "env:" + envKey
+    } else {
+        cur = startDir
+        if cur == "" { cur = os.cwd() }
+        found = false
+        for step in range(64) {
+            vf = path.join(cur, cfg.pinFile)
+            if file.exists(vf) && !file.isDir(vf) {
+                v = tcCoreNormalizeVersion(file.readAll(vf))
+                if tcCoreIsValidSemver(v) {
+                    res.version = v
+                    res.source = "file:" + cfg.pinFile
+                    res.sourcePath = vf
+                    found = true
+                    break
+                }
+            }
+            tf = path.join(cur, "upkg.toml")
+            tv = tcCoreReadTomlToolchainPin(tf, cfg.tomlKey)
+            if tv != "" {
+                res.version = tv
+                res.source = "toml:upkg.toml"
+                res.sourcePath = tf
+                found = true
+                break
+            }
+            parent = path.dir(cur)
+            if parent == "" || parent == cur { break }
+            cur = parent
+        }
+        if !found {
+            defVer = tcCoreReadGlobalDefault(cfg)
+            if defVer != "" {
+                res.version = defVer
+                res.source = "default"
+                res.sourcePath = tcCoreDefaultFile(cfg)
+            }
+        }
+    }
+
+    candBin = tcCoreVersionBinPath(cfg, res.version, osName)
+    if file.exists(candBin) && !file.isDir(candBin) {
+        res.installed = true
+        res.binPath = candBin
+        if cfg.hasRuntimeLib {
+            res.runtimeDir = tcCoreVersionRuntimeDir(cfg, res.version)
+            res.libDir = tcCoreVersionLibDir(cfg, res.version)
+        }
+    } else {
+        res.binPath = path.join(tcCoreInstallDir(cfg), tcCoreBinName(cfg, osName))
+        if cfg.hasRuntimeLib {
+            res.runtimeDir = path.join(tcCoreRootDir(cfg), "runtime")
+            res.libDir = path.join(tcCoreRootDir(cfg), "lib")
+        }
+    }
+    return res
+}
+
+## Extracts a string field from a JSON object or returns `""`.
+func tcCoreJsonStr(obj: Json, key: str) -> str {
+    if obj.kind() == "object" && obj.has(key) { return obj.get(key).asStr() }
+    return ""
+}
+
+## Extracts a bool field from a JSON object or returns `false`.
+func tcCoreJsonBool(obj: Json, key: str) -> bool {
+    if obj.kind() == "object" && obj.has(key) { return obj.get(key).asBool() }
+    return false
+}
+
+## Returns true when `tag` is a canonical CLI release tag `vMAJOR.MINOR.PATCH[...]`.
+func tcCoreIsCliTag(tag: str) -> bool {
+    if !tag.startsWith("v") { return false }
+    return tcCoreIsValidSemver(tag)
+}
+
+## Extracts release download URLs and checksums from a single GitHub release object.
+func tcCoreExtractRelease(cfg: TcConfig, obj: Json, osName: str, archName: str) -> TcReleaseInfo {
+    info = TcReleaseInfo()
+    tag = tcCoreJsonStr(obj, "tag_name")
+    if !tcCoreIsCliTag(tag) {
+        info.err = "release tag is not an " + cfg.toolLabel + " version: " + tag
+        return info
+    }
+    info.ok = true
+    info.tag = tag
+    info.version = tcCoreNormalizeVersion(tag)
+    info.releaseUrl = tcCoreJsonStr(obj, "html_url")
+    if info.releaseUrl == "" {
+        info.releaseUrl = "https://github.com/" + tcCoreRepoSlug(cfg) + "/releases/tag/" + tag
+    }
+
+    wantAsset = tcCoreAssetName(cfg, tag, osName, archName)
+    altTar = cfg.toolName + "-" + tag + "-" + osName + "-" + archName + ".tar.gz"
+    wantRaw = cfg.toolName + "-" + osName + "-" + archName
+    if osName == "windows" { wantRaw = wantRaw + ".exe" }
+    if cfg.allowRawBin { info.assetName = altTar }
+    else { info.assetName = wantAsset }
+
+    if obj.has("assets") && obj.get("assets").kind() == "array" {
+        assets = obj.get("assets")
+        for i in range(assets.len()) {
+            it = assets.at(i)
+            nm = tcCoreJsonStr(it, "name")
+            dl = tcCoreJsonStr(it, "browser_download_url")
+            if nm == wantAsset || nm == altTar {
+                info.assetName = nm
+                info.assetUrl = dl
+                info.isRawBin = false
+            } else if cfg.allowRawBin && nm == wantRaw && info.assetUrl == "" {
+                info.assetName = nm
+                info.assetUrl = dl
+                info.isRawBin = true
+            } else if nm == "SHA256SUMS.txt" {
+                info.checksumsUrl = dl
+            }
+        }
+    }
+
+    baseUrl = os.env(cfg.envPrefix + "_RELEASE_BASE_URL")
+    if info.assetUrl == "" {
+        if baseUrl != "" {
+            info.assetUrl = baseUrl + "/" + info.assetName
+        } else {
+            info.assetUrl = "https://github.com/" + tcCoreRepoSlug(cfg) + "/releases/download/" + tag + "/" + info.assetName
+        }
+    }
+    if info.checksumsUrl == "" && baseUrl != "" {
+        info.checksumsUrl = baseUrl + "/SHA256SUMS.txt"
+    }
+    return info
+}
+
+## Parses GitHub Releases JSON (single object or array) to select the target release.
+func tcCoreParseReleasesJson(cfg: TcConfig, rawJson: str, targetVer: str, osName: str, archName: str, includePre: bool) -> TcReleaseInfo {
+    res = TcReleaseInfo()
+    if rawJson.trim() == "" {
+        res.err = "empty release metadata response"
+        return res
+    }
+    doc = json.parse(rawJson)
+    wantVer = ""
+    if targetVer != "" && targetVer != "latest" {
+        wantVer = tcCoreNormalizeVersion(targetVer)
+    }
+
+    if doc.kind() == "object" {
+        if tcCoreJsonBool(doc, "draft") { res.err = "release is marked as draft"; return res }
+        if tcCoreJsonBool(doc, "prerelease") && !includePre && wantVer == "" { res.err = "release is a prerelease"; return res }
+        cand = tcCoreExtractRelease(cfg, doc, osName, archName)
+        if !cand.ok { return cand }
+        if wantVer != "" && cand.version != wantVer { res.err = "requested version " + wantVer + " not found"; return res }
+        return cand
+    }
+
+    if doc.kind() != "array" {
+        res.err = "unexpected release metadata JSON format"
+        return res
+    }
+
+    best = TcReleaseInfo()
+    for i in range(doc.len()) {
+        item = doc.at(i)
+        if item.kind() != "object" || tcCoreJsonBool(item, "draft") { continue }
+        tag = tcCoreJsonStr(item, "tag_name")
+        if !tcCoreIsCliTag(tag) { continue }
+        ver = tcCoreNormalizeVersion(tag)
+        if wantVer != "" {
+            if ver == wantVer { return tcCoreExtractRelease(cfg, item, osName, archName) }
+            continue
+        }
+        if tcCoreJsonBool(item, "prerelease") && !includePre { continue }
+        cand = tcCoreExtractRelease(cfg, item, osName, archName)
+        if !cand.ok { continue }
+        if !best.ok || tcCoreCompareSemver(cand.version, best.version) > 0 { best = cand }
+    }
+
+    if !best.ok {
+        if wantVer != "" { res.err = "release version v" + wantVer + " not found in " + tcCoreRepoSlug(cfg) }
+        else { res.err = "no matching " + cfg.toolLabel + " release found in " + tcCoreRepoSlug(cfg) }
+        return res
+    }
+    return best
+}
+
+## Parses one line of `SHA256SUMS.txt` matching `filename`.
+func tcCoreParseSha256Line(rawLine: str, filename: str) -> str {
+    line = rawLine.trim()
+    if line == "" { return "" }
+    sp = line.indexOf(" ")
+    if sp <= 0 { return "" }
+    digest = line.slice(0, sp).trim().toLower()
+    rest = line.slice(sp + 1, len(line)).trim()
+    if rest.startsWith("*") { rest = rest.slice(1, len(rest)) }
+    if rest == filename || path.base(rest) == filename { return digest }
+    return ""
+}
+
+## Looks up `filename`'s expected SHA-256 hex digest in a `SHA256SUMS.txt` document.
+func tcCoreParseSha256Sums(text: str, filename: str) -> str {
+    lines = text.split("\n")
+    for i in range(len(lines)) {
+        hit = tcCoreParseSha256Line(lines[i], filename)
+        if hit != "" { return hit }
+    }
+    return ""
+}
+
+## Extracts a 64-character lowercase SHA-256 hex digest from hash tool output.
+func tcCoreExtractHex64(raw: str) -> str {
+    lines = raw.split("\n")
+    for i in range(len(lines)) {
+        cand = lines[i].trim().replace(" ", "").replace("\r", "").toLower()
+        if len(cand) == 64 {
+            ok = true
+            for j in range(64) {
+                b = cand.byteAt(j)
+                if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { ok = false; break }
+            }
+            if ok { return cand }
+        }
+        sp = lines[i].trim().indexOf(" ")
+        if sp == 64 {
+            return lines[i].trim().readN(0, 64).toStr().toLower()
+        }
+    }
+    return ""
+}
+
+## Computes the SHA-256 hex digest of a file using native `crypto.sha256File`.
+func tcCoreComputeFileSha256(filePath: str) -> str {
+    if filePath == "" || !file.exists(filePath) || file.isDir(filePath) { return "" }
+    try {
+        h = crypto.sha256File(filePath).trim().toLower()
+        if len(h) == 64 { return h }
+        return ""
+    } catch e {
+        return ""
+    }
+}
+
+## Fetches text from a mock env var, local path / `file://` URL, or HTTPS URL.
+func tcCoreFetchText(cfg: TcConfig, url: str) -> str {
+    mock = os.env(cfg.envPrefix + "_UPDATE_MOCK_JSON")
+    if mock != "" { return mock }
+    if url.startsWith("file://") {
+        fp = url.slice(7, len(url))
+        if file.exists(fp) && !file.isDir(fp) { return file.readAll(fp) }
+        return ""
+    }
+    if file.exists(url) && !file.isDir(url) { return file.readAll(url) }
+    if os.platform() == "windows" {
+        return process.capture("curl.exe -fsSL --connect-timeout 3 --max-time 8 -H \"Accept: application/vnd.github+json\" -H \"User-Agent: " + cfg.toolName + "\" \"" + url.replace("'", "''") + "\" 2>NUL")
+    }
+    q = tcCoreShellQuote(url)
+    out = process.capture("curl -fsSL --connect-timeout 3 --max-time 8 -H 'Accept: application/vnd.github+json' -H 'User-Agent: " + cfg.toolName + "' " + q + " 2>/dev/null")
+    if out != "" { return out }
+    return process.capture("wget -qO- --timeout=5 --header='Accept: application/vnd.github+json' --header='User-Agent: " + cfg.toolName + "' " + q + " 2>/dev/null")
+}
+
+## Copies a regular file natively using `file.copy`.
+func tcCoreCopyFile(srcPath: str, destPath: str) -> bool {
+    if srcPath == "" || destPath == "" || !file.exists(srcPath) || file.isDir(srcPath) { return false }
+    return file.copy(srcPath, destPath) && file.exists(destPath)
+}
+
+## Removes a file or directory tree natively using `file.removeAll`.
+func tcCoreRemoveTree(dirPath: str) -> nil {
+    if dirPath == "" || !file.exists(dirPath) { return }
+    _ = file.removeAll(dirPath)
+}
+
+## Recursively copies a directory using native `file.copyDir`.
+func tcCoreCopyDir(srcDir: str, destDir: str) -> bool {
+    if srcDir == "" || destDir == "" || !file.exists(srcDir) || !file.isDir(srcDir) { return false }
+    tcCoreRemoveTree(destDir)
+    parent = path.dir(destDir)
+    if parent != "" && parent != "." { _ = file.mkdirAll(parent) }
+    return file.copyDir(srcDir, destDir)
+}
+
+## Downloads a local file, `file://` URL, or remote HTTPS asset to `destPath`.
+func tcCoreDownloadFile(url: str, destPath: str) -> bool {
+    if url == "" || destPath == "" { return false }
+    if url.startsWith("file://") { return tcCoreCopyFile(url.slice(7, len(url)), destPath) }
+    if file.exists(url) && !file.isDir(url) { return tcCoreCopyFile(url, destPath) }
+    if os.platform() == "windows" {
+        return process.exec("curl.exe -fsSL --connect-timeout 5 --max-time 60 -o \"" + destPath.replace("/", "\\") + "\" \"" + url + "\" >NUL 2>&1") == 0 && file.exists(destPath)
+    }
+    rc = process.exec("curl -fsSL --connect-timeout 5 --max-time 60 -o " + tcCoreShellQuote(destPath) + " " + tcCoreShellQuote(url) + " >/dev/null 2>&1")
+    if rc == 0 && file.exists(destPath) { return true }
+    return process.exec("wget -qO " + tcCoreShellQuote(destPath) + " " + tcCoreShellQuote(url) + " >/dev/null 2>&1") == 0 && file.exists(destPath)
+}
+
+## Extracts a `.tar.gz` or `.zip` release archive into `destDir`.
+func tcCoreExtractArchive(archivePath: str, destDir: str) -> bool {
+    _ = file.mkdirAll(destDir)
+    if archivePath.toLower().endsWith(".zip") {
+        if os.platform() == "windows" {
+            return process.exec("powershell -NoProfile -Command \"Expand-Archive -Force -LiteralPath '" + archivePath.replace("/", "\\").replace("'", "''") + "' -DestinationPath '" + destDir.replace("/", "\\").replace("'", "''") + "'\" >NUL 2>&1") == 0
+        }
+        return process.exec("unzip -oq " + tcCoreShellQuote(archivePath) + " -d " + tcCoreShellQuote(destDir) + " >/dev/null 2>&1") == 0
+    }
+    if os.platform() == "windows" {
+        return process.exec("cd /d \"" + path.dir(archivePath).replace("/", "\\") + "\" && C:\\Windows\\System32\\tar.exe -xzf \"" + path.base(archivePath) + "\" -C \"" + destDir.replace("/", "\\") + "\" >NUL 2>&1") == 0
+    }
+    return process.exec("tar -xzf " + tcCoreShellQuote(archivePath) + " -C " + tcCoreShellQuote(destDir) + " >/dev/null 2>&1") == 0
+}
+
+## Locates the package root directory inside an extracted release archive.
+func tcCoreLocatePackageRoot(cfg: TcConfig, extractDir: str, osName: str) -> str {
+    bn = tcCoreBinName(cfg, osName)
+    if file.exists(path.join(path.join(extractDir, "bin"), bn)) { return extractDir }
+    if file.exists(path.join(extractDir, bn)) { return extractDir }
+    if !file.exists(extractDir) || !file.isDir(extractDir) { return "" }
+    entries = file.listDir(extractDir)
+    for i in range(len(entries)) {
+        sub = path.join(extractDir, entries[i])
+        if file.isDir(sub) {
+            if file.exists(path.join(path.join(sub, "bin"), bn)) || file.exists(path.join(sub, bn)) {
+                return sub
+            }
+        }
+    }
+    return ""
+}
+
+## Locates the tool binary inside an extracted release archive.
+func tcCoreLocateBin(cfg: TcConfig, extractDir: str, osName: str) -> str {
+    pkgRoot = tcCoreLocatePackageRoot(cfg, extractDir, osName)
+    if pkgRoot == "" { return "" }
+    bn = tcCoreBinName(cfg, osName)
+    pBin = path.join(path.join(pkgRoot, "bin"), bn)
+    if file.exists(pBin) && !file.isDir(pBin) { return pBin }
+    return path.join(pkgRoot, bn)
+}
+
+## Atomically places an executable binary at `destPath` (native chmod + rename).
+func tcCoreAtomicPlaceBin(srcBin: str, destPath: str, osName: str) -> bool {
+    parent = path.dir(destPath)
+    if parent != "" && parent != "." { _ = file.mkdirAll(parent) }
+    staged = destPath + ".new." + str(os.pid())
+    if !tcCoreCopyFile(srcBin, staged) { return false }
+    if osName != "windows" {
+        _ = file.chmod(staged, 0o755)
+        if !file.rename(staged, destPath) {
+            _ = file.remove(staged)
+            return false
+        }
+        return true
+    }
+    backup = destPath + ".old"
+    if file.exists(backup) { _ = file.remove(backup) }
+    if file.exists(destPath) { _ = file.rename(destPath, backup) }
+    if !file.rename(staged, destPath) {
+        if file.exists(backup) { _ = file.rename(backup, destPath) }
+        _ = file.remove(staged)
+        return false
+    }
+    return true
+}
+
+## Activates an installed version as active binary (and optional runtime/lib & global default).
+func tcCoreActivateVersion(cfg: TcConfig, ver: str, osName: str, updateDefault: bool) -> str {
+    norm = tcCoreNormalizeVersion(ver)
+    vBin = tcCoreVersionBinPath(cfg, norm, osName)
+    if !file.exists(vBin) { return "" }
+    if updateDefault {
+        _ = file.mkdirAll(tcCoreRootDir(cfg))
+        _ = file.writeAll(tcCoreDefaultFile(cfg), norm + "\n")
+    }
+    if cfg.hasRuntimeLib {
+        vRt = tcCoreVersionRuntimeDir(cfg, norm)
+        if file.exists(vRt) && file.isDir(vRt) {
+            _ = tcCoreCopyDir(vRt, path.join(tcCoreRootDir(cfg), "runtime"))
+        }
+        vLib = tcCoreVersionLibDir(cfg, norm)
+        if file.exists(vLib) && file.isDir(vLib) {
+            _ = tcCoreCopyDir(vLib, path.join(tcCoreRootDir(cfg), "lib"))
+        }
+    }
+    dest = path.join(tcCoreInstallDir(cfg), tcCoreBinName(cfg, osName))
+    if !tcCoreAtomicPlaceBin(vBin, dest, osName) { return "" }
+    return dest
+}
+
+## Escapes a string safely for POSIX/fish double quotes (prevents shell injection).
+func tcCoreEscapeDoubleQuote(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 10 || b == 13 || b == 0 { continue }
+        if b == 92 || b == 34 || b == 36 || b == 96 {
+            sb.appendByte(byte(92))
+        }
+        sb.appendByte(byte(b))
+    }
+    return sb.str()
+}
+
+## Escapes a string safely for PowerShell double quotes.
+func tcCoreEscapePwsh(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 10 || b == 13 || b == 0 { continue }
+        if b == 96 || b == 34 || b == 36 {
+            sb.appendByte(byte(96))
+        }
+        sb.appendByte(byte(b))
+    }
+    return sb.str()
+}
+
+## Strips newlines and NUL bytes from dotenv export values.
+func tcCoreSanitizeDotenv(s: str) -> str {
+    sb = StrBuf()
+    for i in range(len(s)) {
+        b = s.byteAt(i)
+        if b == 10 || b == 13 || b == 0 { continue }
+        sb.appendByte(byte(b))
+    }
+    return sb.str()
+}
+
+## Renders a version-aware POSIX shim script with path-traversal protection.
+func tcCoreRenderShimScript(cfg: TcConfig) -> str {
+    rawHome = tcCoreRootDir(cfg)
+    defaultHome = "$HOME/.local/share/" + cfg.toolName
+    if rawHome != "" { defaultHome = tcCoreEscapeDoubleQuote(rawHome) }
+    pfx = cfg.envPrefix
+    tn = cfg.toolName
+    rtBlock = ""
+    if cfg.hasRuntimeLib {
+        rtBlock = "    if [ -d \"$" + pfx + "_HOME/versions/$VER/runtime\" ] && [ -z \"${" + pfx + "_RUNTIME_DIR:-}\" ]; then\n" +
+            "        export " + pfx + "_RUNTIME_DIR=\"$" + pfx + "_HOME/versions/$VER/runtime\"\n" +
+            "    fi\n"
+    }
+    return "#!/bin/sh\n" +
+        "# " + tn + " version-aware shim (generated by `" + tn + " env --shim`)\n" +
+        "set -eu\n" +
+        pfx + "_HOME=\"${" + pfx + "_HOME:-${" + pfx + "_SHARE_DIR:-" + defaultHome + "}}\"\n" +
+        "VER=\"${" + pfx + "_VERSION:-}\"\n" +
+        "if [ -z \"$VER\" ]; then\n" +
+        "    d=\"$PWD\"\n" +
+        "    while :; do\n" +
+        "        if [ -f \"$d/" + cfg.pinFile + "\" ]; then\n" +
+        "            VER=$(head -n 1 \"$d/" + cfg.pinFile + "\" | sed 's/#.*//' | tr -d ' \\t\\r\\n' | sed 's/^[vV]//')\n" +
+        "            [ -n \"$VER\" ] && break\n" +
+        "        fi\n" +
+        "        if [ -f \"$d/upkg.toml\" ]; then\n" +
+        "            VER=$(awk '/^\\[toolchain\\]/{f=1;next} /^\\[/{f=0} f && /^[[:space:]]*" + cfg.tomlKey + "[[:space:]]*=/{gsub(/.*=[[:space:]]*[\"'\\'']?|[\"'\\'']?[[:space:]]*(#.*)?$/, \"\"); print; exit}' \"$d/upkg.toml\" | sed 's/^[vV]//')\n" +
+        "            [ -n \"$VER\" ] && break\n" +
+        "        fi\n" +
+        "        p=$(dirname \"$d\")\n" +
+        "        [ \"$p\" = \"$d\" ] && break\n" +
+        "        d=\"$p\"\n" +
+        "    done\n" +
+        "fi\n" +
+        "if [ -z \"$VER\" ] && [ -f \"$" + pfx + "_HOME/default\" ]; then\n" +
+        "    VER=$(head -n 1 \"$" + pfx + "_HOME/default\" | tr -d ' \\t\\r\\n' | sed 's/^[vV]//')\n" +
+        "fi\n" +
+        "if [ -n \"$VER\" ]; then\n" +
+        "    case \"$VER\" in\n" +
+        "        *[!0-9A-Za-z._-]*|*..*|/*) VER=\"\" ;;\n" +
+        "    esac\n" +
+        "fi\n" +
+        "if [ -n \"$VER\" ] && [ -x \"$" + pfx + "_HOME/versions/$VER/bin/" + tn + "\" ]; then\n" +
+        "    export " + pfx + "_DISPATCHED_VERSION=\"$VER\"\n" +
+        rtBlock +
+        "    exec \"$" + pfx + "_HOME/versions/$VER/bin/" + tn + "\" \"$@\"\n" +
+        "fi\n" +
+        "printf '" + tn + " shim: version %s is not installed (run `" + tn + " upgrade --version %s`)\\n' \"${VER:-default}\" \"${VER:-latest}\" >&2\n" +
+        "exit 1\n"
+}
+
+## Detects the active user shell (`fish`, `zsh`, `bash`, `pwsh`, or `sh`).
+func tcCoreDetectShellName(explicitShell: str) -> str {
+    if explicitShell != "" { return explicitShell.toLower().trim() }
+    sh = os.env("SHELL").toLower()
+    if sh.endsWith("fish") { return "fish" }
+    if sh.endsWith("zsh") { return "zsh" }
+    if sh.endsWith("bash") { return "bash" }
+    if os.platform() == "windows" { return "pwsh" }
+    return "sh"
+}
+
+## Renders shell-escaped environment exports for `sh`/`bash`/`zsh`/`fish`/`pwsh`/`dotenv`.
+func tcCoreRenderEnvExports(cfg: TcConfig, shellName: str, ver: str, binDir: str, rtDir: str, homeDir: str) -> str {
+    sh = shellName.toLower().trim()
+    pfx = cfg.envPrefix
+    if sh == "fish" {
+        qHome = tcCoreEscapeDoubleQuote(homeDir)
+        qVer = tcCoreEscapeDoubleQuote(ver)
+        qBin = tcCoreEscapeDoubleQuote(binDir)
+        out = "set -gx " + pfx + "_HOME \"" + qHome + "\"\nset -gx " + pfx + "_VERSION \"" + qVer + "\"\n"
+        if cfg.hasRuntimeLib {
+            out = out + "set -gx " + pfx + "_RUNTIME_DIR \"" + tcCoreEscapeDoubleQuote(rtDir) + "\"\n"
+        }
+        return out + "fish_add_path -p \"" + qBin + "\""
+    }
+    if sh == "pwsh" || sh == "powershell" {
+        qHome = tcCoreEscapePwsh(homeDir)
+        qVer = tcCoreEscapePwsh(ver)
+        qBin = tcCoreEscapePwsh(binDir)
+        out = "$env:" + pfx + "_HOME = \"" + qHome + "\"\n$env:" + pfx + "_VERSION = \"" + qVer + "\"\n"
+        if cfg.hasRuntimeLib {
+            out = out + "$env:" + pfx + "_RUNTIME_DIR = \"" + tcCoreEscapePwsh(rtDir) + "\"\n"
+        }
+        return out + "$env:PATH = \"" + qBin + ";$env:PATH\""
+    }
+    if sh == "dotenv" || sh == "env" {
+        out = pfx + "_HOME=" + tcCoreSanitizeDotenv(homeDir) + "\n" + pfx + "_VERSION=" + tcCoreSanitizeDotenv(ver) + "\n"
+        if cfg.hasRuntimeLib {
+            out = out + pfx + "_RUNTIME_DIR=" + tcCoreSanitizeDotenv(rtDir) + "\n"
+        }
+        return out + "PATH=" + tcCoreSanitizeDotenv(binDir) + ":$PATH"
+    }
+    qHome = tcCoreEscapeDoubleQuote(homeDir)
+    qVer = tcCoreEscapeDoubleQuote(ver)
+    qBin = tcCoreEscapeDoubleQuote(binDir)
+    out = "export " + pfx + "_HOME=\"" + qHome + "\"\nexport " + pfx + "_VERSION=\"" + qVer + "\"\n"
+    if cfg.hasRuntimeLib {
+        out = out + "export " + pfx + "_RUNTIME_DIR=\"" + tcCoreEscapeDoubleQuote(rtDir) + "\"\n"
+    }
+    return out + "export PATH=\"" + qBin + ":$PATH\""
+}
+
+## Resolves the working directory used by `pin` and `env` commands.
+func tcCoreWorkDir(cfg: TcConfig) -> str {
+    ov = os.env(cfg.envPrefix + "_PIN_DIR")
+    if ov != "" { return ov }
+    return os.cwd()
+}
+
+## Auto-dispatches to a locally installed pinned version when different from the running binary.
+func tcCoreMaybeAutoDispatch(cfg: TcConfig, args: List<str>) -> int {
+    pfx = cfg.envPrefix
+    if tcCoreIsTruthy(os.env(pfx + "_NO_AUTO_DISPATCH")) { return -1 }
+    if os.env(pfx + "_DISPATCHED_VERSION") != "" { return -1 }
+    if len(args) >= 2 {
+        cmd = args[1]
+        if cmd == "upgrade" || cmd == "pin" || cmd == "env" || cmd == "help" || cmd == "-h" || cmd == "--help" {
+            return -1
+        }
+    }
+    res = tcCoreResolveVersion(cfg, tcCoreWorkDir(cfg))
+    if res.version == cfg.currentVersion || !res.installed { return -1 }
+    _ = os.setEnv(pfx + "_DISPATCHED_VERSION", res.version)
+    savedRt = ""
+    if cfg.hasRuntimeLib {
+        savedRt = os.env(pfx + "_RUNTIME_DIR")
+        if savedRt == "" && file.exists(res.runtimeDir) && file.isDir(res.runtimeDir) {
+            _ = os.setEnv(pfx + "_RUNTIME_DIR", res.runtimeDir)
+        }
+    }
+    sb = StrBuf()
+    if os.platform() == "windows" {
+        sb.append("call ")
+        sb.append(tcCoreShellQuote(res.binPath.replace("/", "\\")))
+    } else {
+        sb.append(tcCoreShellQuote(res.binPath))
+    }
+    for i in range(1, len(args)) {
+        sb.append(" ")
+        sb.append(tcCoreShellQuote(args[i]))
+    }
+    rc = process.exec(sb.str())
+    _ = os.setEnv(pfx + "_DISPATCHED_VERSION", "")
+    if cfg.hasRuntimeLib && savedRt == "" { _ = os.setEnv(pfx + "_RUNTIME_DIR", "") }
+    return rc
+}
+
+## Implements `<tool> pin` for project-local or global version pinning.
+func tcCoreCmdPin(cfg: TcConfig, args: List<str>) -> int {
+    tn = cfg.toolName
+    pfx = cfg.envPrefix
+    isGlobal = false
+    useToml = false
+    doUnset = false
+    asJson = false
+    targetVer = ""
+
+    i = 2
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" {
+            print(tn + " pin - Pin " + cfg.toolLabel + " version per project (" + cfg.pinFile + " / upkg.toml) or globally\n\nUsage:\n  " + tn + " pin                     Show resolved version and pin source\n  " + tn + " pin <version>           Write " + cfg.pinFile + " in current directory\n  " + tn + " pin --toml <version>    Write [toolchain] " + cfg.tomlKey + " = \"<version>\" in upkg.toml\n  " + tn + " pin --global <version>  Set global default version in $" + pfx + "_HOME/default\n  " + tn + " pin --unset             Remove " + cfg.pinFile + " (or --global --unset)\n  " + tn + " pin --json              Emit JSON")
+            return 0
+        } else if a == "--global" || a == "-g" { isGlobal = true }
+        else if a == "--toml" { useToml = true }
+        else if a == "--unset" || a == "--clear" { doUnset = true }
+        else if a == "--json" { asJson = true }
+        else if !a.startsWith("-") && targetVer == "" { targetVer = a }
+        else {
+            io.eprintln(tn + " pin: unknown option: " + a)
+            return 1
+        }
+        i += 1
+    }
+
+    wd = tcCoreWorkDir(cfg)
+    if doUnset {
+        fp = path.join(wd, cfg.pinFile)
+        if isGlobal { fp = tcCoreDefaultFile(cfg) }
+        if file.exists(fp) { _ = file.remove(fp) }
+        if asJson {
+            o = json.object(); o.setStr("action", "unset"); o.setStr("path", fp)
+            print(o.stringify())
+        } else {
+            print(tn + " pin: cleared " + fp)
+        }
+        return 0
+    }
+
+    if targetVer == "" {
+        res = tcCoreResolveVersion(cfg, wd)
+        if asJson {
+            o = json.object()
+            o.setStr("tool", tn)
+            o.setStr("version", res.version)
+            o.setStr("source", res.source)
+            o.setStr("sourcePath", res.sourcePath)
+            o.setBool("installed", res.installed)
+            o.setStr("binPath", res.binPath)
+            if cfg.hasRuntimeLib { o.setStr("runtimeDir", res.runtimeDir) }
+            print(o.stringify())
+        } else {
+            print(tn + " " + res.version + " (source: " + res.source + ")")
+            if res.sourcePath != "" { print("  file      : " + res.sourcePath) }
+            print("  installed : " + str(res.installed))
+            print("  binary    : " + res.binPath)
+            if cfg.hasRuntimeLib { print("  runtime   : " + res.runtimeDir) }
+        }
+        return 0
+    }
+
+    norm = tcCoreNormalizeVersion(targetVer)
+    if !tcCoreIsValidSemver(norm) {
+        io.eprintln(tn + " pin: invalid version '" + targetVer + "' (expected e.g. " + cfg.exampleVer + ")")
+        return 1
+    }
+
+    writtenPath = ""
+    if isGlobal {
+        _ = file.mkdirAll(tcCoreRootDir(cfg))
+        writtenPath = tcCoreDefaultFile(cfg)
+        _ = file.writeAll(writtenPath, norm + "\n")
+        _ = tcCoreActivateVersion(cfg, norm, tcCoreDetectOs(cfg), false)
+    } else if useToml {
+        writtenPath = path.join(wd, "upkg.toml")
+        _ = tcCoreWriteTomlToolchainPin(writtenPath, cfg.tomlKey, norm)
+    } else {
+        writtenPath = path.join(wd, cfg.pinFile)
+        _ = file.writeAll(writtenPath, norm + "\n")
+    }
+
+    isInst = file.exists(tcCoreVersionBinPath(cfg, norm, tcCoreDetectOs(cfg)))
+    if asJson {
+        o = json.object()
+        o.setStr("action", "pinned")
+        o.setStr("version", norm)
+        o.setStr("path", writtenPath)
+        o.setBool("installed", isInst)
+        print(o.stringify())
+    } else {
+        print("pinned " + tn + " " + norm + " -> " + writtenPath)
+        if !isInst {
+            print("  note: " + tn + " " + norm + " is not installed locally yet; run `" + tn + " upgrade --version " + norm + "`")
+        }
+    }
+    return 0
+}
+
+## Implements `<tool> env` for inspecting, listing, exporting, and installing shims.
+func tcCoreCmdEnv(cfg: TcConfig, args: List<str>) -> int {
+    tn = cfg.toolName
+    pfx = cfg.envPrefix
+    shellName = ""
+    doExport = false
+    doList = false
+    doWhich = false
+    doShim = false
+    installShim = false
+    asJson = false
+    verOverride = ""
+
+    i = 2
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" {
+            print(tn + " env - Inspect or export per-environment " + cfg.toolLabel + " configuration\n\nUsage:\n  " + tn + " env                           Show active version, source, paths, and installed versions\n  " + tn + " env --export [--shell S]      Print shell exports (`eval \"$(" + tn + " env --export)\"`)\n  " + tn + " env --shell sh|bash|zsh|fish|pwsh|dotenv [--version V]\n  " + tn + " env --list                    List locally installed " + tn + " versions\n  " + tn + " env --which                   Print resolved " + tn + " executable path\n  " + tn + " env --shim                    Print version-aware POSIX shim script\n  " + tn + " env --install-shim            Install shim into $" + pfx + "_INSTALL_DIR/" + tn + "\n  " + tn + " env --json                    Emit machine-readable JSON")
+            return 0
+        } else if a == "--export" { doExport = true; i += 1 }
+        else if a == "--list" || a == "-l" { doList = true; i += 1 }
+        else if a == "--which" { doWhich = true; i += 1 }
+        else if a == "--shim" { doShim = true; i += 1 }
+        else if a == "--install-shim" { installShim = true; i += 1 }
+        else if a == "--json" { asJson = true; i += 1 }
+        else if (a == "--shell" || a == "-s") && i + 1 < len(args) { shellName = args[i + 1]; doExport = true; i += 2 }
+        else if (a == "--version" || a == "-v") && i + 1 < len(args) { verOverride = args[i + 1]; i += 2 }
+        else {
+            io.eprintln(tn + " env: unknown option: " + a)
+            return 1
+        }
+    }
+
+    if doShim {
+        print(tcCoreRenderShimScript(cfg).trimEnd())
+        return 0
+    }
+    if installShim {
+        _ = file.mkdirAll(tcCoreInstallDir(cfg))
+        shimPath = path.join(tcCoreInstallDir(cfg), tn)
+        _ = file.writeAll(shimPath, tcCoreRenderShimScript(cfg))
+        if os.platform() != "windows" { _ = file.chmod(shimPath, 0o755) }
+        print("installed " + tn + " shim -> " + shimPath)
+        return 0
+    }
+
+    osName = tcCoreDetectOs(cfg)
+    res = tcCoreResolveVersion(cfg, tcCoreWorkDir(cfg))
+    if verOverride != "" {
+        if !tcCoreIsValidSemver(verOverride) {
+            io.eprintln(tn + " env: invalid version: " + verOverride)
+            return 1
+        }
+        res.version = tcCoreNormalizeVersion(verOverride)
+        res.source = "flag:--version"
+        res.sourcePath = ""
+        vBin = tcCoreVersionBinPath(cfg, res.version, osName)
+        res.installed = file.exists(vBin)
+        if res.installed {
+            res.binPath = vBin
+            if cfg.hasRuntimeLib {
+                res.runtimeDir = tcCoreVersionRuntimeDir(cfg, res.version)
+                res.libDir = tcCoreVersionLibDir(cfg, res.version)
+            }
+        }
+    }
+
+    installed = tcCoreListInstalled(cfg)
+    defVer = tcCoreReadGlobalDefault(cfg)
+    binDir = path.join(tcCoreVersionDir(cfg, res.version), "bin")
+    if !res.installed { binDir = tcCoreInstallDir(cfg) }
+
+    if doWhich {
+        print(res.binPath)
+        return 0
+    }
+    if doList {
+        if len(installed) == 0 {
+            print("no versioned " + tn + " installs in " + tcCoreVersionsDir(cfg) + " (active binary: " + cfg.currentVersion + ")")
+            return 0
+        }
+        for li in range(len(installed)) {
+            v = installed[li]
+            mark = "  "
+            if v == res.version { mark = "* " }
+            suffix = ""
+            if v == defVer { suffix = " (default)" }
+            print(mark + v + suffix)
+        }
+        return 0
+    }
+    if doExport {
+        sh = tcCoreDetectShellName(shellName)
+        print(tcCoreRenderEnvExports(cfg, sh, res.version, binDir, res.runtimeDir, tcCoreRootDir(cfg)))
+        return 0
+    }
+    if asJson {
+        o = json.object()
+        o.setStr("tool", tn)
+        o.setStr("currentBinary", cfg.currentVersion)
+        o.setStr("activeVersion", res.version)
+        o.setStr("source", res.source)
+        o.setStr("sourcePath", res.sourcePath)
+        o.setBool("installed", res.installed)
+        o.setStr("binPath", res.binPath)
+        o.setStr("binDir", binDir)
+        if cfg.hasRuntimeLib { o.setStr("runtimeDir", res.runtimeDir) }
+        o.setStr("home", tcCoreRootDir(cfg))
+        o.setStr("defaultVersion", defVer)
+        o.setStr("installedVersions", installed.join(","))
+        print(o.stringify())
+        return 0
+    }
+
+    print(tn + " environment")
+    print("  active    : " + res.version + " (" + res.source + ")")
+    if res.sourcePath != "" { print("  pin file  : " + res.sourcePath) }
+    print("  binary    : " + res.binPath)
+    if cfg.hasRuntimeLib { print("  runtime   : " + res.runtimeDir) }
+    print("  home      : " + tcCoreRootDir(cfg))
+    if len(installed) > 0 { print("  installed : " + installed.join(", ")) }
+    else { print("  installed : (none in " + tcCoreVersionsDir(cfg) + ")") }
+    print("  activate  : eval \"$(" + tn + " env --export)\"")
+    return 0
+}
+
+## Implements `<tool> upgrade` for checking, downloading, verifying, and switching versions.
+func tcCoreCmdUpgrade(cfg: TcConfig, args: List<str>) -> int {
+    tn = cfg.toolName
+    pfx = cfg.envPrefix
+    checkOnly = false
+    forceReinstall = false
+    dryRun = false
+    asJson = false
+    doPin = false
+    doList = false
+    noDefault = false
+    includePre = false
+    targetVer = "latest"
+
+    i = 2
+    while i < len(args) {
+        a = args[i]
+        if a == "-h" || a == "--help" {
+            print(tn + " upgrade - Install, upgrade, or switch " + cfg.toolLabel + " versions\n\nUsage:\n  " + tn + " upgrade [version] [options]\n\nOptions:\n  --check                 Check latest release without modifying files\n  -v, --version <ver>     Install or switch to a specific version (e.g. " + cfg.exampleVer + ", latest)\n  --pin                   Also write " + cfg.pinFile + " in the current directory\n  --no-default            Install into $" + pfx + "_HOME/versions/<ver> without changing default\n  --list                  List locally installed versions\n  --force                 Re-download even if already installed\n  --dry-run               Print planned download URL and install paths\n  --pre                   Allow prerelease tags when resolving latest\n  --json                  Machine-readable JSON output")
+            return 0
+        } else if a == "--check" { checkOnly = true; i += 1 }
+        else if a == "--force" || a == "-f" { forceReinstall = true; i += 1 }
+        else if a == "--dry-run" { dryRun = true; i += 1 }
+        else if a == "--json" { asJson = true; i += 1 }
+        else if a == "--pin" { doPin = true; i += 1 }
+        else if a == "--list" { doList = true; i += 1 }
+        else if a == "--no-default" { noDefault = true; i += 1 }
+        else if a == "--pre" { includePre = true; i += 1 }
+        else if (a == "--version" || a == "-v" || a == "--tag") && i + 1 < len(args) { targetVer = args[i + 1]; i += 2 }
+        else if !a.startsWith("-") && targetVer == "latest" { targetVer = a; i += 1 }
+        else {
+            io.eprintln(tn + " upgrade: unknown option: " + a)
+            return 1
+        }
+    }
+
+    if doList {
+        return tcCoreCmdEnv(cfg, [tn, "env", "--list"])
+    }
+    if targetVer != "latest" && !tcCoreIsValidSemver(targetVer) {
+        io.eprintln(tn + " upgrade: invalid version specifier: " + targetVer)
+        return 1
+    }
+
+    osName = tcCoreDetectOs(cfg)
+    archName = tcCoreDetectArch(cfg, osName)
+    wd = tcCoreWorkDir(cfg)
+
+    if targetVer != "latest" && !checkOnly && !forceReinstall && !dryRun {
+        norm = tcCoreNormalizeVersion(targetVer)
+        vBin = tcCoreVersionBinPath(cfg, norm, osName)
+        if file.exists(vBin) {
+            dest = vBin
+            if !noDefault { dest = tcCoreActivateVersion(cfg, norm, osName, true) }
+            if doPin { _ = file.writeAll(path.join(wd, cfg.pinFile), norm + "\n") }
+            if asJson {
+                o = json.object(); o.setStr("tool", tn); o.setStr("action", "switched-local"); o.setStr("version", norm); o.setStr("installPath", dest)
+                print(o.stringify())
+            } else {
+                print("ok   switched " + tn + " -> " + norm + " (" + dest + ")")
+            }
+            return 0
+        }
+    }
+
+    raw = tcCoreFetchText(cfg, tcCoreReleasesApiUrl(cfg))
+    rel = tcCoreParseReleasesJson(cfg, raw, targetVer, osName, archName, includePre)
+    if !rel.ok {
+        io.eprintln(tn + " upgrade: failed to check releases: " + rel.err)
+        return 1
+    }
+
+    cmp = tcCoreCompareSemver(rel.version, cfg.currentVersion)
+    updateAvail = cmp > 0
+    vDest = tcCoreVersionBinPath(cfg, rel.version, osName)
+    installDest = path.join(tcCoreInstallDir(cfg), tcCoreBinName(cfg, osName))
+
+    if checkOnly {
+        act = "up-to-date"
+        if updateAvail { act = "update-available" }
+        if asJson {
+            o = json.object()
+            o.setStr("tool", tn); o.setStr("current", cfg.currentVersion); o.setStr("latest", rel.version)
+            o.setStr("tag", rel.tag); o.setBool("updateAvailable", updateAvail); o.setStr("action", act)
+            o.setStr("url", rel.assetUrl); o.setStr("versionPath", vDest)
+            print(o.stringify())
+        } else if updateAvail {
+            print("info update available: " + tn + " " + cfg.currentVersion + " -> " + rel.version + " (" + rel.releaseUrl + ")")
+            print("     run `" + tn + " upgrade` to install")
+        } else {
+            print("ok   " + tn + " " + cfg.currentVersion + " is up to date (latest: " + rel.version + ")")
+        }
+        return 0
+    }
+
+    if targetVer == "latest" && !updateAvail && !forceReinstall && file.exists(vDest) {
+        if asJson {
+            o = json.object(); o.setStr("tool", tn); o.setStr("current", cfg.currentVersion); o.setStr("latest", rel.version); o.setStr("action", "up-to-date")
+            print(o.stringify())
+        } else {
+            print("ok   " + tn + " " + cfg.currentVersion + " is already up to date")
+        }
+        return 0
+    }
+
+    if dryRun {
+        if asJson {
+            o = json.object()
+            o.setStr("tool", tn); o.setStr("current", cfg.currentVersion); o.setStr("target", rel.version)
+            o.setStr("action", "dry-run"); o.setStr("url", rel.assetUrl); o.setStr("versionPath", vDest); o.setStr("installPath", installDest)
+            print(o.stringify())
+        } else {
+            print("plan " + tn + " " + cfg.currentVersion + " -> " + rel.version)
+            print("     asset   : " + rel.assetUrl)
+            if cfg.hasRuntimeLib { print("     store   : " + tcCoreVersionDir(cfg, rel.version)) }
+            else { print("     store   : " + vDest) }
+            if !noDefault { print("     active  : " + installDest) }
+        }
+        return 0
+    }
+
+    tmpDir = path.join(file.tempDir(), tn + "-upgrade-" + str(os.pid()) + "-" + str(time.nowMs()))
+    _ = file.mkdirAll(tmpDir)
+    dlPath = path.join(tmpDir, rel.assetName)
+    if !tcCoreDownloadFile(rel.assetUrl, dlPath) {
+        tcCoreRemoveTree(tmpDir)
+        io.eprintln(tn + " upgrade: failed to download " + rel.assetUrl)
+        return 1
+    }
+
+    if rel.checksumsUrl != "" {
+        sumsPath = path.join(tmpDir, "SHA256SUMS.txt")
+        if !tcCoreDownloadFile(rel.checksumsUrl, sumsPath) {
+            tcCoreRemoveTree(tmpDir)
+            io.eprintln(tn + " upgrade: failed to download SHA256SUMS from " + rel.checksumsUrl)
+            return 1
+        }
+        expected = tcCoreParseSha256Sums(file.readAll(sumsPath), rel.assetName)
+        if expected == "" {
+            tcCoreRemoveTree(tmpDir)
+            io.eprintln(tn + " upgrade: missing SHA256 checksum entry for " + rel.assetName)
+            return 1
+        }
+        actual = tcCoreComputeFileSha256(dlPath)
+        if actual == "" || actual != expected {
+            tcCoreRemoveTree(tmpDir)
+            io.eprintln(tn + " upgrade: SHA256 checksum mismatch for " + rel.assetName)
+            return 1
+        }
+    }
+
+    srcBin = dlPath
+    pkgRoot = ""
+    if !rel.isRawBin && (rel.assetName.endsWith(".tar.gz") || rel.assetName.endsWith(".zip")) {
+        extDir = path.join(tmpDir, "extract")
+        if !tcCoreExtractArchive(dlPath, extDir) {
+            tcCoreRemoveTree(tmpDir)
+            io.eprintln(tn + " upgrade: failed to extract " + rel.assetName)
+            return 1
+        }
+        pkgRoot = tcCoreLocatePackageRoot(cfg, extDir, osName)
+        if pkgRoot == "" {
+            tcCoreRemoveTree(tmpDir)
+            io.eprintln(tn + " upgrade: archive did not contain " + tcCoreBinName(cfg, osName))
+            return 1
+        }
+        bn = tcCoreBinName(cfg, osName)
+        srcBin = path.join(path.join(pkgRoot, "bin"), bn)
+        if !file.exists(srcBin) { srcBin = path.join(pkgRoot, bn) }
+    }
+
+    if !tcCoreAtomicPlaceBin(srcBin, vDest, osName) {
+        tcCoreRemoveTree(tmpDir)
+        io.eprintln(tn + " upgrade: failed to install binary into " + vDest)
+        return 1
+    }
+
+    if cfg.hasRuntimeLib && pkgRoot != "" {
+        srcRt = path.join(pkgRoot, "runtime")
+        if file.exists(srcRt) && file.isDir(srcRt) {
+            _ = tcCoreCopyDir(srcRt, tcCoreVersionRuntimeDir(cfg, rel.version))
+        }
+        srcLib = path.join(pkgRoot, "lib")
+        if file.exists(srcLib) && file.isDir(srcLib) {
+            _ = tcCoreCopyDir(srcLib, tcCoreVersionLibDir(cfg, rel.version))
+        }
+    }
+    tcCoreRemoveTree(tmpDir)
+
+    finalPath = vDest
+    if !noDefault {
+        actPath = tcCoreActivateVersion(cfg, rel.version, osName, true)
+        if actPath != "" { finalPath = actPath }
+    }
+    if doPin {
+        _ = file.writeAll(path.join(wd, cfg.pinFile), rel.version + "\n")
+    }
+
+    if asJson {
+        o = json.object()
+        o.setStr("tool", tn); o.setStr("current", cfg.currentVersion); o.setStr("installed", rel.version)
+        o.setStr("action", "upgraded")
+        if cfg.hasRuntimeLib { o.setStr("versionDir", tcCoreVersionDir(cfg, rel.version)) }
+        else { o.setStr("versionPath", vDest) }
+        o.setStr("installPath", finalPath)
+        print(o.stringify())
+    } else {
+        print("ok   installed " + tn + " " + rel.version + " -> " + finalPath)
+        if cfg.hasRuntimeLib { print("     store: " + tcCoreVersionDir(cfg, rel.version)) }
+        else { print("     store: " + vDest) }
+    }
+    return 0
+}

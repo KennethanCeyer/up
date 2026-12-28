@@ -1,0 +1,499 @@
+# Comprehensive v0.5.12 tests:
+# 1. First-class `{ i8, i64 }` primitive optionals (`int?`, `float?`, `bool?`, `int-enum?`) across ALL boundaries
+# 2. Deep structural collection equality (`List`, `Map`, `Set`, `StrSpan`, `TaggedUnion`, `float`, nested)
+# 3. `no ErrType [, cond]` compile-time validation + runtime enforcement
+# 4. Concurrent `process.run` stress (FD_CLOEXEC + spawn lock)
+
+import bytes
+import fmt
+import json
+import math
+import process
+import strings
+import lexFile from lexer
+import Parser from parser
+import TypeChecker from types
+import Optimizer from optimizer
+import Codegen from codegen
+
+type IntOrStr = int | str
+
+enum Code {
+    Zero = 0
+    One = 1
+}
+
+class OptBox {
+    a: int?
+    b: float?
+    c: bool?
+}
+
+class OptInitBox {
+    x: int?
+    y: bool?
+    func init(flag: bool) {
+        if flag {
+            this.x = 0
+            this.y = false
+        }
+    }
+}
+
+interface OptIface {
+    func getVal(k: int?) -> int?
+}
+
+class OptImpl implements OptIface {
+    base: int
+    func getVal(k: int?) -> int? {
+        if k == nil { return nil }
+        return this.base + (k ?? 99)
+    }
+}
+
+func retZeroInt() -> int? { return 0 }
+func retNilInt() -> int? { return nil }
+func retZeroFloat() -> float? { return 0.0 }
+func retNilFloat() -> float? { return nil }
+func retFalseBool() -> bool? { return false }
+func retNilBool() -> bool? { return nil }
+func retZeroEnum() -> Code? { return Code.Zero }
+func retNilEnum() -> Code? { return nil }
+
+func takeOptInt(x: int?) -> bool { return x == nil }
+func takeOptFloat(x: float?) -> bool { return x == nil }
+func takeOptBool(x: bool?) -> bool { return x == nil }
+
+func tryPropZero() -> int? {
+    x = retZeroInt()?
+    return x + 1
+}
+
+func tryPropNil() -> int? {
+    x = retNilInt()?
+    return x + 1
+}
+
+func optParamAndRet(x: int?, y: float?) -> float? {
+    if x == nil || y == nil { return nil }
+    return float(x ?? 99) + (y ?? 99.0)
+}
+
+side func genOptInts() -> int? {
+    down (0 as int?)
+    down (nil as int?)
+    return 7
+}
+
+func flowRetZero() -> int? { return 0 }
+func flowRetNil() -> int? { return nil }
+
+func checkFrontErr(src: str) -> str {
+    toks = lexFile(src, "v0512_test.up")
+    p = Parser(toks)
+    p.parseProgram()
+    if len(p.errs) > 0 { return p.errs[0] }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.diags) > 0 { return tc.diags[0].code + ": " + tc.diags[0].msg }
+    if len(tc.errs) > 0 { return tc.errs[0] }
+    return ""
+}
+
+func safeDivNo(a: int, b: int) -> int {
+    no DivideByZeroError, b != 0
+    return a / b
+}
+
+func groupedNo(a: int) -> int {
+    no (DivideByZeroError, ThrowError), "validated"
+    no BoundsError | OverflowError, a >= 0
+    return a + 1
+}
+
+test "v0.5.12 primitive optionals preserve hasVal across function, method, ctor, tuple, closure, flow, and side boundaries" {
+    # 1. Function return & Elvis / TryProp
+    assertEq(retZeroInt() ?? 42, 0)
+    assertEq(retNilInt() ?? 42, 42)
+    assertFalse(retZeroInt() == nil)
+    assertTrue(retZeroInt() != nil)
+    assertTrue(retZeroInt() == 0)
+    assertFalse(retNilInt() == 0)
+    assertTrue(retNilInt() == nil)
+
+    assertEq(retZeroFloat() ?? 3.5, 0.0)
+    assertEq(retNilFloat() ?? 3.5, 3.5)
+    assertFalse(retZeroFloat() == nil)
+    assertTrue(retZeroFloat() == 0.0)
+    assertTrue(retNilFloat() == nil)
+    assertFalse(retNilFloat() == 0.0)
+
+    assertEq(retFalseBool() ?? true, false)
+    assertEq(retNilBool() ?? true, true)
+    assertFalse(retFalseBool() == nil)
+    assertTrue(retFalseBool() == false)
+    assertTrue(retNilBool() == nil)
+    assertFalse(retNilBool() == false)
+
+    assertFalse(retZeroEnum() == nil)
+    assertTrue(retNilEnum() == nil)
+
+    # Try propagation on 0 must NOT short-circuit to nil
+    assertEq(tryPropZero() ?? -1, 1)
+    assertTrue(tryPropNil() == nil)
+
+    # 2. Function parameters
+    assertFalse(takeOptInt(0))
+    assertTrue(takeOptInt(nil))
+    assertFalse(takeOptFloat(0.0))
+    assertTrue(takeOptFloat(nil))
+    assertFalse(takeOptBool(false))
+    assertTrue(takeOptBool(nil))
+    assertEq(optParamAndRet(0, 0.0) ?? -1.0, 0.0)
+    assertTrue(optParamAndRet(0, nil) == nil)
+    assertTrue(optParamAndRet(nil, 0.0) == nil)
+
+    # 3. Class fields (positional ctor & custom init with uninitialized optional fields)
+    b1 = OptBox(0, 0.0, false)
+    assertFalse(b1.a == nil)
+    assertEq(b1.a ?? 9, 0)
+    assertFalse(b1.b == nil)
+    assertEq(b1.b ?? 9.0, 0.0)
+    assertFalse(b1.c == nil)
+    assertEq(b1.c ?? true, false)
+
+    b2 = OptBox(nil, nil, nil)
+    assertTrue(b2.a == nil)
+    assertTrue(b2.b == nil)
+    assertTrue(b2.c == nil)
+
+    ib1 = OptInitBox(true)
+    assertFalse(ib1.x == nil)
+    assertEq(ib1.x ?? 5, 0)
+    assertFalse(ib1.y == nil)
+    assertEq(ib1.y ?? true, false)
+
+    ib2 = OptInitBox(false)
+    assertTrue(ib2.x == nil)
+    assertTrue(ib2.y == nil)
+
+    # 4. Interface polymorphic method calls
+    iface: OptIface = OptImpl(10)
+    assertEq(iface.getVal(0) ?? -1, 10)
+    assertTrue(iface.getVal(nil) == nil)
+
+    # 5. Tuples
+    t = (0 as int?, nil as int?, false as bool?)
+    assertFalse(t.0 == nil)
+    assertEq(t.0 ?? 9, 0)
+    assertTrue(t.1 == nil)
+    assertFalse(t.2 == nil)
+    assertEq(t.2 ?? true, false)
+
+    # 6. Closures & indirect calls
+    mutOpt: int? = nil
+    setZero = () => { mutOpt = 0 }
+    setNil = () => { mutOpt = nil }
+    setZero()
+    assertFalse(mutOpt == nil)
+    assertEq(mutOpt ?? 8, 0)
+    setNil()
+    assertTrue(mutOpt == nil)
+
+    fnOpt: (int?) -> int? = (x: int?) -> int? => x == nil ? 0 : nil
+    assertFalse(fnOpt(nil) == nil)
+    assertEq(fnOpt(nil) ?? 9, 0)
+    assertTrue(fnOpt(0) == nil)
+
+    # 7. UpFlow & side coroutine
+    f1 = up flowRetZero()
+    f2 = up flowRetNil()
+    r1 = down f1
+    r2 = down f2
+    assertFalse(r1 == nil)
+    assertEq(r1 ?? 9, 0)
+    assertTrue(r2 == nil)
+
+    g = side genOptInts()
+    s1 = down g
+    s2 = down g
+    s3 = down g
+    assertFalse(s1 == nil)
+    assertEq(s1 ?? 9, 0)
+    assertTrue(s2 == nil)
+    assertEq(s3 ?? 9, 7)
+
+    # 8. Stringification, template formatting, is, as?, match, and flow narrowing
+    zInt: int? = 0
+    nInt: int? = nil
+    assertEq(str(zInt), "0")
+    assertEq(str(nInt), "nil")
+    assertEq(`{zInt}|{nInt}`, "0|nil")
+    assertTrue(zInt is int)
+    assertFalse(zInt is nil)
+    assertFalse(nInt is int)
+    assertTrue(nInt is nil)
+
+    p0 = "0" as? int
+    pBad = "abc" as? int
+    assertFalse(p0 == nil)
+    assertEq(p0 ?? 9, 0)
+    assertTrue(pBad == nil)
+
+    jf = json.parse("false") as? bool
+    assertFalse(jf == nil)
+    assertEq(jf ?? true, false)
+
+    # match must distinguish nil from 0
+    mNil = 0
+    match nInt {
+        0 => { mNil = 1 }
+        nil => { mNil = 2 }
+        _ => { mNil = 3 }
+    }
+    assertEq(mNil, 2)
+
+    mZero = 0
+    match zInt {
+        nil => { mZero = 1 }
+        0 => { mZero = 2 }
+        _ => { mZero = 3 }
+    }
+    assertEq(mZero, 2)
+
+    if zInt != nil {
+        assertEq(zInt + 5, 5)
+    } else {
+        assertTrue(false)
+    }
+}
+
+test "v0.5.12 List<T?> and Map<K, T?> preserve 0/0.0/false vs nil accurately" {
+    xs: List<int?> = [0, nil, 1]
+    assertFalse(xs[0] == nil)
+    assertEq(xs[0] ?? 9, 0)
+    assertTrue(xs[1] == nil)
+    assertEq(xs[2] ?? 9, 1)
+    assertTrue(xs.contains(0))
+    assertTrue(xs.contains(nil))
+    assertEq(xs.indexOf(0), 0)
+    assertEq(xs.indexOf(nil), 1)
+    assertEq(xs.join(","), "0,nil,1")
+    xs[1] = 0
+    assertFalse(xs[1] == nil)
+    assertEq(xs[1] ?? 9, 0)
+    xs.push(nil)
+    assertTrue(xs[3] == nil)
+
+    m: Map<str, int?> = {"z": 0, "n": nil}
+    assertTrue(m.has("z"))
+    assertTrue(m.has("n"))
+    assertFalse(m["z"] == nil)
+    assertEq(m["z"] ?? 9, 0)
+    assertTrue(m["n"] == nil)
+    assertEq(m.getOr("missing", 7) ?? -1, 7)
+    assertEq(m.getOr("n", 7) ?? -1, -1)
+    m["k"] = 0
+    assertFalse(m.get("k") == nil)
+    assertEq(m.get("k") ?? 9, 0)
+
+    seenZero = 0
+    seenNil = 0
+    for k, v in m {
+        if v == nil { seenNil += 1 } else if v == 0 { seenZero += 1 }
+    }
+    assertEq(seenZero, 2)
+    assertEq(seenNil, 1)
+
+    vals = m.values()
+    assertEq(len(vals), 3)
+}
+
+test "v0.5.12 deep structural equality across nested List, Map, StrSpan, TaggedUnion, float, and OptPrim" {
+    # Nested Lists
+    a1 = [[1, 2], [3, 4]]
+    a2 = [[1, 2], [3, 4]]
+    a3 = [[1, 2], [3, 5]]
+    assertTrue(a1 == a2)
+    assertFalse(a1 == a3)
+    assertTrue(a1 != a3)
+
+    # Nested List<Map<str, List<int>>>
+    lm1 = [{"k": [1, 2]}]
+    lm2 = [{"k": [1, 2]}]
+    lm3 = [{"k": [1, 3]}]
+    assertTrue(lm1 == lm2)
+    assertFalse(lm1 == lm3)
+
+    # List<int | str> with dynamically allocated strings
+    sA = "hel"
+    sB = "lo"
+    u1: List<IntOrStr> = [sA + sB, 42]
+    u2: List<IntOrStr> = ["hello", 42]
+    u3: List<IntOrStr> = ["world", 42]
+    assertTrue(u1 == u2)
+    assertFalse(u1 == u3)
+
+    # List<Bytes> and List<Tuple> deep equality
+    bl1 = [bytes.fromStr("abc"), bytes.fromStr("def")]
+    bl2 = [bytes.fromStr("abc"), bytes.fromStr("def")]
+    bl3 = [bytes.fromStr("abc"), bytes.fromStr("xyz")]
+    assertTrue(bl1 == bl2)
+    assertFalse(bl1 == bl3)
+
+    tl1 = [(1, "a"), (2, "b")]
+    tl2 = [(1, "a"), (2, "b")]
+    tl3 = [(1, "a"), (2, "c")]
+    assertTrue(tl1 == tl2)
+    assertFalse(tl1 == tl3)
+
+    # List<float?> and Map<str, float> IEEE-754 (-0.0 == 0.0, NaN != NaN)
+    zeroF = 0.0
+    nan = zeroF / zeroF
+    f1: List<float?> = [-0.0, nil]
+    f2: List<float?> = [0.0, nil]
+    f3: List<float?> = [nan]
+    assertTrue(f1 == f2)
+    assertFalse(f3 == f3)
+
+    mf1 = {"x": -0.0}
+    mf2 = {"x": 0.0}
+    mfNan = {"x": nan}
+    assertTrue(mf1 == mf2)
+    assertFalse(mfNan == mfNan)
+
+    # Map<str, List<int>> & Map<str, int?>
+    ml1 = {"a": [1, 2]}
+    ml2 = {"a": [1, 2]}
+    ml3 = {"a": [1, 9]}
+    assertTrue(ml1 == ml2)
+    assertFalse(ml1 == ml3)
+
+    mo1: Map<str, int?> = {"a": 0}
+    mo2: Map<str, int?> = {"a": nil}
+    mo3: Map<str, int?> = {"a": 0}
+    assertTrue(mo1 == mo3)
+    assertFalse(mo1 == mo2)
+}
+
+test "v0.5.12 no ErrType compile-time validation and runtime enforcement" {
+    assertEq(safeDivNo(10, 2), 5)
+    assertEq(groupedNo(4), 5)
+
+    caught = false
+    try {
+        _ = safeDivNo(10, 0)
+    } catch e {
+        caught = e.message().contains("DivideByZeroError")
+    }
+    assertTrue(caught)
+
+    errOom = checkFrontErr("func main() {\n  no OutOfMemoryError\n}\n")
+    assertTrue(errOom.contains("E_INVALID_NO_ERR"))
+    errIo = checkFrontErr("func main() {\n  no (DivideByZeroError, IoError), true\n}\n")
+    assertTrue(errIo.contains("E_INVALID_NO_ERR"))
+    errTy = checkFrontErr("func main() {\n  no DivideByZeroError, 123\n}\n")
+    assertTrue(errTy.contains("E_TYPE_MISMATCH"))
+}
+
+func runEchoWorker(tag: str) -> str {
+    res = process.run(["echo", tag], "", "", 5000)
+    return str(res.code()) + ":" + res.stdout().trim()
+}
+
+test "v0.5.12 concurrent process.run across parallel up flows has zero pipe/FD races" {
+    for round in range(3) {
+        f1 = up runEchoWorker("w1_" + str(round))
+        f2 = up runEchoWorker("w2_" + str(round))
+        f3 = up runEchoWorker("w3_" + str(round))
+        f4 = up runEchoWorker("w4_" + str(round))
+        assertEq(down f1, "0:w1_" + str(round))
+        assertEq(down f2, "0:w2_" + str(round))
+        assertEq(down f3, "0:w3_" + str(round))
+        assertEq(down f4, "0:w4_" + str(round))
+    }
+}
+
+test "v0.5.12 strings.reverse and fmt.formatStr/formatInt/formatFloat stdlib hooks" {
+    assertEq(strings.reverse("hello"), "olleh")
+    assertEq(strings.reverse("가나다"), "다나가")
+    assertEq(fmt.formatStr("hi", ">5"), "   hi")
+    assertEq(fmt.formatStr("hi", "<5"), "hi   ")
+    assertEq(fmt.formatInt(255, false, "#x"), "0xff")
+    assertEq(fmt.formatInt(1000000, false, ","), "1,000,000")
+    assertEq(fmt.formatInt(-1, true, "x"), "ffffffffffffffff")
+    assertEq(fmt.formatFloat(3.14159, ".2f"), "3.14")
+    assertEq(fmt.formatFloat(1234.5, ",.2f"), "1,234.50")
+    assertEq(fmt.formatFloat(125.0, ".2e"), "1.25e+02")
+}
+
+test "v0.5.12 in-process codegen coverage for OptPrim, deep structural equality, format specs, and no-err" {
+    src = """import bytes
+import fmt
+import strings
+
+type RichU = int | float | str | List<int> | Bytes
+var gOptI: int? = nil
+var gOptF: float? = 0.0
+var gOptB: bool? = false
+
+func fOpt(a: int?, b: float?, c: bool?) -> int? {
+    gOptI = a
+    gOptF = b
+    gOptB = c
+    if a != nil { return a + 1 }
+    return nil
+}
+
+func main() {
+    oi: int? = 15
+    onil: int? = nil
+    ofv: float? = oi as? float
+    ob: bool? = true
+    ou: uint64? = 7
+    ru: RichU = 42
+    oiFromU: int? = ru as? int
+    s1 = `{oi:04x}|{onil:04x}|{ofv:.2f}|{ob}|{ou}`
+    s2 = (oi as str) + (ofv as str) + (ob as str) + (ou as str) + (true as str)
+    xs = [1, 2, 3]
+    found = xs.find((x: int) -> bool => x > 1)
+    xsOpt: List<int?> = [0, nil, 2]
+    foundOpt = xsOpt.find((x: int?) -> bool => x != nil)
+    ll = [[1, 2]] == [[1, 2]]
+    lm = [{"a": 1}] == [{"a": 1}]
+    lb = [bytes.fromStr("a")] == [bytes.fromStr("a")]
+    s0 = "ab"
+    lsp = [s0.readN(0, 1)] == [s0.readN(0, 1)]
+    lt = [(1, "a")] == [(1, "a")]
+    loi: List<int?> = [0, nil]
+    lof: List<float?> = [0.0, nil]
+    lu: List<RichU> = [1, 1.5, "x", [1], bytes.fromStr("b")]
+    mf = {"a": 1.5} == {"a": 1.5}
+    ml = {"a": [1]} == {"a": [1]}
+    mb = {"a": bytes.fromStr("a")} == {"a": bytes.fromStr("a")}
+    mt = {"a": (1, "a")} == {"a": (1, "a")}
+    mo: Map<str, int?> = {"a": 0}
+    ms = Set<int>()
+    no DivideByZeroError, 1 != 0
+    _ = fOpt(oi, ofv, ob)
+    print(len(s1) + len(s2), found ?? 0, foundOpt ?? 0, oiFromU ?? 0, ll, lm, lb, lsp, lt, loi == loi, lof == lof, lu == lu, mf, ml, mb, mt, mo == mo, ms == ms, strings.reverse("ab"), fmt.formatInt(5, false, "02d"))
+}
+"""
+    toks = lexFile(src, "v0512_cg_cov.up")
+    p = Parser(toks)
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    opt = Optimizer(p, tc)
+    cg = Codegen(p, tc, opt, "", 0)
+    ir = cg.generate()
+    assertTrue(ir.contains("@up_eq_coll_"))
+    assertTrue(ir.contains("@up_list_eq_ptr_cb"))
+    assertTrue(ir.contains("@up_gmap_eq_tagged_cb"))
+    assertTrue(ir.contains("@up_gmap_eq_cb"))
+    assertTrue(ir.contains("@up_format_spec_int"))
+    assertTrue(ir.contains("@__up_g_gOptI"))
+}

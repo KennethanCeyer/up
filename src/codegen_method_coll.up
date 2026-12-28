@@ -42,10 +42,12 @@ func cgmcBig0Sub1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
                 } else {
                     cgtPromoteTaggedUnionPayload(cg, a0, et, lscU)
                 }
+            } else if cg.isOptPrim(et) {
+                pv = cg.coerceToType(a0, at, et)
             }
             spW = cg.nextTmp()
             cg.emit(spW + " = call ptr @up_list_push_slot(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
-            if cg.tc.isTaggedUnion(et) {
+            if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
                 cg.emit("call ptr @memset(ptr " + spW + ", i32 0, i64 16)")
             }
             cg.emit("store " + eltP + " " + pv + ", ptr " + spW)
@@ -338,10 +340,12 @@ func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
                 } else {
                     cgtPromoteTaggedUnionPayload(cg, valV, et, lscU)
                 }
+            } else if cg.isOptPrim(et) {
+                ivW = cg.coerceToType(valV, atI, et)
             }
             spW = cg.nextTmp()
             cg.emit(spW + " = call ptr @up_list_insert_slot(i64 " + recv + ", i64 " + idxV + ", i32 " + str(n.line) + ", i32 1)")
-            if cg.tc.isTaggedUnion(et) {
+            if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
                 cg.emit("call ptr @memset(ptr " + spW + ", i32 0, i64 16)")
             }
             cg.emit("store " + elt + " " + ivW + ", ptr " + spW)
@@ -392,9 +396,11 @@ func cgmcBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
         valAt = cg.lastType
         et = cg.listElemTy(rt)
         eltC = cg.llvmTy(et)
-        if cg.tc.isTaggedUnion(et) {
+        if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
             needleU = valV
-            if cg.stripOpt(valAt) != cg.stripOpt(et) {
+            if cg.isOptPrim(et) {
+                needleU = cg.coerceToType(valV, valAt, et)
+            } else if cg.stripOpt(valAt) != cg.stripOpt(et) {
                 needleU = cg.emitPackUnion(valV, valAt, et)
             }
             nTag = cg.nextTmp()
@@ -536,7 +542,7 @@ func cgmcIsWideElem(cg: Codegen, et: str) -> bool {
 func cgmcElemSize(cg: Codegen, et: str) -> int {
     if !cgmcIsWideElem(cg, et) { return 8 }
     etB = cg.stripOpt(et)
-    if cg.tc.isTaggedUnion(et) || etB == "StrSpan" || etB.startsWith("Span<") { return 16 }
+    if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) || etB == "StrSpan" || etB.startsWith("Span<") { return 16 }
     if upIsSimdType(etB) { return cgReflectSizeOfType(cg.tc, etB) }
     return 16
 }
@@ -565,7 +571,7 @@ func cgmcPushElem(cg: Codegen, outL: str, ev: str, et: str, sc: str, line: int, 
         }
         sp = cg.nextTmp()
         cg.emit(sp + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(line) + ", i32 1)")
-        if cg.tc.isTaggedUnion(et) {
+        if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
             cg.emit("call ptr @memset(ptr " + sp + ", i32 0, i64 16)")
         }
         cg.emit("store " + elt + " " + ev + ", ptr " + sp)
@@ -586,7 +592,12 @@ func cgmcPushElem(cg: Codegen, outL: str, ev: str, et: str, sc: str, line: int, 
 
 func cgmcUnionToStr(cg: Codegen, val: str, et: str) -> str {
     ub = cg.stripOpt(cg.tc.stripFrozen(et))
-    parts = cg.tc.unionParts(ub)
+    parts = List<str>()
+    if cg.isOptPrim(et) {
+        parts.push(ub)
+    } else {
+        parts = cg.tc.unionParts(ub)
+    }
     tag = cg.nextTmp()
     pay = cg.nextTmp()
     cg.emit(tag + " = extractvalue { i8, i64 } " + val + ", 0")
@@ -637,7 +648,7 @@ func cgmcUnionToStr(cg: Codegen, val: str, et: str) -> str {
 
 func cgmcWideEq(cg: Codegen, av: str, bv: str, et: str) -> str {
     etB = cg.stripOpt(cg.tc.stripFrozen(et))
-    if cg.tc.isTaggedUnion(et) {
+    if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
         aTag = cg.nextTmp()
         aPay = cg.nextTmp()
         bTag = cg.nextTmp()
@@ -756,7 +767,7 @@ func cgmcBig0Sub3(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
         if cg.stripOpt(et) == "StrSpan" {
             sv = cg.nextTmp()
             cg.emit(sv + " = call ptr @up_span_to_str(%UpSpan " + ev + ")")
-        } else if cg.tc.isTaggedUnion(et) {
+        } else if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
             sv = cgmcUnionToStr(cg, ev, et)
         } else if upIsFloatType(et) {
             sv = cg.nextTmp()
@@ -1096,10 +1107,17 @@ func cgmcBig0Sub6(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
         outH = cg.nextTmp()
         cg.emit(outV + " = load " + elt + ", ptr " + resP)
         cg.emit(outH + " = load i1, ptr " + hasP)
+        resTyF = et
+        if !et.endsWith("?") { resTyF = et + "?" }
+        if cg.isOptPrim(resTyF) {
+            packedF = cg.emitPackOptPrimCond(outV, et, outH, resTyF)
+            cg.lastType = resTyF
+            return packedF
+        }
         if cg.isPrimTy(cg.stripOpt(et)) {
             cg.lastOptHasVal = outH
         }
-        if et.endsWith("?") { cg.lastType = et } else { cg.lastType = et + "?" }
+        cg.lastType = resTyF
         return outV
     }
     if m == "take" && len(n.kids) == 1 {
@@ -1400,7 +1418,11 @@ func cgmcEmitCollMap(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOpt
         if m == "values" {
             vtM = cg.tc.mapValType(rt)
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_gmap_values(i64 " + recv + ", i64 8)")
+            if cg.llvmTy(vtM) == "{ i8, i64 }" {
+                cg.emit(r + " = call i64 @up_gmap_values_tagged(i64 " + recv + ")")
+            } else {
+                cg.emit(r + " = call i64 @up_gmap_values(i64 " + recv + ", i64 8)")
+            }
             cg.lastType = "List<" + vtM + ">"
             return r
         }
@@ -1414,6 +1436,12 @@ func cgmcEmitCollMap(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOpt
             k = cg.emitExpr(n.kids[0])
             k64 = cg.toI64(k, cg.lastType)
             vtM = cg.tc.mapValType(rt)
+            if cg.llvmTy(vtM) == "{ i8, i64 }" {
+                rawT = cg.nextTmp()
+                cg.emit(rawT + " = call { i8, i64 } @up_gmap_get_tagged(i64 " + recv + ", i64 " + k64 + ")")
+                cg.lastType = vtM
+                return rawT
+            }
             raw = cg.nextTmp()
             cg.emit(raw + " = call i64 @up_gmap_get(i64 " + recv + ", i64 " + k64 + ")")
             cg.lastType = vtM
@@ -1425,10 +1453,17 @@ func cgmcEmitCollMap(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOpt
             k64 = cg.toI64(k, ktM)
             vtM = cg.tc.mapValType(rt)
             vv = cg.emitExpr(n.kids[1])
-            v64 = cg.toI64(vv, vtM)
+            vvt = cg.lastType
             if cg.isHeapHandle(ktM) {
                 cg.emitMarkSharedOrMove(n.kids[0], k64)
             }
+            if cg.llvmTy(vtM) == "{ i8, i64 }" {
+                vtC = cg.coerceToType(vv, vvt, vtM)
+                cg.emit("call i64 @up_gmap_set_tagged(i64 " + recv + ", i64 " + k64 + ", { i8, i64 } " + vtC + ")")
+                cg.lastType = "nil"
+                return "0"
+            }
+            v64 = cg.toI64(vv, vtM)
             if cg.isHeapHandle(vtM) {
                 cg.emitMarkSharedOrMove(n.kids[1], v64)
             }
@@ -1441,6 +1476,14 @@ func cgmcEmitCollMap(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOpt
             k64 = cg.toI64(k, cg.lastType)
             vtM = cg.tc.mapValType(rt)
             dv = cg.emitExpr(n.kids[1])
+            dvt = cg.lastType
+            if cg.llvmTy(vtM) == "{ i8, i64 }" {
+                dvC = cg.coerceToType(dv, dvt, vtM)
+                rawT = cg.nextTmp()
+                cg.emit(rawT + " = call { i8, i64 } @up_gmap_get_or_tagged(i64 " + recv + ", i64 " + k64 + ", { i8, i64 } " + dvC + ")")
+                cg.lastType = vtM
+                return rawT
+            }
             d64 = cg.toI64(dv, vtM)
             raw = cg.nextTmp()
             cg.emit(raw + " = call i64 @up_gmap_get_or(i64 " + recv + ", i64 " + k64 + ", i64 " + d64 + ")")
@@ -1613,9 +1656,23 @@ func cgmcEmitCollPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvO
                     csP.append(resP + " = call " + retLlvmP + " @u_" + dispKeys[diP] + "(i64 " + recv)
                 }
                 for aiP in range(len(avals)) {
-                    ltP = cg.llvmTy(atypes[aiP])
-                    if atypes[aiP] == "nil" { ltP = "i64" }
-                    csP.append(", " + ltP + " " + avals[aiP])
+                    avCurP = avals[aiP]
+                    atCurP = atypes[aiP]
+                    ltP = cg.llvmTy(atCurP)
+                    if atCurP == "nil" { ltP = "i64" }
+                    dkP = dispKeys[diP]
+                    if cg.tc.fnParamTypes.has(dkP) && aiP + 1 < len(cg.tc.fnParamTypes[dkP]) {
+                        expUpP = cg.tc.fnParamTypes[dkP][aiP + 1]
+                        expLtP = cg.llvmTy(expUpP)
+                        if atCurP == "nil" {
+                            ltP = expLtP
+                            avCurP = cg.nullValForLlvm(expLtP)
+                        } else if expLtP != ltP {
+                            avCurP = cg.coerceToType(avCurP, atCurP, expUpP)
+                            ltP = expLtP
+                        }
+                    }
+                    csP.append(", " + ltP + " " + avCurP)
                 }
                 csP.append(")")
                 cg.emit(csP.str())
@@ -1645,9 +1702,22 @@ func cgmcEmitCollPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvO
         cs.append(res + " = call " + cg.llvmTy(retT) + " @u_" + mkey + "(i64 " + recv)
     }
     for i in range(len(avals)) {
-        lt = cg.llvmTy(atypes[i])
-        if atypes[i] == "nil" { lt = "i64" }
-        cs.append(", " + lt + " " + avals[i])
+        avCurM = avals[i]
+        atCurM = atypes[i]
+        lt = cg.llvmTy(atCurM)
+        if atCurM == "nil" { lt = "i64" }
+        if cg.tc.fnParamTypes.has(mkey) && i + 1 < len(cg.tc.fnParamTypes[mkey]) {
+            expUpM = cg.tc.fnParamTypes[mkey][i + 1]
+            expLtM = cg.llvmTy(expUpM)
+            if atCurM == "nil" {
+                lt = expLtM
+                avCurM = cg.nullValForLlvm(expLtM)
+            } else if expLtM != lt {
+                avCurM = cg.coerceToType(avCurM, atCurM, expUpM)
+                lt = expLtM
+            }
+        }
+        cs.append(", " + lt + " " + avCurM)
     }
     cs.append(")")
     cg.emit(cs.str())
@@ -1672,6 +1742,38 @@ func cgmcEmitMethodCallWithRecv(cg: Codegen, n: Node, recv: str, rt: str) -> str
 }
 
 func cgmcEmitFmtWithSpec(cg: Codegen, av: str, at: str, spec: str) -> str {
+    if cg.isOptPrim(at) {
+        if spec == "" {
+            svO = cgmcUnionToStr(cg, av, at)
+            cg.lastType = "str"
+            return svO
+        }
+        atInnerO = cg.stripOpt(cg.tc.stripFrozen(at))
+        hasO = cg.emitIsNonNil(av, cg.llvmTy(at))
+        outPO = cg.nextTmp()
+        cg.emitAlloca(outPO + " = alloca ptr")
+        lSomeO = cg.nextLbl("ofmt_some")
+        lNilO = cg.nextLbl("ofmt_nil")
+        lEndO = cg.nextLbl("ofmt_end")
+        cg.emit("br i1 " + hasO + ", label %" + lSomeO + ", label %" + lNilO)
+        cg.body.append(lSomeO + ":\n")
+        unpO = cg.emitUnpackUnion(av, atInnerO)
+        fmtSomeO = cgmcEmitFmtWithSpec(cg, unpO, atInnerO, spec)
+        cg.emit("store ptr " + fmtSomeO + ", ptr " + outPO)
+        cg.emit("br label %" + lEndO)
+        cg.body.append(lNilO + ":\n")
+        spPtrO = cg.internStr(spec)
+        nilPtrO = cg.internStr("nil")
+        fmtNilO = cg.nextTmp()
+        cg.emit(fmtNilO + " = call ptr @up_format_spec_str(ptr " + nilPtrO + ", ptr " + spPtrO + ")")
+        cg.emit("store ptr " + fmtNilO + ", ptr " + outPO)
+        cg.emit("br label %" + lEndO)
+        cg.body.append(lEndO + ":\n")
+        rO = cg.nextTmp()
+        cg.emit(rO + " = load ptr, ptr " + outPO)
+        cg.lastType = "str"
+        return rO
+    }
     r = cg.nextTmp()
     if spec == "x" {
         cg.emit(r + " = call ptr @up_format_int_hex(i64 " + av + ", i1 false)")

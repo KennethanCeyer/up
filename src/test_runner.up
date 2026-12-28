@@ -40,19 +40,6 @@ func trWalkDir(dir: str, out: List<str>) {
     }
 }
 
-func trStrLess(a: str, b: str) -> bool {
-    na = len(a)
-    nb = len(b)
-    n = na
-    if nb < n { n = nb }
-    for i in range(n) {
-        ba = a.byteAt(i)
-        bb = b.byteAt(i)
-        if ba != bb { return ba < bb }
-    }
-    return na < nb
-}
-
 func trDiscoverFiles(targets: List<str>) -> List<str> {
     out = List<str>()
     if len(targets) == 0 {
@@ -61,7 +48,7 @@ func trDiscoverFiles(targets: List<str>) -> List<str> {
     for i in range(len(targets)) {
         t = targets[i].replace("\\", "/")
         while len(t) > 1 && t.endsWith("/") {
-            t = t.readN(0, len(t) - 1).toStr()
+            t = t.slice(0, len(t) - 1)
         }
         if t.endsWith(".up") && file.exists(t) {
             out.push(t)
@@ -72,21 +59,11 @@ func trDiscoverFiles(targets: List<str>) -> List<str> {
         }
     }
     # Deterministic lexicographical sort across platforms
-    si = 1
-    while si < len(out) {
-        cur = out[si]
-        sj = si - 1
-        while sj >= 0 && trStrLess(cur, out[sj]) {
-            out[sj + 1] = out[sj]
-            sj -= 1
-        }
-        out[sj + 1] = cur
-        si += 1
-    }
+    out.sort()
     return out
 }
 
-func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, noCache: bool, envSig: str) -> str {
+func trBuildFile(filePath: str, filterS: str, optLevel: str, cov: bool, noCache: bool, envSig: str) -> str {
     raw = file.readAll(filePath)
     rawLines = trCountLines(raw)
     toks = lexFile(raw, filePath)
@@ -169,8 +146,40 @@ func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, no
             return "ERR|" + filePath + "|compile failed"
         }
     }
+    return "BIN|" + hitFlag + "|" + filePath + "|" + binPath
+}
+
+func trStrLess(a: str, b: str) -> bool {
+    return a < b
+}
+
+func trBuildAndRunFile(filePath: str, filterS: str, optLevel: str, cov: bool, noCache: bool, envSig: str) -> str {
+    spec = trBuildFile(filePath, filterS, optLevel, cov, noCache, envSig)
+    return trRunBuiltSpec(spec)
+}
+
+func trRunBuiltSpec(spec: str) -> str {
+    if spec == "" || spec.startsWith("ERR|") { return spec }
+    if !spec.startsWith("BIN|") { return spec }
+    p1 = spec.indexOf("|", 4)
+    if p1 < 0 { return spec }
+    hitFlag = spec.slice(4, p1)
+    p2 = spec.indexOf("|", p1 + 1)
+    if p2 < 0 { return spec }
+    filePath = spec.slice(p1 + 1, p2)
+    binPath = spec.slice(p2 + 1, len(spec))
     res = process.run([binPath], "", "", 0)
     out = res.stdout()
+    code = res.code()
+    errS = res.stderr().trim()
+    if !out.contains("UP_TEST_DONE") && (code != 0 || errS != "") {
+        detail = "exit=" + str(code)
+        if errS != "" {
+            if len(errS) > 240 { errS = errS.slice(0, 240) + "..." }
+            detail = detail + ", stderr=" + errS.replace("\n", " ")
+        }
+        return "HIT|" + hitFlag + "|" + filePath + "\nUP_TEST_ABORT|" + detail + "\n" + out
+    }
     return "HIT|" + hitFlag + "|" + filePath + "\n" + out
 }
 
@@ -188,7 +197,7 @@ func trCanonCovPath(raw: str, cwdNorm: str) -> str {
         }
     }
     while s.startsWith("./") {
-        s = s.readN(2, len(s) - 2).toStr()
+        s = s.slice(2, len(s))
     }
     return s
 }
@@ -243,7 +252,7 @@ func trRunSuiteFull(
     t0 = clockMs()
     cwdNorm = os.cwd().replace("\\", "/")
     while len(cwdNorm) > 1 && cwdNorm.endsWith("/") {
-        cwdNorm = cwdNorm.readN(0, len(cwdNorm) - 1).toStr()
+        cwdNorm = cwdNorm.slice(0, len(cwdNorm) - 1)
     }
     files = trDiscoverFiles(targets)
     if len(files) == 0 {
@@ -265,29 +274,43 @@ func trRunSuiteFull(
         }
     }
 
-    # Execute test files concurrently in parallel batches using native `up` / `down` flows
+    # Execute test files in two clean phases per batch (parallel compile, then parallel run)
+    # so no child fork/CreateProcess overlaps with an open executable write handle (zero ETXTBSY / sharing races).
     outputs = List<str>()
     i = 0
     n = len(files)
     while i < n {
         if i + 3 < n {
-            f1 = up trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache, envSig)
-            f2 = up trBuildAndRunFile(files[i + 1], filterS, optLevel, cov, noCache, envSig)
-            f3 = up trBuildAndRunFile(files[i + 2], filterS, optLevel, cov, noCache, envSig)
-            f4 = up trBuildAndRunFile(files[i + 3], filterS, optLevel, cov, noCache, envSig)
-            outputs.push(down f1)
-            outputs.push(down f2)
-            outputs.push(down f3)
-            outputs.push(down f4)
+            b1 = up trBuildFile(files[i], filterS, optLevel, cov, noCache, envSig)
+            b2 = up trBuildFile(files[i + 1], filterS, optLevel, cov, noCache, envSig)
+            b3 = up trBuildFile(files[i + 2], filterS, optLevel, cov, noCache, envSig)
+            b4 = up trBuildFile(files[i + 3], filterS, optLevel, cov, noCache, envSig)
+            s1 = down b1
+            s2 = down b2
+            s3 = down b3
+            s4 = down b4
+            r1 = up trRunBuiltSpec(s1)
+            r2 = up trRunBuiltSpec(s2)
+            r3 = up trRunBuiltSpec(s3)
+            r4 = up trRunBuiltSpec(s4)
+            outputs.push(down r1)
+            outputs.push(down r2)
+            outputs.push(down r3)
+            outputs.push(down r4)
             i += 4
         } else if i + 1 < n {
-            f1 = up trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache, envSig)
-            f2 = up trBuildAndRunFile(files[i + 1], filterS, optLevel, cov, noCache, envSig)
-            outputs.push(down f1)
-            outputs.push(down f2)
+            b1 = up trBuildFile(files[i], filterS, optLevel, cov, noCache, envSig)
+            b2 = up trBuildFile(files[i + 1], filterS, optLevel, cov, noCache, envSig)
+            s1 = down b1
+            s2 = down b2
+            r1 = up trRunBuiltSpec(s1)
+            r2 = up trRunBuiltSpec(s2)
+            outputs.push(down r1)
+            outputs.push(down r2)
             i += 2
         } else {
-            outputs.push(trBuildAndRunFile(files[i], filterS, optLevel, cov, noCache, envSig))
+            s1 = trBuildFile(files[i], filterS, optLevel, cov, noCache, envSig)
+            outputs.push(trRunBuiltSpec(s1))
             i += 1
         }
     }
@@ -306,11 +329,16 @@ func trRunSuiteFull(
         curFile = files[idx]
         lines = outputs[idx].split("\n")
         sawDone = false
+        abortInfo = ""
         for j in range(len(lines)) {
             ln = lines[j].trim()
             if ln == "" { continue }
             if ln == "UP_TEST_DONE" {
                 sawDone = true
+                continue
+            }
+            if ln.startsWith("UP_TEST_ABORT|") {
+                abortInfo = ln.slice(14, len(ln))
                 continue
             }
             if ln.startsWith("HIT|1|") {
@@ -367,7 +395,11 @@ func trRunSuiteFull(
             }
         }
         if outputs[idx] != "" && !sawDone && !outputs[idx].startsWith("ERR|") {
-            print("FAIL  test binary aborted unexpectedly (" + curFile + ")")
+            if abortInfo != "" {
+                print("FAIL  test binary aborted unexpectedly (" + curFile + ": " + abortInfo + ")")
+            } else {
+                print("FAIL  test binary aborted unexpectedly (" + curFile + ")")
+            }
             failed += 1
         }
     }

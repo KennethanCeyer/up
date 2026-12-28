@@ -343,22 +343,22 @@ func llvmLldCandidates() -> List<str> {
     return llvmLldCandidatesFor(llvmHostOs())
 }
 
-# Global atomic status slots:
-# 200: 1 once initialized
-# 201: 1 if in-process libLLVM is loaded
-# 202: 1 if in-process LLD (`up_lld_link`) is loaded
-# 203: 1 if X86 target initialized
-# 204: 1 if AArch64 target initialized
-# 205: 1 if WebAssembly target initialized
+# Module-level typed backend initialization state (no raw c.setGlobal magic slots)
+var _llvmInitDone = false
+var _llvmLoaded = false
+var _lldLoaded = false
+var _llvmX86Init = false
+var _llvmArmInit = false
+var _llvmWasmInit = false
 
 func llvmResetBackendState() -> nil {
-    c.setGlobal(200, c.null())
-    c.setGlobal(201, c.null())
-    c.setGlobal(202, c.null())
+    _llvmInitDone = false
+    _llvmLoaded = false
+    _lldLoaded = false
 }
 
 func llvmEnsureTargetInit(target: str) -> nil {
-    if c.getGlobal(201).addr() != 1 { return }
+    if !_llvmLoaded { return }
     lo = target.toLower()
     needX86 = false
     needArm = false
@@ -386,7 +386,7 @@ func llvmEnsureTargetInit(target: str) -> nil {
             needWasm = true
         }
     }
-    if needX86 && c.getGlobal(203).addr() == 0 {
+    if needX86 && !_llvmX86Init {
         if c.hasSym("__up_llvm__", "LLVMInitializeX86TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeX86AsmPrinter") {
             llvmInitX86TargetInfo()
             llvmInitX86Target()
@@ -396,9 +396,9 @@ func llvmEnsureTargetInit(target: str) -> nil {
                 llvmInitX86AsmParser()
             }
         }
-        c.setGlobal(203, c.null().offset(1))
+        _llvmX86Init = true
     }
-    if needArm && c.getGlobal(204).addr() == 0 {
+    if needArm && !_llvmArmInit {
         if c.hasSym("__up_llvm__", "LLVMInitializeAArch64TargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeAArch64AsmPrinter") {
             llvmInitAArch64TargetInfo()
             llvmInitAArch64Target()
@@ -408,9 +408,9 @@ func llvmEnsureTargetInit(target: str) -> nil {
                 llvmInitAArch64AsmParser()
             }
         }
-        c.setGlobal(204, c.null().offset(1))
+        _llvmArmInit = true
     }
-    if needWasm && c.getGlobal(205).addr() == 0 {
+    if needWasm && !_llvmWasmInit {
         if c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyTargetInfo") && c.hasSym("__up_llvm__", "LLVMInitializeWebAssemblyAsmPrinter") {
             llvmInitWasmTargetInfo()
             llvmInitWasmTarget()
@@ -420,15 +420,15 @@ func llvmEnsureTargetInit(target: str) -> nil {
                 llvmInitWasmAsmParser()
             }
         }
-        c.setGlobal(205, c.null().offset(1))
+        _llvmWasmInit = true
     }
 }
 
 func llvmBackendInit() -> bool {
-    if c.getGlobal(200).addr() == 1 {
-        return c.getGlobal(201).addr() == 1
+    if _llvmInitDone {
+        return _llvmLoaded
     }
-    c.setGlobal(200, c.null().offset(1))
+    _llvmInitDone = true
 
     # Respect explicit external driver mode
     mode = os.env("UP_BACKEND").toLower()
@@ -465,15 +465,15 @@ func llvmBackendInit() -> bool {
         _ = llvmGlibcMallopt(-8, 2)
     }
 
-    c.setGlobal(201, c.null().offset(1))
+    _llvmLoaded = true
 
     # Probe & register in-process LLD (`up_lld_link`) directly from the loaded library first
     if c.hasSym("__up_llvm__", "up_lld_link") {
         if c.hasLib("@reg:__up_lld__=" + foundCand) && c.hasSym("__up_lld__", "up_lld_link") {
-            c.setGlobal(202, c.null().offset(1))
+            _lldLoaded = true
         }
     }
-    if c.getGlobal(202).addr() == 0 {
+    if !_lldLoaded {
         lcands = llvmLldCandidates()
         for i in range(len(lcands)) {
             lc = lcands[i]
@@ -481,7 +481,7 @@ func llvmBackendInit() -> bool {
                 continue
             }
             if c.hasLib("@reg:__up_lld__=" + lc) && c.hasSym("__up_lld__", "up_lld_link") {
-                c.setGlobal(202, c.null().offset(1))
+                _lldLoaded = true
                 break
             }
         }
@@ -496,7 +496,13 @@ func llvmHasEmbeddedCodegen() -> bool {
 
 func llvmHasInprocLld() -> bool {
     _ = llvmBackendInit()
-    return c.getGlobal(202).addr() == 1
+    return _lldLoaded
+}
+
+func llvmSetInprocLldForTest(v: bool) -> bool {
+    prev = _lldLoaded
+    _lldLoaded = v
+    return prev
 }
 
 func llvmHasThinLto() -> bool {
@@ -506,7 +512,7 @@ func llvmHasThinLto() -> bool {
 
 func llvmBackendMode() -> str {
     hasLlvm = llvmBackendInit()
-    hasLld = c.getGlobal(202).addr() == 1
+    hasLld = _lldLoaded
     if hasLlvm && hasLld { return "embedded" }
     if hasLlvm { return "embedded-llvm" }
     return "driver"

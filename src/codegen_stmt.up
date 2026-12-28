@@ -275,7 +275,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
                 cgsPromoteTaggedUnionPayload(cg, rv, gt, rscG)
             }
             cg.emit("store " + cg.llvmTy(gt) + " " + rv + ", ptr " + gSym)
-            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
+            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) && !cg.isOptPrim(gt) {
                 ghp = "@__up_g_" + vname + "_has"
                 if rt == "nil" { cg.emit("store i1 false, ptr " + ghp) }
                 else if rvOptHas != "" { cg.emit("store i1 " + rvOptHas + ", ptr " + ghp) }
@@ -345,7 +345,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
             ekC = cg.elemKind(vt)
             rv = cg.coerceToType(rv, rt, vt)
             eltC = cg.llvmTy(vt)
-            isOptPrimC = vt.endsWith("?") && cg.isPrimTy(cg.stripOpt(vt))
+            isOptPrimC = vt.endsWith("?") && cg.isPrimTy(cg.stripOpt(vt)) && !cg.isOptPrim(vt)
             isMultiC = eltC != "i64" && eltC != "double" && eltC != "ptr" && eltC != "i1" && eltC != "i8"
             ch = cg.nextTmp()
             if isMultiC {
@@ -405,7 +405,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
             vtC = cg.varTypes[vname]
             rv = cg.coerceToType(rv, rt, vtC)
             eltC2 = cg.llvmTy(vtC)
-            isOptPrimC2 = vtC.endsWith("?") && cg.isPrimTy(cg.stripOpt(vtC))
+            isOptPrimC2 = vtC.endsWith("?") && cg.isPrimTy(cg.stripOpt(vtC)) && !cg.isOptPrim(vtC)
             isMultiC2 = eltC2 != "i64" && eltC2 != "double" && eltC2 != "ptr" && eltC2 != "i1" && eltC2 != "i8"
             ch = cg.nextTmp()
             cg.emit(ch + " = load i64, ptr " + cg.varCellHandles[vname])
@@ -522,7 +522,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
             } else if rhsLn.kind == NodeKind.ListLit && cg.isHoistableListType(vt) {
                 cg.localConstListLen[vname] = str(len(rhsLn.kids))
             }
-            if vt.endsWith("?") && cg.isPrimTy(cg.stripOpt(vt)) {
+            if vt.endsWith("?") && cg.isPrimTy(cg.stripOpt(vt)) && !cg.isOptPrim(vt) {
                 hp = cg.nextTmp()
                 cg.emitAlloca(hp + " = alloca i1")
                 cg.varOptHasPtrs[vname] = hp
@@ -704,7 +704,7 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 rvF = cg.nextTmp()
                 cg.emit(rvF + " = call ptr @up_str_overwrite(ptr " + oldStrF + ", ptr " + rv + ", i32 " + osc + ", i1 " + rshF + ")")
                 cg.emit("store ptr " + rvF + ", ptr " + gep + ", " + ftb)
-            } else if cg.stripOpt(ft) == "bool" {
+            } else if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
                 b8 = cg.nextTmp()
                 cg.emit(b8 + " = zext i1 " + rv + " to i8")
                 cg.emit("store i8 " + b8 + ", ptr " + gep + ", " + ftb)
@@ -791,6 +791,14 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
             k64 = cg.toI64(idx, kt)
             mkt = cg.tc.mapKeyType(ct)
             mvt = cg.mapValTy(ct)
+            if cg.llvmTy(mvt) == "{ i8, i64 }" {
+                if cg.isHeapHandle(mkt) {
+                    cg.emitMarkSharedOrMove(n.b, k64)
+                }
+                mvT = cg.coerceToType(val, vt, mvt)
+                cg.emit("call i64 @up_gmap_set_tagged(i64 " + cont + ", i64 " + k64 + ", { i8, i64 } " + mvT + ")")
+                return true
+            }
             mvVal = val
             if n.i1 != TokKind.Assign {
                 cur64 = cg.nextTmp()
@@ -832,8 +840,10 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                         cg.emit("call void @up_str_promote(ptr " + val + ", i32 " + lscU + ")")
                     }
                     avW = cg.emitPackUnion(val, vt, et)
+                } else if cg.isOptPrim(et) {
+                    avW = cg.coerceToType(val, vt, et)
                 }
-                if cg.tc.isTaggedUnion(et) {
+                if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
                     cg.emit("call ptr @memset(ptr " + epW + ", i32 0, i64 16)")
                 }
                 cg.emit("store " + eltA + " " + avW + ", ptr " + epW)
@@ -1001,12 +1011,28 @@ func cgsEmitMatchStmt(cg: Codegen, n: Node) -> nil {
                             cg.emit(cm + " = icmp eq i32 " + sc + ", 0")
                         }
                     } else if upIsFloatType(stNorm) {
-                        cg.emit(cm + " = fcmp oeq double " + sv + ", " + pv)
+                        svF = sv
+                        if cg.isOptPrim(st) { svF = cg.coerceToLlvm(sv, st, "double") }
+                        feqM = cg.nextTmp()
+                        cg.emit(feqM + " = fcmp oeq double " + svF + ", " + pv)
+                        if cg.isOptPrim(st) {
+                            nnM = cg.emitIsNonNil(sv, "{ i8, i64 }")
+                            cg.emit(cm + " = and i1 " + nnM + ", " + feqM)
+                        } else {
+                            cm = feqM
+                        }
                     } else {
                         svC = sv
                         if stIsOpt { svC = cg.coerceToLlvm(sv, st, cg.llvmTy(stNorm)) }
                         pvC = cg.coerceToLlvm(pv, cg.lastType, cg.llvmTy(stNorm))
-                        cg.emit(cm + " = icmp eq " + cg.llvmTy(stNorm) + " " + svC + ", " + pvC)
+                        if cg.isOptPrim(st) {
+                            nnM2 = cg.emitIsNonNil(sv, "{ i8, i64 }")
+                            ieqM = cg.nextTmp()
+                            cg.emit(ieqM + " = icmp eq " + cg.llvmTy(stNorm) + " " + svC + ", " + pvC)
+                            cg.emit(cm + " = and i1 " + nnM2 + ", " + ieqM)
+                        } else {
+                            cg.emit(cm + " = icmp eq " + cg.llvmTy(stNorm) + " " + svC + ", " + pvC)
+                        }
                     }
                 }
                 if k == 0 {
@@ -1711,10 +1737,16 @@ func cgsEmitForGenericLoop(
         kval = cg.fromI64(kraw, iterMapKeyT)
         if n.s2 != "" {
             cg.emit("store " + cg.llvmTy(iterMapKeyT) + " " + kval + ", ptr " + cg.varPtrs[n.s2])
-            vraw = cg.nextTmp()
-            cg.emit(vraw + " = call i64 @up_gmap_get(i64 " + iterMapH + ", i64 " + kraw + ")")
-            vval = cg.fromI64(vraw, iterElemT)
-            cg.emit("store " + cg.llvmTy(iterElemT) + " " + vval + ", ptr " + vp)
+            if cg.llvmTy(iterElemT) == "{ i8, i64 }" {
+                vval = cg.nextTmp()
+                cg.emit(vval + " = call { i8, i64 } @up_gmap_get_tagged(i64 " + iterMapH + ", i64 " + kraw + ")")
+                cg.emit("store { i8, i64 } " + vval + ", ptr " + vp)
+            } else {
+                vraw = cg.nextTmp()
+                cg.emit(vraw + " = call i64 @up_gmap_get(i64 " + iterMapH + ", i64 " + kraw + ")")
+                vval = cg.fromI64(vraw, iterElemT)
+                cg.emit("store " + cg.llvmTy(iterElemT) + " " + vval + ", ptr " + vp)
+            }
         } else {
             cg.emit("store " + cg.llvmTy(iterMapKeyT) + " " + kval + ", ptr " + vp)
         }
@@ -2361,7 +2393,7 @@ func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
                     gep = cg.nextTmp()
                     cg.emit(gep + " = getelementptr %struct." + tcls + ", ptr " + pay + ", i32 0, i32 " + str(i))
                     val = ""
-                    if cg.stripOpt(et) == "bool" {
+                    if !cg.isOptPrim(et) && cg.stripOpt(et) == "bool" {
                         b8 = cg.nextTmp()
                         val = cg.nextTmp()
                         cg.emit(b8 + " = load i8, ptr " + gep + ", !tbaa !16")
@@ -2449,7 +2481,7 @@ func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
                             valM = rvSM
                         }
                         cg.emit("store " + cg.llvmTy(gtM) + " " + valM + ", ptr " + gSymM)
-                        if gtM.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtM)) {
+                        if gtM.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtM)) && !cg.isOptPrim(gtM) {
                             ghpM = "@__up_g_" + vname + "_has"
                             if et == "nil" { cg.emit("store i1 false, ptr " + ghpM) }
                             else if !et.endsWith("?") { cg.emit("store i1 true, ptr " + ghpM) }
@@ -2684,7 +2716,24 @@ func cgsEmitStmt(cg: Codegen, id: int) -> nil {
         cg.emitScopedBlock(id)
         return
     }
-    if n.kind == NodeKind.PassStmt || n.kind == NodeKind.EnumDecl || n.kind == NodeKind.NoErrStmt { return }
+    if n.kind == NodeKind.PassStmt || n.kind == NodeKind.EnumDecl { return }
+    if n.kind == NodeKind.NoErrStmt {
+        if n.a >= 0 {
+            cvNo = cg.emitExpr(n.a)
+            ctNo = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+            if ctNo == "bool" {
+                lNoOk = cg.nextLbl("noerr_ok")
+                lNoFail = cg.nextLbl("noerr_fail")
+                cg.emit("br i1 " + cvNo + ", label %" + lNoOk + ", label %" + lNoFail)
+                cg.body.append(lNoFail + ":\n")
+                msNo = cg.internStr("no " + n.s1 + " guarantee violated")
+                cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + msNo + ", i32 " + str(n.line) + ", i32 1)")
+                if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+                cg.body.append(lNoOk + ":\n")
+            }
+        }
+        return
+    }
     if n.kind == NodeKind.VarAssign {
         if !cgsEmitVarAssignFast(cg, n) { cgsEmitVarAssignNormal(cg, n) }
         return

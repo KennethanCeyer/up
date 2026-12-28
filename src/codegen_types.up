@@ -135,7 +135,7 @@ func cgtIsSimpleFieldInit(cg: Codegen, cn: Node, initId: int)  -> bool {
         if lhs.kind != NodeKind.Ident || lhs.s1 != "this" { return false }
         if seenFields.has(st.s1) { return false }
         seenFields[st.s1] = 1
-        if cg.tc.isTaggedUnion(cg.fieldTy(cn.s1, st.s1)) { return false }
+        if cg.tc.isTaggedUnion(cg.fieldTy(cn.s1, st.s1)) || cg.isOptPrim(cg.fieldTy(cn.s1, st.s1)) { return false }
         rn = cg.p.nodes[st.b]
         if rn.kind == NodeKind.IntLit || rn.kind == NodeKind.FloatLit || rn.kind == NodeKind.BoolLit || rn.kind == NodeKind.StrLit || rn.kind == NodeKind.NilLit {
             continue
@@ -1080,7 +1080,7 @@ func cgtApplyNarrowOne(cg: Codegen, vname: str, tgtTy: str, savedVars: List<str>
     if curT == tgtTy { return }
     curB = cg.stripOpt(cg.tc.stripFrozen(curT))
     tgtB = cg.stripOpt(cg.tc.stripFrozen(tgtTy))
-    if cg.tc.isTaggedUnion(curB) && cg.tc.unionMemberIdx(curB, tgtB) >= 0 {
+    if (cg.tc.isTaggedUnion(curB) && cg.tc.unionMemberIdx(curB, tgtB) >= 0) || (cg.isOptPrim(curT) && !cg.isOptPrim(tgtTy)) {
         prevPtr = cg.varPtrs[vname]
         savedVars.push(vname)
         savedTys.push(curT)
@@ -1215,6 +1215,23 @@ func cgtEmitPackUnion(cg: Codegen, val: str, srcTy: str, dstUnionTy: str)  -> st
     sb = cg.stripOpt(cg.tc.stripFrozen(srcTy))
     if sb == ub { return val }
     if srcTy == "nil" { return "{ i8 -1, i64 0 }" }
+    if cg.isOptPrim(srcTy) {
+        tagIdxOp = cg.tc.unionMemberIdx(ub, sb)
+        if tagIdxOp < 0 { tagIdxOp = 0 }
+        opTag = cg.nextTmp()
+        opPay = cg.nextTmp()
+        opIsNil = cg.nextTmp()
+        opNewTag = cg.nextTmp()
+        opU0 = cg.nextTmp()
+        opU1 = cg.nextTmp()
+        cg.emit(opTag + " = extractvalue { i8, i64 } " + val + ", 0")
+        cg.emit(opPay + " = extractvalue { i8, i64 } " + val + ", 1")
+        cg.emit(opIsNil + " = icmp eq i8 " + opTag + ", -1")
+        cg.emit(opNewTag + " = select i1 " + opIsNil + ", i8 -1, i8 " + str(tagIdxOp))
+        cg.emit(opU0 + " = insertvalue { i8, i64 } zeroinitializer, i8 " + opNewTag + ", 0")
+        cg.emit(opU1 + " = insertvalue { i8, i64 } " + opU0 + ", i64 " + opPay + ", 1")
+        return opU1
+    }
     if cg.tc.isTaggedUnion(sb) {
         srcParts = cg.tc.unionParts(sb)
         sTag = cg.nextTmp()
@@ -1293,9 +1310,101 @@ func cgtEmitUnpackUnion(cg: Codegen, uval: str, memberTy: str)  -> str {
 }
 
 
+func cgtEmitPackOptPrim(cg: Codegen, val: str, srcTy: str, dstTy: str) -> str {
+    if srcTy == "nil" { return "{ i8 -1, i64 0 }" }
+    dstBase = cg.stripOpt(cg.tc.stripFrozen(dstTy))
+    srcBase = cg.stripOpt(cg.tc.stripFrozen(srcTy))
+    if cg.isOptPrim(srcTy) {
+        if upIsFloatType(dstBase) && upIsIntType(srcBase) {
+            opT = cg.nextTmp()
+            opP = cg.nextTmp()
+            cg.emit(opT + " = extractvalue { i8, i64 } " + val + ", 0")
+            cg.emit(opP + " = extractvalue { i8, i64 } " + val + ", 1")
+            opF = cg.nextTmp()
+            if upIsUnsigned64(srcBase) { cg.emit(opF + " = uitofp i64 " + opP + " to double") }
+            else { cg.emit(opF + " = sitofp i64 " + opP + " to double") }
+            opFb = cg.nextTmp()
+            cg.emit(opFb + " = bitcast double " + opF + " to i64")
+            opN = cg.nextTmp()
+            opSel = cg.nextTmp()
+            op0 = cg.nextTmp()
+            op1 = cg.nextTmp()
+            cg.emit(opN + " = icmp eq i8 " + opT + ", -1")
+            cg.emit(opSel + " = select i1 " + opN + ", i64 0, i64 " + opFb)
+            cg.emit(op0 + " = insertvalue { i8, i64 } zeroinitializer, i8 " + opT + ", 0")
+            cg.emit(op1 + " = insertvalue { i8, i64 } " + op0 + ", i64 " + opSel + ", 1")
+            return op1
+        }
+        return val
+    }
+    if cg.tc.isTaggedUnion(srcBase) {
+        uTag = cg.nextTmp()
+        uPay = cg.nextTmp()
+        mIdx = cg.tc.unionMemberIdx(srcBase, dstBase)
+        cg.emit(uTag + " = extractvalue { i8, i64 } " + val + ", 0")
+        cg.emit(uPay + " = extractvalue { i8, i64 } " + val + ", 1")
+        if mIdx < 0 { return "{ i8 -1, i64 0 }" }
+        okU = cg.nextTmp()
+        ntU = cg.nextTmp()
+        npU = cg.nextTmp()
+        u0 = cg.nextTmp()
+        u1 = cg.nextTmp()
+        cg.emit(okU + " = icmp eq i8 " + uTag + ", " + str(mIdx))
+        cg.emit(ntU + " = select i1 " + okU + ", i8 0, i8 -1")
+        cg.emit(npU + " = select i1 " + okU + ", i64 " + uPay + ", i64 0")
+        cg.emit(u0 + " = insertvalue { i8, i64 } zeroinitializer, i8 " + ntU + ", 0")
+        cg.emit(u1 + " = insertvalue { i8, i64 } " + u0 + ", i64 " + npU + ", 1")
+        return u1
+    }
+    curV = val
+    curL = cg.llvmTy(srcTy)
+    if upIsFloatType(dstBase) && curL == "i64" {
+        if upIsUnsigned64(srcBase) {
+            rfU = cg.nextTmp()
+            cg.emit(rfU + " = uitofp i64 " + curV + " to double")
+            curV = rfU
+        } else {
+            curV = cg.coerceFloat(curV, "int")
+        }
+        curL = "double"
+    }
+    pay = curV
+    if curL == "double" {
+        pay = cg.nextTmp()
+        cg.emit(pay + " = bitcast double " + curV + " to i64")
+    } else if curL == "i1" {
+        pay = cg.nextTmp()
+        cg.emit(pay + " = zext i1 " + curV + " to i64")
+    } else if curL == "ptr" {
+        pay = cg.nextTmp()
+        cg.emit(pay + " = ptrtoint ptr " + curV + " to i64")
+    }
+    o0 = cg.nextTmp()
+    o1 = cg.nextTmp()
+    cg.emit(o0 + " = insertvalue { i8, i64 } zeroinitializer, i8 0, 0")
+    cg.emit(o1 + " = insertvalue { i8, i64 } " + o0 + ", i64 " + pay + ", 1")
+    return o1
+}
+
+func cgtEmitPackOptPrimCond(cg: Codegen, rawVal: str, rawBaseTy: str, okI1: str, dstTy: str) -> str {
+    if okI1 == "false" { return "{ i8 -1, i64 0 }" }
+    packed = cgtEmitPackOptPrim(cg, rawVal, rawBaseTy, dstTy)
+    if okI1 == "true" { return packed }
+    sel = cg.nextTmp()
+    cg.emit(sel + " = select i1 " + okI1 + ", { i8, i64 } " + packed + ", { i8, i64 } { i8 -1, i64 0 }")
+    return sel
+}
+
 func cgtCoerceToType(cg: Codegen, val: str, srcTy: str, dstTy: str)  -> str {
     if cg.tc.isTaggedUnion(dstTy) {
         return cg.emitPackUnion(val, srcTy, dstTy)
+    }
+    if cg.isOptPrim(dstTy) {
+        return cgtEmitPackOptPrim(cg, val, srcTy, dstTy)
+    }
+    if cg.isOptPrim(srcTy) {
+        unp = cg.emitUnpackUnion(val, cg.stripOpt(cg.tc.stripFrozen(srcTy)))
+        return cg.coerceToLlvm(unp, cg.stripOpt(cg.tc.stripFrozen(srcTy)), cg.llvmTy(dstTy))
     }
     return cg.coerceToLlvm(val, srcTy, cg.llvmTy(dstTy))
 }
@@ -1304,6 +1413,14 @@ func cgtCoerceToType(cg: Codegen, val: str, srcTy: str, dstTy: str)  -> str {
 func cgtCoerceToLlvm(cg: Codegen, val: str, srcTy: str, dstLlvm: str)  -> str {
     if srcTy == "nil" { return cg.nullValForLlvm(dstLlvm) }
     srcLlvm = cg.llvmTy(srcTy)
+    if cg.isOptPrim(srcTy) && dstLlvm != "{ i8, i64 }" {
+        sbO = cg.stripOpt(cg.tc.stripFrozen(srcTy))
+        unpO = cg.emitUnpackUnion(val, sbO)
+        return cg.coerceToLlvm(unpO, sbO, dstLlvm)
+    }
+    if dstLlvm == "{ i8, i64 }" && srcLlvm != "{ i8, i64 }" {
+        return cgtEmitPackOptPrim(cg, val, srcTy, cg.tc.makeOpt(cg.stripOpt(cg.tc.stripFrozen(srcTy))))
+    }
     if dstLlvm == "ptr" && srcLlvm == "%UpSpan" {
         rs = cg.nextTmp()
         cg.emit(rs + " = call ptr @up_span_to_str(%UpSpan " + val + ")")
@@ -1524,6 +1641,7 @@ func cgtCCallbackProto(cg: Codegen, fid: int)  -> str {
 
 
 func cgtStorageTy(cg: Codegen, t: str)  -> str {
+    if cg.isOptPrim(t) { return "{ i8, i64 }" }
     if cg.stripOpt(t) == "bool" { return "i8" }
     if cg.isWasmArenaCls(t) { return "ptr" }
     return cg.llvmTy(t)
@@ -1854,3 +1972,204 @@ fin:
 ```)
 }
 
+
+func cgtMangleEqKey(t: str) -> str {
+    sb = StrBuf()
+    for i in range(len(t)) {
+        b = t.byteAt(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+            sb.appendByte(byte(b))
+        } else if b == 60 { sb.append("_L_") }
+        else if b == 62 { sb.append("_R_") }
+        else if b == 44 { sb.append("_C_") }
+        else if b == 63 { sb.append("_Q_") }
+        else if b == 124 { sb.append("_U_") }
+        else if b == 91 { sb.append("_B_") }
+        else if b == 93 { sb.append("_E_") }
+        else if b == 40 { sb.append("_P_") }
+        else if b == 41 { sb.append("_K_") }
+        else if b == 32 { sb.append("") }
+        else { sb.append("_" + str(b) + "_") }
+    }
+    return sb.str()
+}
+
+func cgtNeedsDeepCollEq(cg: Codegen, collTy: str) -> bool {
+    b = cg.stripOpt(cg.tc.stripFrozen(collTy))
+    if b.startsWith("List<") || b.startsWith("Array[") {
+        et = cg.listElemTy(b)
+        eb = cg.stripOpt(cg.tc.stripFrozen(et))
+        if eb.startsWith("List<") || eb.startsWith("Array[") || eb.startsWith("Map<") || eb.startsWith("Set<") || eb == "Bytes" || eb == "StrSpan" || cg.tc.isTupleType(eb) || cg.tc.isTaggedUnion(eb) || cg.isOptPrim(et) {
+            return true
+        }
+        return false
+    }
+    if b.startsWith("Map<") {
+        vt = cg.mapValTy(b)
+        vb = cg.stripOpt(cg.tc.stripFrozen(vt))
+        if upIsFloatType(vb) || vb.startsWith("List<") || vb.startsWith("Array[") || vb.startsWith("Map<") || vb.startsWith("Set<") || vb == "Bytes" || vb == "StrSpan" || cg.tc.isTupleType(vb) || cg.tc.isTaggedUnion(vb) || cg.isOptPrim(vt) {
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+func cgtEnsureElemEqPtrFn(cg: Codegen, elemTy: str) -> str {
+    k = "elem_ptr|" + elemTy
+    if cg.collEqEmitted.has(k) { return cg.collEqEmitted[k] }
+    fnName = "@up_eq_ep_" + cgtMangleEqKey(elemTy)
+    cg.collEqEmitted[k] = fnName
+    eb = cg.stripOpt(cg.tc.stripFrozen(elemTy))
+    elt = cg.llvmTy(elemTy)
+    ir = StrBuf()
+    ir.append("define internal i1 " + fnName + "(ptr %pa, ptr %pb) {\nentry:\n")
+    if elt == "{ i8, i64 }" {
+        ir.append("  %va = load { i8, i64 }, ptr %pa\n")
+        ir.append("  %vb = load { i8, i64 }, ptr %pb\n")
+        ir.append("  %ta = extractvalue { i8, i64 } %va, 0\n")
+        ir.append("  %tb = extractvalue { i8, i64 } %vb, 0\n")
+        ir.append("  %pa64 = extractvalue { i8, i64 } %va, 1\n")
+        ir.append("  %pb64 = extractvalue { i8, i64 } %vb, 1\n")
+        ir.append("  %teq = icmp eq i8 %ta, %tb\n")
+        ir.append("  br i1 %teq, label %same_tag, label %ret_f\nsame_tag:\n")
+        ir.append("  %is_nil = icmp eq i8 %ta, -1\n")
+        ir.append("  br i1 %is_nil, label %ret_t, label %chk_pay\nchk_pay:\n")
+        if cg.isOptPrim(elemTy) {
+            if upIsFloatType(eb) {
+                ir.append("  %fa = bitcast i64 %pa64 to double\n")
+                ir.append("  %fb = bitcast i64 %pb64 to double\n")
+                ir.append("  %feq = fcmp oeq double %fa, %fb\n")
+                ir.append("  ret i1 %feq\n")
+            } else {
+                ir.append("  %ieq = icmp eq i64 %pa64, %pb64\n")
+                ir.append("  ret i1 %ieq\n")
+            }
+        } else {
+            parts = cg.tc.unionParts(eb)
+            for pi in range(len(parts)) {
+                pt = cg.stripOpt(cg.tc.stripFrozen(parts[pi]))
+                ir.append("  %is_p" + str(pi) + " = icmp eq i8 %ta, " + str(pi) + "\n")
+                ir.append("  br i1 %is_p" + str(pi) + ", label %arm_" + str(pi) + ", label %nxt_" + str(pi) + "\n")
+                ir.append("arm_" + str(pi) + ":\n")
+                if cg.isStrLike(pt) {
+                    ir.append("  %sa" + str(pi) + " = inttoptr i64 %pa64 to ptr\n")
+                    ir.append("  %sb" + str(pi) + " = inttoptr i64 %pb64 to ptr\n")
+                    ir.append("  %sc" + str(pi) + " = call i32 @up_str_cmp(ptr %sa" + str(pi) + ", ptr %sb" + str(pi) + ")\n")
+                    ir.append("  %se" + str(pi) + " = icmp eq i32 %sc" + str(pi) + ", 0\n")
+                    ir.append("  ret i1 %se" + str(pi) + "\n")
+                } else if upIsFloatType(pt) {
+                    ir.append("  %fa" + str(pi) + " = bitcast i64 %pa64 to double\n")
+                    ir.append("  %fb" + str(pi) + " = bitcast i64 %pb64 to double\n")
+                    ir.append("  %fe" + str(pi) + " = fcmp oeq double %fa" + str(pi) + ", %fb" + str(pi) + "\n")
+                    ir.append("  ret i1 %fe" + str(pi) + "\n")
+                } else if pt.startsWith("List<") || pt.startsWith("Array[") || pt.startsWith("Map<") || pt.startsWith("Set<") {
+                    subFn = cgtEnsureCollEqFn(cg, pt)
+                    ir.append("  %ce" + str(pi) + " = call i1 " + subFn + "(i64 %pa64, i64 %pb64)\n")
+                    ir.append("  ret i1 %ce" + str(pi) + "\n")
+                } else if pt == "Bytes" {
+                    ir.append("  %be" + str(pi) + " = call i1 @up_bytes_equals(i64 %pa64, i64 %pb64)\n")
+                    ir.append("  ret i1 %be" + str(pi) + "\n")
+                } else {
+                    ir.append("  %pe" + str(pi) + " = icmp eq i64 %pa64, %pb64\n")
+                    ir.append("  ret i1 %pe" + str(pi) + "\n")
+                }
+                ir.append("nxt_" + str(pi) + ":\n")
+            }
+            ir.append("  %de = icmp eq i64 %pa64, %pb64\n  ret i1 %de\n")
+        }
+        ir.append("ret_t:\n  ret i1 true\nret_f:\n  ret i1 false\n}\n\n")
+    } else if eb == "StrSpan" {
+        ir.append("  %va = load %UpSpan, ptr %pa\n")
+        ir.append("  %vb = load %UpSpan, ptr %pb\n")
+        ir.append("  %sa = call ptr @up_span_to_str(%UpSpan %va)\n")
+        ir.append("  %sb = call ptr @up_span_to_str(%UpSpan %vb)\n")
+        ir.append("  %sc = call i32 @up_str_cmp(ptr %sa, ptr %sb)\n")
+        ir.append("  %eq = icmp eq i32 %sc, 0\n")
+        ir.append("  ret i1 %eq\n}\n\n")
+    } else if eb.startsWith("List<") || eb.startsWith("Array[") || eb.startsWith("Map<") || eb.startsWith("Set<") {
+        subFn = cgtEnsureCollEqFn(cg, eb)
+        ir.append("  %ha = load i64, ptr %pa\n")
+        ir.append("  %hb = load i64, ptr %pb\n")
+        ir.append("  %eq = call i1 " + subFn + "(i64 %ha, i64 %hb)\n")
+        ir.append("  ret i1 %eq\n}\n\n")
+    } else if eb == "Bytes" {
+        ir.append("  %ha = load i64, ptr %pa\n")
+        ir.append("  %hb = load i64, ptr %pb\n")
+        ir.append("  %eq = call i1 @up_bytes_equals(i64 %ha, i64 %hb)\n")
+        ir.append("  ret i1 %eq\n}\n\n")
+    } else if cg.tc.isTupleType(eb) && cg.tc.isHashableType(eb) {
+        tcls = cg.tc.resolveCls(eb)
+        ir.append("  %ha = load i64, ptr %pa\n")
+        ir.append("  %hb = load i64, ptr %pb\n")
+        ir.append("  %eq = call i1 @up_eq_" + tcls + "(i64 %ha, i64 %hb)\n")
+        ir.append("  ret i1 %eq\n}\n\n")
+    } else if upIsFloatType(eb) {
+        ir.append("  %fa = load double, ptr %pa\n")
+        ir.append("  %fb = load double, ptr %pb\n")
+        ir.append("  %eq = fcmp oeq double %fa, %fb\n")
+        ir.append("  ret i1 %eq\n}\n\n")
+    } else if cg.isStrLike(eb) {
+        ir.append("  %sa = load ptr, ptr %pa\n")
+        ir.append("  %sb = load ptr, ptr %pb\n")
+        ir.append("  %sc = call i32 @up_str_cmp(ptr %sa, ptr %sb)\n")
+        ir.append("  %eq = icmp eq i32 %sc, 0\n")
+        ir.append("  ret i1 %eq\n}\n\n")
+    } else {
+        ir.append("  %va = load i64, ptr %pa\n")
+        ir.append("  %vb = load i64, ptr %pb\n")
+        ir.append("  %eq = icmp eq i64 %va, %vb\n")
+        ir.append("  ret i1 %eq\n}\n\n")
+    }
+    cg.thunks.append(ir.str())
+    return fnName
+}
+
+func cgtEnsureCollEqFn(cg: Codegen, collTy: str) -> str {
+    b = cg.stripOpt(cg.tc.stripFrozen(collTy))
+    if b.startsWith("List<") || b.startsWith("Array[") {
+        if !cgtNeedsDeepCollEq(cg, b) {
+            if b == "List<float>" || b == "List<float64>" { return "@up_list_eq_f64" }
+            return "@up_list_eq"
+        }
+        k = "coll|" + b
+        if cg.collEqEmitted.has(k) { return cg.collEqEmitted[k] }
+        fnName = "@up_eq_coll_" + cgtMangleEqKey(b)
+        cg.collEqEmitted[k] = fnName
+        et = cg.listElemTy(b)
+        epFn = cgtEnsureElemEqPtrFn(cg, et)
+        cg.thunks.append("define internal i1 " + fnName + "(i64 %a, i64 %b) {\nentry:\n  %r = call i1 @up_list_eq_ptr_cb(i64 %a, i64 %b, ptr " + epFn + ")\n  ret i1 %r\n}\n\n")
+        return fnName
+    }
+    if b.startsWith("Set<") {
+        return "@up_gmap_eq"
+    }
+    if b.startsWith("Map<") {
+        if !cgtNeedsDeepCollEq(cg, b) { return "@up_gmap_eq" }
+        k = "coll|" + b
+        if cg.collEqEmitted.has(k) { return cg.collEqEmitted[k] }
+        fnName = "@up_eq_coll_" + cgtMangleEqKey(b)
+        cg.collEqEmitted[k] = fnName
+        vt = cg.mapValTy(b)
+        vb = cg.stripOpt(cg.tc.stripFrozen(vt))
+        vlt = cg.llvmTy(vt)
+        if vlt == "{ i8, i64 }" {
+            epFn = cgtEnsureElemEqPtrFn(cg, vt)
+            cg.thunks.append("define internal i1 " + fnName + "(i64 %a, i64 %b) {\nentry:\n  %r = call i1 @up_gmap_eq_tagged_cb(i64 %a, i64 %b, ptr " + epFn + ")\n  ret i1 %r\n}\n\n")
+        } else if upIsFloatType(vb) {
+            cg.thunks.append("define internal i1 " + fnName + "(i64 %a, i64 %b) {\nentry:\n  %r = call i1 @up_gmap_eq_cb(i64 %a, i64 %b, ptr @up_val_eq_f64)\n  ret i1 %r\n}\n\n")
+        } else if vb.startsWith("List<") || vb.startsWith("Array[") || vb.startsWith("Map<") || vb.startsWith("Set<") {
+            subFn = cgtEnsureCollEqFn(cg, vb)
+            cg.thunks.append("define internal i1 " + fnName + "(i64 %a, i64 %b) {\nentry:\n  %r = call i1 @up_gmap_eq_cb(i64 %a, i64 %b, ptr " + subFn + ")\n  ret i1 %r\n}\n\n")
+        } else if vb == "Bytes" {
+            cg.thunks.append("define internal i1 " + fnName + "(i64 %a, i64 %b) {\nentry:\n  %r = call i1 @up_gmap_eq_cb(i64 %a, i64 %b, ptr @up_bytes_equals)\n  ret i1 %r\n}\n\n")
+        } else if cg.tc.isTupleType(vb) && cg.tc.isHashableType(vb) {
+            tcls = cg.tc.resolveCls(vb)
+            cg.thunks.append("define internal i1 " + fnName + "(i64 %a, i64 %b) {\nentry:\n  %r = call i1 @up_gmap_eq_cb(i64 %a, i64 %b, ptr @up_eq_" + tcls + ")\n  ret i1 %r\n}\n\n")
+        } else {
+            cg.thunks.append("define internal i1 " + fnName + "(i64 %a, i64 %b) {\nentry:\n  %r = call i1 @up_gmap_eq(i64 %a, i64 %b)\n  ret i1 %r\n}\n\n")
+        }
+        return fnName
+    }
+    return "@up_list_eq"
+}

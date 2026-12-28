@@ -9,6 +9,43 @@ import cgLookupStdlibCall from codegen_stdlib
 import cgtEmitSafeFloatToInt from codegen_types
 
 
+func cgcOptPrimToStr(cg: Codegen, val: str, optTy: str) -> str {
+    base = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(optTy)))
+    tag = cg.nextTmp()
+    pay = cg.nextTmp()
+    cg.emit(tag + " = extractvalue { i8, i64 } " + val + ", 0")
+    cg.emit(pay + " = extractvalue { i8, i64 } " + val + ", 1")
+    outP = cg.nextTmp()
+    cg.emitAlloca(outP + " = alloca ptr")
+    cg.emit("store ptr " + cg.internStr("nil") + ", ptr " + outP)
+    isSome = cg.nextTmp()
+    lSome = cg.nextLbl("op2s_v")
+    lEnd = cg.nextLbl("op2s_e")
+    cg.emit(isSome + " = icmp ne i8 " + tag + ", -1")
+    cg.emit("br i1 " + isSome + ", label %" + lSome + ", label %" + lEnd)
+    cg.body.append(lSome + ":\n")
+    sv = cg.nextTmp()
+    if upIsFloatType(base) {
+        fv = cg.nextTmp()
+        cg.emit(fv + " = bitcast i64 " + pay + " to double")
+        cg.emit(sv + " = call ptr @up_float_to_str(double " + fv + ")")
+    } else if base == "bool" {
+        b8 = cg.nextTmp()
+        cg.emit(b8 + " = trunc i64 " + pay + " to i8")
+        cg.emit(sv + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+    } else if upIsUnsigned64(base) {
+        cg.emit(sv + " = call ptr @up_str_from_u64(i64 " + pay + ")")
+    } else {
+        cg.emit(sv + " = call ptr @up_int_to_str(i64 " + pay + ")")
+    }
+    cg.emit("store ptr " + sv + ", ptr " + outP)
+    cg.emit("br label %" + lEnd)
+    cg.body.append(lEnd + ":\n")
+    res = cg.nextTmp()
+    cg.emit(res + " = load ptr, ptr " + outP)
+    return res
+}
+
 func cgcEmitCallPart1(cg: Codegen, n: Node, name: str) -> str {
     if name == "print" {
         if cg.dapMode && cg.curDebugFn {
@@ -21,9 +58,12 @@ func cgcEmitCallPart1(cg: Codegen, n: Node, name: str) -> str {
                     acc = tSp
                 }
                 av = cg.emitExpr(n.kids[i])
-                at = cg.stripOpt(cg.lastType)
+                atRawD = cg.lastType
+                at = cg.stripOpt(atRawD)
                 sv = av
-                if at != "str" {
+                if cg.isOptPrim(atRawD) {
+                    sv = cgcOptPrimToStr(cg, av, atRawD)
+                } else if at != "str" {
                     sv = cg.nextTmp()
                     if at == "bool" {
                         b8 = cg.nextTmp()
@@ -51,8 +91,12 @@ func cgcEmitCallPart1(cg: Codegen, n: Node, name: str) -> str {
         for i in range(len(n.kids)) {
             if i > 0 { cg.emit("call void @up_print_space()") }
             av = cg.emitExpr(n.kids[i])
-            at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
-            if at == "str" { cg.emit("call void @up_print_str(ptr " + av + ")") }
+            atRawP = cg.lastType
+            at = cg.tc.normalizeEnumType(cg.stripOpt(atRawP))
+            if cg.isOptPrim(atRawP) {
+                psO = cgcOptPrimToStr(cg, av, atRawP)
+                cg.emit("call void @up_print_str(ptr " + psO + ")")
+            } else if at == "str" { cg.emit("call void @up_print_str(ptr " + av + ")") }
             else if upIsFloatType(at) { cg.emit("call void @up_print_float(double " + av + ")") }
             else if upIsUnsigned64(at) { cg.emit("call void @up_print_u64(i64 " + av + ")") }
             else if at == "bool" {
@@ -238,7 +282,12 @@ func cgcEmitCallPart2(cg: Codegen, n: Node, name: str) -> str {
             return cg.internStr("")
         }
         av = cg.emitExpr(n.kids[0])
-        at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+        atRawS = cg.lastType
+        if cg.isOptPrim(atRawS) {
+            cg.lastType = "str"
+            return cgcOptPrimToStr(cg, av, atRawS)
+        }
+        at = cg.tc.normalizeEnumType(cg.stripOpt(atRawS))
         if at == "str" { cg.lastType = "str"; return av }
         r = cg.nextTmp()
         if at == "bool" {
@@ -585,7 +634,9 @@ func cgcEmitCallPart5(cg: Codegen, n: Node, name: str) -> str {
         nn = ""
         if at == "nil" {
             nn = "false"
-        } else if at.endsWith("?") && avHas != "" {
+        } else if !at.endsWith("?") && !cg.tc.isTaggedUnion(cg.tc.stripFrozen(at)) {
+            nn = "true"
+        } else if at.endsWith("?") && avHas != "" && !cg.isOptPrim(at) {
             nn = avHas
         } else {
             nn = cg.emitIsNonNil(av, cg.llvmTy(at))
@@ -606,7 +657,9 @@ func cgcEmitCallPart5(cg: Codegen, n: Node, name: str) -> str {
         nn = ""
         if atRaw == "nil" {
             nn = "false"
-        } else if atRaw.endsWith("?") && avHas != "" {
+        } else if !atRaw.endsWith("?") && !cg.tc.isTaggedUnion(cg.tc.stripFrozen(atRaw)) {
+            nn = "true"
+        } else if atRaw.endsWith("?") && avHas != "" && !cg.isOptPrim(atRaw) {
             nn = avHas
         } else {
             nn = cg.emitIsNonNil(av, cg.llvmTy(atRaw))
@@ -614,8 +667,8 @@ func cgcEmitCallPart5(cg: Codegen, n: Node, name: str) -> str {
         c = cg.nextTmp()
         cg.emit(c + " = xor i1 " + nn + ", true")
         dstLlvm = cg.llvmTy(at)
-        dv2 = cg.coerceToLlvm(dv, dt, dstLlvm)
-        av2 = cg.coerceToLlvm(av, atRaw, dstLlvm)
+        dv2 = cg.coerceToType(dv, dt, at)
+        av2 = cg.coerceToType(av, atRaw, at)
         if cg.isHeapHandle(at) && !cg.exprIsFresh(n.kids[1]) {
             lDef = cg.nextLbl("uor_def")
             lEnd = cg.nextLbl("uor_end")
@@ -639,7 +692,9 @@ func cgcEmitCallPart5(cg: Codegen, n: Node, name: str) -> str {
         nn = ""
         if atRaw == "nil" {
             nn = "false"
-        } else if atRaw.endsWith("?") && avHas != "" {
+        } else if !atRaw.endsWith("?") && !cg.tc.isTaggedUnion(cg.tc.stripFrozen(atRaw)) {
+            nn = "true"
+        } else if atRaw.endsWith("?") && avHas != "" && !cg.isOptPrim(atRaw) {
             nn = avHas
         } else {
             nn = cg.emitIsNonNil(av, cg.llvmTy(atRaw))
@@ -652,7 +707,7 @@ func cgcEmitCallPart5(cg: Codegen, n: Node, name: str) -> str {
         if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
         cg.body.append(lOk + ":\n")
         cg.lastType = at
-        return cg.coerceToLlvm(av, atRaw, cg.llvmTy(at))
+        return cg.coerceToType(av, atRaw, at)
     }
     if name == "is_frozen" && len(n.kids) == 1 {
         av = cg.emitExpr(n.kids[0])
@@ -730,11 +785,14 @@ func cgcEmitCallPart5(cg: Codegen, n: Node, name: str) -> str {
 func cgcEmitCallPart6(cg: Codegen, n: Node, name: str) -> str {
     if name == "dbg" && len(n.kids) == 1 {
         av = cg.emitExpr(n.kids[0])
-        at = cg.tc.normalizeEnumType(cg.stripOpt(cg.lastType))
+        atRawDbg = cg.lastType
+        at = cg.tc.normalizeEnumType(cg.stripOpt(atRawDbg))
         pfx = cg.internStr("[" + n.file + ":" + str(n.line) + "] ")
         cg.emit("call void @up_io_eprint(ptr " + pfx + ")")
         sv = av
-        if at == "str" {
+        if cg.isOptPrim(atRawDbg) {
+            sv = cgcOptPrimToStr(cg, av, atRawDbg)
+        } else if at == "str" {
             sv = av
         } else if upIsFloatType(at) {
             sv = cg.nextTmp()
@@ -754,7 +812,7 @@ func cgcEmitCallPart6(cg: Codegen, n: Node, name: str) -> str {
             cg.emit(sv + " = call ptr @up_int_to_str(i64 " + av + ")")
         }
         cg.emit("call void @up_io_eprintln(ptr " + sv + ")")
-        cg.lastType = at
+        cg.lastType = atRawDbg
         return av
     }
     if name == "StrBuf" {
@@ -1731,7 +1789,7 @@ func cgcEmitCallPart12(cg: Codegen, n: Node, name: str) -> str {
                             }
                             fpF = cg.nextTmp()
                             cg.emit(fpF + " = getelementptr %struct." + name + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
-                            if cg.stripOpt(ftF) == "bool" {
+                            if !cg.isOptPrim(ftF) && cg.stripOpt(ftF) == "bool" {
                                 b8F = cg.nextTmp()
                                 cg.emit(b8F + " = zext i1 " + avF + " to i8")
                                 cg.emit("store i8 " + b8F + ", ptr " + fpF + ", !tbaa !16")
@@ -1783,17 +1841,30 @@ func cgcEmitCallPart12(cg: Codegen, n: Node, name: str) -> str {
         }
         cs = StrBuf()
         cs.append(r + " = call i64 @up_ctor_" + name + "(")
+        hasInitP = cg.tc.fnParamTypes.has(name + "__init")
         for i in range(len(avals)) {
             if i > 0 { cs.append(", ") }
             avC = avals[i]
             at = atypes[i]
+            expCt = ""
+            if hasInitP && i + 1 < len(cg.tc.fnParamTypes[name + "__init"]) {
+                expCt = cg.tc.fnParamTypes[name + "__init"][i + 1]
+            } else if cg.tc.clsFtypes.has(name) && i < len(cg.tc.clsFtypes[name]) {
+                expCt = cg.tc.clsFtypes[name][i]
+            }
             lt = cg.llvmTy(at)
-            if at == "nil" {
-                lt = "i64"
-                if cg.tc.clsFtypes.has(name) && i < len(cg.tc.clsFtypes[name]) {
-                    lt = cg.llvmTy(cg.tc.clsFtypes[name][i])
+            if expCt != "" {
+                expLt = cg.llvmTy(expCt)
+                if at == "nil" {
+                    lt = expLt
+                    avC = cg.nullValForLlvm(expLt)
+                } else if expLt != lt {
+                    avC = cg.coerceToType(avC, at, expCt)
+                    lt = expLt
                 }
-                avC = cg.nullValForLlvm(lt)
+            } else if at == "nil" {
+                lt = "i64"
+                avC = "0"
             }
             cs.append(lt + " " + avC)
         }
@@ -1943,8 +2014,8 @@ func cgcEmitCallPart13(cg: Codegen, n: Node, name: str) -> str {
             if atCur == "nil" {
                 lt = expT
                 avCur = cg.nullValForLlvm(expT)
-            } else if cg.tc.isTaggedUnion(expUpT) && expT != lt {
-                avCur = cg.emitPackUnion(avCur, atCur, expUpT)
+            } else if (cg.tc.isTaggedUnion(expUpT) || cg.isOptPrim(expUpT)) && expT != lt {
+                avCur = cg.coerceToType(avCur, atCur, expUpT)
                 lt = expT
             } else if expT != lt {
                 avCur = cg.coerceToLlvm(avCur, atCur, expT)

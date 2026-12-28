@@ -687,7 +687,7 @@ func cgrGenerateSplitUnits(cg: Codegen)  -> List<str> {
             gnS = cg.p.nodes[cg.p.globals[gi]]
             gtS = cg.tc.globalTypes[gnS.s1]
             userDecls["@__up_g_" + gnS.s1] = "@__up_g_" + gnS.s1 + " = external dso_local global " + cg.llvmTy(gtS)
-            if gtS.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtS)) {
+            if gtS.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtS)) && !cg.isOptPrim(gtS) {
                 userDecls["@__up_g_" + gnS.s1 + "_has"] = "@__up_g_" + gnS.s1 + "_has = external dso_local global i1"
             }
         }
@@ -828,7 +828,7 @@ func cgrEmitSplitFileUnits(cg: Codegen, layoutsStr: str, userDecls: Map<str, str
                         gnD = cg.p.nodes[cg.p.globals[giD]]
                         gtD = cg.tc.globalTypes[gnD.s1]
                         defs.push("@__up_g_" + gnD.s1)
-                        if gtD.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtD)) {
+                        if gtD.endsWith("?") && cg.isPrimTy(cg.stripOpt(gtD)) && !cg.isOptPrim(gtD) {
                             defs.push("@__up_g_" + gnD.s1 + "_has")
                         }
                     }
@@ -1126,6 +1126,14 @@ entry:
     if isArena && (!simpleInit || (initId >= 0 && len(cg.p.nodes[cg.p.nodes[initId].a].kids) < len(cn.tlist))) {
         cg.funcs.append("  call void @llvm.memset.p0.i32(ptr %pay, i8 0, i32 %sz32, i1 false)\n")
     }
+    if initId >= 0 && !simpleInit {
+        for ofi in range(len(cn.tlist)) {
+            if cg.isOptPrim(cn.tlist[ofi]) {
+                cg.funcs.append("  %ofp_" + str(ofi) + " = getelementptr %struct." + cname + ", ptr %pay, i32 0, i32 " + str(ofi) + "\n")
+                cg.funcs.append("  store { i8, i64 } { i8 -1, i64 0 }, ptr %ofp_" + str(ofi) + "\n")
+            }
+        }
+    }
     if simpleInit {
         cg.simpleInitCls[cname] = initId
         inN = cg.p.nodes[initId]
@@ -1164,7 +1172,7 @@ entry:
                 }
                 argReg = "%arg_" + str(pidx - 1)
                 pt = inN.tlist[pidx]
-                if cg.stripOpt(ft) == "bool" {
+                if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
                     cg.funcs.append("  %fb_" + str(si) + " = zext i1 " + argReg + " to i8\n")
                     cg.funcs.append("  store i8 %fb_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
                 } else if cg.isWasmArenaCls(ft) {
@@ -1220,7 +1228,7 @@ entry:
                 } else if !cg.tc.isFixedArray(fb) && !cg.tc.cStructs.has(fb) {
                     cg.funcs.append("  store " + cg.cStorageTy(ft) + " %arg_" + str(j) + ", ptr %fp_" + str(j) + "\n")
                 }
-            } else if cg.stripOpt(ft) == "bool" {
+            } else if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
                 cg.funcs.append("  %fb_" + str(j) + " = zext i1 %arg_" + str(j) + " to i8\n")
                 cg.funcs.append("  store i8 %fb_" + str(j) + ", ptr %fp_" + str(j) + "\n")
             } else if cg.isWasmArenaCls(ft) {
@@ -1308,7 +1316,7 @@ func cgrEmitEntryMain(cg: Codegen) {
             gt = cg.tc.globalTypes[gn.s1]
             glt = cg.llvmTy(gt)
             cg.globs.append("@__up_g_" + gn.s1 + " = " + gLnk + " global " + glt + " " + cg.nullValForLlvm(glt) + ", align 8\n")
-            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
+            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) && !cg.isOptPrim(gt) {
                 cg.globs.append("@__up_g_" + gn.s1 + "_has = " + gLnk + " global i1 false, align 1\n")
             }
         }
@@ -1353,7 +1361,7 @@ func cgrEmitEntryMain(cg: Codegen) {
                 cgsPromoteTaggedUnionPayload(cg, rv, gt, "%gsc")
             }
             cg.emit("store " + cg.llvmTy(gt) + " " + rv + ", ptr @__up_g_" + gn.s1)
-            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) {
+            if gt.endsWith("?") && cg.isPrimTy(cg.stripOpt(gt)) && !cg.isOptPrim(gt) {
                 if rt == "nil" { cg.emit("store i1 false, ptr @__up_g_" + gn.s1 + "_has") }
                 else if rvHas != "" { cg.emit("store i1 " + rvHas + ", ptr @__up_g_" + gn.s1 + "_has") }
                 else if !rt.endsWith("?") { cg.emit("store i1 true, ptr @__up_g_" + gn.s1 + "_has") }
@@ -1573,7 +1581,7 @@ func cgrEmitFunc(cg: Codegen, fid: int) {
                     rvS = cg.nextTmp()
                     cg.emit(rvS + " = call ptr @up_str_overwrite(ptr null, ptr " + rvI + ", i32 " + oscI + ", i1 1)")
                     cg.emit("store ptr " + rvS + ", ptr " + gepI)
-                } else if cg.stripOpt(ftI) == "bool" {
+                } else if !cg.isOptPrim(ftI) && cg.stripOpt(ftI) == "bool" {
                     b8I = cg.nextTmp()
                     cg.emit(b8I + " = zext i1 " + rvI + " to i8")
                     cg.emit("store i8 " + b8I + ", ptr " + gepI)
@@ -1604,17 +1612,14 @@ func cgrEmitFunc(cg: Codegen, fid: int) {
         if cg.dapMode && cg.curIsMainFn {
             cg.emit("call void @u___udb_dap_finish()")
         }
-        if fn.s2 == "nil" {
+        retLlvmDef = cg.llvmTy(fn.s2)
+        if retLlvmDef == "void" {
             cg.emit("ret void")
-        } else if fn.s2 == "float" {
-            cg.emit("ret double 0.0")
-        } else if fn.s2 == "bool" {
-            cg.emit("ret i1 false")
         } else if fn.s2 == "str" {
             esym = cg.internStr("")
             cg.emit("ret ptr " + esym)
         } else {
-            cg.emit("ret i64 0")
+            cg.emit("ret " + retLlvmDef + " " + cg.nullValForLlvm(retLlvmDef))
         }
     }
 
@@ -1691,7 +1696,7 @@ func cgrEmitFlatClassInit(cg: Codegen, cname: str)  -> nil {
         for f in range(len(cn.tlist)) {
             ft = cn.tlist[f]
             cg.funcs.append("  %fp_" + str(f) + " = getelementptr inbounds %struct." + cname + ", ptr %p0, i32 0, i32 " + str(f) + "\n")
-            if cg.stripOpt(ft) == "bool" {
+            if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
                 cg.funcs.append("  %fb_" + str(f) + " = zext i1 %a" + str(f) + " to i8\n")
                 cg.funcs.append("  store i8 %fb_" + str(f) + ", ptr %fp_" + str(f) + "\n")
             } else {
@@ -1896,17 +1901,14 @@ func cgrEmitFlatFuncClone(cg: Codegen, fname: str, primMask: int, podMask: int) 
         if cg.fnScope != "" {
             cg.emit("call void @up_scope_exit(i32 " + cg.fnScope + ")")
         }
-        if fn.s2 == "nil" {
+        retLlvmDef = cg.llvmTy(fn.s2)
+        if retLlvmDef == "void" {
             cg.emit("ret void")
-        } else if fn.s2 == "float" {
-            cg.emit("ret double 0.0")
-        } else if fn.s2 == "bool" {
-            cg.emit("ret i1 false")
         } else if fn.s2 == "str" {
             esym = cg.internStr("")
             cg.emit("ret ptr " + esym)
         } else {
-            cg.emit("ret i64 0")
+            cg.emit("ret " + retLlvmDef + " " + cg.nullValForLlvm(retLlvmDef))
         }
     }
 
@@ -2226,7 +2228,7 @@ func cgrEmitIndirectCall(cg: Codegen, closH: str, fnTy: str, argIds: List<int>, 
         pt = at
         if i < len(pts) { pt = pts[i] }
         plt = cg.llvmTy(pt)
-        av = cg.coerceToLlvm(av, at, plt)
+        av = cg.coerceToType(av, at, pt)
         argSb.append(", " + plt + " " + av)
     }
     if rLlvm == "void" {
@@ -2263,7 +2265,7 @@ func cgrEmitIndirectCallVals(cg: Codegen, closH: str, fnTy: str, argVals: List<s
         pt = at
         if i < len(pts) { pt = pts[i] }
         plt = cg.llvmTy(pt)
-        av = cg.coerceToLlvm(av, at, plt)
+        av = cg.coerceToType(av, at, pt)
         argSb.append(", " + plt + " " + av)
     }
     if rLlvm == "void" {
