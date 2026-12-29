@@ -18,16 +18,19 @@ Functions annotated with `@rt.export(sym = "up_...", inline = "always")` are emi
 
 ## Migrated Runtime Modules (`runtime/up/`)
 
-| Module | Exported Functions | Scope |
-| --- | ---: | --- |
-| [`runtime/up/bits.up`](../../runtime/up/bits.up) | 13 | All `bits.*` 64 bit intrinsics (`popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap32`, `bswap64`, `get`, `set`, `clear`, `toggle`, `extract`, `insert`) |
-| [`runtime/up/math_core.up`](../../runtime/up/math_core.up) | 6 | `math.pi`, `math.e`, `isNaN`, `isInf`, `isFinite`, and `math.clamp` |
-| [`runtime/up/path_core.up`](../../runtime/up/path_core.up) | 5 | `path.join`, `path.base`, `path.dir`, `path.ext`, and `path.isAbs` |
-| [`runtime/up/str_core.up`](../../runtime/up/str_core.up) | 4 | `strings.join`, `strings.repeat`, `strings.padLeft`, and `strings.padRight` |
-| [`runtime/up/hash_core.up`](../../runtime/up/hash_core.up) | 4 | `crypto.constEq`, SplitMix64 `up_hash_mix64`, FNV-1a `up_hash_fnv1a_up`, and Adler-32 `up_adler32_up` |
+| Module | Scope |
+| --- | --- |
+| [`runtime/up/bits.up`](../../runtime/up/bits.up) | All `bits.*` 64 bit intrinsics (`popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap32`, `bswap64`, `get`, `set`, `clear`, `toggle`, `extract`, `insert`) |
+| [`runtime/up/math_core.up`](../../runtime/up/math_core.up) | `math.pi`, `math.e`, `isNaN`, `isInf`, `isFinite`, `clamp`, `bf16ToBits`, `bitsToBf16`, `lerp`, `degToRad`, `radToDeg` |
+| [`runtime/up/path_core.up`](../../runtime/up/path_core.up) | Cross-platform `path.join`, `path.base`, `path.dir`, `path.ext`, `path.stem`, `path.clean`, and `path.isAbs` |
+| [`runtime/up/str_core.up`](../../runtime/up/str_core.up) | `strings.join`, `repeat`, `padLeft`, `padRight`, `reverse`, `charWidth`, and format specifiers |
+| [`runtime/up/hash_core.up`](../../runtime/up/hash_core.up) | `crypto.constEq`, SplitMix64, FNV-1a (`32`/`64`/`Slice`), Adler-32, CRC-8, CRC-16, and Ogg CRC-32 |
+| [`runtime/up/crypto_core.up`](../../runtime/up/crypto_core.up) | Bytes-first HKDF-SHA256 (`hkdfExtractSha256`, `hkdfExpandSha256`) and crypto helpers |
+| [`runtime/up/fs_os_core.up`](../../runtime/up/fs_os_core.up) | Safe recursive directory copy (`file.copyDir`) and filesystem helpers |
+| [`runtime/up/http_core.up`](../../runtime/up/http_core.up) | HTTP/1.1 + HTTPS/TLS client (`http.request`, `http.requestOnceTls`, redirects, chunked decoding) |
 
-All 5 modules are verified with 100% docstring coverage (`up doc runtime/up/ --coverage --check --min-coverage 100`), 0 lint issues (`up lint runtime/up/`), 0 leaked bytes, and bit-for-bit 3 stage self-hosting reproducibility.
+All 8 modules are verified with 100% docstring coverage (`up doc runtime/up/ --coverage --check --min-coverage 100`), 0 lint issues (`up lint runtime/up/`), 0 leaked bytes, and bit-for-bit 3 stage self-hosting reproducibility.
 
 ## Override Precedence and Bootstrap Compatibility
 
-[`src/ir_prune.up`](../../src/ir_prune.up) loads `runtime/selfhost_up.ll` ahead of legacy `.ll` files and skips any duplicate legacy `@up_*` definition whose symbol is already provided by `runtime/selfhost_up.ll`. Hand-written definitions for the 20 migrated `up_bits_*`, `up_math_*`, and `up_crypto_const_eq` symbols have been removed completely from `runtime/bytes_bits_crypto.ll` and `runtime/corelib.ll`, while compiler-bootstrap path and string helpers retain clean Stage 1 bootstrap compatibility when building from `v0.2.0`.
+[`src/ir_prune.up`](../../src/ir_prune.up) loads `runtime/selfhost_up.ll` on demand ahead of legacy `.ll` files and skips any duplicate legacy `@up_*` definition whose symbol is already provided by `runtime/selfhost_up.ll`. Hand-written definitions for the migrated `bits`, `math`, `path`, `strings`, and `hash` symbols have been removed from `runtime/bytes_bits_crypto.ll` and `runtime/corelib.ll`.

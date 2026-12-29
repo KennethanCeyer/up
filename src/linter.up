@@ -48,14 +48,49 @@ class Linter {
     filePath: str
     diags: List<str>
     inLoop: int
-    seenVars: Map<str, int>
+    seenVars: Set<str>
+    bytesVars: Set<str>
+    bytesFields: Set<str>
 
     func init(p: Parser, fp: str) {
         this.p = p
         this.filePath = fp
         this.diags = List<str>()
         this.inLoop = 0
-        this.seenVars = Map<str, int>()
+        this.seenVars = Set<str>()
+        this.bytesVars = Set<str>()
+        this.bytesFields = Set<str>()
+    }
+
+    func isBytesTypeName(t: str) -> bool {
+        b = t.trim()
+        if b.startsWith("Frozen<") && b.endsWith(">") { b = b.slice(7, len(b) - 1).trim() }
+        if len(b) > 1 && b.endsWith("?") { b = b.slice(0, len(b) - 1).trim() }
+        return b == "Bytes" || b == "ByteBuf"
+    }
+
+    func exprIsBytesLike(id: int) -> bool {
+        if id < 0 { return false }
+        n = this.p.nodes[id]
+        if n.kind == NodeKind.Ident { return this.bytesVars.has(n.s1) }
+        if n.kind == NodeKind.Field { return this.bytesFields.has(n.s1) }
+        if n.kind == NodeKind.Call && (n.s1 == "ByteBuf" || n.s1 == "bytes") { return true }
+        if n.kind == NodeKind.MethodCall {
+            m = n.s1
+            if m == "toBytes" || m == "to_bytes" || m == "readBytes" || m == "read_bytes" || m == "readBytesRange" || m == "read_bytes_range" {
+                return true
+            }
+            if n.a >= 0 {
+                recv = this.p.nodes[n.a]
+                if recv.kind == NodeKind.Ident && recv.s1 == "bytes" && (m == "alloc" || m == "fromStr" || m == "from_str" || m == "fromHex" || m == "from_hex" || m == "fromList" || m == "from_list" || m == "fromPtr" || m == "from_ptr" || m == "concat" || m == "slice" || m == "buf" || m == "bufWithCap") {
+                    return true
+                }
+                if (m == "slice" || m == "clone" || m == "concat" || m == "xor") && this.exprIsBytesLike(n.a) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     func warn(line: int, rule: str, msg: str) {
@@ -66,7 +101,7 @@ class Linter {
         if id < 0 { return }
         n = this.p.nodes[id]
         if n.kind == NodeKind.MethodCall {
-            if this.inLoop > 0 && n.s1 == "slice" {
+            if this.inLoop > 0 && n.s1 == "slice" && !this.exprIsBytesLike(n.a) {
                 this.warn(n.line, "perf/prefer-read-n", "use zero-copy readN(offset, n) instead of allocating slice() inside a loop")
             }
         }
@@ -79,6 +114,42 @@ class Linter {
             if (n.s1 == "join" || n.s1 == "left_join" || n.s1 == "cross_join" || n.s1 == "group") && n.s2 != "" && !lintIsCamelCase(n.s2) {
                 this.warn(n.line, "naming/camel-case", "upquery binding '" + n.s2 + "' should use camelCase")
             }
+        }
+        if n.kind == NodeKind.MatchExpr {
+            if n.a >= 0 { this.checkExpr(n.a) }
+            for mi in range(len(n.kids)) {
+                arm = this.p.nodes[n.kids[mi]]
+                if arm.s1 != "" && !this.seenVars.has(arm.s1) {
+                    this.seenVars.add(arm.s1)
+                    if !lintIsCamelCase(arm.s1) {
+                        this.warn(arm.line, "naming/camel-case", "variable '" + arm.s1 + "' should use camelCase")
+                    }
+                }
+                for pi in range(len(arm.kids)) { this.checkExpr(arm.kids[pi]) }
+                if arm.b >= 0 { this.checkExpr(arm.b) }
+                if arm.a >= 0 {
+                    if this.p.nodes[arm.a].kind == NodeKind.Block {
+                        this.checkBlock(arm.a, false)
+                    } else {
+                        this.checkExpr(arm.a)
+                    }
+                }
+            }
+            return
+        }
+        if n.kind == NodeKind.Lambda {
+            for li in range(len(n.slist)) {
+                pnL = n.slist[li]
+                if pnL != "" && !lintIsCamelCase(pnL) {
+                    this.warn(n.line, "naming/camel-case", "parameter '" + pnL + "' should use camelCase")
+                }
+            }
+            if n.i1 == 1 {
+                if n.a >= 0 { this.checkExpr(n.a) }
+            } else {
+                if n.a >= 0 { this.checkBlock(n.a, false) }
+            }
+            return
         }
         if n.a >= 0 { this.checkExpr(n.a) }
         if n.b >= 0 { this.checkExpr(n.b) }
@@ -176,10 +247,13 @@ class Linter {
         if n.kind == NodeKind.VarAssign {
             vn = n.s1
             if !this.seenVars.has(vn) {
-                this.seenVars[vn] = 1
+                this.seenVars.add(vn)
                 if !lintIsCamelCase(vn) && !lintIsUpperSnake(vn) {
                     this.warn(n.line, "naming/camel-case", "variable '" + vn + "' should use camelCase")
                 }
+            }
+            if this.isBytesTypeName(n.s2) || this.exprIsBytesLike(n.a) {
+                this.bytesVars.add(vn)
             }
             if n.i1 == TokKind.Assign && n.a >= 0 {
                 rhs = this.p.nodes[n.a]
@@ -188,6 +262,38 @@ class Linter {
                 }
             }
             this.checkExpr(n.a)
+            return
+        }
+        if n.kind == NodeKind.MultiAssign {
+            for mi in range(len(n.slist)) {
+                mvn = n.slist[mi]
+                if mvn != "" && !this.seenVars.has(mvn) {
+                    this.seenVars.add(mvn)
+                    if !lintIsCamelCase(mvn) && !lintIsUpperSnake(mvn) {
+                        this.warn(n.line, "naming/camel-case", "variable '" + mvn + "' should use camelCase")
+                    }
+                }
+            }
+            this.checkExpr(n.a)
+            return
+        }
+        if n.kind == NodeKind.WithStmt {
+            if n.s1 != "" && !this.seenVars.has(n.s1) {
+                this.seenVars.add(n.s1)
+                if !lintIsCamelCase(n.s1) {
+                    this.warn(n.line, "naming/camel-case", "variable '" + n.s1 + "' should use camelCase")
+                }
+            }
+            this.checkExpr(n.a)
+            this.checkBlock(n.b, true)
+            return
+        }
+        if n.kind == NodeKind.OutStmt {
+            if n.i1 == 1 {
+                this.checkBlock(n.a, false)
+            } else {
+                this.checkExpr(n.a)
+            }
             return
         }
         if n.kind == NodeKind.FieldAssign {
@@ -218,6 +324,9 @@ class Linter {
             if n.s1 != "" && !lintIsCamelCase(n.s1) {
                 this.warn(n.line, "naming/camel-case", "loop variable '" + n.s1 + "' should use camelCase")
             }
+            if n.s2 != "" && !lintIsCamelCase(n.s2) {
+                this.warn(n.line, "naming/camel-case", "loop variable '" + n.s2 + "' should use camelCase")
+            }
             this.checkExpr(n.a)
             this.checkExpr(n.b)
             this.inLoop += 1
@@ -229,11 +338,18 @@ class Linter {
             this.checkExpr(n.a)
             for i in range(len(n.kids)) {
                 arm = this.p.nodes[n.kids[i]]
+                if arm.s1 != "" && !lintIsCamelCase(arm.s1) {
+                    this.warn(arm.line, "naming/camel-case", "match binding '" + arm.s1 + "' should use camelCase")
+                }
+                if arm.b >= 0 { this.checkExpr(arm.b) }
                 this.checkBlock(arm.a, false)
             }
             return
         }
         if n.kind == NodeKind.TryCatch {
+            if n.s1 != "" && !lintIsCamelCase(n.s1) {
+                this.warn(n.line, "naming/camel-case", "catch variable '" + n.s1 + "' should use camelCase")
+            }
             this.checkBlock(n.a, false)
             this.checkBlock(n.b, false)
             this.checkBlock(n.c, false)
@@ -270,10 +386,14 @@ class Linter {
             if isMethod { kindLbl = "method" }
             this.warn(fn.line, "naming/camel-case", kindLbl + " '" + fname + "' should use camelCase")
         }
-        this.seenVars = Map<str, int>()
+        this.seenVars = Set<str>()
+        this.bytesVars = Set<str>()
         for i in range(len(fn.slist)) {
             pn = fn.slist[i]
-            this.seenVars[pn] = 1
+            this.seenVars.add(pn)
+            if i < len(fn.tlist) && this.isBytesTypeName(fn.tlist[i]) {
+                this.bytesVars.add(pn)
+            }
             if pn != "this" && !lintIsCamelCase(pn) {
                 this.warn(fn.line, "naming/camel-case", "parameter '" + pn + "' should use camelCase")
             }
@@ -281,19 +401,22 @@ class Linter {
         if fn.a >= 0 { this.checkBlock(fn.a, false) }
     }
 
-    func extractStrongRefTarget(ft: str, clsSet: Map<str, int>) -> str {
+    func extractStrongRefTarget(ft: str, clsSet: Set<str>) -> str {
         b = ft
         if len(b) > 1 && b[len(b) - 1] == "?" { b = b.slice(0, len(b) - 1) }
         if b.startsWith("Weak<") { return "" }
         if b.startsWith("List<") && len(b) > 6 {
-            b = b.slice(5, len(b) - 1)
+            b = b.slice(5, len(b) - 1).trim()
+            if len(b) > 1 && b[len(b) - 1] == "?" { b = b.slice(0, len(b) - 1) }
+        } else if b.startsWith("Set<") && len(b) > 5 {
+            b = b.slice(4, len(b) - 1).trim()
             if len(b) > 1 && b[len(b) - 1] == "?" { b = b.slice(0, len(b) - 1) }
         } else if b.startsWith("Map<") {
             # Extract value type after comma
             ci = 4
             while ci < len(b) && b.byteAt(ci) != 44 { ci += 1 }
             if ci + 1 < len(b) {
-                b = b.slice(ci + 1, len(b) - 1)
+                b = b.slice(ci + 1, len(b) - 1).trim()
                 if len(b) > 1 && b[len(b) - 1] == "?" { b = b.slice(0, len(b) - 1) }
             }
         }
@@ -302,24 +425,24 @@ class Linter {
     }
 
     func checkStrongCycles() {
-        clsSet = Map<str, int>()
+        clsSet = Set<str>()
         clsLines = Map<str, int>()
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
-            clsSet[cn.s1] = 1
+            clsSet.add(cn.s1)
             clsLines[cn.s1] = cn.line
         }
-        edges = Map<str, int>()
+        edges = Set<str>()
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
             for f in range(len(cn.tlist)) {
                 tgt = this.extractStrongRefTarget(cn.tlist[f], clsSet)
                 if tgt != "" && tgt != cn.s1 {
-                    edges[cn.s1 + "->" + tgt] = 1
+                    edges.add(cn.s1 + "->" + tgt)
                 }
             }
         }
-        reported = Map<str, int>()
+        reported = Set<str>()
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
             a = cn.s1
@@ -329,7 +452,7 @@ class Linter {
                     pair = a + "<->" + b
                     rev = b + "<->" + a
                     if !reported.has(pair) && !reported.has(rev) {
-                        reported[pair] = 1
+                        reported.add(pair)
                         this.warn(cn.line, "memory/strong-cycle", "mutual strong reference cycle " + a + " <-> " + b + "; break back-edge with Weak<" + a + ">")
                     }
                 }
@@ -360,8 +483,15 @@ class Linter {
         }
         for i in range(len(this.p.classes)) {
             cn = this.p.nodes[this.p.classes[i]]
+            for fi in range(len(cn.slist)) {
+                if fi < len(cn.tlist) && this.isBytesTypeName(cn.tlist[fi]) {
+                    this.bytesFields.add(cn.slist[fi])
+                }
+            }
             if !lintIsPascalCase(cn.s1) {
-                this.warn(cn.line, "naming/pascal-case", "class '" + cn.s1 + "' should use PascalCase")
+                clsKind = "class"
+                if cn.i1 == 1 { clsKind = "interface" }
+                this.warn(cn.line, "naming/pascal-case", clsKind + " '" + cn.s1 + "' should use PascalCase")
             }
             for f in range(len(cn.slist)) {
                 fname = cn.slist[f]
@@ -374,12 +504,23 @@ class Linter {
             }
         }
         this.checkStrongCycles()
+        this.seenVars = Set<str>()
+        for i in range(len(this.p.consts)) {
+            this.checkStmt(this.p.consts[i])
+        }
+        for i in range(len(this.p.globals)) {
+            this.checkStmt(this.p.globals[i])
+        }
+        for i in range(len(this.p.stmts)) {
+            this.checkStmt(this.p.stmts[i])
+        }
         for i in range(len(this.p.funcs)) {
             this.checkFunc(this.p.funcs[i], false)
         }
         for i in range(len(this.p.tests)) {
             tn = this.p.nodes[this.p.tests[i]]
-            this.seenVars = Map<str, int>()
+            this.seenVars = Set<str>()
+            this.bytesVars = Set<str>()
             if tn.a >= 0 { this.checkBlock(tn.a, false) }
         }
     }

@@ -456,6 +456,16 @@ store_v:
   ret void
 }
 
+define internal void @up_wasm_side_mark_empty() {
+entry:
+  ret void
+}
+
+define internal i1 @up_wasm_side_empty(i64 %h) inlinehint {
+entry:
+  ret i1 false
+}
+
 define internal void @up_wasm_side_finish(i64 %bits) {
 entry:
   ret void

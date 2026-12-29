@@ -61,8 +61,8 @@ declare i1 @llvm.expect.i1(i1, i1)
 %UpFlowJob = type { ptr, ptr }
 ; UpFlowShard: cache-line-padded (64B) per-worker runqueue { lock, pad0, ring, cap, head, tail, len, pad1, pad2 }
 %UpFlowShard = type { i32, i32, ptr, i64, i64, i64, i64, i64, i64 }
-; UpList: { data, len, cap, elem_size, elem_kind (0=prim,1=handle,2=str), frozen, cached_hash }
-%UpList = type { ptr, i64, i64, i64, i8, i8, i64 }
+; UpList: { data, len, cap, elem_size, elem_kind (0=prim,1=handle,2=str,3=closure,4=tagged_union), frozen, cached_hash, meta_ptr (closure kinds_str / tagged union tag_kinds_str) }
+%UpList = type { ptr, i64, i64, i64, i8, i8, i64, ptr }
 ; UpTaskBase: { pthread_t tid, i8 joined, i8 completed, i8 failed, ptr err_msg, i8 ret_kind (0=scalar,1=raw_str), i8 consumed, i8 is_slab }
 %UpTaskBase = type { i64, i8, i8, i8, ptr, i8, i8, i8 }
 ; UpFlowBox: { %UpTaskBase base, i64 ret_bits }
@@ -87,6 +87,8 @@ declare i1 @llvm.expect.i1(i1, i1)
 @up_g_stdout_buf   = internal thread_local global [4096 x i8] zeroinitializer, align 16
 @up_g_stdout_pos   = internal thread_local global i64 0, align 8
 @up_g_side_cleanup_fn = internal global ptr null, align 8
+@up_g_chan_release_fn = internal global ptr null, align 8
+@up_g_gmap_hash_fn = internal global ptr null, align 8
 @up_g_scope_dirty  = internal thread_local global i64 0, align 8
 @up_g_scope_dirty_last = internal thread_local global i64 0, align 8
 
@@ -1801,26 +1803,50 @@ done:
 }
 
 ; === Task join & completion helpers ===
-define internal void @up_flow_free_payload(ptr %box) {
+define internal void @up_flow_free_ret(ptr %box) {
 entry:
   %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
   %rk = load i8, ptr %rkp
-  %is_str = icmp ne i8 %rk, 0
-  br i1 %is_str, label %free_str, label %chk_em
-free_str:
+  %has_rk = icmp ne i8 %rk, 0
+  br i1 %has_rk, label %free_pl, label %done
+free_pl:
   %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
   %r64 = load i64, ptr %rp
   %rawp = inttoptr i64 %r64 to ptr
   %nz = icmp ne ptr %rawp, null
-  br i1 %nz, label %do_fstr, label %clr_str
+  br i1 %nz, label %chk_kind, label %clr_str
+chk_kind:
+  %is_cancel = icmp eq i8 %rk, 3
+  br i1 %is_cancel, label %do_cancel, label %chk_chan
+do_cancel:
+  %crcp = getelementptr i64, ptr %rawp, i64 2
+  %cold = atomicrmw sub ptr %crcp, i64 1 acq_rel
+  %clast = icmp eq i64 %cold, 1
+  br i1 %clast, label %do_fstr, label %clr_str
+chk_chan:
+  %is_chan = icmp eq i8 %rk, 4
+  br i1 %is_chan, label %do_chan, label %do_fstr
+do_chan:
+  %cfn = load ptr, ptr @up_g_chan_release_fn
+  %hcfn = icmp ne ptr %cfn, null
+  br i1 %hcfn, label %call_chan, label %clr_str
+call_chan:
+  call void %cfn(ptr %rawp)
+  br label %clr_str
 do_fstr:
   call void @free(ptr %rawp)
   br label %clr_str
 clr_str:
   store i64 0, ptr %rp
   store i8 0, ptr %rkp
-  br label %chk_em
-chk_em:
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_flow_free_payload(ptr %box) {
+entry:
+  call void @up_flow_free_ret(ptr %box)
   %emp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 4
   %em = load ptr, ptr %emp
   %hem = icmp ne ptr %em, null
@@ -2992,10 +3018,7 @@ tfree:
   %free_rstr = and i1 %is_raw_str, %not_cons
   br i1 %free_rstr, label %tfree_rstr, label %tfree_box
 tfree_rstr:
-  %trp = getelementptr %UpFlowBox, ptr %tp, i32 0, i32 1
-  %tr64 = load i64, ptr %trp
-  %trptr = inttoptr i64 %tr64 to ptr
-  call void @free(ptr %trptr)
+  call void @up_flow_free_ret(ptr %tp)
   br label %tfree_box
 tfree_box:
   %emp = getelementptr %UpTaskBase, ptr %tp, i32 0, i32 4
@@ -3891,6 +3914,18 @@ ret_pay:
   ret ptr %pay
 }
 
+define internal void @up_region_escape(i64 %h, i32 %ow) noinline cold {
+entry:
+  %rdepth = call i32 @up_scope_depth(i32 %ow)
+  %valid = icmp sgt i32 %rdepth, 0
+  br i1 %valid, label %do_esc, label %done
+do_esc:
+  call void @up_promote_slow(i64 %h, i32 %rdepth)
+  br label %done
+done:
+  ret void
+}
+
 define internal void @up_mark_shared(i64 %h) alwaysinline {
 entry:
   %is0 = icmp eq i64 %h, 0
@@ -3910,14 +3945,26 @@ set:
   %gn_p = getelementptr %UpSlot, ptr %s, i32 0, i32 2
   %st = load i8, ptr %st_p, !tbaa !18
   %sg = load i32, ptr %gn_p, !tbaa !14
-  %st_au = and i8 %st, 5
-  %ok1 = icmp eq i8 %st_au, 5
+  %al = and i8 %st, 1
+  %ok1 = icmp ne i8 %al, 0
   %ok2 = icmp eq i32 %sg, %gen
-  %ok = and i1 %ok1, %ok2
-  br i1 %ok, label %do_store, label %done
+  %alive = and i1 %ok1, %ok2
+  br i1 %alive, label %chk_uq, label %done
+chk_uq:
+  %uq = and i8 %st, 4
+  %has_uq = icmp ne i8 %uq, 0
+  br i1 %has_uq, label %do_store, label %chk_reg
 do_store:
   %st2 = and i8 %st, 251
   store i8 %st2, ptr %st_p, !tbaa !18
+  br label %chk_reg
+chk_reg:
+  %ow_p = getelementptr %UpSlot, ptr %s, i32 0, i32 3
+  %ow = load i32, ptr %ow_p, !tbaa !14
+  %is_reg = icmp slt i32 %ow, 0
+  br i1 %is_reg, label %do_esc, label %done
+do_esc:
+  call void @up_region_escape(i64 %h, i32 %ow)
   br label %done
 done:
   ret void
@@ -3947,13 +3994,19 @@ set:
   %al = and i8 %st, 1
   %c1 = icmp ne i8 %al, 0
   %c2 = icmp eq i32 %sg, %gen
-  %c3 = icmp ult i32 %ow, %fn_scope
-  %a1 = and i1 %c1, %c2
-  %ok = and i1 %a1, %c3
-  br i1 %ok, label %flip, label %done
+  %alive = and i1 %c1, %c2
+  br i1 %alive, label %chk_depth, label %done
+chk_depth:
+  %ow_d = call i32 @up_scope_depth(i32 %ow)
+  %c3 = icmp ult i32 %ow_d, %fn_scope
+  br i1 %c3, label %flip, label %done
 flip:
   %st2 = and i8 %st, 251
   store i8 %st2, ptr %st_p
+  %is_reg = icmp slt i32 %ow, 0
+  br i1 %is_reg, label %do_esc, label %done
+do_esc:
+  call void @up_region_escape(i64 %h, i32 %ow)
   br label %done
 done:
   ret void
@@ -5297,11 +5350,53 @@ setup_go:
   br i1 %is_h, label %hloop, label %chk_clos
 chk_clos:
   %is_c = icmp eq i8 %ek, 3
-  br i1 %is_c, label %cloop_init, label %sloop
+  br i1 %is_c, label %cloop_init, label %chk_tag
+chk_tag:
+  %is_t = icmp eq i8 %ek, 4
+  br i1 %is_t, label %tloop_init, label %sloop
+tloop_init:
+  %tkp_p = getelementptr %UpList, ptr %pay, i32 0, i32 7
+  %tkp = load ptr, ptr %tkp_p
+  %tknull = icmp eq ptr %tkp, null
+  br i1 %tknull, label %done, label %tloop
+tloop:
+  %ti = phi i64 [ 0, %tloop_init ], [ %ti_next, %tnext ]
+  %tdone = icmp uge i64 %ti, %len
+  br i1 %tdone, label %done, label %tbody
+tbody:
+  %tbase = getelementptr { i8, i64 }, ptr %data, i64 %ti
+  %ttag_p = getelementptr { i8, i64 }, ptr %tbase, i32 0, i32 0
+  %ttag = load i8, ptr %ttag_p
+  %tneg = icmp slt i8 %ttag, 0
+  br i1 %tneg, label %tnext, label %t_check
+t_check:
+  %ttag64 = zext i8 %ttag to i64
+  %tkbp = getelementptr i8, ptr %tkp, i64 %ttag64
+  %tkb = load i8, ptr %tkbp
+  %tk_h1 = icmp eq i8 %tkb, 49
+  %tk_h4 = icmp uge i8 %tkb, 52
+  %tk_h = or i1 %tk_h1, %tk_h4
+  br i1 %tk_h, label %t_handle, label %t_chk_s
+t_handle:
+  %thp = getelementptr { i8, i64 }, ptr %tbase, i32 0, i32 1
+  %thv = load i64, ptr %thp
+  call void %hcb(i64 %thv, ptr %ctx)
+  br label %tnext
+t_chk_s:
+  %tk_s = icmp eq i8 %tkb, 50
+  br i1 %tk_s, label %t_str, label %tnext
+t_str:
+  %tsp = getelementptr { i8, i64 }, ptr %tbase, i32 0, i32 1
+  %ts64 = load i64, ptr %tsp
+  %tsv = inttoptr i64 %ts64 to ptr
+  call void %scb(ptr %tsv, ptr %ctx)
+  br label %tnext
+tnext:
+  %ti_next = add i64 %ti, 1
+  br label %tloop
 cloop_init:
-  %kp_p = getelementptr %UpList, ptr %pay, i32 0, i32 6
-  %kp64 = load i64, ptr %kp_p
-  %kp = inttoptr i64 %kp64 to ptr
+  %kp_p = getelementptr %UpList, ptr %pay, i32 0, i32 7
+  %kp = load ptr, ptr %kp_p
   %knull = icmp eq ptr %kp, null
   br i1 %knull, label %done, label %cloop
 cloop:
@@ -5341,7 +5436,7 @@ hbody:
   %hi_next = add i64 %hi, 1
   br label %hloop
 sloop:
-  %si = phi i64 [ 0, %chk_clos ], [ %si_next, %sbody ]
+  %si = phi i64 [ 0, %chk_tag ], [ %si_next, %sbody ]
   %sdone = icmp uge i64 %si, %len
   br i1 %sdone, label %done, label %sbody
 sbody:
@@ -5396,6 +5491,7 @@ fill:
   %p4 = getelementptr %UpList, ptr %pay, i32 0, i32 4
   %p5 = getelementptr %UpList, ptr %pay, i32 0, i32 5
   %p6 = getelementptr %UpList, ptr %pay, i32 0, i32 6
+  %p7 = getelementptr %UpList, ptr %pay, i32 0, i32 7
   store ptr %buf, ptr %p0
   store i64 %count, ptr %p1
   store i64 %cap, ptr %p2
@@ -5403,6 +5499,7 @@ fill:
   store i8 %elem_kind, ptr %p4
   store i8 0, ptr %p5
   store i64 0, ptr %p6
+  store ptr null, ptr %p7
   ret i64 %h
 }
 
@@ -5429,14 +5526,24 @@ fill:
   %p4 = getelementptr %UpList, ptr %pay, i32 0, i32 4
   %p5 = getelementptr %UpList, ptr %pay, i32 0, i32 5
   %p6 = getelementptr %UpList, ptr %pay, i32 0, i32 6
-  %k64 = ptrtoint ptr %kinds_str to i64
+  %p7 = getelementptr %UpList, ptr %pay, i32 0, i32 7
   store ptr %buf, ptr %p0
   store i64 %count, ptr %p1
   store i64 %cap, ptr %p2
   store i64 8, ptr %p3
   store i8 3, ptr %p4
   store i8 0, ptr %p5
-  store i64 %k64, ptr %p6
+  store i64 0, ptr %p6
+  store ptr %kinds_str, ptr %p7
+  ret i64 %h
+}
+
+define internal i64 @up_list_new_tagged(i32 %scope_id, i64 %count, ptr %tag_kinds_str, i32 %line, i32 %col) {
+entry:
+  %h = call i64 @up_list_new(i32 %scope_id, i64 %count, i64 16, i8 4, i32 %line, i32 %col)
+  %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 %line, i32 %col)
+  %p7 = getelementptr %UpList, ptr %pay, i32 0, i32 7
+  store ptr %tag_kinds_str, ptr %p7
   ret i64 %h
 }
 
@@ -5636,28 +5743,101 @@ entry:
   %src_p = call ptr @up_deref(i64 %src_h, i32 2147483647, i32 %line, i32 %col)
   %slp = getelementptr %UpList, ptr %src_p, i32 0, i32 1
   %sdp = getelementptr %UpList, ptr %src_p, i32 0, i32 0
+  %sesp = getelementptr %UpList, ptr %src_p, i32 0, i32 3
+  %sekp = getelementptr %UpList, ptr %src_p, i32 0, i32 4
+  %stkp = getelementptr %UpList, ptr %src_p, i32 0, i32 7
   %slen = load i64, ptr %slp
   %sdata = load ptr, ptr %sdp
+  %sesz = load i64, ptr %sesp
+  %sek = load i8, ptr %sekp
+  %stk = load ptr, ptr %stkp
+  %src_is_tag = icmp eq i8 %sek, 4
+  %eff_ek = select i1 %src_is_tag, i8 4, i8 %elem_kind
+  %src_wider = icmp ugt i64 %sesz, %elem_size
+  %eff_esz = select i1 %src_wider, i64 %sesz, i64 %elem_size
   %keep_len = icmp slt i64 %target_len, 0
   %out_len = select i1 %keep_len, i64 %slen, i64 %target_len
   %sc = call i32 @up_scope_current()
-  %dst_h = call i64 @up_list_new(i32 %sc, i64 %out_len, i64 %elem_size, i8 %elem_kind, i32 %line, i32 %col)
+  %dst_h = call i64 @up_list_new(i32 %sc, i64 %out_len, i64 %eff_esz, i8 %eff_ek, i32 %line, i32 %col)
   %dst_p = call ptr @up_deref(i64 %dst_h, i32 2147483647, i32 %line, i32 %col)
   %ddp = getelementptr %UpList, ptr %dst_p, i32 0, i32 0
   %ddata = load ptr, ptr %ddp
+  %is_tag = icmp eq i8 %eff_ek, 4
+  br i1 %is_tag, label %set_dtk, label %chk_copy
+set_dtk:
+  %dtkp = getelementptr %UpList, ptr %dst_p, i32 0, i32 7
+  store ptr %stk, ptr %dtkp
+  br label %chk_copy
+chk_copy:
   %less = icmp ult i64 %slen, %out_len
   %copy_n = select i1 %less, i64 %slen, i64 %out_len
-  %is_prim = icmp eq i8 %elem_kind, 0
-  br i1 %is_prim, label %prim_copy, label %managed_loop_pre
+  %is_prim = icmp eq i8 %eff_ek, 0
+  br i1 %is_prim, label %prim_copy, label %chk_tag_copy
 prim_copy:
   %has_copy = icmp ugt i64 %copy_n, 0
   br i1 %has_copy, label %do_memcpy, label %done
 do_memcpy:
-  %bytes = mul i64 %copy_n, %elem_size
+  %bytes = mul i64 %copy_n, %eff_esz
   %mc = call ptr @memcpy(ptr %ddata, ptr %sdata, i64 %bytes)
   br label %done
+chk_tag_copy:
+  br i1 %is_tag, label %tag_loop_pre, label %managed_loop_pre
+tag_loop_pre:
+  %has_stk = icmp ne ptr %stk, null
+  br label %tloop
+tloop:
+  %ti = phi i64 [ 0, %tag_loop_pre ], [ %ti_n, %tlatch ]
+  %tdone = icmp uge i64 %ti, %out_len
+  br i1 %tdone, label %done, label %tbody
+tbody:
+  %tin = icmp ult i64 %ti, %copy_n
+  %dtp = getelementptr { i8, i64 }, ptr %ddata, i64 %ti
+  br i1 %tin, label %tcopy, label %tpad
+tpad:
+  store { i8, i64 } { i8 -1, i64 0 }, ptr %dtp
+  br label %tlatch
+tcopy:
+  %stp = getelementptr { i8, i64 }, ptr %sdata, i64 %ti
+  %tv = load { i8, i64 }, ptr %stp
+  store { i8, i64 } %tv, ptr %dtp
+  %ttag = extractvalue { i8, i64 } %tv, 0
+  %tneg = icmp slt i8 %ttag, 0
+  br i1 %tneg, label %tlatch, label %tchk_stk
+tchk_stk:
+  br i1 %has_stk, label %tchk_k, label %tlatch
+tchk_k:
+  %ttag64 = zext i8 %ttag to i64
+  %tkbp = getelementptr i8, ptr %stk, i64 %ttag64
+  %tkb = load i8, ptr %tkbp
+  %tk_h1 = icmp eq i8 %tkb, 49
+  %tk_h4 = icmp uge i8 %tkb, 52
+  %tk_h = or i1 %tk_h1, %tk_h4
+  br i1 %tk_h, label %th_prom, label %tchk_s
+th_prom:
+  %thv = extractvalue { i8, i64 } %tv, 1
+  %thnz = icmp ne i64 %thv, 0
+  br i1 %thnz, label %th_do, label %tlatch
+th_do:
+  call void @up_mark_shared(i64 %thv)
+  call void @up_promote(i64 %thv, i32 %sc)
+  br label %tlatch
+tchk_s:
+  %tk_s = icmp eq i8 %tkb, 50
+  br i1 %tk_s, label %ts_prom, label %tlatch
+ts_prom:
+  %ts64 = extractvalue { i8, i64 } %tv, 1
+  %tsnz = icmp ne i64 %ts64, 0
+  br i1 %tsnz, label %ts_do, label %tlatch
+ts_do:
+  %tsv = inttoptr i64 %ts64 to ptr
+  call void @up_str_mark_shared(ptr %tsv)
+  call void @up_str_promote(ptr %tsv, i32 %sc)
+  br label %tlatch
+tlatch:
+  %ti_n = add i64 %ti, 1
+  br label %tloop
 managed_loop_pre:
-  %is_handle = icmp eq i8 %elem_kind, 1
+  %is_handle = icmp eq i8 %eff_ek, 1
   br label %mloop
 mloop:
   %i = phi i64 [ 0, %managed_loop_pre ], [ %i_next, %mlatch ]
@@ -5703,10 +5883,12 @@ entry:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
   %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
   %ekp = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %stkp = getelementptr %UpList, ptr %pay, i32 0, i32 7
   %data = load ptr, ptr %dp
   %len = load i64, ptr %lp
   %esz = load i64, ptr %esp
   %ek = load i8, ptr %ekp
+  %stk = load ptr, ptr %stkp
   %pos = icmp sgt i64 %count, 0
   %cnt = select i1 %pos, i64 %count, i64 0
   %mul_res = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %len, i64 %cnt)
@@ -5721,11 +5903,18 @@ rep_ovf:
 rep_ok:
   %sc = call i32 @up_scope_current()
   %out_h = call i64 @up_list_new(i32 %sc, i64 %tot, i64 %esz, i8 %ek, i32 %line, i32 %col)
+  %op0 = call ptr @up_deref(i64 %out_h, i32 2147483647, i32 %line, i32 %col)
+  %is_t0 = icmp eq i8 %ek, 4
+  br i1 %is_t0, label %rep_set_tk, label %rep_chk_empty
+rep_set_tk:
+  %otkp = getelementptr %UpList, ptr %op0, i32 0, i32 7
+  store ptr %stk, ptr %otkp
+  br label %rep_chk_empty
+rep_chk_empty:
   %empty = icmp eq i64 %tot, 0
   br i1 %empty, label %done, label %fill
 fill:
-  %op = call ptr @up_deref(i64 %out_h, i32 2147483647, i32 %line, i32 %col)
-  %odp = getelementptr %UpList, ptr %op, i32 0, i32 0
+  %odp = getelementptr %UpList, ptr %op0, i32 0, i32 0
   %odata = load ptr, ptr %odp
   %chunk_bytes = mul i64 %len, %esz
   %is_h = icmp eq i8 %ek, 1
@@ -5743,7 +5932,7 @@ mark_h_body:
   br label %mark_h_loop
 chk_s:
   %is_s = icmp eq i8 %ek, 2
-  br i1 %is_s, label %mark_s_loop, label %copy_loop
+  br i1 %is_s, label %mark_s_loop, label %chk_t
 mark_s_loop:
   %si = phi i64 [ 0, %chk_s ], [ %si_n, %mark_s_body ]
   %sd = icmp uge i64 %si, %len
@@ -5755,8 +5944,53 @@ mark_s_body:
   call void @up_str_promote(ptr %sp, i32 %sc)
   %si_n = add i64 %si, 1
   br label %mark_s_loop
+chk_t:
+  %has_tk = icmp ne ptr %stk, null
+  %do_t = and i1 %is_t0, %has_tk
+  br i1 %do_t, label %mark_t_loop, label %copy_loop
+mark_t_loop:
+  %ti = phi i64 [ 0, %chk_t ], [ %ti_n, %mark_t_next ]
+  %td = icmp uge i64 %ti, %len
+  br i1 %td, label %copy_loop, label %mark_t_body
+mark_t_body:
+  %tp_e = getelementptr { i8, i64 }, ptr %data, i64 %ti
+  %tv = load { i8, i64 }, ptr %tp_e
+  %ttag = extractvalue { i8, i64 } %tv, 0
+  %tneg = icmp slt i8 %ttag, 0
+  br i1 %tneg, label %mark_t_next, label %mark_t_chk
+mark_t_chk:
+  %ttag64 = zext i8 %ttag to i64
+  %tkbp = getelementptr i8, ptr %stk, i64 %ttag64
+  %tkb = load i8, ptr %tkbp
+  %tk_h1 = icmp eq i8 %tkb, 49
+  %tk_h4 = icmp uge i8 %tkb, 52
+  %tk_h = or i1 %tk_h1, %tk_h4
+  br i1 %tk_h, label %mark_t_h, label %mark_t_cs
+mark_t_h:
+  %thv = extractvalue { i8, i64 } %tv, 1
+  %thnz = icmp ne i64 %thv, 0
+  br i1 %thnz, label %mark_t_h_do, label %mark_t_next
+mark_t_h_do:
+  call void @up_mark_shared(i64 %thv)
+  call void @up_promote(i64 %thv, i32 %sc)
+  br label %mark_t_next
+mark_t_cs:
+  %tk_s = icmp eq i8 %tkb, 50
+  br i1 %tk_s, label %mark_t_s, label %mark_t_next
+mark_t_s:
+  %ts64 = extractvalue { i8, i64 } %tv, 1
+  %tsnz = icmp ne i64 %ts64, 0
+  br i1 %tsnz, label %mark_t_s_do, label %mark_t_next
+mark_t_s_do:
+  %tsv = inttoptr i64 %ts64 to ptr
+  call void @up_str_mark_shared(ptr %tsv)
+  call void @up_str_promote(ptr %tsv, i32 %sc)
+  br label %mark_t_next
+mark_t_next:
+  %ti_n = add i64 %ti, 1
+  br label %mark_t_loop
 copy_loop:
-  %ci = phi i64 [ 0, %chk_s ], [ 0, %mark_h_loop ], [ 0, %mark_s_loop ], [ %ci_n, %copy_body ]
+  %ci = phi i64 [ 0, %chk_t ], [ 0, %mark_h_loop ], [ 0, %mark_s_loop ], [ 0, %mark_t_loop ], [ %ci_n, %copy_body ]
   %cd = icmp uge i64 %ci, %cnt
   br i1 %cd, label %done, label %copy_body
 copy_body:
@@ -5803,6 +6037,82 @@ go:
   ret i64 %h
 }
 
+define internal i64 @up_hash_tagged_val(i8 %tkb, i64 %pay) {
+entry:
+  %is_s = icmp eq i8 %tkb, 50
+  br i1 %is_s, label %do_s, label %chk_f
+do_s:
+  %s_z = icmp eq i64 %pay, 0
+  br i1 %s_z, label %do_i, label %do_snn
+do_snn:
+  %sp = inttoptr i64 %pay to ptr
+  %sh = call i64 @up_hash_str(ptr %sp)
+  ret i64 %sh
+chk_f:
+  %is_f = icmp eq i8 %tkb, 51
+  br i1 %is_f, label %do_f, label %chk_l
+do_f:
+  %fv = bitcast i64 %pay to double
+  %fh = call i64 @up_hash_f64(double %fv)
+  ret i64 %fh
+chk_l:
+  %is_l = icmp eq i8 %tkb, 52
+  br i1 %is_l, label %do_l, label %chk_m
+do_l:
+  %l_z = icmp eq i64 %pay, 0
+  br i1 %l_z, label %do_i, label %do_lnn
+do_lnn:
+  %lh = call i64 @up_list_hash(i64 %pay)
+  ret i64 %lh
+chk_m:
+  %is_m = icmp eq i8 %tkb, 53
+  br i1 %is_m, label %do_m, label %chk_b
+do_m:
+  %m_z = icmp eq i64 %pay, 0
+  br i1 %m_z, label %do_i, label %do_mnn
+do_mnn:
+  %mfn = load ptr, ptr @up_g_gmap_hash_fn
+  %hmfn = icmp ne ptr %mfn, null
+  br i1 %hmfn, label %do_mcall, label %do_i
+do_mcall:
+  %mh = call i64 %mfn(i64 %pay)
+  ret i64 %mh
+chk_b:
+  %is_by = icmp eq i8 %tkb, 54
+  %is_bb = icmp eq i8 %tkb, 55
+  %is_buf = or i1 %is_by, %is_bb
+  br i1 %is_buf, label %do_b, label %do_i
+do_b:
+  %b_z = icmp eq i64 %pay, 0
+  br i1 %b_z, label %do_i, label %do_bnn
+do_bnn:
+  %tid = select i1 %is_by, i32 2147483620, i32 2147483612
+  %bp = call ptr @up_deref(i64 %pay, i32 %tid, i32 0, i32 0)
+  %dp_p = getelementptr { ptr, i64 }, ptr %bp, i32 0, i32 0
+  %lp_p = getelementptr { ptr, i64 }, ptr %bp, i32 0, i32 1
+  %bd = load ptr, ptr %dp_p
+  %bn = load i64, ptr %lp_p
+  br label %bloop
+bloop:
+  %bi = phi i64 [ 0, %do_bnn ], [ %bi_n, %bstep ]
+  %bacc = phi i64 [ -3750763034362895579, %do_bnn ], [ %bacc_n, %bstep ]
+  %bdone = icmp uge i64 %bi, %bn
+  br i1 %bdone, label %bret, label %bstep
+bstep:
+  %bbp = getelementptr i8, ptr %bd, i64 %bi
+  %bbv = load i8, ptr %bbp
+  %bb64 = zext i8 %bbv to i64
+  %bx = xor i64 %bacc, %bb64
+  %bacc_n = mul i64 %bx, 1099511628211
+  %bi_n = add i64 %bi, 1
+  br label %bloop
+bret:
+  ret i64 %bacc
+do_i:
+  %ih = call i64 @up_hash_i64(i64 %pay)
+  ret i64 %ih
+}
+
 define internal i64 @up_list_hash(i64 %h) {
 entry:
   %pay = call ptr @up_deref(i64 %h, i32 2147483647, i32 0, i32 0)
@@ -5825,7 +6135,49 @@ compute:
   %ek = load i8, ptr %ekp
   %seed = call i64 @up_hash_i64(i64 %len)
   %is_str = icmp eq i8 %ek, 2
-  br i1 %is_str, label %sloop, label %chk_sz
+  br i1 %is_str, label %sloop, label %chk_tag_h
+chk_tag_h:
+  %is_tag_h = icmp eq i8 %ek, 4
+  br i1 %is_tag_h, label %tloop_pre, label %chk_sz
+tloop_pre:
+  %htkp_p = getelementptr %UpList, ptr %pay, i32 0, i32 7
+  %htkp = load ptr, ptr %htkp_p
+  %h_has_tk = icmp ne ptr %htkp, null
+  br label %tloop_h
+tloop_h:
+  %ti = phi i64 [ 0, %tloop_pre ], [ %ti_n, %tlatch_h ]
+  %th = phi i64 [ %seed, %tloop_pre ], [ %th_n, %tlatch_h ]
+  %td = icmp uge i64 %ti, %len
+  br i1 %td, label %ret_t_h, label %tbody_h
+tbody_h:
+  %tep = getelementptr { i8, i64 }, ptr %data, i64 %ti
+  %tv = load { i8, i64 }, ptr %tep
+  %ttg = extractvalue { i8, i64 } %tv, 0
+  %tpy = extractvalue { i8, i64 } %tv, 1
+  %ttg64 = sext i8 %ttg to i64
+  %tneg = icmp slt i8 %ttg, 0
+  br i1 %tneg, label %tpay_i, label %tchk_k_h
+tchk_k_h:
+  br i1 %h_has_tk, label %tload_k_h, label %tpay_i
+tload_k_h:
+  %tkidx = zext i8 %ttg to i64
+  %tkbp_h = getelementptr i8, ptr %htkp, i64 %tkidx
+  %tkb_h = load i8, ptr %tkbp_h
+  %ts_h = call i64 @up_hash_tagged_val(i8 %tkb_h, i64 %tpy)
+  br label %tlatch_h
+tpay_i:
+  %ti_h = call i64 @up_hash_i64(i64 %tpy)
+  br label %tlatch_h
+tlatch_h:
+  %tp_h = phi i64 [ %ts_h, %tload_k_h ], [ %ti_h, %tpay_i ]
+  %tm0 = mul i64 %th, 1099511628211
+  %tm1 = xor i64 %tm0, %ttg64
+  %tm2 = mul i64 %tm1, 1099511628211
+  %th_n = xor i64 %tm2, %tp_h
+  %ti_n = add i64 %ti, 1
+  br label %tloop_h
+ret_t_h:
+  ret i64 %th
 chk_sz:
   %is1 = icmp eq i64 %esz, 1
   br i1 %is1, label %bloop, label %chk_sz8
@@ -6129,9 +6481,11 @@ prep:
   %slp = getelementptr %UpList, ptr %ps, i32 0, i32 1
   %sep = getelementptr %UpList, ptr %ps, i32 0, i32 3
   %skp = getelementptr %UpList, ptr %ps, i32 0, i32 4
+  %stkp = getelementptr %UpList, ptr %ps, i32 0, i32 7
   %slen = load i64, ptr %slp
   %esz = load i64, ptr %sep
   %ek = load i8, ptr %skp
+  %stkp_ptr = load ptr, ptr %stkp
   %dsc = call i32 @up_handle_owner_scope(i64 %dst)
   br label %loop
 loop:
@@ -6153,11 +6507,49 @@ prom_h:
   br label %latch
 chk_s:
   %is_s = icmp eq i8 %ek, 2
-  br i1 %is_s, label %prom_s, label %latch
+  br i1 %is_s, label %prom_s, label %chk_t
 prom_s:
   %vs = load ptr, ptr %dst_p
   call void @up_str_mark_shared(ptr %vs)
   call void @up_str_promote(ptr %vs, i32 %dsc)
+  br label %latch
+chk_t:
+  %is_t = icmp eq i8 %ek, 4
+  %has_tk = icmp ne ptr %stkp_ptr, null
+  %do_t = and i1 %is_t, %has_tk
+  br i1 %do_t, label %prom_t, label %latch
+prom_t:
+  %tv = load { i8, i64 }, ptr %dst_p
+  %ttag = extractvalue { i8, i64 } %tv, 0
+  %tneg = icmp slt i8 %ttag, 0
+  br i1 %tneg, label %latch, label %prom_t_chk
+prom_t_chk:
+  %ttag64 = zext i8 %ttag to i64
+  %tkbp = getelementptr i8, ptr %stkp_ptr, i64 %ttag64
+  %tkb = load i8, ptr %tkbp
+  %tk_h1 = icmp eq i8 %tkb, 49
+  %tk_h4 = icmp uge i8 %tkb, 52
+  %tk_h = or i1 %tk_h1, %tk_h4
+  br i1 %tk_h, label %prom_t_h, label %prom_t_cs
+prom_t_h:
+  %thv = extractvalue { i8, i64 } %tv, 1
+  %thnz = icmp ne i64 %thv, 0
+  br i1 %thnz, label %prom_t_h_do, label %latch
+prom_t_h_do:
+  call void @up_mark_shared(i64 %thv)
+  call void @up_promote(i64 %thv, i32 %dsc)
+  br label %latch
+prom_t_cs:
+  %tk_s = icmp eq i8 %tkb, 50
+  br i1 %tk_s, label %prom_t_s, label %latch
+prom_t_s:
+  %ts64 = extractvalue { i8, i64 } %tv, 1
+  %tsnz = icmp ne i64 %ts64, 0
+  br i1 %tsnz, label %prom_t_s_do, label %latch
+prom_t_s_do:
+  %tsv = inttoptr i64 %ts64 to ptr
+  call void @up_str_mark_shared(ptr %tsv)
+  call void @up_str_promote(ptr %tsv, i32 %dsc)
   br label %latch
 latch:
   %i_n = add i64 %i, 1
@@ -6817,10 +7209,12 @@ entry:
   %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
   %esp = getelementptr %UpList, ptr %pay, i32 0, i32 3
   %ekp = getelementptr %UpList, ptr %pay, i32 0, i32 4
+  %stkp_p = getelementptr %UpList, ptr %pay, i32 0, i32 7
   %data = load ptr, ptr %dp
   %len = load i64, ptr %lp
   %esz = load i64, ptr %esp
   %ek = load i8, ptr %ekp
+  %stk_ptr = load ptr, ptr %stkp_p
   %s_neg = icmp slt i64 %start_in, 0
   %st0 = select i1 %s_neg, i64 0, i64 %start_in
   %s_gt = icmp sgt i64 %st0, %len
@@ -6835,11 +7229,18 @@ entry:
   %n = select i1 %empty, i64 0, i64 %diff
   %sc = call i32 @up_scope_current()
   %out = call i64 @up_list_new(i32 %sc, i64 %n, i64 %esz, i8 %ek, i32 %line, i32 %col)
+  %opay0 = call ptr @up_deref(i64 %out, i32 2147483647, i32 %line, i32 %col)
+  %is_t0 = icmp eq i8 %ek, 4
+  br i1 %is_t0, label %copy_tk, label %chk_empty
+copy_tk:
+  %otkp = getelementptr %UpList, ptr %opay0, i32 0, i32 7
+  store ptr %stk_ptr, ptr %otkp
+  br label %chk_empty
+chk_empty:
   %is0 = icmp eq i64 %n, 0
   br i1 %is0, label %done, label %copy_data
 copy_data:
-  %opay = call ptr @up_deref(i64 %out, i32 2147483647, i32 %line, i32 %col)
-  %odp = getelementptr %UpList, ptr %opay, i32 0, i32 0
+  %odp = getelementptr %UpList, ptr %opay0, i32 0, i32 0
   %odata = load ptr, ptr %odp
   %soff = mul i64 %st, %esz
   %src_p = getelementptr i8, ptr %data, i64 %soff
@@ -6860,7 +7261,7 @@ mark_h_body:
   br label %mark_h_loop
 chk_s:
   %is_s = icmp eq i8 %ek, 2
-  br i1 %is_s, label %mark_s_loop, label %done
+  br i1 %is_s, label %mark_s_loop, label %chk_t
 mark_s_loop:
   %si = phi i64 [ 0, %chk_s ], [ %si_n, %mark_s_body ]
   %sd = icmp uge i64 %si, %n
@@ -6872,6 +7273,52 @@ mark_s_body:
   call void @up_str_promote(ptr %sp, i32 %sc)
   %si_n = add i64 %si, 1
   br label %mark_s_loop
+chk_t:
+  %tkp = bitcast ptr %stk_ptr to ptr
+  %has_tk = icmp ne ptr %tkp, null
+  %do_t = and i1 %is_t0, %has_tk
+  br i1 %do_t, label %mark_t_loop, label %done
+mark_t_loop:
+  %ti = phi i64 [ 0, %chk_t ], [ %ti_n, %mark_t_next ]
+  %td = icmp uge i64 %ti, %n
+  br i1 %td, label %done, label %mark_t_body
+mark_t_body:
+  %tp_e = getelementptr { i8, i64 }, ptr %odata, i64 %ti
+  %tv = load { i8, i64 }, ptr %tp_e
+  %ttag = extractvalue { i8, i64 } %tv, 0
+  %tneg = icmp slt i8 %ttag, 0
+  br i1 %tneg, label %mark_t_next, label %mark_t_chk
+mark_t_chk:
+  %ttag64 = zext i8 %ttag to i64
+  %tkbp = getelementptr i8, ptr %tkp, i64 %ttag64
+  %tkb = load i8, ptr %tkbp
+  %tk_h1 = icmp eq i8 %tkb, 49
+  %tk_h4 = icmp uge i8 %tkb, 52
+  %tk_h = or i1 %tk_h1, %tk_h4
+  br i1 %tk_h, label %mark_t_h, label %mark_t_cs
+mark_t_h:
+  %thv = extractvalue { i8, i64 } %tv, 1
+  %thnz = icmp ne i64 %thv, 0
+  br i1 %thnz, label %mark_t_h_do, label %mark_t_next
+mark_t_h_do:
+  call void @up_mark_shared(i64 %thv)
+  call void @up_promote(i64 %thv, i32 %sc)
+  br label %mark_t_next
+mark_t_cs:
+  %tk_s = icmp eq i8 %tkb, 50
+  br i1 %tk_s, label %mark_t_s, label %mark_t_next
+mark_t_s:
+  %ts64 = extractvalue { i8, i64 } %tv, 1
+  %tsnz = icmp ne i64 %ts64, 0
+  br i1 %tsnz, label %mark_t_s_do, label %mark_t_next
+mark_t_s_do:
+  %tsv = inttoptr i64 %ts64 to ptr
+  call void @up_str_mark_shared(ptr %tsv)
+  call void @up_str_promote(ptr %tsv, i32 %sc)
+  br label %mark_t_next
+mark_t_next:
+  %ti_n = add i64 %ti, 1
+  br label %mark_t_loop
 done:
   ret i64 %out
 }
@@ -7983,6 +8430,12 @@ b1:
   %s1 = call ptr @up_str_alloc(i64 1)
   %c1 = trunc i64 %cp to i8
   store i8 %c1, ptr %s1
+  %is_nul_cp = icmp eq i8 %c1, 0
+  br i1 %is_nul_cp, label %b1_nul, label %b1_ret
+b1_nul:
+  store atomic i8 1, ptr @up_g_has_nul_str monotonic, align 1
+  br label %b1_ret
+b1_ret:
   ret ptr %s1
 chk2:
   %is2 = icmp ule i64 %cp, 2047
@@ -8049,13 +8502,9 @@ b4:
 define internal i64 @up_ord(ptr %s) inlinehint {
 entry:
   %z = icmp eq ptr %s, null
-  br i1 %z, label %ret0, label %ld0
+  br i1 %z, label %ret0, label %ld_b0
 ret0:
   ret i64 0
-ld0:
-  %slen = call i64 @up_str_len(ptr %s)
-  %e_len = icmp eq i64 %slen, 0
-  br i1 %e_len, label %ret0, label %ld_b0
 ld_b0:
   %b0 = load i8, ptr %s
   %e0 = icmp eq i8 %b0, 0
@@ -8063,9 +8512,12 @@ ld_b0:
 dec:
   %u0 = zext i8 %b0 to i64
   %is1 = icmp ult i64 %u0, 128
-  br i1 %is1, label %r1, label %chk2
+  br i1 %is1, label %r1, label %chk_utf8
 r1:
   ret i64 %u0
+chk_utf8:
+  %slen = call i64 @up_str_len_fast(ptr %s)
+  br label %chk2
 chk2:
   %m2 = and i64 %u0, 224
   %is2 = icmp eq i64 %m2, 192
@@ -8167,6 +8619,50 @@ copy:
   ret ptr %dst
 }
 
+define internal ptr @up_str_export_raw(ptr %s) {
+entry:
+  %z = icmp eq ptr %s, null
+  br i1 %z, label %ret_z, label %copy
+ret_z:
+  ret ptr null
+copy:
+  %n = call i64 @up_str_len(ptr %s)
+  %tot = add i64 %n, 9
+  %raw = call ptr @malloc(i64 %tot)
+  %ok = icmp ne ptr %raw, null
+  br i1 %ok, label %fill, label %oom
+oom:
+  call void @up_oom()
+  unreachable
+fill:
+  store i64 %n, ptr %raw
+  %dst = getelementptr i8, ptr %raw, i64 8
+  %has = icmp sgt i64 %n, 0
+  br i1 %has, label %cp, label %term
+cp:
+  %mc = call ptr @memcpy(ptr %dst, ptr %s, i64 %n)
+  br label %term
+term:
+  %ep = getelementptr i8, ptr %dst, i64 %n
+  store i8 0, ptr %ep
+  ret ptr %raw
+}
+
+define internal ptr @up_str_copy_from_raw(ptr %raw) {
+entry:
+  %z = icmp eq ptr %raw, null
+  br i1 %z, label %ret_empty, label %copy
+ret_empty:
+  %e = call ptr @up_str_alloc(i64 0)
+  store i8 0, ptr %e
+  ret ptr %e
+copy:
+  %n = load i64, ptr %raw
+  %src = getelementptr i8, ptr %raw, i64 8
+  %dst = call ptr @up_str_copy_scope(ptr %src, i64 %n)
+  ret ptr %dst
+}
+
 define internal ptr @up_str_adopt_raw(ptr %raw) {
 entry:
   %z = icmp eq ptr %raw, null
@@ -8176,10 +8672,9 @@ ret_empty:
   store i8 0, ptr %e
   ret ptr %e
 copy:
-  %n = call i64 @strlen(ptr %raw)
-  %dst = call ptr @up_str_alloc(i64 %n)
-  %n1 = add i64 %n, 1
-  %mc = call ptr @memcpy(ptr %dst, ptr %raw, i64 %n1)
+  %n = load i64, ptr %raw
+  %src = getelementptr i8, ptr %raw, i64 8
+  %dst = call ptr @up_str_copy_scope(ptr %src, i64 %n)
   call void @free(ptr %raw)
   ret ptr %dst
 }
@@ -8252,22 +8747,7 @@ mark_j:
   store i8 1, ptr %jp
   br label %chk_str
 chk_str:
-  %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
-  %rk = load i8, ptr %rkp
-  %is_str = icmp ne i8 %rk, 0
-  br i1 %is_str, label %free_str, label %mark_c
-free_str:
-  %rp = getelementptr %UpFlowBox, ptr %box, i32 0, i32 1
-  %r64 = load i64, ptr %rp
-  %rawp = inttoptr i64 %r64 to ptr
-  %nz = icmp ne ptr %rawp, null
-  br i1 %nz, label %do_free, label %clr_str
-do_free:
-  call void @free(ptr %rawp)
-  br label %clr_str
-clr_str:
-  store i64 0, ptr %rp
-  store i8 0, ptr %rkp
+  call void @up_flow_free_ret(ptr %box)
   br label %mark_c
 mark_c:
   %cp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 6
@@ -8308,8 +8788,8 @@ entry:
   %bz = icmp eq ptr %b_in, null
   %a = select i1 %az, ptr @.rt_str_empty, ptr %a_in
   %b = select i1 %bz, ptr @.rt_str_empty, ptr %b_in
-  %la = call i64 @up_str_len(ptr %a)
-  %lb = call i64 @up_str_len(ptr %b)
+  %la = call i64 @up_str_len_fast(ptr %a)
+  %lb = call i64 @up_str_len_fast(ptr %b)
   %tot = add i64 %la, %lb
   %res = call ptr @up_str_alloc(i64 %tot)
   %m1 = call ptr @memcpy(ptr %res, ptr %a, i64 %la)
@@ -8346,6 +8826,31 @@ fallback_lit:
   ret i64 %n2
 }
 
+define internal i64 @up_str_len_nul_slow(ptr %s) cold noinline nounwind {
+entry:
+  %n = call i64 @up_str_len(ptr %s)
+  ret i64 %n
+}
+
+define internal i64 @up_str_len_fast(ptr %s) alwaysinline nounwind {
+entry:
+  %z = icmp eq ptr %s, null
+  br i1 %z, label %ret0, label %chk
+ret0:
+  ret i64 0
+chk:
+  %hn = load atomic i8, ptr @up_g_has_nul_str monotonic, align 1
+  %has_nul = icmp ne i8 %hn, 0
+  %slow = call i1 @llvm.expect.i1(i1 %has_nul, i1 false)
+  br i1 %slow, label %nul_path, label %c_path
+c_path:
+  %n = call i64 @strlen(ptr %s)
+  ret i64 %n
+nul_path:
+  %nl = call i64 @up_str_len_nul_slow(ptr %s)
+  ret i64 %nl
+}
+
 define internal i8 @up_str_byte_at(ptr %s, i64 %idx, i32 %line, i32 %col) inlinehint {
 entry:
   %len = call i64 @up_str_len(ptr %s)
@@ -8369,7 +8874,7 @@ entry:
 
 define internal ptr @up_str_char_at(ptr %s, i64 %idx, i32 %line, i32 %col) inlinehint {
 entry:
-  %inited = load i8, ptr @up_g_char_tbl_ok
+  %inited = load atomic i8, ptr @up_g_char_tbl_ok acquire, align 1
   %need = icmp eq i8 %inited, 0
   br i1 %need, label %init_loop, label %lookup
 init_loop:
@@ -8384,7 +8889,7 @@ init_body:
   %ni = add i64 %i, 1
   br label %init_loop
 init_fin:
-  store i8 1, ptr @up_g_char_tbl_ok
+  store atomic i8 1, ptr @up_g_char_tbl_ok release, align 1
   br label %lookup
 lookup:
   %b = call i8 @up_str_byte_at(ptr %s, i64 %idx, i32 %line, i32 %col)
@@ -8546,7 +9051,7 @@ lookup:
 
 define internal i1 @up_span_eq_str(%UpSpan %sp, ptr %s) inlinehint {
 entry:
-  %slen = call i64 @up_str_len(ptr %s)
+  %slen = call i64 @up_str_len_fast(ptr %s)
   %n = extractvalue %UpSpan %sp, 1
   %eq_len = icmp eq i64 %n, %slen
   br i1 %eq_len, label %cmp, label %ret_f
@@ -8564,9 +9069,52 @@ ret_f:
   ret i1 false
 }
 
+define internal i1 @up_span_eq_span(%UpSpan %a, %UpSpan %b) inlinehint {
+entry:
+  %na = extractvalue %UpSpan %a, 1
+  %nb = extractvalue %UpSpan %b, 1
+  %eq_len = icmp eq i64 %na, %nb
+  br i1 %eq_len, label %cmp, label %ret_f
+cmp:
+  %is0 = icmp eq i64 %na, 0
+  br i1 %is0, label %ret_t, label %do_cmp
+do_cmp:
+  %ba = extractvalue %UpSpan %a, 0
+  %bb = extractvalue %UpSpan %b, 0
+  %c = call i32 @memcmp(ptr %ba, ptr %bb, i64 %na)
+  %ok = icmp eq i32 %c, 0
+  ret i1 %ok
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal i1 @up_span_ends_with(%UpSpan %sp, ptr %suffix) inlinehint {
+entry:
+  %slen = call i64 @up_str_len_fast(ptr %suffix)
+  %n = extractvalue %UpSpan %sp, 1
+  %ok_len = icmp uge i64 %n, %slen
+  br i1 %ok_len, label %cmp, label %ret_f
+cmp:
+  %is0 = icmp eq i64 %slen, 0
+  br i1 %is0, label %ret_t, label %do_cmp
+do_cmp:
+  %base = extractvalue %UpSpan %sp, 0
+  %off = sub i64 %n, %slen
+  %tail = getelementptr i8, ptr %base, i64 %off
+  %c = call i32 @memcmp(ptr %tail, ptr %suffix, i64 %slen)
+  %ok = icmp eq i32 %c, 0
+  ret i1 %ok
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define internal i1 @up_span_starts_with(%UpSpan %sp, ptr %prefix) inlinehint {
 entry:
-  %plen = call i64 @up_str_len(ptr %prefix)
+  %plen = call i64 @up_str_len_fast(ptr %prefix)
   %n = extractvalue %UpSpan %sp, 1
   %ok_len = icmp uge i64 %n, %plen
   br i1 %ok_len, label %cmp, label %ret_f
@@ -8582,6 +9130,111 @@ ret_t:
   ret i1 true
 ret_f:
   ret i1 false
+}
+
+define internal i1 @up_is_ascii_ws(i8 %b) alwaysinline {
+entry:
+  %sp = icmp eq i8 %b, 32
+  %tb = icmp eq i8 %b, 9
+  %nl = icmp eq i8 %b, 10
+  %cr = icmp eq i8 %b, 13
+  %vt = icmp eq i8 %b, 11
+  %ff = icmp eq i8 %b, 12
+  %o1 = or i1 %sp, %tb
+  %o2 = or i1 %nl, %cr
+  %o3 = or i1 %vt, %ff
+  %o12 = or i1 %o1, %o2
+  %res = or i1 %o12, %o3
+  ret i1 %res
+}
+
+define internal %UpSpan @up_span_trim_start(%UpSpan %sp) inlinehint {
+entry:
+  %base = extractvalue %UpSpan %sp, 0
+  %n = extractvalue %UpSpan %sp, 1
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %step ]
+  %lt = icmp slt i64 %i, %n
+  br i1 %lt, label %chk, label %done
+chk:
+  %p = getelementptr i8, ptr %base, i64 %i
+  %b = load i8, ptr %p
+  %ws = call i1 @up_is_ascii_ws(i8 %b)
+  br i1 %ws, label %step, label %done
+step:
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  %nb = getelementptr i8, ptr %base, i64 %i
+  %nl = sub i64 %n, %i
+  %r0 = insertvalue %UpSpan undef, ptr %nb, 0
+  %r1 = insertvalue %UpSpan %r0, i64 %nl, 1
+  ret %UpSpan %r1
+}
+
+define internal %UpSpan @up_span_trim_end(%UpSpan %sp) inlinehint {
+entry:
+  %base = extractvalue %UpSpan %sp, 0
+  %n = extractvalue %UpSpan %sp, 1
+  br label %loop
+loop:
+  %j = phi i64 [ %n, %entry ], [ %nj, %step ]
+  %gt = icmp sgt i64 %j, 0
+  br i1 %gt, label %chk, label %done
+chk:
+  %jm1 = sub i64 %j, 1
+  %p = getelementptr i8, ptr %base, i64 %jm1
+  %b = load i8, ptr %p
+  %ws = call i1 @up_is_ascii_ws(i8 %b)
+  br i1 %ws, label %step, label %done
+step:
+  %nj = sub i64 %j, 1
+  br label %loop
+done:
+  %r0 = insertvalue %UpSpan undef, ptr %base, 0
+  %r1 = insertvalue %UpSpan %r0, i64 %j, 1
+  ret %UpSpan %r1
+}
+
+define internal %UpSpan @up_span_trim(%UpSpan %sp) inlinehint {
+entry:
+  %s1 = call %UpSpan @up_span_trim_start(%UpSpan %sp)
+  %s2 = call %UpSpan @up_span_trim_end(%UpSpan %s1)
+  ret %UpSpan %s2
+}
+
+define internal %UpSpan @up_span_strip_prefix(%UpSpan %sp, ptr %prefix) inlinehint {
+entry:
+  %ok = call i1 @up_span_starts_with(%UpSpan %sp, ptr %prefix)
+  br i1 %ok, label %strip, label %keep
+strip:
+  %plen = call i64 @up_str_len_fast(ptr %prefix)
+  %base = extractvalue %UpSpan %sp, 0
+  %n = extractvalue %UpSpan %sp, 1
+  %nb = getelementptr i8, ptr %base, i64 %plen
+  %nl = sub i64 %n, %plen
+  %r0 = insertvalue %UpSpan undef, ptr %nb, 0
+  %r1 = insertvalue %UpSpan %r0, i64 %nl, 1
+  ret %UpSpan %r1
+keep:
+  ret %UpSpan %sp
+}
+
+define internal %UpSpan @up_span_strip_suffix(%UpSpan %sp, ptr %suffix) inlinehint {
+entry:
+  %ok = call i1 @up_span_ends_with(%UpSpan %sp, ptr %suffix)
+  br i1 %ok, label %strip, label %keep
+strip:
+  %slen = call i64 @up_str_len_fast(ptr %suffix)
+  %base = extractvalue %UpSpan %sp, 0
+  %n = extractvalue %UpSpan %sp, 1
+  %nl = sub i64 %n, %slen
+  %r0 = insertvalue %UpSpan undef, ptr %base, 0
+  %r1 = insertvalue %UpSpan %r0, i64 %nl, 1
+  ret %UpSpan %r1
+keep:
+  ret %UpSpan %sp
 }
 
 define internal ptr @up_span_to_str(%UpSpan %sp) inlinehint {
@@ -8649,13 +9302,111 @@ done:
   ret i64 %dst_h
 }
 
-define internal i32 @up_str_cmp(ptr %a_in, ptr %b_in) inlinehint {
+define internal i64 @up_span_to_list_tagged(%UpSpan %sp, ptr %tag_kinds_str, i32 %line, i32 %col) {
+entry:
+  %base = extractvalue %UpSpan %sp, 0
+  %len = extractvalue %UpSpan %sp, 1
+  %sc = call i32 @up_scope_current()
+  %dst_h = call i64 @up_list_new_tagged(i32 %sc, i64 %len, ptr %tag_kinds_str, i32 %line, i32 %col)
+  %has = icmp ugt i64 %len, 0
+  br i1 %has, label %copy_init, label %done
+copy_init:
+  %dst_p = call ptr @up_deref(i64 %dst_h, i32 2147483647, i32 %line, i32 %col)
+  %ddp = getelementptr %UpList, ptr %dst_p, i32 0, i32 0
+  %ddata = load ptr, ptr %ddp
+  br label %tloop
+tloop:
+  %i = phi i64 [ 0, %copy_init ], [ %i_n, %tlatch ]
+  %tdone = icmp uge i64 %i, %len
+  br i1 %tdone, label %done, label %tbody
+tbody:
+  %sp_e = getelementptr { i8, i64 }, ptr %base, i64 %i
+  %dp_e = getelementptr { i8, i64 }, ptr %ddata, i64 %i
+  %tv = load { i8, i64 }, ptr %sp_e
+  store { i8, i64 } %tv, ptr %dp_e
+  %ttag = extractvalue { i8, i64 } %tv, 0
+  %tneg = icmp slt i8 %ttag, 0
+  br i1 %tneg, label %tlatch, label %tcheck
+tcheck:
+  %ttag64 = zext i8 %ttag to i64
+  %tkbp = getelementptr i8, ptr %tag_kinds_str, i64 %ttag64
+  %tkb = load i8, ptr %tkbp
+  %is_h1 = icmp eq i8 %tkb, 49
+  %is_h4 = icmp uge i8 %tkb, 52
+  %is_h = or i1 %is_h1, %is_h4
+  br i1 %is_h, label %th, label %tchk_s
+th:
+  %hv = extractvalue { i8, i64 } %tv, 1
+  %hnz = icmp ne i64 %hv, 0
+  br i1 %hnz, label %th_do, label %tlatch
+th_do:
+  call void @up_mark_shared(i64 %hv)
+  call void @up_promote(i64 %hv, i32 %sc)
+  br label %tlatch
+tchk_s:
+  %is_s = icmp eq i8 %tkb, 50
+  br i1 %is_s, label %ts, label %tlatch
+ts:
+  %sv64 = extractvalue { i8, i64 } %tv, 1
+  %snz = icmp ne i64 %sv64, 0
+  br i1 %snz, label %ts_do, label %tlatch
+ts_do:
+  %sv = inttoptr i64 %sv64 to ptr
+  call void @up_str_mark_shared(ptr %sv)
+  call void @up_str_promote(ptr %sv, i32 %sc)
+  br label %tlatch
+tlatch:
+  %i_n = add i64 %i, 1
+  br label %tloop
+done:
+  ret i64 %dst_h
+}
+
+@up_g_has_nul_str = internal global i8 0
+
+define internal i32 @up_str_cmp_nul_slow(ptr %a, ptr %b) cold noinline nounwind {
+entry:
+  %na = call i64 @up_str_len(ptr %a)
+  %nb = call i64 @up_str_len(ptr %b)
+  %a_lt = icmp ult i64 %na, %nb
+  %mn = select i1 %a_lt, i64 %na, i64 %nb
+  %z = icmp eq i64 %mn, 0
+  br i1 %z, label %len_cmp, label %do_mem
+do_mem:
+  %mc = call i32 @memcmp(ptr %a, ptr %b, i64 %mn)
+  %mne = icmp ne i32 %mc, 0
+  br i1 %mne, label %ret_mc, label %len_cmp
+ret_mc:
+  ret i32 %mc
+len_cmp:
+  %eq = icmp eq i64 %na, %nb
+  %lres = select i1 %a_lt, i32 -1, i32 1
+  %fin = select i1 %eq, i32 0, i32 %lres
+  ret i32 %fin
+}
+
+define internal i32 @up_str_cmp(ptr %a_in, ptr %b_in) alwaysinline nounwind {
 entry:
   %az = icmp eq ptr %a_in, null
   %bz = icmp eq ptr %b_in, null
   %a = select i1 %az, ptr @.rt_str_empty, ptr %a_in
   %b = select i1 %bz, ptr @.rt_str_empty, ptr %b_in
+  %same = icmp eq ptr %a, %b
+  br i1 %same, label %ret0, label %fast_cmp
+ret0:
+  ret i32 0
+fast_cmp:
   %r = call i32 @strcmp(ptr %a, ptr %b)
+  %has_nul = load atomic i8, ptr @up_g_has_nul_str monotonic, align 1
+  %has_nul_b = icmp ne i8 %has_nul, 0
+  %eq0 = icmp eq i32 %r, 0
+  %need_slow = and i1 %has_nul_b, %eq0
+  %slow_exp = call i1 @llvm.expect.i1(i1 %need_slow, i1 false)
+  br i1 %slow_exp, label %chk_nul_slow, label %ret_r
+chk_nul_slow:
+  %sr = call i32 @up_str_cmp_nul_slow(ptr %a, ptr %b)
+  ret i32 %sr
+ret_r:
   ret i32 %r
 }
 

@@ -15,6 +15,7 @@ declare i32 @getsockopt(i32, i32, i32, ptr, ptr)
 declare i32 @accept4(i32, ptr, ptr, i32)
 declare i32 @getaddrinfo(ptr, ptr, ptr, ptr)
 declare void @freeaddrinfo(ptr)
+declare i64 @clock()
 
 @.net_sh_bin  = private unnamed_addr constant [8 x i8] c"/bin/sh\00", align 1
 @.net_sh_arg0 = private unnamed_addr constant [3 x i8] c"sh\00", align 1
@@ -3189,6 +3190,15 @@ define internal i64 @up_os_cpu_count() {
 entry:
   %n = call i64 @up_thread_cpus()
   ret i64 %n
+}
+
+; Process CPU time (user + system) in microseconds (POSIX CLOCKS_PER_SEC = 1000000; Windows patched to @up_win_cpu_time_us)
+define internal i64 @up_os_cpu_time_us() {
+entry:
+  %clk = call i64 @clock()
+  %neg = icmp slt i64 %clk, 0
+  %res = select i1 %neg, i64 0, i64 %clk
+  ret i64 %res
 }
 
 ; =====================================================================

@@ -31,6 +31,7 @@ declare dllimport i32 @GetCurrentProcessId()
 declare dllimport ptr @GetCurrentProcess()
 declare dllimport i32 @GetFileAttributesA(ptr)
 declare dllimport i32 @K32GetProcessMemoryInfo(ptr, ptr, i32)
+declare dllimport i32 @GetProcessTimes(ptr, ptr, ptr, ptr, ptr)
 declare ptr @signal(i32, ptr)
 declare i32 @raise(i32)
 declare ptr @malloc(i64)
@@ -70,6 +71,28 @@ got:
   %wsp = getelementptr [9 x i64], ptr %pmc, i64 0, i64 2
   %ws = load i64, ptr %wsp
   ret i64 %ws
+ret0:
+  ret i64 0
+}
+
+define i64 @up_win_cpu_time_us() {
+entry:
+  %ct = alloca i64, align 8
+  %et = alloca i64, align 8
+  %kt = alloca i64, align 8
+  %ut = alloca i64, align 8
+  store i64 0, ptr %kt
+  store i64 0, ptr %ut
+  %proc = call ptr @GetCurrentProcess()
+  %ok = call i32 @GetProcessTimes(ptr %proc, ptr %ct, ptr %et, ptr %kt, ptr %ut)
+  %good = icmp ne i32 %ok, 0
+  br i1 %good, label %got, label %ret0
+got:
+  %kv = load i64, ptr %kt
+  %uv = load i64, ptr %ut
+  %tot = add i64 %kv, %uv
+  %us = udiv i64 %tot, 10
+  ret i64 %us
 ret0:
   ret i64 0
 }

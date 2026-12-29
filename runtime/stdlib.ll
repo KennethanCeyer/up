@@ -201,10 +201,10 @@ entry:
   ret i1 %ok
 }
 
-define internal i1 @up_str_starts_with(ptr %s, ptr %pre) inlinehint {
+define internal i1 @up_str_starts_with_nul_slow(ptr %s, ptr %pre) cold noinline nounwind {
 entry:
-  %sl = call i64 @strlen(ptr %s)
-  %pl = call i64 @strlen(ptr %pre)
+  %sl = call i64 @up_str_len(ptr %s)
+  %pl = call i64 @up_str_len(ptr %pre)
   %too_long = icmp ugt i64 %pl, %sl
   br i1 %too_long, label %ret_f, label %cmp
 cmp:
@@ -215,10 +215,39 @@ ret_f:
   ret i1 false
 }
 
+define internal i1 @up_str_starts_with(ptr %s, ptr %pre) alwaysinline nounwind {
+entry:
+  %hn = load atomic i8, ptr @up_g_has_nul_str monotonic, align 1
+  %has_nul = icmp ne i8 %hn, 0
+  %slow = call i1 @llvm.expect.i1(i1 %has_nul, i1 false)
+  br i1 %slow, label %nul_path, label %fast_loop
+nul_path:
+  %nr = call i1 @up_str_starts_with_nul_slow(ptr %s, ptr %pre)
+  ret i1 %nr
+fast_loop:
+  %sp = phi ptr [ %s, %entry ], [ %sp_n, %step ]
+  %pp = phi ptr [ %pre, %entry ], [ %pp_n, %step ]
+  %pc = load i8, ptr %pp
+  %pdone = icmp eq i8 %pc, 0
+  br i1 %pdone, label %ret_t, label %cmp_c
+cmp_c:
+  %sc = load i8, ptr %sp
+  %eq = icmp eq i8 %sc, %pc
+  br i1 %eq, label %step, label %ret_f
+step:
+  %sp_n = getelementptr i8, ptr %sp, i64 1
+  %pp_n = getelementptr i8, ptr %pp, i64 1
+  br label %fast_loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
 define internal i1 @up_str_ends_with(ptr %s, ptr %suf) inlinehint {
 entry:
-  %sl = call i64 @strlen(ptr %s)
-  %pl = call i64 @strlen(ptr %suf)
+  %sl = call i64 @up_str_len_fast(ptr %s)
+  %pl = call i64 @up_str_len_fast(ptr %suf)
   %too_long = icmp ugt i64 %pl, %sl
   br i1 %too_long, label %ret_f, label %cmp
 cmp:
@@ -282,7 +311,7 @@ entry:
 
 define internal ptr @up_str_trim(ptr %s) {
 entry:
-  %sl = call i64 @strlen(ptr %s)
+  %sl = call i64 @up_str_len_fast(ptr %s)
   br label %l_loop
 l_loop:
   %lo = phi i64 [ 0, %entry ], [ %lo_n, %l_step ]
@@ -1182,7 +1211,7 @@ entry:
 define internal i64 @up_strbuf_append(i64 %h, ptr %s) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483629, i32 0, i32 0)
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len_fast(ptr %s)
   call void @up_rawbuf_append_bytes(ptr %p, ptr %s, i64 %n)
   ret i64 %h
 }
@@ -1199,7 +1228,7 @@ entry:
 define internal i64 @up_strbuf_append_line(i64 %h, ptr %s) {
 entry:
   %p = call ptr @up_deref(i64 %h, i32 2147483629, i32 0, i32 0)
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len_fast(ptr %s)
   call void @up_rawbuf_append_bytes(ptr %p, ptr %s, i64 %n)
   call void @up_rawbuf_append_byte(ptr %p, i8 10)
   ret i64 %h
@@ -1215,8 +1244,67 @@ entry:
   ret i64 %h
 }
 
+define internal i64 @up_strbuf_append_float(i64 %h, double %v, i64 %prec_in) {
+entry:
+  %p = call ptr @up_deref(i64 %h, i32 2147483629, i32 0, i32 0)
+  %tmp = alloca [64 x i8], align 1
+  %is_def = icmp slt i64 %prec_in, 0
+  br i1 %is_def, label %fmt_def, label %fmt_prec
+fmt_def:
+  %nd = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %tmp, i64 64, ptr @.rt_fmt_f64, double %v)
+  %okd = icmp sgt i32 %nd, 0
+  br i1 %okd, label %app_def, label %done
+app_def:
+  %overd = icmp sgt i32 %nd, 63
+  %cld = select i1 %overd, i32 63, i32 %nd
+  %nd64 = sext i32 %cld to i64
+  call void @up_rawbuf_append_bytes(ptr %p, ptr %tmp, i64 %nd64)
+  br label %done
+fmt_prec:
+  %gt20 = icmp sgt i64 %prec_in, 20
+  %p1 = select i1 %gt20, i64 20, i64 %prec_in
+  %pr32 = trunc i64 %p1 to i32
+  %n32 = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %tmp, i64 64, ptr @.rt_fmt_fprec, i32 %pr32, double %v)
+  %ok = icmp sgt i32 %n32, 0
+  br i1 %ok, label %chk_fit, label %done
+chk_fit:
+  %fits = icmp slt i32 %n32, 64
+  br i1 %fits, label %app_stack, label %app_heap
+app_stack:
+  %n = sext i32 %n32 to i64
+  call void @up_rawbuf_append_bytes(ptr %p, ptr %tmp, i64 %n)
+  br label %done
+app_heap:
+  %need = sext i32 %n32 to i64
+  %cap = add i64 %need, 1
+  %dyn = call ptr @malloc(i64 %cap)
+  %dyn_null = icmp eq ptr %dyn, null
+  br i1 %dyn_null, label %done, label %do_heap
+do_heap:
+  %n32b = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %dyn, i64 %cap, ptr @.rt_fmt_fprec, i32 %pr32, double %v)
+  %okb = icmp sgt i32 %n32b, 0
+  br i1 %okb, label %do_heap_app, label %do_heap_free
+do_heap_app:
+  %nb = sext i32 %n32b to i64
+  %nb_ov = icmp sgt i64 %nb, %need
+  %nb_cl = select i1 %nb_ov, i64 %need, i64 %nb
+  call void @up_rawbuf_append_bytes(ptr %p, ptr %dyn, i64 %nb_cl)
+  br label %do_heap_free
+do_heap_free:
+  call void @free(ptr %dyn)
+  br label %done
+done:
+  ret i64 %h
+}
+
 define internal i64 @up_strbuf_append_byte(i64 %h, i8 %b) {
 entry:
+  %is0 = icmp eq i8 %b, 0
+  br i1 %is0, label %mark_nul, label %do_app
+mark_nul:
+  store atomic i8 1, ptr @up_g_has_nul_str monotonic, align 1
+  br label %do_app
+do_app:
   %p = call ptr @up_deref(i64 %h, i32 2147483629, i32 0, i32 0)
   call void @up_rawbuf_append_byte(ptr %p, i8 %b)
   ret i64 %h
@@ -1260,9 +1348,36 @@ entry:
 ; =====================================================================
 ; 4. Map (fast FNV-1a open-addressed string->string hash table)
 ; =====================================================================
-define internal i64 @up_fnv1a(ptr %s) alwaysinline nounwind memory(read) {
+define internal i64 @up_fnv1a_nul_slow(ptr %s) cold noinline nounwind {
 entry:
-  br label %loop
+  %n = call i64 @up_str_len(ptr %s)
+  br label %nloop
+nloop:
+  %ni = phi i64 [ 0, %entry ], [ %ni_n, %nstep ]
+  %nh = phi i64 [ -3750763034362895579, %entry ], [ %nh_n, %nstep ]
+  %ndone = icmp uge i64 %ni, %n
+  br i1 %ndone, label %nret, label %nstep
+nstep:
+  %np = getelementptr i8, ptr %s, i64 %ni
+  %nc = load i8, ptr %np
+  %nc64 = zext i8 %nc to i64
+  %nx = xor i64 %nh, %nc64
+  %nh_n = mul i64 %nx, 1099511628211
+  %ni_n = add i64 %ni, 1
+  br label %nloop
+nret:
+  ret i64 %nh
+}
+
+define internal i64 @up_fnv1a(ptr %s) alwaysinline nounwind {
+entry:
+  %has_nul = load atomic i8, ptr @up_g_has_nul_str monotonic, align 1
+  %is_nul = icmp ne i8 %has_nul, 0
+  %slow = call i1 @llvm.expect.i1(i1 %is_nul, i1 false)
+  br i1 %slow, label %nul_path, label %loop
+nul_path:
+  %nr = call i64 @up_fnv1a_nul_slow(ptr %s)
+  ret i64 %nr
 loop:
   %p = phi ptr [ %s, %entry ], [ %pn, %step ]
   %h = phi i64 [ -3750763034362895579, %entry ], [ %hn, %step ]

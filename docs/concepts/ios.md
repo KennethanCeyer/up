@@ -1,6 +1,6 @@
 # iOS Target (`aarch64-apple-ios` & Simulators)
 
-`up` cross-compiles `.up` programs directly into native iOS Mach-O static libraries (`libupapp.a`) and object files (`.o`) through LLVM 18 and Zig's Clang/LLD driver without C wrapper files or a garbage collector.
+`up` cross-compiles `.up` programs directly into native iOS Mach-O static libraries (`libupapp.a`) and object files (`.o`) through the embedded LLVM 18 + LLD 18 backend and pure-`up` Unix `ar` archiver without C wrapper files, Zig, or a garbage collector.
 
 <p align="center">
   <img src="../assets/ios_workflow_dark.svg#gh-dark-mode-only" width="820" alt="Animated recording of uptrans emit-swift, SwiftPM bridge generation, and Mach-O arm64 cross-compilation" />
@@ -62,4 +62,4 @@ The reference iOS host under [`examples/ios/`](../../examples/ios/) renders the 
 | [`examples/ios/Package.swift`](../../examples/ios/Package.swift) | Swift 5.9 Package Manager manifest (iOS 15+) |
 | [`examples/ios/build_ios_lib.sh`](../../examples/ios/build_ios_lib.sh) | Builds `arm64`, `arm64-sim`, and `x86_64-sim` Mach-O `.a` libraries (and `UpApp.xcframework` on macOS) |
 
-For Swift/UIKit/SwiftUI transpilation and SPM bridge generation, see [`uptrans/docs/ios_interop.md`](../../uptrans/docs/ios_interop.md).
+For Swift/UIKit/SwiftUI transpilation and SPM bridge generation, see [`uptrans/docs/ios_interop.md`](https://github.com/KennethanCeyer/uptrans/blob/main/docs/ios_interop.md).

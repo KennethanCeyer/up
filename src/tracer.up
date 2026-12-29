@@ -4,6 +4,9 @@
 import os
 import io
 import file
+import path
+import json
+import encoding
 import process
 import crypto
 import compCacheDir, compBuildTrace from compiler
@@ -86,41 +89,15 @@ class TraceReport {
 }
 
 func trXmlEscape(s: str) -> str {
-    sb = StrBuf()
-    for i in range(len(s)) {
-        b = s.byteAt(i)
-        if b == 38 { sb.append("&amp;") }
-        else if b == 60 { sb.append("&lt;") }
-        else if b == 62 { sb.append("&gt;") }
-        else if b == 34 { sb.append("&quot;") }
-        else if b == 39 { sb.append("&#39;") }
-        else { sb.appendByte(byte(b)) }
-    }
-    return sb.str()
+    return encoding.htmlEscape(s)
 }
 
 func trJsonEscape(s: str) -> str {
-    sb = StrBuf()
-    for i in range(len(s)) {
-        b = s.byteAt(i)
-        if b == 34 { sb.append("\\\"") }
-        else if b == 92 { sb.append("\\\\") }
-        else if b == 10 { sb.append("\\n") }
-        else if b == 13 { sb.append("\\r") }
-        else if b == 9 { sb.append("\\t") }
-        else { sb.appendByte(byte(b)) }
-    }
-    return sb.str()
+    return json.escape(s)
 }
 
 func trBaseName(p: str) -> str {
-    n = len(p)
-    i = n - 1
-    while i >= 0 {
-        if p.byteAt(i) == 47 { return p.slice(i + 1, n) }
-        i -= 1
-    }
-    return p
+    return path.base(p)
 }
 
 func trTrunc(s: str, maxLen: int) -> str {
@@ -139,15 +116,7 @@ func trFmtNsMs(ns: int) -> str {
 }
 
 func trShellQuote(s: str) -> str {
-    sb = StrBuf()
-    sb.append("'")
-    for i in range(len(s)) {
-        b = s.byteAt(i)
-        if b == 39 { sb.append("'\"'\"'") }
-        else { sb.appendByte(byte(b)) }
-    }
-    sb.append("'")
-    return sb.str()
+    return process.shellQuote(s)
 }
 
 func trParseTsv(raw: str) -> List<TraceEvent> {
@@ -414,10 +383,11 @@ func trRenderMemHistogram(rep: TraceReport) -> str {
         i += 1
     }
     sb = StrBuf()
-    sb.append("Memory Allocation Histogram (jcmd mem.histogram):\n")
-    sb.append("  peak live objects: " + str(rep.peakObj) + ", peak live strings: " + str(rep.peakStr) + ", process RSS: " + str(rep.rssKib) + " KiB\n")
-    sb.append(profPadRight("Function", 28) + " " + profPadLeft("Calls", 7) + " " + profPadLeft("+Objects", 10) + " " + profPadLeft("+Strings", 10) + " " + profPadLeft("Peak Live", 10) + "\n")
-    sb.append("---------------------------------------------------------------------\n")
+    sb.append(```Memory Allocation Histogram (jcmd mem.histogram):
+  peak live objects: {rep.peakObj}, peak live strings: {rep.peakStr}, process RSS: {rep.rssKib} KiB
+{profPadRight("Function", 28)} {profPadLeft("Calls", 7)} {profPadLeft("+Objects", 10)} {profPadLeft("+Strings", 10)} {profPadLeft("Peak Live", 10)}
+---------------------------------------------------------------------
+```)
     for k in range(len(top)) {
         nd = top[k]
         sb.append(profPadRight(trTrunc(nd.fn + "()", 28), 28) + " " + profPadLeft(str(nd.calls), 7) + " " + profPadLeft("+" + str(nd.allocObj), 10) + " " + profPadLeft("+" + str(nd.allocStr), 10) + " " + profPadLeft(str(nd.peakLive), 10) + "\n")
@@ -585,18 +555,23 @@ func trRenderFlameSvg(rep: TraceReport, title: str, dark: bool) -> str {
     if height < 220.0 { height = 220.0 }
 
     sb = StrBuf()
-    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
-    sb.append("  <defs><style>\n")
-    sb.append("    .title { font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }\n")
-    sb.append("    .sub { font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 500; }\n")
-    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
-    sb.append("  </style></defs>\n")
-    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
-    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
-    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
+    iw = int(width)
+    ih = int(height)
+    titleEsc = trXmlEscape(title)
     meta = "Total " + trFmtNsMs(rep.totalNs) + " ms   Events " + str(len(rep.events)) + "   Peak " + str(rep.peakObj) + " obj, " + str(rep.peakStr) + " str   RSS " + str(rep.rssKib) + " KiB"
-    sb.append("  <text x=\"28\" y=\"56\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11.5\">" + trXmlEscape(meta) + "</text>\n")
-    sb.append("  <line x1=\"28\" y1=\"68\" x2=\"" + str(int(width) - 28) + "\" y2=\"68\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    metaEsc = trXmlEscape(meta)
+    sb.append(```<svg xmlns="http://www.w3.org/2000/svg" width="{iw}" height="{ih}" viewBox="0 0 {iw} {ih}" role="img" aria-label="{titleEsc}">
+  <defs><style>
+    .title {{ font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }}
+    .sub {{ font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 500; }}
+    .mono {{ font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }}
+  </style></defs>
+  <rect width="100%" height="100%" fill="{bg}"/>
+  <rect x="1" y="1" width="{iw - 2}" height="{ih - 2}" rx="8" fill="{bg}" stroke="{border}" stroke-width="1"/>
+  <text x="28" y="34" fill="{ink}" class="title" font-size="17">{titleEsc}</text>
+  <text x="28" y="56" fill="{sub}" class="mono" font-size="11.5">{metaEsc}</text>
+  <line x1="28" y1="68" x2="{iw - 28}" y2="68" stroke="{border}" stroke-width="1"/>
+```)
 
     availW = width - padX * 2.0
     curX = padX
@@ -712,16 +687,21 @@ func trRenderSubtreeDiagramSvg(rep: TraceReport, title: str, dark: bool) -> str 
     }
 
     sb = StrBuf()
-    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
-    sb.append("  <defs><style>\n")
-    sb.append("    .title { font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }\n")
-    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
-    sb.append("  </style></defs>\n")
-    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
-    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
-    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
-    sb.append("  <text x=\"28\" y=\"54\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11.5\">Critical subtree highlighted in solid primary contrast   Total " + trFmtNsMs(rep.totalNs) + " ms</text>\n")
-    sb.append("  <line x1=\"28\" y1=\"66\" x2=\"" + str(int(width) - 28) + "\" y2=\"66\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    iw = int(width)
+    ih = int(height)
+    titleEsc = trXmlEscape(title)
+    totMs = trFmtNsMs(rep.totalNs)
+    sb.append(```<svg xmlns="http://www.w3.org/2000/svg" width="{iw}" height="{ih}" viewBox="0 0 {iw} {ih}" role="img" aria-label="{titleEsc}">
+  <defs><style>
+    .title {{ font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }}
+    .mono {{ font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }}
+  </style></defs>
+  <rect width="100%" height="100%" fill="{bg}"/>
+  <rect x="1" y="1" width="{iw - 2}" height="{ih - 2}" rx="8" fill="{bg}" stroke="{border}" stroke-width="1"/>
+  <text x="28" y="34" fill="{ink}" class="title" font-size="17">{titleEsc}</text>
+  <text x="28" y="54" fill="{sub}" class="mono" font-size="11.5">Critical subtree highlighted in solid primary contrast   Total {totMs} ms</text>
+  <line x1="28" y1="66" x2="{iw - 28}" y2="66" stroke="{border}" stroke-width="1"/>
+```)
 
     # Draw edges first
     for i in range(len(rep.nodes)) {
@@ -766,14 +746,17 @@ func trRenderSubtreeDiagramSvg(rep: TraceReport, title: str, dark: bool) -> str 
             nStroke = ink
         }
         pct = trFmtPct(float(nd.inclNs), float(rep.totalNs))
-        sb.append("  <g>\n")
-        sb.append("    <rect x=\"" + format("{:.1f}", bx) + "\" y=\"" + format("{:.1f}", by) + "\" width=\"" + format("{:.1f}", boxW) + "\" height=\"" + format("{:.1f}", boxH) + "\" rx=\"6\" fill=\"" + nFill + "\" stroke=\"" + nStroke + "\" stroke-width=\"1.2\"/>\n")
-        sb.append("    <text x=\"" + format("{:.1f}", bx + 10.0) + "\" y=\"" + format("{:.1f}", by + 20.0) + "\" fill=\"" + nTitleCol + "\" class=\"mono\" font-size=\"12\" font-weight=\"700\">" + trXmlEscape(trTrunc(nd.fn + "()", 20)) + "</text>\n")
-        sb.append("    <text x=\"" + format("{:.1f}", bx + boxW - 10.0) + "\" y=\"" + format("{:.1f}", by + 20.0) + "\" text-anchor=\"end\" fill=\"" + nTitleCol + "\" class=\"mono\" font-size=\"11\">" + pct + "</text>\n")
         metaL = trFmtNsMs(nd.inclNs) + "ms  self " + trFmtNsMs(nd.selfNs) + "ms"
         metaR = str(nd.calls) + "x  +" + str(nd.allocObj) + "o"
-        sb.append("    <text x=\"" + format("{:.1f}", bx + 10.0) + "\" y=\"" + format("{:.1f}", by + 39.0) + "\" fill=\"" + nSubCol + "\" class=\"mono\" font-size=\"10\">" + trXmlEscape(trTrunc(metaL + "  " + metaR, 26)) + "</text>\n")
-        sb.append("  </g>\n")
+        fnLbl = trXmlEscape(trTrunc(nd.fn + "()", 20))
+        metaLbl = trXmlEscape(trTrunc(metaL + "  " + metaR, 26))
+        sb.append(```  <g>
+    <rect x="{bx:.1f}" y="{by:.1f}" width="{boxW:.1f}" height="{boxH:.1f}" rx="6" fill="{nFill}" stroke="{nStroke}" stroke-width="1.2"/>
+    <text x="{bx + 10.0:.1f}" y="{by + 20.0:.1f}" fill="{nTitleCol}" class="mono" font-size="12" font-weight="700">{fnLbl}</text>
+    <text x="{bx + boxW - 10.0:.1f}" y="{by + 20.0:.1f}" text-anchor="end" fill="{nTitleCol}" class="mono" font-size="11">{pct}</text>
+    <text x="{bx + 10.0:.1f}" y="{by + 39.0:.1f}" fill="{nSubCol}" class="mono" font-size="10">{metaLbl}</text>
+  </g>
+```)
     }
     sb.append("</svg>\n")
     return sb.str()
@@ -835,17 +818,22 @@ func trRenderProfileChartSvg(snap: ProfSnapshot, dark: bool) -> str {
     else if !optTag.startsWith("O") { optTag = "O" + optTag }
     title = "up profile  " + snap.name + " (" + snap.target + ", -" + optTag + ")"
     sb = StrBuf()
-    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
-    sb.append("  <defs><style>\n")
-    sb.append("    .title { font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }\n")
-    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
-    sb.append("  </style></defs>\n")
-    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
-    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
-    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
+    iw = int(width)
+    ih = int(height)
+    titleEsc = trXmlEscape(title)
     subTxt = "Cases " + str(len(sorted)) + "   Runs N=" + str(snap.runs) + " (warmup " + str(snap.warmup) + ")   Bar = mean ms   Whisker = min..p95   Commit " + snap.gitCommit
-    sb.append("  <text x=\"28\" y=\"54\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11\">" + trXmlEscape(subTxt) + "</text>\n")
-    sb.append("  <line x1=\"28\" y1=\"68\" x2=\"" + str(int(width) - 28) + "\" y2=\"68\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
+    subEsc = trXmlEscape(subTxt)
+    sb.append(```<svg xmlns="http://www.w3.org/2000/svg" width="{iw}" height="{ih}" viewBox="0 0 {iw} {ih}" role="img" aria-label="{titleEsc}">
+  <defs><style>
+    .title {{ font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }}
+    .mono {{ font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }}
+  </style></defs>
+  <rect width="100%" height="100%" fill="{bg}"/>
+  <rect x="1" y="1" width="{iw - 2}" height="{ih - 2}" rx="8" fill="{bg}" stroke="{border}" stroke-width="1"/>
+  <text x="28" y="34" fill="{ink}" class="title" font-size="17">{titleEsc}</text>
+  <text x="28" y="54" fill="{sub}" class="mono" font-size="11">{subEsc}</text>
+  <line x1="28" y1="68" x2="{iw - 28}" y2="68" stroke="{border}" stroke-width="1"/>
+```)
 
     for i in range(len(sorted)) {
         c = sorted[i]
@@ -855,11 +843,13 @@ func trRenderProfileChartSvg(snap: ProfSnapshot, dark: bool) -> str {
         minX = barX + (c.minMs / maxMs) * barW
         p95X = barX + (c.p95Ms / maxMs) * barW
         medX = barX + (c.medianMs / maxMs) * barW
-        sb.append("  <text x=\"" + format("{:.1f}", labelX) + "\" y=\"" + format("{:.1f}", y + 15.0) + "\" fill=\"" + ink + "\" class=\"mono\" font-size=\"11.5\">" + trXmlEscape(trTrunc(c.name, 26)) + "</text>\n")
-        sb.append("  <rect x=\"" + format("{:.1f}", barX) + "\" y=\"" + format("{:.1f}", y + 4.0) + "\" width=\"" + format("{:.1f}", barW) + "\" height=\"14\" rx=\"2\" fill=\"" + surf + "\"/>\n")
-        sb.append("  <rect x=\"" + format("{:.1f}", barX) + "\" y=\"" + format("{:.1f}", y + 4.0) + "\" width=\"" + format("{:.1f}", bw) + "\" height=\"14\" rx=\"2\" fill=\"" + barFill + "\"/>\n")
-        sb.append("  <line x1=\"" + format("{:.1f}", minX) + "\" y1=\"" + format("{:.1f}", y + 11.0) + "\" x2=\"" + format("{:.1f}", p95X) + "\" y2=\"" + format("{:.1f}", y + 11.0) + "\" stroke=\"" + sub + "\" stroke-width=\"1.2\"/>\n")
-        sb.append("  <line x1=\"" + format("{:.1f}", p95X) + "\" y1=\"" + format("{:.1f}", y + 6.0) + "\" x2=\"" + format("{:.1f}", p95X) + "\" y2=\"" + format("{:.1f}", y + 16.0) + "\" stroke=\"" + sub + "\" stroke-width=\"1.2\"/>\n")
+        nmEsc = trXmlEscape(trTrunc(c.name, 26))
+        sb.append(```  <text x="{labelX:.1f}" y="{y + 15.0:.1f}" fill="{ink}" class="mono" font-size="11.5">{nmEsc}</text>
+  <rect x="{barX:.1f}" y="{y + 4.0:.1f}" width="{barW:.1f}" height="14" rx="2" fill="{surf}"/>
+  <rect x="{barX:.1f}" y="{y + 4.0:.1f}" width="{bw:.1f}" height="14" rx="2" fill="{barFill}"/>
+  <line x1="{minX:.1f}" y1="{y + 11.0:.1f}" x2="{p95X:.1f}" y2="{y + 11.0:.1f}" stroke="{sub}" stroke-width="1.2"/>
+  <line x1="{p95X:.1f}" y1="{y + 6.0:.1f}" x2="{p95X:.1f}" y2="{y + 16.0:.1f}" stroke="{sub}" stroke-width="1.2"/>
+```)
         if medX > barX + 3.0 && medX < barX + bw - 2.0 {
             sb.append("  <line x1=\"" + format("{:.1f}", medX) + "\" y1=\"" + format("{:.1f}", y + 5.0) + "\" x2=\"" + format("{:.1f}", medX) + "\" y2=\"" + format("{:.1f}", y + 17.0) + "\" stroke=\"" + medStroke + "\" stroke-width=\"1.2\"/>\n")
         }
@@ -910,17 +900,21 @@ func trRenderDiffChartSvg(base: ProfSnapshot, curr: ProfSnapshot, threshold: flo
     gm = profDiffGeomeanSpeedup(rows)
     title = "up profile diff  " + base.name + " -> " + curr.name
     sb = StrBuf()
-    sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(int(width)) + "\" height=\"" + str(int(height)) + "\" viewBox=\"0 0 " + str(int(width)) + " " + str(int(height)) + "\" role=\"img\" aria-label=\"" + trXmlEscape(title) + "\">\n")
-    sb.append("  <defs><style>\n")
-    sb.append("    .title { font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }\n")
-    sb.append("    .mono { font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }\n")
-    sb.append("  </style></defs>\n")
-    sb.append("  <rect width=\"100%\" height=\"100%\" fill=\"" + bg + "\"/>\n")
-    sb.append("  <rect x=\"1\" y=\"1\" width=\"" + str(int(width) - 2) + "\" height=\"" + str(int(height) - 2) + "\" rx=\"8\" fill=\"" + bg + "\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
-    sb.append("  <text x=\"28\" y=\"34\" fill=\"" + ink + "\" class=\"title\" font-size=\"17\">" + trXmlEscape(title) + "</text>\n")
-    sb.append("  <text x=\"28\" y=\"54\" fill=\"" + sub + "\" class=\"mono\" font-size=\"11\">Geomean speedup " + format("{:.2f}", gm) + "x   Threshold +/-" + format("{:.1f}", threshold) + "%   Left = faster, Right = slower</text>\n")
-    sb.append("  <line x1=\"28\" y1=\"68\" x2=\"" + str(int(width) - 28) + "\" y2=\"68\" stroke=\"" + border + "\" stroke-width=\"1\"/>\n")
-    sb.append("  <line x1=\"" + format("{:.1f}", zeroX) + "\" y1=\"" + format("{:.1f}", topY - 6.0) + "\" x2=\"" + format("{:.1f}", zeroX) + "\" y2=\"" + format("{:.1f}", height - 30.0) + "\" stroke=\"" + muted + "\" stroke-width=\"1\"/>\n")
+    iw = int(width)
+    ih = int(height)
+    titleEsc = trXmlEscape(title)
+    sb.append(```<svg xmlns="http://www.w3.org/2000/svg" width="{iw}" height="{ih}" viewBox="0 0 {iw} {ih}" role="img" aria-label="{titleEsc}">
+  <defs><style>
+    .title {{ font-family: 'Gilroy', -apple-system, sans-serif; font-weight: 700; }}
+    .mono {{ font-family: 'Roboto Mono', ui-monospace, monospace; font-feature-settings: 'tnum'; }}
+  </style></defs>
+  <rect width="100%" height="100%" fill="{bg}"/>
+  <rect x="1" y="1" width="{iw - 2}" height="{ih - 2}" rx="8" fill="{bg}" stroke="{border}" stroke-width="1"/>
+  <text x="28" y="34" fill="{ink}" class="title" font-size="17">{titleEsc}</text>
+  <text x="28" y="54" fill="{sub}" class="mono" font-size="11">Geomean speedup {gm:.2f}x   Threshold +/-{threshold:.1f}%   Left = faster, Right = slower</text>
+  <line x1="28" y1="68" x2="{iw - 28}" y2="68" stroke="{border}" stroke-width="1"/>
+  <line x1="{zeroX:.1f}" y1="{topY - 6.0:.1f}" x2="{zeroX:.1f}" y2="{height - 30.0:.1f}" stroke="{muted}" stroke-width="1"/>
+```)
 
     for i in range(len(rows)) {
         r = rows[i]
@@ -952,8 +946,8 @@ func trParseProcStatus(text: str) -> Map<str, str> {
         ln = lines[i]
         cp = ln.indexOf(":")
         if cp <= 0 { continue }
-        k = ln.slice(0, cp).trim()
-        v = ln.slice(cp + 1, len(ln)).trim()
+        k = ln.readN(0, cp).toStr().trim()
+        v = ln.readN(cp + 1, len(ln) - cp - 1).toStr().trim()
         out[k] = v
     }
     return out
@@ -1064,22 +1058,21 @@ func trInspectPid(pidStr: str) -> str {
 }
 
 func trRuntimeFlushSource() -> str {
-    sb = StrBuf()
-    sb.append("func __udb_trace_flush() -> nil {\n")
-    sb.append("    __udb_tr_set(0)\n")
-    sb.append("    outPath = os.env(\"UP_TRACE_OUT\")\n")
-    sb.append("    if outPath == \"\" { return }\n")
-    sb.append("    n = __udb_tr_count()\n")
-    sb.append("    dr = __udb_tr_dropped()\n")
-    sb.append("    rssKb = os.rssBytes() / 1024\n")
-    sb.append("    buf = StrBuf()\n")
-    sb.append("    buf.append(\"#meta\\t\" + str(rssKb) + \"\\t\" + str(dr) + \"\\n\")\n")
-    sb.append("    for i in range(n) {\n")
-    sb.append("        buf.append(str(__udb_tr_kind(i)) + \"\\t\" + str(__udb_tr_ts(i)) + \"\\t\" + __udb_tr_fn(i) + \"\\t\" + __udb_tr_file(i) + \"\\t\" + str(__udb_tr_line(i)) + \"\\t\" + str(__udb_tr_depth(i)) + \"\\t\" + str(__udb_tr_live(i)) + \"\\t\" + str(__udb_tr_str(i)) + \"\\n\")\n")
-    sb.append("    }\n")
-    sb.append("    file.writeAll(outPath, buf.str())\n")
-    sb.append("}\n")
-    return sb.str()
+    return """func __udb_trace_flush() -> nil {
+    __udb_tr_set(0)
+    outPath = os.env("UP_TRACE_OUT")
+    if outPath == "" { return }
+    n = __udb_tr_count()
+    dr = __udb_tr_dropped()
+    rssKb = os.rssBytes() / 1024
+    buf = StrBuf()
+    buf.append("#meta\\t" + str(rssKb) + "\\t" + str(dr) + "\\n")
+    for i in range(n) {
+        buf.append(str(__udb_tr_kind(i)) + "\\t" + str(__udb_tr_ts(i)) + "\\t" + __udb_tr_fn(i) + "\\t" + __udb_tr_file(i) + "\\t" + str(__udb_tr_line(i)) + "\\t" + str(__udb_tr_depth(i)) + "\\t" + str(__udb_tr_live(i)) + "\\t" + str(__udb_tr_str(i)) + "\\n")
+    }
+    file.writeAll(outPath, buf.str())
+}
+"""
 }
 
 func trParseMeta(raw: str) -> List<int> {

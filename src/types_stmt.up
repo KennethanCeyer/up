@@ -6,7 +6,7 @@ import diagSuggest, diagDedup from diag
 import Symbol, TypeChecker from types
 import tcVerifyIfaceAssocTypes from types_generics
 import tcCheckMatchExhaustiveness from types_match
-import upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upIsSimdType from type_helpers
+import upCanonBuiltin, upIsIntType, upIsFloatType, upIsFnType, upIsSimdType, upCanonSimdType, upSimdIsInt from type_helpers
 
 func tcProgRegisterDecls(tc: TypeChecker, origFields: Map<str, List<str>>, origFtypes: Map<str, List<str>>) -> nil {
     # -1. Build per-file export/import visibility tables and resolve module-qualified / aliased symbols
@@ -514,6 +514,8 @@ func tcProgRegisterFuncsConsts(tc: TypeChecker) -> nil {
                     if mi < len(etsM) { mt = etsM[mi] }
                     if sn.i1 == 1 {
                         tc.constTypes[mn] = mt
+                        tc.globalTypes[mn] = mt
+                        tc.globalNodes[mn] = sn.a
                         tc.symbols.push(Symbol("const", mn, mt, sn.line, sn.file))
                     } else {
                         tc.globalTypes[mn] = mt
@@ -919,11 +921,18 @@ func tcCheckAssignStmt(tc: TypeChecker, id: int, n: Node) -> bool {
                 if vBaseG != "" && vBaseG != "unknown" && rBaseG != "" && rBaseG != "unknown" {
                     compOkG = false
                     if n.i1 == TokKind.AddAssign {
-                        if (vBaseG == "str" && (rBaseG == "str" || rBaseG == "StrSpan")) || (upIsIntType(vBaseG) && upIsIntType(rBaseG)) || (upIsFloatType(vBaseG) && upIsFloatType(rBaseG)) {
+                        if (vBaseG == "str" && (rBaseG == "str" || rBaseG == "StrSpan")) || (upIsIntType(vBaseG) && upIsIntType(rBaseG)) || (upIsFloatType(vBaseG) && upIsFloatType(rBaseG)) || (upIsSimdType(vBaseG) && upIsSimdType(rBaseG) && upCanonSimdType(vBaseG) == upCanonSimdType(rBaseG)) {
                             compOkG = true
                         }
                     } else if n.i1 == TokKind.MulAssign && vBaseG == "str" && upIsIntType(rBaseG) {
                         compOkG = true
+                    } else if upIsSimdType(vBaseG) {
+                        csVG = upCanonSimdType(vBaseG)
+                        if upIsSimdType(rBaseG) && upCanonSimdType(rBaseG) == csVG && (n.i1 == TokKind.SubAssign || n.i1 == TokKind.MulAssign || (!upSimdIsInt(csVG) && n.i1 == TokKind.DivAssign)) {
+                            compOkG = true
+                        } else if n.i1 == TokKind.MulAssign && ((upSimdIsInt(csVG) && upIsIntType(rBaseG)) || (!upSimdIsInt(csVG) && upIsFloatType(rBaseG))) {
+                            compOkG = true
+                        }
                     } else if n.i1 == TokKind.AndAssign || n.i1 == TokKind.OrAssign || n.i1 == TokKind.XorAssign || n.i1 == TokKind.ShlAssign || n.i1 == TokKind.ShrAssign || n.i1 == TokKind.UshrAssign {
                         compOkG = upIsIntType(vBaseG) && upIsIntType(rBaseG)
                     } else {
@@ -950,11 +959,18 @@ func tcCheckAssignStmt(tc: TypeChecker, id: int, n: Node) -> bool {
             if vBase != "" && vBase != "unknown" && rBase != "" && rBase != "unknown" {
                 compOk = false
                 if n.i1 == TokKind.AddAssign {
-                    if (vBase == "str" && (rBase == "str" || rBase == "StrSpan")) || (upIsIntType(vBase) && upIsIntType(rBase)) || (upIsFloatType(vBase) && upIsFloatType(rBase)) {
+                    if (vBase == "str" && (rBase == "str" || rBase == "StrSpan")) || (upIsIntType(vBase) && upIsIntType(rBase)) || (upIsFloatType(vBase) && upIsFloatType(rBase)) || (upIsSimdType(vBase) && upIsSimdType(rBase) && upCanonSimdType(vBase) == upCanonSimdType(rBase)) {
                         compOk = true
                     }
                 } else if n.i1 == TokKind.MulAssign && vBase == "str" && upIsIntType(rBase) {
                     compOk = true
+                } else if upIsSimdType(vBase) {
+                    csVL = upCanonSimdType(vBase)
+                    if upIsSimdType(rBase) && upCanonSimdType(rBase) == csVL && (n.i1 == TokKind.SubAssign || n.i1 == TokKind.MulAssign || (!upSimdIsInt(csVL) && n.i1 == TokKind.DivAssign)) {
+                        compOk = true
+                    } else if n.i1 == TokKind.MulAssign && ((upSimdIsInt(csVL) && upIsIntType(rBase)) || (!upSimdIsInt(csVL) && upIsFloatType(rBase))) {
+                        compOk = true
+                    }
                 } else if n.i1 == TokKind.AndAssign || n.i1 == TokKind.OrAssign || n.i1 == TokKind.XorAssign || n.i1 == TokKind.ShlAssign || n.i1 == TokKind.ShrAssign || n.i1 == TokKind.UshrAssign {
                     compOk = upIsIntType(vBase) && upIsIntType(rBase)
                 } else {
@@ -993,7 +1009,18 @@ func tcCheckAssignStmt(tc: TypeChecker, id: int, n: Node) -> bool {
         vt = tc.inferExpr(n.b)
         tc.expectedTypeHint = prevTyH
         tc.expectedFnHint = prevFnH
-        if ft != "" && !tc.typesCompat(ft, vt) {
+        fSimdScalarMul = false
+        if n.i1 == TokKind.MulAssign && ft != "" {
+            fBase = tc.stripOpt(tc.stripFrozen(ft))
+            vBase = tc.stripOpt(tc.stripFrozen(vt))
+            if upIsSimdType(fBase) {
+                csF = upCanonSimdType(fBase)
+                if (upSimdIsInt(csF) && upIsIntType(vBase)) || (!upSimdIsInt(csF) && upIsFloatType(vBase)) {
+                    fSimdScalarMul = true
+                }
+            }
+        }
+        if ft != "" && !fSimdScalarMul && !tc.typesCompat(ft, vt) {
             valNd = tc.p.nodes[n.b]
             hp = tc.castHelpHint(ft, vt)
             if hp == "" { hp = "assign a value of type " + ft }
@@ -1036,7 +1063,18 @@ func tcCheckAssignStmt(tc: TypeChecker, id: int, n: Node) -> bool {
         vt = tc.inferExpr(n.c)
         tc.expectedTypeHint = prevIdxTyH
         tc.expectedFnHint = prevIdxFnH
-        if expElem != "" && !tc.typesCompat(expElem, vt) {
+        isSimdScalarMul = false
+        if n.i1 == TokKind.MulAssign && expElem != "" {
+            eBase = tc.stripOpt(tc.stripFrozen(expElem))
+            vBase = tc.stripOpt(tc.stripFrozen(vt))
+            if upIsSimdType(eBase) {
+                csI = upCanonSimdType(eBase)
+                if (upSimdIsInt(csI) && upIsIntType(vBase)) || (!upSimdIsInt(csI) && upIsFloatType(vBase)) {
+                    isSimdScalarMul = true
+                }
+            }
+        }
+        if expElem != "" && !isSimdScalarMul && !tc.typesCompat(expElem, vt) {
             valNd = tc.p.nodes[n.c]
             hp = tc.castHelpHint(expElem, vt)
             if hp == "" { hp = "store a value of type " + expElem }
@@ -1366,6 +1404,13 @@ func tcCheckOtherStmt(tc: TypeChecker, id: int, n: Node) -> nil {
     }
     if n.kind == NodeKind.WithStmt {
         rt = tc.inferExpr(n.a)
+        baseT = tc.stripOpt(tc.stripFrozen(rt))
+        isBuiltinClose = baseT == "Mock" || baseT == "File" || baseT == "HttpServer" || baseT == "TcpListener" || baseT == "TcpStream" || baseT == "UdpSocket" || baseT == "Chan" || baseT == "Pipe" || baseT == "DynLib" || baseT == "ChildProcess"
+        if baseT != "" && baseT != "unknown" && !isBuiltinClose {
+            if !tc.clsIds.has(baseT) || tc.findClassMethodKey(baseT, "close") == "" {
+                tc.addErrNode("E_WITH_NO_CLOSE", "type '" + baseT + "' used in with statement must define a close() method", "add 'func close()' to class " + baseT, n)
+            }
+        }
         tc.pushScope()
         if n.s1 != "" { tc.bindVarAt(n.s1, rt, n.file, n.line, n.col) }
         tc.checkStmt(n.b)

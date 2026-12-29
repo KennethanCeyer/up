@@ -47,6 +47,7 @@ func irExtractRefsRange(text: str, startPos: int, endPos: int, out: List<str>) -
 
 func irExtractUpRefsRange(text: str, startPos: int, endPos: int, out: List<str>) -> nil {
     sp = text.readN(0, len(text))
+    seenHash = Map<int, str>()
     seen = Map<str, int>()
     i = startPos
     while i < endPos {
@@ -54,13 +55,25 @@ func irExtractUpRefsRange(text: str, startPos: int, endPos: int, out: List<str>)
             st = i
             i += 1
             if i + 2 < endPos && sp.byteAt(i) == 117 && sp.byteAt(i + 1) == 112 && sp.byteAt(i + 2) == 95 {
-                while i < endPos && irIsSymChar(sp.byteAt(i)) {
+                # Compute 64-bit FNV-1a inline over span bytes to avoid heap-allocating duplicate @up_* refs
+                h = -3750763034362895579
+                h = (h ^ 64) * 1099511628211
+                while i < endPos {
+                    ch = sp.byteAt(i)
+                    if !irIsSymChar(ch) { break }
+                    h = (h ^ ch) * 1099511628211
                     i += 1
                 }
+                slen = i - st
+                cand = sp.readN(st, slen)
+                if seenHash.has(h) {
+                    if cand.eqStr(seenHash[h]) { continue }
+                }
                 {
-                    sym = sp.readN(st, i - st).toStr()
+                    sym = cand.toStr()
                     if !seen.has(sym) {
                         seen[sym] = 1
+                        if !seenHash.has(h) { seenHash[h] = sym }
                         out.push(sym)
                     }
                 }
@@ -300,8 +313,18 @@ func irParseDefNameSpan(line: StrSpan) -> str {
     return line.readN(st, i - st).toStr()
 }
 
+func irRefsHasFlows(urefs: List<str>) -> bool {
+    for i in range(len(urefs)) {
+        s = urefs[i]
+        if s.startsWith("@up_flow_") || s.startsWith("@up_task_") || s.startsWith("@up_spawn") || s.startsWith("@up_fgroup_") || s.startsWith("@up_asyncio_") || s.startsWith("@up_cancel_") || s.startsWith("@up_ctok_") || s.startsWith("@up_chan_") {
+            return true
+        }
+    }
+    return false
+}
+
 func irUserHasFlows(userIr: str) -> bool {
-    return userIr.contains("@up_flow_") || userIr.contains("@up_task_") || userIr.contains("@up_spawn") || userIr.contains("@up_fgroup_") || userIr.contains("@up_asyncio_") || userIr.contains("@up_cancel_") || userIr.contains("@up_ctok_") || userIr.contains("@up_chan_")
+    return irRefsHasFlows(irExtractUpRefs(userIr))
 }
 
 func irIsCoreMinimalSym(sym: str) -> bool {
@@ -316,18 +339,21 @@ func irIsCoreMinimalSym(sym: str) -> bool {
     }
 }
 
-func irUserIsCoreMinimal(userIr: str, includeSide: bool) -> bool {
-    if includeSide || irUserHasFlows(userIr) { return false }
-    urefs = irExtractUpRefs(userIr)
+func irRefsIsCoreMinimal(urefs: List<str>, includeSide: bool) -> bool {
+    if includeSide || irRefsHasFlows(urefs) { return false }
     for i in range(len(urefs)) {
         if !irIsCoreMinimalSym(urefs[i]) { return false }
     }
     return true
 }
 
-func irLoadRuntimeFor(userIr: str, includeSide: bool, allowMinimal: bool) -> str {
+func irUserIsCoreMinimal(userIr: str, includeSide: bool) -> bool {
+    return irRefsIsCoreMinimal(irExtractUpRefs(userIr), includeSide)
+}
+
+func irLoadRuntimeForRefs(urefs: List<str>, includeSide: bool, allowMinimal: bool) -> str {
     rdir = irFindRuntimeDir()
-    if allowMinimal && irUserIsCoreMinimal(userIr, includeSide) {
+    if allowMinimal && irRefsIsCoreMinimal(urefs, includeSide) {
         filesMin = ["core_runtime.ll", "stdlib.ll"]
         sbMin = StrBuf()
         for i in range(len(filesMin)) {
@@ -341,21 +367,47 @@ func irLoadRuntimeFor(userIr: str, includeSide: bool, allowMinimal: bool) -> str
         }
         return sbMin.str()
     }
-    needSimd = userIr.contains("@up_accel_") || userIr.contains("@up_simd_") || userIr.contains("@up_matmul_") || userIr.contains("@up_vec_")
-    needNetAsync = userIr.contains("@up_net_") || userIr.contains("@up_http_") || userIr.contains("@up_tcp_") || userIr.contains("@up_udp_") || userIr.contains("@up_aio_") || userIr.contains("@up_ctok_") || userIr.contains("@up_atom_") || userIr.contains("@up_mtx_") || userIr.contains("@up_pipe_") || userIr.contains("@up_crypto_sha1_") || userIr.contains("@up_sha1_") || userIr.contains("@up_proc_spawn_bg") || userIr.contains("@up_proc_kill") || userIr.contains("@up_proc_is_alive") || userIr.contains("@up_os_rss_") || userIr.contains("@up_span_index_of_byte") || userIr.contains("@up_span_to_int")
-    needTerm = needNetAsync || userIr.contains("@up_term_")
-    needMock = userIr.contains("@up_mock_")
-    needCInterop = userIr.contains("@up_c_") || userIr.contains("@up_cmem_") || userIr.contains("@up_ptr_") || userIr.contains("@up_http_")
-    needDebug = userIr.contains("@up_dbg_")
-    needSched = needTerm || needNetAsync || userIr.contains("@up_sched_") || userIr.contains("@up_tpool_") || userIr.contains("@up_ppool_") || userIr.contains("@up_watch_") || userIr.contains("@up_sig_")
-    needShmRand = needTerm || needNetAsync || userIr.contains("@up_shm_") || userIr.contains("@up_rand_") || userIr.contains("@up_io_") || userIr.contains("@up_exc_") || userIr.contains("@up_print_u64") || userIr.contains("@up_str_from_u64") || userIr.contains("@up_json_from_map") || userIr.contains("@up_json_stringify_map")
-    needCompressExt = userIr.contains("@up_comp2_")
-    needSerde = userIr.contains("@up_serde_") || userIr.contains("@up_enc_")
-    needJsonRegex = needShmRand || needSerde || userIr.contains("@up_json_") || userIr.contains("@up_regex_")
-    needCompress = needCompressExt || userIr.contains("@up_serde_xlsx_") || userIr.contains("@up_comp_")
-    needCrypto = needShmRand || needMock || needCompress || needSerde || userIr.contains("@up_bytes_") || userIr.contains("@up_bytebuf_") || userIr.contains("@up_bits_") || userIr.contains("@up_crypto_") || userIr.contains("@up_assert_") || userIr.contains("@up_aead_") || userIr.contains("@up_b64_") || userIr.contains("@up_chacha") || userIr.contains("@up_hex_") || userIr.contains("@up_sha256_") || userIr.contains("@up_file_read_hex") || userIr.contains("@up_file_write_hex") || userIr.contains("@up_file_read_bytes") || userIr.contains("@up_file_write_bytes") || userIr.contains("@up_file_write_ptr") || userIr.contains("@up_file_append") || userIr.contains("@up_file_copy") || userIr.contains("@up_file_size_path") || userIr.contains("@up_io_read_all_bytes") || userIr.contains("@up_io_read_exact") || userIr.contains("@up_io_write_bytes") || userIr.contains("@up_io_ewrite_bytes") || userIr.contains("@up_child_proc_write_bytes") || userIr.contains("@up_child_proc_read_bytes") || userIr.contains("@up_child_proc_read_stderr_bytes") || userIr.contains("@up_http_") || userIr.contains("@up_net_read_bytes_fd") || userIr.contains("@up_net_write_bytes_fd")
-    needSelfhost = needCrypto || needCompress || needSerde || needNetAsync || userIr.contains("@up_format_spec") || userIr.contains("@up_strings_") || userIr.contains("@up_str_codepoint") || userIr.contains("@up_str_index") || userIr.contains("@up_path_") || userIr.contains("@up_math_clamp") || userIr.contains("@up_math_e") || userIr.contains("@up_math_pi") || userIr.contains("@up_math_tau") || userIr.contains("@up_math_is") || userIr.contains("@up_math_abs") || userIr.contains("@up_math_min") || userIr.contains("@up_math_max") || userIr.contains("@up_math_sign") || userIr.contains("@up_math_bits") || userIr.contains("@up_math_f16") || userIr.contains("@up_hash_") || userIr.contains("@up_os_look") || userIr.contains("@up_proc_shell") || userIr.contains("@up_file_remove") || userIr.contains("@up_adler32_") || userIr.contains("@up_rt_")
-    needSysNet = needSelfhost || needNetAsync || needSimd || needTerm || needSched || userIr.contains("@up_file_") || userIr.contains("@up_tcp_") || userIr.contains("@up_chan_") || userIr.contains("@up_fgroup_") || userIr.contains("@up_atomic_") || userIr.contains("@up_lock_") || userIr.contains("@up_thread_") || userIr.contains("@up_typeinfo_") || userIr.contains("@up_uring_") || userIr.contains("@up_asyncio_") || userIr.contains("@up_fd_") || userIr.contains("@up_raw_") || userIr.contains("@up_dup_slice")
+    needSimd = false
+    needNetAsync = false
+    needTerm = false
+    needMock = false
+    needCInterop = false
+    needDebug = false
+    needSched = false
+    needShmRand = false
+    needCompressExt = false
+    needSerde = false
+    needJsonRegex = false
+    needCompress = false
+    needCrypto = false
+    needSelfhost = false
+    needSysNet = false
+    for ri in range(len(urefs)) {
+        s = urefs[ri]
+        if !needSimd && (s.startsWith("@up_accel_") || s.startsWith("@up_simd_") || s.startsWith("@up_matmul_") || s.startsWith("@up_vec_")) { needSimd = true }
+        if !needNetAsync && (s.startsWith("@up_net_") || s.startsWith("@up_http_") || s.startsWith("@up_tcp_") || s.startsWith("@up_udp_") || s.startsWith("@up_aio_") || s.startsWith("@up_ctok_") || s.startsWith("@up_atom_") || s.startsWith("@up_mtx_") || s.startsWith("@up_pipe_") || s.startsWith("@up_crypto_sha1_") || s.startsWith("@up_sha1_") || s.startsWith("@up_proc_spawn_bg") || s.startsWith("@up_proc_kill") || s.startsWith("@up_proc_is_alive") || s.startsWith("@up_os_rss_") || s.startsWith("@up_os_cpu_time_") || s.startsWith("@up_span_index_of_byte") || s.startsWith("@up_span_to_int")) { needNetAsync = true }
+        if !needTerm && s.startsWith("@up_term_") { needTerm = true }
+        if !needMock && s.startsWith("@up_mock_") { needMock = true }
+        if !needCInterop && (s.startsWith("@up_c_") || s.startsWith("@up_cmem_") || s.startsWith("@up_ptr_") || s.startsWith("@up_http_")) { needCInterop = true }
+        if !needDebug && s.startsWith("@up_dbg_") { needDebug = true }
+        if !needSched && (s.startsWith("@up_sched_") || s.startsWith("@up_tpool_") || s.startsWith("@up_ppool_") || s.startsWith("@up_watch_") || s.startsWith("@up_sig_")) { needSched = true }
+        if !needShmRand && (s.startsWith("@up_shm_") || s.startsWith("@up_rand_") || s.startsWith("@up_io_") || s.startsWith("@up_exc_") || s.startsWith("@up_print_u64") || s.startsWith("@up_str_from_u64") || s.startsWith("@up_json_from_map") || s.startsWith("@up_json_stringify_map")) { needShmRand = true }
+        if !needCompressExt && s.startsWith("@up_comp2_") { needCompressExt = true }
+        if !needSerde && (s.startsWith("@up_serde_") || s.startsWith("@up_enc_")) { needSerde = true }
+        if !needJsonRegex && (s.startsWith("@up_json_") || s.startsWith("@up_regex_")) { needJsonRegex = true }
+        if !needCompress && (s.startsWith("@up_serde_xlsx_") || s.startsWith("@up_comp_")) { needCompress = true }
+        if !needCrypto && (s.startsWith("@up_bytes_") || s.startsWith("@up_bytebuf_") || s.startsWith("@up_bits_") || s.startsWith("@up_crypto_") || s.startsWith("@up_assert_") || s.startsWith("@up_aead_") || s.startsWith("@up_b64_") || s.startsWith("@up_chacha") || s.startsWith("@up_hex_") || s.startsWith("@up_sha256_") || s.startsWith("@up_file_read_hex") || s.startsWith("@up_file_write_hex") || s.startsWith("@up_file_read_bytes") || s.startsWith("@up_file_write_bytes") || s.startsWith("@up_file_write_ptr") || s.startsWith("@up_file_append") || s.startsWith("@up_file_copy") || s.startsWith("@up_file_size_path") || s.startsWith("@up_io_read_all_bytes") || s.startsWith("@up_io_read_exact") || s.startsWith("@up_io_write_bytes") || s.startsWith("@up_io_ewrite_bytes") || s.startsWith("@up_child_proc_write_bytes") || s.startsWith("@up_child_proc_read_bytes") || s.startsWith("@up_child_proc_read_stderr_bytes") || s.startsWith("@up_http_") || s.startsWith("@up_net_read_bytes_fd") || s.startsWith("@up_net_write_bytes_fd") || s.startsWith("@up_asyncio_read_bytes") || s.startsWith("@up_asyncio_write_bytes") || s.startsWith("@up_asyncio_read_file") || s.startsWith("@up_asyncio_start_read_file")) { needCrypto = true }
+        if !needSelfhost && (s.startsWith("@up_format_spec") || s.startsWith("@up_strings_") || s.startsWith("@up_str_codepoint") || s.startsWith("@up_str_index") || s == "@up_span_index_of" || s.startsWith("@up_span_last_index_of") || s.startsWith("@up_span_contains") || s.startsWith("@up_span_to_float") || s.startsWith("@up_path_") || s.startsWith("@up_math_clamp") || s.startsWith("@up_math_e") || s.startsWith("@up_math_pi") || s.startsWith("@up_math_tau") || s.startsWith("@up_math_is") || s.startsWith("@up_math_abs") || s.startsWith("@up_math_min") || s.startsWith("@up_math_max") || s.startsWith("@up_math_sign") || s.startsWith("@up_math_bits") || s.startsWith("@up_math_f16") || s.startsWith("@up_math_bf16") || s.startsWith("@up_math_lerp") || s.startsWith("@up_math_deg_to_rad") || s.startsWith("@up_math_rad_to_deg") || s.startsWith("@up_hash_") || s.startsWith("@up_os_look") || s.startsWith("@up_proc_shell") || s.startsWith("@up_file_remove") || s.startsWith("@up_adler32_") || s.startsWith("@up_rt_")) { needSelfhost = true }
+        if !needSysNet && (s.startsWith("@up_file_") || s.startsWith("@up_tcp_") || s.startsWith("@up_chan_") || s.startsWith("@up_fgroup_") || s.startsWith("@up_atomic_") || s.startsWith("@up_lock_") || s.startsWith("@up_thread_") || s.startsWith("@up_typeinfo_") || s.startsWith("@up_uring_") || s.startsWith("@up_asyncio_") || s.startsWith("@up_fd_") || s.startsWith("@up_raw_") || s.startsWith("@up_dup_slice")) { needSysNet = true }
+    }
+    if needNetAsync { needTerm = true }
+    if needTerm || needNetAsync { needSched = true; needShmRand = true }
+    if needShmRand || needSerde { needJsonRegex = true }
+    if needCompressExt { needCompress = true }
+    if needShmRand || needMock || needCompress || needSerde { needCrypto = true }
+    if needCrypto || needCompress || needSerde || needNetAsync { needSelfhost = true }
+    if needSelfhost { needCInterop = true }
+    if needSelfhost || needNetAsync || needSimd || needTerm || needSched { needSysNet = true }
 
     files = List<str>()
     if needSelfhost { files.push("selfhost_up.ll") }
@@ -393,10 +445,15 @@ func irLoadRuntimeFor(userIr: str, includeSide: bool, allowMinimal: bool) -> str
     return sb.str()
 }
 
+func irLoadRuntimeFor(userIr: str, includeSide: bool, allowMinimal: bool) -> str {
+    return irLoadRuntimeForRefs(irExtractUpRefs(userIr), includeSide, allowMinimal)
+}
+
 func irPruneRuntime(userIr: str, includeSide: bool) -> str {
-    raw = irLoadRuntimeFor(userIr, includeSide, true)
-    hasFlows = irUserHasFlows(userIr)
-    isMinimal = irUserIsCoreMinimal(userIr, includeSide)
+    urefs = irExtractUpRefs(userIr)
+    raw = irLoadRuntimeForRefs(urefs, includeSide, true)
+    hasFlows = irRefsHasFlows(urefs)
+    isMinimal = irRefsIsCoreMinimal(urefs, includeSide)
     preLines = List<str>()
     preGlobalNames = List<str>()
     fnNames = List<str>()
@@ -473,13 +530,14 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
         stubBodies["@up_verify_no_leaks"] = "define internal void @up_verify_no_leaks() alwaysinline nounwind {\nentry:\n  ret void\n}\n"
     }
 
-    # BFS from user_ir references (zero-copy scan over raw)
+    # BFS from user_ir references (single pass: collect reachable functions AND referenced globals)
     need = Map<str, int>()
+    usedGlobals = Map<str, int>()
     queue = List<str>()
 
-    urefs = irExtractUpRefs(userIr)
     for k in range(len(urefs)) {
         sym = urefs[k]
+        usedGlobals[sym] = 1
         if byName.has(sym) && !need.has(sym) {
             need[sym] = 1
             queue.push(sym)
@@ -500,22 +558,12 @@ func irPruneRuntime(userIr: str, includeSide: bool) -> str {
         irExtractUpRefsRange(raw, fnStart[idx], fnEnd[idx], refs)
         for k in range(len(refs)) {
             r = refs[k]
+            usedGlobals[r] = 1
             if byName.has(r) && !need.has(r) {
                 need[r] = 1
                 queue.push(r)
             }
         }
-    }
-
-    # Collect referenced @up_* runtime globals so dead TLS/BSS arrays are omitted
-    usedGlobals = Map<str, int>()
-    for k in range(len(urefs)) { usedGlobals[urefs[k]] = 1 }
-    for k in range(len(fnNames)) {
-        sym = fnNames[k]
-        if !need.has(sym) || stubBodies.has(sym) { continue }
-        grefs = List<str>()
-        irExtractUpRefsRange(raw, fnStart[k], fnEnd[k], grefs)
-        for gk in range(len(grefs)) { usedGlobals[grefs[gk]] = 1 }
     }
     # Preserve transitive references from kept globals (e.g. function pointers in global tables)
     for passG in range(2) {

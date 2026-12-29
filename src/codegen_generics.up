@@ -34,24 +34,117 @@ func cggEmitWasmExcCheckAfterStmt(cg: Codegen)  -> nil {
 }
 
 
-func cggEmitBlockStmts(cg: Codegen, bid: int)  -> nil {
-    if bid < 0 || cg.terminated { return }
-    b = cg.p.nodes[bid]
-    if b.kind != NodeKind.Block {
-        cg.emitStmt(bid)
-        cg.emitWasmExcCheckAfterStmt()
+func cggIsBuiltinCloseable(ct: str) -> bool {
+    return ct == "Mock" || ct == "File" || ct == "HttpServer" || ct == "TcpListener" || ct == "TcpStream" || ct == "UdpSocket" || ct == "Chan" || ct == "Pipe" || ct == "DynLib" || ct == "ChildProcess"
+}
+
+func cggEmitCloseCall(cg: Codegen, ap: str, ct: str) -> nil {
+    cv = cg.nextTmp()
+    lDo = cg.nextLbl("wclose_do")
+    lDn = cg.nextLbl("wclose_dn")
+    if ct == "Mock" {
+        cg.emit(cv + " = load ptr, ptr " + ap)
+        nz = cg.nextTmp()
+        cg.emit(nz + " = icmp ne ptr " + cv + ", null")
+        cg.emit("br i1 " + nz + ", label %" + lDo + ", label %" + lDn)
+        cg.body.append(lDo + ":\n")
+        cg.emit("call void @up_mock_reset(ptr " + cv + ")")
+        cg.emit("br label %" + lDn)
+        cg.body.append(lDn + ":\n")
         return
     }
-    prevBlk = cg.curBlockId
-    prevIdx = cg.curStmtIdx
-    cg.curBlockId = bid
+    cg.emit(cv + " = load i64, ptr " + ap)
+    nz = cg.nextTmp()
+    cg.emit(nz + " = icmp ne i64 " + cv + ", 0")
+    cg.emit("br i1 " + nz + ", label %" + lDo + ", label %" + lDn)
+    cg.body.append(lDo + ":\n")
+    if ct == "File" || ct == "HttpServer" {
+        cg.emit("call void @up_fd_deinit(i64 " + cv + ")")
+    } else if ct == "TcpListener" {
+        ig = cg.nextTmp()
+        cg.emit(ig + " = call i64 @up_tcp_listener_close(i64 " + cv + ")")
+    } else if ct == "TcpStream" {
+        ig = cg.nextTmp()
+        cg.emit(ig + " = call i64 @up_tcp_stream_close(i64 " + cv + ")")
+    } else if ct == "UdpSocket" {
+        ig = cg.nextTmp()
+        cg.emit(ig + " = call i64 @up_udp_sock_close(i64 " + cv + ")")
+    } else if ct == "Chan" {
+        ig = cg.nextTmp()
+        cg.emit(ig + " = call i64 @up_chan_close(i64 " + cv + ")")
+    } else if ct == "Pipe" {
+        cg.emit("call void @up_pipe_close(i64 " + cv + ")")
+    } else if ct == "DynLib" {
+        cg.emit("call void @up_dynlib_deinit(i64 " + cv + ")")
+    } else if ct == "ChildProcess" {
+        cg.emit("call void @up_child_proc_close(i64 " + cv + ")")
+    } else {
+        closeKey = cg.tc.findClassMethodKey(ct, "close")
+        if closeKey == "" { closeKey = ct + "__close" }
+        cg.emit("call void @u_" + closeKey + "(i64 " + cv + ")")
+    }
+    cg.emit("br label %" + lDn)
+    cg.body.append(lDn + ":\n")
+}
+
+func cggEmitBlockRange(cg: Codegen, b: Node, startIdx: int) -> nil {
     blkVars = List<str>()
     blkTys = List<str>()
     blkPtrs = List<str>()
-    for i in range(len(b.kids)) {
+    i = startIdx
+    while i < len(b.kids) {
         if cg.terminated { break }
         cg.curStmtIdx = i
         kidId = b.kids[i]
+        if kidId >= 0 && !cg.wasmMode && i + 1 < len(b.kids) {
+            knOut = cg.p.nodes[kidId]
+            if knOut.kind == NodeKind.OutStmt {
+                outBase = len(cg.cleanKind)
+                cg.pushCleanup(1, knOut.a, knOut.i1, "", "")
+                ojb = cg.nextTmp()
+                cg.emit(ojb + " = call ptr @up_try_push()")
+                osj = cg.nextTmp()
+                cg.emit(osj + " = call i32 @_setjmp(ptr " + ojb + ") returns_twice")
+                oOk = cg.nextTmp()
+                cg.emit(oOk + " = icmp eq i32 " + osj + ", 0")
+                lOBody = cg.nextLbl("out_body")
+                lOExc = cg.nextLbl("out_exc")
+                lOEnd = cg.nextLbl("out_end")
+                cg.emit("br i1 " + oOk + ", label %" + lOBody + ", label %" + lOExc)
+                cg.body.append(lOBody + ":\n")
+                cg.terminated = false
+                cg.pushCleanup(3, -1, 0, "", "")
+                cggEmitBlockRange(cg, b, i + 1)
+                normalTerm = cg.terminated
+                if !normalTerm {
+                    cg.emitCleanupsTo(outBase)
+                    cggTruncateCleanups(cg, outBase)
+                    normalTerm = cg.terminated
+                    if !normalTerm {
+                        cg.emit("br label %" + lOEnd)
+                    }
+                } else {
+                    cggTruncateCleanups(cg, outBase)
+                }
+                cg.body.append(lOExc + ":\n")
+                cg.terminated = false
+                cggTruncateCleanups(cg, outBase)
+                oeh = cg.nextTmp()
+                cg.emit(oeh + " = call i64 @up_exc_take_error()")
+                if knOut.i1 == 1 { cg.emitScopedBlock(knOut.a) } else { cg.emitExpr(knOut.a) }
+                if !cg.terminated {
+                    cg.emit("call void @up_throw_error(i64 " + oeh + ", i32 " + str(knOut.line) + ", i32 1)")
+                    cg.emit("unreachable")
+                }
+                if !normalTerm {
+                    cg.body.append(lOEnd + ":\n")
+                    cg.terminated = false
+                } else {
+                    cg.terminated = true
+                }
+                break
+            }
+        }
         cg.emitStmt(kidId)
         cg.emitWasmExcCheckAfterStmt()
         if !cg.terminated && i + 1 < len(b.kids) && kidId >= 0 {
@@ -66,8 +159,23 @@ func cggEmitBlockStmts(cg: Codegen, bid: int)  -> nil {
                 }
             }
         }
+        i += 1
     }
     cg.popCondNarrow(blkVars, blkTys, blkPtrs)
+}
+
+func cggEmitBlockStmts(cg: Codegen, bid: int)  -> nil {
+    if bid < 0 || cg.terminated { return }
+    b = cg.p.nodes[bid]
+    if b.kind != NodeKind.Block {
+        cg.emitStmt(bid)
+        cg.emitWasmExcCheckAfterStmt()
+        return
+    }
+    prevBlk = cg.curBlockId
+    prevIdx = cg.curStmtIdx
+    cg.curBlockId = bid
+    cggEmitBlockRange(cg, b, 0)
     cg.curBlockId = prevBlk
     cg.curStmtIdx = prevIdx
 }
@@ -131,16 +239,7 @@ func cggEmitCleanupsTo(cg: Codegen, base: int)  -> nil {
         } else if k == 2 {
             ap = snapV[i]
             ct = snapT[i]
-            cv = cg.nextTmp()
-            if ct == "Mock" {
-                cg.emit(cv + " = load ptr, ptr " + ap)
-                cg.emit("call void @up_mock_reset(ptr " + cv + ")")
-            } else {
-                closeKey = cg.tc.findClassMethodKey(ct, "close")
-                if closeKey == "" { closeKey = ct + "__close" }
-                cg.emit(cv + " = load i64, ptr " + ap)
-                cg.emit("call void @u_" + closeKey + "(i64 " + cv + ")")
-            }
+            cggEmitCloseCall(cg, ap, ct)
         } else if k == 3 {
             cg.emit("call void @up_try_pop()")
             finId = snapN[i]
@@ -665,10 +764,10 @@ func cggStrExprIsFresh(cg: Codegen, exprId: int)  -> bool {
 
 
 func cggEmitStrMarkShared(cg: Codegen, exprId: int, valReg: str)  -> nil {
-    if exprId < 0 { return }
+    if exprId < 0 || valReg == "0" || valReg == "null" { return }
     if cg.strExprIsFresh(exprId) { return }
     en = cg.p.nodes[exprId]
-    if en.kind == NodeKind.StrLit { return }
+    if en.kind == NodeKind.StrLit || en.kind == NodeKind.NilLit { return }
     if en.kind == NodeKind.Ident {
         if cg.canMoveLocal(en.s1) {
             mp = cg.varPtrs[en.s1]

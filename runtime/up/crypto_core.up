@@ -4,6 +4,7 @@
 import bytes
 import crypto
 
+## Convert an ASCII hexadecimal digit byte to its numeric value (0..15), or -1 if invalid.
 func rtHexNibble(b: int) -> int {
     if b >= 48 && b <= 57 { return b - 48 }
     if b >= 97 && b <= 102 { return b - 87 }
@@ -44,8 +45,27 @@ func rtBytesConcat(a: Bytes, b: Bytes) -> Bytes {
 func rtBytesFnv1a64(b: Bytes) -> int {
     h = -3750763034362895579
     n = b.len()
+    if n <= 0 { return h }
+    p = b.ptr()
     for i in range(n) {
-        h = (h ^ b.get(i)) * 1099511628211
+        h = (h ^ p.readU8(i)) * 1099511628211
+    }
+    return h
+}
+
+## Compute the 32-bit FNV-1a hash of a `[start, start + length)` slice of `Bytes` without allocating a copy.
+@rt.export(sym = "up_bytes_fnv1a32_slice")
+func rtBytesFnv1a32Slice(b: Bytes, start: int, length: int) -> int {
+    h = 2166136261
+    n = b.len()
+    if start < 0 || length <= 0 || start >= n { return h }
+    rem = n - start
+    take = length
+    if take > rem { take = rem }
+    end = start + take
+    p = b.ptr()
+    for i in range(start, end) {
+        h = ((h ^ p.readU8(i)) * 16777619) & 4294967295
     }
     return h
 }
@@ -78,6 +98,7 @@ func rtCryptoPbkdf2Sha256(pwd: Bytes, salt: Bytes, iter: int, dkLen: int) -> Byt
     return out
 }
 
+## Rotate a 32-bit unsigned integer left by `k` bits.
 func rtRotl32(x: int, k: int) -> int {
     u = x & 4294967295
     return ((u << k) | ((u >>> (32 - k)) & 4294967295)) & 4294967295
@@ -192,13 +213,18 @@ func rtCryptoHmacSha1HexBytes(key: Bytes, data: Bytes) -> str {
     return rtCryptoHmacSha1Bytes(key, data).toHex()
 }
 
-## Derive `length` bytes using RFC 5869 HKDF-SHA256 (Extract + Expand).
-@rt.export(sym = "up_crypto_hkdf_sha256")
-func rtCryptoHkdfSha256(ikm: Bytes, salt: Bytes, info: Bytes, length: int) -> Bytes {
-    if length <= 0 || length > 8160 { return bytes.alloc(0) }
+## Derive a 32-byte pseudorandom key using RFC 5869 HKDF-Extract (HMAC-SHA256).
+@rt.export(sym = "up_crypto_hkdf_extract_sha256")
+func rtCryptoHkdfExtractSha256(salt: Bytes, ikm: Bytes) -> Bytes {
     s = salt
     if s.len() == 0 { s = bytes.alloc(32) }
-    prk = crypto.hmacSha256Bytes(s, ikm)
+    return crypto.hmacSha256Bytes(s, ikm)
+}
+
+## Expand a pseudorandom key `prk` into `length` bytes using RFC 5869 HKDF-Expand (HMAC-SHA256).
+@rt.export(sym = "up_crypto_hkdf_expand_sha256")
+func rtCryptoHkdfExpandSha256(prk: Bytes, info: Bytes, length: int) -> Bytes {
+    if length <= 0 || length > 8160 { return bytes.alloc(0) }
     out = bytes.alloc(length)
     infoLen = info.len()
     prev = bytes.alloc(0)
@@ -218,6 +244,14 @@ func rtCryptoHkdfSha256(ikm: Bytes, salt: Bytes, info: Bytes, length: int) -> By
         counter += 1
     }
     return out
+}
+
+## Derive `length` bytes using RFC 5869 HKDF-SHA256 (Extract + Expand).
+@rt.export(sym = "up_crypto_hkdf_sha256")
+func rtCryptoHkdfSha256(ikm: Bytes, salt: Bytes, info: Bytes, length: int) -> Bytes {
+    if length <= 0 || length > 8160 { return bytes.alloc(0) }
+    prk = rtCryptoHkdfExtractSha256(salt, ikm)
+    return rtCryptoHkdfExpandSha256(prk, info, length)
 }
 
 ## Compute the 16-byte RFC 1321 MD5 digest of raw `Bytes`.
@@ -310,6 +344,7 @@ func rtCryptoMd5HexBytes(data: Bytes) -> str {
     return rtCryptoMd5Bytes(data).toHex()
 }
 
+## Compute the 32-byte HMAC-SHA256 authentication tag over nonce, AAD, and ciphertext.
 func rtAeadTagBytes(kmac: Bytes, nonce: Bytes, aad: Bytes, ct: Bytes) -> Bytes {
     nl = nonce.len()
     al = aad.len()

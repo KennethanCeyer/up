@@ -83,12 +83,12 @@ See [examples/android/README.md](../../examples/android/README.md) for build pre
 
 ## Android SDK & Java/Kotlin Ecosystem Interop (`uptrans`)
 
-When an Android app needs direct access to Android SDK APIs (`Activity`, `SharedPreferences`, `Toast`, `Intent`, `ClipboardManager`, `Build`, `NotificationManager`, Jetpack Compose, or existing Kotlin/Gradle libraries), pair `up` with [`uptrans`](../../uptrans/docs/android_interop.md):
+When an Android app needs direct access to Android SDK APIs (`Activity`, `SharedPreferences`, `Toast`, `Intent`, `ClipboardManager`, `Build`, `NotificationManager`, Jetpack Compose, or existing Kotlin/Gradle libraries), pair `up` with [`uptrans`](https://github.com/KennethanCeyer/uptrans/blob/main/docs/android_interop.md):
 
 - **`uptrans emit-java <app.up> --android`**: Transpiles `.up` classes and Android `Activity` subclasses into Java 8+ source compiled cleanly by `javac -classpath android.jar` and `d8 --release`.
 - **`uptrans android bridge <app.up> --gradle`**: Generates a typed `public static native` JNI bridge (`*Bridge.java`), pure LLVM 18 IR JNI thunks (`*_jni.ll`, linked via `UP_EXTRA_IR`), an Android SDK helper adapter (`*Sdk.java`), a Gradle `build.gradle.kts` AAR module, and a Kotlin/Jetpack Compose client wrapper.
 
-See [uptrans Android Ecosystem Interop Guide](../../uptrans/docs/android_interop.md) for full examples, SDK mapping tables, and Gradle setup.
+See [uptrans Android Ecosystem Interop Guide](https://github.com/KennethanCeyer/uptrans/blob/main/docs/android_interop.md) for full examples, SDK mapping tables, and Gradle setup.
 
 ## Android 4 Stack Performance Benchmarks
 

@@ -1,6 +1,29 @@
 # Self-hosted `up` runtime module: String join, repeat, and padding helpers (`strings.*`).
 # Compiled by `up build-runtime` into `runtime/selfhost_up.ll`.
 
+import math
+
+## Count the number of UTF-8 Unicode codepoints in `s`.
+func rtStringsUtf8CharCount(s: str) -> int {
+    n = len(s)
+    if n == 0 { return 0 }
+    sp = s.readN(0, n)
+    cnt = 0
+    i = 0
+    while i < n {
+        b = sp.byteAt(i)
+        if b < 128 {
+            i += 1
+        } else {
+            step = rtStringsUtf8ByteLen(b)
+            if i + step > n { step = n - i }
+            i += step
+        }
+        cnt += 1
+    }
+    return cnt
+}
+
 ## Concatenate all strings in `items` separated by `sep`.
 @rt.export(sym = "up_strings_join")
 func rtStringsJoin(items: List<str>, sep: str) -> str {
@@ -30,10 +53,10 @@ func rtStringsRepeat(s: str, count: int) -> str {
     return sb.str()
 }
 
-## Left-pad `s` with the first UTF-8 character of `ch` (or ASCII space) to reach `width`.
+## Left-pad `s` with the first UTF-8 character of `ch` (or ASCII space) to reach `width` characters.
 @rt.export(sym = "up_strings_pad_left")
 func rtStringsPadLeft(s: str, width: int, ch: str) -> str {
-    sl = len(s)
+    sl = rtStringsUtf8CharCount(s)
     if width <= sl { return s }
     if width > 268435456 {
         throw "E_OOM: strings.padLeft exceeds 256MB limit"
@@ -56,10 +79,10 @@ func rtStringsPadLeft(s: str, width: int, ch: str) -> str {
     return sb.str()
 }
 
-## Right-pad `s` with the first UTF-8 character of `ch` (or ASCII space) to reach `width`.
+## Right-pad `s` with the first UTF-8 character of `ch` (or ASCII space) to reach `width` characters.
 @rt.export(sym = "up_strings_pad_right")
 func rtStringsPadRight(s: str, width: int, ch: str) -> str {
-    sl = len(s)
+    sl = rtStringsUtf8CharCount(s)
     if width <= sl { return s }
     if width > 268435456 {
         throw "E_OOM: strings.padRight exceeds 256MB limit"
@@ -82,15 +105,23 @@ func rtStringsPadRight(s: str, width: int, ch: str) -> str {
     return sb.str()
 }
 
-## Reverse `s` by UTF-8 codepoints (preserving multi-byte sequences).
+## Reverse `s` by UTF-8 codepoints (preserving multi-byte sequences) without intermediate List allocation.
 @rt.export(sym = "up_strings_reverse")
 func rtStringsReverse(s: str) -> str {
-    cs = s.chars()
+    n = len(s)
+    if n <= 1 { return s }
+    sp = s.readN(0, n)
     sb = StrBuf()
-    i = len(cs) - 1
-    while i >= 0 {
-        sb.append(cs[i])
-        i -= 1
+    end = n
+    while end > 0 {
+        start = end - 1
+        steps = 0
+        while start > 0 && steps < 3 && (sp.byteAt(start) & 192) == 128 {
+            start -= 1
+            steps += 1
+        }
+        sb.append(sp.readN(start, end - start))
+        end = start
     }
     return sb.str()
 }
@@ -197,12 +228,12 @@ func rtStringsFromCodepoint(cp: int) -> str {
 func rtStringsCharWidth(cp: int) -> int {
     if cp == 0 { return 0 }
     if cp < 32 || (cp >= 127 && cp < 160) { return 0 }
-    # Common combining diacritical marks and zero-width joiners
-    if (cp >= 768 && cp <= 879) || (cp >= 6832 && cp <= 6911) || (cp >= 7616 && cp <= 7679) || (cp >= 8400 && cp <= 8447) || (cp >= 65024 && cp <= 65039) || (cp >= 65056 && cp <= 65071) || cp == 8203 || cp == 8204 || cp == 8205 || cp == 65279 {
+    # Combining diacritical marks (Latin/Cyrillic/Hebrew/Arabic/CJK), Hangul Jamo medial/trailing, Japanese dakuten, variation selectors, ZWJ/BOM/soft-hyphen/skin-tone modifiers/Tags
+    if cp == 173 || (cp >= 768 && cp <= 879) || (cp >= 1155 && cp <= 1161) || (cp >= 1425 && cp <= 1469) || cp == 1471 || cp == 1473 || cp == 1474 || cp == 1476 || cp == 1477 || cp == 1479 || (cp >= 1552 && cp <= 1562) || (cp >= 1611 && cp <= 1631) || cp == 1648 || (cp >= 1750 && cp <= 1756) || (cp >= 1759 && cp <= 1764) || cp == 1767 || cp == 1768 || (cp >= 1770 && cp <= 1773) || (cp >= 4448 && cp <= 4607) || (cp >= 6832 && cp <= 6911) || (cp >= 7616 && cp <= 7679) || (cp >= 8203 && cp <= 8207) || (cp >= 8234 && cp <= 8238) || (cp >= 8288 && cp <= 8303) || (cp >= 8400 && cp <= 8447) || (cp >= 12330 && cp <= 12335) || (cp >= 12441 && cp <= 12442) || (cp >= 55216 && cp <= 55295) || (cp >= 65024 && cp <= 65039) || (cp >= 65056 && cp <= 65071) || cp == 65279 || (cp >= 127995 && cp <= 127999) || (cp >= 917504 && cp <= 917631) || (cp >= 917760 && cp <= 917999) {
         return 0
     }
     # Hangul Jamo (+ Ext-A), CJK Unified Ideographs (+ Ext G/H), Hiragana/Katakana, Hangul Syllables, Fullwidth, Emoji/Symbols
-    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43388) || cp == 9001 || cp == 9002 || (cp >= 8986 && cp <= 8987) || (cp >= 9193 && cp <= 9196) || cp == 9200 || cp == 9203 || (cp >= 9725 && cp <= 9726) || (cp >= 9748 && cp <= 9749) || (cp >= 9800 && cp <= 9811) || cp == 9855 || cp == 9875 || cp == 9889 || (cp >= 9898 && cp <= 9899) || (cp >= 9917 && cp <= 9918) || (cp >= 9924 && cp <= 9925) || cp == 9934 || cp == 9940 || cp == 9962 || (cp >= 9970 && cp <= 9971) || cp == 9973 || cp == 9978 || cp == 9981 || cp == 9989 || (cp >= 9994 && cp <= 9995) || cp == 10024 || cp == 10060 || cp == 10062 || (cp >= 10067 && cp <= 10069) || cp == 10071 || (cp >= 10133 && cp <= 10135) || cp == 10160 || cp == 10175 || (cp >= 11035 && cp <= 11036) || cp == 11088 || cp == 11093 || (cp >= 11904 && cp <= 42191 && cp != 12351) || (cp >= 44032 && cp <= 55203) || (cp >= 63744 && cp <= 64255) || (cp >= 65040 && cp <= 65049) || (cp >= 65072 && cp <= 65131) || (cp >= 65281 && cp <= 65376) || (cp >= 65504 && cp <= 65510) || (cp >= 126976 && cp <= 131071) || (cp >= 131072 && cp <= 262141) {
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43391) || cp == 8986 || cp == 8987 || cp == 9001 || cp == 9002 || (cp >= 9193 && cp <= 9196) || cp == 9200 || cp == 9203 || (cp >= 9725 && cp <= 9726) || (cp >= 9748 && cp <= 9749) || (cp >= 9800 && cp <= 9811) || cp == 9855 || cp == 9875 || cp == 9889 || (cp >= 9898 && cp <= 9899) || (cp >= 9917 && cp <= 9918) || (cp >= 9924 && cp <= 9925) || cp == 9934 || cp == 9940 || cp == 9962 || (cp >= 9970 && cp <= 9971) || cp == 9973 || cp == 9978 || cp == 9981 || cp == 9989 || (cp >= 9994 && cp <= 9995) || cp == 10024 || cp == 10060 || cp == 10062 || (cp >= 10067 && cp <= 10069) || cp == 10071 || (cp >= 10133 && cp <= 10135) || cp == 10160 || cp == 10175 || (cp >= 11035 && cp <= 11036) || cp == 11088 || cp == 11093 || (cp >= 11904 && cp <= 42191 && cp != 12351) || (cp >= 44032 && cp <= 55203) || (cp >= 63744 && cp <= 64255) || (cp >= 65040 && cp <= 65049) || (cp >= 65072 && cp <= 65131) || (cp >= 65281 && cp <= 65376) || (cp >= 65504 && cp <= 65510) || (cp >= 126976 && cp <= 131071) || (cp >= 131072 && cp <= 262141) {
         return 2
     }
     return 1
@@ -284,7 +315,7 @@ func rtStringsTruncateWidth(s: str, maxCols: int) -> str {
             if i + step > n { step = n - i }
         }
         if cols + w > maxCols {
-            return s.slice(0, i)
+            return sp.readN(0, i).toStr()
         }
         cols += w
         i += step
@@ -328,6 +359,7 @@ func rtStringsLevenshtein(a: str, b: str) -> int {
     return prev[nb]
 }
 
+## Parse a format alignment specifier byte (`<`, `>`, `^`) into its alignment code.
 func rtFmtParseAlign(b: int) -> int {
     if b == 60 { return 1 }
     if b == 62 { return 2 }
@@ -335,6 +367,7 @@ func rtFmtParseAlign(b: int) -> int {
     return 0
 }
 
+## Insert ASCII comma thousands separators into an unsigned digit string.
 func rtFmtGroupCommas(digits: str) -> str {
     n = len(digits)
     if n <= 3 { return digits }
@@ -349,6 +382,7 @@ func rtFmtGroupCommas(digits: str) -> str {
     return sb.str()
 }
 
+## Pad `s` to `width` using `fillByte` according to the parsed alignment code.
 func rtFmtApplyAlign(s: str, fillByte: int, align: int, width: int) -> str {
     sl = len(s)
     if width <= sl { return s }
@@ -372,6 +406,7 @@ func rtFmtApplyAlign(s: str, fillByte: int, align: int, width: int) -> str {
     return sb.str()
 }
 
+## Format an unsigned 64-bit integer in the given radix (`2`..`16`).
 func rtFmtIntBaseUnsigned(uv: uint64, base: int, upper: bool) -> str {
     if uv == 0 as uint64 { return "0" }
     digs = "0123456789abcdef"
@@ -618,8 +653,25 @@ func rtFormatSpecFloat(v: float, spec: str) -> str {
             exp = 0
             mant = av
             if mant > 0.0 {
-                while mant >= 10.0 { mant = mant / 10.0; exp += 1 }
-                while mant < 1.0 { mant = mant * 10.0; exp -= 1 }
+                exp = int(math.floor(math.log10(mant)))
+                if exp < -300 {
+                    mant = (av * 1e300) * math.pow(10.0, float(-exp - 300))
+                } else {
+                    scale = math.pow(10.0, float(exp))
+                    if scale > 0.0 && math.isFinite(scale) {
+                        mant = mant / scale
+                    } else {
+                        mant = av * math.pow(10.0, float(-exp))
+                    }
+                }
+                while mant >= 10.0 && math.isFinite(mant) { mant = mant / 10.0; exp += 1 }
+                while mant > 0.0 && mant < 1.0 && math.isFinite(mant) { mant = mant * 10.0; exp -= 1 }
+            }
+            mantStr = formatFloat(mant, p)
+            if mantStr == "10" || mantStr.startsWith("10.") {
+                mant = 1.0
+                exp += 1
+                mantStr = formatFloat(mant, p)
             }
             eChar = "e"
             if tyCh == 69 { eChar = "E" }
@@ -628,7 +680,6 @@ func rtFormatSpecFloat(v: float, spec: str) -> str {
             if eMag < 0 { eSign = "-"; eMag = -eMag }
             eStr = str(eMag)
             if len(eStr) == 1 { eStr = "0" + eStr }
-            mantStr = formatFloat(mant, p)
             if alt && p == 0 && mantStr.indexOf(".") < 0 { mantStr = mantStr + "." }
             body = mantStr + eChar + eSign + eStr
         }
@@ -831,4 +882,59 @@ func rtStringsUtf8SnapBoundary(s: str, pos: int) -> int {
         p -= 1
     }
     return p
+}
+
+## Find the first occurrence of `needle` inside `StrSpan` `sp` (-1 if not found), zero-alloc.
+@rt.export(sym = "up_span_index_of")
+func rtSpanIndexOf(sp: StrSpan, needle: str) -> int {
+    sl = sp.len()
+    nl = len(needle)
+    if nl == 0 { return 0 }
+    if nl > sl { return -1 }
+    np = needle.readN(0, nl)
+    first = np.byteAt(0)
+    lim = sl - nl + 1
+    i = 0
+    while i < lim {
+        if sp.byteAt(i) == first {
+            j = 1
+            while j < nl && sp.byteAt(i + j) == np.byteAt(j) { j += 1 }
+            if j == nl { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+## Find the last occurrence of `needle` inside `StrSpan` `sp` (-1 if not found), zero-alloc.
+@rt.export(sym = "up_span_last_index_of")
+func rtSpanLastIndexOf(sp: StrSpan, needle: str) -> int {
+    sl = sp.len()
+    nl = len(needle)
+    if nl == 0 { return sl }
+    if nl > sl { return -1 }
+    np = needle.readN(0, nl)
+    first = np.byteAt(0)
+    i = sl - nl
+    while i >= 0 {
+        if sp.byteAt(i) == first {
+            j = 1
+            while j < nl && sp.byteAt(i + j) == np.byteAt(j) { j += 1 }
+            if j == nl { return i }
+        }
+        i -= 1
+    }
+    return -1
+}
+
+## Return true if `StrSpan` `sp` contains `needle`, zero-alloc.
+@rt.export(sym = "up_span_contains")
+func rtSpanContains(sp: StrSpan, needle: str) -> bool {
+    return rtSpanIndexOf(sp, needle) >= 0
+}
+
+## Parse `StrSpan` `sp` as a 64-bit floating-point number.
+@rt.export(sym = "up_span_to_float")
+func rtSpanToFloat(sp: StrSpan) -> float {
+    return sp.toStr().toFloat()
 }

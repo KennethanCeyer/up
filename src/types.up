@@ -288,14 +288,37 @@ class TypeChecker {
     }
 
     func isPodStructType(t: str) -> bool {
-        b = this.stripOpt(this.stripFrozen(t))
+        b = this.resolveCls(this.stripOpt(this.stripFrozen(t)))
         if !this.clsIds.has(b) || !this.clsFields.has(b) { return false }
         if this.interfaceIds.has(b) || this.abstractClasses.has(b) { return false }
         if this.fnRets.has(b + "__deinit") { return false }
+        for _, par in this.clsParents {
+            if par == b { return false }
+        }
         ft = this.clsFtypes[b]
         for i in range(len(ft)) {
             fb = this.stripOpt(this.stripFrozen(ft[i]))
             if !(upIsIntType(fb) || upIsFloatType(fb) || fb == "bool" || fb == "Ptr" || (this.enumIsStr.has(fb) && this.enumIsStr[fb] == 0)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func isSendableStructType(t: str) -> bool {
+        b = this.resolveCls(this.stripOpt(this.stripFrozen(t)))
+        if this.isPodStructType(b) { return true }
+        if !this.clsIds.has(b) || !this.clsFields.has(b) { return false }
+        if this.interfaceIds.has(b) || this.abstractClasses.has(b) { return false }
+        if this.cStructs.has(b) { return false }
+        if this.fnRets.has(b + "__deinit") { return false }
+        for _, par in this.clsParents {
+            if par == b { return false }
+        }
+        ft = this.clsFtypes[b]
+        for i in range(len(ft)) {
+            fb = this.stripOpt(this.stripFrozen(ft[i]))
+            if !(upIsIntType(fb) || upIsFloatType(fb) || fb == "bool" || fb == "Ptr" || fb == "str" || this.enumIsStr.has(fb)) {
                 return false
             }
         }
@@ -676,8 +699,21 @@ class TypeChecker {
             this.ensureSynthType(b.slice(5, len(b) - 1))
             return
         }
+        if b.startsWith("UpFlow<") && b.endsWith(">") {
+            this.ensureSynthType(b.slice(7, len(b) - 1))
+            return
+        }
+        if b.startsWith("Side<") && b.endsWith(">") {
+            this.ensureSynthType(b.slice(5, len(b) - 1))
+            return
+        }
         if b.startsWith("Array[") {
             this.ensureSynthType(this.arrayElemType(b))
+            return
+        }
+        if this.p.unionTypes.has(b) {
+            ups = this.unionParts(b)
+            for ui in range(len(ups)) { this.ensureSynthType(ups[ui]) }
             return
         }
         if upIsFnType(b) {
@@ -1810,7 +1846,7 @@ class TypeChecker {
 
     func isStdlibModule(name: str) -> bool {
         match name {
-            "os", "file", "path", "process", "crypto", "compress", "math",
+            "os", "file", "path", "process", "crypto", "compress", "math", "bits",
             "strings", "json", "jsonl", "csv", "toml", "yaml", "xlsx", "ini", "xml",
             "msgpack", "cbor", "encoding", "regex", "time", "date", "random", "net",
             "tcp", "udp", "http", "errors", "log", "lock", "bytes", "io", "env", "sys", "fmt", "sync", "thread",
@@ -2142,8 +2178,8 @@ class TypeChecker {
             pk = pks[pi]
             bar = pk.lastIndexOf("|")
             if bar >= 0 {
-                rf = pk.slice(0, bar)
-                ps = pk.slice(bar + 1, len(pk))
+                rf = pk.readN(0, bar).toStr()
+                ps = pk.readN(bar + 1, len(pk) - (bar + 1)).toStr()
                 this.privateTopCanon[this.canonFile(rf) + "|" + ps] = 1
             }
         }
@@ -2268,9 +2304,9 @@ class TypeChecker {
                     if ns == "" { ns = this.lastPathSeg(im.s1) }
                     this.fileNsUser[cf][ns] = tgt
                 }
-            } else if this.isStdlibModule(im.s1) || (im.s1.startsWith("std/") && this.isStdlibModule(im.s1.slice(4, len(im.s1)))) {
+            } else if this.isStdlibModule(im.s1) || (im.s1.startsWith("std/") && this.isStdlibModule(im.s1.readN(4, len(im.s1) - 4).toStr())) {
                 stdMod = im.s1
-                if stdMod.startsWith("std/") { stdMod = stdMod.slice(4, len(stdMod)) }
+                if stdMod.startsWith("std/") { stdMod = stdMod.readN(4, len(stdMod) - 4).toStr() }
                 if im.i1 == 1 {
                     for k in range(len(im.slist)) {
                         orig = im.slist[k]
@@ -2571,7 +2607,7 @@ class TypeChecker {
         if name == "" || name == "this" || name == "nil" || name == "true" || name == "false" { return true }
         if this.clsFields.has(name) || this.fnRets.has(name) || this.enumIsStr.has(name) { return true }
         if this.isBuiltinFunc(name) { return true }
-        if name == "io" || name == "os" || name == "file" || name == "process" || name == "math" || name == "time" || name == "date" || name == "json" || name == "jsonl" || name == "csv" || name == "toml" || name == "yaml" || name == "xlsx" || name == "ini" || name == "xml" || name == "msgpack" || name == "cbor" || name == "encoding" || name == "http" || name == "net" || name == "tcp" || name == "udp" || name == "crypto" || name == "compress" || name == "bytes" || name == "regex" || name == "random" || name == "sys" || name == "env" || name == "path" || name == "fmt" || name == "sync" || name == "thread" || name == "chan" || name == "atomic" || name == "List" || name == "Array" || name == "Bytes" || name == "UpFlow" || name == "Side" || name == "Map" || name == "Set" || name == "strings" || name == "errors" || name == "log" || name == "lock" || name == "dynlib" || name == "term" || name == "asyncio" || name == "cancel" || name == "pipe" || name == "signal" || name == "reflect" || name == "mock" || name == "c" || name == "accel" || name == "Accel" || name == "Simd" || name == "Ptr" {
+        if name == "io" || name == "os" || name == "file" || name == "process" || name == "math" || name == "bits" || name == "time" || name == "date" || name == "json" || name == "jsonl" || name == "csv" || name == "toml" || name == "yaml" || name == "xlsx" || name == "ini" || name == "xml" || name == "msgpack" || name == "cbor" || name == "encoding" || name == "http" || name == "net" || name == "tcp" || name == "udp" || name == "crypto" || name == "compress" || name == "bytes" || name == "regex" || name == "random" || name == "sys" || name == "env" || name == "path" || name == "fmt" || name == "sync" || name == "thread" || name == "chan" || name == "atomic" || name == "List" || name == "Array" || name == "Bytes" || name == "UpFlow" || name == "Side" || name == "Map" || name == "Set" || name == "strings" || name == "errors" || name == "log" || name == "lock" || name == "dynlib" || name == "term" || name == "asyncio" || name == "cancel" || name == "pipe" || name == "signal" || name == "reflect" || name == "mock" || name == "c" || name == "accel" || name == "Accel" || name == "Simd" || name == "Ptr" {
             return true
         }
         for i in range(len(this.p.imports)) {

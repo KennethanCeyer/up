@@ -27,7 +27,7 @@ up build -O3 main.up -o app.exe
 
 ## macOS (Apple Silicon & Intel)
 
-1. Download `up-v0.4.2-darwin-arm64.dmg` (Apple Silicon, macOS 14+, bundles embedded `libup_llvm.dylib` with zero external Zig/Clang dependency) or `up-v0.4.2-darwin-x86_64.dmg` (Intel x64, requires `brew install zig` or `brew install llvm@18`).
+1. Download `up-v0.4.2-darwin-arm64.dmg` (Apple Silicon, macOS 14+, bundles embedded `libup_llvm.dylib` with zero external Zig/Clang dependency) or `up-v0.4.2-darwin-x86_64.dmg` (Intel x64, standalone native `-O0` built in; optional `brew install llvm@18` for `-O2`/`-O3`).
 2. Mount the `.dmg` in Finder and double-click `Install up.command`. It installs `up` into `~/.local/bin/up`, copies the LLVM 18 IR runtime and embedded backend into `~/.local/share/up/`, clears download quarantine attributes on the installed files, and idempotently adds `~/.local/bin` to `~/.zshrc`.
 3. If macOS Gatekeeper prompts when opening the downloaded `.dmg` or `Install up.command`, right-click `Install up.command` and choose Open, or clear the quarantine attribute before opening:
 

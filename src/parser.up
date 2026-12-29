@@ -1,15 +1,11 @@
 # Self-hosted up compiler: Full recursive-descent + Pratt parser
 
-import c
 import os
 import file
 import path
 import TokKind, Tok from token
 import NodeKind, Node from ast
 import Diag, diagDedup from diag
-
-@c.extern(lib = "libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", sym = "readlink")
-func parserCReadlink(path: str, buf: Ptr, sz: int) -> int
 
 func parserIsWinDrive(s: str) -> bool {
     if len(s) < 2 { return false }
@@ -48,7 +44,7 @@ func parserCanonPath(rawP: str) -> str {
 func parserIsWithinRoot(absP: str, rootP: str) -> bool {
     if rootP == "" { return true }
     r = parserCanonPath(rootP)
-    while len(r) > 1 && r.endsWith("/") { r = r.slice(0, len(r) - 1) }
+    while len(r) > 1 && r.endsWith("/") { r = r.readN(0, len(r) - 1).toStr() }
     a = parserCanonPath(absP)
     if parserIsWinDrive(r) || parserIsWinDrive(a) {
         r = r.toLower()
@@ -76,19 +72,15 @@ func parserFindPkgRoot(fileP: str) -> str {
 }
 
 func parserIsSymlink(p: str) -> bool {
-    if p == "" || os.platform() == "windows" { return false }
-    if !c.hasSym("libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", "readlink") { return false }
-    buf = c.alloc(16)
-    n = parserCReadlink(p, buf.ptr(), 15)
-    return n >= 0
+    if p == "" { return false }
+    return file.isSymlink(p)
 }
 
 func parserHasSymlinkComponent(normP: str, skipPrefix: str) -> bool {
-    if normP == "" || os.platform() == "windows" { return false }
-    if !c.hasSym("libc.so.6|libc.musl-x86_64.so.1|libSystem.B.dylib", "readlink") { return false }
+    if normP == "" { return false }
     isAbs = normP.startsWith("/")
     skip = parserCanonPath(skipPrefix)
-    while len(skip) > 1 && skip.endsWith("/") { skip = skip.slice(0, len(skip) - 1) }
+    while len(skip) > 1 && skip.endsWith("/") { skip = skip.readN(0, len(skip) - 1).toStr() }
     segs = normP.split("/")
     cur = ""
     for si in range(len(segs)) {
@@ -394,7 +386,7 @@ class Parser {
         if nl == 0 || tl < nl { return false }
         i = 0
         while i + nl <= tl {
-            if ty.slice(i, i + nl) == name {
+            if ty.readN(i, nl).eqStr(name) {
                 leftOk = (i == 0)
                 if !leftOk {
                     lb = ty.byteAt(i - 1)
@@ -1172,7 +1164,7 @@ class Parser {
                                             if (bc2 >= 65 && bc2 <= 90) || (bc2 >= 97 && bc2 <= 122) || (bc2 >= 48 && bc2 <= 57) || bc2 == 95 { bi += 1 }
                                             else { break }
                                         }
-                                        idName = curBody.slice(bst, bi)
+                                        idName = curBody.readN(bst, bi - bst).toStr()
                                         if idName == aliasName {
                                             isCycle = true
                                             break
@@ -2036,7 +2028,7 @@ class Parser {
             vname = ""
             if this.cur().kind == TokKind.KwAs {
                 this.adv()
-                vname = this.adv().val
+                vname = this.expect(TokKind.Ident).val
             }
             wb = this.parseBlock(1)
             return this.addNode(NodeKind.WithStmt, vname, "", 0, re, wb, -1, t.line, t.file)
@@ -2072,12 +2064,12 @@ class Parser {
                     isWild = 2
                 } else {
                     while true {
-                        pat = this.parseExpr()
+                        pat = this.parseCondExpr()
                         if this.cur().kind == TokKind.DotDot || this.cur().kind == TokKind.DotDotEq {
                             rtok = this.adv()
                             isIncl = 0
                             if rtok.kind == TokKind.DotDotEq { isIncl = 1 }
-                            hiPat = this.parseExpr()
+                            hiPat = this.parseCondExpr()
                             pat = this.addNode(NodeKind.RangePat, "", "", isIncl, pat, hiPat, -1, rtok.line, rtok.file)
                             this.setSpan(pat, rtok)
                         }
@@ -2146,20 +2138,33 @@ class Parser {
             body = this.parseBlock(0)
             return this.addNode(NodeKind.WhileStmt, "", "", 0, cond, body, -1, t.line, t.file)
         }
-        # `for v in range(...)` or `for v in iterable` or `for i, v in iterable`
+        # `for v in range(...)` or `for v in iterable` or `for i, v in iterable` or `for (k, v) in iterable`
         if t.kind == TokKind.KwFor {
             this.adv()
-            vname = this.expect(TokKind.Ident).val
+            vname = ""
             iname = ""
-            if this.cur().kind == TokKind.Comma {
+            if this.cur().kind == TokKind.LParen {
                 this.adv()
-                iname = vname
                 vname = this.expect(TokKind.Ident).val
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                    iname = vname
+                    vname = this.expect(TokKind.Ident).val
+                }
+                this.expect(TokKind.RParen)
+            } else {
+                vname = this.expect(TokKind.Ident).val
+                if this.cur().kind == TokKind.Comma {
+                    this.adv()
+                    iname = vname
+                    vname = this.expect(TokKind.Ident).val
+                }
             }
             this.expect(TokKind.KwIn)
             if iname == "" && this.cur().kind == TokKind.Ident && this.cur().val == "range" && this.peek(1).kind == TokKind.LParen {
                 savedRangePos = this.pos
                 savedRangeDiags = len(this.diags)
+                savedRangeErrs = len(this.errs)
                 this.adv()
                 this.adv()
                 a1 = this.parseExpr()
@@ -2184,6 +2189,7 @@ class Parser {
                 }
                 this.pos = savedRangePos
                 while len(this.diags) > savedRangeDiags { _ = this.diags.pop() }
+                while len(this.errs) > savedRangeErrs { _ = this.errs.pop() }
             }
             iterE = this.parseCondExpr()
             if iname == "" && (this.cur().kind == TokKind.DotDot || this.cur().kind == TokKind.DotDotEq) {
@@ -3054,12 +3060,12 @@ class Parser {
                     isWildM = 2
                 } else {
                     while true {
-                        patM = this.parseExpr()
+                        patM = this.parseCondExpr()
                         if this.cur().kind == TokKind.DotDot || this.cur().kind == TokKind.DotDotEq {
                             rtokM = this.adv()
                             isInclM = 0
                             if rtokM.kind == TokKind.DotDotEq { isInclM = 1 }
-                            hiPatM = this.parseExpr()
+                            hiPatM = this.parseCondExpr()
                             patM = this.addNode(NodeKind.RangePat, "", "", isInclM, patM, hiPatM, -1, rtokM.line, rtokM.file)
                             this.setSpan(patM, rtokM)
                         }

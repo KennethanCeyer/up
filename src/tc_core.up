@@ -101,7 +101,7 @@ class TcReleaseInfo {
 ## Quotes an argument for POSIX or Windows shell commands.
 func tcCoreShellQuote(s: str) -> str {
     if os.platform() == "windows" { return "\"" + s.replace("\"", "\\\"") + "\"" }
-    return "'" + s.replace("'", "'\\''") + "'"
+    return process.shellQuote(s)
 }
 
 ## Returns true when `s` is non-empty and contains only ASCII decimal digits.
@@ -675,12 +675,13 @@ func tcCoreFetchText(cfg: TcConfig, url: str) -> str {
     }
     if file.exists(url) && !file.isDir(url) { return file.readAll(url) }
     if os.platform() == "windows" {
-        return process.capture("curl.exe -fsSL --connect-timeout 3 --max-time 8 -H \"Accept: application/vnd.github+json\" -H \"User-Agent: " + cfg.toolName + "\" \"" + url.replace("'", "''") + "\" 2>NUL")
+        r = process.run(["curl.exe", "-fsSL", "--connect-timeout", "3", "--max-time", "8", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: " + cfg.toolName, url], "", "", 10000)
+        return r.ok() ? r.stdout() : ""
     }
-    q = tcCoreShellQuote(url)
-    out = process.capture("curl -fsSL --connect-timeout 3 --max-time 8 -H 'Accept: application/vnd.github+json' -H 'User-Agent: " + cfg.toolName + "' " + q + " 2>/dev/null")
-    if out != "" { return out }
-    return process.capture("wget -qO- --timeout=5 --header='Accept: application/vnd.github+json' --header='User-Agent: " + cfg.toolName + "' " + q + " 2>/dev/null")
+    r1 = process.run(["curl", "-fsSL", "--connect-timeout", "3", "--max-time", "8", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: " + cfg.toolName, url], "", "", 10000)
+    if r1.ok() && r1.stdout() != "" { return r1.stdout() }
+    r2 = process.run(["wget", "-qO-", "--timeout=5", "--header=Accept: application/vnd.github+json", "--header=User-Agent: " + cfg.toolName, url], "", "", 10000)
+    return r2.ok() ? r2.stdout() : ""
 }
 
 ## Copies a regular file natively using `file.copy`.
@@ -710,11 +711,13 @@ func tcCoreDownloadFile(url: str, destPath: str) -> bool {
     if url.startsWith("file://") { return tcCoreCopyFile(url.slice(7, len(url)), destPath) }
     if file.exists(url) && !file.isDir(url) { return tcCoreCopyFile(url, destPath) }
     if os.platform() == "windows" {
-        return process.exec("curl.exe -fsSL --connect-timeout 5 --max-time 60 -o \"" + destPath.replace("/", "\\") + "\" \"" + url + "\" >NUL 2>&1") == 0 && file.exists(destPath)
+        r = process.run(["curl.exe", "-fsSL", "--connect-timeout", "5", "--max-time", "60", "-o", destPath.replace("/", "\\"), url], "", "", 65000)
+        return r.ok() && file.exists(destPath)
     }
-    rc = process.exec("curl -fsSL --connect-timeout 5 --max-time 60 -o " + tcCoreShellQuote(destPath) + " " + tcCoreShellQuote(url) + " >/dev/null 2>&1")
-    if rc == 0 && file.exists(destPath) { return true }
-    return process.exec("wget -qO " + tcCoreShellQuote(destPath) + " " + tcCoreShellQuote(url) + " >/dev/null 2>&1") == 0 && file.exists(destPath)
+    r1 = process.run(["curl", "-fsSL", "--connect-timeout", "5", "--max-time", "60", "-o", destPath, url], "", "", 65000)
+    if r1.ok() && file.exists(destPath) { return true }
+    r2 = process.run(["wget", "-qO", destPath, url], "", "", 65000)
+    return r2.ok() && file.exists(destPath)
 }
 
 ## Extracts a `.tar.gz` or `.zip` release archive into `destDir`.
@@ -979,18 +982,16 @@ func tcCoreMaybeAutoDispatch(cfg: TcConfig, args: List<str>) -> int {
             _ = os.setEnv(pfx + "_RUNTIME_DIR", res.runtimeDir)
         }
     }
-    sb = StrBuf()
+    argv = List<str>()
     if os.platform() == "windows" {
-        sb.append("call ")
-        sb.append(tcCoreShellQuote(res.binPath.replace("/", "\\")))
+        argv.push(res.binPath.replace("/", "\\"))
     } else {
-        sb.append(tcCoreShellQuote(res.binPath))
+        argv.push(res.binPath)
     }
     for i in range(1, len(args)) {
-        sb.append(" ")
-        sb.append(tcCoreShellQuote(args[i]))
+        argv.push(args[i])
     }
-    rc = process.exec(sb.str())
+    rc = process.runInherit(argv, "")
     _ = os.setEnv(pfx + "_DISPATCHED_VERSION", "")
     if cfg.hasRuntimeLib && savedRt == "" { _ = os.setEnv(pfx + "_RUNTIME_DIR", "") }
     return rc

@@ -1,5 +1,17 @@
-# Self-hosted `up` runtime module: Path manipulation helpers (`path.*`).
+# Self-hosted `up` runtime module: Cross-platform POSIX + Windows path manipulation helpers (`path.*`).
 # Compiled by `up build-runtime` into `runtime/selfhost_up.ll`.
+
+## Return true if byte `b` is a POSIX (`/`) or Windows (`\`) path separator.
+func rtIsPathSep(b: int) -> bool => b == 47 || b == 92
+
+## Return true if byte `b` is an ASCII letter (`A`..`Z` or `a`..`z`).
+func rtIsAsciiAlpha(b: int) -> bool => (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+## Return true if `p` starts with a Windows drive prefix such as `C:`.
+func rtHasWinDrive(p: str) -> bool {
+    if len(p) < 2 { return false }
+    return rtIsAsciiAlpha(p.byteAt(0)) && p.byteAt(1) == 58
+}
 
 ## Join two path segments with `/` without duplicating boundary separators.
 @rt.export(sym = "up_path_join")
@@ -8,8 +20,18 @@ func rtPathJoin(a: str, b: str) -> str {
     lb = len(b)
     if la == 0 { return b }
     if lb == 0 { return a }
-    if a.byteAt(la - 1) == 47 || b.byteAt(0) == 47 {
+    aTrail = rtIsPathSep(a.byteAt(la - 1))
+    bLead = rtIsPathSep(b.byteAt(0))
+    if aTrail && bLead {
+        bi = 0
+        while bi < lb && rtIsPathSep(b.byteAt(bi)) { bi += 1 }
+        return a + b.readN(bi, lb - bi).toStr()
+    }
+    if aTrail || bLead {
         return a + b
+    }
+    if a.contains("\\") && !a.contains("/") {
+        return a + "\\" + b
     }
     return a + "/" + b
 }
@@ -19,65 +41,156 @@ func rtPathJoin(a: str, b: str) -> str {
 func rtPathBase(p: str) -> str {
     n = len(p)
     if n == 0 { return "." }
+    sp = p.readN(0, n)
+    end = n
+    while end > 1 && rtIsPathSep(sp.byteAt(end - 1)) {
+        if end == 3 && rtHasWinDrive(p) { break }
+        end -= 1
+    }
+    if end == 1 && rtIsPathSep(sp.byteAt(0)) {
+        return sp.readN(0, 1).toStr()
+    }
+    if end == 3 && rtHasWinDrive(p) && rtIsPathSep(sp.byteAt(2)) {
+        return sp.readN(0, 3).toStr()
+    }
     slashPos = -1
-    i = n
+    i = end
     while i > 0 {
         i -= 1
-        if p.byteAt(i) == 47 {
+        if rtIsPathSep(sp.byteAt(i)) {
             slashPos = i
             break
         }
     }
     if slashPos >= 0 {
-        return p.slice(slashPos + 1, n)
+        return sp.readN(slashPos + 1, end - (slashPos + 1)).toStr()
     }
-    return p
+    if rtHasWinDrive(p) && end > 2 {
+        return sp.readN(2, end - 2).toStr()
+    }
+    return sp.readN(0, end).toStr()
 }
 
-## Return the parent directory of `p`, `/` for root children, or `.` when no separator exists.
+## Return the parent directory of `p`, root separator for root children, or `.` when no separator exists.
 @rt.export(sym = "up_path_dir")
 func rtPathDir(p: str) -> str {
     n = len(p)
     if n == 0 { return "." }
+    sp = p.readN(0, n)
+    end = n
+    while end > 1 && rtIsPathSep(sp.byteAt(end - 1)) {
+        if end == 3 && rtHasWinDrive(p) { break }
+        end -= 1
+    }
+    if end == 1 && rtIsPathSep(sp.byteAt(0)) {
+        return sp.readN(0, 1).toStr()
+    }
     slashPos = -1
-    i = n
+    i = end
     while i > 0 {
         i -= 1
-        if p.byteAt(i) == 47 {
+        if rtIsPathSep(sp.byteAt(i)) {
             slashPos = i
             break
         }
     }
-    if slashPos == 0 { return "/" }
-    if slashPos > 0 { return p.slice(0, slashPos) }
+    if slashPos == 0 { return sp.readN(0, 1).toStr() }
+    if slashPos > 0 {
+        if rtHasWinDrive(p) && slashPos == 2 {
+            return sp.readN(0, 3).toStr()
+        }
+        return sp.readN(0, slashPos).toStr()
+    }
+    if rtHasWinDrive(p) {
+        return sp.readN(0, 2).toStr()
+    }
     return "."
 }
 
-## Return the file extension of `p` including the leading dot, or an empty string.
+## Return the file extension of `p` including the leading dot, or an empty string (dotfiles like `.gitignore` have no extension).
 @rt.export(sym = "up_path_ext")
 func rtPathExt(p: str) -> str {
-    n = len(p)
-    if n == 0 { return "" }
-    dotPos = -1
+    base = rtPathBase(p)
+    n = len(base)
+    if n <= 1 { return "" }
+    sp = base.readN(0, n)
     i = n
-    while i > 0 {
+    while i > 1 {
         i -= 1
-        ch = p.byteAt(i)
-        if ch == 47 { break }
-        if ch == 46 {
-            dotPos = i
-            break
+        if sp.byteAt(i) == 46 {
+            if i == n - 1 { return "" }
+            return sp.readN(i, n - i).toStr()
         }
-    }
-    if dotPos >= 0 {
-        return p.slice(dotPos, n)
     }
     return ""
 }
 
-## Return true when `p` starts with `/`.
+## Return the filename stem (basename without its final extension).
+@rt.export(sym = "up_path_stem")
+func rtPathStem(p: str) -> str {
+    base = rtPathBase(p)
+    ext = rtPathExt(base)
+    if len(ext) == 0 { return base }
+    return base.readN(0, len(base) - len(ext)).toStr()
+}
+
+## Normalize a path by collapsing duplicate separators, `.` segments, and `..` segments.
+@rt.export(sym = "up_path_clean")
+func rtPathClean(p: str) -> str {
+    if len(p) == 0 { return "." }
+    s = p.replace("\\", "/")
+    prefix = ""
+    rest = s
+    if rtHasWinDrive(s) {
+        if len(s) >= 3 && s.byteAt(2) == 47 {
+            prefix = s.readN(0, 3).toStr()
+            rest = s.readN(3, len(s) - 3).toStr()
+        } else {
+            prefix = s.readN(0, 2).toStr()
+            rest = s.readN(2, len(s) - 2).toStr()
+        }
+    } else if s.startsWith("//") && (len(s) == 2 || s.byteAt(2) != 47) {
+        prefix = "//"
+        rest = s.readN(2, len(s) - 2).toStr()
+    } else if s.startsWith("/") {
+        prefix = "/"
+        rest = s.readN(1, len(s) - 1).toStr()
+    }
+    isAbs = prefix != "" && !(len(prefix) == 2 && prefix.byteAt(1) == 58)
+    parts = rest.split("/")
+    stack = List<str>()
+    for i in range(len(parts)) {
+        seg = parts[i]
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if len(stack) > 0 && stack[len(stack) - 1] != ".." {
+                _ = stack.pop()
+            } else if !isAbs {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(seg)
+    }
+    if len(stack) == 0 {
+        if prefix != "" { return prefix }
+        return "."
+    }
+    sb = StrBuf()
+    sb.append(prefix)
+    for i in range(len(stack)) {
+        if i > 0 { sb.append("/") }
+        sb.append(stack[i])
+    }
+    return sb.str()
+}
+
+## Return true when `p` is an absolute POSIX or Windows path (`/`, `\`, `\\server\...`, or `C:\...`/`C:/...`).
 @rt.export(sym = "up_path_is_abs")
 func rtPathIsAbs(p: str) -> bool {
-    if len(p) == 0 { return false }
-    return p.byteAt(0) == 47
+    n = len(p)
+    if n == 0 { return false }
+    if rtIsPathSep(p.byteAt(0)) { return true }
+    if n >= 3 && rtHasWinDrive(p) && rtIsPathSep(p.byteAt(2)) { return true }
+    return false
 }

@@ -1,6 +1,6 @@
 # Roadmap
 
-This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.4.0` and the concrete post-`v0.4.0` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
+This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.5.0` and the concrete post-`v0.5.0` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
 
 ## Release Overview
 
@@ -30,25 +30,26 @@ This document tracks the release milestones for `up` from initial self-hosting t
 
 `v0.4.0` delivers incremental multi-file build throughput, ThinLTO release linking, stronger static safety, compile-time type reflection, and extended portable SIMD ergonomics.
 
-- **Incremental module compilation & ThinLTO (`src/inc_cache.up`, `--lto=thin`):** Persists per-module lexed token streams and exported interface signature hashes (`v04_mods/*.upmod`, `v04_graphs/*.upgraph`) so body-only edits skip re-lexing unchanged modules and recompile only the single modified compilation unit, paired with parallel LLVM codegen and ThinLTO (`--lto=thin` / `--thinlto`, in-process `LLVMWriteBitcodeToFile` + LLD `--thinlto-cache-dir` and `zig cc -flto=thin` fallback) for `-O2`/`-O3` releases.
+- **Incremental module compilation & ThinLTO (`src/inc_cache.up`, `--lto=thin`):** Persists per-module lexed token streams and exported interface signature hashes (`v04_mods/*.upmod`, `v04_graphs/*.upgraph`) so body-only edits skip re-lexing unchanged modules and recompile only the single modified compilation unit, paired with parallel LLVM codegen and ThinLTO (`--lto=thin` / `--thinlto`, in-process `LLVMWriteBitcodeToFile` + LLD `--thinlto-cache-dir`) for `-O2`/`-O3` releases.
 - **Exhaustive `match` & stack tagged unions (`E_NON_EXHAUSTIVE_MATCH`):** Enforces compile-time exhaustiveness across enums, tagged scalar unions (`type Val = int | float | str` lowered to zero-allocation `{ i8, i64 }`), class unions (`type Shape = Circle | Rect`), and `bool`, with type-pattern arms (`x: int => ...`, `c: Circle => ...`), flow-sensitive `if v is T` narrowing, and `as` / `as?` union casts.
 - **First-class `interface`, `abstract class`, and generic `where` bounds (`E_BOUND_NOT_SATISFIED`, `E_INTERFACE_NOT_IMPLEMENTED`, `E_ABSTRACT_INSTANTIATION`):** Adds bodyless `interface` methods, multi-interface conformance (`class Circle : Shape, Detailed`), `abstract` / `override` verification with zero-vtable LLVM `switch` dispatch, and zero-boxing AST monomorphization for generic functions and classes with `where` / inline bounds (`Comparable`, `Equatable`, `Numeric`, `Integer`, `Printable`, `Hashable`, user interfaces, and base classes).
 - **Compile-time `reflect` metadata expansion:** Adds zero-cost compile-time intrinsics `reflect.typeName<T>()`, `typeKind<T>()`, `sizeOf<T>()`, `fieldCount<T>()`, `fields<T>()`, `fieldType<T>(name)`, `hasField<T>(name)`, `methods<T>()`, `hasMethod<T>(name)`, `enumVariants<E>()`, `implements<T, I>()`, `typeInfoJson<T>()`, and `allTypesJson()` (usable inside generic functions too).
 - **Extended SIMD lanes & loop auto-vectorization hints:** Expands portable hardware SIMD vectors to `Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, `Simd<i64, 4>`, and `Simd<f64, 4>` (`Simd`), plus `@vectorize(width = N, interleave = K)` and `@unroll(N)` annotations emitting LLVM 18 `!llvm.loop` metadata.
 
-## Post-`v0.4.0` Roadmap
+## Shipped `v0.5.0` Milestone
 
-### `v0.5.0` Concurrency Runtime, Package Lockfiles, and Component Model
+`v0.5.0` delivers full language ergonomics, zero-Zig cross-compilation, Bytes-first stdlib completeness, and unified compiler/runtime sharing across `up`, `upx`, and `uptrans`.
 
-`v0.5.0` hardens multi-core server execution and multi-package project management.
+- **Language & memory semantics:** Module `var` globals, class field defaults, `List.sort(cmp)`, mutable per-iteration closure captures, `str < >`, char/octal literals, `>>>`/`>>>=`/`//=`/`**=`, `|>`/`<|`, 0-arg trailing blocks, 3-arg `range`, `@embed`/`@embedBytes`, `{ i8, i64 }` `OptPrim`, deep structural collection equality, `no ErrType [, cond]`, `out` LIFO on throw, and Sendable struct marshaling across `UpFlow`.
+- **Standard library & zero-Zig backend:** `ByteBuf`, `process.run`/`spawn`, HTTPS/TLS `http.request`/`requestOnceTls`, Bytes-first `crypto` (including HKDF), `bits`, `date`, `random`, `chan`/`CancelToken`/`FlowGroup`, cross-platform `path.stem`/`clean`, and zero-Zig embedded LLVM 18 + LLD 18 cross-linking across Linux, macOS, Windows, iOS, Android, and WebAssembly.
 
-- **M:N scheduler and backpressure:** Tune the work-stealing `UpFlow` scheduler for lower tail latency under high contention, add structured cancellation propagation through `FlowGroup` and `FlowPool`, and introduce bounded backpressure `Pipe<T>` queues.
-- **Deterministic package management (`upkg.lock`):** Add lockfile generation and verification, SemVer constraint resolution for nested transitive graphs, multi-package workspace builds, and signed registry checksums.
-- **WASI Preview 2 and mobile FFI:** Support the WebAssembly Component Model (WIT bindings) alongside zero-copy buffer sharing across Android JNI and iOS Swift/Mach-O bridges.
+## Post-`v0.5.0` Roadmap
 
-### `v0.6.0` Fuzzing, Security Audits, and Pre-1.0 Stabilization
+### `v0.6.0` Scheduler Tuning, Lockfiles, Fuzzing, and Pre-1.0 Stabilization
 
 `v0.6.0` acts as the pre-1.0 hardening release with no breaking feature churn.
+
+- **M:N scheduler and lockfiles:** Tune the work-stealing `UpFlow` scheduler for lower tail latency under high contention, extend `upkg.lock` transitive resolution and multi-package workspace builds, and add WASI Preview 2 component model bindings.
 
 - **Continuous fuzzing (`up fuzz`):** Add coverage-guided fuzz targets for the lexer, parser, typechecker, IR pruner, compression codecs, and structured ser/de parsers.
 - **Ecosystem memory and performance gates:** Enforce automated 0 byte leak checks, peak RSS ceilings, and reproducible GCP `n2-standard-8` benchmark regression checks across `up` and all official packages.

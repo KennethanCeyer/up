@@ -6,7 +6,7 @@ import Codegen from codegen
 import upCanonBuiltin, upIsIntType, upIsUnsigned64, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
 import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 import cgLookupStdlibCall from codegen_stdlib
-import cgtEmitSafeFloatToInt from codegen_types
+import cgtEmitSafeFloatToInt, cgtElemStride, cgtTaggedUnionKindsStr, cgtUnboxSideResult from codegen_types
 
 
 func cgmvBig0Sub1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
@@ -232,42 +232,133 @@ func cgmvBig0Sub2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas
 func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
     # Primitive & conversion chaining (only on non-class types so user methods like Codegen.to_float work cleanly)
     if !cg.tc.clsIds.has(cg.stripOpt(rt)) {
-        if rt == "int" {
+        if upIsIntType(rt) {
+            recv64 = cg.coerceToLlvm(recv, rt, "i64")
+            rtB = cg.stripOpt(cg.tc.stripFrozen(rt))
+            bw = 64
+            bMask = -1
+            if rtB == "int4" || rtB == "uint4" { bw = 4; bMask = 15 }
+            else if rtB == "byte" || rtB == "int8" || rtB == "uint8" { bw = 8; bMask = 255 }
+            else if rtB == "int16" || rtB == "uint16" { bw = 16; bMask = 65535 }
+            else if rtB == "int32" || rtB == "uint32" { bw = 32; bMask = 4294967295 }
             if m == "count_ones" {
+                argV = recv64
+                if bw < 64 {
+                    argV = cg.nextTmp()
+                    cg.emit(argV + " = and i64 " + recv64 + ", " + str(bMask))
+                }
                 r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_bits_popcount(i64 " + recv + ")")
+                cg.emit(r + " = call i64 @up_bits_popcount(i64 " + argV + ")")
                 cg.lastType = "int"
                 return r
             }
             if m == "leading_zeros" {
                 r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_bits_clz(i64 " + recv + ")")
+                if bw < 64 {
+                    um = cg.nextTmp()
+                    clz64 = cg.nextTmp()
+                    cg.emit(um + " = and i64 " + recv64 + ", " + str(bMask))
+                    cg.emit(clz64 + " = call i64 @up_bits_clz(i64 " + um + ")")
+                    cg.emit(r + " = sub i64 " + clz64 + ", " + str(64 - bw))
+                } else {
+                    cg.emit(r + " = call i64 @up_bits_clz(i64 " + recv64 + ")")
+                }
                 cg.lastType = "int"
                 return r
             }
             if m == "trailing_zeros" {
                 r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_bits_ctz(i64 " + recv + ")")
+                if bw < 64 {
+                    um = cg.nextTmp()
+                    isZ = cg.nextTmp()
+                    ctz64 = cg.nextTmp()
+                    cg.emit(um + " = and i64 " + recv64 + ", " + str(bMask))
+                    cg.emit(isZ + " = icmp eq i64 " + um + ", 0")
+                    cg.emit(ctz64 + " = call i64 @up_bits_ctz(i64 " + um + ")")
+                    cg.emit(r + " = select i1 " + isZ + ", i64 " + str(bw) + ", i64 " + ctz64)
+                } else {
+                    cg.emit(r + " = call i64 @up_bits_ctz(i64 " + recv64 + ")")
+                }
                 cg.lastType = "int"
                 return r
             }
             if m == "rotate_left" && len(n.kids) == 1 {
-                k = cg.emitExpr(n.kids[0])
+                k = cg.coerceToLlvm(cg.emitExpr(n.kids[0]), cg.lastType, "i64")
                 r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_bits_rotl(i64 " + recv + ", i64 " + k + ")")
+                if bw < 64 {
+                    um = cg.nextTmp()
+                    rk = cg.nextTmp()
+                    rkZ = cg.nextTmp()
+                    invK = cg.nextTmp()
+                    shL = cg.nextTmp()
+                    shR = cg.nextTmp()
+                    comb = cg.nextTmp()
+                    rotM = cg.nextTmp()
+                    cg.emit(um + " = and i64 " + recv64 + ", " + str(bMask))
+                    cg.emit(rk + " = and i64 " + k + ", " + str(bw - 1))
+                    cg.emit(rkZ + " = icmp eq i64 " + rk + ", 0")
+                    cg.emit(invK + " = sub i64 " + str(bw) + ", " + rk)
+                    cg.emit(shL + " = shl i64 " + um + ", " + rk)
+                    cg.emit(shR + " = lshr i64 " + um + ", " + invK)
+                    cg.emit(comb + " = or i64 " + shL + ", " + shR)
+                    cg.emit(rotM + " = and i64 " + comb + ", " + str(bMask))
+                    cg.emit(r + " = select i1 " + rkZ + ", i64 " + um + ", i64 " + rotM)
+                } else {
+                    cg.emit(r + " = call i64 @up_bits_rotl(i64 " + recv64 + ", i64 " + k + ")")
+                }
                 cg.lastType = "int"
                 return r
             }
             if m == "rotate_right" && len(n.kids) == 1 {
-                k = cg.emitExpr(n.kids[0])
+                k = cg.coerceToLlvm(cg.emitExpr(n.kids[0]), cg.lastType, "i64")
                 r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_bits_rotr(i64 " + recv + ", i64 " + k + ")")
+                if bw < 64 {
+                    um = cg.nextTmp()
+                    rk = cg.nextTmp()
+                    rkZ = cg.nextTmp()
+                    invK = cg.nextTmp()
+                    shR = cg.nextTmp()
+                    shL = cg.nextTmp()
+                    comb = cg.nextTmp()
+                    rotM = cg.nextTmp()
+                    cg.emit(um + " = and i64 " + recv64 + ", " + str(bMask))
+                    cg.emit(rk + " = and i64 " + k + ", " + str(bw - 1))
+                    cg.emit(rkZ + " = icmp eq i64 " + rk + ", 0")
+                    cg.emit(invK + " = sub i64 " + str(bw) + ", " + rk)
+                    cg.emit(shR + " = lshr i64 " + um + ", " + rk)
+                    cg.emit(shL + " = shl i64 " + um + ", " + invK)
+                    cg.emit(comb + " = or i64 " + shR + ", " + shL)
+                    cg.emit(rotM + " = and i64 " + comb + ", " + str(bMask))
+                    cg.emit(r + " = select i1 " + rkZ + ", i64 " + um + ", i64 " + rotM)
+                } else {
+                    cg.emit(r + " = call i64 @up_bits_rotr(i64 " + recv64 + ", i64 " + k + ")")
+                }
                 cg.lastType = "int"
                 return r
             }
             if m == "swap_bytes" {
                 r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_bits_bswap64(i64 " + recv + ")")
+                if bw <= 8 {
+                    cg.emit(r + " = and i64 " + recv64 + ", " + str(bMask))
+                } else if bw == 16 {
+                    lo = cg.nextTmp()
+                    hi = cg.nextTmp()
+                    loS = cg.nextTmp()
+                    hiS = cg.nextTmp()
+                    cg.emit(lo + " = and i64 " + recv64 + ", 255")
+                    cg.emit(loS + " = shl i64 " + lo + ", 8")
+                    cg.emit(hi + " = lshr i64 " + recv64 + ", 8")
+                    cg.emit(hiS + " = and i64 " + hi + ", 255")
+                    cg.emit(r + " = or i64 " + loS + ", " + hiS)
+                } else if bw == 32 {
+                    um = cg.nextTmp()
+                    bs = cg.nextTmp()
+                    cg.emit(um + " = and i64 " + recv64 + ", 4294967295")
+                    cg.emit(bs + " = call i64 @up_bits_bswap64(i64 " + um + ")")
+                    cg.emit(r + " = lshr i64 " + bs + ", 32")
+                } else {
+                    cg.emit(r + " = call i64 @up_bits_bswap64(i64 " + recv64 + ")")
+                }
                 cg.lastType = "int"
                 return r
             }
@@ -283,6 +374,7 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             }
             r = cg.nextTmp()
             if cg.isStrLike(rt) { cg.emit(r + " = call double @up_str_to_float(ptr " + recv + ")") }
+            else if rt == "StrSpan" { cg.emit(r + " = call double @up_span_to_float(%UpSpan " + recv + ")") }
             else if upIsFloatType(rt) { cg.lastType = "float"; return recv }
             else if upIsUnsigned64(rt) { cg.emit(r + " = uitofp i64 " + recv + " to double") }
             else { cg.emit(r + " = sitofp i64 " + recv + " to double") }
@@ -309,6 +401,7 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             else if rt == "Bytes" { cg.emit(r + " = call ptr @up_bytes_to_str(i64 " + recv + ")") }
             else if rt == "ByteBuf" { cg.emit(r + " = call ptr @up_bytebuf_to_str(i64 " + recv + ")") }
             else if rt == "StrBuf" { cg.emit(r + " = call ptr @up_strbuf_str(i64 " + recv + ")") }
+            else if rt == "Error" { cg.emit(r + " = call ptr @up_err_msg(i64 " + recv + ")") }
             else if upIsFloatType(rt) { cg.emit(r + " = call ptr @up_float_to_str(double " + recv + ")") }
             else if upIsUnsigned64(rt) { cg.emit(r + " = call ptr @up_str_from_u64(i64 " + recv + ")") }
             else if rt == "bool" {
@@ -328,9 +421,17 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
     }
     if m == "to" && n.s2 != "" {
         tgt = n.s2
-        if tgt == "Bytes" && cg.isStrLike(rt) {
+        if tgt == "Bytes" && (cg.isStrLike(rt) || rt == "ByteBuf" || rt == "StrSpan" || rt == "Bytes") {
+            if rt == "Bytes" { cg.lastType = "Bytes"; return recv }
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_bytes_from_str(ptr " + recv + ")")
+            if rt == "ByteBuf" { cg.emit(r + " = call i64 @up_bytebuf_to_bytes(i64 " + recv + ")") }
+            else if rt == "StrSpan" {
+                spS = cg.nextTmp()
+                cg.emit(spS + " = call ptr @up_span_to_str(%UpSpan " + recv + ")")
+                cg.emit(r + " = call i64 @up_bytes_from_str(ptr " + spS + ")")
+            } else {
+                cg.emit(r + " = call i64 @up_bytes_from_str(ptr " + recv + ")")
+            }
             cg.lastType = "Bytes"
             return r
         }
@@ -342,18 +443,22 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
         }
         if tgt.startsWith("List<") {
             et = cg.tc.arrayElemType(tgt)
+            eszL = cgtElemStride(cg, et)
+            ekL = (cg.tc.isTaggedUnion(et) || cg.isOptPrim(et)) ? 4 : cg.elemKind(et)
             ln = cg.nextTmp()
             cg.emit(ln + " = call i64 @up_list_len(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + ln + ", i64 8, i8 " + str(cg.elemKind(et)) + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + ln + ", i64 " + str(eszL) + ", i8 " + str(ekL) + ", i32 " + str(n.line) + ", i32 1)")
             cg.lastType = tgt
             return r
         }
         if cg.tc.isFixedArray(tgt) {
             fl = cg.tc.arrayFixedLen(tgt)
             et = cg.tc.arrayElemType(tgt)
+            eszA = cgtElemStride(cg, et)
+            ekA = (cg.tc.isTaggedUnion(et) || cg.isOptPrim(et)) ? 4 : cg.elemKind(et)
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + str(fl) + ", i64 8, i8 " + str(cg.elemKind(et)) + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + str(fl) + ", i64 " + str(eszA) + ", i8 " + str(ekA) + ", i32 " + str(n.line) + ", i32 1)")
             cg.lastType = tgt
             return r
         }
@@ -380,7 +485,7 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             return r
         }
         if tgt == "str" {
-            if rt == "str" { cg.lastType = "str"; return recv }
+            if cg.isStrLike(rt) { cg.lastType = "str"; return recv }
             if len(n.kids) == 1 {
                 prec = cg.emitExpr(n.kids[0])
                 fv = cg.coerceFloat(recv, rt)
@@ -390,8 +495,17 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                 return r
             }
             r = cg.nextTmp()
-            if rt == "float" { cg.emit(r + " = call ptr @up_float_to_str(double " + recv + ")") }
-            else { cg.emit(r + " = call ptr @up_int_to_str(i64 " + recv + ")") }
+            if rt == "StrSpan" { cg.emit(r + " = call ptr @up_span_to_str(%UpSpan " + recv + ")") }
+            else if rt == "ByteBuf" { cg.emit(r + " = call ptr @up_bytebuf_to_str(i64 " + recv + ")") }
+            else if rt == "StrBuf" { cg.emit(r + " = call ptr @up_strbuf_str(i64 " + recv + ")") }
+            else if rt == "Error" { cg.emit(r + " = call ptr @up_err_msg(i64 " + recv + ")") }
+            else if upIsFloatType(rt) { cg.emit(r + " = call ptr @up_float_to_str(double " + recv + ")") }
+            else if upIsUnsigned64(rt) { cg.emit(r + " = call ptr @up_str_from_u64(i64 " + recv + ")") }
+            else if rt == "bool" {
+                b8 = cg.nextTmp()
+                cg.emit(b8 + " = zext i1 " + recv + " to i8")
+                cg.emit(r + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
+            } else { cg.emit(r + " = call ptr @up_int_to_str(i64 " + recv + ")") }
             cg.lastType = "str"
             return r
         }
@@ -403,8 +517,10 @@ func cgmvEmitValPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
     if m == "to_array" && len(n.kids) == 1 {
         fl = cg.emitExpr(n.kids[0])
         et = cg.listElemTy(rt)
+        eszTa = cgtElemStride(cg, et)
+        ekTa = (cg.tc.isTaggedUnion(et) || cg.isOptPrim(et)) ? 4 : cg.elemKind(et)
         r = cg.nextTmp()
-        cg.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + fl + ", i64 8, i8 " + str(cg.elemKind(et)) + ", i32 " + str(n.line) + ", i32 1)")
+        cg.emit(r + " = call i64 @up_list_fit_array(i64 " + recv + ", i64 " + fl + ", i64 " + str(eszTa) + ", i8 " + str(ekTa) + ", i32 " + str(n.line) + ", i32 1)")
         cg.lastType = "Array[" + et + "|" + cg.p.nodes[n.kids[0]].s1 + "]"
         return r
     }
@@ -423,7 +539,7 @@ func cgmvEmitValPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             r64 = cg.nextTmp()
             cg.emit(r64 + " = call i64 @up_side_resume(i64 " + recv + ", i32 " + str(n.line) + ", i32 1)")
             cg.lastType = retS
-            return cg.fromI64(r64, retS)
+            return cgtUnboxSideResult(cg, r64, retS)
         }
     }
     # UpFlow<T> control methods (.isDone(), .wait(), .detach(), .down())
@@ -1482,6 +1598,14 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             cg.lastType = "str"
             return r
         }
+        if m == "read_str" && len(n.kids) == 2 {
+            off = cg.emitExpr(n.kids[0])
+            ln = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_bytes_read_str(i64 " + recv + ", i64 " + off + ", i64 " + ln + ")")
+            cg.lastType = "str"
+            return r
+        }
         if m == "get" {
             idx = cg.emitExpr(n.kids[0])
             r = cg.nextTmp()
@@ -1645,18 +1769,18 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             cg.lastType = "int"
             return r
         }
-        if m == "read_i24_le" {
+        if m == "read_i24_le" || m == "read_u24_le" || m == "read_u24_be" {
             off = cg.emitExpr(n.kids[0])
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_bytes_read_i24_le(i64 " + recv + ", i64 " + off + ")")
+            cg.emit(r + " = call i64 @up_bytes_" + m + "(i64 " + recv + ", i64 " + off + ")")
             cg.lastType = "int"
             return r
         }
-        if m == "write_i24_le" {
+        if m == "write_i24_le" || m == "write_u24_le" || m == "write_u24_be" {
             off = cg.emitExpr(n.kids[0])
             v = cg.emitExpr(n.kids[1])
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_bytes_write_i24_le(i64 " + recv + ", i64 " + off + ", i64 " + v + ")")
+            cg.emit(r + " = call i64 @up_bytes_" + m + "(i64 " + recv + ", i64 " + off + ", i64 " + v + ")")
             cg.lastType = "Bytes"
             return r
         }
@@ -1702,7 +1826,7 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             cg.lastType = "ByteBuf"
             return r
         }
-        if m == "push" || m == "push_u8" || m == "push_bytes" || m == "push_u16_le" || m == "push_u16_be" || m == "push_i16_le" || m == "push_i16_be" || m == "push_u32_le" || m == "push_u32_be" || m == "push_i32_le" || m == "push_i32_be" || m == "push_u64_le" || m == "push_u64_be" || m == "push_i64_le" || m == "push_i64_be" || m == "reserve" || m == "truncate" {
+        if m == "push" || m == "push_u8" || m == "push_bytes" || m == "push_u16_le" || m == "push_u16_be" || m == "push_i16_le" || m == "push_i16_be" || m == "push_u24_le" || m == "push_u24_be" || m == "push_u32_le" || m == "push_u32_be" || m == "push_i32_le" || m == "push_i32_be" || m == "push_u64_le" || m == "push_u64_be" || m == "push_i64_le" || m == "push_i64_be" || m == "reserve" || m == "truncate" {
             v = cg.emitExpr(n.kids[0])
             fnSym = m
             if m == "push_u8" { fnSym = "push" }
@@ -1722,6 +1846,42 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             r = cg.nextTmp()
             cg.emit(r + " = call i64 @up_bytebuf_push_str(i64 " + recv + ", ptr " + s + ")")
             cg.lastType = "ByteBuf"
+            return r
+        }
+        if m == "push_bytes_range" && len(n.kids) == 3 {
+            bh = cg.emitExpr(n.kids[0])
+            off = cg.emitExpr(n.kids[1])
+            ln = cg.emitExpr(n.kids[2])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_bytebuf_push_bytes_range(i64 " + recv + ", i64 " + bh + ", i64 " + off + ", i64 " + ln + ")")
+            cg.lastType = "ByteBuf"
+            return r
+        }
+        if m == "push_ptr" && len(n.kids) == 2 {
+            pa = cg.emitExpr(n.kids[0])
+            ln = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_bytebuf_push_ptr(i64 " + recv + ", i64 " + pa + ", i64 " + ln + ")")
+            cg.lastType = "ByteBuf"
+            return r
+        }
+        if (m == "push_byte_buf" || m == "push_buf") && len(n.kids) == 1 {
+            oth = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_bytebuf_push_bytebuf(i64 " + recv + ", i64 " + oth + ")")
+            cg.lastType = "ByteBuf"
+            return r
+        }
+        if m == "to_hex" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_bytebuf_to_hex(i64 " + recv + ")")
+            cg.lastType = "str"
+            return r
+        }
+        if m == "fnv1a32" {
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_bytebuf_fnv1a32(i64 " + recv + ")")
+            cg.lastType = "int"
             return r
         }
         if m == "push_f32_le" || m == "push_f32_be" || m == "push_f64_le" || m == "push_f64_be" {
@@ -1756,6 +1916,14 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             r = cg.nextTmp()
             cg.emit(r + " = call i64 @up_bytebuf_slice(i64 " + recv + ", i64 " + st + ", i64 " + en + ")")
             cg.lastType = "Bytes"
+            return r
+        }
+        if m == "read_str" && len(n.kids) == 2 {
+            off = cg.emitExpr(n.kids[0])
+            ln = cg.emitExpr(n.kids[1])
+            r = cg.nextTmp()
+            cg.emit(r + " = call ptr @up_bytebuf_read_str(i64 " + recv + ", i64 " + off + ", i64 " + ln + ")")
+            cg.lastType = "str"
             return r
         }
         if m == "read_u16_le" || m == "read_u16_be" || m == "read_u32_le" || m == "read_u32_be" || m == "read_i64_le" || m == "read_i64_be" {
@@ -2147,6 +2315,7 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             a1 = cg.emitExpr(n.kids[1])
             esz = "8"
             if rt == "StrSpan" { esz = "1" }
+            else if rt.startsWith("Span<") { esz = str(cgtElemStride(cg, rt.slice(5, len(rt) - 1))) }
             r = cg.nextTmp()
             cg.emit(r + " = call %UpSpan @up_span_read_n(%UpSpan " + recv + ", i64 " + a0 + ", i64 " + a1 + ", i64 " + esz + ", i32 " + str(n.line) + ", i32 1)")
             cg.lastType = rt
@@ -2155,8 +2324,14 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
         if rt.startsWith("Span<") && m == "to_list" {
             et = rt.slice(5, len(rt) - 1)
             ek = cg.elemKind(et)
+            eszL = cgtElemStride(cg, et)
             r = cg.nextTmp()
-            cg.emit(r + " = call i64 @up_span_to_list(%UpSpan " + recv + ", i64 8, i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.tc.isTaggedUnion(et) {
+                tkPtrSp = cg.internStr(cgtTaggedUnionKindsStr(cg, et))
+                cg.emit(r + " = call i64 @up_span_to_list_tagged(%UpSpan " + recv + ", ptr " + tkPtrSp + ", i32 " + str(n.line) + ", i32 1)")
+            } else {
+                cg.emit(r + " = call i64 @up_span_to_list(%UpSpan " + recv + ", i64 " + str(eszL) + ", i8 " + str(ek) + ", i32 " + str(n.line) + ", i32 1)")
+            }
             cg.lastType = "List<" + et + ">"
             return r
         }
@@ -2173,6 +2348,61 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                 r = cg.nextTmp()
                 cg.emit(r + " = call i1 @up_span_starts_with(%UpSpan " + recv + ", ptr " + a0 + ")")
                 cg.lastType = "bool"
+                return r
+            }
+            if m == "ends_with" {
+                a0 = cg.emitExpr(n.kids[0])
+                r = cg.nextTmp()
+                cg.emit(r + " = call i1 @up_span_ends_with(%UpSpan " + recv + ", ptr " + a0 + ")")
+                cg.lastType = "bool"
+                return r
+            }
+            if m == "contains" {
+                a0 = cg.emitExpr(n.kids[0])
+                r = cg.nextTmp()
+                cg.emit(r + " = call i1 @up_span_contains(%UpSpan " + recv + ", ptr " + a0 + ")")
+                cg.lastType = "bool"
+                return r
+            }
+            if m == "index_of" {
+                a0 = cg.emitExpr(n.kids[0])
+                r = cg.nextTmp()
+                cg.emit(r + " = call i64 @up_span_index_of(%UpSpan " + recv + ", ptr " + a0 + ")")
+                cg.lastType = "int"
+                return r
+            }
+            if m == "last_index_of" {
+                a0 = cg.emitExpr(n.kids[0])
+                r = cg.nextTmp()
+                cg.emit(r + " = call i64 @up_span_last_index_of(%UpSpan " + recv + ", ptr " + a0 + ")")
+                cg.lastType = "int"
+                return r
+            }
+            if m == "trim" || m == "trim_start" || m == "trim_end" {
+                r = cg.nextTmp()
+                cg.emit(r + " = call %UpSpan @up_span_" + m + "(%UpSpan " + recv + ")")
+                cg.lastType = "StrSpan"
+                return r
+            }
+            if m == "strip_prefix" || m == "strip_suffix" {
+                a0 = cg.emitExpr(n.kids[0])
+                r = cg.nextTmp()
+                cg.emit(r + " = call %UpSpan @up_span_" + m + "(%UpSpan " + recv + ", ptr " + a0 + ")")
+                cg.lastType = "StrSpan"
+                return r
+            }
+            if m == "to_float" {
+                r = cg.nextTmp()
+                cg.emit(r + " = call double @up_span_to_float(%UpSpan " + recv + ")")
+                cg.lastType = "float"
+                return r
+            }
+            if m == "to_list" {
+                spS = cg.nextTmp()
+                cg.emit(spS + " = call ptr @up_span_to_str(%UpSpan " + recv + ")")
+                r = cg.nextTmp()
+                cg.emit(r + " = call i64 @up_str_chars(ptr " + spS + ")")
+                cg.lastType = "List<str>"
                 return r
             }
             if m == "eq_str" {
@@ -2226,14 +2456,16 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             baseT = cg.stripOpt(rt)
             dv = cg.emitExpr(n.kids[0])
             dvT = cg.lastType
+            if rt == "nil" { baseT = dvT }
             bLlvm = cg.llvmTy(baseT)
             dv = cg.coerceToType(dv, dvT, baseT)
+            if rt == "nil" {
+                cg.lastType = baseT
+                return dv
+            }
             isNilC = ""
             unpRecv = recv
-            if rt == "nil" {
-                isNilC = "true"
-                unpRecv = cg.nullValForLlvm(bLlvm)
-            } else if cg.isOptPrim(rt) {
+            if cg.isOptPrim(rt) {
                 hasP = cg.emitIsNonNil(recv, cg.llvmTy(rt))
                 isNilC = cg.nextTmp()
                 cg.emit(isNilC + " = xor i1 " + hasP + ", true")
@@ -2518,6 +2750,51 @@ func cgmvEmitValPart11(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvO
             r = cg.nextTmp()
             cg.emit(r + " = call i64 @up_strbuf_append_byte(i64 " + recv + ", i8 " + b8 + ")")
             cg.lastType = "StrBuf"
+            return r
+        }
+        if m == "append_int" {
+            a0 = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_strbuf_append_int(i64 " + recv + ", i64 " + a0 + ")")
+            cg.lastType = "StrBuf"
+            return r
+        }
+        if m == "append_line" {
+            a0 = cg.emitExpr(n.kids[0])
+            r = cg.nextTmp()
+            if cg.lastType == "StrSpan" {
+                r1 = cg.nextTmp()
+                cg.emit(r1 + " = call i64 @up_strbuf_append_span(i64 " + recv + ", %UpSpan " + a0 + ")")
+                cg.emit(r + " = call i64 @up_strbuf_append_byte(i64 " + r1 + ", i8 10)")
+            } else {
+                cg.emit(r + " = call i64 @up_strbuf_append_line(i64 " + recv + ", ptr " + a0 + ")")
+            }
+            cg.lastType = "StrBuf"
+            return r
+        }
+        if m == "append_float" && len(n.kids) >= 1 {
+            a0 = cg.emitExpr(n.kids[0])
+            fv = cg.coerceFloat(a0, cg.lastType)
+            prec = "-1"
+            if len(n.kids) >= 2 {
+                pRaw = cg.emitExpr(n.kids[1])
+                pNeg = cg.nextTmp()
+                pCl = cg.nextTmp()
+                cg.emit(pNeg + " = icmp slt i64 " + pRaw + ", 0")
+                cg.emit(pCl + " = select i1 " + pNeg + ", i64 0, i64 " + pRaw)
+                prec = pCl
+            }
+            r = cg.nextTmp()
+            cg.emit(r + " = call i64 @up_strbuf_append_float(i64 " + recv + ", double " + fv + ", i64 " + prec + ")")
+            cg.lastType = "StrBuf"
+            return r
+        }
+        if m == "is_empty" {
+            ln = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(ln + " = call i64 @up_strbuf_len(i64 " + recv + ")")
+            cg.emit(r + " = icmp eq i64 " + ln + ", 0")
+            cg.lastType = "bool"
             return r
         }
         if m == "str" || m == "to_str" {

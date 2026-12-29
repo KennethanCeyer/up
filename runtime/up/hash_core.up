@@ -198,24 +198,96 @@ func rtBytesIndexOf(hay: Bytes, needle: Bytes) -> int {
     return -1
 }
 
-## Read a signed 24-bit little-endian integer at byte offset `off`.
+## Read a signed 24-bit little-endian integer at byte offset `off` (throws `E_BOUNDS` when out of range).
 @rt.export(sym = "up_bytes_read_i24_le")
 func rtBytesReadI24Le(b: Bytes, off: int) -> int {
-    if off < 0 || off + 3 > len(b) { return 0 }
+    if off < 0 || off + 3 > len(b) { throw Error("E_BOUNDS: Bytes offset out of bounds") }
     v = b.get(off) | (b.get(off + 1) << 8) | (b.get(off + 2) << 16)
     if (v & 8388608) != 0 { return v - 16777216 }
     return v
 }
 
-## Write a signed/unsigned 24-bit little-endian integer at byte offset `off`.
+## Write a signed/unsigned 24-bit little-endian integer at byte offset `off` (throws `E_BOUNDS` when out of range).
 @rt.export(sym = "up_bytes_write_i24_le")
 func rtBytesWriteI24Le(b: Bytes, off: int, v: int) -> Bytes {
-    if off >= 0 && off + 3 <= len(b) {
-        _ = b.set(off, v & 255)
-        _ = b.set(off + 1, (v >> 8) & 255)
-        _ = b.set(off + 2, (v >> 16) & 255)
-    }
+    if off < 0 || off + 3 > len(b) { throw Error("E_BOUNDS: Bytes offset out of bounds") }
+    _ = b.set(off, v & 255)
+    _ = b.set(off + 1, (v >> 8) & 255)
+    _ = b.set(off + 2, (v >> 16) & 255)
     return b
+}
+
+## Read an unsigned 24-bit little-endian integer at byte offset `off` (throws `E_BOUNDS` when out of range).
+@rt.export(sym = "up_bytes_read_u24_le")
+func rtBytesReadU24Le(b: Bytes, off: int) -> int {
+    if off < 0 || off + 3 > len(b) { throw Error("E_BOUNDS: Bytes offset out of bounds") }
+    return b.get(off) | (b.get(off + 1) << 8) | (b.get(off + 2) << 16)
+}
+
+## Write an unsigned 24-bit little-endian integer at byte offset `off` (throws `E_BOUNDS` when out of range).
+@rt.export(sym = "up_bytes_write_u24_le")
+func rtBytesWriteU24Le(b: Bytes, off: int, v: int) -> Bytes {
+    return rtBytesWriteI24Le(b, off, v)
+}
+
+## Read an unsigned 24-bit big-endian integer at byte offset `off` (throws `E_BOUNDS` when out of range).
+@rt.export(sym = "up_bytes_read_u24_be")
+func rtBytesReadU24Be(b: Bytes, off: int) -> int {
+    if off < 0 || off + 3 > len(b) { throw Error("E_BOUNDS: Bytes offset out of bounds") }
+    return (b.get(off) << 16) | (b.get(off + 1) << 8) | b.get(off + 2)
+}
+
+## Write an unsigned 24-bit big-endian integer at byte offset `off` (throws `E_BOUNDS` when out of range).
+@rt.export(sym = "up_bytes_write_u24_be")
+func rtBytesWriteU24Be(b: Bytes, off: int, v: int) -> Bytes {
+    if off < 0 || off + 3 > len(b) { throw Error("E_BOUNDS: Bytes offset out of bounds") }
+    _ = b.set(off, (v >> 16) & 255)
+    _ = b.set(off + 1, (v >> 8) & 255)
+    _ = b.set(off + 2, v & 255)
+    return b
+}
+
+## Push an unsigned 24-bit little-endian integer onto `ByteBuf`.
+@rt.export(sym = "up_bytebuf_push_u24_le")
+func rtBytebufPushU24Le(bb: ByteBuf, v: int) -> ByteBuf {
+    _ = bb.pushU8(v & 255)
+    _ = bb.pushU8((v >> 8) & 255)
+    _ = bb.pushU8((v >> 16) & 255)
+    return bb
+}
+
+## Push an unsigned 24-bit big-endian integer onto `ByteBuf`.
+@rt.export(sym = "up_bytebuf_push_u24_be")
+func rtBytebufPushU24Be(bb: ByteBuf, v: int) -> ByteBuf {
+    _ = bb.pushU8((v >> 16) & 255)
+    _ = bb.pushU8((v >> 8) & 255)
+    _ = bb.pushU8(v & 255)
+    return bb
+}
+
+## Read a UTF-8/NUL-safe string slice `[off, off + slen)` from a `ByteBuf`.
+@rt.export(sym = "up_bytebuf_read_str")
+func rtBytebufReadStr(bb: ByteBuf, off: int, slen: int) -> str {
+    n = bb.len()
+    s = off
+    if s < 0 { s = 0 }
+    if s >= n || slen <= 0 { return "" }
+    cnt = slen
+    if cnt > n - s { cnt = n - s }
+    return bytes.fromPtr(bb.ptr().offset(s), cnt).toStr()
+}
+
+## Compute the unsigned 32-bit FNV-1a hash directly over a `ByteBuf` without copying.
+@rt.export(sym = "up_bytebuf_fnv1a32")
+func rtBytebufFnv1a32(bb: ByteBuf) -> int {
+    h = 2166136261
+    n = bb.len()
+    if n <= 0 { return h }
+    p = bb.ptr()
+    for i in range(n) {
+        h = ((h ^ p.readU8(i)) * 16777619) & 4294967295
+    }
+    return h
 }
 
 ## Return true if `ByteBuf` has zero length.
@@ -315,8 +387,105 @@ func rtCompCrc32Custom(b: Bytes, poly: int, init: int, reflect: bool, xorOut: in
     return (crc ^ (xorOut & 4294967295)) & 4294967295
 }
 
+## Update an RFC 3533 Ogg CRC-32 state over `[start, start + length)` of `b` without allocating a copy (4-bit LUT).
+@rt.export(sym = "up_comp_crc32_ogg_update")
+func rtCompCrc32OggUpdate(crcIn: int, b: Bytes, start: int, length: int) -> int {
+    crc = crcIn & 4294967295
+    n = len(b)
+    if start < 0 || length <= 0 || start >= n { return crc }
+    rem = n - start
+    take = length
+    if take > rem { take = rem }
+    end = start + take
+    tbl: Array[int|16] = [
+        0, 79764919, 159529838, 222504665,
+        319059676, 398814059, 445009330, 507990021,
+        638119352, 583659535, 797628118, 726387553,
+        890018660, 835552979, 1015980042, 944750013
+    ]
+    p = b.ptr()
+    for i in range(start, end) {
+        bv = p.readU8(i)
+        idxHi = ((crc >>> 28) ^ (bv >>> 4)) & 15
+        crc = (((crc << 4) & 4294967295) ^ tbl[idxHi]) & 4294967295
+        idxLo = ((crc >>> 28) ^ (bv & 15)) & 15
+        crc = (((crc << 4) & 4294967295) ^ tbl[idxLo]) & 4294967295
+    }
+    return crc
+}
+
+## Compute an 8-bit MSB-first CRC over `[start, start + length)` of `b` using polynomial `poly` and initial state `init`.
+@rt.export(sym = "up_comp_crc8_slice")
+func rtCompCrc8Slice(b: Bytes, start: int, length: int, poly: int, init: int) -> int {
+    crc = init & 255
+    n = len(b)
+    if start < 0 || length <= 0 || start >= n { return crc }
+    rem = n - start
+    take = length
+    if take > rem { take = rem }
+    end = start + take
+    pv = poly & 255
+    tbl: Array[int|16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for k in range(16) {
+        r = (k << 4) & 255
+        for _ in range(4) {
+            if (r & 128) != 0 {
+                r = (((r << 1) & 255) ^ pv) & 255
+            } else {
+                r = (r << 1) & 255
+            }
+        }
+        tbl[k] = r
+    }
+    p = b.ptr()
+    for i in range(start, end) {
+        bv = p.readU8(i)
+        crc = (((crc << 4) & 255) ^ tbl[((crc >>> 4) ^ (bv >>> 4)) & 15]) & 255
+        crc = (((crc << 4) & 255) ^ tbl[((crc >>> 4) ^ (bv & 15)) & 15]) & 255
+    }
+    return crc
+}
+
+## Compute a 16-bit MSB-first CRC over `[start, start + length)` of `b` using polynomial `poly` and initial state `init`.
+@rt.export(sym = "up_comp_crc16_slice")
+func rtCompCrc16Slice(b: Bytes, start: int, length: int, poly: int, init: int) -> int {
+    crc = init & 65535
+    n = len(b)
+    if start < 0 || length <= 0 || start >= n { return crc }
+    rem = n - start
+    take = length
+    if take > rem { take = rem }
+    end = start + take
+    pv = poly & 65535
+    tbl: Array[int|16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for k in range(16) {
+        r = (k << 12) & 65535
+        for _ in range(4) {
+            if (r & 32768) != 0 {
+                r = (((r << 1) & 65535) ^ pv) & 65535
+            } else {
+                r = (r << 1) & 65535
+            }
+        }
+        tbl[k] = r
+    }
+    p = b.ptr()
+    for i in range(start, end) {
+        bv = p.readU8(i)
+        crc = (((crc << 4) & 65535) ^ tbl[((crc >>> 12) ^ (bv >>> 4)) & 15]) & 65535
+        crc = (((crc << 4) & 65535) ^ tbl[((crc >>> 12) ^ (bv & 15)) & 15]) & 65535
+    }
+    return crc
+}
+
+## Compute the RFC 3533 Ogg CRC-32 over `[start, start + length)` of `b` without allocating a copy.
+@rt.export(sym = "up_comp_crc32_ogg_slice")
+func rtCompCrc32OggSlice(b: Bytes, start: int, length: int) -> int {
+    return rtCompCrc32OggUpdate(0, b, start, length)
+}
+
 ## Compute the RFC 3533 Ogg CRC-32 (non-reflected polynomial 0x04C11DB7, init 0, xorOut 0).
 @rt.export(sym = "up_comp_crc32_ogg")
 func rtCompCrc32Ogg(b: Bytes) -> int {
-    return rtCompCrc32Custom(b, 79764919, 0, false, 0)
+    return rtCompCrc32OggUpdate(0, b, 0, len(b))
 }

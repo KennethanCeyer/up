@@ -223,189 +223,7 @@ do_pos:
 
 ; @up_math_isnan, @up_math_isinf, @up_math_isfinite, @up_math_clamp migrated to `runtime/up/math_core.up` -> `runtime/selfhost_up.ll` (v0.3.0).
 
-; === Strings module ===
-define internal ptr @up_strings_join(i64 %list_h, ptr %sep) {
-entry:
-  %pay = call ptr @up_deref(i64 %list_h, i32 2147483647, i32 0, i32 0)
-  %dp = getelementptr %UpList, ptr %pay, i32 0, i32 0
-  %lp = getelementptr %UpList, ptr %pay, i32 0, i32 1
-  %data = load ptr, ptr %dp
-  %n = load i64, ptr %lp
-  %empty = icmp eq i64 %n, 0
-  br i1 %empty, label %ret_empty, label %calc
-ret_empty:
-  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
-  ret ptr %es
-calc:
-  %sep_len = call i64 @up_str_len(ptr %sep)
-  br label %len_loop
-len_loop:
-  %i = phi i64 [ 0, %calc ], [ %i_n, %len_body ]
-  %tot = phi i64 [ 0, %calc ], [ %tot_n, %len_body ]
-  %done = icmp uge i64 %i, %n
-  br i1 %done, label %alloc_out, label %len_body
-len_body:
-  %sp = getelementptr ptr, ptr %data, i64 %i
-  %s = load ptr, ptr %sp
-  %sl = call i64 @up_str_len(ptr %s)
-  %has_sep = icmp ugt i64 %i, 0
-  %add_sep = select i1 %has_sep, i64 %sep_len, i64 0
-  %t1 = add i64 %tot, %sl
-  %tot_n = add i64 %t1, %add_sep
-  %i_n = add i64 %i, 1
-  br label %len_loop
-alloc_out:
-  %out = call ptr @up_str_alloc(i64 %tot)
-  br label %copy_loop
-copy_loop:
-  %ci = phi i64 [ 0, %alloc_out ], [ %ci_n, %copy_latch ]
-  %pos = phi i64 [ 0, %alloc_out ], [ %pos_n, %copy_latch ]
-  %cdone = icmp uge i64 %ci, %n
-  br i1 %cdone, label %finish, label %copy_body
-copy_body:
-  %need_s = icmp ugt i64 %ci, 0
-  %has_sl = icmp ugt i64 %sep_len, 0
-  %do_sep = and i1 %need_s, %has_sl
-  br i1 %do_sep, label %put_sep, label %put_item
-put_sep:
-  %dst_s = getelementptr i8, ptr %out, i64 %pos
-  %ms = call ptr @memcpy(ptr %dst_s, ptr %sep, i64 %sep_len)
-  %pos_after_sep = add i64 %pos, %sep_len
-  br label %put_item
-put_item:
-  %pos_cur = phi i64 [ %pos, %copy_body ], [ %pos_after_sep, %put_sep ]
-  %csp = getelementptr ptr, ptr %data, i64 %ci
-  %cs = load ptr, ptr %csp
-  %csl = call i64 @up_str_len(ptr %cs)
-  %dst_i = getelementptr i8, ptr %out, i64 %pos_cur
-  %mi = call ptr @memcpy(ptr %dst_i, ptr %cs, i64 %csl)
-  %pos_n = add i64 %pos_cur, %csl
-  br label %copy_latch
-copy_latch:
-  %ci_n = add i64 %ci, 1
-  br label %copy_loop
-finish:
-  %endp = getelementptr i8, ptr %out, i64 %tot
-  store i8 0, ptr %endp
-  ret ptr %out
-}
-
-define internal ptr @up_strings_repeat(ptr %s, i64 %count) {
-entry:
-  %le0 = icmp sle i64 %count, 0
-  br i1 %le0, label %ret_empty, label %go
-ret_empty:
-  %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
-  ret ptr %es
-go:
-  %sl = call i64 @up_str_len(ptr %s)
-  %sl0 = icmp eq i64 %sl, 0
-  br i1 %sl0, label %ret_empty, label %chk_mul
-chk_mul:
-  %mul_res = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %sl, i64 %count)
-  %tot = extractvalue { i64, i1 } %mul_res, 0
-  %ovf = extractvalue { i64, i1 } %mul_res, 1
-  %too_big = icmp ugt i64 %tot, 268435456
-  %bad = or i1 %ovf, %too_big
-  br i1 %bad, label %err_ovf, label %do_alloc
-err_ovf:
-  call void @up_throw_code_msg(i64 -1, ptr @.rt_err_oom, i32 0, i32 0)
-  unreachable
-do_alloc:
-  %out = call ptr @up_str_alloc(i64 %tot)
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %do_alloc ], [ %i_n, %body ]
-  %off = phi i64 [ 0, %do_alloc ], [ %off_n, %body ]
-  %done = icmp uge i64 %i, %count
-  br i1 %done, label %finish, label %body
-body:
-  %dst = getelementptr i8, ptr %out, i64 %off
-  %m = call ptr @memcpy(ptr %dst, ptr %s, i64 %sl)
-  %off_n = add i64 %off, %sl
-  %i_n = add i64 %i, 1
-  br label %loop
-finish:
-  %endp = getelementptr i8, ptr %out, i64 %tot
-  store i8 0, ptr %endp
-  ret ptr %out
-}
-
-define internal ptr @up_strings_pad_left(ptr %s, i64 %width, ptr %ch) {
-entry:
-  %sl = call i64 @up_str_len(ptr %s)
-  %need = icmp sgt i64 %width, %sl
-  br i1 %need, label %pad, label %copy
-copy:
-  %cp = call ptr @up_str_copy_scope(ptr %s, i64 %sl)
-  ret ptr %cp
-pad:
-  %diff = sub i64 %width, %sl
-  %cl = call i64 @up_str_len(ptr %ch)
-  %has_c = icmp ugt i64 %cl, 0
-  br i1 %has_c, label %get_c, label %def_c
-get_c:
-  %c1 = load i8, ptr %ch
-  br label %fill
-def_c:
-  br label %fill
-fill:
-  %pc = phi i8 [ %c1, %get_c ], [ 32, %def_c ]
-  %out = call ptr @up_str_alloc(i64 %width)
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %fill ], [ %i_n, %body ]
-  %done = icmp uge i64 %i, %diff
-  br i1 %done, label %after, label %body
-body:
-  %p = getelementptr i8, ptr %out, i64 %i
-  store i8 %pc, ptr %p
-  %i_n = add i64 %i, 1
-  br label %loop
-after:
-  %dst = getelementptr i8, ptr %out, i64 %diff
-  %m = call ptr @memcpy(ptr %dst, ptr %s, i64 %sl)
-  %endp = getelementptr i8, ptr %out, i64 %width
-  store i8 0, ptr %endp
-  ret ptr %out
-}
-
-define internal ptr @up_strings_pad_right(ptr %s, i64 %width, ptr %ch) {
-entry:
-  %sl = call i64 @up_str_len(ptr %s)
-  %need = icmp sgt i64 %width, %sl
-  br i1 %need, label %pad, label %copy
-copy:
-  %cp = call ptr @up_str_copy_scope(ptr %s, i64 %sl)
-  ret ptr %cp
-pad:
-  %cl = call i64 @up_str_len(ptr %ch)
-  %has_c = icmp ugt i64 %cl, 0
-  br i1 %has_c, label %get_c, label %def_c
-get_c:
-  %c1 = load i8, ptr %ch
-  br label %fill
-def_c:
-  br label %fill
-fill:
-  %pc = phi i8 [ %c1, %get_c ], [ 32, %def_c ]
-  %out = call ptr @up_str_alloc(i64 %width)
-  %m = call ptr @memcpy(ptr %out, ptr %s, i64 %sl)
-  br label %loop
-loop:
-  %i = phi i64 [ %sl, %fill ], [ %i_n, %body ]
-  %done = icmp uge i64 %i, %width
-  br i1 %done, label %after, label %body
-body:
-  %p = getelementptr i8, ptr %out, i64 %i
-  store i8 %pc, ptr %p
-  %i_n = add i64 %i, 1
-  br label %loop
-after:
-  %endp = getelementptr i8, ptr %out, i64 %width
-  store i8 0, ptr %endp
-  ret ptr %out
-}
+; === Strings module (implemented in runtime/up/str_core.up -> selfhost_up.ll) ===
 
 ; === Os module ===
 define internal i64 @up_os_pid() nounwind {
@@ -491,144 +309,7 @@ entry:
   ret i1 %ok
 }
 
-; === Path module ===
-define internal ptr @up_path_join(ptr %a, ptr %b) {
-entry:
-  %la = call i64 @up_str_len(ptr %a)
-  %lb = call i64 @up_str_len(ptr %b)
-  %az = icmp eq i64 %la, 0
-  br i1 %az, label %ret_b, label %chk_b
-ret_b:
-  %cb = call ptr @up_str_copy_scope(ptr %b, i64 %lb)
-  ret ptr %cb
-chk_b:
-  %bz = icmp eq i64 %lb, 0
-  br i1 %bz, label %ret_a, label %chk_slash
-ret_a:
-  %ca = call ptr @up_str_copy_scope(ptr %a, i64 %la)
-  ret ptr %ca
-chk_slash:
-  %last_idx = sub i64 %la, 1
-  %last_p = getelementptr i8, ptr %a, i64 %last_idx
-  %last_c = load i8, ptr %last_p
-  %b0 = load i8, ptr %b
-  %a_sl = icmp eq i8 %last_c, 47
-  %b_sl = icmp eq i8 %b0, 47
-  %has_sl = or i1 %a_sl, %b_sl
-  br i1 %has_sl, label %direct_cat, label %with_sl
-direct_cat:
-  %r1 = call ptr @up_str_concat(ptr %a, ptr %b)
-  ret ptr %r1
-with_sl:
-  %t1 = call ptr @up_str_concat(ptr %a, ptr @.cl_slash)
-  %r2 = call ptr @up_str_concat(ptr %t1, ptr %b)
-  ret ptr %r2
-}
-
-define internal ptr @up_path_base(ptr %p) {
-entry:
-  %n = call i64 @up_str_len(ptr %p)
-  %z = icmp eq i64 %n, 0
-  br i1 %z, label %ret_dot, label %scan
-ret_dot:
-  %rd = call ptr @up_str_copy_scope(ptr @.cl_dot, i64 1)
-  ret ptr %rd
-scan:
-  br label %loop
-loop:
-  %i = phi i64 [ %n, %scan ], [ %i_d, %body ]
-  %done = icmp eq i64 %i, 0
-  br i1 %done, label %ret_all, label %body
-body:
-  %i_d = sub i64 %i, 1
-  %cp = getelementptr i8, ptr %p, i64 %i_d
-  %ch = load i8, ptr %cp
-  %is_sl = icmp eq i8 %ch, 47
-  br i1 %is_sl, label %found, label %loop
-found:
-  %start = add i64 %i_d, 1
-  %rem = sub i64 %n, %start
-  %sp = getelementptr i8, ptr %p, i64 %start
-  %res = call ptr @up_str_copy_scope(ptr %sp, i64 %rem)
-  ret ptr %res
-ret_all:
-  %ra = call ptr @up_str_copy_scope(ptr %p, i64 %n)
-  ret ptr %ra
-}
-
-define internal ptr @up_path_dir(ptr %p) {
-entry:
-  %n = call i64 @up_str_len(ptr %p)
-  %z = icmp eq i64 %n, 0
-  br i1 %z, label %ret_dot, label %scan
-ret_dot:
-  %rd = call ptr @up_str_copy_scope(ptr @.cl_dot, i64 1)
-  ret ptr %rd
-scan:
-  br label %loop
-loop:
-  %i = phi i64 [ %n, %scan ], [ %i_d, %body ]
-  %done = icmp eq i64 %i, 0
-  br i1 %done, label %ret_dot, label %body
-body:
-  %i_d = sub i64 %i, 1
-  %cp = getelementptr i8, ptr %p, i64 %i_d
-  %ch = load i8, ptr %cp
-  %is_sl = icmp eq i8 %ch, 47
-  br i1 %is_sl, label %found, label %loop
-found:
-  %at0 = icmp eq i64 %i_d, 0
-  br i1 %at0, label %ret_root, label %ret_sub
-ret_root:
-  %rr = call ptr @up_str_copy_scope(ptr @.cl_slash, i64 1)
-  ret ptr %rr
-ret_sub:
-  %rs = call ptr @up_str_copy_scope(ptr %p, i64 %i_d)
-  ret ptr %rs
-}
-
-define internal ptr @up_path_ext(ptr %p) {
-entry:
-  %n = call i64 @up_str_len(ptr %p)
-  %z = icmp eq i64 %n, 0
-  br i1 %z, label %ret_empty, label %scan
-ret_empty:
-  %re = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
-  ret ptr %re
-scan:
-  br label %loop
-loop:
-  %i = phi i64 [ %n, %scan ], [ %i_d, %chk_dot ]
-  %done = icmp eq i64 %i, 0
-  br i1 %done, label %ret_empty, label %body
-body:
-  %i_d = sub i64 %i, 1
-  %cp = getelementptr i8, ptr %p, i64 %i_d
-  %ch = load i8, ptr %cp
-  %is_sl = icmp eq i8 %ch, 47
-  br i1 %is_sl, label %ret_empty, label %chk_dot
-chk_dot:
-  %is_dot = icmp eq i8 %ch, 46
-  br i1 %is_dot, label %found, label %loop
-found:
-  %rem = sub i64 %n, %i_d
-  %sp = getelementptr i8, ptr %p, i64 %i_d
-  %res = call ptr @up_str_copy_scope(ptr %sp, i64 %rem)
-  ret ptr %res
-}
-
-define internal i1 @up_path_is_abs(ptr %p) nounwind {
-entry:
-  %n = call i64 @up_str_len(ptr %p)
-  %z = icmp eq i64 %n, 0
-  br i1 %z, label %ret_f, label %chk
-chk:
-  %c = load i8, ptr %p
-  %r = icmp eq i8 %c, 47
-  ret i1 %r
-ret_f:
-  ret i1 false
-}
+; === Path module (provided by runtime/up/path_core.up -> selfhost_up.ll) ===
 
 ; === Fs extras ===
 define internal i1 @up_fs_rename(ptr %oldp, ptr %newp) nounwind {
@@ -975,11 +656,17 @@ entry:
   ret void
 }
 
-; === AsyncIo high-level io_uring & zero-copy file I/O facade ===
+; === AsyncIo high-level io_uring & zero-copy file I/O facade (with portable fallback when io_uring is unavailable) ===
 define internal i64 @up_asyncio_write_file(ptr %path, ptr %data) {
 entry:
+  %ring = call i64 @up_uring_try_new(i64 8)
+  %no_ring = icmp eq i64 %ring, 0
+  br i1 %no_ring, label %fallback, label %uring_ok
+fallback:
+  %fw = call i64 @up_file_write_all(ptr %path, ptr %data)
+  ret i64 %fw
+uring_ok:
   %f = call i64 @up_file_open(ptr %path, ptr @.cl_mode_w)
-  %ring = call i64 @up_uring_new(i64 8)
   %r1 = call i64 @up_uring_prep_write(i64 %ring, i64 %f, ptr %data, i64 0)
   %sub = call i64 @up_uring_submit(i64 %ring)
   %w = call i64 @up_uring_wait(i64 %ring, i64 1)
@@ -991,8 +678,16 @@ entry:
 
 define internal ptr @up_asyncio_read_file(ptr %path, i64 %max_bytes) {
 entry:
+  %ring = call i64 @up_uring_try_new(i64 8)
+  %no_ring = icmp eq i64 %ring, 0
+  br i1 %no_ring, label %fallback, label %uring_ok
+fallback:
+  %bh = call i64 @up_file_read_bytes_range(ptr %path, i64 0, i64 %max_bytes)
+  %fs = call ptr @up_bytes_to_str(i64 %bh)
+  call void @up_down_handle(i64 %bh, i32 0, i32 0)
+  ret ptr %fs
+uring_ok:
   %f = call i64 @up_file_open(ptr %path, ptr @.cl_mode_r)
-  %ring = call i64 @up_uring_new(i64 8)
   %r1 = call i64 @up_uring_prep_read(i64 %ring, i64 %f, i64 %max_bytes, i64 0)
   %sub = call i64 @up_uring_submit(i64 %ring)
   %w = call i64 @up_uring_wait(i64 %ring, i64 1)
@@ -1000,6 +695,44 @@ entry:
   call void @up_down_handle(i64 %ring, i32 0, i32 0)
   call void @up_down_handle(i64 %f, i32 0, i32 0)
   ret ptr %str
+}
+
+define internal i64 @up_asyncio_write_bytes(ptr %path, i64 %bh) {
+entry:
+  %ring = call i64 @up_uring_try_new(i64 8)
+  %no_ring = icmp eq i64 %ring, 0
+  br i1 %no_ring, label %fallback, label %uring_ok
+fallback:
+  %fw = call i64 @up_file_write_bytes(ptr %path, i64 %bh)
+  ret i64 %fw
+uring_ok:
+  %f = call i64 @up_file_open(ptr %path, ptr @.cl_mode_w)
+  %r1 = call i64 @up_uring_prep_write_bytes(i64 %ring, i64 %f, i64 %bh, i64 0)
+  %sub = call i64 @up_uring_submit(i64 %ring)
+  %w = call i64 @up_uring_wait(i64 %ring, i64 1)
+  %res = call i64 @up_uring_last_res(i64 %ring)
+  call void @up_down_handle(i64 %ring, i32 0, i32 0)
+  call void @up_down_handle(i64 %f, i32 0, i32 0)
+  ret i64 %res
+}
+
+define internal i64 @up_asyncio_read_bytes(ptr %path, i64 %max_bytes) {
+entry:
+  %ring = call i64 @up_uring_try_new(i64 8)
+  %no_ring = icmp eq i64 %ring, 0
+  br i1 %no_ring, label %fallback, label %uring_ok
+fallback:
+  %fb = call i64 @up_file_read_bytes_range(ptr %path, i64 0, i64 %max_bytes)
+  ret i64 %fb
+uring_ok:
+  %f = call i64 @up_file_open(ptr %path, ptr @.cl_mode_r)
+  %r1 = call i64 @up_uring_prep_read(i64 %ring, i64 %f, i64 %max_bytes, i64 0)
+  %sub = call i64 @up_uring_submit(i64 %ring)
+  %w = call i64 @up_uring_wait(i64 %ring, i64 1)
+  %out = call i64 @up_uring_read_bytes(i64 %ring)
+  call void @up_down_handle(i64 %ring, i32 0, i32 0)
+  call void @up_down_handle(i64 %f, i32 0, i32 0)
+  ret i64 %out
 }
 
 define internal i64 @up_asyncio_copy_zero_copy(ptr %src_path, ptr %dst_path) {
@@ -1019,8 +752,15 @@ entry:
 define internal ptr @up_asyncio_start_write_file(ptr %path, ptr %data) {
 entry:
   %sc = call i32 @up_scope_current()
+  %ring = call i64 @up_uring_try_new(i64 8)
+  %no_ring = icmp eq i64 %ring, 0
+  br i1 %no_ring, label %fallback, label %uring_ok
+fallback:
+  %fw = call i64 @up_file_write_all(ptr %path, ptr %data)
+  %fbox = call ptr @up_flow_make_ready(i32 %sc, i64 %fw)
+  ret ptr %fbox
+uring_ok:
   %f = call i64 @up_file_open(ptr %path, ptr @.cl_mode_w)
-  %ring = call i64 @up_uring_new(i64 8)
   %r1 = call i64 @up_uring_prep_write(i64 %ring, i64 %f, ptr %data, i64 0)
   %sub = call i64 @up_uring_submit(i64 %ring)
   %sz_p = getelementptr %UpAsyncIoBox, ptr null, i32 1
@@ -1039,17 +779,32 @@ entry:
 define internal ptr @up_asyncio_start_read_file(ptr %path, i64 %max_bytes) {
 entry:
   %sc = call i32 @up_scope_current()
+  %ring = call i64 @up_uring_try_new(i64 8)
+  %no_ring = icmp eq i64 %ring, 0
+  br i1 %no_ring, label %fallback, label %uring_ok
+fallback:
+  %fb = call i64 @up_file_read_bytes_range(ptr %path, i64 0, i64 %max_bytes)
+  %fs = call ptr @up_bytes_to_str(i64 %fb)
+  call void @up_down_handle(i64 %fb, i32 0, i32 0)
+  %fraw = call ptr @up_str_export_raw(ptr %fs)
+  %fsb = ptrtoint ptr %fraw to i64
+  %fbox = call ptr @up_flow_make_ready(i32 %sc, i64 %fsb)
+  %frkp = getelementptr %UpTaskBase, ptr %fbox, i32 0, i32 5
+  store i8 1, ptr %frkp
+  ret ptr %fbox
+uring_ok:
   %f = call i64 @up_file_open(ptr %path, ptr @.cl_mode_r)
-  %ring = call i64 @up_uring_new(i64 8)
   %r1 = call i64 @up_uring_prep_read(i64 %ring, i64 %f, i64 %max_bytes, i64 0)
   %sub = call i64 @up_uring_submit(i64 %ring)
   %sz_p = getelementptr %UpAsyncIoBox, ptr null, i32 1
   %sz = ptrtoint ptr %sz_p to i64
   %box = call ptr @calloc(i64 1, i64 %sz)
   %jp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 1
+  %rkp = getelementptr %UpTaskBase, ptr %box, i32 0, i32 5
   %rp = getelementptr %UpAsyncIoBox, ptr %box, i32 0, i32 2
   %fp = getelementptr %UpAsyncIoBox, ptr %box, i32 0, i32 3
   store i8 4, ptr %jp
+  store i8 1, ptr %rkp
   store i64 %ring, ptr %rp
   store i64 %f, ptr %fp
   call void @up_scope_add_task(i32 %sc, ptr %box)
@@ -1083,7 +838,7 @@ do_write:
   br label %cleanup
 do_read:
   %str = call ptr @up_uring_read_str(i64 %ring)
-  %raw = call ptr @up_str_clone_raw(ptr %str)
+  %raw = call ptr @up_str_export_raw(ptr %str)
   %sb = ptrtoint ptr %raw to i64
   store i64 %sb, ptr %retp
   br label %cleanup

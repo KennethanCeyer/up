@@ -196,13 +196,29 @@ do_sw:
   ret void
 }
 
+define internal void @up_side_mark_empty() noinline {
+entry:
+  %c = load ptr, ptr @up_g_active_side
+  %ok = icmp ne ptr %c, null
+  br i1 %ok, label %mark, label %done
+mark:
+  %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
+  store i8 3, ptr %dp
+  br label %done
+done:
+  ret void
+}
+
 define internal void @up_side_finish(i64 %bits) noreturn noinline {
 entry:
   %c = load ptr, ptr @up_g_active_side
   %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
   %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
   store i64 %bits, ptr %yp
-  store i8 1, ptr %dp
+  %old_d = load i8, ptr %dp
+  %was_emp = icmp eq i8 %old_d, 3
+  %new_d = select i1 %was_emp, i8 3, i8 1
+  store i8 %new_d, ptr %dp
   %from = getelementptr %UpSide, ptr %c, i32 0, i32 1
   %to   = getelementptr %UpSide, ptr %c, i32 0, i32 0
   call void @up_side_swap(ptr %from, ptr %to)
@@ -214,7 +230,8 @@ entry:
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
   %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
   %is_done = load i8, ptr %dp
-  %bad_done = icmp eq i8 %is_done, 1
+  %d_bit = and i8 %is_done, 1
+  %bad_done = icmp ne i8 %d_bit, 0
   br i1 %bad_done, label %err, label %chk_reent
 chk_reent:
   %is_act = icmp eq i8 %is_done, 2
@@ -285,7 +302,17 @@ entry:
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
   %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
   %d = load i8, ptr %dp
-  %r = icmp eq i8 %d, 1
+  %b = and i8 %d, 1
+  %r = icmp ne i8 %b, 0
+  ret i1 %r
+}
+
+define internal i1 @up_side_empty(i64 %h) inlinehint {
+entry:
+  %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 0, i32 0)
+  %dp = getelementptr %UpSide, ptr %c, i32 0, i32 4
+  %d = load i8, ptr %dp
+  %r = icmp eq i8 %d, 3
   ret i1 %r
 }
 

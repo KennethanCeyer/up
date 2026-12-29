@@ -84,10 +84,10 @@ func compShellQuote(s: str) -> str {
     if compHostPlatform() == "windows" {
         return "\"" + s.replace("\"", "\\\"") + "\""
     }
-    return "'" + s.replace("'", "'\\''") + "'"
+    return process.shellQuote(s)
 }
 
-func compHostIsX86_64() -> bool {
+func compHostIsX8664() -> bool {
     plat = compHostPlatform()
     if plat == "windows" {
         pa = os.env("PROCESSOR_ARCHITECTURE").toUpper()
@@ -866,7 +866,7 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
     out = ir
     patArch = "@.cl_" + "arch      = private unnamed_addr constant [7 x i8] c\"x86_64\\00\", align 1\n"
     patArchCp = "call ptr @up_str_" + "copy_scope(ptr @.cl_arch, i64 6)\n"
-    if (lo.contains("aarch64") || lo.contains("arm64") || (target == "" && !compHostIsX86_64())) && out.contains("@.cl_arch") {
+    if (lo.contains("aarch64") || lo.contains("arm64") || (target == "" && !compHostIsX8664())) && out.contains("@.cl_arch") {
         out = out.replace(patArch, "@.cl_arch      = private unnamed_addr constant [8 x i8] c\"aarch64\\00\", align 1\n")
         out = out.replace(patArchCp, "call ptr @up_str_copy_scope(ptr @.cl_arch, i64 7)\n")
     }
@@ -874,7 +874,7 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         if compIsMuslTarget(target) {
             out = compPatchRegMatch64(out)
         }
-        if target == "" && !compHostIsX86_64() {
+        if target == "" && !compHostIsX8664() {
             patStA64 = "  %up_st_mode_" + "p = getelementptr i8, ptr %sb, i64 24\n"
             if out.contains(patStA64) {
                 out = out.replace(patStA64, "  %up_st_mode_p = getelementptr i8, ptr %sb, i64 16\n")
@@ -975,6 +975,11 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         if out.contains(patRssW) {
             out = out.replace(patRssW, "  %wrss = call i64 @up_win_rss_bytes()\n  ret i64 %wrss\ndead_statm:\n  %fd = call i32 (ptr, i32, ...) @open(ptr @.net_proc_statm, i32 0, i32 0)\n")
             winDecls = winDecls + "declare i64 @up_win_rss_bytes()\n"
+        }
+        patCpuW = "  %clk = call i64 @clock()\n  %neg = icmp slt i64 %clk, 0\n"
+        if out.contains(patCpuW) {
+            out = out.replace(patCpuW, "  %wcpu = call i64 @up_win_cpu_time_us()\n  ret i64 %wcpu\ndead_cpu_us:\n  %clk = add i64 0, 0\n  %neg = icmp slt i64 %clk, 0\n")
+            winDecls = winDecls + "declare i64 @up_win_cpu_time_us()\n"
         }
         patSymlW = "  %n = call i64 @readlink(" + "ptr %path, ptr %buf, i64 15)\n"
         if out.contains(patSymlW) {
@@ -1127,6 +1132,14 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
             out = compReplaceOnInstrLines(out, patSctty, ", i64 536900705, i64 0)")
         }
         macDecls = ""
+        patUringM = "define internal i64 @up_uring_" + "try_new(i64 %entries) {\nentry:\n  %params = alloca [120 x i8], align 8\n"
+        if out.contains(patUringM) {
+            out = out.replace(patUringM, "define internal i64 @up_uring_try_new(i64 %entries) {\nentry:\n  ret i64 0\ndead_uring:\n  %params = alloca [120 x i8], align 8\n")
+        }
+        patUringMDso = "define dso_local i64 @up_uring_" + "try_new(i64 %entries) {\nentry:\n  %params = alloca [120 x i8], align 8\n"
+        if out.contains(patUringMDso) {
+            out = out.replace(patUringMDso, "define dso_local i64 @up_uring_try_new(i64 %entries) {\nentry:\n  ret i64 0\ndead_uring:\n  %params = alloca [120 x i8], align 8\n")
+        }
         patRssM = "  %fd = call i32 (ptr, i32, ...) @open(ptr @.net_" + "proc_statm, i32 0, i32 0)\n"
         if out.contains(patRssM) {
             out = out.replace(patRssM, "  %mrss = call i64 @up_mac_rss_bytes()\n  ret i64 %mrss\ndead_statm:\n  %fd = call i32 (ptr, i32, ...) @open(ptr @.net_proc_statm, i32 0, i32 0)\n")
@@ -1161,6 +1174,14 @@ func compPatchTargetPlatform(ir: str, target: str) -> str {
         }
         if out.contains(patSig2) {
             out = out.replace(patSig2, "define internal i64 @up_sig_usr2() alwaysinline nounwind {\n  ret i64 31\n}")
+        }
+        patSig1D = "define dso_local i64 @up_sig_usr1() alwaysinline nounwind {\n  ret i64 10\n}"
+        patSig2D = "define dso_local i64 @up_sig_usr2() alwaysinline nounwind {\n  ret i64 12\n}"
+        if out.contains(patSig1D) {
+            out = out.replace(patSig1D, "define dso_local i64 @up_sig_usr1() alwaysinline nounwind {\n  ret i64 30\n}")
+        }
+        if out.contains(patSig2D) {
+            out = out.replace(patSig2D, "define dso_local i64 @up_sig_usr2() alwaysinline nounwind {\n  ret i64 31\n}")
         }
         if !lo.contains("x86_64") {
             out = compPatchSideSwapArm64(out)
@@ -1423,7 +1444,7 @@ func compBuildMonolithicIr(ir: str, outPath: str, optLevel: str, target: str, no
         flags = flags + " -fPIC -shared"
     }
     flags = flags + compZigTargetFlag(driver, target)
-    if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX86_64() {
+    if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX8664() {
         flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
     }
     linkLibs = compLinkLibs(target, sharedLib)
@@ -1723,7 +1744,7 @@ func compBuildCached(entryPath: str, entrySrc: str, outPath: str, optLevel: str,
             flags = flags + " -fvectorize -fslp-vectorize"
         }
         flags = flags + compZigTargetFlag(driver, target)
-        if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX86_64() {
+        if target == "" && optLevel != "0" && compHostPlatform() == "linux" && compHostIsX8664() {
             flags = flags + " -Xclang -target-cpu -Xclang x86-64-v3"
         }
         commonWarn = " -Wno-override-module -Wno-pass-failed -Wno-unused-command-line-argument "

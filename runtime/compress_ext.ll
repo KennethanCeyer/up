@@ -14,6 +14,7 @@
 %comp2_UpComp2HuffTable = type { i32, [2048 x i8], [2048 x i8] }
 
 @.comp2_str = private unnamed_addr constant [1 x i8] zeroinitializer, align 1
+@up_comp2_tls_max_out = internal thread_local global i64 268435456, align 8
 @.comp2_str.1 = private unnamed_addr constant [30 x i8] c"compress.zstdCompress: failed\00", align 1
 @.comp2_str.2 = private unnamed_addr constant [65 x i8] c"compress.zstdDecompress: invalid zstd frame or checksum mismatch\00", align 1
 @.comp2_str.3 = private unnamed_addr constant [68 x i8] c"compress.zstdDecompressStr: invalid zstd frame or checksum mismatch\00", align 1
@@ -1523,6 +1524,51 @@ define internal i64 @up_comp2_zstd_decompress_bytes(i64 noundef %0) unnamed_addr
   %16 = phi i64 [ %14, %11 ], [ 0, %10 ]
   call void @llvm.lifetime.end.p0(i64 24, ptr nonnull %2)
   ret i64 %16
+}
+
+; Function Attrs: nounwind optsize
+define internal i64 @up_comp2_zstd_decompress_bounded(i64 noundef %0, i64 noundef %max_out) unnamed_addr {
+entry:
+  %b = alloca %comp2_UpComp2DynBuf, align 8
+  %p = tail call ptr @up_deref(i64 noundef %0, i32 noundef 2147483620, i32 noundef 0, i32 noundef 0)
+  call void @llvm.lifetime.start.p0(i64 24, ptr nonnull %b)
+  call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(24) %b, i8 0, i64 24, i1 false)
+  %d = load ptr, ptr %p, align 8
+  %lp = getelementptr inbounds %comp2_UpComp2Bytes, ptr %p, i64 0, i32 1
+  %n = load i64, ptr %lp, align 8
+  %has_lim = icmp sge i64 %max_out, 0
+  %over_hard = icmp sgt i64 %max_out, 268435456
+  %cl_lim = select i1 %over_hard, i64 268435456, i64 %max_out
+  %eff_lim = select i1 %has_lim, i64 %cl_lim, i64 268435456
+  %prev_lim = load i64, ptr @up_comp2_tls_max_out, align 8
+  store i64 %eff_lim, ptr @up_comp2_tls_max_out, align 8
+  %ok = call fastcc i32 @up_comp2_int_zstd_decompress_raw(ptr noundef %d, i64 noundef %n, ptr noundef nonnull %b)
+  store i64 %prev_lim, ptr @up_comp2_tls_max_out, align 8
+  %fail = icmp eq i32 %ok, 0
+  %outp = load ptr, ptr %b, align 8
+  br i1 %fail, label %err_dec, label %chk_len
+err_dec:
+  tail call void @free(ptr noundef %outp)
+  tail call void @up_throw_code_msg(i64 noundef 400, ptr noundef nonnull @.comp2_str.2, i32 noundef 0, i32 noundef 0)
+  br label %done
+chk_len:
+  %olenp = getelementptr inbounds %comp2_UpComp2DynBuf, ptr %b, i64 0, i32 1
+  %olen = load i64, ptr %olenp, align 8
+  %over = icmp ugt i64 %olen, %eff_lim
+  %too_big = and i1 %has_lim, %over
+  br i1 %too_big, label %err_lim, label %ok_out
+err_lim:
+  tail call void @free(ptr noundef %outp)
+  tail call void @up_throw_code_msg(i64 noundef 413, ptr noundef nonnull @.comp2_str.2, i32 noundef 0, i32 noundef 0)
+  br label %done
+ok_out:
+  %res = tail call fastcc i64 @up_comp2_int_bytes_from_buf(ptr noundef %outp, i64 noundef %olen)
+  tail call void @free(ptr noundef %outp)
+  br label %done
+done:
+  %retv = phi i64 [ %res, %ok_out ], [ 0, %err_dec ], [ 0, %err_lim ]
+  call void @llvm.lifetime.end.p0(i64 24, ptr nonnull %b)
+  ret i64 %retv
 }
 
 ; Function Attrs: nounwind optsize
@@ -6028,7 +6074,8 @@ define internal fastcc noundef i32 @up_comp2_int_zbw_put(ptr nocapture noundef %
 
 ; Function Attrs: nounwind optsize
 define internal fastcc noundef i32 @up_comp2_int_db_reserve(ptr nocapture noundef %0, i64 noundef %1) unnamed_addr {
-  %too_big_arg = icmp ugt i64 %1, 268435456
+  %cap = load i64, ptr @up_comp2_tls_max_out, align 8
+  %too_big_arg = icmp ugt i64 %1, %cap
   br i1 %too_big_arg, label %cap_fail, label %chk_sum
 
 cap_fail:
@@ -6039,7 +6086,7 @@ chk_sum:
   %4 = load i64, ptr %3, align 8
   %5 = add i64 %4, %1
   %wrap_sum = icmp ult i64 %5, %4
-  %over_cap = icmp ugt i64 %5, 268435456
+  %over_cap = icmp ugt i64 %5, %cap
   %bad_sum = or i1 %wrap_sum, %over_cap
   br i1 %bad_sum, label %cap_fail, label %ok_sum
 
@@ -6062,14 +6109,16 @@ ok_sum:
   br i1 %15, label %13, label %17
 
 17:                                               ; preds = %13
+  %over_alloc = icmp ugt i64 %14, %cap
+  %alloc_sz = select i1 %over_alloc, i64 %5, i64 %14
   %18 = load ptr, ptr %0, align 8
-  %19 = tail call ptr @realloc(ptr noundef %18, i64 noundef %14)
+  %19 = tail call ptr @realloc(ptr noundef %18, i64 noundef %alloc_sz)
   %20 = icmp eq ptr %19, null
   br i1 %20, label %22, label %21
 
 21:                                               ; preds = %17
   store ptr %19, ptr %0, align 8
-  store i64 %14, ptr %6, align 8
+  store i64 %alloc_sz, ptr %6, align 8
   br label %22
 
 22:                                               ; preds = %21, %17, %ok_sum

@@ -304,24 +304,6 @@ entry:
   ret ptr %line
 }
 
-define internal ptr @up_io_read_all() {
-entry:
-  %sb = call i64 @up_strbuf_new()
-  br label %loop
-loop:
-  %c = call i64 @up_io_read_byte()
-  %eof = icmp slt i64 %c, 0
-  br i1 %eof, label %done, label %body
-body:
-  %b = trunc i64 %c to i8
-  %s1 = call i64 @up_strbuf_append_byte(i64 %sb, i8 %b)
-  br label %loop
-done:
-  %res = call ptr @up_strbuf_str(i64 %sb)
-  call void @up_down_handle(i64 %sb, i32 0, i32 0)
-  ret ptr %res
-}
-
 define internal void @up_io_cursor_move(i64 %row, i64 %col) {
 entry:
   %buf = alloca [48 x i8], align 1

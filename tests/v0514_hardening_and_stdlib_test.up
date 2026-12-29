@@ -1,0 +1,2069 @@
+# Comprehensive v0.5.14 compiler hardening, Sendable struct marshaling, stdlib & linter tests
+
+import path
+import strings
+import math
+import bytes
+import compress
+import os
+import sys
+import file
+import asyncio
+import json
+import c
+import fmt
+import bits
+import crypto
+import http
+import chan
+import lexFile from lexer
+import Parser from parser
+import TypeChecker from types
+import BorrowChecker from borrow
+import Optimizer from optimizer
+import Codegen from codegen
+import Linter from linter
+import compPatchTargetPlatform from compiler
+
+class V514Msg {
+    code: int
+    title: str
+    note: str?
+    score: float
+    ok: bool
+    optN: int?
+}
+
+class V514NonComp {
+    id: int
+}
+
+type V514Union = int | str | ByteBuf | Bytes | List<int> | Map<str, int> | Set<int> | (int, str)
+
+func v514TopPair() -> (int, str) {
+    return (77, "top")
+}
+
+func v514CheckFrontErr(src: str) -> str {
+    toks = lexFile(src, "v514_neg.up")
+    p = Parser(toks)
+    p.parseProgram()
+    if len(p.errs) > 0 { return p.errs[0] }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    if len(tc.errs) > 0 { return tc.errs[0] }
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    if len(bc.errs) > 0 { return bc.errs[0] }
+    return ""
+}
+
+func v514EchoMsg(m: V514Msg) -> V514Msg {
+    nxtNote: str? = nil
+    if m.note != nil {
+        nxtNote = m.note.expect("note") + "!"
+    }
+    return V514Msg(m.code + 1, m.title + "_ok", nxtNote, m.score + 0.5, !m.ok, (m.optN ?? 0) + 10)
+}
+
+func v514EchoOptMsg(m: V514Msg?) -> V514Msg? {
+    if m == nil { return nil }
+    return V514Msg(m.code * 2, m.title, m.note, m.score, m.ok, m.optN)
+}
+
+func v514TupleWorker(x: int, label: str) -> (int, str, float) {
+    return (x * 3, label + "_done", float(x) + 0.25)
+}
+
+func v514ThrowWithMsg(m: V514Msg) -> V514Msg {
+    if m.code < 0 {
+        throw Error("bad code: " + m.title)
+    }
+    return m
+}
+
+func v514MakeChanFlow(ch: Chan) -> Chan {
+    ch.send(123)
+    return ch
+}
+
+func v514MakeCancelFlow(ct: CancelToken) -> CancelToken {
+    _ = ct.trigger()
+    return ct
+}
+
+test "v0.5.14 cross-platform path join, base, dir, ext, stem, clean, isAbs" {
+    assertEq(path.join("a", "b"), "a/b")
+    assertEq(path.join("a/", "b"), "a/b")
+    assertEq(path.join("", "b"), "b")
+    assertEq(path.join("a", ""), "a")
+    assertEq(path.join("a", "/abs"), "a/abs")
+    assertEq(path.join("a/", "/b"), "a/b")
+    assertEq(path.join("C:\\dir", "sub"), "C:\\dir\\sub")
+
+    assertEq(path.base("/a/b/file.txt"), "file.txt")
+    assertEq(path.base("/a/b/dir/"), "dir")
+    assertEq(path.base("/"), "/")
+    assertEq(path.base("C:\\foo\\bar.up"), "bar.up")
+    assertEq(path.base("C:\\"), "C:\\")
+
+    assertEq(path.dir("/a/b/file.txt"), "/a/b")
+    assertEq(path.dir("/file.txt"), "/")
+    assertEq(path.dir("plain.txt"), ".")
+    assertEq(path.dir("C:\\foo\\bar.up"), "C:\\foo")
+    assertEq(path.dir("C:\\foo"), "C:\\")
+
+    assertEq(path.ext("archive.tar.gz"), ".gz")
+    assertEq(path.ext(".env"), "")
+    assertEq(path.ext("/dir/.gitignore"), "")
+    assertEq(path.ext("/dir.v1/file"), "")
+    assertEq(path.ext("file."), "")
+
+    assertEq(path.stem("/a/b/report.pdf"), "report")
+    assertEq(path.stem(".env"), ".env")
+    assertEq(path.stem("/dir/plain"), "plain")
+    assertEq(path.stem("C:\\a\\archive.tar.gz"), "archive.tar")
+
+    assertEq(path.clean("a/b/../c/./d/"), "a/c/d")
+    assertEq(path.clean("/a/../../b"), "/b")
+    assertEq(path.clean(""), ".")
+    assertEq(path.clean("/"), "/")
+    assertEq(path.clean("a/../.."), "..")
+    assertEq(path.clean("C:\\a\\b\\..\\c"), "C:/a/c")
+
+    assertTrue(path.isAbs("/usr/bin"))
+    assertTrue(path.isAbs("C:\\Windows"))
+    assertTrue(path.isAbs("\\\\server\\share"))
+    assertFalse(path.isAbs("rel/path"))
+}
+
+test "v0.5.14 UTF-8 strings, StrSpan methods, StrBuf helpers, and format specs" {
+    assertEq(strings.padLeft("한글", 4, "."), "..한글")
+    assertEq(strings.padRight("한글", 4, "."), "한글..")
+    assertEq(strings.reverse("가나다a"), "a다나가")
+    assertEq(strings.reverse("hello"), "olleh")
+
+    assertEq(strings.charWidth(0x1161), 0)
+    assertEq(strings.charWidth(0x200D), 0)
+    assertEq(strings.charWidth(0xFE0F), 0)
+    assertEq(strings.charWidth(0x231A), 2)
+    assertEq(strings.charWidth(0x30000), 2)
+    assertEq(strings.charWidth(65), 1)
+
+    src = "  hello_world_hello  "
+    sp = src.readN(0, len(src))
+    tr = sp.trim()
+    assertTrue(tr.eqStr("hello_world_hello"))
+    assertTrue(sp.trimStart().startsWith("hello"))
+    assertTrue(sp.trimEnd().endsWith("hello"))
+    assertEq(tr.indexOf("world"), 6)
+    assertEq(tr.lastIndexOf("hello"), 12)
+    assertTrue(tr.contains("world"))
+    assertFalse(tr.contains("missing"))
+    assertTrue(tr.endsWith("hello"))
+    assertTrue(tr.stripPrefix("hello_").eqStr("world_hello"))
+    assertTrue(tr.stripSuffix("_hello").eqStr("hello_world"))
+
+    spEq1 = "alpha".readN(0, 5)
+    spEq2 = "xxalphayy".readN(2, 5)
+    spNe = "beta".readN(0, 4)
+    assertTrue(spEq1 == spEq2)
+    assertFalse(spEq1 != spEq2)
+    assertTrue(spEq1 != spNe)
+
+    numSp = "  -12.5 ".readN(0, 8).trim()
+    assertTrue(math.abs(numSp.toFloat() - (-12.5)) < 0.0001)
+
+    sb = StrBuf()
+    assertTrue(sb.isEmpty())
+    sb.appendInt(42)
+    sb.append(",")
+    sb.appendFloat(3.5)
+    sb.append(",")
+    sb.appendFloat(1.23456, 2)
+    sb.appendLine("!")
+    assertFalse(sb.isEmpty())
+    assertEq(len(sb), len(sb.str()))
+    assertEq(sb.str(), "42,3.5,1.23!\n")
+    assertEq(str(sb), sb.str())
+
+    # Huge float StrBuf.appendFloat must not silently truncate at 63 bytes, negative prec clamps to 0
+    sbHuge = StrBuf()
+    sbHuge.appendFloat(1e100, 2)
+    assertTrue(sbHuge.len() >= 100)
+    assertTrue(sbHuge.str().startsWith("1000000000000"))
+    sbNegP = StrBuf()
+    sbNegP.appendFloat(3.75, -5)
+    assertEq(sbNegP.str(), "4")
+
+    # NUL-safe string equality and StrBuf.append / appendLine
+    nulA = bytes.fromList([97, 0, 98]).toStr()
+    nulB = bytes.fromList([97, 0, 99]).toStr()
+    nulA2 = bytes.fromList([97, 0, 98]).toStr()
+    assertTrue(nulA == nulA2)
+    assertFalse(nulA == nulB)
+    assertTrue(nulA < nulB)
+    sbNul = StrBuf()
+    sbNul.append(nulA)
+    sbNul.appendLine(nulB)
+    assertEq(len(sbNul.str()), 7)
+    assertEq(sbNul.str().byteAt(1), 0)
+    assertEq(sbNul.str().byteAt(2), 98)
+    assertEq(sbNul.str().byteAt(4), 0)
+    assertEq(sbNul.str().byteAt(5), 99)
+
+    # Hebrew/Arabic/CJK combining marks and Tags block in strings.charWidth
+    assertEq(strings.charWidth(0x0591), 0)
+    assertEq(strings.charWidth(0x064B), 0)
+    assertEq(strings.charWidth(0x302A), 0)
+    assertEq(strings.charWidth(0xE0001), 0)
+
+    sExp = format("{:.2e}", 1234.5)
+    assertTrue(sExp.contains("1.23e"))
+    sExpU = format("{:.2E}", 0.00125)
+    assertTrue(sExpU.contains("1.25E"))
+
+    u64: uint64 = 255 as uint64
+    f32: float32 = 1.5 as float32
+    oi: int? = 7
+    oiNil: int? = nil
+    os1: str? = "hi"
+    osNil: str? = nil
+    assertEq(format("{:x}", u64), "ff")
+    assertEq(format("{:.2f}", f32), "1.50")
+    assertEq(format("{:04d}", oi), "0007")
+    assertEq(format("{:04d}", oiNil), "nil ")
+    assertEq(format("{}", oiNil), "nil")
+    assertEq(format("{:>4}", os1), "  hi")
+    assertEq(format("{:>4}", osNil), " nil")
+}
+
+test "v0.5.14 ByteBuf, math, bytes, compress, os.cpuTimeUs, Set/Map, asyncio Bytes" {
+    raw = bytes.fromList([10, 20, 30, 40, 50])
+    bb = ByteBuf()
+    bb.pushBytesRange(raw, 1, 3)
+    assertEq(bb.len(), 3)
+    assertEq(bb[0], 20)
+    assertEq(bb[2], 40)
+    bb.pushPtr(raw.ptr().offset(3), 2)
+    assertEq(bb.len(), 5)
+    assertEq(bb[3], 40)
+    assertEq(bb[4], 50)
+
+    bZero = math.bf16ToBits(0.0)
+    assertEq(bZero, 0)
+    assertEq(math.bitsToBf16(bZero), 0.0)
+    bNeg = math.bf16ToBits(-1.5)
+    assertTrue(math.abs(math.bitsToBf16(bNeg) - (-1.5)) < 0.001)
+    assertTrue(math.isNaN(math.bitsToBf16(math.bf16ToBits(0.0 / 0.0))))
+    assertTrue(math.isInf(math.bitsToBf16(math.bf16ToBits(1.0 / 0.0))))
+    assertTrue(math.abs(math.lerp(10.0, 20.0, 0.25) - 12.5) < 0.0001)
+    assertTrue(math.abs(math.degToRad(180.0) - math.pi()) < 0.0001)
+    assertTrue(math.abs(math.radToDeg(math.pi()) - 180.0) < 0.0001)
+
+    hSlice = bytes.fnv1a32Slice(raw, 1, 3)
+    sub = raw.slice(1, 4)
+    assertEq(hSlice, bytes.fnv1a32Slice(sub, 0, 3))
+    assertTrue(bytes.fnv1a64(raw) != 0)
+
+    oggFull = compress.crc32OggSlice(raw, 0, raw.len())
+    oggPart = compress.crc32OggUpdate(0, raw, 0, 2)
+    oggInc = compress.crc32OggUpdate(oggPart, raw, 2, 3)
+    assertEq(oggInc, oggFull)
+
+    payload = bytes.fromStr("hello zstd bounded decompression test payload 1234567890")
+    zComp = compress.zstdCompressBytes(payload)
+    zDec = compress.zstdDecompressBounded(zComp, 1024)
+    assertEq(zDec.toStr(), payload.toStr())
+    threwZ = false
+    try {
+        _ = compress.zstdDecompressBounded(zComp, 8)
+    } catch e {
+        threwZ = true
+    }
+    assertTrue(threwZ)
+
+    c0 = os.cpuTimeUs()
+    acc = 0
+    for i in range(10000) { acc += i }
+    c1 = os.cpuTimeUs()
+    assertTrue(acc > 0)
+    assertTrue(c0 >= 0)
+    assertTrue(c1 >= c0)
+    assertTrue(sys.cpuTimeUs() >= 0)
+    assertTrue(len(os.tempDir()) > 0)
+
+    s1: Set<int> = Set<int>()
+    s1.add(1)
+    s1.add(2)
+    s2: Set<int> = Set<int>()
+    s2.add(2)
+    s2.add(3)
+    s3: Set<int> = Set<int>()
+    s3.add(4)
+    s3.add(5)
+    assertFalse(s1.isSubset(s2))
+    assertFalse(s1.isDisjoint(s2))
+    assertTrue(s1.isDisjoint(s3))
+    s1.addAll(s2)
+    assertEq(len(s1), 3)
+    assertTrue(s2.isSubset(s1))
+    assertTrue(s1.isSuperset(s2))
+    s1.extend(s3)
+    assertEq(len(s1), 5)
+    assertTrue(s1.has(5))
+
+    m1 = Map<str, int>()
+    m1["a"] = 1
+    m2 = Map<str, int>()
+    m2["b"] = 2
+    m1.merge(m2)
+    assertEq(m1["a"], 1)
+    assertEq(m1["b"], 2)
+
+    mOpt = Map<str, int?>()
+    mOpt["k"] = 99
+    mOpt["z"] = nil
+    t1 = mOpt.take("k")
+    t2 = mOpt.take("z")
+    t3 = mOpt.take("missing")
+    assertEq(t1 ?? -1, 99)
+    assertTrue(t2 == nil)
+    assertTrue(t3 == nil)
+    assertFalse(mOpt.has("k"))
+
+    mf = Map<str, float>()
+    mf.set("x", 5.0)
+    assertEq(mf.getOr("x", 1.0), 5.0)
+    assertEq(mf.getOr("y", 3.0), 3.0)
+
+    tmpP = path.join(os.tempDir(), "up_v514_aio_" + str(os.pid()) + ".bin")
+    binIn = bytes.fromList([0, 1, 2, 0, 255, 128, 65])
+    try {
+        nW = asyncio.writeBytes(tmpP, binIn)
+        assertEq(nW, binIn.len())
+        binOut = asyncio.readBytes(tmpP, 1024)
+        assertTrue(binOut == binIn)
+    } finally {
+        _ = file.remove(tmpP)
+    }
+}
+
+var v514SimdGlobal: Simd<float, 4> = Simd.splat(2.0)
+
+class V514SimdHolder {
+    v: Simd<float, 4>
+}
+
+func v514MakeEscapedUnionClosure(tag: str) -> () -> str {
+    u: V514Union = "escaped_" + tag
+    return () => {
+        match u {
+            s: str => return s
+            _ => return "other"
+        }
+    }
+}
+
+func v514UnionPair(s: str) -> (V514Union, int) {
+    u: V514Union = "mut_" + s
+    return (u, len(s))
+}
+
+func v514MakeMutUnionClosure() -> () -> str {
+    u, _ = v514UnionPair("init")
+    cb = () => {
+        match u {
+            s: str => return s
+            _ => return "other"
+        }
+    }
+    u, _ = v514UnionPair("updated")
+    return cb
+}
+
+func v514MergeUnionMap(dst: Map<str, V514Union>, tag: str) -> nil {
+    tmp = Map<str, V514Union>()
+    tmp["k"] = "merged_" + tag
+    tmp["xs"] = [10, 20, 30]
+    dst.merge(tmp)
+}
+
+test "v0.5.14 security & memory hardening: zstd zip-bomb, captured TaggedUnion, Map<TaggedUnion>.merge, Bytes.readStr/U24, ByteBuf, Simd compound, Windows clock patch" {
+    # 1. Zstd bounded decompression aborts early on 256 KiB zero zip-bomb with small maxOut
+    zeros = bytes.alloc(262144)
+    zBomb = compress.zstdCompressBytes(zeros)
+    assertTrue(zBomb.len() < 4096)
+    bombBlocked = false
+    try {
+        _ = compress.zstdDecompressBounded(zBomb, 64)
+    } catch e {
+        bombBlocked = true
+    }
+    assertTrue(bombBlocked)
+
+    # 2. Escaped read-only & mutable MultiAssign TaggedUnion closures (no UAF/leak)
+    fnRo = v514MakeEscapedUnionClosure("ro")
+    assertEq(fnRo(), "escaped_ro")
+    fnMut = v514MakeMutUnionClosure()
+    assertEq(fnMut(), "mut_updated")
+
+    # 3. Map<str, TaggedUnion>.merge promotes inner managed payloads to dst owner scope
+    uDst = Map<str, V514Union>()
+    v514MergeUnionMap(uDst, "ok")
+    gotStr = ""
+    match uDst["k"] {
+        s: str => { gotStr = s }
+        _ => {}
+    }
+    assertEq(gotStr, "merged_ok")
+    gotLen = 0
+    match uDst["xs"] {
+        xs: List<int> => { gotLen = len(xs) }
+        _ => {}
+    }
+    assertEq(gotLen, 3)
+
+    # 4. Bytes.readStr (UTF-8 & NUL-safe) + U24 LE/BE + ByteBuf.pushByteBuf/toHex/fnv1a32
+    utf8Raw = bytes.fromStr("prefix_한글_😀_suffix")
+    assertEq(utf8Raw.readStr(7, 6), "한글")
+    assertEq(utf8Raw.readStr(-5, 6), "prefix")
+    assertEq(utf8Raw.readStr(999, 5), "")
+    assertEq(utf8Raw.readStr(0, 0), "")
+    u24Buf = bytes.alloc(6)
+    _ = u24Buf.writeU24Le(0, 0xABCDEF)
+    _ = u24Buf.writeU24Be(3, 0x123456)
+    assertEq(u24Buf.readU24Le(0), 0xABCDEF)
+    assertEq(u24Buf.readU24Be(3), 0x123456)
+    u24Oob1 = false
+    try { _ = u24Buf.readU24Le(-1) } catch e { u24Oob1 = true }
+    assertTrue(u24Oob1)
+    u24Oob2 = false
+    try { _ = u24Buf.readU24Be(4) } catch e { u24Oob2 = true }
+    assertTrue(u24Oob2)
+
+    bbA = ByteBuf()
+    bbA.pushU8(0xDE)
+    bbA.pushU8(0xAD)
+    bbB = ByteBuf()
+    bbB.pushU8(0xBE)
+    bbB.pushU8(0xEF)
+    bbA.pushByteBuf(bbB)
+    assertEq(bbA.toHex(), "deadbeef")
+    assertEq(bbA.fnv1a32(), bytes.fnv1a32(bbA.toBytes()))
+    # Self-append must not alias/corrupt
+    bbA.pushByteBuf(bbA)
+    assertEq(bbA.toHex(), "deadbeefdeadbeef")
+
+    # 5. Simd compound assignment (+=, -=, *=, /=, *= scalar) on local, global, field, captured cell
+    sv = Simd.splat(2.0)
+    sv += Simd.splat(3.0)
+    sv -= Simd.splat(1.0)
+    sv *= Simd.splat(2.0)
+    sv /= Simd.splat(4.0)
+    sv *= 3.0
+    assertTrue(math.abs(sv.sum() - 24.0) < 0.0001)
+    v514SimdGlobal += Simd.splat(1.0)
+    v514SimdGlobal *= 2.0
+    assertTrue(math.abs(v514SimdGlobal.sum() - 24.0) < 0.0001)
+    sh = V514SimdHolder(Simd.splat(4.0))
+    sh.v *= 0.5
+    assertTrue(math.abs(sh.v.sum() - 8.0) < 0.0001)
+    capV = Simd.splat(1.0)
+    incSimd = () => {
+        capV += Simd.splat(2.0)
+        capV *= 2.0
+    }
+    incSimd()
+    assertTrue(math.abs(capV.sum() - 24.0) < 0.0001)
+
+    # 6. Windows -O0 target patch must eliminate @clock() reference
+    mockIr = "define internal i64 @up_os_cpu_time_us() {\nentry:\n  %clk = call i64 @clock()\n  %neg = icmp slt i64 %clk, 0\n  ret i64 %clk\n}\n"
+    patchedWin = compPatchTargetPlatform(mockIr, "x86_64-windows-gnu")
+    assertTrue(patchedWin.contains("@up_win_cpu_time_us"))
+    assertFalse(patchedWin.contains("call i64 @clock()"))
+}
+
+test "v0.5.14 compiler hardening: bool?, uint64 ~, TaggedUnion ==, match, Span, captures, builtins, ?., Frozen, sort, top const" {
+    # Script-mode top-level const tuple destructuring registers in constTypes + globalTypes
+    sToks = lexFile("func p() -> (int, str) { return (77, \"top\") }\nconst A, B = p()\nfunc getA() -> int { return A }\n", "v514_script_const.up")
+    sp0 = Parser(sToks)
+    sp0.scriptMode = true
+    sp0.parseProgram()
+    assertEq(len(sp0.errs), 0)
+    stc0 = TypeChecker(sp0)
+    stc0.checkProgram()
+    assertEq(len(stc0.errs), 0)
+    assertEq(stc0.constTypes["A"], "int")
+    assertEq(stc0.constTypes["B"], "str")
+
+    bf: bool? = false
+    bt: bool? = true
+    bn: bool? = nil
+    assertFalse(bf)
+    assertTrue(bt)
+    assertFalse(bn)
+    assertFalse(bool(bf))
+    assertTrue(bool(bt))
+    assertFalse(bool(bn))
+
+    u0: uint64 = 0 as uint64
+    uNot: uint64 = ~u0
+    assertTrue(uNot > (100 as uint64))
+
+    b1 = ByteBuf()
+    b1.pushU8(7)
+    b2 = ByteBuf()
+    b2.pushU8(7)
+    b3 = ByteBuf()
+    b3.pushU8(8)
+    u1: V514Union = b1
+    u2: V514Union = b2
+    u3: V514Union = b3
+    assertTrue(u1 == u2)
+    assertTrue(u1 != u3)
+
+    ub1: V514Union = bytes.fromList([1, 2])
+    ub2: V514Union = bytes.fromList([1, 2])
+    assertTrue(ub1 == ub2)
+
+    ul1: V514Union = [1, 2, 3]
+    ul2: V514Union = [1, 2, 3]
+    assertTrue(ul1 == ul2)
+
+    us1: V514Union = (5, "x")
+    us2: V514Union = (5, "x")
+    assertTrue(us1 == us2)
+
+    oiF: int? = 4
+    assertTrue(oiF == 4)
+    assertFalse(oiF != 4)
+    ofF: float? = 4.0
+    assertTrue(ofF == 4.0)
+    assertFalse(ofF != 4.0)
+
+    ls1: List<str?> = [nil, ""]
+    ls2: List<str?> = ["", nil]
+    assertFalse(ls1 == ls2)
+
+    af1: Array[float|3] = [1.0, 2.0, 3.0]
+    af2: Array[float|3] = [1.0, 2.0, 3.0]
+    af3: Array[float|3] = [1.0, 2.5, 3.0]
+    assertTrue(af1 == af2)
+    assertFalse(af1 == af3)
+
+    # MatchExpr and MatchStmt on OptPrim with RangePat
+    mv1: int? = 5
+    mv2: int? = nil
+    r1 = match mv1 {
+        0..10 => "in"
+        nil => "nil"
+        _ => "out"
+    }
+    r2 = match mv2 {
+        0..10 => "in"
+        nil => "nil"
+        _ => "out"
+    }
+    assertEq(r1, "in")
+    assertEq(r2, "nil")
+
+    mHit = ""
+    match mv2 {
+        0..10 => { mHit = "in" }
+        nil => { mHit = "nil" }
+        _ => { mHit = "other" }
+    }
+    assertEq(mHit, "nil")
+
+    # Span<OptPrim> readN, toList, cast
+    xsOpt: List<int?> = [1, nil, 3, 4]
+    spOpt = xsOpt.readN(1, 2)
+    subSp = spOpt.readN(0, 2)
+    lstFromSp = subSp.toList()
+    assertEq(len(lstFromSp), 2)
+    assertTrue(lstFromSp[0] == nil)
+    assertEq(lstFromSp[1] ?? -1, 3)
+    castLst = spOpt as List<int?>
+    assertEq(len(castLst), 2)
+    assertEq(castLst[1] ?? -1, 3)
+
+    # Read-only lambda capture of multi-word OptPrim & expression-body lambda coercion
+    capOpt: int? = 41
+    capSp = "abcde".readN(1, 3)
+    fCap = () => (capOpt ?? 0) + len(capSp)
+    assertEq(fCap(), 44)
+    fOptRet: (int) -> int? = (x: int) => x + 1
+    assertEq(fOptRet(9) ?? 0, 10)
+
+    # MultiAssign to captured mutable multi-word var
+    mOptA: int? = 1
+    mStrB = "a"
+    upd = () => {
+        mOptA, mStrB = (99 as int?, "b")
+    }
+    upd()
+    assertEq(mOptA ?? 0, 99)
+    assertEq(mStrB, "b")
+
+    # Builtins: len/str/int/float/bool/hash/unwrapOr
+    spNum = "123".readN(0, 3)
+    assertEq(str(spNum), "123")
+    assertEq(int(spNum), 123)
+    assertEq(float(spNum), 123.0)
+    assertEq(float(true), 1.0)
+    assertEq(float(false), 0.0)
+    assertTrue(bool(spNum))
+    assertFalse(bool("".readN(0, 0)))
+    assertFalse(bool(nil as int?))
+    assertTrue(bool(5 as int?))
+    assertEq(hash(spNum), hash("123"))
+    assertEq(hash(5 as int?), hash(5 as int?))
+    assertEq(hash(1.5 as float32), hash(1.5 as float32))
+    assertEq(hash(b1), hash(b2))
+    assertEq(nil.unwrapOr(7), 7)
+    assertEq(unwrapOr(nil, 9), 9)
+
+    jObj = json.parse("[10, 20, 30]")
+    assertEq(len(jObj), 3)
+    oj: Json? = jObj
+    assertEq((oj?.[1] as int), 20)
+    jNil: Json? = nil
+    assertTrue(jNil?.[0] == nil)
+
+    cm = c.alloc(16)
+    assertEq(len(cm), 16)
+
+    # Optional chaining on stdlib types
+    s1c = Set<int>()
+    s1c.add(1)
+    oset: Set<int>? = s1c
+    assertTrue(oset?.has(1) ?? false)
+    rawc = bytes.fromList([10, 20, 30, 40, 50])
+    obyt: Bytes? = rawc
+    assertEq(obyt?.len() ?? -1, 5)
+    obuf: ByteBuf? = b1
+    assertEq(obuf?.len() ?? -1, 1)
+    sbc = StrBuf()
+    sbc.append("x")
+    osbuf: StrBuf? = sbc
+    assertFalse(osbuf?.isEmpty() ?? true)
+
+    # Frozen<List<T>>.take allowed; Frozen<ByteBuf|Bytes|Json> mutation rejected; non-comparable sort rejected
+    fLst = freeze([10, 20, 30])
+    assertEq(len(fLst.take(2)), 2)
+
+    errF1 = v514CheckFrontErr("func main() { b = freeze(ByteBuf()); b.pushU8(1) }\n")
+    assertTrue(errF1.contains("E_FROZEN_MUT"))
+    errF2 = v514CheckFrontErr("import bytes\nfunc main() { b = freeze(bytes.alloc(4)); b.set(0, 1) }\n")
+    assertTrue(errF2.contains("E_FROZEN_MUT"))
+    errF3 = v514CheckFrontErr("import json\nfunc main() { j = freeze(json.object()); j.set(\"a\", 1) }\n")
+    assertTrue(errF3.contains("E_FROZEN_MUT"))
+    errSort = v514CheckFrontErr("class C { x: int }\nfunc main() { xs = [C(1), C(2)]; xs.sort() }\n")
+    assertTrue(errSort.contains("E_TYPE_MISMATCH"))
+}
+
+test "v0.5.14 Sendable struct-with-str and tuple-with-str across UpFlow with 0-byte leaks" {
+    # Struct with str, non-nil str?, dynamic embedded NUL, float, bool, int?
+    dynNulStr = bytes.fromList([97, 108, 112, 104, 97, 0, 98, 101, 116, 97]).toStr()
+    mIn = V514Msg(10, dynNulStr, "hello", 2.5, true, 7)
+    f1 = up v514EchoMsg(mIn)
+    mOut = down f1
+    assertEq(mOut.code, 11)
+    assertEq(len(mOut.title), 13)
+    assertTrue(mOut.title.startsWith("alpha"))
+    assertTrue(mOut.title.endsWith("beta_ok"))
+    assertEq(mOut.note.expect("note"), "hello!")
+    assertEq(mOut.score, 3.0)
+    assertFalse(mOut.ok)
+    assertEq(mOut.optN ?? -1, 17)
+
+    # Empty str and nil str?
+    mEmpty = V514Msg(0, "", nil, 0.0, false, nil)
+    f2 = up v514EchoMsg(mEmpty)
+    mOut2 = down f2
+    assertEq(mOut2.title, "_ok")
+    assertTrue(mOut2.note == nil)
+    assertEq(mOut2.optN ?? -1, 10)
+
+    # Optional Sendable struct (both non-nil and nil)
+    fo1 = up v514EchoOptMsg(V514Msg(5, "opt", "", 1.0, true, 3))
+    fo2 = up v514EchoOptMsg(nil)
+    ro1 = down fo1
+    ro2 = down fo2
+    assertTrue(ro1 != nil)
+    assertEq(ro1.expect("ro1").code, 10)
+    assertEq(ro1.expect("ro1").title, "opt")
+    assertEq(ro1.expect("ro1").note.expect("empty"), "")
+    assertTrue(ro2 == nil)
+
+    # Tuple with str across UpFlow
+    ft = up v514TupleWorker(4, "job")
+    tRes = down ft
+    assertEq(tRes.0, 12)
+    assertEq(tRes.1, "job_done")
+    assertEq(tRes.2, 4.25)
+
+    # Discard without down: must release packed struct, Chan, and CancelToken with 0 leaks
+    fd1 = up v514EchoMsg(V514Msg(1, "discard_me", "also_discard", 0.0, false, nil))
+    fd1.wait()
+
+    chD = Chan(4)
+    fd2 = up v514MakeChanFlow(chD)
+    fd2.wait()
+    assertEq(chD.recv(), 123)
+
+    ctD = CancelToken()
+    fd3 = up v514MakeCancelFlow(ctD)
+    fd3.wait()
+    assertTrue(ctD.isCancelled())
+
+    # Worker throwing an error after unpacking Sendable struct argument
+    threwF = false
+    try {
+        fe = up v514ThrowWithMsg(V514Msg(-1, "boom", "detail", 0.0, false, nil))
+        _ = down fe
+    } catch err {
+        threwF = err.message().contains("bad code: boom")
+    }
+    assertTrue(threwF)
+}
+
+test "v0.5.14 in-process codegen and linter coverage for new paths" {
+    src = """
+import path
+import strings
+import math
+import bytes
+import compress
+import os
+import asyncio
+import json
+
+class Snd {
+    id: int
+    name: str
+    tag: str?
+}
+
+type CovU = int | str
+
+func covUClos(tag: str) -> () -> int {
+    u: CovU = "c_" + tag
+    m: CovU = "m_" + tag
+    cb = () => {
+        m = 42
+        match u {
+            s: str => return len(s)
+            _ => return 0
+        }
+    }
+    return cb
+}
+
+func wSnd(s: Snd) -> Snd { return s }
+func wOptSnd(s: Snd?) -> Snd? { return s }
+
+func main() {
+    _ = path.stem("a/b.txt")
+    _ = path.clean("a/../b")
+    _ = math.bf16ToBits(1.0)
+    _ = math.bitsToBf16(16256)
+    _ = math.lerp(0.0, 1.0, 0.5)
+    _ = math.degToRad(90.0)
+    _ = math.radToDeg(1.57)
+    _ = os.cpuTimeUs()
+    b = bytes.fromList([1, 2, 3])
+    _ = bytes.fnv1a32Slice(b, 0, 3)
+    _ = compress.crc32OggSlice(b, 0, 3)
+    _ = compress.crc32OggUpdate(0, b, 0, 3)
+    _ = compress.zstdDecompressBounded(compress.zstdCompressBytes(b), 64)
+    bb = ByteBuf()
+    bb.pushBytesRange(b, 0, 2)
+    bb.pushPtr(b.ptr(), 2)
+    sb = StrBuf()
+    sb.appendInt(1)
+    sb.appendFloat(1.5)
+    sb.appendLine("x")
+    _ = sb.isEmpty()
+    sp = "  hi  ".readN(0, 6)
+    _ = sp.trim().trimStart().trimEnd().stripPrefix("h").stripSuffix("i")
+    _ = sp.indexOf("h")
+    _ = sp.lastIndexOf("h")
+    _ = sp.contains("h")
+    _ = sp.endsWith(" ")
+    _ = "1.5".readN(0, 3).toFloat()
+    _ = sp == sp
+    s1 = Set<int>()
+    s2 = Set<int>()
+    s1.addAll(s2)
+    _ = s1.isSubset(s2)
+    _ = s1.isSuperset(s2)
+    _ = s1.isDisjoint(s2)
+    m = Map<str, int?>()
+    _ = m.take("k")
+    f1 = up wSnd(Snd(1, "a", "b"))
+    _ = down f1
+    f2 = up wOptSnd(nil)
+    _ = down f2
+    _ = asyncio.writeBytes("/tmp/x", b)
+    _ = asyncio.readBytes("/tmp/x", 64)
+    _ = b.readStr(0, 1)
+    _ = b.writeU24Le(0, 1)
+    _ = b.writeU24Be(0, 1)
+    _ = b.readU24Le(0)
+    _ = b.readU24Be(0)
+    bb = ByteBuf()
+    bb2 = ByteBuf()
+    bb.pushByteBuf(bb2)
+    _ = bb.toHex()
+    _ = bb.fnv1a32()
+    sv = Simd.splat(1.0)
+    sv += Simd.splat(2.0)
+    sv -= Simd.splat(0.5)
+    sv *= Simd.splat(2.0)
+    sv /= Simd.splat(2.0)
+    sv *= 3.0
+    sb.appendFloat(1.5, 2)
+    um = Map<str, CovU>()
+    um2 = Map<str, CovU>()
+    um.merge(um2)
+    _ = covUClos("x")
+}
+"""
+    toks = lexFile(src, "v514_cov.up")
+    p = Parser(toks)
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.errs), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    ir = cg.generate()
+    assertTrue(ir.contains("@up_send_pack_Snd"))
+    assertTrue(ir.contains("@up_send_unpack_Snd"))
+    assertTrue(ir.contains("@up_os_cpu_time_us"))
+    assertTrue(ir.contains("@up_comp2_zstd_decompress_bounded"))
+    assertTrue(ir.contains("@up_span_eq_span"))
+
+    # Linter traversal coverage on WithStmt, MultiAssign, ConstDecl, OutStmt, TryCatch, Lambda, Interface
+    lintSrc = """
+interface Bad_Iface {
+    func run_it() -> nil
+}
+const bad_const = 1
+var bad_var = 2
+func pair() -> (int, int) { return (1, 2) }
+func f() {
+    a_b, c_d = pair()
+    cb = (x_y: int) => x_y + 1
+    out {
+        bad_out = 1
+    }
+    try {
+        bad_try = 1
+    } catch e_err {
+        _ = e_err
+    }
+    for i_idx, v_val in [1, 2] {
+        _ = i_idx + v_val
+    }
+    _ = a_b + c_d + cb(1)
+}
+"""
+    lToks = lexFile(lintSrc, "v514_lint_cov.up")
+    lp = Parser(lToks)
+    lp.parseProgram()
+    lt = Linter(lp, "v514_lint_cov.up")
+    lt.run()
+    assertTrue(len(lt.diags) >= 5)
+    joinedDiags = lt.diags.join("\n")
+    assertTrue(joinedDiags.contains("Bad_Iface"))
+    assertTrue(joinedDiags.contains("run_it"))
+
+    # Linter Map<str, Node> cycle detection with whitespace after comma + Set<Node> + MatchStmt
+    cycSrc = """
+class CycA {
+    peers: Map<str, CycB>
+    func init() { this.peers = Map<str, CycB>() }
+}
+class CycB {
+    back: Set<CycA>
+    func init() { this.back = Set<CycA>() }
+}
+type CycU = int | str
+func f(x: CycU) -> int {
+    match x {
+        v_bad: int if v_bad > 0 => { return v_bad }
+        _ => { return 0 }
+    }
+}
+"""
+    cToks = lexFile(cycSrc, "v514_cyc.up")
+    cp = Parser(cToks)
+    cp.parseProgram()
+    clt = Linter(cp, "v514_cyc.up")
+    clt.run()
+    cJoined = clt.diags.join("\n")
+    assertTrue(cJoined.contains("memory/strong-cycle"))
+    assertTrue(cJoined.contains("v_bad"))
+}
+
+enum V514Color {
+    Red = "red"
+    Blue = "blue"
+}
+
+class V514WithStrEnum {
+    color: V514Color
+    tag: int
+}
+
+func v514EchoColor(c: V514Color) -> V514Color {
+    if c == V514Color.Red { return V514Color.Blue }
+    return V514Color.Red
+}
+
+func v514EchoColorStruct(s: V514WithStrEnum) -> V514WithStrEnum {
+    return V514WithStrEnum(v514EchoColor(s.color), s.tag + 1)
+}
+
+func v514BuildUnionList() -> List<V514Union> {
+    xs = List<V514Union>()
+    {
+        s = "scoped_" + str(42)
+        xs.push(s)
+        xs.push(99)
+    }
+    return xs
+}
+
+func v514SpanUnionToList() -> List<V514Union> {
+    src: List<V514Union> = ["alpha_" + str(1), 7]
+    sp: Span<V514Union> = src
+    return sp.toList()
+}
+
+test "v0.5.14 p0 fixes: sys.cpuTimeUs, Frozen<Bytes>.xor, StrEnum UpFlow, POD subclass rejection, Span<TaggedUnion>.toList, unary Simd/- and narrow ~, path.clean/join" {
+    # 1. sys.cpuTimeUs() typed as int
+    ct: int = sys.cpuTimeUs()
+    assertTrue(ct >= 0)
+    assertTrue(len(str(ct)) >= 1)
+
+    # 2. Frozen<Bytes>.xor() is non-mutating and allowed
+    b1 = freeze(bytes.fromStr("ab"))
+    b2 = bytes.fromStr("cd")
+    bx = b1.xor(b2)
+    assertEq(len(bx), 2)
+
+    # 3. UpFlow with StrEnum arg/return and Sendable struct containing StrEnum
+    fc = up v514EchoColor(V514Color.Red)
+    assertEq(down fc, V514Color.Blue)
+    fs = up v514EchoColorStruct(V514WithStrEnum(V514Color.Blue, 10))
+    sr = down fs
+    assertEq(sr.color, V514Color.Red)
+    assertEq(sr.tag, 11)
+
+    # 4. POD base class with non-POD subclass rejected for UpFlow (no inheritance slicing)
+    podSliceSrc = """
+class PodBase { x: int }
+class NonPodSub : PodBase { s: List<int> }
+func work(b: PodBase) -> int { return b.x }
+func main() {
+    b: PodBase = NonPodSub(1, [2, 3])
+    f = up work(b)
+    _ = down f
+}
+"""
+    assertTrue(v514CheckFrontErr(podSliceSrc).contains("E_NOT_SENDABLE"))
+
+    # 5. List.sortRange rejects non-comparable elements
+    sortRangeSrc = """
+class Unord { x: int }
+func main() {
+    xs = [Unord(2), Unord(1)]
+    xs.sortRange(0, 2)
+}
+"""
+    assertTrue(v514CheckFrontErr(sortRangeSrc).contains("E_TYPE_MISMATCH"))
+
+    # 6. List<TaggedUnion> & Span<TaggedUnion>.toList() scope promotion and element preservation
+    ul = v514BuildUnionList()
+    assertEq(len(ul), 2)
+    match ul[0] {
+        s: str => assertEq(s, "scoped_42")
+        _ => assertTrue(false)
+    }
+    sl = v514SpanUnionToList()
+    assertEq(len(sl), 2)
+    match sl[0] {
+        s: str => assertEq(s, "alpha_1")
+        _ => assertTrue(false)
+    }
+    sl2 = (sl as Span<V514Union>) as List<V514Union>
+    assertEq(len(sl2), 2)
+
+    # 7. Unary - on Simd and unary ~ on narrow unsigned ints
+    sv = Simd.splat(3.5)
+    nsv = -sv
+    assertTrue(nsv.sum() < -13.9 && nsv.sum() > -14.1)
+    u8v: uint8 = 0 as uint8
+    assertEq(int(~u8v), 255)
+    u16v: uint16 = 0 as uint16
+    assertEq(int(~u16v), 65535)
+    u32v: uint32 = 0 as uint32
+    assertEq(int(~u32v), 4294967295)
+
+    # 8. path.clean("///a/b") and path.join("a/", "//b")
+    assertEq(path.clean("///a/b"), "/a/b")
+    assertEq(path.clean("//server/share/a/../b"), "//server/share/b")
+    assertEq(path.join("a/", "//b"), "a/b")
+
+    # 9. 256-bit SIMD (<4 x double>) read-only & mutable closure capture alignment safety
+    roVec: Simd<float64, 4> = Simd.splat(1.5)
+    mutVec: Simd<float64, 4> = Simd.splat(2.0)
+    roFn = () -> float => roVec.sum()
+    mutFn = () -> float => {
+        mutVec += Simd.splat(0.5)
+        return mutVec.sum()
+    }
+    assertTrue(math.abs(roFn() - 6.0) < 0.0001)
+    assertTrue(math.abs(mutFn() - 10.0) < 0.0001)
+    assertTrue(math.abs(mutVec.sum() - 10.0) < 0.0001)
+}
+
+func v514BuildUnionMap(tag: str) -> Map<str, V514Union> {
+    m = Map<str, V514Union>()
+    m["s"] = "val_" + tag
+    m["l"] = [1, 2, 3]
+    return m
+}
+
+func v514MutParamUnionClos(u: V514Union) -> () -> str {
+    return () => {
+        u = "param_upd"
+        match u {
+            s: str => return s
+            _ => return ""
+        }
+    }
+}
+
+func v514TryPropWithFinally(opt: int?) -> int? {
+    try {
+        v = opt?
+        return v + 1
+    } finally {
+        return 999
+    }
+}
+
+test "v0.5.14 round-2 hardening: Map<TaggedUnion> return/clone/merge, List<TaggedUnion> slice/extend/filter/map/unique/fill, Map<str,str?> nil, bits, ByteBuf U24/readStr, HKDF, CRC8/16, Linter Bytes.slice" {
+    # 1. Returning, cloning, and merging Map<str, TaggedUnion> promotes payloads safely (0 UAF/0 leak)
+    umRet = v514BuildUnionMap("ret")
+    umClone = umRet.clone()
+    umDst = Map<str, V514Union>()
+    umDst.merge(umClone)
+    gotUm = ""
+    match umDst["s"] {
+        s: str => { gotUm = s }
+        _ => {}
+    }
+    assertEq(gotUm, "val_ret")
+
+    # 2. List<TaggedUnion> slice, clone, extend, filter, map, flatMap, unique, listFill, mut param closure
+    ulBase: List<V514Union> = ["s_" + str(1), 42, "s_" + str(1)]
+    ulSl = ulBase.slice(0, 2)
+    ulCl = ulSl.clone()
+    ulExt = List<V514Union>()
+    ulExt.extend(ulCl)
+    assertEq(len(ulExt), 2)
+    ulFlt = ulBase.filter((x: V514Union) => {
+        match x {
+            s: str => return len(s) > 0
+            _ => return false
+        }
+    })
+    assertEq(len(ulFlt), 2)
+    ulMap = ulFlt.map((x: V514Union) -> V514Union => x)
+    assertEq(len(ulMap), 2)
+    ulFm = ulFlt.flatMap((x: V514Union) -> List<V514Union> => [x])
+    assertEq(len(ulFm), 2)
+    ulUnq = ulBase.unique()
+    assertEq(len(ulUnq), 2)
+    uSeed: V514Union = "fill_" + str(7)
+    ulFill = listFill(3, uSeed)
+    assertEq(len(ulFill), 3)
+    mpFn = v514MutParamUnionClos("init")
+    assertEq(mpFn(), "param_upd")
+
+    # 3. Map<str, str?> preserves nil distinctly from empty string
+    msOpt = Map<str, str?>()
+    msOpt["n"] = nil
+    msOpt["e"] = ""
+    msOpt["v"] = "ok"
+    assertTrue(msOpt["n"] == nil)
+    assertFalse(msOpt["e"] == nil)
+    assertEq(msOpt["e"] ?? "x", "")
+    assertEq(msOpt["v"] ?? "x", "ok")
+    assertTrue(msOpt.getOr("n", "def") == nil)
+    assertEq(msOpt.getOr("missing", "def") ?? "", "def")
+    msOpt2 = Map<str, str?>()
+    msOpt2["n"] = ""
+    msOpt2["e"] = ""
+    msOpt2["v"] = "ok"
+    assertFalse(msOpt == msOpt2)
+    assertTrue(msOpt.take("n") == nil)
+    assertEq(len(msOpt.values()), 2)
+
+    # 4. TryProp (?) inside try/finally with return produces valid IR
+    assertEq(v514TryPropWithFinally(nil) ?? 0, 999)
+    assertEq(v514TryPropWithFinally(5) ?? 0, 999)
+
+    # 5. ByteBuf pushU24Le/Be, readStr, Frozen rejection
+    bb24 = ByteBuf()
+    bb24.pushU24Le(0x123456)
+    bb24.pushU24Be(0xABCDEF)
+    bb24.pushStr("한글_ok")
+    assertEq(bb24.len(), 6 + 9)
+    b24 = bb24.toBytes()
+    assertEq(b24.readU24Le(0), 0x123456)
+    assertEq(b24.readU24Be(3), 0xABCDEF)
+    assertEq(bb24.readStr(6, 6), "한글")
+    assertEq(bb24.readStr(99, 5), "")
+    errFrzU24 = v514CheckFrontErr("func main() { b = freeze(ByteBuf()); b.pushU24Le(1) }\n")
+    assertTrue(errFrzU24.contains("E_FROZEN_MUT"))
+
+    # 6. crypto.hkdfExtractSha256 & hkdfExpandSha256 match crypto.hkdfSha256
+    ikm = bytes.fromStr("secret-ikm")
+    salt = bytes.fromStr("salt-123")
+    info = bytes.fromStr("context-info")
+    prk = crypto.hkdfExtractSha256(salt, ikm)
+    assertEq(prk.len(), 32)
+    exp = crypto.hkdfExpandSha256(prk, info, 42)
+    full = crypto.hkdfSha256(ikm, salt, info, 42)
+    assertTrue(exp == full)
+
+    # 7. compress.crc8Slice (FLAC poly 0x07), compress.crc16Slice (FLAC poly 0x8005), strings.charWidth skin tone
+    crcIn = bytes.fromStr("123456789")
+    assertEq(compress.crc8Slice(crcIn, 0, crcIn.len(), 0x07, 0), 0xF4)
+    assertEq(compress.crc16Slice(crcIn, 0, crcIn.len(), 0x8005, 0), 0xFEE8)
+    assertEq(strings.charWidth(0x1F3FB), 0)
+    assertEq(strings.charWidth(0xA97F), 2)
+
+    # 8. bits stdlib module & narrow-int bit methods
+    assertEq(bits.popcount(0xF0F0), 8)
+    assertEq(bits.clz(1), 63)
+    assertEq(bits.ctz(8), 3)
+    assertEq(bits.rotl(1, 4), 16)
+    assertEq(bits.rotr(16, 4), 1)
+    assertEq(bits.bswap32(0x12345678), 0x78563412)
+    assertEq(bits.bswap64(0x0102030405060708), 0x0807060504030201)
+    assertTrue(bits.get(0x10, 4))
+    assertFalse(bits.get(0x10, 3))
+    assertEq(bits.set(0, 3), 8)
+    assertEq(bits.clear(15, 1), 13)
+    assertEq(bits.toggle(8, 3), 0)
+    assertEq(bits.extract(0xABCD, 4, 8), 0xBC)
+    assertEq(bits.insert(0xA00D, 0xBC, 4, 8), 0xABCD)
+    u32b: uint32 = 0x0F as uint32
+    assertEq(u32b.countOnes(), 4)
+    assertEq(u32b.trailingZeros(), 0)
+
+    # 9. Linter allows Bytes.slice() inside loops while still flagging str.slice()
+    lintBytesOk = """
+import bytes
+func scan(data: Bytes) -> int {
+    tot = 0
+    for i in range(2) {
+        sub = data.slice(i, i + 1)
+        tot += sub.len()
+    }
+    return tot
+}
+"""
+    lbToks = lexFile(lintBytesOk, "v514_lint_bytes.up")
+    lbP = Parser(lbToks)
+    lbP.parseProgram()
+    lbL = Linter(lbP, "v514_lint_bytes.up")
+    lbL.run()
+    assertEq(len(lbL.diags), 0)
+
+    lintStrWarn = """
+func scanStr(s: str) -> int {
+    tot = 0
+    for i in range(2) {
+        tot += len(s.slice(i, i + 1))
+    }
+    return tot
+}
+"""
+    lsToks = lexFile(lintStrWarn, "v514_lint_str.up")
+    lsP = Parser(lsToks)
+    lsP.parseProgram()
+    lsL = Linter(lsP, "v514_lint_str.up")
+    lsL.run()
+    assertTrue(lsL.diags.join("\n").contains("perf/prefer-read-n"))
+}
+
+func v514OutThrowInner(log: List<int>, shouldThrow: bool) -> int {
+    out log.push(1)
+    out log.push(2)
+    if shouldThrow {
+        throw Error("boom_out")
+    }
+    out log.push(3)
+    return 99
+}
+
+test "v0.5.14 round-3 proper fixes: out on throw LIFO, with builtin File handle, E_WITH_NO_CLOSE on primitives, for (k, v), c.sizeOf primitives, for-loop mutable closure capture" {
+    # 1. out executes in LIFO order on BOTH throw and normal/return exit
+    logThrow = List<int>()
+    caught = false
+    try {
+        _ = v514OutThrowInner(logThrow, true)
+    } catch e {
+        caught = e.message().contains("boom_out") && str(e) == "boom_out" && e.to<str>() == "boom_out"
+    }
+    assertTrue(caught)
+    assertEq(logThrow.join(","), "2,1")
+
+    logNorm = List<int>()
+    assertEq(v514OutThrowInner(logNorm, false), 99)
+    assertEq(logNorm.join(","), "3,2,1")
+
+    # 2. with builtin File handle closes cleanly on both normal exit and throw (and inner out runs before close)
+    tmpF = path.join(os.tempDir(), "v514_with_file_" + str(os.pid()) + ".txt")
+    file.writeAll(tmpF, "hello_with")
+    try {
+        withLog = List<str>()
+        with file.open(tmpF, "r") as fh {
+            out withLog.push("inner_out")
+            assertEq(fh.read(5), "hello")
+        }
+        assertEq(withLog.join(","), "inner_out")
+
+        threwInWith = false
+        withThrowLog = List<str>()
+        try {
+            with file.open(tmpF, "r") as fh2 {
+                out withThrowLog.push("out_before_close")
+                _ = fh2.read(2)
+                throw Error("with_boom")
+            }
+        } catch e2 {
+            threwInWith = e2.message().contains("with_boom")
+        }
+        assertTrue(threwInWith)
+        assertEq(withThrowLog.join(","), "out_before_close")
+    } finally {
+        _ = file.remove(tmpF)
+    }
+
+    # 3. E_WITH_NO_CLOSE rejects non-closeable primitive types in with statement
+    errWithPrim = v514CheckFrontErr("func main() {\n    with 42 as x {\n        _ = x\n    }\n}\n")
+    assertTrue(errWithPrim.contains("E_WITH_NO_CLOSE"))
+
+    # 4. for (k, v) in map and for (i, v) in list parenthesized syntax parity
+    mp = {"a": 10, "b": 20}
+    mSum = 0
+    mKeys = List<str>()
+    for (k, v) in mp {
+        mKeys.push(k)
+        mSum += v
+    }
+    mKeys.sort()
+    assertEq(mKeys.join(","), "a,b")
+    assertEq(mSum, 30)
+
+    idxSum = 0
+    valSum = 0
+    for (idx, val) in [5, 10, 15] {
+        idxSum += idx
+        valSum += val
+    }
+    assertEq(idxSum, 3)
+    assertEq(valSum, 30)
+
+    # 5. c.sizeOf<T>() and c.alignOf<T>() on C-ABI primitives
+    assertEq(c.sizeOf<int>(), 8)
+    assertEq(c.sizeOf<int32>(), 4)
+    assertEq(c.sizeOf<float32>(), 4)
+    assertEq(c.sizeOf<uint8>(), 1)
+    assertEq(c.alignOf<int>(), 8)
+    assertEq(c.alignOf<int32>(), 4)
+    assertEq(c.alignOf<uint8>(), 1)
+
+    # 6. for-loop variable mutable closure capture gets distinct per-iteration cells
+    fns = List<() -> int>()
+    for i in range(3) {
+        fns.push(() => {
+            i += 10
+            return i
+        })
+    }
+    assertEq(fns[0](), 10)
+    assertEq(fns[1](), 11)
+    assertEq(fns[2](), 12)
+    assertEq(fns[0](), 20)
+
+    # 7. In-process Codegen coverage for all Round-3 paths: builtin closeables in with, out blocks/exprs/returns/throws,
+    #    for-loop closure cells (int, str, heap List, TaggedUnion, Simd, Map key+val), c.sizeOf/alignOf primitives & structs
+    cgR3Src = """
+import file
+import http
+import tcp
+import udp
+import chan
+import pipe
+import dynlib
+import process
+import mock
+import c
+
+@c.struct
+class R3Pair { a: int32\n b: int32 }
+
+type R3U = int | str
+
+class R3Res {
+    id: int
+    func close() { _ = this.id }
+}
+
+func coverWithCloseables(f: File, hs: HttpServer, tl: TcpListener, ts: TcpStream, us: UdpSocket, ch: Chan, pp: Pipe, dl: DynLib, cp: ChildProcess, mk: Mock, ur: R3Res) {
+    with f as a { _ = a }
+    with hs as b { _ = b }
+    with tl as d { _ = d }
+    with ts as e { _ = e }
+    with us as g { _ = g }
+    with ch as h { _ = h }
+    with pp as j { _ = j }
+    with dl as k { _ = k }
+    with cp as l { _ = l }
+    with mk as m { _ = m }
+    with ur as r { _ = r }
+}
+
+func coverOutPaths(flag: bool) -> int {
+    out { x = 1; _ = x }
+    if flag { return 1 }
+    out { y = 2; _ = y }
+    return 2
+}
+
+func coverOutTerm() -> int {
+    out { z = 3; _ = z }
+    throw Error("always")
+}
+
+func coverForCells(xs: List<str>, hs: List<List<int>>, us: List<R3U>, mp: Map<str, int>) {
+    f1 = List<() -> str>()
+    for (s) in xs {
+        f1.push(() => { s = s + "!"; return s })
+    }
+    f2 = List<() -> int>()
+    for h in hs {
+        f2.push(() => { h = [1]; return len(h) })
+    }
+    f3 = List<() -> R3U>()
+    for u in us {
+        f3.push(() => { u = 7; return u })
+    }
+    f4 = List<() -> str>()
+    for (k, v) in mp {
+        f4.push(() => { k = k + "_"; v += 1; return k + str(v) })
+    }
+    f5 = List<() -> int>()
+    for (idx, val) in [1, 2] {
+        f5.push(() => { idx += 1; val += 2; return idx + val })
+    }
+    _ = c.sizeOf<R3Pair>() + c.alignOf<R3Pair>() + c.sizeOf<int>() + c.alignOf<int>() + c.sizeOf<float32>() + c.alignOf<uint8>()
+    try { throw Error("cov_err") } catch ce { print(ce); _ = str(ce) + ce.to<str>() }
+    _ = len(f1) + len(f2) + len(f3) + len(f4) + len(f5)
+}
+"""
+    r3Toks = lexFile(cgR3Src, "v514_r3_cov.up")
+    r3P = Parser(r3Toks)
+    r3P.parseProgram()
+    assertEq(len(r3P.errs), 0)
+    r3Tc = TypeChecker(r3P)
+    r3Tc.checkProgram()
+    assertEq(len(r3Tc.errs), 0)
+    r3Bc = BorrowChecker(r3P, r3Tc)
+    r3Bc.checkProgram()
+    assertEq(len(r3Bc.errs), 0)
+    r3Opt = Optimizer(r3P, r3Tc)
+    r3Opt.analyze()
+    r3Cg = Codegen(r3P, r3Tc, r3Opt, "", 0)
+    r3Ir = r3Cg.generate()
+    assertTrue(r3Ir.contains("@up_fd_deinit"))
+    assertTrue(r3Ir.contains("@up_tcp_listener_close"))
+    assertTrue(r3Ir.contains("@up_tcp_stream_close"))
+    assertTrue(r3Ir.contains("@up_udp_sock_close"))
+    assertTrue(r3Ir.contains("@up_chan_close"))
+    assertTrue(r3Ir.contains("@up_pipe_close"))
+    assertTrue(r3Ir.contains("@up_dynlib_deinit"))
+    assertTrue(r3Ir.contains("@up_child_proc_close"))
+    assertTrue(r3Ir.contains("@up_mock_reset"))
+    assertTrue(r3Ir.contains("out_exc"))
+}
+
+enum V514StrColor {
+    Zebra = "zebra"
+    Alpha = "alpha"
+    Mid = "mid"
+}
+
+func v514BuildUnionValues(tag: str) -> List<V514Union> {
+    m = Map<str, V514Union>()
+    u1: V514Union = "val_" + tag
+    m["a"] = u1
+    u2: V514Union = bytes.fromStr("bin_" + tag)
+    m.set("b", u2)
+    return m.values()
+}
+
+func v514AssignUnionInto(dst: List<V514Union>, dstMap: Map<str, V514Union>, tag: str) {
+    uLocal: V514Union = "inner_" + tag
+    dst[0] = uLocal
+    dstMap["k"] = uLocal
+}
+
+test "v0.5.14 round-4 hardening: frozen TaggedUnion list, repeat/fitArray, Map clone/values/promote, narrow bits, subnormal sci, charWidth, deep hash/contains, macOS/WASM patches" {
+    # 1. freeze(List<TaggedUnion>) does NOT corrupt tag_kinds_str; repeat & to<Array> preserve payloads
+    uSi1 = List<V514Union>()
+    uSi1.push("hello_frozen")
+    uSi1.push(42)
+    uSi2 = List<V514Union>()
+    uSi2.push("hello_" + "frozen")
+    uSi2.push(42)
+    assertEq(hash(freeze(uSi1)), hash(freeze(uSi2)))
+
+    uList = List<V514Union>()
+    uList.push("hello_frozen")
+    uList.push(42)
+    uList.push(bytes.fromList([1, 2, 3]))
+    uFrz = freeze(uList)
+    assertEq(len(uFrz), 3)
+    uList2 = List<V514Union>()
+    uList2.push("hello_" + "frozen")
+    uList2.push(42)
+    uList2.push(bytes.fromList([1, 2, 3]))
+    uFrz2 = freeze(uList2)
+    assertEq(hash(uFrz[2]), hash(uFrz2[2]))
+    assertTrue(uFrz == uFrz2)
+    assertEq(hash(uFrz), hash(uFrz2))
+
+    uRep = uList * 2
+    assertEq(len(uRep), 6)
+    assertTrue(uRep[3] == uList[0])
+    uArr = uList.to<Array[V514Union|4]>()
+    assertEq(len(uArr), 4)
+    assertTrue(uArr[0] == uList[0])
+    assertTrue(uArr[3] == nil)
+
+    # 2. Map<str, int?>.clone() preserves nil entries
+    mOpt = Map<str, int?>()
+    mOpt["ok"] = 7
+    mOpt["none"] = nil
+    mOptClone = mOpt.clone()
+    assertEq(mOptClone["ok"] ?? -1, 7)
+    assertTrue(mOptClone["none"] == nil)
+
+    # 3. Map<str, TaggedUnion>.values(), m[k] = u, m.set(k, u), xs[i] = u scope safety
+    valsEsc = v514BuildUnionValues("safe")
+    assertEq(len(valsEsc), 2)
+    outList = List<V514Union>()
+    outList.push(0)
+    outMap = Map<str, V514Union>()
+    v514AssignUnionInto(outList, outMap, "prom")
+    assertTrue(outList[0] == ("inner_prom" as V514Union))
+    assertTrue(outMap["k"] == ("inner_prom" as V514Union))
+
+    # 4. List<Simd> compound IndexAssign & List<StrEnum>.sort()
+    sVecs = List<Simd<float, 4>>()
+    sVecs.push(Simd.splat(2.0))
+    sVecs[0] += Simd.splat(3.0)
+    sVecs[0] *= 2.0
+    assertTrue(math.abs(sVecs[0].sum() - 40.0) < 0.0001)
+
+    colors = [V514StrColor.Zebra, V514StrColor.Alpha, V514StrColor.Mid]
+    colors.sort()
+    assertEq(str(colors[0]), "alpha")
+    assertEq(str(colors[1]), "mid")
+    assertEq(str(colors[2]), "zebra")
+
+    # 5. Narrow-int bit methods & bits.extract(off >= 64)
+    i8Neg: int8 = -1 as int8
+    assertEq(i8Neg.countOnes(), 8)
+    u32One: uint32 = 1 as uint32
+    assertEq(u32One.leadingZeros(), 31)
+    assertEq(u32One.trailingZeros(), 0)
+    u32Zero: uint32 = 0 as uint32
+    assertEq(u32Zero.trailingZeros(), 32)
+    u32Hex: uint32 = 0x12345678 as uint32
+    assertEq(u32Hex.swapBytes(), 0x78563412)
+    u16Hex: uint16 = 0x1234 as uint16
+    assertEq(u16Hex.swapBytes(), 0x3412)
+    u8Val: uint8 = 0x81 as uint8
+    assertEq(u8Val.rotateLeft(1), 0x03)
+    assertEq(u8Val.rotateRight(1), 0xC0)
+    assertEq(bits.extract(0xFF, 64, 8), 0)
+    assertEq(bits.extract(0xFF, -1, 8), 0)
+
+    # 6. Subnormal scientific format (no infinite loop) & rounding carry 9.999 -> 1.00e+01 & charWidth
+    subSci = format("{:.2e}", 5e-324)
+    assertTrue(subSci.contains("e-324"))
+    assertEq(format("{:.2e}", 9.999), "1.00e+01")
+    assertEq(strings.charWidth(0x2328), 1)
+    assertEq(strings.charWidth(0x231A), 2)
+
+    # 7. Deep hash(TaggedUnion/ByteBuf/float?) & List<TaggedUnion>.contains(Bytes/ByteBuf)
+    ua: V514Union = "same_" + "key"
+    ub: V514Union = "same_key"
+    assertEq(hash(ua), hash(ub))
+    bbA = ByteBuf(); bbA.pushU8(97); bbA.pushU8(0); bbA.pushU8(98)
+    bbB = ByteBuf(); bbB.pushU8(97); bbB.pushU8(0); bbB.pushU8(98)
+    assertEq(hash(bbA), hash(bbB))
+    assertTrue(uList.contains(bytes.fromList([1, 2, 3])))
+    fPos: float? = 0.0
+    fNeg: float? = -0.0
+    assertEq(hash(fPos), hash(fNeg))
+
+    # 8. NUL-safe ByteBuf.toStr() + Map<str, int> & StrBuf.appendLine(StrSpan) & format(Error)
+    nulS1 = bbA.toStr()
+    bbC = ByteBuf(); bbC.pushU8(97); bbC.pushU8(0); bbC.pushU8(99)
+    nulS2 = bbC.toStr()
+    assertTrue(nulS1 != nulS2)
+    mNul = Map<str, int>()
+    mNul[nulS1] = 10
+    mNul[nulS2] = 20
+    assertEq(len(mNul), 2)
+    assertEq(mNul[nulS1], 10)
+    assertEq(mNul[nulS2], 20)
+
+    sbSp = StrBuf()
+    spLine = "xxlinexx".readN(2, 4)
+    sbSp.appendLine(spLine)
+    assertEq(sbSp.str(), "line\n")
+
+    errFmt = ""
+    try { throw Error("fmt_err_ok") } catch ef { errFmt = format("err={}", ef) }
+    assertEq(errFmt, "err=fmt_err_ok")
+
+    # 9. uint64 RangePat (high bit set)
+    uBig: uint64 = (1 as uint64) << (63 as uint64)
+    uHi: uint64 = uBig + (10 as uint64)
+    inU64 = match uBig + (5 as uint64) {
+        uBig..=uHi => true
+        _ => false
+    }
+    assertTrue(inU64)
+
+    # 10. Frozen<List>.take allowed by BorrowChecker; Linter catches out block & MatchExpr; macOS patches up_uring_try_new
+    frzL = freeze([1, 2, 3, 4])
+    assertEq(len(frzL.take(2)), 2)
+
+    outLintSrc = "func f(x: int) -> int {\n    out {\n        bad_out = 1\n        _ = bad_out\n    }\n    return match x {\n        bad_arm: int => bad_arm\n        _ => 0\n    }\n}\n"
+    olP = Parser(lexFile(outLintSrc, "v514_out_lint.up"))
+    olP.parseProgram()
+    olL = Linter(olP, "v514_out_lint.up")
+    olL.run()
+    olOut = olL.diags.join("\n")
+    assertTrue(olOut.contains("bad_out"))
+    assertTrue(olOut.contains("bad_arm"))
+
+    macUringIr = "define internal i64 @up_uring_try_new(i64 %entries) {\nentry:\n  %params = alloca [120 x i8], align 8\n  ret i64 1\n}\n"
+    macPatched = compPatchTargetPlatform(macUringIr, "aarch64-macos")
+    assertTrue(macPatched.contains("ret i64 0"))
+    assertTrue(macPatched.contains("dead_uring:"))
+}
+
+class V514ClosableR5 {
+    closed: int
+    func close() -> nil {
+        this.closed += 1
+    }
+}
+
+func v514WithEarlyRet(r: V514ClosableR5) -> int {
+    with r as x {
+        return x.closed + 41
+    }
+}
+
+func v514WithOptRes(r: V514ClosableR5?) -> int {
+    with r as x {
+        if x == nil { return 7 }
+        return 9
+    }
+}
+
+type V514SideU = int | str
+
+side func v514GenTagged() -> V514SideU {
+    s1 = "heap_" + "alpha"
+    down (s1 as V514SideU)
+    down (99 as V514SideU)
+    s2 = "heap_" + "omega"
+    return (s2 as V514SideU)
+}
+
+side func v514GenSpan(base: str) -> StrSpan {
+    down base.readN(2, 7)
+    down base.readN(0, 2)
+}
+
+side func v514GenSimd() -> Simd<i32, 4> {
+    down Simd<i32, 4>.splat(3)
+    return Simd<i32, 4>.splat(7)
+}
+
+func v514EchoNulStr(s: str) -> str {
+    return s + bytes.fromList([0, 90]).toStr()
+}
+
+func v514ServeOne302(portCh: Chan) -> int {
+    srv = http.bind("127.0.0.1", 0)
+    portCh.send(srv.port())
+    req = srv.accept()
+    _ = req.status(302).header("Location", "http://127.0.0.1:1/blocked").send("moved")
+    srv.close()
+    return 1
+}
+
+test "v0.5.14 round-5 P0 fixes: Simd IndexAssign, WithStmt early-ret/nil, side TaggedUnion/StrSpan/Simd, UpFlow NUL str, http.requestOnceTls" {
+    # 1. IndexAssign Simd<int, 4> *= float must be rejected by TypeChecker (not invalid LLVM IR)
+    badSimdErr = v514CheckFrontErr("func f() { xs = [Simd<i32, 4>.splat(1)]; xs[0] *= 2.0 }\n")
+    assertTrue(badSimdErr.contains("E_TYPE_MISMATCH"))
+
+    # 2. WithStmt unconditional return + optional nil resource (no dead lWEnd, no null deref)
+    r5 = V514ClosableR5(0)
+    assertEq(v514WithEarlyRet(r5), 41)
+    assertEq(r5.closed, 1)
+    assertEq(v514WithOptRes(nil), 7)
+    r5b = V514ClosableR5(0)
+    assertEq(v514WithOptRes(r5b), 9)
+    assertEq(r5b.closed, 1)
+
+    # 3. side coroutine yielding TaggedUnion (heap str promoted), StrSpan, and Simd (via down, .next(), for..in)
+    sg1 = side v514GenTagged()
+    u0 = down sg1
+    u1 = sg1.next()
+    u2 = down sg1
+    assertEq(format("{}", u0), "heap_alpha")
+    assertEq(format("{}", u1), "99")
+    assertEq(format("{}", u2), "heap_omega")
+
+    spVals = List<str>()
+    spSrc = "xx" + "span_ok" + "yy"
+    for sp in side v514GenSpan(spSrc) {
+        spVals.push(sp.toStr())
+    }
+    assertEq(len(spVals), 2)
+    assertEq(spVals.join("|"), "span_ok|xx")
+
+    sVec = side v514GenSimd()
+    vA = down sVec
+    vB = sVec.next()
+    assertEq(vA.sum(), 12)
+    assertEq(vB.sum(), 28)
+
+    # 4. UpFlow raw str arg & return preserves embedded NUL bytes with 0-byte leaks
+    nulIn = bytes.fromList([65, 0, 66, 0, 67]).toStr()
+    fNul = up v514EchoNulStr(nulIn)
+    nulOut = down fNul
+    assertEq(len(nulOut), 7)
+    assertEq(nulOut.byteAt(0), 65)
+    assertEq(nulOut.byteAt(1), 0)
+    assertEq(nulOut.byteAt(2), 66)
+    assertEq(nulOut.byteAt(3), 0)
+    assertEq(nulOut.byteAt(4), 67)
+    assertEq(nulOut.byteAt(5), 0)
+    assertEq(nulOut.byteAt(6), 90)
+
+    # 5. http.requestOnceTls does NOT follow 302 redirect
+    portCh = chan.new(1)
+    fSrv = up v514ServeOne302(portCh)
+    port = portCh.recv()
+    resp = http.requestOnceTls("GET", "http://127.0.0.1:" + str(port) + "/r", Map<str, str>(), "", 3000, "", "", "")
+    _ = down fSrv
+    assertEq(resp.status(), 302)
+    assertEq(resp.header("location"), "http://127.0.0.1:1/blocked")
+}
+
+func v514AsyncReadWorker(p: str, maxBytes: int) -> str {
+    return asyncio.readFile(p, maxBytes)
+}
+
+test "v0.5.14 round-6 P0 fixes: asyncio.readFile + UpFlow export ABI, macOS io_uring PHI-free patch, Map<K, int?> merge tag reset, frozen Map<K, Union> hash/eq, fast str/f2i paths" {
+    # 1. asyncio.readFile via UpFlow both awaited and unjoined (verifies @up_str_export_raw ABI + leak-free cleanup)
+    tmpA = path.join(os.tempDir(), "up_v514_r6_async_" + str(os.pid()) + ".txt")
+    try {
+        _ = file.writeAll(tmpA, "hello_asyncio_start_read_file_v0514!")
+        tRead = up v514AsyncReadWorker(tmpA, 1024)
+        gotA = down tRead
+        assertEq(gotA, "hello_asyncio_start_read_file_v0514!")
+        # Unjoined read task must cleanly free exported string on scope exit (0-byte leak)
+        {
+            unjoined = up v514AsyncReadWorker(tmpA, 64)
+            _ = unjoined
+        }
+    } finally {
+        _ = file.remove(tmpA)
+    }
+
+    # 2. macOS compPatchTargetPlatform on @up_uring_try_new must produce valid PHI-free IR (no %entry predecessor bug)
+    uIr = file.readAll("runtime/systems_io_net.ll")
+    pMac = compPatchTargetPlatform(uIr, "aarch64-macos")
+    uPos = pMac.indexOf("define internal i64 @up_uring_try_new")
+    assertTrue(uPos >= 0)
+    uSlice = pMac.readN(uPos, 350).toStr()
+    assertTrue(uSlice.contains("ret i64 0"))
+    assertFalse(uSlice.contains("%entry"))
+
+    # 3. Map<str, int?>.merge overwriting nil (val_tag=-1) with Some(42) (val_tag=0) resets val_tag
+    mDst = Map<str, int?>()
+    mDst["k"] = nil
+    mDst["keep"] = nil
+    assertTrue(mDst["k"] == nil)
+    mSrc = Map<str, int?>()
+    mSrc["k"] = 42
+    mSrc["add"] = 7
+    mDst.merge(mSrc)
+    assertTrue(mDst["k"] != nil)
+    assertEq(mDst["k"].unwrapOr(-1), 42)
+    assertTrue(mDst["keep"] == nil)
+    assertEq(mDst["add"].unwrapOr(-1), 7)
+
+    # 4. Frozen Map<str, TaggedUnion> hash/eq consistency across equivalent heap string payloads
+    mU1 = Map<str, V514Union>()
+    mU1["s"] = "dyn_" + "val"
+    mU1["i"] = 99
+    mU2 = Map<str, V514Union>()
+    mU2["s"] = "dyn_val"
+    mU2["i"] = 99
+    fU1 = freeze(mU1)
+    fU2 = freeze(mU2)
+    assertTrue(fU1 == fU2)
+    assertEq(hash(fU1), hash(fU2))
+    mU3 = Map<str, V514Union>()
+    mU3["s"] = "other_val"
+    mU3["i"] = 99
+    fU3 = freeze(mU3)
+    assertFalse(fU1 == fU3)
+    assertTrue(hash(fU1) != hash(fU3))
+
+    # 5. Fast string startsWith/endsWith/trim/cmp & float->int cast bounds (NaN, Inf, -Inf, valid)
+    assertTrue("abcdef".startsWith("abc"))
+    assertFalse("ab".startsWith("abc"))
+    assertTrue("abcdef".endsWith("def"))
+    assertFalse("ab".endsWith("def"))
+    assertEq("  hi  ".trim(), "hi")
+    assertEq((42.9 as int), 42)
+    assertEq((-42.9 as int), -42)
+    assertTrue(((0.0 / 0.0) as? int) == nil)
+    assertTrue(((1.0 / 0.0) as? int) == nil)
+    assertTrue(((-1.0 / 0.0) as? int) == nil)
+    badF2i = false
+    try {
+        _ = (0.0 / 0.0) as int
+    } catch e {
+        badF2i = true
+    }
+    assertTrue(badF2i)
+
+    # 6. up <-> upx parity: sys.tempDir() and StrSpan.toList() UTF-8 characters
+    assertEq(sys.tempDir(), os.tempDir())
+    spUni = "hello 세계".readN(6, len("hello 세계") - 6)
+    assertTrue(spUni.toList() == ["세", "계"])
+}
+
+type V514RichUnion = int | float | str | Bytes | ByteBuf | List<int> | Map<str, int>
+
+func v514BuildEscapedUnionArray(tag: str) -> Array[V514Union|4] {
+    xs = List<V514Union>()
+    xs.push("esc_" + tag)
+    xs.push(bytes.fromList([7, 8, 9]))
+    return xs.to<Array[V514Union|4]>()
+}
+
+test "v0.5.14 round-7 P0 fixes: up_list_fit_array multi-word/TaggedUnion/OptPrim & frozen TaggedUnion deep hash" {
+    # 1. Escaped Array[TaggedUnion|4] promotes managed str/Bytes payloads and nil-pads trailing slots
+    uEsc = v514BuildEscapedUnionArray("fit")
+    assertEq(len(uEsc), 4)
+    assertTrue(uEsc[0] == ("esc_fit" as V514Union))
+    assertTrue(uEsc[1] == (bytes.fromList([7, 8, 9]) as V514Union))
+    assertTrue(uEsc[2] == nil)
+    assertTrue(uEsc[3] == nil)
+
+    # 2. Array[int?|4] assignment and List<int?>.toArray(4) pad with nil (not Some(0))
+    optArr: Array[int?|4] = [10, 20]
+    assertEq(len(optArr), 4)
+    assertEq(optArr[0] ?? -1, 10)
+    assertEq(optArr[1] ?? -1, 20)
+    assertTrue(optArr[2] == nil)
+    assertTrue(optArr[3] == nil)
+
+    optList = List<int?>()
+    optList.push(3)
+    optList.push(nil)
+    optTa = optList.toArray(4)
+    assertEq(len(optTa), 4)
+    assertEq(optTa[0] ?? -1, 3)
+    assertTrue(optTa[1] == nil)
+    assertTrue(optTa[2] == nil)
+    assertTrue(optTa[3] == nil)
+
+    # 3. List<V514Union>.toArray(4) and List<Simd>.toArray(3) preserve multi-word elements and nil-pad unions
+    uSrc = List<V514Union>()
+    uSrc.push("ta_" + "ok")
+    uSrc.push(77)
+    uTa = uSrc.toArray(4)
+    assertEq(len(uTa), 4)
+    assertTrue(uTa[0] == ("ta_ok" as V514Union))
+    assertTrue(uTa[1] == (77 as V514Union))
+    assertTrue(uTa[2] == nil)
+    assertTrue(uTa[3] == nil)
+
+    vList = List<Simd>()
+    vList.push(Simd.splat(3.5))
+    vArr = vList.toArray(2)
+    assertEq(len(vArr), 2)
+    assertEq(vArr[0].sum(), 14.0)
+    assertEq(vArr[1].sum(), 0.0)
+
+    # 4. Frozen List<V514RichUnion> & Map<str, V514RichUnion> deep hash matches structural == across float(-0.0/+0.0)/Bytes/ByteBuf/List/Map
+    bb1 = ByteBuf()
+    bb1.pushU8(11)
+    bb1.pushU8(22)
+    bb2 = ByteBuf()
+    bb2.pushU8(11)
+    bb2.pushU8(22)
+    mIn1 = Map<str, int>()
+    mIn1["a"] = 1
+    mIn2 = Map<str, int>()
+    mIn2["a"] = 1
+    rL1 = List<V514RichUnion>()
+    rL1.push(0.0)
+    rL1.push("d_" + "hash")
+    rL1.push(bytes.fromList([4, 5]))
+    rL1.push(bb1)
+    rL1.push([10, 20])
+    rL1.push(mIn1)
+    rL2 = List<V514RichUnion>()
+    rL2.push(-0.0)
+    rL2.push("d_hash")
+    rL2.push(bytes.fromList([4, 5]))
+    rL2.push(bb2)
+    rL2.push([10, 20])
+    rL2.push(mIn2)
+    frL1 = freeze(rL1)
+    frL2 = freeze(rL2)
+    assertTrue(frL1 == frL2)
+    assertEq(hash(frL1), hash(frL2))
+
+    rM1 = Map<str, V514RichUnion>()
+    rM1["f"] = 0.0
+    rM1["by"] = bytes.fromList([9, 8])
+    rM1["bb"] = bb1
+    rM1["ls"] = [1, 2, 3]
+    rM1["mp"] = mIn1
+    rM2 = Map<str, V514RichUnion>()
+    rM2["f"] = -0.0
+    rM2["by"] = bytes.fromList([9, 8])
+    rM2["bb"] = bb2
+    rM2["ls"] = [1, 2, 3]
+    rM2["mp"] = mIn2
+    frM1 = freeze(rM1)
+    frM2 = freeze(rM2)
+    assertTrue(frM1 == frM2)
+    assertEq(hash(frM1), hash(frM2))
+}
+
+class V514RegNode {
+    id: int
+    label: str
+    peer: V514RegNode?
+    func init(id: int, label: str) {
+        this.id = id
+        this.label = label
+        this.peer = nil
+    }
+}
+
+class V514RegPool {
+    items: List<V514RegNode>
+    func init() { this.items = List<V514RegNode>() }
+    func pushFromInner(id: int) {
+        try {
+            a = V514RegNode(id, "dyn_" + str(id))
+            b = V514RegNode(id + 100, "peer_" + str(id))
+            a.peer = b
+            b.peer = a
+            this.items.push(a)
+        } finally {
+            _ = 0
+        }
+    }
+    func evictFirst() -> int {
+        evicted = List<V514RegNode>()
+        try {
+            kept = List<V514RegNode>()
+            for i in range(len(this.items)) {
+                it = this.items[i]
+                if i == 0 { evicted.push(it) } else { kept.push(it) }
+            }
+            this.items = kept
+        } finally {
+            _ = 0
+        }
+        acc = 0
+        for i in range(len(evicted)) {
+            assertTrue(isAlive(evicted[i]))
+            acc += evicted[i].id
+        }
+        return acc
+    }
+}
+
+test "v0.5.14 round-8: aliasing detached micro-region element into inner list survives container overwrite" {
+    p = V514RegPool()
+    p.pushFromInner(11)
+    p.pushFromInner(22)
+    p.pushFromInner(33)
+    assertEq(p.evictFirst(), 11)
+    assertEq(len(p.items), 2)
+    assertTrue(isAlive(p.items[0]))
+    assertEq(p.items[0].id, 22)
+    assertEq(p.items[1].id, 33)
+}
+
+test "v0.5.14 round-9 in-process codegen coverage: hash/bool/narrow-bits/format-specs/captures/side-empty/Simd-stride" {
+    covSrc = """
+import bytes
+type BigU = int | float | str | Bytes | ByteBuf | List<int> | Map<str, int> | Set<int> | (int, str)
+
+interface INoImpl {
+    func ping() -> int
+}
+func callUnimpl(x: INoImpl) -> int {
+    return x.ping()
+}
+func takeSpans(sp: StrSpan, xs: Span<int>) -> int {
+    return len(sp) + len(xs)
+}
+side func genSpans(s: str) -> StrSpan {
+    down s.readN(0, 2)
+}
+side func genNil() {
+    return
+}
+side func genVecs() -> Simd<float, 4> {
+    down Simd.splat(1.0)
+}
+func runCov(s: str, b: Bytes, bb: ByteBuf) -> int {
+    ob: bool? = true
+    oi: int? = 42
+    of: float? = 1.5
+    ou: uint64? = 7 as uint64
+    os2: str? = s
+    sp = s.readN(0, len(s))
+    spCopy: str = sp
+    _ = takeSpans(s, [1, 2, 3])
+    _ = bool(ob)
+    _ = bool(oi)
+    _ = bool(sp)
+    _ = hash(oi)
+    _ = hash(of)
+    u: BigU = 1
+    _ = hash(u)
+    _ = str(of) + str(ob) + str(ou) + str(oi)
+
+    u8v: uint8 = 5
+    u16v: uint16 = 7
+    u32v: uint32 = 9
+    u64v0: uint64 = 11 as uint64
+    _ = ~u8v
+    _ = ~u16v
+    _ = ~u32v
+    _ = ~u64v0
+    ofU: float? = u64v0 as float?
+    fU: float = u64v0 as float
+    _ = str(ofU) + str(fU)
+    _ = bb.len() + bb.cap() + bb.get(0)
+    _ = bb.ptr()
+    _ = bb.set(0, 1).pushI16Le(1).pushI16Be(1).pushI32Le(1).pushI32Be(1).pushU24Le(1).pushU24Be(1).pushU64Le(1).pushU64Be(1).reserve(16).truncate(1).clear()
+    _ = b.concat(b).xor(b).writeU24Le(0, 1).writeU24Be(0, 1)
+
+    i4: int4 = 3
+    i8: int8 = 5
+    i16: int16 = 7
+    i32v: int32 = 9
+    i64v: int = 11
+    _ = i4.countOnes() + i8.countOnes() + i16.countOnes() + i32v.countOnes() + i64v.countOnes()
+    _ = i8.leadingZeros() + i16.leadingZeros() + i32v.leadingZeros() + i64v.leadingZeros()
+    _ = i8.trailingZeros() + i16.trailingZeros() + i32v.trailingZeros() + i64v.trailingZeros()
+    _ = i8.rotateLeft(2) + i16.rotateLeft(3) + i32v.rotateLeft(5) + i64v.rotateLeft(7)
+    _ = i8.rotateRight(2) + i16.rotateRight(3) + i32v.rotateRight(5) + i64v.rotateRight(7)
+    _ = i8.swapBytes() + i16.swapBytes() + i32v.swapBytes() + i64v.swapBytes()
+
+    spList = List<StrSpan>()
+    spList.push(sp)
+    _ = spList.contains(sp)
+    vList4 = List<Simd<f32, 4>>()
+    vList4.push(Simd<f32, 4>.splat(1.0))
+    _ = vList4.contains(Simd<f32, 4>.splat(1.0))
+    vList8 = List<Simd<float, 4>>()
+    vList8.push(Simd.splat(2.0))
+
+    # Mutable captured Simd, str, and TaggedUnion
+    capV = Simd.splat(1.0)
+    capS = "a"
+    capU: BigU = 10
+    fn = () => {
+        capV += Simd.splat(2.0)
+        capS += "b"
+        capU = "hi"
+    }
+    fn()
+
+    # Format specs on TaggedUnion, optPrim, str?, StrSpan, Error, StrBuf, Bytes, ByteBuf, bool, uint64
+    sb = StrBuf()
+    sb.append("x")
+    er = Error("e")
+    u64v: uint64 = 99 as uint64
+    _ = format("{:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6}", u, oi, os2, sp, er, sb, b, bb, true, u64v, 3.14)
+    _ = format("{}", os2)
+    _ = (s < spCopy) || (s <= spCopy) || (s > spCopy) || (s >= spCopy)
+    _ = (sp == sp) || (sp != sp)
+
+    for xsp in side genSpans(s) { _ = len(xsp) }
+    for xvc in side genVecs() { _ = xvc.sum() }
+    return len(capS) + int(capV.sum())
+}
+"""
+    toks9 = lexFile(covSrc, "v514_r9_cov.up")
+    p9 = Parser(toks9)
+    p9.parseProgram()
+    assertEq(len(p9.errs), 0)
+    tc9 = TypeChecker(p9)
+    tc9.checkProgram()
+    assertEq(len(tc9.errs), 0)
+    bc9 = BorrowChecker(p9, tc9)
+    bc9.checkProgram()
+    opt9 = Optimizer(p9, tc9)
+    opt9.analyze()
+    cg9 = Codegen(p9, tc9, opt9, "", 0)
+    ir9 = cg9.generate()
+    assertTrue(ir9.contains("@up_side_mark_empty"))
+    assertTrue(ir9.contains("@up_side_empty"))
+    assertTrue(ir9.contains("@up_bits_popcount"))
+    assertTrue(ir9.contains("@up_format_spec_str"))
+}

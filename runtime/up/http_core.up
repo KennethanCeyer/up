@@ -22,15 +22,16 @@ func rtHttpResHeader(res: HttpResponse, name: str) -> str {
         ln = lines[i].trim()
         col = ln.indexOf(":")
         if col > 0 {
-            k = ln.slice(0, col).trim().toLower()
+            k = ln.readN(0, col).toStr().trim().toLower()
             if k == want {
-                return ln.slice(col + 1, len(ln)).trim()
+                return ln.readN(col + 1, len(ln) - (col + 1)).toStr().trim()
             }
         }
     }
     return ""
 }
 
+## Dynamically open the platform OpenSSL shared library (`libssl`) for HTTPS requests.
 func rtHttpOpenSsl() -> DynLib {
     cands = [
         "libssl.so.3",
@@ -51,6 +52,7 @@ func rtHttpOpenSsl() -> DynLib {
     return dynlib.open("")
 }
 
+## Parse a hexadecimal HTTP chunk-size header string into a non-negative integer.
 func rtHttpParseHexInt(s: str) -> int {
     t = s.trim()
     semi = t.indexOf(";")
@@ -72,6 +74,7 @@ func rtHttpParseHexInt(s: str) -> int {
     return val
 }
 
+## Return true if `s` contains CR, LF, or NUL bytes forbidden in HTTP headers and request lines.
 func rtHttpHasCrlf(s: str) -> bool {
     n = len(s)
     sp = s.readN(0, n)
@@ -82,6 +85,19 @@ func rtHttpHasCrlf(s: str) -> bool {
     return false
 }
 
+## Decode a byte subrange `[start, end)` from `raw` into a string.
+func rtHttpBytesRangeToStr(raw: Bytes, start: int, end: int) -> str {
+    if end <= start { return "" }
+    return raw.readStr(start, end - start)
+}
+
+## Append `length` bytes starting at `start` from `raw` into `out`.
+func rtHttpPushBytesRange(out: ByteBuf, raw: Bytes, start: int, length: int) -> nil {
+    if length <= 0 { return }
+    _ = out.pushBytesRange(raw, start, length)
+}
+
+## Decode an HTTP/1.1 `Transfer-Encoding: chunked` body into raw payload bytes.
 func rtHttpDecodeChunked(raw: Bytes) -> Bytes {
     n = raw.len()
     out = ByteBuf(n)
@@ -93,7 +109,7 @@ func rtHttpDecodeChunked(raw: Bytes) -> Bytes {
             le += 1
         }
         if le + 1 >= n { break }
-        szStr = raw.slice(pos, le).toStr()
+        szStr = rtHttpBytesRangeToStr(raw, pos, le)
         csz = rtHttpParseHexInt(szStr)
         if csz < 0 { return bytes.alloc(0) }
         if csz == 0 { break }
@@ -102,7 +118,7 @@ func rtHttpDecodeChunked(raw: Bytes) -> Bytes {
         rem = n - dataStart
         if csz > rem { csz = rem }
         if csz > 0 {
-            out.pushBytes(raw.slice(dataStart, dataStart + csz))
+            rtHttpPushBytesRange(out, raw, dataStart, csz)
         }
         pos = dataStart + csz
         if pos + 1 >= n || raw.get(pos) != 13 || raw.get(pos + 1) != 10 {
@@ -113,6 +129,7 @@ func rtHttpDecodeChunked(raw: Bytes) -> Bytes {
     return out.toBytes()
 }
 
+## Find the byte offset of the `\r\n\r\n` header terminator in `raw`, or -1 if absent.
 func rtHttpFindHeaderEnd(raw: Bytes) -> int {
     n = raw.len()
     i = 0
@@ -125,6 +142,7 @@ func rtHttpFindHeaderEnd(raw: Bytes) -> int {
     return -1
 }
 
+## Return true if `s` contains ASCII control characters or whitespace.
 func rtHttpHasCtrlOrSpace(s: str) -> bool {
     for i in range(len(s)) {
         b = s.byteAt(i)
@@ -133,6 +151,7 @@ func rtHttpHasCtrlOrSpace(s: str) -> bool {
     return false
 }
 
+## Strictly parse an ASCII decimal TCP port string, returning -1 if malformed.
 func rtHttpParseStrictPort(ps: str) -> int {
     if len(ps) == 0 || len(ps) > 5 { return -1 }
     val = 0
@@ -144,6 +163,7 @@ func rtHttpParseStrictPort(ps: str) -> int {
     return val
 }
 
+## Perform a single HTTP/HTTPS request/response exchange without following redirects.
 func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int, caCertPath: str, clientCertPath: str, clientKeyPath: str) -> HttpResponse {
     isHttps = false
     rest = url
@@ -234,7 +254,7 @@ func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: 
         req.append(hv)
         req.append("\r\n")
     }
-    if !hasUa { req.append("User-Agent: up-http/0.5.12\r\n") }
+    if !hasUa { req.append("User-Agent: up-http/0.5.14\r\n") }
     if !hasCl && !hasTe && (len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
         req.append("Content-Length: ")
         req.append(str(len(body)))
@@ -246,6 +266,7 @@ func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: 
 
     respBuf = ByteBuf(4096)
     maxRespBytes = 67108864
+    respOverflow = false
     if !isHttps {
         wSent = net.writeBytesFd(fd, reqBytes)
         if wSent < reqBytes.len() {
@@ -255,7 +276,10 @@ func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: 
         while true {
             chunk = net.readBytesFd(fd, 16384)
             if chunk.len() <= 0 { break }
-            if respBuf.len() + chunk.len() > maxRespBytes { break }
+            if respBuf.len() + chunk.len() > maxRespBytes {
+                respOverflow = true
+                break
+            }
             respBuf.pushBytes(chunk)
         }
         _ = net.closeFd(fd)
@@ -378,11 +402,11 @@ func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: 
             while true {
                 rn = rtSextI32(dl.call3(fSslRead, ssl, tmpPtr, 16384))
                 if rn <= 0 { break }
-                if respBuf.len() + rn > maxRespBytes { break }
-                {
-                    seg = tmpB.slice(0, rn)
-                    respBuf.pushBytes(seg)
+                if respBuf.len() + rn > maxRespBytes {
+                    respOverflow = true
+                    break
                 }
+                rtHttpPushBytesRange(respBuf, tmpB, 0, rn)
             }
             if fSslShut != 0 { _ = dl.call1(fSslShut, ssl) }
         }
@@ -390,6 +414,9 @@ func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: 
         if fCtxFree != 0 { _ = dl.call1(fCtxFree, ctx) }
         dl.close()
         _ = net.closeFd(fd)
+    }
+    if respOverflow {
+        return http.makeResponse(0, bytes.alloc(0), "")
     }
 
     rawAll = respBuf.toBytes()
@@ -434,6 +461,7 @@ func rtHttpExchangeOnceTls(method: str, url: str, headers: Map<str, str>, body: 
     return http.makeResponse(status, bodyRaw, hdrStr)
 }
 
+## Extract the `scheme://authority` origin prefix from a URL for cross-origin redirect checks.
 func rtHttpUrlOrigin(u: str) -> str {
     schEnd = u.indexOf("://")
     if schEnd < 0 { return "" }
@@ -446,6 +474,12 @@ func rtHttpUrlOrigin(u: str) -> str {
     if hs >= 0 && (cut < 0 || hs < cut) { cut = hs }
     if cut >= 0 { return u.slice(0, schEnd + 3 + cut).toLower() }
     return u.toLower()
+}
+
+## Perform a single HTTP/HTTPS request hop without automatically following 3xx redirects.
+@rt.export(sym = "up_http_request_once_tls")
+func rtHttpRequestOnceTls(method: str, url: str, headers: Map<str, str>, body: str, timeoutMs: int, caCertPath: str, clientCertPath: str, clientKeyPath: str) -> HttpResponse {
+    return rtHttpExchangeOnceTls(method, url, headers, body, timeoutMs, caCertPath, clientCertPath, clientKeyPath)
 }
 
 ## Perform an HTTP/HTTPS request with optional custom CA bundle and mTLS client cert/key.
@@ -468,10 +502,17 @@ func rtHttpRequestTls(method: str, url: str, headers: Map<str, str>, body: str, 
             locLow = loc.toLower()
             if locLow.startsWith("http://") || locLow.startsWith("https://") {
                 curUrl = loc
+            } else if loc.startsWith("//") {
+                schEnd0 = curUrl.indexOf("://")
+                if schEnd0 >= 0 {
+                    curUrl = curUrl.readN(0, schEnd0 + 1).toStr() + loc
+                } else {
+                    return res
+                }
             } else if loc.startsWith("/") {
                 schEnd = curUrl.indexOf("://")
                 if schEnd >= 0 {
-                    after = curUrl.slice(schEnd + 3, len(curUrl))
+                    after = curUrl.readN(schEnd + 3, len(curUrl) - (schEnd + 3)).toStr()
                     sl = after.indexOf("/")
                     qm = after.indexOf("?")
                     hs = after.indexOf("#")
@@ -479,11 +520,26 @@ func rtHttpRequestTls(method: str, url: str, headers: Map<str, str>, body: str, 
                     if qm >= 0 && (cut < 0 || qm < cut) { cut = qm }
                     if hs >= 0 && (cut < 0 || hs < cut) { cut = hs }
                     origin = curUrl
-                    if cut >= 0 { origin = curUrl.slice(0, schEnd + 3 + cut) }
+                    if cut >= 0 { origin = curUrl.readN(0, schEnd + 3 + cut).toStr() }
                     curUrl = origin + loc
                 }
             } else {
-                return res
+                schEnd2 = curUrl.indexOf("://")
+                if schEnd2 >= 0 {
+                    baseNoQ = curUrl
+                    qPos = baseNoQ.indexOf("?")
+                    if qPos >= 0 { baseNoQ = baseNoQ.readN(0, qPos).toStr() }
+                    hPos = baseNoQ.indexOf("#")
+                    if hPos >= 0 { baseNoQ = baseNoQ.readN(0, hPos).toStr() }
+                    lastSl = baseNoQ.lastIndexOf("/")
+                    if lastSl >= schEnd2 + 3 {
+                        curUrl = baseNoQ.readN(0, lastSl + 1).toStr() + loc
+                    } else {
+                        curUrl = baseNoQ + "/" + loc
+                    }
+                } else {
+                    return res
+                }
             }
             if prevWasHttps && curUrl.toLower().startsWith("http://") {
                 return res
