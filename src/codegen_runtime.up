@@ -4,10 +4,10 @@
 import TokKind from token
 import Node, NodeKind from ast
 import Codegen from codegen
-import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
-import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import upCanonBuiltin, upIsIntType, upIsUnsigned64, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgIsSimdLlvmTy, cgAlignAttr, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 import irPruneRuntime, irTbaaMetadata, irExtractRefs, irBuildSplitRuntime, SplitRuntimeData from ir_prune
-import cgtTaggedUnionKindsStr, cgtPromoteTaggedUnionPayload from codegen_types
+import cgtTaggedUnionKindsStr, cgtPromoteTaggedUnionPayload, cgtElemStride from codegen_types
 
 func cgrIsFuncReachable(cg: Codegen, fid: int)  -> bool {
     if !cg.treeShakeActive { return true }
@@ -1171,11 +1171,12 @@ entry:
             if rn.kind == NodeKind.NilLit {
                 if isArena {
                     stTy = cg.storageTy(ft)
-                    alSt = stTy.startsWith("<") ? ", align 8" : ""
+                    alSt = cgAlignAttr(stTy)
                     cg.funcs.append("  store " + stTy + " " + cg.nullValForLlvm(stTy) + ", ptr " + fp + alSt + ", !tbaa !16\n")
                 }
             } else if rn.kind == NodeKind.IntLit {
-                if ft == "float" {
+                ftBaseI = cg.stripOpt(cg.tc.stripFrozen(ft))
+                if upIsFloatType(ftBaseI) {
                     cg.funcs.append("  store double " + rn.s1 + ".0, ptr " + fp + ", !tbaa !16\n")
                 } else {
                     cg.funcs.append("  store i64 " + rn.s1 + ", ptr " + fp + ", !tbaa !16\n")
@@ -1196,25 +1197,27 @@ entry:
                 }
                 argReg = "%arg_" + str(pidx - 1)
                 pt = inN.tlist[pidx]
-                if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
+                ftBase = cg.stripOpt(cg.tc.stripFrozen(ft))
+                if !cg.isOptPrim(ft) && ftBase == "bool" {
                     cg.funcs.append("  %fb_" + str(si) + " = zext i1 " + argReg + " to i8\n")
                     cg.funcs.append("  store i8 %fb_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
                 } else if cg.isWasmArenaCls(ft) {
                     cg.funcs.append("  %fa32_" + str(si) + " = trunc i64 " + argReg + " to i32\n")
                     cg.funcs.append("  %fap_" + str(si) + " = inttoptr i32 %fa32_" + str(si) + " to ptr\n")
                     cg.funcs.append("  store ptr %fap_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
-                } else if ft == "float" && pt == "int" {
-                    cg.funcs.append("  %ff_" + str(si) + " = sitofp i64 " + argReg + " to double\n")
+                } else if upIsFloatType(ftBase) && upIsIntType(cg.stripOpt(cg.tc.stripFrozen(pt))) {
+                    cvtOp = upIsUnsigned64(cg.stripOpt(cg.tc.stripFrozen(pt))) ? "uitofp" : "sitofp"
+                    cg.funcs.append("  %ff_" + str(si) + " = " + cvtOp + " i64 " + argReg + " to double\n")
                     cg.funcs.append("  store double %ff_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
                 } else if cg.isHeapHandle(ft) {
                     cg.funcs.append("  call void @up_promote(i64 " + argReg + ", i32 %sc)\n")
                     cg.funcs.append("  store i64 " + argReg + ", ptr " + fp + ", !tbaa !16\n")
-                } else if cg.stripOpt(ft) == "str" {
+                } else if ftBase == "str" {
                     cg.funcs.append("  %fs_" + str(si) + " = call ptr @up_str_overwrite(ptr null, ptr " + argReg + ", i32 %sc, i1 0)\n")
                     cg.funcs.append("  store ptr %fs_" + str(si) + ", ptr " + fp + ", !tbaa !16\n")
                 } else {
                     ltFt = cg.llvmTy(ft)
-                    alFt = ltFt.startsWith("<") ? ", align 8" : ""
+                    alFt = cgAlignAttr(ltFt)
                     cg.funcs.append("  store " + ltFt + " " + argReg + ", ptr " + fp + alFt + ", !tbaa !16\n")
                 }
             }
@@ -1254,7 +1257,7 @@ entry:
                 } else if !cg.tc.isFixedArray(fb) && !cg.tc.cStructs.has(fb) {
                     cg.funcs.append("  store " + cg.cStorageTy(ft) + " %arg_" + str(j) + ", ptr %fp_" + str(j) + "\n")
                 }
-            } else if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
+            } else if !cg.isOptPrim(ft) && cg.stripOpt(cg.tc.stripFrozen(ft)) == "bool" {
                 cg.funcs.append("  %fb_" + str(j) + " = zext i1 %arg_" + str(j) + " to i8\n")
                 cg.funcs.append("  store i8 %fb_" + str(j) + ", ptr %fp_" + str(j) + "\n")
             } else if cg.isWasmArenaCls(ft) {
@@ -1262,10 +1265,11 @@ entry:
                 cg.funcs.append("  %fap_" + str(j) + " = inttoptr i32 %fa32_" + str(j) + " to ptr\n")
                 cg.funcs.append("  store ptr %fap_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
             } else {
+                ftCtorB = cg.stripOpt(cg.tc.stripFrozen(ft))
                 if !isArena {
                     if cg.isHeapHandle(ft) {
                         cg.funcs.append("  call void @up_promote(i64 %arg_" + str(j) + ", i32 %sc)\n")
-                    } else if cg.stripOpt(ft) == "str" {
+                    } else if ftCtorB == "str" {
                         cg.funcs.append("  %fs_" + str(j) + " = call ptr @up_str_overwrite(ptr null, ptr %arg_" + str(j) + ", i32 %sc, i1 0)\n")
                     } else if cgrUnionHasManaged(cg, ft) {
                         uPartsC = cg.tc.unionParts(cg.stripOpt(cg.tc.stripFrozen(ft)))
@@ -1291,11 +1295,11 @@ entry:
                         }
                     }
                 }
-                if !isArena && cg.stripOpt(ft) == "str" {
+                if !isArena && ftCtorB == "str" {
                     cg.funcs.append("  store ptr %fs_" + str(j) + ", ptr %fp_" + str(j) + ", !tbaa !16\n")
                 } else {
                     ltFt2 = cg.llvmTy(ft)
-                    alFt2 = ltFt2.startsWith("<") ? ", align 8" : ""
+                    alFt2 = (ltFt2.startsWith("<") || ltFt2.startsWith("{ i8, <")) ? ", align 8" : ""
                     cg.funcs.append("  store " + ltFt2 + " %arg_" + str(j) + ", ptr %fp_" + str(j) + alFt2 + ", !tbaa !16\n")
                 }
             }
@@ -1455,7 +1459,7 @@ func cgrBoxMutParam(cg: Codegen, pn: str, pt: str, pvalIn: str, line: int) -> ni
     if isMultiP {
         esP = 16
         ptB = cg.stripOpt(pt)
-        if upIsSimdType(ptB) { esP = cgReflectSizeOfType(cg.tc, ptB) }
+        if upIsSimdType(ptB) { esP = cgtElemStride(cg, pt) }
         if cg.tc.isTaggedUnion(pt) {
             tkPtrP = cg.internStr(cgtTaggedUnionKindsStr(cg, pt))
             cg.emit(chP + " = call i64 @up_list_new_tagged(i32 " + scP + ", i64 1, ptr " + tkPtrP + ", i32 " + str(line) + ", i32 1)")
@@ -1465,7 +1469,7 @@ func cgrBoxMutParam(cg: Codegen, pn: str, pt: str, pvalIn: str, line: int) -> ni
         }
         epP = cg.nextTmp()
         cg.emit(epP + " = call ptr @up_list_elem_ptr(i64 " + chP + ", i64 0, i32 " + str(line) + ", i32 1)")
-        alP = eltP.startsWith("<") ? ", align 8" : ""
+        alP = cgAlignAttr(eltP)
         cg.emit("store " + eltP + " " + pvalIn + ", ptr " + epP + alP)
     } else {
         ekP = cg.elemKind(pt)
@@ -1620,25 +1624,34 @@ func cgrEmitFunc(cg: Codegen, fid: int) {
                 cg.emit(gepI + " = getelementptr inbounds %struct." + initClsN + ", ptr " + thisPay + ", i32 0, i32 " + str(fi))
                 rvI = cg.emitExpr(defEid)
                 rtI = cg.lastType
-                if ftI == "float" && rtI == "int" { rvI = cg.coerceFloat(rvI, rtI) }
+                ftIB = cg.stripOpt(cg.tc.stripFrozen(ftI))
+                if upIsFloatType(ftIB) && !cg.isOptPrim(ftI) && upIsIntType(cg.stripOpt(cg.tc.stripFrozen(rtI))) { rvI = cg.coerceFloat(rvI, rtI) }
                 if cg.isHeapHandle(ftI) {
                     oscI = cg.nextTmp()
                     cg.emit(oscI + " = call i32 @up_handle_owner_scope(i64 " + thisObj + ")")
                     cg.emit("call void @up_overwrite(i64 0, i64 " + rvI + ", i32 " + oscI + ")")
                     cg.emit("store i64 " + rvI + ", ptr " + gepI)
-                } else if cg.stripOpt(ftI) == "str" {
+                } else if ftIB == "str" {
                     oscI = cg.nextTmp()
                     cg.emit(oscI + " = call i32 @up_handle_owner_scope(i64 " + thisObj + ")")
                     rvS = cg.nextTmp()
                     cg.emit(rvS + " = call ptr @up_str_overwrite(ptr null, ptr " + rvI + ", i32 " + oscI + ", i1 1)")
                     cg.emit("store ptr " + rvS + ", ptr " + gepI)
-                } else if !cg.isOptPrim(ftI) && cg.stripOpt(ftI) == "bool" {
+                } else if cg.tc.isTaggedUnion(ftI) {
+                    oscI = cg.nextTmp()
+                    cg.emit(oscI + " = call i32 @up_handle_owner_scope(i64 " + thisObj + ")")
+                    rvI = cg.coerceToType(rvI, rtI, ftI)
+                    cgtPromoteTaggedUnionPayload(cg, rvI, ftI, oscI)
+                    cg.emit("store " + cg.llvmTy(ftI) + " " + rvI + ", ptr " + gepI)
+                } else if !cg.isOptPrim(ftI) && ftIB == "bool" {
                     b8I = cg.nextTmp()
                     cg.emit(b8I + " = zext i1 " + rvI + " to i8")
                     cg.emit("store i8 " + b8I + ", ptr " + gepI)
                 } else {
                     rvI = cg.coerceToType(rvI, rtI, ftI)
-                    cg.emit("store " + cg.llvmTy(ftI) + " " + rvI + ", ptr " + gepI)
+                    ltDefI = cg.llvmTy(ftI)
+                    alDefI = (ltDefI.startsWith("<") || ltDefI.startsWith("{ i8, <")) ? ", align 8" : ""
+                    cg.emit("store " + ltDefI + " " + rvI + ", ptr " + gepI + alDefI)
                 }
             }
         }
@@ -1750,12 +1763,12 @@ func cgrEmitFlatClassInit(cg: Codegen, cname: str)  -> nil {
         for f in range(len(cn.tlist)) {
             ft = cn.tlist[f]
             cg.funcs.append("  %fp_" + str(f) + " = getelementptr inbounds %struct." + cname + ", ptr %p0, i32 0, i32 " + str(f) + "\n")
-            if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
+            if !cg.isOptPrim(ft) && cg.stripOpt(cg.tc.stripFrozen(ft)) == "bool" {
                 cg.funcs.append("  %fb_" + str(f) + " = zext i1 %a" + str(f) + " to i8\n")
                 cg.funcs.append("  store i8 %fb_" + str(f) + ", ptr %fp_" + str(f) + "\n")
             } else {
                 ltFt3 = cg.llvmTy(ft)
-                alFt3 = ltFt3.startsWith("<") ? ", align 8" : ""
+                alFt3 = cgAlignAttr(ltFt3)
                 cg.funcs.append("  store " + ltFt3 + " %a" + str(f) + ", ptr %fp_" + str(f) + alFt3 + "\n")
             }
         }
@@ -2118,11 +2131,11 @@ func cgrEmitLambdaDef(cg: Codegen, nid: int) {
             } else {
                 lt = cg.llvmTy(cty)
                 val = ""
-                if lt == "{ i8, i64 }" || lt == "%UpSpan" || lt.startsWith("<") {
+                if lt == "{ i8, i64 }" || lt == "%UpSpan" || cgIsSimdLlvmTy(lt) {
                     epU = cg.nextTmp()
                     val = cg.nextTmp()
                     cg.emit(epU + " = call ptr @up_list_elem_ptr(i64 " + raw64 + ", i64 0, i32 " + str(nd.line) + ", i32 1)")
-                    alU = lt.startsWith("<") ? ", align 8" : ""
+                    alU = cgAlignAttr(lt)
                     cg.emit(val + " = load " + lt + ", ptr " + epU + alU)
                 } else {
                     val = cg.fromI64(raw64, cty)
@@ -2416,6 +2429,10 @@ func cgrEmitCExternFunc(cg: Codegen, fid: int) {
             cg.emit(tSmall + " = trunc i64 " + pReg + " to " + bits)
             cv = cg.nextTmp()
             cg.emit(cv + " = zext " + bits + " " + tSmall + " to i32")
+            ct = "i32"
+        } else if isVar && i >= fixedN && pt == "bool" {
+            cv = cg.nextTmp()
+            cg.emit(cv + " = zext i1 " + pReg + " to i32")
             ct = "i32"
         } else if isVar && i >= fixedN && pt == "float32" {
             ct = "double"

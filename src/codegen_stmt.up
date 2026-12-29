@@ -5,9 +5,41 @@ import TokKind from token
 import Node, NodeKind from ast
 import Codegen from codegen
 import upCanonBuiltin, upIsIntType, upIsUnsigned64, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
-import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgIsSimdLlvmTy, cgAlignAttr, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 import cgtElemStride, cgtTaggedUnionKindsStr, cgtPromoteTaggedUnionPayload, cgtUnboxSideResult from codegen_types
 import cggIsBuiltinCloseable, cggEmitCloseCall from codegen_generics
+
+func cgsResolveTargetType(cg: Codegen, nid: int) -> str {
+    if nid < 0 || nid >= len(cg.p.nodes) { return "" }
+    nd = cg.p.nodes[nid]
+    if nd.kind == NodeKind.Ident {
+        if cg.isVarActive(nd.s1) { return cg.varTypes[nd.s1] }
+        if cg.tc.globalTypes.has(nd.s1) { return cg.tc.globalTypes[nd.s1] }
+        return ""
+    }
+    if nd.kind == NodeKind.Field {
+        ot = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cgsResolveTargetType(cg, nd.a))))
+        if ot != "" && cg.tc.clsIds.has(ot) { return cg.fieldTy(ot, nd.s1) }
+        return ""
+    }
+    if nd.kind == NodeKind.Index {
+        ct = cg.stripOpt(cg.tc.stripFrozen(cgsResolveTargetType(cg, nd.a)))
+        if ct.startsWith("Span<") { return ct.slice(5, len(ct) - 1) }
+        if ct.startsWith("List<") || ct.startsWith("Array[") { return cg.listElemTy(ct) }
+        return ""
+    }
+    if nd.kind == NodeKind.Call {
+        if cg.tc.fnRets.has(nd.s1) { return cg.tc.fnRets[nd.s1] }
+        if cg.tc.clsIds.has(nd.s1) { return nd.s1 }
+        return ""
+    }
+    if nd.kind == NodeKind.MethodCall {
+        otM = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cgsResolveTargetType(cg, nd.a))))
+        if otM != "" && cg.tc.fnRets.has(otM + "__" + nd.s1) { return cg.tc.fnRets[otM + "__" + nd.s1] }
+        return ""
+    }
+    return ""
+}
 
 func cgsEmitVarAssignFast(cg: Codegen, n: Node) -> bool {
     if !cg.isVarActive(n.s1) && cg.tc.globalTypes.has(n.s1) { return false }
@@ -314,7 +346,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
             if isMultiC {
                 esC = 16
                 vtB = cg.stripOpt(vt)
-                if upIsSimdType(vtB) { esC = cgReflectSizeOfType(cg.tc, vtB) }
+                if upIsSimdType(vtB) { esC = cgtElemStride(cg, vt) }
                 if cg.tc.isTaggedUnion(vt) {
                     tkPtrC = cg.internStr(cgtTaggedUnionKindsStr(cg, vt))
                     cg.emit(ch + " = call i64 @up_list_new_tagged(i32 " + scCell + ", i64 1, ptr " + tkPtrC + ", i32 " + str(n.line) + ", i32 1)")
@@ -326,7 +358,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
                 if cg.tc.isTaggedUnion(vt) {
                     cgtPromoteTaggedUnionPayload(cg, rv, vt, scCell)
                 }
-                alC1 = eltC.startsWith("<") ? ", align 8" : ""
+                alC1 = cgAlignAttr(eltC)
                 cg.emit("store " + eltC + " " + rv + ", ptr " + epC + alC1)
             } else {
                 cellCnt = "1"
@@ -386,7 +418,7 @@ func cgsEmitVarAssignNormal(cg: Codegen, n: Node) -> nil {
                     cg.emit(oscU2 + " = call i32 @up_handle_owner_scope(i64 " + ch + ")")
                     cgtPromoteTaggedUnionPayload(cg, rv, vtC, oscU2)
                 }
-                alC2 = eltC2.startsWith("<") ? ", align 8" : ""
+                alC2 = cgAlignAttr(eltC2)
                 cg.emit("store " + eltC2 + " " + rv + ", ptr " + epC + alC2)
                 return
             }
@@ -674,7 +706,7 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 cg.emit(oldv + " = load i64, ptr " + gep + ", " + ftb)
                 cg.emit("call void @up_overwrite(i64 " + oldv + ", i64 " + rv + ", i32 " + osc + ")")
                 cg.emit("store i64 " + rv + ", ptr " + gep + ", " + ftb)
-            } else if cg.stripOpt(ft) == "str" {
+            } else if cg.stripOpt(cg.tc.stripFrozen(ft)) == "str" {
                 rshF = cg.strRhsNeedsClone(n.b)
                 osc = cg.nextTmp()
                 cg.emit(osc + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
@@ -683,7 +715,7 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 rvF = cg.nextTmp()
                 cg.emit(rvF + " = call ptr @up_str_overwrite(ptr " + oldStrF + ", ptr " + rv + ", i32 " + osc + ", i1 " + rshF + ")")
                 cg.emit("store ptr " + rvF + ", ptr " + gep + ", " + ftb)
-            } else if !cg.isOptPrim(ft) && cg.stripOpt(ft) == "bool" {
+            } else if !cg.isOptPrim(ft) && cg.stripOpt(cg.tc.stripFrozen(ft)) == "bool" {
                 b8 = cg.nextTmp()
                 cg.emit(b8 + " = zext i1 " + rv + " to i8")
                 cg.emit("store i8 " + b8 + ", ptr " + gep + ", " + ftb)
@@ -703,7 +735,9 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 cg.emit("store " + cg.llvmTy(ft) + " " + rv + ", ptr " + gep + ", " + ftb)
             } else {
                 rv = cg.coerceToType(rv, rt, ft)
-                cg.emit("store " + cg.llvmTy(ft) + " " + rv + ", ptr " + gep + ", " + ftb)
+                ltFA = cg.llvmTy(ft)
+                alFA = (ltFA.startsWith("<") || ltFA.startsWith("{ i8, <")) ? ", align 8" : ""
+                cg.emit("store " + ltFA + " " + rv + ", ptr " + gep + alFA + ", " + ftb)
             }
         } else {
             if cg.tc.cStructs.has(ot) {
@@ -714,25 +748,82 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 cv = cg.emitToCStorage(nv, ft, ft)
                 cg.emit("store " + cg.cStorageTy(ft) + " " + cv + ", ptr " + gep + ", " + ftb)
             } else {
+                ltFC = cg.llvmTy(ft)
+                alFC = (ltFC.startsWith("<") || ltFC.startsWith("{ i8, <")) ? ", align 8" : ""
                 cur = cg.nextTmp()
-                cg.emit(cur + " = load " + cg.llvmTy(ft) + ", ptr " + gep + ", " + ftb)
+                cg.emit(cur + " = load " + ltFC + ", ptr " + gep + alFC + ", " + ftb)
                 nv = cgsEmitCompoundTyped(cg, n.i1, ft, cur, rv, rt)
-                if cg.stripOpt(ft) == "str" {
+                if cg.stripOpt(cg.tc.stripFrozen(ft)) == "str" {
                     oscC = cg.nextTmp()
                     cg.emit(oscC + " = call i32 @up_handle_owner_scope(i64 " + obj + ")")
                     nvF = cg.nextTmp()
                     cg.emit(nvF + " = call ptr @up_str_overwrite(ptr " + cur + ", ptr " + nv + ", i32 " + oscC + ", i1 0)")
                     nv = nvF
                 }
-                cg.emit("store " + cg.llvmTy(ft) + " " + nv + ", ptr " + gep + ", " + ftb)
+                cg.emit("store " + ltFC + " " + nv + ", ptr " + gep + alFC + ", " + ftb)
             }
         }
         return true
     }
     # Index assignment `cont[idx] = val`
     if n.kind == NodeKind.IndexAssign {
-        cont = cg.emitExpr(n.a)
-        ct = cg.lastType
+        an = cg.p.nodes[n.a]
+        simdPtr = ""
+        cont = ""
+        ct = ""
+        if an.kind == NodeKind.Field || an.kind == NodeKind.Index {
+            tHint = cgsResolveTargetType(cg, n.a)
+            if upIsSimdType(cg.stripOpt(cg.tc.stripFrozen(tHint))) {
+                if an.kind == NodeKind.Field {
+                    objF = cg.emitExpr(an.a)
+                    clsF = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cg.lastType)))
+                    tidF = cg.tc.clsIds[clsF]
+                    fidxF = cg.fieldIdx(clsF, an.s1)
+                    ct = cg.fieldTy(clsF, an.s1)
+                    payF = cg.nextTmp()
+                    simdPtr = cg.nextTmp()
+                    cg.emit(payF + " = call ptr " + cg.derefFn(clsF) + "(i64 " + objF + ", i32 " + str(tidF) + ", i32 " + str(n.line) + ", i32 1)")
+                    cg.emit(simdPtr + " = getelementptr %struct." + clsF + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                } else {
+                    outL = cg.emitExpr(an.a)
+                    outCt = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+                    outI = cg.emitExpr(an.b)
+                    if outCt.startsWith("Span<") {
+                        ct = outCt.slice(5, len(outCt) - 1)
+                        esSpT = cgtElemStride(cg, ct)
+                        simdPtr = cg.nextTmp()
+                        cg.emit(simdPtr + " = call ptr @up_span_elem_ptr(%UpSpan " + outL + ", i64 " + outI + ", i64 " + str(esSpT) + ", i32 " + str(n.line) + ", i32 1)")
+                    } else {
+                        ct = cg.listElemTy(outCt)
+                        simdPtr = cg.nextTmp()
+                        cg.emit(simdPtr + " = call ptr @up_list_elem_ptr(i64 " + outL + ", i64 " + outI + ", i32 " + str(n.line) + ", i32 1)")
+                    }
+                }
+                ctLlvmLoad = cg.llvmTy(ct)
+                if ctLlvmLoad.startsWith("{ i8, <") {
+                    optLoadS = cg.nextTmp()
+                    cg.emit(optLoadS + " = load " + ctLlvmLoad + ", ptr " + simdPtr + ", align 8")
+                    nnLoadS = cg.emitIsNonNil(optLoadS, ctLlvmLoad)
+                    lLnOk = cg.nextLbl("simdl_ok")
+                    lLnNil = cg.nextLbl("simdl_nil")
+                    cg.emit("br i1 " + nnLoadS + ", label %" + lLnOk + ", label %" + lLnNil)
+                    cg.body.append(lLnNil + ":\n")
+                    nilSymL = cg.internStr("E_NIL: cannot assign lane of nil Simd")
+                    cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + nilSymL + ", i32 " + str(n.line) + ", i32 1)")
+                    if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+                    cg.body.append(lLnOk + ":\n")
+                    cont = cg.nextTmp()
+                    cg.emit(cont + " = extractvalue " + ctLlvmLoad + " " + optLoadS + ", 1")
+                } else {
+                    cont = cg.nextTmp()
+                    cg.emit(cont + " = load " + ctLlvmLoad + ", ptr " + simdPtr + ", align 8")
+                }
+            }
+        }
+        if simdPtr == "" {
+            cont = cg.emitExpr(n.a)
+            ct = cg.lastType
+        }
         idx = cg.emitExpr(n.b)
         kt = cg.lastType
         val = cg.emitExpr(n.c)
@@ -766,6 +857,127 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 wv = cg.emitCompound(n.i1, "int", cur, val)
             }
             cg.emit("call i64 @up_bytebuf_set(i64 " + cont + ", i64 " + idx + ", i64 " + wv + ")")
+        } else if upIsSimdType(cg.stripOpt(cg.tc.stripFrozen(ct))) {
+            sC = upCanonSimdType(cg.stripOpt(cg.tc.stripFrozen(ct)))
+            lanes = upSimdLanes(sC)
+            vtyS = cg.llvmTy(sC)
+            pfxS = cg.simdLlvmPrefix(sC)
+            isIntS = upSimdIsInt(sC)
+            oob = cg.nextTmp()
+            lOk = cg.nextLbl("simda_ok")
+            lBad = cg.nextLbl("simda_oob")
+            cg.emit(oob + " = icmp uge i64 " + idx + ", " + str(lanes))
+            cg.emit("br i1 " + oob + ", label %" + lBad + ", label %" + lOk)
+            cg.body.append(lBad + ":\n")
+            emSym = cg.internStr("E_BOUNDS: Simd lane index out of range")
+            cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + emSym + ", i32 " + str(n.line) + ", i32 1)")
+            if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+            cg.body.append(lOk + ":\n")
+            vBase = cg.stripOpt(cg.tc.stripFrozen(vt))
+            valAdj = (!isIntS && !upIsFloatType(vBase)) ? cg.coerceFloat(val, vt) : val
+            ctLlvmS = cg.llvmTy(ct)
+            contVecS = cont
+            if simdPtr == "" && ctLlvmS.startsWith("{ i8, <") {
+                nnSimdA = cg.emitIsNonNil(cont, ctLlvmS)
+                lSaOk = cg.nextLbl("simda_nn")
+                lSaNil = cg.nextLbl("simda_nil")
+                cg.emit("br i1 " + nnSimdA + ", label %" + lSaOk + ", label %" + lSaNil)
+                cg.body.append(lSaNil + ":\n")
+                nilSymA = cg.internStr("E_NIL: cannot assign lane of nil Simd")
+                cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + nilSymA + ", i32 " + str(n.line) + ", i32 1)")
+                if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+                cg.body.append(lSaOk + ":\n")
+                contVecS = cg.nextTmp()
+                cg.emit(contVecS + " = extractvalue " + ctLlvmS + " " + cont + ", 1")
+            }
+            wv = valAdj
+            if n.i1 != TokKind.Assign {
+                curL = cg.nextTmp()
+                if isIntS {
+                    cg.emit(curL + " = call i64 @" + pfxS + "lane(" + vtyS + " " + contVecS + ", i64 " + idx + ")")
+                    wv = cg.emitCompound(n.i1, "int", curL, valAdj)
+                } else {
+                    cg.emit(curL + " = call double @" + pfxS + "lane(" + vtyS + " " + contVecS + ", i64 " + idx + ")")
+                    wv = cg.emitCompound(n.i1, "float", curL, valAdj)
+                }
+            }
+            elLlvm = "double"
+            sv = wv
+            if sC == "Simd<f32,4>" || sC == "Simd<f32,8>" {
+                elLlvm = "float"
+                sv = cg.nextTmp()
+                cg.emit(sv + " = fptrunc double " + wv + " to float")
+            } else if sC == "Simd<i32,4>" {
+                elLlvm = "i32"
+                sv = cg.nextTmp()
+                cg.emit(sv + " = trunc i64 " + wv + " to i32")
+            } else if sC == "Simd<i64,4>" {
+                elLlvm = "i64"
+            }
+            i32Idx = cg.nextTmp()
+            cg.emit(i32Idx + " = trunc i64 " + idx + " to i32")
+            upd = cg.nextTmp()
+            cg.emit(upd + " = insertelement " + vtyS + " " + contVecS + ", " + elLlvm + " " + sv + ", i32 " + i32Idx)
+            storeValS = upd
+            storeTyS = vtyS
+            if ctLlvmS.startsWith("{ i8, <") {
+                p1S = cg.nextTmp()
+                p2S = cg.nextTmp()
+                cg.emit(p1S + " = insertvalue " + ctLlvmS + " poison, i8 1, 0")
+                cg.emit(p2S + " = insertvalue " + ctLlvmS + " " + p1S + ", " + vtyS + " " + upd + ", 1")
+                storeValS = p2S
+                storeTyS = ctLlvmS
+            }
+            if simdPtr != "" {
+                cg.emit("store " + storeTyS + " " + storeValS + ", ptr " + simdPtr + ", align 8")
+            } else if an.kind == NodeKind.Ident {
+                if cg.isVarActive(an.s1) {
+                    if cg.varCellHandles.has(an.s1) {
+                        chS = cg.nextTmp()
+                        epCS = cg.nextTmp()
+                        cg.emit(chS + " = load i64, ptr " + cg.varCellHandles[an.s1])
+                        cg.emit(epCS + " = call ptr @up_list_elem_ptr(i64 " + chS + ", i64 0, i32 " + str(n.line) + ", i32 1)")
+                        cg.emit("store " + storeTyS + " " + storeValS + ", ptr " + epCS + ", align 8")
+                    } else {
+                        cg.emit("store " + storeTyS + " " + storeValS + ", ptr " + cg.varPtrs[an.s1] + ", align 8")
+                        if cg.isVarNarrowed(an.s1) && cg.narrowBaseTy.has(an.s1) && cg.narrowBasePtr.has(an.s1) {
+                            nbLtS = cg.llvmTy(cg.narrowBaseTy[an.s1])
+                            if nbLtS.startsWith("{ i8, <") {
+                                bp1S = cg.nextTmp()
+                                bp2S = cg.nextTmp()
+                                cg.emit(bp1S + " = insertvalue " + nbLtS + " poison, i8 1, 0")
+                                cg.emit(bp2S + " = insertvalue " + nbLtS + " " + bp1S + ", " + vtyS + " " + upd + ", 1")
+                                cg.emit("store " + nbLtS + " " + bp2S + ", ptr " + cg.narrowBasePtr[an.s1] + ", align 8")
+                            }
+                        }
+                    }
+                } else if cg.tc.globalTypes.has(an.s1) {
+                    cg.emit("store " + storeTyS + " " + storeValS + ", ptr @__up_g_" + an.s1 + ", align 8")
+                }
+            } else if an.kind == NodeKind.Field {
+                objF = cg.emitExpr(an.a)
+                clsF = cg.tc.resolveCls(cg.stripOpt(cg.tc.stripFrozen(cg.lastType)))
+                tidF = cg.tc.clsIds[clsF]
+                fidxF = cg.fieldIdx(clsF, an.s1)
+                payF = cg.nextTmp()
+                gepF = cg.nextTmp()
+                cg.emit(payF + " = call ptr " + cg.derefFn(clsF) + "(i64 " + objF + ", i32 " + str(tidF) + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit(gepF + " = getelementptr %struct." + clsF + ", ptr " + payF + ", i32 0, i32 " + str(fidxF))
+                cg.emit("store " + storeTyS + " " + storeValS + ", ptr " + gepF + ", align 8")
+            } else if an.kind == NodeKind.Index {
+                outL = cg.emitExpr(an.a)
+                outCt2 = cg.stripOpt(cg.tc.stripFrozen(cg.lastType))
+                outI = cg.emitExpr(an.b)
+                epO = cg.nextTmp()
+                if outCt2.startsWith("Span<") {
+                    esSp2 = cgtElemStride(cg, ct)
+                    cg.emit(epO + " = call ptr @up_span_elem_ptr(%UpSpan " + outL + ", i64 " + outI + ", i64 " + str(esSp2) + ", i32 " + str(n.line) + ", i32 1)")
+                    cg.emit("store " + storeTyS + " " + storeValS + ", ptr " + epO + ", align 8")
+                } else if outCt2.startsWith("List<") || outCt2.startsWith("Array[") {
+                    cg.emit(epO + " = call ptr @up_list_elem_ptr(i64 " + outL + ", i64 " + outI + ", i32 " + str(n.line) + ", i32 1)")
+                    cg.emit("store " + storeTyS + " " + storeValS + ", ptr " + epO + ", align 8")
+                }
+            }
         } else if ct.startsWith("Map<") {
             k64 = cg.toI64(idx, kt)
             mkt = cg.tc.mapKeyType(ct)
@@ -814,7 +1026,28 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                 if n.i1 != TokKind.Assign && upIsSimdType(cg.stripOpt(et)) {
                     curW = cg.nextTmp()
                     cg.emit(curW + " = load " + eltA + ", ptr " + epW + ", align 8")
-                    avW = cgsEmitCompoundTyped(cg, n.i1, cg.stripOpt(et), curW, val, vt)
+                    if eltA.startsWith("{ i8, <") {
+                        nnW = cg.emitIsNonNil(curW, eltA)
+                        lWOk = cg.nextLbl("lsimd_ok")
+                        lWNil = cg.nextLbl("lsimd_nil")
+                        cg.emit("br i1 " + nnW + ", label %" + lWOk + ", label %" + lWNil)
+                        cg.body.append(lWNil + ":\n")
+                        nilSymW = cg.internStr("E_NIL: compound assign on nil Simd element")
+                        cg.emit("call void @up_throw_code_msg(i64 -1, ptr " + nilSymW + ", i32 " + str(n.line) + ", i32 1)")
+                        if cg.wasmMode { cg.emitWasmUnwindReturn() } else { cg.emit("unreachable") }
+                        cg.body.append(lWOk + ":\n")
+                        curVecW = cg.nextTmp()
+                        cg.emit(curVecW + " = extractvalue " + eltA + " " + curW + ", 1")
+                        rhsVecW = cg.coerceToType(val, vt, cg.stripOpt(et))
+                        updVecW = cgsEmitCompoundTyped(cg, n.i1, cg.stripOpt(et), curVecW, rhsVecW, cg.stripOpt(vt))
+                        p1W = cg.nextTmp()
+                        p2W = cg.nextTmp()
+                        cg.emit(p1W + " = insertvalue " + eltA + " poison, i8 1, 0")
+                        cg.emit(p2W + " = insertvalue " + eltA + " " + p1W + ", " + cg.llvmTy(cg.stripOpt(et)) + " " + updVecW + ", 1")
+                        avW = p2W
+                    } else {
+                        avW = cgsEmitCompoundTyped(cg, n.i1, cg.stripOpt(et), curW, val, vt)
+                    }
                 } else if cg.tc.isTaggedUnion(et) {
                     if cg.stripOpt(vt) != cg.stripOpt(et) {
                         vtNorm = cg.tc.normalizeEnumType(cg.stripOpt(vt))
@@ -835,13 +1068,13 @@ func cgsEmitFieldIndexAssign(cg: Codegen, n: Node) -> bool {
                         cg.emit(lscU + " = call i32 @up_handle_owner_scope(i64 " + cont + ")")
                         cgtPromoteTaggedUnionPayload(cg, avW, et, lscU)
                     }
-                } else if cg.isOptPrim(et) {
+                } else {
                     avW = cg.coerceToType(val, vt, et)
                 }
                 if cg.tc.isTaggedUnion(et) || cg.isOptPrim(et) {
                     cg.emit("call ptr @memset(ptr " + epW + ", i32 0, i64 16)")
                 }
-                alW = eltA.startsWith("<") ? ", align 8" : ""
+                alW = cgAlignAttr(eltA)
                 cg.emit("store " + eltA + " " + avW + ", ptr " + epW + alW)
                 return true
             }
@@ -1844,7 +2077,7 @@ func cgsEmitForGenericLoop(
             cg.emit("br i1 " + empS + ", label %" + le + ", label %" + lSideGo)
             cg.body.append(lSideGo + ":\n")
             cg.terminated = false
-            alSide = eltSide.startsWith("<") ? ", align 8" : ""
+            alSide = cgAlignAttr(eltSide)
             cg.emit("store " + eltSide + " " + evSide + ", ptr " + forValTmp + alSide)
         } else {
             eltL = cg.llvmTy(iterElemT)
@@ -1852,8 +2085,9 @@ func cgsEmitForGenericLoop(
                 ep = cg.nextTmp()
                 cg.emit(ep + " = call ptr @up_list_elem_ptr(i64 " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
                 ev = cg.nextTmp()
-                cg.emit(ev + " = load " + eltL + ", ptr " + ep)
-                cg.emit("store " + eltL + " " + ev + ", ptr " + forValTmp)
+                alL = cgAlignAttr(eltL)
+                cg.emit(ev + " = load " + eltL + ", ptr " + ep + alL)
+                cg.emit("store " + eltL + " " + ev + ", ptr " + forValTmp + alL)
             } else {
                 ep = cg.nextTmp()
                 cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + iterList + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 " + str(n.col) + ")")
@@ -2495,14 +2729,14 @@ func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
                         ch = cg.nextTmp()
                         cg.emit(ch + " = load i64, ptr " + cg.varCellHandles[vname])
                         epC = cg.nextTmp()
-                        if ltC == "{ i8, i64 }" || ltC == "%UpSpan" || ltC.startsWith("<") {
+                        if ltC == "{ i8, i64 }" || ltC == "%UpSpan" || cgIsSimdLlvmTy(ltC) {
                             cg.emit(epC + " = call ptr @up_list_elem_ptr(i64 " + ch + ", i64 0, i32 " + str(n.line) + ", i32 1)")
                             if cg.tc.isTaggedUnion(vtC) {
                                 oscU3 = cg.nextTmp()
                                 cg.emit(oscU3 + " = call i32 @up_handle_owner_scope(i64 " + ch + ")")
                                 cgtPromoteTaggedUnionPayload(cg, valC, vtC, oscU3)
                             }
-                            alM1 = ltC.startsWith("<") ? ", align 8" : ""
+                            alM1 = cgAlignAttr(ltC)
                             cg.emit("store " + ltC + " " + valC + ", ptr " + epC + alM1)
                         } else {
                             cg.emit(epC + " = call ptr @up_list_elem_ptr_8(i64 " + ch + ", i64 0, i32 " + str(n.line) + ", i32 1)")
@@ -2533,9 +2767,8 @@ func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
                         scCellN = cg.curScope
                         if scCellN == "" { scCellN = "0" }
                         ltN = cg.llvmTy(et)
-                        if ltN == "{ i8, i64 }" || ltN == "%UpSpan" || ltN.startsWith("<") {
-                            eszN = "16"
-                            if ltN.startsWith("<") && !ltN.startsWith("<4 x float>") && !ltN.startsWith("<4 x i32>") { eszN = "32" }
+                        if ltN == "{ i8, i64 }" || ltN == "%UpSpan" || cgIsSimdLlvmTy(ltN) {
+                            eszN = str(cgtElemStride(cg, et))
                             if cg.tc.isTaggedUnion(et) {
                                 tkPtrN = cg.internStr(cgtTaggedUnionKindsStr(cg, et))
                                 cg.emit(chN + " = call i64 @up_list_new_tagged(i32 " + scCellN + ", i64 1, ptr " + tkPtrN + ", i32 " + str(n.line) + ", i32 1)")
@@ -2547,7 +2780,7 @@ func cgsEmitMultiOutWithStmt(cg: Codegen, n: Node) -> nil {
                             if cg.tc.isTaggedUnion(et) {
                                 cgtPromoteTaggedUnionPayload(cg, val, et, scCellN)
                             }
-                            alM2 = ltN.startsWith("<") ? ", align 8" : ""
+                            alM2 = cgAlignAttr(ltN)
                             cg.emit("store " + ltN + " " + val + ", ptr " + epN + alM2)
                         } else {
                             ekN = cg.elemKind(et)
@@ -2648,7 +2881,7 @@ func cgsEmitOutWithStmt(cg: Codegen, n: Node) -> nil {
         if n.s1 != "" {
             cg.bindVar(n.s1, ap, rt, wSc)
         }
-        isBuiltinClose = cggIsBuiltinCloseable(baseRt)
+        isBuiltinClose = !cg.tc.clsIds.has(baseRt) && cggIsBuiltinCloseable(baseRt)
         closeKeyW = ""
         if !isBuiltinClose && cg.tc.clsIds.has(baseRt) {
             closeKeyW = cg.tc.findClassMethodKey(baseRt, "close")
@@ -2725,7 +2958,7 @@ func cgsBoxForLoopVar(cg: Codegen, vname: str, vt: str, srcAlloca: str, cellAllo
     if isMultiC {
         esC = 16
         vtB = cg.stripOpt(vt)
-        if upIsSimdType(vtB) { esC = cgReflectSizeOfType(cg.tc, vtB) }
+        if upIsSimdType(vtB) { esC = cgtElemStride(cg, vt) }
         if cg.tc.isTaggedUnion(vt) {
             tkPtrC = cg.internStr(cgtTaggedUnionKindsStr(cg, vt))
             cg.emit(ch + " = call i64 @up_list_new_tagged(i32 " + scCell + ", i64 1, ptr " + tkPtrC + ", i32 " + str(line) + ", i32 1)")
@@ -2737,7 +2970,7 @@ func cgsBoxForLoopVar(cg: Codegen, vname: str, vt: str, srcAlloca: str, cellAllo
         if cg.tc.isTaggedUnion(vt) {
             cgtPromoteTaggedUnionPayload(cg, rv, vt, scCell)
         }
-        alC = eltC.startsWith("<") ? ", align 8" : ""
+        alC = cgAlignAttr(eltC)
         cg.emit("store " + eltC + " " + rv + ", ptr " + epC + alC)
     } else {
         ekC = cg.elemKind(vt)

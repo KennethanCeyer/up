@@ -56,8 +56,53 @@ declare dllimport i32 @sendto(i64, ptr, i32, i32, ptr, i32)
 %WinEpollBox  = type { i32, [256 x %WinEpollReg] }
 %WinEpollEv   = type <{ i32, i64 }>
 
-@up_win_ep_table = internal global [16 x ptr] zeroinitializer, align 8
+@up_win_ep_table = internal global [64 x ptr] zeroinitializer, align 8
 @up_win_sig_handlers = internal global [64 x ptr] zeroinitializer, align 8
+@up_win_inv_init = internal global i32 0, align 4
+@.win_ucrt_name = private unnamed_addr constant [13 x i8] c"ucrtbase.dll\00", align 1
+@.win_msvcrt_name = private unnamed_addr constant [11 x i8] c"msvcrt.dll\00", align 1
+@.win_invp_name = private unnamed_addr constant [31 x i8] c"_set_invalid_parameter_handler\00", align 1
+
+define internal void @up_win_noop_inv_param(ptr %e, ptr %f, ptr %fl, i32 %ln, i64 %r) {
+entry:
+  ret void
+}
+
+define internal void @up_win_install_inv_param_once() {
+entry:
+  %st0 = load atomic i32, ptr @up_win_inv_init acquire, align 4
+  %is2 = icmp eq i32 %st0, 2
+  br i1 %is2, label %done, label %try_claim
+try_claim:
+  %cmpx = cmpxchg ptr @up_win_inv_init, i32 0, i32 1 seq_cst seq_cst
+  %won = extractvalue { i32, i1 } %cmpx, 1
+  br i1 %won, label %init, label %spin
+spin:
+  %st1 = load atomic i32, ptr @up_win_inv_init acquire, align 4
+  %ready = icmp eq i32 %st1, 2
+  br i1 %ready, label %done, label %spin
+init:
+  %hm0 = call ptr @GetModuleHandleA(ptr @.win_ucrt_name)
+  %hm0_null = icmp eq ptr %hm0, null
+  br i1 %hm0_null, label %try_msvcrt, label %sym
+try_msvcrt:
+  %hm1 = call ptr @GetModuleHandleA(ptr @.win_msvcrt_name)
+  %hm1_null = icmp eq ptr %hm1, null
+  br i1 %hm1_null, label %finish, label %sym
+sym:
+  %hm = phi ptr [ %hm0, %init ], [ %hm1, %try_msvcrt ]
+  %fp = call ptr @GetProcAddress(ptr %hm, ptr @.win_invp_name)
+  %fp_null = icmp eq ptr %fp, null
+  br i1 %fp_null, label %finish, label %call_it
+call_it:
+  %ign = call ptr %fp(ptr @up_win_noop_inv_param)
+  br label %finish
+finish:
+  store atomic i32 2, ptr @up_win_inv_init release, align 4
+  br label %done
+done:
+  ret void
+}
 
 define i64 @up_win_rss_bytes() {
 entry:
@@ -144,6 +189,7 @@ crt:
 
 define internal void @up_win_wsa_init() {
 entry:
+  call void @up_win_install_inv_param_once()
   %wsa = alloca [512 x i8], align 8
   %rc = call i32 @WSAStartup(i16 514, ptr %wsa)
   ret void
@@ -160,15 +206,18 @@ chk_ep:
   br i1 %is_ep, label %ep_close, label %do_cs
 ep_close:
   %idx = sub i32 %fd, 100001
-  %valid = icmp ult i32 %idx, 16
+  %valid = icmp ult i32 %idx, 64
   br i1 %valid, label %clr_ep, label %ret0
 clr_ep:
   %i64 = zext i32 %idx to i64
-  %p = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
-  %box = load ptr, ptr %p
-  store ptr null, ptr %p
+  %p = getelementptr [64 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
+  %box = load atomic ptr, ptr %p seq_cst, align 8
   %nonnull = icmp ne ptr %box, null
-  br i1 %nonnull, label %do_free, label %ret0
+  br i1 %nonnull, label %try_xchg, label %ret0
+try_xchg:
+  %cmpr = cmpxchg ptr %p, ptr %box, ptr null seq_cst seq_cst
+  %won = extractvalue { ptr, i1 } %cmpr, 1
+  br i1 %won, label %do_free, label %ret0
 do_free:
   call void @free(ptr %box)
   br label %ret0
@@ -180,6 +229,7 @@ do_cs:
   %ok = icmp eq i32 %rc, 0
   br i1 %ok, label %ret0, label %try_crt
 try_crt:
+  call void @up_win_install_inv_param_once()
   %crc = call i32 @_close(i32 %fd)
   ret i32 %crc
 }
@@ -694,40 +744,43 @@ cleanup:
 
 define i32 @epoll_create1(i32 %flags) {
 entry:
-  br label %find
-find:
-  %i = phi i64 [ 0, %entry ], [ %ni, %next ]
-  %done = icmp uge i64 %i, 16
-  br i1 %done, label %fail, label %chk
-chk:
-  %slot = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i
-  %cur = load ptr, ptr %slot
-  %free = icmp eq ptr %cur, null
-  br i1 %free, label %alloc, label %next
-next:
-  %ni = add i64 %i, 1
-  br label %find
-alloc:
   %szp = getelementptr %WinEpollBox, ptr null, i32 1
   %sz = ptrtoint ptr %szp to i64
   %box = call ptr @calloc(i64 1, i64 %sz)
-  store ptr %box, ptr %slot
+  %bn = icmp eq ptr %box, null
+  br i1 %bn, label %fail_oom, label %find
+fail_oom:
+  ret i32 -1
+find:
+  %i = phi i64 [ 0, %entry ], [ %ni, %next ]
+  %done = icmp uge i64 %i, 64
+  br i1 %done, label %fail, label %chk
+chk:
+  %slot = getelementptr [64 x ptr], ptr @up_win_ep_table, i64 0, i64 %i
+  %cmpr = cmpxchg ptr %slot, ptr null, ptr %box seq_cst seq_cst
+  %won = extractvalue { ptr, i1 } %cmpr, 1
+  br i1 %won, label %claimed, label %next
+next:
+  %ni = add i64 %i, 1
+  br label %find
+claimed:
   %i32 = trunc i64 %i to i32
   %id = add i32 %i32, 100001
   ret i32 %id
 fail:
+  call void @free(ptr %box)
   ret i32 -1
 }
 
 define i32 @epoll_ctl(i32 %epfd, i32 %op, i32 %fd, ptr %ev) {
 entry:
   %idx = sub i32 %epfd, 100001
-  %ok = icmp ult i32 %idx, 16
+  %ok = icmp ult i32 %idx, 64
   br i1 %ok, label %load_box, label %fail
 load_box:
   %i64 = zext i32 %idx to i64
-  %slot = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
-  %box = load ptr, ptr %slot
+  %slot = getelementptr [64 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
+  %box = load atomic ptr, ptr %slot acquire, align 8
   %nonnull = icmp ne ptr %box, null
   br i1 %nonnull, label %go, label %fail
 go:
@@ -808,12 +861,12 @@ fail:
 define i32 @epoll_wait(i32 %epfd, ptr %events, i32 %maxev, i32 %timeout_ms) {
 entry:
   %idx = sub i32 %epfd, 100001
-  %ok = icmp ult i32 %idx, 16
+  %ok = icmp ult i32 %idx, 64
   br i1 %ok, label %load_box, label %nap_ret0
 load_box:
   %i64 = zext i32 %idx to i64
-  %slot = getelementptr [16 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
-  %box = load ptr, ptr %slot
+  %slot = getelementptr [64 x ptr], ptr @up_win_ep_table, i64 0, i64 %i64
+  %box = load atomic ptr, ptr %slot acquire, align 8
   %nonnull = icmp ne ptr %box, null
   br i1 %nonnull, label %chk_cnt, label %nap_ret0
 chk_cnt:

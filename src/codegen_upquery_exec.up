@@ -3,17 +3,30 @@
 import TokKind from token
 import Node, NodeKind from ast
 import Codegen from codegen
-import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
-import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import cgtElemStride, cgtTaggedUnionKindsStr, cgtPromoteTaggedUnionPayload from codegen_types
+import upCanonBuiltin, upIsIntType, upIsUnsigned64, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgAlignAttr, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 
 
 func cgueUqBindRowCols(cg: Codegen, rowIdx: str, bindNames: List<str>, bindTys: List<str>, colVals: List<str>, colHas: List<str>, valPtrs: List<str>, hasPtrs: List<str>, qSc: str, ln: int) {
     for bi in range(len(bindNames)) {
+        bt = bindTys[bi]
+        bLt = cg.llvmTy(bt)
+        bStride = cgtElemStride(cg, bt)
+        if colHas[bi] == "" && bStride > 8 {
+            epW = cg.nextTmp()
+            cg.emit(epW + " = call ptr @up_list_elem_ptr(i64 " + colVals[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+            evW = cg.nextTmp()
+            alW = cgAlignAttr(bLt)
+            cg.emit(evW + " = load " + bLt + ", ptr " + epW + alW)
+            cg.emit("store " + bLt + " " + evW + ", ptr " + valPtrs[bi] + alW)
+            cg.bindVar(bindNames[bi], valPtrs[bi], bt, qSc)
+            continue
+        }
         ep = cg.nextTmp()
         cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + colVals[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
         raw = cg.nextTmp()
         cg.emit(raw + " = load i64, ptr " + ep)
-        bt = bindTys[bi]
         if cg.isOptPrim(bt) {
             baseBt = cg.stripOpt(cg.tc.stripFrozen(bt))
             evBase = cg.fromI64(raw, baseBt)
@@ -31,7 +44,7 @@ func cgueUqBindRowCols(cg: Codegen, rowIdx: str, bindNames: List<str>, bindTys: 
             cg.bindVar(bindNames[bi], valPtrs[bi], bt, qSc)
         } else {
             ev = cg.fromI64(raw, bt)
-            cg.emit("store " + cg.llvmTy(bt) + " " + ev + ", ptr " + valPtrs[bi])
+            cg.emit("store " + bLt + " " + ev + ", ptr " + valPtrs[bi])
             cg.bindVar(bindNames[bi], valPtrs[bi], bt, qSc)
             if colHas[bi] != "" {
                 hp = cg.nextTmp()
@@ -57,8 +70,21 @@ func cgueUqClearRowOptHas(cg: Codegen, bindNames: List<str>, colHas: List<str>) 
 }
 
 
-func cgueUqCopyRowAppend(cg: Codegen, rowIdx: str, srcCols: List<str>, srcHas: List<str>, dstCols: List<str>, dstHas: List<str>, extraVal64: str, extraHas64: str, ln: int) {
+func cgueUqCopyRowAppend(cg: Codegen, rowIdx: str, bindTys: List<str>, srcCols: List<str>, srcHas: List<str>, dstCols: List<str>, dstHas: List<str>, extraVal: str, extraTy: str, extraHas64: str, ln: int) {
     for bi in range(len(srcCols)) {
+        bStride = cgtElemStride(cg, bindTys[bi])
+        if srcHas[bi] == "" && bStride > 8 {
+            bLt = cg.llvmTy(bindTys[bi])
+            alB = cgAlignAttr(bLt)
+            spW = cg.nextTmp()
+            cg.emit(spW + " = call ptr @up_list_elem_ptr(i64 " + srcCols[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
+            svW = cg.nextTmp()
+            cg.emit(svW + " = load " + bLt + ", ptr " + spW + alB)
+            dpW = cg.nextTmp()
+            cg.emit(dpW + " = call ptr @up_list_push_slot(i64 " + dstCols[bi] + ", i32 " + str(ln) + ", i32 1)")
+            cg.emit("store " + bLt + " " + svW + ", ptr " + dpW + alB)
+            continue
+        }
         sp = cg.nextTmp()
         cg.emit(sp + " = call ptr @up_list_elem_ptr_8(i64 " + srcCols[bi] + ", i64 " + rowIdx + ", i32 " + str(ln) + ", i32 1)")
         sv = cg.nextTmp()
@@ -76,11 +102,17 @@ func cgueUqCopyRowAppend(cg: Codegen, rowIdx: str, srcCols: List<str>, srcHas: L
             cg.emit("store i64 " + shv + ", ptr " + dhp)
         }
     }
-    if extraVal64 != "" {
+    if extraVal != "" {
         ec = len(srcCols)
         dpE = cg.nextTmp()
         cg.emit(dpE + " = call ptr @up_list_push_slot(i64 " + dstCols[ec] + ", i32 " + str(ln) + ", i32 1)")
-        cg.emit("store i64 " + extraVal64 + ", ptr " + dpE)
+        eStride = extraTy != "" ? cgtElemStride(cg, extraTy) : 8
+        if dstHas[ec] == "" && eStride > 8 {
+            eLt = cg.llvmTy(extraTy)
+            cg.emit("store " + eLt + " " + extraVal + ", ptr " + dpE + cgAlignAttr(eLt))
+        } else {
+            cg.emit("store i64 " + extraVal + ", ptr " + dpE)
+        }
         if dstHas[ec] != "" {
             dhpE = cg.nextTmp()
             cg.emit(dhpE + " = call ptr @up_list_push_slot(i64 " + dstHas[ec] + ", i32 " + str(ln) + ", i32 1)")
@@ -99,14 +131,15 @@ func cgueUqEmitOneJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: Li
     isCross = jcl.s1 == "cross_join"
     jBindT = jElemT
     if isLeft { jBindT = cg.tc.makeOpt(jElemT) }
-    needRightHas = isLeft && cg.isPrimTy(cg.stripOpt(jElemT))
+    needRightHas = isLeft && cg.isPrimTy(cg.stripOpt(jElemT)) && cgtElemStride(cg, jElemT) == 8
 
     # Allocate nextCols and nextHas in qSc
     nextCols = List<str>()
     nextHas = List<str>()
     for bi in range(len(colVals)) {
+        bSt = colHas[bi] == "" ? cgtElemStride(cg, bindTys[bi]) : 8
         nc = cg.nextTmp()
-        cg.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+        cg.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(bSt) + ", i8 0, i32 " + str(jcl.line) + ", i32 1)")
         nextCols.push(nc)
         if colHas[bi] != "" {
             nh = cg.nextTmp()
@@ -116,8 +149,9 @@ func cgueUqEmitOneJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: Li
             nextHas.push("")
         }
     }
+    rSt = needRightHas ? 8 : cgtElemStride(cg, jBindT)
     ncR = cg.nextTmp()
-    cg.emit(ncR + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(jcl.line) + ", i32 1)")
+    cg.emit(ncR + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(rSt) + ", i8 0, i32 " + str(jcl.line) + ", i32 1)")
     nextCols.push(ncR)
     if needRightHas {
         nhR = cg.nextTmp()
@@ -196,7 +230,7 @@ func cgueUqEmitHashJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: L
     lKeyT = cg.inferUpQueryNodeTyMulti(leftKeyE, bindNames, bindTys)
     hashKeyT = cg.stripOpt(cg.tc.stripFrozen(rKeyT))
     if upIsFloatType(cg.stripOpt(cg.tc.stripFrozen(lKeyT))) { hashKeyT = "float" }
-    hmap = cg.emitGmapNew(hashKeyT, 0)
+    hmap = cg.uqEmitKeyMap(hashKeyT)
 
     # Build phase on right source jSrcV
     rip = cg.nextTmp()
@@ -215,25 +249,39 @@ func cgueUqEmitHashJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: L
     cg.emit("br i1 " + rcm + ", label %" + lbb + ", label %" + lbe)
     cg.body.append(lbb + ":\n")
     rep = cg.nextTmp()
-    cg.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
-    rraw = cg.nextTmp()
-    cg.emit(rraw + " = load i64, ptr " + rep)
-    rev = cg.fromI64(rraw, jElemT)
-    cg.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+    jElemStride = cgtElemStride(cg, jElemT)
+    if jElemStride == 8 {
+        cg.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+        rraw = cg.nextTmp()
+        cg.emit(rraw + " = load i64, ptr " + rep)
+        rev = cg.fromI64(rraw, jElemT)
+        cg.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+    } else {
+        cg.emit(rep + " = call ptr @up_list_elem_ptr(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+        alJE = (jElemLT.startsWith("<") || jElemLT.startsWith("{ i8, <")) ? ", align 8" : ""
+        rev = cg.nextTmp()
+        cg.emit(rev + " = load " + jElemLT + ", ptr " + rep + alJE)
+        cg.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+    }
     cg.pushVarScope()
     cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
     rkv = cg.emitExpr(rightKeyE)
     rkTActual = cg.lastType
     rkHas = cg.lastOptHasVal
     cg.popVarScope()
-    if rkTActual.endsWith("?") {
-        rOk = rkHas
-        if rOk == "" || !cg.isPrimTy(cg.stripOpt(rkTActual)) {
+    if cg.tc.stripFrozen(rkTActual).endsWith("?") {
+        rOk = cg.isOptPrim(rkTActual) ? cg.emitIsNonNil(rkv, "{ i8, i64 }") : rkHas
+        if rOk == "" || !cg.isPrimTy(cg.stripOpt(cg.tc.stripFrozen(rkTActual))) {
             rOk = cg.emitIsNonNil(rkv, cg.llvmTy(rkTActual))
         }
         lrOk = cg.nextLbl("uqhj_rok")
         cg.emit("br i1 " + rOk + ", label %" + lrOk + ", label %" + lbn)
         cg.body.append(lrOk + ":\n")
+        if cg.isOptPrim(rkTActual) {
+            rBase = cg.stripOpt(cg.tc.stripFrozen(rkTActual))
+            rkv = cg.coerceToType(rkv, rkTActual, rBase)
+            rkTActual = rBase
+        }
     }
     if hashKeyT == "float" && !upIsFloatType(cg.stripOpt(rkTActual)) {
         rkv = cg.coerceFloat(rkv, rkTActual)
@@ -298,14 +346,19 @@ func cgueUqEmitHashJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: L
     lkv = cg.emitExpr(leftKeyE)
     lkTActual = cg.lastType
     lkHas = cg.lastOptHasVal
-    if lkTActual.endsWith("?") {
-        lOk = lkHas
-        if lOk == "" || !cg.isPrimTy(cg.stripOpt(lkTActual)) {
+    if cg.tc.stripFrozen(lkTActual).endsWith("?") {
+        lOk = cg.isOptPrim(lkTActual) ? cg.emitIsNonNil(lkv, "{ i8, i64 }") : lkHas
+        if lOk == "" || !cg.isPrimTy(cg.stripOpt(cg.tc.stripFrozen(lkTActual))) {
             lOk = cg.emitIsNonNil(lkv, cg.llvmTy(lkTActual))
         }
         llOk = cg.nextLbl("uqhj_lok")
         cg.emit("br i1 " + lOk + ", label %" + llOk + ", label %" + lpa)
         cg.body.append(llOk + ":\n")
+        if cg.isOptPrim(lkTActual) {
+            lBase = cg.stripOpt(cg.tc.stripFrozen(lkTActual))
+            lkv = cg.coerceToType(lkv, lkTActual, lBase)
+            lkTActual = lBase
+        }
     }
     if hashKeyT == "float" && !upIsFloatType(cg.stripOpt(lkTActual)) {
         lkv = cg.coerceFloat(lkv, lkTActual)
@@ -339,25 +392,53 @@ func cgueUqEmitHashJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: L
     ridx = cg.nextTmp()
     cg.emit(ridx + " = load i64, ptr " + bep)
     rep2 = cg.nextTmp()
-    cg.emit(rep2 + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + ridx + ", i32 " + str(jcl.line) + ", i32 1)")
-    rraw2 = cg.nextTmp()
-    cg.emit(rraw2 + " = load i64, ptr " + rep2)
-    if len(conjs) > 1 {
-        rev2 = cg.fromI64(rraw2, jElemT)
-        cg.emit("store " + jElemLT + " " + rev2 + ", ptr " + rValPtr)
-        cg.pushVarScope()
-        cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
-        for ci in range(len(conjs)) {
-            if ci == eqIdx { continue }
-            cv = cg.emitCondBool(conjs[ci])
-            lCok = cg.nextLbl("uqhj_cok")
-            cg.emit("br i1 " + cv + ", label %" + lCok + ", label %" + lbin)
-            cg.body.append(lCok + ":\n")
+    jBindTH = isLeft ? cg.tc.makeOpt(jElemT) : jElemT
+    jBindStrideH = nextHas[len(colVals)] == "" ? cgtElemStride(cg, jBindTH) : 8
+    rraw2 = ""
+    if jElemStride == 8 {
+        cg.emit(rep2 + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + ridx + ", i32 " + str(jcl.line) + ", i32 1)")
+        rraw2 = cg.nextTmp()
+        cg.emit(rraw2 + " = load i64, ptr " + rep2)
+        if len(conjs) > 1 {
+            rev2 = cg.fromI64(rraw2, jElemT)
+            cg.emit("store " + jElemLT + " " + rev2 + ", ptr " + rValPtr)
+            cg.pushVarScope()
+            cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+            for ci in range(len(conjs)) {
+                if ci == eqIdx { continue }
+                cv = cg.emitCondBool(conjs[ci])
+                lCok = cg.nextLbl("uqhj_cok")
+                cg.emit("br i1 " + cv + ", label %" + lCok + ", label %" + lbin)
+                cg.body.append(lCok + ":\n")
+            }
+            cg.popVarScope()
         }
-        cg.popVarScope()
+        if jBindStrideH > 8 {
+            rev2C = cg.fromI64(rraw2, jElemT)
+            rraw2 = cg.coerceToType(rev2C, jElemT, jBindTH)
+        }
+    } else {
+        cg.emit(rep2 + " = call ptr @up_list_elem_ptr(i64 " + jSrcV + ", i64 " + ridx + ", i32 " + str(jcl.line) + ", i32 1)")
+        alJE2 = cgAlignAttr(jElemLT)
+        rev2W = cg.nextTmp()
+        cg.emit(rev2W + " = load " + jElemLT + ", ptr " + rep2 + alJE2)
+        if len(conjs) > 1 {
+            cg.emit("store " + jElemLT + " " + rev2W + ", ptr " + rValPtr + alJE2)
+            cg.pushVarScope()
+            cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+            for ci in range(len(conjs)) {
+                if ci == eqIdx { continue }
+                cv = cg.emitCondBool(conjs[ci])
+                lCok = cg.nextLbl("uqhj_cok")
+                cg.emit("br i1 " + cv + ", label %" + lCok + ", label %" + lbin)
+                cg.body.append(lCok + ":\n")
+            }
+            cg.popVarScope()
+        }
+        rraw2 = cg.coerceToType(rev2W, jElemT, jBindTH)
     }
     cg.emit("store i1 true, ptr " + mpPtr)
-    cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, rraw2, "1", jcl.line)
+    cg.uqCopyRowAppend(liv, bindTys, colVals, colHas, nextCols, nextHas, rraw2, jBindTH, "1", jcl.line)
     cg.emit("br label %" + lbin)
     cg.body.append(lbin + ":\n")
     biv2 = cg.nextTmp()
@@ -374,7 +455,8 @@ func cgueUqEmitHashJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys: L
         lUnm = cg.nextLbl("uqhj_unm")
         cg.emit("br i1 " + wasM + ", label %" + lpn + ", label %" + lUnm)
         cg.body.append(lUnm + ":\n")
-        cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, "0", "0", jcl.line)
+        unmValH = jBindStrideH > 8 ? cg.nullValForLlvm(cg.llvmTy(jBindTH)) : "0"
+        cg.uqCopyRowAppend(liv, bindTys, colVals, colHas, nextCols, nextHas, unmValH, jBindTH, "0", jcl.line)
         cg.emit("br label %" + lpn)
     } else {
         cg.emit("br label %" + lpn)
@@ -425,22 +507,48 @@ func cgueUqEmitNestedJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys:
     cg.emit("br i1 " + rcm + ", label %" + lrb + ", label %" + lpa)
     cg.body.append(lrb + ":\n")
     rep = cg.nextTmp()
-    cg.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
-    rraw = cg.nextTmp()
-    cg.emit(rraw + " = load i64, ptr " + rep)
-    if !isCross && jcl.b >= 0 {
-        rev = cg.fromI64(rraw, jElemT)
-        cg.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
-        cg.pushVarScope()
-        cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
-        cv = cg.emitCondBool(jcl.b)
-        cg.popVarScope()
-        lOk = cg.nextLbl("uqnl_ok")
-        cg.emit("br i1 " + cv + ", label %" + lOk + ", label %" + lrn)
-        cg.body.append(lOk + ":\n")
+    jElemStrideN = cgtElemStride(cg, jElemT)
+    jBindTN = isLeft ? cg.tc.makeOpt(jElemT) : jElemT
+    jBindStrideN = nextHas[len(colVals)] == "" ? cgtElemStride(cg, jBindTN) : 8
+    rraw = ""
+    if jElemStrideN == 8 {
+        cg.emit(rep + " = call ptr @up_list_elem_ptr_8(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+        rraw = cg.nextTmp()
+        cg.emit(rraw + " = load i64, ptr " + rep)
+        if !isCross && jcl.b >= 0 {
+            rev = cg.fromI64(rraw, jElemT)
+            cg.emit("store " + jElemLT + " " + rev + ", ptr " + rValPtr)
+            cg.pushVarScope()
+            cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+            cv = cg.emitCondBool(jcl.b)
+            cg.popVarScope()
+            lOk = cg.nextLbl("uqnl_ok")
+            cg.emit("br i1 " + cv + ", label %" + lOk + ", label %" + lrn)
+            cg.body.append(lOk + ":\n")
+        }
+        if jBindStrideN > 8 {
+            revNC = cg.fromI64(rraw, jElemT)
+            rraw = cg.coerceToType(revNC, jElemT, jBindTN)
+        }
+    } else {
+        cg.emit(rep + " = call ptr @up_list_elem_ptr(i64 " + jSrcV + ", i64 " + riv + ", i32 " + str(jcl.line) + ", i32 1)")
+        alJN = cgAlignAttr(jElemLT)
+        revNW = cg.nextTmp()
+        cg.emit(revNW + " = load " + jElemLT + ", ptr " + rep + alJN)
+        if !isCross && jcl.b >= 0 {
+            cg.emit("store " + jElemLT + " " + revNW + ", ptr " + rValPtr + alJN)
+            cg.pushVarScope()
+            cg.bindVar(jcl.s2, rValPtr, jElemT, qSc)
+            cv = cg.emitCondBool(jcl.b)
+            cg.popVarScope()
+            lOk = cg.nextLbl("uqnl_ok")
+            cg.emit("br i1 " + cv + ", label %" + lOk + ", label %" + lrn)
+            cg.body.append(lOk + ":\n")
+        }
+        rraw = cg.coerceToType(revNW, jElemT, jBindTN)
     }
     cg.emit("store i1 true, ptr " + mpPtr)
-    cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, rraw, "1", jcl.line)
+    cg.uqCopyRowAppend(liv, bindTys, colVals, colHas, nextCols, nextHas, rraw, jBindTN, "1", jcl.line)
     cg.emit("br label %" + lrn)
     cg.body.append(lrn + ":\n")
     riv2 = cg.nextTmp()
@@ -456,7 +564,8 @@ func cgueUqEmitNestedJoin(cg: Codegen, jcl: Node, bindNames: List<str>, bindTys:
         lUnm = cg.nextLbl("uqnl_unm")
         cg.emit("br i1 " + wasM + ", label %" + lpn + ", label %" + lUnm)
         cg.body.append(lUnm + ":\n")
-        cg.uqCopyRowAppend(liv, colVals, colHas, nextCols, nextHas, "0", "0", jcl.line)
+        unmValN = jBindStrideN > 8 ? cg.nullValForLlvm(cg.llvmTy(jBindTN)) : "0"
+        cg.uqCopyRowAppend(liv, bindTys, colVals, colHas, nextCols, nextHas, unmValN, jBindTN, "0", jcl.line)
         cg.emit("br label %" + lpn)
     } else {
         cg.emit("br label %" + lpn)
@@ -621,7 +730,7 @@ func cgueUqEmitMergeCompareAndCopy(cg: Codegen, keyCols: List<str>, keyHasCols: 
         if ki + 1 < len(keyCols) { lNextKey = cg.nextLbl("uqms_k") }
 
         # Handle optional nil ordering first if key is optional
-        if kt.endsWith("?") {
+        if cg.tc.stripFrozen(kt).endsWith("?") {
             ha = ""
             hb = ""
             if keyHasCols[ki] != "" {
@@ -711,6 +820,14 @@ func cgueUqEmitMergeCompareAndCopy(cg: Codegen, keyCols: List<str>, keyHasCols: 
                 cg.emit(aWins + " = fcmp olt double " + fa + ", " + fb)
                 cg.emit(bWins + " = fcmp ogt double " + fa + ", " + fb)
             }
+        } else if upIsUnsigned64(kBase) {
+            if isDesc {
+                cg.emit(aWins + " = icmp ugt i64 " + ka + ", " + kb)
+                cg.emit(bWins + " = icmp ult i64 " + ka + ", " + kb)
+            } else {
+                cg.emit(aWins + " = icmp ult i64 " + ka + ", " + kb)
+                cg.emit(bWins + " = icmp ugt i64 " + ka + ", " + kb)
+            }
         } else {
             if isDesc {
                 cg.emit(aWins + " = icmp sgt i64 " + ka + ", " + kb)
@@ -787,7 +904,7 @@ func cgueEmitStageGroupHaving(cg: Codegen, n: Node, elemT: str, groupNodeId: int
     gKeyT = cg.inferUpQueryNodeTyMulti(gcl.b, bindNames, bindTys)
     gItemT = elemT
     if gcl.a >= 0 { gItemT = cg.inferUpQueryNodeTyMulti(gcl.a, bindNames, bindTys) }
-    gMap = cg.emitGmapNew(gKeyT, 0)
+    gMap = cg.uqEmitKeyMap(gKeyT)
     grpHandles = cg.nextTmp()
     cg.emit(grpHandles + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
 
@@ -807,6 +924,15 @@ func cgueEmitStageGroupHaving(cg: Codegen, n: Node, elemT: str, groupNodeId: int
     }
     gLen = cg.nextTmp()
     cg.emit(gLen + " = call i64 @up_list_len(i64 " + colVals[0] + ", i32 " + str(gcl.line) + ", i32 1)")
+    gKeyStride = cgtElemStride(cg, gKeyT)
+    gKeyLT = cg.llvmTy(gKeyT)
+    isOptKey = cg.isOptPrim(gKeyT)
+    nilGrpItP = ""
+    if isOptKey {
+        nilGrpItP = cg.nextTmp()
+        cg.emitAlloca(nilGrpItP + " = alloca i64")
+        cg.emit("store i64 0, ptr " + nilGrpItP)
+    }
     gip = cg.nextTmp()
     gItPtr = cg.nextTmp()
     cg.emitAlloca(gip + " = alloca i64")
@@ -826,55 +952,168 @@ func cgueEmitStageGroupHaving(cg: Codegen, n: Node, elemT: str, groupNodeId: int
     cg.pushVarScope()
     cg.uqBindRowCols(giv, bindNames, bindTys, colVals, colHas, gValPtrs, gHasPtrs, qSc, gcl.line)
     kv = cg.emitExpr(gcl.b)
-    k64 = cg.uqNormalizeKey64(kv, gKeyT)
     i64v = ""
+    gItemStride = cgtElemStride(cg, gItemT)
+    gItemLT = cg.llvmTy(gItemT)
     if gcl.a >= 0 {
         ivE = cg.emitExpr(gcl.a)
-        i64v = cg.toI64(ivE, cg.lastType)
+        if gItemStride == 8 { i64v = cg.toI64(ivE, cg.lastType) }
+        else { i64v = cg.coerceToType(ivE, cg.lastType, gItemT) }
     } else {
         p0 = cg.nextTmp()
-        cg.emit(p0 + " = call ptr @up_list_elem_ptr_8(i64 " + colVals[0] + ", i64 " + giv + ", i32 " + str(gcl.line) + ", i32 1)")
-        i64v = cg.nextTmp()
-        cg.emit(i64v + " = load i64, ptr " + p0)
+        if gItemStride == 8 {
+            cg.emit(p0 + " = call ptr @up_list_elem_ptr_8(i64 " + colVals[0] + ", i64 " + giv + ", i32 " + str(gcl.line) + ", i32 1)")
+            i64v = cg.nextTmp()
+            cg.emit(i64v + " = load i64, ptr " + p0)
+        } else {
+            cg.emit(p0 + " = call ptr @up_list_elem_ptr(i64 " + colVals[0] + ", i64 " + giv + ", i32 " + str(gcl.line) + ", i32 1)")
+            i64v = cg.nextTmp()
+            cg.emit(i64v + " = load " + gItemLT + ", ptr " + p0 + cgAlignAttr(gItemLT))
+        }
     }
     cg.uqClearRowOptHas(bindNames, colHas)
     cg.popVarScope()
 
-    hasG = cg.nextTmp()
-    cg.emit(hasG + " = call i1 @up_gmap_has(i64 " + gMap + ", i64 " + k64 + ")")
-    lOldG = cg.nextLbl("uqg_og")
-    lNewG = cg.nextLbl("uqg_ng")
     lAddG = cg.nextLbl("uqg_ag")
-    cg.emit("br i1 " + hasG + ", label %" + lOldG + ", label %" + lNewG)
-    cg.body.append(lOldG + ":\n")
-    oldItL = cg.nextTmp()
-    cg.emit(oldItL + " = call i64 @up_gmap_get(i64 " + gMap + ", i64 " + k64 + ")")
-    cg.emit("store i64 " + oldItL + ", ptr " + gItPtr)
-    cg.emit("br label %" + lAddG)
-    cg.body.append(lNewG + ":\n")
-    newItL = cg.nextTmp()
-    cg.emit(newItL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
-    grpObj = cg.nextTmp()
-    cg.emit(grpObj + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
-    gs0 = cg.nextTmp()
-    gs1 = cg.nextTmp()
-    cg.emit(gs0 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
-    cg.emit("store i64 " + k64 + ", ptr " + gs0)
-    cg.emit(gs1 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
-    cg.emit("store i64 " + newItL + ", ptr " + gs1)
-    ghs = cg.nextTmp()
-    cg.emit(ghs + " = call ptr @up_list_push_slot(i64 " + grpHandles + ", i32 " + str(gcl.line) + ", i32 1)")
-    cg.emit("store i64 " + grpObj + ", ptr " + ghs)
-    ignG = cg.nextTmp()
-    cg.emit(ignG + " = call i64 @up_gmap_set(i64 " + gMap + ", i64 " + k64 + ", i64 " + newItL + ")")
-    cg.emit("store i64 " + newItL + ", ptr " + gItPtr)
-    cg.emit("br label %" + lAddG)
+    if isOptKey {
+        nnGK = cg.emitIsNonNil(kv, "{ i8, i64 }")
+        lValG = cg.nextLbl("uqg_vg")
+        lNilG = cg.nextLbl("uqg_zg")
+        lOldNilG = cg.nextLbl("uqg_oz")
+        lNewNilG = cg.nextLbl("uqg_nz")
+        cg.emit("br i1 " + nnGK + ", label %" + lValG + ", label %" + lNilG)
+
+        cg.body.append(lNilG + ":\n")
+        nilItV = cg.nextTmp()
+        cg.emit(nilItV + " = load i64, ptr " + nilGrpItP)
+        hasNilG = cg.nextTmp()
+        cg.emit(hasNilG + " = icmp ne i64 " + nilItV + ", 0")
+        cg.emit("br i1 " + hasNilG + ", label %" + lOldNilG + ", label %" + lNewNilG)
+        cg.body.append(lOldNilG + ":\n")
+        cg.emit("store i64 " + nilItV + ", ptr " + gItPtr)
+        cg.emit("br label %" + lAddG)
+        cg.body.append(lNewNilG + ":\n")
+        newNilItL = cg.nextTmp()
+        cg.emit(newNilItL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(gItemStride) + ", i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        nilKeyBox = cg.nextTmp()
+        cg.emit(nilKeyBox + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(gKeyStride) + ", i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        nkbs = cg.nextTmp()
+        cg.emit(nkbs + " = call ptr @up_list_push_slot(i64 " + nilKeyBox + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store " + gKeyLT + " " + kv + ", ptr " + nkbs + cgAlignAttr(gKeyLT))
+        nilGrpObj = cg.nextTmp()
+        cg.emit(nilGrpObj + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        ngs0 = cg.nextTmp()
+        ngs1 = cg.nextTmp()
+        cg.emit(ngs0 + " = call ptr @up_list_push_slot(i64 " + nilGrpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + nilKeyBox + ", ptr " + ngs0)
+        cg.emit(ngs1 + " = call ptr @up_list_push_slot(i64 " + nilGrpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + newNilItL + ", ptr " + ngs1)
+        nghs = cg.nextTmp()
+        cg.emit(nghs + " = call ptr @up_list_push_slot(i64 " + grpHandles + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + nilGrpObj + ", ptr " + nghs)
+        cg.emit("store i64 " + newNilItL + ", ptr " + nilGrpItP)
+        cg.emit("store i64 " + newNilItL + ", ptr " + gItPtr)
+        cg.emit("br label %" + lAddG)
+
+        cg.body.append(lValG + ":\n")
+        payGK = cg.nextTmp()
+        cg.emit(payGK + " = extractvalue { i8, i64 } " + kv + ", 1")
+        k64 = payGK
+        bGK = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(gKeyT)))
+        if upIsFloatType(bGK) {
+            fvGK = cg.nextTmp()
+            nzGK = cg.nextTmp()
+            bcGK = cg.nextTmp()
+            cg.emit(fvGK + " = bitcast i64 " + payGK + " to double")
+            cg.emit(nzGK + " = fadd double " + fvGK + ", 0.0")
+            cg.emit(bcGK + " = bitcast double " + nzGK + " to i64")
+            k64 = bcGK
+        }
+        hasG = cg.nextTmp()
+        cg.emit(hasG + " = call i1 @up_gmap_has(i64 " + gMap + ", i64 " + k64 + ")")
+        lOldG = cg.nextLbl("uqg_og")
+        lNewG = cg.nextLbl("uqg_ng")
+        cg.emit("br i1 " + hasG + ", label %" + lOldG + ", label %" + lNewG)
+        cg.body.append(lOldG + ":\n")
+        oldItL = cg.nextTmp()
+        cg.emit(oldItL + " = call i64 @up_gmap_get(i64 " + gMap + ", i64 " + k64 + ")")
+        cg.emit("store i64 " + oldItL + ", ptr " + gItPtr)
+        cg.emit("br label %" + lAddG)
+        cg.body.append(lNewG + ":\n")
+        newItL = cg.nextTmp()
+        cg.emit(newItL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(gItemStride) + ", i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        valKeyBox = cg.nextTmp()
+        cg.emit(valKeyBox + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(gKeyStride) + ", i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        vkbs = cg.nextTmp()
+        cg.emit(vkbs + " = call ptr @up_list_push_slot(i64 " + valKeyBox + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store " + gKeyLT + " " + kv + ", ptr " + vkbs + cgAlignAttr(gKeyLT))
+        grpObj = cg.nextTmp()
+        cg.emit(grpObj + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        gs0 = cg.nextTmp()
+        gs1 = cg.nextTmp()
+        cg.emit(gs0 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + valKeyBox + ", ptr " + gs0)
+        cg.emit(gs1 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + newItL + ", ptr " + gs1)
+        ghs = cg.nextTmp()
+        cg.emit(ghs + " = call ptr @up_list_push_slot(i64 " + grpHandles + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + grpObj + ", ptr " + ghs)
+        ignG = cg.nextTmp()
+        cg.emit(ignG + " = call i64 @up_gmap_set(i64 " + gMap + ", i64 " + k64 + ", i64 " + newItL + ")")
+        cg.emit("store i64 " + newItL + ", ptr " + gItPtr)
+        cg.emit("br label %" + lAddG)
+    } else {
+        k64 = cg.uqNormalizeKey64(kv, gKeyT)
+        hasG = cg.nextTmp()
+        cg.emit(hasG + " = call i1 @up_gmap_has(i64 " + gMap + ", i64 " + k64 + ")")
+        lOldG = cg.nextLbl("uqg_og")
+        lNewG = cg.nextLbl("uqg_ng")
+        cg.emit("br i1 " + hasG + ", label %" + lOldG + ", label %" + lNewG)
+        cg.body.append(lOldG + ":\n")
+        oldItL = cg.nextTmp()
+        cg.emit(oldItL + " = call i64 @up_gmap_get(i64 " + gMap + ", i64 " + k64 + ")")
+        cg.emit("store i64 " + oldItL + ", ptr " + gItPtr)
+        cg.emit("br label %" + lAddG)
+        cg.body.append(lNewG + ":\n")
+        newItL = cg.nextTmp()
+        cg.emit(newItL + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(gItemStride) + ", i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        keySlotVal = ""
+        if gKeyStride == 8 {
+            keySlotVal = cg.toI64(kv, gKeyT)
+        } else {
+            keyBox = cg.nextTmp()
+            cg.emit(keyBox + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(gKeyStride) + ", i8 0, i32 " + str(gcl.line) + ", i32 1)")
+            kbs = cg.nextTmp()
+            cg.emit(kbs + " = call ptr @up_list_push_slot(i64 " + keyBox + ", i32 " + str(gcl.line) + ", i32 1)")
+            cg.emit("store " + gKeyLT + " " + kv + ", ptr " + kbs + cgAlignAttr(gKeyLT))
+            keySlotVal = keyBox
+        }
+        grpObj = cg.nextTmp()
+        cg.emit(grpObj + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(gcl.line) + ", i32 1)")
+        gs0 = cg.nextTmp()
+        gs1 = cg.nextTmp()
+        cg.emit(gs0 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + keySlotVal + ", ptr " + gs0)
+        cg.emit(gs1 + " = call ptr @up_list_push_slot(i64 " + grpObj + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + newItL + ", ptr " + gs1)
+        ghs = cg.nextTmp()
+        cg.emit(ghs + " = call ptr @up_list_push_slot(i64 " + grpHandles + ", i32 " + str(gcl.line) + ", i32 1)")
+        cg.emit("store i64 " + grpObj + ", ptr " + ghs)
+        ignG = cg.nextTmp()
+        cg.emit(ignG + " = call i64 @up_gmap_set(i64 " + gMap + ", i64 " + k64 + ", i64 " + newItL + ")")
+        cg.emit("store i64 " + newItL + ", ptr " + gItPtr)
+        cg.emit("br label %" + lAddG)
+    }
     cg.body.append(lAddG + ":\n")
     curItL = cg.nextTmp()
     cg.emit(curItL + " = load i64, ptr " + gItPtr)
     isl = cg.nextTmp()
     cg.emit(isl + " = call ptr @up_list_push_slot(i64 " + curItL + ", i32 " + str(gcl.line) + ", i32 1)")
-    cg.emit("store i64 " + i64v + ", ptr " + isl)
+    if gItemStride == 8 {
+        cg.emit("store i64 " + i64v + ", ptr " + isl)
+    } else {
+        cg.emit("store " + gItemLT + " " + i64v + ", ptr " + isl + cgAlignAttr(gItemLT))
+    }
     giv2 = cg.nextTmp()
     cg.emit(giv2 + " = add i64 " + giv + ", 1")
     cg.emit("store i64 " + giv2 + ", ptr " + gip)
@@ -978,7 +1217,7 @@ func cgueEmitStageOrderBy(cg: Codegen, n: Node, bindNames: List<str>, bindTys: L
             kc = cg.nextTmp()
             cg.emit(kc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
             keyCols.push(kc)
-            if kt.endsWith("?") && cg.isPrimTy(cg.stripOpt(kt)) {
+            if cg.isOptPrim(kt) {
                 khc = cg.nextTmp()
                 cg.emit(khc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
                 keyHasCols.push(khc)
@@ -1020,6 +1259,12 @@ func cgueEmitStageOrderBy(cg: Codegen, n: Node, bindNames: List<str>, bindTys: L
             kv = cg.emitExpr(ordExprs[oi])
             ktA = cg.lastType
             kHas = cg.lastOptHasVal
+            if cg.isOptPrim(ktA) {
+                kHas = cg.emitIsNonNil(kv, "{ i8, i64 }")
+                kBase = cg.stripOpt(cg.tc.stripFrozen(ktA))
+                kv = cg.coerceToType(kv, ktA, kBase)
+                ktA = kBase
+            }
             k64 = cg.toI64(kv, ktA)
             ksl = cg.nextTmp()
             cg.emit(ksl + " = call ptr @up_list_push_slot(i64 " + keyCols[oi] + ", i32 " + str(n.line) + ", i32 1)")
@@ -1057,11 +1302,26 @@ func cgueEmitStageSelect(cg: Codegen, n: Node, bindNames: List<str>, bindTys: Li
     # Stage 4: SELECT + DISTINCT + SKIP + TAKE -> outList (allocated in outerSc!)
     selT = cg.inferUpQueryNodeTyMulti(n.c, bindNames, bindTys)
     selK = cg.elemKind(selT)
+    selStride = cgtElemStride(cg, selT)
+    selLT = cg.llvmTy(selT)
     outList = cg.nextTmp()
-    cg.emit(outList + " = call i64 @up_list_new(i32 " + outerSc + ", i64 0, i64 8, i8 " + str(selK) + ", i32 " + str(n.line) + ", i32 1)")
+    if cg.tc.isTaggedUnion(selT) {
+        tkSel = cg.internStr(cgtTaggedUnionKindsStr(cg, selT))
+        cg.emit(outList + " = call i64 @up_list_new_tagged(i32 " + outerSc + ", i64 0, ptr " + tkSel + ", i32 " + str(n.line) + ", i32 1)")
+    } else {
+        cg.emit(outList + " = call i64 @up_list_new(i32 " + outerSc + ", i64 0, i64 " + str(selStride) + ", i8 " + str(selK) + ", i32 " + str(n.line) + ", i32 1)")
+    }
 
     seenSet = ""
-    if isDist { seenSet = cg.emitGmapNew(selT, 0) }
+    seenNilDistP = ""
+    if isDist {
+        seenSet = cg.uqEmitKeyMap(selT)
+        if cg.isOptPrim(selT) {
+            seenNilDistP = cg.nextTmp()
+            cg.emitAlloca(seenNilDistP + " = alloca i1")
+            cg.emit("store i1 false, ptr " + seenNilDistP)
+        }
+    }
 
     sValPtrs = List<str>()
     sHasPtrs = List<str>()
@@ -1141,16 +1401,42 @@ func cgueEmitStageSelect(cg: Codegen, n: Node, bindNames: List<str>, bindTys: Li
     cg.uqClearRowOptHas(bindNames, colHas)
     cg.popVarScope()
 
-    p64 = cg.toI64(pv, pt)
+    p64 = selStride == 8 ? cg.toI64(pv, pt) : ""
     if isDist {
-        dk64 = cg.uqNormalizeKey64(pv, pt)
-        already = cg.nextTmp()
-        cg.emit(already + " = call i1 @up_gmap_has(i64 " + seenSet + ", i64 " + dk64 + ")")
         lUniq = cg.nextLbl("uqs_uq")
-        cg.emit("br i1 " + already + ", label %" + lsn + ", label %" + lUniq)
-        cg.body.append(lUniq + ":\n")
-        ignD = cg.nextTmp()
-        cg.emit(ignD + " = call i64 @up_gmap_set(i64 " + seenSet + ", i64 " + dk64 + ", i64 1)")
+        if seenNilDistP != "" && cg.isOptPrim(pt) {
+            nnD = cg.emitIsNonNil(pv, "{ i8, i64 }")
+            lDVal = cg.nextLbl("uqs_dval")
+            lDNil = cg.nextLbl("uqs_dnil")
+            lDNilFirst = cg.nextLbl("uqs_dnil1")
+            cg.emit("br i1 " + nnD + ", label %" + lDVal + ", label %" + lDNil)
+            cg.body.append(lDNil + ":\n")
+            wasNilD = cg.nextTmp()
+            cg.emit(wasNilD + " = load i1, ptr " + seenNilDistP)
+            cg.emit("br i1 " + wasNilD + ", label %" + lsn + ", label %" + lDNilFirst)
+            cg.body.append(lDNilFirst + ":\n")
+            cg.emit("store i1 true, ptr " + seenNilDistP)
+            cg.emit("br label %" + lUniq)
+            cg.body.append(lDVal + ":\n")
+            dk64 = cg.uqNormalizeKey64(pv, pt)
+            already = cg.nextTmp()
+            cg.emit(already + " = call i1 @up_gmap_has(i64 " + seenSet + ", i64 " + dk64 + ")")
+            lDSet = cg.nextLbl("uqs_dset")
+            cg.emit("br i1 " + already + ", label %" + lsn + ", label %" + lDSet)
+            cg.body.append(lDSet + ":\n")
+            ignD = cg.nextTmp()
+            cg.emit(ignD + " = call i64 @up_gmap_set(i64 " + seenSet + ", i64 " + dk64 + ", i64 1)")
+            cg.emit("br label %" + lUniq)
+            cg.body.append(lUniq + ":\n")
+        } else {
+            dk64 = cg.uqNormalizeKey64(pv, pt)
+            already = cg.nextTmp()
+            cg.emit(already + " = call i1 @up_gmap_has(i64 " + seenSet + ", i64 " + dk64 + ")")
+            cg.emit("br i1 " + already + ", label %" + lsn + ", label %" + lUniq)
+            cg.body.append(lUniq + ":\n")
+            ignD = cg.nextTmp()
+            cg.emit(ignD + " = call i64 @up_gmap_set(i64 " + seenSet + ", i64 " + dk64 + ", i64 1)")
+        }
         if skipE >= 0 {
             sv = cg.nextTmp()
             cg.emit(sv + " = load i64, ptr " + skp)
@@ -1177,10 +1463,18 @@ func cgueEmitStageSelect(cg: Codegen, n: Node, bindNames: List<str>, bindTys: Li
         }
     }
 
-    cg.uqPromoteToScope(pv, p64, pt, outerSc)
     pslot = cg.nextTmp()
     cg.emit(pslot + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
-    cg.emit("store i64 " + p64 + ", ptr " + pslot)
+    if selStride == 8 {
+        cg.uqPromoteToScope(pv, p64, pt, outerSc)
+        cg.emit("store i64 " + p64 + ", ptr " + pslot)
+    } else {
+        pvStore = cg.coerceToType(pv, pt, selT)
+        if cg.tc.isTaggedUnion(selT) {
+            cgtPromoteTaggedUnionPayload(cg, pvStore, selT, outerSc)
+        }
+        cg.emit("store " + selLT + " " + pvStore + ", ptr " + pslot + cgAlignAttr(selLT))
+    }
     if takeE >= 0 {
         tv2 = cg.nextTmp()
         tv3 = cg.nextTmp()
@@ -1273,8 +1567,9 @@ func cgueEmitUpQueryExtended(cg: Codegen, n: Node, srcV: str, srcT: str)  -> str
         wValPtrs = List<str>()
         wHasPtrs = List<str>()
         for bi in range(len(bindNames)) {
+            wSt = colHas[bi] == "" ? cgtElemStride(cg, bindTys[bi]) : 8
             nc = cg.nextTmp()
-            cg.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 8, i8 0, i32 " + str(n.line) + ", i32 1)")
+            cg.emit(nc + " = call i64 @up_list_new(i32 " + qSc + ", i64 0, i64 " + str(wSt) + ", i8 0, i32 " + str(n.line) + ", i32 1)")
             wCols.push(nc)
             vp = cg.nextTmp()
             cg.emitAlloca(vp + " = alloca " + cg.llvmTy(bindTys[bi]))
@@ -1316,7 +1611,7 @@ func cgueEmitUpQueryExtended(cg: Codegen, n: Node, srcV: str, srcT: str)  -> str
         cg.popVarScope()
         cg.emit("br i1 " + wCond + ", label %" + lwp + ", label %" + lwn)
         cg.body.append(lwp + ":\n")
-        cg.uqCopyRowAppend(wiv, colVals, colHas, wCols, wHas, "", "", n.line)
+        cg.uqCopyRowAppend(wiv, bindTys, colVals, colHas, wCols, wHas, "", "", "", n.line)
         cg.emit("br label %" + lwn)
         cg.body.append(lwn + ":\n")
         wiv2 = cg.nextTmp()
@@ -1369,11 +1664,19 @@ func cgueEmitUpQuery(cg: Codegen, n: Node)  -> str {
 
     selT = cg.inferUpQueryNodeTy(n.c, n.s1, elemT)
     selK = cg.elemKind(selT)
+    elemStrideS = cgtElemStride(cg, elemT)
+    selStrideS = cgtElemStride(cg, selT)
+    selLTS = cg.llvmTy(selT)
 
     sc = cg.curScope
     if sc == "" { sc = "1" }
     outList = cg.nextTmp()
-    cg.emit(outList + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(selK) + ", i32 " + str(n.line) + ", i32 1)")
+    if cg.tc.isTaggedUnion(selT) {
+        tkSelS = cg.internStr(cgtTaggedUnionKindsStr(cg, selT))
+        cg.emit(outList + " = call i64 @up_list_new_tagged(i32 " + sc + ", i64 0, ptr " + tkSelS + ", i32 " + str(n.line) + ", i32 1)")
+    } else {
+        cg.emit(outList + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 " + str(selStrideS) + ", i8 " + str(selK) + ", i32 " + str(n.line) + ", i32 1)")
+    }
 
     srcLen = cg.nextTmp()
     cg.emit(srcLen + " = call i64 @up_list_len(i64 " + srcV + ", i32 " + str(n.line) + ", i32 1)")
@@ -1404,11 +1707,19 @@ func cgueEmitUpQuery(cg: Codegen, n: Node)  -> str {
 
     cg.body.append(lb + ":\n")
     ep = cg.nextTmp()
-    cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + srcV + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
-    raw = cg.nextTmp()
-    cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
-    ev = cg.fromI64(raw, elemT)
-    cg.emit("store " + elemLT + " " + ev + ", ptr " + vp)
+    if elemStrideS == 8 {
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + srcV + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep + ", !tbaa !20")
+        ev = cg.fromI64(raw, elemT)
+        cg.emit("store " + elemLT + " " + ev + ", ptr " + vp)
+    } else {
+        cg.emit(ep + " = call ptr @up_list_elem_ptr(i64 " + srcV + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        alES = cgAlignAttr(elemLT)
+        ev = cg.nextTmp()
+        cg.emit(ev + " = load " + elemLT + ", ptr " + ep + alES)
+        cg.emit("store " + elemLT + " " + ev + ", ptr " + vp + alES)
+    }
 
     cg.pushVarScope()
     cg.bindVar(n.s1, vp, elemT, sc)
@@ -1446,11 +1757,19 @@ func cgueEmitUpQuery(cg: Codegen, n: Node)  -> str {
 
     pv = cg.emitExpr(n.c)
     pt = cg.lastType
-    p64 = cg.toI64(pv, pt)
-    cg.uqPromoteToScope(pv, p64, pt, sc)
     pslot = cg.nextTmp()
     cg.emit(pslot + " = call ptr @up_list_push_slot(i64 " + outList + ", i32 " + str(n.line) + ", i32 1)")
-    cg.emit("store i64 " + p64 + ", ptr " + pslot)
+    if selStrideS == 8 {
+        p64 = cg.toI64(pv, pt)
+        cg.uqPromoteToScope(pv, p64, pt, sc)
+        cg.emit("store i64 " + p64 + ", ptr " + pslot)
+    } else {
+        pvStoreS = cg.coerceToType(pv, pt, selT)
+        if cg.tc.isTaggedUnion(selT) {
+            cgtPromoteTaggedUnionPayload(cg, pvStoreS, selT, sc)
+        }
+        cg.emit("store " + selLTS + " " + pvStoreS + ", ptr " + pslot + cgAlignAttr(selLTS))
+    }
     if takeE >= 0 {
         tv2 = cg.nextTmp()
         tv3 = cg.nextTmp()

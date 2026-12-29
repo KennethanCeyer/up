@@ -17,10 +17,12 @@ This document records the systematic test-gap audit, adversarial defect discover
 
 ### `upx` Bytecode VM, JIT & Interpreter (`repos/upx`)
 
+> **Frontend unification note**: As of `upx v0.2.10+` (`up v0.5.10+`), `upx` delegates lexing, parsing, typechecking, and borrow checking directly to `up/src/{lexer,parser,types,borrow}.up` via `upx/src/upx_frontend.up` (the historical standalone `upx_lexer.up`/`upx_parser.up` files were removed). The entries below record defects fixed prior to and during unification.
+
 | Subsystem | Files Audited | Root-Cause Defects Discovered & Fixed |
 | --- | --- | --- |
-| **Lexer** | `src/upx_lexer.up` | 1. UTF-8 BOM triggered parser infinite hang -> skipped leading BOM cleanly.<br>2. Empty/invalid `0x`/`0b`/`0o` literals silently parsed as `0` -> emitted `E_INVALID_NUMBER`. |
-| **Parser** | `src/upx_parser.up` | 1. Lexer diagnostics (`sc.diags`) were never copied into `p.errs`, causing `upx run`/`upx check` to silently ignore lexer errors -> propagated into `p.errs`.<br>2. Same-line error recovery stopping on `}` and malformed `enum` caused infinite hangs -> added progress guards.<br>3. Deeply nested expressions/blocks/types caused `SIGSEGV` -> added `depth` limit (256) with `E_NESTING_LIMIT`. |
+| **Lexer** | `up/src/lexer.up` *(formerly `upx_lexer.up`)* | 1. UTF-8 BOM triggered parser infinite hang -> skipped leading BOM cleanly.<br>2. Empty/invalid `0x`/`0b`/`0o` literals silently parsed as `0` -> emitted `E_INVALID_NUMBER`. |
+| **Parser** | `up/src/parser.up` *(formerly `upx_parser.up`)* | 1. Lexer diagnostics (`sc.diags`) were never copied into `p.errs`, causing `upx run`/`upx check` to silently ignore lexer errors -> propagated into `p.errs`.<br>2. Same-line error recovery stopping on `}` and malformed `enum` caused infinite hangs -> added progress guards.<br>3. Deeply nested expressions/blocks/types caused `SIGSEGV` -> added `depth` limit (256) with `E_NESTING_LIMIT`. |
 | **x86-64 JIT** | `src/jit.up` | `BcOp.Mod` and `BcOp.FloorDiv` checked `divisor == 0` but not `divisor == -1`, causing hardware `SIGFPE` on `INT64_MIN % -1` and `INT64_MIN // -1` -> added fast `cmp rcx, -1` guard returning `0` / `-rax`. |
 | **Interpreter** | `src/interp.up` | `%= 0`, `/= 0`, and `% 0` lacked zero checks and crashed the host process instead of setting `vm.hasError` -> added `E_DIV_ZERO` guards. |
 | **CLI** | `src/cli.up` | `upx run /tmp` passed a directory to `fopen`/`fseek`/`ftell`, exiting `0` silently or risking `LONG_MAX` allocation overflow -> rejected directories in `upxTryReadFile`. |

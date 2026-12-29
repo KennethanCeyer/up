@@ -4,7 +4,8 @@ import TokKind from token
 import Node, NodeKind from ast
 import Codegen from codegen
 import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
-import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgAlignAttr, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
+import cgtElemStride, cgtTaggedUnionKindsStr, cgtPromoteTaggedUnionPayload, cgtOptPrimToStr, cgtUnionToStr, cgtEmitAnyToStr from codegen_types
 
 
 func cguInferUpQueryNodeTyMulti(cg: Codegen, id: int, bindNames: List<str>, bindTys: List<str>)  -> str {
@@ -74,8 +75,61 @@ func cguUqSplitAnd(cg: Codegen, id: int, out: List<int>) {
 }
 
 
+func cguUqEmitKeyMap(cg: Codegen, keyTy: str) -> str {
+    b = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(keyTy)))
+    if cg.tc.isTaggedUnion(keyTy) || b == "StrSpan" || upIsSimdType(b) {
+        r = cg.nextTmp()
+        cg.emit(r + " = call i64 @up_gmap_new(i8 1, i8 0)")
+        return r
+    }
+    return cg.emitGmapNew(keyTy, 0)
+}
+
+
 func cguUqNormalizeKey64(cg: Codegen, val: str, ty: str)  -> str {
+    if cg.tc.isTaggedUnion(ty) {
+        tagU8 = cg.nextTmp()
+        cg.emit(tagU8 + " = extractvalue { i8, i64 } " + val + ", 0")
+        tagU = cg.nextTmp()
+        cg.emit(tagU + " = zext i8 " + tagU8 + " to i64")
+        tStr = cg.nextTmp()
+        cg.emit(tStr + " = call ptr @up_int_to_str(i64 " + tagU + ")")
+        p1 = cg.nextTmp()
+        cg.emit(p1 + " = call ptr @up_str_concat(ptr " + tStr + ", ptr " + cg.internStr(":") + ")")
+        vStr = cgtUnionToStr(cg, val, ty)
+        full = cg.nextTmp()
+        cg.emit(full + " = call ptr @up_str_concat(ptr " + p1 + ", ptr " + vStr + ")")
+        return cg.toI64(full, "str")
+    }
+    if cg.isOptPrim(ty) {
+        nnO = cg.emitIsNonNil(val, "{ i8, i64 }")
+        payO = cg.nextTmp()
+        cg.emit(payO + " = extractvalue { i8, i64 } " + val + ", 1")
+        bO = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(ty)))
+        normO = payO
+        if upIsFloatType(bO) {
+            fvO = cg.nextTmp()
+            nzO = cg.nextTmp()
+            bcO = cg.nextTmp()
+            cg.emit(fvO + " = bitcast i64 " + payO + " to double")
+            cg.emit(nzO + " = fadd double " + fvO + ", 0.0")
+            cg.emit(bcO + " = bitcast double " + nzO + " to i64")
+            normO = bcO
+        }
+        rO = cg.nextTmp()
+        cg.emit(rO + " = select i1 " + nnO + ", i64 " + normO + ", i64 -9223372036854775807")
+        return rO
+    }
     b = cg.tc.normalizeEnumType(cg.stripOpt(cg.tc.stripFrozen(ty)))
+    if b == "StrSpan" {
+        spS = cg.nextTmp()
+        cg.emit(spS + " = call ptr @up_span_to_str(%UpSpan " + val + ")")
+        return cg.toI64(spS, "str")
+    }
+    if upIsSimdType(b) {
+        simS = cgtEmitAnyToStr(cg, val, ty)
+        return cg.toI64(simS, "str")
+    }
     if upIsFloatType(b) {
         nz = cg.nextTmp()
         cg.emit(nz + " = fadd double " + val + ", 0.0")
@@ -83,7 +137,7 @@ func cguUqNormalizeKey64(cg: Codegen, val: str, ty: str)  -> str {
         cg.emit(bc + " = bitcast double " + nz + " to i64")
         return bc
     }
-    if b == "str" && ty.endsWith("?") {
+    if b == "str" && cg.tc.stripFrozen(ty).endsWith("?") {
         nilSent = cg.internStr("\x01__up_nil_str_key__")
         isN = cg.nextTmp()
         safeP = cg.nextTmp()
@@ -149,9 +203,15 @@ func cguEmitUpQueryGroupMethod(cg: Codegen, n: Node, recv: str, rt: str)  -> str
         return cnt
     }
 
+    itemStride = cgtElemStride(cg, itemT)
     if m == "items" {
         outL = cg.nextTmp()
-        cg.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 8, i8 " + str(cg.elemKind(itemT)) + ", i32 " + str(n.line) + ", i32 1)")
+        if cg.tc.isTaggedUnion(itemT) {
+            tkIt = cg.internStr(cgtTaggedUnionKindsStr(cg, itemT))
+            cg.emit(outL + " = call i64 @up_list_new_tagged(i32 " + sc + ", i64 0, ptr " + tkIt + ", i32 " + str(n.line) + ", i32 1)")
+        } else {
+            cg.emit(outL + " = call i64 @up_list_new(i32 " + sc + ", i64 0, i64 " + str(itemStride) + ", i8 " + str(cg.elemKind(itemT)) + ", i32 " + str(n.line) + ", i32 1)")
+        }
         ip = cg.nextTmp()
         cg.emitAlloca(ip + " = alloca i64")
         cg.emit("store i64 0, ptr " + ip)
@@ -167,14 +227,25 @@ func cguEmitUpQueryGroupMethod(cg: Codegen, n: Node, recv: str, rt: str)  -> str
         cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
         cg.body.append(lb + ":\n")
         ep = cg.nextTmp()
-        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
-        raw = cg.nextTmp()
-        cg.emit(raw + " = load i64, ptr " + ep)
-        ev = cg.fromI64(raw, itemT)
-        cg.uqPromoteToScope(ev, raw, itemT, sc)
         ps = cg.nextTmp()
-        cg.emit(ps + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
-        cg.emit("store i64 " + raw + ", ptr " + ps)
+        if itemStride == 8 {
+            cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+            raw = cg.nextTmp()
+            cg.emit(raw + " = load i64, ptr " + ep)
+            ev = cg.fromI64(raw, itemT)
+            cg.uqPromoteToScope(ev, raw, itemT, sc)
+            cg.emit(ps + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store i64 " + raw + ", ptr " + ps)
+        } else {
+            cg.emit(ep + " = call ptr @up_list_elem_ptr(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+            ev = cg.nextTmp()
+            cg.emit(ev + " = load " + itemLT + ", ptr " + ep + cgAlignAttr(itemLT))
+            if cg.tc.isTaggedUnion(itemT) {
+                cgtPromoteTaggedUnionPayload(cg, ev, itemT, sc)
+            }
+            cg.emit(ps + " = call ptr @up_list_push_slot(i64 " + outL + ", i32 " + str(n.line) + ", i32 1)")
+            cg.emit("store " + itemLT + " " + ev + ", ptr " + ps + cgAlignAttr(itemLT))
+        }
         iv2 = cg.nextTmp()
         cg.emit(iv2 + " = add i64 " + iv + ", 1")
         cg.emit("store i64 " + iv2 + ", ptr " + ip)
@@ -202,7 +273,7 @@ func cguEmitUpQueryGroupMethod(cg: Codegen, n: Node, recv: str, rt: str)  -> str
             if upIsFnType(fnTy) { valT = upFnRetType(fnTy) }
         }
     }
-    isOptVal = valT.endsWith("?")
+    isOptVal = cg.tc.stripFrozen(valT).endsWith("?")
     baseT = cg.stripOpt(cg.tc.stripFrozen(valT))
     isFlt = upIsFloatType(baseT)
     valLT = cg.llvmTy(baseT)
@@ -252,10 +323,17 @@ func cguEmitUpQueryGroupMethod(cg: Codegen, n: Node, recv: str, rt: str)  -> str
     cg.emit("br i1 " + cm + ", label %" + lb + ", label %" + le)
     cg.body.append(lb + ":\n")
     ep = cg.nextTmp()
-    cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
-    raw = cg.nextTmp()
-    cg.emit(raw + " = load i64, ptr " + ep)
-    ev = cg.fromI64(raw, itemT)
+    ev = ""
+    if itemStride == 8 {
+        cg.emit(ep + " = call ptr @up_list_elem_ptr_8(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        raw = cg.nextTmp()
+        cg.emit(raw + " = load i64, ptr " + ep)
+        ev = cg.fromI64(raw, itemT)
+    } else {
+        cg.emit(ep + " = call ptr @up_list_elem_ptr(i64 " + itemsH + ", i64 " + iv + ", i32 " + str(n.line) + ", i32 1)")
+        ev = cg.nextTmp()
+        cg.emit(ev + " = load " + itemLT + ", ptr " + ep + cgAlignAttr(itemLT))
+    }
     cg.emit("store " + itemLT + " " + ev + ", ptr " + itemPtr)
 
     sv = cg.uqEvalGroupSelector(argId, itemPtr, ev, itemT, closH, fnTy, n.line)
@@ -613,6 +691,12 @@ func cguUqEmitParamToStr(cg: Codegen, exprId: int)  -> List<str> {
     if pt == "nil" {
         out.push("nil")
         out.push(cg.internStr(""))
+        return out
+    }
+    if cg.isOptPrim(pt) {
+        svO = cgtOptPrimToStr(cg, pv, pt)
+        out.push(pt)
+        out.push(svO)
         return out
     }
     if base == "str" {

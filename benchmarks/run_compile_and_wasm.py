@@ -141,8 +141,13 @@ def run_compile_time():
 
 
 def run_wasm_benchmarks():
-    if not shutil.which("zig"):
-        print("\n=== [up WebAssembly wasm32-wasi] SKIPPED (zig not installed in lang-peers profile) ===", flush=True)
+    has_wasi_c = bool(
+        (os.environ.get("WASI_SDK_PATH") and os.path.exists(os.path.join(os.environ["WASI_SDK_PATH"], "bin", "clang")))
+        or (os.environ.get("UP_WASI_SYSROOT") and (shutil.which("clang-18") or shutil.which("clang")))
+        or shutil.which("zig")
+    )
+    if not has_wasi_c:
+        print("\n=== [up WebAssembly wasm32-wasi] SKIPPED (no WASI_SDK_PATH / UP_WASI_SYSROOT+clang available for C peer) ===", flush=True)
         return {}
     print("\n=== [up WebAssembly wasm32-wasi] ===", flush=True)
     if shutil.which("rustup"):

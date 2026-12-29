@@ -6,7 +6,7 @@ import Node, NodeKind from ast
 import Codegen from codegen
 import upCanonBuiltin, upIsIntType, upIsUnsigned64, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
 import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
-import cgtElemStride, cgtEnsureCollEqFn, cgtTaggedUnionKindsStr from codegen_types
+import cgtElemStride, cgtEnsureCollEqFn, cgtEnsureTupleEqFn, cgtTaggedUnionKindsStr from codegen_types
 
 func cgeEmitBinarySpecial(cg: Codegen, n: Node, r: str, lv: str, lt: str, lOptHas: str, rv: str, rt: str, rOptHas: str) -> str {
     if (n.i1 == TokKind.Eq || n.i1 == TokKind.Ne) && rt == "nil" && lOptHas != "" {
@@ -560,6 +560,7 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
     }
     cty = cg.llvmTy(lt)
     if lt == "nil" { cty = cg.llvmTy(rt) }
+    else if !cty.startsWith("{ i8, <") && cg.llvmTy(rt).startsWith("{ i8, <") { cty = cg.llvmTy(rt) }
     lvC = cg.coerceToLlvm(lv, lt, cty)
     rvC = cg.coerceToLlvm(rv, rt, cty)
     if cty == "double" {
@@ -614,19 +615,17 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
         }
         lb = cg.stripOpt(cg.tc.stripFrozen(lt))
         rb = cg.stripOpt(cg.tc.stripFrozen(rt))
-        if lb == rb && cg.tc.isTupleType(lb) && cg.tc.isHashableType(lb) {
-            tcls = cg.tc.resolveCls(lb)
-            if cg.tc.clsIds.has(tcls) && cg.isClassReachable(tcls) {
-                eqR = cg.nextTmp()
-                cg.emit(eqR + " = call i1 @up_eq_" + tcls + "(i64 " + lv + ", i64 " + rv + ")")
-                if n.i1 == TokKind.Eq {
-                    cg.lastType = "bool"
-                    return eqR
-                }
-                cg.emit(r + " = xor i1 " + eqR + ", true")
+        if lb == rb && cg.tc.isTupleType(lb) {
+            tEqFnB = cgtEnsureTupleEqFn(cg, lb)
+            eqR = cg.nextTmp()
+            cg.emit(eqR + " = call i1 " + tEqFnB + "(i64 " + lv + ", i64 " + rv + ")")
+            if n.i1 == TokKind.Eq {
                 cg.lastType = "bool"
-                return r
+                return eqR
             }
+            cg.emit(r + " = xor i1 " + eqR + ", true")
+            cg.lastType = "bool"
+            return r
         }
         if lb == rb && (lb.startsWith("Map<") || lb.startsWith("Set<")) {
             eqR = cg.nextTmp()
@@ -640,7 +639,17 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
             cg.lastType = "bool"
             return r
         }
-        if lb == rb && (lb.startsWith("List<") || lb.startsWith("Array[")) {
+        sameListLike = lb == rb
+        if !sameListLike && (lb.startsWith("List<") || lb.startsWith("Array[")) && (rb.startsWith("List<") || rb.startsWith("Array[")) {
+            elL = cg.listElemTy(lb)
+            elR = cg.listElemTy(rb)
+            elLB = cg.stripOpt(cg.tc.stripFrozen(elL))
+            elRB = cg.stripOpt(cg.tc.stripFrozen(elR))
+            if upIsSimdType(elLB) && upIsSimdType(elRB) && upCanonSimdType(elLB) == upCanonSimdType(elRB) && (elL.endsWith("?") == elR.endsWith("?")) {
+                sameListLike = true
+            }
+        }
+        if sameListLike && (lb.startsWith("List<") || lb.startsWith("Array[")) {
             eqR = cg.nextTmp()
             eqFnL = cg.ensureCollEqFn(lb)
             cg.emit(eqR + " = call i1 " + eqFnL + "(i64 " + lv + ", i64 " + rv + ")")
@@ -666,6 +675,147 @@ func cgeEmitBinaryNumCmp(cg: Codegen, n: Node, r: str, lv: str, lt: str, rv: str
         if lb == rb && lb == "ByteBuf" {
             eqR = cg.nextTmp()
             cg.emit(eqR + " = call i1 @up_bytebuf_equals(i64 " + lv + ", i64 " + rv + ")")
+            if n.i1 == TokKind.Eq {
+                cg.lastType = "bool"
+                return eqR
+            }
+            cg.emit(r + " = xor i1 " + eqR + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        if cty.startsWith("{ i8, <") && (lt == "nil" || rt == "nil") {
+            svNonNil = (lt == "nil") ? rvC : lvC
+            nnSv = cg.emitIsNonNil(svNonNil, cty)
+            if n.i1 == TokKind.Ne {
+                cg.lastType = "bool"
+                return nnSv
+            }
+            cg.emit(r + " = xor i1 " + nnSv + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        if cty.startsWith("<") && (lt == "nil" || rt == "nil") {
+            cg.lastType = "bool"
+            return (n.i1 == TokKind.Ne) ? "true" : "false"
+        }
+        if upIsSimdType(lb) && upIsSimdType(rb) && upCanonSimdType(lb) == upCanonSimdType(rb) && cty.startsWith("{ i8, <") {
+            csEqO = upCanonSimdType(lb)
+            vtyEqO = cg.llvmTy(csEqO)
+            lanesEqO = upSimdLanes(csEqO)
+            tgLO = cg.nextTmp()
+            tgRO = cg.nextTmp()
+            isNL = cg.nextTmp()
+            isNR = cg.nextTmp()
+            bothN = cg.nextTmp()
+            anyN = cg.nextTmp()
+            resEqP = cg.nextTmp()
+            cg.emitAlloca(resEqP + " = alloca i1")
+            cg.emit("store i1 false, ptr " + resEqP)
+            cg.emit(tgLO + " = extractvalue " + cty + " " + lvC + ", 0")
+            cg.emit(tgRO + " = extractvalue " + cty + " " + rvC + ", 0")
+            cg.emit(isNL + " = icmp eq i8 " + tgLO + ", 0")
+            cg.emit(isNR + " = icmp eq i8 " + tgRO + ", 0")
+            cg.emit(bothN + " = and i1 " + isNL + ", " + isNR)
+            cg.emit(anyN + " = or i1 " + isNL + ", " + isNR)
+            lBothN = cg.nextLbl("simdeq_bn")
+            lChkO = cg.nextLbl("simdeq_ck")
+            lCmpO = cg.nextLbl("simdeq_cm")
+            lEndO = cg.nextLbl("simdeq_en")
+            cg.emit("br i1 " + bothN + ", label %" + lBothN + ", label %" + lChkO)
+            cg.body.append(lBothN + ":\n")
+            cg.emit("store i1 true, ptr " + resEqP)
+            cg.emit("br label %" + lEndO)
+            cg.body.append(lChkO + ":\n")
+            cg.emit("br i1 " + anyN + ", label %" + lEndO + ", label %" + lCmpO)
+            cg.body.append(lCmpO + ":\n")
+            vlO = cg.nextTmp()
+            vrO = cg.nextTmp()
+            cg.emit(vlO + " = extractvalue " + cty + " " + lvC + ", 1")
+            cg.emit(vrO + " = extractvalue " + cty + " " + rvC + ", 1")
+            vecCmpO = cg.nextTmp()
+            if upSimdIsInt(csEqO) { cg.emit(vecCmpO + " = icmp eq " + vtyEqO + " " + vlO + ", " + vrO) }
+            else { cg.emit(vecCmpO + " = fcmp oeq " + vtyEqO + " " + vlO + ", " + vrO) }
+            accEqO = cg.nextTmp()
+            cg.emit(accEqO + " = extractelement <" + str(lanesEqO) + " x i1> " + vecCmpO + ", i32 0")
+            for liEqO in range(1, lanesEqO) {
+                elEqO = cg.nextTmp()
+                cg.emit(elEqO + " = extractelement <" + str(lanesEqO) + " x i1> " + vecCmpO + ", i32 " + str(liEqO))
+                nxtEqO = cg.nextTmp()
+                cg.emit(nxtEqO + " = and i1 " + accEqO + ", " + elEqO)
+                accEqO = nxtEqO
+            }
+            cg.emit("store i1 " + accEqO + ", ptr " + resEqP)
+            cg.emit("br label %" + lEndO)
+            cg.body.append(lEndO + ":\n")
+            outEqO = cg.nextTmp()
+            cg.emit(outEqO + " = load i1, ptr " + resEqP)
+            if n.i1 == TokKind.Eq {
+                cg.lastType = "bool"
+                return outEqO
+            }
+            cg.emit(r + " = xor i1 " + outEqO + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        if upIsSimdType(lb) && upIsSimdType(rb) && upCanonSimdType(lb) == upCanonSimdType(rb) && cty.startsWith("<") {
+            csEq = upCanonSimdType(lb)
+            vtyEq = cg.llvmTy(csEq)
+            lanesEq = upSimdLanes(csEq)
+            vecCmp = cg.nextTmp()
+            if upSimdIsInt(csEq) {
+                cg.emit(vecCmp + " = icmp eq " + vtyEq + " " + lvC + ", " + rvC)
+            } else {
+                cg.emit(vecCmp + " = fcmp oeq " + vtyEq + " " + lvC + ", " + rvC)
+            }
+            accEq = cg.nextTmp()
+            cg.emit(accEq + " = extractelement <" + str(lanesEq) + " x i1> " + vecCmp + ", i32 0")
+            for liEq in range(1, lanesEq) {
+                elEq = cg.nextTmp()
+                cg.emit(elEq + " = extractelement <" + str(lanesEq) + " x i1> " + vecCmp + ", i32 " + str(liEq))
+                nxtEq = cg.nextTmp()
+                cg.emit(nxtEq + " = and i1 " + accEq + ", " + elEq)
+                accEq = nxtEq
+            }
+            if n.i1 == TokKind.Eq {
+                cg.lastType = "bool"
+                return accEq
+            }
+            cg.emit(r + " = xor i1 " + accEq + ", true")
+            cg.lastType = "bool"
+            return r
+        }
+        if lb == rb && lb == "Date" && !cg.tc.clsIds.has("Date") && lt != "nil" && rt != "nil" {
+            sameH = cg.nextTmp()
+            lSame = cg.nextLbl("date_eq_same")
+            lChkZ = cg.nextLbl("date_eq_chkz")
+            lNil = cg.nextLbl("date_eq_nil")
+            lCmp = cg.nextLbl("date_eq_cmp")
+            lDone = cg.nextLbl("date_eq_done")
+            cg.emit(sameH + " = icmp eq i64 " + lv + ", " + rv)
+            cg.emit("br i1 " + sameH + ", label %" + lSame + ", label %" + lChkZ)
+            cg.body.append(lSame + ":\n")
+            cg.emit("br label %" + lDone)
+            cg.body.append(lChkZ + ":\n")
+            lz = cg.nextTmp()
+            rz = cg.nextTmp()
+            ez = cg.nextTmp()
+            cg.emit(lz + " = icmp eq i64 " + lv + ", 0")
+            cg.emit(rz + " = icmp eq i64 " + rv + ", 0")
+            cg.emit(ez + " = or i1 " + lz + ", " + rz)
+            cg.emit("br i1 " + ez + ", label %" + lNil + ", label %" + lCmp)
+            cg.body.append(lNil + ":\n")
+            cg.emit("br label %" + lDone)
+            cg.body.append(lCmp + ":\n")
+            lu = cg.nextTmp()
+            ru = cg.nextTmp()
+            uc = cg.nextTmp()
+            cg.emit(lu + " = call i64 @up_date_unix(i64 " + lv + ")")
+            cg.emit(ru + " = call i64 @up_date_unix(i64 " + rv + ")")
+            cg.emit(uc + " = icmp eq i64 " + lu + ", " + ru)
+            cg.emit("br label %" + lDone)
+            cg.body.append(lDone + ":\n")
+            eqR = cg.nextTmp()
+            cg.emit(eqR + " = phi i1 [ true, %" + lSame + " ], [ false, %" + lNil + " ], [ " + uc + ", %" + lCmp + " ]")
             if n.i1 == TokKind.Eq {
                 cg.lastType = "bool"
                 return eqR
@@ -736,11 +886,12 @@ func cgeEmitElvis(cg: Codegen, n: Node) -> str {
     if lt == "nil" {
         return cg.emitExpr(n.b)
     }
+    ltUnf = cg.tc.stripFrozen(lt)
     lLlvm = cg.llvmTy(lt)
     nn = ""
-    if !lt.endsWith("?") && lt != "nil" && !cg.tc.isTaggedUnion(cg.tc.stripFrozen(lt)) {
+    if !ltUnf.endsWith("?") && ltUnf != "nil" && !cg.tc.isTaggedUnion(ltUnf) {
         nn = "true"
-    } else if hasFlag != "" && cg.isPrimTy(cg.stripOpt(lt)) && !cg.isOptPrim(lt) {
+    } else if hasFlag != "" && cg.isPrimTy(cg.stripOpt(ltUnf)) && !cg.isOptPrim(ltUnf) {
         nn = hasFlag
     } else {
         nn = cg.emitIsNonNil(lv, lLlvm)
@@ -753,11 +904,12 @@ func cgeEmitElvis(cg: Codegen, n: Node) -> str {
     if cg.curFuncReadOnly && len(cg.roDerefCache) > 0 { cg.roDerefCache = Map<str, str>() }
     rv = cg.emitExpr(n.b)
     rt = cg.lastType
-    baseL = cg.stripOpt(lt)
+    rtUnf = cg.tc.stripFrozen(rt)
+    baseL = cg.stripOpt(ltUnf)
     resTy = baseL
-    if rt == "nil" || rt.endsWith("?") {
+    if rtUnf == "nil" || rtUnf.endsWith("?") {
         resTy = cg.tc.makeOpt(baseL)
-    } else if (baseL == "int" && rt == "float") || (baseL == "float" && rt == "int") {
+    } else if (baseL == "int" && rtUnf == "float") || (baseL == "float" && rtUnf == "int") {
         resTy = "float"
     }
     resLlvm = cg.llvmTy(resTy)
@@ -835,12 +987,14 @@ func cgeEmitTernary(cg: Codegen, n: Node) -> str {
     eOptHas = cg.lastOptHasVal
     cg.popCondNarrow(eVars, eTys, ePtrs)
     cg.emit("br label %" + lElseFin)
+    ttUnf = cg.tc.stripFrozen(tt)
+    etUnf = cg.tc.stripFrozen(et)
     resTy = tt
-    if tt == "nil" && et == "nil" { resTy = "nil" }
-    else if tt == "nil" { resTy = cg.tc.makeOpt(et) }
-    else if et == "nil" { resTy = cg.tc.makeOpt(tt) }
-    else if (tt == "int" && et == "float") || (tt == "float" && et == "int") { resTy = "float" }
-    else if tt.endsWith("?") || et.endsWith("?") { resTy = cg.tc.makeOpt(cg.stripOpt(tt)) }
+    if ttUnf == "nil" && etUnf == "nil" { resTy = "nil" }
+    else if ttUnf == "nil" { resTy = cg.tc.makeOpt(etUnf) }
+    else if etUnf == "nil" { resTy = cg.tc.makeOpt(ttUnf) }
+    else if (ttUnf == "int" && etUnf == "float") || (ttUnf == "float" && etUnf == "int") { resTy = "float" }
+    else if ttUnf.endsWith("?") || etUnf.endsWith("?") { resTy = cg.tc.makeOpt(cg.stripOpt(ttUnf)) }
     resLlvm = cg.llvmTy(resTy)
     if resTy == "nil" || resLlvm == "void" {
         cg.body.append(lThenFin + ":\n")
@@ -899,11 +1053,12 @@ func cgeEmitTryProp(cg: Codegen, n: Node) -> str {
     lv = cg.emitExpr(n.a)
     lt = cg.lastType
     hasFlag = cg.lastOptHasVal
+    ltUnfP = cg.tc.stripFrozen(lt)
     lLlvm = cg.llvmTy(lt)
     nn = ""
-    if !lt.endsWith("?") && lt != "nil" && !cg.tc.isTaggedUnion(cg.tc.stripFrozen(lt)) {
+    if !ltUnfP.endsWith("?") && ltUnfP != "nil" && !cg.tc.isTaggedUnion(ltUnfP) {
         nn = "true"
-    } else if hasFlag != "" && cg.isPrimTy(cg.stripOpt(lt)) && !cg.isOptPrim(lt) {
+    } else if hasFlag != "" && cg.isPrimTy(cg.stripOpt(ltUnfP)) && !cg.isOptPrim(ltUnfP) {
         nn = hasFlag
     } else {
         nn = cg.emitIsNonNil(lv, lLlvm)

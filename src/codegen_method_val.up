@@ -6,7 +6,7 @@ import Codegen from codegen
 import upCanonBuiltin, upIsIntType, upIsUnsigned64, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
 import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 import cgLookupStdlibCall from codegen_stdlib
-import cgtEmitSafeFloatToInt, cgtElemStride, cgtTaggedUnionKindsStr, cgtUnboxSideResult from codegen_types
+import cgtEmitSafeFloatToInt, cgtElemStride, cgtTaggedUnionKindsStr, cgtUnboxSideResult, cgtOptPrimToStr, cgtUnionToStr, cgtEmitAnyToStr from codegen_types
 
 
 func cgmvBig0Sub1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
@@ -363,10 +363,28 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                 return r
             }
         }
+        if upIsFloatType(rt) && (m == "is_nan" || m == "is_inf" || m == "is_finite") {
+            r = cg.nextTmp()
+            fnF = "up_math_isnan"
+            if m == "is_inf" { fnF = "up_math_isinf" }
+            else if m == "is_finite" { fnF = "up_math_isfinite" }
+            cg.emit(r + " = call i1 @" + fnF + "(double " + recv + ")")
+            cg.lastType = "bool"
+            return r
+        }
         if m == "to_float" {
             if len(n.kids) == 1 {
                 prec = cg.emitExpr(n.kids[0])
-                fv = cg.coerceFloat(recv, rt)
+                fv = ""
+                if cg.isStrLike(rt) {
+                    fv = cg.nextTmp()
+                    cg.emit(fv + " = call double @up_str_to_float(ptr " + recv + ")")
+                } else if rt == "StrSpan" {
+                    fv = cg.nextTmp()
+                    cg.emit(fv + " = call double @up_span_to_float(%UpSpan " + recv + ")")
+                } else {
+                    fv = cg.coerceFloat(recv, rt)
+                }
                 r = cg.nextTmp()
                 cg.emit(r + " = call ptr @up_format_float(double " + fv + ", i64 " + prec + ")")
                 cg.lastType = "str"
@@ -376,6 +394,7 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             if cg.isStrLike(rt) { cg.emit(r + " = call double @up_str_to_float(ptr " + recv + ")") }
             else if rt == "StrSpan" { cg.emit(r + " = call double @up_span_to_float(%UpSpan " + recv + ")") }
             else if upIsFloatType(rt) { cg.lastType = "float"; return recv }
+            else if rt == "bool" { cg.emit(r + " = uitofp i1 " + recv + " to double") }
             else if upIsUnsigned64(rt) { cg.emit(r + " = uitofp i64 " + recv + " to double") }
             else { cg.emit(r + " = sitofp i64 " + recv + " to double") }
             cg.lastType = "float"
@@ -395,22 +414,8 @@ func cgmvEmitValPart1(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             return r
         }
         if m == "to_str" {
-            if cg.isStrLike(rt) { cg.lastType = "str"; return recv }
-            r = cg.nextTmp()
-            if rt == "StrSpan" { cg.emit(r + " = call ptr @up_span_to_str(%UpSpan " + recv + ")") }
-            else if rt == "Bytes" { cg.emit(r + " = call ptr @up_bytes_to_str(i64 " + recv + ")") }
-            else if rt == "ByteBuf" { cg.emit(r + " = call ptr @up_bytebuf_to_str(i64 " + recv + ")") }
-            else if rt == "StrBuf" { cg.emit(r + " = call ptr @up_strbuf_str(i64 " + recv + ")") }
-            else if rt == "Error" { cg.emit(r + " = call ptr @up_err_msg(i64 " + recv + ")") }
-            else if upIsFloatType(rt) { cg.emit(r + " = call ptr @up_float_to_str(double " + recv + ")") }
-            else if upIsUnsigned64(rt) { cg.emit(r + " = call ptr @up_str_from_u64(i64 " + recv + ")") }
-            else if rt == "bool" {
-                b8 = cg.nextTmp()
-                cg.emit(b8 + " = zext i1 " + recv + " to i8")
-                cg.emit(r + " = call ptr @up_bool_to_str(i8 " + b8 + ")")
-            } else { cg.emit(r + " = call ptr @up_int_to_str(i64 " + recv + ")") }
             cg.lastType = "str"
-            return r
+            return cgtEmitAnyToStr(cg, recv, rt)
         }
     }
     if m == "to_bytes" && cg.isStrLike(rt) {
@@ -607,7 +612,7 @@ func cgmvEmitValPart2(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
 }
 
 func cgmvEmitValDynLib(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOptHas: str, m: str) -> str {
-    if cg.stripOpt(rt) == "DynLib" {
+    if !cg.tc.clsIds.has(cg.stripOpt(rt)) && cg.stripOpt(rt) == "DynLib" {
         if m == "is_valid" {
             r = cg.nextTmp()
             cg.emit(r + " = call i1 @up_dynlib_is_valid(i64 " + recv + ")")
@@ -1580,6 +1585,14 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             cg.lastType = "int"
             return r
         }
+        if m == "is_empty" {
+            ln = cg.nextTmp()
+            r = cg.nextTmp()
+            cg.emit(ln + " = call i64 @up_bytes_len(i64 " + recv + ")")
+            cg.emit(r + " = icmp eq i64 " + ln + ", 0")
+            cg.lastType = "bool"
+            return r
+        }
         if m == "ptr" || m == "c_ptr" {
             r = cg.nextTmp()
             cg.emit(r + " = call i64 @up_c_bytes_ptr(i64 " + recv + ")")
@@ -1934,7 +1947,7 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             return r
         }
     }
-    if rt == "Chan" {
+    if !cg.tc.clsIds.has(rt) && rt == "Chan" {
         if m == "send" {
             v = cg.emitExpr(n.kids[0])
             r = cg.nextTmp()
@@ -2049,7 +2062,7 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             return r
         }
     }
-    if rt == "ChildProcess" {
+    if !cg.tc.clsIds.has(rt) && rt == "ChildProcess" {
         if m == "pid" || m == "wait" {
             r = cg.nextTmp()
             cg.emit(r + " = call i64 @up_child_proc_" + m + "(i64 " + recv + ")")
@@ -2104,7 +2117,7 @@ func cgmvEmitValPart7(cg: Codegen, n: Node, rn: Node, recv: str, rtIn: str, recv
             return "0"
         }
     }
-    if rt == "Date" {
+    if rt == "Date" && !cg.tc.clsIds.has("Date") {
         if m == "unix" || m == "year" || m == "month" || m == "day" || m == "hour" || m == "minute" || m == "second" || m == "weekday" {
             r = cg.nextTmp()
             cg.emit(r + " = call i64 @up_date_" + m + "(i64 " + recv + ")")
@@ -2343,38 +2356,27 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                 cg.lastType = "int"
                 return r
             }
-            if m == "starts_with" {
+            if m == "starts_with" || m == "ends_with" || m == "contains" || m == "eq_str" {
                 a0 = cg.emitExpr(n.kids[0])
+                if cg.lastType == "StrSpan" {
+                    a0s = cg.nextTmp()
+                    cg.emit(a0s + " = call ptr @up_span_to_str(%UpSpan " + a0 + ")")
+                    a0 = a0s
+                }
                 r = cg.nextTmp()
-                cg.emit(r + " = call i1 @up_span_starts_with(%UpSpan " + recv + ", ptr " + a0 + ")")
+                cg.emit(r + " = call i1 @up_span_" + m + "(%UpSpan " + recv + ", ptr " + a0 + ")")
                 cg.lastType = "bool"
                 return r
             }
-            if m == "ends_with" {
+            if m == "index_of" || m == "last_index_of" {
                 a0 = cg.emitExpr(n.kids[0])
+                if cg.lastType == "StrSpan" {
+                    a0s = cg.nextTmp()
+                    cg.emit(a0s + " = call ptr @up_span_to_str(%UpSpan " + a0 + ")")
+                    a0 = a0s
+                }
                 r = cg.nextTmp()
-                cg.emit(r + " = call i1 @up_span_ends_with(%UpSpan " + recv + ", ptr " + a0 + ")")
-                cg.lastType = "bool"
-                return r
-            }
-            if m == "contains" {
-                a0 = cg.emitExpr(n.kids[0])
-                r = cg.nextTmp()
-                cg.emit(r + " = call i1 @up_span_contains(%UpSpan " + recv + ", ptr " + a0 + ")")
-                cg.lastType = "bool"
-                return r
-            }
-            if m == "index_of" {
-                a0 = cg.emitExpr(n.kids[0])
-                r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_span_index_of(%UpSpan " + recv + ", ptr " + a0 + ")")
-                cg.lastType = "int"
-                return r
-            }
-            if m == "last_index_of" {
-                a0 = cg.emitExpr(n.kids[0])
-                r = cg.nextTmp()
-                cg.emit(r + " = call i64 @up_span_last_index_of(%UpSpan " + recv + ", ptr " + a0 + ")")
+                cg.emit(r + " = call i64 @up_span_" + m + "(%UpSpan " + recv + ", ptr " + a0 + ")")
                 cg.lastType = "int"
                 return r
             }
@@ -2386,6 +2388,11 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             }
             if m == "strip_prefix" || m == "strip_suffix" {
                 a0 = cg.emitExpr(n.kids[0])
+                if cg.lastType == "StrSpan" {
+                    a0s = cg.nextTmp()
+                    cg.emit(a0s + " = call ptr @up_span_to_str(%UpSpan " + a0 + ")")
+                    a0 = a0s
+                }
                 r = cg.nextTmp()
                 cg.emit(r + " = call %UpSpan @up_span_" + m + "(%UpSpan " + recv + ", ptr " + a0 + ")")
                 cg.lastType = "StrSpan"
@@ -2403,13 +2410,6 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                 r = cg.nextTmp()
                 cg.emit(r + " = call i64 @up_str_chars(ptr " + spS + ")")
                 cg.lastType = "List<str>"
-                return r
-            }
-            if m == "eq_str" {
-                a0 = cg.emitExpr(n.kids[0])
-                r = cg.nextTmp()
-                cg.emit(r + " = call i1 @up_span_eq_str(%UpSpan " + recv + ", ptr " + a0 + ")")
-                cg.lastType = "bool"
                 return r
             }
             if m == "index_of_byte" {
@@ -2458,6 +2458,7 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             dvT = cg.lastType
             if rt == "nil" { baseT = dvT }
             bLlvm = cg.llvmTy(baseT)
+            rtLlvmU = cg.llvmTy(rt)
             dv = cg.coerceToType(dv, dvT, baseT)
             if rt == "nil" {
                 cg.lastType = baseT
@@ -2466,15 +2467,21 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             isNilC = ""
             unpRecv = recv
             if cg.isOptPrim(rt) {
-                hasP = cg.emitIsNonNil(recv, cg.llvmTy(rt))
+                hasP = cg.emitIsNonNil(recv, rtLlvmU)
                 isNilC = cg.nextTmp()
                 cg.emit(isNilC + " = xor i1 " + hasP + ", true")
                 unpRecv = cg.emitUnpackUnion(recv, baseT)
+            } else if rtLlvmU.startsWith("{ i8, <") {
+                hasS = cg.emitIsNonNil(recv, rtLlvmU)
+                isNilC = cg.nextTmp()
+                cg.emit(isNilC + " = xor i1 " + hasS + ", true")
+                unpRecv = cg.nextTmp()
+                cg.emit(unpRecv + " = extractvalue " + rtLlvmU + " " + recv + ", 1")
             } else if recvOptHas != "" {
                 isNilC = cg.nextTmp()
                 cg.emit(isNilC + " = xor i1 " + recvOptHas + ", true")
             } else {
-                nn = cg.emitIsNonNil(recv, bLlvm)
+                nn = cg.emitIsNonNil(recv, rtLlvmU)
                 isNilC = cg.nextTmp()
                 cg.emit(isNilC + " = xor i1 " + nn + ", true")
             }
@@ -2485,6 +2492,8 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                 cg.emit(r + " = select i1 " + isNilC + ", double " + dv + ", double " + unpRecv)
             } else if bLlvm == "i1" {
                 cg.emit(r + " = select i1 " + isNilC + ", i1 " + dv + ", i1 " + unpRecv)
+            } else if bLlvm == "%UpSpan" || bLlvm.startsWith("<") {
+                cg.emit(r + " = select i1 " + isNilC + ", " + bLlvm + " " + dv + ", " + bLlvm + " " + unpRecv)
             } else {
                 if cg.isHeapHandle(baseT) && !cg.exprIsFresh(n.kids[0]) {
                     lDef = cg.nextLbl("uor_def")
@@ -2504,8 +2513,9 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
             baseT = cg.stripOpt(rt)
             mv = cg.emitExpr(n.kids[0])
             bLlvm = cg.llvmTy(baseT)
+            rtLlvmE = cg.llvmTy(rt)
             if cg.isOptPrim(rt) {
-                nnP = cg.emitIsNonNil(recv, cg.llvmTy(rt))
+                nnP = cg.emitIsNonNil(recv, rtLlvmE)
                 lOkP = cg.nextLbl("exp_ok")
                 lFailP = cg.nextLbl("exp_fail")
                 cg.emit("br i1 " + nnP + ", label %" + lOkP + ", label %" + lFailP)
@@ -2516,9 +2526,23 @@ func cgmvEmitValPart9(cg: Codegen, n: Node, rn: Node, recv: str, rt: str, recvOp
                 cg.lastType = baseT
                 return cg.emitUnpackUnion(recv, baseT)
             }
-            if recvOptHas != "" || bLlvm == "double" || bLlvm == "i1" {
+            if rtLlvmE.startsWith("{ i8, <") {
+                nnS = cg.emitIsNonNil(recv, rtLlvmE)
+                lOkS = cg.nextLbl("exp_ok")
+                lFailS = cg.nextLbl("exp_fail")
+                cg.emit("br i1 " + nnS + ", label %" + lOkS + ", label %" + lFailS)
+                cg.body.append(lFailS + ":\n")
+                cg.emit("call void @up_panic(ptr " + mv + ", i32 " + str(n.line) + ", i32 1)")
+                cg.emit("unreachable")
+                cg.body.append(lOkS + ":\n")
+                unpE = cg.nextTmp()
+                cg.emit(unpE + " = extractvalue " + rtLlvmE + " " + recv + ", 1")
+                cg.lastType = baseT
+                return unpE
+            }
+            if recvOptHas != "" || bLlvm == "double" || bLlvm == "i1" || bLlvm == "%UpSpan" {
                 nn = recvOptHas
-                if nn == "" { nn = cg.emitIsNonNil(recv, bLlvm) }
+                if nn == "" { nn = cg.emitIsNonNil(recv, rtLlvmE) }
                 lOk = cg.nextLbl("exp_ok")
                 lFail = cg.nextLbl("exp_fail")
                 cg.emit("br i1 " + nn + ", label %" + lOk + ", label %" + lFail)

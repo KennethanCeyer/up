@@ -1,0 +1,1588 @@
+# Comprehensive v0.5.15 compiler hardening, spec fixes & cross-OS coverage tests
+
+import bytes
+import c
+import date
+import json
+import lexFile from lexer
+import Parser from parser
+import TypeChecker from types
+import Optimizer from optimizer
+import Codegen from codegen
+
+var v0515UdpClosedCount: int = 0
+
+class UdpSocket {
+    port: int
+    closed: bool
+
+    func init(port: int) {
+        this.port = port
+        this.closed = false
+    }
+
+    func close() -> nil {
+        if !this.closed {
+            this.closed = true
+            v0515UdpClosedCount += 1
+        }
+    }
+}
+
+class PartialOptPrim {
+    a: int
+    optI: int?
+    optF: float?
+    optB: bool?
+
+    func init(a: int) {
+        this.a = a
+    }
+}
+
+type V0515Union = int | str
+
+class UnionDefaultHolder {
+    tag: V0515Union = "dyn_" + str(42)
+    extra: int = 7
+}
+
+class UnionDefaultWithInit {
+    val: V0515Union = "hello_" + str(99)
+    n: int
+
+    func init(n: int) {
+        this.n = n
+    }
+}
+
+class SendPacket {
+    id: int
+    label: str
+    payload: Bytes
+    optData: Bytes?
+    emptyData: Bytes
+
+    func init(id: int, label: str, payload: Bytes, optData: Bytes?, emptyData: Bytes) {
+        this.id = id
+        this.label = label
+        this.payload = payload
+        this.optData = optData
+        this.emptyData = emptyData
+    }
+}
+
+func v0515EchoPacket(pkt: SendPacket) -> SendPacket {
+    outB = bytes.fromStr(pkt.payload.toStr() + "_ack")
+    return SendPacket(pkt.id + 1, pkt.label + "!", outB, pkt.optData, pkt.emptyData)
+}
+
+test "v0.5.15 user class shadowing builtin closeable in with (UdpSocket)" {
+    v0515UdpClosedCount = 0
+    with UdpSocket(9100) as sock {
+        assertEq(sock.port, 9100)
+        assertFalse(sock.closed)
+    }
+    assertEq(v0515UdpClosedCount, 1)
+
+    caught = false
+    try {
+        with UdpSocket(9101) as sock2 {
+            assertEq(sock2.port, 9101)
+            throw Error("boom")
+        }
+    } catch e {
+        caught = e.message().contains("boom")
+    }
+    assertTrue(caught)
+    assertEq(v0515UdpClosedCount, 2)
+}
+
+test "v0.5.15 unassigned OptPrim fields initialize to nil even with simple init" {
+    p = PartialOptPrim(123)
+    assertEq(p.a, 123)
+    assertTrue(p.optI == nil)
+    assertTrue(p.optF == nil)
+    assertTrue(p.optB == nil)
+    assertTrue(p.optI.isNil())
+    assertTrue(p.optF.isNil())
+    assertTrue(p.optB.isNil())
+    assertEq(p.optI.unwrapOr(55), 55)
+    assertEq(p.optF.unwrapOr(3.5), 3.5)
+    assertEq(p.optB.unwrapOr(true), true)
+}
+
+test "v0.5.15 tagged union field defaults promote dynamic payloads cleanly" {
+    h = UnionDefaultHolder()
+    assertEq(h.extra, 7)
+    assertTrue(h.tag is str)
+    assertEq(h.tag as str, "dyn_42")
+
+    w = UnionDefaultWithInit(11)
+    assertEq(w.n, 11)
+    assertTrue(w.val is str)
+    assertEq(w.val as str, "hello_99")
+}
+
+test "v0.5.15 Sendable struct with Bytes, Bytes?, and empty Bytes across UpFlow" {
+    p1 = SendPacket(10, "msg", bytes.fromStr("abc"), bytes.fromStr("opt"), bytes.alloc(0))
+    f1 = up v0515EchoPacket(p1)
+    r1 = down f1
+    assertEq(r1.id, 11)
+    assertEq(r1.label, "msg!")
+    assertEq(r1.payload.toStr(), "abc_ack")
+    assertTrue(r1.optData != nil)
+    assertEq(r1.optData.toStr(), "opt")
+    assertTrue(r1.emptyData.isEmpty())
+
+    p2 = SendPacket(20, "nilopt", bytes.fromStr("xyz"), nil, bytes.alloc(0))
+    f2 = up v0515EchoPacket(p2)
+    r2 = down f2
+    assertEq(r2.id, 21)
+    assertEq(r2.label, "nilopt!")
+    assertEq(r2.payload.toStr(), "xyz_ack")
+    assertTrue(r2.optData == nil)
+    assertTrue(r2.emptyData.isEmpty())
+}
+
+test "v0.5.15 Bytes.isEmpty and StrSpan methods with StrSpan arguments" {
+    b0 = bytes.alloc(0)
+    b1 = bytes.fromStr("hi")
+    assertTrue(b0.isEmpty())
+    assertFalse(b1.isEmpty())
+
+    full = "hello world hello".readN(0, 17)
+    pref = "hello".readN(0, 5)
+    suff = "hello".readN(0, 5)
+    mid = "world".readN(0, 5)
+    assertTrue(full.startsWith(pref))
+    assertTrue(full.endsWith(suff))
+    assertTrue(full.contains(mid))
+    assertEq(full.indexOf(mid), 6)
+    assertEq(full.lastIndexOf(pref), 12)
+    assertEq(full.stripPrefix(pref).toStr(), " world hello")
+    assertEq(full.stripSuffix(suff).toStr(), "hello world ")
+    assertTrue(pref.eqStr(suff))
+    assertFalse(pref.eqStr(mid))
+}
+
+test "v0.5.15 test name escaping | and \"quotes\"" {
+    assertEq(1 + 1, 2)
+}
+
+test "v0.5.15 in-process compiler coverage for shadowing, OptPrim, Sendable Bytes, StrSpan" {
+    # 1. User class shadowing builtin File without close() must fail E_WITH_NO_CLOSE
+    badSrc = """
+class File {
+    fd: int
+}
+func main() {
+    with File(1) as f {
+        _ = f.fd
+    }
+}
+"""
+    toksB = lexFile(badSrc, "v0515_bad_with.up")
+    pB = Parser(toksB)
+    pB.parseProgram()
+    tcB = TypeChecker(pB)
+    tcB.checkProgram()
+    assertTrue(len(tcB.errs) > 0)
+    assertTrue(tcB.errs[0].contains("E_WITH_NO_CLOSE"))
+
+    # 2. Full codegen of v0.5.15 paths in-process
+    goodSrc = """
+class UdpSocket {
+    p: int
+    func close() -> nil { _ = this.p }
+}
+class OptHolder {
+    a: int
+    b: int?
+    func init(a: int) { this.a = a }
+}
+type TUDef = int | str
+class UDef {
+    u: TUDef = "x"
+    k: int = 1
+    func init(k: int) { this.k = k }
+}
+class ZeroDef {
+    a: int = 1
+    b: str = "ok"
+}
+class Pkt {
+    n: int
+    s: str
+    b: Bytes
+}
+func work(p: Pkt) -> Pkt { return p }
+func main() {
+    with UdpSocket(1) as u { _ = u.p }
+    oh = OptHolder(1)
+    _ = oh.b
+    ud = UDef(2)
+    _ = ud.u
+    zd = ZeroDef()
+    _ = zd.a
+    f = up work(Pkt(1, "a", bytes.alloc(0)))
+    r = down f
+    _ = r.b.isEmpty()
+    sp = "abcde".readN(0, 5)
+    sp2 = "ab".readN(0, 2)
+    _ = sp.startsWith(sp2)
+    _ = sp.indexOf(sp2)
+    _ = sp.stripPrefix(sp2)
+    oi: int? = 42
+    of: float? = 1.5
+    ob: bool? = true
+    _ = oi.toStr()
+    _ = of.toStr()
+    _ = ob.toStr()
+    _ = oi?.toStr()
+    _ = oi?.countOnes()
+    _ = oi?.toFloat()
+    _ = of?.toStr()
+    _ = ob?.toStr()
+    u2: TUDef = 7
+    _ = u2.toStr()
+    sv = Simd(1.0, 2.0, 3.0, 4.0)
+    sv[0] = 2.0
+    sv[1] += 3.0
+    _ = sv[0]
+    svOpt: Simd<float64, 4>? = sv
+    _ = svOpt?.[0]
+    svf = Simd<float32, 4>(1.0, 2.0, 3.0, 4.0)
+    svf[0] += 1.0
+    svi = Simd<int32, 4>(1, 2, 3, 4)
+    svi[0] += 1
+    svi64 = Simd<int64, 4>(1, 2, 3, 4)
+    svi64[0] += 1
+    b32 = bytes.alloc(32)
+    Simd.storePtr(b32.ptr(), sv)
+    _ = Simd.loadPtr(b32.ptr())
+    Simd.storePtr(b32.ptr(), 0, svf)
+    lsSimd = [sv]
+    lsSimd[0][0] = 9.0
+    fSimd = up simdWork(sv)
+    _ = down fSimd
+    sOpt: str? = nil
+    _ = sOpt.toStr()
+    bOpt: Bytes? = nil
+    _ = bOpt.toStr()
+    _ = "3.14".toFloat(2)
+    _ = "3.14".readN(0, 4).toFloat(2)
+    _ = (1.5).isNaN()
+    _ = (1.5).isInf()
+    _ = (1.5).isFinite()
+    _ = of?.isNaN()
+    _ = of?.isInf()
+    _ = of?.isFinite()
+    with Mock(1) as mk { _ = mk.tag }
+    sfi = SFInit(1, 2.0 as float32, 3.0)
+    _ = sfi.x
+    rowsL = [ORow(1, "a"), ORow(nil, "b")]
+    rowsR = [ORow(1, "x")]
+    _ = from l in rowsL join r in rowsR on l.id == r.id orderby l.id asc select l.s
+    us: List<uint64> = [1 as uint64, 2 as uint64]
+    _ = from u in us orderby u desc select u
+    _ = (sv == sv)
+    _ = (sv != sv)
+    _ = (svi == svi)
+    _ = (svi != svi)
+    dt1 = date.of(2026, 1, 1, 0, 0, 0)
+    dt2 = date.of(2026, 1, 1, 0, 0, 0)
+    _ = (dt1 == dt2)
+    _ = (dt1 != dt2)
+}
+"""
+    goodSrc = """
+import bytes
+import date
+
+class Mock {
+    tag: int
+    func close() -> nil { _ = this.tag }
+}
+class SFInit {
+    x: float32
+    y: Frozen<float>
+    fz: Frozen<int>
+    func init(a: int, fx: float32, fy: float) {
+        this.x = fx
+        this.y = freeze(fy)
+        this.fz = freeze(a)
+    }
+}
+class ORow {
+    id: int?
+    s: str
+}
+func simdWork(v: Simd<float64, 4>) -> Simd<float64, 4> { return v }
+""" + goodSrc
+    toksG = lexFile(goodSrc, "v0515_good.up")
+    pG = Parser(toksG)
+    pG.parseProgram()
+    assertEq(len(pG.errs), 0)
+    tcG = TypeChecker(pG)
+    tcG.checkProgram()
+    assertEq(len(tcG.errs), 0)
+    optG = Optimizer(pG, tcG)
+    optG.analyze()
+    cgG = Codegen(pG, tcG, optG, "", 0)
+    ir = cgG.generate()
+    assertTrue(ir.contains("@u_UdpSocket__close"))
+    assertFalse(ir.contains("@up_udp_sock_close"))
+    assertTrue(ir.contains("@up_send_pack_Pkt"))
+    assertTrue(ir.contains("@up_send_unpack_Pkt"))
+    assertTrue(ir.contains("@up_bytes_from_static"))
+
+    # 3. Annotated class with all-default fields (no init) must NOT emit mismatched 0-arg @up_ctor call in reflect.invoke
+    annSrc = """
+import reflect
+
+@Service
+class DefSvc {
+    tag: int = 1
+    func handle(x: int) -> nil { _ = this.tag + x }
+}
+func main() {
+    _ = reflect.invoke("DefSvc.handle", 5)
+}
+"""
+    toksA = lexFile(annSrc, "v0515_ann.up")
+    pA = Parser(toksA)
+    pA.parseProgram()
+    assertEq(len(pA.errs), 0)
+    tcA = TypeChecker(pA)
+    tcA.checkProgram()
+    assertEq(len(tcA.errs), 0)
+    optA = Optimizer(pA, tcA)
+    optA.analyze()
+    cgA = Codegen(pA, tcA, optA, "", 0)
+    irA = cgA.generate()
+    assertFalse(irA.contains("call i64 @up_ctor_DefSvc()"))
+}
+
+test "v0.5.15 OptPrim toStr, TaggedUnion toStr, and OptMethodCall (?.) on OptPrim" {
+    oi: int? = 42
+    ni: int? = nil
+    of: float? = 3.5
+    nf: float? = nil
+    ob: bool? = true
+    nb: bool? = nil
+    oNeg: int? = -17
+    oU: uint64? = (-1) as uint64
+    assertEq(oi.toStr(), "42")
+    assertEq(ni.toStr(), "nil")
+    assertEq(of.toStr(), "3.5")
+    assertEq(nf.toStr(), "nil")
+    assertEq(ob.toStr(), "true")
+    assertEq(nb.toStr(), "nil")
+    assertEq(oU.toStr(), "18446744073709551615")
+
+    assertEq(oi?.toStr(), "42")
+    assertTrue(ni?.toStr() == nil)
+    assertEq(oi?.countOnes(), 3)
+    assertTrue(ni?.countOnes() == nil)
+    assertEq(oNeg?.toFloat(), -17.0)
+    assertTrue(ni?.toFloat() == nil)
+    assertEq(of?.toStr(), "3.5")
+    assertTrue(nf?.toStr() == nil)
+    assertEq(ob?.toStr(), "true")
+    assertTrue(nb?.toStr() == nil)
+    assertEq(ob?.toFloat(), 1.0)
+    assertEq(ob?.toFloat(2), "1.00")
+    assertTrue(nb?.toFloat() == nil)
+    assertTrue(nb?.toFloat(2) == nil)
+    obF: bool? = false
+    assertEq(obF?.toFloat(), 0.0)
+
+    bOpt0: Bytes? = bytes.alloc(0)
+    bOpt1: Bytes? = bytes.fromStr("ok")
+    bOptNil: Bytes? = nil
+    assertEq(bOpt0?.isEmpty(), true)
+    assertEq(bOpt1?.isEmpty(), false)
+    assertTrue(bOptNil?.isEmpty() == nil)
+
+    uA: V0515Union = 99
+    uB: V0515Union = "hello"
+    assertEq(uA.toStr(), "99")
+    assertEq(uB.toStr(), "hello")
+
+    # Float methods isNaN / isInf / isFinite (both non-optional and optional ?.)
+    fNan = 0.0 / 0.0
+    fInf = 1.0 / 0.0
+    fFin = 3.25
+    assertTrue(fNan.isNaN())
+    assertFalse(fFin.isNaN())
+    assertTrue(fInf.isInf())
+    assertFalse(fFin.isInf())
+    assertTrue(fFin.isFinite())
+    assertFalse(fInf.isFinite())
+    oNan: float? = fNan
+    oInf: float? = fInf
+    assertEq(oNan?.isNaN(), true)
+    assertEq(oInf?.isInf(), true)
+    assertEq(of?.isFinite(), true)
+    assertTrue(nf?.isNaN() == nil)
+    assertTrue(nf?.isInf() == nil)
+    assertTrue(nf?.isFinite() == nil)
+
+    # Non-OptPrim optional .toStr() when nil must return "nil" safely
+    sOptNil: str? = nil
+    sOptOk: str? = "abc"
+    assertEq(sOptNil.toStr(), "nil")
+    assertEq(sOptOk.toStr(), "abc")
+    assertEq(bOptNil.toStr(), "nil")
+    assertEq(bOpt1.toStr(), "ok")
+    assertEq("3.14159".toFloat(2), "3.14")
+    assertEq("3.14159".readN(0, 7).toFloat(2), "3.14")
+}
+
+class Mock {
+    tag: int
+    closed: bool
+
+    func init(tag: int) {
+        this.tag = tag
+        this.closed = false
+    }
+
+    func close() -> nil {
+        this.closed = true
+    }
+
+    func describe() -> str {
+        return "user_mock_" + str(this.tag)
+    }
+}
+
+class SimpleFloat32Init {
+    x: float32
+    y: Frozen<float>
+    fz: Frozen<int>
+
+    func init(a: int, fx: float32, fy: float) {
+        this.x = fx
+        this.y = freeze(fy)
+        this.fz = freeze(a)
+    }
+}
+
+class OptJoinRow {
+    id: int?
+    label: str
+
+    func init(id: int?, label: str) {
+        this.id = id
+        this.label = label
+    }
+}
+
+func v0515SimdDoubleWorker(v: Simd<float64, 4>) -> Simd<float64, 4> {
+    return v * 2.0
+}
+
+test "v0.5.15 Simd indexing/assign, untyped storePtr, UpFlow Simd, Mock shadowing, Frozen simpleInit, UpQuery OptPrim & uint64" {
+    # 1. Simd indexing, mutation, compound assign, bounds check, untyped storePtr, 1-arg loadPtr
+    v = Simd(1.0, 2.0, 3.0, 4.0)
+    assertEq(v[0], 1.0)
+    assertEq(v[3], 4.0)
+    v[1] = 20.0
+    v[2] += 7.0
+    assertEq(v[1], 20.0)
+    assertEq(v[2], 10.0)
+    assertEq(v.sum(), 35.0)
+
+    oobCaught = false
+    try {
+        _ = v[4]
+    } catch e {
+        oobCaught = e.message().contains("E_BOUNDS")
+    }
+    assertTrue(oobCaught)
+
+    vf = Simd<float32, 4>(1.5, 2.5, 3.5, 4.5)
+    vf[0] += 1.0
+    b16 = bytes.alloc(16)
+    Simd.storePtr(b16.ptr(), 0, vf)
+    vf2 = Simd<float32, 4>.loadPtr(b16.ptr())
+    assertEq(vf2[0], 2.5)
+    assertEq(vf2[3], 4.5)
+
+    vi = Simd<int32, 4>(1, 2, 3, 4)
+    vi[0] += 10
+    assertEq(vi[0], 11)
+    assertEq(vi.sum(), 20)
+
+    # 2. UpFlow sending & returning Simd + canonical Simd sizeOf
+    assertEq(c.sizeOf<Simd<float64, 4>>(), 32)
+    assertEq(c.alignOf<Simd<float64, 4>>(), 32)
+    assertEq(c.sizeOf<Simd<int64, 4>>(), 32)
+    assertEq(c.sizeOf<Simd<float32, 8>>(), 32)
+    assertEq(c.sizeOf<Simd<float32, 4>>(), 16)
+    assertEq(c.alignOf<Simd<float32, 4>>(), 16)
+    assertEq(c.sizeOf<Simd<int32, 4>>(), 16)
+    sf = up v0515SimdDoubleWorker(Simd(1.0, 2.0, 3.0, 4.0))
+    sr = down sf
+    assertEq(sr[0], 2.0)
+    assertEq(sr[3], 8.0)
+
+    # 3. User class shadowing Mock in with + methods
+    mkClosed = false
+    with Mock(7) as mk {
+        assertEq(mk.describe(), "user_mock_7")
+        mkClosed = mk.closed
+    }
+    assertFalse(mkClosed)
+
+    # 4. simpleInit float32/Frozen<float>/Frozen<int> visitor & storage safety
+    sf32 = SimpleFloat32Init(5, 5.0 as float32, 7.0)
+    assertEq(sf32.x, 5.0)
+    assertEq(sf32.y, 7.0)
+    assertEq(sf32.fz, 5)
+
+    # 5. UpQuery OptPrim join/orderby & uint64 unsigned orderby
+    leftRows = [OptJoinRow(1, "a"), OptJoinRow(nil, "n"), OptJoinRow(2, "b")]
+    rightRows = [OptJoinRow(2, "R2"), OptJoinRow(1, "R1"), OptJoinRow(nil, "RN")]
+    joined = from l in leftRows join r in rightRows on l.id == r.id orderby l.id asc select l.label + ":" + r.label
+    assertEq(len(joined), 2)
+    assertEq(joined[0], "a:R1")
+    assertEq(joined[1], "b:R2")
+
+    sortedOpt = from l in leftRows orderby l.id asc select l.label
+    assertEq(len(sortedOpt), 3)
+    assertEq(sortedOpt[0], "n")
+    assertEq(sortedOpt[1], "a")
+    assertEq(sortedOpt[2], "b")
+
+    uMax: uint64 = (-1) as uint64
+    uSmall: uint64 = 5 as uint64
+    uSorted = from u in [uMax, uSmall] orderby u asc select u
+    assertEq(uSorted[0], uSmall)
+    assertEq(uSorted[1], uMax)
+
+    # 6. Structural Simd == / != (float & int, NaN != NaN) and Date == / != (unix timestamp, nil-safe)
+    sa = Simd(1.0, 2.0, 3.0, 4.0)
+    sb = Simd(1.0, 2.0, 3.0, 4.0)
+    sc = Simd(1.0, 2.0, 3.0, 5.0)
+    assertTrue(sa == sb)
+    assertFalse(sa != sb)
+    assertFalse(sa == sc)
+    assertTrue(sa != sc)
+    sNan = Simd(0.0 / 0.0, 2.0, 3.0, 4.0)
+    assertFalse(sNan == sNan)
+    assertTrue(sNan != sNan)
+
+    sia = Simd<int32, 4>(1, 2, 3, 4)
+    sib = Simd<int32, 4>(1, 2, 3, 4)
+    sic = Simd<int32, 4>(1, 2, 3, 9)
+    assertTrue(sia == sib)
+    assertFalse(sia != sib)
+    assertFalse(sia == sic)
+    assertTrue(sia != sic)
+
+    d1 = date.of(2026, 12, 29, 10, 20, 30)
+    d2 = date.of(2026, 12, 29, 10, 20, 30)
+    d3 = date.of(2026, 12, 29, 10, 20, 31)
+    assertTrue(d1 == d2)
+    assertFalse(d1 != d2)
+    assertFalse(d1 == d3)
+    assertTrue(d1 != d3)
+    dOpt1: Date? = d1
+    dOptNil: Date? = nil
+    dOptNil2: Date? = nil
+    assertTrue(dOptNil == dOptNil2)
+    assertFalse(dOpt1 == dOptNil)
+    assertTrue(dOpt1 != dOptNil)
+    assertTrue(dOpt1 == d2)
+}
+
+class SimdFieldBox {
+    vec: Simd<float64, 4>
+    ivec: Simd<int32, 4>
+
+    func init(v: Simd<float64, 4>, iv: Simd<int32, 4>) {
+        this.vec = v
+        this.ivec = iv
+    }
+}
+
+class SimdSendPayload {
+    id: int
+    tag: str
+    vec: Simd<float64, 4>
+
+    func init(id: int, tag: str, vec: Simd<float64, 4>) {
+        this.id = id
+        this.tag = tag
+        this.vec = vec
+    }
+}
+
+class FrozenInitBox {
+    label: Frozen<str>
+    flag: Frozen<bool>
+
+    func init(s: str, b: bool) {
+        this.label = freeze(s)
+        this.flag = freeze(b)
+    }
+}
+
+var v0515SingleEvalCalls: int = 0
+
+func v0515FetchBox(b: SimdFieldBox) -> SimdFieldBox {
+    v0515SingleEvalCalls += 1
+    return b
+}
+
+func v0515SimdSendWorker(p: SimdSendPayload) -> SimdSendPayload {
+    return SimdSendPayload(p.id + 1, p.tag + "_ok", p.vec * 2.0)
+}
+
+func v0515MutateSpanSimd(sp: Span<Simd<float64, 4>>) -> nil {
+    sp[0][1] = 42.0
+    sp[0][2] += 10.0
+}
+
+test "v0.5.15 Simd field/captured/span assign, Simd? nil checks & toStr, Sendable Simd struct, Frozen simpleInit, Date/Json optional toStr" {
+    # 1. Simd field lane assign & single-evaluation guarantee
+    v0515SingleEvalCalls = 0
+    box = SimdFieldBox(Simd(1.0, 2.0, 3.0, 4.0), Simd<int32, 4>(10, 20, 30, 40))
+    box.vec[0] = 9.0
+    box.vec[1] += 3.0
+    v0515FetchBox(box).vec[2] += 7.0
+    assertEq(v0515SingleEvalCalls, 1)
+    assertEq(box.vec[0], 9.0)
+    assertEq(box.vec[1], 5.0)
+    assertEq(box.vec[2], 10.0)
+    box.ivec[3] = 99
+    assertEq(box.ivec[3], 99)
+
+    # 2. Captured mutable Simd variable lane mutation (varCellHandles path)
+    capV = Simd(1.0, 2.0, 3.0, 4.0)
+    bump = func() -> nil {
+        capV[0] += 5.0
+        capV[3] = 8.0
+    }
+    bump()
+    assertEq(capV[0], 6.0)
+    assertEq(capV[3], 8.0)
+
+    # 3. Simd? nil checks, optional indexing, and toStr (float & int)
+    svNil: Simd<float64, 4>? = nil
+    svVal: Simd<float64, 4>? = Simd(1.0, 2.0, 3.0, 4.0)
+    svIntNil: Simd<int32, 4>? = nil
+    svIntVal: Simd<int32, 4>? = Simd<int32, 4>(5, 6, 7, 8)
+    assertTrue(svNil == nil)
+    assertFalse(svNil != nil)
+    assertFalse(svVal == nil)
+    assertTrue(svVal != nil)
+    assertTrue(svIntNil == nil)
+    assertTrue(svIntVal != nil)
+    assertTrue(svNil?.[0] == nil)
+    assertEq(svVal?.[2], 3.0)
+    assertEq(svNil.toStr(), "nil")
+    assertEq(svVal.toStr(), "Simd(1, 2, 3, 4)")
+    assertEq(svIntNil.toStr(), "nil")
+    assertEq(svIntVal.toStr(), "Simd(5, 6, 7, 8)")
+    assertEq(Simd(2.5, 3.5, 4.5, 5.5).toStr(), "Simd(2.5, 3.5, 4.5, 5.5)")
+
+    # 4. List<Simd> & Span<Simd> aligned operations + sort(cmp)
+    sList = [Simd(3.0, 0.0, 0.0, 0.0), Simd(1.0, 2.0, 3.0, 4.0)]
+    sList.push(Simd(2.0, 0.0, 0.0, 0.0))
+    sList.sort(func(a: Simd<float64, 4>, b: Simd<float64, 4>) -> int {
+        if a[0] < b[0] { return -1 }
+        if a[0] > b[0] { return 1 }
+        return 0
+    })
+    assertEq(sList.first()[0], 1.0)
+    assertEq(sList.last()[0], 3.0)
+    v0515MutateSpanSimd(sList)
+    assertEq(sList[0][1], 42.0)
+    assertEq(sList[0][2], 13.0)
+    popped = sList.pop()
+    assertEq(popped[0], 3.0)
+    sList.insert(0, Simd(9.0, 8.0, 7.0, 6.0))
+    rem = sList.remove(0)
+    assertEq(rem[0], 9.0)
+
+    # 5. Sendable struct containing Simd across UpFlow
+    spF = up v0515SimdSendWorker(SimdSendPayload(7, "vec", Simd(1.5, 2.5, 3.5, 4.5)))
+    spR = down spF
+    assertEq(spR.id, 8)
+    assertEq(spR.tag, "vec_ok")
+    assertEq(spR.vec[0], 3.0)
+    assertEq(spR.vec[3], 9.0)
+
+    # 6. Frozen<str> & Frozen<bool> in simpleInit
+    dynLabel = "frozen_" + str(77)
+    fb = FrozenInitBox(dynLabel, true)
+    assertEq(fb.label, "frozen_77")
+    assertTrue(fb.flag)
+
+    # 7. Date? and Json? .toStr() (nil and non-nil)
+    dReal = date.of(2026, 12, 29, 10, 20, 30)
+    dO: Date? = dReal
+    dN: Date? = nil
+    assertEq(dReal.toStr(), dReal.iso())
+    assertEq(dO.toStr(), dReal.iso())
+    assertEq(dN.toStr(), "nil")
+    jReal = json.object()
+    jReal.setInt("k", 5)
+    jO: Json? = jReal
+    jN: Json? = nil
+    assertEq(jReal.toStr(), "{\"k\":5}")
+    assertEq(jO.toStr(), "{\"k\":5}")
+    assertEq(jN.toStr(), "nil")
+
+    # 8. In-process verification: user class Date shadowing + variadic bool promotion
+    shadowSrc = """
+@c.extern(variadic = true, fixed = 1)
+func myVarFn(fmt: str, flag: bool) -> int
+
+class Date {
+    y: int
+    func iso() -> str { return "custom_" + str(this.y) }
+}
+func main() {
+    a = Date(2026)
+    b = Date(2026)
+    _ = (a == b)
+    _ = a.iso()
+    _ = myVarFn("%d", true)
+}
+"""
+    tS = lexFile(shadowSrc, "v0515_date_shadow.up")
+    pS = Parser(tS)
+    pS.parseProgram()
+    assertEq(len(pS.errs), 0)
+    tcS = TypeChecker(pS)
+    tcS.checkProgram()
+    assertEq(len(tcS.errs), 0)
+    optS = Optimizer(pS, tcS)
+    optS.analyze()
+    cgS = Codegen(pS, tcS, optS, "", 0)
+    irS = cgS.generate()
+    assertFalse(irS.contains("@up_date_unix"))
+    assertTrue(irS.contains("zext i1 %p1 to i32"))
+}
+
+class SimdDefaultBox {
+    v: Simd<float64, 4> = Simd(1.0, 2.0, 3.0, 4.0)
+    fb: Frozen<bool> = freeze(true)
+    fs: Frozen<str> = freeze("def_" + str(12))
+    n: int
+
+    func init(n: int) {
+        this.n = n
+    }
+}
+
+class FrozenPosBox {
+    flag: Frozen<bool>
+    label: Frozen<str>
+}
+
+class FrozenMutInitBox {
+    flag: Frozen<bool>
+    label: Frozen<str>
+    extra: int
+
+    func init(flag: bool, s: str, extra: int) {
+        this.extra = extra + 1
+        this.flag = freeze(flag)
+        this.label = freeze(s + "_m")
+    }
+}
+
+test "v0.5.15 Simd? zero-vector != nil, StrSpan.toFloat(prec) str typing, Frozen fields, Simd default init, deep List<Date>/List<Simd>/Tuple ==, c.sizeOf aliases" {
+    # 1. Simd? zero-vector must NOT be treated as nil
+    svZero: Simd<float64, 4>? = Simd.splat(0.0)
+    svNil: Simd<float64, 4>? = nil
+    svZero2: Simd<float64, 4>? = Simd(0.0, 0.0, 0.0, 0.0)
+    svOne: Simd<float64, 4>? = Simd.splat(1.0)
+    assertFalse(svZero == nil)
+    assertTrue(svZero != nil)
+    assertTrue(svNil == nil)
+    assertFalse(svNil != nil)
+    assertTrue(svZero == svZero2)
+    assertFalse(svZero != svZero2)
+    assertFalse(svZero == svNil)
+    assertTrue(svZero != svNil)
+    assertFalse(svZero == svOne)
+    assertTrue(svNil == svNil)
+    assertEq(svZero?.[0], 0.0)
+    assertTrue(svNil?.[0] == nil)
+    assertEq(svZero.toStr(), "Simd(0, 0, 0, 0)")
+    assertEq(svNil.toStr(), "nil")
+    fbVec = svZero ?? Simd.splat(9.0)
+    assertEq(fbVec[0], 0.0)
+    fbNil = svNil ?? Simd.splat(9.0)
+    assertEq(fbNil[0], 9.0)
+
+    # 2. StrSpan.toFloat(prec) & StrSpan?.toFloat(prec) typed as str / str?
+    spNum = "3.14159".readN(0, 7)
+    sFmt: str = spNum.toFloat(2)
+    assertEq(sFmt, "3.14")
+    spOpt: StrSpan? = spNum
+    sOptFmt: str? = spOpt?.toFloat(2)
+    assertEq(sOptFmt, "3.14")
+
+    # 3. Simd default field init + Frozen<bool>/Frozen<str> in positional ctor, default init, non-simple init, OptField
+    sd = SimdDefaultBox(5)
+    assertEq(sd.n, 5)
+    assertEq(sd.v[3], 4.0)
+    assertTrue(sd.fb)
+    assertEq(sd.fs, "def_12")
+
+    fp = FrozenPosBox(freeze(true), freeze("pos_" + str(3)))
+    assertTrue(fp.flag)
+    assertEq(fp.label, "pos_3")
+    fpOpt: FrozenPosBox? = fp
+    assertEq(fpOpt?.flag, true)
+
+    fm = FrozenMutInitBox(true, "dyn_" + str(4), 10)
+    assertTrue(fm.flag)
+    assertEq(fm.label, "dyn_4_m")
+    assertEq(fm.extra, 11)
+
+    # 4. Deep structural == on List<Date>, Map<str, Date>, List<Simd> (NaN != NaN), and non-hashable tuples
+    da = date.of(2026, 12, 29, 1, 2, 3)
+    db = date.of(2026, 12, 29, 1, 2, 3)
+    dc = date.of(2026, 12, 29, 1, 2, 4)
+    assertTrue([da] == [db])
+    assertFalse([da] == [dc])
+    mDa = {"t": da}
+    mDb = {"t": db}
+    mDc = {"t": dc}
+    assertTrue(mDa == mDb)
+    assertFalse(mDa == mDc)
+
+    sNanList = [Simd(0.0 / 0.0, 1.0, 2.0, 3.0)]
+    assertFalse(sNanList == sNanList)
+    assertTrue([Simd(1.0, 2.0, 3.0, 4.0)] == [Simd(1.0, 2.0, 3.0, 4.0)])
+    assertFalse([Simd(1.0, 2.0, 3.0, 4.0)] == [Simd(1.0, 2.0, 3.0, 5.0)])
+
+    t1 = ([1, 2], "hi", true)
+    t2 = ([1, 2], "hi", true)
+    t3 = ([1, 3], "hi", true)
+    assertTrue(t1 == t2)
+    assertFalse(t1 != t2)
+    assertFalse(t1 == t3)
+    assertTrue(t1 != t3)
+
+    # 5. c.sizeOf short aliases & OptPrim parity
+    assertEq(c.sizeOf<i8>(), 1)
+    assertEq(c.sizeOf<u8>(), 1)
+    assertEq(c.sizeOf<i16>(), 2)
+    assertEq(c.sizeOf<u16>(), 2)
+    assertEq(c.sizeOf<i32>(), 4)
+    assertEq(c.sizeOf<u32>(), 4)
+    assertEq(c.sizeOf<i64>(), 8)
+    assertEq(c.sizeOf<u64>(), 8)
+    assertEq(c.sizeOf<f32>(), 4)
+    assertEq(c.sizeOf<f64>(), 8)
+    assertEq(c.sizeOf<int?>(), 16)
+    assertEq(c.sizeOf<bool?>(), 16)
+
+    # 6. Map<str, Simd> rejected cleanly with E_UNSUPPORTED_MAP_VALUE
+    badMapSrc = """
+func main() {
+    m = Map<str, Simd<float64, 4>>()
+    _ = m
+}
+"""
+    tM = lexFile(badMapSrc, "v0515_bad_map_simd.up")
+    pM = Parser(tM)
+    pM.parseProgram()
+    tcM = TypeChecker(pM)
+    tcM.checkProgram()
+    assertTrue(len(tcM.errs) > 0)
+    assertTrue(tcM.errs[0].contains("E_UNSUPPORTED_MAP_VALUE"))
+
+    # 7. In-process codegen coverage for Simd? equality/elvis, List<Date>/Map<str,Date>/List<Simd>/non-hashable tuple ==
+    covExtraSrc = """
+import date
+class FBox {
+    b: Frozen<bool>
+    s: Frozen<str>
+}
+func main() {
+    z: Simd<float64, 4>? = Simd.splat(0.0)
+    n: Simd<float64, 4>? = nil
+    _ = (z == n)
+    _ = (z != n)
+    _ = (z == nil)
+    _ = (z ?? Simd.splat(1.0))
+    _ = z.toStr()
+    _ = z?.[0]
+    fb = FBox(freeze(true), freeze("ok"))
+    fbo: FBox? = fb
+    _ = fbo?.b
+    d1 = date.of(2026, 1, 1, 0, 0, 0)
+    d2 = date.of(2026, 1, 1, 0, 0, 0)
+    _ = ([d1] == [d2])
+    _ = ({"a": d1} == {"a": d2})
+    _ = ([Simd(1.0, 2.0, 3.0, 4.0)] == [Simd(1.0, 2.0, 3.0, 4.0)])
+    _ = (([1, 2], true) == ([1, 2], true))
+}
+"""
+    tE = lexFile(covExtraSrc, "v0515_cov_extra.up")
+    pE = Parser(tE)
+    pE.parseProgram()
+    assertEq(len(pE.errs), 0)
+    tcE = TypeChecker(pE)
+    tcE.checkProgram()
+    assertEq(len(tcE.errs), 0)
+    optE = Optimizer(pE, tcE)
+    optE.analyze()
+    cgE = Codegen(pE, tcE, optE, "", 0)
+    irE = cgE.generate()
+    assertTrue(irE.contains("@up_val_eq_date"))
+    assertTrue(irE.contains("@up_eq_tup_"))
+}
+
+func v0515SimdPureId(v: Simd<float64, 4>) -> Simd<float64, 4> {
+    return v
+}
+
+func v0515SimdOptWorker(flag: bool, v: Simd<float64, 4>?) -> Simd<float64, 4>? {
+    if !flag { return nil }
+    return v
+}
+
+side func v0515SimdOptGen(v: Simd<float64, 4>) -> Simd<float64, 4>? {
+    down v
+    down nil
+    return v + Simd.splat(1.0)
+}
+
+side func v0515SimdOptIter(v: Simd<float64, 4>) -> Simd<float64, 4>? {
+    down v
+    down nil
+}
+
+class V0515F32Init {
+    a: float32
+    b: Frozen<float>
+    func init(a: float32, b: Frozen<float>) {
+        this.a = a
+        this.b = b
+    }
+}
+
+class V0515UqRow {
+    id: int
+    age: int?
+    score: float?
+    active: bool?
+}
+
+@upqueryProvider("V0515UqRow")
+class V0515UqTable {
+    lastParams: List<str>
+    func init() {
+        this.lastParams = List<str>()
+    }
+    func upqueryPlan(planJson: str, params: List<str>) -> str {
+        this.lastParams = params
+        return planJson
+    }
+}
+
+test "v0.5.15: Simd? heap/ABI safety (UpFlow, side, closures, List/Span, lane assign, inline ctor, UpQuery OptPrim)" {
+    # 1. Pure UpFlow returning Simd (exercises pureThunk exclusion & proper marshaling)
+    v0 = Simd(1.0, 2.0, 3.0, 4.0)
+    fPure = up v0515SimdPureId(v0)
+    rPure = down fPure
+    assertEq(rPure[0], 1.0)
+    assertEq(rPure[3], 4.0)
+
+    # 2. UpFlow returning Simd? (both Some and nil — tests 64B malloc, zero heap overflow)
+    optSome: Simd<float64, 4>? = Simd(10.0, 20.0, 30.0, 40.0)
+    optNone: Simd<float64, 4>? = nil
+    fOpt1 = up v0515SimdOptWorker(true, optSome)
+    fOpt2 = up v0515SimdOptWorker(false, optSome)
+    fOpt3 = up v0515SimdOptWorker(true, optNone)
+    rOpt1 = down fOpt1
+    rOpt2 = down fOpt2
+    rOpt3 = down fOpt3
+    assertTrue(rOpt1 == optSome)
+    assertTrue(rOpt2 == nil)
+    assertTrue(rOpt3 == nil)
+
+    # 3. side coroutine yielding and returning Simd? + for..in Side<Simd?> empty termination
+    sGen = side v0515SimdOptGen(v0)
+    s1 = down sGen
+    s2 = down sGen
+    s3 = down sGen
+    assertTrue(s1 == v0)
+    assertTrue(s2 == nil)
+    assertTrue(s3 == Simd(2.0, 3.0, 4.0, 5.0))
+    iterCnt = 0
+    iterSome = 0
+    for sv in side v0515SimdOptIter(v0) {
+        iterCnt += 1
+        if sv != nil { iterSome += 1 }
+    }
+    assertEq(iterCnt, 2)
+    assertEq(iterSome, 1)
+
+    # 4. Lambda value capture & mutable capture of Simd?
+    capVal: Simd<float64, 4>? = Simd(3.0, 4.0, 5.0, 6.0)
+    readCap = () => capVal
+    assertTrue(readCap() == capVal)
+
+    mutCap: Simd<float64, 4>? = nil
+    setCap = (nv: Simd<float64, 4>?) => { mutCap = nv }
+    setCap(Simd(7.0, 8.0, 9.0, 10.0))
+    assertTrue(mutCap == Simd(7.0, 8.0, 9.0, 10.0))
+    setCap(nil)
+    assertTrue(mutCap == nil)
+
+    # 5. List<Simd?> constructor, literal, push, insert, indexAssign, for-in, contains, indexOf, unique, sort, deep ==
+    ls = List<Simd<float64, 4>?>()
+    ls.push(v0)
+    ls.push(nil)
+    ls.insert(1, Simd(5.0, 6.0, 7.0, 8.0))
+    assertEq(len(ls), 3)
+    assertTrue(ls[0] == v0)
+    assertTrue(ls[1] == Simd(5.0, 6.0, 7.0, 8.0))
+    assertTrue(ls[2] == nil)
+    ls[2] = v0
+    assertTrue(ls[2] == v0)
+    assertTrue(ls.contains(v0))
+    assertEq(ls.indexOf(Simd(5.0, 6.0, 7.0, 8.0)), 1)
+    assertFalse(ls.contains(nil))
+    ls.push(nil)
+    assertTrue(ls.contains(nil))
+    assertEq(ls.indexOf(nil), 3)
+
+    lit: List<Simd<float64, 4>?> = [v0, nil, v0]
+    assertEq(len(lit), 3)
+    assertTrue(lit == [v0, nil, v0])
+    assertFalse(lit == [v0, v0, nil])
+    uniq = lit.unique()
+    assertEq(len(uniq), 2)
+    assertTrue(uniq[0] == v0)
+    assertTrue(uniq[1] == nil)
+
+    seenNonNil = 0
+    for item in lit {
+        if item != nil { seenNonNil += 1 }
+    }
+    assertEq(seenNonNil, 2)
+
+    lsSort: List<Simd<float64, 4>?> = [Simd.splat(9.0), nil, Simd.splat(2.0)]
+    lsSort.sort((a: Simd<float64, 4>?, b: Simd<float64, 4>?) => {
+        va = (a == nil) ? -1.0 : (a?.[0] ?? 0.0)
+        vb = (b == nil) ? -1.0 : (b?.[0] ?? 0.0)
+        if va < vb { return -1 }
+        if va > vb { return 1 }
+        return 0
+    })
+    assertTrue(lsSort[0] == nil)
+    assertTrue(lsSort[1] == Simd.splat(2.0))
+    assertTrue(lsSort[2] == Simd.splat(9.0))
+
+    # 6. Span<Simd?> indexing
+    sp = lsSort.readN(0, 3)
+    assertTrue(sp[0] == nil)
+    assertTrue(sp[1] == Simd.splat(2.0))
+    assertTrue(sp[2] == Simd.splat(9.0))
+
+    # 7. Narrowed Simd? lane assignment preserves non-nil tag
+    nar: Simd<float64, 4>? = Simd(1.0, 2.0, 3.0, 4.0)
+    if nar != nil {
+        nar[2] = 99.0
+    }
+    assertTrue(nar != nil)
+    assertEq(nar?.[2] ?? -1.0, 99.0)
+
+    # 8. Inline constructor float32 / Frozen<float>
+    fi = V0515F32Init(7.0 as float32, freeze(9.0))
+    assertEq(fi.a, 7.0)
+    assertEq(fi.b, 9.0)
+
+    # 9. @upqueryProvider with OptPrim (int?, float?, bool?) captured params
+    tbl = V0515UqTable()
+    pAge: int? = nil
+    pScore: float? = 9.5
+    pAct: bool? = true
+    _ = from r in tbl where r.age == pAge && r.score == pScore && r.active == pAct select r
+    assertEq(len(tbl.lastParams), 3)
+    assertEq(tbl.lastParams[0], "nil")
+    assertEq(tbl.lastParams[1], "9.5")
+    assertEq(tbl.lastParams[2], "true")
+}
+
+func v0515CheckDiags(src: str) -> str {
+    toks = lexFile(src, "neg_v0515.up")
+    p = Parser(toks)
+    _ = p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    out = StrBuf()
+    for d in tc.diags {
+        out.append(d.code + ":" + d.msg + "\n")
+    }
+    return out.str()
+}
+
+class V0515OptSimdOnly {
+    v: Simd<float64, 4>?
+}
+
+class V0515TwoOptSimd {
+    a: Simd<float64, 4>?
+    b: Simd<float64, 4>?
+}
+
+test "v0.5.15 audit regression: inline16 Simd?, str/print, OptMethodCall, unwrapOr/expect, Simd==nil, UpQuery multi-word, negative checks" {
+    # 1. Classes with only 1 or 2 Simd? fields must NOT use inline-16 allocation (heap overflow guard)
+    o1 = V0515OptSimdOnly(Simd(1.0, 2.0, 3.0, 4.0))
+    assertTrue(o1.v != nil)
+    assertEq(o1.v?.[3] ?? -1.0, 4.0)
+    o1Nil = V0515OptSimdOnly(nil)
+    assertTrue(o1Nil.v == nil)
+    o2 = V0515TwoOptSimd(Simd(1.0, 2.0, 3.0, 4.0), Simd(5.0, 6.0, 7.0, 8.0))
+    assertEq(o2.a?.[0] ?? -1.0, 1.0)
+    assertEq(o2.b?.[3] ?? -1.0, 8.0)
+
+    # 2. str(...) / print(...) / .toStr() on Simd, Simd?, Date, Json, optional str?/Bytes?, Frozen<str>?
+    v1 = Simd(1.0, 2.0, 3.0, 4.0)
+    vOpt: Simd<float64, 4>? = v1
+    vNil: Simd<float64, 4>? = nil
+    assertEq(str(v1), "Simd(1, 2, 3, 4)")
+    assertEq(str(vOpt), "Simd(1, 2, 3, 4)")
+    assertEq(str(vNil), "nil")
+    sOptNil: str? = nil
+    bOptNil: Bytes? = nil
+    assertEq(str(sOptNil), "nil")
+    assertEq(str(bOptNil), "nil")
+    d0 = date.of(2026, 12, 29, 0, 0, 0)
+    assertEq(str(d0), "2026-12-29T00:00:00Z")
+    j0 = json.parse("{\"k\":1}")
+    assertEq(str(j0), "{\"k\":1}")
+    fzS: Frozen<str>? = freeze("frozen-ok")
+    assertEq(fzS.toStr(), "frozen-ok")
+    fzNil: Frozen<str>? = nil
+    assertEq(fzNil.toStr(), "nil")
+
+    # 3. OptMethodCall (?.) on Simd?
+    assertEq(vOpt?.sum() ?? -1.0, 10.0)
+    assertTrue(vNil?.sum() == nil)
+    assertEq(vOpt?.toStr() ?? "bad", "Simd(1, 2, 3, 4)")
+    vAdded = vOpt?.add(Simd.splat(1.0))
+    assertTrue(vAdded != nil)
+    assertEq(vAdded?.[0] ?? -1.0, 2.0)
+    assertTrue(vNil?.add(Simd.splat(1.0)) == nil)
+
+    # 4. unwrapOr / expect on Simd? and StrSpan?
+    defV = Simd.splat(9.0)
+    assertEq(vOpt.unwrapOr(defV)[1], 2.0)
+    assertEq(vNil.unwrapOr(defV)[1], 9.0)
+    assertEq(vOpt.expect("must have simd")[2], 3.0)
+    spOpt: StrSpan? = "hello".readN(0, 3)
+    spNil: StrSpan? = nil
+    assertEq(spOpt.unwrapOr("zzz".readN(0, 3)).toStr(), "hel")
+    assertEq(spNil.unwrapOr("zzz".readN(0, 3)).toStr(), "zzz")
+    assertEq(spOpt.expect("must have span").toStr(), "hel")
+
+    # 5. Simd.splat(0.0) == svNil MUST be false in BOTH directions, and non-opt Simd == nil is false
+    vZero = Simd.splat(0.0)
+    assertFalse(vZero == vNil)
+    assertFalse(vNil == vZero)
+    assertTrue(vZero != vNil)
+    assertTrue(vNil != vZero)
+    assertFalse(vZero == nil)
+    assertTrue(vZero != nil)
+
+    # 6. List<Simd?> compound assign (non-nil succeeds, nil throws E_NIL)
+    lso: List<Simd<float64, 4>?> = [Simd(1.0, 2.0, 3.0, 4.0), nil]
+    lso[0] += Simd.splat(10.0)
+    assertEq(lso[0]?.[0] ?? -1.0, 11.0)
+    gotNilErr = false
+    try {
+        lso[1] += Simd.splat(1.0)
+    } catch e {
+        gotNilErr = e.message().contains("E_NIL")
+    }
+    assertTrue(gotNilErr)
+
+    # 7. c.alignOf<Simd?> and c.alignOf<Frozen<Simd>>
+    assertEq(c.alignOf<Simd<float64, 4>?>(), 32)
+    assertEq(c.alignOf<Simd<float32, 4>?>(), 16)
+    assertEq(c.alignOf<Frozen<Simd<float64, 4>>>(), 32)
+
+    # 8. Multi-word UpQuery (List<int?>, List<Simd>) across simple, where, join, left join, distinct, orderby, groupby
+    optNums: List<int?> = [1, nil, 2, nil, 2]
+    optRight: List<int?> = [2, nil, 3]
+    qSimple = from x in optNums where x != nil select x
+    assertEq(len(qSimple), 3)
+    assertEq(qSimple[0] ?? -1, 1)
+    assertEq(qSimple[1] ?? -1, 2)
+    qJoin = from x in optNums join y in optRight on x == y select x
+    assertEq(len(qJoin), 2)
+    assertEq(qJoin[0] ?? -1, 2)
+    assertEq(qJoin[1] ?? -1, 2)
+    qDist = from x in optNums distinct select x
+    assertEq(len(qDist), 3)
+    qOrd = from x in optNums orderby x select x
+    assertEq(len(qOrd), 5)
+    assertTrue(qOrd[0] == nil)
+    assertTrue(qOrd[1] == nil)
+    assertEq(qOrd[2] ?? -1, 1)
+    assertEq(qOrd[4] ?? -1, 2)
+    qGrp = from x in optNums groupby (x ?? -1) into g select g.count()
+    assertEq(len(qGrp), 3)
+
+    simdList = [Simd(1.0, 2.0, 3.0, 4.0), Simd(5.0, 6.0, 7.0, 8.0)]
+    qSimd = from sv in simdList where sv[0] > 2.0 select sv
+    assertEq(len(qSimd), 1)
+    assertEq(qSimd[0][0], 5.0)
+
+    # 9. take(obj.simdField)
+    boxT = V0515OptSimdOnly(Simd(3.0, 4.0, 5.0, 6.0))
+    taken = take(boxT.v)
+    assertTrue(taken != nil)
+    assertEq(taken?.[0] ?? -1.0, 3.0)
+    assertTrue(boxT.v == nil)
+
+    # 10. Negative compile-time diagnostics (in-process TypeChecker)
+    badMapSrc = "func main() { m = {\"k\": Simd(1.0, 2.0, 3.0, 4.0)}; _ = m }\n"
+    d1 = v0515CheckDiags(badMapSrc)
+    assertTrue(d1.contains("E_UNSUPPORTED_MAP_VALUE"))
+
+    badIdxSrc = "func main() { v: Simd<float64, 4>? = nil; _ = v[0] }\n"
+    d2 = v0515CheckDiags(badIdxSrc)
+    assertTrue(d2.contains("E_NULLABLE_INDEX"))
+
+    badIdxAsgnSrc = "func main() { v: Simd<float64, 4>? = nil; v[0] = 5.0 }\n"
+    d3 = v0515CheckDiags(badIdxAsgnSrc)
+    assertTrue(d3.contains("E_NULLABLE_INDEX"))
+}
+
+class V0515FlatFrozenBool {
+    flag: Frozen<bool>
+    val: int
+}
+
+type V0515IntStr = int | str
+
+test "v0.5.15: Frozen<bool> flat init, Frozen<T?> toStr, UpQuery TaggedUnion/StrSpan/Simd distinct & OptPrim sentinel safety" {
+    # 1. Flat POD class with Frozen<bool> and default positional init
+    fbT = V0515FlatFrozenBool(freeze(true), 7)
+    fbF = V0515FlatFrozenBool(freeze(false), 9)
+    assertTrue(fbT.flag)
+    assertFalse(fbF.flag)
+    assertEq(fbT.val + fbF.val, 16)
+
+    # 2. Frozen<str?> and Frozen<Simd<float64,4>?> nil-safe str()
+    fsNil: Frozen<str?> = freeze(nil as str?)
+    fsVal: Frozen<str?> = freeze("hi" as str?)
+    assertEq(str(fsNil), "nil")
+    assertEq(str(fsVal), "hi")
+    fSimdNil: Frozen<Simd<float64, 4>?> = freeze(nil as Simd<float64, 4>?)
+    optSimdVal: Simd<float64, 4>? = Simd(1.0, 2.0, 3.0, 4.0)
+    fSimdVal: Frozen<Simd<float64, 4>?> = freeze(optSimdVal)
+    assertEq(str(fSimdNil), "nil")
+    assertEq(str(fSimdVal), "Simd(1, 2, 3, 4)")
+
+    # 3. UpQuery distinct on List<int?> with BOTH nil and -9223372036854775807 (zero sentinel collision)
+    edgeOpts: List<int?> = [nil, -9223372036854775807, nil, -9223372036854775807, 42]
+    qEdgeDist = from x in edgeOpts distinct select x
+    assertEq(len(qEdgeDist), 3)
+    assertTrue(qEdgeDist[0] == nil)
+    assertEq(qEdgeDist[1] ?? 0, -9223372036854775807)
+    assertEq(qEdgeDist[2] ?? 0, 42)
+
+    # 4. UpQuery returning TaggedUnion (both simple and extended distinct: int 1 vs str "1" distinct + heap payload promotion)
+    uSrc: List<V0515IntStr> = [1, "1", 1, "1", "dyn_" + str(99)]
+    qUSimple = from u in uSrc select u
+    assertEq(len(qUSimple), 5)
+    assertEq(str(qUSimple[4]), "dyn_99")
+    qUDist = from u in uSrc distinct select u
+    assertEq(len(qUDist), 3)
+    assertEq(str(qUDist[0]), "1")
+    assertEq(str(qUDist[1]), "1")
+    assertEq(str(qUDist[2]), "dyn_99")
+
+    # 5. UpQuery groupby on StrSpan key and distinct on Simd
+    spSrc = ["aa1", "bb2", "aa3"]
+    qSpGrp = from s in spSrc groupby s.readN(0, 2) into g select g.count()
+    assertEq(len(qSpGrp), 2)
+    assertEq(qSpGrp[0], 2)
+    assertEq(qSpGrp[1], 1)
+
+    sDup = [Simd(1.0, 2.0, 3.0, 4.0), Simd(1.0, 2.0, 3.0, 4.0), Simd(5.0, 6.0, 7.0, 8.0)]
+    qSimdDist = from sv in sDup distinct select sv
+    assertEq(len(qSimdDist), 2)
+    assertEq(qSimdDist[1][0], 5.0)
+
+    # 6. UpQuery orderby on Frozen<int?>
+    fOrdList: List<Frozen<int?>> = [freeze(5 as int?), freeze(nil as int?), freeze(2 as int?)]
+    qFOrd = from fv in fOrdList orderby fv select fv
+    assertEq(len(qFOrd), 3)
+    assertTrue(qFOrd[0] == nil)
+    assertEq(qFOrd[1] ?? -1, 2)
+    assertEq(qFOrd[2] ?? -1, 5)
+}
+
+class V0515OptSimdSimpleInit {
+    v: Simd<float64, 4>?
+    func init(v: Simd<float64, 4>) {
+        this.v = v
+    }
+}
+
+test "v0.5.15: deep parity regressions (simpleInit Simd?, Frozen<T?> orderby/elvis/ternary, UpQueryGroup multi-word items & keys, Simd?.norm)" {
+    # 1. simpleInit ctor taking non-opt Simd into Simd? field
+    si = V0515OptSimdSimpleInit(Simd(3.0, 4.0, 0.0, 0.0))
+    assertTrue(si.v != nil)
+    assertEq(si.v?.norm() ?? -1.0, 5.0)
+    vNone: Simd<float64, 4>? = nil
+    assertTrue(vNone?.norm() == nil)
+
+    # 2. UpQuery orderby on Frozen<int?> with negative values and Frozen<str?>
+    fNegList: List<Frozen<int?>> = [freeze(5 as int?), freeze(nil as int?), freeze((-10) as int?)]
+    qFNeg = from fv in fNegList orderby fv select fv
+    assertEq(len(qFNeg), 3)
+    assertTrue(qFNeg[0] == nil)
+    assertEq(qFNeg[1] ?? 0, -10)
+    assertEq(qFNeg[2] ?? 0, 5)
+
+    fStrList: List<Frozen<str?>> = [freeze("b" as str?), freeze(nil as str?), freeze("a" as str?)]
+    qFStr = from fs in fStrList orderby fs select fs
+    assertEq(len(qFStr), 3)
+    assertTrue(qFStr[0] == nil)
+    assertEq(qFStr[1] ?? "", "a")
+    assertEq(qFStr[2] ?? "", "b")
+
+    # 3. Elvis (??) and Ternary (?:) on Frozen<T?>
+    fsNil2: Frozen<str?> = freeze(nil as str?)
+    fsVal2: Frozen<str?> = freeze("ok" as str?)
+    assertEq(fsNil2 ?? "fallback", "fallback")
+    assertEq(fsVal2 ?? "fallback", "ok")
+    fSimdNil2: Frozen<Simd<float64, 4>?> = freeze(nil as Simd<float64, 4>?)
+    fbSimd = fSimdNil2 ?? Simd.splat(7.0)
+    assertEq(fbSimd[0], 7.0)
+    terF = true ? fsNil2 : "alt"
+    assertTrue(terF == nil)
+    terF2 = false ? fsNil2 : "alt"
+    assertEq(terF2 ?? "", "alt")
+
+    # 4. UpQuery groupby: OptPrim sentinel collision (nil vs -9223372036854775807), g.key, g.items(), g.count(pred), g.sum()
+    edgeGrpSrc: List<int?> = [nil, -9223372036854775807, nil, -9223372036854775807, 10]
+    qEdgeGrpCnt = from x in edgeGrpSrc groupby x into g select g.count()
+    assertEq(len(qEdgeGrpCnt), 3)
+    assertEq(qEdgeGrpCnt[0], 2)
+    assertEq(qEdgeGrpCnt[1], 2)
+    assertEq(qEdgeGrpCnt[2], 1)
+
+    qEdgeGrpKeys = from x in edgeGrpSrc groupby x into g select g.key
+    assertEq(len(qEdgeGrpKeys), 3)
+    assertTrue(qEdgeGrpKeys[0] == nil)
+    assertEq(qEdgeGrpKeys[1] ?? 0, -9223372036854775807)
+    assertEq(qEdgeGrpKeys[2] ?? 0, 10)
+
+    qEdgeGrpItems = from x in edgeGrpSrc groupby x into g select g.items()
+    assertEq(len(qEdgeGrpItems), 3)
+    assertEq(len(qEdgeGrpItems[0]), 2)
+    assertTrue(qEdgeGrpItems[0][0] == nil)
+    assertEq(qEdgeGrpItems[1][0] ?? 0, -9223372036854775807)
+    assertEq(qEdgeGrpItems[2][0] ?? 0, 10)
+
+    qEdgeGrpNonNilCnt = from x in edgeGrpSrc groupby x into g select g.count((v: int?) => v != nil)
+    assertEq(qEdgeGrpNonNilCnt[0], 0)
+    assertEq(qEdgeGrpNonNilCnt[1], 2)
+    assertEq(qEdgeGrpNonNilCnt[2], 1)
+
+    # 5. UpQuery groupby on StrSpan key selecting g.key, g.items(), and on TaggedUnion items selecting g.items()
+    spSrc2 = ["aa1", "bb2", "aa3"]
+    qSpKeys = from s in spSrc2 groupby s.readN(0, 2) into g select g.key.toStr()
+    assertEq(len(qSpKeys), 2)
+    assertEq(qSpKeys[0], "aa")
+    assertEq(qSpKeys[1], "bb")
+
+    uGrpSrc: List<V0515IntStr> = [1, "1", "dyn_" + str(5)]
+    qUGrpItems = from u in uGrpSrc groupby u into g select g.items()
+    assertEq(len(qUGrpItems), 3)
+    assertEq(str(qUGrpItems[0][0]), "1")
+    assertEq(str(qUGrpItems[2][0]), "dyn_5")
+
+    simdGrpSrc = [Simd(1.0, 2.0, 3.0, 4.0), Simd(1.0, 2.0, 3.0, 4.0), Simd(5.0, 6.0, 7.0, 8.0)]
+    qSimdGrpSum = from sv in simdGrpSrc groupby sv into g select g.sum((v: Simd<float64, 4>) => v[0])
+    assertEq(len(qSimdGrpSum), 2)
+    assertEq(qSimdGrpSum[0], 2.0)
+    assertEq(qSimdGrpSum[1], 5.0)
+    qSimdGrpItems = from sv in simdGrpSrc groupby sv into g select g.items()
+    assertEq(len(qSimdGrpItems[0]), 2)
+    assertEq(qSimdGrpItems[0][1][3], 4.0)
+    qSimdGrpKeys = from sv in simdGrpSrc groupby sv into g select g.key
+    assertEq(qSimdGrpKeys[0][0], 1.0)
+    assertEq(qSimdGrpKeys[1][0], 5.0)
+
+    # 6. In-process Codegen coverage for all v0.5.15 codegen_upquery_exec / codegen_upquery / codegen_types / codegen_expr / codegen_stmt / codegen_expr_ops paths
+    covV0515All = """
+import bytes
+import date
+import json
+
+type UVal = int | str
+
+class SSimple {
+    v: Simd<float64, 4>?
+    func init(v: Simd<float64, 4>) { this.v = v }
+}
+
+class SPlain {
+    v: Simd<float64, 4>
+    vo: Simd<float64, 4>?
+    fb: Frozen<bool>
+    fs: Frozen<str>
+    f32: float32
+}
+
+class SSend {
+    v: Simd<float64, 4>
+    b: Bytes
+    bo: Bytes?
+    s: str
+}
+
+func simdWorker(x: SSend, vo: Simd<float64, 4>?) -> Simd<float64, 4>? {
+    if vo == nil { return nil }
+    return x.v
+}
+
+side func simdGen(v: Simd<float64, 4>) -> Simd<float64, 4>? {
+    down v
+    down nil
+}
+
+func tryPropFn(x: int?) -> int? {
+    v = x?
+    return v
+}
+
+func main() {
+    # Simd? simpleInit, OptMethodCall, OptIndex, unwrapOr/expect, lane assign, take, compound assign
+    si = SSimple(Simd(3.0, 4.0, 0.0, 0.0))
+    vo: Simd<float64, 4>? = si.v
+    vn: Simd<float64, 4>? = nil
+    _ = vo?.norm()
+    _ = vo?.sum()
+    _ = vo?.add(Simd.splat(1.0))
+    _ = vo?.toStr()
+    _ = vo?.[0]
+    _ = vo.unwrapOr(Simd.splat(1.0))
+    _ = vo.expect("ok")
+    _ = (vo == vn)
+    _ = (vo != vn)
+    _ = (Simd.splat(0.0) == vn)
+    _ = (vn == Simd.splat(0.0))
+    _ = str(vo)
+    _ = str(vn)
+    _ = str(Simd(1.0, 2.0, 3.0, 4.0))
+    if vo != nil { vo[0] = 9.0; vo[1] += 2.0 }
+
+    vi: Simd<int32, 4>? = Simd<int32, 4>(1, 2, 3, 4)
+    _ = vi?.sum()
+    _ = vi?.add(Simd<int32, 4>(1, 1, 1, 1))
+    _ = vi?.lanes()
+    _ = vi?.toStr()
+
+    # Frozen<T?> elvis, ternary, tryProp, toStr
+    fsNil: Frozen<str?> = freeze(nil as str?)
+    fiNil: Frozen<int?> = freeze(nil as int?)
+    _ = fsNil ?? "fb"
+    _ = (true ? fsNil : "alt")
+    _ = tryPropFn(nil)
+    _ = str(fsNil)
+
+    # List<Simd?>, Span<Simd?>, UpFlow Simd?, side Simd?, closures, take
+    ls: List<Simd<float64, 4>?> = [Simd(1.0, 2.0, 3.0, 4.0), nil]
+    ls.push(Simd.splat(2.0))
+    ls.insert(0, nil)
+    ls[1] += Simd.splat(1.0)
+    _ = ls.contains(nil)
+    _ = ls.indexOf(nil)
+    _ = ls.unique()
+    _ = (ls == ls)
+    sp = ls.readN(0, 2)
+    _ = sp[0]
+    sp2 = [Simd(1.0, 2.0, 3.0, 4.0)].readN(0, 1)
+    sp2[0][1] = 8.0
+    box = SPlain(Simd(1.0, 2.0, 3.0, 4.0), nil, freeze(true), freeze("a"), 1.5 as float32)
+    box.v[0] = 5.0
+    _ = take(box.vo)
+    fl = up simdWorker(SSend(box.v, bytes.fromStr("hi"), nil, "ok"), vo)
+    _ = down fl
+    for sv in side simdGen(box.v) { _ = sv }
+    mutS: Simd<float64, 4>? = nil
+    lam = (nv: Simd<float64, 4>?) => { mutS = nv }
+    lam(vo)
+
+    # UpQuery multi-word: OptPrim (int?, float?), Frozen<int?>, Frozen<str?>, StrSpan, Simd, TaggedUnion
+    oi: List<int?> = [nil, 1, 2, nil]
+    of: List<float?> = [nil, 1.5, 2.5]
+    os2: List<str?> = [nil, "a", "b"]
+    _ = from x in oi where x != nil select x
+    _ = from x in oi join y in oi on x == y select x
+    _ = from x in oi distinct select x
+    _ = from x in oi orderby x select x
+    _ = from x in oi groupby x into g select g.count()
+    _ = from x in oi groupby x into g select g.key
+    _ = from x in oi groupby x into g select g.items()
+    _ = from x in oi groupby x into g select g.count((v: int?) => v != nil)
+    _ = from x in of groupby x into g select g.key
+    _ = from x in os2 groupby x into g select g.key
+
+    fiL: List<Frozen<int?>> = [freeze(5 as int?), freeze(nil as int?), freeze((-10) as int?)]
+    _ = from fv in fiL orderby fv select fv
+    fsL: List<Frozen<str?>> = [freeze("b" as str?), freeze(nil as str?), freeze("a" as str?)]
+    _ = from fs in fsL orderby fs select fs
+
+    spL = ["aa1", "bb2", "aa3"]
+    _ = from s in spL groupby s.readN(0, 2) into g select g.key.toStr()
+    _ = from s in spL distinct select s.readN(0, 2)
+
+    uL: List<UVal> = [1, "a", 1]
+    _ = from u in uL select u
+    _ = from u in uL distinct select u
+    _ = from u in uL groupby u into g select g.items()
+    _ = from u in uL groupby u into g select g.key
+
+    svL = [Simd(1.0, 2.0, 3.0, 4.0), Simd(5.0, 6.0, 7.0, 8.0)]
+    _ = from sv in svL where sv[0] > 0.0 select sv
+    _ = from sv in svL distinct select sv
+    _ = from sv in svL groupby sv into g select g.items()
+    _ = from sv in svL groupby sv into g select g.key
+    _ = from sv in svL groupby sv into g select g.sum((v: Simd<float64, 4>) => v[0])
+
+    # Date/Json/Bytes.isEmpty/StrSpan
+    d1 = date.of(2026, 1, 1, 0, 0, 0)
+    _ = str(d1)
+    _ = str(json.parse("{}"))
+    _ = bytes.alloc(0).isEmpty()
+    _ = "abc".readN(0, 2).contains("a".readN(0, 1))
+}
+"""
+    tAll = lexFile(covV0515All, "v0515_cov_all.up")
+    pAll = Parser(tAll)
+    pAll.parseProgram()
+    assertEq(len(pAll.errs), 0, "pAll errs: " + (len(pAll.errs) > 0 ? pAll.errs[0] : ""))
+    tcAll = TypeChecker(pAll)
+    tcAll.checkProgram()
+    assertEq(len(tcAll.errs), 0, "tcAll errs: " + (len(tcAll.errs) > 0 ? tcAll.errs[0] : ""))
+    optAll = Optimizer(pAll, tcAll)
+    optAll.analyze()
+    cgAll = Codegen(pAll, tcAll, optAll, "", 0)
+    irAll = cgAll.generate()
+    assertTrue(irAll.contains("@up_list_new_tagged"))
+    assertTrue(irAll.contains("uqg_nz"))
+}

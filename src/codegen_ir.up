@@ -160,12 +160,15 @@ func cgReflectSizeOfTypeDepth(tc: TypeChecker, t: str, depth: int) -> int {
     if cgIsOptPrim(tc, t) { return 16 }
     b = cgStripOpt(tc.stripFrozen(t))
     if b == "nil" { return 0 }
-    if b == "bool" || b == "byte" || b == "int8" || b == "uint8" || b == "int4" || b == "uint4" { return 1 }
-    if b == "int16" || b == "uint16" { return 2 }
-    if b == "int32" || b == "uint32" || b == "float32" { return 4 }
-    if b == "int" || b == "uint" || b == "int64" || b == "uint64" || b == "float" || b == "float64" || b == "str" || b == "Ptr" { return 8 }
-    if b == "Simd" || b == "Simd<f64,4>" || b == "Simd<float,4>" || b == "Simd<f32,8>" || b == "Simd<float32,8>" || b == "Simd<i64,4>" || b == "Simd<int,4>" { return 32 }
-    if b == "Simd<i32,4>" || b == "Simd<int32,4>" || b == "Simd<f32,4>" || b == "Simd<float32,4>" { return 16 }
+    if b == "bool" || b == "byte" || b == "int8" || b == "uint8" || b == "i8" || b == "u8" || b == "int4" || b == "uint4" { return 1 }
+    if b == "int16" || b == "uint16" || b == "i16" || b == "u16" { return 2 }
+    if b == "int32" || b == "uint32" || b == "i32" || b == "u32" || b == "float32" || b == "f32" { return 4 }
+    if b == "int" || b == "uint" || b == "int64" || b == "uint64" || b == "i64" || b == "u64" || b == "float" || b == "float64" || b == "f64" || b == "str" || b == "Ptr" { return 8 }
+    scS = upCanonSimdType(b)
+    if scS != "" {
+        baseSz = (scS == "Simd<i32,4>" || scS == "Simd<f32,4>") ? 16 : 32
+        return tc.stripFrozen(t).endsWith("?") ? baseSz * 2 : baseSz
+    }
     if tc.isTaggedUnion(b) { return 16 }
     if tc.isFixedArray(b) {
         arrLen = tc.arrayFixedLen(b)
@@ -278,20 +281,24 @@ func cgIsOptPrim(tc: TypeChecker, t: str) -> bool {
 
 func cgLlvmTy(tc: TypeChecker, t: str) -> str {
     if cgIsOptPrim(tc, t) { return "{ i8, i64 }" }
-    b = cgStripOpt(t)
+    b = tc.stripFrozen(cgStripOpt(tc.stripFrozen(t)))
     if b.contains(".") { b = tc.resolveCls(b) }
     if b == "nil" { return "void" }
     if upIsIntType(b) || b == "Ptr" { return "i64" }
     if upIsFloatType(b) { return "double" }
     if b == "bool" { return "i1" }
-    if b == "str" || b == "Mock" { return "ptr" }
+    if b == "str" || (b == "Mock" && !tc.clsIds.has("Mock")) { return "ptr" }
     if b == "StrSpan" || b.startsWith("Span<") { return "%UpSpan" }
     scL = upCanonSimdType(b)
-    if scL == "Simd" { return "<4 x double>" }
-    if scL == "Simd<f32,8>" { return "<8 x float>" }
-    if scL == "Simd<f32,4>" { return "<4 x float>" }
-    if scL == "Simd<i32,4>" { return "<4 x i32>" }
-    if scL == "Simd<i64,4>" { return "<4 x i64>" }
+    if scL != "" {
+        vecL = "<4 x double>"
+        if scL == "Simd<f32,8>" { vecL = "<8 x float>" }
+        else if scL == "Simd<f32,4>" { vecL = "<4 x float>" }
+        else if scL == "Simd<i32,4>" { vecL = "<4 x i32>" }
+        else if scL == "Simd<i64,4>" { vecL = "<4 x i64>" }
+        if tc.stripFrozen(t).endsWith("?") { return "{ i8, " + vecL + " }" }
+        return vecL
+    }
     if tc.enumIsStr.has(b) {
         if tc.enumIsStr[b] == 1 { return "ptr" }
         return "i64"
@@ -306,8 +313,16 @@ func cgNullValForLlvm(lty: str) -> str {
     if lty == "double" { return "0.0" }
     if lty == "i1" { return "false" }
     if lty == "{ i8, i64 }" { return "{ i8 -1, i64 0 }" }
-    if lty == "%UpSpan" || lty == "<4 x double>" || lty == "<8 x float>" || lty == "<4 x float>" || lty == "<4 x i32>" || lty == "<4 x i64>" { return "zeroinitializer" }
+    if lty == "%UpSpan" || lty.startsWith("<") || lty.startsWith("{ i8, <") { return "zeroinitializer" }
     return "0"
+}
+
+func cgIsSimdLlvmTy(lty: str) -> bool {
+    return lty.startsWith("<") || lty.startsWith("{ i8, <")
+}
+
+func cgAlignAttr(lty: str) -> str {
+    return (lty.startsWith("<") || lty.startsWith("{ i8, <")) ? ", align 8" : ""
 }
 
 func cgCAbiTy(t: str) -> str {
