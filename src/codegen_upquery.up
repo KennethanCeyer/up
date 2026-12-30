@@ -3,7 +3,7 @@
 import TokKind from token
 import Node, NodeKind from ast
 import Codegen from codegen
-import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType from type_helpers
+import upCanonBuiltin, upIsIntType, upIsFloatType, upCanonSimdType, upIsSimdType, upSimdIsInt, upSimdLanes, upIsFnType, upFnParamTypes, upFnRetType, upMakeFnType, thIsUpQueryGroup, thUpqueryGroupKeyType, thUpqueryGroupItemType from type_helpers
 import ReflectCallable, cgIrEscape, cgJsonEscape, cgUnitTag, cgStripOpt, cgEmitJsonTypedVal, cgReflectJsonEsc, cgReflectTypeKindOf, cgReflectSizeOfType, cgBuildReflectTypeInfoJson, cgBuildReflectAllTypesJson, cgLlvmTy, cgNullValForLlvm, cgAlignAttr, cgCAbiTy, cgCStorageTy, cgIsRuntimeDeclaredCSym, cgFieldTbaa, cgSimdLlvmPrefix, cgUqJsonEsc, cgUqTokOpStr from codegen_ir
 import cgtElemStride, cgtTaggedUnionKindsStr, cgtPromoteTaggedUnionPayload, cgtOptPrimToStr, cgtUnionToStr, cgtEmitAnyToStr from codegen_types
 
@@ -150,7 +150,50 @@ func cguUqNormalizeKey64(cg: Codegen, val: str, ty: str)  -> str {
 
 
 func cguUqPromoteToScope(cg: Codegen, val: str, raw64: str, ty: str, targetSc: str) {
-    if cg.isHeapHandle(ty) {
+    if thIsUpQueryGroup(ty) {
+        gKeyT = thUpqueryGroupKeyType(ty)
+        _ = thUpqueryGroupItemType(ty)
+        cg.emit("call void @up_mark_shared(i64 " + raw64 + ")")
+        cg.emit("call void @up_overwrite(i64 0, i64 " + raw64 + ", i32 " + targetSc + ")")
+        nnG = cg.nextTmp()
+        lPG = cg.nextLbl("uq_pgrp")
+        lPGD = cg.nextLbl("uq_pgrpd")
+        cg.emit(nnG + " = icmp ne i64 " + raw64 + ", 0")
+        cg.emit("br i1 " + nnG + ", label %" + lPG + ", label %" + lPGD)
+        cg.body.append(lPG + ":\n")
+        sp0 = cg.nextTmp()
+        v0 = cg.nextTmp()
+        cg.emit(sp0 + " = call ptr @up_list_elem_ptr_8(i64 " + raw64 + ", i64 0, i32 0, i32 0)")
+        cg.emit(v0 + " = load i64, ptr " + sp0)
+        gKeyStride = cgtElemStride(cg, gKeyT)
+        if gKeyStride > 8 {
+            cg.emit("call void @up_mark_shared(i64 " + v0 + ")")
+            cg.emit("call void @up_overwrite(i64 0, i64 " + v0 + ", i32 " + targetSc + ")")
+            if cg.tc.isTaggedUnion(gKeyT) {
+                kpU = cg.nextTmp()
+                kvU = cg.nextTmp()
+                cg.emit(kpU + " = call ptr @up_list_elem_ptr(i64 " + v0 + ", i64 0, i32 0, i32 0)")
+                cg.emit(kvU + " = load { i8, i64 }, ptr " + kpU)
+                cgtPromoteTaggedUnionPayload(cg, kvU, gKeyT, targetSc)
+            }
+        } else if cg.isHeapHandle(gKeyT) {
+            cg.emit("call void @up_mark_shared(i64 " + v0 + ")")
+            cg.emit("call void @up_overwrite(i64 0, i64 " + v0 + ", i32 " + targetSc + ")")
+        } else if cg.stripOpt(cg.tc.stripFrozen(gKeyT)) == "str" {
+            kpS = cg.nextTmp()
+            cg.emit(kpS + " = inttoptr i64 " + v0 + " to ptr")
+            cg.emit("call void @up_str_mark_shared(ptr " + kpS + ")")
+            cg.emit("call void @up_str_promote(ptr " + kpS + ", i32 " + targetSc + ")")
+        }
+        sp1 = cg.nextTmp()
+        v1 = cg.nextTmp()
+        cg.emit(sp1 + " = call ptr @up_list_elem_ptr_8(i64 " + raw64 + ", i64 1, i32 0, i32 0)")
+        cg.emit(v1 + " = load i64, ptr " + sp1)
+        cg.emit("call void @up_mark_shared(i64 " + v1 + ")")
+        cg.emit("call void @up_overwrite(i64 0, i64 " + v1 + ", i32 " + targetSc + ")")
+        cg.emit("br label %" + lPGD)
+        cg.body.append(lPGD + ":\n")
+    } else if cg.isHeapHandle(ty) {
         cg.emit("call void @up_mark_shared(i64 " + raw64 + ")")
         cg.emit("call void @up_overwrite(i64 0, i64 " + raw64 + ", i32 " + targetSc + ")")
     } else if cg.stripOpt(ty) == "str" {

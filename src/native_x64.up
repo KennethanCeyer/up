@@ -380,6 +380,30 @@ class NbX64Emitter {
         this.emitLoadRodataRdi(this.strMod0Off)
         this.emitBytes([0xBE, 0x1E, 0x00, 0x00, 0x00])
         this.emitCallSym("__up_nb_fail_msg")
+
+        # __up_nb_ftoi(rax = f64 bit pattern) -> rax = i64 (matches LLVM cgtEmitSafeFloatToInt & ARM64 fcvtzs: NaN->0, >=2^63/+Inf->INT64_MAX, <=-2^63/-Inf->INT64_MIN)
+        this.obj.defineSym("__up_nb_ftoi", len(this.obj.code))
+        this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC0]) # movq xmm0, rax
+        this.emitBytes([0x66, 0x0F, 0x2E, 0xC0, 0x7A, 0x00]) # ucomisd xmm0, xmm0; jp .nan
+        jFtoiNan = len(this.obj.code) - 1
+        this.emitBytes([0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x43]) # mov rcx, +2^63 (0x43E0000000000000)
+        this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC9]) # movq xmm1, rcx
+        this.emitBytes([0x66, 0x0F, 0x2E, 0xC1, 0x73, 0x00]) # ucomisd xmm0, xmm1; jae .sat_max
+        jFtoiMax = len(this.obj.code) - 1
+        this.emitBytes([0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0xC3]) # mov rcx, -2^63 (0xC3E0000000000000)
+        this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC9]) # movq xmm1, rcx
+        this.emitBytes([0x66, 0x0F, 0x2E, 0xC1, 0x76, 0x00]) # ucomisd xmm0, xmm1; jbe .sat_min
+        jFtoiMin = len(this.obj.code) - 1
+        this.emitBytes([0xF2, 0x48, 0x0F, 0x2C, 0xC0, 0xC3]) # cvttsd2si rax, xmm0; ret
+        ftoiNanOff = len(this.obj.code)
+        this.emitBytes([0x31, 0xC0, 0xC3]) # xor eax, eax; ret
+        ftoiMaxOff = len(this.obj.code)
+        this.emitBytes([0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xC3]) # mov rax, INT64_MAX; ret
+        ftoiMinOff = len(this.obj.code)
+        this.emitBytes([0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xC3]) # mov rax, INT64_MIN; ret
+        this.obj.code[jFtoiNan] = (ftoiNanOff - (jFtoiNan + 1)) & 255
+        this.obj.code[jFtoiMax] = (ftoiMaxOff - (jFtoiMax + 1)) & 255
+        this.obj.code[jFtoiMin] = (ftoiMinOff - (jFtoiMin + 1)) & 255
     }
 
     ## Pop LHS into rcx, compare with RHS in rax, and set rax = 0|1 using x86-64 `setcc`.
@@ -498,7 +522,7 @@ class NbX64Emitter {
             } else if op == NbOp.ItoF {
                 this.emitBytes([0xF2, 0x48, 0x0F, 0x2A, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0])
             } else if op == NbOp.FtoI {
-                this.emitBytes([0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xF2, 0x48, 0x0F, 0x2C, 0xC0])
+                this.emitCallSym("__up_nb_ftoi")
             } else if op == NbOp.FCmpEq {
                 this.emitBytes([0x59, 0x66, 0x48, 0x0F, 0x6E, 0xC1, 0x66, 0x48, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x94, 0xC0, 0x0F, 0x9B, 0xC2, 0x20, 0xD0, 0x48, 0x0F, 0xB6, 0xC0])
             } else if op == NbOp.FCmpNe {

@@ -7055,7 +7055,7 @@ body:
 @.us_rt_http_core.47 = private unnamed_addr constant [18 x i8] c"transfer-encoding\00", align 1
 @.us_rt_http_core.48 = private unnamed_addr constant [3 x i8] c": \00", align 1
 @.us_rt_http_core.49 = private unnamed_addr constant [3 x i8] c"\0D\0A\00", align 1
-@.us_rt_http_core.50 = private unnamed_addr constant [29 x i8] c"User-Agent: up-http/0.5.15\0D\0A\00", align 1
+@.us_rt_http_core.50 = private unnamed_addr constant [29 x i8] c"User-Agent: up-http/0.5.16\0D\0A\00", align 1
 @.us_rt_http_core.51 = private unnamed_addr constant [5 x i8] c"POST\00", align 1
 @.us_rt_http_core.52 = private unnamed_addr constant [4 x i8] c"PUT\00", align 1
 @.us_rt_http_core.53 = private unnamed_addr constant [6 x i8] c"PATCH\00", align 1

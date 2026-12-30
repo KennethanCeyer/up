@@ -1,6 +1,6 @@
 ; === Stackful User-Space Side Routine Engine ===
-; UpSide: { caller_ctx[32], side_ctx[32], stack_base, yield_bits, done, started, arg_box, saved_try_cnt, saved_try_buf, resume_try_base }
-%UpSide = type { [32 x i64], [32 x i64], ptr, i64, i8, i8, ptr, i32, ptr, i32 }
+; UpSide: { caller_ctx[32], side_ctx[32], stack_base, yield_bits, done, started, arg_box, saved_try_cnt, saved_try_buf, resume_try_base, yield_boxed }
+%UpSide = type { [32 x i64], [32 x i64], ptr, i64, i8, i8, ptr, i32, ptr, i32, i8 }
 
 @up_g_active_side = internal thread_local global ptr null, align 8
 @up_g_side_stk_pool = internal thread_local global [16 x ptr] zeroinitializer, align 8
@@ -100,8 +100,26 @@ define internal void @up_side_deinit(i64 %h) {
 entry:
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 0, i32 0)
   %sp = getelementptr %UpSide, ptr %c, i32 0, i32 2
+  %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
   %ap = getelementptr %UpSide, ptr %c, i32 0, i32 6
   %tbp = getelementptr %UpSide, ptr %c, i32 0, i32 8
+  %ybp = getelementptr %UpSide, ptr %c, i32 0, i32 10
+  %ybx = load i8, ptr %ybp
+  %has_ybx = icmp ne i8 %ybx, 0
+  br i1 %has_ybx, label %chk_yb, label %free_rest
+chk_yb:
+  %yb = load i64, ptr %yp
+  %has_yb = icmp ne i64 %yb, 0
+  br i1 %has_yb, label %free_yb, label %clr_yb
+free_yb:
+  %yptr = inttoptr i64 %yb to ptr
+  call void @free(ptr %yptr)
+  br label %clr_yb
+clr_yb:
+  store i64 0, ptr %yp
+  store i8 0, ptr %ybp
+  br label %free_rest
+free_rest:
   %stk = load ptr, ptr %sp
   %ab = load ptr, ptr %ap
   %tb = load ptr, ptr %tbp
@@ -196,6 +214,34 @@ do_sw:
   ret void
 }
 
+define internal void @up_side_yield_boxed(i64 %bits) noinline {
+entry:
+  %c = load ptr, ptr @up_g_active_side
+  %ok = icmp ne ptr %c, null
+  br i1 %ok, label %mark, label %go
+mark:
+  %ybp = getelementptr %UpSide, ptr %c, i32 0, i32 10
+  store i8 1, ptr %ybp
+  br label %go
+go:
+  call void @up_side_yield(i64 %bits)
+  ret void
+}
+
+define internal void @up_side_finish_boxed(i64 %bits) noreturn noinline {
+entry:
+  %c = load ptr, ptr @up_g_active_side
+  %ok = icmp ne ptr %c, null
+  br i1 %ok, label %mark, label %go
+mark:
+  %ybp = getelementptr %UpSide, ptr %c, i32 0, i32 10
+  store i8 1, ptr %ybp
+  br label %go
+go:
+  call void @up_side_finish(i64 %bits)
+  unreachable
+}
+
 define internal void @up_side_mark_empty() noinline {
 entry:
   %c = load ptr, ptr @up_g_active_side
@@ -287,6 +333,8 @@ clr_act:
   br label %fin_ret
 fin_ret:
   store ptr %prev, ptr @up_g_active_side
+  %ybp_r = getelementptr %UpSide, ptr %c, i32 0, i32 10
+  store i8 0, ptr %ybp_r
   %yp = getelementptr %UpSide, ptr %c, i32 0, i32 3
   %bits = load i64, ptr %yp
   ret i64 %bits

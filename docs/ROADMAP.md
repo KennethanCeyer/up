@@ -1,6 +1,6 @@
 # Roadmap
 
-This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.5.0` and the concrete post-`v0.5.0` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
+This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.5.16` and the concrete post-`v0.5.x` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
 
 ## Release Overview
 
@@ -10,8 +10,8 @@ This document tracks the release milestones for `up` from initial self-hosting t
 | `v0.2.0` | Done | Embedded `libLLVM 18` and `lld 18` backend, prebuilt installers (`.dmg`, `.msi`, `.deb`, `.tar.gz`, `.zip`), built-in encodings, ser/de, extended compression, and coverage tooling |
 | `v0.3.0` | Done | Self-hosted runtime (`runtime/up/*.up`), direct `-O0` native x86-64/ARM64 backend & linker, `up lsp` IDE extensions + `up debug --dap`, LLVM 18 numeric codegen (`List.cPtr()`, `Simd`, bounds elision, `--fp-contract`), and SSA dominance `-O3` fix |
 | `v0.4.0` | Done | Incremental module AST/signature caching, ThinLTO (`--lto=thin`), exhaustive `match` on enums/unions/`bool`, generic interface bounds (`where T: Comparable`), compile-time `reflect` metadata, extended `Simd<f32, 8>`/`Simd<i32, 4>`, and `@vectorize`/`@unroll` loop hints |
-| `v0.5.0` | Done | Module `var` globals, class field defaults, `List.sort(cmp)`, mutable closures, `str < >`, char/octal literals, `>>>`/`>>>=`/`//=`/`**=`, `|>`/`<|`, 0-arg trailing blocks, 3-arg `range`, `@embedBytes`, `ByteBuf`, `process.run`/`spawn`, `http.request` (HTTPS/TLS), Bytes-first `crypto`, `date`, `random`, and `chan`/`CancelToken`/`FlowGroup` |
-| `v0.6.0` | Planned | Work-stealing M:N scheduler tuning, `upkg.lock` deterministic dependency resolution, workspace builds, WASI Preview 2, built-in `up fuzz`, and pre-1.0 standard library stabilization |
+| `v0.5.x` | Done | Module `var` globals, class field defaults, `List.sort(cmp)`, mutable closures, `str < >`, char/octal literals, `>>>`/`>>>=`/`//=`/`**=`, `|>`/`<|`, 0-arg trailing blocks, 3-arg `range`, `@embedBytes`, `ByteBuf`, `OptPrim`, Sendable structs across `UpFlow`, `upkg.lock` solver, workspace builds, zero-Zig LLVM 18 + LLD 18 cross-linking, `process.run`/`spawn`, `http.request` (HTTPS/TLS), Bytes-first `crypto`, `date`, `random`, and `chan`/`CancelToken`/`FlowGroup` |
+| `v0.6.0` | Planned | Work-stealing M:N scheduler tuning, WASI Preview 2 component model bindings, built-in `up fuzz`, and pre-1.0 standard library stabilization |
 | `v1.0.0` | Planned | Stable language specification, C ABI compatibility guarantee, LTS release channels across Linux/macOS/Windows, and 100% verified documentation and reference coverage |
 
 ## Shipped `v0.3.0` Milestone
@@ -36,20 +36,20 @@ This document tracks the release milestones for `up` from initial self-hosting t
 - **Compile-time `reflect` metadata expansion:** Adds zero-cost compile-time intrinsics `reflect.typeName<T>()`, `typeKind<T>()`, `sizeOf<T>()`, `fieldCount<T>()`, `fields<T>()`, `fieldType<T>(name)`, `hasField<T>(name)`, `methods<T>()`, `hasMethod<T>(name)`, `enumVariants<E>()`, `implements<T, I>()`, `typeInfoJson<T>()`, and `allTypesJson()` (usable inside generic functions too).
 - **Extended SIMD lanes & loop auto-vectorization hints:** Expands portable hardware SIMD vectors to `Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, `Simd<i64, 4>`, and `Simd<f64, 4>` (`Simd`), plus `@vectorize(width = N, interleave = K)` and `@unroll(N)` annotations emitting LLVM 18 `!llvm.loop` metadata.
 
-## Shipped `v0.5.0` Milestone
+## Shipped `v0.5.x` Milestone (`v0.5.0` – `v0.5.16`)
 
-`v0.5.0` delivers full language ergonomics, zero-Zig cross-compilation, Bytes-first stdlib completeness, and unified compiler/runtime sharing across `up`, `upx`, and `uptrans`.
+`v0.5.x` delivers full language ergonomics, zero-Zig cross-compilation, deterministic lockfile & workspace packaging, Bytes-first stdlib completeness, and unified compiler/runtime sharing across `up`, `upx`, and `uptrans`.
 
-- **Language & memory semantics:** Module `var` globals, class field defaults, `List.sort(cmp)`, mutable per-iteration closure captures, `str < >`, char/octal literals, `>>>`/`>>>=`/`//=`/`**=`, `|>`/`<|`, 0-arg trailing blocks, 3-arg `range`, `@embed`/`@embedBytes`, `{ i8, i64 }` `OptPrim`, deep structural collection equality, `no ErrType [, cond]`, `out` LIFO on throw, and Sendable struct marshaling across `UpFlow`.
-- **Standard library & zero-Zig backend:** `ByteBuf`, `process.run`/`spawn`, HTTPS/TLS `http.request`/`requestOnceTls`, Bytes-first `crypto` (including HKDF), `bits`, `date`, `random`, `chan`/`CancelToken`/`FlowGroup`, cross-platform `path.stem`/`clean`, and zero-Zig embedded LLVM 18 + LLD 18 cross-linking across Linux, macOS, Windows, iOS, Android, and WebAssembly.
+- **Language & memory semantics:** Module `var` globals, class field defaults, `List.sort(cmp)`, mutable per-iteration closure captures, `str < >`, char/octal literals, `>>>`/`>>>=`/`//=`/`**=`, `|>`/`<|`, 0-arg trailing blocks, 3-arg `range`, `@embed`/`@embedBytes`, `{ i8, i64 }` `OptPrim` (`unwrapOr`/`expect`), deep structural collection equality, `no ErrType [, cond]`, `out` LIFO on throw, `for..in Side<T>` with early-drop 0-byte leak safety, `Simd`/`Simd?` full ABI & heap safety, `Frozen<T?>` & multi-word `UpQueryGroup` parity, Sendable struct marshaling across `UpFlow`, and native `-O0`/`LLVM` `int(float)` parity.
+- **Standard library, packaging & zero-Zig backend:** `ByteBuf`, `Bytes.isEmpty`, `process.run`/`spawn`, HTTPS/TLS `http.request`/`requestOnceTls`, Bytes-first `crypto` (including HKDF), `bits`, `date`, `random`, `chan`/`CancelToken`/`FlowGroup`, cross-platform `path.stem`/`clean`, `upkg.lock` deterministic dependency resolution (`src/pkg_lock.up`), multi-package workspace builds (`src/pkg_workspace.up`), shared `tc_core`/`dbg_common` modules, and zero-Zig embedded LLVM 18 + LLD 18 cross-linking across Linux, macOS, Windows, iOS, Android, and WebAssembly.
 
-## Post-`v0.5.0` Roadmap
+## Post-`v0.5.x` Roadmap
 
-### `v0.6.0` Scheduler Tuning, Lockfiles, Fuzzing, and Pre-1.0 Stabilization
+### `v0.6.0` Scheduler Tuning, WASI Preview 2, Fuzzing, and Pre-1.0 Stabilization
 
 `v0.6.0` acts as the pre-1.0 hardening release with no breaking feature churn.
 
-- **M:N scheduler and lockfiles:** Tune the work-stealing `UpFlow` scheduler for lower tail latency under high contention, extend `upkg.lock` transitive resolution and multi-package workspace builds, and add WASI Preview 2 component model bindings.
+- **M:N scheduler and WASI Preview 2:** Tune the work-stealing `UpFlow` scheduler for lower tail latency under high contention and add WASI Preview 2 component model bindings.
 
 - **Continuous fuzzing (`up fuzz`):** Add coverage-guided fuzz targets for the lexer, parser, typechecker, IR pruner, compression codecs, and structured ser/de parsers.
 - **Ecosystem memory and performance gates:** Enforce automated 0 byte leak checks, peak RSS ceilings, and reproducible GCP `n2-standard-8` benchmark regression checks across `up` and all official packages.

@@ -366,7 +366,7 @@ define internal ptr @up_flow_worker_loop(ptr %arg) nounwind {
 }
 
 ; === Portable WASM Side Coroutines (yield-buffer collector, zero inline asm, 0-byte leaks) ===
-%UpWasmSide = type { ptr, ptr, ptr, i64, i64, i64, i8, i8 }
+%UpWasmSide = type { ptr, ptr, ptr, i64, i64, i64, i8, i8, i8, i8 }
 @up_g_wasm_active_side = internal global ptr null, align 4
 @.wside_name = private unnamed_addr constant [5 x i8] c"side\00", align 1
 @.wside_done = private unnamed_addr constant [37 x i8] c"cannot resume completed side routine\00", align 1
@@ -386,7 +386,34 @@ fa:
   br label %chk_b
 chk_b:
   %has_b = icmp ne ptr %yb, null
-  br i1 %has_b, label %fb, label %done
+  br i1 %has_b, label %chk_bx, label %done
+chk_bx:
+  %bxp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 8
+  %bx = load i8, ptr %bxp
+  %is_bx = icmp ne i8 %bx, 0
+  br i1 %is_bx, label %bx_init, label %fb
+bx_init:
+  %curp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 5
+  %lp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 3
+  %cur0 = load i64, ptr %curp
+  %len0 = load i64, ptr %lp
+  br label %bx_loop
+bx_loop:
+  %bi = phi i64 [ %cur0, %bx_init ], [ %bi_n, %bx_latch ]
+  %b_end = icmp uge i64 %bi, %len0
+  br i1 %b_end, label %fb, label %bx_body
+bx_body:
+  %bslot = getelementptr i64, ptr %yb, i64 %bi
+  %bval = load i64, ptr %bslot
+  %bnz = icmp ne i64 %bval, 0
+  br i1 %bnz, label %bx_free, label %bx_latch
+bx_free:
+  %bptr = inttoptr i64 %bval to ptr
+  call void @free(ptr %bptr)
+  br label %bx_latch
+bx_latch:
+  %bi_n = add i64 %bi, 1
+  br label %bx_loop
 fb:
   call void @free(ptr %yb)
   store ptr null, ptr %bp
@@ -456,18 +483,87 @@ store_v:
   ret void
 }
 
+define internal void @up_wasm_side_yield_boxed(i64 %bits) {
+entry:
+  %c = load ptr, ptr @up_g_wasm_active_side
+  %ok = icmp ne ptr %c, null
+  br i1 %ok, label %mark, label %done_null
+done_null:
+  %nz = icmp ne i64 %bits, 0
+  br i1 %nz, label %free_null, label %ret_null
+free_null:
+  %p0 = inttoptr i64 %bits to ptr
+  call void @free(ptr %p0)
+  br label %ret_null
+ret_null:
+  ret void
+mark:
+  %bxp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 8
+  store i8 1, ptr %bxp
+  call void @up_wasm_side_yield(i64 %bits)
+  ret void
+}
+
+define internal void @up_wasm_side_finish_boxed(i64 %bits) {
+entry:
+  %c = load ptr, ptr @up_g_wasm_active_side
+  %ok = icmp ne ptr %c, null
+  br i1 %ok, label %chk_emp, label %free_if
+chk_emp:
+  %mp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 9
+  %m = load i8, ptr %mp
+  %is_emp = icmp ne i8 %m, 0
+  br i1 %is_emp, label %free_if, label %push_v
+push_v:
+  call void @up_wasm_side_yield_boxed(i64 %bits)
+  ret void
+free_if:
+  %nz = icmp ne i64 %bits, 0
+  br i1 %nz, label %do_f, label %done
+do_f:
+  %p = inttoptr i64 %bits to ptr
+  call void @free(ptr %p)
+  br label %done
+done:
+  ret void
+}
+
 define internal void @up_wasm_side_mark_empty() {
 entry:
+  %c = load ptr, ptr @up_g_wasm_active_side
+  %ok = icmp ne ptr %c, null
+  br i1 %ok, label %mark, label %done
+mark:
+  %mp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 9
+  store i8 1, ptr %mp
+  br label %done
+done:
   ret void
 }
 
 define internal i1 @up_wasm_side_empty(i64 %h) inlinehint {
 entry:
-  ret i1 false
+  %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 0, i32 0)
+  %dp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 7
+  %d = load i8, ptr %dp
+  %r = icmp eq i8 %d, 2
+  ret i1 %r
 }
 
 define internal void @up_wasm_side_finish(i64 %bits) {
 entry:
+  %c = load ptr, ptr @up_g_wasm_active_side
+  %ok = icmp ne ptr %c, null
+  br i1 %ok, label %chk_emp, label %done
+chk_emp:
+  %mp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 9
+  %m = load i8, ptr %mp
+  %is_emp = icmp ne i8 %m, 0
+  br i1 %is_emp, label %done, label %push_v
+push_v:
+  call void @up_wasm_side_yield(i64 %bits)
+  br label %done
+done:
   ret void
 }
 
@@ -496,7 +592,7 @@ take:
   %oob = icmp uge i64 %cur, %len
   br i1 %oob, label %done_err, label %ret_v
 done_err:
-  store i8 1, ptr %dp
+  store i8 2, ptr %dp
   ret i64 0
 ret_v:
   %bp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 2

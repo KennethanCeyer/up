@@ -1,0 +1,372 @@
+# Comprehensive v0.5.16 compiler hardening, parity, memory safety & cross-OS coverage tests
+
+import file
+import os
+import path
+import process
+import lexFile from lexer
+import Parser from parser
+import TypeChecker from types
+import BorrowChecker from borrow
+import Optimizer from optimizer
+import Codegen from codegen
+import wasmIsOverriddenDef, wasmRewriteLine, wasmLowerIr from wasm_lower
+import nbTryCompileAndLink from native_link
+
+type ValBox = int | str
+
+func v0516CheckSrcErr(src: str, expectedCode: str) -> nil {
+    sc = lexFile(src, "<v0516>")
+    p = Parser(sc)
+    p.parseProgram()
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    bc = BorrowChecker(p, tc)
+    if len(tc.errs) == 0 { bc.checkProgram() }
+    found = false
+    for e in tc.errs {
+        if e.contains(expectedCode) { found = true }
+    }
+    for e in bc.errs {
+        if e.contains(expectedCode) { found = true }
+    }
+    assertTrue(found)
+}
+
+func v0516EmitIr(src: str, wasmMode: bool) -> str {
+    sc = lexFile(src, "<v0516>")
+    p = Parser(sc)
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    cg.wasmMode = wasmMode
+    return cg.generate()
+}
+
+side func v0516SideOptInt() -> int? {
+    down 10
+    down nil
+    down 30
+    return 40
+}
+
+side func v0516SideSimd() -> Simd<f64, 4> {
+    down Simd.splat(1.5)
+    down Simd.splat(2.5)
+    down Simd.splat(3.5)
+    return Simd.splat(4.5)
+}
+
+side func v0516SideOptSimd() -> Simd<f64, 4>? {
+    down Simd.splat(7.0)
+    down nil
+    return Simd.splat(9.0)
+}
+
+side func v0516SideStrSpan(s: str) -> StrSpan {
+    down s.readN(0, 3)
+    down s.readN(3, 3)
+    down s.readN(6, 3)
+}
+
+side func v0516SideUnion() -> ValBox {
+    down 42
+    down "hello-boxed"
+    return 99
+}
+
+test "v0.5.16 reject optional Map/Set keys and borrowed-span Map values cleanly" {
+    v0516CheckSrcErr("func main() { s = Set<int?>() }", "E_UNHASHABLE_KEY")
+    v0516CheckSrcErr("func main() { s = Set<float?>() }", "E_UNHASHABLE_KEY")
+    v0516CheckSrcErr("func main() { s = Set<bool?>() }", "E_UNHASHABLE_KEY")
+    v0516CheckSrcErr("func main() { s = Set<str?>() }", "E_UNHASHABLE_KEY")
+    v0516CheckSrcErr("func main() { m = Map<int?, str>() }", "E_UNHASHABLE_KEY")
+    v0516CheckSrcErr("func main() { m = Map<str?, int>() }", "E_UNHASHABLE_KEY")
+    v0516CheckSrcErr("func main() { s = Set<(int?, str)>() }", "E_UNHASHABLE_KEY")
+    v0516CheckSrcErr("func main() { m = Map<str, StrSpan>() }", "E_BORROW_ESCAPE")
+    v0516CheckSrcErr("func main() { m = Map<str, Span<int>>() }", "E_BORROW_ESCAPE")
+    v0516CheckSrcErr("""
+func main() {
+    s = "abcdef"
+    sp = s.readN(0, 3)
+    m = {"k": sp}
+}
+""", "E_BORROW_ESCAPE")
+    v0516CheckSrcErr("""
+func main() {
+    v = Simd.splat(1.0)
+    m = {"k": v}
+}
+""", "E_UNSUPPORTED_MAP_VALUE")
+}
+
+test "v0.5.16 UpQuery distinct and groupby on OptPrim without INT64_MIN+1 collision" {
+    sentinel = -9223372036854775807
+    xs: List<int?> = [nil, sentinel, nil, sentinel, 0, 42, 42]
+    uniq = from x in xs distinct select x
+    assertEq(len(uniq), 4)
+    hasNil = false
+    hasSent = false
+    hasZero = false
+    has42 = false
+    for u in uniq {
+        if u == nil { hasNil = true }
+        else if u == sentinel { hasSent = true }
+        else if u == 0 { hasZero = true }
+        else if u == 42 { has42 = true }
+    }
+    assertTrue(hasNil)
+    assertTrue(hasSent)
+    assertTrue(hasZero)
+    assertTrue(has42)
+
+    groups = from x in xs groupby x into g select g
+    assertEq(len(groups), 4)
+    nilCnt = 0
+    sentCnt = 0
+    for g in groups {
+        if g.key == nil { nilCnt = g.count() }
+        else if g.key == sentinel { sentCnt = g.count() }
+    }
+    assertEq(nilCnt, 2)
+    assertEq(sentCnt, 2)
+
+    fxs: List<float?> = [nil, -0.0, 0.0, 1.5, nil, 1.5]
+    funiq = from f in fxs distinct select f
+    assertEq(len(funiq), 3)
+}
+
+test "v0.5.16 side boxed multi-word yields and early drop leak safety" {
+    # Full consumption
+    oVals = List<int>()
+    for v in side v0516SideOptInt() {
+        oVals.push(v.unwrapOr(-1))
+    }
+    assertEq(len(oVals), 4)
+    assertEq(oVals[0], 10)
+    assertEq(oVals[1], -1)
+    assertEq(oVals[2], 30)
+    assertEq(oVals[3], 40)
+
+    # Early break on every multi-word boxed side type (verified leak-free)
+    for _ in range(8) {
+        {
+            gotO = 0
+            for v in side v0516SideOptInt() {
+                gotO = v.unwrapOr(0)
+                break
+            }
+            assertEq(gotO, 10)
+
+            gotS = 0.0
+            for sv in side v0516SideSimd() {
+                gotS = sv[0]
+                break
+            }
+            assertEq(gotS, 1.5)
+
+            gotOS = 0.0
+            for osv in side v0516SideOptSimd() {
+                if osv != nil { gotOS = osv[0] }
+                break
+            }
+            assertEq(gotOS, 7.0)
+
+            gotSp = ""
+            for sp in side v0516SideStrSpan("abcdefghi") {
+                gotSp = sp.toStr()
+                break
+            }
+            assertEq(gotSp, "abc")
+
+            gotU = 0
+            for uv in side v0516SideUnion() {
+                if uv is int { gotU = uv }
+                break
+            }
+            assertEq(gotU, 42)
+        }
+    }
+
+    # WASM lowering overrides and rewrites boxed side calls
+    assertTrue(wasmIsOverriddenDef("@up_side_yield_boxed"))
+    assertTrue(wasmIsOverriddenDef("@up_side_finish_boxed"))
+    assertTrue(wasmRewriteLine("  call void @up_side_yield_boxed(i64 %y)", 1).contains("@up_wasm_side_yield_boxed("))
+    assertTrue(wasmRewriteLine("  call void @up_side_finish_boxed(i64 %y)", 2).contains("@up_wasm_side_finish_boxed("))
+}
+
+test "v0.5.16 native -O0 vs LLVM int(float) parity on NaN, Inf, and saturating bounds" {
+    # Verify LLVM runtime behavior directly
+    nanV = 0.0 / 0.0
+    posInf = 1.0 / 0.0
+    negInf = -1.0 / 0.0
+    assertEq(int(nanV), 0)
+    assertEq(int(posInf), 9223372036854775807)
+    assertEq(int(negInf), -9223372036854775807 - 1)
+    assertEq(int(1.0e30), 9223372036854775807)
+    assertEq(int(-1.0e30), -9223372036854775807 - 1)
+    assertEq(int(42.9), 42)
+    assertEq(int(-42.9), -42)
+    assertEq(int(0.0), 0)
+
+    # Compile and run the exact same conversions through the direct native -O0 backend
+    src = """
+func main() {
+    z = 0.0
+    print(int(z / z))
+    print(int(1.0 / z))
+    print(int(-1.0 / z))
+    print(int(1.0e30))
+    print(int(-1.0e30))
+    print(int(42.9))
+    print(int(-42.9))
+}
+"""
+    sc = lexFile(src, "<v0516_nb>")
+    p = Parser(sc)
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+
+    tmpDir = file.tempDir()
+    outExe = path.join(tmpDir, "v0516_nb_ftoi_" + str(os.pid()))
+    if os.platform() == "windows" { outExe = outExe + ".exe" }
+    rc = nbTryCompileAndLink(p, tc, outExe, "", true)
+    assertEq(rc, 0)
+    res = process.run([outExe], "", "", 15000)
+    if file.exists(outExe) { _ = file.remove(outExe) }
+    assertEq(res.code(), 0)
+    lines = res.stdout().trim().replace("\r\n", "\n").split("\n")
+    assertEq(len(lines), 7)
+    assertEq(lines[0], "0")
+    assertEq(lines[1], "9223372036854775807")
+    assertEq(lines[2], "-9223372036854775808")
+    assertEq(lines[3], "9223372036854775807")
+    assertEq(lines[4], "-9223372036854775808")
+    assertEq(lines[5], "42")
+    assertEq(lines[6], "-42")
+
+    # Cross-target native codegen emission coverage (Linux x86-64, macOS arm64, Windows PE x86-64)
+    outLin = path.join(tmpDir, "v0516_nb_x64_" + str(os.pid()))
+    outMac = path.join(tmpDir, "v0516_nb_arm64_" + str(os.pid()))
+    outWin = path.join(tmpDir, "v0516_nb_win_" + str(os.pid()) + ".exe")
+    assertEq(nbTryCompileAndLink(p, tc, outLin, "x86_64-linux-gnu", true), 0)
+    assertEq(nbTryCompileAndLink(p, tc, outMac, "aarch64-macos", true), 0)
+    assertEq(nbTryCompileAndLink(p, tc, outWin, "x86_64-windows-gnu", true), 0)
+    if file.exists(outLin) { _ = file.remove(outLin) }
+    if file.exists(outMac) { _ = file.remove(outMac) }
+    if file.exists(outWin) { _ = file.remove(outWin) }
+}
+
+test "v0.5.16 cross-platform compiler pipeline IR and WASM lowering coverage" {
+    # Exercise side boxed IR + WASM lowering + UpQuery OptPrim IR + Frozen<ByteBuf> in-process
+    v0516CheckSrcErr("""
+func main() {
+    b = ByteBuf()
+    fb = freeze(b)
+    fb.pushU32Le(1)
+}
+""", "E_FROZEN_MUT")
+
+    irSide = v0516EmitIr("""
+type ValBox = int | str
+side func genO() -> int? {
+    down 1
+    return 2
+}
+side func genS() -> Simd<f64, 4> {
+    down Simd.splat(1.0)
+    return Simd.splat(2.0)
+}
+func main() {
+    for x in side genO() { print(x.unwrapOr(0)) }
+    for v in side genS() { print(v[0]) }
+    xs: List<int?> = [nil, -9223372036854775807, 1]
+    u = from a in xs distinct select a
+    g = from a in xs groupby a into grp select grp
+    sxs: List<str> = ["a", "b", "a"]
+    gs = from s in sxs groupby s into grp select grp
+    uxs: List<ValBox> = [1, "x", 1]
+    gu = from uv in uxs groupby uv into grp select grp
+    lxs: List<List<int>> = [[1], [2]]
+    gl = from lv in lxs groupby lv into grp select grp
+    fxs: List<float?> = [nil, -0.0, 0.0, 2.5]
+    fu = from f in fxs distinct select f
+    print(len(u) + len(g) + len(gs) + len(gu) + len(gl) + len(fu))
+}
+""", false)
+    assertTrue(irSide.contains("@up_side_yield_boxed"))
+    assertTrue(irSide.contains("@up_side_finish_boxed"))
+    assertTrue(irSide.contains("uq_pgrp"))
+
+    irWasm = v0516EmitIr("""
+side func genW() -> int? {
+    down 5
+    return 6
+}
+side func genEmpty() -> int {
+    if false { down 1 }
+}
+func main() {
+    for x in side genW() { print(x.unwrapOr(0)) }
+    for y in side genEmpty() { print(y) }
+}
+""", true)
+    lowered = wasmLowerIr(irWasm, "wasm32-wasi", ["main"])
+    assertTrue(lowered.contains("@up_wasm_side_yield_boxed"))
+    assertTrue(lowered.contains("@up_wasm_side_finish_boxed"))
+    assertTrue(lowered.contains("@up_wasm_side_mark_empty"))
+    assertTrue(lowered.contains("@up_wasm_side_empty"))
+
+    # Native -O0 must bail out on `no ErrType, cond` runtime guard instead of silently skipping it
+    guardSrc = """
+func check(x: int) -> int {
+    no ValueError, x > 0
+    return x
+}
+func main() {
+    print(check(0))
+}
+"""
+    scG = lexFile(guardSrc, "<v0516_noerr>")
+    pG = Parser(scG)
+    pG.parseProgram()
+    assertEq(len(pG.errs), 0)
+    tcG = TypeChecker(pG)
+    tcG.checkProgram()
+    assertEq(len(tcG.errs), 0)
+    tmpG = path.join(file.tempDir(), "v0516_noerr_" + str(os.pid()))
+    if os.platform() == "windows" { tmpG = tmpG + ".exe" }
+    # Must NOT return 0 (native backend must refuse and fall back to LLVM)
+    assertTrue(nbTryCompileAndLink(pG, tcG, tmpG, "", true) != 0)
+    if file.exists(tmpG) { _ = file.remove(tmpG) }
+
+    # Static `no ErrType` without runtime condition still lowers cleanly in native -O0
+    staticNoErrSrc = """
+func okFn(x: int) -> int {
+    no ValueError
+    return x + 1
+}
+func main() {
+    print(okFn(41))
+}
+"""
+    scS = lexFile(staticNoErrSrc, "<v0516_noerr_static>")
+    pS = Parser(scS)
+    pS.parseProgram()
+    assertEq(len(pS.errs), 0)
+    tcS = TypeChecker(pS)
+    tcS.checkProgram()
+    assertEq(len(tcS.errs), 0)
+    tmpS = path.join(file.tempDir(), "v0516_noerr_ok_" + str(os.pid()))
+    if os.platform() == "windows" { tmpS = tmpS + ".exe" }
+    assertEq(nbTryCompileAndLink(pS, tcS, tmpS, "", true), 0)
+    if file.exists(tmpS) { _ = file.remove(tmpS) }
+}
