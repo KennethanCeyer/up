@@ -835,7 +835,7 @@ ret_done:
 define internal ptr @up_crypto_sha256(ptr %s) {
 entry:
   %out = alloca [32 x i8], align 1
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   call void @up_crypto_sha256_raw(ptr %s, i64 %n, ptr %out)
   %hex = call ptr @up_raw_to_hex(ptr %out, i64 32)
   ret ptr %hex
@@ -844,7 +844,7 @@ entry:
 define internal ptr @up_crypto_hmac_sha256(ptr %key, ptr %msg) {
 entry:
   %kblk = call ptr @calloc(i64 64, i64 1)
-  %klen = call i64 @strlen(ptr %key)
+  %klen = call i64 @up_str_len(ptr %key)
   %long = icmp ugt i64 %klen, 64
   br i1 %long, label %hash_k, label %copy_k
 hash_k:
@@ -854,7 +854,7 @@ copy_k:
   %mc0 = call ptr @memcpy(ptr %kblk, ptr %key, i64 %klen)
   br label %prep_pads
 prep_pads:
-  %mlen = call i64 @strlen(ptr %msg)
+  %mlen = call i64 @up_str_len(ptr %msg)
   %in_sz = add i64 64, %mlen
   %inbuf = call ptr @malloc(i64 %in_sz)
   %outbuf = call ptr @malloc(i64 96)
@@ -941,13 +941,13 @@ entry:
 
 define internal ptr @up_crypto_chacha20_xor(ptr %key, ptr %nonce, i64 %ctr, ptr %data) {
 entry:
-  %dlen = call i64 @strlen(ptr %data)
+  %dlen = call i64 @up_str_len(ptr %data)
   %out = call ptr @up_str_alloc(i64 %dlen)
   ; Derive fixed 32-byte key via SHA-256 and 12-byte nonce via SHA-256 (accepts any key/nonce string safely!)
   %k32 = alloca [32 x i8], align 4
   %n32 = alloca [32 x i8], align 4
-  %klen = call i64 @strlen(ptr %key)
-  %nlen = call i64 @strlen(ptr %nonce)
+  %klen = call i64 @up_str_len(ptr %key)
+  %nlen = call i64 @up_str_len(ptr %nonce)
   call void @up_crypto_sha256_raw(ptr %key, i64 %klen, ptr %k32)
   call void @up_crypto_sha256_raw(ptr %nonce, i64 %nlen, ptr %n32)
   %st = alloca [16 x i32], align 4
@@ -1072,22 +1072,16 @@ finish:
   ret ptr %out
 }
 
-define internal i64 @up_crypto_random_bytes(i64 %n) {
+define internal i1 @up_os_csprng_fill(ptr %d, i64 %n) {
 entry:
-  %h = call i64 @up_bytes_alloc(i64 %n)
   %z = icmp sle i64 %n, 0
-  br i1 %z, label %done, label %fill
-fill:
-  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
-  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
-  %d = load ptr, ptr %dp
+  br i1 %z, label %ret_ok, label %do_open
+do_open:
   %fd = call i32 (ptr, i32, ...) @open(ptr @.ext_urandom, i32 0, i32 0)
   %ok = icmp sge i32 %fd, 0
-  br i1 %ok, label %rd, label %fb_init
-rd:
-  br label %rd_loop
+  br i1 %ok, label %rd_loop, label %ret_fail
 rd_loop:
-  %off = phi i64 [ 0, %rd ], [ %off_n, %rd_cont ]
+  %off = phi i64 [ 0, %do_open ], [ %off_n, %rd_cont ]
   %rd_done = icmp sge i64 %off, %n
   br i1 %rd_done, label %rd_close, label %rd_step
 rd_step:
@@ -1102,15 +1096,31 @@ rd_cont:
 rd_close:
   %cl = call i32 @close(i32 %fd)
   %got_all = icmp sge i64 %off, %n
-  br i1 %got_all, label %done, label %fb_init
+  ret i1 %got_all
+ret_ok:
+  ret i1 true
+ret_fail:
+  ret i1 false
+}
+
+define internal i64 @up_crypto_random_bytes(i64 %n) {
+entry:
+  %h = call i64 @up_bytes_alloc(i64 %n)
+  %z = icmp sle i64 %n, 0
+  br i1 %z, label %done, label %fill
+fill:
+  %b = call ptr @up_deref(i64 %h, i32 2147483620, i32 0, i32 0)
+  %dp = getelementptr %UpBytes, ptr %b, i32 0, i32 0
+  %d = load ptr, ptr %dp
+  %cs_ok = call i1 @up_os_csprng_fill(ptr %d, i64 %n)
+  br i1 %cs_ok, label %done, label %fb_init
 fb_init:
-  %fo0 = phi i64 [ 0, %fill ], [ %off, %rd_close ]
   %ts = alloca %UpTimespec, align 8
   %seed = alloca [32 x i8], align 8
   %blk = alloca [32 x i8], align 8
   br label %fb_loop
 fb_loop:
-  %fo = phi i64 [ %fo0, %fb_init ], [ %fo_n, %fb_copy ]
+  %fo = phi i64 [ 0, %fb_init ], [ %fo_n, %fb_copy ]
   %fdone = icmp sge i64 %fo, %n
   br i1 %fdone, label %done, label %fb_gen
 fb_gen:
@@ -1144,7 +1154,7 @@ done:
 
 define internal ptr @up_crypto_hex_enc(ptr %s) {
 entry:
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   %hex = call ptr @up_raw_to_hex(ptr %s, i64 %n)
   ret ptr %hex
 }
@@ -1180,7 +1190,7 @@ r_z:
 
 define internal ptr @up_crypto_hex_dec(ptr %hex) {
 entry:
-  %hn = call i64 @strlen(ptr %hex)
+  %hn = call i64 @up_str_len(ptr %hex)
   %n = lshr i64 %hn, 1
   %out = call ptr @up_str_alloc(i64 %n)
   br label %loop
@@ -1211,7 +1221,7 @@ done:
 
 define internal ptr @up_crypto_b64_enc(ptr %s) {
 entry:
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   %n2 = add i64 %n, 2
   %grp = udiv i64 %n2, 3
   %olen = mul i64 %grp, 4
@@ -1336,8 +1346,13 @@ rz:
 
 define internal ptr @up_crypto_b64_dec(ptr %s) {
 entry:
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   %grps = udiv i64 %n, 4
+  %rem = urem i64 %n, 4
+  %rem_bytes0 = icmp eq i64 %rem, 2
+  %rem_bytes1 = icmp eq i64 %rem, 3
+  %rb_a = select i1 %rem_bytes0, i64 1, i64 0
+  %rem_extra = select i1 %rem_bytes1, i64 2, i64 %rb_a
   %raw_len = mul i64 %grps, 3
   %has_grp = icmp ugt i64 %grps, 0
   br i1 %has_grp, label %chk_pad, label %do_alloc
@@ -1356,7 +1371,8 @@ chk_pad:
   %adj_len = sub i64 %raw_len, %pad_sub
   br label %do_alloc
 do_alloc:
-  %exact_len = phi i64 [ 0, %entry ], [ %adj_len, %chk_pad ]
+  %base_len = phi i64 [ 0, %entry ], [ %adj_len, %chk_pad ]
+  %exact_len = add i64 %base_len, %rem_extra
   %tmp_sz = add i64 %exact_len, 1
   %out = call ptr @calloc(i64 %tmp_sz, i64 1)
   %out_null = icmp eq ptr %out, null
@@ -1368,7 +1384,7 @@ loop:
   %o = phi i64 [ 0, %do_alloc ], [ %o_n, %latch ]
   %i3 = add i64 %i, 3
   %end = icmp uge i64 %i3, %n
-  br i1 %end, label %done, label %body
+  br i1 %end, label %chk_tail, label %body
 body:
   %p0 = getelementptr i8, ptr %s, i64 %i
   %i1 = add i64 %i, 1
@@ -1419,8 +1435,51 @@ latch:
   %o_n = phi i64 [ %o3, %w3 ]
   %i_n = add i64 %i, 4
   br label %loop
+chk_tail:
+  %tail_rem = sub i64 %n, %i
+  %has_tail2 = icmp uge i64 %tail_rem, 2
+  br i1 %has_tail2, label %tail_do, label %done
+tail_do:
+  %tp0 = getelementptr i8, ptr %s, i64 %i
+  %ti1 = add i64 %i, 1
+  %tp1 = getelementptr i8, ptr %s, i64 %ti1
+  %tc0 = load i8, ptr %tp0
+  %tc1 = load i8, ptr %tp1
+  %tv0 = call i64 @up_b64_idx(i8 %tc0)
+  %tv1 = call i64 @up_b64_idx(i8 %tc1)
+  %tt0 = shl i64 %tv0, 18
+  %tt1 = shl i64 %tv1, 12
+  %has_tail3 = icmp eq i64 %tail_rem, 3
+  br i1 %has_tail3, label %tail3, label %tail2
+tail2:
+  %ttr2 = or i64 %tt0, %tt1
+  %tb0a = lshr i64 %ttr2, 16
+  %tb0 = trunc i64 %tb0a to i8
+  %top0 = getelementptr i8, ptr %out, i64 %o
+  store i8 %tb0, ptr %top0
+  %to1 = add i64 %o, 1
+  br label %done
+tail3:
+  %ti2 = add i64 %i, 2
+  %tp2 = getelementptr i8, ptr %s, i64 %ti2
+  %tc2 = load i8, ptr %tp2
+  %tv2 = call i64 @up_b64_idx(i8 %tc2)
+  %tt2 = shl i64 %tv2, 6
+  %tta = or i64 %tt0, %tt1
+  %ttr3 = or i64 %tta, %tt2
+  %tb0b = lshr i64 %ttr3, 16
+  %tb0c = trunc i64 %tb0b to i8
+  %top0b = getelementptr i8, ptr %out, i64 %o
+  store i8 %tb0c, ptr %top0b
+  %to1b = add i64 %o, 1
+  %tb1a = lshr i64 %ttr3, 8
+  %tb1 = trunc i64 %tb1a to i8
+  %top1b = getelementptr i8, ptr %out, i64 %to1b
+  store i8 %tb1, ptr %top1b
+  %to2b = add i64 %to1b, 1
+  br label %done
 done:
-  %o_fin = phi i64 [ %o, %loop ], [ %o1, %done_pad2 ], [ %o2, %done_pad3 ]
+  %o_fin = phi i64 [ %o, %chk_tail ], [ %o1, %done_pad2 ], [ %o2, %done_pad3 ], [ %to1, %tail2 ], [ %to2b, %tail3 ]
   %res = call ptr @up_str_copy_scope(ptr %out, i64 %o_fin)
   call void @free(ptr %out)
   ret ptr %res
@@ -1446,26 +1505,8 @@ alloc:
   %buf_null = icmp eq ptr %buf, null
   br i1 %buf_null, label %ret_emp, label %open_urand
 open_urand:
-  %fd = call i32 (ptr, i32, ...) @open(ptr @.ext_urandom, i32 0, i32 0)
-  %ok = icmp sge i32 %fd, 0
-  br i1 %ok, label %rd_loop, label %fb_init
-rd_loop:
-  %off = phi i64 [ 0, %open_urand ], [ %off2, %rd_cont ]
-  %rd_done = icmp uge i64 %off, %n_in
-  br i1 %rd_done, label %rd_close, label %rd_step
-rd_step:
-  %rem = sub i64 %n_in, %off
-  %dst = getelementptr i8, ptr %buf, i64 %off
-  %got = call i64 @read(i32 %fd, ptr %dst, i64 %rem)
-  %bad = icmp sle i64 %got, 0
-  br i1 %bad, label %rd_close, label %rd_cont
-rd_cont:
-  %off2 = add i64 %off, %got
-  br label %rd_loop
-rd_close:
-  %cl = call i32 @close(i32 %fd)
-  %got_all = icmp uge i64 %off, %n_in
-  br i1 %got_all, label %encode, label %fb_init
+  %cs_ok = call i1 @up_os_csprng_fill(ptr %buf, i64 %n_in)
+  br i1 %cs_ok, label %encode, label %fb_init
 fb_init:
   ; Fallback entropy mixer (clock_gettime + atomic counter + SHA-256) when /dev/urandom unavailable
   %ts = alloca %UpTimespec, align 8
@@ -3180,13 +3221,27 @@ ret_empty:
   %es = call ptr @up_str_copy_scope(ptr @.rt_str_empty, i64 0)
   ret ptr %es
 do_read:
-  %buf = alloca %UpStrBuf, align 8
-  %bp0 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 0
-  %bp1 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 1
-  %bp2 = getelementptr %UpStrBuf, ptr %buf, i32 0, i32 2
-  store ptr null, ptr %bp0
-  store i64 0, ptr %bp1
-  store i64 0, ptr %bp2
+  %st = alloca [8 x i32], align 4
+  store i32 1779033703, ptr %st
+  %s1 = getelementptr i32, ptr %st, i64 1
+  store i32 -1150833019, ptr %s1
+  %s2 = getelementptr i32, ptr %st, i64 2
+  store i32 1013904242, ptr %s2
+  %s3 = getelementptr i32, ptr %st, i64 3
+  store i32 -1521486534, ptr %s3
+  %s4 = getelementptr i32, ptr %st, i64 4
+  store i32 1359893119, ptr %s4
+  %s5 = getelementptr i32, ptr %st, i64 5
+  store i32 -1694144372, ptr %s5
+  %s6 = getelementptr i32, ptr %st, i64 6
+  store i32 528734635, ptr %s6
+  %s7 = getelementptr i32, ptr %st, i64 7
+  store i32 1541459225, ptr %s7
+  %blk = alloca [128 x i8], align 8
+  %blen_p = alloca i64, align 8
+  %tot_p = alloca i64, align 8
+  store i64 0, ptr %blen_p
+  store i64 0, ptr %tot_p
   %chunk = alloca [16384 x i8], align 8
   br label %rloop
 rloop:
@@ -3194,21 +3249,116 @@ rloop:
   %more = icmp ugt i64 %got, 0
   br i1 %more, label %radd, label %rdone
 radd:
-  call void @up_rawbuf_append_bytes(ptr %buf, ptr %chunk, i64 %got)
-  br label %rloop
+  %t0 = load i64, ptr %tot_p
+  %t1 = add i64 %t0, %got
+  store i64 %t1, ptr %tot_p
+  br label %floop
+floop:
+  %off = phi i64 [ 0, %radd ], [ %off_n, %fnext ]
+  %rem_c = sub i64 %got, %off
+  %has_c = icmp ugt i64 %rem_c, 0
+  br i1 %has_c, label %fstep, label %rloop
+fstep:
+  %bl = load i64, ptr %blen_p
+  %bl_zero = icmp eq i64 %bl, 0
+  %ge64 = icmp uge i64 %rem_c, 64
+  %direct = and i1 %bl_zero, %ge64
+  br i1 %direct, label %fdirect, label %fcopy
+fdirect:
+  %cp_d = getelementptr [16384 x i8], ptr %chunk, i64 0, i64 %off
+  call void @up_sha256_block(ptr %st, ptr %cp_d)
+  %off_d = add i64 %off, 64
+  br label %fnext
+fcopy:
+  %need = sub i64 64, %bl
+  %lt_need = icmp ult i64 %rem_c, %need
+  %take = select i1 %lt_need, i64 %rem_c, i64 %need
+  %dst_b = getelementptr [128 x i8], ptr %blk, i64 0, i64 %bl
+  %src_c = getelementptr [16384 x i8], ptr %chunk, i64 0, i64 %off
+  %mc_f = call ptr @memcpy(ptr %dst_b, ptr %src_c, i64 %take)
+  %nbl = add i64 %bl, %take
+  %off_c = add i64 %off, %take
+  %full = icmp eq i64 %nbl, 64
+  br i1 %full, label %fflush, label %fstore
+fflush:
+  call void @up_sha256_block(ptr %st, ptr %blk)
+  store i64 0, ptr %blen_p
+  br label %fnext
+fstore:
+  store i64 %nbl, ptr %blen_p
+  br label %fnext
+fnext:
+  %off_n = phi i64 [ %off_d, %fdirect ], [ %off_c, %fflush ], [ %off_c, %fstore ]
+  br label %floop
 rdone:
   %fc = call i32 @fclose(ptr %fp)
-  %data = load ptr, ptr %bp0
-  %dlen = load i64, ptr %bp1
-  %has = icmp ne ptr %data, null
-  %src = select i1 %has, ptr %data, ptr @.rt_str_empty
+  %rem = load i64, ptr %blen_p
+  %dlen = load i64, ptr %tot_p
+  %z_start = getelementptr [128 x i8], ptr %blk, i64 0, i64 %rem
+  %z_cnt = sub i64 128, %rem
+  call void @llvm.memset.p0.i64(ptr %z_start, i8 0, i64 %z_cnt, i1 false)
+  store i8 -128, ptr %z_start
+  %two_blks = icmp uge i64 %rem, 56
+  %len_off = select i1 %two_blks, i64 120, i64 56
+  %bitlen = shl i64 %dlen, 3
+  br label %lloop
+lloop:
+  %li = phi i64 [ 0, %rdone ], [ %li_n, %lbody ]
+  %ldone = icmp uge i64 %li, 8
+  br i1 %ldone, label %fin_blks, label %lbody
+lbody:
+  %sh_amt = sub i64 7, %li
+  %sh_bits = shl i64 %sh_amt, 3
+  %bv_l = lshr i64 %bitlen, %sh_bits
+  %b8_l = trunc i64 %bv_l to i8
+  %lo_l = add i64 %len_off, %li
+  %lp_l = getelementptr [128 x i8], ptr %blk, i64 0, i64 %lo_l
+  store i8 %b8_l, ptr %lp_l
+  %li_n = add i64 %li, 1
+  br label %lloop
+fin_blks:
+  call void @up_sha256_block(ptr %st, ptr %blk)
+  br i1 %two_blks, label %blk2, label %emit_dig
+blk2:
+  %b2p = getelementptr [128 x i8], ptr %blk, i64 0, i64 64
+  call void @up_sha256_block(ptr %st, ptr %b2p)
+  br label %emit_dig
+emit_dig:
   %dig = alloca [32 x i8], align 8
-  call void @up_crypto_sha256_raw(ptr %src, i64 %dlen, ptr %dig)
-  call void @free(ptr %data)
+  br label %oloop
+oloop:
+  %oi = phi i64 [ 0, %emit_dig ], [ %oi_n, %obody ]
+  %odone = icmp uge i64 %oi, 8
+  br i1 %odone, label %hstart, label %obody
+obody:
+  %stp = getelementptr i32, ptr %st, i64 %oi
+  %sv = load i32, ptr %stp
+  %oo = shl i64 %oi, 2
+  %sv0 = lshr i32 %sv, 24
+  %sv1 = lshr i32 %sv, 16
+  %sv2 = lshr i32 %sv, 8
+  %c0 = trunc i32 %sv0 to i8
+  %c1 = trunc i32 %sv1 to i8
+  %c2 = trunc i32 %sv2 to i8
+  %c3 = trunc i32 %sv to i8
+  %q0 = getelementptr [32 x i8], ptr %dig, i64 0, i64 %oo
+  %oo1 = add i64 %oo, 1
+  %q1 = getelementptr [32 x i8], ptr %dig, i64 0, i64 %oo1
+  %oo2 = add i64 %oo, 2
+  %q2 = getelementptr [32 x i8], ptr %dig, i64 0, i64 %oo2
+  %oo3 = add i64 %oo, 3
+  %q3 = getelementptr [32 x i8], ptr %dig, i64 0, i64 %oo3
+  store i8 %c0, ptr %q0
+  store i8 %c1, ptr %q1
+  store i8 %c2, ptr %q2
+  store i8 %c3, ptr %q3
+  %oi_n = add i64 %oi, 1
+  br label %oloop
+hstart:
   %hex = alloca [65 x i8], align 1
   br label %hloop
 hloop:
-  %i = phi i64 [ 0, %rdone ], [ %ni, %hbody ]
+  %i = phi i64 [ 0, %hstart ], [ %ni, %hbody ]
   %hd = icmp uge i64 %i, 32
   br i1 %hd, label %hdone, label %hbody
 hbody:
@@ -3405,7 +3555,7 @@ entry:
 ret_neg:
   ret i64 -1
 wr:
-  %n = call i64 @strlen(ptr %s)
+  %n = call i64 @up_str_len(ptr %s)
   %has = icmp ugt i64 %n, 0
   br i1 %has, label %do_wr, label %cls
 do_wr:

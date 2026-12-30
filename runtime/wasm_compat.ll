@@ -314,6 +314,14 @@ entry:
   %is_null = icmp eq ptr %msg, null
   %use_msg = select i1 %is_null, ptr @.rt_str_empty, ptr %msg
   call void @up_wasm_throw_code_msg(i64 %code, ptr %use_msg, i32 %line, i32 %col)
+  %not_null = icmp ne ptr %msg, null
+  %not_emp = icmp ne ptr %msg, @.rt_str_empty
+  %need_free = and i1 %not_null, %not_emp
+  br i1 %need_free, label %free_old, label %done
+free_old:
+  call void @free(ptr %msg)
+  br label %done
+done:
   ret void
 }
 
@@ -570,6 +578,14 @@ done:
 define internal i64 @up_wasm_side_resume(i64 %h, i32 %line, i32 %col) {
 entry:
   %c = call ptr @up_deref(i64 %h, i32 2147483637, i32 %line, i32 %col)
+  %dp0 = getelementptr %UpWasmSide, ptr %c, i32 0, i32 7
+  %prev_d = load i8, ptr %dp0
+  %already_done = icmp ne i8 %prev_d, 0
+  br i1 %already_done, label %throw_done, label %chk_start
+throw_done:
+  call void @up_wasm_throw_code_msg(i64 -1, ptr @.wside_done, i32 %line, i32 %col)
+  ret i64 0
+chk_start:
   %sp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 6
   %started = load i8, ptr %sp
   %not_st = icmp eq i8 %started, 0
@@ -590,8 +606,8 @@ take:
   %cur = load i64, ptr %curp
   %len = load i64, ptr %lp
   %oob = icmp uge i64 %cur, %len
-  br i1 %oob, label %done_err, label %ret_v
-done_err:
+  br i1 %oob, label %done_empty, label %ret_v
+done_empty:
   store i8 2, ptr %dp
   ret i64 0
 ret_v:
@@ -602,7 +618,11 @@ ret_v:
   %ncur = add i64 %cur, 1
   store i64 %ncur, ptr %curp
   %at_end = icmp uge i64 %ncur, %len
-  %d8 = zext i1 %at_end to i8
+  %mp = getelementptr %UpWasmSide, ptr %c, i32 0, i32 9
+  %was_emp = load i8, ptr %mp
+  %no_emp = icmp eq i8 %was_emp, 0
+  %mark_fin = and i1 %at_end, %no_emp
+  %d8 = zext i1 %mark_fin to i8
   store i8 %d8, ptr %dp
   ret i64 %val
 }
@@ -681,21 +701,41 @@ define internal i64 @up_wasm_os_ppid() nounwind {
 
 define internal void @up_wasm_rand_ensure_init() {
 entry:
-  %init = load i8, ptr @up_g_rand_init
-  %ok = icmp ne i8 %init, 0
-  br i1 %ok, label %ret, label %do_init
+  %init = load i1, ptr @up_rng_init
+  br i1 %init, label %ret, label %do_init
 do_init:
-  %buf = alloca [2 x i64], align 8
-  store i64 0, ptr %buf
-  %rc = call i32 @__wasi_random_get(ptr %buf, i32 16)
-  %s0 = load i64, ptr %buf
-  %p1 = getelementptr [2 x i64], ptr %buf, i32 0, i32 1
+  %buf = alloca [4 x i64], align 8
+  %p0 = getelementptr [4 x i64], ptr %buf, i32 0, i32 0
+  %p1 = getelementptr [4 x i64], ptr %buf, i32 0, i32 1
+  %p2 = getelementptr [4 x i64], ptr %buf, i32 0, i32 2
+  %p3 = getelementptr [4 x i64], ptr %buf, i32 0, i32 3
+  store i64 0, ptr %p0
+  store i64 0, ptr %p1
+  store i64 0, ptr %p2
+  store i64 0, ptr %p3
+  %rc = call i32 @__wasi_random_get(ptr %buf, i32 32)
+  %s0 = load i64, ptr %p0
   %s1 = load i64, ptr %p1
-  %nz = icmp eq i64 %s0, 0
-  %a0 = select i1 %nz, i64 88172645463325252, i64 %s0
-  store i64 %a0, ptr @up_g_rand_s0
-  store i64 %s1, ptr @up_g_rand_s1
-  store i8 1, ptr @up_g_rand_init
+  %s2 = load i64, ptr %p2
+  %s3 = load i64, ptr %p3
+  %o01 = or i64 %s0, %s1
+  %o23 = or i64 %s2, %s3
+  %all_or = or i64 %o01, %o23
+  %rc_ok = icmp eq i32 %rc, 0
+  %nz = icmp ne i64 %all_or, 0
+  %good = and i1 %rc_ok, %nz
+  br i1 %good, label %store_ok, label %fallback
+store_ok:
+  store i64 %s0, ptr @up_rng_s0
+  store i64 %s1, ptr @up_rng_s1
+  store i64 %s2, ptr @up_rng_s2
+  store i64 %s3, ptr @up_rng_s3
+  store i1 true, ptr @up_rng_init
+  br label %ret
+fallback:
+  %ns = call i64 @up_wasm_time_now_ns()
+  %seed = xor i64 %ns, 88172645463325252
+  call void @up_rand_seed(i64 %seed)
   br label %ret
 ret:
   ret void
@@ -1027,7 +1067,97 @@ define internal i32 @setpgid(i32 %pid, i32 %pgid) nounwind {
   ret i32 0
 }
 define internal ptr @localtime_r(ptr %tp, ptr %res) nounwind {
+entry:
+  %null_a = icmp eq ptr %tp, null
+  %null_b = icmp eq ptr %res, null
+  %bad = or i1 %null_a, %null_b
+  br i1 %bad, label %ret_null, label %calc
+ret_null:
   ret ptr null
+calc:
+  %t = load i64, ptr %tp
+  %q0 = sdiv i64 %t, 86400
+  %r0 = srem i64 %t, 86400
+  %r_neg = icmp slt i64 %r0, 0
+  %days = select i1 %r_neg, i64 -1, i64 0
+  %z0 = add i64 %q0, %days
+  %rem_adj = select i1 %r_neg, i64 86400, i64 0
+  %tod = add i64 %r0, %rem_adj
+  %hr = udiv i64 %tod, 3600
+  %rem_h = urem i64 %tod, 3600
+  %min = udiv i64 %rem_h, 60
+  %sec = urem i64 %rem_h, 60
+  ; Howard Hinnant civil_from_days (UTC)
+  %z = add i64 %z0, 719468
+  %z_neg = icmp slt i64 %z, 0
+  %z_num = select i1 %z_neg, i64 -146096, i64 0
+  %z_adj = add i64 %z, %z_num
+  %era = sdiv i64 %z_adj, 146097
+  %era_d = mul i64 %era, 146097
+  %doe = sub i64 %z, %era_d
+  %d1 = udiv i64 %doe, 1460
+  %d2 = udiv i64 %doe, 36524
+  %d3 = udiv i64 %doe, 146096
+  %yoe_a = sub i64 %doe, %d1
+  %yoe_b = add i64 %yoe_a, %d2
+  %yoe_c = sub i64 %yoe_b, %d3
+  %yoe = udiv i64 %yoe_c, 365
+  %era_y = mul i64 %era, 400
+  %y0 = add i64 %yoe, %era_y
+  %yoe365 = mul i64 %yoe, 365
+  %yoe4 = udiv i64 %yoe, 4
+  %yoe100 = udiv i64 %yoe, 100
+  %y_days = add i64 %yoe365, %yoe4
+  %y_days2 = sub i64 %y_days, %yoe100
+  %doy = sub i64 %doe, %y_days2
+  %mp_a = mul i64 %doy, 5
+  %mp_b = add i64 %mp_a, 2
+  %mp = udiv i64 %mp_b, 153
+  %md_a = mul i64 %mp, 153
+  %md_b = add i64 %md_a, 2
+  %md_c = udiv i64 %md_b, 5
+  %md_d = sub i64 %doy, %md_c
+  %mday = add i64 %md_d, 1
+  %mp_lt10 = icmp ult i64 %mp, 10
+  %m_off = select i1 %mp_lt10, i64 3, i64 -9
+  %mon1 = add i64 %mp, %m_off
+  %y_inc = icmp ule i64 %mon1, 2
+  %y_add = zext i1 %y_inc to i64
+  %year = add i64 %y0, %y_add
+  %tm_mon = sub i64 %mon1, 1
+  %tm_year = sub i64 %year, 1900
+  %wd0 = add i64 %z0, 4
+  %wd1 = srem i64 %wd0, 7
+  %wd_neg = icmp slt i64 %wd1, 0
+  %wd_add = select i1 %wd_neg, i64 7, i64 0
+  %wday = add i64 %wd1, %wd_add
+  %sec32 = trunc i64 %sec to i32
+  %min32 = trunc i64 %min to i32
+  %hr32 = trunc i64 %hr to i32
+  %mday32 = trunc i64 %mday to i32
+  %mon32 = trunc i64 %tm_mon to i32
+  %yr32 = trunc i64 %tm_year to i32
+  %wd32 = trunc i64 %wday to i32
+  %yd32 = trunc i64 %doy to i32
+  %f0 = getelementptr i32, ptr %res, i32 0
+  %f1 = getelementptr i32, ptr %res, i32 1
+  %f2 = getelementptr i32, ptr %res, i32 2
+  %f3 = getelementptr i32, ptr %res, i32 3
+  %f4 = getelementptr i32, ptr %res, i32 4
+  %f5 = getelementptr i32, ptr %res, i32 5
+  %f6 = getelementptr i32, ptr %res, i32 6
+  %f7 = getelementptr i32, ptr %res, i32 7
+  %f8 = getelementptr i32, ptr %res, i32 8
+  store i32 %sec32, ptr %f0
+  store i32 %min32, ptr %f1
+  store i32 %hr32, ptr %f2
+  store i32 %mday32, ptr %f3
+  store i32 %mon32, ptr %f4
+  store i32 %yr32, ptr %f5
+  store i32 %wd32, ptr %f6
+  store i32 %yd32, ptr %f7
+  store i32 0, ptr %f8
+  ret ptr %res
 }
 define internal i32 @getaddrinfo(ptr %node, ptr %svc, ptr %hints, ptr %res) nounwind {
   ret i32 -1

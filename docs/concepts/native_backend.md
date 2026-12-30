@@ -23,7 +23,7 @@ up build --backend native -o hello.o examples/primitives/hello_world.up
 Inspect active backends at any time with `up version --verbose`:
 
 ```text
-up 0.3.0
+up 0.5.17
 backend: native-o0 (x86-64 + arm64 direct emitter & ELF/Mach-O/PE linker) + embedded (libLLVM 18 in-process + lld 18 in-process)
 ```
 

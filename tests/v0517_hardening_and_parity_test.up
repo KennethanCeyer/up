@@ -1,0 +1,305 @@
+# v0.5.17 Hardening, Cross-Platform Patching, Crypto/IO/Sync/Closure/Simd-Global & Native-O0 Parity Tests
+
+import crypto
+import bytes
+import file
+import io
+import json
+import os
+import process
+import random
+import sync
+import lexFile from src.lexer
+import Parser from src.parser
+import TypeChecker from src.types
+import BorrowChecker from src.borrow
+import Optimizer from src.optimizer
+import Codegen from src.codegen
+import compPatchTargetPlatform from src.compiler
+import nbHostArch, nbParseTargetPair from src.native_link
+import NbArm64Emitter from src.native_arm64
+
+var gSimd4: Simd<f32, 4> = Simd<f32, 4>.splat(2.5)
+var gSimdOpt: Simd<f64, 4>? = nil
+type V0517IntOrStr = int | str
+
+func v0517CompileIr(src: str) -> str {
+    p = Parser(lexFile(src, "v0517_test.up"))
+    p.parseProgram()
+    assertEq(len(p.errs), 0)
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    assertEq(len(tc.errs), 0)
+    bc = BorrowChecker(p, tc)
+    bc.checkProgram()
+    assertEq(len(bc.errs), 0)
+    opt = Optimizer(p, tc)
+    opt.analyze()
+    cg = Codegen(p, tc, opt, "", 0)
+    return cg.generate()
+}
+
+func v0517CheckErrs(src: str) -> List<str> {
+    p = Parser(lexFile(src, "v0517_err.up"))
+    p.parseProgram()
+    if len(p.errs) > 0 { return p.errs }
+    tc = TypeChecker(p)
+    tc.checkProgram()
+    return tc.errs
+}
+
+test "v0.5.17: module var Simd and Simd? alignment safety" {
+    assertEq(gSimd4.lane(0), 2.5)
+    assertEq(gSimd4.lane(3), 2.5)
+    gSimd4 = gSimd4 + Simd<f32, 4>.splat(1.5)
+    assertEq(gSimd4.lane(1), 4.0)
+    assertTrue(gSimdOpt == nil)
+    gSimdOpt = Simd<f64, 4>.splat(7.25)
+    if gSimdOpt != nil {
+        assertEq(gSimdOpt.lane(2), 7.25)
+    } else {
+        assert(false)
+    }
+    gSimdOpt = nil
+    assertTrue(gSimdOpt == nil)
+
+    ir = v0517CompileIr("""var gv: Simd<f64, 4> = Simd<f64, 4>.splat(1.0)
+func main() {
+    gv = gv + Simd<f64, 4>.splat(2.0)
+    print(gv.lane(0))
+}
+""")
+    assertTrue(ir.contains("@__up_g_gv = internal global <4 x double> zeroinitializer, align 32"))
+    assertTrue(ir.contains("load <4 x double>, ptr @__up_g_gv, align 8"))
+    assertTrue(ir.contains("store <4 x double>"))
+}
+
+test "v0.5.17: NUL-safe string crypto, unpadded b64Dec, streaming sha256File, and NUL-safe file.append" {
+    # Unpadded base64 decode (rem == 2 and rem == 3)
+    assertEq(crypto.b64Dec("Zg"), "f")
+    assertEq(crypto.b64Dec("Zm8"), "fo")
+    assertEq(crypto.b64Dec("Zm9v"), "foo")
+    assertEq(crypto.b64Dec("Zm9vYg"), "foob")
+    assertEq(crypto.b64Dec("Zm9vYmE"), "fooba")
+    assertEq(crypto.b64Dec("Zm9vYmFy"), "foobar")
+    assertEq(crypto.b64Dec(""), "")
+
+    # NUL-safe string crypto (embedded \0 must not truncate)
+    bNul = bytes.alloc(5)
+    _ = bNul.set(0, 65)
+    _ = bNul.set(1, 0)
+    _ = bNul.set(2, 66)
+    _ = bNul.set(3, 0)
+    _ = bNul.set(4, 67)
+    sNul = bNul.toStr()
+    assertEq(len(sNul), 5)
+    assertEq(crypto.sha256(sNul), crypto.sha256HexBytes(bNul))
+    assertEq(crypto.hmacSha256(sNul, sNul), crypto.hmacSha256HexBytes(bNul, bNul))
+    assertEq(crypto.hexEnc(sNul), "4100420043")
+    decHex = crypto.hexDec("4100420043")
+    assertEq(len(decHex), 5)
+    assertEq(decHex.byteAt(0), 65)
+    assertEq(decHex.byteAt(1), 0)
+    assertEq(decHex.byteAt(4), 67)
+    encB64 = crypto.b64Enc(sNul)
+    assertEq(encB64, "QQBCSEM=".replace("SEM=", "AEM="))
+    decB64 = crypto.b64Dec(encB64)
+    assertEq(len(decB64), 5)
+    assertEq(decB64.byteAt(1), 0)
+    assertEq(decB64.byteAt(4), 67)
+
+    # ChaCha20 string XOR roundtrip including when ciphertext or plaintext has NUL bytes
+    ct = crypto.chacha20Xor("key\0k", "nonce\0n", 1, sNul)
+    assertEq(len(ct), 5)
+    pt = crypto.chacha20Xor("key\0k", "nonce\0n", 1, ct)
+    assertEq(len(pt), 5)
+    assertEq(pt.byteAt(0), 65)
+    assertEq(pt.byteAt(1), 0)
+    assertEq(pt.byteAt(4), 67)
+
+    # Streaming sha256File (> 32 KiB spans multiple 16 KiB read chunks and partial tail) + NUL-safe file.append
+    tmpDir = file.tempDir() + "/up_v0517_crypto_" + str(os.pid())
+    _ = file.mkdirAll(tmpDir)
+    pBig = tmpDir + "/big.bin"
+    bb = ByteBuf(40000)
+    for i in range(40000) { _ = bb.pushU8((i * 31 + 7) & 255) }
+    bigBytes = bb.toBytes()
+    assertTrue(file.writeBytes(pBig, bigBytes) == 40000)
+    assertEq(crypto.sha256File(pBig), crypto.sha256HexBytes(bigBytes))
+
+    pNul = tmpDir + "/nul_append.bin"
+    _ = file.writeAll(pNul, "X")
+    assertEq(file.append(pNul, sNul), 5)
+    gotApp = file.readBytes(pNul)
+    assertEq(gotApp.len(), 6)
+    assertEq(gotApp.get(0), 88)
+    assertEq(gotApp.get(1), 65)
+    assertEq(gotApp.get(2), 0)
+    assertEq(gotApp.get(5), 67)
+
+    # CSPRNG smoke
+    rb = crypto.randomBytes(32)
+    assertEq(rb.len(), 32)
+    rh = crypto.randomHex(16)
+    assertEq(len(rh), 32)
+    _ = file.removeAll(tmpDir)
+}
+
+test "v0.5.17: sync.rwlock handle API and json.stringify Map support + type checking" {
+    rw = sync.rwlockNew()
+    assertTrue(rw != 0)
+    sync.rwlockReadLock(rw)
+    sync.rwlockUnlock(rw)
+    sync.rwlockWriteLock(rw)
+    sync.rwlockUnlock(rw)
+    sync.rwlockFree(rw)
+
+    mi: Map<str, int> = { "a": 1, "b": 2 }
+    si = json.stringify(mi)
+    assertTrue(si.contains("\"a\":1"))
+    assertTrue(si.contains("\"b\":2"))
+
+    ms: Map<str, str> = { "k": "v" }
+    assertEq(json.stringify(ms), "{\"k\":\"v\"}")
+
+    mb: Map<str, bool> = { "ok": true }
+    assertEq(json.stringify(mb), "{\"ok\":true}")
+
+    mf: Map<str, float> = { "pi": 3.5 }
+    assertTrue(json.stringify(mf).contains("\"pi\":3.5"))
+
+    # Compile-time rejection of invalid argument to json.stringify
+    badErrs = v0517CheckErrs("""import json
+class Widget { id: int }
+func main() {
+    w = Widget(1)
+    _ = json.stringify(w)
+}
+""")
+    assertTrue(len(badErrs) > 0)
+    badArity = v0517CheckErrs("""import json
+func main() {
+    _ = json.stringify()
+}
+""")
+    assertTrue(len(badArity) > 0)
+
+    # In-process IR check for sync.rwlock and json.stringify(Map)
+    ir = v0517CompileIr("""import sync
+import json
+func main() {
+    rw = sync.rwlockNew()
+    sync.rwlockReadLock(rw)
+    sync.rwlockUnlock(rw)
+    sync.rwlockWriteLock(rw)
+    sync.rwlockUnlock(rw)
+    sync.rwlockFree(rw)
+    m: Map<str, int> = { "x": 7 }
+    print(json.stringify(m))
+}
+""")
+    assertTrue(ir.contains("@up_rwlock_h_new"))
+    assertTrue(ir.contains("@up_json_stringify_map"))
+}
+
+test "v0.5.17: closure capture shadowing (try catch, match type-arm, typed local) and duplicate func diagnostic" {
+    # Outer variable `e` must NOT be overwritten by a catch variable `e` inside a lambda
+    e = "outer_ok"
+    fn1 = (x: int) => {
+        try {
+            if x == 0 { throw "boom" }
+            return "fine"
+        } catch e {
+            return e.message()
+        }
+    }
+    assertEq(fn1(0), "boom")
+    assertEq(e, "outer_ok")
+
+    # Outer variable `v` must NOT be overwritten by a match type-arm binding `v: int` inside a lambda
+    v = 999
+    u: V0517IntOrStr = 42
+    fn2 = (item: V0517IntOrStr) => {
+        return match item {
+            v: int => v + 1
+            _ => 0
+        }
+    }
+    assertEq(fn2(u), 43)
+    assertEq(v, 999)
+
+    # Explicit typed local `localX: int = 10` inside a lambda shadows outer `localX` instead of mutating it
+    localX = 5
+    fn3 = () => {
+        localX: int = 10
+        return localX + 1
+    }
+    assertEq(fn3(), 11)
+    assertEq(localX, 5)
+
+    # Local `const` inside lambda shadows outer variable
+    cVal = 7
+    fn4 = () => {
+        const cVal = 20
+        return cVal
+    }
+    assertEq(fn4(), 20)
+    assertEq(cVal, 7)
+
+    # Duplicate top-level function definition must be rejected at compile time
+    dupErrs = v0517CheckErrs("""func dupFn(x: int) -> int => x + 1
+func dupFn(x: int) -> int => x + 2
+func main() { print(dupFn(1)) }
+""")
+    assertTrue(len(dupErrs) > 0)
+}
+
+test "v0.5.17: cross-platform IR patching (Windows CSPRNG/env, macOS shm, ARM64 Linux, native-o0 ARM64 float)" {
+    # Windows patching rewrites CSPRNG & proc env branch
+    sampleWin = "define internal i1 @up_os_csprng_fill(ptr %d, i64 %n) {\n  %ok = call i1 @up_os_csprng_fill(ptr %d, i64 %n)\n  br i1 false, label %win_env_path, label %posix_env_path\n  ret i1 %ok\n}\n"
+    patchedWin = compPatchTargetPlatform(sampleWin, "x86_64-windows-gnu")
+    assertTrue(patchedWin.contains("call i1 @up_win_csprng("))
+    assertTrue(patchedWin.contains("declare i1 @up_win_csprng(ptr, i64)"))
+    assertTrue(patchedWin.contains("br i1 true, label %win_env_path, label %posix_env_path"))
+
+    # macOS patching rewrites /dev/shm/%s -> /tmp/up_shm_%s
+    sampleMac = "@.shm_prefix    = private unnamed_addr constant [12 x i8] c\"/dev/shm/%s\\00\", align 1\n"
+    patchedMac = compPatchTargetPlatform(sampleMac, "aarch64-macos")
+    assertTrue(patchedMac.contains("[15 x i8] c\"/tmp/up_shm_%s\\00\""))
+
+    # ARM64 Linux cross-patch rewrites epoll_event & st_mode
+    sampleArm = "  %ev = alloca <{ i32, i64 }>\n  %p = call ptr @calloc(i64 64, i64 12)\n  %up_st_mode_p = getelementptr i8, ptr %sb, i64 24\n"
+    patchedArm = compPatchTargetPlatform(sampleArm, "aarch64-linux-gnu")
+    assertTrue(patchedArm.contains("{ i32, i64 }"))
+    assertTrue(patchedArm.contains("call ptr @calloc(i64 64, i64 16)"))
+    assertTrue(patchedArm.contains("getelementptr i8, ptr %sb, i64 16"))
+
+    # Native ARM64 emitter emits nan / inf / e+ float printing guards
+    a64 = NbArm64Emitter("linux")
+    a64.emitRuntimeHelpers("u_main")
+    assertTrue(len(a64.obj.code) > 0)
+    assertTrue(a64.strNanOff > 0)
+    assertTrue(a64.strInfOff > 0)
+    assertTrue(a64.strExpOff > 0)
+
+    # Host arch helper returns normalized value
+    ha = nbHostArch()
+    assertTrue(ha == "x86_64" || ha == "aarch64")
+    pair = nbParseTargetPair("aarch64-macos")
+    assertEq(len(pair), 2)
+    assertEq(pair[0], "aarch64")
+    assertEq(pair[1], "macos")
+}
+
+test "v0.5.17: POSIX process.runEnv does not mutate parent environment" {
+    if os.platform() != "windows" {
+        k = "UP_V0517_ENV_ISO_KEY"
+        _ = os.unsetEnv(k)
+        envMap = Map<str, str>()
+        envMap[k] = "child_only_val"
+        res = process.runEnv(["/bin/sh", "-c", "printf '%s' \"$" + k + "\""], "", envMap, "", 10000)
+        assertEq(res.code(), 0)
+        assertEq(res.stdout(), "child_only_val")
+        assertEq(os.env(k), "")
+    }
+}

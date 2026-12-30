@@ -2814,6 +2814,76 @@ done:
   ret void
 }
 
+; Sendable RwLock (opaque generational i64 handle, kind 7)
+define internal i64 @up_rwlock_h_new() {
+entry:
+  %p = call ptr @calloc(i64 1, i64 256)
+  %z = icmp eq ptr %p, null
+  br i1 %z, label %fail, label %ok
+ok:
+  %rc = call i32 @pthread_rwlock_init(ptr %p, ptr null)
+  %h = call i64 @up_nh_alloc(ptr %p, i64 7)
+  %hok = icmp ne i64 %h, 0
+  br i1 %hok, label %ret_h, label %fail_f
+fail_f:
+  %rd = call i32 @pthread_rwlock_destroy(ptr %p)
+  call void @free(ptr %p)
+  br label %fail
+ret_h:
+  ret i64 %h
+fail:
+  ret i64 0
+}
+
+define internal void @up_rwlock_h_rdlock(i64 %h) {
+entry:
+  %p = call ptr @up_nh_lookup(i64 %h, i64 7)
+  %z = icmp eq ptr %p, null
+  br i1 %z, label %done, label %go
+go:
+  %rc = call i32 @pthread_rwlock_rdlock(ptr %p)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_rwlock_h_wrlock(i64 %h) {
+entry:
+  %p = call ptr @up_nh_lookup(i64 %h, i64 7)
+  %z = icmp eq ptr %p, null
+  br i1 %z, label %done, label %go
+go:
+  %rc = call i32 @pthread_rwlock_wrlock(ptr %p)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_rwlock_h_unlock(i64 %h) {
+entry:
+  %p = call ptr @up_nh_lookup(i64 %h, i64 7)
+  %z = icmp eq ptr %p, null
+  br i1 %z, label %done, label %go
+go:
+  %rc = call i32 @pthread_rwlock_unlock(ptr %p)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @up_rwlock_h_free(i64 %h) {
+entry:
+  %p = call ptr @up_nh_take(i64 %h, i64 7)
+  %z = icmp eq ptr %p, null
+  br i1 %z, label %done, label %do_f
+do_f:
+  %rc = call i32 @pthread_rwlock_destroy(ptr %p)
+  call void @free(ptr %p)
+  br label %done
+done:
+  ret void
+}
+
 ; Sendable Bounded Thread-Safe Pipe (returns opaque generational i64 handle)
 define internal i64 @up_pipe_new(i64 %cap_in) {
 entry:

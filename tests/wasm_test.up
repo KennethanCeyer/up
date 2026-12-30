@@ -115,6 +115,8 @@ test "wasm snprintf and line-level IR ABI rewrites" {
     assert(sAlready.contains("i32 64"))
 
     assert(!wasmRewriteLine("@g = internal thread_local global i32 0", 1).contains("thread_local"))
+    assert(!wasmRewriteLine("@g = internal thread_local(localexec) global i32 0", 1).contains("thread_local"))
+    assert(wasmRewriteLine("@g = internal thread_local(initialexec) global i64 0", 1) == "@g = internal global i64 0")
     assert(wasmRewriteLine("@.cl_platform  = private unnamed_addr constant [6 x i8] c\"linux\\00\", align 1", 1).contains("wasm32\\00"))
     assert(wasmRewriteLine("  %p = call ptr @up_str_copy_scope(ptr @.cl_platform, i64 5)", 1).contains("i64 6"))
     assert(wasmRewriteLine("  %p = lshr i32 %idx, 12", 1).contains("lshr i32 %idx, 7"))
@@ -600,4 +602,36 @@ func hypot2(x: float, y: float) -> float {
 
     irOut = wasmUpCapture(upBin, "emit-llvm --target wasi \"" + autoSrc + "\"")
     assert(irOut.contains("target triple = \"wasm32-unknown-wasi\""))
+
+    # Verify WASM random initialization links cleanly against @up_rng_init/@up_rng_s0..s3 and side done throws
+    randSrc = work + "/wasm_rand_side.up"
+    randWasm = work + "/wasm_rand_side.wasm"
+    file.writeAll(randSrc, """import random
+
+side func oneShot() -> int {
+    down 11
+    return 22
+}
+
+@wasm.export
+func testRandAndSide() -> int {
+    _ = random.u64()
+    random.seed(12345)
+    r1 = random.int(1, 100)
+    r2 = random.int(1, 100)
+    s = side oneShot()
+    a = down s
+    b = down s
+    caught = 0
+    try {
+        _ = down s
+    } catch e {
+        if e.message().contains("completed side") { caught = 1 }
+    }
+    return a + b + caught + (r1 >= 1 && r1 <= 100 && r2 >= 1 && r2 <= 100 ? 100 : 0)
+}
+""")
+    assert(wasmUpExec(upBin, "build --target wasm32 -O0 --no-cache \"" + randSrc + "\" -o \"" + randWasm + "\"") == 0)
+    randOut = process.capture("node -e \"const fs=require('fs');(async()=>{const m=await WebAssembly.compile(fs.readFileSync('" + randWasm + "'));if(WebAssembly.Module.imports(m).length!==0)process.exit(2);const i=await WebAssembly.instantiate(m,{});console.log(i.exports.testRandAndSide().toString());})()\" 2>&1")
+    assert(randOut.trim() == "134")
 }

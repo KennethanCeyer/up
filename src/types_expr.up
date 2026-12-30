@@ -838,7 +838,28 @@ func tcInferStdlibModB(tc: TypeChecker, mod0: str, m: str, rn0: Node, n: Node, a
     }
     if mod0 == "json" {
         if m == "parse" || m == "object" || m == "array" { return "Json" }
-        if m == "stringify" || m == "quote" || m == "escape" { return "str" }
+        if m == "stringify" {
+            if len(argTypes) != 1 {
+                tc.addErrNode("E_ARITY", "json.stringify() expects 1 argument(s), got " + str(len(argTypes)), "pass a Json value or Map<str, int|float|str|bool> to json.stringify(val)", n)
+            } else {
+                ja = tc.stripOpt(tc.stripFrozen(argTypes[0]))
+                jaOk = (ja == "Json" || ja == "unknown" || ja == "any")
+                if !jaOk && ja.startsWith("Map<") && ja.endsWith(">") {
+                    mp = tc.splitTopLevel(ja.slice(4, len(ja) - 1), ",")
+                    if len(mp) == 2 && tc.stripOpt(tc.stripFrozen(mp[0])) == "str" {
+                        mv = tc.stripOpt(tc.stripFrozen(mp[1]))
+                        if mv == "int" || mv == "float" || mv == "str" || mv == "bool" {
+                            jaOk = true
+                        }
+                    }
+                }
+                if !jaOk {
+                    tc.addErrNode("E_TYPE_MISMATCH", "json.stringify() expects Json or Map<str, int|float|str|bool>, got " + argTypes[0], "convert the value to Json via json.object()/json.array() before calling json.stringify()", n)
+                }
+            }
+            return "str"
+        }
+        if m == "quote" || m == "escape" { return "str" }
     }
     if mod0 == "regex" {
         if m == "compile" { return "Regex" }
@@ -2442,7 +2463,9 @@ func tcCollectLambdaCaps(tc: TypeChecker, nid: int, bound: Map<str, int>, seen: 
     }
     if nd.kind == NodeKind.VarAssign {
         tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
-        if !bound.has(nd.s1) && tc.isVarActive(nd.s1) {
+        if nd.s2 != "" || nd.c != -1 {
+            bound[nd.s1] = 1
+        } else if !bound.has(nd.s1) && tc.isVarActive(nd.s1) {
             if !seen.has(nd.s1) {
                 seen[nd.s1] = 1
                 caps.push(nd.s1)
@@ -2451,6 +2474,37 @@ func tcCollectLambdaCaps(tc: TypeChecker, nid: int, bound: Map<str, int>, seen: 
             tc.curFnMutVars[nd.s1] = 1
         } else {
             bound[nd.s1] = 1
+        }
+        return
+    }
+    if nd.kind == NodeKind.TryCatch {
+        tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+        if nd.b >= 0 {
+            innerC = Map<str, int>()
+            bks = bound.keys()
+            for bi in range(len(bks)) { innerC[bks[bi]] = 1 }
+            if nd.s1 != "" { innerC[nd.s1] = 1 }
+            tc.collectLambdaCaps(nd.b, innerC, seen, caps, capTypes)
+        }
+        if nd.c >= 0 { tc.collectLambdaCaps(nd.c, bound, seen, caps, capTypes) }
+        return
+    }
+    if nd.kind == NodeKind.MatchStmt || nd.kind == NodeKind.MatchExpr {
+        tc.collectLambdaCaps(nd.a, bound, seen, caps, capTypes)
+        for mi in range(len(nd.kids)) {
+            arm = tc.p.nodes[nd.kids[mi]]
+            if arm.i1 == 2 && arm.s1 != "" {
+                innerM = Map<str, int>()
+                bks = bound.keys()
+                for bi in range(len(bks)) { innerM[bks[bi]] = 1 }
+                innerM[arm.s1] = 1
+                if arm.b >= 0 { tc.collectLambdaCaps(arm.b, innerM, seen, caps, capTypes) }
+                if arm.a >= 0 { tc.collectLambdaCaps(arm.a, innerM, seen, caps, capTypes) }
+            } else {
+                for pk in range(len(arm.kids)) { tc.collectLambdaCaps(arm.kids[pk], bound, seen, caps, capTypes) }
+                if arm.b >= 0 { tc.collectLambdaCaps(arm.b, bound, seen, caps, capTypes) }
+                if arm.a >= 0 { tc.collectLambdaCaps(arm.a, bound, seen, caps, capTypes) }
+            }
         }
         return
     }

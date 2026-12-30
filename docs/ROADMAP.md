@@ -1,6 +1,6 @@
 # Roadmap
 
-This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.5.16` and the concrete post-`v0.5.x` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
+This document tracks the release milestones for `up` from initial self-hosting through `v1.0.0`. It reflects shipped capabilities through `v0.5.17` and the concrete post-`v0.5.x` engineering plan across the compiler, runtime, package toolchain, and first-party ecosystem.
 
 ## Release Overview
 
@@ -36,7 +36,7 @@ This document tracks the release milestones for `up` from initial self-hosting t
 - **Compile-time `reflect` metadata expansion:** Adds zero-cost compile-time intrinsics `reflect.typeName<T>()`, `typeKind<T>()`, `sizeOf<T>()`, `fieldCount<T>()`, `fields<T>()`, `fieldType<T>(name)`, `hasField<T>(name)`, `methods<T>()`, `hasMethod<T>(name)`, `enumVariants<E>()`, `implements<T, I>()`, `typeInfoJson<T>()`, and `allTypesJson()` (usable inside generic functions too).
 - **Extended SIMD lanes & loop auto-vectorization hints:** Expands portable hardware SIMD vectors to `Simd<f32, 8>`, `Simd<f32, 4>`, `Simd<i32, 4>`, `Simd<i64, 4>`, and `Simd<f64, 4>` (`Simd`), plus `@vectorize(width = N, interleave = K)` and `@unroll(N)` annotations emitting LLVM 18 `!llvm.loop` metadata.
 
-## Shipped `v0.5.x` Milestone (`v0.5.0` – `v0.5.16`)
+## Shipped `v0.5.x` Milestone (`v0.5.0` – `v0.5.17`)
 
 `v0.5.x` delivers full language ergonomics, zero-Zig cross-compilation, deterministic lockfile & workspace packaging, Bytes-first stdlib completeness, and unified compiler/runtime sharing across `up`, `upx`, and `uptrans`.
 

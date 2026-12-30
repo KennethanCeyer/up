@@ -298,6 +298,110 @@ nf:
   ret ptr null
 }
 
+define dso_local ptr @memcpy(ptr %dst, ptr %src, i32 %n) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %in, %step ]
+  %end = icmp uge i32 %i, %n
+  br i1 %end, label %done, label %step
+step:
+  %sp = getelementptr i8, ptr %src, i32 %i
+  %dp = getelementptr i8, ptr %dst, i32 %i
+  %v = load i8, ptr %sp
+  store i8 %v, ptr %dp
+  %in = add i32 %i, 1
+  br label %loop
+done:
+  ret ptr %dst
+}
+
+define dso_local ptr @memmove(ptr %dst, ptr %src, i32 %n) nounwind {
+entry:
+  %rev = icmp ugt ptr %dst, %src
+  br i1 %rev, label %rloop, label %floop
+floop:
+  %fi = phi i32 [ 0, %entry ], [ %fin, %fstep ]
+  %fend = icmp uge i32 %fi, %n
+  br i1 %fend, label %done, label %fstep
+fstep:
+  %fsp = getelementptr i8, ptr %src, i32 %fi
+  %fdp = getelementptr i8, ptr %dst, i32 %fi
+  %fv = load i8, ptr %fsp
+  store i8 %fv, ptr %fdp
+  %fin = add i32 %fi, 1
+  br label %floop
+rloop:
+  %ri = phi i32 [ %n, %entry ], [ %ridx, %rstep ]
+  %rend = icmp eq i32 %ri, 0
+  br i1 %rend, label %done, label %rstep
+rstep:
+  %ridx = sub i32 %ri, 1
+  %rsp = getelementptr i8, ptr %src, i32 %ridx
+  %rdp = getelementptr i8, ptr %dst, i32 %ridx
+  %rv = load i8, ptr %rsp
+  store i8 %rv, ptr %rdp
+  br label %rloop
+done:
+  ret ptr %dst
+}
+
+define dso_local ptr @memset(ptr %dst, i32 %c, i32 %n) nounwind {
+entry:
+  %b = trunc i32 %c to i8
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %in, %step ]
+  %end = icmp uge i32 %i, %n
+  br i1 %end, label %done, label %step
+step:
+  %dp = getelementptr i8, ptr %dst, i32 %i
+  store i8 %b, ptr %dp
+  %in = add i32 %i, 1
+  br label %loop
+done:
+  ret ptr %dst
+}
+
+define internal ptr @strstr(ptr %hay, ptr %ndl) nounwind {
+entry:
+  %n0 = load i8, ptr %ndl
+  %n_emp = icmp eq i8 %n0, 0
+  br i1 %n_emp, label %ret_hay, label %outer
+ret_hay:
+  ret ptr %hay
+outer:
+  %hi = phi i32 [ 0, %entry ], [ %hi_n, %outer_next ]
+  %hp = getelementptr i8, ptr %hay, i32 %hi
+  %hc = load i8, ptr %hp
+  %hend = icmp eq i8 %hc, 0
+  br i1 %hend, label %not_found, label %inner_init
+inner_init:
+  br label %inner
+inner:
+  %k = phi i32 [ 0, %inner_init ], [ %k_n, %inner_step ]
+  %np = getelementptr i8, ptr %ndl, i32 %k
+  %nc = load i8, ptr %np
+  %nend = icmp eq i8 %nc, 0
+  br i1 %nend, label %found_at, label %inner_cmp
+inner_cmp:
+  %hk = add i32 %hi, %k
+  %hkp = getelementptr i8, ptr %hay, i32 %hk
+  %hkc = load i8, ptr %hkp
+  %eq = icmp eq i8 %hkc, %nc
+  br i1 %eq, label %inner_step, label %outer_next
+inner_step:
+  %k_n = add i32 %k, 1
+  br label %inner
+outer_next:
+  %hi_n = add i32 %hi, 1
+  br label %outer
+found_at:
+  ret ptr %hp
+not_found:
+  ret ptr null
+}
+
 define internal void @exit(i32 %c) noreturn {
   unreachable
 }

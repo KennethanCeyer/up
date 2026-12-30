@@ -16,6 +16,9 @@ class NbArm64Emitter {
     strMod0Off: int
     strMinusOff: int
     strDotOff: int
+    strNanOff: int
+    strInfOff: int
+    strExpOff: int
 
     ## Initialize an ARM64 native code emitter for `osName` (`linux` or `macos`).
     func init(osName: str) {
@@ -29,6 +32,9 @@ class NbArm64Emitter {
         this.strMod0Off = 0
         this.strMinusOff = 0
         this.strDotOff = 0
+        this.strNanOff = 0
+        this.strInfOff = 0
+        this.strExpOff = 0
     }
 
     ## Emit one 32-bit little-endian AArch64 instruction word.
@@ -90,6 +96,9 @@ class NbArm64Emitter {
         this.strMod0Off = this.obj.addRodataStr("runtime error: modulo by zero\n")
         this.strMinusOff = this.obj.addRodataStr("-")
         this.strDotOff = this.obj.addRodataStr(".")
+        this.strNanOff = this.obj.addRodataStr("nan")
+        this.strInfOff = this.obj.addRodataStr("inf")
+        this.strExpOff = this.obj.addRodataStr("e+")
 
         # _start: call entry, then exit(0)
         this.obj.defineSym("_start", len(this.obj.code))
@@ -189,25 +198,89 @@ class NbArm64Emitter {
         this.emitInsn(0xA8C17BFD)
         this.emitInsn(0xD65F03C0)
 
-        # __up_nb_print_float(x0 = f64 bit pattern)
+        # __up_nb_print_float(x0 = f64 bit pattern): prints nan / [-]inf / fixed 6-decimal / scientific for large floats
         this.obj.defineSym("__up_nb_print_float", len(this.obj.code))
         this.emitInsn(0xA9BF7BFD)
         this.emitInsn(0x910003FD)
         this.emitInsn(0xD10103FF) # sub sp, sp, #64
-        # Save x0 at [x29 - 8]
+        # Save x0 at [x29 - 8], exp = 0 at [x29 - 40]
         this.emitInsn(0xF81F83A0) # stur x0, [x29, #-8]
+        this.emitInsn(0xF81D83BF) # stur xzr, [x29, #-40]
+        # x10 = x0 & 0x7FFFFFFFFFFFFFFF (magnitude bits)
+        this.emitMovImm64(9, 9223372036854775807)
+        this.emitInsn(0x8A09000A) # and x10, x0, x9
+        # Check NaN (> 0x7FF0000000000000) and Inf (== 0x7FF0000000000000)
+        this.emitMovImm64(11, 9218868437227405312)
+        this.emitInsn(0xEB0B015F) # cmp x10, x11
+        brFin = len(this.obj.code)
+        this.emitInsn(0x54000003) # b.lo is_finite
+        brNan = len(this.obj.code)
+        this.emitInsn(0x54000008) # b.hi is_nan
+        # is_inf: if x0 < 0 print '-'
+        this.emitInsn(0xF100001F) # cmp x0, #0
+        brInfPos = len(this.obj.code)
+        this.emitInsn(0x5400000A) # b.ge inf_pos
+        this.emitLoadRodata(0, this.strMinusOff)
+        this.emitMovImm64(1, 1)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        infPos = len(this.obj.code)
+        this.obj.patch32(brInfPos, 0x5400000A | ((((infPos - brInfPos) / 4) & 524287) << 5))
+        this.emitLoadRodata(0, this.strInfOff)
+        this.emitMovImm64(1, 3)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        this.emitInsn(0x910003BF)
+        this.emitInsn(0xA8C17BFD)
+        this.emitInsn(0xD65F03C0)
+        # is_nan: print "nan"
+        nanPos = len(this.obj.code)
+        this.obj.patch32(brNan, 0x54000008 | ((((nanPos - brNan) / 4) & 524287) << 5))
+        this.emitLoadRodata(0, this.strNanOff)
+        this.emitMovImm64(1, 3)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        this.emitInsn(0x910003BF)
+        this.emitInsn(0xA8C17BFD)
+        this.emitInsn(0xD65F03C0)
+        # is_finite: store magnitude bits at [x29 - 8]; if x0 < 0 print '-'
+        finPos = len(this.obj.code)
+        this.obj.patch32(brFin, 0x54000003 | ((((finPos - brFin) / 4) & 524287) << 5))
+        this.emitInsn(0xF81F83AA) # stur x10, [x29, #-8]
         this.emitInsn(0xF100001F) # cmp x0, #0
         bgeF = len(this.obj.code)
         this.emitInsn(0x5400000A) # b.ge fpos
-        this.emitMovImm64(9, 9223372036854775807)
-        this.emitInsn(0x8A090000) # and x0, x0, x9
-        this.emitInsn(0xF81F83A0) # stur x0, [x29, #-8]
         this.emitLoadRodata(0, this.strMinusOff)
         this.emitMovImm64(1, 1)
         this.emitMovImm64(2, 1)
         this.emitCallSym("__up_nb_write")
         fpos = len(this.obj.code)
         this.obj.patch32(bgeF, 0x5400000A | ((((fpos - bgeF) / 4) & 524287) << 5))
+        # Guard large finite floats (|x| >= 2^43 = 0x42A0000000000000) to avoid fcvtzs overflow
+        this.emitInsn(0xF85F83AA) # ldur x10, [x29, #-8]
+        this.emitMovImm64(11, 4800839873732640768)
+        this.emitInsn(0xEB0B015F) # cmp x10, x11
+        brFixed = len(this.obj.code)
+        this.emitInsn(0x54000003) # b.lo do_fixed
+        this.emitInsn(0x9E670140) # fmov d0, x10
+        this.emitMovImm64(9, 4621819117588971520) # 10.0
+        this.emitInsn(0x9E670121) # fmov d1, x9
+        this.emitMovImm64(12, 0) # x12 = exp
+        sclLoop = len(this.obj.code)
+        this.emitInsn(0x1E612000) # fcmp d0, d1
+        brSclDone = len(this.obj.code)
+        this.emitInsn(0x5400000B) # b.lt sclDone
+        this.emitInsn(0x1E611800) # fdiv d0, d0, d1
+        this.emitInsn(0x9100058C) # add x12, x12, #1
+        sclBack = (sclLoop - len(this.obj.code)) / 4
+        this.emitInsn(0x14000000 | (sclBack & 67108863)) # b sclLoop
+        sclDone = len(this.obj.code)
+        this.obj.patch32(brSclDone, 0x5400000B | ((((sclDone - brSclDone) / 4) & 524287) << 5))
+        this.emitInsn(0x9E66000A) # fmov x10, d0
+        this.emitInsn(0xF81F83AA) # stur x10, [x29, #-8]
+        this.emitInsn(0xF81D83AC) # stur x12, [x29, #-40]
+        fixedPos = len(this.obj.code)
+        this.obj.patch32(brFixed, 0x54000003 | ((((fixedPos - brFixed) / 4) & 524287) << 5))
         this.emitInsn(0xF85F83A0) # ldur x0, [x29, #-8]
         this.emitInsn(0x9E670000) # fmov d0, x0
         this.emitMovImm64(9, 4696837146684686336) # 1000000.0
@@ -263,6 +336,18 @@ class NbArm64Emitter {
         this.emitMovReg(1, 11)
         this.emitMovImm64(2, 1)
         this.emitCallSym("__up_nb_write")
+        # If scaled exponent [x29 - 40] != 0, print "e+" and exponent
+        this.emitInsn(0xF85D83A0) # ldur x0, [x29, #-40]
+        brExpDone = len(this.obj.code)
+        this.emitInsn(0xB4000000) # cbz x0, exp_done
+        this.emitLoadRodata(0, this.strExpOff)
+        this.emitMovImm64(1, 2)
+        this.emitMovImm64(2, 1)
+        this.emitCallSym("__up_nb_write")
+        this.emitInsn(0xF85D83A0) # ldur x0, [x29, #-40]
+        this.emitCallSym("__up_nb_print_int")
+        expDone = len(this.obj.code)
+        this.obj.patch32(brExpDone, 0xB4000000 | ((((expDone - brExpDone) / 4) & 524287) << 5))
         this.emitInsn(0x910003BF)
         this.emitInsn(0xA8C17BFD)
         this.emitInsn(0xD65F03C0)

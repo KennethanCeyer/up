@@ -2376,6 +2376,99 @@ entry:
   ret void
 }
 
+@up_proc_tls_ekeys = internal thread_local global ptr null, align 8
+@up_proc_tls_evals = internal thread_local global ptr null, align 8
+@up_proc_tls_ecnt  = internal thread_local global i64 0, align 8
+
+define internal void @up_proc_child_apply_env() {
+entry:
+  %n = load i64, ptr @up_proc_tls_ecnt
+  %has = icmp sgt i64 %n, 0
+  br i1 %has, label %go, label %done
+go:
+  %kdata = load ptr, ptr @up_proc_tls_ekeys
+  %vdata = load ptr, ptr @up_proc_tls_evals
+  %kn = icmp eq ptr %kdata, null
+  %vn = icmp eq ptr %vdata, null
+  %bad = or i1 %kn, %vn
+  br i1 %bad, label %done, label %loop
+loop:
+  %i = phi i64 [ 0, %go ], [ %ni, %next ]
+  %end = icmp sge i64 %i, %n
+  br i1 %end, label %done, label %body
+body:
+  %kp = getelementptr ptr, ptr %kdata, i64 %i
+  %vp = getelementptr ptr, ptr %vdata, i64 %i
+  %k = load ptr, ptr %kp
+  %v = load ptr, ptr %vp
+  %k_null = icmp eq ptr %k, null
+  br i1 %k_null, label %next, label %do_set
+do_set:
+  %v_null = icmp eq ptr %v, null
+  %v_safe = select i1 %v_null, ptr @.rt_str_empty, ptr %v
+  %sr = call i32 @setenv(ptr %k, ptr %v_safe, i32 1)
+  br label %next
+next:
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal ptr @up_proc_env_begin(i64 %keys_h, i64 %vals_h, ptr %cnt_out) {
+entry:
+  br i1 false, label %win_env_path, label %posix_env_path
+win_env_path:
+  %ws = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_out)
+  ret ptr %ws
+posix_env_path:
+  store i64 0, ptr %cnt_out
+  store ptr null, ptr @up_proc_tls_ekeys
+  store ptr null, ptr @up_proc_tls_evals
+  store i64 0, ptr @up_proc_tls_ecnt
+  %has_k = icmp ne i64 %keys_h, 0
+  %has_v = icmp ne i64 %vals_h, 0
+  %both = and i1 %has_k, %has_v
+  br i1 %both, label %load_lists, label %ret_null
+load_lists:
+  %klp = call ptr @up_deref(i64 %keys_h, i32 2147483647, i32 0, i32 0)
+  %kdp = getelementptr %UpList, ptr %klp, i32 0, i32 0
+  %knp = getelementptr %UpList, ptr %klp, i32 0, i32 1
+  %kdata = load ptr, ptr %kdp
+  %kn = load i64, ptr %knp
+  %vlp = call ptr @up_deref(i64 %vals_h, i32 2147483647, i32 0, i32 0)
+  %vdp = getelementptr %UpList, ptr %vlp, i32 0, i32 0
+  %vnp = getelementptr %UpList, ptr %vlp, i32 0, i32 1
+  %vdata = load ptr, ptr %vdp
+  %vn = load i64, ptr %vnp
+  %klt = icmp slt i64 %kn, %vn
+  %n = select i1 %klt, i64 %kn, i64 %vn
+  %empty = icmp sle i64 %n, 0
+  br i1 %empty, label %ret_null, label %store_tls
+store_tls:
+  store ptr %kdata, ptr @up_proc_tls_ekeys
+  store ptr %vdata, ptr @up_proc_tls_evals
+  store i64 %n, ptr @up_proc_tls_ecnt
+  store i64 %n, ptr %cnt_out
+  ret ptr null
+ret_null:
+  ret ptr null
+}
+
+define internal void @up_proc_env_end(i64 %keys_h, ptr %saved, i64 %cnt) {
+entry:
+  br i1 false, label %win_env_path, label %posix_env_path
+win_env_path:
+  call void @up_proc_env_restore(i64 %keys_h, ptr %saved, i64 %cnt)
+  call void @up_proc_env_unlock()
+  ret void
+posix_env_path:
+  store ptr null, ptr @up_proc_tls_ekeys
+  store ptr null, ptr @up_proc_tls_evals
+  store i64 0, ptr @up_proc_tls_ecnt
+  ret void
+}
+
 define internal ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_out) {
 entry:
   store i64 0, ptr %cnt_out
@@ -3036,6 +3129,7 @@ do_chdir:
   %chbad = icmp ne i32 %chrc, 0
   br i1 %chbad, label %child_fail, label %do_exec
 do_exec:
+  call void @up_proc_child_apply_env()
   %cmd0 = load ptr, ptr %argv_arr
   %erc = call i32 @execvp(ptr %cmd0, ptr %argv_arr)
   br label %child_fail
@@ -3088,7 +3182,7 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  %saved_e = call ptr @up_proc_env_begin(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:
   %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
@@ -3096,8 +3190,7 @@ do_spawn_call:
   br i1 %has_env, label %env_unlock_blk, label %after_spawn
 env_unlock_blk:
   %ecnt = load i64, ptr %cnt_p
-  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
-  call void @up_proc_env_unlock()
+  call void @up_proc_env_end(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
   br label %after_spawn
 after_spawn:
   call void @free(ptr %argv_arr)
@@ -3403,7 +3496,7 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  %saved_e = call ptr @up_proc_env_begin(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:
   %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
@@ -3411,8 +3504,7 @@ do_spawn_call:
   br i1 %has_env, label %env_unlock_blk, label %after_spawn
 env_unlock_blk:
   %ecnt = load i64, ptr %cnt_p
-  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
-  call void @up_proc_env_unlock()
+  call void @up_proc_env_end(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
   br label %after_spawn
 after_spawn:
   call void @free(ptr %argv_arr)
@@ -3777,6 +3869,7 @@ do_chdir:
   %chbad = icmp ne i32 %chrc, 0
   br i1 %chbad, label %child_fail, label %do_exec
 do_exec:
+  call void @up_proc_child_apply_env()
   %cmd0 = load ptr, ptr %argv_arr
   %erc = call i32 @execvp(ptr %cmd0, ptr %argv_arr)
   br label %child_fail
@@ -3809,7 +3902,7 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  %saved_e = call ptr @up_proc_env_begin(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:
   %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
@@ -3817,8 +3910,7 @@ do_spawn_call:
   br i1 %has_env, label %env_unlock_blk, label %after_spawn
 env_unlock_blk:
   %ecnt = load i64, ptr %cnt_p
-  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
-  call void @up_proc_env_unlock()
+  call void @up_proc_env_end(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
   br label %after_spawn
 after_spawn:
   call void @free(ptr %argv_arr)
@@ -3897,6 +3989,7 @@ do_chdir:
   %chbad = icmp ne i32 %chrc, 0
   br i1 %chbad, label %gc_fail, label %do_exec
 do_exec:
+  call void @up_proc_child_apply_env()
   %cmd0 = load ptr, ptr %argv_arr
   %erc = call i32 @execvp(ptr %cmd0, ptr %argv_arr)
   br label %gc_fail
@@ -3949,7 +4042,7 @@ do_spawn:
   store i64 0, ptr %cnt_p
   br i1 %has_env, label %env_lock_blk, label %do_spawn_call
 env_lock_blk:
-  %saved_e = call ptr @up_proc_env_save_apply(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
+  %saved_e = call ptr @up_proc_env_begin(i64 %keys_h, i64 %vals_h, ptr %cnt_p)
   br label %do_spawn_call
 do_spawn_call:
   %saved_phi = phi ptr [ null, %do_spawn ], [ %saved_e, %env_lock_blk ]
@@ -3957,8 +4050,7 @@ do_spawn_call:
   br i1 %has_env, label %env_unlock_blk, label %after_spawn
 env_unlock_blk:
   %ecnt = load i64, ptr %cnt_p
-  call void @up_proc_env_restore(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
-  call void @up_proc_env_unlock()
+  call void @up_proc_env_end(i64 %keys_h, ptr %saved_phi, i64 %ecnt)
   br label %after_spawn
 after_spawn:
   call void @free(ptr %argv_arr)

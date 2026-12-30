@@ -1054,7 +1054,14 @@ pipe_do_peek:
   store i32 0, ptr %avail_p
   %pk = call i32 @PeekNamedPipe(ptr %hptr, ptr null, i32 0, ptr null, ptr %avail_p, ptr null)
   %pk_ok = icmp ne i32 %pk, 0
-  br i1 %pk_ok, label %pipe_chk_av, label %pipe_mark_hup
+  br i1 %pk_ok, label %pipe_chk_av, label %pipe_chk_con
+pipe_chk_con:
+  %is_con = call i1 @up_win_is_console(ptr %hptr)
+  br i1 %is_con, label %pipe_con_wait, label %pipe_mark_hup
+pipe_con_wait:
+  %cwr = call i32 @WaitForSingleObject(ptr %hptr, i32 0)
+  %c_rdy = icmp eq i32 %cwr, 0
+  br i1 %c_rdy, label %pipe_mark_in, label %pipe_skip
 pipe_chk_av:
   %av = load i32, ptr %avail_p
   %has_d = icmp ugt i32 %av, 0
@@ -2917,7 +2924,22 @@ chk_alive:
 chk_child:
   %hc = call ptr @up_win_proc_find(i32 %pid, i1 false)
   %hc_null = icmp eq ptr %hc, null
-  br i1 %hc_null, label %fail, label %chk_wait
+  br i1 %hc_null, label %chk_ext_alive, label %chk_wait
+chk_ext_alive:
+  %he = call ptr @up_win_open_proc(i32 4096, i32 %pid)
+  %he_null = icmp eq ptr %he, null
+  br i1 %he_null, label %fail, label %ext_wait
+ext_wait:
+  %ecp = alloca i32, align 4
+  store i32 0, ptr %ecp
+  %ge = call i32 @GetExitCodeProcess(ptr %he, ptr %ecp)
+  %cle = call i32 @CloseHandle(ptr %he)
+  %ge_ok = icmp ne i32 %ge, 0
+  %ec = load i32, ptr %ecp
+  %still_ext = icmp eq i32 %ec, 259
+  %alive_ext = and i1 %ge_ok, %still_ext
+  %rc_ext = select i1 %alive_ext, i32 0, i32 -1
+  ret i32 %rc_ext
 chk_wait:
   %wr = call i32 @WaitForSingleObject(ptr %hc, i32 0)
   %still_alive = icmp eq i32 %wr, 258
@@ -2928,7 +2950,17 @@ ret_ok:
 find_term:
   %h = call ptr @up_win_proc_find(i32 %pid, i1 false)
   %isnull = icmp eq ptr %h, null
-  br i1 %isnull, label %fail, label %do_k
+  br i1 %isnull, label %term_ext, label %do_k
+term_ext:
+  %ht = call ptr @up_win_open_proc(i32 1, i32 %pid)
+  %ht_null = icmp eq ptr %ht, null
+  br i1 %ht_null, label %fail, label %do_k_ext
+do_k_ext:
+  %ok_e = call i32 @TerminateProcess(ptr %ht, i32 137)
+  %clt = call i32 @CloseHandle(ptr %ht)
+  %good_e = icmp ne i32 %ok_e, 0
+  %rc_e = select i1 %good_e, i32 0, i32 -1
+  ret i32 %rc_e
 do_k:
   %ok = call i32 @TerminateProcess(ptr %h, i32 137)
   %good = icmp ne i32 %ok, 0
@@ -2981,6 +3013,131 @@ declare dllimport i32 @FindClose(ptr)
 @.win_k32_name = private unnamed_addr constant [13 x i8] c"kernel32.dll\00", align 1
 @.win_cf_name  = private unnamed_addr constant [12 x i8] c"CreateFileA\00", align 1
 @.win_sft_name = private unnamed_addr constant [12 x i8] c"SetFileTime\00", align 1
+@.win_gcm_name = private unnamed_addr constant [15 x i8] c"GetConsoleMode\00", align 1
+@.win_op_name  = private unnamed_addr constant [12 x i8] c"OpenProcess\00", align 1
+@.win_csym_name = private unnamed_addr constant [20 x i8] c"CreateSymbolicLinkA\00", align 1
+@.win_gfp_name  = private unnamed_addr constant [26 x i8] c"GetFinalPathNameByHandleA\00", align 1
+@.win_bcrypt_dll = private unnamed_addr constant [11 x i8] c"bcrypt.dll\00", align 1
+@.win_bcrypt_fn  = private unnamed_addr constant [16 x i8] c"BCryptGenRandom\00", align 1
+@.win_advapi_dll = private unnamed_addr constant [13 x i8] c"advapi32.dll\00", align 1
+@.win_rtlrand_fn = private unnamed_addr constant [18 x i8] c"SystemFunction036\00", align 1
+
+@up_win_bcrypt_fn_ptr = internal global ptr null, align 8
+@up_win_rtlrand_fn_ptr = internal global ptr null, align 8
+@up_win_rng_inited = internal global i32 0, align 4
+
+define internal i1 @up_win_is_console(ptr %h) {
+entry:
+  %k32 = call ptr @GetModuleHandleA(ptr @.win_k32_name)
+  %knull = icmp eq ptr %k32, null
+  br i1 %knull, label %ret_f, label %res
+res:
+  %fn = call ptr @GetProcAddress(ptr %k32, ptr @.win_gcm_name)
+  %fnull = icmp eq ptr %fn, null
+  br i1 %fnull, label %ret_f, label %do_call
+do_call:
+  %mode = alloca i32, align 4
+  store i32 0, ptr %mode
+  %ok = call i32 %fn(ptr %h, ptr %mode)
+  %good = icmp ne i32 %ok, 0
+  ret i1 %good
+ret_f:
+  ret i1 false
+}
+
+define internal ptr @up_win_open_proc(i32 %access, i32 %pid) {
+entry:
+  %k32 = call ptr @GetModuleHandleA(ptr @.win_k32_name)
+  %knull = icmp eq ptr %k32, null
+  br i1 %knull, label %ret_n, label %res
+res:
+  %fn = call ptr @GetProcAddress(ptr %k32, ptr @.win_op_name)
+  %fnull = icmp eq ptr %fn, null
+  br i1 %fnull, label %ret_n, label %do_call
+do_call:
+  %h = call ptr %fn(i32 %access, i32 0, i32 %pid)
+  ret ptr %h
+ret_n:
+  ret ptr null
+}
+
+define i1 @up_win_csprng(ptr %buf, i64 %len) {
+entry:
+  %z = icmp sle i64 %len, 0
+  br i1 %z, label %ret_t, label %chk_init
+chk_init:
+  %st0 = load atomic i32, ptr @up_win_rng_inited acquire, align 4
+  %is2 = icmp eq i32 %st0, 2
+  br i1 %is2, label %do_fill, label %try_init
+try_init:
+  %cx = cmpxchg ptr @up_win_rng_inited, i32 0, i32 1 seq_cst seq_cst
+  %won = extractvalue { i32, i1 } %cx, 1
+  br i1 %won, label %init_do, label %init_spin
+init_spin:
+  %st1 = load atomic i32, ptr @up_win_rng_inited acquire, align 4
+  %rdy = icmp eq i32 %st1, 2
+  br i1 %rdy, label %do_fill, label %init_spin
+init_do:
+  %hb = call ptr @LoadLibraryA(ptr @.win_bcrypt_dll)
+  %hb_ok = icmp ne ptr %hb, null
+  br i1 %hb_ok, label %res_bc, label %try_adv
+res_bc:
+  %fbc = call ptr @GetProcAddress(ptr %hb, ptr @.win_bcrypt_fn)
+  store ptr %fbc, ptr @up_win_bcrypt_fn_ptr
+  %fbc_ok = icmp ne ptr %fbc, null
+  br i1 %fbc_ok, label %init_done, label %try_adv
+try_adv:
+  %ha = call ptr @LoadLibraryA(ptr @.win_advapi_dll)
+  %ha_ok = icmp ne ptr %ha, null
+  br i1 %ha_ok, label %res_adv, label %init_done
+res_adv:
+  %fadv = call ptr @GetProcAddress(ptr %ha, ptr @.win_rtlrand_fn)
+  store ptr %fadv, ptr @up_win_rtlrand_fn_ptr
+  br label %init_done
+init_done:
+  store atomic i32 2, ptr @up_win_rng_inited release, align 4
+  br label %do_fill
+do_fill:
+  %pbc = load ptr, ptr @up_win_bcrypt_fn_ptr
+  %has_bc = icmp ne ptr %pbc, null
+  br i1 %has_bc, label %bc_loop, label %chk_adv
+bc_loop:
+  %off_b = phi i64 [ 0, %do_fill ], [ %off_bn, %bc_step ]
+  %done_b = icmp uge i64 %off_b, %len
+  br i1 %done_b, label %ret_t, label %bc_step
+bc_step:
+  %rem_b = sub i64 %len, %off_b
+  %gt_b = icmp ugt i64 %rem_b, 1073741824
+  %take_b = select i1 %gt_b, i64 1073741824, i64 %rem_b
+  %take_b32 = trunc i64 %take_b to i32
+  %dst_b = getelementptr i8, ptr %buf, i64 %off_b
+  %brc = call i32 %pbc(ptr null, ptr %dst_b, i32 %take_b32, i32 2)
+  %b_ok = icmp sge i32 %brc, 0
+  %off_bn = add i64 %off_b, %take_b
+  br i1 %b_ok, label %bc_loop, label %ret_f
+chk_adv:
+  %padv = load ptr, ptr @up_win_rtlrand_fn_ptr
+  %has_adv = icmp ne ptr %padv, null
+  br i1 %has_adv, label %adv_loop, label %ret_f
+adv_loop:
+  %off_a = phi i64 [ 0, %chk_adv ], [ %off_an, %adv_step ]
+  %done_a = icmp uge i64 %off_a, %len
+  br i1 %done_a, label %ret_t, label %adv_step
+adv_step:
+  %rem_a = sub i64 %len, %off_a
+  %gt_a = icmp ugt i64 %rem_a, 1073741824
+  %take_a = select i1 %gt_a, i64 1073741824, i64 %rem_a
+  %take_a32 = trunc i64 %take_a to i32
+  %dst_a = getelementptr i8, ptr %buf, i64 %off_a
+  %arc = call i8 %padv(ptr %dst_a, i32 %take_a32)
+  %a_ok = icmp ne i8 %arc, 0
+  %off_an = add i64 %off_a, %take_a
+  br i1 %a_ok, label %adv_loop, label %ret_f
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
 
 define internal i1 @up_win_has_wildcard(ptr %path) {
 entry:
@@ -3116,11 +3273,117 @@ entry:
 
 define i32 @symlink(ptr %target, ptr %linkp) {
 entry:
+  %t_null = icmp eq ptr %target, null
+  %l_null = icmp eq ptr %linkp, null
+  %bad = or i1 %t_null, %l_null
+  br i1 %bad, label %fail, label %load_k
+load_k:
+  %k32 = call ptr @GetModuleHandleA(ptr @.win_k32_name)
+  %knull = icmp eq ptr %k32, null
+  br i1 %knull, label %fail, label %res
+res:
+  %fn = call ptr @GetProcAddress(ptr %k32, ptr @.win_csym_name)
+  %fnull = icmp eq ptr %fn, null
+  br i1 %fnull, label %fail, label %chk_dir
+chk_dir:
+  %attr = call i32 @GetFileAttributesA(ptr %target)
+  %inv = icmp eq i32 %attr, -1
+  %dir_b = and i32 %attr, 16
+  %is_dir = icmp ne i32 %dir_b, 0
+  %not_inv = icmp ne i1 %inv, true
+  %dflag = and i1 %not_inv, %is_dir
+  %fl0 = select i1 %dflag, i32 3, i32 2
+  %ok0 = call i8 %fn(ptr %linkp, ptr %target, i32 %fl0)
+  %good0 = icmp ne i8 %ok0, 0
+  br i1 %good0, label %ret_ok, label %retry_priv
+retry_priv:
+  %fl1 = select i1 %dflag, i32 1, i32 0
+  %ok1 = call i8 %fn(ptr %linkp, ptr %target, i32 %fl1)
+  %good1 = icmp ne i8 %ok1, 0
+  br i1 %good1, label %ret_ok, label %fail
+ret_ok:
+  ret i32 0
+fail:
   ret i32 -1
 }
 
 define i64 @readlink(ptr %path, ptr %buf, i64 %sz) {
 entry:
+  %p_null = icmp eq ptr %path, null
+  %b_null = icmp eq ptr %buf, null
+  %s_le0 = icmp sle i64 %sz, 0
+  %b0 = or i1 %p_null, %b_null
+  %bad = or i1 %b0, %s_le0
+  br i1 %bad, label %fail, label %chk_sym
+chk_sym:
+  %is_s = call i1 @up_win_file_is_symlink(ptr %path)
+  br i1 %is_s, label %load_k, label %fail
+load_k:
+  %k32 = call ptr @GetModuleHandleA(ptr @.win_k32_name)
+  %knull = icmp eq ptr %k32, null
+  br i1 %knull, label %fail, label %res
+res:
+  %pcf = call ptr @GetProcAddress(ptr %k32, ptr @.win_cf_name)
+  %pgfp = call ptr @GetProcAddress(ptr %k32, ptr @.win_gfp_name)
+  %c_null = icmp eq ptr %pcf, null
+  %g_null = icmp eq ptr %pgfp, null
+  %any_n = or i1 %c_null, %g_null
+  br i1 %any_n, label %fail, label %do_open
+do_open:
+  %h = call ptr %pcf(ptr %path, i32 0, i32 7, ptr null, i32 3, i32 33554432, ptr null)
+  %inv = inttoptr i64 -1 to ptr
+  %hbad = icmp eq ptr %h, %inv
+  br i1 %hbad, label %fail, label %do_gfp
+do_gfp:
+  %tmp = alloca [1024 x i8], align 8
+  %gl = call i32 %pgfp(ptr %h, ptr %tmp, i32 1024, i32 0)
+  %cl = call i32 @CloseHandle(ptr %h)
+  %ok_l = icmp ugt i32 %gl, 0
+  %lt_cap = icmp ult i32 %gl, 1024
+  %good = and i1 %ok_l, %lt_cap
+  br i1 %good, label %strip_pfx, label %fail
+strip_pfx:
+  %gl64 = zext i32 %gl to i64
+  %has4 = icmp uge i64 %gl64, 4
+  br i1 %has4, label %chk_unc, label %copy_out
+chk_unc:
+  %p0 = load i8, ptr %tmp
+  %p1p = getelementptr i8, ptr %tmp, i64 1
+  %p1 = load i8, ptr %p1p
+  %p2p = getelementptr i8, ptr %tmp, i64 2
+  %p2 = load i8, ptr %p2p
+  %p3p = getelementptr i8, ptr %tmp, i64 3
+  %p3 = load i8, ptr %p3p
+  %e0 = icmp eq i8 %p0, 92
+  %e1 = icmp eq i8 %p1, 92
+  %e2 = icmp eq i8 %p2, 63
+  %e3 = icmp eq i8 %p3, 92
+  %m01 = and i1 %e0, %e1
+  %m23 = and i1 %e2, %e3
+  %is_ext = and i1 %m01, %m23
+  br label %copy_out
+copy_out:
+  %skip4 = phi i1 [ false, %strip_pfx ], [ %is_ext, %chk_unc ]
+  %src_off = select i1 %skip4, i64 4, i64 0
+  %out_len = sub i64 %gl64, %src_off
+  %cap_lt = icmp ult i64 %sz, %out_len
+  %take = select i1 %cap_lt, i64 %sz, i64 %out_len
+  %src_p = getelementptr i8, ptr %tmp, i64 %src_off
+  br label %cp_loop
+cp_loop:
+  %ci = phi i64 [ 0, %copy_out ], [ %ci_n, %cp_step ]
+  %cd = icmp uge i64 %ci, %take
+  br i1 %cd, label %ret_len, label %cp_step
+cp_step:
+  %sp = getelementptr i8, ptr %src_p, i64 %ci
+  %dp = getelementptr i8, ptr %buf, i64 %ci
+  %bv = load i8, ptr %sp
+  store i8 %bv, ptr %dp
+  %ci_n = add i64 %ci, 1
+  br label %cp_loop
+ret_len:
+  ret i64 %take
+fail:
   ret i64 -1
 }
 

@@ -185,14 +185,8 @@ entry:
   br i1 %inited, label %done, label %do_init
 do_init:
   %buf = alloca [4 x i64], align 8
-  %fd = call i32 (ptr, i32, ...) @open(ptr @.rand_urandom, i32 0)
-  %ok = icmp sge i32 %fd, 0
-  br i1 %ok, label %rd, label %seed_fb
-rd:
-  %nr = call i64 @read(i32 %fd, ptr %buf, i64 32)
-  call i32 @close(i32 %fd)
-  %got = icmp eq i64 %nr, 32
-  br i1 %got, label %store_urand, label %seed_fb
+  %cs_ok = call i1 @up_os_csprng_fill(ptr %buf, i64 32)
+  br i1 %cs_ok, label %store_urand, label %seed_fb
 store_urand:
   %p0 = getelementptr [4 x i64], ptr %buf, i64 0, i64 0
   %p1 = getelementptr [4 x i64], ptr %buf, i64 0, i64 1
@@ -720,6 +714,11 @@ ret_f:
 define internal i1 @up_io_stdin_available(i64 %timeout_ms) {
 entry:
   %pfd = alloca %UpPollFd, align 4
+  %spos = load i64, ptr @up_stdin_pos
+  %slen = load i64, ptr @up_stdin_len
+  %has_sb = icmp ult i64 %spos, %slen
+  br i1 %has_sb, label %ret_t, label %chk_unbuf
+chk_unbuf:
   %ulen = load i64, ptr @up_io_unbuf_len
   %has_u = icmp sgt i64 %ulen, 0
   br i1 %has_u, label %ret_t, label %chk_buf
