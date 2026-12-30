@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <sub>Setting function and conditional breakpoints, stepping across frames, inspecting locals, and auditing lexical scope allocations in <code>udb</code>. Recorded with <a href="https://github.com/KennethanCeyer/termrec">termrec</a>.</sub>
+  <sub>Setting breakpoints, stepping across frames, inspecting locals, and checking scope allocations in <code>udb</code>.</sub>
 </p>
 
 ## Quick Start
@@ -55,7 +55,7 @@ Both execution modes share the same `udb` command grammar while exposing telemet
 | --- | --- |
 | `--native` | Instrument and launch a compiled native LLVM binary (default) |
 | `--vm` | Delegate to the `upx` Bytecode VM debugger (`upx debug`) |
-| `--dap` | Start Debug Adapter Protocol (DAP) JSON-RPC mode on stdio for IDE integration (such as UpStudio and VS Code) |
+| `--dap` | Start Debug Adapter Protocol (DAP) mode for IDE debuggers such as UpStudio and VS Code |
 | `-b`, `--break <spec>` | Add an initial breakpoint before startup (repeatable) |
 | `--batch <cmds>` | Execute semicolon-separated `udb` commands non-interactively |
 | `--no-stop-entry` | Run immediately instead of pausing on the first executable line |
@@ -65,23 +65,23 @@ Both execution modes share the same `udb` command grammar while exposing telemet
 
 ## Debug Adapter Protocol (`up debug --dap`)
 
-Launch `up debug --dap` (or `up udb --dap`) to drive `udb` from an IDE over standard DAP JSON-RPC with strict `Content-Length` + CRLF (`\r\n\r\n`) framing:
+Launch `up debug --dap` (or `up udb --dap`) to connect an IDE debugger such as VS Code or UpStudio:
 
 ```bash
-# Start the stdio DAP server (program is supplied in the DAP launch request)
+# Start the DAP server for an IDE debugger
 up debug --dap
 
-# Optionally provide a default target file or preconfigured breakpoints
+# Optionally pass a default target file or initial breakpoints
 up debug --dap -b main.up:12 app.up
 ```
 
-Key DAP capabilities supported in real time:
+Supported IDE debugging features:
 
-- **Session lifecycle**: `initialize`, `initialized`, `launch` / `attach` (`program`, `stopOnEntry`, `cwd`, `trace`, `watches`), `configurationDone`, `process`, `exited`, `terminated`, `terminate`, and `disconnect`
-- **Breakpoints**: Source line breakpoints (`setBreakpoints`), conditional breakpoints, and function breakpoints (`setFunctionBreakpoints`) before launch and while paused
-- **Execution control**: `continue`, `next` (step over), `stepIn`, `stepOut`, and `pause` with real-time `continued` and `stopped` events
-- **Live inspection & watch streaming**: `threads`, `stackTrace`, `scopes` (`Locals`, `Watches`, and `Memory & Runtime` with live objects, live strings, scope depth, and RSS KiB), `variables`, and `evaluate` (`watch`, `hover`, and `repl` contexts)
-- **Real-time event streams**: User `print(...)` calls stream as DAP `output` (`category: "stdout"`) events without corrupting protocol framing, and watched expression mutations emit `output` (`category: "console"`) events plus `stopped` (`reason: "data breakpoint"`) notifications
+- **Launch and attach**: Start a program with optional `stopOnEntry`, working directory, live tracing, and initial watches, or disconnect cleanly.
+- **Breakpoints**: Source line breakpoints, conditional breakpoints, and function breakpoints set before launch or while paused.
+- **Execution control**: Continue, step over, step into, step out, and pause.
+- **Live inspection**: Call stacks, local variables, watched expressions, hover and debug console evaluation, and live scope memory telemetry (live objects, strings, scope depth, and RSS).
+- **Live output**: Program `print(...)` output and watched expression changes stream directly to the IDE debug console.
 
 ## Interactive Command Reference
 

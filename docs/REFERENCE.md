@@ -37,7 +37,7 @@ Complete quick-reference index for the `up` language, built-in functions, standa
 | `up doc [paths...] [-o dir] [--single f] [--check] [--min-coverage N]` | Generate Markdown/JSON API docs and verify docstring coverage | [doc.md](./commands/doc.md) |
 | `up pkg <init\|add\|install\|remove\|list>` | Manage `upkg.toml`, `$UP_PKG_DIR` (`~/.up/pkg`), and `up.lock` | [pkg_and_lsp.md](./commands/pkg_and_lsp.md) |
 | `up repl` | Start persistent LLVM 18 interactive REPL | [repl.md](./commands/repl.md) |
-| `up lsp` | Start stdio Language Server Protocol server | [pkg_and_lsp.md](./commands/pkg_and_lsp.md) |
+| `up lsp` | Start Language Server Protocol server for editors | [pkg_and_lsp.md](./commands/pkg_and_lsp.md) |
 
 ## Test Assertion Built-Ins
 

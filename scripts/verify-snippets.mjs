@@ -50,6 +50,19 @@ function collectSnippets() {
           maxSteps: 50000,
         });
       }
+      if (Array.isArray(sec.steps)) {
+        for (let i = 0; i < sec.steps.length; i++) {
+          const st = sec.steps[i];
+          if (st.code && st.runnable) {
+            list.push({
+              id: `docs/${ch.slug}#${sec.id}-step-${i + 1}`,
+              code: st.code,
+              expectedOutput: typeof st.output === "string" ? st.output.trim() : null,
+              maxSteps: 50000,
+            });
+          }
+        }
+      }
     }
   }
 

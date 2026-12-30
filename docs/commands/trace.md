@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <sub>Running call-tree tracing, generating flamegraph and subtree diagrams, inspecting live processes with <code>up trace ps</code> and <code>inspect</code>, and viewing live traces inside <code>udb</code>. Recorded with <a href="https://github.com/KennethanCeyer/termrec">termrec</a>.</sub>
+  <sub>Call-tree tracing, flamegraph and subtree diagrams, live process inspection with <code>up trace ps</code> and <code>inspect</code>, and live traces inside <code>udb</code>.</sub>
 </p>
 
 ## Why Exact Subtree Tracing

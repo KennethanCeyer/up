@@ -118,7 +118,7 @@ udb> trace export /tmp/quicklab_udb.json
 udb> c
 ```
 
-Watch the complete live session recorded with `termrec`:
+Complete live tracing and `udb` session:
 
 <p align="center">
   <img src="../assets/trace_dark.svg#gh-dark-mode-only" width="680" alt="up trace and udb live tracing session" />

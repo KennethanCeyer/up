@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <sub>Running feature benchmarks, saving a versioned snapshot, and comparing against a baseline with <code>up profile</code>. Recorded with <a href="https://github.com/KennethanCeyer/termrec">termrec</a>.</sub>
+  <sub>Running feature benchmarks, saving a snapshot, and comparing against a baseline with <code>up profile</code>.</sub>
 </p>
 
 ## Quick Start

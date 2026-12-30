@@ -103,7 +103,7 @@ The self-hosted compiler organizes its 20,617 lines into 19 focused modules with
 | [`docgen.up`](../../src/docgen.up) | 728 | Docstring parser and Markdown/JSON API generator (`up doc`) |
 | [`pkgmgr.up`](../../src/pkgmgr.up) | 151 | Package manifest (`upkg.toml`) and dependency CLI (`up pkg`) |
 | [`repl.up`](../../src/repl.up) | 128 | Persistent native LLVM 18 interactive session (`up repl`) |
-| [`lsp.up`](../../src/lsp.up) | 525 | [JSON-RPC](https://en.wikipedia.org/wiki/JSON-RPC) [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) implementation (`up lsp`) |
+| [`lsp.up`](../../src/lsp.up) | 525 | [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server (`up lsp`) |
 | [`main.up`](../../src/main.up) | 206 | Unified `up` CLI entrypoint |
 
 The supporting runtime in [`runtime/`](../../runtime/) consists of 16 hand-written LLVM 18 IR modules ([`core_runtime.ll`](../../runtime/core_runtime.ll) through [`mock.ll`](../../runtime/mock.ll)) pruned per binary so executables link only the runtime functions they actually reach.
